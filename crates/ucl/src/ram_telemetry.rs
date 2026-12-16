@@ -166,6 +166,7 @@ static EPOCH: OnceLock<Instant> = OnceLock::new();
 static ENABLED: OnceLock<bool> = OnceLock::new();
 static RUN_ID_SEQ: AtomicU64 = AtomicU64::new(0);
 static L0_SPILL_BYTES_TOTAL: AtomicU64 = AtomicU64::new(0);
+static L0_FALLBACK_PLACED_BYTES_TOTAL: AtomicU64 = AtomicU64::new(0);
 
 /// Default strict host physical RAM floor (MiB) required before proactive L0 spills, L1->L0
 /// migrations, or dynamic soft-L0 cap bursting (`UCL_L0_SPILL_HOST_FLOOR_MB`, default `1024`).
@@ -288,7 +289,8 @@ pub(crate) fn l0_spill_host_headroom_ok_with_avail(avail_phys: Option<u64>) -> b
     )
 }
 
-/// Record bytes spilled or migrated into `CUSTOM(L0)` non-local RAM.
+/// Record bytes actively spilled or migrated into `CUSTOM(L0)` non-local RAM by Wave 2 paths
+/// (sparse `L1 -> L0` migration, small-texture L0 spill, or soft-L0 burst above base cap).
 #[inline]
 pub(crate) fn note_l0_spill_bytes(bytes: u64) {
     if bytes > 0 {
@@ -296,15 +298,31 @@ pub(crate) fn note_l0_spill_bytes(bytes: u64) {
     }
 }
 
-/// Cumulative bytes spilled or migrated into `CUSTOM(L0)` non-local RAM.
+/// Cumulative bytes actively spilled or migrated into `CUSTOM(L0)` non-local RAM by Wave 2 paths.
 #[inline]
 pub(crate) fn l0_spill_bytes_total() -> u64 {
     L0_SPILL_BYTES_TOTAL.load(Ordering::Relaxed)
 }
 
+/// Record pre-existing soft-L0 / budget-refused fallback placement bytes on `CUSTOM(L0)`
+/// non-local RAM (tracked separately from Wave 2 active migrations/spills).
+#[inline]
+pub(crate) fn note_l0_fallback_placed_bytes(bytes: u64) {
+    if bytes > 0 {
+        L0_FALLBACK_PLACED_BYTES_TOTAL.fetch_add(bytes, Ordering::Relaxed);
+    }
+}
+
+/// Cumulative pre-existing soft-L0 / budget-refused fallback placement bytes on `CUSTOM(L0)`.
+#[inline]
+pub(crate) fn l0_fallback_placed_bytes_total() -> u64 {
+    L0_FALLBACK_PLACED_BYTES_TOTAL.load(Ordering::Relaxed)
+}
+
 #[cfg(test)]
 pub(crate) fn reset_l0_spill_bytes_for_test() {
     L0_SPILL_BYTES_TOTAL.store(0, Ordering::Release);
+    L0_FALLBACK_PLACED_BYTES_TOTAL.store(0, Ordering::Release);
 }
 
 /// Fast-path process-lifetime check for whether Step 0 RAM telemetry is active.
@@ -1000,6 +1018,7 @@ impl SamplerState {
             workers_concurrent_peak_ws_mb: workers_report.concurrent_peak_ws_bytes.map(to_mb),
             dxcache_resident_peak_mb: dxcache.resident_peak_bytes.map(to_mb),
             l0_spill_bytes_total_mb: Some(to_mb(l0_spill_bytes_total())),
+            l0_fallback_placed_mb: Some(to_mb(l0_fallback_placed_bytes_total())),
             top_owners,
         };
 

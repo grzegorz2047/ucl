@@ -285,7 +285,7 @@ fn gpu_draining_l1_pool_compaction_preserves_bytes_and_retires_empty_l1_pool() {
 
         let done = super::super::super::real::fence_completed(&s.fence);
         let empty_dirty = FxHashSet::default();
-        let (compacted, migrated_l0) = s.compact_and_migrate_pools_with(
+        let out = s.compact_and_migrate_pools_with(
             None,
             &empty_dirty,
             done,
@@ -295,9 +295,13 @@ fn gpu_draining_l1_pool_compaction_preserves_bytes_and_retires_empty_l1_pool() {
             true,
             State::completion_snapshot_try,
         );
-        assert_eq!((compacted, migrated_l0), (2, 0));
+        assert_eq!(out, CompactionOutcome { compacted_l1: 2, migrated_l0: 0, unordered: false });
         assert_eq!(s.free.pools_drained, 1);
         assert_eq!(s.free.compacted_l1_tiles, 2);
+        assert_eq!(s.free.migration_immediate_tiles, 2);
+        assert_eq!(s.free.migration_parked_plans, 0);
+        assert_eq!(s.free.migration_parked_committed_tiles, 0);
+        assert_eq!(s.free.migration_aborted_tiles, 0);
         assert_eq!(s.mapped[&va_a].pool.0, dst_pool);
         assert_eq!(s.mapped[&va_b].pool.0, dst_pool);
         assert_eq!(s.mapped[&va_a].sent_rev, expected_rev);
@@ -371,7 +375,7 @@ fn gpu_compaction_aborts_fail_closed_on_concurrent_write_between_arm_and_commit(
         let _unblock = SignalOnDrop(blocker.clone(), 1);
         let done = super::super::super::real::fence_completed(&s.fence);
         let empty_dirty = FxHashSet::default();
-        let (c1, l1) = s.compact_and_migrate_pools_with(
+        let out1 = s.compact_and_migrate_pools_with(
             None,
             &empty_dirty,
             done,
@@ -384,8 +388,9 @@ fn gpu_compaction_aborts_fail_closed_on_concurrent_write_between_arm_and_commit(
                 retiring: vec![(blocker.clone(), 1)],
             },
         );
-        assert_eq!((c1, l1), (0, 0));
+        assert_eq!(out1, CompactionOutcome::default());
         assert!(s.free.has_pending_migration(), "must park pending migration while prior work runs");
+        assert_eq!(s.free.migration_parked_plans, 1);
 
         // Concurrent write hits va_a while parked.
         if let Some(e) = s.mapped.get_mut(&va_a) {
@@ -395,7 +400,7 @@ fn gpu_compaction_aborts_fail_closed_on_concurrent_write_between_arm_and_commit(
 
         // Complete the Phase-1 checkpoint and invoke Phase 2: whole pool must abort fail-closed.
         blocker.Signal(1).expect("signal blocker");
-        let (c2, l2) = s.compact_and_migrate_pools_with(
+        let out2 = s.compact_and_migrate_pools_with(
             None,
             &empty_dirty,
             done,
@@ -408,9 +413,11 @@ fn gpu_compaction_aborts_fail_closed_on_concurrent_write_between_arm_and_commit(
                 retiring: Vec::new(),
             },
         );
-        assert_eq!((c2, l2), (0, 0));
+        assert_eq!(out2, CompactionOutcome::default());
         assert!(!s.free.has_pending_migration());
         assert!(s.free.migration_aborted_tiles >= 2);
+        assert_eq!(s.free.migration_parked_committed_tiles, 0);
+        assert_eq!(s.free.migration_immediate_tiles, 0);
         assert_eq!(s.free.pools_drained, 0);
         assert_eq!(s.mapped[&va_a].pool, orig_a, "aborted tile must keep original pool mapping");
         assert_eq!(s.mapped[&va_b].pool, orig_b, "sibling tile in aborted pool must stay untouched");
@@ -458,18 +465,29 @@ fn gpu_lossless_cold_l1_to_l0_migration_preserves_bytes_and_accounts_l0_cleanly(
 
         let done = super::super::super::real::fence_completed(&s.fence);
         let empty_dirty = FxHashSet::default();
-        let (compacted, migrated_l0) = s.compact_and_migrate_pools_with(
-            None,
-            &empty_dirty,
-            done,
-            true,
-            true,
-            SPARSE_MIGRATE_SUBMIT_BATCH_MAX,
-            true,
-            State::completion_snapshot_try,
-        );
-        assert_eq!((compacted, migrated_l0), (0, 4));
+        {
+            let _lb_lock = super::super::super::vram::test_local_budget_global_lock();
+            let spill_before = crate::ram_telemetry::l0_spill_bytes_total();
+            let out = s.compact_and_migrate_pools_with(
+                None,
+                &empty_dirty,
+                done,
+                true,
+                true,
+                SPARSE_MIGRATE_SUBMIT_BATCH_MAX,
+                true,
+                State::completion_snapshot_try,
+            );
+            assert_eq!(out, CompactionOutcome { compacted_l1: 0, migrated_l0: 4, unordered: false });
+            assert!(
+                crate::ram_telemetry::l0_spill_bytes_total() >= spill_before + (4 * TILE) as u64,
+                "Wave 2 sparse L1->L0 migration must credit migrated bytes to l0_spill_bytes_total"
+            );
+        }
         assert_eq!(s.free.migrated_l0_tiles, 4);
+        assert_eq!(s.free.migration_immediate_tiles, 4);
+        assert_eq!(s.free.migration_parked_plans, 0);
+        assert_eq!(s.free.migration_parked_committed_tiles, 0);
         assert_eq!(s.free.pools_drained, 1);
 
         let l0_pool = s.mapped[&base].pool.0;
@@ -581,13 +599,14 @@ fn gpu_compaction_remap_signal_failure_marks_unordered_and_retains_tiles() {
         let done = super::super::super::real::fence_completed(&s.fence);
         let empty_dirty = FxHashSet::default();
 
-        // Fail specifically the post-remap `self.signal()` after `CopyBufferRegion` `submit_slot`
-        // succeeds (`submit_slot` calls `native_queue_signal` directly and advances `s.value` by 1;
-        // post-remap `self.signal()` consumes `FAIL_NEXT_SIGNALS` and advances `s.value` by 1 more
-        // without signaling `s.fence`).
+        // Fail specifically the post-remap `self.signal_ordered()` after `CopyBufferRegion`
+        // `submit_slot` succeeds (`submit_slot` calls `native_queue_signal` directly and advances
+        // `s.value` by 1; post-remap `self.signal_ordered()` consumes `FAIL_NEXT_SIGNALS`, keeps
+        // `s.value` at the last confirmed signaled value `val_before + 1`, and marks
+        // `s.uploads_ordered = false`).
         let _reset_sig = ResetSignalFail;
         FAIL_NEXT_SIGNALS.with(|c| c.set(1));
-        let (compacted, migrated_l0) = s.compact_and_migrate_pools_with(
+        let out = s.compact_and_migrate_pools_with(
             None,
             &empty_dirty,
             done,
@@ -597,25 +616,30 @@ fn gpu_compaction_remap_signal_failure_marks_unordered_and_retains_tiles() {
             true,
             State::completion_snapshot_try,
         );
-        assert_eq!((compacted, migrated_l0), (0, 0), "failed remap signal must abort and return (0, 0)");
+        assert_eq!(
+            out,
+            CompactionOutcome { compacted_l1: 0, migrated_l0: 0, unordered: true },
+            "failed remap signal must abort fail-closed and report unordered"
+        );
         assert_eq!(
             FAIL_NEXT_SIGNALS.with(|c| c.get()),
             0,
-            "injected signal failure must be consumed by post-remap self.signal()"
+            "injected signal failure must be consumed by post-remap self.signal_ordered()"
         );
         assert_eq!(
             s.value,
-            val_before + 2,
-            "CopyBufferRegion submit_slot (+1) succeeded and post-remap self.signal() (+1) failed"
+            val_before + 1,
+            "CopyBufferRegion submit_slot (+1) succeeded; failed post-remap signal_ordered() must NOT advance s.value"
         );
         assert!(!s.uploads_ordered, "failed post-remap signal must mark sparse uploads unordered");
         assert!(s.free.migration_aborted_tiles >= 2);
         assert_eq!(s.free.compacted_l1_tiles, 0);
+        assert_eq!(s.free.migration_immediate_tiles, 0);
         assert_eq!(s.free.pools_drained, 0);
         assert!(s.quarantined.is_empty(), "old_tiles must not enter quarantine on failed remap signal");
         assert!(
-            s.mapped.values().all(|e| e.not_before != s.value),
-            "unsignaled s.value must never be published into any TileEntry::not_before"
+            s.mapped.values().all(|e| e.not_before != val_before + 2),
+            "unsignaled fence value must never be published into any TileEntry::not_before"
         );
         assert_eq!(s.mapped[&va_a].not_before, orig_not_before_a);
         assert_eq!(s.mapped[&va_b].not_before, orig_not_before_b);
@@ -639,7 +663,117 @@ fn gpu_compaction_remap_signal_failure_marks_unordered_and_retains_tiles() {
             assert!(!s.free.contains(&tile), "FreePools::push must refuse to recycle retained unordered tile");
         }
 
+        // Drive this exact State through `submit.rs::before_execute_locked` with ZERO dirty pages
+        // and empty `to_zero`: must fail closed (`ExecutedUntracked`) and NEVER reserve/issue a
+        // queue `Wait(...)`.
+        assert!(s.to_zero.is_empty());
+        assert!(s.retry_pages.is_empty());
+        assert!(s.fill.is_empty());
+        let title_q: ID3D12CommandQueue = s
+            .dev
+            .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default())
+            .expect("title queue");
+        let tq_raw = title_q.as_raw() as usize;
+        let state_lock = Mutex::new(Some(s));
+        let (mut uploads, mut timing) = UploadGateTiming::acquire(false);
+        let mut look = None;
+        let submit_outcome = before_execute_locked(
+            &state_lock,
+            &title_q,
+            &[],
+            PAGE,
+            tq_raw,
+            std::time::Instant::now(),
+            None,
+            &mut look,
+            &mut uploads,
+            &mut timing,
+        );
+        let _ = timing.finish();
+        drop(uploads.take());
+        assert_eq!(
+            submit_outcome,
+            PreparationOutcome::ExecutedUntracked,
+            "empty submit after failed post-remap signal must fail closed and never return Ready"
+        );
+        assert!(
+            RAN_BEHIND.lock().unwrap().get(&tq_raw).is_none(),
+            "empty submit after failed post-remap signal must never record RAN_BEHIND"
+        );
+        RAN_BEHIND.lock().unwrap().remove(&tq_raw);
+        super::super::super::queue_submit::release(tq_raw, || 0);
+        let s = state_lock.lock().unwrap().take().unwrap();
+        assert!(
+            s.waited.get(&tq_raw).is_none(),
+            "empty submit after failed post-remap signal must never reserve or issue queue Wait"
+        );
         finish_queues(&s);
+
+        // Inline trigger inside `before_execute_locked` with ZERO dirty/zero-fill work:
+        // compaction runs at `submit.rs:382`, hits `FAIL_NEXT_SIGNALS` on post-remap
+        // `signal_ordered()`, leaves `s.value` at the confirmed copy fence, and fails closed
+        // before entering `Ready` with zero `Wait` issued.
+        let (base2, mut s2) = test_state_with_reserved(POOL_TILES as usize * 2);
+        let _free2 = FreeBase(base2);
+        s2.ensure_mapped(base2, (POOL_TILES as usize + 2) * TILE, |_| (0, 0));
+        s2.flush_pending();
+        s2.fill.clear();
+        s2.to_zero.clear();
+        s2.wait_for(s2.value);
+        s2.decommit_range(base2, 4 * TILE);
+        assert!(s2.flush_parked_for(&[], &[], false));
+        settle_quarantined(&mut s2);
+        s2.free.drain_cooling_with(&mut s2.cooling, std::time::Instant::now(), std::time::Duration::ZERO);
+        s2.diag.submits = SPARSE_COMPACT_SUBMIT_CADENCE;
+        s2.free.last_compact_submit = 0;
+        let val_before2 = s2.value;
+        let q_inline = s2.queue.clone();
+        let q_inline_raw = q_inline.as_raw() as usize;
+        let _pressure = super::super::super::vram::set_test_local_pressure(true);
+        FAIL_NEXT_SIGNALS.with(|c| c.set(1));
+        let state_lock2 = Mutex::new(Some(s2));
+        let (mut uploads2, mut timing2) = UploadGateTiming::acquire(false);
+        let mut look2 = None;
+        let inline_outcome = before_execute_locked(
+            &state_lock2,
+            &q_inline,
+            &[],
+            PAGE,
+            q_inline_raw,
+            std::time::Instant::now(),
+            None,
+            &mut look2,
+            &mut uploads2,
+            &mut timing2,
+        );
+        let _ = timing2.finish();
+        drop(uploads2.take());
+        assert_eq!(
+            FAIL_NEXT_SIGNALS.with(|c| c.get()),
+            0,
+            "inline compaction post-remap signal_ordered() must consume FAIL_NEXT_SIGNALS"
+        );
+        assert_eq!(
+            inline_outcome,
+            PreparationOutcome::ExecutedUntracked,
+            "inline post-remap signal failure on empty submit must fail closed before Ready"
+        );
+        assert!(RAN_BEHIND.lock().unwrap().get(&q_inline_raw).is_none());
+        RAN_BEHIND.lock().unwrap().remove(&q_inline_raw);
+        super::super::super::queue_submit::release(q_inline_raw, || 0);
+        let s2 = state_lock2.lock().unwrap().take().unwrap();
+        assert!(!s2.uploads_ordered);
+        assert_eq!(
+            s2.value,
+            val_before2 + 1,
+            "inline post-remap signal failure must never publish an unsignaled s.value"
+        );
+        assert!(
+            s2.waited.get(&q_inline_raw).is_none(),
+            "inline post-remap signal failure on empty submit must never reserve or issue queue Wait"
+        );
+        assert_eq!(s2.free.retained_unordered_tiles.len(), 4);
+        finish_queues(&s2);
     }
 }
 
@@ -680,7 +814,7 @@ fn gpu_compaction_aborts_fail_closed_on_intervening_submit_even_for_cold_tiles()
         let _unblock = SignalOnDrop(blocker.clone(), 1);
         let done = super::super::super::real::fence_completed(&s.fence);
         let empty_dirty = FxHashSet::default();
-        let (c1, l1) = s.compact_and_migrate_pools_with(
+        let out1 = s.compact_and_migrate_pools_with(
             None,
             &empty_dirty,
             done,
@@ -693,8 +827,9 @@ fn gpu_compaction_aborts_fail_closed_on_intervening_submit_even_for_cold_tiles()
                 retiring: vec![(blocker.clone(), 1)],
             },
         );
-        assert_eq!((c1, l1), (0, 0));
+        assert_eq!(out1, CompactionOutcome::default());
         assert!(s.free.has_pending_migration(), "cold pool migration must arm and park");
+        assert_eq!(s.free.migration_parked_plans, 1);
 
         // Advance `s.diag.submits` to simulate an intervening title submit WITHOUT mutating any
         // of the 4 cold tiles: Phase 2 MUST still abort fail-closed because `Behind` only covers
@@ -702,7 +837,7 @@ fn gpu_compaction_aborts_fail_closed_on_intervening_submit_even_for_cold_tiles()
         s.diag.submits += 1;
 
         blocker.Signal(1).expect("signal blocker");
-        let (c2, l2) = s.compact_and_migrate_pools_with(
+        let out2 = s.compact_and_migrate_pools_with(
             None,
             &empty_dirty,
             done,
@@ -715,9 +850,11 @@ fn gpu_compaction_aborts_fail_closed_on_intervening_submit_even_for_cold_tiles()
                 retiring: Vec::new(),
             },
         );
-        assert_eq!((c2, l2), (0, 0), "intervening submit must abort even cold unchanged tiles fail-closed");
+        assert_eq!(out2, CompactionOutcome::default(), "intervening submit must abort even cold unchanged tiles fail-closed");
         assert!(!s.free.has_pending_migration(), "aborted batch must clear pending_migration so Phase 1 can re-arm");
         assert!(s.free.migration_aborted_tiles >= 4);
+        assert_eq!(s.free.migration_parked_committed_tiles, 0);
+        assert_eq!(s.free.migration_immediate_tiles, 0);
         assert_eq!(s.free.migrated_l0_tiles, 0);
         assert_eq!(s.free.pools_drained, 0);
         for i in 0..4usize {
@@ -787,7 +924,7 @@ fn gpu_compaction_aborts_fail_closed_when_readbacks_lock_is_poisoned() {
             "poisoned readbacks mutex must fail closed and return None"
         );
         let done = super::super::super::real::fence_completed(&s.fence);
-        let (c1, l1) = s.compact_and_migrate_pools_with(
+        let out1 = s.compact_and_migrate_pools_with(
             None,
             &empty_dirty,
             done,
@@ -800,7 +937,7 @@ fn gpu_compaction_aborts_fail_closed_when_readbacks_lock_is_poisoned() {
                 retiring: Vec::new(),
             },
         );
-        assert_eq!((c1, l1), (0, 0), "poisoned readbacks must abort Phase 1 fail-closed");
+        assert_eq!(out1, CompactionOutcome::default(), "poisoned readbacks must abort Phase 1 fail-closed");
         assert!(!s.free.has_pending_migration());
         assert_eq!(s.free.compacted_l1_tiles, 0);
         assert_eq!(s.mapped[&va_a].pool, orig_a);
@@ -811,7 +948,7 @@ fn gpu_compaction_aborts_fail_closed_when_readbacks_lock_is_poisoned() {
         s.readbacks.queue.clear_poison();
         let blocker: ID3D12Fence = s.dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("blocker fence");
         let _unblock = SignalOnDrop(blocker.clone(), 1);
-        let (c_arm, l_arm) = s.compact_and_migrate_pools_with(
+        let out_arm = s.compact_and_migrate_pools_with(
             None,
             &empty_dirty,
             done,
@@ -824,7 +961,7 @@ fn gpu_compaction_aborts_fail_closed_when_readbacks_lock_is_poisoned() {
                 retiring: vec![(blocker.clone(), 1)],
             },
         );
-        assert_eq!((c_arm, l_arm), (0, 0));
+        assert_eq!(out_arm, CompactionOutcome::default());
         assert!(s.free.has_pending_migration());
 
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -832,7 +969,7 @@ fn gpu_compaction_aborts_fail_closed_when_readbacks_lock_is_poisoned() {
             panic!("intentional test poison for readbacks mutex (phase 2)");
         }));
         blocker.Signal(1).expect("signal blocker");
-        let (c2, l2) = s.compact_and_migrate_pools_with(
+        let out2 = s.compact_and_migrate_pools_with(
             None,
             &empty_dirty,
             done,
@@ -845,7 +982,7 @@ fn gpu_compaction_aborts_fail_closed_when_readbacks_lock_is_poisoned() {
                 retiring: Vec::new(),
             },
         );
-        assert_eq!((c2, l2), (0, 0), "poisoned readbacks must abort Phase 2 fail-closed");
+        assert_eq!(out2, CompactionOutcome::default(), "poisoned readbacks must abort Phase 2 fail-closed");
         assert!(!s.free.has_pending_migration());
         assert!(s.free.migration_aborted_tiles >= 2);
         assert_eq!(s.free.compacted_l1_tiles, 0);
@@ -854,5 +991,200 @@ fn gpu_compaction_aborts_fail_closed_when_readbacks_lock_is_poisoned() {
 
         s.readbacks.queue.clear_poison();
         finish_queues(&s);
+    }
+}
+
+#[test]
+fn gpu_parked_migration_commits_on_non_submitting_poll_and_aborts_on_intervening_submit() {
+    use windows_sys::Win32::System::Memory::MEM_RELEASE;
+
+    unsafe {
+        let _guard = SparseCompactTestGuard::new(Some(true), Some(false), None, false);
+        struct FreeBase(usize);
+        impl Drop for FreeBase {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = VirtualFree(self.0 as *mut c_void, 0, MEM_RELEASE);
+                }
+            }
+        }
+
+        // Case 1: Non-submitting poll (`diag.submits == armed_submit`) commits a parked plan
+        // cleanly, preserves GPU bytes, and counts parked vs immediate commits separately.
+        {
+            let (base, mut s) = test_state_with_reserved(POOL_TILES as usize * 2);
+            let _free = FreeBase(base);
+
+            s.ensure_mapped(base, (POOL_TILES as usize + 2) * TILE, |_| (0, 0));
+            s.flush_pending();
+            s.fill.clear();
+            s.to_zero.clear();
+            s.wait_for(s.value);
+
+            let va_a = base + (POOL_TILES as usize) * TILE;
+            let va_b = base + (POOL_TILES as usize + 1) * TILE;
+            let src_pool = s.mapped[&va_a].pool.0;
+            let dst_pool = s.mapped[&base].pool.0;
+            assert_ne!(src_pool, dst_pool);
+
+            s.decommit_range(base, 4 * TILE);
+            assert!(s.flush_parked_for(&[], &[], false));
+            {
+                let _snap = set_test_completion_snapshot(|| super::super::super::present::QueueCompletionTry::Ready {
+                    active: Vec::new(),
+                    retiring: Vec::new(),
+                });
+                settle_quarantined(&mut s);
+            }
+            s.free.drain_cooling_with(&mut s.cooling, std::time::Instant::now(), std::time::Duration::ZERO);
+
+            let res = s.windows[0].1.clone();
+            write_global_res_u32(&mut s, &res, (POOL_TILES as usize * TILE) as u64, 0x1111_AAAA);
+            write_global_res_u32(&mut s, &res, ((POOL_TILES as usize + 1) * TILE) as u64, 0x2222_BBBB);
+
+            let armed_submit = s.diag.submits;
+            let blocker: ID3D12Fence = s.dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("blocker fence");
+            let _unblock = SignalOnDrop(blocker.clone(), 1);
+            let done = super::super::super::real::fence_completed(&s.fence);
+            let empty_dirty = FxHashSet::default();
+            let out_arm = s.compact_and_migrate_pools_with(
+                None,
+                &empty_dirty,
+                done,
+                true,
+                false,
+                SPARSE_MIGRATE_SUBMIT_BATCH_MAX,
+                true,
+                || super::super::super::present::QueueCompletionTry::Ready {
+                    active: Vec::new(),
+                    retiring: vec![(blocker.clone(), 1)],
+                },
+            );
+            assert_eq!(out_arm, CompactionOutcome::default());
+            assert!(s.free.has_pending_migration());
+            assert_eq!(s.free.migration_parked_plans, 1);
+            assert_eq!(s.free.migration_parked_committed_tiles, 0);
+            assert_eq!(s.free.migration_immediate_tiles, 0);
+            assert_eq!(s.free.migration_aborted_tiles, 0);
+
+            // Non-submitting poll while blocker is still unsignaled keeps plan parked cleanly.
+            let out_wait = s.poll_pending_pool_migration_with(done, false, || {
+                super::super::super::present::QueueCompletionTry::Ready {
+                    active: Vec::new(),
+                    retiring: Vec::new(),
+                }
+            });
+            assert_eq!(out_wait, CompactionOutcome::default());
+            assert_eq!(s.diag.submits, armed_submit, "non-submitting poll must not increment diag.submits");
+            assert!(s.free.has_pending_migration());
+
+            // Signal blocker and run non-submitting poll with `diag.submits == armed_submit`:
+            // parked plan commits cleanly!
+            blocker.Signal(1).expect("signal blocker");
+            let out_commit = s.poll_pending_pool_migration_with(done, false, || {
+                super::super::super::present::QueueCompletionTry::Ready {
+                    active: Vec::new(),
+                    retiring: Vec::new(),
+                }
+            });
+            assert_eq!(
+                out_commit,
+                CompactionOutcome { compacted_l1: 2, migrated_l0: 0, unordered: false }
+            );
+            assert_eq!(s.diag.submits, armed_submit);
+            assert!(!s.free.has_pending_migration());
+            assert_eq!(s.free.migration_parked_plans, 1);
+            assert_eq!(s.free.migration_parked_committed_tiles, 2);
+            assert_eq!(s.free.migration_immediate_tiles, 0);
+            assert_eq!(s.free.migration_aborted_tiles, 0);
+            assert_eq!(s.free.compacted_l1_tiles, 2);
+            assert_eq!(s.free.pools_drained, 1);
+            assert_eq!(s.mapped[&va_a].pool.0, dst_pool);
+            assert_eq!(s.mapped[&va_b].pool.0, dst_pool);
+
+            s.wait_for(s.value);
+            assert_eq!(read_global_res_u32(&mut s, &res, (POOL_TILES as usize * TILE) as u64), 0x1111_AAAA);
+            assert_eq!(read_global_res_u32(&mut s, &res, ((POOL_TILES as usize + 1) * TILE) as u64), 0x2222_BBBB);
+
+            finish_queues(&s);
+        }
+
+        // Case 2: Any intervening submit (`diag.submits > armed_submit`) aborts the parked plan
+        // fail-closed, preserving original pool mappings and counting `migration_aborted_tiles`.
+        {
+            let (base, mut s) = test_state_with_reserved(POOL_TILES as usize * 2);
+            let _free = FreeBase(base);
+
+            s.ensure_mapped(base, (POOL_TILES as usize + 2) * TILE, |_| (0, 0));
+            s.flush_pending();
+            s.fill.clear();
+            s.to_zero.clear();
+            s.wait_for(s.value);
+
+            let va_a = base + (POOL_TILES as usize) * TILE;
+            let va_b = base + (POOL_TILES as usize + 1) * TILE;
+            let orig_a = s.mapped[&va_a].pool;
+            let orig_b = s.mapped[&va_b].pool;
+
+            s.decommit_range(base, 4 * TILE);
+            assert!(s.flush_parked_for(&[], &[], false));
+            {
+                let _snap = set_test_completion_snapshot(|| super::super::super::present::QueueCompletionTry::Ready {
+                    active: Vec::new(),
+                    retiring: Vec::new(),
+                });
+                settle_quarantined(&mut s);
+            }
+            s.free.drain_cooling_with(&mut s.cooling, std::time::Instant::now(), std::time::Duration::ZERO);
+
+            let res = s.windows[0].1.clone();
+            write_global_res_u32(&mut s, &res, (POOL_TILES as usize * TILE) as u64, 0x3333_CCCC);
+            write_global_res_u32(&mut s, &res, ((POOL_TILES as usize + 1) * TILE) as u64, 0x4444_DDDD);
+
+            let blocker: ID3D12Fence = s.dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("blocker fence");
+            let _unblock = SignalOnDrop(blocker.clone(), 1);
+            let done = super::super::super::real::fence_completed(&s.fence);
+            let empty_dirty = FxHashSet::default();
+            let out_arm = s.compact_and_migrate_pools_with(
+                None,
+                &empty_dirty,
+                done,
+                true,
+                false,
+                SPARSE_MIGRATE_SUBMIT_BATCH_MAX,
+                true,
+                || super::super::super::present::QueueCompletionTry::Ready {
+                    active: Vec::new(),
+                    retiring: vec![(blocker.clone(), 1)],
+                },
+            );
+            assert_eq!(out_arm, CompactionOutcome::default());
+            assert!(s.free.has_pending_migration());
+            assert_eq!(s.free.migration_parked_plans, 1);
+
+            // Simulate an intervening submit (`diag.submits > armed_submit`).
+            s.diag.submits += 1;
+            blocker.Signal(1).expect("signal blocker");
+            let out_abort = s.poll_pending_pool_migration_with(done, false, || {
+                super::super::super::present::QueueCompletionTry::Ready {
+                    active: Vec::new(),
+                    retiring: Vec::new(),
+                }
+            });
+            assert_eq!(out_abort, CompactionOutcome::default());
+            assert!(!s.free.has_pending_migration());
+            assert_eq!(s.free.migration_parked_plans, 1);
+            assert_eq!(s.free.migration_parked_committed_tiles, 0);
+            assert_eq!(s.free.migration_immediate_tiles, 0);
+            assert_eq!(s.free.migration_aborted_tiles, 2);
+            assert_eq!(s.free.compacted_l1_tiles, 0);
+            assert_eq!(s.free.pools_drained, 0);
+            assert_eq!(s.mapped[&va_a].pool, orig_a);
+            assert_eq!(s.mapped[&va_b].pool, orig_b);
+            assert_eq!(read_global_res_u32(&mut s, &res, (POOL_TILES as usize * TILE) as u64), 0x3333_CCCC);
+            assert_eq!(read_global_res_u32(&mut s, &res, ((POOL_TILES as usize + 1) * TILE) as u64), 0x4444_DDDD);
+
+            finish_queues(&s);
+        }
     }
 }

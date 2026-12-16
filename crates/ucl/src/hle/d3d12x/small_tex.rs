@@ -522,7 +522,7 @@ pub(super) unsafe fn place(this: *mut c_void, desc: &D3D12_RESOURCE_DESC, state:
     };
     // Account newly installed 4 MiB L0 heap strictly outside `POOL` lock (preserves lock ordering).
     if let Some(l0_raw) = new_l0_heap_raw {
-        super::vram::note_local_budget_fallback_l0(HEAP_BYTES);
+        crate::ram_telemetry::note_l0_spill_bytes(HEAP_BYTES);
         super::vram::track_live_l0_resource(l0_raw, HEAP_BYTES);
     }
     let hr = super::real::dev_create_placed_resource(this, heap_raw, first * UNIT as usize, &small as *const _ as usize, state as usize, clear as usize, riid, ppv);

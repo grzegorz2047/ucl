@@ -1144,6 +1144,7 @@ fn ws_watch_cpu_ms_and_l0_spill_bytes_serialize_cleanly() {
         verdict: super::report::RamVerdict {
             status: "partial".to_string(),
             l0_spill_bytes_total_mb: Some(64.0),
+            l0_fallback_placed_mb: Some(1418.5),
             ..super::report::RamVerdict::default()
         },
         ..RamReport::default()
@@ -1158,12 +1159,32 @@ fn ws_watch_cpu_ms_and_l0_spill_bytes_serialize_cleanly() {
         json.contains("\"l0_spill_bytes_total_mb\": 64.0"),
         "expected l0_spill_bytes_total_mb field in JSON: {json}"
     );
+    assert!(
+        json.contains("\"l0_fallback_placed_mb\": 1418.5"),
+        "expected l0_fallback_placed_mb field in JSON: {json}"
+    );
     let parsed: RamReport = serde_json::from_str(&json).expect("deserialize RamReport");
     assert_eq!(parsed, report);
+
+    // Backwards compatibility: legacy JSON omitting `l0_fallback_placed_mb` deserializes as `None`.
+    let legacy_json: String = json
+        .lines()
+        .filter(|line| !line.contains("\"l0_fallback_placed_mb\""))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!legacy_json.contains("l0_fallback_placed_mb"));
+    let legacy_parsed: RamReport =
+        serde_json::from_str(&legacy_json).expect("deserialize legacy RamReport");
+    assert_eq!(legacy_parsed.verdict.l0_spill_bytes_total_mb, Some(64.0));
+    assert_eq!(legacy_parsed.verdict.l0_fallback_placed_mb, None);
 
     let verdict_line = format_verdict_line(&report);
     assert!(
         verdict_line.contains("l0_spill=64.0MB"),
         "expected l0_spill metric on verdict line: {verdict_line}"
+    );
+    assert!(
+        verdict_line.contains("l0_fallback=1418.5MB"),
+        "expected l0_fallback metric on verdict line: {verdict_line}"
     );
 }

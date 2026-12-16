@@ -1312,6 +1312,47 @@ impl State {
         ok
     }
 
+    /// Queue a monotonic fence signal on `self.queue` and advance `self.value` ONLY when
+    /// `Signal()` succeeds (matching `submit_slot`'s confirmed-signal invariant). On failure,
+    /// leaves `self.value` at the last confirmed signaled value and sets `self.uploads_ordered =
+    /// false` so no caller can ever observe or `Wait(...)` on an unsignaled fence value.
+    #[inline]
+    pub(super) unsafe fn signal_ordered(&mut self) -> bool {
+        let next = self.value + 1;
+        #[cfg(test)]
+        let injected_fail = tests::FAIL_NEXT_SIGNALS.with(|c| {
+            let n = c.get();
+            if n > 0 {
+                c.set(n - 1);
+                true
+            } else {
+                false
+            }
+        });
+        #[cfg(not(test))]
+        let injected_fail = false;
+        let ok = !injected_fail && super::super::real::native_queue_signal(&self.queue, &self.fence, next).is_ok();
+        if ok {
+            self.value = next;
+            #[cfg(test)]
+            {
+                let sent = std::mem::take(&mut *self.sent_tiles.borrow_mut());
+                if let Some(pv) = self.page_views.as_mut() {
+                    for (at, unmap) in sent {
+                        pv.maker.mapping_queued(at, unmap, &self.fence, next);
+                    }
+                }
+            }
+        } else {
+            self.uploads_ordered = false;
+            #[cfg(test)]
+            {
+                self.sent_tiles.borrow_mut().clear();
+            }
+        }
+        ok
+    }
+
     #[inline]
     pub(super) unsafe fn wait_for(&self, target: u64) -> bool {
         self.wait_for_ms(target, 5000)

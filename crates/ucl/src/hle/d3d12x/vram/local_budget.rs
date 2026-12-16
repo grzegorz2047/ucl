@@ -868,6 +868,30 @@ pub(super) const fn effective_soft_l0_cap_bytes_with_burst(
     Some(cap.saturating_add(allowed_burst))
 }
 
+/// Pure split helper for `note_fallback_l0`: returns the portion of `alloc_bytes` that lands
+/// strictly above the configured base `soft_cap_bytes` ONLY when Wave 2 soft-L0 burst is enabled
+/// (`burst_bytes > 0`). When `burst_bytes == 0` (Variant A), always returns `0` so pre-existing
+/// soft-L0 fallback placement is never conflated with Wave 2 active spills/migrations.
+pub(super) const fn soft_l0_burst_delta_bytes(
+    live_before: u64,
+    alloc_bytes: u64,
+    base_cap: Option<u64>,
+    burst_bytes: u64,
+) -> u64 {
+    if burst_bytes == 0 || alloc_bytes == 0 {
+        return 0;
+    }
+    let Some(cap) = base_cap else {
+        return 0;
+    };
+    if cap == 0 {
+        return 0;
+    }
+    let after = live_before.saturating_add(alloc_bytes);
+    let over = after.saturating_sub(cap);
+    if over < alloc_bytes { over } else { alloc_bytes }
+}
+
 /// Effective live-L0 cap for proactive cold-texture spilling and fallback placement using
 /// `DEFAULT_SOFT_L0_BURST_BYTES` (`0` by default).
 #[cfg_attr(not(test), allow(dead_code))]
@@ -3825,7 +3849,7 @@ impl LocalBudgetTracker {
             }
             _ => String::new(),
         };
-        let mut l0_suffix = if self.fallback_l0_count > 0 {
+        let mut l0_suffix = if self.fallback_l0_count > 0 || self.live_l0_bytes > 0 {
             if self.live_l0_bytes > 0 {
                 format!(
                     ", l0 {} / {} MB ({} MB live)",
@@ -5298,16 +5322,34 @@ pub(super) fn reset_reclaim_backoff() {
     TRACKER.lock().unwrap_or_else(|e| e.into_inner()).reset_reclaim_backoff();
 }
 
-/// Record a committed-resource fallback or L0 pool allocation placed on `CUSTOM(L0)` non-local RAM.
+/// Record a committed-resource fallback placed on `CUSTOM(L0)` non-local RAM.
+///
+/// Pre-existing soft-L0 / budget-refused fallback placement is recorded into
+/// `ram_telemetry::note_l0_fallback_placed_bytes`. Only the portion exceeding `soft_l0_cap_bytes`
+/// while Wave 2 soft-L0 burst (`UCL_LOCAL_SOFT_L0_BURST_MB > 0`) is enabled is credited to Wave 2
+/// `ram_telemetry::note_l0_spill_bytes`, so baseline runs with all Wave 2 gates off cleanly
+/// report `l0_moved=0 MB (+0 MB)` and `l0_spill_bytes_total_mb=0.0`.
 pub(in crate::hle::d3d12x) fn note_fallback_l0(bytes: u64) {
-    crate::ram_telemetry::note_l0_spill_bytes(bytes);
-    if !configured_config().is_active() {
-        return;
+    let base_cap = soft_l0_cap_bytes();
+    let burst = soft_l0_burst_bytes();
+    let burst_delta = if configured_config().is_active() {
+        let mut tracker = TRACKER.lock().unwrap();
+        let delta = soft_l0_burst_delta_bytes(tracker.live_l0_bytes, bytes, base_cap, burst);
+        tracker.note_fallback_l0(bytes);
+        delta
+    } else {
+        soft_l0_burst_delta_bytes(LIVE_L0_BYTES.load(Ordering::Acquire), bytes, base_cap, burst)
+    };
+    let fallback_delta = bytes.saturating_sub(burst_delta);
+    if fallback_delta > 0 {
+        crate::ram_telemetry::note_l0_fallback_placed_bytes(fallback_delta);
     }
-    TRACKER.lock().unwrap().note_fallback_l0(bytes);
+    if burst_delta > 0 {
+        crate::ram_telemetry::note_l0_spill_bytes(burst_delta);
+    }
 }
 
-/// Cumulative bytes spilled or moved into `CUSTOM(L0)` non-local RAM.
+/// Cumulative bytes actively spilled or migrated into `CUSTOM(L0)` non-local RAM by Wave 2 paths.
 #[inline]
 pub(crate) fn l0_spill_bytes_total() -> u64 {
     crate::ram_telemetry::l0_spill_bytes_total()
@@ -6451,22 +6493,51 @@ mod over_budget_policy_tests {
             assert!(l0_spill_host_headroom_ok(), "avail_phys = 1200 MiB & commit = 80% must allow");
         }
 
-        // Per-interval L0 moved telemetry in status_line() and l0_spill_bytes_total().
+        // Pure soft-L0 burst split: burst=0 ALWAYS attributes 0 to Wave 2 spill; burst>0 credits
+        // ONLY the portion strictly above `base_cap`.
+        assert_eq!(soft_l0_burst_delta_bytes(512 * MB, 64 * MB, Some(512 * MB), 0), 0);
+        assert_eq!(soft_l0_burst_delta_bytes(400 * MB, 64 * MB, Some(512 * MB), 256 * MB), 0);
+        assert_eq!(soft_l0_burst_delta_bytes(480 * MB, 64 * MB, Some(512 * MB), 256 * MB), 32 * MB);
+        assert_eq!(soft_l0_burst_delta_bytes(512 * MB, 64 * MB, Some(512 * MB), 256 * MB), 64 * MB);
+        assert_eq!(soft_l0_burst_delta_bytes(600 * MB, 64 * MB, Some(512 * MB), 256 * MB), 64 * MB);
+
+        // Per-interval L0 moved telemetry in status_line() tracks ONLY Wave 2 active spills /
+        // migrations / burst, keeping pre-existing soft-L0 fallback placement strictly separate.
         let _budget = set_test_budget(Some(5000 * MB), None);
+        let _burst_off = set_test_soft_l0_burst_bytes(0);
         let seg = Some(Segment { usage: 4900 * MB, budget: 5226 * MB });
         assert_eq!(l0_spill_bytes_total(), 0);
+        assert_eq!(crate::ram_telemetry::l0_fallback_placed_bytes_total(), 0);
+
+        // Pre-existing fallback placement with burst=0 updates `l0_fallback_placed` and `l0 1 / 64 MB`
+        // while keeping Wave 2 `l0_spill_bytes_total() == 0` and `l0_moved=0 MB (+0 MB)`.
         note_fallback_l0(64 * MB);
+        assert_eq!(crate::ram_telemetry::l0_fallback_placed_bytes_total(), 64 * MB);
+        assert_eq!(l0_spill_bytes_total(), 0);
+        let line0 = status_line(seg, None).expect("status line 0");
+        assert!(line0.contains(", l0 1 / 64 MB"), "got: {line0}");
+        assert!(line0.contains("l0_moved=0 MB (+0 MB)"), "got: {line0}");
+
+        // Genuine Wave 2 spill (e.g. sparse L1->L0 migration or small-tex L0 spill) updates
+        // `l0_spill_bytes_total()` and `l0_moved` delta without inflating fallback placement.
+        crate::ram_telemetry::note_l0_spill_bytes(64 * MB);
         assert_eq!(l0_spill_bytes_total(), 64 * MB);
+        assert_eq!(crate::ram_telemetry::l0_fallback_placed_bytes_total(), 64 * MB);
         let line1 = status_line(seg, None).expect("status line 1");
         assert!(line1.contains("l0_moved=64 MB (+64 MB)"), "got: {line1}");
 
         let line2 = status_line(seg, None).expect("status line 2");
         assert!(line2.contains("l0_moved=64 MB (+0 MB)"), "got: {line2}");
 
-        note_fallback_l0(16 * MB);
-        assert_eq!(l0_spill_bytes_total(), 80 * MB);
+        // Soft-L0 burst above base cap (500 + 32 = 532 MiB over 512 MiB base cap -> 12 MiB
+        // fallback + 20 MiB Wave 2 burst) splits cleanly with zero double-counting.
+        let _burst_on = set_test_soft_l0_burst_bytes(256 * MB);
+        note_live_l0(0xBEEF, 500 * MB);
+        note_fallback_l0(32 * MB);
+        assert_eq!(crate::ram_telemetry::l0_fallback_placed_bytes_total(), 76 * MB);
+        assert_eq!(l0_spill_bytes_total(), 84 * MB);
         let line3 = status_line(seg, None).expect("status line 3");
-        assert!(line3.contains("l0_moved=80 MB (+16 MB)"), "got: {line3}");
+        assert!(line3.contains("l0_moved=84 MB (+20 MB)"), "got: {line3}");
 
         reset_global_tracker_for_test();
     }

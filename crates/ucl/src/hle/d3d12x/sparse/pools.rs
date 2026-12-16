@@ -396,6 +396,18 @@ pub(super) fn drop_retired_l0_heaps(heaps: Vec<ID3D12Heap>, raws: Vec<usize>) {
     drop(heaps);
 }
 
+/// Outcome of a `compact_and_migrate_pools_with` or `poll_pending_pool_migration_with` pass.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct CompactionOutcome {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) compacted_l1: usize,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) migrated_l0: usize,
+    /// True when a copy or post-remap fence signal failed unordered (or `uploads_ordered` was
+    /// already false), requiring callers to fail closed without issuing a queue `Wait`.
+    pub(super) unordered: bool,
+}
+
 /// Free pool tiles partitioned by pool heap so `reuse_tile` packs the fullest live heap that
 /// still has a free tile instead of scattering allocations across nearly-empty pools that are
 /// draining towards `State::retire_free_pools`. Also tracks per-pool `L1`/`L0` tiering,
@@ -422,9 +434,12 @@ pub(super) struct FreePools {
     /// Brief wall-clock backoff after an `L0` heap allocation is withheld or fails, preventing
     /// repeated `L0_WITHHELD_*` increments while capped.
     l0_backoff_until: Option<std::time::Instant>,
-    /// Cumulative telemetry counters for compacted/migrated/aborted tiles and drained pools.
+    /// Cumulative telemetry counters for compacted/migrated/immediate/parked/aborted tiles and drained pools.
     pub(super) compacted_l1_tiles: u64,
     pub(super) migrated_l0_tiles: u64,
+    pub(super) migration_immediate_tiles: u64,
+    pub(super) migration_parked_plans: u64,
+    pub(super) migration_parked_committed_tiles: u64,
     pub(super) migration_aborted_tiles: u64,
     pub(super) pools_drained: u64,
     /// Tiles whose copy or post-remap fence signal failed unordered: retained off the free list
@@ -1196,17 +1211,11 @@ pub(in crate::hle::d3d12x) unsafe fn reclaim_under_pressure_deadline(
             let Some(s) = g.as_mut() else { return stats };
             if s.free.has_pending_migration() {
                 let done_now = super::super::real::fence_completed(&s.fence);
-                let empty_dirty = FxHashSet::default();
                 let allow_l0 = super::super::vram::local_over_budget_active()
                     || super::super::vram::hard_reclaim_active();
-                let _ = s.compact_and_migrate_pools_with(
-                    None,
-                    &empty_dirty,
+                let _ = s.poll_pending_pool_migration_with(
                     done_now,
-                    true,
                     allow_l0,
-                    SPARSE_MIGRATE_RECLAIM_BATCH_MAX,
-                    false,
                     State::completion_snapshot_try,
                 );
             }
@@ -1605,7 +1614,10 @@ impl State {
         }
         let heap = heap?;
         let raw = heap.as_raw() as usize;
-        super::super::vram::note_local_budget_fallback_l0(alloc_bytes);
+        // Track the live L0 pool heap against `soft_l0_cap_bytes` without routing through
+        // `note_local_budget_fallback_l0`: Wave 2 migrated tile bytes are accounted directly
+        // into `ram_telemetry::note_l0_spill_bytes` upon commit so pre-existing fallback
+        // placement and Wave 2 migrations are never conflated or double-counted.
         super::super::vram::track_live_l0_resource(raw, alloc_bytes);
         self.free.track_l0_raw(raw);
         self.free.l0_backoff_until = None;
@@ -1804,21 +1816,25 @@ impl State {
 
     /// Phase-2 atomic execution of an armed migration batch once its Phase-1 `Behind` checkpoint
     /// has completed across all prior GPU queues.
-    ///
-    /// Returns `(compacted_l1_tiles, migrated_l0_tiles)`.
     #[allow(clippy::too_many_arguments)]
     unsafe fn commit_armed_migration(
         &mut self,
         plans: Vec<ArmedPoolPlan>,
         armed_submit: u64,
+        from_parked: bool,
         extra: Option<&ID3D12CommandQueue>,
         dirty_tiles: &FxHashSet<usize>,
         sparse_done: u64,
         allow_new_l0_heap: bool,
         snapshot: impl FnOnce() -> super::super::present::QueueCompletionTry,
-    ) -> (usize, usize) {
-        if plans.is_empty() || !self.uploads_ordered {
-            return (0, 0);
+    ) -> CompactionOutcome {
+        if !self.uploads_ordered {
+            let total: usize = plans.iter().map(|p| p.tiles.len()).sum();
+            self.free.migration_aborted_tiles += total as u64;
+            return CompactionOutcome { unordered: true, ..CompactionOutcome::default() };
+        }
+        if plans.is_empty() {
+            return CompactionOutcome::default();
         }
         if self.diag.submits > armed_submit {
             // Fail closed on ANY intervening submit between Phase-1 arming and Phase-2 commit
@@ -1827,12 +1843,12 @@ impl State {
             // access the source tile. Abort so Phase 1 can re-arm with a fresh `Behind` barrier.
             let total: usize = plans.iter().map(|p| p.tiles.len()).sum();
             self.free.migration_aborted_tiles += total as u64;
-            return (0, 0);
+            return CompactionOutcome::default();
         }
         let Some(blocked_vas) = self.build_migration_blocked_vas(dirty_tiles) else {
             let total: usize = plans.iter().map(|p| p.tiles.len()).sum();
             self.free.migration_aborted_tiles += total as u64;
-            return (0, 0);
+            return CompactionOutcome::default();
         };
         let excluded_src_heaps: FxHashSet<u32> = plans.iter().map(|p| p.src_heap).collect();
 
@@ -1953,7 +1969,7 @@ impl State {
         }
 
         if ready_moves.is_empty() {
-            return (0, 0);
+            return CompactionOutcome::default();
         }
 
         let BeginSlot::Ready(slot_idx) = self.begin_slot() else {
@@ -1961,7 +1977,7 @@ impl State {
                 self.free.push(m.dst_tile);
             }
             self.free.migration_aborted_tiles += ready_moves.len() as u64;
-            return (0, 0);
+            return CompactionOutcome::default();
         };
 
         {
@@ -1989,14 +2005,14 @@ impl State {
                     self.free.push(m.dst_tile);
                 }
                 self.free.migration_aborted_tiles += ready_moves.len() as u64;
-                return (0, 0);
+                return CompactionOutcome::default();
             }
             SubmitResult::Unordered => {
                 for m in &ready_moves {
                     self.free.retain_unordered_tile(m.dst_tile);
                 }
                 self.free.migration_aborted_tiles += ready_moves.len() as u64;
-                return (0, 0);
+                return CompactionOutcome { unordered: true, ..CompactionOutcome::default() };
             }
         }
         let copy_fence = self.value;
@@ -2039,19 +2055,18 @@ impl State {
             }
         }
         self.mapping_epoch = self.mapping_epoch.wrapping_add(1);
-        if !self.signal() {
-            // `self.signal()` incremented `self.value` without signaling `self.fence`: mark
-            // sparse uploads unordered so title submissions never wait on an unsignaled fence,
-            // do NOT publish the unsignaled value into `e.not_before` or `page_views`, and
-            // retain BOTH source and destination tiles off `self.free` (never quarantining or
-            // recycling `old_tiles` while the remap has no covering signal).
-            self.uploads_ordered = false;
+        if !self.signal_ordered() {
+            // `self.signal_ordered()` left `self.value` at the last confirmed signaled fence
+            // value and marked `self.uploads_ordered = false` so no submit can ever observe or
+            // `Wait(...)` on an unsignaled fence. Do NOT publish into `e.not_before` or
+            // `page_views`, and retain BOTH source and destination tiles off `self.free` (never
+            // quarantining or recycling `old_tiles` while the remap has no covering signal).
             for m in &ready_moves {
                 self.free.retain_unordered_tile(m.src_tile);
                 self.free.retain_unordered_tile(m.dst_tile);
             }
             self.free.migration_aborted_tiles += ready_moves.len() as u64;
-            return (0, 0);
+            return CompactionOutcome { unordered: true, ..CompactionOutcome::default() };
         }
         let swap_val = self.value;
         if let Some(pv) = self.page_views.as_mut() {
@@ -2066,11 +2081,20 @@ impl State {
         }
 
         self.quarantine_tiles_with(old_tiles, extra, snapshot);
+        let committed_tiles = (compacted_l1 + migrated_l0) as u64;
         self.free.compacted_l1_tiles += compacted_l1 as u64;
         self.free.migrated_l0_tiles += migrated_l0 as u64;
+        if from_parked {
+            self.free.migration_parked_committed_tiles += committed_tiles;
+        } else {
+            self.free.migration_immediate_tiles += committed_tiles;
+        }
         self.free.pools_drained += drained_pools;
+        if migrated_l0 > 0 {
+            crate::ram_telemetry::note_l0_spill_bytes((migrated_l0 * TILE) as u64);
+        }
 
-        (compacted_l1, migrated_l0)
+        CompactionOutcome { compacted_l1, migrated_l0, unordered: false }
     }
 
     /// Two-phase, deadlock-free sparse pool compaction and lossless cold `L1 -> L0` migration.
@@ -2085,8 +2109,6 @@ impl State {
     ///   free) and cold `L1 -> L0` plans (`select_pool_compaction_and_migration_plans`), captures
     ///   a non-blocking `Behind` checkpoint, and either commits Phase 2 immediately (if all prior
     ///   GPU work is already finished) or parks the plan in `self.free.pending_migration`.
-    ///
-    /// Returns `(compacted_l1_tiles, migrated_l0_tiles)`.
     #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn compact_and_migrate_pools_with(
         &mut self,
@@ -2098,10 +2120,13 @@ impl State {
         max_tiles: usize,
         arm_new: bool,
         mut snapshot: impl FnMut() -> super::super::present::QueueCompletionTry,
-    ) -> (usize, usize) {
+    ) -> CompactionOutcome {
         if !self.uploads_ordered {
-            self.free.pending_migration = None;
-            return (0, 0);
+            if let Some(pm) = self.free.pending_migration.take() {
+                let n: usize = pm.pools.iter().map(|p| p.tiles.len()).sum();
+                self.free.migration_aborted_tiles += n as u64;
+            }
+            return CompactionOutcome { unordered: true, ..CompactionOutcome::default() };
         }
 
         #[cfg(test)]
@@ -2118,10 +2143,13 @@ impl State {
         };
 
         if let Some(mut pm) = self.free.pending_migration.take() {
-            if pm.behind.failed || pm.armed_at.elapsed() >= PENDING_MIGRATION_TTL {
+            if pm.behind.failed
+                || self.diag.submits > pm.armed_submit
+                || pm.armed_at.elapsed() >= PENDING_MIGRATION_TTL
+            {
                 let n: usize = pm.pools.iter().map(|p| p.tiles.len()).sum();
                 self.free.migration_aborted_tiles += n as u64;
-                return (0, 0);
+                return CompactionOutcome::default();
             }
             if !pm.behind.ready_to_check() {
                 self.advance_behind(&mut pm.behind, &mut snapshot);
@@ -2129,7 +2157,7 @@ impl State {
             if pm.behind.failed {
                 let n: usize = pm.pools.iter().map(|p| p.tiles.len()).sum();
                 self.free.migration_aborted_tiles += n as u64;
-                return (0, 0);
+                return CompactionOutcome::default();
             }
             let ready = pm.behind.ready_to_check()
                 && pm
@@ -2139,7 +2167,7 @@ impl State {
                     .all(|(f, v)| fence_reached(super::super::real::fence_completed(f), *v));
             if !ready {
                 self.free.pending_migration = Some(pm);
-                return (0, 0);
+                return CompactionOutcome::default();
             }
             let l0_host_ok = local_over_budget && sparse_l0_migrate_enabled() && l0_host_headroom_ok();
             let l0_backoff = !test_force_l0
@@ -2159,6 +2187,7 @@ impl State {
             return self.commit_armed_migration(
                 ready_pools,
                 pm.armed_submit,
+                true,
                 extra,
                 dirty_tiles,
                 sparse_done,
@@ -2168,7 +2197,7 @@ impl State {
         }
 
         if !arm_new || max_tiles == 0 {
-            return (0, 0);
+            return CompactionOutcome::default();
         }
         let compact_l1 = local_pressure && sparse_compact_enabled();
         let l0_env_ok = local_over_budget && sparse_l0_migrate_enabled();
@@ -2181,7 +2210,7 @@ impl State {
         let l0_host_ok = l0_env_ok && l0_host_headroom_ok();
         let migrate_l0 = l0_host_ok && (has_reusable_l0 || !l0_backoff);
         if !compact_l1 && !migrate_l0 {
-            return (0, 0);
+            return CompactionOutcome::default();
         }
         let max_l0_tiles = if migrate_l0 {
             if !l0_backoff && l0_host_ok {
@@ -2213,7 +2242,7 @@ impl State {
             }
         }
         if by_pool.is_empty() {
-            return (0, 0);
+            return CompactionOutcome::default();
         }
 
         for &(h, _) in self.parked.values().chain(self.kept.values()) {
@@ -2223,7 +2252,7 @@ impl State {
         }
 
         let Some(blocked_vas) = self.build_migration_blocked_vas(dirty_tiles) else {
-            return (0, 0);
+            return CompactionOutcome::default();
         };
         let cold_age = sparse_migrate_cold_submits();
         let now_submit = self.diag.submits;
@@ -2283,7 +2312,7 @@ impl State {
             max_l0_tiles,
         );
         if plans.is_empty() {
-            return (0, 0);
+            return CompactionOutcome::default();
         }
 
         let extra_owned = extra
@@ -2294,7 +2323,7 @@ impl State {
         if behind.failed {
             let n: usize = plans.iter().map(|p| p.tiles.len()).sum();
             self.free.migration_aborted_tiles += n as u64;
-            return (0, 0);
+            return CompactionOutcome::default();
         }
         let ready_now = behind.ready_to_check()
             && behind
@@ -2305,6 +2334,7 @@ impl State {
             return self.commit_armed_migration(
                 plans,
                 now_submit,
+                false,
                 extra,
                 dirty_tiles,
                 sparse_done,
@@ -2312,13 +2342,47 @@ impl State {
                 snapshot,
             );
         }
+        self.free.migration_parked_plans += 1;
         self.free.pending_migration = Some(PendingMigration {
             pools: plans,
             behind,
             armed_at: std::time::Instant::now(),
             armed_submit: now_submit,
         });
-        (0, 0)
+        CompactionOutcome::default()
+    }
+
+    /// Non-submitting poll for any parked Phase-1 pool migration plan (never increments
+    /// `self.diag.submits` and never arms a new plan). Safe to call from reclaim / idle /
+    /// maintenance ticks while `self.diag.submits == armed_submit`; any intervening submit
+    /// (`self.diag.submits > armed_submit`) still aborts the parked plan fail-closed.
+    pub(super) unsafe fn poll_pending_pool_migration_with(
+        &mut self,
+        sparse_done: u64,
+        local_over_budget: bool,
+        snapshot: impl FnMut() -> super::super::present::QueueCompletionTry,
+    ) -> CompactionOutcome {
+        if !self.uploads_ordered {
+            if let Some(pm) = self.free.pending_migration.take() {
+                let n: usize = pm.pools.iter().map(|p| p.tiles.len()).sum();
+                self.free.migration_aborted_tiles += n as u64;
+            }
+            return CompactionOutcome { unordered: true, ..CompactionOutcome::default() };
+        }
+        if !self.free.has_pending_migration() {
+            return CompactionOutcome::default();
+        }
+        let empty_dirty = FxHashSet::default();
+        self.compact_and_migrate_pools_with(
+            None,
+            &empty_dirty,
+            sparse_done,
+            true,
+            local_over_budget,
+            SPARSE_MIGRATE_RECLAIM_BATCH_MAX,
+            false,
+            snapshot,
+        )
     }
 
     /// Move every live pool heap whose free list already holds all `POOL_TILES` tiles into

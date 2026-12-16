@@ -355,6 +355,7 @@ impl State {
                 super::super::vram::record_hard_reclaim(false, 0, 0, 0, released_bytes as u64, 0);
             }
         }
+        let mut compaction_unordered = !s.uploads_ordered;
         let compact_pressure = local_pressure || local_over_budget || hard_pressure;
         let arm_due = compact_pressure
             && (sparse_compact_enabled() || sparse_l0_migrate_enabled())
@@ -379,7 +380,7 @@ impl State {
                 s.free.last_compact_submit = s.diag.submits;
             }
             let sparse_done_now = super::super::real::fence_completed(&s.fence);
-            let _ = s.compact_and_migrate_pools_with(
+            let compact_outcome = s.compact_and_migrate_pools_with(
                 Some(queue),
                 &dirty_tiles,
                 sparse_done_now,
@@ -389,6 +390,9 @@ impl State {
                 arm_due,
                 Self::completion_snapshot_try,
             );
+            if compact_outcome.unordered || !s.uploads_ordered {
+                compaction_unordered = true;
+            }
         }
         let t_locked = std::time::Instant::now();
         PHASES[0].fetch_add((t_locked - t0).as_micros() as u64, Ordering::Relaxed);
@@ -683,9 +687,19 @@ impl State {
             }
         }
         // Submit tile clears before CPU writes so overlapping CopyBufferRegion destinations have no WAW hazard.
-        let mut outcome = PreparationOutcome::Ready;
+        // Fail closed BEFORE entering `Ready` whenever sparse uploads/remaps are unordered
+        // (including on empty submits with no zero-fill or dirty runs) so title queues never
+        // issue `Wait(...)` on an unsignaled fence or consume an unordered remap.
+        let mut outcome = if compaction_unordered || !s.uploads_ordered {
+            if !zero_runs.is_empty() {
+                rejournal_zeros(&mut s.to_zero, zero_runs.clone());
+            }
+            PreparationOutcome::ExecutedUntracked
+        } else {
+            PreparationOutcome::Ready
+        };
         let mut upload_wait = None;
-        if !zero_runs.is_empty() {
+        if outcome == PreparationOutcome::Ready && !zero_runs.is_empty() {
             match s.upload_zeros(&zero_runs) {
                 UploadStep::Done(done) => outcome = done,
                 UploadStep::Wait(ticket) => {
@@ -784,6 +798,7 @@ impl State {
                 if s.free.compacted_l1_tiles > 0
                     || s.free.migrated_l0_tiles > 0
                     || s.free.pools_drained > 0
+                    || s.free.migration_parked_plans > 0
                     || s.free.migration_aborted_tiles > 0
                 {
                     let l0_pools = s
@@ -793,12 +808,15 @@ impl State {
                         .filter(|&(h, p)| p.is_some() && s.free.is_l0(h))
                         .count();
                     crate::xlog_info!(
-                        "sparse pool compaction: drained {} L1 pools, compacted {} L1 tiles ({} MB), migrated {} cold tiles to L0 ({} MB), aborted {}, live L0 pools {} ({} MB)",
+                        "sparse pool compaction: drained {} L1 pools, compacted {} L1 tiles ({} MB), migrated {} cold tiles to L0 ({} MB), immediate {} tiles, parked {} plans ({} tiles committed), aborted {} tiles, live L0 pools {} ({} MB)",
                         s.free.pools_drained,
                         s.free.compacted_l1_tiles,
                         (s.free.compacted_l1_tiles as usize * TILE) >> 20,
                         s.free.migrated_l0_tiles,
                         (s.free.migrated_l0_tiles as usize * TILE) >> 20,
+                        s.free.migration_immediate_tiles,
+                        s.free.migration_parked_plans,
+                        s.free.migration_parked_committed_tiles,
                         s.free.migration_aborted_tiles,
                         l0_pools,
                         (l0_pools * POOL_TILES as usize * TILE) >> 20,
@@ -872,7 +890,7 @@ impl State {
                         self.reclaim_ring();
                     }
                 }
-                SubmitStep::Done(PreparationOutcome::Ready) => {
+                SubmitStep::Done(PreparationOutcome::Ready) if self.uploads_ordered => {
                     let q = queue.as_raw() as usize;
                     if reserve_queue_wait(&mut self.waited, q, self.value) {
                         let _ = super::super::real::native_queue_wait(queue, &self.fence, self.value);
@@ -1187,7 +1205,12 @@ unsafe fn before_execute_locked_with_writes(
         SubmitStep::Done(outcome) => outcome,
     };
     let pending_prio = s.take_pending_priority_heaps();
-    if outcome != PreparationOutcome::Ready {
+    if outcome != PreparationOutcome::Ready || !s.uploads_ordered {
+        let final_outcome = if outcome == PreparationOutcome::Ready {
+            PreparationOutcome::ExecutedUntracked
+        } else {
+            outcome
+        };
         drop(held);
         drop(g);
         drop(observed);
@@ -1195,7 +1218,7 @@ unsafe fn before_execute_locked_with_writes(
         timing.release(uploads);
         apply_pending_priorities(pending_prio);
         note_transfer_metrics_tracker(look.as_deref_mut(), metric_runs.as_ref());
-        return (outcome, None);
+        return (final_outcome, None);
     }
     // the queue waits for the uploads and tile mappings (outside the lock; given back if it fails)
     let value = s.value;
