@@ -3,7 +3,25 @@ use super::*;
 
 /// Whether the PC's Map works on `res`: not a reserved resource, and its heap has CPU pages.
 pub(super) unsafe fn pc_can_map(res: *mut c_void) -> bool {
-    !is_reserved(res) && pc_mappable(heap_properties(res))
+    !is_reserved(res) && !is_reserved_promoted_srgb(res) && pc_mappable(heap_properties(res))
+}
+
+/// Companion check for reserved resources whose sRGB format (29 / 91) was promoted to `*_TYPELESS`
+/// (27 / 90): `note_reserved` snapshots the native typeless desc before `note_promoted_srgb_from_descs`
+/// registers the guest format, so hooked `GetDesc` returns 29 / 91 while `RESERVED` holds 27 / 90.
+/// Compare against native unhooked `GetDesc` so reserved promoted sRGB resources stay unmappable.
+unsafe fn is_reserved_promoted_srgb(res: *mut c_void) -> bool {
+    if res.is_null() || super::super::device_x::promoted_srgb_format(res as usize).is_none() {
+        return false;
+    }
+    let Some(kept) = RESERVED.lock().unwrap().as_ref().and_then(|m| m.get(&(res as usize)).copied()) else {
+        return false;
+    };
+    let mut native = D3D12_RESOURCE_DESC::default();
+    let f: unsafe extern "system" fn(*mut c_void, *mut D3D12_RESOURCE_DESC) -> *mut D3D12_RESOURCE_DESC =
+        std::mem::transmute(native_fn(res, pc_slot!("ID3D12Resource", "GetDesc")));
+    f(res, &mut native);
+    native == kept
 }
 
 /// The heap `res` lives in (not to be asked of a reserved resource).
@@ -88,14 +106,20 @@ pub(super) unsafe extern "system" fn res_map(this: *mut c_void, sub: u32, range:
 
 /// ID3D12Resource::GetDesc (slot 10): returns the true console-placed `D3D12_RESOURCE_DESC` for
 /// deferred lazy placeholder textures (`UCL_VRAM_DEFERRED_LAZY=1`) instead of the 4x4 placeholder's
-/// geometry. Handles both C++ `(this, ret)` and C `(ret, this)` sret conventions (`this_first`).
+/// geometry, and restores concrete guest sRGB formats (29 / 91) on resources promoted to
+/// `*_TYPELESS` (27 / 90) so guest callers observe the concrete format they created while native
+/// callers keep seeing `*_TYPELESS`. Handles both C++ `(this, ret)` and C `(ret, this)` sret
+/// conventions (`this_first`).
 pub(super) unsafe extern "system" fn res_get_desc(a: *mut c_void, b: *mut c_void) -> *mut D3D12_RESOURCE_DESC {
     let (this, ret) = if this_first(a, b) {
         (a, b as *mut D3D12_RESOURCE_DESC)
     } else {
         (b, a as *mut D3D12_RESOURCE_DESC)
     };
-    if let Some(d) = super::super::vram::deferred_desc(this as usize) {
+    if let Some(mut d) = super::super::vram::deferred_desc(this as usize) {
+        if let Some(guest_fmt) = super::super::device_x::promoted_srgb_format(this as usize) {
+            d.Format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(guest_fmt as i32);
+        }
         if !ret.is_null() {
             ret.write_unaligned(d);
         }
@@ -103,17 +127,29 @@ pub(super) unsafe extern "system" fn res_get_desc(a: *mut c_void, b: *mut c_void
     }
     let f: unsafe extern "system" fn(*mut c_void, *mut D3D12_RESOURCE_DESC) -> *mut D3D12_RESOURCE_DESC =
         std::mem::transmute(orig_fn(this, pc_slot!("ID3D12Resource", "GetDesc")));
-    f(this, ret)
+    let out = f(this, ret);
+    if !out.is_null() {
+        if let Some(guest_fmt) = super::super::device_x::promoted_srgb_format(this as usize) {
+            let mut d = out.read_unaligned();
+            d.Format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(guest_fmt as i32);
+            out.write_unaligned(d);
+        }
+    }
+    out
 }
 
-/// ID3D12Resource2::GetDesc1: mirrors `res_get_desc` for callers querying `D3D12_RESOURCE_DESC1`.
+/// ID3D12Resource2::GetDesc1: mirrors `res_get_desc` for callers querying `D3D12_RESOURCE_DESC1`,
+/// restoring concrete guest sRGB formats (29 / 91) on promoted `*_TYPELESS` resources.
 pub(super) unsafe extern "system" fn res_get_desc1(a: *mut c_void, b: *mut c_void) -> *mut D3D12_RESOURCE_DESC1 {
     let (this, ret) = if this_first(a, b) {
         (a, b as *mut D3D12_RESOURCE_DESC1)
     } else {
         (b, a as *mut D3D12_RESOURCE_DESC1)
     };
-    if let Some(d) = super::super::vram::deferred_desc(this as usize) {
+    if let Some(mut d) = super::super::vram::deferred_desc(this as usize) {
+        if let Some(guest_fmt) = super::super::device_x::promoted_srgb_format(this as usize) {
+            d.Format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(guest_fmt as i32);
+        }
         if !ret.is_null() {
             ret.write_unaligned(D3D12_RESOURCE_DESC1 {
                 Dimension: d.Dimension,
@@ -133,7 +169,15 @@ pub(super) unsafe extern "system" fn res_get_desc1(a: *mut c_void, b: *mut c_voi
     }
     let f: unsafe extern "system" fn(*mut c_void, *mut D3D12_RESOURCE_DESC1) -> *mut D3D12_RESOURCE_DESC1 =
         std::mem::transmute(orig_fn(this, slot_of(this, "GetDesc1")));
-    f(this, ret)
+    let out = f(this, ret);
+    if !out.is_null() {
+        if let Some(guest_fmt) = super::super::device_x::promoted_srgb_format(this as usize) {
+            let mut d = out.read_unaligned();
+            d.Format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(guest_fmt as i32);
+            out.write_unaligned(d);
+        }
+    }
+    out
 }
 
 /// WriteToSubresource(subresource, box, data, row pitch, depth pitch): the CPU writing texels.
@@ -1647,5 +1691,151 @@ mod desc_cache_release_tests {
         super::super::super::barrier_groups::forget(a_addr);
         super::super::super::barrier_groups::forget(b_addr);
         drop(pool);
+    }
+}
+
+#[cfg(test)]
+mod promoted_srgb_desc_tests {
+    use super::*;
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_TYPELESS, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
+        DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_SAMPLE_DESC,
+    };
+
+    #[test]
+    fn res_get_desc_and_get_desc1_restore_guest_srgb_for_29_and_91_while_native_stays_typeless() {
+        #[repr(C)]
+        struct FakeRes {
+            vt: *const usize,
+            native_fmt: DXGI_FORMAT,
+        }
+        unsafe extern "system" fn native_get_desc(
+            this: *mut c_void,
+            out: *mut D3D12_RESOURCE_DESC,
+        ) -> *mut D3D12_RESOURCE_DESC {
+            let fmt = (*(this as *const FakeRes)).native_fmt;
+            out.write(D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 1280,
+                Height: 720,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: fmt,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                ..Default::default()
+            });
+            out
+        }
+        unsafe extern "system" fn native_get_desc1(
+            this: *mut c_void,
+            out: *mut D3D12_RESOURCE_DESC1,
+        ) -> *mut D3D12_RESOURCE_DESC1 {
+            let fmt = (*(this as *const FakeRes)).native_fmt;
+            out.write(D3D12_RESOURCE_DESC1 {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 1280,
+                Height: 720,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: fmt,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                ..Default::default()
+            });
+            out
+        }
+
+        let iface = layout::chain("ID3D12Resource")
+            .into_iter()
+            .find(|i| layout::slot(i, "GetDesc1").is_some())
+            .expect("ID3D12Resource2 layout with GetDesc1");
+        let get_desc_slot = pc_slot!("ID3D12Resource", "GetDesc");
+        let get_desc1_slot = layout::slot(iface, "GetDesc1").expect("GetDesc1 slot");
+        let nslots = iface.methods.len().max(get_desc1_slot + 1);
+        let mut orig = vec![0usize; nslots];
+        orig[get_desc_slot] = native_get_desc as usize;
+        orig[get_desc1_slot] = native_get_desc1 as usize;
+        let mut ext = vec![0usize; nslots + 1];
+        ext[0] = orig.as_ptr() as usize;
+        ext[1..].copy_from_slice(&orig);
+        let vt = unsafe { ext.as_ptr().add(1) };
+        let ext_addr = vt as usize;
+
+        struct ClassGuard(usize);
+        impl Drop for ClassGuard {
+            fn drop(&mut self) {
+                CLASSES.write().unwrap_or_else(|e| e.into_inner()).retain(|c| c.ext != self.0);
+                EXTS.remove(self.0);
+            }
+        }
+        CLASSES
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Class::synthetic(orig.as_ptr() as usize, Kind::Resource, ext_addr, iface));
+        EXTS.insert(ext_addr);
+        let _class_guard = ClassGuard(ext_addr);
+
+        for (guest_fmt, native_fmt) in [
+            (DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R8G8B8A8_TYPELESS),
+            (DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_FORMAT_B8G8R8A8_TYPELESS),
+        ] {
+            let fake = Box::new(FakeRes { vt, native_fmt });
+            let raw = &*fake as *const FakeRes as *mut c_void;
+            let addr = raw as usize;
+
+            struct ForgetPromoted(usize);
+            impl Drop for ForgetPromoted {
+                fn drop(&mut self) {
+                    super::super::super::device_x::forget_promoted_srgb(self.0);
+                }
+            }
+            let _forget = ForgetPromoted(addr);
+
+            // Unregistered typeless resource keeps returning native *_TYPELESS.
+            unsafe {
+                let mut d = D3D12_RESOURCE_DESC::default();
+                res_get_desc(raw, &mut d as *mut _ as *mut c_void);
+                assert_eq!(d.Format, native_fmt);
+                let mut d1 = D3D12_RESOURCE_DESC1::default();
+                res_get_desc1(raw, &mut d1 as *mut _ as *mut c_void);
+                assert_eq!(d1.Format, native_fmt);
+            }
+
+            // Register promoted sRGB -> *_TYPELESS mapping (29 -> 27 or 91 -> 90).
+            let mut console_x = [0u8; 0x38];
+            let mut pc_d = [0u8; 0x38];
+            console_x[0x20..0x24].copy_from_slice(&(guest_fmt.0 as u32).to_le_bytes());
+            pc_d[0x20..0x24].copy_from_slice(&(native_fmt.0 as u32).to_le_bytes());
+            super::super::super::device_x::note_promoted_srgb_from_descs(addr, &console_x, &pc_d);
+
+            unsafe {
+                // C++ `(this, ret)` sret convention.
+                let mut d_cpp = D3D12_RESOURCE_DESC::default();
+                res_get_desc(raw, &mut d_cpp as *mut _ as *mut c_void);
+                assert_eq!(d_cpp.Format, guest_fmt);
+
+                let mut d1_cpp = D3D12_RESOURCE_DESC1::default();
+                res_get_desc1(raw, &mut d1_cpp as *mut _ as *mut c_void);
+                assert_eq!(d1_cpp.Format, guest_fmt);
+
+                // C `(ret, this)` sret convention.
+                let mut d_c = D3D12_RESOURCE_DESC::default();
+                res_get_desc(&mut d_c as *mut _ as *mut c_void, raw);
+                assert_eq!(d_c.Format, guest_fmt);
+
+                let mut d1_c = D3D12_RESOURCE_DESC1::default();
+                res_get_desc1(&mut d1_c as *mut _ as *mut c_void, raw);
+                assert_eq!(d1_c.Format, guest_fmt);
+
+                // Native unhooked GetDesc still reports *_TYPELESS so native Compositor creates
+                // a legal linear *_UNORM SRV without double-darkening.
+                let mut d_native = D3D12_RESOURCE_DESC::default();
+                let f: unsafe extern "system" fn(*mut c_void, *mut D3D12_RESOURCE_DESC) -> *mut D3D12_RESOURCE_DESC =
+                    std::mem::transmute(native_fn(raw, get_desc_slot));
+                f(raw, &mut d_native);
+                assert_eq!(d_native.Format, native_fmt);
+            }
+        }
     }
 }

@@ -257,8 +257,8 @@ enum PresentOutcome {
     Presented,
     /// Copy + `Present` were queued in `deferred_queue`, which owns `frame::mark_flipped(token)`.
     Deferred,
-    /// Overlapping `Present` was skipped and `token` was attached to the already-queued
-    /// `DeferredOp::Present`, which owns `frame::mark_flipped(token)`.
+    /// Overlapping `Present` was skipped and `token` was atomically attached to the queued or
+    /// actively executing `Present`, which owns `frame::mark_flipped(token)`.
     DeferredAttached,
     /// Present did not run and no deferred `Present` took ownership of `token`; caller still
     /// marks `token` flipped so `GetFrameStatisticsX` cannot stall.
@@ -655,10 +655,24 @@ fn compositor_srv_format(fmt: DXGI_FORMAT) -> DXGI_FORMAT {
     }
 }
 
+/// Unhooked native `ID3D12Resource::GetDesc`, bypassing `res_get_desc` guest sRGB format
+/// restoration so presentation and `Compositor` inspect the actual PC native format (`*_TYPELESS`
+/// for promoted sRGB display/UAV targets, letting `Compositor` create legal linear `*_UNORM` SRVs
+/// without hardware sRGB double-darkening).
+unsafe fn native_resource_desc(res: &ID3D12Resource) -> D3D12_RESOURCE_DESC {
+    let raw = res.as_raw();
+    let slot = std::mem::offset_of!(ID3D12Resource_Vtbl, GetDesc) / std::mem::size_of::<usize>();
+    type F = unsafe extern "system" fn(*mut c_void, *mut D3D12_RESOURCE_DESC) -> *mut D3D12_RESOURCE_DESC;
+    let f: F = std::mem::transmute(super::real::native_fn(raw, slot));
+    let mut out = D3D12_RESOURCE_DESC::default();
+    f(raw, &mut out);
+    out
+}
+
 unsafe fn backbuffer_like(res: usize) -> Option<D3D12_RESOURCE_DESC> {
     let raw = res as *mut c_void;
     let r = ID3D12Resource::from_raw_borrowed(&raw)?;
-    let d = r.GetDesc();
+    let d = native_resource_desc(r);
     let ok = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
         && d.Width >= 640
         && d.Height >= 360
@@ -2597,8 +2611,20 @@ impl Compositor {
         for (i, (res, desc, _)) in active.iter().enumerate() {
             let mut srv_cpu = srv_cpu_base;
             srv_cpu.ptr += (first + i) * self.srv_inc as usize;
+            let srv_fmt = if matches!(
+                desc.Format,
+                DXGI_FORMAT_R8G8B8A8_UNORM_SRGB | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+            ) {
+                // Even if a caller supplied a guest-restored sRGB desc (29 / 91), inspect the
+                // unhooked native resource format so promoted *_TYPELESS (27 / 90) targets still
+                // sample as legal linear *_UNORM (28 / 87) while genuinely typed *_UNORM_SRGB
+                // resources stay *_UNORM_SRGB.
+                compositor_srv_format(native_resource_desc(res).Format)
+            } else {
+                compositor_srv_format(desc.Format)
+            };
             let mut srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                Format: compositor_srv_format(desc.Format),
+                Format: srv_fmt,
                 ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
                 Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
                 ..Default::default()
@@ -3204,6 +3230,10 @@ unsafe fn present_now(
         gate
     };
     let _present_stall = PresentStallGuard::enter();
+    // Declared BEFORE `guard` (`PRESENTER`) so LIFO drop order on any early return or unwind
+    // releases `PRESENTER` first, then drops `present_in_flight` (which locks `deferred_queue::STATE`
+    // and flips any late-attached tokens outside `PRESENTER`).
+    let mut present_in_flight: Option<super::deferred_queue::PresentInFlightGuard> = None;
     let mut guard = if is_frame {
         let _cost = super::look_stats::deep().then(|| crate::hle::api_cost::time(crate::hle::api_cost::Call::PresentLockWait));
         PRESENTER.lock().unwrap()
@@ -3275,18 +3305,13 @@ unsafe fn present_now(
     if super::deferred_queue::enabled() {
         drop(guard);
         let _phase = present_part(is_frame, PresentPart::Deferred);
-        if !super::deferred_queue::try_begin_present(queue) {
-            // Atomically waited for any running deferred Present and observed a queued Present still
-            // pending behind an unsatisfied GPU wait on this queue: skip overlapping present to avoid
-            // concurrent DXGI access, stale GetCurrentBackBufferIndex(), or stalling a producer.
-            // Attach `token` to the queued Present so the title does not reuse backbuffers early;
-            // if the queued Present finished flushing in the meantime, fall back to `Skipped` so
-            // `present_x` still marks `token` flipped.
-            if token != 0 && super::deferred_queue::attach_skipped_present_token(queue, token) {
-                return PresentOutcome::DeferredAttached;
-            }
-            return PresentOutcome::Skipped;
-        }
+        let Some(in_flight) = super::deferred_queue::try_begin_present_or_attach_token(queue, token) else {
+            // Atomically checked queued `DeferredOp::Present`, active `running_presents`, and
+            // immediate `present_in_flight` under a single `STATE` lock and attached `token` so
+            // `frame::mark_flipped(token)` runs strictly AFTER that `sc.Present` completes.
+            return PresentOutcome::DeferredAttached;
+        };
+        present_in_flight = Some(in_flight);
         guard = PRESENTER.lock().unwrap();
     }
     // Rotate to the oldest in-flight allocator slot and wait only for its fence (frame N-2),
@@ -3642,7 +3667,7 @@ unsafe fn present_now(
     drop(record_timer);
     let queue_timer = present_part(is_frame, PresentPart::Queue);
     let mut deferred_present = false;
-    let signal_res = if super::deferred_queue::enabled() {
+    let signal_res = if let Some(in_flight) = present_in_flight.as_mut() {
         // Keep Execute + Signal + conditional Present deferral atomic in the queue's turn so
         // Present never overtakes a deferred back-buffer copy, while still running native
         // sc.Present outside the queue lease when the queue is not held.
@@ -3650,7 +3675,7 @@ unsafe fn present_now(
             super::real::native_queue_execute(q, &cl);
             let res = super::real::native_queue_signal(q, &p.fence, p.value);
             if res.is_ok() {
-                deferred_present = super::deferred_queue::enqueue_present_with_token_if_held(q, &sc, token);
+                deferred_present = in_flight.enqueue_deferred_present_if_held(q, &sc, token);
             }
             res
         })
@@ -3699,6 +3724,10 @@ unsafe fn present_now(
         // pipeline (`present_reentry` / dirty-page refresh / resubmit waits).
         super::title_textures::own_work(|| sc.Present(0, DXGI_PRESENT(0)).ok())
     };
+    // Immediate `sc.Present` has returned (or was handed off to `DeferredOp::Present`, making this
+    // drop a no-op): drop `present_in_flight` now so any late-attached tokens flip immediately
+    // after `sc.Present` without waiting on `dump_wait` or BMP I/O.
+    drop(present_in_flight.take());
     if let Err(e) = presented {
         let e = fence::api_error(&dev, "Present", e);
         let removed = matches!(&e, FenceError::Removed(_));
@@ -3967,10 +3996,114 @@ fn parse_frame_dump_every(val: Option<&str>) -> u64 {
     trimmed.parse::<u64>().ok().filter(|&n| n > 1).unwrap_or(120)
 }
 
+/// Whether `UCL_FRAME_DUMP` was explicitly disabled (`0`, `false`, or `off`).
+fn is_frame_dump_explicitly_off(val: Option<&str>) -> bool {
+    let Some(v) = val else { return false; };
+    let trimmed = v.trim();
+    trimmed == "0" || trimmed.eq_ignore_ascii_case("false") || trimmed.eq_ignore_ascii_case("off")
+}
+
+/// Optional wall-clock interval for `UCL_FRAME_DUMP_SECS` (positive finite float/integer seconds;
+/// disabled by default so existing `UCL_FRAME_DUMP=N` behavior stays unchanged when unset).
+fn parse_frame_dump_secs(val: Option<&str>) -> Option<Duration> {
+    let trimmed = val?.trim();
+    if trimmed.is_empty() || trimmed == "0" || trimmed.eq_ignore_ascii_case("false") || trimmed.eq_ignore_ascii_case("off") {
+        return None;
+    }
+    let secs = trimmed.parse::<f64>().ok()?;
+    if !secs.is_finite() || secs <= 0.0 {
+        return None;
+    }
+    Duration::try_from_secs_f64(secs).ok().filter(|d| !d.is_zero())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FrameDumpPolicy {
+    Off,
+    EveryFrames(u64),
+    Interval(Duration),
+}
+
+fn resolve_frame_dump_policy(frame_dump: Option<&str>, frame_dump_secs: Option<&str>) -> FrameDumpPolicy {
+    if is_frame_dump_explicitly_off(frame_dump) {
+        return FrameDumpPolicy::Off;
+    }
+    if let Some(interval) = parse_frame_dump_secs(frame_dump_secs) {
+        return FrameDumpPolicy::Interval(interval);
+    }
+    let every = parse_frame_dump_every(frame_dump);
+    if every > 0 {
+        FrameDumpPolicy::EveryFrames(every)
+    } else {
+        FrameDumpPolicy::Off
+    }
+}
+
+/// Maximum initial delay before the first wall-clock dump under `UCL_FRAME_DUMP_SECS`: waits
+/// `min(interval, 5 s)` from the first presented frame so fast menus do not trigger a burst of
+/// early dumps while still producing an initial sample within 5 s of steady presentation.
+const FRAME_DUMP_FIRST_DELAY_CAP: Duration = Duration::from_secs(5);
+
+struct FrameDumpClock {
+    first_present: Option<Instant>,
+    last_dump: Option<Instant>,
+}
+
+impl FrameDumpClock {
+    const fn new() -> Self {
+        Self { first_present: None, last_dump: None }
+    }
+}
+
+fn frame_dump_due_at(
+    policy: FrameDumpPolicy,
+    presented: u64,
+    now: Instant,
+    clock: &mut FrameDumpClock,
+) -> bool {
+    match policy {
+        FrameDumpPolicy::Off => false,
+        FrameDumpPolicy::EveryFrames(every) => every > 0 && presented % every == 20.min(every - 1),
+        FrameDumpPolicy::Interval(interval) => {
+            let started = *clock.first_present.get_or_insert(now);
+            let due = match clock.last_dump {
+                None => now.saturating_duration_since(started) >= interval.min(FRAME_DUMP_FIRST_DELAY_CAP),
+                Some(prev) => now.saturating_duration_since(prev) >= interval,
+            };
+            if due {
+                clock.last_dump = Some(now);
+            }
+            due
+        }
+    }
+}
+
 fn frame_dump_due() -> bool {
-    static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let every = *EVERY.get_or_init(|| parse_frame_dump_every(std::env::var("UCL_FRAME_DUMP").ok().as_deref()));
-    every > 0 && PRESENTS.load(Ordering::Relaxed) % every == 20.min(every - 1)
+    static POLICY: OnceLock<FrameDumpPolicy> = OnceLock::new();
+    static CLOCK: Mutex<FrameDumpClock> = Mutex::new(FrameDumpClock::new());
+    let policy = *POLICY.get_or_init(|| {
+        let resolved = resolve_frame_dump_policy(
+            std::env::var("UCL_FRAME_DUMP").ok().as_deref(),
+            std::env::var("UCL_FRAME_DUMP_SECS").ok().as_deref(),
+        );
+        if let FrameDumpPolicy::Interval(interval) = resolved {
+            crate::xlog_info!(
+                "present: UCL_FRAME_DUMP_SECS={:.3}s active (time-based backbuffer dumps)",
+                interval.as_secs_f64()
+            );
+        }
+        resolved
+    });
+    match policy {
+        FrameDumpPolicy::Off => false,
+        FrameDumpPolicy::EveryFrames(every) => {
+            every > 0 && PRESENTS.load(Ordering::Relaxed) % every == 20.min(every - 1)
+        }
+        FrameDumpPolicy::Interval(_) => {
+            let mut clock = CLOCK.lock().unwrap_or_else(|e| e.into_inner());
+            frame_dump_due_at(policy, PRESENTS.load(Ordering::Relaxed), Instant::now(), &mut clock)
+        }
+    }
 }
 
 /// Frames shown so far.
@@ -4605,5 +4738,435 @@ mod fastpath_tests {
             1280,
             720
         ));
+    }
+
+    #[test]
+    fn frame_dump_secs_interval_gating_and_explicit_off_override() {
+        // Disabled / invalid UCL_FRAME_DUMP_SECS values parse to None.
+        assert_eq!(parse_frame_dump_secs(None), None);
+        assert_eq!(parse_frame_dump_secs(Some("")), None);
+        assert_eq!(parse_frame_dump_secs(Some("0")), None);
+        assert_eq!(parse_frame_dump_secs(Some("0.0")), None);
+        assert_eq!(parse_frame_dump_secs(Some("-5")), None);
+        assert_eq!(parse_frame_dump_secs(Some("false")), None);
+        assert_eq!(parse_frame_dump_secs(Some("OFF")), None);
+        assert_eq!(parse_frame_dump_secs(Some("NaN")), None);
+        assert_eq!(parse_frame_dump_secs(Some("inf")), None);
+        assert_eq!(parse_frame_dump_secs(Some("1e309")), None);
+        assert_eq!(parse_frame_dump_secs(Some("invalid")), None);
+
+        // Positive integers and floats parse cleanly.
+        assert_eq!(parse_frame_dump_secs(Some("15")), Some(Duration::from_secs(15)));
+        assert_eq!(parse_frame_dump_secs(Some(" 2.5 ")), Some(Duration::from_millis(2500)));
+
+        // Policy resolution: legacy UCL_FRAME_DUMP=N stays unchanged when UCL_FRAME_DUMP_SECS is
+        // unset; UCL_FRAME_DUMP_SECS enables wall-clock intervals unless UCL_FRAME_DUMP is off.
+        assert_eq!(resolve_frame_dump_policy(None, None), FrameDumpPolicy::Off);
+        assert_eq!(resolve_frame_dump_policy(Some("15"), None), FrameDumpPolicy::EveryFrames(15));
+        assert_eq!(resolve_frame_dump_policy(Some("15"), Some("0")), FrameDumpPolicy::EveryFrames(15));
+        assert_eq!(
+            resolve_frame_dump_policy(None, Some("15")),
+            FrameDumpPolicy::Interval(Duration::from_secs(15))
+        );
+        assert_eq!(
+            resolve_frame_dump_policy(Some("15"), Some("15")),
+            FrameDumpPolicy::Interval(Duration::from_secs(15))
+        );
+        for off in ["off", "OFF", "0", "false"] {
+            assert_eq!(
+                resolve_frame_dump_policy(Some(off), Some("15")),
+                FrameDumpPolicy::Off,
+                "UCL_FRAME_DUMP={off} must disable UCL_FRAME_DUMP_SECS"
+            );
+        }
+
+        // Wall-clock gating with 15 s interval: fast menu burst in first 1.67 s produces 0 dumps;
+        // first dump fires at 5 s cap, subsequent dumps fire every 15 s.
+        let t0 = Instant::now();
+        let policy_15s = FrameDumpPolicy::Interval(Duration::from_secs(15));
+        let mut clock = FrameDumpClock::new();
+        assert!(!frame_dump_due_at(policy_15s, 0, t0, &mut clock));
+        assert!(!frame_dump_due_at(policy_15s, 45, t0 + Duration::from_millis(1670), &mut clock));
+        assert!(!frame_dump_due_at(policy_15s, 150, t0 + Duration::from_millis(4999), &mut clock));
+        assert!(frame_dump_due_at(policy_15s, 151, t0 + Duration::from_secs(5), &mut clock));
+        assert!(!frame_dump_due_at(policy_15s, 500, t0 + Duration::from_millis(19_999), &mut clock));
+        assert!(frame_dump_due_at(policy_15s, 501, t0 + Duration::from_secs(20), &mut clock));
+        assert!(!frame_dump_due_at(policy_15s, 900, t0 + Duration::from_millis(34_999), &mut clock));
+        assert!(frame_dump_due_at(policy_15s, 901, t0 + Duration::from_secs(35), &mut clock));
+
+        // Sub-5 s interval uses the interval itself for the first dump too.
+        let policy_2_5s = FrameDumpPolicy::Interval(Duration::from_millis(2500));
+        let mut short_clock = FrameDumpClock::new();
+        assert!(!frame_dump_due_at(policy_2_5s, 0, t0, &mut short_clock));
+        assert!(!frame_dump_due_at(policy_2_5s, 10, t0 + Duration::from_millis(2499), &mut short_clock));
+        assert!(frame_dump_due_at(policy_2_5s, 11, t0 + Duration::from_millis(2500), &mut short_clock));
+        assert!(!frame_dump_due_at(policy_2_5s, 20, t0 + Duration::from_millis(4999), &mut short_clock));
+        assert!(frame_dump_due_at(policy_2_5s, 21, t0 + Duration::from_millis(5000), &mut short_clock));
+
+        // Legacy EveryFrames and Off remain exact.
+        let mut legacy_clock = FrameDumpClock::new();
+        assert!(!frame_dump_due_at(FrameDumpPolicy::Off, 14, t0 + Duration::from_secs(60), &mut legacy_clock));
+        assert!(!frame_dump_due_at(FrameDumpPolicy::EveryFrames(15), 13, t0, &mut legacy_clock));
+        assert!(frame_dump_due_at(FrameDumpPolicy::EveryFrames(15), 14, t0, &mut legacy_clock));
+        assert!(frame_dump_due_at(FrameDumpPolicy::EveryFrames(15), 29, t0, &mut legacy_clock));
+    }
+
+    #[test]
+    fn promoted_srgb_display_targets_29_and_91_preserve_guest_desc_copy_resolve_and_compositor_readback() {
+        use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_12_0};
+
+        const CHILD: &str = "UCL_TEST_PROMOTED_SRGB_GPU_CHILD";
+        let dev = if let Ok(d) = crate::gpu::agility::create_device(None, D3D_FEATURE_LEVEL_12_0) {
+            d
+        } else {
+            let Ok(factory) = (unsafe { CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)) }) else {
+                return crate::gpu::recomp::runner::skip_test("no DXGI factory");
+            };
+            let Ok(adapter) = (unsafe { factory.EnumWarpAdapter::<IDXGIAdapter>() }) else {
+                return crate::gpu::recomp::runner::skip_test("no GPU or WARP");
+            };
+            let mut d: Option<ID3D12Device> = None;
+            if unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut d) }.is_err() {
+                return crate::gpu::recomp::runner::skip_test("D3D12CreateDevice failed");
+            }
+            d.unwrap()
+        };
+        // D3D12CreateDevice(WARP) is a process-wide singleton that deduplicates root signatures
+        // against sibling `frame_dump_tests`; isolate WARP runs in a child test process.
+        let is_warp = unsafe {
+            CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+                .and_then(|f| f.EnumWarpAdapter::<IDXGIAdapter>())
+                .and_then(|a| a.GetDesc())
+                .is_ok_and(|d| {
+                    let luid = dev.GetAdapterLuid();
+                    d.AdapterLuid.LowPart == luid.LowPart && d.AdapterLuid.HighPart == luid.HighPart
+                })
+        };
+        if is_warp && std::env::var_os(CHILD).is_none() {
+            drop(dev);
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "hle::d3d12x::present::fastpath_tests::promoted_srgb_display_targets_29_and_91_preserve_guest_desc_copy_resolve_and_compositor_readback",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        unsafe {
+            let queue: ID3D12CommandQueue = dev
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .expect("CreateCommandQueue");
+            let alloc: ID3D12CommandAllocator = dev
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                .expect("CreateCommandAllocator");
+            let list: ID3D12GraphicsCommandList = dev
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+                .expect("CreateCommandList");
+            list.Close().expect("initial Close");
+            let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("CreateFence");
+            let mut fence_val = 0u64;
+            let mut comp = Compositor::new(&dev).expect("Compositor::new");
+
+            let rtv_heap: ID3D12DescriptorHeap = dev
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                    NumDescriptors: 2,
+                    ..Default::default()
+                })
+                .expect("RTV heap");
+            let rtv_inc = dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize;
+            let srv_heap: ID3D12DescriptorHeap = dev
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 2,
+                    ..Default::default()
+                })
+                .expect("SRV heap");
+
+            let submit_and_wait = |list: &ID3D12GraphicsCommandList, fence_val: &mut u64| {
+                list.Close().expect("list Close");
+                let cl: ID3D12CommandList = list.cast().expect("cast ID3D12CommandList");
+                queue.ExecuteCommandLists(&[Some(cl)]);
+                *fence_val += 1;
+                queue.Signal(&fence, *fence_val).expect("queue Signal");
+                fence::wait(&fence, *fence_val, &dev, None, 5000).expect("fence wait");
+            };
+
+            let read_pixel = |rb: &ID3D12Resource, fp: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT, x: usize, y: usize| -> [u8; 4] {
+                let mut p: *mut c_void = std::ptr::null_mut();
+                rb.Map(0, None, Some(&mut p)).expect("Map readback");
+                let off = fp.Offset as usize + y * fp.Footprint.RowPitch as usize + x * 4;
+                let px = (p as *const u8).add(off).cast::<[u8; 4]>().read_unaligned();
+                rb.Unmap(0, None);
+                px
+            };
+            let assert_rgba_close = |got: [u8; 4], exp: [u8; 4], label: &str| {
+                for c in 0..4 {
+                    assert!(
+                        got[c].abs_diff(exp[c]) <= 1,
+                        "{label}: channel {c} mismatch: got {got:?}, expected {exp:?}"
+                    );
+                }
+            };
+
+            // Linear RGBA (0.25, 0.5, 0.75, 1.0) -> sRGB bytes (137, 188, 225, 255).
+            // Linear RGBA (0.75, 0.25, 0.5, 1.0) -> sRGB bytes (225, 137, 188, 255).
+            const CLEAR_A: [f32; 4] = [0.25, 0.5, 0.75, 1.0];
+            const CLEAR_B: [f32; 4] = [0.75, 0.25, 0.5, 1.0];
+            const W: u32 = 640;
+            const H: u32 = 360;
+
+            let cases = [
+                (
+                    "R8G8B8A8_UNORM_SRGB(29)",
+                    DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+                    DXGI_FORMAT_R8G8B8A8_TYPELESS,
+                    DXGI_FORMAT_R8G8B8A8_UNORM,
+                    [137u8, 188, 225, 255],
+                    [225u8, 137, 188, 255],
+                ),
+                (
+                    "B8G8R8A8_UNORM_SRGB(91)",
+                    DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
+                    DXGI_FORMAT_B8G8R8A8_TYPELESS,
+                    DXGI_FORMAT_B8G8R8A8_UNORM,
+                    [225u8, 188, 137, 255],
+                    [188u8, 137, 225, 255],
+                ),
+            ];
+
+            for (slot, (name, guest_fmt, typeless_fmt, linear_fmt, exp_a, exp_b)) in cases.into_iter().enumerate() {
+                // 1. Create promoted *_TYPELESS (27 / 90) display target and register in PROMOTED_SRGB.
+                let mut target_opt: Option<ID3D12Resource> = None;
+                let target_desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: W as u64,
+                    Height: H,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: typeless_fmt,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                    ..Default::default()
+                };
+                dev.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &target_desc,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    None,
+                    &mut target_opt,
+                )
+                .unwrap_or_else(|e| panic!("{name}: create promoted typeless target: {e}"));
+                let target = target_opt.unwrap();
+                let target_raw = target.as_raw() as usize;
+
+                struct ForgetPromoted(usize);
+                impl Drop for ForgetPromoted {
+                    fn drop(&mut self) {
+                        super::super::device_x::forget_promoted_srgb(self.0);
+                    }
+                }
+                let mut console_x = [0u8; 0x38];
+                let mut pc_d = [0u8; 0x38];
+                console_x[0x20..0x24].copy_from_slice(&(guest_fmt.0 as u32).to_le_bytes());
+                pc_d[0x20..0x24].copy_from_slice(&(typeless_fmt.0 as u32).to_le_bytes());
+                super::super::device_x::note_promoted_srgb_from_descs(target_raw, &console_x, &pc_d);
+                let _forget = ForgetPromoted(target_raw);
+
+                assert_eq!(
+                    super::super::device_x::promoted_srgb_format(target_raw),
+                    Some(guest_fmt.0 as u32),
+                    "{name}: promoted_srgb_format must restore concrete guest sRGB"
+                );
+                let native_desc = native_resource_desc(&target);
+                assert_eq!(native_desc.Format, typeless_fmt, "{name}: native GetDesc must stay typeless");
+                if let Ok(res2) = target.cast::<ID3D12Resource2>() {
+                    assert_eq!(res2.GetDesc1().Format, typeless_fmt, "{name}: native GetDesc1 must stay typeless");
+                }
+                assert_eq!(
+                    backbuffer_like(target_raw).expect("promoted display target must be backbuffer_like").Format,
+                    typeless_fmt,
+                    "{name}: backbuffer_like must preserve native typeless format"
+                );
+                assert_eq!(compositor_srv_format(typeless_fmt), linear_fmt);
+
+                // 2. Concrete 29 / 91 RTV clear + native linear SRV (28 / 87) + CopyTextureRegion
+                //    readback + Compositor linear pass (must preserve sRGB bytes without double-darkening).
+                let rtv_target = rtv_heap.GetCPUDescriptorHandleForHeapStart();
+                dev.CreateRenderTargetView(
+                    &target,
+                    Some(&D3D12_RENDER_TARGET_VIEW_DESC {
+                        Format: guest_fmt,
+                        ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D,
+                        ..Default::default()
+                    }),
+                    rtv_target,
+                );
+                let mut srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: compositor_srv_format(typeless_fmt),
+                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    ..Default::default()
+                };
+                srv_desc.Anonymous.Texture2D.MipLevels = 1;
+                dev.CreateShaderResourceView(&target, Some(&srv_desc), srv_heap.GetCPUDescriptorHandleForHeapStart());
+
+                let mut comp_dst_opt: Option<ID3D12Resource> = None;
+                let comp_dst_desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: W as u64,
+                    Height: H,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: linear_fmt,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                    ..Default::default()
+                };
+                dev.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &comp_dst_desc,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    None,
+                    &mut comp_dst_opt,
+                )
+                .expect("create compositor dst");
+                let comp_dst = comp_dst_opt.unwrap();
+
+                alloc.Reset().expect("alloc Reset 1");
+                list.Reset(&alloc, None).expect("list Reset 1");
+                list.ClearRenderTargetView(rtv_target, &CLEAR_A, None);
+                list.ResourceBarrier(&[transition(
+                    &target,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                let (rb_copy, fp_copy) =
+                    readback_copy(&list, &target, &native_desc).expect("CopyTextureRegion readback");
+                list.ResourceBarrier(&[transition(
+                    &target,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                )]);
+                // Pass a guest-restored sRGB desc (29 / 91) into Compositor::record to prove it
+                // inspects the native typeless resource and samples linearly without double-darkening.
+                let mut guest_desc = native_desc;
+                guest_desc.Format = guest_fmt;
+                assert!(
+                    comp.record(
+                        &dev,
+                        &list,
+                        &comp_dst,
+                        W,
+                        H,
+                        linear_fmt,
+                        &[(target.clone(), guest_desc, [0.0, 0.0, 1.0, 1.0])],
+                        slot,
+                        None,
+                    ),
+                    "{name}: Compositor::record must succeed"
+                );
+                list.ResourceBarrier(&[transition(
+                    &comp_dst,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                let (rb_comp, fp_comp) =
+                    readback_copy(&list, &comp_dst, &comp_dst_desc).expect("compositor readback");
+                submit_and_wait(&list, &mut fence_val);
+                assert!(dev.GetDeviceRemovedReason().is_ok(), "{name}: device removed after copy/compositor");
+
+                for (x, y) in [(0usize, 0usize), (W as usize / 2, H as usize / 2)] {
+                    assert_rgba_close(
+                        read_pixel(&rb_copy, &fp_copy, x, y),
+                        exp_a,
+                        &format!("{name} CopyTextureRegion ({x},{y})"),
+                    );
+                    assert_rgba_close(
+                        read_pixel(&rb_comp, &fp_comp, x, y),
+                        exp_a,
+                        &format!("{name} Compositor linear readback ({x},{y})"),
+                    );
+                }
+
+                // 3. 4x MSAA concrete 29 / 91 -> ResolveSubresource into promoted 27 / 90 target
+                //    with concrete caller format 29 / 91 + readback verification.
+                let mut msaa_opt: Option<ID3D12Resource> = None;
+                let msaa_desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: W as u64,
+                    Height: H,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: guest_fmt,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 4, Quality: 0 },
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                    ..Default::default()
+                };
+                dev.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &msaa_desc,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    None,
+                    &mut msaa_opt,
+                )
+                .unwrap_or_else(|e| panic!("{name}: create 4x MSAA concrete sRGB texture: {e}"));
+                let msaa = msaa_opt.unwrap();
+
+                let mut rtv_msaa = rtv_heap.GetCPUDescriptorHandleForHeapStart();
+                rtv_msaa.ptr += rtv_inc;
+                dev.CreateRenderTargetView(
+                    &msaa,
+                    Some(&D3D12_RENDER_TARGET_VIEW_DESC {
+                        Format: guest_fmt,
+                        ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2DMS,
+                        ..Default::default()
+                    }),
+                    rtv_msaa,
+                );
+
+                alloc.Reset().expect("alloc Reset 2");
+                list.Reset(&alloc, None).expect("list Reset 2");
+                list.ClearRenderTargetView(rtv_msaa, &CLEAR_B, None);
+                list.ResourceBarrier(&[
+                    transition(&msaa, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_RESOLVE_SOURCE),
+                    transition(&target, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RESOLVE_DEST),
+                ]);
+                list.ResolveSubresource(&target, 0, &msaa, 0, guest_fmt);
+                list.ResourceBarrier(&[transition(
+                    &target,
+                    D3D12_RESOURCE_STATE_RESOLVE_DEST,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                let (rb_resolve, fp_resolve) =
+                    readback_copy(&list, &target, &native_desc).expect("resolve readback");
+                submit_and_wait(&list, &mut fence_val);
+                assert!(dev.GetDeviceRemovedReason().is_ok(), "{name}: device removed after ResolveSubresource");
+
+                for (x, y) in [(0usize, 0usize), (W as usize / 2, H as usize / 2)] {
+                    assert_rgba_close(
+                        read_pixel(&rb_resolve, &fp_resolve, x, y),
+                        exp_b,
+                        &format!("{name} ResolveSubresource ({x},{y})"),
+                    );
+                }
+            }
+        }
     }
 }

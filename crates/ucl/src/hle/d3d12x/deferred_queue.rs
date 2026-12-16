@@ -279,6 +279,15 @@ struct DeferredState {
     deferred_lists: HashMap<usize, usize>,
     /// Raw queue pointer -> count of `DeferredOp::Present` currently inside `IDXGISwapChain3::Present`.
     running_presents: HashMap<usize, usize>,
+    /// Raw queue pointer -> count of immediate (non-deferred) `present_now` calls currently inside
+    /// `try_begin_present_or_attach_token` .. `sc.Present` (or before handing off to
+    /// `DeferredOp::Present`).
+    present_in_flight: HashMap<usize, usize>,
+    /// Raw queue pointer -> frame tokens atomically attached while a deferred `Present`
+    /// (`running_presents > 0`) or immediate `Present` (`present_in_flight > 0`) was already
+    /// active on that queue. Drained and passed to `frame::mark_flipped` strictly AFTER
+    /// `sc.Present` returns (or moved into `DeferredOp::Present.extra_tokens` on handoff).
+    running_present_tokens: HashMap<usize, Vec<u64>>,
     /// Test-only `(queue_raw, fence_raw)` pairs held back from `ucl-defer-flush`, `poll_watchdog`,
     /// and unrelated signal wakes until `note_cpu_signal(fence_raw, _)` acquires `STATE`.
     #[cfg(test)]
@@ -544,21 +553,201 @@ pub(crate) fn wait_list_executed(list_raw: usize, timeout: Duration) -> WaitOutc
     WaitOutcome::Waited
 }
 
-/// Atomically wait for any actively executing deferred `Present` on `queue_raw` to return from
-/// DXGI and drop its swap-chain ref, then check under the same `STATE` lock whether another
-/// `Present` is still queued behind an unsatisfied wait on `queue_raw`.
+/// RAII guard returned by [`try_begin_present_or_attach_token`] when no `Present` is queued or
+/// actively executing on `queue_raw`.
 ///
-/// Returns `true` iff no deferred `Present` is running or queued on `queue_raw` so the caller
-/// (holding `present::PRESENTER`) may safely touch `IDXGISwapChain3` without TOCTOU races or
-/// stale `GetCurrentBackBufferIndex()` queries. When returning `false`, records the dropped
-/// Present in `PRESENT_DROPS` for the 2 s status line.
+/// Keeps `STATE.present_in_flight[queue_raw]` armed across the immediate present so any concurrent
+/// `try_begin_present_or_attach_token` atomically attaches its frame token to
+/// `STATE.running_present_tokens`, and either:
+/// - hands off the slot and any late-attached tokens into a queued `DeferredOp::Present` via
+///   [`Self::enqueue_deferred_present_if_held`] under a single `STATE` lock, OR
+/// - on drop (strictly after immediate `sc.Present` returns or on early error), drains
+///   `running_present_tokens`, calls `frame::mark_flipped` outside `STATE`, decrements
+///   `present_in_flight`, and notifies `DONE_CV`.
+pub(crate) struct PresentInFlightGuard {
+    queue_raw: usize,
+    armed: bool,
+}
+
+impl PresentInFlightGuard {
+    #[inline]
+    fn noop() -> Self {
+        Self { queue_raw: 0, armed: false }
+    }
+
+    /// If `queue` is currently held, atomically enqueue `DeferredOp::Present { sc, token, .. }`
+    /// (carrying along any tokens already attached to `running_present_tokens`) in strict FIFO
+    /// order and disarm this guard under the same `STATE` lock.
+    ///
+    /// Caller must hold `queue`'s `queue_submit` lease (shared with the preceding copy/signal).
+    /// Returns `true` when deferred (so `Drop` becomes a no-op and `ucl-defer-flush` owns
+    /// `sc.Present` + flipping every token); returns `false` when `queue` is not held (so the
+    /// caller executes immediate `sc.Present` and drops this guard strictly afterward).
+    pub(crate) fn enqueue_deferred_present_if_held(
+        &mut self,
+        queue: &ID3D12CommandQueue,
+        sc: &IDXGISwapChain3,
+        token: u64,
+    ) -> bool {
+        if !enabled() || HELD_QUEUE_COUNT.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let q_raw = queue.as_raw() as usize;
+        let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if !s.queues.contains_key(&q_raw) {
+            return false;
+        }
+        let handed_off = if self.armed && self.queue_raw == q_raw {
+            s.running_present_tokens.remove(&q_raw).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let backlog = s.queues.get_mut(&q_raw).unwrap();
+        backlog.push_op(DeferredOp::Present {
+            sc: SendSwapChain(sc.clone()),
+            token,
+            extra_tokens: handed_off,
+        });
+        backlog.queued_presents += 1;
+        DEFERRED_OPS.fetch_add(1, Ordering::Relaxed);
+        if self.armed && self.queue_raw == q_raw {
+            self.armed = false;
+            decrement_present_count_locked(&mut s, q_raw, false);
+            DONE_CV.notify_all();
+        }
+        true
+    }
+}
+
+impl Drop for PresentInFlightGuard {
+    fn drop(&mut self) {
+        if !self.armed || self.queue_raw == 0 {
+            return;
+        }
+        self.armed = false;
+        finish_in_flight_present(self.queue_raw, false);
+    }
+}
+
+fn decrement_present_count_locked(s: &mut DeferredState, q_raw: usize, is_deferred_running: bool) {
+    let map = if is_deferred_running {
+        &mut s.running_presents
+    } else {
+        &mut s.present_in_flight
+    };
+    if let Some(count) = map.get_mut(&q_raw) {
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            map.remove(&q_raw);
+        }
+    }
+}
+
+/// Complete an active deferred (`running_presents`) or immediate (`present_in_flight`) present on
+/// `q_raw`: when this is the last active present on `q_raw`, drain `running_present_tokens` and
+/// invoke `frame::mark_flipped` strictly OUTSIDE `STATE` BEFORE decrementing the count and
+/// notifying `DONE_CV`, so neither `frame::STATE` nor any `DONE_CV` waiter observes unflipped
+/// attached tokens.
+fn finish_in_flight_present(q_raw: usize, is_deferred_running: bool) {
+    loop {
+        let late_tokens: Option<Vec<u64>> = {
+            let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            let (cur, other) = if is_deferred_running {
+                (
+                    s.running_presents.get(&q_raw).copied().unwrap_or(0),
+                    s.present_in_flight.get(&q_raw).copied().unwrap_or(0),
+                )
+            } else {
+                (
+                    s.present_in_flight.get(&q_raw).copied().unwrap_or(0),
+                    s.running_presents.get(&q_raw).copied().unwrap_or(0),
+                )
+            };
+            if cur <= 1 && other == 0 {
+                if let Some(tokens) = s.running_present_tokens.remove(&q_raw) {
+                    if !tokens.is_empty() {
+                        Some(tokens)
+                    } else {
+                        decrement_present_count_locked(&mut s, q_raw, is_deferred_running);
+                        DONE_CV.notify_all();
+                        None
+                    }
+                } else {
+                    decrement_present_count_locked(&mut s, q_raw, is_deferred_running);
+                    DONE_CV.notify_all();
+                    None
+                }
+            } else {
+                decrement_present_count_locked(&mut s, q_raw, is_deferred_running);
+                DONE_CV.notify_all();
+                None
+            }
+        };
+        match late_tokens {
+            Some(tokens) => mark_present_tokens_flipped(0, &tokens),
+            None => return,
+        }
+    }
+}
+
+/// Atomically either begin a new present on `queue_raw` (returning a [`PresentInFlightGuard`]),
+/// OR — if a `DeferredOp::Present` is already queued in `queue_raw`'s backlog, actively executing
+/// in `running_presents`, or an immediate present already holds `present_in_flight` — attach
+/// `token` under the **same** `STATE` lock acquisition and return `None`.
+///
+/// Checking and attaching under a single `STATE` lock eliminates the TOCTOU window where
+/// `ucl-defer-flush` pops a queued `DeferredOp::Present` into `running_presents` between a
+/// separate check and attach call. Returning `None` guarantees `deferred_queue` owns `token` and
+/// will call `frame::mark_flipped(token)` strictly AFTER `sc.Present` returns (or on cancel).
+pub(crate) fn try_begin_present_or_attach_token(
+    queue_raw: usize,
+    token: u64,
+) -> Option<PresentInFlightGuard> {
+    if !enabled() || queue_raw == 0 {
+        return Some(PresentInFlightGuard::noop());
+    }
+    let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    // 1. Queued `DeferredOp::Present` in this queue's backlog: attach to the latest queued one.
+    if let Some(backlog) = s.queues.get_mut(&queue_raw) {
+        for op in backlog.ops.iter_mut().rev() {
+            if let DeferredOp::Present { extra_tokens, .. } = op {
+                if token != 0 {
+                    extra_tokens.push(token);
+                }
+                PRESENT_DROPS.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+        }
+    }
+    // 2. Actively executing deferred `Present` (`running_presents`) or immediate `Present`
+    //    (`present_in_flight`): attach onto `running_present_tokens` so it flips strictly after
+    //    that active `sc.Present` completes (or moves into a newly queued `DeferredOp::Present`).
+    if s.running_presents.get(&queue_raw).copied().unwrap_or(0) > 0
+        || s.present_in_flight.get(&queue_raw).copied().unwrap_or(0) > 0
+    {
+        if token != 0 {
+            s.running_present_tokens.entry(queue_raw).or_default().push(token);
+        }
+        PRESENT_DROPS.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    // 3. No queued or active present on `queue_raw`: arm `present_in_flight` and return guard.
+    *s.present_in_flight.entry(queue_raw).or_insert(0) += 1;
+    Some(PresentInFlightGuard { queue_raw, armed: true })
+}
+
+/// Legacy test helper: wait for any actively executing `Present` on `queue_raw`, then check
+/// whether a queued `Present` still sits behind an unsatisfied wait.
+#[cfg(test)]
 pub(crate) fn try_begin_present(queue_raw: usize) -> bool {
     if !enabled() || queue_raw == 0 {
         return true;
     }
     let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if s.running_presents.get(&queue_raw).copied().unwrap_or(0) > 0 {
+        if s.running_presents.get(&queue_raw).copied().unwrap_or(0) > 0
+            || s.present_in_flight.get(&queue_raw).copied().unwrap_or(0) > 0
+        {
             s = DONE_CV.wait(s).unwrap_or_else(|e| e.into_inner());
             continue;
         }
@@ -570,8 +759,8 @@ pub(crate) fn try_begin_present(queue_raw: usize) -> bool {
     }
 }
 
-/// Non-blocking form of [`try_begin_present`] for `ucl-window`'s `WM_TIMER` overlay refresh:
-/// returns `true` iff `queue_raw` is not held and has no actively executing deferred `Present`.
+/// Non-blocking check for `ucl-window`'s `WM_TIMER` overlay refresh: returns `true` iff
+/// `queue_raw` is not held and has no actively executing deferred or immediate `Present`.
 /// Never blocks on `DONE_CV` (preventing a `ucl-window` <-> `ucl-defer-flush` deadlock when DXGI
 /// `Present` sends synchronous messages to `hwnd`), and does not increment `PRESENT_DROPS`.
 pub(crate) fn try_begin_present_nonblocking(queue_raw: usize) -> bool {
@@ -582,31 +771,8 @@ pub(crate) fn try_begin_present_nonblocking(queue_raw: usize) -> bool {
         return false;
     };
     s.running_presents.get(&queue_raw).copied().unwrap_or(0) == 0
+        && s.present_in_flight.get(&queue_raw).copied().unwrap_or(0) == 0
         && !s.queues.contains_key(&queue_raw)
-}
-
-/// Attach `token` from a skipped overlapping `PresentX` (after [`try_begin_present`] returned
-/// `false`) onto the latest queued `DeferredOp::Present` for `queue_raw` so `frame::mark_flipped`
-/// fires only after that queued `Present` executes (or is cancelled).
-///
-/// Returns `true` if `token` was attached to a queued `DeferredOp::Present`, or `false` if no
-/// queued `Present` remained (e.g. it just started flushing between `try_begin_present` and
-/// attach), in which case the caller should fall back to `frame::mark_flipped(token)`.
-pub(crate) fn attach_skipped_present_token(queue_raw: usize, token: u64) -> bool {
-    if !enabled() || queue_raw == 0 || token == 0 || HELD_QUEUE_COUNT.load(Ordering::Acquire) == 0 {
-        return false;
-    }
-    let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(backlog) = s.queues.get_mut(&queue_raw) else {
-        return false;
-    };
-    for op in backlog.ops.iter_mut().rev() {
-        if let DeferredOp::Present { extra_tokens, .. } = op {
-            extra_tokens.push(token);
-            return true;
-        }
-    }
-    false
 }
 
 fn mark_present_tokens_flipped(token: u64, extra_tokens: &[u64]) {
@@ -621,7 +787,8 @@ fn mark_present_tokens_flipped(token: u64, extra_tokens: &[u64]) {
 }
 
 /// Cancel any still-queued `DeferredOp::Present` entries on `queue_raw` and wait for any running
-/// one to finish, releasing all `IDXGISwapChain3` clones before swap-chain replacement/destruction.
+/// or in-flight one to finish, releasing all `IDXGISwapChain3` clones before swap-chain
+/// replacement/destruction and ensuring no attached frame tokens are stranded.
 pub(crate) fn cancel_queued_presents_and_wait(queue_raw: usize) {
     if !enabled() || queue_raw == 0 {
         return;
@@ -650,10 +817,16 @@ pub(crate) fn cancel_queued_presents_and_wait(queue_raw: usize) {
     for (token, extra_tokens) in cancelled_tokens {
         mark_present_tokens_flipped(token, &extra_tokens);
     }
-    let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    while s.running_presents.get(&queue_raw).copied().unwrap_or(0) > 0 {
-        s = DONE_CV.wait(s).unwrap_or_else(|e| e.into_inner());
-    }
+    let stranded_tokens = {
+        let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        while s.running_presents.get(&queue_raw).copied().unwrap_or(0) > 0
+            || s.present_in_flight.get(&queue_raw).copied().unwrap_or(0) > 0
+        {
+            s = DONE_CV.wait(s).unwrap_or_else(|e| e.into_inner());
+        }
+        s.running_present_tokens.remove(&queue_raw).unwrap_or_default()
+    };
+    mark_present_tokens_flipped(0, &stranded_tokens);
 }
 
 /// Remove a fence from `gpu_submitted` (e.g. when a `Write64` cell discards its old fence).
@@ -1037,12 +1210,10 @@ pub(crate) unsafe fn submit_signal_raw(
     }
 }
 
-/// If `queue` is currently held, enqueue `DeferredOp::Present { sc, token, extra_tokens }` in
-/// strict FIFO order right after `present.rs`'s backbuffer copy and fence signal, returning
-/// `true`. Otherwise returns `false` so the caller runs `sc.Present` directly outside the
-/// queue lease.
-///
-/// Caller must hold `queue`'s `queue_submit` lease (shared with the preceding copy/signal).
+/// Test-only direct enqueue helper (production callers use
+/// [`PresentInFlightGuard::enqueue_deferred_present_if_held`] to atomically hand off
+/// `present_in_flight` and any late-attached tokens).
+#[cfg(test)]
 pub(crate) fn enqueue_present_with_token_if_held(
     queue: &ID3D12CommandQueue,
     sc: &IDXGISwapChain3,
@@ -1304,20 +1475,24 @@ fn execute_deferred_op(q_raw: usize, queue: &ID3D12CommandQueue, op: DeferredOp)
         DeferredOp::Present { sc, token, extra_tokens } => {
             struct RunningPresentGuard {
                 q_raw: usize,
+                token: u64,
+                extra_tokens: Vec<u64>,
             }
             impl Drop for RunningPresentGuard {
                 fn drop(&mut self) {
-                    let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(count) = s.running_presents.get_mut(&self.q_raw) {
-                        *count = count.saturating_sub(1);
-                        if *count == 0 {
-                            s.running_presents.remove(&self.q_raw);
-                        }
-                    }
-                    DONE_CV.notify_all();
+                    // Mark primary + queued-extra tokens flipped strictly AFTER `sc.Present`
+                    // returned, then drain and flip every token atomically attached to
+                    // `running_present_tokens` while `sc.Present` was in flight before
+                    // decrementing `running_presents` and notifying `DONE_CV`.
+                    mark_present_tokens_flipped(self.token, &self.extra_tokens);
+                    finish_in_flight_present(self.q_raw, true);
                 }
             }
-            let _present_guard = RunningPresentGuard { q_raw };
+            let _present_guard = RunningPresentGuard { q_raw, token, extra_tokens };
+            // Re-bind `sc` after `_present_guard` so even on unwind `sc` drops BEFORE
+            // `RunningPresentGuard` notifies `DONE_CV` (swap-chain resize/replacement observes
+            // the dropped COM ref immediately).
+            let sc = sc;
             let res = unsafe { run_deferred_present(|| sc.0.Present(0, DXGI_PRESENT(0)).ok()) };
             if let Err(e) = res {
                 static ERR_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -1326,10 +1501,7 @@ fn execute_deferred_op(q_raw: usize, queue: &ID3D12CommandQueue, op: DeferredOp)
                     crate::xlog_warn!("D3D12.X: deferred present failed ({e}; #{n})");
                 }
             }
-            mark_present_tokens_flipped(token, &extra_tokens);
             FLUSHED_OPS.fetch_add(1, Ordering::Relaxed);
-            // Release the `IDXGISwapChain3` clone BEFORE `RunningPresentGuard` notifies `DONE_CV`
-            // so swap-chain resize/replacement observes the dropped ref immediately.
             drop(sc);
         }
     }
@@ -1911,6 +2083,9 @@ pub(crate) mod test_hooks {
         let removed = {
             let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
             s.flush_hold.retain(|&(q, _)| q != queue_raw);
+            s.running_presents.remove(&queue_raw);
+            s.present_in_flight.remove(&queue_raw);
+            s.running_present_tokens.remove(&queue_raw);
             let r = s.queues.remove(&queue_raw);
             HELD_QUEUE_COUNT.store(s.queues.len(), Ordering::Release);
             DONE_CV.notify_all();
@@ -1931,6 +2106,27 @@ mod present_fastpath_tests {
     use super::*;
     use crate::hle::d3d12x::title_textures;
 
+    static PRESENT_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn flip_qpc_of(tok: u64) -> Option<i64> {
+        let mut count = 1u32;
+        let mut stats = [0u8; 0x28];
+        let hr = unsafe {
+            crate::hle::d3d12x::frame::frame_statistics_x(
+                std::ptr::null_mut(),
+                tok,
+                0,
+                &mut count,
+                stats.as_mut_ptr(),
+            )
+        };
+        if hr == 0 && count == 1 {
+            Some(i64::from_le_bytes(stats[0x18..0x20].try_into().unwrap()))
+        } else {
+            None
+        }
+    }
+
     #[test]
     fn deferred_present_executes_under_title_textures_own_work() {
         assert!(!title_textures::is_own_work());
@@ -1941,6 +2137,7 @@ mod present_fastpath_tests {
 
     #[test]
     fn try_begin_present_nonblocking_skips_running_present_without_blocking_or_counting_drop() {
+        let _tl = PRESENT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _en = test_hooks::ThreadEnableGuard::enable();
         let sentinel_q = 0xDEAD_BEEF_CAFE_0123usize;
         assert!(try_begin_present_nonblocking(sentinel_q));
@@ -1968,6 +2165,248 @@ mod present_fastpath_tests {
     }
 
     #[test]
+    fn try_begin_present_or_attach_token_attaches_to_immediate_present_in_flight_until_drop() {
+        let _tl = PRESENT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _en = test_hooks::ThreadEnableGuard::enable();
+        let sentinel_q = 0xDEAD_BEEF_CAFE_0456usize;
+        const TOK_IMM_1: u64 = 0x0000_D3FE_0201;
+        const TOK_IMM_2: u64 = 0x0000_D3FE_0202;
+
+        // Zero queue returns a no-op guard.
+        assert!(try_begin_present_or_attach_token(0, 1).is_some());
+
+        let guard = try_begin_present_or_attach_token(sentinel_q, 0)
+            .expect("idle queue must allow beginning immediate present");
+        assert!(!try_begin_present_nonblocking(sentinel_q));
+
+        // Concurrent callers racing an immediate present atomically attach onto
+        // `running_present_tokens` and stay unflipped until `PresentInFlightGuard` drops.
+        assert!(try_begin_present_or_attach_token(sentinel_q, TOK_IMM_1).is_none());
+        assert!(try_begin_present_or_attach_token(sentinel_q, TOK_IMM_2).is_none());
+        assert_eq!(flip_qpc_of(TOK_IMM_1), None);
+        assert_eq!(flip_qpc_of(TOK_IMM_2), None);
+
+        drop(guard);
+
+        let q1 = flip_qpc_of(TOK_IMM_1).expect("TOK_IMM_1 flipped when immediate present dropped");
+        let q2 = flip_qpc_of(TOK_IMM_2).expect("TOK_IMM_2 flipped when immediate present dropped");
+        assert!(q1 <= q2);
+        assert!(try_begin_present_nonblocking(sentinel_q));
+    }
+
+    #[test]
+    fn try_begin_present_or_attach_token_attaches_when_present_already_popped_into_running_presents() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC, D3D12_FENCE_FLAG_NONE,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+        };
+        use windows::Win32::Graphics::Dxgi::{
+            CreateDXGIFactory1, IDXGIFactory4, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+            DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WS_OVERLAPPEDWINDOW,
+        };
+
+        let _tl = PRESENT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _on = test_hooks::ThreadEnableGuard::enable();
+        let Ok(dev) = crate::gpu::agility::create_device(None, D3D_FEATURE_LEVEL_12_0) else {
+            return crate::gpu::recomp::runner::skip_test("no GPU");
+        };
+
+        unsafe {
+            let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+            let title: Vec<u16> = "ucl-defer-pop-between-test\0".encode_utf16().collect();
+            let hwnd_raw = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                title.as_ptr(),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                64,
+                64,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+            if hwnd_raw.is_null() {
+                return crate::gpu::recomp::runner::skip_test("headless session without HWND");
+            }
+            struct HwndGuard(windows_sys::Win32::Foundation::HWND);
+            impl Drop for HwndGuard {
+                fn drop(&mut self) {
+                    unsafe {
+                        let _ = DestroyWindow(self.0);
+                    }
+                }
+            }
+            let _hwnd_guard = HwndGuard(hwnd_raw);
+
+            let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory4>() else {
+                return crate::gpu::recomp::runner::skip_test("no DXGI factory");
+            };
+            let q0: ID3D12CommandQueue = dev
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .expect("q0");
+            let q1: ID3D12CommandQueue = dev
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .expect("q1");
+            let f_prod: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("f_prod");
+
+            let desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: 64,
+                Height: 64,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                Scaling: DXGI_SCALING_STRETCH,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                ..Default::default()
+            };
+            let Ok(sc1) = factory.CreateSwapChainForHwnd(
+                &q1,
+                windows::Win32::Foundation::HWND(hwnd_raw),
+                &desc,
+                None,
+                None,
+            ) else {
+                return crate::gpu::recomp::runner::skip_test("CreateSwapChainForHwnd unavailable");
+            };
+            let sc: IDXGISwapChain3 = sc1.cast().expect("IDXGISwapChain3");
+
+            struct DrainOnDrop {
+                dev: ID3D12Device,
+                queues: Vec<ID3D12CommandQueue>,
+            }
+            impl Drop for DrainOnDrop {
+                fn drop(&mut self) {
+                    unsafe {
+                        let Ok(f): windows::core::Result<ID3D12Fence> =
+                            self.dev.CreateFence(0, D3D12_FENCE_FLAG_NONE)
+                        else {
+                            return;
+                        };
+                        for (i, q) in self.queues.iter().enumerate() {
+                            let target = i as u64 + 1;
+                            if q.Signal(&f, target).is_ok() {
+                                let deadline = Instant::now() + Duration::from_secs(2);
+                                while f.GetCompletedValue() < target && Instant::now() < deadline {
+                                    std::thread::sleep(Duration::from_millis(2));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            struct CleanOnDrop {
+                fences: Vec<(ID3D12Fence, u64)>,
+                queues: Vec<usize>,
+            }
+            impl Drop for CleanOnDrop {
+                fn drop(&mut self) {
+                    for (f, v) in &self.fences {
+                        unsafe {
+                            let _ = f.Signal(*v);
+                        }
+                        note_cpu_signal(f.as_raw() as usize, *v);
+                    }
+                    for &q in &self.queues {
+                        let _ = wait_queue_unheld(q, Duration::from_secs(2));
+                        test_hooks::forget_queue(q);
+                        crate::hle::d3d12x::queue_submit::release(q, || 0);
+                    }
+                    test_hooks::prune_completed();
+                }
+            }
+            let _drain = DrainOnDrop { dev: dev.clone(), queues: vec![q0.clone(), q1.clone()] };
+            let _clean = CleanOnDrop {
+                fences: vec![(f_prod.clone(), 10)],
+                queues: vec![q0.as_raw() as usize, q1.as_raw() as usize],
+            };
+
+            let q1_raw = q1.as_raw() as usize;
+            const TOK_A: u64 = 101;
+            const TOK_B: u64 = 102;
+            const TOK_HANDOFF_A: u64 = 0x0000_D3FE_0301;
+            const TOK_HANDOFF_B: u64 = 0x0000_D3FE_0302;
+
+            // 1. Hold q1 behind unsatisfied f_prod >= 1 and enqueue present A (token = 101).
+            crate::hle::d3d12x::real::native_queue_wait(&q1, &f_prod, 1).expect("q1 wait 1");
+            let mut guard_a = try_begin_present_or_attach_token(q1_raw, TOK_A)
+                .expect("queue has no queued or running present yet");
+            assert!(
+                guard_a.enqueue_deferred_present_if_held(&q1, &sc, TOK_A),
+                "held queue must enqueue DeferredOp::Present A"
+            );
+            drop(guard_a);
+            assert_eq!(flip_qpc_of(TOK_A), None);
+
+            // 2. Force-pop present A out of q1's ops into running_presents (simulating the flush
+            //    worker mid-sc.Present right between a check and an attach).
+            let popped_present = {
+                let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+                let b = s.queues.get_mut(&q1_raw).expect("q1 held");
+                let op = b.ops.pop_back().expect("queued DeferredOp::Present A");
+                assert!(matches!(op, DeferredOp::Present { token: TOK_A, .. }));
+                b.queued_presents = b.queued_presents.saturating_sub(1);
+                assert_eq!(b.queued_presents, 0);
+                *s.running_presents.entry(q1_raw).or_insert(0) += 1;
+                op
+            };
+
+            // 3. Call try_begin_present_or_attach_token(q1, 102): must atomically attach to
+            //    running_present_tokens and return None, with NEITHER 101 nor 102 flipped yet.
+            let drops_before = PRESENT_DROPS.load(Ordering::Relaxed);
+            assert!(
+                try_begin_present_or_attach_token(q1_raw, TOK_B).is_none(),
+                "must attach token 102 while present A is already popped into running_presents"
+            );
+            assert!(PRESENT_DROPS.load(Ordering::Relaxed) >= drops_before + 1);
+            assert_eq!(flip_qpc_of(TOK_A), None);
+            assert_eq!(flip_qpc_of(TOK_B), None);
+
+            // 4. Complete present A: BOTH 101 and 102 must flip strictly AFTER sc.Present returns.
+            execute_deferred_op(q1_raw, &q1, popped_present);
+            let q_a = flip_qpc_of(TOK_A).expect("token 101 flipped after present A completed");
+            let q_b = flip_qpc_of(TOK_B).expect("token 102 flipped after present A completed");
+            assert!(q_a <= q_b);
+            {
+                let s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+                assert_eq!(s.running_presents.get(&q1_raw).copied().unwrap_or(0), 0);
+                assert!(s.running_present_tokens.get(&q1_raw).is_none_or(|v| v.is_empty()));
+            }
+
+            // 5. Verify PresentInFlightGuard -> DeferredOp::Present handoff preserves late-attached
+            //    tokens without prematurely flipping them on guard drop.
+            let mut guard_h = try_begin_present_or_attach_token(q1_raw, TOK_HANDOFF_A)
+                .expect("queue clear after present A completed");
+            assert!(try_begin_present_or_attach_token(q1_raw, TOK_HANDOFF_B).is_none());
+            assert!(guard_h.enqueue_deferred_present_if_held(&q1, &sc, TOK_HANDOFF_A));
+            drop(guard_h);
+            assert_eq!(flip_qpc_of(TOK_HANDOFF_A), None);
+            assert_eq!(flip_qpc_of(TOK_HANDOFF_B), None);
+
+            crate::hle::d3d12x::real::native_queue_signal(&q0, &f_prod, 1).expect("q0 signal 1");
+            assert!(wait_queue_unheld(q1_raw, Duration::from_secs(5)));
+            let q_ha = flip_qpc_of(TOK_HANDOFF_A).expect("TOK_HANDOFF_A flipped after deferred flush");
+            let q_hb = flip_qpc_of(TOK_HANDOFF_B).expect("TOK_HANDOFF_B flipped after deferred flush");
+            assert!(q_ha <= q_hb);
+        }
+    }
+
+    #[test]
     fn deferred_present_defers_primary_and_attached_tokens_until_after_execute() {
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
         use windows::Win32::Graphics::Direct3D12::{
@@ -1989,32 +2428,11 @@ mod present_fastpath_tests {
             CreateWindowExW, DestroyWindow, WS_OVERLAPPEDWINDOW,
         };
 
+        let _tl = PRESENT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _on = test_hooks::ThreadEnableGuard::enable();
-        // Unheld queue / zero token cannot attach.
-        assert!(!attach_skipped_present_token(0, 1));
-        assert!(!attach_skipped_present_token(0xDEAD_BEEF_0001, 0));
-        assert!(!attach_skipped_present_token(0xDEAD_BEEF_0001, 0x0000_D3FE_0099));
 
         let Ok(dev) = crate::gpu::agility::create_device(None, D3D_FEATURE_LEVEL_12_0) else {
             return crate::gpu::recomp::runner::skip_test("no GPU");
-        };
-        let flip_qpc_of = |tok: u64| -> Option<i64> {
-            let mut count = 1u32;
-            let mut stats = [0u8; 0x28];
-            let hr = unsafe {
-                crate::hle::d3d12x::frame::frame_statistics_x(
-                    std::ptr::null_mut(),
-                    tok,
-                    0,
-                    &mut count,
-                    stats.as_mut_ptr(),
-                )
-            };
-            if hr == 0 && count == 1 {
-                Some(i64::from_le_bytes(stats[0x18..0x20].try_into().unwrap()))
-            } else {
-                None
-            }
         };
 
         unsafe {
@@ -2193,25 +2611,23 @@ mod present_fastpath_tests {
 
             let bb_before = sc.GetCurrentBackBufferIndex();
             crate::hle::d3d12x::real::native_queue_wait(&q1, &f_prod, 1).expect("q1 wait 1");
-            assert!(
-                !attach_skipped_present_token(q1_raw, TOK_SKIP_1),
-                "cannot attach token before any DeferredOp::Present is queued"
-            );
+            let mut in_flight = try_begin_present_or_attach_token(q1_raw, TOK_MAIN)
+                .expect("must begin present before any DeferredOp::Present is queued");
             crate::hle::d3d12x::queue_submit::with(q1_raw, || {
                 crate::hle::d3d12x::real::native_queue_execute(&q1, &cl);
                 crate::hle::d3d12x::real::native_queue_signal(&q1, &f_copy, 1)
                     .expect("q1 copy signal");
                 assert!(
-                    enqueue_present_with_token_if_held(&q1, &sc, TOK_MAIN),
+                    in_flight.enqueue_deferred_present_if_held(&q1, &sc, TOK_MAIN),
                     "held queue must enqueue DeferredOp::Present with token"
                 );
             });
+            drop(in_flight);
             crate::hle::d3d12x::real::native_queue_signal(&q1, &f_after, 1)
                 .expect("q1 after signal");
 
-            assert!(!try_begin_present(q1_raw));
-            assert!(attach_skipped_present_token(q1_raw, TOK_SKIP_1));
-            assert!(attach_skipped_present_token(q1_raw, TOK_SKIP_2));
+            assert!(try_begin_present_or_attach_token(q1_raw, TOK_SKIP_1).is_none());
+            assert!(try_begin_present_or_attach_token(q1_raw, TOK_SKIP_2).is_none());
 
             // While deferred Execute + Present sit behind unsatisfied f_prod >= 1, none of the
             // tokens may be reported flipped and the copy must not have completed yet.
@@ -2248,14 +2664,19 @@ mod present_fastpath_tests {
             // Cancelled DeferredOp::Present must still release its tokens cleanly so
             // GetFrameStatisticsX cannot stall across queue switches/resizes.
             crate::hle::d3d12x::real::native_queue_wait(&q1, &f_prod, 2).expect("q1 wait 2");
-            assert!(enqueue_present_with_token_if_held(&q1, &sc, TOK_CANCEL));
-            assert!(attach_skipped_present_token(q1_raw, TOK_CANCEL_SKIP));
+            let mut in_flight_cancel = try_begin_present_or_attach_token(q1_raw, TOK_CANCEL)
+                .expect("must begin cancel present");
+            assert!(in_flight_cancel.enqueue_deferred_present_if_held(&q1, &sc, TOK_CANCEL));
+            drop(in_flight_cancel);
+            assert!(try_begin_present_or_attach_token(q1_raw, TOK_CANCEL_SKIP).is_none());
             assert_eq!(flip_qpc_of(TOK_CANCEL), None);
             assert_eq!(flip_qpc_of(TOK_CANCEL_SKIP), None);
             cancel_queued_presents_and_wait(q1_raw);
             assert!(flip_qpc_of(TOK_CANCEL).is_some());
             assert!(flip_qpc_of(TOK_CANCEL_SKIP).is_some());
-            assert!(!attach_skipped_present_token(q1_raw, TOK_CANCEL_SKIP));
+            let after_cancel = try_begin_present_or_attach_token(q1_raw, 0)
+                .expect("queue clear after cancel");
+            drop(after_cancel);
             crate::hle::d3d12x::real::native_queue_signal(&q0, &f_prod, 2).expect("q0 signal 2");
             assert!(wait_queue_unheld(q1_raw, Duration::from_secs(5)));
         }
