@@ -196,6 +196,33 @@ pub fn counts() -> (usize, u64) {
     (TEXTURES_LEN.load(Ordering::Relaxed), UPLOADS.load(Ordering::Relaxed))
 }
 
+/// Re-queue a deferred placed texture after out-of-band materialization (`MaterializeWhy::View`,
+/// `Copy`, `Barrier`, etc.) gave it a fresh uninitialized backing resource, ensuring the next
+/// `refresh` uploads its current CPU bytes instead of sampling recycled VRAM garbage.
+/// Leaf lock only (`TEXTURES`).
+pub(in crate::hle::d3d12x) fn requeue_materialized(placeholder_raw: usize) {
+    if placeholder_raw == 0 {
+        return;
+    }
+    let mut t = TEXTURES.lock().unwrap();
+    if let Some(e) = t.by_res.get_mut(&placeholder_raw) {
+        if e.cpu_backed && !e.gpu_written {
+            let was_pending = e.pending;
+            e.pending = true;
+            texture_upload::unknown(&e.known);
+            t.pending_res.insert(placeholder_raw);
+            if !was_pending {
+                adjust_pending(1);
+            }
+        }
+    } else if let Some(e) = t.shadowed.get_mut(&placeholder_raw) {
+        if e.cpu_backed && !e.gpu_written {
+            e.pending = true;
+            texture_upload::unknown(&e.known);
+        }
+    }
+}
+
 /// Periodic `UCL_ACTIVITY=1` histogram of live tracked committed sampled textures by size and reason.
 pub fn committed_histogram_line() -> Option<String> {
     if !super::memory_report::enabled() {

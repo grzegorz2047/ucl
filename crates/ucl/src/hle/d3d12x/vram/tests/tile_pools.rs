@@ -873,3 +873,46 @@ fn vram_compact_keeps_full_2s_cooling_under_local_pressure_and_packs_many_fuller
     );
     assert_eq!(pool.free_by_heap[0].len(), 58);
 }
+
+#[test]
+fn cooling_tiles_with_gpu_fence_proof_drain_on_completion_while_unfenced_keep_2s_fallback() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let t0 = Instant::now();
+    const P: u32 = 4;
+
+    let mut pool = TilePool::new();
+    pool.add_heap_at(0, P, true);
+    pool.add_heap_at(1, P, true);
+    let h0 = pool.take_batch(P as usize, Some(0), true, t0, P, || panic!("heap 0 fits")).unwrap();
+    let h1 = pool.take_batch(P as usize, Some(1), true, t0, P, || panic!("heap 1 fits")).unwrap();
+
+    // Push un-fenced heap 0 tiles FIRST, then fence-stamped heap 1 tiles BEHIND them.
+    for tile in h0 {
+        pool.push_cooling(tile, t0);
+    }
+    let completed = Arc::new(AtomicU64::new(0));
+    let proof = CoolingFence::from_test_atomic(Arc::clone(&completed), 7);
+    for tile in h1 {
+        pool.push_cooling_fenced(tile, t0, proof.clone());
+    }
+    assert_eq!(pool.fenced_cooling, P as usize);
+
+    // Fence not yet completed (6 < 7) and wall clock < 2 s: neither heap drains.
+    completed.store(6, Ordering::Release);
+    pool.drain_cooling(t0 + Duration::from_millis(10));
+    assert!(pool.reclaim_empty_heaps(0, P).is_empty());
+    assert_eq!(pool.fenced_cooling, P as usize);
+
+    // Fence completes (>= 7) at t0 + 11 ms: heap 1 drains IMMEDIATELY despite un-fenced heap 0
+    // ahead of it, while un-fenced heap 0 still waits the full 2 s COOL fallback.
+    completed.store(7, Ordering::Release);
+    pool.drain_cooling(t0 + Duration::from_millis(11));
+    assert_eq!(pool.fenced_cooling, 0);
+    assert_eq!(pool.reclaim_empty_heaps(0, P), vec![1]);
+
+    // Un-fenced heap 0 stays protected until exact 2 s COOL.
+    pool.drain_cooling(t0 + COOL - Duration::from_millis(1));
+    assert!(pool.reclaim_empty_heaps(0, P).is_empty());
+    pool.drain_cooling(t0 + COOL);
+    assert_eq!(pool.reclaim_empty_heaps(0, P), vec![0]);
+}

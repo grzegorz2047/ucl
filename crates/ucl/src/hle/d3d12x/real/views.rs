@@ -1649,7 +1649,9 @@ unsafe fn dev_create_srv_inner(
     let may_track_res = !res.is_null()
         && (super::super::vram::is_deferred(res as usize)
             || known_view_at
-            || (super::super::vram::budget_evict_enabled() && super::super::vram::is_placed_texture(res as usize))
+            || ((super::super::vram::budget_evict_enabled()
+                || super::super::vram::has_any_refused_mip_clamp())
+                && super::super::vram::is_placed_texture(res as usize))
             || view_at::tracks_resource(res as usize));
     let mut tracked_write_lock = if is_bvh || buf_delta_null || !may_track_res || slot.shared_srv == 0 {
         take_tracked_write_if_needed(&slot)
@@ -1717,19 +1719,21 @@ unsafe fn dev_create_srv_inner(
     // translated shaders declare every cube T# as a TextureCubeArray: a title's TEXTURECUBE
     // view becomes the cube array of that one cube (a dimension mismatch is undefined in D3D12)
     let cube = desc.as_ref().and_then(cube_as_cube_array);
-    let desc = cube.as_ref().map_or(desc, |v| v as *const _);
+    let base_desc = cube.as_ref().map_or(desc, |v| v as *const _);
     // Under VRAM pressure or after top-mip trimming, atomically clamp SRV minimum LOD and record
     // the resulting SRV's minimum readable mip before PC view creation, deferred tracking, and T#
     // emission so shaders never sample unmapped top mips and concurrent trimming cannot race.
-    let mut mip_clamped = if !res.is_null() && !buf_delta_null {
-        super::super::vram::prepare_and_note_srv_for_mip_trim(res as usize, desc.as_ref(), || {
+    let (mut mip_clamped, mut refused_mip_track) = if !res.is_null() && !buf_delta_null {
+        super::super::vram::prepare_and_note_srv_for_mip_trim_status(res as usize, base_desc.as_ref(), || {
             resource_desc_for_view(res, materialized_res.as_ref(), castable_fmt)
         })
     } else {
-        None
+        (None, false)
     };
-    let mut desc = mip_clamped.as_ref().map_or(desc, |v| v as *const _);
+    let mut desc = mip_clamped.as_ref().map_or(base_desc, |v| v as *const _);
+    let mut tracked_base_desc = base_desc;
     let mut late_alias_desc: Option<D3D12_SHADER_RESOURCE_VIEW_DESC> = None;
+    let mut late_tracked_alias_desc: Option<D3D12_SHADER_RESOURCE_VIEW_DESC> = None;
     let mut deferred_track = false;
     if buf_delta_null {
         let null_buf = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -1751,7 +1755,8 @@ unsafe fn dev_create_srv_inner(
                 let still_tracks = !res.is_null()
                     && (super::super::vram::is_deferred(res as usize)
                         || known_view_at
-                        || (super::super::vram::budget_evict_enabled()
+                        || ((super::super::vram::budget_evict_enabled()
+                            || super::super::vram::has_any_refused_mip_clamp())
                             && super::super::vram::is_placed_texture(res as usize))
                         || view_at::tracks_resource(res as usize));
                 tracked_write_lock = if !still_tracks {
@@ -1767,18 +1772,22 @@ unsafe fn dev_create_srv_inner(
             materialized_res = super::super::vram::materialized_resource(res as usize);
             castable_fmt = super::super::vram::castable_alias_format(res as usize);
             if let Some(afmt) = castable_fmt {
-                if let Some(filled) = fill_late_castable_srv_desc(desc.as_ref(), materialized_res.as_ref(), afmt, true) {
-                    desc = late_alias_desc.insert(filled) as *const _;
+                if let Some(filled) = fill_late_castable_srv_desc(tracked_base_desc.as_ref(), materialized_res.as_ref(), afmt, true) {
+                    tracked_base_desc = late_alias_desc.insert(filled) as *const _;
                 }
             }
             // Re-run atomic clamp + min-mip note against the newly materialized target in case
             // an upload or pressure trim ran while `tracked_write_lock` was released.
-            if let Some(clamped) = super::super::vram::prepare_and_note_srv_for_mip_trim(res as usize, desc.as_ref(), || {
-                resource_desc_for_view(res, materialized_res.as_ref(), castable_fmt)
-            }) {
-                mip_clamped = Some(clamped);
-                desc = mip_clamped.as_ref().unwrap() as *const _;
-            }
+            let (reclamped, refused_now) = super::super::vram::prepare_and_note_srv_for_mip_trim_status(
+                res as usize,
+                tracked_base_desc.as_ref(),
+                || resource_desc_for_view(res, materialized_res.as_ref(), castable_fmt),
+            );
+            refused_mip_track = refused_now;
+            desc = match reclamped {
+                Some(clamped) => mip_clamped.insert(clamped) as *const _,
+                None => tracked_base_desc,
+            };
             action = super::super::vram::resolve_deferred_for_srv(res as usize, desc.as_ref());
         }
         deferred_track = matches!(
@@ -1798,6 +1807,13 @@ unsafe fn dev_create_srv_inner(
                 if let Some(afmt) = castable_fmt {
                     if let Some(filled) = fill_late_castable_srv_desc(desc.as_ref(), Some(&real_res), afmt, true) {
                         desc = late_alias_desc.insert(filled) as *const _;
+                    }
+                    if refused_mip_track {
+                        if let Some(filled) = fill_late_castable_srv_desc(tracked_base_desc.as_ref(), Some(&real_res), afmt, true) {
+                            tracked_base_desc = late_tracked_alias_desc.insert(filled) as *const _;
+                        }
+                    } else {
+                        tracked_base_desc = desc;
                     }
                 }
                 f(this, real_res.as_raw(), desc, slot.pc_srv);
@@ -1857,7 +1873,8 @@ unsafe fn dev_create_srv_inner(
                 .unwrap_or(0) as u64;
             super::super::tiny_uav_probe::note_srv_texture(slot.index, res as usize, va, &rdesc, desc.as_ref());
         }
-        if let Some(t) = srv_tsharp_from_desc(slot.index, &rdesc, desc.as_ref()) {
+        let tracked_view_desc = if refused_mip_track { tracked_base_desc } else { desc };
+        if let Some(t) = srv_tsharp_from_desc(slot.index, &rdesc, tracked_view_desc.as_ref()) {
             super::super::console_heap::write(&slot, &t);
             #[cfg(test)]
             view_at::run_test_between_hit_and_track(res as usize);
@@ -1866,6 +1883,7 @@ unsafe fn dev_create_srv_inner(
                 && super::super::vram::srv_tracking_enabled()
                 && (known_view_at
                     || deferred_track
+                    || refused_mip_track
                     || view_at::tracks_resource(res as usize)
                     || (super::super::vram::budget_evict_enabled()
                         && super::super::vram::is_placed_texture(res as usize)));
@@ -1875,7 +1893,7 @@ unsafe fn dev_create_srv_inner(
                     this as usize,
                     res as usize,
                     &slot,
-                    desc.as_ref().copied(),
+                    tracked_view_desc.as_ref().copied(),
                     t,
                     known_view_at,
                     known_view_at,

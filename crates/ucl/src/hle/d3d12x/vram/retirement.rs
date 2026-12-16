@@ -871,9 +871,9 @@ pub(super) unsafe fn wait_device_queues_idle(
 /// Minimum non-local DXGI headroom (512 MiB) required to keep non-local `UPLOAD` staging pools
 /// warm during local-only VRAM pressure reclaim.
 pub(super) const NON_LOCAL_STAGING_KEEP_HEADROOM: u64 = 512 * 1024 * 1024;
-/// Minimum available physical host RAM (384 MiB) required to keep non-local `UPLOAD` staging pools
+/// Minimum available physical host RAM (768 MiB) required to keep non-local `UPLOAD` staging pools
 /// warm during local-only VRAM pressure reclaim.
-pub(super) const HOST_RAM_STAGING_KEEP_FLOOR: u64 = 384 * 1024 * 1024;
+pub(super) const HOST_RAM_STAGING_KEEP_FLOOR: u64 = 768 * 1024 * 1024;
 /// Warm idle reserved resources retained per device during local-only reclaim so streaming reuse
 /// is preserved instead of thrashing `CreateReservedResource`.
 pub(super) const RESERVED_POOL_LOCAL_KEEP: usize = 64;
@@ -969,7 +969,19 @@ pub(super) struct ReclaimWaitBudgets {
     pub(super) view_at_batch: usize,
 }
 
+#[cfg(test)]
 pub(super) const fn reclaim_wait_budgets(scope: ReclaimScope) -> ReclaimWaitBudgets {
+    reclaim_wait_budgets_for_cause(scope, ReclaimCause::SoftBudget)
+}
+
+/// Synchronous wait budgets tuned by [`ReclaimScope`] and [`ReclaimCause`]:
+/// background worker / OS-trim passes (`Worker` / `OsTrim`, never render thread) raise
+/// `queues_idle` from `10 ms` to `45 ms` (within an `80 ms` cap) so `force_reclaim_before_class`
+/// succeeds during heavy frames without ever stalling foreground title submissions.
+pub(super) const fn reclaim_wait_budgets_for_cause(
+    scope: ReclaimScope,
+    cause: ReclaimCause,
+) -> ReclaimWaitBudgets {
     if scope.trims_non_local() {
         ReclaimWaitBudgets {
             reclaim_views: std::time::Duration::from_millis(100),
@@ -983,6 +995,20 @@ pub(super) const fn reclaim_wait_budgets(scope: ReclaimScope) -> ReclaimWaitBudg
             post_late_release: std::time::Duration::from_millis(200),
             total_cap: None,
             view_at_batch: super::super::real::VIEW_AT_HARD_SWEEP_BATCH,
+        }
+    } else if matches!(cause, ReclaimCause::Worker | ReclaimCause::OsTrim) {
+        ReclaimWaitBudgets {
+            reclaim_views: std::time::Duration::from_millis(5),
+            reclaim_views_max_wall: std::time::Duration::from_millis(5),
+            mip_trim_queue_wait: std::time::Duration::from_millis(8),
+            pre_late_release: std::time::Duration::ZERO,
+            held_unmaps: std::time::Duration::from_millis(5),
+            pages_fence: std::time::Duration::from_millis(8),
+            queues_idle: std::time::Duration::from_millis(45),
+            retire_wait: None,
+            post_late_release: std::time::Duration::ZERO,
+            total_cap: Some(std::time::Duration::from_millis(80)),
+            view_at_batch: super::super::real::VIEW_AT_HARD_SWEEP_BATCH / 4,
         }
     } else {
         ReclaimWaitBudgets {
@@ -1425,6 +1451,46 @@ unsafe fn flush_late_release_with_cap(
 /// Returns local-VRAM bytes reclaimed directly by this pass (sealed pool/arena heaps, swept
 /// `view_at` textures, trimmed mips, sparse default pools, and default transient scratch).
 /// Never holds any lock across COM calls or waits.
+/// One-shot retroactive sparse-tile demotion sweep triggered on first entry into
+/// `local_pressure_active()` during VRAM reclaim. Collects live `vram` and `title_textures` VA
+/// spans (`>= 64 KiB`) strictly outside `sparse::STATE` (zero nested locks) and delegates to
+/// `sparse::demote_texture_tiles_batch` (which reuses `demote_texture_tiles_for`'s exact safety
+/// predicate `e.src == 0 && !pinned && !aliased && sent.all(None)`).
+static RETRO_SPARSE_DEMOTE_DONE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+unsafe fn maybe_run_retroactive_sparse_demote(dev_key: usize) {
+    if !local_budget::local_pressure_active()
+        || RETRO_SPARSE_DEMOTE_DONE.swap(true, std::sync::atomic::Ordering::AcqRel)
+    {
+        return;
+    }
+    let mut ranges: Vec<(usize, usize)> = {
+        let g = PAGES.lock().unwrap();
+        g.get(&dev_key)
+            .and_then(Option::as_ref)
+            .map(|p| {
+                p.targets
+                    .values()
+                    .filter_map(|t| {
+                        let bytes = t.console_bytes.unwrap_or(t.total as u64 * PAGE as u64);
+                        let bytes = usize::try_from(bytes).ok()?;
+                        (t.va != 0 && bytes >= PAGE).then_some((t.va, bytes))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let (gpu_owned, sampled) = super::super::title_textures::placed_texture_ranges_snapshot();
+    ranges.extend(gpu_owned.into_iter().filter(|&(va, len)| va != 0 && len >= PAGE));
+    ranges.extend(sampled.into_iter().filter(|&(va, len)| va != 0 && len >= PAGE));
+    if !ranges.is_empty() {
+        ranges.sort_unstable();
+        ranges.dedup();
+        let _ = super::super::sparse::demote_texture_tiles_batch(&ranges);
+    }
+}
+
 pub(super) unsafe fn reclaim_under_pressure_scoped_with_cause(
     dev: &ID3D12Device,
     dev_key: usize,
@@ -1436,9 +1502,12 @@ pub(super) unsafe fn reclaim_under_pressure_scoped_with_cause(
     if cause == ReclaimCause::Oom {
         OOM_RECLAIMS_RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
+    if scope.local {
+        maybe_run_retroactive_sparse_demote(dev_key);
+    }
     let hard = local_budget::hard_reclaim_enabled();
     let reclaim_non_local = scope.trims_non_local();
-    let budgets = reclaim_wait_budgets(scope);
+    let budgets = reclaim_wait_budgets_for_cause(scope, cause);
     let total_deadline = budgets.total_cap.map(|cap| std::time::Instant::now() + cap);
     // Wake the dedicated failed-retirement retry worker right at the start of OOM recovery so any
     // pending retry overlaps Steps 0-2 and can unblock Steps 3-4 of this same call. Never runs
@@ -1586,11 +1655,9 @@ pub(super) unsafe fn reclaim_under_pressure_scoped_with_cause(
                         let heaps = if pages_done && queues_done {
                             pages.force_reclaim_before_class(barrier_cutoff)
                         } else {
-                            let fallback_idle = if hard {
+                            let fallback_idle = if hard || local_budget::local_pressure_active() {
                                 HARD_IDLE
-                            } else if local_budget::local_over_budget_active()
-                                || local_budget::local_pressure_active()
-                            {
+                            } else if local_budget::local_over_budget_active() {
                                 SOFT_OVER_BUDGET_IDLE
                             } else {
                                 IDLE
@@ -1843,7 +1910,7 @@ pub(in crate::hle::d3d12x) unsafe fn before_execute(queue: &ID3D12CommandQueue) 
     if let Some(started) = poll_started {
         measured.unmap_poll = started.elapsed();
     }
-    let hard = local_budget::hard_reclaim_active();
+    let hard = local_budget::hard_reclaim_active() || local_budget::local_pressure_active();
     let over_local =
         local_budget::local_over_budget_active() || local_budget::local_pressure_active();
     let dmem = super::super::governor::level();

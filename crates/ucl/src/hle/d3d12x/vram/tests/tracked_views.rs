@@ -1280,3 +1280,72 @@ fn quiescent_epochs_wait_condvar_wake_writer_fair_drain_and_abort() {
     assert!(t_abort.elapsed() < Duration::from_millis(100), "should_abort must return immediately");
     assert_eq!(epochs.lock().unwrap().draining, 0);
 }
+
+#[test]
+fn tracked_srv_rewrite_keeps_temporarily_refused_clamped_slots_until_unclamped() {
+    struct Cleanup {
+        saved: Option<TrackedSrvs>,
+        prev_enabled: bool,
+    }
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            *TRACKED_SRVS.lock().unwrap() = self.saved.take();
+            SRV_TRACKING_FOR_TEST.store(self.prev_enabled, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    let _vram = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _cleanup = Cleanup {
+        saved: TRACKED_SRVS.lock().unwrap().take(),
+        prev_enabled: SRV_TRACKING_FOR_TEST.swap(true, std::sync::atomic::Ordering::Relaxed),
+    };
+
+    let res = 0x5555_1000usize;
+    let slot_clamped = srv_slot(199, 0);
+    let slot_clean = srv_slot(199, 1);
+    let mut tracked = TrackedSrvs::default();
+    tracked.write(slot_clamped, Some(tracked_entry(res, 0x10)));
+    tracked.write(slot_clean, Some(tracked_entry(res + 0x100, 0x20)));
+    let snap_clamped = tracked.by_slot[&slot_clamped];
+    let snap_clean = tracked.by_slot[&slot_clean];
+    *TRACKED_SRVS.lock().unwrap() = Some(tracked);
+
+    // Pass 1 (remove_after = true): slot_clamped receives a temporary refused_min_mip clamp and
+    // is added to keep_slots -> MUST remain in TRACKED_SRVS; slot_clean is removed immediately.
+    let res1 = run_exact_tracked_srv_mutations_locked_keeping(
+        vec![(slot_clamped, snap_clamped.generation), (slot_clean, snap_clean.generation)],
+        |slot, _| {
+            let s = if slot == slot_clamped { snap_clamped } else { snap_clean };
+            Some((s, (), ()))
+        },
+        |_| vec![Some(snap_clamped.words), Some(snap_clean.words)],
+        true,
+        |valid, keep| {
+            assert_eq!(valid.len(), 2);
+            keep.insert((slot_clamped, snap_clamped.generation));
+            valid.len()
+        },
+    );
+    assert_eq!(res1, Some(2));
+    {
+        let g = TRACKED_SRVS.lock().unwrap();
+        let t = g.as_ref().unwrap();
+        assert!(t.by_slot.contains_key(&slot_clamped), "temporarily refused-clamped slot must remain tracked");
+        assert!(!t.by_slot.contains_key(&slot_clean), "unclamped slot must be removed when remove_after=true");
+    }
+
+    // Pass 2 (after retry clears refused_min_mip == 0): keep_slots stays empty -> slot_clamped is
+    // rewritten back to unclamped ResourceMinLODClamp and cleanly removed from TRACKED_SRVS.
+    let res2 = run_exact_tracked_srv_mutations_locked_keeping(
+        vec![(slot_clamped, snap_clamped.generation)],
+        |_, _| Some((snap_clamped, (), ())),
+        |_| vec![Some(snap_clamped.words)],
+        true,
+        |valid, _keep| valid.len(),
+    );
+    assert_eq!(res2, Some(1));
+    assert!(
+        !TRACKED_SRVS.lock().unwrap().as_ref().unwrap().by_slot.contains_key(&slot_clamped),
+        "slot must be removed once temporary refused clamp clears"
+    );
+}

@@ -445,14 +445,19 @@ pub(super) fn two_pass_full(cap: u64, total_cap: u64) -> String {
 }
 
 /// Cap two-pass buffers dynamically to 25% of remaining local VRAM headroom, with a card-scaled
-/// floor `(local_budget / 32).clamp(256 MiB, 512 MiB)` and a `min(local_budget / 4, 2048 MiB)`
-/// ceiling. Falls back to 1024 MiB when DXGI budget is unknown.
+/// floor (`64 MiB` on `< 6.5 GiB` tight-VRAM GPUs, `(local_budget / 32).clamp(256 MiB, 512 MiB)`
+/// on larger GPUs) and a `min(local_budget / 4, 2048 MiB)` ceiling. Falls back to 1024 MiB when
+/// DXGI budget is unknown.
 pub(super) fn budget_two_pass_cap(non_two_pass_used: u64, local_budget: u64) -> u64 {
     if local_budget == 0 {
         return 1024 << 20;
     }
     let ceiling = (local_budget / 4).min(2048 << 20);
-    let floor = (local_budget / 32).clamp(256 << 20, 512 << 20).min(ceiling);
+    let floor = if local_budget < super::super::vram::TIGHT_VRAM_BUDGET_BYTES {
+        (64 << 20).min(ceiling)
+    } else {
+        (local_budget / 32).clamp(256 << 20, 512 << 20).min(ceiling)
+    };
     (local_budget.saturating_sub(non_two_pass_used) / 4).clamp(floor, ceiling)
 }
 

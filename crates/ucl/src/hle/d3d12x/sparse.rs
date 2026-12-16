@@ -42,9 +42,9 @@ const POOL_TILES: u32 = 64;
 /// tiles decommitted while no title work was submitted that stay mapped (`State::parked`) before
 /// they are unmapped together: 256 MB of video memory
 const PARKED_MAX: usize = 4096;
-/// clamped `State::parked` cap (`32 MB`) under active local VRAM pressure so idle parked tiles
+/// clamped `State::parked` cap (`8 MB`) under active local VRAM pressure so idle parked tiles
 /// unmap and return to OS budget promptly instead of hoarding 256 MB during a VRAM cliff.
-const PARKED_MAX_PRESSURE: usize = 512;
+const PARKED_MAX_PRESSURE: usize = 128;
 /// tiles waiting for their mapping call (`State::pending`) before they are sent at once: 256 MB
 const PENDING_MAX: usize = 4096;
 /// a pool tile freed is not reused before this (`State::cooling`): work the title submitted
@@ -55,7 +55,7 @@ const COOL: std::time::Duration = std::time::Duration::from_secs(2);
 /// already proven completion of all sparse and title queue work submitted before unmap.
 const COOL_PRESSURE: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// Active `State::parked` unmap threshold: clamps `4096` (256 MB) -> `512` (32 MB) under local pressure.
+/// Active `State::parked` unmap threshold: clamps `4096` (256 MB) -> `128` (8 MB) under local pressure.
 #[inline]
 pub(super) const fn effective_parked_max(local_pressure: bool) -> usize {
     if local_pressure { PARKED_MAX_PRESSURE } else { PARKED_MAX }
@@ -190,9 +190,10 @@ static HAS_DEMOTED_LAZY: AtomicBool = AtomicBool::new(false);
 /// Policy for demoting strictly-contained, unpinned, never-CPU-written sparse tiles under newly
 /// placed `vram` textures back to `LAZY`:
 /// - `UCL_SPARSE_DEMOTE_TEXTURES=0` -> `Never`
-/// - `UCL_SPARSE_DEMOTE_TEXTURES=1` or Wine -> `Always`
-/// - Native Windows unset -> `UnderHardPressure` (engages only while `UCL_HARD_VRAM_RECLAIM` hard
-///   over-budget pressure is active, avoiding steady-state placement overhead when VRAM is healthy).
+/// - `UCL_SPARSE_DEMOTE_TEXTURES=1`, Wine, or tight local VRAM (`< 6.5 GiB`) -> `Always`
+/// - Native Windows with ample VRAM unset -> `UnderHardPressure` (engages only while
+///   `UCL_HARD_VRAM_RECLAIM` hard over-budget pressure is active, avoiding steady-state placement
+///   overhead when VRAM is healthy).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum DemoteTexturesPolicy {
     Never,
@@ -200,13 +201,25 @@ pub(super) enum DemoteTexturesPolicy {
     UnderHardPressure,
 }
 
-pub(super) fn demote_textures_policy_for(env: Option<&str>, under_wine: bool) -> DemoteTexturesPolicy {
+pub(super) fn demote_textures_policy_for_budget(
+    env: Option<&str>,
+    under_wine: bool,
+    local_vram_budget: Option<u64>,
+) -> DemoteTexturesPolicy {
     match env.map(str::trim) {
         Some("0") => DemoteTexturesPolicy::Never,
         Some("1") => DemoteTexturesPolicy::Always,
         _ if under_wine => DemoteTexturesPolicy::Always,
+        _ if local_vram_budget.is_some_and(|b| b > 0 && b < super::vram::TIGHT_VRAM_BUDGET_BYTES) => {
+            DemoteTexturesPolicy::Always
+        }
         _ => DemoteTexturesPolicy::UnderHardPressure,
     }
+}
+
+#[cfg(test)]
+pub(super) fn demote_textures_policy_for(env: Option<&str>, under_wine: bool) -> DemoteTexturesPolicy {
+    demote_textures_policy_for_budget(env, under_wine, None)
 }
 
 pub(super) const fn demote_textures_active_for(policy: DemoteTexturesPolicy, hard_pressure: bool) -> bool {
@@ -218,26 +231,27 @@ pub(super) const fn demote_textures_active_for(policy: DemoteTexturesPolicy, har
 }
 
 /// Whether sparse tiles strictly covered by placed `vram` textures should be demoted back to
-/// `LAZY` at baseline (default ON under Wine where unified RAM/VRAM is tight; opt-out
-/// `UCL_SPARSE_DEMOTE_TEXTURES=0`, opt-in `=1` on native Windows).
+/// `LAZY` at baseline (default ON under Wine or tight `< 6.5 GiB` VRAM; opt-out
+/// `UCL_SPARSE_DEMOTE_TEXTURES=0`, opt-in `=1` on native Windows with ample VRAM).
 #[cfg(test)]
 fn demote_textures_enabled_for(env: Option<&str>, under_wine: bool) -> bool {
     demote_textures_active_for(demote_textures_policy_for(env, under_wine), false)
 }
 
-/// Pure helper for [`may_demote`]: requires `bytes >= TILE`, healthy host physical RAM
-/// (`!host_phys_low`), and either explicit `Always` policy or hard/over-budget local VRAM
-/// pressure (`hard_reclaim || (compact && local_over_budget)`), never early `local_pressure_active()`.
+/// Pure helper for [`may_demote`]: requires `bytes >= TILE` and either explicit `Always` policy
+/// or hard/over-budget local VRAM pressure (`hard_reclaim || (compact && local_over_budget)`),
+/// never early `local_pressure_active()`. Demoting duplicate sparse tiles FREES VRAM and WDDM
+/// commit, so it remains enabled even when `host_phys_low` is true.
 pub(super) const fn may_demote_with(
     bytes: usize,
     policy: DemoteTexturesPolicy,
     hard_reclaim: bool,
     compact: bool,
     local_over_budget: bool,
-    host_phys_low: bool,
+    _host_phys_low: bool,
 ) -> bool {
     let pressure = hard_reclaim || (compact && local_over_budget);
-    bytes >= TILE && !host_phys_low && demote_textures_active_for(policy, pressure)
+    bytes >= TILE && demote_textures_active_for(policy, pressure)
 }
 
 /// Whether `demote_texture_tiles` can do anything for a texture of `bytes`: to ask before its
@@ -253,14 +267,38 @@ pub(super) fn may_demote(bytes: usize) -> bool {
     )
 }
 
-fn demote_textures_policy() -> DemoteTexturesPolicy {
-    static POLICY: std::sync::OnceLock<DemoteTexturesPolicy> = std::sync::OnceLock::new();
-    *POLICY.get_or_init(|| {
-        demote_textures_policy_for(
-            std::env::var("UCL_SPARSE_DEMOTE_TEXTURES").ok().as_deref(),
-            crate::util::under_wine(),
-        )
-    })
+pub(super) fn demote_textures_policy() -> DemoteTexturesPolicy {
+    static ENV_POLICY: std::sync::OnceLock<Option<DemoteTexturesPolicy>> = std::sync::OnceLock::new();
+    if let Some(explicit) = *ENV_POLICY.get_or_init(|| {
+        match std::env::var("UCL_SPARSE_DEMOTE_TEXTURES").ok().as_deref().map(str::trim) {
+            Some("0") => Some(DemoteTexturesPolicy::Never),
+            Some("1") => Some(DemoteTexturesPolicy::Always),
+            _ if crate::util::under_wine() => Some(DemoteTexturesPolicy::Always),
+            _ => None,
+        }
+    }) {
+        return explicit;
+    }
+    // Cache the resolved adapter policy once DXGI reports a non-zero local budget (avoiding
+    // locking in `UnderHardPressure` before the D3D12 device/adapter exists on tight GPUs).
+    static RESOLVED: AtomicU8 = AtomicU8::new(0);
+    match RESOLVED.load(Ordering::Acquire) {
+        1 => return DemoteTexturesPolicy::Always,
+        2 => return DemoteTexturesPolicy::UnderHardPressure,
+        _ => {}
+    }
+    let budget = super::memory_report::local_vram_budget_for(None);
+    let policy = demote_textures_policy_for_budget(None, false, budget);
+    if budget.is_some_and(|b| b > 0) {
+        RESOLVED.store(
+            match policy {
+                DemoteTexturesPolicy::Always => 1,
+                _ => 2,
+            },
+            Ordering::Release,
+        );
+    }
+    policy
 }
 
 /// Tile-aligned range `[first, end)` strictly contained inside `[va, va + bytes)`.
@@ -1582,7 +1620,7 @@ pub use commit::{
 };
 #[cfg(test)]
 pub(crate) use commit::{set_before_decommitted_hook, is_tile_committed_for_test};
-pub(super) use commit::demote_texture_tiles;
+pub(super) use commit::{demote_texture_tiles, demote_texture_tiles_batch};
 
 mod page_views;
 use page_views::*;
@@ -1607,7 +1645,7 @@ mod readbacks;
 use readbacks::*;
 pub use readbacks::{readback_after_execute, readbacks_async, settle_readbacks, settle_readbacks_try, settle_readbacks_within, readback_now};
 pub(crate) use readbacks::trim_readback_pool_under_pressure;
-pub(super) use readbacks::{IMM_KEEP_MAX, TrackedWriteGuard, pc_execute};
+pub(super) use readbacks::{IMM_KEEP_MAX, TrackedWriteGuard, drain_rb_pool, pc_execute};
 
 mod submit;
 use submit::*;

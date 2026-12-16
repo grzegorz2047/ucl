@@ -1934,7 +1934,7 @@ fn parse_residency_headroom_and_resolve_config() {
         resolve_config(Some("7400"), None),
         BudgetConfig {
             local_bytes: Some(7400 * MB),
-            local_os_margin_bytes: None, total_headroom_bytes: Some(512 * MB),
+            local_os_margin_bytes: None, local_os_margin_auto: false, total_headroom_bytes: Some(512 * MB),
         }
     );
 
@@ -1949,14 +1949,14 @@ fn parse_residency_headroom_and_resolve_config() {
         resolve_config(Some("7400"), Some("bogus")),
         BudgetConfig {
             local_bytes: Some(7400 * MB),
-            local_os_margin_bytes: None, total_headroom_bytes: Some(512 * MB),
+            local_os_margin_bytes: None, local_os_margin_auto: false, total_headroom_bytes: Some(512 * MB),
         }
     );
 
     // UCL_LOCAL_BUDGET unset + explicit headroom -> standalone total-residency ceiling active.
     assert_eq!(
         resolve_config(None, Some("768")),
-        BudgetConfig { local_bytes: None, local_os_margin_bytes: None, total_headroom_bytes: Some(768 * MB) }
+        BudgetConfig { local_bytes: None, local_os_margin_bytes: None, local_os_margin_auto: false, total_headroom_bytes: Some(768 * MB) }
     );
     assert!(resolve_config(None, Some("768")).is_active());
 }
@@ -1965,7 +1965,7 @@ fn parse_residency_headroom_and_resolve_config() {
 fn total_residency_ceiling_pure_boundaries_and_realps3c_cliff() {
     let cfg = BudgetConfig {
         local_bytes: Some(7400 * MB),
-        local_os_margin_bytes: None, total_headroom_bytes: Some(512 * MB),
+        local_os_margin_bytes: None, local_os_margin_auto: false, total_headroom_bytes: Some(512 * MB),
     };
     let heap = 16 * MB;
     // Exact OS budgets on the 6 GiB laptop GPU: local 5226 MB + non-local 7395 MB = 12621 MB.
@@ -2032,7 +2032,7 @@ fn total_residency_ceiling_pure_boundaries_and_realps3c_cliff() {
         None,
         "missing non_local_os_budget must skip total check while local < UCL_LOCAL_BUDGET"
     );
-    let standalone_cfg = BudgetConfig { local_bytes: None, local_os_margin_bytes: None, total_headroom_bytes: Some(512 * MB) };
+    let standalone_cfg = BudgetConfig { local_bytes: None, local_os_margin_bytes: None, local_os_margin_auto: false, total_headroom_bytes: Some(512 * MB) };
     assert_eq!(
         check_ceilings(missing_nl, heap, standalone_cfg),
         None,
@@ -2094,7 +2094,7 @@ fn total_residency_tracker_note_alloc_reclaim_and_status_line() {
     let t0 = Instant::now();
     let cfg = BudgetConfig {
         local_bytes: Some(7400 * MB),
-        local_os_margin_bytes: None, total_headroom_bytes: Some(512 * MB),
+        local_os_margin_bytes: None, local_os_margin_auto: false, total_headroom_bytes: Some(512 * MB),
     };
     let heap = 32 * MB;
     let sample = |local_mb: u64, nl_mb: u64| MemorySample {
@@ -2155,7 +2155,7 @@ fn total_residency_tracker_note_alloc_reclaim_and_status_line() {
     );
 
     // Standalone total-only config (`local_bytes: None`) formats `budget none` cleanly.
-    let total_only = BudgetConfig { local_bytes: None, local_os_margin_bytes: None, total_headroom_bytes: Some(512 * MB) };
+    let total_only = BudgetConfig { local_bytes: None, local_os_margin_bytes: None, local_os_margin_auto: false, total_headroom_bytes: Some(512 * MB) };
     let line2 = tracker
         .status_line(
             total_only,
@@ -2348,7 +2348,7 @@ fn pending_remaps_recover_via_worker_timer_on_non_local_drop() {
         };
         let cfg = LocalBudgetConfig {
             local_bytes: Some(7400 * MB),
-            local_os_margin_bytes: None, total_headroom_bytes: Some(512 * MB),
+            local_os_margin_bytes: None, local_os_margin_auto: false, total_headroom_bytes: Some(512 * MB),
         };
         let nl_q = Arc::clone(&nl_mb);
         let _budget = set_test_residency_budget(
@@ -2445,7 +2445,7 @@ fn alloc_pool_heap_refuses_on_total_residency_even_when_local_under_local_budget
 
     let cfg = LocalBudgetConfig {
         local_bytes: Some(7400 * MB),
-        local_os_margin_bytes: None, total_headroom_bytes: Some(512 * MB),
+        local_os_margin_bytes: None, local_os_margin_auto: false, total_headroom_bytes: Some(512 * MB),
     };
     let lq = Arc::clone(&local_mb);
     let nq = Arc::clone(&nl_mb);
@@ -2617,7 +2617,7 @@ fn gpu_two_queue_residency_cliff_ceiling_prevents_wedge() {
         reset_global_local_budget_for_test();
         let cfg = LocalBudgetConfig {
             local_bytes: None,
-            local_os_margin_bytes: None, total_headroom_bytes: Some(HEADROOM_MB * MB),
+            local_os_margin_bytes: None, local_os_margin_auto: false, total_headroom_bytes: Some(HEADROOM_MB * MB),
         };
         let _budget = set_test_residency_budget(cfg, None);
         let _no_reclaim = set_test_residency_reclaim_hook(|_, before, _| Some(before));
@@ -2846,7 +2846,7 @@ fn tracker_in_flight_reservation_blocks_local_and_total_overshoot_and_commits_wi
     let mut total_tracker = LocalBudgetTracker::new();
     let total_cfg = BudgetConfig {
         local_bytes: Some(7400 * MB),
-        local_os_margin_bytes: None, total_headroom_bytes: Some(512 * MB),
+        local_os_margin_bytes: None, local_os_margin_auto: false, total_headroom_bytes: Some(512 * MB),
     };
     let sample = MemorySample {
         local_usage: 6800 * MB,
@@ -2984,7 +2984,7 @@ fn budget_reservation_raii_blocks_total_residency_overshoot_and_recovers_on_drop
 
     let cfg = LocalBudgetConfig {
         local_bytes: Some(7400 * MB),
-        local_os_margin_bytes: None, total_headroom_bytes: Some(512 * MB),
+        local_os_margin_bytes: None, local_os_margin_auto: false, total_headroom_bytes: Some(512 * MB),
     };
     let sample = LocalBudgetMemorySample {
         local_usage: 6800 * MB,
@@ -3211,7 +3211,7 @@ fn hard_vram_reclaim_env_parsing_and_disable_toggle() {
 
     let cfg = BudgetConfig {
         local_bytes: Some(7400 * MB),
-        local_os_margin_bytes: None, total_headroom_bytes: Some(512 * MB),
+        local_os_margin_bytes: None, local_os_margin_auto: false, total_headroom_bytes: Some(512 * MB),
     };
     let severe = MemorySample {
         local_usage: 7086 * MB,
@@ -3235,14 +3235,14 @@ fn hard_vram_reclaim_env_parsing_and_disable_toggle() {
 fn hard_pressure_boundaries_local_over_os_budget_and_proactive_total_margin() {
     let default_cfg = BudgetConfig {
         local_bytes: Some(7400 * MB),
-        local_os_margin_bytes: None, total_headroom_bytes: Some(512 * MB),
+        local_os_margin_bytes: None, local_os_margin_auto: false, total_headroom_bytes: Some(512 * MB),
     };
     assert_eq!(proactive_total_margin_bytes(BudgetConfig::disabled()), PROACTIVE_TOTAL_MARGIN_BYTES);
     assert_eq!(proactive_total_margin_bytes(default_cfg), 768 * MB);
     assert_eq!(
         proactive_total_margin_bytes(BudgetConfig {
             local_bytes: None,
-            local_os_margin_bytes: None, total_headroom_bytes: Some(128 * MB),
+            local_os_margin_bytes: None, local_os_margin_auto: false, total_headroom_bytes: Some(128 * MB),
         }),
         PROACTIVE_TOTAL_MARGIN_BYTES,
         "small headroom must still keep at least 768 MiB proactive margin"
@@ -3250,7 +3250,7 @@ fn hard_pressure_boundaries_local_over_os_budget_and_proactive_total_margin() {
     assert_eq!(
         proactive_total_margin_bytes(BudgetConfig {
             local_bytes: None,
-            local_os_margin_bytes: None, total_headroom_bytes: Some(1024 * MB),
+            local_os_margin_bytes: None, local_os_margin_auto: false, total_headroom_bytes: Some(1024 * MB),
         }),
         1024 * MB + PROACTIVE_EXTRA_HEADROOM_BYTES,
         "large headroom must engage 256 MiB ahead of configured ceiling"
@@ -3472,7 +3472,7 @@ fn default_coverage_and_l0_fallback_policy_and_kill_switches() {
     // OS total residency ceiling boundary: 5226 + 7395 - 512 = 12109 MB.
     let cfg = BudgetConfig {
         local_bytes: Some(5000 * MB),
-        local_os_margin_bytes: None, total_headroom_bytes: Some(512 * MB),
+        local_os_margin_bytes: None, local_os_margin_auto: false, total_headroom_bytes: Some(512 * MB),
     };
     let sample = MemorySample {
         local_usage: 5100 * MB,
@@ -3502,7 +3502,7 @@ fn tracker_note_fallback_l0_updates_non_local_and_note_default_alloc_wakes_recla
     let t0 = Instant::now();
     let cfg = BudgetConfig {
         local_bytes: Some(5000 * MB),
-        local_os_margin_bytes: None, total_headroom_bytes: Some(512 * MB),
+        local_os_margin_bytes: None, local_os_margin_auto: false, total_headroom_bytes: Some(512 * MB),
     };
     let base = MemorySample {
         local_usage: 4950 * MB,
@@ -3556,7 +3556,7 @@ fn fallback_heap_properties_and_arena_budget_gate_on_real_device() {
 
     let cfg = BudgetConfig {
         local_bytes: Some(5000 * MB),
-        local_os_margin_bytes: None, total_headroom_bytes: Some(512 * MB),
+        local_os_margin_bytes: None, local_os_margin_auto: false, total_headroom_bytes: Some(512 * MB),
     };
     let over_local_only = MemorySample {
         local_usage: 5100 * MB,
@@ -3786,7 +3786,7 @@ fn vram_place_arena_retry_does_not_leak_tls_or_double_count_fallback_arena() {
 
     let cfg = BudgetConfig {
         local_bytes: Some(5000 * MB),
-        local_os_margin_bytes: None, total_headroom_bytes: Some(512 * MB),
+        local_os_margin_bytes: None, local_os_margin_auto: false, total_headroom_bytes: Some(512 * MB),
     };
     let over_local = MemorySample {
         local_usage: 5100 * MB,
@@ -3894,38 +3894,45 @@ fn auto_local_budget_dynamic_os_clamp_and_soft_l0_spill() {
         BudgetConfig {
             local_bytes: None,
             local_os_margin_bytes: Some(DEFAULT_LOCAL_OS_MARGIN_BYTES),
+            local_os_margin_auto: true,
             total_headroom_bytes: Some(512 * MB),
         }
     );
     assert!(auto_cfg.is_active());
 
+    // On a tight-VRAM GPU (<= 6 GiB, e.g. 5226 MB OS budget), `auto` uses 384 MB margin (4842 MB ceiling).
     let sample_5226 = MemorySample {
-        local_usage: 5000 * MB,
+        local_usage: 4800 * MB,
         local_os_budget: 5226 * MB,
         non_local_usage: 2000 * MB,
         non_local_os_budget: 7395 * MB,
     };
-    assert_eq!(effective_local_ceiling(sample_5226, auto_cfg), Some((5226 - 192) * MB));
+    assert_eq!(effective_local_ceiling(sample_5226, auto_cfg), Some((5226 - 384) * MB));
     assert_eq!(check_ceilings(sample_5226, 32 * MB, auto_cfg), None);
     assert!(matches!(
         check_ceilings(sample_5226, 64 * MB, auto_cfg),
-        Some(RefusalReason::Local { local_budget, .. }) if local_budget == (5226 - 192) * MB
+        Some(RefusalReason::Local { local_budget, .. }) if local_budget == (5226 - 384) * MB
     ));
 
-    let sample_4800 = MemorySample { local_usage: 4600 * MB, local_os_budget: 4800 * MB, ..sample_5226 };
-    assert_eq!(effective_local_ceiling(sample_4800, auto_cfg), Some((4800 - 192) * MB));
+    // On > 6 GiB GPUs (e.g. 8192 MB OS budget), `auto` keeps the standard 192 MB margin (8000 MB).
+    let sample_8192 = MemorySample { local_usage: 7900 * MB, local_os_budget: 8192 * MB, ..sample_5226 };
+    assert_eq!(effective_local_ceiling(sample_8192, auto_cfg), Some((8192 - 192) * MB));
+
+    let sample_4800 = MemorySample { local_usage: 4408 * MB, local_os_budget: 4800 * MB, ..sample_5226 };
+    assert_eq!(effective_local_ceiling(sample_4800, auto_cfg), Some((4800 - 384) * MB));
     assert!(matches!(
         check_ceilings(sample_4800, 16 * MB, auto_cfg),
-        Some(RefusalReason::Local { local_budget, .. }) if local_budget == (4800 - 192) * MB
+        Some(RefusalReason::Local { local_budget, .. }) if local_budget == (4800 - 384) * MB
     ));
 
+    // Explicit UCL_LOCAL_OS_MARGIN_MB=192 overrides tight-VRAM auto scaling even on 5226 MB.
     let clamped_cfg = resolve_config_with_os_margin(Some("6500"), None, Some("192"));
     assert_eq!(effective_local_ceiling(sample_5226, clamped_cfg), Some((5226 - 192) * MB));
     let low_explicit_cfg = resolve_config_with_os_margin(Some("4500"), None, Some("192"));
     assert_eq!(effective_local_ceiling(sample_5226, low_explicit_cfg), Some(4500 * MB));
 
-    let under_soft = MemorySample { local_usage: 4800 * MB, ..sample_5226 };
-    let in_soft = MemorySample { local_usage: 4900 * MB, ..sample_5226 };
+    let under_soft = MemorySample { local_usage: 4600 * MB, ..sample_5226 };
+    let in_soft = MemorySample { local_usage: 4700 * MB, ..sample_5226 };
     let cap = Some(DEFAULT_SOFT_L0_CAP_BYTES);
     let floor = Some(DEFAULT_SOFT_L0_HOST_FLOOR_BYTES);
     let commit_floor = Some(DEFAULT_SOFT_L0_COMMIT_FLOOR_BYTES);
@@ -4060,6 +4067,7 @@ fn fallback_heap_properties_withholds_l0_below_host_ram_floor() {
     let cfg = BudgetConfig {
         local_bytes: Some(5000 * MB),
         local_os_margin_bytes: None,
+        local_os_margin_auto: false,
         total_headroom_bytes: Some(512 * MB),
     };
     let over_local_only = MemorySample {
@@ -4173,7 +4181,7 @@ fn observe_sample_refreshes_cache_and_enforces_reclaim_cooldown() {
         non_local_os_budget: 7395 * MB,
     };
     let under_after = MemorySample {
-        local_usage: 4800 * MB,
+        local_usage: 4600 * MB,
         local_os_budget: 5226 * MB,
         non_local_usage: 2000 * MB,
         non_local_os_budget: 7395 * MB,
@@ -4540,6 +4548,7 @@ fn local_reason_with_total_over_ceiling_resets_backoff_and_enables_non_local_rec
     let cfg = BudgetConfig {
         local_bytes: Some(5000 * MB),
         local_os_margin_bytes: None,
+        local_os_margin_auto: false,
         total_headroom_bytes: Some(512 * MB),
     };
     let heap = 16 * MB;
@@ -4711,6 +4720,7 @@ fn observe_segments_runs_periodic_alloc_pool_trim_without_backoff_gating() {
     let cfg = BudgetConfig {
         local_bytes: None,
         local_os_margin_bytes: Some(192 * MB),
+        local_os_margin_auto: false,
         total_headroom_bytes: Some(512 * MB),
     };
     let _budget = set_test_residency_budget(cfg, None);
@@ -4759,5 +4769,80 @@ fn observe_segments_runs_periodic_alloc_pool_trim_without_backoff_gating() {
     );
     assert_eq!(*calls.borrow(), vec![false, true, true, true, false]);
 
+    reset_global_tracker_for_test();
+}
+
+#[test]
+fn tight_vram_margins_host_phys_floor_and_observe_host_staging_drain() {
+    use crate::hle::d3d12x::vram::local_budget::{
+        HOST_PHYS_LOW_BYTES, TIGHT_LOCAL_OS_MARGIN_BYTES, TIGHT_LOCAL_PRESSURE_MARGIN_BYTES,
+        TIGHT_SOFT_L0_MARGIN_BYTES, host_phys_low, local_pressure_margin_bytes_for,
+        observe_segments, parse_soft_l0_margin_for, reset_global_tracker_for_test,
+        set_test_host_memory_avail, set_test_observe_host_staging_drain_hook,
+        set_test_residency_budget, test_global_lock,
+    };
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    const MB: u64 = 1 << 20;
+    assert_eq!(HOST_PHYS_LOW_BYTES, 768 * MB);
+    assert_eq!(TIGHT_LOCAL_OS_MARGIN_BYTES, 384 * MB);
+    assert_eq!(TIGHT_LOCAL_PRESSURE_MARGIN_BYTES, 512 * MB);
+    assert_eq!(TIGHT_SOFT_L0_MARGIN_BYTES, 256 * MB);
+
+    // Tight-VRAM (<= 6 GiB) vs > 6 GiB soft L0 & pressure margins, with explicit env override winning.
+    assert_eq!(local_pressure_margin_bytes_for(5226 * MB), 512 * MB);
+    assert_eq!(local_pressure_margin_bytes_for(6144 * MB), 512 * MB);
+    assert_eq!(local_pressure_margin_bytes_for(8192 * MB), 256 * MB);
+    assert_eq!(parse_soft_l0_margin_for(None, 5226 * MB), Some(256 * MB));
+    assert_eq!(parse_soft_l0_margin_for(None, 8192 * MB), Some(192 * MB));
+    assert_eq!(parse_soft_l0_margin_for(Some("128"), 5226 * MB), Some(128 * MB));
+    assert_eq!(parse_soft_l0_margin_for(Some("0"), 5226 * MB), None);
+
+    // Explicit UCL_LOCAL_OS_MARGIN_MB overrides tight-VRAM auto ceiling on 5226 MB.
+    let auto_cfg = resolve_config_with_os_margin(Some("auto"), None, None);
+    let explicit_cfg = resolve_config_with_os_margin(Some("auto"), None, Some("192"));
+    let s5226 = MemorySample {
+        local_usage: 4500 * MB,
+        local_os_budget: 5226 * MB,
+        non_local_usage: 2000 * MB,
+        non_local_os_budget: 7395 * MB,
+    };
+    assert_eq!(effective_local_ceiling(s5226, auto_cfg), Some(4842 * MB));
+    assert_eq!(effective_local_ceiling(s5226, explicit_cfg), Some(5034 * MB));
+
+    // Host physical RAM threshold (768 MiB) triggers staging drain in observe_segments when below.
+    let _vram = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _global = test_global_lock();
+    reset_global_tracker_for_test();
+    let _budget = set_test_residency_budget(auto_cfg, None);
+    let drains = Rc::new(Cell::new(0u32));
+    let drains_cb = Rc::clone(&drains);
+    let _drain_hook = set_test_observe_host_staging_drain_hook(move || drains_cb.set(drains_cb.get() + 1));
+
+    {
+        let _ok = set_test_host_memory_avail(Some(HostMemoryAvail {
+            avail_phys: 768 * MB,
+            avail_commit: 8192 * MB,
+        }));
+        assert!(!host_phys_low());
+        let _ = observe_segments(
+            Some(Segment { usage: 4000 * MB, budget: 5226 * MB }),
+            Some(Segment { usage: 2000 * MB, budget: 7395 * MB }),
+        );
+        assert_eq!(drains.get(), 0, "avail_phys == 768 MiB must not trigger low-phys staging drain");
+    }
+    {
+        let _low = set_test_host_memory_avail(Some(HostMemoryAvail {
+            avail_phys: 767 * MB,
+            avail_commit: 8192 * MB,
+        }));
+        assert!(host_phys_low());
+        let _ = observe_segments(
+            Some(Segment { usage: 4000 * MB, budget: 5226 * MB }),
+            Some(Segment { usage: 2000 * MB, budget: 7395 * MB }),
+        );
+        assert_eq!(drains.get(), 1, "avail_phys < 768 MiB must trigger host staging drain");
+    }
     reset_global_tracker_for_test();
 }

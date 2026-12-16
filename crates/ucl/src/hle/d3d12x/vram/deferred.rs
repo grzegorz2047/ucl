@@ -968,7 +968,7 @@ pub(in crate::hle::d3d12x) unsafe fn materialize_deferred(placeholder_raw: usize
                 within(Part::Driver, || dev.GetResourceTiling(&real_res, Some(&mut total), None, None, None, 0, std::ptr::null_mut()));
                 Levels::whole(total, mips).filter(|_| owned_pages(va, console_bytes, total as usize).is_some())
             } else {
-                let (lv, n) = level_tiling(dev, &real_res, mips);
+                let (lv, n) = level_tiling(dev, &real_res, &desc, mips);
                 total = n;
                 lv.filter(|_| total > 0 && owned_pages(va, console_bytes, total as usize).is_some())
             };
@@ -1320,6 +1320,9 @@ pub(in crate::hle::d3d12x) unsafe fn materialize_deferred(placeholder_raw: usize
     if map_all && is_reserved {
         map_levels(&winner, None);
     }
+    if why != MaterializeWhy::Upload && (!is_reserved || map_all || aliases_existing) {
+        super::super::title_textures::requeue_materialized(placeholder_raw);
+    }
     Some(winner)
 }
 
@@ -1359,12 +1362,18 @@ pub(super) fn prune_pending_deferred_rewrites_and_oldest(now: std::time::Instant
         map.iter().map(|(&r, &t)| (r, t)).collect()
     };
     let mut dead: Vec<(usize, std::time::Instant)> = Vec::new();
+    let mut not_deferred: Vec<(usize, std::time::Instant)> = Vec::new();
     {
         let d = DEFERRED.lock().unwrap();
         for &(res, since) in &snapshot {
             if !d.as_ref().is_some_and(|m| m.contains_key(&res)) {
-                dead.push((res, since));
+                not_deferred.push((res, since));
             }
+        }
+    }
+    for (res, since) in not_deferred {
+        if !is_placed_texture(res) {
+            dead.push((res, since));
         }
     }
     {
@@ -1504,6 +1513,19 @@ pub(in crate::hle::d3d12x) unsafe fn flush_deferred_srv_rewrites_at_present() {
     }
 }
 
+pub(super) fn enqueue_pending_deferred_rewrite(resource: usize) {
+    if resource == 0 {
+        return;
+    }
+    PENDING_DEFERRED_REWRITES
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashMap::new)
+        .entry(resource)
+        .or_insert_with(std::time::Instant::now);
+    PENDING_DEFERRED_REWRITES_ANY.store(true, std::sync::atomic::Ordering::Release);
+}
+
 fn requeue_deferred_rewrites(live: Vec<(usize, std::time::Instant)>) {
     if live.is_empty() { return; }
     let mut pending = PENDING_DEFERRED_REWRITES.lock().unwrap();
@@ -1534,26 +1556,37 @@ unsafe fn flush_deferred_srv_rewrites_with_limit(
             if candidates.is_empty() {
                 break;
             }
-            let rewritten = run_exact_tracked_srv_mutations_locked(
+            let rewritten = run_exact_tracked_srv_mutations_locked_keeping(
                 candidates,
                 lease_tracked_srv_resource,
                 |slots| super::super::console_heap::view_slot_words(slots),
                 remove_after,
-                |mutations| {
+                |mutations, keep_slots| {
                     let mut count = 0u64;
                     let mut real_cache: HashMap<usize, Option<ID3D12Resource>> = HashMap::new();
                     for m in mutations {
-                        let real_res = real_cache
+                        let cached = real_cache
                             .entry(m.entry.resource)
                             .or_insert_with(|| materialized_resource(m.entry.resource));
-                        let Some(real_res) = real_res.as_ref() else { continue };
+                        let real_res: &ID3D12Resource = match cached.as_ref() {
+                            Some(r) => r,
+                            None if !is_deferred(m.entry.resource) => m.resource,
+                            None => continue,
+                        };
                         let mut rewritten_desc = m.entry.desc;
-                        if let Some(clamped) = clamp_srv_for_trimmed_target(
+                        let (clamped, refused_clamped) = clamp_srv_for_trimmed_target_status(
                             real_res.as_raw() as usize,
                             rewritten_desc.as_ref(),
                             || Some(real_res.GetDesc()),
-                        ) {
+                        );
+                        if let Some(clamped) = clamped {
                             rewritten_desc = Some(clamped);
+                        }
+                        if refused_clamped {
+                            // Keep this slot in `TRACKED_SRVS` while a temporary `refused_min_mip`
+                            // clamp is active so a later level retry rewrites `ResourceMinLODClamp`
+                            // back down once the refused mips become resident.
+                            keep_slots.insert((m.slot, m.entry.generation));
                         }
                         super::super::real::native_create_srv(
                             m.heap.device(),

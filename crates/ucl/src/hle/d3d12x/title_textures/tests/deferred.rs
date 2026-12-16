@@ -791,3 +791,72 @@ fn gpu_wrote_records_known_without_resetting_write_watch_even_when_ds_known_writ
         VirtualFree(base as *mut c_void, 0, MEM_RELEASE);
     }
 }
+
+#[test]
+fn requeue_materialized_marks_cpu_backed_pending_once_and_invalidates_known() {
+    let _refresh = REFRESH.lock().unwrap_or_else(|e| e.into_inner());
+    let tex = Arc::new(xg::Texture::new(&console_desc(3, 64, 64, 1, 1, 28, 0x105)).unwrap());
+    let make_entry = |cpu_backed, gpu_written, pending| Entry {
+        device: 1,
+        committed_bytes: 0,
+        committed_reason: CommittedReason::None,
+        va: 0x7000_0000,
+        src: 0x7000_0000,
+        in_gpu_view: false,
+        in_view: false,
+        tex: Arc::clone(&tex),
+        states: vec![D3D12_RESOURCE_STATE_COMMON],
+        pending,
+        gpu_written,
+        gpu_writers: Vec::new(),
+        cpu_backed,
+        placed: true,
+        unmapped: false,
+        generation: 1,
+        paged: false,
+        written_call: 0,
+        known: Default::default(),
+        target: false,
+    };
+
+    let cpu_key = 0xDEAD_1001usize;
+    let gpu_key = 0xDEAD_1002usize;
+    let non_cpu_key = 0xDEAD_1003usize;
+    let base_pending = PENDING.load(Ordering::Relaxed);
+
+    {
+        let mut t = TEXTURES.lock().unwrap();
+        let e_cpu = make_entry(true, false, false);
+        texture_upload::all_zero(&e_cpu.known, e_cpu.src, tex.size() as usize);
+        t.by_res.insert(cpu_key, e_cpu);
+        t.by_res.insert(gpu_key, make_entry(true, true, false));
+        t.by_res.insert(non_cpu_key, make_entry(false, false, false));
+    }
+
+    requeue_materialized(cpu_key);
+    assert_eq!(PENDING.load(Ordering::Relaxed), base_pending + 1);
+    // Calling twice must be idempotent on PENDING (no double increment).
+    requeue_materialized(cpu_key);
+    assert_eq!(PENDING.load(Ordering::Relaxed), base_pending + 1);
+    // GPU-written and !cpu_backed entries must NOT be requeued.
+    requeue_materialized(gpu_key);
+    requeue_materialized(non_cpu_key);
+    assert_eq!(PENDING.load(Ordering::Relaxed), base_pending + 1);
+
+    {
+        let mut t = TEXTURES.lock().unwrap();
+        let e_cpu = t.by_res.get(&cpu_key).unwrap();
+        assert!(e_cpu.pending);
+        assert!(t.pending_res.contains(&cpu_key));
+        assert!(!t.by_res.get(&gpu_key).unwrap().pending);
+        assert!(!t.by_res.get(&non_cpu_key).unwrap().pending);
+
+        // Clean up test entries and restore PENDING accurately.
+        t.by_res.remove(&cpu_key);
+        t.by_res.remove(&gpu_key);
+        t.by_res.remove(&non_cpu_key);
+        t.pending_res.remove(&cpu_key);
+        adjust_pending(-1);
+    }
+    assert_eq!(PENDING.load(Ordering::Relaxed), base_pending);
+}

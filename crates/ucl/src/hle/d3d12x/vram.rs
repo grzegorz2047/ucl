@@ -177,10 +177,10 @@ mod levels;
 use levels::*;
 pub use levels::{TexelStats, texel_stats};
 pub(super) use levels::{
-    HARD_IDLE, adapter_is_ps5, pages_pool_heap_bytes, TOUCH_SRV, TOUCH_BARRIER, TOUCH_COPY, TOUCH_WRITE,
-    clamp_srv_for_trimmed_target, level_pages, map_levels, map_levels_checked, MapLevelsOutcome,
+    HARD_IDLE, TIGHT_VRAM_BUDGET_BYTES, adapter_is_ps5, pages_pool_heap_bytes, TOUCH_SRV, TOUCH_BARRIER, TOUCH_COPY, TOUCH_WRITE,
+    clamp_srv_for_trimmed_target, has_any_refused_mip_clamp, level_pages, map_levels, map_levels_checked, MapLevelsOutcome,
     unmap_levels, note_copy_source_read,
-    note_srv, note_touch, prepare_and_note_srv_for_mip_trim, target_va_bytes, has_lazy_levels,
+    note_srv, note_touch, prepare_and_note_srv_for_mip_trim, prepare_and_note_srv_for_mip_trim_status, target_va_bytes, has_lazy_levels,
     levels_for_upload, levels_written,
 };
 #[cfg(test)]

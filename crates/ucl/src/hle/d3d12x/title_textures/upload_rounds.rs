@@ -322,6 +322,8 @@ pub(super) unsafe fn upload_all_with_scanned(
         let mut generations: Vec<u64> = Vec::new();
         // (item index, raw res, generation, uploaded bytes, source had any non-zero byte)
         let mut fallback_meta: Vec<(usize, usize, u64, u64, bool)> = Vec::new();
+        // (item index, title placeholder key) whose `whole_upload_due` flag clears only after `submit_on` succeeds
+        let mut whole_deferred_keys: Vec<(usize, usize)> = Vec::new();
         let (mut bytes, mut device) = (0usize, 0usize);
         while todo.front().is_some_and(|g| batch_fits_at(items.len(), bytes, device, g.d.device, g.bytes, batch_pressure)) {
             if seen == 0 {
@@ -339,6 +341,7 @@ pub(super) unsafe fn upload_all_with_scanned(
             let Going { d, mut changed, reported, .. } = g;
             let size = d.tex.size() as usize;
             let mut upload_res = d.res;
+            let mut clear_whole_deferred = false;
             if super::super::vram::is_deferred(title_key) {
                 match super::super::vram::materialized_resource(title_key) {
                     Some(real_res) => {
@@ -348,7 +351,7 @@ pub(super) unsafe fn upload_all_with_scanned(
                             changed = None;
                         }
                         if changed.is_none() {
-                            super::super::vram::deferred_uploaded_whole(title_key);
+                            clear_whole_deferred = true;
                         }
                     }
                     None => {
@@ -447,6 +450,9 @@ pub(super) unsafe fn upload_all_with_scanned(
                     fallback_meta.push((items.len(), title_key, d.generation, n as u64, nonzero));
                 }
             }
+            if clear_whole_deferred {
+                whole_deferred_keys.push((items.len(), title_key));
+            }
             title_keys.push(title_key);
             generations.push(d.generation);
             items.push(texture_upload::Item { res: upload_res, src: d.src, tex: d.tex, states: d.states, changed, known: Some(Arc::clone(&d.known)), pages: d.pages, mapped_levels });
@@ -486,6 +492,11 @@ pub(super) unsafe fn upload_all_with_scanned(
                 for (k, e) in &failed {
                     warn(e);
                     texture_upload::forget(&known[*k]);
+                }
+                for (idx, key) in whole_deferred_keys {
+                    if !failed.iter().any(|f| f.0 == idx) && items[idx].mapped_levels != Some(0) {
+                        super::super::vram::deferred_uploaded_whole(key);
+                    }
                 }
                 if let Some(to) = to {
                     let waited = match cached_waited_q {

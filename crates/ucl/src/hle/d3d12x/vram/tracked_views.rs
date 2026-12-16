@@ -1147,10 +1147,26 @@ fn with_exact_tracked_srv_mutations<T>(
 
 pub(super) fn run_exact_tracked_srv_mutations_locked<T, Resource, Heap>(
     candidates: Vec<(SrvSlot, u64)>,
-    mut lease: impl FnMut(SrvSlot, u64) -> Option<(TrackedSrv, Resource, Heap)>,
+    lease: impl FnMut(SrvSlot, u64) -> Option<(TrackedSrv, Resource, Heap)>,
     observe_words: impl FnOnce(&[(u64, u32)]) -> Vec<Option<[u32; 8]>>,
     remove_after: bool,
     mutate: impl FnOnce(&[ExactSrvMutation<Resource, Heap>]) -> T,
+) -> Option<T> {
+    run_exact_tracked_srv_mutations_locked_keeping(
+        candidates,
+        lease,
+        observe_words,
+        remove_after,
+        |valid, _keep| mutate(valid),
+    )
+}
+
+pub(super) fn run_exact_tracked_srv_mutations_locked_keeping<T, Resource, Heap>(
+    candidates: Vec<(SrvSlot, u64)>,
+    mut lease: impl FnMut(SrvSlot, u64) -> Option<(TrackedSrv, Resource, Heap)>,
+    observe_words: impl FnOnce(&[(u64, u32)]) -> Vec<Option<[u32; 8]>>,
+    remove_after: bool,
+    mutate: impl FnOnce(&[ExactSrvMutation<Resource, Heap>], &mut HashSet<(SrvSlot, u64)>) -> T,
 ) -> Option<T> {
     let leased: Vec<_> = candidates
         .into_iter()
@@ -1216,10 +1232,14 @@ pub(super) fn run_exact_tracked_srv_mutations_locked<T, Resource, Heap>(
         drop(leased);
         return None;
     }
-    let result = mutate(&valid);
+    let mut keep_slots: HashSet<(SrvSlot, u64)> = HashSet::new();
+    let result = mutate(&valid, &mut keep_slots);
     if remove_after && !rewritten_slots.is_empty() {
         if let Some(tracked) = TRACKED_SRVS.lock().unwrap().as_mut() {
             for (slot, generation) in rewritten_slots {
+                if keep_slots.contains(&(slot, generation)) {
+                    continue;
+                }
                 if tracked.by_slot.get(&slot).is_some_and(|cur| cur.generation == generation) {
                     if let Some(removed) = tracked.remove_slot(&slot) {
                         // `rewritten_slots` excluded every view-at resource above while `leased`

@@ -40,7 +40,7 @@ fn idle_pages_are_swept_from_their_queue() {
     let mut idle: VecDeque<(PageKey, Instant)> = VecDeque::new();
     let mut pages: HashMap<usize, Page> = (0..200_000usize).map(|i| (i * PAGE, Page { tile: (0, i as u32), users: 1, idle_since: None })).collect();
     let mut extra: HashMap<(usize, usize), Page> = HashMap::from([((7 * PAGE, 3), Page { tile: (1, 0), users: 1, idle_since: None })]);
-    let mut cooling: VecDeque<(Tile, Instant)> = VecDeque::new();
+    let mut cooling: VecDeque<CoolingEntry> = VecDeque::new();
     // what `release_tiles` and `bind` do to a page
     fn release(p: &mut Page, idle: &mut VecDeque<(PageKey, Instant)>, key: PageKey, when: Instant) {
         (p.users, p.idle_since) = (0, Some(when));

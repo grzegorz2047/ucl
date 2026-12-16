@@ -2521,7 +2521,7 @@ pub(super) fn drain_rb_pool_in(rb: &SharedReadbacks) -> usize {
 /// Drop all idle recycled async-readback jobs from the active sparse state without acquiring
 /// `STATE` (`READBACKS` -> clone `Arc` -> unlock -> lock `SharedReadbacks` -> drain -> drop
 /// COM handles strictly outside all locks). Returns bytes freed.
-pub(super) fn drain_rb_pool() -> usize {
+pub(in crate::hle::d3d12x) fn drain_rb_pool() -> usize {
     let Some(rb) = readbacks_arc() else { return 0 };
     drain_rb_pool_in(&rb)
 }

@@ -2,6 +2,58 @@
 
 use super::*;
 
+/// Optional GPU fence completion proof attached to a [`CoolingEntry`].
+/// When present and completed, the tile's prior GPU readers and `NULL` unmap are proven finished,
+/// allowing immediate reuse without waiting for the 2 s [`COOL`] wall-clock fallback.
+#[derive(Clone)]
+pub(super) enum CoolingFence {
+    Native(Arc<(ID3D12Fence, u64)>),
+    #[cfg(test)]
+    Test(Arc<std::sync::atomic::AtomicU64>, u64),
+}
+
+impl CoolingFence {
+    pub(super) fn from_pages_fence(fence: &ID3D12Fence, value: u64) -> Self {
+        Self::Native(Arc::new((fence.clone(), value)))
+    }
+
+    #[cfg(test)]
+    pub(super) fn from_test_atomic(completed: Arc<std::sync::atomic::AtomicU64>, value: u64) -> Self {
+        Self::Test(completed, value)
+    }
+
+    fn cache_key(&self) -> usize {
+        match self {
+            Self::Native(arc) => Arc::as_ptr(arc) as usize,
+            #[cfg(test)]
+            Self::Test(arc, _) => Arc::as_ptr(arc) as usize,
+        }
+    }
+
+    pub(super) fn is_complete(&self) -> bool {
+        match self {
+            Self::Native(arc) => {
+                let (fence, value) = arc.as_ref();
+                let got = unsafe { super::super::real::native_fence_completed(fence) };
+                got != u64::MAX && got >= *value
+            }
+            #[cfg(test)]
+            Self::Test(completed, value) => {
+                let got = completed.load(std::sync::atomic::Ordering::Acquire);
+                got != u64::MAX && got >= *value
+            }
+        }
+    }
+}
+
+/// One cooling pool tile: `(tile, pushed_at, optional_gpu_fence_proof)`.
+#[derive(Clone)]
+pub(super) struct CoolingEntry(
+    pub(super) Tile,
+    pub(super) std::time::Instant,
+    pub(super) Option<CoolingFence>,
+);
+
 /// Per-heap free-tile allocator for `Pages`.
 ///
 /// Keeping free tiles partitioned by pool heap (sorted descending so `.pop()` yields ascending
@@ -18,8 +70,10 @@ pub(super) struct TilePool {
     pub(super) heap_evictable: Vec<bool>,
     /// Total free tiles currently available across all heaps.
     pub(super) free_total: usize,
-    /// Tiles given back, reusable after `COOL`.
-    pub(super) cooling: std::collections::VecDeque<(Tile, std::time::Instant)>,
+    /// Tiles given back, reusable once their stamped GPU fence completes or after `COOL` fallback.
+    pub(super) cooling: std::collections::VecDeque<CoolingEntry>,
+    /// Number of entries currently in `cooling` carrying a GPU fence proof (`Some(CoolingFence)`).
+    pub(super) fenced_cooling: usize,
     /// Whether heap index h has a heap (false: reclaimed by `reclaim_empty_heaps`, its slot free
     /// for the next `add_heap_at`).
     pub(super) live: Vec<bool>,
@@ -33,6 +87,7 @@ impl TilePool {
             heap_evictable: Vec::new(),
             free_total: 0,
             cooling: std::collections::VecDeque::new(),
+            fenced_cooling: 0,
             live: Vec::new(),
         }
     }
@@ -88,36 +143,107 @@ impl TilePool {
     }
 
     pub(super) fn push_cooling(&mut self, tile: Tile, now: std::time::Instant) {
-        self.cooling.push_back((tile, now));
+        self.cooling.push_back(CoolingEntry(tile, now, None));
     }
 
-    /// Move every cooled tile (`>= COOL`) into its pool heap's free list so best-fit allocation
-    /// sees all ready tiles at once. Without per-tile queue fence quarantine, `COOL` stays at `2 s`
-    /// even under local pressure so released tiles are never reused while GPU work is still in flight.
+    pub(super) fn push_cooling_fenced(&mut self, tile: Tile, now: std::time::Instant, fence: CoolingFence) {
+        self.cooling.push_back(CoolingEntry(tile, now, Some(fence)));
+        self.fenced_cooling += 1;
+    }
+
+    fn return_cooled_tile(&mut self, (h, t): Tile) {
+        let idx = h as usize;
+        if idx < self.free_by_heap.len() && self.live[idx] {
+            self.free_by_heap[idx].push(t);
+            self.dirty_sort[idx] = true;
+            self.free_total += 1;
+        }
+    }
+
+    /// Move every cooled tile (`>= COOL`, or whose stamped GPU fence proof has completed) into its
+    /// pool heap's free list so best-fit allocation sees all ready tiles at once. Un-fenced tiles
+    /// always keep the full `2 s` `COOL` wall-clock fallback.
     pub(super) fn drain_cooling(&mut self, now: std::time::Instant) {
-        while self.cooling.front().is_some_and(|&(_, at)| now.duration_since(at) >= COOL) {
-            let Some(((h, t), _)) = self.cooling.pop_front() else { break };
-            let idx = h as usize;
-            if idx < self.free_by_heap.len() && self.live[idx] {
-                self.free_by_heap[idx].push(t);
-                self.dirty_sort[idx] = true;
-                self.free_total += 1;
+        if self.fenced_cooling == 0 {
+            while self.cooling.front().is_some_and(|e| now.duration_since(e.1) >= COOL) {
+                let Some(CoolingEntry(tile, _, _)) = self.cooling.pop_front() else { break };
+                self.return_cooled_tile(tile);
+            }
+            return;
+        }
+        let mut last_key = 0usize;
+        let mut last_done = false;
+        let mut kept = std::collections::VecDeque::with_capacity(self.cooling.len());
+        while let Some(entry) = self.cooling.pop_front() {
+            let wall_ready = now.duration_since(entry.1) >= COOL;
+            let fence_ready = if wall_ready {
+                false
+            } else if let Some(ref f) = entry.2 {
+                let key = f.cache_key();
+                if key == last_key && key != 0 {
+                    last_done
+                } else {
+                    let done = f.is_complete();
+                    last_key = key;
+                    last_done = done;
+                    done
+                }
+            } else {
+                false
+            };
+            if wall_ready || fence_ready {
+                if entry.2.is_some() {
+                    self.fenced_cooling = self.fenced_cooling.saturating_sub(1);
+                }
+                self.return_cooled_tile(entry.0);
+            } else {
+                kept.push_back(entry);
             }
         }
+        self.cooling = kept;
     }
 
-    /// Move every cooling tile stamped `<= cutoff` back into its pool heap's free list.
-    /// Caller must have already waited for all GPU work submitted before `cutoff` to complete.
+    /// Move every cooling tile stamped `<= cutoff` (or whose stamped GPU fence proof has completed)
+    /// back into its pool heap's free list. Caller must have already waited for all GPU work
+    /// submitted before `cutoff` to complete.
     pub(super) fn drain_cooling_before(&mut self, cutoff: std::time::Instant) {
-        while self.cooling.front().is_some_and(|&(_, at)| at <= cutoff) {
-            let Some(((h, t), _)) = self.cooling.pop_front() else { break };
-            let idx = h as usize;
-            if idx < self.free_by_heap.len() && self.live[idx] {
-                self.free_by_heap[idx].push(t);
-                self.dirty_sort[idx] = true;
-                self.free_total += 1;
+        if self.fenced_cooling == 0 {
+            while self.cooling.front().is_some_and(|e| e.1 <= cutoff) {
+                let Some(CoolingEntry(tile, _, _)) = self.cooling.pop_front() else { break };
+                self.return_cooled_tile(tile);
+            }
+            return;
+        }
+        let mut last_key = 0usize;
+        let mut last_done = false;
+        let mut kept = std::collections::VecDeque::with_capacity(self.cooling.len());
+        while let Some(entry) = self.cooling.pop_front() {
+            let cutoff_ready = entry.1 <= cutoff;
+            let fence_ready = if cutoff_ready {
+                false
+            } else if let Some(ref f) = entry.2 {
+                let key = f.cache_key();
+                if key == last_key && key != 0 {
+                    last_done
+                } else {
+                    let done = f.is_complete();
+                    last_key = key;
+                    last_done = done;
+                    done
+                }
+            } else {
+                false
+            };
+            if cutoff_ready || fence_ready {
+                if entry.2.is_some() {
+                    self.fenced_cooling = self.fenced_cooling.saturating_sub(1);
+                }
+                self.return_cooled_tile(entry.0);
+            } else {
+                kept.push_back(entry);
             }
         }
+        self.cooling = kept;
     }
 
     /// Free tiles currently available in live pool heaps matching `evictable` class (`true` for
@@ -1430,9 +1556,10 @@ impl Pages {
                     }
                 }
                 self.unmap(&held.res, held.total);
-                self.release_tiles(held.used, held.used_extra, now, held.immediate_cool);
+                let proof = held.immediate_cool.then(|| CoolingFence::from_pages_fence(&self.fence, self.value));
+                self.release_tiles_with_fence(held.used, held.used_extra, now, held.immediate_cool, proof.as_ref());
                 for (used, used_extra) in held.level_tiles {
-                    self.release_tiles(used, used_extra, now, held.immediate_cool);
+                    self.release_tiles_with_fence(used, used_extra, now, held.immediate_cool, proof.as_ref());
                 }
                 done.push(held.res);
             } else {
@@ -1443,6 +1570,17 @@ impl Pages {
     }
 
     pub(super) fn release_tiles(&mut self, used: Vec<usize>, used_extra: Vec<(usize, usize)>, now: std::time::Instant, immediate_cool: bool) {
+        self.release_tiles_with_fence(used, used_extra, now, immediate_cool, None);
+    }
+
+    pub(super) fn release_tiles_with_fence(
+        &mut self,
+        used: Vec<usize>,
+        used_extra: Vec<(usize, usize)>,
+        now: std::time::Instant,
+        immediate_cool: bool,
+        fence: Option<&CoolingFence>,
+    ) {
         for a in used {
             if let Some(p) = self.pages.get_mut(&a) {
                 p.users = p.users.saturating_sub(1);
@@ -1450,7 +1588,10 @@ impl Pages {
                     if immediate_cool {
                         if let Some(p) = self.pages.remove(&a) {
                             self.gpu_pages.remove(&a);
-                            self.pool.push_cooling(p.tile, now);
+                            match fence {
+                                Some(f) => self.pool.push_cooling_fenced(p.tile, now, f.clone()),
+                                None => self.pool.push_cooling(p.tile, now),
+                            }
                         }
                     } else {
                         p.idle_since = Some(now);
@@ -1465,7 +1606,10 @@ impl Pages {
                 if p.users == 0 {
                     if immediate_cool {
                         if let Some(p) = self.extra_pages.remove(&k) {
-                            self.pool.push_cooling(p.tile, now);
+                            match fence {
+                                Some(f) => self.pool.push_cooling_fenced(p.tile, now, f.clone()),
+                                None => self.pool.push_cooling(p.tile, now),
+                            }
                         }
                     } else {
                         p.idle_since = Some(now);
@@ -1555,7 +1699,7 @@ impl Pages {
             owned_pages(raw_va, console_bytes, total as usize).map_or(first, |(rf, _)| rf)
         };
         let now = std::time::Instant::now();
-        let idle_age = if local_budget::hard_reclaim_active() {
+        let idle_age = if local_budget::hard_reclaim_active() || local_budget::local_pressure_active() {
             HARD_IDLE
         } else if local_budget::local_over_budget_active() {
             SOFT_OVER_BUDGET_IDLE
@@ -1793,7 +1937,8 @@ pub(in crate::hle::d3d12x) fn set_test_force_pool_refusal(on: bool) -> TestForce
 pub(in crate::hle::d3d12x) struct EmptyFreePoolGuard {
     dev: usize,
     saved_free: Vec<(usize, Vec<u32>)>,
-    saved_cooling: std::collections::VecDeque<(Tile, std::time::Instant)>,
+    saved_cooling: std::collections::VecDeque<CoolingEntry>,
+    saved_fenced_cooling: usize,
 }
 
 #[cfg(test)]
@@ -1809,6 +1954,7 @@ impl Drop for EmptyFreePoolGuard {
                 }
             }
             p.pool.cooling.extend(self.saved_cooling.drain(..));
+            p.pool.fenced_cooling += self.saved_fenced_cooling;
         }
     }
 }
@@ -1817,6 +1963,7 @@ impl Drop for EmptyFreePoolGuard {
 pub(in crate::hle::d3d12x) fn drain_empty_pools_for_test(dev: usize) -> EmptyFreePoolGuard {
     let mut saved_free = Vec::new();
     let mut saved_cooling = std::collections::VecDeque::new();
+    let mut saved_fenced_cooling = 0usize;
     let mut g = PAGES.lock().unwrap();
     if let Some(p) = g.get_mut(&dev).and_then(|p| p.as_mut()) {
         sweep_idle_before(&mut p.idle, &mut p.pages, &mut p.extra_pages, &mut p.pool.cooling, std::time::Instant::now());
@@ -1827,8 +1974,9 @@ pub(in crate::hle::d3d12x) fn drain_empty_pools_for_test(dev: usize) -> EmptyFre
         }
         p.pool.free_total = 0;
         saved_cooling = std::mem::take(&mut p.pool.cooling);
+        saved_fenced_cooling = std::mem::take(&mut p.pool.fenced_cooling);
     }
-    EmptyFreePoolGuard { dev, saved_free, saved_cooling }
+    EmptyFreePoolGuard { dev, saved_free, saved_cooling, saved_fenced_cooling }
 }
 
 /// The page mapping value `queue` was last made to wait for on `dev` (`before_execute`).

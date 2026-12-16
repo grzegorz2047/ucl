@@ -560,16 +560,90 @@ fn refused_min_mip_and_finest_mapped_mip_balance_global_count() {
     // Only coarse packed tail (group 2 -> mip 2..6) mapped while mip 0..1 refused:
     lv.groups[2].3 = true;
     assert_eq!(lv.finest_mapped_mip(), Some(2));
-    lv.set_refused_min_mip(2);
+    assert!(lv.set_refused_min_mip(2));
+    assert!(!lv.set_refused_min_mip(2), "idempotent set must return false");
     assert_eq!(REFUSED_CLAMP_TEXTURE_COUNT.load(std::sync::atomic::Ordering::Relaxed), base + 1);
     // Repeated non-zero update lowers clamp without double-incrementing global count.
     lv.groups[1].3 = true;
     assert_eq!(lv.finest_mapped_mip(), Some(1));
-    lv.set_refused_min_mip(1);
+    assert!(lv.set_refused_min_mip(1));
     assert_eq!(REFUSED_CLAMP_TEXTURE_COUNT.load(std::sync::atomic::Ordering::Relaxed), base + 1);
     // Mapping mip 0 clears refused_min_mip and restores global count.
     lv.groups[0].3 = true;
     assert_eq!(lv.finest_mapped_mip(), Some(0));
-    lv.set_refused_min_mip(0);
+    assert!(lv.set_refused_min_mip(0));
+    assert!(!lv.set_refused_min_mip(0));
     assert_eq!(REFUSED_CLAMP_TEXTURE_COUNT.load(std::sync::atomic::Ordering::Relaxed), base);
+}
+
+#[test]
+fn pressure_clamp_hard_guard_protects_small_luts_and_non_2d_and_proactively_clamps_large_2d() {
+    use crate::hle::d3d12x::governor::Level;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+
+    let base_2d = |w: u64, h: u32, mips: u16| D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: w,
+        Height: h,
+        DepthOrArraySize: 1,
+        MipLevels: mips,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        Flags: D3D12_RESOURCE_FLAG_NONE,
+        ..Default::default()
+    };
+
+    // HARD safety guard: < 512x512, thin LUT strips, 1D/3D, cube/array, RT/DS/UAV, and < 4 mips
+    // ALWAYS return 0 even under max pressure clamp, over OS budget, and adaptive mip pressure.
+    for (w, h) in [(64, 64), (256, 256), (511, 511), (1024, 32), (4096, 16), (2048, 1)] {
+        let d = base_2d(w, h, 8);
+        assert_eq!(deferred_pressure_clamp(&d, false, 4), 0, "must never clamp {w}x{h}");
+        assert_eq!(effective_pressure_clamp_guarded(w, h, true, 8, 4, false, 3, 4), 0);
+        assert_eq!(
+            pressure_clamp_for_dims(w, h, None, Level::Critical, true, false, true),
+            0,
+            "hard guard must return 0 for {w}x{h} even at max pressure"
+        );
+        let lv = Levels::new(&[(0, 4), (4, 1)], Some((5, 1)), 6, 8).unwrap().with_desc(&d);
+        assert_eq!(trim_cutoff_mip(&lv, true, 4), 0);
+        assert_eq!(upload_skip_below_mip(&lv, true, true, 4), 0);
+    }
+
+    for blocked in [
+        D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE1D, Width: 2048, Height: 1, ..base_2d(2048, 2048, 8) },
+        D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D, DepthOrArraySize: 64, ..base_2d(1024, 1024, 8) },
+        D3D12_RESOURCE_DESC { DepthOrArraySize: 6, ..base_2d(1024, 1024, 8) },
+        D3D12_RESOURCE_DESC { DepthOrArraySize: 2, ..base_2d(1024, 1024, 8) },
+        D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ..base_2d(1024, 1024, 8) },
+        D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, ..base_2d(1024, 1024, 8) },
+        D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..base_2d(1024, 1024, 8) },
+        base_2d(1024, 1024, 3),
+    ] {
+        assert_eq!(deferred_pressure_clamp(&blocked, false, 4), 0);
+        let lv = Levels::new(&[(0, 4), (4, 1)], Some((5, 1)), 6, blocked.MipLevels as u32)
+            .unwrap()
+            .with_desc(&blocked);
+        assert_eq!(trim_cutoff_mip(&lv, true, 4), 0);
+        assert_eq!(upload_skip_below_mip(&lv, true, true, 4), 0);
+    }
+
+    // Proactive local_pressure_only: clamps 1 mip on >= 1024x1024 2D textures, 0 on 512x512.
+    assert_eq!(pressure_clamp_for_dims(512, 512, None, Level::Green, false, true, false), 0);
+    assert_eq!(pressure_clamp_for_dims(1024, 1024, None, Level::Green, false, true, false), 1);
+    assert_eq!(pressure_clamp_for_dims(2048, 2048, None, Level::Green, false, true, false), 1);
+    assert_eq!(pressure_clamp_for_dims(4096, 4096, None, Level::Green, false, true, false), 1);
+
+    // Over OS budget: escalates >= 4096 textures to 2 mips while keeping 1024x1024 at 1 mip.
+    assert_eq!(pressure_clamp_for_dims(1024, 1024, None, Level::Green, false, false, true), 1);
+    assert_eq!(pressure_clamp_for_dims(4096, 4096, None, Level::Green, false, false, true), 2);
+    assert_eq!(pressure_clamp_for_dims(4096, 2048, None, Level::Green, false, false, true), 2);
+
+    // Adaptive mip pressure (Codex Slice D): escalates >= 512 textures to 2 mips.
+    assert_eq!(pressure_clamp_for_dims(1024, 1024, None, Level::Green, true, false, false), 2);
+    assert_eq!(pressure_clamp_for_dims(512, 512, None, Level::Green, true, false, false), 2);
+
+    // Explicit env clamp (including 0) ALWAYS wins.
+    assert_eq!(pressure_clamp_for_dims(4096, 4096, Some(0), Level::Critical, true, false, true), 0);
+    assert_eq!(pressure_clamp_for_dims(4096, 4096, Some(1), Level::Critical, true, false, true), 1);
 }

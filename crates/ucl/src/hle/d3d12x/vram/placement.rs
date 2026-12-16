@@ -506,7 +506,7 @@ unsafe fn place_on_pages_reason(
             Levels::whole(total, mips)
                 .filter(|_| owned_pages(va, console_bytes, total as usize).is_some())
         } else {
-            let (levels, n) = level_tiling(dev, res, mips);
+            let (levels, n) = level_tiling(dev, res, desc, mips);
             total = n;
             levels.filter(|_| total > 0 && owned_pages(va, console_bytes, total as usize).is_some())
         }
