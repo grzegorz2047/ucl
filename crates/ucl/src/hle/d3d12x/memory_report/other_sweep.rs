@@ -334,29 +334,33 @@ pub(super) fn classify_va_regions(
     sweep
 }
 
-/// Query `HeapSummary` ONLY on the process-lifetime default heap (`GetProcessHeap()`) to avoid
-/// passing concurrently destroyed private heap handles from `GetProcessHeaps()` into Win32 heap
-/// APIs. `GetProcessHeaps()` is still called strictly to count heaps and record raw handle
-/// addresses for non-dereferencing `[heap-root]` VA annotation.
+/// Query `GetProcessHeap()` / `GetProcessHeaps()` to count heaps and record raw handle
+/// addresses for non-dereferencing `[heap-root]` VA annotation. `HeapSummary(GetProcessHeap())`
+/// is strictly gated behind explicit opt-in `UCL_OTHER_MEM_SWEEP_HEAP=1` (default OFF) because
+/// acquiring the global default-heap lock across fragmented process heaps can freeze threads for
+/// multiple seconds during gameplay/cutscenes.
 fn capture_heap_summaries() -> (HeapSummaryReport, HashSet<usize>) {
     let mut report = HeapSummaryReport::default();
     let mut handles_set = HashSet::new();
+    let query_heap_summary = other_mem_sweep_heap_enabled();
     unsafe {
         let default_h = GetProcessHeap();
         if !default_h.is_null() {
             let h_addr = default_h as usize;
             handles_set.insert(h_addr);
-            let mut summary = HEAP_SUMMARY {
-                cb: std::mem::size_of::<HEAP_SUMMARY>() as u32,
-                ..Default::default()
-            };
-            if HeapSummary(default_h, 0, &mut summary) != 0 {
-                report.default_heap = Some(HeapSummaryEntry {
-                    handle: h_addr,
-                    allocated: summary.cbAllocated as u64,
-                    committed: summary.cbCommitted as u64,
-                    reserved: summary.cbReserved as u64,
-                });
+            if query_heap_summary {
+                let mut summary = HEAP_SUMMARY {
+                    cb: std::mem::size_of::<HEAP_SUMMARY>() as u32,
+                    ..Default::default()
+                };
+                if HeapSummary(default_h, 0, &mut summary) != 0 {
+                    report.default_heap = Some(HeapSummaryEntry {
+                        handle: h_addr,
+                        allocated: summary.cbAllocated as u64,
+                        committed: summary.cbCommitted as u64,
+                        reserved: summary.cbReserved as u64,
+                    });
+                }
             }
         }
         let needed = GetProcessHeaps(0, std::ptr::null_mut());
@@ -442,9 +446,20 @@ pub fn parse_other_mem_sweep_enabled(val: Option<&str>) -> bool {
     )
 }
 
+/// Parse `UCL_OTHER_MEM_SWEEP_HEAP`: default OFF so `other-mem` sweeps never acquire the global
+/// default Win32 heap lock (`HeapSummary`) unless explicitly opted in via `"1"`, `"true"`, or
+/// `"on"` (trimmed, ASCII case-insensitive).
+pub fn parse_other_mem_sweep_heap_enabled(val: Option<&str>) -> bool {
+    matches!(
+        val.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "true" | "on")
+    )
+}
+
 #[cfg(test)]
 std::thread_local! {
     static TEST_OTHER_MEM_SWEEP_ENABLED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_OTHER_MEM_SWEEP_HEAP_ENABLED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -461,6 +476,35 @@ impl Drop for OtherMemSweepGuard {
 pub fn set_other_mem_sweep_enabled_for_test(val: bool) -> OtherMemSweepGuard {
     let prev = TEST_OTHER_MEM_SWEEP_ENABLED.with(|c| c.replace(Some(val)));
     OtherMemSweepGuard(prev)
+}
+
+#[cfg(test)]
+pub struct OtherMemSweepHeapGuard(Option<bool>);
+
+#[cfg(test)]
+impl Drop for OtherMemSweepHeapGuard {
+    fn drop(&mut self) {
+        TEST_OTHER_MEM_SWEEP_HEAP_ENABLED.with(|c| c.set(self.0));
+    }
+}
+
+#[cfg(test)]
+pub fn set_other_mem_sweep_heap_enabled_for_test(val: bool) -> OtherMemSweepHeapGuard {
+    let prev = TEST_OTHER_MEM_SWEEP_HEAP_ENABLED.with(|c| c.replace(Some(val)));
+    OtherMemSweepHeapGuard(prev)
+}
+
+/// Whether `other-mem` sweeps query `HeapSummary(GetProcessHeap())` (`UCL_OTHER_MEM_SWEEP_HEAP`,
+/// default OFF; `"1"`, `"true"`, or `"on"` opts in).
+pub fn other_mem_sweep_heap_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_OTHER_MEM_SWEEP_HEAP_ENABLED.with(|c| c.get()) {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        parse_other_mem_sweep_heap_enabled(std::env::var("UCL_OTHER_MEM_SWEEP_HEAP").ok().as_deref())
+    })
 }
 
 /// Whether scheduled and growth-triggered `other-mem` sweeps are enabled (`UCL_OTHER_MEM_SWEEP`,
@@ -958,6 +1002,21 @@ mod tests {
             assert!(other_mem_sweep_enabled());
         }
         assert!(!other_mem_sweep_enabled());
+    }
+
+    #[test]
+    fn other_mem_sweep_heap_env_parser_defaults_off_and_opts_in_explicitly() {
+        assert!(!parse_other_mem_sweep_heap_enabled(None));
+        assert!(!parse_other_mem_sweep_heap_enabled(Some("")));
+        assert!(!parse_other_mem_sweep_heap_enabled(Some("0")));
+        assert!(!parse_other_mem_sweep_heap_enabled(Some("false")));
+        assert!(!parse_other_mem_sweep_heap_enabled(Some("off")));
+        assert!(parse_other_mem_sweep_heap_enabled(Some("1")));
+        assert!(parse_other_mem_sweep_heap_enabled(Some(" 1 ")));
+        assert!(parse_other_mem_sweep_heap_enabled(Some("true")));
+        assert!(parse_other_mem_sweep_heap_enabled(Some("TRUE")));
+        assert!(parse_other_mem_sweep_heap_enabled(Some("on")));
+        assert!(parse_other_mem_sweep_heap_enabled(Some(" ON ")));
     }
 
     #[test]

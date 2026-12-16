@@ -545,10 +545,14 @@ fn other_mem_sweep_live_process_captures_heaps_and_private_alloc() {
     let _guard = FreeGuard(ptr);
     let base = ptr as usize;
 
+    // Default (UCL_OTHER_MEM_SWEEP_HEAP unset): skips HeapSummary lock while still reporting
+    // heap_count and full VA commit breakdown.
     let sweep = other_sweep::capture();
     assert!(sweep.heaps.heap_count > 0, "expected at least one Win32 process heap");
-    let def = sweep.heaps.default_heap.expect("HeapSummary should succeed on default process heap");
-    assert!(def.committed > 0, "expected positive committed default-heap bytes");
+    assert!(
+        sweep.heaps.default_heap.is_none(),
+        "HeapSummary must be skipped by default unless UCL_OTHER_MEM_SWEEP_HEAP=1"
+    );
     assert!(sweep.va_commit_private >= SIZE as u64);
     assert!(sweep.unknown_private >= SIZE as u64);
     let found = sweep.top_unknown_bases.iter().find(|b| b.alloc_base == base);
@@ -559,6 +563,15 @@ fn other_mem_sweep_live_process_captures_heaps_and_private_alloc() {
     );
     let lines = sweep.format_lines("test");
     assert!(lines.iter().any(|l| l.contains("other-mem sweep (test,")), "{lines:?}");
+
+    // Opt-in (UCL_OTHER_MEM_SWEEP_HEAP=1): queries default-heap HeapSummary cleanly.
+    let _heap_on = other_sweep::set_other_mem_sweep_heap_enabled_for_test(true);
+    let sweep_heap = other_sweep::capture();
+    let def = sweep_heap
+        .heaps
+        .default_heap
+        .expect("HeapSummary should succeed on default process heap when opted in");
+    assert!(def.committed > 0, "expected positive committed default-heap bytes");
 }
 
 #[test]

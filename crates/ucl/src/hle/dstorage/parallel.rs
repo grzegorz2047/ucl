@@ -12,7 +12,7 @@ use crate::util::{HRESULT, S_OK};
 use std::collections::{HashMap, VecDeque};
 #[cfg(test)]
 use std::sync::atomic::{AtomicI32, AtomicUsize};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use windows_sys::Win32::Foundation::E_OUTOFMEMORY;
 
@@ -440,20 +440,21 @@ impl Drop for DecompressPool {
 // an isolated test pool, shuts down and joins its workers on the last drop.
 static DECOMPRESS_POOL: OnceLock<Option<Arc<DecompressPool>>> = OnceLock::new();
 
-/// Minimum available physical RAM (`2 GiB`) required to dispatch DirectStorage decompression onto
-/// the parallel staging pool; below this threshold requests stay inline to avoid amplifying paging.
-pub(super) const PARALLEL_MIN_AVAIL_PHYS: u64 = 2048 << 20;
+/// Minimum available physical RAM (`128 MiB`) required to dispatch DirectStorage decompression onto
+/// the parallel staging pool; the staging budget itself is strictly capped (`32 MiB` on 16 GiB
+/// hosts), so only acute physical-RAM exhaustion falls back inline.
+pub(super) const PARALLEL_MIN_AVAIL_PHYS: u64 = 128 << 20;
 
-/// Parse `UCL_DSTORAGE_PARALLEL_DECOMPRESS` (default off so RAM-constrained runs do not add
-/// staging buffers unless opted in via `1` / `true` / `on`).
+/// Parse `UCL_DSTORAGE_PARALLEL_DECOMPRESS` (enabled by default; `"0"` / `"false"` / `"off"`
+/// disables parallel zlib worker dispatch).
 pub(super) fn parse_parallel_enabled(val: Option<&str>) -> bool {
-    match val.map(str::trim) {
-        Some(v) if v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on") => true,
-        _ => false,
-    }
+    !matches!(
+        val.map(str::trim),
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off")
+    )
 }
 
-/// Pure headroom predicate: parallel staging requires at least `2 GiB` available physical RAM.
+/// Pure headroom predicate: parallel staging requires at least `128 MiB` available physical RAM.
 pub(super) fn parallel_ram_headroom_ok(avail_phys: Option<u64>) -> bool {
     avail_phys.is_none_or(|p| p >= PARALLEL_MIN_AVAIL_PHYS)
 }
@@ -488,11 +489,47 @@ fn host_total_ram_gib() -> u64 {
     host_memory_status().map_or(16, |(total, _)| total.div_ceil(1 << 30))
 }
 
+/// Lock-free TTL (`250 ms`) caching `GlobalMemoryStatusEx` headroom checks so the DirectStorage
+/// queue hot path does not make a syscall on every request.
+const HEADROOM_CACHE_TTL_MS: u64 = 250;
+
+fn headroom_clock_ms() -> u64 {
+    static T0: OnceLock<std::time::Instant> = OnceLock::new();
+    // Never 0 so 0 remains the uninitialized sentinel for `CACHED_AVAIL_PHYS_AT_MS`.
+    T0.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+static CACHED_AVAIL_PHYS_BYTES: AtomicU64 = AtomicU64::new(u64::MAX);
+static CACHED_AVAIL_PHYS_AT_MS: AtomicU64 = AtomicU64::new(0);
+
+fn cached_avail_phys_with(
+    now_ms: u64,
+    at_slot: &AtomicU64,
+    val_slot: &AtomicU64,
+    query: impl FnOnce() -> Option<u64>,
+) -> Option<u64> {
+    let prev_ms = at_slot.load(Ordering::Acquire);
+    if prev_ms != 0 && now_ms.saturating_sub(prev_ms) < HEADROOM_CACHE_TTL_MS {
+        let raw = val_slot.load(Ordering::Relaxed);
+        return (raw != u64::MAX).then_some(raw);
+    }
+    let fresh = query();
+    val_slot.store(fresh.unwrap_or(u64::MAX), Ordering::Relaxed);
+    at_slot.store(now_ms, Ordering::Release);
+    fresh
+}
+
 fn live_parallel_headroom_ok() -> bool {
     if cfg!(test) {
         return true;
     }
-    parallel_ram_headroom_ok(host_memory_status().map(|(_, avail)| avail))
+    let avail = cached_avail_phys_with(
+        headroom_clock_ms(),
+        &CACHED_AVAIL_PHYS_AT_MS,
+        &CACHED_AVAIL_PHYS_BYTES,
+        || host_memory_status().map(|(_, avail)| avail),
+    );
+    parallel_ram_headroom_ok(avail)
 }
 
 pub(super) fn pool_for(queue: &QueueInner) -> Option<Arc<DecompressPool>> {
@@ -705,7 +742,7 @@ impl<'a> Pipeline<'a> {
             }
             return Some(DecodeKind::Bcpack { mode: bc });
         }
-        if self.parallel_zlib && req.zlib() && !req.memory_source() && !req.dest_physical_pages() {
+        if self.parallel_zlib && req.zlib() && !req.memory_source() {
             let target_size = if req.intermediate_size == 0 { req.destination_size } else { req.intermediate_size } as usize;
             return Some(DecodeKind::Zlib { target_size });
         }

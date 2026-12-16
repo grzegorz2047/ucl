@@ -829,17 +829,46 @@ fn a_destination_decommitted_during_decode_fails_in_fifo_order() {
 }
 
 #[test]
-fn parallel_decompress_defaults_off_and_gates_on_ram_headroom() {
-    assert!(!parse_parallel_enabled(None));
-    assert!(!parse_parallel_enabled(Some("")));
-    assert!(!parse_parallel_enabled(Some("0")));
-    assert!(!parse_parallel_enabled(Some("false")));
+fn parallel_decompress_defaults_on_and_gates_on_ram_headroom() {
+    assert_eq!(PARALLEL_MIN_AVAIL_PHYS, 128 << 20);
+    assert!(parse_parallel_enabled(None));
+    assert!(parse_parallel_enabled(Some("")));
     assert!(parse_parallel_enabled(Some("1")));
     assert!(parse_parallel_enabled(Some(" true ")));
     assert!(parse_parallel_enabled(Some("ON")));
+    assert!(!parse_parallel_enabled(Some("0")));
+    assert!(!parse_parallel_enabled(Some(" 0 ")));
+    assert!(!parse_parallel_enabled(Some("false")));
+    assert!(!parse_parallel_enabled(Some("FALSE")));
+    assert!(!parse_parallel_enabled(Some("off")));
+    assert!(!parse_parallel_enabled(Some(" OFF ")));
     assert!(parallel_ram_headroom_ok(Some(PARALLEL_MIN_AVAIL_PHYS)));
     assert!(!parallel_ram_headroom_ok(Some(PARALLEL_MIN_AVAIL_PHYS - 1)));
     assert!(parallel_ram_headroom_ok(None));
+
+    // Lock-free 250 ms TTL cache avoids redundant GlobalMemoryStatusEx syscalls within the window
+    // and refreshes promptly once >= 250 ms elapse.
+    let at_slot = AtomicU64::new(0);
+    let val_slot = AtomicU64::new(u64::MAX);
+    let mut queries = 0usize;
+    let first = cached_avail_phys_with(1_000, &at_slot, &val_slot, || {
+        queries += 1;
+        Some(256 << 20)
+    });
+    assert_eq!(first, Some(256 << 20));
+    assert_eq!(queries, 1);
+    let cached = cached_avail_phys_with(1_249, &at_slot, &val_slot, || {
+        queries += 1;
+        Some(64 << 20)
+    });
+    assert_eq!(cached, Some(256 << 20), "within 250 ms TTL must reuse cached value");
+    assert_eq!(queries, 1);
+    let refreshed = cached_avail_phys_with(1_250, &at_slot, &val_slot, || {
+        queries += 1;
+        Some(64 << 20)
+    });
+    assert_eq!(refreshed, Some(64 << 20), "at >= 250 ms TTL must refresh");
+    assert_eq!(queries, 2);
 }
 
 #[test]
@@ -1426,7 +1455,13 @@ fn batch_needs_parallel_decompress_filters_plain_memory_and_bcpack_batches() {
     ));
     assert!(!batch_needs_parallel_decompress(file_queue.inner(), &[make_entry(2u64 << BCPACK_SHIFT)]));
 
-    // Supported BCPack and two-stage Zlib+BCPack batches activate parallel decompression.
+    // Supported BCPack, two-stage Zlib+BCPack, and file-backed Zlib (including physical-page
+    // destinations) activate parallel decompression.
+    assert!(batch_needs_parallel_decompress(file_queue.inner(), &[make_entry(ZLIB_BIT)]));
+    assert!(batch_needs_parallel_decompress(
+        file_queue.inner(),
+        &[make_entry(ZLIB_BIT | DEST_PHYS_PAGES_BIT)],
+    ));
     assert!(batch_needs_parallel_decompress(file_queue.inner(), &[make_entry(7u64 << BCPACK_SHIFT)]));
     assert!(batch_needs_parallel_decompress(mem_queue.inner(), &[make_entry(7u64 << BCPACK_SHIFT)]));
     assert!(batch_needs_parallel_decompress(
@@ -1434,4 +1469,104 @@ fn batch_needs_parallel_decompress_filters_plain_memory_and_bcpack_batches() {
         &[make_entry(0), make_entry(ZLIB_BIT | (7u64 << BCPACK_SHIFT))],
     ));
     assert!(!batch_needs_parallel_decompress(disabled_queue.inner(), &[make_entry(7u64 << BCPACK_SHIFT)]));
+}
+
+#[test]
+fn parallel_zlib_into_physical_pages_decodes_on_workers_and_delivers_fifo() {
+    with_deadline(|| {
+        // Two 128 KiB (2 x 64 KiB physical pages) compressed payloads plus one 65-page (> 64
+        // stack cap) test verifying both stack-backed and heap-fallback `deliver_physical_pages`.
+        let p1: Vec<u8> = (0..(128 * 1024)).map(|i| ((i * 31 + 7) & 0xFF) as u8).collect();
+        let p2: Vec<u8> = (0..(128 * 1024)).map(|i| ((i * 53 + 19) & 0xFF) as u8).collect();
+        let p3: Vec<u8> = (0..(65 * 64 * 1024)).map(|i| ((i * 17 + 3) & 0xFF) as u8).collect();
+        let file = TestFile::compressed(&[&p1, &p2, &p3]);
+
+        let alloc_pages = |count: usize| -> Vec<usize> {
+            let mut n = count;
+            let mut pages = vec![0usize; count];
+            let ok = unsafe {
+                crate::hle::kernelx::AllocateTitlePhysicalPages(
+                    null_mut(),
+                    0,
+                    &mut n,
+                    pages.as_mut_ptr(),
+                )
+            };
+            assert_ne!(ok, 0, "AllocateTitlePhysicalPages({count}) failed");
+            assert_eq!(n, count);
+            pages
+        };
+        struct PhysGuard(Vec<usize>);
+        impl Drop for PhysGuard {
+            fn drop(&mut self) {
+                if !self.0.is_empty() {
+                    unsafe {
+                        let _ = crate::hle::kernelx::FreeTitlePhysicalPages(
+                            null_mut(),
+                            self.0.len(),
+                            self.0.as_mut_ptr(),
+                        );
+                    }
+                }
+            }
+        }
+
+        let pages1 = PhysGuard(alloc_pages(2));
+        let pages2 = PhysGuard(alloc_pages(2));
+        let pages3 = PhysGuard(alloc_pages(65));
+
+        // 8 MiB budget so the 4.16 MiB 65-page payload also decodes on the worker pool.
+        let pool = test_pool(2, 8 * 1024 * 1024);
+        let queue = TestQueue::new(Some(pool.clone()), None);
+        let status = TestStatus::new(1);
+
+        let phys_zlib = ZLIB_BIT | DEST_PHYS_PAGES_BIT;
+        unsafe {
+            queue.enqueue(&file.custom_request(
+                0,
+                phys_zlib,
+                pages1.0.as_ptr() as usize,
+                p1.len() as u32,
+                0,
+                1,
+            ));
+            queue.enqueue(&file.custom_request(
+                1,
+                phys_zlib,
+                pages2.0.as_ptr() as usize,
+                p2.len() as u32,
+                0,
+                2,
+            ));
+            queue.enqueue(&file.custom_request(
+                2,
+                phys_zlib,
+                pages3.0.as_ptr() as usize,
+                p3.len() as u32,
+                0,
+                3,
+            ));
+        }
+        queue.status(&status, 0);
+        queue.submit();
+        assert_eq!(status.wait(0), S_OK);
+
+        let metrics = pool.metrics();
+        assert_eq!(
+            metrics.jobs_started, 3,
+            "all 3 DestinationIsPhysicalPages zlib requests must decode on parallel workers"
+        );
+        assert_eq!(metrics.jobs_completed, 3);
+        assert_eq!(metrics.current_staging_bytes, 0);
+
+        let mut got1 = vec![0u8; p1.len()];
+        let mut got2 = vec![0u8; p2.len()];
+        let mut got3 = vec![0u8; p3.len()];
+        assert!(unsafe { crate::hle::kernelx::read_physical_pages(&pages1.0, 0, &mut got1) });
+        assert!(unsafe { crate::hle::kernelx::read_physical_pages(&pages2.0, 0, &mut got2) });
+        assert!(unsafe { crate::hle::kernelx::read_physical_pages(&pages3.0, 0, &mut got3) });
+        assert_eq!(got1, p1);
+        assert_eq!(got2, p2);
+        assert_eq!(got3, p3);
+    });
 }

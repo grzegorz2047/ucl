@@ -1294,7 +1294,7 @@ fn note_request(r: &Request) {
 }
 
 /// Maximum file input retained by a sequential queue worker between requests.
-const MAX_CACHED_FILE_INPUT: usize = 64 * 1024;
+const MAX_CACHED_FILE_INPUT: usize = 1024 * 1024;
 
 /// Copy a memory-backed request's source bytes (physical pages or virtual/GPU-view range) into `out`.
 unsafe fn read_memory_source(r: &Request, src_pages: Option<&[usize]>, out: &mut [u8]) -> Result<(), HRESULT> {
@@ -1331,18 +1331,26 @@ unsafe fn deliver_physical_pages(
     // The list as it is now is taken when all its pages are allocated. A list that was on the
     // enqueuing thread's stack keeps the snapshot: that memory is reused once the call
     // returns, and a page ID written there since can belong to another allocation.
-    let mut current = vec![0usize; pages.len()];
-    let pages = if !dest_on_stack
+    const STACK_PAGE_LIST_CAP: usize = 64;
+    let mut current_stack = [0usize; STACK_PAGE_LIST_CAP];
+    let mut current_heap = Vec::new();
+    let current: &mut [usize] = if pages.len() <= STACK_PAGE_LIST_CAP {
+        &mut current_stack[..pages.len()]
+    } else {
+        current_heap.resize(pages.len(), 0);
+        &mut current_heap
+    };
+    let pages: &[usize] = if !dest_on_stack
         && read_own(r.destination as usize, current.as_mut_ptr() as *mut u8, std::mem::size_of_val(pages))
-        && current[..] != pages[..]
-        && crate::hle::kernelx::physical_pages_live(&current)
+        && *current != *pages
+        && crate::hle::kernelx::physical_pages_live(current)
     {
         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let k = N.fetch_add(1, Ordering::Relaxed) + 1;
         if k == 1 || k.is_power_of_two() {
             crate::xlog_info!("DirectStorage: {k} page lists written after their request was enqueued: the pages named at execution are used");
         }
-        &current[..]
+        &*current
     } else {
         pages
     };
@@ -1353,12 +1361,22 @@ unsafe fn deliver_physical_pages(
     // it has freed or reused meanwhile cannot be told from a late fill. Read like the snapshot
     // (`read_own`): an array unmapped since then fails the request instead of faulting in this
     // worker (#476).
-    let late: Vec<usize>;
-    let pages = if pages.contains(&0) {
-        let mut now = vec![0usize; pages.len()];
+    let mut late_stack = [0usize; STACK_PAGE_LIST_CAP];
+    let mut late_heap = Vec::new();
+    let pages: &[usize] = if pages.contains(&0) {
+        let now: &mut [usize] = if pages.len() <= STACK_PAGE_LIST_CAP {
+            &mut late_stack[..pages.len()]
+        } else {
+            late_heap.resize(pages.len(), 0);
+            &mut late_heap
+        };
         if read_own(r.destination as usize, now.as_mut_ptr() as *mut u8, std::mem::size_of_val(pages)) {
-            late = pages.iter().zip(&now).map(|(&then, &now)| if then != 0 { then } else { now }).collect();
-            &late[..]
+            for (dst, &then) in now.iter_mut().zip(pages) {
+                if then != 0 {
+                    *dst = then;
+                }
+            }
+            &*now
         } else {
             pages
         }
@@ -1749,7 +1767,7 @@ fn batch_needs_parallel_decompress(q: &QueueInner, batch: &[Entry]) -> bool {
         if bc != 0 {
             return want_bcpack && super::bcpack::can_decode(bc);
         }
-        want_zlib && req.zlib() && !req.memory_source() && !req.dest_physical_pages()
+        want_zlib && req.zlib() && !req.memory_source()
     })
 }
 

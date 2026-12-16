@@ -1395,12 +1395,16 @@ pub(super) fn indirect_slice_floor(need: u64, record: u64, split: u32, batch: u6
 }
 
 /// Default `UCL_BATCH_INDIRECT_MIN_MB` slice floor when unset:
-/// - `16` MiB for `>= 32 MiB` batch buffers when `hint` is `None`/`Some(0)` (preserving first-visible
-///   burst headroom across `0 -> 682` without clamps) or when `record_bytes >= LARGE_RECORD_THRESHOLD`
-///   (`4096 B`);
-/// - `4` MiB for steady-state small-record (`< 4096 B`, `hint = Some(g > 0)`) draws, packing 16
-///   draws per 64 MiB / 32 per 128 MiB batch buffer;
-/// - `0` for smaller `< 32 MiB` batch buffers so `BATCH_INDIRECT_MIN` applies.
+/// - `0` for smaller `< 32 MiB` batch buffers so `BATCH_INDIRECT_MIN` applies;
+/// - `4` MiB for small-record (`< 4096 B`) draws with any known hint (including frustum-culled
+///   `Some(0)`, where `4 MiB` already holds `>= 1,024` groups and packs 16 draws per 64 MiB batch);
+/// - `8` MiB for large-record (`>= 4096 B`) draws with small warm feedback (`g * record_bytes <= 1 MiB`)
+///   or frustum-culled mid-size records (`< 12 KiB`, where `8 MiB` already holds `>= 682` groups),
+///   doubling batch packing density from 4 to 8 draws per 64 MiB buffer;
+/// - `12` MiB for larger warm hints (`g * record_bytes > 1 MiB`), covering all observed 5–6× burst
+///   spikes in 1 slice with 0 clamps while `4× hint` still grows smoothly above 12 MiB;
+/// - `16` MiB for cold (`None`) draws and very-large (`>= 12 KiB`) frustum-culled (`Some(0)`) draws,
+///   preserving first-visible burst headroom across `0 -> 682` (`14.3 MiB` at `21 KiB`/record).
 /// Any explicit numeric `UCL_BATCH_INDIRECT_MIN_MB` env value (including `0`) overrides the default.
 #[inline]
 pub(super) const fn default_batch_indirect_min_mb_for(
@@ -1409,15 +1413,28 @@ pub(super) const fn default_batch_indirect_min_mb_for(
     record_bytes: u64,
     hint: Option<u32>,
 ) -> u64 {
-    match override_mb {
-        Some(v) => v,
-        None if batch_cap < (32 << 20) => 0,
-        None if !matches!(hint, Some(g) if g > 0)
-            || record_bytes >= super::indirect_feedback::LARGE_RECORD_THRESHOLD =>
-        {
-            16
+    if let Some(v) = override_mb {
+        return v;
+    }
+    if batch_cap < (32 << 20) {
+        return 0;
+    }
+    if record_bytes < super::indirect_feedback::LARGE_RECORD_THRESHOLD {
+        return match hint {
+            Some(_) => 4,
+            None => 16,
+        };
+    }
+    match hint {
+        Some(0) if record_bytes < 12_288 => 8,
+        Some(0) | None => 16,
+        Some(g) => {
+            if record_bytes.saturating_mul(g as u64) <= (1 << 20) {
+                8
+            } else {
+                12
+            }
         }
-        None => 4,
     }
 }
 
@@ -1451,14 +1468,19 @@ fn slice_floor_covers_modest_spikes_and_preserves_caps() {
     assert_eq!(indirect_slice_floor(256, 256, 65535, 32 * mib, 16), 256);
     assert_eq!(indirect_slice_floor(22 * mib, 21008, 1, 32 * mib, 16), 22 * mib);
 
-    // Default floor preserves 16 MiB for `Some(0)` / `None` / large `>= 4096 B` draws on >=32 MiB
-    // shared batch buffers, lowers active `< 4096 B` draws to 4 MiB, returns 0 for tiny batch
-    // buffers, and honors explicit numeric overrides (including "0").
+    // Default floor preserves 16 MiB for cold `None` and very-large `>= 12 KiB` `Some(0)` draws,
+    // tightens frustum-culled small records (`< 4096 B`, `Some(0)`) to 4 MiB, mid-size/small-hint
+    // large records (`<= 1 MiB` raw or `< 12 KiB` `Some(0)`) to 8 MiB, and larger active hints to
+    // 12 MiB, while returning 0 for tiny batch buffers and honoring explicit overrides.
+    assert_eq!(parse_batch_indirect_min_mb(None, 64 * mib, 21_008, None), 16);
+    assert_eq!(parse_batch_indirect_min_mb(None, 64 * mib, 2_048, None), 16);
     assert_eq!(parse_batch_indirect_min_mb(None, 64 * mib, 21_008, Some(0)), 16);
-    assert_eq!(parse_batch_indirect_min_mb(None, 64 * mib, 2_048, Some(0)), 16);
-    assert_eq!(parse_batch_indirect_min_mb(None, 64 * mib, 21_008, Some(16)), 16);
-    assert_eq!(parse_batch_indirect_min_mb(None, 64 * mib, 6_672, Some(80)), 16);
-    assert_eq!(parse_batch_indirect_min_mb(None, 64 * mib, 4_096, Some(16)), 16);
+    assert_eq!(parse_batch_indirect_min_mb(None, 64 * mib, 6_672, Some(0)), 8);
+    assert_eq!(parse_batch_indirect_min_mb(None, 64 * mib, 2_048, Some(0)), 4);
+    assert_eq!(parse_batch_indirect_min_mb(None, 64 * mib, 21_008, Some(16)), 8);
+    assert_eq!(parse_batch_indirect_min_mb(None, 64 * mib, 6_672, Some(80)), 8);
+    assert_eq!(parse_batch_indirect_min_mb(None, 64 * mib, 4_096, Some(16)), 8);
+    assert_eq!(parse_batch_indirect_min_mb(None, 64 * mib, 18_960, Some(138)), 12);
     assert_eq!(parse_batch_indirect_min_mb(None, 64 * mib, 2_048, Some(16)), 4);
     assert_eq!(parse_batch_indirect_min_mb(None, 32 * mib, 2_048, Some(16)), 4);
     assert_eq!(parse_batch_indirect_min_mb(None, 16 * mib, 21_008, Some(0)), 0);
@@ -1466,22 +1488,22 @@ fn slice_floor_covers_modest_spikes_and_preserves_caps() {
     assert_eq!(parse_batch_indirect_min_mb(Some("8"), 64 * mib, 2_048, Some(16)), 8);
     assert_eq!(parse_batch_indirect_min_mb(Some("bad"), 64 * mib, 21_008, Some(0)), 16);
 
-    // Small-record (`< 4096 B`) active indirect draws pack tightly at 4 MiB (16 draws per 64 MiB batch).
+    // Small-record (`< 4096 B`) active and frustum-culled indirect draws pack tightly at 4 MiB (16 draws per 64 MiB batch).
     let (small_reg, small_sl) =
         plan_batch_indirect_slices_proactive(2_048, 1, Some(16), 64 * mib, 4, true);
     assert_eq!((small_reg, small_sl), (4 * mib, 1));
 
-    // Mid-size `record_bytes = 6_672` (>= 4096 B threshold) receives the 16 MiB large-record floor
-    // (>= 2514 groups, covering 790/803 bursts in 1 slice without clamping).
+    // Mid-size `record_bytes = 6_672` with `hint = Some(80)` (`521 KiB <= 1 MiB`) packs at 8 MiB
+    // (8 draws per 64 MiB batch, >= 1,257 groups, covering 790/803 bursts in 1 slice without clamping).
     for batch_cap in [64 * mib, 32 * mib] {
         let mb_6672 = parse_batch_indirect_min_mb(None, batch_cap, 6_672, Some(80));
-        assert_eq!(mb_6672, 16);
+        assert_eq!(mb_6672, 8);
         let (reg_6672, sl_6672) =
             plan_batch_indirect_slices_proactive(6_672, 1, Some(80), batch_cap, mb_6672, true);
         assert_eq!(sl_6672, 1);
-        assert_eq!(reg_6672, 16 * mib);
+        assert_eq!(reg_6672, 8 * mib);
         let cap_6672 = record_groups(reg_6672, 6_672, 1);
-        assert!(cap_6672 >= 2_514, "expected >= 2514 groups for 6672 B at 16 MiB floor, got {cap_6672}");
+        assert!(cap_6672 >= 1_257, "expected >= 1257 groups for 6672 B at 8 MiB floor, got {cap_6672}");
         assert!(cap_6672 >= 803);
     }
 
