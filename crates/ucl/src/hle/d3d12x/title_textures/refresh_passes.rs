@@ -252,16 +252,18 @@ unsafe fn refresh_parts(
     // the title's own memory: what the CPU wrote goes to its video memory first
     let mut tracked_guard = None;
     if let Some(q) = ID3D12CommandQueue::from_raw_borrowed(&queue) {
+        let mut sparse_retries = 0usize;
         let (outcome, guard) = DIRTY_BUF.with(|dcell| {
             let dirty = dcell.borrow();
             super::super::bvh_want::written(&dirty, page as usize);
             let mut outcome = super::super::sparse::PreparationOutcome::RetryRequired;
             let mut guard = None;
-            for _ in 0..3 {
+            for attempt in 0..3 {
                 let (o, g) = super::super::sparse::before_execute_with_writes(q, &dirty, page as usize, sample.as_deref_mut(), tracked_writes);
                 outcome = o;
                 guard = g;
                 if outcome != super::super::sparse::PreparationOutcome::RetryRequired {
+                    sparse_retries = attempt;
                     break;
                 }
                 super::super::real::stop_if_device_removed();
@@ -270,18 +272,24 @@ unsafe fn refresh_parts(
             (outcome, guard)
         });
         if outcome != super::super::sparse::PreparationOutcome::Ready {
+            super::super::real::REFRESH_ORDER_COUNTERS.record_stop();
+            super::super::real::REFRESH_ORDER_COUNTERS.maybe_log("refresh_order", now_us() / 1000 + 1, true);
             return (outcome, None);
         }
         let mut vram_ready = false;
-        for _ in 0..3 {
+        let mut vram_retries = 0usize;
+        for attempt in 0..3 {
             if super::super::vram::before_execute(q) {
                 vram_ready = true;
+                vram_retries = attempt;
                 break;
             }
             super::super::real::stop_if_device_removed();
             std::thread::yield_now();
         }
         if !vram_ready {
+            super::super::real::REFRESH_ORDER_COUNTERS.record_stop();
+            super::super::real::REFRESH_ORDER_COUNTERS.maybe_log("refresh_order", now_us() / 1000 + 1, true);
             // Preserve collected dirty pages before failing closed so retry work is never dropped
             // and zero native texture upload copies execute while VRAM tile sync is unordered.
             DIRTY_BUF.with(|dcell| {
@@ -297,6 +305,8 @@ unsafe fn refresh_parts(
             );
             return (super::super::sparse::PreparationOutcome::RetryRequired, None);
         }
+        super::super::real::REFRESH_ORDER_COUNTERS.record_ok(sparse_retries + vram_retries);
+        super::super::real::REFRESH_ORDER_COUNTERS.maybe_log("refresh_order", now_us() / 1000 + 1, false);
         tracked_guard = guard;
     }
     // a write where a page the queue's page mappings show is kept is a write to the GPU-view pages

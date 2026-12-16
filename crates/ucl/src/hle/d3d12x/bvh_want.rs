@@ -105,6 +105,291 @@ fn format_max_backoff_line(t: &TopTelemetry, cut: Option<&str>) -> String {
     )
 }
 
+/// Parse `UCL_BVH_PARITY_LOG`: opt-in canonical BVH parity capture (defaults to `false`; enabled
+/// only when explicitly set to `1`, `true`, or `on`).
+fn parse_parity_log_enabled(env: Option<&str>) -> bool {
+    env.map(str::trim)
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on"))
+}
+
+fn parity_log_enabled() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        let raw = std::env::var("UCL_BVH_PARITY_LOG").ok();
+        let on = parse_parity_log_enabled(raw.as_deref());
+        if on {
+            crate::xlog_info!(
+                "D3D12.X: UCL_BVH_PARITY_LOG=1: canonical BVH sync/async parity capture enabled"
+            );
+        }
+        on
+    });
+    *ON
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WalkMode {
+    Sync,
+    Async,
+}
+
+impl WalkMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Sync => "sync",
+            Self::Async => "async",
+        }
+    }
+}
+
+const FNV1A_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV1A_PRIME: u64 = 0x0000_0100_0000_01b3;
+const PARITY_LOG_MAX_BLASES: usize = 512;
+const PARITY_LOG_HEARTBEAT_FRAMES: u64 = 60;
+
+#[inline]
+fn fnv1a_u64(mut h: u64, v: u64) -> u64 {
+    for b in v.to_le_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(FNV1A_PRIME);
+    }
+    h
+}
+
+fn canonicalize_rel_tiles(base: u64, raw: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut merged = raw.to_vec();
+    coalesce_tile_runs_in_place(&mut merged);
+    let mut rel: Vec<(u64, u64)> = merged
+        .into_iter()
+        .map(|(at, len)| (at.wrapping_sub(base), len))
+        .collect();
+    rel.sort_unstable();
+    rel
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CanonicalBlasParity {
+    /// BLAS base VA normalized relative to `reloc_base` (`blas_va.wrapping_sub(reloc_base)`).
+    rel_va: u64,
+    /// Walked or cached node count of this BLAS.
+    nodes: u64,
+    /// Whether this BLAS is currently marked stale.
+    stale: bool,
+    /// `true` when this BLAS came from the cached `Reg::bottoms` map rather than freshly walked.
+    cached: bool,
+    /// Coalesced, sorted tile runs normalized relative to `blas_va`: `(tile_start - blas_va, len)`.
+    rel_tiles: Vec<(u64, u64)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CanonicalBvhParity {
+    mode: WalkMode,
+    frame: u64,
+    present_seq: u64,
+    walk_seq: u64,
+    gen: (u64, u64),
+    reloc_base: u64,
+    tlas_rel: u64,
+    top_nodes: u64,
+    total_nodes: u64,
+    invalidated: bool,
+    /// Coalesced, sorted top tile runs normalized relative to `tlas_va`.
+    top_rel_tiles: Vec<(u64, u64)>,
+    /// Canonical sorted referenced BLAS entries (including cached bottoms).
+    blases: Vec<CanonicalBlasParity>,
+    /// Deterministic 64-bit FNV-1a digest over canonical TLAS + sorted reloc-normalized BLAS
+    /// identities + per-BLAS sorted tile runs (independent of mode, seq, cache hit, and order).
+    digest: u64,
+    /// Deterministic 64-bit FNV-1a digest over address-agnostic sorted BLAS `(nodes, rel_tiles)`
+    /// + top `(top_nodes, top_rel_tiles)` for cross-run heap-layout parity.
+    layout_digest: u64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn capture_canonical_parity(
+    r: &Reg,
+    va: u64,
+    mode: WalkMode,
+    frame: u64,
+    present_seq: u64,
+    walk_seq: u64,
+    gen: (u64, u64),
+    reloc_base: u64,
+    walked_bottoms: &HashSet<u64>,
+    invalidated: bool,
+) -> Option<CanonicalBvhParity> {
+    let t = r.tops.iter().find(|t| t.va == va)?;
+    let tlas_rel = va.wrapping_sub(reloc_base);
+    let top_rel_tiles = canonicalize_rel_tiles(va, &t.tiles);
+    let mut refs = t.referenced.clone();
+    refs.sort_unstable();
+    refs.dedup();
+    let mut blases: Vec<CanonicalBlasParity> = Vec::with_capacity(refs.len());
+    for blas_va in refs {
+        let bottom = r
+            .bottom_map_gen
+            .get(&blas_va)
+            .is_none_or(|&mg| mg == gen.0)
+            .then(|| r.bottoms.get(&blas_va))
+            .flatten();
+        let rel_tiles = bottom.map_or_else(Vec::new, |b| canonicalize_rel_tiles(blas_va, &b.tiles));
+        let nodes = bottom.map_or(0, |b| b.nodes);
+        let stale = bottom.is_none_or(|b| b.stale);
+        let cached = !walked_bottoms.contains(&blas_va);
+        blases.push(CanonicalBlasParity {
+            rel_va: blas_va.wrapping_sub(reloc_base),
+            nodes,
+            stale,
+            cached,
+            rel_tiles,
+        });
+    }
+    blases.sort_by(|a, b| {
+        a.rel_va
+            .cmp(&b.rel_va)
+            .then(a.nodes.cmp(&b.nodes))
+            .then(a.rel_tiles.cmp(&b.rel_tiles))
+    });
+
+    let bottom_nodes: u64 = blases.iter().map(|b| b.nodes).sum();
+    let top_nodes = t.nodes.saturating_sub(bottom_nodes);
+
+    let mut digest = FNV1A_OFFSET;
+    digest = fnv1a_u64(digest, tlas_rel);
+    digest = fnv1a_u64(digest, top_nodes);
+    digest = fnv1a_u64(digest, top_rel_tiles.len() as u64);
+    for &(off, len) in &top_rel_tiles {
+        digest = fnv1a_u64(digest, off);
+        digest = fnv1a_u64(digest, len);
+    }
+    digest = fnv1a_u64(digest, blases.len() as u64);
+    for b in &blases {
+        digest = fnv1a_u64(digest, b.rel_va);
+        digest = fnv1a_u64(digest, b.nodes);
+        digest = fnv1a_u64(digest, b.rel_tiles.len() as u64);
+        for &(off, len) in &b.rel_tiles {
+            digest = fnv1a_u64(digest, off);
+            digest = fnv1a_u64(digest, len);
+        }
+    }
+
+    let mut layout_items: Vec<(u64, &[(u64, u64)])> =
+        blases.iter().map(|b| (b.nodes, b.rel_tiles.as_slice())).collect();
+    layout_items.sort_unstable();
+    let mut layout_digest = FNV1A_OFFSET;
+    layout_digest = fnv1a_u64(layout_digest, top_nodes);
+    layout_digest = fnv1a_u64(layout_digest, top_rel_tiles.len() as u64);
+    for &(off, len) in &top_rel_tiles {
+        layout_digest = fnv1a_u64(layout_digest, off);
+        layout_digest = fnv1a_u64(layout_digest, len);
+    }
+    layout_digest = fnv1a_u64(layout_digest, layout_items.len() as u64);
+    for (nodes, runs) in layout_items {
+        layout_digest = fnv1a_u64(layout_digest, nodes);
+        layout_digest = fnv1a_u64(layout_digest, runs.len() as u64);
+        for &(off, len) in runs {
+            layout_digest = fnv1a_u64(layout_digest, off);
+            layout_digest = fnv1a_u64(layout_digest, len);
+        }
+    }
+
+    Some(CanonicalBvhParity {
+        mode,
+        frame,
+        present_seq,
+        walk_seq,
+        gen,
+        reloc_base,
+        tlas_rel,
+        top_nodes,
+        total_nodes: t.nodes,
+        invalidated,
+        top_rel_tiles,
+        blases,
+        digest,
+        layout_digest,
+    })
+}
+
+fn format_tile_runs(runs: &[(u64, u64)]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    for (i, &(off, len)) in runs.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(&mut out, "{off:#x}+{len:#x}");
+    }
+    out
+}
+
+fn format_parity_log_line(p: &CanonicalBvhParity) -> String {
+    use std::fmt::Write as _;
+    let cached_count = p.blases.iter().filter(|b| b.cached).count();
+    let mut out = format!(
+        "D3D12.X: bvh_parity mode={} frame={} present={} walk={} gen=({},{}) tlas_rel={:#x} reloc_base={:#x} invalidated={} top_nodes={} total_nodes={} blas_count={} cached_blas={} digest={:016x} layout_digest={:016x} top_tiles=[{}] blases=[",
+        p.mode.as_str(),
+        p.frame,
+        p.present_seq,
+        p.walk_seq,
+        p.gen.0,
+        p.gen.1,
+        p.tlas_rel,
+        p.reloc_base,
+        p.invalidated,
+        p.top_nodes,
+        p.total_nodes,
+        p.blases.len(),
+        cached_count,
+        p.digest,
+        p.layout_digest,
+        format_tile_runs(&p.top_rel_tiles),
+    );
+    let shown = p.blases.len().min(PARITY_LOG_MAX_BLASES);
+    for (i, b) in p.blases[..shown].iter().enumerate() {
+        if i > 0 {
+            out.push(';');
+        }
+        let src_tag = if b.cached { 'c' } else { 'w' };
+        let stale_tag = if b.stale { "!" } else { "" };
+        let _ = write!(
+            &mut out,
+            "{:#x}:{}:{}{}:({})",
+            b.rel_va,
+            b.nodes,
+            src_tag,
+            stale_tag,
+            format_tile_runs(&b.rel_tiles),
+        );
+    }
+    if p.blases.len() > shown {
+        let _ = write!(&mut out, ";...+{}", p.blases.len() - shown);
+    }
+    out.push(']');
+    out
+}
+
+fn should_emit_parity_log(
+    last_by_tlas: &mut HashMap<u64, (u64, u64)>,
+    tlas_va: u64,
+    frame: u64,
+    digest: u64,
+) -> bool {
+    match last_by_tlas.get(&tlas_va).copied() {
+        Some((last_frame, last_digest))
+            if last_digest == digest && frame.saturating_sub(last_frame) < PARITY_LOG_HEARTBEAT_FRAMES =>
+        {
+            false
+        }
+        _ => {
+            if last_by_tlas.len() >= TOPS * 2 && !last_by_tlas.contains_key(&tlas_va) {
+                last_by_tlas.clear();
+            }
+            last_by_tlas.insert(tlas_va, (frame, digest));
+            true
+        }
+    }
+}
+
 struct Bottom {
     tiles: Vec<(u64, u64)>,
     cpu: Vec<u64>,
@@ -421,18 +706,18 @@ fn spawn_bg_worker() -> std::io::Result<std::thread::JoinHandle<()>> {
     spawn_worker_thread("ucl-bvh-walk", || {
         let _exit_guard = WorkerExitGuard(&FRAME_WORKER);
         while let Some((target_frame, lag_us)) = FRAME_WORKER.take_pending_blocking() {
-            let any_invalidated = run_due_walks_at(target_frame, lag_us);
+            let any_invalidated = run_due_walks_at(target_frame, lag_us, WalkMode::Async);
             // One bounded immediate retry if a concurrent write/remap invalidated a walk
             // and no newer PresentX frame has already queued another wakeup.
             if any_invalidated && !FRAME_WORKER.has_pending() {
-                let _ = run_due_walks_at(target_frame, 0);
+                let _ = run_due_walks_at(target_frame, 0, WalkMode::Async);
             }
         }
     })
 }
 
 fn walk_sync(target_frame: u64) {
-    let _ = run_due_walks_at(target_frame, 0);
+    let _ = run_due_walks_at(target_frame, 0, WalkMode::Sync);
 }
 
 fn dispatch_frame(
@@ -818,7 +1103,7 @@ pub fn view_made(va: u64) {
     match known {
         Some(tiles) => ask(&tiles),
         None => {
-            let _ = walk(va, 0);
+            let _ = walk(va, 0, WalkMode::Sync);
         }
     }
 }
@@ -838,12 +1123,12 @@ pub fn frame() {
     dispatch_frame(&FRAME_WORKER, frame, sync_walk_enabled(), spawn_bg_worker, walk_sync);
 }
 
-fn run_due_walks_at(target_frame: u64, lag_us: u64) -> bool {
+fn run_due_walks_at(target_frame: u64, lag_us: u64, mode: WalkMode) -> bool {
     let mut any_invalidated = false;
     let gen = view_want::generation();
     for (idx, va) in with(|r| due_at(r, target_frame, gen)).into_iter().enumerate() {
         let lag = if idx == 0 { lag_us } else { 0 };
-        if walk(va, lag) {
+        if walk(va, lag, mode) {
             any_invalidated = true;
         }
     }
@@ -1661,7 +1946,7 @@ impl Drop for WalkGuard {
 
 /// Returns `true` if the walk was invalidated mid-flight by a concurrent write or remap/generation
 /// change so the background worker may schedule a bounded retry.
-fn walk(va: u64, queue_lag_us: u64) -> bool {
+fn walk(va: u64, queue_lag_us: u64, mode: WalkMode) -> bool {
     let total_t0 = Instant::now();
     ACTIVE_WALKS.fetch_add(1, Ordering::AcqRel);
     let gen_before = view_want::generation();
@@ -1694,9 +1979,25 @@ fn walk(va: u64, queue_lag_us: u64) -> bool {
     let gen_change = GenChange::between(gen_before, gen_after);
     let cpu_tiles_us = u64::try_from(cpu_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
 
+    static WALKS: AtomicU64 = AtomicU64::new(0);
+    let n = WALKS.fetch_add(1, Ordering::Relaxed) + 1;
+    let parity_on = parity_log_enabled();
+    let walked_bottoms: HashSet<u64> = if parity_on {
+        s.bottoms.iter().map(|b| b.base).collect()
+    } else {
+        HashSet::new()
+    };
+    let reloc_base = if parity_on {
+        let (view_base, view_len) = super::bind::view_span();
+        if view_len != 0 && va >= view_base { view_base } else { va }
+    } else {
+        0
+    };
+    let present_seq = if parity_on { FRAME_SEQ.load(Ordering::Relaxed) } else { 0 };
+
     let finish_t0 = Instant::now();
-    let (nodes, bottom_bytes, invalidated, top_telemetry) = with(|r| {
-        finish_walk_checked(
+    let ((nodes, bottom_bytes, invalidated, top_telemetry), parity_snap) = with(|r| {
+        let res = finish_walk_checked(
             r,
             va,
             frame,
@@ -1709,7 +2010,24 @@ fn walk(va: u64, queue_lag_us: u64) -> bool {
             bottoms_cpu,
             &mut tiles,
             BOTTOMS,
-        )
+        );
+        let parity = if parity_on {
+            capture_canonical_parity(
+                r,
+                va,
+                mode,
+                frame,
+                present_seq,
+                n,
+                gen_after,
+                reloc_base,
+                &walked_bottoms,
+                res.2,
+            )
+        } else {
+            None
+        };
+        (res, parity)
     });
     guard.finished = true;
     drop(guard);
@@ -1719,6 +2037,17 @@ fn walk(va: u64, queue_lag_us: u64) -> bool {
     ask(&tiles);
     let ask_us = u64::try_from(ask_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
     let total_us = u64::try_from(total_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+
+    if let Some(parity) = parity_snap {
+        static LAST_PARITY: LazyLock<Mutex<HashMap<u64, (u64, u64)>>> = LazyLock::new(Default::default);
+        let emit = {
+            let mut g = LAST_PARITY.lock().unwrap_or_else(|e| e.into_inner());
+            should_emit_parity_log(&mut g, va, parity.frame, parity.digest)
+        };
+        if emit {
+            crate::xlog_info!("{}", format_parity_log_line(&parity));
+        }
+    }
 
     if let Some(tt) = top_telemetry {
         if tt.just_became_valid || tt.attempts == 1 || tt.attempts.is_power_of_two() {
@@ -1761,8 +2090,6 @@ fn walk(va: u64, queue_lag_us: u64) -> bool {
             );
         }
     }
-    static WALKS: AtomicU64 = AtomicU64::new(0);
-    let n = WALKS.fetch_add(1, Ordering::Relaxed) + 1;
     if n.is_power_of_two() {
         let top_kib = s.top.tiles.iter().map(|x| x.1).sum::<u64>() >> 10;
         let cut = s.cut.map_or(String::new(), |c| format!(", truncated: {c}"));

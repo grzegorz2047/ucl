@@ -955,3 +955,154 @@ fn content_hash_and_bytes_all_zero_avx2_parity_and_zero_skip_invariants() {
     let (ch2, _) = unsafe { changed(&[Written { src, size: 2 * PAGE, dirty: &dirty, known: &known, pages: None }], true) };
     assert_eq!(ch2, vec![Change::Parts(vec![(PAGE, 2 * PAGE)])]);
 }
+
+#[test]
+fn fill_hashed_skips_clean_neighbors_and_fresh_dirty_pages_while_catching_decommit_and_aba() {
+    use windows_sys::Win32::System::Memory::{
+        VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
+    };
+    const MEM_WRITE_WATCH: u32 = 0x20_0000;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetWriteWatch(
+            flags: u32,
+            base: *const c_void,
+            size: usize,
+            addresses: *mut *mut c_void,
+            count: *mut usize,
+            granularity: *mut u32,
+        ) -> u32;
+        fn ResetWriteWatch(base: *const c_void, size: usize) -> u32;
+    }
+
+    unsafe {
+        let Some(dev) = test_device() else { return };
+        // 256x256 RGBA8 in 64KB_S: 4 x 64 KiB blocks (64 x 4 KiB pages total).
+        let m = make(&dev, (3, 256, 256, 1, 1, 28, 0x109));
+        let size = m.tex.size() as usize;
+        assert_eq!(size, 4 * 0x1_0000);
+        let src = VirtualAlloc(
+            std::ptr::null(),
+            size,
+            MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+            PAGE_READWRITE,
+        ) as usize;
+        assert_ne!(src, 0);
+
+        let content = random_bytes(size, 123);
+        let put = |from: usize, to: usize| {
+            std::ptr::copy_nonoverlapping(content.as_ptr().add(from), (src + from) as *mut u8, to - from);
+        };
+        put(0, size);
+
+        let known: Known = Default::default();
+        let pages: Vec<usize> = (0..size / PAGE).map(|k| src + k * PAGE).collect();
+        let look = |of: &[usize]| changed(&[Written { src, size, dirty: of, known: &known, pages: None }], true).0.remove(0);
+        let upload_with = |changed: Option<Vec<(usize, usize)>>, fresh: bool| -> usize {
+            let it = [Item {
+                res: m.res.clone(),
+                src,
+                tex: Arc::clone(&m.tex),
+                states: vec![D3D12_RESOURCE_STATE_COMMON],
+                changed,
+                known: Some(Arc::clone(&known)),
+                pages: None,
+                mapped_levels: None,
+            }];
+            let (mut p, mut bytes) = (Vec::new(), 0u64);
+            plan_item(&dev, 0, &it[0], &mut bytes, &mut p).unwrap();
+            let mut buf = vec![0u8; bytes as usize];
+            FILL_NOTE_HASHES.with(|c| c.set(0));
+            fill_with_fresh(&it, &p, &work_of(&it, &p), buf.as_mut_ptr(), bytes, &[fresh]);
+            FILL_NOTE_HASHES.with(|c| c.get())
+        };
+
+        // Verify cached partial footprint format matches native `GetCopyableFootprints`.
+        let rd = m.res.GetDesc();
+        let mut expected_fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        dev.GetCopyableFootprints(&rd, 0, 1, 0, Some(&mut expected_fp), None, None, None);
+        assert_eq!(copyable_footprint_format(&dev, &rd), expected_fp.Footprint.Format);
+        assert_eq!(copyable_footprint_format(&dev, &rd), expected_fp.Footprint.Format);
+
+        // Initial whole upload populates all 64 page hashes.
+        all_sent(&known, src, size);
+        let _ = upload_with(None, false);
+        assert_eq!(look(&pages), Change::None);
+
+        // 1. Layer 1 (`hashes_fresh = false`): 1 dirty page inside a 16-page (64 KiB) block hashes
+        //    ONLY that 1 dirty page and skips all 15 clean committed neighbor pages.
+        *((src + 0x1_0000) as *mut u8) ^= 1;
+        assert_eq!(look(&[src + 0x1_0000]), Change::Parts(vec![(0x1_0000, 0x1_1000)]));
+        let hashed_layer1 = upload_with(Some(vec![(0x1_0000, 0x1_1000)]), false);
+        assert_eq!(hashed_layer1, 1, "Layer 1 must hash only the 1 dirty page and skip all 15 clean neighbors");
+
+        // 2. Decommitted neighbor safety: even with `hashes_fresh = true`, a decommitted neighbor
+        //    produces `all_committed == false`, so `Hashes::note` still records `whole_zero` for it.
+        *((src + 0x1_0000) as *mut u8) ^= 1;
+        assert_eq!(look(&[src + 0x1_0000]), Change::Parts(vec![(0x1_0000, 0x1_1000)]));
+        assert_ne!(VirtualFree((src + 0x1_8000) as *mut c_void, 0x8000, MEM_DECOMMIT), 0);
+        let hashed_decommit = upload_with(Some(vec![(0x1_0000, 0x1_1000)]), true);
+        assert!(hashed_decommit > 0, "decommitted block must not skip hashing");
+        assert!(!VirtualAlloc((src + 0x1_8000) as *const c_void, 0x8000, MEM_COMMIT, PAGE_READWRITE).is_null());
+        put(0x1_8000, 0x2_0000);
+        assert_eq!(
+            look(&pages[0x18..0x20]),
+            Change::Parts(vec![(0x1_8000, 0x2_0000)]),
+            "decommitted neighbors must have been recorded as zeros"
+        );
+        let _ = upload_with(Some(vec![(0x1_8000, 0x2_0000)]), false);
+        assert_eq!(look(&pages), Change::None);
+
+        // 3. Layer 2 (`hashes_fresh = true`): when dirty pages were freshly hashed by `changed()`
+        //    and all pages stay committed, `fill_with_fresh` executes ZERO `content_hash` calls!
+        *((src + 0x2_0000) as *mut u8) ^= 1;
+        *((src + 0x2_1000) as *mut u8) ^= 1;
+        assert_eq!(ResetWriteWatch(src as *const c_void, size), 0);
+        assert_eq!(
+            look(&[src + 0x2_0000, src + 0x2_1000]),
+            Change::Parts(vec![(0x2_0000, 0x2_2000)])
+        );
+        let hashed_layer2 = upload_with(Some(vec![(0x2_0000, 0x2_2000)]), true);
+        assert_eq!(hashed_layer2, 0, "Layer 2 must skip hashing both dirty pages and clean neighbors in fill");
+
+        // 4. Layer 2 concurrent-write ABA protection: mutate page 0 -> reset watch -> `changed()`
+        //    records `mutated` -> concurrent write zeroes page 0 before `fill` -> `fill` skips
+        //    re-hashing -> post-fill `GetWriteWatch(0)` detects page 0 and invalidates it via
+        //    `not_known` -> ABA revert back to `mutated` MUST still report `Change::Parts`.
+        *((src + 5) as *mut u8) ^= 1;
+        let mutated_page0 = std::slice::from_raw_parts(src as *const u8, PAGE).to_vec();
+        assert_eq!(ResetWriteWatch(src as *const c_void, size), 0);
+        assert_eq!(look(&[src]), Change::Parts(vec![(0, PAGE)]));
+        // Concurrent CPU write between `changed()` and `fill()`:
+        std::ptr::write_bytes(src as *mut u8, 0, PAGE);
+        let hashed_aba = upload_with(Some(vec![(0, PAGE)]), true);
+        assert_eq!(hashed_aba, 0);
+        // Post-fill non-reset `GetWriteWatch(0)` catches the concurrent write to page 0.
+        let mut watch_buf = [std::ptr::null_mut::<c_void>(); 64];
+        let (mut count, mut gran) = (watch_buf.len(), PAGE as u32);
+        assert_eq!(
+            GetWriteWatch(0, src as *const c_void, size, watch_buf.as_mut_ptr(), &mut count, &mut gran),
+            0
+        );
+        let dirtied: Vec<(usize, usize)> = watch_buf[..count]
+            .iter()
+            .filter_map(|&p| {
+                let p = p as usize;
+                let lo = p.max(src);
+                let hi = (p + gran as usize).min(src + size);
+                (lo < hi).then_some((lo - src, hi - src))
+            })
+            .collect();
+        assert!(dirtied.contains(&(0, PAGE)), "GetWriteWatch(0) must detect concurrent write to page 0: {dirtied:?}");
+        not_known(&known, src, Some(&dirtied));
+        // ABA revert back to `mutated_page0`:
+        std::ptr::copy_nonoverlapping(mutated_page0.as_ptr(), src as *mut u8, PAGE);
+        assert_eq!(
+            look(&[src]),
+            Change::Parts(vec![(0, PAGE)]),
+            "ABA revert after post-fill GetWriteWatch(0) invalidation must still upload"
+        );
+
+        VirtualFree(src as *mut c_void, 0, MEM_RELEASE);
+    }
+}

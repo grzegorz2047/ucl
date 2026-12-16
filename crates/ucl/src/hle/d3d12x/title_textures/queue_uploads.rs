@@ -202,6 +202,28 @@ pub(super) unsafe fn title_queue_for(dev: &ID3D12Device, title: Option<&ID3D12Co
     (qd?.as_raw() == dev.as_raw()).then(|| q.clone())
 }
 
+/// Fence value of the oldest prefix of `(fence_val, job_bytes)` needed to bring `total_bytes`
+/// down to or below `hard_cap` (`None` if already `<= hard_cap` or empty).
+fn hard_cap_wait_target(
+    in_flight: impl IntoIterator<Item = (u64, u64)>,
+    total_bytes: u64,
+    hard_cap: u64,
+) -> Option<u64> {
+    if total_bytes <= hard_cap {
+        return None;
+    }
+    let mut remaining = total_bytes;
+    let mut target = None;
+    for (v, job_bytes) in in_flight {
+        remaining = remaining.saturating_sub(job_bytes);
+        target = Some(v);
+        if remaining <= hard_cap {
+            break;
+        }
+    }
+    target
+}
+
 /// The uploads of `q` the GPU is done with, oldest first, and, while more than `cap` bytes are in
 /// flight, the older ones as it gets done with them, for up to `wait_ms`. The caller gives them
 /// back (`texture_upload::give_back`) once it no longer holds the queue's state.
@@ -680,10 +702,11 @@ pub(in crate::hle::d3d12x) fn apply_rebound_delta_to_plan(
 fn replan_items_after_rebind(
     items: &mut [texture_upload::Item],
     planned: &mut [PlannedUploadItem],
+    hashes_fresh: &mut [bool],
     is_gpu_written: impl Fn(usize) -> bool,
     mut take_delta: impl FnMut(usize, u64) -> super::super::vram::ReboundUploadDelta,
 ) {
-    for (it, meta) in items.iter_mut().zip(planned.iter_mut()) {
+    for (idx, (it, meta)) in items.iter_mut().zip(planned.iter_mut()).enumerate() {
         let gpu_written = meta.suppressed_gpu_written || is_gpu_written(meta.title_key);
         let delta = if gpu_written {
             super::super::vram::ReboundUploadDelta::Unchanged
@@ -698,11 +721,14 @@ fn replan_items_after_rebind(
             gpu_written,
             delta,
             |cur, owed| with_fresh_levels(cur, owed, tex),
-        ) && !meta.suppressed_gpu_written
-            && it.changed.is_none()
-        {
-            if let Some(ref k) = it.known {
-                texture_upload::all_sent(k, it.src, it.tex.size() as usize);
+        ) {
+            if let Some(fresh) = hashes_fresh.get_mut(idx) {
+                *fresh = false;
+            }
+            if !meta.suppressed_gpu_written && it.changed.is_none() {
+                if let Some(ref k) = it.known {
+                    texture_upload::all_sent(k, it.src, it.tex.size() as usize);
+                }
             }
         }
     }
@@ -912,10 +938,26 @@ unsafe fn submit_prepared_on_queue_validated(
     q.in_flight.push_back((sent.value, f));
     IN_FLIGHT_JOBS.fetch_add(1, Ordering::Release);
     IN_FLIGHT_BYTES_LIVE.fetch_add(job_bytes, Ordering::Release);
-    let (soft_cap, hard_cap) = in_flight_caps_for(crate::util::under_wine());
-    let mut retired = reclaim(q, soft_cap, 20);
-    retired.extend(reclaim(q, hard_cap, 10_000));
+    let (_soft_cap, hard_cap) = in_flight_caps_for(crate::util::under_wine());
+    // Non-blocking reclaim under the per-queue lock (`wait_ms = 0`, zero sleep inside
+    // `ON_QUEUE`/`REFRESH`). Only emergency `hard_cap` backpressure waits — strictly AFTER
+    // releasing `slot` via an event-driven `fence::wait`.
+    let mut retired = reclaim(q, u64::MAX, 0);
+    let hard_wait = hard_cap_wait_target(
+        q.in_flight.iter().map(|(v, job)| (*v, job.bytes)),
+        q.bytes,
+        hard_cap,
+    )
+    .map(|target_val| (q.fence.clone(), target_val));
     drop(slot);
+    if let Some((fence, target_val)) = hard_wait {
+        let _ = crate::gpu::fence::wait(&fence, target_val, dev, None, 10_000);
+        let mut slot = state.lock().unwrap();
+        if let Some(q) = slot.as_mut() {
+            retired.extend(reclaim(q, u64::MAX, 0));
+        }
+        drop(slot);
+    }
     retired.into_iter().for_each(texture_upload::give_back);
     SubmitStep::Submitted((failed, bytes, Some(sent)))
 }
@@ -931,6 +973,7 @@ pub(super) unsafe fn submit_on_planned(
     queue: &ID3D12CommandQueue,
     items: &mut [texture_upload::Item],
     planned: &mut [PlannedUploadItem],
+    hashes_fresh: &mut [bool],
     batch_rebind_gen: u64,
 ) -> Result<(Vec<(usize, String)>, u64, Option<texture_upload::Sent>), String> {
     converge_and_submit_upload_batch_core(
@@ -948,24 +991,26 @@ pub(super) unsafe fn submit_on_planned(
             super::super::vram::before_execute_for_upload(queue)
         },
         super::super::vram::current_rebind_gen,
-        (),
+        hashes_fresh,
         |items, planned, _| suppress_gpu_written_entries(items, planned),
-        |items, planned, _| {
+        |items, planned, fresh| {
             replan_items_after_rebind(
                 items,
                 planned,
+                *fresh,
                 is_entry_gpu_written,
                 super::super::vram::take_rebound_upload_since,
             );
         },
-        |items, planned, expected_gen, rebind_gen, _| {
+        |items, planned, expected_gen, rebind_gen, fresh| {
             let any_suppressed = planned.iter().any(|m| m.suppressed_gpu_written);
             if !any_suppressed {
                 // Driver footprint queries and rectangle planning do not touch live bytes; keep
                 // them outside the queue lock and revalidate `rebind_gen` + live GPU-written
                 // status through queue handoff right before `submit_prepared`.
+                let fresh_vec = fresh.to_vec();
                 let prepared = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    texture_upload::prepare(dev, items)
+                    texture_upload::prepare_with_fresh(dev, items, fresh_vec)
                 })) {
                     Ok(p) => p,
                     Err(_) => {
@@ -989,17 +1034,19 @@ pub(super) unsafe fn submit_on_planned(
             } else {
                 let mut active_indices = Vec::with_capacity(items.len());
                 let mut active_items = Vec::with_capacity(items.len());
+                let mut active_fresh = Vec::with_capacity(items.len());
                 for (orig_idx, (it, meta)) in items.iter().zip(planned.iter()).enumerate() {
                     if !meta.suppressed_gpu_written {
                         active_indices.push(orig_idx);
                         active_items.push(clone_upload_item(it));
+                        active_fresh.push(fresh.get(orig_idx).copied().unwrap_or(false));
                     }
                 }
                 if active_items.is_empty() {
                     return SubmitStep::Submitted((Vec::new(), 0, None));
                 }
                 let prepared = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    texture_upload::prepare(dev, &active_items)
+                    texture_upload::prepare_with_fresh(dev, &active_items, active_fresh)
                 })) {
                     Ok(p) => p,
                     Err(_) => {
@@ -1047,5 +1094,73 @@ pub(super) unsafe fn submit_on(dev: &ID3D12Device, queue: &ID3D12CommandQueue, i
         SubmitStep::VramUnordered => Err("texture upload: VRAM tile mapping sync is unordered or covering queue Wait failed in queue turn".to_string()),
         SubmitStep::Fatal(e) => Err(e),
         SubmitStep::RebindAdvanced | SubmitStep::NewlyGpuWritten => unreachable!(),
+    }
+}
+
+#[test]
+fn reclaim_nonblocking_never_sleeps_past_soft_cap_under_queue_lock() {
+    let m = 1u64 << 20;
+    assert_eq!(hard_cap_wait_target([], 0, 256 * m), None);
+    assert_eq!(hard_cap_wait_target([(1, 100 * m), (2, 100 * m)], 200 * m, 256 * m), None);
+    assert_eq!(hard_cap_wait_target([(1, 100 * m), (2, 156 * m)], 256 * m, 256 * m), None);
+    assert_eq!(
+        hard_cap_wait_target([(1, 300 * m), (2, 300 * m), (3, 300 * m)], 900 * m, 500 * m),
+        Some(2)
+    );
+    assert_eq!(hard_cap_wait_target([(7, 3000 * m)], 3000 * m, 2048 * m), Some(7));
+
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Dxgi::*;
+    unsafe {
+        let warp_only = crate::gpu::adapter::Selector::from_env_or("auto") == crate::gpu::adapter::Selector::Warp;
+        let mut dev: Option<ID3D12Device> = None;
+        if warp_only || D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut dev).is_err() {
+            dev = None;
+            if let Ok(warp) = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+                .and_then(|f| f.EnumWarpAdapter::<IDXGIAdapter>())
+            {
+                let _ = D3D12CreateDevice(&warp, D3D_FEATURE_LEVEL_11_0, &mut dev);
+            }
+        }
+        let Some(dev) = dev else { return };
+        let fence: ID3D12Fence = dev.CreateFence(1, D3D12_FENCE_FLAG_NONE).unwrap();
+        let job_done = texture_upload::take_for_test(&dev, 1 << 20).unwrap();
+        let mut job_pending = texture_upload::take_for_test(&dev, 1 << 20).unwrap();
+        let (soft_cap, _) = in_flight_caps_for(crate::util::under_wine());
+        let orig_done_bytes = job_done.bytes;
+        let orig_pending_bytes = job_pending.bytes;
+        let synth_pending_bytes = orig_pending_bytes.max(soft_cap + (16 << 20));
+        job_pending.bytes = synth_pending_bytes;
+        let total_bytes = job_done.bytes + job_pending.bytes;
+        let mut in_flight = std::collections::VecDeque::new();
+        in_flight.push_back((1u64, job_done));
+        in_flight.push_back((2u64, job_pending));
+        IN_FLIGHT_JOBS.fetch_add(2, Ordering::Release);
+        IN_FLIGHT_BYTES_LIVE.fetch_add(total_bytes, Ordering::Release);
+        let mut q = QueueUploads { fence, value: 2, in_flight, bytes: total_bytes };
+
+        let t0 = std::time::Instant::now();
+        let mut retired = reclaim(&mut q, u64::MAX, 0);
+        let elapsed = t0.elapsed();
+
+        assert!(
+            elapsed < std::time::Duration::from_millis(15),
+            "non-blocking reclaim must not sleep past soft_cap (took {elapsed:?})"
+        );
+        assert_eq!(retired.len(), 1, "completed prefix job (fence 1 <= 1) must be reclaimed immediately");
+        assert_eq!(q.in_flight.len(), 1, "unsignaled job (fence 2 > 1) must remain in flight");
+        assert!(q.bytes > soft_cap, "queue bytes remain past soft_cap without blocking");
+
+        for j in &mut retired {
+            j.bytes = orig_done_bytes;
+        }
+        if let Some((_, j)) = q.in_flight.front_mut() {
+            let diff = j.bytes - orig_pending_bytes;
+            j.bytes = orig_pending_bytes;
+            q.bytes -= diff;
+            IN_FLIGHT_BYTES_LIVE.fetch_sub(diff, Ordering::Release);
+        }
+        drop(q);
+        retired.into_iter().for_each(texture_upload::give_back);
     }
 }

@@ -10,7 +10,7 @@
 
 use std::cell::RefCell;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use windows::core::Interface;
@@ -569,6 +569,12 @@ pub(super) unsafe fn changed(textures: &[Written], trust: bool) -> (Vec<Change>,
 
 thread_local! {
     static SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static READ_STATUS_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+thread_local! {
+    static FILL_NOTE_HASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Where the 64 KiB pages of a texture in a GPU view are read, resolved once for an upload
@@ -630,20 +636,40 @@ impl PageMap {
     /// The bytes of the texture's address `at` on into `to`, a 64 KiB page at a time: zeros for a
     /// page that shows nothing (or lies past the table), where it is kept for a mapped page (one
     /// read: a physical page is committed whole or not at all), as any title memory otherwise.
-    pub unsafe fn copy(&self, at: usize, to: &mut [u8]) {
+    /// Returns `true` (`all_committed`) iff every byte came from committed, readable memory without
+    /// zero-filling any unmapped or decommitted page.
+    pub unsafe fn copy_with_status(&self, at: usize, to: &mut [u8]) -> bool {
         let mut done = 0;
+        let mut all_committed = true;
         while done < to.len() {
             let a = at + done;
             let (k, off) = (a.wrapping_sub(self.first) / Self::PAGE, a & (Self::PAGE - 1));
             let n = (Self::PAGE - off).min(to.len() - done);
             let piece = &mut to[done..done + n];
             match self.at.get(k).copied().filter(|_| a >= self.first).unwrap_or(0) {
-                0 => piece.fill(0),
-                p if p & 1 != 0 => super::title_textures::read_committed_into((p & !1) + off, piece),
-                p => drop(super::title_textures::copy_or_zeros(p + off, piece)),
+                0 => {
+                    piece.fill(0);
+                    all_committed = false;
+                }
+                p if p & 1 != 0 => {
+                    if !super::title_textures::read_committed_into((p & !1) + off, piece) {
+                        all_committed = false;
+                    }
+                }
+                p => {
+                    if !super::title_textures::copy_or_zeros(p + off, piece) {
+                        all_committed = false;
+                    }
+                }
             }
             done += n;
         }
+        all_committed
+    }
+
+    /// Same as [`Self::copy_with_status`], discarding the `all_committed` flag.
+    pub unsafe fn copy(&self, at: usize, to: &mut [u8]) {
+        let _ = self.copy_with_status(at, to);
     }
 }
 
@@ -668,6 +694,57 @@ pub(super) unsafe fn read<R>(pages: Option<&PageMap>, at: usize, len: usize, f: 
         });
     }
     super::title_textures::with_title_bytes(at, len, f)
+}
+
+/// Like [`read`], also passing `all_committed` (`true` iff every byte came from committed,
+/// readable backing memory without zero-filling any unmapped, decommitted, or guarded page).
+pub(super) unsafe fn read_with_status<R>(
+    pages: Option<&PageMap>,
+    at: usize,
+    len: usize,
+    f: impl FnOnce(&[u8], bool) -> R,
+) -> R {
+    if let Some(m) = pages {
+        if len > PAGE_MAP_SCRATCH_MAX {
+            let mut v = vec![0u8; len];
+            let ok = m.copy_with_status(at, &mut v);
+            return f(&v, ok);
+        }
+        return SCRATCH.with(|s| {
+            let mut s = s.borrow_mut();
+            let want = len.max(READ);
+            if s.len() < want {
+                s.resize(want, 0);
+            }
+            let ok = m.copy_with_status(at, &mut s[..len]);
+            f(&s[..len], ok)
+        });
+    }
+    if let Some(bytes) = super::uma_driver::read_vram_bytes(at, len) {
+        return f(&bytes, true);
+    }
+    if crate::gpu::uma::get().is_some_and(|u| u.in_committed_window(at, len)) {
+        return f(std::slice::from_raw_parts(at as *const u8, len), true);
+    }
+    const READ_STATUS_KEPT: usize = 64 << 20;
+    READ_STATUS_BUF.with(|b| match b.try_borrow_mut() {
+        Ok(mut buf) => {
+            if buf.len() < len {
+                buf.resize(len, 0);
+            }
+            let ok = super::title_textures::read_committed_into(at, &mut buf[..len]);
+            let r = f(&buf[..len], ok);
+            if buf.capacity() > READ_STATUS_KEPT {
+                *buf = Vec::new();
+            }
+            r
+        }
+        Err(_) => {
+            let mut v = vec![0u8; len];
+            let ok = super::title_textures::read_committed_into(at, &mut v);
+            f(&v, ok)
+        }
+    })
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -911,6 +988,34 @@ unsafe fn plan_item(dev: &ID3D12Device, k: usize, it: &Item, at: &mut u64, out: 
 
 const PLAN_STACK_SUBRESOURCES: usize = 16;
 
+/// Lock-free cache mapping `D3D12_RESOURCE_DESC::Format` to subresource-0
+/// `D3D12_PLACED_SUBRESOURCE_FOOTPRINT::Footprint.Format` so partial non-volume texture uploads
+/// avoid a per-item `GetCopyableFootprints` COM call.
+const FOOTPRINT_FMT_CACHE_LEN: usize = 192;
+static FOOTPRINT_FMT_CACHE: [AtomicI32; FOOTPRINT_FMT_CACHE_LEN] =
+    [const { AtomicI32::new(0) }; FOOTPRINT_FMT_CACHE_LEN];
+
+#[inline]
+unsafe fn copyable_footprint_format(dev: &ID3D12Device, rd: &D3D12_RESOURCE_DESC) -> DXGI_FORMAT {
+    let raw = rd.Format.0;
+    if raw > 0 && (raw as usize) < FOOTPRINT_FMT_CACHE_LEN {
+        let cached = FOOTPRINT_FMT_CACHE[raw as usize].load(Ordering::Relaxed);
+        if cached > 0 {
+            return DXGI_FORMAT(cached);
+        }
+        let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        dev.GetCopyableFootprints(rd, 0, 1, 0, Some(&mut fp), None, None, None);
+        let out = fp.Footprint.Format;
+        if out.0 > 0 {
+            FOOTPRINT_FMT_CACHE[raw as usize].store(out.0, Ordering::Relaxed);
+        }
+        return out;
+    }
+    let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+    dev.GetCopyableFootprints(rd, 0, 1, 0, Some(&mut fp), None, None, None);
+    fp.Footprint.Format
+}
+
 /// The pieces of item `k`, placed in the upload buffer from `at` on.
 unsafe fn plan_item_with_scratch(
     dev: &ID3D12Device,
@@ -934,8 +1039,8 @@ unsafe fn plan_item_with_scratch(
         return Err(format!("{} subresource states for {n} subresources", it.states.len()));
     }
     let bpe = s.bpe as usize;
-    let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
-    if it.changed.is_none() || volume {
+    let format: DXGI_FORMAT = if it.changed.is_none() || volume {
+        let fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
         // all of it: the levels have to be the resource's (a part of one is taken to be, after it)
         let check_subresources = |fps: &[D3D12_PLACED_SUBRESOURCE_FOOTPRINT], rows: &[u32], row_bytes: &[u64]| -> Result<D3D12_PLACED_SUBRESOURCE_FOOTPRINT, String> {
             for i in 0..n {
@@ -952,16 +1057,15 @@ unsafe fn plan_item_with_scratch(
             let mut rows = [0u32; PLAN_STACK_SUBRESOURCES];
             let mut row_bytes = [0u64; PLAN_STACK_SUBRESOURCES];
             dev.GetCopyableFootprints(&rd, 0, n as u32, 0, Some(fps.as_mut_ptr()), Some(rows.as_mut_ptr()), Some(row_bytes.as_mut_ptr()), None);
-            fp = check_subresources(&fps[..n], &rows[..n], &row_bytes[..n])?;
+            check_subresources(&fps[..n], &rows[..n], &row_bytes[..n])?.Footprint.Format
         } else {
             let (mut fps, mut rows, mut row_bytes) = (vec![fp; n], vec![0u32; n], vec![0u64; n]);
             dev.GetCopyableFootprints(&rd, 0, n as u32, 0, Some(fps.as_mut_ptr()), Some(rows.as_mut_ptr()), Some(row_bytes.as_mut_ptr()), None);
-            fp = check_subresources(&fps, &rows, &row_bytes)?;
+            check_subresources(&fps, &rows, &row_bytes)?.Footprint.Format
         }
     } else {
-        dev.GetCopyableFootprints(&rd, 0, 1, 0, Some(&mut fp), None, None, None);
-    }
-    let format: DXGI_FORMAT = fp.Footprint.Format;
+        copyable_footprint_format(dev, &rd)
+    };
     let mapped_levels = it.mapped_levels;
     let mut push = |slice: usize, level: usize, rect: Rect, depth: usize| {
         if let Some(mask) = mapped_levels {
@@ -1086,6 +1190,12 @@ struct Hashes<'a> {
     src: usize,
     end: usize,
     pages: &'a [AtomicU64],
+    /// Sorted, disjoint byte ranges `(from, to)` relative to `src` that changed (`None`: whole).
+    changed: Option<&'a [(usize, usize)]>,
+    /// `true` when every changed page's hash was freshly computed by `changed()` in this same
+    /// refresh round and the caller invalidates any concurrently-dirtied pages via a post-`fill`
+    /// non-reset `GetWriteWatch(0)` check.
+    hashes_fresh: bool,
 }
 
 impl Hashes<'_> {
@@ -1093,25 +1203,60 @@ impl Hashes<'_> {
     /// in part is not known: its next write goes up). Neighbours of a changed page are read with it,
     /// and a title may write on between the comparison and here; what is kept is what the PC texture
     /// gets, or older than that (a write from here on is compared with it at the next look).
-    fn note(&self, from: usize, b: &[u8]) {
+    ///
+    /// When `all_committed` is `true` and a whole page already holds a non-zero known hash (`prev != 0`):
+    /// - Layer 2 (`self.hashes_fresh`): skips hashing both dirty and clean pages (caller performs
+    ///   post-`fill` `GetWriteWatch(0)` invalidation for concurrent-write ABA safety).
+    /// - Layer 1 (`self.changed == Some(ranges)`): skips hashing untouched clean neighbor pages that
+    ///   do not overlap any range in `ranges`.
+    /// Whenever `all_committed` is `false` (any page in `b` was zero-filled from a hole/decommit),
+    /// every whole page in `b` is still hashed so decommitted neighbors record `whole_zero`.
+    fn note(&self, from: usize, b: &[u8], all_committed: bool) {
         let first = self.src / PAGE * PAGE;
         let whole_zero = whole_zero_hash();
+        #[cfg(target_arch = "x86_64")]
+        let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
         let mut p = from / PAGE * PAGE;
         while p < from + b.len() {
             let (a, z) = (p.max(self.src), (p + PAGE).min(self.end));
             if let Some(slot) = self.pages.get((p - first) / PAGE).filter(|_| a < z) {
                 let whole = a >= from && z <= from + b.len();
-                let h = if whole {
+                if whole {
+                    let prev = slot.load(Ordering::Relaxed);
+                    if all_committed && prev != 0 {
+                        if self.hashes_fresh {
+                            p += PAGE;
+                            continue;
+                        }
+                        if let Some(ranges) = self.changed {
+                            let (rel_a, rel_z) = (a - self.src, z - self.src);
+                            let idx = ranges.partition_point(|&(_, hi)| hi <= rel_a);
+                            let overlaps = ranges.get(idx).is_some_and(|&(lo, _)| lo < rel_z);
+                            if !overlaps {
+                                p += PAGE;
+                                continue;
+                            }
+                        }
+                    }
                     let slice = &b[a - from..z - from];
-                    if slice.len() == PAGE && slot.load(Ordering::Relaxed) == whole_zero && bytes_all_zero(slice) {
+                    let h = if slice.len() == PAGE
+                        && prev == whole_zero
+                        && bytes_all_zero_fast(
+                            slice,
+                            #[cfg(target_arch = "x86_64")]
+                            use_avx2,
+                        )
+                    {
                         whole_zero
                     } else {
+                        #[cfg(test)]
+                        FILL_NOTE_HASHES.with(|c| c.set(c.get() + 1));
                         content_hash(slice)
-                    }
+                    };
+                    slot.store(h, Ordering::Relaxed);
                 } else {
-                    0
-                };
-                slot.store(h, Ordering::Relaxed);
+                    slot.store(0, Ordering::Relaxed);
+                }
             }
             p += PAGE;
         }
@@ -1120,7 +1265,19 @@ impl Hashes<'_> {
 
 /// The texels of `pieces` into the upload buffer mapped at `ptr`, with what is kept of the items'
 /// pages brought to what was read.
+#[cfg(test)]
 unsafe fn fill(items: &[Item], pieces: &[Piece], work: &[Work], ptr: *mut u8, bytes: u64) {
+    fill_with_fresh(items, pieces, work, ptr, bytes, &[]);
+}
+
+unsafe fn fill_with_fresh(
+    items: &[Item],
+    pieces: &[Piece],
+    work: &[Work],
+    ptr: *mut u8,
+    bytes: u64,
+    hashes_fresh: &[bool],
+) {
     // (taken out while they are worked on; AtomicU64 has identical layout to u64, avoiding
     // heap-converting Vec<u64> <-> Vec<AtomicU64> on every uploaded texture)
     let mut taken: Vec<Option<(Vec<u64>, u64)>> = items
@@ -1145,7 +1302,7 @@ unsafe fn fill(items: &[Item], pieces: &[Piece], work: &[Work], ptr: *mut u8, by
                 })
             })
             .collect();
-        fill_hashed(items, pieces, work, ptr, bytes, &views);
+        fill_hashed(items, pieces, work, ptr, bytes, &views, hashes_fresh);
     }
     for (it, t) in items.iter().zip(taken) {
         if let (Some(known), Some((h, forgotten))) = (&it.known, t) {
@@ -1157,15 +1314,30 @@ unsafe fn fill(items: &[Item], pieces: &[Piece], work: &[Work], ptr: *mut u8, by
     }
 }
 
-unsafe fn fill_hashed(items: &[Item], pieces: &[Piece], work: &[Work], ptr: *mut u8, bytes: u64, hashes: &[Option<&[AtomicU64]>]) {
+unsafe fn fill_hashed(
+    items: &[Item],
+    pieces: &[Piece],
+    work: &[Work],
+    ptr: *mut u8,
+    bytes: u64,
+    hashes: &[Option<&[AtomicU64]>],
+    hashes_fresh: &[bool],
+) {
     struct Mapped(*mut u8);
     // SAFETY: the workers write disjoint parts of the buffer
     unsafe impl Sync for Mapped {}
     let to = Mapped(ptr);
-    let note = |item: usize, from: usize, b: &[u8]| {
+    let note = |item: usize, from: usize, b: &[u8], all_committed: bool| {
         if let Some(pages) = hashes[item] {
             let it = &items[item];
-            Hashes { src: it.src, end: it.src + it.tex.size() as usize, pages }.note(from, b);
+            Hashes {
+                src: it.src,
+                end: it.src + it.tex.size() as usize,
+                pages,
+                changed: it.changed.as_deref(),
+                hashes_fresh: hashes_fresh.get(item).copied().unwrap_or(false),
+            }
+            .note(from, b, all_committed);
         }
     };
     let one = |k: usize| {
@@ -1177,8 +1349,8 @@ unsafe fn fill_hashed(items: &[Item], pieces: &[Piece], work: &[Work], ptr: *mut
                     let p = &pieces[*piece];
                     let (it, c) = (&items[p.item], &items[p.item].tex.texels().unwrap().chain);
                     let from = it.src + p.slice * c.slice_bytes + c.block_at(p.level, bx.start, *by);
-                    read(it.pages.as_deref(), from, bx.len() * c.layout.block_bytes, |b| {
-                        note(p.item, from, b);
+                    read_with_status(it.pages.as_deref(), from, bx.len() * c.layout.block_bytes, |b, ok| {
+                        note(p.item, from, b, ok);
                         c.detile_blocks(b, p.level, p.slice, *by, bx.clone(), p.rect, to.0.add(p.at as usize), p.footprint.RowPitch as usize);
                     });
                 }
@@ -1186,8 +1358,8 @@ unsafe fn fill_hashed(items: &[Item], pieces: &[Piece], work: &[Work], ptr: *mut
                     let first = &pieces[range.start];
                     let (it, c) = (&items[first.item], &items[first.item].tex.texels().unwrap().chain);
                     let from = it.src + first.slice * c.slice_bytes;
-                    read(it.pages.as_deref(), from, c.layout.block_bytes, |b| {
-                        note(first.item, from, b);
+                    read_with_status(it.pages.as_deref(), from, c.layout.block_bytes, |b, ok| {
+                        note(first.item, from, b, ok);
                         for p in &pieces[range.clone()] {
                             c.detile_blocks(b, p.level, p.slice, 0, 0..1, p.rect, to.0.add(p.at as usize), p.footprint.RowPitch as usize);
                         }
@@ -1199,8 +1371,8 @@ unsafe fn fill_hashed(items: &[Item], pieces: &[Piece], work: &[Work], ptr: *mut
                     let (l, e) = (&c.levels[p.level], c.layout.elem_log2);
                     let (stride, row) = (l.pitch << e, (p.rect.x1 - p.rect.x0) << e);
                     let from = it.src + p.slice * c.slice_bytes + l.offset + y.start * stride + (p.rect.x0 << e);
-                    read(it.pages.as_deref(), from, y.len() * stride - (p.rect.x0 << e), |b| {
-                        note(p.item, from, b);
+                    read_with_status(it.pages.as_deref(), from, y.len() * stride - (p.rect.x0 << e), |b, ok| {
+                        note(p.item, from, b, ok);
                         for (n, y) in y.clone().enumerate() {
                             let dst = to.0.add(p.at as usize + (y - p.rect.y0) * p.footprint.RowPitch as usize);
                             std::ptr::copy_nonoverlapping(b[n * stride..][..row].as_ptr(), dst, row);
@@ -1211,8 +1383,8 @@ unsafe fn fill_hashed(items: &[Item], pieces: &[Piece], work: &[Work], ptr: *mut
                     let first = &pieces[range.start];
                     let it = &items[first.item];
                     let s = it.tex.texels().unwrap();
-                    read(it.pages.as_deref(), it.src, s.size() as usize, |b| {
-                        note(first.item, it.src, b);
+                    read_with_status(it.pages.as_deref(), it.src, s.size() as usize, |b, ok| {
+                        note(first.item, it.src, b, ok);
                         for p in &pieces[range.clone()] {
                             let (l, row) = (&s.chain.levels[p.level], p.rect.x1 * s.bpe as usize);
                             let data = s.chain.detile_volume(b, p.level);
@@ -1606,6 +1778,12 @@ pub(super) fn free_is_unlocked_for_test() -> bool {
     FREE.try_lock().is_ok()
 }
 
+/// Allocate or recycle an upload `Job` of at least `bytes` capacity (tests).
+#[cfg(test)]
+pub(super) unsafe fn take_for_test(dev: &ID3D12Device, bytes: u64) -> Result<Job, String> {
+    take(dev, bytes)
+}
+
 /// The GPU is done with `job`. Destination references are dropped before taking `FREE` so cached
 /// idle jobs never pin textures and COM `Release` never runs under `FREE`.
 pub(super) fn give_back(mut job: Job) {
@@ -1644,6 +1822,7 @@ pub(super) unsafe fn submit(dev: &ID3D12Device, queue: &ID3D12CommandQueue, item
 pub(super) struct Prepared<'a> {
     dev: &'a ID3D12Device,
     items: &'a [Item],
+    hashes_fresh: Vec<bool>,
     failed: Vec<(usize, String)>,
     pieces: Vec<Piece>,
     work: Vec<Work>,
@@ -1651,6 +1830,14 @@ pub(super) struct Prepared<'a> {
 }
 
 pub(super) unsafe fn prepare<'a>(dev: &'a ID3D12Device, items: &'a [Item]) -> Prepared<'a> {
+    prepare_with_fresh(dev, items, Vec::new())
+}
+
+pub(super) unsafe fn prepare_with_fresh<'a>(
+    dev: &'a ID3D12Device,
+    items: &'a [Item],
+    hashes_fresh: Vec<bool>,
+) -> Prepared<'a> {
     let (mut failed, mut pieces, mut bytes) = (Vec::new(), Vec::with_capacity(items.len()), 0u64);
     let mut slice_ranges = Vec::new();
     let mut part_spans = Vec::new();
@@ -1664,7 +1851,7 @@ pub(super) unsafe fn prepare<'a>(dev: &'a ID3D12Device, items: &'a [Item]) -> Pr
         }
     }
     let work = work_of(items, &pieces);
-    Prepared { dev, items, failed, pieces, work, bytes }
+    Prepared { dev, items, hashes_fresh, failed, pieces, work, bytes }
 }
 
 /// Result of [`submit_prepared_validated`]: either submitted (with optional in-flight `Job`) or
@@ -1692,12 +1879,12 @@ pub(super) unsafe fn submit_prepared_validated<A>(
     prepared: Prepared<'_>,
     validate_at_queue_turn: impl FnOnce() -> Result<(), A>,
 ) -> Result<SubmitPreparedOutcome<A>, String> {
-    let Prepared { dev, items, failed, pieces, work, bytes } = prepared;
+    let Prepared { dev, items, hashes_fresh, failed, pieces, work, bytes } = prepared;
     if pieces.is_empty() {
         return Ok(SubmitPreparedOutcome::Submitted((failed, None, 0)));
     }
     let mut job = take(dev, bytes)?;
-    fill(items, &pieces, &work, job.ptr, bytes);
+    fill_with_fresh(items, &pieces, &work, job.ptr, bytes, &hashes_fresh);
     drop(work);
     let e = |x: windows::core::Error| format!("texture upload: {x}");
     let recorded = (|| {

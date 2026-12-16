@@ -45,6 +45,56 @@ pub(super) unsafe fn written_pages(src: usize, size: usize) -> Vec<usize> {
     out
 }
 
+/// Like [`written_pages`], returning `Some((pages, page_size))` iff every `GetWriteWatch(0)`
+/// call succeeded and `None` if any call failed (so post-`fill` ABA validation fails closed).
+unsafe fn written_pages_checked(src: usize, size: usize) -> Option<(Vec<usize>, usize)> {
+    const PAGE: usize = 0x1000;
+    let (mut at, end) = (src / PAGE * PAGE, src.checked_add(size)?.next_multiple_of(PAGE));
+    let mut out = Vec::new();
+    let mut buf = [std::ptr::null_mut::<c_void>(); 512];
+    let mut page_size = PAGE;
+    let was = LOOKING.swap(true, Ordering::AcqRel);
+    let mut ok = true;
+    while at < end {
+        let (mut n, mut page) = (buf.len(), PAGE as u32);
+        if GetWriteWatch(0, at as *const c_void, end - at, buf.as_mut_ptr(), &mut n, &mut page) != 0 {
+            ok = false;
+            break;
+        }
+        if page != 0 {
+            page_size = page as usize;
+        }
+        out.extend(buf[..n].iter().map(|&p| p as usize));
+        if n < buf.len() {
+            break;
+        }
+        let Some(next) = (buf[n - 1] as usize).checked_add(page_size) else {
+            ok = false;
+            break;
+        };
+        at = next;
+    }
+    LOOKING.store(was, Ordering::Release);
+    ok.then_some((out, page_size))
+}
+
+fn dirty_pages_to_rel_ranges(src: usize, size: usize, page_size: usize, pages: &[usize]) -> Vec<(usize, usize)> {
+    let end = src.saturating_add(size);
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(pages.len());
+    for &p in pages {
+        let lo = p.max(src);
+        let hi = p.saturating_add(page_size).min(end);
+        if lo < hi {
+            let (from, to) = (lo - src, hi - src);
+            match out.last_mut() {
+                Some(last) if last.1 >= from => last.1 = last.1.max(to),
+                _ => out.push((from, to)),
+            }
+        }
+    }
+    out
+}
+
 /// Collect any sub-spans of `[start, end)` not covered by sorted, disjoint `scanned` `(base, size)`
 /// runs so `upload_all_with_scanned` never queries `written_pages` for spans just scanned & reset
 /// atomically in this look pass. Returns empty with zero heap allocation when fully covered.
@@ -270,6 +320,7 @@ pub(super) unsafe fn upload_all_with_scanned(
     } else {
         std::collections::VecDeque::new()
     };
+    let mut fully_resets: std::collections::VecDeque<bool> = std::collections::VecDeque::new();
     let mut changes: std::collections::VecDeque<texture_upload::Change> = if has_partial {
         let _compare = super::super::texture_cost::part(super::super::texture_cost::Part::Compare);
         let mut cold_to_warm: Vec<usize> = Vec::new();
@@ -312,30 +363,33 @@ pub(super) unsafe fn upload_all_with_scanned(
                 // texture need a non-reset `written_pages` peek so a texture spanning cold blocks does
                 // not miss dirty neighbors or re-scan already-reset hot spans; any cold dirty pages
                 // discovered are warmed into `HOT` below so the next submit resets them cleanly)
-                let also = if mine.is_empty() || d.pages.is_some() {
-                    Vec::new()
+                let (also, is_fully_reset) = if mine.is_empty() || d.pages.is_some() {
+                    (Vec::new(), false)
                 } else if looked {
                     let lo = d.src & !(page - 1);
                     let hi = d.src.saturating_add(size).next_multiple_of(page);
                     let gaps = uncovered_cold_spans(lo, hi, scanned_runs);
                     if gaps.is_empty() {
-                        Vec::new()
+                        (Vec::new(), true)
                     } else {
-                        super::super::texture_cost::within(super::super::texture_cost::Part::Watch, || {
+                        let found = super::super::texture_cost::within(super::super::texture_cost::Part::Watch, || {
                             let mut found = Vec::new();
                             for (gs, ge) in gaps {
                                 found.extend(written_pages(gs, ge - gs));
                             }
                             found
-                        })
+                        });
+                        (found, false)
                     }
                 } else if !hot_looks() || hot_flags.as_ref().is_some_and(|f| f[pi]) {
-                    Vec::new()
+                    (Vec::new(), false)
                 } else {
-                    super::super::texture_cost::within(super::super::texture_cost::Part::Watch, || {
+                    let found = super::super::texture_cost::within(super::super::texture_cost::Part::Watch, || {
                         written_pages(d.src, size)
-                    })
+                    });
+                    (found, false)
                 };
+                fully_resets.push_back(is_fully_reset);
                 if also.iter().all(|p| mine.binary_search(p).is_ok()) {
                     return mine.into();
                 }
@@ -380,13 +434,25 @@ pub(super) unsafe fn upload_all_with_scanned(
         bytes: usize,
         /// every write to its memory shows in the looks (`writes_reported`)
         reported: bool,
+        /// `moved()` returned `Change::None` (no unhashed remapped pages)
+        moved_was_none: bool,
+        /// this submit atomically reset write-watch across the texture's entire range before `changed()`
+        fully_reset: bool,
         /// None: not looked for yet
         levels: Option<Option<texture_upload::Levels>>,
     }
     let watched = last_watch_ranges().map(|w| w.0).unwrap_or_default();
     let by_shaders = super::super::sparse::shaders_write_pages();
     let mut todo: std::collections::VecDeque<Going> = todo.into_iter().filter_map(|d| {
-        let change = if d.whole { texture_upload::Change::All } else { texture_upload::join(changes.pop_front()?, moved.pop_front()?) };
+        let (change, moved_was_none, fully_reset) = if d.whole {
+            (texture_upload::Change::All, false, false)
+        } else {
+            let ch = changes.pop_front()?;
+            let mv = moved.pop_front()?;
+            let fr = fully_resets.pop_front().unwrap_or(false);
+            let mv_none = mv == texture_upload::Change::None;
+            (texture_upload::join(ch, mv), mv_none, fr)
+        };
         let written = match texture_upload::join(change, d.again.clone()) {
             texture_upload::Change::None => return None,
             texture_upload::Change::All => None,
@@ -400,7 +466,7 @@ pub(super) unsafe fn upload_all_with_scanned(
         let bytes = upload_bytes(changed.as_deref(), &d.tex);
         // (of one whose writes are not all seen anything may have changed)
         let reported = writes_reported(d.src, d.tex.size() as usize, d.pages.as_deref(), &watched, by_shaders);
-        Some(Going { d, changed, written: written.filter(|_| reported), bytes, reported, levels: None })
+        Some(Going { d, changed, written: written.filter(|_| reported), bytes, reported, moved_was_none, fully_reset, levels: None })
     }).collect();
     // Its levels are looked for in the title's memory: one on its placeholder, or with lazy levels.
     let by_levels = |key: usize| {
@@ -449,6 +515,7 @@ pub(super) unsafe fn upload_all_with_scanned(
         let batch_rebind_gen = super::super::vram::current_rebind_gen();
         let mut placeholders: Vec<ID3D12Resource> = Vec::new();
         let (mut items, mut known): (Vec<texture_upload::Item>, Vec<texture_upload::Known>) = (Vec::new(), Vec::new());
+        let mut hashes_fresh: Vec<bool> = Vec::new();
         let mut planned: Vec<PlannedUploadItem> = Vec::new();
         let mut title_keys: Vec<usize> = Vec::new();
         let mut generations: Vec<u64> = Vec::new();
@@ -478,7 +545,7 @@ pub(super) unsafe fn upload_all_with_scanned(
                 None if by_levels(title_key) => look(&[&g]).pop().flatten(),
                 None => None,
             };
-            let Going { d, mut changed, reported, .. } = g;
+            let Going { d, mut changed, reported, moved_was_none, fully_reset, .. } = g;
             let size = d.tex.size() as usize;
             let mut upload_res = d.res;
             let mut clear_whole_deferred = false;
@@ -608,6 +675,19 @@ pub(super) unsafe fn upload_all_with_scanned(
             if let Some(key) = deferred_unclamp_key.or(carried_unclamp_key) {
                 refused_unclamp_keys.push((items.len(), key));
             }
+            const PAGE: usize = 0x1000;
+            let fresh_levels_none = consumed_owed_levels.is_empty();
+            let item_hashes_fresh = reported
+                && unchanged_skip()
+                && changed.is_some()
+                && !d.whole
+                && matches!(d.again, texture_upload::Change::None)
+                && moved_was_none
+                && fresh_levels_none
+                && d.pages.is_none()
+                && fully_reset
+                && super::look_ahead().is_none()
+                && n >= 16 * PAGE;
             title_keys.push(title_key);
             generations.push(d.generation);
             planned.push(PlannedUploadItem {
@@ -617,6 +697,7 @@ pub(super) unsafe fn upload_all_with_scanned(
                 consumed_owed_levels,
                 suppressed_gpu_written: false,
             });
+            hashes_fresh.push(item_hashes_fresh);
             items.push(texture_upload::Item { res: upload_res, src: d.src, tex: d.tex, states: d.states, changed, known: Some(Arc::clone(&d.known)), pages: d.pages, mapped_levels });
             known.push(d.known);
         }
@@ -636,12 +717,12 @@ pub(super) unsafe fn upload_all_with_scanned(
             Some(q) => {
                 // what went up on UCL's own queue first: these may be newer bytes of the same texture
                 wait_for_own_uploads(q);
-                submit_on_planned(dev, q, &mut items, &mut planned, batch_rebind_gen)
+                submit_on_planned(dev, q, &mut items, &mut planned, &mut hashes_fresh, batch_rebind_gen)
             }
             // not from a compute or copy queue: on UCL's own, which the title's queues wait for
             None => {
                 let queue = upload_queue(dev, device)?;
-                let r = submit_on_planned(dev, &queue, &mut items, &mut planned, batch_rebind_gen)?;
+                let r = submit_on_planned(dev, &queue, &mut items, &mut planned, &mut hashes_fresh, batch_rebind_gen)?;
                 if let Some(s) = &r.2 {
                     *OWN_UPLOADS.lock().unwrap() = Some((s.fence.clone(), s.value));
                 }
@@ -651,6 +732,30 @@ pub(super) unsafe fn upload_all_with_scanned(
         // (what did not go up is not what the PC texture holds: as a whole at its next write)
         match done {
             Ok((failed, bytes, to)) => {
+                // Layer 2 ABA guard: for any `hashes_fresh` item whose dirty pages skipped
+                // re-hashing inside `fill`, run one non-reset `GetWriteWatch(0)` check now so
+                // any page concurrently dirtied during `changed() -> fill()` is invalidated in
+                // `known` (and fail closed if `GetWriteWatch(0)` fails).
+                for (k, it) in items.iter().enumerate() {
+                    if hashes_fresh[k]
+                        && !planned[k].suppressed_gpu_written
+                        && !failed.iter().any(|f| f.0 == k)
+                    {
+                        let size = it.tex.size() as usize;
+                        match written_pages_checked(it.src, size) {
+                            Some((dirtied, page_size)) if !dirtied.is_empty() => {
+                                let ranges = dirty_pages_to_rel_ranges(it.src, size, page_size, &dirtied);
+                                if !ranges.is_empty() {
+                                    texture_upload::not_known(&known[k], it.src, Some(&ranges));
+                                }
+                            }
+                            Some(_) => {}
+                            None => {
+                                texture_upload::not_known(&known[k], it.src, None);
+                            }
+                        }
+                    }
+                }
                 if !failed.is_empty() {
                     let at = std::time::Instant::now() + RETRY_AFTER;
                     let mut retry_items = Vec::with_capacity(failed.len());

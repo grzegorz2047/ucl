@@ -2245,7 +2245,18 @@ unsafe extern "system" fn dev_create_committed_resource_layout_x(
 /// PC it is a resource of its own.
 unsafe fn create_display_target(this: *mut c_void, props: usize, desc: usize, state: usize, clear: usize, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
     let x: [u8; 0x38] = (desc as *const [u8; 0x38]).read_unaligned();
-    let d = super::device_x::pc_resource_desc(&x);
+    let mut d = super::device_x::pc_resource_desc(&x);
+    // Promote concrete sRGB display targets to their *_TYPELESS family head and drop
+    // DENY_SHADER_RESOURCE (0x8) so `present::Compositor` can legally sample them as linear
+    // `*_UNORM` while `PROMOTED_SRGB` restores concrete `*_SRGB` RTVs and the title's concrete
+    // `*_SRGB` optimized clear value stays intact.
+    match u32::from_le_bytes(d[0x20..0x24].try_into().unwrap()) {
+        29 => d[0x20..0x24].copy_from_slice(&27u32.to_le_bytes()),
+        91 => d[0x20..0x24].copy_from_slice(&90u32.to_le_bytes()),
+        _ => {}
+    }
+    let flags = u32::from_le_bytes(d[0x30..0x34].try_into().unwrap()) & !0x8;
+    d[0x30..0x34].copy_from_slice(&flags.to_le_bytes());
     let hr = dev_create_committed_resource(this, props, 0, d.as_ptr() as usize, state, clear, riid, ppv);
     if hr < 0 || ppv.is_null() || (*ppv).is_null() {
         crate::xlog_warn!("D3D12.X: display target: {hr:#x}; desc {x:02x?}");
@@ -3512,6 +3523,9 @@ pub fn end_title(code: u32) -> ! {
         });
         let watchdog = rx.recv_timeout(std::time::Duration::from_secs(1)).unwrap_or(0);
         super::depth_uav::log_native_shutdown_summary();
+        let now_ms = ordering_now_ms();
+        SUBMIT_ORDER_COUNTERS.maybe_log("submit_order", now_ms, true);
+        REFRESH_ORDER_COUNTERS.maybe_log("refresh_order", now_ms, true);
         crate::log::flush();
         // the title's threads stop first: with its fences at the maximum a running title thinks
         // the GPU is done and resets command allocators the GPU still runs (game B: a device
@@ -5157,6 +5171,136 @@ pub(super) enum SubmitOrderingFailure {
 /// sparse ordering verification fails on a live device before failing closed.
 pub(super) const SUBMIT_ORDERING_MAX_RETRIES: usize = 3;
 
+/// Per-interval snapshot of bounded ordering-verification retry counters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct OrderRetrySnapshot {
+    pub(super) initial_ok: u64,
+    pub(super) retry_1: u64,
+    pub(super) retry_2: u64,
+    pub(super) retry_3: u64,
+    pub(super) stops: u64,
+}
+
+impl OrderRetrySnapshot {
+    #[inline]
+    pub(super) fn any_retry_or_stop(self) -> bool {
+        self.retry_1 != 0 || self.retry_2 != 0 || self.retry_3 != 0 || self.stops != 0
+    }
+}
+
+/// Lock-free per-interval counters (`AtomicU64` + `swap(0, Ordering::Relaxed)`) tracking bounded
+/// ordering-verification retries separately for `submit_order` (`real.rs`) and `refresh_order`
+/// (`title_textures/refresh_passes.rs`).
+pub(super) struct OrderRetryCounters {
+    initial_ok: AtomicU64,
+    retry_1: AtomicU64,
+    retry_2: AtomicU64,
+    retry_3: AtomicU64,
+    stops: AtomicU64,
+    calls_since_log: AtomicU64,
+    last_log_ms: AtomicU64,
+}
+
+impl OrderRetryCounters {
+    const INTERVAL_CALLS: u64 = 1024;
+    const INTERVAL_MS: u64 = 10_000;
+
+    pub(super) const fn new() -> Self {
+        Self {
+            initial_ok: AtomicU64::new(0),
+            retry_1: AtomicU64::new(0),
+            retry_2: AtomicU64::new(0),
+            retry_3: AtomicU64::new(0),
+            stops: AtomicU64::new(0),
+            calls_since_log: AtomicU64::new(0),
+            last_log_ms: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    pub(super) fn record_ok(&self, retries: usize) {
+        match retries {
+            0 => self.initial_ok.fetch_add(1, Ordering::Relaxed),
+            1 => self.retry_1.fetch_add(1, Ordering::Relaxed),
+            2 => self.retry_2.fetch_add(1, Ordering::Relaxed),
+            _ => self.retry_3.fetch_add(1, Ordering::Relaxed),
+        };
+    }
+
+    #[inline]
+    pub(super) fn record_stop(&self) {
+        self.stops.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn take_interval(&self) -> OrderRetrySnapshot {
+        OrderRetrySnapshot {
+            initial_ok: self.initial_ok.swap(0, Ordering::Relaxed),
+            retry_1: self.retry_1.swap(0, Ordering::Relaxed),
+            retry_2: self.retry_2.swap(0, Ordering::Relaxed),
+            retry_3: self.retry_3.swap(0, Ordering::Relaxed),
+            stops: self.stops.swap(0, Ordering::Relaxed),
+        }
+    }
+
+    pub(super) fn poll_interval(&self, now_ms: u64, force: bool) -> Option<OrderRetrySnapshot> {
+        let calls = self.calls_since_log.fetch_add(1, Ordering::Relaxed) + 1;
+        let last = self.last_log_ms.load(Ordering::Relaxed);
+        if last == 0 {
+            let _ = self.last_log_ms.compare_exchange(0, now_ms, Ordering::Relaxed, Ordering::Relaxed);
+        }
+        let due = force
+            || calls >= Self::INTERVAL_CALLS
+            || (last != 0 && now_ms.saturating_sub(last) >= Self::INTERVAL_MS);
+        if !due {
+            return None;
+        }
+        if force {
+            self.last_log_ms.store(now_ms, Ordering::Relaxed);
+            self.calls_since_log.store(0, Ordering::Relaxed);
+        } else {
+            let cur_last = self.last_log_ms.load(Ordering::Relaxed);
+            if cur_last != now_ms
+                && self
+                    .last_log_ms
+                    .compare_exchange(cur_last, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_err()
+            {
+                return None;
+            }
+            if calls >= Self::INTERVAL_CALLS {
+                if self.calls_since_log.swap(0, Ordering::Relaxed) < Self::INTERVAL_CALLS {
+                    return None;
+                }
+            } else {
+                self.calls_since_log.store(0, Ordering::Relaxed);
+            }
+        }
+        let snap = self.take_interval();
+        snap.any_retry_or_stop().then_some(snap)
+    }
+
+    pub(super) fn maybe_log(&self, label: &str, now_ms: u64, force: bool) {
+        if let Some(snap) = self.poll_interval(now_ms, force) {
+            crate::xlog_info!(
+                "D3D12.X: {label} ordering retries (interval): initial_ok={} retry_1={} retry_2={} retry_3={} stops={}",
+                snap.initial_ok,
+                snap.retry_1,
+                snap.retry_2,
+                snap.retry_3,
+                snap.stops,
+            );
+        }
+    }
+}
+
+static SUBMIT_ORDER_COUNTERS: OrderRetryCounters = OrderRetryCounters::new();
+pub(super) static REFRESH_ORDER_COUNTERS: OrderRetryCounters = OrderRetryCounters::new();
+
+fn ordering_now_ms() -> u64 {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
+}
+
 /// Bounded retry driver for one unexecuted submission chunk.
 ///
 /// `try_in_turn` runs VRAM + sparse ordering verification strictly inside `queue_submit::with`
@@ -5194,10 +5338,11 @@ pub(super) fn submit_ordered_in_queue_turn_with<T>(
     mut verify_vram: impl FnMut() -> bool,
     mut verify_sparse: impl FnMut() -> bool,
     is_device_removed: impl FnMut() -> bool,
-    on_retry_yield: impl FnMut(),
+    mut on_retry_yield: impl FnMut(),
     mut submit_in_turn: impl FnMut() -> T,
 ) -> Result<T, SubmitOrderingFailure> {
-    run_ordered_chunk_with_retries(
+    let mut retries = 0usize;
+    let res = run_ordered_chunk_with_retries(
         max_retries,
         || {
             super::queue_submit::with(queue_key, || {
@@ -5211,8 +5356,17 @@ pub(super) fn submit_ordered_in_queue_turn_with<T>(
             })
         },
         is_device_removed,
-        on_retry_yield,
-    )
+        || {
+            retries += 1;
+            on_retry_yield();
+        },
+    );
+    match &res {
+        Ok(_) => SUBMIT_ORDER_COUNTERS.record_ok(retries),
+        Err(_) => SUBMIT_ORDER_COUNTERS.record_stop(),
+    }
+    SUBMIT_ORDER_COUNTERS.maybe_log("submit_order", ordering_now_ms(), res.is_err());
+    res
 }
 
 /// Non-stopping check for device removal (safe inside bounded submission retry loops before outer
@@ -6576,6 +6730,36 @@ mod tests {
         assert_ne!(ext_dma_closed, ext_dma_open);
         assert_eq!(unsafe { cl_release(p_dma) }, 0);
         let _cleanup = SyntheticClassCleanup(vec![ext_cl, ext_cl_open, ext_dma_open, ext_dma_closed]);
+    }
+
+    #[test]
+    fn order_retry_counters_drain_per_interval_and_report_only_when_retries_or_stops_occur() {
+        let c = OrderRetryCounters::new();
+        // Clean interval (only initial_ok): polls past 10 s reset counters to 0 without emitting a report.
+        for _ in 0..5 {
+            c.record_ok(0);
+            assert_eq!(c.poll_interval(1, false), None);
+        }
+        assert_eq!(c.poll_interval(10_002, false), None, "clean interval with zero retries/stops must not emit");
+        assert_eq!(
+            c.take_interval(),
+            OrderRetrySnapshot::default(),
+            "draining a clean interval must still zero initial_ok so next interval starts fresh"
+        );
+
+        // Interval with retries + stop reports exact counts alongside `initial_ok` and resets atomically.
+        c.record_ok(0);
+        c.record_ok(0);
+        c.record_ok(1);
+        c.record_ok(2);
+        c.record_ok(3);
+        c.record_stop();
+        let snap = c.poll_interval(20_005, false).expect("interval with retries/stops must emit");
+        assert_eq!(
+            snap,
+            OrderRetrySnapshot { initial_ok: 2, retry_1: 1, retry_2: 1, retry_3: 1, stops: 1 }
+        );
+        assert_eq!(c.poll_interval(20_006, true), None, "subsequent forced poll after drain is empty");
     }
 }
 

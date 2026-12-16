@@ -5,19 +5,20 @@ use super::*;
 /// decommits a page concurrently: `ReadProcessMemory` catches the fault in kernel mode and returns
 /// `0`. Because Windows may return `read == 0` when a fault occurs later in the span, binary-split
 /// failed multi-page ranges at 4 KiB boundaries so all still-committed pages are copied in O(log N)
-/// calls and only unreadable pages are zeroed.
-unsafe fn copy_committed_region(src: usize, dst: *mut u8, len: usize) {
+/// calls and only unreadable pages are zeroed. Returns `true` iff every byte was copied without
+/// zero-filling any unreadable page.
+unsafe fn copy_committed_region(src: usize, dst: *mut u8, len: usize) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     const PAGE: usize = 0x1000;
 
-    unsafe fn copy_rec(proc: *mut c_void, src: usize, dst: *mut u8, len: usize) {
+    unsafe fn copy_rec(proc: *mut c_void, src: usize, dst: *mut u8, len: usize) -> bool {
         if len == 0 {
-            return;
+            return true;
         }
         let mut read = 0usize;
-        if ReadProcessMemory(proc, src as *const c_void, dst as *mut c_void, len, &mut read) != 0 {
-            return;
+        if ReadProcessMemory(proc, src as *const c_void, dst as *mut c_void, len, &mut read) != 0 && read >= len {
+            return true;
         }
         let read = read.min(len);
         let src = src + read;
@@ -26,15 +27,16 @@ unsafe fn copy_committed_region(src: usize, dst: *mut u8, len: usize) {
         let page_end = (src & !(PAGE - 1)).saturating_add(PAGE).min(src + len);
         if page_end == src + len {
             std::ptr::write_bytes(dst, 0, len);
-            return;
+            return false;
         }
         let mid = ((src + len / 2) & !(PAGE - 1)).max(page_end);
         let left = mid - src;
-        copy_rec(proc, src, dst, left);
-        copy_rec(proc, mid, dst.add(left), len - left);
+        let ok_l = copy_rec(proc, src, dst, left);
+        let ok_r = copy_rec(proc, mid, dst.add(left), len - left);
+        ok_l && ok_r
     }
 
-    copy_rec(GetCurrentProcess(), src, dst, len);
+    copy_rec(GetCurrentProcess(), src, dst, len)
 }
 
 /// The bytes at `at` into `to` in one read, all zeros when it fails: for memory committed whole
@@ -88,17 +90,22 @@ pub(in crate::hle::d3d12x) unsafe fn read_committed(at: usize, len: usize) -> Ve
 }
 
 /// `read_committed` of `out.len()` bytes at `at` into `out` (every byte of it written).
-pub(in crate::hle::d3d12x) unsafe fn read_committed_into(at: usize, out: &mut [u8]) {
+/// Returns `true` (`all_committed`) iff every byte came from committed, readable memory without
+/// zero-filling any unmapped, decommitted, or guarded page.
+pub(in crate::hle::d3d12x) unsafe fn read_committed_into(at: usize, out: &mut [u8]) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let len = out.len();
-    let Some(limit) = at.checked_add(len) else { return out.fill(0) };
+    let Some(limit) = at.checked_add(len) else {
+        out.fill(0);
+        return false;
+    };
     // (the coherent window is committed as a whole: no `VirtualQuery`, which sizes a region by
     // walking it)
     if crate::gpu::uma::get().is_some_and(|u| u.in_committed_window(at, len)) {
         std::ptr::copy_nonoverlapping(at as *const u8, out.as_mut_ptr(), len);
-        return;
+        return true;
     }
     // All of it readable (the usual case): one copy. `VirtualQuery` scans from the page asked
     // about to the end of its run of like pages, and the title's memory is a few runs of hundreds
@@ -108,10 +115,13 @@ pub(in crate::hle::d3d12x) unsafe fn read_committed_into(at: usize, out: &mut [u
     // that test fails with it (#2844), so there it is region by region.
     let mut read = 0usize;
     if len == 0 {
-        return;
+        return true;
     }
-    if !region_walk_only() && ReadProcessMemory(GetCurrentProcess(), at as *const c_void, out.as_mut_ptr() as *mut c_void, len, &mut read) != 0 {
-        return;
+    if !region_walk_only()
+        && ReadProcessMemory(GetCurrentProcess(), at as *const c_void, out.as_mut_ptr() as *mut c_void, len, &mut read) != 0
+        && read >= len
+    {
+        return true;
     }
     // with holes: region by region (a refused `ReadProcessMemory` costs more than the walk; a
     // retail title makes its textures before it maps their memory: 13.6 GB of them went up at
@@ -119,6 +129,7 @@ pub(in crate::hle::d3d12x) unsafe fn read_committed_into(at: usize, out: &mut [u
     // `region_scope` the last region is reused: a texture read in 64 KiB pieces asked the same
     // run of hundreds of MiB once per piece.
     let mut p = at;
+    let mut all_committed = true;
     while p < limit {
         let cached = REGION_SCOPE.with(|c| c.get() > 0).then(|| LAST_REGION.with(|r| r.get())).flatten().filter(|&(b, e, _)| b <= p && p < e);
         let (region_end, readable) = match cached {
@@ -145,13 +156,20 @@ pub(in crate::hle::d3d12x) unsafe fn read_committed_into(at: usize, out: &mut [u
             break;
         }
         if readable {
-            copy_committed_region(p, out.as_mut_ptr().add(p - at), end - p);
+            if !copy_committed_region(p, out.as_mut_ptr().add(p - at), end - p) {
+                all_committed = false;
+            }
         } else {
             out[p - at..end - at].fill(0);
+            all_committed = false;
         }
         p = end;
     }
-    out[p - at..].fill(0);
+    if p < limit {
+        out[p - at..].fill(0);
+        all_committed = false;
+    }
+    all_committed
 }
 
 thread_local! {

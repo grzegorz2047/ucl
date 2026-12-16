@@ -579,3 +579,204 @@ fn mid_walk_dirty_notification_rearms_cleanly_and_records_telemetry() {
     assert!(!r.tops[0].stale && !r.tops[0].dirty_write);
     assert!(due(&mut r).is_empty());
 }
+
+#[test]
+fn canonical_bvh_parity_sorts_normalizes_relocation_includes_cached_bottoms_and_matches_sync_vs_async() {
+    // 1. Default flag policy: `UCL_BVH_PARITY_LOG` defaults to `false` (opt-in only).
+    assert!(!parse_parity_log_enabled(None));
+    assert!(!parse_parity_log_enabled(Some("")));
+    assert!(!parse_parity_log_enabled(Some("0")));
+    assert!(!parse_parity_log_enabled(Some("false")));
+    assert!(parse_parity_log_enabled(Some("1")));
+    assert!(parse_parity_log_enabled(Some("true")));
+    assert!(parse_parity_log_enabled(Some("on")));
+
+    // 2. Build equivalent sync and relocated async registries with reversed BLAS insertion order
+    //    and non-coalesced tile run inputs (including multi-tile BLAS and cached bottoms).
+    const VIEW_BASE_SYNC: u64 = 0x1_0000_0000;
+    const VIEW_BASE_ASYNC: u64 = 0x5_0000_0000;
+    const TLAS_OFF: u64 = 0x100_0000;
+    const BLAS_A_OFF: u64 = 0x200_0000;
+    const BLAS_B_OFF: u64 = 0x240_0000;
+
+    let mut reg_sync = Reg::default();
+    let tlas_sync = VIEW_BASE_SYNC + TLAS_OFF;
+    let blas_a_sync = VIEW_BASE_SYNC + BLAS_A_OFF;
+    let blas_b_sync = VIEW_BASE_SYNC + BLAS_B_OFF;
+    let mut top_sync = top(tlas_sync, vec![tlas_sync / TILE], vec![blas_b_sync, blas_a_sync], 10);
+    top_sync.tiles = vec![(tlas_sync + TILE, TILE), (tlas_sync, TILE)];
+    top_sync.nodes = 3 + 5 + 9; // top_nodes=3, blas_a=5, blas_b=9
+    top_sync.gen = (1, 1);
+    reg_sync.tops.push(top_sync);
+    reg_sync.bottom_map_gen.insert(blas_b_sync, 1);
+    reg_sync.bottom_map_gen.insert(blas_a_sync, 1);
+    reg_sync.bottoms.insert(
+        blas_b_sync,
+        Bottom {
+            // Unsorted adjacent + disjoint runs must coalesce to [(0, 2*TILE), (4*TILE, TILE)].
+            tiles: vec![(blas_b_sync + 4 * TILE, TILE), (blas_b_sync + TILE, TILE), (blas_b_sync, TILE)],
+            cpu: vec![blas_b_sync / TILE],
+            nodes: 9,
+            stale: false,
+            dirty_write: false,
+        },
+    );
+    reg_sync.bottoms.insert(
+        blas_a_sync,
+        Bottom {
+            tiles: vec![(blas_a_sync, TILE)],
+            cpu: vec![blas_a_sync / TILE],
+            nodes: 5,
+            stale: false,
+            dirty_write: false,
+        },
+    );
+
+    let mut reg_async = Reg::default();
+    let tlas_async = VIEW_BASE_ASYNC + TLAS_OFF;
+    let blas_a_async = VIEW_BASE_ASYNC + BLAS_A_OFF;
+    let blas_b_async = VIEW_BASE_ASYNC + BLAS_B_OFF;
+    let mut top_async = top(tlas_async, vec![tlas_async / TILE], vec![blas_a_async, blas_b_async], 12);
+    top_async.tiles = vec![(tlas_async, 2 * TILE)];
+    top_async.nodes = 3 + 5 + 9;
+    top_async.gen = (2, 1);
+    reg_async.tops.push(top_async);
+    reg_async.bottom_map_gen.insert(blas_a_async, 2);
+    reg_async.bottom_map_gen.insert(blas_b_async, 2);
+    reg_async.bottoms.insert(
+        blas_a_async,
+        Bottom {
+            tiles: vec![(blas_a_async, TILE)],
+            cpu: vec![blas_a_async / TILE],
+            nodes: 5,
+            stale: false,
+            dirty_write: false,
+        },
+    );
+    reg_async.bottoms.insert(
+        blas_b_async,
+        Bottom {
+            tiles: vec![(blas_b_async, 2 * TILE), (blas_b_async + 4 * TILE, TILE)],
+            cpu: vec![blas_b_async / TILE],
+            nodes: 9,
+            stale: false,
+            dirty_write: false,
+        },
+    );
+
+    // Sync with BLAS_A cached (not in `walked_bottoms`) and BLAS_B freshly walked.
+    let walked_sync: HashSet<u64> = [blas_b_sync].into_iter().collect();
+    let p_sync = capture_canonical_parity(
+        &reg_sync,
+        tlas_sync,
+        WalkMode::Sync,
+        10,
+        10,
+        1,
+        (1, 1),
+        VIEW_BASE_SYNC,
+        &walked_sync,
+        false,
+    )
+    .expect("sync parity snapshot");
+
+    // Async relocated by +0x4_0000_0000 with both BLASes freshly walked and opposite insertion order.
+    let walked_async: HashSet<u64> = [blas_a_async, blas_b_async].into_iter().collect();
+    let p_async = capture_canonical_parity(
+        &reg_async,
+        tlas_async,
+        WalkMode::Async,
+        12,
+        12,
+        7,
+        (2, 1),
+        VIEW_BASE_ASYNC,
+        &walked_async,
+        false,
+    )
+    .expect("async parity snapshot");
+
+    // Canonical sorting + relocation normalization + cached-bottom inclusion.
+    assert_eq!(p_sync.tlas_rel, TLAS_OFF);
+    assert_eq!(p_async.tlas_rel, TLAS_OFF);
+    assert_eq!(p_sync.top_rel_tiles, vec![(0, 2 * TILE)]);
+    assert_eq!(p_async.top_rel_tiles, vec![(0, 2 * TILE)]);
+    assert_eq!(p_sync.blases.len(), 2);
+    assert_eq!(p_sync.blases[0].rel_va, BLAS_A_OFF);
+    assert_eq!(p_sync.blases[1].rel_va, BLAS_B_OFF);
+    assert!(p_sync.blases[0].cached, "cached BLAS_A must be included and tagged cached");
+    assert!(!p_sync.blases[1].cached, "freshly walked BLAS_B must be tagged walked");
+    assert_eq!(p_sync.blases[0].rel_tiles, vec![(0, TILE)]);
+    assert_eq!(p_sync.blases[1].rel_tiles, vec![(0, 2 * TILE), (4 * TILE, TILE)]);
+    assert_eq!(p_async.blases[0].rel_va, BLAS_A_OFF);
+    assert_eq!(p_async.blases[1].rel_va, BLAS_B_OFF);
+    assert_eq!(p_sync.digest, p_async.digest, "equivalent sync/async sets must yield identical FNV-1a digest");
+    assert_eq!(p_sync.layout_digest, p_async.layout_digest);
+
+    // Log formatting contains mode, digests, cached count, and sorted BLAS entries with tile runs.
+    let sync_line = format_parity_log_line(&p_sync);
+    let async_line = format_parity_log_line(&p_async);
+    assert!(sync_line.contains("mode=sync") && sync_line.contains("cached_blas=1"));
+    assert!(async_line.contains("mode=async") && async_line.contains("cached_blas=0"));
+    assert!(sync_line.contains(&format!("digest={:016x}", p_sync.digest)));
+    assert!(async_line.contains(&format!("digest={:016x}", p_async.digest)));
+    let pos_a = sync_line.find("0x2000000:5:c:(0x0+0x10000)").expect("canonical BLAS_A entry");
+    let pos_b = sync_line.find("0x2400000:9:w:(0x0+0x20000,0x40000+0x10000)").expect("canonical BLAS_B entry");
+    assert!(pos_a < pos_b, "BLAS entries must appear in canonical sorted order");
+
+    // 3. Missing a single tile in a BLAS changes BOTH `digest` and `layout_digest`.
+    reg_async.bottoms.get_mut(&blas_b_async).unwrap().tiles.pop();
+    let p_missing_tile = capture_canonical_parity(
+        &reg_async,
+        tlas_async,
+        WalkMode::Async,
+        13,
+        13,
+        8,
+        (2, 1),
+        VIEW_BASE_ASYNC,
+        &walked_async,
+        false,
+    )
+    .expect("mutated async parity");
+    assert_ne!(p_missing_tile.digest, p_sync.digest);
+    assert_ne!(p_missing_tile.layout_digest, p_sync.layout_digest);
+
+    // 4. Shifting one BLAS inside the same view window changes `digest` while keeping `layout_digest`.
+    let shifted_b = VIEW_BASE_ASYNC + 0x300_0000;
+    let moved_bottom = Bottom {
+        tiles: vec![(shifted_b, 2 * TILE), (shifted_b + 4 * TILE, TILE)],
+        cpu: vec![shifted_b / TILE],
+        nodes: 9,
+        stale: false,
+        dirty_write: false,
+    };
+    reg_async.tops[0].referenced = vec![blas_a_async, shifted_b];
+    reg_async.bottoms.remove(&blas_b_async);
+    reg_async.bottom_map_gen.insert(shifted_b, 2);
+    reg_async.bottoms.insert(shifted_b, moved_bottom);
+    let p_shifted = capture_canonical_parity(
+        &reg_async,
+        tlas_async,
+        WalkMode::Async,
+        14,
+        14,
+        9,
+        (2, 1),
+        VIEW_BASE_ASYNC,
+        &HashSet::new(),
+        false,
+    )
+    .expect("shifted BLAS parity");
+    assert_ne!(p_shifted.digest, p_sync.digest);
+    assert_eq!(p_shifted.layout_digest, p_sync.layout_digest);
+
+    // 5. Log throttling emits on first walk, suppresses identical digest within heartbeat, emits on
+    //    digest change, and re-emits after heartbeat frames.
+    let mut last = HashMap::new();
+    assert!(should_emit_parity_log(&mut last, tlas_sync, 10, p_sync.digest));
+    assert!(!should_emit_parity_log(&mut last, tlas_sync, 11, p_sync.digest));
+    assert!(!should_emit_parity_log(&mut last, tlas_sync, 69, p_sync.digest));
+    assert!(should_emit_parity_log(&mut last, tlas_sync, 70, p_sync.digest));
+    assert!(should_emit_parity_log(&mut last, tlas_sync, 71, p_missing_tile.digest));
+}
