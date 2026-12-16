@@ -236,7 +236,8 @@ impl State {
     /// `before_execute` with the state locked: everything up to the queue's wait. Returns the step
     /// and excess recycled `RbJob`s to drop outside `STATE`. `observed`: the retirement fences'
     /// values read before the lock (`poll_retirement_fences`).
-    #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments, dead_code)]
     pub(super) unsafe fn before_execute_on_with(
         &mut self,
         queue: &ID3D12CommandQueue,
@@ -247,7 +248,32 @@ impl State {
         metric_runs: &mut Option<MetricRunTracker>,
         t_started: Option<std::time::Instant>,
     ) -> (SubmitStep, Vec<RbJob>) {
-        self.before_execute_on_with_uma(queue, dirty, page, observed, look, metric_runs, t_started, crate::gpu::uma::get())
+        self.before_execute_on_with_policy(queue, dirty, page, observed, look, metric_runs, t_started, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn before_execute_on_with_policy(
+        &mut self,
+        queue: &ID3D12CommandQueue,
+        dirty: &[usize],
+        page: usize,
+        observed: &[(ID3D12Fence, u64)],
+        look: Option<&mut LookSample>,
+        metric_runs: &mut Option<MetricRunTracker>,
+        t_started: Option<std::time::Instant>,
+        allow_pre_handoff_park: bool,
+    ) -> (SubmitStep, Vec<RbJob>) {
+        self.before_execute_on_with_uma(
+            queue,
+            dirty,
+            page,
+            observed,
+            look,
+            metric_runs,
+            t_started,
+            crate::gpu::uma::get(),
+            allow_pre_handoff_park,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -261,6 +287,7 @@ impl State {
         metric_runs: &mut Option<MetricRunTracker>,
         t_started: Option<std::time::Instant>,
         uma: Option<&crate::gpu::uma::Uma>,
+        allow_pre_handoff_park: bool,
     ) -> (SubmitStep, Vec<RbJob>) {
         let t0 = std::time::Instant::now();
         let s = self;
@@ -357,37 +384,58 @@ impl State {
         }
         let mut compaction_unordered = !s.uploads_ordered;
         let compact_pressure = local_pressure || local_over_budget || hard_pressure;
+        let now_compact = std::time::Instant::now();
+        let cadence_due = s.diag.submits.saturating_sub(s.free.last_compact_submit) >= SPARSE_COMPACT_SUBMIT_CADENCE;
+        let interval_due = allow_pre_handoff_park
+            || should_run_sparse_compact_scan(
+                s.free.last_compact_submit_at,
+                now_compact,
+                SPARSE_COMPACT_SUBMIT_MIN_INTERVAL,
+            );
         let arm_due = compact_pressure
             && (sparse_compact_enabled() || sparse_l0_migrate_enabled())
-            && s.diag.submits.saturating_sub(s.free.last_compact_submit) >= SPARSE_COMPACT_SUBMIT_CADENCE;
+            && cadence_due
+            && interval_due;
         if s.free.has_pending_migration() || arm_due {
             let mut dirty_tiles = FxHashSet::default();
-            for &p in dirty {
-                let end = p.saturating_add(page);
-                let mut t = p & !(TILE - 1);
-                while t < end {
-                    dirty_tiles.insert(t);
-                    if let Some(over) = s.mirrors.get(&t) {
-                        dirty_tiles.extend(over.iter().copied());
-                    }
-                    match t.checked_add(TILE) {
-                        Some(next) => t = next,
-                        None => break,
+            if arm_due {
+                for &p in dirty {
+                    let end = p.saturating_add(page);
+                    let mut t = p & !(TILE - 1);
+                    while t < end {
+                        dirty_tiles.insert(t);
+                        if let Some(over) = s.mirrors.get(&t) {
+                            dirty_tiles.extend(over.iter().copied());
+                        }
+                        match t.checked_add(TILE) {
+                            Some(next) => t = next,
+                            None => break,
+                        }
                     }
                 }
-            }
-            if arm_due {
                 s.free.last_compact_submit = s.diag.submits;
+                s.free.last_compact_submit_at = Some(now_compact);
             }
+            let arm_mode = if !arm_due {
+                CompactArmMode::PollOnly
+            } else if allow_pre_handoff_park {
+                CompactArmMode::ArmAndPark
+            } else {
+                CompactArmMode::ImmediateOrDeferPark
+            };
+            let scan_deadline = (!allow_pre_handoff_park)
+                .then(|| now_compact + SPARSE_COMPACT_SUBMIT_MAX_WALL);
             let sparse_done_now = super::super::real::fence_completed(&s.fence);
-            let compact_outcome = s.compact_and_migrate_pools_with(
+            let compact_outcome = s.compact_and_migrate_pools_with_policy(
                 Some(queue),
                 &dirty_tiles,
                 sparse_done_now,
                 compact_pressure,
                 local_over_budget || hard_pressure,
                 SPARSE_MIGRATE_SUBMIT_BATCH_MAX,
-                arm_due,
+                arm_mode,
+                ArmOrigin::Submit,
+                scan_deadline,
                 Self::completion_snapshot_try,
             );
             if compact_outcome.unordered || !s.uploads_ordered {
@@ -808,7 +856,7 @@ impl State {
                         .filter(|&(h, p)| p.is_some() && s.free.is_l0(h))
                         .count();
                     crate::xlog_info!(
-                        "sparse pool compaction: drained {} L1 pools, compacted {} L1 tiles ({} MB), migrated {} cold tiles to L0 ({} MB), immediate {} tiles, parked {} plans ({} tiles committed), aborted {} tiles, live L0 pools {} ({} MB)",
+                        "sparse pool compaction: drained {} L1 pools, compacted {} L1 tiles ({} MB), migrated {} cold tiles to L0 ({} MB), immediate {} tiles, parked {} plans (submit {}, reclaim {}; {} tiles committed [submit {}, reclaim {}]), aborted {} tiles (submit {}, reclaim {}), live L0 pools {} ({} MB)",
                         s.free.pools_drained,
                         s.free.compacted_l1_tiles,
                         (s.free.compacted_l1_tiles as usize * TILE) >> 20,
@@ -816,8 +864,14 @@ impl State {
                         (s.free.migrated_l0_tiles as usize * TILE) >> 20,
                         s.free.migration_immediate_tiles,
                         s.free.migration_parked_plans,
+                        s.free.migration_parked_plans_submit,
+                        s.free.migration_parked_plans_reclaim,
                         s.free.migration_parked_committed_tiles,
+                        s.free.migration_parked_committed_tiles_submit,
+                        s.free.migration_parked_committed_tiles_reclaim,
                         s.free.migration_aborted_tiles,
+                        s.free.migration_aborted_tiles_submit,
+                        s.free.migration_aborted_tiles_reclaim,
                         l0_pools,
                         (l0_pools * POOL_TILES as usize * TILE) >> 20,
                     );
@@ -878,7 +932,7 @@ impl State {
         let mut excess = Vec::new();
         loop {
             let observed = self.observe_retirement_fences();
-            let (step, more) = self.before_execute_on_with_uma(queue, dirty, page, &observed, None, &mut metric_runs, None, uma);
+            let (step, more) = self.before_execute_on_with_uma(queue, dirty, page, &observed, None, &mut metric_runs, None, uma, true);
             excess.extend(more);
             match step {
                 SubmitStep::Restart => {}
@@ -1002,31 +1056,41 @@ pub(in crate::hle::d3d12x) unsafe fn before_execute_with_writes(
     let t_entry = std::time::Instant::now();
     let q = queue.as_raw() as usize;
     let t0 = look.is_some().then_some(t_entry);
-    let queue_gate = WAIT_GATES.lock().unwrap().entry(q).or_default().clone();
-    let _queue_serial = queue_gate.lock().unwrap();
-    let _upload_lifetime = UPLOAD_STATE_LIFETIME.read().unwrap();
-    let (mut uploads, mut timing) = UploadGateTiming::acquire(look.is_some());
-    let t_gated = t0.map(|_| std::time::Instant::now());
-    if let (Some(sample), Some(t0), Some(t_gated)) = (look.as_deref_mut(), t0, t_gated) {
-        sample.add_time(QUEUE_WAIT_US, t_gated.duration_since(t0));
-    }
-    let res = before_execute_locked_with_writes(
-        &STATE,
-        queue,
-        dirty,
-        page,
-        q,
-        t_entry,
-        t0,
-        &mut look,
-        &mut uploads,
-        &mut timing,
-        tracked_writes,
-    );
-    let times = timing.finish();
-    drop(uploads.take());
-    if let Some(sample) = look.as_deref_mut() {
-        add_gate_times(&mut sample.0, SUBMIT_GATE_WAIT_US, SUBMIT_GATE_HOLD_US, None, times);
+    let (res, wake_reclaim_dev) = {
+        let queue_gate = WAIT_GATES.lock().unwrap().entry(q).or_default().clone();
+        let _queue_serial = queue_gate.lock().unwrap();
+        let _upload_lifetime = UPLOAD_STATE_LIFETIME.read().unwrap();
+        let (mut uploads, mut timing) = UploadGateTiming::acquire(look.is_some());
+        let t_gated = t0.map(|_| std::time::Instant::now());
+        if let (Some(sample), Some(t0), Some(t_gated)) = (look.as_deref_mut(), t0, t_gated) {
+            sample.add_time(QUEUE_WAIT_US, t_gated.duration_since(t0));
+        }
+        let (outcome, tracked_guard, wake_dev) = before_execute_locked_with_writes(
+            &STATE,
+            queue,
+            dirty,
+            page,
+            q,
+            t_entry,
+            t0,
+            &mut look,
+            &mut uploads,
+            &mut timing,
+            tracked_writes,
+            false,
+        );
+        let times = timing.finish();
+        drop(uploads.take());
+        if let Some(sample) = look.as_deref_mut() {
+            add_gate_times(&mut sample.0, SUBMIT_GATE_WAIT_US, SUBMIT_GATE_HOLD_US, None, times);
+        }
+        ((outcome, tracked_guard), wake_dev)
+    };
+    if let Some(dev) = wake_reclaim_dev {
+        let _ = super::super::vram::request_async_reclaim_for_maintenance(
+            &dev,
+            POOL_TILES as u64 * TILE as u64,
+        );
     }
     res
 }
@@ -1056,6 +1120,36 @@ pub(super) unsafe fn before_execute_locked(
     uploads: &mut Option<UploadGuard>,
     timing: &mut UploadGateTiming,
 ) -> PreparationOutcome {
+    before_execute_locked_with_policy(
+        state_lock,
+        queue,
+        dirty,
+        page,
+        q,
+        t_entry,
+        t0,
+        look,
+        uploads,
+        timing,
+        true,
+    )
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn before_execute_locked_with_policy(
+    state_lock: &Mutex<Option<State>>,
+    queue: &ID3D12CommandQueue,
+    dirty: &[usize],
+    page: usize,
+    q: usize,
+    t_entry: std::time::Instant,
+    t0: Option<std::time::Instant>,
+    look: &mut Option<&mut LookSample>,
+    uploads: &mut Option<UploadGuard>,
+    timing: &mut UploadGateTiming,
+    allow_pre_handoff_park: bool,
+) -> PreparationOutcome {
     before_execute_locked_with_writes(
         state_lock,
         queue,
@@ -1068,6 +1162,7 @@ pub(super) unsafe fn before_execute_locked(
         uploads,
         timing,
         &[],
+        allow_pre_handoff_park,
     )
     .0
 }
@@ -1085,7 +1180,8 @@ unsafe fn before_execute_locked_with_writes(
     uploads: &mut Option<UploadGuard>,
     timing: &mut UploadGateTiming,
     tracked_writes: &[(usize, usize)],
-) -> (PreparationOutcome, Option<TrackedWriteGuard>) {
+    allow_pre_handoff_park: bool,
+) -> (PreparationOutcome, Option<TrackedWriteGuard>, Option<ID3D12Device>) {
     let is_global = std::ptr::eq(state_lock, &STATE);
     if is_global {
         super::super::real::register_sparse_submit_verifier(verify_or_rewait_before_execute_raw);
@@ -1110,7 +1206,7 @@ unsafe fn before_execute_locked_with_writes(
             sample.add_time(MAINTENANCE_US, t_started.elapsed());
         }
         note_transfer_metrics_tracker(look.as_deref_mut(), metric_runs.as_ref());
-        return (PreparationOutcome::Ready, None);
+        return (PreparationOutcome::Ready, None, None);
     };
     if !s.serves_queue(queue) {
         // (the windows' journals stay for the next submit on their own device)
@@ -1119,7 +1215,7 @@ unsafe fn before_execute_locked_with_writes(
             crate::xlog_info!("sparse windows: a queue of another D3D12 device submitted; its lists cannot reach the windows, so nothing is uploaded or waited for there");
         }
         note_transfer_metrics_tracker(look.as_deref_mut(), metric_runs.as_ref());
-        return (PreparationOutcome::Ready, None);
+        return (PreparationOutcome::Ready, None, None);
     }
     if is_global {
         if MIRROR_ASKING.swap(false, Ordering::AcqRel) {
@@ -1167,7 +1263,16 @@ unsafe fn before_execute_locked_with_writes(
             }
         }
     }
-    let (step, excess) = s.before_execute_on_with(queue, dirty, page, &observed, look.as_deref_mut(), &mut metric_runs, t_started);
+    let (step, excess) = s.before_execute_on_with_policy(
+        queue,
+        dirty,
+        page,
+        &observed,
+        look.as_deref_mut(),
+        &mut metric_runs,
+        t_started,
+        allow_pre_handoff_park,
+    );
     let outcome = match step {
         SubmitStep::Restart => {
             let pending_prio = s.take_pending_priority_heaps();
@@ -1198,7 +1303,7 @@ unsafe fn before_execute_locked_with_writes(
                     sample.add_time(UPLOAD_WAIT_US, wait_started.elapsed());
                 }
                 note_transfer_metrics_tracker(look.as_deref_mut(), metric_runs.as_ref());
-                return (PreparationOutcome::RetryRequired, None);
+                return (PreparationOutcome::RetryRequired, None, None);
             }
             if let (Some(sample), Some(wait_started)) = (look.as_deref_mut(), wait_started) {
                 sample.add_time(UPLOAD_WAIT_US, wait_started.elapsed());
@@ -1224,7 +1329,7 @@ unsafe fn before_execute_locked_with_writes(
         timing.release(uploads);
         apply_pending_priorities(pending_prio);
         note_transfer_metrics_tracker(look.as_deref_mut(), metric_runs.as_ref());
-        return (final_outcome, None);
+        return (final_outcome, None, None);
     }
     // the queue waits for the uploads and tile mappings (outside the lock; given back if it fails)
     let value = s.value;
@@ -1232,6 +1337,10 @@ unsafe fn before_execute_locked_with_writes(
     let link_epoch = s.link_epoch;
     let handoff_gate = s.handoff_gate();
     let remap_gen = super::super::real::current_sparse_remap_gen();
+    let wake_reclaim_dev = (is_global
+        && !allow_pre_handoff_park
+        && s.free.has_deferred_submit_compact_due())
+    .then(|| s.dev.clone());
     if is_global {
         super::super::real::set_sparse_uploads_unordered(false);
     }
@@ -1266,12 +1375,13 @@ unsafe fn before_execute_locked_with_writes(
         if waited.is_err() {
             super::super::real::disarm_sparse_prepared_for_submit(q);
             drop(tracked_guard);
+            drop(wake_reclaim_dev);
             let mut g = state_lock.lock().unwrap();
             if let Some(s) = g.as_mut().filter(|s| s.fence.as_raw() == fence.as_raw() && s.waited.get(&q) == Some(&value)) {
                 rollback_queue_wait(&mut s.waited, q, value, previous);
             }
             note_transfer_metrics_tracker(look.as_deref_mut(), metric_runs.as_ref());
-            return (PreparationOutcome::RetryRequired, None);
+            return (PreparationOutcome::RetryRequired, None, None);
         }
         super::super::list_x::note_internal_wait(q, "sparse uploads and tile mappings", &fence, value);
     } else if ran_behind_for(q).is_none_or(|(g, _, e)| g != generation || e < link_epoch) {
@@ -1283,7 +1393,7 @@ unsafe fn before_execute_locked_with_writes(
         });
     }
     note_transfer_metrics_tracker(look.as_deref_mut(), metric_runs.as_ref());
-    return (PreparationOutcome::Ready, tracked_guard);
+    return (PreparationOutcome::Ready, tracked_guard, wake_reclaim_dev);
     }
 }
 

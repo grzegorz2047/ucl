@@ -299,7 +299,73 @@ pub(super) const fn pool_budget_policy_for_level_group(
 /// tiled texture is considered cold enough for Layer 4B Phase-1 live fine-mip eviction.
 pub(super) const LIVE_MIP_EVICT_MIN_COLD_MS: u64 = 1_000;
 /// Maximum live tiled textures queued for Phase-1 live fine-mip eviction per pressure pass.
-const LIVE_MIP_EVICT_MAX_PER_PASS: usize = 32;
+pub(super) const LIVE_MIP_EVICT_MAX_PER_PASS: usize = 8;
+/// Minimum interval between Phase-1 live fine-mip eviction scans so background reclaim never
+/// continuously locks `PAGES` + `TRACKED_SRVS` + `SHARED_VIEW_EPOCHS`.
+pub(super) const LIVE_MIP_EVICT_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+/// Maximum `SHARED_VIEW_EPOCHS` quiescence drain wait per Phase-1 eviction pass (`<= 4 ms`) so
+/// the drain gate never stalls active title submissions.
+pub(super) const LIVE_MIP_EVICT_QUIESCE_MAX_WAIT: std::time::Duration = std::time::Duration::from_millis(4);
+/// Maximum completed Phase-2 eviction unmaps processed inline per `map_levels_checked` call on
+/// the hot texture-upload path (`<= 4` textures / `<= 1 ms`).
+pub(super) const MAP_LEVELS_POLL_EVICT_MAX_TEXTURES: usize = 4;
+pub(super) const MAP_LEVELS_POLL_EVICT_MAX_WALL: std::time::Duration = std::time::Duration::from_millis(1);
+
+static LAST_LIVE_EVICT_AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+/// Pure wall-clock cooldown check for Phase-1 live fine-mip eviction passes.
+#[inline]
+pub(super) fn should_run_live_mip_evict(
+    last_at: Option<std::time::Instant>,
+    now: std::time::Instant,
+    min_interval: std::time::Duration,
+) -> bool {
+    last_at.is_none_or(|t| now.saturating_duration_since(t) >= min_interval)
+}
+
+/// Per-cause execution and CPU-budget policy for `trim_levels_under_pressure_with_cause`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct TrimLevelsPolicy {
+    pub(super) allow_live_evict_phase1: bool,
+    pub(super) allow_pool_compact: bool,
+    pub(super) phase2_max_textures: usize,
+    pub(super) pass12_max_textures: usize,
+    pub(super) max_wall: std::time::Duration,
+}
+
+/// Resolve per-call work caps for `trim_levels_under_pressure_with_cause`:
+/// - `SoftBudget` (render thread inside `GuardedTitleSubmission`, holding
+///   `VRAM_COMPACTION_HANDOFF_GATE`): skips `compact_draining_pools` (which would always fail
+///   `handoff gate busy`) and skips Phase-1 `begin_live_fine_mip_eviction` (which contends on
+///   `SHARED_VIEW_EPOCHS` and rewrites SRVs), bounding inline Phase-2 / Pass-1/2 work to `<= 3 ms`.
+/// - `Worker` / `OsTrim` (background thread outside `GuardedTitleSubmission`): allows bounded
+///   Phase-1 live fine-mip eviction and draining-pool compaction within a `<= 4 ms` CPU cap.
+/// - `Oom` (real driver `E_OUTOFMEMORY`): full recovery budgets.
+pub(super) const fn trim_levels_policy_for_cause(cause: ReclaimCause) -> TrimLevelsPolicy {
+    match cause {
+        ReclaimCause::SoftBudget => TrimLevelsPolicy {
+            allow_live_evict_phase1: false,
+            allow_pool_compact: false,
+            phase2_max_textures: 4,
+            pass12_max_textures: 8,
+            max_wall: std::time::Duration::from_millis(3),
+        },
+        ReclaimCause::Worker | ReclaimCause::OsTrim => TrimLevelsPolicy {
+            allow_live_evict_phase1: true,
+            allow_pool_compact: true,
+            phase2_max_textures: 16,
+            pass12_max_textures: 32,
+            max_wall: std::time::Duration::from_millis(4),
+        },
+        ReclaimCause::Oom => TrimLevelsPolicy {
+            allow_live_evict_phase1: true,
+            allow_pool_compact: true,
+            phase2_max_textures: usize::MAX,
+            pass12_max_textures: usize::MAX,
+            max_wall: std::time::Duration::from_millis(100),
+        },
+    }
+}
 
 /// Monotonic process-relative millisecond clock for cold-texture aging in Layer 4B live fine-mip
 /// eviction and draining-pool compaction. Never returns `0` so `0` cleanly represents "never set".
@@ -2436,10 +2502,18 @@ pub(in crate::hle::d3d12x) fn note_copy_source_read(resource: usize, subresource
 /// completed and unmap their evicted fine mip groups (`0..target_cutoff`) via `UpdateTileMappings`
 /// (`NULL` or `zero_heap`), strictly preserving the coarsest resident mip group 100% resident.
 /// Never polls fences or drops COM owners while holding `PAGES`.
-pub(super) unsafe fn poll_live_fine_mip_eviction_filtered(dev_filter: Option<usize>) -> (u64, u64) {
-    if PENDING_LIVE_MIP_UNMAPS_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
+pub(super) unsafe fn poll_live_fine_mip_eviction_bounded(
+    dev_filter: Option<usize>,
+    max_textures: usize,
+    max_wall: Option<std::time::Duration>,
+) -> (u64, u64) {
+    if max_textures == 0
+        || PENDING_LIVE_MIP_UNMAPS_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0
+    {
         return (0, 0);
     }
+    let started = std::time::Instant::now();
+    let deadline = max_wall.map(|w| started + w);
     let taken = {
         let mut q = PENDING_LIVE_MIP_UNMAPS.lock().unwrap_or_else(|e| e.into_inner());
         let v = std::mem::take(&mut *q);
@@ -2449,7 +2523,10 @@ pub(super) unsafe fn poll_live_fine_mip_eviction_filtered(dev_filter: Option<usi
     let mut ready = Vec::new();
     let mut keep = Vec::new();
     for entry in taken {
-        if dev_filter.is_none_or(|d| d == entry.dev_key) && entry.cooling_fence.is_complete() {
+        if ready.len() < max_textures
+            && dev_filter.is_none_or(|d| d == entry.dev_key)
+            && entry.cooling_fence.is_complete()
+        {
             ready.push(entry);
         } else {
             keep.push(entry);
@@ -2468,12 +2545,19 @@ pub(super) unsafe fn poll_live_fine_mip_eviction_filtered(dev_filter: Option<usi
         lease_adopted_page_targets(&adopted_keys).into_iter().collect();
     let mut leased_unadopted: Vec<ID3D12Resource> = Vec::new();
     let mut unclamp_rewrites: Vec<usize> = Vec::new();
+    let mut deferred_back: Vec<PendingLiveMipUnmap> = Vec::new();
     let now = std::time::Instant::now();
     let mut evicted_textures = 0u64;
     let mut evicted_tiles = 0u64;
     {
         let mut g = lock_pages();
-        for entry in ready {
+        let mut iter = ready.into_iter();
+        while let Some(entry) = iter.next() {
+            if evicted_textures > 0 && deadline.is_some_and(|dl| std::time::Instant::now() >= dl) {
+                deferred_back.push(entry);
+                deferred_back.extend(iter);
+                break;
+            }
             let Some(Some(pages)) = g.get_mut(&entry.dev_key) else { continue };
             let res: &ID3D12Resource = if entry.adopted {
                 let Some(r) = leased_adopted.get(&entry.key) else { continue };
@@ -2574,6 +2658,11 @@ pub(super) unsafe fn poll_live_fine_mip_eviction_filtered(dev_filter: Option<usi
     }
     drop(leased_adopted);
     drop(leased_unadopted);
+    if !deferred_back.is_empty() {
+        let mut q = PENDING_LIVE_MIP_UNMAPS.lock().unwrap_or_else(|e| e.into_inner());
+        q.extend(deferred_back);
+        PENDING_LIVE_MIP_UNMAPS_COUNT.store(q.len(), std::sync::atomic::Ordering::Release);
+    }
     for pk in unclamp_rewrites {
         enqueue_pending_deferred_rewrite(pk);
     }
@@ -2590,10 +2679,6 @@ pub(super) unsafe fn poll_live_fine_mip_eviction_filtered(dev_filter: Option<usi
         }
     }
     (evicted_textures, evicted_tiles)
-}
-
-pub(super) unsafe fn poll_live_fine_mip_eviction(dev_key: usize) -> (u64, u64) {
-    poll_live_fine_mip_eviction_filtered(Some(dev_key))
 }
 
 struct LiveEvictCandidate {
@@ -2614,10 +2699,11 @@ struct LiveEvictCandidate {
 /// past evicted fine mips, signal all active GPU queues, and enqueue Phase 2 unmap behind the
 /// resulting `CoolingFence`. Fails closed on any untracked/unclampable SRV, raw overwrite,
 /// quiescence timeout, or signal failure.
-pub(super) unsafe fn begin_live_fine_mip_eviction(
+pub(super) unsafe fn begin_live_fine_mip_eviction_with_deadline(
     dev: &ID3D12Device,
     dev_key: usize,
     queue_wait: std::time::Duration,
+    deadline: Option<std::time::Instant>,
 ) -> u64 {
     if !live_mip_evict_enabled()
         || !refused_mip_clamp_enabled()
@@ -2647,6 +2733,18 @@ pub(super) unsafe fn begin_live_fine_mip_eviction(
     }
     let _in_flight = InFlightGuard;
 
+    let now = std::time::Instant::now();
+    if deadline.is_some_and(|dl| now >= dl) {
+        return 0;
+    }
+    {
+        let mut last = LAST_LIVE_EVICT_AT.lock().unwrap_or_else(|e| e.into_inner());
+        if !should_run_live_mip_evict(*last, now, LIVE_MIP_EVICT_MIN_INTERVAL) {
+            return 0;
+        }
+        *last = Some(now);
+    }
+
     let now_ms = live_evict_clock_ms();
 
     // Step 1: Under `PAGES`, collect cold live candidates with `!untracked_srv` and mapped fine mips.
@@ -2654,7 +2752,12 @@ pub(super) unsafe fn begin_live_fine_mip_eviction(
         let g = lock_pages();
         let Some(Some(pages)) = g.get(&dev_key) else { return 0 };
         let mut out = Vec::new();
-        for (&key, t) in &pages.targets {
+        for (scanned, (&key, t)) in pages.targets.iter().enumerate() {
+            if (scanned & 1023) == 1023
+                && deadline.is_some_and(|dl| std::time::Instant::now() >= dl)
+            {
+                break;
+            }
             if !t.mapped || pages.mapped_dirty.contains(&key) {
                 continue;
             }
@@ -2772,7 +2875,10 @@ pub(super) unsafe fn begin_live_fine_mip_eviction(
 
     // Step 3: Under shared-view quiescence, revalidate and rewrite ALL tracked SRVs of each armed
     // texture to raise `ResourceMinLODClamp >= target_cutoff` while keeping every slot tracked.
-    let limit = queue_wait.min(std::time::Duration::from_millis(25));
+    let mut limit = queue_wait.min(LIVE_MIP_EVICT_QUIESCE_MAX_WAIT);
+    if let Some(dl) = deadline {
+        limit = limit.min(dl.saturating_duration_since(std::time::Instant::now()));
+    }
     let quiesce_res = with_quiescent_epochs_wait_with(
         srv_tracking_enabled(),
         &SHARED_VIEW_EPOCHS,
@@ -3004,17 +3110,72 @@ pub(super) unsafe fn trim_levels_under_pressure(dev: &ID3D12Device, dev_key: usi
     trim_levels_under_pressure_with_wait(dev, dev_key, std::time::Duration::from_millis(100))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) unsafe fn trim_levels_under_pressure_with_wait(
     dev: &ID3D12Device,
     dev_key: usize,
     queue_wait: std::time::Duration,
 ) -> (u64, u64) {
-    let (evicted_textures, evicted_tiles) = poll_live_fine_mip_eviction(dev_key);
-    let (trimmed_textures, trimmed_tiles) = run_pass1_pass2_mip_trim(dev, dev_key, queue_wait);
+    trim_levels_under_pressure_with_cause(dev, dev_key, ReclaimCause::Worker, queue_wait, None)
+}
+
+pub(super) unsafe fn trim_levels_under_pressure_with_cause(
+    dev: &ID3D12Device,
+    dev_key: usize,
+    cause: ReclaimCause,
+    queue_wait: std::time::Duration,
+    total_deadline: Option<std::time::Instant>,
+) -> (u64, u64) {
+    let policy = trim_levels_policy_for_cause(cause);
+    let now = std::time::Instant::now();
+    let pass_deadline = Some(match total_deadline {
+        Some(dl) => dl.min(now + policy.max_wall),
+        None => now + policy.max_wall,
+    });
+    let rem_pass = |cap: std::time::Duration| -> std::time::Duration {
+        match pass_deadline {
+            Some(dl) => cap.min(dl.saturating_duration_since(std::time::Instant::now())),
+            None => cap,
+        }
+    };
+
+    let (evicted_textures, evicted_tiles) = poll_live_fine_mip_eviction_bounded(
+        Some(dev_key),
+        policy.phase2_max_textures,
+        Some(policy.max_wall),
+    );
+    let (trimmed_textures, trimmed_tiles) = if pass_deadline.is_none_or(|dl| std::time::Instant::now() < dl) {
+        run_pass1_pass2_mip_trim_bounded(
+            dev,
+            dev_key,
+            rem_pass(queue_wait),
+            policy.pass12_max_textures,
+            pass_deadline,
+        )
+    } else {
+        (0, 0)
+    };
     if mip_pressure_active() {
-        let _ = begin_live_fine_mip_eviction(dev, dev_key, queue_wait);
-        if vram_pool_compact_enabled() {
-            let _ = compact_draining_pools(dev, dev_key, queue_wait);
+        if policy.allow_live_evict_phase1
+            && pass_deadline.is_none_or(|dl| std::time::Instant::now() < dl)
+        {
+            let _ = begin_live_fine_mip_eviction_with_deadline(
+                dev,
+                dev_key,
+                rem_pass(queue_wait),
+                pass_deadline,
+            );
+        }
+        if policy.allow_pool_compact && vram_pool_compact_enabled() {
+            let compact_now = std::time::Instant::now();
+            let compact_wait = match total_deadline {
+                Some(dl) => queue_wait.min(dl.saturating_duration_since(compact_now)),
+                None => queue_wait,
+            };
+            if !compact_wait.is_zero() {
+                let compact_deadline = Some(compact_now + compact_wait);
+                let _ = compact_draining_pools_with_deadline(dev, dev_key, compact_wait, compact_deadline);
+            }
         }
     }
     (
@@ -3023,12 +3184,17 @@ pub(super) unsafe fn trim_levels_under_pressure_with_wait(
     )
 }
 
-unsafe fn run_pass1_pass2_mip_trim(
+unsafe fn run_pass1_pass2_mip_trim_bounded(
     dev: &ID3D12Device,
     dev_key: usize,
     queue_wait: std::time::Duration,
+    max_textures: usize,
+    deadline: Option<std::time::Instant>,
 ) -> (u64, u64) {
-    if !mip_trim_pressure_enabled() || LEVEL_STATS[0].load(std::sync::atomic::Ordering::Relaxed) == 0 {
+    if max_textures == 0
+        || !mip_trim_pressure_enabled()
+        || LEVEL_STATS[0].load(std::sync::atomic::Ordering::Relaxed) == 0
+    {
         return (0, 0);
     }
     let _levels = part(Part::Levels);
@@ -3040,7 +3206,15 @@ unsafe fn run_pass1_pass2_mip_trim(
         };
         let mut unadopted = Vec::new();
         let mut adopted = Vec::new();
-        for (&key, t) in &pages.targets {
+        for (scanned, (&key, t)) in pages.targets.iter().enumerate() {
+            if unadopted.len().saturating_add(adopted.len()) >= max_textures {
+                break;
+            }
+            if (scanned & 1023) == 1023
+                && deadline.is_some_and(|dl| std::time::Instant::now() >= dl)
+            {
+                break;
+            }
             if !t.mapped {
                 continue;
             }
@@ -3079,7 +3253,11 @@ unsafe fn run_pass1_pass2_mip_trim(
     }
     // Drain active/retiring device queues strictly outside `PAGES` before submitting
     // `UpdateTileMappings` on live resources. Fail closed if queues cannot be drained cleanly.
-    let (barrier_ok, queues_done) = wait_device_queues_idle(dev, dev_key, queue_wait);
+    let effective_wait = match deadline {
+        Some(dl) => queue_wait.min(dl.saturating_duration_since(std::time::Instant::now())),
+        None => queue_wait,
+    };
+    let (barrier_ok, queues_done) = wait_device_queues_idle(dev, dev_key, effective_wait);
     if !(barrier_ok && queues_done) {
         drop(leased);
         return (0, 0);
@@ -3095,6 +3273,11 @@ unsafe fn run_pass1_pass2_mip_trim(
         let mut g = lock_pages();
         if let Some(Some(pages)) = g.get_mut(&dev_key) {
             for (key, res) in &leased {
+                if trimmed_textures > 0
+                    && deadline.is_some_and(|dl| std::time::Instant::now() >= dl)
+                {
+                    break;
+                }
                 let (ranges, gone, gone_extra, freed_tiles, freed_texels, new_mapped_bytes) = {
                     let Some(t) = pages.targets.get_mut(key) else { continue };
                     if !t.mapped {
@@ -3331,7 +3514,11 @@ pub(super) fn commit_promoted_level_group(
 /// by `UCL_LOCAL_BUDGET` / total residency ceilings so callers can retry on the next reclaim-open
 /// edge instead of leaving those levels permanently unmapped.
 pub(in crate::hle::d3d12x) unsafe fn map_levels_checked(res: &ID3D12Resource, levels: Option<&[u32]>) -> MapLevelsOutcome {
-    let _ = poll_live_fine_mip_eviction_filtered(None);
+    let _ = poll_live_fine_mip_eviction_bounded(
+        None,
+        MAP_LEVELS_POLL_EVICT_MAX_TEXTURES,
+        Some(MAP_LEVELS_POLL_EVICT_MAX_WALL),
+    );
     let _levels = part(Part::Levels);
     let gpu_write = levels.is_none();
     let orig_key = res.as_raw() as usize;

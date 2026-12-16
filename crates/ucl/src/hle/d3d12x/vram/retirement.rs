@@ -73,6 +73,34 @@ pub(in crate::hle::d3d12x) struct BeforeExecuteTiming {
 
 thread_local! {
     static BEFORE_EXECUTE_TIMING: std::cell::RefCell<Option<BeforeExecuteTiming>> = const { std::cell::RefCell::new(None) };
+    static IN_SOFT_BUDGET_RECLAIM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) struct SoftBudgetReclaimScope(bool);
+
+impl SoftBudgetReclaimScope {
+    pub(super) fn enter(active: bool) -> Self {
+        let prev = if active {
+            IN_SOFT_BUDGET_RECLAIM.with(|c| c.replace(true))
+        } else {
+            IN_SOFT_BUDGET_RECLAIM.with(|c| c.get())
+        };
+        Self(prev)
+    }
+}
+
+impl Drop for SoftBudgetReclaimScope {
+    fn drop(&mut self) {
+        IN_SOFT_BUDGET_RECLAIM.with(|c| c.set(self.0));
+    }
+}
+
+/// True while the current thread is executing an inline render-thread `ReclaimCause::SoftBudget`
+/// pass (inside `GuardedTitleSubmission`), advising compaction/migration helpers to skip heavy
+/// or handoff-gated work and leave it for the asynchronous background reclaim worker.
+#[inline]
+pub(super) fn in_soft_budget_reclaim() -> bool {
+    IN_SOFT_BUDGET_RECLAIM.with(|c| c.get())
 }
 
 /// Begin an activity look's residency measurement. Retried sparse preparation reaches this more
@@ -1803,6 +1831,7 @@ unsafe fn reclaim_under_pressure_scoped_with_cause_from(
     let budgets = reclaim_wait_budgets_for_cause(scope, cause);
     let total_deadline = budgets.total_cap.map(|cap| started_at + cap);
     let is_soft = cause == ReclaimCause::SoftBudget;
+    let _soft_budget_scope = SoftBudgetReclaimScope::enter(is_soft);
     let mut soft_handed_over = false;
     let mut soft_check_expired = || -> bool {
         if soft_deadline_expired(cause, total_deadline, std::time::Instant::now()) {
@@ -1908,7 +1937,7 @@ unsafe fn reclaim_under_pressure_scoped_with_cause_from(
         if scope.local && !soft_check_expired() {
             let t_mip = is_soft.then(std::time::Instant::now);
             let mip_wait = bounded_step_wait(budgets.mip_trim_queue_wait, total_deadline, std::time::Instant::now());
-            let (texs, tiles) = trim_levels_under_pressure_with_wait(dev, dev_key, mip_wait);
+            let (texs, tiles) = trim_levels_under_pressure_with_cause(dev, dev_key, cause, mip_wait, total_deadline);
             mip_trim_textures = texs;
             mip_trim_tiles = tiles;
             // 1. Drain completed late releases (hard-deadline bounded reap on local-only; brief wait on full OOM).

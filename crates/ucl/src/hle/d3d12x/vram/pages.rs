@@ -156,9 +156,14 @@ pub(super) const DRAINING_POOL_FREE_DEN: usize = 4;
 /// Maximum live tiles migrated out of a single draining pool heap in one compaction step (4 MiB).
 pub(super) const COMPACT_MAX_LIVE_TILES_PER_HEAP: usize = 64;
 /// Maximum draining pool heaps compacted per pressure reclaim pass.
-const COMPACT_MAX_HEAPS_PER_PASS: usize = 2;
+pub(super) const COMPACT_MAX_HEAPS_PER_PASS: usize = 1;
 /// Minimum interval between draining-pool compaction passes per process.
-const COMPACT_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+pub(super) const COMPACT_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+/// Brief retry backoff when draining-pool compaction defers because `COMPACTION_HANDOFF_GATE` is
+/// busy with an in-flight title submission (avoids burning the full 500 ms attempt cooldown).
+pub(super) const COMPACT_BUSY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(50);
+/// Default per-call wall-clock cap for background draining-pool compaction passes (`<= 4 ms`).
+pub(super) const COMPACT_MAX_WALL_DEFAULT: std::time::Duration = std::time::Duration::from_millis(4);
 /// Minimum idle age (ms) since last upload/touch before a read-only sampled texture's tiles are
 /// eligible for draining-pool migration.
 pub(super) const COMPACT_MIN_COLD_MS: u64 = 500;
@@ -3620,10 +3625,48 @@ struct PendingCompactionDrop {
 
 unsafe impl Send for PendingCompactionDrop {}
 
+/// Cooldown and busy-backoff state for draining-pool compaction:
+/// - Normal attempts (passing `COMPACTION_HANDOFF_GATE`) enforce `COMPACT_MIN_INTERVAL` (500 ms).
+/// - Handoff-gate busy skips set only a brief `COMPACT_BUSY_BACKOFF` (50 ms) without burning the
+///   full 500 ms attempt cooldown so background workers can retry promptly once the active
+///   submission closes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct CompactCooldownState {
+    last_attempt: Option<std::time::Instant>,
+    busy_until: Option<std::time::Instant>,
+}
+
+impl CompactCooldownState {
+    pub(super) const fn new() -> Self {
+        Self { last_attempt: None, busy_until: None }
+    }
+
+    pub(super) fn is_allowed(
+        &self,
+        now: std::time::Instant,
+        min_interval: std::time::Duration,
+    ) -> bool {
+        if self.busy_until.is_some_and(|until| now < until) {
+            return false;
+        }
+        self.last_attempt
+            .is_none_or(|t| now.saturating_duration_since(t) >= min_interval)
+    }
+
+    pub(super) fn note_attempt(&mut self, now: std::time::Instant) {
+        self.last_attempt = Some(now);
+        self.busy_until = None;
+    }
+
+    pub(super) fn note_busy(&mut self, now: std::time::Instant, backoff: std::time::Duration) {
+        self.busy_until = Some(now + backoff);
+    }
+}
+
 static PENDING_COMPACTION_DROPS: Mutex<Vec<PendingCompactionDrop>> = Mutex::new(Vec::new());
 static PENDING_COMPACTION_DROPS_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static COMPACT_IN_FLIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static LAST_COMPACT_AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+static LAST_COMPACT_STATE: Mutex<CompactCooldownState> = Mutex::new(CompactCooldownState::new());
 /// Draining-pool compaction telemetry: `[0]` heaps evacuated, `[1]` tiles migrated, `[2]` heap bytes freed.
 static COMPACTION_STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
@@ -4213,16 +4256,24 @@ pub(super) fn abort_compaction_post_swap_signal_failure(
 
 /// Safe draining-pool compaction (`UCL_VRAM_POOL_COMPACT=1`, default OFF): finds fragmented local
 /// pools (`>= 75%` free, `0 < live_tiles <= 64`) whose remaining live tiles belong exclusively to
-/// cold, single-owner, read-only, pure-single-heap mapped `Levels` groups, drains all active/retiring
-/// title queues and `pages.fence` before copying, migrates those tiles into denser existing pools
-/// via shadow `COMMON`-state reserved resources (`CopyTextureRegion` bracketed by global aliasing
-/// barriers) + `UpdateTileMappings` on `pages.queue`, publishes a verified post-swap `pages.fence`
-/// wait, locks the drained heap against re-allocation, and stamps old tiles behind a GPU
-/// `CoolingFence` (quarantining off the free list on any signal failure).
-pub(super) unsafe fn compact_draining_pools(
+/// cold, single-owner, read-only, pure-single-heap mapped `Levels` groups, snapshots
+/// `COMPACTION_HANDOFF_GATE` BEFORE running O(N) planning or creating shadow COM objects, drains
+/// all active/retiring title queues and `pages.fence` before copying, migrates those tiles into
+/// denser existing pools via shadow `COMMON`-state reserved resources (`CopyTextureRegion`
+/// bracketed by global aliasing barriers) + `UpdateTileMappings` on `pages.queue`, publishes a
+/// verified post-swap `pages.fence` wait, locks the drained heap against re-allocation, and stamps
+/// old tiles behind a GPU `CoolingFence` (quarantining off the free list on any signal failure).
+enum CompactOneResult {
+    Evacuated(usize, u64),
+    HandoffBusy,
+    NoWork,
+}
+
+pub(super) unsafe fn compact_draining_pools_with_deadline(
     dev: &ID3D12Device,
     dev_key: usize,
     queue_wait: std::time::Duration,
+    pass_deadline: Option<std::time::Instant>,
 ) -> CompactionOutcome {
     drain_completed_compaction_drops();
     if !vram_pool_compact_enabled() || dev.GetDeviceRemovedReason().is_err() {
@@ -4248,28 +4299,54 @@ pub(super) unsafe fn compact_draining_pools(
     let _in_flight = InFlightGuard;
 
     let now = std::time::Instant::now();
+    if pass_deadline.is_some_and(|dl| now >= dl) {
+        return CompactionOutcome::default();
+    }
     {
-        let mut last = LAST_COMPACT_AT.lock().unwrap_or_else(|e| e.into_inner());
-        if last.is_some_and(|t| now.saturating_duration_since(t) < COMPACT_MIN_INTERVAL) {
+        let state = LAST_COMPACT_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.is_allowed(now, COMPACT_MIN_INTERVAL) {
             return CompactionOutcome::default();
         }
-        *last = Some(now);
     }
 
-    let deadline = now + queue_wait;
+    let deadline = match pass_deadline {
+        Some(dl) => dl.min(now + queue_wait),
+        None => now + queue_wait,
+    };
     let mut outcome = CompactionOutcome::default();
+    let mut saw_busy = false;
+    let mut made_attempt = false;
     for _ in 0..COMPACT_MAX_HEAPS_PER_PASS {
         if dev.GetDeviceRemovedReason().is_err() {
             break;
         }
         let rem_wait = deadline.saturating_duration_since(std::time::Instant::now());
-        match compact_one_draining_heap(dev, dev_key, now, rem_wait) {
-            Some((migrated, heap_bytes)) => {
+        if rem_wait.is_zero() {
+            break;
+        }
+        match compact_one_draining_heap(dev, dev_key, now, rem_wait, deadline) {
+            CompactOneResult::Evacuated(migrated, heap_bytes) => {
+                made_attempt = true;
                 outcome.heaps_evacuated += 1;
                 outcome.tiles_migrated = outcome.tiles_migrated.saturating_add(migrated as u64);
                 outcome.bytes_reclaimable = outcome.bytes_reclaimable.saturating_add(heap_bytes);
             }
-            None => break,
+            CompactOneResult::HandoffBusy => {
+                saw_busy = true;
+                break;
+            }
+            CompactOneResult::NoWork => {
+                made_attempt = true;
+                break;
+            }
+        }
+    }
+    {
+        let mut state = LAST_COMPACT_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if made_attempt {
+            state.note_attempt(now);
+        } else if saw_busy {
+            state.note_busy(std::time::Instant::now(), COMPACT_BUSY_BACKOFF);
         }
     }
     if outcome.heaps_evacuated > 0 {
@@ -4302,22 +4379,67 @@ unsafe fn compact_one_draining_heap(
     dev_key: usize,
     now: std::time::Instant,
     queue_wait: std::time::Duration,
-) -> Option<(usize, u64)> {
+    deadline: std::time::Instant,
+) -> CompactOneResult {
     let now_ms = live_evict_clock_ms();
+
+    // Step 0: O(num_heaps) fast check under `PAGES` whether any draining candidate heap exists at
+    // all, avoiding touching `COMPACTION_HANDOFF_GATE` on empty/healthy pools.
+    let has_candidate = {
+        let mut g = lock_pages();
+        let Some(Some(pages)) = g.get_mut(&dev_key) else {
+            return CompactOneResult::NoWork;
+        };
+        if pages.pool.is_compaction_sync_unordered() {
+            return CompactOneResult::NoWork;
+        }
+        pages.pool.drain_cooling(now);
+        !pages.pool.draining_compaction_candidates(pages.pool_pages).is_empty()
+    };
+    if !has_candidate {
+        return CompactOneResult::NoWork;
+    }
+
+    // Step 0.5: Snapshot `COMPACTION_HANDOFF_GATE` STRICTLY BEFORE O(N) target/page planning
+    // (Step 1) and shadow COM resource / command list creation (Step 2). When a title submission
+    // holds the handoff gate, bail immediately in O(1) with zero lock/COM churn and without
+    // burning the full 500 ms compaction cooldown.
+    let Some(handoff_snap) = COMPACTION_HANDOFF_GATE.try_snapshot() else {
+        let (snap_ok, snap_busy) = COMPACTION_HANDOFF_GATE.snapshot_counts();
+        if snap_busy <= 4 || snap_busy.is_power_of_two() {
+            crate::xlog_info!(
+                "D3D12.X: draining-pool compaction: deferred before plan/COM setup (handoff gate busy: snap ok={}, busy={})",
+                snap_ok,
+                snap_busy,
+            );
+        }
+        return CompactOneResult::HandoffBusy;
+    };
 
     // Step 1: Under `PAGES`, pick the cheapest draining candidate heap whose EVERY live page
     // belongs exclusively to a cold, single-owner, read-only, pure-single-heap mapped `Levels` group.
-    let (candidate, plans, mut unadopted_leased, adopted_keys, pages_queue_raw) = {
+    let step1 = {
         let mut g = lock_pages();
-        let pages = g.get_mut(&dev_key)?.as_mut()?;
+        let Some(Some(pages)) = g.get_mut(&dev_key) else {
+            return CompactOneResult::NoWork;
+        };
         if pages.pool.is_compaction_sync_unordered() {
-            return None;
+            return CompactOneResult::NoWork;
+        }
+        if !COMPACTION_HANDOFF_GATE.is_still_clean(handoff_snap) {
+            return CompactOneResult::HandoffBusy;
         }
         let pages_q_raw = pages.queue.as_raw() as usize;
-        pages.pool.drain_cooling(now);
         let candidates = pages.pool.draining_compaction_candidates(pages.pool_pages);
+        let plan_deadline = deadline.min(std::time::Instant::now() + COMPACT_MAX_WALL_DEFAULT);
         let mut chosen = None;
         for cand in candidates {
+            if std::time::Instant::now() >= plan_deadline {
+                break;
+            }
+            if !COMPACTION_HANDOFF_GATE.is_still_clean(handoff_snap) {
+                return CompactOneResult::HandoffBusy;
+            }
             let Some(plans) = plan_draining_heap_compaction(
                 cand,
                 &pages.pages,
@@ -4353,18 +4475,28 @@ unsafe fn compact_one_draining_heap(
                 break;
             }
         }
-        chosen?
+        chosen
+    };
+    let Some((candidate, plans, mut unadopted_leased, adopted_keys, pages_queue_raw)) = step1 else {
+        return CompactOneResult::NoWork;
     };
 
     // Step 2: Strictly outside `PAGES`, lease adopted COM targets, create shadow `COMMON`-state
     // reserved resources + direct command allocator/list, and record + close the shadow copy list
     // before draining queues or holding queue turns.
+    if !COMPACTION_HANDOFF_GATE.is_still_clean(handoff_snap) {
+        drop(unadopted_leased);
+        return CompactOneResult::HandoffBusy;
+    }
     for (k, res) in lease_adopted_page_targets(&adopted_keys) {
         unadopted_leased.insert(k, res);
     }
-    if plans.iter().any(|p| !unadopted_leased.contains_key(&p.key)) || dev.GetDeviceRemovedReason().is_err() {
+    if plans.iter().any(|p| !unadopted_leased.contains_key(&p.key))
+        || dev.GetDeviceRemovedReason().is_err()
+        || std::time::Instant::now() >= deadline
+    {
         drop(unadopted_leased);
-        return None;
+        return CompactOneResult::NoWork;
     }
 
     let mut shadows: HashMap<usize, (ID3D12Resource, ID3D12Resource)> = HashMap::new();
@@ -4379,7 +4511,7 @@ unsafe fn compact_one_draining_heap(
         {
             drop(shadows);
             drop(unadopted_leased);
-            return None;
+            return CompactOneResult::NoWork;
         }
         if shadows.contains_key(&p.key) {
             continue;
@@ -4393,7 +4525,7 @@ unsafe fn compact_one_draining_heap(
         ) else {
             drop(shadows);
             drop(unadopted_leased);
-            return None;
+            return CompactOneResult::NoWork;
         };
         let Ok(tmp_dst) = super::super::real::native_create_reserved_resource(
             dev,
@@ -4402,7 +4534,7 @@ unsafe fn compact_one_draining_heap(
         ) else {
             drop(shadows);
             drop(unadopted_leased);
-            return None;
+            return CompactOneResult::NoWork;
         };
         shadows.insert(p.key, (tmp_src, tmp_dst));
     }
@@ -4414,7 +4546,7 @@ unsafe fn compact_one_draining_heap(
         Err(_) => {
             drop(shadows);
             drop(unadopted_leased);
-            return None;
+            return CompactOneResult::NoWork;
         }
     };
     let list: ID3D12GraphicsCommandList = match super::super::title_textures::own_work(|| {
@@ -4425,7 +4557,7 @@ unsafe fn compact_one_draining_heap(
             drop(alloc);
             drop(shadows);
             drop(unadopted_leased);
-            return None;
+            return CompactOneResult::NoWork;
         }
     };
 
@@ -4467,45 +4599,37 @@ unsafe fn compact_one_draining_heap(
         drop(alloc);
         drop(shadows);
         drop(unadopted_leased);
-        return None;
+        return CompactOneResult::NoWork;
     };
 
-    // Step 2.5: Snapshot the submission handoff epoch, then strictly outside `PAGES` and BEFORE
-    // issuing ANY `UpdateTileMappings`, signal and wait for ALL active/retiring queues AND
-    // `pages.fence` to drain completely. Fails closed on active handoff consumer, incomplete
-    // drain, signal failure, or device removal.
-    let Some(handoff_snap) = COMPACTION_HANDOFF_GATE.try_snapshot() else {
-        let (snap_ok, snap_busy) = COMPACTION_HANDOFF_GATE.snapshot_counts();
-        if snap_busy <= 4 || snap_busy.is_power_of_two() {
-            crate::xlog_info!(
-                "D3D12.X: draining-pool compaction: skipped heap {} (handoff gate busy: snap ok={}, busy={})",
-                candidate.heap,
-                snap_ok,
-                snap_busy,
-            );
-        }
+    // Step 2.5: Re-verify the pre-plan handoff snapshot is STILL clean, then strictly outside
+    // `PAGES` and BEFORE issuing ANY `UpdateTileMappings`, signal and wait for ALL active/retiring
+    // queues AND `pages.fence` to drain completely. Fails closed on any intervening consumer
+    // handoff, incomplete drain, signal failure, or device removal.
+    if !COMPACTION_HANDOFF_GATE.is_still_clean(handoff_snap) {
         drop(cmd);
         drop(list);
         drop(alloc);
         drop(shadows);
         drop(unadopted_leased);
-        return None;
-    };
+        return CompactOneResult::HandoffBusy;
+    }
     let pages_mark: Option<(ID3D12Fence, u64)> = {
         let g = lock_pages();
         g.get(&dev_key)
             .and_then(Option::as_ref)
             .map(|p| (p.fence.clone(), p.value))
     };
+    let rem_drain_wait = queue_wait.min(deadline.saturating_duration_since(std::time::Instant::now()));
     let Some(qgen_before) = pages_mark
-        .and_then(|mark| drain_compaction_queues_and_pages_fence(dev, dev_key, mark, queue_wait))
+        .and_then(|mark| drain_compaction_queues_and_pages_fence(dev, dev_key, mark, rem_drain_wait))
     else {
         drop(cmd);
         drop(list);
         drop(alloc);
         drop(shadows);
         drop(unadopted_leased);
-        return None;
+        return CompactOneResult::NoWork;
     };
 
     // Step 2.75 + Step 3: Acquire the non-blocking exclusive queue-turn gate across every active
@@ -4525,7 +4649,7 @@ unsafe fn compact_one_draining_heap(
         drop(alloc);
         drop(shadows);
         drop(unadopted_leased);
-        return None;
+        return CompactOneResult::NoWork;
     };
 
     let retiring_complete = retiring_now.iter().all(|(f, v)| {
@@ -4905,7 +5029,11 @@ unsafe fn compact_one_draining_heap(
 
     let Some((migrated_result, pending_drop)) = gate_result else {
         drop(unadopted_leased);
-        return None;
+        return if COMPACTION_HANDOFF_GATE.is_still_clean(handoff_snap) {
+            CompactOneResult::NoWork
+        } else {
+            CompactOneResult::HandoffBusy
+        };
     };
     if let Some(pd) = pending_drop {
         let mut g = PENDING_COMPACTION_DROPS.lock().unwrap_or_else(|e| e.into_inner());
@@ -4930,9 +5058,9 @@ unsafe fn compact_one_draining_heap(
             false
         };
         drop(g);
-        Some((migrated_len, if fenced_ok { heap_bytes } else { 0 }))
+        CompactOneResult::Evacuated(migrated_len, if fenced_ok { heap_bytes } else { 0 })
     } else {
-        None
+        CompactOneResult::NoWork
     };
     drop(unadopted_leased);
     out

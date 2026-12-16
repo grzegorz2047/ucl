@@ -1901,3 +1901,104 @@ fn live_device_repeated_wait_failures_zero_unordered_uploads_zero_lost_chunks_ze
         super::super::super::queue_submit::release(queue_key_b, || 0);
     }
 }
+
+#[test]
+fn trim_levels_policy_skips_compaction_and_phase1_eviction_on_soft_budget_and_caps_budgets() {
+    let soft = trim_levels_policy_for_cause(ReclaimCause::SoftBudget);
+    assert!(
+        !soft.allow_pool_compact,
+        "SoftBudget runs inside GuardedTitleSubmission holding VRAM_COMPACTION_HANDOFF_GATE and must skip draining-pool compaction"
+    );
+    assert!(
+        !soft.allow_live_evict_phase1,
+        "SoftBudget on the render thread must skip Phase-1 live fine-mip eviction"
+    );
+    assert_eq!(soft.phase2_max_textures, 4);
+    assert_eq!(soft.pass12_max_textures, 8);
+    assert!(soft.max_wall <= Duration::from_millis(4));
+
+    for cause in [ReclaimCause::Worker, ReclaimCause::OsTrim] {
+        let p = trim_levels_policy_for_cause(cause);
+        assert!(p.allow_pool_compact);
+        assert!(p.allow_live_evict_phase1);
+        assert!(p.phase2_max_textures <= 16);
+        assert!(p.pass12_max_textures <= 32);
+        assert!(p.max_wall <= Duration::from_millis(4));
+    }
+
+    let oom = trim_levels_policy_for_cause(ReclaimCause::Oom);
+    assert!(oom.allow_pool_compact);
+    assert!(oom.allow_live_evict_phase1);
+    assert_eq!(oom.phase2_max_textures, usize::MAX);
+    assert_eq!(oom.pass12_max_textures, usize::MAX);
+
+    // Tight per-call refresh / background CPU budgets & cooldown constants.
+    assert_eq!(LIVE_MIP_EVICT_MAX_PER_PASS, 8);
+    assert_eq!(LIVE_MIP_EVICT_MIN_INTERVAL, Duration::from_millis(500));
+    assert!(LIVE_MIP_EVICT_QUIESCE_MAX_WAIT <= Duration::from_millis(4));
+    assert_eq!(MAP_LEVELS_POLL_EVICT_MAX_TEXTURES, 4);
+    assert!(MAP_LEVELS_POLL_EVICT_MAX_WALL <= Duration::from_millis(2));
+    assert_eq!(COMPACT_MAX_HEAPS_PER_PASS, 1);
+    assert_eq!(COMPACT_MIN_INTERVAL, Duration::from_millis(500));
+    assert!(COMPACT_MAX_WALL_DEFAULT <= Duration::from_millis(4));
+
+    // Phase-1 live fine-mip eviction cooldown gate.
+    let t0 = Instant::now();
+    assert!(should_run_live_mip_evict(None, t0, LIVE_MIP_EVICT_MIN_INTERVAL));
+    assert!(!should_run_live_mip_evict(
+        Some(t0),
+        t0 + Duration::from_millis(200),
+        LIVE_MIP_EVICT_MIN_INTERVAL,
+    ));
+    assert!(should_run_live_mip_evict(
+        Some(t0),
+        t0 + LIVE_MIP_EVICT_MIN_INTERVAL,
+        LIVE_MIP_EVICT_MIN_INTERVAL,
+    ));
+
+    // SoftBudget thread-local RAII scope cleanly brackets inline render-thread reclaim.
+    assert!(!in_soft_budget_reclaim());
+    {
+        let _soft_scope = SoftBudgetReclaimScope::enter(true);
+        assert!(in_soft_budget_reclaim());
+        {
+            let _nested_inactive = SoftBudgetReclaimScope::enter(false);
+            assert!(in_soft_budget_reclaim());
+        }
+        assert!(in_soft_budget_reclaim());
+    }
+    assert!(!in_soft_budget_reclaim());
+
+    // Zero-texture cap on bounded Phase-2 poll returns immediately without touching queues.
+    assert_eq!(unsafe { poll_live_fine_mip_eviction_bounded(None, 0, None) }, (0, 0));
+}
+
+#[test]
+fn draining_pool_compaction_cooldown_preserves_attempt_interval_on_handoff_busy() {
+    let t0 = Instant::now();
+    let mut cd = CompactCooldownState::new();
+    assert!(cd.is_allowed(t0, COMPACT_MIN_INTERVAL));
+
+    // Busy skip (`COMPACTION_HANDOFF_GATE.try_snapshot() == None`) sets ONLY the short 50 ms
+    // backoff without burning the full 500 ms attempt cooldown.
+    cd.note_busy(t0, COMPACT_BUSY_BACKOFF);
+    assert!(!cd.is_allowed(t0, COMPACT_MIN_INTERVAL));
+    assert!(!cd.is_allowed(t0 + Duration::from_millis(49), COMPACT_MIN_INTERVAL));
+    assert!(
+        cd.is_allowed(t0 + COMPACT_BUSY_BACKOFF, COMPACT_MIN_INTERVAL),
+        "handoff-busy deferral must recover after COMPACT_BUSY_BACKOFF without burning 500 ms cooldown"
+    );
+
+    // An actual attempt past the handoff gate enforces the full 500 ms COMPACT_MIN_INTERVAL.
+    let t1 = t0 + COMPACT_BUSY_BACKOFF;
+    cd.note_attempt(t1);
+    assert!(!cd.is_allowed(t1 + COMPACT_BUSY_BACKOFF, COMPACT_MIN_INTERVAL));
+    assert!(!cd.is_allowed(t1 + Duration::from_millis(499), COMPACT_MIN_INTERVAL));
+    assert!(cd.is_allowed(t1 + COMPACT_MIN_INTERVAL, COMPACT_MIN_INTERVAL));
+
+    // A later busy skip after cooldown expiry still recovers in 50 ms without resetting last_attempt.
+    let t2 = t1 + COMPACT_MIN_INTERVAL;
+    cd.note_busy(t2, COMPACT_BUSY_BACKOFF);
+    assert!(!cd.is_allowed(t2 + Duration::from_millis(10), COMPACT_MIN_INTERVAL));
+    assert!(cd.is_allowed(t2 + COMPACT_BUSY_BACKOFF, COMPACT_MIN_INTERVAL));
+}

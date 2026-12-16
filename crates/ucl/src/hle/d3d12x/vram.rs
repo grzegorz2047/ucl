@@ -50,6 +50,21 @@ pub use local_budget::{
 pub(crate) fn sparse_coherent_pressure_active() -> bool {
     local_budget::local_pressure_active() || local_budget::host_phys_low()
 }
+/// Non-blocking asynchronous wake of `ucl-local-reclaim` for post-handoff sparse/VRAM maintenance
+/// strictly outside `STATE` and `GuardedTitleSubmission`.
+pub(in crate::hle::d3d12x) fn request_async_reclaim_for_maintenance(
+    dev: &ID3D12Device,
+    alloc_bytes: u64,
+) -> bool {
+    local_budget::request_async_reclaim(dev, alloc_bytes, false)
+}
+
+/// True while the current thread is inside an inline render-thread `ReclaimCause::SoftBudget` pass.
+#[inline]
+pub(in crate::hle::d3d12x) fn in_soft_budget_reclaim() -> bool {
+    retirement::in_soft_budget_reclaim()
+}
+
 pub(in crate::hle::d3d12x) use local_budget::{
     all_default_enabled as local_budget_all_default_enabled,
     any_active as local_budget_any_active,
