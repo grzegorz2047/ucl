@@ -257,11 +257,10 @@ unsafe fn try_direct_mesh_stream(
     let origin = driver_cache::current_blob_origin();
     let scope = driver_cache_scope(this);
     let shader_bytes = out.shader_bytes();
-    if super::super::pso_async::build_is_ahead()
+    if super::super::pso_async::build_is_speculative_preload()
         && compile_slots::speculative_direct_mesh_deferred(shader_bytes)
     {
-        static DEFERRED: AtomicU64 = AtomicU64::new(0);
-        let n = DEFERRED.fetch_add(1, Ordering::Relaxed) + 1;
+        let n = compile_slots::record_speculative_direct_mesh_deferral();
         if n <= 8 || n.is_power_of_two() {
             let max_bytes = compile_slots::speculative_direct_mesh_max_bytes();
             let thread = std::thread::current().name().unwrap_or("title").to_string();

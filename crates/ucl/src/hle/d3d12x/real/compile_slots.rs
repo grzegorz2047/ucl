@@ -87,6 +87,16 @@ pub(super) fn speculative_direct_mesh_deferred(dxil_bytes: usize) -> bool {
     max_bytes != usize::MAX && dxil_bytes >= max_bytes
 }
 
+static SPECULATIVE_DIRECT_MESH_DEFERRED: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn record_speculative_direct_mesh_deferral() -> u64 {
+    SPECULATIVE_DIRECT_MESH_DEFERRED.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+pub(super) fn speculative_direct_mesh_deferred_total() -> u64 {
+    SPECULATIVE_DIRECT_MESH_DEFERRED.load(Ordering::Relaxed)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum GateClass {
     Blocked,
@@ -130,21 +140,23 @@ fn format_opt_u64(v: Option<u64>) -> String {
     v.map_or_else(|| "null".to_string(), |n| n.to_string())
 }
 
-/// Unified gate admission/deferral event format (`#2230` / `#2232` / `#2233`): single structured
-/// line carrying the exact fields needed by both PSO compile-gate forensics and the RAM governor.
+/// Unified gate admission/deferral event format (`#2230` / `#2232` / `#2233` / `#2236`): single
+/// structured line carrying the exact fields needed by both PSO compile-gate forensics and the
+/// RAM governor, keeping shader DXIL bytes strictly separate from RAM grant bytes and marking
+/// unmeasured fields `null`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn format_gate_grant(
     epoch: u64,
     adm: SlotAdmission,
     kind: &str,
-    bytes: usize,
+    dxil_bytes: usize,
     cached: bool,
     waited: std::time::Duration,
     driver: std::time::Duration,
     thread: &str,
 ) -> String {
     format!(
-        "gate event epoch={epoch} pool={} owner=pso_compile class={} wanted={} blocked={} ahead={} occupied={} cap_bg={} cap_wanted={} cap_ahead={} ahead_active={} avail_bytes={} floor_bytes={} pending_bytes=0 request_bytes={} decision=admit reason={} wait_us={} driver_us={} kind=\"{}\" cached={} thread={}",
+        "gate event epoch={epoch} pool={} owner=pso_compile class={} wanted={} blocked={} ahead={} occupied={} cap_bg={} cap_wanted={} cap_ahead={} ahead_active={} avail_bytes={} floor_bytes={} pending_bytes=null request_bytes=null dxil_bytes={} decision=admit reason={} wait_us={} driver_us={} kind=\"{}\" cached={} thread={}",
         adm.lane,
         adm.class.as_str(),
         adm.wanted,
@@ -157,7 +169,7 @@ pub(super) fn format_gate_grant(
         adm.ahead_active,
         format_opt_u64(adm.avail_bytes),
         adm.floor_bytes,
-        bytes,
+        dxil_bytes,
         adm.reason,
         waited.as_micros(),
         driver.as_micros(),
@@ -169,8 +181,8 @@ pub(super) fn format_gate_grant(
 
 pub(super) fn format_speculative_defer_event(
     kind: &str,
-    bytes: usize,
-    max_bytes: usize,
+    dxil_bytes: usize,
+    max_dxil_bytes: usize,
     thread: &str,
 ) -> String {
     static DEFER_EPOCH: AtomicU64 = AtomicU64::new(0);
@@ -180,7 +192,7 @@ pub(super) fn format_speculative_defer_event(
     let ahead_active = CACHED_BLOB_COMPILES.ahead_active.load(Ordering::Acquire);
     let (cap_bg, cap_wanted, _, cap_ahead) = CACHED_BLOB_COMPILES.caps();
     format!(
-        "gate event epoch={epoch} pool=cached_blob owner=pso_compile class=ahead wanted=false blocked=false ahead=true occupied={occupied} cap_bg={cap_bg} cap_wanted={cap_wanted} cap_ahead={cap_ahead} ahead_active={ahead_active} avail_bytes={} floor_bytes={max_bytes} pending_bytes=0 request_bytes={bytes} decision=defer reason=speculative_direct_mesh_cap wait_us=0 driver_us=0 kind=\"{kind}\" cached=true thread={thread}",
+        "gate event epoch={epoch} pool=cached_blob owner=pso_compile class=ahead wanted=false blocked=false ahead=true occupied={occupied} cap_bg={cap_bg} cap_wanted={cap_wanted} cap_ahead={cap_ahead} ahead_active={ahead_active} avail_bytes={} floor_bytes=null pending_bytes=null request_bytes=null dxil_bytes={dxil_bytes} max_dxil_bytes={max_dxil_bytes} decision=defer reason=speculative_direct_mesh_cap wait_us=0 driver_us=0 kind=\"{kind}\" cached=true thread={thread}",
         format_opt_u64(avail),
     )
 }
@@ -898,8 +910,9 @@ impl CachedBlobThrottleTracker {
         let ram = self.admitted_ram_throttled.load(Ordering::Relaxed);
         let hard = self.admitted_hard_reclaim.load(Ordering::Relaxed);
         let both = self.admitted_both.load(Ordering::Relaxed);
+        let spec_dm_deferred = speculative_direct_mesh_deferred_total();
         format!(
-            "cached-blob throttle={cause} (ram_hysteresis_hits={ram_hits}, hard_reclaim_hits={hard_hits}; admitted ok={ok}, ram={ram}, hard={hard}, both={both})"
+            "cached-blob throttle={cause} (ram_hysteresis_hits={ram_hits}, hard_reclaim_hits={hard_hits}; admitted ok={ok}, ram={ram}, hard={hard}, both={both}; spec_dm_deferred={spec_dm_deferred})"
         )
     }
 }

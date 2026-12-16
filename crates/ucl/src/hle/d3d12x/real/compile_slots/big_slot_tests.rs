@@ -203,8 +203,9 @@ fn speculative_direct_mesh_policy_and_unified_gate_event_format() {
         "ahead_active=1",
         "avail_bytes=524288000",
         "floor_bytes=805306368",
-        "pending_bytes=0",
-        "request_bytes=155988",
+        "pending_bytes=null",
+        "request_bytes=null",
+        "dxil_bytes=155988",
         "decision=admit",
         "reason=ram-hysteresis",
         "wait_us=610000",
@@ -215,4 +216,19 @@ fn speculative_direct_mesh_policy_and_unified_gate_event_format() {
     ] {
         assert!(line.contains(needle), "missing {needle} in {line}");
     }
+    let defer_line = format_speculative_defer_event("direct mesh", 200_000, 102_400, "ucl-pso-pre-0");
+    for needle in [
+        "pool=cached_blob",
+        "class=ahead",
+        "floor_bytes=null",
+        "pending_bytes=null",
+        "request_bytes=null",
+        "dxil_bytes=200000",
+        "max_dxil_bytes=102400",
+        "decision=defer",
+        "reason=speculative_direct_mesh_cap",
+    ] {
+        assert!(defer_line.contains(needle), "missing {needle} in {defer_line}");
+    }
+    assert!(cached_blob_throttle_summary().contains("spec_dm_deferred="));
 }

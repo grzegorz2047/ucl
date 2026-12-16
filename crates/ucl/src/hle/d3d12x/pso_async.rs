@@ -381,17 +381,24 @@ pub(super) fn with_late_build<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// This thread is a preload or backlog worker building a pipeline nobody has used yet (excluding
+/// restoration attempts, which do not go through `run_build`'s speculative deferral path).
+pub(super) fn build_is_speculative_preload() -> bool {
+    BUILDING.with(|b| b.borrow().as_ref().is_some_and(|build| {
+        !build.used.load(Ordering::Relaxed) && build.demand.lock().unwrap().preload_thread != 0
+    }))
+}
+
 /// This thread is a preload or backlog worker building a pipeline nobody has used yet, or a
 /// speculative restoration attempt nobody has promoted/waited on yet: its compile gives its turn
 /// to any other (`real::big_compile_turn`).
 pub(super) fn build_is_ahead() -> bool {
-    BUILDING.with(|b| b.borrow().as_ref().is_some_and(|build| {
-        !build.used.load(Ordering::Relaxed) && build.demand.lock().unwrap().preload_thread != 0
-    })) || RESTORING.with(|r| {
-        r.borrow()
-            .as_ref()
-            .is_some_and(|attempt| !attempt.is_foreground() && !attempt.is_blocked())
-    })
+    build_is_speculative_preload()
+        || RESTORING.with(|r| {
+            r.borrow()
+                .as_ref()
+                .is_some_and(|attempt| !attempt.is_foreground() && !attempt.is_blocked())
+        })
 }
 
 /// Signal that the current speculative preload job deferred itself before driver compilation so
@@ -564,7 +571,7 @@ fn run_build_inner(
                     workers::DeferOutcome::Deferred => return RunBuildOutcome::Deferred,
                     workers::DeferOutcome::RetryNow(next_job) => {
                         if build.orphan.load(Ordering::Acquire) {
-                            drop(next_job);
+                            finalize_orphaned_job(build, next_job);
                             return RunBuildOutcome::Deferred;
                         }
                         job = next_job;
@@ -1620,20 +1627,29 @@ impl Drop for RehydrateReservation {
     }
 }
 
+/// Finalize an orphaned job that this thread owns: cancel/clear any stale queue handle,
+/// publish completion once under `done` (waking any concurrent waiter without incrementing
+/// `FAILED`), drop the job and warm closure outside locks, and unregister from in-flight tracking.
+fn finalize_orphaned_job(build: &Arc<Build>, job: Job) {
+    build.cancel_queued();
+    {
+        let done = build.done.lock().unwrap();
+        if !*done {
+            build.publish_completed(done);
+        }
+    }
+    drop(job);
+    // (its translation ahead is of no use either, as in `complete`: the backlog may hold
+    // the build a while yet)
+    drop(build.warm.lock().unwrap().take());
+    forget_in_flight(build);
+}
+
 /// Drop an unstarted orphaned job outside all locks and wake any concurrent waiter.
 fn drop_unstarted_job(build: &Arc<Build>) {
     let job = build.job.lock().unwrap().take();
     if let Some(job) = job {
-        build.cancel_queued();
-        {
-            let done = build.done.lock().unwrap();
-            build.publish_completed(done);
-        }
-        drop(job);
-        // (its translation ahead is of no use either, as in `complete`: the backlog may hold
-        // the build a while yet)
-        drop(build.warm.lock().unwrap().take());
-        forget_in_flight(build);
+        finalize_orphaned_job(build, job);
     }
 }
 

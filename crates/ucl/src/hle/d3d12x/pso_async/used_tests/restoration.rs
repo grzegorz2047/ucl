@@ -665,6 +665,10 @@ fn foreground_and_promoted_restoration_take_wanted_reserve_under_throttled_gate(
         let raw = next2_c.load(Ordering::Acquire);
         if raw == repl_bg_raw {
             assert!(build_is_ahead(), "unpromoted background restoration starts as ahead");
+            assert!(
+                !build_is_speculative_preload(),
+                "speculative restoration must not trigger preload-only direct-mesh deferral (#2235)"
+            );
             assert!(!build_is_wanted() && !build_is_blocked());
             picked_tx.send(()).unwrap();
             let _g = real::big_compile_turn_with_priority(

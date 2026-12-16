@@ -880,6 +880,10 @@ pub(super) fn try_defer_speculative_build_with(
 ) -> DeferOutcome {
     *build.job.lock().unwrap() = Some(retry_job);
     if !was_sent_queued {
+        if build.orphan.load(Ordering::Acquire) {
+            drop_unstarted_job(build);
+            return DeferOutcome::Deferred;
+        }
         if build.sent.load(Ordering::SeqCst) || pause_blocked_by_demand_or_terminal(build) {
             if let Some(job) = build.job.lock().unwrap().take() {
                 return DeferOutcome::RetryNow(job);
@@ -888,6 +892,12 @@ pub(super) fn try_defer_speculative_build_with(
         return DeferOutcome::Deferred;
     }
     let mut queued = build.queued.lock().unwrap();
+    if build.orphan.load(Ordering::Acquire) {
+        queued.take();
+        drop(queued);
+        drop_unstarted_job(build);
+        return DeferOutcome::Deferred;
+    }
     if pause_blocked_by_demand_or_terminal(build) {
         drop(queued);
         return match build.job.lock().unwrap().take() {
@@ -898,6 +908,12 @@ pub(super) fn try_defer_speculative_build_with(
     let released_queue = build.note_paused_queued();
     build.sent.store(false, Ordering::SeqCst);
     after_clear_sent();
+    if build.orphan.load(Ordering::Acquire) {
+        queued.take();
+        drop(queued);
+        drop_unstarted_job(build);
+        return DeferOutcome::Deferred;
+    }
     if pause_blocked_by_demand_or_terminal(build) {
         if !build.sent.swap(true, Ordering::SeqCst) {
             if released_queue {

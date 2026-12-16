@@ -1138,4 +1138,121 @@ fn speculative_direct_mesh_deferral_returns_build_to_lazy_and_handles_concurrent
     assert!(matches!(defer3, DeferOutcome::Deferred), "claimant owns execution");
     assert!(b3.sent.load(Ordering::SeqCst));
     assert!(b3.job.lock().unwrap().is_some(), "claimant must find restored job");
+
+    // 4. Orphaned build deferring cleans up its restored job and transitions QUEUE_DONE cleanly.
+    let b4 = Arc::new(Build::new(Box::new(|| 0xCAFE_9999), false));
+    b4.tracked.store(true, Ordering::Release);
+    b4.sent.store(true, Ordering::SeqCst);
+    b4.note_queued();
+    let retry_job4 = b4.job.lock().unwrap().take().unwrap();
+    b4.orphan.store(true, Ordering::Release);
+    let defer4 = try_defer_speculative_build_with(&b4, retry_job4, true, || {});
+    assert!(matches!(defer4, DeferOutcome::Deferred));
+    assert!(b4.job.lock().unwrap().is_none(), "orphaned deferred build must drop unstarted job");
+    assert_eq!(b4.queue_state.load(Ordering::Acquire), QUEUE_DONE);
+    assert!(b4.completed.load(Ordering::Acquire), "orphaned deferred build must publish completed");
+    assert!(*b4.done.lock().unwrap(), "orphaned deferred build must set done=true");
+
+    // 5. Codex #2236 P1 interleaving A: last-owner `released()` runs between marking defer and
+    // returning `0` while a concurrent waiter is waiting on `build.done` (`build.cv`).
+    // `drop_unstarted_job` inside `released()` sees `job=None`, so `try_defer_speculative_build`
+    // MUST publish completion, wake the waiter, balance queue count, avoid a second compile, and
+    // never increment FAILED.
+    let failed_before = FAILED.load(Ordering::Acquire);
+    let pso_id5 = 0x7E57_DE50usize;
+    let calls5 = Arc::new(AtomicUsize::new(0));
+    let calls5_c = calls5.clone();
+    let (marked_tx, marked_rx) = mpsc::channel();
+    let (release_done_tx, release_done_rx) = mpsc::channel();
+    let release_done_rx = Mutex::new(release_done_rx);
+    let recipe5 = Recipe::new(move || {
+        calls5_c.fetch_add(1, Ordering::AcqRel);
+        if build_is_speculative_preload() {
+            mark_speculative_deferred();
+            let _ = marked_tx.send(());
+            let _ = release_done_rx.lock().unwrap().recv();
+            return 0;
+        }
+        0x7000_5555
+    });
+    let b5 = Arc::new(Build::new_keyed(recipe5.initial_job(), false, None, Some(recipe5.clone())));
+    b5.tracked.store(true, Ordering::Release);
+    b5.sent.store(true, Ordering::SeqCst);
+    b5.note_queued();
+    PENDING.insert(pso_id5, structured_pending(b5.clone(), false));
+    let b5_waiter = b5.clone();
+    let (waiter5_ready_tx, waiter5_ready_rx) = mpsc::channel();
+    let waiter5 = std::thread::spawn(move || {
+        let mut done = b5_waiter.done.lock().unwrap();
+        let _ = waiter5_ready_tx.send(());
+        while !*done {
+            done = b5_waiter.cv.wait(done).unwrap();
+        }
+    });
+    waiter5_ready_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+    let b5_pre = b5.clone();
+    let pre5 = std::thread::spawn(move || {
+        PRELOAD_WORKER.set(true);
+        build_queued_outcome(&b5_pre)
+    });
+    marked_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+    // Last-owner release while worker holds `job` (`job == None` inside `released()`).
+    assert_eq!(released(pso_id5), 0);
+    assert!(!b5.completed.load(Ordering::Acquire), "released() saw job=None while worker ran");
+    release_done_tx.send(()).unwrap();
+    assert_eq!(pre5.join().unwrap(), BuildQueuedOutcome::Deferred);
+    waiter5.join().unwrap();
+    assert!(b5.completed.load(Ordering::Acquire));
+    assert!(*b5.done.lock().unwrap());
+    assert_eq!(b5.queue_state.load(Ordering::Acquire), QUEUE_DONE);
+    assert_eq!(calls5.load(Ordering::Acquire), 1, "orphaned build must not compile a second time");
+    assert_eq!(FAILED.load(Ordering::Acquire), failed_before, "orphan cancel must not bump FAILED");
+
+    // 6. Codex #2236 P1 interleaving B: last-owner `released()` runs AFTER `RetryNow` has taken
+    // `next_job` back (`job == None` during `released()`), hitting `run_build_inner`'s orphan
+    // branch -> `finalize_orphaned_job` MUST publish done, wake waiter, balance queue count, and
+    // avoid a second compile or FAILED increment.
+    let pso_id6 = 0x7E57_DE60usize;
+    let calls6 = Arc::new(AtomicUsize::new(0));
+    let calls6_c = calls6.clone();
+    let b6 = Arc::new(Build::new(
+        Box::new(move || {
+            calls6_c.fetch_add(1, Ordering::AcqRel);
+            0x7000_6666
+        }),
+        false,
+    ));
+    b6.tracked.store(true, Ordering::Release);
+    b6.sent.store(true, Ordering::SeqCst);
+    b6.note_queued();
+    PENDING.insert(pso_id6, structured_pending(b6.clone(), false));
+    let retry_job6 = b6.job.lock().unwrap().take().unwrap();
+    // Demand arrives during Dekker window without winning `sent`, so worker receives `RetryNow`.
+    let retry_owned = match try_defer_speculative_build_with(&b6, retry_job6, true, || {
+        b6.used.store(true, Ordering::SeqCst);
+    }) {
+        DeferOutcome::RetryNow(job) => job,
+        DeferOutcome::Deferred => panic!("expected RetryNow"),
+    };
+    let b6_waiter = b6.clone();
+    let (waiter6_ready_tx, waiter6_ready_rx) = mpsc::channel();
+    let waiter6 = std::thread::spawn(move || {
+        let mut done = b6_waiter.done.lock().unwrap();
+        let _ = waiter6_ready_tx.send(());
+        while !*done {
+            done = b6_waiter.cv.wait(done).unwrap();
+        }
+    });
+    waiter6_ready_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+    // Last-owner release AFTER `RetryNow` took `next_job` back (`job == None` inside `released()`).
+    assert_eq!(released(pso_id6), 0);
+    assert!(b6.orphan.load(Ordering::Acquire));
+    assert!(!b6.completed.load(Ordering::Acquire));
+    finalize_orphaned_job(&b6, retry_owned);
+    waiter6.join().unwrap();
+    assert!(b6.completed.load(Ordering::Acquire));
+    assert!(*b6.done.lock().unwrap());
+    assert_eq!(b6.queue_state.load(Ordering::Acquire), QUEUE_DONE);
+    assert_eq!(calls6.load(Ordering::Acquire), 0, "orphaned RetryNow job must never execute");
+    assert_eq!(FAILED.load(Ordering::Acquire), failed_before, "orphan RetryNow cancel must not bump FAILED");
 }
