@@ -462,6 +462,13 @@ impl SlotSet {
             }
         }
     }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::One(_) => 1,
+            Self::Many(set) => set.len(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -502,6 +509,25 @@ impl TrackedSrvs {
     /// O(1) check for whether any tracked shared-heap SRV currently names `resource`.
     pub(super) fn has_resource(&self, resource: usize) -> bool {
         self.by_resource.contains_key(&resource)
+    }
+
+    /// Number of tracked shared-heap SRV slots currently naming `resource`.
+    pub(super) fn slot_count_for_resource(&self, resource: usize) -> usize {
+        self.by_resource.get(&resource).map_or(0, SlotSet::len)
+    }
+
+    /// Collect all currently tracked `(SrvSlot, TrackedSrv)` entries naming `resource`.
+    pub(super) fn collect_entries_for_resource(&self, resource: usize) -> Vec<(SrvSlot, TrackedSrv)> {
+        let Some(slots) = self.by_resource.get(&resource) else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(slots.len());
+        slots.for_each(|slot| {
+            if let Some(&entry) = self.by_slot.get(&slot) {
+                out.push((slot, entry));
+            }
+        });
+        out
     }
 
     /// Collect `(slot, generation)` candidates naming any resource in `targets` (excluding
@@ -797,12 +823,15 @@ pub(in crate::hle::d3d12x) fn track_srv_with_lease(
     known_view_at: bool,
     release_lease: bool,
 ) -> bool {
-    if !srv_tracking_enabled() || slot.shared_srv == 0 {
-        return false;
-    }
     let texture_view = desc.is_none_or(|v| {
         v.ViewDimension != D3D12_SRV_DIMENSION_BUFFER && v.ViewDimension != D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE
     });
+    if !srv_tracking_enabled() || slot.shared_srv == 0 {
+        if resource != 0 && texture_view {
+            mark_untracked_srv(resource);
+        }
+        return false;
+    }
     let entry = (resource != 0 && texture_view && (known_view_at || tracks_srvs_of(resource))).then_some(TrackedSrv {
         generation: 0,
         device,
@@ -813,6 +842,9 @@ pub(in crate::hle::d3d12x) fn track_srv_with_lease(
         desc,
         words,
     });
+    if resource != 0 && texture_view && entry.is_none() {
+        mark_untracked_srv(resource);
+    }
     let mut guard = TRACKED_SRVS.lock().unwrap();
     let (removed, inserted) = guard.get_or_insert_with(Default::default).write_with_delta(SrvSlot::of(slot), entry);
     let lease_res = if release_lease { resource } else { 0 };
@@ -889,6 +921,9 @@ pub(in crate::hle::d3d12x) fn copy_tracked_srvs(
         .collect();
     let mut guard = TRACKED_SRVS.lock().unwrap();
     let (deltas, pins) = guard.get_or_insert_with(Default::default).copy_range_with_effects(device, &copies);
+    for &(res, _) in &pins {
+        mark_untracked_srv(res);
+    }
     super::super::real::view_at_apply_srv_effects(&deltas, &pins);
 }
 
@@ -955,7 +990,9 @@ pub(in crate::hle::d3d12x) fn materialized_shared_deferred_copies(
 /// call, so no GPU work of its reads them.
 pub(in crate::hle::d3d12x) unsafe fn rebind_deferred_copies(dev: &ID3D12Device, copies: Vec<(u64, usize, Option<D3D12_SHADER_RESOURCE_VIEW_DESC>)>) {
     for (pc_srv, placeholder, mut desc) in copies {
+        mark_untracked_srv(placeholder);
         if let Some(real) = materialize_deferred(placeholder, false, MaterializeWhy::DescriptorCopy) {
+            mark_untracked_srv(real.as_raw() as usize);
             if let Some(clamped) = clamp_srv_for_trimmed_target(
                 real.as_raw() as usize,
                 desc.as_ref(),
@@ -995,6 +1032,7 @@ pub(in crate::hle::d3d12x) fn forget_srv_heap_after_release(
 }
 
 pub(super) fn forget_tracked_srvs_locked(resource: usize) {
+    clear_untracked_srv(resource);
     if let Some(tracked) = TRACKED_SRVS.lock().unwrap().as_mut() {
         let delta = tracked.forget_resource_with_delta(resource);
         if delta != 0 {
@@ -1095,6 +1133,7 @@ pub(super) fn with_exact_tracked_srv_mutation_on<T, Resource, Heap>(
                 // is no nested inverse while the exact words are observed.
                 if observe_words(slot) != Some(current.words) {
                     tracked.as_mut()?.remove_slot(&slot);
+                    mark_untracked_srv(current.resource);
                     super::super::real::view_at_apply_srv_effects(
                         &[(current.resource, -1)],
                         &[(current.resource, super::super::real::ViewAtPinFlags::RAW_OVERWRITE)],
@@ -1215,6 +1254,9 @@ pub(super) fn run_exact_tracked_srv_mutations_locked_keeping<T, Resource, Heap>(
             validated.push(Some(current));
         }
         if !raw_pins.is_empty() {
+            for &(res, _) in &raw_pins {
+                mark_untracked_srv(res);
+            }
             let deltas: Vec<(usize, isize)> = raw_deltas.into_iter().filter(|&(_, d)| d != 0).collect();
             super::super::real::view_at_apply_srv_effects(&deltas, &raw_pins);
         }
@@ -1303,6 +1345,9 @@ pub(super) fn reconciled_tracked_srvs() -> Vec<(SrvSlot, TrackedSrv)> {
     let mut guard = TRACKED_SRVS.lock().unwrap();
     let Some(tracked) = guard.as_mut() else { return Vec::new() };
     let (snapshot, deltas, raw_pins) = tracked.reconcile_observed_with_effects(&observed);
+    for &r in &raw_pins {
+        mark_untracked_srv(r);
+    }
     let pins: Vec<_> = raw_pins
         .into_iter()
         .map(|r| (r, super::super::real::ViewAtPinFlags::RAW_OVERWRITE))

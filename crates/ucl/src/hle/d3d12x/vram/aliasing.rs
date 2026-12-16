@@ -275,6 +275,24 @@ pub(super) struct TargetAliasMeta {
     /// Set when a physical remap touched this target while unmapped (`!target.mapped`), so
     /// `remap_if_unmapped` rebinds stale keys if a `HeldUnmap` is cancelled.
     pub(super) phys_dirty: bool,
+    /// Global `REBIND_GEN` value from the most recent `rebind_target_phys` tile swap on this
+    /// target (0 if never rebound).
+    pub(super) rebind_gen: u64,
+}
+
+/// Monotonic generation bumped whenever `rebind_target_phys` (or `rebind_levels_groups`) swaps at
+/// least one tile on any target. Checked as a lock-free fast path in
+/// `title_textures::queue_uploads::submit_on_planned` after `before_execute_for_upload`.
+static REBIND_GEN: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub(in crate::hle::d3d12x) fn current_rebind_gen() -> u64 {
+    REBIND_GEN.load(Ordering::Acquire)
+}
+
+#[inline]
+pub(super) fn bump_rebind_gen() -> u64 {
+    REBIND_GEN.fetch_add(1, Ordering::AcqRel) + 1
 }
 
 /// Side table recording `raw_va` for deferred placeholders placed inside a GPU view (`raw_va != va`)
@@ -487,12 +505,14 @@ pub(super) enum RebindRangeOutcome {
 /// Pure core for rebinding one contiguous owned tile slice `used` from its previous physical-page
 /// keys to `new_keys`. Allocates any missing tiles before mutating `used` or `pages`, so budget
 /// refusal or OOM leaves both untouched and fails closed.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn rebind_owned_keys(
     used: &mut [usize],
     new_keys: &[usize],
     pages: &mut HashMap<usize, Page>,
     pool: &mut TilePool,
     pool_pages: u32,
+    evictable: bool,
     now: std::time::Instant,
     mut alloc_heap: impl FnMut() -> Result<u32, bool>,
 ) -> RebindRangeOutcome {
@@ -512,7 +532,7 @@ pub(super) fn rebind_owned_keys(
         }
     }
     let mut refused_budget = false;
-    let Some(fresh) = pool.take_batch(missing, preferred, false, now, pool_pages, || {
+    let Some(fresh) = pool.take_batch(missing, preferred, evictable, now, pool_pages, || {
         match alloc_heap() {
             Ok(slot) => Some(slot),
             Err(budget) => {
@@ -651,11 +671,156 @@ pub(super) fn target_buckets(
     buckets
 }
 
+/// Upload-invalidation payload emitted when `rebind_target_phys` swaps tiles on a target so
+/// `title_textures` can re-upload freshly bound tiles (skipping any entry with a newer GPU write).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::hle::d3d12x) enum RebindReupload {
+    /// Non-levels target: re-upload the entire texture if CPU-backed and `!gpu_written`.
+    Whole,
+    /// Lazy-levels target: re-upload only the specified mip levels whose tile groups were swapped.
+    Levels(Vec<u32>),
+}
+
+/// Post-`PAGES`-lock notifications produced when `rebind_target_phys` rebound tiles or updated
+/// physical-home ranges.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct RebindNotification {
+    pub(super) placement_key: usize,
+    pub(super) ranges: Vec<(usize, usize)>,
+    pub(super) reupload: Option<RebindReupload>,
+}
+
+/// Outcome of `Pages::rebind_target_phys`. Unlike a mutually-exclusive enum, this preserves
+/// partial progress: if mip group 0 rebound and mip group 1 then hit `RefusedBudget`, BOTH
+/// `refused_budget == true` AND `rebound == Some(...)` (for group 0) are returned so callers
+/// never drop `owed` / `rebind_gen` / `placements` / `title_textures` updates.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct RebindTargetOutcome {
+    pub(super) refused_budget: bool,
+    pub(super) rebound: Option<RebindNotification>,
+}
+
+/// Per-group tile-mapping delta produced by [`rebind_levels_groups`].
 #[derive(Debug)]
-pub(super) enum RebindTargetResult {
-    Unchanged,
-    Rebound(usize, Vec<(usize, usize)>),
-    RefusedBudget,
+pub(super) struct ReboundLevelGroup {
+    pub(super) sub: u32,
+    pub(super) tiles: Vec<Tile>,
+    pub(super) released: Vec<usize>,
+}
+
+/// Outcome of [`rebind_levels_groups`].
+#[derive(Debug)]
+pub(super) struct RebindLevelsOutcome {
+    pub(super) pending_maps: Vec<ReboundLevelGroup>,
+    pub(super) changed_levels: Vec<u32>,
+    pub(super) total_changed_tiles: usize,
+    pub(super) new_rebind_gen: Option<u64>,
+    pub(super) any_failed: bool,
+    pub(super) any_refused_budget: bool,
+}
+
+/// Whether `collect_remap_candidates` should skip a target because it is an isolated CPU-owned
+/// lazy-level sampled texture (`private_cpu_levels == true`) that does not alias GPU-owned pages.
+#[inline]
+pub(super) fn should_skip_private_cpu_levels_remap(
+    target: &Target,
+    meta: TargetAliasMeta,
+    pages: &HashMap<usize, Page>,
+    gpu_pages: &HashSet<usize>,
+) -> bool {
+    target.is_private_cpu_levels()
+        && !aliases_gpu_pages_for(meta.raw_va, target.va, target.console_bytes, pages, gpu_pages)
+}
+
+/// Pure core for rebinding mapped shared-page groups of a `Levels` target against `all_new_keys`.
+///
+/// Guarantees:
+/// - Skips isolated private CPU-level targets (`levels.private_cpu_levels == true`) completely.
+/// - Skips any group whose tiles live in `extra_pages` (`group_tiles[k].0.len() != own_hi - own_lo`).
+/// - Passes `evictable` through to [`rebind_owned_keys`].
+/// - Even if a later group hits `RefusedBudget` or `Failed`, every earlier already-rebound group
+///   still advances `levels.rebind_gen` and global `REBIND_GEN`, sets `levels.owed |= 1 << k`
+///   (only when `!levels.gpu_written` so newer GPU writes are preserved), and collects
+///   `changed_levels` (only when `!levels.gpu_written`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn rebind_levels_groups(
+    levels: &mut Levels,
+    all_new_keys: &[usize],
+    pages: &mut HashMap<usize, Page>,
+    pool: &mut TilePool,
+    pool_pages: u32,
+    evictable: bool,
+    now: std::time::Instant,
+    mut alloc_heap: impl FnMut() -> Result<u32, bool>,
+) -> RebindLevelsOutcome {
+    let mut out = RebindLevelsOutcome {
+        pending_maps: Vec::new(),
+        changed_levels: Vec::new(),
+        total_changed_tiles: 0,
+        new_rebind_gen: None,
+        any_failed: false,
+        any_refused_budget: false,
+    };
+    if levels.private_cpu_levels {
+        return out;
+    }
+    let own = all_new_keys.len();
+    let mut rebound_groups: Vec<usize> = Vec::new();
+    for k in 0..levels.groups.len() {
+        let (sub, first_tile, num_tiles, mapped) = levels.groups[k];
+        if !mapped {
+            continue;
+        }
+        let own_lo = (first_tile as usize).min(own);
+        let own_hi = (first_tile as usize).saturating_add(num_tiles as usize).min(own);
+        if own_lo >= own_hi || levels.group_tiles[k].0.len() != own_hi - own_lo {
+            continue;
+        }
+        if levels.group_tiles[k].0 == all_new_keys[own_lo..own_hi] {
+            continue;
+        }
+        match rebind_owned_keys(
+            &mut levels.group_tiles[k].0,
+            &all_new_keys[own_lo..own_hi],
+            pages,
+            pool,
+            pool_pages,
+            evictable,
+            now,
+            &mut alloc_heap,
+        ) {
+            RebindRangeOutcome::Unchanged => {}
+            RebindRangeOutcome::Rebound { tiles, released, changed_tiles } => {
+                out.total_changed_tiles += changed_tiles;
+                rebound_groups.push(k);
+                out.pending_maps.push(ReboundLevelGroup { sub, tiles, released });
+            }
+            RebindRangeOutcome::RefusedBudget => {
+                out.any_failed = true;
+                out.any_refused_budget = true;
+                break;
+            }
+            RebindRangeOutcome::Failed => {
+                out.any_failed = true;
+            }
+        }
+    }
+    if !rebound_groups.is_empty() {
+        let new_gen = bump_rebind_gen();
+        levels.rebind_gen = new_gen;
+        out.new_rebind_gen = Some(new_gen);
+        if !levels.gpu_written {
+            for &k in &rebound_groups {
+                if k < 64 {
+                    levels.owed |= 1u64 << k;
+                }
+                out.changed_levels.extend(levels.levels_of(k));
+            }
+            out.changed_levels.sort_unstable();
+            out.changed_levels.dedup();
+        }
+    }
+    out
 }
 
 impl Pages {
@@ -700,6 +865,7 @@ impl Pages {
             placement_key: key,
             adopted: true,
             phys_dirty: false,
+            rebind_gen: 0,
         });
         self.mapped_dirty.remove(&key);
         if self.mapped_dirty.is_empty() {
@@ -724,6 +890,7 @@ impl Pages {
             placement_key: key,
             adopted: true,
             phys_dirty: false,
+            rebind_gen: 0,
         })
     }
 
@@ -740,6 +907,8 @@ impl Pages {
         let mut unadopted_leased = Vec::new();
         let mut adopted_keys = Vec::new();
         let mut mark_unmapped_dirty = Vec::new();
+        let pages_map = &self.pages;
+        let gpu_pages = &self.gpu_pages;
         let mut visit = |key: usize, target: &Target, meta: TargetAliasMeta, retry_mapped: bool| {
             let hit = if retry_mapped {
                 true
@@ -748,6 +917,9 @@ impl Pages {
                 delta.overlaps(va_span) || delta.overlaps(raw_span)
             };
             if !hit {
+                return;
+            }
+            if should_skip_private_cpu_levels_remap(target, meta, pages_map, gpu_pages) {
                 return;
             }
             if !target.mapped {
@@ -840,9 +1012,9 @@ impl Pages {
     }
 
     /// Re-resolve physical-page homes for mapped target `key` and rebind any tiles whose backing
-    /// physical page changed. Returns `RebindTargetResult::Rebound` when at least one tile was
-    /// rebound so the caller can refresh `placements::Registry` after dropping `PAGES`, or
-    /// `RebindTargetResult::RefusedBudget` if local VRAM budget refused pool-heap growth.
+    /// physical page changed. Returns [`RebindTargetOutcome`] preserving both `refused_budget` and
+    /// any already-rebound partial-group notification (`placements` range refresh + `title_textures`
+    /// re-upload notice) so a later budget refusal never discards earlier group updates.
     pub(super) unsafe fn rebind_target_phys(
         &mut self,
         dev: &ID3D12Device,
@@ -850,28 +1022,43 @@ impl Pages {
         key: usize,
         now: std::time::Instant,
         allow_alloc: bool,
-    ) -> RebindTargetResult {
-        let (va, console_bytes, total, has_levels) = {
-            let Some(target) = self.targets.get(&key) else { return RebindTargetResult::Unchanged };
+    ) -> RebindTargetOutcome {
+        let (va, console_bytes, total, has_levels, is_private_cpu) = {
+            let Some(target) = self.targets.get(&key) else {
+                return RebindTargetOutcome::default();
+            };
             if !target.mapped {
-                return RebindTargetResult::Unchanged;
+                return RebindTargetOutcome::default();
             }
-            (target.va, target.console_bytes, target.total, target.levels.is_some())
+            (
+                target.va,
+                target.console_bytes,
+                target.total,
+                target.levels.is_some(),
+                target.is_private_cpu_levels(),
+            )
         };
+        if is_private_cpu {
+            self.mapped_dirty.remove(&key);
+            if let Some(m) = self.alias_meta.get_mut(&key) {
+                m.phys_dirty = false;
+            }
+            return RebindTargetOutcome::default();
+        }
         let meta = self.target_meta(key, va);
         let Some((first, own)) = (total > 0).then(|| owned_pages(va, console_bytes, total as usize)).flatten() else {
             self.mapped_dirty.remove(&key);
             if let Some(m) = self.alias_meta.get_mut(&key) {
                 m.phys_dirty = false;
             }
-            return RebindTargetResult::Unchanged;
+            return RebindTargetOutcome::default();
         };
         if own == 0 {
             self.mapped_dirty.remove(&key);
             if let Some(m) = self.alias_meta.get_mut(&key) {
                 m.phys_dirty = false;
             }
-            return RebindTargetResult::Unchanged;
+            return RebindTargetOutcome::default();
         }
         let raw_first = if meta.raw_va == va {
             first
@@ -885,29 +1072,42 @@ impl Pages {
         let track_priority = super::super::residency_priority::enabled();
 
         if !has_levels {
+            let is_gpu_owned = gpu_owned(res.GetDesc().Flags.0 as u32);
+            let evictable = !is_gpu_owned && track_priority;
+            let priority_tier = if evictable {
+                super::super::residency_priority::ResidencyTier::Low
+            } else {
+                super::super::residency_priority::ResidencyTier::High
+            };
             let mut used = std::mem::take(&mut self.targets.get_mut(&key).unwrap().used);
-            let outcome = if used.len() == all_new_keys.len() {
+            let outcome = if !used.is_empty() && used.len() == all_new_keys.len() {
                 within(Part::Sweep, || self.sweep(now));
                 let pools = &mut self.pools;
                 let pending_priorities = &mut self.pending_priorities;
-                rebind_owned_keys(&mut used, &all_new_keys, &mut self.pages, &mut self.pool, pool_pages, now, || {
-                    if !allow_alloc {
-                        return Err(true);
-                    }
-                    match alloc_pool_heap(dev, pool_pages) {
-                        PoolHeapAlloc::Heap(heap) => {
-                            if track_priority {
-                                pending_priorities.push((
-                                    heap.clone(),
-                                    super::super::residency_priority::ResidencyTier::High,
-                                ));
-                            }
-                            Ok(pools.push_heap(heap))
+                rebind_owned_keys(
+                    &mut used,
+                    &all_new_keys,
+                    &mut self.pages,
+                    &mut self.pool,
+                    pool_pages,
+                    evictable,
+                    now,
+                    || {
+                        if !allow_alloc {
+                            return Err(true);
                         }
-                        PoolHeapAlloc::RefusedBudget => Err(true),
-                        PoolHeapAlloc::FailedOom => Err(false),
-                    }
-                })
+                        match alloc_pool_heap(dev, pool_pages) {
+                            PoolHeapAlloc::Heap(heap) => {
+                                if track_priority {
+                                    pending_priorities.push((heap.clone(), priority_tier));
+                                }
+                                Ok(pools.push_heap(heap))
+                            }
+                            PoolHeapAlloc::RefusedBudget => Err(true),
+                            PoolHeapAlloc::FailedOom => Err(false),
+                        }
+                    },
+                )
             } else {
                 RebindRangeOutcome::Unchanged
             };
@@ -918,7 +1118,7 @@ impl Pages {
                     if let Some(m) = self.alias_meta.get_mut(&key) {
                         m.phys_dirty = false;
                     }
-                    RebindTargetResult::Unchanged
+                    RebindTargetOutcome::default()
                 }
                 RebindRangeOutcome::Rebound { tiles, released, changed_tiles } => {
                     if released.iter().any(|k| self.gpu_pages.contains(k)) {
@@ -929,97 +1129,86 @@ impl Pages {
                     self.map(res, 0, &tiles);
                     self.release_tiles(released, Vec::new(), now, false);
                     self.mapped_dirty.remove(&key);
-                    if let Some(m) = self.alias_meta.get_mut(&key) {
-                        m.phys_dirty = false;
-                    }
+                    let new_gen = bump_rebind_gen();
+                    let entry = self.alias_meta.entry(key).or_insert(meta);
+                    entry.phys_dirty = false;
+                    entry.rebind_gen = new_gen;
                     note_alias_rebound(changed_tiles);
-                    RebindTargetResult::Rebound(meta.placement_key, coalesce_page_ranges(&all_new_keys))
+                    RebindTargetOutcome {
+                        refused_budget: false,
+                        rebound: Some(RebindNotification {
+                            placement_key: meta.placement_key,
+                            ranges: coalesce_page_ranges(&all_new_keys),
+                            reupload: (!is_gpu_owned).then_some(RebindReupload::Whole),
+                        }),
+                    }
                 }
                 RebindRangeOutcome::RefusedBudget => {
                     self.mark_mapped_dirty(key);
-                    RebindTargetResult::RefusedBudget
+                    RebindTargetOutcome { refused_budget: true, rebound: None }
                 }
                 RebindRangeOutcome::Failed => {
                     self.mark_mapped_dirty(key);
-                    RebindTargetResult::Unchanged
+                    RebindTargetOutcome::default()
                 }
             }
         } else {
             let Some(mut levels) = self.targets.get_mut(&key).unwrap().levels.take() else {
-                return RebindTargetResult::Unchanged;
+                return RebindTargetOutcome::default();
             };
-            let mut swept = false;
-            let mut pending_maps: Vec<(u32, Vec<Tile>, Vec<usize>, usize)> = Vec::new();
-            let mut any_failed = false;
-            let mut any_refused_budget = false;
-            for k in 0..levels.groups.len() {
-                let (sub, first_tile, num_tiles, mapped) = levels.groups[k];
-                if !mapped {
-                    continue;
-                }
-                let own_lo = (first_tile as usize).min(own);
-                let own_hi = (first_tile as usize).saturating_add(num_tiles as usize).min(own);
-                if own_lo >= own_hi || levels.group_tiles[k].0.len() != own_hi - own_lo {
-                    continue;
-                }
-                if levels.group_tiles[k].0 == all_new_keys[own_lo..own_hi] {
-                    continue;
-                }
-                if !swept {
-                    within(Part::Sweep, || self.sweep(now));
-                    swept = true;
-                }
-                let pools = &mut self.pools;
-                let pending_priorities = &mut self.pending_priorities;
-                let outcome = rebind_owned_keys(
-                    &mut levels.group_tiles[k].0,
-                    &all_new_keys[own_lo..own_hi],
-                    &mut self.pages,
-                    &mut self.pool,
-                    pool_pages,
-                    now,
-                    || {
-                        if !allow_alloc {
-                            return Err(true);
-                        }
-                        match alloc_pool_heap(dev, pool_pages) {
-                            PoolHeapAlloc::Heap(heap) => {
-                                if track_priority {
-                                    pending_priorities.push((
-                                        heap.clone(),
-                                        super::super::residency_priority::ResidencyTier::High,
-                                    ));
-                                }
-                                Ok(pools.push_heap(heap))
+            let needs_sweep = !levels.private_cpu_levels
+                && (0..levels.groups.len()).any(|k| {
+                    let (_, first_tile, num_tiles, mapped) = levels.groups[k];
+                    if !mapped {
+                        return false;
+                    }
+                    let own_lo = (first_tile as usize).min(own);
+                    let own_hi = (first_tile as usize).saturating_add(num_tiles as usize).min(own);
+                    own_lo < own_hi
+                        && levels.group_tiles[k].0.len() == own_hi - own_lo
+                        && levels.group_tiles[k].0 != all_new_keys[own_lo..own_hi]
+                });
+            if needs_sweep {
+                within(Part::Sweep, || self.sweep(now));
+            }
+            let evictable = !levels.gpu_written && track_priority;
+            let priority_tier = if evictable {
+                super::super::residency_priority::ResidencyTier::Low
+            } else {
+                super::super::residency_priority::ResidencyTier::High
+            };
+            let pools = &mut self.pools;
+            let pending_priorities = &mut self.pending_priorities;
+            let outcome = rebind_levels_groups(
+                &mut levels,
+                &all_new_keys,
+                &mut self.pages,
+                &mut self.pool,
+                pool_pages,
+                evictable,
+                now,
+                || {
+                    if !allow_alloc {
+                        return Err(true);
+                    }
+                    match alloc_pool_heap(dev, pool_pages) {
+                        PoolHeapAlloc::Heap(heap) => {
+                            if track_priority {
+                                pending_priorities.push((heap.clone(), priority_tier));
                             }
-                            PoolHeapAlloc::RefusedBudget => Err(true),
-                            PoolHeapAlloc::FailedOom => Err(false),
+                            Ok(pools.push_heap(heap))
                         }
-                    },
-                );
-                match outcome {
-                    RebindRangeOutcome::Unchanged => {}
-                    RebindRangeOutcome::Rebound { tiles, released, changed_tiles } => {
-                        pending_maps.push((sub, tiles, released, changed_tiles));
+                        PoolHeapAlloc::RefusedBudget => Err(true),
+                        PoolHeapAlloc::FailedOom => Err(false),
                     }
-                    RebindRangeOutcome::RefusedBudget => {
-                        any_failed = true;
-                        any_refused_budget = true;
-                        break;
-                    }
-                    RebindRangeOutcome::Failed => {
-                        any_failed = true;
-                    }
-                }
-            }
+                },
+            );
             self.targets.get_mut(&key).unwrap().levels = Some(levels);
-            let mut total_changed = 0usize;
-            for (sub, tiles, released, changed_tiles) in pending_maps {
-                self.map(res, sub, &tiles);
-                self.release_tiles(released, Vec::new(), now, false);
-                total_changed += changed_tiles;
+            for g in outcome.pending_maps {
+                self.map(res, g.sub, &g.tiles);
+                self.release_tiles(g.released, Vec::new(), now, false);
             }
-            if any_failed {
+            if outcome.any_failed {
                 self.mark_mapped_dirty(key);
             } else {
                 self.mapped_dirty.remove(&key);
@@ -1027,15 +1216,45 @@ impl Pages {
                     m.phys_dirty = false;
                 }
             }
-            if total_changed > 0 {
-                note_alias_rebound(total_changed);
+            if let Some(new_gen) = outcome.new_rebind_gen {
+                self.alias_meta.entry(key).or_insert(meta).rebind_gen = new_gen;
             }
-            if any_refused_budget {
-                RebindTargetResult::RefusedBudget
-            } else if !any_failed {
-                RebindTargetResult::Rebound(meta.placement_key, coalesce_page_ranges(&all_new_keys))
+            if outcome.total_changed_tiles > 0 {
+                note_alias_rebound(outcome.total_changed_tiles);
+            }
+            let rebound = if outcome.total_changed_tiles > 0 {
+                let current_ranges = {
+                    let mut active_keys = Vec::new();
+                    if let Some(lv) = self.targets.get(&key).and_then(|t| t.levels.as_ref()) {
+                        for (u, _) in &lv.group_tiles {
+                            active_keys.extend_from_slice(u);
+                        }
+                    }
+                    if active_keys.is_empty() {
+                        coalesce_page_ranges(&all_new_keys)
+                    } else {
+                        coalesce_page_ranges(&active_keys)
+                    }
+                };
+                let reupload = (!outcome.changed_levels.is_empty())
+                    .then_some(RebindReupload::Levels(outcome.changed_levels));
+                Some(RebindNotification {
+                    placement_key: meta.placement_key,
+                    ranges: current_ranges,
+                    reupload,
+                })
+            } else if !outcome.any_failed {
+                Some(RebindNotification {
+                    placement_key: meta.placement_key,
+                    ranges: coalesce_page_ranges(&all_new_keys),
+                    reupload: None,
+                })
             } else {
-                RebindTargetResult::Unchanged
+                None
+            };
+            RebindTargetOutcome {
+                refused_budget: outcome.any_refused_budget,
+                rebound,
             }
         }
     }

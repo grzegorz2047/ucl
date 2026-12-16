@@ -262,19 +262,112 @@ pub(super) unsafe fn upload_target(title: Option<&ID3D12CommandQueue>) -> Target
 /// textures with something to send again (`texture_upload::sent`)
 pub(super) static AGAIN: Mutex<std::collections::BTreeSet<usize>> = Mutex::new(std::collections::BTreeSet::new());
 
-/// Upload `items` on `queue`, a DIRECT one: the ones that could not be, the bytes of the others and
-/// where they went (None: there were none).
-pub(super) unsafe fn submit_on(dev: &ID3D12Device, queue: &ID3D12CommandQueue, items: &[texture_upload::Item]) -> Result<(Vec<(usize, String)>, u64, Option<texture_upload::Sent>), String> {
-    // Driver footprint queries and rectangle planning do not touch the live bytes.
-    // Do those before the mapping wait and queue lock. Keep fill/record/execute ordered.
-    let prepared = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| texture_upload::prepare(dev, items)))
-        .map_err(|_| "texture upload: planning the upload buffer panicked".to_string())?;
-    // The textures' tile mappings made since the queue last waited for them (a texture made on
-    // another thread after `refresh_once`'s wait, or its levels mapped just now by
-    // `map_levels_with_texels`): a copy into a tile still unmapped is a copy-engine page fault
-    // on NVIDIA (`DmaPageFaultWrite`). Uses the `SUBMIT_WORK_GEN` fast path to skip re-locking
-    // `PAGES` when no new mappings or physical remaps happened since this queue last synced.
-    super::super::vram::before_execute_for_upload(queue);
+/// Per-item rebind & retry-debt state carried from upload planning (`upload_rounds.rs`) through
+/// [`submit_on_planned`] so any `vram::rebind_target_phys` triggered inside
+/// `vram::before_execute_for_upload` replans the affected item before `submit_prepared`, and any
+/// failed submit restores consumed `Levels::owed` retry debt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::hle::d3d12x) struct PlannedUploadItem {
+    /// Registration key in `title_textures::TEXTURES` (placeholder raw pointer for deferred textures).
+    pub(in crate::hle::d3d12x) title_key: usize,
+    /// Backing resource key in `vram::Pages` (`upload_res.as_raw() as usize`).
+    pub(in crate::hle::d3d12x) real_key: usize,
+    /// Per-resource `vram` rebind generation observed at planning time.
+    pub(in crate::hle::d3d12x) planned_rebind_gen: u64,
+    /// `Levels::owed` / newly mapped mip levels consumed during planning (plus any consumed during
+    /// post-rebind replanning) so a failed submit restores retry debt cleanly without losing them.
+    pub(in crate::hle::d3d12x) consumed_owed_levels: Vec<u32>,
+}
+
+fn is_entry_gpu_written(title_key: usize) -> bool {
+    let t = TEXTURES.lock().unwrap();
+    t.by_res
+        .get(&title_key)
+        .or_else(|| t.shadowed.get(&title_key))
+        .is_some_and(|e| !e.cpu_backed || e.gpu_written)
+}
+
+/// Pure per-item reconciliation core called by [`replan_items_after_rebind`]: applies a
+/// post-planning [`super::super::vram::ReboundUploadDelta`] to one item's
+/// `(changed, mapped_levels, meta)` without requiring a live `ID3D12Resource`.
+/// Strictly skips items with `is_gpu_written == true` so newer GPU writes are never overwritten.
+pub(in crate::hle::d3d12x) fn apply_rebound_delta_to_plan(
+    changed: &mut Option<Vec<(usize, usize)>>,
+    mapped_levels: &mut Option<u64>,
+    meta: &mut PlannedUploadItem,
+    is_gpu_written: bool,
+    delta: super::super::vram::ReboundUploadDelta,
+    merge_levels: impl FnOnce(Option<Vec<(usize, usize)>>, &[u32]) -> Option<Vec<(usize, usize)>>,
+) -> bool {
+    if is_gpu_written {
+        return false;
+    }
+    match delta {
+        super::super::vram::ReboundUploadDelta::Unchanged => false,
+        super::super::vram::ReboundUploadDelta::Levels {
+            mapped_mask,
+            owed_levels,
+            rebind_gen,
+        } => {
+            meta.planned_rebind_gen = rebind_gen;
+            if !owed_levels.is_empty() {
+                *changed = merge_levels(changed.take(), &owed_levels);
+                meta.consumed_owed_levels.extend(owed_levels);
+                meta.consumed_owed_levels.sort_unstable();
+                meta.consumed_owed_levels.dedup();
+            }
+            *mapped_levels = Some(mapped_mask);
+            true
+        }
+        super::super::vram::ReboundUploadDelta::Whole { rebind_gen } => {
+            meta.planned_rebind_gen = rebind_gen;
+            *changed = None;
+            true
+        }
+    }
+}
+
+/// Reconcile planned upload items after `vram::before_execute_for_upload` when global
+/// `vram::current_rebind_gen()` advanced between planning and submit (Codex #2304).
+fn replan_items_after_rebind(
+    items: &mut [texture_upload::Item],
+    planned: &mut [PlannedUploadItem],
+    is_gpu_written: impl Fn(usize) -> bool,
+    mut take_delta: impl FnMut(usize, u64) -> super::super::vram::ReboundUploadDelta,
+) -> bool {
+    let mut any_replanned = false;
+    for (it, meta) in items.iter_mut().zip(planned.iter_mut()) {
+        let gpu_written = is_gpu_written(meta.title_key);
+        let delta = if gpu_written {
+            super::super::vram::ReboundUploadDelta::Unchanged
+        } else {
+            take_delta(meta.real_key, meta.planned_rebind_gen)
+        };
+        let tex = &it.tex;
+        if apply_rebound_delta_to_plan(
+            &mut it.changed,
+            &mut it.mapped_levels,
+            meta,
+            gpu_written,
+            delta,
+            |cur, owed| with_fresh_levels(cur, owed, tex),
+        ) {
+            if it.changed.is_none() {
+                if let Some(ref k) = it.known {
+                    texture_upload::all_sent(k, it.src, it.tex.size() as usize);
+                }
+            }
+            any_replanned = true;
+        }
+    }
+    any_replanned
+}
+
+unsafe fn submit_prepared_on_queue(
+    dev: &ID3D12Device,
+    queue: &ID3D12CommandQueue,
+    prepared: texture_upload::Prepared<'_>,
+) -> Result<(Vec<(usize, String)>, u64, Option<texture_upload::Sent>), String> {
     let key = queue.as_raw() as usize;
     let state = queue_upload_state(key);
     let mut slot = state.lock().unwrap();
@@ -312,4 +405,56 @@ pub(super) unsafe fn submit_on(dev: &ID3D12Device, queue: &ID3D12CommandQueue, i
     drop(slot);
     retired.into_iter().for_each(texture_upload::give_back);
     Ok((failed, bytes, Some(sent)))
+}
+
+/// Upload `items` on `queue`, a DIRECT one: the ones that could not be, the bytes of the others and
+/// where they went (None: there were none). Replans any `!gpu_written` item whose VRAM tiles were
+/// rebound inside `before_execute_for_upload` between planning and `submit_prepared` (Codex #2304).
+pub(super) unsafe fn submit_on_planned(
+    dev: &ID3D12Device,
+    queue: &ID3D12CommandQueue,
+    items: &mut [texture_upload::Item],
+    planned: &mut [PlannedUploadItem],
+    batch_rebind_gen: u64,
+) -> Result<(Vec<(usize, String)>, u64, Option<texture_upload::Sent>), String> {
+    // Driver footprint queries and rectangle planning do not touch the live bytes.
+    // Do those before the mapping wait and queue lock. Keep fill/record/execute ordered.
+    let prepared = {
+        let items_ref: &[texture_upload::Item] = &*items;
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| texture_upload::prepare(dev, items_ref)))
+            .map_err(|_| "texture upload: planning the upload buffer panicked".to_string())?
+    };
+    // The textures' tile mappings made since the queue last waited for them (a texture made on
+    // another thread after `refresh_once`'s wait, or its levels mapped just now by
+    // `map_levels_with_texels`): a copy into a tile still unmapped is a copy-engine page fault
+    // on NVIDIA (`DmaPageFaultWrite`). Uses the `SUBMIT_WORK_GEN` fast path to skip re-locking
+    // `PAGES` when no new mappings or physical remaps happened since this queue last synced.
+    super::super::vram::before_execute_for_upload(queue);
+    if !planned.is_empty() && super::super::vram::current_rebind_gen() != batch_rebind_gen {
+        drop(prepared);
+        let replanned = replan_items_after_rebind(
+            items,
+            planned,
+            is_entry_gpu_written,
+            super::super::vram::take_rebound_upload_since,
+        );
+        if replanned {
+            super::super::vram::before_execute_for_upload(queue);
+        }
+        let items_ref: &[texture_upload::Item] = &*items;
+        let prepared = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| texture_upload::prepare(dev, items_ref)))
+            .map_err(|_| "texture upload: replanning the upload buffer panicked".to_string())?;
+        submit_prepared_on_queue(dev, queue, prepared)
+    } else {
+        submit_prepared_on_queue(dev, queue, prepared)
+    }
+}
+
+/// Test-only direct wrapper for unit tests that submit static `Item` slices without batch tracking.
+#[cfg(test)]
+pub(super) unsafe fn submit_on(dev: &ID3D12Device, queue: &ID3D12CommandQueue, items: &[texture_upload::Item]) -> Result<(Vec<(usize, String)>, u64, Option<texture_upload::Sent>), String> {
+    let prepared = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| texture_upload::prepare(dev, items)))
+        .map_err(|_| "texture upload: planning the upload buffer panicked".to_string())?;
+    super::super::vram::before_execute_for_upload(queue);
+    submit_prepared_on_queue(dev, queue, prepared)
 }

@@ -182,11 +182,11 @@ pub(super) use levels::{
     refused_mip_clamp_enabled, should_track_lazy_srv_for_refused_clamp,
     unmap_levels, note_copy_source_read,
     note_srv, note_touch, prepare_and_note_srv_for_mip_trim, prepare_and_note_srv_for_mip_trim_status, target_va_bytes, has_lazy_levels,
-    levels_for_upload, levels_written,
+    levels_for_upload_with_gen, levels_written, ReboundUploadDelta, take_rebound_upload_since, restore_owed_levels,
 };
 #[cfg(test)]
 pub(super) use levels::{
-    LEVEL_PAGES_FOR_TEST, has_unmapped_levels, level_mip_trim_state, mapped_level_tiles,
+    LEVEL_PAGES_FOR_TEST, has_unmapped_levels, level_mip_trim_state, levels_for_upload, mapped_level_tiles,
     mapped_level_mask, set_test_mip_trim_pressure_enabled, set_test_pool_pages_override,
     set_test_pressure_mip_clamp, trimmed_texture_count_for_test,
 };
@@ -207,8 +207,9 @@ mod aliasing;
 use aliasing::*;
 pub(crate) use aliasing::{note_physical_remap_pages, note_physical_remap_ranges};
 pub(super) use aliasing::{
-    alias_invalidate_enabled, coalesce_page_ranges, current_remap_seq,
-    forget_page_target_after_release, lock_page_target_lifetime, remap_overlaps_any_since,
+    alias_invalidate_enabled, coalesce_page_ranges, current_rebind_gen, current_remap_seq,
+    forget_page_target_after_release, lock_page_target_lifetime, RebindReupload,
+    remap_overlaps_any_since,
 };
 
 mod placement;

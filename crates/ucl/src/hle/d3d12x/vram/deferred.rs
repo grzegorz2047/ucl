@@ -987,7 +987,7 @@ pub(in crate::hle::d3d12x) unsafe fn materialize_deferred(placeholder_raw: usize
                         LEVEL_STATS[1].fetch_add(total as u64, std::sync::atomic::Ordering::Relaxed);
                         pages.insert_target(
                             real_raw,
-                            TargetAliasMeta { raw_va, placement_key: placeholder_raw, adopted: false, phys_dirty: false },
+                            TargetAliasMeta { raw_va, placement_key: placeholder_raw, adopted: false, phys_dirty: false, rebind_gen: 0 },
                             Target {
                                 va,
                                 console_bytes,
@@ -1014,7 +1014,7 @@ pub(in crate::hle::d3d12x) unsafe fn materialize_deferred(placeholder_raw: usize
                                     .map(|(_, ranges)| ranges);
                                 pages.insert_target(
                                     real_raw,
-                                    TargetAliasMeta { raw_va, placement_key: placeholder_raw, adopted: false, phys_dirty: false },
+                                    TargetAliasMeta { raw_va, placement_key: placeholder_raw, adopted: false, phys_dirty: false, rebind_gen: 0 },
                                     Target {
                                         va,
                                         console_bytes,

@@ -74,13 +74,13 @@ fn rebind_owned_keys_rebinds_changed_tiles_shares_existing_and_releases_old() {
     // Identical keys -> Unchanged, zero tiles allocated.
     let free_before = pool.free_total;
     assert_eq!(
-        rebind_owned_keys(&mut used, &[h1, h2], &mut pages, &mut pool, 8, now, || Err(false)),
+        rebind_owned_keys(&mut used, &[h1, h2], &mut pages, &mut pool, 8, false, now, || Err(false)),
         RebindRangeOutcome::Unchanged
     );
     assert_eq!(pool.free_total, free_before);
 
     // Remap tile 0 -> existing H3 (shared!) and tile 1 -> brand-new H4 (fresh pool tile).
-    let out = rebind_owned_keys(&mut used, &[h3, h4], &mut pages, &mut pool, 8, now, || Err(false));
+    let out = rebind_owned_keys(&mut used, &[h3, h4], &mut pages, &mut pool, 8, false, now, || Err(false));
     let RebindRangeOutcome::Rebound { tiles, released, changed_tiles } = out else {
         panic!("expected Rebound, got {out:?}");
     };
@@ -108,7 +108,7 @@ fn rebind_owned_keys_handles_duplicates_swaps_and_budget_rollback() {
     let mut used = vec![h1, h2];
 
     // 1. Swap [H1, H2] -> [H2, H1]: needs 0 fresh tiles, increments both before caller releases old.
-    let out = rebind_owned_keys(&mut used, &[h2, h1], &mut pages, &mut pool, 4, now, || Err(false));
+    let out = rebind_owned_keys(&mut used, &[h2, h1], &mut pages, &mut pool, 4, false, now, || Err(false));
     let RebindRangeOutcome::Rebound { tiles, released, changed_tiles } = out else {
         panic!("expected Rebound, got {out:?}");
     };
@@ -125,7 +125,7 @@ fn rebind_owned_keys_handles_duplicates_swaps_and_budget_rollback() {
 
     // 2. Broadcast duplicate [H2, H1] -> [H3, H3]: allocates only ONE fresh tile for H3 with users=2.
     let free_before = pool.free_total;
-    let out = rebind_owned_keys(&mut used, &[h3, h3], &mut pages, &mut pool, 4, now, || Err(false));
+    let out = rebind_owned_keys(&mut used, &[h3, h3], &mut pages, &mut pool, 4, false, now, || Err(false));
     let RebindRangeOutcome::Rebound { tiles, released, changed_tiles } = out else {
         panic!("expected Rebound, got {out:?}");
     };
@@ -138,7 +138,7 @@ fn rebind_owned_keys_handles_duplicates_swaps_and_budget_rollback() {
     // 3. Budget refusal when missing keys (2: H4, H5) exceed remaining pool (1) rolls back untouched.
     assert_eq!(pool.free_total, 1);
     let before_used = used.clone();
-    let out = rebind_owned_keys(&mut used, &[h4, h5], &mut pages, &mut pool, 4, now, || Err(true));
+    let out = rebind_owned_keys(&mut used, &[h4, h5], &mut pages, &mut pool, 4, false, now, || Err(true));
     assert_eq!(out, RebindRangeOutcome::RefusedBudget);
     assert_eq!(used, before_used, "budget refusal must not mutate used keys");
     assert!(!pages.contains_key(&h4) && !pages.contains_key(&h5));

@@ -274,9 +274,128 @@ pub(super) static REFUSED_CLAMP_SRVS: std::sync::atomic::AtomicU64 = std::sync::
 /// Refusals in `map_levels_checked` where zero mip groups remained mapped (`finest_mapped_mip().is_none()`).
 pub(super) static ZERO_MAPPED_REFUSALS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Maximum tile count (`4 * 64 KiB = 256 KiB`) eligible for [`PoolBudgetPolicy::CoarseTailEmergency`]
+/// when a lazy-level texture currently has zero mapped mips (`!has_any_mapped_mip`), covering both
+/// single-tile packed mip tails and multi-tile coarse tails (`n <= 4`).
+pub(super) const COARSE_TAIL_EMERGENCY_MAX_TILES: u32 = 4;
+
+/// Choose [`PoolBudgetPolicy`] for a lazy-level mip group of `group_tiles` 64 KiB tiles:
+/// widens `CoarseTailEmergency` to cover `1..=COARSE_TAIL_EMERGENCY_MAX_TILES` (`n <= 4`) when
+/// the texture currently has zero mapped mips so coarse tails draw from [`COARSE_RESERVE_TILES`]
+/// and Layer 4C bounded over-OS quota instead of starving to zero mapped tiles.
+#[inline]
+pub(super) const fn pool_budget_policy_for_level_group(
+    has_any_mapped_mip: bool,
+    group_tiles: u32,
+) -> PoolBudgetPolicy {
+    if !has_any_mapped_mip && group_tiles > 0 && group_tiles <= COARSE_TAIL_EMERGENCY_MAX_TILES {
+        PoolBudgetPolicy::CoarseTailEmergency
+    } else {
+        PoolBudgetPolicy::Normal
+    }
+}
+
+/// Minimum idle age (ms) since last mip-map / SRV creation / copy-source read before a live
+/// tiled texture is considered cold enough for Layer 4B Phase-1 live fine-mip eviction.
+pub(super) const LIVE_MIP_EVICT_MIN_COLD_MS: u64 = 1_000;
+/// Maximum live tiled textures queued for Phase-1 live fine-mip eviction per pressure pass.
+const LIVE_MIP_EVICT_MAX_PER_PASS: usize = 32;
+
+/// Monotonic process-relative millisecond clock for cold-texture aging in Layer 4B live fine-mip
+/// eviction and draining-pool compaction. Never returns `0` so `0` cleanly represents "never set".
+pub(super) fn live_evict_clock_ms() -> u64 {
+    static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+    let start = *EPOCH.get_or_init(std::time::Instant::now);
+    u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX).saturating_add(1)
+}
+
+pub(super) fn parse_live_mip_evict(val: Option<&str>) -> bool {
+    match val.map(str::trim) {
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") => false,
+        _ => true,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_LIVE_MIP_EVICT_ENABLED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) struct TestLiveMipEvictGuard(Option<bool>);
+
+#[cfg(test)]
+impl Drop for TestLiveMipEvictGuard {
+    fn drop(&mut self) {
+        TEST_LIVE_MIP_EVICT_ENABLED.with(|c| c.set(self.0));
+    }
+}
+
+#[cfg(test)]
+pub(super) fn set_test_live_mip_evict_enabled(enabled: bool) -> TestLiveMipEvictGuard {
+    TestLiveMipEvictGuard(TEST_LIVE_MIP_EVICT_ENABLED.with(|c| c.replace(Some(enabled))))
+}
+
+/// Kill switch for Layer 4B 2-phase live fine-mip eviction under local VRAM pressure
+/// (`UCL_LIVE_MIP_EVICT`, default ON; `=0` disables).
+pub(super) fn live_mip_evict_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_LIVE_MIP_EVICT_ENABLED.with(|c| c.get()) {
+        return v;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_live_mip_evict(std::env::var("UCL_LIVE_MIP_EVICT").ok().as_deref());
+        if !on {
+            crate::xlog_info!("D3D12.X: UCL_LIVE_MIP_EVICT=0 - 2-phase live fine-mip eviction disabled");
+        }
+        on
+    })
+}
+
+/// Lock-free per-interval delta tracker for `ZERO_MAPPED_REFUSALS` (Codex #2288).
+pub(super) struct ZeroMappedRefusalDeltaTracker {
+    prev: std::sync::atomic::AtomicU64,
+}
+
+impl ZeroMappedRefusalDeltaTracker {
+    pub(super) const fn new() -> Self {
+        Self { prev: std::sync::atomic::AtomicU64::new(0) }
+    }
+
+    /// Advance the interval baseline to `total` and return `(total, delta_since_prev)`.
+    pub(super) fn snapshot_for(&self, total: u64) -> (u64, u64) {
+        let prev = self.prev.swap(total, std::sync::atomic::Ordering::AcqRel);
+        (total, total.saturating_sub(prev))
+    }
+
+    #[cfg(test)]
+    pub(super) fn reset(&self, baseline: u64) {
+        self.prev.store(baseline, std::sync::atomic::Ordering::Release);
+    }
+}
+
+static ZERO_MAPPED_REFUSALS_SNAPSHOT_TRACKER: ZeroMappedRefusalDeltaTracker =
+    ZeroMappedRefusalDeltaTracker::new();
+static LEVEL_LOG_ZERO_REFUSALS_TRACKER: ZeroMappedRefusalDeltaTracker =
+    ZeroMappedRefusalDeltaTracker::new();
+
 #[allow(dead_code)]
 pub(in crate::hle::d3d12x) fn zero_mapped_refusals() -> u64 {
     ZERO_MAPPED_REFUSALS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Cumulative count of `map_levels_checked` budget refusals that left a texture with zero mapped mips.
+#[allow(dead_code)]
+pub(super) fn zero_mapped_refusals_total() -> u64 {
+    ZERO_MAPPED_REFUSALS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Per-interval `(total, delta_since_last_call)` snapshot of `zero_mapped_refusals` (Codex #2288)
+/// for periodic VRAM/residency log output (e.g. `local_budget::status_line`).
+pub(super) fn zero_mapped_refusals_snapshot() -> (u64, u64) {
+    ZERO_MAPPED_REFUSALS_SNAPSHOT_TRACKER
+        .snapshot_for(ZERO_MAPPED_REFUSALS.load(std::sync::atomic::Ordering::Relaxed))
 }
 /// Cumulative mip-trim diagnostics: `[0]` textures trimmed in reclaim, `[1]` tiles freed in reclaim,
 /// `[2]` upload mip groups skipped under pressure, `[3]` SRVs clamped to avoid unmapped mips.
@@ -815,6 +934,52 @@ pub(in crate::hle::d3d12x) const TOUCH_SRV: u8 = 1 << 0;
 pub(in crate::hle::d3d12x) const TOUCH_BARRIER: u8 = 1 << 1;
 pub(in crate::hle::d3d12x) const TOUCH_COPY: u8 = 1 << 2;
 pub(in crate::hle::d3d12x) const TOUCH_WRITE: u8 = 1 << 3;
+/// Internal flag bit passed via `vram::note_touch(resource, TOUCH_UNTRACKED_SRV)` whenever an SRV
+/// for a texture escapes tracked `ResourceMinLODClamp` rewriting (e.g. non-shared descriptor slot,
+/// null console slot, raw overwrite, missing T#, or companion UAV SRV). Handled unconditionally
+/// even when `UCL_TILE_TELEMETRY=0` and stripped before `touch_mask` accounting.
+pub(super) const TOUCH_UNTRACKED_SRV: u8 = 1 << 7;
+
+/// Resource keys known to have at least one untracked or unclampable SRV (fail-closed pinned
+/// against Layer 4B live fine-mip eviction). Strict leaf lock via `Sharded<()>`.
+static UNTRACKED_SRV_RESOURCES: super::super::sharded::Sharded<()> = super::super::sharded::Sharded::new();
+static UNTRACKED_SRV_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Mark `resource` as having an untracked SRV escape hatch (fail-closed pin against Layer 4B live
+/// fine-mip eviction). Safe to call from any lock context (`Sharded` is a strict leaf lock).
+pub(super) fn mark_untracked_srv(resource: usize) {
+    if resource == 0 || !srv_tracking_enabled() {
+        return;
+    }
+    if UNTRACKED_SRV_RESOURCES.insert(resource, ()).is_none() {
+        UNTRACKED_SRV_COUNT.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Remove `resource` from `UNTRACKED_SRV_RESOURCES` on final resource `Release` so reused COM
+/// addresses never inherit a stale pin.
+pub(super) fn clear_untracked_srv(resource: usize) {
+    if resource == 0 || UNTRACKED_SRV_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return;
+    }
+    if UNTRACKED_SRV_RESOURCES.remove(resource).is_some() {
+        UNTRACKED_SRV_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[inline]
+pub(super) fn is_untracked_srv_resource(resource: usize) -> bool {
+    resource != 0
+        && UNTRACKED_SRV_COUNT.load(std::sync::atomic::Ordering::Acquire) != 0
+        && UNTRACKED_SRV_RESOURCES.contains(resource)
+}
+
+#[inline]
+pub(super) fn is_untracked_srv_target(key: usize, placement_key: usize, lv: &Levels) -> bool {
+    lv.untracked_srv
+        || is_untracked_srv_resource(key)
+        || (placement_key != key && is_untracked_srv_resource(placement_key))
+}
 
 /// Lifetime counters for destroyed lazy sampled textures (`UCL_ACTIVITY=1` telemetry):
 /// `[0]` total destroyed, `[1]` destroyed with 0 resident pages, `[2]` destroyed with 0 pages and
@@ -841,6 +1006,16 @@ pub(super) struct Target {
     pub(super) recycle: Option<ReservedKey>,
     /// bitmask of `TOUCH_*` operations observed on this resource while `UCL_ACTIVITY=1` is enabled
     pub(super) touch_mask: u8,
+}
+
+impl Target {
+    /// Whether this target is a CPU-owned lazy-level sampled texture isolated in private
+    /// `extra_pages` tile keys (`raw_va | PRIVATE_LEVEL_EXTRA_BIT`) rather than global
+    /// `Pages::pages` physical-home sharing.
+    #[inline]
+    pub(super) fn is_private_cpu_levels(&self) -> bool {
+        self.levels.as_ref().is_some_and(|lv| lv.private_cpu_levels)
+    }
 }
 
 /// The tiles of a texture whose levels get video memory when an upload first has texels for
@@ -879,6 +1054,31 @@ pub(super) struct Levels {
     /// Hard safety flag captured from `D3D12_RESOURCE_DESC`: `true` only for sampled single-slice
     /// 2D non-MSAA non-RT/DS/UAV textures `>= 512` (and non-thin-LUT `min >= 64`) with `>= 4` mips.
     pub(super) pressure_clamp_eligible: bool,
+    /// Fail-closed pin: `true` if any SRV for this texture escaped tracked `ResourceMinLODClamp`
+    /// rewriting (or was created as an unclampable single-mip mip-0 view), blocking Layer 4B live
+    /// fine-mip eviction permanently for this texture.
+    pub(super) untracked_srv: bool,
+    /// Finest mip kept resident after Layer 4B Phase-2 live fine-mip eviction (`> 0` means mips
+    /// `0..evicted_min_mip` were live-evicted after tracked SRV clamping; cleared/lowered when
+    /// finer mips re-stream in `map_levels_checked`).
+    pub(super) evicted_min_mip: u32,
+    /// Active Phase-1 -> Phase-2 live fine-mip eviction cutoff (`> 0` while tracked SRVs are
+    /// clamped and waiting on a GPU `CoolingFence` before Phase 2 unmaps `0..pending_evict_cutoff`).
+    pub(super) pending_evict_cutoff: u32,
+    /// Monotonic process-relative timestamp (ms) of last mip map, SRV creation, or copy-source
+    /// read (`live_evict_clock_ms()`), used to pick cold live textures for eviction and compaction.
+    pub(super) last_activity_ms: u64,
+    /// Monotonic per-texture residency generation incremented on every mip map/unmap/live-evict
+    /// (logged on `zero_mapped_refusal` for Codex #2288 correlation).
+    pub(super) residency_gen: u64,
+    /// True while this lazy-level sampled texture's tiles are isolated in private `extra_pages`
+    /// keys (`raw_va | PRIVATE_LEVEL_EXTRA_BIT`) so neither global physical-home sharing nor
+    /// `rebind_target_phys` can swap its PC tiles (whose mip-0-first tiling disagrees with
+    /// Console GFX10 mip-tail-first byte order). Cleared if the texture aliases GPU-owned pages.
+    pub(super) private_cpu_levels: bool,
+    /// Global `REBIND_GEN` value from the most recent `rebind_target_phys` / `rebind_levels_groups`
+    /// tile swap on this target (0 if never rebound).
+    pub(super) rebind_gen: u64,
 }
 
 impl Levels {
@@ -912,6 +1112,13 @@ impl Levels {
             width: 1024,
             height: 1024,
             pressure_clamp_eligible: true,
+            untracked_srv: false,
+            evicted_min_mip: 0,
+            pending_evict_cutoff: 0,
+            last_activity_ms: 0,
+            residency_gen: 0,
+            private_cpu_levels: true,
+            rebind_gen: 0,
         })
     }
 
@@ -938,6 +1145,13 @@ impl Levels {
             width: 0,
             height: 0,
             pressure_clamp_eligible: false,
+            untracked_srv: false,
+            evicted_min_mip: 0,
+            pending_evict_cutoff: 0,
+            last_activity_ms: 0,
+            residency_gen: 0,
+            private_cpu_levels: true,
+            rebind_gen: 0,
         })
     }
 
@@ -1492,6 +1706,253 @@ pub(super) fn clamp_srv_desc_min_lod(
     }
 }
 
+/// Format the currently mapped mip range of `lv` for Codex #2288 refusal/residency correlation
+/// telemetry (`"none"` when zero mip groups are mapped, else `"min..max"`).
+pub(super) fn format_mapped_mip_range(lv: &Levels) -> String {
+    let mut min_mip: Option<u32> = None;
+    let mut max_end: u32 = 0;
+    for (k, grp) in lv.groups.iter().enumerate() {
+        if grp.3 {
+            let r = lv.levels_of(k);
+            min_mip = Some(min_mip.map_or(r.start, |m| m.min(r.start)));
+            max_end = max_end.max(r.end);
+        }
+    }
+    match min_mip {
+        Some(lo) => format!("{lo}..{max_end}"),
+        None => "none".to_string(),
+    }
+}
+
+/// Whether `desc` can be safely clamped via `clamp_srv_desc_min_lod` so shaders sample only mips
+/// `>= target_min_mip` while keeping at least one valid visible mip (`target_min_mip < view_end`).
+/// Fails closed (`false`) for single-mip mip-0 SRVs (`end <= target_min_mip`), MSAA/buffer/BVH
+/// views, and unknown dimensions.
+pub(super) fn srv_can_clamp_to(
+    res_mips: u32,
+    desc: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>,
+    target_min_mip: u32,
+) -> bool {
+    if target_min_mip == 0 || res_mips <= 1 {
+        return false;
+    }
+    let Some(v) = desc else {
+        return target_min_mip < res_mips;
+    };
+    // SAFETY: each branch reads only the union member named by `v.ViewDimension`.
+    let (most_detailed, mip_levels) = unsafe {
+        match v.ViewDimension {
+            D3D12_SRV_DIMENSION_TEXTURE1D => (v.Anonymous.Texture1D.MostDetailedMip, v.Anonymous.Texture1D.MipLevels),
+            D3D12_SRV_DIMENSION_TEXTURE1DARRAY => (v.Anonymous.Texture1DArray.MostDetailedMip, v.Anonymous.Texture1DArray.MipLevels),
+            D3D12_SRV_DIMENSION_TEXTURE2D => (v.Anonymous.Texture2D.MostDetailedMip, v.Anonymous.Texture2D.MipLevels),
+            D3D12_SRV_DIMENSION_TEXTURE2DARRAY => (v.Anonymous.Texture2DArray.MostDetailedMip, v.Anonymous.Texture2DArray.MipLevels),
+            D3D12_SRV_DIMENSION_TEXTURE3D => (v.Anonymous.Texture3D.MostDetailedMip, v.Anonymous.Texture3D.MipLevels),
+            D3D12_SRV_DIMENSION_TEXTURECUBE => (v.Anonymous.TextureCube.MostDetailedMip, v.Anonymous.TextureCube.MipLevels),
+            D3D12_SRV_DIMENSION_TEXTURECUBEARRAY => (v.Anonymous.TextureCubeArray.MostDetailedMip, v.Anonymous.TextureCubeArray.MipLevels),
+            _ => return false,
+        }
+    };
+    let end = if mip_levels == 0 || mip_levels == u32::MAX {
+        res_mips
+    } else {
+        most_detailed.saturating_add(mip_levels).min(res_mips)
+    };
+    target_min_mip < end
+}
+
+/// Compute the exclusive upper mip cutoff `Some(cutoff)` for Layer 4B Phase-1 live fine-mip
+/// eviction on a cold tiled texture:
+/// - Fail-closed `None` whenever `untracked_srv` is `true`, `clamp_depth == 0`, `gpu_written`,
+///   `owed != 0`, `pending_evict_cutoff != 0`, `!pressure_clamp_eligible`, `< MIN_TRIM_MIPS`,
+///   `< 2` groups, or texture was active within `min_cold_ms`.
+/// - Strictly preserves the coarsest mapped mip group (100% resident!) AND the `mips - 3`
+///   `min_lod_clamp` floor; returns `None` if zero finer mapped groups exist above the coarsest
+///   resident group.
+pub(super) fn live_evict_target_cutoff(
+    lv: &Levels,
+    untracked_srv: bool,
+    now_ms: u64,
+    min_cold_ms: u64,
+    clamp_depth: u32,
+) -> Option<u32> {
+    if untracked_srv
+        || clamp_depth == 0
+        || lv.gpu_written
+        || lv.owed != 0
+        || lv.pending_evict_cutoff != 0
+        || !lv.pressure_clamp_eligible
+        || lv.mips < MIN_TRIM_MIPS
+        || lv.groups.len() < 2
+    {
+        return None;
+    }
+    if lv.last_activity_ms != 0 && now_ms.saturating_sub(lv.last_activity_ms) < min_cold_ms {
+        return None;
+    }
+    let coarsest_idx = lv.groups.iter().rposition(|g| g.3)?;
+    let coarsest_first_mip = lv.groups[coarsest_idx].0;
+    if coarsest_first_mip == 0 {
+        return None;
+    }
+    let pclamp = effective_pressure_clamp_for_levels(lv, coarsest_first_mip, clamp_depth);
+    if pclamp == 0 {
+        return None;
+    }
+    let mut max_evict_end = 0u32;
+    for k in 0..coarsest_idx {
+        if !lv.groups[k].3 {
+            continue;
+        }
+        let end = lv.levels_of(k).end;
+        if end <= pclamp {
+            max_evict_end = max_evict_end.max(end);
+        }
+    }
+    (max_evict_end > 0).then_some(max_evict_end)
+}
+
+/// Pure testable state machine for Layer 4B 2-phase live fine-mip eviction
+/// (`Idle -> ClampedWaitingFence -> Evicted -> Idle` on re-stream, preserving coarsest mip).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) enum LiveEvictPhase {
+    Idle,
+    ClampedWaitingFence { target_cutoff: u32 },
+    Evicted { evicted_min_mip: u32 },
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) struct LiveEvictStateMachine {
+    pub(super) phase: LiveEvictPhase,
+    pub(super) cooling_fence: Option<CoolingFence>,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl LiveEvictStateMachine {
+    pub(super) const fn new() -> Self {
+        Self { phase: LiveEvictPhase::Idle, cooling_fence: None }
+    }
+
+    /// Phase 1: check `live_evict_target_cutoff` + clamp every tracked SRV desc, arm `refused_min_mip`
+    /// & `pending_evict_cutoff`, and attach `cooling_fence`. Fails closed if `untracked_srv` or any
+    /// SRV is unclampable.
+    pub(super) fn begin_phase1(
+        &mut self,
+        lv: &mut Levels,
+        untracked_srv: bool,
+        srvs: &mut [D3D12_SHADER_RESOURCE_VIEW_DESC],
+        now_ms: u64,
+        min_cold_ms: u64,
+        clamp_depth: u32,
+        cooling_fence: CoolingFence,
+    ) -> Option<u32> {
+        if !matches!(self.phase, LiveEvictPhase::Idle) || srvs.is_empty() {
+            return None;
+        }
+        let cutoff = live_evict_target_cutoff(lv, untracked_srv, now_ms, min_cold_ms, clamp_depth)?;
+        if srvs.iter().any(|d| !srv_can_clamp_to(lv.mips, Some(d), cutoff)) {
+            return None;
+        }
+        for d in srvs.iter_mut() {
+            let _ = clamp_srv_desc_min_lod(d, lv.mips, cutoff);
+        }
+        lv.pending_evict_cutoff = cutoff;
+        lv.set_refused_min_mip(lv.refused_min_mip.max(cutoff));
+        self.phase = LiveEvictPhase::ClampedWaitingFence { target_cutoff: cutoff };
+        self.cooling_fence = Some(cooling_fence);
+        Some(cutoff)
+    }
+
+    /// Phase 2: once `cooling_fence` completes, unmap fine groups `< coarsest_idx` strictly below
+    /// `target_cutoff` while keeping the coarsest mapped mip 100% resident. Returns freed tiles.
+    pub(super) fn poll_phase2(&mut self, lv: &mut Levels, untracked_srv: bool) -> u64 {
+        let LiveEvictPhase::ClampedWaitingFence { target_cutoff } = self.phase else {
+            return 0;
+        };
+        if !self.cooling_fence.as_ref().is_some_and(CoolingFence::is_complete) {
+            return 0;
+        }
+        self.cooling_fence = None;
+        if untracked_srv || lv.pending_evict_cutoff != target_cutoff || lv.gpu_written || lv.owed != 0 {
+            lv.pending_evict_cutoff = 0;
+            self.phase = LiveEvictPhase::Idle;
+            return 0;
+        }
+        let Some(coarsest_idx) = lv.groups.iter().rposition(|g| g.3) else {
+            lv.pending_evict_cutoff = 0;
+            self.phase = LiveEvictPhase::Idle;
+            return 0;
+        };
+        if lv.groups[coarsest_idx].0 < target_cutoff {
+            lv.pending_evict_cutoff = 0;
+            self.phase = LiveEvictPhase::Idle;
+            return 0;
+        }
+        let mut freed = 0u64;
+        for k in 0..coarsest_idx {
+            if lv.groups[k].3 && lv.levels_of(k).end <= target_cutoff {
+                lv.groups[k].3 = false;
+                freed = freed.saturating_add(lv.groups[k].2 as u64);
+            }
+        }
+        lv.pending_evict_cutoff = 0;
+        lv.evicted_min_mip = lv.evicted_min_mip.max(target_cutoff);
+        lv.residency_gen = lv.residency_gen.wrapping_add(1);
+        self.phase = LiveEvictPhase::Evicted { evicted_min_mip: lv.evicted_min_mip };
+        freed
+    }
+
+    /// Re-stream finer mips: after fine tiles are mapped and uploaded, restore SRV clamps from
+    /// `original_srvs` down to the new `finest_mapped_mip()`.
+    pub(super) fn finish_restream(
+        &mut self,
+        lv: &mut Levels,
+        original_srvs: &[D3D12_SHADER_RESOURCE_VIEW_DESC],
+        live_srvs: &mut [D3D12_SHADER_RESOURCE_VIEW_DESC],
+    ) {
+        let finest = lv.finest_mapped_mip().unwrap_or(0);
+        lv.pending_evict_cutoff = 0;
+        lv.evicted_min_mip = lv.evicted_min_mip.min(finest);
+        lv.set_refused_min_mip(finest.min(lv.refused_min_mip));
+        for (live, orig) in live_srvs.iter_mut().zip(original_srvs.iter()) {
+            *live = *orig;
+            if lv.refused_min_mip > 0 {
+                let _ = clamp_srv_desc_min_lod(live, lv.mips, lv.refused_min_mip);
+            }
+        }
+        if lv.evicted_min_mip == 0 {
+            self.phase = LiveEvictPhase::Idle;
+        } else {
+            self.phase = LiveEvictPhase::Evicted { evicted_min_mip: lv.evicted_min_mip };
+        }
+    }
+}
+
+/// Phase-1 -> Phase-2 in-flight live fine-mip eviction entry awaiting GPU `CoolingFence`.
+struct PendingLiveMipUnmap {
+    dev_key: usize,
+    key: usize,
+    placement_key: usize,
+    adopted: bool,
+    target_cutoff: u32,
+    residency_gen: u64,
+    cooling_fence: CoolingFence,
+}
+
+static PENDING_LIVE_MIP_UNMAPS: Mutex<Vec<PendingLiveMipUnmap>> = Mutex::new(Vec::new());
+static PENDING_LIVE_MIP_UNMAPS_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static LIVE_EVICT_IN_FLIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Layer 4B live fine-mip eviction telemetry:
+/// `[0]` Phase-1 textures clamped, `[1]` Phase-2 textures unmapped, `[2]` Phase-2 fine tiles freed,
+/// `[3]` fail-closed skips (untracked/unclampable/raw overwrite/quiesce fail).
+static LIVE_MIP_EVICT_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+#[allow(dead_code)]
+pub(super) fn live_mip_evict_stats_snapshot() -> (u64, u64, u64, u64) {
+    let l = |i: usize| LIVE_MIP_EVICT_STATS[i].load(std::sync::atomic::Ordering::Relaxed);
+    (l(0), l(1), l(2), l(3))
+}
+
 /// Synthesize a default single-slice `TEXTURE2D` SRV description for a `NULL`-desc SRV so a
 /// non-zero mip clamp can still be applied cleanly without modifying the caller's pointer.
 pub(super) fn default_tex2d_srv_desc(rdesc: &D3D12_RESOURCE_DESC) -> Option<D3D12_SHADER_RESOURCE_VIEW_DESC> {
@@ -1652,6 +2113,14 @@ pub(in crate::hle::d3d12x) fn prepare_and_note_srv_for_mip_trim_status(
     for pages in g.values_mut().flatten() {
         let Some(t) = pages.targets.get_mut(&target_key) else { continue };
         let Some(lv) = t.levels.as_mut() else { return (None, false) };
+        lv.last_activity_ms = live_evict_clock_ms();
+        // Fail closed against Layer 4B live fine-mip eviction if an explicit non-null texture SRV
+        // views only mip 0 (`end <= 1`, cannot clamp past mip 0) or an unclampable view dimension.
+        if let Some(v) = desc {
+            if !srv_can_clamp_to(lv.mips, Some(v), 1) {
+                lv.untracked_srv = true;
+            }
+        }
         let mut clamped_out = None;
         let mut trim_only_clamp = 0u32;
         let mut refused_clamped = false;
@@ -1798,8 +2267,12 @@ pub(in crate::hle::d3d12x) fn note_copy_source_read(resource: usize, subresource
     for pages in g.values_mut().flatten() {
         let Some(t) = pages.targets.get_mut(&target_key) else { continue };
         if let Some(lv) = t.levels.as_mut() {
+            lv.last_activity_ms = live_evict_clock_ms();
             let mip = subresource.map_or(0, |s| s % lv.mips.max(1));
             lv.min_srv_mip = Some(lv.min_srv_mip.map_or(mip, |prev| prev.min(mip)));
+            if mip < lv.pending_evict_cutoff {
+                lv.pending_evict_cutoff = 0;
+            }
             if mip < lv.trimmed_min_mip {
                 if mip == 0 {
                     TRIMMED_TEXTURE_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
@@ -1811,22 +2284,596 @@ pub(in crate::hle::d3d12x) fn note_copy_source_read(resource: usize, subresource
     }
 }
 
+/// Layer 4B Phase 2: poll queued `PendingLiveMipUnmap` entries whose GPU `CoolingFence` has
+/// completed and unmap their evicted fine mip groups (`0..target_cutoff`) via `UpdateTileMappings`
+/// (`NULL` or `zero_heap`), strictly preserving the coarsest resident mip group 100% resident.
+/// Never polls fences or drops COM owners while holding `PAGES`.
+pub(super) unsafe fn poll_live_fine_mip_eviction_filtered(dev_filter: Option<usize>) -> (u64, u64) {
+    if PENDING_LIVE_MIP_UNMAPS_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return (0, 0);
+    }
+    let taken = {
+        let mut q = PENDING_LIVE_MIP_UNMAPS.lock().unwrap_or_else(|e| e.into_inner());
+        let v = std::mem::take(&mut *q);
+        PENDING_LIVE_MIP_UNMAPS_COUNT.store(0, std::sync::atomic::Ordering::Release);
+        v
+    };
+    let mut ready = Vec::new();
+    let mut keep = Vec::new();
+    for entry in taken {
+        if dev_filter.is_none_or(|d| d == entry.dev_key) && entry.cooling_fence.is_complete() {
+            ready.push(entry);
+        } else {
+            keep.push(entry);
+        }
+    }
+    if !keep.is_empty() {
+        let mut q = PENDING_LIVE_MIP_UNMAPS.lock().unwrap_or_else(|e| e.into_inner());
+        q.extend(keep);
+        PENDING_LIVE_MIP_UNMAPS_COUNT.store(q.len(), std::sync::atomic::Ordering::Release);
+    }
+    if ready.is_empty() {
+        return (0, 0);
+    }
+    let adopted_keys: Vec<usize> = ready.iter().filter(|e| e.adopted).map(|e| e.key).collect();
+    let leased_adopted: HashMap<usize, ID3D12Resource> =
+        lease_adopted_page_targets(&adopted_keys).into_iter().collect();
+    let mut leased_unadopted: Vec<ID3D12Resource> = Vec::new();
+    let mut unclamp_rewrites: Vec<usize> = Vec::new();
+    let now = std::time::Instant::now();
+    let mut evicted_textures = 0u64;
+    let mut evicted_tiles = 0u64;
+    {
+        let mut g = lock_pages();
+        for entry in ready {
+            let Some(Some(pages)) = g.get_mut(&entry.dev_key) else { continue };
+            let res: &ID3D12Resource = if entry.adopted {
+                let Some(r) = leased_adopted.get(&entry.key) else { continue };
+                r
+            } else {
+                let raw = entry.key as *mut c_void;
+                let Some(r) = ID3D12Resource::from_raw_borrowed(&raw).cloned() else { continue };
+                leased_unadopted.push(r);
+                leased_unadopted.last().unwrap()
+            };
+            let Some(t) = pages.targets.get_mut(&entry.key) else { continue };
+            let Some(lv) = t.levels.as_mut() else { continue };
+            let stale_or_unsafe = !t.mapped
+                || lv.pending_evict_cutoff != entry.target_cutoff
+                || lv.residency_gen != entry.residency_gen
+                || lv.gpu_written
+                || lv.owed != 0
+                || is_untracked_srv_target(entry.key, entry.placement_key, lv);
+            if stale_or_unsafe {
+                if lv.pending_evict_cutoff == entry.target_cutoff {
+                    lv.pending_evict_cutoff = 0;
+                    if let Some(fm) = lv.finest_mapped_mip() {
+                        if fm < lv.refused_min_mip && lv.set_refused_min_mip(fm) {
+                            unclamp_rewrites.push(entry.placement_key);
+                        }
+                    }
+                }
+                continue;
+            }
+            let Some(coarsest_idx) = lv.groups.iter().rposition(|grp| grp.3) else {
+                lv.pending_evict_cutoff = 0;
+                continue;
+            };
+            if lv.groups[coarsest_idx].0 < entry.target_cutoff {
+                lv.pending_evict_cutoff = 0;
+                continue;
+            }
+            let mut ranges = Vec::new();
+            let (mut gone, mut gone_extra) = (Vec::new(), Vec::new());
+            let mut freed_tiles = 0u64;
+            let mut removed_ranges = Vec::new();
+            for k in 0..coarsest_idx {
+                let r = lv.levels_of(k);
+                if !lv.groups[k].3 || r.end > entry.target_cutoff {
+                    continue;
+                }
+                let (sub, _, n, _) = lv.groups[k];
+                lv.groups[k].3 = false;
+                lv.owed &= !(1u64.checked_shl(k as u32).unwrap_or(0));
+                ranges.push((sub, n));
+                freed_tiles = freed_tiles.saturating_add(n as u64);
+                removed_ranges.push(r);
+                let (used, used_extra) = std::mem::take(&mut lv.group_tiles[k]);
+                gone.extend(used);
+                gone_extra.extend(used_extra);
+            }
+            lv.pending_evict_cutoff = 0;
+            if ranges.is_empty() {
+                continue;
+            }
+            lv.evicted_min_mip = lv.evicted_min_mip.max(entry.target_cutoff);
+            lv.residency_gen = lv.residency_gen.wrapping_add(1);
+            let _ = lv.set_refused_min_mip(lv.refused_min_mip.max(entry.target_cutoff));
+            let mut freed_texels = 0u64;
+            if let Some(tm) = t.texels.as_mut() {
+                for r in removed_ranges {
+                    let sub_texels = range_texels(tm.width, tm.height, tm.depth, tm.dim, r);
+                    let delta = tm.resident_texels.min(sub_texels);
+                    tm.resident_texels -= delta;
+                    freed_texels = freed_texels.saturating_add(delta);
+                }
+            }
+            let new_mapped_bytes = target_mapped_bytes(t);
+            let mut last_signaled = false;
+            for (sub, n) in ranges {
+                if n == 0 {
+                    continue;
+                }
+                last_signaled = if pages.zero_heap.is_some() {
+                    pages.map_zero_range(res, sub, n)
+                } else {
+                    pages.unmap_range(res, sub, n)
+                };
+            }
+            let proof = last_signaled.then(|| CoolingFence::from_pages_fence(&pages.fence, pages.value));
+            pages.release_tiles_with_fence(gone, gone_extra, now, true, proof.as_ref());
+            if freed_texels > 0 {
+                TEXEL_STATS[3].fetch_sub(freed_texels, std::sync::atomic::Ordering::Relaxed);
+            }
+            LEVEL_STATS[2].fetch_sub(freed_tiles, std::sync::atomic::Ordering::Relaxed);
+            if super::super::real::view_at_release_active() {
+                super::super::real::note_view_at_pages_bytes(entry.key, new_mapped_bytes);
+            }
+            evicted_textures += 1;
+            evicted_tiles = evicted_tiles.saturating_add(freed_tiles);
+        }
+    }
+    drop(leased_adopted);
+    drop(leased_unadopted);
+    for pk in unclamp_rewrites {
+        enqueue_pending_deferred_rewrite(pk);
+    }
+    if evicted_textures > 0 {
+        let tot_tex = LIVE_MIP_EVICT_STATS[1].fetch_add(evicted_textures, std::sync::atomic::Ordering::Relaxed)
+            + evicted_textures;
+        let tot_tiles = LIVE_MIP_EVICT_STATS[2].fetch_add(evicted_tiles, std::sync::atomic::Ordering::Relaxed)
+            + evicted_tiles;
+        if tot_tex <= 8 || tot_tex.is_power_of_two() {
+            crate::xlog_info!(
+                "D3D12.X: live fine-mip eviction phase 2: unmapped {evicted_textures} texture(s), freed {evicted_tiles} fine tiles ({} MiB; cumulative {tot_tex} textures, {tot_tiles} tiles)",
+                (evicted_tiles * PAGE as u64) >> 20,
+            );
+        }
+    }
+    (evicted_textures, evicted_tiles)
+}
+
+pub(super) unsafe fn poll_live_fine_mip_eviction(dev_key: usize) -> (u64, u64) {
+    poll_live_fine_mip_eviction_filtered(Some(dev_key))
+}
+
+struct LiveEvictCandidate {
+    key: usize,
+    placement_key: usize,
+    adopted: bool,
+    target_cutoff: u32,
+    mips: u32,
+    last_activity_ms: u64,
+    residency_gen: u64,
+    mapped_fine_tiles: u64,
+    prev_refused_min_mip: u32,
+}
+
+/// Layer 4B Phase 1: under local VRAM pressure, select cold live tiled textures with
+/// `!untracked_srv` and `mapped_fine_mips > 0` (preserving coarsest resident mip & `min_lod_clamp`
+/// floor), rewrite all tracked SRVs under shared-view quiescence to raise `ResourceMinLODClamp`
+/// past evicted fine mips, signal all active GPU queues, and enqueue Phase 2 unmap behind the
+/// resulting `CoolingFence`. Fails closed on any untracked/unclampable SRV, raw overwrite,
+/// quiescence timeout, or signal failure.
+pub(super) unsafe fn begin_live_fine_mip_eviction(
+    dev: &ID3D12Device,
+    dev_key: usize,
+    queue_wait: std::time::Duration,
+) -> u64 {
+    if !live_mip_evict_enabled()
+        || !refused_mip_clamp_enabled()
+        || !srv_tracking_enabled()
+        || !mip_pressure_active()
+        || LEVEL_STATS[0].load(std::sync::atomic::Ordering::Relaxed) == 0
+        || dev.GetDeviceRemovedReason().is_err()
+    {
+        return 0;
+    }
+    if LIVE_EVICT_IN_FLIGHT
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return 0;
+    }
+    struct InFlightGuard;
+    impl Drop for InFlightGuard {
+        fn drop(&mut self) {
+            LIVE_EVICT_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+    let _in_flight = InFlightGuard;
+
+    let now_ms = live_evict_clock_ms();
+
+    // Step 1: Under `PAGES`, collect cold live candidates with `!untracked_srv` and mapped fine mips.
+    let mut candidates: Vec<LiveEvictCandidate> = {
+        let g = lock_pages();
+        let Some(Some(pages)) = g.get(&dev_key) else { return 0 };
+        let mut out = Vec::new();
+        for (&key, t) in &pages.targets {
+            if !t.mapped || pages.mapped_dirty.contains(&key) {
+                continue;
+            }
+            let Some(lv) = t.levels.as_ref() else { continue };
+            // Textures with `min_srv_mip == None` are already handled by lossless/Pass-2 trim.
+            if lv.min_srv_mip.is_none() {
+                continue;
+            }
+            let meta = pages.target_meta(key, t.va);
+            let untracked = is_untracked_srv_target(key, meta.placement_key, lv);
+            let dim_pclamp = live_pressure_clamp_for_dims(u64::from(lv.width), lv.height);
+            let Some(target_cutoff) = live_evict_target_cutoff(
+                lv,
+                untracked,
+                now_ms,
+                LIVE_MIP_EVICT_MIN_COLD_MS,
+                dim_pclamp,
+            ) else {
+                continue;
+            };
+            let mapped_fine_tiles: u64 = lv
+                .groups
+                .iter()
+                .enumerate()
+                .filter(|&(k, grp)| grp.3 && lv.levels_of(k).end <= target_cutoff)
+                .map(|(_, grp)| grp.2 as u64)
+                .sum();
+            if mapped_fine_tiles == 0 {
+                continue;
+            }
+            out.push(LiveEvictCandidate {
+                key,
+                placement_key: meta.placement_key,
+                adopted: meta.adopted,
+                target_cutoff,
+                mips: lv.mips,
+                last_activity_ms: lv.last_activity_ms,
+                residency_gen: lv.residency_gen,
+                mapped_fine_tiles,
+                prev_refused_min_mip: lv.refused_min_mip,
+            });
+        }
+        out
+    };
+    if candidates.is_empty() {
+        return 0;
+    }
+    candidates.sort_unstable_by_key(|c| (c.last_activity_ms, std::cmp::Reverse(c.mapped_fine_tiles)));
+    candidates.truncate(LIVE_MIP_EVICT_MAX_PER_PASS);
+
+    // Step 2: Strictly outside `PAGES`, verify every candidate has >= 1 tracked SRV in
+    // `TRACKED_SRVS` and every tracked SRV is clampable to `target_cutoff`. Fail closed if a
+    // viewed texture has zero tracked SRVs (e.g. escaped or evicted from `TRACKED_SRVS`).
+    let mut eligible: Vec<LiveEvictCandidate> = Vec::with_capacity(candidates.len());
+    {
+        let tracked_guard = TRACKED_SRVS.lock().unwrap();
+        let Some(tracked) = tracked_guard.as_ref() else { return 0 };
+        for c in candidates {
+            if is_untracked_srv_resource(c.key) || is_untracked_srv_resource(c.placement_key) {
+                LIVE_MIP_EVICT_STATS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                continue;
+            }
+            let entries = tracked.collect_entries_for_resource(c.placement_key);
+            if entries.is_empty() {
+                mark_untracked_srv(c.placement_key);
+                LIVE_MIP_EVICT_STATS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                continue;
+            }
+            if entries
+                .iter()
+                .any(|(_, e)| !srv_can_clamp_to(c.mips, e.desc.as_ref(), c.target_cutoff))
+            {
+                LIVE_MIP_EVICT_STATS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                continue;
+            }
+            eligible.push(c);
+        }
+    }
+    if eligible.is_empty() {
+        return 0;
+    }
+
+    // Step 2.5: Arm `pending_evict_cutoff` and raise `refused_min_mip` BEFORE rewriting existing
+    // SRVs so any concurrent `CreateShaderResourceView` is immediately clamped too (zero race).
+    let mut armed: Vec<LiveEvictCandidate> = Vec::with_capacity(eligible.len());
+    {
+        let mut g = lock_pages();
+        let Some(Some(pages)) = g.get_mut(&dev_key) else { return 0 };
+        for mut c in eligible {
+            let Some(t) = pages.targets.get_mut(&c.key) else { continue };
+            let Some(lv) = t.levels.as_mut() else { continue };
+            if !t.mapped
+                || lv.pending_evict_cutoff != 0
+                || lv.residency_gen != c.residency_gen
+                || lv.gpu_written
+                || lv.owed != 0
+                || is_untracked_srv_target(c.key, c.placement_key, lv)
+            {
+                continue;
+            }
+            c.prev_refused_min_mip = lv.refused_min_mip;
+            lv.pending_evict_cutoff = c.target_cutoff;
+            let _ = lv.set_refused_min_mip(lv.refused_min_mip.max(c.target_cutoff));
+            armed.push(c);
+        }
+    }
+    if armed.is_empty() {
+        return 0;
+    }
+
+    let cutoff_by_pk: HashMap<usize, (u32, u32)> = armed
+        .iter()
+        .map(|c| (c.placement_key, (c.target_cutoff, c.mips)))
+        .collect();
+
+    // Step 3: Under shared-view quiescence, revalidate and rewrite ALL tracked SRVs of each armed
+    // texture to raise `ResourceMinLODClamp >= target_cutoff` while keeping every slot tracked.
+    let limit = queue_wait.min(std::time::Duration::from_millis(25));
+    let quiesce_res = with_quiescent_epochs_wait_with(
+        srv_tracking_enabled(),
+        &SHARED_VIEW_EPOCHS,
+        Some(&SHARED_VIEW_EPOCHS_CV),
+        super::super::alloc_pool::SubmissionReceipt::is_complete,
+        super::super::alloc_pool::wait_all_receipts_until,
+        true,
+        || super::super::deferred_queue::has_held_queues() || super::super::list_x::has_armed_gpu_waits(),
+        limit,
+        || {
+            let mut slot_candidates: Vec<(SrvSlot, u64)> = Vec::new();
+            let mut expected_counts: HashMap<usize, usize> = HashMap::new();
+            {
+                let tracked_guard = TRACKED_SRVS.lock().unwrap();
+                let Some(tracked) = tracked_guard.as_ref() else {
+                    return HashSet::new();
+                };
+                for (&pk, &(cutoff, mips)) in &cutoff_by_pk {
+                    if is_untracked_srv_resource(pk) {
+                        continue;
+                    }
+                    let entries = tracked.collect_entries_for_resource(pk);
+                    if entries.is_empty()
+                        || entries
+                            .iter()
+                            .any(|(_, e)| !srv_can_clamp_to(mips, e.desc.as_ref(), cutoff))
+                    {
+                        continue;
+                    }
+                    expected_counts.insert(pk, entries.len());
+                    for (slot, e) in entries {
+                        slot_candidates.push((slot, e.generation));
+                    }
+                }
+            }
+            if slot_candidates.is_empty() {
+                return HashSet::new();
+            }
+            run_exact_tracked_srv_mutations_locked_keeping(
+                slot_candidates,
+                lease_tracked_srv_resource,
+                |slots| super::super::console_heap::view_slot_words(slots),
+                false,
+                |mutations, _keep_slots| {
+                    let mut by_pk: HashMap<usize, Vec<usize>> = HashMap::new();
+                    for (idx, m) in mutations.iter().enumerate() {
+                        by_pk.entry(m.entry.resource).or_default().push(idx);
+                    }
+                    // Under `TRACKED_SRV_WRITES` (held by caller), verify zero new slots were
+                    // inserted for `pk` between snapshot and write lock.
+                    let live_counts: HashMap<usize, usize> = {
+                        let tracked_guard = TRACKED_SRVS.lock().unwrap();
+                        by_pk
+                            .keys()
+                            .map(|&pk| {
+                                let cnt = tracked_guard
+                                    .as_ref()
+                                    .map_or(0, |tr| tr.slot_count_for_resource(pk));
+                                (pk, cnt)
+                            })
+                            .collect()
+                    };
+                    let mut clamped_pks: HashSet<usize> = HashSet::new();
+                    let mut real_cache: HashMap<usize, Option<ID3D12Resource>> = HashMap::new();
+                    for (pk, idxs) in by_pk {
+                        let Some(&(cutoff, mips)) = cutoff_by_pk.get(&pk) else { continue };
+                        if is_untracked_srv_resource(pk)
+                            || expected_counts.get(&pk).copied() != Some(idxs.len())
+                            || live_counts.get(&pk).copied() != Some(idxs.len())
+                        {
+                            LIVE_MIP_EVICT_STATS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            continue;
+                        }
+                        let mut prepared: Vec<(usize, D3D12_SHADER_RESOURCE_VIEW_DESC)> =
+                            Vec::with_capacity(idxs.len());
+                        let mut all_ok = true;
+                        for &idx in &idxs {
+                            let m = &mutations[idx];
+                            let cached = real_cache
+                                .entry(m.entry.resource)
+                                .or_insert_with(|| materialized_resource(m.entry.resource));
+                            let real_res: &ID3D12Resource = match cached.as_ref() {
+                                Some(r) => r,
+                                None if !is_deferred(m.entry.resource) => m.resource,
+                                None => {
+                                    all_ok = false;
+                                    break;
+                                }
+                            };
+                            let Some(mut desc) = (match m.entry.desc {
+                                Some(v) => Some(v),
+                                None => default_tex2d_srv_desc(&real_res.GetDesc()),
+                            }) else {
+                                all_ok = false;
+                                break;
+                            };
+                            if !srv_can_clamp_to(mips, Some(&desc), cutoff) {
+                                all_ok = false;
+                                break;
+                            }
+                            let _ = clamp_srv_desc_min_lod(&mut desc, mips, cutoff);
+                            if srv_mip_range(mips, Some(&desc)).start < cutoff {
+                                all_ok = false;
+                                break;
+                            }
+                            prepared.push((idx, desc));
+                        }
+                        if !all_ok || prepared.is_empty() {
+                            LIVE_MIP_EVICT_STATS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            continue;
+                        }
+                        for (idx, desc) in prepared {
+                            let m = &mutations[idx];
+                            let real_res: &ID3D12Resource = match real_cache.get(&m.entry.resource).and_then(Option::as_ref) {
+                                Some(r) => r,
+                                None => m.resource,
+                            };
+                            super::super::real::native_create_srv(
+                                m.heap.device(),
+                                real_res.as_raw(),
+                                Some(&desc),
+                                m.heap.pc_srv,
+                            );
+                            super::super::console_heap::republish_leased_srv(m.heap, m.entry.resource);
+                        }
+                        clamped_pks.insert(pk);
+                    }
+                    clamped_pks
+                },
+            )
+            .unwrap_or_default()
+        },
+    );
+
+    let clamped_pks: HashSet<usize> = match quiesce_res {
+        Ok(set) => set,
+        Err(_) => {
+            LIVE_MIP_EVICT_STATS[3].fetch_add(armed.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            HashSet::new()
+        }
+    };
+
+    // Step 4: Signal every active/retiring GPU queue strictly outside `PAGES` so Phase 2 cannot
+    // unmap any fine tile until all GPU work submitted before the SRV clamp rewrite finishes.
+    let queue_marks = if !clamped_pks.is_empty() && dev.GetDeviceRemovedReason().is_ok() {
+        signal_device_queues_cooling_fences(dev, dev_key)
+    } else {
+        None
+    };
+
+    // Step 5: Re-lock `PAGES` to enqueue verified Phase-2 unmaps and cleanly roll back any
+    // candidate whose SRV rewrite, queue signal, or concurrent residency check did not pass.
+    let mut to_enqueue: Vec<PendingLiveMipUnmap> = Vec::new();
+    let mut rewrites_to_restore: Vec<usize> = Vec::new();
+    {
+        let mut g = lock_pages();
+        if let Some(Some(pages)) = g.get_mut(&dev_key) {
+            for c in armed {
+                let was_clamped = clamped_pks.contains(&c.placement_key);
+                let Some(t) = pages.targets.get_mut(&c.key) else { continue };
+                let Some(lv) = t.levels.as_mut() else { continue };
+                let still_armed = t.mapped
+                    && lv.pending_evict_cutoff == c.target_cutoff
+                    && lv.residency_gen == c.residency_gen
+                    && !lv.gpu_written
+                    && lv.owed == 0
+                    && !is_untracked_srv_target(c.key, c.placement_key, lv);
+                if was_clamped && still_armed {
+                    if let Some(ref marks) = queue_marks {
+                        let cooling_fence = if !marks.is_empty() {
+                            CoolingFence::from_fences(marks.clone())
+                        } else {
+                            CoolingFence::from_pages_fence(&pages.fence, pages.value)
+                        };
+                        to_enqueue.push(PendingLiveMipUnmap {
+                            dev_key,
+                            key: c.key,
+                            placement_key: c.placement_key,
+                            adopted: c.adopted,
+                            target_cutoff: c.target_cutoff,
+                            residency_gen: c.residency_gen,
+                            cooling_fence,
+                        });
+                        continue;
+                    }
+                }
+                // Roll back armed state when quiescence, SRV clamp, or queue signal failed.
+                if lv.pending_evict_cutoff == c.target_cutoff {
+                    lv.pending_evict_cutoff = 0;
+                    let restore = lv.finest_mapped_mip().map_or(c.prev_refused_min_mip, |fm| {
+                        c.prev_refused_min_mip.max(fm)
+                    });
+                    let _ = lv.set_refused_min_mip(restore);
+                }
+                if was_clamped {
+                    rewrites_to_restore.push(c.placement_key);
+                }
+            }
+        }
+    }
+    let queued = to_enqueue.len() as u64;
+    if !to_enqueue.is_empty() {
+        let mut q = PENDING_LIVE_MIP_UNMAPS.lock().unwrap_or_else(|e| e.into_inner());
+        q.extend(to_enqueue);
+        PENDING_LIVE_MIP_UNMAPS_COUNT.store(q.len(), std::sync::atomic::Ordering::Release);
+        LIVE_MIP_EVICT_STATS[0].fetch_add(queued, std::sync::atomic::Ordering::Relaxed);
+    }
+    for pk in rewrites_to_restore {
+        enqueue_pending_deferred_rewrite(pk);
+    }
+    queued
+}
+
 /// Reclaim mapped top mip groups from lazy-level sampled textures on `dev_key`:
+/// - Phase 2 poll (Layer 4B): finishes any pending live fine-mip unmaps whose GPU `CoolingFence`
+///   has completed, returning fine tiles to the pool while keeping coarsest mips 100% resident.
 /// - Pass 1 (lossless): unmaps mapped groups strictly below `min_srv_mip`.
-/// - Pass 2 (hard pressure): when `hard_reclaim_active()`, unmaps mapped groups strictly below
+/// - Pass 2 (hard pressure): when `mip_pressure_active()`, unmaps mapped groups strictly below
 ///   `effective_pressure_clamp` ONLY for textures without any live unclamped SRV.
+/// - Phase 1 trigger (Layer 4B): under local pressure, clamps tracked SRVs on cold live textures
+///   and queues their fine mips for Phase 2 unmap behind a GPU `CoolingFence`.
+/// - Draining-pool compaction (`UCL_VRAM_COMPACT=1`): evacuates remaining live tiles out of
+///   `>= 75%` free pools into denser pools so emptied heaps seal back to the OS.
 ///
-/// Whenever candidates exist, drains all active and retiring GPU queues on `dev_key` BEFORE
-/// submitting `UpdateTileMappings` on `pages.queue` (failing closed if queues cannot be drained)
-/// so no in-flight GPU work can still read the mips being unmapped. Leases adopted COM resources
-/// strictly outside `PAGES` via `lease_adopted_page_targets` and drops all leased COM references
-/// after releasing `PAGES`. Returns `(trimmed_textures, trimmed_tiles)`.
+/// Returns `(trimmed_plus_evicted_textures, trimmed_plus_evicted_tiles)`.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(super) unsafe fn trim_levels_under_pressure(dev: &ID3D12Device, dev_key: usize) -> (u64, u64) {
     trim_levels_under_pressure_with_wait(dev, dev_key, std::time::Duration::from_millis(100))
 }
 
 pub(super) unsafe fn trim_levels_under_pressure_with_wait(
+    dev: &ID3D12Device,
+    dev_key: usize,
+    queue_wait: std::time::Duration,
+) -> (u64, u64) {
+    let (evicted_textures, evicted_tiles) = poll_live_fine_mip_eviction(dev_key);
+    let (trimmed_textures, trimmed_tiles) = run_pass1_pass2_mip_trim(dev, dev_key, queue_wait);
+    if mip_pressure_active() {
+        let _ = begin_live_fine_mip_eviction(dev, dev_key, queue_wait);
+        if super::compact_enabled() {
+            let _ = compact_draining_pools(dev, dev_key);
+        }
+    }
+    (
+        trimmed_textures.saturating_add(evicted_textures),
+        trimmed_tiles.saturating_add(evicted_tiles),
+    )
+}
+
+unsafe fn run_pass1_pass2_mip_trim(
     dev: &ID3D12Device,
     dev_key: usize,
     queue_wait: std::time::Duration,
@@ -1943,6 +2990,7 @@ pub(super) unsafe fn trim_levels_under_pressure_with_wait(
                         }
                         lv.trimmed_min_mip = trimmed_end;
                     }
+                    lv.residency_gen = lv.residency_gen.wrapping_add(1);
                     let mut freed_texels = 0u64;
                     if let Some(tm) = t.texels.as_mut() {
                         for r in removed_ranges {
@@ -2059,6 +3107,7 @@ pub(in crate::hle::d3d12x) unsafe fn map_levels(res: &ID3D12Resource, levels: Op
 /// by `UCL_LOCAL_BUDGET` / total residency ceilings so callers can retry on the next reclaim-open
 /// edge instead of leaving those levels permanently unmapped.
 pub(in crate::hle::d3d12x) unsafe fn map_levels_checked(res: &ID3D12Resource, levels: Option<&[u32]>) -> MapLevelsOutcome {
+    let _ = poll_live_fine_mip_eviction_filtered(None);
     let _levels = part(Part::Levels);
     let gpu_write = levels.is_none();
     let orig_key = res.as_raw() as usize;
@@ -2073,36 +3122,59 @@ pub(in crate::hle::d3d12x) unsafe fn map_levels_checked(res: &ID3D12Resource, le
     };
     let res = deferred_real.as_ref().unwrap_or(res);
     let key = res.as_raw() as usize;
-    let (fresh, refused_budget, unmapped_coarse, coarsest_tiles, pending_prio, refused_rewrite_key) = {
+    let (fresh, refused_budget, unmapped_coarse, coarsest_tiles, pending_prio, refused_rewrite_key, refused_decreased) = {
         let mut g = lock_pages();
-        let mut result: Option<(Vec<u32>, bool, bool, usize, Option<(ID3D12Device, Vec<(ID3D12Heap, super::super::residency_priority::ResidencyTier)>)>, Option<usize>)> = None;
+        let mut result: Option<(Vec<u32>, bool, bool, usize, Option<(ID3D12Device, Vec<(ID3D12Heap, super::super::residency_priority::ResidencyTier)>)>, Option<usize>, bool)> = None;
         for (&dev_key, pages) in g.iter_mut() {
             let Some(pages) = pages.as_mut() else { continue };
+            let (va, console_bytes, total) = match pages.targets.get(&key) {
+                Some(t) => (t.va, t.console_bytes, t.total),
+                None => continue,
+            };
+            let meta = pages.target_meta(key, va);
+            let raw_va = meta.raw_va;
+            let placement_key = meta.placement_key;
+            let aliases_gpu = aliases_gpu_pages_for(raw_va, va, console_bytes, &pages.pages, &pages.gpu_pages);
             let Some(t) = pages.targets.get_mut(&key) else { continue };
-            let placement_key = pages.alias_meta.get(&key).map_or(key, |m| m.placement_key);
             let mut refused_changed = false;
+            let mut refused_decreased = false;
             if levels.is_none() {
                 // (all of it before a GPU write: what the GPU writes is not in the title's memory)
                 if let Some(lv) = t.levels.as_mut() {
                     lv.gpu_written = true;
+                    lv.pending_evict_cutoff = 0;
+                    lv.evicted_min_mip = 0;
+                    lv.last_activity_ms = live_evict_clock_ms();
+                    lv.residency_gen = lv.residency_gen.wrapping_add(1);
                     if lv.trimmed_min_mip > 0 {
                         lv.trimmed_min_mip = 0;
                         TRIMMED_TEXTURE_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                     }
+                    let prev_refused = lv.refused_min_mip;
                     if lv.set_refused_min_mip(0) {
                         refused_changed = true;
+                        refused_decreased |= prev_refused > 0;
                     }
                 }
             }
             if !t.mapped {
-                result = Some((Vec::new(), false, false, 0, None, refused_changed.then_some(placement_key)));
+                result = Some((Vec::new(), false, false, 0, None, refused_changed.then_some(placement_key), refused_decreased));
                 break;
             }
-            let (lv_gpu_written, todo) = {
+            let (lv_gpu_written, use_private_keys, todo) = {
                 let Some(lv) = t.levels.as_mut() else {
-                    result = Some((Vec::new(), false, false, 0, None, refused_changed.then_some(placement_key)));
+                    result = Some((Vec::new(), false, false, 0, None, refused_changed.then_some(placement_key), refused_decreased));
                     break;
                 };
+                // Isolate CPU-owned (`!aliases_gpu`) lazy-level sampled textures in private
+                // `extra_pages` tile keys so PC mip-0-first tiles never alias foreign resources or
+                // get swapped by `rebind_target_phys`. If the texture now aliases GPU-owned pages
+                // (e.g. reverse-order RT/DS/UAV alias), promote it onto shared `self.pages`.
+                let promote_from_private = aliases_gpu && lv.private_cpu_levels;
+                if promote_from_private {
+                    lv.private_cpu_levels = false;
+                }
+                let use_private_keys = lv.private_cpu_levels && !aliases_gpu;
                 let mut wanted: Vec<usize> = match levels {
                     Some(l) => l.iter().map(|&x| lv.group_of(x)).collect(),
                     None => (0..lv.groups.len()).collect(),
@@ -2130,6 +3202,12 @@ pub(in crate::hle::d3d12x) unsafe fn map_levels_checked(res: &ID3D12Resource, le
                 let mut todo = Vec::with_capacity(wanted.len());
                 for k in wanted {
                     if lv.groups[k].3 {
+                        if promote_from_private
+                            && lv.group_tiles[k].0.is_empty()
+                            && !lv.group_tiles[k].1.is_empty()
+                        {
+                            todo.push((k, lv.groups[k].0, lv.groups[k].1, lv.groups[k].2, lv.levels_of(k), true));
+                        }
                         continue;
                     }
                     let range = lv.levels_of(k);
@@ -2138,7 +3216,7 @@ pub(in crate::hle::d3d12x) unsafe fn map_levels_checked(res: &ID3D12Resource, le
                         skipped_groups += 1;
                         continue;
                     }
-                    todo.push((k, lv.groups[k].0, lv.groups[k].1, lv.groups[k].2, range));
+                    todo.push((k, lv.groups[k].0, lv.groups[k].1, lv.groups[k].2, range, false));
                 }
                 if skipped_end > lv.trimmed_min_mip {
                     if lv.trimmed_min_mip == 0 {
@@ -2154,14 +3232,16 @@ pub(in crate::hle::d3d12x) unsafe fn map_levels_checked(res: &ID3D12Resource, le
                     && lv.refused_min_mip > 0
                     && lv.finest_mapped_mip().is_some_and(|fm| fm == 0 || fm <= lv.trimmed_min_mip)
                 {
+                    let prev_refused = lv.refused_min_mip;
                     if lv.set_refused_min_mip(0) {
                         refused_changed = true;
+                        refused_decreased |= prev_refused > 0;
                     }
                 }
-                (lv.gpu_written, todo)
+                (lv.gpu_written, use_private_keys, todo)
             };
             if todo.is_empty() {
-                result = Some((Vec::new(), false, false, 0, None, refused_changed.then_some(placement_key)));
+                result = Some((Vec::new(), false, false, 0, None, refused_changed.then_some(placement_key), refused_decreased));
                 break;
             }
             // Map coarsest mip groups first (packed mip tail -> coarse -> mip 0) so under tight
@@ -2169,11 +3249,9 @@ pub(in crate::hle::d3d12x) unsafe fn map_levels_checked(res: &ID3D12Resource, le
             // large mip 0 and sampling all-zero NULL tiles.
             let mut todo = todo;
             todo.reverse();
-            let (va, console_bytes, total) = (t.va, t.console_bytes, t.total);
-            let raw_va = pages.alias_meta.get(&key).map_or(va, |m| m.raw_va);
             let d = dev_key as *mut c_void;
             let Some(dev) = ID3D12Device::from_raw_borrowed(&d) else {
-                result = Some((Vec::new(), false, false, 0, None, refused_changed.then_some(placement_key)));
+                result = Some((Vec::new(), false, false, 0, None, refused_changed.then_some(placement_key), refused_decreased));
                 break;
             };
             let evictable = !gpu_write && !lv_gpu_written && super::super::residency_priority::enabled();
@@ -2182,13 +3260,36 @@ pub(in crate::hle::d3d12x) unsafe fn map_levels_checked(res: &ID3D12Resource, le
             let mut refused_budget = false;
             let mut refused_group_tiles = 0usize;
             let mut target_gone = false;
-            for (k, sub, first, n, levels) in todo {
-                let policy = if !has_any_mapped_mip && n == 1 {
-                    PoolBudgetPolicy::CoarseTailEmergency
+            for (k, sub, first, n, levels, was_mapped) in todo {
+                let policy = pool_budget_policy_for_level_group(has_any_mapped_mip, n);
+                let bind_outcome = if use_private_keys {
+                    pages.bind_range_private_with_policy(
+                        dev,
+                        res,
+                        raw_va,
+                        va,
+                        console_bytes,
+                        total,
+                        sub,
+                        first as usize..(first + n) as usize,
+                        evictable,
+                        policy,
+                    )
                 } else {
-                    PoolBudgetPolicy::Normal
+                    pages.bind_range_with_raw_policy(
+                        dev,
+                        res,
+                        raw_va,
+                        va,
+                        console_bytes,
+                        total,
+                        sub,
+                        first as usize..(first + n) as usize,
+                        evictable,
+                        policy,
+                    )
                 };
-                let (used, used_extra) = match pages.bind_range_with_raw_policy(dev, res, raw_va, va, console_bytes, total, sub, first as usize..(first + n) as usize, evictable, policy) {
+                let (used, used_extra) = match bind_outcome {
                     BindOutcome::Bound(used, used_extra) => (used, used_extra),
                     BindOutcome::RefusedBudget => {
                         refused_budget = true;
@@ -2201,33 +3302,71 @@ pub(in crate::hle::d3d12x) unsafe fn map_levels_checked(res: &ID3D12Resource, le
                     BindOutcome::Failed => continue,
                 };
                 has_any_mapped_mip = true;
-                let Some(t) = pages.targets.get_mut(&key) else {
-                    pages.release_tiles(used, used_extra, std::time::Instant::now(), false);
-                    target_gone = true;
-                    break;
-                };
-                if let Some(l) = t.levels.as_mut() {
-                    l.groups[k].3 = true;
-                    if gpu_write && k < 64 {
-                        l.owed |= 1 << k;
+                let mut replaced_tiles: Option<(Vec<usize>, Vec<(usize, usize)>)> = None;
+                {
+                    let Some(t) = pages.targets.get_mut(&key) else {
+                        pages.release_tiles(used, used_extra, std::time::Instant::now(), false);
+                        target_gone = true;
+                        break;
+                    };
+                    if was_mapped {
+                        if let Some(l) = t.levels.as_mut() {
+                            replaced_tiles = Some(std::mem::replace(&mut l.group_tiles[k], (used, used_extra)));
+                            if gpu_write && k < 64 {
+                                l.owed |= 1 << k;
+                            }
+                            l.last_activity_ms = live_evict_clock_ms();
+                            l.residency_gen = l.residency_gen.wrapping_add(1);
+                            if levels.start < l.pending_evict_cutoff {
+                                l.pending_evict_cutoff = 0;
+                            }
+                            if levels.start < l.evicted_min_mip {
+                                l.evicted_min_mip = levels.start;
+                            }
+                        } else {
+                            replaced_tiles = Some((used, used_extra));
+                        }
+                    } else {
+                        if let Some(l) = t.levels.as_mut() {
+                            l.groups[k].3 = true;
+                            if gpu_write && k < 64 {
+                                l.owed |= 1 << k;
+                            }
+                            l.group_tiles[k].0.extend(used);
+                            l.group_tiles[k].1.extend(used_extra);
+                            l.last_activity_ms = live_evict_clock_ms();
+                            l.residency_gen = l.residency_gen.wrapping_add(1);
+                            if levels.start < l.pending_evict_cutoff {
+                                l.pending_evict_cutoff = 0;
+                            }
+                            if levels.start < l.evicted_min_mip {
+                                l.evicted_min_mip = levels.start;
+                            }
+                        }
+                        if let Some(tm) = t.texels.as_mut() {
+                            let added = range_texels(tm.width, tm.height, tm.depth, tm.dim, levels.clone());
+                            let delta = tm.total_texels.saturating_sub(tm.resident_texels).min(added);
+                            if delta > 0 {
+                                tm.resident_texels += delta;
+                                TEXEL_STATS[3].fetch_add(delta, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        }
+                        LEVEL_STATS[2].fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+                        let groups = LEVEL_STATS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                        if groups >= 64 && groups.is_power_of_two() {
+                            let (textures, stand, mapped, _) = level_stats();
+                            let (zero_ref, zero_delta) = LEVEL_LOG_ZERO_REFUSALS_TRACKER
+                                .snapshot_for(ZERO_MAPPED_REFUSALS.load(std::sync::atomic::Ordering::Relaxed));
+                            crate::xlog_info!(
+                                "D3D12.X: level pages: {textures} textures standing for {} MB have pages for {} MB ({groups} levels given pages so far, zero_mapped_refusals={zero_ref} (+{zero_delta}))",
+                                stand >> 4,
+                                mapped >> 4,
+                            );
+                        }
                     }
-                    l.group_tiles[k].0.extend(used);
-                    l.group_tiles[k].1.extend(used_extra);
                 }
-                if let Some(tm) = t.texels.as_mut() {
-                    let added = range_texels(tm.width, tm.height, tm.depth, tm.dim, levels.clone());
-                    let delta = tm.total_texels.saturating_sub(tm.resident_texels).min(added);
-                    if delta > 0 {
-                        tm.resident_texels += delta;
-                        TEXEL_STATS[3].fetch_add(delta, std::sync::atomic::Ordering::Relaxed);
-                    }
-                }
-                LEVEL_STATS[2].fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
-                let groups = LEVEL_STATS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                if groups >= 64 && groups.is_power_of_two() {
-                    let (textures, stand, mapped, _) = level_stats();
-                    let zero_ref = ZERO_MAPPED_REFUSALS.load(std::sync::atomic::Ordering::Relaxed);
-                    crate::xlog_info!("D3D12.X: level pages: {textures} textures standing for {} MB have pages for {} MB ({groups} levels given pages so far, zero_mapped_refusals={zero_ref})", stand >> 4, mapped >> 4);
+                if let Some((old_used, old_extra)) = replaced_tiles {
+                    pages.release_tiles(old_used, old_extra, std::time::Instant::now(), false);
                 }
                 fresh.extend(levels);
             }
@@ -2235,6 +3374,7 @@ pub(in crate::hle::d3d12x) unsafe fn map_levels_checked(res: &ID3D12Resource, le
             let mut unmapped_coarse = false;
             let mut coarsest_tiles = 0usize;
             if !target_gone {
+                let coarse_reserve_free = pages.pool.coarse_reserve_free_for_class(evictable);
                 if let Some(t) = pages.targets.get_mut(&key) {
                     if let Some(l) = t.levels.as_mut() {
                         if !l.gpu_written {
@@ -2248,24 +3388,36 @@ pub(in crate::hle::d3d12x) unsafe fn map_levels_checked(res: &ID3D12Resource, le
                                         l.groups.last().map_or(1, |g| g.2 as usize).max(1)
                                     };
                                     let zero_ref = ZERO_MAPPED_REFUSALS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                                    if zero_ref == 1 || zero_ref.is_power_of_two() {
+                                    if zero_ref <= 8 || zero_ref.is_power_of_two() {
+                                        let mapped_mip_range = format_mapped_mip_range(l);
+                                        let srv_min_lod_clamp = l.trimmed_min_mip.max(l.refused_min_mip);
+                                        let untracked_srv = is_untracked_srv_target(key, placement_key, l);
                                         crate::xlog_info!(
-                                            "D3D12.X: level pages budget refusal with 0 mapped mips: zero_mapped_refusals={zero_ref} (coarsest_tiles={coarsest_tiles})"
+                                            "D3D12.X: zero_mapped_refusal #{zero_ref}: resource_id={placement_key:#x} generation={} mapped_mip_range={mapped_mip_range} srv_min_lod_clamp={srv_min_lod_clamp} requested_tiles={coarsest_tiles} coarse_reserve_free={coarse_reserve_free} untracked_srv={untracked_srv}",
+                                            l.residency_gen,
                                         );
                                     }
                                 }
                                 if let Some(fm) = finest {
+                                    let prev_refused = l.refused_min_mip;
                                     if l.set_refused_min_mip(fm) {
                                         refused_changed = true;
+                                        if fm < prev_refused {
+                                            refused_decreased = true;
+                                        }
                                     }
                                 }
                             } else if l.refused_min_mip > 0 {
+                                let prev_refused = l.refused_min_mip;
                                 let next = match finest {
                                     Some(0) | None => 0,
                                     Some(fm) => fm.min(l.refused_min_mip),
                                 };
                                 if l.set_refused_min_mip(next) {
                                     refused_changed = true;
+                                    if next < prev_refused {
+                                        refused_decreased = true;
+                                    }
                                 }
                             }
                         }
@@ -2277,17 +3429,17 @@ pub(in crate::hle::d3d12x) unsafe fn map_levels_checked(res: &ID3D12Resource, le
             }
             let pending = pages.take_pending_priorities();
             let prio = (!pending.is_empty()).then(|| (dev.clone(), pending));
-            result = Some((fresh, refused_budget, unmapped_coarse, coarsest_tiles, prio, refused_changed.then_some(placement_key)));
+            result = Some((fresh, refused_budget, unmapped_coarse, coarsest_tiles, prio, refused_changed.then_some(placement_key), refused_decreased));
             break;
         }
-        result.unwrap_or_else(|| (Vec::new(), false, false, 0, None, None))
+        result.unwrap_or_else(|| (Vec::new(), false, false, 0, None, None, false))
     };
     if let Some((dev, pending)) = pending_prio {
         super::super::residency_priority::apply_heaps(&dev, &pending);
     }
     let mut refused_unclamp_key = None;
     if let Some(rewrite_key) = refused_rewrite_key {
-        if !refused_budget && !fresh.is_empty() {
+        if refused_decreased && !fresh.is_empty() {
             refused_unclamp_key = Some(rewrite_key);
         } else {
             enqueue_pending_deferred_rewrite(rewrite_key);
@@ -2336,6 +3488,11 @@ pub(in crate::hle::d3d12x) unsafe fn unmap_levels(res: &ID3D12Resource, zero: &[
             return 0;
         }
         let placement_key = pages.alias_meta.get(&key).map_or(key, |m| m.placement_key);
+        lv.residency_gen = lv.residency_gen.wrapping_add(1);
+        if lv.finest_mapped_mip().is_none() {
+            lv.evicted_min_mip = 0;
+            lv.pending_evict_cutoff = 0;
+        }
         let refused_changed = lv.refused_min_mip > 0
             && lv.finest_mapped_mip().is_none()
             && lv.set_refused_min_mip(0);
@@ -2378,8 +3535,13 @@ pub(in crate::hle::d3d12x) unsafe fn unmap_levels(res: &ID3D12Resource, zero: &[
         }
         if n.is_power_of_two() && n >= 64 {
             let (textures, stand, mapped, _) = level_stats();
-            let zero_ref = ZERO_MAPPED_REFUSALS.load(std::sync::atomic::Ordering::Relaxed);
-            crate::xlog_info!("D3D12.X: level pages: {n} times a texture's levels lost their texels and gave their pages back; {textures} textures standing for {} MB have pages for {} MB (zero_mapped_refusals={zero_ref})", stand >> 4, mapped >> 4);
+            let (zero_ref, zero_delta) = LEVEL_LOG_ZERO_REFUSALS_TRACKER
+                .snapshot_for(ZERO_MAPPED_REFUSALS.load(std::sync::atomic::Ordering::Relaxed));
+            crate::xlog_info!(
+                "D3D12.X: level pages: {n} times a texture's levels lost their texels and gave their pages back; {textures} textures standing for {} MB have pages for {} MB (zero_mapped_refusals={zero_ref} (+{zero_delta}))",
+                stand >> 4,
+                mapped >> 4,
+            );
         }
         return freed;
     }
@@ -2463,16 +3625,25 @@ pub(in crate::hle::d3d12x) fn note_srv(resource: usize, desc: Option<&D3D12_SHAD
     }
 }
 
-/// Record a `TOUCH_*` interaction on placed texture `resource` (`UCL_TILE_TELEMETRY=1` only).
+/// Record a `TOUCH_*` interaction on placed texture `resource` (`UCL_TILE_TELEMETRY=1` only),
+/// and unconditionally handle [`TOUCH_UNTRACKED_SRV`] escape-hatch pinning even before placement
+/// registration or when tile telemetry is off.
 pub(in crate::hle::d3d12x) fn note_touch(resource: usize, bits: u8) {
-    if !super::super::memory_report::tile_telemetry_enabled() || resource == 0 || bits == 0 || !is_placed_texture(resource) {
+    if resource == 0 || bits == 0 {
+        return;
+    }
+    if (bits & TOUCH_UNTRACKED_SRV) != 0 {
+        mark_untracked_srv(resource);
+    }
+    let telemetry_bits = bits & !TOUCH_UNTRACKED_SRV;
+    if telemetry_bits == 0 || !super::super::memory_report::tile_telemetry_enabled() || !is_placed_texture(resource) {
         return;
     }
     let mut target_key = resource;
     if any_deferred() {
         let mut d = DEFERRED.lock().unwrap();
         if let Some(entry) = d.as_mut().and_then(|m| m.get_mut(&resource)) {
-            entry.touch_mask |= bits;
+            entry.touch_mask |= telemetry_bits;
             match &entry.materialized {
                 Some(real_res) if entry.materialized_reserved => target_key = real_res.as_raw() as usize,
                 _ => return,
@@ -2482,7 +3653,7 @@ pub(in crate::hle::d3d12x) fn note_touch(resource: usize, bits: u8) {
     let mut g = PAGES.lock().unwrap();
     for pages in g.values_mut().flatten() {
         if let Some(t) = pages.targets.get_mut(&target_key) {
-            t.touch_mask |= bits;
+            t.touch_mask |= telemetry_bits;
             return;
         }
     }
@@ -2530,11 +3701,14 @@ pub(in crate::hle::d3d12x) fn has_lazy_levels(resource: usize) -> bool {
 }
 
 /// Whether SRVs of `resource` should remain registered in `TRACKED_SRVS` while
-/// `UCL_REFUSED_MIP_CLAMP` and a residency budget (or active refused clamp) are enabled, so later
-/// `refused_min_mip` clamp/unclamp rewrites can always find and update them.
+/// `UCL_REFUSED_MIP_CLAMP` and either a residency budget, an active refused clamp, or Layer 4B
+/// live fine-mip eviction (`UCL_LIVE_MIP_EVICT=1`) are enabled, so later clamp/unclamp rewrites
+/// can always find and update every tracked SRV.
 pub(in crate::hle::d3d12x) fn should_track_lazy_srv_for_refused_clamp(resource: usize) -> bool {
     refused_mip_clamp_enabled()
-        && (local_budget::any_active() || has_any_refused_mip_clamp())
+        && (local_budget::any_active()
+            || has_any_refused_mip_clamp()
+            || (live_mip_evict_enabled() && srv_tracking_enabled()))
         && has_lazy_levels(resource)
 }
 
@@ -2557,8 +3731,120 @@ pub(in crate::hle::d3d12x) fn mapped_level_mask(resource: usize) -> Option<u64> 
 /// For an upload of `resource` (lazy levels; else None): a bit for each level with pages, the
 /// others are left out of it, and the levels whose pages it has to fill whatever changed of them.
 /// They were given to a GPU write (`Levels::owed`) and count as filled from here on.
+#[cfg(test)]
 pub(in crate::hle::d3d12x) fn levels_for_upload(resource: usize) -> Option<(u64, Vec<u32>)> {
+    level_mask(resource, true).map(|(mask, fill, _)| (mask, fill))
+}
+
+/// Like `levels_for_upload`, also returning the target's `Levels::rebind_gen` snapshot so
+/// `title_textures::queue_uploads::submit_on_planned` can detect any `rebind_target_phys` that
+/// runs inside `before_execute_for_upload` between upload planning and `submit_prepared`.
+pub(in crate::hle::d3d12x) fn levels_for_upload_with_gen(resource: usize) -> Option<(u64, Vec<u32>, u64)> {
     level_mask(resource, true)
+}
+
+/// Outcome of checking whether `resource` had tiles rebound by `rebind_target_phys` after upload
+/// planning observed `planned_rebind_gen` (Codex #2304).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::hle::d3d12x) enum ReboundUploadDelta {
+    /// Target was not rebound since `planned_rebind_gen`, or has a newer GPU write that must not
+    /// be overwritten by stale CPU bytes.
+    Unchanged,
+    /// Lazy-level target was rebound and is NOT GPU-written: contains `(mapped_mask,
+    /// newly_owed_levels, new_rebind_gen)` with `Levels::owed` consumed for replanning.
+    Levels {
+        mapped_mask: u64,
+        owed_levels: Vec<u32>,
+        rebind_gen: u64,
+    },
+    /// Non-levels target was rebound: re-upload whole texture if CPU-backed and `!gpu_written`.
+    Whole {
+        rebind_gen: u64,
+    },
+}
+
+/// Pure core for [`take_rebound_upload_since`] on a `Levels` target.
+pub(super) fn take_rebound_levels_in(lv: &mut Levels, planned_rebind_gen: u64) -> ReboundUploadDelta {
+    if lv.rebind_gen <= planned_rebind_gen || lv.gpu_written {
+        return ReboundUploadDelta::Unchanged;
+    }
+    let owed = std::mem::take(&mut lv.owed);
+    let mut mapped_mask = 0u64;
+    for (k, group) in lv.groups.iter().enumerate() {
+        if group.3 {
+            for l in lv.levels_of(k) {
+                if l < 64 {
+                    mapped_mask |= 1u64 << l;
+                }
+            }
+        }
+    }
+    let owed_levels: Vec<u32> = (0..lv.groups.len().min(64))
+        .filter(|k| owed & (1u64 << k) != 0)
+        .flat_map(|k| lv.levels_of(k))
+        .collect();
+    ReboundUploadDelta::Levels {
+        mapped_mask,
+        owed_levels,
+        rebind_gen: lv.rebind_gen,
+    }
+}
+
+/// Pure core for [`restore_owed_levels`]: restores `Levels::owed` bits for mapped groups covering
+/// `levels` after an upload batch or item fails, strictly skipping if `lv.gpu_written` became true.
+pub(super) fn restore_owed_levels_in(lv: &mut Levels, levels: &[u32]) {
+    if lv.gpu_written || levels.is_empty() {
+        return;
+    }
+    for &level in levels {
+        let k = lv.group_of(level);
+        if k < 64 && lv.groups.get(k).is_some_and(|g| g.3) {
+            lv.owed |= 1u64 << k;
+        }
+    }
+}
+
+/// Check whether `resource` had tiles rebound by `rebind_target_phys` after upload planning
+/// observed `planned_rebind_gen`, consuming any newly owed level groups on `!gpu_written`
+/// lazy-level targets so `title_textures::submit_on_planned` can replan before `submit_prepared`.
+pub(in crate::hle::d3d12x) fn take_rebound_upload_since(
+    resource: usize,
+    planned_rebind_gen: u64,
+) -> ReboundUploadDelta {
+    let _levels = part(Part::Levels);
+    let key = materialized_resource(resource).map_or(resource, |r| r.as_raw() as usize);
+    let mut g = lock_pages();
+    for pages in g.values_mut().flatten() {
+        let Some(t) = pages.targets.get_mut(&key) else { continue };
+        if let Some(lv) = t.levels.as_mut() {
+            return take_rebound_levels_in(lv, planned_rebind_gen);
+        }
+        let cur_gen = pages.alias_meta.get(&key).map_or(0, |m| m.rebind_gen);
+        return if cur_gen > planned_rebind_gen {
+            ReboundUploadDelta::Whole { rebind_gen: cur_gen }
+        } else {
+            ReboundUploadDelta::Unchanged
+        };
+    }
+    ReboundUploadDelta::Unchanged
+}
+
+/// Restore `Levels::owed` retry debt for `resource` after an upload batch or item fails,
+/// strictly preserving newer GPU writes (`lv.gpu_written == true`).
+pub(in crate::hle::d3d12x) fn restore_owed_levels(resource: usize, levels: &[u32]) {
+    if levels.is_empty() {
+        return;
+    }
+    let _levels = part(Part::Levels);
+    let key = materialized_resource(resource).map_or(resource, |r| r.as_raw() as usize);
+    let mut g = lock_pages();
+    for pages in g.values_mut().flatten() {
+        let Some(t) = pages.targets.get_mut(&key) else { continue };
+        if let Some(lv) = t.levels.as_mut() {
+            restore_owed_levels_in(lv, levels);
+        }
+        return;
+    }
 }
 
 /// The GPU wrote `resource`: the pages its levels got for that are its own.
@@ -2566,7 +3852,7 @@ pub(in crate::hle::d3d12x) fn levels_written(resource: usize) {
     level_mask(resource, true);
 }
 
-fn level_mask(resource: usize, fill: bool) -> Option<(u64, Vec<u32>)> {
+fn level_mask(resource: usize, fill: bool) -> Option<(u64, Vec<u32>, u64)> {
     let _levels = part(Part::Levels);
     let key = materialized_resource(resource).map_or(resource, |r| r.as_raw() as usize);
     let mut g = lock_pages();
@@ -2574,6 +3860,7 @@ fn level_mask(resource: usize, fill: bool) -> Option<(u64, Vec<u32>)> {
         let Some(t) = pages.targets.get_mut(&key) else { continue };
         let lv = t.levels.as_mut()?;
         let owed = if fill { std::mem::take(&mut lv.owed) } else { 0 };
+        let rebind_gen = lv.rebind_gen;
         let mut mask = 0u64;
         for (k, group) in lv.groups.iter().enumerate() {
             if group.3 {
@@ -2585,7 +3872,7 @@ fn level_mask(resource: usize, fill: bool) -> Option<(u64, Vec<u32>)> {
             }
         }
         let fill = (0..lv.groups.len().min(64)).filter(|k| owed & (1 << k) != 0).flat_map(|k| lv.levels_of(k)).collect();
-        return Some((mask, fill));
+        return Some((mask, fill, rebind_gen));
     }
     None
 }

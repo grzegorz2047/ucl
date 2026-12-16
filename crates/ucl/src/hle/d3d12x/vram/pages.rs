@@ -8,13 +8,27 @@ use super::*;
 #[derive(Clone)]
 pub(super) enum CoolingFence {
     Native(Arc<(ID3D12Fence, u64)>),
+    NativeAll(Arc<Vec<(ID3D12Fence, u64)>>),
     #[cfg(test)]
     Test(Arc<std::sync::atomic::AtomicU64>, u64),
 }
 
+// D3D12 fences are free-threaded.
+unsafe impl Send for CoolingFence {}
+unsafe impl Sync for CoolingFence {}
+
 impl CoolingFence {
     pub(super) fn from_pages_fence(fence: &ID3D12Fence, value: u64) -> Self {
         Self::Native(Arc::new((fence.clone(), value)))
+    }
+
+    pub(super) fn from_fences(marks: Vec<(ID3D12Fence, u64)>) -> Self {
+        if marks.len() == 1 {
+            let (f, v) = marks.into_iter().next().unwrap();
+            Self::Native(Arc::new((f, v)))
+        } else {
+            Self::NativeAll(Arc::new(marks))
+        }
     }
 
     #[cfg(test)]
@@ -25,6 +39,7 @@ impl CoolingFence {
     fn cache_key(&self) -> (usize, u64) {
         match self {
             Self::Native(arc) => (Arc::as_ptr(arc) as usize, arc.1),
+            Self::NativeAll(arc) => (Arc::as_ptr(arc) as usize, arc.len() as u64),
             #[cfg(test)]
             Self::Test(arc, value) => (Arc::as_ptr(arc) as usize, *value),
         }
@@ -37,12 +52,66 @@ impl CoolingFence {
                 let got = unsafe { super::super::real::native_fence_completed(fence) };
                 got != u64::MAX && got >= *value
             }
+            Self::NativeAll(arc) => arc.iter().all(|(fence, value)| {
+                let got = unsafe { super::super::real::native_fence_completed(fence) };
+                got != u64::MAX && got >= *value
+            }),
             #[cfg(test)]
             Self::Test(completed, value) => {
                 let got = completed.load(std::sync::atomic::Ordering::Acquire);
                 got != u64::MAX && got >= *value
             }
         }
+    }
+}
+
+/// Signal a fresh GPU fence value on every active command queue of `dev_key` (reusing
+/// `RetireQueue::fences`) combined with every retiring queue's completion mark. Must be called
+/// strictly outside `PAGES`. Fails closed (`None`) if the queue snapshot is unavailable or any
+/// fence creation/signal fails.
+pub(super) unsafe fn signal_device_queues_cooling_fences(
+    dev: &ID3D12Device,
+    dev_key: usize,
+) -> Option<Vec<(ID3D12Fence, u64)>> {
+    let DeviceQueueSnapshot::Ready { active, retiring, mut extra_drop, .. } =
+        collect_device_queue_snapshot(dev_key, None)
+    else {
+        return None;
+    };
+    let state = device_retire_state(dev_key);
+    let mut marks = Vec::with_capacity(active.len() + retiring.len());
+    let mut ok = true;
+    {
+        let mut rq = state.lock().unwrap();
+        for (k, q) in &active {
+            let (f, v) = match rq.fences.entry(*k) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let Some(f) = dev.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE).ok() else {
+                        ok = false;
+                        break;
+                    };
+                    e.insert((f, 0))
+                }
+            };
+            let next = *v + 1;
+            if super::super::real::native_queue_signal(q, f, next).is_ok() {
+                *v = next;
+                marks.push((f.clone(), next));
+            } else {
+                ok = false;
+                break;
+            }
+        }
+    }
+    extra_drop.extend(active.into_iter().map(|(_, q)| q));
+    super::super::present::drop_later(extra_drop);
+    if ok {
+        marks.extend(retiring);
+        Some(marks)
+    } else {
+        drop(retiring);
+        None
     }
 }
 
@@ -53,6 +122,285 @@ pub(super) struct CoolingEntry(
     pub(super) std::time::Instant,
     pub(super) Option<CoolingFence>,
 );
+
+/// Dedicated coarse-mip tile reserve (`64 * 64 KiB = 4 MiB`) held aside exclusively for
+/// first-resident-mip (`PoolBudgetPolicy::CoarseTailEmergency` / `mapped_tiles == 0`) allocations
+/// so fine-mip bursts can never starve a texture's coarsest mip to zero mapped tiles.
+pub(super) const COARSE_RESERVE_TILES: usize = 64;
+/// Layer 4C hard ceiling (`16 MiB`) on over-OS-local emergency pool allocations reserved strictly
+/// for `zero_mapped` coarse-tail (`PoolBudgetPolicy::CoarseTailEmergency`) requests after both
+/// normal pools and [`COARSE_RESERVE_TILES`] are exhausted.
+pub(super) const COARSE_EMERGENCY_OVER_OS_CAP_BYTES: u64 = 16 << 20;
+/// Size of one Layer 4C emergency over-OS coarse-tail pool heap (`64 * 64 KiB = 4 MiB`), capped
+/// so even adapters with 32 MiB or 64 MiB default pools never breach the 16 MiB emergency cap.
+pub(super) const COARSE_EMERGENCY_HEAP_PAGES: u32 = COARSE_RESERVE_TILES as u32;
+/// Draining-pool compaction free-ratio numerator/denominator (`>= 75%` free).
+pub(super) const DRAINING_POOL_FREE_NUM: usize = 3;
+pub(super) const DRAINING_POOL_FREE_DEN: usize = 4;
+/// Maximum live tiles migrated out of a single draining pool heap in one compaction step (4 MiB).
+pub(super) const COMPACT_MAX_LIVE_TILES_PER_HEAP: usize = 64;
+/// Maximum draining pool heaps compacted per pressure reclaim pass.
+const COMPACT_MAX_HEAPS_PER_PASS: usize = 2;
+/// Minimum interval between draining-pool compaction passes per process.
+const COMPACT_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+/// Minimum idle age (ms) since last upload/touch before a read-only sampled texture's tiles are
+/// eligible for draining-pool migration.
+pub(super) const COMPACT_MIN_COLD_MS: u64 = 500;
+
+pub(super) fn parse_coarse_reserve_tiles(raw: Option<&str>) -> usize {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => COARSE_RESERVE_TILES,
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") => 0,
+        Some(v) => v.parse::<usize>().map(|n| n.min(1024)).unwrap_or(COARSE_RESERVE_TILES),
+    }
+}
+
+pub(super) fn parse_coarse_emergency_cap_bytes(raw: Option<&str>) -> u64 {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => COARSE_EMERGENCY_OVER_OS_CAP_BYTES,
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") => 0,
+        Some(v) => v
+            .parse::<u64>()
+            .map(|mb| mb.min(64).saturating_mul(1 << 20))
+            .unwrap_or(COARSE_EMERGENCY_OVER_OS_CAP_BYTES),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_COARSE_RESERVE_TILES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static TEST_COARSE_EMERGENCY_CAP_BYTES: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) struct TestCoarseReserveGuard(Option<usize>);
+
+#[cfg(test)]
+impl Drop for TestCoarseReserveGuard {
+    fn drop(&mut self) {
+        TEST_COARSE_RESERVE_TILES.with(|c| c.set(self.0));
+    }
+}
+
+#[cfg(test)]
+pub(super) fn set_test_coarse_reserve_tiles(tiles: usize) -> TestCoarseReserveGuard {
+    TestCoarseReserveGuard(TEST_COARSE_RESERVE_TILES.with(|c| c.replace(Some(tiles))))
+}
+
+#[cfg(test)]
+pub(super) struct TestCoarseEmergencyCapGuard(Option<u64>);
+
+#[cfg(test)]
+impl Drop for TestCoarseEmergencyCapGuard {
+    fn drop(&mut self) {
+        TEST_COARSE_EMERGENCY_CAP_BYTES.with(|c| c.set(self.0));
+    }
+}
+
+#[cfg(test)]
+pub(super) fn set_test_coarse_emergency_cap_bytes(bytes: u64) -> TestCoarseEmergencyCapGuard {
+    TestCoarseEmergencyCapGuard(TEST_COARSE_EMERGENCY_CAP_BYTES.with(|c| c.replace(Some(bytes))))
+}
+
+pub(super) fn resolved_coarse_reserve_tiles() -> usize {
+    #[cfg(test)]
+    if let Some(ov) = TEST_COARSE_RESERVE_TILES.with(|c| c.get()) {
+        return ov;
+    }
+    static TILES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *TILES.get_or_init(|| {
+        let tiles = parse_coarse_reserve_tiles(std::env::var("UCL_VRAM_COARSE_RESERVE_TILES").ok().as_deref());
+        if tiles != COARSE_RESERVE_TILES {
+            crate::xlog_info!("D3D12.X: UCL_VRAM_COARSE_RESERVE_TILES={tiles} ({} KiB coarse-mip reserve)", tiles * 64);
+        }
+        tiles
+    })
+}
+
+pub(super) fn resolved_coarse_emergency_cap_bytes() -> u64 {
+    #[cfg(test)]
+    if let Some(ov) = TEST_COARSE_EMERGENCY_CAP_BYTES.with(|c| c.get()) {
+        return ov;
+    }
+    static CAP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        let cap = parse_coarse_emergency_cap_bytes(std::env::var("UCL_VRAM_COARSE_EMERGENCY_CAP_MB").ok().as_deref());
+        if cap != COARSE_EMERGENCY_OVER_OS_CAP_BYTES {
+            crate::xlog_info!("D3D12.X: UCL_VRAM_COARSE_EMERGENCY_CAP_MB={} (Layer 4C over-OS coarse-tail cap)", cap >> 20);
+        }
+        cap
+    })
+}
+
+/// Bounded over-OS-local emergency byte tracker for Layer 4C `CoarseTailEmergency` pool heaps.
+/// Strictly atomic and saturating so emergency bytes can never exceed the configured cap (16 MiB)
+/// or underflow on release.
+pub(super) struct CoarseEmergencyQuota {
+    used_bytes: std::sync::atomic::AtomicU64,
+    allocs_total: std::sync::atomic::AtomicU64,
+    refusals_cap: std::sync::atomic::AtomicU64,
+}
+
+impl CoarseEmergencyQuota {
+    pub(super) const fn new() -> Self {
+        Self {
+            used_bytes: std::sync::atomic::AtomicU64::new(0),
+            allocs_total: std::sync::atomic::AtomicU64::new(0),
+            refusals_cap: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    pub(super) fn try_claim(&self, bytes: u64, cap: u64) -> bool {
+        if bytes == 0 || bytes > cap {
+            self.refusals_cap.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return false;
+        }
+        let mut cur = self.used_bytes.load(std::sync::atomic::Ordering::Acquire);
+        loop {
+            let Some(next) = cur.checked_add(bytes) else {
+                self.refusals_cap.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return false;
+            };
+            if next > cap {
+                self.refusals_cap.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return false;
+            }
+            match self.used_bytes.compare_exchange_weak(
+                cur,
+                next,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    self.allocs_total.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return true;
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    pub(super) fn release(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let mut cur = self.used_bytes.load(std::sync::atomic::Ordering::Acquire);
+        loop {
+            let next = cur.saturating_sub(bytes);
+            match self.used_bytes.compare_exchange_weak(
+                cur,
+                next,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    pub(super) fn used_bytes(&self) -> u64 {
+        self.used_bytes.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn snapshot(&self) -> (u64, u64, u64) {
+        (
+            self.used_bytes.load(std::sync::atomic::Ordering::Acquire),
+            self.allocs_total.load(std::sync::atomic::Ordering::Relaxed),
+            self.refusals_cap.load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+}
+
+pub(super) static COARSE_EMERGENCY_QUOTA: CoarseEmergencyQuota = CoarseEmergencyQuota::new();
+
+/// Candidate draining pool heap selected for live tile compaction (`>= 75%` free).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) struct DrainingHeapCandidate {
+    pub(super) heap: u32,
+    pub(super) evictable: bool,
+    pub(super) capacity: usize,
+    pub(super) free_tiles: usize,
+    pub(super) live_tiles: usize,
+}
+
+/// Explicit state-machine phase for draining-pool compaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) enum CompactionPhase {
+    Idle,
+    Planned { src_heap: u32, live_tiles: usize },
+    Copying { src_heap: u32, migrated_tiles: usize },
+    ReadyToReclaim { src_heap: u32 },
+    RolledBack,
+}
+
+/// Pure state tracker for draining-pool compaction transitions (`Idle -> Planned -> Copying ->
+/// ReadyToReclaim -> Idle`, or `-> RolledBack` on abort/device-removed).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) struct CompactionTracker {
+    pub(super) phase: CompactionPhase,
+    pub(super) copy_fence: Option<CoolingFence>,
+}
+
+impl CompactionTracker {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) const fn new() -> Self {
+        Self { phase: CompactionPhase::Idle, copy_fence: None }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn begin_plan(&mut self, src_heap: u32, live_tiles: usize) -> bool {
+        if !matches!(self.phase, CompactionPhase::Idle | CompactionPhase::RolledBack) || live_tiles == 0 {
+            return false;
+        }
+        self.phase = CompactionPhase::Planned { src_heap, live_tiles };
+        self.copy_fence = None;
+        true
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn mark_copying(&mut self, migrated_tiles: usize, fence: CoolingFence) -> bool {
+        let CompactionPhase::Planned { src_heap, live_tiles } = self.phase else {
+            return false;
+        };
+        if migrated_tiles == 0 || migrated_tiles > live_tiles {
+            return false;
+        }
+        self.phase = CompactionPhase::Copying { src_heap, migrated_tiles };
+        self.copy_fence = Some(fence);
+        true
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn poll(&mut self) -> CompactionPhase {
+        if let CompactionPhase::Copying { src_heap, .. } = self.phase {
+            if self.copy_fence.as_ref().is_some_and(CoolingFence::is_complete) {
+                self.phase = CompactionPhase::ReadyToReclaim { src_heap };
+                self.copy_fence = None;
+            }
+        }
+        self.phase
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn rollback(&mut self) {
+        self.phase = CompactionPhase::RolledBack;
+        self.copy_fence = None;
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn finish_reclaimed(&mut self) -> bool {
+        if !matches!(self.phase, CompactionPhase::ReadyToReclaim { .. }) {
+            return false;
+        }
+        self.phase = CompactionPhase::Idle;
+        self.copy_fence = None;
+        true
+    }
+}
 
 /// Per-heap free-tile allocator for `Pages`.
 ///
@@ -68,7 +416,15 @@ pub(super) struct TilePool {
     /// Fresh-allocation packing class for heap `h`. Shared address pages may give either class
     /// live owners here, so this is never proof that a heap is safe to evict.
     pub(super) heap_evictable: Vec<bool>,
-    /// Total free tiles currently available across all heaps.
+    /// Exact tile capacity of each live heap `h` (`pool_pages` for normal pools, or
+    /// `<= COARSE_EMERGENCY_HEAP_PAGES` for Layer 4C emergency heaps; `0` when slot is not live).
+    pub(super) heap_capacity: Vec<u32>,
+    /// Whether heap `h` was allocated under Layer 4C `COARSE_EMERGENCY_QUOTA`.
+    pub(super) heap_emergency: Vec<bool>,
+    /// Whether heap `h` has been evacuated by draining-pool compaction and is locked against fresh
+    /// allocations until all cooled tiles return and the heap seals back to the OS.
+    pub(super) heap_draining_locked: Vec<bool>,
+    /// Total free tiles currently available across all normal `free_by_heap` lists.
     pub(super) free_total: usize,
     /// Tiles given back, reusable once their stamped GPU fence completes or after `COOL` fallback.
     pub(super) cooling: std::collections::VecDeque<CoolingEntry>,
@@ -77,52 +433,267 @@ pub(super) struct TilePool {
     /// Whether heap index h has a heap (false: reclaimed by `reclaim_empty_heaps`, its slot free
     /// for the next `add_heap_at`).
     pub(super) live: Vec<bool>,
+    /// Dedicated coarse-mip free-tile reserve indexed by `evictable as usize`, strictly reserved
+    /// for `PoolBudgetPolicy::CoarseTailEmergency` (`mapped_tiles == 0`) requests so fine-mip
+    /// bursts cannot starve textures to zero mapped mips.
+    pub(super) coarse_reserve: [Vec<Tile>; 2],
+    /// Target size (in tiles) for `coarse_reserve` (`0` in standalone `TilePool::new()`,
+    /// `resolved_coarse_reserve_tiles()` in `Pages::new()`).
+    pub(super) coarse_reserve_target: usize,
+    /// `(heap_raw, bytes)` of Layer 4C emergency heaps detached in the most recent
+    /// `reclaim_empty_heaps_with_class` call, enabling exact quota restoration on `restore_pool_heaps`.
+    last_reclaimed_emergency: Vec<(usize, u64)>,
+    /// Total Layer 4C emergency bytes currently charged to `COARSE_EMERGENCY_QUOTA` by this pool.
+    emergency_bytes_charged: u64,
+}
+
+impl Drop for TilePool {
+    fn drop(&mut self) {
+        if self.emergency_bytes_charged > 0 {
+            COARSE_EMERGENCY_QUOTA.release(self.emergency_bytes_charged);
+            self.emergency_bytes_charged = 0;
+        }
+    }
 }
 
 impl TilePool {
+    #[cfg(test)]
     pub(super) fn new() -> Self {
+        Self::with_coarse_reserve(0)
+    }
+
+    pub(super) fn with_coarse_reserve(coarse_reserve_target: usize) -> Self {
         TilePool {
             free_by_heap: Vec::new(),
             dirty_sort: Vec::new(),
             heap_evictable: Vec::new(),
+            heap_capacity: Vec::new(),
+            heap_emergency: Vec::new(),
+            heap_draining_locked: Vec::new(),
             free_total: 0,
             cooling: std::collections::VecDeque::new(),
             fenced_cooling: 0,
             live: Vec::new(),
+            coarse_reserve: [Vec::new(), Vec::new()],
+            coarse_reserve_target,
+            last_reclaimed_emergency: Vec::new(),
+            emergency_bytes_charged: 0,
         }
     }
 
+    #[inline]
+    pub(super) fn effective_coarse_reserve_target(&self) -> usize {
+        if self.coarse_reserve_target == 0 {
+            return 0;
+        }
+        #[cfg(test)]
+        if let Some(ov) = TEST_COARSE_RESERVE_TILES.with(|c| c.get()) {
+            return ov;
+        }
+        self.coarse_reserve_target
+    }
+
+    #[inline]
+    pub(super) fn heap_cap(&self, h: usize, fallback_pool_pages: u32) -> usize {
+        self.heap_capacity
+            .get(h)
+            .copied()
+            .filter(|&c| c > 0)
+            .unwrap_or(fallback_pool_pages) as usize
+    }
+
+    #[inline]
+    pub(super) fn coarse_reserve_free_for_class(&self, evictable: bool) -> usize {
+        self.coarse_reserve[evictable as usize].len()
+    }
+
+    #[inline]
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn coarse_reserve_free_total(&self) -> usize {
+        self.coarse_reserve[0].len().saturating_add(self.coarse_reserve[1].len())
+    }
+
+    #[cfg(test)]
     pub(super) fn add_heap_at(&mut self, slot: u32, pool_pages: u32, evictable: bool) {
+        self.add_heap_at_with_flags(slot, pool_pages, evictable, false);
+    }
+
+    pub(super) fn add_heap_at_with_flags(&mut self, slot: u32, heap_pages: u32, evictable: bool, emergency: bool) {
         let idx = slot as usize;
         if idx >= self.free_by_heap.len() {
             self.free_by_heap.resize_with(idx + 1, Vec::new);
             self.dirty_sort.resize(idx + 1, false);
             self.live.resize(idx + 1, false);
             self.heap_evictable.resize(idx + 1, false);
+            self.heap_capacity.resize(idx + 1, 0);
+            self.heap_emergency.resize(idx + 1, false);
+            self.heap_draining_locked.resize(idx + 1, false);
         }
         debug_assert!(self.free_by_heap[idx].is_empty());
-        self.free_by_heap[idx] = (0..pool_pages).rev().collect();
+        self.free_by_heap[idx] = (0..heap_pages).rev().collect();
         self.dirty_sort[idx] = false;
         self.live[idx] = true;
         self.heap_evictable[idx] = evictable;
-        self.free_total += pool_pages as usize;
+        self.heap_capacity[idx] = heap_pages;
+        self.heap_emergency[idx] = emergency;
+        self.heap_draining_locked[idx] = false;
+        self.free_total += heap_pages as usize;
+        if emergency {
+            self.emergency_bytes_charged = self
+                .emergency_bytes_charged
+                .saturating_add(heap_pages as u64 * PAGE as u64);
+        }
     }
 
-    /// Reclaim completely empty cooled heaps (`free_by_heap[h].len() == pool_pages`), keeping up
+    /// Top up `coarse_reserve[evictable]` up to `target` tiles using free tiles from live heaps of
+    /// class `evictable`, preferring a heap already holding reserve tiles (or fuller non-draining
+    /// heaps) so the reserve does not pin multiple draining heaps from sealing.
+    pub(super) fn refill_coarse_reserve(&mut self, evictable: bool, pool_pages: u32, target: usize) {
+        if target == 0 || self.free_total == 0 {
+            return;
+        }
+        let cls = evictable as usize;
+        while self.coarse_reserve[cls].len() < target {
+            let need = target - self.coarse_reserve[cls].len();
+            let pref = self.coarse_reserve[cls].first().map(|&(h, _)| h);
+            let Some(h) = self.pick_heap_for_pool_with_pack_all(
+                need,
+                pref,
+                evictable,
+                pool_pages,
+                Self::PRESSURE_PACK_HEAPS,
+                true,
+            ) else {
+                break;
+            };
+            if self.dirty_sort[h] {
+                self.free_by_heap[h].sort_unstable_by(|a, b| b.cmp(a));
+                self.dirty_sort[h] = false;
+            }
+            let free = &mut self.free_by_heap[h];
+            let take = need.min(free.len());
+            if take == 0 {
+                break;
+            }
+            for _ in 0..take {
+                let t = free.pop().unwrap();
+                self.coarse_reserve[cls].push((h as u32, t));
+            }
+            self.free_total -= take;
+        }
+    }
+
+    /// Relocate unmapped `coarse_reserve` tiles off any heap that has zero live tiles (all tiles
+    /// accounted for by `free_by_heap[h] + coarse_reserve`) into another live heap of the same
+    /// class when doing so lets `h` become 100% empty and seal cleanly back to the OS. When
+    /// `keep_spare == 0` and the entire class has zero live or cooling tiles (idle/teardown),
+    /// returns reserve tiles on `h` so the last empty heap can also seal cleanly to zero bytes.
+    fn relocate_coarse_reserve_for_reclaim(&mut self, keep_spare: usize, pool_pages: u32) {
+        for cls in 0..2 {
+            if self.coarse_reserve[cls].is_empty() {
+                continue;
+            }
+            let evictable = cls != 0;
+            let mut counts_by_heap: HashMap<usize, usize> = HashMap::new();
+            for &(h, _) in &self.coarse_reserve[cls] {
+                *counts_by_heap.entry(h as usize).or_insert(0) += 1;
+            }
+            let mut class_live_tiles = 0usize;
+            for (idx, tiles) in self.free_by_heap.iter().enumerate() {
+                if !self.live.get(idx).copied().unwrap_or(false)
+                    || self.heap_evictable.get(idx).copied().unwrap_or(false) != evictable
+                {
+                    continue;
+                }
+                let cap = self.heap_cap(idx, pool_pages);
+                let res_cnt = counts_by_heap.get(&idx).copied().unwrap_or(0);
+                class_live_tiles = class_live_tiles
+                    .saturating_add(cap.saturating_sub(tiles.len()).saturating_sub(res_cnt));
+            }
+            let class_has_cooling = self.cooling.iter().any(|e| {
+                let idx = e.0.0 as usize;
+                self.live.get(idx).copied().unwrap_or(false)
+                    && self.heap_evictable.get(idx).copied().unwrap_or(false) == evictable
+            });
+            let mut releasable_heaps: Vec<(usize, usize)> = Vec::new();
+            for (&h, &res_cnt) in &counts_by_heap {
+                if !self.live.get(h).copied().unwrap_or(false) {
+                    continue;
+                }
+                let cap = self.heap_cap(h, pool_pages);
+                if cap > 0 && self.free_by_heap[h].len().saturating_add(res_cnt) == cap {
+                    releasable_heaps.push((h, res_cnt));
+                }
+            }
+            if releasable_heaps.is_empty() {
+                continue;
+            }
+            releasable_heaps.sort_unstable_by_key(|&(h, cnt)| (cnt, h));
+            let target = self.coarse_reserve[cls].len();
+            for (h, res_cnt) in releasable_heaps {
+                let other_free: usize = self
+                    .free_by_heap
+                    .iter()
+                    .enumerate()
+                    .filter(|&(idx, _)| {
+                        idx != h
+                            && self.live.get(idx).copied().unwrap_or(false)
+                            && self.heap_evictable.get(idx).copied().unwrap_or(false) == evictable
+                            && !self.heap_draining_locked.get(idx).copied().unwrap_or(false)
+                    })
+                    .map(|(_, v)| v.len())
+                    .sum();
+                let idle_teardown = keep_spare == 0 && class_live_tiles == 0 && !class_has_cooling;
+                if other_free < res_cnt && !idle_teardown {
+                    continue;
+                }
+                let mut kept = Vec::with_capacity(self.coarse_reserve[cls].len().saturating_sub(res_cnt));
+                for tile in self.coarse_reserve[cls].drain(..) {
+                    if tile.0 as usize == h {
+                        self.free_by_heap[h].push(tile.1);
+                        self.dirty_sort[h] = true;
+                        self.free_total += 1;
+                    } else {
+                        kept.push(tile);
+                    }
+                }
+                self.coarse_reserve[cls] = kept;
+                if other_free >= res_cnt {
+                    // Temporarily lock `h` so `refill_coarse_reserve` draws replacement reserve
+                    // tiles strictly from the other live heaps, then unlock `h` so it seals.
+                    let prev_lock = self.heap_draining_locked[h];
+                    self.heap_draining_locked[h] = true;
+                    self.refill_coarse_reserve(evictable, pool_pages, target);
+                    self.heap_draining_locked[h] = prev_lock;
+                }
+            }
+        }
+    }
+
+    /// Reclaim completely empty cooled heaps (`free_by_heap[h].len() == heap_cap(h)`), keeping up
     /// to `keep_spare` empty heaps of each class warm so steady-state streaming never thrashes `CreateHeap`.
-    /// Returns `(heap_slot, evictable)` for every reclaimed heap so callers can restore the exact
-    /// pool class if retirement signalling fails.
-    pub(super) fn reclaim_empty_heaps_with_class(&mut self, keep_spare: usize, pool_pages: u32) -> Vec<(u32, bool)> {
-        let full = pool_pages as usize;
+    /// Returns `(heap_slot, evictable, capacity_pages, was_emergency)` for every reclaimed heap.
+    pub(super) fn reclaim_empty_heaps_with_meta(
+        &mut self,
+        keep_spare: usize,
+        pool_pages: u32,
+    ) -> Vec<(u32, bool, u32, bool)> {
+        self.relocate_coarse_reserve_for_reclaim(keep_spare, pool_pages);
         let mut kept = [0usize; 2];
         let mut reclaimed = Vec::new();
         for h in 0..self.free_by_heap.len() {
-            if !self.live[h] || self.free_by_heap[h].len() != full {
+            if !self.live[h] {
+                continue;
+            }
+            let full = self.heap_cap(h, pool_pages);
+            if full == 0 || self.free_by_heap[h].len() != full {
                 continue;
             }
             let evictable = self.heap_evictable[h];
+            let was_emergency = self.heap_emergency.get(h).copied().unwrap_or(false);
+            let was_compacted = self.heap_draining_locked.get(h).copied().unwrap_or(false);
             let class = evictable as usize;
-            if kept[class] < keep_spare {
+            if !was_compacted && !was_emergency && kept[class] < keep_spare {
                 kept[class] += 1;
                 continue;
             }
@@ -131,10 +702,36 @@ impl TilePool {
             self.dirty_sort[h] = false;
             self.live[h] = false;
             self.heap_evictable[h] = false;
+            if h < self.heap_capacity.len() {
+                self.heap_capacity[h] = 0;
+            }
+            if h < self.heap_emergency.len() {
+                self.heap_emergency[h] = false;
+            }
+            if h < self.heap_draining_locked.len() {
+                self.heap_draining_locked[h] = false;
+            }
             self.free_total -= full;
-            reclaimed.push((h as u32, evictable));
+            if was_emergency {
+                let bytes = full as u64 * PAGE as u64;
+                self.emergency_bytes_charged = self.emergency_bytes_charged.saturating_sub(bytes);
+                COARSE_EMERGENCY_QUOTA.release(bytes);
+            }
+            reclaimed.push((h as u32, evictable, full as u32, was_emergency));
         }
         reclaimed
+    }
+
+    /// Reclaim completely empty cooled heaps (`free_by_heap[h].len() == pool_pages`), keeping up
+    /// to `keep_spare` empty heaps of each class warm so steady-state streaming never thrashes `CreateHeap`.
+    /// Returns `(heap_slot, evictable)` for every reclaimed heap so callers can restore the exact
+    /// pool class if retirement signalling fails.
+    #[cfg(test)]
+    pub(super) fn reclaim_empty_heaps_with_class(&mut self, keep_spare: usize, pool_pages: u32) -> Vec<(u32, bool)> {
+        self.reclaim_empty_heaps_with_meta(keep_spare, pool_pages)
+            .into_iter()
+            .map(|(h, ev, _, _)| (h, ev))
+            .collect()
     }
 
     #[cfg(test)]
@@ -249,7 +846,7 @@ impl TilePool {
 
     /// Free tiles currently available in live pool heaps matching `evictable` class (`true` for
     /// `UCL_RESIDENCY_PRIORITY=1` evictable sampled-texture pools, `false` for default-priority
-    /// pools used when `UCL_RESIDENCY_PRIORITY=0`).
+    /// pools used when `UCL_RESIDENCY_PRIORITY=0`), excluding heaps locked for draining compaction.
     pub(super) fn free_tiles_for_class(&self, evictable: bool) -> usize {
         self.free_by_heap
             .iter()
@@ -257,16 +854,171 @@ impl TilePool {
             .filter(|&(h, _)| {
                 self.live.get(h).copied().unwrap_or(false)
                     && self.heap_evictable.get(h).copied().unwrap_or(false) == evictable
+                    && !self.heap_draining_locked.get(h).copied().unwrap_or(false)
             })
             .map(|(_, tiles)| tiles.len())
             .sum()
     }
 
     /// A retry poll may be the only activity left on this pool. Make the same
-    /// tiles visible here that take_batch would see at this instant.
+    /// tiles visible here that take_batch would see at this instant (including reserved coarse tiles).
     fn ready_for_retry(&mut self, evictable: bool, now: std::time::Instant) -> usize {
         self.drain_cooling(now);
         self.free_tiles_for_class(evictable)
+            .saturating_add(self.coarse_reserve_free_for_class(evictable))
+    }
+
+    /// Lock a draining heap against fresh allocations after compaction evacuates its live tiles.
+    pub(super) fn lock_draining_heap(&mut self, heap: u32) {
+        let idx = heap as usize;
+        if idx < self.heap_draining_locked.len() && self.live.get(idx).copied().unwrap_or(false) {
+            self.heap_draining_locked[idx] = true;
+        }
+    }
+
+    /// Free tiles available across denser (`< 75%` free, non-draining, non-empty) live pools of
+    /// class `evictable`, excluding `exclude_heap`.
+    pub(super) fn denser_free_tiles_for_class(
+        &self,
+        evictable: bool,
+        exclude_heap: usize,
+        pool_pages: u32,
+    ) -> usize {
+        self.free_by_heap
+            .iter()
+            .enumerate()
+            .filter(|&(h, tiles)| {
+                if h == exclude_heap
+                    || !self.live.get(h).copied().unwrap_or(false)
+                    || self.heap_evictable.get(h).copied().unwrap_or(false) != evictable
+                    || self.heap_draining_locked.get(h).copied().unwrap_or(false)
+                {
+                    return false;
+                }
+                let len = tiles.len();
+                let cap = self.heap_cap(h, pool_pages);
+                let drain_threshold = if cap >= DRAINING_POOL_FREE_DEN {
+                    (cap * DRAINING_POOL_FREE_NUM) / DRAINING_POOL_FREE_DEN
+                } else {
+                    cap
+                };
+                len > 0 && len < drain_threshold
+            })
+            .map(|(_, tiles)| tiles.len())
+            .sum()
+    }
+
+    /// Select fragmented draining pools (`>= 75%` free, `0 < live_tiles <= COMPACT_MAX_LIVE_TILES_PER_HEAP`,
+    /// zero cooling/coarse-reserve tiles pinned in the heap) whose live tiles fit completely into
+    /// denser existing pools (`< 75%` free) of the same class, ordered by fewest live tiles first.
+    pub(super) fn draining_compaction_candidates(&self, pool_pages: u32) -> Vec<DrainingHeapCandidate> {
+        let mut out = Vec::new();
+        for (h, tiles) in self.free_by_heap.iter().enumerate() {
+            if !self.live.get(h).copied().unwrap_or(false)
+                || self.heap_draining_locked.get(h).copied().unwrap_or(false)
+            {
+                continue;
+            }
+            let cap = self.heap_cap(h, pool_pages);
+            if cap < DRAINING_POOL_FREE_DEN {
+                continue;
+            }
+            let free_tiles = tiles.len();
+            if free_tiles >= cap {
+                continue;
+            }
+            if free_tiles.saturating_mul(DRAINING_POOL_FREE_DEN) < cap.saturating_mul(DRAINING_POOL_FREE_NUM) {
+                continue;
+            }
+            let live_tiles = cap - free_tiles;
+            if live_tiles == 0 || live_tiles > COMPACT_MAX_LIVE_TILES_PER_HEAP {
+                continue;
+            }
+            let h_u32 = h as u32;
+            if self.cooling.iter().any(|e| e.0.0 == h_u32) {
+                continue;
+            }
+            let evictable = self.heap_evictable.get(h).copied().unwrap_or(false);
+            if self.coarse_reserve[evictable as usize].iter().any(|&(rh, _)| rh == h_u32) {
+                continue;
+            }
+            if self.denser_free_tiles_for_class(evictable, h, pool_pages) < live_tiles {
+                continue;
+            }
+            out.push(DrainingHeapCandidate {
+                heap: h_u32,
+                evictable,
+                capacity: cap,
+                free_tiles,
+                live_tiles,
+            });
+        }
+        out.sort_unstable_by_key(|c| (c.live_tiles, c.heap));
+        out
+    }
+
+    /// Take `count` tiles strictly from denser existing pools (`0 < free < 75%` of heap capacity)
+    /// of class `evictable`, excluding `exclude_heap`, without ever allocating a new heap or
+    /// touching draining/empty heaps. Rolls back completely if fewer than `count` tiles exist.
+    pub(super) fn take_from_denser_pools(
+        &mut self,
+        count: usize,
+        evictable: bool,
+        exclude_heap: usize,
+        pool_pages: u32,
+    ) -> Option<Vec<Tile>> {
+        if count == 0 {
+            return Some(Vec::new());
+        }
+        if self.denser_free_tiles_for_class(evictable, exclude_heap, pool_pages) < count {
+            return None;
+        }
+        let mut out = Vec::with_capacity(count);
+        while out.len() < count {
+            let rem = count - out.len();
+            let mut best_fit: Option<(usize, usize)> = None;
+            let mut fullest: Option<(usize, usize)> = None;
+            for (h, tiles) in self.free_by_heap.iter().enumerate() {
+                if h == exclude_heap
+                    || !self.live.get(h).copied().unwrap_or(false)
+                    || self.heap_evictable.get(h).copied().unwrap_or(false) != evictable
+                    || self.heap_draining_locked.get(h).copied().unwrap_or(false)
+                {
+                    continue;
+                }
+                let len = tiles.len();
+                let cap = self.heap_cap(h, pool_pages);
+                let drain_threshold = if cap >= DRAINING_POOL_FREE_DEN {
+                    (cap * DRAINING_POOL_FREE_NUM) / DRAINING_POOL_FREE_DEN
+                } else {
+                    cap
+                };
+                if len == 0 || len >= drain_threshold {
+                    continue;
+                }
+                if len >= rem && best_fit.is_none_or(|(bh, blen)| len < blen || (len == blen && h < bh)) {
+                    best_fit = Some((h, len));
+                }
+                if fullest.is_none_or(|(fh, flen)| len < flen || (len == flen && h < fh)) {
+                    fullest = Some((h, len));
+                }
+            }
+            let Some((h, _)) = best_fit.or(fullest) else {
+                self.return_tiles(&out);
+                return None;
+            };
+            if self.dirty_sort[h] {
+                self.free_by_heap[h].sort_unstable_by(|a, b| b.cmp(a));
+                self.dirty_sort[h] = false;
+            }
+            let take = rem.min(self.free_by_heap[h].len());
+            for _ in 0..take {
+                let t = self.free_by_heap[h].pop().unwrap();
+                out.push((h as u32, t));
+            }
+            self.free_total -= take;
+        }
+        Some(out)
     }
 
     /// Free tiles currently available in live evictable (sampled-texture) pool heaps.
@@ -307,6 +1059,7 @@ impl TilePool {
                 h < self.free_by_heap.len()
                     && self.live.get(h).copied() == Some(true)
                     && self.heap_evictable.get(h).copied() == Some(evictable)
+                    && !self.heap_draining_locked.get(h).copied().unwrap_or(false)
             })
         {
             if self.free_by_heap[p].len() >= rem {
@@ -318,6 +1071,7 @@ impl TilePool {
         for (h, tiles) in self.free_by_heap.iter().enumerate() {
             if self.live.get(h).copied() != Some(true)
                 || self.heap_evictable.get(h).copied() != Some(evictable)
+                || self.heap_draining_locked.get(h).copied().unwrap_or(false)
             {
                 continue;
             }
@@ -405,11 +1159,14 @@ impl TilePool {
                 h < self.free_by_heap.len()
                     && self.live.get(h).copied() == Some(true)
                     && self.heap_evictable.get(h).copied() == Some(evictable)
+                    && !self.heap_draining_locked.get(h).copied().unwrap_or(false)
             })
         {
+            let p_cap = self.heap_cap(p, pool_pages);
+            let p_drain = if p_cap >= 4 { (p_cap * 3) / 4 } else { p_cap };
             let len = self.free_by_heap[p].len();
-            if len >= rem && (full_heap == 0 || len < full_heap) {
-                if max_pack_heaps < Self::PRESSURE_PACK_HEAPS || len < drain_threshold {
+            if len >= rem && (p_cap == 0 || len < p_cap) {
+                if max_pack_heaps < Self::PRESSURE_PACK_HEAPS || len < p_drain {
                     return Some(p);
                 }
                 draining_preferred = Some(p);
@@ -434,6 +1191,7 @@ impl TilePool {
         for (h, tiles) in self.free_by_heap.iter().enumerate() {
             if self.live.get(h).copied() != Some(true)
                 || self.heap_evictable.get(h).copied() != Some(evictable)
+                || self.heap_draining_locked.get(h).copied().unwrap_or(false)
             {
                 continue;
             }
@@ -441,11 +1199,13 @@ impl TilePool {
             if len == 0 {
                 continue;
             }
+            let h_cap = self.heap_cap(h, pool_pages);
+            let h_drain = if h_cap >= 4 { (h_cap * 3) / 4 } else { h_cap };
             if compact_any.is_none_or(|(_, flen)| len < flen) {
                 compact_any = Some((h, len));
             }
-            if full_heap > 0 && len >= full_heap {
-                if first_empty.is_none() {
+            if h_cap > 0 && len >= h_cap {
+                if first_empty.is_none() && rem <= h_cap {
                     first_empty = Some(h);
                 }
                 continue;
@@ -454,7 +1214,7 @@ impl TilePool {
             if fewest_partial.is_none_or(|(_, flen)| len < flen) {
                 fewest_partial = Some((h, len));
             }
-            if len < drain_threshold {
+            if len < h_drain {
                 fuller_free_sum = fuller_free_sum.saturating_add(len);
                 if largest_fuller.is_none_or(|(bh, blen)| len > blen || (len == blen && h < bh)) {
                     largest_fuller = Some((h, len));
@@ -527,11 +1287,10 @@ impl TilePool {
                 return Some(h);
             }
         }
+        let _ = (full_heap, drain_threshold);
         // Tier 5: reuse one completely-empty heap in a single contiguous chunk when `rem` fits.
         if let Some(h) = first_empty {
-            if full_heap > 0 && rem <= full_heap {
-                return Some(h);
-            }
+            return Some(h);
         }
         // Tier 6: compact fallback across any live non-empty class heap.
         compact_any.map(|(h, _)| h)
@@ -573,44 +1332,116 @@ impl TilePool {
         max_pack_heaps: usize,
         mut make_heap: impl FnMut() -> Option<u32>,
     ) -> Option<Vec<Tile>> {
+        self.take_batch_with_policy(
+            count,
+            preferred,
+            evictable,
+            now,
+            pool_pages,
+            max_pack_heaps,
+            PoolBudgetPolicy::Bypass,
+            false,
+            || make_heap().map(|slot| (slot, pool_pages, false)),
+        )
+    }
+
+    /// Policy-aware batch allocator enforcing [`COARSE_RESERVE_TILES`]:
+    /// - When `protect_coarse_reserve` is `true` and `policy == PoolBudgetPolicy::Normal`, tops up
+    ///   `coarse_reserve[evictable]` to `effective_coarse_reserve_target()` before satisfying the
+    ///   normal request so fine-mip bursts never consume the dedicated coarse-mip reserve.
+    /// - When `policy == PoolBudgetPolicy::CoarseTailEmergency`, draws from normal free tiles first
+    ///   (preserving locality), falls back to `coarse_reserve[evictable]` before allocating a new
+    ///   heap, and refills `coarse_reserve[evictable]` from any spare tiles of a newly allocated
+    ///   heap so subsequent fine-mip bursts cannot steal them.
+    /// - On failure, rolls back every popped tile back to its exact origin (`free_by_heap` or
+    ///   `coarse_reserve`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn take_batch_with_policy(
+        &mut self,
+        count: usize,
+        preferred: Option<u32>,
+        evictable: bool,
+        now: std::time::Instant,
+        pool_pages: u32,
+        max_pack_heaps: usize,
+        policy: PoolBudgetPolicy,
+        protect_coarse_reserve: bool,
+        mut make_heap: impl FnMut() -> Option<(u32, u32, bool)>,
+    ) -> Option<Vec<Tile>> {
         if count == 0 {
             return Some(Vec::new());
         }
         self.drain_cooling(now);
-        let mut out = Vec::with_capacity(count);
+        let reserve_target = if protect_coarse_reserve {
+            self.effective_coarse_reserve_target()
+        } else {
+            0
+        };
+        let cls = evictable as usize;
+        if policy == PoolBudgetPolicy::Normal && reserve_target > 0 {
+            self.refill_coarse_reserve(evictable, pool_pages, reserve_target);
+        }
+        let mut out_normal = Vec::with_capacity(count);
+        let mut out_reserve = Vec::new();
         let pack_all_fuller = max_pack_heaps >= Self::PRESSURE_PACK_HEAPS && super::compact_enabled();
         let mut chunks_used = 0usize;
-        while out.len() < count {
-            let rem = count - out.len();
+        let mut added_emergency_heap = false;
+        while out_normal.len() + out_reserve.len() < count {
+            let rem = count - (out_normal.len() + out_reserve.len());
             let pack_budget = max_pack_heaps.saturating_sub(chunks_used);
             // After deliberately bypassing a draining preferred heap do not prefer
             // it again for the tail of the same request.
             let hint = if chunks_used > 0 && max_pack_heaps >= Self::PRESSURE_PACK_HEAPS { None } else { preferred };
-            let h = match self.pick_heap_for_pool_with_pack_all(rem, hint, evictable, pool_pages, pack_budget, pack_all_fuller) {
-                Some(h) => h,
-                None => {
-                    let Some(new_h) = make_heap() else {
-                        self.return_tiles(&out);
-                        return None;
-                    };
-                    self.add_heap_at(new_h, pool_pages, evictable);
-                    new_h as usize
+            if let Some(h) = self.pick_heap_for_pool_with_pack_all(rem, hint, evictable, pool_pages, pack_budget, pack_all_fuller) {
+                chunks_used = chunks_used.saturating_add(1);
+                if self.dirty_sort[h] {
+                    self.free_by_heap[h].sort_unstable_by(|a, b| b.cmp(a));
+                    self.dirty_sort[h] = false;
                 }
-            };
-            chunks_used = chunks_used.saturating_add(1);
-            if self.dirty_sort[h] {
-                self.free_by_heap[h].sort_unstable_by(|a, b| b.cmp(a));
-                self.dirty_sort[h] = false;
+                let free = &mut self.free_by_heap[h];
+                let take = rem.min(free.len());
+                for _ in 0..take {
+                    let t = free.pop().unwrap();
+                    out_normal.push((h as u32, t));
+                }
+                self.free_total -= take;
+                continue;
             }
+            if policy == PoolBudgetPolicy::CoarseTailEmergency && !self.coarse_reserve[cls].is_empty() {
+                while out_normal.len() + out_reserve.len() < count {
+                    let Some(tile) = self.coarse_reserve[cls].pop() else { break };
+                    let h = tile.0 as usize;
+                    if h < self.live.len() && self.live[h] {
+                        out_reserve.push(tile);
+                    }
+                }
+                if out_normal.len() + out_reserve.len() >= count {
+                    break;
+                }
+                continue;
+            }
+            let Some((new_h, new_pages, emergency)) = make_heap() else {
+                self.return_tiles(&out_normal);
+                self.coarse_reserve[cls].extend(out_reserve);
+                return None;
+            };
+            self.add_heap_at_with_flags(new_h, new_pages, evictable, emergency);
+            added_emergency_heap |= emergency;
+            let h = new_h as usize;
+            chunks_used = chunks_used.saturating_add(1);
             let free = &mut self.free_by_heap[h];
             let take = rem.min(free.len());
             for _ in 0..take {
                 let t = free.pop().unwrap();
-                out.push((h as u32, t));
+                out_normal.push((new_h, t));
             }
             self.free_total -= take;
         }
-        Some(out)
+        if (policy == PoolBudgetPolicy::CoarseTailEmergency || added_emergency_heap) && reserve_target > 0 {
+            self.refill_coarse_reserve(evictable, pool_pages, reserve_target);
+        }
+        out_normal.extend(out_reserve);
+        Some(out_normal)
     }
 }
 
@@ -626,39 +1457,79 @@ pub(super) enum BindOutcome {
     Failed,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PoolBudgetPolicy {
     /// Normal budget gate: refuse when over soft local ceiling or total OS residency ceiling.
     Normal,
-    /// Emergency 1-tile coarse-tail gate for a lazy-level texture with zero resident mips: allows
-    /// up to `COARSE_TAIL_RESERVE_MAX_BYTES` (32 MiB) over soft local ceiling while strictly
-    /// respecting OS hard local budget and total OS residency.
+    /// Emergency coarse-tail gate for a lazy-level texture with zero resident mips (`n <= 4` tiles):
+    /// draws from [`COARSE_RESERVE_TILES`] first, then allows up to `COARSE_TAIL_RESERVE_MAX_BYTES`
+    /// (32 MiB) over soft local ceiling, and finally up to [`COARSE_EMERGENCY_OVER_OS_CAP_BYTES`]
+    /// (16 MiB, Layer 4C) over OS local budget while strictly respecting total OS residency.
     CoarseTailEmergency,
     /// Non-refusable (hot GPU-owned RT/DS/UAV target remap): wake reclaim if over ceiling, then
     /// proceed and account via `note_default_alloc`.
     Bypass,
 }
 
-/// Allocate one default pool heap of `pool_pages` 64 KiB tiles for `Pages`.
-pub(super) unsafe fn alloc_pool_heap_with_policy(
+enum PolicyHeapAlloc {
+    Heap { heap: ID3D12Heap, pages: u32, emergency: bool },
+    RefusedBudget,
+    FailedOom,
+}
+
+/// Allocate one default pool heap for `Pages` under `policy`, applying Layer 4C's bounded 16 MiB
+/// over-OS-local emergency quota strictly for `PoolBudgetPolicy::CoarseTailEmergency` when both
+/// normal pools and `COARSE_RESERVE_TILES` are exhausted.
+unsafe fn alloc_pool_heap_policy_sized(
     dev: &ID3D12Device,
     pool_pages: u32,
     policy: PoolBudgetPolicy,
-) -> PoolHeapAlloc {
+) -> PolicyHeapAlloc {
     let allow_budget_refusal = policy != PoolBudgetPolicy::Bypass;
     #[cfg(test)]
     if allow_budget_refusal && TEST_FORCE_POOL_REFUSAL.with(|c| c.get()) {
-        return PoolHeapAlloc::RefusedBudget;
+        return PolicyHeapAlloc::RefusedBudget;
     }
     let alloc_bytes = pool_pages as u64 * PAGE as u64;
     let reserve_res = match policy {
         PoolBudgetPolicy::CoarseTailEmergency => local_budget::reserve_coarse_tail(dev, alloc_bytes),
         PoolBudgetPolicy::Normal | PoolBudgetPolicy::Bypass => local_budget::reserve(dev, alloc_bytes),
     };
+    let mut heap_pages = pool_pages;
+    let mut heap_bytes = alloc_bytes;
+    let mut emergency_claimed = false;
     let reservation = match reserve_res {
         Ok(r) => Some(r),
         Err(refusal) => {
-            if allow_budget_refusal {
+            if policy == PoolBudgetPolicy::CoarseTailEmergency
+                && matches!(refusal.reason, local_budget::RefusalReason::Local { .. })
+            {
+                let emerg_pages = pool_pages.min(COARSE_EMERGENCY_HEAP_PAGES).max(1);
+                let emerg_bytes = emerg_pages as u64 * PAGE as u64;
+                let cap = resolved_coarse_emergency_cap_bytes();
+                if COARSE_EMERGENCY_QUOTA.try_claim(emerg_bytes, cap) {
+                    heap_pages = emerg_pages;
+                    heap_bytes = emerg_bytes;
+                    emergency_claimed = true;
+                    None
+                } else {
+                    if let Some(log) = refusal.log_refusal {
+                        let suppressed = if log.suppressed > 0 {
+                            format!(", {} suppressed", log.suppressed)
+                        } else {
+                            String::new()
+                        };
+                        crate::xlog_warn!(
+                            "D3D12.X: no video memory for more pages of title textures ({}; emergency cap {}/{} MiB exhausted; refusal #{}{suppressed})",
+                            refusal.reason.describe(alloc_bytes),
+                            COARSE_EMERGENCY_QUOTA.used_bytes() >> 20,
+                            cap >> 20,
+                            log.refusals,
+                        );
+                    }
+                    return PolicyHeapAlloc::RefusedBudget;
+                }
+            } else if allow_budget_refusal {
                 if let Some(log) = refusal.log_refusal {
                     let suppressed = if log.suppressed > 0 {
                         format!(", {} suppressed", log.suppressed)
@@ -671,13 +1542,14 @@ pub(super) unsafe fn alloc_pool_heap_with_policy(
                         log.refusals,
                     );
                 }
-                return PoolHeapAlloc::RefusedBudget;
+                return PolicyHeapAlloc::RefusedBudget;
+            } else {
+                None
             }
-            None
         }
     };
     let desc = D3D12_HEAP_DESC {
-        SizeInBytes: alloc_bytes,
+        SizeInBytes: heap_bytes,
         Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
         Alignment: 0,
         // every kind of texture (resource heap tier 2: the only flags for both)
@@ -686,18 +1558,50 @@ pub(super) unsafe fn alloc_pool_heap_with_policy(
     let _driver = part(Part::Driver);
     let mut heap: Option<ID3D12Heap> = None;
     if let Err(e) = super::super::title_textures::own_work(|| dev.CreateHeap(&desc, &mut heap)) {
+        if emergency_claimed {
+            COARSE_EMERGENCY_QUOTA.release(heap_bytes);
+        }
         crate::xlog_warn!("D3D12.X: no video memory for more pages of title textures ({e})");
-        return PoolHeapAlloc::FailedOom;
+        return PolicyHeapAlloc::FailedOom;
     }
     match heap {
         Some(h) => {
             match reservation {
-                Some(r) => r.commit(alloc_bytes),
-                None => local_budget::note_default_alloc(dev, alloc_bytes),
+                Some(r) => r.commit(heap_bytes),
+                None => local_budget::note_default_alloc(dev, heap_bytes),
             }
-            PoolHeapAlloc::Heap(h)
+            if emergency_claimed {
+                let (_, allocs, _) = COARSE_EMERGENCY_QUOTA.snapshot();
+                if allocs <= 8 || allocs.is_power_of_two() {
+                    crate::xlog_info!(
+                        "D3D12.X: coarse-tail emergency heap #{allocs}: allocated {} MiB ({heap_pages} tiles; emergency used {}/{} MiB)",
+                        heap_bytes >> 20,
+                        COARSE_EMERGENCY_QUOTA.used_bytes() >> 20,
+                        resolved_coarse_emergency_cap_bytes() >> 20,
+                    );
+                }
+            }
+            PolicyHeapAlloc::Heap { heap: h, pages: heap_pages, emergency: emergency_claimed }
         }
-        None => PoolHeapAlloc::FailedOom,
+        None => {
+            if emergency_claimed {
+                COARSE_EMERGENCY_QUOTA.release(heap_bytes);
+            }
+            PolicyHeapAlloc::FailedOom
+        }
+    }
+}
+
+/// Allocate one default pool heap of `pool_pages` 64 KiB tiles for `Pages`.
+pub(super) unsafe fn alloc_pool_heap_with_policy(
+    dev: &ID3D12Device,
+    pool_pages: u32,
+    policy: PoolBudgetPolicy,
+) -> PoolHeapAlloc {
+    match alloc_pool_heap_policy_sized(dev, pool_pages, policy) {
+        PolicyHeapAlloc::Heap { heap, .. } => PoolHeapAlloc::Heap(heap),
+        PolicyHeapAlloc::RefusedBudget => PoolHeapAlloc::RefusedBudget,
+        PolicyHeapAlloc::FailedOom => PoolHeapAlloc::FailedOom,
     }
 }
 
@@ -719,6 +1623,7 @@ impl PoolHeaps {
         Self { slots: Vec::new(), free_slots: Vec::new(), live: 0 }
     }
 
+    #[cfg(test)]
     pub(super) fn len(&self) -> usize {
         self.live
     }
@@ -1283,7 +2188,7 @@ impl Pages {
             sampled_min_bytes,
             last_reclaim: std::time::Instant::now(),
             pools: PoolHeaps::new(),
-            pool: TilePool::new(),
+            pool: TilePool::with_coarse_reserve(resolved_coarse_reserve_tiles()),
             pages: std::collections::HashMap::new(),
             gpu_pages: HashSet::new(),
             extra_pages: std::collections::HashMap::new(),
@@ -1322,18 +2227,21 @@ impl Pages {
     /// Current target-pool slack including cooling tiles (`pools - active_pages - empty_heaps`,
     /// matching `memory_report`'s `target slack incl cooling`).
     pub(super) fn target_slack_bytes(&self) -> usize {
-        let pool_pages = self.pool_pages as usize;
-        let pools = self.pools.len().saturating_mul(pool_pages).saturating_mul(PAGE);
+        let mut pools_pages = 0usize;
+        let mut empty_pages = 0usize;
+        for (h, tiles) in self.pool.free_by_heap.iter().enumerate() {
+            if !self.pool.live.get(h).copied().unwrap_or(false) {
+                continue;
+            }
+            let cap = self.pool.heap_cap(h, self.pool_pages);
+            pools_pages = pools_pages.saturating_add(cap);
+            if tiles.len() == cap {
+                empty_pages = empty_pages.saturating_add(cap);
+            }
+        }
+        let pools = pools_pages.saturating_mul(PAGE);
         let active_pages = self.pages.len().saturating_add(self.extra_pages.len()).saturating_mul(PAGE);
-        let empty = self
-            .pool
-            .free_by_heap
-            .iter()
-            .zip(&self.pool.live)
-            .filter(|(tiles, live)| **live && tiles.len() == pool_pages)
-            .count()
-            .saturating_mul(pool_pages)
-            .saturating_mul(PAGE);
+        let empty = empty_pages.saturating_mul(PAGE);
         pools.saturating_sub(active_pages).saturating_sub(empty)
     }
 
@@ -1382,25 +2290,44 @@ impl Pages {
     }
 
     /// Reclaim completely empty pool heaps above `keep_spare` without draining unexpired cooling
-    /// tiles, preserving each heap's `evictable` class so failed retirement signalling can restore it.
+    /// tiles, preserving each heap's `evictable` class and exact size so failed retirement
+    /// signalling can restore it (including Layer 4C emergency quota accounting).
     pub(super) fn reclaim_empty_heaps_with_class(&mut self, keep_spare: usize) -> Vec<ReclaimedPoolHeap> {
-        let reclaimed_ids = self.pool.reclaim_empty_heaps_with_class(keep_spare, self.pool_pages);
-        let pool_bytes = self.pool_pages as u64 * PAGE as u64;
-        let mut dropped = Vec::with_capacity(reclaimed_ids.len());
-        for (idx, evictable) in reclaimed_ids {
+        self.pool.last_reclaimed_emergency.clear();
+        let reclaimed_meta = self.pool.reclaim_empty_heaps_with_meta(keep_spare, self.pool_pages);
+        let mut dropped = Vec::with_capacity(reclaimed_meta.len());
+        for (idx, evictable, cap_pages, was_emergency) in reclaimed_meta {
             if let Some(heap) = self.pools.take_heap(idx) {
-                dropped.push(ReclaimedPoolHeap { heap, bytes: pool_bytes, evictable });
+                let bytes = cap_pages as u64 * PAGE as u64;
+                if was_emergency {
+                    self.pool.last_reclaimed_emergency.push((heap.as_raw() as usize, bytes));
+                }
+                dropped.push(ReclaimedPoolHeap { heap, bytes, evictable });
             }
         }
         dropped
     }
 
     /// Restore pool heaps detached for retirement after a queue signal failure, keeping each heap's
-    /// exact `evictable` class and tile count intact.
+    /// exact `evictable` class, capacity, and Layer 4C emergency accounting intact.
     pub(super) fn restore_pool_heaps(&mut self, heaps: Vec<ReclaimedPoolHeap>) {
-        for ReclaimedPoolHeap { heap, evictable, .. } in heaps {
+        for ReclaimedPoolHeap { heap, bytes, evictable } in heaps {
+            let raw = heap.as_raw() as usize;
+            let pages = u32::try_from(bytes / PAGE as u64).ok().filter(|&p| p > 0).unwrap_or(self.pool_pages);
+            let was_emergency = if let Some(pos) = self
+                .pool
+                .last_reclaimed_emergency
+                .iter()
+                .position(|&(r, _)| r == raw)
+            {
+                let (_, emerg_bytes) = self.pool.last_reclaimed_emergency.swap_remove(pos);
+                let _ = COARSE_EMERGENCY_QUOTA.try_claim(emerg_bytes, u64::MAX);
+                true
+            } else {
+                false
+            };
             let slot = self.pools.push_heap(heap);
-            self.pool.add_heap_at(slot, self.pool_pages, evictable);
+            self.pool.add_heap_at_with_flags(slot, pages, evictable, was_emergency);
         }
     }
 
@@ -1751,6 +2678,17 @@ impl Pages {
         self.bind_range_with_raw_policy(dev, res, raw_va, va, console_bytes, total, sub, range, evictable, policy)
     }
 
+    /// High-bit tag in `Pages::extra_pages` key `(raw_va | PRIVATE_LEVEL_EXTRA_BIT, tile_idx)`
+    /// isolating CPU-owned lazy-level sampled textures (`!gpu_written && !aliases_gpu_pages`)
+    /// from global `Pages::pages` physical-home sharing and `rebind_target_phys`.
+    pub(super) const PRIVATE_LEVEL_EXTRA_BIT: usize = 1usize << (usize::BITS - 1);
+
+    /// Private `extra_pages` key for an isolated CPU-owned lazy-level sampled texture tile.
+    #[inline]
+    pub(super) const fn private_level_extra_key(raw_va: usize, tile_idx: usize) -> (usize, usize) {
+        (raw_va | Self::PRIVATE_LEVEL_EXTRA_BIT, tile_idx)
+    }
+
     /// `bind_range` preserving `raw_va`, with explicit [`PoolBudgetPolicy`] control.
     #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn bind_range_with_raw_policy(
@@ -1758,13 +2696,49 @@ impl Pages {
         console_bytes: Option<u64>, total: u32, sub: u32, range: std::ops::Range<usize>, evictable: bool,
         policy: PoolBudgetPolicy,
     ) -> BindOutcome {
-        let Some((first, own)) = (total > 0).then(|| owned_pages(va, console_bytes, total as usize)).flatten() else {
+        self.bind_range_inner(dev, res, raw_va, va, console_bytes, total, sub, range, evictable, policy, false)
+    }
+
+    /// Bind `range` of an isolated CPU-owned lazy-level sampled texture into private `extra_pages`
+    /// keys `(raw_va | PRIVATE_LEVEL_EXTRA_BIT, tile_idx)`, completely bypassing global
+    /// `self.pages[phys_key]` physical-home sharing and `resolve_title_page_homes_for`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn bind_range_private_with_policy(
+        &mut self, dev: &ID3D12Device, res: &ID3D12Resource, raw_va: usize, va: usize,
+        console_bytes: Option<u64>, total: u32, sub: u32, range: std::ops::Range<usize>, evictable: bool,
+        policy: PoolBudgetPolicy,
+    ) -> BindOutcome {
+        self.bind_range_inner(dev, res, raw_va, va, console_bytes, total, sub, range, evictable, policy, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn bind_range_inner(
+        &mut self, dev: &ID3D12Device, res: &ID3D12Resource, raw_va: usize, va: usize,
+        console_bytes: Option<u64>, total: u32, sub: u32, range: std::ops::Range<usize>, evictable: bool,
+        policy: PoolBudgetPolicy, private_extra: bool,
+    ) -> BindOutcome {
+        if total == 0 {
             return BindOutcome::Failed;
-        };
-        let raw_first = if raw_va == va {
-            first
+        }
+        let (first, own, raw_first) = if private_extra {
+            (0usize, 0usize, 0usize)
         } else {
-            owned_pages(raw_va, console_bytes, total as usize).map_or(first, |(rf, _)| rf)
+            let Some((first, own)) = owned_pages(va, console_bytes, total as usize) else {
+                return BindOutcome::Failed;
+            };
+            let raw_first = if raw_va == va {
+                first
+            } else {
+                owned_pages(raw_va, console_bytes, total as usize).map_or(first, |(rf, _)| rf)
+            };
+            (first, own, raw_first)
+        };
+        let extra_key = |i: usize| {
+            if private_extra {
+                Self::private_level_extra_key(raw_va, i)
+            } else {
+                (va, i)
+            }
         };
         let now = std::time::Instant::now();
         let slack_over_cap = self.target_slack_over_cap();
@@ -1786,9 +2760,13 @@ impl Pages {
         // GPU-view mappings to each physical page's immutable home address so transient
         // render-graph targets sharing physical pages at distinct virtual addresses share the same
         // 64 KiB VRAM tiles instead of duplicating video memory.
+        // Isolated CPU-owned lazy-level sampled textures (`private_extra == true`) skip this and
+        // live strictly in `extra_pages[(raw_va | PRIVATE_LEVEL_EXTRA_BIT, tile_idx)]` because PC
+        // `GetResourceTiling` tile indices (mip 0 first) do not match Console GFX10 byte order
+        // (packed mip tail first).
         let own_lo = range.start.min(own);
         let own_hi = range.end.min(own);
-        let phys_keys = if own_lo < own_hi {
+        let phys_keys = if !private_extra && own_lo < own_hi {
             within(Part::Homes, || {
                 crate::hle::kernelx::resolve_title_page_homes_for(
                     raw_first + own_lo * PAGE,
@@ -1824,7 +2802,7 @@ impl Pages {
                 }
                 hit
             } else {
-                self.extra_pages.get(&(va, i)).map(|p| p.tile.0)
+                self.extra_pages.get(&extra_key(i)).map(|p| p.tile.0)
             };
             match existing {
                 Some(h) if preferred.is_none() => preferred = Some(h),
@@ -1854,31 +2832,35 @@ impl Pages {
         } else {
             TilePool::STEADY_PACK_HEAPS
         };
-        let Some(fresh) = pool.take_batch_with_pack_limit(
+        let protect_coarse_reserve = evictable == track_priority;
+        let Some(fresh) = pool.take_batch_with_policy(
             missing,
             preferred,
             evictable,
             now,
             pool_pages,
             max_pack_heaps,
+            policy,
+            protect_coarse_reserve,
             || {
-            match alloc_pool_heap_with_policy(dev, pool_pages, policy) {
-                PoolHeapAlloc::Heap(heap) => {
-                    if track_priority {
-                        pending_priorities.push((heap.clone(), priority_tier));
+                match alloc_pool_heap_policy_sized(dev, pool_pages, policy) {
+                    PolicyHeapAlloc::Heap { heap, pages, emergency } => {
+                        if track_priority {
+                            pending_priorities.push((heap.clone(), priority_tier));
+                        }
+                        Some((pools.push_heap(heap), pages, emergency))
                     }
-                    Some(pools.push_heap(heap))
+                    PolicyHeapAlloc::RefusedBudget => {
+                        alloc_fail = BindOutcome::RefusedBudget;
+                        None
+                    }
+                    PolicyHeapAlloc::FailedOom => {
+                        alloc_fail = BindOutcome::Failed;
+                        None
+                    }
                 }
-                PoolHeapAlloc::RefusedBudget => {
-                    alloc_fail = BindOutcome::RefusedBudget;
-                    None
-                }
-                PoolHeapAlloc::FailedOom => {
-                    alloc_fail = BindOutcome::Failed;
-                    None
-                }
-            }
-        }) else {
+            },
+        ) else {
             return alloc_fail;
         };
         let mut fresh_iter = fresh.into_iter();
@@ -1904,7 +2886,7 @@ impl Pages {
                 used.push(a);
                 t
             } else {
-                let k = (va, i);
+                let k = extra_key(i);
                 let t = match self.extra_pages.get_mut(&k) {
                     Some(p) => {
                         p.users += 1;
@@ -2028,6 +3010,7 @@ pub(in crate::hle::d3d12x) struct EmptyFreePoolGuard {
     saved_free: Vec<(usize, Vec<u32>)>,
     saved_cooling: std::collections::VecDeque<CoolingEntry>,
     saved_fenced_cooling: usize,
+    saved_coarse_reserve: [Vec<Tile>; 2],
 }
 
 #[cfg(test)]
@@ -2044,6 +3027,9 @@ impl Drop for EmptyFreePoolGuard {
             }
             p.pool.cooling.extend(self.saved_cooling.drain(..));
             p.pool.fenced_cooling += self.saved_fenced_cooling;
+            for cls in 0..2 {
+                p.pool.coarse_reserve[cls].extend(self.saved_coarse_reserve[cls].drain(..));
+            }
         }
     }
 }
@@ -2053,6 +3039,7 @@ pub(in crate::hle::d3d12x) fn drain_empty_pools_for_test(dev: usize) -> EmptyFre
     let mut saved_free = Vec::new();
     let mut saved_cooling = std::collections::VecDeque::new();
     let mut saved_fenced_cooling = 0usize;
+    let mut saved_coarse_reserve = [Vec::new(), Vec::new()];
     let mut g = PAGES.lock().unwrap();
     if let Some(p) = g.get_mut(&dev).and_then(|p| p.as_mut()) {
         sweep_idle_before(&mut p.idle, &mut p.pages, &mut p.extra_pages, &mut p.pool.cooling, std::time::Instant::now());
@@ -2064,8 +3051,9 @@ pub(in crate::hle::d3d12x) fn drain_empty_pools_for_test(dev: usize) -> EmptyFre
         p.pool.free_total = 0;
         saved_cooling = std::mem::take(&mut p.pool.cooling);
         saved_fenced_cooling = std::mem::take(&mut p.pool.fenced_cooling);
+        saved_coarse_reserve = std::mem::take(&mut p.pool.coarse_reserve);
     }
-    EmptyFreePoolGuard { dev, saved_free, saved_cooling, saved_fenced_cooling }
+    EmptyFreePoolGuard { dev, saved_free, saved_cooling, saved_fenced_cooling, saved_coarse_reserve }
 }
 
 /// The page mapping value `queue` was last made to wait for on `dev` (`before_execute`).
@@ -2193,10 +3181,19 @@ pub(in crate::hle::d3d12x) fn page_bytes_for(device: usize) -> (usize, usize, us
     let g = PAGES.lock().unwrap();
     let Some(Some(p)) = g.get(&device) else { return (0, 0, 0) };
     let pages = p.pages.len().saturating_add(p.extra_pages.len()).saturating_mul(PAGE);
-    let pools = p.pools.len().saturating_mul(p.pool_pages as usize).saturating_mul(PAGE);
-    let empty = p.pool.free_by_heap.iter().zip(&p.pool.live)
-        .filter(|(tiles, live)| **live && tiles.len() == p.pool_pages as usize).count();
-    (pages, pools, empty.saturating_mul(p.pool_pages as usize).saturating_mul(PAGE))
+    let mut pools_pages = 0usize;
+    let mut empty_pages = 0usize;
+    for (h, tiles) in p.pool.free_by_heap.iter().enumerate() {
+        if !p.pool.live.get(h).copied().unwrap_or(false) {
+            continue;
+        }
+        let cap = p.pool.heap_cap(h, p.pool_pages);
+        pools_pages = pools_pages.saturating_add(cap);
+        if tiles.len() == cap {
+            empty_pages = empty_pages.saturating_add(cap);
+        }
+    }
+    (pages, pools_pages.saturating_mul(PAGE), empty_pages.saturating_mul(PAGE))
 }
 
 #[cfg(test)]
@@ -2384,8 +3381,625 @@ pub fn lazy_texture_breakdown() -> Option<String> {
 pub fn page_bytes() -> (usize, usize) {
     let g = PAGES.lock().unwrap();
     g.values().flatten().fold((0, 0), |(used, pools), p| {
-        (used + (p.pages.len() + p.extra_pages.len()) * PAGE, pools + p.pools.len() * p.pool_pages as usize * PAGE)
+        let cap_pages: usize = p
+            .pool
+            .live
+            .iter()
+            .enumerate()
+            .filter(|&(_, &live)| live)
+            .map(|(h, _)| p.pool.heap_cap(h, p.pool_pages))
+            .sum();
+        (used + (p.pages.len() + p.extra_pages.len()) * PAGE, pools + cap_pages * PAGE)
     })
+}
+
+/// Temporary COM objects held alive until a draining-pool compaction copy fence completes.
+#[allow(dead_code)]
+struct PendingCompactionDrop {
+    fence: CoolingFence,
+    resources: Vec<ID3D12Resource>,
+    alloc: Option<ID3D12CommandAllocator>,
+    list: Option<ID3D12GraphicsCommandList>,
+}
+
+unsafe impl Send for PendingCompactionDrop {}
+
+static PENDING_COMPACTION_DROPS: Mutex<Vec<PendingCompactionDrop>> = Mutex::new(Vec::new());
+static PENDING_COMPACTION_DROPS_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static COMPACT_IN_FLIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static LAST_COMPACT_AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+/// Draining-pool compaction telemetry: `[0]` heaps evacuated, `[1]` tiles migrated, `[2]` heap bytes freed.
+static COMPACTION_STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+#[allow(dead_code)]
+pub(super) fn compaction_stats_snapshot() -> (u64, u64, u64) {
+    (
+        COMPACTION_STATS[0].load(std::sync::atomic::Ordering::Relaxed),
+        COMPACTION_STATS[1].load(std::sync::atomic::Ordering::Relaxed),
+        COMPACTION_STATS[2].load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+/// Drop any temporary draining-pool compaction COM objects whose `CoolingFence` has completed on
+/// the GPU, strictly outside every mutex.
+pub(super) fn drain_completed_compaction_drops() {
+    if PENDING_COMPACTION_DROPS_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return;
+    }
+    let taken = {
+        let mut g = PENDING_COMPACTION_DROPS.lock().unwrap_or_else(|e| e.into_inner());
+        let v = std::mem::take(&mut *g);
+        PENDING_COMPACTION_DROPS_COUNT.store(0, std::sync::atomic::Ordering::Release);
+        v
+    };
+    let mut still_pending = Vec::new();
+    let mut done = Vec::new();
+    for item in taken {
+        if item.fence.is_complete() {
+            done.push(item);
+        } else {
+            still_pending.push(item);
+        }
+    }
+    if !still_pending.is_empty() {
+        let mut g = PENDING_COMPACTION_DROPS.lock().unwrap_or_else(|e| e.into_inner());
+        g.extend(still_pending);
+        PENDING_COMPACTION_DROPS_COUNT.store(g.len(), std::sync::atomic::Ordering::Release);
+    }
+    drop(done);
+}
+
+/// Outcome of one draining-pool compaction pass.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(super) struct CompactionOutcome {
+    pub(super) heaps_evacuated: u64,
+    pub(super) tiles_migrated: u64,
+    pub(super) bytes_reclaimable: u64,
+}
+
+struct CompactGroupPlan {
+    key: usize,
+    adopted: bool,
+    group_idx: usize,
+    sub: u32,
+    levels_range: std::ops::Range<u32>,
+    old_tiles: Vec<Tile>,
+    own_keys: Vec<usize>,
+    extra_keys: Vec<(usize, usize)>,
+}
+
+/// Safe draining-pool compaction (`UCL_VRAM_COMPACT=1`): finds fragmented local pools (`>= 75%`
+/// free, `0 < live_tiles <= 64`) whose remaining live tiles belong exclusively to cold, single-owner,
+/// read-only mapped `Levels` textures, migrates those tiles into denser existing pools via shadow
+/// `COMMON`-state reserved resources (`CopyTextureRegion`) + `UpdateTileMappings` on `pages.queue`,
+/// locks the drained heap against re-allocation, and stamps its old tiles behind a GPU `CoolingFence`
+/// so the emptied heap seals back to the OS without concurrent tile hazards or premature frees.
+pub(super) unsafe fn compact_draining_pools(dev: &ID3D12Device, dev_key: usize) -> CompactionOutcome {
+    drain_completed_compaction_drops();
+    if !super::compact_enabled() || dev.GetDeviceRemovedReason().is_err() {
+        return CompactionOutcome::default();
+    }
+    if COMPACT_IN_FLIGHT
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return CompactionOutcome::default();
+    }
+    struct InFlightGuard;
+    impl Drop for InFlightGuard {
+        fn drop(&mut self) {
+            COMPACT_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+    let _in_flight = InFlightGuard;
+
+    let now = std::time::Instant::now();
+    {
+        let mut last = LAST_COMPACT_AT.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|t| now.saturating_duration_since(t) < COMPACT_MIN_INTERVAL) {
+            return CompactionOutcome::default();
+        }
+        *last = Some(now);
+    }
+
+    let mut outcome = CompactionOutcome::default();
+    for _ in 0..COMPACT_MAX_HEAPS_PER_PASS {
+        if dev.GetDeviceRemovedReason().is_err() {
+            break;
+        }
+        match compact_one_draining_heap(dev, dev_key, now) {
+            Some((migrated, heap_bytes)) => {
+                outcome.heaps_evacuated += 1;
+                outcome.tiles_migrated = outcome.tiles_migrated.saturating_add(migrated as u64);
+                outcome.bytes_reclaimable = outcome.bytes_reclaimable.saturating_add(heap_bytes);
+            }
+            None => break,
+        }
+    }
+    if outcome.heaps_evacuated > 0 {
+        let total_heaps = COMPACTION_STATS[0].fetch_add(outcome.heaps_evacuated, std::sync::atomic::Ordering::Relaxed)
+            + outcome.heaps_evacuated;
+        let total_tiles = COMPACTION_STATS[1].fetch_add(outcome.tiles_migrated, std::sync::atomic::Ordering::Relaxed)
+            + outcome.tiles_migrated;
+        let total_bytes = COMPACTION_STATS[2].fetch_add(outcome.bytes_reclaimable, std::sync::atomic::Ordering::Relaxed)
+            + outcome.bytes_reclaimable;
+        if total_heaps <= 8 || total_heaps.is_power_of_two() {
+            crate::xlog_info!(
+                "D3D12.X: draining-pool compaction: evacuated {} heap(s) ({} tiles -> {} MiB reclaimable; cumulative {} heaps, {} tiles, {} MiB)",
+                outcome.heaps_evacuated,
+                outcome.tiles_migrated,
+                outcome.bytes_reclaimable >> 20,
+                total_heaps,
+                total_tiles,
+                total_bytes >> 20,
+            );
+        }
+    }
+    outcome
+}
+
+unsafe fn compact_one_draining_heap(
+    dev: &ID3D12Device,
+    dev_key: usize,
+    now: std::time::Instant,
+) -> Option<(usize, u64)> {
+    let now_ms = live_evict_clock_ms();
+
+    // Step 1: Under `PAGES`, pick the cheapest draining candidate heap whose EVERY live page
+    // belongs exclusively to a cold, single-owner, read-only mapped `Levels` group.
+    let (candidate, plans, mut unadopted_leased, adopted_keys) = {
+        let mut g = lock_pages();
+        let pages = g.get_mut(&dev_key)?.as_mut()?;
+        pages.pool.drain_cooling(now);
+        let candidates = pages.pool.draining_compaction_candidates(pages.pool_pages);
+        let mut chosen = None;
+        for cand in candidates {
+            let src_h = cand.heap;
+            let mut own_in_heap: HashSet<usize> = HashSet::new();
+            let mut extra_in_heap: HashSet<(usize, usize)> = HashSet::new();
+            let mut migratable = true;
+            for (&pk, pg) in &pages.pages {
+                if pg.tile.0 == src_h {
+                    if pg.users != 1 || pg.idle_since.is_some() || pages.gpu_pages.contains(&pk) {
+                        migratable = false;
+                        break;
+                    }
+                    own_in_heap.insert(pk);
+                }
+            }
+            if !migratable {
+                continue;
+            }
+            for (&ek, pg) in &pages.extra_pages {
+                if pg.tile.0 == src_h {
+                    if pg.users != 1 || pg.idle_since.is_some() {
+                        migratable = false;
+                        break;
+                    }
+                    extra_in_heap.insert(ek);
+                }
+            }
+            if !migratable || (own_in_heap.is_empty() && extra_in_heap.is_empty()) {
+                continue;
+            }
+            if own_in_heap.len().saturating_add(extra_in_heap.len()) != cand.live_tiles {
+                continue;
+            }
+            let mut plans: Vec<CompactGroupPlan> = Vec::new();
+            let mut covered_own = 0usize;
+            let mut covered_extra = 0usize;
+            for (&key, t) in &pages.targets {
+                if !t.mapped || pages.mapped_dirty.contains(&key) {
+                    continue;
+                }
+                if t.used.iter().any(|pk| own_in_heap.contains(pk))
+                    || t.used_extra.iter().any(|ek| extra_in_heap.contains(ek))
+                {
+                    migratable = false;
+                    break;
+                }
+                let Some(lv) = t.levels.as_ref() else { continue };
+                let touches = lv.group_tiles.iter().any(|(u, ue)| {
+                    u.iter().any(|pk| own_in_heap.contains(pk)) || ue.iter().any(|ek| extra_in_heap.contains(ek))
+                });
+                if !touches {
+                    continue;
+                }
+                if lv.gpu_written
+                    || lv.owed != 0
+                    || lv.pending_evict_cutoff != 0
+                    || lv.width == 0
+                    || lv.height == 0
+                    || now_ms.saturating_sub(lv.last_activity_ms) < COMPACT_MIN_COLD_MS
+                {
+                    migratable = false;
+                    break;
+                }
+                let meta = pages.target_meta(key, t.va);
+                for (k, grp) in lv.groups.iter().enumerate() {
+                    if !grp.3 {
+                        continue;
+                    }
+                    let (ref u, ref ue) = lv.group_tiles[k];
+                    let own_hits = u.iter().filter(|pk| own_in_heap.contains(pk)).count();
+                    let extra_hits = ue.iter().filter(|ek| extra_in_heap.contains(ek)).count();
+                    if own_hits == 0 && extra_hits == 0 {
+                        continue;
+                    }
+                    let mut old_tiles = Vec::with_capacity(u.len() + ue.len());
+                    for &pk in u {
+                        let Some(pg) = pages.pages.get(&pk) else {
+                            migratable = false;
+                            break;
+                        };
+                        old_tiles.push(pg.tile);
+                    }
+                    if !migratable {
+                        break;
+                    }
+                    for &ek in ue {
+                        let Some(pg) = pages.extra_pages.get(&ek) else {
+                            migratable = false;
+                            break;
+                        };
+                        old_tiles.push(pg.tile);
+                    }
+                    if !migratable || old_tiles.len() != grp.2 as usize {
+                        migratable = false;
+                        break;
+                    }
+                    covered_own += own_hits;
+                    covered_extra += extra_hits;
+                    plans.push(CompactGroupPlan {
+                        key,
+                        adopted: meta.adopted,
+                        group_idx: k,
+                        sub: grp.0,
+                        levels_range: lv.levels_of(k),
+                        old_tiles,
+                        own_keys: u.clone(),
+                        extra_keys: ue.clone(),
+                    });
+                }
+                if !migratable {
+                    break;
+                }
+            }
+            if !migratable
+                || covered_own != own_in_heap.len()
+                || covered_extra != extra_in_heap.len()
+                || plans.is_empty()
+            {
+                continue;
+            }
+            let mut unadopted: HashMap<usize, ID3D12Resource> = HashMap::new();
+            let mut adopted: Vec<usize> = Vec::new();
+            let mut lease_ok = true;
+            for p in &plans {
+                if !p.adopted {
+                    if !unadopted.contains_key(&p.key) {
+                        let raw = p.key as *mut c_void;
+                        if let Some(res) = ID3D12Resource::from_raw_borrowed(&raw).cloned() {
+                            unadopted.insert(p.key, res);
+                        } else {
+                            lease_ok = false;
+                            break;
+                        }
+                    }
+                } else if !adopted.contains(&p.key) {
+                    adopted.push(p.key);
+                }
+            }
+            if lease_ok {
+                chosen = Some((cand, plans, unadopted, adopted));
+                break;
+            }
+        }
+        chosen?
+    };
+
+    // Step 2: Strictly outside `PAGES`, lease adopted COM targets and create shadow `COMMON`-state
+    // reserved resources + direct command allocator/list for the tile copy.
+    for (k, res) in lease_adopted_page_targets(&adopted_keys) {
+        unadopted_leased.insert(k, res);
+    }
+    if plans.iter().any(|p| !unadopted_leased.contains_key(&p.key)) || dev.GetDeviceRemovedReason().is_err() {
+        drop(unadopted_leased);
+        return None;
+    }
+
+    let mut shadows: HashMap<usize, (ID3D12Resource, ID3D12Resource)> = HashMap::new();
+    for p in &plans {
+        let res = &unadopted_leased[&p.key];
+        let mut rdesc = res.GetDesc();
+        if rdesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            || rdesc.DepthOrArraySize != 1
+            || rdesc.SampleDesc.Count != 1
+            || rdesc.MipLevels == 0
+            || p.levels_range.end > rdesc.MipLevels as u32
+        {
+            drop(shadows);
+            drop(unadopted_leased);
+            return None;
+        }
+        if shadows.contains_key(&p.key) {
+            continue;
+        }
+        rdesc.Layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE;
+        rdesc.Flags = D3D12_RESOURCE_FLAG_NONE;
+        let Ok(tmp_src) = super::super::real::native_create_reserved_resource(
+            dev,
+            &rdesc,
+            D3D12_RESOURCE_STATE_COMMON.0 as u32,
+        ) else {
+            drop(shadows);
+            drop(unadopted_leased);
+            return None;
+        };
+        let Ok(tmp_dst) = super::super::real::native_create_reserved_resource(
+            dev,
+            &rdesc,
+            D3D12_RESOURCE_STATE_COMMON.0 as u32,
+        ) else {
+            drop(shadows);
+            drop(unadopted_leased);
+            return None;
+        };
+        shadows.insert(p.key, (tmp_src, tmp_dst));
+    }
+
+    let alloc: ID3D12CommandAllocator = match super::super::title_textures::own_work(|| {
+        dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+    }) {
+        Ok(a) => a,
+        Err(_) => {
+            drop(shadows);
+            drop(unadopted_leased);
+            return None;
+        }
+    };
+    let list: ID3D12GraphicsCommandList = match super::super::title_textures::own_work(|| {
+        dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+    }) {
+        Ok(l) => l,
+        Err(_) => {
+            drop(alloc);
+            drop(shadows);
+            drop(unadopted_leased);
+            return None;
+        }
+    };
+
+    // Step 3: Re-lock `PAGES`, revalidate all invariants atomically, allocate destination tiles in
+    // denser pools, copy via shadow `COMMON` reserved resources, remap live targets, and lock the
+    // evacuated heap behind a GPU `CoolingFence`.
+    let (migrated_result, pending_drop) = {
+        let mut g = lock_pages();
+        let Some(Some(pages)) = g.get_mut(&dev_key) else {
+            drop(g);
+            drop(list);
+            drop(alloc);
+            drop(shadows);
+            drop(unadopted_leased);
+            return None;
+        };
+        let src_h = candidate.heap;
+        let src_idx = src_h as usize;
+        let still_valid = pages.pool.live.get(src_idx).copied().unwrap_or(false)
+            && !pages.pool.heap_draining_locked.get(src_idx).copied().unwrap_or(false)
+            && !pages.pool.cooling.iter().any(|e| e.0.0 == src_h)
+            && pages
+                .pool
+                .denser_free_tiles_for_class(candidate.evictable, src_idx, pages.pool_pages)
+                >= candidate.live_tiles
+            && plans.iter().all(|p| {
+                let Some(t) = pages.targets.get(&p.key) else { return false };
+                if !t.mapped || pages.mapped_dirty.contains(&p.key) {
+                    return false;
+                }
+                let Some(lv) = t.levels.as_ref() else { return false };
+                if lv.gpu_written || lv.owed != 0 || lv.pending_evict_cutoff != 0 {
+                    return false;
+                }
+                let Some(grp) = lv.groups.get(p.group_idx) else { return false };
+                if !grp.3 {
+                    return false;
+                }
+                let (ref u, ref ue) = lv.group_tiles[p.group_idx];
+                if u != &p.own_keys || ue != &p.extra_keys {
+                    return false;
+                }
+                let mut idx = 0usize;
+                for &pk in u {
+                    if pages.pages.get(&pk).is_none_or(|pg| pg.users != 1 || pg.tile != p.old_tiles[idx]) {
+                        return false;
+                    }
+                    idx += 1;
+                }
+                for &ek in ue {
+                    if pages.extra_pages.get(&ek).is_none_or(|pg| pg.users != 1 || pg.tile != p.old_tiles[idx]) {
+                        return false;
+                    }
+                    idx += 1;
+                }
+                true
+            });
+        if !still_valid || dev.GetDeviceRemovedReason().is_err() {
+            drop(g);
+            drop(list);
+            drop(alloc);
+            drop(shadows);
+            drop(unadopted_leased);
+            return None;
+        }
+        let Some(dst_tiles) = pages.pool.take_from_denser_pools(
+            candidate.live_tiles,
+            candidate.evictable,
+            src_idx,
+            pages.pool_pages,
+        ) else {
+            drop(g);
+            drop(list);
+            drop(alloc);
+            drop(shadows);
+            drop(unadopted_leased);
+            return None;
+        };
+
+        // Record `CopyTextureRegion` on shadow resources before mutating live mappings.
+        let mut dst_iter = dst_tiles.iter().copied();
+        let mut group_new_tiles: Vec<Vec<Tile>> = Vec::with_capacity(plans.len());
+        let mut old_tiles_to_cool: Vec<Tile> = Vec::with_capacity(candidate.live_tiles);
+        let mut page_updates: Vec<(PageKey, Tile)> = Vec::with_capacity(candidate.live_tiles);
+        for p in &plans {
+            let mut new_tiles = Vec::with_capacity(p.old_tiles.len());
+            let own_len = p.own_keys.len();
+            for (idx, &tile) in p.old_tiles.iter().enumerate() {
+                if tile.0 == src_h {
+                    let Some(new_tile) = dst_iter.next() else {
+                        pages.pool.return_tiles(&dst_tiles);
+                        drop(g);
+                        drop(list);
+                        drop(alloc);
+                        drop(shadows);
+                        drop(unadopted_leased);
+                        return None;
+                    };
+                    old_tiles_to_cool.push(tile);
+                    let pk = if idx < own_len {
+                        PageKey::Own(p.own_keys[idx])
+                    } else {
+                        let ek = p.extra_keys[idx - own_len];
+                        PageKey::Extra(ek.0, ek.1)
+                    };
+                    page_updates.push((pk, new_tile));
+                    new_tiles.push(new_tile);
+                } else {
+                    new_tiles.push(tile);
+                }
+            }
+            group_new_tiles.push(new_tiles);
+        }
+
+        // Map shadow source/destination reserved resources and record subresource copies.
+        for (p, new_tiles) in plans.iter().zip(&group_new_tiles) {
+            let (ref tmp_src, ref tmp_dst) = shadows[&p.key];
+            pages.map(tmp_src, p.sub, &p.old_tiles);
+            pages.map(tmp_dst, p.sub, new_tiles);
+            for sub in p.levels_range.clone() {
+                let mut src_loc = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::ManuallyDrop::new(Some(tmp_src.clone())),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub },
+                };
+                let mut dst_loc = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::ManuallyDrop::new(Some(tmp_dst.clone())),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub },
+                };
+                list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None);
+                std::mem::ManuallyDrop::drop(&mut dst_loc.pResource);
+                std::mem::ManuallyDrop::drop(&mut src_loc.pResource);
+            }
+        }
+        let closed_cmd: Option<ID3D12CommandList> = list.Close().ok().and_then(|_| list.cast().ok());
+        match closed_cmd {
+            Some(cmd) => {
+                super::super::real::native_queue_execute(&pages.queue, &cmd);
+                drop(cmd);
+                // Switch live resources onto the populated destination tiles (strictly ordered
+                // AFTER `CopyTextureRegion` on `pages.queue`).
+                for (p, new_tiles) in plans.iter().zip(&group_new_tiles) {
+                    let res = &unadopted_leased[&p.key];
+                    pages.map(res, p.sub, new_tiles);
+                }
+                for (pk, new_tile) in page_updates {
+                    match pk {
+                        PageKey::Own(a) => {
+                            if let Some(pg) = pages.pages.get_mut(&a) {
+                                pg.tile = new_tile;
+                            }
+                        }
+                        PageKey::Extra(va, idx) => {
+                            if let Some(pg) = pages.extra_pages.get_mut(&(va, idx)) {
+                                pg.tile = new_tile;
+                            }
+                        }
+                    }
+                }
+                pages.value += 1;
+                bump_submit_work_gen();
+                let signaled = super::super::real::native_queue_signal(&pages.queue, &pages.fence, pages.value).is_ok();
+                let copy_mark = signaled.then(|| (pages.fence.clone(), pages.value));
+                let copy_fence = CoolingFence::from_pages_fence(&pages.fence, pages.value);
+                pages.pool.lock_draining_heap(src_h);
+                let shadow_res: Vec<ID3D12Resource> = shadows.into_values().flat_map(|(a, b)| [a, b]).collect();
+                let pd = PendingCompactionDrop {
+                    fence: copy_fence,
+                    resources: shadow_res,
+                    alloc: Some(alloc),
+                    list: Some(list),
+                };
+                let heap_bytes = candidate.capacity as u64 * PAGE as u64;
+                (
+                    Some((old_tiles_to_cool, copy_mark, heap_bytes)),
+                    Some(pd),
+                )
+            }
+            None => {
+                // `tmp_src`/`tmp_dst` already received `UpdateTileMappings`; hold them behind
+                // `pages.fence` and roll back `dst_tiles` (zero live resources were mutated).
+                pages.pool.return_tiles(&dst_tiles);
+                let fence = CoolingFence::from_pages_fence(&pages.fence, pages.value);
+                let shadow_res: Vec<ID3D12Resource> = shadows.into_values().flat_map(|(a, b)| [a, b]).collect();
+                let pd = PendingCompactionDrop {
+                    fence,
+                    resources: shadow_res,
+                    alloc: Some(alloc),
+                    list: Some(list),
+                };
+                (None, Some(pd))
+            }
+        }
+    };
+    if let Some(pd) = pending_drop {
+        let mut g = PENDING_COMPACTION_DROPS.lock().unwrap_or_else(|e| e.into_inner());
+        g.push(pd);
+        PENDING_COMPACTION_DROPS_COUNT.store(g.len(), std::sync::atomic::Ordering::Release);
+    }
+    let out = if let Some((old_tiles_to_cool, copy_mark, heap_bytes)) = migrated_result {
+        let migrated_len = old_tiles_to_cool.len();
+        // Signal every active/retiring title queue strictly outside `PAGES` so evacuated old tiles
+        // cannot be reused (nor `src_h` reclaimed) until BOTH `pages.queue`'s copy/remap AND every
+        // in-flight title queue that may have read the old tiles have completed on the GPU.
+        let combined_fence = match (copy_mark, signal_device_queues_cooling_fences(dev, dev_key)) {
+            (Some(cm), Some(mut qmarks)) => {
+                qmarks.push(cm);
+                Some(CoolingFence::from_fences(qmarks))
+            }
+            _ => None,
+        };
+        let mut g = lock_pages();
+        if let Some(Some(pages)) = g.get_mut(&dev_key) {
+            for old_tile in old_tiles_to_cool {
+                match combined_fence.as_ref() {
+                    Some(f) => pages.pool.push_cooling_fenced(old_tile, now, f.clone()),
+                    None => pages.pool.push_cooling(old_tile, now),
+                }
+            }
+        }
+        Some((migrated_len, heap_bytes))
+    } else {
+        None
+    };
+    drop(unadopted_leased);
+    out
 }
 
 #[cfg(test)]

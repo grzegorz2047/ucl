@@ -1559,6 +1559,25 @@ unsafe fn fill_late_castable_srv_desc(
     Some(v)
 }
 
+/// Internal `vram::note_touch` bit (`vram::levels::TOUCH_UNTRACKED_SRV`) marking a texture as
+/// having an untracked SRV escape hatch so Layer 4B live fine-mip eviction fails closed on it.
+const UNTRACKED_SRV_TOUCH_BIT: u8 = 1 << 7;
+
+#[inline]
+fn mark_vram_untracked_srv(resource: usize) {
+    if resource != 0 {
+        super::super::vram::note_touch(resource, UNTRACKED_SRV_TOUCH_BIT);
+    }
+}
+
+#[inline]
+unsafe fn is_texture_srv_desc(desc: *const D3D12_SHADER_RESOURCE_VIEW_DESC) -> bool {
+    desc.as_ref().is_none_or(|v| {
+        v.ViewDimension != D3D12_SRV_DIMENSION_BUFFER
+            && v.ViewDimension != D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE
+    })
+}
+
 unsafe fn dev_create_srv_inner(
     this: *mut c_void,
     res: *mut c_void,
@@ -1598,9 +1617,16 @@ unsafe fn dev_create_srv_inner(
     }
     let desc = copy.as_ref().map_or(desc, |c| c as *const _);
     let Some(slot) = super::super::console_heap::slot(cpu) else {
+        let tex_srv = is_texture_srv_desc(desc);
+        if tex_srv {
+            mark_vram_untracked_srv(res as usize);
+        }
         pin_srv_and_consume_lease(res as usize, view_at::PinFlags::NO_CONSOLE_SLOT, &mut lease);
         let held_real = super::super::vram::materialize_deferred(res as usize, false, super::super::vram::MaterializeWhy::View);
         let pc_res = held_real.as_ref().map_or(res, |r| r.as_raw());
+        if tex_srv && pc_res != res {
+            mark_vram_untracked_srv(pc_res as usize);
+        }
         let desc_real = held_real.as_ref().or(materialized_res.as_ref());
         if castable_fmt.is_none() {
             castable_fmt = super::super::vram::castable_alias_format(res as usize);
@@ -1629,10 +1655,19 @@ unsafe fn dev_create_srv_inner(
     // and materialize deferred textures upfront.
     let mut non_shared_alias_desc: Option<D3D12_SHADER_RESOURCE_VIEW_DESC> = None;
     let desc = if slot.shared_srv == 0 {
+        let tex_srv = is_texture_srv_desc(desc);
+        if tex_srv {
+            mark_vram_untracked_srv(res as usize);
+        }
         pin_srv_and_consume_lease(res as usize, view_at::PinFlags::NON_SHARED_SLOT, &mut lease);
         if super::super::vram::is_deferred(res as usize) {
             if let Some(real) = super::super::vram::materialize_deferred(res as usize, false, super::super::vram::MaterializeWhy::View) {
                 materialized_res = Some(real);
+            }
+            if tex_srv {
+                if let Some(ref real) = materialized_res {
+                    mark_vram_untracked_srv(real.as_raw() as usize);
+                }
             }
             if castable_fmt.is_none() {
                 castable_fmt = super::super::vram::castable_alias_format(res as usize);
@@ -1665,6 +1700,7 @@ unsafe fn dev_create_srv_inner(
     let may_track_res = !res.is_null()
         && (super::super::vram::is_deferred(res as usize)
             || known_view_at
+            || super::super::vram::should_track_lazy_srv_for_refused_clamp(res as usize)
             || ((super::super::vram::budget_evict_enabled()
                 || super::super::vram::has_any_refused_mip_clamp()
                 || (super::super::vram::refused_mip_clamp_enabled()
@@ -1773,6 +1809,7 @@ unsafe fn dev_create_srv_inner(
                 let still_tracks = !res.is_null()
                     && (super::super::vram::is_deferred(res as usize)
                         || known_view_at
+                        || super::super::vram::should_track_lazy_srv_for_refused_clamp(res as usize)
                         || ((super::super::vram::budget_evict_enabled()
                             || super::super::vram::has_any_refused_mip_clamp()
                             || (super::super::vram::refused_mip_clamp_enabled()
@@ -1926,11 +1963,24 @@ unsafe fn dev_create_srv_inner(
                         l.disarm();
                     }
                 }
+            } else {
+                // Fail-closed pin: this texture SRV escaped `TRACKED_SRVS` (e.g. non-shared slot,
+                // created before lazy registration, or SRV tracking off).
+                mark_vram_untracked_srv(res as usize);
+                if let Some(ref real) = materialized_res {
+                    mark_vram_untracked_srv(real.as_raw() as usize);
+                }
             }
             return;
         }
         note_buffer_view();
         super::super::console_heap::write(&slot, &[0; 8]);
+    }
+    if is_texture_srv_desc(desc) {
+        mark_vram_untracked_srv(res as usize);
+        if let Some(ref real) = materialized_res {
+            mark_vram_untracked_srv(real.as_raw() as usize);
+        }
     }
     pin_srv_and_consume_lease(res as usize, view_at::PinFlags::NO_TSHARP, &mut lease);
 }
@@ -2526,6 +2576,12 @@ unsafe fn dev_create_uav_with_resolved(
         || (null_why.is_some() && rd.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0);
     if let Some(srv) = uav_companion_srv(Some(&rd), desc.as_ref(), deny_srv) {
         let srv_res = if deny_srv { std::ptr::null_mut() } else { pc_res };
+        if !deny_srv {
+            mark_vram_untracked_srv(res as usize);
+            if pc_res != res {
+                mark_vram_untracked_srv(pc_res as usize);
+            }
+        }
         let srv_ticket = super::super::console_heap::capture_publish_ticket_for_slot(&slot, srv_res as usize);
         let g: unsafe extern "system" fn(*mut c_void, *mut c_void, *const D3D12_SHADER_RESOURCE_VIEW_DESC, u64) = std::mem::transmute(orig_fn(this, 18));
         g(this, srv_res, &srv, slot.pc_srv);

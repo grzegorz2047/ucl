@@ -316,8 +316,10 @@ pub(super) unsafe fn upload_all_with_scanned(
         // `submit_on` (`ExecuteCommandLists`), dropping them after `items` at the end of this
         // iteration. That guarantees `res_release` -> `vram::forget_deferred_with_bytes` ->
         // `forget_pages` cannot run before the upload list is queued on the GPU.
+        let batch_rebind_gen = super::super::vram::current_rebind_gen();
         let mut placeholders: Vec<ID3D12Resource> = Vec::new();
         let (mut items, mut known): (Vec<texture_upload::Item>, Vec<texture_upload::Known>) = (Vec::new(), Vec::new());
+        let mut planned: Vec<PlannedUploadItem> = Vec::new();
         let mut title_keys: Vec<usize> = Vec::new();
         let mut generations: Vec<u64> = Vec::new();
         // (item index, raw res, generation, uploaded bytes, source had any non-zero byte)
@@ -385,6 +387,8 @@ pub(super) unsafe fn upload_all_with_scanned(
             }
             let mut mapped_levels = None;
             let mut deferred_unclamp_key = None;
+            let mut item_rebind_gen = batch_rebind_gen;
+            let mut consumed_owed_levels = Vec::new();
             if super::super::vram::level_pages() && super::super::vram::has_lazy_levels(real_key) {
                 if let Some(f) = &levels {
                     // (the queue waits for these mappings before the copies: `vram::before_execute`
@@ -409,12 +413,19 @@ pub(super) unsafe fn upload_all_with_scanned(
                     }
                     deferred_unclamp_key = mapped.refused_unclamp_key;
                     changed = with_fresh_levels(changed, &mapped.fresh, &d.tex);
+                    consumed_owed_levels.extend(mapped.fresh);
                 }
-                if let Some((mask, fill)) = super::super::vram::levels_for_upload(real_key) {
+                if let Some((mask, fill, rebind_gen)) = super::super::vram::levels_for_upload_with_gen(real_key) {
                     // (pages a GPU write was given hold what another texture left there, too, until
                     // the GPU or an upload writes them)
                     changed = with_fresh_levels(changed, &fill, &d.tex);
                     mapped_levels = Some(mask);
+                    item_rebind_gen = rebind_gen;
+                    consumed_owed_levels.extend(fill);
+                }
+                if consumed_owed_levels.len() > 1 {
+                    consumed_owed_levels.sort_unstable();
+                    consumed_owed_levels.dedup();
                 }
             }
             let n = upload_bytes(changed.as_deref(), &d.tex);
@@ -462,6 +473,12 @@ pub(super) unsafe fn upload_all_with_scanned(
             }
             title_keys.push(title_key);
             generations.push(d.generation);
+            planned.push(PlannedUploadItem {
+                title_key,
+                real_key,
+                planned_rebind_gen: item_rebind_gen,
+                consumed_owed_levels,
+            });
             items.push(texture_upload::Item { res: upload_res, src: d.src, tex: d.tex, states: d.states, changed, known: Some(Arc::clone(&d.known)), pages: d.pages, mapped_levels });
             known.push(d.known);
         }
@@ -481,12 +498,12 @@ pub(super) unsafe fn upload_all_with_scanned(
             Some(q) => {
                 // what went up on UCL's own queue first: these may be newer bytes of the same texture
                 wait_for_own_uploads(q);
-                submit_on(dev, q, &items)
+                submit_on_planned(dev, q, &mut items, &mut planned, batch_rebind_gen)
             }
             // not from a compute or copy queue: on UCL's own, which the title's queues wait for
             None => {
                 let queue = upload_queue(dev, device)?;
-                let r = submit_on(dev, &queue, &items)?;
+                let r = submit_on_planned(dev, &queue, &mut items, &mut planned, batch_rebind_gen)?;
                 if let Some(s) = &r.2 {
                     *OWN_UPLOADS.lock().unwrap() = Some((s.fence.clone(), s.value));
                 }
@@ -496,9 +513,19 @@ pub(super) unsafe fn upload_all_with_scanned(
         // (what did not go up is not what the PC texture holds: as a whole at its next write)
         match done {
             Ok((failed, bytes, to)) => {
-                for (k, e) in &failed {
-                    warn(e);
-                    texture_upload::forget(&known[*k]);
+                if !failed.is_empty() {
+                    let at = std::time::Instant::now() + RETRY_AFTER;
+                    let mut retry_items = Vec::with_capacity(failed.len());
+                    for (k, e) in &failed {
+                        warn(e);
+                        texture_upload::forget(&known[*k]);
+                        super::super::vram::restore_owed_levels(
+                            planned[*k].real_key,
+                            &planned[*k].consumed_owed_levels,
+                        );
+                        retry_items.push((at, title_keys[*k], generations[*k]));
+                    }
+                    RETRY.lock().unwrap().extend(retry_items);
                 }
                 for (idx, key) in whole_deferred_keys {
                     if !failed.iter().any(|f| f.0 == idx) && items[idx].mapped_levels != Some(0) {
@@ -544,6 +571,9 @@ pub(super) unsafe fn upload_all_with_scanned(
             Err(e) => {
                 warn(&e);
                 known.iter().for_each(texture_upload::forget);
+                for meta in &planned {
+                    super::super::vram::restore_owed_levels(meta.real_key, &meta.consumed_owed_levels);
+                }
                 // (no memory for a buffer, most likely: again in a moment)
                 let at = std::time::Instant::now() + RETRY_AFTER;
                 RETRY.lock().unwrap().extend(title_keys.iter().zip(&generations).map(|(&key, &generation)| (at, key, generation)));

@@ -2379,6 +2379,7 @@ pub(in crate::hle::d3d12x) unsafe fn before_execute(queue: &ID3D12CommandQueue) 
         let had_remaps = !matches!(delta, RemapDelta::None);
         leased.extend(lease_adopted_page_targets(&adopted_keys));
         let mut placement_updates = Vec::new();
+        let mut reupload_notices = Vec::new();
         let mut pending_prio = Vec::new();
         let mut eager_lazy = Vec::new();
         {
@@ -2392,14 +2393,15 @@ pub(in crate::hle::d3d12x) unsafe fn before_execute(queue: &ID3D12CommandQueue) 
                         // `local_budget::reserve` on every remaining dirty target.
                         break;
                     }
-                    match pages.rebind_target_phys(dev, res, *key, now, !saw_budget_refusal) {
-                        RebindTargetResult::Rebound(placement_key, ranges) => {
-                            placement_updates.push((placement_key, ranges));
+                    let rebind = pages.rebind_target_phys(dev, res, *key, now, !saw_budget_refusal);
+                    if rebind.refused_budget {
+                        saw_budget_refusal = true;
+                    }
+                    if let Some(note) = rebind.rebound {
+                        if let Some(kind) = note.reupload {
+                            reupload_notices.push((note.placement_key, kind));
                         }
-                        RebindTargetResult::RefusedBudget => {
-                            saw_budget_refusal = true;
-                        }
-                        RebindTargetResult::Unchanged => {}
+                        placement_updates.push((note.placement_key, note.ranges));
                     }
                     if let Some(t) = pages.targets.get(key) {
                         if t.mapped && t.levels.is_some() {
@@ -2488,6 +2490,9 @@ pub(in crate::hle::d3d12x) unsafe fn before_execute(queue: &ID3D12CommandQueue) 
         }
         for (placement_key, ranges) in placement_updates {
             super::super::placements::update_physical_ranges(placement_key, ranges);
+        }
+        if !reupload_notices.is_empty() {
+            super::super::title_textures::note_vram_tiles_rebound(&reupload_notices);
         }
     }
     if let Some(started) = state_started {

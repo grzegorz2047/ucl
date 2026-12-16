@@ -539,7 +539,7 @@ unsafe fn place_on_pages_reason(
                 register_adopted_page_target(raw as usize);
                 pages.insert_target(
                     raw as usize,
-                    TargetAliasMeta { raw_va, placement_key: raw as usize, adopted: true, phys_dirty: false },
+                    TargetAliasMeta { raw_va, placement_key: raw as usize, adopted: true, phys_dirty: false, rebind_gen: 0 },
                     Target { va, console_bytes, total, mapped: true, used: Vec::new(), used_extra: Vec::new(), levels, texels: t, recycle: recycle_key, touch_mask: 0 },
                 );
                 (BindOutcome::Bound(Vec::new(), Vec::new()), Vec::new())
@@ -554,7 +554,7 @@ unsafe fn place_on_pages_reason(
                         }
                         pages.insert_target(
                             raw as usize,
-                            TargetAliasMeta { raw_va, placement_key: raw as usize, adopted: true, phys_dirty: false },
+                            TargetAliasMeta { raw_va, placement_key: raw as usize, adopted: true, phys_dirty: false, rebind_gen: 0 },
                             Target { va, console_bytes, total, mapped: true, used, used_extra, levels: None, texels: t, recycle: recycle_key, touch_mask: 0 },
                         );
                         BindOutcome::Bound(Vec::new(), Vec::new())
@@ -986,34 +986,40 @@ unsafe fn remap_if_unmapped_inner(
                 }
             }
             let phys_dirty = pages.alias_meta.get(&key).is_some_and(|m| m.phys_dirty);
-            let updated_ranges = if should_rebind_cancelled_held_unmap(
+            let (updated_ranges, reupload_notice) = if should_rebind_cancelled_held_unmap(
                 alias_invalidate_enabled(),
                 phys_dirty,
                 current_remap_seq(),
                 pages.last_remap_seq,
             ) {
-                match pages.rebind_target_phys(&dev, res, key, std::time::Instant::now(), true) {
-                    RebindTargetResult::Rebound(placement_key, ranges) => Some((placement_key, ranges)),
-                    RebindTargetResult::RefusedBudget => {
-                        let over_ceiling = local_budget::local_over_budget_active()
-                            || local_budget::hard_reclaim_active();
-                        pages.pause_mapped_dirty_retries(
-                            local_budget::reclaim_open_epoch(),
-                            std::time::Instant::now(),
-                            over_ceiling,
-                        );
-                        None
+                let rebind = pages.rebind_target_phys(&dev, res, key, std::time::Instant::now(), true);
+                if rebind.refused_budget {
+                    let over_ceiling = local_budget::local_over_budget_active()
+                        || local_budget::hard_reclaim_active();
+                    pages.pause_mapped_dirty_retries(
+                        local_budget::reclaim_open_epoch(),
+                        std::time::Instant::now(),
+                        over_ceiling,
+                    );
+                }
+                match rebind.rebound {
+                    Some(note) => {
+                        let reupload = note.reupload.map(|kind| (note.placement_key, kind));
+                        (Some((note.placement_key, note.ranges)), reupload)
                     }
-                    RebindTargetResult::Unchanged => None,
+                    None => (None, None),
                 }
             } else {
-                None
+                (None, None)
             };
             let pending_prio = pages.take_pending_priorities();
             drop(g);
             drop(marks);
             if !pending_prio.is_empty() {
                 super::super::residency_priority::apply_heaps(&dev, &pending_prio);
+            }
+            if let Some(notice) = reupload_notice {
+                super::super::title_textures::note_vram_tiles_rebound(&[notice]);
             }
             return (RemapOutcome::Mapped, updated_ranges, Some(held_res));
         }

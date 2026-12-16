@@ -223,6 +223,68 @@ pub(in crate::hle::d3d12x) fn requeue_materialized(placeholder_raw: usize) {
     }
 }
 
+/// Mark CPU-backed, non-GPU-written textures whose VRAM tiles were swapped by
+/// `vram::rebind_target_phys` for re-upload so freshly bound tiles are never left unuploaded.
+/// Strictly preserves entries with `e.gpu_written == true` (newer GPU writes are never
+/// overwritten by stale CPU bytes).
+/// Lock order: acquires `TEXTURES`, drops it, then acquires `AGAIN` (both leaf locks).
+pub(in crate::hle::d3d12x) fn note_vram_tiles_rebound(
+    notices: &[(usize, super::vram::RebindReupload)],
+) {
+    if notices.is_empty() {
+        return;
+    }
+    let mut again = Vec::new();
+    let mut added = 0isize;
+    {
+        let mut guard = TEXTURES.lock().unwrap();
+        let t = &mut *guard;
+        for (placement_key, kind) in notices {
+            if let Some(e) = t.by_res.get_mut(placement_key) {
+                if !e.cpu_backed || e.gpu_written {
+                    continue;
+                }
+                match kind {
+                    super::vram::RebindReupload::Whole => {
+                        let was_pending = e.pending;
+                        e.pending = true;
+                        texture_upload::unknown(&e.known);
+                        t.pending_res.insert(*placement_key);
+                        if !was_pending {
+                            added += 1;
+                        }
+                    }
+                    super::vram::RebindReupload::Levels(levels) => {
+                        if levels.is_empty() {
+                            continue;
+                        }
+                        if e.pending {
+                            texture_upload::unknown(&e.known);
+                        } else {
+                            let parts: Vec<(usize, usize)> =
+                                levels.iter().map(|&l| level_part(&e.tex, l)).collect();
+                            texture_upload::stale(&e.known, e.src, parts);
+                            again.push(*placement_key);
+                        }
+                    }
+                }
+            } else if let Some(e) = t.shadowed.get_mut(placement_key) {
+                if !e.cpu_backed || e.gpu_written {
+                    continue;
+                }
+                e.pending = true;
+                texture_upload::unknown(&e.known);
+            }
+        }
+        if added != 0 {
+            adjust_pending(added);
+        }
+    }
+    if !again.is_empty() {
+        AGAIN.lock().unwrap().extend(again);
+    }
+}
+
 /// Periodic `UCL_ACTIVITY=1` histogram of live tracked committed sampled textures by size and reason.
 pub fn committed_histogram_line() -> Option<String> {
     if !super::memory_report::enabled() {
@@ -390,6 +452,8 @@ use queue_uploads::*;
 pub(super) use queue_uploads::{
     forget_queue, in_flight_upload_bytes, reclaim_completed_to_free, reclaim_completed_uploads,
 };
+#[cfg(test)]
+pub(super) use queue_uploads::{PlannedUploadItem, apply_rebound_delta_to_plan};
 
 mod upload_rounds;
 use upload_rounds::*;
