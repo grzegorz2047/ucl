@@ -864,3 +864,344 @@ fn local_budget_status_line_reports_zero_mapped_refusals_total_and_delta() {
     ZERO_MAPPED_REFUSALS.store(saved, std::sync::atomic::Ordering::Relaxed);
     let _ = zero_mapped_refusals_snapshot();
 }
+
+#[test]
+fn codex_2326_late_gpu_write_and_rebind_between_record_and_queue_turn_aborts_execute_and_reconverges() {
+    // Part 1: Late cross-queue GPU write lands AFTER slot prepare/record and RIGHT BEFORE the
+    // final `queue_submit::with` ExecuteCommandLists turn. Must abort ExecuteCommandLists for the
+    // stale recorded batch, suppress Item 1 (dropping its `consumed_owed_levels`), preserve
+    // original batch indices `[0, 2]`, and execute only the clean retry batch.
+    {
+        let mut item_plans: Vec<(Option<Vec<(usize, usize)>>, Option<u64>)> = vec![
+            (Some(vec![(0x100, 0x200)]), Some(0b1111)),
+            (Some(vec![(0x300, 0x400)]), Some(0b1111)),
+            (Some(vec![(0x500, 0x600)]), Some(0b1111)),
+        ];
+        let mut planned = vec![
+            PlannedUploadItem {
+                title_key: 0xA000,
+                real_key: 0xB000,
+                planned_rebind_gen: 0,
+                consumed_owed_levels: vec![1],
+                suppressed_gpu_written: false,
+            },
+            PlannedUploadItem {
+                title_key: 0xA001,
+                real_key: 0xB001,
+                planned_rebind_gen: 0,
+                consumed_owed_levels: vec![0, 2],
+                suppressed_gpu_written: false,
+            },
+            PlannedUploadItem {
+                title_key: 0xA002,
+                real_key: 0xB002,
+                planned_rebind_gen: 0,
+                consumed_owed_levels: vec![1],
+                suppressed_gpu_written: false,
+            },
+        ];
+
+        let item1_gpu_written = std::cell::Cell::new(false);
+        let record_attempts = std::cell::Cell::new(0usize);
+        let executed_batches: std::cell::RefCell<
+            Vec<Vec<(usize, Option<Vec<(usize, usize)>>, Option<u64>)>>,
+        > = std::cell::RefCell::new(Vec::new());
+
+        let res = PlannedUploadItem::plan_and_converge_upload_batch_with_turn_handoff(
+            &mut item_plans,
+            &mut planned,
+            0,
+            |_| {},
+            || 0,
+            |_, _| ReboundUploadDelta::Unchanged,
+            |title_key| title_key == 0xA001 && item1_gpu_written.get(),
+            |_, cur, _| cur,
+            |attempt, active| {
+                record_attempts.set(record_attempts.get() + 1);
+                if attempt == 0 {
+                    // Slot validation passed with all 3 items; inject a late GPU write on Item 1
+                    // AFTER fill/record and right BEFORE the queue-turn ExecuteCommandLists lock.
+                    assert_eq!(active.len(), 3);
+                    item1_gpu_written.set(true);
+                }
+            },
+            |active| {
+                executed_batches.borrow_mut().push(active.to_vec());
+                Ok(active.iter().map(|(idx, _, _)| *idx).collect::<Vec<usize>>())
+            },
+        );
+
+        assert_eq!(res, Ok(Some(vec![0, 2])));
+        assert_eq!(
+            record_attempts.get(),
+            2,
+            "stale recorded batch must abort at queue turn and re-record without Item 1"
+        );
+        let batches = executed_batches.borrow();
+        assert_eq!(batches.len(), 1, "ExecuteCommandLists must run ONLY once for the clean batch");
+        assert_eq!(
+            batches[0],
+            vec![
+                (0, Some(vec![(0x100, 0x200)]), Some(0b1111)),
+                (2, Some(vec![(0x500, 0x600)]), Some(0b1111)),
+            ]
+        );
+        assert!(planned[1].suppressed_gpu_written);
+        assert!(
+            planned[1].consumed_owed_levels.is_empty(),
+            "suppressed GPU-written item must never retain consumed_owed_levels for retry debt"
+        );
+        assert_eq!(item_plans[1], (Some(Vec::new()), Some(0)));
+        assert_eq!(planned[0].consumed_owed_levels, vec![1]);
+        assert_eq!(planned[2].consumed_owed_levels, vec![1]);
+    }
+
+    // Part 2: Late physical rebind lands AFTER slot prepare/record and RIGHT BEFORE the final
+    // queue-turn ExecuteCommandLists lock. Must abort ExecuteCommandLists, replan the affected CPU
+    // item with its rebound delta, and execute cleanly on convergence.
+    {
+        let now = Instant::now();
+        let mut pool = TilePool::new();
+        pool.add_heap_at(0, 64, false);
+        let mut pages = HashMap::new();
+        let lv0 = make_aliased_levels_for_upload_test(
+            &mut pool,
+            &mut pages,
+            [0x500_0000, 0x501_0000, 0x502_0000, 0x503_0000],
+            64,
+            now,
+        );
+
+        struct LateRebindState {
+            pool: TilePool,
+            pages: HashMap<usize, Page>,
+            lv0: Levels,
+            rebind_gen: u64,
+            record_attempts: usize,
+        }
+
+        let state = std::cell::RefCell::new(LateRebindState {
+            pool,
+            pages,
+            lv0,
+            rebind_gen: 0,
+            record_attempts: 0,
+        });
+
+        let mut item_plans: Vec<(Option<Vec<(usize, usize)>>, Option<u64>)> = vec![
+            (Some(vec![(0x200, 0x300)]), Some(0b1111)),
+        ];
+        let mut planned = vec![PlannedUploadItem {
+            title_key: 0xC000,
+            real_key: 0xD000,
+            planned_rebind_gen: 0,
+            consumed_owed_levels: vec![1],
+            suppressed_gpu_written: false,
+        }];
+        let executed: std::cell::RefCell<
+            Vec<Vec<(usize, Option<Vec<(usize, usize)>>, Option<u64>)>>,
+        > = std::cell::RefCell::new(Vec::new());
+
+        let res = PlannedUploadItem::plan_and_converge_upload_batch_with_turn_handoff(
+            &mut item_plans,
+            &mut planned,
+            0,
+            |_| {},
+            || state.borrow().rebind_gen,
+            |_real_key, planned_gen| {
+                let s = &mut *state.borrow_mut();
+                take_rebound_levels_in(&mut s.lv0, planned_gen)
+            },
+            |_| false,
+            |_, cur, owed| {
+                let mut spans = cur?;
+                for &l in owed {
+                    if l == 0 {
+                        spans.push((0x000, 0x100));
+                    }
+                }
+                spans.sort_unstable();
+                spans.dedup();
+                Some(spans)
+            },
+            |attempt, _| {
+                let s = &mut *state.borrow_mut();
+                s.record_attempts += 1;
+                if attempt == 0 {
+                    // Inject physical rebind of mip 0 AFTER fill/record and BEFORE queue turn.
+                    let out = rebind_levels_groups(
+                        &mut s.lv0,
+                        &[0x600_0000, 0x601_0000, 0x502_0000, 0x503_0000],
+                        &mut s.pages,
+                        &mut s.pool,
+                        64,
+                        false,
+                        now,
+                        || Err(false),
+                    );
+                    s.rebind_gen = out.new_rebind_gen.expect("late rebind must advance rebind_gen");
+                }
+            },
+            |active| {
+                executed.borrow_mut().push(active.to_vec());
+                Ok(())
+            },
+        );
+
+        assert_eq!(res, Ok(Some(())));
+        assert_eq!(state.borrow().record_attempts, 2);
+        let batches = executed.borrow();
+        assert_eq!(batches.len(), 1, "stale pre-rebind recorded batch must not execute");
+        assert_eq!(
+            batches[0],
+            vec![(0, Some(vec![(0x000, 0x100), (0x200, 0x300)]), Some(0b1111))],
+            "converged batch must include freshly rebound mip 0 range"
+        );
+        assert_eq!(planned[0].consumed_owed_levels, vec![0, 1]);
+    }
+
+    // Part 3: Sustained late rebind churn between record and queue turn fails closed with zero
+    // executed command lists, keeping retry debt ONLY for non-GPU-written items.
+    {
+        let mut item_plans: Vec<(Option<Vec<(usize, usize)>>, Option<u64>)> = vec![
+            (Some(vec![(0x100, 0x200)]), Some(0b1111)),
+            (Some(vec![(0x300, 0x400)]), Some(0b1111)),
+        ];
+        let mut planned = vec![
+            PlannedUploadItem {
+                title_key: 0xE000,
+                real_key: 0xF000,
+                planned_rebind_gen: 0,
+                consumed_owed_levels: vec![1],
+                suppressed_gpu_written: false,
+            },
+            PlannedUploadItem {
+                title_key: 0xE001,
+                real_key: 0xF001,
+                planned_rebind_gen: 0,
+                consumed_owed_levels: vec![2],
+                suppressed_gpu_written: false,
+            },
+        ];
+        let rebind_gen = std::cell::Cell::new(0u64);
+        let item1_gpu = std::cell::Cell::new(false);
+        let exec_calls = std::cell::Cell::new(0usize);
+
+        let res = PlannedUploadItem::plan_and_converge_upload_batch_with_turn_handoff(
+            &mut item_plans,
+            &mut planned,
+            0,
+            |_| {},
+            || rebind_gen.get(),
+            |_, _| ReboundUploadDelta::Unchanged,
+            |title_key| title_key == 0xE001 && item1_gpu.get(),
+            |_, cur, _| cur,
+            |attempt, _| {
+                if attempt == 0 {
+                    item1_gpu.set(true);
+                }
+                rebind_gen.set(rebind_gen.get() + 1);
+            },
+            |_| {
+                exec_calls.set(exec_calls.get() + 1);
+                Ok(())
+            },
+        );
+
+        assert!(res.is_err(), "sustained late rebind churn at queue turn must fail closed");
+        assert_eq!(exec_calls.get(), 0, "failed-closed late churn must execute 0 stale batches");
+        assert!(!planned[0].suppressed_gpu_written);
+        assert_eq!(planned[0].consumed_owed_levels, vec![1]);
+        assert!(planned[1].suppressed_gpu_written);
+        assert!(planned[1].consumed_owed_levels.is_empty());
+    }
+}
+
+#[test]
+fn refused_unclamp_keys_preserved_across_batch_and_item_upload_failures() {
+    // Scenario 1: Whole-batch `Err` failure on round 1 after `map_levels_checked` already lowered
+    // `refused_min_mip = 0` (so retry round 2 receives `fresh_key = None`). Round 1 must retain
+    // the placement key for non-suppressed Item 0 while immediately unclamping GPU-written Item 1,
+    // and round 2 must carry Item 0's unclamp forward and enqueue it once upload succeeds.
+    let (enqueued1, rem1) = PlannedUploadItem::simulate_refused_unclamp_rounds_for_test(&[
+        (
+            vec![
+                (0x1000, 1, Some(0xAA00), Some(0b1111), false),
+                (0x1001, 1, Some(0xAA01), Some(0b1111), true),
+            ],
+            true, // whole-batch Err
+            vec![],
+        ),
+        (
+            vec![(0x1000, 1, None, Some(0b1111), false)],
+            false, // retry succeeds
+            vec![],
+        ),
+    ]);
+    assert_eq!(
+        enqueued1[0],
+        vec![0xAA01],
+        "on batch Err, GPU-written item unclamps immediately while CPU item retains key for retry"
+    );
+    assert_eq!(
+        enqueued1[1],
+        vec![0xAA00],
+        "retry pass must carry deferred unclamp forward even though fresh_key is None"
+    );
+    assert_eq!(rem1, 0);
+
+    // Scenario 2: Per-item failure + `mapped_levels == Some(0)` in an `Ok` batch, followed by a
+    // second consecutive failure and then success on round 3.
+    let (enqueued2, rem2) = PlannedUploadItem::simulate_refused_unclamp_rounds_for_test(&[
+        (
+            vec![
+                (0x2000, 7, Some(0xBB00), Some(0b1111), false), // succeeds on round 1
+                (0x2001, 7, Some(0xBB01), Some(0b1111), false), // per-item failure on round 1
+                (0x2002, 7, Some(0xBB02), Some(0), false),      // zero mapped_levels on round 1
+            ],
+            false,
+            vec![1],
+        ),
+        (
+            vec![
+                (0x2001, 7, None, Some(0b1111), false),
+                (0x2002, 7, None, Some(0b1111), false),
+            ],
+            true, // second failure: must NOT drop carried unclamps
+            vec![],
+        ),
+        (
+            vec![
+                (0x2001, 7, None, Some(0b1111), false),
+                (0x2002, 7, None, Some(0b1111), false),
+            ],
+            false, // round 3 succeeds
+            vec![],
+        ),
+    ]);
+    assert_eq!(enqueued2[0], vec![0xBB00]);
+    assert!(enqueued2[1].is_empty());
+    assert_eq!(enqueued2[2], vec![0xBB01, 0xBB02]);
+    assert_eq!(rem2, 0);
+
+    // Scenario 3: Stale generation after address reuse must discard old pending unclamp instead of
+    // attaching it to a replacement texture at the same raw COM address.
+    let (enqueued3, rem3) = PlannedUploadItem::simulate_refused_unclamp_rounds_for_test(&[
+        (
+            vec![(0x3000, 10, Some(0xCC00), Some(0b1111), false)],
+            true,
+            vec![],
+        ),
+        (
+            vec![(0x3000, 11, None, Some(0b1111), false)],
+            false,
+            vec![],
+        ),
+    ]);
+    assert!(enqueued3[0].is_empty());
+    assert!(
+        enqueued3[1].is_empty(),
+        "generation mismatch after resource address reuse must discard stale pending unclamp"
+    );
+    assert_eq!(rem3, 0);
+}

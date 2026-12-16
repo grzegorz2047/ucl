@@ -71,14 +71,14 @@ impl CoolingFence {
 }
 
 /// Signal a fresh GPU fence value on every active command queue of `dev_key` (reusing
-/// `RetireQueue::fences`) combined with every retiring queue's completion mark. Must be called
-/// strictly outside `PAGES`. Fails closed (`None`) if the queue snapshot is unavailable or any
-/// fence creation/signal fails.
-pub(super) unsafe fn signal_device_queues_cooling_fences(
+/// `RetireQueue::fences`) combined with every retiring queue's completion mark, returning the marks
+/// paired with `present::QUEUES`'s `state_gen`. Must be called strictly outside `PAGES`. Fails
+/// closed (`None`) if the queue snapshot is unavailable or any fence creation/signal fails.
+unsafe fn signal_device_queues_cooling_fences_with_gen(
     dev: &ID3D12Device,
     dev_key: usize,
-) -> Option<Vec<(ID3D12Fence, u64)>> {
-    let DeviceQueueSnapshot::Ready { active, retiring, mut extra_drop, .. } =
+) -> Option<(Vec<(ID3D12Fence, u64)>, u64)> {
+    let DeviceQueueSnapshot::Ready { active, retiring, state_gen, mut extra_drop } =
         collect_device_queue_snapshot(dev_key, None)
     else {
         return None;
@@ -113,11 +113,22 @@ pub(super) unsafe fn signal_device_queues_cooling_fences(
     super::super::present::drop_later(extra_drop);
     if ok {
         marks.extend(retiring);
-        Some(marks)
+        Some((marks, state_gen))
     } else {
         drop(retiring);
         None
     }
+}
+
+/// Signal a fresh GPU fence value on every active command queue of `dev_key` (reusing
+/// `RetireQueue::fences`) combined with every retiring queue's completion mark. Must be called
+/// strictly outside `PAGES`. Fails closed (`None`) if the queue snapshot is unavailable or any
+/// fence creation/signal fails.
+pub(super) unsafe fn signal_device_queues_cooling_fences(
+    dev: &ID3D12Device,
+    dev_key: usize,
+) -> Option<Vec<(ID3D12Fence, u64)>> {
+    signal_device_queues_cooling_fences_with_gen(dev, dev_key).map(|(marks, _)| marks)
 }
 
 /// One cooling pool tile: `(tile, pushed_at, optional_gpu_fence_proof)`.
@@ -494,10 +505,16 @@ pub(super) struct TilePool {
     last_reclaimed_emergency: Vec<(usize, u64)>,
     /// Total Layer 4C emergency bytes currently charged to `COARSE_EMERGENCY_QUOTA` by this pool.
     emergency_bytes_charged: u64,
+    /// Recovery latch armed when a post-swap `pages.fence` `Signal` fails after live tile mappings
+    /// already switched during draining-pool compaction: forces `current_submit_work_gen() == 0`
+    /// and blocks further compactions until a fresh verified `Signal` + `Wait` or synchronous GPU
+    /// drain of `pages.queue` proves the switched mapping is ordered before any reader.
+    compaction_sync_unordered: bool,
 }
 
 impl Drop for TilePool {
     fn drop(&mut self) {
+        self.clear_compaction_sync_unordered();
         if self.emergency_bytes_charged > 0 {
             COARSE_EMERGENCY_QUOTA.release(self.emergency_bytes_charged);
             self.emergency_bytes_charged = 0;
@@ -528,7 +545,29 @@ impl TilePool {
             coarse_reserve_target,
             last_reclaimed_emergency: Vec::new(),
             emergency_bytes_charged: 0,
+            compaction_sync_unordered: false,
         }
+    }
+
+    /// Arm the unordered post-swap sync recovery latch on this pool (idempotent).
+    pub(super) fn arm_compaction_sync_unordered(&mut self) {
+        if !self.compaction_sync_unordered {
+            self.compaction_sync_unordered = true;
+            COMPACTION_SYNC_UNORDERED_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Clear the unordered post-swap sync recovery latch once verified ordering is restored.
+    pub(super) fn clear_compaction_sync_unordered(&mut self) {
+        if self.compaction_sync_unordered {
+            self.compaction_sync_unordered = false;
+            COMPACTION_SYNC_UNORDERED_COUNT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_compaction_sync_unordered(&self) -> bool {
+        self.compaction_sync_unordered
     }
 
     #[inline]
@@ -1785,6 +1824,86 @@ pub(super) fn held_unmaps_count_for_test() -> usize {
 /// textures. Starts at 1 so `0` means unsynchronized.
 static SUBMIT_WORK_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// Number of live `Pages` instances whose post-swap compaction `pages.fence` `Signal` failed and
+/// have not yet completed verified `Signal` + `Wait` or synchronous GPU-drain recovery. While
+/// non-zero, [`current_submit_work_gen`] returns `0` so `before_execute_for_upload` can never
+/// take the fast path and skip explicit recovery.
+static COMPACTION_SYNC_UNORDERED_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Shared submission handoff gate coordinating draining-pool compaction against consumers between
+/// `vram::before_execute` and native `ExecuteCommandLists`.
+///
+/// - `epoch` advances on every `before_execute` pass (`Pages::release_held_unmaps`) and on every
+///   explicit consumer handoff enter/exit.
+/// - `active_consumers` counts consumers currently inside an explicit post-`before_execute` ->
+///   pre-`ExecuteCommandLists` submission handoff window.
+pub(super) struct CompactionHandoffGate {
+    epoch: std::sync::atomic::AtomicU64,
+    active_consumers: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(test)]
+pub(super) struct CompactionConsumerHandoffGuard<'a> {
+    gate: &'a CompactionHandoffGate,
+}
+
+#[cfg(test)]
+impl Drop for CompactionConsumerHandoffGuard<'_> {
+    fn drop(&mut self) {
+        self.gate
+            .active_consumers
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        self.gate.epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl CompactionHandoffGate {
+    pub(super) const fn new() -> Self {
+        Self {
+            epoch: std::sync::atomic::AtomicU64::new(1),
+            active_consumers: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    /// Record that a consumer crossed `vram::before_execute`, invalidating any earlier compaction
+    /// pre-copy drain snapshot so compaction aborts fail-closed before swapping live mappings.
+    #[inline]
+    pub(super) fn note_before_execute(&self) -> u64 {
+        self.epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
+    }
+
+    /// Enter a post-`before_execute` -> pre-`ExecuteCommandLists` consumer handoff window; holds
+    /// `active_consumers > 0` and advances `epoch` on both enter and drop.
+    #[cfg(test)]
+    pub(super) fn begin_consumer_handoff(&self) -> CompactionConsumerHandoffGuard<'_> {
+        self.active_consumers
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        CompactionConsumerHandoffGuard { gate: self }
+    }
+
+    /// Snapshot `epoch` only when zero consumers hold an active handoff window (Dekker-ordered).
+    #[inline]
+    pub(super) fn try_snapshot(&self) -> Option<u64> {
+        let e1 = self.epoch.load(std::sync::atomic::Ordering::SeqCst);
+        if self.active_consumers.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+            return None;
+        }
+        let e2 = self.epoch.load(std::sync::atomic::Ordering::SeqCst);
+        (e1 == e2).then_some(e1)
+    }
+
+    /// Verify zero consumers crossed `before_execute` or entered a handoff window since `snap`.
+    #[inline]
+    pub(super) fn is_still_clean(&self, snap: u64) -> bool {
+        self.active_consumers.load(std::sync::atomic::Ordering::SeqCst) == 0
+            && self.epoch.load(std::sync::atomic::Ordering::SeqCst) == snap
+    }
+}
+
+static COMPACTION_HANDOFF_GATE: CompactionHandoffGate = CompactionHandoffGate::new();
+
 #[inline]
 pub(super) fn bump_submit_work_gen() {
     SUBMIT_WORK_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
@@ -1792,6 +1911,9 @@ pub(super) fn bump_submit_work_gen() {
 
 #[inline]
 pub(super) fn current_submit_work_gen() -> u64 {
+    if COMPACTION_SYNC_UNORDERED_COUNT.load(std::sync::atomic::Ordering::Acquire) != 0 {
+        return 0;
+    }
     SUBMIT_WORK_GEN.load(std::sync::atomic::Ordering::Acquire)
 }
 
@@ -2606,12 +2728,55 @@ impl Pages {
         self.held_unmaps.iter().flat_map(|held| held.marks.iter().map(|(fence, _)| fence.clone())).collect()
     }
 
+    /// Recover from a prior post-swap compaction `pages.fence` signal failure: tries a fresh
+    /// verified `Signal(self.fence, self.value + 1)` first (so `before_execute`'s immediate
+    /// `reserve_page_wait` emits a covering GPU `Wait`), falling back to a synchronous CPU/GPU
+    /// drain of `self.queue` via a fresh recovery fence before clearing `compaction_sync_unordered`.
+    pub(super) unsafe fn recover_compaction_sync_unordered(&mut self) -> CompactionSyncRecovery {
+        if !self.pool.is_compaction_sync_unordered() {
+            return CompactionSyncRecovery::Clean;
+        }
+        let queue = &self.queue;
+        let fence = &self.fence;
+        recover_compaction_sync_unordered_with(
+            &mut self.pool,
+            &mut self.value,
+            |next_val| super::super::real::native_queue_signal(queue, fence, next_val).is_ok(),
+            || {
+                let mut dev: Option<ID3D12Device> = None;
+                if queue.GetDevice(&mut dev).is_err() {
+                    return false;
+                }
+                let Some(dev) = dev else {
+                    return false;
+                };
+                if dev.GetDeviceRemovedReason().is_err() {
+                    return false;
+                }
+                let Ok(drain_fence) = dev.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) else {
+                    return false;
+                };
+                if super::super::real::native_queue_signal(queue, &drain_fence, 1).is_err() {
+                    return false;
+                }
+                crate::gpu::fence::wait(&drain_fence, 1, &dev, None, 2_000).is_ok()
+                    && dev.GetDeviceRemovedReason().is_ok()
+            },
+        )
+    }
+
     /// Submit completed NULL mappings and return their resource owners for release after unlock.
+    /// Also advances the compaction submission handoff epoch and drives recovery if a prior
+    /// post-swap compaction `pages.fence` signal failed.
     pub(super) unsafe fn release_held_unmaps(
         &mut self,
         now: std::time::Instant,
         mut completed: impl FnMut(&ID3D12Fence) -> u64,
     ) -> Vec<ID3D12Resource> {
+        let _ = COMPACTION_HANDOFF_GATE.note_before_execute();
+        if self.pool.is_compaction_sync_unordered() {
+            let _ = self.recover_compaction_sync_unordered();
+        }
         if self.held_unmaps.is_empty() {
             return Vec::new();
         }
@@ -3608,26 +3773,140 @@ pub(super) fn wait_cooling_marks_with<F>(
 }
 
 /// Pre-copy drain for draining-pool compaction: signals a fresh fence on every active/retiring
-/// title queue and waits up to `queue_wait` for BOTH all title queues AND `pages_mark` (`pages.fence`)
-/// to complete. Fails closed (`false`) on unavailable queue snapshot, any signal error, device
-/// removal, or incomplete drain within `queue_wait`. Strictly called outside `PAGES`.
+/// queue of `dev_key` and waits up to `queue_wait` for BOTH all device queues AND `pages_mark`
+/// (`pages.fence`) to complete. Returns `Some(state_gen)` on clean drain so the caller's
+/// submission handoff gate can detect any queue registration/retirement change before the live
+/// swap, or `None` (fail-closed) on unavailable queue snapshot, any signal error, device removal,
+/// or incomplete drain within `queue_wait`. Strictly called outside `PAGES`.
 unsafe fn drain_compaction_queues_and_pages_fence(
     dev: &ID3D12Device,
     dev_key: usize,
     pages_mark: (ID3D12Fence, u64),
     queue_wait: std::time::Duration,
-) -> bool {
+) -> Option<u64> {
     if dev.GetDeviceRemovedReason().is_err() {
-        return false;
+        return None;
     }
-    let Some(mut marks) = signal_device_queues_cooling_fences(dev, dev_key) else {
-        return false;
-    };
+    let (mut marks, state_gen) = signal_device_queues_cooling_fences_with_gen(dev, dev_key)?;
     marks.push(pages_mark);
     let done = wait_cooling_marks_with(&marks, queue_wait, |f| {
         super::super::real::native_fence_completed(f)
     });
-    done && dev.GetDeviceRemovedReason().is_ok()
+    (done && dev.GetDeviceRemovedReason().is_ok()).then_some(state_gen)
+}
+
+/// Non-blocking check that `SHARED_VIEW_EPOCHS` has no reserved, in-flight, or poisoned
+/// shared-view submissions (drops retired receipts outside the epoch lock).
+fn shared_view_epochs_quiescent_nonblocking() -> bool {
+    if !srv_tracking_enabled() {
+        return true;
+    }
+    let (quiescent, retired) = match SHARED_VIEW_EPOCHS.try_lock() {
+        Ok(mut g) => {
+            let retired = g.sweep_extracting(super::super::alloc_pool::SubmissionReceipt::is_complete);
+            (!g.poisoned && g.pending.is_empty(), retired)
+        }
+        Err(_) => return false,
+    };
+    drop(retired);
+    quiescent
+}
+
+/// Exclusive non-blocking queue-turn gate used by [`run_compaction_under_handoff_gate_with`].
+pub(super) trait CompactionQueueTurnGate {
+    fn try_with_turns<R>(&mut self, f: impl FnOnce() -> R) -> Option<R>;
+}
+
+struct QueueSubmitTurnGate<'a>(&'a [usize]);
+
+impl CompactionQueueTurnGate for QueueSubmitTurnGate<'_> {
+    fn try_with_turns<R>(&mut self, f: impl FnOnce() -> R) -> Option<R> {
+        super::super::queue_submit::try_with_all(self.0.iter().copied(), f)
+    }
+}
+
+/// Shared submission handoff gate for draining-pool compaction:
+/// 1. Checks `gate` is still clean since `handoff_snap` (zero consumers entered `before_execute`
+///    or hold an active post-`before_execute` handoff window), `queue_state_gen == expected_qgen`,
+///    and no deferred queues are held.
+/// 2. Acquires the non-blocking exclusive queue-turn gate (`turn_gate`).
+/// 3. Re-verifies `gate`, `queue_state_gen`, held queues, shared-view quiescence, and idle-queue
+///    proof (`verify_queues_idle`) strictly inside the held queue-turn gate BEFORE invoking
+///    `run_swap`, failing closed (`None`) whenever a delayed consumer entered between snapshot and
+///    live swap.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_compaction_under_handoff_gate_with<G: CompactionQueueTurnGate, T>(
+    gate: &CompactionHandoffGate,
+    handoff_snap: u64,
+    expected_qgen: u64,
+    mut current_qgen: impl FnMut() -> u64,
+    mut has_held_queues: impl FnMut() -> bool,
+    mut shared_views_quiescent: impl FnMut() -> bool,
+    mut turn_gate: G,
+    mut verify_queues_idle: impl FnMut() -> bool,
+    run_swap: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    if !gate.is_still_clean(handoff_snap) || current_qgen() != expected_qgen || has_held_queues() {
+        return None;
+    }
+    turn_gate
+        .try_with_turns(|| {
+            if !gate.is_still_clean(handoff_snap)
+                || current_qgen() != expected_qgen
+                || has_held_queues()
+                || !shared_views_quiescent()
+                || !verify_queues_idle()
+                || !gate.is_still_clean(handoff_snap)
+            {
+                return None;
+            }
+            run_swap()
+        })
+        .flatten()
+}
+
+/// Outcome of attempting to clear a post-swap compaction signal-failure unordered latch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CompactionSyncRecovery {
+    /// Latch was not armed; normal fast-path sync applies.
+    Clean,
+    /// Fresh verified `Signal` on `pages.fence` succeeded and advanced `pages_value` to `val`;
+    /// callers must emit a covering GPU `Wait(pages.fence, val)` before consuming switched tiles.
+    Resignaled(u64),
+    /// Fresh `pages.fence` `Signal` failed, so a synchronous CPU/GPU drain of `pages.queue` proved
+    /// the copy and live tile remap already completed on the GPU before clearing the latch.
+    DrainedSynchronously,
+    /// Both verified `Signal` and synchronous drain failed; latch stays armed so
+    /// `current_submit_work_gen()` remains `0` and subsequent submits/compactions stay guarded.
+    StillUnordered,
+}
+
+/// Pure recovery state machine for a `TilePool` latched unordered by a post-swap `pages.fence`
+/// signal failure: attempts fresh verified `Signal(*pages_value + 1)` first, then synchronous
+/// CPU/GPU drain of `pages.queue`, keeping the latch armed (`current_submit_work_gen() == 0`) if
+/// neither succeeds.
+pub(super) fn recover_compaction_sync_unordered_with(
+    pool: &mut TilePool,
+    pages_value: &mut u64,
+    try_resignal: impl FnOnce(u64) -> bool,
+    try_sync_drain: impl FnOnce() -> bool,
+) -> CompactionSyncRecovery {
+    if !pool.is_compaction_sync_unordered() {
+        return CompactionSyncRecovery::Clean;
+    }
+    let next_val = pages_value.saturating_add(1);
+    if try_resignal(next_val) {
+        *pages_value = next_val;
+        pool.clear_compaction_sync_unordered();
+        bump_submit_work_gen();
+        return CompactionSyncRecovery::Resignaled(next_val);
+    }
+    if try_sync_drain() {
+        pool.clear_compaction_sync_unordered();
+        bump_submit_work_gen();
+        return CompactionSyncRecovery::DrainedSynchronously;
+    }
+    CompactionSyncRecovery::StillUnordered
 }
 
 /// Pure Step-1 planner for draining-pool compaction: verifies EVERY live tile in `cand.heap`
@@ -3813,7 +4092,9 @@ pub(super) fn finalize_compacted_old_tiles(
 
 /// Abort handler when the post-swap `pages.fence` `Signal` fails after `ExecuteCommandLists` and
 /// live `UpdateTileMappings` were already submitted: quarantines BOTH `old_tiles` and `new_tiles`
-/// off the free list until device teardown and locks `src_h` against fresh allocations.
+/// off the free list until device teardown, locks `src_h` against fresh allocations, and arms the
+/// `compaction_sync_unordered` recovery latch so `current_submit_work_gen()` returns `0` and
+/// subsequent submits/syncs force verified `Signal` + `Wait` or synchronous GPU-drain recovery.
 pub(super) fn abort_compaction_post_swap_signal_failure(
     pool: &mut TilePool,
     src_h: u32,
@@ -3823,6 +4104,7 @@ pub(super) fn abort_compaction_post_swap_signal_failure(
     pool.quarantine_tiles(old_tiles);
     pool.quarantine_tiles(new_tiles);
     pool.lock_draining_heap(src_h);
+    pool.arm_compaction_sync_unordered();
 }
 
 /// Safe draining-pool compaction (`UCL_VRAM_POOL_COMPACT=1`, default OFF): finds fragmented local
@@ -3918,9 +4200,13 @@ unsafe fn compact_one_draining_heap(
 
     // Step 1: Under `PAGES`, pick the cheapest draining candidate heap whose EVERY live page
     // belongs exclusively to a cold, single-owner, read-only, pure-single-heap mapped `Levels` group.
-    let (candidate, plans, mut unadopted_leased, adopted_keys) = {
+    let (candidate, plans, mut unadopted_leased, adopted_keys, pages_queue_raw) = {
         let mut g = lock_pages();
         let pages = g.get_mut(&dev_key)?.as_mut()?;
+        if pages.pool.is_compaction_sync_unordered() {
+            return None;
+        }
+        let pages_q_raw = pages.queue.as_raw() as usize;
         pages.pool.drain_cooling(now);
         let candidates = pages.pool.draining_compaction_candidates(pages.pool_pages);
         let mut chosen = None;
@@ -3956,15 +4242,16 @@ unsafe fn compact_one_draining_heap(
                 }
             }
             if lease_ok {
-                chosen = Some((cand, plans, unadopted, adopted));
+                chosen = Some((cand, plans, unadopted, adopted, pages_q_raw));
                 break;
             }
         }
         chosen?
     };
 
-    // Step 2: Strictly outside `PAGES`, lease adopted COM targets and create shadow `COMMON`-state
-    // reserved resources + direct command allocator/list for the tile copy.
+    // Step 2: Strictly outside `PAGES`, lease adopted COM targets, create shadow `COMMON`-state
+    // reserved resources + direct command allocator/list, and record + close the shadow copy list
+    // before draining queues or holding queue turns.
     for (k, res) in lease_adopted_page_targets(&adopted_keys) {
         unadopted_leased.insert(k, res);
     }
@@ -4035,247 +4322,462 @@ unsafe fn compact_one_draining_heap(
         }
     };
 
-    // Step 2.5: Strictly outside `PAGES` and BEFORE recording `CopyTextureRegion` or issuing ANY
-    // `UpdateTileMappings`, signal and wait for ALL active/retiring title queues AND `pages.fence`
-    // to drain completely. Fails closed on incomplete drain, signal failure, or device removal.
+    // Record shadow `CopyTextureRegion` commands bracketed by global `ALIASING` barriers and
+    // close the command list BEFORE draining queues or issuing any `UpdateTileMappings` so any
+    // `Close()` failure aborts cleanly with zero GPU submissions and zero queue-turn hold time.
+    let global_aliasing_barrier = || D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
+                pResourceBefore: std::mem::ManuallyDrop::new(None),
+                pResourceAfter: std::mem::ManuallyDrop::new(None),
+            }),
+        },
+    };
+    list.ResourceBarrier(&[global_aliasing_barrier()]);
+    for p in &plans {
+        let (ref tmp_src, ref tmp_dst) = shadows[&p.key];
+        for sub in p.levels_range.clone() {
+            let mut src_loc = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(tmp_src.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub },
+            };
+            let mut dst_loc = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(tmp_dst.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub },
+            };
+            list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None);
+            std::mem::ManuallyDrop::drop(&mut dst_loc.pResource);
+            std::mem::ManuallyDrop::drop(&mut src_loc.pResource);
+        }
+    }
+    list.ResourceBarrier(&[global_aliasing_barrier()]);
+    let Some(cmd) = list.Close().ok().and_then(|_| list.cast::<ID3D12CommandList>().ok()) else {
+        drop(list);
+        drop(alloc);
+        drop(shadows);
+        drop(unadopted_leased);
+        return None;
+    };
+
+    // Step 2.5: Snapshot the submission handoff epoch, then strictly outside `PAGES` and BEFORE
+    // issuing ANY `UpdateTileMappings`, signal and wait for ALL active/retiring queues AND
+    // `pages.fence` to drain completely. Fails closed on active handoff consumer, incomplete
+    // drain, signal failure, or device removal.
+    let Some(handoff_snap) = COMPACTION_HANDOFF_GATE.try_snapshot() else {
+        drop(cmd);
+        drop(list);
+        drop(alloc);
+        drop(shadows);
+        drop(unadopted_leased);
+        return None;
+    };
     let pages_mark: Option<(ID3D12Fence, u64)> = {
         let g = lock_pages();
         g.get(&dev_key)
             .and_then(Option::as_ref)
             .map(|p| (p.fence.clone(), p.value))
     };
-    let drained = match pages_mark {
-        Some(mark) => drain_compaction_queues_and_pages_fence(dev, dev_key, mark, queue_wait),
-        None => false,
-    };
-    if !drained {
+    let Some(qgen_before) = pages_mark
+        .and_then(|mark| drain_compaction_queues_and_pages_fence(dev, dev_key, mark, queue_wait))
+    else {
+        drop(cmd);
         drop(list);
         drop(alloc);
         drop(shadows);
         drop(unadopted_leased);
         return None;
-    }
+    };
 
-    // Step 3: Re-lock `PAGES`, revalidate all invariants atomically, allocate destination tiles in
-    // denser pools, record shadow copies bracketed by aliasing barriers, remap live targets, and
-    // publish a verified post-swap `pages.fence` signal (quarantining both old & new tiles if the
-    // post-swap signal fails).
-    let (migrated_result, pending_drop) = {
-        let mut g = lock_pages();
-        let Some(Some(pages)) = g.get_mut(&dev_key) else {
-            drop(g);
-            drop(list);
-            drop(alloc);
-            drop(shadows);
-            drop(unadopted_leased);
-            return None;
-        };
-        let src_h = candidate.heap;
-        let src_idx = src_h as usize;
-        let still_valid = pages.pool.live.get(src_idx).copied().unwrap_or(false)
-            && !pages.pool.heap_draining_locked.get(src_idx).copied().unwrap_or(false)
-            && !pages.pool.cooling.iter().any(|e| e.0.0 == src_h)
-            && !pages.pool.has_quarantined_in_heap(src_h)
-            && pages
-                .pool
-                .denser_free_tiles_for_class(candidate.evictable, src_idx, pages.pool_pages)
-                >= candidate.live_tiles
-            && plans.iter().all(|p| {
-                if !group_is_pure_single_heap(&p.old_tiles, src_h) {
-                    return false;
-                }
-                let Some(t) = pages.targets.get(&p.key) else { return false };
-                if !t.mapped || pages.mapped_dirty.contains(&p.key) {
-                    return false;
-                }
-                let Some(lv) = t.levels.as_ref() else { return false };
-                if lv.gpu_written
-                    || lv.owed != 0
-                    || lv.pending_evict_cutoff != 0
-                    || lv.residency_gen != p.residency_gen
-                    || lv.last_activity_ms != p.last_activity_ms
-                {
-                    return false;
-                }
-                let Some(grp) = lv.groups.get(p.group_idx) else { return false };
-                if !grp.3 {
-                    return false;
-                }
-                let (ref u, ref ue) = lv.group_tiles[p.group_idx];
-                if u != &p.own_keys || ue != &p.extra_keys {
-                    return false;
-                }
-                let mut idx = 0usize;
-                for &pk in u {
-                    if pages.gpu_pages.contains(&pk)
-                        || pages.pages.get(&pk).is_none_or(|pg| {
-                            pg.users != 1 || pg.idle_since.is_some() || pg.tile != p.old_tiles[idx]
-                        })
-                    {
-                        return false;
-                    }
-                    idx += 1;
-                }
-                for &ek in ue {
-                    if pages.extra_pages.get(&ek).is_none_or(|pg| {
-                        pg.users != 1 || pg.idle_since.is_some() || pg.tile != p.old_tiles[idx]
-                    }) {
-                        return false;
-                    }
-                    idx += 1;
-                }
-                true
-            });
-        if !still_valid || dev.GetDeviceRemovedReason().is_err() {
-            drop(g);
-            drop(list);
-            drop(alloc);
-            drop(shadows);
-            drop(unadopted_leased);
-            return None;
-        }
-        let Some(dst_tiles) = pages.pool.take_from_denser_pools(
-            candidate.live_tiles,
-            candidate.evictable,
-            src_idx,
-            pages.pool_pages,
-        ) else {
-            drop(g);
-            drop(list);
-            drop(alloc);
-            drop(shadows);
-            drop(unadopted_leased);
-            return None;
-        };
+    // Step 2.75 + Step 3: Acquire the non-blocking exclusive queue-turn gate across every active
+    // non-`pages.queue` queue on `dev_key`, re-verify the submission handoff epoch, queue state
+    // gen, shared-view quiescence, and idle-queue proof before locking `PAGES` to perform the live
+    // swap, and inject a covering GPU `Wait(pages.fence, next_val)` on every active queue (or
+    // synchronous recovery on post-swap `Signal` failure) strictly before releasing queue turns.
+    let DeviceQueueSnapshot::Ready {
+        active: active_now,
+        retiring: retiring_now,
+        state_gen: qgen_now,
+        mut extra_drop,
+    } = collect_device_queue_snapshot(dev_key, None)
+    else {
+        drop(cmd);
+        drop(list);
+        drop(alloc);
+        drop(shadows);
+        drop(unadopted_leased);
+        return None;
+    };
 
-        let Some((group_new_tiles, old_tiles_to_cool, page_updates)) =
-            build_compaction_tile_swaps(&plans, src_h, &dst_tiles)
-        else {
-            pages.pool.return_tiles(&dst_tiles);
-            drop(g);
-            drop(list);
-            drop(alloc);
-            drop(shadows);
-            drop(unadopted_leased);
-            return None;
-        };
+    let retiring_complete = retiring_now.iter().all(|(f, v)| {
+        let got = super::super::real::native_fence_completed(f);
+        got != u64::MAX && got >= *v
+    });
+    let mut swap_resources = Some((cmd, list, alloc, shadows));
+    let gate_result = if qgen_now != qgen_before || !retiring_complete {
+        None
+    } else {
+        let turn_keys: Vec<usize> = active_now
+            .iter()
+            .filter_map(|&(k, _)| (k != pages_queue_raw).then_some(k))
+            .collect();
+        let verify_wait = queue_wait.min(std::time::Duration::from_millis(4));
 
-        // Record shadow `CopyTextureRegion` commands bracketed by global `ALIASING` barriers and
-        // close the command list BEFORE issuing any `UpdateTileMappings` on `pages.queue` so a
-        // `Close()` failure rolls back cleanly with zero GPU submissions.
-        let global_aliasing_barrier = || D3D12_RESOURCE_BARRIER {
-            Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
-            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-            Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
-                    pResourceBefore: std::mem::ManuallyDrop::new(None),
-                    pResourceAfter: std::mem::ManuallyDrop::new(None),
-                }),
+        enum SwapStepOutcome {
+            Signaled {
+                old_tiles_to_cool: Vec<Tile>,
+                copy_mark: (ID3D12Fence, u64),
+                heap_bytes: u64,
+                pd: PendingCompactionDrop,
             },
-        };
-        list.ResourceBarrier(&[global_aliasing_barrier()]);
-        for p in &plans {
-            let (ref tmp_src, ref tmp_dst) = shadows[&p.key];
-            for sub in p.levels_range.clone() {
-                let mut src_loc = D3D12_TEXTURE_COPY_LOCATION {
-                    pResource: std::mem::ManuallyDrop::new(Some(tmp_src.clone())),
-                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub },
-                };
-                let mut dst_loc = D3D12_TEXTURE_COPY_LOCATION {
-                    pResource: std::mem::ManuallyDrop::new(Some(tmp_dst.clone())),
-                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub },
-                };
-                list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None);
-                std::mem::ManuallyDrop::drop(&mut dst_loc.pResource);
-                std::mem::ManuallyDrop::drop(&mut src_loc.pResource);
-            }
+            SignalFailed {
+                pages_queue: ID3D12CommandQueue,
+                pages_fence: ID3D12Fence,
+                recovery: CompactionSyncRecovery,
+                pd: PendingCompactionDrop,
+            },
         }
-        list.ResourceBarrier(&[global_aliasing_barrier()]);
-        let closed_cmd: Option<ID3D12CommandList> = list.Close().ok().and_then(|_| list.cast().ok());
-        match closed_cmd {
-            Some(cmd) => {
-                // Map physically disjoint shadow source (`src_h`) and destination (`!= src_h`)
-                // tiles, execute the aliased copy batch, and remap live resources onto `new_tiles`
-                // strictly ordered on `pages.queue` behind one verified post-swap fence signal.
-                for (p, new_tiles) in plans.iter().zip(&group_new_tiles) {
-                    let (ref tmp_src, ref tmp_dst) = shadows[&p.key];
-                    pages.map_no_signal(tmp_src, p.sub, &p.old_tiles);
-                    pages.map_no_signal(tmp_dst, p.sub, new_tiles);
+
+        run_compaction_under_handoff_gate_with(
+            &COMPACTION_HANDOFF_GATE,
+            handoff_snap,
+            qgen_before,
+            super::super::present::queue_state_gen,
+            super::super::deferred_queue::has_held_queues,
+            shared_view_epochs_quiescent_nonblocking,
+            QueueSubmitTurnGate(&turn_keys),
+            || {
+                if dev.GetDeviceRemovedReason().is_err() {
+                    return false;
                 }
-                super::super::real::native_queue_execute(&pages.queue, &cmd);
-                drop(cmd);
-                for (p, new_tiles) in plans.iter().zip(&group_new_tiles) {
-                    let res = &unadopted_leased[&p.key];
-                    pages.map_no_signal(res, p.sub, new_tiles);
+                if turn_keys.is_empty() {
+                    return true;
                 }
-                for (pk, new_tile) in page_updates {
-                    match pk {
-                        PageKey::Own(a) => {
-                            if let Some(pg) = pages.pages.get_mut(&a) {
-                                pg.tile = new_tile;
-                            }
+                // Prove zero delayed consumers slipped a GPU submission onto any active queue
+                // between Step 2.5 and acquiring `try_with_all` using non-blocking `try_lock`
+                // on `device_retire_state` (preserving `device_retire_state -> queue_submit` order).
+                let state = device_retire_state(dev_key);
+                let mut verify_marks = Vec::with_capacity(turn_keys.len());
+                {
+                    let Ok(mut rq) = state.try_lock() else {
+                        return false;
+                    };
+                    for &(k, ref q) in &active_now {
+                        if k == pages_queue_raw {
+                            continue;
                         }
-                        PageKey::Extra(va, idx) => {
-                            if let Some(pg) = pages.extra_pages.get_mut(&(va, idx)) {
-                                pg.tile = new_tile;
+                        let (f, v) = match rq.fences.entry(k) {
+                            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                            std::collections::hash_map::Entry::Vacant(e) => {
+                                let Ok(f) = dev.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) else {
+                                    return false;
+                                };
+                                e.insert((f, 0))
+                            }
+                        };
+                        let next = *v + 1;
+                        if super::super::real::native_queue_signal(q, f, next).is_err() {
+                            return false;
+                        }
+                        *v = next;
+                        verify_marks.push((f.clone(), next));
+                    }
+                }
+                wait_cooling_marks_with(&verify_marks, verify_wait, |f| {
+                    super::super::real::native_fence_completed(f)
+                }) && dev.GetDeviceRemovedReason().is_ok()
+            },
+            || {
+                let swap_step = {
+                    let mut g = lock_pages();
+                    let Some(Some(pages)) = g.get_mut(&dev_key) else {
+                        return None;
+                    };
+                    let src_h = candidate.heap;
+                    let src_idx = src_h as usize;
+                    let still_valid = !pages.pool.is_compaction_sync_unordered()
+                        && COMPACTION_HANDOFF_GATE.is_still_clean(handoff_snap)
+                        && pages.pool.live.get(src_idx).copied().unwrap_or(false)
+                        && !pages.pool.heap_draining_locked.get(src_idx).copied().unwrap_or(false)
+                        && !pages.pool.cooling.iter().any(|e| e.0.0 == src_h)
+                        && !pages.pool.has_quarantined_in_heap(src_h)
+                        && pages
+                            .pool
+                            .denser_free_tiles_for_class(candidate.evictable, src_idx, pages.pool_pages)
+                            >= candidate.live_tiles
+                        && plans.iter().all(|p| {
+                            if !group_is_pure_single_heap(&p.old_tiles, src_h) {
+                                return false;
+                            }
+                            let Some(t) = pages.targets.get(&p.key) else { return false };
+                            if !t.mapped || pages.mapped_dirty.contains(&p.key) {
+                                return false;
+                            }
+                            let Some(lv) = t.levels.as_ref() else { return false };
+                            if lv.gpu_written
+                                || lv.owed != 0
+                                || lv.pending_evict_cutoff != 0
+                                || lv.residency_gen != p.residency_gen
+                                || lv.last_activity_ms != p.last_activity_ms
+                            {
+                                return false;
+                            }
+                            let Some(grp) = lv.groups.get(p.group_idx) else { return false };
+                            if !grp.3 {
+                                return false;
+                            }
+                            let (ref u, ref ue) = lv.group_tiles[p.group_idx];
+                            if u != &p.own_keys || ue != &p.extra_keys {
+                                return false;
+                            }
+                            let mut idx = 0usize;
+                            for &pk in u {
+                                if pages.gpu_pages.contains(&pk)
+                                    || pages.pages.get(&pk).is_none_or(|pg| {
+                                        pg.users != 1 || pg.idle_since.is_some() || pg.tile != p.old_tiles[idx]
+                                    })
+                                {
+                                    return false;
+                                }
+                                idx += 1;
+                            }
+                            for &ek in ue {
+                                if pages.extra_pages.get(&ek).is_none_or(|pg| {
+                                    pg.users != 1 || pg.idle_since.is_some() || pg.tile != p.old_tiles[idx]
+                                }) {
+                                    return false;
+                                }
+                                idx += 1;
+                            }
+                            true
+                        });
+                    if !still_valid || dev.GetDeviceRemovedReason().is_err() {
+                        return None;
+                    }
+                    let dst_tiles = pages.pool.take_from_denser_pools(
+                        candidate.live_tiles,
+                        candidate.evictable,
+                        src_idx,
+                        pages.pool_pages,
+                    )?;
+                    let Some((group_new_tiles, old_tiles_to_cool, page_updates)) =
+                        build_compaction_tile_swaps(&plans, src_h, &dst_tiles)
+                    else {
+                        pages.pool.return_tiles(&dst_tiles);
+                        return None;
+                    };
+
+                    // Point of no return: map physically disjoint shadow source (`src_h`) and
+                    // destination (`!= src_h`) tiles, execute the pre-recorded aliased copy batch,
+                    // and remap live resources onto `new_tiles` strictly ordered on `pages.queue`
+                    // behind one verified post-swap fence signal.
+                    let (cmd, list, alloc, shadows) = swap_resources.take().unwrap();
+                    for (p, new_tiles) in plans.iter().zip(&group_new_tiles) {
+                        let (ref tmp_src, ref tmp_dst) = shadows[&p.key];
+                        pages.map_no_signal(tmp_src, p.sub, &p.old_tiles);
+                        pages.map_no_signal(tmp_dst, p.sub, new_tiles);
+                    }
+                    super::super::real::native_queue_execute(&pages.queue, &cmd);
+                    drop(cmd);
+                    for (p, new_tiles) in plans.iter().zip(&group_new_tiles) {
+                        let res = &unadopted_leased[&p.key];
+                        pages.map_no_signal(res, p.sub, new_tiles);
+                    }
+                    for (pk, new_tile) in page_updates {
+                        match pk {
+                            PageKey::Own(a) => {
+                                if let Some(pg) = pages.pages.get_mut(&a) {
+                                    pg.tile = new_tile;
+                                }
+                            }
+                            PageKey::Extra(va, idx) => {
+                                if let Some(pg) = pages.extra_pages.get_mut(&(va, idx)) {
+                                    pg.tile = new_tile;
+                                }
                             }
                         }
                     }
+                    let next_val = pages.value + 1;
+                    let signaled =
+                        super::super::real::native_queue_signal(&pages.queue, &pages.fence, next_val).is_ok();
+                    let shadow_res: Vec<ID3D12Resource> =
+                        shadows.into_values().flat_map(|(a, b)| [a, b]).collect();
+                    if signaled {
+                        // Publish the new `pages.value` and bump `SUBMIT_WORK_GEN` so every
+                        // subsequent submit (`before_execute` / `before_execute_for_upload`) waits
+                        // on `pages.fence >= pages.value`, while the loop below also injects a
+                        // covering GPU `Wait` on every already-active queue before releasing turns.
+                        pages.value = next_val;
+                        bump_submit_work_gen();
+                        let copy_mark = (pages.fence.clone(), pages.value);
+                        let copy_fence = CoolingFence::from_pages_fence(&pages.fence, pages.value);
+                        pages.pool.lock_draining_heap(src_h);
+                        let pd = PendingCompactionDrop {
+                            fence: copy_fence,
+                            resources: shadow_res,
+                            alloc: Some(alloc),
+                            list: Some(list),
+                        };
+                        let heap_bytes = candidate.capacity as u64 * PAGE as u64;
+                        SwapStepOutcome::Signaled { old_tiles_to_cool, copy_mark, heap_bytes, pd }
+                    } else {
+                        // Post-swap `Signal` failed: do NOT advance `pages.value` (avoid
+                        // deadlocking future waits on an unsignaled fence), quarantine BOTH old &
+                        // new tiles off the free list until teardown, arm the unordered recovery
+                        // latch, and immediately attempt verified `Signal` + `Wait` or synchronous
+                        // GPU-drain recovery below before releasing queue turns.
+                        abort_compaction_post_swap_signal_failure(
+                            &mut pages.pool,
+                            src_h,
+                            &old_tiles_to_cool,
+                            &dst_tiles,
+                        );
+                        // Immediately retry a strictly-monotonic `pages.fence` `Signal` under
+                        // `PAGES` (no blocking waits here); if that still fails, attempt a
+                        // synchronous private-fence GPU drain outside `PAGES` below.
+                        let q_ref = &pages.queue;
+                        let f_ref = &pages.fence;
+                        let recovery = recover_compaction_sync_unordered_with(
+                            &mut pages.pool,
+                            &mut pages.value,
+                            |next| super::super::real::native_queue_signal(q_ref, f_ref, next).is_ok(),
+                            || false,
+                        );
+                        let pd = PendingCompactionDrop {
+                            fence: CoolingFence::Quarantined,
+                            resources: shadow_res,
+                            alloc: Some(alloc),
+                            list: Some(list),
+                        };
+                        SwapStepOutcome::SignalFailed {
+                            pages_queue: pages.queue.clone(),
+                            pages_fence: pages.fence.clone(),
+                            recovery,
+                            pd,
+                        }
+                    }
+                };
+
+                // Strictly outside `PAGES` while STILL holding `try_with_all(turn_keys)`: inject a
+                // covering GPU `Wait` on every active queue so even a delayed consumer already past
+                // `before_execute` cannot read the switched mapping before `pages.queue` finishes.
+                match swap_step {
+                    SwapStepOutcome::Signaled { old_tiles_to_cool, copy_mark, heap_bytes, pd } => {
+                        let mut all_waited = true;
+                        for &(k, ref q) in &active_now {
+                            if k == pages_queue_raw {
+                                continue;
+                            }
+                            if super::super::real::native_queue_wait(q, &copy_mark.0, copy_mark.1).is_ok() {
+                                super::super::list_x::note_internal_wait(
+                                    k,
+                                    "vram pool compaction",
+                                    &copy_mark.0,
+                                    copy_mark.1,
+                                );
+                            } else {
+                                all_waited = false;
+                            }
+                        }
+                        if !all_waited {
+                            let drained = crate::gpu::fence::wait(
+                                &copy_mark.0,
+                                copy_mark.1,
+                                dev,
+                                None,
+                                2_000,
+                            )
+                            .is_ok()
+                                && dev.GetDeviceRemovedReason().is_ok();
+                            if !drained {
+                                let mut g = lock_pages();
+                                if let Some(Some(pages)) = g.get_mut(&dev_key) {
+                                    pages.pool.arm_compaction_sync_unordered();
+                                }
+                            }
+                        }
+                        Some((Some((old_tiles_to_cool, copy_mark, heap_bytes)), Some(pd)))
+                    }
+                    SwapStepOutcome::SignalFailed { pages_queue, pages_fence, recovery, pd } => {
+                        match recovery {
+                            CompactionSyncRecovery::Resignaled(recovered_val) => {
+                                let mut all_waited = true;
+                                for &(k, ref q) in &active_now {
+                                    if k == pages_queue_raw {
+                                        continue;
+                                    }
+                                    if super::super::real::native_queue_wait(q, &pages_fence, recovered_val)
+                                        .is_ok()
+                                    {
+                                        super::super::list_x::note_internal_wait(
+                                            k,
+                                            "vram pool compaction recovery",
+                                            &pages_fence,
+                                            recovered_val,
+                                        );
+                                    } else {
+                                        all_waited = false;
+                                    }
+                                }
+                                if !all_waited {
+                                    let drained = crate::gpu::fence::wait(
+                                        &pages_fence,
+                                        recovered_val,
+                                        dev,
+                                        None,
+                                        2_000,
+                                    )
+                                    .is_ok()
+                                        && dev.GetDeviceRemovedReason().is_ok();
+                                    if !drained {
+                                        let mut g = lock_pages();
+                                        if let Some(Some(pages)) = g.get_mut(&dev_key) {
+                                            pages.pool.arm_compaction_sync_unordered();
+                                        }
+                                    }
+                                }
+                            }
+                            CompactionSyncRecovery::StillUnordered => {
+                                if dev.GetDeviceRemovedReason().is_ok() {
+                                    if let Ok(drain_fence) =
+                                        dev.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE)
+                                    {
+                                        if super::super::real::native_queue_signal(&pages_queue, &drain_fence, 1)
+                                            .is_ok()
+                                            && crate::gpu::fence::wait(&drain_fence, 1, dev, None, 2_000)
+                                                .is_ok()
+                                            && dev.GetDeviceRemovedReason().is_ok()
+                                        {
+                                            let mut g = lock_pages();
+                                            if let Some(Some(pages)) = g.get_mut(&dev_key) {
+                                                pages.pool.clear_compaction_sync_unordered();
+                                                bump_submit_work_gen();
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            CompactionSyncRecovery::Clean
+                            | CompactionSyncRecovery::DrainedSynchronously => {}
+                        }
+                        Some((None, Some(pd)))
+                    }
                 }
-                let next_val = pages.value + 1;
-                let signaled =
-                    super::super::real::native_queue_signal(&pages.queue, &pages.fence, next_val).is_ok();
-                let shadow_res: Vec<ID3D12Resource> = shadows.into_values().flat_map(|(a, b)| [a, b]).collect();
-                if signaled {
-                    // Publish the new `pages.value` and bump `SUBMIT_WORK_GEN` so every subsequent
-                    // title/upload submit (`before_execute` / `before_execute_for_upload`) waits on
-                    // `pages.fence >= pages.value` before reading the remapped `new_tiles`.
-                    pages.value = next_val;
-                    bump_submit_work_gen();
-                    let copy_mark = (pages.fence.clone(), pages.value);
-                    let copy_fence = CoolingFence::from_pages_fence(&pages.fence, pages.value);
-                    pages.pool.lock_draining_heap(src_h);
-                    let pd = PendingCompactionDrop {
-                        fence: copy_fence,
-                        resources: shadow_res,
-                        alloc: Some(alloc),
-                        list: Some(list),
-                    };
-                    let heap_bytes = candidate.capacity as u64 * PAGE as u64;
-                    (Some((old_tiles_to_cool, copy_mark, heap_bytes)), Some(pd))
-                } else {
-                    // Post-swap `Signal` failed: do NOT advance `pages.value` (avoid deadlocking
-                    // future queue waits on an unsignaled fence), quarantine BOTH old & new tiles
-                    // off the free list until teardown, and hold temporary COM objects indefinitely.
-                    abort_compaction_post_swap_signal_failure(
-                        &mut pages.pool,
-                        src_h,
-                        &old_tiles_to_cool,
-                        &dst_tiles,
-                    );
-                    let pd = PendingCompactionDrop {
-                        fence: CoolingFence::Quarantined,
-                        resources: shadow_res,
-                        alloc: Some(alloc),
-                        list: Some(list),
-                    };
-                    (None, Some(pd))
-                }
-            }
-            None => {
-                // Zero `UpdateTileMappings` or `ExecuteCommandLists` ran on `pages.queue`: return
-                // `dst_tiles` and drop temporary COM objects outside `PAGES`.
-                pages.pool.return_tiles(&dst_tiles);
-                drop(g);
-                drop(list);
-                drop(alloc);
-                drop(shadows);
-                drop(unadopted_leased);
-                return None;
-            }
-        }
+            },
+        )
+    };
+
+    drop(swap_resources);
+    extra_drop.extend(active_now.into_iter().map(|(_, q)| q));
+    super::super::present::drop_later(extra_drop);
+    drop(retiring_now);
+
+    let Some((migrated_result, pending_drop)) = gate_result else {
+        drop(unadopted_leased);
+        return None;
     };
     if let Some(pd) = pending_drop {
         let mut g = PENDING_COMPACTION_DROPS.lock().unwrap_or_else(|e| e.into_inner());

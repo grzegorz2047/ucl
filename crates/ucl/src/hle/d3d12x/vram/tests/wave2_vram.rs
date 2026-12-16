@@ -1070,3 +1070,249 @@ fn most_detailed_mip_gt_zero_srvs_pinned_against_live_fine_mip_eviction() {
     // Balance `REFUSED_CLAMP_TEXTURE_COUNT` cleanly on test exit.
     lv.set_refused_min_mip(0);
 }
+
+#[test]
+fn compaction_handoff_gate_aborts_fail_closed_on_delayed_consumer_before_live_swap() {
+    struct TestTurnGate(bool);
+    impl CompactionQueueTurnGate for TestTurnGate {
+        fn try_with_turns<R>(&mut self, f: impl FnOnce() -> R) -> Option<R> {
+            self.0.then(f)
+        }
+    }
+
+    let gate = CompactionHandoffGate::new();
+    let live_tile_before: Tile = (2, 0);
+    let mut live_tile = live_tile_before;
+
+    // 1. A consumer actively inside the post-`before_execute` -> pre-`ExecuteCommandLists`
+    //    handoff window prevents compaction from even taking a clean snapshot.
+    {
+        let _active_consumer = gate.begin_consumer_handoff();
+        assert!(
+            gate.try_snapshot().is_none(),
+            "active consumer in submission handoff window must block compaction snapshot"
+        );
+    }
+
+    // 2. Snapshot taken cleanly while quiescent, then a delayed consumer crosses `before_execute`
+    //    AFTER snapshot and BEFORE the live swap: compaction must abort fail-closed without
+    //    touching the live tile mapping.
+    let snap = gate.try_snapshot().expect("quiescent gate must yield snapshot");
+    let _ = gate.note_before_execute();
+    let mut swap_ran = false;
+    let res = run_compaction_under_handoff_gate_with(
+        &gate,
+        snap,
+        10,
+        || 10,
+        || false,
+        || true,
+        TestTurnGate(true),
+        || true,
+        || {
+            swap_ran = true;
+            live_tile = (0, 0);
+            Some(())
+        },
+    );
+    assert!(res.is_none(), "delayed consumer crossing before_execute after snapshot must abort compaction");
+    assert!(!swap_ran);
+    assert_eq!(live_tile, live_tile_before);
+
+    // 3. Delayed consumer arrives right inside the queue-turn verification step (after acquiring
+    //    queue turns and right before live swap): second epoch re-check must abort fail-closed.
+    let snap2 = gate.try_snapshot().expect("quiescent snapshot after consumer");
+    let mut swap_ran2 = false;
+    let res2 = run_compaction_under_handoff_gate_with(
+        &gate,
+        snap2,
+        10,
+        || 10,
+        || false,
+        || true,
+        TestTurnGate(true),
+        || {
+            // Simulate a consumer entering `before_execute` during queue-idle verification.
+            let _ = gate.note_before_execute();
+            true
+        },
+        || {
+            swap_ran2 = true;
+            live_tile = (0, 1);
+            Some(())
+        },
+    );
+    assert!(res2.is_none(), "late before_execute during idle verify must abort before live swap");
+    assert!(!swap_ran2);
+    assert_eq!(live_tile, live_tile_before);
+
+    // 4. Delayed consumer already past `before_execute` before snapshot that (a) holds a queue
+    //    turn, (b) submitted uncompleted GPU work between snapshot and turn lock, (c) has an
+    //    active shared-view epoch, (d) registered/changed a queue (`qgen`), or (e) has a held
+    //    deferred queue must EVERY ONE abort fail-closed before touching live mappings.
+    let snap3 = gate.try_snapshot().expect("quiescent snapshot");
+    for (label, qgen, held_q, sv_ok, acq_ok, idle_ok) in [
+        ("contested queue turn", 10u64, false, true, false, true),
+        ("late GPU submit on active queue", 10, false, true, true, false),
+        ("in-flight shared view epoch", 10, false, false, true, true),
+        ("new or retiring queue registered", 11, false, true, true, true),
+        ("held deferred queue backlog", 10, true, true, true, true),
+    ] {
+        let mut ran = false;
+        let out = run_compaction_under_handoff_gate_with(
+            &gate,
+            snap3,
+            10,
+            || qgen,
+            || held_q,
+            || sv_ok,
+            TestTurnGate(acq_ok),
+            || idle_ok,
+            || {
+                ran = true;
+                live_tile = (0, 2);
+                Some(())
+            },
+        );
+        assert!(out.is_none(), "case `{label}` must abort compaction fail-closed");
+        assert!(!ran, "case `{label}` must never execute live swap");
+        assert_eq!(live_tile, live_tile_before);
+    }
+
+    // 5. Once genuinely quiescent across handoff epoch, queue turns, shared views, and idle check,
+    //    compaction commits the live swap cleanly.
+    let mut committed = false;
+    let ok = run_compaction_under_handoff_gate_with(
+        &gate,
+        snap3,
+        10,
+        || 10,
+        || false,
+        || true,
+        TestTurnGate(true),
+        || true,
+        || {
+            committed = true;
+            live_tile = (0, 3);
+            Some(42u32)
+        },
+    );
+    assert_eq!(ok, Some(42));
+    assert!(committed);
+    assert_eq!(live_tile, (0, 3));
+}
+
+#[test]
+fn compaction_post_swap_signal_failure_latches_unordered_and_forces_sync_recovery() {
+    let _vram = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    let pool_pages = 4u32;
+
+    let gen_before = current_submit_work_gen();
+    assert_ne!(gen_before, 0, "clean submit work generation must be nonzero");
+
+    let mut pool = TilePool::with_coarse_reserve(0);
+    pool.add_heap_at(0, pool_pages, true);
+    pool.add_heap_at(1, pool_pages, true);
+    let src_tiles = pool
+        .take_batch(pool_pages as usize, Some(0), true, now, pool_pages, || None)
+        .unwrap();
+    let dst_tiles = pool
+        .take_batch(pool_pages as usize, Some(1), true, now, pool_pages, || None)
+        .unwrap();
+
+    // Post-swap `pages.fence` `Signal` failure must quarantine both src & dst tiles AND arm the
+    // unordered sync recovery latch so `current_submit_work_gen()` immediately drops to `0`
+    // (disabling `before_execute_for_upload`'s fast path and blocking further compactions).
+    abort_compaction_post_swap_signal_failure(&mut pool, 0, &src_tiles, &dst_tiles);
+    assert!(pool.is_compaction_sync_unordered());
+    assert!(pool.heap_draining_locked[0]);
+    assert_eq!(pool.quarantined_len(), (pool_pages as usize) * 2);
+    assert_eq!(
+        current_submit_work_gen(),
+        0,
+        "armed unordered latch must force current_submit_work_gen() == 0"
+    );
+
+    // Simulate a title queue that already waited on pre-swap `pages.value == 5`.
+    let mut pages_value = 5u64;
+    let queue_key = 0xCAFE_0001usize;
+    let mut waited: HashMap<usize, u64> = HashMap::new();
+    waited.insert(queue_key, pages_value);
+
+    // Recovery attempt 1: both fresh `Signal` and synchronous GPU drain fail -> stays latched
+    // unordered, `pages_value` does NOT advance to an unsignaled fence, and `current_submit_work_gen()`
+    // remains `0` so no queue can take an unguarded fast path.
+    assert_eq!(
+        recover_compaction_sync_unordered_with(&mut pool, &mut pages_value, |_| false, || false),
+        CompactionSyncRecovery::StillUnordered
+    );
+    assert!(pool.is_compaction_sync_unordered());
+    assert_eq!(pages_value, 5);
+    assert_eq!(current_submit_work_gen(), 0);
+
+    // Recovery attempt 2: fresh verified `Signal(6)` succeeds -> `pages_value` advances to `6`,
+    // latch clears, `current_submit_work_gen()` resumes nonzero (strictly advanced), and
+    // `reserve_page_wait` forces the previously-synced queue to emit a covering `Wait(6)`.
+    let mut signaled_val = None;
+    assert_eq!(
+        recover_compaction_sync_unordered_with(
+            &mut pool,
+            &mut pages_value,
+            |next| {
+                signaled_val = Some(next);
+                true
+            },
+            || unreachable!("sync drain is unnecessary once fresh Signal succeeds"),
+        ),
+        CompactionSyncRecovery::Resignaled(6)
+    );
+    assert_eq!(signaled_val, Some(6));
+    assert_eq!(pages_value, 6);
+    assert!(!pool.is_compaction_sync_unordered());
+    assert!(
+        current_submit_work_gen() > gen_before,
+        "recovery must bump SUBMIT_WORK_GEN and restore nonzero fast-path generation"
+    );
+    assert!(
+        reserve_page_wait(&mut waited, queue_key, pages_value),
+        "queue that previously waited on 5 must now emit a covering Wait(6) after recovery"
+    );
+    assert_eq!(waited.get(&queue_key).copied(), Some(6));
+
+    // Recovery path 3: when `pages.fence` `Signal` stays unavailable, synchronous CPU/GPU drain of
+    // `pages.queue` proves the switched mapping completed on GPU, clears the latch without bumping
+    // `pages_value` to an unsignaled mark, and restores nonzero `current_submit_work_gen()`.
+    pool.arm_compaction_sync_unordered();
+    assert_eq!(current_submit_work_gen(), 0);
+    let mut drain_called = false;
+    assert_eq!(
+        recover_compaction_sync_unordered_with(
+            &mut pool,
+            &mut pages_value,
+            |_| false,
+            || {
+                drain_called = true;
+                true
+            },
+        ),
+        CompactionSyncRecovery::DrainedSynchronously
+    );
+    assert!(drain_called);
+    assert_eq!(pages_value, 6, "synchronous drain must not advance pages_value without a fence Signal");
+    assert!(!pool.is_compaction_sync_unordered());
+    assert_ne!(current_submit_work_gen(), 0);
+
+    // Drop safety: dropping a `TilePool` with the latch still armed must decrement the global
+    // counter cleanly so teardown/tests can never strand `current_submit_work_gen()` at `0`.
+    {
+        let mut scoped = TilePool::with_coarse_reserve(0);
+        scoped.arm_compaction_sync_unordered();
+        assert_eq!(current_submit_work_gen(), 0);
+    }
+    assert_ne!(
+        current_submit_work_gen(),
+        0,
+        "TilePool::drop must release COMPACTION_SYNC_UNORDERED_COUNT"
+    );
+}

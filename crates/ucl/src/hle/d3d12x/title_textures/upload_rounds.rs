@@ -81,6 +81,136 @@ pub(super) fn uncovered_cold_spans(start: usize, end: usize, scanned: &[(usize, 
     gaps
 }
 
+/// Deferred SRV unclamps whose `Levels::refused_min_mip` was already lowered by
+/// `vram::map_levels_checked` before an upload batch or per-item upload failed. Keyed by
+/// `title_key -> (registration_generation, placement_key)` so retries carry the SRV unclamp
+/// forward until upload succeeds (or the texture transitions to GPU-written) while stale entries
+/// from destroyed/reused addresses are safely discarded by generation check.
+pub(super) struct PendingRefusedUnclamps {
+    entries: BTreeMap<usize, (u64, usize)>,
+}
+
+impl PendingRefusedUnclamps {
+    pub(super) const fn new() -> Self {
+        Self { entries: BTreeMap::new() }
+    }
+
+    pub(super) fn retain(&mut self, title_key: usize, generation: u64, placement_key: usize) {
+        self.entries.insert(title_key, (generation, placement_key));
+    }
+
+    /// Take a pending unclamp matching `(title_key, generation)`; if a stale generation is stored
+    /// under `title_key`, discard it and return `None`.
+    pub(super) fn take_matching(&mut self, title_key: usize, generation: u64) -> Option<usize> {
+        let (stored_gen, placement_key) = self.entries.get(&title_key).copied()?;
+        self.entries.remove(&title_key);
+        (stored_gen == generation).then_some(placement_key)
+    }
+
+    /// Discard any pending unclamp stored for `(title_key, generation)`.
+    pub(super) fn discard_matching(&mut self, title_key: usize, generation: u64) {
+        if self
+            .entries
+            .get(&title_key)
+            .is_some_and(|&(stored_gen, _)| stored_gen == generation)
+        {
+            self.entries.remove(&title_key);
+        }
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+/// Settle deferred `refused_unclamp_keys` after `submit_on_planned` (either `Ok` with per-item
+/// `failed_indices` or `Err` whole-batch failure):
+/// - Items whose upload succeeded (`!batch_failed && !item_failed && mapped_levels != Some(0)`) or
+///   that became `suppressed_gpu_written` (GPU now owns texels) emit their `placement_key` for
+///   immediate `vram::enqueue_pending_deferred_rewrite`.
+/// - Failed or all-zero-mapped items retain `(title_key, generation, placement_key)` in `pending`
+///   so the retry pass carries the SRV unclamp forward instead of stranding the SRV permanently
+///   clamped after `Levels::refused_min_mip` was already lowered.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn settle_batch_refused_unclamps(
+    pending: &mut PendingRefusedUnclamps,
+    refused_unclamp_keys: &[(usize, usize)],
+    planned: &[PlannedUploadItem],
+    title_keys: &[usize],
+    generations: &[u64],
+    mapped_levels: &[Option<u64>],
+    batch_failed: bool,
+    failed_indices: &[usize],
+) -> Vec<usize> {
+    let mut enqueue_now = Vec::new();
+    for &(idx, placement_key) in refused_unclamp_keys {
+        if planned[idx].suppressed_gpu_written {
+            enqueue_now.push(placement_key);
+            continue;
+        }
+        let item_failed = batch_failed
+            || failed_indices.contains(&idx)
+            || mapped_levels[idx] == Some(0);
+        if item_failed {
+            pending.retain(title_keys[idx], generations[idx], placement_key);
+        } else {
+            enqueue_now.push(placement_key);
+        }
+    }
+    enqueue_now
+}
+
+/// Leaf lock preserving deferred refused-unclamp placement keys across failed upload batches and
+/// per-item failures. Never nested with `TEXTURES`, `RETRY`, or `vram` locks.
+static PENDING_REFUSED_UNCLAMPS: Mutex<PendingRefusedUnclamps> =
+    Mutex::new(PendingRefusedUnclamps::new());
+static PENDING_REFUSED_UNCLAMPS_LEN: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+fn take_pending_refused_unclamp(title_key: usize, generation: u64) -> Option<usize> {
+    if PENDING_REFUSED_UNCLAMPS_LEN.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let mut g = PENDING_REFUSED_UNCLAMPS.lock().unwrap();
+    let key = g.take_matching(title_key, generation);
+    PENDING_REFUSED_UNCLAMPS_LEN.store(g.len(), Ordering::Release);
+    key
+}
+
+fn settle_global_refused_unclamps(
+    refused_unclamp_keys: &[(usize, usize)],
+    planned: &[PlannedUploadItem],
+    title_keys: &[usize],
+    generations: &[u64],
+    items: &[texture_upload::Item],
+    batch_failed: bool,
+    failed_indices: &[usize],
+) {
+    if refused_unclamp_keys.is_empty() {
+        return;
+    }
+    let mapped_levels: Vec<Option<u64>> = items.iter().map(|it| it.mapped_levels).collect();
+    let enqueue_now = {
+        let mut g = PENDING_REFUSED_UNCLAMPS.lock().unwrap();
+        let enqueue = settle_batch_refused_unclamps(
+            &mut g,
+            refused_unclamp_keys,
+            planned,
+            title_keys,
+            generations,
+            &mapped_levels,
+            batch_failed,
+            failed_indices,
+        );
+        PENDING_REFUSED_UNCLAMPS_LEN.store(g.len(), Ordering::Release);
+        enqueue
+    };
+    for key in enqueue_now {
+        super::super::vram::enqueue_pending_deferred_rewrite(key);
+    }
+}
+
 /// The textures of failed batches whose time came (`retry_failed`), as (texture, registration
 /// generation): one still at that generation, CPU-backed, not written by the GPU and not pending is
 /// made pending again (a whole upload); a replacement, removal, GPU writer or non-CPU-backed entry
@@ -337,6 +467,9 @@ pub(super) unsafe fn upload_all_with_scanned(
             seen -= 1;
             let title_key = g.d.res.as_raw() as usize;
             if is_entry_gpu_written(title_key) {
+                if let Some(key) = take_pending_refused_unclamp(title_key, g.d.generation) {
+                    super::super::vram::enqueue_pending_deferred_rewrite(key);
+                }
                 continue;
             }
             // (what it is may have changed since: it is looked at now then)
@@ -471,7 +604,8 @@ pub(super) unsafe fn upload_all_with_scanned(
             if clear_whole_deferred {
                 whole_deferred_keys.push((items.len(), title_key));
             }
-            if let Some(key) = deferred_unclamp_key {
+            let carried_unclamp_key = take_pending_refused_unclamp(title_key, d.generation);
+            if let Some(key) = deferred_unclamp_key.or(carried_unclamp_key) {
                 refused_unclamp_keys.push((items.len(), key));
             }
             title_keys.push(title_key);
@@ -544,13 +678,17 @@ pub(super) unsafe fn upload_all_with_scanned(
                         super::super::vram::deferred_uploaded_whole(key);
                     }
                 }
-                for (idx, key) in refused_unclamp_keys {
-                    if !planned[idx].suppressed_gpu_written
-                        && !failed.iter().any(|f| f.0 == idx)
-                        && items[idx].mapped_levels != Some(0)
-                    {
-                        super::super::vram::enqueue_pending_deferred_rewrite(key);
-                    }
+                if !refused_unclamp_keys.is_empty() {
+                    let failed_indices: Vec<usize> = failed.iter().map(|&(idx, _)| idx).collect();
+                    settle_global_refused_unclamps(
+                        &refused_unclamp_keys,
+                        &planned,
+                        &title_keys,
+                        &generations,
+                        &items,
+                        false,
+                        &failed_indices,
+                    );
                 }
                 if let Some(to) = to {
                     let waited = match cached_waited_q {
@@ -605,6 +743,17 @@ pub(super) unsafe fn upload_all_with_scanned(
                 if !retry_items.is_empty() {
                     RETRY.lock().unwrap().extend(retry_items);
                 }
+                // Preserve `refused_unclamp_keys` across failed batches so retries carry the SRV
+                // unclamp forward (and unclamp immediately for items that became GPU-written).
+                settle_global_refused_unclamps(
+                    &refused_unclamp_keys,
+                    &planned,
+                    &title_keys,
+                    &generations,
+                    &items,
+                    true,
+                    &[],
+                );
             }
         }
     }
@@ -644,8 +793,50 @@ pub(super) fn retry_failed() {
         due.push((res, generation));
         false
     });
-    let added = requeue_generations(&mut TEXTURES.lock().unwrap(), &due);
-    PENDING.fetch_add(added.len(), Ordering::Relaxed);
+    let (added_len, gpu_owned_unclamps, discard_unclamps) = {
+        let mut table = TEXTURES.lock().unwrap();
+        let added = requeue_generations(&mut table, &due);
+        let mut gpu_owned = Vec::new();
+        let mut discard = Vec::new();
+        if PENDING_REFUSED_UNCLAMPS_LEN.load(Ordering::Acquire) != 0 {
+            for &(res, reg_gen) in &due {
+                if let Some(e) = table.by_res.get(&res).filter(|e| e.generation == reg_gen) {
+                    if e.gpu_written || !e.cpu_backed {
+                        gpu_owned.push((res, reg_gen));
+                    }
+                } else if let Some(e) = table.shadowed.get(&res).filter(|e| e.generation == reg_gen) {
+                    if e.gpu_written || !e.cpu_backed {
+                        gpu_owned.push((res, reg_gen));
+                    } else {
+                        discard.push((res, reg_gen));
+                    }
+                } else {
+                    discard.push((res, reg_gen));
+                }
+            }
+        }
+        (added.len(), gpu_owned, discard)
+    };
+    PENDING.fetch_add(added_len, Ordering::Relaxed);
+    if !gpu_owned_unclamps.is_empty() || !discard_unclamps.is_empty() {
+        let enqueue_now: Vec<usize> = {
+            let mut g = PENDING_REFUSED_UNCLAMPS.lock().unwrap();
+            let mut out = Vec::new();
+            for (res, reg_gen) in gpu_owned_unclamps {
+                if let Some(pk) = g.take_matching(res, reg_gen) {
+                    out.push(pk);
+                }
+            }
+            for (res, reg_gen) in discard_unclamps {
+                g.discard_matching(res, reg_gen);
+            }
+            PENDING_REFUSED_UNCLAMPS_LEN.store(g.len(), Ordering::Release);
+            out
+        };
+        for key in enqueue_now {
+            super::super::vram::enqueue_pending_deferred_rewrite(key);
+        }
+    }
 }
 
 /// An upload of `changed` (None: all) of `res`, a texture of the console description `desc` with its

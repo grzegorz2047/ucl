@@ -388,6 +388,157 @@ impl PlannedUploadItem {
             || None,
         )
     }
+
+    /// Extended injectable convergence helper mirroring the exact two-stage validation in
+    /// [`submit_prepared_on_queue_validated`] + [`texture_upload::submit_prepared_validated`]:
+    /// validates under the upload slot before fill/record, invokes `after_record_before_turn_hook`
+    /// (simulating a late cross-queue GPU write or physical rebind between record and queue turn),
+    /// then re-validates right under the final queue turn strictly BEFORE invoking
+    /// `execute_on_queue_fn`.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::hle::d3d12x) fn plan_and_converge_upload_batch_with_turn_handoff<T>(
+        item_plans: &mut [(Option<Vec<(usize, usize)>>, Option<u64>)],
+        planned: &mut [PlannedUploadItem],
+        batch_rebind_gen: u64,
+        before_execute_hook: impl FnMut(usize),
+        rebind_gen_fn: impl FnMut() -> u64,
+        mut delta_fn: impl FnMut(usize, u64) -> super::super::vram::ReboundUploadDelta,
+        gpu_written_fn: impl FnMut(usize) -> bool,
+        mut merge_levels_fn: impl FnMut(usize, Option<Vec<(usize, usize)>>, &[u32]) -> Option<Vec<(usize, usize)>>,
+        mut after_record_before_turn_hook: impl FnMut(usize, &[(usize, Option<Vec<(usize, usize)>>, Option<u64>)]),
+        mut execute_on_queue_fn: impl FnMut(&[(usize, Option<Vec<(usize, usize)>>, Option<u64>)]) -> Result<T, String>,
+    ) -> Result<Option<T>, String> {
+        let mut record_attempt = 0usize;
+        converge_and_submit_upload_batch_core(
+            item_plans,
+            planned,
+            batch_rebind_gen,
+            before_execute_hook,
+            rebind_gen_fn,
+            gpu_written_fn,
+            |plans, planned, gpu_written| {
+                for ((changed, mapped_levels), meta) in plans.iter_mut().zip(planned.iter_mut()) {
+                    if meta.suppressed_gpu_written || gpu_written(meta.title_key) {
+                        let _ = PlannedUploadItem::suppress_gpu_written_item(changed, mapped_levels, meta);
+                    }
+                }
+            },
+            |plans, planned, gpu_written| {
+                for (orig_idx, ((changed, mapped_levels), meta)) in
+                    plans.iter_mut().zip(planned.iter_mut()).enumerate()
+                {
+                    let is_gpu = meta.suppressed_gpu_written || gpu_written(meta.title_key);
+                    let delta = if is_gpu {
+                        super::super::vram::ReboundUploadDelta::Unchanged
+                    } else {
+                        delta_fn(meta.real_key, meta.planned_rebind_gen)
+                    };
+                    let _ = apply_rebound_delta_to_plan(
+                        changed,
+                        mapped_levels,
+                        meta,
+                        is_gpu,
+                        delta,
+                        |cur, owed| merge_levels_fn(orig_idx, cur, owed),
+                    );
+                }
+            },
+            |plans, planned, expected_gen, rebind_gen, gpu_written| {
+                let active: Vec<(usize, Option<Vec<(usize, usize)>>, Option<u64>)> = plans
+                    .iter()
+                    .zip(planned.iter())
+                    .enumerate()
+                    .filter_map(|(orig_idx, ((changed, mapped_levels), meta))| {
+                        (!meta.suppressed_gpu_written).then(|| (orig_idx, changed.clone(), *mapped_levels))
+                    })
+                    .collect();
+                if active.is_empty() {
+                    return SubmitStep::Submitted(None);
+                }
+                // Stage 1: early validation under upload slot before fill/record.
+                if rebind_gen() != expected_gen {
+                    return SubmitStep::RebindAdvanced;
+                }
+                if planned
+                    .iter()
+                    .any(|meta| !meta.suppressed_gpu_written && gpu_written(meta.title_key))
+                {
+                    return SubmitStep::NewlyGpuWritten;
+                }
+                // Stage 2: fill & record finished; inject late cross-queue race before queue turn.
+                let attempt = record_attempt;
+                record_attempt += 1;
+                after_record_before_turn_hook(attempt, &active);
+                // Stage 3: final validation strictly inside the queue turn before ExecuteCommandLists.
+                if rebind_gen() != expected_gen {
+                    return SubmitStep::RebindAdvanced;
+                }
+                if planned
+                    .iter()
+                    .any(|meta| !meta.suppressed_gpu_written && gpu_written(meta.title_key))
+                {
+                    return SubmitStep::NewlyGpuWritten;
+                }
+                match execute_on_queue_fn(&active) {
+                    Ok(res) => SubmitStep::Submitted(Some(res)),
+                    Err(err) => SubmitStep::Fatal(err),
+                }
+            },
+            || None,
+        )
+    }
+
+    /// Test-only multi-round runner over `upload_rounds::PendingRefusedUnclamps` and
+    /// `upload_rounds::settle_batch_refused_unclamps` verifying deferred SRV unclamps survive
+    /// whole-batch failures, per-item failures, GPU-written transitions, and address reuse.
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    pub(in crate::hle::d3d12x) fn simulate_refused_unclamp_rounds_for_test(
+        rounds: &[(
+            Vec<(usize, u64, Option<usize>, Option<u64>, bool)>,
+            bool,
+            Vec<usize>,
+        )],
+    ) -> (Vec<Vec<usize>>, usize) {
+        let mut pending = PendingRefusedUnclamps::new();
+        let mut enqueued_per_round = Vec::with_capacity(rounds.len());
+        for (batch, batch_failed, failed_indices) in rounds {
+            let mut planned = Vec::with_capacity(batch.len());
+            let mut title_keys = Vec::with_capacity(batch.len());
+            let mut generations = Vec::with_capacity(batch.len());
+            let mut mapped_levels = Vec::with_capacity(batch.len());
+            let mut refused_unclamp_keys = Vec::new();
+            for (idx, &(title_key, reg_gen, fresh_key, mapped_mask, suppressed_gpu)) in batch.iter().enumerate() {
+                let carried = pending.take_matching(title_key, reg_gen);
+                if let Some(key) = fresh_key.or(carried) {
+                    refused_unclamp_keys.push((idx, key));
+                }
+                planned.push(PlannedUploadItem {
+                    title_key,
+                    real_key: title_key,
+                    planned_rebind_gen: 0,
+                    consumed_owed_levels: Vec::new(),
+                    suppressed_gpu_written: suppressed_gpu,
+                });
+                title_keys.push(title_key);
+                generations.push(reg_gen);
+                mapped_levels.push(mapped_mask);
+            }
+            let enqueued = settle_batch_refused_unclamps(
+                &mut pending,
+                &refused_unclamp_keys,
+                &planned,
+                &title_keys,
+                &generations,
+                &mapped_levels,
+                *batch_failed,
+                failed_indices,
+            );
+            enqueued_per_round.push(enqueued);
+        }
+        (enqueued_per_round, pending.len())
+    }
 }
 
 fn is_entry_gpu_written_in_table(t: &Table, title_key: usize) -> bool {
@@ -593,6 +744,25 @@ where
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QueueTurnAbort {
+    RebindAdvanced,
+    NewlyGpuWritten,
+}
+
+fn validate_batch_for_queue_turn(
+    expected_gen: u64,
+    planned: &[PlannedUploadItem],
+) -> Result<(), QueueTurnAbort> {
+    if super::super::vram::current_rebind_gen() != expected_gen {
+        return Err(QueueTurnAbort::RebindAdvanced);
+    }
+    if any_active_entry_gpu_written(planned) {
+        return Err(QueueTurnAbort::NewlyGpuWritten);
+    }
+    Ok(())
+}
+
 unsafe fn submit_prepared_on_queue_validated(
     dev: &ID3D12Device,
     queue: &ID3D12CommandQueue,
@@ -603,11 +773,11 @@ unsafe fn submit_prepared_on_queue_validated(
     let state = queue_upload_state(key);
     let mut slot = state.lock().unwrap();
     if let Some((expected_gen, planned)) = validate_under_slot {
-        if super::super::vram::current_rebind_gen() != expected_gen {
-            return SubmitStep::RebindAdvanced;
-        }
-        if any_active_entry_gpu_written(planned) {
-            return SubmitStep::NewlyGpuWritten;
+        if let Err(abort) = validate_batch_for_queue_turn(expected_gen, planned) {
+            return match abort {
+                QueueTurnAbort::RebindAdvanced => SubmitStep::RebindAdvanced,
+                QueueTurnAbort::NewlyGpuWritten => SubmitStep::NewlyGpuWritten,
+            };
         }
     }
     if slot.is_none() {
@@ -622,12 +792,26 @@ unsafe fn submit_prepared_on_queue_validated(
         return SubmitStep::Fatal("no fence for the queue".into());
     };
     // (a piece that panicked on the way into the upload buffer: the batch fails before anything
-    // is executed and is tried again, `RETRY`, rather than going up with what the buffer held)
+    // is executed and is tried again, `RETRY`, rather than going up with what the buffer held;
+    // right under `queue`'s final `queue_submit::with` turn before `ExecuteCommandLists`, re-verify
+    // `rebind_gen` and live `gpu_written` so a cross-queue race during fill/record aborts cleanly)
     let submitted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        texture_upload::submit_prepared(queue, prepared)
+        texture_upload::submit_prepared_validated(queue, prepared, || {
+            if let Some((expected_gen, planned)) = validate_under_slot {
+                validate_batch_for_queue_turn(expected_gen, planned)
+            } else {
+                Ok(())
+            }
+        })
     }));
     let (failed, f, bytes) = match submitted {
-        Ok(Ok(v)) => v,
+        Ok(Ok(texture_upload::SubmitPreparedOutcome::Submitted(v))) => v,
+        Ok(Ok(texture_upload::SubmitPreparedOutcome::Aborted(QueueTurnAbort::RebindAdvanced))) => {
+            return SubmitStep::RebindAdvanced;
+        }
+        Ok(Ok(texture_upload::SubmitPreparedOutcome::Aborted(QueueTurnAbort::NewlyGpuWritten))) => {
+            return SubmitStep::NewlyGpuWritten;
+        }
         Ok(Err(e)) => return SubmitStep::Fatal(e),
         Err(_) => return SubmitStep::Fatal("texture upload: filling the upload buffer panicked".to_string()),
     };

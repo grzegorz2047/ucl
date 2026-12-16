@@ -1667,12 +1667,34 @@ pub(super) unsafe fn prepare<'a>(dev: &'a ID3D12Device, items: &'a [Item]) -> Pr
     Prepared { dev, items, failed, pieces, work, bytes }
 }
 
+/// Result of [`submit_prepared_validated`]: either submitted (with optional in-flight `Job`) or
+/// aborted fail-closed right under `queue`'s `queue_submit::with` turn before `ExecuteCommandLists`.
+pub(super) enum SubmitPreparedOutcome<A> {
+    Submitted((Vec<(usize, String)>, Option<Job>, u64)),
+    Aborted(A),
+}
+
 pub(super) unsafe fn submit_prepared(
     queue: &ID3D12CommandQueue, prepared: Prepared<'_>,
 ) -> Result<(Vec<(usize, String)>, Option<Job>, u64), String> {
+    match submit_prepared_validated(queue, prepared, || Ok::<(), std::convert::Infallible>(()))? {
+        SubmitPreparedOutcome::Submitted(v) => Ok(v),
+        SubmitPreparedOutcome::Aborted(never) => match never {},
+    }
+}
+
+/// Submit a [`Prepared`] upload batch on `queue`, running `validate_at_queue_turn` strictly inside
+/// `queue`'s final `queue_submit::with` turn immediately before `ExecuteCommandLists`. On
+/// `Err(abort)`, skips `ExecuteCommandLists` completely, drops destination refs outside `FREE` via
+/// [`give_back`], and returns `Ok(SubmitPreparedOutcome::Aborted(abort))`.
+pub(super) unsafe fn submit_prepared_validated<A>(
+    queue: &ID3D12CommandQueue,
+    prepared: Prepared<'_>,
+    validate_at_queue_turn: impl FnOnce() -> Result<(), A>,
+) -> Result<SubmitPreparedOutcome<A>, String> {
     let Prepared { dev, items, failed, pieces, work, bytes } = prepared;
     if pieces.is_empty() {
-        return Ok((failed, None, 0));
+        return Ok(SubmitPreparedOutcome::Submitted((failed, None, 0)));
     }
     let mut job = take(dev, bytes)?;
     fill(items, &pieces, &work, job.ptr, bytes);
@@ -1695,8 +1717,23 @@ pub(super) unsafe fn submit_prepared(
     for of_item in pieces.chunk_by(|a, b| a.item == b.item) {
         job.targets.push(items[of_item[0].item].res.clone());
     }
-    super::sparse::pc_execute(queue, &job.list);
-    Ok((failed, Some(job), bytes))
+    // Hold `queue`'s submit turn across final ownership/generation re-validation and re-entrant
+    // `sparse::pc_execute` so no cross-queue GPU write or physical rebind can slip between
+    // fill/record and `ExecuteCommandLists`.
+    let turn = super::queue_submit::with(queue.as_raw() as usize, || {
+        validate_at_queue_turn()?;
+        super::sparse::pc_execute(queue, &job.list);
+        Ok(())
+    });
+    match turn {
+        Ok(()) => Ok(SubmitPreparedOutcome::Submitted((failed, Some(job), bytes))),
+        Err(abort) => {
+            // `ExecuteCommandLists` was skipped while `job.list` is closed and unused: release
+            // destination references outside `FREE` and return the upload buffer to the pool.
+            give_back(job);
+            Ok(SubmitPreparedOutcome::Aborted(abort))
+        }
+    }
 }
 
 #[cfg(test)]

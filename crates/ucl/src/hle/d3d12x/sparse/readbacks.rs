@@ -1403,18 +1403,34 @@ pub unsafe fn readback_after_execute(queue: &ID3D12CommandQueue, ranges: &[(usiz
     readback_after_execute_with(&STATE, queue, ranges, imms);
 }
 
-/// The PC `ExecuteCommandLists` of `queue` for `list` (an adopted title queue's own method,
-/// not UCL's hook: this is not a submit of the title's).
-pub(in crate::hle::d3d12x) unsafe fn pc_execute(queue: &ID3D12CommandQueue, list: &ID3D12GraphicsCommandList) {
+/// Run `validate` strictly inside `queue`'s `queue_submit::with` turn right before native
+/// `ExecuteCommandLists`; skips execution and returns `Err(err)` when validation fails closed.
+unsafe fn pc_execute_validated<E>(
+    queue: &ID3D12CommandQueue,
+    list: &ID3D12GraphicsCommandList,
+    validate: impl FnOnce() -> Result<(), E>,
+) -> Result<(), E> {
     type ExecFn = unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void);
     const SLOT: usize = 10;
     let q = queue.as_raw();
-    let f: ExecFn = if super::super::real::is_adopted(q) { std::mem::transmute(super::super::real::orig_fn(q, SLOT)) } else { std::mem::transmute(*(*(q as *const *const usize)).add(SLOT)) };
+    let f: ExecFn = if super::super::real::is_adopted(q) {
+        std::mem::transmute(super::super::real::orig_fn(q, SLOT))
+    } else {
+        std::mem::transmute(*(*(q as *const *const usize)).add(SLOT))
+    };
     let one = [list.as_raw()];
     // (main's ordered queue turn: re-entrant, so a caller already in it keeps it)
     super::super::queue_submit::with(q as usize, || {
+        validate()?;
         super::super::deferred_queue::submit_execute_raw(q, &one, || f(q, 1, one.as_ptr()));
-    });
+        Ok(())
+    })
+}
+
+/// The PC `ExecuteCommandLists` of `queue` for `list` (an adopted title queue's own method,
+/// not UCL's hook: this is not a submit of the title's).
+pub(in crate::hle::d3d12x) unsafe fn pc_execute(queue: &ID3D12CommandQueue, list: &ID3D12GraphicsCommandList) {
+    let _ = pc_execute_validated(queue, list, || Ok::<(), ()>(()));
 }
 
 /// copies back submitted and not landed yet, and whether any ran on the readback queue
