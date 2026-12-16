@@ -12,9 +12,9 @@
 //! - Keeps `UCL_RAM_MB` (`ram_budget.rs`) completely untouched and separate.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -30,8 +30,8 @@ mod tests;
 use ledger::{KnownOwnerRanges, KnownResidentTracker, OwnerId, RamLedger, Subcounts, VaKind, VaRegionInput};
 use report::{
     AttributionReport, DxcacheReport, HostRamReport, OtherBaseEntry, OwnerRow, PagingReport,
-    RamReport, RamVerdict, SubcountsReport, TopOwnerBrief, WorkerEntry, WorkersReport,
-    WsWatchReport,
+    RamReport, RamVerdict, RunIdentity, SubcountsReport, TopOwnerBrief, WorkerEntry,
+    WorkersReport, WsWatchReport,
 };
 use win32::{MonotonicU32, ProcessMemorySample, WsWatchState, PRIVATE_MINUS_WS_PROXY_NOTE, WS_SAMPLE_STRIDE};
 
@@ -157,6 +157,57 @@ fn switches_from_env() -> Switches {
 // -------------------------------------------------------------------------------------------------
 
 static EPOCH: OnceLock<Instant> = OnceLock::new();
+static ENABLED: OnceLock<bool> = OnceLock::new();
+static RUN_ID_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Fast-path process-lifetime check for whether Step 0 RAM telemetry is active.
+/// Default OFF; immutable for the lifetime of the process once resolved so producer/consumer
+/// and create/release hook counters remain strictly balanced.
+#[inline]
+pub(crate) fn enabled() -> bool {
+    *ENABLED.get_or_init(|| switches_from_env().any_enabled())
+}
+
+fn current_unix_s() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Resolve a clean-room per-run identifier from `UCL_RAM_RUN_ID` (if set and clean-room safe)
+/// or generate one from `pid`, `started_at_unix_s`, and a monotonic process timestamp/counter.
+pub(crate) fn resolve_run_id(
+    env_val: Option<&str>,
+    pid: u32,
+    started_at_unix_s: u64,
+    mono_ns: u64,
+) -> String {
+    if let Some(raw) = env_val {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let clean = report::sanitize_clean_room_token(trimmed);
+            if clean != "redacted" && clean != "unknown" {
+                return clean;
+            }
+        }
+    }
+    let seq = RUN_ID_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("run-{pid}-{started_at_unix_s}-{mono_ns:x}-{seq}")
+}
+
+fn new_run_identity() -> RunIdentity {
+    let pid = win32::current_pid();
+    let started_at_unix_s = current_unix_s();
+    let mono_ns = u64::try_from(EPOCH.get_or_init(Instant::now).elapsed().as_nanos())
+        .unwrap_or(u64::MAX);
+    let env_run_id = std::env::var("UCL_RAM_RUN_ID").ok();
+    let run_id = resolve_run_id(env_run_id.as_deref(), pid, started_at_unix_s, mono_ns);
+    RunIdentity {
+        run_id,
+        pid,
+        started_at_unix_s,
+    }
+}
 
 #[inline]
 pub(crate) fn now_ms() -> u64 {
@@ -408,6 +459,7 @@ struct DxcacheState {
 struct SamplerState {
     switches: Switches,
     logs_dir: PathBuf,
+    run_identity: RunIdentity,
     started_at: Instant,
     host_ram: HostRamState,
     paging: PagingState,
@@ -431,6 +483,7 @@ impl SamplerState {
         Self {
             switches,
             logs_dir,
+            run_identity: new_run_identity(),
             started_at: Instant::now(),
             host_ram: HostRamState::default(),
             paging: PagingState::default(),
@@ -535,9 +588,10 @@ impl SamplerState {
         let attribution = if self.has_va_partition {
             AttributionReport {
                 va_commit_private_bytes: Some(part.va_commit_private_bytes),
-                va_commit_mapped_bytes: Some(part.va_commit_mapped_bytes),
+                va_mapped_bytes: Some(part.va_mapped_bytes),
                 va_commit_image_bytes: Some(part.va_commit_image_bytes),
                 va_commit_other_bytes: Some(part.va_commit_other_bytes),
+                va_accounting_note: ledger::VA_ACCOUNTING_NOTE.to_string(),
                 other_commit_bytes: Some(
                     part.committed_by_owner[OwnerId::DriverOrHeapOther as usize],
                 ),
@@ -554,7 +608,10 @@ impl SamplerState {
                     .collect(),
             }
         } else {
-            AttributionReport::default()
+            AttributionReport {
+                va_accounting_note: ledger::VA_ACCOUNTING_NOTE.to_string(),
+                ..AttributionReport::default()
+            }
         };
 
         let owners: Vec<OwnerRow> = OwnerId::ALL
@@ -677,7 +734,7 @@ impl SamplerState {
         };
 
         let etw_hardfaults = if merge_etw {
-            report::load_etw_sidecar(&self.logs_dir)
+            report::load_etw_sidecar(&self.logs_dir, &self.run_identity)
         } else {
             None
         };
@@ -749,6 +806,9 @@ impl SamplerState {
 
         RamReport {
             version: report::REPORT_VERSION,
+            run_id: self.run_identity.run_id.clone(),
+            pid: self.run_identity.pid,
+            started_at_unix_s: self.run_identity.started_at_unix_s,
             reason: report::sanitize_clean_room_token(reason),
             uptime_s,
             switches: sw,
@@ -999,7 +1059,9 @@ pub fn start(logs_dir: &Path) {
         return;
     }
     let switches = switches_from_env();
-    if !switches.any_enabled() {
+    let any_enabled = switches.any_enabled();
+    let _ = ENABLED.set(any_enabled);
+    if !any_enabled {
         return;
     }
 
@@ -1012,10 +1074,12 @@ pub fn start(logs_dir: &Path) {
 
     let state = SamplerState::new(switches, logs_dir.to_path_buf());
     let ws_ok = state.ws_watch.available;
+    let run_id = state.run_identity.run_id.clone();
     let _ = STATE.set(Mutex::new(state));
 
     crate::xlog_info!(
-        "ram-telemetry: started (paging={} resident={} va_walk={} ws_watch={}({}) idle_dup={} workers={} dxcache={})",
+        "ram-telemetry: started (run_id={} paging={} resident={} va_walk={} ws_watch={}({}) idle_dup={} workers={} dxcache={})",
+        run_id,
         switches.paging as u8,
         switches.resident as u8,
         switches.va_walk as u8,

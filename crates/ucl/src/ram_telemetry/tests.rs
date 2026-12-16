@@ -6,11 +6,12 @@ use std::path::PathBuf;
 use super::idle_dup::{compute_owner_idle_dup, OwnerIdleDup};
 use super::ledger::{
     partition_va_regions, KnownOwnerRanges, KnownResidentTracker, OwnerId, VaKind, VaRegionInput,
-    WsFaultKind,
+    WsFaultKind, VA_ACCOUNTING_NOTE,
 };
 use super::report::{
     format_1hz_line, format_verdict_line, load_etw_sidecar, sanitize_clean_room_token,
-    write_atomic, EtwHardFaultsSidecar, RamReport, ETW_SIDECAR_FILE_NAME, REPORT_FILE_NAME,
+    write_atomic, EtwHardFaultsSidecar, RamReport, RunIdentity, ETW_SIDECAR_FILE_NAME,
+    ETW_SIDECAR_START_SKEW_S, REPORT_FILE_NAME,
 };
 use super::win32::{
     parse_system_process_info, parse_ws_changes_ex, parse_ws_ex_flags, sample_page_addresses,
@@ -19,7 +20,7 @@ use super::win32::{
     WS_SAMPLE_STRIDE,
 };
 use super::workers::WorkerTracker;
-use super::{parse_switches, run_isolated_tick_for_test, Switches};
+use super::{parse_switches, resolve_run_id, run_isolated_tick_for_test, Switches};
 
 fn temp_test_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -410,6 +411,7 @@ fn disjoint_alias_once_attribution_and_other_commit_pct() {
 
     let part = partition_va_regions(&regions, &known, &dxcache_bases);
     assert_eq!(part.va_commit_private_bytes, 20 << 20);
+    assert_eq!(part.va_mapped_bytes, 4 << 20);
     assert_eq!(part.committed_by_owner[OwnerId::UmaCommitted as usize], 6 << 20);
     assert_eq!(part.committed_by_owner[OwnerId::SparseCpuCopy as usize], 4 << 20);
     assert_eq!(part.committed_by_owner[OwnerId::UmaOtherAperture as usize], 0);
@@ -595,8 +597,16 @@ fn switch_precedence_and_atomic_json_roundtrip_with_etw_sidecar() {
     // Atomic JSON roundtrip + optional ETW sidecar merge.
     let dir = temp_test_dir("roundtrip");
     let _cleanup = DirCleanup(dir.clone());
+    let identity = RunIdentity {
+        run_id: "run-roundtrip-1234".to_string(),
+        pid: 1234,
+        started_at_unix_s: 1_700_000_100,
+    };
     let sidecar = EtwHardFaultsSidecar {
         status: "captured".to_string(),
+        run_id: Some(identity.run_id.clone()),
+        target_pid: Some(identity.pid),
+        started_at_unix_s: Some(identity.started_at_unix_s),
         root_pid: Some(1234),
         tracked_pids_count: Some(3),
         duration_s: Some(120.5),
@@ -611,11 +621,14 @@ fn switch_precedence_and_atomic_json_roundtrip_with_etw_sidecar() {
     };
     let sidecar_path = dir.join(ETW_SIDECAR_FILE_NAME);
     std::fs::write(&sidecar_path, serde_json::to_string_pretty(&sidecar).unwrap()).unwrap();
-    let loaded_etw = load_etw_sidecar(&dir).expect("load etw sidecar");
+    let loaded_etw = load_etw_sidecar(&dir, &identity).expect("load etw sidecar");
     assert_eq!(loaded_etw, sidecar);
 
     let report = RamReport {
         version: 1,
+        run_id: identity.run_id,
+        pid: identity.pid,
+        started_at_unix_s: identity.started_at_unix_s,
         reason: "test_roundtrip".to_string(),
         uptime_s: 120.5,
         switches: m_on,
@@ -647,6 +660,10 @@ fn telemetry_tick_does_not_initialize_uma() {
         assert!(crate::gpu::uma::existing().is_none());
     }
     assert_eq!(report.version, 1);
+    assert_eq!(report.pid, std::process::id());
+    assert!(!report.run_id.is_empty());
+    assert!(report.started_at_unix_s > 0);
+    assert_eq!(report.attribution.va_accounting_note, VA_ACCOUNTING_NOTE);
     assert_eq!(report.subcounts.translation_cache_bytes, None);
 }
 
@@ -664,16 +681,32 @@ fn privacy_sanitization_strips_paths_and_emits_clean_room_outputs() {
     assert_eq!(sanitize_clean_room_token("/tmp/dir/run"), "redacted");
     assert_eq!(sanitize_clean_room_token("skipped_not_elevated"), "skipped_not_elevated");
 
+    // Run ID resolution sanitizes untrusted env values and falls back cleanly on paths.
+    assert_eq!(
+        resolve_run_id(Some("custom-run-01"), 4242, 1_700_000_100, 99),
+        "custom-run-01"
+    );
+    let fallback_id = resolve_run_id(Some(r"C:\Users\u\bad.exe"), 4242, 1_700_000_100, 99);
+    assert!(fallback_id.starts_with("run-4242-1700000100-"));
+
     // Malformed ETW sidecar carrying a raw Windows path in `status`/`note` MUST be redacted on load.
     let dir = temp_test_dir("privacy");
     let _cleanup = DirCleanup(dir.clone());
+    let identity = RunIdentity {
+        run_id: "run-privacy-4242".to_string(),
+        pid: 4242,
+        started_at_unix_s: 1_700_000_100,
+    };
     let bad_sidecar = r#"{
         "status": "C:\\Users\\u\\AppData\\Local\\NVIDIA\\DXCache\\0002.bin",
+        "run_id": "run-privacy-4242",
+        "target_pid": 4242,
+        "started_at_unix_s": 1700000100,
         "note": "D:\\tmp\\tool.exe",
         "pagefile_hard_faults": 0
     }"#;
     std::fs::write(dir.join(ETW_SIDECAR_FILE_NAME), bad_sidecar).unwrap();
-    let sanitized = load_etw_sidecar(&dir).expect("load sanitized sidecar");
+    let sanitized = load_etw_sidecar(&dir, &identity).expect("load sanitized sidecar");
     assert_eq!(sanitized.status, "redacted");
     assert_eq!(sanitized.note.as_deref(), Some("redacted"));
 
@@ -694,4 +727,240 @@ fn privacy_sanitization_strips_paths_and_emits_clean_room_outputs() {
     }
     assert!(line_1hz.contains(PRIVATE_MINUS_WS_PROXY_NOTE));
     assert!(verdict.contains(PRIVATE_MINUS_WS_PROXY_NOTE));
+}
+
+#[test]
+fn atomic_report_writer_preserves_last_good_on_failure_and_overwrites_cleanly() {
+    let dir = temp_test_dir("atomic-preserve");
+    let _cleanup = DirCleanup(dir.clone());
+    let report_path = dir.join(REPORT_FILE_NAME);
+
+    let initial = RamReport {
+        version: 1,
+        run_id: "run-atomic-1".to_string(),
+        pid: 1001,
+        started_at_unix_s: 1_700_000_100,
+        reason: "initial_good".to_string(),
+        uptime_s: 10.0,
+        ..RamReport::default()
+    };
+    write_atomic(&report_path, &initial).expect("initial atomic write");
+    let parsed_initial: RamReport =
+        serde_json::from_str(&std::fs::read_to_string(&report_path).unwrap()).unwrap();
+    assert_eq!(parsed_initial, initial);
+
+    // Normal atomic overwrite replaces the previous report cleanly.
+    let updated = RamReport {
+        reason: "updated_good".to_string(),
+        uptime_s: 25.0,
+        ..initial.clone()
+    };
+    write_atomic(&report_path, &updated).expect("normal atomic overwrite");
+    let parsed_updated: RamReport =
+        serde_json::from_str(&std::fs::read_to_string(&report_path).unwrap()).unwrap();
+    assert_eq!(parsed_updated, updated);
+
+    // Replacement failure MUST preserve the last-good report untouched and clean up only the temp file.
+    #[cfg(windows)]
+    {
+        struct ClearReadOnly(PathBuf);
+        impl Drop for ClearReadOnly {
+            fn drop(&mut self) {
+                if let Ok(meta) = std::fs::metadata(&self.0) {
+                    let mut perms = meta.permissions();
+                    perms.set_readonly(false);
+                    let _ = std::fs::set_permissions(&self.0, perms);
+                }
+            }
+        }
+
+        let mut perms = std::fs::metadata(&report_path)
+            .expect("metadata")
+            .permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&report_path, perms).expect("set read-only");
+        let guard = ClearReadOnly(report_path.clone());
+
+        let failing = RamReport {
+            reason: "should_not_replace".to_string(),
+            uptime_s: 99.0,
+            ..updated.clone()
+        };
+        let err = write_atomic(&report_path, &failing);
+        assert!(
+            err.is_err(),
+            "atomic replacement of a read-only target must fail on Windows"
+        );
+
+        let preserved: RamReport =
+            serde_json::from_str(&std::fs::read_to_string(&report_path).expect("still exists"))
+                .expect("still valid json");
+        assert_eq!(preserved, updated);
+
+        let remaining: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(remaining, vec![REPORT_FILE_NAME.to_string()]);
+
+        drop(guard);
+
+        write_atomic(&report_path, &failing).expect("overwrite after clearing read-only");
+        let parsed_after: RamReport =
+            serde_json::from_str(&std::fs::read_to_string(&report_path).unwrap()).unwrap();
+        assert_eq!(parsed_after, failing);
+    }
+
+    #[cfg(not(windows))]
+    {
+        let dir_target = dir.join("dir-target");
+        std::fs::create_dir(&dir_target).unwrap();
+        assert!(write_atomic(&dir_target, &updated).is_err());
+        assert!(dir_target.is_dir());
+    }
+}
+
+#[test]
+fn etw_sidecar_validation_rejects_stale_and_foreign_runs() {
+    let dir = temp_test_dir("etw-validate");
+    let _cleanup = DirCleanup(dir.clone());
+    let sidecar_path = dir.join(ETW_SIDECAR_FILE_NAME);
+
+    let expected = RunIdentity {
+        run_id: "run-4242-1700000500-0".to_string(),
+        pid: 4242,
+        started_at_unix_s: 1_700_000_500,
+    };
+    let base_sidecar = EtwHardFaultsSidecar {
+        status: "captured".to_string(),
+        run_id: Some(expected.run_id.clone()),
+        target_pid: Some(expected.pid),
+        started_at_unix_s: Some(expected.started_at_unix_s),
+        root_pid: Some(expected.pid),
+        pagefile_hard_faults: Some(7),
+        ..EtwHardFaultsSidecar::default()
+    };
+
+    let write_and_load = |sc: &EtwHardFaultsSidecar| {
+        std::fs::write(&sidecar_path, serde_json::to_string_pretty(sc).unwrap()).unwrap();
+        load_etw_sidecar(&dir, &expected)
+    };
+
+    // 1. Exact matching pid + run_id + timestamp is accepted.
+    let ok = write_and_load(&base_sidecar).expect("matching sidecar must load");
+    assert_eq!(ok.pagefile_hard_faults, Some(7));
+
+    // 2. Absent run_id with matching pid and timestamp within 60 s skew is accepted.
+    let no_run_id_skew_ok = EtwHardFaultsSidecar {
+        run_id: None,
+        started_at_unix_s: Some(expected.started_at_unix_s - ETW_SIDECAR_START_SKEW_S),
+        ..base_sidecar.clone()
+    };
+    assert!(write_and_load(&no_run_id_skew_ok).is_some());
+
+    // 3. Mismatched target_pid is rejected even if run_id matches.
+    let wrong_pid = EtwHardFaultsSidecar {
+        target_pid: Some(9999),
+        ..base_sidecar.clone()
+    };
+    assert!(write_and_load(&wrong_pid).is_none());
+
+    // 4. Missing target_pid is rejected.
+    let missing_pid = EtwHardFaultsSidecar {
+        target_pid: None,
+        ..base_sidecar.clone()
+    };
+    assert!(write_and_load(&missing_pid).is_none());
+
+    // 5. Mismatched run_id is rejected even if target_pid matches.
+    let wrong_run_id = EtwHardFaultsSidecar {
+        run_id: Some("run-other-4242".to_string()),
+        ..base_sidecar.clone()
+    };
+    assert!(write_and_load(&wrong_run_id).is_none());
+
+    // 6. Empty/whitespace run_id is rejected.
+    let blank_run_id = EtwHardFaultsSidecar {
+        run_id: Some("   ".to_string()),
+        ..base_sidecar.clone()
+    };
+    assert!(write_and_load(&blank_run_id).is_none());
+
+    // 7. Stale timestamp older than process start minus 60 s skew is rejected.
+    let stale_ts = EtwHardFaultsSidecar {
+        started_at_unix_s: Some(expected.started_at_unix_s - ETW_SIDECAR_START_SKEW_S - 1),
+        ..base_sidecar.clone()
+    };
+    assert!(write_and_load(&stale_ts).is_none());
+
+    // 8. Missing timestamp is rejected.
+    let missing_ts = EtwHardFaultsSidecar {
+        started_at_unix_s: None,
+        ..base_sidecar
+    };
+    assert!(write_and_load(&missing_ts).is_none());
+}
+
+#[test]
+fn gfx_records_queued_bytes_add_before_send_and_rollback_on_failure() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    use crate::hle::d3d12x::gfx_records::{note_dequeued_bytes, send_with_queued_bytes};
+
+    // 1. Add-before-send + consumer dequeue returns to exact zero.
+    let queued = Arc::new(AtomicU64::new(0));
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    assert!(send_with_queued_bytes(&tx, vec![1u8; 128], &queued, true));
+    assert_eq!(queued.load(Ordering::Relaxed), 128);
+    assert!(send_with_queued_bytes(&tx, vec![2u8; 256], &queued, true));
+    assert_eq!(queued.load(Ordering::Relaxed), 384);
+
+    let p1 = rx.recv().unwrap();
+    note_dequeued_bytes(p1.len() as u64, &queued, true);
+    assert_eq!(queued.load(Ordering::Relaxed), 256);
+    let p2 = rx.recv().unwrap();
+    note_dequeued_bytes(p2.len() as u64, &queued, true);
+    assert_eq!(queued.load(Ordering::Relaxed), 0);
+
+    // 2. Rollback on send failure (disconnected receiver) never overcounts.
+    drop(rx);
+    assert!(!send_with_queued_bytes(&tx, vec![3u8; 512], &queued, true));
+    assert_eq!(queued.load(Ordering::Relaxed), 0);
+
+    // 3. Saturating subtraction prevents underflow on extra dequeue calls.
+    note_dequeued_bytes(999, &queued, true);
+    assert_eq!(queued.load(Ordering::Relaxed), 0);
+
+    // 4. Disabled tracking (`track = false`) performs zero counter mutations.
+    let (tx_off, rx_off) = std::sync::mpsc::channel::<Vec<u8>>();
+    assert!(send_with_queued_bytes(&tx_off, vec![4u8; 64], &queued, false));
+    assert_eq!(queued.load(Ordering::Relaxed), 0);
+    let p_off = rx_off.recv().unwrap();
+    note_dequeued_bytes(p_off.len() as u64, &queued, false);
+    assert_eq!(queued.load(Ordering::Relaxed), 0);
+    drop(rx_off);
+    assert!(!send_with_queued_bytes(&tx_off, vec![5u8; 64], &queued, false));
+    assert_eq!(queued.load(Ordering::Relaxed), 0);
+
+    // 5. Fast concurrent consumer cannot race ahead of producer add.
+    let (tx_conc, rx_conc) = std::sync::mpsc::channel::<Vec<u8>>();
+    let q_cons = Arc::clone(&queued);
+    let consumer = std::thread::spawn(move || {
+        let mut count = 0usize;
+        for payload in rx_conc.iter() {
+            note_dequeued_bytes(payload.len() as u64, &q_cons, true);
+            count += 1;
+        }
+        count
+    });
+    const TOTAL: usize = 2_000;
+    for i in 0..TOTAL {
+        let len = (i % 257) + 1;
+        assert!(send_with_queued_bytes(&tx_conc, vec![0xAAu8; len], &queued, true));
+    }
+    drop(tx_conc);
+    assert_eq!(consumer.join().unwrap(), TOTAL);
+    assert_eq!(queued.load(Ordering::Acquire), 0);
 }

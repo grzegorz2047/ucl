@@ -1,4 +1,4 @@
-//! Platform-neutral RAM telemetry ledger: disjoint physical-backing owner attribution,
+//! Platform-neutral RAM telemetry ledger: disjoint virtual-address owner attribution,
 //! 64 KiB block-generation `KnownResidentTracker`, non-additive subcounts, and running owner
 //! statistics (reusable across PC RAM and PS5 direct-memory backends).
 
@@ -9,6 +9,11 @@ use crate::hle::d3d12x::memory_report::other_sweep::{merge_intervals, split_agai
 use super::win32::{BLOCK_BYTES, PAGE_BYTES};
 
 const TOP_OTHER_BASES_LIMIT: usize = 16;
+
+/// Explicit disclaimer clarifying that VA-walk attribution partitions committed/mapped virtual
+/// address ranges/pages, NOT deduplicated underlying physical pages (e.g. separate `MEM_MAPPED`
+/// views of the same section are accounted at each mapped VA).
+pub(crate) const VA_ACCOUNTING_NOTE: &str = "va_ranges_not_deduplicated_physical_pages";
 
 /// Platform-neutral classification of a virtual-memory region's backing type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,10 +35,12 @@ pub(crate) struct VaRegionInput {
     pub protect: u32,
 }
 
-/// Disjoint physical-backing owner buckets.
+/// Disjoint virtual-address owner buckets.
 ///
-/// Order defines precedence when VA aliases overlap: each byte of physical backing is attributed
-/// to **at most one** owner; heap/DXGI/cache breakdowns live in `Subcounts` without double-counting.
+/// Order defines precedence when known-owner registry spans overlap on the same virtual address:
+/// each committed VA range is attributed to **at most one** owner. Note that this is VA-range
+/// accounting, not physical PFN deduplication — separate mapped VAs backed by the same shared
+/// section remain distinct VA ranges; heap/DXGI/cache breakdowns live in `Subcounts`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum OwnerId {
     UmaCommitted = 0,
@@ -159,10 +166,15 @@ impl OwnerIntervalMap {
 }
 
 /// Output of one disjoint VA-partition pass.
+///
+/// All byte totals represent committed/mapped virtual address ranges (`VA_ACCOUNTING_NOTE`),
+/// not deduplicated underlying physical pages.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct VaPartition {
     pub va_commit_private_bytes: u64,
-    pub va_commit_mapped_bytes: u64,
+    /// Total committed `MEM_MAPPED` virtual address range bytes (separate mapped VAs of the same
+    /// file/section are counted per VA view, not physically deduplicated).
+    pub va_mapped_bytes: u64,
     pub va_commit_image_bytes: u64,
     pub va_commit_other_bytes: u64,
     pub committed_by_owner: [u64; OwnerId::COUNT],
@@ -181,8 +193,9 @@ impl VaPartition {
     }
 }
 
-/// Partition committed VA regions into strictly disjoint per-owner intervals so aliases are counted
-/// exactly once and the sum across private owners equals `va_commit_private_bytes`.
+/// Partition committed VA regions into strictly disjoint per-owner VA intervals so overlapping
+/// known-owner spans on the same VA are attributed once and the sum across private owners equals
+/// `va_commit_private_bytes`. Separate mapped VAs sharing physical backing remain distinct VA ranges.
 pub(crate) fn partition_va_regions(
     regions: &[VaRegionInput],
     known: &KnownOwnerRanges,
@@ -312,7 +325,10 @@ pub(crate) fn partition_va_regions(
                 }
             }
             VaKind::Mapped => {
-                out.va_commit_mapped_bytes = out.va_commit_mapped_bytes.saturating_add(bytes);
+                // VA-walk accounting: sums committed `MEM_MAPPED` virtual address spans (separate
+                // mapped VAs of the same section/cache are counted per VA view, not physically
+                // deduplicated by PFN).
+                out.va_mapped_bytes = out.va_mapped_bytes.saturating_add(bytes);
                 let owner = if nv_dxcache_alloc_bases.contains(&reg.alloc_base) {
                     OwnerId::MappedNvDxcache
                 } else {
@@ -477,7 +493,7 @@ impl KnownResidentTracker {
     }
 }
 
-/// Non-additive subcounts (tracked separately from disjoint physical-backing owner totals so
+/// Non-additive subcounts (tracked separately from disjoint VA-range owner totals so
 /// overlapping DXGI/heap/cache views are never double-counted).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Subcounts {

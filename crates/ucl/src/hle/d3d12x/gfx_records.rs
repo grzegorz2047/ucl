@@ -1003,6 +1003,54 @@ static TELEMETRY_QUEUED_BYTES: std::sync::atomic::AtomicU64 =
 static TELEMETRY_LAST_TOUCH_MS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
+#[inline]
+fn sub_queued_bytes(counter: &std::sync::atomic::AtomicU64, bytes: u64) {
+    use std::sync::atomic::Ordering;
+    if bytes == 0 {
+        return;
+    }
+    let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+        Some(cur.saturating_sub(bytes))
+    });
+}
+
+/// Enqueue `payload` onto `tx` while maintaining `queued_bytes` without an add-after-send race:
+/// when `track` is true, `payload.len()` is added BEFORE `tx.send` (so a fast consumer thread
+/// cannot subtract before the producer adds) and rolled back with saturating subtraction if
+/// `tx.send` fails.
+pub(crate) fn send_with_queued_bytes(
+    tx: &std::sync::mpsc::Sender<Vec<u8>>,
+    payload: Vec<u8>,
+    queued_bytes: &std::sync::atomic::AtomicU64,
+    track: bool,
+) -> bool {
+    use std::sync::atomic::Ordering;
+    let payload_len = payload.len() as u64;
+    if track {
+        queued_bytes.fetch_add(payload_len, Ordering::Relaxed);
+    }
+    if tx.send(payload).is_ok() {
+        true
+    } else {
+        if track {
+            sub_queued_bytes(queued_bytes, payload_len);
+        }
+        false
+    }
+}
+
+/// Account for one dequeued `payload` of `len` bytes on the consumer side when `track` is true.
+#[inline]
+pub(crate) fn note_dequeued_bytes(
+    len: u64,
+    queued_bytes: &std::sync::atomic::AtomicU64,
+    track: bool,
+) {
+    if track {
+        sub_queued_bytes(queued_bytes, len);
+    }
+}
+
 /// Cheap RAM telemetry snapshot: `(seen_records, estimated_in_memory_bytes, last_touch_ms)`.
 pub(crate) fn ram_telemetry_stats() -> (usize, u64, Option<u64>) {
     use std::sync::atomic::Ordering;
@@ -1022,47 +1070,59 @@ pub(crate) fn note(payload: Vec<u8>) {
     if cfg!(test) {
         return;
     }
+    let track = crate::ram_telemetry::enabled();
     static TX: OnceLock<Mutex<mpsc::Sender<Vec<u8>>>> = OnceLock::new();
     let tx = TX.get_or_init(|| {
         let (tx, rx) = mpsc::channel::<Vec<u8>>();
         let _ = std::thread::Builder::new().name("ucl-gfx-records".into()).spawn(move || {
+            let track = crate::ram_telemetry::enabled();
             let (path, cap) = (path(), cap_bytes());
             let mut w = match Writer::open(&path, cap) {
                 Ok(w) => w,
                 Err(e) => {
                     crate::xlog_warn!("D3D12.X: {}: {e} – the graphics pipelines of this run are not prepared before the next", path.display());
+                    if track {
+                        while let Ok(dropped) = rx.try_recv() {
+                            note_dequeued_bytes(dropped.len() as u64, &TELEMETRY_QUEUED_BYTES, true);
+                        }
+                    }
                     return;
                 }
             };
-            TELEMETRY_SEEN_COUNT.store(w.count(), Ordering::Relaxed);
+            if track {
+                TELEMETRY_SEEN_COUNT.store(w.count(), Ordering::Relaxed);
+            }
             crate::xlog_info!("D3D12.X: graphics pipelines are recorded at their first use for the next run's preparation ({} from earlier runs)", w.count());
             for payload in rx.iter() {
-                let len = payload.len() as u64;
-                let _ = TELEMETRY_QUEUED_BYTES.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-                    Some(cur.saturating_sub(len))
-                });
+                note_dequeued_bytes(payload.len() as u64, &TELEMETRY_QUEUED_BYTES, track);
                 match w.add(&payload) {
                     Ok(Added::Full) => {
-                        TELEMETRY_SEEN_COUNT.store(w.count(), Ordering::Relaxed);
+                        if track {
+                            TELEMETRY_SEEN_COUNT.store(w.count(), Ordering::Relaxed);
+                        }
                         crate::xlog_warn!("D3D12.X: the graphics pipeline records are at their cap of {} MB (UCL_GFX_RECORDS_MB): pipelines first used from here on are not prepared before the next run", cap >> 20);
                         // (the rest are dropped unread)
                         for dropped in rx.iter() {
-                            let dlen = dropped.len() as u64;
-                            let _ = TELEMETRY_QUEUED_BYTES.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-                                Some(cur.saturating_sub(dlen))
-                            });
+                            note_dequeued_bytes(dropped.len() as u64, &TELEMETRY_QUEUED_BYTES, track);
                         }
                         return;
                     }
                     Ok(_) => {
-                        TELEMETRY_SEEN_COUNT.store(w.count(), Ordering::Relaxed);
-                        TELEMETRY_LAST_TOUCH_MS.store(
-                            crate::ram_telemetry::now_ms().saturating_add(1),
-                            Ordering::Relaxed,
-                        );
+                        if track {
+                            TELEMETRY_SEEN_COUNT.store(w.count(), Ordering::Relaxed);
+                            TELEMETRY_LAST_TOUCH_MS.store(
+                                crate::ram_telemetry::now_ms().saturating_add(1),
+                                Ordering::Relaxed,
+                            );
+                        }
                     }
                     Err(e) => {
                         crate::xlog_warn!("D3D12.X: {}: {e} – no more graphics pipelines are recorded in this run", path.display());
+                        if track {
+                            while let Ok(dropped) = rx.try_recv() {
+                                note_dequeued_bytes(dropped.len() as u64, &TELEMETRY_QUEUED_BYTES, true);
+                            }
+                        }
                         return;
                     }
                 }
@@ -1070,9 +1130,7 @@ pub(crate) fn note(payload: Vec<u8>) {
         });
         Mutex::new(tx)
     });
-    let payload_len = payload.len() as u64;
-    if tx.lock().unwrap().send(payload).is_ok() {
-        TELEMETRY_QUEUED_BYTES.fetch_add(payload_len, Ordering::Relaxed);
+    if send_with_queued_bytes(&tx.lock().unwrap(), payload, &TELEMETRY_QUEUED_BYTES, track) && track {
         TELEMETRY_LAST_TOUCH_MS.store(
             crate::ram_telemetry::now_ms().saturating_add(1),
             Ordering::Relaxed,

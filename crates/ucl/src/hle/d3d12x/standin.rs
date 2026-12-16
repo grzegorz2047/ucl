@@ -153,8 +153,10 @@ pub unsafe fn shell(key: Key, make: impl FnOnce() -> Result<usize, HRESULT>) -> 
     };
     let pipeline = shared.pipeline;
     let p = Box::into_raw(Box::new(Shell { vtable: vtable() as *const usize, refs: AtomicU32::new(1), shared, data: Mutex::new(Vec::new()) }));
-    LIVE_SHELLS.fetch_add(1, Ordering::Relaxed);
-    touch_telemetry();
+    if crate::ram_telemetry::enabled() {
+        LIVE_SHELLS.fetch_add(1, Ordering::Relaxed);
+        touch_telemetry();
+    }
     Ok((p as *mut c_void, pipeline))
 }
 
@@ -216,18 +218,20 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
     if n == 0 {
         super::real::standin_released(this as usize);
         let mut boxed = Box::from_raw(this as *mut Shell);
-        let freed: u64 = boxed
-            .data
-            .get_mut()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .map(|(_, d)| data_bytes(d))
-            .sum();
-        sub_private_data_bytes(freed);
-        let _ = LIVE_SHELLS.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-            Some(cur.saturating_sub(1))
-        });
-        touch_telemetry();
+        if crate::ram_telemetry::enabled() {
+            let freed: u64 = boxed
+                .data
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .map(|(_, d)| data_bytes(d))
+                .sum();
+            sub_private_data_bytes(freed);
+            let _ = LIVE_SHELLS.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                Some(cur.saturating_sub(1))
+            });
+            touch_telemetry();
+        }
         drop(boxed);
     }
     n
@@ -269,7 +273,8 @@ unsafe fn put(this: *mut c_void, guid: *const GUID, d: Option<Data>) -> HRESULT 
         return E_INVALIDARG;
     }
     let id = (*guid).to_u128();
-    let new_bytes = d.as_ref().map_or(0, data_bytes);
+    let track = crate::ram_telemetry::enabled();
+    let new_bytes = if track { d.as_ref().map_or(0, data_bytes) } else { 0 };
     let old = {
         let mut data = (&*(this as *const Shell)).data.lock().unwrap();
         let old = data.iter().position(|(g, _)| *g == id).map(|i| data.swap_remove(i));
@@ -278,13 +283,15 @@ unsafe fn put(this: *mut c_void, guid: *const GUID, d: Option<Data>) -> HRESULT 
         }
         old
     };
-    let old_bytes = old.as_ref().map_or(0, |(_, od)| data_bytes(od));
-    if new_bytes > old_bytes {
-        PRIVATE_DATA_BYTES.fetch_add(new_bytes - old_bytes, Ordering::Relaxed);
-    } else if old_bytes > new_bytes {
-        sub_private_data_bytes(old_bytes - new_bytes);
+    if track {
+        let old_bytes = old.as_ref().map_or(0, |(_, od)| data_bytes(od));
+        if new_bytes > old_bytes {
+            PRIVATE_DATA_BYTES.fetch_add(new_bytes - old_bytes, Ordering::Relaxed);
+        } else if old_bytes > new_bytes {
+            sub_private_data_bytes(old_bytes - new_bytes);
+        }
+        touch_telemetry();
     }
-    touch_telemetry();
     // (outside the lock: an interface's Release is the title's code)
     drop(old);
     S_OK

@@ -11,8 +11,20 @@ use super::Switches;
 pub(crate) const REPORT_VERSION: u32 = 1;
 pub(crate) const REPORT_FILE_NAME: &str = "ram-report.json";
 pub(crate) const ETW_SIDECAR_FILE_NAME: &str = "etw-hardfaults.json";
+/// Maximum clock skew (seconds) allowed between host process start and ETW sidecar start
+/// (covers an external ETW script launched slightly before the host process).
+pub(crate) const ETW_SIDECAR_START_SKEW_S: u64 = 60;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Clean-room per-run identity stamped onto `ram-report.json` and validated against
+/// optional `etw-hardfaults.json` sidecars so stale files in reused log directories are rejected.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RunIdentity {
+    pub run_id: String,
+    pub pid: u32,
+    pub started_at_unix_s: u64,
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct HostRamReport {
@@ -68,9 +80,12 @@ pub(crate) struct OtherBaseEntry {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct AttributionReport {
     pub va_commit_private_bytes: Option<u64>,
-    pub va_commit_mapped_bytes: Option<u64>,
+    #[serde(alias = "va_commit_mapped_bytes")]
+    pub va_mapped_bytes: Option<u64>,
     pub va_commit_image_bytes: Option<u64>,
     pub va_commit_other_bytes: Option<u64>,
+    #[serde(default)]
+    pub va_accounting_note: String,
     pub other_commit_bytes: Option<u64>,
     pub other_commit_pct: Option<f64>,
     pub top_other_bases: Vec<OtherBaseEntry>,
@@ -100,7 +115,7 @@ pub(crate) struct OwnerRow {
     pub restore_stalls: u64,
 }
 
-/// Non-additive subcounts tracked separately from disjoint physical-backing owners.
+/// Non-additive subcounts tracked separately from disjoint VA-range owners.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct SubcountsReport {
     pub d3d12_heaps_dxgi_local_bytes: Option<u64>,
@@ -166,6 +181,12 @@ pub(crate) struct WorkersReport {
 pub(crate) struct EtwHardFaultsSidecar {
     pub status: String,
     #[serde(default)]
+    pub run_id: Option<String>,
+    #[serde(default)]
+    pub target_pid: Option<u32>,
+    #[serde(default)]
+    pub started_at_unix_s: Option<u64>,
+    #[serde(default)]
     pub root_pid: Option<u32>,
     #[serde(default)]
     pub tracked_pids_count: Option<usize>,
@@ -225,6 +246,12 @@ pub(crate) struct RamVerdict {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct RamReport {
     pub version: u32,
+    #[serde(default)]
+    pub run_id: String,
+    #[serde(default)]
+    pub pid: u32,
+    #[serde(default)]
+    pub started_at_unix_s: u64,
     pub reason: String,
     pub uptime_s: f64,
     pub switches: Switches,
@@ -271,42 +298,126 @@ pub(crate) fn sanitize_clean_room_token(raw: &str) -> String {
     }
 }
 
-/// Load and privacy-sanitize optional `<logs_dir>/etw-hardfaults.json` if present.
-pub(crate) fn load_etw_sidecar(logs_dir: &Path) -> Option<EtwHardFaultsSidecar> {
+/// Load, validate per-run identity, and privacy-sanitize optional `<logs_dir>/etw-hardfaults.json`.
+///
+/// Rejects stale or foreign sidecars from reused log directories:
+/// - `target_pid` must equal `Some(expected.pid)`
+/// - if `run_id` is present on the sidecar, it must match `expected.run_id`
+/// - `started_at_unix_s` must be present and not older than `expected.started_at_unix_s - 60`
+pub(crate) fn load_etw_sidecar(
+    logs_dir: &Path,
+    expected: &RunIdentity,
+) -> Option<EtwHardFaultsSidecar> {
     let path = logs_dir.join(ETW_SIDECAR_FILE_NAME);
     let text = std::fs::read_to_string(path).ok()?;
     let mut parsed: EtwHardFaultsSidecar = serde_json::from_str(&text).ok()?;
+
+    if parsed.target_pid != Some(expected.pid) {
+        return None;
+    }
+    if let Some(ref raw_run_id) = parsed.run_id {
+        let trimmed = raw_run_id.trim();
+        if trimmed.is_empty() || trimmed != expected.run_id {
+            return None;
+        }
+        parsed.run_id = Some(sanitize_clean_room_token(trimmed));
+    }
+    let sidecar_started = parsed.started_at_unix_s?;
+    let min_started = expected
+        .started_at_unix_s
+        .saturating_sub(ETW_SIDECAR_START_SKEW_S);
+    if sidecar_started < min_started {
+        return None;
+    }
+
     parsed.status = sanitize_clean_room_token(&parsed.status);
     parsed.note = parsed.note.as_deref().map(sanitize_clean_room_token);
     Some(parsed)
 }
 
-/// Atomically serialize `report` to `path` (`<path>.tmp.<pid>.<seq>` -> rename with Windows
-/// replace fallback).
+#[cfg(windows)]
+fn replace_file_atomic(tmp: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+    let tmp_w: Vec<u16> = tmp
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let dst_w: Vec<u16> = dst
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `tmp_w` and `dst_w` are valid NUL-terminated UTF-16 paths.
+    let ok = unsafe {
+        MoveFileExW(
+            tmp_w.as_ptr(),
+            dst_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+fn replace_file_atomic(tmp: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::rename(tmp, dst)
+}
+
+/// Atomically serialize `report` to `path` (`<path>.tmp.<pid>.<seq>` -> atomic replace).
+///
+/// Never removes an existing `path` on replacement failure: if replacement fails, only the
+/// temporary file is cleaned up and the last good report at `path` remains untouched.
 pub(crate) fn write_atomic(path: &Path, report: &RamReport) -> std::io::Result<()> {
+    use std::io::Write;
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
         }
     }
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or(REPORT_FILE_NAME);
-    let tmp_name = format!("{file_name}.tmp.{pid}.{seq}");
-    let tmp = path.with_file_name(tmp_name);
     let mut text = serde_json::to_string_pretty(report)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     text.push('\n');
-    std::fs::write(&tmp, text)?;
-    if let Err(err) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(path);
-        if let Err(err2) = std::fs::rename(&tmp, path) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(err2.kind().eq(&std::io::ErrorKind::NotFound).then_some(err).unwrap_or(err2));
+
+    let (tmp, mut file) = loop {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!("{file_name}.tmp.{pid}.{seq}");
+        let candidate = path.with_file_name(tmp_name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => break (candidate, file),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
         }
+    };
+
+    let write_res = file
+        .write_all(text.as_bytes())
+        .and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+
+    if let Err(err) = replace_file_atomic(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
     }
     Ok(())
 }
