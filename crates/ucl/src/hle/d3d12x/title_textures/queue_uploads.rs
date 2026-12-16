@@ -288,6 +288,7 @@ impl PlannedUploadItem {
     /// Maximum post-rebind replan rounds before failing closed on sustained VRAM remap churn so
     /// stale copies are never submitted and non-GPU-written items retain retry debt.
     pub(in crate::hle::d3d12x) const MAX_REBIND_REPLAN_ROUNDS: usize = 4;
+    pub(in crate::hle::d3d12x) const MAX_VRAM_ORDER_RETRIES: usize = 3;
 
     /// Suppress any pending stale CPU copy on an item that became GPU-written before final submit,
     /// clearing both changed byte ranges and mapped mip mask (so 2D/array/3D uploads emit zero
@@ -318,7 +319,7 @@ impl PlannedUploadItem {
         item_plans: &mut [(Option<Vec<(usize, usize)>>, Option<u64>)],
         planned: &mut [PlannedUploadItem],
         batch_rebind_gen: u64,
-        before_execute_hook: impl FnMut(usize),
+        mut before_execute_hook: impl FnMut(usize),
         rebind_gen_fn: impl FnMut() -> u64,
         mut delta_fn: impl FnMut(usize, u64) -> super::super::vram::ReboundUploadDelta,
         gpu_written_fn: impl FnMut(usize) -> bool,
@@ -329,7 +330,10 @@ impl PlannedUploadItem {
             item_plans,
             planned,
             batch_rebind_gen,
-            before_execute_hook,
+            |attempt| {
+                before_execute_hook(attempt);
+                true
+            },
             rebind_gen_fn,
             gpu_written_fn,
             |plans, planned, gpu_written| {
@@ -401,12 +405,50 @@ impl PlannedUploadItem {
         item_plans: &mut [(Option<Vec<(usize, usize)>>, Option<u64>)],
         planned: &mut [PlannedUploadItem],
         batch_rebind_gen: u64,
-        before_execute_hook: impl FnMut(usize),
+        mut before_execute_hook: impl FnMut(usize),
+        rebind_gen_fn: impl FnMut() -> u64,
+        delta_fn: impl FnMut(usize, u64) -> super::super::vram::ReboundUploadDelta,
+        gpu_written_fn: impl FnMut(usize) -> bool,
+        merge_levels_fn: impl FnMut(usize, Option<Vec<(usize, usize)>>, &[u32]) -> Option<Vec<(usize, usize)>>,
+        after_record_before_turn_hook: impl FnMut(usize, &[(usize, Option<Vec<(usize, usize)>>, Option<u64>)]),
+        execute_on_queue_fn: impl FnMut(&[(usize, Option<Vec<(usize, usize)>>, Option<u64>)]) -> Result<T, String>,
+    ) -> Result<Option<T>, String> {
+        Self::plan_and_converge_upload_batch_with_vram_ordering(
+            item_plans,
+            planned,
+            batch_rebind_gen,
+            |attempt| {
+                before_execute_hook(attempt);
+                true
+            },
+            rebind_gen_fn,
+            delta_fn,
+            gpu_written_fn,
+            merge_levels_fn,
+            after_record_before_turn_hook,
+            |_| true,
+            execute_on_queue_fn,
+        )
+    }
+
+    /// Extended injectable convergence helper mirroring the full production VRAM ordering checks
+    /// in [`submit_on_planned`] (`before_execute_for_upload` returning `bool`) and
+    /// [`submit_prepared_on_queue_validated`] (`verify_vram_ordered_for_submit_in_turn` strictly
+    /// inside `queue_submit::with` before `pc_execute`), in addition to `rebind_gen` and live
+    /// `gpu_written` checks.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::hle::d3d12x) fn plan_and_converge_upload_batch_with_vram_ordering<T>(
+        item_plans: &mut [(Option<Vec<(usize, usize)>>, Option<u64>)],
+        planned: &mut [PlannedUploadItem],
+        batch_rebind_gen: u64,
+        before_execute_hook: impl FnMut(usize) -> bool,
         rebind_gen_fn: impl FnMut() -> u64,
         mut delta_fn: impl FnMut(usize, u64) -> super::super::vram::ReboundUploadDelta,
         gpu_written_fn: impl FnMut(usize) -> bool,
         mut merge_levels_fn: impl FnMut(usize, Option<Vec<(usize, usize)>>, &[u32]) -> Option<Vec<(usize, usize)>>,
         mut after_record_before_turn_hook: impl FnMut(usize, &[(usize, Option<Vec<(usize, usize)>>, Option<u64>)]),
+        mut verify_vram_in_turn_fn: impl FnMut(usize) -> bool,
         mut execute_on_queue_fn: impl FnMut(&[(usize, Option<Vec<(usize, usize)>>, Option<u64>)]) -> Result<T, String>,
     ) -> Result<Option<T>, String> {
         let mut record_attempt = 0usize;
@@ -479,6 +521,9 @@ impl PlannedUploadItem {
                     .any(|meta| !meta.suppressed_gpu_written && gpu_written(meta.title_key))
                 {
                     return SubmitStep::NewlyGpuWritten;
+                }
+                if !verify_vram_in_turn_fn(attempt) {
+                    return SubmitStep::VramUnordered;
                 }
                 match execute_on_queue_fn(&active) {
                     Ok(res) => SubmitStep::Submitted(Some(res)),
@@ -667,6 +712,7 @@ enum SubmitStep<T> {
     Submitted(T),
     RebindAdvanced,
     NewlyGpuWritten,
+    VramUnordered,
     Fatal(String),
 }
 
@@ -677,7 +723,7 @@ fn converge_and_submit_upload_batch_core<I, R, RG, GW>(
     items: &mut [I],
     planned: &mut [PlannedUploadItem],
     batch_rebind_gen: u64,
-    mut before_execute: impl FnMut(usize),
+    mut before_execute: impl FnMut(usize) -> bool,
     mut rebind_gen: RG,
     mut gpu_written: GW,
     mut revalidate_gpu_written: impl FnMut(&mut [I], &mut [PlannedUploadItem], &mut GW),
@@ -696,9 +742,21 @@ where
     let mut attempt = 0usize;
     let mut replan_rounds = 0usize;
     let mut suppress_rebuilds = 0usize;
+    let mut vram_order_retries = 0usize;
     let max_suppress_rebuilds = planned.len();
     loop {
-        before_execute(attempt);
+        if !before_execute(attempt) {
+            attempt += 1;
+            if vram_order_retries >= PlannedUploadItem::MAX_VRAM_ORDER_RETRIES {
+                return Err(format!(
+                    "texture upload: VRAM tile mapping sync remained unordered or covering queue Wait failed after {} bounded retries",
+                    PlannedUploadItem::MAX_VRAM_ORDER_RETRIES
+                ));
+            }
+            vram_order_retries += 1;
+            std::thread::yield_now();
+            continue;
+        }
         attempt += 1;
         revalidate_gpu_written(items, planned, &mut gpu_written);
         if !planned.is_empty() && planned.iter().all(|m| m.suppressed_gpu_written) {
@@ -720,6 +778,17 @@ where
         match prepare_and_submit(&*items, &*planned, cur_gen, &mut rebind_gen, &mut gpu_written) {
             SubmitStep::Submitted(res) => return Ok(res),
             SubmitStep::Fatal(err) => return Err(err),
+            SubmitStep::VramUnordered => {
+                if vram_order_retries >= PlannedUploadItem::MAX_VRAM_ORDER_RETRIES {
+                    return Err(format!(
+                        "texture upload: VRAM tile mapping sync remained unordered or covering queue Wait failed in queue turn after {} bounded retries",
+                        PlannedUploadItem::MAX_VRAM_ORDER_RETRIES
+                    ));
+                }
+                vram_order_retries += 1;
+                std::thread::yield_now();
+                continue;
+            }
             SubmitStep::RebindAdvanced => {
                 if replan_rounds >= PlannedUploadItem::MAX_REBIND_REPLAN_ROUNDS {
                     return Err(format!(
@@ -748,6 +817,7 @@ where
 enum QueueTurnAbort {
     RebindAdvanced,
     NewlyGpuWritten,
+    VramUnordered,
 }
 
 fn validate_batch_for_queue_turn(
@@ -777,6 +847,7 @@ unsafe fn submit_prepared_on_queue_validated(
             return match abort {
                 QueueTurnAbort::RebindAdvanced => SubmitStep::RebindAdvanced,
                 QueueTurnAbort::NewlyGpuWritten => SubmitStep::NewlyGpuWritten,
+                QueueTurnAbort::VramUnordered => SubmitStep::VramUnordered,
             };
         }
     }
@@ -794,14 +865,17 @@ unsafe fn submit_prepared_on_queue_validated(
     // (a piece that panicked on the way into the upload buffer: the batch fails before anything
     // is executed and is tried again, `RETRY`, rather than going up with what the buffer held;
     // right under `queue`'s final `queue_submit::with` turn before `ExecuteCommandLists`, re-verify
-    // `rebind_gen` and live `gpu_written` so a cross-queue race during fill/record aborts cleanly)
+    // `rebind_gen`, live `gpu_written`, and VRAM tile mapping sync so a cross-queue race or failed
+    // covering `Wait` aborts cleanly before any native upload copy executes)
     let submitted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         texture_upload::submit_prepared_validated(queue, prepared, || {
             if let Some((expected_gen, planned)) = validate_under_slot {
-                validate_batch_for_queue_turn(expected_gen, planned)
-            } else {
-                Ok(())
+                validate_batch_for_queue_turn(expected_gen, planned)?;
             }
+            if !super::super::real::verify_vram_ordered_for_submit_in_turn(queue.as_raw()) {
+                return Err(QueueTurnAbort::VramUnordered);
+            }
+            Ok(())
         })
     }));
     let (failed, f, bytes) = match submitted {
@@ -811,6 +885,9 @@ unsafe fn submit_prepared_on_queue_validated(
         }
         Ok(Ok(texture_upload::SubmitPreparedOutcome::Aborted(QueueTurnAbort::NewlyGpuWritten))) => {
             return SubmitStep::NewlyGpuWritten;
+        }
+        Ok(Ok(texture_upload::SubmitPreparedOutcome::Aborted(QueueTurnAbort::VramUnordered))) => {
+            return SubmitStep::VramUnordered;
         }
         Ok(Err(e)) => return SubmitStep::Fatal(e),
         Err(_) => return SubmitStep::Fatal("texture upload: filling the upload buffer panicked".to_string()),
@@ -866,8 +943,9 @@ pub(super) unsafe fn submit_on_planned(
             // by `map_levels_with_texels`): a copy into a tile still unmapped is a copy-engine
             // page fault on NVIDIA (`DmaPageFaultWrite`). Uses the `SUBMIT_WORK_GEN` fast path to
             // skip re-locking `PAGES` when no new mappings or physical remaps happened since this
-            // queue last synced.
-            super::super::vram::before_execute_for_upload(queue);
+            // queue last synced. Propagates `false` so unordered VRAM sync or failed covering Wait
+            // blocks native upload copies fail-closed and preserves retry work.
+            super::super::vram::before_execute_for_upload(queue)
         },
         super::super::vram::current_rebind_gen,
         (),
@@ -961,9 +1039,12 @@ pub(super) unsafe fn submit_on_planned(
 pub(super) unsafe fn submit_on(dev: &ID3D12Device, queue: &ID3D12CommandQueue, items: &[texture_upload::Item]) -> Result<(Vec<(usize, String)>, u64, Option<texture_upload::Sent>), String> {
     let prepared = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| texture_upload::prepare(dev, items)))
         .map_err(|_| "texture upload: planning the upload buffer panicked".to_string())?;
-    super::super::vram::before_execute_for_upload(queue);
+    if !super::super::vram::before_execute_for_upload(queue) {
+        return Err("texture upload: VRAM tile mapping sync is unordered or covering queue Wait failed".to_string());
+    }
     match submit_prepared_on_queue_validated(dev, queue, prepared, None) {
         SubmitStep::Submitted(res) => Ok(res),
+        SubmitStep::VramUnordered => Err("texture upload: VRAM tile mapping sync is unordered or covering queue Wait failed in queue turn".to_string()),
         SubmitStep::Fatal(e) => Err(e),
         SubmitStep::RebindAdvanced | SubmitStep::NewlyGpuWritten => unreachable!(),
     }

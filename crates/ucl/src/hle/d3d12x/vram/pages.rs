@@ -3636,6 +3636,11 @@ pub(super) fn compaction_stats_snapshot() -> (u64, u64, u64) {
     )
 }
 
+#[allow(dead_code)]
+pub(super) fn compaction_handoff_snapshot_counts() -> (u64, u64) {
+    COMPACTION_HANDOFF_GATE.snapshot_counts()
+}
+
 /// Drop any temporary draining-pool compaction COM objects whose `CoolingFence` has completed on
 /// the GPU, strictly outside every mutex.
 pub(super) fn drain_completed_compaction_drops() {
@@ -4275,14 +4280,17 @@ pub(super) unsafe fn compact_draining_pools(
         let total_bytes = COMPACTION_STATS[2].fetch_add(outcome.bytes_reclaimable, std::sync::atomic::Ordering::Relaxed)
             + outcome.bytes_reclaimable;
         if total_heaps <= 8 || total_heaps.is_power_of_two() {
+            let (snap_ok, snap_busy) = COMPACTION_HANDOFF_GATE.snapshot_counts();
             crate::xlog_info!(
-                "D3D12.X: draining-pool compaction: evacuated {} heap(s) ({} tiles -> {} MiB reclaimable; cumulative {} heaps, {} tiles, {} MiB)",
+                "D3D12.X: draining-pool compaction: evacuated {} heap(s) ({} tiles -> {} MiB reclaimable; cumulative {} heaps, {} tiles, {} MiB; handoff snap ok={}, busy={})",
                 outcome.heaps_evacuated,
                 outcome.tiles_migrated,
                 outcome.bytes_reclaimable >> 20,
                 total_heaps,
                 total_tiles,
                 total_bytes >> 20,
+                snap_ok,
+                snap_busy,
             );
         }
     }
@@ -4467,6 +4475,15 @@ unsafe fn compact_one_draining_heap(
     // `pages.fence` to drain completely. Fails closed on active handoff consumer, incomplete
     // drain, signal failure, or device removal.
     let Some(handoff_snap) = COMPACTION_HANDOFF_GATE.try_snapshot() else {
+        let (snap_ok, snap_busy) = COMPACTION_HANDOFF_GATE.snapshot_counts();
+        if snap_busy <= 4 || snap_busy.is_power_of_two() {
+            crate::xlog_info!(
+                "D3D12.X: draining-pool compaction: skipped heap {} (handoff gate busy: snap ok={}, busy={})",
+                candidate.heap,
+                snap_ok,
+                snap_busy,
+            );
+        }
         drop(cmd);
         drop(list);
         drop(alloc);

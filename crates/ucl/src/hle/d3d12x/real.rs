@@ -4772,6 +4772,8 @@ unsafe fn q_signal_x_serialized(this: *mut c_void, fence: *mut c_void, value: u6
 pub(super) struct CompactionHandoffGate {
     epoch: AtomicU64,
     active_consumers: AtomicUsize,
+    snapshot_ok: AtomicU64,
+    snapshot_busy: AtomicU64,
 }
 
 pub(super) struct CompactionConsumerHandoffGuard<'a> {
@@ -4789,6 +4791,8 @@ impl CompactionHandoffGate {
         Self {
             epoch: AtomicU64::new(1),
             active_consumers: AtomicUsize::new(0),
+            snapshot_ok: AtomicU64::new(0),
+            snapshot_busy: AtomicU64::new(0),
         }
     }
 
@@ -4823,10 +4827,26 @@ impl CompactionHandoffGate {
     pub(super) fn try_snapshot(&self) -> Option<u64> {
         let e1 = self.epoch.load(Ordering::SeqCst);
         if self.active_consumers.load(Ordering::SeqCst) != 0 {
+            self.snapshot_busy.fetch_add(1, Ordering::Relaxed);
             return None;
         }
         let e2 = self.epoch.load(Ordering::SeqCst);
-        (e1 == e2).then_some(e1)
+        if e1 == e2 {
+            self.snapshot_ok.fetch_add(1, Ordering::Relaxed);
+            Some(e1)
+        } else {
+            self.snapshot_busy.fetch_add(1, Ordering::Relaxed);
+            None
+        }
+    }
+
+    /// Diagnostic counters `(snapshot_ok, snapshot_busy)` recorded by [`try_snapshot`].
+    #[inline]
+    pub(super) fn snapshot_counts(&self) -> (u64, u64) {
+        (
+            self.snapshot_ok.load(Ordering::Relaxed),
+            self.snapshot_busy.load(Ordering::Relaxed),
+        )
     }
 
     /// Verify zero consumers crossed `before_execute` or entered a handoff window since `snap`.
@@ -4882,7 +4902,7 @@ pub(super) fn has_vram_wait_failed(queue_key: usize) -> bool {
     g.as_ref().is_some_and(|set| set.contains(&queue_key))
 }
 
-unsafe fn verify_vram_ordered_for_submit_in_turn(queue: *mut c_void) -> bool {
+pub(super) unsafe fn verify_vram_ordered_for_submit_in_turn(queue: *mut c_void) -> bool {
     let queue_key = queue as usize;
     if VRAM_COMPACTION_SYNC_UNORDERED_COUNT.load(Ordering::Acquire) == 0
         && !has_vram_wait_failed(queue_key)
@@ -5053,7 +5073,7 @@ pub(super) fn update_sparse_prepared_for_submit(queue_key: usize, remap_gen: u64
     });
 }
 
-unsafe fn verify_sparse_ordered_for_submit_in_turn(queue: *mut c_void) -> bool {
+pub(super) unsafe fn verify_sparse_ordered_for_submit_in_turn(queue: *mut c_void) -> bool {
     let queue_key = queue as usize;
     let unordered = SPARSE_UPLOADS_UNORDERED.load(Ordering::SeqCst);
     let (prepared_remap_gen, prepared_val, needs_check) = SPARSE_SUBMIT_HANDOFF_CTX.with(|c| {
@@ -5074,6 +5094,154 @@ unsafe fn verify_sparse_ordered_for_submit_in_turn(queue: *mut c_void) -> bool {
     }
     let verify: unsafe fn(*mut c_void, u64, u64) -> bool = std::mem::transmute(fn_ptr);
     verify(queue, prepared_remap_gen, prepared_val)
+}
+
+/// Production RAII bundle entered around `prepare_title_submission_with_writes` and held across
+/// every chunk's final `queue_submit::with` -> native `ExecuteCommandLists` turn (shared by both
+/// `q_execute_command_lists` and `list_x::kickoff_x`).
+///
+/// Field declaration order matches reverse-enter drop order: `_tracked_write_guard` drops first,
+/// then `_sparse_handoff_guard`, then `_vram_handoff_guard`.
+pub(super) struct GuardedTitleSubmission {
+    _tracked_write_guard: Option<super::sparse::TrackedWriteGuard>,
+    _sparse_handoff_guard: SparseSubmitHandoffGuard,
+    _vram_handoff_guard: CompactionConsumerHandoffGuard<'static>,
+}
+
+/// Enter BOTH production compaction/migration handoff guards (`VRAM_COMPACTION_HANDOFF_GATE` and
+/// `SparseSubmitHandoffGuard`) strictly BEFORE `prepare_title_submission_with_writes`, returning
+/// a [`GuardedTitleSubmission`] to hold across every chunk submission of the call.
+pub(super) unsafe fn begin_guarded_title_submission(
+    queue: *mut c_void,
+    lists: &[*mut c_void],
+    tracked_writes: &[(usize, usize)],
+) -> GuardedTitleSubmission {
+    let vram_handoff_guard = VRAM_COMPACTION_HANDOFF_GATE.begin_consumer_handoff();
+    let sparse_handoff_guard = SparseSubmitHandoffGuard::begin(queue as usize);
+    let tracked_write_guard = prepare_title_submission_with_writes(queue, lists, tracked_writes);
+    GuardedTitleSubmission {
+        _tracked_write_guard: tracked_write_guard,
+        _sparse_handoff_guard: sparse_handoff_guard,
+        _vram_handoff_guard: vram_handoff_guard,
+    }
+}
+
+/// Injectable test wrapper sharing the exact [`GuardedTitleSubmission`] RAII guard setup (both
+/// `VRAM_COMPACTION_HANDOFF_GATE` and `SparseSubmitHandoffGuard`) around a custom prepare step.
+#[cfg(test)]
+pub(super) fn begin_guarded_title_submission_with<R>(
+    queue_key: usize,
+    prepare: impl FnOnce() -> R,
+) -> (GuardedTitleSubmission, R) {
+    let vram_handoff_guard = VRAM_COMPACTION_HANDOFF_GATE.begin_consumer_handoff();
+    let sparse_handoff_guard = SparseSubmitHandoffGuard::begin(queue_key);
+    let prepared = prepare();
+    (
+        GuardedTitleSubmission {
+            _tracked_write_guard: None,
+            _sparse_handoff_guard: sparse_handoff_guard,
+            _vram_handoff_guard: vram_handoff_guard,
+        },
+        prepared,
+    )
+}
+
+/// Which final queue-turn ordering verifier failed before executing a title submission chunk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SubmitOrderingFailure {
+    Vram,
+    Sparse,
+}
+
+/// Bounded retries attempted for a single unexecuted title chunk when final queue-turn VRAM or
+/// sparse ordering verification fails on a live device before failing closed.
+pub(super) const SUBMIT_ORDERING_MAX_RETRIES: usize = 3;
+
+/// Bounded retry driver for one unexecuted submission chunk.
+///
+/// `try_in_turn` runs VRAM + sparse ordering verification strictly inside `queue_submit::with`
+/// BEFORE executing the chunk. When verification returns `Err(kind)`, `queue_submit` has already
+/// been released and the chunk has NOT executed; on a live device (`!is_device_removed()`), this
+/// helper yields and retries this exact unexecuted chunk up to `max_retries` times without ever
+/// double-executing any already-submitted chunk.
+pub(super) fn run_ordered_chunk_with_retries<T>(
+    max_retries: usize,
+    mut try_in_turn: impl FnMut() -> Result<T, SubmitOrderingFailure>,
+    mut is_device_removed: impl FnMut() -> bool,
+    mut on_retry_yield: impl FnMut(),
+) -> Result<T, SubmitOrderingFailure> {
+    let mut retries = 0usize;
+    loop {
+        match try_in_turn() {
+            Ok(v) => return Ok(v),
+            Err(kind) => {
+                if is_device_removed() || retries >= max_retries {
+                    return Err(kind);
+                }
+                retries += 1;
+                on_retry_yield();
+            }
+        }
+    }
+}
+
+/// Shared final queue-turn verification + bounded retry helper used by `q_execute_command_lists`,
+/// `list_x::kickoff_x` (both prior-split and current chunks), and unit tests.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn submit_ordered_in_queue_turn_with<T>(
+    queue_key: usize,
+    max_retries: usize,
+    mut verify_vram: impl FnMut() -> bool,
+    mut verify_sparse: impl FnMut() -> bool,
+    is_device_removed: impl FnMut() -> bool,
+    on_retry_yield: impl FnMut(),
+    mut submit_in_turn: impl FnMut() -> T,
+) -> Result<T, SubmitOrderingFailure> {
+    run_ordered_chunk_with_retries(
+        max_retries,
+        || {
+            super::queue_submit::with(queue_key, || {
+                if !verify_vram() {
+                    return Err(SubmitOrderingFailure::Vram);
+                }
+                if !verify_sparse() {
+                    return Err(SubmitOrderingFailure::Sparse);
+                }
+                Ok(submit_in_turn())
+            })
+        },
+        is_device_removed,
+        on_retry_yield,
+    )
+}
+
+/// Non-stopping check for device removal (safe inside bounded submission retry loops before outer
+/// locks and handoff guards are dropped).
+pub(super) unsafe fn device_is_removed_nonstopping() -> bool {
+    let raw = device_raw();
+    ID3D12Device::from_raw_borrowed(&raw).is_some_and(|dev| dev.GetDeviceRemovedReason().is_err())
+}
+
+/// Explicit fail-closed stop when a chunk's final queue-turn VRAM or sparse ordering verification
+/// still fails after bounded retries. MUST be called strictly AFTER releasing `queue_submit`,
+/// `with_title_queue_fifo`, and [`GuardedTitleSubmission`].
+pub(super) unsafe fn stop_on_submit_ordering_failure(
+    queue: *mut c_void,
+    failure: SubmitOrderingFailure,
+) -> ! {
+    stop_if_device_removed();
+    let what = match failure {
+        SubmitOrderingFailure::Vram => "VRAM tile mapping sync",
+        SubmitOrderingFailure::Sparse => "sparse tile remap sync",
+    };
+    let message = format!(
+        "D3D12.X: {what} remained unordered or covering queue Wait failed after {} bounded retries on queue {:#x} – the title is stopped before executing an unordered chunk",
+        SUBMIT_ORDERING_MAX_RETRIES,
+        queue as usize,
+    );
+    crate::xlog_error!("{message}");
+    crate::report::write_final(Some(message));
+    end_title(0x8000_4005);
 }
 
 unsafe extern "system" fn q_execute_command_lists(this: *mut c_void, n: u32, lists: *const *mut c_void) {
@@ -5142,6 +5310,7 @@ unsafe extern "system" fn q_execute_command_lists(this: *mut c_void, n: u32, lis
     let mut chunks = 0usize;
     let mut gate = super::alloc_pool::SubmissionGate::default();
     let mut submitted = Vec::with_capacity(mapped.len());
+    let mut fatal_ordering_failure: Option<SubmitOrderingFailure> = None;
     let track_shared_view_epochs = super::vram::srv_tracking_enabled();
     let t_exec_cell = std::cell::Cell::new(std::time::Instant::now());
 
@@ -5172,11 +5341,8 @@ unsafe extern "system" fn q_execute_command_lists(this: *mut c_void, n: u32, lis
         // Enter production compaction/migration handoff guards across the entire preparation ->
         // final queue-turn `ExecuteCommandLists` window so neither VRAM draining-pool compaction
         // nor sparse parked pool migration can swap live mappings out from under an in-flight
-        // prepared submission.
-        let _vram_handoff_guard = VRAM_COMPACTION_HANDOFF_GATE.begin_consumer_handoff();
-        let _sparse_handoff_guard = SparseSubmitHandoffGuard::begin(this as usize);
-        // textures in title memory the CPU wrote since: uploaded again first
-        let _tracked_write_guard = prepare_title_submission_with_writes(this, title_lists, &tracked_writes);
+        // prepared submission (textures in title memory the CPU wrote since are uploaded first).
+        let _guarded_submit = begin_guarded_title_submission(this, title_lists, &tracked_writes);
         super::list_x::note_queue_for_lists(this as usize, &mapped);
         super::gpu_profile::note_queue(this);
         let t_exec = std::time::Instant::now();
@@ -5204,67 +5370,67 @@ unsafe extern "system" fn q_execute_command_lists(this: *mut c_void, n: u32, lis
                     &mut local_session,
                     chunk_max_wait,
                     |gate, resubmit| {
-                        super::queue_submit::with(this as usize, || {
-                            if !verify_vram_ordered_for_submit_in_turn(this) {
-                                crate::xlog_error!(
-                                    "D3D12.X: aborting ExecuteCommandLists on queue {:#x}: VRAM tile mapping sync is unordered or covering queue Wait failed",
-                                    this as usize,
-                                );
-                                return (super::alloc_pool::ResubmitWaitOutcome::Removed, None);
-                            }
-                            if !verify_sparse_ordered_for_submit_in_turn(this) {
-                                crate::xlog_error!(
-                                    "D3D12.X: aborting ExecuteCommandLists on queue {:#x}: sparse tile remap sync is unordered or covering queue Wait failed",
-                                    this as usize,
-                                );
-                                return (super::alloc_pool::ResubmitWaitOutcome::Removed, None);
-                            }
-                            match super::list_x::submit_title_chunk_gated(
-                                gate,
-                                this,
-                                lists,
-                                track_shared_view_epochs && chunk.uses_shared_view_heap(),
-                                chunk.has_native_generations(),
-                                chunk.native_generations(),
-                                chunk.has_depth_uav_retained(),
-                                chunk.depth_uav_retained(),
-                                || {
-                                    // Non-blocking check inside the queue lease: never sleep or wait on a
-                                    // GPU fence while holding `queue_submit(this)` or `alloc_pool::STATE`.
-                                    let t = std::time::Instant::now();
-                                    let outcome = super::alloc_pool::check_resubmit_ready(this, lists, resubmit);
-                                    prev_wait.set(prev_wait.get() + t.elapsed());
-                                    outcome
-                                },
-                                |exec_lists| {
-                                    let started = std::time::Instant::now();
-                                    {
-                                        let _in_driver = super::watch::in_driver(super::watch::Call::Execute);
-                                        super::deferred_queue::submit_execute_raw(this, exec_lists, || {
-                                            f(this, exec_lists.len() as u32, exec_lists.as_ptr());
-                                        });
+                        match submit_ordered_in_queue_turn_with(
+                            this as usize,
+                            SUBMIT_ORDERING_MAX_RETRIES,
+                            || verify_vram_ordered_for_submit_in_turn(this),
+                            || verify_sparse_ordered_for_submit_in_turn(this),
+                            || device_is_removed_nonstopping(),
+                            std::thread::yield_now,
+                            || {
+                                match super::list_x::submit_title_chunk_gated(
+                                    gate,
+                                    this,
+                                    lists,
+                                    track_shared_view_epochs && chunk.uses_shared_view_heap(),
+                                    chunk.has_native_generations(),
+                                    chunk.native_generations(),
+                                    chunk.has_depth_uav_retained(),
+                                    chunk.depth_uav_retained(),
+                                    || {
+                                        // Non-blocking check inside the queue lease: never sleep or wait on a
+                                        // GPU fence while holding `queue_submit(this)` or `alloc_pool::STATE`.
+                                        let t = std::time::Instant::now();
+                                        let outcome = super::alloc_pool::check_resubmit_ready(this, lists, resubmit);
+                                        prev_wait.set(prev_wait.get() + t.elapsed());
+                                        outcome
+                                    },
+                                    |exec_lists| {
+                                        let started = std::time::Instant::now();
+                                        {
+                                            let _in_driver = super::watch::in_driver(super::watch::Call::Execute);
+                                            super::deferred_queue::submit_execute_raw(this, exec_lists, || {
+                                                f(this, exec_lists.len() as u32, exec_lists.as_ptr());
+                                            });
+                                        }
+                                        let took = started.elapsed();
+                                        super::submit_cost::driver(took);
+                                        super::barrier_stats::note_submit_exec(took);
+                                        if gpu_timing_on() {
+                                            note_submission_timing(took, lists.len(), this);
+                                        }
+                                    },
+                                ) {
+                                    super::alloc_pool::ResubmitWaitOutcome::Ready => {
+                                        super::gpu_times::executed(this, lists);
+                                        super::tiny_uav_probe::executed(this, lists);
+                                        chunks += 1;
+                                        submitted.extend_from_slice(lists);
+                                        super::list_x::copy_scratch_submitted(this, lists);
+                                        let effects = chunk.submit_effects(this);
+                                        super::list_x::note_submitted(this);
+                                        (super::alloc_pool::ResubmitWaitOutcome::Ready, effects)
                                     }
-                                    let took = started.elapsed();
-                                    super::submit_cost::driver(took);
-                                    super::barrier_stats::note_submit_exec(took);
-                                    if gpu_timing_on() {
-                                        note_submission_timing(took, lists.len(), this);
-                                    }
-                                },
-                            ) {
-                                super::alloc_pool::ResubmitWaitOutcome::Ready => {
-                                    super::gpu_times::executed(this, lists);
-                                    super::tiny_uav_probe::executed(this, lists);
-                                    chunks += 1;
-                                    submitted.extend_from_slice(lists);
-                                    super::list_x::copy_scratch_submitted(this, lists);
-                                    let effects = chunk.submit_effects(this);
-                                    super::list_x::note_submitted(this);
-                                    (super::alloc_pool::ResubmitWaitOutcome::Ready, effects)
+                                    other => (other, None),
                                 }
-                                other => (other, None),
+                            },
+                        ) {
+                            Ok(res) => res,
+                            Err(kind) => {
+                                fatal_ordering_failure = Some(kind);
+                                (super::alloc_pool::ResubmitWaitOutcome::Removed, None)
                             }
-                        })
+                        }
                     },
                     |resubmit, remaining| {
                         // Strictly outside `queue_submit(this)` and `alloc_pool::STATE`: wait in bounded
@@ -5304,6 +5470,9 @@ unsafe extern "system" fn q_execute_command_lists(this: *mut c_void, n: u32, lis
     #[cfg(test)]
     queue_tests::pause_before_note_execute(this as usize);
     super::present::note_execute(this, &submitted);
+    if let Some(failure) = fatal_ordering_failure {
+        stop_on_submit_ordering_failure(this, failure);
+    }
     stop_if_device_removed();
     super::submit_cost::end(t_end.elapsed());
     submit_span.finish();
@@ -5332,7 +5501,7 @@ pub(super) unsafe fn prepare_title_submission_with_writes(
     }
     stop_if_device_removed();
     let reason = match outcome {
-        PreparationOutcome::RetryRequired => "sparse upload preparation still failed after bounded retries",
+        PreparationOutcome::RetryRequired => "sparse or VRAM tile ordering preparation still failed after bounded retries",
         PreparationOutcome::ExecutedUntracked => "a sparse upload executed without a retirement signal",
         PreparationOutcome::Ready => unreachable!(),
     };

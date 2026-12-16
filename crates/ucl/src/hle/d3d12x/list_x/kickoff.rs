@@ -1063,7 +1063,7 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
             });
         }
     }
-    let _tracked_write_guard = real::prepare_title_submission_with_writes(q_raw, &[this], &kickoff_tracked_writes);
+    let guarded_submit = real::begin_guarded_title_submission(q_raw, &[this], &kickoff_tracked_writes);
     super::super::gpu_profile::note_queue(q_raw);
     type ExecFn = unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void);
     let exec: ExecFn = transmute_copy(&real::orig_fn(q_raw, PC_QUEUE_EXECUTE_COMMAND_LISTS));
@@ -1074,6 +1074,7 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
     let mut prior_cpu_completions = Vec::new();
     let mut wait_after_cpu_write = false;
     let mut gate = super::super::alloc_pool::SubmissionGate::default();
+    let mut fatal_ordering_failure: Option<real::SubmitOrderingFailure> = None;
     let track_shared_view_epochs = super::super::vram::srv_tracking_enabled();
     if let Some((_, ref prior, _)) = kickoff_split {
         if !prior.is_empty() {
@@ -1081,33 +1082,47 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
             wait_after_cpu_write = plan.cpu_producer_overlaps(&waits, plan.effects.len());
             let mut submitted = Vec::with_capacity(prior.len());
             let (completions, _) = execute_submission_plan_with_completions(q_raw, &plan, &waits, |chunk| {
-                super::super::queue_submit::with(q_raw as usize, || {
-                    let lists = chunk.lists();
-                    if !submit_title_chunk(
-                        &mut gate,
-                        q_raw,
-                        lists,
-                        track_shared_view_epochs && chunk.uses_shared_view_heap(),
-                        chunk.has_native_generations(),
-                        chunk.native_generations(),
-                        chunk.has_depth_uav_retained(),
-                        chunk.depth_uav_retained(),
-                        || {
-                            if super::super::dred::dred_ei() {
-                                let _ = super::super::alloc_pool::note_resubmits(q_raw, lists);
-                            }
-                        },
-                        |exec_lists| super::super::deferred_queue::submit_execute_raw(q_raw, exec_lists, || exec(q_raw, exec_lists.len() as u32, exec_lists.as_ptr())),
-                    ) {
-                        return (false, None);
+                match real::submit_ordered_in_queue_turn_with(
+                    q_raw as usize,
+                    real::SUBMIT_ORDERING_MAX_RETRIES,
+                    || real::verify_vram_ordered_for_submit_in_turn(q_raw),
+                    || real::verify_sparse_ordered_for_submit_in_turn(q_raw),
+                    || real::device_is_removed_nonstopping(),
+                    std::thread::yield_now,
+                    || {
+                        let lists = chunk.lists();
+                        if !submit_title_chunk(
+                            &mut gate,
+                            q_raw,
+                            lists,
+                            track_shared_view_epochs && chunk.uses_shared_view_heap(),
+                            chunk.has_native_generations(),
+                            chunk.native_generations(),
+                            chunk.has_depth_uav_retained(),
+                            chunk.depth_uav_retained(),
+                            || {
+                                if super::super::dred::dred_ei() {
+                                    let _ = super::super::alloc_pool::note_resubmits(q_raw, lists);
+                                }
+                            },
+                            |exec_lists| super::super::deferred_queue::submit_execute_raw(q_raw, exec_lists, || exec(q_raw, exec_lists.len() as u32, exec_lists.as_ptr())),
+                        ) {
+                            return (false, None);
+                        }
+                        super::super::gpu_times::executed(q_raw, lists);
+                        submitted.extend_from_slice(lists);
+                        copy_scratch_submitted(q_raw, lists);
+                        let completion = chunk.submit_effects(q_raw);
+                        note_submitted(q_raw);
+                        (true, completion)
+                    },
+                ) {
+                    Ok(res) => res,
+                    Err(kind) => {
+                        fatal_ordering_failure = Some(kind);
+                        (false, None)
                     }
-                    super::super::gpu_times::executed(q_raw, lists);
-                    submitted.extend_from_slice(lists);
-                    copy_scratch_submitted(q_raw, lists);
-                    let completion = chunk.submit_effects(q_raw);
-                    note_submitted(q_raw);
-                    (true, completion)
-                })
+                }
             });
             prior_cpu_completions = completions;
             // (`UCL_DUMP_TARGETS`' 3D textures: what ran is in their states, the segments record anew)
@@ -1120,7 +1135,7 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
             }
         }
     }
-    if !gate.failed() && !waits.is_empty() {
+    if fatal_ordering_failure.is_none() && !gate.failed() && !waits.is_empty() {
         if wait_after_cpu_write {
             for completion in prior_cpu_completions.drain(..) {
                 let _ = completion.wait();
@@ -1132,46 +1147,72 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
     }
 
     let one = [this];
-    let current_submitted = super::super::queue_submit::with(q_raw as usize, || {
-        let submitted = submit_title_chunk(
-            &mut gate,
-            q_raw,
-            &one,
-            track_shared_view_epochs && uses_shared_view_heap,
-            !native_generations.is_empty(),
-            native_generations.iter(),
-            !depth_uav_retained.is_empty(),
-            depth_uav_retained.iter(),
+    let mut cpu_writes = Some(cpu_writes);
+    let current_submitted = if fatal_ordering_failure.is_none() {
+        match real::submit_ordered_in_queue_turn_with(
+            q_raw as usize,
+            real::SUBMIT_ORDERING_MAX_RETRIES,
+            || real::verify_vram_ordered_for_submit_in_turn(q_raw),
+            || real::verify_sparse_ordered_for_submit_in_turn(q_raw),
+            || real::device_is_removed_nonstopping(),
+            std::thread::yield_now,
             || {
-                if super::super::dred::dred_ei() {
-                    let _ = super::super::alloc_pool::note_resubmits(q_raw, &one);
+                let submitted = submit_title_chunk(
+                    &mut gate,
+                    q_raw,
+                    &one,
+                    track_shared_view_epochs && uses_shared_view_heap,
+                    !native_generations.is_empty(),
+                    native_generations.iter(),
+                    !depth_uav_retained.is_empty(),
+                    depth_uav_retained.iter(),
+                    || {
+                        if super::super::dred::dred_ei() {
+                            let _ = super::super::alloc_pool::note_resubmits(q_raw, &one);
+                        }
+                    },
+                    |exec_lists| super::super::deferred_queue::submit_execute_raw(q_raw, exec_lists, || exec(q_raw, exec_lists.len() as u32, exec_lists.as_ptr())),
+                );
+                if submitted {
+                    if let Some(trace) = &current_trace {
+                        mark_trace(trace, ListEvent::Executed);
+                    }
+                    super::super::gpu_times::executed(q_raw, &one);
+                    super::super::lut3d::submitted(&one);
+                    super::super::lut3d::list_reset(this as usize);
+                    copy_scratch_submitted(q_raw, &one);
+                    super::super::title_textures::publish_submission_effects(queue_identity(q_raw as usize), &texture_writes, &texture_transitions);
+                    if let Some(w) = kickoff_wrapper {
+                        super::super::title_textures::forget_list_closed(w as usize);
+                    }
+                    signal_write64_pairs(q_raw, &write64_signals);
+                    if !sparse_writes.0.is_empty() || !sparse_writes.1.is_empty() {
+                        if let Some(q) = ID3D12CommandQueue::from_raw_borrowed(&q_raw) {
+                            super::super::sparse::readback_after_execute(q, &sparse_writes.0, &sparse_writes.1);
+                        }
+                    }
+                    if let Some(writes) = cpu_writes.take() {
+                        super::super::cpu_writes::after(q_raw, writes);
+                    }
+                    note_submitted(q_raw);
                 }
+                submitted
             },
-            |exec_lists| super::super::deferred_queue::submit_execute_raw(q_raw, exec_lists, || exec(q_raw, exec_lists.len() as u32, exec_lists.as_ptr())),
-        );
-        if submitted {
-            if let Some(trace) = &current_trace {
-                mark_trace(trace, ListEvent::Executed);
+        ) {
+            Ok(submitted) => submitted,
+            Err(kind) => {
+                fatal_ordering_failure = Some(kind);
+                false
             }
-            super::super::gpu_times::executed(q_raw, &one);
-            super::super::lut3d::submitted(&one);
-            super::super::lut3d::list_reset(this as usize);
-            copy_scratch_submitted(q_raw, &one);
-            super::super::title_textures::publish_submission_effects(queue_identity(q_raw as usize), &texture_writes, &texture_transitions);
-            if let Some(w) = kickoff_wrapper {
-                super::super::title_textures::forget_list_closed(w as usize);
-            }
-            signal_write64_pairs(q_raw, &write64_signals);
-            if !sparse_writes.0.is_empty() || !sparse_writes.1.is_empty() {
-                if let Some(q) = ID3D12CommandQueue::from_raw_borrowed(&q_raw) {
-                    super::super::sparse::readback_after_execute(q, &sparse_writes.0, &sparse_writes.1);
-                }
-            }
-            super::super::cpu_writes::after(q_raw, cpu_writes);
-            note_submitted(q_raw);
         }
-        submitted
-    });
+    } else {
+        false
+    };
+    drop(guarded_submit);
+    if let Some(failure) = fatal_ordering_failure {
+        drop(queue_pin);
+        real::stop_on_submit_ordering_failure(q_raw, failure);
+    }
     if !current_submitted {
         if once(&ERR, 8) {
             crate::xlog_warn!("D3D12.X: KickoffX – could not reserve submission retirement state; resetting the unsubmitted recording");

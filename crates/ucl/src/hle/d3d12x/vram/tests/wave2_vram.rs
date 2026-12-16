@@ -1551,3 +1551,353 @@ fn failed_page_wait_rolls_back_reservation_and_reissues_same_fence_value() {
         Ok(false)
     );
 }
+
+#[test]
+fn compaction_handoff_gate_tracks_snapshot_ok_and_busy_counters() {
+    let gate = super::super::super::real::CompactionHandoffGate::new();
+    assert_eq!(gate.snapshot_counts(), (0, 0));
+
+    // Quiescent snapshots succeed and increment `snapshot_ok`.
+    let snap1 = gate.try_snapshot().expect("quiescent snapshot 1");
+    let snap2 = gate.try_snapshot().expect("quiescent snapshot 2");
+    assert_eq!(snap1, snap2);
+    assert_eq!(gate.snapshot_counts(), (2, 0));
+
+    // Active consumer handoff windows block snapshots and increment `snapshot_busy`.
+    let g1 = gate.begin_consumer_handoff();
+    for _ in 0..3 {
+        assert!(gate.try_snapshot().is_none());
+    }
+    assert_eq!(gate.snapshot_counts(), (2, 3));
+
+    {
+        let _g2 = gate.begin_consumer_handoff();
+        assert!(gate.try_snapshot().is_none());
+        assert_eq!(gate.snapshot_counts(), (2, 4));
+    }
+    // `g1` is still held -> still busy.
+    assert!(gate.try_snapshot().is_none());
+    assert_eq!(gate.snapshot_counts(), (2, 5));
+
+    drop(g1);
+    let snap3 = gate.try_snapshot().expect("quiescent snapshot after drop");
+    assert!(snap3 > snap1);
+    assert_eq!(gate.snapshot_counts(), (3, 5));
+
+    // Production gate counters match the `vram/pages.rs` diagnostic accessor and observe busy guards.
+    let _vram = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let prod = &super::super::super::real::VRAM_COMPACTION_HANDOFF_GATE;
+    let (_, busy_before) = compaction_handoff_snapshot_counts();
+    {
+        let _prod_guard = prod.begin_consumer_handoff();
+        assert!(prod.try_snapshot().is_none());
+    }
+    let (_, busy_after) = compaction_handoff_snapshot_counts();
+    assert!(
+        busy_after > busy_before,
+        "production VRAM compaction handoff gate must count snapshot_busy while consumer guard is held"
+    );
+}
+
+#[test]
+fn live_device_repeated_wait_failures_zero_unordered_uploads_zero_lost_chunks_zero_double_executes() {
+    use super::super::super::real::{
+        submit_ordered_in_queue_turn_with, SubmitOrderingFailure, SUBMIT_ORDERING_MAX_RETRIES,
+    };
+    use super::super::super::title_textures::PlannedUploadItem;
+
+    let _vram = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    // -------------------------------------------------------------------------
+    // (i) Upload ordering propagation: repeated `Wait` failures in BOTH
+    //     `before_execute_for_upload` and final queue-turn validation MUST
+    //     produce ZERO unordered upload copies and preserve `consumed_owed_levels`
+    //     + retry eligibility.
+    // -------------------------------------------------------------------------
+    {
+        let mut pool = TilePool::with_coarse_reserve(0);
+        let mut pages_value = 15u64;
+        let mut waited: HashMap<usize, u64> = HashMap::new();
+        let queue_key = 0xCAFE_3001usize;
+
+        // (i.a) Persistent `Wait` failure in `before_execute_for_upload`.
+        let mut item_plans = vec![(Some(vec![(0, 64)]), Some(0b11u64)), (Some(vec![(0, 128)]), Some(0b100u64))];
+        let mut planned = vec![
+            PlannedUploadItem {
+                title_key: 0x1001,
+                real_key: 0x2001,
+                planned_rebind_gen: 1,
+                consumed_owed_levels: vec![0, 1],
+                suppressed_gpu_written: false,
+            },
+            PlannedUploadItem {
+                title_key: 0x1002,
+                real_key: 0x2002,
+                planned_rebind_gen: 1,
+                consumed_owed_levels: vec![2],
+                suppressed_gpu_written: false,
+            },
+        ];
+        let mut before_calls = 0usize;
+        let mut upload_copies = 0usize;
+        let err = PlannedUploadItem::plan_and_converge_upload_batch_with_vram_ordering(
+            &mut item_plans,
+            &mut planned,
+            1,
+            |_| {
+                before_calls += 1;
+                verify_pages_ordered_for_submit_with(
+                    &mut pool,
+                    &mut pages_value,
+                    &mut waited,
+                    queue_key,
+                    |_| unreachable!("pool is clean"),
+                    || unreachable!("pool is clean"),
+                    |_| false,
+                )
+            },
+            || 1,
+            |_, _| ReboundUploadDelta::Unchanged,
+            |_| false,
+            |_, cur, _| cur,
+            |_, _| {},
+            |_| unreachable!("must not reach queue turn while before_execute_for_upload fails"),
+            |_| -> Result<usize, String> {
+                upload_copies += 1;
+                Ok(upload_copies)
+            },
+        )
+        .expect_err("repeated before_execute_for_upload Wait failures must fail closed");
+        assert!(err.contains("VRAM tile mapping sync"), "unexpected err: {err}");
+        assert_eq!(before_calls, PlannedUploadItem::MAX_VRAM_ORDER_RETRIES + 1);
+        assert_eq!(upload_copies, 0, "zero unordered upload copies may execute on before_execute failure");
+        assert_eq!(waited.get(&queue_key).copied(), None, "failed Wait must roll back reservation");
+        assert_eq!(planned[0].consumed_owed_levels, vec![0, 1], "owed levels must be preserved for retry");
+        assert_eq!(planned[1].consumed_owed_levels, vec![2], "owed levels must be preserved for retry");
+        assert!(!planned[0].suppressed_gpu_written && !planned[1].suppressed_gpu_written);
+
+        // (i.b) Late queue-turn `Wait(21)` failure between record and queue turn:
+        //       fails twice -> zero unordered copies -> succeeds on retry 2 -> executes once!
+        let pages_value_cell = std::cell::Cell::new(20u64);
+        waited.insert(queue_key, 20);
+        let mut turn_waits = Vec::new();
+        let mut turn_upload_copies = 0usize;
+        let ok = PlannedUploadItem::plan_and_converge_upload_batch_with_vram_ordering(
+            &mut item_plans,
+            &mut planned,
+            1,
+            |_| true,
+            || 1,
+            |_, _| ReboundUploadDelta::Unchanged,
+            |_| false,
+            |_, cur, _| cur,
+            |attempt, _| {
+                if attempt == 0 {
+                    // Simulate new tile mapping / compaction advancing `pages_value` after record.
+                    pages_value_cell.set(21);
+                }
+            },
+            |attempt| {
+                let succeed = attempt >= 2;
+                let mut pv = pages_value_cell.get();
+                let ordered = verify_pages_ordered_for_submit_with(
+                    &mut pool,
+                    &mut pv,
+                    &mut waited,
+                    queue_key,
+                    |_| unreachable!("pool is clean"),
+                    || unreachable!("pool is clean"),
+                    |val| {
+                        turn_waits.push(val);
+                        succeed
+                    },
+                );
+                pages_value_cell.set(pv);
+                ordered
+            },
+            |active| -> Result<usize, String> {
+                turn_upload_copies += 1;
+                Ok(active.len())
+            },
+        )
+        .expect("transient in-turn Wait failure should succeed once Wait succeeds on retry");
+        assert_eq!(ok, Some(2));
+        assert_eq!(turn_waits, vec![21, 21, 21]);
+        assert_eq!(turn_upload_copies, 1, "upload must execute strictly once after Wait(21) succeeds");
+        assert_eq!(pages_value_cell.get(), 21);
+        assert_eq!(waited.get(&queue_key).copied(), Some(21));
+
+        // (i.c) Persistent late queue-turn `Wait(22)` failure exceeding bounded retries:
+        //       fails closed with ZERO unordered copies and preserved `consumed_owed_levels`.
+        pages_value = 22;
+        let mut persist_turn_waits = Vec::new();
+        let mut persist_copies = 0usize;
+        let err_turn = PlannedUploadItem::plan_and_converge_upload_batch_with_vram_ordering(
+            &mut item_plans,
+            &mut planned,
+            1,
+            |_| true,
+            || 1,
+            |_, _| ReboundUploadDelta::Unchanged,
+            |_| false,
+            |_, cur, _| cur,
+            |_, _| {},
+            |_| {
+                verify_pages_ordered_for_submit_with(
+                    &mut pool,
+                    &mut pages_value,
+                    &mut waited,
+                    queue_key,
+                    |_| unreachable!("pool is clean"),
+                    || unreachable!("pool is clean"),
+                    |val| {
+                        persist_turn_waits.push(val);
+                        false
+                    },
+                )
+            },
+            |_| -> Result<usize, String> {
+                persist_copies += 1;
+                Ok(persist_copies)
+            },
+        )
+        .expect_err("persistent in-turn Wait failure must fail closed");
+        assert!(err_turn.contains("VRAM tile mapping sync"), "unexpected err: {err_turn}");
+        assert_eq!(persist_turn_waits, vec![22; PlannedUploadItem::MAX_VRAM_ORDER_RETRIES + 1]);
+        assert_eq!(persist_copies, 0, "zero unordered upload copies may execute on in-turn Wait failure");
+        assert_eq!(waited.get(&queue_key).copied(), Some(21), "failed Wait(22) must roll back to 21");
+        assert_eq!(planned[0].consumed_owed_levels, vec![0, 1]);
+        assert_eq!(planned[1].consumed_owed_levels, vec![2]);
+    }
+
+    // -------------------------------------------------------------------------
+    // (ii) & (iii) Live-device multi-chunk submission: repeated `Wait` failures
+    //              MUST yield ZERO lost chunks (chunk executes once `Wait`
+    //              succeeds on retry, or explicit stop fires after bounded
+    //              retries) and ZERO double executes!
+    // -------------------------------------------------------------------------
+    {
+        let queue_key_a = 0xCAFE_4001usize;
+        let mut pool = TilePool::with_coarse_reserve(0);
+        let mut pages_value = 30u64;
+        let mut waited: HashMap<usize, u64> = HashMap::new();
+        let mut exec_counts = [0usize; 3];
+        let mut chunk1_waits = Vec::new();
+        let mut yields = 0usize;
+        let mut explicit_stop: Option<SubmitOrderingFailure> = None;
+
+        // Scenario A: Chunk 0 executes once; before chunk 1, `pages_value` advances to 31 and
+        // `Wait(31)` fails twice on a live device before succeeding on retry 2 -> all 3 chunks
+        // execute strictly once (`[1, 1, 1]`), zero lost chunks, zero double executes.
+        for chunk_idx in 0..3usize {
+            if chunk_idx == 1 {
+                pages_value = 31;
+            }
+            let res = submit_ordered_in_queue_turn_with(
+                queue_key_a,
+                SUBMIT_ORDERING_MAX_RETRIES,
+                || {
+                    verify_pages_ordered_for_submit_with(
+                        &mut pool,
+                        &mut pages_value,
+                        &mut waited,
+                        queue_key_a,
+                        |_| unreachable!("pool is clean"),
+                        || unreachable!("pool is clean"),
+                        |val| {
+                            if chunk_idx == 1 {
+                                chunk1_waits.push(val);
+                                chunk1_waits.len() >= 3
+                            } else {
+                                true
+                            }
+                        },
+                    )
+                },
+                || true,
+                || false, // live device
+                || {
+                    yields += 1;
+                },
+                || {
+                    exec_counts[chunk_idx] += 1;
+                },
+            );
+            if let Err(kind) = res {
+                explicit_stop = Some(kind);
+                break;
+            }
+        }
+        assert_eq!(explicit_stop, None);
+        assert_eq!(exec_counts, [1, 1, 1], "every chunk must execute strictly once (zero lost, zero double)");
+        assert_eq!(chunk1_waits, vec![31, 31, 31]);
+        assert_eq!(yields, 2);
+        assert_eq!(waited.get(&queue_key_a).copied(), Some(31));
+        super::super::super::queue_submit::release(queue_key_a, || 0);
+    }
+
+    {
+        let queue_key_b = 0xCAFE_4002usize;
+        let mut pool = TilePool::with_coarse_reserve(0);
+        let mut pages_value = 40u64;
+        let mut waited: HashMap<usize, u64> = HashMap::new();
+        let mut exec_counts = [0usize; 3];
+        let mut chunk1_waits = Vec::new();
+        let mut yields = 0usize;
+        let mut explicit_stop: Option<SubmitOrderingFailure> = None;
+
+        // Scenario B: Chunk 0 executes once; before chunk 1, `pages_value` advances to 41 and
+        // `Wait(41)` fails across ALL bounded retries on a live device -> explicit fail-closed
+        // stop fires (`Some(Vram)`), chunk 0 is NOT double-executed, chunk 1 never runs unordered,
+        // and chunk 2 never runs out of order.
+        for chunk_idx in 0..3usize {
+            if chunk_idx == 1 {
+                pages_value = 41;
+            }
+            let res = submit_ordered_in_queue_turn_with(
+                queue_key_b,
+                SUBMIT_ORDERING_MAX_RETRIES,
+                || {
+                    verify_pages_ordered_for_submit_with(
+                        &mut pool,
+                        &mut pages_value,
+                        &mut waited,
+                        queue_key_b,
+                        |_| unreachable!("pool is clean"),
+                        || unreachable!("pool is clean"),
+                        |val| {
+                            if chunk_idx == 1 {
+                                chunk1_waits.push(val);
+                                false
+                            } else {
+                                true
+                            }
+                        },
+                    )
+                },
+                || true,
+                || false, // live device
+                || {
+                    yields += 1;
+                },
+                || {
+                    exec_counts[chunk_idx] += 1;
+                },
+            );
+            if let Err(kind) = res {
+                explicit_stop = Some(kind);
+                break;
+            }
+        }
+        assert_eq!(
+            explicit_stop,
+            Some(SubmitOrderingFailure::Vram),
+            "persistent live-device Wait failure must fire explicit fail-closed stop after bounded retries"
+        );
+        assert_eq!(exec_counts, [1, 0, 0], "chunk 0 ran once; unexecuted chunk 1 and later chunk 2 must not run");
+        assert_eq!(chunk1_waits, vec![41; SUBMIT_ORDERING_MAX_RETRIES + 1]);
+        assert_eq!(yields, SUBMIT_ORDERING_MAX_RETRIES);
+        assert_eq!(waited.get(&queue_key_b).copied(), Some(40), "failed Wait(41) must roll back to 40");
+        super::super::super::queue_submit::release(queue_key_b, || 0);
+    }
+}

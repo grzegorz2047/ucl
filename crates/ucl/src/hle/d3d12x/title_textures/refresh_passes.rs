@@ -73,11 +73,13 @@ pub(super) unsafe fn refresh_once(
     tracked_writes: &[(usize, usize)],
 ) -> (super::super::sparse::PreparationOutcome, Option<super::super::sparse::TrackedWriteGuard>) {
     let (outcome, tracked_guard) = refresh_parts(queue, look, sample.as_deref_mut(), tracked_writes);
-    if let Some(q) = ID3D12CommandQueue::from_raw_borrowed(&queue) {
-        let t_wait = sample.is_some().then(std::time::Instant::now);
-        wait_for_own_uploads(q);
-        if let (Some(sample), Some(t_wait)) = (sample, t_wait) {
-            super::super::sparse::note_look_own_uploads_wait(sample, t_wait.elapsed());
+    if outcome == super::super::sparse::PreparationOutcome::Ready {
+        if let Some(q) = ID3D12CommandQueue::from_raw_borrowed(&queue) {
+            let t_wait = sample.is_some().then(std::time::Instant::now);
+            wait_for_own_uploads(q);
+            if let (Some(sample), Some(t_wait)) = (sample, t_wait) {
+                super::super::sparse::note_look_own_uploads_wait(sample, t_wait.elapsed());
+            }
         }
     }
     (outcome, tracked_guard)
@@ -270,8 +272,32 @@ unsafe fn refresh_parts(
         if outcome != super::super::sparse::PreparationOutcome::Ready {
             return (outcome, None);
         }
+        let mut vram_ready = false;
+        for _ in 0..3 {
+            if super::super::vram::before_execute(q) {
+                vram_ready = true;
+                break;
+            }
+            super::super::real::stop_if_device_removed();
+            std::thread::yield_now();
+        }
+        if !vram_ready {
+            // Preserve collected dirty pages before failing closed so retry work is never dropped
+            // and zero native texture upload copies execute while VRAM tile sync is unordered.
+            DIRTY_BUF.with(|dcell| {
+                let mut dirty = dcell.borrow_mut();
+                if !dirty.is_empty() {
+                    AHEAD.lock().unwrap().append(&mut dirty);
+                }
+            });
+            super::super::real::disarm_sparse_prepared_for_submit(queue as usize);
+            crate::xlog_error!(
+                "D3D12.X: refresh_parts aborting on queue {:#x}: VRAM tile mapping sync is unordered or covering queue Wait failed after bounded retries",
+                queue as usize,
+            );
+            return (super::super::sparse::PreparationOutcome::RetryRequired, None);
+        }
         tracked_guard = guard;
-        super::super::vram::before_execute(q);
     }
     // a write where a page the queue's page mappings show is kept is a write to the GPU-view pages
     // that show it: the textures read through their pages find it by their own range (sparse had

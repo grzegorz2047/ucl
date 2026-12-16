@@ -1519,3 +1519,422 @@ fn gpu_parked_migration_respects_prepared_reader_handoff_and_rewait_before_execu
         }
     }
 }
+
+#[test]
+fn gpu_kickoff_guarded_prepare_and_in_turn_verifiers_cover_prior_split_and_current_chunks() {
+    use windows_sys::Win32::System::Memory::MEM_RELEASE;
+
+    unsafe {
+        let _guard = SparseCompactTestGuard::new(Some(true), Some(false), None, false);
+        struct FreeBase(usize);
+        impl Drop for FreeBase {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = VirtualFree(self.0 as *mut c_void, 0, MEM_RELEASE);
+                }
+            }
+        }
+
+        // Subtest A: A paused read-only Kickoff entered via the shared `GuardedTitleSubmission`
+        // bundle (`VRAM_COMPACTION_HANDOFF_GATE` + `SparseSubmitHandoffGuard`) blocks BOTH VRAM
+        // compaction snapshots and any sparse pool migration armed AFTER prepare across both its
+        // prior-split and current chunk submissions.
+        {
+            let (base, mut s) = test_state_with_reserved(POOL_TILES as usize * 2);
+            let _free = FreeBase(base);
+
+            s.ensure_mapped(base, (POOL_TILES as usize + 2) * TILE, |_| (0, 0));
+            s.flush_pending();
+            s.fill.clear();
+            s.to_zero.clear();
+            s.wait_for(s.value);
+
+            let va_a = base + (POOL_TILES as usize) * TILE;
+            let va_b = base + (POOL_TILES as usize + 1) * TILE;
+            let orig_a = s.mapped[&va_a].pool;
+            let orig_b = s.mapped[&va_b].pool;
+            let dst_pool = s.mapped[&base].pool.0;
+            assert_ne!(orig_a.0, dst_pool);
+
+            s.decommit_range(base, 4 * TILE);
+            assert!(s.flush_parked_for(&[], &[], false));
+            {
+                let _snap = set_test_completion_snapshot(|| super::super::super::present::QueueCompletionTry::Ready {
+                    active: Vec::new(),
+                    retiring: Vec::new(),
+                });
+                settle_quarantined(&mut s);
+            }
+            s.free.drain_cooling_with(&mut s.cooling, std::time::Instant::now(), std::time::Duration::ZERO);
+
+            let res = s.windows[0].1.clone();
+            write_global_res_u32(&mut s, &res, (POOL_TILES as usize * TILE) as u64, 0x1122_3344);
+            write_global_res_u32(&mut s, &res, ((POOL_TILES as usize + 1) * TILE) as u64, 0x5566_7788);
+
+            let title_q: ID3D12CommandQueue = s
+                .dev
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default())
+                .expect("kickoff title queue");
+            let tq_raw = title_q.as_raw() as usize;
+
+            let gen_before = super::super::super::real::current_sparse_remap_gen();
+            let state_lock = Mutex::new(Some(s));
+            let (guarded_kickoff, outcome) =
+                super::super::super::real::begin_guarded_title_submission_with(tq_raw, || {
+                    let (mut uploads, mut timing) = UploadGateTiming::acquire(false);
+                    let mut look = None;
+                    let o = before_execute_locked(
+                        &state_lock,
+                        &title_q,
+                        &[],
+                        PAGE,
+                        tq_raw,
+                        std::time::Instant::now(),
+                        None,
+                        &mut look,
+                        &mut uploads,
+                        &mut timing,
+                    );
+                    let _ = timing.finish();
+                    drop(uploads.take());
+                    o
+                });
+            assert_eq!(outcome, PreparationOutcome::Ready);
+
+            // Paused read-only Kickoff: VRAM handoff gate MUST refuse compaction snapshots and
+            // arming a sparse migration AFTER prepare MUST fail closed without remapping tiles.
+            assert!(
+                super::super::super::real::VRAM_COMPACTION_HANDOFF_GATE.try_snapshot().is_none(),
+                "guarded Kickoff must block VRAM draining-pool compaction snapshots until chunks finish"
+            );
+            let prepared_val = {
+                let mut g = state_lock.lock().unwrap();
+                let s = g.as_mut().unwrap();
+                let v = s.value;
+                let done = super::super::super::real::fence_completed(&s.fence);
+                let empty_dirty = FxHashSet::default();
+                let sparse_gate = s.handoff_gate();
+                let (_, busy_before) = sparse_gate.snapshot_counts();
+                let out_arm = s.compact_and_migrate_pools_with(
+                    None,
+                    &empty_dirty,
+                    done,
+                    true,
+                    false,
+                    SPARSE_MIGRATE_SUBMIT_BATCH_MAX,
+                    true,
+                    || super::super::super::present::QueueCompletionTry::Ready {
+                        active: Vec::new(),
+                        retiring: Vec::new(),
+                    },
+                );
+                let (_, busy_after) = sparse_gate.snapshot_counts();
+                assert_eq!(out_arm, CompactionOutcome::default());
+                assert!(!s.free.has_pending_migration(), "active Kickoff handoff must refuse arming a post-prepare migration");
+                assert!(busy_after > busy_before, "active Kickoff handoff must record snapshot_busy");
+                assert_eq!(s.mapped[&va_a].pool, orig_a);
+                assert_eq!(s.mapped[&va_b].pool, orig_b);
+                v
+            };
+
+            // Both prior-split and current chunks pass in-turn verification strictly inside
+            // `queue_submit::with` and execute once each.
+            let mut prior_execs = 0usize;
+            let mut current_execs = 0usize;
+            assert_eq!(
+                super::super::super::real::submit_ordered_in_queue_turn_with(
+                    tq_raw,
+                    super::super::super::real::SUBMIT_ORDERING_MAX_RETRIES,
+                    || true,
+                    || verify_or_rewait_before_execute_in(&state_lock, &title_q, gen_before, prepared_val),
+                    || false,
+                    || {},
+                    || {
+                        prior_execs += 1;
+                    },
+                ),
+                Ok(())
+            );
+            assert_eq!(
+                super::super::super::real::submit_ordered_in_queue_turn_with(
+                    tq_raw,
+                    super::super::super::real::SUBMIT_ORDERING_MAX_RETRIES,
+                    || true,
+                    || verify_or_rewait_before_execute_in(&state_lock, &title_q, gen_before, prepared_val),
+                    || false,
+                    || {},
+                    || {
+                        current_execs += 1;
+                    },
+                ),
+                Ok(())
+            );
+            assert_eq!(prior_execs, 1);
+            assert_eq!(current_execs, 1);
+
+            drop(guarded_kickoff);
+            RAN_BEHIND.lock().unwrap().remove(&tq_raw);
+            super::super::super::queue_submit::release(tq_raw, || 0);
+            let mut s = state_lock.lock().unwrap().take().unwrap();
+            assert_eq!(read_global_res_u32(&mut s, &res, (POOL_TILES as usize * TILE) as u64), 0x1122_3344);
+            assert_eq!(read_global_res_u32(&mut s, &res, ((POOL_TILES as usize + 1) * TILE) as u64), 0x5566_7788);
+            finish_queues(&s);
+        }
+
+        // Subtest B: Remap armed and committed AFTER Kickoff prepare, covering BOTH prior-split
+        // and current chunks AND failed covering `Wait` retries (verifying rollback, zero
+        // unordered executes, recovery on retry, and fail-closed error after bounded retries).
+        {
+            let (base, mut s) = test_state_with_reserved(POOL_TILES as usize * 2);
+            let _free = FreeBase(base);
+
+            s.ensure_mapped(base, (POOL_TILES as usize + 2) * TILE, |_| (0, 0));
+            s.flush_pending();
+            s.fill.clear();
+            s.to_zero.clear();
+            s.wait_for(s.value);
+
+            let va_a = base + (POOL_TILES as usize) * TILE;
+            let va_b = base + (POOL_TILES as usize + 1) * TILE;
+            let dst_pool = s.mapped[&base].pool.0;
+            assert_ne!(s.mapped[&va_a].pool.0, dst_pool);
+
+            s.decommit_range(base, 4 * TILE);
+            assert!(s.flush_parked_for(&[], &[], false));
+            {
+                let _snap = set_test_completion_snapshot(|| super::super::super::present::QueueCompletionTry::Ready {
+                    active: Vec::new(),
+                    retiring: Vec::new(),
+                });
+                settle_quarantined(&mut s);
+            }
+            s.free.drain_cooling_with(&mut s.cooling, std::time::Instant::now(), std::time::Duration::ZERO);
+
+            let res = s.windows[0].1.clone();
+            write_global_res_u32(&mut s, &res, (POOL_TILES as usize * TILE) as u64, 0x99AA_BBCC);
+            write_global_res_u32(&mut s, &res, ((POOL_TILES as usize + 1) * TILE) as u64, 0xDDEE_FF11);
+
+            let title_q: ID3D12CommandQueue = s
+                .dev
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default())
+                .expect("kickoff title queue B");
+            let tq_raw = title_q.as_raw() as usize;
+
+            let prepared_remap_gen = super::super::super::real::current_sparse_remap_gen();
+            let state_lock = Mutex::new(Some(s));
+            let (mut uploads, mut timing) = UploadGateTiming::acquire(false);
+            let mut look = None;
+            let prep_outcome = before_execute_locked(
+                &state_lock,
+                &title_q,
+                &[],
+                PAGE,
+                tq_raw,
+                std::time::Instant::now(),
+                None,
+                &mut look,
+                &mut uploads,
+                &mut timing,
+            );
+            let _ = timing.finish();
+            drop(uploads.take());
+            assert_eq!(prep_outcome, PreparationOutcome::Ready);
+
+            // Arm and commit a pool migration AFTER Kickoff prepare.
+            let (prepared_val, vnew_1, gen_after_1) = {
+                let mut g = state_lock.lock().unwrap();
+                let s = g.as_mut().unwrap();
+                let v_old = s.value;
+                let blocker: ID3D12Fence = s.dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("blocker fence");
+                let _unblock = SignalOnDrop(blocker.clone(), 1);
+                let done = super::super::super::real::fence_completed(&s.fence);
+                let empty_dirty = FxHashSet::default();
+                let out_arm = s.compact_and_migrate_pools_with(
+                    None,
+                    &empty_dirty,
+                    done,
+                    true,
+                    false,
+                    SPARSE_MIGRATE_SUBMIT_BATCH_MAX,
+                    true,
+                    || super::super::super::present::QueueCompletionTry::Ready {
+                        active: Vec::new(),
+                        retiring: vec![(blocker.clone(), 1)],
+                    },
+                );
+                assert_eq!(out_arm, CompactionOutcome::default());
+                assert!(s.free.has_pending_migration());
+
+                blocker.Signal(1).expect("signal blocker");
+                let out_commit = s.poll_pending_pool_migration_with(done, false, || {
+                    super::super::super::present::QueueCompletionTry::Ready {
+                        active: Vec::new(),
+                        retiring: Vec::new(),
+                    }
+                });
+                assert_eq!(
+                    out_commit,
+                    CompactionOutcome { compacted_l1: 2, migrated_l0: 0, unordered: false }
+                );
+                assert_eq!(s.mapped[&va_a].pool.0, dst_pool);
+                assert_eq!(s.mapped[&va_b].pool.0, dst_pool);
+                let v_new = s.value;
+                assert!(v_new > v_old);
+                let g_new = super::super::super::real::current_sparse_remap_gen();
+                assert!(g_new > prepared_remap_gen);
+                (v_old, v_new, g_new)
+            };
+
+            // 1. Prior-split chunk: covering `Wait(vnew_1)` fails twice (rolling back `s.waited`
+            //    to `prepared_val` each time with zero unordered executes), then succeeds via real
+            //    `native_queue_wait` on retry 2 so the prior-split chunk executes exactly once.
+            let mut prior_wait_vals = Vec::new();
+            let mut prior_yields = 0usize;
+            let mut prior_execs = 0usize;
+            let prior_res = super::super::super::real::submit_ordered_in_queue_turn_with(
+                tq_raw,
+                super::super::super::real::SUBMIT_ORDERING_MAX_RETRIES,
+                || true,
+                || {
+                    verify_or_rewait_before_execute_with(
+                        &state_lock,
+                        &title_q,
+                        prepared_remap_gen,
+                        prepared_val,
+                        |q, fence, val| {
+                            prior_wait_vals.push(val);
+                            if prior_wait_vals.len() <= 2 {
+                                false
+                            } else {
+                                super::super::super::real::native_queue_wait(q, fence, val).is_ok()
+                            }
+                        },
+                    )
+                },
+                || false,
+                || {
+                    prior_yields += 1;
+                },
+                || {
+                    prior_execs += 1;
+                },
+            );
+            assert_eq!(prior_res, Ok(()));
+            assert_eq!(prior_wait_vals, vec![vnew_1, vnew_1, vnew_1]);
+            assert_eq!(prior_yields, 2);
+            assert_eq!(prior_execs, 1);
+            {
+                let g = state_lock.lock().unwrap();
+                let s = g.as_ref().unwrap();
+                assert_eq!(s.waited.get(&tq_raw).copied(), Some(vnew_1));
+                assert_eq!(ran_behind_for(tq_raw).map(|r| r.1), Some(vnew_1));
+            }
+
+            // 2. Current chunk: a second remap advances `s.fence` to `vnew_2` between prior-split
+            //    and current chunk. Persistent failed covering `Wait(vnew_2)` across all bounded
+            //    retries MUST return `Err(SubmitOrderingFailure::Sparse)` (explicit stop), roll
+            //    back `s.waited` to `vnew_1`, and emit ZERO unordered executes.
+            let vnew_2 = {
+                let mut g = state_lock.lock().unwrap();
+                let s = g.as_mut().unwrap();
+                let next = s.value + 1;
+                super::super::super::real::native_queue_signal(&s.queue, &s.fence, next)
+                    .expect("signal sparse fence for second remap");
+                s.value = next;
+                s.free.last_remap_val = next;
+                let _ = super::super::super::real::note_sparse_remap_committed();
+                next
+            };
+
+            let mut cur_fail_waits = Vec::new();
+            let mut cur_fail_yields = 0usize;
+            let mut cur_execs = 0usize;
+            let cur_fail_res = super::super::super::real::submit_ordered_in_queue_turn_with(
+                tq_raw,
+                super::super::super::real::SUBMIT_ORDERING_MAX_RETRIES,
+                || true,
+                || {
+                    verify_or_rewait_before_execute_with(
+                        &state_lock,
+                        &title_q,
+                        gen_after_1,
+                        vnew_1,
+                        |_, _, val| {
+                            cur_fail_waits.push(val);
+                            false
+                        },
+                    )
+                },
+                || false,
+                || {
+                    cur_fail_yields += 1;
+                },
+                || {
+                    cur_execs += 1;
+                },
+            );
+            assert_eq!(cur_fail_res, Err(super::super::super::real::SubmitOrderingFailure::Sparse));
+            assert_eq!(
+                cur_fail_waits,
+                vec![vnew_2; super::super::super::real::SUBMIT_ORDERING_MAX_RETRIES + 1]
+            );
+            assert_eq!(cur_fail_yields, super::super::super::real::SUBMIT_ORDERING_MAX_RETRIES);
+            assert_eq!(cur_execs, 0, "persistent Wait failure must never execute current chunk unordered");
+            {
+                let g = state_lock.lock().unwrap();
+                let s = g.as_ref().unwrap();
+                assert_eq!(
+                    s.waited.get(&tq_raw).copied(),
+                    Some(vnew_1),
+                    "failed current-chunk Wait(vnew_2) must roll back s.waited to vnew_1"
+                );
+            }
+
+            // Once covering `Wait(vnew_2)` succeeds on retry, current chunk executes strictly once.
+            let mut cur_recover_waits = Vec::new();
+            let cur_ok_res = super::super::super::real::submit_ordered_in_queue_turn_with(
+                tq_raw,
+                super::super::super::real::SUBMIT_ORDERING_MAX_RETRIES,
+                || true,
+                || {
+                    verify_or_rewait_before_execute_with(
+                        &state_lock,
+                        &title_q,
+                        gen_after_1,
+                        vnew_1,
+                        |q, fence, val| {
+                            cur_recover_waits.push(val);
+                            if cur_recover_waits.len() == 1 {
+                                false
+                            } else {
+                                super::super::super::real::native_queue_wait(q, fence, val).is_ok()
+                            }
+                        },
+                    )
+                },
+                || false,
+                || {},
+                || {
+                    cur_execs += 1;
+                },
+            );
+            assert_eq!(cur_ok_res, Ok(()));
+            assert_eq!(cur_recover_waits, vec![vnew_2, vnew_2]);
+            assert_eq!(cur_execs, 1);
+            {
+                let g = state_lock.lock().unwrap();
+                let s = g.as_ref().unwrap();
+                assert_eq!(s.waited.get(&tq_raw).copied(), Some(vnew_2));
+                assert_eq!(ran_behind_for(tq_raw).map(|r| r.1), Some(vnew_2));
+            }
+
+            RAN_BEHIND.lock().unwrap().remove(&tq_raw);
+            super::super::super::queue_submit::release(tq_raw, || 0);
+            let mut s = state_lock.lock().unwrap().take().unwrap();
+            s.wait_for(s.value);
+            assert_eq!(read_global_res_u32(&mut s, &res, (POOL_TILES as usize * TILE) as u64), 0x99AA_BBCC);
+            assert_eq!(read_global_res_u32(&mut s, &res, ((POOL_TILES as usize + 1) * TILE) as u64), 0xDDEE_FF11);
+            finish_queues(&s);
+        }
+    }
+}
