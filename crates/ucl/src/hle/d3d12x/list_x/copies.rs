@@ -1128,7 +1128,10 @@ unsafe fn emit_slot146_plan(
         }
         if need_tex_alias_global && combined.is_empty() && scoped_bufs.is_empty() {
             let tex_gb = tex_alias_global_for_list(this, ty);
-            let emitted_g = if elide_clean {
+            let elide_tex = elide_clean
+                && !(enhanced_barriers::global_barrier_requires_rt_ds_sync(&tex_gb)
+                    && super::super::bind::is_uav_dirty(this));
+            let emitted_g = if elide_tex {
                 super::super::barrier_stats::note_uav_null_elided_clean(1);
                 false
             } else {
@@ -2053,8 +2056,20 @@ unsafe fn resource_barrier_x_inner(
         }
     }
     let need_depth_plan = super::super::depth_uav::barriers_may_need_plan(out.as_slice());
+    let tex_alias_gb = if need_tex_alias_global {
+        let ty = *list_ty_cached.get_or_insert_with(|| {
+            tracked_list_type(this).unwrap_or_else(|| list_type(this))
+        });
+        Some(tex_alias_global_for_list(this, ty))
+    } else {
+        None
+    };
+    let tex_alias_blocks_elide = tex_alias_gb.as_ref().is_some_and(|gb| {
+        enhanced_barriers::global_barrier_requires_rt_ds_sync(gb)
+            && super::super::bind::is_uav_dirty(this)
+    });
     if let Some(origin) = elided_global_uav {
-        if need_depth_plan || force_no_elide {
+        if need_depth_plan || force_no_elide || tex_alias_blocks_elide {
             // Fail closed when `depth_uav` may inject pre-barrier plane copies or when castable
             // reconciliation requires a non-elidable flush.
             let ty = *list_ty_cached.get_or_insert_with(|| {
@@ -2109,10 +2124,12 @@ unsafe fn resource_barrier_x_inner(
         // are always synchronized too.
         if need_tex_alias_global {
             if let Some((ref mut gb, _)) = emit_enhanced_global {
-                let ty = *list_ty_cached.get_or_insert_with(|| {
-                    tracked_list_type(this).unwrap_or_else(|| list_type(this))
+                let tex_gb = tex_alias_gb.unwrap_or_else(|| {
+                    let ty = *list_ty_cached.get_or_insert_with(|| {
+                        tracked_list_type(this).unwrap_or_else(|| list_type(this))
+                    });
+                    tex_alias_global_for_list(this, ty)
                 });
-                let tex_gb = tex_alias_global_for_list(this, ty);
                 if !enhanced_barriers::global_barrier_subsumes(gb, &tex_gb) {
                     *gb = enhanced_barriers::merge_global_barriers(*gb, tex_gb);
                 }
@@ -2125,13 +2142,15 @@ unsafe fn resource_barrier_x_inner(
         } else {
             super::super::barrier_stats::UavNullOrigin::LegacyUavTrans
         };
-        if can_elide_clean && !force_no_elide && !need_depth_plan {
+        if can_elide_clean && !force_no_elide && !need_depth_plan && !tex_alias_blocks_elide {
             super::super::barrier_stats::note_uav_null_elided_clean(1);
         } else {
-            let ty = *list_ty_cached.get_or_insert_with(|| {
-                tracked_list_type(this).unwrap_or_else(|| list_type(this))
+            let tex_gb = tex_alias_gb.unwrap_or_else(|| {
+                let ty = *list_ty_cached.get_or_insert_with(|| {
+                    tracked_list_type(this).unwrap_or_else(|| list_type(this))
+                });
+                tex_alias_global_for_list(this, ty)
             });
-            let tex_gb = tex_alias_global_for_list(this, ty);
             emit_enhanced_global = Some((tex_gb, origin));
         }
         need_tex_alias_global = false;
@@ -6693,6 +6712,59 @@ mod tests {
                 gbs_rt[0]
             );
             assert!(!bind::is_rt_ds_dirty(list_ptr));
+
+            // 2b. Slot #146 regression (`#2204`): with clean elision ON, `rt_ds_dirty == true` and
+            //     `uma_uav_dirty == false` (RT write followed by UMA-only flush), a scoped-only
+            //     #146 TextureOnlyAlias UAV texture barrier MUST NOT be elided — it must emit the
+            //     promoted `full_global_barrier()` and clear `rt_ds_dirty`.
+            {
+                let _elide_on = barrier_stats::set_elide_clean_uav_barriers_for_test(true);
+                let uav_tex_barrier = D3D12_TEXTURE_BARRIER {
+                    SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                    SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                    AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                    AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                    LayoutBefore: D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+                    LayoutAfter: D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+                    pResource: std::mem::ManuallyDrop::new(Some(tex.clone())),
+                    Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
+                        IndexOrFirstMipLevel: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        NumMipLevels: 0,
+                        FirstArraySlice: 0,
+                        NumArraySlices: 0,
+                        FirstPlane: 0,
+                        NumPlanes: 0,
+                    },
+                    Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+                };
+                let grp_uav = D3D12_BARRIER_GROUP {
+                    Type: D3D12_BARRIER_TYPE_TEXTURE,
+                    NumBarriers: 1,
+                    Anonymous: D3D12_BARRIER_GROUP_0 {
+                        pTextureBarriers: &uav_tex_barrier,
+                    },
+                };
+                bind::mark_rt_ds_dirty(list_ptr);
+                bind::clear_uma_uav_dirty(list_ptr);
+                assert!(bind::is_rt_ds_dirty(list_ptr) && !bind::is_uma_uav_dirty(list_ptr));
+                let elide_before = barrier_stats::uav_null_elided_clean_thread_total();
+                uav_barrier_x(list_ptr, 1, (&grp_uav as *const D3D12_BARRIER_GROUP).cast::<c_void>());
+                assert_eq!(
+                    barrier_stats::uav_null_elided_clean_thread_total(),
+                    elide_before,
+                    "#146 TextureOnlyAlias MUST NOT elide promoted full_global_barrier when rt_ds_dirty && !uma_uav_dirty"
+                );
+                let gbs_146 = std::mem::take(&mut *recorded.lock().unwrap());
+                assert_eq!(gbs_146.len(), 1, "expected promoted full_global_barrier from #146");
+                assert!(
+                    enhanced_barriers::is_full_global_sync(&gbs_146[0]),
+                    "#146 TextureOnlyAlias with rt_ds_dirty && !uma_uav_dirty must emit full_global_barrier(), got {:?}",
+                    gbs_146[0]
+                );
+                assert!(!bind::is_rt_ds_dirty(list_ptr));
+                let mut drop_uav = uav_tex_barrier;
+                std::mem::ManuallyDrop::drop(&mut drop_uav.pResource);
+            }
 
             // 3. Adding an overlapping console buffer flips scope to `MayAliasBuffer` -> fails closed
             //    to a UMA-buffer-covering global barrier even with `rt_ds_dirty == false`.
