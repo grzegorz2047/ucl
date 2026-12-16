@@ -87,6 +87,7 @@ pub(crate) use vram::{
     hard_reclaim_enabled as hard_vram_reclaim_enabled,
     hard_reclaim_status_line as hard_vram_reclaim_status_line,
     observe_vram_segments,
+    reclaim_by_cause_status_line,
 };
 mod worker_pool;
 

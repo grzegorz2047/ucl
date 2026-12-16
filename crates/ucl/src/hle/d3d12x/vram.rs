@@ -221,6 +221,7 @@ pub(super) use placement::{
 
 mod retirement;
 use retirement::*;
+pub use retirement::reclaim_by_cause_status_line;
 pub(super) use retirement::{
     BeforeExecuteTiming, begin_before_execute_timing, take_before_execute_timing, forget_queue,
     reclaim_for_soft_budget_refusal_for, reclaim_under_pressure_for, before_execute,

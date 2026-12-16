@@ -266,6 +266,29 @@ pub(super) use gpu_write_capture::{
     stale_pending_remaps_len_for_test,
 };
 #[cfg(test)]
+pub(in crate::hle::d3d12x) fn is_pending_for_test(res: usize) -> bool {
+    let t = TEXTURES.lock().unwrap();
+    t.by_res
+        .get(&res)
+        .or_else(|| t.shadowed.get(&res))
+        .is_some_and(|e| e.pending)
+}
+
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn clear_pending_for_test(res: usize) {
+    let mut t = TEXTURES.lock().unwrap();
+    if let Some(e) = t.by_res.get_mut(&res) {
+        if e.pending {
+            e.pending = false;
+            t.pending_res.remove(&res);
+            adjust_pending(-1);
+        }
+    } else if let Some(e) = t.shadowed.get_mut(&res) {
+        e.pending = false;
+    }
+}
+
+#[cfg(test)]
 pub(super) fn pending_upload_count_for_test() -> usize {
     PENDING.load(Ordering::Relaxed)
 }
@@ -364,7 +387,9 @@ use stream_rechecks::*;
 
 mod queue_uploads;
 use queue_uploads::*;
-pub(super) use queue_uploads::{forget_queue, in_flight_upload_bytes, reclaim_completed_uploads};
+pub(super) use queue_uploads::{
+    forget_queue, in_flight_upload_bytes, reclaim_completed_to_free, reclaim_completed_uploads,
+};
 
 mod upload_rounds;
 use upload_rounds::*;

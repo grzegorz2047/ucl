@@ -3900,29 +3900,29 @@ fn auto_local_budget_dynamic_os_clamp_and_soft_l0_spill() {
     );
     assert!(auto_cfg.is_active());
 
-    // On a tight-VRAM GPU (<= 6 GiB, e.g. 5226 MB OS budget), `auto` uses 384 MB margin (4842 MB ceiling).
+    // On a tight-VRAM GPU (<= 6 GiB, e.g. 5226 MB OS budget), `auto` uses 256 MB margin (4970 MB ceiling).
     let sample_5226 = MemorySample {
-        local_usage: 4800 * MB,
+        local_usage: 4930 * MB,
         local_os_budget: 5226 * MB,
         non_local_usage: 2000 * MB,
         non_local_os_budget: 7395 * MB,
     };
-    assert_eq!(effective_local_ceiling(sample_5226, auto_cfg), Some((5226 - 384) * MB));
+    assert_eq!(effective_local_ceiling(sample_5226, auto_cfg), Some((5226 - 256) * MB));
     assert_eq!(check_ceilings(sample_5226, 32 * MB, auto_cfg), None);
     assert!(matches!(
         check_ceilings(sample_5226, 64 * MB, auto_cfg),
-        Some(RefusalReason::Local { local_budget, .. }) if local_budget == (5226 - 384) * MB
+        Some(RefusalReason::Local { local_budget, .. }) if local_budget == (5226 - 256) * MB
     ));
 
     // On > 6 GiB GPUs (e.g. 8192 MB OS budget), `auto` keeps the standard 192 MB margin (8000 MB).
     let sample_8192 = MemorySample { local_usage: 7900 * MB, local_os_budget: 8192 * MB, ..sample_5226 };
     assert_eq!(effective_local_ceiling(sample_8192, auto_cfg), Some((8192 - 192) * MB));
 
-    let sample_4800 = MemorySample { local_usage: 4408 * MB, local_os_budget: 4800 * MB, ..sample_5226 };
-    assert_eq!(effective_local_ceiling(sample_4800, auto_cfg), Some((4800 - 384) * MB));
+    let sample_4800 = MemorySample { local_usage: 4536 * MB, local_os_budget: 4800 * MB, ..sample_5226 };
+    assert_eq!(effective_local_ceiling(sample_4800, auto_cfg), Some((4800 - 256) * MB));
     assert!(matches!(
         check_ceilings(sample_4800, 16 * MB, auto_cfg),
-        Some(RefusalReason::Local { local_budget, .. }) if local_budget == (4800 - 384) * MB
+        Some(RefusalReason::Local { local_budget, .. }) if local_budget == (4800 - 256) * MB
     ));
 
     // Explicit UCL_LOCAL_OS_MARGIN_MB=192 overrides tight-VRAM auto scaling even on 5226 MB.
@@ -3931,8 +3931,8 @@ fn auto_local_budget_dynamic_os_clamp_and_soft_l0_spill() {
     let low_explicit_cfg = resolve_config_with_os_margin(Some("4500"), None, Some("192"));
     assert_eq!(effective_local_ceiling(sample_5226, low_explicit_cfg), Some(4500 * MB));
 
-    let under_soft = MemorySample { local_usage: 4600 * MB, ..sample_5226 };
-    let in_soft = MemorySample { local_usage: 4700 * MB, ..sample_5226 };
+    let under_soft = MemorySample { local_usage: 4700 * MB, ..sample_5226 };
+    let in_soft = MemorySample { local_usage: 4800 * MB, ..sample_5226 };
     let cap = Some(DEFAULT_SOFT_L0_CAP_BYTES);
     let floor = Some(DEFAULT_SOFT_L0_HOST_FLOOR_BYTES);
     let commit_floor = Some(DEFAULT_SOFT_L0_COMMIT_FLOOR_BYTES);
@@ -4785,14 +4785,14 @@ fn tight_vram_margins_host_phys_floor_and_observe_host_staging_drain() {
     use std::rc::Rc;
 
     const MB: u64 = 1 << 20;
-    assert_eq!(HOST_PHYS_LOW_BYTES, 768 * MB);
-    assert_eq!(TIGHT_LOCAL_OS_MARGIN_BYTES, 384 * MB);
-    assert_eq!(TIGHT_LOCAL_PRESSURE_MARGIN_BYTES, 512 * MB);
+    assert_eq!(HOST_PHYS_LOW_BYTES, 256 * MB);
+    assert_eq!(TIGHT_LOCAL_OS_MARGIN_BYTES, 256 * MB);
+    assert_eq!(TIGHT_LOCAL_PRESSURE_MARGIN_BYTES, 384 * MB);
     assert_eq!(TIGHT_SOFT_L0_MARGIN_BYTES, 256 * MB);
 
     // Tight-VRAM (<= 6 GiB) vs > 6 GiB soft L0 & pressure margins, with explicit env override winning.
-    assert_eq!(local_pressure_margin_bytes_for(5226 * MB), 512 * MB);
-    assert_eq!(local_pressure_margin_bytes_for(6144 * MB), 512 * MB);
+    assert_eq!(local_pressure_margin_bytes_for(5226 * MB), 384 * MB);
+    assert_eq!(local_pressure_margin_bytes_for(6144 * MB), 384 * MB);
     assert_eq!(local_pressure_margin_bytes_for(8192 * MB), 256 * MB);
     assert_eq!(parse_soft_l0_margin_for(None, 5226 * MB), Some(256 * MB));
     assert_eq!(parse_soft_l0_margin_for(None, 8192 * MB), Some(192 * MB));
@@ -4808,10 +4808,10 @@ fn tight_vram_margins_host_phys_floor_and_observe_host_staging_drain() {
         non_local_usage: 2000 * MB,
         non_local_os_budget: 7395 * MB,
     };
-    assert_eq!(effective_local_ceiling(s5226, auto_cfg), Some(4842 * MB));
+    assert_eq!(effective_local_ceiling(s5226, auto_cfg), Some(4970 * MB));
     assert_eq!(effective_local_ceiling(s5226, explicit_cfg), Some(5034 * MB));
 
-    // Host physical RAM threshold (768 MiB) triggers staging drain in observe_segments when below.
+    // Host physical RAM threshold (256 MiB) triggers staging trim/drain in observe_segments when below.
     let _vram = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _global = test_global_lock();
     reset_global_tracker_for_test();
@@ -4822,7 +4822,7 @@ fn tight_vram_margins_host_phys_floor_and_observe_host_staging_drain() {
 
     {
         let _ok = set_test_host_memory_avail(Some(HostMemoryAvail {
-            avail_phys: 768 * MB,
+            avail_phys: 256 * MB,
             avail_commit: 8192 * MB,
         }));
         assert!(!host_phys_low());
@@ -4830,11 +4830,11 @@ fn tight_vram_margins_host_phys_floor_and_observe_host_staging_drain() {
             Some(Segment { usage: 4000 * MB, budget: 5226 * MB }),
             Some(Segment { usage: 2000 * MB, budget: 7395 * MB }),
         );
-        assert_eq!(drains.get(), 0, "avail_phys == 768 MiB must not trigger low-phys staging drain");
+        assert_eq!(drains.get(), 0, "avail_phys == 256 MiB must not trigger low-phys staging drain");
     }
     {
         let _low = set_test_host_memory_avail(Some(HostMemoryAvail {
-            avail_phys: 767 * MB,
+            avail_phys: 255 * MB,
             avail_commit: 8192 * MB,
         }));
         assert!(host_phys_low());
@@ -4842,7 +4842,7 @@ fn tight_vram_margins_host_phys_floor_and_observe_host_staging_drain() {
             Some(Segment { usage: 4000 * MB, budget: 5226 * MB }),
             Some(Segment { usage: 2000 * MB, budget: 7395 * MB }),
         );
-        assert_eq!(drains.get(), 1, "avail_phys < 768 MiB must trigger host staging drain");
+        assert_eq!(drains.get(), 1, "avail_phys < 256 MiB must trigger host staging drain");
     }
     reset_global_tracker_for_test();
 }

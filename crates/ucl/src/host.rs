@@ -323,6 +323,9 @@ pub fn host_main(boot_path: &Path) -> i32 {
                     if let Some(line) = crate::hle::d3d12x::hard_vram_reclaim_status_line() {
                         crate::xlog_info!("{line}");
                     }
+                    if let Some(line) = crate::hle::d3d12x::reclaim_by_cause_status_line() {
+                        crate::xlog_info!("{line}");
+                    }
                 }
                 if view_at {
                     let _ = crate::hle::d3d12x::real::sweep_view_at_now();

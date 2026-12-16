@@ -871,9 +871,15 @@ pub(super) unsafe fn wait_device_queues_idle(
 /// Minimum non-local DXGI headroom (512 MiB) required to keep non-local `UPLOAD` staging pools
 /// warm during local-only VRAM pressure reclaim.
 pub(super) const NON_LOCAL_STAGING_KEEP_HEADROOM: u64 = 512 * 1024 * 1024;
-/// Minimum available physical host RAM (768 MiB) required to keep non-local `UPLOAD` staging pools
+/// Minimum available physical host RAM (256 MiB) required to keep non-local `UPLOAD` staging pools
 /// warm during local-only VRAM pressure reclaim.
-pub(super) const HOST_RAM_STAGING_KEEP_FLOOR: u64 = 768 * 1024 * 1024;
+pub(super) const HOST_RAM_STAGING_KEEP_FLOOR: u64 = 256 * 1024 * 1024;
+/// Acute host physical RAM emergency threshold (192 MiB): wakes the async `ucl-local-reclaim`
+/// worker so deep host-RAM trimming runs off the render thread before paging stalls.
+pub(super) const HOST_RAM_EMERGENCY_BYTES: u64 = 192 * 1024 * 1024;
+/// Critical host physical RAM threshold (128 MiB): drains all idle upload staging on background
+/// `Worker`/`OsTrim` passes and triggers non-blocking 32 MiB `FREE` trimming on `SoftBudget`.
+pub(super) const HOST_RAM_CRITICAL_BYTES: u64 = 128 * 1024 * 1024;
 /// Warm idle reserved resources retained per device during local-only reclaim so streaming reuse
 /// is preserved instead of thrashing `CreateReservedResource`.
 pub(super) const RESERVED_POOL_LOCAL_KEEP: usize = 64;
@@ -975,15 +981,18 @@ pub(super) const fn reclaim_wait_budgets(scope: ReclaimScope) -> ReclaimWaitBudg
 }
 
 /// Synchronous wait budgets tuned by [`ReclaimScope`] and [`ReclaimCause`]:
-/// background worker / OS-trim passes (`Worker` / `OsTrim`, never render thread) raise
-/// `queues_idle` from `10 ms` to `45 ms` (within an `80 ms` cap) so `force_reclaim_before_class`
-/// succeeds during heavy frames without ever stalling foreground title submissions.
+/// - [`ReclaimCause::Oom`] (real driver `E_OUTOFMEMORY` only): unbounded full blocking waits
+///   (`total_cap: None`), never gated on `scope.trims_non_local()` alone.
+/// - [`ReclaimCause::SoftBudget`] (render thread, regardless of `scope`): strictly bounded to
+///   `16 ms` (`queues_idle: 4 ms`) so soft budget refusals never stall frame submission.
+/// - [`ReclaimCause::Worker`] / [`ReclaimCause::OsTrim`] (background thread): bounded to `80 ms`
+///   (`queues_idle: 45 ms`) across both local-only and non-local/host-RAM scopes.
 pub(super) const fn reclaim_wait_budgets_for_cause(
     scope: ReclaimScope,
     cause: ReclaimCause,
 ) -> ReclaimWaitBudgets {
-    if scope.trims_non_local() {
-        ReclaimWaitBudgets {
+    match cause {
+        ReclaimCause::Oom => ReclaimWaitBudgets {
             reclaim_views: std::time::Duration::from_millis(100),
             reclaim_views_max_wall: std::time::Duration::from_millis(400),
             mip_trim_queue_wait: std::time::Duration::from_millis(100),
@@ -995,9 +1004,21 @@ pub(super) const fn reclaim_wait_budgets_for_cause(
             post_late_release: std::time::Duration::from_millis(200),
             total_cap: None,
             view_at_batch: super::super::real::VIEW_AT_HARD_SWEEP_BATCH,
-        }
-    } else if matches!(cause, ReclaimCause::Worker | ReclaimCause::OsTrim) {
-        ReclaimWaitBudgets {
+        },
+        ReclaimCause::SoftBudget => ReclaimWaitBudgets {
+            reclaim_views: std::time::Duration::from_millis(2),
+            reclaim_views_max_wall: std::time::Duration::from_millis(2),
+            mip_trim_queue_wait: std::time::Duration::from_millis(3),
+            pre_late_release: std::time::Duration::ZERO,
+            held_unmaps: std::time::Duration::from_millis(2),
+            pages_fence: std::time::Duration::from_millis(3),
+            queues_idle: std::time::Duration::from_millis(4),
+            retire_wait: None,
+            post_late_release: std::time::Duration::ZERO,
+            total_cap: Some(std::time::Duration::from_millis(16)),
+            view_at_batch: super::super::real::VIEW_AT_HARD_SWEEP_BATCH / 4,
+        },
+        ReclaimCause::Worker | ReclaimCause::OsTrim => ReclaimWaitBudgets {
             reclaim_views: std::time::Duration::from_millis(5),
             reclaim_views_max_wall: std::time::Duration::from_millis(5),
             mip_trim_queue_wait: std::time::Duration::from_millis(8),
@@ -1008,22 +1029,12 @@ pub(super) const fn reclaim_wait_budgets_for_cause(
             retire_wait: None,
             post_late_release: std::time::Duration::ZERO,
             total_cap: Some(std::time::Duration::from_millis(80)),
-            view_at_batch: super::super::real::VIEW_AT_HARD_SWEEP_BATCH / 4,
-        }
-    } else {
-        ReclaimWaitBudgets {
-            reclaim_views: std::time::Duration::from_millis(5),
-            reclaim_views_max_wall: std::time::Duration::from_millis(5),
-            mip_trim_queue_wait: std::time::Duration::from_millis(8),
-            pre_late_release: std::time::Duration::ZERO,
-            held_unmaps: std::time::Duration::from_millis(5),
-            pages_fence: std::time::Duration::from_millis(8),
-            queues_idle: std::time::Duration::from_millis(10),
-            retire_wait: None,
-            post_late_release: std::time::Duration::ZERO,
-            total_cap: Some(std::time::Duration::from_millis(45)),
-            view_at_batch: super::super::real::VIEW_AT_HARD_SWEEP_BATCH / 4,
-        }
+            view_at_batch: if scope.trims_non_local() {
+                super::super::real::VIEW_AT_HARD_SWEEP_BATCH / 2
+            } else {
+                super::super::real::VIEW_AT_HARD_SWEEP_BATCH / 4
+            },
+        },
     }
 }
 
@@ -1120,20 +1131,23 @@ pub(super) fn periodic_reclaim_policy(hard_active: bool, default_keep_spare: usi
 /// Cause classifying why [`reclaim_under_pressure_scoped_with_cause`] ran, keeping genuine
 /// driver `E_OUTOFMEMORY` recovery strictly distinct from soft residency-budget refusal reclaim
 /// and asynchronous worker / OS-trim reclaim in both control flow and telemetry.
+#[repr(usize)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ReclaimCause {
     /// Real D3D12 `E_OUTOFMEMORY` / binding failure: unconditional full `ReclaimScope::ALL`.
-    Oom,
+    Oom = 0,
     /// Soft `budget_refused_bind` fallback (no driver OOM): rate-limited via
     /// [`SoftBudgetReclaimGate`] and scoped via `local_budget::soft_reclaim_scope`.
-    SoftBudget,
+    SoftBudget = 1,
     /// Asynchronous `ucl-local-reclaim` worker request.
-    Worker,
+    Worker = 2,
     /// Asynchronous WDDM `ID3D12Device15` OS trim notification.
-    OsTrim,
+    OsTrim = 3,
 }
 
 impl ReclaimCause {
+    pub(super) const ALL: [Self; 4] = [Self::Oom, Self::SoftBudget, Self::Worker, Self::OsTrim];
+
     pub(super) const fn label(self) -> &'static str {
         match self {
             Self::Oom => "oom",
@@ -1142,6 +1156,84 @@ impl ReclaimCause {
             Self::OsTrim => "os-trim",
         }
     }
+}
+
+/// Lock-free per-cause reclaim timing & yield telemetry indexed by `[ReclaimCause as usize]`:
+/// `[0]` calls, `[1]` total_ns, `[2]` max_ns, `[3]` local_freed_bytes, `[4]` staging_trimmed_bytes.
+static RECLAIM_BY_CAUSE: [[std::sync::atomic::AtomicU64; 5]; 4] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 5] }; 4];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct ReclaimCauseStats {
+    pub(super) calls: u64,
+    pub(super) total_ns: u64,
+    pub(super) max_ns: u64,
+    pub(super) local_freed_bytes: u64,
+    pub(super) staging_trimmed_bytes: u64,
+}
+
+pub(super) fn record_reclaim_cause_stats(
+    cause: ReclaimCause,
+    elapsed_ns: u64,
+    local_freed_bytes: u64,
+    staging_trimmed_bytes: u64,
+) {
+    let row = &RECLAIM_BY_CAUSE[cause as usize];
+    row[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    row[1].fetch_add(elapsed_ns, std::sync::atomic::Ordering::Relaxed);
+    row[2].fetch_max(elapsed_ns, std::sync::atomic::Ordering::Relaxed);
+    if local_freed_bytes > 0 {
+        row[3].fetch_add(local_freed_bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+    if staging_trimmed_bytes > 0 {
+        row[4].fetch_add(staging_trimmed_bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+pub(super) fn reclaim_by_cause_snapshot() -> [ReclaimCauseStats; 4] {
+    let mut out = [ReclaimCauseStats::default(); 4];
+    for (i, row) in RECLAIM_BY_CAUSE.iter().enumerate() {
+        out[i] = ReclaimCauseStats {
+            calls: row[0].load(std::sync::atomic::Ordering::Relaxed),
+            total_ns: row[1].load(std::sync::atomic::Ordering::Relaxed),
+            max_ns: row[2].load(std::sync::atomic::Ordering::Relaxed),
+            local_freed_bytes: row[3].load(std::sync::atomic::Ordering::Relaxed),
+            staging_trimmed_bytes: row[4].load(std::sync::atomic::Ordering::Relaxed),
+        };
+    }
+    out
+}
+
+pub(super) fn format_reclaim_by_cause_line(snap: &[ReclaimCauseStats; 4]) -> Option<String> {
+    let mut parts = Vec::new();
+    for cause in ReclaimCause::ALL {
+        let s = snap[cause as usize];
+        if s.calls == 0 {
+            continue;
+        }
+        let total_ms = s.total_ns as f64 / 1_000_000.0;
+        let max_ms = s.max_ns as f64 / 1_000_000.0;
+        parts.push(format!(
+            "{}(calls={}, total={:.1}ms, max={:.1}ms, local={}MB, staging={}MB)",
+            cause.label(),
+            s.calls,
+            total_ms,
+            max_ms,
+            s.local_freed_bytes >> 20,
+            s.staging_trimmed_bytes >> 20,
+        ));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(format!("reclaim_by_cause: {}", parts.join(", ")))
+    }
+}
+
+/// Periodic `UCL_ACTIVITY=1` status line summarizing VRAM pressure reclaim timing and yields by
+/// cause (`None` until at least one reclaim pass has run).
+pub fn reclaim_by_cause_status_line() -> Option<String> {
+    format_reclaim_by_cause_line(&reclaim_by_cause_snapshot())
 }
 
 /// Separate lock-free telemetry counters distinguishing genuine `E_OUTOFMEMORY` reclaims from
@@ -1197,21 +1289,21 @@ pub(super) enum SoftReclaimOutcome {
 /// Short burst guard (250 ms) after a useful/partial soft-budget reclaim so a multi-texture
 /// submit/refresh burst never storms repeated synchronous reclaims within a single frame.
 pub(super) const SOFT_RECLAIM_BURST_GUARD: std::time::Duration = std::time::Duration::from_millis(250);
-/// Shorter zero-yield cooldown cap (2 s) when combined OS residency or host RAM is tight
-/// (`trims_non_local`), stopping 20+ back-to-back zero-yield calls in one frame while retrying
-/// promptly if pressure persists.
+/// Shorter zero-yield cooldown cap (2 s) ONLY when combined OS total/non-local residency is
+/// genuinely tight (`scope.non_local`), stopping back-to-back zero-yield calls in one frame while
+/// letting local-only and host-RAM-only soft refusals back off exponentially (`2s -> 4s -> 8s -> 15s`).
 pub(super) const SOFT_RECLAIM_NON_LOCAL_MAX_COOLDOWN: std::time::Duration =
     std::time::Duration::from_secs(2);
 
 pub(super) const fn soft_budget_reclaim_cooldown(
     zero_yield_streak: u32,
-    trims_non_local: bool,
+    non_local_pressure: bool,
 ) -> std::time::Duration {
     if zero_yield_streak == 0 {
         return SOFT_RECLAIM_BURST_GUARD;
     }
     let base = local_budget::reclaim_backoff_cooldown(zero_yield_streak);
-    if trims_non_local && base.as_nanos() > SOFT_RECLAIM_NON_LOCAL_MAX_COOLDOWN.as_nanos() {
+    if non_local_pressure && base.as_nanos() > SOFT_RECLAIM_NON_LOCAL_MAX_COOLDOWN.as_nanos() {
         SOFT_RECLAIM_NON_LOCAL_MAX_COOLDOWN
     } else {
         base
@@ -1250,7 +1342,7 @@ impl SoftBudgetReclaimGate {
         &mut self,
         now: std::time::Instant,
         epochs: SoftReclaimEpochs,
-        trims_non_local: bool,
+        non_local_pressure: bool,
     ) -> Result<(), (u64, u64, u32)> {
         if self.in_flight {
             self.suppressed = self.suppressed.saturating_add(1);
@@ -1262,7 +1354,7 @@ impl SoftBudgetReclaimGate {
             self.seen_epochs = epochs;
         }
         if let Some(last) = self.last_run {
-            let cooldown = soft_budget_reclaim_cooldown(self.zero_yield_streak, trims_non_local);
+            let cooldown = soft_budget_reclaim_cooldown(self.zero_yield_streak, non_local_pressure);
             if now.saturating_duration_since(last) < cooldown {
                 self.suppressed = self.suppressed.saturating_add(1);
                 return Err((self.suppressed, self.runs, self.zero_yield_streak));
@@ -1358,7 +1450,12 @@ pub(super) unsafe fn reclaim_for_soft_budget_refusal(
     dev_key: usize,
     need_bytes: u64,
 ) -> SoftReclaimOutcome {
-    let scope = local_budget::soft_reclaim_scope(dev, need_bytes);
+    // Check `SoftBudgetReclaimGate` BEFORE `local_budget::soft_reclaim_scope(dev, need_bytes)`
+    // using lock-free cached non-local pressure flags so suppressed bursts perform ZERO DXGI
+    // queries. Only genuine non-local/total residency pressure caps zero-yield backoff at 2 s;
+    // host-RAM-only soft refusals back off exponentially and hand deep trimming to the async worker.
+    let cached_non_local_pressure =
+        local_budget::hard_total_pressure_active() || local_budget::non_local_headroom_low();
     let now = std::time::Instant::now();
     let epochs_before = SoftReclaimEpochs::current();
     let begin = {
@@ -1368,21 +1465,27 @@ pub(super) unsafe fn reclaim_for_soft_budget_refusal(
         gates
             .entry(dev_key)
             .or_insert_with(SoftBudgetReclaimGate::new)
-            .try_begin(now, epochs_before, scope.trims_non_local())
+            .try_begin(now, epochs_before, cached_non_local_pressure)
     };
     if let Err((suppressed, runs, streak)) = begin {
+        if local_budget::cached_host_avail_phys().is_some_and(|p| p < HOST_RAM_EMERGENCY_BYTES) {
+            local_budget::request_async_reclaim(dev, need_bytes, true);
+        }
         let total_suppressed =
             SOFT_BUDGET_RECLAIMS_SUPPRESSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         if total_suppressed == 1 || total_suppressed.is_power_of_two() {
             crate::xlog_info!(
-                "D3D12.X: soft-budget deferred reclaim suppressed ({suppressed} suppressed, {runs} run on device; total suppressed {total_suppressed}, streak={streak}, scope={})",
-                scope.label(),
+                "D3D12.X: soft-budget deferred reclaim suppressed ({suppressed} suppressed, {runs} run on device; total suppressed {total_suppressed}, streak={streak}, non_local={cached_non_local_pressure})",
             );
         }
         return SoftReclaimOutcome::Suppressed;
     }
     SOFT_BUDGET_RECLAIMS_RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut guard = SoftReclaimInFlightGuard { dev_key, armed: true };
+    let scope = local_budget::soft_reclaim_scope(dev, need_bytes);
+    if local_budget::cached_host_avail_phys().is_some_and(|p| p < HOST_RAM_EMERGENCY_BYTES) {
+        local_budget::request_async_reclaim(dev, need_bytes, true);
+    }
     let freed_bytes = reclaim_under_pressure_scoped_with_cause(
         dev,
         dev_key,
@@ -1459,22 +1562,23 @@ pub(super) unsafe fn reclaim_under_pressure_scoped_with_cause(
     cause: ReclaimCause,
 ) -> u64 {
     let _reclaim = part(Part::Reclaim);
+    let started_at = std::time::Instant::now();
     if cause == ReclaimCause::Oom {
         OOM_RECLAIMS_RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     let hard = local_budget::hard_reclaim_enabled();
     let reclaim_non_local = scope.trims_non_local();
     let budgets = reclaim_wait_budgets_for_cause(scope, cause);
-    let total_deadline = budgets.total_cap.map(|cap| std::time::Instant::now() + cap);
+    let total_deadline = budgets.total_cap.map(|cap| started_at + cap);
     // Wake the dedicated failed-retirement retry worker right at the start of OOM recovery so any
     // pending retry overlaps Steps 0-2 and can unblock Steps 3-4 of this same call. Never runs
     // native driver retries inline on the OOM thread.
     super::super::present::wake_failed_queue_retry();
     // Reclaim retired page-view memory before VRAM's own waits: on the console the driver's heaps
-    // and Wine's page views draw from the same direct-memory pool. On hot local-only pressure,
-    // pass an explicit `max_wall` via `reclaim_views_timed` so pre-`STATE` waiting cannot stall
-    // for the default 400 ms hard cap.
-    if reclaim_non_local {
+    // and Wine's page views draw from the same direct-memory pool. Whenever a shared `total_deadline`
+    // applies (`SoftBudget`, `Worker`, `OsTrim`), pass an explicit `max_wall` via
+    // `reclaim_views_timed` so pre-`STATE` waiting cannot stall for the default 400 ms OOM cap.
+    if total_deadline.is_none() {
         let _ = super::super::sparse::reclaim_views(budgets.reclaim_views);
     } else {
         let now = std::time::Instant::now();
@@ -1483,14 +1587,22 @@ pub(super) unsafe fn reclaim_under_pressure_scoped_with_cause(
         let _ = super::super::sparse::reclaim_views_timed(rv_limit, rv_wall);
     }
     // 0. Drop idle pooled reserved resources to free kernel VM map entries (retaining a warm slice
-    //    on local-only pressure so streaming warm reuse is not defeated).
+    //    on local-only / soft-budget passes so streaming warm reuse is not defeated), and unpin
+    //    destination local-VRAM textures held by GPU-completed upload jobs into `FREE` BEFORE
+    //    `view_at` sweep, `late_release` flush, and Step 4 pool sealing.
     drain_recycled();
+    if scope.local {
+        super::super::title_textures::reclaim_completed_to_free();
+    }
+    let drain_all_reserved = cause == ReclaimCause::Oom
+        || (cause != ReclaimCause::SoftBudget && reclaim_non_local)
+        || scope.non_local;
     let drained_reserved: Vec<usize> = if scope.local || reclaim_non_local {
         let mut g = PAGES.lock().unwrap();
         g.get_mut(&dev_key)
             .and_then(Option::as_mut)
             .map(|p| {
-                if reclaim_non_local {
+                if drain_all_reserved {
                     p.reserved_pool.drain_all()
                 } else {
                     p.reserved_pool.drain_excess(RESERVED_POOL_LOCAL_KEEP)
@@ -1691,18 +1803,43 @@ pub(super) unsafe fn reclaim_under_pressure_scoped_with_cause(
     };
     let sparse_freed = sparse_stats.pools_freed_bytes;
     let sparse_rb_freed = sparse_stats.readback_pool_freed_bytes as u64;
-    let (upload_in_flight_freed, upload_free_freed, staging_freed) = if reclaim_non_local {
-        (
+    let avail_phys = local_budget::cached_host_avail_phys();
+    let critical_host_ram = avail_phys.is_some_and(|p| p < HOST_RAM_CRITICAL_BYTES);
+    let (upload_in_flight_freed, upload_free_freed, staging_freed) = match cause {
+        ReclaimCause::Oom if reclaim_non_local => (
             super::super::title_textures::reclaim_completed_uploads(),
             super::super::texture_upload::drain_free(),
             crate::gpu::texture::drain_uploaders(),
-        )
-    } else {
-        (0, 0, 0)
+        ),
+        ReclaimCause::Worker | ReclaimCause::OsTrim if reclaim_non_local => {
+            super::super::title_textures::reclaim_completed_to_free();
+            if scope.non_local || critical_host_ram {
+                (
+                    0,
+                    super::super::texture_upload::drain_free(),
+                    crate::gpu::texture::drain_uploaders(),
+                )
+            } else {
+                (0, super::super::texture_upload::trim_free_to(32 << 20), 0)
+            }
+        }
+        ReclaimCause::SoftBudget => {
+            if scope.non_local || critical_host_ram {
+                (0, super::super::texture_upload::trim_free_to(32 << 20), 0)
+            } else {
+                (0, 0, 0)
+            }
+        }
+        _ => (0, 0, 0),
     };
     let (two_pass_freed, split_scratch_freed) = if scope.local {
+        let two_pass = if cause == ReclaimCause::SoftBudget {
+            0
+        } else {
+            super::super::bind::drain_free_res()
+        };
         (
-            super::super::bind::drain_free_res(),
+            two_pass,
             super::super::real::dispatch_chain::drain_free_scratch(),
         )
     } else {
@@ -1781,12 +1918,19 @@ pub(super) unsafe fn reclaim_under_pressure_scoped_with_cause(
     // Invalidate `local_budget`'s 100 ms DXGI cache so immediate post-reclaim retries observe the
     // freed video-memory headroom rather than the stale pre-reclaim reading.
     local_budget::invalidate_cache();
-    sealed_bytes
+    let local_freed_bytes = sealed_bytes
         .saturating_add(view_at_bytes)
         .saturating_add(mip_trim_bytes)
         .saturating_add(sparse_freed as u64)
         .saturating_add(two_pass_freed)
-        .saturating_add(split_scratch_freed)
+        .saturating_add(split_scratch_freed);
+    let staging_trimmed_bytes = upload_in_flight_freed
+        .saturating_add(upload_free_freed)
+        .saturating_add(staging_freed)
+        .saturating_add(sparse_rb_freed);
+    let elapsed_ns = started_at.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+    record_reclaim_cause_stats(cause, elapsed_ns, local_freed_bytes, staging_trimmed_bytes);
+    local_freed_bytes
 }
 
 /// Pure predicate deciding whether `before_execute` may record `synced_work_gen = gen_snap`
@@ -2108,34 +2252,62 @@ mod reclaim_policy_tests {
     #[test]
     fn local_only_reclaim_uses_bounded_non_stalling_waits_while_oom_keeps_full_waits() {
         let local_scope = ReclaimScope { local: true, non_local: false, host_ram: false };
-        let local_only = reclaim_wait_budgets(local_scope);
-        assert!(!local_scope.trims_non_local());
-        assert_eq!(local_only.reclaim_views, std::time::Duration::from_millis(5));
-        assert_eq!(local_only.reclaim_views_max_wall, std::time::Duration::from_millis(5));
-        assert_eq!(local_only.total_cap, Some(std::time::Duration::from_millis(45)));
-        assert_eq!(local_only.pre_late_release, std::time::Duration::ZERO);
-        assert_eq!(local_only.post_late_release, std::time::Duration::ZERO);
-        assert_eq!(local_only.retire_wait, None);
-        assert!(local_only.queues_idle <= std::time::Duration::from_millis(20));
-        assert!(local_only.mip_trim_queue_wait <= std::time::Duration::from_millis(20));
-        assert!(local_only.view_at_batch < crate::hle::d3d12x::real::VIEW_AT_HARD_SWEEP_BATCH);
-        let total_local_wait = local_only.reclaim_views_max_wall
-            + local_only.mip_trim_queue_wait
-            + local_only.pre_late_release
-            + local_only.held_unmaps
-            + local_only.pages_fence
-            + local_only.queues_idle
-            + local_only.post_late_release;
-        assert!(total_local_wait <= local_only.total_cap.unwrap());
-
-        // Full OOM (`ReclaimScope::ALL`) and combined/host-RAM scopes keep full blocking waits.
-        for scope in [
+        let scopes = [
+            local_scope,
             ReclaimScope::ALL,
             ReclaimScope { local: true, non_local: true, host_ram: false },
             ReclaimScope { local: true, non_local: false, host_ram: true },
-        ] {
-            let full = reclaim_wait_budgets(scope);
-            assert!(scope.trims_non_local());
+        ];
+
+        // `ReclaimCause::SoftBudget` (render thread) MUST stay strictly bounded <= 16 ms across
+        // ALL scopes (including `host_ram == true` and `ALL`), never escalating to OOM waits.
+        for scope in scopes {
+            let soft = reclaim_wait_budgets_for_cause(scope, ReclaimCause::SoftBudget);
+            assert_eq!(soft, reclaim_wait_budgets(scope));
+            assert_eq!(soft.reclaim_views, std::time::Duration::from_millis(2));
+            assert_eq!(soft.reclaim_views_max_wall, std::time::Duration::from_millis(2));
+            assert_eq!(soft.mip_trim_queue_wait, std::time::Duration::from_millis(3));
+            assert_eq!(soft.pre_late_release, std::time::Duration::ZERO);
+            assert_eq!(soft.held_unmaps, std::time::Duration::from_millis(2));
+            assert_eq!(soft.pages_fence, std::time::Duration::from_millis(3));
+            assert_eq!(soft.queues_idle, std::time::Duration::from_millis(4));
+            assert_eq!(soft.retire_wait, None);
+            assert_eq!(soft.post_late_release, std::time::Duration::ZERO);
+            assert_eq!(soft.total_cap, Some(std::time::Duration::from_millis(16)));
+            assert!(soft.view_at_batch < crate::hle::d3d12x::real::VIEW_AT_HARD_SWEEP_BATCH);
+            let total_soft_wait = soft.reclaim_views_max_wall
+                + soft.mip_trim_queue_wait
+                + soft.pre_late_release
+                + soft.held_unmaps
+                + soft.pages_fence
+                + soft.queues_idle
+                + soft.post_late_release;
+            assert!(total_soft_wait <= soft.total_cap.unwrap());
+        }
+
+        // Background `Worker` / `OsTrim` passes stay bounded to 80 ms across all scopes.
+        for cause in [ReclaimCause::Worker, ReclaimCause::OsTrim] {
+            for scope in scopes {
+                let bg = reclaim_wait_budgets_for_cause(scope, cause);
+                assert_eq!(bg.total_cap, Some(std::time::Duration::from_millis(80)));
+                assert_eq!(bg.queues_idle, std::time::Duration::from_millis(45));
+                assert_eq!(bg.retire_wait, None);
+                assert_eq!(bg.pre_late_release, std::time::Duration::ZERO);
+                assert_eq!(bg.post_late_release, std::time::Duration::ZERO);
+                let total_bg_wait = bg.reclaim_views_max_wall
+                    + bg.mip_trim_queue_wait
+                    + bg.pre_late_release
+                    + bg.held_unmaps
+                    + bg.pages_fence
+                    + bg.queues_idle
+                    + bg.post_late_release;
+                assert!(total_bg_wait <= bg.total_cap.unwrap());
+            }
+        }
+
+        // ONLY `ReclaimCause::Oom` keeps unbounded full blocking waits (`total_cap: None`).
+        for scope in scopes {
+            let full = reclaim_wait_budgets_for_cause(scope, ReclaimCause::Oom);
             assert_eq!(full.reclaim_views, std::time::Duration::from_millis(100));
             assert_eq!(full.reclaim_views_max_wall, std::time::Duration::from_millis(400));
             assert_eq!(full.total_cap, None);
@@ -2148,6 +2320,41 @@ mod reclaim_policy_tests {
 
         // `view_at` pressure idle floor stays >= 1000 ms to avoid ripping out live visible textures.
         assert!(VIEW_AT_PRESSURE_IDLE >= std::time::Duration::from_millis(1000));
+    }
+
+    #[test]
+    fn reclaim_by_cause_status_line_formats_active_causes_and_skips_zero_call_causes() {
+        let empty = [ReclaimCauseStats::default(); 4];
+        assert_eq!(format_reclaim_by_cause_line(&empty), None);
+
+        const MIB: u64 = 1 << 20;
+        let mut snap = [ReclaimCauseStats::default(); 4];
+        snap[ReclaimCause::SoftBudget as usize] = ReclaimCauseStats {
+            calls: 3,
+            total_ns: 24_500_000,
+            max_ns: 12_200_000,
+            local_freed_bytes: 64 * MIB,
+            staging_trimmed_bytes: 0,
+        };
+        snap[ReclaimCause::Worker as usize] = ReclaimCauseStats {
+            calls: 2,
+            total_ns: 95_000_000,
+            max_ns: 55_000_000,
+            local_freed_bytes: 128 * MIB,
+            staging_trimmed_bytes: 32 * MIB,
+        };
+        let line = format_reclaim_by_cause_line(&snap).expect("non-empty causes must format");
+        assert!(line.starts_with("reclaim_by_cause: "), "{line}");
+        assert!(
+            line.contains("soft-budget(calls=3, total=24.5ms, max=12.2ms, local=64MB, staging=0MB)"),
+            "{line}"
+        );
+        assert!(
+            line.contains("worker(calls=2, total=95.0ms, max=55.0ms, local=128MB, staging=32MB)"),
+            "{line}"
+        );
+        assert!(!line.contains("oom("), "zero-call causes must be omitted: {line}");
+        assert!(!line.contains("os-trim("), "zero-call causes must be omitted: {line}");
     }
 
     #[test]
@@ -2201,19 +2408,32 @@ mod reclaim_policy_tests {
         let t0 = std::time::Instant::now();
         let dl = Some(t0 + std::time::Duration::from_millis(45));
 
-        // Guaranteed headroom inside the 45 ms cap for Step 5b view_at sweep even if all prior
-        // fence waits time out during a slow 1 FPS frame.
-        let budgets = reclaim_wait_budgets(local_scope);
-        let prior_waits = budgets.reclaim_views_max_wall
-            + budgets.mip_trim_queue_wait
-            + budgets.pre_late_release
-            + budgets.held_unmaps
-            + budgets.pages_fence
-            + budgets.queues_idle
-            + budgets.post_late_release;
+        // Guaranteed headroom inside the cap for Step 5b view_at sweep even if all prior
+        // fence waits time out during a slow frame: >= 2 ms for render-thread SoftBudget (16 ms
+        // cap) and >= 5 ms for background Worker/OsTrim (80 ms cap).
+        let soft_budgets = reclaim_wait_budgets_for_cause(local_scope, ReclaimCause::SoftBudget);
+        let soft_prior = soft_budgets.reclaim_views_max_wall
+            + soft_budgets.mip_trim_queue_wait
+            + soft_budgets.pre_late_release
+            + soft_budgets.held_unmaps
+            + soft_budgets.pages_fence
+            + soft_budgets.queues_idle
+            + soft_budgets.post_late_release;
         assert!(
-            budgets.total_cap.unwrap().saturating_sub(prior_waits) >= std::time::Duration::from_millis(5),
-            "local-only wait budgets must leave >= 5 ms inside 45 ms cap for bounded view_at sweep (prior={prior_waits:?})"
+            soft_budgets.total_cap.unwrap().saturating_sub(soft_prior) >= std::time::Duration::from_millis(2),
+            "SoftBudget wait budgets must leave >= 2 ms inside 16 ms cap for bounded view_at sweep (prior={soft_prior:?})"
+        );
+        let worker_budgets = reclaim_wait_budgets_for_cause(local_scope, ReclaimCause::Worker);
+        let worker_prior = worker_budgets.reclaim_views_max_wall
+            + worker_budgets.mip_trim_queue_wait
+            + worker_budgets.pre_late_release
+            + worker_budgets.held_unmaps
+            + worker_budgets.pages_fence
+            + worker_budgets.queues_idle
+            + worker_budgets.post_late_release;
+        assert!(
+            worker_budgets.total_cap.unwrap().saturating_sub(worker_prior) >= std::time::Duration::from_millis(5),
+            "Worker wait budgets must leave >= 5 ms inside 80 ms cap for bounded view_at sweep (prior={worker_prior:?})"
         );
 
         // Over local budget with pool/arena sealing freeing 0 MB (or < need) -> invoke view_at fallback.

@@ -3159,7 +3159,7 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn copy_texture_region_x(this:
         if d.Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX {
             let r: usize = transmute_copy(&d.pResource);
             let castable_primary_fmt = super::super::vram::castable_alias_primary_format(r);
-            let real = super::super::vram::materialize_deferred_raw_or_self(r, true, super::super::vram::MaterializeWhy::Copy);
+            let real = super::super::vram::materialize_deferred_raw_or_self(r, true, super::super::vram::MaterializeWhy::GpuWrite);
             if real != r {
                 std::ptr::write(&mut d.pResource as *mut _ as *mut usize, real);
                 if let Some(pfmt) = castable_primary_fmt {
@@ -3398,7 +3398,7 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn resolve_subresource_x(this:
     note_texture_write(this as usize, dst, dst_sub);
     trace_resolve("ResolveSubresource", dst, src, format, "");
     super::super::vram::note_copy_source_read(src, Some(src_sub));
-    let pc_dst = super::super::vram::materialize_deferred_raw_or_self(dst, true, super::super::vram::MaterializeWhy::Copy);
+    let pc_dst = super::super::vram::materialize_deferred_raw_or_self(dst, true, super::super::vram::MaterializeWhy::GpuWrite);
     let pc_src = super::super::vram::materialize_deferred_raw_or_self(src, false, super::super::vram::MaterializeWhy::Copy);
     super::super::bind::mark_rt_ds_dirty(this);
     pc::<unsafe extern "system" fn(*mut c_void, usize, u32, usize, u32, i32)>(this, PC_RESOLVE_SUBRESOURCE)(this, pc_dst, dst_sub, pc_src, src_sub, format)
@@ -3422,7 +3422,7 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn resolve_subresource_region_
         trace_resolve("ResolveSubresourceRegion", dst, src, format, &format!(" mode {mode} at ({x}, {y}) rect {:?}", rect.as_ref().map(|r| (r.left, r.top, r.right, r.bottom))));
     }
     super::super::vram::note_copy_source_read(src, Some(src_sub));
-    let pc_dst = super::super::vram::materialize_deferred_raw_or_self(dst, true, super::super::vram::MaterializeWhy::Copy);
+    let pc_dst = super::super::vram::materialize_deferred_raw_or_self(dst, true, super::super::vram::MaterializeWhy::GpuWrite);
     let pc_src = super::super::vram::materialize_deferred_raw_or_self(src, false, super::super::vram::MaterializeWhy::Copy);
     super::super::bind::mark_rt_ds_dirty(this);
     pc::<unsafe extern "system" fn(*mut c_void, usize, u32, u32, u32, usize, u32, *const windows::Win32::Foundation::RECT, i32, i32)>(this, PC_RESOLVE_SUBRESOURCE_REGION)(this, pc_dst, dst_sub, x, y, pc_src, src_sub, rect, format, mode)
@@ -3465,7 +3465,7 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn copy_resource_x(this: *mut 
     if dd == 0 && sd == 0 {
         note_copy_into(this as usize, dst, 0, u64::MAX);
         super::super::vram::note_copy_source_read(src, None);
-        let pc_dst = super::super::vram::materialize_deferred_raw_or_self(dst, true, super::super::vram::MaterializeWhy::Copy);
+        let pc_dst = super::super::vram::materialize_deferred_raw_or_self(dst, true, super::super::vram::MaterializeWhy::GpuWrite);
         let pc_src = super::super::vram::materialize_deferred_raw_or_self(src, false, super::super::vram::MaterializeWhy::Copy);
         if pc_dst != 0 && pc_dst == pc_src {
             return;
@@ -6162,6 +6162,252 @@ mod tests {
 
             on_release(list_ptr as usize);
             bind::forget(list_ptr);
+        }
+    }
+
+    /// Regression test for `#2154` `CopyDest` `GpuWrite` materialization:
+    /// `CopyResource`, `CopyTextureRegion`, `ResolveSubresource`, and `ResolveSubresourceRegion`
+    /// materializing a deferred destination texture MUST use `MaterializeWhy::GpuWrite` so neither
+    /// `whole_upload_due` nor `pending = true` is set even when `level_pages` is off (ensuring a
+    /// subsequent `refresh` never overwrites copy/resolve results with stale CPU memory), while a
+    /// control deferred texture materialized with `MaterializeWhy::Copy` (`map_all = true`) DOES
+    /// set `whole_upload_due` and requeue `pending = true`.
+    #[test]
+    fn copy_resource_destination_materializes_as_gpu_write_without_requeue_when_level_pages_off() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Dxgi::*;
+        use windows_sys::Win32::System::Memory::{
+            VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
+        };
+
+        let _vram_guard = vram::VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        #[repr(C)]
+        struct FakeCopyList {
+            vt: *const usize,
+            ty: D3D12_COMMAND_LIST_TYPE,
+            copied: Mutex<Vec<(usize, usize)>>,
+            regions: Mutex<Vec<(usize, usize)>>,
+            resolves: Mutex<Vec<(usize, usize)>>,
+            resolve_regions: Mutex<Vec<(usize, usize)>>,
+        }
+        unsafe extern "system" fn fake_get_type(this: *mut c_void) -> D3D12_COMMAND_LIST_TYPE {
+            (*(this as *const FakeCopyList)).ty
+        }
+        unsafe extern "system" fn fake_copy_resource(this: *mut c_void, dst: usize, src: usize) {
+            (*(this as *const FakeCopyList)).copied.lock().unwrap().push((dst, src));
+        }
+        unsafe extern "system" fn fake_copy_texture_region(
+            this: *mut c_void,
+            dst: *const D3D12_TEXTURE_COPY_LOCATION,
+            _x: u32,
+            _y: u32,
+            _z: u32,
+            src: *const D3D12_TEXTURE_COPY_LOCATION,
+            _bx: *const D3D12_BOX,
+        ) {
+            let d: usize = transmute_copy(&(*dst).pResource);
+            let s: usize = transmute_copy(&(*src).pResource);
+            (*(this as *const FakeCopyList)).regions.lock().unwrap().push((d, s));
+        }
+        unsafe extern "system" fn fake_resolve_subresource(
+            this: *mut c_void,
+            dst: usize,
+            _dst_sub: u32,
+            src: usize,
+            _src_sub: u32,
+            _fmt: i32,
+        ) {
+            (*(this as *const FakeCopyList)).resolves.lock().unwrap().push((dst, src));
+        }
+        unsafe extern "system" fn fake_resolve_subresource_region(
+            this: *mut c_void,
+            dst: usize,
+            _dst_sub: u32,
+            _x: u32,
+            _y: u32,
+            src: usize,
+            _src_sub: u32,
+            _rect: *const windows::Win32::Foundation::RECT,
+            _fmt: i32,
+            _mode: i32,
+        ) {
+            (*(this as *const FakeCopyList)).resolve_regions.lock().unwrap().push((dst, src));
+        }
+
+        let mut orig_vt = [0usize; 72];
+        orig_vt[PC_GET_TYPE] = fake_get_type as usize;
+        orig_vt[PC_COPY_RESOURCE] = fake_copy_resource as usize;
+        orig_vt[PC_COPY_TEXTURE_REGION] = fake_copy_texture_region as usize;
+        orig_vt[PC_RESOLVE_SUBRESOURCE] = fake_resolve_subresource as usize;
+        orig_vt[PC_RESOLVE_SUBRESOURCE_REGION] = fake_resolve_subresource_region as usize;
+        let mut ext_vt = [0usize; 73];
+        ext_vt[0] = orig_vt.as_ptr() as usize;
+        ext_vt[1..].copy_from_slice(&orig_vt);
+
+        let mut list_obj = FakeCopyList {
+            vt: unsafe { ext_vt.as_ptr().add(1) },
+            ty: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            copied: Mutex::new(Vec::new()),
+            regions: Mutex::new(Vec::new()),
+            resolves: Mutex::new(Vec::new()),
+            resolve_regions: Mutex::new(Vec::new()),
+        };
+        let list_ptr = (&mut list_obj as *mut FakeCopyList).cast::<c_void>();
+
+        let prev_level = vram::LEVEL_PAGES_FOR_TEST.swap(true, Ordering::SeqCst);
+        let prev_deferred = vram::DEFERRED_LAZY_FOR_TEST.swap(true, Ordering::SeqCst);
+        struct Reset(bool, bool);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                vram::LEVEL_PAGES_FOR_TEST.store(self.0, Ordering::SeqCst);
+                vram::DEFERRED_LAZY_FOR_TEST.store(self.1, Ordering::SeqCst);
+            }
+        }
+        let _reset = Reset(prev_level, prev_deferred);
+
+        unsafe {
+            let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory4>() else {
+                return crate::gpu::recomp::runner::skip_test("no DXGI factory");
+            };
+            let Ok(adapter) = factory.EnumAdapters1(0) else {
+                return crate::gpu::recomp::runner::skip_test("no adapter");
+            };
+            if adapter
+                .GetDesc1()
+                .is_ok_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0)
+            {
+                return crate::gpu::recomp::runner::skip_test("software adapter");
+            }
+            let mut dev: Option<ID3D12Device> = None;
+            let _ = D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut dev);
+            let Some(dev) = dev else {
+                return crate::gpu::recomp::runner::skip_test("no D3D12 device");
+            };
+            let mut opts = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+            if dev
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS,
+                    &mut opts as *mut _ as *mut c_void,
+                    std::mem::size_of_val(&opts) as u32,
+                )
+                .is_err()
+                || opts.ResourceHeapTier.0 < 2
+                || opts.TiledResourcesTier.0 < D3D12_TILED_RESOURCES_TIER_2.0
+            {
+                return crate::gpu::recomp::runner::skip_test("tiled tier < 2");
+            }
+            real::adopt(dev.as_raw(), real::Kind::Device);
+            vram::sweep_idle_pages_for_test(dev.as_raw() as usize);
+
+            // 512x512 RGBA8, 10 mips, 64 KiB tiled blocks.
+            let mut d = [0u8; 56];
+            d[0..4].copy_from_slice(&3u32.to_le_bytes()); // Texture2D
+            d[16..24].copy_from_slice(&512u64.to_le_bytes());
+            d[24..28].copy_from_slice(&512u32.to_le_bytes());
+            d[28..30].copy_from_slice(&1u16.to_le_bytes());
+            d[30..32].copy_from_slice(&10u16.to_le_bytes());
+            d[32..36].copy_from_slice(&28u32.to_le_bytes()); // R8G8B8A8_UNORM
+            d[36..40].copy_from_slice(&1u32.to_le_bytes()); // SampleDesc.Count = 1
+            d[44..48].copy_from_slice(&0x109u32.to_le_bytes());
+            let tex = crate::hle::xg::Texture::new(&d).unwrap();
+            let span = (tex.size() as usize).next_multiple_of(0x1_0000);
+            let riid = &ID3D12Resource::IID as *const windows::core::GUID as *const windows_sys::core::GUID;
+
+            let mut allocs = Vec::new();
+            let mut make_deferred = || -> ID3D12Resource {
+                let mem = VirtualAlloc(std::ptr::null(), span, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize;
+                assert_ne!(mem, 0);
+                allocs.push(mem);
+                let mut raw = std::ptr::null_mut();
+                let hr = crate::hle::d3d12x::device_x::create_placed_resource_x(
+                    dev.as_raw(),
+                    mem as u64,
+                    d.as_ptr(),
+                    D3D12_RESOURCE_STATE_COMMON.0 as u32,
+                    std::ptr::null(),
+                    riid,
+                    &mut raw,
+                );
+                assert!(hr >= 0 && !raw.is_null(), "CreatePlacedResourceX failed: {hr:#x}");
+                let res = ID3D12Resource::from_raw(raw);
+                let key = res.as_raw() as usize;
+                assert!(vram::is_deferred(key), "texture must start deferred");
+                crate::hle::d3d12x::title_textures::clear_pending_for_test(key);
+                assert!(!crate::hle::d3d12x::title_textures::is_pending_for_test(key));
+                res
+            };
+
+            let dst_copy_res = make_deferred();
+            let dst_copy_region = make_deferred();
+            let dst_resolve = make_deferred();
+            let dst_resolve_region = make_deferred();
+            let src_res = make_deferred();
+            let ctrl_copy_why = make_deferred();
+
+            let dst_copy_res_k = dst_copy_res.as_raw() as usize;
+            let dst_copy_region_k = dst_copy_region.as_raw() as usize;
+            let dst_resolve_k = dst_resolve.as_raw() as usize;
+            let dst_resolve_region_k = dst_resolve_region.as_raw() as usize;
+            let src_k = src_res.as_raw() as usize;
+            let ctrl_k = ctrl_copy_why.as_raw() as usize;
+
+            // Turn `level_pages` OFF before copy/resolve calls materialize the deferred targets.
+            vram::LEVEL_PAGES_FOR_TEST.store(false, Ordering::SeqCst);
+            on_create(list_ptr, 0xC091_0001, 0, D3D12_COMMAND_LIST_TYPE_DIRECT);
+
+            copy_resource_x(list_ptr, dst_copy_res_k, src_k);
+            let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: transmute_copy(&dst_copy_region),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let src_loc = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: transmute_copy(&src_res),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            copy_texture_region_x(list_ptr, &dst_loc, 0, 0, 0, &src_loc, std::ptr::null());
+            std::mem::forget((dst_loc, src_loc));
+            resolve_subresource_x(list_ptr, dst_resolve_k, 0, src_k, 0, 28);
+            resolve_subresource_region_x(list_ptr, dst_resolve_region_k, 0, 0, 0, src_k, 0, std::ptr::null(), 28, 0);
+
+            assert_ne!(list_obj.copied.lock().unwrap()[0].0, dst_copy_res_k);
+            assert_ne!(list_obj.regions.lock().unwrap()[0].0, dst_copy_region_k);
+            assert_ne!(list_obj.resolves.lock().unwrap()[0].0, dst_resolve_k);
+            assert_ne!(list_obj.resolve_regions.lock().unwrap()[0].0, dst_resolve_region_k);
+
+            // All 4 copy/resolve destinations use `MaterializeWhy::GpuWrite`: MUST NOT set
+            // `whole_upload_due` or requeue `pending = true` even when `level_pages` is off!
+            for (label, k) in [
+                ("CopyResource dst", dst_copy_res_k),
+                ("CopyTextureRegion dst", dst_copy_region_k),
+                ("ResolveSubresource dst", dst_resolve_k),
+                ("ResolveSubresourceRegion dst", dst_resolve_region_k),
+            ] {
+                assert!(!vram::deferred_upload_whole(k), "{label} must NOT set whole_upload_due");
+                assert!(
+                    !crate::hle::d3d12x::title_textures::is_pending_for_test(k),
+                    "{label} must NOT requeue pending upload"
+                );
+            }
+
+            // Control: `MaterializeWhy::Copy` with `map_all = true` DOES set `whole_upload_due`
+            // and requeue `pending = true` (proving the regression test discriminates `Copy` vs `GpuWrite`).
+            let ctrl_real = vram::materialize_deferred_raw_or_self(ctrl_k, true, vram::MaterializeWhy::Copy);
+            assert_ne!(ctrl_real, ctrl_k);
+            assert!(vram::deferred_upload_whole(ctrl_k));
+            assert!(crate::hle::d3d12x::title_textures::is_pending_for_test(ctrl_k));
+
+            on_release(list_ptr as usize);
+            bind::forget(list_ptr);
+            let look = crate::hle::d3d12x::title_textures::hold_refresh_for_test();
+            drop((dst_copy_res, dst_copy_region, dst_resolve, dst_resolve_region, src_res, ctrl_copy_why));
+            drop(look);
+            vram::sweep_idle_pages_for_test(dev.as_raw() as usize);
+            for p in allocs {
+                VirtualFree(p as *mut c_void, 0, MEM_RELEASE);
+            }
         }
     }
 }

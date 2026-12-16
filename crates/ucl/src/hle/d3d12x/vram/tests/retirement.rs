@@ -1735,7 +1735,9 @@ fn reclaim_scope_from_pressure_gates_non_local_and_host_ram() {
     const MIB: u64 = 1 << 20;
 
     assert_eq!(NON_LOCAL_STAGING_KEEP_HEADROOM, 512 * MIB);
-    assert_eq!(HOST_RAM_STAGING_KEEP_FLOOR, 768 * MIB);
+    assert_eq!(HOST_RAM_STAGING_KEEP_FLOOR, 256 * MIB);
+    assert_eq!(HOST_RAM_EMERGENCY_BYTES, 192 * MIB);
+    assert_eq!(HOST_RAM_CRITICAL_BYTES, 128 * MIB);
     assert_eq!(RESERVED_POOL_LOCAL_KEEP, 64);
 
     let local_reason = RefusalReason::Local { local_usage: 5400 * MIB, local_budget: 5034 * MIB };
@@ -1886,8 +1888,8 @@ fn soft_budget_reclaim_gate_backoff_epochs_concurrency_and_scope_isolation() {
 
     // 3. Soft reclaim scope uses actual segment budgets & host RAM/commit floors (never conflating
     //    `L0 cap` withholding with combined OS total pressure): when local is over OS budget
-    //    (5285 / 5226 MB) while non-local has 2.59 GB free (4806 / 7395 MB) and host RAM is 900 MB
-    //    (>= 768 MB floor) with 9 GB commit, scope MUST stay `local-only` (`<= 45 ms`).
+    //    (5285 / 5226 MB) while non-local has 2.59 GB free (4806 / 7395 MB) and host RAM is 600 MB
+    //    (>= 256 MB floor) with 9 GB commit, scope MUST stay `local-only`.
     let cfg = BudgetConfig {
         local_bytes: None,
         local_os_margin_bytes: Some(192 * MB),
@@ -1900,23 +1902,79 @@ fn soft_budget_reclaim_gate_backoff_epochs_concurrency_and_scope_isolation() {
         non_local_usage: 4806 * MB,
         non_local_os_budget: 7395 * MB,
     };
-    let host_900 = Some(HostMemoryAvail { avail_phys: 900 * MB, avail_commit: 9000 * MB });
-    assert_eq!(
-        soft_reclaim_scope_for_sample(false, Some(sample_local_only), 0, 4 * MB, cfg, host_900, false, false),
-        ReclaimScope { local: true, non_local: false, host_ram: false },
-        "local-over-budget with 2.59 GB free non-local and 900 MB host RAM must stay local-only"
-    );
-    // Dropping host physical RAM below 768 MB floor enables `host_ram` trim.
     let host_600 = Some(HostMemoryAvail { avail_phys: 600 * MB, avail_commit: 9000 * MB });
     assert_eq!(
         soft_reclaim_scope_for_sample(false, Some(sample_local_only), 0, 4 * MB, cfg, host_600, false, false),
+        ReclaimScope { local: true, non_local: false, host_ram: false },
+        "local-over-budget with 2.59 GB free non-local and 600 MB host RAM must stay local-only"
+    );
+    // Dropping host physical RAM below 256 MB floor enables `host_ram` trim, while keeping
+    // `scope.non_local == false` so `SoftBudgetReclaimGate` STILL backs off exponentially up to 15 s!
+    let host_200 = Some(HostMemoryAvail { avail_phys: 200 * MB, avail_commit: 9000 * MB });
+    let host_only_scope =
+        soft_reclaim_scope_for_sample(false, Some(sample_local_only), 0, 4 * MB, cfg, host_200, false, false);
+    assert_eq!(
+        host_only_scope,
         ReclaimScope { local: true, non_local: false, host_ram: true }
     );
+    assert!(host_only_scope.trims_non_local());
+    assert!(!host_only_scope.non_local);
+    // Host-RAM-only scope MUST NOT clamp `SoftBudgetReclaimGate` backoff to 2 s: exponential
+    // backoff (`2s -> 4s -> 8s -> 15s`) applies because `host_only_scope.non_local == false`.
+    assert_eq!(
+        soft_budget_reclaim_cooldown(1, host_only_scope.non_local),
+        Duration::from_secs(2)
+    );
+    assert_eq!(
+        soft_budget_reclaim_cooldown(2, host_only_scope.non_local),
+        Duration::from_secs(4)
+    );
+    assert_eq!(
+        soft_budget_reclaim_cooldown(3, host_only_scope.non_local),
+        Duration::from_secs(8)
+    );
+    assert_eq!(
+        soft_budget_reclaim_cooldown(4, host_only_scope.non_local),
+        Duration::from_secs(15)
+    );
+    let mut host_only_gate = SoftBudgetReclaimGate::new();
+    let ht0 = Instant::now();
+    let hepochs = SoftReclaimEpochs { reclaim_open: 1, backoff_reset: 1, retired_heaps: 1 };
+    let mut ht = ht0;
+    for expected_wait in [2u64, 4, 8, 15] {
+        assert!(host_only_gate.try_begin(ht, hepochs, host_only_scope.non_local).is_ok());
+        host_only_gate.finish(ht, 0, 4 * MB, hepochs);
+        // Suppressed at 2 s once streak >= 2 (proving NOT clamped to 2 s when host_ram && !non_local).
+        if expected_wait > 2 {
+            assert!(
+                host_only_gate
+                    .try_begin(ht + Duration::from_secs(2), hepochs, host_only_scope.non_local)
+                    .is_err(),
+                "host_ram-only SoftBudget must NOT clamp backoff to 2 s (expected {expected_wait} s)"
+            );
+        }
+        assert!(
+            host_only_gate
+                .try_begin(
+                    ht + Duration::from_secs(expected_wait) - Duration::from_millis(1),
+                    hepochs,
+                    host_only_scope.non_local
+                )
+                .is_err()
+        );
+        ht += Duration::from_secs(expected_wait);
+    }
     // Combined OS residency tight or non-local headroom < 512 MB enables `non_local` trim.
     let sample_total_tight = MemorySample { non_local_usage: 6950 * MB, ..sample_local_only };
+    let nl_scope =
+        soft_reclaim_scope_for_sample(false, Some(sample_total_tight), 0, 4 * MB, cfg, host_600, false, false);
     assert_eq!(
-        soft_reclaim_scope_for_sample(false, Some(sample_total_tight), 0, 4 * MB, cfg, host_900, false, false),
+        nl_scope,
         ReclaimScope { local: true, non_local: true, host_ram: false }
+    );
+    assert_eq!(
+        soft_budget_reclaim_cooldown(4, nl_scope.non_local),
+        SOFT_RECLAIM_NON_LOCAL_MAX_COOLDOWN
     );
     // Distinct cause labels for telemetry logs.
     assert_eq!(ReclaimCause::Oom.label(), "oom");
@@ -2156,21 +2214,30 @@ fn mapped_dirty_retry_epoch_resets_when_headroom_returns_or_cooldown_elapses() {
 #[test]
 fn worker_and_os_trim_local_only_wait_budgets_raise_queues_idle_to_45ms_without_affecting_render_thread() {
     let local_only = ReclaimScope { local: true, non_local: false, host_ram: false };
-    let render_budgets = reclaim_wait_budgets_for_cause(local_only, ReclaimCause::SoftBudget);
-    assert_eq!(render_budgets.queues_idle, Duration::from_millis(10));
-    assert_eq!(render_budgets.total_cap, Some(Duration::from_millis(45)));
+    let host_ram_only = ReclaimScope { local: true, non_local: false, host_ram: true };
+    for scope in [local_only, host_ram_only, ReclaimScope::ALL] {
+        let render_budgets = reclaim_wait_budgets_for_cause(scope, ReclaimCause::SoftBudget);
+        assert_eq!(render_budgets.queues_idle, Duration::from_millis(4));
+        assert_eq!(render_budgets.total_cap, Some(Duration::from_millis(16)));
+    }
 
     for cause in [ReclaimCause::Worker, ReclaimCause::OsTrim] {
-        let b = reclaim_wait_budgets_for_cause(local_only, cause);
-        assert_eq!(b.queues_idle, Duration::from_millis(45));
-        assert_eq!(b.total_cap, Some(Duration::from_millis(80)));
-        let prior = b.reclaim_views_max_wall
-            + b.mip_trim_queue_wait
-            + b.pre_late_release
-            + b.held_unmaps
-            + b.pages_fence
-            + b.queues_idle
-            + b.post_late_release;
-        assert!(b.total_cap.unwrap().saturating_sub(prior) >= Duration::from_millis(5));
+        for scope in [local_only, host_ram_only, ReclaimScope::ALL] {
+            let b = reclaim_wait_budgets_for_cause(scope, cause);
+            assert_eq!(b.queues_idle, Duration::from_millis(45));
+            assert_eq!(b.total_cap, Some(Duration::from_millis(80)));
+            let prior = b.reclaim_views_max_wall
+                + b.mip_trim_queue_wait
+                + b.pre_late_release
+                + b.held_unmaps
+                + b.pages_fence
+                + b.queues_idle
+                + b.post_late_release;
+            assert!(b.total_cap.unwrap().saturating_sub(prior) >= Duration::from_millis(5));
+        }
     }
+
+    let oom = reclaim_wait_budgets_for_cause(ReclaimScope::ALL, ReclaimCause::Oom);
+    assert_eq!(oom.total_cap, None);
+    assert_eq!(oom.queues_idle, Duration::from_millis(150));
 }

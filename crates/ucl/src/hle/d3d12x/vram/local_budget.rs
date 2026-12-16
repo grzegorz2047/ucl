@@ -46,18 +46,18 @@ pub(super) const TIGHT_LOCAL_OS_BUDGET_BYTES: u64 = 6 << 30;
 /// is configured on > 6 GiB GPUs.
 pub(super) const DEFAULT_LOCAL_OS_MARGIN_MB: u64 = 192;
 pub(super) const DEFAULT_LOCAL_OS_MARGIN_BYTES: u64 = DEFAULT_LOCAL_OS_MARGIN_MB << 20;
-/// Tight-VRAM margin kept below OS `local.Budget` (`<= 6 GiB` GPUs: e.g. 5226 - 384 = 4842 MB)
+/// Tight-VRAM margin kept below OS `local.Budget` (`<= 6 GiB` GPUs: e.g. 5226 - 256 = 4970 MB)
 /// when `UCL_LOCAL_BUDGET=auto` is used without an explicit `UCL_LOCAL_OS_MARGIN_MB` override.
-pub(super) const TIGHT_LOCAL_OS_MARGIN_MB: u64 = 384;
+pub(super) const TIGHT_LOCAL_OS_MARGIN_MB: u64 = 256;
 pub(super) const TIGHT_LOCAL_OS_MARGIN_BYTES: u64 = TIGHT_LOCAL_OS_MARGIN_MB << 20;
 
 /// Proactive local-VRAM pressure threshold margin (`256 MiB` below OS `QueryVideoMemoryInfo(LOCAL).Budget`
-/// on > 6 GiB GPUs; `512 MiB` on `<= 6 GiB` tight-VRAM GPUs, e.g. 5226 - 512 = 4714 MB).
+/// on > 6 GiB GPUs; `384 MiB` on `<= 6 GiB` tight-VRAM GPUs, e.g. 5226 - 384 = 4842 MB).
 /// Engages earlier sparse draining (`PARKED_MAX=128`, `COOL=250 ms`), mip-clamp pressure, pool/arena
 /// trimming, and strict L0 cap enforcement BEFORE local VRAM crosses `os_budget` or `auto` budget.
 pub(super) const LOCAL_PRESSURE_MARGIN_MB: u64 = 256;
 pub(super) const LOCAL_PRESSURE_MARGIN_BYTES: u64 = LOCAL_PRESSURE_MARGIN_MB << 20;
-pub(super) const TIGHT_LOCAL_PRESSURE_MARGIN_MB: u64 = 512;
+pub(super) const TIGHT_LOCAL_PRESSURE_MARGIN_MB: u64 = 384;
 pub(super) const TIGHT_LOCAL_PRESSURE_MARGIN_BYTES: u64 = TIGHT_LOCAL_PRESSURE_MARGIN_MB << 20;
 
 #[inline]
@@ -1859,12 +1859,12 @@ pub(in crate::hle::d3d12x) fn hard_reclaim_active() -> bool {
 pub(super) const HARD_COMMIT_LOW_BYTES: u64 = 2048 << 20;
 
 /// Host available physical RAM threshold below which idle non-local caches (such as texture
-/// upload staging and the sparse readback staging pool) are drained even when combined DXGI
-/// residency is still below the OS wall.
-pub(super) const HOST_PHYS_LOW_BYTES: u64 = 768 << 20;
+/// upload staging and the sparse readback staging pool) are trimmed/drained even when combined
+/// DXGI residency is still below the OS wall. Aligned with `HOST_RAM_STAGING_KEEP_FLOOR` (256 MiB).
+pub(super) const HOST_PHYS_LOW_BYTES: u64 = 256 << 20;
 
 /// Lock-free (250 ms cached) check whether available host physical RAM has dropped below
-/// `HOST_PHYS_LOW_BYTES` (768 MiB).
+/// `HOST_PHYS_LOW_BYTES` (256 MiB).
 #[inline]
 pub(in crate::hle::d3d12x) fn host_phys_low() -> bool {
     cached_host_memory_avail(Instant::now())
@@ -2085,10 +2085,15 @@ pub(super) fn set_test_observe_host_staging_drain_hook(
     TestObserveHostStagingDrainGuard
 }
 
-/// Drain idle host-RAM upload/staging/readback pools from the 2 s background sampler thread
-/// whenever available physical host RAM drops below `HOST_PHYS_LOW_BYTES` (768 MiB).
+/// Trim/drain idle host-RAM upload/staging/readback pools from the 2 s background sampler thread
+/// whenever available physical host RAM drops below `HOST_PHYS_LOW_BYTES` (256 MiB):
+/// - `< HOST_RAM_CRITICAL_BYTES` (128 MiB): drain all idle upload staging & GPU uploaders;
+/// - `< HOST_PHYS_LOW_BYTES` (256 MiB): trim idle upload staging down to 32 MiB and drain readback pool.
 fn maybe_drain_host_staging_from_observe() {
-    if !host_phys_low() {
+    let Some(avail_phys) = cached_host_avail_phys() else {
+        return;
+    };
+    if avail_phys >= HOST_PHYS_LOW_BYTES {
         return;
     }
     #[cfg(test)]
@@ -2101,10 +2106,14 @@ fn maybe_drain_host_staging_from_observe() {
     }
     #[cfg(not(test))]
     {
-        let upload_freed = super::super::texture_upload::drain_free();
-        let uploader_freed = crate::gpu::texture::drain_uploaders();
+        let upload_freed = if avail_phys < super::HOST_RAM_CRITICAL_BYTES {
+            super::super::texture_upload::drain_free()
+                .saturating_add(crate::gpu::texture::drain_uploaders())
+        } else {
+            super::super::texture_upload::trim_free_to(32 << 20)
+        };
         let rb_freed = super::super::sparse::drain_rb_pool() as u64;
-        let total = upload_freed.saturating_add(uploader_freed).saturating_add(rb_freed);
+        let total = upload_freed.saturating_add(rb_freed);
         if total > 0 {
             record_hard_reclaim(false, 0, 0, 0, 0, total);
         }
@@ -2223,8 +2232,12 @@ pub fn observe_segments(live_local: Option<Segment>, live_non_local: Option<Segm
             None
         }
     };
-    if let (Some(dev), Some((reason, wake_config))) = (dev, wake) {
-        signal_reclaim_worker(&dev, sample, 1, wake_config, Some(reason));
+    if let (Some(dev), Some((reason, wake_config))) = (dev.as_ref(), wake) {
+        signal_reclaim_worker(dev, sample, 1, wake_config, Some(reason));
+    } else if let Some(dev) = dev.as_ref() {
+        if cached_host_avail_phys().is_some_and(|p| p < super::HOST_RAM_EMERGENCY_BYTES) {
+            request_async_reclaim(dev, 1, true);
+        }
     }
     level.is_active()
 }
@@ -4041,9 +4054,9 @@ pub(super) fn soft_reclaim_scope_for_sample(
 }
 
 /// Choose the reclaim segment scope for a soft `budget_refused_bind` reclaim (non-OOM).
-/// Keeps non-local `UPLOAD` staging rings warm (`local-only`, bounded `<= 45 ms`) on discrete GPUs
-/// whenever actual combined OS residency fits, non-local headroom is healthy (`>= 512 MiB`), and
-/// host physical RAM (`>= 384 MiB`) + system commit (`>= 2048 MiB`) hold.
+/// Keeps non-local `UPLOAD` staging rings warm (`local-only`) on discrete GPUs whenever actual
+/// combined OS residency fits, non-local headroom is healthy (`>= 512 MiB`), and host physical
+/// RAM (`>= 256 MiB`, `HOST_RAM_STAGING_KEEP_FLOOR`) + system commit (`>= 2048 MiB`) hold.
 pub(super) unsafe fn soft_reclaim_scope(dev: &ID3D12Device, alloc_bytes: u64) -> super::ReclaimScope {
     let is_uma = device_is_uma(dev);
     if is_uma {
@@ -4660,6 +4673,59 @@ fn reclaim_worker_loop() {
     }
 }
 
+/// Non-blocking asynchronous wake of `ucl-local-reclaim` when proactive local pressure (e.g.
+/// pre-soft-L0 spill) or acute host-RAM emergency (`avail_phys < HOST_RAM_EMERGENCY_BYTES`)
+/// warrants background reclamation off the render thread. Uses `try_lock()` and respects the
+/// tracker's active cooldown and in-flight guards so hot callers never block or storm the worker.
+pub(super) fn request_async_reclaim(
+    dev: &ID3D12Device,
+    alloc_bytes: u64,
+    host_ram_emergency: bool,
+) {
+    if IN_POLL_RETRY.with(|c| c.get()) {
+        return;
+    }
+    let config = configured_config();
+    let now = Instant::now();
+    let wake = match TRACKER.try_lock() {
+        Ok(mut tracker) => {
+            if tracker.reclaim_pending || tracker.reclaim_in_flight {
+                None
+            } else {
+                let cooldown = if host_ram_emergency {
+                    RECLAIM_COOLDOWN
+                } else {
+                    tracker.current_reclaim_cooldown()
+                };
+                let cooled = tracker
+                    .reclaim_blocked_at
+                    .is_none_or(|t| now.saturating_duration_since(t) >= cooldown);
+                if !cooled {
+                    None
+                } else {
+                    let sample = tracker.cached.map(|c| c.sample).unwrap_or_default();
+                    let effective = with_in_flight(sample, tracker.in_flight_bytes);
+                    let reason = check_ceilings(effective, alloc_bytes, config).unwrap_or_else(|| {
+                        let budget = effective_local_ceiling(sample, config)
+                            .or_else(|| (sample.local_os_budget > 0).then_some(sample.local_os_budget))
+                            .unwrap_or(0);
+                        RefusalReason::Local {
+                            local_usage: effective.local_usage,
+                            local_budget: budget,
+                        }
+                    });
+                    tracker.reclaim_pending = true;
+                    Some((sample, reason))
+                }
+            }
+        }
+        Err(_) => None,
+    };
+    if let Some((before, reason)) = wake {
+        signal_reclaim_worker(dev, before, alloc_bytes.max(1), config, Some(reason));
+    }
+}
+
 /// Arm `ucl-local-reclaim` for polling (and optionally queue an immediate reclaim pass) without
 /// blocking or running any reclaim work on the calling thread.
 fn signal_reclaim_worker(
@@ -5156,8 +5222,8 @@ mod over_budget_policy_tests {
     fn proactive_view_at_trim_engages_before_local_budget_and_on_l0_cap_approach() {
         const MB: u64 = 1 << 20;
         let cfg = resolve_config_with_os_margin(Some("auto"), None, None);
-        // Tight-VRAM OS local budget 5226 MB (<= 6 GiB) -> auto ceiling 4842 MB (5226 - 384);
-        // proactive margin 384 MB -> engage at 4458 MB.
+        // Tight-VRAM OS local budget 5226 MB (<= 6 GiB) -> auto ceiling 4970 MB (5226 - 256);
+        // proactive margin 384 MB -> engage at 4586 MB.
         let make = |local_mb: u64| MemorySample {
             local_usage: local_mb * MB,
             local_os_budget: 5226 * MB,
@@ -5173,17 +5239,17 @@ mod over_budget_policy_tests {
             ProactiveViewAtTrim::None
         );
         assert_eq!(
-            evaluate_proactive_view_at_trim(make(4457), cfg, HardPressureLevel::None, 383 * MB, cap, soft_margin),
+            evaluate_proactive_view_at_trim(make(4585), cfg, HardPressureLevel::None, 383 * MB, cap, soft_margin),
             ProactiveViewAtTrim::None
         );
 
-        // Approaching local budget (4458..4842 MB) -> SoftApproach BEFORE crossing 4842 MB / 5226 MB!
+        // Approaching local budget (4586..4970 MB) -> SoftApproach BEFORE crossing 4970 MB / 5226 MB!
         assert_eq!(
-            evaluate_proactive_view_at_trim(make(4458), cfg, HardPressureLevel::None, 0, cap, soft_margin),
+            evaluate_proactive_view_at_trim(make(4586), cfg, HardPressureLevel::None, 0, cap, soft_margin),
             ProactiveViewAtTrim::SoftApproach
         );
         assert_eq!(
-            evaluate_proactive_view_at_trim(make(4842), cfg, HardPressureLevel::None, 0, cap, soft_margin),
+            evaluate_proactive_view_at_trim(make(4970), cfg, HardPressureLevel::None, 0, cap, soft_margin),
             ProactiveViewAtTrim::SoftApproach
         );
 
@@ -5193,9 +5259,9 @@ mod over_budget_policy_tests {
             ProactiveViewAtTrim::SoftApproach
         );
 
-        // Over effective local budget (4843 MB) or over OS budget (5318 MB) -> OverBudget.
+        // Over effective local budget (4971 MB) or over OS budget (5318 MB) -> OverBudget.
         assert_eq!(
-            evaluate_proactive_view_at_trim(make(4843), cfg, HardPressureLevel::None, 0, cap, soft_margin),
+            evaluate_proactive_view_at_trim(make(4971), cfg, HardPressureLevel::None, 0, cap, soft_margin),
             ProactiveViewAtTrim::OverBudget
         );
         assert_eq!(

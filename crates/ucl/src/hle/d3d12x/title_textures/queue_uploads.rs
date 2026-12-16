@@ -157,7 +157,7 @@ pub(super) fn in_flight_caps_for(under_wine: bool) -> (u64, u64) {
 /// Return all GPU-completed in-flight upload jobs across tracked queues to `texture_upload::FREE`
 /// without waiting, dropping their retained destination references outside `ON_QUEUE`, per-queue
 /// `slot`, and `FREE`. Fast-paths on a single atomic load when no jobs are in flight.
-pub(super) unsafe fn reclaim_completed_to_free() {
+pub(in crate::hle::d3d12x) unsafe fn reclaim_completed_to_free() {
     if IN_FLIGHT_JOBS.load(Ordering::Acquire) == 0 {
         return;
     }
