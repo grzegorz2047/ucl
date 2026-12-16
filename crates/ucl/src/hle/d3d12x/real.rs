@@ -2625,7 +2625,13 @@ unsafe extern "system" fn cl_close(this: *mut c_void) -> HRESULT {
     if hr < 0 {
         super::list_x::note_close_failure();
         let ty: RefFn = std::mem::transmute(orig_fn(this, pc_slot!("ID3D12GraphicsCommandList", "GetType")));
-        crate::xlog_warn!("D3D12.X: command list {this:p} (type {}) Close → {:#x}", ty(this), hr as u32);
+        let (enh_global, enh_buf, sc_tex_alias, sc_fb_alias) =
+            super::barrier_stats::close_failure_counts();
+        crate::xlog_warn!(
+            "D3D12.X: command list {this:p} (type {}) Close → {:#x} (enh_global={enh_global} enh_buf={enh_buf} sc_tex_alias={sc_tex_alias} sc_fb_alias={sc_fb_alias})",
+            ty(this),
+            hr as u32
+        );
     }
     if poisoned {
         crate::xlog_warn!("D3D12.X: command list {this:p} poisoned by an unavailable pipeline bind");

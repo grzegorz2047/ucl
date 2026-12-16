@@ -1265,6 +1265,15 @@ fn gpu_agility_1621_enhanced_barriers_debug_layer_clean() {
         assert!(emit_split_chain_trailing(&dl));
         assert!(emit_pre_indirect_helper_barrier(dl.as_raw()));
         assert!(emit_global_barrier(dl.as_raw(), slot146_fallback_global_barrier(true)));
+        assert!(emit_global_barrier(dl.as_raw(), texture_only_alias_global_barrier(true)));
+        assert!(emit_global_barrier(
+            dl.as_raw(),
+            merge_global_barriers(copy_vb_gb, texture_only_alias_global_barrier(true)),
+        ));
+        assert!(emit_global_barrier(
+            dl.as_raw(),
+            merge_global_barriers(full_global_barrier(), texture_only_alias_global_barrier(true)),
+        ));
         assert!(emit_global_barrier(dl.as_raw(), copy_vb_gb));
         assert!(emit_global_barrier(dl.as_raw(), widened_dir));
         assert!(emit_buffer_and_global_barrier(
@@ -1363,7 +1372,24 @@ fn gpu_agility_1621_enhanced_barriers_debug_layer_clean() {
             &[(&uma_mix_buf, two_pass_uav_buffer_params(true))],
         ));
         dl.CopyBufferRegion(&work_dst, 0, &work_src, 0, 16);
-        dl.Close().expect("DIRECT close");
+        if let Err(e) = dl.Close() {
+            if let Ok(iq) = dev.cast::<ID3D12InfoQueue>() {
+                for i in 0..iq.GetNumStoredMessages() {
+                    let mut len = 0usize;
+                    let _ = iq.GetMessage(i, None, &mut len);
+                    let mut buf = vec![0u8; len];
+                    if iq.GetMessage(i, Some(buf.as_mut_ptr() as *mut D3D12_MESSAGE), &mut len).is_ok() {
+                        let msg = &*(buf.as_ptr() as *const D3D12_MESSAGE);
+                        let s = std::slice::from_raw_parts(
+                            msg.pDescription,
+                            msg.DescriptionByteLength.saturating_sub(1),
+                        );
+                        eprintln!("IQ[{i}] {:?}: {}", msg.Severity, String::from_utf8_lossy(s));
+                    }
+                }
+            }
+            panic!("DIRECT close failed: {e:?}");
+        }
 
         // 2. COMPUTE list: every compute preset (including RT/BVH sync+access) + widened +
         //    scoped two-pass D3D12_BUFFER_BARRIER presets + full global sync, bracketed by copy work.
@@ -1378,6 +1404,11 @@ fn gpu_agility_1621_enhanced_barriers_debug_layer_clean() {
         assert!(emit_pre_indirect_helper_barrier(cl.as_raw()));
         assert!(emit_compute_flush_barrier(cl.as_raw()));
         assert!(emit_global_barrier(cl.as_raw(), slot146_fallback_global_barrier(false)));
+        assert!(emit_global_barrier(cl.as_raw(), texture_only_alias_global_barrier(false)));
+        assert!(emit_global_barrier(
+            cl.as_raw(),
+            merge_global_barriers(widened_comp, texture_only_alias_global_barrier(false)),
+        ));
         assert!(emit_global_barrier(cl.as_raw(), widened_comp));
         assert!(emit_buffers_and_global_barrier(
             cl.as_raw(),
@@ -3349,4 +3380,62 @@ fn bug2c_same_layout_rt_and_depth_write_slot146_emits_sync_under_full_mode() {
     crate::hle::d3d12x::barrier_groups::forget(ds_raw);
     on_release(list_ptr as usize);
     crate::hle::d3d12x::bind::forget(list_ptr);
+}
+
+#[test]
+fn merge_global_barriers_collapses_sync_all_and_promotes_illegal_combinations() {
+    let tex_dir = texture_only_alias_global_barrier(true);
+    let tex_comp = texture_only_alias_global_barrier(false);
+    // Compute texture-only preset must never carry DIRECT-only `SYNC_ALL_SHADING`.
+    assert_eq!(
+        (tex_comp.SyncBefore.0 | tex_comp.SyncAfter.0) & D3D12_BARRIER_SYNC_ALL_SHADING.0,
+        0,
+        "COMPUTE texture-only preset must omit SYNC_ALL_SHADING"
+    );
+    // Neither preset may carry layout-exclusive RT/DS/Resolve accesses alongside UAV/SRV/COPY.
+    let layout_excl = D3D12_BARRIER_ACCESS_RENDER_TARGET.0
+        | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0
+        | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ.0
+        | D3D12_BARRIER_ACCESS_RESOLVE_DEST.0
+        | D3D12_BARRIER_ACCESS_RESOLVE_SOURCE.0;
+    assert_eq!((tex_dir.AccessBefore.0 | tex_dir.AccessAfter.0) & layout_excl, 0);
+    assert_eq!((tex_comp.AccessBefore.0 | tex_comp.AccessAfter.0) & layout_excl, 0);
+
+    // 1. Merging `SYNC_ALL` with narrower sync bits collapses cleanly to `SYNC_ALL` (never OR'd).
+    let sync_all_uav = D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_ALL,
+        SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+    };
+    let merged_all = merge_global_barriers(sync_all_uav, tex_dir);
+    assert_eq!(merged_all.SyncBefore, D3D12_BARRIER_SYNC_ALL);
+    assert_ne!(merged_all.SyncAfter, D3D12_BARRIER_SYNC_ALL);
+
+    // 2. Asymmetric `ACCESS_COMMON` (one side COMMON, other side non-COMMON) promotes to `full_global_barrier()`.
+    let asym_common = D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_COPY,
+        SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+        AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+    };
+    assert_eq!(merge_global_barriers(asym_common, tex_dir), full_global_barrier());
+
+    // 3. `SYNC_SPLIT` promotes to `full_global_barrier()`.
+    let split_gb = D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_SPLIT,
+        SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+    };
+    assert_eq!(merge_global_barriers(split_gb, tex_dir), full_global_barrier());
+
+    // 4. Mixing layout-exclusive `RENDER_TARGET` with `UNORDERED_ACCESS` promotes to `full_global_barrier()`.
+    let rt_only = D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_RENDER_TARGET,
+        SyncAfter: D3D12_BARRIER_SYNC_RENDER_TARGET,
+        AccessBefore: D3D12_BARRIER_ACCESS_RENDER_TARGET,
+        AccessAfter: D3D12_BARRIER_ACCESS_RENDER_TARGET,
+    };
+    assert_eq!(merge_global_barriers(rt_only, tex_dir), full_global_barrier());
 }

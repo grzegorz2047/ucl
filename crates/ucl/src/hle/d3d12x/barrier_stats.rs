@@ -505,6 +505,18 @@ pub(super) fn uav_scoped_tex_alias_total() -> u64 {
     UAV_SCOPED_TEX_ALIAS.load(Ordering::Relaxed)
 }
 
+/// Cumulative barrier counts for `Close()` failure diagnostics (`enh_global`, `enh_buf`,
+/// `sc_tex_alias`, `sc_fb_alias`) so early failures before the first `PresentX` summary still
+/// report which barrier paths executed.
+pub(super) fn close_failure_counts() -> (u64, u64, u64, u64) {
+    (
+        ENHANCED_GLOBAL.load(Ordering::Relaxed),
+        ENHANCED_BUF.load(Ordering::Relaxed),
+        UAV_SCOPED_TEX_ALIAS.load(Ordering::Relaxed),
+        UAV_SCOPED_FALLBACK_ALIASED.load(Ordering::Relaxed),
+    )
+}
+
 #[inline]
 pub(super) fn note_uav_scoped_two_pass() {
     UAV_SCOPED_TWO_PASS.fetch_add(1, Ordering::Relaxed);

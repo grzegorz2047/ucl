@@ -373,6 +373,31 @@ fn fallback_global_for_reconcile(
     fallback_global_for_list_type(ty)
 }
 
+/// Queue- and RT/DS-aware texture-only alias global barrier for `TexAliasScope::TextureOnlyAlias`.
+///
+/// Because `D3D12_GLOBAL_BARRIER` forbids combining layout-exclusive texture accesses
+/// (`RENDER_TARGET`, `DEPTH_STENCIL_*`, `RESOLVE_*`) with `UNORDERED_ACCESS`/`SHADER_RESOURCE`/
+/// `COPY_*`, `texture_only_alias_global_barrier` only synchronizes layout-compatible shader/copy
+/// texture scopes. Whenever a `DIRECT` list may hold unflushed RT/DS/Resolve work
+/// (`is_rt_ds_dirty || is_legacy_uav_only`), promote to `full_global_barrier()` (`SYNC_ALL` /
+/// `ACCESS_COMMON`) so aliased RT/DS -> UAV/SRV transitions never drop RT/DS cache flushes.
+#[inline]
+unsafe fn tex_alias_global_for_list(
+    this: *mut c_void,
+    ty: D3D12_COMMAND_LIST_TYPE,
+) -> D3D12_GLOBAL_BARRIER {
+    if ty == D3D12_COMMAND_LIST_TYPE_COPY {
+        enhanced_barriers::copy_queue_global_barrier()
+    } else if ty == D3D12_COMMAND_LIST_TYPE_DIRECT
+        && (super::super::bind::is_rt_ds_dirty(this)
+            || super::super::bind::is_legacy_uav_only(this))
+    {
+        enhanced_barriers::full_global_barrier()
+    } else {
+        enhanced_barriers::texture_only_alias_global_barrier(ty == D3D12_COMMAND_LIST_TYPE_DIRECT)
+    }
+}
+
 /// Inline stack capacity of [`ScopedBufferPlan`] before spilling to heap up to
 /// [`SCOPED_ENHANCED_BUF_CAP`].
 const SCOPED_ENHANCED_BUF_INLINE: usize = 8;
@@ -1102,7 +1127,7 @@ unsafe fn emit_slot146_plan(
             combined.push([2, 0, t as u32, (t as u64 >> 32) as u32, 0, 0, 0, 0]);
         }
         if need_tex_alias_global && combined.is_empty() && scoped_bufs.is_empty() {
-            let tex_gb = enhanced_barriers::texture_only_alias_global_barrier(direct);
+            let tex_gb = tex_alias_global_for_list(this, ty);
             let emitted_g = if elide_clean {
                 super::super::barrier_stats::note_uav_null_elided_clean(1);
                 false
@@ -2087,13 +2112,7 @@ unsafe fn resource_barrier_x_inner(
                 let ty = *list_ty_cached.get_or_insert_with(|| {
                     tracked_list_type(this).unwrap_or_else(|| list_type(this))
                 });
-                let tex_gb = if ty == D3D12_COMMAND_LIST_TYPE_COPY {
-                    enhanced_barriers::copy_queue_global_barrier()
-                } else {
-                    enhanced_barriers::texture_only_alias_global_barrier(
-                        ty == D3D12_COMMAND_LIST_TYPE_DIRECT,
-                    )
-                };
+                let tex_gb = tex_alias_global_for_list(this, ty);
                 if !enhanced_barriers::global_barrier_subsumes(gb, &tex_gb) {
                     *gb = enhanced_barriers::merge_global_barriers(*gb, tex_gb);
                 }
@@ -2112,13 +2131,7 @@ unsafe fn resource_barrier_x_inner(
             let ty = *list_ty_cached.get_or_insert_with(|| {
                 tracked_list_type(this).unwrap_or_else(|| list_type(this))
             });
-            let tex_gb = if ty == D3D12_COMMAND_LIST_TYPE_COPY {
-                enhanced_barriers::copy_queue_global_barrier()
-            } else {
-                enhanced_barriers::texture_only_alias_global_barrier(
-                    ty == D3D12_COMMAND_LIST_TYPE_DIRECT,
-                )
-            };
+            let tex_gb = tex_alias_global_for_list(this, ty);
             emit_enhanced_global = Some((tex_gb, origin));
         }
         need_tex_alias_global = false;
@@ -2333,11 +2346,7 @@ unsafe fn resource_barrier_x_inner(
                 built,
             );
             if need_tex_alias_global {
-                let tex_gb = if ty == D3D12_COMMAND_LIST_TYPE_COPY {
-                    enhanced_barriers::copy_queue_global_barrier()
-                } else {
-                    enhanced_barriers::texture_only_alias_global_barrier(direct)
-                };
+                let tex_gb = tex_alias_global_for_list(this, ty);
                 enhanced_barriers::emit_buffers_and_global_barrier(this, spec_slice, tex_gb)
             } else {
                 enhanced_barriers::emit_buffer_barriers(this, spec_slice)
@@ -6576,6 +6585,7 @@ mod tests {
         }
 
         unsafe {
+            let _vram_lock = vram::VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let mut dev: Option<ID3D12Device> = None;
             if D3D12CreateDevice(None, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0, &mut dev).is_err() {
                 return;
@@ -6651,6 +6661,10 @@ mod tests {
                 0,
             ]];
 
+            // 1. Clean RT/DS on DIRECT (`rt_ds_dirty == false`, compute/UAV work dirty) ->
+            //    emits narrow `texture_only_alias_global_barrier(true)` (no UMA buffer stages).
+            bind::clear_rt_ds_dirty(list_ptr);
+            bind::reset_uav_dirty(list_ptr);
             let tex_alias_before = barrier_stats::uav_scoped_tex_alias_total();
             resource_barrier_x(list_ptr, 1, uav_to_srv.as_ptr());
             let tex_alias_after = barrier_stats::uav_scoped_tex_alias_total();
@@ -6667,8 +6681,23 @@ mod tests {
                 "texture-only barrier must NOT flush UMA buffer stages (INDEX_INPUT/VB/IB/CB/INDIRECT/RT)"
             );
 
-            // Adding an overlapping console buffer flips scope to `MayAliasBuffer` -> fails closed
-            // to a UMA-buffer-covering global barrier.
+            // 2. Dirty RT/DS on DIRECT -> TextureOnlyAlias promotes legally to `full_global_barrier()`
+            //    so aliased RT/DS writes are always flushed without illegal layout-exclusive mixing.
+            bind::mark_rt_ds_dirty(list_ptr);
+            resource_barrier_x(list_ptr, 1, uav_to_srv.as_ptr());
+            let gbs_rt = std::mem::take(&mut *recorded.lock().unwrap());
+            assert_eq!(gbs_rt.len(), 1);
+            assert!(
+                enhanced_barriers::is_full_global_sync(&gbs_rt[0]),
+                "TextureOnlyAlias with rt_ds_dirty on DIRECT must promote to full_global_barrier(), got {:?}",
+                gbs_rt[0]
+            );
+            assert!(!bind::is_rt_ds_dirty(list_ptr));
+
+            // 3. Adding an overlapping console buffer flips scope to `MayAliasBuffer` -> fails closed
+            //    to a UMA-buffer-covering global barrier even with `rt_ds_dirty == false`.
+            bind::clear_rt_ds_dirty(list_ptr);
+            bind::reset_uav_dirty(list_ptr);
             let fake_buf = 0x7E41_B0FF_0001usize;
             crate::hle::d3d12x::real::note_test_late_release_uma_buffer(fake_buf, tex_va, 0x1_0000);
             assert_eq!(vram::texture_alias_scope(tex_raw), vram::TexAliasScope::MayAliasBuffer);

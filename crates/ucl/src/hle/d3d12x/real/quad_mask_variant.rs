@@ -228,6 +228,7 @@ unsafe fn build_variant(entry: &Arc<QuadMaskEntry>) -> Result<Arc<QuadMaskBuilt>
         }));
     }
 
+    let build_t0 = std::time::Instant::now();
     let status = Arc::new(std::sync::atomic::AtomicI32::new(E_INVALIDARG));
     let rs_out = Arc::new(AtomicUsize::new(0));
     let (job_entry, job_status, job_rs) = (entry.clone(), status.clone(), rs_out.clone());
@@ -410,10 +411,15 @@ unsafe fn build_variant(entry: &Arc<QuadMaskEntry>) -> Result<Arc<QuadMaskBuilt>
     }));
     if raw != 0 {
         static BUILT_COUNT: AtomicU64 = AtomicU64::new(0);
+        static BUILT_US: AtomicU64 = AtomicU64::new(0);
+        let dt_us = build_t0.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        let tot_us = BUILT_US.fetch_add(dt_us, Ordering::Relaxed) + dt_us;
         let n = BUILT_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
         if n <= 8 || n.is_power_of_two() {
             crate::xlog_info!(
-                "D3D12.X: compiled quad-sample-mask PS PSO variant #{n} ({raw:#x})"
+                "D3D12.X: compiled quad-sample-mask PS PSO variant #{n} ({raw:#x}, {:.1} ms, total {:.1} ms)",
+                dt_us as f64 / 1000.0,
+                tot_us as f64 / 1000.0,
             );
         }
         Ok(Arc::new(QuadMaskBuilt {

@@ -1179,67 +1179,70 @@ pub(crate) const fn compute_flush_barrier() -> D3D12_GLOBAL_BARRIER {
 
 /// Narrow texture-only global barrier for `TexAliasScope::TextureOnlyAlias` (textures sharing
 /// physical pages/heaps strictly with other textures and ZERO overlapping console buffers,
-/// mirrors, or physical-page aliasing). Synchronizes all texture-capable shading, RT/DS, resolve,
-/// clear-UAV, and copy scopes without stalling/flushing non-texture UMA buffer stages
-/// (`INDEX_INPUT`, `VERTEX_BUFFER`, `INDEX_BUFFER`, `CONSTANT_BUFFER`, `EXECUTE_INDIRECT`,
-/// `INDIRECT_ARGUMENT`, `PREDICATION`, or `RAYTRACING_ACCELERATION_STRUCTURE`).
+/// mirrors, or physical-page aliasing).
+///
+/// D3D12 Enhanced Barriers forbid combining layout-exclusive texture accesses (`RENDER_TARGET`,
+/// `DEPTH_STENCIL_*`, `RESOLVE_*`) with `UNORDERED_ACCESS`/`SHADER_RESOURCE`/`COPY_*` inside a
+/// `D3D12_GLOBAL_BARRIER` (those layout transitions are expressed by the title's legacy
+/// `D3D12_RESOURCE_BARRIER_TYPE_TRANSITION` emitted alongside this barrier). This preset mirrors
+/// `slot146_fallback_global_barrier`'s proven layout-compatible texture UAV/SRV/COPY coverage
+/// while omitting non-texture UMA buffer stages (`INDEX_INPUT`, `VERTEX_BUFFER`, `INDEX_BUFFER`,
+/// `CONSTANT_BUFFER`, `EXECUTE_INDIRECT`, `INDIRECT_ARGUMENT`, `PREDICATION`, and
+/// `RAYTRACING_ACCELERATION_STRUCTURE`).
 #[inline]
 pub(crate) const fn texture_only_alias_global_barrier(direct: bool) -> D3D12_GLOBAL_BARRIER {
-    if direct {
-        const SYNC: D3D12_BARRIER_SYNC = D3D12_BARRIER_SYNC(
+    const ACCESS: D3D12_BARRIER_ACCESS = D3D12_BARRIER_ACCESS(
+        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+            | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
+            | D3D12_BARRIER_ACCESS_COPY_DEST.0
+            | D3D12_BARRIER_ACCESS_COPY_SOURCE.0,
+    );
+    let sync = if direct {
+        D3D12_BARRIER_SYNC(
             D3D12_BARRIER_SYNC_ALL_SHADING.0
-                | D3D12_BARRIER_SYNC_RENDER_TARGET.0
-                | D3D12_BARRIER_SYNC_DEPTH_STENCIL.0
-                | D3D12_BARRIER_SYNC_RESOLVE.0
                 | D3D12_BARRIER_SYNC_COPY.0
                 | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0,
-        );
-        const ACCESS: D3D12_BARRIER_ACCESS = D3D12_BARRIER_ACCESS(
-            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
-                | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
-                | D3D12_BARRIER_ACCESS_RENDER_TARGET.0
-                | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0
-                | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ.0
-                | D3D12_BARRIER_ACCESS_COPY_DEST.0
-                | D3D12_BARRIER_ACCESS_COPY_SOURCE.0
-                | D3D12_BARRIER_ACCESS_RESOLVE_DEST.0
-                | D3D12_BARRIER_ACCESS_RESOLVE_SOURCE.0,
-        );
-        D3D12_GLOBAL_BARRIER {
-            SyncBefore: SYNC,
-            SyncAfter: SYNC,
-            AccessBefore: ACCESS,
-            AccessAfter: ACCESS,
-        }
+        )
     } else {
-        const SYNC: D3D12_BARRIER_SYNC = D3D12_BARRIER_SYNC(
+        D3D12_BARRIER_SYNC(
             D3D12_BARRIER_SYNC_COMPUTE_SHADING.0
-                | D3D12_BARRIER_SYNC_ALL_SHADING.0
                 | D3D12_BARRIER_SYNC_COPY.0
                 | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0,
-        );
-        const ACCESS: D3D12_BARRIER_ACCESS = D3D12_BARRIER_ACCESS(
-            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
-                | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
-                | D3D12_BARRIER_ACCESS_COPY_DEST.0
-                | D3D12_BARRIER_ACCESS_COPY_SOURCE.0,
-        );
-        D3D12_GLOBAL_BARRIER {
-            SyncBefore: SYNC,
-            SyncAfter: SYNC,
-            AccessBefore: ACCESS,
-            AccessAfter: ACCESS,
-        }
+        )
+    };
+    D3D12_GLOBAL_BARRIER {
+        SyncBefore: sync,
+        SyncAfter: sync,
+        AccessBefore: ACCESS,
+        AccessAfter: ACCESS,
     }
 }
 
-/// Union two global barriers conservatively (`ACCESS_COMMON` stays `ACCESS_COMMON`; `NO_ACCESS`
-/// yields to the other operand's access bits).
+/// Union two global barriers conservatively.
+///
+/// D3D12 Enhanced Barriers forbid OR'ing `D3D12_BARRIER_SYNC_ALL` with other sync bits, forbid
+/// asymmetric `AccessBefore == COMMON && AccessAfter != COMMON` (or vice versa), and forbid
+/// mixing layout-exclusive texture accesses (`RENDER_TARGET`, `DEPTH_STENCIL_*`, `RESOLVE_*`)
+/// with other access bits inside a `D3D12_GLOBAL_BARRIER`. Any such merge collapses/promotes
+/// cleanly to `full_global_barrier()`.
 #[inline]
 pub(crate) const fn merge_global_barriers(
     a: D3D12_GLOBAL_BARRIER,
     b: D3D12_GLOBAL_BARRIER,
 ) -> D3D12_GLOBAL_BARRIER {
+    const LAYOUT_EXCLUSIVE_ACCESS: u32 = (D3D12_BARRIER_ACCESS_RENDER_TARGET.0
+        | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0
+        | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ.0
+        | D3D12_BARRIER_ACCESS_RESOLVE_DEST.0
+        | D3D12_BARRIER_ACCESS_RESOLVE_SOURCE.0) as u32;
+    const fn merge_sync(x: D3D12_BARRIER_SYNC, y: D3D12_BARRIER_SYNC) -> D3D12_BARRIER_SYNC {
+        let u = (x.0 | y.0) as u32;
+        if (u & (D3D12_BARRIER_SYNC_ALL.0 as u32)) != 0 {
+            D3D12_BARRIER_SYNC_ALL
+        } else {
+            D3D12_BARRIER_SYNC(u as i32)
+        }
+    }
     const fn merge_access(x: D3D12_BARRIER_ACCESS, y: D3D12_BARRIER_ACCESS) -> D3D12_BARRIER_ACCESS {
         if x.0 == D3D12_BARRIER_ACCESS_COMMON.0 || y.0 == D3D12_BARRIER_ACCESS_COMMON.0 {
             D3D12_BARRIER_ACCESS_COMMON
@@ -1251,11 +1254,33 @@ pub(crate) const fn merge_global_barriers(
             D3D12_BARRIER_ACCESS(x.0 | y.0)
         }
     }
+    let split = D3D12_BARRIER_SYNC_SPLIT.0 as u32;
+    let any_sync = (a.SyncBefore.0 | a.SyncAfter.0 | b.SyncBefore.0 | b.SyncAfter.0) as u32;
+    if (any_sync & split) != 0 {
+        return full_global_barrier();
+    }
+    let ab = merge_access(a.AccessBefore, b.AccessBefore);
+    let aa = merge_access(a.AccessAfter, b.AccessAfter);
+    if ab.0 == D3D12_BARRIER_ACCESS_COMMON.0 || aa.0 == D3D12_BARRIER_ACCESS_COMMON.0 {
+        return full_global_barrier();
+    }
+    const fn has_mixed_layout_access(a: u32) -> bool {
+        let excl = a & LAYOUT_EXCLUSIVE_ACCESS;
+        excl != 0 && (a != excl || !excl.is_power_of_two())
+    }
+    let ab_u = ab.0 as u32;
+    let aa_u = aa.0 as u32;
+    if has_mixed_layout_access(ab_u)
+        || has_mixed_layout_access(aa_u)
+        || (((ab_u | aa_u) & LAYOUT_EXCLUSIVE_ACCESS) != 0 && ab_u != aa_u)
+    {
+        return full_global_barrier();
+    }
     D3D12_GLOBAL_BARRIER {
-        SyncBefore: D3D12_BARRIER_SYNC(a.SyncBefore.0 | b.SyncBefore.0),
-        SyncAfter: D3D12_BARRIER_SYNC(a.SyncAfter.0 | b.SyncAfter.0),
-        AccessBefore: merge_access(a.AccessBefore, b.AccessBefore),
-        AccessAfter: merge_access(a.AccessAfter, b.AccessAfter),
+        SyncBefore: merge_sync(a.SyncBefore, b.SyncBefore),
+        SyncAfter: merge_sync(a.SyncAfter, b.SyncAfter),
+        AccessBefore: ab,
+        AccessAfter: aa,
     }
 }
 
