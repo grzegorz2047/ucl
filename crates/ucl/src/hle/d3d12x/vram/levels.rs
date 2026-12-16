@@ -2082,6 +2082,18 @@ fn mip_pressure_active() -> bool {
         || super::super::governor::level() >= super::super::governor::Level::Hard
 }
 
+/// Whether proactive mip pressure is active solely due to transient local VRAM pressure /
+/// `UCL_LOCAL_BUDGET` overshoot (without OS hard reclaim or governor `Hard`/`Critical`).
+/// Fine mips skipped or clamped under transient local pressure stay recoverable (`refused_min_mip`
+/// + incremental retry, preserving unclamped `min_srv_mip` and `TRACKED_SRVS` base desc) rather
+/// than irreversibly locking `trimmed_min_mip`.
+#[inline]
+fn transient_local_pressure_only() -> bool {
+    !local_budget::hard_reclaim_active()
+        && super::super::governor::level() < super::super::governor::Level::Hard
+        && (local_budget::local_pressure_active() || local_budget::local_over_budget_active())
+}
+
 /// Atomically prepare a mip-clamped SRV description (when `trimmed_min_mip > 0` or hard VRAM
 /// pressure is active) AND record the resulting SRV's minimum readable mip (`min_srv_mip`) under
 /// the same `DEFERRED` or `PAGES` lock. Combining both eliminates the race where a concurrent
@@ -2137,6 +2149,7 @@ pub(in crate::hle::d3d12x) fn prepare_and_note_srv_for_mip_trim_status(
                     return (None, false);
                 }
             } else {
+                let transient_pressure = hard_active && transient_local_pressure_only();
                 let res_mips = entry.desc.MipLevels.max(1) as u32;
                 let dim_pclamp = if hard_active {
                     live_pressure_clamp_for_dims(entry.desc.Width, entry.desc.Height)
@@ -2161,12 +2174,12 @@ pub(in crate::hle::d3d12x) fn prepare_and_note_srv_for_mip_trim_status(
                         }
                     }
                 }
-                let effective = clamped_out.as_ref().or(desc);
+                let effective = if transient_pressure { desc } else { clamped_out.as_ref().or(desc) };
                 let range = srv_mip_range(res_mips, effective);
                 if !range.is_empty() {
                     entry.min_srv_mip = Some(entry.min_srv_mip.map_or(range.start, |prev| prev.min(range.start)));
                 }
-                return (clamped_out, false);
+                return (clamped_out, transient_pressure && clamped_out.is_some());
             }
         }
     }
@@ -2197,9 +2210,10 @@ pub(in crate::hle::d3d12x) fn prepare_and_note_srv_for_mip_trim_status(
         let mut trim_only_clamp = 0u32;
         let mut refused_clamped = false;
         if may_clamp {
+            let transient_pressure = hard_active && transient_local_pressure_only();
             let last_first = lv.groups.last().map_or(0, |grp| grp.0);
             let trimmed_clamp = if mip_trim { lv.trimmed_min_mip } else { 0 };
-            let refused_clamp = if refused_on { lv.refused_min_mip } else { 0 };
+            let mut refused_clamp = if refused_on { lv.refused_min_mip } else { 0 };
             trim_only_clamp = trimmed_clamp.min(last_first);
             let dim_pclamp = if hard_active {
                 live_pressure_clamp_for_dims(u64::from(lv.width), lv.height)
@@ -2208,7 +2222,14 @@ pub(in crate::hle::d3d12x) fn prepare_and_note_srv_for_mip_trim_status(
             };
             if dim_pclamp > 0 {
                 let pc = effective_pressure_clamp_for_levels(lv, last_first, dim_pclamp);
-                trim_only_clamp = trim_only_clamp.max(pc);
+                if transient_pressure {
+                    // Keep transient local-pressure clamps recoverable: exclude from
+                    // `trim_only_clamp` so `min_srv_mip` is not poisoned and `TRACKED_SRVS` keeps
+                    // the unclamped base descriptor for automatic sharpening once pressure subsides.
+                    refused_clamp = refused_clamp.max(pc);
+                } else {
+                    trim_only_clamp = trim_only_clamp.max(pc);
+                }
             }
             let clamp = trim_only_clamp.max(refused_clamp).min(last_first);
             if clamp > 0 {
@@ -2299,6 +2320,61 @@ pub(super) fn clamp_srv_for_trimmed_target_status(
     } else {
         (None, refused_active)
     }
+}
+
+/// Fast check whether `real_key` (a materialized reserved target or directly adopted page target)
+/// currently has an active `trimmed_min_mip > 0` or `refused_min_mip > 0` SRV mip clamp.
+pub(super) fn target_has_active_mip_clamp(real_key: usize) -> bool {
+    let mip_trim = mip_trim_pressure_enabled();
+    let refused_on = refused_mip_clamp_enabled();
+    if real_key == 0
+        || ((!mip_trim || TRIMMED_TEXTURE_COUNT.load(std::sync::atomic::Ordering::Relaxed) == 0)
+            && (!refused_on || REFUSED_CLAMP_TEXTURE_COUNT.load(std::sync::atomic::Ordering::Relaxed) == 0))
+    {
+        return false;
+    }
+    let g = lock_pages();
+    for pages in g.values().flatten() {
+        let Some(t) = pages.targets.get(&real_key) else { continue };
+        let Some(lv) = t.levels.as_ref() else { return false };
+        let trimmed_c = if mip_trim { lv.trimmed_min_mip } else { 0 };
+        let refused_c = if refused_on { lv.refused_min_mip } else { 0 };
+        return trimmed_c.max(refused_c) > 0;
+    }
+    false
+}
+
+/// Like [`target_has_active_mip_clamp`], also returning `true` when proactive pressure clamping
+/// (`mip_pressure_active`) currently applies to this lazy-level target (so a staging SRV created
+/// under transient pressure is re-created cleanly if copied into a shader-visible slot later).
+pub(super) fn target_has_active_mip_clamp_or_pressure(real_key: usize) -> bool {
+    let mip_trim = mip_trim_pressure_enabled();
+    let refused_on = refused_mip_clamp_enabled();
+    let pressure_on = mip_trim && mip_pressure_active();
+    if real_key == 0
+        || (!pressure_on
+            && (!mip_trim || TRIMMED_TEXTURE_COUNT.load(std::sync::atomic::Ordering::Relaxed) == 0)
+            && (!refused_on || REFUSED_CLAMP_TEXTURE_COUNT.load(std::sync::atomic::Ordering::Relaxed) == 0))
+    {
+        return false;
+    }
+    let g = lock_pages();
+    for pages in g.values().flatten() {
+        let Some(t) = pages.targets.get(&real_key) else { continue };
+        let Some(lv) = t.levels.as_ref() else { return false };
+        let trimmed_c = if mip_trim { lv.trimmed_min_mip } else { 0 };
+        let refused_c = if refused_on { lv.refused_min_mip } else { 0 };
+        if trimmed_c.max(refused_c) > 0 {
+            return true;
+        }
+        if pressure_on {
+            let last_first = lv.groups.last().map_or(0, |grp| grp.0);
+            let dim_pclamp = live_pressure_clamp_for_dims(u64::from(lv.width), lv.height);
+            return effective_pressure_clamp_for_levels(lv, last_first, dim_pclamp) > 0;
+        }
+        return false;
+    }
+    false
 }
 
 /// Protect mips read by GPU copy/resolve operations (`CopyTextureRegion`, `CopyResource`,
@@ -3283,6 +3359,8 @@ pub(in crate::hle::d3d12x) unsafe fn map_levels_checked(res: &ID3D12Resource, le
             let raw_va = meta.raw_va;
             let placement_key = meta.placement_key;
             let aliases_gpu = aliases_gpu_pages_for(raw_va, va, console_bytes, &pages.pages, &pages.gpu_pages);
+            let free_pool_tiles_evict = pages.pool.free_tiles_for_class(true);
+            let free_pool_tiles_norm = pages.pool.free_tiles_for_class(false);
             let Some(t) = pages.targets.get_mut(&key) else { continue };
             let mut refused_changed = false;
             let mut refused_decreased = false;
@@ -3309,7 +3387,7 @@ pub(in crate::hle::d3d12x) unsafe fn map_levels_checked(res: &ID3D12Resource, le
                 result = Some((Vec::new(), false, false, 0, None, refused_changed.then_some(placement_key), refused_decreased));
                 break;
             }
-            let (lv_gpu_written, use_private_keys, todo) = {
+            let (lv_gpu_written, use_private_keys, todo, transient_skipped_tiles, finest_if_empty) = {
                 let Some(lv) = t.levels.as_mut() else {
                     result = Some((Vec::new(), false, false, 0, None, refused_changed.then_some(placement_key), refused_decreased));
                     break;
@@ -3321,12 +3399,13 @@ pub(in crate::hle::d3d12x) unsafe fn map_levels_checked(res: &ID3D12Resource, le
                 // `self.pages` one group at a time, clearing each group's `private_groups` bit
                 // ONLY after its shared bind succeeds.
                 let hard_active = levels.is_some() && mip_pressure_active();
+                let transient_pressure = hard_active && transient_local_pressure_only();
                 let dim_pclamp = if hard_active {
                     live_pressure_clamp_for_dims(u64::from(lv.width), lv.height)
                 } else {
                     0
                 };
-                let skip_below = if levels.is_some() {
+                let mut skip_below = if levels.is_some() {
                     upload_skip_below_mip(
                         lv,
                         mip_trim_pressure_enabled(),
@@ -3336,9 +3415,48 @@ pub(in crate::hle::d3d12x) unsafe fn map_levels_checked(res: &ID3D12Resource, le
                 } else {
                     0
                 };
+                let last_first = lv.groups.last().map_or(0, |grp| grp.0);
+                let permanent_skip = lv.trimmed_min_mip.max(lv.min_srv_mip.unwrap_or(0)).min(last_first);
+                if transient_pressure && skip_below > permanent_skip && lv.refused_min_mip > 0 {
+                    // Retry wake-up while transient local pressure is still active: promote
+                    // transiently skipped fine mips strictly within already-free `TilePool` tiles
+                    // (zero new VRAM heap allocation) so free-tile retry makes forward progress.
+                    let evict_now = !gpu_write && !lv.gpu_written && super::super::residency_priority::enabled();
+                    let mut free_avail = if evict_now { free_pool_tiles_evict } else { free_pool_tiles_norm };
+                    let mut next_skip = skip_below;
+                    for k in (0..lv.groups.len()).rev() {
+                        let r = lv.levels_of(k);
+                        if r.end <= permanent_skip || r.end > skip_below {
+                            continue;
+                        }
+                        if lv.groups[k].3 {
+                            continue;
+                        }
+                        let need = lv.groups[k].2 as usize;
+                        if need <= free_avail {
+                            free_avail -= need;
+                            next_skip = next_skip.min(r.start);
+                        } else {
+                            break;
+                        }
+                    }
+                    skip_below = next_skip.max(permanent_skip);
+                }
                 let (use_private_keys, todo, skipped_end, skipped_groups) =
                     collect_map_levels_todo(lv, levels, aliases_gpu, skip_below);
-                if skipped_end > lv.trimmed_min_mip {
+                let mut transient_skipped_tiles = 0usize;
+                if transient_pressure && skipped_end > permanent_skip {
+                    // Transient local pressure skip stays recoverable (`refused_min_mip` + retry)
+                    // instead of irreversibly locking `lv.trimmed_min_mip`.
+                    transient_skipped_tiles = (0..lv.groups.len())
+                        .rev()
+                        .find(|&k| {
+                            !lv.groups[k].3
+                                && lv.levels_of(k).end <= skipped_end
+                                && lv.levels_of(k).end > permanent_skip
+                        })
+                        .map_or(0, |k| lv.groups[k].2 as usize);
+                } else if skipped_end > lv.trimmed_min_mip {
                     if lv.trimmed_min_mip == 0 {
                         TRIMMED_TEXTURE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
@@ -3347,21 +3465,42 @@ pub(in crate::hle::d3d12x) unsafe fn map_levels_checked(res: &ID3D12Resource, le
                 if skipped_groups > 0 {
                     MIP_TRIM_STATS[2].fetch_add(skipped_groups, std::sync::atomic::Ordering::Relaxed);
                 }
-                if todo.is_empty()
-                    && !lv.gpu_written
-                    && lv.refused_min_mip > 0
-                    && lv.finest_mapped_mip().is_some_and(|fm| fm == 0 || fm <= lv.trimmed_min_mip)
-                {
-                    let prev_refused = lv.refused_min_mip;
-                    if lv.set_refused_min_mip(0) {
-                        refused_changed = true;
-                        refused_decreased |= prev_refused > 0;
+                let finest_now = lv.finest_mapped_mip();
+                if todo.is_empty() && !lv.gpu_written {
+                    if transient_skipped_tiles > 0 {
+                        if let Some(fm) = finest_now {
+                            let prev_refused = lv.refused_min_mip;
+                            if lv.set_refused_min_mip(fm) {
+                                refused_changed = true;
+                                if fm < prev_refused {
+                                    refused_decreased = true;
+                                }
+                            }
+                        }
+                    } else if lv.refused_min_mip > 0
+                        && finest_now.is_some_and(|fm| fm == 0 || fm <= lv.trimmed_min_mip)
+                    {
+                        let prev_refused = lv.refused_min_mip;
+                        if lv.set_refused_min_mip(0) {
+                            refused_changed = true;
+                            refused_decreased |= prev_refused > 0;
+                        }
                     }
                 }
-                (lv.gpu_written, use_private_keys, todo)
+                (lv.gpu_written, use_private_keys, todo, transient_skipped_tiles, finest_now)
             };
             if todo.is_empty() {
-                result = Some((Vec::new(), false, false, 0, None, refused_changed.then_some(placement_key), refused_decreased));
+                let tr_refused = transient_skipped_tiles > 0;
+                let tr_unmapped = tr_refused && finest_if_empty.is_none();
+                result = Some((
+                    Vec::new(),
+                    tr_refused,
+                    tr_unmapped,
+                    transient_skipped_tiles,
+                    None,
+                    refused_changed.then_some(placement_key),
+                    refused_decreased,
+                ));
                 break;
             }
             // Map coarsest mip groups first (packed mip tail -> coarse -> mip 0) so under tight
@@ -3505,24 +3644,36 @@ pub(in crate::hle::d3d12x) unsafe fn map_levels_checked(res: &ID3D12Resource, le
                     if let Some(l) = t.levels.as_mut() {
                         if !l.gpu_written {
                             let finest = l.finest_mapped_mip();
-                            if refused_budget {
+                            let pool_refused = refused_budget;
+                            if pool_refused || transient_skipped_tiles > 0 {
+                                refused_budget = true;
                                 unmapped_coarse = finest.is_none();
                                 if unmapped_coarse {
                                     coarsest_tiles = if refused_group_tiles > 0 {
                                         refused_group_tiles
+                                    } else if transient_skipped_tiles > 0 {
+                                        transient_skipped_tiles
                                     } else {
                                         l.groups.last().map_or(1, |g| g.2 as usize).max(1)
                                     };
-                                    let zero_ref = ZERO_MAPPED_REFUSALS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                                    if zero_ref <= 8 || zero_ref.is_power_of_two() {
-                                        let mapped_mip_range = format_mapped_mip_range(l);
-                                        let srv_min_lod_clamp = l.trimmed_min_mip.max(l.refused_min_mip);
-                                        let untracked_srv = is_untracked_srv_target(key, placement_key, l);
-                                        crate::xlog_info!(
-                                            "D3D12.X: zero_mapped_refusal #{zero_ref}: resource_id={placement_key:#x} generation={} mapped_mip_range={mapped_mip_range} srv_min_lod_clamp={srv_min_lod_clamp} requested_tiles={coarsest_tiles} coarse_reserve_free={coarse_reserve_free} untracked_srv={untracked_srv}",
-                                            l.residency_gen,
-                                        );
+                                    if pool_refused {
+                                        let zero_ref = ZERO_MAPPED_REFUSALS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                                        if zero_ref <= 8 || zero_ref.is_power_of_two() {
+                                            let mapped_mip_range = format_mapped_mip_range(l);
+                                            let srv_min_lod_clamp = l.trimmed_min_mip.max(l.refused_min_mip);
+                                            let untracked_srv = is_untracked_srv_target(key, placement_key, l);
+                                            crate::xlog_info!(
+                                                "D3D12.X: zero_mapped_refusal #{zero_ref}: resource_id={placement_key:#x} generation={} mapped_mip_range={mapped_mip_range} srv_min_lod_clamp={srv_min_lod_clamp} requested_tiles={coarsest_tiles} coarse_reserve_free={coarse_reserve_free} untracked_srv={untracked_srv}",
+                                                l.residency_gen,
+                                            );
+                                        }
                                     }
+                                } else {
+                                    coarsest_tiles = if refused_group_tiles > 0 {
+                                        refused_group_tiles
+                                    } else {
+                                        transient_skipped_tiles
+                                    };
                                 }
                                 if let Some(fm) = finest {
                                     let prev_refused = l.refused_min_mip;
@@ -4136,5 +4287,112 @@ mod level_retry_clamp_tests {
         lv.min_srv_mip = Some(0);
         assert_eq!(upload_skip_below_mip(&lv, true, mip_pressure_active(), 1), 0);
         assert_eq!(trim_cutoff_mip(&lv, mip_pressure_active(), 1), 0);
+    }
+
+    #[test]
+    fn transient_local_pressure_skip_is_recoverable_without_locking_trimmed_min_mip() {
+        let _lock = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _trim = set_test_mip_trim_pressure_enabled(true);
+        let _clamp = set_test_pressure_mip_clamp(1);
+        let _hard_off = local_budget::set_test_hard_pressure_level(local_budget::HardPressureLevel::None);
+        let _reclaim_off = local_budget::set_test_hard_reclaim_enabled(false);
+        let _over_off = local_budget::set_test_local_over_budget(false);
+        let _pressure_on = local_budget::set_test_local_pressure(true);
+        assert!(transient_local_pressure_only());
+
+        #[repr(C)]
+        struct FakeTex {
+            #[allow(dead_code)]
+            vt: *const usize,
+            refs: std::sync::atomic::AtomicUsize,
+        }
+        unsafe extern "system" fn fake_add_ref(this: *mut c_void) -> u32 {
+            (*(this as *const FakeTex)).refs.fetch_add(1, std::sync::atomic::Ordering::SeqCst) as u32 + 1
+        }
+        unsafe extern "system" fn fake_release(this: *mut c_void) -> u32 {
+            ((*(this as *const FakeTex)).refs.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) - 1) as u32
+        }
+        let mut vt = Box::new([0usize; 16]);
+        vt[1] = fake_add_ref as usize;
+        vt[2] = fake_release as usize;
+        let tex_obj = Box::new(FakeTex {
+            vt: vt.as_ptr(),
+            refs: std::sync::atomic::AtomicUsize::new(1),
+        });
+        let tex_raw = &*tex_obj as *const FakeTex as usize;
+        let _pages_guard = unsafe { register_test_page_target_for_unaliased(tex_raw, 0x7E57_6200_0000, 1) };
+        {
+            let mut g = lock_pages();
+            for p in g.values_mut().flatten() {
+                if let Some(t) = p.targets.get_mut(&tex_raw) {
+                    let mut lv = Levels::new(&[(0, 16), (16, 4), (20, 1)], Some((21, 1)), 22, 6).unwrap();
+                    lv.groups[1].3 = true;
+                    lv.groups[2].3 = true;
+                    lv.groups[3].3 = true;
+                    t.levels = Some(lv);
+                }
+            }
+        }
+        LEVEL_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        register_adopted_page_target(tex_raw);
+
+        // 1. Transient local pressure SRV clamp stays recoverable (`refused_clamped == true`) and
+        //    preserves `min_srv_mip == Some(0)` without setting `trimmed_min_mip`.
+        let srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV {
+                    MostDetailedMip: 0,
+                    MipLevels: 6,
+                    PlaneSlice: 0,
+                    ResourceMinLODClamp: 0.0,
+                },
+            },
+        };
+        let (clamped, refused_clamped) =
+            prepare_and_note_srv_for_mip_trim_status(tex_raw, Some(&srv_desc), || None);
+        assert!(refused_clamped, "transient pressure SRV clamp must stay recoverable");
+        assert_eq!(unsafe { clamped.expect("clamped desc").Anonymous.Texture2D.ResourceMinLODClamp }, 1.0);
+        assert_eq!(level_mip_trim_state(tex_raw), Some((Some(0), 0)));
+
+        // 2. Transient `upload_skip_below_mip` skip on unviewed texture records recoverable
+        //    `refused_min_mip = 1` + retry `coarsest_tiles = 16`, NOT irreversible `trimmed_min_mip`.
+        {
+            let mut g = lock_pages();
+            for p in g.values_mut().flatten() {
+                if let Some(t) = p.targets.get_mut(&tex_raw) {
+                    t.levels.as_mut().unwrap().min_srv_mip = None;
+                }
+            }
+        }
+        let res_ptr = tex_raw as *mut c_void;
+        let fake_res = unsafe { ID3D12Resource::from_raw_borrowed(&res_ptr).unwrap().clone() };
+        let out = unsafe { map_levels_checked(&fake_res, Some(&[0, 1, 2, 3, 4, 5])) };
+        drop(fake_res);
+        assert!(out.refused_budget, "transient pressure skip must register recoverable retry");
+        assert!(!out.unmapped_coarse);
+        assert_eq!(out.coarsest_tiles, 16, "retry cost must equal skipped mip-0 group tile count");
+        assert_eq!(level_mip_trim_state(tex_raw), Some((None, 0)), "trimmed_min_mip must remain 0");
+        {
+            let mut g = lock_pages();
+            for p in g.values_mut().flatten() {
+                if let Some(t) = p.targets.get_mut(&tex_raw) {
+                    let lv = t.levels.as_mut().unwrap();
+                    assert_eq!(lv.refused_min_mip, 1);
+                    let _ = lv.set_refused_min_mip(0);
+                }
+            }
+        }
+        if let Some(map) = PENDING_DEFERRED_REWRITES.lock().unwrap().as_mut() {
+            map.remove(&tex_raw);
+            if map.is_empty() {
+                PENDING_DEFERRED_REWRITES_ANY.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+        forget_adopted_page_target(tex_raw);
+        LEVEL_STATS[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(tex_obj.refs.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

@@ -114,14 +114,24 @@ pub(super) const ESCALATED_REWRITE_WAIT: std::time::Duration = std::time::Durati
 /// `1 << MAX_ESCALATE_BACKOFF_SHIFT` (500 ms -> 1 s -> 2 s -> 4 s) and resets on any quiet flush.
 pub(super) const ESCALATE_COOLDOWN: std::time::Duration = std::time::Duration::from_millis(500);
 pub(super) const MAX_ESCALATE_BACKOFF_SHIFT: u32 = 3;
-/// Age threshold before the once-per-frame `PresentX` flush escalates from a zero-wait probe to a
-/// bounded `PRESENT_REWRITE_WAIT` so slow GPU frames never starve SRV rewrites indefinitely.
+/// Legacy threshold retained for unit tests in `vram/tests/deferred.rs` that assert 500 ms stays
+/// below `DEFAULT_PRESENT_REWRITE_ESCALATE_MS`; live `PresentX` drains use
+/// [`PRESENT_FAST_REWRITE_ESCALATE_MS`] (200 ms) so newly streamed textures never sit on the 4x4
+/// zero placeholder across rapid camera cuts.
+#[cfg(test)]
 pub(super) const DEFAULT_PRESENT_REWRITE_ESCALATE_MS: u64 = 1500;
-/// Bounded event-driven quiescent drain window at `PresentX` (sufficient for a slow 3D GPU frame
-/// tail to retire cleanly under the writer-fair drain gate instead of timing out repeatedly).
-pub(super) const PRESENT_REWRITE_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
-/// Base minimum interval between escalated `PresentX` quiescent drains (`2 s -> 4 s -> 8 s` on
-/// consecutive timeouts, resetting on any quiet flush).
+/// Active age threshold (200 ms) before `flush_deferred_srv_rewrites_at_present` escalates from
+/// a zero-wait probe to a bounded `PRESENT_REWRITE_WAIT` (`25 ms`) drain (overridden by explicit
+/// `UCL_SRV_REWRITE_ESCALATE_MS`; `0` disables escalation).
+const PRESENT_FAST_REWRITE_ESCALATE_MS: u64 = 200;
+/// Bounded event-driven quiescent drain window at `PresentX` (`<= 25 ms`) so rapid camera cuts
+/// rewrite newly streamed textures promptly without introducing multi-hundred-millisecond stalls.
+pub(super) const PRESENT_REWRITE_WAIT: std::time::Duration = std::time::Duration::from_millis(25);
+/// Base minimum interval between fast `PresentX` quiescent drains (`200 ms -> 400 ms -> 800 ms`
+/// on consecutive timeouts, resetting on any quiet flush).
+const PRESENT_FAST_DRAIN_COOLDOWN: std::time::Duration = std::time::Duration::from_millis(200);
+/// Legacy cooldown retained for `vram/tests/deferred.rs` backoff assertions.
+#[cfg(test)]
 pub(super) const PRESENT_DRAIN_COOLDOWN: std::time::Duration = std::time::Duration::from_millis(2000);
 pub(super) const MAX_PRESENT_BACKOFF_SHIFT: u32 = 2;
 /// Window during which a recent `PresentX` keeps mid-frame submits strictly zero-wait so aged
@@ -176,6 +186,19 @@ fn rewrite_escalate_ms() -> u64 {
     *MS.get_or_init(|| parse_escalate_ms(std::env::var("UCL_SRV_REWRITE_ESCALATE_MS").ok().as_deref()))
 }
 
+fn parse_present_escalate_ms(v: Option<&str>) -> u64 {
+    v.and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(PRESENT_FAST_REWRITE_ESCALATE_MS)
+}
+
+/// `UCL_SRV_REWRITE_ESCALATE_MS` for `PresentX` drains (default 200 ms; explicit env value
+/// overrides, `0` disables escalation).
+fn present_rewrite_escalate_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        parse_present_escalate_ms(std::env::var("UCL_SRV_REWRITE_ESCALATE_MS").ok().as_deref())
+    })
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct EscalateBackoff {
     pub(super) last_escalated: Option<std::time::Instant>,
@@ -194,7 +217,16 @@ static ESCALATE_STATE: Mutex<EscalateBackoff> = Mutex::new(EscalateBackoff {
     consecutive_timeouts: 0,
 });
 
+/// Adaptive cooldown for fast `PresentX` drains (`200 ms -> 400 ms -> 800 ms`).
+fn effective_present_fast_drain_cooldown(consecutive_timeouts: u32) -> std::time::Duration {
+    let shift = consecutive_timeouts.min(MAX_PRESENT_BACKOFF_SHIFT);
+    std::time::Duration::from_millis(
+        (PRESENT_FAST_DRAIN_COOLDOWN.as_millis() as u64).saturating_mul(1u64 << shift),
+    )
+}
+
 /// Adaptive cooldown for escalated `PresentX` drains (`2 s -> 4 s -> 8 s`).
+#[cfg(test)]
 pub(super) fn effective_present_drain_cooldown(consecutive_timeouts: u32) -> std::time::Duration {
     let shift = consecutive_timeouts.min(MAX_PRESENT_BACKOFF_SHIFT);
     std::time::Duration::from_millis((PRESENT_DRAIN_COOLDOWN.as_millis() as u64).saturating_mul(1u64 << shift))
@@ -243,8 +275,76 @@ fn stale_srv_probes_are_throttled_and_do_not_postpone_the_long_drain() {
     ), PRESENT_REWRITE_WAIT);
 }
 
+#[test]
+fn present_fast_drain_escalates_at_200ms_with_bounded_wait_and_env_override() {
+    use std::time::{Duration, Instant};
+    assert_eq!(parse_present_escalate_ms(None), 200);
+    assert_eq!(parse_present_escalate_ms(Some("")), 200);
+    assert_eq!(parse_present_escalate_ms(Some("0")), 0);
+    assert_eq!(parse_present_escalate_ms(Some("750")), 750);
+    assert!(PRESENT_REWRITE_WAIT <= Duration::from_millis(25));
+
+    let t0 = Instant::now();
+    let ms = Duration::from_millis;
+    let mut state = EscalateBackoff::default();
+    assert_eq!(
+        select_present_flush_wait_limit_with_backoff(t0, Some(ms(199)), false, 200, &mut state),
+        Duration::ZERO
+    );
+    assert_eq!(
+        select_present_flush_wait_limit_with_backoff(t0, Some(ms(200)), false, 200, &mut state),
+        PRESENT_REWRITE_WAIT
+    );
+    state.consecutive_timeouts = 1;
+    assert_eq!(
+        select_present_flush_wait_limit_with_backoff(t0 + ms(200), Some(ms(400)), false, 200, &mut state),
+        Duration::ZERO
+    );
+    assert_eq!(
+        select_present_flush_wait_limit_with_backoff(t0 + ms(400), Some(ms(600)), false, 200, &mut state),
+        PRESENT_REWRITE_WAIT
+    );
+    assert_eq!(
+        select_present_flush_wait_limit_with_backoff(t0 + ms(5000), Some(ms(5000)), false, 0, &mut state),
+        Duration::ZERO
+    );
+    assert_eq!(
+        select_present_flush_wait_limit_with_backoff(t0 + ms(5000), None, true, 200, &mut state),
+        FULL_REWRITE_WAIT
+    );
+}
+
+/// Choose the quiescence wait limit for `flush_deferred_srv_rewrites_at_present` with 200 ms
+/// default escalation (overridden by `UCL_SRV_REWRITE_ESCALATE_MS`), `<= 25 ms` bounded drain
+/// window (`PRESENT_REWRITE_WAIT`), and adaptive exponential backoff (`200 ms -> 400 ms -> 800 ms`).
+fn select_present_flush_wait_limit_with_backoff(
+    now: std::time::Instant,
+    oldest_age: Option<std::time::Duration>,
+    full_wait: bool,
+    present_escalate_ms: u64,
+    state: &mut EscalateBackoff,
+) -> std::time::Duration {
+    if full_wait {
+        return FULL_REWRITE_WAIT;
+    }
+    if present_escalate_ms == 0 {
+        return std::time::Duration::ZERO;
+    }
+    let threshold = std::time::Duration::from_millis(present_escalate_ms);
+    if !oldest_age.is_some_and(|age| age >= threshold) {
+        return std::time::Duration::ZERO;
+    }
+    let cooldown = effective_present_fast_drain_cooldown(state.consecutive_timeouts);
+    if state.last_escalated.is_some_and(|prev| now.saturating_duration_since(prev) < cooldown) {
+        return std::time::Duration::ZERO;
+    }
+    state.last_escalated = Some(now);
+    PRESENT_REWRITE_WAIT
+}
+
 /// Choose the quiescence wait limit for a `PresentX` deferred SRV rewrite drain with adaptive
 /// exponential backoff after consecutive timeouts.
+#[cfg(test)]
 pub(super) fn select_present_rewrite_wait_limit_with_backoff(
     now: std::time::Instant,
     oldest_age: Option<std::time::Duration>,
@@ -1488,8 +1588,9 @@ pub(in crate::hle::d3d12x) unsafe fn flush_deferred_srv_rewrites() {
 
 /// Frame-end deferred SRV rewrite drain called once per `PresentX`: probes with zero wait while
 /// pending textures are fresh, and uses an event-driven writer-fair bounded `PRESENT_REWRITE_WAIT`
-/// drain (with backoff on timeout) once the oldest pending texture exceeds
-/// `DEFAULT_PRESENT_REWRITE_ESCALATE_MS` so slow GPU frames never starve SRV rewrites.
+/// (`<= 25 ms`) drain (with backoff on timeout) once the oldest pending texture exceeds
+/// `PRESENT_FAST_REWRITE_ESCALATE_MS` (`200 ms`, overridden by `UCL_SRV_REWRITE_ESCALATE_MS`) so
+/// rapid camera cuts never leave newly streamed textures on the 4x4 zero placeholder for seconds.
 pub(in crate::hle::d3d12x) unsafe fn flush_deferred_srv_rewrites_at_present() {
     LAST_PRESENT_FLUSH_MS.store(srv_rewrite_clock_ms(), std::sync::atomic::Ordering::Release);
     if !PENDING_DEFERRED_REWRITES_ANY.load(std::sync::atomic::Ordering::Acquire) {
@@ -1499,23 +1600,39 @@ pub(in crate::hle::d3d12x) unsafe fn flush_deferred_srv_rewrites_at_present() {
     let Some(oldest_age) = prune_pending_deferred_rewrites_and_oldest(now) else {
         return;
     };
-    let blocked_by_sync =
-        super::super::deferred_queue::has_held_queues() || super::super::list_x::has_armed_gpu_waits();
+    let held_queues = super::super::deferred_queue::has_held_queues();
+    let armed_gpu_waits = super::super::list_x::has_armed_gpu_waits();
+    let blocked_by_sync = held_queues || armed_gpu_waits;
+    let present_escalate_ms = present_rewrite_escalate_ms();
     let limit = if blocked_by_sync {
+        if present_escalate_ms > 0
+            && oldest_age >= std::time::Duration::from_millis(present_escalate_ms)
+        {
+            static SYNC_SKIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = SYNC_SKIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n == 1 || n.is_power_of_two() {
+                crate::xlog_info!(
+                    "D3D12.X: PresentX SRV rewrite drain skipped by sync #{n} age_ms={} held_queues={} armed_gpu_waits={}",
+                    oldest_age.as_millis(),
+                    held_queues,
+                    armed_gpu_waits,
+                );
+            }
+        }
         std::time::Duration::ZERO
     } else {
         let mut state = PRESENT_ESCALATE_STATE.lock().unwrap();
-        select_present_rewrite_wait_limit_with_backoff(
+        select_present_flush_wait_limit_with_backoff(
             now,
             Some(oldest_age),
             full_rewrite_waits(),
-            rewrite_escalate_ms(),
+            present_escalate_ms,
             &mut state,
         )
     };
     let gate_allowed = !blocked_by_sync && srv_rewrite_drain_gate_enabled();
     let probe = if limit.is_zero() && gate_allowed && oldest_age >= std::time::Duration::from_secs(5) {
-        stale_probe_limit(now, oldest_age, rewrite_escalate_ms(), &mut LAST_STALE_PROBE.lock().unwrap())
+        stale_probe_limit(now, oldest_age, present_escalate_ms, &mut LAST_STALE_PROBE.lock().unwrap())
     } else {
         std::time::Duration::ZERO
     };

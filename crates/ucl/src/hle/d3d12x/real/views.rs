@@ -106,23 +106,119 @@ impl TrackedSlotBits {
 
 static TRACKED_SLOTS: TrackedSlotBits = TrackedSlotBits::new();
 
+const STAGING_BUCKET_WORDS: usize = 64;
+const STAGING_BUCKET_MASK: usize = (STAGING_BUCKET_WORDS * 64) - 1;
+
+/// Lock-free conservative 2-hash filter tracking non-shared CPU staging console slots
+/// (`slot.shared_srv == 0`) that may hold a tracked sampled texture SRV in `vram::TRACKED_SRVS`.
+/// Starts empty (`any == false`) so zero-staging paths pay a single atomic load; individual bits
+/// are never cleared so hash collisions can never cause false negatives.
+struct StagingSlotBits {
+    any: AtomicBool,
+    words: [AtomicU64; STAGING_BUCKET_WORDS],
+}
+
+impl StagingSlotBits {
+    const fn new() -> Self {
+        Self {
+            any: AtomicBool::new(false),
+            words: [const { AtomicU64::new(0) }; STAGING_BUCKET_WORDS],
+        }
+    }
+
+    #[inline]
+    fn buckets(generation: u64, k: u32) -> ((usize, u64), (usize, u64)) {
+        let mut h1 = generation.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ (k as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        h1 ^= h1 >> 30;
+        let h2 = h1.wrapping_mul(0x94D0_49BB_1331_11EB) ^ (h1 >> 27);
+        let i1 = (h1 as usize) & STAGING_BUCKET_MASK;
+        let i2 = (h2 as usize) & STAGING_BUCKET_MASK;
+        ((i1 >> 6, 1u64 << (i1 & 63)), (i2 >> 6, 1u64 << (i2 & 63)))
+    }
+
+    #[inline]
+    fn may_have(&self, slot: &super::super::console_heap::Slot) -> bool {
+        if slot.shared_srv != 0 || !self.any.load(Ordering::Acquire) {
+            return false;
+        }
+        let ((w1, m1), (w2, m2)) = Self::buckets(slot.generation, slot.k);
+        (self.words[w1].load(Ordering::Acquire) & m1) != 0
+            && (self.words[w2].load(Ordering::Acquire) & m2) != 0
+    }
+
+    #[inline]
+    fn may_have_run(&self, slot: &super::super::console_heap::Slot, run: u32) -> bool {
+        if slot.shared_srv != 0 || run == 0 || !self.any.load(Ordering::Acquire) {
+            return false;
+        }
+        if run == 1 {
+            return self.may_have(slot);
+        }
+        if run > 256 {
+            return true;
+        }
+        let heap_gen = slot.generation;
+        let base_k = slot.k;
+        (0..run).any(|j| {
+            let ((w1, m1), (w2, m2)) = Self::buckets(heap_gen, base_k + j);
+            (self.words[w1].load(Ordering::Acquire) & m1) != 0
+                && (self.words[w2].load(Ordering::Acquire) & m2) != 0
+        })
+    }
+
+    #[inline]
+    fn mark(&self, slot: &super::super::console_heap::Slot) {
+        if slot.shared_srv != 0 {
+            return;
+        }
+        let ((w1, m1), (w2, m2)) = Self::buckets(slot.generation, slot.k);
+        if (self.words[w1].load(Ordering::Relaxed) & m1) == 0 {
+            self.words[w1].fetch_or(m1, Ordering::Release);
+        }
+        if (self.words[w2].load(Ordering::Relaxed) & m2) == 0 {
+            self.words[w2].fetch_or(m2, Ordering::Release);
+        }
+        if !self.any.load(Ordering::Relaxed) {
+            self.any.store(true, Ordering::Release);
+        }
+    }
+}
+
+static STAGING_TRACKED_SLOTS: StagingSlotBits = StagingSlotBits::new();
+
 #[inline]
 fn slot_may_have_tracked_srv(slot: &super::super::console_heap::Slot) -> bool {
     super::super::vram::srv_tracking_enabled() && TRACKED_SLOTS.may_have(slot)
 }
 
 #[inline]
+fn staging_slot_may_have_tracked_srv(slot: &super::super::console_heap::Slot) -> bool {
+    super::super::vram::srv_tracking_enabled() && STAGING_TRACKED_SLOTS.may_have(slot)
+}
+
+#[inline]
 fn runs_have_any_tracked_slot(runs: &[(super::super::console_heap::Slot, super::super::console_heap::Slot, u32)]) -> bool {
     super::super::vram::srv_tracking_enabled()
-        && runs
-            .iter()
-            .any(|&(d, s, run)| TRACKED_SLOTS.may_have_run(&d, run) || TRACKED_SLOTS.may_have_run(&s, run))
+        && runs.iter().any(|&(d, s, run)| {
+            TRACKED_SLOTS.may_have_run(&d, run)
+                || TRACKED_SLOTS.may_have_run(&s, run)
+                || STAGING_TRACKED_SLOTS.may_have_run(&d, run)
+                || STAGING_TRACKED_SLOTS.may_have_run(&s, run)
+        })
 }
 
 #[inline]
 fn mark_slot_may_have_tracked_srv(slot: &super::super::console_heap::Slot) {
     if super::super::vram::srv_tracking_enabled() {
         TRACKED_SLOTS.mark(slot);
+    }
+}
+
+#[inline]
+fn mark_staging_slot_may_have_tracked_srv(slot: &super::super::console_heap::Slot) {
+    if super::super::vram::srv_tracking_enabled() {
+        STAGING_TRACKED_SLOTS.mark(slot);
     }
 }
 
@@ -243,6 +339,14 @@ struct SlotWriteGuard {
 fn take_tracked_write_if_needed(
     slot: &super::super::console_heap::Slot,
 ) -> Option<super::super::vram::TrackedSrvWriteGuard> {
+    if slot.shared_srv == 0 {
+        if !staging_slot_may_have_tracked_srv(slot) {
+            return None;
+        }
+        let lock = super::super::vram::lock_tracked_srv_write();
+        super::super::vram::clear_tracked_srv(slot);
+        return lock;
+    }
     if !slot_may_have_tracked_srv(slot) {
         return None;
     }
@@ -253,6 +357,13 @@ fn take_tracked_write_if_needed(
 
 #[inline]
 fn begin_untracked_slot_overwrite(slot: &super::super::console_heap::Slot) -> SlotWriteGuard {
+    if slot.shared_srv == 0 {
+        let _tracked_write = take_tracked_write_if_needed(slot);
+        return SlotWriteGuard {
+            _tracked_write,
+            _slot_lock: None,
+        };
+    }
     let (_tracked_write, _slot_lock) = overwrite_slot_if_tracked(
         slot,
         &SLOT_LOCKS,
@@ -878,8 +989,13 @@ unsafe fn copy_console_slots(this: *mut c_void, n: u32, dst: u64, src: u64, ty: 
         }
     }
     let n = runs.as_slice().iter().map(|r| r.2).sum::<u32>();
-    let (mut has_shared_dst, mut has_shared_src, mut has_shared_to_non_shared, mut has_shared_to_shared) =
-        (false, false, false, false);
+    let (
+        mut has_shared_dst,
+        mut has_shared_src,
+        mut has_shared_to_non_shared,
+        mut has_shared_to_shared,
+        mut has_non_shared_to_shared,
+    ) = (false, false, false, false, false);
     let mut stripe_mask = 0u64;
     if !d0.sampler {
         for &(d, s, run) in runs.as_slice() {
@@ -889,6 +1005,7 @@ unsafe fn copy_console_slots(this: *mut c_void, n: u32, dst: u64, src: u64, ty: 
             has_shared_src |= s_sh;
             has_shared_to_non_shared |= !d_sh && s_sh;
             has_shared_to_shared |= d_sh && s_sh;
+            has_non_shared_to_shared |= d_sh && !s_sh;
             if d_sh {
                 add_shared_run_stripes(&mut stripe_mask, &d, run);
             }
@@ -900,9 +1017,9 @@ unsafe fn copy_console_slots(this: *mut c_void, n: u32, dst: u64, src: u64, ty: 
     let has_any_shared = has_shared_dst || has_shared_src;
     // Lock order: SLOT_LOCKS (ascending stripe index) -> TRACKED_SRV_WRITES -> SLOT_WRITES -> MADE.
     let _slot_locks = lock_slot_stripes(stripe_mask);
-    // Non-shared slots and untracked shared slots (verified under the already-held `SLOT_LOCKS`
-    // stripes covering every shared slot in `runs`) skip `TRACKED_SRV_WRITES` and `TRACKED_SRVS`.
-    let any_tracked_slot = has_any_shared && runs_have_any_tracked_slot(runs.as_slice());
+    // Non-shared and untracked shared slots skip `TRACKED_SRV_WRITES` and `TRACKED_SRVS` unless
+    // a slot in `runs` is tracked (either shared or CPU staging).
+    let any_tracked_slot = !d0.sampler && runs_have_any_tracked_slot(runs.as_slice());
     let _tracked_write_lock = any_tracked_slot.then(super::super::vram::lock_tracked_srv_write).flatten();
     let ty = pc_heap_type(ty);
     // Capture source shared-heap indices, resource names, and retirement generations under
@@ -940,11 +1057,18 @@ unsafe fn copy_console_slots(this: *mut c_void, n: u32, dst: u64, src: u64, ty: 
             }
         }
     }
-    let tracking = has_any_shared && super::super::vram::srv_tracking_enabled();
-    // `materialized_shared_deferred_copies` only matches shared->shared copies (`src.shared_srv != 0
-    // && dst.shared_srv != 0`), so staging->shared copies can release `sources` immediately during
-    // `publish_range_for_copy` and skip the `TRACKED_SRVS` scan altogether.
-    let may_republish_direct = tracking && has_shared_to_shared && super::super::vram::any_deferred();
+    let tracking = !d0.sampler && (has_any_shared || any_tracked_slot) && super::super::vram::srv_tracking_enabled();
+    // `materialized_shared_deferred_copies` matches shared->shared deferred copies AND tracked
+    // staging->shared copies whose target has an active mip clamp (or staging created clamped),
+    // so untracked staging->shared copies still release `sources` immediately during
+    // `publish_range_for_copy`.
+    let has_tracked_staging_to_shared = has_non_shared_to_shared
+        && runs.as_slice().iter().any(|&(d, s, run)| {
+            d.shared_srv != 0 && s.shared_srv == 0 && STAGING_TRACKED_SLOTS.may_have_run(&s, run)
+        });
+    let may_republish_direct = tracking
+        && ((has_shared_to_shared && super::super::vram::any_deferred())
+            || has_tracked_staging_to_shared);
     if d0.shared_srv != 0 || has_shared_dst {
         super::super::console_heap::publish_range_for_copy(&d0, n, &mut sources, may_republish_direct);
     }
@@ -984,11 +1108,19 @@ unsafe fn copy_console_slots(this: *mut c_void, n: u32, dst: u64, src: u64, ty: 
         }
         #[cfg(test)]
         srv_tests::observe_pre_copy_tracked_srvs_in_flight();
-        let any_tracked_src = copies.iter().any(|(s, ..)| slot_may_have_tracked_srv(s));
+        let any_tracked_src = copies.iter().any(|(s, ..)| {
+            if s.shared_srv != 0 {
+                slot_may_have_tracked_srv(s)
+            } else {
+                staging_slot_may_have_tracked_srv(s)
+            }
+        });
         if any_tracked_src {
             for (_, d, _, _) in copies {
                 if d.shared_srv != 0 {
                     mark_slot_may_have_tracked_srv(d);
+                } else {
+                    mark_staging_slot_may_have_tracked_srv(d);
                 }
             }
         }
@@ -1707,12 +1839,26 @@ unsafe fn dev_create_srv_inner(
                     && super::super::vram::local_budget_any_active()))
                 && super::super::vram::is_placed_texture(res as usize))
             || view_at::tracks_resource(res as usize));
-    let mut tracked_write_lock = if is_bvh || buf_delta_null || !may_track_res || slot.shared_srv == 0 {
+    let may_track_staging = slot.shared_srv == 0
+        && !res.is_null()
+        && !is_bvh
+        && !buf_delta_null
+        && is_texture_srv_desc(desc)
+        && (may_track_res || materialized_res.is_some());
+    let mut tracked_write_lock = if is_bvh
+        || buf_delta_null
+        || (slot.shared_srv != 0 && !may_track_res)
+        || (slot.shared_srv == 0 && !may_track_staging)
+    {
         take_tracked_write_if_needed(&slot)
     } else {
         let lock = super::super::vram::lock_tracked_srv_write();
-        if slot_may_have_tracked_srv(&slot) {
-            clear_tracked_srv_in_slot(&slot);
+        if slot.shared_srv != 0 {
+            if slot_may_have_tracked_srv(&slot) {
+                clear_tracked_srv_in_slot(&slot);
+            }
+        } else if staging_slot_may_have_tracked_srv(&slot) {
+            super::super::vram::clear_tracked_srv(&slot);
         }
         lock
     };
@@ -1825,6 +1971,14 @@ unsafe fn dev_create_srv_inner(
                     }
                     lock
                 };
+            } else if may_track_staging {
+                let lock = super::super::vram::lock_tracked_srv_write();
+                if staging_slot_may_have_tracked_srv(&slot) {
+                    super::super::vram::clear_tracked_srv(&slot);
+                }
+                tracked_write_lock = lock;
+            } else {
+                tracked_write_lock = take_tracked_write_if_needed(&slot);
             }
             materialized_res = super::super::vram::materialized_resource(res as usize);
             castable_fmt = super::super::vram::castable_alias_format(res as usize);
@@ -1939,15 +2093,19 @@ unsafe fn dev_create_srv_inner(
             let keep_lazy_refused = super::super::vram::should_track_lazy_srv_for_refused_clamp(
                 materialized_res.as_ref().map_or(res as usize, |r| r.as_raw() as usize),
             );
+            let need_track_res = known_view_at
+                || deferred_track
+                || refused_mip_track
+                || keep_lazy_refused
+                || view_at::tracks_resource(res as usize)
+                || (super::super::vram::budget_evict_enabled()
+                    && super::super::vram::is_placed_texture(res as usize));
             let need_track = slot.shared_srv != 0
                 && super::super::vram::srv_tracking_enabled()
-                && (known_view_at
-                    || deferred_track
-                    || refused_mip_track
-                    || keep_lazy_refused
-                    || view_at::tracks_resource(res as usize)
-                    || (super::super::vram::budget_evict_enabled()
-                        && super::super::vram::is_placed_texture(res as usize)));
+                && need_track_res;
+            let need_track_staging = slot.shared_srv == 0
+                && super::super::vram::srv_tracking_enabled()
+                && (need_track_res || materialized_res.is_some());
             if need_track {
                 mark_slot_may_have_tracked_srv(&slot);
                 if super::super::vram::track_srv_with_lease(
@@ -1962,6 +2120,22 @@ unsafe fn dev_create_srv_inner(
                     if let Some(l) = lease.as_mut() {
                         l.disarm();
                     }
+                }
+            } else if need_track_staging {
+                mark_staging_slot_may_have_tracked_srv(&slot);
+                let _ = super::super::vram::track_srv_with_lease(
+                    this as usize,
+                    res as usize,
+                    &slot,
+                    tracked_view_desc.as_ref().copied(),
+                    t,
+                    false,
+                    false,
+                );
+                // Keep Layer 4B fail-closed untracked pin on the materialized backing too in case
+                // the title copies CPU staging memory without calling `CopyDescriptors`.
+                if let Some(ref real) = materialized_res {
+                    mark_vram_untracked_srv(real.as_raw() as usize);
                 }
             } else {
                 // Fail-closed pin: this texture SRV escaped `TRACKED_SRVS` (e.g. non-shared slot,

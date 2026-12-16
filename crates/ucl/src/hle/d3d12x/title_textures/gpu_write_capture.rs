@@ -170,6 +170,12 @@ pub(in crate::hle::d3d12x) struct PendingRemapLifetimeGuard(
 /// when local VRAM hovers above `UCL_LOCAL_BUDGET` even though `TilePool` has free tiles.
 pub(super) const SMALL_LEVEL_RETRY_MAX_BYTES: usize = 256 << 10;
 
+/// Maximum incremental tile count (`64 * 64 KiB = 4 MiB`) eligible for free-tile promotion of a
+/// large (`> 256 KiB`) partial-mip texture (`!unmapped_coarse`) whose next-finer unmapped mip
+/// group (`coarsest_tiles`) fits in cooled/free `TilePool` tiles while local VRAM hovers near or
+/// above `UCL_LOCAL_BUDGET`.
+pub(super) const PARTIAL_LEVEL_RETRY_MAX_FREE_TILES: usize = 64;
+
 /// Maximum refused level-paged textures drained per retry wave so a budget-open edge never floods
 /// the next frame's upload round with hundreds of simultaneous refusals or stalls.
 pub(super) const LEVEL_RETRY_MAX_PER_WAVE: usize = 32;
@@ -180,8 +186,10 @@ pub(super) const LEVEL_RETRY_MAX_TILES_PER_WAVE: usize = 512;
 
 /// Entry in `PENDING_LEVEL_RETRIES`: resource registration generation, small-retry eligibility,
 /// coarsest-unmapped priority (`finest_mapped_mip() == None`, solid black until coarse mips map),
-/// total tile count (`ceil(size_bytes / 64 KiB)`, min 1), actual coarsest-group tile count needed
-/// to recover past `finest_mapped_mip() == None`, and monotonic insertion sequence for FIFO drain.
+/// total tile count (`ceil(size_bytes / 64 KiB)`, min 1), actual tile count of the coarsest
+/// refused/skipped mip group needed to make forward progress (for `unmapped_coarse`, to recover
+/// past `finest_mapped_mip() == None`; for large partial-mip entries, to promote the next-finer
+/// unmapped mip group incrementally on free pool tiles), and monotonic insertion sequence for FIFO drain.
 #[derive(Clone, Copy)]
 struct PendingLevelRetry {
     generation: u64,
@@ -200,6 +208,8 @@ impl PendingLevelRetry {
             Some(self.coarsest_tiles.max(1))
         } else if self.small {
             Some(self.tiles.max(1))
+        } else if self.coarsest_tiles > 0 && self.coarsest_tiles <= PARTIAL_LEVEL_RETRY_MAX_FREE_TILES {
+            Some(self.coarsest_tiles)
         } else {
             None
         }
@@ -345,7 +355,7 @@ pub(super) fn note_level_map_refused_with_priority(
     let coarsest_tiles = if unmapped_coarse {
         if coarsest_tiles > 0 { coarsest_tiles } else { tiles }
     } else {
-        0
+        coarsest_tiles
     };
     let seq = LEVEL_RETRY_SEQ.fetch_add(1, Ordering::Relaxed);
     {
@@ -1253,5 +1263,53 @@ mod level_retry_wave_tests {
         let wave2 = drain_level_retry_wave(&mut pl, LEVEL_RETRY_MAX_PER_WAVE, 4, true);
         assert_eq!(wave2, vec![(0xD001, 1)]);
         assert!(pl.is_empty());
+    }
+
+    #[test]
+    fn free_tile_wave_promotes_large_partial_mips_incrementally_after_coarse_and_small() {
+        // 1. Bounded `free_tile_cost()` for > 256 KiB partial-mip entries (`!unmapped_coarse && !small`).
+        let partial_4 = mk(1, false, false, 32, 4, 1);
+        let partial_16 = mk(2, false, false, 64, 16, 2);
+        let partial_cap = mk(3, false, false, 128, PARTIAL_LEVEL_RETRY_MAX_FREE_TILES, 3);
+        let partial_over = mk(4, false, false, 256, PARTIAL_LEVEL_RETRY_MAX_FREE_TILES + 1, 4);
+        let partial_zero = mk(5, false, false, 64, 0, 5);
+        assert_eq!(partial_4.free_tile_cost(), Some(4));
+        assert_eq!(partial_16.free_tile_cost(), Some(16));
+        assert_eq!(partial_cap.free_tile_cost(), Some(PARTIAL_LEVEL_RETRY_MAX_FREE_TILES));
+        assert_eq!(partial_over.free_tile_cost(), None);
+        assert_eq!(partial_zero.free_tile_cost(), None);
+
+        // 2. Priority ordering: unmapped_coarse first, then small, then bounded large partials
+        //    (without head-of-line blocking smaller large-partial entries).
+        let mut pl = BTreeMap::new();
+        pl.insert(0xE001, mk(1, false, false, 64, 16, 1)); // large partial (oldest, 16-tile next mip)
+        pl.insert(0xE002, mk(2, false, false, 32, 4, 2)); // large partial (newer, 4-tile next mip)
+        pl.insert(0xE003, mk(3, true, false, 2, 0, 3)); // small partial (2 tiles)
+        pl.insert(0xE004, mk(4, false, true, 64, 1, 4)); // unmapped_coarse (1 tile)
+        pl.insert(0xE005, partial_over); // > 64-tile next mip: waits for budget-open edge
+
+        // With 7 free tiles: drains 1-tile coarse + 2-tile small + 4-tile large partial (skipping
+        // the 16-tile older partial instead of head-of-line blocking the 4-tile one).
+        let wave1 = drain_level_retry_wave(&mut pl, LEVEL_RETRY_MAX_PER_WAVE, 7, true);
+        assert_eq!(wave1, vec![(0xE004, 4), (0xE003, 3), (0xE002, 2)]);
+        assert!(pl.contains_key(&0xE001));
+        assert!(pl.contains_key(&0xE005));
+
+        // With 16 free tiles: 16-tile large partial promotes cleanly; >64-tile entry still waits.
+        let wave2 = drain_level_retry_wave(&mut pl, LEVEL_RETRY_MAX_PER_WAVE, 16, true);
+        assert_eq!(wave2, vec![(0xE001, 1)]);
+        assert_eq!(pl.len(), 1);
+        assert!(pl.contains_key(&0xE005));
+
+        // 3. Re-refusal on a large partial preserves its earlier `seq` while updating incremental
+        //    `coarsest_tiles` to the next finer mip group (e.g. 4 tiles -> 16 tiles).
+        let mut pl2 = BTreeMap::new();
+        insert_level_retry(&mut pl2, 0xE100, mk(7, false, false, 64, 4, 10));
+        insert_level_retry(&mut pl2, 0xE101, mk(8, false, false, 64, 4, 11));
+        insert_level_retry(&mut pl2, 0xE100, mk(7, false, false, 64, 16, 12));
+        assert_eq!(pl2[&0xE100].seq, 10);
+        assert_eq!(pl2[&0xE100].free_tile_cost(), Some(16));
+        assert_eq!(drain_level_retry_wave(&mut pl2, 1, 4, true), vec![(0xE101, 8)]);
+        assert_eq!(drain_level_retry_wave(&mut pl2, 1, 16, true), vec![(0xE100, 7)]);
     }
 }

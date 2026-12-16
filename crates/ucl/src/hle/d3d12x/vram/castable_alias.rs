@@ -1811,6 +1811,15 @@ fn reconcile_castable_multisub_all(
                     list_state.insert(list_sub_key(primary_raw, i), after);
                 }
             }
+            record_list_transition(
+                list_transitions,
+                primary,
+                primary_res,
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                after,
+                after,
+                true,
+            );
         }
         return CastableBarrierExpandedAction::Skip { need_uav_flush };
     }
@@ -2183,8 +2192,19 @@ pub(in crate::hle::d3d12x) unsafe fn reconcile_castable_transition_expanded_with
     if before == after {
         if is_begin {
             pending_splits.insert(split_key, CastableSplitState::Skipped);
-        } else if before != cur {
-            list_state.insert(state_key, after);
+        } else {
+            if before != cur {
+                list_state.insert(state_key, after);
+            }
+            record_list_transition(
+                list_transitions,
+                primary,
+                primary_res,
+                sub,
+                after,
+                after,
+                true,
+            );
         }
         return CastableBarrierExpandedAction::Skip { need_uav_flush };
     }
@@ -3921,5 +3941,112 @@ mod tests {
             assert_eq!(info4, CastableBarrierInfo::default());
         }
         assert_eq!(h.refs(), 1);
+    }
+
+    #[test]
+    fn non_begin_skip_records_state_assertion_for_pre_list_fixup_after_direct_close() {
+        let rt_uav = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+
+        // 1. Single-subresource primary:
+        //    List A moves COMMON (0) -> PIXEL_SHADER_RESOURCE (0x80). Before List A closes, List B
+        //    records a non-`is_begin` `Skip` (`0x80 -> 0x80`). List A then closes (normalizing
+        //    `0x80 -> COMMON`) and commits `exec_state = COMMON`. List B MUST have recorded a
+        //    state-assertion `CastableListTransition` so submit-time fixup transitions `0 -> 0x80`.
+        let desc1 = tex2d_desc(128, 128, 1, 1, DXGI_FORMAT_R32_UINT, rt_uav);
+        let h1 = FakePrimaryHarness::new(&desc1, 0);
+        unsafe {
+            let (mut st_a, mut sp_a, mut tr_a) = (HashMap::new(), HashMap::new(), Vec::new());
+            let (mut st_b, mut sp_b, mut tr_b) = (HashMap::new(), HashMap::new(), Vec::new());
+            let (mut st_s, mut sp_s, mut tr_s) = (HashMap::new(), HashMap::new(), Vec::new());
+
+            let act_a = reconcile_castable_transition_expanded_with_target(
+                h1.target(false), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, 0, 0x80, 0, true,
+                &mut st_a, &mut sp_a, &mut tr_a,
+            );
+            assert!(matches!(act_a, CastableBarrierExpandedAction::Emit { before: 0, after: 0x80, .. }));
+
+            // Control: `SPLIT_BEGIN_ONLY` Skip must NOT emit a state-assertion transition.
+            let act_split = reconcile_castable_transition_expanded_with_target(
+                h1.target(true), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, 0x80, 0x80, SPLIT_BEGIN_ONLY, true,
+                &mut st_s, &mut sp_s, &mut tr_s,
+            );
+            assert_eq!(act_split, CastableBarrierExpandedAction::Skip { need_uav_flush: false });
+            assert!(tr_s.is_empty());
+
+            // Non-`is_begin` Skip on List B MUST emit a state-assertion `(0x80 -> 0x80)` entry.
+            let act_b = reconcile_castable_transition_expanded_with_target(
+                h1.target(true), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, 0x80, 0x80, 0, true,
+                &mut st_b, &mut sp_b, &mut tr_b,
+            );
+            assert_eq!(act_b, CastableBarrierExpandedAction::Skip { need_uav_flush: false });
+            assert_eq!(tr_b.len(), 1);
+            assert_eq!((tr_b[0].expected_before, tr_b[0].final_after), (0x80, 0x80));
+
+            // List A closes and resets the resource back to COMMON (0).
+            let close_a = finalize_castable_direct_close(&mut st_a, &sp_a, &mut tr_a);
+            assert_eq!(close_a.len(), 1);
+            assert_eq!(close_a[0].2, 0x80);
+            let mut carried = HashMap::new();
+            apply_carried_after_list(&tr_a, &mut carried);
+
+            // Submit-time fixup for List B sees `actual = COMMON (0) != expected_before = 0x80`.
+            let (fixups_b, need_uav_b) = compute_fixups_for_list(&tr_b, &carried, true);
+            assert!(!need_uav_b);
+            assert_eq!(fixups_b.len(), 1);
+            assert_eq!((fixups_b[0].2, fixups_b[0].3), (0, 0x80));
+
+            drop(fixups_b);
+            drop(close_a);
+            drop(carried);
+            drop(tr_a);
+            drop(tr_b);
+            drop(tr_s);
+        }
+        assert_eq!(h1.refs(), 1);
+
+        // 2. Multi-subresource `ALL_SUBRESOURCES` non-`is_begin` Skip:
+        //    List A transitions all 4 mips `0 -> 0x80`, List B hits `ALL_SUBRESOURCES` Skip `0x80 -> 0x80`,
+        //    List A closes back to COMMON (0), and submit-time fixup for List B emits ONE coalesced
+        //    `ALL_SUBRESOURCES 0 -> 0x80` pre-list fixup.
+        let desc4 = tex2d_desc(256, 256, 1, 4, DXGI_FORMAT_R32_UINT, rt_uav);
+        let h4 = FakePrimaryHarness::new(&desc4, 0);
+        unsafe {
+            let (mut st_a, mut sp_a, mut tr_a) = (HashMap::new(), HashMap::new(), Vec::new());
+            let (mut st_b, mut sp_b, mut tr_b) = (HashMap::new(), HashMap::new(), Vec::new());
+
+            let _ = reconcile_castable_transition_expanded_with_target(
+                h4.target(false), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, 0, 0x80, 0, true,
+                &mut st_a, &mut sp_a, &mut tr_a,
+            );
+            let act_b = reconcile_castable_transition_expanded_with_target(
+                h4.target(true), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, 0x80, 0x80, 0, true,
+                &mut st_b, &mut sp_b, &mut tr_b,
+            );
+            assert_eq!(act_b, CastableBarrierExpandedAction::Skip { need_uav_flush: false });
+            assert_eq!(tr_b.len(), 1);
+            let multi = tr_b[0].multi.as_ref().expect("multi-sub state assertion");
+            assert_eq!(multi.expected_before, vec![Some(0x80); 4]);
+            assert_eq!(multi.final_after, vec![Some(0x80); 4]);
+
+            let close_a = finalize_castable_direct_close(&mut st_a, &sp_a, &mut tr_a);
+            assert_eq!(close_a.len(), 1);
+            let mut carried = HashMap::new();
+            apply_carried_after_list(&tr_a, &mut carried);
+
+            let (fixups_b, need_uav_b) = compute_fixups_for_list(&tr_b, &carried, true);
+            assert!(!need_uav_b);
+            assert_eq!(fixups_b.len(), 1);
+            assert_eq!(
+                (fixups_b[0].1, fixups_b[0].2, fixups_b[0].3),
+                (D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, 0, 0x80)
+            );
+
+            drop(fixups_b);
+            drop(close_a);
+            drop(carried);
+            drop(tr_a);
+            drop(tr_b);
+        }
+        assert_eq!(h4.refs(), 1);
     }
 }

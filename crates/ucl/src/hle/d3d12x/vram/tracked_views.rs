@@ -417,6 +417,22 @@ pub(super) struct TrackedSrv {
     pub(super) words: [u32; 8],
 }
 
+/// Lightweight metadata for a sampled texture SRV created in a non-shared CPU staging console
+/// descriptor heap (`slot.shared_srv == 0`). When `CopyDescriptors` copies a staging slot into a
+/// shader-visible shared heap, this promotes the destination into `TrackedSrvs::by_slot` and lets
+/// `copy_console_slots` apply active mip clamping immediately instead of copying an unclamped (or
+/// stale-clamped) staging PC descriptor into `GLOBAL`.
+#[derive(Clone, Copy)]
+pub(super) struct StagingSrv {
+    pub(super) resource: usize,
+    pub(super) desc: Option<D3D12_SHADER_RESOURCE_VIEW_DESC>,
+    pub(super) words: [u32; 8],
+    /// True if the staging descriptor's PC SRV was created while clamped (or copied from a shared
+    /// slot that may have been clamped/rewritten), so promoting it into a shader-visible slot must
+    /// re-create the PC SRV at `dst` with current clamp state even if `refused_min_mip` is now `0`.
+    pub(super) may_be_clamped: bool,
+}
+
 /// Compact slot set for `TrackedSrvs::by_resource`: avoids a `HashSet` heap allocation for the
 /// common single-view-per-resource case while scaling to O(1) insert/remove for multi-view ones.
 enum SlotSet {
@@ -479,6 +495,11 @@ pub(super) struct TrackedSrvs {
     by_resource: HashMap<usize, SlotSet>,
     /// Exact reverse index: heap_generation -> tracked slots in that heap (`O(ended)` heap retirement).
     by_heap: HashMap<u64, HashSet<SrvSlot>>,
+    /// Lightweight metadata for sampled texture SRVs in non-shared CPU staging heaps
+    /// (`slot.shared_srv == 0`), promoted into `by_slot` on `CopyDescriptors` to a shared heap.
+    pub(super) staging_by_slot: HashMap<SrvSlot, StagingSrv>,
+    staging_by_resource: HashMap<usize, SlotSet>,
+    staging_by_heap: HashMap<u64, HashSet<SrvSlot>>,
 }
 
 impl TrackedSrvs {
@@ -504,6 +525,35 @@ impl TrackedSrvs {
         Self::unlink_from_resource(&mut self.by_resource, entry.resource, slot);
         Self::unlink_from_heap(&mut self.by_heap, slot);
         Some(entry)
+    }
+
+    pub(super) fn remove_staging_slot(&mut self, slot: &SrvSlot) -> Option<StagingSrv> {
+        let entry = self.staging_by_slot.remove(slot)?;
+        Self::unlink_from_resource(&mut self.staging_by_resource, entry.resource, slot);
+        Self::unlink_from_heap(&mut self.staging_by_heap, slot);
+        Some(entry)
+    }
+
+    fn insert_staging_slot(&mut self, slot: SrvSlot, entry: StagingSrv) {
+        debug_assert!(!self.staging_by_slot.contains_key(&slot));
+        let resource = entry.resource;
+        self.staging_by_slot.insert(slot, entry);
+        match self.staging_by_resource.entry(resource) {
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert(SlotSet::One(slot));
+            }
+            std::collections::hash_map::Entry::Occupied(mut o) => {
+                o.get_mut().insert(slot);
+            }
+        }
+        self.staging_by_heap.entry(slot.heap_generation).or_default().insert(slot);
+    }
+
+    pub(super) fn write_staging(&mut self, slot: SrvSlot, entry: Option<StagingSrv>) {
+        self.remove_staging_slot(&slot);
+        if let Some(entry) = entry {
+            self.insert_staging_slot(slot, entry);
+        }
     }
 
     /// O(1) check for whether any tracked shared-heap SRV currently names `resource`.
@@ -625,35 +675,56 @@ impl TrackedSrvs {
         device: usize,
         copies: &[(SrvSlot, u64, u64, u32, SrvSlot, bool, bool, [u32; 8], [u32; 8])],
     ) -> (Vec<(usize, isize)>, Vec<(usize, super::super::real::ViewAtPinFlags)>) {
+        #[derive(Clone, Copy)]
+        enum CopySource {
+            Shared(TrackedSrv),
+            Staging(StagingSrv),
+        }
         let sources: Vec<_> = copies
             .iter()
-            .map(|(src, _, _, _, _, src_shared, ..)| src_shared.then(|| self.by_slot.get(src).copied()).flatten())
+            .map(|(src, _, _, _, _, src_shared, ..)| {
+                if *src_shared {
+                    self.by_slot.get(src).copied().map(CopySource::Shared)
+                } else {
+                    self.staging_by_slot.get(src).copied().map(CopySource::Staging)
+                }
+            })
             .collect();
         let mut deltas: HashMap<usize, isize> = HashMap::new();
         let mut pins: Vec<(usize, super::super::real::ViewAtPinFlags)> = Vec::new();
         for ((_, pc_srv, shared_srv, index, dst, src_shared, dst_shared, source_words, destination_words), source) in
             copies.iter().zip(sources)
         {
-            let matching_source = source.filter(|entry| entry.words == *source_words);
-            if let Some(entry) = source {
-                if matching_source.is_none() {
-                    // Source slot was tracked for `entry.resource`, but its console words no
-                    // longer match (raw in-place overwrite). `copy_console_slots` already copied
-                    // and published the PC descriptor of `entry.resource` into `dst` without
-                    // tracking `dst`: pin `RAW_OVERWRITE` so sweep never releases `entry.resource`.
-                    pins.push((entry.resource, super::super::real::ViewAtPinFlags::RAW_OVERWRITE));
-                } else if *src_shared && !*dst_shared {
-                    pins.push((entry.resource, super::super::real::ViewAtPinFlags::COPY_NON_SHARED));
+            let matched: Option<(usize, Option<D3D12_SHADER_RESOURCE_VIEW_DESC>, bool)> = match source {
+                Some(CopySource::Shared(entry)) => {
+                    if entry.words != *source_words {
+                        // Source slot was tracked for `entry.resource`, but its console words no
+                        // longer match (raw in-place overwrite). `copy_console_slots` already copied
+                        // and published the PC descriptor of `entry.resource` into `dst` without
+                        // tracking `dst`: pin `RAW_OVERWRITE` so sweep never releases `entry.resource`.
+                        pins.push((entry.resource, super::super::real::ViewAtPinFlags::RAW_OVERWRITE));
+                        None
+                    } else {
+                        if *src_shared && !*dst_shared {
+                            pins.push((entry.resource, super::super::real::ViewAtPinFlags::COPY_NON_SHARED));
+                        }
+                        Some((entry.resource, entry.desc, true))
+                    }
                 }
-            }
+                Some(CopySource::Staging(entry)) => (entry.words == *source_words)
+                    .then_some((entry.resource, entry.desc, entry.may_be_clamped)),
+                None => None,
+            };
             let entry = (*dst_shared).then(|| {
-                matching_source.map(|mut entry| {
-                    entry.device = device;
-                    entry.pc_srv = *pc_srv;
-                    entry.shared_srv = *shared_srv;
-                    entry.index = *index;
-                    entry.words = *destination_words;
-                    entry
+                matched.map(|(resource, desc, _)| TrackedSrv {
+                    generation: 0,
+                    device,
+                    resource,
+                    pc_srv: *pc_srv,
+                    shared_srv: *shared_srv,
+                    index: *index,
+                    desc,
+                    words: *destination_words,
                 })
             }).flatten();
             let (removed, inserted) = self.write_with_delta(*dst, entry);
@@ -664,6 +735,15 @@ impl TrackedSrvs {
                 if let Some(new_r) = inserted {
                     *deltas.entry(new_r).or_insert(0) += 1;
                 }
+            }
+            if !*dst_shared {
+                let staging_entry = matched.map(|(resource, desc, may_be_clamped)| StagingSrv {
+                    resource,
+                    desc,
+                    words: *destination_words,
+                    may_be_clamped,
+                });
+                self.write_staging(*dst, staging_entry);
             }
         }
         let net_deltas = deltas.into_iter().filter(|&(_, d)| d != 0).collect();
@@ -685,8 +765,15 @@ impl TrackedSrvs {
         let _ = self.copy_range_with_effects(device, &adapted);
     }
 
-    /// `O(ended)` heap reclamation via `by_heap` reverse index (never scans unrelated live slots).
+    /// `O(ended)` heap reclamation via `by_heap` / `staging_by_heap` reverse indices (never scans unrelated live slots).
     pub(super) fn forget_heap_with_deltas(&mut self, generation: u64) -> Vec<(usize, isize)> {
+        if let Some(staging_slots) = self.staging_by_heap.remove(&generation) {
+            for slot in staging_slots {
+                if let Some(entry) = self.staging_by_slot.remove(&slot) {
+                    Self::unlink_from_resource(&mut self.staging_by_resource, entry.resource, &slot);
+                }
+            }
+        }
         let Some(slots) = self.by_heap.remove(&generation) else {
             return Vec::new();
         };
@@ -700,8 +787,16 @@ impl TrackedSrvs {
         deltas.into_iter().filter(|&(_, d)| d != 0).collect()
     }
 
-    /// `O(ended)` resource reclamation via `by_resource` reverse index (never scans all live SRVs).
+    /// `O(ended)` resource reclamation via `by_resource` / `staging_by_resource` reverse indices (never scans all live SRVs).
     pub(super) fn forget_resource_with_delta(&mut self, resource: usize) -> isize {
+        if let Some(staging_slots) = self.staging_by_resource.remove(&resource) {
+            staging_slots.for_each(|slot| {
+                if let Some(entry) = self.staging_by_slot.remove(&slot) {
+                    debug_assert_eq!(entry.resource, resource);
+                    Self::unlink_from_heap(&mut self.staging_by_heap, &slot);
+                }
+            });
+        }
         let Some(slots) = self.by_resource.remove(&resource) else {
             return 0;
         };
@@ -747,6 +842,25 @@ impl TrackedSrvs {
             }
         }
         assert_eq!(self.by_heap, heap_slots, "by_heap mismatch");
+
+        let mut st_res_slots: HashMap<usize, HashSet<SrvSlot>> = HashMap::new();
+        let mut st_heap_slots: HashMap<u64, HashSet<SrvSlot>> = HashMap::new();
+        for (&slot, entry) in &self.staging_by_slot {
+            st_res_slots.entry(entry.resource).or_default().insert(slot);
+            st_heap_slots.entry(slot.heap_generation).or_default().insert(slot);
+        }
+        assert_eq!(self.staging_by_resource.len(), st_res_slots.len(), "staging_by_resource key count mismatch");
+        for (res, expected) in &st_res_slots {
+            match self.staging_by_resource.get(res) {
+                Some(SlotSet::One(s)) => {
+                    assert_eq!(expected.len(), 1);
+                    assert!(expected.contains(s));
+                }
+                Some(SlotSet::Many(set)) => assert_eq!(set, expected),
+                None => panic!("missing resource {res:#x} in staging_by_resource"),
+            }
+        }
+        assert_eq!(self.staging_by_heap, st_heap_slots, "staging_by_heap mismatch");
     }
 
     /// Apply raw-memory observations made without this lock. A concurrent tracked overwrite has
@@ -780,6 +894,8 @@ impl TrackedSrvs {
 }
 
 pub(super) static TRACKED_SRVS: Mutex<Option<TrackedSrvs>> = Mutex::new(None);
+/// Live count of tracked non-shared CPU staging SRVs in global `TRACKED_SRVS` for O(1) fast paths.
+static STAGING_SRV_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 pub(super) static TRACKED_SRV_WRITES: Mutex<()> = Mutex::new(());
 static TRACKED_SRV_LIFETIMES: Mutex<()> = Mutex::new(());
 
@@ -826,10 +942,35 @@ pub(in crate::hle::d3d12x) fn track_srv_with_lease(
     let texture_view = desc.is_none_or(|v| {
         v.ViewDimension != D3D12_SRV_DIMENSION_BUFFER && v.ViewDimension != D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE
     });
-    if !srv_tracking_enabled() || slot.shared_srv == 0 {
+    if !srv_tracking_enabled() {
         if resource != 0 && texture_view {
             mark_untracked_srv(resource);
         }
+        return false;
+    }
+    if slot.shared_srv == 0 {
+        if resource != 0 && texture_view {
+            // Keep Layer 4B fail-closed pin: non-shared staging memory cannot be rewritten in-place
+            // if copied via raw CPU memory copy instead of `CopyDescriptors`.
+            mark_untracked_srv(resource);
+        }
+        let entry = (resource != 0
+            && texture_view
+            && (known_view_at || tracks_srvs_of(resource) || is_deferred(resource)))
+        .then(|| {
+            let real_key = materialized_resource(resource).map_or(resource, |r| r.as_raw() as usize);
+            let may_be_clamped = target_has_active_mip_clamp_or_pressure(real_key);
+            StagingSrv {
+                resource,
+                desc,
+                words,
+                may_be_clamped,
+            }
+        });
+        let mut guard = TRACKED_SRVS.lock().unwrap();
+        let tracked = guard.get_or_insert_with(Default::default);
+        tracked.write_staging(SrvSlot::of(slot), entry);
+        STAGING_SRV_COUNT.store(tracked.staging_by_slot.len(), std::sync::atomic::Ordering::Release);
         return false;
     }
     let entry = (resource != 0 && texture_view && (known_view_at || tracks_srvs_of(resource))).then_some(TrackedSrv {
@@ -880,7 +1021,13 @@ pub(super) fn track_srv(
 pub(in crate::hle::d3d12x) fn clear_tracked_srv(slot: &super::super::console_heap::Slot) {
     if srv_tracking_enabled() {
         let mut guard = TRACKED_SRVS.lock().unwrap();
-        let (removed, _) = guard.get_or_insert_with(Default::default).write_with_delta(SrvSlot::of(slot), None);
+        let tracked = guard.get_or_insert_with(Default::default);
+        if slot.shared_srv == 0 {
+            tracked.write_staging(SrvSlot::of(slot), None);
+            STAGING_SRV_COUNT.store(tracked.staging_by_slot.len(), std::sync::atomic::Ordering::Release);
+            return;
+        }
+        let (removed, _) = tracked.write_with_delta(SrvSlot::of(slot), None);
         if let Some(old_r) = removed {
             super::super::real::view_at_apply_srv_effects(&[(old_r, -1)], &[]);
         }
@@ -920,7 +1067,9 @@ pub(in crate::hle::d3d12x) fn copy_tracked_srvs(
         })
         .collect();
     let mut guard = TRACKED_SRVS.lock().unwrap();
-    let (deltas, pins) = guard.get_or_insert_with(Default::default).copy_range_with_effects(device, &copies);
+    let tracked = guard.get_or_insert_with(Default::default);
+    let (deltas, pins) = tracked.copy_range_with_effects(device, &copies);
+    STAGING_SRV_COUNT.store(tracked.staging_by_slot.len(), std::sync::atomic::Ordering::Release);
     for &(res, _) in &pins {
         mark_untracked_srv(res);
     }
@@ -952,14 +1101,20 @@ pub(in crate::hle::d3d12x) fn untracked_deferred_copies(
     found.into_iter().filter(|&(_, resource, _)| is_deferred(resource)).collect()
 }
 
-/// Shared-heap copies whose tracked source slot names a deferred placeholder that already has its
-/// real resource. Read before `copy_tracked_srvs` updates destination entries so overlapping ranges
-/// inspect the pre-copy source metadata; the caller writes the real view to `dst.pc_srv` and
-/// republishes the shared slot while still holding `TRACKED_SRV_WRITES`.
+/// Shared-heap copies whose tracked source slot either:
+/// - names a deferred placeholder that already has its real resource (`src.shared_srv != 0`), or
+/// - comes from a tracked non-shared CPU staging slot (`src.shared_srv == 0 && dst.shared_srv != 0`)
+///   whose target currently has an active mip clamp (or whose staging PC SRV was created clamped),
+///   so `copy_console_slots` writes the accurately clamped real view to `dst.pc_srv` and republishes
+///   the shared slot instead of blindly copying an unclamped (or stale-clamped) staging descriptor.
+/// Read before `copy_tracked_srvs` updates destination entries so overlapping ranges inspect the
+/// pre-copy source metadata; the caller still holds `TRACKED_SRV_WRITES`.
 pub(in crate::hle::d3d12x) fn materialized_shared_deferred_copies(
     copies: &[(super::super::console_heap::Slot, super::super::console_heap::Slot, [u32; 8], [u32; 8])],
 ) -> Vec<(super::super::console_heap::Slot, usize, ID3D12Resource, Option<D3D12_SHADER_RESOURCE_VIEW_DESC>)> {
-    if !any_deferred() || !srv_tracking_enabled() {
+    let deferred_live = any_deferred();
+    let staging_live = STAGING_SRV_COUNT.load(std::sync::atomic::Ordering::Acquire) != 0;
+    if !srv_tracking_enabled() || (!deferred_live && !staging_live) {
         return Vec::new();
     }
     let found: Vec<_> = {
@@ -967,22 +1122,70 @@ pub(in crate::hle::d3d12x) fn materialized_shared_deferred_copies(
         let Some(tracked) = tracked.as_ref() else { return Vec::new() };
         copies
             .iter()
-            .filter(|(src, dst, ..)| !dst.sampler && src.shared_srv != 0 && dst.shared_srv != 0)
+            .filter(|(_, dst, ..)| !dst.sampler && dst.shared_srv != 0)
             .filter_map(|(src, dst, source_words, _)| {
-                tracked
-                    .by_slot
-                    .get(&SrvSlot::of(src))
-                    .filter(|e| e.words == *source_words)
-                    .map(|e| (*dst, e.resource, e.desc))
+                let src_slot = SrvSlot::of(src);
+                if src.shared_srv != 0 {
+                    if !deferred_live {
+                        return None;
+                    }
+                    tracked
+                        .by_slot
+                        .get(&src_slot)
+                        .filter(|e| e.words == *source_words)
+                        .map(|e| (src_slot, *dst, e.resource, e.desc, false, false))
+                } else {
+                    if !staging_live {
+                        return None;
+                    }
+                    tracked
+                        .staging_by_slot
+                        .get(&src_slot)
+                        .filter(|e| e.words == *source_words)
+                        .map(|e| (src_slot, *dst, e.resource, e.desc, true, e.may_be_clamped))
+                }
             })
             .collect()
     };
-    found
-        .into_iter()
-        .filter_map(|(dst, placeholder, desc)| {
-            materialized_resource(placeholder).map(|real| (dst, placeholder, real, desc))
-        })
-        .collect()
+    let mut out = Vec::with_capacity(found.len());
+    for (src_slot, dst, resource, desc, from_staging, may_be_clamped) in found {
+        if !from_staging {
+            if let Some(real) = materialized_resource(resource) {
+                out.push((dst, resource, real, desc));
+            }
+            continue;
+        }
+        if let Some(real) = materialized_resource(resource) {
+            if may_be_clamped || target_has_active_mip_clamp(real.as_raw() as usize) {
+                out.push((dst, resource, real, desc));
+            }
+            continue;
+        }
+        if !may_be_clamped && !target_has_active_mip_clamp(resource) {
+            continue;
+        }
+        // Acquire a strong owner under `TRACKED_SRV_LIFETIMES -> TRACKED_SRVS` so final Release of
+        // `resource` is strictly excluded while cloning from its raw pointer.
+        let real_opt = {
+            let _lifetime = TRACKED_SRV_LIFETIMES.lock().unwrap();
+            let still_live = TRACKED_SRVS
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|t| t.staging_by_slot.get(&src_slot))
+                .is_some_and(|e| e.resource == resource);
+            if still_live {
+                let raw = resource as *mut std::ffi::c_void;
+                unsafe { ID3D12Resource::from_raw_borrowed(&raw).cloned() }
+            } else {
+                None
+            }
+        };
+        if let Some(real) = real_opt {
+            out.push((dst, resource, real, desc));
+        }
+    }
+    out
 }
 
 /// The copies `untracked_deferred_copies` found get a view of the real resource: the texture
@@ -1012,6 +1215,7 @@ pub(in crate::hle::d3d12x) fn forget_srv_heap(generation: u64) {
     let _write = lock_tracked_srv_write();
     if let Some(tracked) = TRACKED_SRVS.lock().unwrap().as_mut() {
         let deltas = tracked.forget_heap_with_deltas(generation);
+        STAGING_SRV_COUNT.store(tracked.staging_by_slot.len(), std::sync::atomic::Ordering::Release);
         super::super::real::view_at_apply_srv_effects(&deltas, &[]);
     };
 }
@@ -1026,6 +1230,7 @@ pub(in crate::hle::d3d12x) fn forget_srv_heap_after_release(
     if lifetime.is_some() {
         if let Some(tracked) = TRACKED_SRVS.lock().unwrap().as_mut() {
             let deltas = tracked.forget_heap_with_deltas(generation);
+            STAGING_SRV_COUNT.store(tracked.staging_by_slot.len(), std::sync::atomic::Ordering::Release);
             super::super::real::view_at_apply_srv_effects(&deltas, &[]);
         }
     }
@@ -1035,6 +1240,7 @@ pub(super) fn forget_tracked_srvs_locked(resource: usize) {
     clear_untracked_srv(resource);
     if let Some(tracked) = TRACKED_SRVS.lock().unwrap().as_mut() {
         let delta = tracked.forget_resource_with_delta(resource);
+        STAGING_SRV_COUNT.store(tracked.staging_by_slot.len(), std::sync::atomic::Ordering::Release);
         if delta != 0 {
             super::super::real::view_at_apply_srv_effects(&[(resource, delta)], &[]);
         }
@@ -1354,4 +1560,177 @@ pub(super) fn reconciled_tracked_srvs() -> Vec<(SrvSlot, TrackedSrv)> {
         .collect();
     super::super::real::view_at_apply_srv_effects(&deltas, &pins);
     snapshot
+}
+
+#[cfg(test)]
+mod staging_srv_tests {
+    use super::*;
+
+    fn test_console_slot(generation: u64, k: u32, shared_srv: u64) -> crate::hle::d3d12x::console_heap::Slot {
+        crate::hle::d3d12x::console_heap::Slot {
+            generation,
+            at: 0,
+            index: if shared_srv != 0 { 2 * k } else { 0 },
+            pc_srv: 0x1000 + u64::from(k) * 0x20,
+            pc_uav: 0x1010 + u64::from(k) * 0x20,
+            pc_gpu_uav: 0,
+            sampler: false,
+            shared_srv,
+            k,
+            remaining: 16,
+        }
+    }
+
+    fn tex2d_srv_desc() -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+        D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV {
+                    MostDetailedMip: 0,
+                    MipLevels: 6,
+                    PlaneSlice: 0,
+                    ResourceMinLODClamp: 0.0,
+                },
+            },
+        }
+    }
+
+    #[test]
+    fn staging_to_shared_copy_registers_tracked_srv_and_applies_active_refused_mip_clamp() {
+        let _guard = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_tracking = SRV_TRACKING_FOR_TEST.swap(true, std::sync::atomic::Ordering::Relaxed);
+        let prev_tracked = TRACKED_SRVS.lock().unwrap().take();
+        let prev_staging_cnt = STAGING_SRV_COUNT.swap(0, std::sync::atomic::Ordering::AcqRel);
+
+        #[repr(C)]
+        struct FakeTex {
+            #[allow(dead_code)]
+            vt: *const usize,
+            refs: std::sync::atomic::AtomicUsize,
+        }
+        unsafe extern "system" fn fake_add_ref(this: *mut c_void) -> u32 {
+            (*(this as *const FakeTex)).refs.fetch_add(1, std::sync::atomic::Ordering::SeqCst) as u32 + 1
+        }
+        unsafe extern "system" fn fake_release(this: *mut c_void) -> u32 {
+            ((*(this as *const FakeTex)).refs.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) - 1) as u32
+        }
+        let mut vt = Box::new([0usize; 16]);
+        vt[1] = fake_add_ref as usize;
+        vt[2] = fake_release as usize;
+        let tex_obj = Box::new(FakeTex {
+            vt: vt.as_ptr(),
+            refs: std::sync::atomic::AtomicUsize::new(1),
+        });
+        let tex_raw = &*tex_obj as *const FakeTex as usize;
+        let base_desc = tex2d_srv_desc();
+        let words_a = [0x1111_2222; 8];
+        let words_dst = [0x3333_4444; 8];
+
+        // Register a fake lazy-level target in `PAGES` with `refused_min_mip = 0` initially,
+        // matching a texture whose staging SRV was created before VRAM budget refused fine mips.
+        let _pages_guard = unsafe { register_test_page_target_for_unaliased(tex_raw, 0x7E57_6100_0000, 1) };
+        {
+            let mut g = lock_pages();
+            for p in g.values_mut().flatten() {
+                if let Some(t) = p.targets.get_mut(&tex_raw) {
+                    let mut lv = Levels::new(&[(0, 16), (16, 4), (20, 1)], Some((21, 1)), 22, 6).unwrap();
+                    lv.groups[2].3 = true;
+                    lv.groups[3].3 = true;
+                    t.levels = Some(lv);
+                }
+            }
+        }
+        PLACED_TEXTURES.insert(tex_raw, ());
+
+        let staging_a = test_console_slot(910, 0, 0);
+        let staging_b = test_console_slot(910, 1, 0);
+        let shared_dst = test_console_slot(911, 4, 0x5000);
+
+        // 1. Create unclamped SRV in CPU staging heap (`shared_srv == 0`).
+        assert!(!track_srv_with_lease(0xDEAD, tex_raw, &staging_a, Some(base_desc), words_a, false, false));
+        assert_eq!(STAGING_SRV_COUNT.load(std::sync::atomic::Ordering::Acquire), 1);
+        {
+            let g = TRACKED_SRVS.lock().unwrap();
+            let tr = g.as_ref().unwrap();
+            assert!(!tr.by_slot.contains_key(&SrvSlot::of(&staging_a)));
+            assert!(tr.staging_by_slot.contains_key(&SrvSlot::of(&staging_a)));
+            tr.assert_reverse_indices_consistent();
+        }
+
+        // 2. Staging -> staging copy propagates metadata; overwrite clears the old staging slot.
+        copy_tracked_srvs(0xDEAD, &[(staging_a, staging_b, words_a, words_a)]);
+        assert_eq!(STAGING_SRV_COUNT.load(std::sync::atomic::Ordering::Acquire), 2);
+        clear_tracked_srv(&staging_a);
+        assert_eq!(STAGING_SRV_COUNT.load(std::sync::atomic::Ordering::Acquire), 1);
+
+        // 3. Budget later refuses mips 0..2 (`refused_min_mip = 2`) while coarse mips 2..6 stay mapped.
+        {
+            let mut g = lock_pages();
+            for p in g.values_mut().flatten() {
+                if let Some(t) = p.targets.get_mut(&tex_raw) {
+                    let lv = t.levels.as_mut().unwrap();
+                    assert!(lv.set_refused_min_mip(2));
+                }
+            }
+        }
+
+        // 4. `CopyDescriptors` copies staging_b -> shader-visible shared_dst:
+        //    - `materialized_shared_deferred_copies` flags `(shared_dst, tex_raw, real_res, base_desc)`
+        //      so `copy_console_slots` clamps immediately with `clamp_srv_for_trimmed_target_status`;
+        //    - `copy_tracked_srvs` promotes `shared_dst` into `TRACKED_SRVS::by_slot` with unclamped
+        //      `base_desc` so later unclamping restores `ResourceMinLODClamp = 0.0`.
+        let copies = [(staging_b, shared_dst, words_a, words_dst)];
+        let direct = materialized_shared_deferred_copies(&copies);
+        assert_eq!(direct.len(), 1, "staging -> shared copy of clamped target must trigger immediate re-create");
+        assert_eq!(direct[0].0.generation, shared_dst.generation);
+        assert_eq!(direct[0].0.k, shared_dst.k);
+        assert_eq!(direct[0].1, tex_raw);
+        assert_eq!(direct[0].2.as_raw() as usize, tex_raw);
+
+        let (clamped, refused_clamped) =
+            clamp_srv_for_trimmed_target_status(direct[0].2.as_raw() as usize, direct[0].3.as_ref(), || None);
+        assert!(refused_clamped, "active refused_min_mip must mark refused_clamped");
+        let clamped_desc = clamped.expect("clamped SRV desc");
+        assert_eq!(unsafe { clamped_desc.Anonymous.Texture2D.ResourceMinLODClamp }, 2.0);
+        drop(direct);
+
+        copy_tracked_srvs(0xDEAD, &copies);
+        assert!(is_srv_tracked_for_test(&shared_dst), "shared dst must now be tracked in TRACKED_SRVS");
+        {
+            let g = TRACKED_SRVS.lock().unwrap();
+            let tr = g.as_ref().unwrap();
+            let tracked = tr.by_slot.get(&SrvSlot::of(&shared_dst)).expect("promoted shared entry");
+            assert_eq!(tracked.device, 0xDEAD);
+            assert_eq!(tracked.resource, tex_raw);
+            assert_eq!(unsafe { tracked.desc.unwrap().Anonymous.Texture2D.ResourceMinLODClamp }, 0.0);
+            tr.assert_reverse_indices_consistent();
+        }
+
+        // 5. Heap destroy cleans up staging metadata cleanly.
+        forget_srv_heap(staging_b.generation);
+        assert_eq!(STAGING_SRV_COUNT.load(std::sync::atomic::Ordering::Acquire), 0);
+        assert!(is_srv_tracked_for_test(&shared_dst), "destroying staging heap must not remove shared dst");
+        forget_srv_heap(shared_dst.generation);
+        assert!(!is_srv_tracked_for_test(&shared_dst));
+
+        // Clean up test target + global counters.
+        {
+            let mut g = lock_pages();
+            for p in g.values_mut().flatten() {
+                if let Some(t) = p.targets.get_mut(&tex_raw) {
+                    if let Some(lv) = t.levels.as_mut() {
+                        let _ = lv.set_refused_min_mip(0);
+                    }
+                }
+            }
+        }
+        PLACED_TEXTURES.remove(tex_raw);
+        clear_untracked_srv(tex_raw);
+        *TRACKED_SRVS.lock().unwrap() = prev_tracked;
+        STAGING_SRV_COUNT.store(prev_staging_cnt, std::sync::atomic::Ordering::Release);
+        SRV_TRACKING_FOR_TEST.store(prev_tracking, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(tex_obj.refs.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
 }

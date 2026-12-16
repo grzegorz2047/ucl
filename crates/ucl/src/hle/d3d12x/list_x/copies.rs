@@ -446,6 +446,58 @@ impl ScopedBufferPlan {
     }
 }
 
+/// Parse `UCL_SCOPED_UMA_BUF_BARRIERS` (default ON; `"0"`, `"false"`, or `"off"` disables
+/// `D3D12_BUFFER_BARRIER` downgrade on UMA window buffers and keeps them on `D3D12_GLOBAL_BARRIER`).
+fn parse_env_scoped_uma_buf_barriers(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "false" | "off")
+    )
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_SCOPED_UMA_BUF_BARRIERS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+struct ScopedUmaBufBarriersGuard(Option<bool>);
+
+#[cfg(test)]
+impl Drop for ScopedUmaBufBarriersGuard {
+    fn drop(&mut self) {
+        TEST_SCOPED_UMA_BUF_BARRIERS.with(|c| c.set(self.0));
+    }
+}
+
+#[cfg(test)]
+fn set_scoped_uma_buf_barriers_for_test(val: Option<bool>) -> ScopedUmaBufBarriersGuard {
+    ScopedUmaBufBarriersGuard(TEST_SCOPED_UMA_BUF_BARRIERS.with(|c| c.replace(val)))
+}
+
+/// Whether `#146` and `#26` UMA buffer barriers under `UCL_ENHANCED_BARRIERS=1` +
+/// `UCL_SCOPED_BARRIERS=1` may downgrade to `D3D12_BUFFER_BARRIER` on the backing UMA window
+/// buffer (`UCL_SCOPED_UMA_BUF_BARRIERS=0` forces all three UMA `scoped_bufs` sites back onto
+/// `D3D12_GLOBAL_BARRIER` for clean A/B isolation and NVIDIA L2 workaround parity).
+fn scoped_uma_buf_barriers_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_SCOPED_UMA_BUF_BARRIERS.with(|c| c.get()) {
+        return v;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_env_scoped_uma_buf_barriers(
+            std::env::var("UCL_SCOPED_UMA_BUF_BARRIERS").ok().as_deref(),
+        );
+        if !on {
+            crate::xlog_info!(
+                "D3D12.X: UCL_SCOPED_UMA_BUF_BARRIERS=0 – keeping UMA window buffer barriers on D3D12_GLOBAL_BARRIER"
+            );
+        }
+        on
+    })
+}
+
 #[cfg(test)]
 std::thread_local! {
     static TEST_SCOPED_UMA_WINDOW: std::cell::RefCell<Option<Box<dyn Fn(usize, usize) -> Option<usize>>>> =
@@ -578,7 +630,7 @@ unsafe fn try_plan_slot146_scoped_buffers(
     barriers: *const c_void,
     direct: bool,
 ) -> Option<ScopedBufferPlan> {
-    if n == 0 || barriers.is_null() {
+    if !scoped_uma_buf_barriers_enabled() || n == 0 || barriers.is_null() {
         return None;
     }
     let count = (n as usize).min(256);
@@ -1611,6 +1663,7 @@ unsafe fn resource_barrier_x_inner(
                         }
                     }
                 } else if use_enhanced
+                    && scoped_uma_buf_barriers_enabled()
                     && !can_elide_clean
                     && !has_pending_direct_console_buf_write_to(this, r)
                 {
@@ -1791,15 +1844,8 @@ unsafe fn resource_barrier_x_inner(
                                 scoped_uav_trans_elided = true;
                             } else {
                                 uav_transition = true;
+                                castable_force_full_sync = true;
                                 castable_skip_uav_flush = true;
-                                if fail_closed_on_skip
-                                    || (b[6] == 0 || (b[6] & !(UNORDERED_ACCESS | 0xC0)) != 0)
-                                {
-                                    // Skipped castable transition under `fail_closed_on_skip` or
-                                    // targeting non-UAV/non-SRV states (COPY/RT/DSV/COMMON): fail
-                                    // closed to full global sync when widening a narrow `#146` plan.
-                                    castable_force_full_sync = true;
-                                }
                                 if scoped && !is_buffer(orig_res) {
                                     super::super::barrier_stats::note_uav_scoped_fallback_aliased(1);
                                 }
@@ -1811,6 +1857,9 @@ unsafe fn resource_barrier_x_inner(
                             .record(p, b[4], b[6])
                         {
                             super::super::vram::note_same_batch_uav_srv_conflict(p);
+                            uav_transition = true;
+                            castable_force_full_sync = true;
+                            castable_skip_uav_flush = true;
                         }
                         continue;
                     }
@@ -1848,6 +1897,9 @@ unsafe fn resource_barrier_x_inner(
                             .record(primary_raw, b[4], new_after)
                         {
                             super::super::vram::note_same_batch_uav_srv_conflict(primary_raw);
+                            uav_transition = true;
+                            castable_force_full_sync = true;
+                            castable_skip_uav_flush = true;
                         }
                         super::super::barrier_groups::note_legacy_transition(primary_raw, b[4], b[1], new_after);
                     }
@@ -1866,6 +1918,9 @@ unsafe fn resource_barrier_x_inner(
                         for (sub, new_before, new_after) in transitions {
                             if tracker.record(primary_raw, sub, new_after) {
                                 super::super::vram::note_same_batch_uav_srv_conflict(primary_raw);
+                                uav_transition = true;
+                                castable_force_full_sync = true;
+                                castable_skip_uav_flush = true;
                             }
                             out.push([0, b[1], lo, hi, sub, new_before, new_after, 0]);
                             super::super::barrier_groups::note_legacy_transition(primary_raw, sub, b[1], new_after);
@@ -1929,6 +1984,7 @@ unsafe fn resource_barrier_x_inner(
                         }
                     } else if scoped
                         && use_enhanced
+                        && scoped_uma_buf_barriers_enabled()
                         && !can_elide_clean
                         && !has_pending_direct_console_buf_write_to(this, orig_res)
                         && b[5] != 0
@@ -4613,6 +4669,34 @@ mod tests {
             assert_eq!(leg_out[1][0], 0);
             assert_eq!(leg_out[1][5], UNORDERED_ACCESS);
             assert_eq!(leg_out[1][6], 0x40);
+
+            // 6a. `UCL_SCOPED_UMA_BUF_BARRIERS=0` disables all three UMA `scoped_bufs` sites
+            //     (`#146` buffer barriers, `#26 UAV(console_buf)`, `#26 Transition(console_buf)`),
+            //     keeping UMA window buffers on `D3D12_GLOBAL_BARRIER` cleanly.
+            assert!(parse_env_scoped_uma_buf_barriers(None));
+            assert!(parse_env_scoped_uma_buf_barriers(Some("1")));
+            assert!(!parse_env_scoped_uma_buf_barriers(Some("0")));
+            assert!(!parse_env_scoped_uma_buf_barriers(Some("off")));
+            {
+                let _uma_off = set_scoped_uma_buf_barriers_for_test(Some(false));
+                bind::mark_uav_dirty(list_ptr);
+                uav_barrier_x(list_ptr, 1, (&grp as *const ConsoleBarrierGroup).cast::<c_void>());
+                let evs_146 = std::mem::take(&mut *recorded.lock().unwrap());
+                assert!(
+                    evs_146.len() == 1 && matches!(evs_146[0], Ev::Global(_)),
+                    "UCL_SCOPED_UMA_BUF_BARRIERS=0 must keep #146 UMA buffers on D3D12_GLOBAL_BARRIER, got {evs_146:?}"
+                );
+                let _ = std::mem::take(&mut *list_obj.legacy_barriers.lock().unwrap());
+
+                bind::mark_uav_dirty(list_ptr);
+                resource_barrier_x(list_ptr, 2, legacy_pair.as_ptr());
+                let evs_26 = std::mem::take(&mut *recorded.lock().unwrap());
+                assert!(
+                    evs_26.len() == 1 && matches!(evs_26[0], Ev::Global(_)),
+                    "UCL_SCOPED_UMA_BUF_BARRIERS=0 must keep #26 UMA buffers on D3D12_GLOBAL_BARRIER, got {evs_26:?}"
+                );
+                let _ = std::mem::take(&mut *list_obj.legacy_barriers.lock().unwrap());
+            }
 
             // 6b. Legacy #26 non-pure states (GENERIC_READ, COPY_SOURCE, INDIRECT_ARGUMENT,
             //     COPY_DEST, COMMON) touch console_buf directly and MUST fail closed to
