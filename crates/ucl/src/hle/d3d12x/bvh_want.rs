@@ -10,7 +10,7 @@ use super::view_want::{self, Path};
 use crate::gpu::bvh;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Condvar, LazyLock, Mutex, OnceLock};
+use std::sync::{Condvar, LazyLock, Mutex};
 use std::time::Instant;
 
 /// top levels kept (the one walked least lately goes)
@@ -59,6 +59,8 @@ struct Bottom {
 struct Reg {
     tops: Vec<Top>,
     bottoms: HashMap<u64, Bottom>,
+    /// `kernelx::gpu_view_map_gen()` at which each cached `Bottom` in `bottoms` was walked.
+    bottom_map_gen: HashMap<u64, u64>,
     /// CPU tile (index) → the structures walked there (top level: address, bottom level: | 1)
     watch: HashMap<u64, Vec<u64>>,
     frame: u64,
@@ -108,10 +110,19 @@ fn sync_walk_enabled() -> bool {
     *SYNC
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkerStatus {
+    Idle,
+    Running,
+    Failed,
+    Exited,
+}
+
 struct FrameWakeState {
     pending: bool,
     latest_frame: u64,
     enqueued_at: Option<Instant>,
+    status: WorkerStatus,
     #[cfg(test)]
     stop: bool,
 }
@@ -122,6 +133,7 @@ impl FrameWakeState {
             pending: false,
             latest_frame: 0,
             enqueued_at: None,
+            status: WorkerStatus::Idle,
             #[cfg(test)]
             stop: false,
         }
@@ -145,6 +157,57 @@ impl FrameWorker {
         }
     }
 
+    /// Ensure the background worker is running and enqueue `frame`, returning `true` if handed off
+    /// to an active worker. Returns `false` (without enqueuing any wake) if spawning fails or the
+    /// worker has already failed/exited so the caller falls back synchronously on this frame.
+    fn enqueue_or_start(
+        &self,
+        frame: u64,
+        spawn: impl FnOnce() -> std::io::Result<std::thread::JoinHandle<()>>,
+    ) -> bool {
+        let mut spawn_err = None;
+        let enqueued = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            match st.status {
+                WorkerStatus::Running => {
+                    st.latest_frame = st.latest_frame.max(frame);
+                    if !st.pending {
+                        st.pending = true;
+                        st.enqueued_at = Some(Instant::now());
+                    }
+                    true
+                }
+                WorkerStatus::Idle => match spawn() {
+                    Ok(_handle) => {
+                        st.status = WorkerStatus::Running;
+                        st.latest_frame = st.latest_frame.max(frame);
+                        st.pending = true;
+                        st.enqueued_at = Some(Instant::now());
+                        true
+                    }
+                    Err(err) => {
+                        st.status = WorkerStatus::Failed;
+                        st.pending = false;
+                        st.enqueued_at = None;
+                        spawn_err = Some(err);
+                        false
+                    }
+                },
+                WorkerStatus::Failed | WorkerStatus::Exited => false,
+            }
+        };
+        if let Some(err) = spawn_err {
+            crate::xlog_warn!(
+                "D3D12.X: failed to spawn ucl-bvh-walk worker ({err}); falling back to synchronous BVH walks"
+            );
+        }
+        if enqueued {
+            self.cv.notify_one();
+        }
+        enqueued
+    }
+
+    #[cfg(test)]
     fn notify_frame(&self, frame: u64) {
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -181,6 +244,26 @@ impl FrameWorker {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).pending
     }
 
+    fn mark_exited(&self) -> bool {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.status = WorkerStatus::Exited;
+        st.pending = false;
+        st.enqueued_at = None;
+        #[cfg(test)]
+        {
+            st.stop
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+
+    #[cfg(test)]
+    fn status(&self) -> WorkerStatus {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).status
+    }
+
     #[cfg(test)]
     fn shutdown(&self) {
         {
@@ -191,25 +274,73 @@ impl FrameWorker {
     }
 }
 
+struct WorkerExitGuard<'a>(&'a FrameWorker);
+
+impl Drop for WorkerExitGuard<'_> {
+    fn drop(&mut self) {
+        let panicking = std::thread::panicking();
+        let expected_stop = self.0.mark_exited();
+        if panicking {
+            crate::xlog_warn!(
+                "D3D12.X: ucl-bvh-walk worker panicked; falling back to synchronous BVH walks"
+            );
+        } else if !expected_stop {
+            crate::xlog_warn!(
+                "D3D12.X: ucl-bvh-walk worker exited unexpectedly; falling back to synchronous BVH walks"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static FORCE_WORKER_SPAWN_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn spawn_worker_thread(
+    name: &str,
+    f: impl FnOnce() + Send + 'static,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    #[cfg(test)]
+    if FORCE_WORKER_SPAWN_FAILURE.with(|flag| flag.get()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "forced ucl-bvh-walk worker spawn failure",
+        ));
+    }
+    std::thread::Builder::new().name(name.into()).spawn(f)
+}
+
 static FRAME_WORKER: FrameWorker = FrameWorker::new();
 
-fn bg_worker() -> &'static FrameWorker {
-    static STARTED: OnceLock<()> = OnceLock::new();
-    STARTED.get_or_init(|| {
-        let _ = std::thread::Builder::new()
-            .name("ucl-bvh-walk".into())
-            .spawn(|| {
-                while let Some((target_frame, lag_us)) = FRAME_WORKER.take_pending_blocking() {
-                    let any_invalidated = run_due_walks_at(target_frame, lag_us);
-                    // One bounded immediate retry if a concurrent write/remap invalidated a walk
-                    // and no newer PresentX frame has already queued another wakeup.
-                    if any_invalidated && !FRAME_WORKER.has_pending() {
-                        let _ = run_due_walks_at(target_frame, 0);
-                    }
-                }
-            });
-    });
-    &FRAME_WORKER
+fn spawn_bg_worker() -> std::io::Result<std::thread::JoinHandle<()>> {
+    spawn_worker_thread("ucl-bvh-walk", || {
+        let _exit_guard = WorkerExitGuard(&FRAME_WORKER);
+        while let Some((target_frame, lag_us)) = FRAME_WORKER.take_pending_blocking() {
+            let any_invalidated = run_due_walks_at(target_frame, lag_us);
+            // One bounded immediate retry if a concurrent write/remap invalidated a walk
+            // and no newer PresentX frame has already queued another wakeup.
+            if any_invalidated && !FRAME_WORKER.has_pending() {
+                let _ = run_due_walks_at(target_frame, 0);
+            }
+        }
+    })
+}
+
+fn walk_sync(target_frame: u64) {
+    let _ = run_due_walks_at(target_frame, 0);
+}
+
+fn dispatch_frame(
+    worker: &FrameWorker,
+    frame: u64,
+    sync_enabled: bool,
+    spawn: impl FnOnce() -> std::io::Result<std::thread::JoinHandle<()>>,
+    walk_sync_fn: impl FnOnce(u64),
+) {
+    if sync_enabled || !worker.enqueue_or_start(frame, spawn) {
+        walk_sync_fn(frame);
+    }
 }
 
 fn with<R>(f: impl FnOnce(&mut Reg) -> R) -> R {
@@ -327,37 +458,152 @@ fn propagate_bottoms_stale(r: &mut Reg) {
     }
 }
 
+fn coalesce_tile_runs_in_place(tiles: &mut Vec<(u64, u64)>) {
+    tiles.retain(|&(_, len)| len > 0);
+    if tiles.len() <= 1 {
+        return;
+    }
+    tiles.sort_unstable_by_key(|&(at, len)| (at, at.saturating_add(len)));
+    let mut write = 0usize;
+    for read in 1..tiles.len() {
+        let (prev_at, prev_len) = tiles[write];
+        let (cur_at, cur_len) = tiles[read];
+        let prev_end = prev_at.saturating_add(prev_len);
+        if prev_end >= cur_at {
+            let merged_end = prev_end.max(cur_at.saturating_add(cur_len));
+            tiles[write].1 = merged_end - prev_at;
+        } else {
+            write += 1;
+            tiles[write] = (cur_at, cur_len);
+        }
+    }
+    tiles.truncate(write + 1);
+}
+
+fn merge_tile_runs(a: &[(u64, u64)], b: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    out.extend_from_slice(a);
+    out.extend_from_slice(b);
+    coalesce_tile_runs_in_place(&mut out);
+    out
+}
+
+fn merge_sorted_u64(a: &[u64], b: &[u64]) -> Vec<u64> {
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    out.extend_from_slice(a);
+    out.extend_from_slice(b);
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+fn known_tiles(
+    t: &Top,
+    bottoms: &HashMap<u64, Bottom>,
+    bottom_map_gen: &HashMap<u64, u64>,
+    map_gen: u64,
+) -> Vec<(u64, u64)> {
+    let mut tiles = t.tiles.clone();
+    tiles.extend(
+        t.referenced
+            .iter()
+            .filter(|a| bottom_map_gen.get(a).is_none_or(|&mg| mg == map_gen))
+            .filter_map(|a| bottoms.get(a))
+            .flat_map(|b| b.tiles.iter().copied()),
+    );
+    coalesce_tile_runs_in_place(&mut tiles);
+    tiles
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GenChange {
+    /// Neither GPU-view VA mappings nor ask-forget generation changed during the walk.
+    None,
+    /// `sparse::mirror_asks_forgotten()` advanced during the walk while `gpu_view_map_gen()`
+    /// stayed unchanged (ask-forget without VA remap).
+    AsksForgotten,
+    /// `kernelx::gpu_view_map_gen()` changed during the walk (actual VA remap/unmap).
+    VaRemap,
+}
+
+impl GenChange {
+    fn between(before: (u64, u64), after: (u64, u64)) -> Self {
+        if after.0 != before.0 {
+            Self::VaRemap
+        } else if after.1 != before.1 {
+            Self::AsksForgotten
+        } else {
+            Self::None
+        }
+    }
+}
+
 fn view_made_lookup(r: &mut Reg, va: u64, gen: (u64, u64)) -> Option<Vec<(u64, u64)>> {
     let frame = r.frame;
     propagate_bottoms_stale(r);
-    let t = r.tops.iter_mut().find(|t| t.va == va)?;
-    if t.walking {
+    let idx = r.tops.iter().position(|t| t.va == va)?;
+    let has_prior = !r.tops[idx].tiles.is_empty() || !r.tops[idx].referenced.is_empty();
+    let map_changed = r.tops[idx].gen.0 != gen.0;
+    let asks_forgotten = r.tops[idx].gen.0 == gen.0 && r.tops[idx].gen.1 != gen.1;
+
+    if r.tops[idx].walking {
+        // Ask-forget without VA remap while a walk is in flight: immediately reissue prior
+        // known valid coverage ranges on the same mapping instead of returning empty.
+        // For an actual VA remap, do NOT reissue stale ranges from the old mapping.
+        if has_prior && asks_forgotten {
+            let Reg { tops, bottoms, bottom_map_gen, .. } = r;
+            return Some(known_tiles(&tops[idx], bottoms, bottom_map_gen, gen.0));
+        }
         return Some(Vec::new());
     }
-    if t.stale {
-        if t.dirty_write || (t.frame != frame && frame >= t.next_retry_frame) {
+
+    // Actual VA remap since last walk: never reissue stale ranges from the old mapping;
+    // mark referenced bottoms stale and force immediate revalidation before publishing.
+    if map_changed {
+        let refs = r.tops[idx].referenced.clone();
+        for a in refs {
+            if let Some(b) = r.bottoms.get_mut(&a) {
+                b.stale = true;
+                b.dirty_write = true;
+                r.bottoms_stale = true;
+            }
+        }
+        let t = &mut r.tops[idx];
+        t.stale = true;
+        t.dirty_write = true;
+        t.retry_shift = 0;
+        t.next_retry_frame = 0;
+        return None;
+    }
+
+    if r.tops[idx].stale {
+        if r.tops[idx].dirty_write || (r.tops[idx].frame != frame && frame >= r.tops[idx].next_retry_frame) {
             return None;
         }
-        if t.gen == gen {
+        if r.tops[idx].gen == gen {
             return Some(Vec::new());
         }
-        t.gen = gen;
-        let mut tiles = t.tiles.clone();
-        let Reg { tops, bottoms, .. } = r;
-        let t = tops.iter().find(|t| t.va == va)?;
-        tiles.extend(t.referenced.iter().filter_map(|a| bottoms.get(a)).flat_map(|b| b.tiles.iter().copied()));
-        return Some(tiles);
+        let next_retry = r.tops[idx].next_retry_frame.min(frame.saturating_add(1));
+        r.tops[idx].gen = gen;
+        r.tops[idx].retry_shift = 0;
+        r.tops[idx].next_retry_frame = next_retry;
+        let Reg { tops, bottoms, bottom_map_gen, .. } = r;
+        return Some(known_tiles(&tops[idx], bottoms, bottom_map_gen, gen.0));
     }
-    // asked for again only when asks were forgotten since
-    if t.gen == gen {
+
+    // Same VA mapping: reissue prior valid coverage only when asks were forgotten since, and
+    // schedule async revalidation on the next frame.
+    if r.tops[idx].gen == gen {
         return Some(Vec::new());
     }
-    t.gen = gen;
-    let mut tiles = t.tiles.clone();
-    let Reg { tops, bottoms, .. } = r;
-    let t = tops.iter().find(|t| t.va == va)?;
-    tiles.extend(t.referenced.iter().filter_map(|a| bottoms.get(a)).flat_map(|b| b.tiles.iter().copied()));
-    Some(tiles)
+    r.tops[idx].gen = gen;
+    if asks_forgotten {
+        r.tops[idx].stale = true;
+        r.tops[idx].retry_shift = 0;
+        r.tops[idx].next_retry_frame = frame.saturating_add(1);
+    }
+    let Reg { tops, bottoms, bottom_map_gen, .. } = r;
+    Some(known_tiles(&tops[idx], bottoms, bottom_map_gen, gen.0))
 }
 
 /// An acceleration-structure view of the top level at `va` was made: what rays can read of it
@@ -379,22 +625,17 @@ pub fn view_made(va: u64) {
 }
 
 /// Once a frame (`PresentX`): hand off stale top-level re-walks to the coalesced background
-/// `ucl-bvh-walk` worker in `<1 µs` (or run synchronously when `UCL_BVH_WALK_SYNC=1`).
+/// `ucl-bvh-walk` worker in `<1 µs`, or fall back synchronously when `UCL_BVH_WALK_SYNC=1` or
+/// the background worker failed to spawn / exited.
 pub fn frame() {
     if !on() {
         return;
     }
     let frame = FRAME_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
-    if sync_walk_enabled() {
-        for va in with(due) {
-            let _ = walk(va, 0);
-        }
-        return;
-    }
     if !HAS_TOPS.load(Ordering::Relaxed) {
         return;
     }
-    bg_worker().notify_frame(frame);
+    dispatch_frame(&FRAME_WORKER, frame, sync_walk_enabled(), spawn_bg_worker, walk_sync);
 }
 
 fn run_due_walks_at(target_frame: u64, lag_us: u64) -> bool {
@@ -422,6 +663,7 @@ fn due_select(r: &mut Reg) -> Vec<u64> {
 }
 
 /// `frame` with the registry locked: the top levels to walk again
+#[cfg(test)]
 fn due(r: &mut Reg) -> Vec<u64> {
     r.frame += 1;
     due_select(r)
@@ -535,12 +777,15 @@ fn begin_walk(r: &mut Reg, va: u64) -> Option<(u64, u64)> {
     Some((r.frame, r.writes))
 }
 
-fn begin_walk_with_fresh(r: &mut Reg, va: u64) -> Option<(u64, u64, HashSet<u64>)> {
+fn begin_walk_with_fresh(r: &mut Reg, va: u64, map_gen: u64) -> Option<(u64, u64, HashSet<u64>)> {
     let (frame, write_seq) = begin_walk(r, va)?;
-    let fresh_bottoms: HashSet<u64> = r
-        .bottoms
+    let Reg { bottoms, bottom_map_gen, .. } = r;
+    let fresh_bottoms: HashSet<u64> = bottoms
         .iter()
-        .filter_map(|(&addr, b)| (!b.stale).then_some(addr))
+        .filter_map(|(&addr, b)| {
+            let same_map = bottom_map_gen.get(&addr).is_none_or(|&mg| mg == map_gen);
+            (!b.stale && same_map).then_some(addr)
+        })
         .collect();
     Some((frame, write_seq, fresh_bottoms))
 }
@@ -579,8 +824,19 @@ fn finish_walk(
     tiles: &mut Vec<(u64, u64)>,
     bottoms_cap: usize,
 ) -> (u64, u64) {
-    let (nodes, bottom_bytes, _) =
-        finish_walk_checked(r, va, frame, writes, gen, false, s, top_cpu, bottoms_cpu, tiles, bottoms_cap);
+    let (nodes, bottom_bytes, _) = finish_walk_checked(
+        r,
+        va,
+        frame,
+        writes,
+        gen,
+        GenChange::None,
+        s,
+        top_cpu,
+        bottoms_cpu,
+        tiles,
+        bottoms_cap,
+    );
     (nodes, bottom_bytes)
 }
 
@@ -591,37 +847,94 @@ fn finish_walk_checked(
     frame: u64,
     writes: u64,
     gen: (u64, u64),
-    gen_changed: bool,
+    gen_change: GenChange,
     s: &bvh::Scene,
     top_cpu: Vec<u64>,
     bottoms_cpu: Vec<Vec<u64>>,
     tiles: &mut Vec<(u64, u64)>,
     bottoms_cap: usize,
 ) -> (u64, u64, bool) {
-    // If GPU-view mappings or ask-forget generation changed mid-walk, do not publish torn/remapped
-    // tiles: retain prior coverage and mark stale for an immediate clean retry.
-    if gen_changed {
-        let mut prior_nodes = 0;
-        let mut prior_bottom_bytes = 0;
-        if let Some(t) = r.tops.iter_mut().find(|t| t.va == va) {
-            t.walking = false;
-            t.stale = true;
-            t.dirty_write = true;
-            t.retry_shift = 0;
-            t.next_retry_frame = 0;
-            prior_nodes = t.nodes;
-            let refs = t.referenced.clone();
-            prior_bottom_bytes = refs
-                .iter()
-                .filter_map(|a| r.bottoms.get(a))
-                .flat_map(|b| &b.tiles)
-                .map(|x| x.1)
-                .sum();
+    match gen_change {
+        GenChange::VaRemap => {
+            // Actual GPU-view VA remap mid-walk: do NOT publish torn/remapped tiles and do NOT
+            // reissue stale ranges from the old mapping. Mark top + its referenced bottoms stale
+            // for an immediate clean retry.
+            let mut prior_nodes = 0;
+            let mut prior_bottom_bytes = 0;
+            {
+                let Reg { tops, bottoms, bottoms_stale, .. } = r;
+                if let Some(t) = tops.iter_mut().find(|t| t.va == va) {
+                    t.walking = false;
+                    t.stale = true;
+                    t.dirty_write = true;
+                    t.retry_shift = 0;
+                    t.next_retry_frame = 0;
+                    prior_nodes = t.nodes;
+                    for a in &t.referenced {
+                        if let Some(b) = bottoms.get_mut(a) {
+                            b.stale = true;
+                            b.dirty_write = true;
+                            *bottoms_stale = true;
+                        }
+                    }
+                    prior_bottom_bytes = t
+                        .referenced
+                        .iter()
+                        .filter_map(|a| bottoms.get(a))
+                        .flat_map(|b| &b.tiles)
+                        .map(|x| x.1)
+                        .sum();
+                }
+            }
+            tiles.clear();
+            end_active_walk(r);
+            WATCHING.store(!r.watch.is_empty(), Ordering::Relaxed);
+            return (prior_nodes, prior_bottom_bytes, true);
         }
-        tiles.clear();
-        end_active_walk(r);
-        WATCHING.store(!r.watch.is_empty(), Ordering::Relaxed);
-        return (prior_nodes, prior_bottom_bytes, true);
+        GenChange::AsksForgotten => {
+            // Ask-forget occurred mid-walk WITHOUT a VA remap: retain prior metadata, schedule
+            // immediate clean revalidation, AND immediately reissue prior known valid coverage
+            // ranges from the same mapping (never returning an empty asked set when valid prior
+            // coverage exists).
+            let mut prior_nodes = 0;
+            let mut prior_bottom_bytes = 0;
+            {
+                let Reg { tops, bottoms, bottom_map_gen, .. } = r;
+                if let Some(t) = tops.iter_mut().find(|t| t.va == va) {
+                    let has_prior = !t.tiles.is_empty() || !t.referenced.is_empty();
+                    let same_mapping = t.gen.0 == gen.0;
+                    t.walking = false;
+                    t.stale = true;
+                    t.dirty_write = true;
+                    t.retry_shift = 0;
+                    t.next_retry_frame = 0;
+                    prior_nodes = t.nodes;
+                    prior_bottom_bytes = t
+                        .referenced
+                        .iter()
+                        .filter_map(|a| bottoms.get(a))
+                        .flat_map(|b| &b.tiles)
+                        .map(|x| x.1)
+                        .sum();
+                    if has_prior && same_mapping {
+                        *tiles = known_tiles(t, bottoms, bottom_map_gen, gen.0);
+                    } else if has_prior {
+                        // Prior coverage belonged to an older VA mapping: do NOT reissue stale ranges.
+                        tiles.clear();
+                    } else {
+                        // First walk of this TLAS on the current mapping: keep readable tiles
+                        // discovered so initial asks are not dropped, while retrying cleanly.
+                        coalesce_tile_runs_in_place(tiles);
+                    }
+                } else {
+                    tiles.clear();
+                }
+            }
+            end_active_walk(r);
+            WATCHING.store(!r.watch.is_empty(), Ordering::Relaxed);
+            return (prior_nodes, prior_bottom_bytes, true);
+        }
+        GenChange::None => {}
     }
 
     // Per-TLAS / shared-BLAS / newly-discovered-tile write invalidation since `begin_walk`:
@@ -656,6 +969,7 @@ fn finish_walk_checked(
     let mut cleared_bottoms = false;
     if !missed && r.bottoms.len() + s.bottoms.len() > bottoms_cap {
         r.bottoms.clear();
+        r.bottom_map_gen.clear();
         r.watch.retain(|_, keys| {
             keys.retain(|k| k & 1 == 0);
             !keys.is_empty()
@@ -671,18 +985,43 @@ fn finish_walk_checked(
     }
 
     let mut any_bottom_stale = false;
+    let mut any_bottom_grew = false;
     for ((b, cpu), b_missed) in s.bottoms.iter().zip(bottoms_cpu).zip(bottoms_missed) {
         let b_incomplete = is_transient_incomplete(b);
-        let retain_prior_bottom = (b_missed || (b_incomplete && b.tiles.is_empty()))
-            && r.bottoms.get(&b.base).is_some_and(|old| !old.tiles.is_empty());
-        if retain_prior_bottom {
+        let same_bottom_mapping = r.bottom_map_gen.get(&b.base).is_none_or(|&mg| mg == gen.0);
+        let has_prior_bottom = r.bottoms.get(&b.base).is_some_and(|old| !old.tiles.is_empty());
+
+        if b_missed && has_prior_bottom && same_bottom_mapping {
             if let Some(old) = r.bottoms.get_mut(&b.base) {
                 old.stale = true;
-                old.dirty_write |= b_missed;
+                old.dirty_write = true;
             }
             any_bottom_stale = true;
             continue;
         }
+
+        if b_incomplete && !b_missed && has_prior_bottom && same_bottom_mapping {
+            // Partial or empty incomplete BLAS walk on the same valid mapping: preserve prior
+            // valid coverage merged with newly discovered valid ranges and keep watches armed
+            // for unreadable tiles until a complete walk succeeds.
+            if let Some(old) = r.bottoms.get_mut(&b.base) {
+                let merged_tiles = merge_tile_runs(&old.tiles, &b.tiles);
+                let merged_cpu = merge_sorted_u64(&old.cpu, &cpu);
+                if merged_tiles != old.tiles {
+                    any_bottom_grew = true;
+                }
+                watch(&mut r.watch, &old.cpu, b.base | 1, false);
+                watch(&mut r.watch, &merged_cpu, b.base | 1, true);
+                old.tiles = merged_tiles;
+                old.cpu = merged_cpu;
+                old.nodes = old.nodes.max(b.nodes);
+                old.stale = true;
+                old.dirty_write = false;
+            }
+            any_bottom_stale = true;
+            continue;
+        }
+
         if let Some(old) = r.bottoms.remove(&b.base) {
             watch(&mut r.watch, &old.cpu, b.base | 1, false);
         }
@@ -691,6 +1030,7 @@ fn finish_walk_checked(
         if b_stale {
             any_bottom_stale = true;
         }
+        r.bottom_map_gen.insert(b.base, gen.0);
         r.bottoms.insert(
             b.base,
             Bottom {
@@ -705,26 +1045,23 @@ fn finish_walk_checked(
 
     let top_incomplete = is_transient_incomplete(&s.top);
     let result = {
-        let Reg { tops, bottoms, watch: w, bottoms_stale, .. } = r;
+        let Reg { tops, bottoms, bottom_map_gen, watch: w, bottoms_stale, .. } = r;
         if let Some(t) = tops.iter_mut().find(|t| t.va == va) {
             let has_prior_top = !t.tiles.is_empty() || !t.referenced.is_empty();
-            let retain_prior_top = has_prior_top && (missed || (top_incomplete && s.top.tiles.is_empty()));
-            if retain_prior_top {
-                // Retain prior valid coverage until a clean replacement walk completes.
-                if missed {
-                    tiles.clear();
-                    t.stale = true;
-                    t.dirty_write = true;
-                    t.retry_shift = 0;
-                    t.next_retry_frame = 0;
+            let same_top_mapping = !has_prior_top || t.gen.0 == gen.0;
+            if missed && has_prior_top && same_top_mapping {
+                // Overlapping write mid-walk on the same valid mapping: retain prior valid
+                // coverage until a clean replacement walk completes. If asks were forgotten
+                // since `t` was last asked (without VA remap), reissue prior coverage now.
+                if t.gen.1 != gen.1 {
+                    *tiles = known_tiles(t, bottoms, bottom_map_gen, gen.0);
                 } else {
-                    let shift = t.retry_shift;
-                    let delay = 1u64 << shift;
-                    t.stale = true;
-                    t.dirty_write = false;
-                    t.retry_shift = shift.saturating_add(1).min(MAX_RETRY_SHIFT);
-                    t.next_retry_frame = frame.saturating_add(delay);
+                    tiles.clear();
                 }
+                t.stale = true;
+                t.dirty_write = true;
+                t.retry_shift = 0;
+                t.next_retry_frame = 0;
                 t.walking = false;
                 t.frame = frame;
                 if any_bottom_stale {
@@ -737,29 +1074,61 @@ fn finish_walk_checked(
                     .flat_map(|b| &b.tiles)
                     .map(|x| x.1)
                     .sum();
-                (t.nodes, prior_bottom_bytes, missed)
+                (t.nodes, prior_bottom_bytes, true)
+            } else if missed && has_prior_top && !same_top_mapping {
+                // Overlapping write after a VA remap: do NOT reissue stale old-mapping ranges
+                // and do not publish torn tiles; retry cleanly.
+                tiles.clear();
+                t.stale = true;
+                t.dirty_write = true;
+                t.retry_shift = 0;
+                t.next_retry_frame = 0;
+                t.walking = false;
+                t.frame = frame;
+                if any_bottom_stale {
+                    *bottoms_stale = true;
+                }
+                (0, 0, true)
             } else {
+                // Partial or empty incomplete top walk on the same valid mapping: merge prior
+                // valid tiles/references with newly discovered ones and keep retry watches armed
+                // for unreadable tiles. Only replace/prune once a complete walk succeeds (or
+                // after a VA remap).
+                let merge_prior_top = top_incomplete && !missed && has_prior_top && same_top_mapping;
+                let (next_tiles, next_cpu, next_referenced) = if merge_prior_top {
+                    (
+                        merge_tile_runs(&t.tiles, &s.top.tiles),
+                        merge_sorted_u64(&t.cpu, &top_cpu),
+                        merge_sorted_u64(&t.referenced, &s.referenced),
+                    )
+                } else {
+                    (s.top.tiles.clone(), top_cpu, s.referenced.clone())
+                };
                 watch(w, &t.cpu, va, false);
-                watch(w, &top_cpu, va, true);
-                let known: Vec<&Bottom> = s.referenced.iter().filter_map(|a| bottoms.get(a)).collect();
+                watch(w, &next_cpu, va, true);
+                let known: Vec<&Bottom> = next_referenced
+                    .iter()
+                    .filter(|a| bottom_map_gen.get(a).is_none_or(|&mg| mg == gen.0))
+                    .filter_map(|a| bottoms.get(a))
+                    .collect();
                 let any_ref_bottom_stale = any_bottom_stale || known.iter().any(|b| b.stale);
                 if any_ref_bottom_stale {
                     *bottoms_stale = true;
                 }
-                // (the bottom levels known already: their tiles again once asks were forgotten since)
+                // Reissue retained/cached tiles whenever asks were forgotten since `t.gen` (or on
+                // first walk referencing already-cached bottoms).
                 if t.gen != gen {
-                    let walked: HashSet<u64> = s.bottoms.iter().map(|b| b.base).collect();
-                    tiles.extend(
-                        s.referenced
-                            .iter()
-                            .filter(|a| !walked.contains(a))
-                            .filter_map(|a| bottoms.get(a))
-                            .flat_map(|b| b.tiles.iter().copied()),
-                    );
+                    tiles.extend_from_slice(&next_tiles);
+                    tiles.extend(known.iter().flat_map(|b| b.tiles.iter().copied()));
+                    coalesce_tile_runs_in_place(tiles);
                 }
                 let dropped_cached_bottoms = cleared_bottoms && s.referenced.len() > s.bottoms.len();
-                let total_nodes = s.top.nodes + known.iter().map(|b| b.nodes).sum::<u64>();
-                let made_progress = total_nodes > t.nodes || s.top.tiles != t.tiles;
+                let walked_nodes = s.top.nodes + known.iter().map(|b| b.nodes).sum::<u64>();
+                let total_nodes = if merge_prior_top { t.nodes.max(walked_nodes) } else { walked_nodes };
+                let made_progress = total_nodes > t.nodes
+                    || next_tiles != t.tiles
+                    || next_referenced != t.referenced
+                    || any_bottom_grew;
                 let (stale, dirty_write, retry_shift, next_retry_frame) = if missed || dropped_cached_bottoms {
                     (true, missed, 0, 0)
                 } else if top_incomplete || any_ref_bottom_stale {
@@ -771,9 +1140,9 @@ fn finish_walk_checked(
                 };
                 *t = Top {
                     va,
-                    tiles: s.top.tiles.clone(),
-                    cpu: top_cpu,
-                    referenced: s.referenced.clone(),
+                    tiles: next_tiles,
+                    cpu: next_cpu,
+                    referenced: next_referenced,
                     nodes: total_nodes,
                     stale,
                     dirty_write,
@@ -818,8 +1187,19 @@ fn walk(va: u64, queue_lag_us: u64) -> bool {
     let total_t0 = Instant::now();
     ACTIVE_WALKS.fetch_add(1, Ordering::AcqRel);
     let gen_before = view_want::generation();
-    let Some((frame, writes, fresh_bottoms)) = with(|r| begin_walk_with_fresh(r, va)) else {
+    let Some((frame, writes, fresh_bottoms)) = with(|r| begin_walk_with_fresh(r, va, gen_before.0)) else {
         ACTIVE_WALKS.fetch_sub(1, Ordering::AcqRel);
+        // Another thread beat us to `begin_walk` while `va` is already walking. If asks were
+        // forgotten on the same VA mapping, still reissue prior known valid coverage immediately
+        // instead of returning with an empty asked set.
+        let reissue = with(|r| {
+            let Reg { tops, bottoms, bottom_map_gen, .. } = r;
+            tops.iter()
+                .find(|t| t.va == va && t.walking && t.gen.0 == gen_before.0 && t.gen.1 != gen_before.1)
+                .map(|t| known_tiles(t, bottoms, bottom_map_gen, gen_before.0))
+                .unwrap_or_default()
+        });
+        ask(&reissue);
         return false;
     };
     let mut guard = WalkGuard { va, finished: false };
@@ -833,12 +1213,12 @@ fn walk(va: u64, queue_lag_us: u64) -> bool {
     let top_cpu = cpu_tiles(va, &s.top.tiles, &s.top.unreadable_tiles);
     let bottoms_cpu: Vec<Vec<u64>> = s.bottoms.iter().map(|b| cpu_tiles(b.base, &b.tiles, &b.unreadable_tiles)).collect();
     let gen_after = view_want::generation();
-    let gen_changed = gen_after != gen_before;
+    let gen_change = GenChange::between(gen_before, gen_after);
     let cpu_tiles_us = u64::try_from(cpu_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
 
     let finish_t0 = Instant::now();
     let (nodes, bottom_bytes, invalidated) = with(|r| {
-        finish_walk_checked(r, va, frame, writes, gen_after, gen_changed, &s, top_cpu, bottoms_cpu, &mut tiles, BOTTOMS)
+        finish_walk_checked(r, va, frame, writes, gen_after, gen_change, &s, top_cpu, bottoms_cpu, &mut tiles, BOTTOMS)
     });
     guard.finished = true;
     drop(guard);
@@ -905,6 +1285,77 @@ mod bg_walk_tests {
     use std::sync::{mpsc, Arc};
     use std::time::Duration;
 
+    struct ForceSpawnFailureGuard(bool);
+
+    impl ForceSpawnFailureGuard {
+        fn new(fail: bool) -> Self {
+            let prev = FORCE_WORKER_SPAWN_FAILURE.with(|f| f.replace(fail));
+            Self(prev)
+        }
+    }
+
+    impl Drop for ForceSpawnFailureGuard {
+        fn drop(&mut self) {
+            FORCE_WORKER_SPAWN_FAILURE.with(|f| f.set(self.0));
+        }
+    }
+
+    fn put_u32(buf: &mut [u8], at: usize, words: &[u32]) {
+        for (k, w) in words.iter().enumerate() {
+            buf[at + 4 * k..at + 4 * k + 4].copy_from_slice(&w.to_le_bytes());
+        }
+    }
+
+    fn covers_tile(tiles: &[(u64, u64)], tile_va: u64) -> bool {
+        tiles
+            .iter()
+            .any(|&(at, len)| tile_va >= at && tile_va.saturating_add(TILE) <= at.saturating_add(len))
+    }
+
+    fn build_two_tile_blas() -> (Vec<u8>, Vec<u8>, u32) {
+        let mut tile0 = vec![0u8; TILE as usize];
+        let root = (bvh::HEADER_BYTES / 8) as u32 | bvh::BOX32;
+        let leaf0_off = bvh::HEADER_BYTES + 128;
+        let leaf0_id = (leaf0_off / 8) as u32;
+        let leaf1_id = (TILE / 8) as u32;
+        put_u32(&mut tile0, bvh::ROOT_AT, &[root]);
+        put_u32(&mut tile0, bvh::HEADER_BYTES, &[leaf0_id, leaf1_id, bvh::INVALID, bvh::INVALID]);
+        put_u32(&mut tile0, leaf0_off + 48, &[1, 0, bvh::INVALID, 0x89]);
+
+        let mut tile1 = vec![0u8; TILE as usize];
+        put_u32(&mut tile1, 48, &[1, 1, bvh::INVALID, 0x89]);
+        (tile0, tile1, root)
+    }
+
+    fn build_two_tile_tlas(blas_a: (u64, u32), blas_b: (u64, u32)) -> (Vec<u8>, Vec<u8>) {
+        let mut tile0 = vec![0u8; TILE as usize];
+        let root = (bvh::HEADER_BYTES / 8) as u32 | bvh::BOX32;
+        let inst0_off = bvh::HEADER_BYTES + 128;
+        let inst0_id = (inst0_off / 8) as u32 | bvh::INSTANCE;
+        let inst1_id = (TILE / 8) as u32 | bvh::INSTANCE;
+        put_u32(&mut tile0, bvh::ROOT_AT, &[root]);
+        put_u32(&mut tile0, bvh::HEADER_BYTES, &[inst0_id, inst1_id, bvh::INVALID, bvh::INVALID]);
+        put_u32(&mut tile0, inst0_off + 56, &[blas_a.1, (blas_a.0 >> 8) as u32]);
+
+        let mut tile1 = vec![0u8; TILE as usize];
+        put_u32(&mut tile1, 56, &[blas_b.1, (blas_b.0 >> 8) as u32]);
+        (tile0, tile1)
+    }
+
+    fn build_tlas_two_blases(blas_a: (u64, u32), blas_b: (u64, u32)) -> Vec<u8> {
+        let mut tile0 = vec![0u8; TILE as usize];
+        let root = (bvh::HEADER_BYTES / 8) as u32 | bvh::BOX32;
+        let inst0_off = bvh::HEADER_BYTES + 128;
+        let inst1_off = bvh::HEADER_BYTES + 256;
+        let inst0_id = (inst0_off / 8) as u32 | bvh::INSTANCE;
+        let inst1_id = (inst1_off / 8) as u32 | bvh::INSTANCE;
+        put_u32(&mut tile0, bvh::ROOT_AT, &[root]);
+        put_u32(&mut tile0, bvh::HEADER_BYTES, &[inst0_id, inst1_id, bvh::INVALID, bvh::INVALID]);
+        put_u32(&mut tile0, inst0_off + 56, &[blas_a.1, (blas_a.0 >> 8) as u32]);
+        put_u32(&mut tile0, inst1_off + 56, &[blas_b.1, (blas_b.0 >> 8) as u32]);
+        tile0
+    }
+
     fn build_tlas_and_blas(blas_va: u64) -> (Vec<u8>, Vec<u8>) {
         let blas = bvh::build(&[[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]], 0);
         let inst = bvh::Instance {
@@ -927,12 +1378,12 @@ mod bg_walk_tests {
     fn walk_with_mid_hook(
         r: &mut Reg,
         va: u64,
-        gen: (u64, u64),
-        gen_changed: bool,
+        gen_before: (u64, u64),
+        gen_after: (u64, u64),
         read: &mut dyn FnMut(u64, &mut [u8]) -> bool,
         during_walk: impl FnOnce(&mut Reg),
     ) -> (Vec<(u64, u64)>, bool) {
-        let (frame, writes, fresh) = begin_walk_with_fresh(r, va).expect("begin_walk_with_fresh");
+        let (frame, writes, fresh) = begin_walk_with_fresh(r, va, gen_before.0).expect("begin_walk_with_fresh");
         let s = bvh::walk_scene(read, va, &bvh::Limits::default(), &mut |b| !fresh.contains(&b));
         during_walk(r);
         let mut tiles: Vec<(u64, u64)> = s
@@ -948,8 +1399,20 @@ mod bg_walk_tests {
             .iter()
             .map(|b| cpu_tiles_with(b.base, &b.tiles, &b.unreadable_tiles, |a| a))
             .collect();
-        let (_, _, invalidated) =
-            finish_walk_checked(r, va, frame, writes, gen, gen_changed, &s, top_cpu, bottoms_cpu, &mut tiles, BOTTOMS);
+        let gen_change = GenChange::between(gen_before, gen_after);
+        let (_, _, invalidated) = finish_walk_checked(
+            r,
+            va,
+            frame,
+            writes,
+            gen_after,
+            gen_change,
+            &s,
+            top_cpu,
+            bottoms_cpu,
+            &mut tiles,
+            BOTTOMS,
+        );
         (tiles, invalidated)
     }
 
@@ -975,13 +1438,13 @@ mod bg_walk_tests {
 
         let mut r = Reg::default();
         // 1. Initial walk of TLAS_B -> BLAS_2 so it is watched.
-        let (_, inv_b) = walk_with_mid_hook(&mut r, TLAS_B, (1, 1), false, &mut read, |_| {});
+        let (_, inv_b) = walk_with_mid_hook(&mut r, TLAS_B, (1, 1), (1, 1), &mut read, |_| {});
         assert!(!inv_b);
         assert!(!r.tops.iter().find(|t| t.va == TLAS_B).unwrap().stale);
 
         // 2. Walk TLAS_A -> BLAS_1 while UNRELATED writes hit TLAS_B, BLAS_2, and an unwatched page.
         // Previously `r.writes != writes` forced an infinite every-frame re-walk of TLAS_A!
-        let (tiles_a, inv_a) = walk_with_mid_hook(&mut r, TLAS_A, (1, 1), false, &mut read, |reg| {
+        let (tiles_a, inv_a) = walk_with_mid_hook(&mut r, TLAS_A, (1, 1), (1, 1), &mut read, |reg| {
             mark_written(reg, &[TLAS_B as usize, BLAS_2 as usize, UNRELATED_PAGE as usize], 0x1000);
         });
         assert!(!inv_a, "unrelated writes outside TLAS_A/BLAS_1 must NOT invalidate TLAS_A");
@@ -995,7 +1458,7 @@ mod bg_walk_tests {
         // 3. Overlapping write to TLAS_A during a walk MUST invalidate, retain prior coverage, and
         // schedule TLAS_A for immediate retry.
         let (tiles_overlap, inv_overlap) =
-            walk_with_mid_hook(&mut r, TLAS_A, (1, 1), false, &mut read, |reg| {
+            walk_with_mid_hook(&mut r, TLAS_A, (1, 1), (1, 1), &mut read, |reg| {
                 mark_written(reg, &[TLAS_A as usize], 0x1000);
             });
         assert!(inv_overlap, "overlapping write to TLAS_A during walk must invalidate");
@@ -1008,7 +1471,7 @@ mod bg_walk_tests {
 
         // 4. Overlapping write to a cached/shared BLAS referenced by TLAS_A (even when BLAS_1 was
         // skipped by `fresh_bottoms` during walk_scene) MUST invalidate TLAS_A.
-        let (_, inv_shared_blas) = walk_with_mid_hook(&mut r, TLAS_A, (1, 1), false, &mut read, |reg| {
+        let (_, inv_shared_blas) = walk_with_mid_hook(&mut r, TLAS_A, (1, 1), (1, 1), &mut read, |reg| {
             mark_written(reg, &[BLAS_1 as usize], 0x1000);
         });
         assert!(inv_shared_blas, "write to shared referenced BLAS during walk must invalidate TLAS_A");
@@ -1017,7 +1480,7 @@ mod bg_walk_tests {
 
         // 4b. Subsequent clean re-walk after the pre-existing BLAS_1 write must re-walk BLAS_1
         // and clear both BLAS_1 and TLAS_A stale/dirty_write flags (no self-invalidation loop).
-        let (tiles_clean, inv_clean) = walk_with_mid_hook(&mut r, TLAS_A, (1, 1), false, &mut read, |_| {});
+        let (tiles_clean, inv_clean) = walk_with_mid_hook(&mut r, TLAS_A, (1, 1), (1, 1), &mut read, |_| {});
         assert!(!inv_clean, "clean re-walk after pre-existing BLAS write must succeed");
         assert!(tiles_clean.contains(&(TLAS_A, TILE)) && tiles_clean.contains(&(BLAS_1, TILE)));
         assert!(!r.bottoms[&BLAS_1].stale && !r.bottoms[&BLAS_1].dirty_write);
@@ -1038,7 +1501,7 @@ mod bg_walk_tests {
             }
             false
         };
-        let (_, inv_new) = walk_with_mid_hook(&mut r, TLAS_NEW, (1, 1), false, &mut read_new, |reg| {
+        let (_, inv_new) = walk_with_mid_hook(&mut r, TLAS_NEW, (1, 1), (1, 1), &mut read_new, |reg| {
             assert!(!reg.watch.contains_key(&(BLAS_NEW / TILE)));
             mark_written(reg, &[BLAS_NEW as usize], 0x1000);
         });
@@ -1062,20 +1525,21 @@ mod bg_walk_tests {
         };
 
         let mut r = Reg::default();
-        let (_, inv1) = walk_with_mid_hook(&mut r, TLAS_A, (1, 1), false, &mut read, |_| {});
+        let (_, inv1) = walk_with_mid_hook(&mut r, TLAS_A, (1, 1), (1, 1), &mut read, |_| {});
         assert!(!inv1);
         let prior_tiles = r.tops[0].tiles.clone();
         let prior_refs = r.tops[0].referenced.clone();
         assert!(!prior_tiles.is_empty() && prior_refs == vec![BLAS_1]);
 
-        // Second walk sees a remap/generation change mid-walk (`gen_changed == true`) and unreadable memory.
+        // Second walk sees an actual VA remap mid-walk (`map_gen`: 1 -> 2) and unreadable memory.
         let mut unreadable = |_a: u64, _out: &mut [u8]| false;
-        let (tiles2, inv2) = walk_with_mid_hook(&mut r, TLAS_A, (2, 1), true, &mut unreadable, |_| {});
-        assert!(inv2, "generation change mid-walk must invalidate");
-        assert!(tiles2.is_empty(), "remapped walk must not ask torn tiles");
-        assert_eq!(r.tops[0].tiles, prior_tiles, "prior TLAS tiles must be retained across remapped walk");
-        assert_eq!(r.tops[0].referenced, prior_refs, "prior BLAS refs must be retained across remapped walk");
+        let (tiles2, inv2) = walk_with_mid_hook(&mut r, TLAS_A, (1, 1), (2, 1), &mut unreadable, |_| {});
+        assert!(inv2, "VA remap mid-walk must invalidate");
+        assert!(tiles2.is_empty(), "remapped walk must not ask torn or stale old-mapping tiles");
+        assert_eq!(r.tops[0].tiles, prior_tiles, "prior TLAS metadata must be retained across aborted remap walk");
+        assert_eq!(r.tops[0].referenced, prior_refs, "prior BLAS refs must be retained across aborted remap walk");
         assert!(r.tops[0].stale && r.tops[0].dirty_write && !r.tops[0].walking);
+        assert!(r.bottoms[&BLAS_1].stale, "referenced BLAS must be marked stale on VA remap");
         assert_eq!(due(&mut r), vec![TLAS_A]);
     }
 
@@ -1123,5 +1587,500 @@ mod bg_walk_tests {
         );
         worker.shutdown();
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn worker_spawn_failure_and_exit_fall_back_synchronously_and_publish_coverage() {
+        const TLAS: u64 = 0x1400_0000;
+        const BLAS: u64 = 0x2400_0000;
+
+        let (t_mem, b_mem) = build_tlas_and_blas(BLAS);
+        let mut read = |a: u64, out: &mut [u8]| {
+            for (base, data) in [(TLAS, &t_mem), (BLAS, &b_mem)] {
+                if a >= base && a + out.len() as u64 <= base + data.len() as u64 {
+                    out.copy_from_slice(&data[(a - base) as usize..][..out.len()]);
+                    return true;
+                }
+            }
+            false
+        };
+
+        let mut r = Reg::default();
+        let (_, inv0) = walk_with_mid_hook(&mut r, TLAS, (1, 1), (1, 1), &mut read, |_| {});
+        assert!(!inv0);
+
+        // 1. Forced worker spawn failure: `dispatch_frame` MUST NOT enqueue wakes to nobody and
+        // MUST fall back synchronously on that frame and publish full coverage cleanly.
+        mark_written(&mut r, &[TLAS as usize, BLAS as usize], 0x1000);
+        let worker = FrameWorker::new();
+        let mut published1 = Vec::new();
+        {
+            let _force_fail = ForceSpawnFailureGuard::new(true);
+            dispatch_frame(
+                &worker,
+                1,
+                false,
+                || spawn_worker_thread("ucl-bvh-walk-test", || {}),
+                |target_frame| {
+                    for va in due_at(&mut r, target_frame) {
+                        let (tiles, inv) = walk_with_mid_hook(&mut r, va, (1, 1), (1, 1), &mut read, |_| {});
+                        assert!(!inv);
+                        published1.extend(tiles);
+                    }
+                },
+            );
+        }
+        assert_eq!(worker.status(), WorkerStatus::Failed);
+        assert!(!worker.has_pending(), "failed worker startup must not leave pending wake");
+        assert!(covers_tile(&published1, TLAS) && covers_tile(&published1, BLAS));
+        assert!(!r.tops[0].stale && !r.tops[0].dirty_write);
+
+        // Subsequent frame on a Failed worker also runs sync fallback without enqueuing.
+        mark_written(&mut r, &[BLAS as usize], 0x1000);
+        let mut published2 = Vec::new();
+        dispatch_frame(
+            &worker,
+            2,
+            false,
+            || panic!("failed worker must stay safely in sync fallback"),
+            |target_frame| {
+                for va in due_at(&mut r, target_frame) {
+                    let (tiles, inv) = walk_with_mid_hook(&mut r, va, (1, 1), (1, 1), &mut read, |_| {});
+                    assert!(!inv);
+                    published2.extend(tiles);
+                }
+            },
+        );
+        assert_eq!(worker.status(), WorkerStatus::Failed);
+        assert!(!worker.has_pending());
+        assert!(covers_tile(&published2, TLAS) && covers_tile(&published2, BLAS));
+        assert!(!r.tops[0].stale && !r.bottoms[&BLAS].stale);
+
+        // 2. Worker thread exits unexpectedly: `WorkerExitGuard` marks `Exited` and clears pending,
+        // and the next frame falls back synchronously and publishes coverage cleanly.
+        struct NotifyOnDrop(Option<mpsc::Sender<()>>);
+        impl Drop for NotifyOnDrop {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+
+        let worker2 = Arc::new(FrameWorker::new());
+        let (exited_tx, exited_rx) = mpsc::channel();
+        let w2 = worker2.clone();
+        let mut ran_sync_on_live_worker = false;
+        dispatch_frame(
+            &worker2,
+            3,
+            false,
+            move || {
+                spawn_worker_thread("ucl-bvh-walk-exit-test", move || {
+                    // Drop order is reverse of declaration: `_exit_guard` marks Exited BEFORE
+                    // `_notify_after_exit` signals the test thread.
+                    let _notify_after_exit = NotifyOnDrop(Some(exited_tx));
+                    let _exit_guard = WorkerExitGuard(&w2);
+                    let _ = w2.take_pending_blocking();
+                })
+            },
+            |_| ran_sync_on_live_worker = true,
+        );
+        assert!(!ran_sync_on_live_worker, "live worker spawn should hand off asynchronously");
+        exited_rx.recv_timeout(Duration::from_secs(2)).expect("worker exit guard ran");
+        assert_eq!(worker2.status(), WorkerStatus::Exited);
+        assert!(!worker2.has_pending());
+
+        mark_written(&mut r, &[TLAS as usize, BLAS as usize], 0x1000);
+        let mut published3 = Vec::new();
+        dispatch_frame(
+            &worker2,
+            4,
+            false,
+            || panic!("exited worker must fall back synchronously instead of enqueuing"),
+            |target_frame| {
+                for va in due_at(&mut r, target_frame) {
+                    let (tiles, inv) = walk_with_mid_hook(&mut r, va, (1, 1), (1, 1), &mut read, |_| {});
+                    assert!(!inv);
+                    published3.extend(tiles);
+                }
+            },
+        );
+        assert!(!worker2.has_pending());
+        assert!(covers_tile(&published3, TLAS) && covers_tile(&published3, BLAS));
+        assert!(!r.tops[0].stale && !r.tops[0].dirty_write);
+    }
+
+    #[test]
+    fn partial_incomplete_walk_preserves_prior_coverage_and_keeps_retry_watch_armed() {
+        const TLAS: u64 = 0x1600_0000;
+        const TLAS_TILE1: u64 = TLAS + TILE;
+        const BLAS_A: u64 = 0x2600_0000;
+        const BLAS_B: u64 = 0x2700_0000;
+        const BLAS_B_TILE1: u64 = BLAS_B + TILE;
+
+        let blas_a = bvh::build(&[[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]], 0);
+        let mut blas_a_mem = blas_a.data.clone();
+        blas_a_mem.resize(TILE as usize, 0);
+        let (blas_b_tile0, blas_b_tile1, blas_b_root) = build_two_tile_blas();
+        let (mut tlas_tile0, tlas_tile1) = build_two_tile_tlas((BLAS_A, blas_a.root), (BLAS_B, blas_b_root));
+
+        let try_region = |a: u64, out: &mut [u8], base: u64, data: &[u8]| {
+            if a >= base && a + out.len() as u64 <= base + data.len() as u64 {
+                out.copy_from_slice(&data[(a - base) as usize..][..out.len()]);
+                true
+            } else {
+                false
+            }
+        };
+
+        let mut r = Reg::default();
+
+        // 1. Initial complete walk establishes full coverage {TLAS_0, TLAS_1, BLAS_A, BLAS_B_0, BLAS_B_1}.
+        {
+            let mut read_all = |a: u64, out: &mut [u8]| {
+                try_region(a, out, TLAS, &tlas_tile0)
+                    || try_region(a, out, TLAS_TILE1, &tlas_tile1)
+                    || try_region(a, out, BLAS_A, &blas_a_mem)
+                    || try_region(a, out, BLAS_B, &blas_b_tile0)
+                    || try_region(a, out, BLAS_B_TILE1, &blas_b_tile1)
+            };
+            let (_, inv) = walk_with_mid_hook(&mut r, TLAS, (1, 1), (1, 1), &mut read_all, |_| {});
+            assert!(!inv);
+        }
+        assert_eq!(r.tops[0].tiles, vec![(TLAS, 2 * TILE)]);
+        assert_eq!(r.tops[0].referenced, vec![BLAS_A, BLAS_B]);
+        assert_eq!(r.bottoms[&BLAS_A].tiles, vec![(BLAS_A, TILE)]);
+        assert_eq!(r.bottoms[&BLAS_B].tiles, vec![(BLAS_B, 2 * TILE)]);
+        assert!(!r.tops[0].stale);
+
+        // 2. Partial incomplete TLAS walk on the SAME mapping: TLAS_0 + BLAS_A readable,
+        // TLAS_1 (referencing BLAS_B) unreadable. Must preserve {A, B} (NOT shrink to {A}) and
+        // keep retry watch armed on TLAS_1.
+        mark_written(&mut r, &[TLAS as usize], 0x1000);
+        {
+            let mut read_partial_top = |a: u64, out: &mut [u8]| {
+                try_region(a, out, TLAS, &tlas_tile0)
+                    || try_region(a, out, BLAS_A, &blas_a_mem)
+                    || try_region(a, out, BLAS_B, &blas_b_tile0)
+                    || try_region(a, out, BLAS_B_TILE1, &blas_b_tile1)
+            };
+            let (_, inv) = walk_with_mid_hook(&mut r, TLAS, (1, 1), (1, 1), &mut read_partial_top, |_| {});
+            assert!(!inv);
+        }
+        assert_eq!(
+            r.tops[0].tiles,
+            vec![(TLAS, 2 * TILE)],
+            "partial incomplete TLAS walk must preserve prior TLAS_1 coverage"
+        );
+        assert_eq!(
+            r.tops[0].referenced,
+            vec![BLAS_A, BLAS_B],
+            "partial incomplete TLAS walk must preserve prior BLAS_B reference"
+        );
+        assert!(r.tops[0].stale, "partial incomplete TLAS walk must stay stale for retry");
+        assert!(
+            r.watch.contains_key(&(TLAS_TILE1 / TILE)),
+            "retry watch must remain armed for unreadable TLAS_1 tile"
+        );
+        // Reissuing after an ask-forget on the same mapping must cover BOTH A and B.
+        let reissued = view_made_lookup(&mut r, TLAS, (1, 2)).expect("reissue during backoff");
+        assert!(covers_tile(&reissued, TLAS) && covers_tile(&reissued, TLAS_TILE1));
+        assert!(covers_tile(&reissued, BLAS_A));
+        assert!(covers_tile(&reissued, BLAS_B) && covers_tile(&reissued, BLAS_B_TILE1));
+
+        // 3. Partial incomplete BLAS_B walk on the SAME mapping: TLAS complete, BLAS_A readable,
+        // BLAS_B tile 0 readable, BLAS_B tile 1 unreadable. Must preserve {BLAS_B_0, BLAS_B_1}.
+        mark_written(&mut r, &[BLAS_B as usize], 0x1000);
+        {
+            let mut read_partial_blas = |a: u64, out: &mut [u8]| {
+                try_region(a, out, TLAS, &tlas_tile0)
+                    || try_region(a, out, TLAS_TILE1, &tlas_tile1)
+                    || try_region(a, out, BLAS_A, &blas_a_mem)
+                    || try_region(a, out, BLAS_B, &blas_b_tile0)
+            };
+            let (_, inv) = walk_with_mid_hook(&mut r, TLAS, (1, 2), (1, 2), &mut read_partial_blas, |_| {});
+            assert!(!inv);
+        }
+        assert_eq!(
+            r.bottoms[&BLAS_B].tiles,
+            vec![(BLAS_B, 2 * TILE)],
+            "partial incomplete BLAS walk must NOT shrink prior 2-tile BLAS coverage to 1 tile"
+        );
+        assert!(r.bottoms[&BLAS_B].stale && r.tops[0].stale);
+        assert!(
+            r.watch.contains_key(&(BLAS_B_TILE1 / TILE)),
+            "retry watch must remain armed for unreadable BLAS_B tile 1"
+        );
+
+        // 4. Complete walk cleanly prunes removed references/tiles once all reads succeed.
+        let inst0_id = ((bvh::HEADER_BYTES + 128) / 8) as u32 | bvh::INSTANCE;
+        put_u32(&mut tlas_tile0, bvh::HEADER_BYTES, &[inst0_id, bvh::INVALID, bvh::INVALID, bvh::INVALID]);
+        mark_written(&mut r, &[TLAS as usize], 0x1000);
+        {
+            let mut read_pruned = |a: u64, out: &mut [u8]| {
+                try_region(a, out, TLAS, &tlas_tile0) || try_region(a, out, BLAS_A, &blas_a_mem)
+            };
+            let (_, inv) = walk_with_mid_hook(&mut r, TLAS, (1, 2), (1, 2), &mut read_pruned, |_| {});
+            assert!(!inv);
+        }
+        assert_eq!(r.tops[0].tiles, vec![(TLAS, TILE)]);
+        assert_eq!(r.tops[0].referenced, vec![BLAS_A]);
+        assert!(!r.tops[0].stale, "complete walk clears stale and commits pruned coverage");
+
+        // 5. After a VA remap (`map_gen`: 1 -> 2), an incomplete walk must NOT merge stale ranges
+        // from the old mapping.
+        let inst1_id = (TILE / 8) as u32 | bvh::INSTANCE;
+        put_u32(&mut tlas_tile0, bvh::HEADER_BYTES, &[inst0_id, inst1_id, bvh::INVALID, bvh::INVALID]);
+        {
+            let mut read_all = |a: u64, out: &mut [u8]| {
+                try_region(a, out, TLAS, &tlas_tile0)
+                    || try_region(a, out, TLAS_TILE1, &tlas_tile1)
+                    || try_region(a, out, BLAS_A, &blas_a_mem)
+                    || try_region(a, out, BLAS_B, &blas_b_tile0)
+                    || try_region(a, out, BLAS_B_TILE1, &blas_b_tile1)
+            };
+            let _ = walk_with_mid_hook(&mut r, TLAS, (1, 2), (1, 2), &mut read_all, |_| {});
+        }
+        assert_eq!(r.tops[0].referenced, vec![BLAS_A, BLAS_B]);
+        {
+            let mut read_partial_remapped = |a: u64, out: &mut [u8]| {
+                try_region(a, out, TLAS, &tlas_tile0) || try_region(a, out, BLAS_A, &blas_a_mem)
+            };
+            let (tiles_remap, inv) =
+                walk_with_mid_hook(&mut r, TLAS, (2, 2), (2, 2), &mut read_partial_remapped, |_| {});
+            assert!(!inv);
+            assert!(covers_tile(&tiles_remap, TLAS) && covers_tile(&tiles_remap, BLAS_A));
+            assert!(!covers_tile(&tiles_remap, TLAS_TILE1) && !covers_tile(&tiles_remap, BLAS_B));
+        }
+        assert_eq!(r.tops[0].tiles, vec![(TLAS, TILE)], "VA remap must not merge old-mapping TLAS_1");
+        assert_eq!(r.tops[0].referenced, vec![BLAS_A], "VA remap must not merge old-mapping BLAS_B");
+        assert!(r.tops[0].stale);
+    }
+
+    #[test]
+    fn shared_blas_referenced_by_multiple_tlases_stays_covered_across_updates() {
+        const TLAS_1: u64 = 0x1800_0000;
+        const TLAS_2: u64 = 0x1900_0000;
+        const BLAS_SHARED: u64 = 0x2800_0000;
+        const BLAS_SHARED_TILE1: u64 = BLAS_SHARED + TILE;
+        const BLAS_ONLY_1: u64 = 0x2900_0000;
+        const BLAS_ONLY_2: u64 = 0x2A00_0000;
+
+        let (shared_t0, shared_t1, shared_root) = build_two_tile_blas();
+        let b_only1 = bvh::build(&[[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]], 0);
+        let mut b_only1_mem = b_only1.data.clone();
+        b_only1_mem.resize(TILE as usize, 0);
+        let b_only2 = bvh::build(&[[[2.0, 0.0, 0.0], [3.0, 0.0, 0.0], [2.0, 1.0, 0.0]]], 0);
+        let mut b_only2_mem = b_only2.data.clone();
+        b_only2_mem.resize(TILE as usize, 0);
+
+        let mut tlas1_mem = build_tlas_two_blases((BLAS_SHARED, shared_root), (BLAS_ONLY_1, b_only1.root));
+        let tlas2_mem = build_tlas_two_blases((BLAS_SHARED, shared_root), (BLAS_ONLY_2, b_only2.root));
+
+        let try_region = |a: u64, out: &mut [u8], base: u64, data: &[u8]| {
+            if a >= base && a + out.len() as u64 <= base + data.len() as u64 {
+                out.copy_from_slice(&data[(a - base) as usize..][..out.len()]);
+                true
+            } else {
+                false
+            }
+        };
+
+        let mut r = Reg::default();
+        // 1. Both TLAS_1 and TLAS_2 walk cleanly and share 2-tile BLAS_SHARED.
+        {
+            let mut read_all = |a: u64, out: &mut [u8]| {
+                try_region(a, out, TLAS_1, &tlas1_mem)
+                    || try_region(a, out, TLAS_2, &tlas2_mem)
+                    || try_region(a, out, BLAS_SHARED, &shared_t0)
+                    || try_region(a, out, BLAS_SHARED_TILE1, &shared_t1)
+                    || try_region(a, out, BLAS_ONLY_1, &b_only1_mem)
+                    || try_region(a, out, BLAS_ONLY_2, &b_only2_mem)
+            };
+            let (t1, inv1) = walk_with_mid_hook(&mut r, TLAS_1, (1, 1), (1, 1), &mut read_all, |_| {});
+            let (t2, inv2) = walk_with_mid_hook(&mut r, TLAS_2, (1, 1), (1, 1), &mut read_all, |_| {});
+            assert!(!inv1 && !inv2);
+            assert!(covers_tile(&t1, BLAS_SHARED) && covers_tile(&t1, BLAS_SHARED_TILE1));
+            assert!(covers_tile(&t2, BLAS_SHARED) && covers_tile(&t2, BLAS_SHARED_TILE1));
+        }
+
+        // 2. Write to BLAS_SHARED marks BOTH TLAS_1 and TLAS_2 stale.
+        mark_written(&mut r, &[BLAS_SHARED as usize], 0x1000);
+        assert!(r.bottoms[&BLAS_SHARED].stale);
+        assert!(r.tops.iter().find(|t| t.va == TLAS_1).unwrap().stale);
+        assert!(r.tops.iter().find(|t| t.va == TLAS_2).unwrap().stale);
+
+        // 3. TLAS_1 re-walks while BLAS_SHARED tile 1 is transiently unreadable: shared BLAS MUST
+        // preserve both tiles for BOTH TLAS_1 and TLAS_2 instead of shrinking to 1 tile.
+        {
+            let mut read_partial_shared = |a: u64, out: &mut [u8]| {
+                try_region(a, out, TLAS_1, &tlas1_mem)
+                    || try_region(a, out, TLAS_2, &tlas2_mem)
+                    || try_region(a, out, BLAS_SHARED, &shared_t0)
+                    || try_region(a, out, BLAS_ONLY_1, &b_only1_mem)
+                    || try_region(a, out, BLAS_ONLY_2, &b_only2_mem)
+            };
+            let (_, inv) = walk_with_mid_hook(&mut r, TLAS_1, (1, 1), (1, 1), &mut read_partial_shared, |_| {});
+            assert!(!inv);
+        }
+        assert_eq!(r.bottoms[&BLAS_SHARED].tiles, vec![(BLAS_SHARED, 2 * TILE)]);
+        assert!(r.bottoms[&BLAS_SHARED].stale);
+        assert!(r.watch.contains_key(&(BLAS_SHARED_TILE1 / TILE)));
+        let t1_known = known_tiles(
+            r.tops.iter().find(|t| t.va == TLAS_1).unwrap(),
+            &r.bottoms,
+            &r.bottom_map_gen,
+            1,
+        );
+        let t2_known = known_tiles(
+            r.tops.iter().find(|t| t.va == TLAS_2).unwrap(),
+            &r.bottoms,
+            &r.bottom_map_gen,
+            1,
+        );
+        assert!(covers_tile(&t1_known, BLAS_SHARED) && covers_tile(&t1_known, BLAS_SHARED_TILE1));
+        assert!(covers_tile(&t2_known, BLAS_SHARED) && covers_tile(&t2_known, BLAS_SHARED_TILE1));
+
+        // 4. Shared BLAS tile 1 becomes readable again: TLAS_1 completes it, then TLAS_2 reuses
+        // the freshly validated shared BLAS cleanly.
+        mark_written(&mut r, &[BLAS_SHARED_TILE1 as usize], 0x1000);
+        {
+            let mut read_all = |a: u64, out: &mut [u8]| {
+                try_region(a, out, TLAS_1, &tlas1_mem)
+                    || try_region(a, out, TLAS_2, &tlas2_mem)
+                    || try_region(a, out, BLAS_SHARED, &shared_t0)
+                    || try_region(a, out, BLAS_SHARED_TILE1, &shared_t1)
+                    || try_region(a, out, BLAS_ONLY_1, &b_only1_mem)
+                    || try_region(a, out, BLAS_ONLY_2, &b_only2_mem)
+            };
+            let (_, inv1) = walk_with_mid_hook(&mut r, TLAS_1, (1, 1), (1, 1), &mut read_all, |_| {});
+            assert!(!inv1);
+            assert!(!r.bottoms[&BLAS_SHARED].stale);
+            assert!(!r.tops.iter().find(|t| t.va == TLAS_1).unwrap().stale);
+
+            let (_, inv2) = walk_with_mid_hook(&mut r, TLAS_2, (1, 1), (1, 1), &mut read_all, |_| {});
+            assert!(!inv2);
+            assert!(!r.tops.iter().find(|t| t.va == TLAS_2).unwrap().stale);
+        }
+
+        // 5. Updating TLAS_1 to drop BLAS_SHARED leaves BLAS_SHARED covered and valid for TLAS_2.
+        let inst1_only_id = ((bvh::HEADER_BYTES + 256) / 8) as u32 | bvh::INSTANCE;
+        put_u32(&mut tlas1_mem, bvh::HEADER_BYTES, &[inst1_only_id, bvh::INVALID, bvh::INVALID, bvh::INVALID]);
+        mark_written(&mut r, &[TLAS_1 as usize], 0x1000);
+        {
+            let mut read_all = |a: u64, out: &mut [u8]| {
+                try_region(a, out, TLAS_1, &tlas1_mem)
+                    || try_region(a, out, TLAS_2, &tlas2_mem)
+                    || try_region(a, out, BLAS_SHARED, &shared_t0)
+                    || try_region(a, out, BLAS_SHARED_TILE1, &shared_t1)
+                    || try_region(a, out, BLAS_ONLY_1, &b_only1_mem)
+                    || try_region(a, out, BLAS_ONLY_2, &b_only2_mem)
+            };
+            let (_, inv1) = walk_with_mid_hook(&mut r, TLAS_1, (1, 1), (1, 1), &mut read_all, |_| {});
+            assert!(!inv1);
+        }
+        assert_eq!(r.tops.iter().find(|t| t.va == TLAS_1).unwrap().referenced, vec![BLAS_ONLY_1]);
+        assert_eq!(r.tops.iter().find(|t| t.va == TLAS_2).unwrap().referenced, vec![BLAS_SHARED, BLAS_ONLY_2]);
+        let t2_after_forget = view_made_lookup(&mut r, TLAS_2, (1, 2)).expect("TLAS_2 reissue after ask-forget");
+        assert!(covers_tile(&t2_after_forget, TLAS_2));
+        assert!(covers_tile(&t2_after_forget, BLAS_SHARED) && covers_tile(&t2_after_forget, BLAS_SHARED_TILE1));
+        assert!(covers_tile(&t2_after_forget, BLAS_ONLY_2));
+
+        // Subsequent write to BLAS_SHARED marks TLAS_2 stale + dirty_write and leaves TLAS_1 clean.
+        mark_written(&mut r, &[BLAS_SHARED as usize], 0x1000);
+        assert!(!r.tops.iter().find(|t| t.va == TLAS_1).unwrap().stale);
+        let t2_after_write = r.tops.iter().find(|t| t.va == TLAS_2).unwrap();
+        assert!(t2_after_write.stale && t2_after_write.dirty_write);
+    }
+
+    #[test]
+    fn ask_forget_without_va_remap_reissues_prior_coverage_while_va_remap_revalidates() {
+        const TLAS_A: u64 = 0x1C00_0000;
+        const BLAS_1: u64 = 0x2C00_0000;
+
+        let (t_a, b_1) = build_tlas_and_blas(BLAS_1);
+        let mut read = |a: u64, out: &mut [u8]| {
+            for (base, data) in [(TLAS_A, &t_a), (BLAS_1, &b_1)] {
+                if a >= base && a + out.len() as u64 <= base + data.len() as u64 {
+                    out.copy_from_slice(&data[(a - base) as usize..][..out.len()]);
+                    return true;
+                }
+            }
+            false
+        };
+
+        let mut r = Reg::default();
+        let (_, inv0) = walk_with_mid_hook(&mut r, TLAS_A, (1, 1), (1, 1), &mut read, |_| {});
+        assert!(!inv0);
+
+        // 1. Ask-forget WITHOUT VA remap (`(1, 1) -> (1, 2)`) during an in-flight walk:
+        //    - `view_made_lookup` while `walking == true` MUST reissue prior valid coverage
+        //      (never returning empty!).
+        //    - `finish_walk_checked` with `GenChange::AsksForgotten` MUST also reissue prior
+        //      valid coverage while scheduling immediate clean revalidation.
+        let mut mid_same_gen = None;
+        let mut mid_after_forget = None;
+        let mut mid_after_remap = None;
+        let (finish_tiles, inv_forget) =
+            walk_with_mid_hook(&mut r, TLAS_A, (1, 1), (1, 2), &mut read, |reg| {
+                assert!(reg.tops[0].walking);
+                mid_same_gen = view_made_lookup(reg, TLAS_A, (1, 1));
+                mid_after_forget = view_made_lookup(reg, TLAS_A, (1, 2));
+                mid_after_remap = view_made_lookup(reg, TLAS_A, (2, 2));
+            });
+        assert_eq!(mid_same_gen, Some(Vec::new()), "same gen while walking needs no duplicate ask");
+        let mid_reissued = mid_after_forget.expect("in-flight lookup must return Some");
+        assert!(
+            covers_tile(&mid_reissued, TLAS_A) && covers_tile(&mid_reissued, BLAS_1),
+            "ask-forget during in-flight walk must reissue prior valid coverage instead of empty: {mid_reissued:x?}"
+        );
+        assert_eq!(
+            mid_after_remap,
+            Some(Vec::new()),
+            "actual VA remap while walking must NOT reissue stale old-mapping ranges"
+        );
+        assert!(inv_forget, "mid-walk ask-forget must schedule clean revalidation");
+        assert!(
+            covers_tile(&finish_tiles, TLAS_A) && covers_tile(&finish_tiles, BLAS_1),
+            "finish_walk_checked on ask-forget without VA remap must reissue prior valid coverage: {finish_tiles:x?}"
+        );
+        assert!(r.tops[0].stale && r.tops[0].dirty_write && !r.tops[0].walking);
+        assert_eq!(due(&mut r), vec![TLAS_A]);
+
+        // Clean retry walk completes at (1, 2).
+        let (_, inv_retry) = walk_with_mid_hook(&mut r, TLAS_A, (1, 2), (1, 2), &mut read, |_| {});
+        assert!(!inv_retry);
+        assert!(!r.tops[0].stale && r.tops[0].gen == (1, 2));
+
+        // 2. Ask-forget WITHOUT VA remap on rebind (`!walking`, `(1, 2) -> (1, 3)`):
+        //    immediately reissues prior valid coverage AND schedules async revalidation on the
+        //    next frame (without sync-walking on duplicate same-frame calls).
+        let rebind_tiles = view_made_lookup(&mut r, TLAS_A, (1, 3))
+            .expect("ask-forget without VA remap must immediately reissue prior valid coverage");
+        assert!(covers_tile(&rebind_tiles, TLAS_A) && covers_tile(&rebind_tiles, BLAS_1));
+        assert!(r.tops[0].stale, "ask-forget rebind must schedule async revalidation");
+        assert_eq!(
+            view_made_lookup(&mut r, TLAS_A, (1, 3)),
+            Some(Vec::new()),
+            "duplicate same-frame view_made after reissue must not block or duplicate asks"
+        );
+        assert_eq!(due(&mut r), vec![TLAS_A], "next frame must run scheduled async revalidation");
+
+        // Complete async revalidation at (1, 3).
+        let (_, inv_reval) = walk_with_mid_hook(&mut r, TLAS_A, (1, 3), (1, 3), &mut read, |_| {});
+        assert!(!inv_reval);
+        assert!(!r.tops[0].stale && r.tops[0].gen == (1, 3));
+
+        // 3. Actual VA remap (`map_gen`: 1 -> 2) when NOT walking: MUST NOT reissue stale ranges
+        //    from the old mapping; returns `None` to force revalidation before publishing and
+        //    invalidates cached referenced BLASes.
+        assert_eq!(
+            view_made_lookup(&mut r, TLAS_A, (2, 3)),
+            None,
+            "actual VA remap must force revalidation instead of reissuing stale old-mapping ranges"
+        );
+        assert!(r.tops[0].stale && r.tops[0].dirty_write);
+        assert!(r.bottoms[&BLAS_1].stale, "cached referenced BLAS must be invalidated on VA remap");
     }
 }
