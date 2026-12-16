@@ -321,6 +321,7 @@ fn concurrent_equal_compute_submissions_run_one_job() {
 #[test]
 fn bound_state_follows_the_choice_from_a_shared_build() {
     let _phase = TestPhaseGuard::set(CompilePhase::Gameplay);
+    let _skip = TestImageSkipGuard::set(ImageSkipSetting::DefaultPhaseAware);
     let standins = [0x7E57_C111usize, 0x7E57_C112];
     let drivers = [0x7E57_D111usize, 0x7E57_D112];
     let (started_tx, started_rx) = mpsc::channel();

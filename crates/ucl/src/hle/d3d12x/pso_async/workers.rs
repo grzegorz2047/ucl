@@ -860,6 +860,28 @@ pub(super) enum DeferOutcome {
     RetryNow(Job),
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_AFTER_CLEAR_SENT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) struct AfterClearSentGuard(Option<Box<dyn FnOnce()>>);
+
+#[cfg(test)]
+impl Drop for AfterClearSentGuard {
+    fn drop(&mut self) {
+        TEST_AFTER_CLEAR_SENT.with(|h| *h.borrow_mut() = self.0.take());
+    }
+}
+
+#[cfg(test)]
+pub(super) fn set_after_clear_sent_for_test(hook: impl FnOnce() + 'static) -> AfterClearSentGuard {
+    let prev = TEST_AFTER_CLEAR_SENT.with(|h| h.borrow_mut().replace(Box::new(hook)));
+    AfterClearSentGuard(prev)
+}
+
 /// Return a deferred speculative preload job cleanly back to lazy state (`sent = false`,
 /// `paused_preload = false`, `job = Some(retry_job)`) using a `SeqCst` Dekker handoff against
 /// concurrent demand (`resolve` / `want`). Never queues into `PAUSED_PRELOADS` so preload workers
@@ -869,7 +891,12 @@ pub(super) fn try_defer_speculative_build(
     retry_job: Job,
     was_sent_queued: bool,
 ) -> DeferOutcome {
-    try_defer_speculative_build_with(build, retry_job, was_sent_queued, || {})
+    try_defer_speculative_build_with(build, retry_job, was_sent_queued, || {
+        #[cfg(test)]
+        if let Some(hook) = TEST_AFTER_CLEAR_SENT.with(|h| h.borrow_mut().take()) {
+            hook();
+        }
+    })
 }
 
 pub(super) fn try_defer_speculative_build_with(

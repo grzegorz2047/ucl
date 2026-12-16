@@ -192,7 +192,7 @@ pub(super) fn format_speculative_defer_event(
     let ahead_active = CACHED_BLOB_COMPILES.ahead_active.load(Ordering::Acquire);
     let (cap_bg, cap_wanted, _, cap_ahead) = CACHED_BLOB_COMPILES.caps();
     format!(
-        "gate event epoch={epoch} pool=cached_blob owner=pso_compile class=ahead wanted=false blocked=false ahead=true occupied={occupied} cap_bg={cap_bg} cap_wanted={cap_wanted} cap_ahead={cap_ahead} ahead_active={ahead_active} avail_bytes={} floor_bytes=null pending_bytes=null request_bytes=null dxil_bytes={dxil_bytes} max_dxil_bytes={max_dxil_bytes} decision=defer reason=speculative_direct_mesh_cap wait_us=0 driver_us=0 kind=\"{kind}\" cached=true thread={thread}",
+        "gate event epoch={epoch} pool=cached_blob owner=pso_compile class=ahead wanted=false blocked=false ahead=true occupied={occupied} cap_bg={cap_bg} cap_wanted={cap_wanted} cap_ahead={cap_ahead} ahead_active={ahead_active} avail_bytes={} floor_bytes=null pending_bytes=null request_bytes=null dxil_bytes={dxil_bytes} max_dxil_bytes={max_dxil_bytes} decision=defer reason=speculative_direct_mesh_cap wait_us=0 driver_us=0 kind=\"{kind}\" cached=null thread={thread}",
         format_opt_u64(avail),
     )
 }

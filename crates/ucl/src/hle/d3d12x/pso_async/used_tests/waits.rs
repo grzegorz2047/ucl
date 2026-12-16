@@ -200,6 +200,7 @@ fn a_bind_does_not_wait_for_a_pipeline_that_writes_only_images() {
     // (on a thread: a bind that waits would wait for `go`, below)
     let (bound_tx, bound) = mpsc::channel();
     std::thread::spawn(move || {
+        let _skip = TestImageSkipGuard::set(ImageSkipSetting::DefaultPhaseAware);
         let _phase = TestPhaseGuard::set(CompilePhase::Gameplay);
         let _ = bound_tx.send((resolve_wait_for(spared, None), resolve_wait_for(spared, None)));
     });
@@ -685,6 +686,7 @@ fn a_finished_or_dropped_build_lets_its_warm_up_go() {
 /// late or spared pipeline it does not count at all.
 #[test]
 fn a_dispatch_is_put_off_only_where_it_would_wait() {
+    let _skip = TestImageSkipGuard::set(ImageSkipSetting::DefaultPhaseAware);
     let _phase = TestPhaseGuard::set(CompilePhase::Gameplay);
     let (plain, spared) = (0x7E57_F001usize, 0x7E57_F002usize);
     let (go, finish) = mpsc::channel::<()>();
@@ -942,37 +944,63 @@ fn a_peek_changes_nothing() {
 fn gfx_and_cs_wait_budgets_are_phase_aware_by_default() {
     use std::time::Duration;
     for raw in [None, Some(""), Some("   "), Some("invalid")] {
-        let setting = parse_gfx_wait_setting(raw);
-        assert_eq!(setting, GfxWaitSetting::DefaultPhaseAware, "raw={raw:?}");
-        assert_eq!(effective_gfx_wait_budget(setting, CompilePhase::Idle), None);
-        assert_eq!(effective_gfx_wait_budget(setting, CompilePhase::BulkCompile), None);
+        let gfx_setting = parse_gfx_wait_setting(raw);
+        assert_eq!(gfx_setting, GfxWaitSetting::DefaultPhaseAware, "raw={raw:?}");
+        assert_eq!(effective_gfx_wait_budget(gfx_setting, CompilePhase::Idle), None);
+        assert_eq!(effective_gfx_wait_budget(gfx_setting, CompilePhase::BulkCompile), None);
         assert_eq!(
-            effective_gfx_wait_budget(setting, CompilePhase::Gameplay),
+            effective_gfx_wait_budget(gfx_setting, CompilePhase::Gameplay),
             Some(Duration::from_millis(DEFAULT_GFX_WAIT_MS))
         );
-        assert_eq!(effective_cs_wait_budget(setting, CompilePhase::Idle), None);
-        assert_eq!(effective_cs_wait_budget(setting, CompilePhase::BulkCompile), None);
+
+        let cs_setting = parse_cs_wait_setting(raw);
+        assert_eq!(cs_setting, GfxWaitSetting::Unbounded, "cs default must be unbounded: raw={raw:?}");
+        for phase in [CompilePhase::Idle, CompilePhase::BulkCompile, CompilePhase::Gameplay] {
+            assert_eq!(effective_cs_wait_budget(cs_setting, phase), None);
+        }
+    }
+
+    if std::env::var_os("UCL_CS_PSO_WAIT_MS").is_none() {
+        let _phase = TestPhaseGuard::set(CompilePhase::Gameplay);
+        assert_eq!(cs_wait_budget(), None, "live cs_wait_budget() must default to None");
+        assert!(!cs_goes_on(), "live cs_goes_on() must default to false");
+    }
+    if std::env::var_os("UCL_PSO_IMAGE_SKIP").is_none() {
+        let _phase = TestPhaseGuard::set(CompilePhase::Gameplay);
+        assert!(!image_skip(), "live image_skip() must default to false (AlwaysOff)");
+        assert!(!image_skip_active_now(), "live image_skip_active_now() must default to false");
+    }
+
+    for raw in [Some("phase"), Some(" PHASE "), Some("auto"), Some("Auto")] {
+        let cs_setting = parse_cs_wait_setting(raw);
+        assert_eq!(cs_setting, GfxWaitSetting::DefaultPhaseAware, "raw={raw:?}");
+        assert_eq!(effective_cs_wait_budget(cs_setting, CompilePhase::Idle), None);
+        assert_eq!(effective_cs_wait_budget(cs_setting, CompilePhase::BulkCompile), None);
         assert_eq!(
-            effective_cs_wait_budget(setting, CompilePhase::Gameplay),
+            effective_cs_wait_budget(cs_setting, CompilePhase::Gameplay),
             Some(Duration::from_millis(DEFAULT_CS_WAIT_MS))
         );
     }
 
     for raw in [Some("0"), Some(" 0 "), Some("unbounded"), Some("UNBOUNDED"), Some("off"), Some(" Off ")] {
-        let setting = parse_gfx_wait_setting(raw);
-        assert_eq!(setting, GfxWaitSetting::Unbounded, "raw={raw:?}");
+        let gfx_setting = parse_gfx_wait_setting(raw);
+        assert_eq!(gfx_setting, GfxWaitSetting::Unbounded, "raw={raw:?}");
+        let cs_setting = parse_cs_wait_setting(raw);
+        assert_eq!(cs_setting, GfxWaitSetting::Unbounded, "raw={raw:?}");
         for phase in [CompilePhase::Idle, CompilePhase::BulkCompile, CompilePhase::Gameplay] {
-            assert_eq!(effective_gfx_wait_budget(setting, phase), None);
-            assert_eq!(effective_cs_wait_budget(setting, phase), None);
+            assert_eq!(effective_gfx_wait_budget(gfx_setting, phase), None);
+            assert_eq!(effective_cs_wait_budget(cs_setting, phase), None);
         }
     }
 
     for (raw, ms) in [(Some("10"), 10u64), (Some(" 250 "), 250u64)] {
-        let setting = parse_gfx_wait_setting(raw);
-        assert_eq!(setting, GfxWaitSetting::Fixed(Duration::from_millis(ms)));
+        let gfx_setting = parse_gfx_wait_setting(raw);
+        assert_eq!(gfx_setting, GfxWaitSetting::Fixed(Duration::from_millis(ms)));
+        let cs_setting = parse_cs_wait_setting(raw);
+        assert_eq!(cs_setting, GfxWaitSetting::Fixed(Duration::from_millis(ms)));
         for phase in [CompilePhase::Idle, CompilePhase::BulkCompile, CompilePhase::Gameplay] {
-            assert_eq!(effective_gfx_wait_budget(setting, phase), Some(Duration::from_millis(ms)));
-            assert_eq!(effective_cs_wait_budget(setting, phase), Some(Duration::from_millis(ms)));
+            assert_eq!(effective_gfx_wait_budget(gfx_setting, phase), Some(Duration::from_millis(ms)));
+            assert_eq!(effective_cs_wait_budget(cs_setting, phase), Some(Duration::from_millis(ms)));
         }
     }
 
@@ -1052,7 +1080,14 @@ fn gfx_and_cs_wait_budgets_are_phase_aware_by_default() {
 
 #[test]
 fn image_skip_is_phase_aware_by_default_and_logs_unique_records_plus_powers_of_two() {
-    for raw in [None, Some(""), Some("   ")] {
+    for raw in [None, Some(""), Some("   "), Some("0"), Some(" 0 "), Some("false"), Some("OFF"), Some("unknown")] {
+        let setting = parse_image_skip_setting(raw);
+        assert_eq!(setting, ImageSkipSetting::AlwaysOff, "raw={raw:?}");
+        for phase in [CompilePhase::Idle, CompilePhase::BulkCompile, CompilePhase::Gameplay] {
+            assert!(!effective_image_skip(setting, phase));
+        }
+    }
+    for raw in [Some("phase"), Some(" PHASE "), Some("auto"), Some("Auto")] {
         let setting = parse_image_skip_setting(raw);
         assert_eq!(setting, ImageSkipSetting::DefaultPhaseAware, "raw={raw:?}");
         assert!(!effective_image_skip(setting, CompilePhase::Idle));
@@ -1064,13 +1099,6 @@ fn image_skip_is_phase_aware_by_default_and_logs_unique_records_plus_powers_of_t
         assert_eq!(setting, ImageSkipSetting::AlwaysOn, "raw={raw:?}");
         for phase in [CompilePhase::Idle, CompilePhase::BulkCompile, CompilePhase::Gameplay] {
             assert!(effective_image_skip(setting, phase));
-        }
-    }
-    for raw in [Some("0"), Some(" 0 "), Some("false"), Some("OFF")] {
-        let setting = parse_image_skip_setting(raw);
-        assert_eq!(setting, ImageSkipSetting::AlwaysOff, "raw={raw:?}");
-        for phase in [CompilePhase::Idle, CompilePhase::BulkCompile, CompilePhase::Gameplay] {
-            assert!(!effective_image_skip(setting, phase));
         }
     }
 
@@ -1092,7 +1120,8 @@ fn image_skip_is_phase_aware_by_default_and_logs_unique_records_plus_powers_of_t
 fn spared_image_only_compute_waits_in_bulk_compile_and_skips_in_gameplay() {
     use std::time::{Duration, Instant};
 
-    // 1. During BulkCompile, a tagged `image_only` compute pipeline MUST wait normally (no skip).
+    // 1. During BulkCompile (with opt-in phase-aware setting), a tagged `image_only` compute
+    //    pipeline MUST wait normally (no skip).
     let bulk_standin = 0x7E57_E801usize;
     submit_lazy_keyed_with(
         bulk_standin,
@@ -1108,6 +1137,7 @@ fn spared_image_only_compute_waits_in_bulk_compile_and_skips_in_gameplay() {
     );
     image_only(bulk_standin);
     {
+        let _skip = TestImageSkipGuard::set(ImageSkipSetting::DefaultPhaseAware);
         let _phase = TestPhaseGuard::set(CompilePhase::BulkCompile);
         assert!(waits_for(bulk_standin), "spared pipeline must wait during BulkCompile");
         let p = entry(bulk_standin).unwrap();
@@ -1116,8 +1146,9 @@ fn spared_image_only_compute_waits_in_bulk_compile_and_skips_in_gameplay() {
     }
     let _ = released(bulk_standin);
 
-    // 2. During Gameplay, a tagged `image_only` compute pipeline skips immediately and increments
-    // `GAMEPLAY_IMAGE_SKIPS` / `IMAGE_SKIPS` on every skipped bind while building.
+    // 2. With default `AlwaysOff`, even during Gameplay a tagged `image_only` pipeline waits
+    //    normally; with explicit `DefaultPhaseAware`, it skips immediately during Gameplay and
+    //    increments `GAMEPLAY_IMAGE_SKIPS` / `IMAGE_SKIPS` on every skipped bind while building.
     let gp_standin = 0x7E57_E802usize;
     let (go, finish) = mpsc::channel::<()>();
     submit_lazy_keyed_with(
@@ -1133,11 +1164,17 @@ fn spared_image_only_compute_waits_in_bulk_compile_and_skips_in_gameplay() {
         0x5EED_E802,
     );
     image_only(gp_standin);
+    {
+        let _skip_off = TestImageSkipGuard::set(ImageSkipSetting::AlwaysOff);
+        let _phase = TestPhaseGuard::set(CompilePhase::Gameplay);
+        assert!(waits_for(gp_standin), "default AlwaysOff must NOT skip image-only pipelines in Gameplay");
+    }
     let skips_before = IMAGE_SKIPS.load(Ordering::Relaxed);
     let gp_skips_before = GAMEPLAY_IMAGE_SKIPS.load(Ordering::Relaxed);
     {
+        let _skip = TestImageSkipGuard::set(ImageSkipSetting::DefaultPhaseAware);
         let _phase = TestPhaseGuard::set(CompilePhase::Gameplay);
-        assert!(!waits_for(gp_standin), "spared pipeline must skip during Gameplay");
+        assert!(!waits_for(gp_standin), "spared pipeline must skip during Gameplay when opted in");
         let p = entry(gp_standin).unwrap();
         assert_eq!(resolve_wait_pending(&p, gp_standin, None), gp_standin);
         assert_eq!(resolve_wait_pending(&p, gp_standin, None), gp_standin);
@@ -1150,6 +1187,7 @@ fn spared_image_only_compute_waits_in_bulk_compile_and_skips_in_gameplay() {
         std::thread::sleep(Duration::from_millis(5));
     }
     {
+        let _skip = TestImageSkipGuard::set(ImageSkipSetting::DefaultPhaseAware);
         let _phase = TestPhaseGuard::set(CompilePhase::Gameplay);
         let p = entry(gp_standin).unwrap();
         assert_eq!(resolve_wait_pending(&p, gp_standin, None), 0x8282);

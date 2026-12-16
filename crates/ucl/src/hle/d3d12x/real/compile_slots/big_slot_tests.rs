@@ -227,6 +227,7 @@ fn speculative_direct_mesh_policy_and_unified_gate_event_format() {
         "max_dxil_bytes=102400",
         "decision=defer",
         "reason=speculative_direct_mesh_cap",
+        "cached=null",
     ] {
         assert!(defer_line.contains(needle), "missing {needle} in {defer_line}");
     }

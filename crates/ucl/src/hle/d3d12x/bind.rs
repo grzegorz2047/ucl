@@ -998,7 +998,7 @@ pub(super) fn install_prepared_split(prepared: PreparedSplit) {
         std::mem::replace(&mut s.resolution, resolution)
     };
     entry.uma_uav_dirty.store(true, Ordering::Release);
-    entry.rt_ds_dirty.store(false, Ordering::Release);
+    entry.rt_ds_dirty.store(true, Ordering::Release);
     drop(old_resolution);
 }
 

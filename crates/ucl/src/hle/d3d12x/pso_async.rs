@@ -177,6 +177,10 @@ struct Build {
     cs_rescue_waited: AtomicBool,
     /// its translation and DXC compile on their own, until the backlog runs them (`Warm`)
     warm: Mutex<Option<Warm>>,
+    /// Per-build test marker set in `complete()` when `real == 0` so parallel unit tests never
+    /// rely on the process-global `FAILED` counter.
+    #[cfg(test)]
+    pub(super) failed_recorded: AtomicBool,
 }
 
 const SKIP_PROMO_NONE: u8 = 0;
@@ -440,6 +444,28 @@ pub(super) fn build_parks() {
     spawn_backlog_worker(q);
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_AFTER_DEFER_RETRY_NOW: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+struct AfterDeferRetryNowGuard(Option<Box<dyn FnOnce()>>);
+
+#[cfg(test)]
+impl Drop for AfterDeferRetryNowGuard {
+    fn drop(&mut self) {
+        TEST_AFTER_DEFER_RETRY_NOW.with(|h| *h.borrow_mut() = self.0.take());
+    }
+}
+
+#[cfg(test)]
+fn set_after_defer_retry_now_for_test(hook: impl FnOnce() + 'static) -> AfterDeferRetryNowGuard {
+    let prev = TEST_AFTER_DEFER_RETRY_NOW.with(|h| h.borrow_mut().replace(Box::new(hook)));
+    AfterDeferRetryNowGuard(prev)
+}
+
 struct RunningBuild<'a> {
     build: &'a Build,
     preload: bool,
@@ -570,6 +596,10 @@ fn run_build_inner(
                 match workers::try_defer_speculative_build(build, retry_job, was_sent_queued) {
                     workers::DeferOutcome::Deferred => return RunBuildOutcome::Deferred,
                     workers::DeferOutcome::RetryNow(next_job) => {
+                        #[cfg(test)]
+                        if let Some(hook) = TEST_AFTER_DEFER_RETRY_NOW.with(|h| h.borrow_mut().take()) {
+                            hook();
+                        }
                         if build.orphan.load(Ordering::Acquire) {
                             finalize_orphaned_job(build, next_job);
                             return RunBuildOutcome::Deferred;
@@ -687,6 +717,8 @@ impl Build {
             cs_last_skip_frame: AtomicU64::new(u64::MAX),
             cs_rescue_waited: AtomicBool::new(false),
             warm: Mutex::new(None),
+            #[cfg(test)]
+            failed_recorded: AtomicBool::new(false),
         }
     }
 
@@ -1172,6 +1204,8 @@ fn complete(build: &Arc<Build>, real: usize) {
     note_build_completion();
     if real == 0 {
         FAILED.fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        build.failed_recorded.store(true, Ordering::Release);
     } else {
         BUILT.fetch_add(1, Ordering::Relaxed);
         if build.lazy {
@@ -1850,8 +1884,9 @@ impl Pending {
         !(*done && self.build.real.load(Ordering::Acquire) == 0)
     }
 
-    /// Whether this image-only compute pipeline should skip waits right now (phase-aware when
-    /// `UCL_PSO_IMAGE_SKIP` is unset: skips in `Gameplay`, waits normally in `Idle`/`BulkCompile`).
+    /// Whether this image-only compute pipeline should skip waits right now (default OFF when
+    /// `UCL_PSO_IMAGE_SKIP` is unset; explicit `phase`/`auto` skips in `Gameplay` only; explicit
+    /// `1`/`true`/`on` skips in all phases).
     fn is_spared_now(&self) -> bool {
         self.spared.load(Ordering::Acquire) && image_skip_active_now()
     }

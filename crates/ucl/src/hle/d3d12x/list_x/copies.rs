@@ -2359,6 +2359,7 @@ unsafe fn resource_barrier_x_inner(
                 }
             }
         }
+        let mut emitted_tex_gb: Option<D3D12_GLOBAL_BARRIER> = None;
         let emitted_bufs = if all_borrowed && built == count {
             let spec_slice = std::slice::from_raw_parts(
                 specs.as_ptr().cast::<(&ID3D12Resource, enhanced_barriers::BufferBarrierParams)>(),
@@ -2366,7 +2367,12 @@ unsafe fn resource_barrier_x_inner(
             );
             if need_tex_alias_global {
                 let tex_gb = tex_alias_global_for_list(this, ty);
-                enhanced_barriers::emit_buffers_and_global_barrier(this, spec_slice, tex_gb)
+                if enhanced_barriers::emit_buffers_and_global_barrier(this, spec_slice, tex_gb) {
+                    emitted_tex_gb = Some(tex_gb);
+                    true
+                } else {
+                    false
+                }
             } else {
                 enhanced_barriers::emit_buffer_barriers(this, spec_slice)
             }
@@ -2375,6 +2381,12 @@ unsafe fn resource_barrier_x_inner(
         };
         if emitted_bufs {
             super::super::barrier_stats::note_uav_scoped_title(built as u64);
+            if let Some(tex_gb) = emitted_tex_gb {
+                emitted_any_global = true;
+                if ty != D3D12_COMMAND_LIST_TYPE_COPY {
+                    apply_enhanced_global_clean_state(this, &tex_gb, direct, true);
+                }
+            }
         } else {
             // Fail closed if `ID3D12GraphicsCommandList7::Barrier` declined emission or a UMA window
             // borrow failed: emit global sync so UMA window visibility is never dropped.
@@ -6682,8 +6694,8 @@ mod tests {
 
             // 1. Clean RT/DS on DIRECT (`rt_ds_dirty == false`, compute/UAV work dirty) ->
             //    emits narrow `texture_only_alias_global_barrier(true)` (no UMA buffer stages).
-            bind::clear_rt_ds_dirty(list_ptr);
             bind::reset_uav_dirty(list_ptr);
+            bind::clear_rt_ds_dirty(list_ptr);
             let tex_alias_before = barrier_stats::uav_scoped_tex_alias_total();
             resource_barrier_x(list_ptr, 1, uav_to_srv.as_ptr());
             let tex_alias_after = barrier_stats::uav_scoped_tex_alias_total();
@@ -6768,8 +6780,8 @@ mod tests {
 
             // 3. Adding an overlapping console buffer flips scope to `MayAliasBuffer` -> fails closed
             //    to a UMA-buffer-covering global barrier even with `rt_ds_dirty == false`.
-            bind::clear_rt_ds_dirty(list_ptr);
             bind::reset_uav_dirty(list_ptr);
+            bind::clear_rt_ds_dirty(list_ptr);
             let fake_buf = 0x7E41_B0FF_0001usize;
             crate::hle::d3d12x::real::note_test_late_release_uma_buffer(fake_buf, tex_va, 0x1_0000);
             assert_eq!(vram::texture_alias_scope(tex_raw), vram::TexAliasScope::MayAliasBuffer);
@@ -6785,6 +6797,194 @@ mod tests {
 
             on_release(list_ptr as usize);
             bind::forget(list_ptr);
+        }
+    }
+
+    /// Regression A: a fresh, reset, or split `DIRECT` command list must fail closed with
+    /// `rt_ds_dirty == true` across command-list boundaries so the first `TextureOnlyAlias` or
+    /// `#26 UAV(NULL)` barrier promotes to `full_global_barrier()` (clearing `rt_ds_dirty`),
+    /// after which subsequent `TextureOnlyAlias` barriers emit the narrow texture-only global.
+    #[test]
+    fn fresh_reset_and_split_direct_list_fails_closed_rt_ds_dirty_across_cl_boundaries() {
+        use std::sync::{Arc, Mutex};
+        use crate::hle::d3d12x::{barrier_stats, bind, vram};
+        use super::enhanced_barriers;
+
+        #[repr(C)]
+        struct FakeDirectList {
+            vt: *const usize,
+            ty: D3D12_COMMAND_LIST_TYPE,
+            legacy_barriers: Mutex<Vec<[u32; 8]>>,
+        }
+        unsafe extern "system" fn fake_get_type(this: *mut c_void) -> D3D12_COMMAND_LIST_TYPE {
+            (*(this as *const FakeDirectList)).ty
+        }
+        unsafe extern "system" fn fake_resource_barrier(
+            this: *mut c_void,
+            n: u32,
+            p: *const [u32; 8],
+        ) {
+            let mut out = (*(this as *const FakeDirectList)).legacy_barriers.lock().unwrap();
+            for i in 0..n as usize {
+                out.push(p.add(i).read_unaligned());
+            }
+        }
+        #[repr(C)]
+        struct FakeTex {
+            vt: *const usize,
+        }
+        unsafe extern "system" fn fake_addref(_: *mut c_void) -> u32 { 2 }
+        unsafe extern "system" fn fake_release(_: *mut c_void) -> u32 { 1 }
+        unsafe extern "system" fn fake_get_desc(
+            _: *mut c_void,
+            out: *mut D3D12_RESOURCE_DESC,
+        ) -> *mut D3D12_RESOURCE_DESC {
+            out.write(D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 64,
+                Height: 64,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            });
+            out
+        }
+
+        let mut orig_vt = [0usize; 64];
+        orig_vt[PC_GET_TYPE] = fake_get_type as usize;
+        orig_vt[PC_RESOURCE_BARRIER] = fake_resource_barrier as usize;
+        let mut ext_vt = [0usize; 65];
+        ext_vt[0] = orig_vt.as_ptr() as usize;
+        ext_vt[1..].copy_from_slice(&orig_vt);
+        let mut list_a = FakeDirectList {
+            vt: unsafe { ext_vt.as_ptr().add(1) },
+            ty: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            legacy_barriers: Mutex::new(Vec::new()),
+        };
+        let mut list_b = FakeDirectList {
+            vt: unsafe { ext_vt.as_ptr().add(1) },
+            ty: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            legacy_barriers: Mutex::new(Vec::new()),
+        };
+        let ptr_a = (&mut list_a as *mut FakeDirectList).cast::<c_void>();
+        let ptr_b = (&mut list_b as *mut FakeDirectList).cast::<c_void>();
+
+        let mut tex_vt = Box::new([0usize; 16]);
+        tex_vt[1] = fake_addref as usize;
+        tex_vt[2] = fake_release as usize;
+        tex_vt[10] = fake_get_desc as usize;
+        let tex_obj = Box::new(FakeTex { vt: tex_vt.as_ptr() });
+        let tex_raw = &*tex_obj as *const FakeTex as usize;
+
+        let recorded: Arc<Mutex<Vec<D3D12_GLOBAL_BARRIER>>> = Arc::new(Mutex::new(Vec::new()));
+        let rec_cb = recorded.clone();
+        let _spy = enhanced_barriers::set_barrier_spy_for_test(move |_list, groups| {
+            let mut out = rec_cb.lock().unwrap();
+            for g in groups {
+                if g.Type == D3D12_BARRIER_TYPE_GLOBAL && g.NumBarriers > 0 {
+                    out.push(unsafe { *g.Anonymous.pGlobalBarriers });
+                }
+            }
+            true
+        });
+        let _on = enhanced_barriers::set_enhanced_barriers_for_test(Some(true));
+        let _mode = barrier_stats::set_scoped_barriers_mode_for_test(
+            barrier_stats::ScopedBarriersMode::Full,
+        );
+        let _elide = barrier_stats::set_elide_clean_uav_barriers_for_test(false);
+
+        let uav_to_srv = [[
+            0u32,
+            0,
+            tex_raw as u32,
+            (tex_raw as u64 >> 32) as u32,
+            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            UNORDERED_ACCESS,
+            0x80, // PIXEL_SHADER_RESOURCE
+            0,
+        ]];
+        let uav_null = [[2u32, 0, 0, 0, 0, 0, 0, 0]];
+
+        unsafe {
+            let _vram_lock = vram::VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let _pages_guard =
+                vram::register_test_page_target_for_unaliased(tex_raw, 0x7E42_0000_0000, 2);
+            assert_eq!(vram::texture_alias_scope(tex_raw), vram::TexAliasScope::TextureOnlyAlias);
+
+            // 1. Fresh DIRECT list (`on_create` + `bind::reset`): starts with `rt_ds_dirty == true`.
+            on_create(ptr_a, 0x7E42_0001, 0, D3D12_COMMAND_LIST_TYPE_DIRECT);
+            bind::reset(ptr_a, 0, 0);
+            assert!(
+                bind::is_rt_ds_dirty(ptr_a),
+                "fresh DIRECT list must start fail-closed with rt_ds_dirty == true"
+            );
+
+            // First TextureOnlyAlias promotes to `full_global_barrier()` and clears `rt_ds_dirty`.
+            resource_barrier_x(ptr_a, 1, uav_to_srv.as_ptr());
+            let first = std::mem::take(&mut *recorded.lock().unwrap());
+            assert_eq!(first.len(), 1);
+            assert!(
+                enhanced_barriers::is_full_global_sync(&first[0]),
+                "first TextureOnlyAlias on fresh DIRECT list must promote to full_global_barrier(), got {:?}",
+                first[0]
+            );
+            assert!(
+                !bind::is_rt_ds_dirty(ptr_a),
+                "promoted full_global_barrier() must clear rt_ds_dirty"
+            );
+
+            // Second TextureOnlyAlias (with only compute/UAV dirty) emits narrow texture-only global.
+            bind::mark_uav_dirty(ptr_a);
+            assert!(!bind::is_rt_ds_dirty(ptr_a));
+            resource_barrier_x(ptr_a, 1, uav_to_srv.as_ptr());
+            let second = std::mem::take(&mut *recorded.lock().unwrap());
+            assert_eq!(second, vec![enhanced_barriers::texture_only_alias_global_barrier(true)]);
+
+            // 2. Resetting the DIRECT list restores `rt_ds_dirty == true` fail-closed.
+            bind::reset(ptr_a, 0, 0);
+            assert!(
+                bind::is_rt_ds_dirty(ptr_a),
+                "reset DIRECT list must restore rt_ds_dirty == true"
+            );
+
+            // 3. Splitting onto a destination DIRECT list (`prepare_split` + `install_prepared_split`)
+            //    leaves `rt_ds_dirty == true` even if cleared in between.
+            on_create(ptr_b, 0x7E42_0002, 0, D3D12_COMMAND_LIST_TYPE_DIRECT);
+            bind::reset(ptr_b, 0, 0);
+            bind::clear_uav_dirty(ptr_b);
+            assert!(!bind::is_rt_ds_dirty(ptr_b));
+            let prepared = bind::prepare_split(ptr_a, ptr_b, 0);
+            assert!(
+                bind::is_rt_ds_dirty(ptr_b),
+                "prepare_split must reset destination rt_ds_dirty == true"
+            );
+            bind::clear_rt_ds_dirty(ptr_b);
+            bind::install_prepared_split(prepared);
+            assert!(
+                bind::is_rt_ds_dirty(ptr_b),
+                "install_prepared_split must store destination rt_ds_dirty == true"
+            );
+
+            // 4. Fresh `#26 UAV(NULL)` after create/reset on DIRECT promotes to `full_global_barrier()`.
+            bind::reset(ptr_b, 0, 0);
+            resource_barrier_x(ptr_b, 1, uav_null.as_ptr());
+            let uav_gbs = std::mem::take(&mut *recorded.lock().unwrap());
+            assert_eq!(uav_gbs.len(), 1);
+            assert!(
+                enhanced_barriers::is_full_global_sync(&uav_gbs[0]),
+                "#26 UAV(NULL) on fresh DIRECT list must emit full_global_barrier(), got {:?}",
+                uav_gbs[0]
+            );
+            assert!(!bind::is_rt_ds_dirty(ptr_b));
+
+            super::super::super::barrier_groups::forget(tex_raw);
+            on_release(ptr_a as usize);
+            on_release(ptr_b as usize);
+            bind::forget(ptr_a);
+            bind::forget(ptr_b);
         }
     }
 }

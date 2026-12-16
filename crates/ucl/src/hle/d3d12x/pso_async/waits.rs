@@ -356,14 +356,40 @@ pub(super) fn gfx_wait_budget() -> Option<std::time::Duration> {
     effective_gfx_wait_budget(gfx_wait_setting(), current_compile_phase())
 }
 
-/// Default per-second wait budget for unbuilt compute pipelines during `Gameplay` (16 ms) so
-/// slow driver compiles cannot stall a gameplay frame for 14+ s, while keeping `Idle` and
-/// `BulkCompile` unbounded so once-only loading/baked compute passes never skip.
+/// Per-second wait budget for unbuilt compute pipelines when explicitly opted into phase-aware
+/// mode (`UCL_CS_PSO_WAIT_MS=phase` or `auto`): 16 ms in `Gameplay`, unbounded in `Idle` /
+/// `BulkCompile`. By default (`UCL_CS_PSO_WAIT_MS` unset), compute pipelines wait until built so
+/// no compute dispatch is silently skipped.
 pub(super) const DEFAULT_CS_WAIT_MS: u64 = 16;
+
+/// Parse `UCL_CS_PSO_WAIT_MS`: unset / empty / invalid / `"0"` / `"unbounded"` / `"off"` /
+/// `"false"` -> `Unbounded` (`None` in all phases, so compute dispatches wait until built rather
+/// than skipping); explicit `"phase"` / `"auto"` -> `DefaultPhaseAware` (`DEFAULT_CS_WAIT_MS` in
+/// `Gameplay`, unbounded in `Idle`/`BulkCompile`); explicit `<N>` (`N > 0`) -> `Fixed(N ms)` as
+/// an experimental opt-in across all phases.
+pub(super) fn parse_cs_wait_setting(raw: Option<&str>) -> GfxWaitSetting {
+    let Some(v) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return GfxWaitSetting::Unbounded;
+    };
+    if v.eq_ignore_ascii_case("unbounded")
+        || v.eq_ignore_ascii_case("off")
+        || v.eq_ignore_ascii_case("false")
+    {
+        return GfxWaitSetting::Unbounded;
+    }
+    if v.eq_ignore_ascii_case("phase") || v.eq_ignore_ascii_case("auto") {
+        return GfxWaitSetting::DefaultPhaseAware;
+    }
+    match v.parse::<u64>() {
+        Ok(0) => GfxWaitSetting::Unbounded,
+        Ok(ms) => GfxWaitSetting::Fixed(std::time::Duration::from_millis(ms)),
+        Err(_) => GfxWaitSetting::Unbounded,
+    }
+}
 
 fn cs_wait_setting() -> GfxWaitSetting {
     static S: OnceLock<GfxWaitSetting> = OnceLock::new();
-    *S.get_or_init(|| parse_gfx_wait_setting(std::env::var("UCL_CS_PSO_WAIT_MS").ok().as_deref()))
+    *S.get_or_init(|| parse_cs_wait_setting(std::env::var("UCL_CS_PSO_WAIT_MS").ok().as_deref()))
 }
 
 pub(super) fn effective_cs_wait_budget(
@@ -381,18 +407,19 @@ pub(super) fn effective_cs_wait_budget(
 }
 
 /// How long a bind waits for a compute pipeline still being built (`UCL_CS_PSO_WAIT_MS`, default
-/// 16 ms in `Gameplay` and unbounded in `Idle`/`BulkCompile`; explicit `N > 0` applies in all
-/// phases; `0`/`unbounded`/`off` disables the bound in all phases). The bind's thread never builds
-/// the pipeline itself: the build goes to the workers (`resolve_within`), and past the budget the
-/// pipeline's dispatches are skipped until it is built (`indirect_guard` zeroes out-of-range
-/// indirect counts).
+/// unbounded / `None` in all phases so dispatches are never silently dropped; explicit `N > 0`
+/// applies `N ms` in all phases as an experimental opt-in; explicit `phase`/`auto` restores the
+/// 16 ms `Gameplay`-only timeout; explicit `UCL_PSO_WAIT_MS=<ms>` still applies as fallback). When
+/// a finite budget is opted in, the bind's thread never builds the pipeline itself: the build goes
+/// to the workers (`resolve_within`), and past the budget the pipeline's dispatches are skipped
+/// until it is built (`indirect_guard` zeroes out-of-range indirect counts).
 pub(super) fn cs_wait_budget() -> Option<std::time::Duration> {
     effective_cs_wait_budget(cs_wait_setting(), current_compile_phase())
 }
 
-/// A compute pipeline's dispatches go on without it while it is built (`UCL_CS_PSO_WAIT_MS`):
-/// what builds one on a title's thread hands it to a thread of its own instead
-/// (`real::dispatch_chain::whole_ready`).
+/// Whether a compute pipeline's dispatches may go on without it while it is built
+/// (`UCL_CS_PSO_WAIT_MS`, default false): when opted in, what builds one on a title's thread
+/// hands it to a thread of its own instead (`real::dispatch_chain::whole_ready`).
 pub(in crate::hle::d3d12x) fn cs_goes_on() -> bool {
     cs_wait_budget().is_some()
 }
@@ -563,28 +590,30 @@ pub(super) fn first_late(record: u64) -> bool {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ImageSkipSetting {
-    /// Unset / empty: mark image-only compute pipelines at creation time (`image_skip() == true`)
-    /// and skip them only during `Gameplay`; during `Idle` and `BulkCompile`, wait normally so
-    /// once-only baked image passes never miss.
+    /// Explicit `UCL_PSO_IMAGE_SKIP=phase` / `auto`: mark image-only compute pipelines at creation
+    /// time (`image_skip() == true`) and skip them only during `Gameplay`; during `Idle` and
+    /// `BulkCompile`, wait normally so once-only baked image passes never miss.
     DefaultPhaseAware,
     /// Explicit `UCL_PSO_IMAGE_SKIP=1` / `true` / `on`: skip in all phases.
     AlwaysOn,
-    /// Explicit `UCL_PSO_IMAGE_SKIP=0` / `false` / `off`: disable in all phases.
+    /// Unset / empty (default) or explicit `UCL_PSO_IMAGE_SKIP=0` / `false` / `off`: disable
+    /// image-only skipping in all phases so one-shot texture writers are never skipped.
     AlwaysOff,
 }
 
-/// Parse `UCL_PSO_IMAGE_SKIP`: unset -> phase-aware default (`Gameplay` only);
-/// `"1"`/`"true"`/`"on"` -> all phases; `"0"`/`"false"`/`"off"` -> disabled in all phases.
+/// Parse `UCL_PSO_IMAGE_SKIP`: unset / empty / `"0"` / `"false"` / `"off"` -> disabled in all
+/// phases (`AlwaysOff`); `"phase"` / `"auto"` -> phase-aware (`Gameplay` only);
+/// `"1"` / `"true"` / `"on"` -> all phases (`AlwaysOn`).
 pub(super) fn parse_image_skip_setting(raw: Option<&str>) -> ImageSkipSetting {
     let Some(v) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return ImageSkipSetting::DefaultPhaseAware;
+        return ImageSkipSetting::AlwaysOff;
     };
-    if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") {
-        ImageSkipSetting::AlwaysOff
-    } else if v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on") {
+    if v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on") {
         ImageSkipSetting::AlwaysOn
-    } else {
+    } else if v.eq_ignore_ascii_case("phase") || v.eq_ignore_ascii_case("auto") {
         ImageSkipSetting::DefaultPhaseAware
+    } else {
+        ImageSkipSetting::AlwaysOff
     }
 }
 
@@ -596,15 +625,41 @@ pub(super) fn effective_image_skip(setting: ImageSkipSetting, phase: CompilePhas
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_IMAGE_SKIP_OVERRIDE: std::cell::Cell<Option<ImageSkipSetting>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) struct TestImageSkipGuard(Option<ImageSkipSetting>);
+
+#[cfg(test)]
+impl TestImageSkipGuard {
+    pub(super) fn set(setting: ImageSkipSetting) -> Self {
+        Self(TEST_IMAGE_SKIP_OVERRIDE.with(|c| c.replace(Some(setting))))
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestImageSkipGuard {
+    fn drop(&mut self) {
+        TEST_IMAGE_SKIP_OVERRIDE.with(|c| c.set(self.0));
+    }
+}
+
 fn image_skip_setting() -> ImageSkipSetting {
+    #[cfg(test)]
+    if let Some(setting) = TEST_IMAGE_SKIP_OVERRIDE.with(std::cell::Cell::get) {
+        return setting;
+    }
     static S: OnceLock<ImageSkipSetting> = OnceLock::new();
     *S.get_or_init(|| parse_image_skip_setting(std::env::var("UCL_PSO_IMAGE_SKIP").ok().as_deref()))
 }
 
-/// Creation-time check for `UCL_PSO_IMAGE_SKIP`: returns `true` unless explicitly disabled
-/// (`0`/`false`/`off`), so big image-only compute pipelines (`gpu::effects::big_and_image_only`)
-/// created during loading are tagged (`p.spared = true`) and skip if bound during `Gameplay`,
-/// while waiting normally during `Idle`/`BulkCompile`.
+/// Creation-time check for `UCL_PSO_IMAGE_SKIP`: defaults to `false` (`AlwaysOff`) so one-shot
+/// image-only compute writers are never skipped unless explicitly opted in via
+/// `UCL_PSO_IMAGE_SKIP=1|true|on|phase|auto`.
 pub fn image_skip() -> bool {
     image_skip_setting() != ImageSkipSetting::AlwaysOff
 }
