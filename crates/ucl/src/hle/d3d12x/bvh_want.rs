@@ -57,6 +57,8 @@ struct Top {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct TopTelemetry {
     va: u64,
+    frame: u64,
+    nodes: u64,
     first_valid_frame: Option<u64>,
     dirty_hits: u64,
     gen: (u64, u64),
@@ -65,6 +67,7 @@ struct TopTelemetry {
     published_ranges: usize,
     lag_us: u64,
     just_became_valid: bool,
+    just_hit_max_backoff: bool,
 }
 
 fn format_top_telemetry_line(t: &TopTelemetry) -> String {
@@ -83,6 +86,18 @@ fn format_top_telemetry_line(t: &TopTelemetry) -> String {
         t.invalidations,
         t.published_ranges,
         t.lag_us,
+    )
+}
+
+fn format_max_backoff_line(t: &TopTelemetry, cut: Option<&str>) -> String {
+    format!(
+        "D3D12.X: bvh_want top reached max retry backoff ({} frames): va={:#x} frame={} attempts={} nodes={} cut={}",
+        1u64 << MAX_RETRY_SHIFT,
+        t.va,
+        t.frame,
+        t.attempts,
+        t.nodes,
+        cut.unwrap_or("none"),
     )
 }
 
@@ -118,6 +133,9 @@ struct Reg {
     in_flight_bottoms: HashMap<u64, u64>,
     /// Fail-closed sequence stamped if `in_flight_tiles` exceeds `IN_FLIGHT_TILES_CAP`.
     in_flight_overflow_seq: u64,
+    /// Top VAs for which the one-shot max-backoff diagnostic warning has already been logged
+    /// since the last `retry_shift = 0` reset or forward walk progress.
+    max_backoff_logged: HashSet<u64>,
 }
 
 static REG: LazyLock<Mutex<Reg>> = LazyLock::new(Default::default);
@@ -516,7 +534,7 @@ fn propagate_bottoms_stale(r: &mut Reg) {
     if !std::mem::take(&mut r.bottoms_stale) {
         return;
     }
-    let Reg { tops, bottoms, .. } = r;
+    let Reg { tops, bottoms, max_backoff_logged, .. } = r;
     for t in tops.iter_mut() {
         let mut any_stale = false;
         let mut any_written = false;
@@ -541,6 +559,7 @@ fn propagate_bottoms_stale(r: &mut Reg) {
             t.dirty_hits = t.dirty_hits.saturating_add(1);
             t.retry_shift = 0;
             t.next_retry_frame = 0;
+            max_backoff_logged.remove(&t.va);
         }
     }
 }
@@ -660,6 +679,7 @@ fn view_made_lookup(r: &mut Reg, va: u64, gen: (u64, u64)) -> Option<Vec<(u64, u
         t.dirty_write = true;
         t.retry_shift = 0;
         t.next_retry_frame = 0;
+        r.max_backoff_logged.remove(&va);
         return None;
     }
 
@@ -674,6 +694,7 @@ fn view_made_lookup(r: &mut Reg, va: u64, gen: (u64, u64)) -> Option<Vec<(u64, u
         r.tops[idx].gen = gen;
         r.tops[idx].retry_shift = 0;
         r.tops[idx].next_retry_frame = next_retry;
+        r.max_backoff_logged.remove(&va);
         let Reg { tops, bottoms, bottom_map_gen, .. } = r;
         return Some(known_tiles(&tops[idx], bottoms, bottom_map_gen, gen.0));
     }
@@ -688,6 +709,7 @@ fn view_made_lookup(r: &mut Reg, va: u64, gen: (u64, u64)) -> Option<Vec<(u64, u
         r.tops[idx].stale = true;
         r.tops[idx].retry_shift = 0;
         r.tops[idx].next_retry_frame = frame.saturating_add(1);
+        r.max_backoff_logged.remove(&va);
     }
     let Reg { tops, bottoms, bottom_map_gen, .. } = r;
     Some(known_tiles(&tops[idx], bottoms, bottom_map_gen, gen.0))
@@ -740,7 +762,7 @@ fn run_due_walks_at(target_frame: u64, lag_us: u64) -> bool {
 
 fn due_select(r: &mut Reg, gen: (u64, u64)) -> Vec<u64> {
     {
-        let Reg { tops, bottoms, bottoms_stale, .. } = r;
+        let Reg { tops, bottoms, bottoms_stale, max_backoff_logged, .. } = r;
         for t in tops.iter_mut() {
             if t.walking {
                 continue;
@@ -758,11 +780,13 @@ fn due_select(r: &mut Reg, gen: (u64, u64)) -> Vec<u64> {
                     t.dirty_write = true;
                     t.retry_shift = 0;
                     t.next_retry_frame = 0;
+                    max_backoff_logged.remove(&t.va);
                 }
                 GenChange::AsksForgotten => {
                     t.stale = true;
                     t.retry_shift = 0;
                     t.next_retry_frame = 0;
+                    max_backoff_logged.remove(&t.va);
                 }
                 GenChange::None => {}
             }
@@ -862,6 +886,7 @@ fn mark_written(r: &mut Reg, dirty: &[usize], page: u64) {
                 t.dirty_hits = t.dirty_hits.saturating_add(1);
                 t.retry_shift = 0;
                 t.next_retry_frame = 0;
+                r.max_backoff_logged.remove(&k);
             }
         }
     }
@@ -879,6 +904,7 @@ fn begin_walk(r: &mut Reg, va: u64) -> Option<(u64, u64)> {
             if let Some(i) = (0..r.tops.len()).filter(|&i| !r.tops[i].walking).min_by_key(|&i| r.tops[i].frame) {
                 let t = r.tops.swap_remove(i);
                 watch(&mut r.watch, &t.cpu, t.va, false);
+                r.max_backoff_logged.remove(&t.va);
             }
         }
         r.tops.push(Top {
@@ -940,6 +966,7 @@ fn abort_walk(r: &mut Reg, va: u64) {
         t.invalidations = t.invalidations.saturating_add(1);
         t.retry_shift = 0;
         t.next_retry_frame = 0;
+        r.max_backoff_logged.remove(&va);
     }
     end_active_walk(r);
 }
@@ -999,7 +1026,7 @@ fn finish_walk_checked(
             let mut prior_bottom_bytes = 0;
             let mut telemetry = None;
             {
-                let Reg { tops, bottoms, bottoms_stale, .. } = r;
+                let Reg { tops, bottoms, bottoms_stale, max_backoff_logged, .. } = r;
                 if let Some(t) = tops.iter_mut().find(|t| t.va == va) {
                     t.walking = false;
                     t.stale = true;
@@ -1008,6 +1035,7 @@ fn finish_walk_checked(
                     t.last_lag_us = queue_lag_us;
                     t.retry_shift = 0;
                     t.next_retry_frame = 0;
+                    max_backoff_logged.remove(&va);
                     prior_nodes = t.nodes;
                     for a in &t.referenced {
                         if let Some(b) = bottoms.get_mut(a) {
@@ -1025,6 +1053,8 @@ fn finish_walk_checked(
                         .sum();
                     telemetry = Some(TopTelemetry {
                         va: t.va,
+                        frame,
+                        nodes: prior_nodes,
                         first_valid_frame: t.first_valid_frame,
                         dirty_hits: t.dirty_hits,
                         gen: t.gen,
@@ -1033,6 +1063,7 @@ fn finish_walk_checked(
                         published_ranges: t.published_ranges,
                         lag_us: t.last_lag_us,
                         just_became_valid: false,
+                        just_hit_max_backoff: false,
                     });
                 }
             }
@@ -1050,7 +1081,7 @@ fn finish_walk_checked(
             let mut prior_bottom_bytes = 0;
             let mut telemetry = None;
             {
-                let Reg { tops, bottoms, bottom_map_gen, .. } = r;
+                let Reg { tops, bottoms, bottom_map_gen, max_backoff_logged, .. } = r;
                 if let Some(t) = tops.iter_mut().find(|t| t.va == va) {
                     let has_prior = !t.tiles.is_empty() || !t.referenced.is_empty();
                     let same_mapping = t.gen.0 == gen.0;
@@ -1061,6 +1092,7 @@ fn finish_walk_checked(
                     t.last_lag_us = queue_lag_us;
                     t.retry_shift = 0;
                     t.next_retry_frame = 0;
+                    max_backoff_logged.remove(&va);
                     prior_nodes = t.nodes;
                     prior_bottom_bytes = t
                         .referenced
@@ -1084,6 +1116,8 @@ fn finish_walk_checked(
                     }
                     telemetry = Some(TopTelemetry {
                         va: t.va,
+                        frame,
+                        nodes: prior_nodes,
                         first_valid_frame: t.first_valid_frame,
                         dirty_hits: t.dirty_hits,
                         gen: t.gen,
@@ -1092,6 +1126,7 @@ fn finish_walk_checked(
                         published_ranges: t.published_ranges,
                         lag_us: t.last_lag_us,
                         just_became_valid: false,
+                        just_hit_max_backoff: false,
                     });
                 } else {
                     tiles.clear();
@@ -1146,6 +1181,7 @@ fn finish_walk_checked(
                 other.stale = true;
                 other.retry_shift = 0;
                 other.next_retry_frame = 0;
+                r.max_backoff_logged.remove(&other.va);
             }
         }
         cleared_bottoms = true;
@@ -1212,7 +1248,7 @@ fn finish_walk_checked(
 
     let top_incomplete = is_transient_incomplete(&s.top, va);
     let result = {
-        let Reg { tops, bottoms, bottom_map_gen, watch: w, bottoms_stale, .. } = r;
+        let Reg { tops, bottoms, bottom_map_gen, watch: w, bottoms_stale, max_backoff_logged, .. } = r;
         if let Some(t) = tops.iter_mut().find(|t| t.va == va) {
             let has_prior_top = !t.tiles.is_empty() || !t.referenced.is_empty();
             let same_top_mapping = !has_prior_top || t.gen.0 == gen.0;
@@ -1234,6 +1270,7 @@ fn finish_walk_checked(
                 }
                 t.retry_shift = 0;
                 t.next_retry_frame = 0;
+                max_backoff_logged.remove(&va);
                 t.walking = false;
                 t.frame = frame;
                 if any_bottom_stale {
@@ -1248,6 +1285,8 @@ fn finish_walk_checked(
                     .sum();
                 let telemetry = TopTelemetry {
                     va: t.va,
+                    frame: t.frame,
+                    nodes: t.nodes,
                     first_valid_frame: t.first_valid_frame,
                     dirty_hits: t.dirty_hits,
                     gen: t.gen,
@@ -1256,6 +1295,7 @@ fn finish_walk_checked(
                     published_ranges: t.published_ranges,
                     lag_us: t.last_lag_us,
                     just_became_valid: false,
+                    just_hit_max_backoff: false,
                 };
                 (t.nodes, prior_bottom_bytes, true, Some(telemetry))
             } else if missed && has_prior_top && !same_top_mapping {
@@ -1268,6 +1308,7 @@ fn finish_walk_checked(
                 t.last_lag_us = queue_lag_us;
                 t.retry_shift = 0;
                 t.next_retry_frame = 0;
+                max_backoff_logged.remove(&va);
                 t.walking = false;
                 t.frame = frame;
                 if any_bottom_stale {
@@ -1275,6 +1316,8 @@ fn finish_walk_checked(
                 }
                 let telemetry = TopTelemetry {
                     va: t.va,
+                    frame: t.frame,
+                    nodes: 0,
                     first_valid_frame: t.first_valid_frame,
                     dirty_hits: t.dirty_hits,
                     gen: t.gen,
@@ -1283,6 +1326,7 @@ fn finish_walk_checked(
                     published_ranges: t.published_ranges,
                     lag_us: t.last_lag_us,
                     just_became_valid: false,
+                    just_hit_max_backoff: false,
                 };
                 (0, 0, true, Some(telemetry))
             } else {
@@ -1334,6 +1378,14 @@ fn finish_walk_checked(
                 } else {
                     (false, false, 0, 0)
                 };
+                let just_hit_max_backoff = if retry_shift == 0 || made_progress {
+                    max_backoff_logged.remove(&va);
+                    false
+                } else if retry_shift >= MAX_RETRY_SHIFT {
+                    max_backoff_logged.insert(va)
+                } else {
+                    false
+                };
                 let just_became_valid = t.first_valid_frame.is_none() && total_nodes > 0;
                 let first_valid_frame = t.first_valid_frame.or_else(|| (total_nodes > 0).then_some(frame));
                 let invalidations = if missed {
@@ -1371,6 +1423,8 @@ fn finish_walk_checked(
                 let bottom_bytes = known.iter().flat_map(|b| &b.tiles).map(|x| x.1).sum::<u64>();
                 let telemetry = TopTelemetry {
                     va: t.va,
+                    frame: t.frame,
+                    nodes: t.nodes,
                     first_valid_frame: t.first_valid_frame,
                     dirty_hits: t.dirty_hits,
                     gen: t.gen,
@@ -1379,6 +1433,7 @@ fn finish_walk_checked(
                     published_ranges: t.published_ranges,
                     lag_us: t.last_lag_us,
                     just_became_valid,
+                    just_hit_max_backoff,
                 };
                 (total_nodes, bottom_bytes, missed, Some(telemetry))
             }
@@ -1472,6 +1527,9 @@ fn walk(va: u64, queue_lag_us: u64) -> bool {
     if let Some(tt) = top_telemetry {
         if tt.just_became_valid || tt.attempts == 1 || tt.attempts.is_power_of_two() {
             crate::xlog_info!("{}", format_top_telemetry_line(&tt));
+        }
+        if tt.just_hit_max_backoff {
+            crate::xlog_warn!("{}", format_max_backoff_line(&tt, s.cut));
         }
     }
 
@@ -2541,5 +2599,108 @@ mod bg_walk_tests {
         assert!(!parse_sync_walk_enabled(None, Some("1")), "UCL_BVH_WALK_ASYNC=1 opts into async");
         assert!(!parse_sync_walk_enabled(None, Some("true")));
         assert!(parse_sync_walk_enabled(None, Some("0")));
+    }
+
+    #[test]
+    fn permanently_empty_tlas_logs_max_backoff_once_and_resets_on_dirty_or_progress() {
+        const TLAS_VA: u64 = 0x3100_0000;
+        const BLAS_VA: u64 = 0x3200_0000;
+        let (valid_tlas, valid_blas) = build_tlas_and_blas(BLAS_VA);
+        let empty_tlas = vec![0u8; TILE as usize];
+
+        let mut r = Reg::default();
+        let walk_once = |r: &mut Reg, tlas: &[u8], blas: &[u8]| -> Option<TopTelemetry> {
+            let (frame, writes, fresh) = begin_walk_with_fresh(r, TLAS_VA, 1).expect("begin_walk");
+            let mut read = |a: u64, out: &mut [u8]| {
+                for (base, data) in [(TLAS_VA, tlas), (BLAS_VA, blas)] {
+                    if a >= base && a + out.len() as u64 <= base + data.len() as u64 {
+                        out.copy_from_slice(&data[(a - base) as usize..][..out.len()]);
+                        return true;
+                    }
+                }
+                false
+            };
+            let s = bvh::walk_scene(&mut read, TLAS_VA, &bvh::Limits::default(), &mut |b| !fresh.contains(&b));
+            let mut tiles: Vec<(u64, u64)> =
+                s.top.tiles.iter().chain(s.bottoms.iter().flat_map(|b| &b.tiles)).copied().collect();
+            let top_cpu = cpu_tiles_with(TLAS_VA, &s.top.tiles, &s.top.unreadable_tiles, |a| a);
+            let bottoms_cpu: Vec<Vec<u64>> = s
+                .bottoms
+                .iter()
+                .map(|b| cpu_tiles_with(b.base, &b.tiles, &b.unreadable_tiles, |a| a))
+                .collect();
+            let (_, _, _, tt) = finish_walk_checked(
+                r,
+                TLAS_VA,
+                frame,
+                writes,
+                (1, 1),
+                GenChange::None,
+                0,
+                &s,
+                top_cpu,
+                bottoms_cpu,
+                &mut tiles,
+                BOTTOMS,
+            );
+            tt
+        };
+
+        // Initial walk at frame 0: retry_shift becomes 1 (below MAX_RETRY_SHIFT).
+        let tt0 = walk_once(&mut r, &empty_tlas, &valid_blas).expect("telemetry on attempt 1");
+        assert!(!tt0.just_hit_max_backoff);
+        assert_eq!(r.tops[0].retry_shift, 1);
+
+        // Drive consecutive empty retries until retry_shift reaches MAX_RETRY_SHIFT (6) and beyond.
+        let mut hit_frames: Vec<u64> = Vec::new();
+        let mut last_hit_tt: Option<TopTelemetry> = None;
+        for f in 1..=200 {
+            if due_at(&mut r, f, (1, 1)).contains(&TLAS_VA) {
+                let tt = walk_once(&mut r, &empty_tlas, &valid_blas).expect("telemetry");
+                if tt.just_hit_max_backoff {
+                    hit_frames.push(f);
+                    last_hit_tt = Some(tt);
+                }
+            }
+        }
+        assert_eq!(hit_frames.len(), 1, "max-backoff warning must fire exactly ONCE while stalled");
+        assert_eq!(r.tops[0].retry_shift, MAX_RETRY_SHIFT);
+        assert!(r.max_backoff_logged.contains(&TLAS_VA));
+        let hit_tt = last_hit_tt.expect("hit telemetry");
+        assert_eq!(hit_tt.va, TLAS_VA);
+        assert_eq!(hit_tt.nodes, 0);
+        assert_eq!(hit_tt.attempts, MAX_RETRY_SHIFT as u64);
+        let msg = format_max_backoff_line(&hit_tt, Some("all-zero"));
+        assert!(msg.contains("va=0x31000000"));
+        assert!(msg.contains(&format!("frame={}", hit_tt.frame)));
+        assert!(msg.contains(&format!("attempts={}", hit_tt.attempts)));
+        assert!(msg.contains("nodes=0"));
+        assert!(msg.contains("cut=all-zero"));
+
+        // Dirty write resets retry_shift to 0 AND clears max_backoff_logged so a fresh stall logs once again.
+        mark_written(&mut r, &[TLAS_VA as usize], 4096);
+        assert_eq!(r.tops[0].retry_shift, 0);
+        assert!(!r.max_backoff_logged.contains(&TLAS_VA));
+
+        let mut hit_after_dirty = 0usize;
+        for f in 201..=400 {
+            if due_at(&mut r, f, (1, 1)).contains(&TLAS_VA) {
+                let tt = walk_once(&mut r, &empty_tlas, &valid_blas).expect("telemetry");
+                if tt.just_hit_max_backoff {
+                    hit_after_dirty += 1;
+                }
+            }
+        }
+        assert_eq!(hit_after_dirty, 1, "after dirty reset, max-backoff must fire once again if stalled");
+        assert!(r.max_backoff_logged.contains(&TLAS_VA));
+
+        // Making progress on a subsequent retry clears max_backoff_logged and retry_shift cleanly.
+        let next_f = r.tops[0].next_retry_frame;
+        assert!(due_at(&mut r, next_f, (1, 1)).contains(&TLAS_VA));
+        let tt_ok = walk_once(&mut r, &valid_tlas, &valid_blas).expect("valid telemetry");
+        assert!(!tt_ok.just_hit_max_backoff);
+        assert!(tt_ok.nodes > 0);
+        assert_eq!(r.tops[0].retry_shift, 0);
+        assert!(!r.max_backoff_logged.contains(&TLAS_VA));
     }
 }

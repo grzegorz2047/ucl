@@ -1112,3 +1112,58 @@ fn etw_sidecar_requires_matching_run_id_when_env_run_id_is_set() {
     assert_eq!(loaded.run_id.as_deref(), Some("explicit-run-42"));
     assert_eq!(loaded.pagefile_hard_faults, Some(3));
 }
+
+#[test]
+fn ws_watch_cpu_ms_and_l0_spill_bytes_serialize_cleanly() {
+    #[cfg(windows)]
+    {
+        let cpu_ms = super::win32::current_thread_cpu_ms()
+            .expect("GetThreadTimes(GetCurrentThread()) must succeed on Windows");
+        assert!(cpu_ms.is_finite() && cpu_ms >= 0.0);
+    }
+
+    let report = RamReport {
+        version: 1,
+        run_id: "run-ws-cpu-test".to_string(),
+        pid: 7777,
+        started_at_unix_s: 1_700_000_900,
+        reason: "ws_watch_cpu_test".to_string(),
+        uptime_s: 12.5,
+        ws_watch: super::report::WsWatchReport {
+            enabled: true,
+            available: true,
+            observed_events: Some(42),
+            lost_events: Some(0),
+            overflow_polls: Some(0),
+            coverage_ratio: Some(1.0),
+            total_initial_ws_addition_pages: Some(42),
+            total_evicted_refault_known_resident_pages: Some(0),
+            evicted_refault_bytes_per_min: Some(0.0),
+            ws_watch_cpu_ms: Some(12.375),
+        },
+        verdict: super::report::RamVerdict {
+            status: "partial".to_string(),
+            l0_spill_bytes_total_mb: Some(64.0),
+            ..super::report::RamVerdict::default()
+        },
+        ..RamReport::default()
+    };
+
+    let json = serde_json::to_string_pretty(&report).expect("serialize RamReport");
+    assert!(
+        json.contains("\"ws_watch_cpu_ms\": 12.375"),
+        "expected ws_watch_cpu_ms field in JSON: {json}"
+    );
+    assert!(
+        json.contains("\"l0_spill_bytes_total_mb\": 64.0"),
+        "expected l0_spill_bytes_total_mb field in JSON: {json}"
+    );
+    let parsed: RamReport = serde_json::from_str(&json).expect("deserialize RamReport");
+    assert_eq!(parsed, report);
+
+    let verdict_line = format_verdict_line(&report);
+    assert!(
+        verdict_line.contains("l0_spill=64.0MB"),
+        "expected l0_spill metric on verdict line: {verdict_line}"
+    );
+}

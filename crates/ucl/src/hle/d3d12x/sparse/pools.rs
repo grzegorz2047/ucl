@@ -25,11 +25,10 @@ pub(super) const SPARSE_COMPACT_SUBMIT_CADENCE: u64 = 4;
 /// Maximum wall time an armed Phase-1 migration checkpoint stays alive before expiring cleanly.
 const PENDING_MIGRATION_TTL: std::time::Duration = std::time::Duration::from_secs(5);
 
-pub(super) fn parse_sparse_compact_enabled(raw: Option<&str>, vram_compact: bool) -> bool {
+pub(super) fn parse_sparse_compact_enabled(raw: Option<&str>) -> bool {
     match raw.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(v) if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") => false,
-        Some(_) => true,
-        None => vram_compact,
+        Some(v) => v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on"),
+        None => false,
     }
 }
 
@@ -43,11 +42,10 @@ pub(super) fn parse_sparse_drain_free_pct(raw: Option<&str>) -> usize {
     }
 }
 
-pub(super) fn parse_sparse_l0_migrate_enabled(raw: Option<&str>, vram_compact: bool) -> bool {
+pub(super) fn parse_sparse_l0_migrate_enabled(raw: Option<&str>) -> bool {
     match raw.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(v) if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") => false,
-        Some(_) => true,
-        None => vram_compact,
+        Some(v) => v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on"),
+        None => false,
     }
 }
 
@@ -58,24 +56,16 @@ pub(super) fn parse_sparse_migrate_cold_submits(raw: Option<&str>) -> u64 {
     s.parse::<u64>().unwrap_or(SPARSE_MIGRATE_COLD_SUBMITS_DEFAULT)
 }
 
-fn sparse_compact_env_override() -> Option<bool> {
-    static ENV: OnceLock<Option<bool>> = OnceLock::new();
-    *ENV.get_or_init(|| {
-        let raw = std::env::var("UCL_SPARSE_COMPACT").ok()?;
-        let s = raw.trim();
-        if s.is_empty() {
-            return None;
-        }
-        Some(parse_sparse_compact_enabled(Some(s), true))
-    })
-}
-
 pub(super) fn sparse_compact_enabled() -> bool {
     #[cfg(test)]
     if let Some(ov) = TEST_SPARSE_COMPACT_OVERRIDE.with(|c| c.get()) {
         return ov;
     }
-    sparse_compact_env_override().unwrap_or_else(super::super::vram::compact_enabled)
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("UCL_SPARSE_COMPACT").ok();
+        parse_sparse_compact_enabled(raw.as_deref())
+    })
 }
 
 pub(super) fn sparse_drain_free_pct() -> usize {
@@ -86,24 +76,16 @@ pub(super) fn sparse_drain_free_pct() -> usize {
     })
 }
 
-fn sparse_l0_migrate_env_override() -> Option<bool> {
-    static ENV: OnceLock<Option<bool>> = OnceLock::new();
-    *ENV.get_or_init(|| {
-        let raw = std::env::var("UCL_SPARSE_L0_MIGRATE").ok()?;
-        let s = raw.trim();
-        if s.is_empty() {
-            return None;
-        }
-        Some(parse_sparse_l0_migrate_enabled(Some(s), true))
-    })
-}
-
 pub(super) fn sparse_l0_migrate_enabled() -> bool {
     #[cfg(test)]
     if let Some(ov) = TEST_SPARSE_L0_MIGRATE_OVERRIDE.with(|c| c.get()) {
         return ov;
     }
-    sparse_l0_migrate_env_override().unwrap_or_else(super::super::vram::compact_enabled)
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("UCL_SPARSE_L0_MIGRATE").ok();
+        parse_sparse_l0_migrate_enabled(raw.as_deref())
+    })
 }
 
 pub(super) fn sparse_migrate_cold_submits() -> u64 {
@@ -445,6 +427,10 @@ pub(super) struct FreePools {
     pub(super) migrated_l0_tiles: u64,
     pub(super) migration_aborted_tiles: u64,
     pub(super) pools_drained: u64,
+    /// Tiles whose copy or post-remap fence signal failed unordered: retained off the free list
+    /// until device teardown so neither source nor destination tiles are ever recycled while a
+    /// remap/copy has no covering GPU fence signal.
+    pub(super) retained_unordered_tiles: Vec<(u32, u32)>,
     /// Total free tiles in `PoolTier::L1` heaps.
     pub(super) total: usize,
     /// Total free tiles in `PoolTier::L0` heaps.
@@ -530,7 +516,16 @@ impl FreePools {
         }
     }
 
+    pub(super) fn retain_unordered_tile(&mut self, tile: (u32, u32)) {
+        if !self.retained_unordered_tiles.contains(&tile) {
+            self.retained_unordered_tiles.push(tile);
+        }
+    }
+
     pub(super) fn push(&mut self, (h, t): (u32, u32)) {
+        if !self.retained_unordered_tiles.is_empty() && self.retained_unordered_tiles.contains(&(h, t)) {
+            return;
+        }
         let idx = h as usize;
         if idx >= self.by_heap.len() {
             self.by_heap.resize_with(idx + 1, Vec::new);
@@ -1743,7 +1738,7 @@ impl State {
         super::super::present::drop_later(to_drop);
     }
 
-    fn build_migration_blocked_vas(&self, dirty_tiles: &FxHashSet<usize>) -> FxHashSet<usize> {
+    pub(super) fn build_migration_blocked_vas(&self, dirty_tiles: &FxHashSet<usize>) -> Option<FxHashSet<usize>> {
         let mut blocked = dirty_tiles.clone();
         blocked.extend(self.pending.iter().copied());
         blocked.extend(self.fill.iter().copied());
@@ -1763,45 +1758,48 @@ impl State {
                 }
             }
         }
-        if let Ok(rq) = self.readbacks.lock() {
-            for (tiles, _) in rq.in_flight_writes.values() {
-                blocked.extend(tiles.iter().copied());
-            }
-            for &va in rq.untracked_write_min_epoch.keys() {
-                blocked.insert(va);
-            }
-            for job in &rq.rb_jobs {
-                for &(va, _, len, _) in &job.copies {
-                    let end = va.saturating_add(len);
-                    let mut cur = va & !(TILE - 1);
-                    while cur < end {
-                        blocked.insert(cur);
-                        match cur.checked_add(TILE) {
-                            Some(next) => cur = next,
-                            None => break,
-                        }
+        let Ok(rq) = self.readbacks.lock() else {
+            // Fail closed if the readback queue mutex is poisoned: never skip readback
+            // exclusions during compaction/migration.
+            return None;
+        };
+        for (tiles, _) in rq.in_flight_writes.values() {
+            blocked.extend(tiles.iter().copied());
+        }
+        for &va in rq.untracked_write_min_epoch.keys() {
+            blocked.insert(va);
+        }
+        for job in &rq.rb_jobs {
+            for &(va, _, len, _) in &job.copies {
+                let end = va.saturating_add(len);
+                let mut cur = va & !(TILE - 1);
+                while cur < end {
+                    blocked.insert(cur);
+                    match cur.checked_add(TILE) {
+                        Some(next) => cur = next,
+                        None => break,
                     }
                 }
-            }
-            for job in &rq.imm_jobs {
-                for &(va, _, _, _, _, _, _) in &job.writes {
-                    blocked.insert(va & !(TILE - 1));
-                }
-                for &(w, _, len) in &job.notes {
-                    let end = w.saturating_add(len);
-                    let mut cur = w & !(TILE - 1);
-                    while cur < end {
-                        blocked.insert(cur);
-                        match cur.checked_add(TILE) {
-                            Some(next) => cur = next,
-                            None => break,
-                        }
-                    }
-                }
-                blocked.extend(job.write_tiles.iter().copied());
             }
         }
-        blocked
+        for job in &rq.imm_jobs {
+            for &(va, _, _, _, _, _, _) in &job.writes {
+                blocked.insert(va & !(TILE - 1));
+            }
+            for &(w, _, len) in &job.notes {
+                let end = w.saturating_add(len);
+                let mut cur = w & !(TILE - 1);
+                while cur < end {
+                    blocked.insert(cur);
+                    match cur.checked_add(TILE) {
+                        Some(next) => cur = next,
+                        None => break,
+                    }
+                }
+            }
+            blocked.extend(job.write_tiles.iter().copied());
+        }
+        Some(blocked)
     }
 
     /// Phase-2 atomic execution of an armed migration batch once its Phase-1 `Behind` checkpoint
@@ -1822,9 +1820,20 @@ impl State {
         if plans.is_empty() || !self.uploads_ordered {
             return (0, 0);
         }
-        let blocked_vas = self.build_migration_blocked_vas(dirty_tiles);
-        let cold_age = sparse_migrate_cold_submits();
-        let intervening_submits = self.diag.submits > armed_submit;
+        if self.diag.submits > armed_submit {
+            // Fail closed on ANY intervening submit between Phase-1 arming and Phase-2 commit
+            // (even for cold unchanged tiles): `Behind` only covers work submitted prior to
+            // arming, so an untracked GPU read or write from an intervening submit could still
+            // access the source tile. Abort so Phase 1 can re-arm with a fresh `Behind` barrier.
+            let total: usize = plans.iter().map(|p| p.tiles.len()).sum();
+            self.free.migration_aborted_tiles += total as u64;
+            return (0, 0);
+        }
+        let Some(blocked_vas) = self.build_migration_blocked_vas(dirty_tiles) else {
+            let total: usize = plans.iter().map(|p| p.tiles.len()).sum();
+            self.free.migration_aborted_tiles += total as u64;
+            return (0, 0);
+        };
         let excluded_src_heaps: FxHashSet<u32> = plans.iter().map(|p| p.src_heap).collect();
 
         struct ReadyMove {
@@ -1870,15 +1879,7 @@ impl State {
                     || self.aliased_tiles.contains_key(&armed.src_tile)
                     || self.tile_phys_home.contains_key(&armed.src_tile)
                     || self.window_index(armed.va).is_none();
-                let unsafe_intervening = intervening_submits
-                    && (armed.gpu_written
-                        || !is_tile_cold_for_l0_migration(
-                            armed.gpu_written,
-                            armed.last_used_submit,
-                            self.diag.submits,
-                            cold_age,
-                        ));
-                if unsafe_intervening || !validate_armed_tile_unchanged(armed, current, is_blocked) {
+                if !validate_armed_tile_unchanged(armed, current, is_blocked) {
                     pool_valid = false;
                     break;
                 }
@@ -1991,6 +1992,9 @@ impl State {
                 return (0, 0);
             }
             SubmitResult::Unordered => {
+                for m in &ready_moves {
+                    self.free.retain_unordered_tile(m.dst_tile);
+                }
                 self.free.migration_aborted_tiles += ready_moves.len() as u64;
                 return (0, 0);
             }
@@ -2035,7 +2039,20 @@ impl State {
             }
         }
         self.mapping_epoch = self.mapping_epoch.wrapping_add(1);
-        let _ = self.signal();
+        if !self.signal() {
+            // `self.signal()` incremented `self.value` without signaling `self.fence`: mark
+            // sparse uploads unordered so title submissions never wait on an unsignaled fence,
+            // do NOT publish the unsignaled value into `e.not_before` or `page_views`, and
+            // retain BOTH source and destination tiles off `self.free` (never quarantining or
+            // recycling `old_tiles` while the remap has no covering signal).
+            self.uploads_ordered = false;
+            for m in &ready_moves {
+                self.free.retain_unordered_tile(m.src_tile);
+                self.free.retain_unordered_tile(m.dst_tile);
+            }
+            self.free.migration_aborted_tiles += ready_moves.len() as u64;
+            return (0, 0);
+        }
         let swap_val = self.value;
         if let Some(pv) = self.page_views.as_mut() {
             pv.record_called(&sent_ws, swap_val);
@@ -2087,6 +2104,19 @@ impl State {
             return (0, 0);
         }
 
+        #[cfg(test)]
+        let test_force_l0 = TEST_ALLOW_L0_MIGRATE_HEAP.with(|c| c.get());
+        #[cfg(not(test))]
+        let test_force_l0 = false;
+        let l0_host_headroom_ok = || {
+            test_force_l0
+                || (crate::ram_telemetry::l0_spill_host_headroom_ok_with_avail(
+                    super::super::vram::cached_host_avail_phys(),
+                ) && !super::super::vram::host_phys_low()
+                    && !super::super::vram::hard_total_pressure_active()
+                    && !super::super::vram::non_local_headroom_low())
+        };
+
         if let Some(mut pm) = self.free.pending_migration.take() {
             if pm.behind.failed || pm.armed_at.elapsed() >= PENDING_MIGRATION_TTL {
                 let n: usize = pm.pools.iter().map(|p| p.tiles.len()).sum();
@@ -2111,9 +2141,23 @@ impl State {
                 self.free.pending_migration = Some(pm);
                 return (0, 0);
             }
-            let allow_new_l0 = local_over_budget && sparse_l0_migrate_enabled();
+            let l0_host_ok = local_over_budget && sparse_l0_migrate_enabled() && l0_host_headroom_ok();
+            let l0_backoff = !test_force_l0
+                && self
+                    .free
+                    .l0_backoff_until
+                    .is_some_and(|until| std::time::Instant::now() < until);
+            let mut ready_pools = Vec::with_capacity(pm.pools.len());
+            for plan in pm.pools {
+                if !l0_host_ok && plan.tiles.iter().any(|t| t.to_l0) {
+                    self.free.migration_aborted_tiles += plan.tiles.len() as u64;
+                } else {
+                    ready_pools.push(plan);
+                }
+            }
+            let allow_new_l0 = l0_host_ok && !l0_backoff;
             return self.commit_armed_migration(
-                pm.pools,
+                ready_pools,
                 pm.armed_submit,
                 extra,
                 dirty_tiles,
@@ -2128,21 +2172,14 @@ impl State {
         }
         let compact_l1 = local_pressure && sparse_compact_enabled();
         let l0_env_ok = local_over_budget && sparse_l0_migrate_enabled();
-        #[cfg(test)]
-        let test_force_l0 = TEST_ALLOW_L0_MIGRATE_HEAP.with(|c| c.get());
-        #[cfg(not(test))]
-        let test_force_l0 = false;
         let has_reusable_l0 = self.free.total_l0 > 0 || !self.free.retired_l0.is_empty();
         let l0_backoff = !test_force_l0
             && self
                 .free
                 .l0_backoff_until
                 .is_some_and(|until| std::time::Instant::now() < until);
-        let l0_host_ok = test_force_l0
-            || (!super::super::vram::host_phys_low()
-                && !super::super::vram::hard_total_pressure_active()
-                && !super::super::vram::non_local_headroom_low());
-        let migrate_l0 = l0_env_ok && (has_reusable_l0 || (!l0_backoff && l0_host_ok));
+        let l0_host_ok = l0_env_ok && l0_host_headroom_ok();
+        let migrate_l0 = l0_host_ok && (has_reusable_l0 || !l0_backoff);
         if !compact_l1 && !migrate_l0 {
             return (0, 0);
         }
@@ -2185,7 +2222,9 @@ impl State {
             }
         }
 
-        let blocked_vas = self.build_migration_blocked_vas(dirty_tiles);
+        let Some(blocked_vas) = self.build_migration_blocked_vas(dirty_tiles) else {
+            return (0, 0);
+        };
         let cold_age = sparse_migrate_cold_submits();
         let now_submit = self.diag.submits;
 

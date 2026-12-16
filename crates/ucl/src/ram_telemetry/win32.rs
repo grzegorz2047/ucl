@@ -493,7 +493,7 @@ mod imp {
     use std::sync::OnceLock;
 
     use windows_sys::core::BOOL;
-    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE};
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, FILETIME, HANDLE};
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress, LoadLibraryA};
     use windows_sys::Win32::System::ProcessStatus::{
         K32GetMappedFileNameW, K32GetPerformanceInfo, K32GetProcessMemoryInfo,
@@ -503,7 +503,8 @@ mod imp {
     };
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, GetCurrentProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        GetCurrentProcess, GetCurrentProcessId, GetCurrentThread, GetThreadTimes, OpenProcess,
+        PROCESS_QUERY_LIMITED_INFORMATION,
     };
 
     const SYSTEM_PROCESS_INFORMATION_CLASS: u32 = 5;
@@ -585,6 +586,44 @@ mod imp {
 
     pub(crate) fn current_pid() -> u32 {
         unsafe { GetCurrentProcessId() }
+    }
+
+    /// Total kernel + user CPU time consumed by the calling thread in milliseconds via
+    /// `GetCurrentThread()` + `GetThreadTimes()`. Returns `None` if the Win32 call fails.
+    pub(crate) fn current_thread_cpu_ms() -> Option<f64> {
+        let mut creation: FILETIME = unsafe { std::mem::zeroed() };
+        let mut exit: FILETIME = unsafe { std::mem::zeroed() };
+        let mut kernel: FILETIME = unsafe { std::mem::zeroed() };
+        let mut user: FILETIME = unsafe { std::mem::zeroed() };
+        let ok = unsafe {
+            GetThreadTimes(
+                GetCurrentThread(),
+                &mut creation,
+                &mut exit,
+                &mut kernel,
+                &mut user,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        let ft_u64 = |ft: FILETIME| (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime);
+        let total_100ns = ft_u64(kernel).saturating_add(ft_u64(user));
+        Some(total_100ns as f64 / 10_000.0)
+    }
+
+    /// Query current host system commit utilization percentage (`0..=100`) via
+    /// `GlobalMemoryStatusEx`. Returns `None` if the OS query fails or reports zero commit limit.
+    pub(crate) fn query_host_commit_used_pct() -> Option<u64> {
+        unsafe {
+            let mut m: MEMORYSTATUSEX = std::mem::zeroed();
+            m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+            if GlobalMemoryStatusEx(&mut m) == 0 || m.ullTotalPageFile == 0 {
+                return None;
+            }
+            let used = m.ullTotalPageFile.saturating_sub(m.ullAvailPageFile);
+            Some(((u128::from(used) * 100) / u128::from(m.ullTotalPageFile)) as u64)
+        }
     }
 
     /// Query `NtQuerySystemInformation(SystemProcessInformation)` for `target_pid`.
@@ -1007,6 +1046,14 @@ mod imp {
         std::process::id()
     }
 
+    pub(crate) fn current_thread_cpu_ms() -> Option<f64> {
+        None
+    }
+
+    pub(crate) fn query_host_commit_used_pct() -> Option<u64> {
+        None
+    }
+
     pub(crate) fn query_system_process_info(_target_pid: u32) -> Option<SystemProcessSample> {
         None
     }
@@ -1064,7 +1111,8 @@ mod imp {
 }
 
 pub(crate) use imp::{
-    classify_mapped_dxcache, current_pid, init_ws_watch, poll_ws_changes, poll_ws_changes_reusing,
-    query_current_process_memory, query_host_memory_status, query_pid_memory,
-    query_system_process_info, query_working_set_ex_ranges, WsWatchScratch,
+    classify_mapped_dxcache, current_pid, current_thread_cpu_ms, init_ws_watch, poll_ws_changes,
+    poll_ws_changes_reusing, query_current_process_memory, query_host_commit_used_pct,
+    query_host_memory_status, query_pid_memory, query_system_process_info,
+    query_working_set_ex_ranges, WsWatchScratch,
 };

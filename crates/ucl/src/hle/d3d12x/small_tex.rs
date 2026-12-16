@@ -34,8 +34,8 @@ const LOW_VRAM_BUDGET_BYTES: u64 = 9 << 30;
 
 fn parse_l0_spill_enabled(env: Option<&str>) -> bool {
     match env.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(v) if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") => false,
-        _ => true,
+        Some(v) => v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on"),
+        None => false,
     }
 }
 
@@ -64,7 +64,7 @@ fn set_test_l0_spill_enabled(enabled: bool) -> TestL0SpillGuard {
 
 /// Whether cold read-only small sampled textures may spill into 4 MiB `CUSTOM(L0)` heaps when
 /// local VRAM is under pressure and host RAM / commit / soft-L0 cap guards allow
-/// (`UCL_SMALL_TEX_L0_SPILL`, default on; `"0"` / `"false"` / `"off"` disables).
+/// (`UCL_SMALL_TEX_L0_SPILL`, opt-in default off; `"1"` / `"true"` / `"on"` enables).
 fn l0_spill_enabled() -> bool {
     #[cfg(test)]
     if let Some(ov) = TEST_L0_SPILL_OVERRIDE.with(|c| c.get()) {
@@ -74,8 +74,8 @@ fn l0_spill_enabled() -> bool {
     *ON.get_or_init(|| {
         let env = std::env::var("UCL_SMALL_TEX_L0_SPILL").ok();
         let on = parse_l0_spill_enabled(env.as_deref());
-        if !on {
-            crate::xlog_info!("D3D12.X: UCL_SMALL_TEX_L0_SPILL=0 - small textures stay on L1 DEFAULT heaps");
+        if on {
+            crate::xlog_info!("D3D12.X: UCL_SMALL_TEX_L0_SPILL=1 - cold small textures may spill into L0 heaps under local pressure");
         }
         on
     })
@@ -95,11 +95,13 @@ fn is_cold_sampled_small_tex_desc(desc: &D3D12_RESOURCE_DESC) -> bool {
 
 /// Pure policy deciding whether `small_tex::place` should prefer a 4 MiB `CUSTOM(L0)` non-local
 /// heap over an `L1` local VRAM heap (exact discrete-GPU, soft-L0 cap, host-RAM/commit floors,
-/// and combined OS residency ceiling are enforced via `vram::fallback_heap_properties`).
+/// and combined OS residency ceiling are enforced via `vram::fallback_heap_properties`, plus the
+/// strict `1024 MiB / 92%` host headroom gate `l0_host_headroom_ok`).
 fn should_prefer_l0_heap(
     desc: &D3D12_RESOURCE_DESC,
     spill_enabled: bool,
     local_pressure: bool,
+    l0_host_headroom_ok: bool,
     host_phys_low: bool,
     hard_total_pressure: bool,
     non_local_low: bool,
@@ -107,6 +109,7 @@ fn should_prefer_l0_heap(
     spill_enabled
         && is_cold_sampled_small_tex_desc(desc)
         && local_pressure
+        && l0_host_headroom_ok
         && !host_phys_low
         && !hard_total_pressure
         && !non_local_low
@@ -414,10 +417,15 @@ pub(super) unsafe fn place(this: *mut c_void, desc: &D3D12_RESOURCE_DESC, state:
     let local_pressure = super::vram::local_over_budget_active()
         || super::vram::local_pressure_active()
         || super::vram::hard_reclaim_active();
+    let l0_host_ok = spill_on
+        && crate::ram_telemetry::l0_spill_host_headroom_ok_with_avail(
+            super::vram::cached_host_avail_phys(),
+        );
     let prefer_l0 = should_prefer_l0_heap(
         desc,
         spill_on,
         local_pressure,
+        l0_host_ok,
         super::vram::host_phys_low(),
         super::vram::hard_total_pressure_active(),
         super::vram::non_local_headroom_low(),
@@ -471,6 +479,9 @@ pub(super) unsafe fn place(this: *mut c_void, desc: &D3D12_RESOURCE_DESC, state:
                         // falling through to 64 KiB-per-texture committed L0 allocations.
                         if spill_on
                             && !l0_attempted.replace(true)
+                            && crate::ram_telemetry::l0_spill_host_headroom_ok_with_avail(
+                                super::vram::cached_host_avail_phys(),
+                            )
                             && !super::vram::host_phys_low()
                             && !super::vram::hard_total_pressure_active()
                             && !super::vram::non_local_headroom_low()

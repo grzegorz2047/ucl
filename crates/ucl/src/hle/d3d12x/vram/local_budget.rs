@@ -127,12 +127,23 @@ pub(super) const DEFAULT_SOFT_L0_COMMIT_FLOOR_BYTES: u64 = DEFAULT_SOFT_L0_COMMI
 pub(super) const DEFAULT_SOFT_L0_CAP_MB: u64 = 512;
 pub(super) const DEFAULT_SOFT_L0_CAP_BYTES: u64 = DEFAULT_SOFT_L0_CAP_MB << 20;
 
-/// Default dynamic burst added above `UCL_LOCAL_SOFT_L0_CAP_MB` (`512 MiB` -> up to `768 MiB`)
-/// when local VRAM strictly exceeds `local_os_budget` while non-local VRAM headroom (`>= 512 MiB`)
-/// and host physical-RAM / system-commit safety floors hold (`UCL_LOCAL_SOFT_L0_BURST_MB`,
-/// default `256`; `"0"` disables).
-pub(super) const DEFAULT_SOFT_L0_BURST_MB: u64 = 256;
+/// Default dynamic burst added above `UCL_LOCAL_SOFT_L0_CAP_MB` (`0` = opt-in disabled by
+/// default; set `UCL_LOCAL_SOFT_L0_BURST_MB=256` to opt into dynamic bursting when local VRAM
+/// strictly exceeds `local_os_budget` while non-local headroom `>= 512 MiB` and the strict host
+/// safety gate `avail_phys >= 1024 MiB` AND `commit_pct < 92%` hold).
+pub(super) const DEFAULT_SOFT_L0_BURST_MB: u64 = 0;
 pub(super) const DEFAULT_SOFT_L0_BURST_BYTES: u64 = DEFAULT_SOFT_L0_BURST_MB << 20;
+
+/// Default strict host available physical RAM floor (MiB) required before proactive L0 spills,
+/// L1->L0 migrations, or dynamic soft-L0 cap bursting (`UCL_L0_SPILL_HOST_FLOOR_MB`, default `1024`).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) const DEFAULT_L0_SPILL_HOST_FLOOR_MB: u64 =
+    crate::ram_telemetry::DEFAULT_L0_SPILL_HOST_FLOOR_MB;
+/// Default strict system commit ceiling (%) required before proactive L0 spills, L1->L0
+/// migrations, or dynamic soft-L0 cap bursting (`UCL_L0_SPILL_COMMIT_PCT`, default `92`).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) const DEFAULT_L0_SPILL_COMMIT_PCT: u64 =
+    crate::ram_telemetry::DEFAULT_L0_SPILL_COMMIT_PCT;
 
 /// Minimum DXGI non-local segment headroom (`non_local_os_budget - non_local_usage`) required
 /// before dynamically boosting the soft-L0 cap above its configured base.
@@ -500,7 +511,7 @@ pub(super) fn parse_soft_l0_cap(raw: Option<&str>) -> Option<u64> {
 }
 
 /// Parse `UCL_LOCAL_SOFT_L0_BURST_MB=<MB>`: unset/empty/invalid uses `DEFAULT_SOFT_L0_BURST_BYTES`
-/// (256 MiB), `"0"` disables dynamic soft-L0 cap bursting under local VRAM overflow.
+/// (`0`, opt-in disabled by default); set e.g. `UCL_LOCAL_SOFT_L0_BURST_MB=256` to opt in.
 pub(super) fn parse_soft_l0_burst(raw: Option<&str>) -> u64 {
     let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return DEFAULT_SOFT_L0_BURST_BYTES;
@@ -749,20 +760,53 @@ const fn min_u64(a: u64, b: u64) -> u64 {
     if a < b { a } else { b }
 }
 
+/// Pure strict host-pressure gate for ALL proactive L0 spills, migrations, and soft-L0 cap burst:
+/// requires `avail_phys >= floor_mb MiB` (default 1024 MiB) AND `total_commit_used_pct < commit_pct`
+/// (default 92%). Fails closed (`false`) if either memory reading is unavailable (`None`).
+#[inline]
+pub(super) const fn l0_spill_host_headroom_ok_for(
+    avail_phys: Option<u64>,
+    total_commit_used_pct: Option<u64>,
+    floor_mb: u64,
+    commit_pct: u64,
+) -> bool {
+    crate::ram_telemetry::l0_spill_host_headroom_ok_for(
+        avail_phys,
+        total_commit_used_pct,
+        floor_mb,
+        commit_pct,
+    )
+}
+
+/// Unified strict host-pressure gate (`avail_phys >= 1024 MiB` AND `commit_pct < 92%`;
+/// fail-closed if memory query fails) for proactive L0 spills, migrations, and cap bursting.
+#[inline]
+pub(in crate::hle::d3d12x) fn l0_spill_host_headroom_ok() -> bool {
+    l0_spill_host_headroom_ok_for(
+        cached_host_avail_phys(),
+        crate::ram_telemetry::cached_host_commit_used_pct(),
+        crate::ram_telemetry::l0_spill_host_floor_mb(),
+        crate::ram_telemetry::l0_spill_commit_pct(),
+    )
+}
+
 /// Effective live-L0 cap for proactive cold-texture spilling and fallback placement with an
-/// explicit `burst_bytes` ceiling (`UCL_LOCAL_SOFT_L0_BURST_MB`, default 256 MiB).
+/// explicit `burst_bytes` ceiling (`UCL_LOCAL_SOFT_L0_BURST_MB`, default `0`, opt-in e.g. `256`).
 ///
 /// - Stays strictly at the configured base `soft_cap_bytes` (`UCL_LOCAL_SOFT_L0_CAP_MB`, default
 ///   512 MiB) whenever local VRAM is at or below `sample.local_os_budget` (`local <= budget`),
-///   when `burst_bytes == 0`, when DXGI segment budgets are unknown, or when non-local headroom
-///   drops below `SOFT_L0_BURST_NON_LOCAL_HEADROOM_BYTES` (512 MiB).
+///   when `burst_bytes == 0`, when `host_spill_headroom_ok` is `false` (`avail_phys < 1024 MiB`
+///   or `commit_pct >= 92%` or OS query failure), when DXGI segment budgets are unknown, or when
+///   non-local headroom drops below `SOFT_L0_BURST_NON_LOCAL_HEADROOM_BYTES` (512 MiB).
 /// - When `sample.local_usage > sample.local_os_budget` (active local VRAM overflow) AND
-///   non-local headroom >= 512 MiB AND host physical-RAM / commit safety floors hold, dynamically
-///   raises the effective soft-L0 cap up to `base + burst_bytes` (e.g. `512 -> 768 MiB`), bounded
-///   by non-local headroom, total OS residency headroom (`total_os_budget - 512 MiB`), and host
-///   physical-RAM / system-commit surplus above their configured floors so it NEVER breaches host
-///   RAM, commit, or total OS residency ceilings.
+///   `host_spill_headroom_ok` holds AND non-local headroom >= 512 MiB AND host physical-RAM /
+///   commit safety floors hold, dynamically raises the effective soft-L0 cap up to
+///   `base + burst_bytes` (e.g. `512 -> 768 MiB`), bounded by non-local headroom, total OS
+///   residency headroom (`total_os_budget - 512 MiB`), and host physical-RAM / system-commit
+///   surplus above their configured floors so it NEVER breaches host RAM, commit, or total OS
+///   residency ceilings.
 /// - Immediately falls back to base cap whenever host RAM or commit floors are breached.
+#[allow(clippy::too_many_arguments)]
 pub(super) const fn effective_soft_l0_cap_bytes_with_burst(
     sample: MemorySample,
     alloc_bytes: u64,
@@ -771,11 +815,12 @@ pub(super) const fn effective_soft_l0_cap_bytes_with_burst(
     host_mem: Option<HostMemoryAvail>,
     host_floor_bytes: Option<u64>,
     commit_floor_bytes: Option<u64>,
+    host_spill_headroom_ok: bool,
 ) -> Option<u64> {
     let Some(cap) = soft_cap_bytes else {
         return None;
     };
-    if cap == 0 || burst_bytes == 0 || sample.local_os_budget == 0 {
+    if cap == 0 || burst_bytes == 0 || !host_spill_headroom_ok || sample.local_os_budget == 0 {
         return Some(cap);
     }
     if sample.local_usage <= sample.local_os_budget {
@@ -824,7 +869,7 @@ pub(super) const fn effective_soft_l0_cap_bytes_with_burst(
 }
 
 /// Effective live-L0 cap for proactive cold-texture spilling and fallback placement using
-/// `DEFAULT_SOFT_L0_BURST_BYTES` (256 MiB).
+/// `DEFAULT_SOFT_L0_BURST_BYTES` (`0` by default).
 #[cfg_attr(not(test), allow(dead_code))]
 pub(super) const fn effective_soft_l0_cap_bytes(
     sample: MemorySample,
@@ -842,6 +887,7 @@ pub(super) const fn effective_soft_l0_cap_bytes(
         host_mem,
         host_floor_bytes,
         commit_floor_bytes,
+        false,
     )
 }
 
@@ -867,6 +913,7 @@ pub(super) fn should_soft_spill_to_l0_with_burst(
     host_mem: Option<HostMemoryAvail>,
     host_floor_bytes: Option<u64>,
     commit_floor_bytes: Option<u64>,
+    host_spill_headroom_ok: bool,
 ) -> bool {
     let Some(soft_margin) = soft_margin_bytes.filter(|&m| m > 0) else {
         return false;
@@ -882,6 +929,7 @@ pub(super) fn should_soft_spill_to_l0_with_burst(
         host_mem,
         host_floor_bytes,
         commit_floor_bytes,
+        host_spill_headroom_ok,
     );
     if !soft_l0_cap_allows(live_l0_bytes, alloc_bytes, effective_cap)
         || !host_memory_allows_l0(host_mem, alloc_bytes, host_floor_bytes, commit_floor_bytes)
@@ -903,7 +951,7 @@ pub(super) fn should_soft_spill_to_l0_with_burst(
 }
 
 /// Pure policy deciding whether a newly materialized cold sampled texture should proactively
-/// spill into `CUSTOM(L0)` non-local RAM using `DEFAULT_SOFT_L0_BURST_BYTES` (256 MiB).
+/// spill into `CUSTOM(L0)` non-local RAM using `DEFAULT_SOFT_L0_BURST_BYTES` (`0` by default).
 #[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn should_soft_spill_to_l0(
@@ -938,6 +986,7 @@ pub(super) fn should_soft_spill_to_l0(
         host_mem,
         host_floor_bytes,
         commit_floor_bytes,
+        false,
     )
 }
 
@@ -1075,6 +1124,7 @@ static HARD_VIEW_AT_BYTES: AtomicU64 = AtomicU64::new(0);
 static HARD_SPARSE_BYTES: AtomicU64 = AtomicU64::new(0);
 static HARD_STAGING_BYTES: AtomicU64 = AtomicU64::new(0);
 static LIVE_L0_BYTES: AtomicU64 = AtomicU64::new(0);
+static LAST_REPORT_L0_SPILL_BYTES: AtomicU64 = AtomicU64::new(0);
 static OS_TRIM_BACKOFF_RESET_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 /// Active video-memory ceiling configuration.
@@ -1474,6 +1524,8 @@ pub(in crate::hle::d3d12x) fn reset_global_tracker_for_test() {
     HARD_SPARSE_BYTES.store(0, Ordering::Release);
     HARD_STAGING_BYTES.store(0, Ordering::Release);
     LIVE_L0_BYTES.store(0, Ordering::Release);
+    LAST_REPORT_L0_SPILL_BYTES.store(0, Ordering::Release);
+    crate::ram_telemetry::reset_l0_spill_bytes_for_test();
     OS_TRIM_BACKOFF_RESET_EPOCH.store(0, Ordering::Release);
     L0_WITHHELD_PHYS.store(0, Ordering::Release);
     L0_WITHHELD_COMMIT.store(0, Ordering::Release);
@@ -1933,6 +1985,7 @@ pub(in crate::hle::d3d12x) unsafe fn fallback_heap_properties(
         return (default_heap_properties(), false, !total_fits);
     }
     let soft_cap = soft_l0_cap_bytes();
+    let burst = soft_l0_burst_bytes();
     let phys_floor = soft_l0_host_floor_bytes();
     let commit_floor = soft_l0_commit_floor_bytes();
     let host_mem = if phys_floor.is_some() || commit_floor.is_some() {
@@ -1940,15 +1993,17 @@ pub(in crate::hle::d3d12x) unsafe fn fallback_heap_properties(
     } else {
         None
     };
+    let host_spill_ok = burst > 0 && l0_spill_host_headroom_ok();
     let effective_cap = match sample_opt {
         Some(sample) => effective_soft_l0_cap_bytes_with_burst(
             sample,
             alloc_bytes,
             soft_cap,
-            soft_l0_burst_bytes(),
+            burst,
             host_mem,
             phys_floor,
             commit_floor,
+            host_spill_ok,
         ),
         None => soft_cap,
     };
@@ -2629,7 +2684,7 @@ pub(super) fn soft_l0_cap_bytes() -> Option<u64> {
 }
 
 /// Dynamic burst ceiling above `soft_l0_cap_bytes()` under active local VRAM overflow
-/// (`UCL_LOCAL_SOFT_L0_BURST_MB`, default 256 MiB; `0` disables).
+/// (`UCL_LOCAL_SOFT_L0_BURST_MB`, default `0`, opt-in e.g. `256` MiB).
 pub(super) fn soft_l0_burst_bytes() -> u64 {
     #[cfg(test)]
     if let Some(ov) = TEST_SOFT_L0_BURST_OVERRIDE.with(|c| c.get()) {
@@ -2778,6 +2833,7 @@ pub(in crate::hle::d3d12x) unsafe fn prefer_soft_l0_for_cold_texture(
     } else {
         None
     };
+    let host_spill_ok = soft_burst > 0 && l0_spill_host_headroom_ok();
     let effective_cap = effective_soft_l0_cap_bytes_with_burst(
         sample,
         alloc_bytes,
@@ -2786,6 +2842,7 @@ pub(in crate::hle::d3d12x) unsafe fn prefer_soft_l0_for_cold_texture(
         host_mem,
         host_floor,
         commit_floor,
+        host_spill_ok,
     );
     if !soft_l0_cap_allows(live_l0, alloc_bytes, effective_cap) {
         note_l0_withheld(L0WithholdReason::Cap);
@@ -2811,6 +2868,7 @@ pub(in crate::hle::d3d12x) unsafe fn prefer_soft_l0_for_cold_texture(
         host_mem,
         host_floor,
         commit_floor,
+        host_spill_ok,
     )
 }
 
@@ -5240,12 +5298,25 @@ pub(super) fn reset_reclaim_backoff() {
     TRACKER.lock().unwrap_or_else(|e| e.into_inner()).reset_reclaim_backoff();
 }
 
-/// Record a committed-resource fallback placed on `CUSTOM(L0)` non-local RAM after a budget refusal.
+/// Record a committed-resource fallback or L0 pool allocation placed on `CUSTOM(L0)` non-local RAM.
 pub(in crate::hle::d3d12x) fn note_fallback_l0(bytes: u64) {
+    crate::ram_telemetry::note_l0_spill_bytes(bytes);
     if !configured_config().is_active() {
         return;
     }
     TRACKER.lock().unwrap().note_fallback_l0(bytes);
+}
+
+/// Cumulative bytes spilled or moved into `CUSTOM(L0)` non-local RAM.
+#[inline]
+pub(crate) fn l0_spill_bytes_total() -> u64 {
+    crate::ram_telemetry::l0_spill_bytes_total()
+}
+
+fn l0_spill_bytes_snapshot() -> (u64, u64) {
+    let total = l0_spill_bytes_total();
+    let prev = LAST_REPORT_L0_SPILL_BYTES.swap(total, Ordering::Relaxed);
+    (total, total.saturating_sub(prev))
 }
 
 /// Register a live `CUSTOM(L0)` cold texture against `UCL_LOCAL_SOFT_L0_CAP_MB`.
@@ -5363,6 +5434,7 @@ pub fn status_line(live_local: Option<Segment>, live_non_local: Option<Segment>)
     };
     let base_cap = soft_l0_cap_bytes();
     let burst = soft_l0_burst_bytes();
+    let host_spill_ok = burst > 0 && l0_spill_host_headroom_ok();
     let mut tracker = TRACKER.lock().unwrap();
     let sample_for_cap = match live_local {
         Some(local) => Some(MemorySample {
@@ -5383,6 +5455,7 @@ pub fn status_line(live_local: Option<Segment>, live_non_local: Option<Segment>)
             host_mem,
             host_floor,
             commit_floor,
+            host_spill_ok,
         )?;
         (eff > base).then_some((eff, base))
     });
@@ -5396,8 +5469,11 @@ pub fn status_line(live_local: Option<Segment>, live_non_local: Option<Segment>)
     drop(tracker);
     let (pending, unmapped) = super::super::title_textures::level_retry_depth();
     let (zero_total, zero_delta) = super::levels::zero_mapped_refusals_snapshot();
+    let (l0_moved_total, l0_moved_delta) = l0_spill_bytes_snapshot();
     line.push_str(&format!(
-        "; level retries pending={pending} no_mip={unmapped} zero_mapped={zero_total} (+{zero_delta})"
+        "; level retries pending={pending} no_mip={unmapped} zero_mapped={zero_total} (+{zero_delta}); l0_moved={} MB (+{} MB)",
+        l0_moved_total >> 20,
+        l0_moved_delta >> 20,
     ));
     Some(line)
 }
@@ -5603,12 +5679,14 @@ mod over_budget_policy_tests {
         let critical_phys = Some(HostMemoryAvail { avail_phys: 260 * MB, avail_commit: 9000 * MB });
         let low_commit = Some(HostMemoryAvail { avail_phys: 700 * MB, avail_commit: 3500 * MB });
 
-        // Parser coverage for UCL_LOCAL_SOFT_L0_BURST_MB.
-        assert_eq!(parse_soft_l0_burst(None), 256 * MB);
-        assert_eq!(parse_soft_l0_burst(Some("")), 256 * MB);
+        // Parser coverage for UCL_LOCAL_SOFT_L0_BURST_MB (default 0 = opt-in disabled).
+        assert_eq!(DEFAULT_SOFT_L0_BURST_MB, 0);
+        assert_eq!(parse_soft_l0_burst(None), 0);
+        assert_eq!(parse_soft_l0_burst(Some("")), 0);
         assert_eq!(parse_soft_l0_burst(Some("0")), 0);
         assert_eq!(parse_soft_l0_burst(Some("128")), 128 * MB);
-        assert_eq!(parse_soft_l0_burst(Some("bogus")), 256 * MB);
+        assert_eq!(parse_soft_l0_burst(Some("256")), 256 * MB);
+        assert_eq!(parse_soft_l0_burst(Some("bogus")), 0);
 
         // At and below OS local.Budget (`<= 5226 MB`): stays strictly at base 512 MB cap!
         let at_pressure_wall = MemorySample {
@@ -5619,57 +5697,88 @@ mod over_budget_policy_tests {
         };
         let under_os = MemorySample { local_usage: 5100 * MB, ..at_pressure_wall };
         let at_os_budget = MemorySample { local_usage: 5226 * MB, ..at_pressure_wall };
+        let burst_256 = 256 * MB;
         for sample in [at_pressure_wall, under_os, at_os_budget] {
             for mem in [healthy_mem, moderate_phys, tight_phys] {
                 assert_eq!(
-                    effective_soft_l0_cap_bytes(sample, 16 * MB, cap, mem, phys_floor, commit_floor),
+                    effective_soft_l0_cap_bytes_with_burst(
+                        sample, 16 * MB, cap, burst_256, mem, phys_floor, commit_floor, true
+                    ),
                     Some(512 * MB),
                     "local <= os_budget must stay strictly at base cap"
                 );
             }
-            assert!(!should_soft_spill_to_l0(
+            assert!(!should_soft_spill_to_l0_with_burst(
                 sample, 0, 16 * MB, cfg, soft_margin, true, false, false, D3D12_RESOURCE_FLAG_NONE,
-                512 * MB, cap, healthy_mem, phys_floor, commit_floor,
+                512 * MB, cap, burst_256, healthy_mem, phys_floor, commit_floor, true,
             ));
         }
 
-        // Active local VRAM overflow (`5318 MB > 5226 MB`) with ample non-local (>= 512 MB),
-        // total residency, and host RAM/commit headroom -> boosts up to base + 256 MB = 768 MB,
-        // smoothly tapered by host phys surplus above floor and NEVER doubling to 1024 MB.
+        // Default burst=0 keeps cap strictly at 512 MB even under active local VRAM overflow!
         let over_os = MemorySample { local_usage: 5318 * MB, ..at_pressure_wall };
         assert_eq!(
             effective_soft_l0_cap_bytes(over_os, 16 * MB, cap, healthy_mem, phys_floor, commit_floor),
+            Some(512 * MB),
+            "default burst=0 must keep strict 512 MB cap"
+        );
+        assert!(!should_soft_spill_to_l0(
+            over_os, 0, 16 * MB, cfg, soft_margin, true, false, false, D3D12_RESOURCE_FLAG_NONE,
+            512 * MB, cap, healthy_mem, phys_floor, commit_floor,
+        ));
+
+        // Explicit opt-in burst (`burst = 256 MiB`) under active local VRAM overflow
+        // (`5318 MB > 5226 MB`) with ample non-local (>= 512 MB), total residency, strict host
+        // headroom (`host_spill_headroom_ok = true`), and host RAM/commit floors -> boosts up to
+        // base + 256 MB = 768 MB, smoothly tapered by host phys surplus above floor.
+        assert_eq!(
+            effective_soft_l0_cap_bytes_with_burst(
+                over_os, 16 * MB, cap, burst_256, healthy_mem, phys_floor, commit_floor, true
+            ),
             Some(768 * MB)
         );
         // Moderate phys (420 - 256 = 164 MB surplus) tapers cleanly to 512 + 164 = 676 MB.
         assert_eq!(
-            effective_soft_l0_cap_bytes(over_os, 16 * MB, cap, moderate_phys, phys_floor, commit_floor),
+            effective_soft_l0_cap_bytes_with_burst(
+                over_os, 16 * MB, cap, burst_256, moderate_phys, phys_floor, commit_floor, true
+            ),
             Some((512 + 164) * MB)
         );
         // Tight phys (340 - 256 = 84 MB surplus) tapers cleanly to 512 + 84 = 596 MB.
         assert_eq!(
-            effective_soft_l0_cap_bytes(over_os, 16 * MB, cap, tight_phys, phys_floor, commit_floor),
+            effective_soft_l0_cap_bytes_with_burst(
+                over_os, 16 * MB, cap, burst_256, tight_phys, phys_floor, commit_floor, true
+            ),
             Some((512 + 84) * MB)
         );
-        // At 512 MB live L0 with healthy host memory under overflow -> burst allows spill up to 768 MB.
-        assert!(should_soft_spill_to_l0(
+        // Strict host floor failure (`host_spill_headroom_ok = false`, e.g. avail < 1024 MiB or
+        // commit >= 92%) clamps immediately back to base 512 MB cap!
+        assert_eq!(
+            effective_soft_l0_cap_bytes_with_burst(
+                over_os, 16 * MB, cap, burst_256, healthy_mem, phys_floor, commit_floor, false
+            ),
+            Some(512 * MB)
+        );
+        // At 512 MB live L0 with healthy host memory under overflow -> opt-in burst allows spill up to 768 MB.
+        assert!(should_soft_spill_to_l0_with_burst(
             over_os, 0, 16 * MB, cfg, soft_margin, true, false, false, D3D12_RESOURCE_FLAG_NONE,
-            512 * MB, cap, healthy_mem, phys_floor, commit_floor,
+            512 * MB, cap, burst_256, healthy_mem, phys_floor, commit_floor, true,
         ));
-        assert!(should_soft_spill_to_l0(
+        assert!(should_soft_spill_to_l0_with_burst(
             over_os, 0, 16 * MB, cfg, soft_margin, true, false, false, D3D12_RESOURCE_FLAG_NONE,
-            752 * MB, cap, healthy_mem, phys_floor, commit_floor,
+            752 * MB, cap, burst_256, healthy_mem, phys_floor, commit_floor, true,
         ));
         // Exceeding 768 MB is strictly refused (bounded at base + burst).
-        assert!(!should_soft_spill_to_l0(
+        assert!(!should_soft_spill_to_l0_with_burst(
             over_os, 0, 16 * MB, cfg, soft_margin, true, false, false, D3D12_RESOURCE_FLAG_NONE,
-            768 * MB, cap, healthy_mem, phys_floor, commit_floor,
+            768 * MB, cap, burst_256, healthy_mem, phys_floor, commit_floor, true,
         ));
 
         // Non-local headroom < 512 MB clamps immediately back to base 512 MB cap.
         let low_non_local = MemorySample { non_local_usage: (7395 - 511) * MB, ..over_os };
         assert_eq!(
-            effective_soft_l0_cap_bytes(low_non_local, 16 * MB, cap, healthy_mem, phys_floor, commit_floor),
+            effective_soft_l0_cap_bytes_with_burst(
+                low_non_local, 16 * MB, cap, burst_256, healthy_mem, phys_floor, commit_floor, true
+            ),
             Some(512 * MB)
         );
 
@@ -5682,37 +5791,47 @@ mod over_budget_policy_tests {
             non_local_os_budget: 7395 * MB,
         };
         assert_eq!(
-            effective_soft_l0_cap_bytes(near_total, 16 * MB, cap, healthy_mem, phys_floor, commit_floor),
+            effective_soft_l0_cap_bytes_with_burst(
+                near_total, 16 * MB, cap, burst_256, healthy_mem, phys_floor, commit_floor, true
+            ),
             Some((512 + 100) * MB)
         );
 
         // Custom burst=0 disables dynamic burst; unknown host_mem with active floors fails closed to base.
         assert_eq!(
-            effective_soft_l0_cap_bytes_with_burst(over_os, 16 * MB, cap, 0, healthy_mem, phys_floor, commit_floor),
+            effective_soft_l0_cap_bytes_with_burst(
+                over_os, 16 * MB, cap, 0, healthy_mem, phys_floor, commit_floor, true
+            ),
             Some(512 * MB)
         );
         assert_eq!(
-            effective_soft_l0_cap_bytes(over_os, 16 * MB, cap, None, phys_floor, commit_floor),
+            effective_soft_l0_cap_bytes_with_burst(
+                over_os, 16 * MB, cap, burst_256, None, phys_floor, commit_floor, true
+            ),
             Some(512 * MB)
         );
 
         // Critical physical RAM (< 256 MB floor + alloc) and low commit (< 4096 MB) immediately
         // clamp back to base cap AND withhold L0 completely.
         assert_eq!(
-            effective_soft_l0_cap_bytes(over_os, 16 * MB, cap, critical_phys, phys_floor, commit_floor),
+            effective_soft_l0_cap_bytes_with_burst(
+                over_os, 16 * MB, cap, burst_256, critical_phys, phys_floor, commit_floor, true
+            ),
             Some(512 * MB)
         );
         assert_eq!(
-            effective_soft_l0_cap_bytes(over_os, 16 * MB, cap, low_commit, phys_floor, commit_floor),
+            effective_soft_l0_cap_bytes_with_burst(
+                over_os, 16 * MB, cap, burst_256, low_commit, phys_floor, commit_floor, true
+            ),
             Some(512 * MB)
         );
-        assert!(!should_soft_spill_to_l0(
+        assert!(!should_soft_spill_to_l0_with_burst(
             over_os, 0, 16 * MB, cfg, soft_margin, true, false, false, D3D12_RESOURCE_FLAG_NONE,
-            0, cap, critical_phys, phys_floor, commit_floor,
+            0, cap, burst_256, critical_phys, phys_floor, commit_floor, true,
         ));
-        assert!(!should_soft_spill_to_l0(
+        assert!(!should_soft_spill_to_l0_with_burst(
             over_os, 0, 16 * MB, cfg, soft_margin, true, false, false, D3D12_RESOURCE_FLAG_NONE,
-            256 * MB, cap, low_commit, phys_floor, commit_floor,
+            256 * MB, cap, burst_256, low_commit, phys_floor, commit_floor, true,
         ));
 
         // Status line telemetry surfaces boosted effective cap ONLY when boosted.
@@ -5838,9 +5957,10 @@ mod over_budget_policy_tests {
         let _l0_on = set_test_l0_fallback_enabled(true);
         let _discrete = set_test_device_uma(false);
         let _ok_ram = set_test_host_memory_avail(Some(HostMemoryAvail {
-            avail_phys: 700 * MB,
+            avail_phys: 1200 * MB,
             avail_commit: 9000 * MB,
         }));
+        let _ok_commit = crate::ram_telemetry::set_test_host_commit_pct(Some(80));
 
         // At 512 MB live L0 while <= OS local.Budget: fallback_heap_properties MUST withhold L0
         // (matching prefer_soft_l0_for_cold_texture), flag pressure so callers reclaim first,
@@ -5899,6 +6019,23 @@ mod over_budget_policy_tests {
             assert!(!used_l0_low && pressure_low, "low host RAM must withhold burst L0 immediately");
             assert_eq!(props_low.Type, D3D12_HEAP_TYPE_DEFAULT);
         }
+        {
+            let _below_1024 = set_test_host_memory_avail(Some(HostMemoryAvail {
+                avail_phys: 900 * MB,
+                avail_commit: 9000 * MB,
+            }));
+            let (props_900, used_l0_900, pressure_900) =
+                unsafe { fallback_heap_properties(&dev, true, false, D3D12_RESOURCE_FLAG_NONE, 16 * MB) };
+            assert!(!used_l0_900 && pressure_900, "avail_phys = 900 MiB (< 1024 MiB) must clamp burst back to 512 MB cap");
+            assert_eq!(props_900.Type, D3D12_HEAP_TYPE_DEFAULT);
+        }
+        {
+            let _high_commit = crate::ram_telemetry::set_test_host_commit_pct(Some(93));
+            let (props_93, used_l0_93, pressure_93) =
+                unsafe { fallback_heap_properties(&dev, true, false, D3D12_RESOURCE_FLAG_NONE, 16 * MB) };
+            assert!(!used_l0_93 && pressure_93, "commit = 93% (>= 92%) must clamp burst back to 512 MB cap");
+            assert_eq!(props_93.Type, D3D12_HEAP_TYPE_DEFAULT);
+        }
 
         // Once live L0 drops below cap, L0 fallback opens again cleanly.
         release_live_l0(0xB102);
@@ -5952,9 +6089,10 @@ mod over_budget_policy_tests {
         let _l0_on = set_test_l0_fallback_enabled(true);
         let _discrete = set_test_device_uma(false);
         let _ok_ram = set_test_host_memory_avail(Some(HostMemoryAvail {
-            avail_phys: 700 * MB,
+            avail_phys: 1200 * MB,
             avail_commit: 9000 * MB,
         }));
+        let _ok_commit = crate::ram_telemetry::set_test_host_commit_pct(Some(80));
 
         // 1. Track two non-deferred committed L0 resources up to the 512 MiB cap.
         track_live_l0_resource(0xD001, 256 * MB);
@@ -6249,5 +6387,87 @@ mod over_budget_policy_tests {
             check_ceilings_with_local_extra(near_total, 64 << 10, cfg, COARSE_TAIL_RESERVE_MAX_BYTES),
             Some(RefusalReason::TotalResidency { .. })
         ));
+    }
+
+    #[test]
+    fn l0_spill_host_floor_1024mb_and_92pct_commit_gate_and_status_line_moved_delta() {
+        const MB: u64 = 1 << 20;
+        assert_eq!(DEFAULT_L0_SPILL_HOST_FLOOR_MB, 1024);
+        assert_eq!(DEFAULT_L0_SPILL_COMMIT_PCT, 92);
+
+        // Pure 1024 MiB / 92% commit gate:
+        // - avail_phys = 900 MiB -> BLOCKS even when commit is healthy (80%)
+        assert!(!l0_spill_host_headroom_ok_for(Some(900 * MB), Some(80), 1024, 92));
+        // - commit = 92% or 93% -> BLOCKS even when avail_phys is healthy (1200 MiB)
+        assert!(!l0_spill_host_headroom_ok_for(Some(1200 * MB), Some(92), 1024, 92));
+        assert!(!l0_spill_host_headroom_ok_for(Some(1200 * MB), Some(93), 1024, 92));
+        // - query failures fail closed
+        assert!(!l0_spill_host_headroom_ok_for(None, Some(80), 1024, 92));
+        assert!(!l0_spill_host_headroom_ok_for(Some(1200 * MB), None, 1024, 92));
+        // - exact boundary & healthy (1200 MiB, 80%) -> ALLOWS
+        assert!(l0_spill_host_headroom_ok_for(Some(1024 * MB), Some(91), 1024, 92));
+        assert!(l0_spill_host_headroom_ok_for(Some(1200 * MB), Some(80), 1024, 92));
+
+        // Live thread-local overrides match the pure gate and gate burst + status_line telemetry.
+        let _vram = super::super::VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _global = test_global_lock();
+        reset_global_tracker_for_test();
+
+        {
+            let _ram = set_test_host_memory_avail(Some(HostMemoryAvail {
+                avail_phys: 900 * MB,
+                avail_commit: 9000 * MB,
+            }));
+            let _pct = crate::ram_telemetry::set_test_host_commit_pct(Some(80));
+            assert!(!l0_spill_host_headroom_ok(), "avail_phys = 900 MiB must block L0 spill/migration/burst");
+        }
+        {
+            let _ram = set_test_host_memory_avail(Some(HostMemoryAvail {
+                avail_phys: 1200 * MB,
+                avail_commit: 9000 * MB,
+            }));
+            let _pct = crate::ram_telemetry::set_test_host_commit_pct(Some(93));
+            assert!(!l0_spill_host_headroom_ok(), "commit = 93% must block L0 spill/migration/burst");
+        }
+        {
+            let _ram = set_test_host_memory_avail(None);
+            let _pct = crate::ram_telemetry::set_test_host_commit_pct(Some(80));
+            assert!(!l0_spill_host_headroom_ok(), "missing avail_phys must fail closed");
+        }
+        {
+            let _ram = set_test_host_memory_avail(Some(HostMemoryAvail {
+                avail_phys: 1200 * MB,
+                avail_commit: 9000 * MB,
+            }));
+            let _pct = crate::ram_telemetry::set_test_host_commit_pct(None);
+            assert!(!l0_spill_host_headroom_ok(), "missing commit_pct must fail closed");
+        }
+        {
+            let _ram = set_test_host_memory_avail(Some(HostMemoryAvail {
+                avail_phys: 1200 * MB,
+                avail_commit: 9000 * MB,
+            }));
+            let _pct = crate::ram_telemetry::set_test_host_commit_pct(Some(80));
+            assert!(l0_spill_host_headroom_ok(), "avail_phys = 1200 MiB & commit = 80% must allow");
+        }
+
+        // Per-interval L0 moved telemetry in status_line() and l0_spill_bytes_total().
+        let _budget = set_test_budget(Some(5000 * MB), None);
+        let seg = Some(Segment { usage: 4900 * MB, budget: 5226 * MB });
+        assert_eq!(l0_spill_bytes_total(), 0);
+        note_fallback_l0(64 * MB);
+        assert_eq!(l0_spill_bytes_total(), 64 * MB);
+        let line1 = status_line(seg, None).expect("status line 1");
+        assert!(line1.contains("l0_moved=64 MB (+64 MB)"), "got: {line1}");
+
+        let line2 = status_line(seg, None).expect("status line 2");
+        assert!(line2.contains("l0_moved=64 MB (+0 MB)"), "got: {line2}");
+
+        note_fallback_l0(16 * MB);
+        assert_eq!(l0_spill_bytes_total(), 80 * MB);
+        let line3 = status_line(seg, None).expect("status line 3");
+        assert!(line3.contains("l0_moved=80 MB (+16 MB)"), "got: {line3}");
+
+        reset_global_tracker_for_test();
     }
 }

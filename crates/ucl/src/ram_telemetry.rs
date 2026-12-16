@@ -165,6 +165,147 @@ fn switches_from_env() -> Switches {
 static EPOCH: OnceLock<Instant> = OnceLock::new();
 static ENABLED: OnceLock<bool> = OnceLock::new();
 static RUN_ID_SEQ: AtomicU64 = AtomicU64::new(0);
+static L0_SPILL_BYTES_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// Default strict host physical RAM floor (MiB) required before proactive L0 spills, L1->L0
+/// migrations, or dynamic soft-L0 cap bursting (`UCL_L0_SPILL_HOST_FLOOR_MB`, default `1024`).
+pub(crate) const DEFAULT_L0_SPILL_HOST_FLOOR_MB: u64 = 1024;
+/// Default strict system commit ceiling (%) required before proactive L0 spills, L1->L0
+/// migrations, or dynamic soft-L0 cap bursting (`UCL_L0_SPILL_COMMIT_PCT`, default `92`).
+pub(crate) const DEFAULT_L0_SPILL_COMMIT_PCT: u64 = 92;
+const L0_SPILL_HOST_CACHE_TTL: Duration = Duration::from_millis(250);
+
+static CACHED_HOST_COMMIT_PCT: Mutex<Option<(Instant, Option<u64>)>> = Mutex::new(None);
+
+#[cfg(test)]
+thread_local! {
+    static TEST_HOST_COMMIT_PCT_OVERRIDE: std::cell::Cell<Option<Option<u64>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct TestHostCommitPctGuard {
+    prev: Option<Option<u64>>,
+}
+
+#[cfg(test)]
+impl Drop for TestHostCommitPctGuard {
+    fn drop(&mut self) {
+        TEST_HOST_COMMIT_PCT_OVERRIDE.with(|c| c.set(self.prev));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_host_commit_pct(pct: Option<u64>) -> TestHostCommitPctGuard {
+    let prev = TEST_HOST_COMMIT_PCT_OVERRIDE.with(|c| c.replace(Some(pct)));
+    TestHostCommitPctGuard { prev }
+}
+
+pub(crate) fn parse_l0_spill_host_floor_mb(raw: Option<&str>) -> u64 {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return DEFAULT_L0_SPILL_HOST_FLOOR_MB;
+    };
+    s.parse::<u64>().unwrap_or(DEFAULT_L0_SPILL_HOST_FLOOR_MB)
+}
+
+pub(crate) fn parse_l0_spill_commit_pct(raw: Option<&str>) -> u64 {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return DEFAULT_L0_SPILL_COMMIT_PCT;
+    };
+    match s.parse::<u64>() {
+        Ok(pct) if (1..=100).contains(&pct) => pct,
+        _ => DEFAULT_L0_SPILL_COMMIT_PCT,
+    }
+}
+
+pub(crate) fn l0_spill_host_floor_mb() -> u64 {
+    static FLOOR: OnceLock<u64> = OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        let raw = std::env::var("UCL_L0_SPILL_HOST_FLOOR_MB").ok();
+        parse_l0_spill_host_floor_mb(raw.as_deref())
+    })
+}
+
+pub(crate) fn l0_spill_commit_pct() -> u64 {
+    static PCT: OnceLock<u64> = OnceLock::new();
+    *PCT.get_or_init(|| {
+        let raw = std::env::var("UCL_L0_SPILL_COMMIT_PCT").ok();
+        parse_l0_spill_commit_pct(raw.as_deref())
+    })
+}
+
+/// Pure strict host-pressure gate for proactive L0 spills, L1->L0 migrations, and soft-L0 burst:
+/// requires `avail_phys >= floor_mb MiB` AND `total_commit_used_pct < commit_pct`.
+/// Fails closed (`false`) if either memory reading is unavailable (`None`).
+pub(crate) const fn l0_spill_host_headroom_ok_for(
+    avail_phys: Option<u64>,
+    total_commit_used_pct: Option<u64>,
+    floor_mb: u64,
+    commit_pct: u64,
+) -> bool {
+    let Some(avail) = avail_phys else {
+        return false;
+    };
+    let Some(used_pct) = total_commit_used_pct else {
+        return false;
+    };
+    let Some(floor_bytes) = floor_mb.checked_mul(1u64 << 20) else {
+        return false;
+    };
+    avail >= floor_bytes && used_pct < commit_pct
+}
+
+/// Cached (250 ms TTL) host system commit utilization percentage (`0..=100`).
+pub(crate) fn cached_host_commit_used_pct() -> Option<u64> {
+    #[cfg(test)]
+    if let Some(ov) = TEST_HOST_COMMIT_PCT_OVERRIDE.with(|c| c.get()) {
+        return ov;
+    }
+    let now = Instant::now();
+    {
+        let g = CACHED_HOST_COMMIT_PCT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, pct)) = *g {
+            if now.saturating_duration_since(at) < L0_SPILL_HOST_CACHE_TTL {
+                return pct;
+            }
+        }
+    }
+    let fresh = win32::query_host_commit_used_pct();
+    let mut g = CACHED_HOST_COMMIT_PCT.lock().unwrap_or_else(|e| e.into_inner());
+    *g = Some((now, fresh));
+    fresh
+}
+
+/// Unified strict host-pressure check (`avail_phys >= 1024 MiB` AND `commit_pct < 92%`) using a
+/// caller-supplied cached `avail_phys` reading (fail-closed if either query fails).
+#[inline]
+pub(crate) fn l0_spill_host_headroom_ok_with_avail(avail_phys: Option<u64>) -> bool {
+    l0_spill_host_headroom_ok_for(
+        avail_phys,
+        cached_host_commit_used_pct(),
+        l0_spill_host_floor_mb(),
+        l0_spill_commit_pct(),
+    )
+}
+
+/// Record bytes spilled or migrated into `CUSTOM(L0)` non-local RAM.
+#[inline]
+pub(crate) fn note_l0_spill_bytes(bytes: u64) {
+    if bytes > 0 {
+        L0_SPILL_BYTES_TOTAL.fetch_add(bytes, Ordering::Relaxed);
+    }
+}
+
+/// Cumulative bytes spilled or migrated into `CUSTOM(L0)` non-local RAM.
+#[inline]
+pub(crate) fn l0_spill_bytes_total() -> u64 {
+    L0_SPILL_BYTES_TOTAL.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub(crate) fn reset_l0_spill_bytes_for_test() {
+    L0_SPILL_BYTES_TOTAL.store(0, Ordering::Release);
+}
 
 /// Fast-path process-lifetime check for whether Step 0 RAM telemetry is active.
 /// Default OFF; immutable for the lifetime of the process once resolved so producer/consumer
@@ -588,6 +729,11 @@ impl SamplerState {
                 0.0
             }
         });
+        let ws_watch_cpu_ms = if ws_active && WS_WATCH_CPU_SAMPLED.load(Ordering::Acquire) {
+            Some(WS_WATCH_CPU_US.load(Ordering::Relaxed) as f64 / 1000.0)
+        } else {
+            None
+        };
         let ws_watch = WsWatchReport {
             enabled: sw.ws_watch,
             available: self.ws_watch.available,
@@ -603,6 +749,7 @@ impl SamplerState {
                 .then(|| self.ledger.total_initial_ws_addition_pages()),
             total_evicted_refault_known_resident_pages: ws_active.then_some(total_refault_pages),
             evicted_refault_bytes_per_min: total_refault_bpm,
+            ws_watch_cpu_ms,
         };
 
         let to_mb = |b: u64| b as f64 / (1024.0 * 1024.0);
@@ -852,6 +999,7 @@ impl SamplerState {
             unclassified_other_mb: attribution.driver_or_heap_split.unclassified_other_mb,
             workers_concurrent_peak_ws_mb: workers_report.concurrent_peak_ws_bytes.map(to_mb),
             dxcache_resident_peak_mb: dxcache.resident_peak_bytes.map(to_mb),
+            l0_spill_bytes_total_mb: Some(to_mb(l0_spill_bytes_total())),
             top_owners,
         };
 
@@ -881,6 +1029,8 @@ static STATE: OnceLock<Mutex<SamplerState>> = OnceLock::new();
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 static VERDICT_LOGGED: AtomicBool = AtomicBool::new(false);
 static WS_WATCH_DEDICATED: AtomicBool = AtomicBool::new(false);
+static WS_WATCH_CPU_US: AtomicU64 = AtomicU64::new(0);
+static WS_WATCH_CPU_SAMPLED: AtomicBool = AtomicBool::new(false);
 
 fn drain_ws_watch_once(
     state_lock: &Mutex<SamplerState>,
@@ -1186,6 +1336,15 @@ pub fn start(logs_dir: &Path) {
                 while !SHUTDOWN.load(Ordering::Acquire) {
                     let (observed, overflow) =
                         drain_ws_watch_once(state_lock, &mut scratch, &mut buf_entries);
+                    if let Some(cpu_ms) = win32::current_thread_cpu_ms() {
+                        let us = if cpu_ms.is_finite() && cpu_ms > 0.0 {
+                            (cpu_ms * 1000.0).round() as u64
+                        } else {
+                            0
+                        };
+                        WS_WATCH_CPU_US.store(us, Ordering::Relaxed);
+                        WS_WATCH_CPU_SAMPLED.store(true, Ordering::Release);
+                    }
                     sleep_ms = win32::next_ws_watch_sleep_ms(observed, overflow, sleep_ms);
                     if SHUTDOWN.load(Ordering::Acquire) {
                         break;

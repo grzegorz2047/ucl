@@ -287,12 +287,15 @@ fn pool_packs_fullest_partial_heap_first_and_reclaims_empty_heaps() {
 
 #[test]
 fn small_tex_l0_spill_eligibility_rejects_rt_ds_uav_buffers_and_respects_guards() {
-    assert!(parse_l0_spill_enabled(None));
-    assert!(parse_l0_spill_enabled(Some("")));
-    assert!(parse_l0_spill_enabled(Some("1")));
+    assert!(!parse_l0_spill_enabled(None));
+    assert!(!parse_l0_spill_enabled(Some("")));
     assert!(!parse_l0_spill_enabled(Some("0")));
     assert!(!parse_l0_spill_enabled(Some("false")));
     assert!(!parse_l0_spill_enabled(Some("off")));
+    assert!(!parse_l0_spill_enabled(Some("bogus")));
+    assert!(parse_l0_spill_enabled(Some("1")));
+    assert!(parse_l0_spill_enabled(Some("true")));
+    assert!(parse_l0_spill_enabled(Some("on")));
 
     {
         let _off = set_test_l0_spill_enabled(false);
@@ -326,12 +329,12 @@ fn small_tex_l0_spill_eligibility_rejects_rt_ds_uav_buffers_and_respects_guards(
     ] {
         let hot = tex(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 64, 64, DXGI_FORMAT_R8G8B8A8_UNORM, hot_flag);
         assert!(!is_cold_sampled_small_tex_desc(&hot));
-        assert!(!should_prefer_l0_heap(&hot, true, true, false, false, false));
+        assert!(!should_prefer_l0_heap(&hot, true, true, true, false, false, false));
     }
     let mut msaa = cold_2d;
     msaa.SampleDesc.Count = 4;
     assert!(!is_cold_sampled_small_tex_desc(&msaa));
-    assert!(!should_prefer_l0_heap(&msaa, true, true, false, false, false));
+    assert!(!should_prefer_l0_heap(&msaa, true, true, true, false, false, false));
 
     let mut buf = tex(
         D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -342,16 +345,18 @@ fn small_tex_l0_spill_eligibility_rejects_rt_ds_uav_buffers_and_respects_guards(
     );
     buf.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
     assert!(!is_cold_sampled_small_tex_desc(&buf));
-    assert!(!should_prefer_l0_heap(&buf, true, true, false, false, false));
+    assert!(!should_prefer_l0_heap(&buf, true, true, true, false, false, false));
 
-    // Cold sampled texture prefers L0 ONLY when spill is enabled, local VRAM is under pressure,
-    // and host RAM, combined residency, and non-local headroom all hold.
-    assert!(should_prefer_l0_heap(&cold_2d, true, true, false, false, false));
-    assert!(!should_prefer_l0_heap(&cold_2d, false, true, false, false, false), "toggle off");
-    assert!(!should_prefer_l0_heap(&cold_2d, true, false, false, false, false), "no local pressure");
-    assert!(!should_prefer_l0_heap(&cold_2d, true, true, true, false, false), "host phys low");
-    assert!(!should_prefer_l0_heap(&cold_2d, true, true, false, true, false), "hard total pressure");
-    assert!(!should_prefer_l0_heap(&cold_2d, true, true, false, false, true), "non-local headroom low");
+    // Cold sampled texture prefers L0 ONLY when spill is opted in, local VRAM is under pressure,
+    // the strict 1024 MiB / 92% host headroom gate holds, and host RAM, combined residency, and
+    // non-local headroom all hold.
+    assert!(should_prefer_l0_heap(&cold_2d, true, true, true, false, false, false));
+    assert!(!should_prefer_l0_heap(&cold_2d, false, true, true, false, false, false), "toggle off");
+    assert!(!should_prefer_l0_heap(&cold_2d, true, false, true, false, false, false), "no local pressure");
+    assert!(!should_prefer_l0_heap(&cold_2d, true, true, false, false, false, false), "strict 1024 MiB / 92% host gate");
+    assert!(!should_prefer_l0_heap(&cold_2d, true, true, true, true, false, false), "host phys low");
+    assert!(!should_prefer_l0_heap(&cold_2d, true, true, true, false, true, false), "hard total pressure");
+    assert!(!should_prefer_l0_heap(&cold_2d, true, true, true, false, false, true), "non-local headroom low");
 }
 
 #[test]

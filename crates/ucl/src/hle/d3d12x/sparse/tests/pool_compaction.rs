@@ -41,12 +41,16 @@ fn make_armed_tile(va: usize, src_tile: (u32, u32), last_used_submit: u64, gpu_w
 
 #[test]
 fn sparse_compaction_env_parsers() {
-    assert!(parse_sparse_compact_enabled(None, true));
-    assert!(!parse_sparse_compact_enabled(None, false));
-    assert!(!parse_sparse_compact_enabled(Some("0"), true));
-    assert!(!parse_sparse_compact_enabled(Some("false"), true));
-    assert!(!parse_sparse_compact_enabled(Some("off"), true));
-    assert!(parse_sparse_compact_enabled(Some("1"), false));
+    // Opt-in default-off: unset, empty, or falsy env must stay disabled (never inherit VRAM compact).
+    assert!(!parse_sparse_compact_enabled(None));
+    assert!(!parse_sparse_compact_enabled(Some("")));
+    assert!(!parse_sparse_compact_enabled(Some("0")));
+    assert!(!parse_sparse_compact_enabled(Some("false")));
+    assert!(!parse_sparse_compact_enabled(Some("off")));
+    assert!(!parse_sparse_compact_enabled(Some("bogus")));
+    assert!(parse_sparse_compact_enabled(Some("1")));
+    assert!(parse_sparse_compact_enabled(Some("true")));
+    assert!(parse_sparse_compact_enabled(Some("ON")));
 
     assert_eq!(parse_sparse_drain_free_pct(None), SPARSE_DRAIN_FREE_PCT_DEFAULT);
     assert_eq!(parse_sparse_drain_free_pct(Some("0")), SPARSE_DRAIN_FREE_PCT_DEFAULT);
@@ -54,10 +58,14 @@ fn sparse_compaction_env_parsers() {
     assert_eq!(parse_sparse_drain_free_pct(Some("80")), 80);
     assert_eq!(parse_sparse_drain_free_pct(Some("150")), 99);
 
-    assert!(parse_sparse_l0_migrate_enabled(None, true));
-    assert!(!parse_sparse_l0_migrate_enabled(None, false));
-    assert!(!parse_sparse_l0_migrate_enabled(Some("0"), true));
-    assert!(parse_sparse_l0_migrate_enabled(Some("1"), false));
+    assert!(!parse_sparse_l0_migrate_enabled(None));
+    assert!(!parse_sparse_l0_migrate_enabled(Some("")));
+    assert!(!parse_sparse_l0_migrate_enabled(Some("0")));
+    assert!(!parse_sparse_l0_migrate_enabled(Some("false")));
+    assert!(!parse_sparse_l0_migrate_enabled(Some("off")));
+    assert!(parse_sparse_l0_migrate_enabled(Some("1")));
+    assert!(parse_sparse_l0_migrate_enabled(Some("true")));
+    assert!(parse_sparse_l0_migrate_enabled(Some("on")));
 
     assert_eq!(parse_sparse_migrate_cold_submits(None), SPARSE_MIGRATE_COLD_SUBMITS_DEFAULT);
     assert_eq!(parse_sparse_migrate_cold_submits(Some("0")), 0);
@@ -512,6 +520,339 @@ fn gpu_lossless_cold_l1_to_l0_migration_preserves_bytes_and_accounts_l0_cleanly(
         assert!(s.free.retired_l0.is_empty());
         drop_retired_l0_heaps(l0_heaps, l0_raws);
 
+        finish_queues(&s);
+    }
+}
+
+#[test]
+fn gpu_compaction_remap_signal_failure_marks_unordered_and_retains_tiles() {
+    use windows_sys::Win32::System::Memory::MEM_RELEASE;
+
+    struct ResetSignalFail;
+    impl Drop for ResetSignalFail {
+        fn drop(&mut self) {
+            FAIL_NEXT_SIGNALS.with(|c| c.set(0));
+        }
+    }
+
+    unsafe {
+        let _guard = SparseCompactTestGuard::new(Some(true), Some(false), None, false);
+        let _snap = set_test_completion_snapshot(|| super::super::super::present::QueueCompletionTry::Ready {
+            active: Vec::new(),
+            retiring: Vec::new(),
+        });
+        let (base, mut s) = test_state_with_reserved(POOL_TILES as usize * 2);
+        struct FreeBase(usize);
+        impl Drop for FreeBase {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = VirtualFree(self.0 as *mut c_void, 0, MEM_RELEASE);
+                }
+            }
+        }
+        let _free = FreeBase(base);
+
+        // Allocate 66 tiles: 64 in Pool 0, 2 in Pool 1 (draining candidate).
+        s.ensure_mapped(base, (POOL_TILES as usize + 2) * TILE, |_| (0, 0));
+        s.flush_pending();
+        s.fill.clear();
+        s.to_zero.clear();
+        s.wait_for(s.value);
+
+        let va_a = base + (POOL_TILES as usize) * TILE;
+        let va_b = base + (POOL_TILES as usize + 1) * TILE;
+        let orig_a = s.mapped[&va_a].pool;
+        let orig_b = s.mapped[&va_b].pool;
+        let dst_pool = s.mapped[&base].pool.0;
+        assert_ne!(orig_a.0, dst_pool);
+
+        // Free 4 tiles from Pool 0 so compaction has L1 destination slots.
+        s.decommit_range(base, 4 * TILE);
+        assert!(s.flush_parked_for(&[], &[], false));
+        settle_quarantined(&mut s);
+        s.free.drain_cooling_with(&mut s.cooling, std::time::Instant::now(), std::time::Duration::ZERO);
+        assert_eq!(s.free.heap_len(dst_pool as usize), 4);
+        assert_eq!(s.free.heap_len(orig_a.0 as usize), POOL_TILES as usize - 2);
+        assert!(s.uploads_ordered);
+
+        let val_before = s.value;
+        let orig_not_before_a = s.mapped[&va_a].not_before;
+        let orig_not_before_b = s.mapped[&va_b].not_before;
+        let done = super::super::super::real::fence_completed(&s.fence);
+        let empty_dirty = FxHashSet::default();
+
+        // Fail specifically the post-remap `self.signal()` after `CopyBufferRegion` `submit_slot`
+        // succeeds (`submit_slot` calls `native_queue_signal` directly and advances `s.value` by 1;
+        // post-remap `self.signal()` consumes `FAIL_NEXT_SIGNALS` and advances `s.value` by 1 more
+        // without signaling `s.fence`).
+        let _reset_sig = ResetSignalFail;
+        FAIL_NEXT_SIGNALS.with(|c| c.set(1));
+        let (compacted, migrated_l0) = s.compact_and_migrate_pools_with(
+            None,
+            &empty_dirty,
+            done,
+            true,
+            false,
+            SPARSE_MIGRATE_SUBMIT_BATCH_MAX,
+            true,
+            State::completion_snapshot_try,
+        );
+        assert_eq!((compacted, migrated_l0), (0, 0), "failed remap signal must abort and return (0, 0)");
+        assert_eq!(
+            FAIL_NEXT_SIGNALS.with(|c| c.get()),
+            0,
+            "injected signal failure must be consumed by post-remap self.signal()"
+        );
+        assert_eq!(
+            s.value,
+            val_before + 2,
+            "CopyBufferRegion submit_slot (+1) succeeded and post-remap self.signal() (+1) failed"
+        );
+        assert!(!s.uploads_ordered, "failed post-remap signal must mark sparse uploads unordered");
+        assert!(s.free.migration_aborted_tiles >= 2);
+        assert_eq!(s.free.compacted_l1_tiles, 0);
+        assert_eq!(s.free.pools_drained, 0);
+        assert!(s.quarantined.is_empty(), "old_tiles must not enter quarantine on failed remap signal");
+        assert!(
+            s.mapped.values().all(|e| e.not_before != s.value),
+            "unsignaled s.value must never be published into any TileEntry::not_before"
+        );
+        assert_eq!(s.mapped[&va_a].not_before, orig_not_before_a);
+        assert_eq!(s.mapped[&va_b].not_before, orig_not_before_b);
+
+        // Drain any cooling tiles and verify neither old source nor destination tiles return to `self.free`.
+        let _ = s.drain_quarantined();
+        s.free.drain_cooling_with(&mut s.cooling, std::time::Instant::now(), std::time::Duration::ZERO);
+        assert!(!s.free.contains(&orig_a), "old tile A must NOT return to self.free");
+        assert!(!s.free.contains(&orig_b), "old tile B must NOT return to self.free");
+        assert!(s.free.retained_unordered_tiles.contains(&orig_a));
+        assert!(s.free.retained_unordered_tiles.contains(&orig_b));
+        assert_eq!(
+            s.free.retained_unordered_tiles.len(),
+            4,
+            "both old source tiles and new destination tiles must be retained off self.free"
+        );
+        let retained_snapshot = s.free.retained_unordered_tiles.clone();
+        for &tile in &retained_snapshot {
+            assert!(!s.free.contains(&tile), "retained unordered tile must not be in self.free");
+            s.free.push(tile);
+            assert!(!s.free.contains(&tile), "FreePools::push must refuse to recycle retained unordered tile");
+        }
+
+        finish_queues(&s);
+    }
+}
+
+#[test]
+fn gpu_compaction_aborts_fail_closed_on_intervening_submit_even_for_cold_tiles() {
+    use windows_sys::Win32::System::Memory::MEM_RELEASE;
+
+    unsafe {
+        let _guard = SparseCompactTestGuard::new(Some(false), Some(true), Some(10), true);
+        let (base, mut s) = test_state_with_reserved(POOL_TILES as usize);
+        struct FreeBase(usize);
+        impl Drop for FreeBase {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = VirtualFree(self.0 as *mut c_void, 0, MEM_RELEASE);
+                }
+            }
+        }
+        let _free = FreeBase(base);
+
+        // Map 4 non-GPU-written tiles in Pool 0 (L1) and age them well past cold_age = 10.
+        s.ensure_mapped(base, 4 * TILE, |_| (0, 0));
+        s.flush_pending();
+        s.fill.clear();
+        s.to_zero.clear();
+        s.wait_for(s.value);
+        let orig_pools: Vec<(u32, u32)> = (0..4usize).map(|i| s.mapped[&(base + i * TILE)].pool).collect();
+        assert!(s.free.is_l1(orig_pools[0].0 as usize));
+
+        let res = s.windows[0].1.clone();
+        for i in 0..4usize {
+            write_global_res_u32(&mut s, &res, (i * TILE) as u64, 0xC01D_0000 + i as u32);
+        }
+        s.diag.submits = 20;
+
+        // Phase 1: arm cold L1 -> L0 migration behind an unsignaled fence.
+        let blocker: ID3D12Fence = s.dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("blocker fence");
+        let _unblock = SignalOnDrop(blocker.clone(), 1);
+        let done = super::super::super::real::fence_completed(&s.fence);
+        let empty_dirty = FxHashSet::default();
+        let (c1, l1) = s.compact_and_migrate_pools_with(
+            None,
+            &empty_dirty,
+            done,
+            true,
+            true,
+            SPARSE_MIGRATE_SUBMIT_BATCH_MAX,
+            true,
+            || super::super::super::present::QueueCompletionTry::Ready {
+                active: Vec::new(),
+                retiring: vec![(blocker.clone(), 1)],
+            },
+        );
+        assert_eq!((c1, l1), (0, 0));
+        assert!(s.free.has_pending_migration(), "cold pool migration must arm and park");
+
+        // Advance `s.diag.submits` to simulate an intervening title submit WITHOUT mutating any
+        // of the 4 cold tiles: Phase 2 MUST still abort fail-closed because `Behind` only covers
+        // submits prior to arming.
+        s.diag.submits += 1;
+
+        blocker.Signal(1).expect("signal blocker");
+        let (c2, l2) = s.compact_and_migrate_pools_with(
+            None,
+            &empty_dirty,
+            done,
+            true,
+            true,
+            SPARSE_MIGRATE_SUBMIT_BATCH_MAX,
+            false,
+            || super::super::super::present::QueueCompletionTry::Ready {
+                active: Vec::new(),
+                retiring: Vec::new(),
+            },
+        );
+        assert_eq!((c2, l2), (0, 0), "intervening submit must abort even cold unchanged tiles fail-closed");
+        assert!(!s.free.has_pending_migration(), "aborted batch must clear pending_migration so Phase 1 can re-arm");
+        assert!(s.free.migration_aborted_tiles >= 4);
+        assert_eq!(s.free.migrated_l0_tiles, 0);
+        assert_eq!(s.free.pools_drained, 0);
+        for i in 0..4usize {
+            assert_eq!(s.mapped[&(base + i * TILE)].pool, orig_pools[i]);
+            assert_eq!(read_global_res_u32(&mut s, &res, (i * TILE) as u64), 0xC01D_0000 + i as u32);
+        }
+
+        finish_queues(&s);
+    }
+}
+
+#[test]
+fn gpu_compaction_aborts_fail_closed_when_readbacks_lock_is_poisoned() {
+    use windows_sys::Win32::System::Memory::MEM_RELEASE;
+
+    struct ClearReadbacksPoison(std::sync::Arc<SharedReadbacks>);
+    impl Drop for ClearReadbacksPoison {
+        fn drop(&mut self) {
+            self.0.queue.clear_poison();
+        }
+    }
+
+    unsafe {
+        let _guard = SparseCompactTestGuard::new(Some(true), Some(false), None, false);
+        let (base, mut s) = test_state_with_reserved(POOL_TILES as usize * 2);
+        struct FreeBase(usize);
+        impl Drop for FreeBase {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = VirtualFree(self.0 as *mut c_void, 0, MEM_RELEASE);
+                }
+            }
+        }
+        let _free = FreeBase(base);
+        let _clear_poison = ClearReadbacksPoison(std::sync::Arc::clone(&s.readbacks));
+
+        s.ensure_mapped(base, (POOL_TILES as usize + 2) * TILE, |_| (0, 0));
+        s.flush_pending();
+        s.fill.clear();
+        s.to_zero.clear();
+        s.wait_for(s.value);
+
+        let va_a = base + (POOL_TILES as usize) * TILE;
+        let va_b = base + (POOL_TILES as usize + 1) * TILE;
+        let orig_a = s.mapped[&va_a].pool;
+        let orig_b = s.mapped[&va_b].pool;
+
+        s.decommit_range(base, 4 * TILE);
+        assert!(s.flush_parked_for(&[], &[], false));
+        {
+            let _snap = set_test_completion_snapshot(|| super::super::super::present::QueueCompletionTry::Ready {
+                active: Vec::new(),
+                retiring: Vec::new(),
+            });
+            settle_quarantined(&mut s);
+        }
+        s.free.drain_cooling_with(&mut s.cooling, std::time::Instant::now(), std::time::Duration::ZERO);
+
+        // 1. Poisoned readbacks lock fails closed during Phase 1 arming.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _rq = s.readbacks.lock().unwrap();
+            panic!("intentional test poison for readbacks mutex (phase 1)");
+        }));
+        let empty_dirty = FxHashSet::default();
+        assert!(
+            s.build_migration_blocked_vas(&empty_dirty).is_none(),
+            "poisoned readbacks mutex must fail closed and return None"
+        );
+        let done = super::super::super::real::fence_completed(&s.fence);
+        let (c1, l1) = s.compact_and_migrate_pools_with(
+            None,
+            &empty_dirty,
+            done,
+            true,
+            false,
+            SPARSE_MIGRATE_SUBMIT_BATCH_MAX,
+            true,
+            || super::super::super::present::QueueCompletionTry::Ready {
+                active: Vec::new(),
+                retiring: Vec::new(),
+            },
+        );
+        assert_eq!((c1, l1), (0, 0), "poisoned readbacks must abort Phase 1 fail-closed");
+        assert!(!s.free.has_pending_migration());
+        assert_eq!(s.free.compacted_l1_tiles, 0);
+        assert_eq!(s.mapped[&va_a].pool, orig_a);
+        assert_eq!(s.mapped[&va_b].pool, orig_b);
+
+        // 2. Clear poison, arm Phase 1 behind a blocker, then poison before Phase 2 commits:
+        //    Phase 2 must ALSO abort fail-closed and account aborted tiles.
+        s.readbacks.queue.clear_poison();
+        let blocker: ID3D12Fence = s.dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("blocker fence");
+        let _unblock = SignalOnDrop(blocker.clone(), 1);
+        let (c_arm, l_arm) = s.compact_and_migrate_pools_with(
+            None,
+            &empty_dirty,
+            done,
+            true,
+            false,
+            SPARSE_MIGRATE_SUBMIT_BATCH_MAX,
+            true,
+            || super::super::super::present::QueueCompletionTry::Ready {
+                active: Vec::new(),
+                retiring: vec![(blocker.clone(), 1)],
+            },
+        );
+        assert_eq!((c_arm, l_arm), (0, 0));
+        assert!(s.free.has_pending_migration());
+
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _rq = s.readbacks.lock().unwrap();
+            panic!("intentional test poison for readbacks mutex (phase 2)");
+        }));
+        blocker.Signal(1).expect("signal blocker");
+        let (c2, l2) = s.compact_and_migrate_pools_with(
+            None,
+            &empty_dirty,
+            done,
+            true,
+            false,
+            SPARSE_MIGRATE_SUBMIT_BATCH_MAX,
+            false,
+            || super::super::super::present::QueueCompletionTry::Ready {
+                active: Vec::new(),
+                retiring: Vec::new(),
+            },
+        );
+        assert_eq!((c2, l2), (0, 0), "poisoned readbacks must abort Phase 2 fail-closed");
+        assert!(!s.free.has_pending_migration());
+        assert!(s.free.migration_aborted_tiles >= 2);
+        assert_eq!(s.free.compacted_l1_tiles, 0);
+        assert_eq!(s.mapped[&va_a].pool, orig_a);
+        assert_eq!(s.mapped[&va_b].pool, orig_b);
+
+        s.readbacks.queue.clear_poison();
         finish_queues(&s);
     }
 }
