@@ -241,10 +241,13 @@ struct DeferredSparseAlias {
 
 /// Batched sparse-window alias and commit operations accumulated across an entire
 /// `MapTitlePhysicalPages` / `XMemMapPhysicalPagesScatter` call while holding `AWAY`, then flushed
-/// outside `AWAY` (under `PendingDecommitGuard`, strictly BEFORE `finish_give_back_and_deferred`)
+/// strictly BEFORE dropping `TitlePages::changing` while still holding `AWAY` (`AWAY -> STATE`),
 /// with all non-aliased destination pages sorted and coalesced into minimal `sparse::committed`
-/// runs. Any intra-call hazard (reusing, unmapping, detaching, or mid-call give-back of a pending
-/// VA) flushes immediately to preserve exact chronological ordering.
+/// runs. Flushing before `drop(changing)` guarantees lock-free `title_pages` / `phys_pages`
+/// readers never observe a newly published home key while `sparse::State` still lacks the
+/// aliased/committed binding, and runs strictly before deferred decommits detach old VAs outside
+/// `AWAY`. Any intra-call hazard (reusing, unmapping, detaching, or mid-call give-back of a
+/// pending VA) flushes immediately to preserve exact chronological ordering.
 #[derive(Default)]
 struct DeferredSparseOps {
     aliases: Vec<DeferredSparseAlias>,
@@ -332,21 +335,6 @@ impl DeferredSparseOps {
             }
         }
         false
-    }
-
-    fn extend_pending_ranges(&self, out: &mut Vec<(usize, usize)>) {
-        for &at in &self.commits {
-            out.push((at, at.saturating_add(PHYS_PAGE)));
-        }
-        for a in &self.aliases {
-            out.push((a.at, a.at.saturating_add(PHYS_PAGE)));
-            if let Some(o) = a.old {
-                out.push((o, o.saturating_add(PHYS_PAGE)));
-            }
-            if a.home != 0 {
-                out.push((a.home, a.home.saturating_add(PHYS_PAGE)));
-            }
-        }
     }
 
     /// Execute pending physical-tile aliases first, then coalesce all non-aliased + direct commit
@@ -1536,15 +1524,17 @@ pub unsafe extern "system" fn MapTitlePhysicalPages(va: *mut c_void, n: usize, _
         let changing = changing_pages(&away, [(va as usize, n, if arr.is_null() || n == 0 { 0 } else { *arr })]);
         t0 = std::time::Instant::now();
         r = map_pages_with(&mut away, va, n, arr, Some(&mut defer), Some(&mut sparse_ops), None, None, None);
+        // Flush batched sparse aliases/commits strictly BEFORE dropping `changing` while still
+        // holding `AWAY` (`AWAY -> sparse::STATE`) so lock-free `title_pages` /
+        // `resolve_title_page_homes*` readers never observe a newly published home key while
+        // `sparse::State` still lacks the aliased/committed binding, and before deferred
+        // decommits detach old VAs outside `AWAY`.
+        sparse_ops.flush();
         t1 = std::time::Instant::now();
-        // All `away.title` mutations are final; `sparse_ops.flush()` and
-        // `finish_give_back_and_deferred` execute outside `AWAY` guarded by `PendingDecommitGuard`
-        // so sparse `STATE` locks and OS `VirtualFree` never stall unrelated `AWAY` callers.
         drop(changing);
         give_back_runs = take_give_back_runs_except(&mut away, &[], None);
         let mut all_pending = give_back_runs.clone();
         defer.extend_pending_ranges(&mut all_pending);
-        sparse_ops.extend_pending_ranges(&mut all_pending);
         coalesce_sorted_ranges(&mut all_pending);
         pending_guard = register_pending_decommits(&all_pending);
     }
@@ -1555,9 +1545,6 @@ pub unsafe extern "system" fn MapTitlePhysicalPages(va: *mut c_void, n: usize, _
             hook();
         }
     }
-    // Flush pending sparse aliases/commits BEFORE deferred decommits so alias lookups see old VAs
-    // while still mapped in `sparse::State`.
-    sparse_ops.flush();
     finish_give_back_and_deferred(&give_back_runs, &defer);
     drop(pending_guard);
     let t2 = std::time::Instant::now();
@@ -1568,9 +1555,10 @@ pub unsafe extern "system" fn MapTitlePhysicalPages(va: *mut c_void, n: usize, _
     r
 }
 
-/// `MapTitlePhysicalPages` with `AWAY` held; old homes, eligible unmapped/moved addresses, and
-/// sparse alias/commit ops are batched outside `AWAY` when `defer` / `deferred_sparse` are
-/// supplied, and batched `K32QueryWorkingSetEx` queries supply pre-resolved commitment states.
+/// `MapTitlePhysicalPages` with `AWAY` held; old homes and eligible unmapped/moved addresses are
+/// batched outside `AWAY` when `defer` is supplied, sparse alias/commit ops are batched in
+/// `deferred_sparse` and flushed before dropping `TitlePages::changing` under `AWAY`, and batched
+/// `K32QueryWorkingSetEx` queries supply pre-resolved commitment states.
 #[allow(clippy::too_many_arguments)]
 unsafe fn map_pages_with(
     away: &mut Away,
@@ -2306,10 +2294,13 @@ pub unsafe extern "system" fn XMemMapPhysicalPagesScatter(addresses: *const *mut
                 all_ok
             });
         }
+        // Flush batched sparse aliases/commits strictly BEFORE dropping `changing` while still
+        // holding `AWAY` (`AWAY -> sparse::STATE`) so lock-free `title_pages` /
+        // `resolve_title_page_homes*` readers never observe a newly published home key while
+        // `sparse::State` still lacks the aliased/committed binding, and before deferred
+        // decommits detach old VAs outside `AWAY`.
+        sparse_ops.flush();
         t1 = std::time::Instant::now();
-        // Safe to publish before deferred `sparse_ops.flush()` + `finish_give_back_and_deferred`:
-        // all `away.title` updates are final and every pending VA/home is guarded by
-        // `PendingDecommitGuard` once `AWAY` drops.
         drop(changing);
         // (a call that failed part way: homes no page went back to)
         let ready: Vec<usize> = away.ready.drain().collect();
@@ -2317,7 +2308,6 @@ pub unsafe extern "system" fn XMemMapPhysicalPagesScatter(addresses: *const *mut
         give_back_runs = take_give_back_runs_except(&mut away, &[], None);
         let mut all_pending = give_back_runs.clone();
         defer.extend_pending_ranges(&mut all_pending);
-        sparse_ops.extend_pending_ranges(&mut all_pending);
         coalesce_sorted_ranges(&mut all_pending);
         pending_guard = register_pending_decommits(&all_pending);
     }
@@ -2328,7 +2318,6 @@ pub unsafe extern "system" fn XMemMapPhysicalPagesScatter(addresses: *const *mut
             hook();
         }
     }
-    sparse_ops.flush();
     finish_give_back_and_deferred(&give_back_runs, &defer);
     drop(pending_guard);
     let t2 = std::time::Instant::now();

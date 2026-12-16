@@ -433,3 +433,470 @@ fn page_home_cached_matches_page_home_in_across_blocks() {
     }
     assert_eq!(page_home_cached(&blocks, &mut cache, 0), None);
 }
+
+/// Moving a physical page from a pinned sparse tile via either `MapTitlePhysicalPages` or
+/// `XMemMapPhysicalPagesScatter` must flush its batched `DeferredSparseOps` alias/commit into
+/// `sparse::STATE` strictly BEFORE dropping `TitlePages::changing`:
+/// - While `sparse::STATE` is held (old sparse binding still in effect, destination not yet
+///   aliased), `title_pages::pages_at(_, _, false)`, `title_pages::try_range_has_mappings`,
+///   `try_resolve_title_page_homes_for`, and blocking `resolve_title_page_homes` must never
+///   expose the new home key, whereas disjoint reads on unrelated VAs progress without blocking.
+/// - Once `AWAY` drops and `AFTER_AWAY_DECOMMIT_DROP` pauses before `finish_give_back_and_deferred`,
+///   the new home key is visible, `sparse::STATE` already carries the pinned aliased tile at the
+///   destination, the old VA and old home remain committed until deferred decommit runs outside
+///   `AWAY`, and disjoint reads + disjoint maps progress without blocking.
+/// Runs in an isolated child process because it holds global `sparse::STATE` while a worker
+/// thread acquires `AWAY` (`AWAY -> STATE`).
+#[test]
+fn sparse_alias_published_before_new_home_is_visible() {
+    const CHILD: &str = "UCL_TEST_SPARSE_ALIAS_PUB_ORDER_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        run_child_test(
+            "hle::kernelx::tests::page_homes::sparse_alias_published_before_new_home_is_visible",
+            CHILD,
+            "sparse alias publication ordering child failed",
+        );
+        return;
+    }
+
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::{Duration, Instant};
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON,
+        D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12Resource,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+
+    struct ReleaseOnDrop(Arc<(Mutex<bool>, Condvar)>);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            let (m, cv) = &*self.0;
+            *m.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            cv.notify_all();
+        }
+    }
+
+    struct CaseCleanup {
+        placed_raw: usize,
+        va_base: usize,
+        pages: Vec<usize>,
+    }
+    impl Drop for CaseCleanup {
+        fn drop(&mut self) {
+            if AWAY.is_poisoned() {
+                return;
+            }
+            unsafe {
+                if self.placed_raw != 0 {
+                    crate::hle::d3d12x::sparse::forget_buffer(self.placed_raw);
+                    drop(ID3D12Resource::from_raw(self.placed_raw as *mut c_void));
+                }
+                if self.va_base != 0 {
+                    let _ = MapTitlePhysicalPages(
+                        self.va_base as *mut c_void,
+                        5,
+                        0,
+                        mem::PAGE_READWRITE,
+                        std::ptr::null_mut(),
+                    );
+                }
+                if !self.pages.is_empty() {
+                    let _ = FreeTitlePhysicalPages(
+                        std::ptr::null_mut(),
+                        self.pages.len(),
+                        self.pages.as_mut_ptr(),
+                    );
+                }
+            }
+        }
+    }
+
+    unsafe {
+        if crate::hle::d3d12x::backend() != crate::hle::d3d12x::Backend::Real {
+            child_skip("non-real backend");
+        }
+        let dev_raw = crate::hle::d3d12x::real::device_raw();
+        if dev_raw.is_null() {
+            child_skip("no real D3D12 device");
+        }
+        let Some(u) = crate::gpu::uma::get() else {
+            child_skip("no unified memory");
+        };
+        if !u.has_sparse() {
+            child_skip("no sparse windows");
+        }
+        lazy::set_sparse_cpu_for_tests(Some(false));
+
+        // Keep both cases' sparse reservations live until both cases finish so the second
+        // case never lands on a VA whose old tile is still parked from the first case.
+        let mut reserved_vas: Vec<usize> = Vec::with_capacity(2);
+
+        for use_scatter in [false, true] {
+            let label = if use_scatter { "XMemMapPhysicalPagesScatter" } else { "MapTitlePhysicalPages" };
+            let Some(pages) = sparse_pages(4) else {
+                child_skip("no sparse homes");
+            };
+            let (p_move, p_second, p_other, p_disjoint) = (pages[0], pages[1], pages[2], pages[3]);
+            let (h_move, h_second, h_other, h_disjoint) = (
+                page_home(p_move).unwrap(),
+                page_home(p_second).unwrap(),
+                page_home(p_other).unwrap(),
+                page_home(p_disjoint).unwrap(),
+            );
+            let va_base = VirtualAlloc(
+                std::ptr::null(),
+                5 * PHYS_PAGE,
+                mem::MEM_RESERVE | MEM_64K_PAGES,
+                mem::PAGE_READWRITE,
+            ) as usize;
+            assert_ne!(va_base, 0, "{label}: sparse reservation failed");
+            reserved_vas.push(va_base);
+            let mut cleanup = CaseCleanup { placed_raw: 0, va_base, pages: pages.clone() };
+            let old_va = va_base;
+            let dst_va = va_base + PHYS_PAGE;
+            let dst2_va = va_base + 2 * PHYS_PAGE;
+            let unrelated_va = va_base + 3 * PHYS_PAGE;
+            let disjoint_va = va_base + 4 * PHYS_PAGE;
+            if !u.is_sparse(old_va) || !u.is_sparse(dst_va) || !u.is_sparse(dst2_va) || !u.is_sparse(disjoint_va) {
+                child_skip("reservation did not land in sparse window");
+            }
+
+            // 1) Map `p_move` at `old_va`, `p_second` at its own sparse home `h_second`, and
+            //    `p_other` at `unrelated_va`, writing distinct sentinels.
+            const SENTINEL_MOVE: u32 = 0x5A1E_7711;
+            const SENTINEL_SECOND: u32 = 0x2233_4455;
+            const SENTINEL_OTHER: u32 = 0x6677_8899;
+            let mut one_move = [p_move];
+            assert_eq!(
+                MapTitlePhysicalPages(old_va as *mut c_void, 1, 0, mem::PAGE_READWRITE, one_move.as_mut_ptr()) as usize,
+                old_va,
+                "{label}: initial map of p_move at old_va"
+            );
+            std::ptr::write_volatile(old_va as *mut u32, SENTINEL_MOVE);
+
+            let mut one_second = [p_second];
+            assert_eq!(
+                MapTitlePhysicalPages(std::ptr::null_mut(), 1, 0, mem::PAGE_READWRITE, one_second.as_mut_ptr()) as usize,
+                h_second,
+                "{label}: initial map of p_second at h_second"
+            );
+            std::ptr::write_volatile(h_second as *mut u32, SENTINEL_SECOND);
+
+            let mut one_other = [p_other];
+            assert_eq!(
+                MapTitlePhysicalPages(unrelated_va as *mut c_void, 1, 0, mem::PAGE_READWRITE, one_other.as_mut_ptr()) as usize,
+                unrelated_va,
+                "{label}: initial map of p_other at unrelated_va"
+            );
+            std::ptr::write_volatile(unrelated_va as *mut u32, SENTINEL_OTHER);
+
+            // 2) Pin `old_va`'s sparse tile with a real placed reserved buffer so moving `p_move`
+            //    from `old_va` -> `dst_va` takes the `alias_physical_tile` path in `DeferredSparseOps`.
+            let buf_desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: PHYS_PAGE as u64,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            };
+            let mut placed_raw: *mut c_void = std::ptr::null_mut();
+            let placed = crate::hle::d3d12x::sparse::place_buffer(
+                dev_raw,
+                old_va,
+                &buf_desc,
+                D3D12_RESOURCE_STATE_COMMON.0 as u32,
+                &ID3D12Resource::IID as *const _ as *const windows_sys::core::GUID,
+                &mut placed_raw,
+            );
+            if placed.is_none() || placed_raw.is_null() {
+                child_skip("no sparse state for placed buffer");
+            }
+            cleanup.placed_raw = placed_raw as usize;
+
+            {
+                let snap = crate::hle::d3d12x::sparse::tile_states_snapshot();
+                let old_flags = snap.get(old_va).expect("old_va must be mapped in sparse::STATE");
+                assert_ne!(
+                    old_flags & crate::hle::d3d12x::sparse::TILE_FLAG_PINNED,
+                    0,
+                    "{label}: old_va tile must be pinned before move"
+                );
+                assert_eq!(
+                    old_flags & crate::hle::d3d12x::sparse::TILE_FLAG_ALIASED,
+                    0,
+                    "{label}: old_va tile must not yet be aliased before move"
+                );
+                assert_eq!(snap.get(dst_va), None, "{label}: dst_va must not be mapped before move");
+                assert_eq!(snap.get(dst2_va), None, "{label}: dst2_va must not be mapped before move");
+            }
+            assert!(!crate::hle::d3d12x::sparse::is_tile_committed_for_test(dst_va));
+            assert!(!crate::hle::d3d12x::sparse::is_tile_committed_for_test(dst2_va));
+
+            // 3) Phase 1: hold `sparse::STATE` so the old sparse binding remains in effect and
+            //    `sparse_ops.flush()` blocks before publishing the alias at `dst_va` / `dst2_va`.
+            let after_drop_entered = Arc::new((Mutex::new(false), Condvar::new()));
+            let after_drop_release = Arc::new((Mutex::new(false), Condvar::new()));
+            let release_guard = ReleaseOnDrop(Arc::clone(&after_drop_release));
+
+            let entered_hook = Arc::clone(&after_drop_entered);
+            let release_hook = Arc::clone(&after_drop_release);
+
+            let state_hold = crate::hle::d3d12x::sparse::hold_state_for_test();
+            let mover = std::thread::spawn(move || {
+                AFTER_AWAY_DECOMMIT_DROP.set(Some(Box::new(move || {
+                    {
+                        let (m, cv) = &*entered_hook;
+                        *m.lock().unwrap() = true;
+                        cv.notify_all();
+                    }
+                    let (m, cv) = &*release_hook;
+                    let mut g = m.lock().unwrap();
+                    while !*g {
+                        g = cv.wait(g).unwrap();
+                    }
+                })));
+                if use_scatter {
+                    let addrs = [dst_va as *mut c_void, dst2_va as *mut c_void];
+                    let mut sp = [p_move as u64, p_second as u64];
+                    assert_eq!(
+                        XMemMapPhysicalPagesScatter(addrs.as_ptr(), 2, sp.as_mut_ptr()),
+                        1,
+                        "scatter move failed"
+                    );
+                } else {
+                    let mut arr = [p_move, p_second];
+                    assert_eq!(
+                        MapTitlePhysicalPages(
+                            dst_va as *mut c_void,
+                            2,
+                            0,
+                            mem::PAGE_READWRITE,
+                            arr.as_mut_ptr(),
+                        ) as usize,
+                        dst_va,
+                        "map move failed"
+                    );
+                }
+            });
+
+            // Wait until `mover` has recorded both new mappings in `away.title` (verified via
+            // `held = true`, which only takes leaf `title_pages::MAP.read()`) and reached
+            // `sparse_ops.flush()` while `sparse::STATE` is held.
+            let t_wait = Instant::now();
+            let mut title_populated = false;
+            while t_wait.elapsed() < Duration::from_secs(5) {
+                if title_pages::pages_at(dst_va, 2, true) == Some(vec![(0, p_move), (1, p_second)]) {
+                    title_populated = true;
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            // Give `mover` a brief window to expose any premature `drop(changing)` / `drop(AWAY)`.
+            std::thread::sleep(Duration::from_millis(30));
+
+            let entered_while_state_held = *after_drop_entered.0.lock().unwrap();
+            let changing_while_state_held =
+                title_pages::is_changing(dst_va) && title_pages::is_changing(dst2_va);
+            let pages_at_while_state_held = title_pages::pages_at(dst_va, 2, false);
+            let try_has_while_state_held = title_pages::try_range_has_mappings(dst_va, 2);
+            let try_resolve_while_state_held = try_resolve_title_page_homes_for(dst_va, dst_va, 2);
+
+            let rx_dst = homes_from_another_thread(dst_va, 2);
+            let dst_early_recv = rx_dst.recv_timeout(Duration::from_millis(60));
+
+            // Disjoint reads on an unrelated VA must progress without blocking even while
+            // `mover` holds `AWAY` and `changing` waiting for `sparse::STATE`.
+            let disjoint_pages_at = title_pages::pages_at(unrelated_va, 1, false);
+            let disjoint_try_resolve =
+                try_resolve_title_page_homes_for(unrelated_va, unrelated_va, 1);
+            let disjoint_resolve = homes_from_another_thread(unrelated_va, 1)
+                .recv_timeout(Duration::from_secs(5))
+                .ok();
+
+            // Release `sparse::STATE` BEFORE asserting so a failure can never poison `STATE`.
+            drop(state_hold);
+
+            assert!(title_populated, "{label}: mover did not populate away.title within 5 s");
+            assert!(
+                !entered_while_state_held,
+                "{label}: mover dropped AWAY and reached AFTER_AWAY_DECOMMIT_DROP before sparse_ops.flush() acquired STATE"
+            );
+            assert!(
+                changing_while_state_held,
+                "{label}: TitlePages::changing dropped before sparse_ops.flush() completed"
+            );
+            assert_eq!(
+                pages_at_while_state_held, None,
+                "{label}: title_pages::pages_at exposed new mapping while old sparse binding was still in effect"
+            );
+            assert_eq!(
+                try_has_while_state_held, None,
+                "{label}: title_pages::try_range_has_mappings did not fail closed while sparse alias was pending"
+            );
+            assert_eq!(
+                try_resolve_while_state_held, None,
+                "{label}: try_resolve_title_page_homes_for exposed new home while old sparse binding was still in effect"
+            );
+            assert!(
+                dst_early_recv.is_err(),
+                "{label}: resolve_title_page_homes observed new home {dst_early_recv:?} before sparse alias published"
+            );
+            assert_eq!(
+                disjoint_pages_at,
+                Some(vec![(0, p_other)]),
+                "{label}: disjoint title_pages::pages_at blocked or returned wrong page"
+            );
+            assert_eq!(
+                disjoint_try_resolve,
+                Some(vec![h_other]),
+                "{label}: disjoint try_resolve_title_page_homes_for failed while other VA was changing"
+            );
+            assert_eq!(
+                disjoint_resolve,
+                Some(vec![h_other]),
+                "{label}: disjoint resolve_title_page_homes blocked while other VA was changing"
+            );
+
+            // 4) Phase 2: wait for `mover` to finish `sparse_ops.flush()`, drop `changing` & `AWAY`,
+            //    and pause inside `AFTER_AWAY_DECOMMIT_DROP` BEFORE `finish_give_back_and_deferred`.
+            {
+                let (m, cv) = &*after_drop_entered;
+                let mut g = m.lock().unwrap();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !*g {
+                    let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                        break;
+                    };
+                    let (next, _) = cv.wait_timeout(g, rem).unwrap();
+                    g = next;
+                }
+                assert!(*g, "{label}: mover did not enter AFTER_AWAY_DECOMMIT_DROP within 5 s");
+            }
+
+            // Now that the new homes are visible, `sparse::STATE` must already carry the pinned
+            // aliased binding at `dst_va` and the committed tile at `dst2_va`, BEFORE deferred
+            // OS/sparse decommits run outside `AWAY`.
+            assert_eq!(
+                rx_dst.recv_timeout(Duration::from_secs(5)).ok(),
+                Some(vec![h_move, h_second]),
+                "{label}: blocked resolve_title_page_homes did not receive new homes after sparse flush"
+            );
+            assert_eq!(
+                title_pages::pages_at(dst_va, 2, false),
+                Some(vec![(0, p_move), (1, p_second)]),
+                "{label}: title_pages::pages_at mismatch at AFTER_AWAY_DECOMMIT_DROP"
+            );
+            assert_eq!(
+                try_resolve_title_page_homes_for(dst_va, dst_va, 2),
+                Some(vec![h_move, h_second]),
+                "{label}: try_resolve_title_page_homes_for mismatch at AFTER_AWAY_DECOMMIT_DROP"
+            );
+            assert_eq!(
+                resolve_title_page_homes_for(dst_va, dst_va, 2),
+                vec![h_move, h_second],
+                "{label}: resolve_title_page_homes_for mismatch at AFTER_AWAY_DECOMMIT_DROP"
+            );
+            assert!(
+                crate::hle::d3d12x::sparse::is_tile_committed_for_test(dst_va),
+                "{label}: dst_va sparse tile not committed when new home became visible at AFTER_AWAY_DECOMMIT_DROP"
+            );
+            assert!(
+                crate::hle::d3d12x::sparse::is_tile_committed_for_test(dst2_va),
+                "{label}: dst2_va sparse tile not committed when new home became visible at AFTER_AWAY_DECOMMIT_DROP"
+            );
+            {
+                let snap = crate::hle::d3d12x::sparse::tile_states_snapshot();
+                let dst_flags = snap
+                    .get(dst_va)
+                    .expect("dst_va must already be mapped in sparse::STATE at AFTER_AWAY_DECOMMIT_DROP");
+                assert_ne!(
+                    dst_flags & crate::hle::d3d12x::sparse::TILE_FLAG_PINNED,
+                    0,
+                    "{label}: dst_va must alias pinned pool tile before AFTER_AWAY_DECOMMIT_DROP"
+                );
+                assert_ne!(
+                    dst_flags & crate::hle::d3d12x::sparse::TILE_FLAG_ALIASED,
+                    0,
+                    "{label}: dst_va must carry TILE_FLAG_ALIASED before AFTER_AWAY_DECOMMIT_DROP"
+                );
+                let old_flags = snap
+                    .get(old_va)
+                    .expect("old_va must still be mapped before finish_give_back_and_deferred");
+                assert_ne!(
+                    old_flags & crate::hle::d3d12x::sparse::TILE_FLAG_ALIASED,
+                    0,
+                    "{label}: old_va must share aliased tile with dst_va before deferred decommit"
+                );
+                assert!(
+                    snap.get(dst2_va).is_some(),
+                    "{label}: dst2_va must be mapped in sparse::STATE at AFTER_AWAY_DECOMMIT_DROP"
+                );
+            }
+            // Verify deferred OS decommits (`old_va` and `h_second`) remain strictly outside `AWAY`.
+            assert!(committed_page(old_va), "{label}: old_va decommitted before AFTER_AWAY_DECOMMIT_DROP");
+            assert!(committed_page(h_second), "{label}: h_second decommitted before AFTER_AWAY_DECOMMIT_DROP");
+
+            // Disjoint reads and a disjoint map on unrelated VAs still progress cleanly without blocking.
+            assert_eq!(
+                try_resolve_title_page_homes_for(unrelated_va, unrelated_va, 1),
+                Some(vec![h_other]),
+                "{label}: disjoint try_resolve failed during AFTER_AWAY_DECOMMIT_DROP"
+            );
+            assert_eq!(
+                homes_from_another_thread(unrelated_va, 1).recv_timeout(Duration::from_secs(5)).ok(),
+                Some(vec![h_other]),
+                "{label}: disjoint resolve blocked during AFTER_AWAY_DECOMMIT_DROP"
+            );
+            let mut one_disjoint = [p_disjoint];
+            assert_eq!(
+                MapTitlePhysicalPages(
+                    disjoint_va as *mut c_void,
+                    1,
+                    0,
+                    mem::PAGE_READWRITE,
+                    one_disjoint.as_mut_ptr(),
+                ) as usize,
+                disjoint_va,
+                "{label}: disjoint MapTitlePhysicalPages blocked during AFTER_AWAY_DECOMMIT_DROP"
+            );
+            assert_eq!(resolve_title_page_homes(disjoint_va, 1), vec![h_disjoint]);
+
+            // 5) Release `AFTER_AWAY_DECOMMIT_DROP` so `finish_give_back_and_deferred` completes.
+            drop(release_guard);
+            mover.join().unwrap();
+
+            assert!(!committed_page(old_va), "{label}: old_va was not decommitted after mover finished");
+            assert!(!committed_page(h_second), "{label}: h_second was not decommitted after mover finished");
+            assert!(committed_page(dst_va) && committed_page(dst2_va));
+            assert_eq!(std::ptr::read_volatile(dst_va as *const u32), SENTINEL_MOVE);
+            assert_eq!(std::ptr::read_volatile(dst2_va as *const u32), SENTINEL_SECOND);
+            assert_eq!(std::ptr::read_volatile(unrelated_va as *const u32), SENTINEL_OTHER);
+            {
+                let snap = crate::hle::d3d12x::sparse::tile_states_snapshot();
+                let dst_flags = snap.get(dst_va).expect("dst_va must stay mapped after deferred decommit");
+                assert_ne!(
+                    dst_flags & crate::hle::d3d12x::sparse::TILE_FLAG_PINNED,
+                    0,
+                    "{label}: dst_va lost pinned tile after deferred decommit"
+                );
+                assert_ne!(
+                    dst_flags & crate::hle::d3d12x::sparse::TILE_FLAG_ALIASED,
+                    0,
+                    "{label}: dst_va lost aliased tile after deferred decommit"
+                );
+            }
+            drop(cleanup);
+        }
+
+        for va in reserved_vas {
+            let _ = VirtualFree(va as *mut c_void, 0, mem::MEM_RELEASE);
+        }
+        lazy::set_sparse_cpu_for_tests(None);
+    }
+}
