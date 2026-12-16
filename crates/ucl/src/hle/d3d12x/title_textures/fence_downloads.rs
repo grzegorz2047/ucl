@@ -213,21 +213,73 @@ pub(in crate::hle::d3d12x) unsafe fn tie_downloads(fence: *mut c_void, value: u6
     let _ = fence.SetEventOnCompletion(value, event);
 }
 
-fn publish_download(download: &ReadyDownload) -> Result<bool, String> {
-    let Some(readback) = (unsafe { download.ticket.readback_bytes()? }) else { return Ok(false) };
-    let size = usize::try_from(download.ticket.layout().size()).map_err(|_| "texture download destination is too large")?;
-    let current = unsafe { with_title_bytes(download.target, size, <[u8]>::to_vec) };
-    let mut console = Vec::new();
-    console.try_reserve_exact(size).map_err(|_| "cannot allocate texture download destination")?;
-    console.extend_from_slice(&current);
-    for (write, footprint) in download.writes.iter().zip(download.ticket.footprints()) {
-        reverse_layout_subresource(download.ticket.layout(), download.format, write.subresource, footprint.footprint, &readback, &mut console)
-            .map_err(|e| format!("cannot reverse texture download layout: {e:?}"))?;
+fn pt40_scratch(n: usize) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    if buf.try_reserve_exact(n).is_err() {
+        static MISSED: AtomicU64 = AtomicU64::new(0);
+        let count = MISSED.fetch_add(1, Ordering::Relaxed) + 1;
+        if count.is_power_of_two() {
+            crate::alloc_guard::say(format_args!("ucl: PS5 PT40 held_download={count} bytes={n}\n"));
+        }
+        return Err("download scratch unavailable".into());
     }
+    buf.resize(n, 0);
+    Ok(buf)
+}
+
+#[test]
+fn pt40_failed_scratch_is_retryable() {
+    assert!(pt40_scratch(usize::MAX).is_err());
+    let buf = pt40_scratch(8_921_088).unwrap();
+    assert_eq!(buf.len(), 8_921_088);
+    assert_eq!(buf[buf.len() - 1], 0);
+}
+
+fn publish_download(download: &ReadyDownload) -> Result<bool, String> {
+    if !download.ticket.is_complete() { return Ok(false); }
+    {
+        let table = TEXTURES.lock().unwrap();
+        let Some(entry) = table.by_res.get(&download.res) else { return Ok(true) };
+        if !download_current(entry, download.generation, download.target, &download.writes) { return Ok(true); }
+    }
+    let size = usize::try_from(download.ticket.layout().size()).map_err(|_| "texture download destination is too large")?;
+    let at = download.target;
+    if size == 0 || at == 0 || at.checked_add(size).is_none() { return Ok(false); }
+    // For a permanent coherent mapping, snapshot once and keep only changed
+    // offsets before writing. Do not retain a shared slice across the write.
+    let coherent = crate::gpu::uma::get().is_some_and(|u| u.in_committed_window(at, size));
+    let mut console = pt40_scratch(size)?;
+    let mut current = Vec::new();
+    let mut before = Vec::new();
+    if coherent {
+        unsafe { std::ptr::copy_nonoverlapping(at as *const u8, console.as_mut_ptr(), size); }
+        before = pt40_page_hashes(at, &console)?;
+    } else {
+        current = match unsafe { super::super::uma_driver::read_vram_bytes(at, size) } {
+            Some(data) => data,
+            None => {
+                let mut bytes = pt40_scratch(size)?;
+                unsafe { read_committed_into(at, &mut bytes); }
+                bytes
+            }
+        };
+        console.copy_from_slice(&current);
+    }
+    let decoded = unsafe { download.ticket.with_completed_bytes(|readback| {
+        for (write, footprint) in download.writes.iter().zip(download.ticket.footprints()) {
+            reverse_layout_subresource(download.ticket.layout(), download.format, write.subresource, footprint.footprint, readback, &mut console)
+                .map_err(|e| format!("cannot reverse texture download layout: {e:?}"))?;
+        }
+        Ok(())
+    })? };
+    if decoded.is_none() { return Ok(false); }
+    let spans = if coherent { Some(pt40_changed(at, &before, &console)?) } else { None };
     let mut table = TEXTURES.lock().unwrap();
     let Some(entry) = table.by_res.get_mut(&download.res) else { return Ok(true) };
     if !download_current(entry, download.generation, download.target, &download.writes) { return Ok(true) }
-    if !unsafe { write_changed_pages(download.target, &current, &console) } { return Ok(false) }
+    if let Some(runs) = spans {
+        unsafe { pt40_publish_runs(at, &console, runs); }
+    } else if !unsafe { write_changed_pages(at, &current, &console) } { return Ok(false); }
     let n = subresource_count(&entry.tex);
     if entry.gpu_writers.len() != n {
         entry.gpu_writers = vec![entry.gpu_writers.first().copied().flatten(); n];
@@ -266,6 +318,78 @@ pub(super) fn changed_page_runs(at: usize, old: &[u8], new: &[u8]) -> Vec<(usize
     runs
 }
 
+// Compare two generations of the private snapshot only. A title thread
+// touching some unrelated page between snapshot and decode must not turn
+// that page into a GPU dirty page. Preserve the address-aligned edge pages.
+fn pt40_hash(page: &[u8]) -> u64 {
+    use std::hash::Hasher;
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    hash.write(page);
+    hash.finish()
+}
+
+fn pt40_page_hashes(at: usize, bytes: &[u8]) -> Result<Vec<u64>, String> {
+    let mut result = Vec::new();
+    result.try_reserve_exact(bytes.len().div_ceil(4096) + 1).map_err(|_| "no download page hashes")?;
+    let mut pos = 0;
+    while pos < bytes.len() {
+        let end = (pos + 4096 - ((at + pos) & 4095)).min(bytes.len());
+        result.push(pt40_hash(&bytes[pos..end]));
+        pos = end;
+    }
+    Ok(result)
+}
+
+fn pt40_changed(at: usize, before: &[u64], after: &[u8]) -> Result<Vec<(usize, usize)>, String> {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    runs.try_reserve_exact(before.len().div_ceil(2)).map_err(|_| "no download page runs")?;
+    let mut pos = 0;
+    for &old in before {
+        if pos >= after.len() { return Err("invalid snapshot length".into()); }
+        let end = (pos + 4096 - ((at + pos) & 4095)).min(after.len());
+        if pt40_hash(&after[pos..end]) != old {
+            if let Some(last) = runs.last_mut().filter(|last| last.1 == pos) {
+                last.1 = end;
+            } else {
+                runs.push((pos, end));
+            }
+        }
+        pos = end;
+    }
+    if pos != after.len() { return Err("short download snapshot".into()); }
+    Ok(runs)
+}
+
+unsafe fn pt40_publish_runs(at: usize, new: &[u8], runs: Vec<(usize, usize)>) {
+    let mut written_bytes = 0u64;
+    for (offset, run_end) in runs {
+        let len = run_end - offset;
+        std::ptr::copy_nonoverlapping(new[offset..run_end].as_ptr(), (at + offset) as *mut u8, len);
+        // Notify aliased textures immediately so coherence never waits on a future write-watch pass.
+        gpu_wrote(at + offset, len);
+        written_bytes = written_bytes.saturating_add(len as u64);
+    }
+    note_coherent_download_write(written_bytes);
+}
+
+#[test]
+fn pt40_download_keeps_unwritten_pages_and_padding() {
+    let mut original = vec![3; 12288];
+    let mut updated = original.clone();
+    let before = pt40_page_hashes(0x1000, &updated).unwrap();
+    original[5000] = 42; // live CPU store between t0 and t2
+    updated[12] = 9;
+    updated[10000] = 7;
+    let runs = pt40_changed(0x1000, &before, &updated).unwrap();
+    assert_ne!(runs, changed_page_runs(0x1000, &original, &updated));
+    assert_eq!(runs, [(0, 4096), (8192, 12288)]);
+    let unaligned = pt40_page_hashes(4095, &[0; 4099]).unwrap();
+    assert_eq!(pt40_changed(4095, &unaligned, &[1; 4099]).unwrap(), [(0, 4099)]);
+    assert!(pt40_changed(4095, &unaligned[..1], &[1; 4099]).is_err());
+    for (a, b) in runs { original[a..b].copy_from_slice(&updated[a..b]); }
+    assert_eq!((original[12], original[5000], original[10000]), (9, 42, 7));
+}
+
 /// Write changed 4 KiB pages without faulting if the title concurrently unmaps one. Every
 /// changed page must be committed and writable; otherwise its fence remains hidden and retries.
 /// Contiguous changed pages within a VM region are coalesced into one `WriteProcessMemory` call
@@ -277,15 +401,7 @@ pub(super) unsafe fn write_changed_pages(at: usize, old: &[u8], new: &[u8]) -> b
         return false;
     }
     if crate::gpu::uma::get().is_some_and(|u| u.in_committed_window(at, new.len())) {
-        let mut written_bytes = 0u64;
-        for (offset, run_end) in changed_page_runs(at, old, new) {
-            let len = run_end - offset;
-            std::ptr::copy_nonoverlapping(new[offset..run_end].as_ptr(), (at + offset) as *mut u8, len);
-            // Notify aliased textures immediately so coherence never waits on a future write-watch pass.
-            gpu_wrote(at + offset, len);
-            written_bytes = written_bytes.saturating_add(len as u64);
-        }
-        note_coherent_download_write(written_bytes);
+        pt40_publish_runs(at, new, changed_page_runs(at, old, new));
         return true;
     }
     for (mut offset, run_end) in changed_page_runs(at, old, new) {

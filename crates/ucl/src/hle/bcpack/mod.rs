@@ -11,6 +11,8 @@ mod victory;
 /// Why a stream does not unpack.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
+    /// insufficient memory for the lane records
+    OutOfMemory,
     /// no decoder for this mode
     Unsupported,
     /// the output is not a whole number of blocks
@@ -23,6 +25,7 @@ impl Error {
     /// The kind of failure, without its numbers.
     pub fn kind(&self) -> &'static str {
         match self {
+            Error::OutOfMemory => "allocation",
             Error::Unsupported => "unsupported",
             Error::OutputSize => "output size",
             Error::Decode(_) => "decode",
@@ -33,6 +36,7 @@ impl Error {
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match *self {
+            Error::OutOfMemory => write!(f, "out of memory for BCPack records"),
             Error::Unsupported => write!(f, "no decoder for this mode"),
             Error::OutputSize => write!(f, "the output size is not a whole number of blocks"),
             Error::Decode(why) => write!(f, "{why}"),
@@ -62,7 +66,7 @@ pub fn decode_into(mode: u8, src: &[u8], dst: &mut [u8], scratch: &mut Vec<u8>) 
         return Err(Error::OutputSize);
     }
     victory::decode_with_scratch(mode, src, dst, victory::Tables::builtin(), scratch)
-        .map_err(|e| Error::Decode(e.0))
+        .map_err(|e| if e == victory::NO_MEMORY { Error::OutOfMemory } else { Error::Decode(e.0) })
 }
 
 /// Unpack a stream of `mode` to its `out_len` bytes of BCn blocks.
@@ -71,7 +75,9 @@ pub fn decode(mode: u8, src: &[u8], out_len: usize) -> Result<Vec<u8>, Error> {
     if out_len == 0 || !out_len.is_multiple_of(block) {
         return Err(Error::OutputSize);
     }
-    let mut out = vec![0u8; out_len];
+    let mut out = Vec::new();
+    out.try_reserve_exact(out_len).map_err(|_| Error::OutOfMemory)?;
+    out.resize(out_len, 0);
     let mut scratch = Vec::new();
     decode_into(mode, src, &mut out, &mut scratch)?;
     Ok(out)

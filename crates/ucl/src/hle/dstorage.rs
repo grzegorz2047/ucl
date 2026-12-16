@@ -58,6 +58,7 @@ use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION,
 use windows_sys::Win32::System::Threading::{CreateEventW, GetCurrentProcess, ResetEvent, SetEvent, EVENT_MODIFY_STATE};
 
 use crate::util::{HRESULT, S_OK};
+use windows_sys::Win32::Foundation::E_OUTOFMEMORY;
 
 const DLL: &str = "xcrdapi.dll";
 
@@ -268,6 +269,7 @@ fn bcpack_unpack_into(bc: u8, packed: &[u8], dst: &mut [u8], records: &mut Vec<u
     let i = bc as usize & 0xF;
     let n = dst.len();
     match super::bcpack::decode_into(bc, packed, dst, records) {
+        Err(super::bcpack::Error::OutOfMemory) => Err(E_OUTOFMEMORY),
         Ok(()) => {
             if UNPACKED.requests[i].fetch_add(1, Ordering::Relaxed) == 0 {
                 crate::xlog_info!("DirectStorage: BCPack {}: first request unpacked ({} to {n} bytes)", bcpack_name(bc), packed.len());

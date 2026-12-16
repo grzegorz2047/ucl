@@ -790,6 +790,37 @@ fn tile_pool_packing_preserves_draining_and_empty_sealable_heaps_and_expands_und
 }
 
 #[test]
+fn pt29_half_pool_rollback_returns_every_tile_on_second_heap_oom() {
+    let mut pool = TilePool::new();
+    let now = Instant::now();
+    let mut slot = Some(0);
+    assert!(pool.take_batch(65, None, false, now, 64, || slot.take()).is_none());
+    assert_eq!(pool.free_total, 64);
+    let tiles = pool.take_batch(64, None, false, now, 64, || None).unwrap();
+    assert_eq!(tiles, (0..64).map(|t| (0, t)).collect::<Vec<_>>());
+    assert!(pool.reclaim_empty_heaps_with_class(0, 64).is_empty());
+    pool.return_tiles(&tiles);
+    assert_eq!(pool.reclaim_empty_heaps_with_class(0, 64), vec![(0, false)]);
+    assert_eq!(pool.free_total, 0);
+}
+
+#[test]
+fn pt29_half_pool_preserves_data_and_class_across_boundaries() {
+    let mut pool = TilePool::new();
+    let mut n = 0;
+    let tiles = pool.take_batch(129, None, true, Instant::now(), 64, || {
+        n += 1;
+        Some(n - 1)
+    }).unwrap();
+    let mut pixels = [[0; 64]; 3];
+    for (i, &(h, t)) in tiles.iter().enumerate() { pixels[h as usize][t as usize] = i + 1; }
+    for (i, &(h, t)) in tiles.iter().enumerate() { assert_eq!(pixels[h as usize][t as usize], i + 1); }
+    assert_eq!((n, pool.free_total), (3, 63));
+    pool.return_tiles(&tiles);
+    assert_eq!(pool.reclaim_empty_heaps_with_class(0, 64), vec![(0, true), (1, true), (2, true)]);
+}
+
+#[test]
 fn vram_compact_keeps_full_2s_cooling_under_local_pressure_and_packs_many_fuller_holes() {
     let t0 = Instant::now();
     const P: u32 = 64;

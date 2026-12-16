@@ -79,24 +79,32 @@ impl PendingDownload {
 
     /// Copy the mapped readback only after the submission fence is observed. No wait is done.
     pub unsafe fn readback_bytes(&self) -> Result<Option<Vec<u8>>, String> {
-        if !self.is_complete() {
-            return Ok(None);
-        }
+        self.with_completed_bytes(|src| {
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(src.len()).map_err(|_| "cannot allocate completed texture download")?;
+            bytes.extend_from_slice(src);
+            Ok(bytes)
+        })
+    }
+
+    /// The mapped span never escapes the callback or outlives the completed ticket.
+    pub(super) unsafe fn with_completed_bytes<T>(&self, f: impl FnOnce(&[u8]) -> Result<T, String>) -> Result<Option<T>, String> {
+        if !self.is_complete() { return Ok(None); }
         let objects = self.objects.as_ref().ok_or("download objects unavailable")?;
-        let mut bytes = Vec::new();
-        bytes.try_reserve_exact(self.bytes).map_err(|_| "cannot allocate completed texture download")?;
+        struct Mapped<'a>(&'a ID3D12Resource);
+        impl Drop for Mapped<'_> {
+            fn drop(&mut self) {
+                unsafe { self.0.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 })) }
+            }
+        }
         let mut p = std::ptr::null_mut();
         objects
             .readback
             .Map(0, Some(&D3D12_RANGE { Begin: 0, End: self.bytes }), Some(&mut p))
             .map_err(|e| e.to_string())?;
-        if p.is_null() {
-            objects.readback.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
-            return Err("readback Map returned no address".into());
-        }
-        bytes.extend_from_slice(std::slice::from_raw_parts(p as *const u8, self.bytes));
-        objects.readback.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
-        Ok(Some(bytes))
+        let _map = Mapped(&objects.readback);
+        if p.is_null() || self.bytes > isize::MAX as usize { return Err("invalid download Map".into()); }
+        f(std::slice::from_raw_parts(p.cast::<u8>(), self.bytes)).map(Some)
     }
 
     pub fn footprints(&self) -> &[DownloadSubresource] { &self.footprints }
