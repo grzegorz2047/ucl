@@ -1904,15 +1904,19 @@ pub(super) unsafe fn trim_levels_under_pressure_with_wait(
                     let new_mapped_bytes = target_mapped_bytes(t);
                     (ranges, gone, gone_extra, freed_tiles, freed_texels, new_mapped_bytes)
                 };
+                let mut last_signaled = false;
                 for (sub, n) in ranges {
-                    if pages.zero_heap.is_some() {
-                        pages.map_zero_range(res, sub, n);
-                    } else {
-                        pages.unmap_range(res, sub, n);
+                    if n == 0 {
+                        continue;
                     }
+                    last_signaled = if pages.zero_heap.is_some() {
+                        pages.map_zero_range(res, sub, n)
+                    } else {
+                        pages.unmap_range(res, sub, n)
+                    };
                 }
-                let proof = CoolingFence::from_pages_fence(&pages.fence, pages.value);
-                pages.release_tiles_with_fence(gone, gone_extra, now, true, Some(&proof));
+                let proof = last_signaled.then(|| CoolingFence::from_pages_fence(&pages.fence, pages.value));
+                pages.release_tiles_with_fence(gone, gone_extra, now, true, proof.as_ref());
                 if freed_texels > 0 {
                     TEXEL_STATS[3].fetch_sub(freed_texels, std::sync::atomic::Ordering::Relaxed);
                 }

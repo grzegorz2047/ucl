@@ -22,11 +22,11 @@ impl CoolingFence {
         Self::Test(completed, value)
     }
 
-    fn cache_key(&self) -> usize {
+    fn cache_key(&self) -> (usize, u64) {
         match self {
-            Self::Native(arc) => Arc::as_ptr(arc) as usize,
+            Self::Native(arc) => (Arc::as_ptr(arc) as usize, arc.1),
             #[cfg(test)]
-            Self::Test(arc, _) => Arc::as_ptr(arc) as usize,
+            Self::Test(arc, value) => (Arc::as_ptr(arc) as usize, *value),
         }
     }
 
@@ -160,9 +160,11 @@ impl TilePool {
         }
     }
 
-    /// Move every cooled tile (`>= COOL`, or whose stamped GPU fence proof has completed) into its
-    /// pool heap's free list so best-fit allocation sees all ready tiles at once. Un-fenced tiles
-    /// always keep the full `2 s` `COOL` wall-clock fallback.
+    /// Move every ready cooling tile into its pool heap's free list so best-fit allocation sees
+    /// all ready tiles at once. Fenced entries (`Some(proof)`) require verified GPU fence
+    /// completion (never expiring on wall clock alone if the GPU is slow or removed); un-fenced
+    /// entries (`None`) retain the `2 s` `COOL` wall-clock fallback. Rotates in-place without
+    /// allocating while `PAGES` is held.
     pub(super) fn drain_cooling(&mut self, now: std::time::Instant) {
         if self.fenced_cooling == 0 {
             while self.cooling.front().is_some_and(|e| now.duration_since(e.1) >= COOL) {
@@ -171,41 +173,40 @@ impl TilePool {
             }
             return;
         }
-        let mut last_key = 0usize;
+        let mut last_key = (0usize, 0u64);
         let mut last_done = false;
-        let mut kept = std::collections::VecDeque::with_capacity(self.cooling.len());
-        while let Some(entry) = self.cooling.pop_front() {
-            let wall_ready = now.duration_since(entry.1) >= COOL;
-            let fence_ready = if wall_ready {
-                false
-            } else if let Some(ref f) = entry.2 {
-                let key = f.cache_key();
-                if key == last_key && key != 0 {
-                    last_done
-                } else {
-                    let done = f.is_complete();
-                    last_key = key;
-                    last_done = done;
-                    done
+        let len = self.cooling.len();
+        for _ in 0..len {
+            let Some(entry) = self.cooling.pop_front() else { break };
+            let ready = match entry.2 {
+                Some(ref f) => {
+                    let key = f.cache_key();
+                    if key == last_key && key.0 != 0 {
+                        last_done
+                    } else {
+                        let done = f.is_complete();
+                        last_key = key;
+                        last_done = done;
+                        done
+                    }
                 }
-            } else {
-                false
+                None => now.duration_since(entry.1) >= COOL,
             };
-            if wall_ready || fence_ready {
+            if ready {
                 if entry.2.is_some() {
                     self.fenced_cooling = self.fenced_cooling.saturating_sub(1);
                 }
                 self.return_cooled_tile(entry.0);
             } else {
-                kept.push_back(entry);
+                self.cooling.push_back(entry);
             }
         }
-        self.cooling = kept;
     }
 
     /// Move every cooling tile stamped `<= cutoff` (or whose stamped GPU fence proof has completed)
     /// back into its pool heap's free list. Caller must have already waited for all GPU work
-    /// submitted before `cutoff` to complete.
+    /// submitted before `cutoff` (including `pages.fence`) to complete. Rotates in-place without
+    /// allocating while `PAGES` is held.
     pub(super) fn drain_cooling_before(&mut self, cutoff: std::time::Instant) {
         if self.fenced_cooling == 0 {
             while self.cooling.front().is_some_and(|e| e.1 <= cutoff) {
@@ -214,16 +215,17 @@ impl TilePool {
             }
             return;
         }
-        let mut last_key = 0usize;
+        let mut last_key = (0usize, 0u64);
         let mut last_done = false;
-        let mut kept = std::collections::VecDeque::with_capacity(self.cooling.len());
-        while let Some(entry) = self.cooling.pop_front() {
+        let len = self.cooling.len();
+        for _ in 0..len {
+            let Some(entry) = self.cooling.pop_front() else { break };
             let cutoff_ready = entry.1 <= cutoff;
             let fence_ready = if cutoff_ready {
                 false
             } else if let Some(ref f) = entry.2 {
                 let key = f.cache_key();
-                if key == last_key && key != 0 {
+                if key == last_key && key.0 != 0 {
                     last_done
                 } else {
                     let done = f.is_complete();
@@ -240,10 +242,9 @@ impl TilePool {
                 }
                 self.return_cooled_tile(entry.0);
             } else {
-                kept.push_back(entry);
+                self.cooling.push_back(entry);
             }
         }
-        self.cooling = kept;
     }
 
     /// Free tiles currently available in live pool heaps matching `evictable` class (`true` for
@@ -1429,16 +1430,18 @@ impl Pages {
     }
 
     /// Unmap every tile of `res` (`D3D12_TILE_RANGE_FLAG_NULL`) so its unshared tiles can return
-    /// to the pool even while the title keeps the COM object alive.
-    pub(super) unsafe fn unmap(&mut self, res: &ID3D12Resource, total: u32) {
-        self.unmap_range(res, 0, total);
+    /// to the pool even while the title keeps the COM object alive. Returns `true` iff `total > 0`
+    /// and the queue fence signal for `self.value` succeeded.
+    pub(super) unsafe fn unmap(&mut self, res: &ID3D12Resource, total: u32) -> bool {
+        self.unmap_range(res, 0, total)
     }
 
     /// `unmap` for the `n` tiles of `res` from the first one of subresource `sub` on.
-    pub(super) unsafe fn unmap_range(&mut self, res: &ID3D12Resource, sub: u32, n: u32) {
+    /// Returns `true` iff `n > 0` and the queue fence signal for `self.value` succeeded.
+    pub(super) unsafe fn unmap_range(&mut self, res: &ID3D12Resource, sub: u32, n: u32) -> bool {
         let total = n;
         if total == 0 {
-            return;
+            return false;
         }
         let _tiles = part(Part::Tiles);
         let coord = D3D12_TILED_RESOURCE_COORDINATE { Subresource: sub, ..Default::default() };
@@ -1460,19 +1463,19 @@ impl Pages {
         });
         self.value += 1;
         bump_submit_work_gen();
-        let _ = super::super::real::native_queue_signal(&self.queue, &self.fence, self.value);
+        super::super::real::native_queue_signal(&self.queue, &self.fence, self.value).is_ok()
     }
 
     /// Map `n` tiles of `res` starting at subresource `sub` to the shared read-only zero heap
     /// (contiguous `D3D12_TILE_RANGE_FLAG_NONE` chunks up to `zero_tiles`, or `REUSE_SINGLE_TILE`
     /// if the zero heap fell back to 1 tile), falling back to `unmap_range` on Tier 2+.
-    pub(super) unsafe fn map_zero_range(&mut self, res: &ID3D12Resource, sub: u32, n: u32) {
+    /// Returns `true` iff `n > 0` and the queue fence signal for `self.value` succeeded.
+    pub(super) unsafe fn map_zero_range(&mut self, res: &ID3D12Resource, sub: u32, n: u32) -> bool {
         if n == 0 {
-            return;
+            return false;
         }
         let Some((zero_heap, zero_tiles)) = self.zero_heap.as_ref().map(|(h, t)| (h.clone(), *t)) else {
-            self.unmap_range(res, sub, n);
-            return;
+            return self.unmap_range(res, sub, n);
         };
         let _tiles = part(Part::Tiles);
         let coord = D3D12_TILED_RESOURCE_COORDINATE { Subresource: sub, ..Default::default() };
@@ -1494,7 +1497,7 @@ impl Pages {
         });
         self.value += 1;
         bump_submit_work_gen();
-        let _ = super::super::real::native_queue_signal(&self.queue, &self.fence, self.value);
+        super::super::real::native_queue_signal(&self.queue, &self.fence, self.value).is_ok()
     }
 
     /// Mark work submitted so far on every active queue with a fresh fence per queue (value `1`).
@@ -1555,8 +1558,9 @@ impl Pages {
                         tm.resident_texels = 0;
                     }
                 }
-                self.unmap(&held.res, held.total);
-                let proof = held.immediate_cool.then(|| CoolingFence::from_pages_fence(&self.fence, self.value));
+                let signaled = self.unmap(&held.res, held.total);
+                let proof = (held.immediate_cool && signaled)
+                    .then(|| CoolingFence::from_pages_fence(&self.fence, self.value));
                 self.release_tiles_with_fence(held.used, held.used_extra, now, held.immediate_cool, proof.as_ref());
                 for (used, used_extra) in held.level_tiles {
                     self.release_tiles_with_fence(used, used_extra, now, held.immediate_cool, proof.as_ref());

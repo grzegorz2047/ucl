@@ -916,3 +916,47 @@ fn cooling_tiles_with_gpu_fence_proof_drain_on_completion_while_unfenced_keep_2s
     pool.drain_cooling(t0 + COOL);
     assert_eq!(pool.reclaim_empty_heaps(0, P), vec![0]);
 }
+
+#[test]
+fn fenced_cooling_tiles_never_expire_on_wall_clock_or_invalid_max_and_respect_distinct_targets() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let t0 = Instant::now();
+    const P: u32 = 4;
+
+    let mut pool = TilePool::new();
+    pool.add_heap_at(0, P, true);
+    pool.add_heap_at(1, P, true);
+    let h0 = pool.take_batch(P as usize, Some(0), true, t0, P, || panic!("heap 0 fits")).unwrap();
+    let h1 = pool.take_batch(P as usize, Some(1), true, t0, P, || panic!("heap 1 fits")).unwrap();
+
+    // Two distinct fence targets (6 and 7) sharing the same atomic backing.
+    let completed = Arc::new(AtomicU64::new(6));
+    let proof6 = CoolingFence::from_test_atomic(Arc::clone(&completed), 6);
+    let proof7 = CoolingFence::from_test_atomic(Arc::clone(&completed), 7);
+    for tile in h0 {
+        pool.push_cooling_fenced(tile, t0, proof6.clone());
+    }
+    for tile in h1 {
+        pool.push_cooling_fenced(tile, t0, proof7.clone());
+    }
+    assert_eq!(pool.fenced_cooling, 2 * P as usize);
+
+    // Advance well past COOL while completed == 6 < 7:
+    // - Heap 0 (target 6) drains immediately.
+    // - Heap 1 (target 7) MUST NOT drain via wall-clock COOL or inherit target-6's cache hit!
+    pool.drain_cooling(t0 + COOL + Duration::from_secs(10));
+    assert_eq!(pool.fenced_cooling, P as usize);
+    assert_eq!(pool.reclaim_empty_heaps(0, P), vec![0]);
+
+    // Device-removed sentinel u64::MAX must never count as completed even far past COOL.
+    completed.store(u64::MAX, Ordering::Release);
+    pool.drain_cooling(t0 + COOL + Duration::from_secs(20));
+    assert_eq!(pool.fenced_cooling, P as usize);
+    assert!(pool.reclaim_empty_heaps(0, P).is_empty());
+
+    // Once target 7 genuinely completes, heap 1 drains cleanly.
+    completed.store(7, Ordering::Release);
+    pool.drain_cooling(t0 + COOL + Duration::from_secs(21));
+    assert_eq!(pool.fenced_cooling, 0);
+    assert_eq!(pool.reclaim_empty_heaps(0, P), vec![1]);
+}
