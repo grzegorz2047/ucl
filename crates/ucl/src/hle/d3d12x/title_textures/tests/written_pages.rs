@@ -693,8 +693,8 @@ fn watch_parallel_env_eligibility_and_byte_partitioning() {
 #[test]
 fn walk_step_and_idle_pacing_avoid_blind_windows() {
     use std::time::Duration;
-    assert_eq!(WALK_STEP, 32 << 20);
-    assert_eq!(WALK_ACTIVE_PAUSE, Duration::from_millis(20));
+    assert_eq!(WALK_STEP, 8 << 20);
+    assert_eq!(WALK_ACTIVE_PAUSE, Duration::from_millis(50));
     assert_eq!(WALK_IDLE_THRESHOLD_US, 5_000_000);
     assert_eq!(WALK_IDLE_POLL_INTERVAL, Duration::from_millis(50));
     assert_eq!(WATCH_BUF_LEN, 65536);

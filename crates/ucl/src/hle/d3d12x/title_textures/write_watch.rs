@@ -122,14 +122,38 @@ pub(super) fn coalesce_page_runs(pages: &[*mut c_void], page_bytes: usize) -> Ve
 // 4 KiB pages (including both partial endpoints). Keep the scratch buffer
 // and its large-range pagination, but avoid asking the OS for 512 KiB of
 // output for a one-block query. Use the same guest page floor as the reset.
-fn watch_page_limit(at: usize, end: usize, capacity: usize) -> usize {
+pub(super) fn watch_page_limit(at: usize, end: usize, capacity: usize) -> usize {
     if at >= end { return 0; }
     capacity.min(((end - 1) >> 12) - (at >> 12) + 1)
 }
 
-fn bound_watch_pages() -> bool {
+/// Parse `UCL_WATCH_BOUND_PAGES`: default ON (`true`) so `GetWriteWatch` bounds its output array
+/// to `min(buf.len(), pages_in_span)` instead of probing/locking 128 output pages on every small
+/// span; explicit `=0`, `=false`, or `=off` opts out.
+fn bound_watch_pages_for(env: Option<&str>) -> bool {
+    !env.map(str::trim).is_some_and(|v| {
+        v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off")
+    })
+}
+
+pub(super) fn bound_watch_pages() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("UCL_WATCH_BOUND_PAGES").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| bound_watch_pages_for(std::env::var("UCL_WATCH_BOUND_PAGES").ok().as_deref()))
+}
+
+#[test]
+fn bound_watch_pages_defaults_on_and_allows_explicit_opt_out() {
+    assert!(bound_watch_pages_for(None));
+    assert!(bound_watch_pages_for(Some("")));
+    assert!(bound_watch_pages_for(Some("1")));
+    assert!(bound_watch_pages_for(Some("true")));
+    assert!(bound_watch_pages_for(Some("on")));
+    assert!(!bound_watch_pages_for(Some("0")));
+    assert!(!bound_watch_pages_for(Some(" 0 ")));
+    assert!(!bound_watch_pages_for(Some("false")));
+    assert!(!bound_watch_pages_for(Some("FALSE")));
+    assert!(!bound_watch_pages_for(Some("off")));
+    assert!(!bound_watch_pages_for(Some(" Off ")));
 }
 
 #[test]

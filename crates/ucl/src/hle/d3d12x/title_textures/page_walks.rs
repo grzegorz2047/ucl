@@ -642,18 +642,19 @@ pub(super) unsafe fn take_hot(
     start_walk(ranges);
     let now = std::time::Instant::now();
     let frame = super::super::present::frames();
-    let (runs, hot_now, alloc_groups) = hot_runs_with_groups_at(ranges, now, frame);
-    let covered: usize = runs.iter().map(|r| r.1).sum();
-    let run_count = runs.len();
+    let plan = hot_runs_with_groups_at(ranges, now, frame);
+    let covered = plan.covered;
+    let run_count = plan.runs.len();
+    let hot_now = plan.hot_now;
     let first = dirty.len();
     {
         let _looking = LookingGuard::enter();
         let threads = watch_parallel_threads();
-        let ran_parallel = if should_parallelize_runs(&runs, &alloc_groups, covered, threads) {
+        let ran_parallel = if should_parallelize_runs(&plan.runs, &plan.alloc_groups, covered, threads) {
             global_watch_pool(threads).is_some_and(|pool| {
                 pool.execute(
-                    &runs,
-                    &alloc_groups,
+                    &plan.runs,
+                    &plan.alloc_groups,
                     ranges.as_slice(),
                     buf,
                     dirty,
@@ -666,10 +667,11 @@ pub(super) unsafe fn take_hot(
             false
         };
         if !ran_parallel {
-            take_runs_sequential(&runs, ranges.as_slice(), buf, dirty, page, measurement.as_deref_mut());
+            take_runs_sequential(&plan.runs, ranges.as_slice(), buf, dirty, page, measurement.as_deref_mut());
         }
     }
-    *scanned_runs = runs;
+    scanned_runs.clear();
+    scanned_runs.extend_from_slice(&plan.runs);
     keep_hot_at(&dirty[first..], now, frame);
     let n = HOT_STATS[0].fetch_add(1, Ordering::Relaxed) + 1;
     let r = HOT_STATS[1].fetch_add(run_count as u64, Ordering::Relaxed) + run_count as u64;
@@ -710,10 +712,11 @@ pub(super) fn start_walk(ranges: &Arc<Vec<(usize, usize)>>) {
     });
 }
 
-/// Chunk size (32 MiB) for `ucl-watch-walk`'s `GetWriteWatch(0)` peeks so it yields to `LOOKING`
-/// (`take_hot`) promptly and fits 100%-dirty 4 KiB pages into an 8192-slot buffer in one call.
-pub(super) const WALK_STEP: usize = 32 << 20;
-pub(super) const WALK_ACTIVE_PAUSE: std::time::Duration = std::time::Duration::from_millis(20);
+/// Chunk size (8 MiB) for `ucl-watch-walk`'s `GetWriteWatch(0)` peeks so it yields to `LOOKING`
+/// (`take_hot`) and `VirtualFree` promptly, reducing Windows per-process VAD-lock contention,
+/// while fitting 100%-dirty 4 KiB pages into a 2048-slot buffer in one call.
+pub(super) const WALK_STEP: usize = 8 << 20;
+pub(super) const WALK_ACTIVE_PAUSE: std::time::Duration = std::time::Duration::from_millis(50);
 pub(super) const WALK_IDLE_THRESHOLD_US: u64 = 5_000_000;
 pub(super) const WALK_IDLE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
 
@@ -731,11 +734,11 @@ pub(super) fn walk_should_run(
         || since_last_pass >= WALK_IDLE_POLL_INTERVAL
 }
 
-/// The walk: all watched memory in steps of 32 MiB, without taking the written pages (they stay
+/// The walk: all watched memory in steps of 8 MiB, without taking the written pages (they stay
 /// reported until a look takes them); a block with a written page is hot from then on.
 unsafe fn walk() {
     crate::hle::thread_priority::boost_xcl_frame_thread("ucl-watch-walk");
-    let mut buf: Vec<*mut c_void> = vec![std::ptr::null_mut(); 8192];
+    let mut buf: Vec<*mut c_void> = vec![std::ptr::null_mut(); WALK_STEP >> 12];
     let mut found: Vec<usize> = Vec::new();
     let mut hot_scratch: Vec<usize> = Vec::new();
     let mut cold_scratch: Vec<(usize, usize)> = Vec::new();
@@ -795,7 +798,7 @@ unsafe fn walk() {
         if let Some(pass) = pass {
             super::super::look_stats::walk_pass(pass.elapsed());
         }
-        // a pass takes the process's memory lock per 32 MiB chunk; the 20 ms pause keeps
+        // a pass takes the process's memory lock per 8 MiB chunk; the 50 ms pause keeps
         // background walking from contending with the title's own submits and allocations
         std::thread::sleep(WALK_ACTIVE_PAUSE);
     }
@@ -815,6 +818,7 @@ pub(super) unsafe fn scan_walk_ranges_with_block(
 ) {
     debug_assert!(block_size >= HOT_BLOCK && block_size.is_power_of_two());
     let mask = !(block_size - 1);
+    let bounded = bound_watch_pages();
     for &(base, size) in cold_ranges {
         let end = base.saturating_add(size);
         let mut at = base;
@@ -827,7 +831,11 @@ pub(super) unsafe fn scan_walk_ranges_with_block(
                         std::thread::yield_now();
                     }
                 }
-                let (mut n, mut page) = (buf.len(), 0u32);
+                let capacity = if bounded { watch_page_limit(from, stop, buf.len()) } else { buf.len() };
+                if capacity == 0 {
+                    break;
+                }
+                let (mut n, mut page) = (capacity, 0u32);
                 if GetWriteWatch(0, from as *const c_void, stop - from, buf.as_mut_ptr(), &mut n, &mut page) != 0 || n == 0 {
                     break;
                 }
@@ -850,7 +858,7 @@ pub(super) unsafe fn scan_walk_ranges_with_block(
                         last_group = group;
                     }
                 }
-                if n < buf.len() {
+                if n < capacity {
                     break;
                 }
                 // go on after the promotion block of the last page reported

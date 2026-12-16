@@ -224,6 +224,42 @@ struct HotFrameMeta {
     write_frames: u8,
 }
 
+/// Minimum spacing between expiry re-checks in `HotBlocks::plan_cache` so blocks with staggered
+/// 1 ms-apart timestamps batch their evictions instead of rebuilding hot runs on every submit.
+const HOT_PLAN_EXPIRE_TICK: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Cached output of `hot_runs_with_groups_at`: coalesced runs, live hot-block count, contiguous
+/// per-allocation groups for parallel `GetWriteWatch`, and total covered bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct HotRunPlan {
+    pub(super) runs: Vec<(usize, usize)>,
+    pub(super) hot_now: usize,
+    pub(super) alloc_groups: Vec<std::ops::Range<usize>>,
+    pub(super) covered: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HotPlanParams {
+    keep: std::time::Duration,
+    keep_frames: u64,
+    max_keep: std::time::Duration,
+    gap_cap: usize,
+    adaptive: bool,
+    cut_budget: usize,
+}
+
+struct CachedHotPlan {
+    version: u64,
+    alloc_regions_gen: Option<u64>,
+    params: HotPlanParams,
+    /// Earliest timestamp at which we must re-run expiry (`None` when `hot` is empty).
+    next_expire_check_at: Option<std::time::Instant>,
+    /// Earliest present frame at which a Tier 2 block can expire (`None` when no block depends on
+    /// frame count to stay hot).
+    next_expire_frame: Option<u64>,
+    plan: Arc<HotRunPlan>,
+}
+
 #[derive(Default)]
 pub(super) struct HotBlocks {
     /// block -> when a look or the walk last found a written page in it
@@ -244,6 +280,12 @@ pub(super) struct HotBlocks {
     /// entries inside the same OS allocation without ever crossing an allocation boundary
     alloc_regions: Vec<(usize, usize)>,
     alloc_regions_gen: Option<u64>,
+    /// monotonic mutation counter bumped when hot-block membership, `ranges`, or `alloc_regions`
+    /// changes so steady-state submits reuse `plan_cache` without re-walking `hot`.
+    version: u64,
+    /// cached hot-run plan (`runs`, `hot_now`, `alloc_groups`, `covered`) valid while `version`,
+    /// `ranges`, `alloc_regions_gen`, and expiry bounds remain unchanged.
+    plan_cache: Option<CachedHotPlan>,
 }
 
 fn prune_recent_evicted(
@@ -268,7 +310,8 @@ fn prune_recent_evicted(
 /// still promotes `1 -> 2`).
 #[inline]
 fn seed_hot(h: &mut HotBlocks, b: usize, now: std::time::Instant, frame: u64) {
-    let next_meta = match h.hot.get(&b).copied() {
+    let prev_t = h.hot.get(&b).copied();
+    let next_meta = match prev_t {
         Some(prev_t) => {
             let next_t = prev_t.max(now);
             match h.hot_frames.get(&b).copied().filter(|m| m.instant == prev_t) {
@@ -290,6 +333,9 @@ fn seed_hot(h: &mut HotBlocks, b: usize, now: std::time::Instant, frame: u64) {
             write_frames: 0,
         },
     };
+    if prev_t.is_none() {
+        h.version = h.version.wrapping_add(1);
+    }
     h.hot.insert(b, next_meta.instant);
     h.hot_frames.insert(b, next_meta);
 }
@@ -327,11 +373,8 @@ pub(super) fn seed_hot_range_in_at(
 /// - Same frame (`frame == last_frame`) or `frame == 0`: refreshes `instant` while keeping `write_frames` unchanged.
 #[inline]
 fn touch_hot(h: &mut HotBlocks, b: usize, now: std::time::Instant, frame: u64) {
-    let prev_meta = h
-        .hot
-        .get(&b)
-        .copied()
-        .and_then(|prev_t| h.hot_frames.get(&b).copied().filter(|m| m.instant == prev_t));
+    let prev_t = h.hot.get(&b).copied();
+    let prev_meta = prev_t.and_then(|t| h.hot_frames.get(&b).copied().filter(|m| m.instant == t));
     let remembered = h.recent_evicted_one_shot.remove(&b);
     let promoted_from_evicted = remembered.is_some_and(|(evict_at, prev_frame)| {
         frame > prev_frame && now.saturating_duration_since(evict_at) <= RECENT_EVICTED_TTL
@@ -345,6 +388,11 @@ fn touch_hot(h: &mut HotBlocks, b: usize, now: std::time::Instant, frame: u64) {
         }
         None => (frame, if promoted_from_evicted { 2 } else { 1 }),
     };
+    // Refreshing an already-hot block forward only extends its lifetime without changing hot-block
+    // membership or coalesced runs; bump `version` only when membership grows or time moves back.
+    if prev_t.is_none_or(|old_t| now < old_t) {
+        h.version = h.version.wrapping_add(1);
+    }
     h.hot.insert(b, now);
     h.hot_frames.insert(b, HotFrameMeta { instant: now, last_frame, write_frames });
 }
@@ -382,14 +430,11 @@ fn sorted_watch_ranges(ranges: &[(usize, usize)]) -> std::borrow::Cow<'_, [(usiz
     }
 }
 
-/// Pure core of `hot_runs` with optional underlying `VirtualAlloc` bounds (`alloc_regions`) and
-/// frame-aware TTL (`keep`, `keep_frames`, `max_keep`): updates known blocks without
-/// reallocating/hashing in steady state, expires cold blocks past BOTH `keep` and `keep_frames`
-/// (or past `max_keep`), and returns coalesced runs bridging gaps up to `gap` within the same
-/// watched range OR across adjacent `WATCH_GAP`-split ranges that belong to the same `VirtualAlloc`
-/// allocation (never crossing an allocation boundary), plus the live hot-block count.
+/// Tracked core of `hot_runs_in_allocs_framed`: returns `(runs, hot_now, earliest_wall_expire,
+/// earliest_frame_expire)` so `cached_hot_runs_with_groups_in` knows the earliest wall timestamp
+/// and present frame at which any currently hot block can expire.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn hot_runs_in_allocs_framed(
+fn hot_runs_in_allocs_framed_tracked(
     h: &mut HotBlocks,
     ranges: &Arc<Vec<(usize, usize)>>,
     alloc_regions: &[(usize, usize)],
@@ -399,11 +444,12 @@ pub(super) fn hot_runs_in_allocs_framed(
     keep_frames: u64,
     max_keep: std::time::Duration,
     gap: usize,
-) -> (Vec<(usize, usize)>, usize) {
+) -> (Vec<(usize, usize)>, usize, Option<std::time::Instant>, Option<u64>) {
     let sorted_ranges = sorted_watch_ranges(ranges);
     if !h.ranges.as_ref().is_some_and(|r| Arc::ptr_eq(r, ranges)) {
         // Compare byte coverage, not just block membership. A newly mapped page may
         // share a previously cooled 256 KiB block with an unrelated watched range.
+        h.version = h.version.wrapping_add(1);
         let previous = h.ranges.replace(Arc::clone(ranges));
         let old = sorted_watch_ranges(previous.as_deref().map_or(&[], Vec::as_slice));
         let mut i = 0;
@@ -439,11 +485,17 @@ pub(super) fn hot_runs_in_allocs_framed(
     }
     let ceiling = max_keep.max(keep);
     let mut evicted_one_shot = false;
+    let mut earliest_wall_expire: Option<std::time::Instant> = None;
+    let mut earliest_frame_expire: Option<u64> = None;
+    let hot_before = h.hot.len();
     h.hot.retain(|&b, &mut t| {
         let elapsed = now.saturating_duration_since(t);
         // Inside the wall-clock floor neither tier can expire. Avoid a second
         // tree lookup per hot block on every submit.
         if elapsed < keep {
+            if let Some(exp) = t.checked_add(keep) {
+                earliest_wall_expire = Some(earliest_wall_expire.map_or(exp, |cur| cur.min(exp)));
+            }
             return true;
         }
         let meta = h.hot_frames.get(&b).copied().filter(|m| m.instant == t);
@@ -451,7 +503,16 @@ pub(super) fn hot_runs_in_allocs_framed(
             Some(meta) => {
                 let eff_frames = effective_keep_frames(keep_frames, meta.write_frames);
                 let frames_elapsed = frame.saturating_sub(meta.last_frame);
-                block_is_hot(elapsed, frames_elapsed, keep, eff_frames, ceiling)
+                let keep_alive = block_is_hot(elapsed, frames_elapsed, keep, eff_frames, ceiling);
+                if keep_alive {
+                    if let Some(exp) = t.checked_add(ceiling) {
+                        earliest_wall_expire = Some(earliest_wall_expire.map_or(exp, |cur| cur.min(exp)));
+                    }
+                    let exp_frame = meta.last_frame.saturating_add(eff_frames);
+                    earliest_frame_expire =
+                        Some(earliest_frame_expire.map_or(exp_frame, |cur| cur.min(exp_frame)));
+                }
+                keep_alive
             }
             None => {
                 // Entry was inserted directly into `h.hot` without matching frame metadata:
@@ -470,6 +531,9 @@ pub(super) fn hot_runs_in_allocs_framed(
         }
         alive
     });
+    if h.hot.len() != hot_before {
+        h.version = h.version.wrapping_add(1);
+    }
     if evicted_one_shot {
         prune_recent_evicted(&mut h.recent_evicted_one_shot, now);
     }
@@ -509,7 +573,32 @@ pub(super) fn hot_runs_in_allocs_framed(
             j += 1;
         }
     }
-    (runs, h.hot.len())
+    (runs, h.hot.len(), earliest_wall_expire, earliest_frame_expire)
+}
+
+/// Pure core of `hot_runs` with optional underlying `VirtualAlloc` bounds (`alloc_regions`) and
+/// frame-aware TTL (`keep`, `keep_frames`, `max_keep`): updates known blocks without
+/// reallocating/hashing in steady state, expires cold blocks past BOTH `keep` and `keep_frames`
+/// (or past `max_keep`), and returns coalesced runs bridging gaps up to `gap` within the same
+/// watched range OR across adjacent `WATCH_GAP`-split ranges that belong to the same `VirtualAlloc`
+/// allocation (never crossing an allocation boundary), plus the live hot-block count.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn hot_runs_in_allocs_framed(
+    h: &mut HotBlocks,
+    ranges: &Arc<Vec<(usize, usize)>>,
+    alloc_regions: &[(usize, usize)],
+    now: std::time::Instant,
+    frame: u64,
+    keep: std::time::Duration,
+    keep_frames: u64,
+    max_keep: std::time::Duration,
+    gap: usize,
+) -> (Vec<(usize, usize)>, usize) {
+    let (runs, hot_now, _, _) =
+        hot_runs_in_allocs_framed_tracked(h, ranges, alloc_regions, now, frame, keep, keep_frames, max_keep, gap);
+    h.plan_cache = None;
+    (runs, hot_now)
 }
 
 /// Pure core of `hot_runs` with wall-clock-only expiry (`keep_frames = 0`).
@@ -543,6 +632,9 @@ pub(super) fn hot_runs_in(
 /// (e.g., when `Uma::watch_regions()` changes driver watch segments under an unchanged `res_gen`).
 fn update_alloc_regions_monotonic(h: &mut HotBlocks, res_gen: u64, allocs: Vec<(usize, usize)>) {
     if h.alloc_regions_gen.is_none_or(|cur| res_gen >= cur) {
+        if h.alloc_regions_gen != Some(res_gen) || h.alloc_regions != allocs {
+            h.version = h.version.wrapping_add(1);
+        }
         h.alloc_regions_gen = Some(res_gen);
         h.alloc_regions = allocs;
     }
@@ -748,43 +840,93 @@ pub(super) fn alloc_regions_snapshot() -> Vec<(usize, usize)> {
     h.alloc_regions.clone()
 }
 
+/// Compute or reuse `h.plan_cache` for `(ranges, now, frame, params)`. Fast-path hits return an
+/// `Arc::clone` without walking `h.hot`, `bounded_watch_runs`, or `group_runs_by_alloc`.
+fn cached_hot_runs_with_groups_in(
+    h: &mut HotBlocks,
+    ranges: &Arc<Vec<(usize, usize)>>,
+    now: std::time::Instant,
+    frame: u64,
+    params: HotPlanParams,
+) -> Arc<HotRunPlan> {
+    let ranges_match = h.ranges.as_ref().is_some_and(|r| Arc::ptr_eq(r, ranges));
+    if ranges_match {
+        if let Some(cached) = h.plan_cache.as_ref() {
+            let wall_ok = cached.next_expire_check_at.is_none_or(|exp| now < exp);
+            let frame_ok = cached.next_expire_frame.is_none_or(|exp_f| frame < exp_f);
+            if cached.version == h.version
+                && cached.alloc_regions_gen == h.alloc_regions_gen
+                && cached.params == params
+                && cached.plan.hot_now == h.hot.len()
+                && wall_ok
+                && frame_ok
+            {
+                return Arc::clone(&cached.plan);
+            }
+        }
+    }
+    let allocs = std::mem::take(&mut h.alloc_regions);
+    let gap = density_gap(params.gap_cap, h.hot.len(), h.known.len(), params.adaptive);
+    let (runs, hot_now, earliest_wall_expire, earliest_frame_expire) =
+        hot_runs_in_allocs_framed_tracked(
+            h,
+            ranges,
+            &allocs,
+            now,
+            frame,
+            params.keep,
+            params.keep_frames,
+            params.max_keep,
+            gap,
+        );
+    let runs = bounded_watch_runs(runs, &h.hot, params.cut_budget);
+    let alloc_groups = group_runs_by_alloc(&runs, &allocs);
+    let covered = runs.iter().map(|r| r.1).sum();
+    h.alloc_regions = allocs;
+    let plan = Arc::new(HotRunPlan { runs, hot_now, alloc_groups, covered });
+    let tick = HOT_PLAN_EXPIRE_TICK.min(params.keep);
+    let tick_floor = now.checked_add(tick);
+    let next_expire_check_at =
+        earliest_wall_expire.map(|exp| tick_floor.map_or(exp, |floor| exp.max(floor)));
+    h.plan_cache = Some(CachedHotPlan {
+        version: h.version,
+        alloc_regions_gen: h.alloc_regions_gen,
+        params,
+        next_expire_check_at,
+        next_expire_frame: earliest_frame_expire,
+        plan: Arc::clone(&plan),
+    });
+    plan
+}
+
 /// The hot blocks of `ranges` as runs, each strictly inside one OS `VirtualAlloc` allocation (a
 /// write-watch call covers one allocation), how many blocks are hot, and contiguous per-allocation
-/// index groups over `runs` for contention-free parallel `GetWriteWatch` dispatch.
+/// index groups over `runs` for contention-free parallel `GetWriteWatch` dispatch. Reuses the
+/// cached plan on steady-state submits when neither hot-block membership nor expiry bounds moved.
 pub(super) fn hot_runs_with_groups_at(
     ranges: &Arc<Vec<(usize, usize)>>,
     now: std::time::Instant,
     frame: u64,
-) -> (Vec<(usize, usize)>, usize, Vec<std::ops::Range<usize>>) {
+) -> Arc<HotRunPlan> {
     let res_gen = crate::hle::kernelx::graphics_reservations_gen();
     let keep = hot_for();
     let keep_frames = hot_frames();
     let max_keep = max_hot_for(keep);
-    let gap = hot_gap();
-    let adaptive = adaptive_watch_gap();
+    let params = HotPlanParams {
+        keep,
+        keep_frames,
+        max_keep,
+        gap_cap: hot_gap(),
+        adaptive: adaptive_watch_gap(),
+        cut_budget: watch_cut_budget(),
+    };
     {
         let mut g = HOT.lock().unwrap();
         if let Some(h) = g.as_mut() {
             if h.alloc_regions_gen == Some(res_gen)
                 && h.ranges.as_ref().is_some_and(|r| Arc::ptr_eq(r, ranges))
             {
-                let allocs = std::mem::take(&mut h.alloc_regions);
-                let gap = density_gap(gap, h.hot.len(), h.known.len(), adaptive);
-                let (runs, hot_now) = hot_runs_in_allocs_framed(
-                    h,
-                    ranges,
-                    &allocs,
-                    now,
-                    frame,
-                    keep,
-                    keep_frames,
-                    max_keep,
-                    gap,
-                );
-                let runs = bounded_watch_runs(runs, &h.hot, watch_cut_budget());
-                let groups = group_runs_by_alloc(&runs, &allocs);
-                h.alloc_regions = allocs;
-                return (runs, hot_now, groups);
+                return cached_hot_runs_with_groups_in(h, ranges, now, frame, params);
             }
         }
     }
@@ -796,23 +938,7 @@ pub(super) fn hot_runs_with_groups_at(
     let mut g = HOT.lock().unwrap();
     let h = g.get_or_insert_with(HotBlocks::default);
     update_alloc_regions_monotonic(h, res_gen, allocs);
-    let active = std::mem::take(&mut h.alloc_regions);
-    let gap = density_gap(gap, h.hot.len(), h.known.len(), adaptive);
-    let (runs, hot_now) = hot_runs_in_allocs_framed(
-        h,
-        ranges,
-        &active,
-        now,
-        frame,
-        keep,
-        keep_frames,
-        max_keep,
-        gap,
-    );
-    let runs = bounded_watch_runs(runs, &h.hot, watch_cut_budget());
-    let groups = group_runs_by_alloc(&runs, &active);
-    h.alloc_regions = active;
-    (runs, hot_now, groups)
+    cached_hot_runs_with_groups_in(h, ranges, now, frame, params)
 }
 
 /// The hot blocks of `ranges` as runs, each strictly inside one OS `VirtualAlloc` allocation (a
@@ -822,8 +948,8 @@ pub(super) fn hot_runs_at(
     now: std::time::Instant,
     frame: u64,
 ) -> (Vec<(usize, usize)>, usize) {
-    let (runs, hot_now, _) = hot_runs_with_groups_at(ranges, now, frame);
-    (runs, hot_now)
+    let plan = hot_runs_with_groups_at(ranges, now, frame);
+    (plan.runs.clone(), plan.hot_now)
 }
 
 /// Snapshot sorted `HOT_BLOCK` bases in `h` that are freshly hot across BOTH wall-time and
@@ -1018,6 +1144,9 @@ pub(super) fn promote_walk_blocks_at(
                 h.hot_frames.insert(b, HotFrameMeta { instant: next_t, last_frame, write_frames });
             }
         }
+    }
+    if promoted > 0 {
+        h.version = h.version.wrapping_add(1);
     }
     promoted
 }
@@ -1535,5 +1664,79 @@ mod hot_alloc_coalesce_tests {
             recent.contains_key(&((RECENT_EVICTED_MAX + 499) * HOT_BLOCK)),
             "newest entries must be retained"
         );
+    }
+
+    #[test]
+    fn cached_hot_run_plan_reuses_arc_on_steady_submits_and_invalidates_on_mutation_or_expiry() {
+        use std::time::{Duration, Instant};
+
+        let m = 1usize << 20;
+        let base = 0xB_0000_0000usize;
+        let b0 = base;
+        let b1 = base + 4 * m;
+        let b2 = base + 8 * m;
+        let ranges = Arc::new(vec![(b0, HOT_BLOCK), (b1, HOT_BLOCK), (b2, HOT_BLOCK)]);
+        let keep = Duration::from_millis(500);
+        let params = HotPlanParams {
+            keep,
+            keep_frames: 4,
+            max_keep: Duration::from_millis(2000),
+            gap_cap: 2 * m,
+            adaptive: false,
+            cut_budget: DEFAULT_WATCH_EXTRA_CALLS,
+        };
+
+        let t0 = Instant::now();
+        let mut hb = HotBlocks::default();
+        update_alloc_regions_monotonic(&mut hb, 1, vec![(base, 16 * m)]);
+
+        // Initial query populates `ranges` / `known` (all 3 blocks seeded at t0) and caches plan.
+        let p0 = cached_hot_runs_with_groups_in(&mut hb, &ranges, t0, 1, params);
+        assert_eq!(p0.hot_now, 3);
+        assert_eq!(p0.runs, vec![(b0, HOT_BLOCK), (b1, HOT_BLOCK), (b2, HOT_BLOCK)]);
+        assert_eq!(p0.covered, 3 * HOT_BLOCK);
+        assert_eq!(p0.alloc_groups, vec![0..3]);
+
+        // Repeated queries before expiry (and even refreshing an already-hot block forward via
+        // `keep_hot_in_at`) MUST reuse the exact cached `Arc<HotRunPlan>` with zero rebuild.
+        let p1 = cached_hot_runs_with_groups_in(&mut hb, &ranges, t0 + Duration::from_millis(100), 2, params);
+        assert!(Arc::ptr_eq(&p0, &p1), "steady-state submit without mutation must hit plan_cache");
+
+        keep_hot_in_at(&mut hb, &[b0 + 0x1000], t0 + Duration::from_millis(120), 2);
+        keep_hot_in_at(&mut hb, &[b0 + 0x2000], t0 + Duration::from_millis(140), 3); // promotes b0 to Tier 2
+        let p2 = cached_hot_runs_with_groups_in(&mut hb, &ranges, t0 + Duration::from_millis(200), 3, params);
+        assert!(Arc::ptr_eq(&p0, &p2), "refreshing already-hot block forward must still hit plan_cache");
+
+        // Crossing `t0 + keep` (500 ms) invalidates cache: b1 & b2 expire while b0 stays hot (written at 140 ms).
+        let p3 = cached_hot_runs_with_groups_in(&mut hb, &ranges, t0 + Duration::from_millis(500), 4, params);
+        assert!(!Arc::ptr_eq(&p0, &p3), "wall-clock expiry must invalidate cached plan");
+        assert_eq!(p3.hot_now, 1);
+        assert_eq!(p3.runs, vec![(b0, HOT_BLOCK)]);
+
+        // Re-promoting a cold block via `promote_walk_blocks_at` bumps `version` and invalidates immediately.
+        assert_eq!(promote_walk_blocks_at(&mut hb, &[b2], t0 + Duration::from_millis(520), 4), 1);
+        let p4 = cached_hot_runs_with_groups_in(&mut hb, &ranges, t0 + Duration::from_millis(520), 4, params);
+        assert!(!Arc::ptr_eq(&p3, &p4), "newly promoted hot block must invalidate cached plan");
+        assert_eq!(p4.hot_now, 2);
+        assert_eq!(p4.runs, vec![(b0, HOT_BLOCK), (b2, HOT_BLOCK)]);
+
+        // Updating `alloc_regions` bumps `version` and rebuilds `alloc_groups` immediately.
+        update_alloc_regions_monotonic(&mut hb, 2, vec![(base, 6 * m), (base + 6 * m, 10 * m)]);
+        let p5 = cached_hot_runs_with_groups_in(&mut hb, &ranges, t0 + Duration::from_millis(530), 4, params);
+        assert!(!Arc::ptr_eq(&p4, &p5), "alloc_regions update must invalidate cached plan");
+        assert_eq!(p5.alloc_groups, vec![0..1, 1..2]);
+
+        // Tier 2 frame expiry: at t0 + 140 + 500 = 640 ms (frame 5, delta 2 < 4), b0 survives via
+        // Tier 2 (last_frame = 3, keep_frames = 4 -> expires at frame 7); b2 expires at 1020 ms.
+        let p6 = cached_hot_runs_with_groups_in(&mut hb, &ranges, t0 + Duration::from_millis(1020), 6, params);
+        assert_eq!(p6.hot_now, 1);
+        assert_eq!(p6.runs, vec![(b0, HOT_BLOCK)]);
+        // Frame 6 still hits cache for b0; frame 7 (3 + 4) crosses `next_expire_frame` and evicts b0!
+        let p6_hit = cached_hot_runs_with_groups_in(&mut hb, &ranges, t0 + Duration::from_millis(1030), 6, params);
+        assert!(Arc::ptr_eq(&p6, &p6_hit), "Tier 2 block before expiry frame must hit cache");
+        let p7 = cached_hot_runs_with_groups_in(&mut hb, &ranges, t0 + Duration::from_millis(1040), 7, params);
+        assert!(!Arc::ptr_eq(&p6, &p7), "reaching Tier 2 expiry frame must invalidate cached plan");
+        assert_eq!(p7.hot_now, 0);
+        assert!(p7.runs.is_empty());
     }
 }
