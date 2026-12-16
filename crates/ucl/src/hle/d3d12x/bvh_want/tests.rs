@@ -14,6 +14,12 @@ fn top(va: u64, cpu: Vec<u64>, referenced: Vec<u64>, frame: u64) -> Top {
         walking: false,
         frame,
         gen: (0, 0),
+        first_valid_frame: None,
+        dirty_hits: 0,
+        attempts: 0,
+        invalidations: 0,
+        published_ranges: 0,
+        last_lag_us: 0,
     }
 }
 
@@ -483,4 +489,83 @@ fn batch_mark_written_propagates_to_shared_tops_without_waking_unrelated_backoff
 
     // `due()` should schedule only TOP_A and TOP_B, never TOP_UNRELATED.
     assert_eq!(due(&mut r), vec![TOP_A, TOP_B]);
+}
+
+/// Dirty notification arriving mid-walk must re-arm the top cleanly (`stale=true, dirty_write=true`,
+/// incremented `invalidations` and `dirty_hits`), retain valid coverage, and settle clean once the
+/// follow-up retry walk finishes without concurrent writes.
+#[test]
+fn mid_walk_dirty_notification_rearms_cleanly_and_records_telemetry() {
+    const TLAS_VA: u64 = 0xB000_0000;
+    const BLAS_VA: u64 = 0xC000_0000;
+
+    let blas = bvh::build(&[[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]], 0);
+    let inst = bvh::Instance {
+        transform: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
+        id: 1,
+        mask: 0xFF,
+        contribution: 0,
+        flags: 0,
+        blas_address: BLAS_VA,
+        blas_root: blas.root,
+        blas_bounds: blas.bounds(),
+    };
+    let mut tlas_mem = bvh::build_top(&[inst]).data;
+    tlas_mem.resize(TILE as usize, 0);
+    let mut blas_mem = blas.data;
+    blas_mem.resize(TILE as usize, 0);
+
+    let mut read = |a: u64, out: &mut [u8]| {
+        for (base, data) in [(TLAS_VA, &tlas_mem), (BLAS_VA, &blas_mem)] {
+            if a >= base && a + out.len() as u64 <= base + data.len() as u64 {
+                out.copy_from_slice(&data[(a - base) as usize..][..out.len()]);
+                return true;
+            }
+        }
+        false
+    };
+
+    let mut r = Reg::default();
+    let (w0, _) = run_view_made(&mut r, TLAS_VA, (1, 1), BOTTOMS, &mut read);
+    assert!(w0);
+    assert!(!r.tops[0].stale && r.tops[0].first_valid_frame == Some(0));
+    assert_eq!(r.tops[0].invalidations, 0);
+
+    // Begin a second walk and deliver a dirty notification to TLAS_VA while `walking == true`.
+    let (frame1, writes1) = begin_walk(&mut r, TLAS_VA).expect("begin_walk");
+    let s1 = bvh::walk_scene(&mut read, TLAS_VA, &bvh::Limits::default(), &mut |b| {
+        r.bottoms.get(&b).is_none_or(|x| x.stale)
+    });
+    mark_written(&mut r, &[TLAS_VA as usize], 0x1000);
+    let mut tiles1: Vec<(u64, u64)> = s1.top.tiles.iter().chain(s1.bottoms.iter().flat_map(|b| &b.tiles)).copied().collect();
+    let top_cpu1 = cpu_tiles_with(TLAS_VA, &s1.top.tiles, &s1.top.unreadable_tiles, |a| a);
+    let bottoms_cpu1: Vec<Vec<u64>> = s1.bottoms.iter().map(|b| cpu_tiles_with(b.base, &b.tiles, &b.unreadable_tiles, |a| a)).collect();
+    let (_, _, inv1, tt1) = finish_walk_checked(
+        &mut r,
+        TLAS_VA,
+        frame1,
+        writes1,
+        (1, 1),
+        GenChange::None,
+        42,
+        &s1,
+        top_cpu1,
+        bottoms_cpu1,
+        &mut tiles1,
+        BOTTOMS,
+    );
+    assert!(inv1, "mid-walk dirty write must invalidate the in-flight walk");
+    assert!(tiles1.is_empty(), "invalidated walk retains prior coverage without emitting torn asks");
+    assert!(r.tops[0].stale && r.tops[0].dirty_write && !r.tops[0].walking);
+    assert_eq!(r.tops[0].invalidations, 1);
+    assert_eq!(r.tops[0].dirty_hits, 1);
+    assert_eq!(r.tops[0].last_lag_us, 42);
+    assert_eq!(tt1.expect("telemetry").invalidations, 1);
+
+    // Follow-up walk scheduled via `due()` completes cleanly and clears `stale`/`dirty_write`.
+    assert_eq!(due(&mut r), vec![TLAS_VA]);
+    let (_, tiles2) = run_due_walk(&mut r, TLAS_VA, (1, 1), BOTTOMS, &mut read);
+    assert!(tiles2.contains(&(TLAS_VA, TILE)));
+    assert!(!r.tops[0].stale && !r.tops[0].dirty_write);
+    assert!(due(&mut r).is_empty());
 }

@@ -45,6 +45,45 @@ struct Top {
     /// the frame of its last walk, and `view_want::generation` then
     frame: u64,
     gen: (u64, u64),
+    /// Per-TLAS-VA diagnostic telemetry.
+    first_valid_frame: Option<u64>,
+    dirty_hits: u64,
+    attempts: u64,
+    invalidations: u64,
+    published_ranges: usize,
+    last_lag_us: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TopTelemetry {
+    va: u64,
+    first_valid_frame: Option<u64>,
+    dirty_hits: u64,
+    gen: (u64, u64),
+    attempts: u64,
+    invalidations: u64,
+    published_ranges: usize,
+    lag_us: u64,
+    just_became_valid: bool,
+}
+
+fn format_top_telemetry_line(t: &TopTelemetry) -> String {
+    let first_valid = match t.first_valid_frame {
+        Some(f) => f.to_string(),
+        None => "none".to_string(),
+    };
+    format!(
+        "D3D12.X: bvh_want top va={:#x} first_valid_frame={} dirty_hits={} gen=({},{}) attempts={} invalidations={} published_ranges={} lag_us={}",
+        t.va,
+        first_valid,
+        t.dirty_hits,
+        t.gen.0,
+        t.gen.1,
+        t.attempts,
+        t.invalidations,
+        t.published_ranges,
+        t.lag_us,
+    )
 }
 
 struct Bottom {
@@ -97,13 +136,44 @@ fn seq_after(seq: u64, since: u64) -> bool {
     diff != 0 && diff <= (u64::MAX / 2)
 }
 
-/// `UCL_BVH_WALK_SYNC=1`: run `bvh_want::frame()` synchronously on the `PresentX` thread instead
-/// of handing off to the background `ucl-bvh-walk` worker (opt-in fallback for debugging/tests).
+/// Parse `UCL_BVH_WALK_SYNC` / `UCL_BVH_WALK_ASYNC`: defaults to `true` (safe synchronous
+/// reference on `PresentX`) unless explicitly opted into async via `UCL_BVH_WALK_SYNC=0`
+/// (`false`/`off`) or `UCL_BVH_WALK_ASYNC=1` (`true`/`on`).
+fn parse_sync_walk_enabled(sync_env: Option<&str>, async_env: Option<&str>) -> bool {
+    if let Some(v) = sync_env.map(str::trim).filter(|s| !s.is_empty()) {
+        if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") {
+            return false;
+        }
+        if v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on") {
+            return true;
+        }
+    }
+    if let Some(v) = async_env.map(str::trim).filter(|s| !s.is_empty()) {
+        if v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on") {
+            return false;
+        }
+        if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") {
+            return true;
+        }
+    }
+    true
+}
+
+/// Safe default `true`: run `bvh_want::frame()` synchronously on `PresentX` until the background
+/// async worker is verified. Opt into async via `UCL_BVH_WALK_SYNC=0` or `UCL_BVH_WALK_ASYNC=1`.
 fn sync_walk_enabled() -> bool {
     static SYNC: LazyLock<bool> = LazyLock::new(|| {
-        let sync = std::env::var("UCL_BVH_WALK_SYNC").is_ok_and(|v| v.trim() == "1");
+        let sync_env = std::env::var("UCL_BVH_WALK_SYNC").ok();
+        let async_env = std::env::var("UCL_BVH_WALK_ASYNC").ok();
+        let sync = parse_sync_walk_enabled(sync_env.as_deref(), async_env.as_deref());
         if sync {
-            crate::xlog_info!("D3D12.X: UCL_BVH_WALK_SYNC=1: running BVH frame re-walks synchronously on PresentX");
+            crate::xlog_info!(
+                "D3D12.X: BVH frame re-walks running synchronously on PresentX (default safe mode; set UCL_BVH_WALK_SYNC=0 or UCL_BVH_WALK_ASYNC=1 to opt into async worker)"
+            );
+        } else {
+            crate::xlog_info!(
+                "D3D12.X: BVH async background worker opted in (ucl-bvh-walk)"
+            );
         }
         sync
     });
@@ -372,16 +442,32 @@ fn ask(tiles: &[(u64, u64)]) {
     }
 }
 
-/// Whether a walk result represents a transient incomplete read (unwritten header or unreadable
-/// tile that may become readable later) as opposed to a permanently malformed header (`bad node id`
-/// / `parent pointer out of range`) or a complete/limit-capped walk.
+/// Whether a readable structure header is freshly allocated / all-zero (uninitialized root
+/// `node == 0`, `h52 == 0`, `h56 == 0` at `level_va == va` with `nodes == 0`). Distinct from a
+/// permanently malformed nonzero root (`node != 0`), which must not retry.
+fn is_uninitialized_zero_header(r: &bvh::Reach, va: u64) -> bool {
+    r.nodes == 0
+        && r.cut == Some("bad node id")
+        && r.cut_info.is_some_and(|c| {
+            c.reason == "bad node id"
+                && c.node == 0
+                && c.h52 == 0
+                && c.h56 == 0
+                && c.level_va == va
+        })
+}
+
+/// Whether a walk result represents a transient incomplete read (unwritten all-zero header or
+/// unreadable tile that may become populated later) as opposed to a permanently malformed nonzero
+/// header (`bad node id` with nonzero root / `parent pointer out of range`) or a complete/limit-capped walk.
 ///
 /// `!r.unreadable_tiles.is_empty()` is independent transient-incomplete evidence so a box mixing a
 /// malformed sibling (which records the first cut as `"bad node id"`) with an unreadable child tile
 /// still retries without masking the first-cut diagnostic.
-fn is_transient_incomplete(r: &bvh::Reach) -> bool {
+fn is_transient_incomplete(r: &bvh::Reach, va: u64) -> bool {
     !r.unreadable_tiles.is_empty()
         || matches!(r.cut, Some("node unreadable" | "header unreadable"))
+        || is_uninitialized_zero_header(r, va)
         || (r.nodes == 0 && !matches!(r.cut, Some("bad node id" | "parent pointer out of range")))
 }
 
@@ -452,6 +538,7 @@ fn propagate_bottoms_stale(r: &mut Reg) {
         }
         if any_written {
             t.dirty_write = true;
+            t.dirty_hits = t.dirty_hits.saturating_add(1);
             t.retry_shift = 0;
             t.next_retry_frame = 0;
         }
@@ -624,9 +711,10 @@ pub fn view_made(va: u64) {
     }
 }
 
-/// Once a frame (`PresentX`): hand off stale top-level re-walks to the coalesced background
-/// `ucl-bvh-walk` worker in `<1 µs`, or fall back synchronously when `UCL_BVH_WALK_SYNC=1` or
-/// the background worker failed to spawn / exited.
+/// Once a frame (`PresentX`): run stale top-level re-walks synchronously by default (safe
+/// reference mode), or hand off to the coalesced background `ucl-bvh-walk` worker when opted in
+/// via `UCL_BVH_WALK_SYNC=0` / `UCL_BVH_WALK_ASYNC=1` (falling back synchronously if the worker
+/// failed to spawn or exited).
 pub fn frame() {
     if !on() {
         return;
@@ -640,7 +728,8 @@ pub fn frame() {
 
 fn run_due_walks_at(target_frame: u64, lag_us: u64) -> bool {
     let mut any_invalidated = false;
-    for (idx, va) in with(|r| due_at(r, target_frame)).into_iter().enumerate() {
+    let gen = view_want::generation();
+    for (idx, va) in with(|r| due_at(r, target_frame, gen)).into_iter().enumerate() {
         let lag = if idx == 0 { lag_us } else { 0 };
         if walk(va, lag) {
             any_invalidated = true;
@@ -649,7 +738,36 @@ fn run_due_walks_at(target_frame: u64, lag_us: u64) -> bool {
     any_invalidated
 }
 
-fn due_select(r: &mut Reg) -> Vec<u64> {
+fn due_select(r: &mut Reg, gen: (u64, u64)) -> Vec<u64> {
+    {
+        let Reg { tops, bottoms, bottoms_stale, .. } = r;
+        for t in tops.iter_mut() {
+            if t.walking {
+                continue;
+            }
+            match GenChange::between(t.gen, gen) {
+                GenChange::VaRemap => {
+                    for a in &t.referenced {
+                        if let Some(b) = bottoms.get_mut(a) {
+                            b.stale = true;
+                            b.dirty_write = true;
+                            *bottoms_stale = true;
+                        }
+                    }
+                    t.stale = true;
+                    t.dirty_write = true;
+                    t.retry_shift = 0;
+                    t.next_retry_frame = 0;
+                }
+                GenChange::AsksForgotten => {
+                    t.stale = true;
+                    t.retry_shift = 0;
+                    t.next_retry_frame = 0;
+                }
+                GenChange::None => {}
+            }
+        }
+    }
     propagate_bottoms_stale(r);
     let frame = r.frame;
     let mut due: Vec<(u64, u64)> = r
@@ -662,20 +780,27 @@ fn due_select(r: &mut Reg) -> Vec<u64> {
     due.into_iter().take(A_FRAME).map(|d| d.1).collect()
 }
 
-/// `frame` with the registry locked: the top levels to walk again
+/// `frame` with the registry locked and explicit generation: the top levels to walk again.
 #[cfg(test)]
-fn due(r: &mut Reg) -> Vec<u64> {
+fn due_with_gen(r: &mut Reg, gen: (u64, u64)) -> Vec<u64> {
     r.frame += 1;
-    due_select(r)
+    due_select(r, gen)
 }
 
-fn due_at(r: &mut Reg, target_frame: u64) -> Vec<u64> {
+/// `frame` with the registry locked (preserving existing tops' generation): the top levels to walk again.
+#[cfg(test)]
+fn due(r: &mut Reg) -> Vec<u64> {
+    let gen = r.tops.iter().map(|t| t.gen).max().unwrap_or((0, 0));
+    due_with_gen(r, gen)
+}
+
+fn due_at(r: &mut Reg, target_frame: u64, gen: (u64, u64)) -> Vec<u64> {
     if target_frame > r.frame {
         r.frame = target_frame;
     } else {
         r.frame = r.frame.saturating_add(1);
     }
-    due_select(r)
+    due_select(r, gen)
 }
 
 /// Before a submit, the CPU pages written (`page` bytes each): the structures walked there are
@@ -734,6 +859,7 @@ fn mark_written(r: &mut Reg, dirty: &[usize], page: u64) {
             if let Some(t) = r.tops.iter_mut().find(|t| t.va == k) {
                 t.stale = true;
                 t.dirty_write = true;
+                t.dirty_hits = t.dirty_hits.saturating_add(1);
                 t.retry_shift = 0;
                 t.next_retry_frame = 0;
             }
@@ -768,11 +894,18 @@ fn begin_walk(r: &mut Reg, va: u64) -> Option<(u64, u64)> {
             walking: false,
             frame: 0,
             gen: (0, 0),
+            first_valid_frame: None,
+            dirty_hits: 0,
+            attempts: 0,
+            invalidations: 0,
+            published_ranges: 0,
+            last_lag_us: 0,
         });
     }
     let t = r.tops.iter_mut().find(|t| t.va == va)?;
     t.walking = true;
     t.dirty_write = false;
+    t.attempts = t.attempts.saturating_add(1);
     r.active_walks = r.active_walks.saturating_add(1);
     Some((r.frame, r.writes))
 }
@@ -804,6 +937,7 @@ fn abort_walk(r: &mut Reg, va: u64) {
         t.walking = false;
         t.stale = true;
         t.dirty_write = true;
+        t.invalidations = t.invalidations.saturating_add(1);
         t.retry_shift = 0;
         t.next_retry_frame = 0;
     }
@@ -824,13 +958,14 @@ fn finish_walk(
     tiles: &mut Vec<(u64, u64)>,
     bottoms_cap: usize,
 ) -> (u64, u64) {
-    let (nodes, bottom_bytes, _) = finish_walk_checked(
+    let (nodes, bottom_bytes, _, _) = finish_walk_checked(
         r,
         va,
         frame,
         writes,
         gen,
         GenChange::None,
+        0,
         s,
         top_cpu,
         bottoms_cpu,
@@ -848,12 +983,13 @@ fn finish_walk_checked(
     writes: u64,
     gen: (u64, u64),
     gen_change: GenChange,
+    queue_lag_us: u64,
     s: &bvh::Scene,
     top_cpu: Vec<u64>,
     bottoms_cpu: Vec<Vec<u64>>,
     tiles: &mut Vec<(u64, u64)>,
     bottoms_cap: usize,
-) -> (u64, u64, bool) {
+) -> (u64, u64, bool, Option<TopTelemetry>) {
     match gen_change {
         GenChange::VaRemap => {
             // Actual GPU-view VA remap mid-walk: do NOT publish torn/remapped tiles and do NOT
@@ -861,12 +997,15 @@ fn finish_walk_checked(
             // for an immediate clean retry.
             let mut prior_nodes = 0;
             let mut prior_bottom_bytes = 0;
+            let mut telemetry = None;
             {
                 let Reg { tops, bottoms, bottoms_stale, .. } = r;
                 if let Some(t) = tops.iter_mut().find(|t| t.va == va) {
                     t.walking = false;
                     t.stale = true;
                     t.dirty_write = true;
+                    t.invalidations = t.invalidations.saturating_add(1);
+                    t.last_lag_us = queue_lag_us;
                     t.retry_shift = 0;
                     t.next_retry_frame = 0;
                     prior_nodes = t.nodes;
@@ -884,12 +1023,23 @@ fn finish_walk_checked(
                         .flat_map(|b| &b.tiles)
                         .map(|x| x.1)
                         .sum();
+                    telemetry = Some(TopTelemetry {
+                        va: t.va,
+                        first_valid_frame: t.first_valid_frame,
+                        dirty_hits: t.dirty_hits,
+                        gen: t.gen,
+                        attempts: t.attempts,
+                        invalidations: t.invalidations,
+                        published_ranges: t.published_ranges,
+                        lag_us: t.last_lag_us,
+                        just_became_valid: false,
+                    });
                 }
             }
             tiles.clear();
             end_active_walk(r);
             WATCHING.store(!r.watch.is_empty(), Ordering::Relaxed);
-            return (prior_nodes, prior_bottom_bytes, true);
+            return (prior_nodes, prior_bottom_bytes, true, telemetry);
         }
         GenChange::AsksForgotten => {
             // Ask-forget occurred mid-walk WITHOUT a VA remap: retain prior metadata, schedule
@@ -898,6 +1048,7 @@ fn finish_walk_checked(
             // coverage exists).
             let mut prior_nodes = 0;
             let mut prior_bottom_bytes = 0;
+            let mut telemetry = None;
             {
                 let Reg { tops, bottoms, bottom_map_gen, .. } = r;
                 if let Some(t) = tops.iter_mut().find(|t| t.va == va) {
@@ -906,6 +1057,8 @@ fn finish_walk_checked(
                     t.walking = false;
                     t.stale = true;
                     t.dirty_write = true;
+                    t.invalidations = t.invalidations.saturating_add(1);
+                    t.last_lag_us = queue_lag_us;
                     t.retry_shift = 0;
                     t.next_retry_frame = 0;
                     prior_nodes = t.nodes;
@@ -926,13 +1079,27 @@ fn finish_walk_checked(
                         // discovered so initial asks are not dropped, while retrying cleanly.
                         coalesce_tile_runs_in_place(tiles);
                     }
+                    if !tiles.is_empty() {
+                        t.published_ranges = tiles.len();
+                    }
+                    telemetry = Some(TopTelemetry {
+                        va: t.va,
+                        first_valid_frame: t.first_valid_frame,
+                        dirty_hits: t.dirty_hits,
+                        gen: t.gen,
+                        attempts: t.attempts,
+                        invalidations: t.invalidations,
+                        published_ranges: t.published_ranges,
+                        lag_us: t.last_lag_us,
+                        just_became_valid: false,
+                    });
                 } else {
                     tiles.clear();
                 }
             }
             end_active_walk(r);
             WATCHING.store(!r.watch.is_empty(), Ordering::Relaxed);
-            return (prior_nodes, prior_bottom_bytes, true);
+            return (prior_nodes, prior_bottom_bytes, true, telemetry);
         }
         GenChange::None => {}
     }
@@ -987,7 +1154,7 @@ fn finish_walk_checked(
     let mut any_bottom_stale = false;
     let mut any_bottom_grew = false;
     for ((b, cpu), b_missed) in s.bottoms.iter().zip(bottoms_cpu).zip(bottoms_missed) {
-        let b_incomplete = is_transient_incomplete(b);
+        let b_incomplete = is_transient_incomplete(b, b.base);
         let same_bottom_mapping = r.bottom_map_gen.get(&b.base).is_none_or(|&mg| mg == gen.0);
         let has_prior_bottom = r.bottoms.get(&b.base).is_some_and(|old| !old.tiles.is_empty());
 
@@ -1043,7 +1210,7 @@ fn finish_walk_checked(
         );
     }
 
-    let top_incomplete = is_transient_incomplete(&s.top);
+    let top_incomplete = is_transient_incomplete(&s.top, va);
     let result = {
         let Reg { tops, bottoms, bottom_map_gen, watch: w, bottoms_stale, .. } = r;
         if let Some(t) = tops.iter_mut().find(|t| t.va == va) {
@@ -1060,6 +1227,11 @@ fn finish_walk_checked(
                 }
                 t.stale = true;
                 t.dirty_write = true;
+                t.invalidations = t.invalidations.saturating_add(1);
+                t.last_lag_us = queue_lag_us;
+                if !tiles.is_empty() {
+                    t.published_ranges = tiles.len();
+                }
                 t.retry_shift = 0;
                 t.next_retry_frame = 0;
                 t.walking = false;
@@ -1074,13 +1246,26 @@ fn finish_walk_checked(
                     .flat_map(|b| &b.tiles)
                     .map(|x| x.1)
                     .sum();
-                (t.nodes, prior_bottom_bytes, true)
+                let telemetry = TopTelemetry {
+                    va: t.va,
+                    first_valid_frame: t.first_valid_frame,
+                    dirty_hits: t.dirty_hits,
+                    gen: t.gen,
+                    attempts: t.attempts,
+                    invalidations: t.invalidations,
+                    published_ranges: t.published_ranges,
+                    lag_us: t.last_lag_us,
+                    just_became_valid: false,
+                };
+                (t.nodes, prior_bottom_bytes, true, Some(telemetry))
             } else if missed && has_prior_top && !same_top_mapping {
                 // Overlapping write after a VA remap: do NOT reissue stale old-mapping ranges
                 // and do not publish torn tiles; retry cleanly.
                 tiles.clear();
                 t.stale = true;
                 t.dirty_write = true;
+                t.invalidations = t.invalidations.saturating_add(1);
+                t.last_lag_us = queue_lag_us;
                 t.retry_shift = 0;
                 t.next_retry_frame = 0;
                 t.walking = false;
@@ -1088,7 +1273,18 @@ fn finish_walk_checked(
                 if any_bottom_stale {
                     *bottoms_stale = true;
                 }
-                (0, 0, true)
+                let telemetry = TopTelemetry {
+                    va: t.va,
+                    first_valid_frame: t.first_valid_frame,
+                    dirty_hits: t.dirty_hits,
+                    gen: t.gen,
+                    attempts: t.attempts,
+                    invalidations: t.invalidations,
+                    published_ranges: t.published_ranges,
+                    lag_us: t.last_lag_us,
+                    just_became_valid: false,
+                };
+                (0, 0, true, Some(telemetry))
             } else {
                 // Partial or empty incomplete top walk on the same valid mapping: merge prior
                 // valid tiles/references with newly discovered ones and keep retry watches armed
@@ -1138,6 +1334,20 @@ fn finish_walk_checked(
                 } else {
                     (false, false, 0, 0)
                 };
+                let just_became_valid = t.first_valid_frame.is_none() && total_nodes > 0;
+                let first_valid_frame = t.first_valid_frame.or_else(|| (total_nodes > 0).then_some(frame));
+                let invalidations = if missed {
+                    t.invalidations.saturating_add(1)
+                } else {
+                    t.invalidations
+                };
+                let published_ranges = if !tiles.is_empty() {
+                    tiles.len()
+                } else {
+                    t.published_ranges
+                };
+                let dirty_hits = t.dirty_hits;
+                let attempts = t.attempts;
                 *t = Top {
                     va,
                     tiles: next_tiles,
@@ -1151,15 +1361,32 @@ fn finish_walk_checked(
                     walking: false,
                     frame,
                     gen,
+                    first_valid_frame,
+                    dirty_hits,
+                    attempts,
+                    invalidations,
+                    published_ranges,
+                    last_lag_us: queue_lag_us,
                 };
                 let bottom_bytes = known.iter().flat_map(|b| &b.tiles).map(|x| x.1).sum::<u64>();
-                (total_nodes, bottom_bytes, missed)
+                let telemetry = TopTelemetry {
+                    va: t.va,
+                    first_valid_frame: t.first_valid_frame,
+                    dirty_hits: t.dirty_hits,
+                    gen: t.gen,
+                    attempts: t.attempts,
+                    invalidations: t.invalidations,
+                    published_ranges: t.published_ranges,
+                    lag_us: t.last_lag_us,
+                    just_became_valid,
+                };
+                (total_nodes, bottom_bytes, missed, Some(telemetry))
             }
         } else {
             if any_bottom_stale {
                 *bottoms_stale = true;
             }
-            (0, 0, missed)
+            (0, 0, missed, None)
         }
     };
     end_active_walk(r);
@@ -1217,8 +1444,21 @@ fn walk(va: u64, queue_lag_us: u64) -> bool {
     let cpu_tiles_us = u64::try_from(cpu_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
 
     let finish_t0 = Instant::now();
-    let (nodes, bottom_bytes, invalidated) = with(|r| {
-        finish_walk_checked(r, va, frame, writes, gen_after, gen_change, &s, top_cpu, bottoms_cpu, &mut tiles, BOTTOMS)
+    let (nodes, bottom_bytes, invalidated, top_telemetry) = with(|r| {
+        finish_walk_checked(
+            r,
+            va,
+            frame,
+            writes,
+            gen_after,
+            gen_change,
+            queue_lag_us,
+            &s,
+            top_cpu,
+            bottoms_cpu,
+            &mut tiles,
+            BOTTOMS,
+        )
     });
     guard.finished = true;
     drop(guard);
@@ -1228,6 +1468,12 @@ fn walk(va: u64, queue_lag_us: u64) -> bool {
     ask(&tiles);
     let ask_us = u64::try_from(ask_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
     let total_us = u64::try_from(total_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+
+    if let Some(tt) = top_telemetry {
+        if tt.just_became_valid || tt.attempts == 1 || tt.attempts.is_power_of_two() {
+            crate::xlog_info!("{}", format_top_telemetry_line(&tt));
+        }
+    }
 
     if let Some(c) = s.cut_info {
         static SEEN_CUTS: LazyLock<Mutex<HashSet<(u64, u64, u32, u32, u32, u64, &'static str)>>> =
@@ -1400,13 +1646,14 @@ mod bg_walk_tests {
             .map(|b| cpu_tiles_with(b.base, &b.tiles, &b.unreadable_tiles, |a| a))
             .collect();
         let gen_change = GenChange::between(gen_before, gen_after);
-        let (_, _, invalidated) = finish_walk_checked(
+        let (_, _, invalidated, _) = finish_walk_checked(
             r,
             va,
             frame,
             writes,
             gen_after,
             gen_change,
+            0,
             &s,
             top_cpu,
             bottoms_cpu,
@@ -1622,7 +1869,7 @@ mod bg_walk_tests {
                 false,
                 || spawn_worker_thread("ucl-bvh-walk-test", || {}),
                 |target_frame| {
-                    for va in due_at(&mut r, target_frame) {
+                    for va in due_at(&mut r, target_frame, (1, 1)) {
                         let (tiles, inv) = walk_with_mid_hook(&mut r, va, (1, 1), (1, 1), &mut read, |_| {});
                         assert!(!inv);
                         published1.extend(tiles);
@@ -1644,7 +1891,7 @@ mod bg_walk_tests {
             false,
             || panic!("failed worker must stay safely in sync fallback"),
             |target_frame| {
-                for va in due_at(&mut r, target_frame) {
+                for va in due_at(&mut r, target_frame, (1, 1)) {
                     let (tiles, inv) = walk_with_mid_hook(&mut r, va, (1, 1), (1, 1), &mut read, |_| {});
                     assert!(!inv);
                     published2.extend(tiles);
@@ -1699,7 +1946,7 @@ mod bg_walk_tests {
             false,
             || panic!("exited worker must fall back synchronously instead of enqueuing"),
             |target_frame| {
-                for va in due_at(&mut r, target_frame) {
+                for va in due_at(&mut r, target_frame, (1, 1)) {
                     let (tiles, inv) = walk_with_mid_hook(&mut r, va, (1, 1), (1, 1), &mut read, |_| {});
                     assert!(!inv);
                     published3.extend(tiles);
@@ -2082,5 +2329,217 @@ mod bg_walk_tests {
         );
         assert!(r.tops[0].stale && r.tops[0].dirty_write);
         assert!(r.bottoms[&BLAS_1].stale, "cached referenced BLAS must be invalidated on VA remap");
+    }
+
+    #[test]
+    fn zero_root_tlas_recovers_via_coalesced_frame_worker_backoff_without_dirty_notification() {
+        const TLAS_VA: u64 = 0x1E00_0000;
+        const BLAS_VA: u64 = 0x2E00_0000;
+        let (valid_tlas, blas_mem) = build_tlas_and_blas(BLAS_VA);
+
+        struct SharedMem {
+            reg: Reg,
+            tlas: Vec<u8>,
+            blas: Vec<u8>,
+        }
+        fn run_one_walk(sm: &mut SharedMem, va: u64, lag_us: u64) -> (Vec<(u64, u64)>, Option<TopTelemetry>) {
+            let (frame, writes, fresh) = begin_walk_with_fresh(&mut sm.reg, va, 1).expect("begin_walk");
+            let tlas_copy = sm.tlas.clone();
+            let blas_copy = sm.blas.clone();
+            let mut read = |a: u64, out: &mut [u8]| {
+                for (base, data) in [(TLAS_VA, &tlas_copy), (BLAS_VA, &blas_copy)] {
+                    if a >= base && a + out.len() as u64 <= base + data.len() as u64 {
+                        out.copy_from_slice(&data[(a - base) as usize..][..out.len()]);
+                        return true;
+                    }
+                }
+                false
+            };
+            let s = bvh::walk_scene(&mut read, va, &bvh::Limits::default(), &mut |b| !fresh.contains(&b));
+            let mut tiles: Vec<(u64, u64)> = s
+                .top
+                .tiles
+                .iter()
+                .chain(s.bottoms.iter().flat_map(|b| &b.tiles))
+                .copied()
+                .collect();
+            let top_cpu = cpu_tiles_with(va, &s.top.tiles, &s.top.unreadable_tiles, |a| a);
+            let bottoms_cpu: Vec<Vec<u64>> = s
+                .bottoms
+                .iter()
+                .map(|b| cpu_tiles_with(b.base, &b.tiles, &b.unreadable_tiles, |a| a))
+                .collect();
+            let (_, _, _, tt) = finish_walk_checked(
+                &mut sm.reg,
+                va,
+                frame,
+                writes,
+                (1, 1),
+                GenChange::None,
+                lag_us,
+                &s,
+                top_cpu,
+                bottoms_cpu,
+                &mut tiles,
+                BOTTOMS,
+            );
+            (tiles, tt)
+        }
+
+        let shared = Arc::new(Mutex::new(SharedMem {
+            reg: Reg::default(),
+            tlas: vec![0u8; TILE as usize],
+            blas: blas_mem,
+        }));
+
+        // 1. Initial walk on frame 0 sees readable all-zero TLAS header: MUST be transient-incomplete
+        //    with backoff scheduled for frame 1 (`first_valid_frame == None`, `dirty_write == false`).
+        {
+            let mut sm = shared.lock().unwrap();
+            let (tiles0, tt0) = run_one_walk(&mut sm, TLAS_VA, 0);
+            assert!(covers_tile(&tiles0, TLAS_VA));
+            assert!(!covers_tile(&tiles0, BLAS_VA));
+            let top = sm.reg.tops.iter().find(|t| t.va == TLAS_VA).unwrap();
+            assert!(top.stale && !top.dirty_write, "all-zero header must arm timed retry without dirty_write");
+            assert_eq!(top.retry_shift, 1);
+            assert_eq!(top.next_retry_frame, 1);
+            assert_eq!(top.first_valid_frame, None);
+            let tt0 = tt0.expect("telemetry emitted");
+            assert!(!tt0.just_became_valid);
+            assert_eq!(tt0.attempts, 1);
+            assert!(format_top_telemetry_line(&tt0).contains("first_valid_frame=none"));
+        }
+
+        // 2. Drive timed backoff retries through `FrameWorker` with NO dirty notification.
+        let worker = Arc::new(FrameWorker::new());
+        let (done_tx, done_rx) = mpsc::channel::<(u64, Vec<(u64, u64)>, Option<TopTelemetry>)>();
+        let w_bg = worker.clone();
+        let s_bg = shared.clone();
+        let handle = std::thread::spawn(move || {
+            while let Some((target_frame, lag_us)) = w_bg.take_pending_blocking() {
+                let mut sm = s_bg.lock().unwrap();
+                let due_vas = due_at(&mut sm.reg, target_frame, (1, 1));
+                let mut asked = Vec::new();
+                let mut last_tt = None;
+                for va in due_vas {
+                    let (t, tt) = run_one_walk(&mut sm, va, lag_us);
+                    asked.extend(t);
+                    last_tt = tt;
+                }
+                done_tx.send((target_frame, asked, last_tt)).unwrap();
+            }
+        });
+
+        // Frame 1: still all-zero -> retries once and backs off (`retry_shift == 2`, `next_retry_frame == 3`).
+        worker.notify_frame(1);
+        let (f1, asked1, _) = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(f1, 1);
+        assert!(!covers_tile(&asked1, BLAS_VA));
+        {
+            let sm = shared.lock().unwrap();
+            let top = sm.reg.tops.iter().find(|t| t.va == TLAS_VA).unwrap();
+            assert!(top.stale && !top.dirty_write);
+            assert_eq!(top.retry_shift, 2);
+            assert_eq!(top.next_retry_frame, 3);
+            assert_eq!(top.attempts, 2);
+            assert_eq!(top.first_valid_frame, None);
+        }
+
+        // Frame 2: backoff skips walk.
+        worker.notify_frame(2);
+        let (f2, asked2, tt2) = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(f2, 2);
+        assert!(asked2.is_empty() && tt2.is_none(), "backoff must skip frame 2");
+
+        // Populate valid TLAS+BLAS on the same mapping with NO `mark_written` call!
+        shared.lock().unwrap().tlas = valid_tlas;
+
+        // Frame 3 (backoff eligible): worker wakes, discovers valid TLAS + BLAS, publishes both!
+        worker.notify_frame(3);
+        let (f3, asked3, tt3) = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(f3, 3);
+        assert!(covers_tile(&asked3, TLAS_VA), "TLAS tile must be published");
+        assert!(covers_tile(&asked3, BLAS_VA), "BLAS tile must be asked on first valid retry");
+        let tt3 = tt3.expect("telemetry on recovery");
+        assert!(tt3.just_became_valid);
+        assert_eq!(tt3.first_valid_frame, Some(3));
+        assert_eq!(tt3.dirty_hits, 0);
+        assert_eq!(tt3.attempts, 3);
+        assert_eq!(tt3.invalidations, 0);
+        assert!(tt3.published_ranges >= 2);
+        let line = format_top_telemetry_line(&tt3);
+        assert!(line.contains("first_valid_frame=3") && line.contains("dirty_hits=0") && line.contains("gen=(1,1)"));
+
+        {
+            let mut sm = shared.lock().unwrap();
+            let top = sm.reg.tops.iter().find(|t| t.va == TLAS_VA).unwrap();
+            assert!(!top.stale && !top.dirty_write && top.retry_shift == 0);
+            assert!(due_at(&mut sm.reg, 4, (1, 1)).is_empty(), "clean top must not retry further");
+        }
+
+        worker.shutdown();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn due_select_rearms_on_va_remap_and_ask_forget_without_second_view_made() {
+        const TLAS_VA: u64 = 0x1F00_0000;
+        const BLAS_VA: u64 = 0x2F00_0000;
+        let (t_mem, b_mem) = build_tlas_and_blas(BLAS_VA);
+        let mut read = |a: u64, out: &mut [u8]| {
+            for (base, data) in [(TLAS_VA, &t_mem), (BLAS_VA, &b_mem)] {
+                if a >= base && a + out.len() as u64 <= base + data.len() as u64 {
+                    out.copy_from_slice(&data[(a - base) as usize..][..out.len()]);
+                    return true;
+                }
+            }
+            false
+        };
+
+        let mut r = Reg::default();
+        let (_, inv0) = walk_with_mid_hook(&mut r, TLAS_VA, (1, 1), (1, 1), &mut read, |_| {});
+        assert!(!inv0);
+        assert!(!r.tops[0].stale && !r.bottoms[&BLAS_VA].stale);
+        assert!(due_with_gen(&mut r, (1, 1)).is_empty(), "same generation needs no re-walk");
+
+        // 1. Ask-forget (`gen.1`: 1 -> 2) WITHOUT calling `view_made`: `due_select` MUST re-arm
+        //    the top so the walk reissues both TLAS and cached BLAS ranges cleanly.
+        let scheduled_forget = due_with_gen(&mut r, (1, 2));
+        assert_eq!(scheduled_forget, vec![TLAS_VA], "ask-forget must re-arm top in due_select");
+        assert!(r.tops[0].stale);
+        assert!(!r.bottoms[&BLAS_VA].stale, "ask-forget without VA remap keeps cached BLAS valid");
+
+        let (tiles_forget, inv_forget) =
+            walk_with_mid_hook(&mut r, TLAS_VA, (1, 2), (1, 2), &mut read, |_| {});
+        assert!(!inv_forget);
+        assert!(covers_tile(&tiles_forget, TLAS_VA) && covers_tile(&tiles_forget, BLAS_VA));
+        assert!(!r.tops[0].stale && r.tops[0].gen == (1, 2));
+        assert!(due_with_gen(&mut r, (1, 2)).is_empty());
+
+        // 2. VA remap (`gen.0`: 1 -> 2) WITHOUT calling `view_made`: `due_select` MUST mark
+        //    referenced bottoms stale + dirty_write and re-arm top for immediate clean revalidation.
+        let scheduled_remap = due_with_gen(&mut r, (2, 2));
+        assert_eq!(scheduled_remap, vec![TLAS_VA], "VA remap must re-arm top in due_select");
+        assert!(r.tops[0].stale && r.tops[0].dirty_write);
+        assert!(r.bottoms[&BLAS_VA].stale && r.bottoms[&BLAS_VA].dirty_write);
+
+        let (tiles_remap, inv_remap) =
+            walk_with_mid_hook(&mut r, TLAS_VA, (2, 2), (2, 2), &mut read, |_| {});
+        assert!(!inv_remap);
+        assert!(covers_tile(&tiles_remap, TLAS_VA) && covers_tile(&tiles_remap, BLAS_VA));
+        assert!(!r.tops[0].stale && !r.bottoms[&BLAS_VA].stale && r.tops[0].gen == (2, 2));
+        assert!(due_with_gen(&mut r, (2, 2)).is_empty());
+    }
+
+    #[test]
+    fn sync_walk_defaults_true_and_async_opt_in_env_works() {
+        assert!(parse_sync_walk_enabled(None, None), "default must be safe synchronous mode");
+        assert!(parse_sync_walk_enabled(Some("1"), None));
+        assert!(parse_sync_walk_enabled(Some("true"), Some("1")), "explicit SYNC=true wins");
+        assert!(!parse_sync_walk_enabled(Some("0"), None), "UCL_BVH_WALK_SYNC=0 opts into async");
+        assert!(!parse_sync_walk_enabled(Some("off"), None));
+        assert!(!parse_sync_walk_enabled(None, Some("1")), "UCL_BVH_WALK_ASYNC=1 opts into async");
+        assert!(!parse_sync_walk_enabled(None, Some("true")));
+        assert!(parse_sync_walk_enabled(None, Some("0")));
     }
 }
