@@ -1087,6 +1087,9 @@ unsafe fn before_execute_locked_with_writes(
     tracked_writes: &[(usize, usize)],
 ) -> (PreparationOutcome, Option<TrackedWriteGuard>) {
     let is_global = std::ptr::eq(state_lock, &STATE);
+    if is_global {
+        super::super::real::register_sparse_submit_verifier(verify_or_rewait_before_execute_raw);
+    }
     let mut metric_runs = look.is_some().then_some(MetricRunTracker::Fresh);
     'prepare: loop {
     let t_started = t0.map(|_| std::time::Instant::now());
@@ -1206,6 +1209,9 @@ unsafe fn before_execute_locked_with_writes(
     };
     let pending_prio = s.take_pending_priority_heaps();
     if outcome != PreparationOutcome::Ready || !s.uploads_ordered {
+        if is_global && !s.uploads_ordered {
+            super::super::real::set_sparse_uploads_unordered(true);
+        }
         let final_outcome = if outcome == PreparationOutcome::Ready {
             PreparationOutcome::ExecutedUntracked
         } else {
@@ -1224,6 +1230,14 @@ unsafe fn before_execute_locked_with_writes(
     let value = s.value;
     let generation = s.generation;
     let link_epoch = s.link_epoch;
+    let handoff_gate = s.handoff_gate();
+    let remap_gen = super::super::real::current_sparse_remap_gen();
+    if is_global {
+        super::super::real::set_sparse_uploads_unordered(false);
+    }
+    // Arm the production sparse submission consumer guard STILL UNDER `STATE` so no concurrent
+    // parked migration poll can commit between capturing `value` (`V`) and final `Execute`.
+    super::super::real::note_sparse_prepared_for_submit(q, handoff_gate, remap_gen, value);
     let tracked_guard = if s.page_views.is_some() && !tracked_writes.is_empty() {
         s.register_in_flight_writes(tracked_writes, link_epoch)
     } else {
@@ -1250,6 +1264,7 @@ unsafe fn before_execute_locked_with_writes(
             res
         });
         if waited.is_err() {
+            super::super::real::disarm_sparse_prepared_for_submit(q);
             drop(tracked_guard);
             let mut g = state_lock.lock().unwrap();
             if let Some(s) = g.as_mut().filter(|s| s.fence.as_raw() == fence.as_raw() && s.waited.get(&q) == Some(&value)) {
@@ -1270,6 +1285,105 @@ unsafe fn before_execute_locked_with_writes(
     note_transfer_metrics_tracker(look.as_deref_mut(), metric_runs.as_ref());
     return (PreparationOutcome::Ready, tracked_guard);
     }
+}
+
+/// Final submission-turn sparse remap/ordering verification invoked from `real.rs` strictly inside
+/// `queue_submit::with(q)` BEFORE native `ExecuteCommandLists`.
+///
+/// Lock order: caller holds `queue_submit(q)`. This verifier NEVER acquires `WAIT_GATES`,
+/// `UPLOAD_STATE_LIFETIME`, or `UPLOAD_GATE`; it acquires `state_lock` briefly (`queue_submit(q)
+/// -> STATE`) and drops `state_lock` before issuing re-entrant `issue_wait` on `queue`.
+///
+/// - If `!s.uploads_ordered`: fails closed (`false`) so native `ExecuteCommandLists` is aborted.
+/// - If a sparse pool compaction/migration committed after preparation (`cur_global_gen !=
+///   prepared_remap_gen`, `s.free.remap_gen != 0 && s.free.remap_gen != prepared_remap_gen`, or
+///   `s.free.last_remap_val > prepared_val`), reserves and issues a covering GPU `Wait(Vnew)` on
+///   `queue`. On `Wait` failure, rolls back `s.waited[q]` to its prior value and returns `false`.
+pub(super) unsafe fn verify_or_rewait_before_execute_with(
+    state_lock: &Mutex<Option<State>>,
+    queue: &ID3D12CommandQueue,
+    prepared_remap_gen: u64,
+    prepared_val: u64,
+    mut issue_wait: impl FnMut(&ID3D12CommandQueue, &ID3D12Fence, u64) -> bool,
+) -> bool {
+    let is_global = std::ptr::eq(state_lock, &STATE);
+    let q = queue.as_raw() as usize;
+    let cur_global_gen = super::super::real::current_sparse_remap_gen();
+    let (wait, generation, link_epoch, current_val, new_gen) = {
+        let mut g = state_lock.lock().unwrap();
+        let Some(s) = g.as_mut() else {
+            return !(is_global && super::super::real::sparse_uploads_unordered());
+        };
+        if !s.serves_queue(queue) {
+            return true;
+        }
+        if !s.uploads_ordered {
+            if is_global {
+                super::super::real::set_sparse_uploads_unordered(true);
+            }
+            return false;
+        }
+        let remap_changed = cur_global_gen != prepared_remap_gen
+            || (s.free.remap_gen != 0 && s.free.remap_gen != prepared_remap_gen)
+            || s.free.last_remap_val > prepared_val;
+        let value = s.value;
+        let generation = s.generation;
+        let link_epoch = s.link_epoch;
+        let new_gen = cur_global_gen.max(s.free.remap_gen);
+        if !remap_changed && s.waited.get(&q).copied().unwrap_or(0) >= value {
+            if is_global {
+                super::super::real::update_sparse_prepared_for_submit(q, new_gen, value);
+            }
+            return true;
+        }
+        let previous = s.waited.get(&q).copied();
+        let wait = reserve_queue_wait(&mut s.waited, q, value)
+            .then(|| (s.fence.clone(), value, previous));
+        (wait, generation, link_epoch, value, new_gen)
+    };
+    if let Some((fence, value, previous)) = wait {
+        if !issue_wait(queue, &fence, value) {
+            let mut g = state_lock.lock().unwrap();
+            if let Some(s) = g.as_mut().filter(|s| {
+                s.fence.as_raw() == fence.as_raw() && s.waited.get(&q) == Some(&value)
+            }) {
+                rollback_queue_wait(&mut s.waited, q, value, previous);
+            }
+            return false;
+        }
+        record_ran_behind(q, generation, value, link_epoch);
+        super::super::list_x::note_internal_wait(q, "sparse pool compaction rewait", &fence, value);
+    }
+    if is_global {
+        super::super::real::update_sparse_prepared_for_submit(q, new_gen, current_val);
+    }
+    true
+}
+
+pub(super) unsafe fn verify_or_rewait_before_execute_in(
+    state_lock: &Mutex<Option<State>>,
+    queue: &ID3D12CommandQueue,
+    prepared_remap_gen: u64,
+    prepared_val: u64,
+) -> bool {
+    verify_or_rewait_before_execute_with(
+        state_lock,
+        queue,
+        prepared_remap_gen,
+        prepared_val,
+        |q, fence, val| super::super::real::native_queue_wait(q, fence, val).is_ok(),
+    )
+}
+
+unsafe fn verify_or_rewait_before_execute_raw(
+    queue_raw: *mut c_void,
+    prepared_remap_gen: u64,
+    prepared_val: u64,
+) -> bool {
+    let Some(queue) = ID3D12CommandQueue::from_raw_borrowed(&queue_raw) else {
+        return false;
+    };
+    verify_or_rewait_before_execute_in(&STATE, queue, prepared_remap_gen, prepared_val)
 }
 
 impl State {

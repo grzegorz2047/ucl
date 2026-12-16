@@ -1316,3 +1316,238 @@ fn compaction_post_swap_signal_failure_latches_unordered_and_forces_sync_recover
         "TilePool::drop must release COMPACTION_SYNC_UNORDERED_COUNT"
     );
 }
+
+#[test]
+fn post_swap_signal_and_drain_failures_block_all_executes_until_ordered_recovery() {
+    let _vram = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    let pool_pages = 4u32;
+
+    // Verify the production `VRAM_COMPACTION_HANDOFF_GATE` consumer guard blocks compaction
+    // snapshots while a title submission is in the preparation -> Execute handoff window.
+    {
+        let prod_guard = super::super::super::real::VRAM_COMPACTION_HANDOFF_GATE.begin_consumer_handoff();
+        assert!(
+            super::super::super::real::VRAM_COMPACTION_HANDOFF_GATE.try_snapshot().is_none(),
+            "production consumer handoff guard must block compaction snapshots while held"
+        );
+        drop(prod_guard);
+    }
+
+    let mut pool = TilePool::with_coarse_reserve(0);
+    pool.add_heap_at(0, pool_pages, true);
+    pool.add_heap_at(1, pool_pages, true);
+    let src_tiles = pool
+        .take_batch(pool_pages as usize, Some(0), true, now, pool_pages, || None)
+        .unwrap();
+    let dst_tiles = pool
+        .take_batch(pool_pages as usize, Some(1), true, now, pool_pages, || None)
+        .unwrap();
+
+    abort_compaction_post_swap_signal_failure(&mut pool, 0, &src_tiles, &dst_tiles);
+    assert!(pool.is_compaction_sync_unordered());
+    assert_eq!(current_submit_work_gen(), 0);
+
+    let mut pages_value = 9u64;
+    let queue_key = 0xBEEF_1001usize;
+    let mut waited: HashMap<usize, u64> = HashMap::new();
+    waited.insert(queue_key, pages_value);
+
+    // Repeated attempts where both resignal AND private-fence drain fail MUST permit ZERO native
+    // Executes under the final submission turn and NEVER fall back to old `pages_value`.
+    let mut executes = 0usize;
+    let mut wait_calls = 0usize;
+    for _ in 0..4 {
+        let allowed = verify_pages_ordered_for_submit_with(
+            &mut pool,
+            &mut pages_value,
+            &mut waited,
+            queue_key,
+            |_| false,
+            || false,
+            |_| {
+                wait_calls += 1;
+                true
+            },
+        );
+        if allowed {
+            executes += 1;
+        }
+        assert!(!allowed, "StillUnordered must fail closed and block Execute");
+        assert!(pool.is_compaction_sync_unordered());
+        assert_eq!(pages_value, 9, "failed recovery must not advance pages_value");
+        assert_eq!(waited.get(&queue_key).copied(), Some(9));
+    }
+    assert_eq!(executes, 0, "zero Executes may proceed while post-swap sync stays unordered");
+    assert_eq!(wait_calls, 0, "unordered state must never fall back to waiting on old pages_value");
+
+    // Once resignal succeeds (`pages_value = 10`), if the covering `Wait(10)` FAILS, Execute must
+    // STILL be blocked and `waited[queue]` rolled back to `9` so the next attempt re-issues `Wait(10)`.
+    let allowed_wait_fail = verify_pages_ordered_for_submit_with(
+        &mut pool,
+        &mut pages_value,
+        &mut waited,
+        queue_key,
+        |next| next == 10,
+        || unreachable!("resignal succeeded"),
+        |val| {
+            wait_calls += 1;
+            assert_eq!(val, 10);
+            false
+        },
+    );
+    assert!(!allowed_wait_fail, "failed Wait(10) after resignal must still block Execute");
+    assert!(!pool.is_compaction_sync_unordered());
+    assert_eq!(pages_value, 10);
+    assert_eq!(wait_calls, 1);
+    assert_eq!(
+        waited.get(&queue_key).copied(),
+        Some(9),
+        "failed Wait(10) must roll back waited[queue] to prior completed value 9"
+    );
+    assert_eq!(executes, 0);
+
+    // Next attempt re-issues `Wait(10)` and finally allows Execute once Wait succeeds.
+    let allowed_ok = verify_pages_ordered_for_submit_with(
+        &mut pool,
+        &mut pages_value,
+        &mut waited,
+        queue_key,
+        |_| unreachable!("already recovered"),
+        || unreachable!("already recovered"),
+        |val| {
+            wait_calls += 1;
+            assert_eq!(val, 10);
+            true
+        },
+    );
+    if allowed_ok {
+        executes += 1;
+    }
+    assert!(allowed_ok);
+    assert_eq!(wait_calls, 2);
+    assert_eq!(waited.get(&queue_key).copied(), Some(10));
+    assert_eq!(executes, 1);
+
+    // Re-arm unordered and verify synchronous private-fence drain path: blocked while drain fails,
+    // allowed immediately once synchronous drain proves `pages.queue` finished (without needing a
+    // new `Wait` since `waited[queue] == pages_value == 10`).
+    pool.arm_compaction_sync_unordered();
+    assert!(!verify_pages_ordered_for_submit_with(
+        &mut pool,
+        &mut pages_value,
+        &mut waited,
+        queue_key,
+        |_| false,
+        || false,
+        |_| unreachable!("must not wait while StillUnordered"),
+    ));
+    assert_eq!(executes, 1);
+
+    let allowed_drained = verify_pages_ordered_for_submit_with(
+        &mut pool,
+        &mut pages_value,
+        &mut waited,
+        queue_key,
+        |_| false,
+        || true,
+        |_| unreachable!("already waited on 10 and synchronous drain proved switched mapping finished"),
+    );
+    if allowed_drained {
+        executes += 1;
+    }
+    assert!(allowed_drained);
+    assert!(!pool.is_compaction_sync_unordered());
+    assert_eq!(pages_value, 10);
+    assert_eq!(executes, 2);
+}
+
+#[test]
+fn failed_page_wait_rolls_back_reservation_and_reissues_same_fence_value() {
+    let _vram = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut pool = TilePool::with_coarse_reserve(0);
+    let queue_key = 0xBEEF_2002usize;
+    let mut waited: HashMap<usize, u64> = HashMap::new();
+
+    // Case 1: Queue had never waited before (`previous = None`); failing `Wait(7)` twice must NOT
+    // leave a false reservation in `waited[queue]`, so both attempts issue `Wait(7)` and block
+    // Execute until attempt 3 succeeds.
+    let mut pages_value = 7u64;
+    let mut seen_vals = Vec::new();
+    let mut executes = 0usize;
+    for attempt in 0..3 {
+        let should_succeed = attempt == 2;
+        let ok = verify_pages_ordered_for_submit_with(
+            &mut pool,
+            &mut pages_value,
+            &mut waited,
+            queue_key,
+            |_| unreachable!("pool is clean"),
+            || unreachable!("pool is clean"),
+            |v| {
+                seen_vals.push(v);
+                should_succeed
+            },
+        );
+        if ok {
+            executes += 1;
+        }
+        if !should_succeed {
+            assert!(!ok, "attempt {attempt}: failed Wait(7) must block Execute");
+            assert_eq!(
+                waited.get(&queue_key).copied(),
+                None,
+                "attempt {attempt}: failed Wait(7) must remove uncompleted reservation"
+            );
+        } else {
+            assert!(ok, "attempt 2: succeeded Wait(7) must allow Execute");
+            assert_eq!(waited.get(&queue_key).copied(), Some(7));
+        }
+    }
+    assert_eq!(
+        seen_vals,
+        vec![7, 7, 7],
+        "retrying the exact same fence value after Wait failure must re-issue Wait every time"
+    );
+    assert_eq!(executes, 1);
+
+    // Case 2: Queue already completed `Wait(7)` (`previous = Some(7)`); failing `Wait(12)` twice
+    // via `issue_reserved_page_wait_with` must roll back to `Some(7)` both times and re-issue
+    // `Wait(12)` on the second and third attempts.
+    let mut seen_v12 = Vec::new();
+    assert_eq!(
+        issue_reserved_page_wait_with(&mut waited, queue_key, 12, |v| {
+            seen_v12.push(v);
+            false
+        }),
+        Err(())
+    );
+    assert_eq!(waited.get(&queue_key).copied(), Some(7));
+
+    assert_eq!(
+        issue_reserved_page_wait_with(&mut waited, queue_key, 12, |v| {
+            seen_v12.push(v);
+            false
+        }),
+        Err(())
+    );
+    assert_eq!(waited.get(&queue_key).copied(), Some(7));
+
+    assert_eq!(
+        issue_reserved_page_wait_with(&mut waited, queue_key, 12, |v| {
+            seen_v12.push(v);
+            true
+        }),
+        Ok(true)
+    );
+    assert_eq!(waited.get(&queue_key).copied(), Some(12));
+    assert_eq!(seen_v12, vec![12, 12, 12]);
+
+    // Once `Wait(12)` has actually succeeded, a follow-up check for `12` is a no-op (`Ok(false)`).
+    assert_eq!(
+        issue_reserved_page_wait_with(&mut waited, queue_key, 12, |_| {
+            unreachable!("already completed Wait(12)")
+        }),
+        Ok(false)
+    );
+}

@@ -1,6 +1,9 @@
 use super::*;
 
+static POOL_COMPACTION_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 struct SparseCompactTestGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
     prev_compact: Option<bool>,
     prev_l0: Option<bool>,
     prev_cold: Option<u64>,
@@ -9,11 +12,12 @@ struct SparseCompactTestGuard {
 
 impl SparseCompactTestGuard {
     fn new(compact: Option<bool>, l0: Option<bool>, cold: Option<u64>, allow_l0_heap: bool) -> Self {
+        let _lock = POOL_COMPACTION_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev_compact = TEST_SPARSE_COMPACT_OVERRIDE.with(|c| c.replace(compact));
         let prev_l0 = TEST_SPARSE_L0_MIGRATE_OVERRIDE.with(|c| c.replace(l0));
         let prev_cold = TEST_SPARSE_COLD_SUBMITS_OVERRIDE.with(|c| c.replace(cold));
         let prev_allow_l0_heap = TEST_ALLOW_L0_MIGRATE_HEAP.with(|c| c.replace(allow_l0_heap));
-        Self { prev_compact, prev_l0, prev_cold, prev_allow_l0_heap }
+        Self { _lock, prev_compact, prev_l0, prev_cold, prev_allow_l0_heap }
     }
 }
 
@@ -1184,6 +1188,333 @@ fn gpu_parked_migration_commits_on_non_submitting_poll_and_aborts_on_intervening
             assert_eq!(read_global_res_u32(&mut s, &res, (POOL_TILES as usize * TILE) as u64), 0x3333_CCCC);
             assert_eq!(read_global_res_u32(&mut s, &res, ((POOL_TILES as usize + 1) * TILE) as u64), 0x4444_DDDD);
 
+            finish_queues(&s);
+        }
+    }
+}
+
+#[test]
+fn gpu_parked_migration_respects_prepared_reader_handoff_and_rewait_before_execute() {
+    use windows_sys::Win32::System::Memory::MEM_RELEASE;
+
+    unsafe {
+        let _guard = SparseCompactTestGuard::new(Some(true), Some(false), None, false);
+        struct FreeBase(usize);
+        impl Drop for FreeBase {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = VirtualFree(self.0 as *mut c_void, 0, MEM_RELEASE);
+                }
+            }
+        }
+
+        // Subtest A: A read-only submission chunk enters the production `SparseSubmitHandoffGuard`,
+        // runs `before_execute_locked` (which parks a Phase-1 migration at `diag.submits == N`,
+        // captures `V`, arms the production consumer handoff guard, and issues `Wait(V)`), and
+        // pauses BEFORE `Execute`. A concurrent `poll_pending_pool_migration_with` at the EXACT
+        // SAME `diag.submits == N` MUST abort fail-closed instead of remapping out from under the
+        // paused reader.
+        {
+            let (base, mut s) = test_state_with_reserved(POOL_TILES as usize * 2);
+            let _free = FreeBase(base);
+
+            s.ensure_mapped(base, (POOL_TILES as usize + 2) * TILE, |_| (0, 0));
+            s.flush_pending();
+            s.fill.clear();
+            s.to_zero.clear();
+            s.wait_for(s.value);
+
+            let va_a = base + (POOL_TILES as usize) * TILE;
+            let va_b = base + (POOL_TILES as usize + 1) * TILE;
+            let orig_a = s.mapped[&va_a].pool;
+            let orig_b = s.mapped[&va_b].pool;
+            let dst_pool = s.mapped[&base].pool.0;
+            assert_ne!(orig_a.0, dst_pool);
+
+            s.decommit_range(base, 4 * TILE);
+            assert!(s.flush_parked_for(&[], &[], false));
+            {
+                let _snap = set_test_completion_snapshot(|| super::super::super::present::QueueCompletionTry::Ready {
+                    active: Vec::new(),
+                    retiring: Vec::new(),
+                });
+                settle_quarantined(&mut s);
+            }
+            s.free.drain_cooling_with(&mut s.cooling, std::time::Instant::now(), std::time::Duration::ZERO);
+
+            let res = s.windows[0].1.clone();
+            write_global_res_u32(&mut s, &res, (POOL_TILES as usize * TILE) as u64, 0x5555_AAAA);
+            write_global_res_u32(&mut s, &res, ((POOL_TILES as usize + 1) * TILE) as u64, 0x6666_BBBB);
+
+            let title_q: ID3D12CommandQueue = s
+                .dev
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default())
+                .expect("title queue");
+            let tq_raw = title_q.as_raw() as usize;
+
+            let blocker: ID3D12Fence = s.dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("blocker fence");
+            let _unblock = SignalOnDrop(blocker.clone(), 1);
+            let blocker_for_snap = blocker.clone();
+            let _snap = set_test_completion_snapshot(move || super::super::super::present::QueueCompletionTry::Ready {
+                active: Vec::new(),
+                retiring: vec![(blocker_for_snap.clone(), 1)],
+            });
+            let _pressure = super::super::super::vram::set_test_local_pressure(true);
+            s.diag.submits = SPARSE_COMPACT_SUBMIT_CADENCE;
+            s.free.last_compact_submit = 0;
+
+            let gen_before = super::super::super::real::current_sparse_remap_gen();
+            let state_lock = Mutex::new(Some(s));
+            let handoff_guard = super::super::super::real::SparseSubmitHandoffGuard::begin(tq_raw);
+            let (mut uploads, mut timing) = UploadGateTiming::acquire(false);
+            let mut look = None;
+            let outcome = before_execute_locked(
+                &state_lock,
+                &title_q,
+                &[],
+                PAGE,
+                tq_raw,
+                std::time::Instant::now(),
+                None,
+                &mut look,
+                &mut uploads,
+                &mut timing,
+            );
+            let _ = timing.finish();
+            drop(uploads.take());
+            assert_eq!(outcome, PreparationOutcome::Ready);
+
+            // Reader is now paused AFTER reserving `V` (`before_execute_locked` returned Ready)
+            // and BEFORE `Execute`, with `pending_migration` armed at the exact same `diag.submits`.
+            let (prepared_val, armed_submit) = {
+                let mut g = state_lock.lock().unwrap();
+                let s = g.as_mut().unwrap();
+                assert!(s.free.has_pending_migration(), "Phase-1 migration must be parked");
+                assert_eq!(s.free.migration_parked_plans, 1);
+                let v = s.value;
+                assert_eq!(s.waited.get(&tq_raw).copied(), Some(v));
+                let submits_now = s.diag.submits;
+                assert_eq!(submits_now, SPARSE_COMPACT_SUBMIT_CADENCE + 1);
+
+                // Signal Phase-1 blocker and run the hard-reclaim parked poll at the EXACT SAME
+                // `diag.submits`: production consumer handoff guard MUST abort the parked commit!
+                blocker.Signal(1).expect("signal blocker");
+                let done = super::super::super::real::fence_completed(&s.fence);
+                let out_poll = s.poll_pending_pool_migration_with(done, false, || {
+                    super::super::super::present::QueueCompletionTry::Ready {
+                        active: Vec::new(),
+                        retiring: Vec::new(),
+                    }
+                });
+                assert_eq!(out_poll, CompactionOutcome::default(), "parked poll must abort while prepared reader is in flight");
+                assert!(!s.free.has_pending_migration(), "aborted parked plan must be cleared");
+                assert_eq!(s.diag.submits, submits_now, "poll did not change diag.submits");
+                assert!(s.free.migration_aborted_tiles >= 2);
+                assert_eq!(s.free.compacted_l1_tiles, 0);
+                assert_eq!(s.free.last_remap_val, 0);
+                assert_eq!(super::super::super::real::current_sparse_remap_gen(), gen_before);
+                assert_eq!(s.mapped[&va_a].pool, orig_a);
+                assert_eq!(s.mapped[&va_b].pool, orig_b);
+                (v, submits_now)
+            };
+
+            // Resumed chunk verifies cleanly in its final turn without needing any re-wait.
+            let ok_final = super::super::super::queue_submit::with(tq_raw, || {
+                verify_or_rewait_before_execute_in(&state_lock, &title_q, gen_before, prepared_val)
+            });
+            assert!(ok_final);
+            drop(handoff_guard);
+
+            RAN_BEHIND.lock().unwrap().remove(&tq_raw);
+            super::super::super::queue_submit::release(tq_raw, || 0);
+            let mut s = state_lock.lock().unwrap().take().unwrap();
+            assert_eq!(s.diag.submits, armed_submit);
+            assert_eq!(read_global_res_u32(&mut s, &res, (POOL_TILES as usize * TILE) as u64), 0x5555_AAAA);
+            assert_eq!(read_global_res_u32(&mut s, &res, ((POOL_TILES as usize + 1) * TILE) as u64), 0x6666_BBBB);
+            finish_queues(&s);
+        }
+
+        // Subtest B: Defense-in-depth final submission-turn verification — if a migration DOES
+        // commit (`Vnew > V`, advancing `SPARSE_REMAP_GEN`) while a paused reader only holds
+        // `(prepared_remap_gen, V)`, resuming that chunk into `verify_or_rewait_before_execute_*`
+        // MUST issue `Wait(Vnew)` (rolling back `s.waited[q]` on `Wait` failure and blocking
+        // `Execute` fail-closed whenever `Wait` fails or `!uploads_ordered`).
+        {
+            let (base, mut s) = test_state_with_reserved(POOL_TILES as usize * 2);
+            let _free = FreeBase(base);
+
+            s.ensure_mapped(base, (POOL_TILES as usize + 2) * TILE, |_| (0, 0));
+            s.flush_pending();
+            s.fill.clear();
+            s.to_zero.clear();
+            s.wait_for(s.value);
+
+            let va_a = base + (POOL_TILES as usize) * TILE;
+            let va_b = base + (POOL_TILES as usize + 1) * TILE;
+            let dst_pool = s.mapped[&base].pool.0;
+            assert_ne!(s.mapped[&va_a].pool.0, dst_pool);
+
+            s.decommit_range(base, 4 * TILE);
+            assert!(s.flush_parked_for(&[], &[], false));
+            {
+                let _snap = set_test_completion_snapshot(|| super::super::super::present::QueueCompletionTry::Ready {
+                    active: Vec::new(),
+                    retiring: Vec::new(),
+                });
+                settle_quarantined(&mut s);
+            }
+            s.free.drain_cooling_with(&mut s.cooling, std::time::Instant::now(), std::time::Duration::ZERO);
+
+            let res = s.windows[0].1.clone();
+            write_global_res_u32(&mut s, &res, (POOL_TILES as usize * TILE) as u64, 0x7777_CCCC);
+            write_global_res_u32(&mut s, &res, ((POOL_TILES as usize + 1) * TILE) as u64, 0x8888_DDDD);
+
+            let title_q: ID3D12CommandQueue = s
+                .dev
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default())
+                .expect("title queue");
+            let tq_raw = title_q.as_raw() as usize;
+
+            // Prepare the read-only chunk without holding a handoff guard so we can directly
+            // commit a parked migration afterward and exercise the final-turn re-wait path.
+            let prepared_remap_gen = super::super::super::real::current_sparse_remap_gen();
+            let state_lock = Mutex::new(Some(s));
+            let (mut uploads, mut timing) = UploadGateTiming::acquire(false);
+            let mut look = None;
+            let prep_outcome = before_execute_locked(
+                &state_lock,
+                &title_q,
+                &[],
+                PAGE,
+                tq_raw,
+                std::time::Instant::now(),
+                None,
+                &mut look,
+                &mut uploads,
+                &mut timing,
+            );
+            let _ = timing.finish();
+            drop(uploads.take());
+            assert_eq!(prep_outcome, PreparationOutcome::Ready);
+
+            let (prepared_val, vnew) = {
+                let mut g = state_lock.lock().unwrap();
+                let s = g.as_mut().unwrap();
+                let v_old = s.value;
+                assert_eq!(s.waited.get(&tq_raw).copied(), Some(v_old));
+
+                let blocker: ID3D12Fence = s.dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("blocker fence");
+                let _unblock = SignalOnDrop(blocker.clone(), 1);
+                let done = super::super::super::real::fence_completed(&s.fence);
+                let empty_dirty = FxHashSet::default();
+                let out_arm = s.compact_and_migrate_pools_with(
+                    None,
+                    &empty_dirty,
+                    done,
+                    true,
+                    false,
+                    SPARSE_MIGRATE_SUBMIT_BATCH_MAX,
+                    true,
+                    || super::super::super::present::QueueCompletionTry::Ready {
+                        active: Vec::new(),
+                        retiring: vec![(blocker.clone(), 1)],
+                    },
+                );
+                assert_eq!(out_arm, CompactionOutcome::default());
+                assert!(s.free.has_pending_migration());
+
+                blocker.Signal(1).expect("signal blocker");
+                let out_commit = s.poll_pending_pool_migration_with(done, false, || {
+                    super::super::super::present::QueueCompletionTry::Ready {
+                        active: Vec::new(),
+                        retiring: Vec::new(),
+                    }
+                });
+                assert_eq!(
+                    out_commit,
+                    CompactionOutcome { compacted_l1: 2, migrated_l0: 0, unordered: false }
+                );
+                assert_eq!(s.mapped[&va_a].pool.0, dst_pool);
+                assert_eq!(s.mapped[&va_b].pool.0, dst_pool);
+                let v_new = s.value;
+                assert!(v_new > v_old, "committed migration must advance sparse fence value");
+                assert_eq!(s.free.last_remap_val, v_new);
+                assert!(
+                    super::super::super::real::current_sparse_remap_gen() > prepared_remap_gen,
+                    "committed migration must bump SPARSE_REMAP_GEN"
+                );
+                (v_old, v_new)
+            };
+
+            // 1. Failing `Wait(Vnew)` twice in the final turn must block Execute BOTH times and
+            //    roll back `s.waited[tq_raw]` back to `prepared_val` so the second attempt still
+            //    attempts `Wait(Vnew)` (never skipped as already reserved).
+            let mut failed_wait_vals = Vec::new();
+            for _ in 0..2 {
+                let allowed = super::super::super::queue_submit::with(tq_raw, || {
+                    verify_or_rewait_before_execute_with(
+                        &state_lock,
+                        &title_q,
+                        prepared_remap_gen,
+                        prepared_val,
+                        |_, _, val| {
+                            failed_wait_vals.push(val);
+                            false
+                        },
+                    )
+                });
+                assert!(!allowed, "failed Wait(Vnew) must fail closed and block Execute");
+                let g = state_lock.lock().unwrap();
+                let s = g.as_ref().unwrap();
+                assert_eq!(
+                    s.waited.get(&tq_raw).copied(),
+                    Some(prepared_val),
+                    "failed Wait(Vnew) must roll back s.waited[q] to prepared_val"
+                );
+            }
+            assert_eq!(failed_wait_vals, vec![vnew, vnew]);
+
+            // 2. Real native `Wait(Vnew)` succeeds in the final turn, advancing both `s.waited[q]`
+            //    and `RAN_BEHIND[q]` from `prepared_val` to `Vnew` before Execute is allowed.
+            let allowed_ok = super::super::super::queue_submit::with(tq_raw, || {
+                verify_or_rewait_before_execute_in(
+                    &state_lock,
+                    &title_q,
+                    prepared_remap_gen,
+                    prepared_val,
+                )
+            });
+            assert!(allowed_ok, "final turn verifier must emit covering Wait(Vnew) and allow Execute");
+            {
+                let g = state_lock.lock().unwrap();
+                let s = g.as_ref().unwrap();
+                assert_eq!(s.waited.get(&tq_raw).copied(), Some(vnew));
+                let ran = ran_behind_for(tq_raw).expect("RAN_BEHIND must be recorded");
+                assert_eq!(ran.1, vnew, "RAN_BEHIND must advance to Vnew");
+            }
+
+            // 3. Unordered sparse state (`uploads_ordered == false`) MUST fail closed in the final
+            //    turn and block Execute.
+            {
+                let mut g = state_lock.lock().unwrap();
+                g.as_mut().unwrap().uploads_ordered = false;
+            }
+            let allowed_unordered = super::super::super::queue_submit::with(tq_raw, || {
+                verify_or_rewait_before_execute_in(
+                    &state_lock,
+                    &title_q,
+                    prepared_remap_gen,
+                    prepared_val,
+                )
+            });
+            assert!(!allowed_unordered, "unordered sparse state must abort Execute fail-closed");
+
+            RAN_BEHIND.lock().unwrap().remove(&tq_raw);
+            super::super::super::queue_submit::release(tq_raw, || 0);
+            let mut s = state_lock.lock().unwrap().take().unwrap();
+            s.wait_for(s.value);
+            assert_eq!(read_global_res_u32(&mut s, &res, (POOL_TILES as usize * TILE) as u64), 0x7777_CCCC);
+            assert_eq!(read_global_res_u32(&mut s, &res, ((POOL_TILES as usize + 1) * TILE) as u64), 0x8888_DDDD);
             finish_queues(&s);
         }
     }

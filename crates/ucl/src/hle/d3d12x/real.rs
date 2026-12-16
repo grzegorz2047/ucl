@@ -4763,6 +4763,319 @@ unsafe fn q_signal_x_serialized(this: *mut c_void, fence: *mut c_void, value: u6
     Ok(hr)
 }
 
+/// Shared submission handoff gate coordinating pool compaction/migration against consumers
+/// between `before_execute` and native `ExecuteCommandLists`.
+///
+/// - `epoch` advances on every `before_execute` pass and on every consumer handoff enter/exit.
+/// - `active_consumers` counts consumers currently inside a post-preparation ->
+///   pre-`ExecuteCommandLists` submission handoff window.
+pub(super) struct CompactionHandoffGate {
+    epoch: AtomicU64,
+    active_consumers: AtomicUsize,
+}
+
+pub(super) struct CompactionConsumerHandoffGuard<'a> {
+    gate: &'a CompactionHandoffGate,
+}
+
+impl Drop for CompactionConsumerHandoffGuard<'_> {
+    fn drop(&mut self) {
+        self.gate.exit_raw();
+    }
+}
+
+impl CompactionHandoffGate {
+    pub(super) const fn new() -> Self {
+        Self {
+            epoch: AtomicU64::new(1),
+            active_consumers: AtomicUsize::new(0),
+        }
+    }
+
+    /// Record that a consumer crossed `before_execute`, invalidating any earlier pre-copy
+    /// drain snapshot so compaction aborts fail-closed before swapping live mappings.
+    #[inline]
+    pub(super) fn note_before_execute(&self) -> u64 {
+        self.epoch.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    #[inline]
+    fn enter_raw(&self) {
+        self.active_consumers.fetch_add(1, Ordering::SeqCst);
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[inline]
+    fn exit_raw(&self) {
+        self.active_consumers.fetch_sub(1, Ordering::SeqCst);
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Enter a preparation -> final `ExecuteCommandLists` consumer handoff window; holds
+    /// `active_consumers > 0` and advances `epoch` on both enter and drop.
+    pub(super) fn begin_consumer_handoff(&self) -> CompactionConsumerHandoffGuard<'_> {
+        self.enter_raw();
+        CompactionConsumerHandoffGuard { gate: self }
+    }
+
+    /// Snapshot `epoch` only when zero consumers hold an active handoff window (Dekker-ordered).
+    #[inline]
+    pub(super) fn try_snapshot(&self) -> Option<u64> {
+        let e1 = self.epoch.load(Ordering::SeqCst);
+        if self.active_consumers.load(Ordering::SeqCst) != 0 {
+            return None;
+        }
+        let e2 = self.epoch.load(Ordering::SeqCst);
+        (e1 == e2).then_some(e1)
+    }
+
+    /// Verify zero consumers crossed `before_execute` or entered a handoff window since `snap`.
+    #[inline]
+    pub(super) fn is_still_clean(&self, snap: u64) -> bool {
+        self.active_consumers.load(Ordering::SeqCst) == 0
+            && self.epoch.load(Ordering::SeqCst) == snap
+    }
+}
+
+/// Production VRAM draining-pool compaction handoff gate entered across every title submission's
+/// preparation -> final queue-turn `ExecuteCommandLists` window.
+pub(super) static VRAM_COMPACTION_HANDOFF_GATE: CompactionHandoffGate = CompactionHandoffGate::new();
+
+/// Number of live `vram::Pages` instances whose post-swap compaction `pages.fence` `Signal` (or
+/// active-queue `Wait` + drain) failed and have not yet completed verified `Signal` + `Wait` or
+/// synchronous GPU-drain recovery.
+pub(super) static VRAM_COMPACTION_SYNC_UNORDERED_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+static VRAM_VERIFY_SUBMIT_FN: AtomicUsize = AtomicUsize::new(0);
+static VRAM_FAILED_WAIT_COUNT: AtomicUsize = AtomicUsize::new(0);
+static VRAM_FAILED_WAIT_QUEUES: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
+
+pub(super) fn register_vram_submit_verifier(f: unsafe fn(*mut c_void) -> bool) {
+    VRAM_VERIFY_SUBMIT_FN.store(f as usize, Ordering::Release);
+}
+
+pub(super) fn note_vram_wait_failed(queue_key: usize) {
+    let mut g = VRAM_FAILED_WAIT_QUEUES.lock().unwrap_or_else(|e| e.into_inner());
+    let set = g.get_or_insert_with(HashSet::new);
+    if set.insert(queue_key) {
+        VRAM_FAILED_WAIT_COUNT.store(set.len(), Ordering::Release);
+    }
+}
+
+pub(super) fn clear_vram_wait_failed(queue_key: usize) {
+    if VRAM_FAILED_WAIT_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut g = VRAM_FAILED_WAIT_QUEUES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(set) = g.as_mut() {
+        if set.remove(&queue_key) {
+            VRAM_FAILED_WAIT_COUNT.store(set.len(), Ordering::Release);
+        }
+    }
+}
+
+pub(super) fn has_vram_wait_failed(queue_key: usize) -> bool {
+    if VRAM_FAILED_WAIT_COUNT.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let g = VRAM_FAILED_WAIT_QUEUES.lock().unwrap_or_else(|e| e.into_inner());
+    g.as_ref().is_some_and(|set| set.contains(&queue_key))
+}
+
+unsafe fn verify_vram_ordered_for_submit_in_turn(queue: *mut c_void) -> bool {
+    let queue_key = queue as usize;
+    if VRAM_COMPACTION_SYNC_UNORDERED_COUNT.load(Ordering::Acquire) == 0
+        && !has_vram_wait_failed(queue_key)
+    {
+        return true;
+    }
+    let fn_ptr = VRAM_VERIFY_SUBMIT_FN.load(Ordering::Acquire);
+    if fn_ptr == 0 {
+        return false;
+    }
+    let verify: unsafe fn(*mut c_void) -> bool = std::mem::transmute(fn_ptr);
+    verify(queue)
+}
+
+static SPARSE_HANDOFF_GATES: Mutex<Option<HashMap<u64, Arc<CompactionHandoffGate>>>> = Mutex::new(None);
+static SPARSE_REMAP_GEN: AtomicU64 = AtomicU64::new(1);
+static SPARSE_UPLOADS_UNORDERED: AtomicBool = AtomicBool::new(false);
+static SPARSE_VERIFY_SUBMIT_FN: AtomicUsize = AtomicUsize::new(0);
+
+struct SparsePreparedHandoff {
+    queue_key: usize,
+    prepared_remap_gen: u64,
+    prepared_val: u64,
+    armed_gate: Option<Arc<CompactionHandoffGate>>,
+}
+
+thread_local! {
+    static SPARSE_SUBMIT_HANDOFF_CTX: std::cell::RefCell<Option<SparsePreparedHandoff>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn sparse_handoff_gate_for(generation: u64) -> Arc<CompactionHandoffGate> {
+    let mut g = SPARSE_HANDOFF_GATES.lock().unwrap_or_else(|e| e.into_inner());
+    g.get_or_insert_with(HashMap::new)
+        .entry(generation)
+        .or_insert_with(|| Arc::new(CompactionHandoffGate::new()))
+        .clone()
+}
+
+pub(super) fn forget_sparse_handoff_gate(generation: u64) {
+    let mut g = SPARSE_HANDOFF_GATES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(map) = g.as_mut() {
+        map.remove(&generation);
+    }
+}
+
+pub(super) fn note_sparse_remap_committed() -> u64 {
+    SPARSE_REMAP_GEN.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+#[inline]
+pub(super) fn current_sparse_remap_gen() -> u64 {
+    SPARSE_REMAP_GEN.load(Ordering::SeqCst)
+}
+
+#[inline]
+pub(super) fn set_sparse_uploads_unordered(unordered: bool) {
+    SPARSE_UPLOADS_UNORDERED.store(unordered, Ordering::SeqCst);
+}
+
+#[inline]
+pub(super) fn sparse_uploads_unordered() -> bool {
+    SPARSE_UPLOADS_UNORDERED.load(Ordering::SeqCst)
+}
+
+pub(super) fn register_sparse_submit_verifier(f: unsafe fn(*mut c_void, u64, u64) -> bool) {
+    SPARSE_VERIFY_SUBMIT_FN.store(f as usize, Ordering::Release);
+}
+
+/// Production RAII guard covering a title submission from `sparse::before_execute` (capturing `V`)
+/// through final `queue_submit::with(q)` / native `ExecuteCommandLists`.
+///
+/// The gate arms strictly when `sparse::before_execute` captures `V = s.value` (still under
+/// `sparse::STATE`), so inline compaction during this thread's own preparation is not self-blocked,
+/// while any concurrent parked migration poll is aborted fail-closed for the entire post-prepare ->
+/// pre-`Execute` window and any remap that commits before final enqueue forces a covering
+/// `Wait(Vnew)` (or fail-closed abort if unordered or `Wait` fails).
+pub(super) struct SparseSubmitHandoffGuard {
+    prev: Option<SparsePreparedHandoff>,
+}
+
+impl SparseSubmitHandoffGuard {
+    pub(super) fn begin(queue_key: usize) -> Self {
+        let remap_gen = SPARSE_REMAP_GEN.load(Ordering::SeqCst);
+        let prev = SPARSE_SUBMIT_HANDOFF_CTX.with(|c| {
+            c.borrow_mut().replace(SparsePreparedHandoff {
+                queue_key,
+                prepared_remap_gen: remap_gen,
+                prepared_val: 0,
+                armed_gate: None,
+            })
+        });
+        Self { prev }
+    }
+}
+
+impl Drop for SparseSubmitHandoffGuard {
+    fn drop(&mut self) {
+        let cur = SPARSE_SUBMIT_HANDOFF_CTX.with(|c| {
+            std::mem::replace(&mut *c.borrow_mut(), self.prev.take())
+        });
+        if let Some(gate) = cur.and_then(|h| h.armed_gate) {
+            gate.exit_raw();
+        }
+    }
+}
+
+pub(super) fn note_sparse_prepared_for_submit(
+    queue_key: usize,
+    gate: Arc<CompactionHandoffGate>,
+    remap_gen: u64,
+    val: u64,
+) {
+    let mut old_gate: Option<Arc<CompactionHandoffGate>> = None;
+    let mut standalone_gate: Option<Arc<CompactionHandoffGate>> = None;
+    SPARSE_SUBMIT_HANDOFF_CTX.with(|c| {
+        let mut borrow = c.borrow_mut();
+        match borrow.as_mut() {
+            Some(h) if h.queue_key == queue_key => {
+                h.prepared_remap_gen = remap_gen;
+                h.prepared_val = val;
+                match h.armed_gate.as_ref() {
+                    None => {
+                        gate.enter_raw();
+                        h.armed_gate = Some(gate);
+                    }
+                    Some(existing) if Arc::ptr_eq(existing, &gate) => {
+                        existing.note_before_execute();
+                    }
+                    Some(_) => {
+                        gate.enter_raw();
+                        old_gate = h.armed_gate.replace(gate);
+                    }
+                }
+            }
+            _ => {
+                standalone_gate = Some(gate);
+            }
+        }
+    });
+    if let Some(old) = old_gate {
+        old.exit_raw();
+    }
+    if let Some(gate) = standalone_gate {
+        gate.note_before_execute();
+    }
+}
+
+pub(super) fn disarm_sparse_prepared_for_submit(queue_key: usize) {
+    let old_gate = SPARSE_SUBMIT_HANDOFF_CTX.with(|c| {
+        let mut borrow = c.borrow_mut();
+        match borrow.as_mut() {
+            Some(h) if h.queue_key == queue_key => h.armed_gate.take(),
+            _ => None,
+        }
+    });
+    if let Some(gate) = old_gate {
+        gate.exit_raw();
+    }
+}
+
+pub(super) fn update_sparse_prepared_for_submit(queue_key: usize, remap_gen: u64, val: u64) {
+    SPARSE_SUBMIT_HANDOFF_CTX.with(|c| {
+        if let Some(h) = c.borrow_mut().as_mut().filter(|h| h.queue_key == queue_key) {
+            h.prepared_remap_gen = remap_gen;
+            h.prepared_val = val;
+        }
+    });
+}
+
+unsafe fn verify_sparse_ordered_for_submit_in_turn(queue: *mut c_void) -> bool {
+    let queue_key = queue as usize;
+    let unordered = SPARSE_UPLOADS_UNORDERED.load(Ordering::SeqCst);
+    let (prepared_remap_gen, prepared_val, needs_check) = SPARSE_SUBMIT_HANDOFF_CTX.with(|c| {
+        match c.borrow().as_ref() {
+            Some(h) if h.queue_key == queue_key && h.armed_gate.is_some() => {
+                let gen_changed = SPARSE_REMAP_GEN.load(Ordering::SeqCst) != h.prepared_remap_gen;
+                (h.prepared_remap_gen, h.prepared_val, unordered || gen_changed)
+            }
+            _ => (0, 0, unordered),
+        }
+    });
+    if !needs_check {
+        return true;
+    }
+    let fn_ptr = SPARSE_VERIFY_SUBMIT_FN.load(Ordering::Acquire);
+    if fn_ptr == 0 {
+        return false;
+    }
+    let verify: unsafe fn(*mut c_void, u64, u64) -> bool = std::mem::transmute(fn_ptr);
+    verify(queue, prepared_remap_gen, prepared_val)
+}
+
 unsafe extern "system" fn q_execute_command_lists(this: *mut c_void, n: u32, lists: *const *mut c_void) {
     type F = unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void);
     let f: F = std::mem::transmute(orig_fn(this, pc_slot!("ID3D12CommandQueue", "ExecuteCommandLists")));
@@ -4856,6 +5169,12 @@ unsafe extern "system" fn q_execute_command_lists(this: *mut c_void, n: u32, lis
                 return;
             }
         }
+        // Enter production compaction/migration handoff guards across the entire preparation ->
+        // final queue-turn `ExecuteCommandLists` window so neither VRAM draining-pool compaction
+        // nor sparse parked pool migration can swap live mappings out from under an in-flight
+        // prepared submission.
+        let _vram_handoff_guard = VRAM_COMPACTION_HANDOFF_GATE.begin_consumer_handoff();
+        let _sparse_handoff_guard = SparseSubmitHandoffGuard::begin(this as usize);
         // textures in title memory the CPU wrote since: uploaded again first
         let _tracked_write_guard = prepare_title_submission_with_writes(this, title_lists, &tracked_writes);
         super::list_x::note_queue_for_lists(this as usize, &mapped);
@@ -4886,6 +5205,20 @@ unsafe extern "system" fn q_execute_command_lists(this: *mut c_void, n: u32, lis
                     chunk_max_wait,
                     |gate, resubmit| {
                         super::queue_submit::with(this as usize, || {
+                            if !verify_vram_ordered_for_submit_in_turn(this) {
+                                crate::xlog_error!(
+                                    "D3D12.X: aborting ExecuteCommandLists on queue {:#x}: VRAM tile mapping sync is unordered or covering queue Wait failed",
+                                    this as usize,
+                                );
+                                return (super::alloc_pool::ResubmitWaitOutcome::Removed, None);
+                            }
+                            if !verify_sparse_ordered_for_submit_in_turn(this) {
+                                crate::xlog_error!(
+                                    "D3D12.X: aborting ExecuteCommandLists on queue {:#x}: sparse tile remap sync is unordered or covering queue Wait failed",
+                                    this as usize,
+                                );
+                                return (super::alloc_pool::ResubmitWaitOutcome::Removed, None);
+                            }
                             match super::list_x::submit_title_chunk_gated(
                                 gate,
                                 this,

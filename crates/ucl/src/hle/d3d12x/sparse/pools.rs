@@ -156,6 +156,9 @@ pub(super) struct PendingMigration {
     pub(super) behind: Behind,
     pub(super) armed_at: std::time::Instant,
     pub(super) armed_submit: u64,
+    /// `CompactionHandoffGate` snapshot captured when Phase 1 armed; Phase 2 aborts fail-closed
+    /// if any reader is in (or crossed) the post-`before_execute` -> pre-`Execute` handoff window.
+    pub(super) armed_handoff_epoch: u64,
 }
 
 /// Pure check whether a sparse tile qualifies as cold for lossless `L1 -> L0` migration
@@ -446,6 +449,12 @@ pub(super) struct FreePools {
     /// until device teardown so neither source nor destination tiles are ever recycled while a
     /// remap/copy has no covering GPU fence signal.
     pub(super) retained_unordered_tiles: Vec<(u32, u32)>,
+    /// Cached `(state_generation, gate)` handle into `real.rs`'s sparse submission handoff gate.
+    handoff_gate: Option<(u64, std::sync::Arc<super::super::real::CompactionHandoffGate>)>,
+    /// Last sparse fence value (`Vnew`) published by a committed pool compaction/migration remap.
+    pub(super) last_remap_val: u64,
+    /// Global `SPARSE_REMAP_GEN` value recorded when `last_remap_val` committed (`0` = none yet).
+    pub(super) remap_gen: u64,
     /// Total free tiles in `PoolTier::L1` heaps.
     pub(super) total: usize,
     /// Total free tiles in `PoolTier::L0` heaps.
@@ -454,6 +463,9 @@ pub(super) struct FreePools {
 
 impl Drop for FreePools {
     fn drop(&mut self) {
+        if let Some((gen, _)) = self.handoff_gate.take() {
+            super::super::real::forget_sparse_handoff_gate(gen);
+        }
         for raw in self.tracked_l0_raws.drain(..) {
             super::super::vram::untrack_live_l0_resource(raw);
         }
@@ -1132,7 +1144,7 @@ pub(in crate::hle::d3d12x) unsafe fn reclaim_under_pressure_deadline(
             let empty_dirty = FxHashSet::default();
             let allow_l0 = super::super::vram::local_over_budget_active()
                 || super::super::vram::hard_reclaim_active();
-            let _ = s.compact_and_migrate_pools_with(
+            let out = s.compact_and_migrate_pools_with(
                 None,
                 &empty_dirty,
                 done_compact,
@@ -1142,6 +1154,9 @@ pub(in crate::hle::d3d12x) unsafe fn reclaim_under_pressure_deadline(
                 true,
                 State::completion_snapshot_try,
             );
+            if out.unordered || !s.uploads_ordered {
+                super::super::real::set_sparse_uploads_unordered(true);
+            }
             let _ = s.drain_quarantined();
         }
         let done = super::super::real::fence_completed(&s.fence);
@@ -1213,11 +1228,14 @@ pub(in crate::hle::d3d12x) unsafe fn reclaim_under_pressure_deadline(
                 let done_now = super::super::real::fence_completed(&s.fence);
                 let allow_l0 = super::super::vram::local_over_budget_active()
                     || super::super::vram::hard_reclaim_active();
-                let _ = s.poll_pending_pool_migration_with(
+                let out = s.poll_pending_pool_migration_with(
                     done_now,
                     allow_l0,
                     State::completion_snapshot_try,
                 );
+                if out.unordered || !s.uploads_ordered {
+                    super::super::real::set_sparse_uploads_unordered(true);
+                }
             }
             let _ = s.drain_quarantined();
             let done = super::super::real::fence_completed(&s.fence);
@@ -1814,6 +1832,19 @@ impl State {
         Some(blocked)
     }
 
+    /// Return the production submission handoff gate for this `State::generation`, caching the
+    /// `Arc` in `self.free.handoff_gate` so steady-state checks require zero mutex locks.
+    pub(super) fn handoff_gate(&mut self) -> std::sync::Arc<super::super::real::CompactionHandoffGate> {
+        if let Some((gen, ref gate)) = self.free.handoff_gate {
+            if gen == self.generation {
+                return std::sync::Arc::clone(gate);
+            }
+        }
+        let gate = super::super::real::sparse_handoff_gate_for(self.generation);
+        self.free.handoff_gate = Some((self.generation, std::sync::Arc::clone(&gate)));
+        gate
+    }
+
     /// Phase-2 atomic execution of an armed migration batch once its Phase-1 `Behind` checkpoint
     /// has completed across all prior GPU queues.
     #[allow(clippy::too_many_arguments)]
@@ -1821,6 +1852,7 @@ impl State {
         &mut self,
         plans: Vec<ArmedPoolPlan>,
         armed_submit: u64,
+        armed_handoff_epoch: u64,
         from_parked: bool,
         extra: Option<&ID3D12CommandQueue>,
         dirty_tiles: &FxHashSet<usize>,
@@ -1836,11 +1868,14 @@ impl State {
         if plans.is_empty() {
             return CompactionOutcome::default();
         }
-        if self.diag.submits > armed_submit {
+        let handoff_gate = self.handoff_gate();
+        if self.diag.submits > armed_submit || !handoff_gate.is_still_clean(armed_handoff_epoch) {
             // Fail closed on ANY intervening submit between Phase-1 arming and Phase-2 commit
-            // (even for cold unchanged tiles): `Behind` only covers work submitted prior to
-            // arming, so an untracked GPU read or write from an intervening submit could still
-            // access the source tile. Abort so Phase 1 can re-arm with a fresh `Behind` barrier.
+            // (even for cold unchanged tiles), OR any prepared reader in or having crossed the
+            // post-`before_execute` -> pre-`Execute` handoff window: `Behind` only covers work
+            // submitted prior to arming, so an already-prepared reader could otherwise execute
+            // with only its old wait `V` against the switched mapping. Abort so Phase 1 can re-arm
+            // with a fresh `Behind` barrier.
             let total: usize = plans.iter().map(|p| p.tiles.len()).sum();
             self.free.migration_aborted_tiles += total as u64;
             return CompactionOutcome::default();
@@ -2012,6 +2047,7 @@ impl State {
                     self.free.retain_unordered_tile(m.dst_tile);
                 }
                 self.free.migration_aborted_tiles += ready_moves.len() as u64;
+                let _ = super::super::real::note_sparse_remap_committed();
                 return CompactionOutcome { unordered: true, ..CompactionOutcome::default() };
             }
         }
@@ -2066,9 +2102,13 @@ impl State {
                 self.free.retain_unordered_tile(m.dst_tile);
             }
             self.free.migration_aborted_tiles += ready_moves.len() as u64;
+            let _ = super::super::real::note_sparse_remap_committed();
             return CompactionOutcome { unordered: true, ..CompactionOutcome::default() };
         }
         let swap_val = self.value;
+        let remap_gen = super::super::real::note_sparse_remap_committed();
+        self.free.last_remap_val = swap_val;
+        self.free.remap_gen = remap_gen;
         if let Some(pv) = self.page_views.as_mut() {
             pv.record_called(&sent_ws, swap_val);
         }
@@ -2143,8 +2183,10 @@ impl State {
         };
 
         if let Some(mut pm) = self.free.pending_migration.take() {
+            let handoff_gate = self.handoff_gate();
             if pm.behind.failed
                 || self.diag.submits > pm.armed_submit
+                || !handoff_gate.is_still_clean(pm.armed_handoff_epoch)
                 || pm.armed_at.elapsed() >= PENDING_MIGRATION_TTL
             {
                 let n: usize = pm.pools.iter().map(|p| p.tiles.len()).sum();
@@ -2187,6 +2229,7 @@ impl State {
             return self.commit_armed_migration(
                 ready_pools,
                 pm.armed_submit,
+                pm.armed_handoff_epoch,
                 true,
                 extra,
                 dirty_tiles,
@@ -2315,6 +2358,11 @@ impl State {
             return CompactionOutcome::default();
         }
 
+        let handoff_gate = self.handoff_gate();
+        let Some(armed_handoff_epoch) = handoff_gate.try_snapshot() else {
+            return CompactionOutcome::default();
+        };
+
         let extra_owned = extra
             .filter(|q| super::super::present::queue_accepts_internal_work(q.as_raw() as usize))
             .cloned();
@@ -2334,6 +2382,7 @@ impl State {
             return self.commit_armed_migration(
                 plans,
                 now_submit,
+                armed_handoff_epoch,
                 false,
                 extra,
                 dirty_tiles,
@@ -2348,6 +2397,7 @@ impl State {
             behind,
             armed_at: std::time::Instant::now(),
             armed_submit: now_submit,
+            armed_handoff_epoch,
         });
         CompactionOutcome::default()
     }

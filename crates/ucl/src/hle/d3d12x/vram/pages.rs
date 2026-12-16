@@ -506,10 +506,14 @@ pub(super) struct TilePool {
     /// Total Layer 4C emergency bytes currently charged to `COARSE_EMERGENCY_QUOTA` by this pool.
     emergency_bytes_charged: u64,
     /// Recovery latch armed when a post-swap `pages.fence` `Signal` fails after live tile mappings
-    /// already switched during draining-pool compaction: forces `current_submit_work_gen() == 0`
-    /// and blocks further compactions until a fresh verified `Signal` + `Wait` or synchronous GPU
-    /// drain of `pages.queue` proves the switched mapping is ordered before any reader.
+    /// already switched during draining-pool compaction: forces `current_submit_work_gen() == 0`,
+    /// blocks further compactions, and causes `real.rs` final submission-turn verification to fail
+    /// closed (zero native `ExecuteCommandLists`) until verified `Signal` + `Wait` or synchronous
+    /// GPU drain of `pages.queue` proves the switched mapping is ordered before any reader.
     compaction_sync_unordered: bool,
+    /// Monotonic generation bumped each time `compaction_sync_unordered` is armed on this pool so
+    /// an unlocked synchronous recovery drain cannot clear a newer arm.
+    compaction_unordered_gen: u64,
 }
 
 impl Drop for TilePool {
@@ -546,13 +550,16 @@ impl TilePool {
             last_reclaimed_emergency: Vec::new(),
             emergency_bytes_charged: 0,
             compaction_sync_unordered: false,
+            compaction_unordered_gen: 0,
         }
     }
 
     /// Arm the unordered post-swap sync recovery latch on this pool (idempotent).
     pub(super) fn arm_compaction_sync_unordered(&mut self) {
+        super::super::real::register_vram_submit_verifier(verify_pages_ordered_for_submit_raw);
         if !self.compaction_sync_unordered {
             self.compaction_sync_unordered = true;
+            self.compaction_unordered_gen = self.compaction_unordered_gen.wrapping_add(1);
             COMPACTION_SYNC_UNORDERED_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
     }
@@ -568,6 +575,11 @@ impl TilePool {
     #[inline]
     pub(super) fn is_compaction_sync_unordered(&self) -> bool {
         self.compaction_sync_unordered
+    }
+
+    #[inline]
+    pub(super) fn compaction_unordered_gen(&self) -> u64 {
+        self.compaction_unordered_gen
     }
 
     #[inline]
@@ -1824,85 +1836,19 @@ pub(super) fn held_unmaps_count_for_test() -> usize {
 /// textures. Starts at 1 so `0` means unsynchronized.
 static SUBMIT_WORK_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-/// Number of live `Pages` instances whose post-swap compaction `pages.fence` `Signal` failed and
-/// have not yet completed verified `Signal` + `Wait` or synchronous GPU-drain recovery. While
-/// non-zero, [`current_submit_work_gen`] returns `0` so `before_execute_for_upload` can never
-/// take the fast path and skip explicit recovery.
-static COMPACTION_SYNC_UNORDERED_COUNT: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+// Number of live `Pages` instances whose post-swap compaction `pages.fence` `Signal` (or
+// active-queue `Wait` + drain) failed and have not yet completed verified `Signal` + `Wait` or
+// synchronous GPU-drain recovery. Shared with `real.rs` so while non-zero:
+// - `current_submit_work_gen()` returns `0` (disabling `before_execute_for_upload`'s fast path);
+// - `real.rs` runs `verify_pages_ordered_for_submit_raw` strictly inside `queue_submit::with(q)`
+//   before native `ExecuteCommandLists` and fails closed if this device remains unordered.
+use super::super::real::VRAM_COMPACTION_SYNC_UNORDERED_COUNT as COMPACTION_SYNC_UNORDERED_COUNT;
 
-/// Shared submission handoff gate coordinating draining-pool compaction against consumers between
-/// `vram::before_execute` and native `ExecuteCommandLists`.
-///
-/// - `epoch` advances on every `before_execute` pass (`Pages::release_held_unmaps`) and on every
-///   explicit consumer handoff enter/exit.
-/// - `active_consumers` counts consumers currently inside an explicit post-`before_execute` ->
-///   pre-`ExecuteCommandLists` submission handoff window.
-pub(super) struct CompactionHandoffGate {
-    epoch: std::sync::atomic::AtomicU64,
-    active_consumers: std::sync::atomic::AtomicUsize,
-}
-
-#[cfg(test)]
-pub(super) struct CompactionConsumerHandoffGuard<'a> {
-    gate: &'a CompactionHandoffGate,
-}
-
-#[cfg(test)]
-impl Drop for CompactionConsumerHandoffGuard<'_> {
-    fn drop(&mut self) {
-        self.gate
-            .active_consumers
-            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-        self.gate.epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    }
-}
-
-impl CompactionHandoffGate {
-    pub(super) const fn new() -> Self {
-        Self {
-            epoch: std::sync::atomic::AtomicU64::new(1),
-            active_consumers: std::sync::atomic::AtomicUsize::new(0),
-        }
-    }
-
-    /// Record that a consumer crossed `vram::before_execute`, invalidating any earlier compaction
-    /// pre-copy drain snapshot so compaction aborts fail-closed before swapping live mappings.
-    #[inline]
-    pub(super) fn note_before_execute(&self) -> u64 {
-        self.epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
-    }
-
-    /// Enter a post-`before_execute` -> pre-`ExecuteCommandLists` consumer handoff window; holds
-    /// `active_consumers > 0` and advances `epoch` on both enter and drop.
-    #[cfg(test)]
-    pub(super) fn begin_consumer_handoff(&self) -> CompactionConsumerHandoffGuard<'_> {
-        self.active_consumers
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        self.epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        CompactionConsumerHandoffGuard { gate: self }
-    }
-
-    /// Snapshot `epoch` only when zero consumers hold an active handoff window (Dekker-ordered).
-    #[inline]
-    pub(super) fn try_snapshot(&self) -> Option<u64> {
-        let e1 = self.epoch.load(std::sync::atomic::Ordering::SeqCst);
-        if self.active_consumers.load(std::sync::atomic::Ordering::SeqCst) != 0 {
-            return None;
-        }
-        let e2 = self.epoch.load(std::sync::atomic::Ordering::SeqCst);
-        (e1 == e2).then_some(e1)
-    }
-
-    /// Verify zero consumers crossed `before_execute` or entered a handoff window since `snap`.
-    #[inline]
-    pub(super) fn is_still_clean(&self, snap: u64) -> bool {
-        self.active_consumers.load(std::sync::atomic::Ordering::SeqCst) == 0
-            && self.epoch.load(std::sync::atomic::Ordering::SeqCst) == snap
-    }
-}
-
-static COMPACTION_HANDOFF_GATE: CompactionHandoffGate = CompactionHandoffGate::new();
+// Production submission handoff gate shared with `real.rs::q_execute_command_lists`, coordinating
+// draining-pool compaction against in-flight consumers between preparation and final
+// `ExecuteCommandLists`.
+pub(super) use super::super::real::CompactionHandoffGate;
+use super::super::real::VRAM_COMPACTION_HANDOFF_GATE as COMPACTION_HANDOFF_GATE;
 
 #[inline]
 pub(super) fn bump_submit_work_gen() {
@@ -2379,6 +2325,7 @@ impl Pages {
                 "D3D12.X: textures in title memory: tiled resources on 64 KiB pages of video memory, one per page of the title's ({pool_mb} MiB pools)"
             );
         }
+        super::super::real::register_vram_submit_verifier(verify_pages_ordered_for_submit_raw);
         bump_submit_work_gen();
         Some(Pages {
             queue,
@@ -2767,7 +2714,9 @@ impl Pages {
 
     /// Submit completed NULL mappings and return their resource owners for release after unlock.
     /// Also advances the compaction submission handoff epoch and drives recovery if a prior
-    /// post-swap compaction `pages.fence` signal failed.
+    /// post-swap compaction `pages.fence` signal failed. Callers MUST check
+    /// `self.pool.is_compaction_sync_unordered()` afterward and fail closed if recovery returned
+    /// `CompactionSyncRecovery::StillUnordered`.
     pub(super) unsafe fn release_held_unmaps(
         &mut self,
         now: std::time::Instant,
@@ -3909,6 +3858,156 @@ pub(super) fn recover_compaction_sync_unordered_with(
     CompactionSyncRecovery::StillUnordered
 }
 
+/// Pure testable final submission-turn VRAM ordering verifier: recovers an unordered pool via
+/// `try_resignal` or `try_sync_drain` (failing closed with `false` if `StillUnordered`), then
+/// reserves and issues a covering GPU `Wait(pages_value)` with automatic `waited[queue_key]`
+/// rollback on `Wait` failure so retrying the exact same fence value re-issues `Wait` and never
+/// permits an unguarded `ExecuteCommandLists`.
+#[cfg(test)]
+pub(super) fn verify_pages_ordered_for_submit_with(
+    pool: &mut TilePool,
+    pages_value: &mut u64,
+    waited: &mut HashMap<usize, u64>,
+    queue_key: usize,
+    try_resignal: impl FnOnce(u64) -> bool,
+    try_sync_drain: impl FnOnce() -> bool,
+    try_wait: impl FnOnce(u64) -> bool,
+) -> bool {
+    if pool.is_compaction_sync_unordered() {
+        match recover_compaction_sync_unordered_with(pool, pages_value, try_resignal, try_sync_drain) {
+            CompactionSyncRecovery::Clean
+            | CompactionSyncRecovery::Resignaled(_)
+            | CompactionSyncRecovery::DrainedSynchronously => {}
+            CompactionSyncRecovery::StillUnordered => return false,
+        }
+    }
+    let Some(previous) = reserve_page_wait_with_prev(waited, queue_key, *pages_value) else {
+        return true;
+    };
+    if try_wait(*pages_value) {
+        true
+    } else {
+        rollback_page_wait(waited, queue_key, *pages_value, previous);
+        false
+    }
+}
+
+/// Production final submission-turn VRAM ordering verifier invoked from `real.rs` strictly inside
+/// `queue_submit::with(queue_raw)` BEFORE native `ExecuteCommandLists`.
+///
+/// Lock order: caller holds `queue_submit(queue_raw)`. This verifier NEVER acquires
+/// `vram::wait_gate.serial` (avoiding `wait_gate.serial -> queue_submit` inversion); it acquires
+/// `PAGES` only briefly (`queue_submit(title_queue) -> PAGES -> queue_submit(pages.queue)`) and
+/// drops `PAGES` before any synchronous private-fence drain or re-entrant `native_queue_wait`.
+pub(super) unsafe fn verify_pages_ordered_for_submit_raw(queue_raw: *mut c_void) -> bool {
+    let queue_key = queue_raw as usize;
+    let Some(queue) = ID3D12CommandQueue::from_raw_borrowed(&queue_raw) else {
+        return false;
+    };
+    let mut dev: Option<ID3D12Device> = None;
+    if queue.GetDevice(&mut dev).is_err() {
+        return false;
+    }
+    let Some(dev) = dev else {
+        return false;
+    };
+    let dev_key = dev.as_raw() as usize;
+
+    // Phase 1: check per-device `compaction_sync_unordered` under `PAGES`. Try non-blocking
+    // verified `Signal(pages.value + 1)` first; if that fails, drop `PAGES` before issuing a
+    // synchronous private-fence drain on `pages.queue`.
+    let drain_target: Option<(ID3D12CommandQueue, u64)> = {
+        let mut g = lock_pages();
+        match g.get_mut(&dev_key) {
+            Some(Some(pages)) => {
+                if pages.pool.is_compaction_sync_unordered() {
+                    let q_ref = &pages.queue;
+                    let f_ref = &pages.fence;
+                    match recover_compaction_sync_unordered_with(
+                        &mut pages.pool,
+                        &mut pages.value,
+                        |next| super::super::real::native_queue_signal(q_ref, f_ref, next).is_ok(),
+                        || false,
+                    ) {
+                        CompactionSyncRecovery::Clean
+                        | CompactionSyncRecovery::Resignaled(_)
+                        | CompactionSyncRecovery::DrainedSynchronously => None,
+                        CompactionSyncRecovery::StillUnordered => {
+                            Some((pages.queue.clone(), pages.pool.compaction_unordered_gen()))
+                        }
+                    }
+                } else {
+                    None
+                }
+            }
+            _ => {
+                super::super::real::clear_vram_wait_failed(queue_key);
+                return true;
+            }
+        }
+    };
+
+    if let Some((pages_queue, unordered_gen)) = drain_target {
+        let drained = dev.GetDeviceRemovedReason().is_ok()
+            && dev
+                .CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE)
+                .ok()
+                .is_some_and(|drain_fence| {
+                    super::super::real::native_queue_signal(&pages_queue, &drain_fence, 1).is_ok()
+                        && crate::gpu::fence::wait(&drain_fence, 1, &dev, None, 2_000).is_ok()
+                        && dev.GetDeviceRemovedReason().is_ok()
+                });
+        if !drained {
+            return false;
+        }
+        let mut g = lock_pages();
+        if let Some(Some(pages)) = g.get_mut(&dev_key) {
+            if pages.pool.compaction_unordered_gen() == unordered_gen {
+                pages.pool.clear_compaction_sync_unordered();
+                bump_submit_work_gen();
+            }
+        }
+    }
+
+    // Phase 2: re-check per-device unordered status and reserve a covering `Wait(pages.fence, val)`
+    // under `PAGES`, rolling back on failure so retries for the exact same value re-issue `Wait`.
+    let wait_req: Option<(ID3D12Fence, u64, Option<u64>)> = {
+        let mut g = lock_pages();
+        match g.get_mut(&dev_key) {
+            Some(Some(pages)) => {
+                if pages.pool.is_compaction_sync_unordered() {
+                    return false;
+                }
+                let value = pages.value;
+                reserve_page_wait_with_prev(&mut pages.waited, queue_key, value)
+                    .map(|previous| (pages.fence.clone(), value, previous))
+            }
+            _ => {
+                super::super::real::clear_vram_wait_failed(queue_key);
+                return true;
+            }
+        }
+    };
+
+    if let Some((fence, value, previous)) = wait_req {
+        if super::super::real::native_queue_wait(queue, &fence, value).is_ok() {
+            super::super::list_x::note_internal_wait(queue_key, "texture page mappings", &fence, value);
+        } else {
+            let mut g = lock_pages();
+            if let Some(Some(pages)) = g.get_mut(&dev_key) {
+                if pages.fence.as_raw() == fence.as_raw() {
+                    rollback_page_wait(&mut pages.waited, queue_key, value, previous);
+                }
+            }
+            super::super::real::note_vram_wait_failed(queue_key);
+            return false;
+        }
+    }
+
+    super::super::real::clear_vram_wait_failed(queue_key);
+    true
+}
+
 /// Pure Step-1 planner for draining-pool compaction: verifies EVERY live tile in `cand.heap`
 /// belongs exclusively to cold, single-owner, read-only mapped `Levels` groups whose tiles all
 /// reside strictly inside `cand.heap` (`group_is_pure_single_heap`). Rejects mixed-heap groups
@@ -4741,6 +4840,7 @@ unsafe fn compact_one_draining_heap(
                                 }
                             }
                             CompactionSyncRecovery::StillUnordered => {
+                                let mut drained = false;
                                 if dev.GetDeviceRemovedReason().is_ok() {
                                     if let Ok(drain_fence) =
                                         dev.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE)
@@ -4756,8 +4856,19 @@ unsafe fn compact_one_draining_heap(
                                                 pages.pool.clear_compaction_sync_unordered();
                                                 bump_submit_work_gen();
                                             }
+                                            drained = true;
                                         }
                                     }
+                                }
+                                if !drained {
+                                    // Both resignal and private-fence drain failed: keep
+                                    // `compaction_sync_unordered` latched on `dev_key` so
+                                    // `real.rs`'s final submission-turn verifier blocks every
+                                    // native `ExecuteCommandLists` fail-closed until recovery
+                                    // succeeds.
+                                    crate::xlog_error!(
+                                        "D3D12.X: draining-pool compaction post-swap signal AND private drain failed on device {dev_key:#x}; blocking ExecuteCommandLists until ordered recovery succeeds"
+                                    );
                                 }
                             }
                             CompactionSyncRecovery::Clean

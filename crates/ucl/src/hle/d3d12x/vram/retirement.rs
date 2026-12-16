@@ -113,12 +113,65 @@ pub(super) fn record_before_execute_timing(measured: BeforeExecuteTiming) {
     });
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn reserve_page_wait(waited: &mut HashMap<usize, u64>, queue: usize, value: u64) -> bool {
-    if value == 0 || waited.get(&queue).copied().unwrap_or(0) >= value {
-        return false;
+    reserve_page_wait_with_prev(waited, queue, value).is_some()
+}
+
+/// Reserve a GPU `Wait(pages.fence, value)` for `queue`, returning `Some(previous)` (the queue's
+/// prior completed wait value, or `None` if never waited) when a wait must be issued. Callers MUST
+/// call [`rollback_page_wait`] on `Wait` failure so retrying the exact same `value` re-issues `Wait`.
+pub(super) fn reserve_page_wait_with_prev(
+    waited: &mut HashMap<usize, u64>,
+    queue: usize,
+    value: u64,
+) -> Option<Option<u64>> {
+    let previous = waited.get(&queue).copied();
+    if value == 0 || previous.unwrap_or(0) >= value {
+        return None;
     }
     waited.insert(queue, value);
-    true
+    Some(previous)
+}
+
+/// Roll back a `waited[queue]` reservation when `native_queue_wait` fails, restoring `previous`
+/// only if `waited[queue]` still holds the failed `value`.
+pub(super) fn rollback_page_wait(
+    waited: &mut HashMap<usize, u64>,
+    queue: usize,
+    value: u64,
+    previous: Option<u64>,
+) {
+    if waited.get(&queue) != Some(&value) {
+        return;
+    }
+    match previous {
+        Some(prev) => {
+            waited.insert(queue, prev);
+        }
+        None => {
+            waited.remove(&queue);
+        }
+    }
+}
+
+/// Pure helper combining reservation, `issue_wait`, and rollback on `Wait` failure for unit tests.
+#[cfg(test)]
+pub(super) fn issue_reserved_page_wait_with(
+    waited: &mut HashMap<usize, u64>,
+    queue: usize,
+    value: u64,
+    issue_wait: impl FnOnce(u64) -> bool,
+) -> Result<bool, ()> {
+    let Some(previous) = reserve_page_wait_with_prev(waited, queue, value) else {
+        return Ok(false);
+    };
+    if issue_wait(value) {
+        Ok(true)
+    } else {
+        rollback_page_wait(waited, queue, value, previous);
+        Err(())
+    }
 }
 
 /// Reclaimed heaps waiting for `unmap_mark` (if any) and every live queue's fence mark on one device.
@@ -419,6 +472,7 @@ pub(super) fn device_retire_state(dev_key: usize) -> DeviceRetire {
 /// cached device objects are extracted from their locks and dropped afterward; batches keep clones.
 pub(in crate::hle::d3d12x) fn forget_queue(id: super::super::present::QueueId) {
     let queue = id.raw();
+    super::super::real::clear_vram_wait_failed(queue);
     {
         let mut pages = PAGES.lock().unwrap();
         for pages in pages.values_mut().flatten() {
@@ -2224,27 +2278,33 @@ pub(super) fn can_mark_submit_synced(
 /// `wait_gate.serial` and `PAGES.lock()` when `queue` has already synchronized with the current
 /// `SUBMIT_WORK_GEN` (no new `Pages` creation, tile mapping/unmapping, queued `HeldUnmap`,
 /// `mapped_dirty` insertion, or physical remap since `queue`'s last clean [`before_execute`]).
-pub(in crate::hle::d3d12x) unsafe fn before_execute_for_upload(queue: &ID3D12CommandQueue) {
+/// Returns `true` iff `queue` is provably ordered behind all live page mappings on its device.
+pub(in crate::hle::d3d12x) unsafe fn before_execute_for_upload(queue: &ID3D12CommandQueue) -> bool {
     let queue_key = queue.as_raw() as usize;
     let cur_gen = current_submit_work_gen();
-    if cur_gen != 0 {
+    if cur_gen != 0 && !super::super::real::has_vram_wait_failed(queue_key) {
         let already_synced = wait_gates()
             .lock()
             .unwrap()
             .get(&queue_key)
             .is_some_and(|gate| gate.is_synced_to(cur_gen));
         if already_synced {
-            return;
+            return true;
         }
     }
-    before_execute(queue);
+    before_execute(queue)
 }
 
 /// Before GPU work on `queue`: have it wait for every tile mapping made so far on its device,
 /// release any previously retired heaps whose GPU fences have completed, and periodically (once
 /// per second per device) retire completely empty 64 MiB VRAM pool heaps and idle arenas behind
 /// per-queue GPU fence signals across all live queues on the device.
-pub(in crate::hle::d3d12x) unsafe fn before_execute(queue: &ID3D12CommandQueue) {
+///
+/// Returns `true` iff `queue` is provably ordered behind all live page mappings on its device;
+/// returns `false` (and records failure for `real.rs`'s final submission-turn gate) when the
+/// device remains `compaction_sync_unordered` or `native_queue_wait` fails.
+pub(in crate::hle::d3d12x) unsafe fn before_execute(queue: &ID3D12CommandQueue) -> bool {
+    super::super::real::register_vram_submit_verifier(verify_pages_ordered_for_submit_raw);
     let measure = before_execute_timing_active();
     let mut measured = BeforeExecuteTiming { calls: measure as usize, ..Default::default() };
     let gate_started = measure.then(std::time::Instant::now);
@@ -2266,13 +2326,15 @@ pub(in crate::hle::d3d12x) unsafe fn before_execute(queue: &ID3D12CommandQueue) 
         dev
     });
     let Some(dev) = dev else {
+        super::super::real::note_vram_wait_failed(queue_key);
+        wait_gate.mark_synced(0);
         if let Some(started) = device_started {
             measured.device = started.elapsed();
         }
         if measure {
             record_before_execute_timing(measured);
         }
-        return;
+        return false;
     };
     if let Some(started) = device_started {
         measured.device = started.elapsed();
@@ -2295,9 +2357,10 @@ pub(in crate::hle::d3d12x) unsafe fn before_execute(queue: &ID3D12CommandQueue) 
     );
     let mut slack_async_reclaim_bytes = 0u64;
     let mut synced_gen = 0u64;
+    let mut sync_unordered = false;
     let mut do_reclaim = false;
     let mut completed_unmaps = Vec::new();
-    let mut wait = None;
+    let mut wait: Option<(ID3D12Fence, u64, Option<u64>)> = None;
     let state_started = measure.then(std::time::Instant::now);
     let cur_reclaim_epoch = local_budget::reclaim_open_epoch();
     let over_ceiling_now = local_budget::local_over_budget_active() || local_budget::hard_reclaim_active();
@@ -2337,9 +2400,13 @@ pub(in crate::hle::d3d12x) unsafe fn before_execute(queue: &ID3D12CommandQueue) 
                 completed_unmaps = pages.release_held_unmaps(now, |fence| {
                     observed_completion(&unmap_completions, fence, |known, current| known.as_raw() == current.as_raw())
                 });
-                let value = pages.value;
-                if reserve_page_wait(&mut pages.waited, queue_key, value) {
-                    wait = Some((pages.fence.clone(), value));
+                if pages.pool.is_compaction_sync_unordered() {
+                    sync_unordered = true;
+                } else {
+                    let value = pages.value;
+                    if let Some(previous) = reserve_page_wait_with_prev(&mut pages.waited, queue_key, value) {
+                        wait = Some((pages.fence.clone(), value, previous));
+                    }
                 }
                 let slack_excess = pages.target_slack_excess_bytes();
                 if slack_excess > 0 {
@@ -2361,13 +2428,15 @@ pub(in crate::hle::d3d12x) unsafe fn before_execute(queue: &ID3D12CommandQueue) 
                     pages.last_reclaim = now;
                     do_reclaim = true;
                 }
-                if can_mark_submit_synced(
-                    pages.mapped_dirty.is_empty(),
-                    pages.held_unmaps.is_empty(),
-                    alias_invalidate_enabled(),
-                    current_remap_seq(),
-                    pages.last_remap_seq,
-                ) {
+                if !sync_unordered
+                    && can_mark_submit_synced(
+                        pages.mapped_dirty.is_empty(),
+                        pages.held_unmaps.is_empty(),
+                        alias_invalidate_enabled(),
+                        current_remap_seq(),
+                        pages.last_remap_seq,
+                    )
+                {
                     synced_gen = gen_snap;
                 }
             }
@@ -2423,9 +2492,13 @@ pub(in crate::hle::d3d12x) unsafe fn before_execute(queue: &ID3D12CommandQueue) 
                 completed_unmaps = pages.release_held_unmaps(now, |fence| {
                     observed_completion(&unmap_completions, fence, |known, current| known.as_raw() == current.as_raw())
                 });
-                let value = pages.value;
-                if reserve_page_wait(&mut pages.waited, queue_key, value) {
-                    wait = Some((pages.fence.clone(), value));
+                if pages.pool.is_compaction_sync_unordered() {
+                    sync_unordered = true;
+                } else {
+                    let value = pages.value;
+                    if let Some(previous) = reserve_page_wait_with_prev(&mut pages.waited, queue_key, value) {
+                        wait = Some((pages.fence.clone(), value, previous));
+                    }
                 }
                 let slack_excess = pages.target_slack_excess_bytes();
                 if slack_excess > 0 {
@@ -2447,7 +2520,7 @@ pub(in crate::hle::d3d12x) unsafe fn before_execute(queue: &ID3D12CommandQueue) 
                     pages.last_reclaim = now;
                     do_reclaim = true;
                 }
-                if eager_lazy.is_empty() {
+                if !sync_unordered && eager_lazy.is_empty() {
                     let gen_snap = current_submit_work_gen();
                     if can_mark_submit_synced(
                         pages.mapped_dirty.is_empty(),
@@ -2468,19 +2541,33 @@ pub(in crate::hle::d3d12x) unsafe fn before_execute(queue: &ID3D12CommandQueue) 
             }
             let mut g = lock_pages();
             if let Some(Some(pages)) = g.get_mut(&dev_key) {
-                let value = pages.value;
-                if reserve_page_wait(&mut pages.waited, queue_key, value) {
-                    wait = Some((pages.fence.clone(), value));
-                }
-                let gen_snap = current_submit_work_gen();
-                if can_mark_submit_synced(
-                    pages.mapped_dirty.is_empty(),
-                    pages.held_unmaps.is_empty(),
-                    alias_invalidate_enabled(),
-                    current_remap_seq(),
-                    pages.last_remap_seq,
-                ) {
-                    synced_gen = gen_snap;
+                if pages.pool.is_compaction_sync_unordered() {
+                    sync_unordered = true;
+                    if let Some((ref fence, val, prev)) = wait.take() {
+                        if pages.fence.as_raw() == fence.as_raw() {
+                            rollback_page_wait(&mut pages.waited, queue_key, val, prev);
+                        }
+                    }
+                } else {
+                    sync_unordered = false;
+                    let value = pages.value;
+                    if let Some(next_prev) = reserve_page_wait_with_prev(&mut pages.waited, queue_key, value) {
+                        let orig_prev = match &wait {
+                            Some((f, _, prev)) if f.as_raw() == pages.fence.as_raw() => *prev,
+                            _ => next_prev,
+                        };
+                        wait = Some((pages.fence.clone(), value, orig_prev));
+                    }
+                    let gen_snap = current_submit_work_gen();
+                    if can_mark_submit_synced(
+                        pages.mapped_dirty.is_empty(),
+                        pages.held_unmaps.is_empty(),
+                        alias_invalidate_enabled(),
+                        current_remap_seq(),
+                        pages.last_remap_seq,
+                    ) {
+                        synced_gen = gen_snap;
+                    }
                 }
             }
         }
@@ -2501,12 +2588,31 @@ pub(in crate::hle::d3d12x) unsafe fn before_execute(queue: &ID3D12CommandQueue) 
         measured.reclaim_passes = do_reclaim as usize;
     }
     let queue_wait_started = measure.then(std::time::Instant::now);
-    let mut wait_ok = true;
-    if let Some((fence, value)) = wait {
-        wait_ok = super::super::real::native_queue_wait(queue, &fence, value).is_ok();
-        super::super::list_x::note_internal_wait(queue_key, "texture page mappings", &fence, value);
+    let mut wait_ok = !sync_unordered;
+    if let Some((fence, value, previous)) = wait {
+        if sync_unordered {
+            wait_ok = false;
+        } else {
+            wait_ok = super::super::real::native_queue_wait(queue, &fence, value).is_ok();
+            if wait_ok {
+                super::super::list_x::note_internal_wait(queue_key, "texture page mappings", &fence, value);
+            } else {
+                let mut g = lock_pages();
+                if let Some(Some(pages)) = g.get_mut(&dev_key) {
+                    if pages.fence.as_raw() == fence.as_raw() {
+                        rollback_page_wait(&mut pages.waited, queue_key, value, previous);
+                    }
+                }
+            }
+        }
     }
-    wait_gate.mark_synced(if wait_ok { synced_gen } else { 0 });
+    if wait_ok {
+        super::super::real::clear_vram_wait_failed(queue_key);
+        wait_gate.mark_synced(synced_gen);
+    } else {
+        super::super::real::note_vram_wait_failed(queue_key);
+        wait_gate.mark_synced(0);
+    }
     if let Some(started) = queue_wait_started {
         measured.queue_wait = started.elapsed();
     }
@@ -2557,6 +2663,7 @@ pub(in crate::hle::d3d12x) unsafe fn before_execute(queue: &ID3D12CommandQueue) 
     if measure {
         record_before_execute_timing(measured);
     }
+    wait_ok
 }
 
 #[cfg(test)]
