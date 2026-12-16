@@ -440,8 +440,8 @@ impl Bvh {
 pub const WALK_TILE: u64 = 0x1_0000;
 /// node offsets and parent pointers further than this from a structure's base are not followed
 const WALK_SPAN: u64 = 2 << 30;
-/// tiles a walk keeps read (64 MiB): more and they are read again
-const WALK_CACHE: usize = 1024;
+/// tiles a walk keeps read (128 MiB): oldest tile is evicted FIFO with buffer reuse on overflow
+const WALK_CACHE: usize = 2048;
 /// root ids followed into one bottom level (besides its header's)
 const WALK_ROOTS: usize = 8;
 
@@ -512,11 +512,13 @@ pub struct Scene {
     pub cut_info: Option<WalkCut>,
 }
 
-/// The title's memory as a walk reads it: whole tiles, a few kept; a tile that cannot be read
-/// whole is read for the bytes asked only.
+/// The title's memory as a walk reads it: whole tiles in a bounded FIFO cache with buffer reuse;
+/// a tile that cannot be read whole is read for the bytes asked only.
 struct Mem<'r> {
     read: &'r mut dyn FnMut(u64, &mut [u8]) -> bool,
     tiles: std::collections::HashMap<u64, Option<Box<[u8]>>>,
+    ring: std::collections::VecDeque<u64>,
+    cache_cap: usize,
     bytes: u64,
     nodes: u64,
     lim: Limits,
@@ -537,13 +539,23 @@ impl Mem<'_> {
                 if self.bytes >= self.lim.bytes {
                     return Err(true);
                 }
-                if self.tiles.len() >= WALK_CACHE {
-                    self.tiles.clear();
+                let cap = self.cache_cap.max(1);
+                let mut recycled = None;
+                while self.tiles.len() >= cap {
+                    if let Some(oldest) = self.ring.pop_front() {
+                        if let Some(Some(buf)) = self.tiles.remove(&oldest) {
+                            recycled = Some(buf);
+                        }
+                    } else {
+                        self.tiles.clear();
+                        break;
+                    }
                 }
                 self.bytes += WALK_TILE;
-                let mut b = vec![0u8; WALK_TILE as usize].into_boxed_slice();
+                let mut b = recycled.unwrap_or_else(|| vec![0u8; WALK_TILE as usize].into_boxed_slice());
                 let whole = t.checked_add(WALK_TILE).is_some() && (self.read)(t, &mut b);
                 self.tiles.insert(t, whole.then_some(b));
+                self.ring.push_back(t);
             }
             match &self.tiles[&t] {
                 Some(b) => dst.copy_from_slice(&b[(p - t) as usize..][..n]),
@@ -640,7 +652,7 @@ fn walk(mem: &mut Mem, base: u64, roots: &[u32], top: bool, found: &mut Vec<(u64
             BOX32 => (128, true),
             4 => (64, true),
             INSTANCE => (128, top),
-            0..=3 => (64, !top),
+            0..=3 | 7 => (64, !top),
             _ => (0, false),
         };
         let off = node_at(n) as u64;
@@ -690,7 +702,7 @@ fn walk(mem: &mut Mem, base: u64, roots: &[u32], top: bool, found: &mut Vec<(u64
             }
         }
         match ty {
-            BOX32 | 4 => stack.extend((0..4).rev().map(|c| word(b, 4 * c)).filter(|&c| c != INVALID)),
+            BOX32 | 4 => stack.extend((0..4).rev().map(|c| word(b, 4 * c)).filter(|&c| c != INVALID && c != 0)),
             INSTANCE => {
                 let (root, addr) = (word(b, 56) & 0x3FFF_FFFF, (word(b, 60) as u64) << 8);
                 if addr != 0 && root != 0x3FFF_FFFF {
@@ -711,7 +723,15 @@ fn walk(mem: &mut Mem, base: u64, roots: &[u32], top: bool, found: &mut Vec<(u64
 /// of them cannot be read). A bottom level is walked when `walk(address)` says so (one known
 /// already need not be). Never more than `lim`; what was left out is in the `cut`s.
 pub fn walk_scene(read: &mut dyn FnMut(u64, &mut [u8]) -> bool, base: u64, lim: &Limits, walk_bottom: &mut dyn FnMut(u64) -> bool) -> Scene {
-    let mut mem = Mem { read, tiles: Default::default(), bytes: 0, nodes: 0, lim: *lim };
+    let mut mem = Mem {
+        read,
+        tiles: Default::default(),
+        ring: Default::default(),
+        cache_cap: WALK_CACHE,
+        bytes: 0,
+        nodes: 0,
+        lim: *lim,
+    };
     let mut found = Vec::new();
     let top = walk(&mut mem, base, &[], true, &mut found);
     let mut s = Scene { cut: top.cut, cut_info: top.cut_info, top, ..Default::default() };
@@ -746,3 +766,165 @@ pub fn walk_scene(read: &mut dyn FnMut(u64, &mut [u8]) -> bool, base: u64, lim: 
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+#[cfg(test)]
+mod walk_hardening_tests {
+    use super::*;
+
+    fn read_regions(regions: &[(u64, Vec<u8>)]) -> impl FnMut(u64, &mut [u8]) -> bool + '_ {
+        move |a, out| {
+            let r = regions.iter().find(|(at, d)| a >= *at && a + out.len() as u64 <= at + d.len() as u64);
+            r.map(|(at, d)| out.copy_from_slice(&d[(a - at) as usize..][..out.len()])).is_some()
+        }
+    }
+
+    #[test]
+    fn box32_and_box16_zero_child_slots_are_skipped_without_bad_node_id_cut() {
+        const TOP_VA: u64 = 0x20_0000_0000;
+        const BLAS_VA: u64 = 0x10_0000_0000;
+
+        // BLAS with BOX32 root having `[tri_child, 0, INVALID, 0]`: zero child slots must be
+        // skipped cleanly (matching `intersect_node`) without tripping `"bad node id"`.
+        let mut blas_box32 = vec![0u8; WALK_TILE as usize];
+        let blas_root32 = (HEADER_BYTES / 8) as u32 | BOX32;
+        let tri_off = HEADER_BYTES + BOX_BYTES;
+        let tri_id = (tri_off / 8) as u32;
+        put(&mut blas_box32, ROOT_AT, &[blas_root32]);
+        put(&mut blas_box32, HEADER_BYTES, &[tri_id, 0, INVALID, 0]);
+        put(&mut blas_box32, tri_off + 48, &[1, 0, INVALID, 0x89]);
+
+        // TLAS with BOX32 root having `[inst_child, 0, 0, INVALID]`.
+        let mut tlas = vec![0u8; WALK_TILE as usize];
+        let top_root = (HEADER_BYTES / 8) as u32 | BOX32;
+        let inst_off = HEADER_BYTES + BOX_BYTES;
+        let inst_id = (inst_off / 8) as u32 | INSTANCE;
+        put(&mut tlas, ROOT_AT, &[top_root]);
+        put(&mut tlas, HEADER_BYTES, &[inst_id, 0, 0, INVALID]);
+        put(&mut tlas, inst_off + 56, &[blas_root32, (BLAS_VA >> 8) as u32]);
+
+        let regions = vec![(TOP_VA, tlas.clone()), (BLAS_VA, blas_box32)];
+        let s = walk_scene(&mut read_regions(&regions), TOP_VA, &Limits::default(), &mut |_| true);
+        assert_eq!(s.cut, None, "unused 0 child slots in BOX32 must not trigger bad node id");
+        assert_eq!(s.top.nodes, 2);
+        assert_eq!(s.referenced, vec![BLAS_VA]);
+        assert_eq!(s.bottoms.len(), 1);
+        assert_eq!(s.bottoms[0].nodes, 2);
+        assert_eq!(s.bottoms[0].cut, None);
+
+        // BOX16 (type 4) root with `[0, tri_child, 0, INVALID]` also skips 0 cleanly.
+        let mut blas_box16 = vec![0u8; WALK_TILE as usize];
+        let blas_root16 = (HEADER_BYTES / 8) as u32 | 4;
+        let tri16_off = HEADER_BYTES + 64;
+        let tri16_id = (tri16_off / 8) as u32;
+        put(&mut blas_box16, ROOT_AT, &[blas_root16]);
+        put(&mut blas_box16, HEADER_BYTES, &[0, tri16_id, 0, INVALID]);
+        put(&mut blas_box16, tri16_off + 48, &[1, 0, INVALID, 0x89]);
+        put(&mut tlas, inst_off + 56, &[blas_root16, (BLAS_VA >> 8) as u32]);
+
+        let regions16 = vec![(TOP_VA, tlas), (BLAS_VA, blas_box16)];
+        let s16 = walk_scene(&mut read_regions(&regions16), TOP_VA, &Limits::default(), &mut |_| true);
+        assert_eq!(s16.cut, None, "unused 0 child slots in BOX16 must not trigger bad node id");
+        assert_eq!(s16.bottoms[0].nodes, 2);
+
+        // An all-zero header root (`ROOT_AT == 0`) must STILL report `"bad node id"` with node 0
+        // so `bvh_want::is_uninitialized_zero_header` keeps detecting uninitialized headers.
+        let zero_tlas = vec![0u8; WALK_TILE as usize];
+        let zero_regions = vec![(TOP_VA, zero_tlas)];
+        let sz = walk_scene(&mut read_regions(&zero_regions), TOP_VA, &Limits::default(), &mut |_| true);
+        assert_eq!(sz.top.nodes, 0);
+        assert_eq!(sz.top.cut, Some("bad node id"));
+        assert_eq!(sz.top.cut_info.map(|c| c.node), Some(0));
+    }
+
+    #[test]
+    fn procedural_leaf_type_7_is_walked_in_bottom_level_and_rejected_in_top_level() {
+        const TOP_VA: u64 = 0x22_0000_0000;
+        const BLAS_VA: u64 = 0x12_0000_0000;
+
+        let mut blas = vec![0u8; WALK_TILE as usize];
+        let blas_root = (HEADER_BYTES / 8) as u32 | BOX32;
+        let proc_off = HEADER_BYTES + BOX_BYTES;
+        let proc_id = (proc_off / 8) as u32 | 7;
+        put(&mut blas, ROOT_AT, &[blas_root]);
+        put(&mut blas, HEADER_BYTES, &[proc_id, INVALID, INVALID, INVALID]);
+
+        let mut tlas = vec![0u8; WALK_TILE as usize];
+        let top_root = (HEADER_BYTES / 8) as u32 | BOX32;
+        let inst_off = HEADER_BYTES + BOX_BYTES;
+        let inst_id = (inst_off / 8) as u32 | INSTANCE;
+        put(&mut tlas, ROOT_AT, &[top_root]);
+        put(&mut tlas, HEADER_BYTES, &[inst_id, INVALID, INVALID, INVALID]);
+        put(&mut tlas, inst_off + 56, &[blas_root, (BLAS_VA >> 8) as u32]);
+
+        let regions = vec![(TOP_VA, tlas), (BLAS_VA, blas)];
+        let s = walk_scene(&mut read_regions(&regions), TOP_VA, &Limits::default(), &mut |_| true);
+        assert_eq!(s.cut, None, "procedural leaf type 7 in BLAS must walk cleanly");
+        assert_eq!(s.bottoms[0].nodes, 2);
+
+        // Type 7 on a top-level BVH remains invalid (`"bad node id"`).
+        let mut bad_top = vec![0u8; WALK_TILE as usize];
+        put(&mut bad_top, ROOT_AT, &[((HEADER_BYTES / 8) as u32) | 7]);
+        let bad_regions = vec![(TOP_VA, bad_top)];
+        let sb = walk_scene(&mut read_regions(&bad_regions), TOP_VA, &Limits::default(), &mut |_| true);
+        assert_eq!((sb.top.nodes, sb.top.cut), (0, Some("bad node id")));
+    }
+
+    #[test]
+    fn walk_cache_evicts_oldest_tile_fifo_without_cliff_clearing_recent_tiles() {
+        const T0: u64 = 0x10_0000;
+        const T1: u64 = T0 + WALK_TILE;
+        const T2: u64 = T0 + 2 * WALK_TILE;
+
+        let read_counts = [
+            std::cell::Cell::new(0usize),
+            std::cell::Cell::new(0),
+            std::cell::Cell::new(0),
+        ];
+        let counts = || [read_counts[0].get(), read_counts[1].get(), read_counts[2].get()];
+        let mut reader = |a: u64, out: &mut [u8]| {
+            let idx = match a {
+                T0 => 0,
+                T1 => 1,
+                T2 => 2,
+                _ => return false,
+            };
+            read_counts[idx].set(read_counts[idx].get() + 1);
+            out.fill((idx + 1) as u8);
+            true
+        };
+        let mut mem = Mem {
+            read: &mut reader,
+            tiles: Default::default(),
+            ring: Default::default(),
+            cache_cap: 2,
+            bytes: 0,
+            nodes: 0,
+            lim: Limits::default(),
+        };
+        let mut buf = [0u8; 4];
+
+        assert_eq!(mem.get(T0, &mut buf), Ok(()));
+        assert_eq!(buf, [1; 4]);
+        assert_eq!(mem.get(T1, &mut buf), Ok(()));
+        assert_eq!(buf, [2; 4]);
+        // 3rd tile evicts ONLY T0 (keeps T1 hot in cache instead of cliff-clearing!).
+        assert_eq!(mem.get(T2, &mut buf), Ok(()));
+        assert_eq!(buf, [3; 4]);
+        assert_eq!(mem.tiles.len(), 2);
+        assert_eq!(mem.ring.len(), 2);
+
+        // Re-reading T1 and T2 must hit cache (zero extra reads).
+        assert_eq!(mem.get(T1 + 64, &mut buf), Ok(()));
+        assert_eq!(buf, [2; 4]);
+        assert_eq!(mem.get(T2 + 64, &mut buf), Ok(()));
+        assert_eq!(buf, [3; 4]);
+        assert_eq!(counts(), [1, 1, 1], "FIFO eviction must keep recent T1 and T2 cached");
+
+        // Re-reading evicted T0 re-fetches T0 and evicts T1, keeping T2 hot.
+        assert_eq!(mem.get(T0 + 64, &mut buf), Ok(()));
+        assert_eq!(buf, [1; 4]);
+        assert_eq!(mem.get(T2 + 128, &mut buf), Ok(()));
+        assert_eq!(buf, [3; 4]);
+        assert_eq!(counts(), [2, 1, 1]);
+    }
+}

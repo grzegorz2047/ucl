@@ -284,7 +284,11 @@ fn run_due_walk(
 /// with an unreadable child tile preserves the `"bad node id"` first-cut diagnostic yet remains
 /// transient-incomplete and recovers via `due()` alone once the child tile becomes readable
 /// without `mark_written`.
-fn assert_mixed_bad_sibling_and_unreadable_child_recovers_via_due(bad_sibling: u32) {
+fn assert_mixed_bad_sibling_and_unreadable_child_recovers_via_due(
+    bad_sibling: u32,
+    expected_cut_before: Option<&'static str>,
+    expected_cut_after: Option<&'static str>,
+) {
     const TLAS_VA: u64 = 0x7000_0000;
     const BLAS_VA: u64 = 0x8000_0000;
     const CHILD_TILE: u64 = BLAS_VA + TILE;
@@ -334,7 +338,7 @@ fn assert_mixed_bad_sibling_and_unreadable_child_recovers_via_due(bad_sibling: u
     // 1. First walk: bad sibling hits "bad node id" first, while child tile is unreadable.
     let (s1, tiles1) = do_walk(&mut r, child_mapped);
     assert_eq!(s1.bottoms.len(), 1);
-    assert_eq!(s1.bottoms[0].cut, Some("bad node id"), "first-cut diagnostic must remain preserved");
+    assert_eq!(s1.bottoms[0].cut, expected_cut_before, "first-cut diagnostic must remain preserved");
     assert!(!s1.bottoms[0].unreadable_tiles.is_empty(), "unreadable child tile must be recorded");
     assert!(!tiles1.contains(&(CHILD_TILE, TILE)), "unreadable child tile must not be requested");
     assert!(r.bottoms[&BLAS_VA].stale, "mixed-cut BLAS with unreadable tile must stay stale");
@@ -347,7 +351,7 @@ fn assert_mixed_bad_sibling_and_unreadable_child_recovers_via_due(bad_sibling: u
 
     // 3. Re-walk initiated by due() recovers the child tile and clears stale.
     let (s2, tiles2) = do_walk(&mut r, child_mapped);
-    assert_eq!(s2.bottoms[0].cut, Some("bad node id"), "malformed sibling diagnostic still intact");
+    assert_eq!(s2.bottoms[0].cut, expected_cut_after, "malformed sibling diagnostic still intact");
     assert!(s2.bottoms[0].unreadable_tiles.is_empty(), "child tile is now readable");
     let covers_child = tiles2.iter().any(|&(at, len)| CHILD_TILE >= at && CHILD_TILE + TILE <= at + len);
     assert!(covers_child, "recovered child tile {CHILD_TILE:#x} must now be requested: {tiles2:x?}");
@@ -358,13 +362,19 @@ fn assert_mixed_bad_sibling_and_unreadable_child_recovers_via_due(bad_sibling: u
 
 #[test]
 fn mixed_zero_sibling_and_unreadable_child_recovers_via_due_without_mark_written() {
-    assert_mixed_bad_sibling_and_unreadable_child_recovers_via_due(0);
+    // Child slot `0` in BOX32 is skipped as an unused slot (no spurious "bad node id" cut), so
+    // the genuine "node unreadable" cut is surfaced first and clears completely once mapped.
+    assert_mixed_bad_sibling_and_unreadable_child_recovers_via_due(0, Some("node unreadable"), None);
 }
 
 #[test]
 fn mixed_nonzero_malformed_sibling_and_unreadable_child_recovers_via_due_without_mark_written() {
     // Nonzero malformed child id (offset inside header: 0x10 | BOX32) so filtering 0 alone cannot mask it.
-    assert_mixed_bad_sibling_and_unreadable_child_recovers_via_due(0x10 | bvh::BOX32);
+    assert_mixed_bad_sibling_and_unreadable_child_recovers_via_due(
+        0x10 | bvh::BOX32,
+        Some("bad node id"),
+        Some("bad node id"),
+    );
 }
 
 /// Top-level mixed cut (`[malformed_nonzero, unreadable_instance, INVALID, INVALID]`) must also

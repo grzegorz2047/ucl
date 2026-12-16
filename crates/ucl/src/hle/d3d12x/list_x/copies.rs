@@ -1401,6 +1401,141 @@ impl std::ops::DerefMut for InlineBarriers {
     }
 }
 
+/// Cause breakdown for `castable_force_full_sync = true` escalations during barrier reconciliation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CastableForceFullSyncCause {
+    AliasCollapse = 0,
+    SkipFallback = 1,
+    EmitFallback = 2,
+    EmitManyFallback = 3,
+    BatchConflict = 4,
+}
+
+static CASTABLE_FORCE_FULL_SYNC_COUNT: AtomicU64 = AtomicU64::new(0);
+static CASTABLE_FORCE_FULL_SYNC_BY_CAUSE: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+#[cfg(test)]
+std::thread_local! {
+    static THREAD_CASTABLE_FORCE_FULL_SYNC: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static THREAD_CASTABLE_FORCE_FULL_SYNC_BY_CAUSE: std::cell::Cell<[u64; 5]> =
+        const { std::cell::Cell::new([0; 5]) };
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CastableFullSyncSnap {
+    total: u64,
+    causes: [u64; 5],
+}
+
+impl CastableFullSyncSnap {
+    fn read() -> Self {
+        Self {
+            total: CASTABLE_FORCE_FULL_SYNC_COUNT.load(Ordering::Relaxed),
+            causes: std::array::from_fn(|i| CASTABLE_FORCE_FULL_SYNC_BY_CAUSE[i].load(Ordering::Relaxed)),
+        }
+    }
+
+    fn delta_since(self, prev: Self) -> Self {
+        Self {
+            total: self.total.saturating_sub(prev.total),
+            causes: std::array::from_fn(|i| self.causes[i].saturating_sub(prev.causes[i])),
+        }
+    }
+}
+
+fn castable_force_full_sync_logging_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("UCL_BARRIER_STATS").is_ok_and(|v| v.trim() != "0")
+            || super::super::memory_report::enabled()
+    })
+}
+
+fn format_castable_force_full_sync_line(dt_s: f64, delta: CastableFullSyncSnap, total: u64) -> String {
+    let rate = if dt_s > 0.0 { delta.total as f64 / dt_s } else { 0.0 };
+    format!(
+        "D3D12.X: barrier_stats castable_force_full_sync: +{} ({:.1}/s over {:.2}s, total={}) [skip={} emit={} emit_many={} conflict={} alias_collapse={}]",
+        delta.total,
+        rate,
+        dt_s,
+        total,
+        delta.causes[CastableForceFullSyncCause::SkipFallback as usize],
+        delta.causes[CastableForceFullSyncCause::EmitFallback as usize],
+        delta.causes[CastableForceFullSyncCause::EmitManyFallback as usize],
+        delta.causes[CastableForceFullSyncCause::BatchConflict as usize],
+        delta.causes[CastableForceFullSyncCause::AliasCollapse as usize],
+    )
+}
+
+/// Rate-limited (~2 s interval, matching `barrier_stats::on_present`) per-interval logger for
+/// `CASTABLE_FORCE_FULL_SYNC_COUNT`: strictly non-blocking (`try_lock`) and only runs when
+/// `UCL_BARRIER_STATS` or `UCL_ACTIVITY` is enabled and `castable_force_full_sync` actually fired.
+fn maybe_log_castable_force_full_sync_interval() {
+    const INTERVAL_MS: u64 = 2000;
+    static T0: OnceLock<Instant> = OnceLock::new();
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    static PREV: Mutex<Option<(u64, CastableFullSyncSnap)>> = Mutex::new(None);
+
+    let now_ms = T0.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1;
+    let prev_ms = LAST_MS.load(Ordering::Relaxed);
+    if prev_ms != 0 && now_ms.saturating_sub(prev_ms) < INTERVAL_MS {
+        return;
+    }
+    let Ok(mut guard) = PREV.try_lock() else {
+        return;
+    };
+    let cur = CastableFullSyncSnap::read();
+    match guard.as_mut() {
+        None => {
+            *guard = Some((now_ms, CastableFullSyncSnap::default()));
+            LAST_MS.store(now_ms, Ordering::Release);
+        }
+        Some((last_ms, prev_snap)) => {
+            let elapsed_ms = now_ms.saturating_sub(*last_ms);
+            if elapsed_ms < INTERVAL_MS {
+                return;
+            }
+            let delta = cur.delta_since(*prev_snap);
+            *last_ms = now_ms;
+            *prev_snap = cur;
+            LAST_MS.store(now_ms, Ordering::Release);
+            drop(guard);
+            if delta.total > 0 {
+                crate::xlog_info!(
+                    "{}",
+                    format_castable_force_full_sync_line(elapsed_ms as f64 / 1000.0, delta, cur.total)
+                );
+            }
+        }
+    }
+}
+
+#[inline]
+fn note_castable_force_full_sync(cause: CastableForceFullSyncCause) {
+    CASTABLE_FORCE_FULL_SYNC_COUNT.fetch_add(1, Ordering::Relaxed);
+    CASTABLE_FORCE_FULL_SYNC_BY_CAUSE[cause as usize].fetch_add(1, Ordering::Relaxed);
+    #[cfg(test)]
+    {
+        THREAD_CASTABLE_FORCE_FULL_SYNC.with(|c| c.set(c.get().wrapping_add(1)));
+        THREAD_CASTABLE_FORCE_FULL_SYNC_BY_CAUSE.with(|c| {
+            let mut counts = c.get();
+            counts[cause as usize] = counts[cause as usize].wrapping_add(1);
+            c.set(counts);
+        });
+    }
+    if castable_force_full_sync_logging_enabled() {
+        maybe_log_castable_force_full_sync_interval();
+    }
+}
+
+#[cfg(test)]
+fn castable_force_full_sync_thread_snapshot() -> CastableFullSyncSnap {
+    CastableFullSyncSnap {
+        total: THREAD_CASTABLE_FORCE_FULL_SYNC.with(|c| c.get()),
+        causes: THREAD_CASTABLE_FORCE_FULL_SYNC_BY_CAUSE.with(|c| c.get()),
+    }
+}
+
 /// Per-primary subresource-aware same-batch UAV+SRV conflict tracker for castable aliases.
 /// Disjoint concrete subresources (e.g. mip 0 -> UAV, mip 1 -> SRV) do not conflict; the same
 /// concrete subresource or any overlap with `D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES` does.
@@ -1593,6 +1728,7 @@ unsafe fn resource_barrier_x_inner(
                     uav_transition = true;
                     castable_force_full_sync = true;
                     castable_skip_uav_flush = true;
+                    note_castable_force_full_sync(CastableForceFullSyncCause::AliasCollapse);
                     continue;
                 }
             }
@@ -1846,6 +1982,7 @@ unsafe fn resource_barrier_x_inner(
                                 uav_transition = true;
                                 castable_force_full_sync = true;
                                 castable_skip_uav_flush = true;
+                                note_castable_force_full_sync(CastableForceFullSyncCause::SkipFallback);
                                 if scoped && !is_buffer(orig_res) {
                                     super::super::barrier_stats::note_uav_scoped_fallback_aliased(1);
                                 }
@@ -1860,6 +1997,7 @@ unsafe fn resource_barrier_x_inner(
                             uav_transition = true;
                             castable_force_full_sync = true;
                             castable_skip_uav_flush = true;
+                            note_castable_force_full_sync(CastableForceFullSyncCause::BatchConflict);
                         }
                         continue;
                     }
@@ -1887,6 +2025,7 @@ unsafe fn resource_barrier_x_inner(
                                 uav_transition = true;
                                 castable_force_full_sync = true;
                                 castable_skip_uav_flush = true;
+                                note_castable_force_full_sync(CastableForceFullSyncCause::EmitFallback);
                                 if scoped && !is_buffer(orig_res) {
                                     super::super::barrier_stats::note_uav_scoped_fallback_aliased(1);
                                 }
@@ -1900,6 +2039,7 @@ unsafe fn resource_barrier_x_inner(
                             uav_transition = true;
                             castable_force_full_sync = true;
                             castable_skip_uav_flush = true;
+                            note_castable_force_full_sync(CastableForceFullSyncCause::BatchConflict);
                         }
                         super::super::barrier_groups::note_legacy_transition(primary_raw, b[4], b[1], new_after);
                     }
@@ -1921,6 +2061,7 @@ unsafe fn resource_barrier_x_inner(
                                 uav_transition = true;
                                 castable_force_full_sync = true;
                                 castable_skip_uav_flush = true;
+                                note_castable_force_full_sync(CastableForceFullSyncCause::BatchConflict);
                             }
                             out.push([0, b[1], lo, hi, sub, new_before, new_after, 0]);
                             super::super::barrier_groups::note_legacy_transition(primary_raw, sub, b[1], new_after);
@@ -1952,6 +2093,7 @@ unsafe fn resource_barrier_x_inner(
                                 uav_transition = true;
                                 castable_force_full_sync = true;
                                 castable_skip_uav_flush = true;
+                                note_castable_force_full_sync(CastableForceFullSyncCause::EmitManyFallback);
                                 if scoped && !is_buffer(orig_res) {
                                     super::super::barrier_stats::note_uav_scoped_fallback_aliased(1);
                                 }
@@ -5484,6 +5626,7 @@ mod tests {
                 UNORDERED_ACCESS,
                 0,
             ]];
+            let ffs_before_skip_scoped = castable_force_full_sync_thread_snapshot();
             bind::mark_uav_dirty(list_ptr);
             resource_barrier_x(list_ptr, 1, tr_uav_noop.as_ptr());
             assert!(
@@ -5493,6 +5636,11 @@ mod tests {
             assert_eq!(
                 std::mem::take(&mut *list_obj.legacy_barriers.lock().unwrap()),
                 vec![[2, 0, lo_p, hi_p, 0, 0, 0, 0]]
+            );
+            assert_eq!(
+                castable_force_full_sync_thread_snapshot().delta_since(ffs_before_skip_scoped).total,
+                0,
+                "scoped unaliased CastablePrimary Skip must NOT increment castable_force_full_sync"
             );
 
             // 3. Adding an overlapping external placement at `va` MUST fail closed to global sync.
@@ -5506,6 +5654,7 @@ mod tests {
                 super::super::super::placements::Kind::Sampled,
                 &tex_desc,
             );
+            let ffs_before_skip_fallback = castable_force_full_sync_thread_snapshot();
             bind::mark_uav_dirty(list_ptr);
             resource_barrier_x(list_ptr, 1, tr_uav_noop.as_ptr());
             assert!(
@@ -5513,6 +5662,10 @@ mod tests {
                 "externally aliased CastablePrimary must fail closed to global barrier"
             );
             assert!(list_obj.legacy_barriers.lock().unwrap().is_empty());
+            let ffs_skip_delta =
+                castable_force_full_sync_thread_snapshot().delta_since(ffs_before_skip_fallback);
+            assert_eq!(ffs_skip_delta.total, 1);
+            assert_eq!(ffs_skip_delta.causes[CastableForceFullSyncCause::SkipFallback as usize], 1);
             super::super::super::placements::gone(ext_raw);
 
             on_release(list_ptr as usize);
@@ -7070,5 +7223,36 @@ mod tests {
             bind::forget(ptr_a);
             bind::forget(ptr_b);
         }
+    }
+
+    #[test]
+    fn castable_force_full_sync_counter_tracks_causes_and_formats_interval_delta() {
+        let before_thread = castable_force_full_sync_thread_snapshot();
+        let before_global = CASTABLE_FORCE_FULL_SYNC_COUNT.load(Ordering::Relaxed);
+
+        note_castable_force_full_sync(CastableForceFullSyncCause::SkipFallback);
+        note_castable_force_full_sync(CastableForceFullSyncCause::SkipFallback);
+        note_castable_force_full_sync(CastableForceFullSyncCause::BatchConflict);
+        note_castable_force_full_sync(CastableForceFullSyncCause::EmitFallback);
+        note_castable_force_full_sync(CastableForceFullSyncCause::EmitManyFallback);
+        note_castable_force_full_sync(CastableForceFullSyncCause::AliasCollapse);
+
+        let after_thread = castable_force_full_sync_thread_snapshot();
+        let after_global = CASTABLE_FORCE_FULL_SYNC_COUNT.load(Ordering::Relaxed);
+        assert!(after_global >= before_global + 6);
+
+        let delta = after_thread.delta_since(before_thread);
+        assert_eq!(delta.total, 6);
+        assert_eq!(delta.causes[CastableForceFullSyncCause::SkipFallback as usize], 2);
+        assert_eq!(delta.causes[CastableForceFullSyncCause::BatchConflict as usize], 1);
+        assert_eq!(delta.causes[CastableForceFullSyncCause::EmitFallback as usize], 1);
+        assert_eq!(delta.causes[CastableForceFullSyncCause::EmitManyFallback as usize], 1);
+        assert_eq!(delta.causes[CastableForceFullSyncCause::AliasCollapse as usize], 1);
+
+        let line = format_castable_force_full_sync_line(2.0, delta, 42);
+        assert_eq!(
+            line,
+            "D3D12.X: barrier_stats castable_force_full_sync: +6 (3.0/s over 2.00s, total=42) [skip=2 emit=1 emit_many=1 conflict=1 alias_collapse=1]"
+        );
     }
 }

@@ -22,7 +22,11 @@ const A_FRAME: usize = 2;
 /// Maximum backoff shift (`1 << 6 = 64` frames) for repeated transient-incomplete walks.
 const MAX_RETRY_SHIFT: u8 = 6;
 /// Cap on per-tile CPU write entries tracked during an active walk; exceeding it fails closed.
-const IN_FLIGHT_TILES_CAP: usize = 16_384;
+const IN_FLIGHT_TILES_CAP: usize = 65_536;
+/// Padding (in 64 KiB tiles = 4 MiB each side) around registered BVH tile runs so growing
+/// TLAS/BLAS structures and neighbor BLASes in the same BVH pool still track mid-walk writes
+/// without letting unrelated process-wide CPU writes overflow `in_flight_tiles`.
+const BVH_SPAN_PAD_TILES: u64 = 64;
 /// Threshold (microseconds) for explicit slow-walk phase-breakdown logging (10 ms).
 const SLOW_WALK_LOG_US: u64 = 10_000;
 const TILE: u64 = bvh::WALK_TILE;
@@ -133,6 +137,10 @@ struct Reg {
     in_flight_bottoms: HashMap<u64, u64>,
     /// Fail-closed sequence stamped if `in_flight_tiles` exceeds `IN_FLIGHT_TILES_CAP`.
     in_flight_overflow_seq: u64,
+    /// Sorted, coalesced, padded CPU tile index spans `[start, end)` covering all registered
+    /// top/bottom BVH tiles while `active_walks > 0` so unrelated process-wide writes skip
+    /// `in_flight_tiles`. Cleared once `active_walks == 0`.
+    bvh_tile_spans: Vec<(u64, u64)>,
     /// Top VAs for which the one-shot max-backoff diagnostic warning has already been logged
     /// since the last `retry_shift = 0` reset or forward walk progress.
     max_backoff_logged: HashSet<u64>,
@@ -603,6 +611,73 @@ fn merge_sorted_u64(a: &[u64], b: &[u64]) -> Vec<u64> {
     out
 }
 
+/// Compute coalesced intervals in `after` not already covered by `before`. Both inputs must be
+/// sorted, non-overlapping `(at, len)` runs (as produced by `coalesce_tile_runs_in_place`).
+fn subtract_tile_runs(after: &[(u64, u64)], before: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    let mut j = 0usize;
+    for &(a_start, a_len) in after {
+        if a_len == 0 {
+            continue;
+        }
+        let a_end = a_start.saturating_add(a_len);
+        let mut cur = a_start;
+        while j < before.len() && before[j].0.saturating_add(before[j].1) <= cur {
+            j += 1;
+        }
+        let mut k = j;
+        while k < before.len() && cur < a_end {
+            let (b_start, b_len) = before[k];
+            if b_len == 0 {
+                k += 1;
+                continue;
+            }
+            let b_end = b_start.saturating_add(b_len);
+            if b_start >= a_end {
+                break;
+            }
+            if b_start > cur {
+                out.push((cur, b_start - cur));
+            }
+            cur = cur.max(b_end);
+            if b_end <= a_end {
+                k += 1;
+            } else {
+                break;
+            }
+        }
+        if cur < a_end {
+            out.push((cur, a_end - cur));
+        }
+    }
+    out
+}
+
+fn rebuild_bvh_tile_spans(r: &mut Reg) {
+    r.bvh_tile_spans.clear();
+    if r.watch.is_empty() {
+        return;
+    }
+    let mut tiles: Vec<u64> = r.watch.keys().copied().collect();
+    tiles.sort_unstable();
+    for tile in tiles {
+        let lo = tile.saturating_sub(BVH_SPAN_PAD_TILES);
+        let hi = tile.saturating_add(1).saturating_add(BVH_SPAN_PAD_TILES);
+        match r.bvh_tile_spans.last_mut() {
+            Some((_, prev_hi)) if lo <= *prev_hi => {
+                *prev_hi = (*prev_hi).max(hi);
+            }
+            _ => r.bvh_tile_spans.push((lo, hi)),
+        }
+    }
+}
+
+#[inline]
+fn overlaps_tile_spans(spans: &[(u64, u64)], tile: u64) -> bool {
+    let idx = spans.partition_point(|&(_, end)| end <= tile);
+    spans.get(idx).is_some_and(|&(start, end)| tile >= start && tile < end)
+}
+
 fn known_tiles(
     t: &Top,
     bottoms: &HashMap<u64, Bottom>,
@@ -840,13 +915,22 @@ fn mark_written(r: &mut Reg, dirty: &[usize], page: u64) {
     let mut keys = Vec::new();
     let mut last = u64::MAX;
     let track_in_flight = r.active_walks > 0;
+    let track_unfiltered_cold = track_in_flight
+        && r.tops
+            .iter()
+            .any(|t| t.walking && t.tiles.is_empty() && t.referenced.is_empty());
     let mut any_dirty_tile = false;
     let next_seq = r.writes.wrapping_add(1);
     for &a in dirty {
         for t in a as u64 / TILE..=(a as u64 + page.max(1) - 1) / TILE {
             if t != last {
                 last = t;
-                if track_in_flight {
+                let watched = r.watch.get(&t);
+                if track_in_flight
+                    && (watched.is_some()
+                        || track_unfiltered_cold
+                        || overlaps_tile_spans(&r.bvh_tile_spans, t))
+                {
                     any_dirty_tile = true;
                     if r.in_flight_tiles.contains_key(&t) || r.in_flight_tiles.len() < IN_FLIGHT_TILES_CAP {
                         r.in_flight_tiles.insert(t, next_seq);
@@ -854,7 +938,9 @@ fn mark_written(r: &mut Reg, dirty: &[usize], page: u64) {
                         r.in_flight_overflow_seq = next_seq;
                     }
                 }
-                keys.extend(r.watch.get(&t).into_iter().flatten().copied());
+                if let Some(ks) = watched {
+                    keys.extend(ks.iter().copied());
+                }
             }
         }
     }
@@ -928,12 +1014,16 @@ fn begin_walk(r: &mut Reg, va: u64) -> Option<(u64, u64)> {
             last_lag_us: 0,
         });
     }
-    let t = r.tops.iter_mut().find(|t| t.va == va)?;
-    t.walking = true;
-    t.dirty_write = false;
-    t.attempts = t.attempts.saturating_add(1);
-    r.active_walks = r.active_walks.saturating_add(1);
-    Some((r.frame, r.writes))
+    let (frame, writes) = {
+        let t = r.tops.iter_mut().find(|t| t.va == va)?;
+        t.walking = true;
+        t.dirty_write = false;
+        t.attempts = t.attempts.saturating_add(1);
+        r.active_walks = r.active_walks.saturating_add(1);
+        (r.frame, r.writes)
+    };
+    rebuild_bvh_tile_spans(r);
+    Some((frame, writes))
 }
 
 fn begin_walk_with_fresh(r: &mut Reg, va: u64, map_gen: u64) -> Option<(u64, u64, HashSet<u64>)> {
@@ -955,6 +1045,9 @@ fn end_active_walk(r: &mut Reg) {
         r.in_flight_tiles.clear();
         r.in_flight_tops.clear();
         r.in_flight_bottoms.clear();
+        r.bvh_tile_spans.clear();
+    } else {
+        rebuild_bvh_tile_spans(r);
     }
 }
 
@@ -1168,6 +1261,21 @@ fn finish_walk_checked(
         || bottoms_missed.iter().any(|&m| m);
     let missed = top_missed || ref_bottom_missed;
 
+    // Snapshot prior known coverage for `va` BEFORE updating `r.bottoms` when `missed` fires on
+    // the same valid VA mapping, so newly grown bottom tiles are included in the published delta.
+    let prior_known_for_missed: Option<Vec<(u64, u64)>> = if missed {
+        let Reg { tops, bottoms, bottom_map_gen, .. } = r;
+        tops.iter()
+            .find(|t| t.va == va)
+            .filter(|t| {
+                let has_prior_top = !t.tiles.is_empty() || !t.referenced.is_empty();
+                has_prior_top && t.gen.0 == gen.0
+            })
+            .map(|t| known_tiles(t, bottoms, bottom_map_gen, gen.0))
+    } else {
+        None
+    };
+
     let mut cleared_bottoms = false;
     if !missed && r.bottoms.len() + s.bottoms.len() > bottoms_cap {
         r.bottoms.clear();
@@ -1195,7 +1303,22 @@ fn finish_walk_checked(
         let has_prior_bottom = r.bottoms.get(&b.base).is_some_and(|old| !old.tiles.is_empty());
 
         if b_missed && has_prior_bottom && same_bottom_mapping {
+            // Overlapping write mid-walk on the same valid mapping: monotonically merge newly
+            // discovered readable BLAS tiles/watches so coverage grows without losing prior tiles,
+            // while keeping `stale`/`dirty_write` armed for a clean replacement walk later.
             if let Some(old) = r.bottoms.get_mut(&b.base) {
+                let merged_tiles = merge_tile_runs(&old.tiles, &b.tiles);
+                let merged_cpu = merge_sorted_u64(&old.cpu, &cpu);
+                if merged_tiles != old.tiles {
+                    any_bottom_grew = true;
+                }
+                if merged_cpu != old.cpu {
+                    watch(&mut r.watch, &old.cpu, b.base | 1, false);
+                    watch(&mut r.watch, &merged_cpu, b.base | 1, true);
+                    old.cpu = merged_cpu;
+                }
+                old.tiles = merged_tiles;
+                old.nodes = old.nodes.max(b.nodes);
                 old.stale = true;
                 old.dirty_write = true;
             }
@@ -1253,20 +1376,52 @@ fn finish_walk_checked(
             let has_prior_top = !t.tiles.is_empty() || !t.referenced.is_empty();
             let same_top_mapping = !has_prior_top || t.gen.0 == gen.0;
             if missed && has_prior_top && same_top_mapping {
-                // Overlapping write mid-walk on the same valid mapping: retain prior valid
-                // coverage until a clean replacement walk completes. If asks were forgotten
-                // since `t` was last asked (without VA remap), reissue prior coverage now.
+                // Overlapping write mid-walk on the same valid mapping (NO VA remap): monotonically
+                // merge newly discovered readable top/bottom coverage into `t` so dynamic writes
+                // never freeze `published_ranges` below the active BLAS set, publish ONLY the newly
+                // added tile delta via `ask()` (or full coverage if asks were forgotten), and keep
+                // `t.stale = true` so a clean replacement walk prunes obsolete tiles once writes
+                // quiet down.
+                let merged_tiles = merge_tile_runs(&t.tiles, &s.top.tiles);
+                let merged_cpu = merge_sorted_u64(&t.cpu, &top_cpu);
+                let merged_referenced = merge_sorted_u64(&t.referenced, &s.referenced);
+                if merged_cpu != t.cpu {
+                    watch(w, &t.cpu, va, false);
+                    watch(w, &merged_cpu, va, true);
+                    t.cpu = merged_cpu;
+                }
+                t.tiles = merged_tiles;
+                t.referenced = merged_referenced;
+
+                let known_after = known_tiles(t, bottoms, bottom_map_gen, gen.0);
+                let known_after_len = known_after.len();
+                let walked_nodes = s.top.nodes
+                    + t.referenced
+                        .iter()
+                        .filter(|a| bottom_map_gen.get(a).is_none_or(|&mg| mg == gen.0))
+                        .filter_map(|a| bottoms.get(a))
+                        .map(|b| b.nodes)
+                        .sum::<u64>();
+                t.nodes = t.nodes.max(walked_nodes);
+                let just_became_valid = t.first_valid_frame.is_none() && t.nodes > 0;
+                if just_became_valid {
+                    t.first_valid_frame = Some(frame);
+                }
+
                 if t.gen.1 != gen.1 {
-                    *tiles = known_tiles(t, bottoms, bottom_map_gen, gen.0);
+                    *tiles = known_after;
                 } else {
-                    tiles.clear();
+                    *tiles = subtract_tile_runs(
+                        &known_after,
+                        prior_known_for_missed.as_deref().unwrap_or(&[]),
+                    );
                 }
                 t.stale = true;
                 t.dirty_write = true;
                 t.invalidations = t.invalidations.saturating_add(1);
                 t.last_lag_us = queue_lag_us;
                 if !tiles.is_empty() {
-                    t.published_ranges = tiles.len();
+                    t.published_ranges = known_after_len;
                 }
                 t.retry_shift = 0;
                 t.next_retry_frame = 0;
@@ -1276,9 +1431,10 @@ fn finish_walk_checked(
                 if any_bottom_stale {
                     *bottoms_stale = true;
                 }
-                let prior_bottom_bytes = t
+                let merged_bottom_bytes = t
                     .referenced
                     .iter()
+                    .filter(|a| bottom_map_gen.get(a).is_none_or(|&mg| mg == gen.0))
                     .filter_map(|a| bottoms.get(a))
                     .flat_map(|b| &b.tiles)
                     .map(|x| x.1)
@@ -1294,10 +1450,10 @@ fn finish_walk_checked(
                     invalidations: t.invalidations,
                     published_ranges: t.published_ranges,
                     lag_us: t.last_lag_us,
-                    just_became_valid: false,
+                    just_became_valid,
                     just_hit_max_backoff: false,
                 };
-                (t.nodes, prior_bottom_bytes, true, Some(telemetry))
+                (t.nodes, merged_bottom_bytes, true, Some(telemetry))
             } else if missed && has_prior_top && !same_top_mapping {
                 // Overlapping write after a VA remap: do NOT reissue stale old-mapping ranges
                 // and do not publish torn tiles; retry cleanly.
@@ -2702,5 +2858,223 @@ mod bg_walk_tests {
         assert!(tt_ok.nodes > 0);
         assert_eq!(r.tops[0].retry_shift, 0);
         assert!(!r.max_backoff_logged.contains(&TLAS_VA));
+    }
+
+    #[test]
+    fn same_mapping_missed_walk_monotonically_merges_and_publishes_delta_while_va_remap_discards() {
+        const TLAS: u64 = 0x3400_0000;
+        const TLAS_TILE1: u64 = TLAS + TILE;
+        const BLAS_A: u64 = 0x4400_0000;
+        const BLAS_A_TILE1: u64 = BLAS_A + TILE;
+        const BLAS_B: u64 = 0x4500_0000;
+
+        let (mut blas_a_t0, blas_a_t1, blas_a_root) = build_two_tile_blas();
+        // Start BLAS_A with only leaf 0 (1 tile) so walk 1 covers only BLAS_A_0.
+        let leaf0_id = ((bvh::HEADER_BYTES + 128) / 8) as u32;
+        let leaf1_id = (TILE / 8) as u32;
+        put_u32(&mut blas_a_t0, bvh::HEADER_BYTES, &[leaf0_id, bvh::INVALID, bvh::INVALID, bvh::INVALID]);
+
+        let blas_b = bvh::build(&[[[1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [1.0, 1.0, 0.0]]], 0);
+        let mut blas_b_mem = blas_b.data.clone();
+        blas_b_mem.resize(TILE as usize, 0);
+
+        let (mut tlas_t0, tlas_t1) = build_two_tile_tlas((BLAS_A, blas_a_root), (BLAS_B, blas_b.root));
+        // Start TLAS with only inst 0 (TLAS_0 -> BLAS_A).
+        let inst0_id = ((bvh::HEADER_BYTES + 128) / 8) as u32 | bvh::INSTANCE;
+        let inst1_id = (TILE / 8) as u32 | bvh::INSTANCE;
+        put_u32(&mut tlas_t0, bvh::HEADER_BYTES, &[inst0_id, bvh::INVALID, bvh::INVALID, bvh::INVALID]);
+
+        let try_region = |a: u64, out: &mut [u8], base: u64, data: &[u8]| {
+            if a >= base && a + out.len() as u64 <= base + data.len() as u64 {
+                out.copy_from_slice(&data[(a - base) as usize..][..out.len()]);
+                true
+            } else {
+                false
+            }
+        };
+
+        let mut r = Reg::default();
+        // 1. Clean initial walk covers {TLAS_0, BLAS_A_0}.
+        {
+            let mut read = |a: u64, out: &mut [u8]| {
+                try_region(a, out, TLAS, &tlas_t0) || try_region(a, out, BLAS_A, &blas_a_t0)
+            };
+            let (tiles1, inv1) = walk_with_mid_hook(&mut r, TLAS, (1, 1), (1, 1), &mut read, |_| {});
+            assert!(!inv1);
+            assert!(covers_tile(&tiles1, TLAS) && covers_tile(&tiles1, BLAS_A));
+        }
+        assert_eq!(r.tops[0].tiles, vec![(TLAS, TILE)]);
+        assert_eq!(r.tops[0].referenced, vec![BLAS_A]);
+        assert_eq!(r.tops[0].published_ranges, 2);
+
+        // 2. TLAS expands to TLAS_1 -> BLAS_B and BLAS_A expands to 2 tiles; a dynamic write hits
+        //    BLAS_A mid-walk (`missed == true`, SAME VA mapping `(1, 1)`).
+        //    Must monotonically merge all newly discovered readable tiles/BLASes, publish ONLY the
+        //    newly added tile delta `{TLAS_1, BLAS_A_1, BLAS_B}`, grow `published_ranges`, and keep
+        //    `stale = true` for a later clean pruning walk.
+        put_u32(&mut tlas_t0, bvh::HEADER_BYTES, &[inst0_id, inst1_id, bvh::INVALID, bvh::INVALID]);
+        put_u32(&mut blas_a_t0, bvh::HEADER_BYTES, &[leaf0_id, leaf1_id, bvh::INVALID, bvh::INVALID]);
+        mark_written(&mut r, &[TLAS as usize, BLAS_A as usize], 0x1000);
+        {
+            let mut read = |a: u64, out: &mut [u8]| {
+                try_region(a, out, TLAS, &tlas_t0)
+                    || try_region(a, out, TLAS_TILE1, &tlas_t1)
+                    || try_region(a, out, BLAS_A, &blas_a_t0)
+                    || try_region(a, out, BLAS_A_TILE1, &blas_a_t1)
+                    || try_region(a, out, BLAS_B, &blas_b_mem)
+            };
+            let (delta, inv2) = walk_with_mid_hook(&mut r, TLAS, (1, 1), (1, 1), &mut read, |reg| {
+                mark_written(reg, &[BLAS_A as usize], 0x1000);
+            });
+            assert!(inv2, "overlapping write to BLAS_A must still report invalidated");
+            assert!(
+                covers_tile(&delta, TLAS_TILE1)
+                    && covers_tile(&delta, BLAS_A_TILE1)
+                    && covers_tile(&delta, BLAS_B),
+                "same-mapping missed walk must publish all newly discovered tiles: {delta:x?}"
+            );
+            assert!(
+                !covers_tile(&delta, TLAS) && !covers_tile(&delta, BLAS_A),
+                "same-mapping missed walk must publish ONLY the newly added tile delta: {delta:x?}"
+            );
+        }
+        assert_eq!(r.tops[0].tiles, vec![(TLAS, 2 * TILE)]);
+        assert_eq!(r.tops[0].referenced, vec![BLAS_A, BLAS_B]);
+        assert_eq!(r.bottoms[&BLAS_A].tiles, vec![(BLAS_A, 2 * TILE)]);
+        assert_eq!(r.bottoms[&BLAS_B].tiles, vec![(BLAS_B, TILE)]);
+        assert_eq!(r.tops[0].published_ranges, 3, "published_ranges must reflect full coalesced union");
+        assert!(r.tops[0].stale && r.tops[0].dirty_write, "top must stay stale until clean walk");
+
+        // 3. Once writes quiet down and TLAS drops inst 1, a clean replacement walk prunes obsolete
+        //    TLAS_1 and BLAS_B and clears stale.
+        put_u32(&mut tlas_t0, bvh::HEADER_BYTES, &[inst0_id, bvh::INVALID, bvh::INVALID, bvh::INVALID]);
+        {
+            let mut read = |a: u64, out: &mut [u8]| {
+                try_region(a, out, TLAS, &tlas_t0)
+                    || try_region(a, out, BLAS_A, &blas_a_t0)
+                    || try_region(a, out, BLAS_A_TILE1, &blas_a_t1)
+            };
+            let (_, inv3) = walk_with_mid_hook(&mut r, TLAS, (1, 1), (1, 1), &mut read, |_| {});
+            assert!(!inv3);
+        }
+        assert_eq!(r.tops[0].tiles, vec![(TLAS, TILE)]);
+        assert_eq!(r.tops[0].referenced, vec![BLAS_A]);
+        assert!(!r.tops[0].stale && !r.tops[0].dirty_write);
+
+        // 4. After a VA remap (`!same_top_mapping` with mid-walk write, or `GenChange::VaRemap`),
+        //    discard MUST remain strict (empty asks, no merge of old/new ranges).
+        put_u32(&mut tlas_t0, bvh::HEADER_BYTES, &[inst0_id, inst1_id, bvh::INVALID, bvh::INVALID]);
+        {
+            let mut read = |a: u64, out: &mut [u8]| {
+                try_region(a, out, TLAS, &tlas_t0)
+                    || try_region(a, out, TLAS_TILE1, &tlas_t1)
+                    || try_region(a, out, BLAS_A, &blas_a_t0)
+                    || try_region(a, out, BLAS_A_TILE1, &blas_a_t1)
+                    || try_region(a, out, BLAS_B, &blas_b_mem)
+            };
+            let (tiles_remap_mid, inv_remap_mid) =
+                walk_with_mid_hook(&mut r, TLAS, (1, 1), (2, 1), &mut read, |_| {});
+            assert!(inv_remap_mid && tiles_remap_mid.is_empty(), "GenChange::VaRemap must discard");
+
+            let (tiles_remap_miss, inv_remap_miss) =
+                walk_with_mid_hook(&mut r, TLAS, (2, 1), (2, 1), &mut read, |reg| {
+                    mark_written(reg, &[TLAS as usize], 0x1000);
+                });
+            assert!(
+                inv_remap_miss && tiles_remap_miss.is_empty(),
+                "missed walk on !same_top_mapping must strictly discard"
+            );
+            assert_eq!(r.tops[0].tiles, vec![(TLAS, TILE)], "must not merge across VA remap");
+            assert_eq!(r.tops[0].referenced, vec![BLAS_A], "must not merge refs across VA remap");
+        }
+    }
+
+    #[test]
+    fn unrelated_process_writes_do_not_overflow_in_flight_tiles_during_warm_walk() {
+        const TLAS_A: u64 = 0x3600_0000;
+        const BLAS_1: u64 = 0x4600_0000;
+        const BLAS_1_TILE1: u64 = BLAS_1 + TILE;
+        const UNRELATED_BASE: usize = 0x2_0000_0000;
+
+        let (mut blas_t0, blas_t1, blas_root) = build_two_tile_blas();
+        let leaf0_id = ((bvh::HEADER_BYTES + 128) / 8) as u32;
+        let leaf1_id = (TILE / 8) as u32;
+        put_u32(&mut blas_t0, bvh::HEADER_BYTES, &[leaf0_id, bvh::INVALID, bvh::INVALID, bvh::INVALID]);
+
+        let inst = bvh::Instance {
+            transform: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
+            id: 1,
+            mask: 0xFF,
+            contribution: 0,
+            flags: 0,
+            blas_address: BLAS_1,
+            blas_root,
+            blas_bounds: ([-1.0; 3], [1.0; 3]),
+        };
+        let mut tlas_mem = bvh::build_top(&[inst]).data;
+        tlas_mem.resize(TILE as usize, 0);
+
+        let try_region = |a: u64, out: &mut [u8], base: u64, data: &[u8]| {
+            if a >= base && a + out.len() as u64 <= base + data.len() as u64 {
+                out.copy_from_slice(&data[(a - base) as usize..][..out.len()]);
+                true
+            } else {
+                false
+            }
+        };
+
+        let mut r = Reg::default();
+        // 1. Initial walk establishes warm coverage for TLAS_A -> BLAS_1.
+        {
+            let mut read = |a: u64, out: &mut [u8]| {
+                try_region(a, out, TLAS_A, &tlas_mem) || try_region(a, out, BLAS_1, &blas_t0)
+            };
+            let (_, inv0) = walk_with_mid_hook(&mut r, TLAS_A, (1, 1), (1, 1), &mut read, |_| {});
+            assert!(!inv0);
+        }
+
+        // 2. Flood > IN_FLIGHT_TILES_CAP unrelated non-BVH CPU writes during a warm walk:
+        //    must NOT populate `in_flight_tiles`, must NOT trip `in_flight_overflow_seq`, and
+        //    must NOT invalidate the walk.
+        let unrelated_dirty: Vec<usize> = (0..(IN_FLIGHT_TILES_CAP + 2048))
+            .map(|i| UNRELATED_BASE + i * (TILE as usize))
+            .collect();
+        let mut mid_len = usize::MAX;
+        let mut mid_overflow = u64::MAX;
+        {
+            let mut read = |a: u64, out: &mut [u8]| {
+                try_region(a, out, TLAS_A, &tlas_mem) || try_region(a, out, BLAS_1, &blas_t0)
+            };
+            let (_, inv1) = walk_with_mid_hook(&mut r, TLAS_A, (1, 1), (1, 1), &mut read, |reg| {
+                mark_written(reg, &unrelated_dirty, 0x1000);
+                mid_len = reg.in_flight_tiles.len();
+                mid_overflow = reg.in_flight_overflow_seq;
+            });
+            assert!(!inv1, "unrelated writes outside BVH spans must NOT invalidate warm walk");
+        }
+        assert_eq!(mid_len, 0, "unrelated non-BVH writes must be filtered out of in_flight_tiles");
+        assert_eq!(mid_overflow, 0, "unrelated writes must never trip in_flight_overflow_seq");
+        assert!(!r.tops[0].stale);
+
+        // 3. An unwatched tile adjacent to BLAS_1 (`BLAS_1 + TILE`, within BVH_SPAN_PAD_TILES)
+        //    STILL enters `in_flight_tiles`, invalidates the walk, and monotonically publishes its
+        //    new tile delta.
+        put_u32(&mut blas_t0, bvh::HEADER_BYTES, &[leaf0_id, leaf1_id, bvh::INVALID, bvh::INVALID]);
+        mark_written(&mut r, &[BLAS_1 as usize], 0x1000);
+        let mut tracked_adj = false;
+        {
+            let mut read = |a: u64, out: &mut [u8]| {
+                try_region(a, out, TLAS_A, &tlas_mem)
+                    || try_region(a, out, BLAS_1, &blas_t0)
+                    || try_region(a, out, BLAS_1_TILE1, &blas_t1)
+            };
+            let (delta, inv2) = walk_with_mid_hook(&mut r, TLAS_A, (1, 1), (1, 1), &mut read, |reg| {
+                mark_written(reg, &[BLAS_1_TILE1 as usize], 0x1000);
+                tracked_adj = reg.in_flight_tiles.contains_key(&(BLAS_1_TILE1 / TILE));
+            });
+            assert!(tracked_adj, "adjacent unwatched BVH growth tile must still be tracked in_flight");
+            assert!(inv2, "write to newly discovered adjacent BLAS tile must invalidate");
+            assert_eq!(delta, vec![(BLAS_1_TILE1, TILE)]);
+        }
     }
 }
