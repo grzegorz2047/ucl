@@ -307,8 +307,12 @@ unsafe fn publish_range_slots(
                     let raw = h.obj as *mut std::ffi::c_void;
                     let heap_ref = ID3D12DescriptorHeap::from_raw_borrowed(&raw)?;
                     if h.sampler {
+                        let (cmp_lo, cmp_hi) = sampler_cmp_range(h.n, h.pc_gpu != 0);
                         let cmp_stride = h.sampler_cmp_stride();
-                        let src_cmp_stride_bytes = if h.pc_cpu != 0 && first.k.saturating_add(limit) <= cmp_stride {
+                        let src_cmp_stride_bytes = if h.pc_cpu != 0
+                            && first.k >= cmp_lo
+                            && first.k.saturating_add(limit) <= cmp_hi
+                        {
                             cmp_stride as u64 * src_inc as u64
                         } else {
                             0

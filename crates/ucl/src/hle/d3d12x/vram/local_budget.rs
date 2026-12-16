@@ -4703,13 +4703,14 @@ fn reclaim_worker_loop() {
 /// pre-soft-L0 spill) or acute host-RAM emergency (`avail_phys < HOST_RAM_EMERGENCY_BYTES`)
 /// warrants background reclamation off the render thread. Uses `try_lock()` and respects the
 /// tracker's active cooldown and in-flight guards so hot callers never block or storm the worker.
+/// Returns `true` iff a reclaim wake was accepted and handed off to `ucl-local-reclaim`.
 pub(super) fn request_async_reclaim(
     dev: &ID3D12Device,
     alloc_bytes: u64,
     host_ram_emergency: bool,
-) {
+) -> bool {
     if IN_POLL_RETRY.with(|c| c.get()) {
-        return;
+        return false;
     }
     let config = configured_config();
     let now = Instant::now();
@@ -4748,7 +4749,9 @@ pub(super) fn request_async_reclaim(
         Err(_) => None,
     };
     if let Some((before, reason)) = wake {
-        signal_reclaim_worker(dev, before, alloc_bytes.max(1), config, Some(reason));
+        signal_reclaim_worker(dev, before, alloc_bytes.max(1), config, Some(reason))
+    } else {
+        false
     }
 }
 
@@ -4760,17 +4763,17 @@ fn signal_reclaim_worker(
     alloc_bytes: u64,
     config: BudgetConfig,
     reclaim_reason: Option<RefusalReason>,
-) {
+) -> bool {
     remember_device(dev);
     let seq = POLL_REFUSAL_SEQ.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
     if reclaim_reason.is_none() && POLL_ARMED.load(Ordering::SeqCst) {
-        return;
+        return true;
     }
     if !ensure_reclaim_worker() {
         if reclaim_reason.is_some() {
             TRACKER.lock().unwrap_or_else(|e| e.into_inner()).clear_reclaim_flags();
         }
-        return;
+        return false;
     }
     let sig = reclaim_signal();
     let (old_poll, old_req) = {
@@ -4802,6 +4805,7 @@ fn signal_reclaim_worker(
         }
     }
     drop((old_poll, old_req));
+    true
 }
 
 /// Refusal details returned by [`reserve`] after asynchronously waking `ucl-local-reclaim` when

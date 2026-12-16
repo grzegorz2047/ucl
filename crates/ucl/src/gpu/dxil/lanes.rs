@@ -1856,6 +1856,7 @@ fn compute_divergent_loop_breaks(
 }
 
 /// Result of verifying whether a split-wave64 compute shader is safe to leave `Partner::Spin`.
+#[derive(Debug)]
 pub(super) enum ComputePartnerPlan {
     /// Zero interior `S_BARRIER`s and zero cross-half exchanges: keep `Partner::Missing`
     /// (`leave = true`, `live_exec` active, zero `ucl_xs`/`ucl_xc`/`ucl_bar`).
@@ -3009,6 +3010,13 @@ pub(super) fn plan_direct_mesh_linearize(
     // Build topological Condensation-DAG items in RPO order.
     let mut items: Vec<DirectMeshDagItem> = Vec::new();
     let mut item_of = vec![usize::MAX; nb];
+    // Track whether any earlier DAG item (or earlier SyncLoop body) contained a sync-free `Loop`:
+    // sync-free loops emit per-wave budget/pass exits to `SENTINEL_EXIT`, so a wave can exit
+    // asymmetrically before a subsequent `SyncLoop`. Likewise an inner sync-free `Loop` inside a
+    // `SyncLoop` body can time out asymmetrically on one wave. Force Step-2 (`uniform_lockstep =
+    // false`, double-buffered `ucl_dm_loop_any[2]`) in both cases so every wave stays in lockstep
+    // across `GROUP_SYNC`.
+    let mut prior_sync_free_loop = false;
     for &b in &cfg.rpo {
         match loop_owner[b] {
             None => {
@@ -3032,6 +3040,7 @@ pub(super) fn plan_direct_mesh_linearize(
                     item_of[x] = idx;
                 }
                 items.push(DirectMeshDagItem::Loop { header: h, blocks });
+                prior_sync_free_loop = true;
             }
             Some(h) if b == h && loop_has_sync[h] => {
                 let idx = items.len();
@@ -3123,10 +3132,18 @@ pub(super) fn plan_direct_mesh_linearize(
                         DirectMeshDagItem::SyncLoop { .. } => return None,
                     }
                 }
+                let has_inner_loop = body_items
+                    .iter()
+                    .any(|bi| matches!(bi, DirectMeshDagItem::Loop { .. }));
+                let uniform_lockstep =
+                    uniform_sync_headers[h] && !prior_sync_free_loop && !has_inner_loop;
+                if has_inner_loop {
+                    prior_sync_free_loop = true;
+                }
                 items.push(DirectMeshDagItem::SyncLoop {
                     header: h,
                     body_items,
-                    uniform_lockstep: uniform_sync_headers[h],
+                    uniform_lockstep,
                 });
             }
             Some(_) => {}
@@ -4665,5 +4682,235 @@ mod uniform_barrier_sync_tests {
             ins("S_ENDPGM", "ENC_SOPP", &[]),
         ].concat());
         assert_falls_back_to_spin("d2_128t_waterfall_loop_controlling_sync", &wf_code, &cs128);
+    }
+
+    /// `#2184` CPU-only IR/lowering verification:
+    /// (a) `33/63/65/96t` compute shaders with thread clamps must keep `GROUP_SYNC` post-dominating
+    ///     entry (zero OOB early `ret` bypassing `GROUP_SYNC`).
+    /// (b) Two unequal-trip divergent sync-free loops before a uniform synchronized loop on `128t`
+    ///     must map BOTH budget exits to post-loop reconvergence blocks so neither can skip the
+    ///     downstream `GROUP_SYNC`.
+    #[test]
+    fn compute_partner_present_clamped_sizes_and_double_divergent_loops_preserve_group_sync() {
+        let ins = |n: &str, e: &str, f: &[(&str, u64)]| encode(n, e, f, None).unwrap();
+        let split_opts = KernelOptions { wave64: true, split: true, mem_windows: 1, sampler_base: 0 };
+
+        // Parse a DXIL disassembly into `label -> (has_group_sync, has_ret, succ_labels)` and check
+        // whether ANY path from entry can reach `ret void` without executing `dx.op.barrier(80, 9)`.
+        let can_ret_without_group_sync = |dis: &str| -> bool {
+            let mut order: Vec<String> = Vec::new();
+            let mut blocks: std::collections::HashMap<String, (bool, bool, Vec<String>)> =
+                std::collections::HashMap::new();
+            let mut cur: Option<String> = None;
+            let mut in_main = false;
+            for line in dis.lines() {
+                let t = line.trim();
+                if t.starts_with("define void @main(") {
+                    in_main = true;
+                    cur = Some("entry".to_string());
+                    order.push("entry".to_string());
+                    blocks.insert("entry".to_string(), (false, false, Vec::new()));
+                    continue;
+                }
+                if !in_main {
+                    continue;
+                }
+                if t == "}" {
+                    break;
+                }
+                if !line.starts_with(' ') && !line.starts_with('\t') && t.contains(':') {
+                    let lbl = t.split(':').next().unwrap().trim().to_string();
+                    if !blocks.contains_key(&lbl) {
+                        order.push(lbl.clone());
+                        blocks.insert(lbl.clone(), (false, false, Vec::new()));
+                    }
+                    cur = Some(lbl);
+                    continue;
+                }
+                let Some(ref lbl) = cur else { continue };
+                let entry = blocks.get_mut(lbl).unwrap();
+                if t.contains("dx.op.barrier(i32 80, i32 9)") {
+                    entry.0 = true;
+                }
+                if t.starts_with("ret ") {
+                    entry.1 = true;
+                }
+                if t.starts_with("br ") || t.starts_with("switch ") || t.starts_with("i32 ") {
+                    for tok in t.split(|c: char| c == ',' || c == ' ' || c == ']' || c == '[') {
+                        if let Some(target) = tok.strip_prefix('%') {
+                            // Keep only labels that appear immediately after `label`
+                            let _ = target;
+                        }
+                    }
+                    let mut it = t.split_whitespace();
+                    while let Some(w) = it.next() {
+                        if w == "label" {
+                            if let Some(next) = it.next() {
+                                let tgt = next
+                                    .trim_start_matches('%')
+                                    .trim_end_matches(|c: char| c == ',' || c == ']');
+                                entry.2.push(tgt.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            let Some(start) = order.first().cloned() else { return true };
+            let mut seen = std::collections::HashSet::new();
+            let mut stack = vec![start];
+            while let Some(b) = stack.pop() {
+                if !seen.insert(b.clone()) {
+                    continue;
+                }
+                let Some((has_sync, has_ret, succs)) = blocks.get(&b) else { continue };
+                if *has_sync {
+                    continue;
+                }
+                if *has_ret {
+                    return true;
+                }
+                for s in succs {
+                    stack.push(s.clone());
+                }
+            }
+            false
+        };
+
+        // (a) Non-multiple-of-32 thread counts (`33, 63, 65, 96`) with `S_BARRIER` + cross-half exchange:
+        //     `compute_gate` MUST keep `leave = false` so OOB lanes never early-exit before `GROUP_SYNC`.
+        let clamped_code = [
+            ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 2), ("SRC0", 256)]), // v2 = tid
+            ins("S_BARRIER", "ENC_SOPP", &[]),
+            ins("V_READLANE_B32", "ENC_VOP3", &[("VDST", 10), ("SRC0", 256 + 2), ("SRC1", 160)]),
+            ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 4), ("SRC0", 10)]),
+            ins("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 6), ("SRC0", 130), ("VSRC1", 0)]),
+            ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 7), ("SRC0", 128)]),
+            ins("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 6), ("DATA", 4), ("SADDR", 125)]),
+            ins("S_ENDPGM", "ENC_SOPP", &[]),
+        ]
+        .concat();
+        for threads in [33u32, 63, 65, 96] {
+            let cs = CsInterface { threads: [threads, 1, 1], tid_components: 1, ..Default::default() };
+            let cfg = super::super::cfg::Cfg::build(&clamped_code).expect("cfg");
+            let empty_wl = std::collections::BTreeMap::new();
+            let empty_be = std::collections::BTreeMap::new();
+            let spin_ctx = super::SpinExchangeCtx {
+                uses_spin: true,
+                track_global_order: false,
+                whole_live: &empty_wl,
+                batch_end: &empty_be,
+            };
+            let empty_seeds: super::super::waterfall::WaterfallSeeds = Default::default();
+            assert!(
+                matches!(
+                    super::cfg_compute_partner_present_safe(&cfg, &cs, &empty_seeds, &spin_ctx),
+                    Some(super::ComputePartnerPlan::Present(_))
+                ),
+                "{threads}t clamped shader must qualify for Partner::Present"
+            );
+            let k = kernel::translate_compute(&clamped_code, split_opts, &cs).expect("translate clamped");
+            validate::validate(&k.dxil).expect("validate clamped");
+            if recomp::dxc::location().is_ok() {
+                let dis = validate::disassemble(&k.dxil).expect("disasm clamped");
+                assert!(
+                    dis.contains("dx.op.barrier(i32 80, i32 9)") && !dis.contains("@ucl_xc") && !dis.contains("@ucl_bar"),
+                    "{threads}t clamped shader must use Partner::Present GROUP_SYNC:\n{dis}"
+                );
+                assert!(
+                    !can_ret_without_group_sync(&dis),
+                    "{threads}t clamped shader must NEVER have an OOB early-exit path bypassing GROUP_SYNC:\n{dis}"
+                );
+            }
+        }
+
+        // (b) Two unequal-trip divergent sync-free loops BEFORE a uniform synchronized loop (`128t`):
+        //     both sync-free loop headers MUST get post-loop break targets (never jumping to `exit`)
+        //     so budget exhaustion on either loop still reconverges before the downstream `GROUP_SYNC`.
+        let loop1_body = [
+            ins("S_SUB_U32", "ENC_SOP2", &[("SDST", 8), ("SSRC0", 8), ("SSRC1", 129)]),
+            ins("S_CMP_GT_U32", "ENC_SOPC", &[("SSRC0", 8), ("SSRC1", 128)]),
+        ]
+        .concat();
+        let back1 = (-((loop1_body.len() as i64 + 4) / 4)) as u16 as u64;
+        let loop2_body = [
+            ins("S_SUB_U32", "ENC_SOP2", &[("SDST", 9), ("SSRC0", 9), ("SSRC1", 129)]),
+            ins("S_CMP_GT_U32", "ENC_SOPC", &[("SSRC0", 9), ("SSRC1", 128)]),
+        ]
+        .concat();
+        let back2 = (-((loop2_body.len() as i64 + 4) / 4)) as u16 as u64;
+        let sync_loop_body = [
+            ins("S_BARRIER", "ENC_SOPP", &[]),
+            ins("V_READLANE_B32", "ENC_VOP3", &[("VDST", 11), ("SRC0", 256), ("SRC1", 160)]),
+            ins("S_SUB_U32", "ENC_SOP2", &[("SDST", 12), ("SSRC0", 12), ("SSRC1", 129)]),
+            ins("S_CMP_GT_U32", "ENC_SOPC", &[("SSRC0", 12), ("SSRC1", 128)]),
+        ]
+        .concat();
+        let back_sync = (-((sync_loop_body.len() as i64 + 4) / 4)) as u16 as u64;
+
+        let mut dbl_code = [
+            // Wave-divergent trip count 1 (`s8 = (tid >> 6) + 2`, differs across waves)
+            ins("V_LSHRREV_B32", "ENC_VOP2", &[("VDST", 1), ("SRC0", 134), ("VSRC1", 0)]),
+            ins("V_READFIRSTLANE_B32", "ENC_VOP1", &[("VDST", 8), ("SRC0", 256 + 1)]),
+            ins("S_ADD_U32", "ENC_SOP2", &[("SDST", 8), ("SSRC0", 8), ("SSRC1", 130)]),
+        ]
+        .concat();
+        dbl_code.extend_from_slice(&loop1_body);
+        dbl_code.extend(encode("S_CBRANCH_SCC1", "ENC_SOPP", &[("SIMM16", back1)], None).unwrap());
+        dbl_code.extend_from_slice(&[
+            // Wave-divergent trip count 2 (`s9 = (tid >> 6) + 4`, unequal trip count)
+            ins("V_READFIRSTLANE_B32", "ENC_VOP1", &[("VDST", 9), ("SRC0", 256 + 1)]),
+            ins("S_ADD_U32", "ENC_SOP2", &[("SDST", 9), ("SSRC0", 9), ("SSRC1", 132)]),
+        ].concat());
+        dbl_code.extend_from_slice(&loop2_body);
+        dbl_code.extend(encode("S_CBRANCH_SCC1", "ENC_SOPP", &[("SIMM16", back2)], None).unwrap());
+        dbl_code.extend_from_slice(&ins("S_MOV_B32", "ENC_SOP1", &[("SDST", 12), ("SSRC0", 131)]));
+        dbl_code.extend_from_slice(&sync_loop_body);
+        dbl_code.extend(encode("S_CBRANCH_SCC1", "ENC_SOPP", &[("SIMM16", back_sync)], None).unwrap());
+        dbl_code.extend_from_slice(&[
+            ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 4), ("SRC0", 11)]),
+            ins("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 6), ("SRC0", 130), ("VSRC1", 0)]),
+            ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 7), ("SRC0", 128)]),
+            ins("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 6), ("DATA", 4), ("SADDR", 125)]),
+            ins("S_ENDPGM", "ENC_SOPP", &[]),
+        ].concat());
+
+        let cs128 = CsInterface { threads: [128, 1, 1], tid_components: 1, ..Default::default() };
+        let dbl_cfg = super::super::cfg::Cfg::build(&dbl_code).expect("dbl_cfg");
+        let empty_wl = std::collections::BTreeMap::new();
+        let empty_be = std::collections::BTreeMap::new();
+        let spin_ctx = super::SpinExchangeCtx {
+            uses_spin: true,
+            track_global_order: false,
+            whole_live: &empty_wl,
+            batch_end: &empty_be,
+        };
+        let empty_seeds: super::super::waterfall::WaterfallSeeds = Default::default();
+        let plan = super::cfg_compute_partner_present_safe(&dbl_cfg, &cs128, &empty_seeds, &spin_ctx);
+        match plan {
+            Some(super::ComputePartnerPlan::Present(ref breaks)) => {
+                assert_eq!(
+                    breaks.len(),
+                    2,
+                    "both unequal-trip divergent sync-free loops must have post-loop break targets (got {breaks:?})"
+                );
+                for (&hdr, &brk) in breaks {
+                    assert_ne!(hdr, brk, "break target must be a post-loop reconvergence block");
+                }
+            }
+            other => panic!("expected ComputePartnerPlan::Present with 2 break targets, got {other:?}"),
+        }
+        let k_dbl = kernel::translate_compute(&dbl_code, split_opts, &cs128).expect("translate double-loop");
+        validate::validate(&k_dbl.dxil).expect("validate double-loop");
+        if recomp::dxc::location().is_ok() {
+            let dis = validate::disassemble(&k_dbl.dxil).expect("disasm double-loop");
+            assert!(
+                dis.contains("dx.op.barrier(i32 80, i32 9)") && !dis.contains("@ucl_xc") && !dis.contains("@ucl_bar"),
+                "double-loop shader must use Partner::Present GROUP_SYNC:\n{dis}"
+            );
+            assert!(
+                !can_ret_without_group_sync(&dis),
+                "double-loop budget exits must reconverge before downstream GROUP_SYNC (no path to ret bypassing GROUP_SYNC):\n{dis}"
+            );
+        }
     }
 }

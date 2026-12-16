@@ -1985,20 +1985,30 @@ unsafe fn finish_untranslated_graphics(
     Some((pso, real))
 }
 
+/// Whether the list currently has a non-full console `#142 SetQuadSampleMaskX` active (`mask != u64::MAX`).
+pub(in crate::hle::d3d12x) fn quad_sample_mask_active(list: *mut c_void) -> bool {
+    with(list, |s| s.quad_sample_mask_inv != 0)
+}
+
 unsafe fn finish_translated_graphics_slow(
     this: *mut c_void,
     list: &ID3D12GraphicsCommandList,
     pso: usize,
     real: usize,
 ) -> Option<(usize, usize)> {
+    let effective = if quad_sample_mask_active(this) {
+        super::real::quad_mask_variant::resolve_graphics_or_base(real)
+    } else {
+        real
+    };
     if super::present::trace_frame() {
-        trace_ui_draw(this, pso, real, false);
+        trace_ui_draw(this, pso, effective, false);
     }
-    match bind_abi_graphics_borrowed(this, list, pso, real) {
+    match bind_abi_graphics_borrowed(this, list, pso, effective) {
         Ok(()) => {
             super::targets::note_draw(this, super::targets::RAN);
             count(DRAWS);
-            Some((pso, real))
+            Some((pso, effective))
         }
         Err(e) => {
             note_translated_draw_skip(this, &e);
@@ -2089,7 +2099,7 @@ unsafe fn graphics_bound_borrowed(this: *mut c_void, list: &ID3D12GraphicsComman
             }
             return Step::TranslatedSlow { pso, real, generation };
         }
-        if !s.heap_bound {
+        if !s.heap_bound || s.quad_sample_mask_inv != 0 {
             if gen_id != 0 && generation.is_some() {
                 s.last_pinned_gen = gen_id;
             }

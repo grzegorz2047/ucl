@@ -156,7 +156,7 @@ pub(super) unsafe fn translated_mesh_stream(this: *mut c_void, desc: *const c_vo
 
 /// Copy the title's graphics state subobjects onto `out`, translating console render-target/DSV
 /// formats and sanitizing integer render-target blend/logic-op flags.
-unsafe fn copy_mesh_stream_state_subobjects(
+pub(super) unsafe fn copy_mesh_stream_state_subobjects(
     out: &mut StreamOut,
     subs: &[(u32, &[u8])],
     drop_mode: crate::gpu::recomp::pso::TwoPassDraw,
@@ -206,6 +206,7 @@ unsafe fn try_direct_mesh_stream(
     rt_count: u32,
     rt_formats: &[windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT; 8],
     rt32: u8,
+    quad_sample_mask: bool,
     riid: *const GUID,
     ppv: *mut *mut c_void,
 ) -> Option<HRESULT> {
@@ -233,7 +234,7 @@ unsafe fn try_direct_mesh_stream(
         }
     };
 
-    let (ps_dxil, ps_samplers) = match two_pass_ps(ps, graphics_wave32(this), rt32) {
+    let (ps_dxil, ps_samplers) = match two_pass_ps_with(ps, graphics_wave32(this), rt32, quad_sample_mask) {
         Ok(pair) => pair,
         Err(_) => {
             if !crate::gpu::recomp::dxc::cached_only_missed() {
@@ -379,6 +380,37 @@ unsafe fn try_direct_mesh_stream(
     Some(hr)
 }
 
+/// Build the `quad_sample_mask = true` variant of an already-qualified DirectMesh pipeline from
+/// its owned stream description.
+pub(super) unsafe fn translated_direct_mesh_quad_mask_variant(
+    this: *mut c_void,
+    desc: *const c_void,
+    riid: *const GUID,
+    ppv: *mut *mut c_void,
+) -> Option<HRESULT> {
+    use crate::gpu::recomp::pso::is_console;
+    if ppv.is_null() || !crate::gpu::shader::readable(desc as usize, 16) {
+        return None;
+    }
+    let (size, base) = (*(desc as *const usize), *((desc as usize + 8) as *const usize));
+    if !crate::gpu::shader::readable(base, size) {
+        return None;
+    }
+    let subs = stream_subobjects(std::slice::from_raw_parts(base as *const u8, size))?;
+    let as_slot = subs.iter().find(|s| s.0 == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS.0 as u32).and_then(|s| payload_shader(s.1));
+    let ms_slot = subs.iter().find(|s| s.0 == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS.0 as u32).and_then(|s| payload_shader(s.1));
+    let (ms, as_slot) = mesh_shader_slots(ms_slot, as_slot);
+    let ms = ms.filter(|m| is_console(m))?;
+    if as_slot.is_some() {
+        return None;
+    }
+    let ps = subs.iter().find(|s| s.0 == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS.0 as u32).and_then(|s| payload_shader(s.1));
+    let (rt_count, rt_formats) = stream_rt_formats(&subs);
+    let rt32 = rt32_mask_d3d12(rt_count, &rt_formats);
+    *ppv = std::ptr::null_mut();
+    try_direct_mesh_stream(this, ms, ps, ps, &subs, rt_count, &rt_formats, rt32, true, riid, ppv)
+}
+
 unsafe fn translated_mesh_stream_once(this: *mut c_void, desc: *const c_void, riid: *const GUID, ppv: *mut *mut c_void) -> Option<HRESULT> {
     use crate::gpu::recomp::pso::{console_mesh, is_console};
     if !crate::gpu::shader::readable(desc as usize, 16) {
@@ -442,7 +474,12 @@ unsafe fn translated_mesh_stream_once(this: *mut c_void, desc: *const c_void, ri
             return Some(E_INVALIDARG);
         }
         *ppv = std::ptr::null_mut();
-        if let Some(hr) = try_direct_mesh_stream(this, ms, console_ps, ps, &subs, rt_count, &rt_formats, rt32, riid, ppv) {
+        if let Some(hr) = try_direct_mesh_stream(this, ms, console_ps, ps, &subs, rt_count, &rt_formats, rt32, false, riid, ppv) {
+            if hr >= 0 && !(*ppv).is_null() && console_ps.is_some_and(is_console) {
+                if let Some(owned) = own_stream(desc) {
+                    quad_mask_variant::note_direct_mesh(*ppv as usize, this, owned);
+                }
+            }
             return Some(hr);
         }
         if crate::gpu::recomp::dxc::cached_only_missed() {
@@ -477,8 +514,28 @@ unsafe fn translated_mesh_stream_once(this: *mut c_void, desc: *const c_void, ri
     copy_mesh_stream_state_subobjects(&mut out, &subs, tp.draw, rt_count, &rt_formats);
     let node_mask = stream_node_mask(&subs);
     let views = view_instance_count(&subs);
+    let tp_draw = tp.draw;
+    let qm_ms_dxil = (!two_pass_trivial_ps() && console_ps.is_some_and(is_console))
+        .then(|| intern_shader_blob(&tp.ms));
     let hr = finish_two_pass(this, &out, tp, rs, &ps_samplers, node_mask, "MS", riid, ppv);
     if hr >= 0 {
+        if let (Some(ms_dxil), Some(cp)) = (qm_ms_dxil, console_ps.filter(|p| is_console(p))) {
+            if !(*ppv).is_null() {
+                if let Some(owned) = own_stream(desc) {
+                    quad_mask_variant::note_two_pass_mesh(
+                        *ppv as usize,
+                        this,
+                        owned,
+                        ms_dxil,
+                        intern_shader_blob(cp),
+                        tp_draw,
+                        graphics_wave32(this),
+                        rt32,
+                        "MS",
+                    );
+                }
+            }
+        }
         super::super::dred::label(*ppv as usize, &[("ms", Some(ms)), ("ps", console_ps)]);
         name_two_pass_compute(*ppv as usize);
         // (always: a hang report names a two-pass draw's shaders, and there are few of these)

@@ -68,13 +68,15 @@ impl Heap {
     }
 
     /// CPU handle of the mirrored comparison sampler for slot `k` in this heap's own PC heap
-    /// (`0` if not a sampler heap, no CPU base, or `k >= cmp_stride` in an unhosted shader-visible heap).
+    /// (`0` if not a sampler heap, no CPU base, or `k` falls outside the non-overlapping
+    /// in-bounds mirrored range [`sampler_cmp_range`]).
     pub(super) fn own_cmp_cpu(&self, k: u32) -> u64 {
         if !self.sampler || self.pc_cpu == 0 {
             return 0;
         }
-        let stride = self.sampler_cmp_stride();
-        if k < stride {
+        let (lo, hi) = sampler_cmp_range(self.n, self.pc_gpu != 0);
+        if k >= lo && k < hi {
+            let stride = self.sampler_cmp_stride();
             self.pc_cpu + ((k + stride) as u64) * (self.inc as u64)
         } else {
             0
@@ -167,6 +169,36 @@ pub fn sampler_cmp_stride(n: u32, pc_visible: bool) -> u32 {
     }
 }
 
+/// Half-open console slot range `[lo, hi)` that has a non-overlapping, in-bounds mirrored
+/// comparison descriptor at `k + sampler_cmp_stride(n, pc_visible)` inside the heap's own PC
+/// sampler heap (`pc_samplers(n, pc_visible)` descriptors total).
+///
+/// - CPU-only / shared-mirror heaps (`pc_visible == false`, `2 * n` descriptors, stride `n`):
+///   `[0, n)` (all `n` slots mirrored at `[n, 2 * n)`).
+/// - Unhosted shader-visible heaps (`pc_visible == true`, `n.max(2048)` descriptors, stride `1024`):
+///   - `n <= 1024`: `[0, n)` mirrored at `[1024, 1024 + n)`.
+///   - `n > 1024`: strictly caps mirrored slots so `k + 1024 >= n` (never overwrites a live
+///     standard slot `[0, n)`) AND `k + 1024 < pc_n` (never writes out of bounds):
+///     `[n - 1024, 1024)` (empty when `n >= 2048`).
+pub fn sampler_cmp_range(n: u32, pc_visible: bool) -> (u32, u32) {
+    let pc_n = pc_samplers(n, pc_visible);
+    let stride = sampler_cmp_stride(n, pc_visible);
+    let lo = if pc_visible { n.saturating_sub(stride) } else { 0 };
+    let hi = n.min(stride).min(pc_n.saturating_sub(stride));
+    if lo < hi { (lo, hi) } else { (lo, lo) }
+}
+
+/// First PC sampler descriptor index in `[0, pc_samplers(n, pc_visible))` that belongs to the
+/// comparison-mirror tail for `zero_samplers` initialization (every live standard slot `[0, n)`
+/// gets the standard zero sampler; `[split, pc_n)` gets the comparison zero sampler).
+pub fn sampler_zero_split(n: u32, pc_visible: bool) -> u32 {
+    if pc_visible {
+        n.max(GLOBAL_SAMPLER_HALF)
+    } else {
+        n
+    }
+}
+
 /// Number of contiguous sampler slots starting at `s` that have valid mirrored comparison
 /// descriptors at `s.pc_uav`.
 pub fn sampler_cmp_remaining(s: &Slot) -> u32 {
@@ -180,7 +212,50 @@ pub fn sampler_cmp_remaining(s: &Slot) -> u32 {
     heaps
         .iter()
         .find(|h| h.generation == s.generation && h.sampler)
-        .map_or(0, |h| h.sampler_cmp_stride().saturating_sub(s.k).min(s.remaining))
+        .map_or(0, |h| {
+            let (lo, hi) = sampler_cmp_range(h.n, h.pc_gpu != 0);
+            if s.k >= lo && s.k < hi {
+                (hi - s.k).min(s.remaining)
+            } else {
+                0
+            }
+        })
+}
+
+/// Non-overlapping, in-bounds comparison-sampler mirror span `(count, dst_cmp_cpu, src_cmp_cpu)`
+/// to copy alongside a `run`-slot standard sampler copy from `s` to `d`.
+pub fn sampler_cmp_copy_span(d: &Slot, s: &Slot, run: u32) -> Option<(u32, u64, u64)> {
+    if !d.sampler || !s.sampler || run == 0 {
+        return None;
+    }
+    if d.shared_srv != 0 && s.shared_srv != 0 {
+        if d.pc_uav == 0 || s.pc_uav == 0 {
+            return None;
+        }
+        let n = run.min(d.remaining).min(s.remaining);
+        return (n > 0).then_some((n, d.pc_uav, s.pc_uav));
+    }
+    let heaps = HEAPS.lock().unwrap();
+    let span_of = |slot: &Slot| -> Option<(u32, u32, u64, u32, u32)> {
+        let h = heaps.iter().find(|h| h.generation == slot.generation && h.sampler)?;
+        if h.pc_cpu == 0 {
+            return None;
+        }
+        let (lo, hi) = sampler_cmp_range(h.n, h.pc_gpu != 0);
+        let off_lo = lo.saturating_sub(slot.k).min(run);
+        let off_hi = hi.saturating_sub(slot.k).min(slot.remaining).min(run);
+        (off_lo < off_hi).then_some((off_lo, off_hi, h.pc_cpu, h.sampler_cmp_stride(), h.inc))
+    };
+    let (d_lo, d_hi, d_cpu, d_stride, d_inc) = span_of(d)?;
+    let (s_lo, s_hi, s_cpu, s_stride, s_inc) = span_of(s)?;
+    let lo = d_lo.max(s_lo);
+    let hi = d_hi.min(s_hi);
+    if lo >= hi {
+        return None;
+    }
+    let d_base = d_cpu + ((d.k + lo + d_stride) as u64) * (d_inc as u64);
+    let s_base = s_cpu + ((s.k + lo + s_stride) as u64) * (s_inc as u64);
+    Some((hi - lo, d_base, s_base))
 }
 
 /// `obj` is a PC heap from `pc_cpu` / `pc_gpu` (increment `inc`; `pc_gpu` 0 when not shader

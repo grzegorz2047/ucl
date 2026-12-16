@@ -1659,6 +1659,11 @@ pub(in crate::hle::d3d12x) unsafe fn prepare_draw(list: *mut c_void) {
         None => (bound_pso, false),
     };
     let resolved = resolve_and_record_pipeline(list as usize, target);
+    let resolved = if resolved != 0 && super::super::bind::quad_sample_mask_active(list) {
+        super::super::real::quad_mask_variant::resolve_graphics_or_base(resolved)
+    } else {
+        resolved
+    };
     pc::<unsafe extern "system" fn(*mut c_void, usize)>(list, PC_SET_PIPELINE_STATE)(list, resolved);
     if resolved == 0 {
         super::super::bind::set_pc_bound_pso_if_present(list, 0);

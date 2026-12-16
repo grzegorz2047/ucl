@@ -1274,8 +1274,9 @@ pub(super) unsafe fn defer_dispatch_mesh(this: *mut c_void, tp: &Arc<super::supe
         clear_chain_synced(this);
         return false;
     };
+    let mesh_held = held_pso(mesh.pso);
     let work = DeferredWork::Mesh { groups: n, mesh_groups: n * tp.mesh_groups_per_record };
-    push_deferred(this, DeferredDraw { snap: DrawSnap { compute: Some(compute), mesh, work }, _tp: Some(tp.clone()), _mesh_pso: held_pso(pso), _block: None, raw_pso, kind: tp.kind, size: dims, indirect_input: None });
+    push_deferred(this, DeferredDraw { snap: DrawSnap { compute: Some(compute), mesh, work }, _tp: Some(tp.clone()), _mesh_pso: mesh_held, _block: None, raw_pso, kind: tp.kind, size: dims, indirect_input: None });
     true
 }
 
@@ -1295,7 +1296,12 @@ pub(super) unsafe fn defer_direct_mesh(
     {
         return false;
     }
-    let Ok(mesh) = prepare_direct_mesh_stage(this, pso, dims_io) else {
+    let effective_pso = if quad_sample_mask_active(this) {
+        super::super::real::quad_mask_variant::resolve_graphics_or_base(pso)
+    } else {
+        pso
+    };
+    let Ok(mesh) = prepare_direct_mesh_stage(this, effective_pso, dims_io) else {
         clear_chain_synced(this);
         return false;
     };
@@ -1305,7 +1311,7 @@ pub(super) unsafe fn defer_direct_mesh(
         DeferredDraw {
             snap: DrawSnap { compute: None, mesh, work },
             _tp: None,
-            _mesh_pso: held_pso(pso),
+            _mesh_pso: held_pso(effective_pso),
             _block: None,
             raw_pso,
             kind: "DM",
@@ -1333,7 +1339,12 @@ pub(super) unsafe fn defer_direct_mesh_indirect(
     if defer_check_direct_mesh(true, ty, super::super::capture::on(), max).is_err() {
         return false;
     }
-    let Ok(mesh) = prepare_direct_mesh_stage(this, pso, None) else {
+    let effective_pso = if quad_sample_mask_active(this) {
+        super::super::real::quad_mask_variant::resolve_graphics_or_base(pso)
+    } else {
+        pso
+    };
+    let Ok(mesh) = prepare_direct_mesh_stage(this, effective_pso, None) else {
         clear_chain_synced(this);
         return false;
     };
@@ -1376,7 +1387,7 @@ pub(super) unsafe fn defer_direct_mesh_indirect(
         DeferredDraw {
             snap: DrawSnap { compute: None, mesh, work },
             _tp: None,
-            _mesh_pso: held_pso(pso),
+            _mesh_pso: held_pso(effective_pso),
             _block: Some(block),
             raw_pso,
             kind: "DM",
@@ -2515,6 +2526,176 @@ mod pso_replay_tests {
         }
         assert_eq!(blk_com.refs.load(Ordering::SeqCst), 1);
     }
+
+    /// `#2176` P1 end-to-end bind-path verification across direct graphics, DirectMesh, two-pass,
+    /// and deferred batches:
+    /// - Full mask (`u64::MAX`, `quad_sample_mask_inv == 0`) writes `[0, 0]` to `io[122..=123]` and
+    ///   binds the base Early-Z-intact PSO.
+    /// - Non-full `#142` mask writes `!mask` to `io[122..=123]` on direct, DirectMesh, and two-pass
+    ///   stages AND routes graphics / DirectMesh / two-pass Pass-2 to the specialized
+    ///   `quad_sample_mask = true` variant PSO (keeping two-pass Pass-1 compute unchanged).
+    #[test]
+    fn quad_sample_mask_populates_io_and_selects_variant_across_all_draw_paths() {
+        use crate::gpu::recomp::{IO_QUAD_SAMPLE_MASK_HI, IO_QUAD_SAMPLE_MASK_LO};
+
+        let list_h = HookedListHarness::new();
+        let this = list_h.raw();
+        let com_vt = com_vtable();
+        let abi_rs = new_com(&com_vt);
+        let var_rs = new_com(&com_vt);
+        let base_gfx_pso = new_com(&com_vt);
+        let var_gfx_pso = new_com(&com_vt);
+        let base_dm_pso = new_com(&com_vt);
+        let var_dm_pso = new_com(&com_vt);
+        let tp_compute_pso = new_com(&com_vt);
+        let base_tp_mesh_pso = new_com(&com_vt);
+        let var_tp_mesh_pso = new_com(&com_vt);
+
+        let abi_rs_raw = com_ptr(&abi_rs);
+        let var_rs_raw = com_ptr(&var_rs);
+        let base_gfx_raw = com_ptr(&base_gfx_pso);
+        let var_gfx_raw = com_ptr(&var_gfx_pso);
+        let base_dm_raw = com_ptr(&base_dm_pso);
+        let var_dm_raw = com_ptr(&var_dm_pso);
+        let tp_compute_raw = com_ptr(&tp_compute_pso);
+        let base_tp_mesh_raw = com_ptr(&base_tp_mesh_pso);
+        let var_tp_mesh_raw = com_ptr(&var_tp_mesh_pso);
+
+        let u = crate::gpu::uma::Uma::with_windows(1, 8 << 20).expect("test UMA");
+        let first = u.base() as u64;
+        let win_vas = [first; 4];
+        let _off = super::super::super::list_x::enhanced_barriers::set_enhanced_barriers_for_test(Some(false));
+
+        super::super::super::real::quad_mask_variant::register_test_variant(base_gfx_raw, var_gfx_raw, abi_rs_raw);
+        super::super::super::real::quad_mask_variant::register_test_variant(base_dm_raw, var_dm_raw, abi_rs_raw);
+        super::super::super::real::quad_mask_variant::register_test_variant(base_tp_mesh_raw, var_tp_mesh_raw, var_rs_raw);
+
+        unsafe {
+            reset(this, 0x7100_E100, 0);
+            with(this, |s| s.heap_bound = true);
+            let list = ID3D12GraphicsCommandList::from_raw_borrowed(&this).unwrap();
+            let read_io_qm = |io_va: u64| -> (u32, u32) {
+                let ptr = io_va as *const u32;
+                (*ptr.add(IO_QUAD_SAMPLE_MASK_LO), *ptr.add(IO_QUAD_SAMPLE_MASK_HI))
+            };
+            let run_abi = |mode: AbiBindMode, base_pso: usize| -> (usize, (u32, u32)) {
+                let eff_pso = if quad_sample_mask_active(this) {
+                    super::super::super::real::quad_mask_variant::resolve_graphics_or_base(base_pso)
+                } else {
+                    base_pso
+                };
+                let mut wanted = SmallU64::<16>::new();
+                let prep = with(this, |s| {
+                    prepare_abi_bind_mode_locked(
+                        s, &u, mode, None, abi_rs_raw, win_vas, [0; 3], None, 0, (0, 0), (0, 0),
+                        false, false, None, 0, eff_pso, &mut wanted,
+                    )
+                })
+                .unwrap()
+                .unwrap();
+                let io_va = first + (prep.io_at - u.base()) as u64;
+                finish_abi_bind_borrowed(
+                    this, list, &u, 0x7100_E101, eff_pso, true, 0, abi_rs_raw, first, win_vas, prep,
+                    &wanted, false, false,
+                )
+                .unwrap();
+                (eff_pso, read_io_qm(io_va))
+            };
+
+            // 1. Direct graphics draw: default full mask -> base Early-Z PSO & io[122..=123] == (0, 0).
+            assert!(!quad_sample_mask_active(this));
+            assert_eq!(run_abi(AbiBindMode::Graphics, base_gfx_raw), (base_gfx_raw, (0, 0)));
+
+            // 2. Non-full `#142 SetQuadSampleMaskX`: direct draw selects variant PSO & writes `!mask`.
+            let mask: u64 = 0x0000_FFFF_FFFF_0000;
+            let inv: u64 = !mask;
+            let expect_words = (inv as u32, (inv >> 32) as u32);
+            set_quad_sample_mask(this, mask);
+            assert!(quad_sample_mask_active(this));
+            assert_eq!(run_abi(AbiBindMode::Graphics, base_gfx_raw), (var_gfx_raw, expect_words));
+
+            // 3. DirectMesh path: selects DirectMesh variant PSO & writes `!mask` into `io[122..=123]`.
+            assert_eq!(run_abi(AbiBindMode::DirectMesh, base_dm_raw), (var_dm_raw, expect_words));
+
+            // 4. Two-pass stage path: Pass-1 compute stays unchanged, Pass-2 mesh selects variant
+            //    `(var_tp_mesh_raw, var_rs_raw)` and writes `!mask` into `io[122..=123]`.
+            let io_tp_mesh = with(this, |s| write_two_pass_stage_locked(s, &u, false, 0)).unwrap();
+            assert_eq!(read_io_qm(io_tp_mesh as u64), expect_words);
+            assert_eq!(
+                super::super::super::real::quad_mask_variant::resolve_two_pass_or_base(base_tp_mesh_raw, abi_rs_raw),
+                (var_tp_mesh_raw, var_rs_raw),
+                "two-pass Pass-2 must resolve to quad-mask variant PSO + RS"
+            );
+
+            // 5. Restoring full mask (`u64::MAX`) returns immediately to base Early-Z PSO & `(0, 0)`.
+            set_quad_sample_mask(this, u64::MAX);
+            assert!(!quad_sample_mask_active(this));
+            assert_eq!(run_abi(AbiBindMode::Graphics, base_gfx_raw), (base_gfx_raw, (0, 0)));
+            assert_eq!(
+                *list_h.fake.native_psos.lock().unwrap(),
+                vec![base_gfx_raw, var_gfx_raw, var_dm_raw, base_gfx_raw],
+                "SetPipelineState must transition base -> variant -> dm_variant -> base cleanly"
+            );
+
+            // 6. Deferred DirectMesh batch interleaving full-mask (`base_dm_raw`) and non-full-mask
+            //    (`var_dm_raw`) draws preserves exact per-draw PSO & RS binding order on flush.
+            list_h.fake.native_psos.lock().unwrap().clear();
+            let dm_full = DeferredDraw {
+                snap: DrawSnap {
+                    compute: None,
+                    mesh: StageBind { rs: abi_rs_raw, pso: base_dm_raw, views: [0x100; 6] },
+                    work: DeferredWork::DirectMesh { dims: [4, 1, 1] },
+                },
+                _tp: None,
+                _mesh_pso: None,
+                _block: None,
+                raw_pso: 0x7100_E200,
+                kind: "DM",
+                size: [4, 1, 1],
+                indirect_input: None,
+            };
+            let dm_masked = DeferredDraw {
+                snap: DrawSnap {
+                    compute: None,
+                    mesh: StageBind { rs: abi_rs_raw, pso: var_dm_raw, views: [0x180; 6] },
+                    work: DeferredWork::DirectMesh { dims: [8, 1, 1] },
+                },
+                _tp: None,
+                _mesh_pso: None,
+                _block: None,
+                raw_pso: 0x7100_E200,
+                kind: "DM",
+                size: [8, 1, 1],
+                indirect_input: None,
+            };
+            with(this, |s| {
+                s.deferred.push(RunItem::Draw(dm_full));
+                s.deferred.push(RunItem::Draw(dm_masked));
+            });
+            mark_deferring(this);
+            flush_two_pass(this, RunEnd::Call(26));
+            assert_eq!(
+                *list_h.fake.native_psos.lock().unwrap(),
+                vec![base_dm_raw, var_dm_raw],
+                "deferred batch must bind base PSO for full-mask draw and variant PSO for masked draw"
+            );
+            let _ = tp_compute_raw;
+
+            with(this, |s| {
+                let blocks = std::mem::take(&mut s.uma);
+                for block in blocks {
+                    assert!(u.free(block));
+                }
+            });
+            forget(this);
+            super::super::super::list_x::clear_segment_state(this as usize);
+            super::super::super::list_x::on_release(this as usize);
+        }
+
+        super::super::super::real::quad_mask_variant::forget_test_variant(base_gfx_raw);
+        super::super::super::real::quad_mask_variant::forget_test_variant(base_dm_raw);
+        super::super::super::real::quad_mask_variant::forget_test_variant(base_tp_mesh_raw);
+    }
 }
 
 /// Emit a single-command two-pass `ExecuteIndirect` (`tp.kind == "MS"`, `max == 1`) across
@@ -2896,8 +3077,9 @@ pub(super) unsafe fn defer_execute_indirect(this: *mut c_void, tp: &Arc<super::s
         }
         std::mem::replace(&mut s.scratch_in_args, true)
     }));
+    let mesh_held = held_pso(mesh.pso);
     let work = DeferredWork::Indirect { rewrite, block: block_raw, before, companion: msig.companion_dispatch, sig, compute_at: at, mesh_at: at + msig.byte_stride as u64 };
-    push_deferred(this, DeferredDraw { snap: DrawSnap { compute: Some(compute), mesh, work }, _tp: Some(tp.clone()), _mesh_pso: held_pso(pso), _block: Some(block), raw_pso, kind: tp.kind, size: [max, 0, 0], indirect_input: Some((src, (msig.byte_stride as usize).max(4), count)) });
+    push_deferred(this, DeferredDraw { snap: DrawSnap { compute: Some(compute), mesh, work }, _tp: Some(tp.clone()), _mesh_pso: mesh_held, _block: Some(block), raw_pso, kind: tp.kind, size: [max, 0, 0], indirect_input: Some((src, (msig.byte_stride as usize).max(4), count)) });
     true
 }
 

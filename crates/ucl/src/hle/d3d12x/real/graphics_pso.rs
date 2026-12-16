@@ -53,6 +53,11 @@ pub(super) unsafe fn translated_graphics_pso(this: *mut c_void, f: PsoFn, desc: 
 }
 
 pub(super) unsafe fn translated_graphics_pso_once(this: *mut c_void, f: PsoFn, desc: *const c_void, riid: *const GUID, ppv: *mut *mut c_void, cacheable: bool, depth_bounds: bool) -> Option<HRESULT> {
+    translated_graphics_pso_once_with(this, f, desc, riid, ppv, cacheable, depth_bounds, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn translated_graphics_pso_once_with(this: *mut c_void, f: PsoFn, desc: *const c_void, riid: *const GUID, ppv: *mut *mut c_void, cacheable: bool, depth_bounds: bool, quad_sample_mask: bool) -> Option<HRESULT> {
     use crate::gpu::recomp::pso::{console_to_dxil_for, is_console, Stage};
     if !crate::gpu::shader::readable(desc as usize, std::mem::size_of::<D3D12_GRAPHICS_PIPELINE_STATE_DESC>()) {
         return None;
@@ -96,7 +101,7 @@ pub(super) unsafe fn translated_graphics_pso_once(this: *mut c_void, f: PsoFn, d
     let ps_dxil = match shader_bytes(&d.PS) {
         Some(p) if is_console(p) => {
             super::gfx_export_audit::audit_console_ps(p, d.NumRenderTargets, &d.RTVFormats);
-            match crate::gpu::recomp::pso::console_ps_to_dxil_for(p, 0, split, rt32) {
+            match crate::gpu::recomp::pso::console_ps_to_dxil_with(p, 0, split, rt32, quad_sample_mask) {
                 Ok(b) => {
                     samplers.extend(b.samplers);
                     Some(b.dxil)
@@ -252,6 +257,11 @@ pub(super) unsafe fn translated_graphics_pso_once(this: *mut c_void, f: PsoFn, d
     super::super::dred::label(*ppv as usize, &[("vs", Some(vs)), ("ps", shader_bytes(&d.PS))]);
     TRANSLATED_GRAPHICS.insert(*ppv as usize, ());
     note_rect_list_gs(*ppv as usize, &copy, build.used_rect_gs);
+    if !quad_sample_mask && shader_bytes(&d.PS).is_some_and(is_console) {
+        if let Some(owned) = own_graphics(desc) {
+            quad_mask_variant::note_graphics(*ppv as usize, this, f, owned, cacheable, depth_bounds);
+        }
+    }
     if (super::super::gpu_profile::on() || super::super::gpu_times::enabled() || super::super::tiny_uav_probe::follow_enabled()) && !super::super::present::trace_frame() {
         let ps = shader_bytes(&d.PS).map_or(0, crate::gpu::shader::fnv64);
         PSO_SHADERS.lock().unwrap().get_or_insert_with(HashMap::new).insert(*ppv as usize, (crate::gpu::shader::fnv64(vs), ps));

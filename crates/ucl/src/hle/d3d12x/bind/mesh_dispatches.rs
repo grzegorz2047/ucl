@@ -131,7 +131,12 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn dispatch_mesh(this: *mut c_
             flush_two_pass(this, RunEnd::Draw);
             let Some(list) = ID3D12GraphicsCommandList::from_raw_borrowed(&this) else { return };
             super::super::gpu_times::before(this, pso, super::super::gpu_times::Kind::DirectMesh, [x, y, z], false);
-            let run = bind_abi_direct_mesh_borrowed(this, list, raw_pso, pso, dims_io);
+            let effective_pso = if quad_sample_mask_active(this) {
+                super::super::real::quad_mask_variant::resolve_graphics_or_base(pso)
+            } else {
+                pso
+            };
+            let run = bind_abi_direct_mesh_borrowed(this, list, raw_pso, effective_pso, dims_io);
             if run.is_ok() {
                 mark_rt_ds_dirty(this);
                 pc_dm(this, dx, dy, dz);

@@ -226,7 +226,12 @@ unsafe fn execute_indirect_snapshot(
                 let (scaled, at, _scale) = make_scaled_args_buffer(
                     this, list, src, count_ptr, max, msig.byte_stride, msig.mesh_offset, 1, 65_535, 0, batch, None, 0,
                 )?;
-                let bind = bind_abi_direct_mesh_borrowed(this, list, raw_pso, pso, None);
+                let effective_pso = if quad_sample_mask_active(this) {
+                    super::super::real::quad_mask_variant::resolve_graphics_or_base(pso)
+                } else {
+                    pso
+                };
+                let bind = bind_abi_direct_mesh_borrowed(this, list, raw_pso, effective_pso, None);
                 if bind.is_ok() {
                     mark_rt_ds_dirty(this);
                     pc(this, sig, max, scaled.as_raw() as usize, at + commands as u64, 0, 0);
@@ -805,7 +810,12 @@ unsafe fn execute_indirect_snapshot(
     }
     // (binds a compute root signature and a pipeline: before the dispatch's or draw's own)
     let checked = super::super::indirect_guard::check(this, pso, sig, max, args, args_off, count_buf);
-    match bind_abi_resolved(this, list, raw_pso, pso, gfx) {
+    let effective_pso = if gfx && quad_sample_mask_active(this) {
+        super::super::real::quad_mask_variant::resolve_graphics_or_base(pso)
+    } else {
+        pso
+    };
+    match bind_abi_resolved(this, list, raw_pso, effective_pso, gfx) {
         Ok(b) => {
             let mut whole = None;
             if compute {

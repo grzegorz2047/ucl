@@ -2119,9 +2119,8 @@ unsafe fn reclaim_under_pressure_scoped_with_cause_from(
         } else {
             (Default::default(), 0, 0, 0, 0, 0, 0)
         };
-    if soft_handed_over {
+    if soft_handed_over && local_budget::request_async_reclaim(dev, local_need, scope.host_ram) {
         SOFT_RECLAIM_HANDOVERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        local_budget::request_async_reclaim(dev, local_need, scope.host_ram);
     }
     let sparse_freed = sparse_stats.pools_freed_bytes;
     let sparse_rb_freed = sparse_stats.readback_pool_freed_bytes as u64;

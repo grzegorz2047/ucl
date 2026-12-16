@@ -404,7 +404,21 @@ pub fn console_to_dxil_for(blob: &[u8], stage: Stage, sampler_base: u32, split_w
 /// `R32G32B32A32*`). When `rt32_mask == 0`, this uses the exact same cache key as
 /// `console_to_dxil_for`.
 pub fn console_ps_to_dxil_for(blob: &[u8], sampler_base: u32, split_wave64: bool, rt32_mask: u8) -> Result<Compiled, String> {
-    console_to_dxil_in_with(blob, Stage::Pixel, sampler_base, split_wave64, mem_windows(), rt32_mask)
+    console_ps_to_dxil_with(blob, sampler_base, split_wave64, rt32_mask, false)
+}
+
+/// `console_ps_to_dxil_for` with explicit `quad_sample_mask` specialization. When
+/// `quad_sample_mask == false` (default), uses the exact unspecialized shader/disk cache key and
+/// preserves 100% hardware Early-Z; when `true`, emits the `#142 SetQuadSampleMaskX` check under a
+/// distinct `_qm` shader/disk cache entry.
+pub fn console_ps_to_dxil_with(
+    blob: &[u8],
+    sampler_base: u32,
+    split_wave64: bool,
+    rt32_mask: u8,
+    quad_sample_mask: bool,
+) -> Result<Compiled, String> {
+    console_to_dxil_in_with(blob, Stage::Pixel, sampler_base, split_wave64, mem_windows(), rt32_mask, quad_sample_mask)
 }
 
 /// Global in-memory cache for translated shaders shared by `console_to_dxil_in` and `console_mesh`.
@@ -416,7 +430,7 @@ fn shader_cache() -> &'static Mutex<ShaderCache> {
 /// `console_to_dxil_for` with the title's memory windows given (`ucl shaders --precompile`
 /// fills the caches without a title: the same keys as at its run).
 pub fn console_to_dxil_in(blob: &[u8], stage: Stage, sampler_base: u32, split_wave64: bool, windows: u32) -> Result<Compiled, String> {
-    console_to_dxil_in_with(blob, stage, sampler_base, split_wave64, windows, 0)
+    console_to_dxil_in_with(blob, stage, sampler_base, split_wave64, windows, 0, false)
 }
 
 /// UCL_HEAP_FLAT=wave32 reuses the flat read lowering only for one full
@@ -467,11 +481,12 @@ fn flat_compute_only_for_one_native_wave_and_distinct_cache_windows() {
     assert_ne!(path(heap), path(flat));
 }
 
-fn console_to_dxil_in_with(blob: &[u8], stage: Stage, sampler_base: u32, split_wave64: bool, windows: u32, rt32_mask: u8) -> Result<Compiled, String> {
+fn console_to_dxil_in_with(blob: &[u8], stage: Stage, sampler_base: u32, split_wave64: bool, windows: u32, rt32_mask: u8, quad_sample_mask: bool) -> Result<Compiled, String> {
     let windows = windows_for_stage(windows, stage);
     let windows = if stage == Stage::Compute { compute_windows_for_blob(blob, windows) } else { windows };
     let rt32_mask = if stage == Stage::Pixel { rt32_mask } else { 0 };
-    let compile_one = || compile_console_shader(blob, stage, sampler_base, windows, split_wave64, rt32_mask);
+    let quad_sample_mask = stage == Stage::Pixel && quad_sample_mask;
+    let compile_one = || compile_console_shader(blob, stage, sampler_base, windows, split_wave64, rt32_mask, quad_sample_mask);
     // (the compute shader `UCL_DEBUG_CS_SUB` names: neither the memory nor the disk entry of its
     // bytes, which hold it unchanged – translated again, and the result kept in neither)
     if !cache_allowed(stage, |name| std::env::var_os(name).is_some()) || cs_subs(blob, stage).is_some() {
@@ -486,13 +501,14 @@ fn console_to_dxil_in_with(blob: &[u8], stage: Stage, sampler_base: u32, split_w
         windows,
         split_wave64,
         rt32_mask,
+        quad_sample_mask,
         nv_user_zero,
         exact_rcp,
         cache_dir: dxc::cache_dir(),
     };
     // with `UCL_DIRECT_DXIL` the disk entries live under their own identity (backend tag,
     // direct translator version, routing mode): never mixed with the HLSL path's entries
-    let from_disk = || translated::cached_for(&dxc::cache_dir(), blob, stage, sampler_base, windows, split_wave64, rt32_mask, compile_one);
+    let from_disk = || translated::cached_for_ps(&dxc::cache_dir(), blob, stage, sampler_base, windows, split_wave64, rt32_mask, quad_sample_mask, compile_one);
     cached_shader(shader_cache(), key, blob, from_disk).map(|shader| shader.as_ref().clone())
 }
 
@@ -638,12 +654,19 @@ mod translated {
         file_for(dir, ident, blob, stage, sampler_base, windows, split, 0)
     }
 
+    #[cfg(test)]
     pub(super) fn file_for(dir: &Path, ident: u64, blob: &[u8], stage: Stage, sampler_base: u32, windows: u32, split: bool, rt32_mask: u8) -> PathBuf {
-        let suffix = if rt32_mask != 0 { format!("_rt32_{rt32_mask:02x}") } else { String::new() };
+        file_for_ps(dir, ident, blob, stage, sampler_base, windows, split, rt32_mask, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn file_for_ps(dir: &Path, ident: u64, blob: &[u8], stage: Stage, sampler_base: u32, windows: u32, split: bool, rt32_mask: u8, quad_sample_mask: bool) -> PathBuf {
+        let rt_suffix = if rt32_mask != 0 { format!("_rt32_{rt32_mask:02x}") } else { String::new() };
+        let qm_suffix = if stage == Stage::Pixel && quad_sample_mask { "_qm" } else { "" };
         dir.join("translated")
             .join("v2")
             .join(format!("{ident:016x}"))
-            .join(format!("{:016x}_{stage:?}_{sampler_base}_{windows}_{}{suffix}.bin", crate::gpu::shader::fnv64(blob), split as u8))
+            .join(format!("{:016x}_{stage:?}_{sampler_base}_{windows}_{}{rt_suffix}{qm_suffix}.bin", crate::gpu::shader::fnv64(blob), split as u8))
     }
 
     fn header(ident: u64, blob: &[u8]) -> Vec<u8> {
@@ -912,6 +935,16 @@ mod translated {
         }
     }
 
+    /// Partitions translated disk cache identities for `quad_sample_mask = true` pixel shaders so
+    /// specialized `#142` quad-mask variants never cross-pollute default Early-Z pixel shaders.
+    pub(super) fn quad_mask_ident(ident: u64, stage: Stage, quad_sample_mask: bool) -> u64 {
+        if ident != 0 && stage == Stage::Pixel && quad_sample_mask {
+            identity_for(&format!("{ident:016x}"), "ucl-ps-quad-sample-mask-1")
+        } else {
+            ident
+        }
+    }
+
     pub(super) fn cached_for(
         dir: &Path,
         blob: &[u8],
@@ -922,11 +955,30 @@ mod translated {
         rt32_mask: u8,
         translate: impl FnOnce() -> Result<(Compiled, bool), String>,
     ) -> Result<Compiled, String> {
+        cached_for_ps(dir, blob, stage, sampler_base, windows, split, rt32_mask, false, translate)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn cached_for_ps(
+        dir: &Path,
+        blob: &[u8],
+        stage: Stage,
+        sampler_base: u32,
+        windows: u32,
+        split: bool,
+        rt32_mask: u8,
+        quad_sample_mask: bool,
+        translate: impl FnOnce() -> Result<(Compiled, bool), String>,
+    ) -> Result<Compiled, String> {
         let nv_user_zero = matches!(stage, Stage::Vertex | Stage::Pixel)
             && crate::gpu::dxil::kernel::nv_user_zero_enabled();
         let exact_rcp = crate::gpu::dxil::kernel::exact_rcp_enabled();
-        let ident = exact_rcp_ident(graphics_ident(identity(), stage, nv_user_zero), exact_rcp);
-        cached_rerouted_for(dir, ident, direct_output(), blob, stage, sampler_base, windows, split, rt32_mask, translate)
+        let ident = quad_mask_ident(
+            exact_rcp_ident(graphics_ident(identity(), stage, nv_user_zero), exact_rcp),
+            stage,
+            quad_sample_mask,
+        );
+        cached_rerouted_for_ps(dir, ident, direct_output(), blob, stage, sampler_base, windows, split, rt32_mask, quad_sample_mask, translate)
     }
 
     /// What the direct translator's output depends on besides the HLSL path's identity: its
@@ -977,7 +1029,7 @@ mod translated {
         split: bool,
         translate: impl FnOnce() -> Result<(Compiled, bool), String>,
     ) -> Result<Compiled, String> {
-        cached_rerouted_for(dir, ident, direct, blob, stage, sampler_base, windows, split, 0, translate)
+        cached_rerouted_for_ps(dir, ident, direct, blob, stage, sampler_base, windows, split, 0, false, translate)
     }
 
     pub(super) fn effective_identity_with(
@@ -1257,7 +1309,8 @@ mod translated {
         salt_two_pass_mesh_preclear_nan(out, stage, direct, two_pass_mesh_preclear_nan)
     }
 
-    pub(super) fn cached_rerouted_for(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn cached_rerouted_for_ps(
         dir: &Path,
         ident: u64,
         direct: u64,
@@ -1267,6 +1320,7 @@ mod translated {
         windows: u32,
         split: bool,
         rt32_mask: u8,
+        quad_sample_mask: bool,
         translate: impl FnOnce() -> Result<(Compiled, bool), String>,
     ) -> Result<Compiled, String> {
         if ident == 0 {
@@ -1276,7 +1330,7 @@ mod translated {
         let rerouted_direct = effective_identity_for(direct, blob, stage, true);
         let rerouted = rerouted_identity(ident, rerouted_direct);
         for id in [ident, rerouted] {
-            if let Some(c) = load_in(&file_for(dir, id, blob, stage, sampler_base, windows, split, rt32_mask), id, blob) {
+            if let Some(c) = load_in(&file_for_ps(dir, id, blob, stage, sampler_base, windows, split, rt32_mask, quad_sample_mask), id, blob) {
                 super::dxc::note_memory_hit();
                 if stage == Stage::Compute {
                     super::note_compute_path(
@@ -1291,7 +1345,7 @@ mod translated {
                 return Ok(c);
             }
         }
-        let err_path = file_for(dir, rerouted, blob, stage, sampler_base, windows, split, rt32_mask).with_extension("err");
+        let err_path = file_for_ps(dir, rerouted, blob, stage, sampler_base, windows, split, rt32_mask, quad_sample_mask).with_extension("err");
         if let Some(reason) = load_err_in(&err_path, rerouted, blob) {
             return Err(reason);
         }
@@ -1302,7 +1356,7 @@ mod translated {
                     let _ = std::fs::remove_file(&err_path);
                 }
                 let id = if direct { rerouted } else { ident };
-                store_in(&file_for(dir, id, blob, stage, sampler_base, windows, split, rt32_mask), id, blob, &c);
+                store_in(&file_for_ps(dir, id, blob, stage, sampler_base, windows, split, rt32_mask, quad_sample_mask), id, blob, &c);
                 Ok(c)
             }
             Err(reason) => {
@@ -1328,7 +1382,7 @@ fn enormous(stage: Stage, hlsl_len: usize) -> bool {
 // `TRANSLATION_GLUE_REVISION` in build.rs; cache serialization changes need not bump it.
 /// The program's DXIL, and whether it is an `enormous` one the direct translator made (its
 /// disk cache entry then follows that translator's version: `translated::cached`).
-fn compile_console_shader(blob: &[u8], stage: Stage, sampler_base: u32, windows: u32, split_wave64: bool, rt32_mask: u8) -> Result<(Compiled, bool), String> {
+fn compile_console_shader(blob: &[u8], stage: Stage, sampler_base: u32, windows: u32, split_wave64: bool, rt32_mask: u8, quad_sample_mask: bool) -> Result<(Compiled, bool), String> {
     // `UCL_DEBUG_CS_SUB` names this compute shader: the HLSL path, whatever its size
     let cs_subs = cs_subs(blob, stage);
     // `UCL_DIRECT_DXIL=1`: compute shaders through the direct DXIL translator, the HLSL path
@@ -1366,7 +1420,7 @@ fn compile_console_shader(blob: &[u8], stage: Stage, sampler_base: u32, windows:
         if dxc::defer() {
             return Err("DXIL not compiled yet".into());
         }
-        match direct_graphics(blob, stage, sampler_base, windows, split_wave64, rt32_mask) {
+        match direct_graphics(blob, stage, sampler_base, windows, split_wave64, rt32_mask, quad_sample_mask) {
             Ok(c) => {
                 crate::gpu::dxil::coverage::record_translated(if stage == Stage::Vertex { "VS" } else { "PS" });
                 return Ok((c, false));
@@ -1374,7 +1428,7 @@ fn compile_console_shader(blob: &[u8], stage: Stage, sampler_base: u32, windows:
             Err(e) => direct_fallback(if stage == Stage::Vertex { "VS" } else { "PS" }, &e),
         }
     }
-    let (mut t, profile) = console_translation_with(blob, stage, sampler_base, windows, split_wave64, false, rt32_mask)?;
+    let (mut t, profile) = console_translation_with_ps(blob, stage, sampler_base, windows, split_wave64, false, rt32_mask, quad_sample_mask)?;
     if cs_subs.is_none() && enormous(stage, t.hlsl.len()) && !crate::gpu::dxil::kernel::enabled() {
         if dxc::defer() {
             return Err("DXIL not compiled yet".into());
@@ -1546,6 +1600,7 @@ struct ShaderKey {
     windows: u32,
     split_wave64: bool,
     rt32_mask: u8,
+    quad_sample_mask: bool,
     nv_user_zero: bool,
     exact_rcp: bool,
     cache_dir: PathBuf,
@@ -1900,7 +1955,7 @@ fn dump_direct(blob: &[u8], dxil: &[u8]) {
 }
 
 /// A console vertex / pixel shader through the direct DXIL translator.
-fn direct_graphics(blob: &[u8], stage: Stage, sampler_base: u32, windows: u32, split_wave64: bool, rt32_mask: u8) -> Result<Compiled, String> {
+fn direct_graphics(blob: &[u8], stage: Stage, sampler_base: u32, windows: u32, split_wave64: bool, rt32_mask: u8, quad_sample_mask: bool) -> Result<Compiled, String> {
     let sh = xbox::parse(blob).ok_or("not a console shader container")?;
     let want = if stage == Stage::Vertex { 4 } else { 5 };
     let f = sh.fssm.iter().find(|f| f.stages.first().is_some_and(|s| s.hw == want)).ok_or("no hardware variant")?;
@@ -1914,16 +1969,24 @@ fn direct_graphics(blob: &[u8], stage: Stage, sampler_base: u32, windows: u32, s
         (Mode::Pixel(ps), Stage::Pixel) => crate::gpu::dxil::kernel::Entry::Pixel(ps.clone()),
         _ => return Err("the shader stage does not match its slot in the PSO".into()),
     };
-    let k = crate::gpu::dxil::kernel::translate_entry_rodata_rt32(code, o, entry, &f.rodata(p), if stage == Stage::Pixel { rt32_mask } else { 0 })?;
+    let k = crate::gpu::dxil::kernel::translate_entry_rodata_ps(
+        code,
+        o,
+        entry,
+        &f.rodata(p),
+        if stage == Stage::Pixel { rt32_mask } else { 0 },
+        stage == Stage::Pixel && quad_sample_mask,
+    )?;
     dump_direct(blob, &k.dxil);
     Ok(Compiled { dispatch_chain: None, dxil: k.dxil, samplers: k.static_samplers, dispatch_remap: None })
 }
 
 pub(crate) fn console_translation(blob: &[u8], stage: Stage, sampler_base: u32, windows: u32, split_wave64: bool, no_remap: bool) -> Result<(super::Translation, &'static str), String> {
-    console_translation_with(blob, stage, sampler_base, windows, split_wave64, no_remap, 0)
+    console_translation_with_ps(blob, stage, sampler_base, windows, split_wave64, no_remap, 0, false)
 }
 
-pub(crate) fn console_translation_with(blob: &[u8], stage: Stage, sampler_base: u32, windows: u32, split_wave64: bool, no_remap: bool, rt32_mask: u8) -> Result<(super::Translation, &'static str), String> {
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn console_translation_with_ps(blob: &[u8], stage: Stage, sampler_base: u32, windows: u32, split_wave64: bool, no_remap: bool, rt32_mask: u8, quad_sample_mask: bool) -> Result<(super::Translation, &'static str), String> {
     if let Some(f) = fspx(blob) {
         if stage != Stage::Compute {
             return Err("an FSPX (driver) container in a graphics slot".into());
@@ -1959,7 +2022,7 @@ pub(crate) fn console_translation_with(blob: &[u8], stage: Stage, sampler_base: 
     };
     let p = f.programs.first().ok_or("FSSM without a program")?;
     let code = &f.data[p.offset..p.offset + p.len];
-    let t = translate(code, &Options { mode, wave64: super::fssm_wave64(f, code), split_wave64, static_sampler_base: sampler_base, mem_windows: windows, rodata: f.rodata(p), no_remap, ps_rt32_mask: rt32_mask, ..Default::default() })?;
+    let t = translate(code, &Options { mode, wave64: super::fssm_wave64(f, code), split_wave64, static_sampler_base: sampler_base, mem_windows: windows, rodata: f.rodata(p), no_remap, ps_rt32_mask: rt32_mask, ps_quad_sample_mask: stage == Stage::Pixel && quad_sample_mask, ..Default::default() })?;
     if !t.complete() {
         let missing: Vec<&String> = t.unsupported.keys().collect();
         return Err(format!("incomplete translation, missing: {missing:?}"));
@@ -2109,6 +2172,7 @@ fn console_mesh_cs_with(
             windows,
             split_wave64: split,
             rt32_mask: 0,
+            quad_sample_mask: false,
             nv_user_zero: false,
             exact_rcp: crate::gpu::dxil::kernel::exact_rcp_enabled(),
             cache_dir: cache_dir.to_path_buf(),
@@ -2279,6 +2343,7 @@ pub fn console_direct_mesh(
             windows: dm_windows,
             split_wave64: elig.split_wave64,
             rt32_mask: 0,
+            quad_sample_mask: false,
             nv_user_zero: crate::gpu::dxil::kernel::nv_user_zero_enabled(),
             exact_rcp: crate::gpu::dxil::kernel::exact_rcp_enabled(),
             cache_dir: dir.clone(),
@@ -2436,6 +2501,7 @@ fn console_geometry_cs_with(
             windows,
             split_wave64,
             rt32_mask: 0,
+            quad_sample_mask: false,
             nv_user_zero: false,
             exact_rcp: crate::gpu::dxil::kernel::exact_rcp_enabled(),
             cache_dir: cache_dir.to_path_buf(),

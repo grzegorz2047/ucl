@@ -111,7 +111,7 @@ static SHADER_BLOBS: [Mutex<Option<HashMap<(u64, usize), ShaderBlobBucket>>>; SH
 /// Titles that register tens of thousands of pipeline state variants reuse the same shader code
 /// across many descriptors; sharing one `Arc<[u8]>` per unique blob saves over 1 GiB of heap RAM
 /// while releasing blobs automatically once no descriptor references them.
-fn intern_shader_blob(bytes: &[u8]) -> Arc<[u8]> {
+pub(super) fn intern_shader_blob(bytes: &[u8]) -> Arc<[u8]> {
     let hash = crate::gpu::shader::fnv64(bytes);
     let key = (hash, bytes.len());
     let shard = &SHADER_BLOBS[(hash as usize) & (SHADER_BLOB_SHARDS - 1)];

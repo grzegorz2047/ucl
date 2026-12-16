@@ -38,7 +38,7 @@ pub const MAX_HEAP_WINDOWS: usize = 16;
 /// Keeping sparse VA capped at 12 GiB prevents huge startup `MEM_64K_PAGES` title heaps from
 /// being pulled into sparse VRAM (which causes multi-minute tile-mapping stalls and multi-GB
 /// sparse pool bloat), while still giving expanded 8/16-window layouts extra coherent windows.
-const MAX_RUNTIME_SPARSE_WINDOWS: usize = 3;
+pub(crate) const MAX_RUNTIME_SPARSE_WINDOWS: usize = 3;
 
 /// View windows of the 16-window layout (`WindowKind::View`, 24 GiB): GPU views of the title's
 /// CPU memory go there (`Uma::view_reserve`). A retail title reserves 24 GiB of 64 KiB pages as

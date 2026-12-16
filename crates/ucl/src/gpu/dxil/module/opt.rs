@@ -1207,8 +1207,17 @@ impl Module {
             // Pure/side-effect-free DXIL calls. Shader feature flags (`WaveOps`,
             // `ResourceHeapIndexing`, `SamplerHeapIndexing`, etc.) are reconciled from
             // surviving instructions by `Shader::infer_type_features` after `optimize()`.
-            Op::Call(f, _) => {
+            Op::Call(f, args) => {
                 let d = &self.funcs[*f as usize];
+                // `dx.op.discard(i32 82, i1 false)` is a no-op; dropping it preserves hardware
+                // Early-Z on opaque pixel shaders whose kill/VM mask folds to constant false.
+                if d.name == "dx.op.discard"
+                    && args.len() == 2
+                    && self.const_u64(args[0]) == Some(82)
+                    && self.const_u64(args[1]) == Some(0)
+                {
+                    return true;
+                }
                 if d.name.ends_with(".f64") {
                     return false;
                 }
@@ -3630,15 +3639,34 @@ impl Module {
             }
         }
         const MEM_HEAP_BASE: u64 = crate::gpu::recomp::MEM_HEAP_BASE as u64;
+        const SPARSE_WINS: u64 = crate::gpu::uma::MAX_RUNTIME_SPARSE_WINDOWS as u64;
+        const MAX_HEAP_WINS: u64 = crate::gpu::uma::MAX_HEAP_WINDOWS as u64;
         const ALL_HEAP_SLOTS: u64 = u64::MAX;
-        let heap_slot_bit = |m: &Module, idx: Value| -> u64 {
+        // Runtime coherent windows (`3..3+coh`) and GPU view windows (`3+coh..16`) can alias the
+        // same physical pages (`gpu/uma.rs`), with a runtime-dependent split. Treat all slots in
+        // `MAX_RUNTIME_SPARSE_WINDOWS..MAX_HEAP_WINDOWS` as one shared alias class while keeping
+        // sparse VRAM windows (`0..3`) slot-precise and null load/store sinks disjoint.
+        const COHERENT_VIEW_WIN_MASK: u64 =
+            ((1u64 << MAX_HEAP_WINS) - 1) & !((1u64 << SPARSE_WINS) - 1);
+        fn heap_slot_alias_mask(m: &Module, idx: Value) -> u64 {
             match m.const_u64(idx) {
-                Some(k) if (MEM_HEAP_BASE..MEM_HEAP_BASE + 64).contains(&k) => {
+                Some(k) if (MEM_HEAP_BASE..MEM_HEAP_BASE + SPARSE_WINS).contains(&k) => {
+                    1u64 << (k - MEM_HEAP_BASE)
+                }
+                Some(k)
+                    if (MEM_HEAP_BASE + SPARSE_WINS..MEM_HEAP_BASE + MAX_HEAP_WINS).contains(&k) =>
+                {
+                    COHERENT_VIEW_WIN_MASK
+                }
+                Some(k)
+                    if k == crate::gpu::recomp::MEM_NULL_LOAD as u64
+                        || k == crate::gpu::recomp::MEM_NULL_STORE as u64 =>
+                {
                     1u64 << (k - MEM_HEAP_BASE)
                 }
                 _ => ALL_HEAP_SLOTS,
             }
-        };
+        }
         let mut inst_block: Vec<usize> = vec![usize::MAX; self.insts.len()];
         let mut inst_pos: Vec<usize> = vec![usize::MAX; self.insts.len()];
         // Per-block list of `(pos, written_slot_mask)` for heap writes, plus the total mask
@@ -3667,7 +3695,7 @@ impl Module {
                             Op::Call(hf, hargs) => match self.funcs[*hf as usize].name.as_str() {
                                 "dx.op.createHandleFromBinding" => 0,
                                 "dx.op.createHandleFromHeap" if hargs.len() == 4 => {
-                                    heap_slot_bit(self, hargs[1])
+                                    heap_slot_alias_mask(self, hargs[1])
                                 }
                                 _ => ALL_HEAP_SLOTS,
                             },
@@ -3961,12 +3989,7 @@ impl Module {
                 if written == 0 {
                     return false;
                 }
-                match self.m.const_u64(load_slot_idx) {
-                    Some(k) if (MEM_HEAP_BASE..MEM_HEAP_BASE + 64).contains(&k) => {
-                        (written & (1u64 << (k - MEM_HEAP_BASE))) != 0
-                    }
-                    _ => true,
-                }
+                (written & heap_slot_alias_mask(self.m, load_slot_idx)) != 0
             }
 
             fn eval_call(&mut self, inst_idx: u32, f: u32, args: &[Value], depth: u16) -> bool {
@@ -7663,6 +7686,73 @@ mod int_minmax_tests {
         );
         let dxil = s.finish_optimized([32, 1, 1], None).expect("finish narrow heap_written_before shader");
         validate::validate(&dxil).expect("validate narrow heap_written_before shader");
+    }
+
+    #[test]
+    fn refine_uniform_heap_handles_coherent_and_view_windows_share_alias_class() {
+        use super::super::super::container::Stage;
+        use super::super::super::shader::Shader;
+        use super::super::super::validate;
+
+        let check_pair = |write_win: u32, read_win: u32, expect_nonunif: usize, label: &str| {
+            let mut s = Shader::new(Stage::Compute, (6, 6));
+            let u0 = s.raw_uav(0, 0);
+            let out = s.raw_uav(1, 0);
+            let z0 = s.m.i32c(0);
+            let c4 = s.m.i32c(4);
+            let base = crate::gpu::recomp::MEM_HEAP_BASE;
+            let slot_wr = s.m.i32c(base + write_win);
+            let slot_rd = s.m.i32c(base + read_win);
+            let slot_sparse = s.m.i32c(base + 1);
+
+            // Store through `write_win` first.
+            let h_wr = s.heap_raw_buffer(slot_wr, true, true);
+            let val = s.raw_load(u0, z0, 1)[0];
+            s.raw_store(h_wr, z0, &[val]);
+
+            // Load a descriptor index through `read_win` (same coherent+view alias class).
+            let h_rd = s.heap_raw_buffer(slot_rd, true, true);
+            let idx_rd = s.raw_load(h_rd, z0, 1)[0];
+            let h_from_rd = s.heap_raw_buffer(idx_rd, true, true);
+            let v_rd = s.raw_load(h_from_rd, z0, 1)[0];
+
+            // Load a descriptor index through disjoint sparse window 1 (must still promote!).
+            let h_sp = s.heap_raw_buffer(slot_sparse, true, true);
+            let idx_sp = s.raw_load(h_sp, z0, 1)[0];
+            let h_from_sp = s.heap_raw_buffer(idx_sp, true, true);
+            let v_sp = s.raw_load(h_from_sp, z0, 1)[0];
+
+            s.raw_store(out, z0, &[v_rd]);
+            s.raw_store(out, c4, &[v_sp]);
+            s.m.ret();
+
+            s.m.optimize();
+            s.m.refine_uniform_heap_handles();
+
+            let mut nonunif = 0usize;
+            for b in &s.m.blocks {
+                for &i in b {
+                    if let Op::Call(f, args) = &s.m.insts[i as usize].op {
+                        if s.m.funcs[*f as usize].name == "dx.op.createHandleFromHeap"
+                            && args.len() == 4
+                            && s.m.const_u64(args[3]) == Some(1)
+                        {
+                            nonunif += 1;
+                        }
+                    }
+                }
+            }
+            assert_eq!(nonunif, expect_nonunif, "{label}: unexpected nonUniform heap handle count");
+            let dxil = s.finish_optimized([32, 1, 1], None).expect("finish alias-class shader");
+            validate::validate(&dxil).expect("validate alias-class shader");
+        };
+
+        // Coherent window (slot 3) -> GPU view window (slot 4) and reverse MUST stay poisoned.
+        check_pair(3, 4, 1, "store coherent(3) -> load view(4)");
+        check_pair(4, 3, 1, "store view(4) -> load coherent(3)");
+        check_pair(3, 15, 1, "store coherent(3) -> load view(15)");
+        // Disjoint sparse windows (slot 0 -> slot 2) remain slot-precise (unpoisoned).
+        check_pair(0, 2, 0, "store sparse(0) -> load sparse(2)");
     }
 
 }

@@ -1289,11 +1289,14 @@ pub struct Options {
     /// Pixel shader only: bitmask of render targets 0..8 whose PSO format has 32-bit per-channel
     /// components (`R32*`, `R32G32*`, `R32G32B32*`, `R32G32B32A32*`).
     pub ps_rt32_mask: u8,
+    /// Pixel shader only: emit `#142 SetQuadSampleMaskX` (`io[122..=123]`) quad-cell discard &
+    /// coverage masking. Default `false` preserves hardware Early-Z on full-mask draws.
+    pub ps_quad_sample_mask: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { mode: Mode::Kernel, wave64: true, hw_wave: 0, split_wave64: false, static_sampler_base: 0, mem_windows: 1, heap_windows: false, structured: true, rodata: Vec::new(), no_remap: false, ps_rt32_mask: 0 }
+        Options { mode: Mode::Kernel, wave64: true, hw_wave: 0, split_wave64: false, static_sampler_base: 0, mem_windows: 1, heap_windows: false, structured: true, rodata: Vec::new(), no_remap: false, ps_rt32_mask: 0, ps_quad_sample_mask: false }
     }
 }
 

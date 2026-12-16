@@ -741,6 +741,18 @@ static uint ucl_cap = 1u << 16;
                     let _ = writeln!(h, "    uint v{v} = {init};");
                 }
                 h.push_str(body);
+                if self.opt.ps_quad_sample_mask {
+                    let lo_off = super::super::IO_QUAD_SAMPLE_MASK_LO * 4;
+                    let hi_off = super::super::IO_QUAD_SAMPLE_MASK_HI * 4;
+                    let _ = writeln!(
+                        h,
+                        "    {{\n        uint ucl_qm_inv = (((int)xi.ucl_pos.y & 1) != 0) ? io.Load({hi_off}u) : io.Load({lo_off}u);\n        uint ucl_qm_m = ((~ucl_qm_inv) >> (((int)xi.ucl_pos.x & 1) << 4)) & 0xFFFFu;\n        if (ucl_qm_m == 0u) discard;"
+                    );
+                    if self.ps_writes_mask {
+                        h.push_str("        xo.ucl_mask &= ucl_qm_m;\n");
+                    }
+                    h.push_str("    }\n");
+                }
                 if self.ps_done {
                     h.push_str("    if (!ucl_live) discard;\n");
                 }

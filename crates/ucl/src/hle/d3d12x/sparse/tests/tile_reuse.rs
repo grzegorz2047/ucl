@@ -1218,25 +1218,24 @@ fn reclaim_under_pressure_deadline_skips_stalled_fence_wait_when_elapsed() {
     }
 }
 
-/// Item 2.1: `UCL_VIEW_MIRROR_CAP_MB` parsing/defaulting (tight <= 6 GiB native Windows vs
-/// large > 6 GiB VRAM vs Wine/PS5 vs explicit env overrides).
+/// Item 2.1: `UCL_VIEW_MIRROR_CAP_MB` defaults to `0` (opt-in OFF) everywhere while preserving
+/// explicit env-var overrides and eviction-target calculation.
 #[test]
 fn view_mirror_cap_defaults_and_env_parsing() {
     const GIB: u64 = 1 << 30;
     const MIB_TILES: usize = (1 << 20) / TILE;
 
-    // Native Windows tight VRAM (<= 6 GiB, e.g. 5226 MiB or exact 6144 MiB) -> default 512 MiB.
-    assert_eq!(parse_view_mirror_cap_tiles(None, false, Some(5226 << 20)), 512 * MIB_TILES);
-    assert_eq!(parse_view_mirror_cap_tiles(None, false, Some(6 * GIB)), 512 * MIB_TILES);
-    // Large VRAM (> 6 GiB) or unknown budget -> unbounded (0).
+    // Unset defaults to `0` (OFF) across all VRAM budgets and platforms (opt-in only).
+    assert_eq!(parse_view_mirror_cap_tiles(None, false, Some(5226 << 20)), 0);
+    assert_eq!(parse_view_mirror_cap_tiles(None, false, Some(6 * GIB)), 0);
     assert_eq!(parse_view_mirror_cap_tiles(None, false, Some(8 * GIB)), 0);
     assert_eq!(parse_view_mirror_cap_tiles(None, false, None), 0);
     assert_eq!(parse_view_mirror_cap_tiles(None, false, Some(0)), 0);
-    // Wine / PS5 -> unbounded (0) even on <= 6 GiB budget.
     assert_eq!(parse_view_mirror_cap_tiles(None, true, Some(5226 << 20)), 0);
     // Explicit env overrides work across all environments.
     assert_eq!(parse_view_mirror_cap_tiles(Some("0"), false, Some(5226 << 20)), 0);
     assert_eq!(parse_view_mirror_cap_tiles(Some("off"), false, Some(5226 << 20)), 0);
+    assert_eq!(parse_view_mirror_cap_tiles(Some("512"), false, Some(5226 << 20)), 512 * MIB_TILES);
     assert_eq!(parse_view_mirror_cap_tiles(Some("256"), true, Some(16 * GIB)), 256 * MIB_TILES);
     assert_eq!(view_mirror_evict_target(512 * MIB_TILES), 448 * MIB_TILES);
 }

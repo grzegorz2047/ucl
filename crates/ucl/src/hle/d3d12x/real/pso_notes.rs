@@ -256,6 +256,8 @@ pub(super) struct DeferredPsoDrops {
     chain: dispatch_chain::DeferredForget,
     #[allow(dead_code)]
     fallback: remap_fallback::DeferredForget,
+    #[allow(dead_code)]
+    quad_mask: quad_mask_variant::DeferredForget,
     derived_bases: Vec<usize>,
     #[allow(dead_code)]
     two_pass: Option<std::sync::Arc<TwoPassPso>>,
@@ -292,10 +294,11 @@ pub(super) fn forget_pso_deferred(pso: usize) -> DeferredPsoDrops {
     }
     PSO_DISPATCH_REMAP.remove(pso);
     let fallback = remap_fallback::take_for_forget(pso);
+    let quad_mask = quad_mask_variant::take_for_forget(pso);
     let derived_bases = super::super::device_x::take_base_for_forget(pso);
     // the compute pass goes with the last user of its entry (`Drop for TwoPassPso`)
     let two_pass = TWO_PASS.lock().unwrap().as_mut().and_then(|m| m.remove(&pso));
-    DeferredPsoDrops { chain, fallback, derived_bases, two_pass }
+    DeferredPsoDrops { chain, fallback, quad_mask, derived_bases, two_pass }
 }
 
 pub(super) fn forget_pso(pso: usize) {

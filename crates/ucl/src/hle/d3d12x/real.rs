@@ -3633,6 +3633,7 @@ pub fn configured_indirect_rounds() -> u32 {
 }
 
 pub(super) mod remap_fallback;
+pub(in crate::hle::d3d12x) mod quad_mask_variant;
 
 /// The blobs of `COMPUTE_BLOBS`, kept on disk between runs.
 ///

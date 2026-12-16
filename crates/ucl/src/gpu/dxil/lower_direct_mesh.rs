@@ -360,19 +360,61 @@ pub(super) fn static_gs_alloc_max_vertices(
             Some((di, val))
         });
 
-        // Conservatively clobber every scalar register written by `d`.
+        // Conservatively clobber every scalar register written by `d`, including implicit
+        // mask/carry outputs (`x64_masks::uses`), SDWA-redirected mask outputs (`valu_mask_dst`),
+        // and fail-closed on undecodable mask or implicit scalar writers.
+        let clobber_mask = |st: &mut [(u32, Option<u32>); 125], mut mask: u128| {
+            mask &= (1u128 << 125) - 1;
+            while mask != 0 {
+                let r = mask.trailing_zeros() as usize;
+                st[r] = TOP;
+                mask &= mask - 1;
+            }
+        };
         let (_, sw) = rdna2::sgpr_uses(d);
         for reg in sw {
             if (reg as usize) < 125 {
                 st[reg as usize] = TOP;
             }
         }
+        let (_, x64_w) = crate::gpu::recomp::x64_masks::uses(d);
+        clobber_mask(st, x64_w);
+        if super::pure_lane::is_valu_mask_producer(d) {
+            match super::pure_lane::valu_mask_dst(d) {
+                Some(mask_dst) => clobber_mask(st, mask_dst),
+                None => st.fill(TOP),
+            }
+        } else if d.variant == rdna2::Variant::Sdwa {
+            if let Some(mask_dst) = super::pure_lane::valu_mask_dst(d) {
+                clobber_mask(st, mask_dst);
+            }
+        }
+        for o in d.ienc.operands {
+            if !o.output {
+                continue;
+            }
+            match o.ty {
+                "OPR_VCC" => {
+                    st[106] = TOP;
+                    st[107] = TOP;
+                }
+                "OPR_M0" => {
+                    st[124] = TOP;
+                }
+                t if o.implicit && (t.starts_with("OPR_SDST") || t.starts_with("OPR_SREG")) => {
+                    st.fill(TOP);
+                }
+                _ => {}
+            }
+        }
         if let Some(r) = sdst_opt {
             st[r as usize] = TOP;
         }
         if matches!(n, "V_READLANE_B32" | "V_READFIRSTLANE_B32") {
-            if let Some(r) = rdna2::field_value(d.enc, &d.words, "VDST").filter(|&r| r < 125) {
-                st[r as usize] = TOP;
+            match rdna2::field_value(d.enc, &d.words, "VDST") {
+                Some(r) if r < 125 => st[r as usize] = TOP,
+                Some(r) if r == 125 => {}
+                _ => st.fill(TOP),
             }
         }
         if n.starts_with("S_MOVRELD") || n.starts_with("S_MOVRELSD") {
@@ -380,6 +422,9 @@ pub(super) fn static_gs_alloc_max_vertices(
             for slot in &mut st[base..106] {
                 *slot = TOP;
             }
+        }
+        if d.words.is_empty() {
+            st.fill(TOP);
         }
         if let Some((di, val)) = computed {
             st[di] = val;
@@ -2179,5 +2224,239 @@ mod tests {
         assert_eq!(direct_mesh_caps_from_wave_range(Some((32, 64))), DirectMeshCaps { wave32_only: false, graphics_wave32: true });
         assert_eq!(direct_mesh_caps_from_wave_range(Some((64, 64))), DirectMeshCaps { wave32_only: false, graphics_wave32: false });
         assert_eq!(direct_mesh_caps_from_wave_range(None), DirectMeshCaps { wave32_only: false, graphics_wave32: true });
+    }
+
+    /// `#2182` P1 CPU-only IR/plan regression tests:
+    /// (a) A split 128t DAG with a wave-dependent sync-free loop BEFORE a uniform counted `SyncLoop`
+    ///     MUST force Step-2 (`uniform_lockstep == false`) and emit `@ucl_dm_loop_any` barriers so an
+    ///     asymmetric sync-free timeout cannot skip the downstream `SyncLoop`'s `GROUP_SYNC`.
+    /// (b) A `SyncLoop` containing an inner sync-free `Loop` MUST also force Step-2 (`uniform_lockstep
+    ///     == false`), emit `@ucl_dm_loop_any`, and account for the extra 8 bytes in the TGSM budget.
+    #[test]
+    fn direct_mesh_dag_forces_step2_lockstep_after_or_containing_sync_free_loop() {
+        use super::super::kernel::{translate_direct_mesh_rodata, KernelOptions};
+        use super::super::lanes::{dm_linear_needs_loop_any, plan_direct_mesh_linearize, DirectMeshDagItem, SpinExchangeCtx};
+        use super::super::validate;
+        use crate::gpu::rdna2::encode;
+
+        let enc = |ins: &[(&str, &str, &[(&str, u64)], Option<u32>)]| -> Vec<u8> {
+            ins.iter().flat_map(|&(n, e, f, l)| encode(n, e, f, l).unwrap()).collect()
+        };
+        const V: u64 = 256;
+        let ms128 = MsInterface {
+            outputs: vec![sig("SV_Position", 1, 3, 0, 0xF), sig("TEXCOORD", 0, 3, 1, 0xF)],
+            threads: 128,
+            max_vertices: 128,
+            max_primitives: 128,
+            params: None,
+        };
+        let rtx3060 = DirectMeshCaps { wave32_only: true, graphics_wave32: true };
+        let tail_exp = enc(&[
+            ("S_MOV_B32", "ENC_SOP1", &[("SDST", 124), ("SSRC0", 255)], Some((1 << 12) | 3)),
+            ("S_SENDMSG", "ENC_SOPP", &[("SIMM16", 9)], None),
+            ("V_MOV_B32", "ENC_VOP1", &[("VDST", 10), ("SRC0", 242)], None),
+            ("EXP", "ENC_EXP", &[("TGT", 12), ("EN", 0xF), ("VSRC0", 10), ("VSRC1", 10), ("VSRC2", 10), ("VSRC3", 10)], None),
+            ("EXP", "ENC_EXP", &[("TGT", 32), ("EN", 0xF), ("VSRC0", 10), ("VSRC1", 10), ("VSRC2", 10), ("VSRC3", 10)], None),
+            ("EXP", "ENC_EXP", &[("TGT", 20), ("EN", 1), ("VSRC0", 10), ("DONE", 1)], None),
+            ("S_ENDPGM", "ENC_SOPP", &[], None),
+        ]);
+        let inner_arm = enc(&[
+            ("V_READLANE_B32", "ENC_VOP3", &[("VDST", 5), ("SRC0", V + 5), ("SRC1", 165)], None),
+        ]);
+        let inner_tail = enc(&[
+            ("S_SUB_U32", "ENC_SOP2", &[("SDST", 4), ("SSRC0", 4), ("SSRC1", 129)], None),
+            ("S_CMP_GT_U32", "ENC_SOPC", &[("SSRC0", 4), ("SSRC1", 128)], None),
+        ]);
+        let mut uloop_body = enc(&[
+            ("S_BFE_U32", "ENC_SOP2", &[("SDST", 0), ("SSRC0", 3), ("SSRC1", 255)], Some(0x40018)),
+            ("S_CMP_EQ_U32", "ENC_SOPC", &[("SSRC0", 0), ("SSRC1", 128)], None),
+            ("S_CBRANCH_SCC0", "ENC_SOPP", &[("SIMM16", (inner_arm.len() / 4) as u64)], None),
+        ]);
+        uloop_body.extend_from_slice(&inner_arm);
+        uloop_body.extend_from_slice(&inner_tail);
+        let back_u = (-((uloop_body.len() as i64 + 4) / 4)) as u16 as u64;
+
+        // (a) Wave-dependent sync-free loop BEFORE uniform counted `SyncLoop`.
+        let pre_loop_body = enc(&[
+            ("S_SUB_U32", "ENC_SOP2", &[("SDST", 6), ("SSRC0", 6), ("SSRC1", 129)], None),
+            ("S_CMP_GT_U32", "ENC_SOPC", &[("SSRC0", 6), ("SSRC1", 128)], None),
+        ]);
+        let back_pre = (-((pre_loop_body.len() as i64 + 4) / 4)) as u16 as u64;
+        let mut pre_then_sync_loop = enc(&[
+            ("S_BFE_U32", "ENC_SOP2", &[("SDST", 6), ("SSRC0", 3), ("SSRC1", 255)], Some(0x40018)),
+            ("S_ADD_U32", "ENC_SOP2", &[("SDST", 6), ("SSRC0", 6), ("SSRC1", 129)], None),
+        ]);
+        pre_then_sync_loop.extend_from_slice(&pre_loop_body);
+        pre_then_sync_loop.extend(encode("S_CBRANCH_SCC1", "ENC_SOPP", &[("SIMM16", back_pre)], None).unwrap());
+        pre_then_sync_loop.extend_from_slice(&enc(&[
+            ("S_MOV_B32", "ENC_SOP1", &[("SDST", 4), ("SSRC0", 131)], None), // uniform count = 3
+        ]));
+        pre_then_sync_loop.extend_from_slice(&uloop_body);
+        pre_then_sync_loop.extend(encode("S_CBRANCH_SCC1", "ENC_SOPP", &[("SIMM16", back_u)], None).unwrap());
+        pre_then_sync_loop.extend_from_slice(&tail_exp);
+
+        let cfg_a = super::super::cfg::Cfg::build(&pre_then_sync_loop).expect("cfg_a");
+        let empty_wl = std::collections::BTreeMap::new();
+        let empty_be = std::collections::BTreeMap::new();
+        let spin_ctx = SpinExchangeCtx {
+            uses_spin: true,
+            track_global_order: false,
+            whole_live: &empty_wl,
+            batch_end: &empty_be,
+        };
+        let empty_seeds: super::super::waterfall::WaterfallSeeds = Default::default();
+        let plan_a = plan_direct_mesh_linearize(&cfg_a, 128, true, true, true, &empty_seeds, &spin_ctx)
+            .expect("shape (a) must linearize");
+        assert!(
+            dm_linear_needs_loop_any(&plan_a),
+            "shape (a): SyncLoop after sync-free Loop MUST force Step-2 (uniform_lockstep=false)"
+        );
+        assert!(
+            plan_a.iter().any(|it| matches!(it, DirectMeshDagItem::SyncLoop { uniform_lockstep: false, .. })),
+            "shape (a) plan must mark SyncLoop uniform_lockstep = false: {plan_a:?}"
+        );
+        let elig_a = assess_direct_mesh_eligibility(&pre_then_sync_loop, &ms128, None, true, rtx3060)
+            .expect("shape (a) must qualify when TGSM fits");
+        assert!(elig_a.tgsm_bytes >= DIRECT_MESH_COUNTS_BYTES as u32 + 8);
+        let ka = translate_direct_mesh_rodata(
+            &pre_then_sync_loop,
+            KernelOptions { wave64: true, split: true, mem_windows: 1, sampler_base: 0 },
+            &ms128,
+            None,
+            true,
+            &[],
+        )
+        .expect("shape (a) DirectMesh must translate");
+        validate::validate(&ka.dxil).expect("shape (a) DirectMesh must validate");
+        if crate::gpu::recomp::dxc::location().is_ok() {
+            let dis_a = validate::disassemble(&ka.dxil).expect("disasm shape (a)");
+            assert!(
+                dis_a.contains("@ucl_dm_loop_any"),
+                "shape (a): Step-2 SyncLoop must emit @ucl_dm_loop_any coordination:\n{dis_a}"
+            );
+        }
+
+        // (b) Uniform counted `SyncLoop` containing an inner sync-free `Loop`.
+        let inner_free_body = enc(&[
+            ("S_SUB_U32", "ENC_SOP2", &[("SDST", 7), ("SSRC0", 7), ("SSRC1", 129)], None),
+            ("S_CMP_GT_U32", "ENC_SOPC", &[("SSRC0", 7), ("SSRC1", 128)], None),
+        ]);
+        let back_inner_free = (-((inner_free_body.len() as i64 + 4) / 4)) as u16 as u64;
+        let mut outer_with_inner_free = enc(&[
+            ("S_BFE_U32", "ENC_SOP2", &[("SDST", 7), ("SSRC0", 3), ("SSRC1", 255)], Some(0x40018)),
+            ("S_ADD_U32", "ENC_SOP2", &[("SDST", 7), ("SSRC0", 7), ("SSRC1", 129)], None),
+        ]);
+        outer_with_inner_free.extend_from_slice(&inner_free_body);
+        outer_with_inner_free.extend(encode("S_CBRANCH_SCC1", "ENC_SOPP", &[("SIMM16", back_inner_free)], None).unwrap());
+        outer_with_inner_free.extend_from_slice(&uloop_body);
+        let back_b = (-((outer_with_inner_free.len() as i64 + 4) / 4)) as u16 as u64;
+        let mut sync_with_inner_free = enc(&[
+            ("S_MOV_B32", "ENC_SOP1", &[("SDST", 4), ("SSRC0", 131)], None), // uniform count = 3
+        ]);
+        sync_with_inner_free.extend_from_slice(&outer_with_inner_free);
+        sync_with_inner_free.extend(encode("S_CBRANCH_SCC1", "ENC_SOPP", &[("SIMM16", back_b)], None).unwrap());
+        sync_with_inner_free.extend_from_slice(&tail_exp);
+
+        let cfg_b = super::super::cfg::Cfg::build(&sync_with_inner_free).expect("cfg_b");
+        let plan_b = plan_direct_mesh_linearize(&cfg_b, 128, true, true, true, &empty_seeds, &spin_ctx)
+            .expect("shape (b) must linearize");
+        assert!(
+            dm_linear_needs_loop_any(&plan_b),
+            "shape (b): SyncLoop containing inner sync-free Loop MUST force Step-2 (uniform_lockstep=false)"
+        );
+        assert!(
+            plan_b.iter().any(|it| matches!(it, DirectMeshDagItem::SyncLoop { uniform_lockstep: false, .. })),
+            "shape (b) plan must mark SyncLoop uniform_lockstep = false: {plan_b:?}"
+        );
+        assess_direct_mesh_eligibility(&sync_with_inner_free, &ms128, None, true, rtx3060)
+            .expect("shape (b) must qualify when TGSM fits");
+        let kb = translate_direct_mesh_rodata(
+            &sync_with_inner_free,
+            KernelOptions { wave64: true, split: true, mem_windows: 1, sampler_base: 0 },
+            &ms128,
+            None,
+            true,
+            &[],
+        )
+        .expect("shape (b) DirectMesh must translate");
+        validate::validate(&kb.dxil).expect("shape (b) DirectMesh must validate");
+        if crate::gpu::recomp::dxc::location().is_ok() {
+            let dis_b = validate::disassemble(&kb.dxil).expect("disasm shape (b)");
+            assert!(
+                dis_b.contains("@ucl_dm_loop_any"),
+                "shape (b): SyncLoop containing inner sync-free Loop must emit @ucl_dm_loop_any:\n{dis_b}"
+            );
+        }
+    }
+
+    /// `#2184` P1 regression tests for `static_gs_alloc_max_vertices`:
+    /// (a) Implicit `VCC` clobber by plain `ENC_VOPC` `V_CMP_EQ_U32 0, v0` must invalidate stale
+    ///     `vcc_lo = 3` so `S_AND_B32 m0, vcc_lo, 63` produces bound `>= 63` (never `3`).
+    /// (b) SDWA redirected mask destination (`SD=1, SDST=s4`) must invalidate stale `s4 = 3` so
+    ///     `S_AND_B32 m0, s4, 63` produces bound `>= 63` (never `3`).
+    #[test]
+    fn static_gs_alloc_max_vertices_clobbers_implicit_vcc_and_sdwa_mask_dst() {
+        use crate::gpu::rdna2::encode;
+
+        let enc = |ins: &[(&str, &str, &[(&str, u64)], Option<u32>)]| -> Vec<u8> {
+            ins.iter().flat_map(|&(n, e, f, l)| encode(n, e, f, l).unwrap()).collect()
+        };
+        let ms = MsInterface {
+            outputs: vec![sig("SV_Position", 1, 3, 0, 0xF)],
+            threads: 64,
+            max_vertices: 256,
+            max_primitives: 256,
+            params: None,
+        };
+        let empty_seeds: super::super::waterfall::WaterfallSeeds = Default::default();
+
+        // (a) Implicit VCC clobber via plain `ENC_VOPC` `V_CMP_EQ_U32 0, v0`:
+        //     `S_MOV_B32 vcc_lo, 3` -> `V_CMP_EQ_U32 0, v0` -> `S_AND_B32 m0, vcc_lo, 63`
+        //     -> `S_OR_B32 m0, m0, 0x1000` -> `S_SENDMSG(9)`.
+        let code_vcc = enc(&[
+            ("S_MOV_B32", "ENC_SOP1", &[("SDST", 106), ("SSRC0", 131)], None), // vcc_lo = 3
+            ("V_CMP_EQ_U32", "ENC_VOPC", &[("SRC0", 128), ("VSRC1", 0)], None), // implicit write to VCC!
+            ("S_AND_B32", "ENC_SOP2", &[("SDST", 124), ("SSRC0", 106), ("SSRC1", 191)], None), // m0 = vcc_lo & 63
+            ("S_OR_B32", "ENC_SOP2", &[("SDST", 124), ("SSRC0", 124), ("SSRC1", 255)], Some(0x1000)),
+            ("S_SENDMSG", "ENC_SOPP", &[("SIMM16", 9)], None),
+            ("S_ENDPGM", "ENC_SOPP", &[], None),
+        ]);
+        let cfg_vcc = super::super::cfg::Cfg::build(&code_vcc).expect("cfg_vcc");
+        let bound_vcc = static_gs_alloc_max_vertices(&cfg_vcc, &ms, &empty_seeds);
+        assert!(
+            bound_vcc >= 63,
+            "implicit ENC_VOPC VCC clobber must not under-approximate max_vertices (got {bound_vcc}, expected >= 63)"
+        );
+
+        // (b) SDWA redirected mask destination (`SD=1, SDST=s4`):
+        //     `S_MOV_B32 s4, 3` -> SDWA `V_CMP_EQ_U32` (`SD=1, SDST=4`) -> `S_AND_B32 m0, s4, 63`
+        //     -> `S_OR_B32 m0, m0, 0x1000` -> `S_SENDMSG(9)`.
+        let code_sdwa = enc(&[
+            ("S_MOV_B32", "ENC_SOP1", &[("SDST", 4), ("SSRC0", 131)], None), // s4 = 3
+            (
+                "V_CMP_EQ_U32",
+                "VOPC_VOP_SDWA_SDST_ENC",
+                &[
+                    ("SRC0", 0xF9),
+                    ("VSRC0", 0),
+                    ("VSRC1", 0),
+                    ("SRC0_SEL", 6),
+                    ("SRC1_SEL", 6),
+                    ("SD", 1),
+                    ("SDST", 4),
+                ],
+                None,
+            ),
+            ("S_AND_B32", "ENC_SOP2", &[("SDST", 124), ("SSRC0", 4), ("SSRC1", 191)], None), // m0 = s4 & 63
+            ("S_OR_B32", "ENC_SOP2", &[("SDST", 124), ("SSRC0", 124), ("SSRC1", 255)], Some(0x1000)),
+            ("S_SENDMSG", "ENC_SOPP", &[("SIMM16", 9)], None),
+            ("S_ENDPGM", "ENC_SOPP", &[], None),
+        ]);
+        let cfg_sdwa = super::super::cfg::Cfg::build(&code_sdwa).expect("cfg_sdwa");
+        let bound_sdwa = static_gs_alloc_max_vertices(&cfg_sdwa, &ms, &empty_seeds);
+        assert!(
+            bound_sdwa >= 63,
+            "SDWA redirected mask destination SDST=s4 must not under-approximate max_vertices (got {bound_sdwa}, expected >= 63)"
+        );
     }
 }

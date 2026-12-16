@@ -380,7 +380,7 @@ pub(super) fn note_missing_abi_windows(
 /// `u1` prevents NVIDIA root-UAV prefetch faults without burning 256 B of UMA per draw/dispatch.
 ///
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum AbiBindMode {
+pub(super) enum AbiBindMode {
     Compute,
     Graphics,
     DirectMesh,
@@ -485,7 +485,7 @@ pub(super) unsafe fn prepare_abi_bind_locked(
 }
 
 #[allow(clippy::too_many_arguments)]
-unsafe fn prepare_abi_bind_mode_locked(
+pub(super) unsafe fn prepare_abi_bind_mode_locked(
     s: &mut State,
     u: &crate::gpu::uma::Uma,
     mode: AbiBindMode,

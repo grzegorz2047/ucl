@@ -10,11 +10,11 @@ fn direct_compute_routes_defer_inside_cached_only_probes() {
         return crate::gpu::recomp::runner::skip_test("no direct compute route (UCL_DIRECT_HUGE=0)");
     }
     let blob = b"not a console shader";
-    let (r, missed) = dxc::cached_only(|| compile_console_shader(blob, Stage::Compute, 0, 1, false, 0));
+    let (r, missed) = dxc::cached_only(|| compile_console_shader(blob, Stage::Compute, 0, 1, false, 0, false));
     assert!(missed, "a cached-only probe must mark the direct route as not compiled yet");
     assert_eq!(r.err().as_deref(), Some("DXIL not compiled yet"));
     // outside a probe the direct route runs (this blob then fails in translation, not deferral)
-    let e = compile_console_shader(blob, Stage::Compute, 0, 1, false, 0).err().unwrap_or_default();
+    let e = compile_console_shader(blob, Stage::Compute, 0, 1, false, 0, false).err().unwrap_or_default();
     assert_ne!(e, "DXIL not compiled yet");
     assert!(!dxc::in_cached_only());
 }
@@ -44,11 +44,30 @@ fn rt32_mask_formats_and_cache_key() {
     assert!(rt1.to_string_lossy().ends_with("_rt32_02.bin"));
 
     let cache = Mutex::new(ShaderCache::new(1 << 20));
-    let k0 = ShaderKey { hash: 99, stage: Stage::Pixel, sampler_base: 0, windows: 1, split_wave64: false, rt32_mask: 0, nv_user_zero: false, exact_rcp: false, cache_dir: "cache".into() };
+    let k0 = ShaderKey { hash: 99, stage: Stage::Pixel, sampler_base: 0, windows: 1, split_wave64: false, rt32_mask: 0, quad_sample_mask: false, nv_user_zero: false, exact_rcp: false, cache_dir: "cache".into() };
     let k1 = ShaderKey { rt32_mask: 1 << 1, ..k0.clone() };
+    let k_qm = ShaderKey { quad_sample_mask: true, ..k0.clone() };
     let mk = |m: u8| Compiled { dispatch_chain: None, dxil: vec![m; 68], samplers: Vec::new(), dispatch_remap: None };
     let a = cached_shader(&cache, k0, blob, || Ok(mk(1))).unwrap();
     let b = cached_shader(&cache, k1, blob, || Ok(mk(2))).unwrap();
+    let c = cached_shader(&cache, k_qm, blob, || Ok(mk(3))).unwrap();
     assert!(!Arc::ptr_eq(&a, &b));
+    assert!(!Arc::ptr_eq(&a, &c));
     assert_eq!(b.dxil[67], 2);
+    assert_eq!(c.dxil[67], 3);
+
+    // `#2176` P1: `quad_sample_mask == false` preserves the exact default disk filename and ident,
+    // while `quad_sample_mask == true` partitions both filename (`_qm`) and disk cache identity.
+    let qm_off = translated::file_for_ps(dir, 0x1234, blob, Stage::Pixel, 0, 1, false, 0, false);
+    let qm_on = translated::file_for_ps(dir, 0x1234, blob, Stage::Pixel, 0, 1, false, 0, true);
+    let qm_vs = translated::file_for_ps(dir, 0x1234, blob, Stage::Vertex, 0, 1, false, 0, true);
+    assert_eq!(qm_off, base, "quad_sample_mask == false must preserve exact default filename");
+    assert_ne!(qm_on, base, "quad_sample_mask == true must use a distinct filename");
+    assert!(qm_on.to_string_lossy().ends_with("_qm.bin"));
+    assert_eq!(qm_vs, translated::file(dir, 0x1234, blob, Stage::Vertex, 0, 1, false), "non-Pixel stages ignore quad_sample_mask");
+    assert_eq!(translated::quad_mask_ident(0x1234, Stage::Pixel, false), 0x1234);
+    assert_eq!(translated::quad_mask_ident(0x1234, Stage::Vertex, true), 0x1234);
+    let qm_id = translated::quad_mask_ident(0x1234, Stage::Pixel, true);
+    assert_ne!(qm_id, 0x1234);
+    assert_ne!(qm_id, 0);
 }

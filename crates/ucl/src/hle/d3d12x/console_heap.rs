@@ -39,7 +39,8 @@ mod registry;
 use registry::*;
 pub use registry::{
     SAMPLER_SLOT, SLOT, Slot, Taken, base, free, own_pages, own_run, pc_gpu_handle, pc_samplers,
-    register, sampler_cmp_remaining, sampler_cmp_stride, slot, start, take, unregister,
+    register, sampler_cmp_copy_span, sampler_cmp_range, sampler_cmp_remaining, sampler_cmp_stride,
+    sampler_zero_split, slot, start, take, unregister,
 };
 #[cfg(test)]
 pub use registry::own_counts;

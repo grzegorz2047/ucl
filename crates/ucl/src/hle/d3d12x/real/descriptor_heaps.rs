@@ -65,17 +65,17 @@ fn pc_descriptor_heap_desc(d: [u32; 4], shared: bool) -> [u32; 4] {
     [d[0], pc_n, flags, d[3]]
 }
 
-/// Every sampler of the PC sampler heap `heap`, all it holds: `[0..cmp_stride)` gets the standard
-/// zero sampler and `[cmp_stride..NumDescriptors)` gets its comparison-filter counterpart, so
+/// Every sampler of the PC sampler heap `heap`, all it holds: `[0..zero_split)` gets the standard
+/// zero sampler and `[zero_split..NumDescriptors)` gets its comparison-filter counterpart, so
 /// empty/unwritten console slots and indices past the title's slots sample cleanly for both
-/// `image_sample*` and `image_sample_c*`.
-unsafe fn zero_samplers(dev: &ID3D12Device, heap: &ID3D12DescriptorHeap, cmp_stride: u32) {
+/// `image_sample*` and `image_sample_c*` without overwriting live standard slots when `n > 1024`.
+unsafe fn zero_samplers(dev: &ID3D12Device, heap: &ID3D12DescriptorHeap, zero_split: u32) {
     let zero = super::super::console_heap::zero_sampler();
     let zero_cmp = super::super::console_heap::comparison_sampler_desc(&zero);
     let cpu = heap.GetCPUDescriptorHandleForHeapStart().ptr as u64;
     let inc = dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) as u64;
     let total = heap.GetDesc().NumDescriptors as u64;
-    let split = (cmp_stride as u64).min(total);
+    let split = (zero_split as u64).min(total);
     for k in 0..split {
         dev.CreateSampler(&zero, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: (cpu + k * inc) as usize });
     }
@@ -117,8 +117,18 @@ pub(super) unsafe extern "system" fn dev_create_descriptor_heap_x(this: *mut c_v
         let inc = dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE(d[0] as i32));
         if sampler {
             let pc_visible = flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE.0 as u32 != 0;
-            let cmp_stride = super::super::console_heap::sampler_cmp_stride(d[1], pc_visible);
-            zero_samplers(dev, heap, cmp_stride);
+            if pc_visible && d[1] > super::super::console_heap::GLOBAL_SAMPLER_HALF {
+                static LOGGED_OVER_HALF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !LOGGED_OVER_HALF.swap(true, Ordering::Relaxed) {
+                    crate::xlog_error!(
+                        "D3D12.X: unhosted shader-visible sampler heap created with {} slots (> {}); comparison-sampler mirroring reserves [1024..2048), so overlapping/high slots cannot be mirrored without aliasing (skipping conflicting mirror writes)",
+                        d[1],
+                        super::super::console_heap::GLOBAL_SAMPLER_HALF,
+                    );
+                }
+            }
+            let zero_split = super::super::console_heap::sampler_zero_split(d[1], pc_visible);
+            zero_samplers(dev, heap, zero_split);
         } else if shared && !own_pages {
             super::super::console_heap::fill_null_descriptors(dev, cpu, inc, pc[1]);
         }

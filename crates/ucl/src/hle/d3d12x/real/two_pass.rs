@@ -370,22 +370,30 @@ pub(super) fn stream_rt_formats(subs: &[(u32, &[u8])]) -> (u32, [windows::Win32:
 
 /// The PS of a two-pass pipeline (DXIL, static samplers – a PC PS passes as it is).
 pub(super) fn two_pass_ps(ps: Option<&[u8]>, split_wave64: bool, rt32_mask: u8) -> Result<(Option<Vec<u8>>, Vec<crate::gpu::recomp::pso::StaticSampler>), String> {
-    use crate::gpu::recomp::pso::{console_ps_to_dxil_for, is_console};
+    two_pass_ps_with(ps, split_wave64, rt32_mask, false)
+}
+
+pub(super) fn two_pass_ps_with(ps: Option<&[u8]>, split_wave64: bool, rt32_mask: u8, quad_sample_mask: bool) -> Result<(Option<Vec<u8>>, Vec<crate::gpu::recomp::pso::StaticSampler>), String> {
+    use crate::gpu::recomp::pso::{console_ps_to_dxil_with, is_console};
     match ps {
-        Some(p) if is_console(p) => console_ps_to_dxil_for(p, 0, split_wave64, rt32_mask).map(|c| (Some(c.dxil), c.samplers)).map_err(|e| format!("PS: {e}")),
+        Some(p) if is_console(p) => console_ps_to_dxil_with(p, 0, split_wave64, rt32_mask, quad_sample_mask).map(|c| (Some(c.dxil), c.samplers)).map_err(|e| format!("PS: {e}")),
         Some(p) => Ok((Some(p.to_vec()), Vec::new())),
         None => Ok((None, Vec::new())),
     }
 }
 
-/// Create the mesh pipeline (RS and shaders already in the stream) and its compute pass.
+/// Create only the Pass-2 mesh/vertex pipeline state from `stream` using the driver-blob cache
+/// (shared by `finish_two_pass` and `quad_mask_variant`). Returns `(mesh_pso, blob_reused)`.
 #[allow(clippy::too_many_arguments)]
-pub(super) unsafe fn finish_two_pass(this: *mut c_void, stream: &StreamOut, tp: crate::gpu::recomp::pso::TwoPass, mesh_rs: *mut c_void, ps_samplers: &[crate::gpu::recomp::pso::StaticSampler], node_mask: u32, kind: &'static str, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
-    if ppv.is_null() {
-        return E_INVALIDARG;
-    }
-    *ppv = std::ptr::null_mut();
-    let Some(rs) = abi_rs_for(this, &tp.samplers) else { return E_INVALIDARG };
+pub(super) unsafe fn create_two_pass_mesh_pso(
+    this: *mut c_void,
+    stream: &StreamOut,
+    mesh_rs: *mut c_void,
+    ps_samplers: &[crate::gpu::recomp::pso::StaticSampler],
+    kind: &'static str,
+    riid: *const GUID,
+    on_cold_miss: &mut dyn FnMut(),
+) -> Result<(ID3D12PipelineState, bool), HRESULT> {
     let origin = driver_cache::current_blob_origin();
     let scope = driver_cache_scope(this);
     let mesh_bytes = stream.shader_bytes();
@@ -394,12 +402,6 @@ pub(super) unsafe fn finish_two_pass(this: *mut c_void, stream: &StreamOut, tp: 
     });
     let gkey = disk_key.map(|(hash, bytes)| (hash, bytes, mesh_rs as usize));
     let gdisk = disk_key.and_then(|(hash, bytes)| driver_cache::graphics_path_with_scope_digest(hash, bytes, scope));
-    // Two-pass mesh pipelines MUST NOT be loaded from `ID3D12PipelineLibrary1::LoadPipeline`:
-    // the passthrough `(MS, PS, state)` key intentionally omits `tp.cs`, and D3D12/NVIDIA
-    // deduplicates live library loads to the exact same COM pointer, which would make distinct
-    // console mesh shaders overwrite each other in `TWO_PASS[mesh_pso]` and `TWO_PASS_VIEWS`.
-    // Creating via `CreatePipelineState` + cached loose driver blob yields a distinct COM handle
-    // per logical two-pass pipeline in ~1 ms without aliasing.
     let mut gcached = gkey.and_then(graphics_blob);
     let gfrom_disk = gcached.is_none();
     let mut gloaded = None;
@@ -408,31 +410,6 @@ pub(super) unsafe fn finish_two_pass(this: *mut c_void, stream: &StreamOut, tp: 
         gcached = gloaded.as_ref().map(driver_cache::LoadedBlob::shared);
     }
     let rejected_generation = gcached.clone();
-
-    let bytes = mesh_bytes + tp.cs.len();
-    let huge_bytes = huge_pso_bytes();
-    let medium = bytes < huge_bytes
-        && medium_compute_compile("compute", tp.cs.len(), huge_bytes, ADAPTER_VENDOR.load(Ordering::Acquire));
-    let gate = (bytes >= huge_bytes || medium) && std::thread::current().name().is_some_and(|n| n.starts_with("ucl-pso"));
-    let mut slot = None;
-    let mut take_cold_slot = || {
-        if gate && slot.is_none() {
-            let waited = std::time::Instant::now();
-            let gate_stall = crate::stall::span(crate::stall::StallKind::DriverCompileGate);
-            slot = Some(if medium {
-                big_compile_turn(
-                    &MEDIUM_COMPILES,
-                    || big_compile_commit_free(big_compile_headroom(bytes)),
-                    super::super::pso_async::build_is_wanted,
-                    super::super::pso_async::build_is_ahead,
-                )
-            } else {
-                huge_compile_turn(bytes)
-            });
-            drop(gate_stall);
-            crate::xlog_info!("D3D12.X: two-pass {kind} PSO ({bytes} B DXIL) gated, waited {} ms", waited.elapsed().as_millis());
-        }
-    };
     let fs: PsoFn = std::mem::transmute(orig_fn(this, slot_of(this, "CreatePipelineState")));
     let create_mesh = |label, blob: Option<&[u8]>| {
         let mut cached_stream;
@@ -470,7 +447,7 @@ pub(super) unsafe fn finish_two_pass(this: *mut c_void, stream: &StreamOut, tp: 
         if gfrom_disk {
             driver_cache::note_cold_miss(origin);
         }
-        take_cold_slot();
+        on_cold_miss();
     }
     let (mut hr, mut mesh_pso, mut gin_driver) = create_mesh(kind, gcached.as_deref().map(Vec::as_slice));
     let ghash = gkey.map_or(0, |(h, _, _)| h);
@@ -490,13 +467,12 @@ pub(super) unsafe fn finish_two_pass(this: *mut c_void, stream: &StreamOut, tp: 
                 scope,
             );
         }
-        take_cold_slot();
+        on_cold_miss();
         (hr, mesh_pso, gin_driver) = create_mesh("mesh pass retry", None);
         greused = false;
     }
     let Some(mesh_pso) = mesh_pso.filter(|_| hr >= 0) else {
-        note_translation_error(format!("the driver rejected the {} pipeline from the console {kind} ({hr:#x})", if tp.draw == TwoPassDraw::Vertices { "vertex" } else { "mesh" }));
-        return E_INVALIDARG;
+        return Err(if hr < 0 { hr } else { E_INVALIDARG });
     };
     if let Some(key) = gkey {
         if greused {
@@ -515,6 +491,52 @@ pub(super) unsafe fn finish_two_pass(this: *mut c_void, stream: &StreamOut, tp: 
             }
         }
     }
+    Ok((mesh_pso, greused))
+}
+
+/// Create the mesh pipeline (RS and shaders already in the stream) and its compute pass.
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn finish_two_pass(this: *mut c_void, stream: &StreamOut, tp: crate::gpu::recomp::pso::TwoPass, mesh_rs: *mut c_void, ps_samplers: &[crate::gpu::recomp::pso::StaticSampler], node_mask: u32, kind: &'static str, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
+    if ppv.is_null() {
+        return E_INVALIDARG;
+    }
+    *ppv = std::ptr::null_mut();
+    let Some(rs) = abi_rs_for(this, &tp.samplers) else { return E_INVALIDARG };
+    let origin = driver_cache::current_blob_origin();
+    let scope = driver_cache_scope(this);
+    let mesh_bytes = stream.shader_bytes();
+    let bytes = mesh_bytes + tp.cs.len();
+    let huge_bytes = huge_pso_bytes();
+    let medium = bytes < huge_bytes
+        && medium_compute_compile("compute", tp.cs.len(), huge_bytes, ADAPTER_VENDOR.load(Ordering::Acquire));
+    let gate = (bytes >= huge_bytes || medium) && std::thread::current().name().is_some_and(|n| n.starts_with("ucl-pso"));
+    let mut slot = None;
+    let mut take_cold_slot = || {
+        if gate && slot.is_none() {
+            let waited = std::time::Instant::now();
+            let gate_stall = crate::stall::span(crate::stall::StallKind::DriverCompileGate);
+            slot = Some(if medium {
+                big_compile_turn(
+                    &MEDIUM_COMPILES,
+                    || big_compile_commit_free(big_compile_headroom(bytes)),
+                    super::super::pso_async::build_is_wanted,
+                    super::super::pso_async::build_is_ahead,
+                )
+            } else {
+                huge_compile_turn(bytes)
+            });
+            drop(gate_stall);
+            crate::xlog_info!("D3D12.X: two-pass {kind} PSO ({bytes} B DXIL) gated, waited {} ms", waited.elapsed().as_millis());
+        }
+    };
+    let (mesh_pso, greused) = match create_two_pass_mesh_pso(this, stream, mesh_rs, ps_samplers, kind, riid, &mut take_cold_slot) {
+        Ok(pair) => pair,
+        Err(hr) => {
+            note_translation_error(format!("the driver rejected the {} pipeline from the console {kind} ({hr:#x})", if tp.draw == TwoPassDraw::Vertices { "vertex" } else { "mesh" }));
+            return E_INVALIDARG;
+        }
+    };
+    let hr = S_OK;
     let node_mask = canonical_node_mask(node_mask);
     let fc: PsoFn = std::mem::transmute(orig_fn(this, slot_of(this, "CreateComputePipelineState")));
     let mut cdesc = D3D12_COMPUTE_PIPELINE_STATE_DESC::default();
@@ -720,8 +742,25 @@ pub(super) unsafe fn translated_gs_pso(this: *mut c_void, d: &D3D12_GRAPHICS_PIP
     if d.Flags.0 != 0 {
         out.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS, &d.Flags);
     }
+    let tp_draw = tp.draw;
+    let console_ps = shader_bytes(&d.PS).filter(|p| crate::gpu::recomp::pso::is_console(p));
+    let qm_ms_dxil = console_ps.map(|_| intern_shader_blob(&tp.ms));
     let hr = finish_two_pass(this, &out, tp, rs, &ps_samplers, d.NodeMask, "GS", riid, ppv);
     if hr >= 0 {
+        if let (Some(ms_dxil), Some(cp)) = (qm_ms_dxil, console_ps) {
+            if !(*ppv).is_null() {
+                quad_mask_variant::note_two_pass_gs(
+                    *ppv as usize,
+                    this,
+                    d,
+                    ms_dxil,
+                    intern_shader_blob(cp),
+                    tp_draw,
+                    graphics_wave32(this),
+                    rt32,
+                );
+            }
+        }
         super::super::dred::label(*ppv as usize, &[("vs", Some(vs)), ("gs", Some(gs)), ("ps", shader_bytes(&d.PS))]);
         name_two_pass_compute(*ppv as usize);
         if super::super::gpu_times::enabled() {

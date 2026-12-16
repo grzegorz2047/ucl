@@ -53,6 +53,10 @@ pub struct GfxCtx {
     pub ps_vm: bool,
     pub live_var: u32,
     pub live_vm_var: u32,
+    /// PS: emit console `#142 SetQuadSampleMaskX` check (`io[122..=123]` + `SV_Position.xy` +
+    /// `@dx.op.discard` / `SV_Coverage` AND). Default `false` preserves 100% hardware Early-Z on
+    /// full-mask (`u64::MAX`) opaque draws.
+    pub quad_sample_mask: bool,
 }
 
 fn gct(component_type: u32) -> GCt {
@@ -194,19 +198,22 @@ impl Lw {
             ps_vm: false,
             live_var: 0,
             live_vm_var: 0,
+            quad_sample_mask: false,
         });
     }
 
     /// PS entry: signatures, initial registers (`modes`: the interpolation of each
     /// attribute from the I/J pair its `v_interp` uses, `emit::ps_attr_modes`;
     /// `ps_mrt_map`: compact `exp mrt<k>` to declared `SV_Target<j>` map;
-    /// `writes_coverage`: an `exp mrtz` enables channel 2 so `SV_Coverage` is written).
+    /// `writes_coverage`: an `exp mrtz` enables channel 2 so `SV_Coverage` is written;
+    /// `quad_sample_mask`: emit `#142 SetQuadSampleMaskX` check in `finish_gfx`).
     pub fn setup_pixel(
         &mut self,
         ps: &PsInterface,
         modes: &BTreeMap<u32, String>,
         ps_mrt_map: [Option<u32>; 8],
         writes_coverage: bool,
+        quad_sample_mask: bool,
     ) {
         let mut io = GraphicsIo::new(super::container::Stage::Pixel);
         let conservative = ps.outputs.iter().any(|e| matches!(e.system_value, 67 | 68));
@@ -360,6 +367,7 @@ impl Lw {
             ps_vm: false,
             live_var,
             live_vm_var,
+            quad_sample_mask,
         });
     }
 
@@ -385,51 +393,57 @@ impl Lw {
         } else {
             None
         };
-        if let (Some(_), Some(pos_sig)) = (&g.ps, g.ps_pos) {
-            if let Some(io) = self.init.io {
-                let cur = self.cur();
-                let entry = self.init.entry;
-                let byte_off = (crate::gpu::recomp::IO_QUAD_SAMPLE_MASK_LO as u32) * 4;
-                let inv = if cur == entry {
-                    let off = self.init.io_offset_in_entry(&mut self.s, byte_off);
-                    self.s.raw_load(io, off, 0x3)
-                } else {
-                    let prev = self.s.m.set_insert_before_term(true);
-                    self.s.m.set_block(entry);
-                    let off = self.init.io_offset_in_entry(&mut self.s, byte_off);
-                    let inv = self.s.raw_load(io, off, 0x3);
-                    self.s.m.set_block(cur);
-                    self.s.m.set_insert_before_term(prev);
-                    inv
-                };
-                let (inv_lo, inv_hi) = (inv[0], inv[1]);
-                let px_f = g.io.load_input(&mut self.s, pos_sig, 0, 0);
-                let py_f = g.io.load_input(&mut self.s, pos_sig, 0, 1);
-                let px = self.ftosi(px_f);
-                let py = self.ftosi(py_f);
-                let py_odd = self.andc(py, 1);
-                let py_is_odd = self.nz(py_odd);
-                let inv_w = self.sel(py_is_odd, inv_hi, inv_lo);
-                let px_odd = self.andc(px, 1);
-                let shift = self.shlc(px_odd, 4);
-                let mask_w = self.not(inv_w);
-                let shifted = self.lshr(mask_w, shift);
-                let mask16 = self.andc(shifted, 0xFFFF);
-                let quad_dead = self.cmpc(Pred::Eq, mask16, 0);
-                dead = Some(match dead {
-                    Some(d) => self.lor(d, quad_dead),
-                    None => quad_dead,
-                });
-                if let Some(cov) = g.coverage.as_ref() {
-                    let cov_var = cov.vars[0];
-                    let old_cov = self.rd(cov_var);
-                    let masked_cov = self.and(old_cov, mask16);
-                    self.wr(cov_var, masked_cov);
+        if g.quad_sample_mask {
+            if let (Some(_), Some(pos_sig)) = (&g.ps, g.ps_pos) {
+                if let Some(io) = self.init.io {
+                    let cur = self.cur();
+                    let entry = self.init.entry;
+                    let byte_off = (crate::gpu::recomp::IO_QUAD_SAMPLE_MASK_LO as u32) * 4;
+                    let inv = if cur == entry {
+                        let off = self.init.io_offset_in_entry(&mut self.s, byte_off);
+                        self.s.raw_load(io, off, 0x3)
+                    } else {
+                        let prev = self.s.m.set_insert_before_term(true);
+                        self.s.m.set_block(entry);
+                        let off = self.init.io_offset_in_entry(&mut self.s, byte_off);
+                        let inv = self.s.raw_load(io, off, 0x3);
+                        self.s.m.set_block(cur);
+                        self.s.m.set_insert_before_term(prev);
+                        inv
+                    };
+                    let (inv_lo, inv_hi) = (inv[0], inv[1]);
+                    let px_f = g.io.load_input(&mut self.s, pos_sig, 0, 0);
+                    let py_f = g.io.load_input(&mut self.s, pos_sig, 0, 1);
+                    let px = self.ftosi(px_f);
+                    let py = self.ftosi(py_f);
+                    let py_odd = self.andc(py, 1);
+                    let py_is_odd = self.nz(py_odd);
+                    let inv_w = self.sel(py_is_odd, inv_hi, inv_lo);
+                    let px_odd = self.andc(px, 1);
+                    let shift = self.shlc(px_odd, 4);
+                    let mask_w = self.not(inv_w);
+                    let shifted = self.lshr(mask_w, shift);
+                    let mask16 = self.andc(shifted, 0xFFFF);
+                    let quad_dead = self.cmpc(Pred::Eq, mask16, 0);
+                    dead = Some(match dead {
+                        Some(d) => self.lor(d, quad_dead),
+                        None => quad_dead,
+                    });
+                    if let Some(cov) = g.coverage.as_ref() {
+                        let cov_var = cov.vars[0];
+                        let old_cov = self.rd(cov_var);
+                        let masked_cov = self.and(old_cov, mask16);
+                        self.wr(cov_var, masked_cov);
+                    }
                 }
             }
         }
+        // Skip emitting a dead `dx.op.discard(82, i1 false)` so opaque full-mask pixel shaders
+        // preserve 100% hardware Early-Z / Early Depth Write.
         if let Some(d) = dead {
-            g.io.discard(&mut self.s, d);
+            if self.s.m.const_u64(d) != Some(0) {
+                g.io.discard(&mut self.s, d);
+            }
         }
         let mut all: Vec<&GfxOut> = Vec::new();
         all.extend(g.pos.iter());
@@ -1822,9 +1836,12 @@ mod tests {
         }
     }
 
-    /// Direct-DXIL pixel shaders must read `io[IO_QUAD_SAMPLE_MASK_LO..=HI]` (`byte offset 488`),
-    /// index the 2x2 quad cell via `SV_Position.xy`, emit `@dx.op.discard`, and mask `SV_Coverage`
-    /// when declared, while validating cleanly with `dxil.dll`.
+    /// `#2176` P1 Early-Z gate:
+    /// - Default (`quad_sample_mask = false`): opaque pixel shaders emit ZERO `io[122..=123]`
+    ///   loads and ZERO `@dx.op.discard` calls, preserving 100% hardware Early-Z.
+    /// - Specialized (`quad_sample_mask = true`): pixel shaders read `io[122..=123]` (`byte 488`),
+    ///   index the 2x2 quad cell via `SV_Position.xy`, emit `@dx.op.discard`, and mask `SV_Coverage`
+    ///   when declared, while validating cleanly with `dxil.dll`.
     #[test]
     fn ps_dxil_wires_quad_sample_mask_to_discard_and_coverage() {
         let plain_ps = prog(&[
@@ -1854,11 +1871,30 @@ mod tests {
             attrs: None,
         };
         let quad_off = (crate::gpu::recomp::IO_QUAD_SAMPLE_MASK_LO * 4).to_string();
+
+        // 1. Default (`quad_sample_mask = false`): plain opaque PS MUST emit NO `@dx.op.discard`
+        //    and NO `io[122..=123]` load -> 100% hardware Early-Z preserved!
+        let k_default = translate_pixel(&plain_ps, ko(), &plain_iface).expect("default plain_ps");
+        validate::validate(&k_default.dxil).expect("validate default plain_ps");
+        if dxc::create_instance().is_some() {
+            let ir = validate::disassemble(&k_default.dxil).expect("disasm default plain_ps");
+            assert!(
+                !ir.contains("dx.op.discard"),
+                "default full-mask opaque PS MUST NOT emit dx.op.discard (preserves Early-Z):\n{ir}"
+            );
+            assert!(
+                !ir.contains(&format!("i32 {quad_off}, i32 undef, i8 3, i32 4")),
+                "default full-mask opaque PS MUST NOT load io[122..=123]:\n{ir}"
+            );
+        }
+
+        // 2. Specialized (`quad_sample_mask = true`): wires `io[122..=123]` + `SV_Position.xy`
+        //    to `@dx.op.discard` and `SV_Coverage` AND!
         for (label, code, iface, expect_cov) in [
             ("plain_ps", &plain_ps, &plain_iface, false),
             ("cov_ps", &cov_ps, &cov_iface, true),
         ] {
-            let k = translate_pixel(code, ko(), iface).unwrap_or_else(|e| panic!("{label}: {e}"));
+            let k = super::super::kernel::translate_pixel_with(code, ko(), iface, 0, true).unwrap_or_else(|e| panic!("{label}: {e}"));
             validate::validate(&k.dxil).unwrap_or_else(|e| panic!("{label} validate: {e}"));
             if dxc::create_instance().is_some() {
                 let ir = validate::disassemble(&k.dxil).unwrap_or_else(|e| panic!("{label} disasm: {e}"));

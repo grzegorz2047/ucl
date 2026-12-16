@@ -193,6 +193,7 @@ pub fn translate_direct_mesh_rodata(
         None,
         rodata.to_vec(),
         0,
+        false,
     )
 }
 
@@ -209,12 +210,23 @@ pub fn translate_vertex(code: &[u8], o: KernelOptions, vs: &VsInterface) -> Resu
 
 /// A pixel shader (the recompiler's `Mode::Pixel`; wave-size independent).
 pub fn translate_pixel(code: &[u8], o: KernelOptions, ps: &PsInterface) -> Result<Kernel, String> {
-    translate_pixel_rt32(code, o, ps, 0)
+    translate_pixel_with(code, o, ps, 0, false)
 }
 
 /// `translate_pixel` with a bitmask of 32-bit-channel render targets (`ps_rt32_mask`).
 pub fn translate_pixel_rt32(code: &[u8], o: KernelOptions, ps: &PsInterface, ps_rt32_mask: u8) -> Result<Kernel, String> {
-    translate_entry_with(code, o, Entry::Pixel(ps.clone()), None, None, Vec::new(), ps_rt32_mask)
+    translate_pixel_with(code, o, ps, ps_rt32_mask, false)
+}
+
+/// `translate_pixel` with explicit `ps_rt32_mask` and `ps_quad_sample_mask` specialization.
+pub fn translate_pixel_with(
+    code: &[u8],
+    o: KernelOptions,
+    ps: &PsInterface,
+    ps_rt32_mask: u8,
+    ps_quad_sample_mask: bool,
+) -> Result<Kernel, String> {
+    translate_entry_with(code, o, Entry::Pixel(ps.clone()), None, None, Vec::new(), ps_rt32_mask, ps_quad_sample_mask)
 }
 
 /// A geometry-mode (ES+GS) program: the compute pass that writes one mesh record per
@@ -568,7 +580,7 @@ pub fn translate_compute(code: &[u8], o: KernelOptions, cs: &CsInterface) -> Res
 
 /// `translate_compute` with the constant data after the program (`translate_entry_rodata`).
 pub fn translate_compute_rodata(code: &[u8], o: KernelOptions, cs: &CsInterface, rodata: &[(u32, Vec<u32>)]) -> Result<Kernel, String> {
-    translate_entry_with(code, o, Entry::Compute(cs.clone()), compact_mode(), None, rodata.to_vec(), 0)
+    translate_entry_with(code, o, Entry::Compute(cs.clone()), compact_mode(), None, rodata.to_vec(), 0, false)
 }
 
 /// `translate_compute` in the compact form (`compact = true`) or the plain one.
@@ -584,7 +596,7 @@ fn translate_entry(
     compact: Option<bool>,
     nest: Option<super::compact::Nest>,
 ) -> Result<Kernel, String> {
-    translate_entry_with(code, o, entry, compact, nest, Vec::new(), 0)
+    translate_entry_with(code, o, entry, compact, nest, Vec::new(), 0, false)
 }
 
 /// A program at `entry` with the constant data the console compiler put after it in the code
@@ -593,14 +605,26 @@ fn translate_entry(
 /// module carries (`Lw::rodata_loads`). The compact form as `translate_full` /
 /// `translate_compute` take it.
 pub fn translate_entry_rodata(code: &[u8], o: KernelOptions, entry: Entry, rodata: &[(u32, Vec<u32>)]) -> Result<Kernel, String> {
-    translate_entry_rodata_rt32(code, o, entry, rodata, 0)
+    translate_entry_rodata_ps(code, o, entry, rodata, 0, false)
 }
 
 pub fn translate_entry_rodata_rt32(code: &[u8], o: KernelOptions, entry: Entry, rodata: &[(u32, Vec<u32>)], ps_rt32_mask: u8) -> Result<Kernel, String> {
-    let compact = if matches!(entry, Entry::Kernel | Entry::Compute(_)) { compact_mode() } else { None };
-    translate_entry_with(code, o, entry, compact, None, rodata.to_vec(), ps_rt32_mask)
+    translate_entry_rodata_ps(code, o, entry, rodata, ps_rt32_mask, false)
 }
 
+pub fn translate_entry_rodata_ps(
+    code: &[u8],
+    o: KernelOptions,
+    entry: Entry,
+    rodata: &[(u32, Vec<u32>)],
+    ps_rt32_mask: u8,
+    ps_quad_sample_mask: bool,
+) -> Result<Kernel, String> {
+    let compact = if matches!(entry, Entry::Kernel | Entry::Compute(_)) { compact_mode() } else { None };
+    translate_entry_with(code, o, entry, compact, None, rodata.to_vec(), ps_rt32_mask, ps_quad_sample_mask)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn translate_entry_with(
     code: &[u8],
     o: KernelOptions,
@@ -609,6 +633,7 @@ fn translate_entry_with(
     nest: Option<super::compact::Nest>,
     rodata: Vec<(u32, Vec<u32>)>,
     ps_rt32_mask: u8,
+    ps_quad_sample_mask: bool,
 ) -> Result<Kernel, String> {
     // SSA construction recurses along the CFG (one level per guarded memory access between
     // a register's definition and its use): a thread with a large stack for big programs
@@ -681,7 +706,7 @@ fn translate_entry_with(
             super::lower_image::POINT_SAMPLE_BIAS_OVERRIDE.with(|c| c.set(point_sample_bias_override));
             #[cfg(test)]
             super::lower_valu::EXACT_RCP_OVERRIDE.with(|c| c.set(exact_rcp_override));
-            translate_on_this_thread(&code, o, entry, compact, nest, rodata, ps_rt32_mask)
+            translate_on_this_thread(&code, o, entry, compact, nest, rodata, ps_rt32_mask, ps_quad_sample_mask)
         })
         .map_err(|e| format!("translator thread: {e}"))?
         .join()
@@ -706,6 +731,7 @@ fn mem_windows(s: &mut Shader, mem_windows: u32, coherent: bool) -> (Vec<RawUav>
     ((0..n).map(|k| if coherent { s.raw_uav_coherent(2 + k, 0) } else { s.raw_uav(2 + k, 0) }).collect(), None)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn translate_on_this_thread(
     code: &[u8],
     o: KernelOptions,
@@ -714,6 +740,7 @@ fn translate_on_this_thread(
     nest: Option<super::compact::Nest>,
     rodata: Vec<(u32, Vec<u32>)>,
     ps_rt32_mask: u8,
+    ps_quad_sample_mask: bool,
 ) -> Result<Kernel, String> {
     let geo = match &entry {
         Entry::Geometry(g) => Some(g.clone()),
@@ -1078,7 +1105,7 @@ fn translate_on_this_thread(
                 let compr = crate::gpu::rdna2::field_value(d.enc, &d.words, "COMPR").unwrap_or(0) != 0;
                 if compr { en & 0xC != 0 } else { en & 0x4 != 0 }
             });
-            lw.setup_pixel(ps, &modes, ps_mrt_map, writes_coverage);
+            lw.setup_pixel(ps, &modes, ps_mrt_map, writes_coverage, ps_quad_sample_mask);
             [1, 1, 1]
         }
     };

@@ -308,7 +308,7 @@ unsafe fn prepare_two_pass_stage_inner(
     let vw_gen = if span.1 != 0 { super::super::view_want::generation() } else { (0, 0) };
     let check_va = super::super::va_checks::on();
     let mut wanted_views = SmallU64::<16>::new();
-    let run_locked = |s: &mut State, set_heap: Option<super::super::list_x::EnsureViewHeapResult>, out_views: &mut SmallU64<16>| -> Result<Option<(usize, Option<(Option<Arc<Layout>>, Vec<u8>)>)>, String> {
+    let run_locked = |s: &mut State, set_heap: Option<super::super::list_x::EnsureViewHeapResult>, out_views: &mut SmallU64<16>| -> Result<Option<(usize, bool, Option<(Option<Arc<Layout>>, Vec<u8>)>)>, String> {
         match set_heap {
             Some(res) => {
                 if res.cacheable {
@@ -323,25 +323,31 @@ unsafe fn prepare_two_pass_stage_inner(
             }
         }
         let io_at = write_two_pass_stage_locked(s, u, compute_pass, group_base)?;
+        let quad_mask_active = s.quad_sample_mask_inv != 0;
         collect_want_views_locked(s, true, span, vw_gen, super::super::view_want::Path::MeshStage, out_views);
         let diag = check_va.then(|| (s.layout_gfx.clone(), s.args_gfx.clone()));
-        Ok(Some((io_at, diag)))
+        Ok(Some((io_at, quad_mask_active, diag)))
     };
-    let (io_at, diag) = match with(this, |s| run_locked(s, None, &mut wanted_views))? {
+    let (io_at, quad_mask_active, diag) = match with(this, |s| run_locked(s, None, &mut wanted_views))? {
         Some(res) => res,
         None => {
             let shared = super::super::list_x::ensure_view_heap(this);
             with(this, |s| run_locked(s, Some(shared), &mut wanted_views))?.unwrap()
         }
     };
-    let stage_pso = if compute_pass { tp.compute } else { real_mesh_pso };
+    let (stage_pso, rs) = if compute_pass {
+        (tp.compute, tp.compute_rs)
+    } else if quad_mask_active {
+        super::super::real::quad_mask_variant::resolve_two_pass_or_base(real_mesh_pso, tp.mesh_rs)
+    } else {
+        (real_mesh_pso, tp.mesh_rs)
+    };
     if let Some((layout, args)) = diag {
         check_root_views(layout.as_deref(), &args, super::super::va_checks::Site::TranslatedRootTwoPass, this as usize, stage_pso);
     }
     for &va in wanted_views.as_slice() {
         super::super::view_want::want_with_gen(super::super::view_want::Path::MeshStage, va, ROOT_VIEW_BYTES, vw_gen);
     }
-    let rs = if compute_pass { tp.compute_rs } else { tp.mesh_rs };
     finish_stage_bind(this, u, first, io_at, res_va, rs, stage_pso, compute_pass)
 }
 
@@ -368,7 +374,7 @@ pub(super) unsafe fn prepare_two_pass_pair(
     let vw_gen = if span.1 != 0 { super::super::view_want::generation() } else { (0, 0) };
     let check_va = super::super::va_checks::on();
     let mut wanted_views = SmallU64::<16>::new();
-    let run_locked = |s: &mut State, set_heap: Option<super::super::list_x::EnsureViewHeapResult>, out_views: &mut SmallU64<16>| -> Result<Option<(usize, usize, Option<(Option<Arc<Layout>>, Vec<u8>)>)>, String> {
+    let run_locked = |s: &mut State, set_heap: Option<super::super::list_x::EnsureViewHeapResult>, out_views: &mut SmallU64<16>| -> Result<Option<(usize, usize, bool, Option<(Option<Arc<Layout>>, Vec<u8>)>)>, String> {
         match set_heap {
             Some(res) => {
                 if res.cacheable {
@@ -384,25 +390,31 @@ pub(super) unsafe fn prepare_two_pass_pair(
         }
         let io_compute = write_two_pass_stage_locked(s, u, true, 0)?;
         let io_mesh = write_two_pass_stage_locked(s, u, false, 0)?;
+        let quad_mask_active = s.quad_sample_mask_inv != 0;
         collect_want_views_locked(s, true, span, vw_gen, super::super::view_want::Path::MeshStage, out_views);
         let diag = check_va.then(|| (s.layout_gfx.clone(), s.args_gfx.clone()));
-        Ok(Some((io_compute, io_mesh, diag)))
+        Ok(Some((io_compute, io_mesh, quad_mask_active, diag)))
     };
-    let (io_compute, io_mesh, diag) = match with(this, |s| run_locked(s, None, &mut wanted_views))? {
+    let (io_compute, io_mesh, quad_mask_active, diag) = match with(this, |s| run_locked(s, None, &mut wanted_views))? {
         Some(res) => res,
         None => {
             let shared = super::super::list_x::ensure_view_heap(this);
             with(this, |s| run_locked(s, Some(shared), &mut wanted_views))?.unwrap()
         }
     };
+    let (mesh_pso, mesh_rs) = if quad_mask_active {
+        super::super::real::quad_mask_variant::resolve_two_pass_or_base(real_mesh_pso, tp.mesh_rs)
+    } else {
+        (real_mesh_pso, tp.mesh_rs)
+    };
     if let Some((layout, args)) = diag {
         check_root_views(layout.as_deref(), &args, super::super::va_checks::Site::TranslatedRootTwoPass, this as usize, tp.compute);
-        check_root_views(layout.as_deref(), &args, super::super::va_checks::Site::TranslatedRootTwoPass, this as usize, real_mesh_pso);
+        check_root_views(layout.as_deref(), &args, super::super::va_checks::Site::TranslatedRootTwoPass, this as usize, mesh_pso);
     }
     for &va in wanted_views.as_slice() {
         super::super::view_want::want_with_gen(super::super::view_want::Path::MeshStage, va, ROOT_VIEW_BYTES, vw_gen);
     }
     let compute = finish_stage_bind(this, u, first, io_compute, res_va, tp.compute_rs, tp.compute, true)?;
-    let mesh = finish_stage_bind(this, u, first, io_mesh, res_va, tp.mesh_rs, real_mesh_pso, false)?;
+    let mesh = finish_stage_bind(this, u, first, io_mesh, res_va, mesh_rs, mesh_pso, false)?;
     Ok((compute, mesh))
 }

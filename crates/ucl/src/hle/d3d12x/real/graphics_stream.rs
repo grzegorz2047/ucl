@@ -125,6 +125,10 @@ pub(super) unsafe fn translated_graphics_stream(this: *mut c_void, desc: *const 
 }
 
 unsafe fn translated_graphics_stream_once(this: *mut c_void, desc: *const c_void, riid: *const GUID, ppv: *mut *mut c_void) -> Option<HRESULT> {
+    translated_graphics_stream_once_with(this, desc, riid, ppv, false)
+}
+
+pub(super) unsafe fn translated_graphics_stream_once_with(this: *mut c_void, desc: *const c_void, riid: *const GUID, ppv: *mut *mut c_void, quad_sample_mask: bool) -> Option<HRESULT> {
     use crate::gpu::recomp::pso::{console_to_dxil_for, is_console, Stage};
     if !crate::gpu::shader::readable(desc as usize, 16) { return None; }
     let (size, base) = (*(desc as *const usize), *((desc as usize + 8) as *const usize));
@@ -149,7 +153,7 @@ unsafe fn translated_graphics_stream_once(this: *mut c_void, desc: *const c_void
     let ps_dxil = match console_ps {
         Some(p) if is_console(p) => {
             super::gfx_export_audit::audit_console_ps(p, rt_count, &rt_formats);
-            match crate::gpu::recomp::pso::console_ps_to_dxil_for(p, 0, split, rt32) {
+            match crate::gpu::recomp::pso::console_ps_to_dxil_with(p, 0, split, rt32, quad_sample_mask) {
                 Ok(b) => { samplers.extend(b.samplers); Some(b.dxil) }
                 Err(e) => { note_translation_error(format!("PS: {e}")); return Some(E_INVALIDARG); }
             }
@@ -286,6 +290,11 @@ unsafe fn translated_graphics_stream_once(this: *mut c_void, desc: *const c_void
             RECT_LIST_GS.lock().unwrap().get_or_insert_with(HashSet::new).insert(*ppv as usize);
         } else if let Some(s) = RECT_LIST_GS.lock().unwrap().as_mut() {
             s.remove(&(*ppv as usize));
+        }
+        if !quad_sample_mask && console_ps.is_some_and(is_console) {
+            if let Some(owned) = own_stream(desc) {
+                quad_mask_variant::note_graphics_stream(*ppv as usize, this, owned);
+            }
         }
     }
     if n < 5 || n % 1000 == 0 { crate::xlog_info!("D3D12.X: graphics stream PSO from translated console shaders (#{})", n + 1); }

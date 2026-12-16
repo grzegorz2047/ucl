@@ -1112,21 +1112,17 @@ pub(super) fn fill_pages() -> usize {
 
 /// Default tight-VRAM budget threshold (6 GiB) below which GPU view mirror windows (`v4..v6`)
 /// apply an automatic LRU eviction cap on native Windows (`!under_wine()`).
-pub(super) const VIEW_MIRROR_CAP_TIGHT_BUDGET_BYTES: u64 = 6_144 << 20;
-
-/// Default total GPU view mirror cap (512 MiB) on tight (`<= 6 GiB`) native Windows VRAM budgets.
-pub(super) const DEFAULT_VIEW_MIRROR_CAP_MB: usize = 512;
-
 /// Resolve the GPU view mirror LRU eviction cap (in 64 KiB tiles; `0` = unbounded) from
-/// `UCL_VIEW_MIRROR_CAP_MB`, Wine/PS5 status, and adapter OS local VRAM budget.
+/// `UCL_VIEW_MIRROR_CAP_MB`.
+/// - Defaults to `0` (OFF / opt-in only) everywhere: `view_want` uses a TLS hot-hit cache and
+///   re-executed command lists/bundles do not re-run `view_want`, so proactive eviction without
+///   explicit opt-in could unmap a live bound tile on the same submit.
 /// - Explicit `UCL_VIEW_MIRROR_CAP_MB=0|off|false` disables the cap (`0`).
-/// - Explicit positive integer MiB sets that exact cap in tiles.
-/// - Unset defaults to `512` MiB (`8192` tiles) when `!under_wine` and
-///   `local_vram_budget` is `<= 6,144 MiB` (`> 0`); unbounded (`0`) on `> 6 GiB` VRAM or Wine/PS5.
+/// - Explicit positive integer MiB enables opt-in LRU eviction at that cap in tiles.
 pub(super) fn parse_view_mirror_cap_tiles(
     env: Option<&str>,
-    under_wine: bool,
-    local_vram_budget: Option<u64>,
+    _under_wine: bool,
+    _local_vram_budget: Option<u64>,
 ) -> usize {
     if let Some(raw) = env.map(str::trim).filter(|s| !s.is_empty()) {
         if raw == "0" || raw.eq_ignore_ascii_case("off") || raw.eq_ignore_ascii_case("false") {
@@ -1136,13 +1132,7 @@ pub(super) fn parse_view_mirror_cap_tiles(
             return if mb == 0 { 0 } else { (mb.saturating_mul(1 << 20) / TILE).max(1) };
         }
     }
-    if !under_wine
-        && local_vram_budget.is_some_and(|b| b > 0 && b <= VIEW_MIRROR_CAP_TIGHT_BUDGET_BYTES)
-    {
-        (DEFAULT_VIEW_MIRROR_CAP_MB << 20) / TILE
-    } else {
-        0
-    }
+    0
 }
 
 /// Target tile count after cold LRU eviction when `mirrored > cap` (~87.5% of `cap`, e.g. 448 MiB
@@ -1155,16 +1145,10 @@ pub(super) fn view_mirror_evict_target(cap: usize) -> usize {
     if cap > 1 { target.min(cap - 1) } else { 0 }
 }
 
-/// Resolved `UCL_VIEW_MIRROR_CAP_MB` cap in tiles for `dev` (`0` = unbounded).
-pub(super) fn view_mirror_cap_for(dev: &ID3D12Device) -> usize {
+/// Resolved `UCL_VIEW_MIRROR_CAP_MB` cap in tiles for `dev` (`0` = unbounded / opt-in off).
+pub(super) fn view_mirror_cap_for(_dev: &ID3D12Device) -> usize {
     let env = std::env::var("UCL_VIEW_MIRROR_CAP_MB").ok();
-    let under_wine = crate::util::under_wine();
-    let budget = if env.as_deref().map(str::trim).is_some_and(|s| !s.is_empty()) || under_wine {
-        None
-    } else {
-        super::super::memory_report::local_vram_budget_for(Some(dev))
-    };
-    parse_view_mirror_cap_tiles(env.as_deref(), under_wine, budget)
+    parse_view_mirror_cap_tiles(env.as_deref(), crate::util::under_wine(), None)
 }
 
 /// Video memory for tiles over CPU views at most, in tiles (`UCL_MIRROR_MB`, 4096 MB by default):

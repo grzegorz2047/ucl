@@ -934,12 +934,9 @@ unsafe fn copy_console_slots(this: *mut c_void, n: u32, dst: u64, src: u64, ty: 
     let f: unsafe extern "system" fn(*mut c_void, u32, u64, u64, u32) = std::mem::transmute(orig_fn(this, 24));
     for (d, s, run) in runs.as_slice() {
         f(this, if d.sampler { *run } else { 2 * run }, d.pc_srv, s.pc_srv, ty);
-        if d.sampler && d.pc_uav != 0 && s.pc_uav != 0 {
-            let cmp_run = (*run)
-                .min(super::super::console_heap::sampler_cmp_remaining(d))
-                .min(super::super::console_heap::sampler_cmp_remaining(s));
-            if cmp_run > 0 {
-                f(this, cmp_run, d.pc_uav, s.pc_uav, ty);
+        if d.sampler {
+            if let Some((cmp_run, dst_cmp, src_cmp)) = super::super::console_heap::sampler_cmp_copy_span(d, s, *run) {
+                f(this, cmp_run, dst_cmp, src_cmp, ty);
             }
         }
     }

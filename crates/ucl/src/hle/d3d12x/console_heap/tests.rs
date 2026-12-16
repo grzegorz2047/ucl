@@ -300,6 +300,150 @@ fn every_sampler_index_a_shader_forms_is_in_the_pc_heap() {
 }
 
 #[test]
+fn unhosted_visible_sampler_heap_over_1024_never_overlaps_or_goes_oob() {
+    // Pure range & zero-split invariants across small, boundary, partial-overlap, and full 2048 sizes.
+    assert_eq!(sampler_cmp_range(128, true), (0, 128));
+    assert_eq!(sampler_zero_split(128, true), 1024);
+    assert_eq!(sampler_cmp_range(1024, true), (0, 1024));
+    assert_eq!(sampler_zero_split(1024, true), 1024);
+    assert_eq!(sampler_cmp_range(1536, true), (512, 1024));
+    assert_eq!(sampler_zero_split(1536, true), 1536);
+    assert_eq!(sampler_cmp_range(2048, true), (1024, 1024));
+    assert_eq!(sampler_zero_split(2048, true), 2048);
+    assert_eq!(sampler_cmp_range(1536, false), (0, 1536));
+    assert_eq!(sampler_zero_split(1536, false), 1536);
+
+    // Verify `own_cmp_cpu` and `sampler_cmp_copy_span` on synthetic unhosted visible heaps with n = 1536 & 2048:
+    // every returned `pc_uav` MUST be strictly >= `pc_cpu + n * inc` (never clobbering any live
+    // standard slot `[0..n)`) and strictly `< pc_cpu + pc_n * inc` (never out of bounds).
+    let inc = 32u32;
+    let pc_cpu = 0x100_0000u64;
+    for n in [128u32, 1024, 1536, 2048] {
+        let pc_n = pc_samplers(n, true);
+        let h = Heap {
+            generation: 7000 + n as u64,
+            obj: 0xDEAD_0000 + n as usize,
+            shadow: 0x200_0000,
+            n,
+            pc_cpu,
+            pc_gpu: 0x300_0000, // unhosted shader-visible
+            inc,
+            sampler: true,
+            pages: Vec::new(),
+            own: Vec::new(),
+            visible: true,
+            memory: Memory::Uma,
+        };
+        let std_end = pc_cpu + n as u64 * inc as u64;
+        let heap_end = pc_cpu + pc_n as u64 * inc as u64;
+        for k in 0..n {
+            let std_h = h.own_cpu(k);
+            let cmp_h = h.own_cmp_cpu(k);
+            assert!(std_h >= pc_cpu && std_h < std_end, "n={n} k={k}: std handle out of range");
+            if cmp_h != 0 {
+                assert!(
+                    cmp_h >= std_end,
+                    "n={n} k={k}: comparison mirror {cmp_h:#x} overlaps live standard range [{pc_cpu:#x}, {std_end:#x})"
+                );
+                assert!(
+                    cmp_h < heap_end,
+                    "n={n} k={k}: comparison mirror {cmp_h:#x} exceeds PC heap end {heap_end:#x}"
+                );
+                assert_eq!(cmp_h, std_h + GLOBAL_SAMPLER_HALF as u64 * inc as u64);
+            }
+        }
+        // For n=2048, zero comparison mirror handles may be emitted.
+        if n == 2048 {
+            assert!((0..n).all(|k| h.own_cmp_cpu(k) == 0));
+        }
+        // For n=1536, only k in 512..1024 mirror into [1536..2048).
+        if n == 1536 {
+            for k in 0..512 {
+                assert_eq!(h.own_cmp_cpu(k), 0, "n=1536 k={k} would overwrite standard slot {}", k + 1024);
+            }
+            for k in 512..1024 {
+                assert_eq!(h.own_cmp_cpu(k), pc_cpu + (k + 1024) as u64 * inc as u64);
+            }
+            for k in 1024..1536 {
+                assert_eq!(h.own_cmp_cpu(k), 0, "n=1536 k={k} would write out of bounds {}", k + 1024);
+            }
+        }
+    }
+
+    // Verify `sampler_cmp_copy_span` clips a range copy from CPU-only (n=1536) into unhosted
+    // visible (n=1536) strictly to sub-offsets 512..1024 (mirroring into [1536..2048)).
+    let gen_src = 9101u64;
+    let gen_dst = 9102u64;
+    {
+        let mut heaps = HEAPS.lock().unwrap();
+        heaps.push(Heap {
+            generation: gen_src,
+            obj: 0xBEEF_1,
+            shadow: 0x400_0000,
+            n: 1536,
+            pc_cpu: 0x500_0000,
+            pc_gpu: 0,
+            inc,
+            sampler: true,
+            pages: Vec::new(),
+            own: Vec::new(),
+            visible: false,
+            memory: Memory::Uma,
+        });
+        heaps.push(Heap {
+            generation: gen_dst,
+            obj: 0xBEEF_2,
+            shadow: 0x600_0000,
+            n: 1536,
+            pc_cpu: 0x700_0000,
+            pc_gpu: 0x800_0000,
+            inc,
+            sampler: true,
+            pages: Vec::new(),
+            own: Vec::new(),
+            visible: true,
+            memory: Memory::Uma,
+        });
+    }
+    let s0 = Slot {
+        generation: gen_src,
+        at: 0x400_0000,
+        index: 0,
+        pc_srv: 0x500_0000,
+        pc_uav: 0x500_0000 + 1536 * inc as u64,
+        pc_gpu_uav: 0,
+        sampler: true,
+        shared_srv: 0,
+        k: 0,
+        remaining: 1536,
+    };
+    let d0 = Slot {
+        generation: gen_dst,
+        at: 0x600_0000,
+        index: 0,
+        pc_srv: 0x700_0000,
+        pc_uav: 0,
+        pc_gpu_uav: 0,
+        sampler: true,
+        shared_srv: 0,
+        k: 0,
+        remaining: 1536,
+    };
+    let span = sampler_cmp_copy_span(&d0, &s0, 1536);
+    assert_eq!(
+        span,
+        Some((
+            512,
+            0x700_0000 + (512 + 1024) as u64 * inc as u64,
+            0x500_0000 + (512 + 1536) as u64 * inc as u64,
+        )),
+        "copy into n=1536 unhosted visible heap must only copy non-overlapping in-bounds mirrors [512..1024)"
+    );
+    // Cleanup synthetic entries.
+    HEAPS.lock().unwrap().retain(|h| h.generation != gen_src && h.generation != gen_dst);
+}
+
+#[test]
 fn comparison_sampler_desc_forces_comparison_reduction_and_validates_func() {
     let cases = [
         (D3D12_FILTER_MIN_MAG_MIP_POINT, D3D12_FILTER_COMPARISON_MIN_MAG_MIP_POINT),
