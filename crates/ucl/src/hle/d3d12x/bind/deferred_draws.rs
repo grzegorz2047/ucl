@@ -18,20 +18,55 @@ pub(super) fn unmark_deferring(list: *mut c_void) {
     }
 }
 
-/// What a deferred draw runs besides its two stages.
+/// What a deferred draw runs besides its mesh/graphics stage (and optional Pass-1 compute stage).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum DeferredWork {
-    /// DispatchMesh: the compute pass's groups, the mesh pass's
+    /// Two-pass DispatchMesh: the compute pass's groups, the mesh pass's
     Mesh { groups: u32, mesh_groups: u32 },
-    /// ExecuteIndirect of one command: its argument rewrite into `block` (in `before` until the
-    /// run), the companion Dispatch signature and the DispatchMesh one, where each pass's command is
+    /// Two-pass ExecuteIndirect of one command: its argument rewrite into `block` (in `before`
+    /// until the run), the companion Dispatch signature and the DispatchMesh one, where each
+    /// pass's command is
     Indirect { rewrite: Rewrite, block: usize, before: D3D12_RESOURCE_STATES, companion: usize, sig: usize, compute_at: u64, mesh_at: u64 },
+    /// Direct 1-pass `ms_6_6` DispatchMesh with planned PC grid `[dx, dy, dz]`
+    DirectMesh { dims: [u32; 3] },
+    /// Direct 1-pass `ms_6_6` ExecuteIndirect of `max >= 1` commands: its argument rewrite into
+    /// `block` (in `before` until the run), the DispatchMesh signature, command count, and mesh
+    /// command array offset in `block`.
+    DirectMeshIndirect { rewrite: Rewrite, block: usize, before: D3D12_RESOURCE_STATES, sig: usize, max: u32, mesh_at: u64 },
+}
+
+impl DeferredWork {
+    #[inline]
+    pub(super) const fn is_two_pass(self) -> bool {
+        matches!(self, Self::Mesh { .. } | Self::Indirect { .. })
+    }
+
+    #[inline]
+    pub(super) const fn is_direct_mesh(self) -> bool {
+        matches!(self, Self::DirectMesh { .. } | Self::DirectMeshIndirect { .. })
+    }
+
+    #[inline]
+    pub(super) const fn is_indirect(self) -> bool {
+        matches!(self, Self::Indirect { .. } | Self::DirectMeshIndirect { .. })
+    }
+
+    #[inline]
+    pub(super) const fn rewrite_block(self) -> Option<(Rewrite, usize, D3D12_RESOURCE_STATES)> {
+        match self {
+            Self::Indirect { rewrite, block, before, .. }
+            | Self::DirectMeshIndirect { rewrite, block, before, .. } => {
+                Some((rewrite, block, before))
+            }
+            Self::Mesh { .. } | Self::DirectMesh { .. } => None,
+        }
+    }
 }
 
 /// What a deferred draw records: everything it reads was fixed when the title made it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct DrawSnap {
-    pub(super) compute: StageBind,
+    pub(super) compute: Option<StageBind>,
     pub(super) mesh: StageBind,
     pub(super) work: DeferredWork,
 }
@@ -82,11 +117,11 @@ impl RunItem {
     }
 }
 
-/// A deferred two-pass draw (`RunItem::Draw`).
+/// A deferred two-pass or direct-mesh draw (`RunItem::Draw`).
 pub(super) struct DeferredDraw {
     pub(super) snap: DrawSnap,
     /// (what the snapshot names stays alive until the run is recorded)
-    pub(super) _tp: Arc<super::super::real::TwoPassPso>,
+    pub(super) _tp: Option<Arc<super::super::real::TwoPassPso>>,
     pub(super) _mesh_pso: Option<ID3D12PipelineState>,
     pub(super) _block: Option<ID3D12Resource>,
     /// the pipeline the title bound, for the counts; the kind and size for `UCL_GPU_TIMES`
@@ -130,6 +165,28 @@ pub(super) fn defer_check(on: bool, ty: Option<D3D12_COMMAND_LIST_TYPE>, capture
     }
     if region > batch_bytes {
         return Err(NoDefer::TooBig);
+    }
+    Ok(())
+}
+
+/// Whether a direct 1-pass `ms_6_6` draw of `commands` commands (`>= 1`) is deferred.
+pub(super) fn defer_check_direct_mesh(
+    on: bool,
+    ty: Option<D3D12_COMMAND_LIST_TYPE>,
+    capture: bool,
+    commands: u32,
+) -> Result<(), NoDefer> {
+    if !on {
+        return Err(NoDefer::Off);
+    }
+    if ty != Some(D3D12_COMMAND_LIST_TYPE_DIRECT) {
+        return Err(NoDefer::NotDirect);
+    }
+    if capture {
+        return Err(NoDefer::Capture);
+    }
+    if commands == 0 {
+        return Err(NoDefer::Commands);
     }
     Ok(())
 }

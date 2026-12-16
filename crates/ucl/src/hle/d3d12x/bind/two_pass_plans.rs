@@ -226,10 +226,31 @@ pub(super) fn halves_bytes(need: u64, batch: bool) -> Option<u64> {
 // state (render targets, viewports, …) its draw had.
 // ---------------------------------------------------------------------------------------
 
+/// Explicit `UCL_TWO_PASS_BATCH_MOST` override when set, or `None` when unset/invalid.
+pub(super) fn batch_most_override() -> Option<usize> {
+    static OVERRIDE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        std::env::var("UCL_TWO_PASS_BATCH_MOST")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|n| n.max(1))
+    })
+}
+
 /// Most draws in a run (`UCL_TWO_PASS_BATCH_MOST`, 64 by default; read once).
 pub(super) fn batch_most() -> usize {
-    static MOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *MOST.get_or_init(|| std::env::var("UCL_TWO_PASS_BATCH_MOST").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(64).max(1))
+    batch_most_override().unwrap_or(64)
+}
+
+/// Auto-flush draw cap for a deferred run: `512` for pure-DirectMesh runs (zero record-buffer
+/// footprint) when `UCL_TWO_PASS_BATCH_MOST` is unset; otherwise `batch_most()`.
+#[inline]
+pub(super) fn batch_most_for(has_two_pass: bool) -> usize {
+    if has_two_pass {
+        batch_most()
+    } else {
+        batch_most_override().unwrap_or(512)
+    }
 }
 
 /// Default batch record buffer size scaled from `two_pass_cap`: 32 MiB on low-cap budgets up to

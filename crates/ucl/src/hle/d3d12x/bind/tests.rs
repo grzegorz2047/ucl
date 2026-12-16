@@ -137,8 +137,8 @@ fn calls(cmds: &[Cmd]) -> Vec<Call> {
             Cmd::GraphicsView(s, va) => {
                 gv.insert(*s, *va);
             }
-            Cmd::Dispatch(_) | Cmd::Indirect(0xD0, ..) => out.push(Call { call: c.clone(), pso, rs: crs, views: cv.clone() }),
-            Cmd::DispatchMesh(_) | Cmd::Indirect(..) => out.push(Call { call: c.clone(), pso, rs: grs, views: gv.clone() }),
+            Cmd::Dispatch(_) | Cmd::Indirect { graphics: false, .. } => out.push(Call { call: c.clone(), pso, rs: crs, views: cv.clone() }),
+            Cmd::DispatchMesh(_) | Cmd::Indirect { graphics: true, .. } => out.push(Call { call: c.clone(), pso, rs: grs, views: gv.clone() }),
             // (the title's pipeline set, with what it sets: as a call of its own, in order)
             Cmd::Bind(p) => {
                 pso = *p;

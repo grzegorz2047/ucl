@@ -1536,7 +1536,7 @@ fn two_pass_barrier1_fails_closed_when_uav_dirty() {
     let pass = StageBind { rs: 1, pso: 2, views: [0; 6] };
     let rewrite = Rewrite { rs: 3, pso: 4, views: [(0, 0x100); 5], groups: 1 };
     let draw = DrawSnap {
-        compute: pass,
+        compute: Some(pass),
         mesh: pass,
         work: DeferredWork::Indirect {
             rewrite,

@@ -73,9 +73,9 @@ pub(super) enum Cmd {
     ComputeView(u32, u64),
     GraphicsView(u32, u64),
     Dispatch(u32),
-    DispatchMesh(u32),
-    /// ExecuteIndirect of one command: signature, argument buffer, offset
-    Indirect(usize, usize, u64),
+    DispatchMesh([u32; 3]),
+    /// ExecuteIndirect of `max` commands: signature, max count, argument buffer, offset, graphics vs compute
+    Indirect { sig: usize, max: u32, buf: usize, at: u64, graphics: bool },
     /// the title's SetPipelineState to the pipeline `p`, as without a run (`replay_pipeline_bind`)
     Bind(usize),
     /// the title's OMSetStencilRef between deferred draws, replayed before subsequent mesh passes
@@ -169,7 +169,7 @@ pub(super) unsafe fn probe_batch_indirect_uavs(
     let mut retain: Vec<ID3D12Resource> = Vec::new();
     let mut per_draw: Vec<Option<Vec<usize>>> = Vec::new();
     for d in draws {
-        if !matches!(d.snap.work, DeferredWork::Indirect { .. }) {
+        if !d.snap.work.is_indirect() {
             continue;
         }
         has_indirect = true;
@@ -220,10 +220,12 @@ pub(super) fn batch_commands_with(
     use D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT as ARGS;
     use D3D12_RESOURCE_STATE_UNORDERED_ACCESS as UAV;
     let draws: Vec<DrawSnap> = steps.iter().filter_map(|s| if let Step::Draw(d) = s { Some(*d) } else { None }).collect();
+    let has_two_pass = draws.iter().any(|d| d.work.is_two_pass());
+    let need_records_open = has_two_pass && open;
     let mut v = Vec::with_capacity(steps.len() * 20 + 8);
     let mut blocks: Vec<(usize, D3D12_RESOURCE_STATES)> = Vec::new();
     for d in &draws {
-        if let DeferredWork::Indirect { block, before, .. } = d.work {
+        if let Some((_, block, before)) = d.work.rewrite_block() {
             if !blocks.iter().any(|b| b.0 == block) {
                 blocks.push((block, before));
             }
@@ -234,25 +236,25 @@ pub(super) fn batch_commands_with(
         if let Some(uavs) = (!uav_dirty)
             .then_some(scoped_indirect_uavs)
             .flatten()
-            .filter(|u| !u.is_empty() && (!open || records != 0) && u.iter().all(|&r| r != 0))
+            .filter(|u| !u.is_empty() && (!need_records_open || records != 0) && u.iter().all(|&r| r != 0))
         {
-            let mut scoped = Vec::with_capacity(uavs.len() + usize::from(open));
+            let mut scoped = Vec::with_capacity(uavs.len() + usize::from(need_records_open));
             for &r in uavs {
                 if !scoped.contains(&r) {
                     scoped.push(r);
                 }
             }
-            if open && !scoped.contains(&records) {
+            if need_records_open && !scoped.contains(&records) {
                 scoped.push(records);
             }
             v.push(Cmd::Barriers { all: false, uavs: scoped, transitions });
         } else {
             v.push(Cmd::Barriers { all: true, uavs: Vec::new(), transitions });
         }
-    } else if open {
+    } else if need_records_open {
         v.push(Cmd::Barriers { all: false, uavs: vec![records], transitions: Vec::new() });
     }
-    v.push(Cmd::TimesBegin(None));
+    let has_compute_phase = !blocks.is_empty() || has_two_pass;
     let (mut crs, mut grs, mut pso) = (0usize, 0usize, 0usize);
     let mut cviews: [Option<u64>; 6] = [None; 6];
     let mut gviews: [Option<u64>; 6] = [None; 6];
@@ -265,45 +267,59 @@ pub(super) fn batch_commands_with(
             false
         }
     };
-    for d in &draws {
-        if let DeferredWork::Indirect { rewrite, .. } = d.work {
-            if set(&mut v, &mut crs, rewrite.rs, Cmd::ComputeRs) {
-                cviews = [None; 6];
-            }
-            set(&mut v, &mut pso, rewrite.pso, Cmd::Pso);
-            for &(slot, va) in &rewrite.views {
-                let idx = slot as usize;
-                if cviews.get(idx).copied().flatten() != Some(va) {
-                    v.push(Cmd::ComputeView(slot, va));
-                    if let Some(c) = cviews.get_mut(idx) {
-                        *c = Some(va);
+    if has_compute_phase {
+        v.push(Cmd::TimesBegin(None));
+        for d in &draws {
+            if let Some((rewrite, _, _)) = d.work.rewrite_block() {
+                if set(&mut v, &mut crs, rewrite.rs, Cmd::ComputeRs) {
+                    cviews = [None; 6];
+                }
+                set(&mut v, &mut pso, rewrite.pso, Cmd::Pso);
+                for &(slot, va) in &rewrite.views {
+                    let idx = slot as usize;
+                    if cviews.get(idx).copied().flatten() != Some(va) {
+                        v.push(Cmd::ComputeView(slot, va));
+                        if let Some(c) = cviews.get_mut(idx) {
+                            *c = Some(va);
+                        }
                     }
                 }
-            }
-            v.push(Cmd::Dispatch(rewrite.groups));
-        }
-    }
-    if !blocks.is_empty() {
-        v.push(Cmd::Barriers { all: false, uavs: Vec::new(), transitions: blocks.iter().map(|&(b, _)| (b, UAV, ARGS)).collect() });
-    }
-    for d in &draws {
-        if set(&mut v, &mut crs, d.compute.rs, Cmd::ComputeRs) {
-            cviews = [None; 6];
-        }
-        set(&mut v, &mut pso, d.compute.pso, Cmd::Pso);
-        for (k, &va) in d.compute.views.iter().enumerate() {
-            if cviews[k] != Some(va) {
-                v.push(Cmd::ComputeView(k as u32, va));
-                cviews[k] = Some(va);
+                v.push(Cmd::Dispatch(rewrite.groups));
             }
         }
-        v.push(match d.work {
-            DeferredWork::Mesh { groups, .. } => Cmd::Dispatch(groups),
-            DeferredWork::Indirect { block, companion, compute_at, .. } => Cmd::Indirect(companion, block, compute_at),
-        });
+        if !blocks.is_empty() {
+            v.push(Cmd::Barriers { all: false, uavs: Vec::new(), transitions: blocks.iter().map(|&(b, _)| (b, UAV, ARGS)).collect() });
+        }
+        for d in &draws {
+            if !d.work.is_two_pass() {
+                continue;
+            }
+            let compute = d.compute.expect("two-pass deferred draw must carry compute stage");
+            if set(&mut v, &mut crs, compute.rs, Cmd::ComputeRs) {
+                cviews = [None; 6];
+            }
+            set(&mut v, &mut pso, compute.pso, Cmd::Pso);
+            for (k, &va) in compute.views.iter().enumerate() {
+                if cviews[k] != Some(va) {
+                    v.push(Cmd::ComputeView(k as u32, va));
+                    cviews[k] = Some(va);
+                }
+            }
+            v.push(match d.work {
+                DeferredWork::Mesh { groups, .. } => Cmd::Dispatch(groups),
+                DeferredWork::Indirect { block, companion, compute_at, .. } => {
+                    Cmd::Indirect { sig: companion, max: 1, buf: block, at: compute_at, graphics: false }
+                }
+                DeferredWork::DirectMesh { .. } | DeferredWork::DirectMeshIndirect { .. } => {
+                    unreachable!("direct-mesh draws have no Pass-1 compute stage")
+                }
+            });
+        }
+        v.push(Cmd::TimesEnd);
     }
-    v.push(Cmd::TimesEnd);
-    v.push(Cmd::Barriers { all: false, uavs: vec![records], transitions: Vec::new() });
+    if has_two_pass {
+        v.push(Cmd::Barriers { all: false, uavs: vec![records], transitions: Vec::new() });
+    }
     let mut i = 0;
     for s in steps {
         let d = match s {
@@ -356,8 +372,14 @@ pub(super) fn batch_commands_with(
             }
         }
         v.push(match d.work {
-            DeferredWork::Mesh { mesh_groups, .. } => Cmd::DispatchMesh(mesh_groups),
-            DeferredWork::Indirect { block, sig, mesh_at, .. } => Cmd::Indirect(sig, block, mesh_at),
+            DeferredWork::Mesh { mesh_groups, .. } => Cmd::DispatchMesh([mesh_groups, 1, 1]),
+            DeferredWork::Indirect { block, sig, mesh_at, .. } => {
+                Cmd::Indirect { sig, max: 1, buf: block, at: mesh_at, graphics: true }
+            }
+            DeferredWork::DirectMesh { dims } => Cmd::DispatchMesh(dims),
+            DeferredWork::DirectMeshIndirect { block, sig, max, mesh_at, .. } => {
+                Cmd::Indirect { sig, max, buf: block, at: mesh_at, graphics: true }
+            }
         });
         v.push(Cmd::TimesEnd);
     }
@@ -551,11 +573,22 @@ unsafe fn emit_commands_with_records(
                             super::super::list_x::enhanced_barriers::slot146_fallback_global_barrier(
                                 direct,
                             );
-                        if super::super::list_x::enhanced_barriers::emit_buffers_and_global_barrier(
+                        if super::super::list_x::can_elide_subsumed_global_barrier(
+                            this, &gb, direct,
+                        ) {
+                            if super::super::list_x::enhanced_barriers::emit_buffer_barriers(
+                                list.as_raw(),
+                                &tr_specs,
+                            ) {
+                                super::super::barrier_stats::note_uav_null_elided_clean(1);
+                                enhanced_all_done = true;
+                            }
+                        } else if super::super::list_x::enhanced_barriers::emit_buffers_and_global_barrier(
                             list.as_raw(),
                             &tr_specs,
                             gb,
                         ) {
+                            note_last_global_barrier(this, &gb);
                             enhanced_all_done = true;
                             enhanced_clear_uma = should_clear_uav_dirty_after_enhanced_barrier(
                                 true,
@@ -667,9 +700,37 @@ unsafe fn emit_commands_with_records(
                     continue;
                 }
 
-                let enhanced_handled = force_all
-                    && super::super::list_x::enhanced_barriers::emit_scaled_args_global_barrier(list);
-                let legacy_all = force_all && !enhanced_handled;
+                let (mut enhanced_handled, mut elided_global) = (false, false);
+                if force_all {
+                    if super::super::list_x::enhanced_barriers::enabled() {
+                        let direct = super::super::list_x::enhanced_barriers::is_direct_list(list);
+                        let gb =
+                            super::super::list_x::enhanced_barriers::slot146_fallback_global_barrier(
+                                direct,
+                            );
+                        if super::super::list_x::can_elide_subsumed_global_barrier(
+                            this, &gb, direct,
+                        ) {
+                            super::super::barrier_stats::note_uav_null_elided_clean(1);
+                            elided_global = true;
+                        } else if super::super::list_x::enhanced_barriers::emit_global_barrier(
+                            list.as_raw(),
+                            gb,
+                        ) {
+                            note_last_global_barrier(this, &gb);
+                            enhanced_handled = true;
+                        }
+                    }
+                    if !elided_global
+                        && !enhanced_handled
+                        && super::super::barrier_stats::elide_clean_uav_barriers_enabled()
+                        && !is_uma_uav_dirty(this)
+                    {
+                        super::super::barrier_stats::note_uav_null_elided_clean(1);
+                        elided_global = true;
+                    }
+                }
+                let legacy_all = force_all && !enhanced_handled && !elided_global;
                 if legacy_all {
                     super::super::barrier_stats::note_uav_null(super::super::barrier_stats::UavNullOrigin::ScaledArgs);
                 } else if !force_all && !held_uavs.is_empty() {
@@ -684,7 +745,7 @@ unsafe fn emit_commands_with_records(
                     emit_barrier_set(list, legacy_all, &uav_refs, &t);
                 }
                 if legacy_all {
-                    clear_uav_dirty(this);
+                    clear_after_legacy_uav_barrier(this);
                     super::super::list_x::clear_pending_direct_console_buf_write(this);
                 } else if enhanced_handled {
                     clear_uma_uav_dirty(this);
@@ -719,12 +780,12 @@ unsafe fn emit_commands_with_records(
                 }
                 super::super::real::native_dispatch(this, *n, 1, 1);
             }
-            Cmd::DispatchMesh(n) => {
+            Cmd::DispatchMesh([x, y, z]) => {
                 mark_rt_ds_dirty(this);
-                super::super::real::native_dispatch_mesh(this, *n, 1, 1);
+                super::super::real::native_dispatch_mesh(this, *x, *y, *z);
             }
-            Cmd::Indirect(sig, buf, at) => {
-                if seen_compute_end {
+            Cmd::Indirect { sig, max, buf, at, graphics } => {
+                if *graphics {
                     mark_rt_ds_dirty(this);
                 } else {
                     mark_uav_dirty(this);
@@ -734,31 +795,60 @@ unsafe fn emit_commands_with_records(
                         DeferredWork::Indirect { rewrite, block, sig: mesh_sig, compute_at, mesh_at, .. }
                             if block == *buf && (compute_at == *at || mesh_at == *at) =>
                         {
-                            Some((d, rewrite, mesh_sig, mesh_at.saturating_sub(compute_at)))
+                            Some((
+                                "deferred",
+                                rewrite,
+                                mesh_sig,
+                                mesh_at.saturating_sub(compute_at),
+                                d.snap.compute.map_or(0, |c| c.views[1]),
+                            ))
+                        }
+                        DeferredWork::DirectMeshIndirect { rewrite, block, sig: mesh_sig, max: dm_max, mesh_at, .. }
+                            if block == *buf && mesh_at == *at =>
+                        {
+                            let stride = indirect_signature(mesh_sig).record_stride() as u64;
+                            Some((
+                                "deferred direct-mesh",
+                                rewrite,
+                                mesh_sig,
+                                stride.saturating_mul(dm_max as u64),
+                                0,
+                            ))
                         }
                         _ => None,
                     });
-                    let (stride, types, rec_va, consts_va, fb_va, src_va, count_va) = match matched {
-                        Some((d, rewrite, mesh_sig, stride)) => {
+                    let (kind, stride, types, rec_va, consts_va, fb_va, src_va, count_va) = match matched {
+                        Some((kind, rewrite, mesh_sig, stride, rec_va)) => {
                             let consts = rewrite.views[0].1;
                             let fb = if rewrite.views[1].1 != consts { rewrite.views[1].1 } else { 0 };
                             let src = rewrite.views[2].1;
                             let cnt = if rewrite.views[4].1 != consts { rewrite.views[4].1 } else { 0 };
-                            (stride, indirect_signature(mesh_sig).arg_types(), d.snap.compute.views[1], consts, fb, src, cnt)
+                            (kind, stride, indirect_signature(mesh_sig).arg_types(), rec_va, consts, fb, src, cnt)
                         }
-                        None => (0, indirect_signature(*sig).arg_types(), 0, 0, 0, 0, 0),
+                        None => ("deferred", 0, indirect_signature(*sig).arg_types(), 0, 0, 0, 0, 0),
                     };
                     let scratch_va = res(*buf).map_or(0, |r| r.GetGPUVirtualAddress().saturating_add(*at));
+                    let rec_ref = if rec_va != 0 {
+                        super::super::dred::BufRef {
+                            ptr: rec_ptr,
+                            id: rec_id,
+                            va: rec_va,
+                            len: rec_bytes,
+                            shared: rec_shared,
+                        }
+                    } else {
+                        super::super::dred::BufRef::default()
+                    };
                     super::super::dred::note_indirect(
                         this,
                         super::super::dred::EiNote {
-                            kind: "deferred",
+                            kind,
                             at: crate::log::uptime(),
                             serial,
                             sig: *sig,
                             stride: stride as u32,
                             types,
-                            max: 1,
+                            max: *max,
                             k: 0,
                             args: super::super::dred::BufRef::default(),
                             count: super::super::dred::BufRef::default(),
@@ -769,13 +859,7 @@ unsafe fn emit_commands_with_records(
                                 len: stride,
                                 shared: false,
                             },
-                            records: super::super::dred::BufRef {
-                                ptr: rec_ptr,
-                                id: rec_id,
-                                va: rec_va,
-                                len: rec_bytes,
-                                shared: rec_shared,
-                            },
+                            records: rec_ref,
                             src_va,
                             count_va,
                             consts_va,
@@ -787,7 +871,7 @@ unsafe fn emit_commands_with_records(
                         },
                     );
                 }
-                super::super::real::native_execute_indirect(this, *sig, 1, *buf, *at, 0, 0);
+                super::super::real::native_execute_indirect(this, *sig, *max, *buf, *at, 0, 0);
             }
             Cmd::Bind(p) => {
                 let (pso, resolution) = next_bind.next().copied().unwrap_or((*p, None));
@@ -804,8 +888,13 @@ unsafe fn emit_commands_with_records(
             Cmd::TimesBegin(None) => super::super::gpu_times::before(this, 0, super::super::gpu_times::Kind::MeshBatch, [draws.len() as u32, 0, 0], false),
             Cmd::TimesBegin(Some(d)) => {
                 let d = &draws[*d];
-                let indirect = matches!(d.snap.work, DeferredWork::Indirect { .. });
-                super::super::gpu_times::before(this, d.snap.mesh.pso, super::super::gpu_times::Kind::Mesh(d.kind), d.size, indirect);
+                let indirect = d.snap.work.is_indirect();
+                let kind = if d.snap.work.is_direct_mesh() {
+                    super::super::gpu_times::Kind::DirectMesh
+                } else {
+                    super::super::gpu_times::Kind::Mesh(d.kind)
+                };
+                super::super::gpu_times::before(this, d.snap.mesh.pso, kind, d.size, indirect);
             }
             Cmd::TimesEnd => {
                 seen_compute_end = true;
@@ -862,46 +951,59 @@ pub(in crate::hle::d3d12x) unsafe fn flush_two_pass(this: *mut c_void, why: RunE
         }
         return;
     }
-    let (Some(list), Some(records)) = (ID3D12GraphicsCommandList::from_raw_borrowed(&this), records) else { return };
+    let has_two_pass = draws.iter().any(|d| d.snap.work.is_two_pass());
+    let Some(list) = ID3D12GraphicsCommandList::from_raw_borrowed(&this) else { return };
+    if has_two_pass && records.is_none() {
+        return;
+    }
     RUN_ENDS[run_end_index(why)].fetch_add(1, Ordering::Relaxed);
     let steps: Vec<Step> = items.iter().map(RunItem::step).collect();
-    let records_raw = records.as_raw() as usize;
+    let records_raw = if has_two_pass {
+        records.as_ref().map_or(0, |r| r.as_raw() as usize)
+    } else {
+        0
+    };
+    let effective_open = has_two_pass && open;
     let enhanced_on = super::super::list_x::enhanced_barriers::enabled();
     let scoped_indirect_on = super::super::barrier_stats::scoped_indirect_barriers_enabled();
-    let has_indirect = draws.iter().any(|d| matches!(d.snap.work, DeferredWork::Indirect { .. }));
+    let has_indirect = draws.iter().any(|d| d.snap.work.is_indirect());
     let pre_batch_uav_dirty = is_uma_uav_dirty(this);
-    let records_enhanced_safe = is_safe_enhanced_two_pass_buffer(&records);
-    let blocks_enhanced_safe = draws.iter().all(|d| match d.snap.work {
-        DeferredWork::Indirect { block, .. } => {
+    let records_enhanced_safe = has_two_pass
+        && records.as_ref().is_some_and(|r| is_safe_enhanced_two_pass_buffer(r));
+    let blocks_enhanced_safe = draws.iter().all(|d| match d.snap.work.rewrite_block() {
+        Some((_, block, _)) => {
             let p = block as *mut c_void;
             ID3D12Resource::from_raw_borrowed(&p)
                 .is_some_and(|r| is_safe_enhanced_two_pass_buffer(r))
         }
-        DeferredWork::Mesh { .. } => true,
+        None => true,
     });
-    let use_chain_scoped = can_use_full_chain_scoped_barrier(
-        inherited_chain_sync,
-        open,
-        enhanced_on,
-        scoped_indirect_on,
-        dred_ei,
-        has_indirect,
-        pre_batch_uav_dirty,
-    ) && records_enhanced_safe
+    let use_chain_scoped = has_two_pass
+        && can_use_full_chain_scoped_barrier(
+            inherited_chain_sync,
+            effective_open,
+            enhanced_on,
+            scoped_indirect_on,
+            dred_ei,
+            has_indirect,
+            pre_batch_uav_dirty,
+        )
+        && records_enhanced_safe
         && blocks_enhanced_safe;
     let (uav_dirty, retain_scoped, scoped_raws) = if use_chain_scoped {
         (false, Vec::new(), Some(vec![records_raw]))
     } else {
-        let (ret, raws) = probe_batch_indirect_uavs(this, &draws, records_raw, open);
+        let (ret, raws) = probe_batch_indirect_uavs(this, &draws, records_raw, effective_open);
         (pre_batch_uav_dirty, ret, raws)
     };
-    let cmds = batch_commands_with(&steps, records_raw, open, uav_dirty, scoped_raws.as_deref());
+    let cmds = batch_commands_with(&steps, records_raw, effective_open, uav_dirty, scoped_raws.as_deref());
     let binds: Vec<(usize, Option<&super::super::pso_async::PipelineResolution>)> =
         items.iter().filter_map(|i| if let RunItem::Bind { pso, resolution, .. } = i { Some((*pso, resolution.as_ref())) } else { None }).collect();
     emit_commands_with_records(this, list, &cmds, &draws, &binds, ei_ctx, records_raw);
     let batch_had_global_sync =
         inherited_chain_sync || cmds.iter().any(|c| matches!(c, Cmd::Barriers { all: true, .. }));
-    if why == RunEnd::Full
+    if has_two_pass
+        && why == RunEnd::Full
         && batch_had_global_sync
         && enhanced_on
         && scoped_indirect_on
@@ -919,9 +1021,11 @@ pub(in crate::hle::d3d12x) unsafe fn flush_two_pass(this: *mut c_void, why: RunE
     with(this, |s| {
         s.pc_bound_pso = 0;
         s.pc_bound_derived_for_base = 0;
-        (s.batch_used, s.batch_open) = (0, true);
-        if s.batch_buf.is_none() && s.shared.is_some() {
-            s.record_open = Some(WHOLE);
+        if has_two_pass {
+            (s.batch_used, s.batch_open) = (0, true);
+            if s.batch_buf.is_none() && s.shared.is_some() {
+                s.record_open = Some(WHOLE);
+            }
         }
     });
     for d in &draws {
@@ -929,6 +1033,8 @@ pub(in crate::hle::d3d12x) unsafe fn flush_two_pass(this: *mut c_void, why: RunE
         let (what, size) = match d.snap.work {
             DeferredWork::Mesh { .. } => (super::super::watch::MESH, [d.size[0].saturating_mul(d.size[1]).saturating_mul(d.size[2]), 0, 0]),
             DeferredWork::Indirect { .. } => (super::super::watch::INDIRECT_MESH, [1, 0, 0]),
+            DeferredWork::DirectMesh { .. } => (super::super::watch::DIRECT_MESH, d.size),
+            DeferredWork::DirectMeshIndirect { max, .. } => (super::super::watch::INDIRECT_DIRECT_MESH, [max, 0, 0]),
         };
         super::super::watch::note(d.raw_pso, what, size);
         count(DRAWS);
@@ -1109,14 +1215,22 @@ pub(in crate::hle::d3d12x) unsafe fn queue_depth_bias(
     }
 }
 
-/// `draw` deferred on `this`; the run is recorded when it has `batch_most` draws.
+/// `draw` deferred on `this`; the run is recorded when it reaches `batch_most_for(has_two_pass)`.
 unsafe fn push_deferred(this: *mut c_void, draw: DeferredDraw) {
-    let n = with(this, |s| {
+    let (n, has_two_pass) = with(this, |s| {
         s.deferred.push(RunItem::Draw(draw));
-        s.deferred.iter().filter(|i| matches!(i, RunItem::Draw(_))).count()
+        let mut count = 0usize;
+        let mut any_tp = false;
+        for item in &s.deferred {
+            if let RunItem::Draw(d) = item {
+                count += 1;
+                any_tp |= d.snap.work.is_two_pass();
+            }
+        }
+        (count, any_tp)
     });
     mark_deferring(this);
-    if n >= batch_most() {
+    if n >= batch_most_for(has_two_pass) {
         flush_two_pass(this, RunEnd::Most);
     }
 }
@@ -1163,7 +1277,115 @@ pub(super) unsafe fn defer_dispatch_mesh(this: *mut c_void, tp: &Arc<super::supe
         return false;
     };
     let work = DeferredWork::Mesh { groups: n, mesh_groups: n * tp.mesh_groups_per_record };
-    push_deferred(this, DeferredDraw { snap: DrawSnap { compute, mesh, work }, _tp: tp.clone(), _mesh_pso: held_pso(pso), _block: None, raw_pso, kind: tp.kind, size: dims, indirect_input: None });
+    push_deferred(this, DeferredDraw { snap: DrawSnap { compute: Some(compute), mesh, work }, _tp: Some(tp.clone()), _mesh_pso: held_pso(pso), _block: None, raw_pso, kind: tp.kind, size: dims, indirect_input: None });
+    true
+}
+
+/// A direct 1-pass `ms_6_6` `DispatchMesh` deferred into an active batch run (`UCL_TWO_PASS_BATCH=2`)
+/// so interleaved direct mesh draws do not shatter active deferred runs.
+pub(super) unsafe fn defer_direct_mesh(
+    this: *mut c_void,
+    pso: usize,
+    raw_pso: usize,
+    pc_dims: [u32; 3],
+    dims_io: Option<[u32; 3]>,
+    title_dims: [u32; 3],
+) -> bool {
+    let ty = super::super::list_x::tracked_list_type(this);
+    if pc_dims[0] == 0
+        || defer_check_direct_mesh(true, ty, super::super::capture::on(), 1).is_err()
+    {
+        return false;
+    }
+    let Ok(mesh) = prepare_direct_mesh_stage(this, pso, dims_io) else {
+        clear_chain_synced(this);
+        return false;
+    };
+    let work = DeferredWork::DirectMesh { dims: pc_dims };
+    push_deferred(
+        this,
+        DeferredDraw {
+            snap: DrawSnap { compute: None, mesh, work },
+            _tp: None,
+            _mesh_pso: held_pso(pso),
+            _block: None,
+            raw_pso,
+            kind: "DM",
+            size: title_dims,
+            indirect_input: None,
+        },
+    );
+    true
+}
+
+/// A direct 1-pass `ms_6_6` `ExecuteIndirect` of `max >= 1` commands deferred into the list's
+/// unified batch run (`UCL_TWO_PASS_BATCH=2`). Never allocates a two-pass record buffer.
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn defer_direct_mesh_indirect(
+    this: *mut c_void,
+    pso: usize,
+    raw_pso: usize,
+    sig: usize,
+    msig: DispatchMeshSig,
+    max: u32,
+    src: usize,
+    count: Option<usize>,
+) -> bool {
+    let ty = super::super::list_x::tracked_list_type(this);
+    if defer_check_direct_mesh(true, ty, super::super::capture::on(), max).is_err() {
+        return false;
+    }
+    let Ok(mesh) = prepare_direct_mesh_stage(this, pso, None) else {
+        clear_chain_synced(this);
+        return false;
+    };
+    let Ok((rewrite, block, at, _scale)) = prepare_scaled_args(
+        this,
+        src,
+        count,
+        max,
+        msig.byte_stride,
+        msig.mesh_offset,
+        1,
+        65_535,
+        0,
+        None,
+        0,
+    ) else {
+        clear_chain_synced(this);
+        return false;
+    };
+    // Snapshot `before` and flip `scratch_in_args = true` ONLY after all fallible steps succeed.
+    let dred_ei = super::super::dred::dred_ei();
+    let block_raw = block.as_raw() as usize;
+    let before = scratch_state(with(this, |s| {
+        if dred_ei {
+            push_ei_ref(&mut s.ei_refs, block_raw);
+        }
+        std::mem::replace(&mut s.scratch_in_args, true)
+    }));
+    let commands = (max as u64).saturating_mul(msig.byte_stride as u64);
+    let work = DeferredWork::DirectMeshIndirect {
+        rewrite,
+        block: block_raw,
+        before,
+        sig,
+        max,
+        mesh_at: at + commands,
+    };
+    push_deferred(
+        this,
+        DeferredDraw {
+            snap: DrawSnap { compute: None, mesh, work },
+            _tp: None,
+            _mesh_pso: held_pso(pso),
+            _block: Some(block),
+            raw_pso,
+            kind: "DM",
+            size: [max, 0, 0],
+            indirect_input: Some((src, (commands as usize).max(4), count)),
+        },
+    );
     true
 }
 
@@ -1383,7 +1605,7 @@ fn full_chain_scoped_barrier_gate_and_serial_tracking_fail_closed() {
     // 1. Direct-only open continuation emits scoped `records` (`all: false`, 0 globals).
     let stage = StageBind { rs: 1, pso: 2, views: [0; 6] };
     let direct_step = Step::Draw(DrawSnap {
-        compute: stage,
+        compute: Some(stage),
         mesh: stage,
         work: DeferredWork::Mesh { groups: 4, mesh_groups: 4 },
     });
@@ -1401,7 +1623,7 @@ fn full_chain_scoped_barrier_gate_and_serial_tracking_fail_closed() {
     //    probing (`scoped_raws = Some(...)`) when `!uav_dirty`.
     let rewrite = Rewrite { rs: 10, pso: 11, views: [(0, 1); 5], groups: 1 };
     let ind_step = Step::Draw(DrawSnap {
-        compute: stage,
+        compute: Some(stage),
         mesh: stage,
         work: DeferredWork::Indirect {
             rewrite,
@@ -1710,7 +1932,7 @@ fn deferred_emit_commands_uses_scoped_buffer_barriers_and_fails_closed_on_consol
             let blk_uavs = [blk_raw];
             let dummy_stage = StageBind { rs: 1, pso: 2, views: [0; 6] };
             let after_steps = [Step::Draw(DrawSnap {
-                compute: dummy_stage,
+                compute: Some(dummy_stage),
                 mesh: dummy_stage,
                 work: DeferredWork::Indirect {
                     rewrite: Rewrite { rs: 3, pso: 4, views: [(0, 1); 5], groups: 1 },
@@ -1821,6 +2043,8 @@ mod pso_replay_tests {
         grs_calls: AtomicUsize,
         dispatch_calls: AtomicUsize,
         dm_calls: AtomicUsize,
+        dm_dims: std::sync::Mutex<Vec<[u32; 3]>>,
+        ei_calls: std::sync::Mutex<Vec<(usize, u32, usize, u64)>>,
     }
 
     unsafe extern "system" fn list_add_ref(this: *mut c_void) -> u32 {
@@ -1855,8 +2079,22 @@ mod pso_replay_tests {
         (*(this as *const FakeHookedList)).dispatch_calls.fetch_add(1, Ordering::SeqCst);
     }
 
-    unsafe extern "system" fn native_dm(this: *mut c_void, _: u32, _: u32, _: u32) {
-        (*(this as *const FakeHookedList)).dm_calls.fetch_add(1, Ordering::SeqCst);
+    unsafe extern "system" fn native_dm(this: *mut c_void, x: u32, y: u32, z: u32) {
+        let obj = &*(this as *const FakeHookedList);
+        obj.dm_calls.fetch_add(1, Ordering::SeqCst);
+        obj.dm_dims.lock().unwrap().push([x, y, z]);
+    }
+
+    unsafe extern "system" fn native_ei(
+        this: *mut c_void,
+        sig: usize,
+        max: u32,
+        buf: usize,
+        off: u64,
+        _cnt: usize,
+        _cnt_off: u64,
+    ) {
+        (*(this as *const FakeHookedList)).ei_calls.lock().unwrap().push((sig, max, buf, off));
     }
 
     unsafe extern "system" fn native_uav(_: *mut c_void, _: u32, _: u64) {}
@@ -1893,6 +2131,7 @@ mod pso_replay_tests {
             orig_vt[30] = native_grs as usize;
             orig_vt[41] = native_uav as usize;
             orig_vt[42] = native_uav as usize;
+            orig_vt[59] = native_ei as usize;
             orig_vt[79] = native_dm as usize;
 
             let mut ext_vt = Box::new([0usize; 89]);
@@ -1912,6 +2151,8 @@ mod pso_replay_tests {
                 grs_calls: AtomicUsize::new(0),
                 dispatch_calls: AtomicUsize::new(0),
                 dm_calls: AtomicUsize::new(0),
+                dm_dims: std::sync::Mutex::new(Vec::new()),
+                ei_calls: std::sync::Mutex::new(Vec::new()),
             });
             let _class = super::super::super::real::test_adopted_command_list_class(
                 orig_vt.as_ptr() as usize,
@@ -1945,13 +2186,13 @@ mod pso_replay_tests {
             kind: "MS",
         });
         let snap = DrawSnap {
-            compute: StageBind { rs: crs_raw, pso: compute_pso_raw, views: [0; 6] },
+            compute: Some(StageBind { rs: crs_raw, pso: compute_pso_raw, views: [0; 6] }),
             mesh: StageBind { rs: grs_raw, pso: mesh_pso_raw, views: [0; 6] },
             work: DeferredWork::Mesh { groups, mesh_groups: groups },
         };
         DeferredDraw {
             snap,
-            _tp: tp,
+            _tp: Some(tp),
             _mesh_pso: None,
             _block: None,
             raw_pso: title_pso,
@@ -2000,7 +2241,7 @@ mod pso_replay_tests {
                 Cmd::Dispatch(2),
                 Cmd::GraphicsRs(grs_raw),
                 Cmd::Pso(mesh_pso_raw),
-                Cmd::DispatchMesh(2),
+                Cmd::DispatchMesh([2, 1, 1]),
             ];
             emit_commands(this, list, &cmds, &[], &[], None);
 
@@ -2165,6 +2406,96 @@ mod pso_replay_tests {
         assert_eq!(super::super::super::pso_async::released(0x7100_D250), draw_pc_pso_raw);
         assert_eq!(draw_pc_pso.refs.load(Ordering::SeqCst), 1);
         assert_eq!(rec_com.refs.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn flush_two_pass_direct_mesh_only_runs_without_records_buffer_and_preserves_batch_state() {
+        let list_h = HookedListHarness::new();
+        let this = list_h.raw();
+        let com_vt = com_vtable();
+        let rw_rs = new_com(&com_vt);
+        let rw_pso = new_com(&com_vt);
+        let dm_rs = new_com(&com_vt);
+        let dm_pso = new_com(&com_vt);
+        let blk_com = new_com(&com_vt);
+
+        let rw_rs_raw = com_ptr(&rw_rs);
+        let rw_pso_raw = com_ptr(&rw_pso);
+        let dm_rs_raw = com_ptr(&dm_rs);
+        let dm_pso_raw = com_ptr(&dm_pso);
+        let blk_raw = com_ptr(&blk_com);
+        let _off = super::super::super::list_x::enhanced_barriers::set_enhanced_barriers_for_test(Some(false));
+
+        unsafe {
+            reset(this, 0x7100_D300, 0);
+            let serial = with(this, |s| s.serial);
+            let blk_ptr = blk_raw as *mut c_void;
+            let blk_res = ID3D12Resource::from_raw_borrowed(&blk_ptr).unwrap().clone();
+
+            let dm_ind = DeferredDraw {
+                snap: DrawSnap {
+                    compute: None,
+                    mesh: StageBind { rs: dm_rs_raw, pso: dm_pso_raw, views: [0x100, 0x200, 0x300, 0x400, 0x500, 0x600] },
+                    work: DeferredWork::DirectMeshIndirect {
+                        rewrite: Rewrite { rs: rw_rs_raw, pso: rw_pso_raw, views: [(0, 1); 5], groups: 1 },
+                        block: blk_raw,
+                        before: D3D12_RESOURCE_STATE_COMMON,
+                        sig: 0x5160,
+                        max: 5,
+                        mesh_at: 80,
+                    },
+                },
+                _tp: None,
+                _mesh_pso: None,
+                _block: Some(blk_res),
+                raw_pso: 0x7100_D301,
+                kind: "DM",
+                size: [5, 0, 0],
+                indirect_input: None,
+            };
+            let dm_dir = DeferredDraw {
+                snap: DrawSnap {
+                    compute: None,
+                    mesh: StageBind { rs: dm_rs_raw, pso: dm_pso_raw, views: [0x180, 0x200, 0x300, 0x400, 0x500, 0x600] },
+                    work: DeferredWork::DirectMesh { dims: [128, 600, 1] },
+                },
+                _tp: None,
+                _mesh_pso: None,
+                _block: None,
+                raw_pso: 0x7100_D301,
+                kind: "DM",
+                size: [128, 600, 1],
+                indirect_input: None,
+            };
+
+            with(this, |s| {
+                assert!(s.batch_buf.is_none() && s.shared.is_none());
+                s.deferred.push(RunItem::Draw(dm_ind));
+                s.deferred.push(RunItem::Draw(dm_dir));
+            });
+            mark_deferring(this);
+            flush_two_pass(this, RunEnd::Call(26));
+
+            assert_eq!(list_h.fake.dispatch_calls.load(Ordering::SeqCst), 1, "1 rewrite dispatch");
+            assert_eq!(*list_h.fake.ei_calls.lock().unwrap(), vec![(0x5160, 5, blk_raw, 80)]);
+            assert_eq!(*list_h.fake.dm_dims.lock().unwrap(), vec![[128, 600, 1]]);
+            assert_eq!(*list_h.fake.native_psos.lock().unwrap(), vec![rw_pso_raw, dm_pso_raw]);
+            assert!(is_rt_ds_dirty(this), "DirectMesh indirect+direct draws must leave rt_ds_dirty set");
+            assert!(!take_chain_synced(this, serial), "pure DirectMesh run must not set CHAIN_SYNCED");
+            with(this, |s| {
+                assert!(s.batch_buf.is_none(), "pure DirectMesh list must allocate zero batch_buf");
+                assert!(s.shared.is_none(), "pure DirectMesh list must claim zero shared record buffer");
+                assert_eq!(s.batch_used, 0);
+                assert!(!s.batch_open, "pure DirectMesh flush must not flip batch_open");
+                assert!(s.record_open.is_none());
+                assert_eq!(s.pc_bound_pso, 0);
+            });
+
+            forget(this);
+            super::super::super::list_x::clear_segment_state(this as usize);
+            super::super::super::list_x::on_release(this as usize);
+        }
+        assert_eq!(blk_com.refs.load(Ordering::SeqCst), 1);
     }
 }
 
@@ -2548,7 +2879,7 @@ pub(super) unsafe fn defer_execute_indirect(this: *mut c_void, tp: &Arc<super::s
         std::mem::replace(&mut s.scratch_in_args, true)
     }));
     let work = DeferredWork::Indirect { rewrite, block: block_raw, before, companion: msig.companion_dispatch, sig, compute_at: at, mesh_at: at + msig.byte_stride as u64 };
-    push_deferred(this, DeferredDraw { snap: DrawSnap { compute, mesh, work }, _tp: tp.clone(), _mesh_pso: held_pso(pso), _block: Some(block), raw_pso, kind: tp.kind, size: [max, 0, 0], indirect_input: Some((src, (msig.byte_stride as usize).max(4), count)) });
+    push_deferred(this, DeferredDraw { snap: DrawSnap { compute: Some(compute), mesh, work }, _tp: Some(tp.clone()), _mesh_pso: held_pso(pso), _block: Some(block), raw_pso, kind: tp.kind, size: [max, 0, 0], indirect_input: Some((src, (msig.byte_stride as usize).max(4), count)) });
     true
 }
 

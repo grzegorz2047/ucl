@@ -13,7 +13,12 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn set_pipeline_state(this: *m
         super::super::pso_manifest::note_ready_compute(pso);
     }
     let deferring = DEFERRING_LISTS.load(Ordering::Relaxed) != 0 && DEFERRING.contains(this as usize);
-    match on_pipeline(deferring, deferring && super::super::real::two_pass_of(pso).is_some()) {
+    let can_queue = deferring && {
+        let resolved = super::super::pso_async::resolve(pso);
+        super::super::real::is_direct_mesh_exact(resolved)
+            || super::super::real::two_pass_of_exact(resolved).is_some()
+    };
+    match on_pipeline(deferring, can_queue) {
         OnPipeline::Queue => {
             let held = held_pso(pso);
             install_tracked_pipeline_state(this, pso, resolution.clone(), None);

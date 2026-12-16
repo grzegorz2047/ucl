@@ -728,6 +728,179 @@ pub(super) unsafe fn bind_abi_direct_mesh_borrowed(
     bind_abi_graphics_mode_borrowed(this, list, original, pso, AbiBindMode::DirectMesh, dims)
 }
 
+/// Snapshot a direct 1-pass `ms_6_6` + `ps_6_6` stage into unified memory (`io`, PS/MS argument
+/// tables, zeroed `res_at`) for deferred batch replay without recording any PC root/PSO calls or
+/// mutating `s.pc_root_gfx` / `s.pc_bound_pso`.
+pub(super) unsafe fn prepare_direct_mesh_stage(
+    this: *mut c_void,
+    pso: usize,
+    dims: Option<[u32; 3]>,
+) -> Result<StageBind, String> {
+    let Some(u) = crate::gpu::uma::get() else {
+        ensure_view_heap_cached(this);
+        return Err("no unified memory".into());
+    };
+    let first = match first_window(super::super::real::uma_window_va(0), u.shadowed()) {
+        Ok(v) => v,
+        Err(e) => {
+            ensure_view_heap_cached(this);
+            return Err(e);
+        }
+    };
+    let rs_raw = super::super::real::pso_root_signature_exact(pso)
+        .or_else(|| super::super::real::abi_rs_cached().map(|p| p as usize))
+        .ok_or("no UCL ABI root signature")?;
+    let rs_ptr = rs_raw as *mut c_void;
+    if ID3D12RootSignature::from_raw_borrowed(&rs_ptr).is_none() {
+        return Err("root signature".into());
+    }
+    if pso == 0 {
+        return Err("pipeline".into());
+    }
+    let check_va = super::super::va_checks::on();
+    let (win_vas, missing_mask) = resolve_abi_windows(u, first, check_va);
+    if missing_mask != 0 {
+        note_missing_abi_windows(u, first, missing_mask, super::super::va_checks::Site::AbiGfx, this as usize, pso);
+    }
+    let span = view_span();
+    let vw_gen = if span.1 != 0 { super::super::view_want::generation() } else { (0, 0) };
+    let any_superseded = super::super::placements::any_superseded();
+    let mut wanted_views = SmallU64::<16>::new();
+
+    struct LockedDirectMeshPrep {
+        io_at: usize,
+        res_at: usize,
+        note_shared_view_use: bool,
+        diag: Option<(Option<Arc<Layout>>, Vec<u8>)>,
+    }
+
+    let run_locked = |s: &mut State,
+                      set_heap: Option<super::super::list_x::EnsureViewHeapResult>,
+                      out_views: &mut SmallU64<16>|
+     -> Result<Option<LockedDirectMeshPrep>, usize> {
+        let shared_view_bound = match set_heap {
+            Some(res) => {
+                if res.cacheable {
+                    s.heap_bound = true;
+                    s.shared_view_bound = res.shared_view_bound;
+                }
+                res.shared_view_bound
+            }
+            None => {
+                if !s.heap_bound {
+                    return Ok(None);
+                }
+                s.shared_view_bound
+            }
+        };
+        let inline = s.layout_gfx.as_ref().map_or(0, |l| l.inline_gfx as usize).min(s.args_gfx.len());
+        let table_at = arena_table_for_gfx_slot(&mut s.cached_table_gfx, inline, &s.args_gfx, u, &mut s.arena, &mut s.uma)?;
+        let ms_inline = s.layout_gfx.as_ref().map_or(0, |l| l.inline_ms as usize).min(s.args_gfx.len());
+        let ms_table_at = arena_table_for_gfx_slot(&mut s.cached_table_ms, ms_inline, &s.args_gfx, u, &mut s.arena, &mut s.uma)?;
+        let io_bytes = crate::gpu::recomp::KERNEL_SGPRS * std::mem::size_of::<u32>();
+        let io_at = s.arena.take(u, io_bytes, 256, &mut s.uma).ok_or(io_bytes)? as usize;
+        let res_at = if s.cached_res_at != 0 {
+            s.cached_res_at
+        } else {
+            let p = s.arena.take(u, 256, 256, &mut s.uma).ok_or(256usize)? as usize;
+            std::ptr::write_bytes(p as *mut u8, 0, 256);
+            s.cached_res_at = p;
+            p
+        };
+        #[cfg(target_endian = "little")]
+        {
+            debug_assert_eq!(io_at % std::mem::align_of::<u32>(), 0);
+            let io = &mut *(io_at as *mut [u32; crate::gpu::recomp::KERNEL_SGPRS]);
+            io.fill(0);
+            fill_abi_io_into(io, s.layout_gfx.as_deref(), &s.args_gfx, table_at, true, None, u.base(), s.heaps, [0; 3], None, 0);
+            fill_direct_mesh_ms_io(io, s.layout_gfx.as_deref(), &s.args_gfx, ms_table_at, s.heaps, dims);
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            let mut io = prepared_abi_io(s.layout_gfx.as_deref(), &s.args_gfx, table_at, true, None, u.base(), s.heaps, [0; 3], None, 0);
+            fill_direct_mesh_ms_io(&mut io, s.layout_gfx.as_deref(), &s.args_gfx, ms_table_at, s.heaps, dims);
+            write_abi_io(&io, io_at as *mut u8);
+        }
+        collect_want_views_locked(s, true, span, vw_gen, super::super::view_want::Path::RootView, out_views);
+        let diag = (check_va || any_superseded).then(|| (s.layout_gfx.clone(), s.args_gfx.clone()));
+        let note_shared_view_use = shared_view_bound
+            && !s.shared_view_noted
+            && super::super::vram::srv_tracking_enabled();
+        if note_shared_view_use {
+            s.shared_view_noted = true;
+        }
+        Ok(Some(LockedDirectMeshPrep { io_at, res_at, note_shared_view_use, diag }))
+    };
+
+    let prep = match with(this, |s| run_locked(s, None, &mut wanted_views)) {
+        Ok(Some(prep)) => prep,
+        Ok(None) => {
+            let shared = super::super::list_x::ensure_view_heap(this);
+            match with(this, |s| run_locked(s, Some(shared), &mut wanted_views)) {
+                Ok(Some(prep)) => prep,
+                Ok(None) => unreachable!("prepare_direct_mesh_stage with Some(shared) always returns Some"),
+                Err(asked) => {
+                    note_arena_full(u, asked);
+                    return Err("unified memory is full".into());
+                }
+            }
+        }
+        Err(asked) => {
+            note_arena_full(u, asked);
+            return Err("unified memory is full".into());
+        }
+    };
+
+    if let Some((layout, args)) = prep.diag {
+        if check_va {
+            check_root_views(layout.as_deref(), &args, super::super::va_checks::Site::TranslatedRootAbi, this as usize, pso);
+        }
+        if any_superseded {
+            note_superseded_in_tables(u, layout.as_deref(), &args);
+        }
+    }
+    for &va in wanted_views.as_slice() {
+        super::super::view_want::want_with_gen(super::super::view_want::Path::RootView, va, ROOT_VIEW_BYTES, vw_gen);
+    }
+    let w0_base = u.base();
+    let w0_size = u.buffer_size(0);
+    let va = |p: usize| {
+        if first != 0 && p >= w0_base {
+            let off = p - w0_base;
+            if off < w0_size {
+                return first + off as u64;
+            }
+        }
+        match super::super::real::uma_va_of(p) {
+            Some(v) => v,
+            None => {
+                super::super::va_checks::note(
+                    super::super::va_checks::Site::AbiGfx,
+                    super::super::va_checks::Reason::IoFallback,
+                    || super::super::va_checks::Detail {
+                        console: p as u64,
+                        pc: first,
+                        bytes: 256,
+                        cover: super::super::va_checks::Cover::None,
+                        list: this as usize,
+                        label: super::super::va_checks::pso_label(pso),
+                        cause: None,
+                    },
+                );
+                first
+            }
+        }
+    };
+    if prep.note_shared_view_use {
+        super::super::list_x::note_shared_view_heap_use(this);
+    }
+    Ok(StageBind {
+        rs: rs_raw,
+        pso,
+        views: [va(prep.io_at), va(prep.res_at), win_vas[0], win_vas[1], win_vas[2], win_vas[3]],
+    })
+}
+
 unsafe fn bind_abi_graphics_mode_borrowed(
     this: *mut c_void,
     list: &ID3D12GraphicsCommandList,

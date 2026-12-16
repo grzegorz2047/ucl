@@ -20,31 +20,42 @@ fn snap(k: u64, indirect: Option<usize>) -> DrawSnap {
             mesh_at: k * 32 + 16,
         },
     };
-    DrawSnap { compute, mesh, work }
+    DrawSnap { compute: Some(compute), mesh, work }
 }
 
 /// What the unbatched path records for `d`, as `make_scaled_args_buffer`,
 /// `emit_two_pass_stage` and the PC calls after it record it (barriers left out).
 fn unbatched_commands(d: &DrawSnap) -> Vec<Cmd> {
     let mut v = Vec::new();
-    if let DeferredWork::Indirect { rewrite, .. } = d.work {
+    if let Some((rewrite, _, _)) = d.work.rewrite_block() {
         v.extend([Cmd::ComputeRs(rewrite.rs), Cmd::Pso(rewrite.pso)]);
         v.extend(rewrite.views.iter().map(|&(s, va)| Cmd::ComputeView(s, va)));
         v.push(Cmd::Dispatch(rewrite.groups));
     }
-    v.push(Cmd::ComputeRs(d.compute.rs));
-    v.extend(d.compute.views.iter().enumerate().map(|(k, &va)| Cmd::ComputeView(k as u32, va)));
-    v.push(Cmd::Pso(d.compute.pso));
-    v.push(match d.work {
-        DeferredWork::Mesh { groups, .. } => Cmd::Dispatch(groups),
-        DeferredWork::Indirect { block, companion, compute_at, .. } => Cmd::Indirect(companion, block, compute_at),
-    });
+    if let Some(compute) = d.compute {
+        v.push(Cmd::ComputeRs(compute.rs));
+        v.extend(compute.views.iter().enumerate().map(|(k, &va)| Cmd::ComputeView(k as u32, va)));
+        v.push(Cmd::Pso(compute.pso));
+        v.push(match d.work {
+            DeferredWork::Mesh { groups, .. } => Cmd::Dispatch(groups),
+            DeferredWork::Indirect { block, companion, compute_at, .. } => {
+                Cmd::Indirect { sig: companion, max: 1, buf: block, at: compute_at, graphics: false }
+            }
+            DeferredWork::DirectMesh { .. } | DeferredWork::DirectMeshIndirect { .. } => unreachable!(),
+        });
+    }
     v.push(Cmd::GraphicsRs(d.mesh.rs));
     v.extend(d.mesh.views.iter().enumerate().map(|(k, &va)| Cmd::GraphicsView(k as u32, va)));
     v.push(Cmd::Pso(d.mesh.pso));
     v.push(match d.work {
-        DeferredWork::Mesh { mesh_groups, .. } => Cmd::DispatchMesh(mesh_groups),
-        DeferredWork::Indirect { block, sig, mesh_at, .. } => Cmd::Indirect(sig, block, mesh_at),
+        DeferredWork::Mesh { mesh_groups, .. } => Cmd::DispatchMesh([mesh_groups, 1, 1]),
+        DeferredWork::Indirect { block, sig, mesh_at, .. } => {
+            Cmd::Indirect { sig, max: 1, buf: block, at: mesh_at, graphics: true }
+        }
+        DeferredWork::DirectMesh { dims } => Cmd::DispatchMesh(dims),
+        DeferredWork::DirectMeshIndirect { block, sig, max, mesh_at, .. } => {
+            Cmd::Indirect { sig, max, buf: block, at: mesh_at, graphics: true }
+        }
     });
     v
 }
@@ -56,7 +67,9 @@ fn steps(draws: &[DrawSnap]) -> Vec<Step> {
 /// `snap` with the pipeline pair `pipe` (its compute pass's and mesh pass's PC pipelines).
 fn snap_on(k: u64, pipe: usize, indirect: Option<usize>) -> DrawSnap {
     let mut d = snap(k, indirect);
-    d.compute.pso += pipe * 0x10;
+    if let Some(c) = d.compute.as_mut() {
+        c.pso += pipe * 0x10;
+    }
     d.mesh.pso += pipe * 0x10;
     d
 }
@@ -96,11 +109,11 @@ fn a_run_goes_on_across_pipeline_sets_in_the_titles_order() {
         }
     }
     // the mesh passes and the pipeline sets: the same calls with the same state, in order
-    let mesh_side = |c: &[Call]| -> Vec<Call> { c.iter().filter(|x| matches!(x.call, Cmd::Bind(_) | Cmd::DispatchMesh(_) | Cmd::Indirect(0xD1, ..))).cloned().collect() };
+    let mesh_side = |c: &[Call]| -> Vec<Call> { c.iter().filter(|x| matches!(x.call, Cmd::Bind(_) | Cmd::DispatchMesh(_) | Cmd::Indirect { graphics: true, .. })).cloned().collect() };
     assert_eq!(mesh_side(&batched), mesh_side(&alone));
     assert_eq!(mesh_side(&batched).iter().map(|x| matches!(x.call, Cmd::Bind(_))).collect::<Vec<_>>(), [false, false, true, false, false, true, false]);
     // the compute passes and rewrites: each with its draw's pipeline, root signature, views
-    let compute_side = |c: &[Call]| -> Vec<Call> { c.iter().filter(|x| matches!(x.call, Cmd::Dispatch(_) | Cmd::Indirect(0xD0, ..))).cloned().collect() };
+    let compute_side = |c: &[Call]| -> Vec<Call> { c.iter().filter(|x| matches!(x.call, Cmd::Dispatch(_) | Cmd::Indirect { graphics: false, .. })).cloned().collect() };
     let (mut got, mut want) = (compute_side(&batched), compute_side(&alone));
     got.sort_by_key(|x| (x.pso, format!("{:?}", x.call)));
     want.sort_by_key(|x| (x.pso, format!("{:?}", x.call)));
@@ -111,7 +124,7 @@ fn a_run_goes_on_across_pipeline_sets_in_the_titles_order() {
     for (i, c) in cmds.iter().enumerate() {
         if matches!(c, Cmd::Bind(_)) {
             let next_pso = cmds[i..].iter().position(|c| matches!(c, Cmd::Pso(_))).unwrap();
-            let next_call = cmds[i..].iter().position(|c| matches!(c, Cmd::DispatchMesh(_) | Cmd::Indirect(..))).unwrap();
+            let next_call = cmds[i..].iter().position(|c| matches!(c, Cmd::DispatchMesh(_) | Cmd::Indirect { .. })).unwrap();
             assert!(next_pso < next_call, "the mesh pass after a set binds its own pipeline");
         }
     }
@@ -169,7 +182,7 @@ fn state_sets_in_a_run_come_between_the_mesh_passes_in_the_titles_order() {
     };
     let mesh_side = |c: &[Cmd]| -> Vec<Cmd> {
         c.iter()
-            .filter(|x| is_state(x) || matches!(x, Cmd::DispatchMesh(_) | Cmd::Indirect(0xD1, ..)))
+            .filter(|x| is_state(x) || matches!(x, Cmd::DispatchMesh(_) | Cmd::Indirect { graphics: true, .. }))
             .cloned()
             .collect()
     };
@@ -222,7 +235,7 @@ fn set_descriptor_heaps_between_deferred_draws_records_the_run_first() {
 fn dummy_draw() -> DeferredDraw {
     DeferredDraw {
         snap: snap(0, None),
-        _tp: Arc::new(super::super::super::real::TwoPassPso { feedback_generation: Default::default(), compute: 0, compute_hash: 0, compute_rs: 0, mesh_rs: 0, record: Default::default(), mesh_groups_per_record: 1, draw: Default::default(), kind: "MS" }),
+        _tp: Some(Arc::new(super::super::super::real::TwoPassPso { feedback_generation: Default::default(), compute: 0, compute_hash: 0, compute_rs: 0, mesh_rs: 0, record: Default::default(), mesh_groups_per_record: 1, draw: Default::default(), kind: "MS" })),
         _mesh_pso: None,
         _block: None,
         raw_pso: 0,
@@ -246,8 +259,9 @@ fn a_run_of_deferred_draws_records_its_compute_passes_then_one_barrier_then_its_
     for (i, d) in draws.iter().enumerate() {
         // Draw 0 sets all 6 root UAVs; subsequent draws with the same root signature skip
         // unchanged UMA window slots `u2..u5` and only update `u0` (io) and `u1` (records).
-        let slots = if i == 0 { 0..d.compute.views.len() } else { 0..2 };
-        want.extend(slots.map(|k| Cmd::ComputeView(k as u32, d.compute.views[k])));
+        let compute = d.compute.unwrap();
+        let slots = if i == 0 { 0..compute.views.len() } else { 0..2 };
+        want.extend(slots.map(|k| Cmd::ComputeView(k as u32, compute.views[k])));
         let DeferredWork::Mesh { groups, .. } = d.work else { unreachable!() };
         want.push(Cmd::Dispatch(groups));
     }
@@ -260,7 +274,7 @@ fn a_run_of_deferred_draws_records_its_compute_passes_then_one_barrier_then_its_
         let slots = if i == 0 { 0..d.mesh.views.len() } else { 0..2 };
         want.extend(slots.map(|k| Cmd::GraphicsView(k as u32, d.mesh.views[k])));
         let DeferredWork::Mesh { mesh_groups, .. } = d.work else { unreachable!() };
-        want.extend([Cmd::DispatchMesh(mesh_groups), Cmd::TimesEnd]);
+        want.extend([Cmd::DispatchMesh([mesh_groups, 1, 1]), Cmd::TimesEnd]);
     }
     assert_eq!(cmds, want);
     let barriers = |c: &[Cmd]| c.iter().filter(|c| matches!(c, Cmd::Barriers { .. })).count();
@@ -298,7 +312,7 @@ fn a_run_of_deferred_execute_indirects_rewrites_every_argument_first() {
     // three rewrites, four compute passes, four mesh passes, in that order
     let kinds: Vec<u8> = c.iter().map(|x| if x.pso == 0xE1 { 0 } else if x.pso == 0xC1 { 1 } else { 2 }).collect();
     assert_eq!(kinds, [0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2]);
-    assert!(at(barriers[1]) > at(&Cmd::Dispatch(1)) && at(barriers[1]) < at(&Cmd::Indirect(0xD0, 0xB1, 0)));
+    assert!(at(barriers[1]) > at(&Cmd::Dispatch(1)) && at(barriers[1]) < at(&Cmd::Indirect { sig: 0xD0, max: 1, buf: 0xB1, at: 0, graphics: false }));
 }
 
 /// Each draw of a run runs every call – the rewrite, the compute pass, the mesh pass – with the
@@ -399,7 +413,7 @@ fn a_recording_that_ends_drops_its_deferred_draws() {
     let list = 0x7500_0031usize as *mut c_void;
     let draw = || DeferredDraw {
         snap: snap(0, None),
-        _tp: Arc::new(super::super::super::real::TwoPassPso { feedback_generation: Default::default(), compute: 0, compute_hash: 0, compute_rs: 0, mesh_rs: 0, record: Default::default(), mesh_groups_per_record: 1, draw: Default::default(), kind: "MS" }),
+        _tp: Some(Arc::new(super::super::super::real::TwoPassPso { feedback_generation: Default::default(), compute: 0, compute_hash: 0, compute_rs: 0, mesh_rs: 0, record: Default::default(), mesh_groups_per_record: 1, draw: Default::default(), kind: "MS" })),
         _mesh_pso: None,
         _block: None,
         raw_pso: 0,
@@ -824,8 +838,17 @@ fn emit_commands_and_resource_barriers_route_global_uav_through_enhanced_barrier
             );
             clear_rt_ds_dirty(direct_ptr);
 
-            // (b) Cmd::Barriers { all: true } without transitions: enhanced global only, 0 legacy calls.
+            // (b) Cmd::Barriers { all: true } without transitions: elided right after (a) with
+            //     zero intervening GPU work, then emits cleanly once dirtied again (0 legacy calls).
             let cmd_no_tr = [Cmd::Barriers { all: true, uavs: vec![], transitions: vec![] }];
+            emit_commands(direct_ptr, direct_list, &cmd_no_tr, &[], &[], None);
+            assert!(
+                spy_events.lock().unwrap().is_empty(),
+                "repeat Barrier-1 global immediately after subsuming global barrier must elide cleanly"
+            );
+            assert_eq!(take_legacy(&direct_obj), (0, vec![]));
+
+            mark_uav_dirty(direct_ptr);
             emit_commands(direct_ptr, direct_list, &cmd_no_tr, &[], &[], None);
             let events = std::mem::take(&mut *spy_events.lock().unwrap());
             assert_eq!(events.len(), 1);
@@ -946,4 +969,336 @@ fn emit_commands_and_resource_barriers_route_global_uav_through_enhanced_barrier
     forget(direct_ptr);
     forget(comp_ptr);
     assert_eq!(res_obj.refs.load(Ordering::SeqCst), 1, "FakeRes COM refcount must stay balanced");
+}
+
+fn direct_mesh_snap(k: u64, pipe: usize, indirect: Option<(usize, u32)>) -> DrawSnap {
+    let w = [0x5000_0000, 0x5100_0000, 0x5200_0000, 0x5300_0000];
+    let mesh = StageBind {
+        rs: 0xAA0,
+        pso: 0xAA1 + pipe * 0x10,
+        // All DirectMesh draws on a list share the single cached zeroed dummy `u1` (`0x4000_0000`).
+        views: [0x4400_0000 + k * 0x200, 0x4000_0000, w[0], w[1], w[2], w[3]],
+    };
+    let work = match indirect {
+        None => DeferredWork::DirectMesh { dims: [64 + k as u32, 2, 1] },
+        Some((block, max)) => DeferredWork::DirectMeshIndirect {
+            rewrite: Rewrite {
+                rs: 0xE0,
+                pso: 0xE1,
+                views: [
+                    (0, 0x4500_0000 + k * 0x100),
+                    (1, 0x4500_0000 + k * 0x100),
+                    (2, 0x4600_0000 + k * 64),
+                    (3, 0x8000 + k * 128),
+                    (4, 0x4500_0000 + k * 0x100),
+                ],
+                groups: max.div_ceil(64),
+            },
+            block,
+            before: D3D12_RESOURCE_STATE_COMMON,
+            sig: 0xD2,
+            max,
+            mesh_at: k * 128 + (max as u64) * 16,
+        },
+    };
+    DrawSnap { compute: None, mesh, work }
+}
+
+#[test]
+fn direct_mesh_pure_indirect_batch_skips_records_and_phase2_compute() {
+    use D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT as ARGS;
+    use D3D12_RESOURCE_STATE_UNORDERED_ACCESS as UAV;
+
+    // 1. defer_check_direct_mesh permits max >= 1 and rejects 0 / non-direct / capture / off.
+    let direct = Some(D3D12_COMMAND_LIST_TYPE_DIRECT);
+    for commands in [1u32, 4, 64] {
+        assert_eq!(defer_check_direct_mesh(true, direct, false, commands), Ok(()));
+    }
+    assert_eq!(defer_check_direct_mesh(true, direct, false, 0), Err(NoDefer::Commands));
+    assert_eq!(defer_check_direct_mesh(false, direct, false, 4), Err(NoDefer::Off));
+    assert_eq!(defer_check_direct_mesh(true, Some(D3D12_COMMAND_LIST_TYPE_COMPUTE), false, 4), Err(NoDefer::NotDirect));
+    assert_eq!(defer_check_direct_mesh(true, direct, true, 4), Err(NoDefer::Capture));
+
+    // 2. Pure DirectMesh indirect run of N=5 draws with max=4 > 1 spanning 2 blocks:
+    //    only 2 barrier commands (zero `records` barrier even with `open=true, records=0`),
+    //    zero Phase-2 compute draws, `ComputeRs`/`Pso`/`GraphicsRs` set once.
+    let mut draws: Vec<DrawSnap> = (0..5)
+        .map(|k| direct_mesh_snap(k, 0, Some((if k < 3 { 0xB1 } else { 0xB2 }, 4))))
+        .collect();
+    // Draw 1 reuses block 0xB1 with `before = ARGS`; Draw 0's `before = COMMON` must win.
+    if let DeferredWork::DirectMeshIndirect { before, .. } = &mut draws[1].work {
+        *before = ARGS;
+    }
+    let cmds = batch_commands_with(&steps(&draws), 0, true, true, None);
+    let barriers: Vec<&Cmd> = cmds.iter().filter(|c| matches!(c, Cmd::Barriers { .. })).collect();
+    assert_eq!(
+        barriers,
+        [
+            &Cmd::Barriers {
+                all: true,
+                uavs: vec![],
+                transitions: vec![
+                    (0xB1, D3D12_RESOURCE_STATE_COMMON, UAV),
+                    (0xB2, D3D12_RESOURCE_STATE_COMMON, UAV),
+                ],
+            },
+            &Cmd::Barriers {
+                all: false,
+                uavs: vec![],
+                transitions: vec![(0xB1, UAV, ARGS), (0xB2, UAV, ARGS)],
+            },
+        ],
+        "pure DirectMesh indirect batch must emit ONLY 2 barriers and ZERO records barrier"
+    );
+    assert_eq!(cmds.iter().filter(|c| matches!(c, Cmd::ComputeRs(_))).count(), 1);
+    assert_eq!(cmds.iter().filter(|c| matches!(c, Cmd::GraphicsRs(_))).count(), 1);
+    assert_eq!(cmds.iter().filter(|c| matches!(c, Cmd::Pso(0xE1))).count(), 1);
+    assert_eq!(cmds.iter().filter(|c| matches!(c, Cmd::Pso(0xAA1))).count(), 1);
+    assert_eq!(cmds.iter().filter(|c| matches!(c, Cmd::Dispatch(_))).count(), 5);
+    assert_eq!(
+        cmds.iter().filter(|c| matches!(c, Cmd::Indirect { graphics: false, .. })).count(),
+        0,
+        "pure DirectMesh batch must emit ZERO Phase-2 compute indirects"
+    );
+    let gfx_indirects: Vec<u32> = cmds
+        .iter()
+        .filter_map(|c| match *c {
+            Cmd::Indirect { max, graphics: true, .. } => Some(max),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(gfx_indirects, vec![4, 4, 4, 4, 4]);
+    // GraphicsView u0 changes every draw (5 times), while shared u1..u5 are set ONLY once (draw 0).
+    assert_eq!(cmds.iter().filter(|c| matches!(c, Cmd::GraphicsView(0, _))).count(), 5);
+    for slot in 1..6u32 {
+        assert_eq!(cmds.iter().filter(|c| matches!(c, Cmd::GraphicsView(s, _) if *s == slot)).count(), 1);
+    }
+
+    // 3. SetPipelineState to a DirectMesh PSO queues `RunItem::Bind` without shattering the run.
+    let list = 0x7500_00D1usize as *mut c_void;
+    let dm_pso = 0x7C00_00D1usize;
+    real::register_direct_mesh_for_test(dm_pso);
+    with(list, |s| s.deferred.push(RunItem::Draw(dummy_draw())));
+    mark_deferring(list);
+    unsafe { set_pipeline_state(list, dm_pso as *mut c_void) };
+    assert_eq!(with(list, |s| s.pso), dm_pso);
+    assert_eq!(
+        with(list, |s| s.deferred.iter().map(RunItem::step).collect::<Vec<_>>()),
+        [Step::Draw(snap(0, None)), Step::Bind(dm_pso)]
+    );
+    assert!(DEFERRING.contains(list as usize), "DirectMesh PSO must keep deferred run alive");
+    forget(list);
+}
+
+#[test]
+fn mixed_two_pass_and_direct_mesh_run_preserves_order_and_batches_rewrites() {
+    use D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT as ARGS;
+    use D3D12_RESOURCE_STATE_UNORDERED_ACCESS as UAV;
+
+    let (dm_pso, tp_pso) = (0x7D01usize, 0x7D02usize);
+    let mut dm_ind0 = direct_mesh_snap(1, 0, Some((0xB1, 3)));
+    if let DeferredWork::DirectMeshIndirect { before, .. } = &mut dm_ind0.work {
+        *before = ARGS;
+    }
+    let dm_dir = direct_mesh_snap(2, 0, None);
+    let dm_ind1 = direct_mesh_snap(4, 1, Some((0xB2, 2)));
+    let run = vec![
+        Step::Draw(snap_on(0, 0, Some(0xB1))),
+        Step::Bind(dm_pso),
+        Step::Draw(dm_ind0),
+        Step::Draw(dm_dir),
+        Step::Bind(tp_pso),
+        Step::Draw(snap_on(3, 0, None)),
+        Step::Bind(dm_pso),
+        Step::Draw(dm_ind1),
+    ];
+
+    let cmds = batch_commands(&run, 0x900, false);
+    let barriers: Vec<&Cmd> = cmds.iter().filter(|c| matches!(c, Cmd::Barriers { .. })).collect();
+    assert_eq!(
+        barriers,
+        [
+            &Cmd::Barriers {
+                all: true,
+                uavs: vec![],
+                transitions: vec![
+                    (0xB1, D3D12_RESOURCE_STATE_COMMON, UAV),
+                    (0xB2, D3D12_RESOURCE_STATE_COMMON, UAV),
+                ],
+            },
+            &Cmd::Barriers {
+                all: false,
+                uavs: vec![],
+                transitions: vec![(0xB1, UAV, ARGS), (0xB2, UAV, ARGS)],
+            },
+            &Cmd::Barriers {
+                all: false,
+                uavs: vec![0x900],
+                transitions: vec![],
+            },
+        ],
+        "mixed run must emit 1 global+block barrier, 1 block UAV->ARGS barrier, and 1 records barrier"
+    );
+
+    let batched = calls(&cmds);
+    let mut alone = Vec::new();
+    for s in &run {
+        match s {
+            Step::Bind(p) => alone.push(calls(&[Cmd::Bind(*p)])[0].clone()),
+            Step::Draw(d) => alone.extend(calls(&unbatched_commands(d))),
+            _ => unreachable!(),
+        }
+    }
+    let mesh_side = |c: &[Call]| -> Vec<Call> {
+        c.iter()
+            .filter(|x| matches!(x.call, Cmd::Bind(_) | Cmd::DispatchMesh(_) | Cmd::Indirect { graphics: true, .. }))
+            .cloned()
+            .collect()
+    };
+    assert_eq!(mesh_side(&batched), mesh_side(&alone), "Phase 3 must preserve exact title order and state");
+
+    // Phase 1 rewrites (3 indirect draws: 1 TwoPass + 2 DirectMeshIndirect) precede Phase 2
+    // compute passes (2 TwoPass draws only: 1 Indirect + 1 Mesh).
+    let compute_side: Vec<Call> = batched
+        .iter()
+        .filter(|x| matches!(x.call, Cmd::Dispatch(_) | Cmd::Indirect { graphics: false, .. }))
+        .cloned()
+        .collect();
+    assert_eq!(compute_side.len(), 5, "3 rewrites + 2 TwoPass compute passes (0 for DirectMesh)");
+    assert!(compute_side[..3].iter().all(|c| c.pso == 0xE1), "all 3 rewrites run together in Phase 1");
+    assert!(compute_side[3..].iter().all(|c| c.pso == 0xC1), "only 2 TwoPass compute passes run in Phase 2");
+    assert_eq!(cmds.iter().filter(|c| matches!(c, Cmd::ComputeRs(0xE0))).count(), 1);
+}
+
+#[test]
+fn clean_barrier1_global_elision_after_slot146_enh_on_and_off() {
+    use super::super::super::barrier_stats;
+    use super::super::super::list_x::enhanced_barriers;
+    use std::sync::atomic::AtomicUsize;
+
+    #[repr(C)]
+    struct FakeRes {
+        vt: *const usize,
+        refs: AtomicUsize,
+    }
+    unsafe extern "system" fn res_add_ref(this: *mut c_void) -> u32 {
+        (*(this as *const FakeRes)).refs.fetch_add(1, Ordering::SeqCst) as u32 + 1
+    }
+    unsafe extern "system" fn res_release(this: *mut c_void) -> u32 {
+        (*(this as *const FakeRes)).refs.fetch_sub(1, Ordering::SeqCst) as u32 - 1
+    }
+
+    #[repr(C)]
+    struct FakeList {
+        vt: *const usize,
+        legacy_uav_nulls: AtomicUsize,
+        legacy_transitions: AtomicUsize,
+    }
+    unsafe extern "system" fn list_get_type(_: *mut c_void) -> D3D12_COMMAND_LIST_TYPE {
+        D3D12_COMMAND_LIST_TYPE_DIRECT
+    }
+    unsafe extern "system" fn list_rb(this: *mut c_void, n: u32, p: *const D3D12_RESOURCE_BARRIER) {
+        let obj = &*(this as *const FakeList);
+        for b in std::slice::from_raw_parts(p, n as usize) {
+            if b.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV {
+                let raw = (&*(*b.Anonymous.UAV).pResource as *const Option<ID3D12Resource>).cast::<usize>().read();
+                if raw == 0 {
+                    obj.legacy_uav_nulls.fetch_add(1, Ordering::SeqCst);
+                }
+            } else if b.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION {
+                obj.legacy_transitions.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    let mut res_vt = Box::new([0usize; 16]);
+    res_vt[1] = res_add_ref as usize;
+    res_vt[2] = res_release as usize;
+    let res_obj = Box::new(FakeRes { vt: res_vt.as_ptr(), refs: AtomicUsize::new(1) });
+    let blk_raw = &*res_obj as *const FakeRes as usize;
+
+    let mut orig_vt = Box::new([0usize; 82]);
+    orig_vt[8] = list_get_type as usize;
+    orig_vt[26] = list_rb as usize;
+    let mut ext_vt = Box::new([0usize; 83]);
+    ext_vt[0] = orig_vt.as_ptr() as usize;
+    ext_vt[1..].copy_from_slice(&orig_vt[..]);
+    let list_obj = Box::new(FakeList {
+        vt: unsafe { ext_vt.as_ptr().add(1) },
+        legacy_uav_nulls: AtomicUsize::new(0),
+        legacy_transitions: AtomicUsize::new(0),
+    });
+    let list_ptr = &*list_obj as *const FakeList as *mut c_void;
+    forget(list_ptr);
+
+    let globals = Arc::new(Mutex::new(Vec::<D3D12_GLOBAL_BARRIER>::new()));
+    let globals_cb = globals.clone();
+    let _spy = enhanced_barriers::set_barrier_spy_for_test(move |_list, groups| {
+        let mut out = globals_cb.lock().unwrap();
+        for g in groups {
+            if g.Type == D3D12_BARRIER_TYPE_GLOBAL && g.NumBarriers > 0 {
+                out.push(unsafe { *g.Anonymous.pGlobalBarriers });
+            }
+        }
+        true
+    });
+
+    let barrier1 = [Cmd::Barriers {
+        all: true,
+        uavs: vec![],
+        transitions: vec![(blk_raw, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)],
+    }];
+
+    unsafe {
+        let list = ID3D12GraphicsCommandList::from_raw_borrowed(&list_ptr).unwrap();
+        let _elide_on = barrier_stats::set_elide_clean_uav_barriers_for_test(true);
+
+        // 1. ENH=1: immediately after #146 full_global_barrier() (no premature mark_rt_ds_dirty!),
+        //    Barrier 1 elides its global barrier while still emitting the block transition.
+        {
+            let _on = enhanced_barriers::set_enhanced_barriers_for_test(Some(true));
+            let full_gb = enhanced_barriers::full_global_barrier();
+            clear_uav_dirty(list_ptr);
+            note_last_global_barrier(list_ptr, &full_gb);
+            list_obj.legacy_uav_nulls.store(0, Ordering::SeqCst);
+            list_obj.legacy_transitions.store(0, Ordering::SeqCst);
+            emit_commands(list_ptr, list, &barrier1, &[], &[], None);
+            assert!(globals.lock().unwrap().is_empty(), "subsuming #146 full global must elide Barrier-1 global");
+            assert_eq!(list_obj.legacy_uav_nulls.load(Ordering::SeqCst), 0);
+            assert_eq!(list_obj.legacy_transitions.load(Ordering::SeqCst), 1);
+
+            // Narrow non-subsuming #146 global barrier MUST NOT elide Barrier-1 global.
+            let narrow = enhanced_barriers::split_chain_inter_piece_barrier();
+            note_last_global_barrier(list_ptr, &narrow);
+            emit_commands(list_ptr, list, &barrier1, &[], &[], None);
+            assert_eq!(std::mem::take(&mut *globals.lock().unwrap()).len(), 1);
+            assert_eq!(list_obj.legacy_transitions.load(Ordering::SeqCst), 2);
+
+            // Marking rt_ds_dirty invalidates last_global_barrier so Barrier 1 emits again.
+            mark_rt_ds_dirty(list_ptr);
+            emit_commands(list_ptr, list, &barrier1, &[], &[], None);
+            assert_eq!(std::mem::take(&mut *globals.lock().unwrap()).len(), 1);
+            assert_eq!(list_obj.legacy_transitions.load(Ordering::SeqCst), 3);
+        }
+
+        // 2. ENH=0: clean list (`!is_uma_uav_dirty`) elides legacy UAV(NULL) while keeping block transition;
+        //    dirty list emits both UAV(NULL) and block transition.
+        {
+            let _off = enhanced_barriers::set_enhanced_barriers_for_test(Some(false));
+            clear_after_legacy_uav_barrier(list_ptr);
+            list_obj.legacy_uav_nulls.store(0, Ordering::SeqCst);
+            list_obj.legacy_transitions.store(0, Ordering::SeqCst);
+            emit_commands(list_ptr, list, &barrier1, &[], &[], None);
+            assert_eq!(list_obj.legacy_uav_nulls.load(Ordering::SeqCst), 0, "clean ENH=0 list must elide UAV(NULL)");
+            assert_eq!(list_obj.legacy_transitions.load(Ordering::SeqCst), 1);
+
+            mark_rt_ds_dirty(list_ptr);
+            emit_commands(list_ptr, list, &barrier1, &[], &[], None);
+            assert_eq!(list_obj.legacy_uav_nulls.load(Ordering::SeqCst), 1, "dirty ENH=0 list must emit UAV(NULL)");
+            assert_eq!(list_obj.legacy_transitions.load(Ordering::SeqCst), 2);
+        }
+    }
+
+    forget(list_ptr);
+    assert_eq!(res_obj.refs.load(Ordering::SeqCst), 1);
 }

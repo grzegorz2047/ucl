@@ -271,7 +271,8 @@ pub(super) use memory_ops::{
 mod copies;
 use copies::*;
 pub(super) use copies::{
-    clear_depth_stencil_x, clear_pending_direct_console_buf_write, clear_uav_float_x,
+    can_elide_subsumed_global_barrier, clear_depth_stencil_x,
+    clear_pending_direct_console_buf_write, clear_uav_float_x,
     clear_uav_uint_x, copy_buffer_region_x, copy_resource_flags_x, copy_resource_x,
     copy_texture_region_flags_x, copy_texture_region_x, dma_close_x, flush_cache_range_x,
     flush_pipeline_x, has_pending_direct_console_buf_write_to,

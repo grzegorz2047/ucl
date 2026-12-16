@@ -149,11 +149,6 @@ unsafe fn execute_indirect_snapshot(
         }
     }
     super::super::submit_markers::note_op(this, super::super::submit_markers::OpKind::ExecuteIndirect);
-    if dispatches {
-        mark_uav_dirty(this);
-    } else {
-        mark_rt_ds_dirty(this);
-    }
     let Some((pso, bound_unbuilt)) = resolve_indirect_pipeline(this as usize, raw_pso, resolution) else {
         ei_work(this, dispatches, super::super::targets::SKIPPED);
         count_indirect_skip(dispatches);
@@ -178,13 +173,10 @@ unsafe fn execute_indirect_snapshot(
                 }
                 return;
             };
-            flush_two_pass(this, RunEnd::Draw);
-            let Some(list) = ID3D12GraphicsCommandList::from_raw_borrowed(&this) else { return };
-            super::super::gpu_times::before(this, pso, super::super::gpu_times::Kind::DirectMesh, [max, 0, 0], true);
-            let run = (|| -> Result<(), String> {
-                if max == 0 || args == 0 {
-                    return Ok(());
-                }
+            if max == 0 || args == 0 {
+                return;
+            }
+            let validated = (|| -> Result<(usize, u32, Option<usize>), String> {
                 let Some((src, n)) = commands_at else {
                     return Err(format!("its arguments are not in a console buffer in unified memory (buffer {args:#x} + {args_off_title:#x}, {max} commands of {} B)", msig.byte_stride));
                 };
@@ -195,18 +187,41 @@ unsafe fn execute_indirect_snapshot(
                 if fits < max {
                     note_clamped_indirect(max, fits, n);
                 }
-                let max = fits;
-                let commands = max as usize * msig.byte_stride as usize;
                 let count = match (count_buf, count_at) {
                     (0, _) => None,
                     (_, Some(p)) => Some(p),
                     _ => return Err("its count is not in a console buffer in unified memory".into()),
                 };
+                Ok((src, fits, count))
+            })();
+            let (src, max, count_ptr) = match validated {
+                Ok(v) => v,
+                Err(e) => {
+                    ei_work(this, false, super::super::targets::SKIPPED);
+                    count(DRAWS_SKIPPED);
+                    if let Some(n) = indirect_skip_to_log(&e) {
+                        crate::xlog_warn!(
+                            "D3D12.X: direct 1-pass mesh ExecuteIndirect skipped: {e} ({n} for this reason so far)"
+                        );
+                    }
+                    return;
+                }
+            };
+            if two_pass_defer()
+                && defer_direct_mesh_indirect(this, pso, raw_pso, sig, msig, max, src, count_ptr)
+            {
+                return;
+            }
+            flush_two_pass(this, RunEnd::Draw);
+            let Some(list) = ID3D12GraphicsCommandList::from_raw_borrowed(&this) else { return };
+            super::super::gpu_times::before(this, pso, super::super::gpu_times::Kind::DirectMesh, [max, 0, 0], true);
+            let run = (|| -> Result<(), String> {
+                let commands = max as usize * msig.byte_stride as usize;
                 let batch = two_pass_batch();
                 // Flatten `(x, y, z)` indirect dispatch grids into `(x * y * z, 1, 1)` on the GPU
                 // so Y/Z planes never alias `v5` (`direct_mesh_init` cannot observe dynamic `SV_NumWorkgroups`).
                 let (scaled, at, _scale) = make_scaled_args_buffer(
-                    this, list, src, count, max, msig.byte_stride, msig.mesh_offset, 1, 65_535, 0, batch, None, 0,
+                    this, list, src, count_ptr, max, msig.byte_stride, msig.mesh_offset, 1, 65_535, 0, batch, None, 0,
                 )?;
                 let bind = bind_abi_direct_mesh_borrowed(this, list, raw_pso, pso, None);
                 if bind.is_ok() {
@@ -682,6 +697,11 @@ unsafe fn execute_indirect_snapshot(
         fresh_indirect_arguments(this, || {
             stamp_plain_indirect(this, "pc pipeline", max, args, args_off, count_buf != 0, pso, 0, false);
             note_plain_indirect(this, "pc pipeline", sig, signature, max, args, args_off, count_buf, count_off, commands_at, pso, pso, [0; 6]);
+            if dispatches {
+                mark_uav_dirty(this);
+            } else {
+                mark_rt_ds_dirty(this);
+            }
             pc(this, sig, max, args, args_off, count_buf, count_off);
         });
         if dispatches && signature.root_changes() {
@@ -750,6 +770,7 @@ unsafe fn execute_indirect_snapshot(
         });
         match chained {
             Ok(Indirect::Ran) => {
+                mark_uav_dirty(this);
                 if super::super::tiny_uav_probe::recording() {
                     let (layout, args_bytes, view_heap) = with(this, |s| (s.layout.clone(), s.args.clone(), s.heaps[0]));
                     super::super::tiny_uav_probe::after_compute_dispatch(
@@ -878,6 +899,11 @@ unsafe fn execute_indirect_snapshot(
                     fresh_indirect_arguments(this, || {
                         stamp_plain_indirect(this, "clamped", max, from, at, count_buf != 0, bound_pso, cs_hash, has_whole);
                         note_plain_indirect(this, "clamped", sig, signature, max, from, at, count_buf, count_off, commands_at, bound_pso, pso, b.views);
+                        if dispatches {
+                            mark_uav_dirty(this);
+                        } else {
+                            mark_rt_ds_dirty(this);
+                        }
                         pc(this, sig, max, from, at, count_buf, count_off);
                     });
                     super::super::clamp::done(list);
@@ -887,12 +913,22 @@ unsafe fn execute_indirect_snapshot(
                     c.run(this, |buffer, off| {
                         stamp_plain_indirect(this, "guard", 1, buffer, off, false, bound_pso, cs_hash, has_whole);
                         note_plain_indirect(this, "guard", sig, signature, 1, buffer, off, 0, 0, commands_at, bound_pso, pso, b.views);
+                        if dispatches {
+                            mark_uav_dirty(this);
+                        } else {
+                            mark_rt_ds_dirty(this);
+                        }
                         pc(this, sig, 1, buffer, off, 0, 0);
                     });
                 }
                 (None, None) => fresh_indirect_arguments(this, || {
                     stamp_plain_indirect(this, "translated", max, args, args_off, count_buf != 0, bound_pso, cs_hash, has_whole);
                     note_plain_indirect(this, "translated", sig, signature, max, args, args_off, count_buf, count_off, commands_at, bound_pso, pso, b.views);
+                    if dispatches {
+                        mark_uav_dirty(this);
+                    } else {
+                        mark_rt_ds_dirty(this);
+                    }
                     pc(this, sig, max, args, args_off, count_buf, count_off);
                 }),
             }

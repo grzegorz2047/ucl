@@ -112,7 +112,6 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn dispatch_mesh(this: *mut c_
     let tp = match draw_pipeline(pso, bound_unbuilt) {
         DrawPipeline::TwoPass(tp) => Some(tp),
         DrawPipeline::DirectMesh => {
-            flush_two_pass(this, RunEnd::Draw);
             let Some((dx, dy, dz, dims_io)) = direct_mesh_dispatch_plan(x, y, z) else {
                 mesh_work(this, super::super::targets::SKIPPED);
                 count(DRAWS_SKIPPED);
@@ -121,6 +120,14 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn dispatch_mesh(this: *mut c_
             if dx == 0 {
                 return;
             }
+            if two_pass_defer()
+                && DEFERRING_LISTS.load(Ordering::Relaxed) != 0
+                && DEFERRING.contains(this as usize)
+                && defer_direct_mesh(this, pso, raw_pso, [dx, dy, dz], dims_io, [x, y, z])
+            {
+                return;
+            }
+            flush_two_pass(this, RunEnd::Draw);
             let Some(list) = ID3D12GraphicsCommandList::from_raw_borrowed(&this) else { return };
             super::super::gpu_times::before(this, pso, super::super::gpu_times::Kind::DirectMesh, [x, y, z], false);
             let run = bind_abi_direct_mesh_borrowed(this, list, raw_pso, pso, dims_io);

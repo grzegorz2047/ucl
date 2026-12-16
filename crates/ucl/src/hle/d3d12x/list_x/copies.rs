@@ -23,7 +23,7 @@ unsafe fn apply_enhanced_global_clean_state(
 }
 
 #[inline]
-unsafe fn can_elide_subsumed_global_barrier(
+pub(in crate::hle::d3d12x) unsafe fn can_elide_subsumed_global_barrier(
     this: *mut c_void,
     gb: &D3D12_GLOBAL_BARRIER,
     direct: bool,
