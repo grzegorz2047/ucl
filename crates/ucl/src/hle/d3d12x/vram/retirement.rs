@@ -1486,12 +1486,13 @@ pub(super) unsafe fn reclaim_for_soft_budget_refusal(
     if local_budget::cached_host_avail_phys().is_some_and(|p| p < HOST_RAM_EMERGENCY_BYTES) {
         local_budget::request_async_reclaim(dev, need_bytes, true);
     }
-    let freed_bytes = reclaim_under_pressure_scoped_with_cause(
+    let freed_bytes = reclaim_under_pressure_scoped_with_cause_from(
         dev,
         dev_key,
         scope,
         need_bytes,
         ReclaimCause::SoftBudget,
+        now,
     );
     let finished_at = std::time::Instant::now();
     let epochs_after = SoftReclaimEpochs::current();
@@ -1561,8 +1562,25 @@ pub(super) unsafe fn reclaim_under_pressure_scoped_with_cause(
     local_need: u64,
     cause: ReclaimCause,
 ) -> u64 {
+    reclaim_under_pressure_scoped_with_cause_from(
+        dev,
+        dev_key,
+        scope,
+        local_need,
+        cause,
+        std::time::Instant::now(),
+    )
+}
+
+unsafe fn reclaim_under_pressure_scoped_with_cause_from(
+    dev: &ID3D12Device,
+    dev_key: usize,
+    scope: ReclaimScope,
+    local_need: u64,
+    cause: ReclaimCause,
+    started_at: std::time::Instant,
+) -> u64 {
     let _reclaim = part(Part::Reclaim);
-    let started_at = std::time::Instant::now();
     if cause == ReclaimCause::Oom {
         OOM_RECLAIMS_RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
@@ -1794,9 +1812,10 @@ pub(super) unsafe fn reclaim_under_pressure_scoped_with_cause(
     //    `UPLOAD` staging rings are only drained when `scope.non_local || scope.host_ram` so
     //    local-only VRAM pressure never destroys gigabytes of healthy upload staging.
     let sparse_stats = if scope.local || reclaim_non_local {
-        super::super::sparse::reclaim_under_pressure(
+        super::super::sparse::reclaim_under_pressure_deadline(
             (scope.local && pages_done && queues_done).then_some(barrier_cutoff),
             hard,
+            total_deadline,
         )
     } else {
         Default::default()

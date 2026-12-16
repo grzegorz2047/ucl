@@ -359,21 +359,38 @@ unsafe fn wait_sparse_fence_brief(fence: &ID3D12Fence, target: u64, timeout: std
 }
 
 /// Pressure-time sparse pool reclaim called from `vram::reclaim_under_pressure` with zero locks
-/// held.
+/// held, optionally bounded by an absolute caller `deadline`.
 /// - When `hard` is `false` (`UCL_HARD_VRAM_RECLAIM=0`), performs the legacy single non-blocking
 ///   `STATE.try_lock()` and drops GPU-completed `retired` heaps outside `STATE`.
-/// - When `hard` is `true`, uses a bounded 10 ms `STATE` acquisition (never deadlocking against a
-///   stalled submit), flushes `parked` tiles, drains completed `quarantined` batches, drains
-///   GPU-proven `cooling` tiles stamped `<= cutoff` (only when `cutoff` is `Some` and the sparse
-///   fence has passed its pre-flush mark), waits briefly (up to 50 ms) outside `STATE` if newly
-///   retired heaps wait only on `s.fence`, and drops every completed `ID3D12Heap` strictly outside
-///   `STATE`.
-pub(in crate::hle::d3d12x) unsafe fn reclaim_under_pressure(
+/// - When `hard` is `true`, uses a bounded `<= 10 ms` `STATE` acquisition (clamped to remaining
+///   `deadline`, degrading to non-blocking `try_lock()` once expired), flushes `parked` tiles,
+///   drains completed `quarantined` batches, drains GPU-proven `cooling` tiles stamped `<= cutoff`
+///   (only when `cutoff` is `Some` and the sparse fence has passed its pre-flush mark), waits up
+///   to `min(50 ms, remaining_deadline)` outside `STATE` if newly retired heaps wait only on
+///   `s.fence` (skipping the wait entirely when `deadline` has already expired and deferring
+///   unfenced heaps in `s.retired`), and drops every completed `ID3D12Heap` strictly outside `STATE`.
+pub(in crate::hle::d3d12x) unsafe fn reclaim_under_pressure_deadline(
     cutoff: Option<std::time::Instant>,
     hard: bool,
+    deadline: Option<std::time::Instant>,
 ) -> SparseReclaimStats {
     const LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(10);
     const FENCE_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
+
+    let rem_capped = |cap: std::time::Duration| -> std::time::Duration {
+        match deadline {
+            Some(dl) => dl.saturating_duration_since(std::time::Instant::now()).min(cap),
+            None => cap,
+        }
+    };
+    let acquire_state = |cap: std::time::Duration| {
+        let wait = rem_capped(cap);
+        if wait.is_zero() {
+            STATE.try_lock().ok()
+        } else {
+            try_lock_state_bounded(wait)
+        }
+    };
 
     let mut stats = SparseReclaimStats::default();
     if hard || super::super::vram::host_phys_low() {
@@ -410,7 +427,7 @@ pub(in crate::hle::d3d12x) unsafe fn reclaim_under_pressure(
     }
 
     let (dropped1, wait_info, sparse_val_at_cutoff): (Vec<ID3D12Heap>, Option<(ID3D12Fence, u64)>, u64) = {
-        let Some(mut g) = try_lock_state_bounded(LOCK_WAIT) else {
+        let Some(mut g) = acquire_state(LOCK_WAIT) else {
             stats.lock_missed = true;
             return stats;
         };
@@ -449,37 +466,40 @@ pub(in crate::hle::d3d12x) unsafe fn reclaim_under_pressure(
     drop(dropped1);
 
     if let Some((wait_fence, wait_target)) = wait_info {
-        let _ = wait_sparse_fence_brief(&wait_fence, wait_target, FENCE_WAIT);
-        let dropped2: Vec<ID3D12Heap> = {
-            let Some(mut g) = try_lock_state_bounded(LOCK_WAIT) else {
-                return stats;
+        let fence_wait = rem_capped(FENCE_WAIT);
+        if !fence_wait.is_zero() {
+            let _ = wait_sparse_fence_brief(&wait_fence, wait_target, fence_wait);
+            let dropped2: Vec<ID3D12Heap> = {
+                let Some(mut g) = acquire_state(LOCK_WAIT) else {
+                    return stats;
+                };
+                let _held = holding(Holder::Other);
+                let Some(s) = g.as_mut() else { return stats };
+                let _ = s.drain_quarantined();
+                let done = super::super::real::fence_completed(&s.fence);
+                if let Some(c) = cutoff {
+                    if done >= sparse_val_at_cutoff {
+                        stats.cooling_drained_tiles += s.free.drain_cooling_before(&mut s.cooling, c);
+                    }
+                }
+                let pressure_cool = effective_cool(true);
+                let now = std::time::Instant::now();
+                let mut gone = s.retire_free_pools_with_policy(done, std::time::Duration::ZERO, pressure_cool);
+                let _ = s.retire_all_free_heaps_now(now);
+                let mut kept = Vec::with_capacity(s.retired.len());
+                for (heap, v, at) in std::mem::take(&mut s.retired) {
+                    if done >= v {
+                        gone.push(heap);
+                    } else {
+                        kept.push((heap, v, at));
+                    }
+                }
+                s.retired = kept;
+                gone
             };
-            let _held = holding(Holder::Other);
-            let Some(s) = g.as_mut() else { return stats };
-            let _ = s.drain_quarantined();
-            let done = super::super::real::fence_completed(&s.fence);
-            if let Some(c) = cutoff {
-                if done >= sparse_val_at_cutoff {
-                    stats.cooling_drained_tiles += s.free.drain_cooling_before(&mut s.cooling, c);
-                }
-            }
-            let pressure_cool = effective_cool(true);
-            let now = std::time::Instant::now();
-            let mut gone = s.retire_free_pools_with_policy(done, std::time::Duration::ZERO, pressure_cool);
-            let _ = s.retire_all_free_heaps_now(now);
-            let mut kept = Vec::with_capacity(s.retired.len());
-            for (heap, v, at) in std::mem::take(&mut s.retired) {
-                if done >= v {
-                    gone.push(heap);
-                } else {
-                    kept.push((heap, v, at));
-                }
-            }
-            s.retired = kept;
-            gone
-        };
-        stats.pools_freed_bytes += dropped2.len() * POOL_TILES as usize * TILE;
-        drop(dropped2);
+            stats.pools_freed_bytes += dropped2.len() * POOL_TILES as usize * TILE;
+            drop(dropped2);
+        }
     }
 
     stats

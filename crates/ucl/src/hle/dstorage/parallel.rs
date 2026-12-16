@@ -890,17 +890,22 @@ impl<'a> Pipeline<'a> {
         kind: DecodeKind,
         charge: TaskCharge,
         since_status: &mut HRESULT,
-    ) {
+    ) -> Option<InFlightTask> {
         let seq = task.seq;
         let req = task.req;
         if self.queue.is_cancelled(seq, req.tag) {
-            return;
+            return None;
         }
-        let Some(mut reservation) = self.reserve(charge.total, since_status) else { return };
-        // A request waiting for budget has not started. Check once more before preparing it,
-        // then never reconsider cancellation during decode or retirement.
+        let Some(mut reservation) = self.reserve(charge.total, since_status) else { return None };
+        // A request waiting for budget has not started. Check cancellation and live physical-RAM
+        // headroom once more after waking so an expired TTL or RAM dip during a budget wait falls
+        // back to FIFO inline execution before allocating staging buffers.
         if self.queue.closed.load(Ordering::Acquire) || self.queue.is_cancelled(seq, req.tag) {
-            return;
+            return None;
+        }
+        if !live_parallel_headroom_ok() {
+            drop(reservation);
+            return Some(task);
         }
         note_request(&req);
         let loaded = (|| {
@@ -945,6 +950,7 @@ impl<'a> Pipeline<'a> {
                 drop(reservation);
             }
         }
+        None
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1021,7 +1027,7 @@ impl<'a> Pipeline<'a> {
     ) {
         for entry in batch {
             match entry {
-                Entry::Request { seq, req, file, dest_pages, dest_on_stack, src_pages } => {
+                Entry::Request { mut seq, mut req, mut file, mut dest_pages, mut dest_on_stack, src_pages } => {
                     if let Some(kind) = self.decode_kind(&req) {
                         if live_parallel_headroom_ok() {
                             if let Some(charge) = self.charge(&req, kind) {
@@ -1029,15 +1035,27 @@ impl<'a> Pipeline<'a> {
                                     self.drain(since_status);
                                 }
                                 if !self.queue.closed.load(Ordering::Acquire) {
-                                    self.start(
+                                    match self.start(
                                         InFlightTask { seq, req, file, dest_pages, dest_on_stack },
                                         src_pages.as_deref(),
                                         kind,
                                         charge,
                                         since_status,
-                                    );
+                                    ) {
+                                        None => continue,
+                                        Some(deferred_inline) => {
+                                            // Headroom dropped below floor while waiting for budget:
+                                            // fall through to FIFO drain + inline execution.
+                                            seq = deferred_inline.seq;
+                                            req = deferred_inline.req;
+                                            file = deferred_inline.file;
+                                            dest_pages = deferred_inline.dest_pages;
+                                            dest_on_stack = deferred_inline.dest_on_stack;
+                                        }
+                                    }
+                                } else {
+                                    continue;
                                 }
-                                continue;
                             }
                         }
                     }

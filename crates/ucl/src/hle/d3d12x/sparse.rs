@@ -1610,7 +1610,7 @@ pub(super) use coordination::PreparationOutcome;
 mod pools;
 use pools::*;
 pub use pools::pool_bytes;
-pub(super) use pools::{memory_bytes_for, reclaim_under_pressure, tile_none_count};
+pub(super) use pools::{memory_bytes_for, reclaim_under_pressure_deadline, tile_none_count};
 
 mod commit;
 use commit::*;

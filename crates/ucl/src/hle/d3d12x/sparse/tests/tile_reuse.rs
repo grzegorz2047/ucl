@@ -1156,3 +1156,64 @@ fn global_owed_buffers_production_wiring_submit_worker_dekker_and_res_release() 
         VirtualFree(base as *mut c_void, 0, MEM_RELEASE);
     }
 }
+
+/// Regression test (#2163): `reclaim_under_pressure_deadline` with a stalled fence and an
+/// already-elapsed caller deadline must NOT block for `FENCE_WAIT` (50 ms) or `LOCK_WAIT` (10 ms),
+/// and must keep the unfenced retired heap deferred in `s.retired` until the fence completes.
+#[test]
+fn reclaim_under_pressure_deadline_skips_stalled_fence_wait_when_elapsed() {
+    const CHILD: &str = "UCL_TEST_SPARSE_RECLAIM_DEADLINE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        crate::gpu::recomp::runner::run_child_test(
+            "hle::d3d12x::sparse::tests::tile_reuse::reclaim_under_pressure_deadline_skips_stalled_fence_wait_when_elapsed",
+            CHILD,
+            "sparse reclaim_under_pressure_deadline elapsed deadline + stalled fence",
+        );
+        return;
+    }
+
+    use windows_sys::Win32::System::Memory::MEM_RELEASE;
+    unsafe {
+        let (base, mut s) = test_state_with_reserved(4);
+        let heap_desc = D3D12_HEAP_DESC {
+            SizeInBytes: (POOL_TILES as usize * TILE) as u64,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Alignment: D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        s.dev.CreateHeap(&heap_desc, &mut heap).expect("CreateHeap");
+        let heap = heap.expect("heap");
+        let stalled_val = s.value + 99;
+        s.retired.push((heap, stalled_val, std::time::Instant::now()));
+        *STATE.lock().unwrap() = Some(s);
+
+        let elapsed_deadline = std::time::Instant::now().checked_sub(std::time::Duration::from_millis(1));
+        let t0 = std::time::Instant::now();
+        let stats = reclaim_under_pressure_deadline(None, true, elapsed_deadline);
+        let took = t0.elapsed();
+        assert!(
+            took < std::time::Duration::from_millis(25),
+            "expired deadline must skip 50 ms fence wait (took {took:?})"
+        );
+        assert_eq!(stats.pools_freed_bytes, 0, "stalled-fence retired heap must NOT be dropped");
+        assert_eq!(
+            STATE.lock().unwrap().as_ref().unwrap().retired.len(),
+            1,
+            "unfenced retired heap must stay deferred in s.retired"
+        );
+
+        // Once the fence reaches `stalled_val`, a subsequent non-blocking check frees it cleanly.
+        {
+            let g = STATE.lock().unwrap();
+            let s = g.as_ref().unwrap();
+            s.fence.Signal(stalled_val).expect("Signal");
+        }
+        let stats2 = reclaim_under_pressure_deadline(None, true, elapsed_deadline);
+        assert_eq!(stats2.pools_freed_bytes, POOL_TILES as usize * TILE);
+        assert!(STATE.lock().unwrap().as_ref().unwrap().retired.is_empty());
+
+        drop(STATE.lock().unwrap().take());
+        VirtualFree(base as *mut c_void, 0, MEM_RELEASE);
+    }
+}
