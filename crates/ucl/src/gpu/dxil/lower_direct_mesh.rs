@@ -2387,6 +2387,71 @@ mod tests {
                 "shape (b): SyncLoop containing inner sync-free Loop must emit @ucl_dm_loop_any:\n{dis_b}"
             );
         }
+
+        // (c) `#2188`/`#2189` consecutive SyncLoops: divergent Step-2 SyncLoop `H1` (unconditional
+        //     `V_READLANE` + wave-dependent `s3` count, no nested Loop) flowing into uniform counted
+        //     SyncLoop `H2` (unconditional `V_READLANE`, post-dominating `H1` in original CFG).
+        //     If `H1` times out on one wave only, waves enter `H2` with asymmetric `cur` (`H2` vs
+        //     `SENTINEL_EXIT`), so BOTH `H1` and `H2` MUST be marked `uniform_lockstep = false`.
+        let h1_body = enc(&[
+            ("V_READLANE_B32", "ENC_VOP3", &[("VDST", 5), ("SRC0", V + 5), ("SRC1", 165)], None),
+            ("S_SUB_U32", "ENC_SOP2", &[("SDST", 6), ("SSRC0", 6), ("SSRC1", 129)], None),
+            ("S_CMP_GT_U32", "ENC_SOPC", &[("SSRC0", 6), ("SSRC1", 128)], None),
+        ]);
+        let back_h1 = (-((h1_body.len() as i64 + 4) / 4)) as u16 as u64;
+        let h2_body = enc(&[
+            ("V_READLANE_B32", "ENC_VOP3", &[("VDST", 8), ("SRC0", V + 6), ("SRC1", 165)], None),
+            ("S_SUB_U32", "ENC_SOP2", &[("SDST", 4), ("SSRC0", 4), ("SSRC1", 129)], None),
+            ("S_CMP_GT_U32", "ENC_SOPC", &[("SSRC0", 4), ("SSRC1", 128)], None),
+        ]);
+        let back_h2 = (-((h2_body.len() as i64 + 4) / 4)) as u16 as u64;
+        let mut h1_then_h2 = enc(&[
+            ("S_BFE_U32", "ENC_SOP2", &[("SDST", 6), ("SSRC0", 3), ("SSRC1", 255)], Some(0x40018)),
+            ("S_ADD_U32", "ENC_SOP2", &[("SDST", 6), ("SSRC0", 6), ("SSRC1", 129)], None),
+        ]);
+        h1_then_h2.extend_from_slice(&h1_body);
+        h1_then_h2.extend(encode("S_CBRANCH_SCC1", "ENC_SOPP", &[("SIMM16", back_h1)], None).unwrap());
+        h1_then_h2.extend_from_slice(&enc(&[
+            ("S_MOV_B32", "ENC_SOP1", &[("SDST", 4), ("SSRC0", 131)], None), // uniform count = 3
+        ]));
+        h1_then_h2.extend_from_slice(&h2_body);
+        h1_then_h2.extend(encode("S_CBRANCH_SCC1", "ENC_SOPP", &[("SIMM16", back_h2)], None).unwrap());
+        h1_then_h2.extend_from_slice(&tail_exp);
+
+        let cfg_c = super::super::cfg::Cfg::build(&h1_then_h2).expect("cfg_c");
+        let plan_c = plan_direct_mesh_linearize(&cfg_c, 128, true, true, true, &empty_seeds, &spin_ctx)
+            .expect("shape (c) H1->H2 must linearize");
+        let sync_loops_c: Vec<bool> = plan_c
+            .iter()
+            .filter_map(|it| match it {
+                DirectMeshDagItem::SyncLoop { uniform_lockstep, .. } => Some(*uniform_lockstep),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            sync_loops_c,
+            vec![false, false],
+            "shape (c): BOTH H1 (divergent Step-2) and H2 (subsequent uniform SyncLoop) MUST be uniform_lockstep = false: {plan_c:?}"
+        );
+        assess_direct_mesh_eligibility(&h1_then_h2, &ms128, None, true, rtx3060)
+            .expect("shape (c) must qualify when TGSM fits");
+        let kc = translate_direct_mesh_rodata(
+            &h1_then_h2,
+            KernelOptions { wave64: true, split: true, mem_windows: 1, sampler_base: 0 },
+            &ms128,
+            None,
+            true,
+            &[],
+        )
+        .expect("shape (c) DirectMesh must translate");
+        validate::validate(&kc.dxil).expect("shape (c) DirectMesh must validate");
+        if crate::gpu::recomp::dxc::location().is_ok() {
+            let dis_c = validate::disassemble(&kc.dxil).expect("disasm shape (c)");
+            assert!(
+                dis_c.contains("@ucl_dm_loop_any"),
+                "shape (c): consecutive SyncLoops must emit @ucl_dm_loop_any:\n{dis_c}"
+            );
+        }
     }
 
     /// `#2184` P1 regression tests for `static_gs_alloc_max_vertices`:

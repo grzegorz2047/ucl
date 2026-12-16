@@ -3010,13 +3010,14 @@ pub(super) fn plan_direct_mesh_linearize(
     // Build topological Condensation-DAG items in RPO order.
     let mut items: Vec<DirectMeshDagItem> = Vec::new();
     let mut item_of = vec![usize::MAX; nb];
-    // Track whether any earlier DAG item (or earlier SyncLoop body) contained a sync-free `Loop`:
-    // sync-free loops emit per-wave budget/pass exits to `SENTINEL_EXIT`, so a wave can exit
-    // asymmetrically before a subsequent `SyncLoop`. Likewise an inner sync-free `Loop` inside a
-    // `SyncLoop` body can time out asymmetrically on one wave. Force Step-2 (`uniform_lockstep =
-    // false`, double-buffered `ucl_dm_loop_any[2]`) in both cases so every wave stays in lockstep
-    // across `GROUP_SYNC`.
-    let mut prior_sync_free_loop = false;
+    // Track whether any earlier DAG item can exit asymmetrically to `SENTINEL_EXIT` on budget/pass
+    // exhaustion: sync-free `Loop`s emit per-wave budget exits, and a Step-2 (`!uniform_lockstep`)
+    // `SyncLoop` sets `SENTINEL_EXIT` only for waves still at its header while waves that already
+    // finished retain their normal successor (`kernel.rs`). Likewise an inner sync-free `Loop`
+    // inside a `SyncLoop` body can time out asymmetrically on one wave. Force Step-2
+    // (`uniform_lockstep = false`, double-buffered `ucl_dm_loop_any[2]`) in all of those cases so
+    // every wave stays in lockstep across downstream `GROUP_SYNC` barriers.
+    let mut prior_possible_asymmetric_exit = false;
     for &b in &cfg.rpo {
         match loop_owner[b] {
             None => {
@@ -3040,7 +3041,7 @@ pub(super) fn plan_direct_mesh_linearize(
                     item_of[x] = idx;
                 }
                 items.push(DirectMeshDagItem::Loop { header: h, blocks });
-                prior_sync_free_loop = true;
+                prior_possible_asymmetric_exit = true;
             }
             Some(h) if b == h && loop_has_sync[h] => {
                 let idx = items.len();
@@ -3135,10 +3136,11 @@ pub(super) fn plan_direct_mesh_linearize(
                 let has_inner_loop = body_items
                     .iter()
                     .any(|bi| matches!(bi, DirectMeshDagItem::Loop { .. }));
-                let uniform_lockstep =
-                    uniform_sync_headers[h] && !prior_sync_free_loop && !has_inner_loop;
-                if has_inner_loop {
-                    prior_sync_free_loop = true;
+                let uniform_lockstep = uniform_sync_headers[h]
+                    && !prior_possible_asymmetric_exit
+                    && !has_inner_loop;
+                if !uniform_lockstep {
+                    prior_possible_asymmetric_exit = true;
                 }
                 items.push(DirectMeshDagItem::SyncLoop {
                     header: h,
@@ -4695,11 +4697,24 @@ mod uniform_barrier_sync_tests {
         let ins = |n: &str, e: &str, f: &[(&str, u64)]| encode(n, e, f, None).unwrap();
         let split_opts = KernelOptions { wave64: true, split: true, mem_windows: 1, sampler_base: 0 };
 
-        // Parse a DXIL disassembly into `label -> (has_group_sync, has_ret, succ_labels)` and check
-        // whether ANY path from entry can reach `ret void` without executing `dx.op.barrier(80, 9)`.
-        let can_ret_without_group_sync = |dis: &str| -> bool {
+        // Parse `@main` from DXIL disassembly into `label -> (has_group_sync, has_ret, has_zero_cmp, succs)`
+        // and verify strict label resolution + reachability of `ret` without hitting a downstream
+        // `dx.op.barrier(80, 9)` from explicit start blocks.
+        #[derive(Clone)]
+        struct ParsedBlock {
+            has_sync: bool,
+            has_ret: bool,
+            has_zero_cmp: bool,
+            succs: Vec<String>,
+        }
+        #[derive(Clone)]
+        struct ParsedCfg {
+            order: Vec<String>,
+            blocks: std::collections::HashMap<String, ParsedBlock>,
+        }
+        let parse_main_cfg = |dis: &str| -> ParsedCfg {
             let mut order: Vec<String> = Vec::new();
-            let mut blocks: std::collections::HashMap<String, (bool, bool, Vec<String>)> =
+            let mut blocks: std::collections::HashMap<String, ParsedBlock> =
                 std::collections::HashMap::new();
             let mut cur: Option<String> = None;
             let mut in_main = false;
@@ -4709,7 +4724,15 @@ mod uniform_barrier_sync_tests {
                     in_main = true;
                     cur = Some("entry".to_string());
                     order.push("entry".to_string());
-                    blocks.insert("entry".to_string(), (false, false, Vec::new()));
+                    blocks.insert(
+                        "entry".to_string(),
+                        ParsedBlock {
+                            has_sync: false,
+                            has_ret: false,
+                            has_zero_cmp: false,
+                            succs: Vec::new(),
+                        },
+                    );
                     continue;
                 }
                 if !in_main {
@@ -4718,11 +4741,29 @@ mod uniform_barrier_sync_tests {
                 if t == "}" {
                     break;
                 }
-                if !line.starts_with(' ') && !line.starts_with('\t') && t.contains(':') {
-                    let lbl = t.split(':').next().unwrap().trim().to_string();
+                let parsed_lbl = if let Some(rest) = t.strip_prefix("; <label>:") {
+                    rest.split_whitespace().next().map(|s| s.trim().to_string())
+                } else if !line.starts_with(' ')
+                    && !line.starts_with('\t')
+                    && !t.starts_with(';')
+                    && t.contains(':')
+                {
+                    Some(t.split(':').next().unwrap().trim().to_string())
+                } else {
+                    None
+                };
+                if let Some(lbl) = parsed_lbl {
                     if !blocks.contains_key(&lbl) {
                         order.push(lbl.clone());
-                        blocks.insert(lbl.clone(), (false, false, Vec::new()));
+                        blocks.insert(
+                            lbl.clone(),
+                            ParsedBlock {
+                                has_sync: false,
+                                has_ret: false,
+                                has_zero_cmp: false,
+                                succs: Vec::new(),
+                            },
+                        );
                     }
                     cur = Some(lbl);
                     continue;
@@ -4730,18 +4771,15 @@ mod uniform_barrier_sync_tests {
                 let Some(ref lbl) = cur else { continue };
                 let entry = blocks.get_mut(lbl).unwrap();
                 if t.contains("dx.op.barrier(i32 80, i32 9)") {
-                    entry.0 = true;
+                    entry.has_sync = true;
+                }
+                if t.contains("icmp eq i32 ") && t.ends_with(", 0") {
+                    entry.has_zero_cmp = true;
                 }
                 if t.starts_with("ret ") {
-                    entry.1 = true;
+                    entry.has_ret = true;
                 }
                 if t.starts_with("br ") || t.starts_with("switch ") || t.starts_with("i32 ") {
-                    for tok in t.split(|c: char| c == ',' || c == ' ' || c == ']' || c == '[') {
-                        if let Some(target) = tok.strip_prefix('%') {
-                            // Keep only labels that appear immediately after `label`
-                            let _ = target;
-                        }
-                    }
                     let mut it = t.split_whitespace();
                     while let Some(w) = it.next() {
                         if w == "label" {
@@ -4749,27 +4787,41 @@ mod uniform_barrier_sync_tests {
                                 let tgt = next
                                     .trim_start_matches('%')
                                     .trim_end_matches(|c: char| c == ',' || c == ']');
-                                entry.2.push(tgt.to_string());
+                                entry.succs.push(tgt.to_string());
                             }
                         }
                     }
                 }
             }
-            let Some(start) = order.first().cloned() else { return true };
+            // Fail immediately on any unresolved CFG label target.
+            for (lbl, blk) in &blocks {
+                for s in &blk.succs {
+                    assert!(
+                        blocks.contains_key(s),
+                        "unresolved CFG label %{s} referenced from block %{lbl}:\n{dis}"
+                    );
+                }
+            }
+            ParsedCfg { order, blocks }
+        };
+        let can_reach_ret_without_sync = |cfg: &ParsedCfg, starts: &[String]| -> bool {
             let mut seen = std::collections::HashSet::new();
-            let mut stack = vec![start];
+            let mut stack: Vec<String> = starts.to_vec();
             while let Some(b) = stack.pop() {
                 if !seen.insert(b.clone()) {
                     continue;
                 }
-                let Some((has_sync, has_ret, succs)) = blocks.get(&b) else { continue };
-                if *has_sync {
+                let blk = cfg
+                    .blocks
+                    .get(&b)
+                    .unwrap_or_else(|| panic!("unresolved start/target CFG label %{b}"));
+                if blk.has_sync {
                     continue;
                 }
-                if *has_ret {
+                if blk.has_ret {
                     return true;
                 }
-                for s in succs {
+                for s in &blk.succs {
                     stack.push(s.clone());
                 }
             }
@@ -4816,9 +4868,18 @@ mod uniform_barrier_sync_tests {
                     dis.contains("dx.op.barrier(i32 80, i32 9)") && !dis.contains("@ucl_xc") && !dis.contains("@ucl_bar"),
                     "{threads}t clamped shader must use Partner::Present GROUP_SYNC:\n{dis}"
                 );
+                let pcfg = parse_main_cfg(&dis);
+                // Entry may have a workgroup-uniform 1D folded-dispatch guard (`groupId < group_x`)
+                // branching `(active_group_body, exit_ret)`; once inside `active_group_body`,
+                // EVERY lane (including OOB clamped lanes!) MUST reach `GROUP_SYNC` before `ret`.
+                let body_start = pcfg.blocks["entry"]
+                    .succs
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "entry".to_string());
                 assert!(
-                    !can_ret_without_group_sync(&dis),
-                    "{threads}t clamped shader must NEVER have an OOB early-exit path bypassing GROUP_SYNC:\n{dis}"
+                    !can_reach_ret_without_sync(&pcfg, &[body_start.clone()]),
+                    "{threads}t clamped shader must NEVER have an OOB early-exit path from %{body_start} bypassing GROUP_SYNC:\n{dis}"
                 );
             }
         }
@@ -4907,9 +4968,51 @@ mod uniform_barrier_sync_tests {
                 dis.contains("dx.op.barrier(i32 80, i32 9)") && !dis.contains("@ucl_xc") && !dis.contains("@ucl_bar"),
                 "double-loop shader must use Partner::Present GROUP_SYNC:\n{dis}"
             );
+            let pcfg = parse_main_cfg(&dis);
+            let ret_lbl = pcfg
+                .order
+                .iter()
+                .find(|lbl| pcfg.blocks[*lbl].has_ret)
+                .cloned()
+                .expect("double-loop shader must have a ret block");
+            // Locate the actual loop budget-guard branches (`icmp eq i32 ..., 0` with 2 successors).
+            // `dbl_code` has 2 divergent sync-free loops followed by 1 uniform synchronized loop,
+            // so the first two budget blocks correspond to the two divergent sync-free loops (strictly
+            // AFTER split setup and the initial `V_READFIRSTLANE` barrier).
+            let budget_blocks: Vec<String> = pcfg
+                .order
+                .iter()
+                .filter(|lbl| {
+                    let b = &pcfg.blocks[*lbl];
+                    b.has_zero_cmp && b.succs.len() == 2 && !b.has_sync
+                })
+                .cloned()
+                .collect();
             assert!(
-                !can_ret_without_group_sync(&dis),
-                "double-loop budget exits must reconverge before downstream GROUP_SYNC (no path to ret bypassing GROUP_SYNC):\n{dis}"
+                budget_blocks.len() >= 3,
+                "expected >= 3 loop budget branches (2 divergent + 1 sync loop), found {:?}:\n{dis}",
+                budget_blocks
+            );
+            for (idx, b_lbl) in budget_blocks.iter().take(2).enumerate() {
+                let succs = &pcfg.blocks[b_lbl].succs;
+                assert!(
+                    !succs.iter().any(|s| s == &ret_lbl),
+                    "divergent loop #{idx} budget branch %{b_lbl} must not jump directly to ret %{ret_lbl}:\n{dis}"
+                );
+                assert!(
+                    !can_reach_ret_without_sync(&pcfg, succs),
+                    "divergent loop #{idx} budget successors {succs:?} must hit downstream GROUP_SYNC before ret:\n{dis}"
+                );
+            }
+            // Negative fixture (`#2188`/`#2189`): rerouting one divergent budget exit edge directly to
+            // `ret` MUST be caught by `can_reach_ret_without_sync`.
+            let mut neg_cfg = pcfg.clone();
+            let first_budget = &budget_blocks[0];
+            neg_cfg.blocks.get_mut(first_budget).unwrap().succs[0] = ret_lbl.clone();
+            let neg_succs = neg_cfg.blocks[first_budget].succs.clone();
+            assert!(
+                can_reach_ret_without_sync(&neg_cfg, &neg_succs),
+                "negative fixture with budget exit rerouted to %{ret_lbl} must be rejected by checker"
             );
         }
     }
