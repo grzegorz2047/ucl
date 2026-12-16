@@ -14,6 +14,10 @@ pub(crate) const ETW_SIDECAR_FILE_NAME: &str = "etw-hardfaults.json";
 /// Maximum clock skew (seconds) allowed between host process start and ETW sidecar start
 /// (covers an external ETW script launched slightly before the host process).
 pub(crate) const ETW_SIDECAR_START_SKEW_S: u64 = 60;
+/// Explicit accounting note clarifying how the `driver_or_heap_other` split stays disjoint and
+/// never double-counts VA commit against D3D12 tracked heaps.
+pub(crate) const DRIVER_OR_HEAP_SPLIT_NOTE: &str =
+    "va_disjoint_nocache_plus_unclassified_d3d12_heaps_non_additive";
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -24,6 +28,9 @@ pub(crate) struct RunIdentity {
     pub run_id: String,
     pub pid: u32,
     pub started_at_unix_s: u64,
+    /// True when `UCL_RAM_RUN_ID` was explicitly configured in the environment; requires sidecars
+    /// to carry an exact matching `run_id` rather than falling back to PID + timestamp alone.
+    pub require_run_id: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -77,6 +84,23 @@ pub(crate) struct OtherBaseEntry {
     pub dominant_protect_hex: String,
 }
 
+/// Transparent split of non-UCL-registered private commit (`driver_nocache_heaps_mb` +
+/// `unclassified_other_mb` form an exact disjoint VA partition; `d3d12_tracked_heaps_mb` is the
+/// read-only non-additive D3D12 object/heap tracker reference from `memory_report::snapshot()`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct DriverOrHeapSplitReport {
+    pub total_unclaimed_private_va_mb: Option<f64>,
+    pub driver_nocache_heaps_mb: Option<f64>,
+    pub unclassified_other_mb: Option<f64>,
+    pub d3d12_tracked_heaps_mb: Option<f64>,
+    pub d3d12_heaps_dxgi_net_commit_mb: Option<f64>,
+    pub d3d12_vram_pools_and_arenas_mb: Option<f64>,
+    pub d3d12_placed_and_committed_mb: Option<f64>,
+    pub d3d12_non_local_fallback_mb: Option<f64>,
+    #[serde(default)]
+    pub accounting_note: String,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct AttributionReport {
     pub va_commit_private_bytes: Option<u64>,
@@ -88,6 +112,8 @@ pub(crate) struct AttributionReport {
     pub va_accounting_note: String,
     pub other_commit_bytes: Option<u64>,
     pub other_commit_pct: Option<f64>,
+    #[serde(default)]
+    pub driver_or_heap_split: DriverOrHeapSplitReport,
     pub top_other_bases: Vec<OtherBaseEntry>,
 }
 
@@ -123,6 +149,18 @@ pub(crate) struct SubcountsReport {
     pub d3d12_heaps_dxgi_non_local_bytes: Option<u64>,
     pub d3d12_heaps_dxgi_non_local_budget_bytes: Option<u64>,
     pub d3d12_heaps_net_commit_bytes: Option<u64>,
+    #[serde(default)]
+    pub d3d12_tracked_heaps_bytes: Option<u64>,
+    #[serde(default)]
+    pub d3d12_vram_target_pools_bytes: Option<u64>,
+    #[serde(default)]
+    pub d3d12_vram_arenas_bytes: Option<u64>,
+    #[serde(default)]
+    pub d3d12_sparse_pools_bytes: Option<u64>,
+    #[serde(default)]
+    pub d3d12_placed_and_committed_bytes: Option<u64>,
+    #[serde(default)]
+    pub d3d12_non_local_fallback_bytes: Option<u64>,
     pub driver_blobs_compute_bytes: u64,
     pub driver_blobs_graphics_bytes: u64,
     pub driver_blobs_entries: usize,
@@ -238,6 +276,12 @@ pub(crate) struct RamVerdict {
     pub private_minus_ws_proxy_mb: Option<f64>,
     pub private_minus_ws_proxy_note: String,
     pub other_commit_pct: Option<f64>,
+    #[serde(default)]
+    pub driver_nocache_heaps_mb: Option<f64>,
+    #[serde(default)]
+    pub d3d12_tracked_heaps_mb: Option<f64>,
+    #[serde(default)]
+    pub unclassified_other_mb: Option<f64>,
     pub workers_concurrent_peak_ws_mb: Option<f64>,
     pub dxcache_resident_peak_mb: Option<f64>,
     pub top_owners: Vec<TopOwnerBrief>,
@@ -302,7 +346,10 @@ pub(crate) fn sanitize_clean_room_token(raw: &str) -> String {
 ///
 /// Rejects stale or foreign sidecars from reused log directories:
 /// - `target_pid` must equal `Some(expected.pid)`
-/// - if `run_id` is present on the sidecar, it must match `expected.run_id`
+/// - when `expected.require_run_id` is true (i.e. `UCL_RAM_RUN_ID` is set), `run_id` MUST be
+///   present, non-blank, and equal to `expected.run_id` (no PID/timestamp-only fallback)
+/// - when `expected.require_run_id` is false, any present `run_id` must be non-blank and equal to
+///   `expected.run_id`
 /// - `started_at_unix_s` must be present and not older than `expected.started_at_unix_s - 60`
 pub(crate) fn load_etw_sidecar(
     logs_dir: &Path,
@@ -315,12 +362,18 @@ pub(crate) fn load_etw_sidecar(
     if parsed.target_pid != Some(expected.pid) {
         return None;
     }
-    if let Some(ref raw_run_id) = parsed.run_id {
-        let trimmed = raw_run_id.trim();
-        if trimmed.is_empty() || trimmed != expected.run_id {
-            return None;
+    match parsed.run_id.as_deref().map(str::trim) {
+        Some(trimmed) => {
+            if trimmed.is_empty() || trimmed != expected.run_id {
+                return None;
+            }
+            parsed.run_id = Some(sanitize_clean_room_token(trimmed));
         }
-        parsed.run_id = Some(sanitize_clean_room_token(trimmed));
+        None => {
+            if expected.require_run_id {
+                return None;
+            }
+        }
     }
     let sidecar_started = parsed.started_at_unix_s?;
     let min_started = expected

@@ -27,13 +27,19 @@ pub(crate) mod workers;
 #[cfg(test)]
 mod tests;
 
-use ledger::{KnownOwnerRanges, KnownResidentTracker, OwnerId, RamLedger, Subcounts, VaKind, VaRegionInput};
-use report::{
-    AttributionReport, DxcacheReport, HostRamReport, OtherBaseEntry, OwnerRow, PagingReport,
-    RamReport, RamVerdict, RunIdentity, SubcountsReport, TopOwnerBrief, WorkerEntry,
-    WorkersReport, WsWatchReport,
+use ledger::{
+    D3d12TrackedHeaps, KnownOwnerRanges, KnownResidentTracker, OwnerId, RamLedger, Subcounts,
+    VaKind, VaRegionInput,
 };
-use win32::{MonotonicU32, ProcessMemorySample, WsWatchState, PRIVATE_MINUS_WS_PROXY_NOTE, WS_SAMPLE_STRIDE};
+use report::{
+    AttributionReport, DriverOrHeapSplitReport, DxcacheReport, HostRamReport, OtherBaseEntry,
+    OwnerRow, PagingReport, RamReport, RamVerdict, RunIdentity, SubcountsReport, TopOwnerBrief,
+    WorkerEntry, WorkersReport, WsWatchReport, DRIVER_OR_HEAP_SPLIT_NOTE,
+};
+use win32::{
+    MonotonicU32, ProcessMemorySample, WsWatchScratch, WsWatchState, PRIVATE_MINUS_WS_PROXY_NOTE,
+    WS_SAMPLE_STRIDE, WS_WATCH_ACTIVE_POLL_MS,
+};
 
 const BASE_TICK_MS: u64 = 250;
 const PAGING_TICKS: u64 = 4; // 1 s
@@ -195,18 +201,32 @@ pub(crate) fn resolve_run_id(
     format!("run-{pid}-{started_at_unix_s}-{mono_ns:x}-{seq}")
 }
 
+/// Build a `RunIdentity` from optional `UCL_RAM_RUN_ID`. Whenever `UCL_RAM_RUN_ID` is explicitly
+/// set (non-empty), `require_run_id` is armed so ETW sidecar merging rejects missing/blank `run_id`
+/// instead of falling back to PID/timestamp alone.
+pub(crate) fn resolve_run_identity(
+    env_val: Option<&str>,
+    pid: u32,
+    started_at_unix_s: u64,
+    mono_ns: u64,
+) -> RunIdentity {
+    let require_run_id = env_val.is_some_and(|raw| !raw.trim().is_empty());
+    let run_id = resolve_run_id(env_val, pid, started_at_unix_s, mono_ns);
+    RunIdentity {
+        run_id,
+        pid,
+        started_at_unix_s,
+        require_run_id,
+    }
+}
+
 fn new_run_identity() -> RunIdentity {
     let pid = win32::current_pid();
     let started_at_unix_s = current_unix_s();
     let mono_ns = u64::try_from(EPOCH.get_or_init(Instant::now).elapsed().as_nanos())
         .unwrap_or(u64::MAX);
     let env_run_id = std::env::var("UCL_RAM_RUN_ID").ok();
-    let run_id = resolve_run_id(env_run_id.as_deref(), pid, started_at_unix_s, mono_ns);
-    RunIdentity {
-        run_id,
-        pid,
-        started_at_unix_s,
-    }
+    resolve_run_identity(env_run_id.as_deref(), pid, started_at_unix_s, mono_ns)
 }
 
 #[inline]
@@ -294,21 +314,22 @@ fn snapshot_subcounts() -> Subcounts {
     let mut sc = Subcounts::default();
     let device = crate::hle::d3d12x::real::device_raw() as usize;
     if device != 0 {
-        let (local, non_local) = crate::hle::d3d12x::memory_report::video_segments();
-        if let Some(l) = local {
+        let snap = crate::hle::d3d12x::memory_report::snapshot();
+        if let Some(l) = snap.local {
             sc.d3d12_heaps_dxgi_local_bytes = Some(l.usage);
             sc.d3d12_heaps_dxgi_local_budget_bytes = Some(l.budget);
         }
-        if let Some(n) = non_local {
+        if let Some(n) = snap.non_local {
             sc.d3d12_heaps_dxgi_non_local_bytes = Some(n.usage);
             sc.d3d12_heaps_dxgi_non_local_budget_bytes = Some(n.budget);
         }
-        if let (Some(l), Some(n)) = (local, non_local) {
+        if let (Some(l), Some(n)) = (snap.local, snap.non_local) {
             let (uma_nl, uma_l) = crate::hle::d3d12x::real::uma_dxgi_bytes_for(device);
             let uma_shared = uma_nl.saturating_add(uma_l);
             sc.d3d12_heaps_net_commit_bytes =
                 Some(l.usage.saturating_add(n.usage).saturating_sub(uma_shared));
         }
+        sc.d3d12_tracked_heaps = Some(D3d12TrackedHeaps::from_memory_report_parts(&snap.parts));
     }
     let (compute_b, graphics_b, entries, blob_touch) =
         crate::hle::d3d12x::real::driver_blobs_ram_telemetry_stats();
@@ -584,7 +605,30 @@ impl SamplerState {
             evicted_refault_bytes_per_min: total_refault_bpm,
         };
 
+        let to_mb = |b: u64| b as f64 / (1024.0 * 1024.0);
+        let sc = &self.ledger.last_subcounts;
+        let tracked_heaps = sc.d3d12_tracked_heaps;
+
         let part = &self.ledger.last_partition;
+        let driver_nocache_bytes = part.committed_by_owner[OwnerId::DriverNocacheHeaps as usize];
+        let unclassified_other_bytes = part.committed_by_owner[OwnerId::DriverOrHeapOther as usize];
+        let total_unclaimed_private_va =
+            driver_nocache_bytes.saturating_add(unclassified_other_bytes);
+        let driver_or_heap_split = DriverOrHeapSplitReport {
+            total_unclaimed_private_va_mb: self
+                .has_va_partition
+                .then(|| to_mb(total_unclaimed_private_va)),
+            driver_nocache_heaps_mb: self.has_va_partition.then(|| to_mb(driver_nocache_bytes)),
+            unclassified_other_mb: self.has_va_partition.then(|| to_mb(unclassified_other_bytes)),
+            d3d12_tracked_heaps_mb: tracked_heaps.map(|h| to_mb(h.total_bytes())),
+            d3d12_heaps_dxgi_net_commit_mb: sc.d3d12_heaps_net_commit_bytes.map(to_mb),
+            d3d12_vram_pools_and_arenas_mb: tracked_heaps
+                .map(|h| to_mb(h.pools_and_arenas_bytes())),
+            d3d12_placed_and_committed_mb: tracked_heaps
+                .map(|h| to_mb(h.placed_and_committed_bytes)),
+            d3d12_non_local_fallback_mb: tracked_heaps.map(|h| to_mb(h.non_local_fallback_bytes)),
+            accounting_note: DRIVER_OR_HEAP_SPLIT_NOTE.to_string(),
+        };
         let attribution = if self.has_va_partition {
             AttributionReport {
                 va_commit_private_bytes: Some(part.va_commit_private_bytes),
@@ -592,10 +636,9 @@ impl SamplerState {
                 va_commit_image_bytes: Some(part.va_commit_image_bytes),
                 va_commit_other_bytes: Some(part.va_commit_other_bytes),
                 va_accounting_note: ledger::VA_ACCOUNTING_NOTE.to_string(),
-                other_commit_bytes: Some(
-                    part.committed_by_owner[OwnerId::DriverOrHeapOther as usize],
-                ),
+                other_commit_bytes: Some(unclassified_other_bytes),
                 other_commit_pct: part.other_commit_pct(),
+                driver_or_heap_split,
                 top_other_bases: part
                     .top_other_bases
                     .iter()
@@ -610,6 +653,7 @@ impl SamplerState {
         } else {
             AttributionReport {
                 va_accounting_note: ledger::VA_ACCOUNTING_NOTE.to_string(),
+                driver_or_heap_split,
                 ..AttributionReport::default()
             }
         };
@@ -646,7 +690,6 @@ impl SamplerState {
             })
             .collect();
 
-        let sc = &self.ledger.last_subcounts;
         let idle_s = |last_touch: Option<u64>| {
             last_touch.map(|t| now.saturating_sub(t) as f64 / 1000.0)
         };
@@ -656,6 +699,12 @@ impl SamplerState {
             d3d12_heaps_dxgi_non_local_bytes: sc.d3d12_heaps_dxgi_non_local_bytes,
             d3d12_heaps_dxgi_non_local_budget_bytes: sc.d3d12_heaps_dxgi_non_local_budget_bytes,
             d3d12_heaps_net_commit_bytes: sc.d3d12_heaps_net_commit_bytes,
+            d3d12_tracked_heaps_bytes: tracked_heaps.map(D3d12TrackedHeaps::total_bytes),
+            d3d12_vram_target_pools_bytes: tracked_heaps.map(|h| h.vram_target_pools_bytes),
+            d3d12_vram_arenas_bytes: tracked_heaps.map(|h| h.vram_arenas_bytes),
+            d3d12_sparse_pools_bytes: tracked_heaps.map(|h| h.sparse_pools_bytes),
+            d3d12_placed_and_committed_bytes: tracked_heaps.map(|h| h.placed_and_committed_bytes),
+            d3d12_non_local_fallback_bytes: tracked_heaps.map(|h| h.non_local_fallback_bytes),
             driver_blobs_compute_bytes: sc.driver_blobs_compute_bytes,
             driver_blobs_graphics_bytes: sc.driver_blobs_graphics_bytes,
             driver_blobs_entries: sc.driver_blobs_entries,
@@ -739,7 +788,6 @@ impl SamplerState {
             None
         };
 
-        let to_mb = |b: u64| b as f64 / (1024.0 * 1024.0);
         let mut top_owners: Vec<TopOwnerBrief> = owners
             .iter()
             .filter(|o| o.committed_bytes > 0 || o.resident_peak_bytes.unwrap_or(0) > 0)
@@ -799,6 +847,9 @@ impl SamplerState {
             private_minus_ws_proxy_mb: paging.private_minus_ws_proxy_bytes.map(to_mb),
             private_minus_ws_proxy_note: paging.private_minus_ws_proxy_note.clone(),
             other_commit_pct: attribution.other_commit_pct,
+            driver_nocache_heaps_mb: attribution.driver_or_heap_split.driver_nocache_heaps_mb,
+            d3d12_tracked_heaps_mb: attribution.driver_or_heap_split.d3d12_tracked_heaps_mb,
+            unclassified_other_mb: attribution.driver_or_heap_split.unclassified_other_mb,
             workers_concurrent_peak_ws_mb: workers_report.concurrent_peak_ws_bytes.map(to_mb),
             dxcache_resident_peak_mb: dxcache.resident_peak_bytes.map(to_mb),
             top_owners,
@@ -829,6 +880,31 @@ impl SamplerState {
 static STATE: OnceLock<Mutex<SamplerState>> = OnceLock::new();
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 static VERDICT_LOGGED: AtomicBool = AtomicBool::new(false);
+static WS_WATCH_DEDICATED: AtomicBool = AtomicBool::new(false);
+
+fn drain_ws_watch_once(
+    state_lock: &Mutex<SamplerState>,
+    scratch: &mut WsWatchScratch,
+    buf_entries: &mut usize,
+) -> (usize, bool) {
+    let Some(batch) = win32::poll_ws_changes_reusing(scratch, buf_entries) else {
+        return (0, false);
+    };
+    let observed = batch.events.len();
+    let overflow = batch.overflow || batch.lost_events > 0;
+    if observed == 0 && !overflow {
+        return (0, false);
+    }
+    let mut g = state_lock.lock().unwrap_or_else(|e| e.into_inner());
+    g.ws_watch.buffer_entries = *buf_entries;
+    g.sync_memory_changes();
+    g.ws_watch.record_batch(&batch);
+    for &(page_va, _pc, _tid) in &batch.events {
+        let kind = g.known_resident.classify_ws_addition(page_va);
+        g.ledger.record_ws_fault(page_va, kind);
+    }
+    (observed, overflow)
+}
 
 /// Execute one sampling cycle with OS queries strictly outside `STATE` lock.
 fn run_tick(state_lock: &Mutex<SamplerState>, tick: u64) {
@@ -924,8 +1000,9 @@ fn run_tick(state_lock: &Mutex<SamplerState>, tick: u64) {
         }
     }
 
-    // 2. Every 250 ms: WS-watch poll (outside lock, merged under lock with memory_changes sync).
-    if switches.ws_watch && ws_available {
+    // 2. Fallback inline WS-watch poll (skipped when dedicated 20–50 ms `ucl-ram-ws-watch`
+    // thread is running; still active for isolated tests or if the dedicated thread failed to spawn).
+    if switches.ws_watch && ws_available && !WS_WATCH_DEDICATED.load(Ordering::Acquire) {
         let batch_opt = win32::poll_ws_changes(&mut ws_buf_entries);
         if let Some(batch) = batch_opt {
             let mut g = state_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1095,6 +1172,32 @@ pub fn start(logs_dir: &Path) {
         switches.workers as u8,
         switches.dxcache as u8,
     );
+
+    if switches.ws_watch && ws_ok {
+        if std::thread::Builder::new()
+            .name("ucl-ram-ws-watch".into())
+            .spawn(|| {
+                let Some(state_lock) = STATE.get() else {
+                    return;
+                };
+                let mut scratch = WsWatchScratch::new();
+                let mut buf_entries = win32::DEFAULT_WS_WATCH_ENTRIES;
+                let mut sleep_ms = WS_WATCH_ACTIVE_POLL_MS;
+                while !SHUTDOWN.load(Ordering::Acquire) {
+                    let (observed, overflow) =
+                        drain_ws_watch_once(state_lock, &mut scratch, &mut buf_entries);
+                    sleep_ms = win32::next_ws_watch_sleep_ms(observed, overflow, sleep_ms);
+                    if SHUTDOWN.load(Ordering::Acquire) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(sleep_ms));
+                }
+            })
+            .is_ok()
+        {
+            WS_WATCH_DEDICATED.store(true, Ordering::Release);
+        }
+    }
 
     let _ = std::thread::Builder::new()
         .name("ucl-ram-telemetry".into())

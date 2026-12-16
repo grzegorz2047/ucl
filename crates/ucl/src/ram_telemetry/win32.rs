@@ -20,6 +20,42 @@ pub(crate) const PAGE_BYTES: usize = 0x1000;
 pub(crate) const BLOCK_BYTES: usize = 0x1_0000;
 /// Explicit disclaimer attached to `private_commit - working_set` everywhere it is reported.
 pub(crate) const PRIVATE_MINUS_WS_PROXY_NOTE: &str = "proxy_only_not_measured_pagefile";
+/// Windows `PAGE_NOCACHE` (`0x200`) and `PAGE_WRITECOMBINE` (`0x400`) protection modifiers
+/// characteristic of WDDM / GPU driver heap mappings (e.g. `0x404`, `0x204`).
+pub(crate) const PAGE_NOCACHE_OR_WRITECOMBINE_MASK: u32 = 0x200 | 0x400;
+/// Initial `GetWsChangesEx` buffer size (65,536 entries ≈ 2 MiB reusable scratch) to keep
+/// working-set watch coverage high across allocation bursts.
+pub(crate) const DEFAULT_WS_WATCH_ENTRIES: usize = 65_536;
+/// Adaptive `ws_watch` drain cadence (ms): aggressive during overflows, responsive when active,
+/// relaxed when idle.
+pub(crate) const WS_WATCH_MIN_POLL_MS: u64 = 20;
+pub(crate) const WS_WATCH_ACTIVE_POLL_MS: u64 = 50;
+pub(crate) const WS_WATCH_IDLE_POLL_MS: u64 = 100;
+
+/// Whether a Win32 region protection value carries `PAGE_NOCACHE` (`0x200`) or
+/// `PAGE_WRITECOMBINE` (`0x400`), identifying uncached/write-combined driver heap VA spans.
+#[inline]
+pub(crate) const fn is_driver_nocache_or_wc_protect(protect: u32) -> bool {
+    (protect & PAGE_NOCACHE_OR_WRITECOMBINE_MASK) != 0
+}
+
+/// Choose the next sleep duration (ms) for the dedicated `ws_watch` drainer thread.
+#[inline]
+pub(crate) const fn next_ws_watch_sleep_ms(
+    observed_events: usize,
+    overflow: bool,
+    prev_sleep_ms: u64,
+) -> u64 {
+    if overflow {
+        WS_WATCH_MIN_POLL_MS
+    } else if observed_events > 0 {
+        WS_WATCH_ACTIVE_POLL_MS
+    } else if prev_sleep_ms < WS_WATCH_ACTIVE_POLL_MS {
+        WS_WATCH_ACTIVE_POLL_MS
+    } else {
+        WS_WATCH_IDLE_POLL_MS
+    }
+}
 
 /// x64 Windows `SYSTEM_PROCESS_INFORMATION` fixed header (`size_of == 0x100` bytes).
 ///
@@ -340,6 +376,7 @@ pub(crate) struct WorkingSetSampleResult {
 
 /// Platform-neutral representation of one `PSAPI_WS_WATCH_INFORMATION_EX` record.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct WsChangeRaw {
     pub faulting_pc: usize,
     pub faulting_va: usize,
@@ -366,7 +403,7 @@ pub(crate) struct WsChangesBatch {
 /// - `FaultingPc != 0`: valid working-set addition (`FaultingVa` rounded down to 4 KiB page).
 /// - `FaultingPc == 0 && FaultingVa != 0`: overflow sentinel; `FaultingVa` carries `lost_events`.
 /// - `FaultingPc == 0 && FaultingVa == 0`: normal end-of-list terminator.
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn parse_ws_changes_ex(entries: &[WsChangeRaw]) -> WsChangesBatch {
     let mut batch = WsChangesBatch::default();
     for entry in entries {
@@ -406,7 +443,7 @@ impl WsWatchState {
             lost_events: 0,
             overflow_polls: 0,
             poll_count: 0,
-            buffer_entries: 4096,
+            buffer_entries: DEFAULT_WS_WATCH_ENTRIES,
         }
     }
 
@@ -474,7 +511,7 @@ mod imp {
     const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
     const ERROR_NO_MORE_ITEMS: u32 = 259;
     const MAX_NT_SPI_BUF_BYTES: usize = 32 << 20;
-    const MAX_WS_WATCH_ENTRIES: usize = 65_536;
+    const MAX_WS_WATCH_ENTRIES: usize = 131_072;
 
     type NtQuerySystemInformationFn = unsafe extern "system" fn(
         system_information_class: u32,
@@ -825,33 +862,57 @@ mod imp {
         unsafe { init_fn(GetCurrentProcess()) != 0 }
     }
 
-    /// Poll working-set additions since the previous call via `K32GetWsChangesEx`.
-    /// Grows `buffer_entries` automatically on `ERROR_INSUFFICIENT_BUFFER` up to `MAX_WS_WATCH_ENTRIES`.
-    pub(crate) fn poll_ws_changes(buffer_entries: &mut usize) -> Option<WsChangesBatch> {
+    /// Reusable scratch buffer for `K32GetWsChangesEx` polls so frequent 20–50 ms drains pay
+    /// zero per-poll multi-MiB heap allocation churn.
+    pub(crate) struct WsWatchScratch {
+        buf: Vec<PSAPI_WS_WATCH_INFORMATION_EX>,
+    }
+
+    impl WsWatchScratch {
+        pub(crate) fn new() -> Self {
+            Self { buf: Vec::new() }
+        }
+    }
+
+    /// Poll working-set additions since the previous call via `K32GetWsChangesEx`, reusing
+    /// `scratch` across polls and growing `buffer_entries` automatically up to
+    /// `MAX_WS_WATCH_ENTRIES`.
+    pub(crate) fn poll_ws_changes_reusing(
+        scratch: &mut WsWatchScratch,
+        buffer_entries: &mut usize,
+    ) -> Option<WsChangesBatch> {
         let (_, get_fn) = resolve_ws_watch_fns()?;
         let proc = unsafe { GetCurrentProcess() };
         let mut entries_cap = (*buffer_entries).clamp(1024, MAX_WS_WATCH_ENTRIES);
 
         for _ in 0..4 {
-            let mut raw_buf: Vec<PSAPI_WS_WATCH_INFORMATION_EX> =
-                vec![unsafe { std::mem::zeroed() }; entries_cap];
+            if scratch.buf.len() < entries_cap {
+                scratch.buf.resize(entries_cap, unsafe { std::mem::zeroed() });
+            }
+            let slice = &mut scratch.buf[..entries_cap];
+            // Clear the leading slot so an empty-success return cannot inspect stale entries.
+            slice[0] = unsafe { std::mem::zeroed() };
             let mut cb = (entries_cap * std::mem::size_of::<PSAPI_WS_WATCH_INFORMATION_EX>())
                 as u32;
-            let ok = unsafe { get_fn(proc, raw_buf.as_mut_ptr(), &mut cb) != 0 };
+            let ok = unsafe { get_fn(proc, slice.as_mut_ptr(), &mut cb) != 0 };
             if ok {
                 *buffer_entries = entries_cap;
                 let count = (cb as usize / std::mem::size_of::<PSAPI_WS_WATCH_INFORMATION_EX>())
-                    .min(raw_buf.len());
-                let converted: Vec<WsChangeRaw> = raw_buf[..count]
-                    .iter()
-                    .map(|e| WsChangeRaw {
-                        faulting_pc: e.BasicInfo.FaultingPc as usize,
-                        faulting_va: e.BasicInfo.FaultingVa as usize,
-                        thread_id: e.FaultingThreadId,
-                        flags: e.Flags,
-                    })
-                    .collect();
-                let batch = parse_ws_changes_ex(&converted);
+                    .min(slice.len());
+                let mut batch = WsChangesBatch::default();
+                for e in &slice[..count] {
+                    let pc = e.BasicInfo.FaultingPc as usize;
+                    let va = e.BasicInfo.FaultingVa as usize;
+                    if pc == 0 {
+                        if va != 0 {
+                            batch.lost_events = batch.lost_events.saturating_add(va as u64);
+                            batch.overflow = true;
+                        }
+                        break;
+                    }
+                    let page_va = va & !(PAGE_BYTES - 1);
+                    batch.events.push((page_va, pc, e.FaultingThreadId));
+                }
                 if batch.overflow && entries_cap < MAX_WS_WATCH_ENTRIES {
                     *buffer_entries = (entries_cap * 2).min(MAX_WS_WATCH_ENTRIES);
                 }
@@ -877,6 +938,12 @@ mod imp {
             return None;
         }
         None
+    }
+
+    /// One-shot convenience wrapper for inline/test polls.
+    pub(crate) fn poll_ws_changes(buffer_entries: &mut usize) -> Option<WsChangesBatch> {
+        let mut scratch = WsWatchScratch::new();
+        poll_ws_changes_reusing(&mut scratch, buffer_entries)
     }
 
     /// Match committed `MEM_MAPPED` regions against NVIDIA DXCache paths via
@@ -970,6 +1037,21 @@ mod imp {
         false
     }
 
+    pub(crate) struct WsWatchScratch;
+
+    impl WsWatchScratch {
+        pub(crate) fn new() -> Self {
+            Self
+        }
+    }
+
+    pub(crate) fn poll_ws_changes_reusing(
+        _scratch: &mut WsWatchScratch,
+        _buffer_entries: &mut usize,
+    ) -> Option<WsChangesBatch> {
+        None
+    }
+
     pub(crate) fn poll_ws_changes(_buffer_entries: &mut usize) -> Option<WsChangesBatch> {
         None
     }
@@ -982,7 +1064,7 @@ mod imp {
 }
 
 pub(crate) use imp::{
-    classify_mapped_dxcache, current_pid, init_ws_watch, poll_ws_changes,
+    classify_mapped_dxcache, current_pid, init_ws_watch, poll_ws_changes, poll_ws_changes_reusing,
     query_current_process_memory, query_host_memory_status, query_pid_memory,
-    query_system_process_info, query_working_set_ex_ranges,
+    query_system_process_info, query_working_set_ex_ranges, WsWatchScratch,
 };

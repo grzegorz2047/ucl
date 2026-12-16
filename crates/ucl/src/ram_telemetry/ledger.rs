@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use crate::hle::d3d12x::memory_report::other_sweep::{merge_intervals, split_against_mask};
 
-use super::win32::{BLOCK_BYTES, PAGE_BYTES};
+use super::win32::{is_driver_nocache_or_wc_protect, BLOCK_BYTES, PAGE_BYTES};
 
 const TOP_OTHER_BASES_LIMIT: usize = 16;
 
@@ -53,11 +53,12 @@ pub(crate) enum OwnerId {
     MappedNvDxcache = 7,
     MappedOther = 8,
     ImageModules = 9,
-    DriverOrHeapOther = 10,
+    DriverNocacheHeaps = 10,
+    DriverOrHeapOther = 11,
 }
 
 impl OwnerId {
-    pub(crate) const COUNT: usize = 11;
+    pub(crate) const COUNT: usize = 12;
 
     pub(crate) const ALL: [OwnerId; Self::COUNT] = [
         Self::UmaCommitted,
@@ -70,6 +71,7 @@ impl OwnerId {
         Self::MappedNvDxcache,
         Self::MappedOther,
         Self::ImageModules,
+        Self::DriverNocacheHeaps,
         Self::DriverOrHeapOther,
     ];
 
@@ -85,6 +87,7 @@ impl OwnerId {
             Self::MappedNvDxcache => "mapped_nv_dxcache",
             Self::MappedOther => "mapped_other",
             Self::ImageModules => "image_modules",
+            Self::DriverNocacheHeaps => "driver_nocache_heaps",
             Self::DriverOrHeapOther => "driver_or_heap_other",
         }
     }
@@ -306,21 +309,29 @@ pub(crate) fn partition_va_regions(
                     &mut out.committed_by_owner,
                     &mut owned_spans,
                 );
+                let is_driver_nocache = is_driver_nocache_or_wc_protect(reg.protect);
+                let fallback_owner = if is_driver_nocache {
+                    OwnerId::DriverNocacheHeaps
+                } else {
+                    OwnerId::DriverOrHeapOther
+                };
                 let mut unknown_bytes = 0u64;
                 for (s, e) in rem {
-                    owned_spans.push((s, e, OwnerId::DriverOrHeapOther));
+                    owned_spans.push((s, e, fallback_owner));
                     unknown_bytes = unknown_bytes.saturating_add((e - s) as u64);
                 }
                 if unknown_bytes > 0 {
-                    out.committed_by_owner[OwnerId::DriverOrHeapOther as usize] = out
-                        .committed_by_owner[OwnerId::DriverOrHeapOther as usize]
+                    out.committed_by_owner[fallback_owner as usize] = out
+                        .committed_by_owner[fallback_owner as usize]
                         .saturating_add(unknown_bytes);
-                    let acc = other_by_base.entry(reg.alloc_base).or_default();
-                    acc.committed = acc.committed.saturating_add(unknown_bytes);
-                    acc.regions = acc.regions.saturating_add(1);
-                    if unknown_bytes >= acc.largest_slice {
-                        acc.largest_slice = unknown_bytes;
-                        acc.dominant_protect = reg.protect;
+                    if !is_driver_nocache {
+                        let acc = other_by_base.entry(reg.alloc_base).or_default();
+                        acc.committed = acc.committed.saturating_add(unknown_bytes);
+                        acc.regions = acc.regions.saturating_add(1);
+                        if unknown_bytes >= acc.largest_slice {
+                            acc.largest_slice = unknown_bytes;
+                            acc.dominant_protect = reg.protect;
+                        }
                     }
                 }
             }
@@ -493,6 +504,90 @@ impl KnownResidentTracker {
     }
 }
 
+/// Read-only D3D12 tracked-heap breakdown extracted from `memory_report::Snapshot::parts`
+/// (strictly excluding UMA windows and sparse CPU copy so nothing is ever double-counted).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct D3d12TrackedHeaps {
+    pub vram_target_pools_bytes: u64,
+    pub vram_arenas_bytes: u64,
+    pub sparse_pools_bytes: u64,
+    pub placed_and_committed_bytes: u64,
+    pub non_local_fallback_bytes: u64,
+}
+
+impl D3d12TrackedHeaps {
+    pub(crate) fn from_memory_report_parts(
+        parts: &[crate::hle::d3d12x::memory_report::Part],
+    ) -> Self {
+        use crate::hle::d3d12x::memory_report::Kind;
+        let mut out = Self::default();
+        for p in parts {
+            match (p.kind, p.owner) {
+                (
+                    Kind::Video,
+                    "target pages"
+                    | "target pools empty"
+                    | "target slack incl cooling"
+                    | "target pools retired",
+                ) => {
+                    out.vram_target_pools_bytes =
+                        out.vram_target_pools_bytes.saturating_add(p.bytes);
+                }
+                (Kind::Video, "arenas" | "arena slack") => {
+                    out.vram_arenas_bytes = out.vram_arenas_bytes.saturating_add(p.bytes);
+                }
+                (
+                    Kind::Video,
+                    "sparse tiles"
+                    | "sparse pools empty"
+                    | "sparse pool fragments"
+                    | "sparse pools retired",
+                ) => {
+                    out.sparse_pools_bytes = out.sparse_pools_bytes.saturating_add(p.bytes);
+                }
+                (
+                    Kind::Video,
+                    "tracked committed sampled textures"
+                    | "two-pass buffers"
+                    | "split scratch"
+                    | "small-texture heaps"
+                    | "depth twins"
+                    | "late_release"
+                    | "other committed DEFAULT",
+                ) => {
+                    out.placed_and_committed_bytes =
+                        out.placed_and_committed_bytes.saturating_add(p.bytes);
+                }
+                (
+                    Kind::NonLocal,
+                    "L0 spilled textures"
+                    | "texture upload staging"
+                    | "sparse staging/readback",
+                ) => {
+                    out.non_local_fallback_bytes =
+                        out.non_local_fallback_bytes.saturating_add(p.bytes);
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    pub(crate) const fn total_bytes(self) -> u64 {
+        self.vram_target_pools_bytes
+            .saturating_add(self.vram_arenas_bytes)
+            .saturating_add(self.sparse_pools_bytes)
+            .saturating_add(self.placed_and_committed_bytes)
+            .saturating_add(self.non_local_fallback_bytes)
+    }
+
+    pub(crate) const fn pools_and_arenas_bytes(self) -> u64 {
+        self.vram_target_pools_bytes
+            .saturating_add(self.vram_arenas_bytes)
+            .saturating_add(self.sparse_pools_bytes)
+    }
+}
+
 /// Non-additive subcounts (tracked separately from disjoint VA-range owner totals so
 /// overlapping DXGI/heap/cache views are never double-counted).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -502,6 +597,7 @@ pub(crate) struct Subcounts {
     pub d3d12_heaps_dxgi_non_local_bytes: Option<u64>,
     pub d3d12_heaps_dxgi_non_local_budget_bytes: Option<u64>,
     pub d3d12_heaps_net_commit_bytes: Option<u64>,
+    pub d3d12_tracked_heaps: Option<D3d12TrackedHeaps>,
     pub driver_blobs_compute_bytes: u64,
     pub driver_blobs_graphics_bytes: u64,
     pub driver_blobs_entries: usize,

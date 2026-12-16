@@ -5,22 +5,25 @@ use std::path::PathBuf;
 
 use super::idle_dup::{compute_owner_idle_dup, OwnerIdleDup};
 use super::ledger::{
-    partition_va_regions, KnownOwnerRanges, KnownResidentTracker, OwnerId, VaKind, VaRegionInput,
-    WsFaultKind, VA_ACCOUNTING_NOTE,
+    partition_va_regions, D3d12TrackedHeaps, KnownOwnerRanges, KnownResidentTracker, OwnerId,
+    VaKind, VaRegionInput, WsFaultKind, VA_ACCOUNTING_NOTE,
 };
 use super::report::{
     format_1hz_line, format_verdict_line, load_etw_sidecar, sanitize_clean_room_token,
-    write_atomic, EtwHardFaultsSidecar, RamReport, RunIdentity, ETW_SIDECAR_FILE_NAME,
-    ETW_SIDECAR_START_SKEW_S, REPORT_FILE_NAME,
+    write_atomic, EtwHardFaultsSidecar, RamReport, RunIdentity, DRIVER_OR_HEAP_SPLIT_NOTE,
+    ETW_SIDECAR_FILE_NAME, ETW_SIDECAR_START_SKEW_S, REPORT_FILE_NAME,
 };
 use super::win32::{
-    parse_system_process_info, parse_ws_changes_ex, parse_ws_ex_flags, sample_page_addresses,
-    MonotonicU32, ProcessMemorySample, SystemProcessInformationHeader, WsChangeRaw, WsWatchState,
-    BLOCK_BYTES, PAGE_BYTES, PRIVATE_MINUS_WS_PROXY_NOTE, SMALL_SPAN_FULL_THRESHOLD,
-    WS_SAMPLE_STRIDE,
+    is_driver_nocache_or_wc_protect, next_ws_watch_sleep_ms, parse_system_process_info,
+    parse_ws_changes_ex, parse_ws_ex_flags, sample_page_addresses, MonotonicU32,
+    ProcessMemorySample, SystemProcessInformationHeader, WsChangeRaw, WsWatchState, BLOCK_BYTES,
+    DEFAULT_WS_WATCH_ENTRIES, PAGE_BYTES, PRIVATE_MINUS_WS_PROXY_NOTE, SMALL_SPAN_FULL_THRESHOLD,
+    WS_SAMPLE_STRIDE, WS_WATCH_ACTIVE_POLL_MS, WS_WATCH_IDLE_POLL_MS, WS_WATCH_MIN_POLL_MS,
 };
 use super::workers::WorkerTracker;
-use super::{parse_switches, resolve_run_id, run_isolated_tick_for_test, Switches};
+use super::{
+    parse_switches, resolve_run_id, resolve_run_identity, run_isolated_tick_for_test, Switches,
+};
 
 fn temp_test_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -601,6 +604,7 @@ fn switch_precedence_and_atomic_json_roundtrip_with_etw_sidecar() {
         run_id: "run-roundtrip-1234".to_string(),
         pid: 1234,
         started_at_unix_s: 1_700_000_100,
+        require_run_id: false,
     };
     let sidecar = EtwHardFaultsSidecar {
         status: "captured".to_string(),
@@ -696,6 +700,7 @@ fn privacy_sanitization_strips_paths_and_emits_clean_room_outputs() {
         run_id: "run-privacy-4242".to_string(),
         pid: 4242,
         started_at_unix_s: 1_700_000_100,
+        require_run_id: false,
     };
     let bad_sidecar = r#"{
         "status": "C:\\Users\\u\\AppData\\Local\\NVIDIA\\DXCache\\0002.bin",
@@ -831,6 +836,7 @@ fn etw_sidecar_validation_rejects_stale_and_foreign_runs() {
         run_id: "run-4242-1700000500-0".to_string(),
         pid: 4242,
         started_at_unix_s: 1_700_000_500,
+        require_run_id: false,
     };
     let base_sidecar = EtwHardFaultsSidecar {
         status: "captured".to_string(),
@@ -963,4 +969,146 @@ fn gfx_records_queued_bytes_add_before_send_and_rollback_on_failure() {
     drop(tx_conc);
     assert_eq!(consumer.join().unwrap(), TOTAL);
     assert_eq!(queued.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn driver_nocache_heaps_splits_0x404_and_0x204_from_unclassified_other_and_tracks_d3d12_heaps() {
+    assert!(is_driver_nocache_or_wc_protect(0x404)); // PAGE_READWRITE | PAGE_WRITECOMBINE
+    assert!(is_driver_nocache_or_wc_protect(0x204)); // PAGE_READWRITE | PAGE_NOCACHE
+    assert!(!is_driver_nocache_or_wc_protect(0x04)); // PAGE_READWRITE
+
+    let regions = vec![
+        VaRegionInput {
+            base: 0x1000_0000,
+            alloc_base: 0x1000_0000,
+            size: 10 << 20, // 10 MiB WC driver heap (0x404)
+            is_commit: true,
+            kind: VaKind::Private,
+            protect: 0x404,
+        },
+        VaRegionInput {
+            base: 0x2000_0000,
+            alloc_base: 0x2000_0000,
+            size: 6 << 20, // 6 MiB NC driver heap (0x204)
+            is_commit: true,
+            kind: VaKind::Private,
+            protect: 0x204,
+        },
+        VaRegionInput {
+            base: 0x3000_0000,
+            alloc_base: 0x3000_0000,
+            size: 4 << 20, // 4 MiB normal RW unclassified process/driver heap (0x04)
+            is_commit: true,
+            kind: VaKind::Private,
+            protect: 0x04,
+        },
+    ];
+    let part = partition_va_regions(&regions, &KnownOwnerRanges::default(), &HashSet::new());
+    assert_eq!(part.va_commit_private_bytes, 20 << 20);
+    assert_eq!(part.committed_by_owner[OwnerId::DriverNocacheHeaps as usize], 16 << 20);
+    assert_eq!(part.committed_by_owner[OwnerId::DriverOrHeapOther as usize], 4 << 20);
+    assert_eq!(part.intervals.owner_of(0x1000_1000), OwnerId::DriverNocacheHeaps);
+    assert_eq!(part.intervals.owner_of(0x2000_1000), OwnerId::DriverNocacheHeaps);
+    assert_eq!(part.intervals.owner_of(0x3000_1000), OwnerId::DriverOrHeapOther);
+    // Strict conservation: disjoint split equals total private VA commit with zero double-counting.
+    assert_eq!(
+        part.committed_by_owner[OwnerId::DriverNocacheHeaps as usize]
+            + part.committed_by_owner[OwnerId::DriverOrHeapOther as usize],
+        part.va_commit_private_bytes
+    );
+    // Remaining `other_commit_pct` counts ONLY unclassified cached private memory (4 / 20 = 20%).
+    assert!((part.other_commit_pct().unwrap() - 20.0).abs() < 1e-9);
+    assert_eq!(part.top_other_bases.len(), 1);
+    assert_eq!(part.top_other_bases[0].alloc_base, 0x3000_0000);
+
+    // Tracked D3D12 heaps extraction from `memory_report::Part` sums D3D12 objects without
+    // double-counting UMA windows or sparse CPU copy.
+    use crate::hle::d3d12x::memory_report::{Kind, Part};
+    let parts = vec![
+        Part { owner: "UMA window", kind: Kind::Commit, bytes: 4096 << 20 },
+        Part { owner: "UMA window", kind: Kind::NonLocal, bytes: 4096 << 20 },
+        Part { owner: "sparse CPU copy", kind: Kind::Commit, bytes: 512 << 20 },
+        Part { owner: "target pages", kind: Kind::Video, bytes: 100 << 20 },
+        Part { owner: "target slack incl cooling", kind: Kind::Video, bytes: 20 << 20 },
+        Part { owner: "arenas", kind: Kind::Video, bytes: 64 << 20 },
+        Part { owner: "sparse tiles", kind: Kind::Video, bytes: 200 << 20 },
+        Part { owner: "tracked committed sampled textures", kind: Kind::Video, bytes: 300 << 20 },
+        Part { owner: "small-texture heaps", kind: Kind::Video, bytes: 32 << 20 },
+        Part { owner: "L0 spilled textures", kind: Kind::NonLocal, bytes: 48 << 20 },
+        Part { owner: "texture upload staging", kind: Kind::NonLocal, bytes: 16 << 20 },
+    ];
+    let heaps = D3d12TrackedHeaps::from_memory_report_parts(&parts);
+    assert_eq!(heaps.vram_target_pools_bytes, 120 << 20);
+    assert_eq!(heaps.vram_arenas_bytes, 64 << 20);
+    assert_eq!(heaps.sparse_pools_bytes, 200 << 20);
+    assert_eq!(heaps.placed_and_committed_bytes, 332 << 20);
+    assert_eq!(heaps.non_local_fallback_bytes, 64 << 20);
+    assert_eq!(heaps.pools_and_arenas_bytes(), 384 << 20);
+    assert_eq!(heaps.total_bytes(), 780 << 20);
+    assert!(!DRIVER_OR_HEAP_SPLIT_NOTE.is_empty());
+}
+
+#[test]
+fn ws_watch_defaults_to_large_buffer_and_adaptive_cadence() {
+    let st = WsWatchState::new();
+    assert_eq!(st.buffer_entries, DEFAULT_WS_WATCH_ENTRIES);
+    assert!(st.buffer_entries >= 65_536);
+
+    assert_eq!(next_ws_watch_sleep_ms(0, true, WS_WATCH_IDLE_POLL_MS), WS_WATCH_MIN_POLL_MS);
+    assert_eq!(next_ws_watch_sleep_ms(50, false, WS_WATCH_IDLE_POLL_MS), WS_WATCH_ACTIVE_POLL_MS);
+    assert_eq!(next_ws_watch_sleep_ms(0, false, WS_WATCH_MIN_POLL_MS), WS_WATCH_ACTIVE_POLL_MS);
+    assert_eq!(next_ws_watch_sleep_ms(0, false, WS_WATCH_ACTIVE_POLL_MS), WS_WATCH_IDLE_POLL_MS);
+}
+
+#[test]
+fn etw_sidecar_requires_matching_run_id_when_env_run_id_is_set() {
+    let dir = temp_test_dir("etw-require-run-id");
+    let _cleanup = DirCleanup(dir.clone());
+    let sidecar_path = dir.join(ETW_SIDECAR_FILE_NAME);
+
+    let strict_id = resolve_run_identity(Some("explicit-run-42"), 4242, 1_700_000_500, 123);
+    assert!(strict_id.require_run_id);
+    assert_eq!(strict_id.run_id, "explicit-run-42");
+
+    let relaxed_id = resolve_run_identity(None, 4242, 1_700_000_500, 123);
+    assert!(!relaxed_id.require_run_id);
+
+    let blank_env_id = resolve_run_identity(Some("   "), 4242, 1_700_000_500, 123);
+    assert!(!blank_env_id.require_run_id);
+
+    let write_sidecar = |run_id: Option<&str>| {
+        let sc = EtwHardFaultsSidecar {
+            status: "captured".to_string(),
+            run_id: run_id.map(str::to_string),
+            target_pid: Some(4242),
+            started_at_unix_s: Some(1_700_000_500),
+            pagefile_hard_faults: Some(3),
+            ..EtwHardFaultsSidecar::default()
+        };
+        std::fs::write(&sidecar_path, serde_json::to_string_pretty(&sc).unwrap()).unwrap();
+    };
+
+    // 1. Missing `run_id` in sidecar MUST be rejected when `UCL_RAM_RUN_ID` is set (`require_run_id == true`),
+    //    even though PID and timestamp match exactly!
+    write_sidecar(None);
+    assert!(
+        load_etw_sidecar(&dir, &strict_id).is_none(),
+        "missing run_id must be rejected when UCL_RAM_RUN_ID is configured"
+    );
+    //    (When `UCL_RAM_RUN_ID` is NOT set, absent run_id still falls back to PID + timestamp.)
+    assert!(load_etw_sidecar(&dir, &relaxed_id).is_some());
+
+    // 2. Blank `run_id` is rejected in strict mode.
+    write_sidecar(Some("   "));
+    assert!(load_etw_sidecar(&dir, &strict_id).is_none());
+
+    // 3. Mismatched `run_id` is rejected in strict mode.
+    write_sidecar(Some("other-run-99"));
+    assert!(load_etw_sidecar(&dir, &strict_id).is_none());
+
+    // 4. Exact matching `run_id` + PID + timestamp is accepted in strict mode.
+    write_sidecar(Some("explicit-run-42"));
+    let loaded = load_etw_sidecar(&dir, &strict_id).expect("exact run_id must load");
+    assert_eq!(loaded.run_id.as_deref(), Some("explicit-run-42"));
+    assert_eq!(loaded.pagefile_hard_faults, Some(3));
 }
