@@ -236,9 +236,19 @@ unsafe fn warm_graphics(dev: Dev, d: &OwnedDesc) {
     }
 }
 
-fn run_owned_build(dev: Dev, owned: &OwnedDesc, build: unsafe fn(Dev, &OwnedDesc, *mut *mut c_void) -> bool) -> usize {
+fn run_owned_build(dev: Dev, owned: &Arc<OwnedDesc>, build: unsafe fn(Dev, &OwnedDesc, *mut *mut c_void) -> bool) -> usize {
     let mut out: *mut c_void = std::ptr::null_mut();
-    if unsafe { build(dev, owned, &mut out) } && !out.is_null() { out as usize } else { 0 }
+    if unsafe { build(dev, owned, &mut out) } && !out.is_null() {
+        out as usize
+    } else {
+        if super::super::pso_async::speculative_deferred() {
+            let owned_retry = owned.clone();
+            super::super::pso_async::stash_deferred_job(Box::new(move || {
+                run_owned_build(dev, &owned_retry, build)
+            }));
+        }
+        0
+    }
 }
 
 pub(super) unsafe fn build_graphics(dev: Dev, d: &OwnedDesc, out: *mut *mut c_void) -> bool {

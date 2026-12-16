@@ -363,9 +363,18 @@ pub(super) struct RestorationAttempt {
     pub(super) job: Mutex<Option<JobHandle>>,
     submitted: Condvar,
     foreground: AtomicBool,
+    waiters: AtomicUsize,
     outcome: Mutex<Option<RestorationOutcome>>,
     pressure_stats: Option<Arc<PipelinePressureCounters>>,
     pressure_reported: AtomicBool,
+}
+
+struct RestorationWaiterGuard(Arc<RestorationAttempt>);
+
+impl Drop for RestorationWaiterGuard {
+    fn drop(&mut self) {
+        self.0.waiters.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 #[allow(dead_code)]
@@ -375,6 +384,32 @@ enum RestorationOutcome {
 }
 
 impl RestorationAttempt {
+    pub(super) fn is_foreground(&self) -> bool {
+        self.foreground.load(Ordering::Acquire)
+    }
+
+    pub(super) fn is_blocked(&self) -> bool {
+        self.waiters.load(Ordering::Acquire) > 0
+    }
+
+    fn enter_waiter(self: &Arc<Self>) -> RestorationWaiterGuard {
+        self.waiters.fetch_add(1, Ordering::AcqRel);
+        RestorationWaiterGuard(self.clone())
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_foreground_blocked(token: RehydrateAttemptToken) -> Arc<Self> {
+        Arc::new(Self {
+            token,
+            job: Mutex::new(None),
+            submitted: Condvar::new(),
+            foreground: AtomicBool::new(true),
+            waiters: AtomicUsize::new(1),
+            outcome: Mutex::new(None),
+            pressure_stats: None,
+            pressure_reported: AtomicBool::new(false),
+        })
+    }
     fn report_terminal(&self, succeeded: bool) {
         if self.pressure_reported.compare_exchange(
             false, true, Ordering::AcqRel, Ordering::Acquire,
@@ -584,6 +619,7 @@ impl<const E: usize, const R: usize> RestorationCoordinator<E, R> {
             drop(admission);
             if priority == RehydratePriority::Foreground {
                 attempt.foreground.store(true, Ordering::Release);
+                super::super::real::notify_compile_gate_priority();
                 if let Some(job) = attempt.job.lock().unwrap().as_ref() {
                     let _ = job.promote(Priority::Foreground);
                 }
@@ -607,7 +643,9 @@ impl<const E: usize, const R: usize> RestorationCoordinator<E, R> {
         }
         let attempt = Arc::new(RestorationAttempt {
             token: token.clone(), job: Mutex::new(None), submitted: Condvar::new(),
-            foreground: AtomicBool::new(priority == RehydratePriority::Foreground), outcome: Mutex::new(None),
+            foreground: AtomicBool::new(priority == RehydratePriority::Foreground),
+            waiters: AtomicUsize::new(0),
+            outcome: Mutex::new(None),
             pressure_stats: self.pressure_stats.clone(), pressure_reported: AtomicBool::new(false),
         });
         self.attempts.lock().unwrap().push(attempt.clone());
@@ -645,12 +683,14 @@ impl<const E: usize, const R: usize> RestorationCoordinator<E, R> {
             Priority::Speculative
         };
         let job = q.submit(queue_priority, Box::new(move || {
-            #[cfg(test)]
-            let before_rebuild = before_rebuild.lock().unwrap().take();
-            #[cfg(test)]
-            if let Some(before_rebuild) = before_rebuild { before_rebuild() }
-            let recipe = reservation.recipe.clone();
-            let (result, proof) = rebuild_reserved_pinned(&queued_build, &recipe, Some(&token));
+            let (result, proof) = with_restoration_attempt(worker_attempt.clone(), || {
+                #[cfg(test)]
+                let before_rebuild = before_rebuild.lock().unwrap().take();
+                #[cfg(test)]
+                if let Some(before_rebuild) = before_rebuild { before_rebuild() }
+                let recipe = reservation.recipe.clone();
+                rebuild_reserved_pinned(&queued_build, &recipe, Some(&token))
+            });
             drop(reservation);
             #[cfg(test)]
             let captured = captured.lock().unwrap().take();
@@ -700,6 +740,12 @@ impl<const R: usize> RestorationTicket<R> {
     /// Waits only on this queue job, with no Build, recipe, ledger, list, or coordinator lock.
     pub(super) fn wait_and_take_pin(&self) -> Result<NativeGeneration, RehydrateCompletion> {
         let waiting = self.attempt.outcome.lock().unwrap().is_none();
+        let _waiter = waiting.then(|| {
+            self.attempt.foreground.store(true, Ordering::Release);
+            let guard = self.attempt.enter_waiter();
+            super::super::real::notify_compile_gate_priority();
+            guard
+        });
         let _pipeline_wait = waiting.then(|| crate::stall::span(crate::stall::StallKind::PipelineWait)).flatten();
         let _restoration_wait = waiting.then(|| crate::stall::span(crate::stall::StallKind::PipelineRestoreWait)).flatten();
         let mut job = self.attempt.job.lock().unwrap();

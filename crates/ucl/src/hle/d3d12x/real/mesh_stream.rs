@@ -257,6 +257,27 @@ unsafe fn try_direct_mesh_stream(
     let origin = driver_cache::current_blob_origin();
     let scope = driver_cache_scope(this);
     let shader_bytes = out.shader_bytes();
+    if super::super::pso_async::build_is_ahead()
+        && compile_slots::speculative_direct_mesh_deferred(shader_bytes)
+    {
+        static DEFERRED: AtomicU64 = AtomicU64::new(0);
+        let n = DEFERRED.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 8 || n.is_power_of_two() {
+            let max_bytes = compile_slots::speculative_direct_mesh_max_bytes();
+            let thread = std::thread::current().name().unwrap_or("title").to_string();
+            crate::xlog_info!(
+                "D3D12.X: {} (#{n})",
+                compile_slots::format_speculative_defer_event(
+                    "direct mesh",
+                    shader_bytes,
+                    max_bytes,
+                    &thread,
+                ),
+            );
+        }
+        super::super::pso_async::mark_speculative_deferred();
+        return Some(crate::util::E_PENDING);
+    }
     let disk_key = (shader_bytes != 0).then(|| scope.digest()).flatten().and_then(|scope_id| {
         two_pass_identity::direct_mesh_stream_key(&out.0, &samplers, ms_samplers, scope_id, windows)
     });
@@ -290,7 +311,7 @@ unsafe fn try_direct_mesh_stream(
         let d = [stream.0.len(), stream.0.as_ptr() as usize];
         let mut raw = std::ptr::null_mut();
         let mem_start = blob.is_some().then(memory_avail_mb).flatten();
-        let (hr, took) = driver_compile_identified(label, shader_bytes, false, None, blob.is_some(), || {
+        let (hr, took) = driver_compile_identified(label, shader_bytes, blob.is_none(), None, blob.is_some(), || {
             finish_pso(this, fs, d.as_ptr().cast(), riid, &mut raw)
         });
         if let Some(b) = blob {

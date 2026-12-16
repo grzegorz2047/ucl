@@ -848,6 +848,75 @@ pub(super) fn try_pause_preload_with(
     PauseOutcome::Paused
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BuildQueuedOutcome {
+    Built,
+    Skipped,
+    Deferred,
+}
+
+pub(super) enum DeferOutcome {
+    Deferred,
+    RetryNow(Job),
+}
+
+/// Return a deferred speculative preload job cleanly back to lazy state (`sent = false`,
+/// `paused_preload = false`, `job = Some(retry_job)`) using a `SeqCst` Dekker handoff against
+/// concurrent demand (`resolve` / `want`). Never queues into `PAUSED_PRELOADS` so preload workers
+/// do not spin on large speculative builds; demand binds build immediately on first use.
+pub(super) fn try_defer_speculative_build(
+    build: &Arc<Build>,
+    retry_job: Job,
+    was_sent_queued: bool,
+) -> DeferOutcome {
+    try_defer_speculative_build_with(build, retry_job, was_sent_queued, || {})
+}
+
+pub(super) fn try_defer_speculative_build_with(
+    build: &Arc<Build>,
+    retry_job: Job,
+    was_sent_queued: bool,
+    after_clear_sent: impl FnOnce(),
+) -> DeferOutcome {
+    *build.job.lock().unwrap() = Some(retry_job);
+    if !was_sent_queued {
+        if build.sent.load(Ordering::SeqCst) || pause_blocked_by_demand_or_terminal(build) {
+            if let Some(job) = build.job.lock().unwrap().take() {
+                return DeferOutcome::RetryNow(job);
+            }
+        }
+        return DeferOutcome::Deferred;
+    }
+    let mut queued = build.queued.lock().unwrap();
+    if pause_blocked_by_demand_or_terminal(build) {
+        drop(queued);
+        return match build.job.lock().unwrap().take() {
+            Some(job) => DeferOutcome::RetryNow(job),
+            None => DeferOutcome::Deferred,
+        };
+    }
+    let released_queue = build.note_paused_queued();
+    build.sent.store(false, Ordering::SeqCst);
+    after_clear_sent();
+    if pause_blocked_by_demand_or_terminal(build) {
+        if !build.sent.swap(true, Ordering::SeqCst) {
+            if released_queue {
+                build.note_queued();
+            }
+            drop(queued);
+            return match build.job.lock().unwrap().take() {
+                Some(job) => DeferOutcome::RetryNow(job),
+                None => DeferOutcome::Deferred,
+            };
+        }
+        // A lock-free demand claimant won `sent = true` and owns building `retry_job`.
+        queued.take();
+        return DeferOutcome::Deferred;
+    }
+    queued.take();
+    DeferOutcome::Deferred
+}
+
 fn try_pause_preload(queued_build: &Arc<Build>, preload_rank: Option<usize>) -> PauseOutcome {
     try_pause_preload_with(
         queued_build,
@@ -976,25 +1045,30 @@ fn submit_job(q: &BuildQueue, build: &Arc<Build>, priority: Priority, preload: b
                 used::log_preload_memory_snapshot("start", 0);
             }
         }
-        let built = build_queued(&queued_build);
-        if built && preload && on_preload_worker {
-            note_built_ahead();
-            let n = PRELOAD_BUILT.fetch_add(1, Ordering::Relaxed) + 1;
-            if PRELOAD_WAS_PAUSED.load(Ordering::Acquire)
-                && used::preload_memory_headroom_ok()
-                && PRELOAD_WAS_PAUSED.swap(false, Ordering::AcqRel)
-            {
-                PRELOAD_PAUSED_LOGGED.store(false, Ordering::Release);
-                used::log_preload_memory_snapshot("resumed", n);
-            } else if n % 256 == 0 {
-                used::log_preload_memory_snapshot("checkpoint", n);
-            } else if n >= 16
-                && !queue().has_ranked_preloads_queued()
-                && !has_paused_preloads()
-                && !PRELOAD_DRAIN_LOGGED.swap(true, Ordering::AcqRel)
-            {
-                used::log_preload_memory_snapshot("drained", n);
+        match build_queued_outcome(&queued_build) {
+            BuildQueuedOutcome::Deferred => return,
+            BuildQueuedOutcome::Built => {
+                if preload && on_preload_worker {
+                    note_built_ahead();
+                    let n = PRELOAD_BUILT.fetch_add(1, Ordering::Relaxed) + 1;
+                    if PRELOAD_WAS_PAUSED.load(Ordering::Acquire)
+                        && used::preload_memory_headroom_ok()
+                        && PRELOAD_WAS_PAUSED.swap(false, Ordering::AcqRel)
+                    {
+                        PRELOAD_PAUSED_LOGGED.store(false, Ordering::Release);
+                        used::log_preload_memory_snapshot("resumed", n);
+                    } else if n % 256 == 0 {
+                        used::log_preload_memory_snapshot("checkpoint", n);
+                    } else if n >= 16
+                        && !queue().has_ranked_preloads_queued()
+                        && !has_paused_preloads()
+                        && !PRELOAD_DRAIN_LOGGED.swap(true, Ordering::AcqRel)
+                    {
+                        used::log_preload_memory_snapshot("drained", n);
+                    }
+                }
             }
+            BuildQueuedOutcome::Skipped => {}
         }
         queued_build.queued.lock().unwrap().take();
     }))
@@ -1061,20 +1135,27 @@ pub(super) fn fail_unrunnable_build(build: &Arc<Build>) {
     }
 }
 
-pub(super) fn build_queued(build: &Arc<Build>) -> bool {
+pub(super) fn build_queued_outcome(build: &Arc<Build>) -> BuildQueuedOutcome {
     // (released by the title meanwhile)
     if build.orphan.load(Ordering::Acquire) {
         drop_unstarted_job(build);
-        return false;
+        return BuildQueuedOutcome::Skipped;
     }
     // (None: an orphaned build was dropped before this queued work ran)
     let job = build.job.lock().unwrap().take();
     if let Some(job) = job {
-        run_build(build, job);
-        true
+        match run_build_with_sent(build, job, true) {
+            RunBuildOutcome::Completed => BuildQueuedOutcome::Built,
+            RunBuildOutcome::Deferred => BuildQueuedOutcome::Deferred,
+        }
     } else {
-        false
+        BuildQueuedOutcome::Skipped
     }
+}
+
+#[cfg(test)]
+pub(super) fn build_queued(build: &Arc<Build>) -> bool {
+    matches!(build_queued_outcome(build), BuildQueuedOutcome::Built)
 }
 
 /// This thread is a preload or backlog worker whose build nobody waits for (yet).
@@ -1098,14 +1179,16 @@ pub(in crate::hle::d3d12x) fn build_scoped<T: Send>(count: usize, width: usize, 
         results.lock().unwrap()[i] = Some(built);
     };
     let parent = BUILDING.with(|b| b.borrow().clone());
+    let parent_restoring = RESTORING.with(|r| r.borrow().clone());
     let priority = unsafe { GetThreadPriority(GetCurrentThread()) };
     std::thread::scope(|scope| {
         for _ in 1..width.min(count) {
-            let (parent, drain) = (parent.clone(), &drain);
+            let (parent, parent_restoring, drain) = (parent.clone(), parent_restoring.clone(), &drain);
             let helper = std::thread::Builder::new().name("ucl-pso-piece".into()).stack_size(64 << 20).spawn_scoped(scope, move || {
                 disable_ecoqos_for_worker_thread();
                 unsafe { SetThreadPriority(GetCurrentThread(), priority) };
                 BUILDING.with(|b| *b.borrow_mut() = parent);
+                RESTORING.with(|r| *r.borrow_mut() = parent_restoring);
                 drain();
             });
             if helper.is_err() { break }
@@ -1121,6 +1204,8 @@ pub(super) struct Pieces {
     pub(super) built: mpsc::Sender<(usize, usize)>,
     /// the pipeline they belong to: the title waiting for it waits for them too
     pub(super) parent: Option<Arc<Build>>,
+    /// active restoration attempt when rebuilding a split program
+    pub(super) parent_restoring: Option<Arc<restoration::RestorationAttempt>>,
 }
 
 impl Pieces {
@@ -1176,26 +1261,33 @@ impl Drop for HelperPriorityGuard<'_> {
 /// still for is queued: then this goes back to the queue behind it.
 pub(super) fn queue_helper(q: &'static BuildQueue, pieces: Arc<Pieces>) {
     let parent = pieces.parent.clone();
+    let restoring_blocking = pieces.parent_restoring.as_ref().is_some_and(|a| a.is_blocked());
     let work = Box::new(move || {
         let before = BUILDING.with(|b| b.replace(pieces.parent.clone()));
         let restore = RestoreBuilding(before);
+        let before_restoring = RESTORING.with(|r| r.replace(pieces.parent_restoring.clone()));
+        let restore_restoring = RestoreRestoring(before_restoring);
         let _prio = HelperPriorityGuard::enter(pieces.parent.as_ref());
         while pieces.build_one() {
             // (a reserved worker goes when nobody stands still for this program any more)
             let reserved = POOL.get().is_some_and(|pool| std::ptr::eq(pool, &RESERVED));
-            let ours = !reserved || pieces.parent.as_ref().is_some_and(|b| b.blocks());
+            let ours = !reserved
+                || pieces.parent.as_ref().is_some_and(|b| b.blocks())
+                || pieces.parent_restoring.as_ref().is_some_and(|a| a.is_blocked());
             if !ours || q.any_ready(Priority::Blocking) {
                 break;
             }
         }
         drop(_prio);
+        drop(restore_restoring);
         drop(restore);
         if pieces.any_left() {
             queue_helper(q, pieces);
         }
     });
     let Some(parent) = parent else {
-        let _ = q.submit(Priority::BoundSoon, work);
+        let priority = if restoring_blocking { Priority::Blocking } else { Priority::BoundSoon };
+        let _ = q.submit(priority, work);
         return;
     };
     // (under the lock: a thread that starts to wait sees the helper here, or is seen)
@@ -1230,6 +1322,7 @@ pub(in crate::hle::d3d12x) fn build_pieces(jobs: Vec<Job>, largest: usize) -> Ve
         jobs: Mutex::new(jobs.into_iter().enumerate().rev().collect()),
         built,
         parent: BUILDING.with(|b| b.borrow().clone()),
+        parent_restoring: RESTORING.with(|r| r.borrow().clone()),
     });
     let width = super::super::real::piece_builds_at_once(count, largest);
     if width > 1 {

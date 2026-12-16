@@ -1015,3 +1015,127 @@ fn paused_and_evicted_preloads_release_queued_builds_count() {
         assert_eq!(b.queue_state.load(Ordering::Acquire), QUEUE_DONE);
     }
 }
+
+#[test]
+fn speculative_direct_mesh_deferral_returns_build_to_lazy_and_handles_concurrent_demand() {
+    // 1a. Recipe-backed build: preload worker defers cleanly back to lazy (`sent=false`,
+    // `paused_preload=false`, `completed=false`, `job.is_some()`), then demand builds once.
+    let vtable = [0usize, rebuild_fake_add_ref as usize, rebuild_fake_release as usize];
+    let mut fake = RebuildFakePso { vtable: vtable.as_ptr(), refs: AtomicUsize::new(1) };
+    let fake_raw = &mut fake as *mut RebuildFakePso as usize;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_c = calls.clone();
+    let recipe = Recipe::new(move || {
+        calls_c.fetch_add(1, Ordering::AcqRel);
+        if build_is_ahead() {
+            mark_speculative_deferred();
+            return 0;
+        }
+        fake_raw
+    });
+    let b = Arc::new(Build::new_keyed(recipe.initial_job(), false, None, Some(recipe.clone())));
+    b.tracked.store(true, Ordering::Release);
+    b.sent.store(true, Ordering::SeqCst);
+    b.note_queued();
+
+    let b_pre = b.clone();
+    let outcome = std::thread::spawn(move || {
+        PRELOAD_WORKER.set(true);
+        build_queued_outcome(&b_pre)
+    })
+    .join()
+    .unwrap();
+    assert_eq!(outcome, BuildQueuedOutcome::Deferred);
+    assert_eq!(calls.load(Ordering::Acquire), 1);
+    assert!(!b.completed.load(Ordering::Acquire), "deferred build must not complete");
+    assert!(!b.sent.load(Ordering::SeqCst), "deferred build must clear sent for demand");
+    assert!(!b.paused_preload.load(Ordering::Acquire), "deferred direct-mesh must not enter paused_preload loop");
+    assert_eq!(b.queue_state.load(Ordering::Acquire), QUEUE_IDLE);
+    assert!(b.job.lock().unwrap().is_some(), "retry job must be restored");
+
+    // Demand now claims and runs it on a normal worker.
+    b.used.store(true, Ordering::SeqCst);
+    assert!(!b.sent.swap(true, Ordering::SeqCst));
+    b.note_queued();
+    assert_eq!(build_queued_outcome(&b), BuildQueuedOutcome::Built);
+    assert_eq!(calls.load(Ordering::Acquire), 2);
+    assert!(b.completed.load(Ordering::Acquire));
+    assert_eq!(b.real.load(Ordering::Acquire), fake_raw);
+    assert_eq!(b.queue_state.load(Ordering::Acquire), QUEUE_DONE);
+    let raw_owner = b.real.swap(0, Ordering::AcqRel);
+    drop(b);
+    drop(recipe);
+    release(raw_owner);
+    assert_eq!(fake.refs.load(Ordering::Relaxed), 0);
+
+    // 1b. One-shot (non-recipe) build using `stash_deferred_job`: defers cleanly and runs on demand.
+    let one_shot_calls = Arc::new(AtomicUsize::new(0));
+    let os_c = one_shot_calls.clone();
+    let b_os = Arc::new(Build::new(
+        Box::new(move || {
+            os_c.fetch_add(1, Ordering::AcqRel);
+            if build_is_ahead() {
+                let os_retry = os_c.clone();
+                mark_speculative_deferred();
+                stash_deferred_job(Box::new(move || {
+                    os_retry.fetch_add(1, Ordering::AcqRel);
+                    0x7000_1234
+                }));
+                return 0;
+            }
+            0x7000_1234
+        }),
+        false,
+    ));
+    b_os.tracked.store(true, Ordering::Release);
+    b_os.sent.store(true, Ordering::SeqCst);
+    b_os.note_queued();
+    let b_os_pre = b_os.clone();
+    let os_outcome = std::thread::spawn(move || {
+        PRELOAD_WORKER.set(true);
+        build_queued_outcome(&b_os_pre)
+    })
+    .join()
+    .unwrap();
+    assert_eq!(os_outcome, BuildQueuedOutcome::Deferred);
+    assert_eq!(one_shot_calls.load(Ordering::Acquire), 1);
+    b_os.used.store(true, Ordering::SeqCst);
+    assert!(!b_os.sent.swap(true, Ordering::SeqCst));
+    b_os.note_queued();
+    assert_eq!(build_queued_outcome(&b_os), BuildQueuedOutcome::Built);
+    assert_eq!(one_shot_calls.load(Ordering::Acquire), 2);
+    assert_eq!(b_os.real.load(Ordering::Acquire), 0x7000_1234);
+
+    // 2. Concurrent demand arriving inside the Dekker window (`after_clear_sent`) without winning
+    // `sent` forces the deferring worker to reclaim and retry immediately without stranding.
+    let b2 = Arc::new(Build::new(Box::new(|| 0xCAFE_1234), false));
+    b2.tracked.store(true, Ordering::Release);
+    b2.sent.store(true, Ordering::SeqCst);
+    b2.note_queued();
+    let retry_job = b2.job.lock().unwrap().take().unwrap();
+    let defer = try_defer_speculative_build_with(&b2, retry_job, true, || {
+        b2.used.store(true, Ordering::SeqCst);
+    });
+    match defer {
+        DeferOutcome::RetryNow(job) => {
+            assert!(b2.sent.load(Ordering::SeqCst));
+            assert_eq!(b2.queue_state.load(Ordering::Acquire), QUEUE_ACTIVE);
+            assert_eq!(job(), 0xCAFE_1234);
+        }
+        DeferOutcome::Deferred => panic!("concurrent demand without sent-claimant must retry immediately"),
+    }
+
+    // 3. Concurrent demand claiming `sent = true` inside the Dekker window takes ownership cleanly.
+    let b3 = Arc::new(Build::new(Box::new(|| 0xCAFE_5678), false));
+    b3.tracked.store(true, Ordering::Release);
+    b3.sent.store(true, Ordering::SeqCst);
+    b3.note_queued();
+    let retry_job3 = b3.job.lock().unwrap().take().unwrap();
+    let defer3 = try_defer_speculative_build_with(&b3, retry_job3, true, || {
+        b3.used.store(true, Ordering::SeqCst);
+        assert!(!b3.sent.swap(true, Ordering::SeqCst));
+    });
+    assert!(matches!(defer3, DeferOutcome::Deferred), "claimant owns execution");
+    assert!(b3.sent.load(Ordering::SeqCst));
+    assert!(b3.job.lock().unwrap().is_some(), "claimant must find restored job");
+}

@@ -247,6 +247,8 @@ struct Demand {
 thread_local! {
     /// what this worker is building
     static BUILDING: std::cell::RefCell<Option<Arc<Build>>> = const { std::cell::RefCell::new(None) };
+    /// what evicted-pipeline restoration attempt this worker is currently running
+    static RESTORING: std::cell::RefCell<Option<Arc<restoration::RestorationAttempt>>> = const { std::cell::RefCell::new(None) };
     /// this is one of the workers reserved for low-priority preload builds
     static PRELOAD_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// the workers this thread is one of, if a replacement takes its place while it is held up
@@ -263,26 +265,40 @@ thread_local! {
     static PRELOAD_STEP: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// explicit late-build override for off-pool workers (e.g. `dispatch_chain`'s `ucl-pso-whole`)
     static JOB_LATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// speculative preload job deferred itself before driver compile (e.g. large direct mesh)
+    static SPECULATIVE_DEFERRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// replacement one-shot job stashed by a deferred speculative build when no Recipe exists
+    static DEFERRED_JOB: std::cell::RefCell<Option<Job>> = const { std::cell::RefCell::new(None) };
 }
 
-/// This thread is a worker and one of the title's threads waits for what it is building: the
-/// build must not stand back for the title's sake (`real::big_compile_turn`).
+/// This thread is a worker and one of the title's threads waits for what it is building (or
+/// restoring): the build must not stand back for the title's sake (`real::big_compile_turn`).
 pub(super) fn build_is_wanted() -> bool {
     BUILDING.with(|b| b.borrow().as_ref().is_some_and(|build| build.wanted.load(Ordering::Acquire)))
+        || RESTORING.with(|r| {
+            r.borrow()
+                .as_ref()
+                .is_some_and(|attempt| attempt.is_foreground() || attempt.is_blocked())
+        })
 }
 
 /// This thread is a worker and at least one title thread is actively blocked waiting for
-/// what it is building (`Build::blocked > 0`): strictly higher priority than merely `wanted`.
+/// what it is building (`Build::blocked > 0`) or restoring (`RestorationAttempt::waiters > 0`):
+/// strictly higher priority than merely `wanted`.
 pub(super) fn build_is_blocked() -> bool {
     BUILDING.with(|b| b.borrow().as_ref().is_some_and(|build| build.blocked.load(Ordering::Acquire) > 0))
+        || RESTORING.with(|r| r.borrow().as_ref().is_some_and(|attempt| attempt.is_blocked()))
 }
 
 /// Whether one of the title's threads waits for what this thread is doing, to be asked later and
-/// from another thread: a worker's build as `build_is_wanted`; a thread that is not UCL's is the
-/// title's own.
+/// from another thread: a worker's build or restoration as `build_is_wanted`; a thread that is
+/// not UCL's is the title's own.
 pub fn wanted_here() -> crate::gpu::recomp::dxc::Wanted {
     if let Some(build) = BUILDING.with(|b| b.borrow().clone()) {
         return Box::new(move || build.wanted.load(Ordering::Acquire));
+    }
+    if let Some(attempt) = RESTORING.with(|r| r.borrow().clone()) {
+        return Box::new(move || attempt.is_foreground() || attempt.is_blocked());
     }
     let own = crate::state::boot().is_some() && !std::thread::current().name().is_some_and(|n| n.starts_with("ucl-"));
     Box::new(move || own)
@@ -365,12 +381,42 @@ pub(super) fn with_late_build<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// This thread is a preload or backlog worker building a pipeline nobody has used yet: its huge
-/// driver compile gives its turn to any other (`real::big_compile_turn`).
+/// This thread is a preload or backlog worker building a pipeline nobody has used yet, or a
+/// speculative restoration attempt nobody has promoted/waited on yet: its compile gives its turn
+/// to any other (`real::big_compile_turn`).
 pub(super) fn build_is_ahead() -> bool {
     BUILDING.with(|b| b.borrow().as_ref().is_some_and(|build| {
         !build.used.load(Ordering::Relaxed) && build.demand.lock().unwrap().preload_thread != 0
-    }))
+    })) || RESTORING.with(|r| {
+        r.borrow()
+            .as_ref()
+            .is_some_and(|attempt| !attempt.is_foreground() && !attempt.is_blocked())
+    })
+}
+
+/// Signal that the current speculative preload job deferred itself before driver compilation so
+/// `run_build` returns the pipeline cleanly to lazy state instead of marking it failed.
+pub(super) fn mark_speculative_deferred() {
+    SPECULATIVE_DEFERRED.with(|f| f.set(true));
+}
+
+pub(super) fn speculative_deferred() -> bool {
+    SPECULATIVE_DEFERRED.with(|f| f.get())
+}
+
+pub(super) fn stash_deferred_job(job: Job) {
+    DEFERRED_JOB.with(|slot| *slot.borrow_mut() = Some(job));
+}
+
+fn clear_speculative_deferred() {
+    SPECULATIVE_DEFERRED.with(|f| f.set(false));
+    DEFERRED_JOB.with(|slot| *slot.borrow_mut() = None);
+}
+
+fn take_speculative_deferred() -> (bool, Option<Job>) {
+    let deferred = SPECULATIVE_DEFERRED.with(|f| f.replace(false));
+    let job = DEFERRED_JOB.with(|slot| slot.borrow_mut().take());
+    (deferred, job)
 }
 
 /// The build ahead on this thread waits for its pipeline's first use before its driver compile
@@ -421,6 +467,31 @@ impl Drop for RestoreBuilding {
     }
 }
 
+struct RestoreRestoring(Option<Arc<restoration::RestorationAttempt>>);
+
+impl Drop for RestoreRestoring {
+    fn drop(&mut self) {
+        RESTORING.with(|r| *r.borrow_mut() = self.0.take());
+    }
+}
+
+/// Run `f` with `RESTORING` bound to `attempt` on the current worker thread, restoring any
+/// previous restoration context on return or unwind without mutating the completed `Build`.
+fn with_restoration_attempt<R>(
+    attempt: Arc<restoration::RestorationAttempt>,
+    f: impl FnOnce() -> R,
+) -> R {
+    let prev = RESTORING.with(|r| r.replace(Some(attempt)));
+    let _restore = RestoreRestoring(prev);
+    f()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RunBuildOutcome {
+    Completed,
+    Deferred,
+}
+
 fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
     if let Some(message) = payload.downcast_ref::<&str>() {
         message
@@ -445,31 +516,67 @@ fn run_job(job: Job) -> usize {
 /// A worker's pipeline build (`preload`: lowest-priority worker; `normal_pool`: opt-in
 /// below-normal `NORMAL` worker when `UCL_PSO_NORMAL_BELOW_NORMAL=1` — both boost to
 /// `THREAD_PRIORITY_NORMAL` while `build.wanted` is true).
-fn run_build(build: &Arc<Build>, job: Job) {
+#[cfg(test)]
+fn run_build(build: &Arc<Build>, job: Job) -> RunBuildOutcome {
+    run_build_with_sent(build, job, false)
+}
+
+fn run_build_with_sent(build: &Arc<Build>, job: Job, was_sent_queued: bool) -> RunBuildOutcome {
+    run_build_inner(build, job, was_sent_queued, true)
+}
+
+fn run_build_inner(
+    build: &Arc<Build>,
+    mut job: Job,
+    was_sent_queued: bool,
+    mut allow_defer: bool,
+) -> RunBuildOutcome {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_NORMAL};
-    // Free the queued skip-promotion slot immediately once a worker starts building this PSO,
-    // while keeping its `wanted` demand active until `complete()` / `Drop`.
-    build.release_skip_promotion_slot();
-    let preload = PRELOAD_WORKER.get();
-    let normal_pool = !preload && workers::is_normal_pool() && workers::normal_below_normal_enabled();
-    BUILDING.with(|b| *b.borrow_mut() = Some(build.clone()));
-    if preload || normal_pool {
-        let mut d = build.demand.lock().unwrap();
-        let tid = unsafe { GetCurrentThreadId() };
-        if preload {
-            d.preload_thread = tid;
-        } else {
-            d.normal_thread = tid;
+    loop {
+        // Free the queued skip-promotion slot immediately once a worker starts building this PSO,
+        // while keeping its `wanted` demand active until `complete()` / `Drop`.
+        build.release_skip_promotion_slot();
+        let preload = PRELOAD_WORKER.get();
+        let normal_pool = !preload && workers::is_normal_pool() && workers::normal_below_normal_enabled();
+        clear_speculative_deferred();
+        BUILDING.with(|b| *b.borrow_mut() = Some(build.clone()));
+        if preload || normal_pool {
+            let mut d = build.demand.lock().unwrap();
+            let tid = unsafe { GetCurrentThreadId() };
+            if preload {
+                d.preload_thread = tid;
+            } else {
+                d.normal_thread = tid;
+            }
+            if build.wanted.load(Ordering::Acquire) {
+                unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL) };
+            }
         }
-        if build.wanted.load(Ordering::Acquire) {
-            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL) };
+        let real = {
+            let _running = RunningBuild { build, preload, normal_pool };
+            run_timed_job(build, job)
+        };
+        let (deferred, stashed_job) = take_speculative_deferred();
+        if real == 0 && deferred && allow_defer {
+            let retry_job = stashed_job.or_else(|| build.recipe.as_ref().map(|r| r.initial_job()));
+            if let Some(retry_job) = retry_job {
+                match workers::try_defer_speculative_build(build, retry_job, was_sent_queued) {
+                    workers::DeferOutcome::Deferred => return RunBuildOutcome::Deferred,
+                    workers::DeferOutcome::RetryNow(next_job) => {
+                        if build.orphan.load(Ordering::Acquire) {
+                            drop(next_job);
+                            return RunBuildOutcome::Deferred;
+                        }
+                        job = next_job;
+                        allow_defer = false;
+                        continue;
+                    }
+                }
+            }
         }
+        complete(build, real);
+        return RunBuildOutcome::Completed;
     }
-    let real = {
-        let _running = RunningBuild { build, preload, normal_pool };
-        run_timed_job(build, job)
-    };
-    complete(build, real);
 }
 
 /// `run_job` for `build`: when it started and whether its program was huge are noted for the logs

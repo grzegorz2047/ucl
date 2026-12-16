@@ -58,7 +58,7 @@ fn a_helper_gives_way_to_what_a_thread_waits_for() {
         }) as Job
     };
     let jobs = (10..15).map(job).enumerate().collect();
-    queue_helper(q, Arc::new(Pieces { jobs: Mutex::new(jobs), built, parent: Some(parent.clone()) }));
+    queue_helper(q, Arc::new(Pieces { jobs: Mutex::new(jobs), built, parent: Some(parent.clone()), parent_restoring: None }));
     assert!(waited_for.set(queued_on(q, &out, 1)).is_ok());
     assert!(q.try_run_one() && q.try_run_one());
     assert_eq!(*out.lock().unwrap(), [14, 1]);

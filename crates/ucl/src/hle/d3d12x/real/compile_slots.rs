@@ -55,6 +55,136 @@ fn env_count(v: Option<&str>, default: usize, min: usize, max: usize) -> usize {
     v.and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(default).clamp(min, max)
 }
 
+/// Default max DXIL size (`100 KiB`, `UCL_SPECULATIVE_DIRECT_MESH_MAX_KB`) allowed for
+/// speculative (`ahead`) direct-mesh driver preloads. Measured on NVIDIA: 15/45 direct-mesh
+/// cached-blob loads `>= 100 KiB` took `1..215 s` each vs 2/336 below `100 KiB`. Speculative
+/// preloads above this ceiling defer cleanly to first bind so preload workers never monopolize
+/// driver compile slots; foreground/demand builds are unaffected.
+pub(super) const SPECULATIVE_DIRECT_MESH_DEFAULT_MAX_BYTES: usize = 100 << 10;
+
+pub(super) fn speculative_direct_mesh_max_bytes_for(raw: Option<&str>) -> usize {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => SPECULATIVE_DIRECT_MESH_DEFAULT_MAX_BYTES,
+        Some(v) if v.eq_ignore_ascii_case("all") || v.eq_ignore_ascii_case("unlimited") => usize::MAX,
+        Some(v) => v
+            .parse::<usize>()
+            .ok()
+            .map_or(SPECULATIVE_DIRECT_MESH_DEFAULT_MAX_BYTES, |kb| kb.saturating_mul(1024)),
+    }
+}
+
+pub(super) fn speculative_direct_mesh_max_bytes() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        speculative_direct_mesh_max_bytes_for(
+            std::env::var("UCL_SPECULATIVE_DIRECT_MESH_MAX_KB").ok().as_deref(),
+        )
+    })
+}
+
+pub(super) fn speculative_direct_mesh_deferred(dxil_bytes: usize) -> bool {
+    let max_bytes = speculative_direct_mesh_max_bytes();
+    max_bytes != usize::MAX && dxil_bytes >= max_bytes
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum GateClass {
+    Blocked,
+    Wanted,
+    Normal,
+    Late,
+    Ahead,
+}
+
+impl GateClass {
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Blocked => "blocked",
+            Self::Wanted => "wanted",
+            Self::Normal => "normal",
+            Self::Late => "late",
+            Self::Ahead => "ahead",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::hle::d3d12x) struct SlotAdmission {
+    pub(super) lane: &'static str,
+    pub(super) class: GateClass,
+    pub(super) wanted: bool,
+    pub(super) blocked: bool,
+    pub(super) ahead: bool,
+    pub(super) occupied: usize,
+    pub(super) ahead_active: usize,
+    pub(super) cap: usize,
+    pub(super) most: usize,
+    pub(super) wanted_cap: usize,
+    pub(super) ahead_cap: usize,
+    pub(super) avail_bytes: Option<u64>,
+    pub(super) floor_bytes: u64,
+    pub(super) reason: &'static str,
+}
+
+fn format_opt_u64(v: Option<u64>) -> String {
+    v.map_or_else(|| "null".to_string(), |n| n.to_string())
+}
+
+/// Unified gate admission/deferral event format (`#2230` / `#2232` / `#2233`): single structured
+/// line carrying the exact fields needed by both PSO compile-gate forensics and the RAM governor.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn format_gate_grant(
+    epoch: u64,
+    adm: SlotAdmission,
+    kind: &str,
+    bytes: usize,
+    cached: bool,
+    waited: std::time::Duration,
+    driver: std::time::Duration,
+    thread: &str,
+) -> String {
+    format!(
+        "gate event epoch={epoch} pool={} owner=pso_compile class={} wanted={} blocked={} ahead={} occupied={} cap_bg={} cap_wanted={} cap_ahead={} ahead_active={} avail_bytes={} floor_bytes={} pending_bytes=0 request_bytes={} decision=admit reason={} wait_us={} driver_us={} kind=\"{}\" cached={} thread={}",
+        adm.lane,
+        adm.class.as_str(),
+        adm.wanted,
+        adm.blocked,
+        adm.ahead,
+        adm.occupied,
+        adm.most,
+        adm.wanted_cap,
+        adm.ahead_cap,
+        adm.ahead_active,
+        format_opt_u64(adm.avail_bytes),
+        adm.floor_bytes,
+        bytes,
+        adm.reason,
+        waited.as_micros(),
+        driver.as_micros(),
+        kind,
+        cached,
+        thread,
+    )
+}
+
+pub(super) fn format_speculative_defer_event(
+    kind: &str,
+    bytes: usize,
+    max_bytes: usize,
+    thread: &str,
+) -> String {
+    static DEFER_EPOCH: AtomicU64 = AtomicU64::new(0);
+    let epoch = DEFER_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
+    let avail = cached_memory_status().map(|(_, p, _)| p);
+    let occupied = *CACHED_BLOB_COMPILES.n.lock().unwrap();
+    let ahead_active = CACHED_BLOB_COMPILES.ahead_active.load(Ordering::Acquire);
+    let (cap_bg, cap_wanted, _, cap_ahead) = CACHED_BLOB_COMPILES.caps();
+    format!(
+        "gate event epoch={epoch} pool=cached_blob owner=pso_compile class=ahead wanted=false blocked=false ahead=true occupied={occupied} cap_bg={cap_bg} cap_wanted={cap_wanted} cap_ahead={cap_ahead} ahead_active={ahead_active} avail_bytes={} floor_bytes={max_bytes} pending_bytes=0 request_bytes={bytes} decision=defer reason=speculative_direct_mesh_cap wait_us=0 driver_us=0 kind=\"{kind}\" cached=true thread={thread}",
+        format_opt_u64(avail),
+    )
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SlotsMode {
     Fixed,
@@ -70,12 +200,14 @@ impl SlotsMode {
 }
 
 /// A counting semaphore: background driver compiles of big or cached-blob programs at once.
-pub(super) struct Slots {
+pub(in crate::hle::d3d12x) struct Slots {
     n: Mutex<usize>,
     cv: std::sync::Condvar,
     most: usize,
     wanted_most: usize,
     mode: SlotsMode,
+    /// active speculative (`ahead`) holders currently inside this lane (mutated only under `n`)
+    ahead_active: AtomicUsize,
     /// compiles that are not built ahead of their first use or late-replacement waiting for a slot
     urgent: AtomicUsize,
     /// builds actively wanted by a title thread/submit waiting at the gate (`big_compile_turn`):
@@ -90,13 +222,14 @@ pub(super) struct Slots {
 }
 
 impl Slots {
-    const fn new(most: usize, wanted_most: usize) -> Slots {
+    pub(in crate::hle::d3d12x) const fn new(most: usize, wanted_most: usize) -> Slots {
         Slots {
             n: Mutex::new(0),
             cv: std::sync::Condvar::new(),
             most,
             wanted_most,
             mode: if most == 0 && wanted_most == 0 { SlotsMode::Big } else { SlotsMode::Fixed },
+            ahead_active: AtomicUsize::new(0),
             urgent: AtomicUsize::new(0),
             wanted_waiting: AtomicUsize::new(0),
             blocked_waiting: AtomicUsize::new(0),
@@ -111,6 +244,7 @@ impl Slots {
             most: 1,
             wanted_most: 2,
             mode: SlotsMode::CachedBlob,
+            ahead_active: AtomicUsize::new(0),
             urgent: AtomicUsize::new(0),
             wanted_waiting: AtomicUsize::new(0),
             blocked_waiting: AtomicUsize::new(0),
@@ -125,6 +259,7 @@ impl Slots {
             most,
             wanted_most,
             mode: SlotsMode::CachedBlobFixed,
+            ahead_active: AtomicUsize::new(0),
             urgent: AtomicUsize::new(0),
             wanted_waiting: AtomicUsize::new(0),
             blocked_waiting: AtomicUsize::new(0),
@@ -140,6 +275,7 @@ impl Slots {
             most,
             wanted_most,
             mode: SlotsMode::Fixed,
+            ahead_active: AtomicUsize::new(0),
             urgent: AtomicUsize::new(0),
             wanted_waiting: AtomicUsize::new(0),
             blocked_waiting: AtomicUsize::new(0),
@@ -147,17 +283,37 @@ impl Slots {
         }
     }
 
-    /// Returns `(most, wanted_most, allow_blocked_overflow)` for the current phase/memory state.
-    fn caps(&self) -> (usize, usize, bool) {
+    const fn lane_name(&self) -> &'static str {
         match self.mode {
-            SlotsMode::Fixed | SlotsMode::CachedBlobFixed => (self.most, self.wanted_most, true),
-            SlotsMode::Big => (big_compiles_at_once(false), big_compiles_at_once(true), true),
+            SlotsMode::CachedBlob | SlotsMode::CachedBlobFixed => "cached_blob",
+            SlotsMode::Big => "big",
+            SlotsMode::Fixed if !self.ahead => "giant",
+            SlotsMode::Fixed => "medium",
+        }
+    }
+
+    /// Returns `(most, wanted_most, allow_blocked_overflow, ahead_cap)` for the current phase/memory state.
+    fn caps(&self) -> (usize, usize, bool, usize) {
+        match self.mode {
+            SlotsMode::Fixed | SlotsMode::CachedBlobFixed => (self.most, self.wanted_most, true, self.most),
+            SlotsMode::Big => {
+                let most = big_compiles_at_once(false);
+                (most, big_compiles_at_once(true), true, most)
+            }
             SlotsMode::CachedBlob => {
                 let (most, wanted_most, throttled) = cached_blob_compiles_state();
-                (most, wanted_most, !throttled)
+                (most, wanted_most, !throttled, cached_blob_ahead_cap(throttled))
             }
         }
     }
+}
+
+/// Maximum concurrent speculative (`ahead`) cached-blob loads admitted into the adaptive
+/// `CACHED_BLOB_COMPILES` lane: `0` while memory/VRAM throttling is active (no new speculative
+/// work enters under pressure), and `1` while unthrottled so a sudden shrink from `(3, 4)` down
+/// to `(1, 2)` can never leave both slots occupied by preloads.
+pub(super) const fn cached_blob_ahead_cap(throttled: bool) -> usize {
+    if throttled { 0 } else { 1 }
 }
 
 fn effective_slot_cap(
@@ -536,13 +692,37 @@ pub(in crate::hle::d3d12x) fn active_driver_compiles_summary() -> String {
         .join("; ")
 }
 
-pub(in crate::hle::d3d12x) struct SlotGuard(&'static Slots);
+pub(in crate::hle::d3d12x) struct SlotGuard {
+    slots: &'static Slots,
+    counted_ahead: bool,
+    admission: SlotAdmission,
+}
+
+impl SlotGuard {
+    pub(super) fn admission(&self) -> SlotAdmission {
+        self.admission
+    }
+}
 
 impl Drop for SlotGuard {
     fn drop(&mut self) {
-        *self.0.n.lock().unwrap() -= 1;
-        self.0.cv.notify_all();
+        let mut n = self.slots.n.lock().unwrap();
+        *n -= 1;
+        if self.counted_ahead {
+            self.slots.ahead_active.fetch_sub(1, Ordering::AcqRel);
+        }
+        drop(n);
+        self.slots.cv.notify_all();
     }
+}
+
+/// Wake any worker parked at a compile gate after its build or restoration attempt is promoted to
+/// foreground/blocking demand so it does not wait for the 50 ms condvar poll interval.
+pub(in crate::hle::d3d12x) fn notify_compile_gate_priority() {
+    CACHED_BLOB_COMPILES.cv.notify_all();
+    BIG_COMPILES.cv.notify_all();
+    MEDIUM_COMPILES.cv.notify_all();
+    GIANT_COMPILES.cv.notify_all();
 }
 
 static BIG_COMPILES: Slots = Slots::new(0, 0);
@@ -850,10 +1030,7 @@ thread_local! {
     static TEST_CACHED_BLOB_THROTTLED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-fn cached_blob_compiles_state() -> (usize, usize, bool) {
-    let bulk = super::super::pso_async::compile_phase()
-        == super::super::pso_async::COMPILE_PHASE_BULK_COMPILE;
-    let cores = std::thread::available_parallelism().map_or(4, usize::from);
+fn refresh_cached_blob_throttle_state() -> (CachedBlobThrottleCause, bool, bool, Option<u64>, Option<u64>) {
     let (avail_phys, commit_free) = match cached_memory_status() {
         Some((_, p, c)) => (Some(p), Some(c)),
         None => (None, None),
@@ -865,6 +1042,26 @@ fn cached_blob_compiles_state() -> (usize, usize, bool) {
     }
     let hard_reclaim = super::super::vram::hard_reclaim_active();
     let cause = CachedBlobThrottleCause::from_flags(ram_throttled, hard_reclaim);
+    (cause, ram_throttled, hard_reclaim, avail_phys, commit_free)
+}
+
+/// Unified live RAM/VRAM throttle signal shared between `CACHED_BLOB_COMPILES` (`768/1024 MiB`
+/// phys + `4/5 GiB` free commit hysteresis + hard VRAM reclaim) and speculative preload/ahead
+/// admission (`pso_async::used`).
+pub(in crate::hle::d3d12x) fn cached_blob_ram_throttled() -> bool {
+    #[cfg(test)]
+    if let Some(forced) = TEST_CACHED_BLOB_THROTTLED.with(|c| c.get()) {
+        return forced;
+    }
+    refresh_cached_blob_throttle_state().0.is_throttled()
+}
+
+fn cached_blob_compiles_state() -> (usize, usize, bool) {
+    let bulk = super::super::pso_async::compile_phase()
+        == super::super::pso_async::COMPILE_PHASE_BULK_COMPILE;
+    let cores = std::thread::available_parallelism().map_or(4, usize::from);
+    let (cause, ram_throttled, hard_reclaim, avail_phys, commit_free) =
+        refresh_cached_blob_throttle_state();
     #[cfg(test)]
     let test_override = TEST_CACHED_BLOB_THROTTLED.with(|c| c.get());
     #[cfg(test)]
@@ -880,11 +1077,12 @@ fn cached_blob_compiles_state() -> (usize, usize, bool) {
         if let Some(prev_cause) = CACHED_BLOB_THROTTLE.observe(cause) {
             if !cfg!(test) {
                 crate::xlog_info!(
-                    "D3D12.X: cached-blob throttle {} -> {} (slots=({}, {}), ram_hysteresis={}, hard_reclaim={}, avail_phys={} MB, avail_commit={} MB, bulk={})",
+                    "D3D12.X: cached-blob throttle {} -> {} (slots=({}, {}, ahead={}), ram_hysteresis={}, hard_reclaim={}, avail_phys={} MB, avail_commit={} MB, bulk={})",
                     prev_cause.as_str(),
                     cause.as_str(),
                     most,
                     wanted_most,
+                    cached_blob_ahead_cap(throttled),
                     ram_throttled,
                     hard_reclaim,
                     avail_phys.map_or(0, |b| b >> 20),
@@ -988,6 +1186,7 @@ pub(super) fn driver_compile_identified<R>(kind: &str, bytes: usize, gate: bool,
     });
     drop(gate_stall);
     let waited = waited.elapsed();
+    let admission = _slot.as_ref().map(SlotGuard::admission);
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
     let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1;
     let log = pso_trace() || bytes >= huge_bytes || medium;
@@ -1015,6 +1214,18 @@ pub(super) fn driver_compile_identified<R>(kind: &str, bytes: usize, gate: bool,
     super::super::pso_manifest::note(super::super::pso_manifest::Event::Build {
         kind, bytes, record, cached, driver_ms: took.as_millis(), waited_ms: waited.as_millis(),
     });
+    if let Some(adm) = admission {
+        if waited >= std::time::Duration::from_millis(500)
+            || took >= std::time::Duration::from_secs(1)
+            || pso_trace()
+        {
+            let thread = std::thread::current().name().unwrap_or("title").to_string();
+            crate::xlog_info!(
+                "D3D12.X: {}",
+                format_gate_grant(sequence, adm, kind, bytes, cached, waited, took, &thread),
+            );
+        }
+    }
     if log {
         crate::xlog_info!("D3D12.X: driver compile finish #{sequence}: {kind} PSO, {bytes} B DXIL, {} ms{}", took.as_millis(), gate_note(bytes >= huge_bytes || medium, gated, waited));
     } else if took >= std::time::Duration::from_secs(1) {
@@ -1025,7 +1236,18 @@ pub(super) fn driver_compile_identified<R>(kind: &str, bytes: usize, gate: bool,
             |hash| format!(", record {hash:016x}, driver blob {}", if cached { "supplied" } else { "absent" }),
         );
         let thread = std::thread::current().name().unwrap_or("title").to_string();
-        crate::xlog_info!("D3D12.X: slow driver compile #{sequence}: {kind} PSO, {bytes} B DXIL{record}, {} ms on {thread}", took.as_millis());
+        let gate_suffix = match admission {
+            Some(adm) if waited >= std::time::Duration::from_millis(500) => format!(
+                " [lane={} class={} waited_ms={} occ={}/{}]",
+                adm.lane,
+                adm.class.as_str(),
+                waited.as_millis(),
+                adm.occupied,
+                adm.cap,
+            ),
+            _ => String::new(),
+        };
+        crate::xlog_info!("D3D12.X: slow driver compile #{sequence}: {kind} PSO, {bytes} B DXIL{record}, {} ms on {thread}{gate_suffix}", took.as_millis());
     }
     (r, took)
 }
@@ -1089,7 +1311,7 @@ pub(super) fn big_compile_turn_with_late(
     big_compile_turn_with_priority(slots, commit_free, || false, wanted, ahead, late)
 }
 
-pub(super) fn big_compile_turn_with_priority(
+pub(in crate::hle::d3d12x) fn big_compile_turn_with_priority(
     slots: &'static Slots,
     commit_free: impl Fn() -> bool,
     blocked: impl Fn() -> bool,
@@ -1144,12 +1366,12 @@ pub(super) fn big_compile_turn_with_priority(
     let guard = loop {
         let is_blocked = blocked();
         let is_wanted = is_blocked || wanted();
-        let (most, wanted_cap, allow_blocked_overflow) = slots.caps();
+        let (most, wanted_cap, allow_blocked_overflow, ahead_cap) = slots.caps();
         let cap = effective_slot_cap(most, wanted_cap, allow_blocked_overflow, is_blocked, is_wanted);
         let is_ahead = !is_wanted && ahead();
         let is_late = !is_wanted && !is_ahead && late();
         let yields_to_urgent = is_ahead || is_late;
-        let open = slots.ahead || !is_ahead;
+        let open = !is_ahead || (slots.ahead && slots.ahead_active.load(Ordering::Acquire) < ahead_cap);
         let blocked_by_blocked = !is_blocked && slots.blocked_waiting.load(Ordering::Acquire) > 0;
         let blocked_by_wanted = !is_wanted && slots.wanted_waiting.load(Ordering::Acquire) > 0;
         let blocked_by_urgent = yields_to_urgent && slots.urgent.load(Ordering::Acquire) > 0;
@@ -1161,12 +1383,53 @@ pub(super) fn big_compile_turn_with_priority(
             && !blocked_by_urgent
         {
             *n += 1;
+            let occupied = *n;
+            let ahead_active = if is_ahead {
+                slots.ahead_active.fetch_add(1, Ordering::AcqRel) + 1
+            } else {
+                slots.ahead_active.load(Ordering::Acquire)
+            };
+            let class = if is_blocked {
+                GateClass::Blocked
+            } else if is_wanted {
+                GateClass::Wanted
+            } else if is_ahead {
+                GateClass::Ahead
+            } else if is_late {
+                GateClass::Late
+            } else {
+                GateClass::Normal
+            };
+            let (avail_bytes, floor_bytes, reason) = if slots.mode == SlotsMode::CachedBlob {
+                let (cause, _, _, avail_phys, _) = refresh_cached_blob_throttle_state();
+                let reason = if cause.is_throttled() { cause.as_str() } else { "ok" };
+                (avail_phys, 768u64 << 20, reason)
+            } else {
+                let avail_phys = cached_memory_status().map(|(_, p, _)| p);
+                (avail_phys, 0, "ok")
+            };
+            let admission = SlotAdmission {
+                lane: slots.lane_name(),
+                class,
+                wanted: is_wanted,
+                blocked: is_blocked,
+                ahead: is_ahead,
+                occupied,
+                ahead_active,
+                cap,
+                most,
+                wanted_cap,
+                ahead_cap,
+                avail_bytes,
+                floor_bytes,
+                reason,
+            };
             let had_waiter = counts.blocked || counts.wanted || counts.urgent;
             counts.set(false, false, false);
             if had_waiter {
                 slots.cv.notify_all();
             }
-            break SlotGuard(slots);
+            break SlotGuard { slots, counted_ahead: is_ahead, admission };
         }
         let prev_blocked = counts.blocked;
         let prev_wanted = counts.wanted;

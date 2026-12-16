@@ -145,4 +145,74 @@ fn cached_blob_slots_expand_in_bulk_phase_and_step_down_under_memory_pressure() 
     assert_eq!(effective_slot_cap(1, 2, false, false, true), 2);
     assert_eq!(effective_slot_cap(1, 2, false, true, true), 2, "throttled cached blob must not overflow +1");
     assert_eq!(effective_slot_cap(1, 2, true, true, true), 3, "unthrottled / cold lanes retain +1 blocked slot");
+
+    // Adaptive cached-blob speculative cap: at most 1 speculative preload unthrottled (so a shrink
+    // from (3, 4) -> (1, 2) never leaves both slots held by preloads) and 0 when throttled.
+    assert_eq!(cached_blob_ahead_cap(false), 1);
+    assert_eq!(cached_blob_ahead_cap(true), 0);
+}
+
+#[test]
+fn speculative_direct_mesh_policy_and_unified_gate_event_format() {
+    assert_eq!(speculative_direct_mesh_max_bytes_for(None), 100 << 10);
+    assert_eq!(speculative_direct_mesh_max_bytes_for(Some("")), 100 << 10);
+    assert_eq!(speculative_direct_mesh_max_bytes_for(Some("0")), 0);
+    assert_eq!(speculative_direct_mesh_max_bytes_for(Some("256")), 256 << 10);
+    assert_eq!(speculative_direct_mesh_max_bytes_for(Some("unlimited")), usize::MAX);
+    assert_eq!(speculative_direct_mesh_max_bytes_for(Some("ALL")), usize::MAX);
+    assert_eq!(speculative_direct_mesh_max_bytes_for(Some("bogus")), 100 << 10);
+
+    let adm = SlotAdmission {
+        lane: "cached_blob",
+        class: GateClass::Blocked,
+        wanted: true,
+        blocked: true,
+        ahead: false,
+        occupied: 2,
+        ahead_active: 1,
+        cap: 2,
+        most: 1,
+        wanted_cap: 2,
+        ahead_cap: 0,
+        avail_bytes: Some(500 << 20),
+        floor_bytes: 768 << 20,
+        reason: "ram-hysteresis",
+    };
+    let line = format_gate_grant(
+        42,
+        adm,
+        "direct mesh",
+        155_988,
+        true,
+        std::time::Duration::from_millis(610),
+        std::time::Duration::from_millis(133),
+        "ucl-pso-0",
+    );
+    for needle in [
+        "gate event epoch=42",
+        "pool=cached_blob",
+        "owner=pso_compile",
+        "class=blocked",
+        "wanted=true",
+        "blocked=true",
+        "ahead=false",
+        "occupied=2",
+        "cap_bg=1",
+        "cap_wanted=2",
+        "cap_ahead=0",
+        "ahead_active=1",
+        "avail_bytes=524288000",
+        "floor_bytes=805306368",
+        "pending_bytes=0",
+        "request_bytes=155988",
+        "decision=admit",
+        "reason=ram-hysteresis",
+        "wait_us=610000",
+        "driver_us=133000",
+        "kind=\"direct mesh\"",
+        "cached=true",
+        "thread=ucl-pso-0",
+    ] {
+        assert!(line.contains(needle), "missing {needle} in {line}");
+    }
 }

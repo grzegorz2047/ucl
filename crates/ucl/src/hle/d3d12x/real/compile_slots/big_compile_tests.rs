@@ -756,3 +756,79 @@ fn cached_blob_gate_waiter_does_not_increment_cold_driver_waiting_count() {
     drop(held);
     assert_eq!(worker.join().unwrap(), 7);
 }
+
+#[test]
+fn adaptive_cached_blob_caps_speculative_ahead_to_one_unthrottled_and_zero_throttled() {
+    struct ResetThrottle(Option<bool>);
+    impl Drop for ResetThrottle {
+        fn drop(&mut self) {
+            TEST_CACHED_BLOB_THROTTLED.with(|c| c.set(self.0));
+        }
+    }
+    static ADAPTIVE: Slots = Slots::new_cached_blob();
+
+    // Unthrottled: first speculative `ahead` enters, second speculative `ahead` MUST wait even
+    // when total slots > 1 (`ahead_cap == 1`), while a foreground `wanted` enters immediately.
+    let _reset = ResetThrottle(TEST_CACHED_BLOB_THROTTLED.with(|c| c.replace(Some(false))));
+    let ahead1 = big_compile_turn_with_priority(
+        &ADAPTIVE, || true, || false, || false, || true, || false,
+    );
+    assert_eq!(ahead1.admission().class, GateClass::Ahead);
+    assert_eq!(ahead1.admission().ahead_active, 1);
+
+    let (a2_tx, a2_rx) = std::sync::mpsc::channel();
+    let a2 = std::thread::spawn(move || {
+        let _r = ResetThrottle(TEST_CACHED_BLOB_THROTTLED.with(|c| c.replace(Some(false))));
+        let g = big_compile_turn_with_priority(
+            &ADAPTIVE, || true, || false, || false, || true, || false,
+        );
+        let _ = a2_tx.send(g.admission().ahead_active);
+    });
+    assert!(
+        a2_rx.recv_timeout(Duration::from_millis(120)).is_err(),
+        "second speculative ahead build must not enter adaptive cached-blob gate concurrently"
+    );
+
+    // Even if throttling engages now `(1, 2)`, foreground `wanted` still gets slot 2 immediately.
+    TEST_CACHED_BLOB_THROTTLED.with(|c| c.set(Some(true)));
+    let wanted = big_compile_turn_with_priority(
+        &ADAPTIVE, || true, || false, || true, || false, || false,
+    );
+    assert_eq!(wanted.admission().class, GateClass::Wanted);
+    assert_eq!(wanted.admission().occupied, 2);
+    drop(wanted);
+
+    // Releasing ahead1 unblocks a2 (which runs on unthrottled thread-local override).
+    drop(ahead1);
+    assert_eq!(a2_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
+    a2.join().unwrap();
+    assert_eq!(*ADAPTIVE.n.lock().unwrap(), 0);
+    assert_eq!(ADAPTIVE.ahead_active.load(Ordering::Acquire), 0);
+
+    // While throttled (`ahead_cap == 0`), even an empty adaptive cached-blob gate rejects new
+    // speculative `ahead` builds until promoted or unthrottled.
+    let promoted = Arc::new(AtomicBool::new(false));
+    let promoted_t = promoted.clone();
+    let (p_tx, p_rx) = std::sync::mpsc::channel();
+    let throttled_ahead = std::thread::spawn(move || {
+        let _r = ResetThrottle(TEST_CACHED_BLOB_THROTTLED.with(|c| c.replace(Some(true))));
+        let g = big_compile_turn_with_priority(
+            &ADAPTIVE,
+            || true,
+            || false,
+            || promoted_t.load(Ordering::Acquire),
+            || !promoted_t.load(Ordering::Acquire),
+            || false,
+        );
+        let _ = p_tx.send(g.admission().class);
+    });
+    assert!(
+        p_rx.recv_timeout(Duration::from_millis(120)).is_err(),
+        "throttled adaptive cached-blob gate must hold speculative ahead builds at ahead_cap=0"
+    );
+    promoted.store(true, Ordering::Release);
+    ADAPTIVE.cv.notify_all();
+    assert_eq!(p_rx.recv_timeout(Duration::from_secs(2)).unwrap(), GateClass::Wanted);
+    throttled_ahead.join().unwrap();
+    assert_eq!(*ADAPTIVE.n.lock().unwrap(), 0);
+}

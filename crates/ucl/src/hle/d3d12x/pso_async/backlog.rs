@@ -470,9 +470,11 @@ fn spawn_backlog_worker_reserved(q: &'static Preload) {
                     AHEAD_BUILDS.fetch_add(1, Ordering::Relaxed);
                 }
                 PRELOAD_STEP.with(|s| s.set(Some(new_compute)));
-                run_build(&build, job);
+                let outcome = run_build_with_sent(&build, job, false);
                 let parked = PRELOAD_STEP.with(|s| s.take()).is_none();
-                note_built_ahead();
+                if matches!(outcome, RunBuildOutcome::Completed) {
+                    note_built_ahead();
+                }
                 // (its lane went back and another worker took its place: `build_parks`)
                 if parked {
                     return;

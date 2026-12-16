@@ -836,119 +836,65 @@ fn preload_headroom_allows_large_menu_private_when_commit_healthy_and_enforces_c
     const MB: u64 = 1 << 20;
     const GB: u64 = 1 << 30;
     let min_avail = used::PRELOAD_MIN_AVAIL_PHYS;
-    assert_eq!(min_avail, 384 * MB);
+    assert_eq!(min_avail, 768 * MB);
 
-    // Large title on a 16 GiB host during menu/loading (`process_private` 9.8–14 GiB,
-    // `avail_phys` 403 MiB >= 384 MiB, `sys_commit` < 85% and `avail_commit` >= 4 GiB):
-    // MUST continue preloading instead of stalling at 8 GiB private.
+    // Aligned with `CACHED_BLOB_COMPILES` `768/1024 MiB` phys + `4/5 GiB` commit hysteresis:
+    // - Unthrottled (`ram_throttled=false`) with `>= 768 MiB` phys, `< 85%` commit, `>= 4 GiB` free
+    //   commit continues preloading.
+    assert_eq!(used::PRELOAD_MIN_AVAIL_PHYS, 768 * MB);
+    assert_eq!(used::AHEAD_MIN_AVAIL_PHYS, 768 * MB);
     assert!(
-        used::preload_headroom_ok_with_private(
-            Some(403 * MB),
-            Some(9800 * MB),
-            28 * GB,
-            48 * GB,
-            min_avail,
-        ),
-        "9.8 GiB private with 403 MiB avail_phys and 20 GiB free commit must continue preloading"
+        used::preload_headroom_ok_with_hysteresis(false, Some(768 * MB), 28 * GB, 48 * GB, min_avail),
+        "768 MiB avail_phys with 20 GiB free commit (<85%) and unthrottled latch continues preloading"
     );
     assert!(
-        used::preload_headroom_ok_with_private(
-            Some(min_avail),
-            Some(14 * GB),
-            39 * GB,
-            48 * GB,
-            min_avail,
-        ),
-        "14 GiB private at 384 MiB avail_phys with 9 GiB free commit (<85%) must continue preloading"
+        used::preload_headroom_ok_with_hysteresis(false, Some(1024 * MB), 39 * GB, 48 * GB, min_avail),
+        "1024 MiB avail_phys with 9 GiB free commit (<85%) and unthrottled latch continues preloading"
     );
 
-    // Early menu small private process (< 8 GiB, < 80% commit, >= 4 GiB free commit) still
-    // tolerates transient standby-cache avail_phys dips down to 256 MiB.
+    // Below 768 MiB physical floor pauses preloads unconditionally (no stale 256/384 MiB bypass).
     assert!(
-        used::preload_headroom_ok_with_private(
-            Some(322 * MB),
-            Some(5161 * MB),
-            26 * GB,
-            48 * GB,
-            min_avail,
-        ),
-        "early menu small private process must tolerate brief avail_phys dip down to 256 MiB"
+        !used::preload_headroom_ok_with_hysteresis(false, Some(767 * MB), 26 * GB, 48 * GB, min_avail),
+        "avail_phys below 768 MiB must pause preloads"
+    );
+    assert!(
+        !used::preload_headroom_ok_with_hysteresis(false, Some(403 * MB), 26 * GB, 48 * GB, min_avail),
+        "403 MiB avail_phys must pause preloads under 768 MiB alignment"
     );
 
-    // Below 256 MiB physical floor: must pause even while process_private is small.
+    // Active RAM/VRAM hysteresis latch (`ram_throttled=true`) keeps preloads paused at 900 MiB
+    // until physical RAM recovers to >= 1024 MiB and free commit to >= 5 GiB.
     assert!(
-        !used::preload_headroom_ok_with_private(
-            Some(255 * MB),
-            Some(5161 * MB),
-            26 * GB,
-            48 * GB,
-            min_avail,
-        ),
-        "avail_phys below 256 MiB floor must pause preloads"
+        !used::preload_headroom_ok_with_hysteresis(true, Some(900 * MB), 26 * GB, 48 * GB, min_avail),
+        "active RAM/VRAM hysteresis latch must hold preloads paused at 900 MiB"
+    );
+    assert!(
+        !used::preload_headroom_ok_with_hysteresis(true, Some(2 * GB), 26 * GB, 48 * GB, min_avail),
+        "active hard-reclaim / RAM hysteresis latch must pause preloads even above 1024 MiB"
     );
 
-    // Once process_private >= 8 GiB, dips below PRELOAD_MIN_AVAIL_PHYS (384 MiB) must pause.
+    // Explicit `UCL_PRELOAD_MIN_AVAIL_MB` override (e.g. 1536 MiB) is still honored.
     assert!(
-        !used::preload_headroom_ok_with_private(
-            Some(320 * MB),
-            Some(8 * GB),
-            26 * GB,
-            48 * GB,
-            min_avail,
-        ),
-        "process_private >= 8 GiB must require full PRELOAD_MIN_AVAIL_PHYS (384 MiB)"
-    );
-
-    // Explicit `UCL_PRELOAD_MIN_AVAIL_MB` override (e.g. 1536 MiB) is still honored above 8 GiB private.
-    assert!(
-        !used::preload_headroom_ok_with_private(
-            Some(1024 * MB),
-            Some(9 * GB),
-            26 * GB,
-            48 * GB,
-            1536 * MB,
-        ),
+        !used::preload_headroom_ok_with_hysteresis(false, Some(1024 * MB), 26 * GB, 48 * GB, 1536 * MB),
         "explicit min_avail_phys override must still be respected"
     );
 
-    // Free commit below 4 GiB pauses preloads even when commit % < 85% and avail_phys is high.
+    // Free commit below 4 GiB or >= 85% sys_commit pauses preloads even when avail_phys is high.
     assert!(
-        !used::preload_headroom_ok_with_private(
-            Some(4 * GB),
-            Some(5 * GB),
-            13 * GB,
-            16 * GB,
-            min_avail,
-        ),
+        !used::preload_headroom_ok_with_hysteresis(false, Some(4 * GB), 13 * GB, 16 * GB, min_avail),
         "avail_commit < 4 GiB must pause preloads to prevent commit exhaustion"
     );
-
-    // Menu small-private dip exception cuts off at 80% sys_commit; hard cap cuts off at 85%.
     assert!(
-        !used::preload_headroom_ok_with_private(
-            Some(320 * MB),
-            Some(5 * GB),
-            80 * GB,
-            100 * GB,
-            min_avail,
-        ),
-        "menu small-private dip rule must stop at >=80% sys_commit"
-    );
-    assert!(
-        !used::preload_headroom_ok_with_private(
-            Some(4 * GB),
-            Some(5 * GB),
-            85 * GB,
-            100 * GB,
-            min_avail,
-        ),
+        !used::preload_headroom_ok_with_hysteresis(false, Some(4 * GB), 85 * GB, 100 * GB, min_avail),
         "hard >=85% sys_commit cap always pauses preloads"
     );
 
-    // Speculative `UCL_PSO_AHEAD` headroom uses the same 384 MiB phys / 4 GiB commit / 85% gates.
-    assert!(used::ahead_headroom_ok_for(Some(403 * MB), 28 * GB, 48 * GB));
-    assert!(!used::ahead_headroom_ok_for(Some(383 * MB), 28 * GB, 48 * GB));
+    // Speculative `UCL_PSO_AHEAD` headroom uses the exact same 768/1024 MiB hysteresis + commit gates.
+    assert!(used::ahead_headroom_ok_for(Some(768 * MB), 28 * GB, 48 * GB));
+    assert!(!used::ahead_headroom_ok_for(Some(767 * MB), 28 * GB, 48 * GB));
+    assert!(!used::ahead_headroom_ok_with_hysteresis(true, Some(900 * MB), 28 * GB, 48 * GB));
     assert!(!used::ahead_headroom_ok_for(Some(4 * GB), 13 * GB, 16 * GB));
     assert!(!used::ahead_headroom_ok_for(Some(4 * GB), 85 * GB, 100 * GB));
     assert!(used::ahead_headroom_ok_for(None, 28 * GB, 48 * GB));
+    assert!(!used::ahead_headroom_ok_with_hysteresis(true, None, 28 * GB, 48 * GB));
 }

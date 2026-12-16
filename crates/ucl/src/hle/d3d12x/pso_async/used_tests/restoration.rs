@@ -551,3 +551,194 @@ fn structured_resolve_prefers_publication_over_stale_cancelled_request() {
     drop(pending); drop(build); drop(recipe); release(raw_owner);
     assert_eq!((first.refs.load(Ordering::Relaxed), replacement.refs.load(Ordering::Relaxed)), (0, 0));
 }
+
+/// Regression test (`#2228` / `#2230`): a foreground restoration (and a background restoration
+/// promoted to foreground after worker pickup) must expose live `wanted`/`blocked` state to the
+/// compile gate via scoped `RESTORING` TLS without mutating the completed `Build`.
+/// Under a `(1, 2)` throttled gate:
+/// 1. A speculative build holds slot 1; a second speculative build cannot enter.
+/// 2. A foreground restoration enters slot 2 before slot 1 releases, and does not mutate `Build`.
+/// 3. A background restoration picked up by a worker first parks behind slot 1 as `ahead`; once
+///    promoted (foreground request / waiter), it immediately takes slot 2 before slot 1 releases.
+/// 4. Unwinding out of a restoration restores `RESTORING` TLS cleanly.
+#[test]
+fn foreground_and_promoted_restoration_take_wanted_reserve_under_throttled_gate() {
+    use crate::hle::d3d12x::real;
+    use std::time::Duration;
+    static GATE: real::Slots = real::Slots::new(1, 2);
+
+    let vtable = [0usize, rebuild_fake_add_ref as usize, rebuild_fake_release as usize];
+    let mut first = RebuildFakePso { vtable: vtable.as_ptr(), refs: AtomicUsize::new(1) };
+    let mut replacement_fg = RebuildFakePso { vtable: vtable.as_ptr(), refs: AtomicUsize::new(1) };
+    let mut first2 = RebuildFakePso { vtable: vtable.as_ptr(), refs: AtomicUsize::new(1) };
+    let mut replacement_bg = RebuildFakePso { vtable: vtable.as_ptr(), refs: AtomicUsize::new(1) };
+    let first_raw = &mut first as *mut RebuildFakePso as usize;
+    let repl_fg_raw = &mut replacement_fg as *mut RebuildFakePso as usize;
+    let first2_raw = &mut first2 as *mut RebuildFakePso as usize;
+    let repl_bg_raw = &mut replacement_bg as *mut RebuildFakePso as usize;
+
+    // Hold slot 1 with a speculative build.
+    let spec1 = real::big_compile_turn_with_priority(
+        &GATE, || true, || false, || false, || true, || false,
+    );
+
+    // Second speculative build must NOT enter while slot 1 is held.
+    let (spec2_entered_tx, spec2_entered_rx) = mpsc::channel();
+    let (spec2_go_tx, spec2_go_rx) = mpsc::channel();
+    let spec2 = std::thread::spawn(move || {
+        let _g = real::big_compile_turn_with_priority(
+            &GATE, || true, || false, || false, || true, || false,
+        );
+        let _ = spec2_entered_tx.send(());
+        let _ = spec2_go_rx.recv();
+    });
+    assert!(
+        spec2_entered_rx.recv_timeout(Duration::from_millis(120)).is_err(),
+        "second speculative build must stay parked while slot 1 is held"
+    );
+
+    // Build 1: foreground restoration must enter slot 2 BEFORE spec1 releases.
+    let next1 = Arc::new(AtomicUsize::new(first_raw));
+    let next1_c = next1.clone();
+    let entered_fg = Arc::new(AtomicBool::new(false));
+    let entered_fg_c = entered_fg.clone();
+    let saw_wanted_fg = Arc::new(AtomicBool::new(false));
+    let saw_wanted_fg_c = saw_wanted_fg.clone();
+    let recipe1 = Recipe::new(move || {
+        let raw = next1_c.load(Ordering::Acquire);
+        if raw == repl_fg_raw {
+            let _g = real::big_compile_turn_with_priority(
+                &GATE,
+                || true,
+                build_is_blocked,
+                build_is_wanted,
+                build_is_ahead,
+                build_yields_to_urgent,
+            );
+            saw_wanted_fg_c.store(build_is_wanted(), Ordering::Release);
+            entered_fg_c.store(true, Ordering::Release);
+        }
+        raw
+    });
+    let build1 = Arc::new(Build::new_keyed(recipe1.initial_job(), false, None, Some(recipe1.clone())));
+    let init1 = build1.job.lock().unwrap().take().unwrap();
+    complete(&build1, init1());
+    assert!(!build1.wanted.load(Ordering::Acquire));
+    assert_eq!(build1.blocked.load(Ordering::Acquire), 0);
+
+    let coord1 = RestorationCoordinator::<2, 4>::new(601).unwrap();
+    let pin1 = recipe1.pin_with_residency(first_raw).0.unwrap();
+    let evicted1 = coord1.install_eviction(&build1, pin1.ledger_identity()).unwrap().commit();
+    drop(pin1);
+    assert_eq!(try_evict_current(&build1), EvictResult::Evicted { generation: 1 });
+    next1.store(repl_fg_raw, Ordering::Release);
+
+    let q1 = BuildQueue::new();
+    let fg_ticket = coord1.request_exact_on(&evicted1, RehydratePriority::Foreground, &q1).unwrap();
+    let (fg_done_tx, fg_done_rx) = mpsc::channel();
+    let fg_worker = std::thread::spawn(move || {
+        assert!(q1.try_run_one_between(Priority::BoundSoon, Priority::Blocking));
+        assert!(!build_is_wanted() && !build_is_blocked() && !build_is_ahead(), "TLS cleaned up after restoration");
+        fg_done_tx.send(()).unwrap();
+    });
+    let restored_pin1 = fg_ticket.wait_and_take_pin().expect("foreground restoration took slot 2 before spec1 released");
+    fg_done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    fg_worker.join().unwrap();
+    assert!(entered_fg.load(Ordering::Acquire));
+    assert!(saw_wanted_fg.load(Ordering::Acquire), "foreground restoration must observe build_is_wanted() == true");
+    assert!(!build1.wanted.load(Ordering::Acquire), "restoration must not mutate completed Build.wanted");
+    assert_eq!(build1.blocked.load(Ordering::Acquire), 0, "restoration must not mutate completed Build.blocked");
+    drop(restored_pin1);
+    drop(fg_ticket);
+    assert_eq!(coord1.reconcile(4), 1);
+
+    // Build 2: background/speculative restoration picked up by worker FIRST (parks at gate behind
+    // spec1), then promoted to foreground + blocked waiter AFTER worker pickup -> takes slot 2
+    // BEFORE spec1 releases!
+    let next2 = Arc::new(AtomicUsize::new(first2_raw));
+    let next2_c = next2.clone();
+    let (picked_tx, picked_rx) = mpsc::channel();
+    let (bg_entered_tx, bg_entered_rx) = mpsc::channel();
+    let saw_blocked_promoted = Arc::new(AtomicBool::new(false));
+    let saw_blocked_promoted_c = saw_blocked_promoted.clone();
+    let recipe2 = Recipe::new(move || {
+        let raw = next2_c.load(Ordering::Acquire);
+        if raw == repl_bg_raw {
+            assert!(build_is_ahead(), "unpromoted background restoration starts as ahead");
+            assert!(!build_is_wanted() && !build_is_blocked());
+            picked_tx.send(()).unwrap();
+            let _g = real::big_compile_turn_with_priority(
+                &GATE,
+                || true,
+                build_is_blocked,
+                build_is_wanted,
+                build_is_ahead,
+                build_yields_to_urgent,
+            );
+            saw_blocked_promoted_c.store(build_is_blocked(), Ordering::Release);
+            bg_entered_tx.send(()).unwrap();
+        }
+        raw
+    });
+    let build2 = Arc::new(Build::new_keyed(recipe2.initial_job(), false, None, Some(recipe2.clone())));
+    let init2 = build2.job.lock().unwrap().take().unwrap();
+    complete(&build2, init2());
+    let pin2 = recipe2.pin_with_residency(first2_raw).0.unwrap();
+    let evicted2 = coord1.install_eviction(&build2, pin2.ledger_identity()).unwrap().commit();
+    drop(pin2);
+    assert_eq!(try_evict_current(&build2), EvictResult::Evicted { generation: 1 });
+    next2.store(repl_bg_raw, Ordering::Release);
+
+    let q2 = BuildQueue::new();
+    let bg_ticket = coord1.request_exact_on(&evicted2, RehydratePriority::Background, &q2).unwrap();
+    let bg_worker = std::thread::spawn(move || {
+        assert!(q2.try_run_one_between(Priority::Speculative, Priority::Preload));
+        assert!(!build_is_wanted() && !build_is_blocked() && !build_is_ahead(), "TLS cleaned up after promoted restoration");
+    });
+    picked_rx.recv_timeout(Duration::from_secs(2)).expect("worker picked up background restoration");
+    assert!(
+        bg_entered_rx.recv_timeout(Duration::from_millis(120)).is_err(),
+        "unpromoted background restoration must wait behind spec1"
+    );
+    // Promote after worker pickup and block on the ticket: must enter slot 2 BEFORE spec1 releases.
+    let restored_pin2 = bg_ticket.wait_and_take_pin().expect("promoted restoration took slot 2 before spec1 released");
+    bg_entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    bg_worker.join().unwrap();
+    assert!(saw_blocked_promoted.load(Ordering::Acquire), "waiter-blocked restoration must observe build_is_blocked() == true");
+    assert!(!build2.wanted.load(Ordering::Acquire));
+    assert_eq!(build2.blocked.load(Ordering::Acquire), 0);
+
+    // Release spec1 -> spec2 can now enter and finish cleanly.
+    drop(spec1);
+    spec2_entered_rx.recv_timeout(Duration::from_secs(2)).expect("spec2 entered after spec1 released");
+    spec2_go_tx.send(()).unwrap();
+    spec2.join().unwrap();
+
+    // Unwind safety: a panicking restoration cleans up RESTORING TLS without leaking state.
+    let panic_attempt = RestorationAttempt::test_foreground_blocked(bg_ticket.token().clone());
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        with_restoration_attempt(panic_attempt, || {
+            assert!(build_is_wanted() && build_is_blocked());
+            panic!("simulated restoration unwind");
+        });
+    }));
+    assert!(panicked.is_err());
+    assert!(!build_is_wanted() && !build_is_blocked() && !build_is_ahead(), "unwind must clear RESTORING TLS");
+
+    drop(restored_pin2);
+    drop(bg_ticket);
+    assert_eq!(coord1.reconcile(4), 1);
+    let raw_owner1 = build1.real.swap(0, Ordering::AcqRel);
+    let raw_owner2 = build2.real.swap(0, Ordering::AcqRel);
+    drop(build1); drop(recipe1); release(raw_owner1);
+    drop(build2); drop(recipe2); release(raw_owner2);
+    assert_eq!(
+        (
+            first.refs.load(Ordering::Relaxed),
+            replacement_fg.refs.load(Ordering::Relaxed),
+            first2.refs.load(Ordering::Relaxed),
+            replacement_bg.refs.load(Ordering::Relaxed),
+        ),
+        (0, 0, 0, 0)
+    );
+}

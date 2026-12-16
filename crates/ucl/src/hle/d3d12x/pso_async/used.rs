@@ -12,32 +12,25 @@ use super::super::used_journal::Journal;
 pub(super) const WINE_PRELOAD_CAP: usize = 256;
 
 /// Default minimum available physical RAM required to keep running background ranked
-/// preloads (`384 MiB`, overridable via `UCL_PRELOAD_MIN_AVAIL_MB`). On 16 GiB hosts running
-/// large titles, `process_private` naturally reaches 10–14 GiB during menu/loading while system
-/// commit headroom is still 15–22 GiB; gating primarily on commit headroom (`< 85%` and
-/// `>= 4 GiB` free) plus this physical floor prevents false preload stalls without risking OOM.
-pub(super) const PRELOAD_MIN_AVAIL_PHYS: u64 = 384 << 20;
+/// preloads (`768 MiB`, aligned with `CACHED_BLOB_COMPILES` `768/1024 MiB` hysteresis;
+/// overridable via `UCL_PRELOAD_MIN_AVAIL_MB`).
+pub(super) const PRELOAD_MIN_AVAIL_PHYS: u64 = 768 << 20;
 /// Minimum free system commit (`4 GiB`) required to keep running background ranked preloads or
 /// speculative `UCL_PSO_AHEAD` backlog builds.
 pub(super) const PRELOAD_MIN_AVAIL_COMMIT: u64 = 4 << 30;
-/// Early-menu private-commit ceiling (`8 GiB`) below which ranked preloads tolerate brief OS
-/// `avail_phys` dips down to `PRELOAD_FLOOR_AVAIL_PHYS` (`256 MiB`) as long as system commit is
-/// below `PRELOAD_MENU_MAX_COMMIT_PCT` (`80%`) and free commit is at least `PRELOAD_MIN_AVAIL_COMMIT`.
-pub(super) const PRELOAD_SAFE_PRIVATE_BYTES: u64 = 8 << 30;
-pub(super) const PRELOAD_FLOOR_AVAIL_PHYS: u64 = 256 << 20;
-pub(super) const PRELOAD_MENU_MAX_COMMIT_PCT: u64 = 80;
 /// Maximum system commit percentage allowed for background ranked preloads (`85%`).
 pub(super) const PRELOAD_MAX_COMMIT_PCT: u64 = 85;
-/// Minimum available physical RAM required to run speculative `UCL_PSO_AHEAD` backlog builds (`384 MiB`).
-pub(super) const AHEAD_MIN_AVAIL_PHYS: u64 = 384 << 20;
+/// Minimum available physical RAM required to run speculative `UCL_PSO_AHEAD` backlog builds
+/// (`768 MiB`, aligned with `CACHED_BLOB_COMPILES` `768/1024 MiB` hysteresis).
+pub(super) const AHEAD_MIN_AVAIL_PHYS: u64 = 768 << 20;
 
-fn configured_preload_min_avail_phys() -> u64 {
-    static MIN_BYTES: OnceLock<u64> = OnceLock::new();
+fn explicit_preload_min_avail_phys() -> Option<u64> {
+    static MIN_BYTES: OnceLock<Option<u64>> = OnceLock::new();
     *MIN_BYTES.get_or_init(|| {
         std::env::var("UCL_PRELOAD_MIN_AVAIL_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(PRELOAD_MIN_AVAIL_PHYS, |mb| mb << 20)
+            .map(|mb| mb << 20)
     })
 }
 
@@ -49,25 +42,25 @@ pub(super) fn preload_headroom_ok_with_min(
     commit_limit: u64,
     min_avail_phys: u64,
 ) -> bool {
-    preload_headroom_ok_with_private(avail_phys, None, commit_used, commit_limit, min_avail_phys)
+    preload_headroom_ok_with_hysteresis(false, avail_phys, commit_used, commit_limit, min_avail_phys)
 }
 
-/// Pure headroom predicate for ranked PSO preloads:
+/// Pure headroom predicate for ranked PSO preloads aligned with the `768/1024 MiB` + `4/5 GiB`
+/// RAM/VRAM hysteresis latch (`ram_throttled`):
+/// - Pauses immediately whenever `ram_throttled` is active (RAM hysteresis or hard VRAM reclaim).
 /// - Always enforces system commit ceilings (`commit_pct < 85%` AND `avail_commit >= 4 GiB` when
 ///   `commit_limit > 0`) so preloads cannot exhaust commit or push the host into OOM.
-/// - Permits preloads whenever `avail_phys >= min_avail_phys` (`384 MiB` by default, or
-///   `UCL_PRELOAD_MIN_AVAIL_MB`), regardless of `process_private`, so 10–14 GiB titles on 16 GiB
-///   hosts continue preloading cleanly during menu/loading while commit headroom is abundant.
-/// - While the host process itself is still small (`< PRELOAD_SAFE_PRIVATE_BYTES`) and total system
-///   commit is comfortable (`< 80%`), transient OS `avail_phys` dips down to
-///   `PRELOAD_FLOOR_AVAIL_PHYS` (`256 MiB`) also do not pause ranked menu preloads.
-pub(super) fn preload_headroom_ok_with_private(
+/// - Requires `avail_phys >= min_avail_phys` (`768 MiB` by default, or `UCL_PRELOAD_MIN_AVAIL_MB`).
+pub(super) fn preload_headroom_ok_with_hysteresis(
+    ram_throttled: bool,
     avail_phys: Option<u64>,
-    process_private: Option<u64>,
     commit_used: u64,
     commit_limit: u64,
     min_avail_phys: u64,
 ) -> bool {
+    if ram_throttled {
+        return false;
+    }
     if commit_limit > 0 {
         let commit_free = commit_limit.saturating_sub(commit_used);
         if commit_used.saturating_mul(100) >= commit_limit.saturating_mul(PRELOAD_MAX_COMMIT_PCT)
@@ -76,36 +69,34 @@ pub(super) fn preload_headroom_ok_with_private(
             return false;
         }
     }
-    let Some(avail) = avail_phys else {
-        return true;
-    };
-    if avail >= min_avail_phys {
-        return true;
-    }
-    let menu_commit_ok = commit_limit == 0
-        || commit_used.saturating_mul(100) < commit_limit.saturating_mul(PRELOAD_MENU_MAX_COMMIT_PCT);
-    process_private.is_some_and(|p| p < PRELOAD_SAFE_PRIVATE_BYTES)
-        && avail >= PRELOAD_FLOOR_AVAIL_PHYS
-        && menu_commit_ok
+    avail_phys.is_none_or(|avail| avail >= min_avail_phys)
 }
 
-/// Pure headroom predicate for speculative `UCL_PSO_AHEAD` backlog builds: enforces the same
-/// system commit ceilings (`commit_pct < 85%`, `avail_commit >= 4 GiB`) and physical floor
-/// (`avail_phys >= AHEAD_MIN_AVAIL_PHYS`).
+/// Pure headroom predicate for speculative `UCL_PSO_AHEAD` backlog builds aligned with the same
+/// `768/1024 MiB` + `4/5 GiB` hysteresis latch and commit ceilings.
+pub(super) fn ahead_headroom_ok_with_hysteresis(
+    ram_throttled: bool,
+    avail_phys: Option<u64>,
+    commit_used: u64,
+    commit_limit: u64,
+) -> bool {
+    preload_headroom_ok_with_hysteresis(
+        ram_throttled,
+        avail_phys,
+        commit_used,
+        commit_limit,
+        AHEAD_MIN_AVAIL_PHYS,
+    )
+}
+
+/// Pure headroom predicate for speculative `UCL_PSO_AHEAD` backlog builds (unthrottled latch).
+#[cfg(test)]
 pub(super) fn ahead_headroom_ok_for(
     avail_phys: Option<u64>,
     commit_used: u64,
     commit_limit: u64,
 ) -> bool {
-    if commit_limit > 0 {
-        let commit_free = commit_limit.saturating_sub(commit_used);
-        if commit_used.saturating_mul(100) >= commit_limit.saturating_mul(PRELOAD_MAX_COMMIT_PCT)
-            || commit_free < PRELOAD_MIN_AVAIL_COMMIT
-        {
-            return false;
-        }
-    }
-    avail_phys.is_none_or(|p| p >= AHEAD_MIN_AVAIL_PHYS)
+    ahead_headroom_ok_with_hysteresis(false, avail_phys, commit_used, commit_limit)
 }
 
 /// Pure headroom predicate for ranked PSO preloads using the default floor (`PRELOAD_MIN_AVAIL_PHYS`).
@@ -163,15 +154,19 @@ pub(super) fn preload_memory_headroom_ok() -> bool {
     if cfg!(test) {
         return true;
     }
+    let (ram_throttled, min_avail) = match explicit_preload_min_avail_phys() {
+        Some(custom) => (super::super::vram::hard_reclaim_active(), custom),
+        None => (super::super::real::cached_blob_ram_throttled(), PRELOAD_MIN_AVAIL_PHYS),
+    };
     match cached_host_memory() {
-        Some((avail_phys, commit_used, commit_limit)) => preload_headroom_ok_with_private(
+        Some((avail_phys, commit_used, commit_limit)) => preload_headroom_ok_with_hysteresis(
+            ram_throttled,
             Some(avail_phys),
-            super::super::memory_report::process_commit(),
             commit_used,
             commit_limit,
-            configured_preload_min_avail_phys(),
+            min_avail,
         ),
-        None => true,
+        None => !ram_throttled,
     }
 }
 
@@ -180,9 +175,13 @@ pub(super) fn ahead_phys_headroom_ok() -> bool {
     if cfg!(test) {
         return true;
     }
-    cached_host_memory().is_none_or(|(avail_phys, commit_used, commit_limit)| {
-        ahead_headroom_ok_for(Some(avail_phys), commit_used, commit_limit)
-    })
+    let ram_throttled = super::super::real::cached_blob_ram_throttled();
+    match cached_host_memory() {
+        Some((avail_phys, commit_used, commit_limit)) => {
+            ahead_headroom_ok_with_hysteresis(ram_throttled, Some(avail_phys), commit_used, commit_limit)
+        }
+        None => !ram_throttled,
+    }
 }
 
 /// Log process private commit + host memory headroom at ranked-preload phase transitions so runs
