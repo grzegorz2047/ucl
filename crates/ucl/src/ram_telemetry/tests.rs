@@ -1249,3 +1249,150 @@ fn bvh_walk_cache_peak_mb_serializes_roundtrips_and_defaults_none_on_legacy_json
         );
     }
 }
+
+#[test]
+fn monotonic_u32_ignores_small_backward_jitter_while_handling_true_wraparound() {
+    // Delayed out-of-order / backward jitter sequence 50001 -> 50000 -> 50002 must yield
+    // total delta +1 (never +2^32 and never double-counting +2 by lowering last_raw).
+    let mut jitter = MonotonicU32::new();
+    assert_eq!(jitter.update(50_001), 0);
+    assert_eq!(jitter.update(50_000), 0);
+    assert_eq!(jitter.total_since_start(), Some(0));
+    assert_eq!(jitter.process_total(), Some(50_001));
+    assert_eq!(jitter.update(50_002), 1);
+    assert_eq!(jitter.total_since_start(), Some(1));
+    assert_eq!(jitter.process_total(), Some(50_002));
+
+    // Repeated / larger backward jitter below 2^31 keeps the high-water mark intact.
+    assert_eq!(jitter.update(49_000), 0);
+    assert_eq!(jitter.update(50_001), 0);
+    assert_eq!(jitter.update(50_002), 0);
+    assert_eq!(jitter.update(50_005), 3);
+    assert_eq!(jitter.total_since_start(), Some(4));
+    assert_eq!(jitter.process_total(), Some(50_005));
+
+    // Genuine u32 wraparound: 0xFFFF_FFF0 -> 0x10 (+32).
+    let mut wrap = MonotonicU32::new();
+    assert_eq!(wrap.update(0xFFFF_FFF0), 0);
+    assert_eq!(wrap.update(0x10), 32);
+    assert_eq!(wrap.total_since_start(), Some(32));
+    assert_eq!(wrap.process_total(), Some(u64::from(0xFFFF_FFF0u32) + 32));
+
+    // Backward jitter right after wraparound is also ignored without double-counting.
+    assert_eq!(wrap.update(0x0E), 0);
+    assert_eq!(wrap.update(0x15), 5);
+    assert_eq!(wrap.total_since_start(), Some(37));
+    assert_eq!(wrap.process_total(), Some(u64::from(0xFFFF_FFF0u32) + 37));
+}
+
+#[test]
+fn paging_state_rejects_out_of_order_commits_and_repeated_final_flush_is_idempotent() {
+    let sp = |hf: u32| {
+        Some(super::win32::SystemProcessSample {
+            pid: 4242,
+            hard_fault_count: hf,
+            ..Default::default()
+        })
+    };
+
+    // 1. Delayed out-of-order commit sequence 50001 -> (delayed 50000) -> 50002 yields +1.
+    let mut ps = super::PagingState::default();
+    assert!(ps.commit_sample(super::PagingSample {
+        seq: 2,
+        uptime_s: 61.0,
+        sys_proc: sp(50_001),
+        pmc: None,
+    }));
+    // Stale sample with lower sequence (and lower raw count + timestamp) is dropped completely.
+    assert!(!ps.commit_sample(super::PagingSample {
+        seq: 1,
+        uptime_s: 60.0,
+        sys_proc: sp(50_000),
+        pmc: None,
+    }));
+    assert_eq!(ps.hard_faults.total_since_start(), Some(0));
+    assert_eq!(ps.hard_faults.process_total(), Some(50_001));
+    assert!(ps.commit_sample(super::PagingSample {
+        seq: 3,
+        uptime_s: 63.0,
+        sys_proc: sp(50_002),
+        pmc: None,
+    }));
+    assert_eq!(ps.hard_faults.total_since_start(), Some(1));
+    assert_eq!(ps.hard_faults.process_total(), Some(50_002));
+    assert!((ps.hard_faults_per_s_peak.unwrap() - 0.5).abs() < 1e-9);
+    assert!((ps.hard_faults_per_s_steady.unwrap() - 0.5).abs() < 1e-9);
+
+    // Even if an in-order sequence observes transient backward OS jitter, MonotonicU32 guards it.
+    assert!(ps.commit_sample(super::PagingSample {
+        seq: 4,
+        uptime_s: 65.0,
+        sys_proc: sp(50_001),
+        pmc: None,
+    }));
+    assert_eq!(ps.hard_faults.total_since_start(), Some(1));
+    assert!((ps.hard_faults_per_s_peak.unwrap() - 0.5).abs() < 1e-9);
+    assert!(ps.commit_sample(super::PagingSample {
+        seq: 5,
+        uptime_s: 67.0,
+        sys_proc: sp(50_003),
+        pmc: None,
+    }));
+    assert_eq!(ps.hard_faults.total_since_start(), Some(2));
+
+    // Genuine wraparound 0xFFFF_FFF0 -> 0x10 (+32) still works through PagingState.
+    let mut wrap_ps = super::PagingState::default();
+    assert!(wrap_ps.commit_sample(super::PagingSample {
+        seq: 1,
+        uptime_s: 60.0,
+        sys_proc: sp(0xFFFF_FFF0),
+        pmc: None,
+    }));
+    assert!(wrap_ps.commit_sample(super::PagingSample {
+        seq: 2,
+        uptime_s: 62.0,
+        sys_proc: sp(0x10),
+        pmc: None,
+    }));
+    assert_eq!(wrap_ps.hard_faults.total_since_start(), Some(32));
+    assert!((wrap_ps.hard_faults_per_s_steady.unwrap() - 16.0).abs() < 1e-9);
+
+    // 2. Repeated final flushes and post-final snapshots/ticks are strictly idempotent and keep
+    //    `ram-report.json` identical to the first finalized verdict report.
+    let dir = temp_test_dir("repeated-final-flush");
+    let _cleanup = DirCleanup(dir.clone());
+    let report_path = dir.join(REPORT_FILE_NAME);
+    let state = std::sync::Mutex::new(super::SamplerState::new(
+        Switches {
+            paging: true,
+            ..Switches::all_off()
+        },
+        dir,
+    ));
+
+    let snap = super::flush_state(&state, "snapshot", false, false).expect("snapshot flush");
+    assert_eq!(snap.reason, "snapshot");
+    let first_final =
+        super::flush_state(&state, "run_seconds", true, false).expect("first final flush");
+    assert_eq!(first_final.reason, "run_seconds");
+    let raw1 = std::fs::read_to_string(&report_path).expect("ram-report.json after first final");
+    let parsed1: RamReport = serde_json::from_str(&raw1).expect("parse first final report");
+    assert_eq!(parsed1, first_final);
+
+    // Advance wall clock, then invoke repeated final flush, late snapshot, and late run_tick.
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    let second_final =
+        super::flush_state(&state, "end_title", true, false).expect("second final flush");
+    assert_eq!(second_final, first_final);
+    let late_snap =
+        super::flush_state(&state, "late_snapshot", false, false).expect("post-final snapshot");
+    assert_eq!(late_snap, first_final);
+    super::run_tick(&state, 4);
+
+    let raw2 = std::fs::read_to_string(&report_path).expect("ram-report.json after repeats");
+    assert_eq!(raw2, raw1, "repeated final flush / late tick must not overwrite final JSON");
+    assert_eq!(
+        state.lock().unwrap().finalized_report.as_ref(),
+        Some(&first_final)
+    );
+}

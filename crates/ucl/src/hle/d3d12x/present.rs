@@ -251,9 +251,23 @@ pub fn wrap_vulkan_proc(name: &str, real: usize) -> usize {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PresentOutcome {
+    /// Swapchain `Present` ran synchronously on this thread; caller may mark `token` flipped.
+    Presented,
+    /// Copy + `Present` were queued in `deferred_queue`, which owns `frame::mark_flipped(token)`.
+    Deferred,
+    /// Overlapping `Present` was skipped and `token` was attached to the already-queued
+    /// `DeferredOp::Present`, which owns `frame::mark_flipped(token)`.
+    DeferredAttached,
+    /// Present did not run and no deferred `Present` took ownership of `token`; caller still
+    /// marks `token` flipped so `GetFrameStatisticsX` cannot stall.
+    Skipped,
+}
+
 /// command queue #30 PresentX(planeCount, planes, parameters): plane 0's first resource is
 /// the frame; S_OK always (a console present does not fail for the title).
-pub unsafe extern "system" fn present_x(queue: *mut c_void, plane_count: u32, planes: *const u8, _params: *const u8) -> i32 {
+pub unsafe extern "system" fn present_x(queue: *mut c_void, plane_count: u32, planes: *const u8, params: *const u8) -> i32 {
     crate::hle::thread_priority::boost_title_record_thread();
     super::barrier_stats::note_present_thread();
     let present_span = super::barrier_stats::begin_present_span();
@@ -269,10 +283,20 @@ pub unsafe extern "system" fn present_x(queue: *mut c_void, plane_count: u32, pl
         let _cost = super::look_stats::deep().then(|| crate::hle::api_cost::time(crate::hle::api_cost::Call::PresentLockWait));
         PRESENTX_LOCK.lock().unwrap()
     };
-    present_x_frame(queue, plane_count, planes);
-    // The title can use flip statistics to decide when to reuse its buffer.
-    // Queue our copy before reporting the flip.
-    super::frame::mark_flipped(token);
+    let outcome = present_x_frame(queue, plane_count, planes, params, token);
+    match outcome {
+        PresentOutcome::Presented | PresentOutcome::Skipped => {
+            // The title can use flip statistics to decide when to reuse its buffer.
+            // Synchronous presents have already queued our copy and presented; unowned skips
+            // (e.g. `present = "off"` or early error) still report the flip so
+            // `GetFrameStatisticsX` cannot stall.
+            super::frame::mark_flipped(token);
+        }
+        PresentOutcome::Deferred | PresentOutcome::DeferredAttached => {
+            // `deferred_queue` owns `token` and calls `frame::mark_flipped` only after its
+            // deferred copy + `sc.Present` execute (or if cancelled).
+        }
+    }
     present_span.finish();
     0
 }
@@ -331,7 +355,114 @@ unsafe fn raw_plane_words(plane_count: u32, planes: *const u8) -> Vec<u64> {
     if crate::gpu::shader::readable(planes as usize, 8 * n) { (0..n).map(|k| (planes as *const u64).add(k).read_unaligned()).collect() } else { Vec::new() }
 }
 
-unsafe fn present_x_frame(queue: *mut c_void, plane_count: u32, planes: *const u8) {
+const MAX_PRESENTX_DIAG_SIGS: usize = 8;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PresentXDiagSig {
+    plane_count: u32,
+    /// Per-plane metadata words `+0x18..+0x48` (6 words per plane, excluding `Token` at `+0x00`;
+    /// when `+0x18` resolves to a readable `source_rect`, its pointer word is canonicalized to
+    /// `1` so per-frame stack addresses do not churn distinct signatures) plus resolved
+    /// `(W, H, Format, Flags)` and `source_rect`.
+    planes: Vec<([u64; 6], Option<(u32, u32, DXGI_FORMAT, D3D12_RESOURCE_FLAGS)>, Option<[i32; 4]>)>,
+}
+
+unsafe fn raw_params_words(params: *const u8) -> Vec<u64> {
+    if params.is_null() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(8);
+    for k in 0..8usize {
+        let addr = (params as usize).wrapping_add(k * 8);
+        if !crate::gpu::shader::readable(addr, 8) {
+            break;
+        }
+        out.push((addr as *const u64).read_unaligned());
+    }
+    out
+}
+
+unsafe fn log_present_x_diag_if_changed(
+    frames: u64,
+    plane_count: u32,
+    planes: *const u8,
+    params: *const u8,
+    extracted: &[(usize, Option<[i32; 4]>)],
+) {
+    static SEEN_COUNT: AtomicU64 = AtomicU64::new(0);
+    static SEEN: Mutex<Vec<PresentXDiagSig>> = Mutex::new(Vec::new());
+    if SEEN_COUNT.load(Ordering::Relaxed) >= MAX_PRESENTX_DIAG_SIGS as u64 {
+        return;
+    }
+    let words = raw_plane_words(plane_count, planes);
+    let stride_words = PLANE_STRIDE / 8;
+    let n_planes = (plane_count as usize).min(MAX_PLANES);
+    let total = n_planes.max(extracted.len());
+    let mut sig_planes = Vec::with_capacity(total);
+    let mut resolved_desc_info = Vec::with_capacity(extracted.len());
+    for i in 0..total {
+        let mut meta = [0u64; 6];
+        if (i + 1) * stride_words <= words.len() {
+            let base = i * stride_words;
+            meta.copy_from_slice(&words[base + 3..base + 9]);
+        }
+        let (desc_tuple, rect) = if let Some(&(res, rect)) = extracted.get(i) {
+            if rect.is_some() {
+                meta[0] = 1;
+            }
+            let desc_opt = ID3D12Resource::from_raw_borrowed(&(res as *mut c_void))
+                .map(|r| r.GetDesc());
+            let tuple = desc_opt.map(|d| (d.Width as u32, d.Height, d.Format, d.Flags));
+            let uv = tuple.map(|(w, h, _, _)| source_uv_rect(rect, w, h));
+            resolved_desc_info.push((i, desc_opt, rect, uv));
+            (tuple, rect)
+        } else {
+            (None, None)
+        };
+        sig_planes.push((meta, desc_tuple, rect));
+    }
+    let sig = PresentXDiagSig { plane_count, planes: sig_planes };
+    let sig_idx = {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.len() >= MAX_PRESENTX_DIAG_SIGS || seen.contains(&sig) {
+            return;
+        }
+        seen.push(sig);
+        let idx = seen.len();
+        SEEN_COUNT.store(idx as u64, Ordering::Relaxed);
+        idx
+    };
+    let params_words = raw_params_words(params);
+    let resolved_s: Vec<String> = resolved_desc_info
+        .into_iter()
+        .map(|(i, desc_opt, rect, uv)| match (desc_opt, uv) {
+            (Some(d), Some(uv)) => format!(
+                "plane {i}: {}x{} fmt {:?} flags {:#x} rect {rect:?} uv {uv:?}",
+                d.Width, d.Height, d.Format, d.Flags.0
+            ),
+            _ => format!("plane {i}: <unreadable> rect {rect:?}"),
+        })
+        .collect();
+    if params.is_null() {
+        crate::xlog_info!(
+            "D3D12.X: PresentX #{frames} diag [{sig_idx}/{MAX_PRESENTX_DIAG_SIGS}] ({plane_count} plane(s)): words={words:x?}, params=null, resolved=[{}]",
+            resolved_s.join("; ")
+        );
+    } else {
+        crate::xlog_info!(
+            "D3D12.X: PresentX #{frames} diag [{sig_idx}/{MAX_PRESENTX_DIAG_SIGS}] ({plane_count} plane(s)): words={words:x?}, params={params_words:x?}, resolved=[{}]",
+            resolved_s.join("; ")
+        );
+    }
+}
+
+unsafe fn present_x_frame(
+    queue: *mut c_void,
+    plane_count: u32,
+    planes: *const u8,
+    params: *const u8,
+    token: u64,
+) -> PresentOutcome {
     let frames = BOUNDARIES.fetch_add(1, Ordering::Relaxed) + 1;
     super::targets::frame_end();
     super::gpu_times::present(frames);
@@ -356,21 +487,13 @@ unsafe fn present_x_frame(queue: *mut c_void, plane_count: u32, planes: *const u
     if !PRESENTX.swap(true, Ordering::Relaxed) {
         crate::xlog_info!("D3D12.X: PresentX – the title presents its own frames ({plane_count} plane(s))");
     }
-    {
-        // a change in the number of planes (the console's display composes them – a UI
-        // plane over the game's): logged with the planes' raw words
-        static LAST: AtomicU64 = AtomicU64::new(1);
-        if LAST.swap(plane_count as u64, Ordering::Relaxed) != plane_count as u64 {
-            let words = raw_plane_words(plane_count, planes);
-            crate::xlog_info!("D3D12.X: PresentX now with {plane_count} plane(s): {words:x?}");
-        }
-    }
     let extracted = extract_planes(plane_count, planes);
+    log_present_x_diag_if_changed(frames, plane_count, planes, params, &extracted);
     if super::capture::enabled() {
         super::capture::present(queue as usize, &extracted.iter().map(|e| e.0).collect::<Vec<_>>(), frames);
     }
     if extracted.is_empty() || !enabled() {
-        return;
+        return PresentOutcome::Skipped;
     }
     {
         let mut p = PRESENTED.lock().unwrap();
@@ -406,9 +529,10 @@ unsafe fn present_x_frame(queue: *mut c_void, plane_count: u32, planes: *const u
             crate::xlog_info!("frame trace: PresentX #{n} of {res:#x} {:?} – rt binds {}, UAV views {}, copy destination {}, clears {}; most used: {}", d, u[0], u[1], u[2], u[3], busiest.join("; "));
         }
     }
-    present_now(Duration::ZERO, Some((queue as usize, extracted)));
+    let outcome = present_now(Duration::ZERO, Some((queue as usize, extracted)), token);
     let _phase = present_part(true, PresentPart::Srv);
     super::vram::flush_deferred_srv_rewrites_at_present();
+    outcome
 }
 
 thread_local! {
@@ -516,6 +640,19 @@ pub fn swap_format(f: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
         DXGI_FORMAT_R16G16B16A16_FLOAT | DXGI_FORMAT_R16G16B16A16_TYPELESS => DXGI_FORMAT_R16G16B16A16_FLOAT,
         _ => return None,
     })
+}
+
+/// SRV format for `Compositor::record`: maps only `*_TYPELESS` formats to their concrete linear
+/// format and preserves already-typed formats verbatim (never aliasing a typed `*_UNORM_SRGB`
+/// resource to `*_UNORM`).
+fn compositor_srv_format(fmt: DXGI_FORMAT) -> DXGI_FORMAT {
+    match fmt {
+        DXGI_FORMAT_R8G8B8A8_TYPELESS => DXGI_FORMAT_R8G8B8A8_UNORM,
+        DXGI_FORMAT_B8G8R8A8_TYPELESS => DXGI_FORMAT_B8G8R8A8_UNORM,
+        DXGI_FORMAT_R10G10B10A2_TYPELESS => DXGI_FORMAT_R10G10B10A2_UNORM,
+        DXGI_FORMAT_R16G16B16A16_TYPELESS => DXGI_FORMAT_R16G16B16A16_FLOAT,
+        _ => fmt,
+    }
 }
 
 unsafe fn backbuffer_like(res: usize) -> Option<D3D12_RESOURCE_DESC> {
@@ -1752,7 +1889,7 @@ pub unsafe fn note_execute(queue: *mut c_void, lists: &[*mut c_void]) {
     }
     // no console present call seen recently → present on submissions (rate limited)
     if now_ms().saturating_sub(LAST_BOUNDARY_MS.load(Ordering::Relaxed)) > 500 {
-        present_now(Duration::from_millis(15), None);
+        let _ = present_now(Duration::from_millis(15), None, 0);
     }
 }
 
@@ -1764,7 +1901,7 @@ pub fn on_queue_console_method(_info: &StubInfo, _caller: usize) {
     BOUNDARIES.fetch_add(1, Ordering::Relaxed);
     LAST_BOUNDARY_MS.store(now_ms(), Ordering::Relaxed);
     let _cost = super::look_stats::deep().then(|| crate::hle::api_cost::time(crate::hle::api_cost::Call::Present));
-    unsafe { present_now(Duration::from_millis(4), None) };
+    let _ = unsafe { present_now(Duration::from_millis(4), None, 0) };
 }
 
 // ---------------------------------------------------------------------------------------
@@ -2461,7 +2598,7 @@ impl Compositor {
             let mut srv_cpu = srv_cpu_base;
             srv_cpu.ptr += (first + i) * self.srv_inc as usize;
             let mut srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                Format: swap_format(desc.Format).unwrap_or(desc.Format),
+                Format: compositor_srv_format(desc.Format),
                 ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
                 Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
                 ..Default::default()
@@ -2975,8 +3112,21 @@ unsafe fn ensure_swapchain(p: &mut Presenter, hwnd: HWND, w: u32, h: u32, fmt: D
     }
 }
 
+fn needs_compositor_for_target(
+    planes: &[(ID3D12Resource, D3D12_RESOURCE_DESC, [f32; 4])],
+    w: u32,
+    h: u32,
+) -> bool {
+    planes.len() > 1
+        || planes.first().is_some_and(|(_, d, uv)| {
+            *uv != [0.0, 0.0, 1.0, 1.0] || d.Width as u32 != w || d.Height != h
+        })
+}
+
+#[cfg(test)]
 fn needs_compositor(planes: &[(ID3D12Resource, D3D12_RESOURCE_DESC, [f32; 4])]) -> bool {
-    planes.len() > 1 || planes.first().is_some_and(|(_, _, uv)| *uv != [0.0, 0.0, 1.0, 1.0])
+    let (w, h) = planes.first().map_or((0, 0), |(_, d, _)| (d.Width as u32, d.Height));
+    needs_compositor_for_target(planes, w, h)
 }
 
 /// Snapshot `(queue, cloned_resource)` from `CANDIDATE` while holding `CANDIDATE`'s lock so
@@ -2989,9 +3139,13 @@ unsafe fn clone_fallback_candidate() -> Option<(usize, ID3D12Resource)> {
     Some((queue, res))
 }
 
-unsafe fn present_now(min_interval: Duration, frame: Option<(usize, Vec<(usize, Option<[i32; 4]>)>)>) {
+unsafe fn present_now(
+    min_interval: Duration,
+    frame: Option<(usize, Vec<(usize, Option<[i32; 4]>)>)>,
+    token: u64,
+) -> PresentOutcome {
     if IN_PRESENT.with(|c| c.replace(true)) {
-        return;
+        return PresentOutcome::Skipped;
     }
     struct Reset;
     impl Drop for Reset {
@@ -3007,7 +3161,9 @@ unsafe fn present_now(min_interval: Duration, frame: Option<(usize, Vec<(usize, 
     // `q_release -> retire_released_queue -> quiesce_queue` self-deadlock on early return or unwind.
     let (queue, _queue_pin, resolved): (usize, ID3D12CommandQueue, Vec<(ID3D12Resource, D3D12_RESOURCE_DESC, [f32; 4])>) =
         if let Some((queue, raw_planes)) = frame {
-            let Some(queue_pin) = pin_queue_for_internal_work(queue) else { return };
+            let Some(queue_pin) = pin_queue_for_internal_work(queue) else {
+                return PresentOutcome::Skipped;
+            };
             let resolved: Vec<_> = raw_planes
                 .into_iter()
                 .filter_map(|(res, rect)| {
@@ -3021,22 +3177,30 @@ unsafe fn present_now(min_interval: Duration, frame: Option<(usize, Vec<(usize, 
             (queue, queue_pin, resolved)
         } else {
             if PRESENTX.load(Ordering::Relaxed) {
-                return;
+                return PresentOutcome::Skipped;
             }
-            let Some((queue, res)) = clone_fallback_candidate() else { return };
-            let Some(queue_pin) = pin_queue_for_internal_work(queue) else { return };
-            let Some(desc) = backbuffer_like(res.as_raw() as usize) else { return };
+            let Some((queue, res)) = clone_fallback_candidate() else {
+                return PresentOutcome::Skipped;
+            };
+            let Some(queue_pin) = pin_queue_for_internal_work(queue) else {
+                return PresentOutcome::Skipped;
+            };
+            let Some(desc) = backbuffer_like(res.as_raw() as usize) else {
+                return PresentOutcome::Skipped;
+            };
             (queue, queue_pin, vec![(res, desc, [0.0, 0.0, 1.0, 1.0])])
         };
     if resolved.is_empty() {
-        return;
+        return PresentOutcome::Skipped;
     }
     let gate_timer = present_part(is_frame, PresentPart::Gate);
     let _gate = if is_frame {
         let _cost = super::look_stats::deep().then(|| crate::hle::api_cost::time(crate::hle::api_cost::Call::PresentLockWait));
         PRESENT_GATE.acquire()
     } else {
-        let Some(gate) = PRESENT_GATE.try_acquire() else { return };
+        let Some(gate) = PRESENT_GATE.try_acquire() else {
+            return PresentOutcome::Skipped;
+        };
         gate
     };
     let _present_stall = PresentStallGuard::enter();
@@ -3045,9 +3209,11 @@ unsafe fn present_now(min_interval: Duration, frame: Option<(usize, Vec<(usize, 
         PRESENTER.lock().unwrap()
     } else {
         if PRESENTX.load(Ordering::Relaxed) {
-            return;
+            return PresentOutcome::Skipped;
         }
-        let Ok(guard) = PRESENTER.try_lock() else { return };
+        let Ok(guard) = PRESENTER.try_lock() else {
+            return PresentOutcome::Skipped;
+        };
         guard
     };
     drop(gate_timer);
@@ -3069,7 +3235,7 @@ unsafe fn present_now(min_interval: Duration, frame: Option<(usize, Vec<(usize, 
                         "D3D12.X: PresentX queue move deferred while previous presenter copy is still pending on old queue"
                     );
                 }
-                return;
+                return PresentOutcome::Skipped;
             }
         }
         crate::xlog_info!("D3D12.X: PresentX from another queue ({queue:#x}) – the UCL window's swap chain moves to it");
@@ -3082,9 +3248,11 @@ unsafe fn present_now(min_interval: Duration, frame: Option<(usize, Vec<(usize, 
         *guard = new_presenter(queue);
     }
     let (w, h, fmt, hwnd) = {
-        let Some(p) = guard.as_mut() else { return };
+        let Some(p) = guard.as_mut() else {
+            return PresentOutcome::Skipped;
+        };
         if p.disabled || p.last.elapsed() < min_interval {
-            return;
+            return PresentOutcome::Skipped;
         }
         let (w, h) = if resolved.len() == 1 {
             (resolved[0].1.Width as u32, resolved[0].1.Height)
@@ -3093,10 +3261,14 @@ unsafe fn present_now(min_interval: Duration, frame: Option<(usize, Vec<(usize, 
             let mh = resolved.iter().map(|(_, d, _)| d.Height).max().unwrap_or(0);
             (mw, mh)
         };
-        let Some(fmt) = swap_format(resolved[0].1.Format) else { return };
-        let Some(hwnd) = ensure_window() else { return };
+        let Some(fmt) = swap_format(resolved[0].1.Format) else {
+            return PresentOutcome::Skipped;
+        };
+        let Some(hwnd) = ensure_window() else {
+            return PresentOutcome::Skipped;
+        };
         if p.queue != queue {
-            return; // swap chain is bound to the first queue we presented from
+            return PresentOutcome::Skipped; // swap chain is bound to the first queue we presented from
         }
         (w, h, fmt, hwnd)
     };
@@ -3107,15 +3279,22 @@ unsafe fn present_now(min_interval: Duration, frame: Option<(usize, Vec<(usize, 
             // Atomically waited for any running deferred Present and observed a queued Present still
             // pending behind an unsatisfied GPU wait on this queue: skip overlapping present to avoid
             // concurrent DXGI access, stale GetCurrentBackBufferIndex(), or stalling a producer.
-            // (`try_begin_present == false` records the drop for the 2 s status line.)
-            return;
+            // Attach `token` to the queued Present so the title does not reuse backbuffers early;
+            // if the queued Present finished flushing in the meantime, fall back to `Skipped` so
+            // `present_x` still marks `token` flipped.
+            if token != 0 && super::deferred_queue::attach_skipped_present_token(queue, token) {
+                return PresentOutcome::DeferredAttached;
+            }
+            return PresentOutcome::Skipped;
         }
         guard = PRESENTER.lock().unwrap();
     }
     // Rotate to the oldest in-flight allocator slot and wait only for its fence (frame N-2),
     // releasing `PRESENTER` across the blocking GPU fence wait while `_gate` keeps the slot exclusive.
     let pending_wait = {
-        let Some(p) = guard.as_mut() else { return };
+        let Some(p) = guard.as_mut() else {
+            return PresentOutcome::Skipped;
+        };
         rotate_pipelined_slot(p, is_frame)
     };
     if let Some(wait) = pending_wait {
@@ -3126,7 +3305,9 @@ unsafe fn present_now(min_interval: Duration, frame: Option<(usize, Vec<(usize, 
             fence::wait(&wait.fence, wait.wait_val, &wait.dev, Some(wait.event), wait.timeout_ms)
         };
         guard = PRESENTER.lock().unwrap();
-        let Some(p) = guard.as_mut() else { return };
+        let Some(p) = guard.as_mut() else {
+            return PresentOutcome::Skipped;
+        };
         match waited {
             Ok(()) => {
                 p.ring.mark_slot_reusable(wait.slot);
@@ -3138,23 +3319,29 @@ unsafe fn present_now(min_interval: Duration, frame: Option<(usize, Vec<(usize, 
                 if !matches!(&e, FenceError::Timeout(_)) {
                     crate::xlog_error!("present: previous copy: {e}");
                 }
-                return;
+                return PresentOutcome::Skipped;
             }
         }
     }
-    let Some(p) = guard.as_mut() else { return };
+    let Some(p) = guard.as_mut() else {
+        return PresentOutcome::Skipped;
+    };
     p.copy_sources.clear();
     p.dumps.clear();
     if !ensure_swapchain(p, hwnd, w, h, fmt) {
-        return;
+        return PresentOutcome::Skipped;
     }
-    let Some(sc) = p.sc.clone() else { return };
-    let Ok(bb) = sc.GetBuffer::<ID3D12Resource>(sc.GetCurrentBackBufferIndex()) else { return };
+    let Some(sc) = p.sc.clone() else {
+        return PresentOutcome::Skipped;
+    };
+    let Ok(bb) = sc.GetBuffer::<ID3D12Resource>(sc.GetCurrentBackBufferIndex()) else {
+        return PresentOutcome::Skipped;
+    };
     // (up to its Signal: what is left of a present besides the waits and the swap chain's call)
     let record_timer = present_part(is_frame, PresentPart::Record);
     let recording = super::look_stats::deep().then(|| crate::hle::api_cost::time(crate::hle::api_cost::Call::PresentRecord));
     if p.alloc.Reset().is_err() || super::submit_markers::reset_ucl_list(&p.dev, &p.list, &p.alloc, "present").is_err() {
-        return;
+        return PresentOutcome::Skipped;
     }
     // `UCL_DUMP_TARGETS`: a busy frame's render targets go with its picture (copied in the
     // state the title left them, as `UCL_TRACE_FRAME`'s; its frame dump is also the
@@ -3273,7 +3460,7 @@ unsafe fn present_now(min_interval: Duration, frame: Option<(usize, Vec<(usize, 
     let mut composited = false;
     let mut overlay_drawn = false;
     let mut captured_snap = false;
-    if needs_compositor(&resolved) {
+    if needs_compositor_for_target(&resolved, w, h) {
         if p.compositor.is_none() {
             p.compositor = Compositor::new(&p.dev);
         }
@@ -3318,6 +3505,26 @@ unsafe fn present_now(min_interval: Duration, frame: Option<(usize, Vec<(usize, 
                 }
                 composited = true;
             } else {
+                static RECORD_FAIL_WARNS: AtomicU64 = AtomicU64::new(0);
+                let n = RECORD_FAIL_WARNS.fetch_add(1, Ordering::Relaxed) + 1;
+                if n <= 4 || (n <= 256 && n.is_power_of_two()) {
+                    let info: Vec<String> = resolved
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (_, d, uv))| {
+                            format!(
+                                "plane {i}: {}x{} fmt {:?} flags {:#x} samples {} dim {:?} uv {uv:?}",
+                                d.Width, d.Height, d.Format, d.Flags.0, d.SampleDesc.Count, d.Dimension
+                            )
+                        })
+                        .collect();
+                    crate::xlog_warn!(
+                        "present: compositor record failed (#{n}) – falling back to plane 0 ({} plane(s), target {w}x{h} {:?}; {})",
+                        resolved.len(),
+                        fmt,
+                        info.join(", ")
+                    );
+                }
                 p.list.ResourceBarrier(&[transition(&bb, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT)]);
             }
         } else {
@@ -3415,11 +3622,15 @@ unsafe fn present_now(min_interval: Duration, frame: Option<(usize, Vec<(usize, 
     }
     let op = if composited || overlay_drawn { super::submit_markers::OpKind::Draw } else { super::submit_markers::OpKind::Copy };
     if super::submit_markers::close_ucl_list(&p.list, op).is_err() {
-        return;
+        return PresentOutcome::Skipped;
     }
     let qraw = queue as *mut c_void;
-    let Some(q) = ID3D12CommandQueue::from_raw_borrowed(&qraw) else { return };
-    let Ok(cl) = p.list.cast::<ID3D12CommandList>() else { return };
+    let Some(q) = ID3D12CommandQueue::from_raw_borrowed(&qraw) else {
+        return PresentOutcome::Skipped;
+    };
+    let Ok(cl) = p.list.cast::<ID3D12CommandList>() else {
+        return PresentOutcome::Skipped;
+    };
     p.copy_sources = resolved.into_iter().map(|(r, _, _)| r).collect();
     if let Some(snap_tex) = capture_snap_tex.filter(|_| captured_snap) {
         // Keep `snap_tex` pinned on this ring slot until GPU completion so dropping
@@ -3439,7 +3650,7 @@ unsafe fn present_now(min_interval: Duration, frame: Option<(usize, Vec<(usize, 
             super::real::native_queue_execute(q, &cl);
             let res = super::real::native_queue_signal(q, &p.fence, p.value);
             if res.is_ok() {
-                deferred_present = super::deferred_queue::enqueue_present_if_held(q, &sc);
+                deferred_present = super::deferred_queue::enqueue_present_with_token_if_held(q, &sc, token);
             }
             res
         })
@@ -3452,8 +3663,9 @@ unsafe fn present_now(min_interval: Duration, frame: Option<(usize, Vec<(usize, 
         p.disabled = true;
         let e = fence::api_error(&p.dev, "Signal", e);
         crate::xlog_error!("present: submit copy: {e}");
-        return;
+        return PresentOutcome::Skipped;
     }
+    let outcome = if deferred_present { PresentOutcome::Deferred } else { PresentOutcome::Presented };
     drop(queue_timer);
     if captured_snap {
         if let Some(s) = p.last_frame_copy.as_mut() {
@@ -3496,7 +3708,7 @@ unsafe fn present_now(min_interval: Duration, frame: Option<(usize, Vec<(usize, 
             }
         }
         crate::xlog_error!("present: {e}");
-        return;
+        return PresentOutcome::Skipped;
     }
     let presented_at = Instant::now();
     let ready_dumps = if let Some((fence, value, event)) = dump_wait {
@@ -3506,7 +3718,9 @@ unsafe fn present_now(min_interval: Duration, frame: Option<(usize, Vec<(usize, 
             fence::wait(&fence, value, &dev, Some(event), 2000)
         };
         let mut guard = PRESENTER.lock().unwrap();
-        let Some(p) = guard.as_mut() else { return };
+        let Some(p) = guard.as_mut() else {
+            return outcome;
+        };
         p.last = presented_at;
         match copied {
             Ok(()) => {
@@ -3525,7 +3739,7 @@ unsafe fn present_now(min_interval: Duration, frame: Option<(usize, Vec<(usize, 
                     crate::xlog_error!("present: frame dump copy: {e}");
                 }
                 if p.disabled {
-                    return;
+                    return outcome;
                 }
                 None
             }
@@ -3569,6 +3783,7 @@ unsafe fn present_now(min_interval: Duration, frame: Option<(usize, Vec<(usize, 
     if n == 0 {
         crate::xlog_info!("present: first game frame shown ({w}x{h})");
     }
+    outcome
 }
 
 /// Non-blocking repaint driven by `COMPILE_TIMER` during genuine 0-FPS bulk-compile or long
@@ -4317,5 +4532,78 @@ mod fastpath_tests {
         assert!(parse_frame_dump_full(Some("1")));
         assert!(parse_frame_dump_full(Some("true")));
         assert!(parse_frame_dump_full(Some("full")));
+    }
+
+    #[test]
+    fn compositor_srv_format_maps_only_typeless_and_preserves_typed_srgb() {
+        assert_eq!(compositor_srv_format(DXGI_FORMAT_R8G8B8A8_TYPELESS), DXGI_FORMAT_R8G8B8A8_UNORM);
+        assert_eq!(compositor_srv_format(DXGI_FORMAT_B8G8R8A8_TYPELESS), DXGI_FORMAT_B8G8R8A8_UNORM);
+        assert_eq!(compositor_srv_format(DXGI_FORMAT_R10G10B10A2_TYPELESS), DXGI_FORMAT_R10G10B10A2_UNORM);
+        assert_eq!(compositor_srv_format(DXGI_FORMAT_R16G16B16A16_TYPELESS), DXGI_FORMAT_R16G16B16A16_FLOAT);
+
+        // Already-typed formats — critically *_UNORM_SRGB — must stay verbatim so Compositor
+        // never creates an illegal *_UNORM SRV on a typed *_UNORM_SRGB resource.
+        assert_eq!(compositor_srv_format(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB), DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
+        assert_eq!(compositor_srv_format(DXGI_FORMAT_B8G8R8A8_UNORM_SRGB), DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
+        assert_eq!(compositor_srv_format(DXGI_FORMAT_R8G8B8A8_UNORM), DXGI_FORMAT_R8G8B8A8_UNORM);
+        assert_eq!(compositor_srv_format(DXGI_FORMAT_B8G8R8A8_UNORM), DXGI_FORMAT_B8G8R8A8_UNORM);
+        assert_eq!(compositor_srv_format(DXGI_FORMAT_R10G10B10A2_UNORM), DXGI_FORMAT_R10G10B10A2_UNORM);
+        assert_eq!(compositor_srv_format(DXGI_FORMAT_R16G16B16A16_FLOAT), DXGI_FORMAT_R16G16B16A16_FLOAT);
+    }
+
+    #[test]
+    fn needs_compositor_triggers_for_smaller_plane0() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        let Ok(factory) = (unsafe { CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)) }) else {
+            return crate::gpu::recomp::runner::skip_test("no DXGI factory");
+        };
+        let Ok(adapter) = (unsafe { factory.EnumWarpAdapter::<IDXGIAdapter>() }) else {
+            return crate::gpu::recomp::runner::skip_test("no WARP");
+        };
+        let mut dev: Option<ID3D12Device> = None;
+        if unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut dev) }.is_err() {
+            return crate::gpu::recomp::runner::skip_test("D3D12CreateDevice(WARP) failed");
+        }
+        let dev = dev.unwrap();
+        let make_tex = |w: u32, h: u32| -> ID3D12Resource {
+            let mut r: Option<ID3D12Resource> = None;
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: w as u64,
+                Height: h,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_TYPELESS,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                ..Default::default()
+            };
+            unsafe {
+                dev.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut r,
+                )
+                .unwrap();
+            }
+            r.unwrap()
+        };
+        let full = [0.0f32, 0.0, 1.0, 1.0];
+        let sub = [0.0f32, 0.0, 0.75, 0.75];
+        let small = make_tex(1280, 720);
+        let small_desc = unsafe { small.GetDesc() };
+        assert!(!needs_compositor_for_target(&[(small.clone(), small_desc, full)], 1280, 720));
+        assert!(needs_compositor_for_target(&[(small.clone(), small_desc, full)], 1920, 1080));
+        assert!(needs_compositor_for_target(&[(small.clone(), small_desc, full)], 1280, 1080));
+        assert!(needs_compositor_for_target(&[(small.clone(), small_desc, full)], 1920, 720));
+        assert!(needs_compositor_for_target(&[(small.clone(), small_desc, sub)], 1280, 720));
+        assert!(needs_compositor_for_target(
+            &[(small.clone(), small_desc, full), (small.clone(), small_desc, full)],
+            1280,
+            720
+        ));
     }
 }

@@ -141,6 +141,8 @@ enum DeferredOp {
     },
     Present {
         sc: SendSwapChain,
+        token: u64,
+        extra_tokens: Vec<u64>,
     },
 }
 
@@ -583,29 +585,71 @@ pub(crate) fn try_begin_present_nonblocking(queue_raw: usize) -> bool {
         && !s.queues.contains_key(&queue_raw)
 }
 
+/// Attach `token` from a skipped overlapping `PresentX` (after [`try_begin_present`] returned
+/// `false`) onto the latest queued `DeferredOp::Present` for `queue_raw` so `frame::mark_flipped`
+/// fires only after that queued `Present` executes (or is cancelled).
+///
+/// Returns `true` if `token` was attached to a queued `DeferredOp::Present`, or `false` if no
+/// queued `Present` remained (e.g. it just started flushing between `try_begin_present` and
+/// attach), in which case the caller should fall back to `frame::mark_flipped(token)`.
+pub(crate) fn attach_skipped_present_token(queue_raw: usize, token: u64) -> bool {
+    if !enabled() || queue_raw == 0 || token == 0 || HELD_QUEUE_COUNT.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(backlog) = s.queues.get_mut(&queue_raw) else {
+        return false;
+    };
+    for op in backlog.ops.iter_mut().rev() {
+        if let DeferredOp::Present { extra_tokens, .. } = op {
+            extra_tokens.push(token);
+            return true;
+        }
+    }
+    false
+}
+
+fn mark_present_tokens_flipped(token: u64, extra_tokens: &[u64]) {
+    if token != 0 {
+        super::frame::mark_flipped(token);
+    }
+    for &t in extra_tokens {
+        if t != 0 {
+            super::frame::mark_flipped(t);
+        }
+    }
+}
+
 /// Cancel any still-queued `DeferredOp::Present` entries on `queue_raw` and wait for any running
 /// one to finish, releasing all `IDXGISwapChain3` clones before swap-chain replacement/destruction.
 pub(crate) fn cancel_queued_presents_and_wait(queue_raw: usize) {
     if !enabled() || queue_raw == 0 {
         return;
     }
-    let dropped_sc: Vec<SendSwapChain> = {
+    let (dropped_sc, cancelled_tokens): (Vec<SendSwapChain>, Vec<(u64, Vec<u64>)>) = {
         let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
-        let mut out = Vec::new();
+        let mut out_sc = Vec::new();
+        let mut out_tokens = Vec::new();
         if let Some(b) = s.queues.get_mut(&queue_raw) {
             let mut kept = VecDeque::with_capacity(b.ops.len());
             while let Some(op) = b.ops.pop_front() {
                 match op {
-                    DeferredOp::Present { sc } => out.push(sc),
+                    DeferredOp::Present { sc, token, extra_tokens } => {
+                        out_sc.push(sc);
+                        out_tokens.push((token, extra_tokens));
+                    }
                     other => kept.push_back(other),
                 }
             }
             b.ops = kept;
             b.queued_presents = 0;
         }
-        out
+        (out_sc, out_tokens)
     };
     drop(dropped_sc);
+    for (token, extra_tokens) in cancelled_tokens {
+        mark_present_tokens_flipped(token, &extra_tokens);
+    }
     let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
     while s.running_presents.get(&queue_raw).copied().unwrap_or(0) > 0 {
         s = DONE_CV.wait(s).unwrap_or_else(|e| e.into_inner());
@@ -993,25 +1037,40 @@ pub(crate) unsafe fn submit_signal_raw(
     }
 }
 
-/// If `queue` is currently held, enqueue `DeferredOp::Present(sc)` in strict FIFO order right
-/// after `present.rs`'s backbuffer copy and fence signal, returning `true`. Otherwise returns
-/// `false` so the caller runs `sc.Present` directly outside the queue lease.
+/// If `queue` is currently held, enqueue `DeferredOp::Present { sc, token, extra_tokens }` in
+/// strict FIFO order right after `present.rs`'s backbuffer copy and fence signal, returning
+/// `true`. Otherwise returns `false` so the caller runs `sc.Present` directly outside the
+/// queue lease.
 ///
 /// Caller must hold `queue`'s `queue_submit` lease (shared with the preceding copy/signal).
-pub(crate) fn enqueue_present_if_held(queue: &ID3D12CommandQueue, sc: &IDXGISwapChain3) -> bool {
+pub(crate) fn enqueue_present_with_token_if_held(
+    queue: &ID3D12CommandQueue,
+    sc: &IDXGISwapChain3,
+    token: u64,
+) -> bool {
     if !enabled() || HELD_QUEUE_COUNT.load(Ordering::Acquire) == 0 {
         return false;
     }
     let q_raw = queue.as_raw() as usize;
     let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(backlog) = s.queues.get_mut(&q_raw) {
-        backlog.push_op(DeferredOp::Present { sc: SendSwapChain(sc.clone()) });
+        backlog.push_op(DeferredOp::Present {
+            sc: SendSwapChain(sc.clone()),
+            token,
+            extra_tokens: Vec::new(),
+        });
         backlog.queued_presents += 1;
         DEFERRED_OPS.fetch_add(1, Ordering::Relaxed);
         true
     } else {
         false
     }
+}
+
+/// Backwards-compatible wrapper for tests exercising `DeferredOp::Present` without a frame token.
+#[cfg(test)]
+pub(crate) fn enqueue_present_if_held(queue: &ID3D12CommandQueue, sc: &IDXGISwapChain3) -> bool {
+    enqueue_present_with_token_if_held(queue, sc, 0)
 }
 
 /// Record that a native GPU `Signal(fence, value)` has returned `S_OK` from D3D12 and wake
@@ -1242,7 +1301,7 @@ fn execute_deferred_op(q_raw: usize, queue: &ID3D12CommandQueue, op: DeferredOp)
             }
             drop(fence);
         }
-        DeferredOp::Present { sc } => {
+        DeferredOp::Present { sc, token, extra_tokens } => {
             struct RunningPresentGuard {
                 q_raw: usize,
             }
@@ -1267,6 +1326,7 @@ fn execute_deferred_op(q_raw: usize, queue: &ID3D12CommandQueue, op: DeferredOp)
                     crate::xlog_warn!("D3D12.X: deferred present failed ({e}; #{n})");
                 }
             }
+            mark_present_tokens_flipped(token, &extra_tokens);
             FLUSHED_OPS.fetch_add(1, Ordering::Relaxed);
             // Release the `IDXGISwapChain3` clone BEFORE `RunningPresentGuard` notifies `DONE_CV`
             // so swap-chain resize/replacement observes the dropped ref immediately.
@@ -1905,5 +1965,299 @@ mod present_fastpath_tests {
             assert_eq!(PRESENT_DROPS.load(Ordering::Relaxed), drops_before);
         }
         assert!(try_begin_present_nonblocking(sentinel_q));
+    }
+
+    #[test]
+    fn deferred_present_defers_primary_and_attached_tokens_until_after_execute() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Direct3D12::{
+            ID3D12CommandAllocator, ID3D12GraphicsCommandList, ID3D12Resource,
+            D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC, D3D12_FENCE_FLAG_NONE,
+            D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_READBACK,
+            D3D12_HEAP_TYPE_UPLOAD, D3D12_RANGE, D3D12_RESOURCE_DESC,
+            D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+        };
+        use windows::Win32::Graphics::Dxgi::{
+            CreateDXGIFactory1, IDXGIFactory4, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+            DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WS_OVERLAPPEDWINDOW,
+        };
+
+        let _on = test_hooks::ThreadEnableGuard::enable();
+        // Unheld queue / zero token cannot attach.
+        assert!(!attach_skipped_present_token(0, 1));
+        assert!(!attach_skipped_present_token(0xDEAD_BEEF_0001, 0));
+        assert!(!attach_skipped_present_token(0xDEAD_BEEF_0001, 0x0000_D3FE_0099));
+
+        let Ok(dev) = crate::gpu::agility::create_device(None, D3D_FEATURE_LEVEL_12_0) else {
+            return crate::gpu::recomp::runner::skip_test("no GPU");
+        };
+        let flip_qpc_of = |tok: u64| -> Option<i64> {
+            let mut count = 1u32;
+            let mut stats = [0u8; 0x28];
+            let hr = unsafe {
+                crate::hle::d3d12x::frame::frame_statistics_x(
+                    std::ptr::null_mut(),
+                    tok,
+                    0,
+                    &mut count,
+                    stats.as_mut_ptr(),
+                )
+            };
+            if hr == 0 && count == 1 {
+                Some(i64::from_le_bytes(stats[0x18..0x20].try_into().unwrap()))
+            } else {
+                None
+            }
+        };
+
+        unsafe {
+            let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+            let title: Vec<u16> = "ucl-defer-token-test\0".encode_utf16().collect();
+            let hwnd_raw = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                title.as_ptr(),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                64,
+                64,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+            if hwnd_raw.is_null() {
+                return crate::gpu::recomp::runner::skip_test("headless session without HWND");
+            }
+            struct HwndGuard(windows_sys::Win32::Foundation::HWND);
+            impl Drop for HwndGuard {
+                fn drop(&mut self) {
+                    unsafe {
+                        let _ = DestroyWindow(self.0);
+                    }
+                }
+            }
+            let _hwnd_guard = HwndGuard(hwnd_raw);
+
+            let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory4>() else {
+                return crate::gpu::recomp::runner::skip_test("no DXGI factory");
+            };
+            let q0: ID3D12CommandQueue = dev
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .expect("q0");
+            let q1: ID3D12CommandQueue = dev
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .expect("q1");
+            let f_prod: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("f_prod");
+            let f_copy: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("f_copy");
+            let f_after: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("f_after");
+
+            let make_buf = |ty, state| -> ID3D12Resource {
+                let mut r: Option<ID3D12Resource> = None;
+                dev.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: ty, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                        Width: 256,
+                        Height: 1,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                        ..Default::default()
+                    },
+                    state,
+                    None,
+                    &mut r,
+                )
+                .expect("buffer");
+                r.unwrap()
+            };
+            let upload = make_buf(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let readback = make_buf(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+            const MAGIC: u64 = 0x51AB_CDEF_1234_5678;
+            {
+                let mut ptr: *mut c_void = std::ptr::null_mut();
+                upload
+                    .Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut ptr))
+                    .expect("map upload");
+                *(ptr as *mut u64) = MAGIC;
+                upload.Unmap(0, None);
+            }
+            let _alloc: ID3D12CommandAllocator =
+                dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("alloc");
+            let _list: ID3D12GraphicsCommandList = dev
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &_alloc, None)
+                .expect("list");
+            _list.CopyBufferRegion(&readback, 0, &upload, 0, 8);
+            _list.Close().expect("close");
+            let cl: ID3D12CommandList = _list.cast().expect("cast");
+
+            let desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: 64,
+                Height: 64,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                Scaling: DXGI_SCALING_STRETCH,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                ..Default::default()
+            };
+            let Ok(sc1) = factory.CreateSwapChainForHwnd(
+                &q1,
+                windows::Win32::Foundation::HWND(hwnd_raw),
+                &desc,
+                None,
+                None,
+            ) else {
+                return crate::gpu::recomp::runner::skip_test("CreateSwapChainForHwnd unavailable");
+            };
+            let sc: IDXGISwapChain3 = sc1.cast().expect("IDXGISwapChain3");
+
+            struct DrainOnDrop {
+                dev: ID3D12Device,
+                queues: Vec<ID3D12CommandQueue>,
+            }
+            impl Drop for DrainOnDrop {
+                fn drop(&mut self) {
+                    unsafe {
+                        let Ok(f): windows::core::Result<ID3D12Fence> =
+                            self.dev.CreateFence(0, D3D12_FENCE_FLAG_NONE)
+                        else {
+                            return;
+                        };
+                        for (i, q) in self.queues.iter().enumerate() {
+                            let target = i as u64 + 1;
+                            if q.Signal(&f, target).is_ok() {
+                                let deadline = Instant::now() + Duration::from_secs(2);
+                                while f.GetCompletedValue() < target && Instant::now() < deadline {
+                                    std::thread::sleep(Duration::from_millis(2));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            struct CleanOnDrop {
+                fences: Vec<(ID3D12Fence, u64)>,
+                queues: Vec<usize>,
+            }
+            impl Drop for CleanOnDrop {
+                fn drop(&mut self) {
+                    for (f, v) in &self.fences {
+                        unsafe {
+                            let _ = f.Signal(*v);
+                        }
+                        note_cpu_signal(f.as_raw() as usize, *v);
+                    }
+                    for &q in &self.queues {
+                        let _ = wait_queue_unheld(q, Duration::from_secs(2));
+                        test_hooks::forget_queue(q);
+                        crate::hle::d3d12x::queue_submit::release(q, || 0);
+                    }
+                    test_hooks::prune_completed();
+                }
+            }
+            let _drain = DrainOnDrop { dev: dev.clone(), queues: vec![q0.clone(), q1.clone()] };
+            let _clean = CleanOnDrop {
+                fences: vec![
+                    (f_prod.clone(), 10),
+                    (f_copy.clone(), 10),
+                    (f_after.clone(), 10),
+                ],
+                queues: vec![q0.as_raw() as usize, q1.as_raw() as usize],
+            };
+
+            let q1_raw = q1.as_raw() as usize;
+            const TOK_MAIN: u64 = 0x0000_D3FE_0001;
+            const TOK_SKIP_1: u64 = 0x0000_D3FE_0002;
+            const TOK_SKIP_2: u64 = 0x0000_D3FE_0003;
+            const TOK_CANCEL: u64 = 0x0000_D3FE_0004;
+            const TOK_CANCEL_SKIP: u64 = 0x0000_D3FE_0005;
+
+            let bb_before = sc.GetCurrentBackBufferIndex();
+            crate::hle::d3d12x::real::native_queue_wait(&q1, &f_prod, 1).expect("q1 wait 1");
+            assert!(
+                !attach_skipped_present_token(q1_raw, TOK_SKIP_1),
+                "cannot attach token before any DeferredOp::Present is queued"
+            );
+            crate::hle::d3d12x::queue_submit::with(q1_raw, || {
+                crate::hle::d3d12x::real::native_queue_execute(&q1, &cl);
+                crate::hle::d3d12x::real::native_queue_signal(&q1, &f_copy, 1)
+                    .expect("q1 copy signal");
+                assert!(
+                    enqueue_present_with_token_if_held(&q1, &sc, TOK_MAIN),
+                    "held queue must enqueue DeferredOp::Present with token"
+                );
+            });
+            crate::hle::d3d12x::real::native_queue_signal(&q1, &f_after, 1)
+                .expect("q1 after signal");
+
+            assert!(!try_begin_present(q1_raw));
+            assert!(attach_skipped_present_token(q1_raw, TOK_SKIP_1));
+            assert!(attach_skipped_present_token(q1_raw, TOK_SKIP_2));
+
+            // While deferred Execute + Present sit behind unsatisfied f_prod >= 1, none of the
+            // tokens may be reported flipped and the copy must not have completed yet.
+            assert_eq!(f_copy.GetCompletedValue(), 0);
+            assert_eq!(flip_qpc_of(TOK_MAIN), None);
+            assert_eq!(flip_qpc_of(TOK_SKIP_1), None);
+            assert_eq!(flip_qpc_of(TOK_SKIP_2), None);
+
+            // Release producer -> ucl-defer-flush runs Wait -> Execute -> Signal(f_copy) ->
+            // Present (which marks TOK_MAIN, TOK_SKIP_1, TOK_SKIP_2 flipped) -> Signal(f_after).
+            crate::hle::d3d12x::real::native_queue_signal(&q0, &f_prod, 1).expect("q0 signal 1");
+            assert!(wait_queue_unheld(q1_raw, Duration::from_secs(5)));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while f_after.GetCompletedValue() < 1 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(f_after.GetCompletedValue() >= 1);
+            assert!(f_copy.GetCompletedValue() >= 1);
+            assert_ne!(sc.GetCurrentBackBufferIndex(), bb_before);
+            {
+                let mut ptr: *mut c_void = std::ptr::null_mut();
+                readback
+                    .Map(0, Some(&D3D12_RANGE { Begin: 0, End: 8 }), Some(&mut ptr))
+                    .expect("map readback");
+                let got = *(ptr as *const u64);
+                readback.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
+                assert_eq!(got, MAGIC, "deferred Execute copy must complete before Present");
+            }
+            let q_main = flip_qpc_of(TOK_MAIN).expect("TOK_MAIN flipped after deferred Present");
+            let q_skip1 = flip_qpc_of(TOK_SKIP_1).expect("TOK_SKIP_1 flipped after deferred Present");
+            let q_skip2 = flip_qpc_of(TOK_SKIP_2).expect("TOK_SKIP_2 flipped after deferred Present");
+            assert!(q_main <= q_skip1 && q_skip1 <= q_skip2);
+
+            // Cancelled DeferredOp::Present must still release its tokens cleanly so
+            // GetFrameStatisticsX cannot stall across queue switches/resizes.
+            crate::hle::d3d12x::real::native_queue_wait(&q1, &f_prod, 2).expect("q1 wait 2");
+            assert!(enqueue_present_with_token_if_held(&q1, &sc, TOK_CANCEL));
+            assert!(attach_skipped_present_token(q1_raw, TOK_CANCEL_SKIP));
+            assert_eq!(flip_qpc_of(TOK_CANCEL), None);
+            assert_eq!(flip_qpc_of(TOK_CANCEL_SKIP), None);
+            cancel_queued_presents_and_wait(q1_raw);
+            assert!(flip_qpc_of(TOK_CANCEL).is_some());
+            assert!(flip_qpc_of(TOK_CANCEL_SKIP).is_some());
+            assert!(!attach_skipped_present_token(q1_raw, TOK_CANCEL_SKIP));
+            crate::hle::d3d12x::real::native_queue_signal(&q0, &f_prod, 2).expect("q0 signal 2");
+            assert!(wait_queue_unheld(q1_raw, Duration::from_secs(5)));
+        }
     }
 }

@@ -205,6 +205,11 @@ impl MonotonicU32 {
 
     /// Record a new raw `u32` counter observation and return the wrap-safe delta since the previous
     /// sample (`0` on the very first observation, which establishes the baseline).
+    ///
+    /// Distinguishes genuine `u32` wraparound (`raw.wrapping_sub(prev) < 0x8000_0000`) from small
+    /// transient backward jitter or stale out-of-order samples (`prev - raw <= 0x8000_0000`). On
+    /// backward jitter, returns `0` and retains `self.last_raw = Some(prev)` so subsequent recovery
+    /// neither adds `~2^32` nor double-counts.
     pub(crate) fn update(&mut self, raw: u32) -> u64 {
         match self.last_raw {
             None => {
@@ -213,7 +218,16 @@ impl MonotonicU32 {
                 0
             }
             Some(prev) => {
-                let delta = u64::from(raw.wrapping_sub(prev));
+                let delta = if raw >= prev {
+                    u64::from(raw - prev)
+                } else {
+                    let wrapped = raw.wrapping_sub(prev);
+                    if wrapped < 0x8000_0000 {
+                        u64::from(wrapped)
+                    } else {
+                        return 0;
+                    }
+                };
                 self.last_raw = Some(raw);
                 self.since_start = self.since_start.saturating_add(delta);
                 delta

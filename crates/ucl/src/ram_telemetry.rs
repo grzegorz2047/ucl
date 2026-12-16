@@ -582,9 +582,18 @@ impl HostRamState {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct PagingSample {
+    seq: u64,
+    uptime_s: f64,
+    sys_proc: Option<win32::SystemProcessSample>,
+    pmc: Option<ProcessMemorySample>,
+}
+
 #[derive(Default)]
 struct PagingState {
     hard_faults: MonotonicU32,
+    last_sample_seq: u64,
     last_hf_sample_uptime_s: Option<f64>,
     hard_faults_per_s_last: Option<f64>,
     hard_faults_per_s_peak: Option<f64>,
@@ -597,6 +606,25 @@ struct PagingState {
 }
 
 impl PagingState {
+    /// Commit an ordered paging sample, rejecting stale out-of-order commits
+    /// (`seq <= last_sample_seq` or backward `uptime_s`) without mutating counters or rates.
+    fn commit_sample(&mut self, sample: PagingSample) -> bool {
+        if sample.seq != 0 && sample.seq <= self.last_sample_seq {
+            return false;
+        }
+        if self
+            .last_hf_sample_uptime_s
+            .is_some_and(|prev_t| sample.uptime_s < prev_t)
+        {
+            return false;
+        }
+        if sample.seq != 0 {
+            self.last_sample_seq = sample.seq;
+        }
+        self.update(sample.sys_proc, sample.pmc, sample.uptime_s);
+        true
+    }
+
     fn update(
         &mut self,
         sys_proc: Option<win32::SystemProcessSample>,
@@ -675,6 +703,7 @@ struct SamplerState {
     has_va_partition: bool,
     dxcache: DxcacheState,
     ledger: RamLedger,
+    finalized_report: Option<RamReport>,
 }
 
 impl SamplerState {
@@ -699,6 +728,7 @@ impl SamplerState {
             has_va_partition: false,
             dxcache: DxcacheState::default(),
             ledger: RamLedger::default(),
+            finalized_report: None,
         }
     }
 
@@ -1070,11 +1100,46 @@ impl SamplerState {
 }
 
 static STATE: OnceLock<Mutex<SamplerState>> = OnceLock::new();
+static PAGING_SAMPLE_LOCK: Mutex<()> = Mutex::new(());
+static PAGING_SAMPLE_SEQ: AtomicU64 = AtomicU64::new(1);
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 static VERDICT_LOGGED: AtomicBool = AtomicBool::new(false);
 static WS_WATCH_DEDICATED: AtomicBool = AtomicBool::new(false);
 static WS_WATCH_CPU_US: AtomicU64 = AtomicU64::new(0);
 static WS_WATCH_CPU_SAMPLED: AtomicBool = AtomicBool::new(false);
+
+fn try_lock_within<T>(m: &Mutex<T>, timeout: Duration) -> Option<std::sync::MutexGuard<'_, T>> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match m.try_lock() {
+            Ok(g) => return Some(g),
+            Err(std::sync::TryLockError::Poisoned(p)) => return Some(p.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+/// Serialize `SystemProcessInformation` / `HardFaultCount` + process memory queries together with
+/// a monotonic acquisition sequence and sample-time `uptime_s` so concurrent `run_tick` and
+/// `flush_snapshot` / `flush_final` callers cannot commit stale older samples after newer ones.
+/// Uses a bounded `try_lock` so shutdown can never block indefinitely if another thread is suspended.
+fn capture_paging_sample(started_at: Instant, timeout: Duration) -> Option<PagingSample> {
+    let _query_guard = try_lock_within(&PAGING_SAMPLE_LOCK, timeout)?;
+    let seq = PAGING_SAMPLE_SEQ.fetch_add(1, Ordering::AcqRel);
+    let pid = win32::current_pid();
+    let sp = win32::query_system_process_info(pid);
+    let pmc = win32::query_current_process_memory(sp.and_then(|s| s.working_set_private_bytes));
+    let uptime_s = started_at.elapsed().as_secs_f64();
+    Some(PagingSample {
+        seq,
+        uptime_s,
+        sys_proc: sp,
+        pmc,
+    })
+}
 
 fn drain_ws_watch_once(
     state_lock: &Mutex<SamplerState>,
@@ -1102,8 +1167,11 @@ fn drain_ws_watch_once(
 
 /// Execute one sampling cycle with OS queries strictly outside `STATE` lock.
 fn run_tick(state_lock: &Mutex<SamplerState>, tick: u64) {
-    let (switches, ws_available, mut ws_buf_entries, run_va_initial) = {
+    let (switches, ws_available, mut ws_buf_entries, run_va_initial, started_at) = {
         let g = state_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if g.finalized_report.is_some() {
+            return;
+        }
         (
             g.switches,
             g.ws_watch.available,
@@ -1113,6 +1181,7 @@ fn run_tick(state_lock: &Mutex<SamplerState>, tick: u64) {
                     || g.switches.resident
                     || g.switches.dxcache
                     || g.switches.ws_watch),
+            g.started_at,
         )
     };
 
@@ -1176,6 +1245,9 @@ fn run_tick(state_lock: &Mutex<SamplerState>, tick: u64) {
 
     if let Some((partition, dxcache_match, from_va_walk)) = va_update {
         let mut g = state_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if g.finalized_report.is_some() {
+            return;
+        }
         g.ledger.apply_partition(partition);
         g.has_owner_intervals = true;
         if from_va_walk {
@@ -1238,6 +1310,9 @@ fn run_tick(state_lock: &Mutex<SamplerState>, tick: u64) {
             };
 
             let mut g = state_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if g.finalized_report.is_some() {
+                return;
+            }
             g.sync_memory_changes();
             let uptime_ms = u64::try_from(g.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
             for (owner, sample) in results {
@@ -1288,28 +1363,29 @@ fn run_tick(state_lock: &Mutex<SamplerState>, tick: u64) {
     if do_paging || tick % PAGING_TICKS == 0 {
         let host_status = win32::query_host_memory_status();
         let _ = update_cached_avail_phys_mb(host_status.avail_phys_bytes, Instant::now());
-        let (sys_proc, pmc) = if do_paging {
-            let pid = win32::current_pid();
-            let sp = win32::query_system_process_info(pid);
-            let pmc = win32::query_current_process_memory(sp.and_then(|s| s.working_set_private_bytes));
-            (sp, pmc)
+        let paging_sample = if do_paging {
+            capture_paging_sample(started_at, Duration::from_millis(200))
         } else {
-            (None, None)
+            None
         };
         let subcounts = snapshot_subcounts();
 
         let (report_opt, report_path) = {
             let mut g = state_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let uptime_s = g.uptime_s();
-            g.host_ram.update(host_status, uptime_s);
-            if do_paging {
-                g.paging.update(sys_proc, pmc, uptime_s);
+            if g.finalized_report.is_some() {
+                (None, None)
+            } else {
+                let uptime_s = g.uptime_s();
+                g.host_ram.update(host_status, uptime_s);
+                if let Some(sample) = paging_sample {
+                    let _ = g.paging.commit_sample(sample);
+                }
+                g.ledger.last_subcounts = subcounts;
+                let write_now = tick > 0 && tick % PERIODIC_WRITE_TICKS == 0;
+                let r = g.build_report("periodic", false);
+                let path = write_now.then(|| g.logs_dir.join(report::REPORT_FILE_NAME));
+                (Some(r), path)
             }
-            g.ledger.last_subcounts = subcounts;
-            let write_now = tick > 0 && tick % PERIODIC_WRITE_TICKS == 0;
-            let r = g.build_report("periodic", false);
-            let path = write_now.then(|| g.logs_dir.join(report::REPORT_FILE_NAME));
-            (Some(r), path)
         };
 
         if let Some(rep) = report_opt {
@@ -1421,6 +1497,62 @@ pub fn start(logs_dir: &Path) {
         });
 }
 
+/// Flush an explicit `SamplerState` (shared by production `flush_impl` and unit tests).
+///
+/// Once `final_shutdown == true` freezes `g.finalized_report`, subsequent `flush_final` or
+/// `flush_snapshot` calls return the frozen report without re-sampling OS counters, mutating
+/// state, or overwriting `ram-report.json` with divergent numbers.
+fn flush_state(
+    state_lock: &Mutex<SamplerState>,
+    reason: &str,
+    final_shutdown: bool,
+    log_verdict: bool,
+) -> Option<RamReport> {
+    let (started_at, paging_enabled) = {
+        let g = try_lock_within(state_lock, Duration::from_millis(500))?;
+        if let Some(ref frozen) = g.finalized_report {
+            return Some(frozen.clone());
+        }
+        (g.started_at, g.switches.paging)
+    };
+
+    // Quick host + serialized paging + subcount sample outside `state_lock` so shutdown never
+    // blocks on slow walks while keeping `SystemProcessInformation` queries strictly ordered.
+    let host_status = win32::query_host_memory_status();
+    let _ = update_cached_avail_phys_mb(host_status.avail_phys_bytes, Instant::now());
+    let paging_sample = if paging_enabled {
+        capture_paging_sample(started_at, Duration::from_millis(100))
+    } else {
+        None
+    };
+    let subcounts = snapshot_subcounts();
+
+    let mut g = try_lock_within(state_lock, Duration::from_millis(500))?;
+    if let Some(ref frozen) = g.finalized_report {
+        return Some(frozen.clone());
+    }
+    let uptime_s = g.uptime_s();
+    g.host_ram.update(host_status, uptime_s);
+    if g.switches.paging {
+        if let Some(sample) = paging_sample {
+            let _ = g.paging.commit_sample(sample);
+        }
+    }
+    g.ledger.last_subcounts = subcounts;
+    let out_path = g.logs_dir.join(report::REPORT_FILE_NAME);
+    let rep = g.build_report(reason, final_shutdown);
+    if final_shutdown {
+        g.finalized_report = Some(rep.clone());
+    }
+    drop(g);
+
+    let _ = report::write_atomic(&out_path, &rep);
+    if final_shutdown && log_verdict && !VERDICT_LOGGED.swap(true, Ordering::AcqRel) {
+        crate::xlog_info!("{}", report::format_verdict_line(&rep));
+    }
+    Some(rep)
+}
+
 fn flush_impl(reason: &str, final_shutdown: bool) {
     let Some(state_lock) = STATE.get() else {
         return;
@@ -1428,44 +1560,7 @@ fn flush_impl(reason: &str, final_shutdown: bool) {
     if final_shutdown {
         SHUTDOWN.store(true, Ordering::Release);
     }
-
-    // Quick host + paging + subcount sample outside lock so shutdown never blocks on slow walks.
-    let host_status = win32::query_host_memory_status();
-    let _ = update_cached_avail_phys_mb(host_status.avail_phys_bytes, Instant::now());
-    let pid = win32::current_pid();
-    let sp = win32::query_system_process_info(pid);
-    let pmc = win32::query_current_process_memory(sp.and_then(|s| s.working_set_private_bytes));
-    let subcounts = snapshot_subcounts();
-
-    let deadline = Instant::now() + Duration::from_millis(500);
-    let guard = loop {
-        match state_lock.try_lock() {
-            Ok(g) => break Some(g),
-            Err(std::sync::TryLockError::Poisoned(p)) => break Some(p.into_inner()),
-            Err(std::sync::TryLockError::WouldBlock) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(_) => break None,
-        }
-    };
-
-    let Some(mut g) = guard else {
-        return;
-    };
-    let uptime_s = g.uptime_s();
-    g.host_ram.update(host_status, uptime_s);
-    if g.switches.paging {
-        g.paging.update(sp, pmc, uptime_s);
-    }
-    g.ledger.last_subcounts = subcounts;
-    let out_path = g.logs_dir.join(report::REPORT_FILE_NAME);
-    let rep = g.build_report(reason, final_shutdown);
-    drop(g);
-
-    let _ = report::write_atomic(&out_path, &rep);
-    if final_shutdown && !VERDICT_LOGGED.swap(true, Ordering::AcqRel) {
-        crate::xlog_info!("{}", report::format_verdict_line(&rep));
-    }
+    let _ = flush_state(state_lock, reason, final_shutdown, true);
 }
 
 /// Write an up-to-date `ram-report.json` snapshot without stopping the background sampler thread
