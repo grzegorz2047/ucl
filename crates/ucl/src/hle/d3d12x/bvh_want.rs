@@ -98,8 +98,13 @@ fn ask(tiles: &[(u64, u64)]) {
 /// Whether a walk result represents a transient incomplete read (unwritten header or unreadable
 /// tile that may become readable later) as opposed to a permanently malformed header (`bad node id`
 /// / `parent pointer out of range`) or a complete/limit-capped walk.
+///
+/// `!r.unreadable_tiles.is_empty()` is independent transient-incomplete evidence so a box mixing a
+/// malformed sibling (which records the first cut as `"bad node id"`) with an unreadable child tile
+/// still retries without masking the first-cut diagnostic.
 fn is_transient_incomplete(r: &bvh::Reach) -> bool {
-    matches!(r.cut, Some("node unreadable" | "header unreadable"))
+    !r.unreadable_tiles.is_empty()
+        || matches!(r.cut, Some("node unreadable" | "header unreadable"))
         || (r.nodes == 0 && !matches!(r.cut, Some("bad node id" | "parent pointer out of range")))
 }
 
@@ -159,6 +164,9 @@ fn propagate_bottoms_stale(r: &mut Reg) {
                 }
                 if b.dirty_write {
                     any_written = true;
+                }
+                if any_stale && any_written {
+                    break;
                 }
             }
         }
@@ -270,6 +278,7 @@ fn mark_written(r: &mut Reg, dirty: &[usize], page: u64) {
     keys.sort_unstable();
     keys.dedup();
     r.writes += !keys.is_empty() as u64;
+    let mut any_bottom_written = false;
     for k in keys {
         if k & 1 != 0 {
             let b_addr = k & !1;
@@ -277,14 +286,7 @@ fn mark_written(r: &mut Reg, dirty: &[usize], page: u64) {
                 b.stale = true;
                 b.dirty_write = true;
                 r.bottoms_stale = true;
-            }
-            for t in &mut r.tops {
-                if t.referenced.contains(&b_addr) {
-                    t.stale = true;
-                    t.dirty_write = true;
-                    t.retry_shift = 0;
-                    t.next_retry_frame = 0;
-                }
+                any_bottom_written = true;
             }
         } else if let Some(t) = r.tops.iter_mut().find(|t| t.va == k) {
             t.stale = true;
@@ -292,6 +294,9 @@ fn mark_written(r: &mut Reg, dirty: &[usize], page: u64) {
             t.retry_shift = 0;
             t.next_retry_frame = 0;
         }
+    }
+    if any_bottom_written {
+        propagate_bottoms_stale(r);
     }
 }
 

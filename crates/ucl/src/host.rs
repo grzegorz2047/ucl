@@ -326,6 +326,9 @@ pub fn host_main(boot_path: &Path) -> i32 {
                     if let Some(line) = crate::hle::d3d12x::reclaim_by_cause_status_line() {
                         crate::xlog_info!("{line}");
                     }
+                    if let Some(line) = crate::hle::d3d12x::reclaim_soft_steps_status_line() {
+                        crate::xlog_info!("{line}");
+                    }
                 }
                 if view_at {
                     let _ = crate::hle::d3d12x::real::sweep_view_at_now();
@@ -459,6 +462,11 @@ pub fn host_main(boot_path: &Path) -> i32 {
                 }
                 last_mem_queries = mem_queries;
                 activity_ticks = activity_ticks.wrapping_add(1);
+                if activity_ticks % 30 == 0 {
+                    if let Some(coh_line) = crate::hle::d3d12x::coherent_hot_slices_status_line() {
+                        crate::xlog_info!("{coh_line}");
+                    }
+                }
                 if activity_ticks % 15 == 1 {
                     if let Some(proc_mem) = crate::hle::d3d12x::memory_report::process_memory_info() {
                         let elapsed_ms = last_breakdown_at.elapsed().as_millis() as u64;

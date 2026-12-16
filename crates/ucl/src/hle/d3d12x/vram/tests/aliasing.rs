@@ -594,6 +594,7 @@ fn texture_is_known_unaliased_handles_castable_primary_exclusive_arena_and_mater
             align: PAGE,
             heap: dummy_heap.clone(),
             users: 1,
+            retiring_users: 0,
             idle_since: None,
             id: id1,
         });
@@ -604,14 +605,40 @@ fn texture_is_known_unaliased_handles_castable_primary_exclusive_arena_and_mater
         .unwrap()
         .get_or_insert_with(HashMap::new)
         .insert(arena_res, id1);
-    assert!(
-        !texture_is_known_unaliased(arena_res),
-        "ARENA_OF arena (even users == 1) must fail closed across premature late_release decrement"
+    assert_eq!(
+        texture_alias_scope(arena_res),
+        TexAliasScope::Unaliased,
+        "exclusive ARENA_OF arena (users == 1, retiring_users == 0, zero overlap) must be Unaliased"
     );
-    // Raising users -> 2 or adding an overlapping idle arena keeps fail closed and blocks overlapping PAGES.
+    assert!(texture_is_known_unaliased(arena_res));
+    // A second live arena user (`users == 2`) or a released co-user still awaiting `late_release`
+    // (`users == 1, retiring_users == 1`) must narrow to `TextureOnlyAlias` (never `Unaliased`).
     {
         let mut ag = ARENAS.lock().unwrap();
-        ag.list.iter_mut().find(|a| a.id == id1).unwrap().users = 0;
+        let a = ag.list.iter_mut().find(|a| a.id == id1).unwrap();
+        a.users = 2;
+    }
+    assert_eq!(texture_alias_scope(arena_res), TexAliasScope::TextureOnlyAlias);
+    assert!(!texture_is_known_unaliased(arena_res));
+    {
+        let mut ag = ARENAS.lock().unwrap();
+        let a = ag.list.iter_mut().find(|a| a.id == id1).unwrap();
+        a.users = 1;
+        a.retiring_users = 1;
+    }
+    assert_eq!(
+        texture_alias_scope(arena_res),
+        TexAliasScope::TextureOnlyAlias,
+        "arena with co-user still held in late_release must not report Unaliased"
+    );
+    assert!(!texture_is_known_unaliased(arena_res));
+    // Setting users == 0 fails closed to MayAliasBuffer, and an overlapping idle arena keeps
+    // overlapping PAGES targets out of Unaliased (TextureOnlyAlias when zero buffer overlap).
+    {
+        let mut ag = ARENAS.lock().unwrap();
+        let a = ag.list.iter_mut().find(|a| a.id == id1).unwrap();
+        a.users = 0;
+        a.retiring_users = 0;
         ag.list.push(Arena {
             dev: 0x7E57_A2E0,
             base: arena_va + PAGE,
@@ -619,17 +646,24 @@ fn texture_is_known_unaliased_handles_castable_primary_exclusive_arena_and_mater
             align: PAGE,
             heap: dummy_heap.clone(),
             users: 0,
+            retiring_users: 0,
             idle_since: None,
             id: id2,
         });
     }
+    assert_eq!(texture_alias_scope(arena_res), TexAliasScope::MayAliasBuffer);
     assert!(!texture_is_known_unaliased(arena_res));
     unsafe {
         let overlap_pages_res = 0x7E57_A2E0_0099usize;
         let _pages_guard = register_test_page_target_for_unaliased(overlap_pages_res, arena_va, 1);
+        assert_eq!(
+            texture_alias_scope(overlap_pages_res),
+            TexAliasScope::TextureOnlyAlias,
+            "PAGES target overlapping an idle ARENAS entry (zero buffer overlap) must be TextureOnlyAlias"
+        );
         assert!(
             !texture_is_known_unaliased(overlap_pages_res),
-            "PAGES target overlapping an idle ARENAS entry (users == 0) must fail closed"
+            "PAGES target overlapping an idle ARENAS entry (users == 0) must not be Unaliased"
         );
     }
     if let Some(m) = ARENA_OF.lock().unwrap().as_mut() {
@@ -733,35 +767,80 @@ fn texture_is_known_unaliased_handles_castable_primary_exclusive_arena_and_mater
         drop(removed);
     }
 
-    // 4. Committed textures ALWAYS fail closed (`false`), and VA-backed committed textures still
-    //    force any overlapping `PAGES` target to fail closed until `forget_committed_texture` runs.
+    // 4. Untracked committed textures (`va == 0`) fail closed (`MayAliasBuffer`), while VA-tracked
+    //    committed textures (`va != 0`) classify as `Unaliased` when isolated, `TextureOnlyAlias`
+    //    when overlapping another texture, and fail closed (`MayAliasBuffer`) once marked retiring
+    //    or overlapping a console buffer.
     let pc_committed = 0x7E57_C0FF_0001usize;
     let va_committed = 0x7E57_C0FF_0002usize;
     let c_va_a = 0x7E57_F800_0000usize;
     let pages_overlap_res = 0x7E57_C0FF_0099usize;
     note_committed_texture(pc_committed, 0, 0);
-    assert!(
-        !texture_is_known_unaliased(pc_committed),
-        "committed textures must fail closed"
+    assert_eq!(
+        texture_alias_scope(pc_committed),
+        TexAliasScope::MayAliasBuffer,
+        "untracked committed textures (va == 0) must fail closed to MayAliasBuffer"
     );
+    assert!(!texture_is_known_unaliased(pc_committed));
     forget_committed_texture(pc_committed);
 
     note_committed_texture(va_committed, c_va_a, 2 * PAGE);
-    assert!(
-        !texture_is_known_unaliased(va_committed),
-        "VA-backed committed texture itself must fail closed"
+    assert_eq!(
+        texture_alias_scope(va_committed),
+        TexAliasScope::Unaliased,
+        "isolated VA-backed committed texture with zero overlaps must be Unaliased"
     );
+    assert!(texture_is_known_unaliased(va_committed));
     unsafe {
         let _pages_guard = register_test_page_target_for_unaliased(pages_overlap_res, c_va_a, 1);
+        assert_eq!(
+            texture_alias_scope(va_committed),
+            TexAliasScope::TextureOnlyAlias,
+            "VA-backed committed texture overlapping a PAGES target must be TextureOnlyAlias"
+        );
+        assert_eq!(
+            texture_alias_scope(pages_overlap_res),
+            TexAliasScope::TextureOnlyAlias,
+            "PAGES target overlapping a VA-backed committed texture must be TextureOnlyAlias"
+        );
         assert!(
             !texture_is_known_unaliased(pages_overlap_res),
-            "PAGES target overlapping a VA-backed committed texture must fail closed"
+            "PAGES target overlapping a VA-backed committed texture must not be Unaliased"
         );
+        // Marking committed texture retiring fails closed on the retiring handle while still
+        // keeping its VA range guarded against the overlapping PAGES target until final disposal.
+        mark_committed_texture_retiring(va_committed);
+        assert_eq!(texture_alias_scope(va_committed), TexAliasScope::MayAliasBuffer);
+        assert_eq!(texture_alias_scope(pages_overlap_res), TexAliasScope::TextureOnlyAlias);
         forget_committed_texture(va_committed);
         assert_unaliased(
             pages_overlap_res,
             "forgetting overlapping VA-backed committed texture restores unaliased PAGES status",
         );
+    }
+
+    // 4b. Multi-user `PAGES` (`users > 1`) with zero buffer overlap -> `TextureOnlyAlias`;
+    //     overlapping console buffer -> `MayAliasBuffer` (strict fail-closed).
+    unsafe {
+        let shared_pages_res = 0x7E57_5A4E_0001usize;
+        let shared_va = 0x7E57_FB00_0000usize;
+        let _shared_guard = register_test_page_target_for_unaliased(shared_pages_res, shared_va, 2);
+        assert_eq!(
+            texture_alias_scope(shared_pages_res),
+            TexAliasScope::TextureOnlyAlias,
+            "multi-user PAGES (users > 1) with zero buffer overlap must be TextureOnlyAlias"
+        );
+        assert!(!texture_is_known_unaliased(shared_pages_res));
+
+        let fake_buf = 0x7E57_B0FF_0001usize;
+        crate::hle::d3d12x::real::note_test_late_release_uma_buffer(fake_buf, shared_va, PAGE);
+        assert_eq!(
+            texture_alias_scope(shared_pages_res),
+            TexAliasScope::MayAliasBuffer,
+            "overlapping console buffer must fail closed to MayAliasBuffer"
+        );
+        crate::hle::d3d12x::real::forget_late_release_uma_buffer(fake_buf);
+        assert_eq!(texture_alias_scope(shared_pages_res), TexAliasScope::TextureOnlyAlias);
     }
 
     // 5. `MapTitlePhysicalPages` / `PhysBlock` remapped or active physical pages fail closed even

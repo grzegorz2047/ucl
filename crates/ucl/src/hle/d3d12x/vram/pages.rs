@@ -931,6 +931,8 @@ pub(super) struct Pages {
     pub(super) placeholder_size_cache: std::collections::HashMap<(i32, u16), u64>,
     /// pages (64 KiB each) per backing pool heap
     pub(super) pool_pages: u32,
+    /// idle/cooling target-pool slack cap (`UCL_TARGET_SLACK_CAP_MB`, bytes; `0` = unbounded)
+    pub(super) target_slack_cap_bytes: usize,
     /// minimum sampled-texture bytes to use reserved pages unless aliasing an existing page
     pub(super) sampled_min_bytes: u64,
     /// per-device timestamp of the last periodic reclaim check
@@ -1220,6 +1222,13 @@ impl Pages {
             None
         };
         let pool_pages = resolved_pool_pages_for(Some(dev));
+        let target_slack_cap_bytes = resolved_target_slack_cap_bytes_for(Some(dev));
+        if target_slack_cap_bytes > 0 {
+            crate::xlog_info!(
+                "D3D12.X: target-pool slack cap {} MiB (UCL_TARGET_SLACK_CAP_MB)",
+                target_slack_cap_bytes >> 20,
+            );
+        }
         let sampled_min_bytes = sampled_pages_min_bytes_for(
             std::env::var("UCL_VRAM_SAMPLED_PAGES_MIN_KB").ok().as_deref(),
             tiled_tier,
@@ -1270,6 +1279,7 @@ impl Pages {
             placeholder_heap,
             placeholder_size_cache: std::collections::HashMap::new(),
             pool_pages,
+            target_slack_cap_bytes,
             sampled_min_bytes,
             last_reclaim: std::time::Instant::now(),
             pools: PoolHeaps::new(),
@@ -1307,6 +1317,40 @@ impl Pages {
         } else {
             std::mem::take(&mut self.pending_priorities)
         }
+    }
+
+    /// Current target-pool slack including cooling tiles (`pools - active_pages - empty_heaps`,
+    /// matching `memory_report`'s `target slack incl cooling`).
+    pub(super) fn target_slack_bytes(&self) -> usize {
+        let pool_pages = self.pool_pages as usize;
+        let pools = self.pools.len().saturating_mul(pool_pages).saturating_mul(PAGE);
+        let active_pages = self.pages.len().saturating_add(self.extra_pages.len()).saturating_mul(PAGE);
+        let empty = self
+            .pool
+            .free_by_heap
+            .iter()
+            .zip(&self.pool.live)
+            .filter(|(tiles, live)| **live && tiles.len() == pool_pages)
+            .count()
+            .saturating_mul(pool_pages)
+            .saturating_mul(PAGE);
+        pools.saturating_sub(active_pages).saturating_sub(empty)
+    }
+
+    /// Bytes by which current target-pool slack (including cooling + idle pages) exceeds
+    /// `target_slack_cap_bytes` (`0` when capped off or within cap).
+    pub(super) fn target_slack_excess_bytes(&self) -> usize {
+        if self.target_slack_cap_bytes == 0 {
+            return 0;
+        }
+        let slack = self.target_slack_bytes();
+        let idle = self.idle.len().saturating_mul(PAGE);
+        slack.saturating_add(idle).saturating_sub(self.target_slack_cap_bytes)
+    }
+
+    #[inline]
+    pub(super) fn target_slack_over_cap(&self) -> bool {
+        self.target_slack_excess_bytes() > 0
     }
 
     /// Pages no resource used for `idle_age` go back to the pools.
@@ -1723,7 +1767,11 @@ impl Pages {
             owned_pages(raw_va, console_bytes, total as usize).map_or(first, |(rf, _)| rf)
         };
         let now = std::time::Instant::now();
-        let idle_age = if local_budget::hard_reclaim_active() || local_budget::local_pressure_active() {
+        let slack_over_cap = self.target_slack_over_cap();
+        let idle_age = if local_budget::hard_reclaim_active()
+            || local_budget::local_pressure_active()
+            || slack_over_cap
+        {
             HARD_IDLE
         } else if local_budget::local_over_budget_active() {
             SOFT_OVER_BUDGET_IDLE
@@ -1796,7 +1844,24 @@ impl Pages {
             super::super::residency_priority::ResidencyTier::High
         };
         let mut alloc_fail = BindOutcome::Failed;
-        let Some(fresh) = pool.take_batch(missing, preferred, evictable, now, pool_pages, || {
+        let max_pack_heaps = if slack_over_cap
+            || local_budget::local_over_budget_active()
+            || local_budget::hard_reclaim_active()
+            || (super::compact_enabled() && local_budget::local_pressure_active())
+            || super::super::governor::level() >= super::super::governor::Level::Soft
+        {
+            TilePool::PRESSURE_PACK_HEAPS
+        } else {
+            TilePool::STEADY_PACK_HEAPS
+        };
+        let Some(fresh) = pool.take_batch_with_pack_limit(
+            missing,
+            preferred,
+            evictable,
+            now,
+            pool_pages,
+            max_pack_heaps,
+            || {
             match alloc_pool_heap_with_policy(dev, pool_pages, policy) {
                 PoolHeapAlloc::Heap(heap) => {
                     if track_priority {

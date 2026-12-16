@@ -131,6 +131,7 @@ fn a_pool_retired_a_moment_ago_is_taken_back() {
             fill_pages: fill_pages(),
             mirrored: 0,
             mirror_cap: mirror_cap(),
+            view_mirror_cap: 0,
             refused: FxHashSet::default(),
             no_memory: None,
             starved: Vec::new(),

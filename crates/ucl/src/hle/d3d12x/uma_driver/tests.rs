@@ -270,3 +270,35 @@ fn grooming_leaves_a_window_under_1_gib_only_its_hole() {
     let transcript = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     assert_eq!(output.status.code(), Some(0), "{transcript}");
 }
+
+/// Item 2.3: Coherent UMA window 16 × 256 MiB hot-slice histogram bucketing and formatting.
+#[test]
+fn coherent_hot_slice_histogram_buckets_and_formats_hottest_slices() {
+    use super::*;
+    // Clear any prior test state in the static histogram before testing.
+    let _ = coherent_hot_slices_status_line();
+
+    let win_base = 0x3_0000_0000usize;
+    let win_size = 3328usize << 20; // ~3.25 GiB coherent window
+    let mut dirty = vec![
+        0x1_0000_1000usize, // below coherent window -> ignored
+        win_base + (512 << 20) + 0x1000, // slice 2
+        win_base + (512 << 20) + 0x2000, // slice 2
+        win_base + (512 << 20) + 0x3000, // slice 2
+        win_base + (768 << 20) + 0x1000, // slice 3
+        win_base + (768 << 20) + 0x2000, // slice 3
+        win_base + (2048 << 20) + 0x4000, // slice 8
+        win_base + win_size + 0x1000, // above coherent window -> ignored
+    ];
+    dirty.sort_unstable();
+    note_coherent_dirty_pages(3, win_base, win_size, &dirty);
+
+    let line = coherent_hot_slices_status_line().expect("non-empty coherent histogram line");
+    assert!(line.contains("coherent window 3 (3328 MB)"), "{line}");
+    assert!(line.contains("6 dirty pages"), "{line}");
+    assert!(line.contains("s2[512..768MB]=50.0%(3)"), "{line}");
+    assert!(line.contains("s3[768..1024MB]=33.3%(2)"), "{line}");
+    assert!(line.contains("mixed:512:512 (83.3%)"), "{line}");
+    // Subsequent call after swap-to-zero returns None when no new touches occurred.
+    assert!(coherent_hot_slices_status_line().is_none());
+}

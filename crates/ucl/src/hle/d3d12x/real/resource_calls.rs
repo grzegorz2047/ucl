@@ -614,6 +614,8 @@ pub(super) unsafe extern "system" fn res_release(this: *mut c_void) -> u32 {
         committed_default = take_committed_default(this as usize);
         if !held {
             super::super::vram::forget_committed_texture(this as usize);
+        } else {
+            super::super::vram::mark_committed_texture_retiring(this as usize);
         }
         super::super::vram::forget_castable_primary(this as usize);
         deferred_real = super::super::vram::forget_deferred_with_bytes(this as usize);

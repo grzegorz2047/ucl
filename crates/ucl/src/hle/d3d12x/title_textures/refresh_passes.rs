@@ -188,6 +188,14 @@ unsafe fn refresh_parts(
     if look {
         super::super::sparse::note_watch(watch_t0.elapsed(), dirty_len);
         note_dirty_regions(u);
+        if dirty_len > 0 {
+            if let Some(k) = (0..u.shader_windows()).find(|&k| u.is_committed_window(k)) {
+                let (base, size) = u.window(k);
+                DIRTY_BUF.with(|d| {
+                    super::super::uma_driver::note_coherent_dirty_pages(k, base, size, &d.borrow());
+                });
+            }
+        }
         DIRTY_BUF.with(|d| super::super::look_stats::look(&d.borrow(), ahead, watch_t0.elapsed(), CLOSED_AGO.with(|c| c.take())));
         if let Some(measurement) = &measurement {
             note_watch_measurement(&call_ranges, measurement);

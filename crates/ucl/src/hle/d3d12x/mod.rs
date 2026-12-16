@@ -81,6 +81,7 @@ pub mod title_textures;
 mod va_checks;
 pub mod view_want;
 mod uma_driver;
+pub(crate) use uma_driver::coherent_hot_slices_status_line;
 mod used_journal;
 pub mod vram;
 pub(crate) use vram::{
@@ -88,6 +89,7 @@ pub(crate) use vram::{
     hard_reclaim_status_line as hard_vram_reclaim_status_line,
     observe_vram_segments,
     reclaim_by_cause_status_line,
+    reclaim_soft_steps_status_line,
 };
 mod worker_pool;
 

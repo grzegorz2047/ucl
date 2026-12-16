@@ -701,35 +701,54 @@ impl ScopedUavTargets {
     }
 }
 
-/// Resolve a texture handle to valid scoped `D3D12_RESOURCE_BARRIER_TYPE_UAV` PC target(s) iff
-/// the texture is provably unaliased across arenas, castable aliases, shared tiled pages, and
-/// live UMA console buffers (`vram::texture_is_known_unaliased`) and carries
-/// `ALLOW_UNORDERED_ACCESS` (or has an active `depth_uav` twin). Returns `None` to fall back
-/// conservatively to global `UAV(NULL)`.
-unsafe fn resolve_scoped_uav_targets(res: usize) -> Option<ScopedUavTargets> {
+enum ScopedUavOutcome {
+    Unaliased(ScopedUavTargets),
+    TextureOnlyAlias,
+    MayAliasBuffer,
+}
+
+/// Resolve a texture handle for scoped `D3D12_RESOURCE_BARRIER_TYPE_UAV`:
+/// - `Unaliased(targets)` when `vram::texture_alias_scope(canon) == TexAliasScope::Unaliased` and
+///   the texture carries `ALLOW_UNORDERED_ACCESS` (or has an active `depth_uav` twin);
+/// - `TextureOnlyAlias` when `vram::texture_alias_scope(canon) == TexAliasScope::TextureOnlyAlias`
+///   (zero overlapping console buffers, mirrors, or physical-page aliasing -> narrow texture-only
+///   global barrier under Enhanced Barriers);
+/// - `MayAliasBuffer` otherwise (fail closed to full global sync).
+unsafe fn resolve_scoped_uav_outcome(res: usize) -> ScopedUavOutcome {
     let canon = super::super::barrier_groups::cached_castable_barrier_info(res).canonical_or(res);
-    if !super::super::vram::texture_is_known_unaliased(canon) {
-        return None;
+    match super::super::vram::texture_alias_scope(canon) {
+        super::super::vram::TexAliasScope::MayAliasBuffer => return ScopedUavOutcome::MayAliasBuffer,
+        super::super::vram::TexAliasScope::TextureOnlyAlias => return ScopedUavOutcome::TextureOnlyAlias,
+        super::super::vram::TexAliasScope::Unaliased => {}
     }
     // Hit `barrier_groups::DESC_CACHE` first to avoid per-barrier `ID3D12Resource::GetDesc()` COM
     // calls; `resolve_tex_desc` falls back to `GetDesc()` on miss and returns `None` for buffers.
-    let cached = super::super::barrier_groups::resolve_tex_desc(
+    let Some(cached) = super::super::barrier_groups::resolve_tex_desc(
         canon,
         || real::is_adopted(canon as *mut c_void),
         || {
             let r = canon as *mut c_void;
             Some(ID3D12Resource::from_raw_borrowed(&r)?.GetDesc())
         },
-    )?;
+    ) else {
+        return ScopedUavOutcome::MayAliasBuffer;
+    };
     if cached.flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 as u32 != 0 {
-        return Some(ScopedUavTargets::One(canon));
+        return ScopedUavOutcome::Unaliased(ScopedUavTargets::One(canon));
     }
     if super::super::depth_uav::any() {
         if let Some(twins) = super::super::depth_uav::try_twins_of(canon) {
-            return Some(ScopedUavTargets::Many(twins));
+            return ScopedUavOutcome::Unaliased(ScopedUavTargets::Many(twins));
         }
     }
-    None
+    ScopedUavOutcome::MayAliasBuffer
+}
+
+unsafe fn resolve_scoped_uav_targets(res: usize) -> Option<ScopedUavTargets> {
+    match resolve_scoped_uav_outcome(res) {
+        ScopedUavOutcome::Unaliased(targets) => Some(targets),
+        ScopedUavOutcome::TextureOnlyAlias | ScopedUavOutcome::MayAliasBuffer => None,
+    }
 }
 
 /// command list #146 console compute/UAV barrier (used by `XboxBvhBuilder.dll` between BVH
@@ -898,6 +917,7 @@ unsafe fn emit_slot146_plan(
                     Some(gb),
                     ScopedBufferPlan::new(),
                     None,
+                    false,
                 );
                 if plan.tex_only_no_uav && res.emitted_global {
                     super::super::barrier_stats::note_slot146_tex_only_no_uav();
@@ -921,6 +941,7 @@ unsafe fn emit_slot146_plan(
                     None,
                     ScopedBufferPlan::new(),
                     None,
+                    false,
                 );
                 emitted_global |= res.emitted_global;
                 if upfront_legacy_uav
@@ -961,6 +982,7 @@ unsafe fn emit_slot146_plan(
                     Some(gb),
                     ScopedBufferPlan::new(),
                     None,
+                    false,
                 );
                 if plan.tex_only_no_uav && res.emitted_global {
                     super::super::barrier_stats::note_slot146_tex_only_no_uav();
@@ -987,6 +1009,7 @@ unsafe fn emit_slot146_plan(
                 None,
                 ScopedBufferPlan::new(),
                 None,
+                false,
             );
             if plan.tex_only_no_uav && res.emitted_global {
                 super::super::barrier_stats::note_slot146_tex_only_no_uav();
@@ -1027,23 +1050,32 @@ unsafe fn emit_slot146_plan(
     }
     let mut scoped_targets: super::super::barrier_groups::SmallBuf<usize, { super::super::barrier_groups::INLINE_PLAN_ITEMS }> =
         super::super::barrier_groups::SmallBuf::new();
+    let mut need_tex_alias_global = false;
     for &r in plan.scoped_uav.as_slice() {
         if need_global {
             break;
         }
-        if let Some(targets) = resolve_scoped_uav_targets(r) {
-            for &t in targets.as_slice() {
-                scoped_targets.push(t);
+        match resolve_scoped_uav_outcome(r) {
+            ScopedUavOutcome::Unaliased(targets) => {
+                for &t in targets.as_slice() {
+                    scoped_targets.push(t);
+                }
             }
-        } else {
-            need_global = true;
-            scoped_bufs.clear();
-            super::super::barrier_stats::note_uav_scoped_fallback_aliased(1);
+            ScopedUavOutcome::TextureOnlyAlias if use_enhanced && !is_copy => {
+                need_tex_alias_global = true;
+                super::super::barrier_stats::note_uav_scoped_tex_alias(1);
+            }
+            ScopedUavOutcome::TextureOnlyAlias | ScopedUavOutcome::MayAliasBuffer => {
+                need_global = true;
+                scoped_bufs.clear();
+                super::super::barrier_stats::note_uav_scoped_fallback_aliased(1);
+            }
         }
     }
     let mut enhanced_slot146 = None;
     if need_global {
         scoped_bufs.clear();
+        need_tex_alias_global = false;
         let gb = plan_global();
         if combined.is_empty() {
             let emitted_g = if elide_clean {
@@ -1069,8 +1101,24 @@ unsafe fn emit_slot146_plan(
         for &t in scoped_targets.as_slice() {
             combined.push([2, 0, t as u32, (t as u64 >> 32) as u32, 0, 0, 0, 0]);
         }
+        if need_tex_alias_global && combined.is_empty() && scoped_bufs.is_empty() {
+            let tex_gb = enhanced_barriers::texture_only_alias_global_barrier(direct);
+            let emitted_g = if elide_clean {
+                super::super::barrier_stats::note_uav_null_elided_clean(1);
+                false
+            } else {
+                emit_slot146_global_or_legacy(this, ty, Some(tex_gb))
+            };
+            if plan.tex_only_no_uav && emitted_g {
+                super::super::barrier_stats::note_slot146_tex_only_no_uav();
+            }
+            return;
+        }
     }
-    let emitted_any = !combined.is_empty() || enhanced_slot146.is_some() || !scoped_bufs.is_empty();
+    let emitted_any = !combined.is_empty()
+        || enhanced_slot146.is_some()
+        || !scoped_bufs.is_empty()
+        || need_tex_alias_global;
     let res = if emitted_any {
         resource_barrier_x_inner(
             this,
@@ -1081,6 +1129,7 @@ unsafe fn emit_slot146_plan(
             enhanced_slot146,
             scoped_bufs,
             slot146_fallback_gb,
+            need_tex_alias_global,
         )
     } else {
         BarrierExecResult::default()
@@ -1088,7 +1137,7 @@ unsafe fn emit_slot146_plan(
     if plan.tex_only_no_uav && res.emitted_global {
         super::super::barrier_stats::note_slot146_tex_only_no_uav();
     }
-    if !need_global && emitted_any && !res.fell_back_to_global {
+    if !need_global && !need_tex_alias_global && emitted_any && !res.fell_back_to_global {
         super::super::barrier_stats::note_uav_null_elided_scoped(1);
     }
 }
@@ -1351,7 +1400,7 @@ struct BarrierExecResult {
 /// PC ones – state bits the PC does not know are dropped (logged: the console's own), a
 /// transition left with nothing to do goes, aliasing barriers name placed textures
 pub(in crate::hle::d3d12x) unsafe extern "system" fn resource_barrier_x(this: *mut c_void, n: u32, barriers: *const [u32; 8]) {
-    let _ = resource_barrier_x_inner(this, n, barriers, false, false, None, ScopedBufferPlan::new(), None);
+    let _ = resource_barrier_x_inner(this, n, barriers, false, false, None, ScopedBufferPlan::new(), None, false);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1364,12 +1413,17 @@ unsafe fn resource_barrier_x_inner(
     mut enhanced_slot146_global: Option<D3D12_GLOBAL_BARRIER>,
     mut scoped_bufs: ScopedBufferPlan,
     slot146_fallback_global: Option<D3D12_GLOBAL_BARRIER>,
+    mut need_tex_alias_global: bool,
 ) -> BarrierExecResult {
     super::super::submit_markers::note_op(this, super::super::submit_markers::OpKind::Barrier);
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailBarrier);
     let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ListBarrier);
     static N: AtomicU64 = AtomicU64::new(0);
-    if (barriers.is_null() || n == 0) && enhanced_slot146_global.is_none() && scoped_bufs.is_empty() {
+    if (barriers.is_null() || n == 0)
+        && enhanced_slot146_global.is_none()
+        && scoped_bufs.is_empty()
+        && !need_tex_alias_global
+    {
         return BarrierExecResult::default();
     }
     let scoped = super::super::barrier_stats::scoped_barriers_enabled();
@@ -1510,15 +1564,24 @@ unsafe fn resource_barrier_x_inner(
                     } else {
                         r
                     };
-                    if let Some(targets) = resolve_scoped_uav_targets(resolved) {
-                        super::super::barrier_stats::note_uav_scoped_title(targets.as_slice().len() as u64);
-                        super::super::barrier_stats::note_uav_null_elided_scoped(1);
-                        for &t in targets.as_slice() {
-                            out.push([2, 0, t as u32, (t as u64 >> 32) as u32, 0, 0, 0, 0]);
+                    match resolve_scoped_uav_outcome(resolved) {
+                        ScopedUavOutcome::Unaliased(targets) => {
+                            super::super::barrier_stats::note_uav_scoped_title(targets.as_slice().len() as u64);
+                            super::super::barrier_stats::note_uav_null_elided_scoped(1);
+                            for &t in targets.as_slice() {
+                                out.push([2, 0, t as u32, (t as u64 >> 32) as u32, 0, 0, 0, 0]);
+                            }
+                            continue;
                         }
-                        continue;
+                        ScopedUavOutcome::TextureOnlyAlias if use_enhanced => {
+                            need_tex_alias_global = true;
+                            super::super::barrier_stats::note_uav_scoped_tex_alias(1);
+                            continue;
+                        }
+                        ScopedUavOutcome::TextureOnlyAlias | ScopedUavOutcome::MayAliasBuffer => {
+                            super::super::barrier_stats::note_uav_scoped_fallback_aliased(1);
+                        }
                     }
-                    super::super::barrier_stats::note_uav_scoped_fallback_aliased(1);
                 } else if use_enhanced
                     && !can_elide_clean
                     && !has_pending_direct_console_buf_write_to(this, r)
@@ -1641,11 +1704,19 @@ unsafe fn resource_barrier_x_inner(
                         if (b[5] | b[6]) & UNORDERED_ACCESS != 0 {
                             if scoped && !is_buffer(orig_res) {
                                 let canon = c_info.canonical_or(orig_res);
-                                if super::super::vram::texture_is_known_unaliased(canon) {
-                                    scoped_uav_trans_elided = true;
-                                } else {
-                                    uav_transition = true;
-                                    super::super::barrier_stats::note_uav_scoped_fallback_aliased(1);
+                                match super::super::vram::texture_alias_scope(canon) {
+                                    super::super::vram::TexAliasScope::Unaliased => {
+                                        scoped_uav_trans_elided = true;
+                                    }
+                                    super::super::vram::TexAliasScope::TextureOnlyAlias if use_enhanced => {
+                                        need_tex_alias_global = true;
+                                        super::super::barrier_stats::note_uav_scoped_tex_alias(1);
+                                    }
+                                    super::super::vram::TexAliasScope::TextureOnlyAlias
+                                    | super::super::vram::TexAliasScope::MayAliasBuffer => {
+                                        uav_transition = true;
+                                        super::super::barrier_stats::note_uav_scoped_fallback_aliased(1);
+                                    }
                                 }
                             } else {
                                 uav_transition = true;
@@ -1814,11 +1885,19 @@ unsafe fn resource_barrier_x_inner(
                 if (b[5] | b[6]) & UNORDERED_ACCESS != 0 {
                     if scoped && !is_buffer(orig_res) {
                         let canon = c_info.canonical_or(orig_res);
-                        if super::super::vram::texture_is_known_unaliased(canon) {
-                            scoped_uav_trans_elided = true;
-                        } else {
-                            uav_transition = true;
-                            super::super::barrier_stats::note_uav_scoped_fallback_aliased(1);
+                        match super::super::vram::texture_alias_scope(canon) {
+                            super::super::vram::TexAliasScope::Unaliased => {
+                                scoped_uav_trans_elided = true;
+                            }
+                            super::super::vram::TexAliasScope::TextureOnlyAlias if use_enhanced => {
+                                need_tex_alias_global = true;
+                                super::super::barrier_stats::note_uav_scoped_tex_alias(1);
+                            }
+                            super::super::vram::TexAliasScope::TextureOnlyAlias
+                            | super::super::vram::TexAliasScope::MayAliasBuffer => {
+                                uav_transition = true;
+                                super::super::barrier_stats::note_uav_scoped_fallback_aliased(1);
+                            }
                         }
                     } else if scoped
                         && use_enhanced
@@ -1998,8 +2077,51 @@ unsafe fn resource_barrier_x_inner(
         }
     }
     if any_uav || fell_back_to_global || emit_enhanced_global.is_some() {
-        // A global barrier (or clean elision thereof) subsumes any tentative scoped buffer barriers.
+        // A full/UMA global barrier (or clean elision thereof) subsumes any tentative scoped buffer barriers.
         scoped_bufs.clear();
+        // If `need_tex_alias_global` is also set alongside a narrower enhanced global (e.g. a
+        // buffer-only `#146` global), merge the texture-only alias scope in so co-aliasing textures
+        // are always synchronized too.
+        if need_tex_alias_global {
+            if let Some((ref mut gb, _)) = emit_enhanced_global {
+                let ty = *list_ty_cached.get_or_insert_with(|| {
+                    tracked_list_type(this).unwrap_or_else(|| list_type(this))
+                });
+                let tex_gb = if ty == D3D12_COMMAND_LIST_TYPE_COPY {
+                    enhanced_barriers::copy_queue_global_barrier()
+                } else {
+                    enhanced_barriers::texture_only_alias_global_barrier(
+                        ty == D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    )
+                };
+                if !enhanced_barriers::global_barrier_subsumes(gb, &tex_gb) {
+                    *gb = enhanced_barriers::merge_global_barriers(*gb, tex_gb);
+                }
+            }
+            need_tex_alias_global = false;
+        }
+    } else if need_tex_alias_global && scoped_bufs.is_empty() {
+        let origin = if from_enhanced {
+            super::super::barrier_stats::UavNullOrigin::Slot146
+        } else {
+            super::super::barrier_stats::UavNullOrigin::LegacyUavTrans
+        };
+        if can_elide_clean && !force_no_elide && !need_depth_plan {
+            super::super::barrier_stats::note_uav_null_elided_clean(1);
+        } else {
+            let ty = *list_ty_cached.get_or_insert_with(|| {
+                tracked_list_type(this).unwrap_or_else(|| list_type(this))
+            });
+            let tex_gb = if ty == D3D12_COMMAND_LIST_TYPE_COPY {
+                enhanced_barriers::copy_queue_global_barrier()
+            } else {
+                enhanced_barriers::texture_only_alias_global_barrier(
+                    ty == D3D12_COMMAND_LIST_TYPE_DIRECT,
+                )
+            };
+            emit_enhanced_global = Some((tex_gb, origin));
+        }
+        need_tex_alias_global = false;
     }
     let mut depth_in_step: Option<Vec<u64>> = None;
     let castable_dirty = match &castable {
@@ -2210,7 +2332,16 @@ unsafe fn resource_barrier_x_inner(
                 specs.as_ptr().cast::<(&ID3D12Resource, enhanced_barriers::BufferBarrierParams)>(),
                 built,
             );
-            enhanced_barriers::emit_buffer_barriers(this, spec_slice)
+            if need_tex_alias_global {
+                let tex_gb = if ty == D3D12_COMMAND_LIST_TYPE_COPY {
+                    enhanced_barriers::copy_queue_global_barrier()
+                } else {
+                    enhanced_barriers::texture_only_alias_global_barrier(direct)
+                };
+                enhanced_barriers::emit_buffers_and_global_barrier(this, spec_slice, tex_gb)
+            } else {
+                enhanced_barriers::emit_buffer_barriers(this, spec_slice)
+            }
         } else {
             false
         };
@@ -3842,6 +3973,7 @@ mod tests {
                 Some(narrow_cs),
                 ScopedBufferPlan::new(),
                 None,
+                false,
             );
             assert!(
                 list.legacy_barriers.lock().unwrap().is_empty(),
@@ -6408,6 +6540,150 @@ mod tests {
             for p in allocs {
                 VirtualFree(p as *mut c_void, 0, MEM_RELEASE);
             }
+        }
+    }
+
+    /// Item 3 (P6): Under `UCL_SCOPED_BARRIERS=1` + Enhanced Barriers, a texture UAV transition
+    /// whose `TexAliasScope` is `TextureOnlyAlias` (e.g. shared `PAGES` `users > 1` with zero
+    /// overlapping console buffers) emits `texture_only_alias_global_barrier` (omitting
+    /// `INDEX_INPUT`, `VERTEX_BUFFER`, `CONSTANT_BUFFER`, `INDIRECT`, and `RAYTRACING`) and
+    /// increments `tex_alias` instead of emitting a full UMA global barrier, whereas adding an
+    /// overlapping console buffer (`MayAliasBuffer`) fails closed to a full UMA global barrier.
+    #[test]
+    fn scoped_texture_only_alias_emits_narrow_texture_global_and_fails_closed_on_buffer_overlap() {
+        use std::sync::{Arc, Mutex};
+        use crate::hle::d3d12x::{barrier_stats, bind, vram};
+        use super::enhanced_barriers;
+
+        #[repr(C)]
+        struct FakeDirectList {
+            vt: *const usize,
+            ty: D3D12_COMMAND_LIST_TYPE,
+            legacy_barriers: Mutex<Vec<[u32; 8]>>,
+        }
+        unsafe extern "system" fn fake_get_type(this: *mut c_void) -> D3D12_COMMAND_LIST_TYPE {
+            (*(this as *const FakeDirectList)).ty
+        }
+        unsafe extern "system" fn fake_resource_barrier(
+            this: *mut c_void,
+            n: u32,
+            p: *const [u32; 8],
+        ) {
+            let mut out = (*(this as *const FakeDirectList)).legacy_barriers.lock().unwrap();
+            for i in 0..n as usize {
+                out.push(p.add(i).read_unaligned());
+            }
+        }
+
+        unsafe {
+            let mut dev: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(None, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0, &mut dev).is_err() {
+                return;
+            }
+            let Some(dev) = dev else { return };
+            let tex_desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 64,
+                Height: 64,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            };
+            let mut tex_opt: Option<ID3D12Resource> = None;
+            dev.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &tex_desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut tex_opt,
+            )
+            .expect("create test 2D UAV texture");
+            let tex = tex_opt.unwrap();
+            let tex_raw = tex.as_raw() as usize;
+
+            let mut orig_vt = [0usize; 64];
+            orig_vt[PC_GET_TYPE] = fake_get_type as usize;
+            orig_vt[PC_RESOURCE_BARRIER] = fake_resource_barrier as usize;
+            let mut ext_vt = [0usize; 65];
+            ext_vt[0] = orig_vt.as_ptr() as usize;
+            ext_vt[1..].copy_from_slice(&orig_vt);
+            let mut list_obj = FakeDirectList {
+                vt: ext_vt.as_ptr().add(1),
+                ty: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                legacy_barriers: Mutex::new(Vec::new()),
+            };
+            let list_ptr = (&mut list_obj as *mut FakeDirectList).cast::<c_void>();
+            on_create(list_ptr, 0x7E41_0001, 0, D3D12_COMMAND_LIST_TYPE_DIRECT);
+
+            let tex_va = 0x7E41_0000_0000usize;
+            let _pages_guard = vram::register_test_page_target_for_unaliased(tex_raw, tex_va, 2);
+            assert_eq!(vram::texture_alias_scope(tex_raw), vram::TexAliasScope::TextureOnlyAlias);
+
+            let recorded: Arc<Mutex<Vec<D3D12_GLOBAL_BARRIER>>> = Arc::new(Mutex::new(Vec::new()));
+            let rec_cb = recorded.clone();
+            let _spy = enhanced_barriers::set_barrier_spy_for_test(move |_list, groups| {
+                let mut out = rec_cb.lock().unwrap();
+                for g in groups {
+                    if g.Type == D3D12_BARRIER_TYPE_GLOBAL && g.NumBarriers > 0 {
+                        out.push(*g.Anonymous.pGlobalBarriers);
+                    }
+                }
+                true
+            });
+            let _on = enhanced_barriers::set_enhanced_barriers_for_test(Some(true));
+            let _mode = barrier_stats::set_scoped_barriers_mode_for_test(
+                barrier_stats::ScopedBarriersMode::Full,
+            );
+            let _elide = barrier_stats::set_elide_clean_uav_barriers_for_test(false);
+
+            let uav_to_srv = [[
+                0u32,
+                0,
+                tex_raw as u32,
+                (tex_raw as u64 >> 32) as u32,
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                UNORDERED_ACCESS,
+                0x80, // PIXEL_SHADER_RESOURCE
+                0,
+            ]];
+
+            let tex_alias_before = barrier_stats::uav_scoped_tex_alias_total();
+            resource_barrier_x(list_ptr, 1, uav_to_srv.as_ptr());
+            let tex_alias_after = barrier_stats::uav_scoped_tex_alias_total();
+            assert!(
+                tex_alias_after > tex_alias_before,
+                "TextureOnlyAlias transition must increment tex_alias counter"
+            );
+            let gbs = std::mem::take(&mut *recorded.lock().unwrap());
+            assert_eq!(gbs.len(), 1, "expected 1 narrow texture-only global barrier");
+            let expected = enhanced_barriers::texture_only_alias_global_barrier(true);
+            assert_eq!(gbs[0], expected);
+            assert!(
+                !enhanced_barriers::flushes_uma_buffer_scopes(&gbs[0], true),
+                "texture-only barrier must NOT flush UMA buffer stages (INDEX_INPUT/VB/IB/CB/INDIRECT/RT)"
+            );
+
+            // Adding an overlapping console buffer flips scope to `MayAliasBuffer` -> fails closed
+            // to a UMA-buffer-covering global barrier.
+            let fake_buf = 0x7E41_B0FF_0001usize;
+            crate::hle::d3d12x::real::note_test_late_release_uma_buffer(fake_buf, tex_va, 0x1_0000);
+            assert_eq!(vram::texture_alias_scope(tex_raw), vram::TexAliasScope::MayAliasBuffer);
+            resource_barrier_x(list_ptr, 1, uav_to_srv.as_ptr());
+            let gbs2 = std::mem::take(&mut *recorded.lock().unwrap());
+            assert_eq!(gbs2.len(), 1, "MayAliasBuffer must emit full UMA global barrier");
+            assert!(
+                enhanced_barriers::flushes_uma_buffer_scopes(&gbs2[0], true),
+                "MayAliasBuffer fallback barrier MUST flush all UMA buffer scopes, got {:?}",
+                gbs2[0]
+            );
+            crate::hle::d3d12x::real::forget_late_release_uma_buffer(fake_buf);
+
+            on_release(list_ptr as usize);
+            bind::forget(list_ptr);
         }
     }
 }

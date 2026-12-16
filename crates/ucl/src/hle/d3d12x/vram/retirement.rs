@@ -1096,6 +1096,27 @@ pub(super) struct PeriodicReclaimPolicy {
 ///   and arenas after `SOFT_OVER_BUDGET_IDLE`, and drop empty spare pool heaps (`keep_spare = 0`)
 ///   so headroom recovers before Windows WDDM begins PCIe paging;
 /// - otherwise keep the steady-state 1 s interval, `IDLE` (2 s), and `default_keep_spare`.
+/// Pure policy resolver for `before_execute` incorporating `UCL_TARGET_SLACK_CAP_MB` (`slack_over_cap`).
+/// When target-pool slack (idle + cooling + partially-free pool bytes) exceeds the configured cap,
+/// tighten to `HARD_IDLE` (250 ms) and `keep_spare = 0` so completed cooled target pages release
+/// empty pool heaps promptly without waiting 2 s.
+pub(super) fn periodic_reclaim_policy_with_slack(
+    hard_active: bool,
+    over_local_budget: bool,
+    slack_over_cap: bool,
+    default_keep_spare: usize,
+) -> PeriodicReclaimPolicy {
+    if hard_active || slack_over_cap {
+        PeriodicReclaimPolicy {
+            interval: HARD_IDLE,
+            idle_age: HARD_IDLE,
+            keep_spare: 0,
+        }
+    } else {
+        periodic_reclaim_policy_for(false, over_local_budget, default_keep_spare)
+    }
+}
+
 pub(super) fn periodic_reclaim_policy_for(
     hard_active: bool,
     over_local_budget: bool,
@@ -1234,6 +1255,140 @@ pub(super) fn format_reclaim_by_cause_line(snap: &[ReclaimCauseStats; 4]) -> Opt
 /// cause (`None` until at least one reclaim pass has run).
 pub fn reclaim_by_cause_status_line() -> Option<String> {
     format_reclaim_by_cause_line(&reclaim_by_cause_snapshot())
+}
+
+/// Per-step timing buckets for `ReclaimCause::SoftBudget` (Codex #2169 / Claude #2173 #4),
+/// identifying which step dominates render-thread soft-budget overruns (`> 16 ms`).
+#[repr(usize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SoftReclaimStep {
+    /// DXGI `QueryVideoMemoryInfo` / `local_budget::soft_reclaim_scope`.
+    ScopeQuery = 0,
+    /// Step 0 / 0c / 1: `reclaim_views_timed`, `drain_recycled`, `reclaim_completed_to_free`,
+    /// `reserved_pool` lock+drain, `trim_levels_under_pressure_with_wait`, `pre_late_release`.
+    TitleTex = 1,
+    /// Steps 2-4: `held_unmaps`, `pages_fence`, `wait_device_queues_idle`, `detach_and_retire`,
+    /// `post_late_release`.
+    PoolsArenas = 2,
+    /// Steps 0b & 5b: `sweep_view_at_under_pressure_bounded` (+ follow-up `late_release` drain).
+    ViewAt = 3,
+    /// Step 6: `sparse::reclaim_under_pressure_deadline`, `trim_free_to`, `drain_free_scratch`,
+    /// `drain_fixup_pool`, `alloc_pool::trim_idle_aside`.
+    SparseStep = 4,
+    /// Releasing dropped COM objects outside locks (`drained_reserved`, `done` unmapped targets).
+    ComDrop = 5,
+}
+
+impl SoftReclaimStep {
+    pub(super) const COUNT: usize = 6;
+    pub(super) const ALL: [Self; Self::COUNT] = [
+        Self::ScopeQuery,
+        Self::TitleTex,
+        Self::PoolsArenas,
+        Self::ViewAt,
+        Self::SparseStep,
+        Self::ComDrop,
+    ];
+
+    pub(super) const fn label(self) -> &'static str {
+        match self {
+            Self::ScopeQuery => "scope_query",
+            Self::TitleTex => "title_tex",
+            Self::PoolsArenas => "pools_arenas",
+            Self::ViewAt => "view_at",
+            Self::SparseStep => "sparse_step",
+            Self::ComDrop => "com_drop",
+        }
+    }
+}
+
+/// Lock-free `SoftBudget` per-step wall timings indexed by `[SoftReclaimStep as usize]`:
+/// `[0]` calls, `[1]` total_us, `[2]` max_us.
+static SOFT_RECLAIM_STEPS: [[std::sync::atomic::AtomicU64; 3]; SoftReclaimStep::COUNT] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 3] }; SoftReclaimStep::COUNT];
+/// Number of `SoftBudget` passes that hit the 16 ms `total_deadline`, skipped remaining optional
+/// inline steps on the render thread, and handed off to `local_budget::request_async_reclaim`.
+static SOFT_RECLAIM_HANDOVERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct SoftReclaimStepStats {
+    pub(super) calls: u64,
+    pub(super) total_us: u64,
+    pub(super) max_us: u64,
+}
+
+#[inline]
+pub(super) fn record_soft_reclaim_step_us(step: SoftReclaimStep, elapsed_us: u64) {
+    let row = &SOFT_RECLAIM_STEPS[step as usize];
+    row[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    row[1].fetch_add(elapsed_us, std::sync::atomic::Ordering::Relaxed);
+    row[2].fetch_max(elapsed_us, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[inline]
+fn record_soft_step_if(cause: ReclaimCause, step: SoftReclaimStep, started: Option<std::time::Instant>) {
+    if cause == ReclaimCause::SoftBudget {
+        if let Some(t0) = started {
+            let us = t0.elapsed().as_micros().min(u64::MAX as u128) as u64;
+            record_soft_reclaim_step_us(step, us);
+        }
+    }
+}
+
+pub(super) fn reclaim_soft_steps_snapshot() -> ([SoftReclaimStepStats; SoftReclaimStep::COUNT], u64) {
+    let mut out = [SoftReclaimStepStats::default(); SoftReclaimStep::COUNT];
+    for (i, row) in SOFT_RECLAIM_STEPS.iter().enumerate() {
+        out[i] = SoftReclaimStepStats {
+            calls: row[0].load(std::sync::atomic::Ordering::Relaxed),
+            total_us: row[1].load(std::sync::atomic::Ordering::Relaxed),
+            max_us: row[2].load(std::sync::atomic::Ordering::Relaxed),
+        };
+    }
+    (out, SOFT_RECLAIM_HANDOVERS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+pub(super) fn format_reclaim_soft_steps_line(
+    snap: &[SoftReclaimStepStats; SoftReclaimStep::COUNT],
+    handovers: u64,
+) -> Option<String> {
+    let mut parts = Vec::new();
+    for step in SoftReclaimStep::ALL {
+        let s = snap[step as usize];
+        if s.calls == 0 {
+            continue;
+        }
+        let tot_ms = s.total_us as f64 / 1000.0;
+        let max_ms = s.max_us as f64 / 1000.0;
+        parts.push(format!(
+            "{}(n={}, tot={tot_ms:.1}ms, max={max_ms:.1}ms)",
+            step.label(),
+            s.calls,
+        ));
+    }
+    if parts.is_empty() && handovers == 0 {
+        None
+    } else {
+        Some(format!("reclaim_soft_steps: {}, handovers={handovers}", parts.join(", ")))
+    }
+}
+
+/// Periodic `UCL_ACTIVITY=1` / `UCL_LOCAL_BUDGET` status line reporting per-step wall timings and
+/// post-deadline async worker handover count for `SoftBudget` reclaims (`None` until first run).
+pub fn reclaim_soft_steps_status_line() -> Option<String> {
+    let (snap, handovers) = reclaim_soft_steps_snapshot();
+    format_reclaim_soft_steps_line(&snap, handovers)
+}
+
+/// True iff `cause` is `ReclaimCause::SoftBudget` and the shared `16 ms` `total_deadline` has
+/// already expired at `now`, signalling that remaining optional inline steps must be skipped and
+/// handed off to the asynchronous `ucl-local-reclaim` worker.
+#[inline]
+pub(super) fn soft_deadline_expired(
+    cause: ReclaimCause,
+    total_deadline: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    cause == ReclaimCause::SoftBudget && total_deadline.is_some_and(|dl| now >= dl)
 }
 
 /// Separate lock-free telemetry counters distinguishing genuine `E_OUTOFMEMORY` reclaims from
@@ -1482,7 +1637,12 @@ pub(super) unsafe fn reclaim_for_soft_budget_refusal(
     }
     SOFT_BUDGET_RECLAIMS_RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut guard = SoftReclaimInFlightGuard { dev_key, armed: true };
+    let t_scope = std::time::Instant::now();
     let scope = local_budget::soft_reclaim_scope(dev, need_bytes);
+    record_soft_reclaim_step_us(
+        SoftReclaimStep::ScopeQuery,
+        t_scope.elapsed().as_micros().min(u64::MAX as u128) as u64,
+    );
     if local_budget::cached_host_avail_phys().is_some_and(|p| p < HOST_RAM_EMERGENCY_BYTES) {
         local_budget::request_async_reclaim(dev, need_bytes, true);
     }
@@ -1588,198 +1748,263 @@ unsafe fn reclaim_under_pressure_scoped_with_cause_from(
     let reclaim_non_local = scope.trims_non_local();
     let budgets = reclaim_wait_budgets_for_cause(scope, cause);
     let total_deadline = budgets.total_cap.map(|cap| started_at + cap);
+    let is_soft = cause == ReclaimCause::SoftBudget;
+    let mut soft_handed_over = false;
+    let mut soft_check_expired = || -> bool {
+        if soft_deadline_expired(cause, total_deadline, std::time::Instant::now()) {
+            soft_handed_over = true;
+            true
+        } else {
+            false
+        }
+    };
     // Wake the dedicated failed-retirement retry worker right at the start of OOM recovery so any
     // pending retry overlaps Steps 0-2 and can unblock Steps 3-4 of this same call. Never runs
     // native driver retries inline on the OOM thread.
     super::super::present::wake_failed_queue_retry();
-    // Reclaim retired page-view memory before VRAM's own waits: on the console the driver's heaps
-    // and Wine's page views draw from the same direct-memory pool. Whenever a shared `total_deadline`
-    // applies (`SoftBudget`, `Worker`, `OsTrim`), pass an explicit `max_wall` via
-    // `reclaim_views_timed` so pre-`STATE` waiting cannot stall for the default 400 ms OOM cap.
-    if total_deadline.is_none() {
-        let _ = super::super::sparse::reclaim_views(budgets.reclaim_views);
-    } else {
-        let now = std::time::Instant::now();
-        let rv_limit = bounded_step_wait(budgets.reclaim_views, total_deadline, now);
-        let rv_wall = bounded_step_wait(budgets.reclaim_views_max_wall, total_deadline, now);
-        let _ = super::super::sparse::reclaim_views_timed(rv_limit, rv_wall);
-    }
-    // 0. Drop idle pooled reserved resources to free kernel VM map entries (retaining a warm slice
-    //    on local-only / soft-budget passes so streaming warm reuse is not defeated), and unpin
-    //    destination local-VRAM textures held by GPU-completed upload jobs into `FREE` BEFORE
-    //    `view_at` sweep, `late_release` flush, and Step 4 pool sealing.
-    drain_recycled();
-    if scope.local {
-        super::super::title_textures::reclaim_completed_to_free();
-    }
-    let drain_all_reserved = cause == ReclaimCause::Oom
-        || (cause != ReclaimCause::SoftBudget && reclaim_non_local)
-        || scope.non_local;
-    let drained_reserved: Vec<usize> = if scope.local || reclaim_non_local {
-        let mut g = PAGES.lock().unwrap();
-        g.get_mut(&dev_key)
-            .and_then(Option::as_mut)
-            .map(|p| {
-                if drain_all_reserved {
-                    p.reserved_pool.drain_all()
-                } else {
-                    p.reserved_pool.drain_excess(RESERVED_POOL_LOCAL_KEEP)
-                }
-            })
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    let reserved_drained = drained_reserved.len();
-    for raw in drained_reserved {
-        super::super::barrier_groups::forget(raw);
-        let f: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(super::super::real::orig_fn(raw as *mut c_void, 2));
-        f(raw as *mut c_void);
-    }
-
-    // 0b. On full OOM / combined-residency / host-RAM reclaim (`reclaim_non_local`), sweep cold
-    // unreferenced `view_at` textures upfront BEFORE `late_release::flush_wait` and BEFORE
-    // `barrier_cutoff` so their pages enter `Pages::idle` and empty pool heaps can seal in this
-    // same pass. On `local-only` reclaim, wait until Step 5b so we only touch `view_at` when
-    // pool/arena sealing freed `< local_need` under active local pressure.
-    let (mut view_at_swept, mut view_at_bytes) = if scope.local && reclaim_non_local && hard {
-        super::super::real::sweep_view_at_under_pressure_bounded(
-            VIEW_AT_PRESSURE_IDLE,
-            budgets.view_at_batch,
-            true,
-            total_deadline,
-        )
-    } else {
-        (0, 0)
-    };
-
-    // 0c. Trim unread / pressure-clamped finest mips from lazy-level sampled textures BEFORE
-    // `barrier_cutoff` so their released tiles are stamped `<= barrier_cutoff` and Step 3's GPU
-    // queue barrier + Step 4's `force_reclaim_before_class(barrier_cutoff)` can seal any emptied
-    // pool heaps in this same pass. When candidates exist, `trim_levels_under_pressure_with_wait`
-    // drains active device queues first before submitting `UpdateTileMappings` on live resources.
-    let (mip_trim_textures, mip_trim_tiles) = if scope.local {
-        let mip_wait = bounded_step_wait(budgets.mip_trim_queue_wait, total_deadline, std::time::Instant::now());
-        trim_levels_under_pressure_with_wait(dev, dev_key, mip_wait)
-    } else {
-        (0, 0)
-    };
-    let mip_trim_bytes = mip_trim_tiles.saturating_mul(PAGE as u64);
-
-    // 1. Drain completed late releases (hard-deadline bounded reap on local-only; brief wait on full OOM).
-    flush_late_release_with_cap(budgets.pre_late_release, total_deadline);
-
-    let mut detached_bytes = 0u64;
-    let (barrier_cutoff, pages_done, queues_done, sealed_ok, pool_heaps_detached, arenas_detached) = if scope.local {
-        // 2. Wait for any held superseded-texture unmaps and submit their NULL tile mappings.
-        let unmap_wait_marks: Vec<(ID3D12Fence, u64)> =
-            if HELD_UNMAPS_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
-                Vec::new()
-            } else {
-                let pages = PAGES.lock().unwrap();
-                pages
-                    .get(&dev_key)
-                    .and_then(Option::as_ref)
-                    .map(|p| p.held_unmaps.iter().flat_map(|h| h.marks.iter().map(|(f, v)| (f.clone(), *v))).collect())
-                    .unwrap_or_default()
-            };
-        if !unmap_wait_marks.is_empty() {
-            let unmap_wait = bounded_step_wait(budgets.held_unmaps, total_deadline, std::time::Instant::now());
-            let _ = wait_fences(&unmap_wait_marks, unmap_wait);
-            let observed = held_unmap_completions(dev_key);
-            let done = {
+    let mut reserved_drained = 0usize;
+    let mut view_at_swept = 0usize;
+    let mut view_at_bytes = 0u64;
+    let mut mip_trim_textures = 0u64;
+    let mut mip_trim_tiles = 0u64;
+    // Step 0 + 0c + 1 (title_tex): skip optional work once `SoftBudget` 16 ms deadline expires.
+    if !soft_check_expired() {
+        let t_title_tex = is_soft.then(std::time::Instant::now);
+        // Reclaim retired page-view memory before VRAM's own waits: on the console the driver's
+        // heaps and Wine's page views draw from the same direct-memory pool. Whenever a shared
+        // `total_deadline` applies (`SoftBudget`, `Worker`, `OsTrim`), pass an explicit `max_wall`
+        // via `reclaim_views_timed` so pre-`STATE` waiting cannot stall for the default 400 ms OOM cap.
+        if total_deadline.is_none() {
+            let _ = super::super::sparse::reclaim_views(budgets.reclaim_views);
+        } else {
+            let now = std::time::Instant::now();
+            let rv_limit = bounded_step_wait(budgets.reclaim_views, total_deadline, now);
+            let rv_wall = bounded_step_wait(budgets.reclaim_views_max_wall, total_deadline, now);
+            let _ = super::super::sparse::reclaim_views_timed(rv_limit, rv_wall);
+        }
+        // 0. Drop idle pooled reserved resources to free kernel VM map entries (retaining a warm slice
+        //    on local-only / soft-budget passes so streaming warm reuse is not defeated), and unpin
+        //    destination local-VRAM textures held by GPU-completed upload jobs into `FREE` BEFORE
+        //    `view_at` sweep, `late_release` flush, and Step 4 pool sealing.
+        let drained_reserved: Vec<usize> = if !soft_check_expired() {
+            drain_recycled();
+            if scope.local {
+                super::super::title_textures::reclaim_completed_to_free();
+            }
+            let drain_all_reserved = cause == ReclaimCause::Oom
+                || (cause != ReclaimCause::SoftBudget && reclaim_non_local)
+                || scope.non_local;
+            if !soft_check_expired() && (scope.local || reclaim_non_local) {
                 let mut g = PAGES.lock().unwrap();
                 g.get_mut(&dev_key)
                     .and_then(Option::as_mut)
                     .map(|p| {
-                        p.release_held_unmaps(std::time::Instant::now(), |fence| {
-                            observed_completion(&observed, fence, |known, current| known.as_raw() == current.as_raw())
-                        })
+                        if drain_all_reserved {
+                            p.reserved_pool.drain_all()
+                        } else {
+                            p.reserved_pool.drain_excess(RESERVED_POOL_LOCAL_KEEP)
+                        }
                     })
                     .unwrap_or_default()
-            };
-            drop(done);
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        record_soft_step_if(cause, SoftReclaimStep::TitleTex, t_title_tex);
+
+        // Always release any already-popped `drained_reserved` entries (already GPU-fence-verified
+        // before entering `reserved_pool`) outside locks so zero COM handles leak, timing COM drop.
+        reserved_drained = drained_reserved.len();
+        if !drained_reserved.is_empty() {
+            let t_com = is_soft.then(std::time::Instant::now);
+            for raw in drained_reserved {
+                super::super::barrier_groups::forget(raw);
+                let f: unsafe extern "system" fn(*mut c_void) -> u32 =
+                    std::mem::transmute(super::super::real::orig_fn(raw as *mut c_void, 2));
+                f(raw as *mut c_void);
+            }
+            record_soft_step_if(cause, SoftReclaimStep::ComDrop, t_com);
         }
 
-        // Capture `barrier_cutoff` strictly AFTER Steps 0-2 (so pages released by `view_at`,
-        // `late_release::flush_wait`, and `release_held_unmaps` are stamped `<= barrier_cutoff`) and
-        // strictly BEFORE Step 3's queue barriers (so completing Step 3 proves zero GPU work submitted
-        // before `barrier_cutoff` can still touch any tile stamped `<= barrier_cutoff`).
-        let barrier_cutoff = std::time::Instant::now();
+        // 0b. On full OOM / combined-residency / host-RAM reclaim (`reclaim_non_local`), sweep cold
+        // unreferenced `view_at` textures upfront BEFORE `late_release::flush_wait` and BEFORE
+        // `barrier_cutoff` so their pages enter `Pages::idle` and empty pool heaps can seal in this
+        // same pass. On `local-only` reclaim, wait until Step 5b so we only touch `view_at` when
+        // pool/arena sealing freed `< local_need` under active local pressure.
+        if scope.local && reclaim_non_local && hard && !soft_check_expired() {
+            let t_view_at = is_soft.then(std::time::Instant::now);
+            let (swept, bytes) = super::super::real::sweep_view_at_under_pressure_bounded(
+                VIEW_AT_PRESSURE_IDLE,
+                budgets.view_at_batch,
+                true,
+                total_deadline,
+            );
+            view_at_swept = swept;
+            view_at_bytes = bytes;
+            record_soft_step_if(cause, SoftReclaimStep::ViewAt, t_view_at);
+        }
 
-        // 3. Wait for the tile-mapping queue and all live device queues to pass work submitted before `barrier_cutoff`.
-        let pages_mark: Option<(ID3D12Fence, u64)> = {
-            let g = PAGES.lock().unwrap();
-            g.get(&dev_key).and_then(Option::as_ref).map(|p| (p.fence.clone(), p.value))
-        };
-        let pages_done = match &pages_mark {
-            Some(mark) => wait_fences(
-                std::slice::from_ref(mark),
-                bounded_step_wait(budgets.pages_fence, total_deadline, std::time::Instant::now()),
-            ),
-            None => true,
-        };
-        #[cfg(test)]
-        run_test_before_reclaim_step3_hook();
-        // If a failed queue still exists after Steps 0-2 freed resources, nudge the retry worker again.
-        super::super::present::wake_failed_queue_retry();
-        let queue_wait = bounded_step_wait(budgets.queues_idle, total_deadline, std::time::Instant::now());
-        let (barrier_ok, queues_done) = wait_device_queues_idle(dev, dev_key, queue_wait);
+        // 0c. Trim unread / pressure-clamped finest mips from lazy-level sampled textures BEFORE
+        // `barrier_cutoff` so their released tiles are stamped `<= barrier_cutoff` and Step 3's GPU
+        // queue barrier + Step 4's `force_reclaim_before_class(barrier_cutoff)` can seal any emptied
+        // pool heaps in this same pass. When candidates exist, `trim_levels_under_pressure_with_wait`
+        // drains active device queues first before submitting `UpdateTileMappings` on live resources.
+        if scope.local && !soft_check_expired() {
+            let t_mip = is_soft.then(std::time::Instant::now);
+            let mip_wait = bounded_step_wait(budgets.mip_trim_queue_wait, total_deadline, std::time::Instant::now());
+            let (texs, tiles) = trim_levels_under_pressure_with_wait(dev, dev_key, mip_wait);
+            mip_trim_textures = texs;
+            mip_trim_tiles = tiles;
+            // 1. Drain completed late releases (hard-deadline bounded reap on local-only; brief wait on full OOM).
+            if !soft_check_expired() {
+                flush_late_release_with_cap(budgets.pre_late_release, total_deadline);
+            }
+            record_soft_step_if(cause, SoftReclaimStep::TitleTex, t_mip);
+        } else if !soft_check_expired() {
+            let t_pre = is_soft.then(std::time::Instant::now);
+            flush_late_release_with_cap(budgets.pre_late_release, total_deadline);
+            record_soft_step_if(cause, SoftReclaimStep::TitleTex, t_pre);
+        }
+    }
+    let mip_trim_bytes = mip_trim_tiles.saturating_mul(PAGE as u64);
 
-        // 4-5. Take a Ready snapshot before detaching empty `Pages` pool heaps (`keep_spare = 0`) and
-        //      idle arenas, reconcile against `QUEUES` state generation after detachment, seal (or
-        //      roll back on failure), wait for retirement fences on OOM (`retire_wait`), and reap
-        //      completed heaps into `late_release`.
-        let (sealed_ok, pool_heaps_detached, arenas_detached) = detach_and_retire(
-            dev,
-            dev_key,
-            None,
-            barrier_ok,
-            || {
-                let (pools, mark) = {
-                    let mut g = PAGES.lock().unwrap();
-                    if let Some(Some(pages)) = g.get_mut(&dev_key) {
-                        let heaps = if pages_done && queues_done {
-                            pages.force_reclaim_before_class(barrier_cutoff)
-                        } else {
-                            let fallback_idle = if hard || local_budget::local_pressure_active() {
-                                HARD_IDLE
-                            } else if local_budget::local_over_budget_active() {
-                                SOFT_OVER_BUDGET_IDLE
-                            } else {
-                                IDLE
-                            };
-                            pages.sweep_and_reclaim_with_policy(std::time::Instant::now(), fallback_idle, 0)
-                        };
-                        let mark = (!heaps.is_empty()).then(|| (pages.fence.clone(), pages.value));
-                        (heaps, mark)
-                    } else {
-                        (Vec::new(), None)
-                    }
+    let mut detached_bytes = 0u64;
+    let (barrier_cutoff, pages_done, queues_done, sealed_ok, pool_heaps_detached, arenas_detached) =
+        if scope.local && !soft_check_expired() {
+            let t_pools = is_soft.then(std::time::Instant::now);
+            // 2. Wait for any held superseded-texture unmaps and submit their NULL tile mappings.
+            let unmap_wait_marks: Vec<(ID3D12Fence, u64)> =
+                if HELD_UNMAPS_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
+                    Vec::new()
+                } else {
+                    let pages = PAGES.lock().unwrap();
+                    pages
+                        .get(&dev_key)
+                        .and_then(Option::as_ref)
+                        .map(|p| p.held_unmaps.iter().flat_map(|h| h.marks.iter().map(|(f, v)| (f.clone(), *v))).collect())
+                        .unwrap_or_default()
                 };
-                let arenas = ARENAS.lock().unwrap().sweep_all_idle_arenas_for(dev_key);
-                let small_tex = super::super::small_tex::reclaim_empty_heaps(dev_key, 0);
-                detached_bytes = pools
-                    .iter()
-                    .fold(0u64, |acc, p| acc.saturating_add(p.bytes))
-                    .saturating_add(arenas.iter().fold(0u64, |acc, a| acc.saturating_add(a.size as u64)))
-                    .saturating_add(small_tex.iter().fold(0u64, |acc, s| acc.saturating_add(s.bytes)));
-                (RetireCandidates { pools, arenas, small_tex }, mark)
-            },
-            budgets
-                .retire_wait
-                .map(|w| bounded_step_wait(w, total_deadline, std::time::Instant::now())),
-        );
-        flush_late_release_with_cap(budgets.post_late_release, total_deadline);
-        (barrier_cutoff, pages_done, queues_done, sealed_ok, pool_heaps_detached, arenas_detached)
-    } else {
-        (std::time::Instant::now(), false, false, true, 0, 0)
-    };
+            if !unmap_wait_marks.is_empty() && !soft_check_expired() {
+                let unmap_wait = bounded_step_wait(budgets.held_unmaps, total_deadline, std::time::Instant::now());
+                let _ = wait_fences(&unmap_wait_marks, unmap_wait);
+                let observed = held_unmap_completions(dev_key);
+                let done = {
+                    let mut g = PAGES.lock().unwrap();
+                    g.get_mut(&dev_key)
+                        .and_then(Option::as_mut)
+                        .map(|p| {
+                            p.release_held_unmaps(std::time::Instant::now(), |fence| {
+                                observed_completion(&observed, fence, |known, current| known.as_raw() == current.as_raw())
+                            })
+                        })
+                        .unwrap_or_default()
+                };
+                if !done.is_empty() {
+                    let t_com = is_soft.then(std::time::Instant::now);
+                    drop(done);
+                    record_soft_step_if(cause, SoftReclaimStep::ComDrop, t_com);
+                }
+            }
+
+            // Capture `barrier_cutoff` strictly AFTER Steps 0-2 (so pages released by `view_at`,
+            // `late_release::flush_wait`, and `release_held_unmaps` are stamped `<= barrier_cutoff`) and
+            // strictly BEFORE Step 3's queue barriers (so completing Step 3 proves zero GPU work submitted
+            // before `barrier_cutoff` can still touch any tile stamped `<= barrier_cutoff`).
+            let barrier_cutoff = std::time::Instant::now();
+
+            // 3-4-5. Skip remaining pool/arena fence waits and sealing if `SoftBudget` already
+            // exhausted its 16 ms budget (handing remaining optional work to `ucl-local-reclaim`).
+            let res = if !soft_check_expired() {
+                // 3. Wait for the tile-mapping queue and all live device queues to pass work submitted before `barrier_cutoff`.
+                let pages_mark: Option<(ID3D12Fence, u64)> = {
+                    let g = PAGES.lock().unwrap();
+                    g.get(&dev_key).and_then(Option::as_ref).map(|p| (p.fence.clone(), p.value))
+                };
+                let pages_done = match &pages_mark {
+                    Some(mark) => wait_fences(
+                        std::slice::from_ref(mark),
+                        bounded_step_wait(budgets.pages_fence, total_deadline, std::time::Instant::now()),
+                    ),
+                    None => true,
+                };
+                #[cfg(test)]
+                run_test_before_reclaim_step3_hook();
+                // If a failed queue still exists after Steps 0-2 freed resources, nudge the retry worker again.
+                super::super::present::wake_failed_queue_retry();
+                if !soft_check_expired() {
+                    let queue_wait = bounded_step_wait(budgets.queues_idle, total_deadline, std::time::Instant::now());
+                    let (barrier_ok, queues_done) = wait_device_queues_idle(dev, dev_key, queue_wait);
+
+                    // 4-5. Take a Ready snapshot before detaching empty `Pages` pool heaps (`keep_spare = 0`) and
+                    //      idle arenas, reconcile against `QUEUES` state generation after detachment, seal (or
+                    //      roll back on failure), wait for retirement fences on OOM (`retire_wait`), and reap
+                    //      completed heaps into `late_release`.
+                    let (sealed_ok, pool_heaps_detached, arenas_detached) = if !soft_check_expired() {
+                        detach_and_retire(
+                            dev,
+                            dev_key,
+                            None,
+                            barrier_ok,
+                            || {
+                                let (pools, mark) = {
+                                    let mut g = PAGES.lock().unwrap();
+                                    if let Some(Some(pages)) = g.get_mut(&dev_key) {
+                                        let heaps = if pages_done && queues_done {
+                                            pages.force_reclaim_before_class(barrier_cutoff)
+                                        } else {
+                                            let fallback_idle = if hard || local_budget::local_pressure_active() {
+                                                HARD_IDLE
+                                            } else if local_budget::local_over_budget_active() {
+                                                SOFT_OVER_BUDGET_IDLE
+                                            } else {
+                                                IDLE
+                                            };
+                                            pages.sweep_and_reclaim_with_policy(std::time::Instant::now(), fallback_idle, 0)
+                                        };
+                                        let mark = (!heaps.is_empty()).then(|| (pages.fence.clone(), pages.value));
+                                        (heaps, mark)
+                                    } else {
+                                        (Vec::new(), None)
+                                    }
+                                };
+                                let arenas = ARENAS.lock().unwrap().sweep_all_idle_arenas_for(dev_key);
+                                let small_tex = super::super::small_tex::reclaim_empty_heaps(dev_key, 0);
+                                detached_bytes = pools
+                                    .iter()
+                                    .fold(0u64, |acc, p| acc.saturating_add(p.bytes))
+                                    .saturating_add(arenas.iter().fold(0u64, |acc, a| acc.saturating_add(a.size as u64)))
+                                    .saturating_add(small_tex.iter().fold(0u64, |acc, s| acc.saturating_add(s.bytes)));
+                                (RetireCandidates { pools, arenas, small_tex }, mark)
+                            },
+                            budgets
+                                .retire_wait
+                                .map(|w| bounded_step_wait(w, total_deadline, std::time::Instant::now())),
+                        )
+                    } else {
+                        (true, 0, 0)
+                    };
+                    if !soft_check_expired() {
+                        flush_late_release_with_cap(budgets.post_late_release, total_deadline);
+                    }
+                    (barrier_cutoff, pages_done, queues_done, sealed_ok, pool_heaps_detached, arenas_detached)
+                } else {
+                    (barrier_cutoff, pages_done, false, true, 0, 0)
+                }
+            } else {
+                (barrier_cutoff, false, false, true, 0, 0)
+            };
+            record_soft_step_if(cause, SoftReclaimStep::PoolsArenas, t_pools);
+            res
+        } else {
+            (std::time::Instant::now(), false, false, true, 0, 0)
+        };
     let sealed_bytes = if sealed_ok { detached_bytes } else { 0 };
 
     // 5b. On `local-only` pressure reclaim (`scope.local && !reclaim_non_local`), when local
     // usage exceeds budget (or `local_need > 0`) and pool/arena sealing freed `< local_need`,
-    // invoke bounded `view_at` eviction within the remaining shared `<= 45 ms` deadline so
+    // invoke bounded `view_at` eviction within the remaining shared deadline so
     // `residency reclaim (local budget)` reclaims idle `view_at` VRAM instead of looping with
     // `freed 0 MB`.
     let over_local_budget = local_budget::local_over_budget_active()
@@ -1794,6 +2019,7 @@ unsafe fn reclaim_under_pressure_scoped_with_cause_from(
         total_deadline,
         std::time::Instant::now(),
     ) {
+        let t_view_at = is_soft.then(std::time::Instant::now);
         let (swept, bytes) = super::super::real::sweep_view_at_under_pressure_bounded(
             VIEW_AT_PRESSURE_IDLE,
             budgets.view_at_batch,
@@ -1805,71 +2031,100 @@ unsafe fn reclaim_under_pressure_scoped_with_cause_from(
         if swept > 0 && total_deadline.is_none_or(|dl| std::time::Instant::now() < dl) {
             flush_late_release_with_cap(std::time::Duration::ZERO, total_deadline);
         }
+        record_soft_step_if(cause, SoftReclaimStep::ViewAt, t_view_at);
+    } else if scope.local && !reclaim_non_local && hard && (over_local_budget || local_need > 0) {
+        let _ = soft_check_expired();
     }
 
     // 6. Drop any GPU-completed retired sparse pools (flushing parked/quarantined/GPU-proven
     //    cooling tiles when `hard` is enabled) and idle local/non-local scratch pools. Non-local
     //    `UPLOAD` staging rings are only drained when `scope.non_local || scope.host_ram` so
     //    local-only VRAM pressure never destroys gigabytes of healthy upload staging.
-    let sparse_stats = if scope.local || reclaim_non_local {
-        super::super::sparse::reclaim_under_pressure_deadline(
-            (scope.local && pages_done && queues_done).then_some(barrier_cutoff),
-            hard,
-            total_deadline,
-        )
-    } else {
-        Default::default()
-    };
-    let sparse_freed = sparse_stats.pools_freed_bytes;
-    let sparse_rb_freed = sparse_stats.readback_pool_freed_bytes as u64;
-    let avail_phys = local_budget::cached_host_avail_phys();
-    let critical_host_ram = avail_phys.is_some_and(|p| p < HOST_RAM_CRITICAL_BYTES);
-    let (upload_in_flight_freed, upload_free_freed, staging_freed) = match cause {
-        ReclaimCause::Oom if reclaim_non_local => (
-            super::super::title_textures::reclaim_completed_uploads(),
-            super::super::texture_upload::drain_free(),
-            crate::gpu::texture::drain_uploaders(),
-        ),
-        ReclaimCause::Worker | ReclaimCause::OsTrim if reclaim_non_local => {
-            super::super::title_textures::reclaim_completed_to_free();
-            if scope.non_local || critical_host_ram {
-                (
-                    0,
-                    super::super::texture_upload::drain_free(),
-                    crate::gpu::texture::drain_uploaders(),
+    //    On `SoftBudget`, skip Step 6 entirely once the 16 ms deadline expires and hand off to
+    //    the background reclaim worker instead of blocking the render thread.
+    let (sparse_stats, upload_in_flight_freed, upload_free_freed, staging_freed, two_pass_freed, split_scratch_freed, allocators_freed) =
+        if !soft_check_expired() {
+            let t_sparse = is_soft.then(std::time::Instant::now);
+            let sparse_stats = if scope.local || reclaim_non_local {
+                super::super::sparse::reclaim_under_pressure_deadline(
+                    (scope.local && pages_done && queues_done).then_some(barrier_cutoff),
+                    hard,
+                    total_deadline,
                 )
             } else {
-                (0, super::super::texture_upload::trim_free_to(32 << 20), 0)
-            }
-        }
-        ReclaimCause::SoftBudget => {
-            if scope.non_local || critical_host_ram {
-                (0, super::super::texture_upload::trim_free_to(32 << 20), 0)
+                Default::default()
+            };
+            let avail_phys = local_budget::cached_host_avail_phys();
+            let critical_host_ram = avail_phys.is_some_and(|p| p < HOST_RAM_CRITICAL_BYTES);
+            let (upload_in_flight_freed, upload_free_freed, staging_freed) = if !soft_check_expired() {
+                match cause {
+                    ReclaimCause::Oom if reclaim_non_local => (
+                        super::super::title_textures::reclaim_completed_uploads(),
+                        super::super::texture_upload::drain_free(),
+                        crate::gpu::texture::drain_uploaders(),
+                    ),
+                    ReclaimCause::Worker | ReclaimCause::OsTrim if reclaim_non_local => {
+                        super::super::title_textures::reclaim_completed_to_free();
+                        if scope.non_local || critical_host_ram {
+                            (
+                                0,
+                                super::super::texture_upload::drain_free(),
+                                crate::gpu::texture::drain_uploaders(),
+                            )
+                        } else {
+                            (0, super::super::texture_upload::trim_free_to(32 << 20), 0)
+                        }
+                    }
+                    ReclaimCause::SoftBudget => {
+                        if scope.non_local || critical_host_ram {
+                            (0, super::super::texture_upload::trim_free_to(32 << 20), 0)
+                        } else {
+                            (0, 0, 0)
+                        }
+                    }
+                    _ => (0, 0, 0),
+                }
             } else {
                 (0, 0, 0)
-            }
-        }
-        _ => (0, 0, 0),
-    };
-    let (two_pass_freed, split_scratch_freed) = if scope.local {
-        let two_pass = if cause == ReclaimCause::SoftBudget {
-            0
+            };
+            let (two_pass_freed, split_scratch_freed) = if scope.local && !soft_check_expired() {
+                let two_pass = if cause == ReclaimCause::SoftBudget {
+                    0
+                } else {
+                    super::super::bind::drain_free_res()
+                };
+                (
+                    two_pass,
+                    super::super::real::dispatch_chain::drain_free_scratch(),
+                )
+            } else {
+                (0, 0)
+            };
+            let allocators_freed = if (scope.local || reclaim_non_local) && !soft_check_expired() {
+                let _ = super::drain_fixup_pool();
+                super::super::alloc_pool::trim_idle_aside(hard)
+            } else {
+                0
+            };
+            record_soft_step_if(cause, SoftReclaimStep::SparseStep, t_sparse);
+            (
+                sparse_stats,
+                upload_in_flight_freed,
+                upload_free_freed,
+                staging_freed,
+                two_pass_freed,
+                split_scratch_freed,
+                allocators_freed,
+            )
         } else {
-            super::super::bind::drain_free_res()
+            (Default::default(), 0, 0, 0, 0, 0, 0)
         };
-        (
-            two_pass,
-            super::super::real::dispatch_chain::drain_free_scratch(),
-        )
-    } else {
-        (0, 0)
-    };
-    let allocators_freed = if scope.local || reclaim_non_local {
-        let _ = super::drain_fixup_pool();
-        super::super::alloc_pool::trim_idle_aside(hard)
-    } else {
-        0
-    };
+    if soft_handed_over {
+        SOFT_RECLAIM_HANDOVERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        local_budget::request_async_reclaim(dev, local_need, scope.host_ram);
+    }
+    let sparse_freed = sparse_stats.pools_freed_bytes;
+    let sparse_rb_freed = sparse_stats.readback_pool_freed_bytes as u64;
     let transient_freed = upload_in_flight_freed
         .saturating_add(upload_free_freed)
         .saturating_add(staging_freed)
@@ -2034,11 +2289,12 @@ pub(in crate::hle::d3d12x) unsafe fn before_execute(queue: &ID3D12CommandQueue) 
     let over_local =
         local_budget::local_over_budget_active() || local_budget::local_pressure_active();
     let dmem = super::super::governor::level();
-    let policy = periodic_reclaim_policy_for(
+    let mut policy = periodic_reclaim_policy_for(
         hard || dmem >= super::super::governor::Level::Hard,
         over_local || dmem >= super::super::governor::Level::Soft,
         keep_spare_pools(),
     );
+    let mut slack_async_reclaim_bytes = 0u64;
     let mut synced_gen = 0u64;
     let mut do_reclaim = false;
     let mut completed_unmaps = Vec::new();
@@ -2085,6 +2341,22 @@ pub(in crate::hle::d3d12x) unsafe fn before_execute(queue: &ID3D12CommandQueue) 
                 let value = pages.value;
                 if reserve_page_wait(&mut pages.waited, queue_key, value) {
                     wait = Some((pages.fence.clone(), value));
+                }
+                let slack_excess = pages.target_slack_excess_bytes();
+                if slack_excess > 0 {
+                    policy = periodic_reclaim_policy_with_slack(
+                        hard || dmem >= super::super::governor::Level::Hard,
+                        over_local || dmem >= super::super::governor::Level::Soft,
+                        true,
+                        keep_spare_pools(),
+                    );
+                    if !pages.pool.cooling.is_empty()
+                        && (local_budget::local_pressure_active()
+                            || local_budget::local_over_budget_active()
+                            || local_budget::hard_reclaim_active())
+                    {
+                        slack_async_reclaim_bytes = slack_excess as u64;
+                    }
                 }
                 if now.duration_since(pages.last_reclaim) >= policy.interval {
                     pages.last_reclaim = now;
@@ -2153,6 +2425,22 @@ pub(in crate::hle::d3d12x) unsafe fn before_execute(queue: &ID3D12CommandQueue) 
                 let value = pages.value;
                 if reserve_page_wait(&mut pages.waited, queue_key, value) {
                     wait = Some((pages.fence.clone(), value));
+                }
+                let slack_excess = pages.target_slack_excess_bytes();
+                if slack_excess > 0 {
+                    policy = periodic_reclaim_policy_with_slack(
+                        hard || dmem >= super::super::governor::Level::Hard,
+                        over_local || dmem >= super::super::governor::Level::Soft,
+                        true,
+                        keep_spare_pools(),
+                    );
+                    if !pages.pool.cooling.is_empty()
+                        && (local_budget::local_pressure_active()
+                            || local_budget::local_over_budget_active()
+                            || local_budget::hard_reclaim_active())
+                    {
+                        slack_async_reclaim_bytes = slack_excess as u64;
+                    }
                 }
                 if now.duration_since(pages.last_reclaim) >= policy.interval {
                     pages.last_reclaim = now;
@@ -2254,6 +2542,9 @@ pub(in crate::hle::d3d12x) unsafe fn before_execute(queue: &ID3D12CommandQueue) 
         }
     }
     drop(completed_unmaps);
+    if slack_async_reclaim_bytes > 0 {
+        local_budget::request_async_reclaim(dev, slack_async_reclaim_bytes, false);
+    }
     super::super::console_heap::sweep_retained_in_flight_fences();
     if let Some(started) = retirement_started {
         measured.retirement = started.elapsed();
@@ -2557,5 +2848,156 @@ mod reclaim_policy_tests {
             },
         );
         assert_eq!(need, 250 * MB);
+    }
+
+    #[test]
+    fn target_slack_cap_defaults_and_tightens_periodic_reclaim_policy() {
+        const GIB: u64 = 1 << 30;
+        const MIB: usize = 1 << 20;
+
+        // Tight native Windows VRAM (<= 6 GiB) defaults to 128 MiB cap.
+        assert_eq!(parse_target_slack_cap_bytes(None, false, Some(5226 << 20)), 128 * MIB);
+        assert_eq!(parse_target_slack_cap_bytes(None, false, Some(6 * GIB)), 128 * MIB);
+        // Large VRAM (> 6 GiB), unknown budget, or Wine/PS5 defaults to unbounded (0).
+        assert_eq!(parse_target_slack_cap_bytes(None, false, Some(8 * GIB)), 0);
+        assert_eq!(parse_target_slack_cap_bytes(None, false, None), 0);
+        assert_eq!(parse_target_slack_cap_bytes(None, true, Some(5226 << 20)), 0);
+        // Explicit env overrides work everywhere.
+        assert_eq!(parse_target_slack_cap_bytes(Some("0"), false, Some(5226 << 20)), 0);
+        assert_eq!(parse_target_slack_cap_bytes(Some("off"), false, Some(5226 << 20)), 0);
+        assert_eq!(parse_target_slack_cap_bytes(Some("96"), true, Some(16 * GIB)), 96 * MIB);
+
+        // When target slack exceeds the cap, periodic reclaim tightens to HARD_IDLE (250 ms)
+        // and drops all spare empty heaps (`keep_spare = 0`) even before hard pressure hits.
+        let normal = periodic_reclaim_policy_with_slack(false, false, false, 2);
+        assert_eq!(normal.interval, std::time::Duration::from_secs(1));
+        assert_eq!(normal.idle_age, IDLE);
+        assert_eq!(normal.keep_spare, 2);
+
+        let over_slack = periodic_reclaim_policy_with_slack(false, false, true, 2);
+        assert_eq!(over_slack.interval, HARD_IDLE);
+        assert_eq!(over_slack.idle_age, HARD_IDLE);
+        assert_eq!(over_slack.keep_spare, 0);
+    }
+
+    #[test]
+    fn soft_reclaim_step_timing_telemetry_records_buckets_and_max() {
+        let (before, _) = reclaim_soft_steps_snapshot();
+        record_soft_reclaim_step_us(SoftReclaimStep::ScopeQuery, 2_500);
+        record_soft_reclaim_step_us(SoftReclaimStep::TitleTex, 4_200);
+        record_soft_reclaim_step_us(SoftReclaimStep::PoolsArenas, 9_800);
+        record_soft_reclaim_step_us(SoftReclaimStep::ViewAt, 1_100);
+        record_soft_reclaim_step_us(SoftReclaimStep::SparseStep, 3_300);
+        record_soft_reclaim_step_us(SoftReclaimStep::ComDrop, 6_400);
+
+        let (after, _) = reclaim_soft_steps_snapshot();
+        for (step, expected_us) in [
+            (SoftReclaimStep::ScopeQuery, 2_500u64),
+            (SoftReclaimStep::TitleTex, 4_200),
+            (SoftReclaimStep::PoolsArenas, 9_800),
+            (SoftReclaimStep::ViewAt, 1_100),
+            (SoftReclaimStep::SparseStep, 3_300),
+            (SoftReclaimStep::ComDrop, 6_400),
+        ] {
+            let idx = step as usize;
+            assert!(after[idx].calls > before[idx].calls, "step {:?} call count must increment", step);
+            assert!(
+                after[idx].total_us >= before[idx].total_us + expected_us,
+                "step {:?} total_us must accumulate",
+                step
+            );
+            assert!(after[idx].max_us >= expected_us, "step {:?} max_us must record peak", step);
+        }
+
+        let mut synth = [SoftReclaimStepStats::default(); SoftReclaimStep::COUNT];
+        synth[SoftReclaimStep::ScopeQuery as usize] = SoftReclaimStepStats { calls: 4, total_us: 10_000, max_us: 3_500 };
+        synth[SoftReclaimStep::PoolsArenas as usize] = SoftReclaimStepStats { calls: 4, total_us: 48_000, max_us: 15_200 };
+        synth[SoftReclaimStep::ComDrop as usize] = SoftReclaimStepStats { calls: 2, total_us: 14_000, max_us: 8_100 };
+        let line = format_reclaim_soft_steps_line(&synth, 3).expect("non-empty soft steps line");
+        assert!(line.starts_with("reclaim_soft_steps: "), "{line}");
+        assert!(line.contains("scope_query(n=4, tot=10.0ms, max=3.5ms)"), "{line}");
+        assert!(line.contains("pools_arenas(n=4, tot=48.0ms, max=15.2ms)"), "{line}");
+        assert!(line.contains("com_drop(n=2, tot=14.0ms, max=8.1ms)"), "{line}");
+        assert!(line.contains("handovers=3"), "{line}");
+        assert!(!line.contains("view_at("), "zero-call steps omitted: {line}");
+        assert!(format_reclaim_soft_steps_line(&[SoftReclaimStepStats::default(); SoftReclaimStep::COUNT], 0).is_none());
+    }
+
+    #[test]
+    fn expired_soft_budget_deadline_skips_optional_steps_and_hands_over_to_async_worker() {
+        let t0 = std::time::Instant::now();
+        let dl = Some(t0 + std::time::Duration::from_millis(16));
+
+        // Before deadline: SoftBudget runs optional steps inline.
+        assert!(!soft_deadline_expired(ReclaimCause::SoftBudget, dl, t0 + std::time::Duration::from_millis(5)));
+        // At/after 16 ms deadline: SoftBudget skips remaining optional steps and hands over.
+        assert!(soft_deadline_expired(ReclaimCause::SoftBudget, dl, t0 + std::time::Duration::from_millis(16)));
+        assert!(soft_deadline_expired(ReclaimCause::SoftBudget, dl, t0 + std::time::Duration::from_millis(25)));
+        // OOM / Worker / OsTrim never trip the SoftBudget render-thread handover predicate.
+        assert!(!soft_deadline_expired(ReclaimCause::Oom, None, t0 + std::time::Duration::from_secs(10)));
+        assert!(!soft_deadline_expired(ReclaimCause::Worker, dl, t0 + std::time::Duration::from_millis(25)));
+        assert!(!soft_deadline_expired(ReclaimCause::OsTrim, dl, t0 + std::time::Duration::from_millis(25)));
+
+        // End-to-end call into `reclaim_under_pressure_scoped_with_cause_from` with an already-
+        // expired `started_at` (20 ms in the past) on a real D3D12 device: must skip optional
+        // steps (0 ms, never running Step 3 hook or blocking), increment `SOFT_RECLAIM_HANDOVERS`,
+        // and wake the async worker (`reclaim_pending` / hook) while keeping fence invariants intact.
+        let mut dev: Option<ID3D12Device> = None;
+        if unsafe { D3D12CreateDevice(None, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0, &mut dev) }.is_err() {
+            return;
+        }
+        let Some(dev) = dev else { return };
+        let _vram = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _global = local_budget::test_global_lock();
+        local_budget::reset_global_tracker_for_test();
+        let worker_woken = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_woken_cb = std::sync::Arc::clone(&worker_woken);
+        let _hook = local_budget::set_test_reclaim_hook(move |_, _, _| {
+            worker_woken_cb.store(true, std::sync::atomic::Ordering::Release);
+            Some(1024 << 20)
+        });
+        let _budget = local_budget::set_test_budget(
+            Some(5000 << 20),
+            Some(Box::new(|| Some(5100 << 20))),
+        );
+        let step3_ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let step3_cb = std::sync::Arc::clone(&step3_ran);
+        let _step3_guard = install_test_before_reclaim_step3_hook(move || {
+            step3_cb.store(true, std::sync::atomic::Ordering::Release);
+        });
+
+        let (_, handovers_before) = reclaim_soft_steps_snapshot();
+        let finished_before = local_budget::test_reclaim_finished_count();
+        let expired_start = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_millis(20))
+            .unwrap();
+        let local_scope = ReclaimScope { local: true, non_local: false, host_ram: false };
+        let t_call = std::time::Instant::now();
+        let freed = unsafe {
+            reclaim_under_pressure_scoped_with_cause_from(
+                &dev,
+                dev.as_raw() as usize,
+                local_scope,
+                64 << 20,
+                ReclaimCause::SoftBudget,
+                expired_start,
+            )
+        };
+        let call_took = t_call.elapsed();
+        let (_, handovers_after) = reclaim_soft_steps_snapshot();
+        assert_eq!(freed, 0, "already-expired SoftBudget must skip inline optional reclaim steps");
+        assert!(!step3_ran.load(std::sync::atomic::Ordering::Acquire), "expired SoftBudget must skip Step 3 queue barrier");
+        assert!(call_took < std::time::Duration::from_millis(16), "expired SoftBudget must return immediately (took {call_took:?})");
+        assert_eq!(handovers_after, handovers_before + 1, "expired SoftBudget must record async worker handover");
+        local_budget::wait_for_test_reclaim_finish(finished_before, std::time::Duration::from_secs(2));
+        assert!(
+            worker_woken.load(std::sync::atomic::Ordering::Acquire)
+                || local_budget::test_reclaim_finished_count() > finished_before,
+            "expired SoftBudget handover must wake async reclaim worker"
+        );
+        drop(_step3_guard);
+        drop(_budget);
+        drop(_hook);
+        local_budget::reset_global_tracker_for_test();
     }
 }

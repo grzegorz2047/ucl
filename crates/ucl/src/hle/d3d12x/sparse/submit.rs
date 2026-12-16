@@ -306,9 +306,10 @@ impl State {
             s.diag.deferred += 1;
         }
         s.mirror_writes_with_uma(dirty, page, &mut view_wait_budget, uma);
+        let sparse_done = observed_completion(observed, &s.fence, |known, current| known.as_raw() == current.as_raw());
+        let _ = s.evict_cold_mirrors_to_cap(sparse_done);
         let t_views = stamp();
         if s.page_views.is_some() {
-            let sparse_done = observed_completion(observed, &s.fence, |known, current| known.as_raw() == current.as_raw());
             s.page_views.as_mut().unwrap().prune_called(sparse_done);
         }
         // the title's work sees what was committed mapped …

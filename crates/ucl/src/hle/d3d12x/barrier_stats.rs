@@ -255,6 +255,7 @@ static UAV_NULL_CASTABLE_FIXUP: AtomicU64 = AtomicU64::new(0);
 static UAV_NULL_CONSOLE_LIST: AtomicU64 = AtomicU64::new(0);
 
 static UAV_SCOPED_TITLE: AtomicU64 = AtomicU64::new(0);
+static UAV_SCOPED_TEX_ALIAS: AtomicU64 = AtomicU64::new(0);
 static UAV_SCOPED_TWO_PASS: AtomicU64 = AtomicU64::new(0);
 static UAV_SCOPED_FALLBACK_ALIASED: AtomicU64 = AtomicU64::new(0);
 static TRANS_EMITTED: AtomicU64 = AtomicU64::new(0);
@@ -490,6 +491,18 @@ pub(super) fn note_uav_scoped_title(n: u64) {
     if n > 0 {
         UAV_SCOPED_TITLE.fetch_add(n, Ordering::Relaxed);
     }
+}
+
+#[inline]
+pub(super) fn note_uav_scoped_tex_alias(n: u64) {
+    if n > 0 {
+        UAV_SCOPED_TEX_ALIAS.fetch_add(n, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+pub(super) fn uav_scoped_tex_alias_total() -> u64 {
+    UAV_SCOPED_TEX_ALIAS.load(Ordering::Relaxed)
 }
 
 #[inline]
@@ -806,6 +819,7 @@ struct Snap {
     fixup: u64,
     clist: u64,
     sc_title: u64,
+    sc_tex_alias: u64,
     sc_tp: u64,
     sc_fb: u64,
     trans: u64,
@@ -857,6 +871,7 @@ impl Snap {
             fixup: UAV_NULL_CASTABLE_FIXUP.load(Ordering::Relaxed),
             clist: UAV_NULL_CONSOLE_LIST.load(Ordering::Relaxed),
             sc_title: UAV_SCOPED_TITLE.load(Ordering::Relaxed),
+            sc_tex_alias: UAV_SCOPED_TEX_ALIAS.load(Ordering::Relaxed),
             sc_tp: UAV_SCOPED_TWO_PASS.load(Ordering::Relaxed),
             sc_fb: UAV_SCOPED_FALLBACK_ALIASED.load(Ordering::Relaxed),
             trans: TRANS_EMITTED.load(Ordering::Relaxed),
@@ -905,6 +920,7 @@ impl Snap {
             fixup: self.fixup.saturating_sub(prev.fixup),
             clist: self.clist.saturating_sub(prev.clist),
             sc_title: self.sc_title.saturating_sub(prev.sc_title),
+            sc_tex_alias: self.sc_tex_alias.saturating_sub(prev.sc_tex_alias),
             sc_tp: self.sc_tp.saturating_sub(prev.sc_tp),
             sc_fb: self.sc_fb.saturating_sub(prev.sc_fb),
             trans: self.trans.saturating_sub(prev.trans),
@@ -1083,10 +1099,10 @@ pub(super) fn on_present(frames: u64) {
             };
             let f = df as f64;
             let tot = d.uav_null_total();
-            if tot > 0 || d.pc_calls > 0 || d.sc_tp > 0 || d.elided_clean > 0 || d.enh_global > 0 || d.enh_buf > 0 {
+            if tot > 0 || d.pc_calls > 0 || d.sc_tp > 0 || d.sc_tex_alias > 0 || d.elided_clean > 0 || d.enh_global > 0 || d.enh_buf > 0 {
                 let flush = d.flush_r + d.flush_p;
                 crate::xlog_info!(
-                    "D3D12.X: barriers/frame ({df} f, {:.2} fps): UAV(NULL)={:.0} (146={:.0} flush={:.0} leg_uav={:.0} leg_tr={:.0} scale={:.0} guard={:.0} split={:.0} fixup={:.0} clist={:.0}) | enhanced(global={:.0} buf={:.0}) | scoped={:.0} (title={:.0} tp={:.0} fb_alias={:.0}) | trans={:.0} alias={:.0} pc_calls={:.0} | wasted(146_tex={:.0} 146_dbl={:.0} leg_tex={:.0}) elided={:.0} elided_clean={:.0}",
+                    "D3D12.X: barriers/frame ({df} f, {:.2} fps): UAV(NULL)={:.0} (146={:.0} flush={:.0} leg_uav={:.0} leg_tr={:.0} scale={:.0} guard={:.0} split={:.0} fixup={:.0} clist={:.0}) | enhanced(global={:.0} buf={:.0}) | scoped={:.0} (title={:.0} tex_alias={:.0} tp={:.0} fb_alias={:.0}) | trans={:.0} alias={:.0} pc_calls={:.0} | wasted(146_tex={:.0} 146_dbl={:.0} leg_tex={:.0}) elided={:.0} elided_clean={:.0}",
                     f / dt,
                     tot as f64 / f,
                     d.s146 as f64 / f,
@@ -1100,8 +1116,9 @@ pub(super) fn on_present(frames: u64) {
                     d.clist as f64 / f,
                     d.enh_global as f64 / f,
                     d.enh_buf as f64 / f,
-                    (d.sc_title + d.sc_tp) as f64 / f,
+                    (d.sc_title + d.sc_tex_alias + d.sc_tp) as f64 / f,
                     d.sc_title as f64 / f,
+                    d.sc_tex_alias as f64 / f,
                     d.sc_tp as f64 / f,
                     d.sc_fb as f64 / f,
                     d.trans as f64 / f,

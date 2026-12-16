@@ -1177,6 +1177,88 @@ pub(crate) const fn compute_flush_barrier() -> D3D12_GLOBAL_BARRIER {
     }
 }
 
+/// Narrow texture-only global barrier for `TexAliasScope::TextureOnlyAlias` (textures sharing
+/// physical pages/heaps strictly with other textures and ZERO overlapping console buffers,
+/// mirrors, or physical-page aliasing). Synchronizes all texture-capable shading, RT/DS, resolve,
+/// clear-UAV, and copy scopes without stalling/flushing non-texture UMA buffer stages
+/// (`INDEX_INPUT`, `VERTEX_BUFFER`, `INDEX_BUFFER`, `CONSTANT_BUFFER`, `EXECUTE_INDIRECT`,
+/// `INDIRECT_ARGUMENT`, `PREDICATION`, or `RAYTRACING_ACCELERATION_STRUCTURE`).
+#[inline]
+pub(crate) const fn texture_only_alias_global_barrier(direct: bool) -> D3D12_GLOBAL_BARRIER {
+    if direct {
+        const SYNC: D3D12_BARRIER_SYNC = D3D12_BARRIER_SYNC(
+            D3D12_BARRIER_SYNC_ALL_SHADING.0
+                | D3D12_BARRIER_SYNC_RENDER_TARGET.0
+                | D3D12_BARRIER_SYNC_DEPTH_STENCIL.0
+                | D3D12_BARRIER_SYNC_RESOLVE.0
+                | D3D12_BARRIER_SYNC_COPY.0
+                | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0,
+        );
+        const ACCESS: D3D12_BARRIER_ACCESS = D3D12_BARRIER_ACCESS(
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+                | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
+                | D3D12_BARRIER_ACCESS_RENDER_TARGET.0
+                | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0
+                | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ.0
+                | D3D12_BARRIER_ACCESS_COPY_DEST.0
+                | D3D12_BARRIER_ACCESS_COPY_SOURCE.0
+                | D3D12_BARRIER_ACCESS_RESOLVE_DEST.0
+                | D3D12_BARRIER_ACCESS_RESOLVE_SOURCE.0,
+        );
+        D3D12_GLOBAL_BARRIER {
+            SyncBefore: SYNC,
+            SyncAfter: SYNC,
+            AccessBefore: ACCESS,
+            AccessAfter: ACCESS,
+        }
+    } else {
+        const SYNC: D3D12_BARRIER_SYNC = D3D12_BARRIER_SYNC(
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING.0
+                | D3D12_BARRIER_SYNC_ALL_SHADING.0
+                | D3D12_BARRIER_SYNC_COPY.0
+                | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0,
+        );
+        const ACCESS: D3D12_BARRIER_ACCESS = D3D12_BARRIER_ACCESS(
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+                | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
+                | D3D12_BARRIER_ACCESS_COPY_DEST.0
+                | D3D12_BARRIER_ACCESS_COPY_SOURCE.0,
+        );
+        D3D12_GLOBAL_BARRIER {
+            SyncBefore: SYNC,
+            SyncAfter: SYNC,
+            AccessBefore: ACCESS,
+            AccessAfter: ACCESS,
+        }
+    }
+}
+
+/// Union two global barriers conservatively (`ACCESS_COMMON` stays `ACCESS_COMMON`; `NO_ACCESS`
+/// yields to the other operand's access bits).
+#[inline]
+pub(crate) const fn merge_global_barriers(
+    a: D3D12_GLOBAL_BARRIER,
+    b: D3D12_GLOBAL_BARRIER,
+) -> D3D12_GLOBAL_BARRIER {
+    const fn merge_access(x: D3D12_BARRIER_ACCESS, y: D3D12_BARRIER_ACCESS) -> D3D12_BARRIER_ACCESS {
+        if x.0 == D3D12_BARRIER_ACCESS_COMMON.0 || y.0 == D3D12_BARRIER_ACCESS_COMMON.0 {
+            D3D12_BARRIER_ACCESS_COMMON
+        } else if x.0 == D3D12_BARRIER_ACCESS_NO_ACCESS.0 {
+            y
+        } else if y.0 == D3D12_BARRIER_ACCESS_NO_ACCESS.0 {
+            x
+        } else {
+            D3D12_BARRIER_ACCESS(x.0 | y.0)
+        }
+    }
+    D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC(a.SyncBefore.0 | b.SyncBefore.0),
+        SyncAfter: D3D12_BARRIER_SYNC(a.SyncAfter.0 | b.SyncAfter.0),
+        AccessBefore: merge_access(a.AccessBefore, b.AccessBefore),
+        AccessAfter: merge_access(a.AccessAfter, b.AccessAfter),
+    }
+}
+
 /// Conservative fallback global barrier replacing legacy `UAV(NULL)` for `#146`, legacy `#26`,
 /// and two-pass / scaled-args calls.
 ///

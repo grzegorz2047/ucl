@@ -16,6 +16,50 @@ pub(super) const TIGHT_VRAM_POOL_PAGES: u32 = 64;
 pub(super) const LOW_VRAM_BUDGET_BYTES: u64 = 9 << 30;
 /// DXGI local budget threshold below which native Windows defaults to 4 MiB pools (6.5 GiB)
 pub(in crate::hle::d3d12x) const TIGHT_VRAM_BUDGET_BYTES: u64 = (13 << 30) / 2;
+/// DXGI local budget threshold (6 GiB) at or below which native Windows defaults to tightening
+/// target-pool slack (idle + cooling + partial free tiles) via `UCL_TARGET_SLACK_CAP_MB`.
+pub(super) const TARGET_SLACK_TIGHT_BUDGET_BYTES: u64 = 6_144 << 20;
+/// Default target-pool slack cap (128 MiB) on tight (`<= 6 GiB`) native Windows VRAM budgets.
+pub(super) const DEFAULT_TARGET_SLACK_CAP_MB: usize = 128;
+
+/// Resolve `UCL_TARGET_SLACK_CAP_MB` (bytes; `0` = unbounded) from env, Wine/PS5 flag, and
+/// adapter OS local VRAM budget:
+/// - Explicit `"0"` / `"off"` / `"false"` disables the cap (`0`).
+/// - Explicit positive integer MiB sets that exact cap in bytes.
+/// - Unset defaults to `128 MiB` when `!under_wine` and `local_vram_budget` is `<= 6,144 MiB`
+///   (`> 0`); unbounded (`0`) on `> 6 GiB` VRAM or Wine/PS5.
+pub(super) fn parse_target_slack_cap_bytes(
+    env: Option<&str>,
+    under_wine: bool,
+    local_vram_budget: Option<u64>,
+) -> usize {
+    if let Some(raw) = env.map(str::trim).filter(|s| !s.is_empty()) {
+        if raw == "0" || raw.eq_ignore_ascii_case("off") || raw.eq_ignore_ascii_case("false") {
+            return 0;
+        }
+        if let Ok(mb) = raw.parse::<usize>() {
+            return mb.saturating_mul(1 << 20);
+        }
+    }
+    if !under_wine
+        && local_vram_budget.is_some_and(|b| b > 0 && b <= TARGET_SLACK_TIGHT_BUDGET_BYTES)
+    {
+        DEFAULT_TARGET_SLACK_CAP_MB << 20
+    } else {
+        0
+    }
+}
+
+pub(super) fn resolved_target_slack_cap_bytes_for(dev: Option<&ID3D12Device>) -> usize {
+    let env = std::env::var("UCL_TARGET_SLACK_CAP_MB").ok();
+    let under_wine = crate::util::under_wine();
+    let budget = if env.as_deref().map(str::trim).is_some_and(|s| !s.is_empty()) || under_wine {
+        None
+    } else {
+        super::super::memory_report::local_vram_budget_for(dev)
+    };
+    parse_target_slack_cap_bytes(env.as_deref(), under_wine, budget)
+}
 /// default minimum sampled-texture size on Tier-1 Wine hosts before using reserved pages unless
 /// aliasing an already-resident page (`u64::MAX` = only aliasing sampled textures use reserved
 /// pages unless Tier-1 shared-zero-tile lazy mip-level residency is active)

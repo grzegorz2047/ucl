@@ -487,6 +487,86 @@ impl State {
         self.park(w);
     }
 
+    /// Evict cold LRU GPU-view mirror tiles (`e.src != 0`) when `self.mirrored > self.view_mirror_cap`,
+    /// trimming down to `view_mirror_evict_target(self.view_mirror_cap)` (~87.5% of cap).
+    ///
+    /// Strictly preserves GPU safety:
+    /// - NEVER evicts pinned (`pinned` / `pinned_at`), aliased (`aliased_tiles`), `LAZY`, or
+    ///   live/leaving page-view tiles;
+    /// - NEVER evicts tiles queued in `fill`/`pending`, whose initial sparse map/fill fence has not
+    ///   completed (`e.not_before > sparse_done`), or created/touched in the current/immediately-prior
+    ///   submit (`e.last_used_submit >= min_protected_submit`);
+    /// - Unlinks the mirror and calls `forget_ask` so future `view_want` accesses seamlessly re-map
+    ///   and re-fill the tile;
+    /// - Always moves evicted tiles into `self.parked` (bypassing `UCL_VIEW_KEEP`) so
+    ///   `flush_parked_with` unmaps them and quarantines their pool tiles behind `self.queue` and
+    ///   every active/retiring title queue before reuse or heap retirement.
+    pub(super) fn evict_cold_mirrors_to_cap(&mut self, sparse_done: u64) -> usize {
+        if self.view_mirror_cap == 0 || self.mirrored <= self.view_mirror_cap {
+            return 0;
+        }
+        let target = view_mirror_evict_target(self.view_mirror_cap);
+        let need = self.mirrored.saturating_sub(target);
+        if need == 0 {
+            return 0;
+        }
+        let min_protected_submit = self.diag.submits.saturating_sub(1);
+        let mut active_set: FxHashSet<usize> = FxHashSet::default();
+        active_set.reserve(self.fill.len() + self.pending.len());
+        active_set.extend(self.fill.iter().copied());
+        active_set.extend(self.pending.iter().copied());
+
+        let mut candidates: Vec<(u64, usize)> = self
+            .mapped
+            .iter()
+            .filter_map(|(&w, e)| {
+                if e.src == 0 || e.pool == LAZY {
+                    return None;
+                }
+                if e.not_before > sparse_done || e.last_used_submit >= min_protected_submit {
+                    return None;
+                }
+                if self.pinned.contains_key(&e.pool)
+                    || self.pinned_at.contains_key(&(w, e.pool))
+                    || self.aliased_tiles.contains_key(&e.pool)
+                    || self.is_view_live_or_leaving(w)
+                    || active_set.contains(&w)
+                {
+                    return None;
+                }
+                Some((e.last_used_submit, w))
+            })
+            .collect();
+        if candidates.is_empty() {
+            return 0;
+        }
+        let take = need.min(candidates.len());
+        if take < candidates.len() {
+            candidates.select_nth_unstable(take);
+            candidates.truncate(take);
+        }
+        let mut evicted = 0usize;
+        for (_, w) in candidates {
+            self.unlink_mirror(w);
+            if let Some(e) = self.mapped.remove(&w) {
+                while let Some(&piece) = self.to_zero.range((w, 0)..(w + TILE, 0)).next() {
+                    self.to_zero.remove(&piece);
+                }
+                self.mirrored = self.mirrored.saturating_sub(1);
+                self.parked.insert(w, e.pool);
+                self.counts.given_back += 1;
+                if self.diag.stats {
+                    if self.diag.left_at.len() >= 1 << 20 {
+                        self.diag.left_at.clear();
+                    }
+                    self.diag.left_at.insert(w, self.diag.submits);
+                }
+                evicted += 1;
+            }
+        }
+        evicted
+    }
+
     /// The video memory of window tile `w` over a CPU view is parked (unmapped before the next
     /// submit, unless a placed buffer uses it, or it is taken back first: `new_mirror`).
     pub(super) fn park(&mut self, w: usize) {
@@ -601,7 +681,7 @@ impl State {
         }
         match choice {
             MirrorTileChoice::Reuse(tile) => {
-                let entry = TileEntry { src, gen: next_gen(), not_before: self.value + 1, ..TileEntry::with_holes(tile, holes) };
+                let entry = TileEntry { src, gen: next_gen(), not_before: self.value + 1, last_used_submit: self.diag.submits, ..TileEntry::with_holes(tile, holes) };
                 self.insert_tile(w, entry);
                 self.to_zero.insert((w, TILE));
             }
@@ -609,7 +689,7 @@ impl State {
                 if let Some(old_tile) = self.parked.remove(&w).or_else(|| self.kept.remove(&w)) {
                     alias_remove_holder(&mut self.aliased_tiles, w, old_tile);
                 }
-                let entry = TileEntry { src, gen: next_gen(), not_before: self.value + 1, ..TileEntry::with_holes(tile, holes) };
+                let entry = TileEntry { src, gen: next_gen(), not_before: self.value + 1, last_used_submit: self.diag.submits, ..TileEntry::with_holes(tile, holes) };
                 self.insert_tile(w, entry);
                 if reused {
                     self.to_zero.insert((w, TILE));
@@ -890,6 +970,7 @@ impl State {
             Some(e) if whole => {
                 e.src = to;
                 e.holes = 0;
+                e.last_used_submit = self.diag.submits;
                 e.bump_sent_rev();
             }
             Some(_) => {
@@ -1056,24 +1137,24 @@ impl State {
         // unless direct page views are active and the maker has not already refused this page)
         let waiting = self.mirrored >= self.mirror_cap || self.short_of_memory();
         let views_possible = self.page_views.as_ref().is_some_and(|pv| !pv.stopped);
+        let now_submit = self.diag.submits;
         for &(t, bits) in &written {
             for &w in &self.mirrors[&t] {
-                match self.mapped.get(&w) {
-                    Some(e) if e.src == t => {
+                if let Some(e) = self.mapped.get_mut(&w) {
+                    if e.src == t {
+                        e.last_used_submit = now_submit;
                         if e.holes & bits != 0 {
                             ask.push((w, t, Some(e.holes & bits)));
                         }
                     }
-                    Some(_) => {}
-                    None if waiting && self.refused.contains(&w) => {
-                        if views_possible
-                            && self.page_views.as_ref().is_none_or(|pv| pv.maker_refused.get(&w) != Some(&t))
-                        {
-                            ask.push((w, t, None));
-                        }
+                } else if waiting && self.refused.contains(&w) {
+                    if views_possible
+                        && self.page_views.as_ref().is_none_or(|pv| pv.maker_refused.get(&w) != Some(&t))
+                    {
+                        ask.push((w, t, None));
                     }
-                    None if self.in_live_or_again(w) => {}
-                    None => ask.push((w, t, None)),
+                } else if !self.in_live_or_again(w) {
+                    ask.push((w, t, None));
                 }
             }
         }

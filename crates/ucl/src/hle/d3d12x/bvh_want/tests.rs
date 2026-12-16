@@ -256,3 +256,231 @@ fn malformed_headers_do_not_retry_and_transient_backs_off() {
     assert!(due(&mut r).is_empty(), "backoff skips immediate next frame");
     assert_eq!(due(&mut r), vec![UNREAD_VA], "eligible after 2-frame backoff");
 }
+
+/// Drive a walk initiated by `due()` (simulating `bvh_want::frame()` without `mark_written`).
+fn run_due_walk(
+    r: &mut Reg,
+    va: u64,
+    gen: (u64, u64),
+    bottoms_cap: usize,
+    read: &mut dyn FnMut(u64, &mut [u8]) -> bool,
+) -> (bvh::Scene, Vec<(u64, u64)>) {
+    let (frame, writes) = begin_walk(r, va).expect("top should not already be walking");
+    let s = bvh::walk_scene(read, va, &bvh::Limits::default(), &mut |b| r.bottoms.get(&b).is_none_or(|x| x.stale));
+    let mut tiles: Vec<(u64, u64)> = s.top.tiles.iter().chain(s.bottoms.iter().flat_map(|b| &b.tiles)).copied().collect();
+    let top_cpu = cpu_tiles_with(va, &s.top.tiles, &s.top.unreadable_tiles, |a| a);
+    let bottoms_cpu: Vec<Vec<u64>> = s.bottoms.iter().map(|b| cpu_tiles_with(b.base, &b.tiles, &b.unreadable_tiles, |a| a)).collect();
+    let _ = finish_walk(r, va, frame, writes, gen, &s, top_cpu, bottoms_cpu, &mut tiles, bottoms_cap);
+    (s, tiles)
+}
+
+/// Helper verifying that a BLAS box mixing a malformed sibling (`bad_sibling`, zero or nonzero)
+/// with an unreadable child tile preserves the `"bad node id"` first-cut diagnostic yet remains
+/// transient-incomplete and recovers via `due()` alone once the child tile becomes readable
+/// without `mark_written`.
+fn assert_mixed_bad_sibling_and_unreadable_child_recovers_via_due(bad_sibling: u32) {
+    const TLAS_VA: u64 = 0x7000_0000;
+    const BLAS_VA: u64 = 0x8000_0000;
+    const CHILD_TILE: u64 = BLAS_VA + TILE;
+
+    let mut blas_tile0 = vec![0u8; TILE as usize];
+    let blas_root = (bvh::HEADER_BYTES / 8) as u32 | bvh::BOX32;
+    let child_id = (TILE / 8) as u32; // triangle leaf at byte offset TILE
+    put_u32(&mut blas_tile0, bvh::ROOT_AT, &[blas_root]);
+    put_u32(&mut blas_tile0, bvh::HEADER_BYTES, &[bad_sibling, child_id, bvh::INVALID, bvh::INVALID]);
+
+    let mut blas_tile1 = vec![0u8; TILE as usize];
+    put_u32(&mut blas_tile1, 48, &[1, 0, bvh::INVALID, 0x89]);
+
+    let inst = bvh::Instance {
+        transform: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
+        id: 1,
+        mask: 0xFF,
+        contribution: 0,
+        flags: 0,
+        blas_address: BLAS_VA,
+        blas_root,
+        blas_bounds: ([-1.0; 3], [1.0; 3]),
+    };
+    let mut tlas_tile = bvh::build_top(&[inst]).data;
+    tlas_tile.resize(TILE as usize, 0);
+
+    let mut child_mapped = false;
+    let mut r = Reg::default();
+    let gen = (1, 1);
+
+    let do_walk = |r: &mut Reg, mapped: bool| {
+        run_due_walk(r, TLAS_VA, gen, BOTTOMS, &mut |a, out| {
+            let mut try_region = |base: u64, data: &[u8]| {
+                if a >= base && a + out.len() as u64 <= base + data.len() as u64 {
+                    out.copy_from_slice(&data[(a - base) as usize..][..out.len()]);
+                    true
+                } else {
+                    false
+                }
+            };
+            try_region(TLAS_VA, &tlas_tile)
+                || try_region(BLAS_VA, &blas_tile0)
+                || (mapped && try_region(CHILD_TILE, &blas_tile1))
+        })
+    };
+
+    // 1. First walk: bad sibling hits "bad node id" first, while child tile is unreadable.
+    let (s1, tiles1) = do_walk(&mut r, child_mapped);
+    assert_eq!(s1.bottoms.len(), 1);
+    assert_eq!(s1.bottoms[0].cut, Some("bad node id"), "first-cut diagnostic must remain preserved");
+    assert!(!s1.bottoms[0].unreadable_tiles.is_empty(), "unreadable child tile must be recorded");
+    assert!(!tiles1.contains(&(CHILD_TILE, TILE)), "unreadable child tile must not be requested");
+    assert!(r.bottoms[&BLAS_VA].stale, "mixed-cut BLAS with unreadable tile must stay stale");
+    assert!(r.tops[0].stale, "top referencing mixed-cut BLAS must stay stale");
+
+    // 2. Child tile becomes readable WITHOUT calling `mark_written`.
+    child_mapped = true;
+    let scheduled = due(&mut r);
+    assert_eq!(scheduled, vec![TLAS_VA], "due() alone must retry mixed-cut structure");
+
+    // 3. Re-walk initiated by due() recovers the child tile and clears stale.
+    let (s2, tiles2) = do_walk(&mut r, child_mapped);
+    assert_eq!(s2.bottoms[0].cut, Some("bad node id"), "malformed sibling diagnostic still intact");
+    assert!(s2.bottoms[0].unreadable_tiles.is_empty(), "child tile is now readable");
+    let covers_child = tiles2.iter().any(|&(at, len)| CHILD_TILE >= at && CHILD_TILE + TILE <= at + len);
+    assert!(covers_child, "recovered child tile {CHILD_TILE:#x} must now be requested: {tiles2:x?}");
+    assert!(!r.bottoms[&BLAS_VA].stale, "BLAS must clear stale once unreadable tiles are resolved");
+    assert!(!r.tops[0].stale, "top must clear stale once unreadable tiles are resolved");
+    assert!(due(&mut r).is_empty(), "no further retries after child tile recovery");
+}
+
+#[test]
+fn mixed_zero_sibling_and_unreadable_child_recovers_via_due_without_mark_written() {
+    assert_mixed_bad_sibling_and_unreadable_child_recovers_via_due(0);
+}
+
+#[test]
+fn mixed_nonzero_malformed_sibling_and_unreadable_child_recovers_via_due_without_mark_written() {
+    // Nonzero malformed child id (offset inside header: 0x10 | BOX32) so filtering 0 alone cannot mask it.
+    assert_mixed_bad_sibling_and_unreadable_child_recovers_via_due(0x10 | bvh::BOX32);
+}
+
+/// Top-level mixed cut (`[malformed_nonzero, unreadable_instance, INVALID, INVALID]`) must also
+/// stay transient-incomplete via `!r.unreadable_tiles.is_empty()` and recover via `due()` alone.
+#[test]
+fn top_level_mixed_cut_recovers_via_due_without_mark_written() {
+    const TLAS_VA: u64 = 0x7500_0000;
+    const INST_TILE: u64 = TLAS_VA + TILE;
+    const BLAS_VA: u64 = 0x8500_0000;
+
+    let b = bvh::build(&[[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]], 0);
+    let mut blas_mem = b.data.clone();
+    blas_mem.resize(TILE as usize, 0);
+
+    let mut tlas_tile0 = vec![0u8; TILE as usize];
+    let top_root = (bvh::HEADER_BYTES / 8) as u32 | bvh::BOX32;
+    let bad_sibling = 0x10 | bvh::BOX32; // nonzero malformed sibling
+    let inst_id = (TILE / 8) as u32 | bvh::INSTANCE;
+    put_u32(&mut tlas_tile0, bvh::ROOT_AT, &[top_root]);
+    put_u32(&mut tlas_tile0, bvh::HEADER_BYTES, &[bad_sibling, inst_id, bvh::INVALID, bvh::INVALID]);
+
+    let mut tlas_tile1 = vec![0u8; TILE as usize];
+    // Instance node at offset 0 of tile 1 pointing to BLAS_VA.
+    put_u32(&mut tlas_tile1, 56, &[b.root, (BLAS_VA >> 8) as u32]);
+
+    let mut inst_mapped = false;
+    let mut r = Reg::default();
+    let gen = (1, 1);
+
+    let do_walk = |r: &mut Reg, mapped: bool| {
+        run_due_walk(r, TLAS_VA, gen, BOTTOMS, &mut |a, out| {
+            let mut try_region = |base: u64, data: &[u8]| {
+                if a >= base && a + out.len() as u64 <= base + data.len() as u64 {
+                    out.copy_from_slice(&data[(a - base) as usize..][..out.len()]);
+                    true
+                } else {
+                    false
+                }
+            };
+            try_region(TLAS_VA, &tlas_tile0)
+                || (mapped && try_region(INST_TILE, &tlas_tile1))
+                || try_region(BLAS_VA, &blas_mem)
+        })
+    };
+
+    let (s1, _) = do_walk(&mut r, inst_mapped);
+    assert_eq!(s1.top.cut, Some("bad node id"));
+    assert!(!s1.top.unreadable_tiles.is_empty());
+    assert!(r.tops[0].stale, "top with mixed cut + unreadable child must stay stale");
+
+    inst_mapped = true;
+    assert_eq!(due(&mut r), vec![TLAS_VA], "due() alone must retry top-level mixed cut");
+
+    let (s2, tiles2) = do_walk(&mut r, inst_mapped);
+    assert!(s2.top.unreadable_tiles.is_empty());
+    assert!(tiles2.iter().any(|&(at, len)| INST_TILE >= at && INST_TILE + TILE <= at + len));
+    assert!(tiles2.iter().any(|&(at, len)| BLAS_VA >= at && BLAS_VA + TILE <= at + len));
+    assert!(!r.tops[0].stale);
+}
+
+/// Batch `mark_written` propagation must:
+/// (a) mark BOTH tops sharing a dirty bottom stale and reset their backoff/retry state immediately,
+/// (b) leave an unrelated top currently in backoff untouched (not prematurely woken or retry-reset).
+#[test]
+fn batch_mark_written_propagates_to_shared_tops_without_waking_unrelated_backoff_top() {
+    const TOP_A: u64 = 0x9000_0000;
+    const TOP_B: u64 = 0x9100_0000;
+    const TOP_UNRELATED: u64 = 0x9200_0000;
+    const BLAS_SHARED: u64 = 0xA000_0000;
+    const BLAS_UNRELATED: u64 = 0xA100_0000;
+
+    let mut r = Reg { frame: 10, ..Default::default() };
+
+    let mut top_a = top(TOP_A, vec![TOP_A / TILE], vec![BLAS_SHARED], 5);
+    top_a.stale = false;
+    top_a.retry_shift = 3;
+    top_a.next_retry_frame = 50;
+
+    let mut top_b = top(TOP_B, vec![TOP_B / TILE], vec![BLAS_SHARED], 6);
+    top_b.stale = true;
+    top_b.dirty_write = false;
+    top_b.retry_shift = 4;
+    top_b.next_retry_frame = 80;
+
+    let mut top_unrelated = top(TOP_UNRELATED, vec![TOP_UNRELATED / TILE], vec![BLAS_UNRELATED], 7);
+    top_unrelated.stale = true;
+    top_unrelated.dirty_write = false;
+    top_unrelated.retry_shift = 3;
+    top_unrelated.next_retry_frame = 99;
+
+    r.tops.push(top_a);
+    r.tops.push(top_b);
+    r.tops.push(top_unrelated);
+
+    r.bottoms.insert(
+        BLAS_SHARED,
+        Bottom { tiles: Vec::new(), cpu: vec![BLAS_SHARED / TILE], nodes: 4, stale: false, dirty_write: false },
+    );
+    // Unrelated bottom is transiently incomplete (stale = true, dirty_write = false).
+    r.bottoms.insert(
+        BLAS_UNRELATED,
+        Bottom { tiles: Vec::new(), cpu: vec![BLAS_UNRELATED / TILE], nodes: 2, stale: true, dirty_write: false },
+    );
+    watch(&mut r.watch, &[BLAS_SHARED / TILE], BLAS_SHARED | 1, true);
+    watch(&mut r.watch, &[BLAS_UNRELATED / TILE], BLAS_UNRELATED | 1, true);
+
+    mark_written(&mut r, &[BLAS_SHARED as usize], 0x1000);
+
+    let a = r.tops.iter().find(|t| t.va == TOP_A).unwrap();
+    let b = r.tops.iter().find(|t| t.va == TOP_B).unwrap();
+    let u = r.tops.iter().find(|t| t.va == TOP_UNRELATED).unwrap();
+
+    // (a) Both tops sharing BLAS_SHARED must be marked stale, dirty_write, and retry-reset immediately.
+    assert!(a.stale && a.dirty_write && a.retry_shift == 0 && a.next_retry_frame == 0);
+    assert!(b.stale && b.dirty_write && b.retry_shift == 0 && b.next_retry_frame == 0);
+
+    // (b) Unrelated top in backoff must NOT be woken or have its backoff state reset.
+    assert!(u.stale, "unrelated top remains stale while in backoff");
+    assert!(!u.dirty_write, "unrelated top must not be marked dirty_write");
+    assert_eq!(u.retry_shift, 3, "unrelated top retry_shift must not be reset");
+    assert_eq!(u.next_retry_frame, 99, "unrelated top next_retry_frame must not be reset");
+
+    // `due()` should schedule only TOP_A and TOP_B, never TOP_UNRELATED.
+    assert_eq!(due(&mut r), vec![TOP_A, TOP_B]);
+}

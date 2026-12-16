@@ -22,7 +22,7 @@
 //! (one CUSTOM heap) for an NVIDIA adapter outside Wine.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use windows::core::Interface;
@@ -696,6 +696,103 @@ pub(super) unsafe fn read_vram_bytes(at: usize, len: usize) -> Option<Vec<u8>> {
     let mut out = vec![0u8; len];
     std::ptr::copy_nonoverlapping(r.readback_ptr, out.as_mut_ptr(), len);
     Some(out)
+}
+
+/// Number of 256 MiB slices covering a 4 GiB coherent UMA window for hot-slice telemetry.
+const COHERENT_SLICES: usize = 16;
+const COHERENT_SLICE_SHIFT: usize = 28; // 256 MiB per slice
+static COHERENT_SLICE_TOUCHES: [AtomicU64; COHERENT_SLICES] = [const { AtomicU64::new(0) }; COHERENT_SLICES];
+static COHERENT_WIN_INDEX: AtomicUsize = AtomicUsize::new(usize::MAX);
+static COHERENT_WIN_MB: AtomicUsize = AtomicUsize::new(0);
+
+/// Record write-watch dirty pages touching the coherent UMA window (`[win_base, win_base + win_size)`)
+/// into lock-free 256 MiB slice buckets (`dirty` must be sorted ascending).
+/// Runs in O(log N + K) with one atomic `fetch_add` per touched 256 MiB slice per look.
+pub(super) fn note_coherent_dirty_pages(win_idx: usize, win_base: usize, win_size: usize, dirty: &[usize]) {
+    if win_size == 0 || dirty.is_empty() {
+        return;
+    }
+    let Some(win_end) = win_base.checked_add(win_size) else { return };
+    let start = dirty.partition_point(|&a| a < win_base);
+    if start >= dirty.len() || dirty[start] >= win_end {
+        return;
+    }
+    if COHERENT_WIN_INDEX.load(Ordering::Relaxed) != win_idx {
+        COHERENT_WIN_INDEX.store(win_idx, Ordering::Relaxed);
+        COHERENT_WIN_MB.store(win_size >> 20, Ordering::Relaxed);
+    }
+    let mut cur_slice = usize::MAX;
+    let mut cur_count = 0u64;
+    for &addr in &dirty[start..] {
+        if addr >= win_end {
+            break;
+        }
+        let slice = ((addr - win_base) >> COHERENT_SLICE_SHIFT).min(COHERENT_SLICES - 1);
+        if slice != cur_slice {
+            if cur_count > 0 && cur_slice < COHERENT_SLICES {
+                COHERENT_SLICE_TOUCHES[cur_slice].fetch_add(cur_count, Ordering::Relaxed);
+            }
+            cur_slice = slice;
+            cur_count = 1;
+        } else {
+            cur_count += 1;
+        }
+    }
+    if cur_count > 0 && cur_slice < COHERENT_SLICES {
+        COHERENT_SLICE_TOUCHES[cur_slice].fetch_add(cur_count, Ordering::Relaxed);
+    }
+}
+
+/// Format a periodic hot-slice telemetry line from `counts` (16 × 256 MiB slices), highlighting
+/// the hottest slices and the contiguous 512 MiB pair for `UCL_UMA_DRIVER=mixed`.
+pub(super) fn format_coherent_hot_slices_line(
+    win_idx: usize,
+    win_mb: usize,
+    counts: &[u64; COHERENT_SLICES],
+) -> Option<String> {
+    let total: u64 = counts.iter().copied().sum();
+    if total == 0 {
+        return None;
+    }
+    let mut ranked: Vec<(usize, u64)> = counts
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|&(_, c)| c > 0)
+        .collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let top: Vec<String> = ranked
+        .iter()
+        .take(6)
+        .map(|&(s, c)| {
+            let start_mb = s * 256;
+            let end_mb = (start_mb + 256).min(win_mb.max(start_mb + 256));
+            let pct = c as f64 * 100.0 / total as f64;
+            format!("s{s}[{start_mb}..{end_mb}MB]={pct:.1}%({c})")
+        })
+        .collect();
+    let best_512 = (0..COHERENT_SLICES - 1)
+        .max_by_key(|&s| counts[s].saturating_add(counts[s + 1]))
+        .unwrap_or(0);
+    let pair_sum = counts[best_512].saturating_add(counts[best_512 + 1]);
+    let pair_pct = pair_sum as f64 * 100.0 / total as f64;
+    Some(format!(
+        "coherent window {win_idx} ({win_mb} MB) hot slices (256 MiB, {total} dirty pages): {}; hottest 512 MiB mixed:{}:512 ({pair_pct:.1}%)",
+        top.join(", "),
+        best_512 * 256,
+    ))
+}
+
+/// Take and reset the coherent window hot-slice counters for periodic (~60 s) logging.
+pub(crate) fn coherent_hot_slices_status_line() -> Option<String> {
+    let win_idx = COHERENT_WIN_INDEX.load(Ordering::Relaxed);
+    if win_idx == usize::MAX {
+        return None;
+    }
+    let win_mb = COHERENT_WIN_MB.load(Ordering::Relaxed);
+    let counts: [u64; COHERENT_SLICES] =
+        std::array::from_fn(|i| COHERENT_SLICE_TOUCHES[i].swap(0, Ordering::Relaxed));
+    format_coherent_hot_slices_line(win_idx, win_mb, &counts)
 }
 
 #[cfg(test)]

@@ -1688,6 +1688,7 @@ unsafe fn dispose_resource_final(res: usize, backing: Option<usize>) {
     // lock of this module's and does not wait for the sparse state's.)
     super::sparse::forget_buffer(res);
     super::vram::forget_committed_texture(res);
+    super::vram::forget_retiring_arena_user(res);
     super::placements::gone(res);
     super::small_tex::gone(res);
     super::barrier_groups::forget(res);

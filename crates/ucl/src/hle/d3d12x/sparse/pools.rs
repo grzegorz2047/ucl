@@ -434,6 +434,8 @@ pub(in crate::hle::d3d12x) unsafe fn reclaim_under_pressure_deadline(
         let _held = holding(Holder::Other);
         let Some(s) = g.as_mut() else { return stats };
         let val_at_cutoff = s.value;
+        let pre_done = super::super::real::fence_completed(&s.fence);
+        let _ = s.evict_cold_mirrors_to_cap(pre_done);
         let _ = s.flush_parked_with(None);
         let _ = s.drain_quarantined();
         let done = super::super::real::fence_completed(&s.fence);

@@ -1217,3 +1217,106 @@ fn reclaim_under_pressure_deadline_skips_stalled_fence_wait_when_elapsed() {
         VirtualFree(base as *mut c_void, 0, MEM_RELEASE);
     }
 }
+
+/// Item 2.1: `UCL_VIEW_MIRROR_CAP_MB` parsing/defaulting (tight <= 6 GiB native Windows vs
+/// large > 6 GiB VRAM vs Wine/PS5 vs explicit env overrides).
+#[test]
+fn view_mirror_cap_defaults_and_env_parsing() {
+    const GIB: u64 = 1 << 30;
+    const MIB_TILES: usize = (1 << 20) / TILE;
+
+    // Native Windows tight VRAM (<= 6 GiB, e.g. 5226 MiB or exact 6144 MiB) -> default 512 MiB.
+    assert_eq!(parse_view_mirror_cap_tiles(None, false, Some(5226 << 20)), 512 * MIB_TILES);
+    assert_eq!(parse_view_mirror_cap_tiles(None, false, Some(6 * GIB)), 512 * MIB_TILES);
+    // Large VRAM (> 6 GiB) or unknown budget -> unbounded (0).
+    assert_eq!(parse_view_mirror_cap_tiles(None, false, Some(8 * GIB)), 0);
+    assert_eq!(parse_view_mirror_cap_tiles(None, false, None), 0);
+    assert_eq!(parse_view_mirror_cap_tiles(None, false, Some(0)), 0);
+    // Wine / PS5 -> unbounded (0) even on <= 6 GiB budget.
+    assert_eq!(parse_view_mirror_cap_tiles(None, true, Some(5226 << 20)), 0);
+    // Explicit env overrides work across all environments.
+    assert_eq!(parse_view_mirror_cap_tiles(Some("0"), false, Some(5226 << 20)), 0);
+    assert_eq!(parse_view_mirror_cap_tiles(Some("off"), false, Some(5226 << 20)), 0);
+    assert_eq!(parse_view_mirror_cap_tiles(Some("256"), true, Some(16 * GIB)), 256 * MIB_TILES);
+    assert_eq!(view_mirror_evict_target(512 * MIB_TILES), 448 * MIB_TILES);
+}
+
+/// Item 2.1: Cold LRU mirror eviction trims cold unpinned/GPU-idle mirrors down to ~87.5% of cap
+/// while strictly protecting pinned, aliased, in-flight (`not_before > sparse_done`), current-submit,
+/// and non-mirror (`src == 0`) sparse tiles.
+#[test]
+fn cold_mirror_eviction_respects_lru_pinned_aliased_and_inflight_tiles() {
+    use windows_sys::Win32::System::Memory::MEM_RELEASE;
+    unsafe {
+        let (base, mut s) = test_state_with_reserved(16);
+        // Set cap = 8 tiles -> evict target = 7 tiles (7/8).
+        s.view_mirror_cap = 8;
+        s.diag.submits = 20;
+        let sparse_done = 10u64;
+
+        // 1. Non-mirror title sparse tile (`src == 0`) -> must NEVER be touched.
+        let title_w = base;
+        s.insert_tile(title_w, TileEntry { last_used_submit: 1, not_before: 1, ..TileEntry::with_holes((0, 0), 0) });
+
+        // Insert 12 mirror tiles (`mirrored == 12 > cap == 8`, need to evict 5 down to 7):
+        let mk_mirror = |s: &mut State, idx: usize, last_used: u64, not_before: u64| -> (usize, (u32, u32)) {
+            let w = base + idx * TILE;
+            let c = 0x5000_0000 + idx * TILE;
+            let pool = (1u32, idx as u32);
+            s.link_mirror(w, c);
+            s.insert_tile(
+                w,
+                TileEntry {
+                    src: c,
+                    gen: next_gen(),
+                    not_before,
+                    last_used_submit: last_used,
+                    ..TileEntry::with_holes(pool, 0)
+                },
+            );
+            s.mirrored += 1;
+            (w, pool)
+        };
+
+        // Protected tiles despite old `last_used_submit`:
+        let (w_pinned, p_pinned) = mk_mirror(&mut s, 1, 1, 1);
+        *s.pinned.entry(p_pinned).or_default() += 1;
+
+        let (w_aliased, p_aliased) = mk_mirror(&mut s, 2, 2, 1);
+        s.aliased_tiles.entry(p_aliased).or_default().insert(w_aliased);
+
+        let (w_inflight, _) = mk_mirror(&mut s, 3, 3, sparse_done + 1); // not_before > sparse_done
+        let (w_recent, _) = mk_mirror(&mut s, 4, 19, 1); // last_used >= submits - 1
+        let (w_filling, _) = mk_mirror(&mut s, 5, 4, 1);
+        s.fill.push(w_filling);
+
+        // Cold eligible mirror tiles with distinct LRU ages:
+        let (w_cold_oldest1, _) = mk_mirror(&mut s, 6, 2, 1);
+        let (w_cold_oldest2, _) = mk_mirror(&mut s, 7, 3, 1);
+        let (w_cold_oldest3, _) = mk_mirror(&mut s, 8, 5, 1);
+        let (w_cold_oldest4, _) = mk_mirror(&mut s, 9, 6, 1);
+        let (w_cold_oldest5, _) = mk_mirror(&mut s, 10, 7, 1);
+        let (w_cold_newer1, _) = mk_mirror(&mut s, 11, 12, 1);
+        let (w_cold_newer2, _) = mk_mirror(&mut s, 12, 15, 1);
+
+        assert_eq!(s.mirrored, 12);
+        let evicted = s.evict_cold_mirrors_to_cap(sparse_done);
+        assert_eq!(evicted, 5, "12 mirrored tiles with cap=8 (target=7) must evict 5 coldest eligible tiles");
+        assert_eq!(s.mirrored, 7);
+
+        // All 5 oldest eligible tiles were unlinked and moved to `parked` (for fence-safe quarantine).
+        for w in [w_cold_oldest1, w_cold_oldest2, w_cold_oldest3, w_cold_oldest4, w_cold_oldest5] {
+            assert!(!s.mapped.contains_key(&w), "cold tile {w:#x} must leave mapped");
+            assert!(!s.mirror_src.contains_key(&w), "cold tile {w:#x} must be unlinked");
+            assert!(s.parked.contains_key(&w), "cold tile {w:#x} must enter parked for GPU quarantine");
+        }
+        // Protected & newer tiles MUST remain mapped and untouched.
+        for w in [title_w, w_pinned, w_aliased, w_inflight, w_recent, w_filling, w_cold_newer1, w_cold_newer2] {
+            assert!(s.mapped.contains_key(&w), "protected/newer tile {w:#x} must remain mapped");
+            assert!(!s.parked.contains_key(&w), "protected/newer tile {w:#x} must not be parked");
+        }
+
+        drop(s);
+        VirtualFree(base as *mut c_void, 0, MEM_RELEASE);
+    }
+}

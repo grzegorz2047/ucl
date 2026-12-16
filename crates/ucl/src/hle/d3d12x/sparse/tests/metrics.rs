@@ -298,6 +298,7 @@ fn a_copy_back_does_not_wait_for_the_title_queue() {
             fill_pages: fill_pages(),
             mirrored: 0,
             mirror_cap: mirror_cap(),
+            view_mirror_cap: 0,
             refused: FxHashSet::default(),
             no_memory: None,
             starved: Vec::new(),

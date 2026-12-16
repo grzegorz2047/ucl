@@ -82,7 +82,7 @@ const READBACK_STAGING: usize = 16 << 20;
 /// At 32 KiB, full 4–28 KiB dirty page runs batch through GPU scatter instead of falling back to
 /// individual `CopyBufferRegion` calls (511 chunks max/run << `SCATTER_CHUNKS` << `MAX_CHUNKS`).
 const SCATTER_RUN: usize = 32 << 10;
-const SCATTER_FROM: usize = 16;
+const SCATTER_FROM: usize = 8;
 const SCATTER_CHUNKS: usize = 1 << 16;
 
 const PAGE: usize = 0x1000;
@@ -153,6 +153,9 @@ struct TileEntry {
     /// `STATE` whenever an address receives pool memory or its content is declared new so a queue
     /// whose work ran before the map/clear/fill cannot copy stale pool bytes back into CPU memory.
     not_before: u64,
+    /// `State::diag.submits` stamp when this mirror tile was last created, written, or retargeted,
+    /// used for cold LRU mirror eviction under `UCL_VIEW_MIRROR_CAP_MB`.
+    last_used_submit: u64,
 }
 
 /// `TileEntry::pool` of a tile the title committed that has no video memory yet
@@ -399,7 +402,7 @@ fn next_sent_rev() -> u64 {
 
 impl TileEntry {
     fn with_holes(pool: (u32, u32), holes: u16) -> Self {
-        Self { pool, holes, not_rw: 0, sent: std::array::from_fn(|_| None), src: 0, gen: 0, sent_rev: next_sent_rev(), gpu_written: false, not_before: 0 }
+        Self { pool, holes, not_rw: 0, sent: std::array::from_fn(|_| None), src: 0, gen: 0, sent_rev: next_sent_rev(), gpu_written: false, not_before: 0, last_used_submit: 0 }
     }
 
     #[inline]
@@ -590,6 +593,10 @@ struct State {
     /// tiles over a CPU view with video memory now, and the most there may be (`UCL_MIRROR_MB`)
     mirrored: usize,
     mirror_cap: usize,
+    /// LRU eviction cap for GPU-view mirror tiles (`UCL_VIEW_MIRROR_CAP_MB`, in tiles; `0` = off).
+    /// Unlike `mirror_cap` (hard refusal ceiling), exceeding `view_mirror_cap` evicts cold
+    /// unpinned/GPU-idle LRU mirror tiles down to ~87.5% of the cap via normal `parked` quarantine.
+    view_mirror_cap: usize,
     /// tiles over a CPU view left without video memory for `mirror_cap`, or as none was to be had:
     /// given it once there is room (`retry_refused`), or once their CPU view is written
     refused: FxHashSet<usize>,
@@ -951,6 +958,18 @@ unsafe fn new_state(dev: &ID3D12Device, windows: Vec<(usize, ID3D12Resource)>) -
         fill_pages: fill_pages(),
         mirrored: 0,
         mirror_cap: mirror_cap(),
+        view_mirror_cap: {
+            let cap = view_mirror_cap_for(dev);
+            if cap > 0 {
+                let target = view_mirror_evict_target(cap);
+                crate::xlog_info!(
+                    "sparse: GPU view mirror cap {} MiB ({cap} tiles; LRU evict target {} MiB)",
+                    (cap * TILE) >> 20,
+                    (target * TILE) >> 20,
+                );
+            }
+            cap
+        },
         refused: FxHashSet::default(),
         no_memory: None,
         starved: Vec::new(),

@@ -12,6 +12,8 @@ pub(super) struct Arena<H> {
     pub(super) heap: H,
     /// resources placed in it
     pub(super) users: u32,
+    /// released resources from this arena still held in `late_release` awaiting GPU completion
+    pub(super) retiring_users: u32,
     /// when the last of them went
     pub(super) idle_since: Option<std::time::Instant>,
     pub(super) id: u64,
@@ -176,7 +178,7 @@ impl<H: Clone> Arenas<H> {
         }
         self.next_id += 1;
         let id = self.next_id;
-        self.list.push(Arena { dev, base: va, size, align, heap: heap.clone(), users: 1, idle_since: None, id });
+        self.list.push(Arena { dev, base: va, size, align, heap: heap.clone(), users: 1, retiring_users: 0, idle_since: None, id });
         ((heap, 0, id), None)
     }
 
@@ -191,7 +193,7 @@ impl<H: Clone> Arenas<H> {
         let heap = make(size, align)?;
         self.next_id += 1;
         let id = self.next_id;
-        self.list.push(Arena { dev, base: va, size, align, heap: heap.clone(), users: 1, idle_since: None, id });
+        self.list.push(Arena { dev, base: va, size, align, heap: heap.clone(), users: 1, retiring_users: 0, idle_since: None, id });
         Some((heap, 0, id))
     }
 
@@ -216,6 +218,27 @@ impl<H: Clone> Arenas<H> {
             if a.users == 0 {
                 a.idle_since = Some(now);
             }
+        }
+    }
+
+    /// A resource in arena `id` was released by the title while still held in `late_release`
+    /// awaiting GPU completion: decrement active `users` but keep `retiring_users` non-zero until
+    /// `finish_retire` runs at `late_release::dispose_resource_final`.
+    pub(super) fn begin_retire(&mut self, id: u64, now: std::time::Instant) {
+        if let Some(a) = self.list.iter_mut().find(|a| a.id == id) {
+            a.users = a.users.saturating_sub(1);
+            a.retiring_users = a.retiring_users.saturating_add(1);
+            if a.users == 0 {
+                a.idle_since = Some(now);
+            }
+        }
+    }
+
+    /// Final GPU disposal (`late_release::dispose_resource_final`) of a resource released earlier
+    /// via `begin_retire`.
+    pub(super) fn finish_retire(&mut self, id: u64) {
+        if let Some(a) = self.list.iter_mut().find(|a| a.id == id) {
+            a.retiring_users = a.retiring_users.saturating_sub(1);
         }
     }
 
@@ -244,20 +267,61 @@ unsafe impl Send for Arenas<ID3D12Heap> {}
 pub(super) static ARENAS: Mutex<Arenas<ID3D12Heap>> = Mutex::new(Arenas::new());
 /// resource → its arena's id
 pub(super) static ARENA_OF: Mutex<Option<std::collections::HashMap<usize, u64>>> = Mutex::new(None);
-/// Non-blocking check whether any arena still retained in `ARENAS` (including idle `users == 0`
-/// arenas whose resources may still be awaiting `late_release`) overlaps `[va, va + len)`.
-/// Returns `None` on lock contention so callers fail closed.
-pub(super) fn try_any_live_arena_overlaps_va(va: usize, len: usize) -> Option<bool> {
+/// released arena resources still held in `late_release` → their arena id
+static ARENA_RETIRING: Mutex<Option<std::collections::HashMap<usize, u64>>> = Mutex::new(None);
+static ARENA_RETIRING_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Non-blocking lookup of arena metadata `(arena_id, base, size, users, retiring_users)` for
+/// `resource` or `backing_res`. Returns:
+/// - `None` on lock contention (caller fails closed to `MayAliasBuffer`),
+/// - `Some(None)` if neither handle is in `ARENA_OF`,
+/// - `Some(Some(info))` if backed by an arena (with `info = None` inside if arena id is missing).
+pub(super) fn try_lookup_arena_for_scope(
+    resource: usize,
+    backing_res: usize,
+) -> Option<Option<Option<(u64, usize, usize, u32, u32)>>> {
+    let of_g = ARENA_OF.try_lock().ok()?;
+    let id = of_g.as_ref().and_then(|m| {
+        m.get(&backing_res)
+            .copied()
+            .or_else(|| (resource != backing_res).then(|| m.get(&resource).copied()).flatten())
+    });
+    let Some(id) = id else {
+        return Some(None);
+    };
+    drop(of_g);
+    let arenas_g = ARENAS.try_lock().ok()?;
+    let info = arenas_g
+        .list
+        .iter()
+        .find(|a| a.id == id)
+        .map(|a| (a.id, a.base, a.size, a.users, a.retiring_users));
+    Some(Some(info))
+}
+
+/// Non-blocking check whether any arena still retained in `ARENAS` (other than `exclude_id`,
+/// including idle `users == 0` arenas whose resources may still be awaiting `late_release`)
+/// overlaps `[va, va + len)`. Returns `None` on lock contention so callers fail closed.
+pub(super) fn try_any_other_live_arena_overlaps_va(
+    va: usize,
+    len: usize,
+    exclude_id: Option<u64>,
+) -> Option<bool> {
     if len == 0 {
         return Some(false);
     }
     let end = va.checked_add(len)?;
     let arenas_g = ARENAS.try_lock().ok()?;
-    let overlaps = arenas_g
-        .list
-        .iter()
-        .any(|a| a.size > 0 && a.base < end && va < a.base.saturating_add(a.size));
+    let overlaps = arenas_g.list.iter().any(|a| {
+        exclude_id != Some(a.id) && a.size > 0 && a.base < end && va < a.base.saturating_add(a.size)
+    });
     Some(overlaps)
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(super) fn try_any_live_arena_overlaps_va(va: usize, len: usize) -> Option<bool> {
+    try_any_other_live_arena_overlaps_va(va, len, None)
 }
 /// bytes of every arena made
 pub(super) static MADE_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -608,10 +672,37 @@ pub(in crate::hle::d3d12x) fn forget_for_recycle(resource: usize, held: bool) ->
     }
     let info = forget_pages(resource, held);
     if let Some(id) = ARENA_OF.lock().unwrap().as_mut().and_then(|m| m.remove(&resource)) {
-        ARENAS.lock().unwrap().release(id, std::time::Instant::now());
+        if held {
+            let mut rg = ARENA_RETIRING.lock().unwrap();
+            if rg.get_or_insert_with(std::collections::HashMap::new).insert(resource, id).is_none() {
+                ARENA_RETIRING_COUNT.fetch_add(1, std::sync::atomic::Ordering::Release);
+            }
+            drop(rg);
+            ARENAS.lock().unwrap().begin_retire(id, std::time::Instant::now());
+        } else {
+            ARENAS.lock().unwrap().release(id, std::time::Instant::now());
+        }
     }
     super::super::placements::released(resource);
     info
+}
+
+/// Called by `late_release::dispose_resource_final` once GPU queues are past a held arena resource.
+pub(in crate::hle::d3d12x) fn forget_retiring_arena_user(resource: usize) {
+    if resource == 0 || ARENA_RETIRING_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return;
+    }
+    let id = {
+        let mut rg = ARENA_RETIRING.lock().unwrap();
+        let removed = rg.as_mut().and_then(|m| m.remove(&resource));
+        if removed.is_some() {
+            ARENA_RETIRING_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Release);
+        }
+        removed
+    };
+    if let Some(id) = id {
+        ARENAS.lock().unwrap().finish_retire(id);
+    }
 }
 
 pub(in crate::hle::d3d12x) fn park_recyclable(resource: usize, mut info: RecycleInfo, final_state: u32) {

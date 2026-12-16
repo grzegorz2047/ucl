@@ -122,7 +122,7 @@ use arenas::*;
 pub use arenas::arena_bytes;
 pub(super) use arenas::{
     arena_active_and_slack_bytes_for, retiring_pool_bytes_for, RecycleInfo,
-    drain_recycled, forget_for_recycle, park_recyclable, recycle_ready,
+    drain_recycled, forget_for_recycle, forget_retiring_arena_user, park_recyclable, recycle_ready,
 };
 
 mod tracked_views;
@@ -222,7 +222,7 @@ pub(super) use placement::{
 
 mod retirement;
 use retirement::*;
-pub use retirement::reclaim_by_cause_status_line;
+pub use retirement::{reclaim_by_cause_status_line, reclaim_soft_steps_status_line};
 pub(super) use retirement::{
     BeforeExecuteTiming, begin_before_execute_timing, take_before_execute_timing, forget_queue,
     reclaim_for_soft_budget_refusal_for, reclaim_under_pressure_for, before_execute,
@@ -233,8 +233,10 @@ static PLACED_TEXTURES: super::sharded::Sharded<()> = super::sharded::Sharded::n
 
 /// Tracked VA ranges of committed textures (`CreatePlacedResourceX` / display-target committed
 /// allocations with `va != 0`), removed only at final disposal (`!held` in `res_release` or
-/// `late_release::dispose_resource_final`) so live `PAGES` targets fail closed across overlaps.
-static COMMITTED_VA_RANGES: Mutex<Option<HashMap<usize, (usize, usize)>>> = Mutex::new(None);
+/// `late_release::dispose_resource_final`) so live `PAGES` / arena / committed targets fail closed
+/// across overlaps. Tuple is `(canon_va, clean_span, retiring)` where `retiring` is set when
+/// released with `held == true` and cleared only at `late_release::dispose_resource_final`.
+static COMMITTED_VA_RANGES: Mutex<Option<HashMap<usize, (usize, usize, bool)>>> = Mutex::new(None);
 static COMMITTED_WITH_VA_COUNT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
@@ -250,11 +252,24 @@ pub(super) fn note_committed_texture(resource: usize, va: usize, span: usize) {
         let clean_span = span.max(PAGE);
         let mut g = COMMITTED_VA_RANGES.lock().unwrap();
         let map = g.get_or_insert_with(HashMap::new);
-        if map.insert(resource, (canon_va, clean_span)).is_none() {
+        if map.insert(resource, (canon_va, clean_span, false)).is_none() {
             COMMITTED_WITH_VA_COUNT.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
     } else if COMMITTED_WITH_VA_COUNT.load(std::sync::atomic::Ordering::Acquire) != 0 {
         forget_committed_texture(resource);
+    }
+}
+
+/// Mark a tracked committed texture as retiring while held in `late_release` awaiting GPU
+/// completion: its VA range stays guarded against overlaps until `forget_committed_texture` runs
+/// at `late_release::dispose_resource_final`, while queries on the retiring handle fail closed.
+pub(super) fn mark_committed_texture_retiring(resource: usize) {
+    if resource == 0 || COMMITTED_WITH_VA_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut g = COMMITTED_VA_RANGES.lock().unwrap();
+    if let Some(entry) = g.as_mut().and_then(|m| m.get_mut(&resource)) {
+        entry.2 = true;
     }
 }
 
@@ -268,6 +283,24 @@ pub(super) fn forget_committed_texture(resource: usize) {
     if g.as_mut().and_then(|m| m.remove(&resource)).is_some() {
         COMMITTED_WITH_VA_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Release);
     }
+}
+
+fn try_lookup_committed_texture_va(
+    resource: usize,
+    backing_res: usize,
+) -> Option<Option<(usize, usize, bool)>> {
+    if COMMITTED_WITH_VA_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return Some(None);
+    }
+    let g = COMMITTED_VA_RANGES.try_lock().ok()?;
+    let Some(m) = g.as_ref() else {
+        return Some(None);
+    };
+    let found = m
+        .get(&backing_res)
+        .copied()
+        .or_else(|| (resource != backing_res).then(|| m.get(&resource).copied()).flatten());
+    Some(found)
 }
 
 fn try_any_other_committed_texture_overlaps_va(
@@ -284,7 +317,7 @@ fn try_any_other_committed_texture_overlaps_va(
     let Some(m) = g.as_ref() else {
         return Some(false);
     };
-    let overlaps = m.iter().any(|(&res, &(r_va, r_len))| {
+    let overlaps = m.iter().any(|(&res, &(r_va, r_len, _))| {
         (exclude1 == 0 || res != exclude1)
             && (exclude2 == 0 || res != exclude2)
             && r_len > 0
@@ -292,6 +325,66 @@ fn try_any_other_committed_texture_overlaps_va(
             && va < r_va.saturating_add(r_len)
     });
     Some(overlaps)
+}
+
+/// Non-blocking check whether any mapped `PAGES` tile or bucketed `PAGES` target other than
+/// `exclude1` / `exclude2` overlaps `[va, va + len)`. Returns `None` on lock contention so callers
+/// fail closed to `MayAliasBuffer`.
+fn try_any_other_pages_target_overlaps_va(
+    va: usize,
+    len: usize,
+    exclude1: usize,
+    exclude2: usize,
+) -> Option<bool> {
+    if len == 0 {
+        return Some(false);
+    }
+    let end = va.checked_add(len)?;
+    let devs = pages::PAGES.try_lock().ok()?;
+    let first_pg = va & !(PAGE - 1);
+    let end_pg = end.checked_next_multiple_of(PAGE)?;
+    let page_count = (end_pg - first_pg) / PAGE;
+    for p in devs.values().flatten() {
+        if page_count > 512 {
+            // Very large span: avoid walking > 512 pages inline; if PAGES has any live pages or
+            // targets, conservatively classify as texture-aliased.
+            if !p.pages.is_empty() || !p.targets.is_empty() {
+                return Some(true);
+            }
+            continue;
+        }
+        let mut pg = first_pg;
+        while pg < end_pg {
+            if p.pages.contains_key(&pg) {
+                return Some(true);
+            }
+            pg += PAGE;
+        }
+        if !p.target_va_buckets.is_empty() {
+            const BUCKET_SHIFT: usize = 26; // 64 MiB, matches `Pages::target_va_buckets`
+            let b0 = va >> BUCKET_SHIFT;
+            let b1 = end.saturating_sub(1) >> BUCKET_SHIFT;
+            for b in b0..=b1 {
+                if let Some(keys) = p.target_va_buckets.get(&b) {
+                    for &k in keys {
+                        if (exclude1 != 0 && k == exclude1) || (exclude2 != 0 && k == exclude2) {
+                            continue;
+                        }
+                        if let Some(t) = p.targets.get(&k) {
+                            let t_len = t
+                                .console_bytes
+                                .map_or((t.total as usize).saturating_mul(PAGE), |cb| cb as usize)
+                                .max(PAGE);
+                            if t.va < end && va < t.va.saturating_add(t_len) {
+                                return Some(true);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Some(false)
 }
 
 /// `UCL_TEXTURE_BUDGET_EVICT=1`: retain CPU-side identities for live texture SRVs. This is
@@ -427,56 +520,141 @@ pub(super) fn is_placed_texture(resource: usize) -> bool {
     PLACED_TEXTURES.contains(resource)
 }
 
-/// Conservative, non-blocking check whether canonical texture `resource` is provably unaliased
-/// across all distinct PC `ID3D12Resource` backings:
-/// - Rejects un-canonicalized castable alias handles (`e.alias`), while allowing a canonical
-///   `CastablePrimary` with `has_alias == true` (its castable aliases share ONE single PC
-///   `ID3D12Resource`) so long as its underlying `PAGES` backing has no distinct overlapping PC
-///   resource or physical-page alias/remap.
-/// - Accepts ONLY positively tracked exclusive `PAGES` reserved targets (directly or via a
-///   materialized reserved `DEFERRED` entry): `mapped`, non-empty tiles, zero pending `phys_dirty`
-///   / `mapped_dirty` remaps, `raw_va == t.va`, all pages `users == 1` within `[first, owned_end)`,
-///   and `try_resolve_target_physical_ranges` strictly matching `[(first, owned_end)]`.
-/// - Fails closed (`false`) on `ARENA_OF` arenas and committed textures (whose handle-release
-///   bookkeeping clears before `late_release` retirement), lock contention (`try_lock`),
-///   unmaterialized/committed deferred entries, active `depth_uav` twins, `MapTitlePhysicalPages` /
-///   `PhysBlock` physical-home activity on the target VA or resolved physical ranges, `mirrors`,
-///   overlapping `placements::REGISTRY`, `UMA_BUFFERS`, live/idle `ARENAS`, `COMMITTED_VA_RANGES`,
-///   unknown pointers, title-heap placements, or `small_tex`.
-pub(super) fn texture_is_known_unaliased(resource: usize) -> bool {
+/// Aliasing classification for canonical texture `resource` under `UCL_SCOPED_BARRIERS=1`:
+/// - `Unaliased`: exclusively backed by one PC `ID3D12Resource` (`PAGES` with `users == 1`,
+///   `ARENA_OF` with `users == 1 && retiring_users == 0`, or VA-tracked live committed texture)
+///   with zero overlapping textures, arenas, console buffers, mirrors, or physical-page aliasing.
+/// - `TextureOnlyAlias`: shares physical pages/heaps or VA range strictly with other texture
+///   resources (zero overlapping console buffers, mirrors, or physical-page aliasing). Under
+///   Enhanced Barriers, emits a narrow texture-only `D3D12_GLOBAL_BARRIER` without flushing
+///   `INDEX_INPUT`/`VERTEX_BUFFER`/`CONSTANT_BUFFER`/`INDIRECT`/`RAYTRACING` UMA buffer scopes.
+/// - `MayAliasBuffer`: fail-closed default whenever any console buffer, mirror, physical-page
+///   alias, castable alias handle, `depth_uav` twin, unmaterialized deferred entry, untracked
+///   resource, retiring handle, or lock contention (`try_lock`) could exist.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TexAliasScope {
+    Unaliased,
+    TextureOnlyAlias,
+    MayAliasBuffer,
+}
+
+impl TexAliasScope {
+    #[inline]
+    fn combine(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::MayAliasBuffer, _) | (_, Self::MayAliasBuffer) => Self::MayAliasBuffer,
+            (Self::TextureOnlyAlias, _) | (_, Self::TextureOnlyAlias) => Self::TextureOnlyAlias,
+            (Self::Unaliased, Self::Unaliased) => Self::Unaliased,
+        }
+    }
+}
+
+/// Non-blocking, strictly fail-closed aliasing classification for canonical texture `resource`.
+pub(crate) fn texture_alias_scope(resource: usize) -> TexAliasScope {
     if resource == 0 {
-        return false;
+        return TexAliasScope::MayAliasBuffer;
     }
     if castable_alias::try_is_castable_alias(resource).unwrap_or(true) {
-        return false;
+        return TexAliasScope::MayAliasBuffer;
     }
     let backing_res = match deferred::try_resolve_deferred_for_unaliased(resource) {
         Some(None) => resource,
         Some(Some(real_raw)) => {
             if castable_alias::try_is_castable_alias(real_raw).unwrap_or(true) {
-                return false;
+                return TexAliasScope::MayAliasBuffer;
             }
             real_raw
         }
-        None => return false,
+        None => return TexAliasScope::MayAliasBuffer,
     };
     if super::depth_uav::any()
         && (super::depth_uav::try_has_twin_nonblocking(resource).unwrap_or(true)
             || (backing_res != resource
                 && super::depth_uav::try_has_twin_nonblocking(backing_res).unwrap_or(true)))
     {
-        return false;
+        return TexAliasScope::MayAliasBuffer;
     }
 
-    match arenas::ARENA_OF.try_lock() {
-        Ok(g) => {
-            if g.as_ref().is_some_and(|m| m.contains_key(&backing_res) || m.contains_key(&resource)) {
-                return false;
+    let check_span = |s_va: usize,
+                      s_len: usize,
+                      exclude_arena_id: Option<u64>,
+                      check_pages_overlap: bool|
+     -> TexAliasScope {
+        let Some(s_end) = s_va.checked_add(s_len) else {
+            return TexAliasScope::MayAliasBuffer;
+        };
+        // Buffer, mirror, and physical-page aliasing hazards always fail closed to `MayAliasBuffer`.
+        if crate::hle::kernelx::mirrors::blocks_scoped_barrier(s_va, s_len) {
+            return TexAliasScope::MayAliasBuffer;
+        }
+        if super::real::try_any_console_buffer_overlaps_va(s_va, s_len).unwrap_or(true) {
+            return TexAliasScope::MayAliasBuffer;
+        }
+        if crate::hle::kernelx::try_range_has_physical_alias_activity(s_va, s_end) != Some(false) {
+            return TexAliasScope::MayAliasBuffer;
+        }
+        // Remaining overlap registries track textures only; lock contention still fails closed.
+        let mut tex_aliased = false;
+        match super::placements::try_any_other_placement_overlaps_va(s_va, s_len, resource, backing_res) {
+            Some(true) => tex_aliased = true,
+            Some(false) => {}
+            None => return TexAliasScope::MayAliasBuffer,
+        }
+        match arenas::try_any_other_live_arena_overlaps_va(s_va, s_len, exclude_arena_id) {
+            Some(true) => tex_aliased = true,
+            Some(false) => {}
+            None => return TexAliasScope::MayAliasBuffer,
+        }
+        match try_any_other_committed_texture_overlaps_va(s_va, s_len, resource, backing_res) {
+            Some(true) => tex_aliased = true,
+            Some(false) => {}
+            None => return TexAliasScope::MayAliasBuffer,
+        }
+        if check_pages_overlap {
+            match try_any_other_pages_target_overlaps_va(s_va, s_len, resource, backing_res) {
+                Some(true) => tex_aliased = true,
+                Some(false) => {}
+                None => return TexAliasScope::MayAliasBuffer,
             }
         }
-        Err(_) => return false,
+        if tex_aliased {
+            TexAliasScope::TextureOnlyAlias
+        } else {
+            TexAliasScope::Unaliased
+        }
+    };
+
+    // 1. `ARENA_OF` non-tiled textures: fail closed on lock contention, missing arena, or `users == 0`.
+    match arenas::try_lookup_arena_for_scope(resource, backing_res) {
+        None => return TexAliasScope::MayAliasBuffer,
+        Some(Some(None)) => return TexAliasScope::MayAliasBuffer,
+        Some(Some(Some((arena_id, base, size, users, retiring_users)))) => {
+            if users == 0 || size == 0 {
+                return TexAliasScope::MayAliasBuffer;
+            }
+            let mut scope = check_span(base, size, Some(arena_id), true);
+            if scope == TexAliasScope::MayAliasBuffer {
+                return TexAliasScope::MayAliasBuffer;
+            }
+            if let Some(Some((c_va, c_len))) = super::placements::try_placement_va(backing_res) {
+                if c_va != base || c_len > size {
+                    scope = scope.combine(check_span(c_va, c_len.max(size), Some(arena_id), true));
+                }
+            }
+            if scope == TexAliasScope::MayAliasBuffer {
+                return TexAliasScope::MayAliasBuffer;
+            }
+            return if users == 1 && retiring_users == 0 && scope == TexAliasScope::Unaliased {
+                TexAliasScope::Unaliased
+            } else {
+                TexAliasScope::TextureOnlyAlias
+            };
+        }
+        Some(None) => {}
     }
 
+    // 2. `PAGES` reserved tiled textures (`users == 1` -> `Unaliased`, `users > 1` strictly texture
+    //    co-users -> `TextureOnlyAlias` when zero buffer/mirror/physical-alias hazards exist).
     struct PagesBackingInfo {
         va: usize,
         console_bytes: Option<u64>,
@@ -484,62 +662,96 @@ pub(super) fn texture_is_known_unaliased(resource: usize) -> bool {
         span: usize,
         first: usize,
         owned_end: usize,
+        shared_page: bool,
     }
 
     let info = {
-        let Ok(devs) = pages::PAGES.try_lock() else { return false };
+        let Ok(devs) = pages::PAGES.try_lock() else {
+            return TexAliasScope::MayAliasBuffer;
+        };
         let mut found = None;
         for slot in devs.values() {
             let Some(p) = slot.as_ref() else { continue };
             let Some(t) = p.targets.get(&backing_res) else { continue };
             if !t.mapped || p.mapped_dirty.contains(&backing_res) {
-                return false;
+                return TexAliasScope::MayAliasBuffer;
             }
             if p.alias_meta
                 .get(&backing_res)
                 .is_some_and(|m| m.phys_dirty || m.raw_va != t.va)
             {
-                return false;
+                return TexAliasScope::MayAliasBuffer;
             }
             let Some((first, own)) = owned_pages(t.va, t.console_bytes, t.total as usize) else {
-                return false;
+                return TexAliasScope::MayAliasBuffer;
             };
             if own == 0 || first != t.va {
-                return false;
+                return TexAliasScope::MayAliasBuffer;
             }
             let Some(owned_end) = own.checked_mul(PAGE).and_then(|bytes| first.checked_add(bytes)) else {
-                return false;
+                return TexAliasScope::MayAliasBuffer;
             };
             let mut any_tile = !t.used.is_empty() || !t.used_extra.is_empty();
-            if t.used
-                .iter()
-                .any(|&pk| pk < first || pk >= owned_end || p.pages.get(&pk).is_none_or(|pg| pg.users != 1))
-            {
-                return false;
+            let mut shared_page = false;
+            for &pk in &t.used {
+                if pk < first || pk >= owned_end {
+                    return TexAliasScope::MayAliasBuffer;
+                }
+                let Some(pg) = p.pages.get(&pk) else {
+                    return TexAliasScope::MayAliasBuffer;
+                };
+                if pg.users == 0 {
+                    return TexAliasScope::MayAliasBuffer;
+                }
+                if pg.users > 1 {
+                    shared_page = true;
+                }
             }
-            if t.used_extra
-                .iter()
-                .any(|ek| p.extra_pages.get(ek).is_none_or(|pg| pg.users != 1))
-            {
-                return false;
+            for ek in &t.used_extra {
+                let Some(pg) = p.extra_pages.get(ek) else {
+                    return TexAliasScope::MayAliasBuffer;
+                };
+                if pg.users == 0 {
+                    return TexAliasScope::MayAliasBuffer;
+                }
+                if pg.users > 1 {
+                    shared_page = true;
+                }
             }
             if let Some(lv) = &t.levels {
                 for (u, ue) in &lv.group_tiles {
                     if !u.is_empty() || !ue.is_empty() {
                         any_tile = true;
                     }
-                    if u.iter()
-                        .any(|&pk| pk < first || pk >= owned_end || p.pages.get(&pk).is_none_or(|pg| pg.users != 1))
-                    {
-                        return false;
+                    for &pk in u {
+                        if pk < first || pk >= owned_end {
+                            return TexAliasScope::MayAliasBuffer;
+                        }
+                        let Some(pg) = p.pages.get(&pk) else {
+                            return TexAliasScope::MayAliasBuffer;
+                        };
+                        if pg.users == 0 {
+                            return TexAliasScope::MayAliasBuffer;
+                        }
+                        if pg.users > 1 {
+                            shared_page = true;
+                        }
                     }
-                    if ue.iter().any(|ek| p.extra_pages.get(ek).is_none_or(|pg| pg.users != 1)) {
-                        return false;
+                    for ek in ue {
+                        let Some(pg) = p.extra_pages.get(ek) else {
+                            return TexAliasScope::MayAliasBuffer;
+                        };
+                        if pg.users == 0 {
+                            return TexAliasScope::MayAliasBuffer;
+                        }
+                        if pg.users > 1 {
+                            shared_page = true;
+                        }
                     }
                 }
             }
             if !any_tile {
-                return false;
+                return TexAliasScope::MayAliasBuffer;
             }
             let span = t
                 .console_bytes
@@ -552,73 +764,75 @@ pub(super) fn texture_is_known_unaliased(resource: usize) -> bool {
                 span,
                 first,
                 owned_end,
+                shared_page,
             });
             break;
         }
         found
     };
 
-    let Some(info) = info else {
-        return false;
-    };
-    let Some(phys_ranges) =
-        try_resolve_target_physical_ranges(info.va, info.va, info.console_bytes, info.total)
-    else {
-        return false;
-    };
-    if phys_ranges.as_slice() != [(info.first, info.owned_end)] {
-        return false;
+    if let Some(info) = info {
+        let Some(phys_ranges) =
+            try_resolve_target_physical_ranges(info.va, info.va, info.console_bytes, info.total)
+        else {
+            return TexAliasScope::MayAliasBuffer;
+        };
+        if phys_ranges.as_slice() != [(info.first, info.owned_end)] {
+            return TexAliasScope::MayAliasBuffer;
+        }
+
+        let canon_span = match super::placements::try_placement_va(backing_res) {
+            Some(Some(s)) => Some(s),
+            Some(None) if resource != backing_res => match super::placements::try_placement_va(resource) {
+                Some(s) => s,
+                None => return TexAliasScope::MayAliasBuffer,
+            },
+            Some(None) => None,
+            None => return TexAliasScope::MayAliasBuffer,
+        };
+        let mut scope = check_span(info.va, info.span, None, false);
+        if scope == TexAliasScope::MayAliasBuffer {
+            return TexAliasScope::MayAliasBuffer;
+        }
+        for &(p_va, p_end) in &phys_ranges {
+            let p_len = p_end.saturating_sub(p_va);
+            if p_va != info.va || p_len != info.span {
+                scope = scope.combine(check_span(p_va, p_len, None, false));
+                if scope == TexAliasScope::MayAliasBuffer {
+                    return TexAliasScope::MayAliasBuffer;
+                }
+            }
+        }
+        if let Some((c_va, c_len)) = canon_span {
+            if c_va != info.va || c_len > info.span {
+                scope = scope.combine(check_span(c_va, c_len.max(info.span), None, false));
+                if scope == TexAliasScope::MayAliasBuffer {
+                    return TexAliasScope::MayAliasBuffer;
+                }
+            }
+        }
+        return if info.shared_page {
+            scope.combine(TexAliasScope::TextureOnlyAlias)
+        } else {
+            scope
+        };
     }
 
-    let canon_span = match super::placements::try_placement_va(backing_res) {
-        Some(Some(s)) => Some(s),
-        Some(None) if resource != backing_res => match super::placements::try_placement_va(resource) {
-            Some(s) => s,
-            None => return false,
-        },
-        Some(None) => None,
-        None => return false,
-    };
-    let check_span = |s_va: usize, s_len: usize| -> bool {
-        let Some(s_end) = s_va.checked_add(s_len) else {
-            return false;
-        };
-        if crate::hle::kernelx::mirrors::blocks_scoped_barrier(s_va, s_len) {
-            return false;
+    // 3. Committed textures with a tracked console VA range (`COMMITTED_VA_RANGES`), guarded across
+    //    `late_release` until `dispose_resource_final` removes them. Untracked (`va == 0`) or
+    //    retiring committed textures fail closed to `MayAliasBuffer`.
+    match try_lookup_committed_texture_va(resource, backing_res) {
+        Some(Some((c_va, c_len, false))) if c_va != 0 && c_len > 0 => {
+            check_span(c_va, c_len, None, true)
         }
-        if super::placements::try_any_other_placement_overlaps_va(s_va, s_len, resource, backing_res)
-            .unwrap_or(true)
-        {
-            return false;
-        }
-        if super::real::try_any_console_buffer_overlaps_va(s_va, s_len).unwrap_or(true) {
-            return false;
-        }
-        if arenas::try_any_live_arena_overlaps_va(s_va, s_len).unwrap_or(true) {
-            return false;
-        }
-        if try_any_other_committed_texture_overlaps_va(s_va, s_len, resource, backing_res)
-            .unwrap_or(true)
-        {
-            return false;
-        }
-        crate::hle::kernelx::try_range_has_physical_alias_activity(s_va, s_end) == Some(false)
-    };
-    if !check_span(info.va, info.span) {
-        return false;
+        _ => TexAliasScope::MayAliasBuffer,
     }
-    for &(p_va, p_end) in &phys_ranges {
-        let p_len = p_end.saturating_sub(p_va);
-        if (p_va != info.va || p_len != info.span) && !check_span(p_va, p_len) {
-            return false;
-        }
-    }
-    if let Some((c_va, c_len)) = canon_span {
-        if (c_va != info.va || c_len > info.span) && !check_span(c_va, c_len.max(info.span)) {
-            return false;
-        }
-    }
-    true
+}
+
+/// Conservative, non-blocking check whether canonical texture `resource` is provably unaliased
+/// across all distinct PC `ID3D12Resource` backings.
+pub(super) fn texture_is_known_unaliased(resource: usize) -> bool {
+    matches!(texture_alias_scope(resource), TexAliasScope::Unaliased)
 }
 
 #[cfg(test)]
@@ -730,6 +944,7 @@ pub(super) unsafe fn register_test_page_target_for_unaliased(
         placeholder_heap: None,
         placeholder_size_cache: std::collections::HashMap::new(),
         pool_pages: 1,
+        target_slack_cap_bytes: 0,
         sampled_min_bytes: PAGE as u64,
         last_reclaim: std::time::Instant::now(),
         pools: PoolHeaps::new(),

@@ -2911,12 +2911,23 @@ pub(super) struct SmallRun {
     pub(super) cpu_src: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CapturedCopySpan {
+    src_off: usize,
+    dst_off: usize,
+    len: usize,
+}
+
 #[derive(Default)]
 pub(super) struct CopyHashScratch {
     /// `(from_job, to_job, piece_bytes)` ranges for parallel staging / copy+hash workers.
     pieces: Vec<(usize, usize, usize)>,
     outs: Vec<PieceHashes>,
     cap_hash_runs: Vec<HashRun>,
+    /// Coalesced contiguous `(src_off, dst_off, len)` staging-ring bursts built by
+    /// `run_captured_copies` (merges adjacent small runs without ever bridging clean 64B gaps in
+    /// GPU destination memory).
+    cap_copy_spans: Vec<CapturedCopySpan>,
 }
 
 #[derive(Default)]
@@ -2993,6 +3004,7 @@ impl UploadScratch {
         self.pages.clear();
         self.copy_hash.pieces.clear();
         self.copy_hash.cap_hash_runs.clear();
+        self.copy_hash.cap_copy_spans.clear();
         self.trim_capture_retention();
     }
 }
@@ -3354,9 +3366,84 @@ fn partition_job_pieces(jobs: &[UploadCopyJob], total: usize, pieces: &mut Vec<(
     pieces.len()
 }
 
-/// Stage captured single-pass bytes directly from `cap.bytes` into write-combined `staging` and
-/// emit merged `HashRun` spans into `scratch.cap_hash_runs` (zero re-reads from title memory and
-/// zero second hash pass).
+/// Coalesce adjacent captured staging copies whose source offsets in `cap.bytes`
+/// (`job.cap_chunk * CHUNK`) AND destination offsets in write-combined `staging` (`job.off`) are
+/// both strictly contiguous.
+///
+/// Safety: clean 64-byte gaps inside dirty 4 KiB pages are NEVER bridged or uploaded to GPU
+/// memory (`places` still writes each run's exact GPU address), because GPU shaders can write
+/// neighboring 64-byte chunks within the same 4 KiB page. Coalescing operates strictly on
+/// already-captured contiguous staging payloads, turning thousands of tiny 64B–560B WC `memcpy`s
+/// into linear streaming bursts per scatter piece.
+fn coalesce_captured_copy_spans(jobs: &[UploadCopyJob], out: &mut Vec<CapturedCopySpan>) {
+    out.clear();
+    for &job in jobs {
+        let src_off = job.cap_chunk * CHUNK;
+        let dst_off = job.off;
+        let len = job.n;
+        if let Some(last) = out.last_mut() {
+            if last.src_off + last.len == src_off && last.dst_off + last.len == dst_off {
+                last.len += len;
+                continue;
+            }
+        }
+        out.push(CapturedCopySpan { src_off, dst_off, len });
+    }
+}
+
+/// Partition `spans` into balanced `(from_span, to_span, bytes)` slices for parallel WC staging.
+/// When a single coalesced span is large (`>= 512 KiB`), splits it into 64 KiB-aligned sub-spans
+/// in `spans` first so parallel workers still saturate write-combined staging bandwidth.
+fn partition_captured_spans(
+    spans: &mut Vec<CapturedCopySpan>,
+    total: usize,
+    pieces: &mut Vec<(usize, usize, usize)>,
+) -> usize {
+    const MIN_PIECE_BYTES: usize = 64 << 10;
+    pieces.clear();
+    if spans.is_empty() || total < MIN_PIECE_BYTES * 2 {
+        return 1;
+    }
+    const MAX_PIECES: usize = 8;
+    let want = (total / MIN_PIECE_BYTES).min(MAX_PIECES);
+    if want <= 1 {
+        return 1;
+    }
+    let target = total.div_ceil(want).max(MIN_PIECE_BYTES).next_multiple_of(CHUNK);
+    if spans.iter().any(|s| s.len > target) {
+        let orig = std::mem::take(spans);
+        spans.reserve(orig.len() + want);
+        for mut sp in orig {
+            while sp.len > target {
+                spans.push(CapturedCopySpan { src_off: sp.src_off, dst_off: sp.dst_off, len: target });
+                sp.src_off += target;
+                sp.dst_off += target;
+                sp.len -= target;
+            }
+            if sp.len > 0 {
+                spans.push(sp);
+            }
+        }
+    }
+    let mut from = 0usize;
+    let mut bytes = 0usize;
+    for (idx, sp) in spans.iter().enumerate() {
+        bytes += sp.len;
+        if bytes >= target && pieces.len() + 1 < want && idx + 1 < spans.len() {
+            pieces.push((from, idx + 1, bytes));
+            from = idx + 1;
+            bytes = 0;
+        }
+    }
+    if from < spans.len() {
+        pieces.push((from, spans.len(), bytes));
+    }
+    pieces.len()
+}
+
+/// Stage captured single-pass bytes directly from `cap.bytes` into write-combined `staging` (after
+/// coalescing contiguous `(cap.bytes, staging)` runs into bulk bursts) and emit merged `HashRun`
+/// spans into `scratch.cap_hash_runs` (zero re-reads from title memory and zero second hash pass).
 unsafe fn run_captured_copies(
     jobs: &mut Vec<UploadCopyJob>,
     cap: &ScanCapture,
@@ -3365,6 +3452,7 @@ unsafe fn run_captured_copies(
 ) {
     const SHARE_FROM_BYTES: usize = 512 << 10;
     scratch.cap_hash_runs.clear();
+    scratch.cap_copy_spans.clear();
     if jobs.is_empty() {
         return;
     }
@@ -3383,26 +3471,29 @@ unsafe fn run_captured_copies(
         }
         scratch.cap_hash_runs.push(HashRun { at: job.at, start, count });
     }
+    coalesce_captured_copy_spans(jobs, &mut scratch.cap_copy_spans);
     let src_base = cap.bytes.as_ptr();
-    if total < SHARE_FROM_BYTES || jobs.len() < 2 || partition_job_pieces(jobs, total, &mut scratch.pieces) <= 1 {
-        for &job in jobs.iter() {
-            std::ptr::copy_nonoverlapping(src_base.add(job.cap_chunk * CHUNK), staging.add(job.off), job.n);
+    if total < SHARE_FROM_BYTES
+        || partition_captured_spans(&mut scratch.cap_copy_spans, total, &mut scratch.pieces) <= 1
+    {
+        for &sp in scratch.cap_copy_spans.iter() {
+            std::ptr::copy_nonoverlapping(src_base.add(sp.src_off), staging.add(sp.dst_off), sp.len);
         }
         jobs.clear();
         return;
     }
     struct Ptr(*const u8, *mut u8);
-    // SAFETY: `cap.bytes` is shared immutable for the call duration and `jobs` write disjoint
-    // intervals in `staging`.
+    // SAFETY: `cap.bytes` is shared immutable for the call duration and `cap_copy_spans` write
+    // disjoint intervals in `staging`.
     unsafe impl Sync for Ptr {}
     let ptrs = Ptr(src_base, staging);
-    let list: &[UploadCopyJob] = jobs;
+    let list: &[CapturedCopySpan] = &scratch.cap_copy_spans;
     let pieces: &[(usize, usize, usize)] = &scratch.pieces;
     super::super::worker_pool::run(pieces.len(), &|k| {
         let ptrs = &ptrs;
         let (start, end, _) = pieces[k];
-        for &job in &list[start..end] {
-            std::ptr::copy_nonoverlapping(ptrs.0.add(job.cap_chunk * CHUNK), ptrs.1.add(job.off), job.n);
+        for &sp in &list[start..end] {
+            std::ptr::copy_nonoverlapping(ptrs.0.add(sp.src_off), ptrs.1.add(sp.dst_off), sp.len);
         }
     });
     jobs.clear();
@@ -3722,6 +3813,7 @@ mod upload_hash_tests {
                 gpu_written: false,
                 not_before: 0,
                 sent_rev: 0,
+                last_used_submit: 0,
             },
         );
         // Page 0: all ZERO_HASH updates on `None` slot -> must remain `None` (no Box allocation).
@@ -4632,5 +4724,75 @@ mod upload_hash_tests {
             "retained capture capacity after idle submit must be <= 4 MiB (got {})",
             scratch.capture_retained_bytes()
         );
+    }
+
+    /// Item 4.1: Coalescing contiguous captured staging copies merges hundreds of tiny scatter
+    /// payloads into bulk linear copies while keeping disjoint staging ranges separate and NEVER
+    /// bridging clean 64-byte gaps in GPU destination addresses.
+    #[test]
+    fn captured_staging_copy_coalescing_merges_contiguous_payloads_without_bridging_gpu_gaps() {
+        let mut cap = ScanCapture::default();
+        // 32 non-adjacent 64B dirty chunks in GPU memory (separated by clean 64B gaps, e.g.
+        // GPU-written counters) packed contiguously into `cap.bytes` and `staging`.
+        let mut jobs = Vec::new();
+        let mut expected_staging = vec![0xAAu8; 4096];
+        let mut staging = vec![0xAAu8; 4096];
+        let piece0_dst_base = 128usize;
+        for k in 0..24usize {
+            let chunk_bytes: [u8; CHUNK] = std::array::from_fn(|j| ((k * 37 + j * 13) ^ 0x5C) as u8);
+            cap.bytes.extend_from_slice(&chunk_bytes);
+            cap.hashes.push(chunk_hash(&chunk_bytes));
+            let dst_off = piece0_dst_base + k * CHUNK;
+            expected_staging[dst_off..dst_off + CHUNK].copy_from_slice(&chunk_bytes);
+            // GPU address skips every odd 64B chunk (`2 * CHUNK` stride) -> clean 64B gaps!
+            jobs.push(UploadCopyJob {
+                at: 0x200_0000 + k * 2 * CHUNK,
+                src: 0,
+                off: dst_off,
+                n: CHUNK,
+                cap_chunk: k,
+            });
+        }
+        // Second scatter piece starts at a disjoint staging offset (leaving a gap at [1664..2048)).
+        let piece1_dst_base = 2048usize;
+        for k in 0..8usize {
+            let cap_idx = 24 + k;
+            let chunk_bytes: [u8; CHUNK] = std::array::from_fn(|j| ((cap_idx * 41 + j * 7) ^ 0xA3) as u8);
+            cap.bytes.extend_from_slice(&chunk_bytes);
+            cap.hashes.push(chunk_hash(&chunk_bytes));
+            let dst_off = piece1_dst_base + k * CHUNK;
+            expected_staging[dst_off..dst_off + CHUNK].copy_from_slice(&chunk_bytes);
+            jobs.push(UploadCopyJob {
+                at: 0x201_0000 + k * 2 * CHUNK,
+                src: 0,
+                off: dst_off,
+                n: CHUNK,
+                cap_chunk: cap_idx,
+            });
+        }
+
+        let mut spans = Vec::new();
+        coalesce_captured_copy_spans(&jobs, &mut spans);
+        assert_eq!(
+            spans,
+            vec![
+                CapturedCopySpan { src_off: 0, dst_off: piece0_dst_base, len: 24 * CHUNK },
+                CapturedCopySpan { src_off: 24 * CHUNK, dst_off: piece1_dst_base, len: 8 * CHUNK },
+            ],
+            "32 small jobs across 2 scatter pieces must coalesce into exactly 2 bulk staging copies"
+        );
+
+        let mut scratch = CopyHashScratch::default();
+        unsafe {
+            run_captured_copies(&mut jobs, &cap, staging.as_mut_ptr(), &mut scratch);
+        }
+        assert!(jobs.is_empty());
+        assert_eq!(staging, expected_staging, "staging bytes and untouched gaps must match identically");
+        // Hash runs stay exact per-chunk (`2 * CHUNK` stride means 32 distinct HashRuns -> zero clean gaps bridged!).
+        assert_eq!(scratch.cap_hash_runs.len(), 32);
+        for (i, hr) in scratch.cap_hash_runs.iter().enumerate() {
+            assert_eq!(hr.count, 1);
+            assert_eq!(hr.start, i);
+        }
     }
 }
