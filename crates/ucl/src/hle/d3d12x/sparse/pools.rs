@@ -2,13 +2,461 @@
 
 use super::*;
 
+/// Default minimum percentage of free tiles in an `L1` sparse pool (`>= 75%` free, i.e.
+/// `>= 48` of `64` tiles free / `<= 16` live tiles remaining) before draining compaction compacts
+/// its remaining live tiles into another partially-full `L1` pool (or `L0` if cold) so the entire
+/// 4 MiB `L1` heap returns to the OS (`UCL_SPARSE_DRAIN_FREE_PCT`, default `75`).
+pub(super) const SPARSE_DRAIN_FREE_PCT_DEFAULT: usize = 75;
+
+/// Default minimum submit age since `TileEntry::last_used_submit` before a non-GPU-written `L1`
+/// sparse tile is considered cold for lossless `L1 -> L0` migration
+/// (`UCL_SPARSE_MIGRATE_COLD_SUBMITS`, default `32`).
+pub(super) const SPARSE_MIGRATE_COLD_SUBMITS_DEFAULT: u64 = 32;
+
+/// Maximum tiles compacted or migrated during a single title submit pass (4 MiB = 1 pool).
+pub(super) const SPARSE_MIGRATE_SUBMIT_BATCH_MAX: usize = POOL_TILES as usize;
+
+/// Maximum tiles compacted or migrated during a background pressure reclaim pass (16 MiB = 4 pools).
+const SPARSE_MIGRATE_RECLAIM_BATCH_MAX: usize = (POOL_TILES as usize) * 4;
+
+/// Minimum submits between periodic compaction/migration arm scans on title submits.
+pub(super) const SPARSE_COMPACT_SUBMIT_CADENCE: u64 = 4;
+
+/// Maximum wall time an armed Phase-1 migration checkpoint stays alive before expiring cleanly.
+const PENDING_MIGRATION_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
+pub(super) fn parse_sparse_compact_enabled(raw: Option<&str>, vram_compact: bool) -> bool {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") => false,
+        Some(_) => true,
+        None => vram_compact,
+    }
+}
+
+pub(super) fn parse_sparse_drain_free_pct(raw: Option<&str>) -> usize {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return SPARSE_DRAIN_FREE_PCT_DEFAULT;
+    };
+    match s.parse::<usize>() {
+        Ok(0) | Err(_) => SPARSE_DRAIN_FREE_PCT_DEFAULT,
+        Ok(pct) => pct.min(99),
+    }
+}
+
+pub(super) fn parse_sparse_l0_migrate_enabled(raw: Option<&str>, vram_compact: bool) -> bool {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") => false,
+        Some(_) => true,
+        None => vram_compact,
+    }
+}
+
+pub(super) fn parse_sparse_migrate_cold_submits(raw: Option<&str>) -> u64 {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return SPARSE_MIGRATE_COLD_SUBMITS_DEFAULT;
+    };
+    s.parse::<u64>().unwrap_or(SPARSE_MIGRATE_COLD_SUBMITS_DEFAULT)
+}
+
+fn sparse_compact_env_override() -> Option<bool> {
+    static ENV: OnceLock<Option<bool>> = OnceLock::new();
+    *ENV.get_or_init(|| {
+        let raw = std::env::var("UCL_SPARSE_COMPACT").ok()?;
+        let s = raw.trim();
+        if s.is_empty() {
+            return None;
+        }
+        Some(parse_sparse_compact_enabled(Some(s), true))
+    })
+}
+
+pub(super) fn sparse_compact_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(ov) = TEST_SPARSE_COMPACT_OVERRIDE.with(|c| c.get()) {
+        return ov;
+    }
+    sparse_compact_env_override().unwrap_or_else(super::super::vram::compact_enabled)
+}
+
+pub(super) fn sparse_drain_free_pct() -> usize {
+    static PCT: OnceLock<usize> = OnceLock::new();
+    *PCT.get_or_init(|| {
+        let raw = std::env::var("UCL_SPARSE_DRAIN_FREE_PCT").ok();
+        parse_sparse_drain_free_pct(raw.as_deref())
+    })
+}
+
+fn sparse_l0_migrate_env_override() -> Option<bool> {
+    static ENV: OnceLock<Option<bool>> = OnceLock::new();
+    *ENV.get_or_init(|| {
+        let raw = std::env::var("UCL_SPARSE_L0_MIGRATE").ok()?;
+        let s = raw.trim();
+        if s.is_empty() {
+            return None;
+        }
+        Some(parse_sparse_l0_migrate_enabled(Some(s), true))
+    })
+}
+
+pub(super) fn sparse_l0_migrate_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(ov) = TEST_SPARSE_L0_MIGRATE_OVERRIDE.with(|c| c.get()) {
+        return ov;
+    }
+    sparse_l0_migrate_env_override().unwrap_or_else(super::super::vram::compact_enabled)
+}
+
+pub(super) fn sparse_migrate_cold_submits() -> u64 {
+    #[cfg(test)]
+    if let Some(ov) = TEST_SPARSE_COLD_SUBMITS_OVERRIDE.with(|c| c.get()) {
+        return ov;
+    }
+    static AGE: OnceLock<u64> = OnceLock::new();
+    *AGE.get_or_init(|| {
+        let raw = std::env::var("UCL_SPARSE_MIGRATE_COLD_SUBMITS").ok();
+        parse_sparse_migrate_cold_submits(raw.as_deref())
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_SPARSE_COMPACT_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(super) static TEST_SPARSE_L0_MIGRATE_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(super) static TEST_SPARSE_COLD_SUBMITS_OVERRIDE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    pub(super) static TEST_ALLOW_L0_MIGRATE_HEAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Memory pool tier of a 4 MiB sparse tile pool heap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PoolTier {
+    L1,
+    L0,
+}
+
+/// Snapshot of one candidate tile armed in Phase 1 awaiting prior GPU work completion before
+/// Phase 2 copies its bytes and atomically remaps its window VA.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ArmedMigrationTile {
+    pub(super) va: usize,
+    pub(super) src_tile: (u32, u32),
+    pub(super) sent_rev: u64,
+    pub(super) gen: u32,
+    pub(super) holes: u16,
+    pub(super) last_used_submit: u64,
+    pub(super) gpu_written: bool,
+    pub(super) to_l0: bool,
+}
+
+/// Whole-pool migration/compaction plan: all tiles in `tiles` belong to `src_heap`. If ANY tile
+/// changes or becomes unmovable before Phase 2 commits, the entire pool is skipped fail-closed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ArmedPoolPlan {
+    pub(super) src_heap: u32,
+    pub(super) armed_free_tiles: usize,
+    pub(super) tiles: Vec<ArmedMigrationTile>,
+}
+
+/// Pure per-pool candidate summary consumed by `select_pool_compaction_and_migration_plans`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PoolCandidateSummary {
+    pub(super) heap: u32,
+    pub(super) free_tiles: usize,
+    pub(super) unmovable_tiles: usize,
+    pub(super) cold_tiles: Vec<ArmedMigrationTile>,
+    pub(super) warm_tiles: Vec<ArmedMigrationTile>,
+}
+
+/// Phase-1 armed compaction/migration batch waiting for all active/retiring title queues that
+/// submitted work prior to arming to pass their completion marks (never issuing
+/// `sparse_queue.Wait(title_queue)`, guaranteeing zero cross-queue deadlocks).
+pub(super) struct PendingMigration {
+    pub(super) pools: Vec<ArmedPoolPlan>,
+    pub(super) behind: Behind,
+    pub(super) armed_at: std::time::Instant,
+    pub(super) armed_submit: u64,
+}
+
+/// Pure check whether a sparse tile qualifies as cold for lossless `L1 -> L0` migration
+/// (never GPU-written and untouched for at least `cold_submit_age` submits).
+pub(super) const fn is_tile_cold_for_l0_migration(
+    gpu_written: bool,
+    last_used_submit: u64,
+    current_submit: u64,
+    cold_submit_age: u64,
+) -> bool {
+    !gpu_written && current_submit.saturating_sub(last_used_submit) >= cold_submit_age
+}
+
+/// Pure check whether an `L1` sparse pool qualifies for draining compaction (`>= min_free_pct`%
+/// free, zero unmovable tiles, and at least 1 movable live tile remaining).
+pub(super) const fn is_pool_draining_candidate(
+    free_tiles: usize,
+    unmovable_tiles: usize,
+    movable_tiles: usize,
+    min_free_pct: usize,
+) -> bool {
+    unmovable_tiles == 0
+        && movable_tiles > 0
+        && free_tiles < POOL_TILES as usize
+        && free_tiles.saturating_mul(100) >= (POOL_TILES as usize).saturating_mul(min_free_pct)
+}
+
+/// Pure fail-closed validation check run in Phase 2 right before copying and remapping an armed
+/// tile: aborts if the tile was concurrently written, unmapped, holed, re-mirrored, pinned,
+/// aliased, or targeted by an in-flight GPU write since Phase 1 armed it.
+pub(super) fn validate_armed_tile_unchanged(
+    armed: &ArmedMigrationTile,
+    current: Option<((u32, u32), u64, u32, u16, u64, bool)>,
+    is_blocked: bool,
+) -> bool {
+    if is_blocked {
+        return false;
+    }
+    let Some((pool, sent_rev, gen, holes, last_used_submit, gpu_written)) = current else {
+        return false;
+    };
+    if pool != armed.src_tile
+        || sent_rev != armed.sent_rev
+        || gen != armed.gen
+        || holes != armed.holes
+        || last_used_submit != armed.last_used_submit
+    {
+        return false;
+    }
+    if gpu_written && !armed.gpu_written {
+        return false;
+    }
+    if armed.to_l0 && gpu_written {
+        return false;
+    }
+    true
+}
+
+/// Pure whole-pool planner for (a) draining heavily-free `L1` pools (`>= drain_min_free_pct`%
+/// free) into fuller partial `L1` pools (or `L0` for cold tiles when `migrate_l0_enabled`) and
+/// (b) lossless cold `L1 -> L0` pool migration so full 4 MiB `L1` heaps free back to the OS.
+///
+/// Guarantees:
+/// - Every returned `ArmedPoolPlan` empties its entire `src_heap` (never half-drains a pool).
+/// - Never picks a pool that is simultaneously a destination in the same pass.
+/// - Never allocates into all-free `L1` pools (leaves empty `L1` pools intact for OS retirement).
+pub(super) fn select_pool_compaction_and_migration_plans(
+    summaries: &[PoolCandidateSummary],
+    compact_l1_enabled: bool,
+    drain_min_free_pct: usize,
+    migrate_l0_enabled: bool,
+    max_tiles: usize,
+    max_l0_tiles: usize,
+) -> Vec<ArmedPoolPlan> {
+    if max_tiles == 0 || (!compact_l1_enabled && !migrate_l0_enabled) {
+        return Vec::new();
+    }
+    let mut l1_dest_free: FxHashMap<u32, usize> = FxHashMap::default();
+    for p in summaries {
+        if p.free_tiles > 0 && p.free_tiles < POOL_TILES as usize {
+            l1_dest_free.insert(p.heap, p.free_tiles);
+        }
+    }
+    let mut chosen_sources: FxHashSet<u32> = FxHashSet::default();
+    let mut chosen_dests: FxHashSet<u32> = FxHashSet::default();
+    let mut tiles_budget = max_tiles;
+    let mut l0_budget = if migrate_l0_enabled { max_l0_tiles.min(max_tiles) } else { 0 };
+    let mut plans: Vec<ArmedPoolPlan> = Vec::new();
+
+    let reserve_l1_dest = |need: usize,
+                           src_heap: u32,
+                           l1_dest_free: &mut FxHashMap<u32, usize>,
+                           chosen_sources: &FxHashSet<u32>,
+                           chosen_dests: &mut FxHashSet<u32>|
+     -> bool {
+        if need == 0 {
+            return true;
+        }
+        let mut dests: Vec<(usize, u32)> = l1_dest_free
+            .iter()
+            .filter(|(&h, &free)| h != src_heap && !chosen_sources.contains(&h) && free > 0)
+            .map(|(&h, &free)| (free, h))
+            .collect();
+        let total_avail: usize = dests.iter().map(|&(free, _)| free).sum();
+        if total_avail < need {
+            return false;
+        }
+        // Pack fullest partial L1 pools first (smallest free count, lowest heap index on ties).
+        dests.sort_unstable();
+        let mut rem = need;
+        for (free, h) in dests {
+            if rem == 0 {
+                break;
+            }
+            let take = rem.min(free);
+            if let Some(slot) = l1_dest_free.get_mut(&h) {
+                *slot = slot.saturating_sub(take);
+            }
+            chosen_dests.insert(h);
+            rem -= take;
+        }
+        true
+    };
+
+    // Pass A: Drain heavily-free fragmented L1 pools (`>= drain_min_free_pct`% free).
+    if compact_l1_enabled {
+        let mut draining: Vec<&PoolCandidateSummary> = summaries
+            .iter()
+            .filter(|p| {
+                is_pool_draining_candidate(
+                    p.free_tiles,
+                    p.unmovable_tiles,
+                    p.cold_tiles.len() + p.warm_tiles.len(),
+                    drain_min_free_pct,
+                )
+            })
+            .collect();
+        draining.sort_unstable_by_key(|p| (p.cold_tiles.len() + p.warm_tiles.len(), p.heap));
+        for p in draining {
+            if chosen_dests.contains(&p.heap) {
+                continue;
+            }
+            let live_count = p.cold_tiles.len() + p.warm_tiles.len();
+            if live_count == 0 || live_count > tiles_budget {
+                continue;
+            }
+            let use_l0 = if l0_budget > 0 { p.cold_tiles.len().min(l0_budget) } else { 0 };
+            let need_l1 = live_count.saturating_sub(use_l0);
+            if !reserve_l1_dest(need_l1, p.heap, &mut l1_dest_free, &chosen_sources, &mut chosen_dests) {
+                continue;
+            }
+            l1_dest_free.remove(&p.heap);
+            chosen_sources.insert(p.heap);
+            let mut tiles = Vec::with_capacity(live_count);
+            for (i, t) in p.cold_tiles.iter().enumerate() {
+                let mut entry = *t;
+                entry.to_l0 = i < use_l0;
+                tiles.push(entry);
+            }
+            for t in &p.warm_tiles {
+                let mut entry = *t;
+                entry.to_l0 = false;
+                tiles.push(entry);
+            }
+            tiles_budget -= live_count;
+            l0_budget -= use_l0;
+            plans.push(ArmedPoolPlan { src_heap: p.heap, armed_free_tiles: p.free_tiles, tiles });
+        }
+    }
+
+    // Pass B: Whole-pool lossless cold `L1 -> L0` migration (pure cold pools first, then hybrid
+    // pools whose few warm tiles compact into existing non-source partial L1 pools).
+    if migrate_l0_enabled && l0_budget > 0 && tiles_budget > 0 {
+        let mut cold_pools: Vec<&PoolCandidateSummary> = summaries
+            .iter()
+            .filter(|p| {
+                p.unmovable_tiles == 0
+                    && !p.cold_tiles.is_empty()
+                    && !chosen_sources.contains(&p.heap)
+                    && !chosen_dests.contains(&p.heap)
+            })
+            .collect();
+        cold_pools.sort_unstable_by_key(|p| (p.warm_tiles.len(), p.cold_tiles.len(), p.heap));
+        for p in cold_pools {
+            if chosen_dests.contains(&p.heap) {
+                continue;
+            }
+            let cold_n = p.cold_tiles.len();
+            let warm_n = p.warm_tiles.len();
+            let live_count = cold_n + warm_n;
+            if live_count > tiles_budget || cold_n > l0_budget {
+                continue;
+            }
+            if !reserve_l1_dest(warm_n, p.heap, &mut l1_dest_free, &chosen_sources, &mut chosen_dests) {
+                continue;
+            }
+            l1_dest_free.remove(&p.heap);
+            chosen_sources.insert(p.heap);
+            let mut tiles = Vec::with_capacity(live_count);
+            for t in &p.cold_tiles {
+                let mut entry = *t;
+                entry.to_l0 = true;
+                tiles.push(entry);
+            }
+            for t in &p.warm_tiles {
+                let mut entry = *t;
+                entry.to_l0 = false;
+                tiles.push(entry);
+            }
+            tiles_budget -= live_count;
+            l0_budget -= cold_n;
+            plans.push(ArmedPoolPlan { src_heap: p.heap, armed_free_tiles: p.free_tiles, tiles });
+        }
+    }
+
+    plans
+}
+
+fn aliasing_barrier_all() -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
+                pResourceBefore: std::mem::ManuallyDrop::new(None),
+                pResourceAfter: std::mem::ManuallyDrop::new(None),
+            }),
+        },
+    }
+}
+
+/// Drop GPU-completed retired `L0` sparse pool heaps and untrack them from `live_l0_bytes`
+/// strictly outside `STATE`.
+pub(super) fn drop_retired_l0_heaps(heaps: Vec<ID3D12Heap>, raws: Vec<usize>) {
+    for raw in raws {
+        super::super::vram::untrack_live_l0_resource(raw);
+    }
+    drop(heaps);
+}
+
 /// Free pool tiles partitioned by pool heap so `reuse_tile` packs the fullest live heap that
 /// still has a free tile instead of scattering allocations across nearly-empty pools that are
-/// draining towards `State::retire_free_pools`.
+/// draining towards `State::retire_free_pools`. Also tracks per-pool `L1`/`L0` tiering,
+/// lazily-created placed copy buffers, retired `L0` heaps, and Phase-1 armed migrations.
 #[derive(Default)]
 pub(super) struct FreePools {
     by_heap: Vec<Vec<u32>>,
+    /// Memory pool tier for each pool index (`L1` local VRAM vs `L0` non-local RAM).
+    /// Entries beyond `tier.len()` default to `PoolTier::L1`.
+    tier: Vec<PoolTier>,
+    /// Lazily created 4 MiB placed copy buffers per pool index for compaction/migration copies.
+    copy_bufs: Vec<Option<ID3D12Resource>>,
+    /// Placed copy buffers kept alive until `State::fence >= fence_val`.
+    retiring_copy_bufs: Vec<(ID3D12Resource, u64)>,
+    /// Retired `L0` pool heaps awaiting GPU completion (separate from `State::retired` so
+    /// `take_tile` never reuses an `L0` heap for an `L1` allocation).
+    pub(super) retired_l0: Vec<(ID3D12Heap, u64, std::time::Instant)>,
+    /// Raw pointers of live `L0` pool heaps tracked in `vram::track_live_l0_resource`.
+    tracked_l0_raws: Vec<usize>,
+    /// Active Phase-1 armed migration checkpoint awaiting prior title queue completion.
+    pending_migration: Option<PendingMigration>,
+    /// Last `State::diag.submits` stamp when a compaction/migration scan ran.
+    pub(super) last_compact_submit: u64,
+    /// Brief wall-clock backoff after an `L0` heap allocation is withheld or fails, preventing
+    /// repeated `L0_WITHHELD_*` increments while capped.
+    l0_backoff_until: Option<std::time::Instant>,
+    /// Cumulative telemetry counters for compacted/migrated/aborted tiles and drained pools.
+    pub(super) compacted_l1_tiles: u64,
+    pub(super) migrated_l0_tiles: u64,
+    pub(super) migration_aborted_tiles: u64,
+    pub(super) pools_drained: u64,
+    /// Total free tiles in `PoolTier::L1` heaps.
     pub(super) total: usize,
+    /// Total free tiles in `PoolTier::L0` heaps.
+    total_l0: usize,
+}
+
+impl Drop for FreePools {
+    fn drop(&mut self) {
+        for raw in self.tracked_l0_raws.drain(..) {
+            super::super::vram::untrack_live_l0_resource(raw);
+        }
+    }
 }
 
 impl FreePools {
@@ -24,6 +472,36 @@ impl FreePools {
         self.total == 0
     }
 
+    #[inline]
+    pub(super) fn is_l0(&self, h: usize) -> bool {
+        self.tier.get(h).copied() == Some(PoolTier::L0)
+    }
+
+    #[inline]
+    pub(super) fn is_l1(&self, h: usize) -> bool {
+        !self.is_l0(h)
+    }
+
+    #[inline]
+    pub(super) fn has_pending_migration(&self) -> bool {
+        self.pending_migration.is_some()
+    }
+
+    fn pending_migration_unreached_marks(&self) -> Vec<(ID3D12Fence, u64)> {
+        let Some(pm) = self.pending_migration.as_ref() else {
+            return Vec::new();
+        };
+        if !pm.behind.ready_to_check() {
+            return Vec::new();
+        }
+        pm.behind
+            .marks
+            .iter()
+            .filter(|(f, v)| !fence_reached(unsafe { super::super::real::fence_completed(f) }, *v))
+            .cloned()
+            .collect()
+    }
+
     pub(super) fn heap_len(&self, h: usize) -> usize {
         self.by_heap.get(h).map_or(0, Vec::len)
     }
@@ -32,14 +510,24 @@ impl FreePools {
         self.by_heap.iter().any(|tiles| tiles.len() >= POOL_TILES as usize)
     }
 
-    fn add_heap(&mut self, h: u32) {
+    fn add_heap_with_tier(&mut self, h: u32, tier: PoolTier) {
         let idx = h as usize;
         if idx >= self.by_heap.len() {
             self.by_heap.resize_with(idx + 1, Vec::new);
         }
+        if idx >= self.tier.len() {
+            self.tier.resize(idx + 1, PoolTier::L1);
+        }
+        if idx >= self.copy_bufs.len() {
+            self.copy_bufs.resize_with(idx + 1, || None);
+        }
         debug_assert!(self.by_heap[idx].is_empty());
+        self.tier[idx] = tier;
         self.by_heap[idx] = (1..POOL_TILES).rev().collect();
-        self.total += (POOL_TILES - 1) as usize;
+        match tier {
+            PoolTier::L1 => self.total += (POOL_TILES - 1) as usize,
+            PoolTier::L0 => self.total_l0 += (POOL_TILES - 1) as usize,
+        }
     }
 
     pub(super) fn push(&mut self, (h, t): (u32, u32)) {
@@ -48,15 +536,84 @@ impl FreePools {
             self.by_heap.resize_with(idx + 1, Vec::new);
         }
         self.by_heap[idx].push(t);
-        self.total += 1;
+        if self.is_l1(idx) {
+            self.total += 1;
+        } else {
+            self.total_l0 += 1;
+        }
     }
 
-    fn clear_heap(&mut self, h: usize) {
+    fn clear_heap(&mut self, h: usize, fence_val: u64) {
+        let was_l1 = self.is_l1(h);
         if let Some(tiles) = self.by_heap.get_mut(h) {
-            self.total -= tiles.len();
+            if was_l1 {
+                self.total = self.total.saturating_sub(tiles.len());
+            } else {
+                self.total_l0 = self.total_l0.saturating_sub(tiles.len());
+            }
             tiles.clear();
             tiles.shrink_to_fit();
         }
+        if let Some(buf) = self.copy_bufs.get_mut(h).and_then(Option::take) {
+            self.retiring_copy_bufs.push((buf, fence_val));
+        }
+        if let Some(t) = self.tier.get_mut(h) {
+            *t = PoolTier::L1;
+        }
+    }
+
+    fn track_l0_raw(&mut self, raw: usize) {
+        if raw != 0 && !self.tracked_l0_raws.contains(&raw) {
+            self.tracked_l0_raws.push(raw);
+        }
+    }
+
+    pub(super) fn reap_copy_bufs(&mut self, done: u64) -> Vec<ID3D12Resource> {
+        if self.retiring_copy_bufs.is_empty() {
+            return Vec::new();
+        }
+        let mut kept = Vec::with_capacity(self.retiring_copy_bufs.len());
+        let mut gone = Vec::new();
+        for (buf, fv) in std::mem::take(&mut self.retiring_copy_bufs) {
+            if fence_reached(done, fv) {
+                gone.push(buf);
+            } else {
+                kept.push((buf, fv));
+            }
+        }
+        self.retiring_copy_bufs = kept;
+        gone
+    }
+
+    pub(super) fn drain_completed_retired_l0(
+        &mut self,
+        done: u64,
+        retired_hold: std::time::Duration,
+        now: std::time::Instant,
+    ) -> (Vec<ID3D12Heap>, Vec<usize>) {
+        if self.retired_l0.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let mut kept = Vec::with_capacity(self.retired_l0.len());
+        let mut released = Vec::new();
+        let mut raws = Vec::new();
+        for (heap, v, at) in std::mem::take(&mut self.retired_l0) {
+            if fence_reached(done, v) && now.duration_since(at) >= retired_hold {
+                let raw = heap.as_raw() as usize;
+                if let Some(pos) = self.tracked_l0_raws.iter().position(|&r| r == raw) {
+                    self.tracked_l0_raws.swap_remove(pos);
+                }
+                raws.push(raw);
+                released.push(heap);
+            } else {
+                kept.push((heap, v, at));
+            }
+        }
+        self.retired_l0 = kept;
+        if !released.is_empty() {
+            self.l0_backoff_until = None;
+        }
+        (released, raws)
     }
 
     /// Move every cooled tile (`>= cool`) from `cooling` into its pool heap's free list.
@@ -97,9 +654,9 @@ impl FreePools {
         drained
     }
 
-    /// Take a tile from the fullest partially-used heap (`0 < len < POOL_TILES`, lowest heap index
-    /// on ties) so nearly-empty heaps stay untouched and retire; only take from an all-free heap
-    /// when no partially-used heap has a free tile.
+    /// Take an `L1` tile from the fullest partially-used `L1` heap (`0 < len < POOL_TILES`, lowest
+    /// heap index on ties) so nearly-empty heaps stay untouched and retire; only take from an
+    /// all-free `L1` heap when no partially-used `L1` heap has a free tile.
     fn pop_packed(&mut self) -> Option<(u32, u32)> {
         if self.total == 0 {
             return None;
@@ -108,12 +665,63 @@ impl FreePools {
             .by_heap
             .iter()
             .enumerate()
-            .filter(|(_, tiles)| !tiles.is_empty() && tiles.len() < POOL_TILES as usize)
+            .filter(|&(h, tiles)| self.is_l1(h) && !tiles.is_empty() && tiles.len() < POOL_TILES as usize)
             .min_by_key(|(_, tiles)| tiles.len())
-            .or_else(|| self.by_heap.iter().enumerate().find(|(_, tiles)| tiles.len() >= POOL_TILES as usize))
+            .or_else(|| {
+                self.by_heap
+                    .iter()
+                    .enumerate()
+                    .find(|&(h, tiles)| self.is_l1(h) && tiles.len() >= POOL_TILES as usize)
+            })
             .map(|(h, _)| h)?;
         let t = self.by_heap[h].pop()?;
         self.total -= 1;
+        Some((h as u32, t))
+    }
+
+    /// Take an `L1` tile strictly from a partially-used `L1` heap NOT in `excluded` (never dirtying
+    /// an all-free `L1` heap or a draining source heap during compaction).
+    fn pop_packed_excluding(&mut self, excluded: &FxHashSet<u32>) -> Option<(u32, u32)> {
+        if self.total == 0 {
+            return None;
+        }
+        let h = self
+            .by_heap
+            .iter()
+            .enumerate()
+            .filter(|&(h, tiles)| {
+                self.is_l1(h)
+                    && !excluded.contains(&(h as u32))
+                    && !tiles.is_empty()
+                    && tiles.len() < POOL_TILES as usize
+            })
+            .min_by_key(|(_, tiles)| tiles.len())
+            .map(|(h, _)| h)?;
+        let t = self.by_heap[h].pop()?;
+        self.total -= 1;
+        Some((h as u32, t))
+    }
+
+    /// Take an `L0` tile from the fullest partially-used `L0` heap (or an all-free `L0` heap).
+    fn pop_packed_l0(&mut self) -> Option<(u32, u32)> {
+        if self.total_l0 == 0 {
+            return None;
+        }
+        let h = self
+            .by_heap
+            .iter()
+            .enumerate()
+            .filter(|&(h, tiles)| self.is_l0(h) && !tiles.is_empty() && tiles.len() < POOL_TILES as usize)
+            .min_by_key(|(_, tiles)| tiles.len())
+            .or_else(|| {
+                self.by_heap
+                    .iter()
+                    .enumerate()
+                    .find(|&(h, tiles)| self.is_l0(h) && tiles.len() >= POOL_TILES as usize)
+            })
+            .map(|(h, _)| h)?;
+        let t = self.by_heap[h].pop()?;
+        self.total_l0 -= 1;
         Some((h as u32, t))
     }
 
@@ -128,6 +736,7 @@ impl FreePools {
             tiles.clear();
         }
         self.total = 0;
+        self.total_l0 = 0;
     }
 
     #[cfg(test)]
@@ -298,14 +907,26 @@ pub(super) struct RetiredTiles {
     pub(super) at: std::time::Instant,
 }
 
-/// (bytes of video memory in pool heaps, of those mapped) – `UCL_ACTIVITY`
+/// (bytes of local video memory in `L1` pool heaps, of those mapped) – `UCL_ACTIVITY`
 pub fn pool_bytes() -> (usize, usize) {
     let g = lock_state();
     let _held = holding(Holder::Other);
     let Some(s) = g.as_ref() else { return (0, 0) };
-    let pools = s.pools.iter().filter(|p| p.is_some()).count() * POOL_TILES as usize * TILE;
-    let quarantined: usize = s.quarantined.iter().map(|b| b.tiles.len()).sum();
-    (pools, pools.saturating_sub((s.free.len() + s.cooling.len() + quarantined) * TILE))
+    let pools = s
+        .pools
+        .iter()
+        .enumerate()
+        .filter(|&(h, p)| p.is_some() && s.free.is_l1(h))
+        .count()
+        * POOL_TILES as usize
+        * TILE;
+    let cooling_l1 = s.cooling.iter().filter(|&&((h, _), _)| s.free.is_l1(h as usize)).count();
+    let quarantined_l1: usize = s
+        .quarantined
+        .iter()
+        .map(|b| b.tiles.iter().filter(|&&(h, _)| s.free.is_l1(h as usize)).count())
+        .sum();
+    (pools, pools.saturating_sub((s.free.len() + cooling_l1 + quarantined_l1) * TILE))
 }
 
 /// Outcome of `sparse::reclaim_under_pressure`.
@@ -358,13 +979,40 @@ unsafe fn wait_sparse_fence_brief(fence: &ID3D12Fence, target: u64, timeout: std
     }
 }
 
+unsafe fn wait_fence_marks_brief(marks: &[(ID3D12Fence, u64)], timeout: std::time::Duration) -> bool {
+    if marks.is_empty()
+        || marks
+            .iter()
+            .all(|(f, v)| fence_reached(super::super::real::fence_completed(f), *v))
+    {
+        return true;
+    }
+    if timeout.is_zero() {
+        return false;
+    }
+    let start = std::time::Instant::now();
+    loop {
+        if marks
+            .iter()
+            .all(|(f, v)| fence_reached(super::super::real::fence_completed(f), *v))
+        {
+            return true;
+        }
+        if start.elapsed() >= timeout {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
 /// Pressure-time sparse pool reclaim called from `vram::reclaim_under_pressure` with zero locks
 /// held, optionally bounded by an absolute caller `deadline`.
 /// - When `hard` is `false` (`UCL_HARD_VRAM_RECLAIM=0`), performs the legacy single non-blocking
 ///   `STATE.try_lock()` and drops GPU-completed `retired` heaps outside `STATE`.
 /// - When `hard` is `true`, uses a bounded `<= 10 ms` `STATE` acquisition (clamped to remaining
 ///   `deadline`, degrading to non-blocking `try_lock()` once expired), flushes `parked` tiles,
-///   drains completed `quarantined` batches, drains GPU-proven `cooling` tiles stamped `<= cutoff`
+///   drains completed `quarantined` batches, runs draining `L1` pool compaction and lossless cold
+///   `L1 -> L0` migration when enabled, drains GPU-proven `cooling` tiles stamped `<= cutoff`
 ///   (only when `cutoff` is `Some` and the sparse fence has passed its pre-flush mark), waits up
 ///   to `min(50 ms, remaining_deadline)` outside `STATE` if newly retired heaps wait only on
 ///   `s.fence` (skipping the wait entirely when `deadline` has already expired and deferring
@@ -397,7 +1045,12 @@ pub(in crate::hle::d3d12x) unsafe fn reclaim_under_pressure_deadline(
         stats.readback_pool_freed_bytes = drain_rb_pool();
     }
     if !hard {
-        let dropped: Vec<ID3D12Heap> = {
+        let (dropped, dropped_l0, dropped_l0_raws, dropped_copy_bufs): (
+            Vec<ID3D12Heap>,
+            Vec<ID3D12Heap>,
+            Vec<usize>,
+            Vec<ID3D12Resource>,
+        ) = {
             let Ok(mut g) = STATE.try_lock() else {
                 stats.lock_missed = true;
                 return stats;
@@ -405,6 +1058,7 @@ pub(in crate::hle::d3d12x) unsafe fn reclaim_under_pressure_deadline(
             let _held = holding(Holder::Other);
             let Some(s) = g.as_mut() else { return stats };
             let done = super::super::real::fence_completed(&s.fence);
+            let now = std::time::Instant::now();
             let mut gone = s.retire_free_pools_with_policy(
                 done,
                 std::time::Duration::ZERO,
@@ -419,14 +1073,35 @@ pub(in crate::hle::d3d12x) unsafe fn reclaim_under_pressure_deadline(
                 }
             }
             s.retired = kept;
-            gone
+            let (l0_gone, l0_raws) =
+                s.free.drain_completed_retired_l0(done, std::time::Duration::ZERO, now);
+            let copy_bufs = s.free.reap_copy_bufs(done);
+            (gone, l0_gone, l0_raws, copy_bufs)
         };
         stats.pools_freed_bytes = dropped.len() * POOL_TILES as usize * TILE;
+        drop(dropped_copy_bufs);
         drop(dropped);
+        drop_retired_l0_heaps(dropped_l0, dropped_l0_raws);
         return stats;
     }
 
-    let (dropped1, wait_info, sparse_val_at_cutoff): (Vec<ID3D12Heap>, Option<(ID3D12Fence, u64)>, u64) = {
+    let (
+        dropped1,
+        dropped1_l0,
+        dropped1_l0_raws,
+        dropped1_copy_bufs,
+        wait_info,
+        mig_marks,
+        sparse_val_at_cutoff,
+    ): (
+        Vec<ID3D12Heap>,
+        Vec<ID3D12Heap>,
+        Vec<usize>,
+        Vec<ID3D12Resource>,
+        Option<(ID3D12Fence, u64)>,
+        Vec<(ID3D12Fence, u64)>,
+        u64,
+    ) = {
         let Some(mut g) = acquire_state(LOCK_WAIT) else {
             stats.lock_missed = true;
             return stats;
@@ -438,6 +1113,27 @@ pub(in crate::hle::d3d12x) unsafe fn reclaim_under_pressure_deadline(
         let _ = s.evict_cold_mirrors_to_cap(pre_done);
         let _ = s.flush_parked_with(None);
         let _ = s.drain_quarantined();
+        if (sparse_compact_enabled() || sparse_l0_migrate_enabled())
+            && deadline.is_none_or(|dl| {
+                dl.saturating_duration_since(std::time::Instant::now()) > std::time::Duration::from_millis(2)
+            })
+        {
+            let done_compact = super::super::real::fence_completed(&s.fence);
+            let empty_dirty = FxHashSet::default();
+            let allow_l0 = super::super::vram::local_over_budget_active()
+                || super::super::vram::hard_reclaim_active();
+            let _ = s.compact_and_migrate_pools_with(
+                None,
+                &empty_dirty,
+                done_compact,
+                true,
+                allow_l0,
+                SPARSE_MIGRATE_RECLAIM_BATCH_MAX,
+                true,
+                State::completion_snapshot_try,
+            );
+            let _ = s.drain_quarantined();
+        }
         let done = super::super::real::fence_completed(&s.fence);
         if let Some(c) = cutoff {
             if done >= val_at_cutoff {
@@ -459,49 +1155,95 @@ pub(in crate::hle::d3d12x) unsafe fn reclaim_under_pressure_deadline(
             }
         }
         s.retired = kept;
+        let (l0_gone, l0_raws) =
+            s.free.drain_completed_retired_l0(done, std::time::Duration::ZERO, now);
+        let copy_bufs = s.free.reap_copy_bufs(done);
+        let mig_marks = s.free.pending_migration_unreached_marks();
         let need_cutoff_wait = cutoff.is_some() && done < val_at_cutoff && !s.cooling.is_empty();
         let wait_target = max_pending_retired.max(if need_cutoff_wait { val_at_cutoff } else { 0 });
         let wait = (wait_target > done).then(|| (s.fence.clone(), wait_target));
-        (gone, wait, val_at_cutoff)
+        (gone, l0_gone, l0_raws, copy_bufs, wait, mig_marks, val_at_cutoff)
     };
     stats.pools_freed_bytes += dropped1.len() * POOL_TILES as usize * TILE;
+    drop(dropped1_copy_bufs);
     drop(dropped1);
+    drop_retired_l0_heaps(dropped1_l0, dropped1_l0_raws);
 
-    if let Some((wait_fence, wait_target)) = wait_info {
+    let waited_sparse = if let Some((wait_fence, wait_target)) = wait_info {
         let fence_wait = rem_capped(FENCE_WAIT);
         if !fence_wait.is_zero() {
             let _ = wait_sparse_fence_brief(&wait_fence, wait_target, fence_wait);
-            let dropped2: Vec<ID3D12Heap> = {
-                let Some(mut g) = acquire_state(LOCK_WAIT) else {
-                    return stats;
-                };
-                let _held = holding(Holder::Other);
-                let Some(s) = g.as_mut() else { return stats };
-                let _ = s.drain_quarantined();
-                let done = super::super::real::fence_completed(&s.fence);
-                if let Some(c) = cutoff {
-                    if done >= sparse_val_at_cutoff {
-                        stats.cooling_drained_tiles += s.free.drain_cooling_before(&mut s.cooling, c);
-                    }
-                }
-                let pressure_cool = effective_cool(true);
-                let now = std::time::Instant::now();
-                let mut gone = s.retire_free_pools_with_policy(done, std::time::Duration::ZERO, pressure_cool);
-                let _ = s.retire_all_free_heaps_now(now);
-                let mut kept = Vec::with_capacity(s.retired.len());
-                for (heap, v, at) in std::mem::take(&mut s.retired) {
-                    if done >= v {
-                        gone.push(heap);
-                    } else {
-                        kept.push((heap, v, at));
-                    }
-                }
-                s.retired = kept;
-                gone
-            };
-            stats.pools_freed_bytes += dropped2.len() * POOL_TILES as usize * TILE;
-            drop(dropped2);
+            true
+        } else {
+            false
         }
+    } else {
+        false
+    };
+    let mig_ready = if !mig_marks.is_empty() {
+        let mig_wait = rem_capped(std::time::Duration::from_millis(5));
+        !mig_wait.is_zero() && wait_fence_marks_brief(&mig_marks, mig_wait)
+    } else {
+        false
+    };
+
+    if waited_sparse || mig_ready {
+        let (dropped2, dropped2_l0, dropped2_l0_raws, dropped2_copy_bufs): (
+            Vec<ID3D12Heap>,
+            Vec<ID3D12Heap>,
+            Vec<usize>,
+            Vec<ID3D12Resource>,
+        ) = {
+            let Some(mut g) = acquire_state(LOCK_WAIT) else {
+                return stats;
+            };
+            let _held = holding(Holder::Other);
+            let Some(s) = g.as_mut() else { return stats };
+            if s.free.has_pending_migration() {
+                let done_now = super::super::real::fence_completed(&s.fence);
+                let empty_dirty = FxHashSet::default();
+                let allow_l0 = super::super::vram::local_over_budget_active()
+                    || super::super::vram::hard_reclaim_active();
+                let _ = s.compact_and_migrate_pools_with(
+                    None,
+                    &empty_dirty,
+                    done_now,
+                    true,
+                    allow_l0,
+                    SPARSE_MIGRATE_RECLAIM_BATCH_MAX,
+                    false,
+                    State::completion_snapshot_try,
+                );
+            }
+            let _ = s.drain_quarantined();
+            let done = super::super::real::fence_completed(&s.fence);
+            if let Some(c) = cutoff {
+                if done >= sparse_val_at_cutoff {
+                    stats.cooling_drained_tiles += s.free.drain_cooling_before(&mut s.cooling, c);
+                }
+            }
+            let pressure_cool = effective_cool(true);
+            let now = std::time::Instant::now();
+            let mut gone = s.retire_free_pools_with_policy(done, std::time::Duration::ZERO, pressure_cool);
+            let _ = s.retire_all_free_heaps_now(now);
+            let mut kept = Vec::with_capacity(s.retired.len());
+            for (heap, v, at) in std::mem::take(&mut s.retired) {
+                if done >= v {
+                    gone.push(heap);
+                } else {
+                    kept.push((heap, v, at));
+                }
+            }
+            s.retired = kept;
+            let (l0_gone, l0_raws) =
+                s.free.drain_completed_retired_l0(done, std::time::Duration::ZERO, now);
+            let copy_bufs = s.free.reap_copy_bufs(done);
+            (gone, l0_gone, l0_raws, copy_bufs)
+        };
+        stats.pools_freed_bytes += dropped2.len() * POOL_TILES as usize * TILE;
+        drop(dropped2_copy_bufs);
+        drop(dropped2);
+        drop_retired_l0_heaps(dropped2_l0, dropped2_l0_raws);
     }
 
     stats
@@ -527,10 +1269,22 @@ pub(in crate::hle::d3d12x) fn memory_bytes_for(device: usize) -> (usize, usize, 
     let g = lock_state();
     let _held = holding(Holder::Other);
     let Some(s) = g.as_ref() else { return (0, 0, 0, 0, 0, 0) };
+    let l1_active = s
+        .pools
+        .iter()
+        .enumerate()
+        .filter(|&(h, p)| p.is_some() && s.free.is_l1(h))
+        .count();
+    let l0_active = s
+        .pools
+        .iter()
+        .enumerate()
+        .filter(|&(h, p)| p.is_some() && s.free.is_l0(h))
+        .count();
     let (pools, occupied, retired, committed) = memory_byte_counts(
         device,
         s.dev.as_raw() as usize,
-        s.pools.iter().filter(|p| p.is_some()).count(),
+        l1_active,
         s.free.len(),
         s.retired.len(),
         s.mapped.values().filter(|e| e.src == 0).map(|e| e.holes),
@@ -538,7 +1292,10 @@ pub(in crate::hle::d3d12x) fn memory_bytes_for(device: usize) -> (usize, usize, 
     if device != s.dev.as_raw() as usize {
         return (0, 0, 0, 0, 0, 0);
     }
-    let mut non_local = 0usize;
+    let mut non_local = l0_active
+        .saturating_add(s.free.retired_l0.len())
+        .saturating_mul(POOL_TILES as usize)
+        .saturating_mul(TILE);
     if s.staging.is_some() {
         non_local = non_local.saturating_add(STAGING);
     }
@@ -554,8 +1311,12 @@ pub(in crate::hle::d3d12x) fn memory_bytes_for(device: usize) -> (usize, usize, 
             non_local = non_local.saturating_add(j.cap);
         }
     }
-    let empty = s.pools.iter().enumerate()
-        .filter(|(h, pool)| pool.is_some() && s.free.heap_len(*h) == POOL_TILES as usize).count();
+    let empty = s
+        .pools
+        .iter()
+        .enumerate()
+        .filter(|&(h, pool)| pool.is_some() && s.free.is_l1(h) && s.free.heap_len(h) == POOL_TILES as usize)
+        .count();
     (pools, occupied, retired, committed, non_local, empty.saturating_mul(POOL_TILES as usize).saturating_mul(TILE))
 }
 
@@ -616,6 +1377,13 @@ impl State {
             }
         }
         self.retired = kept;
+        let (l0_gone, l0_raws) = self.free.drain_completed_retired_l0(
+            done,
+            std::time::Duration::ZERO,
+            std::time::Instant::now(),
+        );
+        drop_retired_l0_heaps(l0_gone, l0_raws);
+        let _ = self.free.reap_copy_bufs(done);
         if let Some(t) = reuse_tile_with(
             &mut self.free,
             &mut self.cooling,
@@ -750,9 +1518,10 @@ impl State {
         Some((self.dev.clone(), std::mem::take(&mut self.pending_priority_heaps)))
     }
 
-    /// `heap` becomes a pool (in a given-back pool's index if there is one); its tiles but the
-    /// first, which the caller takes, go to the free list.
-    fn add_pool(&mut self, heap: ID3D12Heap) -> u32 {
+    /// `heap` becomes a pool of `tier` (`L1` local VRAM or `L0` non-local RAM) in a given-back
+    /// pool's index if there is one; its tiles but the first, which the caller takes, go to the
+    /// free list.
+    fn add_pool_with_tier(&mut self, heap: ID3D12Heap, tier: PoolTier) -> u32 {
         let h = match self.pools.iter().position(|p| p.is_none()) {
             Some(i) => {
                 self.pools[i] = Some(heap);
@@ -763,20 +1532,772 @@ impl State {
                 self.pools.len() as u32 - 1
             }
         };
-        self.free.add_heap(h);
+        self.free.add_heap_with_tier(h, tier);
         h
     }
 
+    /// `heap` becomes an `L1` local VRAM pool (in a given-back pool's index if there is one); its
+    /// tiles but the first, which the caller takes, go to the free list.
+    fn add_pool(&mut self, heap: ID3D12Heap) -> u32 {
+        self.add_pool_with_tier(heap, PoolTier::L1)
+    }
+
+    /// Allocate a tile backed by a non-local `L0` 4 MiB pool heap for lossless cold `L1 -> L0`
+    /// sparse tile migration. Reuses free/retired `L0` pools first; only allocates a brand-new
+    /// 4 MiB `CUSTOM(NOT_AVAILABLE, L0)` heap when `allow_new_heap` is true and
+    /// `vram::fallback_heap_properties` approves (verifying discrete GPU, total OS residency
+    /// headroom, `effective_soft_l0_cap_bytes`, and host physical RAM + commit floors).
+    unsafe fn take_l0_tile(&mut self, allow_new_heap: bool) -> Option<(u32, u32)> {
+        if let Some(t) = self.free.pop_packed_l0() {
+            return Some(t);
+        }
+        if let Some((heap, _, _)) = self.free.retired_l0.pop() {
+            let h = self.add_pool_with_tier(heap, PoolTier::L0);
+            return Some((h, 0));
+        }
+        if !allow_new_heap {
+            return None;
+        }
+        let alloc_bytes = POOL_TILES as u64 * TILE as u64;
+        #[cfg(test)]
+        let test_force_l0 = TEST_ALLOW_L0_MIGRATE_HEAP.with(|c| c.get());
+        #[cfg(not(test))]
+        let test_force_l0 = false;
+
+        let props = if test_force_l0 {
+            D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_CUSTOM,
+                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
+                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                CreationNodeMask: 0,
+                VisibleNodeMask: 0,
+            }
+        } else {
+            if self
+                .free
+                .l0_backoff_until
+                .is_some_and(|until| std::time::Instant::now() < until)
+            {
+                return None;
+            }
+            let (props, used_l0, _total_over) = super::super::vram::fallback_heap_properties(
+                &self.dev,
+                true,
+                false,
+                D3D12_RESOURCE_FLAG_NONE,
+                alloc_bytes,
+            );
+            if !used_l0 {
+                self.free.l0_backoff_until =
+                    Some(std::time::Instant::now() + std::time::Duration::from_millis(500));
+                return None;
+            }
+            props
+        };
+
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: alloc_bytes,
+            Properties: props,
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES | D3D12_HEAP_FLAG_DENY_NON_RT_DS_TEXTURES,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        let created = super::super::title_textures::own_work(|| self.dev.CreateHeap(&desc, &mut heap));
+        if created.is_err() {
+            self.free.l0_backoff_until =
+                Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
+            return None;
+        }
+        let heap = heap?;
+        let raw = heap.as_raw() as usize;
+        super::super::vram::note_local_budget_fallback_l0(alloc_bytes);
+        super::super::vram::track_live_l0_resource(raw, alloc_bytes);
+        self.free.track_l0_raw(raw);
+        self.free.l0_backoff_until = None;
+        if super::super::residency_priority::enabled() {
+            self.pending_priority_heaps.push(heap.clone());
+        }
+        let _ = heap.SetName(windows::core::w!("ucl sparse L0 tile pool"));
+        let h = self.add_pool_with_tier(heap, PoolTier::L0);
+        Some((h, 0))
+    }
+
+    /// Lazily create and cache a 4 MiB placed buffer spanning pool heap `h` so Phase-2
+    /// compaction/migration can `CopyBufferRegion` any 64 KiB tile `(h, t)` at byte offset
+    /// `t * TILE` between pool heaps without allocating extra VRAM.
+    unsafe fn ensure_pool_copy_buf(&mut self, h: u32) -> Option<ID3D12Resource> {
+        let idx = h as usize;
+        if let Some(Some(existing)) = self.free.copy_bufs.get(idx) {
+            return Some(existing.clone());
+        }
+        let heap = self.pools.get(idx)?.as_ref()?;
+        let mut desc = buffer_desc(POOL_TILES as u64 * TILE as u64);
+        desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+        let mut buf: Option<ID3D12Resource> = None;
+        let ok = super::super::title_textures::own_work(|| {
+            self.dev.CreatePlacedResource(
+                heap,
+                0,
+                &desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut buf,
+            )
+        });
+        if ok.is_err() {
+            return None;
+        }
+        let buf = buf?;
+        let _ = buf.SetName(windows::core::w!("ucl sparse pool copy alias"));
+        if idx >= self.free.copy_bufs.len() {
+            self.free.copy_bufs.resize_with(idx + 1, || None);
+        }
+        self.free.copy_bufs[idx] = Some(buf.clone());
+        Some(buf)
+    }
+
+    /// Advance a single `Behind` checkpoint non-blockingly without blocking on queue leases,
+    /// without signaling any queue currently held by `deferred_queue`, and without dropping any
+    /// `ID3D12CommandQueue` under `STATE`.
+    unsafe fn advance_behind(
+        &mut self,
+        behind: &mut Behind,
+        snapshot: impl FnOnce() -> super::super::present::QueueCompletionTry,
+    ) {
+        if behind.failed || behind.ready_to_check() {
+            return;
+        }
+        let sparse_raw = self.queue.as_raw() as usize;
+        let mut to_drop: Vec<ID3D12CommandQueue> = Vec::new();
+        if !behind.asked {
+            match snapshot() {
+                super::super::present::QueueCompletionTry::Pending => {}
+                super::super::present::QueueCompletionTry::Failed => {
+                    behind.failed = true;
+                    to_drop.extend(behind.todo.drain(..));
+                }
+                super::super::present::QueueCompletionTry::Ready { active, retiring } => {
+                    behind.marks.extend(retiring);
+                    let existing = std::mem::take(&mut behind.todo);
+                    let mut seen = Vec::with_capacity(existing.len() + active.len());
+                    let mut kept = Vec::with_capacity(existing.len() + active.len());
+                    Self::choose_queues(
+                        &self.dev,
+                        sparse_raw,
+                        existing.into_iter().chain(active),
+                        &mut seen,
+                        &mut kept,
+                        &mut to_drop,
+                    );
+                    behind.todo = kept;
+                    behind.asked = true;
+                }
+            }
+        }
+        if !behind.failed && behind.asked && !behind.todo.is_empty() {
+            let pending = std::mem::take(&mut behind.todo);
+            let mut remaining = Vec::new();
+            let mut iter = pending.into_iter();
+            while let Some(q) = iter.next() {
+                let key = q.as_raw() as usize;
+                if super::super::deferred_queue::is_queue_held(key) {
+                    remaining.push(q);
+                    continue;
+                }
+                let entry = match self.queue_fences.entry(key) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        match self.dev.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) {
+                            Ok(fence) => entry.insert((fence, 0)),
+                            Err(_) => {
+                                behind.failed = true;
+                                to_drop.push(q);
+                                to_drop.extend(iter);
+                                break;
+                            }
+                        }
+                    }
+                };
+                let next = entry.1 + 1;
+                match super::super::real::try_native_queue_signal(&q, &entry.0, next) {
+                    None => remaining.push(q),
+                    Some(Ok(())) => {
+                        entry.1 = next;
+                        behind.marks.push((entry.0.clone(), next));
+                        to_drop.push(q);
+                    }
+                    Some(Err(_)) => {
+                        behind.failed = true;
+                        to_drop.push(q);
+                        to_drop.extend(iter);
+                        break;
+                    }
+                }
+            }
+            if behind.failed {
+                to_drop.extend(remaining);
+            } else {
+                behind.todo = remaining;
+            }
+        }
+        super::super::present::drop_later(to_drop);
+    }
+
+    fn build_migration_blocked_vas(&self, dirty_tiles: &FxHashSet<usize>) -> FxHashSet<usize> {
+        let mut blocked = dirty_tiles.clone();
+        blocked.extend(self.pending.iter().copied());
+        blocked.extend(self.fill.iter().copied());
+        blocked.extend(self.parked.keys().copied());
+        blocked.extend(self.kept.keys().copied());
+        for &pg in &self.retry_pages {
+            blocked.insert(pg & !(TILE - 1));
+        }
+        for &(a, n) in &self.to_zero {
+            let end = a.saturating_add(n);
+            let mut cur = a & !(TILE - 1);
+            while cur < end {
+                blocked.insert(cur);
+                match cur.checked_add(TILE) {
+                    Some(next) => cur = next,
+                    None => break,
+                }
+            }
+        }
+        if let Ok(rq) = self.readbacks.lock() {
+            for (tiles, _) in rq.in_flight_writes.values() {
+                blocked.extend(tiles.iter().copied());
+            }
+            for &va in rq.untracked_write_min_epoch.keys() {
+                blocked.insert(va);
+            }
+            for job in &rq.rb_jobs {
+                for &(va, _, len, _) in &job.copies {
+                    let end = va.saturating_add(len);
+                    let mut cur = va & !(TILE - 1);
+                    while cur < end {
+                        blocked.insert(cur);
+                        match cur.checked_add(TILE) {
+                            Some(next) => cur = next,
+                            None => break,
+                        }
+                    }
+                }
+            }
+            for job in &rq.imm_jobs {
+                for &(va, _, _, _, _, _, _) in &job.writes {
+                    blocked.insert(va & !(TILE - 1));
+                }
+                for &(w, _, len) in &job.notes {
+                    let end = w.saturating_add(len);
+                    let mut cur = w & !(TILE - 1);
+                    while cur < end {
+                        blocked.insert(cur);
+                        match cur.checked_add(TILE) {
+                            Some(next) => cur = next,
+                            None => break,
+                        }
+                    }
+                }
+                blocked.extend(job.write_tiles.iter().copied());
+            }
+        }
+        blocked
+    }
+
+    /// Phase-2 atomic execution of an armed migration batch once its Phase-1 `Behind` checkpoint
+    /// has completed across all prior GPU queues.
+    ///
+    /// Returns `(compacted_l1_tiles, migrated_l0_tiles)`.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn commit_armed_migration(
+        &mut self,
+        plans: Vec<ArmedPoolPlan>,
+        armed_submit: u64,
+        extra: Option<&ID3D12CommandQueue>,
+        dirty_tiles: &FxHashSet<usize>,
+        sparse_done: u64,
+        allow_new_l0_heap: bool,
+        snapshot: impl FnOnce() -> super::super::present::QueueCompletionTry,
+    ) -> (usize, usize) {
+        if plans.is_empty() || !self.uploads_ordered {
+            return (0, 0);
+        }
+        let blocked_vas = self.build_migration_blocked_vas(dirty_tiles);
+        let cold_age = sparse_migrate_cold_submits();
+        let intervening_submits = self.diag.submits > armed_submit;
+        let excluded_src_heaps: FxHashSet<u32> = plans.iter().map(|p| p.src_heap).collect();
+
+        struct ReadyMove {
+            va: usize,
+            wi: usize,
+            src_tile: (u32, u32),
+            dst_tile: (u32, u32),
+            src_buf: ID3D12Resource,
+            dst_buf: ID3D12Resource,
+            to_l0: bool,
+        }
+
+        let mut ready_moves: Vec<ReadyMove> = Vec::new();
+        let mut drained_pools = 0u64;
+        let mut can_alloc_l0 = allow_new_l0_heap;
+
+        for plan in plans {
+            if plan.tiles.is_empty()
+                || !self.free.is_l1(plan.src_heap as usize)
+                || self.pools.get(plan.src_heap as usize).and_then(Option::as_ref).is_none()
+                || self.free.heap_len(plan.src_heap as usize) < plan.armed_free_tiles
+            {
+                self.free.migration_aborted_tiles += plan.tiles.len() as u64;
+                continue;
+            }
+            let mut pool_valid = true;
+            for armed in &plan.tiles {
+                let current = self.mapped.get(&armed.va).map(|e| {
+                    (e.pool, e.sent_rev, e.gen, e.holes, e.last_used_submit, e.gpu_written)
+                });
+                let not_before_blocked = self
+                    .mapped
+                    .get(&armed.va)
+                    .is_none_or(|e| !fence_reached(sparse_done, e.not_before));
+                let pv_blocked = self.has_view_or_again(armed.va)
+                    || self.page_views.as_ref().is_some_and(|pv| {
+                        pv.gone.iter().any(|b| b.overlaps(armed.va, armed.va.saturating_add(TILE)))
+                    });
+                let is_blocked = blocked_vas.contains(&armed.va)
+                    || not_before_blocked
+                    || pv_blocked
+                    || self.pinned.contains_key(&armed.src_tile)
+                    || self.aliased_tiles.contains_key(&armed.src_tile)
+                    || self.tile_phys_home.contains_key(&armed.src_tile)
+                    || self.window_index(armed.va).is_none();
+                let unsafe_intervening = intervening_submits
+                    && (armed.gpu_written
+                        || !is_tile_cold_for_l0_migration(
+                            armed.gpu_written,
+                            armed.last_used_submit,
+                            self.diag.submits,
+                            cold_age,
+                        ));
+                if unsafe_intervening || !validate_armed_tile_unchanged(armed, current, is_blocked) {
+                    pool_valid = false;
+                    break;
+                }
+            }
+            if !pool_valid {
+                self.free.migration_aborted_tiles += plan.tiles.len() as u64;
+                continue;
+            }
+
+            let Some(src_buf) = self.ensure_pool_copy_buf(plan.src_heap) else {
+                self.free.migration_aborted_tiles += plan.tiles.len() as u64;
+                continue;
+            };
+
+            let mut pool_moves: Vec<ReadyMove> = Vec::with_capacity(plan.tiles.len());
+            let mut allocated_dsts: Vec<(u32, u32)> = Vec::with_capacity(plan.tiles.len());
+            let mut alloc_ok = true;
+
+            for armed in &plan.tiles {
+                let dst_tile = if armed.to_l0 {
+                    match self.take_l0_tile(can_alloc_l0) {
+                        Some(t) => t,
+                        None => {
+                            can_alloc_l0 = false;
+                            alloc_ok = false;
+                            break;
+                        }
+                    }
+                } else {
+                    match self.free.pop_packed_excluding(&excluded_src_heaps) {
+                        Some(t) => t,
+                        None => {
+                            alloc_ok = false;
+                            break;
+                        }
+                    }
+                };
+                allocated_dsts.push(dst_tile);
+                if dst_tile.0 == plan.src_heap || excluded_src_heaps.contains(&dst_tile.0) {
+                    alloc_ok = false;
+                    break;
+                }
+                let Some(dst_buf) = self.ensure_pool_copy_buf(dst_tile.0) else {
+                    alloc_ok = false;
+                    break;
+                };
+                let Some(wi) = self.window_index(armed.va) else {
+                    alloc_ok = false;
+                    break;
+                };
+                pool_moves.push(ReadyMove {
+                    va: armed.va,
+                    wi,
+                    src_tile: armed.src_tile,
+                    dst_tile,
+                    src_buf: src_buf.clone(),
+                    dst_buf,
+                    to_l0: armed.to_l0,
+                });
+            }
+
+            if !alloc_ok {
+                for tile in allocated_dsts {
+                    self.free.push(tile);
+                }
+                self.free.migration_aborted_tiles += plan.tiles.len() as u64;
+                continue;
+            }
+            drained_pools += 1;
+            ready_moves.extend(pool_moves);
+        }
+
+        if ready_moves.is_empty() {
+            return (0, 0);
+        }
+
+        let BeginSlot::Ready(slot_idx) = self.begin_slot() else {
+            for m in &ready_moves {
+                self.free.push(m.dst_tile);
+            }
+            self.free.migration_aborted_tiles += ready_moves.len() as u64;
+            return (0, 0);
+        };
+
+        {
+            let list = &self.slots[slot_idx].list;
+            list.ResourceBarrier(&[aliasing_barrier_all()]);
+            for m in &ready_moves {
+                list.CopyBufferRegion(
+                    &m.dst_buf,
+                    m.dst_tile.1 as u64 * TILE as u64,
+                    &m.src_buf,
+                    m.src_tile.1 as u64 * TILE as u64,
+                    TILE as u64,
+                );
+            }
+            list.ResourceBarrier(&[aliasing_barrier_all()]);
+        }
+        if super::super::sparse_submit_ring::on() {
+            self.slots[slot_idx].tally.copy_elsewhere(ready_moves.len() * TILE);
+        }
+
+        match self.submit_slot(slot_idx, super::super::sparse_submit_ring::Kind::Other) {
+            SubmitResult::Submitted => {}
+            SubmitResult::NotSubmitted => {
+                for m in &ready_moves {
+                    self.free.push(m.dst_tile);
+                }
+                self.free.migration_aborted_tiles += ready_moves.len() as u64;
+                return (0, 0);
+            }
+            SubmitResult::Unordered => {
+                self.free.migration_aborted_tiles += ready_moves.len() as u64;
+                return (0, 0);
+            }
+        }
+        let copy_fence = self.value;
+
+        let mut retained_raws: FxHashSet<usize> = FxHashSet::default();
+        for m in &ready_moves {
+            let sr = m.src_buf.as_raw() as usize;
+            if retained_raws.insert(sr) {
+                self.free.retiring_copy_bufs.push((m.src_buf.clone(), copy_fence));
+            }
+            let dr = m.dst_buf.as_raw() as usize;
+            if retained_raws.insert(dr) {
+                self.free.retiring_copy_bufs.push((m.dst_buf.clone(), copy_fence));
+            }
+        }
+
+        let mut by_window: FxHashMap<usize, Vec<(usize, (u32, u32))>> = FxHashMap::default();
+        let mut old_tiles: Vec<(u32, u32)> = Vec::with_capacity(ready_moves.len());
+        let mut compacted_l1 = 0usize;
+        let mut migrated_l0 = 0usize;
+
+        for m in &ready_moves {
+            by_window.entry(m.wi).or_default().push((m.va, m.dst_tile));
+            old_tiles.push(m.src_tile);
+            if m.to_l0 {
+                migrated_l0 += 1;
+            } else {
+                compacted_l1 += 1;
+            }
+        }
+
+        let mut sent_ws: Vec<usize> = Vec::new();
+        for (wi, tiles) in by_window {
+            let (b, r) = (self.windows[wi].0, self.windows[wi].1.clone());
+            TILE_WORK[0].fetch_add(tiles.len() as u64, Ordering::Relaxed);
+            TILE_WORK[1].fetch_add(1, Ordering::Relaxed);
+            self.map_tiles(&r, b, &tiles);
+            if self.page_views.is_some() {
+                sent_ws.extend(tiles.iter().map(|&(w, _)| w));
+            }
+        }
+        self.mapping_epoch = self.mapping_epoch.wrapping_add(1);
+        let _ = self.signal();
+        let swap_val = self.value;
+        if let Some(pv) = self.page_views.as_mut() {
+            pv.record_called(&sent_ws, swap_val);
+        }
+
+        for m in &ready_moves {
+            if let Some(e) = self.mapped.get_mut(&m.va) {
+                e.pool = m.dst_tile;
+                e.not_before = swap_val;
+            }
+        }
+
+        self.quarantine_tiles_with(old_tiles, extra, snapshot);
+        self.free.compacted_l1_tiles += compacted_l1 as u64;
+        self.free.migrated_l0_tiles += migrated_l0 as u64;
+        self.free.pools_drained += drained_pools;
+
+        (compacted_l1, migrated_l0)
+    }
+
+    /// Two-phase, deadlock-free sparse pool compaction and lossless cold `L1 -> L0` migration.
+    ///
+    /// - **Phase 2** (if `self.free.pending_migration` is armed): advances its non-blocking
+    ///   `Behind` checkpoint across `self.fence` + active/retiring title queues. Once every mark
+    ///   completes, re-validates every armed tile fail-closed (`validate_armed_tile_unchanged`)
+    ///   and commits `AliasingBarrier -> CopyBufferRegion -> AliasingBarrier -> UpdateTileMappings`
+    ///   on `self.queue`, quarantining old source tiles behind `swap_val` + title queues.
+    /// - **Phase 1** (when `arm_new` is true and no migration is pending): builds per-pool
+    ///   summaries for all live `L1` pools, selects whole-pool draining (`>= drain_free_pct`%
+    ///   free) and cold `L1 -> L0` plans (`select_pool_compaction_and_migration_plans`), captures
+    ///   a non-blocking `Behind` checkpoint, and either commits Phase 2 immediately (if all prior
+    ///   GPU work is already finished) or parks the plan in `self.free.pending_migration`.
+    ///
+    /// Returns `(compacted_l1_tiles, migrated_l0_tiles)`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn compact_and_migrate_pools_with(
+        &mut self,
+        extra: Option<&ID3D12CommandQueue>,
+        dirty_tiles: &FxHashSet<usize>,
+        sparse_done: u64,
+        local_pressure: bool,
+        local_over_budget: bool,
+        max_tiles: usize,
+        arm_new: bool,
+        mut snapshot: impl FnMut() -> super::super::present::QueueCompletionTry,
+    ) -> (usize, usize) {
+        if !self.uploads_ordered {
+            self.free.pending_migration = None;
+            return (0, 0);
+        }
+
+        if let Some(mut pm) = self.free.pending_migration.take() {
+            if pm.behind.failed || pm.armed_at.elapsed() >= PENDING_MIGRATION_TTL {
+                let n: usize = pm.pools.iter().map(|p| p.tiles.len()).sum();
+                self.free.migration_aborted_tiles += n as u64;
+                return (0, 0);
+            }
+            if !pm.behind.ready_to_check() {
+                self.advance_behind(&mut pm.behind, &mut snapshot);
+            }
+            if pm.behind.failed {
+                let n: usize = pm.pools.iter().map(|p| p.tiles.len()).sum();
+                self.free.migration_aborted_tiles += n as u64;
+                return (0, 0);
+            }
+            let ready = pm.behind.ready_to_check()
+                && pm
+                    .behind
+                    .marks
+                    .iter()
+                    .all(|(f, v)| fence_reached(super::super::real::fence_completed(f), *v));
+            if !ready {
+                self.free.pending_migration = Some(pm);
+                return (0, 0);
+            }
+            let allow_new_l0 = local_over_budget && sparse_l0_migrate_enabled();
+            return self.commit_armed_migration(
+                pm.pools,
+                pm.armed_submit,
+                extra,
+                dirty_tiles,
+                sparse_done,
+                allow_new_l0,
+                snapshot,
+            );
+        }
+
+        if !arm_new || max_tiles == 0 {
+            return (0, 0);
+        }
+        let compact_l1 = local_pressure && sparse_compact_enabled();
+        let l0_env_ok = local_over_budget && sparse_l0_migrate_enabled();
+        #[cfg(test)]
+        let test_force_l0 = TEST_ALLOW_L0_MIGRATE_HEAP.with(|c| c.get());
+        #[cfg(not(test))]
+        let test_force_l0 = false;
+        let has_reusable_l0 = self.free.total_l0 > 0 || !self.free.retired_l0.is_empty();
+        let l0_backoff = !test_force_l0
+            && self
+                .free
+                .l0_backoff_until
+                .is_some_and(|until| std::time::Instant::now() < until);
+        let l0_host_ok = test_force_l0
+            || (!super::super::vram::host_phys_low()
+                && !super::super::vram::hard_total_pressure_active()
+                && !super::super::vram::non_local_headroom_low());
+        let migrate_l0 = l0_env_ok && (has_reusable_l0 || (!l0_backoff && l0_host_ok));
+        if !compact_l1 && !migrate_l0 {
+            return (0, 0);
+        }
+        let max_l0_tiles = if migrate_l0 {
+            if !l0_backoff && l0_host_ok {
+                max_tiles
+            } else {
+                self.free
+                    .total_l0
+                    .saturating_add(self.free.retired_l0.len().saturating_mul(POOL_TILES as usize))
+                    .min(max_tiles)
+            }
+        } else {
+            0
+        };
+
+        let mut by_pool: FxHashMap<u32, PoolCandidateSummary> = FxHashMap::default();
+        for (h, slot) in self.pools.iter().enumerate() {
+            if slot.is_some() && self.free.is_l1(h) {
+                let hu = h as u32;
+                by_pool.insert(
+                    hu,
+                    PoolCandidateSummary {
+                        heap: hu,
+                        free_tiles: self.free.heap_len(h),
+                        unmovable_tiles: 0,
+                        cold_tiles: Vec::new(),
+                        warm_tiles: Vec::new(),
+                    },
+                );
+            }
+        }
+        if by_pool.is_empty() {
+            return (0, 0);
+        }
+
+        for &(h, _) in self.parked.values().chain(self.kept.values()) {
+            if let Some(sum) = by_pool.get_mut(&h) {
+                sum.unmovable_tiles += 1;
+            }
+        }
+
+        let blocked_vas = self.build_migration_blocked_vas(dirty_tiles);
+        let cold_age = sparse_migrate_cold_submits();
+        let now_submit = self.diag.submits;
+
+        for (&va, e) in &self.mapped {
+            if e.pool == LAZY || e.pool.0 == SHADOW_POOL {
+                continue;
+            }
+            let Some(sum) = by_pool.get_mut(&e.pool.0) else {
+                continue;
+            };
+            let pv_blocked = self.has_view_or_again(va)
+                || self.page_views.as_ref().is_some_and(|pv| {
+                    pv.gone.iter().any(|b| b.overlaps(va, va.saturating_add(TILE)))
+                });
+            let unmovable = blocked_vas.contains(&va)
+                || !fence_reached(sparse_done, e.not_before)
+                || pv_blocked
+                || self.pinned.contains_key(&e.pool)
+                || self.aliased_tiles.contains_key(&e.pool)
+                || self.tile_phys_home.contains_key(&e.pool)
+                || self.window_index(va).is_none();
+            if unmovable {
+                sum.unmovable_tiles += 1;
+                continue;
+            }
+            let is_cold = is_tile_cold_for_l0_migration(
+                e.gpu_written,
+                e.last_used_submit,
+                now_submit,
+                cold_age,
+            );
+            let armed = ArmedMigrationTile {
+                va,
+                src_tile: e.pool,
+                sent_rev: e.sent_rev,
+                gen: e.gen,
+                holes: e.holes,
+                last_used_submit: e.last_used_submit,
+                gpu_written: e.gpu_written,
+                to_l0: false,
+            };
+            if is_cold {
+                sum.cold_tiles.push(armed);
+            } else {
+                sum.warm_tiles.push(armed);
+            }
+        }
+
+        let summaries: Vec<PoolCandidateSummary> = by_pool.into_values().collect();
+        let plans = select_pool_compaction_and_migration_plans(
+            &summaries,
+            compact_l1,
+            sparse_drain_free_pct(),
+            migrate_l0 && max_l0_tiles > 0,
+            max_tiles,
+            max_l0_tiles,
+        );
+        if plans.is_empty() {
+            return (0, 0);
+        }
+
+        let extra_owned = extra
+            .filter(|q| super::super::present::queue_accepts_internal_work(q.as_raw() as usize))
+            .cloned();
+        let mut behind = Behind::new((self.fence.clone(), self.value), extra_owned);
+        self.advance_behind(&mut behind, &mut snapshot);
+        if behind.failed {
+            let n: usize = plans.iter().map(|p| p.tiles.len()).sum();
+            self.free.migration_aborted_tiles += n as u64;
+            return (0, 0);
+        }
+        let ready_now = behind.ready_to_check()
+            && behind
+                .marks
+                .iter()
+                .all(|(f, v)| fence_reached(super::super::real::fence_completed(f), *v));
+        if ready_now {
+            return self.commit_armed_migration(
+                plans,
+                now_submit,
+                extra,
+                dirty_tiles,
+                sparse_done,
+                migrate_l0 && !l0_backoff && l0_host_ok,
+                snapshot,
+            );
+        }
+        self.free.pending_migration = Some(PendingMigration {
+            pools: plans,
+            behind,
+            armed_at: std::time::Instant::now(),
+            armed_submit: now_submit,
+        });
+        (0, 0)
+    }
+
     /// Move every live pool heap whose free list already holds all `POOL_TILES` tiles into
-    /// `self.retired` stamped with `(self.value, now)`.
+    /// `self.retired` (`L1`) or `self.free.retired_l0` (`L0`), stamped with `(self.value, now)`.
+    /// Returns the number of `L1` heaps retired.
     pub(super) fn retire_all_free_heaps_now(&mut self, now: std::time::Instant) -> usize {
         let mut retired = 0usize;
         for h in 0..self.pools.len() {
             if self.pools[h].is_some() && self.free.heap_len(h) >= POOL_TILES as usize {
-                self.free.clear_heap(h);
+                let is_l0 = self.free.is_l0(h);
+                self.free.clear_heap(h, self.value);
                 if let Some(heap) = self.pools[h].take() {
-                    self.retired.push((heap, self.value, now));
-                    retired += 1;
+                    if is_l0 {
+                        self.free.retired_l0.push((heap, self.value, now));
+                    } else {
+                        self.retired.push((heap, self.value, now));
+                        retired += 1;
+                    }
                 }
             }
         }
@@ -786,8 +2307,9 @@ impl State {
     /// Pools whose every tile is free again (cooled, `COOL`) go (their video memory – and as much
     /// of the system's commit: a retail game's homes of physical pages left 0.75 GB of pools for
     /// 0.29 GB of tiles in use). Call after their tiles are unmapped and signalled. `done`: the
-    /// value the sparse queue's fence has reached. Returns GPU-completed retired heaps whose hold
-    /// age `>= retired_hold` so callers can drop them cleanly.
+    /// value the sparse queue's fence has reached. Returns GPU-completed retired `L1` heaps whose
+    /// hold age `>= retired_hold` so callers can drop them cleanly; `L0` heaps move into
+    /// `self.free.retired_l0` and are drained via `FreePools::drain_completed_retired_l0`.
     pub(super) fn retire_free_pools_with_policy(
         &mut self,
         done: u64,
@@ -812,9 +2334,14 @@ impl State {
             .filter(|&h| self.pools[h].is_some())
             .collect();
         for h in gone {
-            self.free.clear_heap(h);
+            let is_l0 = self.free.is_l0(h);
+            self.free.clear_heap(h, self.value);
             if let Some(heap) = self.pools[h].take() {
-                self.retired.push((heap, self.value, now));
+                if is_l0 {
+                    self.free.retired_l0.push((heap, self.value, now));
+                } else {
+                    self.retired.push((heap, self.value, now));
+                }
             }
         }
         released
@@ -824,8 +2351,13 @@ impl State {
         let pressure = super::super::vram::local_pressure_active();
         let hold = sparse_retired_hold(pressure);
         let cool = effective_cool(pressure);
+        let now = std::time::Instant::now();
         let released = self.retire_free_pools_with_policy(done, hold, cool);
+        let (l0_released, l0_raws) = self.free.drain_completed_retired_l0(done, hold, now);
+        let copy_bufs = self.free.reap_copy_bufs(done);
+        drop(copy_bufs);
         drop(released);
+        drop_retired_l0_heaps(l0_released, l0_raws);
     }
 
     pub(super) fn retire_free_pools(&mut self) {
@@ -1101,9 +2633,11 @@ impl State {
                             "LAZY tile {t:#x} must not coexist with a live or leaving page view"
                         );
                         let not_before = self.value + 1;
+                        let submit = self.diag.submits;
                         if let Some(e) = self.mapped.get_mut(&t) {
                             e.pool = tile;
                             e.not_before = not_before;
+                            e.last_used_submit = submit;
                         }
                         self.demoted_lazy = self.demoted_lazy.saturating_sub(1);
                         if used {
@@ -1170,6 +2704,7 @@ impl State {
                     let mut entry = TileEntry::with_holes(tile, holes);
                     entry.not_rw = not_rw;
                     entry.not_before = self.value + 1;
+                    entry.last_used_submit = self.diag.submits;
                     self.insert_tile(t, entry);
                     early_add(&mut self.runs, t, t + TILE);
                     self.to_zero.insert((t, TILE));
@@ -1215,6 +2750,7 @@ impl State {
                     let mut entry = TileEntry::with_holes(tile, holes);
                     entry.not_rw = not_rw;
                     entry.not_before = self.value + 1;
+                    entry.last_used_submit = self.diag.submits;
                     self.insert_tile(t, entry);
                     early_add(&mut self.runs, t, t + TILE);
                     if reused {

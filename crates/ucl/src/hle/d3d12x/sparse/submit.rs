@@ -324,28 +324,71 @@ impl State {
         s.drain_quarantined_with(|fence| observed_completion(observed, fence, |known, current| known.as_raw() == current.as_raw()));
         let hard_pressure = super::super::vram::hard_reclaim_active();
         let local_pressure = super::super::vram::local_pressure_active();
+        let local_over_budget = super::super::vram::local_over_budget_active();
         let active_cool = effective_cool(local_pressure);
+        let now_retire = std::time::Instant::now();
         if flushed
             || retire_due_with_cool(
                 &s.cooling,
-                !s.retired.is_empty() || s.free.has_empty_heap(),
+                !s.retired.is_empty() || !s.free.retired_l0.is_empty() || s.free.has_empty_heap(),
                 s.retire_tried,
-                std::time::Instant::now(),
+                now_retire,
                 sparse_retire_interval(local_pressure),
                 active_cool,
             )
         {
             let sparse_done = observed_completion(observed, &s.fence, |known, current| known.as_raw() == current.as_raw());
+            let retire_hold = sparse_retired_hold(local_pressure);
             let released = s.retire_free_pools_with_policy(
                 sparse_done,
-                sparse_retired_hold(local_pressure),
+                retire_hold,
                 active_cool,
             );
+            let (l0_released, l0_raws) =
+                s.free.drain_completed_retired_l0(sparse_done, retire_hold, now_retire);
+            let copy_bufs_gone = s.free.reap_copy_bufs(sparse_done);
             let released_bytes = released.len() * POOL_TILES as usize * TILE;
+            drop(copy_bufs_gone);
             drop(released);
+            drop_retired_l0_heaps(l0_released, l0_raws);
             if hard_pressure && released_bytes > 0 {
                 super::super::vram::record_hard_reclaim(false, 0, 0, 0, released_bytes as u64, 0);
             }
+        }
+        let compact_pressure = local_pressure || local_over_budget || hard_pressure;
+        let arm_due = compact_pressure
+            && (sparse_compact_enabled() || sparse_l0_migrate_enabled())
+            && s.diag.submits.saturating_sub(s.free.last_compact_submit) >= SPARSE_COMPACT_SUBMIT_CADENCE;
+        if s.free.has_pending_migration() || arm_due {
+            let mut dirty_tiles = FxHashSet::default();
+            for &p in dirty {
+                let end = p.saturating_add(page);
+                let mut t = p & !(TILE - 1);
+                while t < end {
+                    dirty_tiles.insert(t);
+                    if let Some(over) = s.mirrors.get(&t) {
+                        dirty_tiles.extend(over.iter().copied());
+                    }
+                    match t.checked_add(TILE) {
+                        Some(next) => t = next,
+                        None => break,
+                    }
+                }
+            }
+            if arm_due {
+                s.free.last_compact_submit = s.diag.submits;
+            }
+            let sparse_done_now = super::super::real::fence_completed(&s.fence);
+            let _ = s.compact_and_migrate_pools_with(
+                Some(queue),
+                &dirty_tiles,
+                sparse_done_now,
+                compact_pressure,
+                local_over_budget || hard_pressure,
+                SPARSE_MIGRATE_SUBMIT_BATCH_MAX,
+                arm_due,
+                Self::completion_snapshot_try,
+            );
         }
         let t_locked = std::time::Instant::now();
         PHASES[0].fetch_add((t_locked - t0).as_micros() as u64, Ordering::Relaxed);
@@ -390,6 +433,7 @@ impl State {
             fill.dedup();
             for &w in &fill {
                 let Some(entry) = s.mapped.get_mut(&w).filter(|e| e.src != 0) else { continue };
+                entry.last_used_submit = s.diag.submits;
                 s.counts.fills += 1;
                 for idx in 0..PAGES_PER_TILE {
                     if entry.holes & (1u16 << idx) == 0 {
@@ -447,6 +491,7 @@ impl State {
                             false
                         };
                         if !skip_lazy_zeros {
+                            entry.last_used_submit = s.diag.submits;
                             let holes = entry.holes;
                             let sent_ptr = entry.sent.as_mut_ptr();
                             let mut last_pg = usize::MAX;
@@ -520,6 +565,7 @@ impl State {
                                 false
                             };
                             if !skip_lazy_zeros {
+                                entry.last_used_submit = s.diag.submits;
                                 let mut pg = x & !(PAGE - 1);
                                 while pg < end {
                                     let idx = (pg - t) / PAGE;
@@ -563,6 +609,7 @@ impl State {
                 deferred.push(pg);
                 continue;
             };
+            entry.last_used_submit = s.diag.submits;
             // (read at the tile's CPU address: a tile over a CPU view shows that view's bytes)
             pages.push(PageSlot { cpu: entry.cpu(t) + (pg - t), win: pg, slot: &mut entry.sent[idx] });
         }
@@ -734,6 +781,29 @@ impl State {
                     c.imm_dropped,
                     pv_suffix
                 );
+                if s.free.compacted_l1_tiles > 0
+                    || s.free.migrated_l0_tiles > 0
+                    || s.free.pools_drained > 0
+                    || s.free.migration_aborted_tiles > 0
+                {
+                    let l0_pools = s
+                        .pools
+                        .iter()
+                        .enumerate()
+                        .filter(|&(h, p)| p.is_some() && s.free.is_l0(h))
+                        .count();
+                    crate::xlog_info!(
+                        "sparse pool compaction: drained {} L1 pools, compacted {} L1 tiles ({} MB), migrated {} cold tiles to L0 ({} MB), aborted {}, live L0 pools {} ({} MB)",
+                        s.free.pools_drained,
+                        s.free.compacted_l1_tiles,
+                        (s.free.compacted_l1_tiles as usize * TILE) >> 20,
+                        s.free.migrated_l0_tiles,
+                        (s.free.migrated_l0_tiles as usize * TILE) >> 20,
+                        s.free.migration_aborted_tiles,
+                        l0_pools,
+                        (l0_pools * POOL_TILES as usize * TILE) >> 20,
+                    );
+                }
             }
         }
         s.retry_pages = retry_journal(outcome, deferred, &captured.runs);
@@ -1066,6 +1136,15 @@ unsafe fn before_execute_locked_with_writes(
         LOCK_SPLIT.add(LS_WAIT, (t_got - t_lock).as_micros() as u64);
         LOCK_SPLIT.add(LS_ALL, waited);
         HELD.add(HOLDERS + behind, (t_got - t_lock).as_micros() as u64);
+    }
+    if !tracked_writes.is_empty() {
+        let next_submit = s.diag.submits.saturating_add(1);
+        for t in s.window_tiles_for(tracked_writes) {
+            if let Some(e) = s.mapped.get_mut(&t) {
+                e.gpu_written = true;
+                e.last_used_submit = next_submit;
+            }
+        }
     }
     let (step, excess) = s.before_execute_on_with(queue, dirty, page, &observed, look.as_deref_mut(), &mut metric_runs, t_started);
     let outcome = match step {

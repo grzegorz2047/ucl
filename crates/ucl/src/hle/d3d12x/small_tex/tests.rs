@@ -121,7 +121,7 @@ fn pool_stays_available_while_a_heap_is_being_created() {
         assert_eq!(units.take(UNITS), Some(0));
         *POOL.lock().unwrap() = Some(Pool {
             dev: DEVICE,
-            heaps: vec![Some((existing, units))],
+            heaps: vec![Some(PoolHeap { heap: existing, units, is_l0: false })],
             free_slots: Vec::new(),
             live: HashMap::from([(RESOURCE, (0, 0, 1))]),
             units_live: 1,
@@ -244,7 +244,11 @@ fn pool_packs_fullest_partial_heap_first_and_reclaims_empty_heaps() {
 
     let mut pool = Pool {
         dev: 1,
-        heaps: vec![Some((dummy_heap(), u0)), Some((dummy_heap(), u1)), Some((dummy_heap(), u2))],
+        heaps: vec![
+            Some(PoolHeap { heap: dummy_heap(), units: u0, is_l0: false }),
+            Some(PoolHeap { heap: dummy_heap(), units: u1, is_l0: false }),
+            Some(PoolHeap { heap: dummy_heap(), units: u2, is_l0: false }),
+        ],
         free_slots: Vec::new(),
         live: HashMap::new(),
         units_live: 210,
@@ -256,27 +260,231 @@ fn pool_packs_fullest_partial_heap_first_and_reclaims_empty_heaps() {
 
     // Freeing all units of heap 0 leaves only heaps 0 (empty) and 2 (empty); with keep_spare = 1,
     // reclaiming detaches one empty heap and keeps slot reuse intact.
-    pool.heaps[0].as_mut().unwrap().1.give(0, 10);
-    assert!(pool.heaps[0].as_ref().unwrap().1.is_empty());
-    assert!(pool.heaps[2].as_ref().unwrap().1.is_empty());
+    pool.heaps[0].as_mut().unwrap().units.give(0, 10);
+    assert!(pool.heaps[0].as_ref().unwrap().units.is_empty());
+    assert!(pool.heaps[2].as_ref().unwrap().units.is_empty());
     let mut detached = Vec::new();
     let mut kept = 0usize;
     for k in 0..pool.heaps.len() {
-        if pool.heaps[k].as_ref().is_some_and(|(_, u)| u.is_empty()) {
+        if pool.heaps[k].as_ref().is_some_and(|ph| ph.units.is_empty()) {
             if kept < 1 {
                 kept += 1;
-            } else if let Some((h, _)) = pool.heaps[k].take() {
+            } else if let Some(ph) = pool.heaps[k].take() {
                 pool.free_slots.push(k);
-                detached.push(h);
+                detached.push(ph.heap);
             }
         }
     }
     assert_eq!(detached.len(), 1);
     assert_eq!(pool.heaps.iter().filter(|h| h.is_some()).count(), 2);
     // Slot 2 was freed and is reused on next push_heap without growing `heaps.len()`.
-    let reused_slot = pool.push_heap(detached.pop().unwrap(), Units::new());
+    let reused_slot = pool.push_heap(detached.pop().unwrap(), Units::new(), false);
     assert_eq!(reused_slot, 2);
     assert_eq!(pool.heaps.len(), 3);
     // Drop dummy heap boxes cleanly via leaked pointers avoided only when real D3D12 COM objects are used.
     std::mem::forget(pool);
+}
+
+#[test]
+fn small_tex_l0_spill_eligibility_rejects_rt_ds_uav_buffers_and_respects_guards() {
+    assert!(parse_l0_spill_enabled(None));
+    assert!(parse_l0_spill_enabled(Some("")));
+    assert!(parse_l0_spill_enabled(Some("1")));
+    assert!(!parse_l0_spill_enabled(Some("0")));
+    assert!(!parse_l0_spill_enabled(Some("false")));
+    assert!(!parse_l0_spill_enabled(Some("off")));
+
+    {
+        let _off = set_test_l0_spill_enabled(false);
+        assert!(!l0_spill_enabled());
+        let _on = set_test_l0_spill_enabled(true);
+        assert!(l0_spill_enabled());
+    }
+
+    let cold_2d = tex(
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        64,
+        64,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_RESOURCE_FLAG_NONE,
+    );
+    let cold_1d = tex(
+        D3D12_RESOURCE_DIMENSION_TEXTURE1D,
+        256,
+        1,
+        DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+        D3D12_RESOURCE_FLAG_NONE,
+    );
+    assert!(is_cold_sampled_small_tex_desc(&cold_2d));
+    assert!(is_cold_sampled_small_tex_desc(&cold_1d));
+
+    // Reject RT, DS, UAV, MSAA, and buffers cleanly.
+    for hot_flag in [
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    ] {
+        let hot = tex(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 64, 64, DXGI_FORMAT_R8G8B8A8_UNORM, hot_flag);
+        assert!(!is_cold_sampled_small_tex_desc(&hot));
+        assert!(!should_prefer_l0_heap(&hot, true, true, false, false, false));
+    }
+    let mut msaa = cold_2d;
+    msaa.SampleDesc.Count = 4;
+    assert!(!is_cold_sampled_small_tex_desc(&msaa));
+    assert!(!should_prefer_l0_heap(&msaa, true, true, false, false, false));
+
+    let mut buf = tex(
+        D3D12_RESOURCE_DIMENSION_BUFFER,
+        4096,
+        1,
+        windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN,
+        D3D12_RESOURCE_FLAG_NONE,
+    );
+    buf.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    assert!(!is_cold_sampled_small_tex_desc(&buf));
+    assert!(!should_prefer_l0_heap(&buf, true, true, false, false, false));
+
+    // Cold sampled texture prefers L0 ONLY when spill is enabled, local VRAM is under pressure,
+    // and host RAM, combined residency, and non-local headroom all hold.
+    assert!(should_prefer_l0_heap(&cold_2d, true, true, false, false, false));
+    assert!(!should_prefer_l0_heap(&cold_2d, false, true, false, false, false), "toggle off");
+    assert!(!should_prefer_l0_heap(&cold_2d, true, false, false, false, false), "no local pressure");
+    assert!(!should_prefer_l0_heap(&cold_2d, true, true, true, false, false), "host phys low");
+    assert!(!should_prefer_l0_heap(&cold_2d, true, true, false, true, false), "hard total pressure");
+    assert!(!should_prefer_l0_heap(&cold_2d, true, true, false, false, true), "non-local headroom low");
+}
+
+#[test]
+fn small_tex_l0_pool_tier_separation_accounting_and_reclaim_untrack() {
+    const CHILD: &str = "UCL_TEST_SMALL_TEXTURE_L0_TIER_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        crate::gpu::recomp::runner::run_child_test(
+            "hle::d3d12x::small_tex::tests::small_tex_l0_pool_tier_separation_accounting_and_reclaim_untrack",
+            CHILD,
+            "small textures L0 tier separation, live_l0 accounting, and empty-heap reclaim",
+        );
+        return;
+    }
+
+    use std::sync::OnceLock;
+
+    unsafe extern "system" fn noop_release(_this: *mut c_void) -> u32 {
+        0
+    }
+
+    fn dummy_heap() -> ID3D12Heap {
+        static VTABLE: OnceLock<[usize; 3]> = OnceLock::new();
+        let vt = VTABLE.get_or_init(|| [0, 0, noop_release as usize]).as_ptr();
+        let ptr = Box::into_raw(Box::new(vt));
+        unsafe { ID3D12Heap::from_raw(ptr.cast()) }
+    }
+
+    std::env::set_var("UCL_SMALL_TEXTURES", "1");
+    let _compact = super::super::vram::set_test_vram_compact_enabled(true);
+    let _budget = super::super::vram::set_test_local_budget(Some(5000 << 20), None);
+    super::super::vram::reset_global_local_budget_for_test();
+
+    const DEV: usize = 0x5555;
+    let l1_h = dummy_heap();
+    let l1_raw = l1_h.as_raw() as usize;
+    let mut l1_u = Units::new();
+    assert_eq!(l1_u.take(4), Some(0));
+
+    *POOL.lock().unwrap() = Some(Pool {
+        dev: DEV,
+        heaps: vec![Some(PoolHeap { heap: l1_h, units: l1_u, is_l0: false })],
+        free_slots: Vec::new(),
+        live: HashMap::new(),
+        units_live: 4,
+    });
+    assert_eq!(heap_bytes_for(DEV), HEAP_BYTES);
+    assert_eq!(l0_heap_bytes_for(DEV), 0);
+
+    // Under local pressure (`prefer_l0 = true`), installing a new 4 MiB L0 heap keeps L1 bytes
+    // unchanged and separates L0 accounting cleanly.
+    let (l0_raw, l0_idx, l0_first, installed_l0) = take_units_with_tier(
+        DEV,
+        8,
+        true,
+        |want_l0| {
+            assert!(want_l0);
+            Some((dummy_heap(), true))
+        },
+        || panic!("must not reclaim when L0 creation succeeds"),
+    )
+    .expect("L0 placement");
+    assert_eq!((l0_idx, l0_first), (1, 0));
+    assert_eq!(installed_l0, Some(l0_raw));
+    assert_ne!(l0_raw, l1_raw);
+    super::super::vram::track_live_l0_resource(l0_raw, HEAP_BYTES);
+    assert_eq!(heap_bytes_for(DEV), HEAP_BYTES, "L0 heap must not inflate L1 Video heap bytes");
+    assert_eq!(l0_heap_bytes_for(DEV), HEAP_BYTES);
+    assert_eq!(super::super::vram::live_l0_bytes(), HEAP_BYTES);
+
+    // Subsequent pressure placement packs into the existing L0 heap (0 new heap allocs).
+    let (reused_raw, reused_idx, reused_first, newly_made) = take_units_with_tier(
+        DEV,
+        4,
+        true,
+        |_| panic!("must reuse existing L0 heap"),
+        || panic!("must not reclaim"),
+    )
+    .expect("pack into existing L0 heap");
+    assert_eq!((reused_raw, reused_idx, reused_first, newly_made), (l0_raw, 1, 8, None));
+
+    // Fill the remaining L0 heap units so the next pressure placement must ask for a new L0 heap,
+    // and verify that withholding L0 (e.g. soft-L0 cap or host RAM floor) falls back cleanly to
+    // existing L1 heap space at zero new VRAM cost.
+    let (fb_raw, fb_idx, fb_first, fb_new_l0) = take_units_with_tier(
+        DEV,
+        2,
+        true,
+        |_| panic!("existing L0 heap still has room"),
+        || panic!("must not reclaim"),
+    )
+    .expect("takes remaining L0 units");
+    assert_eq!((fb_raw, fb_idx, fb_first, fb_new_l0), (l0_raw, 1, 12, None));
+    {
+        let mut g = POOL.lock().unwrap();
+        let l0_units = &mut g.as_mut().unwrap().heaps[1].as_mut().unwrap().units;
+        assert_eq!(l0_units.take(UNITS - 14), Some(14));
+    }
+    let (fb2_raw, fb2_idx, fb2_first, fb2_new_l0) = take_units_with_tier(
+        DEV,
+        2,
+        true,
+        |want_l0| {
+            assert!(want_l0);
+            None
+        },
+        || panic!("existing L1 heap has room; must not reclaim"),
+    )
+    .expect("withheld L0 falls back to existing L1 heap");
+    assert_eq!((fb2_raw, fb2_idx, fb2_first, fb2_new_l0), (l1_raw, 0, 4, None));
+
+    // Freeing all units in both heaps and reclaiming with keep_spare=1:
+    // keeps the 1 L1 spare heap, ALWAYS detaches the empty L0 heap (bytes=0 for local reclaim
+    // accounting), and untracks `live_l0_bytes` back to 0!
+    {
+        let mut g = POOL.lock().unwrap();
+        let p = g.as_mut().unwrap();
+        p.heaps[0].as_mut().unwrap().units.give(0, 6);
+        p.heaps[1].as_mut().unwrap().units.give(0, UNITS);
+    }
+    let detached = reclaim_empty_heaps(DEV, 1);
+    assert_eq!(detached.len(), 1, "empty L0 heap must detach even with keep_spare=1");
+    assert!(detached[0].is_l0);
+    assert_eq!(detached[0].bytes, 0, "L0 heap detachment must report 0 local VRAM bytes");
+    assert_eq!(heap_bytes_for(DEV), HEAP_BYTES, "1 spare L1 heap kept");
+    assert_eq!(l0_heap_bytes_for(DEV), 0);
+    assert_eq!(super::super::vram::live_l0_bytes(), 0, "detached L0 heap must untrack live_l0_bytes");
+
+    // Restoring detached L0 heap on failed retirement re-tracks live_l0_bytes cleanly.
+    restore_heaps(DEV, detached);
+    assert_eq!(l0_heap_bytes_for(DEV), HEAP_BYTES);
+    assert_eq!(super::super::vram::live_l0_bytes(), HEAP_BYTES);
+
+    let pool = POOL.lock().unwrap().take();
+    std::mem::forget(pool);
+    super::super::vram::reset_global_local_budget_for_test();
 }

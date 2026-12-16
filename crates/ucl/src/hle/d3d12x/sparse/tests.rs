@@ -18,6 +18,7 @@ mod page_view_reclaim;
 mod page_view_states;
 mod page_view_walk;
 mod page_view_writes;
+mod pool_compaction;
 mod quarantine;
 mod readback_order;
 mod readbacks;

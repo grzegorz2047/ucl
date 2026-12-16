@@ -2061,6 +2061,7 @@ fn retire_candidates_include_small_tex_heaps_and_sum_separately_from_pools_and_a
         small_tex: vec![crate::hle::d3d12x::small_tex::ReclaimedSmallTexHeap {
             heap,
             bytes: 4 << 20,
+            is_l0: false,
         }],
     };
     assert!(!cands.is_empty());

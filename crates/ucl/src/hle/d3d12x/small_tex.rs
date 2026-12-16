@@ -32,6 +32,86 @@ const UNITS: usize = (HEAP_BYTES / UNIT) as usize;
 /// DXGI local budget / VRAM threshold below which 4 KiB small-texture packing defaults on (9 GiB).
 const LOW_VRAM_BUDGET_BYTES: u64 = 9 << 30;
 
+fn parse_l0_spill_enabled(env: Option<&str>) -> bool {
+    match env.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") => false,
+        _ => true,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_L0_SPILL_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+struct TestL0SpillGuard {
+    prev: Option<bool>,
+}
+
+#[cfg(test)]
+impl Drop for TestL0SpillGuard {
+    fn drop(&mut self) {
+        TEST_L0_SPILL_OVERRIDE.with(|c| c.set(self.prev));
+    }
+}
+
+#[cfg(test)]
+fn set_test_l0_spill_enabled(enabled: bool) -> TestL0SpillGuard {
+    let prev = TEST_L0_SPILL_OVERRIDE.with(|c| c.replace(Some(enabled)));
+    TestL0SpillGuard { prev }
+}
+
+/// Whether cold read-only small sampled textures may spill into 4 MiB `CUSTOM(L0)` heaps when
+/// local VRAM is under pressure and host RAM / commit / soft-L0 cap guards allow
+/// (`UCL_SMALL_TEX_L0_SPILL`, default on; `"0"` / `"false"` / `"off"` disables).
+fn l0_spill_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(ov) = TEST_L0_SPILL_OVERRIDE.with(|c| c.get()) {
+        return ov;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let env = std::env::var("UCL_SMALL_TEX_L0_SPILL").ok();
+        let on = parse_l0_spill_enabled(env.as_deref());
+        if !on {
+            crate::xlog_info!("D3D12.X: UCL_SMALL_TEX_L0_SPILL=0 - small textures stay on L1 DEFAULT heaps");
+        }
+        on
+    })
+}
+
+/// Pure eligibility check: only single-sample, non-buffer, read-only sampled textures (no RT/DS/UAV)
+/// qualify for 4 KiB placement and cold L0 heap spilling.
+fn is_cold_sampled_small_tex_desc(desc: &D3D12_RESOURCE_DESC) -> bool {
+    let shut = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+        | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
+        | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER
+        && desc.Dimension != D3D12_RESOURCE_DIMENSION_UNKNOWN
+        && (desc.Flags & shut).0 == 0
+        && desc.SampleDesc.Count == 1
+}
+
+/// Pure policy deciding whether `small_tex::place` should prefer a 4 MiB `CUSTOM(L0)` non-local
+/// heap over an `L1` local VRAM heap (exact discrete-GPU, soft-L0 cap, host-RAM/commit floors,
+/// and combined OS residency ceiling are enforced via `vram::fallback_heap_properties`).
+fn should_prefer_l0_heap(
+    desc: &D3D12_RESOURCE_DESC,
+    spill_enabled: bool,
+    local_pressure: bool,
+    host_phys_low: bool,
+    hard_total_pressure: bool,
+    non_local_low: bool,
+) -> bool {
+    spill_enabled
+        && is_cold_sampled_small_tex_desc(desc)
+        && local_pressure
+        && !host_phys_low
+        && !hard_total_pressure
+        && !non_local_low
+}
+
 fn enabled_for_budget(env: Option<&str>, under_wine: bool, local_budget_bytes: Option<u64>) -> bool {
     match env.map(str::trim).filter(|s| !s.is_empty()) {
         Some(v) if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") => false,
@@ -105,11 +185,17 @@ impl Units {
     }
 }
 
+struct PoolHeap {
+    heap: ID3D12Heap,
+    units: Units,
+    is_l0: bool,
+}
+
 struct Pool {
     /// the device the heaps are of
     dev: usize,
     /// backing 4 MiB heaps by stable slot index (`None` when an empty heap has been detached for GPU retirement)
-    heaps: Vec<Option<(ID3D12Heap, Units)>>,
+    heaps: Vec<Option<PoolHeap>>,
     free_slots: Vec<usize>,
     /// live texture → (heap, first unit, units)
     live: HashMap<usize, (usize, usize, usize)>,
@@ -117,65 +203,76 @@ struct Pool {
 }
 
 impl Pool {
-    fn push_heap(&mut self, heap: ID3D12Heap, units: Units) -> usize {
+    fn push_heap(&mut self, heap: ID3D12Heap, units: Units, is_l0: bool) -> usize {
+        let entry = PoolHeap { heap, units, is_l0 };
         if let Some(slot) = self.free_slots.pop() {
             debug_assert!(self.heaps[slot].is_none());
-            self.heaps[slot] = Some((heap, units));
+            self.heaps[slot] = Some(entry);
             slot
         } else {
-            self.heaps.push(Some((heap, units)));
+            self.heaps.push(Some(entry));
             self.heaps.len() - 1
         }
     }
 
-    fn take(&mut self, n: usize) -> Option<(usize, usize, usize)> {
+    fn take_in_tier(&mut self, n: usize, want_l0: bool) -> Option<(usize, usize, usize)> {
         if super::vram::compact_enabled() {
             // Pack fullest non-empty fitting heaps first so sparse/nearly-empty heaps drain cleanly
             // toward `used_units == 0` instead of being re-dirtied; use empty heaps only last.
             let mut partial: Vec<(usize, usize)> = Vec::new();
             let mut empty_slots: Vec<usize> = Vec::new();
             for (k, slot) in self.heaps.iter().enumerate() {
-                let Some((_, u)) = slot else { continue };
-                if n >= u.no_run || u.used_units + n > u.used.len() {
+                let Some(ph) = slot else { continue };
+                if ph.is_l0 != want_l0 || n >= ph.units.no_run || ph.units.used_units + n > ph.units.used.len() {
                     continue;
                 }
-                if u.used_units > 0 {
-                    partial.push((u.used_units, k));
+                if ph.units.used_units > 0 {
+                    partial.push((ph.units.used_units, k));
                 } else {
                     empty_slots.push(k);
                 }
             }
             partial.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
             for (_, k) in partial.into_iter().chain(empty_slots.into_iter().map(|k| (0, k))) {
-                let (h, u) = self.heaps[k].as_mut().unwrap();
-                if let Some(first) = u.take(n) {
-                    return Some((h.as_raw() as usize, k, first));
+                let ph = self.heaps[k].as_mut().unwrap();
+                if let Some(first) = ph.units.take(n) {
+                    return Some((ph.heap.as_raw() as usize, k, first));
                 }
             }
             None
         } else {
             self.heaps.iter_mut().enumerate().find_map(|(k, slot)| {
-                let (h, u) = slot.as_mut()?;
-                u.take(n).map(|first| (h.as_raw() as usize, k, first))
+                let ph = slot.as_mut().filter(|ph| ph.is_l0 == want_l0)?;
+                ph.units.take(n).map(|first| (ph.heap.as_raw() as usize, k, first))
             })
         }
+    }
+
+    #[cfg(test)]
+    fn take(&mut self, n: usize) -> Option<(usize, usize, usize)> {
+        self.take_in_tier(n, false)
     }
 }
 
 pub(super) struct ReclaimedSmallTexHeap {
     pub(super) heap: ID3D12Heap,
     pub(super) bytes: u64,
+    pub(super) is_l0: bool,
 }
 
 static POOL: Mutex<Option<Pool>> = Mutex::new(None);
 
-fn take_units(
+/// Reserve `n` 4 KiB placement units on `dev`, preferring L0 heaps when `prefer_l0` is true.
+/// Returns `(heap_raw, heap_index, first_unit, newly_installed_l0_heap_raw)`.
+/// Never holds `POOL` across `make_heap`, `reclaim`, or dropping an unused candidate heap.
+fn take_units_with_tier(
     dev: usize,
     n: usize,
-    mut make_heap: impl FnMut() -> Option<ID3D12Heap>,
+    prefer_l0: bool,
+    mut make_heap: impl FnMut(bool) -> Option<(ID3D12Heap, bool)>,
     reclaim: impl FnOnce(),
-) -> Option<(usize, usize, usize)> {
-    let take_existing = || {
+) -> Option<(usize, usize, usize, Option<usize>)> {
+    let take_existing = |want_l0: bool| -> Option<Option<(usize, usize, usize)>> {
         let mut g = POOL.lock().unwrap();
         let pool = g.get_or_insert_with(|| Pool {
             dev,
@@ -184,47 +281,89 @@ fn take_units(
             live: HashMap::new(),
             units_live: 0,
         });
-        (pool.dev == dev).then(|| pool.take(n))
+        (pool.dev == dev).then(|| pool.take_in_tier(n, want_l0))
     };
-    if let Some(placement) = take_existing()? {
-        return Some(placement);
+    if let Some((raw, idx, first)) = take_existing(prefer_l0)? {
+        return Some((raw, idx, first, None));
     }
-    let mut heap = make_heap();
-    if heap.is_none() {
-        reclaim();
-        if let Some(placement) = take_existing()? {
-            return Some(placement);
+    let mut candidate = make_heap(prefer_l0);
+    if candidate.is_none() && prefer_l0 {
+        // L0 heap creation was withheld (e.g. L0 cap, host RAM floor, or UMA): reuse any existing
+        // L1 heap with room at zero new VRAM cost before triggering reclaim or a new L1 heap.
+        if let Some((raw, idx, first)) = take_existing(false)? {
+            return Some((raw, idx, first, None));
         }
-        heap = make_heap();
+        candidate = make_heap(false);
+    }
+    if candidate.is_none() {
+        reclaim();
+        if let Some((raw, idx, first)) = take_existing(prefer_l0)? {
+            return Some((raw, idx, first, None));
+        }
+        if prefer_l0 {
+            if let Some((raw, idx, first)) = take_existing(false)? {
+                return Some((raw, idx, first, None));
+            }
+        }
+        candidate = make_heap(false);
     }
 
     // Another placement or release may have made room. The candidate is owned outside this
     // guard's scope so returning an existing placement or rejecting the device releases it unlocked.
+    let (heap, is_l0) = candidate?;
     let mut g = POOL.lock().unwrap();
-    let pool = g.as_mut().filter(|pool| pool.dev == dev)?;
-    if let Some(placement) = pool.take(n) {
-        return Some(placement);
+    let Some(pool) = g.as_mut().filter(|pool| pool.dev == dev) else {
+        drop(g);
+        drop(heap);
+        return None;
+    };
+    if let Some((raw, idx, first)) = pool.take_in_tier(n, is_l0) {
+        drop(g);
+        drop(heap);
+        return Some((raw, idx, first, None));
     }
-    let raw = heap.as_ref()?.as_raw() as usize;
+    let raw = heap.as_raw() as usize;
     let mut units = Units::new();
     let first = units.take(n)?;
-    let heap_index = pool.push_heap(heap?, units);
-    let live_heaps = pool.heaps.iter().filter(|h| h.is_some()).count();
-    if live_heaps <= 4 || live_heaps.is_power_of_two() {
-        let prio = if super::residency_priority::enabled() {
-            "normal (UCL_RESIDENCY_PRIORITY)"
+    let heap_index = pool.push_heap(heap, units, is_l0);
+    let live_tier_heaps = pool
+        .heaps
+        .iter()
+        .filter(|h| h.as_ref().is_some_and(|ph| ph.is_l0 == is_l0))
+        .count();
+    if live_tier_heaps <= 4 || live_tier_heaps.is_power_of_two() {
+        if is_l0 {
+            crate::xlog_info!(
+                "D3D12.X: small textures: L0 heap {live_tier_heaps} of 4 MiB made (cold non-local spill under local VRAM pressure)"
+            );
         } else {
-            "default, no override (as for a committed texture)"
-        };
-        crate::xlog_info!("D3D12.X: small textures: heap {live_heaps} of 4 MiB made, residency priority: {prio}");
+            let prio = if super::residency_priority::enabled() {
+                "normal (UCL_RESIDENCY_PRIORITY)"
+            } else {
+                "default, no override (as for a committed texture)"
+            };
+            crate::xlog_info!(
+                "D3D12.X: small textures: heap {live_tier_heaps} of 4 MiB made, residency priority: {prio}"
+            );
+        }
     }
-    Some((raw, heap_index, first))
+    Some((raw, heap_index, first, is_l0.then_some(raw)))
+}
+
+#[cfg(test)]
+fn take_units(
+    dev: usize,
+    n: usize,
+    mut make_heap: impl FnMut() -> Option<ID3D12Heap>,
+    reclaim: impl FnOnce(),
+) -> Option<(usize, usize, usize)> {
+    take_units_with_tier(dev, n, false, |_| make_heap().map(|h| (h, false)), reclaim)
+        .map(|(raw, idx, first, _)| (raw, idx, first))
 }
 
 /// The units `desc` takes on a 4 KiB placement, or None when the PC does not place it so.
 pub(super) unsafe fn units_for(dev: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> Option<usize> {
-    let shut = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-    if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER || desc.Dimension == D3D12_RESOURCE_DIMENSION_UNKNOWN || (desc.Flags & shut).0 != 0 || desc.SampleDesc.Count != 1 {
+    if !is_cold_sampled_small_tex_desc(desc) {
         return None;
     }
     let mut small = *desc;
@@ -265,26 +404,81 @@ pub(super) unsafe fn place(this: *mut c_void, desc: &D3D12_RESOURCE_DESC, state:
     let n = units_for(dev, desc)?;
     let mut small = *desc;
     small.Alignment = UNIT;
-    let hd = D3D12_HEAP_DESC {
+    let l1_hd = D3D12_HEAP_DESC {
         SizeInBytes: HEAP_BYTES,
         Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
         Alignment: 0,
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
     };
+    let spill_on = l0_spill_enabled();
+    let local_pressure = super::vram::local_over_budget_active()
+        || super::vram::local_pressure_active()
+        || super::vram::hard_reclaim_active();
+    let prefer_l0 = should_prefer_l0_heap(
+        desc,
+        spill_on,
+        local_pressure,
+        super::vram::host_phys_low(),
+        super::vram::hard_total_pressure_active(),
+        super::vram::non_local_headroom_low(),
+    );
+    let try_make_l0_heap = || -> Option<ID3D12Heap> {
+        let (props, used_l0, _) = super::vram::fallback_heap_properties(
+            dev,
+            true,
+            false,
+            desc.Flags,
+            HEAP_BYTES,
+        );
+        if !used_l0 {
+            return None;
+        }
+        let l0_hd = D3D12_HEAP_DESC {
+            SizeInBytes: HEAP_BYTES,
+            Properties: props,
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        dev.CreateHeap(&l0_hd, &mut heap).ok()?;
+        let heap = heap?;
+        super::residency_priority::set_heap(dev, &heap, super::residency_priority::ResidencyTier::Low);
+        Some(heap)
+    };
     // Reserve the units first. The heap stays in the pool while the resource is made unlocked.
-    // Track budget refusal locally across `take_units`'s reclaim retry so TLS is only marked if
-    // placement actually falls through to `None` (never leaked onto a subsequent call on success),
-    // and soft budget refusals route to the rate-limited reclaim path instead of full OOM recovery.
+    // Track budget refusal locally across `take_units_with_tier`'s reclaim retry so TLS is only
+    // marked if placement actually falls through to `None` (never leaked onto a subsequent call
+    // on success), and soft budget refusals route to the rate-limited reclaim path instead of full
+    // OOM recovery.
     let budget_refused = std::cell::Cell::new(false);
-    let Some((heap_raw, heap_index, first)) = take_units(
+    let l0_attempted = std::cell::Cell::new(false);
+    let Some((heap_raw, heap_index, first, new_l0_heap_raw)) = take_units_with_tier(
         this as usize,
         n,
-        || {
+        prefer_l0,
+        |want_l0| {
             budget_refused.set(false);
+            if want_l0 {
+                l0_attempted.set(true);
+                return try_make_l0_heap().map(|h| (h, true));
+            }
             let budget_reservation = if super::vram::local_budget_all_default_enabled() {
                 match super::vram::reserve_local_budget(dev, HEAP_BYTES) {
                     Ok(res) => Some(res),
                     Err(_) => {
+                        // Local budget refused a new L1 4 MiB heap: spill to a compact 4 MiB L0
+                        // heap when host RAM/commit floors and soft-L0 cap allow rather than
+                        // falling through to 64 KiB-per-texture committed L0 allocations.
+                        if spill_on
+                            && !l0_attempted.replace(true)
+                            && !super::vram::host_phys_low()
+                            && !super::vram::hard_total_pressure_active()
+                            && !super::vram::non_local_headroom_low()
+                        {
+                            if let Some(l0_heap) = try_make_l0_heap() {
+                                return Some((l0_heap, true));
+                            }
+                        }
                         budget_refused.set(true);
                         return None;
                     }
@@ -293,15 +487,16 @@ pub(super) unsafe fn place(this: *mut c_void, desc: &D3D12_RESOURCE_DESC, state:
                 None
             };
             let mut heap: Option<ID3D12Heap> = None;
-            dev.CreateHeap(&hd, &mut heap).ok()?;
+            dev.CreateHeap(&l1_hd, &mut heap).ok()?;
             let heap = heap?;
             if let Some(res) = budget_reservation {
                 res.commit(HEAP_BYTES);
             }
             super::residency_priority::set_heap(dev, &heap, super::residency_priority::ResidencyTier::Normal);
-            Some(heap)
+            Some((heap, false))
         },
         || {
+            l0_attempted.set(false);
             if budget_refused.get() {
                 let _ = super::vram::reclaim_for_soft_budget_refusal_for(this, HEAP_BYTES);
             } else {
@@ -314,12 +509,17 @@ pub(super) unsafe fn place(this: *mut c_void, desc: &D3D12_RESOURCE_DESC, state:
         }
         return None;
     };
+    // Account newly installed 4 MiB L0 heap strictly outside `POOL` lock (preserves lock ordering).
+    if let Some(l0_raw) = new_l0_heap_raw {
+        super::vram::note_local_budget_fallback_l0(HEAP_BYTES);
+        super::vram::track_live_l0_resource(l0_raw, HEAP_BYTES);
+    }
     let hr = super::real::dev_create_placed_resource(this, heap_raw, first * UNIT as usize, &small as *const _ as usize, state as usize, clear as usize, riid, ppv);
     let mut g = POOL.lock().unwrap();
     let pool = g.as_mut().unwrap();
     if hr < 0 || (*ppv).is_null() {
-        if let Some((_, units)) = pool.heaps[heap_index].as_mut() {
-            units.give(first, n);
+        if let Some(ph) = pool.heaps[heap_index].as_mut() {
+            ph.units.give(first, n);
         }
         static FAILED: AtomicU64 = AtomicU64::new(0);
         if FAILED.fetch_add(1, Ordering::Relaxed) < 4 {
@@ -332,9 +532,10 @@ pub(super) unsafe fn place(this: *mut c_void, desc: &D3D12_RESOURCE_DESC, state:
     static PLACED: AtomicU64 = AtomicU64::new(0);
     let k = PLACED.fetch_add(1, Ordering::Relaxed) + 1;
     if k.is_power_of_two() && k >= 64 {
-        let live_heaps = pool.heaps.iter().filter(|h| h.is_some()).count();
+        let live_l1 = pool.heaps.iter().filter(|h| h.as_ref().is_some_and(|ph| !ph.is_l0)).count();
+        let live_l0 = pool.heaps.iter().filter(|h| h.as_ref().is_some_and(|ph| ph.is_l0)).count();
         crate::xlog_info!(
-            "D3D12.X: {k} small textures on 4 KiB placements so far; {} live in {} KiB of {live_heaps} heaps of 4 MiB (committed: at least {} KiB)",
+            "D3D12.X: {k} small textures on 4 KiB placements so far; {} live in {} KiB of {live_l1} L1 + {live_l0} L0 heaps of 4 MiB (committed: at least {} KiB)",
             pool.live.len(),
             pool.units_live * UNIT as usize >> 10,
             pool.live.len() * 64
@@ -343,14 +544,31 @@ pub(super) unsafe fn place(this: *mut c_void, desc: &D3D12_RESOURCE_DESC, state:
     Some(hr)
 }
 
-/// Total video-memory bytes of 4 MiB small-texture heaps currently allocated for `device`.
+/// Total local video-memory (L1) bytes of 4 MiB small-texture heaps currently allocated for `device`.
 pub(super) fn heap_bytes_for(device: usize) -> u64 {
     if !enabled() || device == 0 {
         return 0;
     }
     POOL.lock().unwrap().as_ref().map_or(0, |pool| {
         if pool.dev == device {
-            (pool.heaps.iter().filter(|h| h.is_some()).count() as u64).saturating_mul(HEAP_BYTES)
+            (pool.heaps.iter().filter(|h| h.as_ref().is_some_and(|ph| !ph.is_l0)).count() as u64)
+                .saturating_mul(HEAP_BYTES)
+        } else {
+            0
+        }
+    })
+}
+
+/// Total non-local (`CUSTOM(L0)`) bytes of 4 MiB small-texture spill heaps currently allocated for `device`.
+#[cfg(test)]
+fn l0_heap_bytes_for(device: usize) -> u64 {
+    if !enabled() || device == 0 {
+        return 0;
+    }
+    POOL.lock().unwrap().as_ref().map_or(0, |pool| {
+        if pool.dev == device {
+            (pool.heaps.iter().filter(|h| h.as_ref().is_some_and(|ph| ph.is_l0)).count() as u64)
+                .saturating_mul(HEAP_BYTES)
         } else {
             0
         }
@@ -358,31 +576,51 @@ pub(super) fn heap_bytes_for(device: usize) -> u64 {
 }
 
 /// Detach completely empty (`used_units == 0`) 4 MiB small-texture heaps above `keep_spare` for
-/// multi-queue GPU retirement via `vram::retirement`. Safe against concurrent `small_tex::place`
-/// because `take_units` reserves `used_units += n` under `POOL` before releasing it.
+/// multi-queue GPU retirement via `vram::retirement`. Empty L0 spill heaps are always detached
+/// first (never consuming `keep_spare` local spare slots) and untracked from `live_l0_bytes`
+/// strictly outside `POOL`. Safe against concurrent `small_tex::place` because
+/// `take_units_with_tier` reserves `used_units += n` under `POOL` before releasing it.
 pub(super) fn reclaim_empty_heaps(dev_key: usize, keep_spare: usize) -> Vec<ReclaimedSmallTexHeap> {
     if !enabled() || !super::vram::compact_enabled() || dev_key == 0 {
         return Vec::new();
     }
-    let mut g = POOL.lock().unwrap();
-    let Some(pool) = g.as_mut().filter(|p| p.dev == dev_key) else {
-        return Vec::new();
+    let (reclaimed, untracked_l0) = {
+        let mut g = POOL.lock().unwrap();
+        let Some(pool) = g.as_mut().filter(|p| p.dev == dev_key) else {
+            return Vec::new();
+        };
+        let mut kept_l1 = 0usize;
+        let mut reclaimed = Vec::new();
+        let mut untracked_l0 = Vec::new();
+        for k in 0..pool.heaps.len() {
+            let Some((is_empty, is_l0)) = pool.heaps[k].as_ref().map(|ph| (ph.units.is_empty(), ph.is_l0)) else {
+                continue;
+            };
+            if !is_empty {
+                continue;
+            }
+            if !is_l0 {
+                if kept_l1 < keep_spare {
+                    kept_l1 += 1;
+                    continue;
+                }
+            }
+            if let Some(ph) = pool.heaps[k].take() {
+                pool.free_slots.push(k);
+                if ph.is_l0 {
+                    untracked_l0.push(ph.heap.as_raw() as usize);
+                }
+                reclaimed.push(ReclaimedSmallTexHeap {
+                    heap: ph.heap,
+                    bytes: if ph.is_l0 { 0 } else { HEAP_BYTES },
+                    is_l0: ph.is_l0,
+                });
+            }
+        }
+        (reclaimed, untracked_l0)
     };
-    let mut kept = 0usize;
-    let mut reclaimed = Vec::new();
-    for k in 0..pool.heaps.len() {
-        let is_empty = pool.heaps[k].as_ref().is_some_and(|(_, u)| u.is_empty());
-        if !is_empty {
-            continue;
-        }
-        if kept < keep_spare {
-            kept += 1;
-            continue;
-        }
-        if let Some((heap, _)) = pool.heaps[k].take() {
-            pool.free_slots.push(k);
-            reclaimed.push(ReclaimedSmallTexHeap { heap, bytes: HEAP_BYTES });
-        }
+    for raw in untracked_l0 {
+        super::vram::untrack_live_l0_resource(raw);
     }
     reclaimed
 }
@@ -393,6 +631,7 @@ pub(super) fn restore_heaps(dev_key: usize, heaps: Vec<ReclaimedSmallTexHeap>) {
         return;
     }
     let mut leftover = Vec::new();
+    let mut restored_l0 = Vec::new();
     {
         let mut g = POOL.lock().unwrap();
         let pool = g.get_or_insert_with(|| Pool {
@@ -404,11 +643,19 @@ pub(super) fn restore_heaps(dev_key: usize, heaps: Vec<ReclaimedSmallTexHeap>) {
         });
         if pool.dev == dev_key {
             for item in heaps {
-                let _ = pool.push_heap(item.heap, Units::new());
+                let raw = item.heap.as_raw() as usize;
+                let is_l0 = item.is_l0;
+                let _ = pool.push_heap(item.heap, Units::new(), is_l0);
+                if is_l0 {
+                    restored_l0.push(raw);
+                }
             }
         } else {
             leftover = heaps;
         }
+    }
+    for raw in restored_l0 {
+        super::vram::track_live_l0_resource(raw, HEAP_BYTES);
     }
     drop(leftover);
 }
@@ -440,8 +687,8 @@ pub(super) fn gone(res: usize) {
     let mut g = POOL.lock().unwrap();
     if let Some(pool) = g.as_mut() {
         if let Some((k, first, n)) = pool.live.remove(&res) {
-            if let Some((_, units)) = pool.heaps[k].as_mut() {
-                units.give(first, n);
+            if let Some(ph) = pool.heaps[k].as_mut() {
+                ph.units.give(first, n);
             }
             pool.units_live -= n;
         }
