@@ -51,6 +51,14 @@ pub(super) const CRITICAL_HOST_PHYS_BYTES: u64 = 256 << 20;
 /// Critical system-commit ratio (`95%`) above which wall-clock-only eviction may bypass the
 /// frame-advance floor during a stalled frame to avoid imminent commit-wall OOM.
 pub(super) const CRITICAL_SYS_COMMIT_BP: u16 = 9_500;
+/// Hard host-RAM floor (`1024 MiB` available physical RAM) below which the never-used preload
+/// eviction grace yields so preloaded pipelines can be reclaimed before RAM exhaustion.
+pub(super) const NEVER_USED_BYPASS_PHYS_BYTES: u64 = 1024 << 20;
+/// Hard system-commit ceiling (`92%`) above which the never-used preload eviction grace yields.
+pub(super) const NEVER_USED_BYPASS_COMMIT_BP: u16 = 9_200;
+/// Default minimum residency (seconds since `completed_secs`) before a never-used preloaded
+/// pipeline may be evicted under normal pressure (`UCL_PSO_EVICT_NEVER_USED_S`).
+pub(super) const DEFAULT_EVICT_NEVER_USED_SECS: u64 = 300;
 /// Number of advancing presents required after a stalled period before wall-clock eviction may
 /// resume (outside a critical host-memory emergency).
 pub(super) const STALL_RECOVERY_GRACE_FRAMES: u64 = DEFAULT_WALL_CLOCK_MIN_IDLE_FRAMES;
@@ -66,6 +74,19 @@ pub(super) fn is_critical_host_emergency(host_ram: Option<HostRamSample>) -> boo
     critical_phys || critical_commit
 }
 
+/// True when host memory has crossed the hard floor (`avail_phys < 1024 MiB` or `commit >= 92%`)
+/// where never-used preload grace must yield to prevent RAM exhaustion.
+pub(super) fn is_never_used_grace_bypassed(host_ram: Option<HostRamSample>) -> bool {
+    let Some(h) = host_ram else {
+        return false;
+    };
+    let low_phys = h.avail_phys < NEVER_USED_BYPASS_PHYS_BYTES;
+    let high_commit = h.commit_limit != 0
+        && u128::from(h.commit_used) * 10_000
+            >= u128::from(h.commit_limit) * u128::from(NEVER_USED_BYPASS_COMMIT_BP);
+    low_phys || high_commit || is_critical_host_emergency(Some(h))
+}
+
 pub(super) fn effective_clock_for_turn(
     mut clock: EvictionClockPolicy,
     wall_clock_suppressed: bool,
@@ -74,10 +95,12 @@ pub(super) fn effective_clock_for_turn(
 ) -> EvictionClockPolicy {
     if critical_emergency {
         clock.allow_stalled_wall_clock_emergency = true;
+        clock.bypass_never_used_grace = true;
         clock.stall_exclusions = StallExclusionWindow::default();
     } else if wall_clock_suppressed {
         // Frame counter is stalled or still inside the post-stall advancing-present grace window:
-        // suspend wall-clock aging so stalled wall time cannot purge active scene pipelines.
+        // suspend wall-clock aging so stalled wall time cannot purge active scene pipelines, while
+        // keeping `min_never_used_secs` intact so never-used preloads keep their protection.
         clock.min_unused_secs = 0;
         clock.min_resident_secs = 0;
         clock.allow_stalled_wall_clock_emergency = false;
@@ -87,6 +110,21 @@ pub(super) fn effective_clock_for_turn(
         clock.stall_exclusions = stall_exclusions;
     }
     clock
+}
+
+pub(super) fn effective_clock_for_turn_with_host_ram(
+    mut clock: EvictionClockPolicy,
+    wall_clock_suppressed: bool,
+    stall_exclusions: StallExclusionWindow,
+    host_ram: Option<HostRamSample>,
+) -> EvictionClockPolicy {
+    clock.bypass_never_used_grace = is_never_used_grace_bypassed(host_ram);
+    effective_clock_for_turn(
+        clock,
+        wall_clock_suppressed,
+        stall_exclusions,
+        is_critical_host_emergency(host_ram),
+    )
 }
 
 /// Optional host-RAM/system-commit pressure gate paired with the adapter-local VRAM gate.
@@ -562,7 +600,8 @@ impl PressureObserver {
         }
         let horizon = MAX_BACKOFF_UNUSED_SECS
             .max(self.clock.min_unused_secs)
-            .max(self.clock.min_resident_secs);
+            .max(self.clock.min_resident_secs)
+            .max(self.clock.min_never_used_secs);
         self.stall_exclusions.prune(now_secs, horizon);
     }
 
@@ -635,11 +674,11 @@ impl PressureObserver {
             }
         }
         after_drain();
-        let effective_clock = effective_clock_for_turn(
+        let effective_clock = effective_clock_for_turn_with_host_ram(
             self.clock,
             self.wall_clock_aging_suppressed(frame),
             self.stall_exclusions,
-            is_critical_host_emergency(host_ram),
+            host_ram,
         );
         let (selected, deferred) =
             partition_eviction_candidates_with_clock(drained, frame, now_secs, limits, effective_clock);
@@ -729,6 +768,12 @@ fn pressure_observer() -> Option<&'static Mutex<PressureObserver>> {
         debug_assert!(rebuild_recipes_enabled());
         let per_turn = parse_env_u64("UCL_PSO_EVICT_PER_TURN", 16, 1, 64) as usize;
         let idle_secs = parse_env_u64("UCL_PSO_EVICT_IDLE_S", 60, 10, MAX_BACKOFF_UNUSED_SECS);
+        let never_used_secs = parse_env_u64(
+            "UCL_PSO_EVICT_NEVER_USED_S",
+            DEFAULT_EVICT_NEVER_USED_SECS,
+            0,
+            MAX_BACKOFF_UNUSED_SECS,
+        );
         let avail_enter_mb = parse_env_u64("UCL_PSO_EVICT_AVAIL_MB", 2048, 256, 32768);
         let config = PressureAdmissionConfig {
             enabled: true,
@@ -747,6 +792,8 @@ fn pressure_observer() -> Option<&'static Mutex<PressureObserver>> {
             min_unused_floor_frames: DEFAULT_WALL_CLOCK_MIN_IDLE_FRAMES,
             min_resident_secs: 30,
             skip_pinned: true,
+            min_never_used_secs: never_used_secs,
+            bypass_never_used_grace: false,
             allow_stalled_wall_clock_emergency: false,
             stall_exclusions: StallExclusionWindow::default(),
         };
@@ -760,10 +807,10 @@ fn pressure_observer() -> Option<&'static Mutex<PressureObserver>> {
         let gfx_label = if evict_graphics_enabled() { "compute+graphics" } else { "compute-only" };
         match policy {
             PressurePolicyMode::Shadow => crate::xlog_info!(
-                "D3D12.X: UCL_PSO_PRESSURE_OBSERVE=1 - shadowing {gfx_label} pipeline pressure eviction (idle>={idle_secs}s/600f, avail_phys<{avail_enter_mb} MB or commit>=85% or local>=90%)"
+                "D3D12.X: UCL_PSO_PRESSURE_OBSERVE=1 - shadowing {gfx_label} pipeline pressure eviction (idle>={idle_secs}s/600f, never_used>={never_used_secs}s, avail_phys<{avail_enter_mb} MB or commit>=85% or local>=90%)"
             ),
             PressurePolicyMode::Active => crate::xlog_info!(
-                "D3D12.X: UCL_PSO_PRESSURE_EVICT=1 - evicting old rebuildable {gfx_label} pipelines (up to {per_turn}/turn, idle>={idle_secs}s/600f, avail_phys<{avail_enter_mb} MB or commit>=85% or local>=90%)"
+                "D3D12.X: UCL_PSO_PRESSURE_EVICT=1 - evicting old rebuildable {gfx_label} pipelines (up to {per_turn}/turn, idle>={idle_secs}s/600f, never_used>={never_used_secs}s, avail_phys<{avail_enter_mb} MB or commit>=85% or local>=90%)"
             ),
         }
         PressureObserver::new(config, limits)
@@ -810,5 +857,10 @@ pub(crate) fn observe_pressure_turn(
     for owner in detached {
         owner.retire_pressure(counters.clone());
     }
-    Some(pressure_observation_line(observation, pipeline_pressure_stats()))
+    let restoration_driver_ms = counters.restoration_driver_us.load(Ordering::Relaxed) / 1000;
+    Some(pressure_observation_line_with_driver_ms(
+        observation,
+        pipeline_pressure_stats(),
+        restoration_driver_ms,
+    ))
 }

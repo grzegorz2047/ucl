@@ -33,14 +33,19 @@ pub(super) struct Preload {
 /// their first draws instead. A pipeline a bind wants is not taken from here (`unclaimed`): the
 /// workers build it at once, and a huge driver compile ahead of its use gives its turn to any
 /// other and takes no giant slot (`real::big_compile_turn`).
+/// Maximum actively bound `spared` compute pipelines building concurrently in the backlog.
+pub(super) const MAX_SPARED_IN_FLIGHT: usize = 2;
+
 #[derive(Default)]
 pub(super) struct Backlog {
     /// rank-skipped earlier-used compute pipelines (lowest rank first), built before unused ones
     used_compute: std::collections::BTreeMap<(usize, u64), Arc<Build>>,
     /// compute pipelines no earlier run used
     compute: std::collections::VecDeque<Arc<Build>>,
-    /// a worker builds one of `compute` or `spared` (`next` hands out no other until `built`)
+    /// a worker builds one of speculative `used_compute` / `compute` (max 1 in flight)
     compute_out: bool,
+    /// workers currently building actively bound `spared` compute pipelines (up to `MAX_SPARED_IN_FLIGHT`)
+    spared_out: usize,
     /// compute pipelines binds go on without while they are built (`image_only`), sent here at
     /// their first bind (`send_spared`): used, so built before `compute` and with no room or cap
     pub(super) spared: std::collections::VecDeque<Arc<Build>>,
@@ -153,9 +158,9 @@ impl Backlog {
     }
 
     /// Like `next`, additionally pausing speculative unused entries (`compute` / `warm` / `cold`)
-    /// and unwanted `spared` entries whenever `unused_allowed` is false (e.g. while `title_held()`
-    /// or foreground builds are in flight), while still allowing `wanted` spared builds and ranked
-    /// earlier-used entries to proceed.
+    /// whenever `unused_allowed` is false (e.g. while `title_held()` or foreground builds are in
+    /// flight), while always draining actively bound `spared` entries (wanted first, then FIFO, up
+    /// to `MAX_SPARED_IN_FLIGHT` concurrently) and ranked earlier-used entries.
     pub(super) fn next_with_unused(
         &mut self,
         ahead: bool,
@@ -163,22 +168,17 @@ impl Backlog {
         unused_allowed: bool,
     ) -> Option<(Arc<Build>, Step)> {
         // (`sent`: its copy in another lane is passed over there)
-        if !self.compute_out {
-            if unused_allowed {
-                while let Some(build) = self.spared.pop_front() {
-                    if build.untaken() {
-                        self.compute_out = true;
-                        return Some((build, Step::Build { ahead: false, new_compute: true }));
-                    }
+        if self.spared_out < MAX_SPARED_IN_FLIGHT {
+            self.spared.retain(|build| build.untaken());
+            if let Some(pos) = self.spared.iter().position(|b| b.wanted.load(Ordering::Acquire)) {
+                if let Some(build) = self.spared.remove(pos) {
+                    self.spared_out += 1;
+                    return Some((build, Step::Build { ahead: false, new_compute: true }));
                 }
-            } else {
-                self.spared.retain(|build| build.untaken());
-                if let Some(pos) = self.spared.iter().position(|b| b.wanted.load(Ordering::Acquire)) {
-                    if let Some(build) = self.spared.remove(pos) {
-                        self.compute_out = true;
-                        return Some((build, Step::Build { ahead: false, new_compute: true }));
-                    }
-                }
+            }
+            if let Some(build) = self.spared.pop_front() {
+                self.spared_out += 1;
+                return Some((build, Step::Build { ahead: false, new_compute: true }));
             }
         }
         if !ahead {
@@ -218,7 +218,7 @@ impl Backlog {
         if self.used_warms_in_flight > 0 || !unused_allowed {
             return None;
         }
-        if builds && !self.compute_out {
+        if builds && !self.compute_out && self.spared_out == 0 {
             while let Some(build) = self.compute.pop_front() {
                 if build.unclaimed() {
                     self.compute_out = true;
@@ -248,9 +248,13 @@ impl Backlog {
     }
 
     /// The build `next` handed out as `Step::Build` is over (built, or taken by a bind).
-    pub(super) fn built(&mut self, new_compute: bool) {
+    pub(super) fn built(&mut self, ahead: bool, new_compute: bool) {
         if new_compute {
-            self.compute_out = false;
+            if ahead {
+                self.compute_out = false;
+            } else {
+                self.spared_out = self.spared_out.saturating_sub(1);
+            }
         }
     }
 }
@@ -415,7 +419,11 @@ fn spawn_backlog_worker_reserved(q: &'static Preload) {
                     if let Some(next) = next {
                         break next;
                     }
-                    let wait = if g.len() == 0 && !g.compute_out && g.used_warms_in_flight == 0 {
+                    let wait = if g.len() == 0
+                        && !g.compute_out
+                        && g.spared_out == 0
+                        && g.used_warms_in_flight == 0
+                    {
                         if let Some(timeout) = idle_timeout {
                             let elapsed = idle_since.elapsed();
                             if elapsed >= timeout {
@@ -469,7 +477,7 @@ fn spawn_backlog_worker_reserved(q: &'static Preload) {
                 if ahead {
                     AHEAD_BUILDS.fetch_add(1, Ordering::Relaxed);
                 }
-                PRELOAD_STEP.with(|s| s.set(Some(new_compute)));
+                PRELOAD_STEP.with(|s| s.set(Some((ahead, new_compute))));
                 let outcome = run_build_with_sent(&build, job, false);
                 let parked = PRELOAD_STEP.with(|s| s.take()).is_none();
                 if matches!(outcome, RunBuildOutcome::Completed) {
@@ -480,7 +488,10 @@ fn spawn_backlog_worker_reserved(q: &'static Preload) {
                     return;
                 }
             }
-            q.list.lock().unwrap().built(new_compute);
+            q.list.lock().unwrap().built(ahead, new_compute);
+            if new_compute {
+                q.cv.notify_one();
+            }
         }
     });
     if spawned.is_err() {
@@ -534,8 +545,15 @@ pub(super) fn send_ahead_ranked(build: &Arc<Build>, rank: usize) {
     q.cv.notify_one();
 }
 
+/// Wake backlog workers (e.g. after setting `wanted` on a `spared` build).
+pub(super) fn notify_backlog() {
+    if let Some(q) = preload_backlog_slot() {
+        q.cv.notify_all();
+    }
+}
+
 /// The build of a pipeline binds do not wait for (`image_only`) goes to the backlog `q`, in the
-/// lane of new compute pipelines (`Backlog::spared`: one at a time), not to the workers builds a
+/// `Backlog::spared` lane (up to `MAX_SPARED_IN_FLIGHT` concurrently), not to the workers builds a
 /// bind waits for go to: there each of them, unwanted, waited for the one unwanted slot of huge
 /// driver compiles, and with more of them than workers a build a bind waited for stood in the
 /// queue behind them. The caller has set `build.sent` (`resolve_spared`). Without the backlog

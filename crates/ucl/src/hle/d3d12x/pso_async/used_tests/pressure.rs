@@ -805,6 +805,8 @@ fn host_ram_pressure_triggers_batch_eviction_wall_clock_age_and_pin_guard() {
         min_unused_floor_frames: 8,
         min_resident_secs: 30,
         skip_pinned: true,
+        min_never_used_secs: 0,
+        bypass_never_used_grace: false,
         allow_stalled_wall_clock_emergency: false,
         stall_exclusions: StallExclusionWindow::default(),
     };
@@ -951,6 +953,8 @@ fn stalled_frame_wall_clock_aging_does_not_evict_recently_used_psos() {
         min_unused_floor_frames: DEFAULT_WALL_CLOCK_MIN_IDLE_FRAMES,
         min_resident_secs: 30,
         skip_pinned: true,
+        min_never_used_secs: 0,
+        bypass_never_used_grace: false,
         allow_stalled_wall_clock_emergency: false,
         stall_exclusions: StallExclusionWindow::default(),
     };
@@ -993,11 +997,11 @@ fn stalled_frame_wall_clock_aging_does_not_evict_recently_used_psos() {
 
     // Even on a fresh observer seeing t=140 s on its first turn at frame 100, PSOs used or
     // completed within the 8-frame floor (build[0] at 0f, build[1] at 4f) are NOT eligible.
-    assert!(!candidate_is_old_enough(100, 140, 100, 100, 10, 10, limits, clock));
-    assert!(!candidate_is_old_enough(100, 140, 96, 90, 10, 10, limits, clock));
+    assert!(!candidate_is_old_enough(100, 140, 100, 100, 10, 10, false, limits, clock));
+    assert!(!candidate_is_old_enough(100, 140, 96, 90, 10, 10, false, limits, clock));
     // A PSO rehydrated on frame 100 (`resident_frames == 0`) cannot be evicted on frame 100 either,
     // even if its `last_use_frame` were older than 8 frames.
-    assert!(!candidate_is_old_enough(100, 140, 50, 100, 10, 10, limits, clock));
+    assert!(!candidate_is_old_enough(100, 140, 50, 100, 10, 10, false, limits, clock));
 
     // Turn 4 (first advancing present after the 120 s stall: frame 101 at t=142 s):
     // Elapsed stall wall time must NOT purge pre-stall pipelines (even build[2], whose per-pipeline
@@ -1041,7 +1045,7 @@ fn stalled_frame_wall_clock_aging_does_not_evict_recently_used_psos() {
     let mut stalled_window = StallExclusionWindow::default();
     stalled_window.record_span(20, 140);
     let emergency_clock = effective_clock_for_turn(clock, true, stalled_window, true);
-    assert!(candidate_is_old_enough(100, 140, 100, 100, 10, 10, limits, emergency_clock));
+    assert!(candidate_is_old_enough(100, 140, 100, 100, 10, 10, false, limits, emergency_clock));
 
     for owner in detached6 {
         owner.retire();
@@ -1108,6 +1112,8 @@ fn stall_recovery_does_not_charge_stall_wall_time_on_first_advancing_burst() {
         min_unused_floor_frames: DEFAULT_WALL_CLOCK_MIN_IDLE_FRAMES,
         min_resident_secs: 30,
         skip_pinned: true,
+        min_never_used_secs: 0,
+        bypass_never_used_grace: false,
         allow_stalled_wall_clock_emergency: false,
         stall_exclusions: StallExclusionWindow::default(),
     };
@@ -1241,6 +1247,8 @@ fn brief_hitch_preserves_pre_stall_idle_age_while_long_stall_protects_recent_pso
         min_unused_floor_frames: DEFAULT_WALL_CLOCK_MIN_IDLE_FRAMES,
         min_resident_secs: 30,
         skip_pinned: true,
+        min_never_used_secs: 0,
+        bypass_never_used_grace: false,
         allow_stalled_wall_clock_emergency: false,
         stall_exclusions: StallExclusionWindow::default(),
     };
@@ -1346,4 +1354,296 @@ fn brief_hitch_preserves_pre_stall_idle_age_while_long_stall_protects_recent_pso
     drop(builds);
     drop(recipes);
     assert!(native.iter().all(|value| value.refs.load(Ordering::Relaxed) == 0));
+}
+
+#[test]
+fn never_used_preload_grace_protects_until_completed_age_and_yields_to_ram_floor() {
+    let vtable = [0usize, rebuild_fake_add_ref as usize, rebuild_fake_release as usize];
+    let mut native = [
+        RebuildFakePso { vtable: vtable.as_ptr(), refs: AtomicUsize::new(1) },
+        RebuildFakePso { vtable: vtable.as_ptr(), refs: AtomicUsize::new(1) },
+        RebuildFakePso { vtable: vtable.as_ptr(), refs: AtomicUsize::new(1) },
+    ];
+    let queue = CandidateQueue::<Build, 8>::new();
+    let mut builds = Vec::new();
+    let mut recipes = Vec::new();
+    for value in &mut native {
+        let raw = value as *mut RebuildFakePso as usize;
+        let recipe = Recipe::new(move || raw);
+        let build = completed_recipe_build_as(&recipe, PipelineKind::Compute);
+        build.completed_frame.store(1, Ordering::Relaxed);
+        build.completed_secs.store(10, Ordering::Relaxed);
+        build.last_use_frame.store(1, Ordering::Relaxed);
+        build.last_use_secs.store(10, Ordering::Relaxed);
+        note_eviction_candidate_identity_on(&build, &queue);
+        builds.push(build);
+        recipes.push(recipe);
+    }
+
+    // builds[0]: cold already-used PSO (`used == true`).
+    builds[0].used.store(true, Ordering::Release);
+    // builds[1] & builds[2]: never-used preloads (`used == false`).
+
+    let config = PressureAdmissionConfig {
+        enabled: true,
+        max_sample_age_turns: 0,
+        max_evictions_per_turn: 4,
+        ..Default::default()
+    };
+    let limits = EvictionSelectionLimits {
+        max_scan: 8,
+        max_select: 8,
+        min_unused_frames: 600,
+        min_resident_frames: 60,
+    };
+    let clock = EvictionClockPolicy {
+        min_unused_secs: 60,
+        min_unused_floor_frames: DEFAULT_WALL_CLOCK_MIN_IDLE_FRAMES,
+        min_resident_secs: 30,
+        skip_pinned: true,
+        min_never_used_secs: 300,
+        bypass_never_used_grace: false,
+        allow_stalled_wall_clock_emergency: false,
+        stall_exclusions: StallExclusionWindow::default(),
+    };
+    let host_ram = HostRamPressureConfig {
+        enabled: true,
+        avail_phys_enter_bytes: 2048 << 20,
+        avail_phys_exit_bytes: 3072 << 20,
+        sys_commit_enter_bp: 8_500,
+        sys_commit_exit_bp: 7_500,
+    };
+    let mut observer = PressureObserver::new(config, limits)
+        .unwrap()
+        .with_clock_policy(clock)
+        .with_host_ram(host_ram);
+    let coordinator = RestorationCoordinator::<8, 8>::new(1).unwrap();
+
+    // Normal pressure above the 1024 MiB hard RAM floor (`1500 MiB`):
+    // At frame 20, t=110 s (100 s since completion): cold used builds[0] evicts, while never-used
+    // preloads builds[1] and builds[2] stay protected by `min_never_used_secs = 300`.
+    let mid_pressure = Some(HostRamSample {
+        avail_phys: 1500 << 20,
+        commit_used: 12_000 << 20,
+        commit_limit: 24_000 << 20,
+    });
+    let (obs1, detached1) = observer.evict_exact_batch_on(
+        &queue, 1, 20, 110, Some(pressure_sample(1, 50)), mid_pressure, &coordinator,
+    );
+    assert_eq!(obs1.evicted, 1, "only cold used PSO should evict during never-used grace: {obs1:?}");
+    assert_eq!(builds[0].real.load(Ordering::Acquire), 0);
+    assert_ne!(builds[1].real.load(Ordering::Acquire), 0);
+    assert_ne!(builds[2].real.load(Ordering::Acquire), 0);
+
+    // At frame 200 (< 600), t=350 s (>= 300 s since completed_secs=10): never-used preloads still
+    // wait for `resident_frames >= min_unused_frames` (600) while above the hard RAM floor.
+    let (obs2, detached2) = observer.evict_exact_batch_on(
+        &queue, 2, 200, 350, Some(pressure_sample(2, 50)), mid_pressure, &coordinator,
+    );
+    assert_eq!(obs2.evicted, 0, "never-used preload must require both 300 s and 600 frames: {obs2:?}");
+    assert!(detached2.is_empty());
+
+    // Mark builds[2] as newly completed at frame 190, t=200 s (only 150 s old -> still in grace),
+    // then advance to frame 700, t=350 s: builds[1] (340 s, 699 f) evicts, builds[2] stays!
+    builds[2].completed_frame.store(190, Ordering::Relaxed);
+    builds[2].completed_secs.store(200, Ordering::Relaxed);
+    let (obs3, detached3) = observer.evict_exact_batch_on(
+        &queue, 3, 700, 350, Some(pressure_sample(3, 50)), mid_pressure, &coordinator,
+    );
+    assert_eq!(obs3.evicted, 1, "only expired never-used preload should evict: {obs3:?}");
+    assert_eq!(builds[1].real.load(Ordering::Acquire), 0);
+    assert_ne!(builds[2].real.load(Ordering::Acquire), 0);
+
+    // Drain builds[2] cleanly from the journal before exercising exact prepare -> commit_exact.
+    assert!(queue.pop().is_some());
+    assert!(queue.pop().is_none());
+
+    // First-use transition during prepare -> commit_exact (`never_used` flips `true -> false`
+    // without changing `last_use_frame`) must abort as `EvictionPreflight::Recent`.
+    let selected_b2 = selected_candidate(&builds[2]);
+    let ram_floor_clock = EvictionClockPolicy { bypass_never_used_grace: true, ..clock };
+    let aborted = detach_exact_eviction_with_clock_on(
+        selected_b2,
+        701,
+        350,
+        limits,
+        ram_floor_clock,
+        &coordinator,
+        || {
+            builds[2].used.store(true, Ordering::Release);
+        },
+        || {},
+    );
+    assert!(
+        matches!(aborted, ExactDetachAttempt::Aborted(EvictionPreflight::Recent, _)),
+        "never_used -> used transition during prepare->commit must abort as Recent"
+    );
+    drop(aborted);
+
+    // Reset `used` back to false and re-journal builds[2] to test hard RAM floor bypass.
+    builds[2].used.store(false, Ordering::Release);
+    builds[2].completed_frame.store(650, Ordering::Relaxed);
+    builds[2].completed_secs.store(280, Ordering::Relaxed);
+    builds[2].last_use_frame.store(650, Ordering::Relaxed);
+    builds[2].last_use_secs.store(280, Ordering::Relaxed);
+    note_eviction_candidate_identity_on(&builds[2], &queue);
+
+    // Below the 1024 MiB hard RAM floor (`512 MiB`), never-used preload grace yields so builds[2]
+    // (only 70 s / 52 f old, well below 300 s / 600 f) evicts immediately under normal age rules.
+    let ram_floor = Some(HostRamSample {
+        avail_phys: 512 << 20,
+        commit_used: 12_000 << 20,
+        commit_limit: 24_000 << 20,
+    });
+    assert!(is_never_used_grace_bypassed(ram_floor));
+    assert!(!is_never_used_grace_bypassed(mid_pressure));
+    let (obs4, detached4) = observer.evict_exact_batch_on(
+        &queue, 4, 702, 350, Some(pressure_sample(4, 50)), ram_floor, &coordinator,
+    );
+    assert_eq!(obs4.evicted, 1, "RAM hard floor (< 1024 MiB) must bypass never-used grace: {obs4:?}");
+    assert_eq!(builds[2].real.load(Ordering::Acquire), 0);
+
+    // Verify pressure observation line includes cumulative restoration driver ms when nonzero.
+    let driver_line = pressure_observation_line_with_driver_ms(
+        obs4,
+        PipelinePressureStats { restoration_attempts: 2, restoration_succeeded: 2, ..Default::default() },
+        42,
+    );
+    assert!(
+        driver_line.contains("2 restoration attempts (2 succeeded, 0 failed, 42 ms driver)"),
+        "{driver_line}"
+    );
+
+    for owner in detached1.into_iter().chain(detached3).chain(detached4) {
+        owner.retire();
+    }
+    for build in &builds {
+        if let Some(token) = build.eviction_token() {
+            assert!(build.clear_eviction_token(&token));
+            assert!(coordinator.evicted.finish(&token, EvictedBuildState::Poisoned));
+            assert!(coordinator.evicted.retire(&token));
+        }
+        build.candidate_queued.store(false, Ordering::Release);
+        release(build.real.swap(0, Ordering::AcqRel));
+    }
+    drop(builds);
+    drop(recipes);
+    assert!(native.iter().all(|value| value.refs.load(Ordering::Relaxed) == 0));
+}
+
+#[test]
+fn eviction_ranking_evicts_cold_used_before_never_used_without_promoting_hot_used() {
+    let make = |used: bool, last_use_f: u64, comp_f: u64, last_use_s: u64, comp_s: u64| {
+        let build = Arc::new(Build::new(Box::new(|| 0), false));
+        build.used.store(used, Ordering::Release);
+        build.last_use_frame.store(last_use_f, Ordering::Relaxed);
+        build.completed_frame.store(comp_f, Ordering::Relaxed);
+        build.last_use_secs.store(last_use_s, Ordering::Relaxed);
+        build.completed_secs.store(comp_s, Ordering::Relaxed);
+        build.candidate_queued.store(true, Ordering::Release);
+        EvictionCandidate {
+            build,
+            last_use_frame: last_use_f,
+            completed_frame: comp_f,
+            clear_queued_on_drop: true,
+        }
+    };
+
+    let hot_used = make(true, 995, 10, 495, 10);       // only 5 frames / 5 s idle -> ineligible
+    let cold_used_newer = make(true, 900, 10, 400, 10); // 100 frames / 100 s idle -> eligible used
+    let cold_used_older = make(true, 800, 10, 300, 10); // 200 frames / 200 s idle -> eligible used
+    let never_used_very_old = make(false, 1, 1, 1, 1);  // 999 frames / 499 s resident -> eligible never_used
+
+    let hot_ptr = hot_used.build.clone();
+    let cold_newer_ptr = cold_used_newer.build.clone();
+    let cold_older_ptr = cold_used_older.build.clone();
+    let never_ptr = never_used_very_old.build.clone();
+
+    let limits = EvictionSelectionLimits {
+        max_scan: 8,
+        max_select: 4,
+        min_unused_frames: 600,
+        min_resident_frames: 60,
+    };
+    let clock = EvictionClockPolicy {
+        min_unused_secs: 60,
+        min_unused_floor_frames: 8,
+        min_resident_secs: 30,
+        skip_pinned: true,
+        min_never_used_secs: 300,
+        bypass_never_used_grace: false,
+        allow_stalled_wall_clock_emergency: false,
+        stall_exclusions: StallExclusionWindow::default(),
+    };
+
+    let (selected, deferred) = partition_eviction_candidates_with_clock(
+        vec![never_used_very_old, hot_used, cold_used_newer, cold_used_older],
+        1000,
+        500,
+        limits,
+        clock,
+    );
+    assert_eq!(deferred.len(), 1, "hot used PSO must stay deferred");
+    assert!(Arc::ptr_eq(&deferred[0].build, &hot_ptr));
+    assert_eq!(selected.len(), 3);
+    assert!(
+        Arc::ptr_eq(&selected[0].candidate.build, &cold_older_ptr),
+        "oldest cold used PSO must rank first"
+    );
+    assert!(
+        Arc::ptr_eq(&selected[1].candidate.build, &cold_newer_ptr),
+        "cold used PSO must rank ahead of even an older never-used preload"
+    );
+    assert!(
+        Arc::ptr_eq(&selected[2].candidate.build, &never_ptr),
+        "never-used preload must rank after cold used PSOs"
+    );
+}
+
+#[test]
+fn stall_suppression_preserves_never_used_grace_while_critical_emergency_bypasses_it() {
+    let limits = EvictionSelectionLimits {
+        max_scan: 8,
+        max_select: 8,
+        min_unused_frames: 600,
+        min_resident_frames: 60,
+    };
+    let base_clock = EvictionClockPolicy {
+        min_unused_secs: 60,
+        min_unused_floor_frames: DEFAULT_WALL_CLOCK_MIN_IDLE_FRAMES,
+        min_resident_secs: 30,
+        skip_pinned: true,
+        min_never_used_secs: 300,
+        bypass_never_used_grace: false,
+        allow_stalled_wall_clock_emergency: false,
+        stall_exclusions: StallExclusionWindow::default(),
+    };
+    let mut stalled_window = StallExclusionWindow::default();
+    stalled_window.record_span(50, 400); // 350 s stall excluded
+
+    // Under stall suppression (`wall_clock_suppressed == true`, not critical):
+    // `min_unused_secs` and `min_resident_secs` zero out, while `min_never_used_secs` stays intact.
+    let suppressed = effective_clock_for_turn(base_clock, true, stalled_window, false);
+    assert_eq!(suppressed.min_unused_secs, 0);
+    assert_eq!(suppressed.min_resident_secs, 0);
+    assert_eq!(suppressed.min_never_used_secs, 300, "stall suppression must preserve min_never_used_secs");
+    assert!(!suppressed.bypass_never_used_grace);
+    assert!(!suppressed.allow_stalled_wall_clock_emergency);
+
+    // Never-used preload with 700 frames (>= 600) completed at t=10 s: raw wall time is 390 s,
+    // but active non-stall time is only 40 s (< 300 s) -> MUST remain protected during stall suppression!
+    assert!(
+        !candidate_is_old_enough(701, 400, 1, 1, 10, 10, true, limits, suppressed),
+        "stall-suppressed never-used preload must not bypass min_never_used_secs via frame age"
+    );
+
+    // Critical host-memory emergency (`critical_emergency == true`): bypasses both stall exclusions
+    // and the never-used preload grace to avoid imminent OOM.
+    let emergency = effective_clock_for_turn(base_clock, true, stalled_window, true);
+    assert!(emergency.allow_stalled_wall_clock_emergency);
+    assert!(emergency.bypass_never_used_grace);
+    assert!(
+        candidate_is_old_enough(701, 400, 1, 1, 10, 10, true, limits, emergency),
+        "critical host emergency must bypass never-used grace"
+    );
 }

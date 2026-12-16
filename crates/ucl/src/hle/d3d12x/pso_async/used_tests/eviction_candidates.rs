@@ -365,6 +365,7 @@ fn eviction_candidates_deduplicate_bound_drain_and_filter_ineligible_builds() {
 
     note_eviction_candidate_on(&first_build, 10, &queue);
     note_eviction_candidate_on(&first_build, 30, &queue);
+    second_build.used.store(true, Ordering::Release);
     note_eviction_candidate_on(&second_build, 20, &queue);
     let limits = EvictionSelectionLimits {
         max_scan: 2, max_select: 1, min_unused_frames: 0, min_resident_frames: 0,

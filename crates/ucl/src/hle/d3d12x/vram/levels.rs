@@ -271,6 +271,13 @@ pub(super) static TRIMMED_TEXTURE_COUNT: std::sync::atomic::AtomicU64 = std::syn
 pub(super) static REFUSED_CLAMP_TEXTURE_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// SRVs clamped due to budget-refused fine mips (`UCL_REFUSED_MIP_CLAMP=1`).
 pub(super) static REFUSED_CLAMP_SRVS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Refusals in `map_levels_checked` where zero mip groups remained mapped (`finest_mapped_mip().is_none()`).
+pub(super) static ZERO_MAPPED_REFUSALS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[allow(dead_code)]
+pub(in crate::hle::d3d12x) fn zero_mapped_refusals() -> u64 {
+    ZERO_MAPPED_REFUSALS.load(std::sync::atomic::Ordering::Relaxed)
+}
 /// Cumulative mip-trim diagnostics: `[0]` textures trimmed in reclaim, `[1]` tiles freed in reclaim,
 /// `[2]` upload mip groups skipped under pressure, `[3]` SRVs clamped to avoid unmapped mips.
 pub(super) static MIP_TRIM_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
@@ -2219,7 +2226,8 @@ pub(in crate::hle::d3d12x) unsafe fn map_levels_checked(res: &ID3D12Resource, le
                 let groups = LEVEL_STATS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                 if groups >= 64 && groups.is_power_of_two() {
                     let (textures, stand, mapped, _) = level_stats();
-                    crate::xlog_info!("D3D12.X: level pages: {textures} textures standing for {} MB have pages for {} MB ({groups} levels given pages so far)", stand >> 4, mapped >> 4);
+                    let zero_ref = ZERO_MAPPED_REFUSALS.load(std::sync::atomic::Ordering::Relaxed);
+                    crate::xlog_info!("D3D12.X: level pages: {textures} textures standing for {} MB have pages for {} MB ({groups} levels given pages so far, zero_mapped_refusals={zero_ref})", stand >> 4, mapped >> 4);
                 }
                 fresh.extend(levels);
             }
@@ -2239,6 +2247,12 @@ pub(in crate::hle::d3d12x) unsafe fn map_levels_checked(res: &ID3D12Resource, le
                                     } else {
                                         l.groups.last().map_or(1, |g| g.2 as usize).max(1)
                                     };
+                                    let zero_ref = ZERO_MAPPED_REFUSALS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                                    if zero_ref == 1 || zero_ref.is_power_of_two() {
+                                        crate::xlog_info!(
+                                            "D3D12.X: level pages budget refusal with 0 mapped mips: zero_mapped_refusals={zero_ref} (coarsest_tiles={coarsest_tiles})"
+                                        );
+                                    }
                                 }
                                 if let Some(fm) = finest {
                                     if l.set_refused_min_mip(fm) {
@@ -2364,7 +2378,8 @@ pub(in crate::hle::d3d12x) unsafe fn unmap_levels(res: &ID3D12Resource, zero: &[
         }
         if n.is_power_of_two() && n >= 64 {
             let (textures, stand, mapped, _) = level_stats();
-            crate::xlog_info!("D3D12.X: level pages: {n} times a texture's levels lost their texels and gave their pages back; {textures} textures standing for {} MB have pages for {} MB", stand >> 4, mapped >> 4);
+            let zero_ref = ZERO_MAPPED_REFUSALS.load(std::sync::atomic::Ordering::Relaxed);
+            crate::xlog_info!("D3D12.X: level pages: {n} times a texture's levels lost their texels and gave their pages back; {textures} textures standing for {} MB have pages for {} MB (zero_mapped_refusals={zero_ref})", stand >> 4, mapped >> 4);
         }
         return freed;
     }

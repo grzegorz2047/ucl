@@ -29,6 +29,7 @@ pub(super) struct InstalledEviction<'a, const E: usize, const R: usize> {
     coordinator: &'a RestorationCoordinator<E, R>,
     build: Arc<Build>,
     token: Option<EvictedBuildToken>,
+    first_never_used: bool,
 }
 
 #[allow(dead_code)]
@@ -64,7 +65,7 @@ pub(super) struct ExactEvictionSnapshot {
     pub(super) completed_secs: u64,
 }
 
-fn exact_eviction_snapshot(build: &Build, max_unpinned_refs: Option<usize>) -> Result<ExactEvictionSnapshot, EvictionPreflight> {
+fn exact_eviction_snapshot(build: &Build, max_unpinned_refs: Option<usize>) -> Result<(ExactEvictionSnapshot, bool), EvictionPreflight> {
     if !build.is_evictable() {
         return Err(EvictionPreflight::Changed);
     }
@@ -102,13 +103,18 @@ fn exact_eviction_snapshot(build: &Build, max_unpinned_refs: Option<usize>) -> R
     let completed_frame = build.completed_frame.load(Ordering::Relaxed);
     let last_use_secs = build.last_use_secs.load(Ordering::Relaxed);
     let completed_secs = build.completed_secs.load(Ordering::Relaxed);
+    let never_used = !build.used.load(Ordering::Acquire);
     drop(rebuild);
     drop(done);
-    Ok(ExactEvictionSnapshot { generation, last_use_frame, completed_frame, last_use_secs, completed_secs })
+    Ok((
+        ExactEvictionSnapshot { generation, last_use_frame, completed_frame, last_use_secs, completed_secs },
+        never_used,
+    ))
 }
 
 fn exact_eviction_snapshot_is_old_enough(
     snapshot: &ExactEvictionSnapshot,
+    never_used: bool,
     frame: u64,
     now_secs: u64,
     limits: EvictionSelectionLimits,
@@ -121,6 +127,7 @@ fn exact_eviction_snapshot_is_old_enough(
         snapshot.completed_frame,
         snapshot.last_use_secs,
         snapshot.completed_secs,
+        never_used,
         limits,
         clock,
     )
@@ -192,8 +199,8 @@ fn prepare_exact_eviction_on<'a, const E: usize, const R: usize>(
     if build.eviction_token().is_some() {
         return Err(EvictionPreflight::Busy);
     }
-    let first = exact_eviction_snapshot(build, clock.skip_pinned.then_some(2))?;
-    if !exact_eviction_snapshot_is_old_enough(&first, frame, now_secs, limits, clock) {
+    let (first, first_never_used) = exact_eviction_snapshot(build, clock.skip_pinned.then_some(2))?;
+    if !exact_eviction_snapshot_is_old_enough(&first, first_never_used, frame, now_secs, limits, clock) {
         return Err(EvictionPreflight::Recent);
     }
     let Some(reservation) = coordinator.reserve_eviction(build, first.generation.ledger_identity()) else {
@@ -205,19 +212,29 @@ fn prepare_exact_eviction_on<'a, const E: usize, const R: usize>(
         let _ = coordinator.evicted.retire(&token);
         return Err(EvictionPreflight::Busy);
     }
-    let installed = InstalledEviction { coordinator, build: build.clone(), token: Some(token) };
+    let installed = InstalledEviction {
+        coordinator,
+        build: build.clone(),
+        token: Some(token),
+        first_never_used,
+    };
     Ok(PreparedExactEviction { installed, _admission: admission, first, frame, now_secs, limits, clock })
 }
 
 impl<const E: usize, const R: usize> PreparedExactEviction<'_, E, R> {
     fn abort_after_revalidation(self) -> EvictionPreflight {
         let result = match exact_eviction_snapshot(&self.installed.build, self.clock.skip_pinned.then_some(3)) {
-            Ok(second) if !self.first.generation.same(&second.generation) => EvictionPreflight::Changed,
-            Ok(second) if self.first.last_use_frame != second.last_use_frame
-                || self.first.completed_frame != second.completed_frame
-                || !exact_eviction_snapshot_is_old_enough(&second, self.frame, self.now_secs, self.limits, self.clock) => {
-                    EvictionPreflight::Recent
-                }
+            Ok((second, _)) if !self.first.generation.same(&second.generation) => EvictionPreflight::Changed,
+            Ok((second, second_never_used))
+                if self.first.last_use_frame != second.last_use_frame
+                    || self.first.completed_frame != second.completed_frame
+                    || self.installed.first_never_used != second_never_used
+                    || !exact_eviction_snapshot_is_old_enough(
+                        &second, second_never_used, self.frame, self.now_secs, self.limits, self.clock,
+                    ) =>
+            {
+                EvictionPreflight::Recent
+            }
             Ok(_) => EvictionPreflight::Prepared,
             Err(result) => result,
         };
@@ -255,6 +272,7 @@ impl<const E: usize, const R: usize> PreparedExactEviction<'_, E, R> {
         let completed_frame = build.completed_frame.load(Ordering::Relaxed);
         let last_use_secs = build.last_use_secs.load(Ordering::Relaxed);
         let completed_secs = build.completed_secs.load(Ordering::Relaxed);
+        let never_used = !build.used.load(Ordering::Acquire);
         let second = ExactEvictionSnapshot {
             generation: self.first.generation.clone(),
             last_use_frame,
@@ -264,7 +282,11 @@ impl<const E: usize, const R: usize> PreparedExactEviction<'_, E, R> {
         };
         if self.first.last_use_frame != last_use_frame
             || self.first.completed_frame != completed_frame
-            || !exact_eviction_snapshot_is_old_enough(&second, self.frame, self.now_secs, self.limits, self.clock) {
+            || self.installed.first_never_used != never_used
+            || !exact_eviction_snapshot_is_old_enough(
+                &second, never_used, self.frame, self.now_secs, self.limits, self.clock,
+            )
+        {
             return Err(EvictionPreflight::Recent);
         }
         after_final_timestamp();
@@ -499,7 +521,12 @@ impl<const E: usize, const R: usize> RestorationCoordinator<E, R> {
             let _ = self.evicted.retire(&token);
             return None;
         }
-        Some(InstalledEviction { coordinator: self, build: build.clone(), token: Some(token) })
+        Some(InstalledEviction {
+            coordinator: self,
+            build: build.clone(),
+            token: Some(token),
+            first_never_used: !build.used.load(Ordering::Acquire),
+        })
     }
 
     pub(super) fn refuse_rehydrate(&self, evicted: &EvictedBuildToken) -> bool {
@@ -683,6 +710,7 @@ impl<const E: usize, const R: usize> RestorationCoordinator<E, R> {
             Priority::Speculative
         };
         let job = q.submit(queue_priority, Box::new(move || {
+            let started = std::time::Instant::now();
             let (result, proof) = with_restoration_attempt(worker_attempt.clone(), || {
                 #[cfg(test)]
                 let before_rebuild = before_rebuild.lock().unwrap().take();
@@ -691,6 +719,10 @@ impl<const E: usize, const R: usize> RestorationCoordinator<E, R> {
                 let recipe = reservation.recipe.clone();
                 rebuild_reserved_pinned(&queued_build, &recipe, Some(&token))
             });
+            let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+            if let Some(stats) = &worker_attempt.pressure_stats {
+                stats.restoration_driver_us.fetch_add(elapsed_us, Ordering::Relaxed);
+            }
             drop(reservation);
             #[cfg(test)]
             let captured = captured.lock().unwrap().take();

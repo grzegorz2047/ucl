@@ -335,6 +335,7 @@ unsafe fn present_x_frame(queue: *mut c_void, plane_count: u32, planes: *const u
     let frames = BOUNDARIES.fetch_add(1, Ordering::Relaxed) + 1;
     super::targets::frame_end();
     super::gpu_times::present(frames);
+    super::pso_async::on_present();
     super::barrier_stats::on_present(frames);
     super::tiny_uav_probe::present(frames);
     super::bvh_want::frame();

@@ -32,7 +32,7 @@ use build_stats::*;
 pub use build_stats::{ComputeCoalescingStats, PipelinePressureStats, RankedPreloadStats, RetentionStats, compute_coalescing_stats, pipeline_pressure_stats, retention_stats};
 pub(in crate::hle::d3d12x) use build_stats::{
     COMPILE_PHASE_BULK_COMPILE, compile_phase, compile_progress_snapshot, compile_progress_token,
-    note_build_completion, watchdog_compile_summary,
+    note_build_completion, on_present, watchdog_compile_summary,
 };
 #[cfg(test)]
 pub(in crate::hle::d3d12x) use build_stats::build_completions;
@@ -271,9 +271,10 @@ thread_local! {
     static JOB_START: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
     /// the build this thread runs gave the driver a huge program (`note_huge`)
     static JOB_HUGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// a backlog worker's build: whether it came from `Backlog::compute`; None once another
-    /// worker took this one's place (`build_parks`)
-    static PRELOAD_STEP: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// a backlog worker's build: `(ahead, new_compute)` — `(true, true)` holds the single
+    /// speculative `Backlog::compute` slot, `(false, true)` holds one `Backlog::spared` slot;
+    /// `None` once another worker took this one's place (`build_parks`)
+    static PRELOAD_STEP: std::cell::Cell<Option<(bool, bool)>> = const { std::cell::Cell::new(None) };
     /// explicit late-build override for off-pool workers (e.g. `dispatch_chain`'s `ucl-pso-whole`)
     static JOB_LATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// speculative preload job deferred itself before driver compile (e.g. large direct mesh)
@@ -444,9 +445,9 @@ fn take_speculative_deferred() -> (bool, Option<Job>) {
 /// after the build. (A normal worker's wait has main's `parked_for_big_compile` instead; on a
 /// `ucl-pso-pre-*` worker this does nothing.)
 pub(super) fn build_parks() {
-    let Some(new_compute) = PRELOAD_STEP.with(|s| s.take()) else { return };
+    let Some((ahead, new_compute)) = PRELOAD_STEP.with(|s| s.take()) else { return };
     let Some(q) = preload_backlog() else { return };
-    q.list.lock().unwrap().built(new_compute);
+    q.list.lock().unwrap().built(ahead, new_compute);
     q.cv.notify_one();
     spawn_backlog_worker(q);
 }
@@ -2118,6 +2119,9 @@ fn note_cs_unbuilt_skip_pso_at_with_budget(
         p.build.add_waiter(&mut d);
     }
     p.build.wanted_now(Priority::Foreground);
+    if spared || p.build.spared.load(Ordering::Acquire) {
+        notify_backlog();
+    }
     // If the build was parked in `Backlog::spared` (not on the normal `queue()`) and still owns
     // its unconsumed `job`, enqueue it on the normal worker queue at `Foreground` priority.
     // Workers consume `job` atomically via `job.lock().take()`, so any later backlog pop is a no-op.

@@ -110,7 +110,7 @@ fn drain(b: &mut Backlog, ahead: bool, builds: bool) -> Vec<(u64, &'static str)>
             Step::Build { ahead, new_compute } => {
                 p.job.lock().unwrap().take();
                 done.push((p.record, if ahead { "build ahead" } else { "build" }));
-                b.built(new_compute);
+                b.built(ahead, new_compute);
             }
         }
     }
@@ -219,7 +219,7 @@ fn used_warm_in_flight_holds_back_unused_lanes() {
     let (sp, sp_step) = b.next(true, true).expect("spared pipeline still runs immediately");
     assert_eq!(sp.record, 44);
     assert!(matches!(sp_step, Step::Build { ahead: false, new_compute: true }));
-    b.built(true);
+    b.built(false, true);
 
     // Finishing the warm moves the used pipeline to `used_cold` and builds it before unused work.
     w();
@@ -275,7 +275,7 @@ fn ranked_preloads_defer_unknown_build_ahead() {
     let (build, step) = b.next(false, true).expect("a bound spared pipeline is still built");
     assert_eq!(build.record, 3);
     assert!(matches!(step, Step::Build { ahead: false, new_compute: true }));
-    b.built(true);
+    b.built(false, true);
     assert!(b.next(false, true).is_none(), "unknown speculative work stays deferred");
 }
 
@@ -505,9 +505,9 @@ fn one_worker_at_a_time_builds_new_compute_pipelines() {
     assert_eq!(take(&mut b), Some((3, true)));
     assert_eq!(take(&mut b), Some((1, false)), "a graphics one while the new compute one is built");
     assert_eq!(take(&mut b), None, "the next new compute one waits for the one being built");
-    b.built(false);
+    b.built(true, false);
     assert_eq!(take(&mut b), None);
-    b.built(true);
+    b.built(true, true);
     assert_eq!(take(&mut b), Some((4, true)));
 }
 
@@ -539,9 +539,9 @@ fn a_pipeline_binds_go_on_without_is_built_by_the_backlog_one_at_a_time() {
     assert_eq!(take(false), Some((7, false, true)), "short of commit and past the cap it is built, in the new compute lane");
     assert_eq!(take(true), Some((2, true, false)), "a graphics one while it is built");
     assert_eq!(take(true), None, "the next new compute one waits for it");
-    b.built(true);
+    b.built(false, true);
     assert_eq!(b.next(true, true).map(|(p, _)| p.record), Some(3));
-    b.built(true);
+    b.built(true, true);
     assert!(b.next(true, true).is_none(), "its place from when it was made is passed over");
     assert_eq!(b.len(), 0);
 }
@@ -554,6 +554,7 @@ fn a_pipeline_binds_go_on_without_is_not_built_by_the_workers_binds_wait_for() {
         crate::gpu::recomp::runner::skip_test("no backlog (UCL_PSO_PRELOAD=0)");
         return;
     }
+    let _skip = TestImageSkipGuard::set(ImageSkipSetting::DefaultPhaseAware);
     let _phase = TestPhaseGuard::set(CompilePhase::Gameplay);
     let standin = 0x7E57_B0A3usize;
     let (tx, rx) = mpsc::channel();
@@ -771,34 +772,89 @@ fn unused_ahead_backlog_is_capped_and_paused_during_foreground_work() {
     assert_eq!(b.unused_len(), 3);
     assert_eq!(b.len(), 7);
 
-    // When `unused_allowed == false` (title_held or foreground busy), a wanted spared build and
-    // ranked earlier-used entries still run, while unwanted spared and unused entries remain paused.
-    let (p, step) = b.next_with_unused(true, true, false).expect("wanted spared runs while foreground busy");
+    // When `unused_allowed == false` (title_held or foreground busy), actively bound spared builds
+    // always drain (wanted first, then FIFO) alongside ranked earlier-used entries, while
+    // speculative unused entries remain paused.
+    let (p, step) = b.next_with_unused(true, true, false).expect("wanted spared runs first while foreground busy");
     assert_eq!(p.record, 13);
     assert!(matches!(step, Step::Build { ahead: false, new_compute: true }));
-    b.built(true);
+    b.built(false, true);
 
-    // Unwanted spared (record 12) stays paused while `unused_allowed == false`; ranked entries run next.
+    let (p, step) = b.next_with_unused(true, true, false).expect("actively bound spared drains FIFO even while unused paused");
+    assert_eq!(p.record, 12);
+    assert!(matches!(step, Step::Build { ahead: false, new_compute: true }));
+    b.built(false, true);
+
     let (p, _) = b.next_with_unused(true, true, false).expect("ranked compute runs while unused paused");
     assert_eq!(p.record, 10);
-    b.built(true);
+    b.built(true, true);
 
     let (p, _) = b.next_with_unused(true, true, false).expect("ranked graphics runs while unused paused");
     assert_eq!(p.record, 11);
 
     assert!(
         b.next_with_unused(true, true, false).is_none(),
-        "unwanted spared and speculative unused entries must pause when unused_allowed is false"
+        "speculative unused entries must pause when unused_allowed is false"
     );
-    assert_eq!(b.spared.len(), 1, "paused unwanted spared entry stays queued for later");
+    assert_eq!(b.spared.len(), 0, "actively bound spared entries drained without starving");
     assert_eq!(b.unused_len(), 3, "paused unused entries stay queued for later");
 
-    // Once idle (`unused_allowed == true`), the paused unwanted spared entry runs first, followed
-    // by the remaining capped unused entries.
+    // Once idle (`unused_allowed == true`), the remaining capped unused entries drain in order.
     assert_eq!(
         drain(&mut b, true, true),
-        [(12, "build"), (1, "build ahead"), (2, "warm"), (3, "build ahead"), (2, "build ahead")]
+        [(1, "build ahead"), (2, "warm"), (3, "build ahead"), (2, "build ahead")]
     );
+    assert_eq!(b.len(), 0);
+}
+
+#[test]
+fn spared_drains_without_unused_allowed_wanted_first_and_allows_two_concurrent() {
+    let mut b = Backlog::default();
+    b.push(pending_compute(99)); // speculative unused compute
+
+    let s1 = pending_compute(1);
+    let s2 = pending_compute(2);
+    let s3_wanted = pending_compute(3);
+    for s in [&s1, &s2, &s3_wanted] {
+        s.sent.store(true, Ordering::Release);
+    }
+    s3_wanted.wanted.store(true, Ordering::Release);
+    b.spared.push_back(s1);
+    b.spared.push_back(s2);
+    b.spared.push_back(s3_wanted);
+
+    // Even with `ahead = false, builds = false, unused_allowed = false`, wanted spared runs first.
+    let (first, step1) = b.next_with_unused(false, false, false).expect("wanted spared runs first");
+    assert_eq!(first.record, 3);
+    assert!(matches!(step1, Step::Build { ahead: false, new_compute: true }));
+
+    // A second concurrent non-wanted spared build is allowed (`MAX_SPARED_IN_FLIGHT = 2`).
+    let (second, step2) = b.next_with_unused(false, false, false).expect("second concurrent spared runs FIFO");
+    assert_eq!(second.record, 1);
+    assert!(matches!(step2, Step::Build { ahead: false, new_compute: true }));
+
+    // A 3rd spared build waits while 2 are in flight, AND speculative `self.compute` also waits
+    // while `spared_out > 0`.
+    assert!(b.next_with_unused(false, false, false).is_none(), "capped at MAX_SPARED_IN_FLIGHT = 2");
+    assert!(b.next_with_unused(true, true, true).is_none(), "speculative self.compute waits while spared_out > 0");
+
+    // Finishing one spared build lets the 3rd spared build start immediately, while speculative
+    // `self.compute` still waits until `spared_out == 0`.
+    b.built(false, true);
+    let (third, step3) = b.next_with_unused(false, false, false).expect("third spared starts when slot frees");
+    assert_eq!(third.record, 2);
+    assert!(matches!(step3, Step::Build { ahead: false, new_compute: true }));
+    assert!(b.next_with_unused(true, true, true).is_none(), "speculative compute still waits on spared_out == 2");
+
+    b.built(false, true);
+    assert!(b.next_with_unused(true, true, true).is_none(), "speculative compute still waits on spared_out == 1");
+    b.built(false, true);
+
+    // Once `spared_out == 0`, speculative `self.compute` proceeds cleanly.
+    let (spec, step_spec) = b.next_with_unused(true, true, true).expect("speculative compute unblocks at spared_out == 0");
+    assert_eq!(spec.record, 99);
+    assert!(matches!(step_spec, Step::Build { ahead: true, new_compute: true }));
+    b.built(true, true);
     assert_eq!(b.len(), 0);
 }
 

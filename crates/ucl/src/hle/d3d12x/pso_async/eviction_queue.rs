@@ -378,6 +378,14 @@ pub(super) struct EvictionClockPolicy {
     pub(super) min_unused_floor_frames: u64,
     pub(super) min_resident_secs: u64,
     pub(super) skip_pinned: bool,
+    /// Minimum active wall-clock residency (seconds since `completed_secs`) before a never-used
+    /// preloaded pipeline (`!build.used`) becomes eligible for normal pressure eviction
+    /// (`UCL_PSO_EVICT_NEVER_USED_S`, default 300 s; `0` disables the grace in unit tests).
+    pub(super) min_never_used_secs: u64,
+    /// True when host available physical RAM drops below the hard floor (`< 1024 MiB`) or system
+    /// commit reaches the hard ceiling (`>= 92%`), allowing never-used preloads to yield to the
+    /// RAM floor before imminent OOM.
+    pub(super) bypass_never_used_grace: bool,
     /// True only during critical host-RAM (`< 256 MiB` available physical) or hard system-commit
     /// (`>= 95%`) emergencies, allowing wall-clock-only eviction to bypass the frame-advance floor.
     pub(super) allow_stalled_wall_clock_emergency: bool,
@@ -388,7 +396,9 @@ pub(super) struct EvictionClockPolicy {
 /// Check whether a resident pipeline is old enough to evict under either frame age or wall-clock
 /// age (when `clock.min_unused_secs > 0`, allowing idle pipelines to age out during low-FPS scenes
 /// while requiring presented frames to advance beyond the frame floor unless a critical host-RAM
-/// emergency is active).
+/// emergency is active). Never-used preloads (`never_used == true`) additionally honor
+/// `clock.min_never_used_secs` measured from `completed_secs` plus `limits.min_unused_frames`
+/// unless bypassed by the RAM hard floor or a critical host-memory emergency.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn candidate_is_old_enough(
     now_frame: u64,
@@ -397,6 +407,7 @@ pub(super) fn candidate_is_old_enough(
     completed_frame: u64,
     last_use_secs: u64,
     completed_secs: u64,
+    never_used: bool,
     limits: EvictionSelectionLimits,
     clock: EvictionClockPolicy,
 ) -> bool {
@@ -413,6 +424,15 @@ pub(super) fn candidate_is_old_enough(
             clock.stall_exclusions.active_age_secs(now_secs, completed_secs),
         )
     };
+
+    if never_used
+        && clock.min_never_used_secs > 0
+        && !clock.allow_stalled_wall_clock_emergency
+        && !clock.bypass_never_used_grace
+    {
+        let required_frames = limits.min_unused_frames.max(limits.min_resident_frames);
+        return resident_secs >= clock.min_never_used_secs && resident_frames >= required_frames;
+    }
 
     let frame_floor = if clock.allow_stalled_wall_clock_emergency {
         0
@@ -463,7 +483,7 @@ pub(super) fn partition_eviction_candidates_with_clock(
     if limits.max_select == 0 {
         return (Vec::new(), candidates);
     }
-    let mut selected = Vec::new();
+    let mut ranked: Vec<(bool, SelectedEvictionCandidate)> = Vec::new();
     let mut deferred = Vec::new();
     for candidate in candidates {
         // A bind after the journal record was drained still updates this atomic while the
@@ -473,24 +493,32 @@ pub(super) fn partition_eviction_candidates_with_clock(
         let completed = candidate.build.completed_frame.load(Ordering::Relaxed);
         let last_use_s = candidate.build.last_use_secs.load(Ordering::Relaxed);
         let completed_s = candidate.build.completed_secs.load(Ordering::Relaxed);
+        let never_used = !candidate.build.used.load(Ordering::Acquire);
         let unused_frames = conservative_frame_age(now, last_use);
         let resident_frames = conservative_frame_age(now, completed);
         if candidate_is_old_enough(
-            now, now_secs, last_use, completed, last_use_s, completed_s, limits, clock,
+            now, now_secs, last_use, completed, last_use_s, completed_s, never_used, limits, clock,
         ) {
-            selected.push(SelectedEvictionCandidate { candidate, unused_frames, resident_frames });
+            ranked.push((
+                never_used,
+                SelectedEvictionCandidate { candidate, unused_frames, resident_frames },
+            ));
         } else {
             deferred.push(candidate);
         }
     }
-    selected.sort_unstable_by(|a, b| {
-        b.unused_frames
-            .cmp(&a.unused_frames)
-            .then_with(|| b.resident_frames.cmp(&a.resident_frames))
+    // Always evict already-used cold-eligible pipelines (`never_used == false`) ahead of
+    // never-used preloads (`never_used == true`), preserving oldest-first ordering within each tier.
+    ranked.sort_unstable_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| b.1.unused_frames.cmp(&a.1.unused_frames))
+            .then_with(|| b.1.resident_frames.cmp(&a.1.resident_frames))
             .then_with(|| {
-                (Arc::as_ptr(&a.candidate.build) as usize).cmp(&(Arc::as_ptr(&b.candidate.build) as usize))
+                (Arc::as_ptr(&a.1.candidate.build) as usize)
+                    .cmp(&(Arc::as_ptr(&b.1.candidate.build) as usize))
             })
     });
+    let mut selected: Vec<SelectedEvictionCandidate> = ranked.into_iter().map(|(_, s)| s).collect();
     if selected.len() > limits.max_select {
         deferred.extend(selected.drain(limits.max_select..).map(|selected| selected.candidate));
     }

@@ -1326,12 +1326,13 @@ fn compile_phase_classification_telemetry_and_watchdog_summary() {
         gameplay_wait_ms: 88,
         standin_draws: 12,
         standin_draws_total: 14,
+        standin_peak: 7,
         image_skips: 3,
         image_skips_total: 4,
     });
     assert_eq!(
         line,
-        "D3D12.X: compile telemetry [phase=bulk-compile]: queued(blocking=1 bound=4 preload=12 ahead=50), translate(running=3 done=42), driver(running=2 blob=1 waiting=3 done=99), longest_wait=420 ms, submits_held=1, gameplay_waits=5 (88 ms), standin_draws=12 (total 14), image_skips=3 (total 4)"
+        "D3D12.X: compile telemetry [phase=bulk-compile]: queued(blocking=1 bound=4 preload=12 ahead=50), translate(running=3 done=42), driver(running=2 blob=1 waiting=3 done=99), longest_wait=420 ms, submits_held=1, gameplay_waits=5 (88 ms), standin_draws=12 (total 14), standin_peak=7/f, image_skips=3 (total 4)"
     );
 
     let slow_line = compile_telemetry_line(&CompileTelemetry {
@@ -1353,6 +1354,7 @@ fn compile_phase_classification_telemetry_and_watchdog_summary() {
         gameplay_wait_ms: 2134,
         standin_draws: 0,
         standin_draws_total: 0,
+        standin_peak: 0,
         image_skips: 0,
         image_skips_total: 0,
     });

@@ -35,6 +35,8 @@ pub(super) struct PipelinePressureCounters {
     pub(super) restoration_failed: AtomicU64,
     /// Evicted pipelines restored within the quick-miss window (thrash signal for age backoff).
     pub(super) rehydrate_quick_misses: AtomicU64,
+    /// Cumulative driver compile time (microseconds) spent restoring evicted pipelines.
+    pub(super) restoration_driver_us: AtomicU64,
 }
 
 impl PipelinePressureCounters {
@@ -57,15 +59,31 @@ pub(super) fn pressure_counters() -> Arc<PipelinePressureCounters> {
 
 pub fn pipeline_pressure_stats() -> PipelinePressureStats { pressure_counters().snapshot() }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn pressure_observation_line(
     observation: PressureObservation, stats: PipelinePressureStats,
 ) -> String {
-    format!(
-        "{}; cumulative: {} detached, {} policy owners retired, {} generation owners released, {} restoration attempts ({} succeeded, {} failed)",
-        observation.line(), stats.publications_detached, stats.policy_owner_retirements,
-        stats.generation_owners_released, stats.restoration_attempts,
-        stats.restoration_succeeded, stats.restoration_failed,
-    )
+    pressure_observation_line_with_driver_ms(observation, stats, 0)
+}
+
+pub(super) fn pressure_observation_line_with_driver_ms(
+    observation: PressureObservation, stats: PipelinePressureStats, restoration_driver_ms: u64,
+) -> String {
+    if restoration_driver_ms > 0 || stats.restoration_attempts > 0 {
+        format!(
+            "{}; cumulative: {} detached, {} policy owners retired, {} generation owners released, {} restoration attempts ({} succeeded, {} failed, {} ms driver)",
+            observation.line(), stats.publications_detached, stats.policy_owner_retirements,
+            stats.generation_owners_released, stats.restoration_attempts,
+            stats.restoration_succeeded, stats.restoration_failed, restoration_driver_ms,
+        )
+    } else {
+        format!(
+            "{}; cumulative: {} detached, {} policy owners retired, {} generation owners released, {} restoration attempts ({} succeeded, {} failed)",
+            observation.line(), stats.publications_detached, stats.policy_owner_retirements,
+            stats.generation_owners_released, stats.restoration_attempts,
+            stats.restoration_succeeded, stats.restoration_failed,
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -393,6 +411,8 @@ pub(super) static GAMEPLAY_WAIT_US: AtomicU64 = AtomicU64::new(0);
 pub(super) static MAX_WAIT_US_WINDOW: AtomicU64 = AtomicU64::new(0);
 pub(super) static STANDIN_DRAWS: AtomicU64 = AtomicU64::new(0);
 pub(super) static GAMEPLAY_STANDIN_DRAWS: AtomicU64 = AtomicU64::new(0);
+pub(super) static FRAME_STANDIN_DRAWS: AtomicU64 = AtomicU64::new(0);
+pub(super) static FRAME_STANDIN_PEAK: AtomicU64 = AtomicU64::new(0);
 pub(super) static IMAGE_SKIPS: AtomicU64 = AtomicU64::new(0);
 pub(super) static GAMEPLAY_IMAGE_SKIPS: AtomicU64 = AtomicU64::new(0);
 pub(super) static CS_UNBUILT_SKIPS: AtomicU64 = AtomicU64::new(0);
@@ -451,10 +471,21 @@ pub(super) fn format_cs_unbuilt_skips_line(total: u64, keys: &HashMap<u64, CsSki
 /// Record one graphics pipeline bind returning a stand-in while building; returns cumulative total.
 pub(super) fn note_gfx_standin_draw() -> u64 {
     let total = STANDIN_DRAWS.fetch_add(1, Ordering::Relaxed) + 1;
+    let frame_cur = FRAME_STANDIN_DRAWS.fetch_add(1, Ordering::Relaxed) + 1;
+    FRAME_STANDIN_PEAK.fetch_max(frame_cur, Ordering::Relaxed);
     if current_compile_phase() == CompilePhase::Gameplay {
         GAMEPLAY_STANDIN_DRAWS.fetch_add(1, Ordering::Relaxed);
     }
     total
+}
+
+/// Reset per-frame stand-in draw tally at each `PresentX` boundary while retaining the telemetry
+/// window peak (`FRAME_STANDIN_PEAK`) until `compile_telemetry_line` snapshots it.
+pub(in crate::hle::d3d12x) fn on_present() {
+    let frame_draws = FRAME_STANDIN_DRAWS.swap(0, Ordering::Relaxed);
+    if frame_draws > 0 {
+        FRAME_STANDIN_PEAK.fetch_max(frame_draws, Ordering::Relaxed);
+    }
 }
 
 /// Record one image-only compute pipeline bind returning a stand-in while building; returns cumulative total.
@@ -666,6 +697,7 @@ pub(super) struct CompileTelemetry {
     pub(super) gameplay_wait_ms: u64,
     pub(super) standin_draws: u64,
     pub(super) standin_draws_total: u64,
+    pub(super) standin_peak: u64,
     pub(super) image_skips: u64,
     pub(super) image_skips_total: u64,
 }
@@ -677,7 +709,7 @@ pub(super) fn compile_telemetry_line(t: &CompileTelemetry) -> String {
         t.phase.as_str()
     };
     format!(
-        "D3D12.X: compile telemetry [phase={}]: queued(blocking={} bound={} preload={} ahead={}), translate(running={} done={}), driver(running={} blob={} waiting={} done={}), longest_wait={} ms, submits_held={}, gameplay_waits={} ({} ms), standin_draws={} (total {}), image_skips={} (total {})",
+        "D3D12.X: compile telemetry [phase={}]: queued(blocking={} bound={} preload={} ahead={}), translate(running={} done={}), driver(running={} blob={} waiting={} done={}), longest_wait={} ms, submits_held={}, gameplay_waits={} ({} ms), standin_draws={} (total {}), standin_peak={}/f, image_skips={} (total {})",
         phase_label,
         t.queued_blocking,
         t.queued_bound,
@@ -695,6 +727,7 @@ pub(super) fn compile_telemetry_line(t: &CompileTelemetry) -> String {
         t.gameplay_wait_ms,
         t.standin_draws,
         t.standin_draws_total,
+        t.standin_peak,
         t.image_skips,
         t.image_skips_total,
     )
@@ -1052,6 +1085,9 @@ pub(super) fn start_stats() {
                     last_phase = phase;
                 }
                 if compile_active {
+                    let standin_peak = FRAME_STANDIN_PEAK
+                        .swap(0, Ordering::Relaxed)
+                        .max(FRAME_STANDIN_DRAWS.load(Ordering::Relaxed));
                     let telemetry = CompileTelemetry {
                         phase,
                         slow_presents: presents_delta <= 2,
@@ -1071,10 +1107,13 @@ pub(super) fn start_stats() {
                         gameplay_wait_ms: GAMEPLAY_WAIT_US.load(Ordering::Relaxed) / 1000,
                         standin_draws: GAMEPLAY_STANDIN_DRAWS.load(Ordering::Relaxed),
                         standin_draws_total,
+                        standin_peak,
                         image_skips: GAMEPLAY_IMAGE_SKIPS.load(Ordering::Relaxed),
                         image_skips_total,
                     };
                     crate::xlog_info!("{}", compile_telemetry_line(&telemetry));
+                } else {
+                    FRAME_STANDIN_PEAK.store(0, Ordering::Relaxed);
                 }
                 if cs_skips_delta {
                     let line = {
@@ -1210,5 +1249,14 @@ mod tests {
             assert!(map.contains_key(&k_active), "active peer key must remain");
         }
         clear_cs_unbuilt_skip_key(k_active);
+    }
+
+    #[test]
+    fn on_present_tracks_per_frame_standin_peak_and_resets_frame_counter() {
+        let _ = note_gfx_standin_draw();
+        let _ = note_gfx_standin_draw();
+        let _ = note_gfx_standin_draw();
+        on_present();
+        assert!(FRAME_STANDIN_PEAK.load(Ordering::Relaxed) >= 3);
     }
 }
