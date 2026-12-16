@@ -654,6 +654,7 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn set_quad_sample_mask_x(
     let calls = QUAD_MASK_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
     if !this.is_null() {
         with_bindings(this, |b| b.quad_sample_mask = Some((a1, a2, a3)));
+        super::super::bind::set_quad_sample_mask(this, a1 as u64);
     }
     static SEEN: Mutex<Option<HashSet<(usize, usize, usize)>>> = Mutex::new(None);
     let log_unique = {

@@ -16,8 +16,10 @@ use crate::gpu::rdna2::{self, Decoded};
 /// Guarding / clamping dynamic heap indices prevents AMD Tier-3 GPUs from page-faulting
 /// on null, uninitialized, or unpatched console T# descriptors.
 pub(crate) const VIEW_HEAP_MAX_SRV: u32 = crate::hle::d3d12x::console_heap::GLOBAL_MAX - 1;
-/// D3D12 shader-visible sampler heap limit (`2048` samplers: `0..=2047`).
-const SAMPLER_HEAP_MASK: u32 = 0x7FF;
+/// Standard sampler half of D3D12's 2048-descriptor shader-visible sampler heap (`0..=1023`).
+const SAMPLER_HEAP_STD_MASK: u32 = 0x3FF;
+/// Bit selecting the mirrored comparison-sampler half (`1024..=2047`) for `image_*_c*`.
+const SAMPLER_HEAP_CMP_BIT: u32 = 0x400;
 /// Spatial UV bias numerator (`1/512` texel) for non-truncating constant point `SampleLevel`
 /// lookups on 2D / 2DArray textures to avoid NVIDIA non-PoT shadow-atlas texel boundary drift.
 const POINT_SAMPLE_BIAS_NUM: f32 = 1.0 / 512.0;
@@ -106,7 +108,8 @@ impl Lw {
                 }
             },
             None => {
-                let si = self.andc(s3, SAMPLER_HEAP_MASK);
+                let si = self.andc(s3, SAMPLER_HEAP_STD_MASK);
+                let si = if has_c { self.orc(si, SAMPLER_HEAP_CMP_BIT) } else { si };
                 let nu = self.sampler_handle_nonuniform();
                 self.s.heap_sampler(si, has_c, nu)
             }
@@ -250,7 +253,9 @@ impl Lw {
                         let mx = [lw.s.f16_to_f32(hy16), lw.s.f16_to_f32(h[2]), lw.s.f16_to_f32(hz16)];
                         (mn, mx)
                     };
-                    let cv = lw.cmpc(Pred::Ne, child[k], u32::MAX);
+                    let cv_inv = lw.cmpc(Pred::Ne, child[k], u32::MAX);
+                    let cv_nz = lw.cmpc(Pred::Ne, child[k], 0);
+                    let cv = lw.land(cv_inv, cv_nz);
                     let mut all = cv;
                     for c in 0..3 {
                         let le = lw.fcmp(Pred::FOLe, mn[c], mx[c]);
@@ -2295,12 +2300,12 @@ mod heap_bounds_tests {
         validate::validate(&dxil).expect("dxil validate");
         let dis = validate::disassemble(&dxil).expect("dxil disassemble");
         assert!(dis.contains(&super::VIEW_HEAP_MAX_SRV.to_string()), "expected VIEW_HEAP_MAX_SRV guard in direct DXIL:\n{dis}");
-        assert!(dis.contains("2047"), "expected 0x7FF sampler heap mask in direct DXIL:\n{dis}");
+        assert!(dis.contains("1023"), "expected 0x3FF sampler heap mask in direct DXIL:\n{dis}");
 
         let hlsl = recomp::translate(&code, &recomp::Options::default()).expect("hlsl translate");
         assert!(hlsl.complete(), "hlsl unsupported: {:?}", hlsl.unsupported);
         assert!(hlsl.hlsl.contains(&format!("{}u", super::VIEW_HEAP_MAX_SRV)), "expected VIEW_HEAP_MAX_SRV check in HLSL");
-        assert!(hlsl.hlsl.contains("& 0x7FFu"), "expected 0x7FFu sampler heap mask in HLSL");
+        assert!(hlsl.hlsl.contains("& 0x3FFu"), "expected 0x3FFu sampler heap mask in HLSL");
         assert!(!hlsl.hlsl.contains("& 0xFFFu"), "unexpected unclamped 0xFFFu sampler mask in HLSL");
         // Ensure atomic UAV handle creation is inside the guarded `if (and(..., ..._ok))` block.
         assert!(hlsl.hlsl.contains("InterlockedAdd(") && hlsl.hlsl.contains("_ok)) { RWTexture2D<uint>"), "expected atomic UAV handle inside guard");
@@ -2319,11 +2324,42 @@ mod heap_bounds_tests {
         validate::validate(&k.dxil).expect("dxil ps validate");
         let dis = validate::disassemble(&k.dxil).expect("dxil ps disassemble");
         assert!(dis.contains(&super::VIEW_HEAP_MAX_SRV.to_string()), "expected VIEW_HEAP_MAX_SRV clamp in PS DXIL:\n{dis}");
-        assert!(dis.contains("2047"), "expected 0x7FF sampler mask in PS DXIL:\n{dis}");
+        assert!(dis.contains("1023"), "expected 0x3FF sampler mask in PS DXIL:\n{dis}");
 
         let hlsl = recomp::translate(&code, &recomp::Options { mode: recomp::Mode::Pixel(ps), ..Default::default() }).expect("hlsl ps translate");
         assert!(hlsl.complete(), "hlsl ps unsupported: {:?}", hlsl.unsupported);
         assert!(hlsl.hlsl.contains("select(") && hlsl.hlsl.contains(&format!("{}u", super::VIEW_HEAP_MAX_SRV)), "expected convergent clamp in PS HLSL");
+    }
+
+    /// Standard dynamic `mimg_sampler` (`has_c == false`) masks S# word 3 with `0x3FF` (`0..1023`)
+    /// without setting bit 10, while comparison `mimg_sampler` (`has_c == true`) masks with `0x3FF`
+    /// and ORs `0x400` (`1024..2047`) in both direct DXIL and HLSL.
+    #[test]
+    fn mimg_sampler_routes_comparison_to_mirrored_upper_half() {
+        let std_code = mimg_prog(&[
+            ("IMAGE_SAMPLE_LZ", &[("VDATA", 10), ("VADDR", 0), ("SRSRC", 4), ("SSAMP", 6), ("DMASK", 0xF), ("DIM", 1)]),
+        ]);
+        let cmp_code = mimg_prog(&[
+            ("IMAGE_SAMPLE_C_LZ", &[("VDATA", 10), ("VADDR", 0), ("SRSRC", 4), ("SSAMP", 6), ("DMASK", 0x1), ("DIM", 1)]),
+        ]);
+        let opts = kernel::KernelOptions { wave64: true, split: false, mem_windows: 1, sampler_base: 0 };
+
+        let std_dxil = kernel::translate(&std_code, opts).expect("std direct translate");
+        validate::validate(&std_dxil).expect("std dxil validate");
+        let std_dis = validate::disassemble(&std_dxil).expect("std disasm");
+        assert!(std_dis.contains("and i32") && std_dis.contains(", 1023"), "std DXIL must mask & 0x3FF:\n{std_dis}");
+        assert!(!std_dis.contains("or i32") || !std_dis.contains(", 1024"), "std DXIL must not set 0x400:\n{std_dis}");
+
+        let cmp_dxil = kernel::translate(&cmp_code, opts).expect("cmp direct translate");
+        validate::validate(&cmp_dxil).expect("cmp dxil validate");
+        let cmp_dis = validate::disassemble(&cmp_dxil).expect("cmp disasm");
+        assert!(cmp_dis.contains("and i32") && cmp_dis.contains(", 1023"), "cmp DXIL must mask & 0x3FF:\n{cmp_dis}");
+        assert!(cmp_dis.contains("or i32") && cmp_dis.contains(", 1024"), "cmp DXIL must set | 0x400:\n{cmp_dis}");
+
+        let std_hlsl = recomp::translate(&std_code, &recomp::Options::default()).expect("std hlsl");
+        assert!(std_hlsl.hlsl.contains("& 0x3FFu") && !std_hlsl.hlsl.contains("| 0x400u"), "std HLSL:\n{}", std_hlsl.hlsl);
+        let cmp_hlsl = recomp::translate(&cmp_code, &recomp::Options::default()).expect("cmp hlsl");
+        assert!(cmp_hlsl.hlsl.contains("& 0x3FFu) | 0x400u"), "cmp HLSL:\n{}", cmp_hlsl.hlsl);
     }
 
     /// `image_gather4h(_pck)` and `image_gather8h_pck` read a horizontal row of texels rather

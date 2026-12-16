@@ -626,27 +626,36 @@ pub(super) enum BindOutcome {
     Failed,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PoolBudgetPolicy {
+    /// Normal budget gate: refuse when over soft local ceiling or total OS residency ceiling.
+    Normal,
+    /// Emergency 1-tile coarse-tail gate for a lazy-level texture with zero resident mips: allows
+    /// up to `COARSE_TAIL_RESERVE_MAX_BYTES` (32 MiB) over soft local ceiling while strictly
+    /// respecting OS hard local budget and total OS residency.
+    CoarseTailEmergency,
+    /// Non-refusable (hot GPU-owned RT/DS/UAV target remap): wake reclaim if over ceiling, then
+    /// proceed and account via `note_default_alloc`.
+    Bypass,
+}
+
 /// Allocate one default pool heap of `pool_pages` 64 KiB tiles for `Pages`.
-/// When residency capping (`UCL_LOCAL_BUDGET` or `UCL_RESIDENCY_HEADROOM_MB`) is active and
-/// `allow_budget_refusal` is true, atomically pre-reserves `alloc_bytes` against cached LOCAL and
-/// NON_LOCAL readings plus in-flight reservations before calling `CreateHeap`; over either ceiling
-/// it wakes `ucl-local-reclaim` asynchronously and refuses via `RefusedBudget` without ever
-/// reclaiming inline on the calling thread. When `allow_budget_refusal` is false (hot `gpu_owned`
-/// RT/DS/UAV target remaps), an over-ceiling reading still wakes `ucl-local-reclaim`
-/// asynchronously, then proceeds with `CreateHeap` and accounts the heap via
-/// `local_budget::note_default_alloc` so active render/depth/UAV targets are never left with NULL
-/// tiles solely due to soft local budget.
-pub(super) unsafe fn alloc_pool_heap_checked(
+pub(super) unsafe fn alloc_pool_heap_with_policy(
     dev: &ID3D12Device,
     pool_pages: u32,
-    allow_budget_refusal: bool,
+    policy: PoolBudgetPolicy,
 ) -> PoolHeapAlloc {
+    let allow_budget_refusal = policy != PoolBudgetPolicy::Bypass;
     #[cfg(test)]
     if allow_budget_refusal && TEST_FORCE_POOL_REFUSAL.with(|c| c.get()) {
         return PoolHeapAlloc::RefusedBudget;
     }
     let alloc_bytes = pool_pages as u64 * PAGE as u64;
-    let reservation = match local_budget::reserve(dev, alloc_bytes) {
+    let reserve_res = match policy {
+        PoolBudgetPolicy::CoarseTailEmergency => local_budget::reserve_coarse_tail(dev, alloc_bytes),
+        PoolBudgetPolicy::Normal | PoolBudgetPolicy::Bypass => local_budget::reserve(dev, alloc_bytes),
+    };
+    let reservation = match reserve_res {
         Ok(r) => Some(r),
         Err(refusal) => {
             if allow_budget_refusal {
@@ -694,7 +703,7 @@ pub(super) unsafe fn alloc_pool_heap_checked(
 
 /// Allocate one default pool heap of `pool_pages` 64 KiB tiles for `Pages` (budget-refusable).
 pub(super) unsafe fn alloc_pool_heap(dev: &ID3D12Device, pool_pages: u32) -> PoolHeapAlloc {
-    alloc_pool_heap_checked(dev, pool_pages, true)
+    alloc_pool_heap_with_policy(dev, pool_pages, PoolBudgetPolicy::Normal)
 }
 
 /// Backing 64 MiB default heaps for `Pages`, supporting slot reuse when completely empty heaps
@@ -1694,6 +1703,17 @@ impl Pages {
         console_bytes: Option<u64>, total: u32, sub: u32, range: std::ops::Range<usize>, evictable: bool,
         allow_budget_refusal: bool,
     ) -> BindOutcome {
+        let policy = if allow_budget_refusal { PoolBudgetPolicy::Normal } else { PoolBudgetPolicy::Bypass };
+        self.bind_range_with_raw_policy(dev, res, raw_va, va, console_bytes, total, sub, range, evictable, policy)
+    }
+
+    /// `bind_range` preserving `raw_va`, with explicit [`PoolBudgetPolicy`] control.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn bind_range_with_raw_policy(
+        &mut self, dev: &ID3D12Device, res: &ID3D12Resource, raw_va: usize, va: usize,
+        console_bytes: Option<u64>, total: u32, sub: u32, range: std::ops::Range<usize>, evictable: bool,
+        policy: PoolBudgetPolicy,
+    ) -> BindOutcome {
         let Some((first, own)) = (total > 0).then(|| owned_pages(va, console_bytes, total as usize)).flatten() else {
             return BindOutcome::Failed;
         };
@@ -1777,7 +1797,7 @@ impl Pages {
         };
         let mut alloc_fail = BindOutcome::Failed;
         let Some(fresh) = pool.take_batch(missing, preferred, evictable, now, pool_pages, || {
-            match alloc_pool_heap_checked(dev, pool_pages, allow_budget_refusal) {
+            match alloc_pool_heap_with_policy(dev, pool_pages, policy) {
                 PoolHeapAlloc::Heap(heap) => {
                     if track_priority {
                         pending_priorities.push((heap.clone(), priority_tier));

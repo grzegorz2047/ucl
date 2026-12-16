@@ -278,10 +278,12 @@ fn zero_tsharp_does_not_reach_window_views() {
 /// as many as its slots. D3D12 makes a shader-visible sampler heap of that size.
 #[test]
 fn every_sampler_index_a_shader_forms_is_in_the_pc_heap() {
-    for n in [1, 16, 128, 2047, 2048] {
+    for n in [1, 16, 128, 1024, 2047, 2048] {
         assert_eq!(pc_samplers(n, true), 2048, "{n} slots");
         assert!(u32::MAX & 0x7FF < pc_samplers(n, true), "{n} slots: the highest index a shader forms");
-        assert_eq!(pc_samplers(n, false), n, "{n} slots, CPU only");
+        assert_eq!(pc_samplers(n, false), n * 2, "{n} slots, CPU/mirror (std + cmp halves)");
+        assert_eq!(sampler_cmp_stride(n, true), GLOBAL_SAMPLER_HALF, "{n} slots, unhosted visible stride");
+        assert_eq!(sampler_cmp_stride(n, false), n, "{n} slots, CPU/mirror stride");
     }
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
     use windows::Win32::Graphics::Dxgi::*;
@@ -295,6 +297,49 @@ fn every_sampler_index_a_shader_forms_is_in_the_pc_heap() {
     let d = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, NumDescriptors: pc_samplers(128, true), Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0 };
     let made = unsafe { dev.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&d) };
     assert!(made.is_ok(), "a shader-visible sampler heap of {}: {made:?}", d.NumDescriptors);
+}
+
+#[test]
+fn comparison_sampler_desc_forces_comparison_reduction_and_validates_func() {
+    let cases = [
+        (D3D12_FILTER_MIN_MAG_MIP_POINT, D3D12_FILTER_COMPARISON_MIN_MAG_MIP_POINT),
+        (D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_FILTER_COMPARISON_MIN_MAG_MIP_LINEAR),
+        (D3D12_FILTER_ANISOTROPIC, D3D12_FILTER_COMPARISON_ANISOTROPIC),
+        (D3D12_FILTER_MINIMUM_MIN_MAG_MIP_LINEAR, D3D12_FILTER_COMPARISON_MIN_MAG_MIP_LINEAR),
+        (D3D12_FILTER_MAXIMUM_ANISOTROPIC, D3D12_FILTER_COMPARISON_ANISOTROPIC),
+        (D3D12_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT, D3D12_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT),
+    ];
+    for (src_filter, want_filter) in cases {
+        let src = D3D12_SAMPLER_DESC {
+            Filter: src_filter,
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE_BORDER,
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+            MipLODBias: -0.5,
+            MaxAnisotropy: 8,
+            ComparisonFunc: D3D12_COMPARISON_FUNC_LESS_EQUAL,
+            BorderColor: [1.0, 1.0, 1.0, 1.0],
+            MinLOD: 1.0,
+            MaxLOD: 9.0,
+        };
+        let cmp = comparison_sampler_desc(&src);
+        assert_eq!(cmp.Filter, want_filter, "filter {src_filter:?}");
+        assert_eq!((cmp.AddressU, cmp.AddressV, cmp.AddressW), (src.AddressU, src.AddressV, src.AddressW));
+        assert_eq!(cmp.MipLODBias, src.MipLODBias);
+        assert_eq!(cmp.MaxAnisotropy, src.MaxAnisotropy);
+        assert_eq!(cmp.ComparisonFunc, D3D12_COMPARISON_FUNC_LESS_EQUAL);
+        assert_eq!(cmp.BorderColor, src.BorderColor);
+        assert_eq!((cmp.MinLOD, cmp.MaxLOD), (src.MinLOD, src.MaxLOD));
+    }
+    // Invalid ComparisonFunc (0 or > 8) falls back to NEVER (1).
+    for bad in [0, 9, -1] {
+        let src = D3D12_SAMPLER_DESC {
+            Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+            ComparisonFunc: D3D12_COMPARISON_FUNC(bad),
+            ..Default::default()
+        };
+        assert_eq!(comparison_sampler_desc(&src).ComparisonFunc, D3D12_COMPARISON_FUNC_NEVER, "bad func {bad}");
+    }
 }
 
 /// Every descriptor of a range that is not handed out gets a null view, an SRV at even and a
@@ -1141,6 +1186,7 @@ fn publish_range_stops_at_small_and_tail_heap_bounds() {
         vec![
             (6, 0x10_0000 + 66 * 32, 0x30_0000 + 2 * 32, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV.0),
             (2, 0x20_0000 + 2 * 16, 0x40_0000 + 16, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER.0),
+            (2, 0x20_0000 + (2 + GLOBAL_SAMPLER_HALF as u64) * 16, 0x40_0000 + (1 + 3) * 16, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER.0),
             (12, 0x10_0000 + (72 + 500) * 32, 0x50_0000 + 500 * 32, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV.0),
             (8, 0x10_0000 + 584 * 32, 0x50_0000 + 512 * 32, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV.0),
         ]

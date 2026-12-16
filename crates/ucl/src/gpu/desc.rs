@@ -338,6 +338,87 @@ pub fn ucl_image_words(t: &[u32; 8], srv_heap_index: u32) -> [u32; 8] {
     w
 }
 
+/// Encode a D3D12 sampler description into RDNA2 S# words `0..3` (inverse of [`sampler_d3d12`],
+/// matching every field read by `mimg_gather4_lod` in the direct DXIL translator), with
+/// `heap_index & 0x3FF` in word 3 `[9:0]` for dynamic sampler-heap indexing.
+pub fn rdna2_sampler_words(d: &D3D12_SAMPLER_DESC, heap_index: u32) -> [u32; 4] {
+    let addr = |m: D3D12_TEXTURE_ADDRESS_MODE| -> u32 {
+        match m {
+            D3D12_TEXTURE_ADDRESS_MODE_WRAP => 0,
+            D3D12_TEXTURE_ADDRESS_MODE_MIRROR => 1,
+            D3D12_TEXTURE_ADDRESS_MODE_CLAMP => 2,
+            D3D12_TEXTURE_ADDRESS_MODE_BORDER => 6,
+            D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE => 3,
+            _ => 2,
+        }
+    };
+    let filter = d.Filter.0 as u32;
+    let is_aniso = (filter & 0x40) != 0;
+    let max_aniso = if is_aniso { d.MaxAnisotropy.clamp(1, 16) } else { 1 };
+    let aniso_log2 = (31 - max_aniso.leading_zeros()).min(4);
+    let cmp_func = if (1..=8).contains(&d.ComparisonFunc.0) {
+        (d.ComparisonFunc.0 - 1) as u32
+    } else {
+        0
+    };
+    let filter_mode = match (filter >> 7) & 3 {
+        2 => 1, // D3D12_FILTER_REDUCTION_TYPE_MINIMUM -> SQ_IMG_FILTER_MODE_MIN
+        3 => 2, // D3D12_FILTER_REDUCTION_TYPE_MAXIMUM -> SQ_IMG_FILTER_MODE_MAX
+        _ => 0, // STANDARD / COMPARISON -> SQ_IMG_FILTER_MODE_BLEND
+    };
+    let w0 = addr(d.AddressU)
+        | (addr(d.AddressV) << 3)
+        | (addr(d.AddressW) << 6)
+        | (aniso_log2 << 9)
+        | (cmp_func << 12)
+        | (filter_mode << 29);
+
+    let u4_8 = |v: f32| -> u32 {
+        if v.is_nan() {
+            0
+        } else {
+            (v.clamp(0.0, 4095.0 / 256.0) * 256.0).round() as u32
+        }
+    };
+    let min_lod = u4_8(d.MinLOD);
+    let max_lod = u4_8(d.MaxLOD).max(min_lod);
+    let w1 = min_lod | (max_lod << 12);
+
+    let s5_8 = |v: f32| -> u32 {
+        if v.is_nan() {
+            0
+        } else {
+            let q = (v.clamp(-8192.0 / 256.0, 8191.0 / 256.0) * 256.0).round() as i32;
+            (q as u32) & 0x3FFF
+        }
+    };
+    let min_lin = (filter >> 4) & 1;
+    let mag_lin = (filter >> 2) & 1;
+    let mip_lin = filter & 1;
+    let mag = if is_aniso { 3 } else { mag_lin };
+    let min = if is_aniso { 3 } else { min_lin };
+    let mip = if mip_lin != 0 { 2 } else { 1 };
+    let w2 = s5_8(d.MipLODBias) | (mag << 20) | (min << 22) | (mip << 26);
+
+    let border_type: u32 = if d.BorderColor[0] >= 0.5
+        && d.BorderColor[1] >= 0.5
+        && d.BorderColor[2] >= 0.5
+        && d.BorderColor[3] >= 0.5
+    {
+        2 // opaque white
+    } else if d.BorderColor[0] < 0.5
+        && d.BorderColor[1] < 0.5
+        && d.BorderColor[2] < 0.5
+        && d.BorderColor[3] >= 0.5
+    {
+        1 // opaque black
+    } else {
+        0 // transparent black
+    };
+    let w3 = (border_type << 30) | (heap_index & 0x3FF);
+    [w0, w1, w2, w3]
+}
+
 /// The S# as recompiled shaders read it: sampler heap index in word 3 [11:0]
 /// (BORDER_COLOR_PTR; the border colour type stays).
 pub fn ucl_sampler_words(s: &[u32; 4], sampler_heap_index: u32) -> [u32; 4] {

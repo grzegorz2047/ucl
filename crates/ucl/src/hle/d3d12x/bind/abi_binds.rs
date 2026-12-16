@@ -233,6 +233,7 @@ fn fill_abi_io_into(
     limits: [u32; 3],
     groups: Option<[u32; 3]>,
     group_limit: u32,
+    quad_mask_inv: u64,
 ) {
     match layout {
         Some(layout) if gfx => console_list::fill_user_data_gfx(layout, args, table_at as u64, heaps, io),
@@ -247,7 +248,10 @@ fn fill_abi_io_into(
         io[crate::gpu::recomp::IO_LOOP_BUDGET] = crate::gpu::recomp::dispatch_loop_budget(groups);
     }
     io[crate::gpu::recomp::IO_GROUP_LIMIT] = group_limit;
-    if !gfx {
+    if gfx {
+        io[crate::gpu::recomp::IO_QUAD_SAMPLE_MASK_LO] = quad_mask_inv as u32;
+        io[crate::gpu::recomp::IO_QUAD_SAMPLE_MASK_HI] = (quad_mask_inv >> 32) as u32;
+    } else {
         for (k, limit) in limits.into_iter().enumerate() {
             io[crate::gpu::recomp::IO_THREAD_LIMIT[k]] = limit;
         }
@@ -264,8 +268,18 @@ pub(super) fn prepared_abi_io(
     user_sgprs: Option<u32>, uma_base: usize, heaps: [u32; 2], limits: [u32; 3],
     groups: Option<[u32; 3]>, group_limit: u32,
 ) -> [u32; crate::gpu::recomp::KERNEL_SGPRS] {
+    prepared_abi_io_with_quad_mask(layout, args, table_at, gfx, user_sgprs, uma_base, heaps, limits, groups, group_limit, 0)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(all(not(test), target_endian = "little"), allow(dead_code))]
+pub(super) fn prepared_abi_io_with_quad_mask(
+    layout: Option<&Layout>, args: &[u8], table_at: usize, gfx: bool,
+    user_sgprs: Option<u32>, uma_base: usize, heaps: [u32; 2], limits: [u32; 3],
+    groups: Option<[u32; 3]>, group_limit: u32, quad_mask_inv: u64,
+) -> [u32; crate::gpu::recomp::KERNEL_SGPRS] {
     let mut io = [0u32; crate::gpu::recomp::KERNEL_SGPRS];
-    fill_abi_io_into(&mut io, layout, args, table_at, gfx, user_sgprs, uma_base, heaps, limits, groups, group_limit);
+    fill_abi_io_into(&mut io, layout, args, table_at, gfx, user_sgprs, uma_base, heaps, limits, groups, group_limit, quad_mask_inv);
     io
 }
 
@@ -543,19 +557,19 @@ unsafe fn prepare_abi_bind_mode_locked(
         io.fill(0);
         if gfx {
             let io_groups = if mode == AbiBindMode::DirectMesh { None } else { groups };
-            fill_abi_io_into(io, s.layout_gfx.as_deref(), &s.args_gfx, table_at, true, user_sgprs, u.base(), s.heaps, limits, io_groups, group_limit);
+            fill_abi_io_into(io, s.layout_gfx.as_deref(), &s.args_gfx, table_at, true, user_sgprs, u.base(), s.heaps, limits, io_groups, group_limit, s.quad_sample_mask_inv);
             if let Some(ms_at) = ms_table_at {
                 fill_direct_mesh_ms_io(io, s.layout_gfx.as_deref(), &s.args_gfx, ms_at, s.heaps, groups);
             }
         } else {
-            fill_abi_io_into(io, s.layout.as_deref(), &s.args, table_at, false, user_sgprs, u.base(), s.heaps, limits, groups, group_limit);
+            fill_abi_io_into(io, s.layout.as_deref(), &s.args, table_at, false, user_sgprs, u.base(), s.heaps, limits, groups, group_limit, 0);
         }
     }
     #[cfg(not(target_endian = "little"))]
     {
         let mut io = if gfx {
             let io_groups = if mode == AbiBindMode::DirectMesh { None } else { groups };
-            prepared_abi_io(s.layout_gfx.as_deref(), &s.args_gfx, table_at, true, user_sgprs, u.base(), s.heaps, limits, io_groups, group_limit)
+            prepared_abi_io_with_quad_mask(s.layout_gfx.as_deref(), &s.args_gfx, table_at, true, user_sgprs, u.base(), s.heaps, limits, io_groups, group_limit, s.quad_sample_mask_inv)
         } else {
             prepared_abi_io(s.layout.as_deref(), &s.args, table_at, false, user_sgprs, u.base(), s.heaps, limits, groups, group_limit)
         };
@@ -812,12 +826,12 @@ pub(super) unsafe fn prepare_direct_mesh_stage(
             debug_assert_eq!(io_at % std::mem::align_of::<u32>(), 0);
             let io = &mut *(io_at as *mut [u32; crate::gpu::recomp::KERNEL_SGPRS]);
             io.fill(0);
-            fill_abi_io_into(io, s.layout_gfx.as_deref(), &s.args_gfx, table_at, true, None, u.base(), s.heaps, [0; 3], None, 0);
+            fill_abi_io_into(io, s.layout_gfx.as_deref(), &s.args_gfx, table_at, true, None, u.base(), s.heaps, [0; 3], None, 0, s.quad_sample_mask_inv);
             fill_direct_mesh_ms_io(io, s.layout_gfx.as_deref(), &s.args_gfx, ms_table_at, s.heaps, dims);
         }
         #[cfg(not(target_endian = "little"))]
         {
-            let mut io = prepared_abi_io(s.layout_gfx.as_deref(), &s.args_gfx, table_at, true, None, u.base(), s.heaps, [0; 3], None, 0);
+            let mut io = prepared_abi_io_with_quad_mask(s.layout_gfx.as_deref(), &s.args_gfx, table_at, true, None, u.base(), s.heaps, [0; 3], None, 0, s.quad_sample_mask_inv);
             fill_direct_mesh_ms_io(&mut io, s.layout_gfx.as_deref(), &s.args_gfx, ms_table_at, s.heaps, dims);
             write_abi_io(&io, io_at as *mut u8);
         }
@@ -1157,8 +1171,30 @@ pub(super) unsafe fn bind_abi_with_root_resolved(
 mod abi_io_tests {
     use super::*;
     use crate::gpu::recomp::{
-        IO_GROUP_LIMIT, IO_LOOP_BUDGET, IO_THREAD_LIMIT, IO_UMA_BASE_HI, KERNEL_SGPRS,
+        IO_GROUP_LIMIT, IO_LOOP_BUDGET, IO_QUAD_SAMPLE_MASK_HI, IO_QUAD_SAMPLE_MASK_LO,
+        IO_THREAD_LIMIT, IO_UMA_BASE_HI, KERNEL_SGPRS,
     };
+
+    #[test]
+    fn quad_sample_mask_written_inverted_for_gfx_and_two_pass_mesh_only() {
+        let mask: u64 = 0xFFFF_0000_0000_FFFF;
+        let inv = !mask;
+        let gfx_io = prepared_abi_io_with_quad_mask(None, &[], 0x1000, true, None, 0, [0; 2], [0; 3], None, 0, inv);
+        assert_eq!(
+            (gfx_io[IO_QUAD_SAMPLE_MASK_LO], gfx_io[IO_QUAD_SAMPLE_MASK_HI]),
+            (inv as u32, (inv >> 32) as u32)
+        );
+        let cs_io = prepared_abi_io_with_quad_mask(None, &[], 0x1000, false, None, 0, [0; 2], [0; 3], None, 0, inv);
+        assert_eq!((cs_io[IO_QUAD_SAMPLE_MASK_LO], cs_io[IO_QUAD_SAMPLE_MASK_HI]), (0, 0));
+
+        let tp_mesh_io = two_pass_io_with_quad_mask(None, &[], 0x1000, false, 0, [0; 2], inv);
+        assert_eq!(
+            (tp_mesh_io[IO_QUAD_SAMPLE_MASK_LO], tp_mesh_io[IO_QUAD_SAMPLE_MASK_HI]),
+            (inv as u32, (inv >> 32) as u32)
+        );
+        let tp_cs_io = two_pass_io_with_quad_mask(None, &[], 0x1000, true, 0, [0; 2], inv);
+        assert_eq!((tp_cs_io[IO_QUAD_SAMPLE_MASK_LO], tp_cs_io[IO_QUAD_SAMPLE_MASK_HI]), (0, 0));
+    }
 
     #[test]
     fn write_abi_io_copies_all_kernel_sgprs_not_vec_header() {

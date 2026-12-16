@@ -47,13 +47,38 @@ impl Heap {
         }
     }
 
-    /// CPU handle of the SRV (the UAV is the next one) or sampler of slot `k` outside the shared heap.
+    /// CPU handle of the SRV (the UAV is the next one) or standard sampler of slot `k` outside the shared heap.
     pub(super) fn own_cpu(&self, k: u32) -> u64 {
         if self.own.is_empty() {
             return self.pc_cpu + (if self.sampler { 1 } else { 2 }) * k as u64 * self.inc as u64;
         }
         // (0: the page has none yet, `slot` gives it some)
         self.own.get((k / PAGE_SLOTS) as usize).and_then(|p| p.as_ref()).map_or(0, |p| p.cpu() + 2 * (k % PAGE_SLOTS) as u64 * self.inc as u64)
+    }
+
+    /// Descriptor stride from the standard sampler half to the mirrored comparison sampler half
+    /// in this heap's own PC descriptor heap (`GLOBAL_SAMPLER_HALF` for unhosted shader-visible
+    /// heaps of 2048 descriptors; `self.n` for CPU-only / shared-mirror heaps of `2 * n` descriptors).
+    pub(super) fn sampler_cmp_stride(&self) -> u32 {
+        if !self.sampler {
+            0
+        } else {
+            sampler_cmp_stride(self.n, self.pc_gpu != 0)
+        }
+    }
+
+    /// CPU handle of the mirrored comparison sampler for slot `k` in this heap's own PC heap
+    /// (`0` if not a sampler heap, no CPU base, or `k >= cmp_stride` in an unhosted shader-visible heap).
+    pub(super) fn own_cmp_cpu(&self, k: u32) -> u64 {
+        if !self.sampler || self.pc_cpu == 0 {
+            return 0;
+        }
+        let stride = self.sampler_cmp_stride();
+        if k < stride {
+            self.pc_cpu + ((k + stride) as u64) * (self.inc as u64)
+        } else {
+            0
+        }
     }
 
     /// The page of slot `k` gets its own descriptors if it has none yet. False: none are ready
@@ -118,17 +143,44 @@ pub(super) fn title_memory_fits(u: &crate::gpu::uma::Uma, p: usize, bytes: usize
     readable && bytes > 0 && u.window_of(p) == Some(0) && p.checked_add(bytes - 1).is_some_and(|e| u.window_of(e) == Some(0))
 }
 
-/// PC samplers of a console sampler heap of `n` slots: a shader-visible one gets the 2 048 a
-/// shader-visible PC sampler heap holds at most, whatever `n` is. Translated shaders index the
-/// bound sampler heap with S# word 3 [10:0] (0..2047), and a title builds S#s itself (a border
-/// color pointer there): with only `n` PC samplers an index from `n` on read past the heap's end.
-/// The samplers past `n` are the zero sampler; the console heap keeps its `n` slots.
-pub fn pc_samplers(n: u32, visible: bool) -> u32 {
-    if visible {
+/// PC samplers of a console sampler heap of `n` slots:
+/// - unhosted shader-visible PC heap (`pc_visible == true`): 2048 (`[0..1024)` standard,
+///   `[1024..2048)` mirrored comparison);
+/// - CPU-only or shared-mirror PC heap (`pc_visible == false`): `2 * n` (`[0..n)` standard,
+///   `[n..2*n)` mirrored comparison).
+pub fn pc_samplers(n: u32, pc_visible: bool) -> u32 {
+    if pc_visible {
         n.max(D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE)
+    } else {
+        n.saturating_mul(2)
+    }
+}
+
+/// Descriptor stride between a sampler slot's standard descriptor and its mirrored comparison
+/// descriptor in a PC sampler heap (`1024` for unhosted shader-visible 2048-slot heaps, `n` for
+/// CPU-only / shared-mirror `2 * n`-slot heaps).
+pub fn sampler_cmp_stride(n: u32, pc_visible: bool) -> u32 {
+    if pc_visible {
+        GLOBAL_SAMPLER_HALF
     } else {
         n
     }
+}
+
+/// Number of contiguous sampler slots starting at `s` that have valid mirrored comparison
+/// descriptors at `s.pc_uav`.
+pub fn sampler_cmp_remaining(s: &Slot) -> u32 {
+    if !s.sampler || s.pc_uav == 0 {
+        return 0;
+    }
+    if s.shared_srv != 0 {
+        return s.remaining;
+    }
+    let heaps = HEAPS.lock().unwrap();
+    heaps
+        .iter()
+        .find(|h| h.generation == s.generation && h.sampler)
+        .map_or(0, |h| h.sampler_cmp_stride().saturating_sub(s.k).min(s.remaining))
 }
 
 /// `obj` is a PC heap from `pc_cpu` / `pc_gpu` (increment `inc`; `pc_gpu` 0 when not shader
@@ -452,7 +504,18 @@ pub fn slot(cpu: u64) -> Option<Slot> {
         // shared heap must map overflowed slots to reserved zero-sampler slot 0 rather than
         // aliasing unrelated heap entries at local index `k`.
         let (index, shared_srv) = shared.unwrap_or_else(|| (sampler_unmapped_index(!h.pages.is_empty(), k), 0));
-        return Some(Slot { generation: h.generation, at: h.shadow + (k * SAMPLER_SLOT) as usize, index, pc_srv: h.pc_cpu + (k * h.inc) as u64, pc_uav: 0, pc_gpu_uav: 0, sampler: true, shared_srv, k, remaining: h.n - k });
+        return Some(Slot {
+            generation: h.generation,
+            at: h.shadow + (k * SAMPLER_SLOT) as usize,
+            index,
+            pc_srv: h.pc_cpu + (k as u64) * (h.inc as u64),
+            pc_uav: h.own_cmp_cpu(k),
+            pc_gpu_uav: 0,
+            sampler: true,
+            shared_srv,
+            k,
+            remaining: h.n - k,
+        });
     }
     let drain_seq = GLOBAL_DRAIN_SEQ.load(Acquire);
     let page = page_of(&mut heaps[idx], k);

@@ -34,7 +34,7 @@ unsafe fn snapshot_single_slot(
     let source_owner = (ID3D12DescriptorHeap::from_raw_borrowed(&raw)?.clone(), h.own_page(s.k));
     if h.sampler {
         let first = *h.pages.get((s.k / SAMPLER_PAGE_SLOTS) as usize)?;
-        if first == UNMAPPED || h.own_cpu(s.k) != s.pc_srv {
+        if first == UNMAPPED || h.own_cpu(s.k) != s.pc_srv || h.own_cmp_cpu(s.k) != s.pc_uav {
             return None;
         }
         let idx = first + s.k % SAMPLER_PAGE_SLOTS;
@@ -109,6 +109,10 @@ pub unsafe fn publish_with_ticket(s: &Slot, uav: bool, mut ticket: PublishTicket
     };
     if ty == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER {
         dev.CopyDescriptorsSimple(1, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: dst as usize }, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: src as usize }, ty);
+        if s.pc_uav != 0 && s.index < GLOBAL_SAMPLER_HALF {
+            let dst_cmp = dst + GLOBAL_SAMPLER_HALF as u64 * inc as u64;
+            dev.CopyDescriptorsSimple(1, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: dst_cmp as usize }, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: s.pc_uav as usize }, ty);
+        }
         return;
     }
     #[cfg(test)]
@@ -303,6 +307,12 @@ unsafe fn publish_range_slots(
                     let raw = h.obj as *mut std::ffi::c_void;
                     let heap_ref = ID3D12DescriptorHeap::from_raw_borrowed(&raw)?;
                     if h.sampler {
+                        let cmp_stride = h.sampler_cmp_stride();
+                        let src_cmp_stride_bytes = if h.pc_cpu != 0 && first.k.saturating_add(limit) <= cmp_stride {
+                            cmp_stride as u64 * src_inc as u64
+                        } else {
+                            0
+                        };
                         let mut globals = GLOBAL_SAMPLER.lock().unwrap();
                         let global = globals.as_mut()?;
                         if global.cpu + runs.first()?.0 as u64 * global.inc as u64 != first.shared_srv {
@@ -319,6 +329,7 @@ unsafe fn publish_range_slots(
                             global.cpu,
                             global.inc,
                             src_inc,
+                            src_cmp_stride_bytes,
                             runs,
                             D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
                         ))
@@ -339,6 +350,7 @@ unsafe fn publish_range_slots(
                             global.cpu,
                             global.inc,
                             src_inc,
+                            0u64,
                             runs,
                             D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
                         ))
@@ -359,7 +371,7 @@ unsafe fn publish_range_slots(
             }
         }
     })();
-    let Some((dev, _source_owner, _lease, cpu, inc, src_inc, runs, ty)) = snapshot else {
+    let Some((dev, _source_owner, _lease, cpu, inc, src_inc, src_cmp_stride_bytes, runs, ty)) = snapshot else {
         return;
     };
     if ty == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER {
@@ -370,6 +382,14 @@ unsafe fn publish_range_slots(
                 D3D12_CPU_DESCRIPTOR_HANDLE { ptr: src as usize },
                 ty,
             );
+            if src_cmp_stride_bytes != 0 && at.saturating_add(count) <= GLOBAL_SAMPLER_HALF {
+                dev.CopyDescriptorsSimple(
+                    count,
+                    D3D12_CPU_DESCRIPTOR_HANDLE { ptr: (cpu + (at + GLOBAL_SAMPLER_HALF) as u64 * inc as u64) as usize },
+                    D3D12_CPU_DESCRIPTOR_HANDLE { ptr: (src + src_cmp_stride_bytes) as usize },
+                    ty,
+                );
+            }
         }
         return;
     }

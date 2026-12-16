@@ -307,7 +307,7 @@ pub fn intersect_node(data: &[u8], node: u32, tmax: f32, o: [f32; 3], d: [f32; 3
                     let w = [0, 1, 2].map(|j| word(data, at + 16 + 12 * k + 4 * j));
                     ([half(w[0]), half(w[0] >> 16), half(w[1])], [half(w[1] >> 16), half(w[2]), half(w[2] >> 16)])
                 };
-                let mut valid = child != INVALID && (0..3).all(|a| mn[a] <= mx[a]);
+                let mut valid = child != INVALID && child != 0 && (0..3).all(|a| mn[a] <= mx[a]);
                 let (mut a, mut b) = (f32::NEG_INFINITY, f32::INFINITY);
                 for axis in 0..3 {
                     let (lo, hi) = if inv[axis].is_infinite() {
@@ -464,6 +464,17 @@ impl Default for Limits {
     }
 }
 
+/// Diagnostic details of the first truncation / unreadable tile encountered during a BVH walk.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WalkCut {
+    pub level_va: u64,
+    pub node: u32,
+    pub h52: u32,
+    pub h56: u32,
+    pub missing_tile: u64,
+    pub reason: &'static str,
+}
+
 /// What a traversal can read of one structure, found by walking it from its root(s).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Reach {
@@ -477,8 +488,14 @@ pub struct Reach {
     pub parents: Option<(u64, u64)>,
     /// the `WALK_TILE` tiles of all of it, as (address, bytes) runs
     pub tiles: Vec<(u64, u64)>,
+    /// the `WALK_TILE` tiles of unreadable header/node reads (`Err(false)`), as (address, bytes)
+    /// runs; kept separate from `tiles` so `view_want::ask` is never spammed while `Reg::watch`
+    /// can still detect when those tiles later become populated.
+    pub unreadable_tiles: Vec<(u64, u64)>,
     /// why the walk left something out
     pub cut: Option<&'static str>,
+    /// details of the first truncation / unreadable tile encountered in this structure
+    pub cut_info: Option<WalkCut>,
 }
 
 /// A top level and the bottom levels its instance nodes reach (`walk_scene`).
@@ -491,6 +508,8 @@ pub struct Scene {
     pub referenced: Vec<u64>,
     /// the first thing any walk left out
     pub cut: Option<&'static str>,
+    /// details of the first truncation / unreadable tile encountered across the scene
+    pub cut_info: Option<WalkCut>,
 }
 
 /// The title's memory as a walk reads it: whole tiles, a few kept; a tile that cannot be read
@@ -543,11 +562,30 @@ impl Mem<'_> {
 
 /// `[at, at + len)`'s tiles onto `tiles` (indices)
 fn touch(tiles: &mut Vec<u64>, at: u64, len: u64) {
-    for t in at / WALK_TILE..=(at + len - 1) / WALK_TILE {
+    if len == 0 {
+        return;
+    }
+    let Some(last_byte) = at.checked_add(len - 1) else {
+        return;
+    };
+    for t in at / WALK_TILE..=last_byte / WALK_TILE {
         if tiles.last() != Some(&t) {
             tiles.push(t);
         }
     }
+}
+
+fn coalesce_tiles(mut tiles: Vec<u64>) -> Vec<(u64, u64)> {
+    tiles.sort_unstable();
+    tiles.dedup();
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    for t in tiles {
+        match out.last_mut() {
+            Some((a, n)) if *a + *n == t * WALK_TILE => *n += WALK_TILE,
+            _ => out.push((t * WALK_TILE, WALK_TILE)),
+        }
+    }
+    out
 }
 
 /// Every node the traversal can reach from the header's root and `roots`, once each (a visited
@@ -556,9 +594,31 @@ fn touch(tiles: &mut Vec<u64>, at: u64, len: u64) {
 fn walk(mem: &mut Mem, base: u64, roots: &[u32], top: bool, found: &mut Vec<(u64, u32)>) -> Reach {
     let mut r = Reach { base, span: (base, base), ..Default::default() };
     let mut hdr = [0u8; HEADER_BYTES];
-    if base.checked_add(WALK_SPAN).is_none() || mem.get(base, &mut hdr).is_err() {
-        r.cut = Some("header unreadable");
+    let mut unreadable = Vec::new();
+    let note_cut = |r: &mut Reach, reason: &'static str, node: u32, h52: u32, h56: u32, missing_tile: u64, force: bool| {
+        if force || r.cut.is_none() {
+            r.cut = Some(reason);
+        }
+        if r.cut_info.is_none() {
+            r.cut_info = Some(WalkCut { level_va: base, node, h52, h56, missing_tile, reason });
+        }
+    };
+    if base.checked_add(WALK_SPAN).is_none() {
+        note_cut(&mut r, "header unreadable", 0, 0, 0, base & !(WALK_TILE - 1), true);
         return r;
+    }
+    match mem.get(base, &mut hdr) {
+        Ok(()) => {}
+        Err(true) => {
+            note_cut(&mut r, "byte cap", 0, 0, 0, base & !(WALK_TILE - 1), true);
+            return r;
+        }
+        Err(false) => {
+            touch(&mut unreadable, base, HEADER_BYTES as u64);
+            r.unreadable_tiles = coalesce_tiles(unreadable);
+            note_cut(&mut r, "header unreadable", 0, 0, 0, base & !(WALK_TILE - 1), true);
+            return r;
+        }
     }
     let mut tiles = Vec::new();
     touch(&mut tiles, base, HEADER_BYTES as u64);
@@ -585,7 +645,7 @@ fn walk(mem: &mut Mem, base: u64, roots: &[u32], top: bool, found: &mut Vec<(u64
         };
         let off = node_at(n) as u64;
         if !kind || off < HEADER_BYTES as u64 || off + size > WALK_SPAN {
-            r.cut = r.cut.or(Some("bad node id"));
+            note_cut(&mut r, "bad node id", n, h52, h56, 0, false);
             continue;
         }
         let k = (off / 64) as usize;
@@ -596,7 +656,7 @@ fn walk(mem: &mut Mem, base: u64, roots: &[u32], top: bool, found: &mut Vec<(u64
             continue;
         }
         if r.nodes >= mem.lim.nodes || mem.nodes >= mem.lim.scene_nodes {
-            r.cut = Some("node cap");
+            note_cut(&mut r, "node cap", n, h52, h56, (base + off) & !(WALK_TILE - 1), true);
             break;
         }
         seen[k / 64] |= 1 << (k % 64);
@@ -605,11 +665,12 @@ fn walk(mem: &mut Mem, base: u64, roots: &[u32], top: bool, found: &mut Vec<(u64
         match mem.get(at, b) {
             Ok(()) => {}
             Err(true) => {
-                r.cut = Some("byte cap");
+                note_cut(&mut r, "byte cap", n, h52, h56, at & !(WALK_TILE - 1), true);
                 break;
             }
             Err(false) => {
-                r.cut = r.cut.or(Some("node unreadable"));
+                touch(&mut unreadable, at, size);
+                note_cut(&mut r, "node unreadable", n, h52, h56, at & !(WALK_TILE - 1), false);
                 continue;
             }
         }
@@ -625,7 +686,7 @@ fn walk(mem: &mut Mem, base: u64, roots: &[u32], top: bool, found: &mut Vec<(u64
                     parents = Some(parents.map_or((p, p + 4), |(lo, hi)| (lo.min(p), hi.max(p + 4))));
                     touch(&mut tiles, p, 4);
                 }
-                None => r.cut = r.cut.or(Some("parent pointer out of range")),
+                None => note_cut(&mut r, "parent pointer out of range", n, h52, h56, 0, false),
             }
         }
         match ty {
@@ -640,14 +701,8 @@ fn walk(mem: &mut Mem, base: u64, roots: &[u32], top: bool, found: &mut Vec<(u64
         }
     }
     r.parents = parents;
-    tiles.sort_unstable();
-    tiles.dedup();
-    for t in tiles {
-        match r.tiles.last_mut() {
-            Some((a, n)) if *a + *n == t * WALK_TILE => *n += WALK_TILE,
-            _ => r.tiles.push((t * WALK_TILE, WALK_TILE)),
-        }
-    }
+    r.tiles = coalesce_tiles(tiles);
+    r.unreadable_tiles = coalesce_tiles(unreadable);
     r
 }
 
@@ -659,12 +714,20 @@ pub fn walk_scene(read: &mut dyn FnMut(u64, &mut [u8]) -> bool, base: u64, lim: 
     let mut mem = Mem { read, tiles: Default::default(), bytes: 0, nodes: 0, lim: *lim };
     let mut found = Vec::new();
     let top = walk(&mut mem, base, &[], true, &mut found);
-    let mut s = Scene { cut: top.cut, top, ..Default::default() };
+    let mut s = Scene { cut: top.cut, cut_info: top.cut_info, top, ..Default::default() };
     found.sort_unstable();
     found.dedup();
     for g in found.chunk_by(|a, b| a.0 == b.0) {
         if s.referenced.len() >= lim.bottoms {
             s.cut = s.cut.or(Some("bottom-level cap"));
+            s.cut_info = s.cut_info.or(Some(WalkCut {
+                level_va: base,
+                node: 0,
+                h52: 0,
+                h56: 0,
+                missing_tile: g[0].0 & !(WALK_TILE - 1),
+                reason: "bottom-level cap",
+            }));
             break;
         }
         let addr = g[0].0;
@@ -675,6 +738,7 @@ pub fn walk_scene(read: &mut dyn FnMut(u64, &mut [u8]) -> bool, base: u64, lim: 
         let roots: Vec<u32> = g.iter().take(WALK_ROOTS).map(|x| x.1).collect();
         let b = walk(&mut mem, addr, &roots, false, &mut Vec::new());
         s.cut = s.cut.or(b.cut);
+        s.cut_info = s.cut_info.or(b.cut_info);
         s.bottoms.push(b);
     }
     s

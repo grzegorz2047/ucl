@@ -109,6 +109,7 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn dispatch_mesh(this: *mut c_
         return;
     };
     super::super::submit_markers::note_op(this, super::super::submit_markers::OpKind::DispatchMesh);
+    super::super::list_x::note_quad_mask_draw(this, pso, false, x.saturating_mul(y).saturating_mul(z), 1);
     let tp = match draw_pipeline(pso, bound_unbuilt) {
         DrawPipeline::TwoPass(tp) => Some(tp),
         DrawPipeline::DirectMesh => {

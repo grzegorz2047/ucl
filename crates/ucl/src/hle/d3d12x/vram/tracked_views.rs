@@ -774,11 +774,13 @@ pub(in crate::hle::d3d12x) fn lock_tracked_srv_lifetime() -> Option<TrackedSrvLi
 }
 
 /// Whether views of `resource` are tracked: those of placed textures for `UCL_TEXTURE_BUDGET_EVICT`,
-/// those of deferred textures until they materialize, and (when `UCL_VIEW_AT_RELEASE=1`) live
-/// view-by-address resources even after deferred materialization.
+/// those of deferred textures until they materialize, lazy-level reserved textures while
+/// `UCL_REFUSED_MIP_CLAMP` and a residency budget (or active clamp) are enabled, and (when
+/// `UCL_VIEW_AT_RELEASE=1`) live view-by-address resources even after deferred materialization.
 pub(super) fn tracks_srvs_of(resource: usize) -> bool {
     (budget_evict_enabled() && is_placed_texture(resource))
         || is_unmaterialized_deferred(resource)
+        || should_track_lazy_srv_for_refused_clamp(resource)
         || super::super::real::view_at_tracks_srvs(resource)
 }
 

@@ -81,7 +81,8 @@ fn sampler_heap_slots_and_copy() {
     assert_eq!(q1.index, 1);
     assert_eq!(q0.pc_srv, 0x9000);
     assert_eq!(q1.pc_srv, 0x9000 + 16, "a sampler takes one 16-byte PC slot");
-    assert_eq!(q1.pc_uav, 0, "a sampler has no UAV");
+    assert_eq!(q0.pc_uav, 0x9000 + 2 * 16, "mirrored comparison sampler at +n");
+    assert_eq!(q1.pc_uav, 0x9000 + 3 * 16, "mirrored comparison sampler at k+n");
     assert_eq!(q1.shared_srv, 0);
 
     // S# copy: index 0 → 1, word 3 [11:0] renumbered, rest verbatim

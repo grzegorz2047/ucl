@@ -54,26 +54,33 @@ pub(super) unsafe extern "system" fn heap_gpu_start_x(this: *mut c_void) -> u64 
 
 /// The PC heap behind a console CBV/SRV/UAV or sampler heap of description `d` (PC type): views
 /// an SRV / UAV pair per console slot (in the shared shader-visible heap, the title's own a
-/// CPU-only mirror when `shared` – `console_heap`); samplers one per slot, a shader-visible heap
-/// all a shader can index (`console_heap::pc_samplers`).
+/// CPU-only mirror when `shared` – `console_heap`); samplers hold a standard half and a mirrored
+/// comparison half (`console_heap::pc_samplers`).
 fn pc_descriptor_heap_desc(d: [u32; 4], shared: bool) -> [u32; 4] {
     let sampler = d[0] == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER.0 as u32;
     let visible = d[2] & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE.0 as u32 != 0;
-    let pc_n = if sampler { super::super::console_heap::pc_samplers(d[1], visible) } else { d[1].saturating_mul(2) };
     let flags = if shared { d[2] & !(D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE.0 as u32) } else { d[2] };
+    let pc_visible = visible && !shared;
+    let pc_n = if sampler { super::super::console_heap::pc_samplers(d[1], pc_visible) } else { d[1].saturating_mul(2) };
     [d[0], pc_n, flags, d[3]]
 }
 
-/// Every sampler of the PC sampler heap `heap`, all it holds, made the zero sampler: an S# of
-/// zeros – a slot nothing was written to – is a sampler on the console: point filtering, wrap,
-/// mip 0 only. So a table entry the title left empty samples as there (an unwritten PC
-/// descriptor is undefined), as does an index past the title's slots (`console_heap::pc_samplers`).
-unsafe fn zero_samplers(dev: &ID3D12Device, heap: &ID3D12DescriptorHeap) {
+/// Every sampler of the PC sampler heap `heap`, all it holds: `[0..cmp_stride)` gets the standard
+/// zero sampler and `[cmp_stride..NumDescriptors)` gets its comparison-filter counterpart, so
+/// empty/unwritten console slots and indices past the title's slots sample cleanly for both
+/// `image_sample*` and `image_sample_c*`.
+unsafe fn zero_samplers(dev: &ID3D12Device, heap: &ID3D12DescriptorHeap, cmp_stride: u32) {
     let zero = super::super::console_heap::zero_sampler();
+    let zero_cmp = super::super::console_heap::comparison_sampler_desc(&zero);
     let cpu = heap.GetCPUDescriptorHandleForHeapStart().ptr as u64;
     let inc = dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) as u64;
-    for k in 0..heap.GetDesc().NumDescriptors as u64 {
+    let total = heap.GetDesc().NumDescriptors as u64;
+    let split = (cmp_stride as u64).min(total);
+    for k in 0..split {
         dev.CreateSampler(&zero, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: (cpu + k * inc) as usize });
+    }
+    for k in split..total {
+        dev.CreateSampler(&zero_cmp, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: (cpu + k * inc) as usize });
     }
 }
 
@@ -109,7 +116,9 @@ pub(super) unsafe extern "system" fn dev_create_descriptor_heap_x(this: *mut c_v
         let gpu = if flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE.0 as u32 != 0 { heap.GetGPUDescriptorHandleForHeapStart().ptr } else { 0 };
         let inc = dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE(d[0] as i32));
         if sampler {
-            zero_samplers(dev, heap);
+            let pc_visible = flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE.0 as u32 != 0;
+            let cmp_stride = super::super::console_heap::sampler_cmp_stride(d[1], pc_visible);
+            zero_samplers(dev, heap, cmp_stride);
         } else if shared && !own_pages {
             super::super::console_heap::fill_null_descriptors(dev, cpu, inc, pc[1]);
         }

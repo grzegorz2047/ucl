@@ -10,9 +10,32 @@ use super::*;
 
 /// D3D12 maximum shader-visible sampler heap size.
 pub(super) const GLOBAL_SAMPLER_MAX: u32 = 2048;
+/// Half of `GLOBAL_SAMPLER_MAX`: standard samplers live at `0..1024`, and their mirrored
+/// comparison-filter equivalents (`image_sample_c*` / `image_gather4_c*`) live at `index + 1024`.
+pub const GLOBAL_SAMPLER_HALF: u32 = GLOBAL_SAMPLER_MAX / 2;
 /// Sampler slots allocated per page from `GLOBAL_SAMPLER` (small page size minimizes waste across
 /// many small sampler heaps while staying within D3D12's 2048-sampler hardware limit).
 pub(super) const SAMPLER_PAGE_SLOTS: u32 = 8;
+
+/// Convert a D3D12 sampler description into its mirrored comparison-filter counterpart:
+/// forces `D3D12_FILTER` reduction bits `[8:7]` to `D3D12_FILTER_REDUCTION_TYPE_COMPARISON` (`1 << 7`),
+/// preserves filter mode, address modes, LOD settings, max anisotropy, and border color, and ensures
+/// `ComparisonFunc` is valid (`1..=8`, defaulting to `D3D12_COMPARISON_FUNC_NEVER`).
+pub(crate) fn comparison_sampler_desc(d: &D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
+    const REDUCTION_MASK: i32 = (D3D12_FILTER_REDUCTION_TYPE_MASK as i32) << D3D12_FILTER_REDUCTION_TYPE_SHIFT;
+    const REDUCTION_CMP: i32 = D3D12_FILTER_REDUCTION_TYPE_COMPARISON.0 << D3D12_FILTER_REDUCTION_TYPE_SHIFT;
+    let filter = (d.Filter.0 & !REDUCTION_MASK) | REDUCTION_CMP;
+    let cmp_func = if (1..=8).contains(&d.ComparisonFunc.0) {
+        d.ComparisonFunc
+    } else {
+        D3D12_COMPARISON_FUNC_NEVER
+    };
+    D3D12_SAMPLER_DESC {
+        Filter: D3D12_FILTER(filter),
+        ComparisonFunc: cmp_func,
+        ..*d
+    }
+}
 
 /// Fallback index for a sampler slot when no `GLOBAL_SAMPLER` page is mapped:
 /// hosted heaps (`hosted == true`, downgraded to CPU-only) use reserved slot `0` (immutable zero
@@ -78,17 +101,22 @@ pub unsafe fn shared_sampler_heap(dev: &ID3D12Device) -> bool {
         let cpu = heap.GetCPUDescriptorHandleForHeapStart().ptr as u64;
         let inc = dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
         let zero = zero_sampler();
-        for k in 0..GLOBAL_SAMPLER_MAX as u64 {
+        let zero_cmp = comparison_sampler_desc(&zero);
+        for k in 0..GLOBAL_SAMPLER_HALF as u64 {
             dev.CreateSampler(&zero, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: (cpu + k * inc as u64) as usize });
         }
-        crate::xlog_info!("console descriptor heaps: one shader-visible PC sampler heap of {GLOBAL_SAMPLER_MAX} descriptors for all sampler heaps");
+        for k in GLOBAL_SAMPLER_HALF as u64..GLOBAL_SAMPLER_MAX as u64 {
+            dev.CreateSampler(&zero_cmp, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: (cpu + k * inc as u64) as usize });
+        }
+        crate::xlog_info!("console descriptor heaps: one shader-visible PC sampler heap of {GLOBAL_SAMPLER_MAX} descriptors ({GLOBAL_SAMPLER_HALF} standard + {GLOBAL_SAMPLER_HALF} mirrored comparison) for all sampler heaps");
         *g = Some(GlobalSampler {
             dev: dev.clone(),
             heap,
             cpu,
             inc,
-            cap: GLOBAL_SAMPLER_MAX,
-            // Reserve slot 0 as the immutable point-wrap zero sampler for empty/zeroed S# entries.
+            cap: GLOBAL_SAMPLER_HALF,
+            // Reserve slot 0 as the immutable point-wrap zero sampler for empty/zeroed S# entries
+            // (and slot 1024 as its comparison-filter mirror).
             next: 1,
             free: Vec::new(),
             retired: VecDeque::new(),

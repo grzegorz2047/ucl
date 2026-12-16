@@ -455,3 +455,46 @@ fn nan_ray_misses_all_boxes() {
     let got_o = intersect_node(&data, BOX32, 100.0, [f32::NAN, 0.5, 0.5], [1.0, 0.0, 0.0], [1.0, f32::INFINITY, f32::INFINITY], true);
     assert_eq!(got_o, [INVALID; 4], "a ray with NaN origin must miss");
 }
+
+#[test]
+fn all_zero_box_node_returns_miss_instead_of_child_zero() {
+    let zeros = vec![0u8; 256];
+    let o = [-1.0, 0.0, 0.0];
+    let d = [1.0, 0.0, 0.0];
+    let inv = [1.0, f32::INFINITY, f32::INFINITY];
+    assert_eq!(intersect_node(&zeros, BOX32, 100.0, o, d, inv, true), [INVALID; 4], "all-zero box32 must miss");
+    assert_eq!(intersect_node(&zeros, 4, 100.0, o, d, inv, true), [INVALID; 4], "all-zero box16 must miss");
+}
+
+#[test]
+fn walk_records_unreadable_tiles_separately_from_reachable_tiles() {
+    let blas_at: u64 = 0x10_0000_0000;
+    let mut blas0 = vec![0u8; WALK_TILE as usize];
+    let root = (HEADER_BYTES / 8) as u32 | BOX32;
+    let child_in_tile1 = (WALK_TILE / 8) as u32;
+    put(&mut blas0, ROOT_AT, &[root]);
+    put(&mut blas0, HEADER_BYTES, &[child_in_tile1, INVALID, INVALID, INVALID]);
+    let inst = Instance {
+        transform: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
+        id: 0,
+        mask: 0xFF,
+        contribution: 0,
+        flags: 0,
+        blas_address: blas_at,
+        blas_root: root,
+        blas_bounds: ([-1.0; 3], [1.0; 3]),
+    };
+    let top = build_top(&[inst]);
+    let regions = vec![(TOP_AT, top.data.clone()), (blas_at, blas0)];
+    let s = walk_all(&regions, &Limits::default());
+    assert_eq!(s.cut, Some("node unreadable"));
+    assert_eq!(s.bottoms.len(), 1);
+    assert_eq!(s.bottoms[0].nodes, 1);
+    assert_eq!(s.bottoms[0].tiles, vec![(blas_at, WALK_TILE)]);
+    assert_eq!(s.bottoms[0].unreadable_tiles, vec![(blas_at + WALK_TILE, WALK_TILE)]);
+    let ci = s.cut_info.expect("cut_info populated");
+    assert_eq!(ci.level_va, blas_at);
+    assert_eq!(ci.node, child_in_tile1);
+    assert_eq!(ci.missing_tile, blas_at + WALK_TILE);
+    assert_eq!(ci.reason, "node unreadable");
+}

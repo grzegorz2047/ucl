@@ -31,6 +31,11 @@ use windows::Win32::Graphics::Direct3D12::{
 
 use super::super::memory_report::Segment;
 
+/// Emergency soft-local budget reserve (`32 MiB` = 512 x 64 KiB tiles) allowed solely when
+/// binding the 1-tile coarsest packed mip tail of a lazy-level texture with zero resident mips,
+/// while still strictly respecting OS hard local budget and total OS residency ceilings.
+pub(super) const COARSE_TAIL_RESERVE_MAX_BYTES: u64 = 32 << 20;
+
 /// Default headroom kept below the OS combined segment budgets
 /// (`QueryVideoMemoryInfo(LOCAL).Budget + QueryVideoMemoryInfo(NON_LOCAL).Budget`) when
 /// total-residency capping is active, so Windows `dxgmms2` keeps room for driver-internal
@@ -2677,7 +2682,28 @@ pub(super) fn check_ceilings(
     alloc_bytes: u64,
     config: BudgetConfig,
 ) -> Option<RefusalReason> {
-    if let Some(local_budget) = effective_local_ceiling(sample, config) {
+    check_ceilings_with_local_extra(sample, alloc_bytes, config, 0)
+}
+
+/// Like [`check_ceilings`], optionally extending the soft local ceiling by `local_extra_bytes`
+/// (capped at OS hard `sample.local_os_budget` when known, and never bypassing total residency).
+pub(super) fn check_ceilings_with_local_extra(
+    sample: MemorySample,
+    alloc_bytes: u64,
+    config: BudgetConfig,
+    local_extra_bytes: u64,
+) -> Option<RefusalReason> {
+    if let Some(soft_local) = effective_local_ceiling(sample, config) {
+        let local_budget = if local_extra_bytes > 0 {
+            let boosted = soft_local.saturating_add(local_extra_bytes);
+            if sample.local_os_budget > 0 {
+                boosted.min(sample.local_os_budget.max(soft_local))
+            } else {
+                boosted
+            }
+        } else {
+            soft_local
+        };
         if exceeds_budget(sample.local_usage, alloc_bytes, local_budget) {
             return Some(RefusalReason::Local { local_usage: sample.local_usage, local_budget });
         }
@@ -4934,6 +4960,40 @@ pub(in crate::hle::d3d12x) unsafe fn reserve(
     reserve_with(dev, alloc_bytes, configured_config(), prereserve_enabled())
 }
 
+/// Like [`reserve`], but for the 1-tile coarsest packed mip tail of a brand-new lazy-level
+/// texture (`finest_mapped_mip().is_none() && tiles_needed == 1`): if refused solely on the soft
+/// local ceiling, permits dipping up to [`COARSE_TAIL_RESERVE_MAX_BYTES`] (`32 MiB`) over the soft
+/// local ceiling while still strictly respecting OS hard local budget and total OS residency
+/// (and leaving the background reclaim wake triggered by the soft refusal intact).
+pub(in crate::hle::d3d12x) unsafe fn reserve_coarse_tail(
+    dev: &ID3D12Device,
+    alloc_bytes: u64,
+) -> Result<BudgetReservation, BudgetRefusal> {
+    let config = configured_config();
+    let prereserve = prereserve_enabled();
+    match reserve_with(dev, alloc_bytes, config, prereserve) {
+        Ok(r) => Ok(r),
+        Err(refusal) => {
+            if matches!(refusal.reason, RefusalReason::TotalResidency { .. }) {
+                return Err(refusal);
+            }
+            let mut tracker = TRACKER.lock().unwrap();
+            let Some(cached) = tracker.cached else {
+                return Err(refusal);
+            };
+            let effective = with_in_flight(cached.sample, tracker.in_flight_bytes);
+            if check_ceilings_with_local_extra(effective, alloc_bytes, config, COARSE_TAIL_RESERVE_MAX_BYTES).is_none() {
+                if prereserve {
+                    tracker.begin_reservation(alloc_bytes);
+                    return Ok(BudgetReservation::active(alloc_bytes));
+                }
+                return Ok(BudgetReservation::post_alloc_only());
+            }
+            Err(refusal)
+        }
+    }
+}
+
 /// Check active video-memory ceilings without reserving `in_flight_bytes` (kept for existing
 /// direct ceiling tests).
 #[cfg(test)]
@@ -5779,5 +5839,56 @@ mod over_budget_policy_tests {
         now += RECLAIM_COOLDOWN;
         let _ = tracker.observe_sample_and_check(now, over_severe, cfg, HardPressureLevel::None, false);
         assert_eq!(tracker.zero_yield_streak(), 1);
+    }
+
+    #[test]
+    fn coarse_tail_emergency_reserve_respects_32mib_os_hard_and_total_caps() {
+        const MB: u64 = 1 << 20;
+        let soft_local = 4000 * MB;
+        let os_local = 4064 * MB;
+        let cfg = BudgetConfig {
+            local_bytes: Some(soft_local),
+            total_headroom_bytes: Some(256 * MB),
+            ..BudgetConfig::disabled()
+        };
+        let base = MemorySample {
+            local_usage: 4000 * MB,
+            local_os_budget: os_local,
+            non_local_usage: 1000 * MB,
+            non_local_os_budget: 4000 * MB,
+        };
+
+        // Normal ceiling refuses even a 64 KiB allocation right at soft_local.
+        assert!(matches!(
+            check_ceilings(base, 64 << 10, cfg),
+            Some(RefusalReason::Local { .. })
+        ));
+        // Coarse-tail emergency reserve allows up to +32 MiB over soft_local when below OS hard cap.
+        assert!(check_ceilings_with_local_extra(base, 32 * MB, cfg, COARSE_TAIL_RESERVE_MAX_BYTES).is_none());
+        // Exceeding soft_local + 32 MiB is refused even though OS hard cap is 64 MiB above soft_local.
+        assert!(matches!(
+            check_ceilings_with_local_extra(base, 32 * MB + (64 << 10), cfg, COARSE_TAIL_RESERVE_MAX_BYTES),
+            Some(RefusalReason::Local { local_budget, .. }) if local_budget == soft_local + COARSE_TAIL_RESERVE_MAX_BYTES
+        ));
+
+        // When OS hard cap is only 16 MiB above soft_local, emergency reserve stops at OS hard cap.
+        let tight_os = MemorySample { local_os_budget: 4016 * MB, ..base };
+        assert!(check_ceilings_with_local_extra(tight_os, 16 * MB, cfg, COARSE_TAIL_RESERVE_MAX_BYTES).is_none());
+        assert!(matches!(
+            check_ceilings_with_local_extra(tight_os, 16 * MB + (64 << 10), cfg, COARSE_TAIL_RESERVE_MAX_BYTES),
+            Some(RefusalReason::Local { local_budget, .. }) if local_budget == tight_os.local_os_budget
+        ));
+
+        // Total residency ceiling (local + non_local <= total_os - headroom) is never bypassed.
+        let near_total = MemorySample {
+            local_usage: 4000 * MB,
+            local_os_budget: 4064 * MB,
+            non_local_usage: 3808 * MB, // total = 7808 MB; ceiling = 8064 - 256 = 7808 MB
+            non_local_os_budget: 4000 * MB,
+        };
+        assert!(matches!(
+            check_ceilings_with_local_extra(near_total, 64 << 10, cfg, COARSE_TAIL_RESERVE_MAX_BYTES),
+            Some(RefusalReason::TotalResidency { .. })
+        ));
     }
 }

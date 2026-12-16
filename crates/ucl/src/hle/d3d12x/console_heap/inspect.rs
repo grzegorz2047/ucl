@@ -44,7 +44,7 @@ pub fn copy_words(src: &Slot, dst: &Slot) {
     let mut w = [0u32; 8];
     unsafe { std::ptr::copy_nonoverlapping(src.at as *const u32, w.as_mut_ptr(), n) };
     if src.sampler {
-        w[3] = (w[3] & !0xFFF) | (dst.index & 0xFFF);
+        w[3] = (w[3] & !0xFFF) | (dst.index & 0x3FF);
     } else if w[3] >> 28 >= 8 {
         w[0] = dst.index;
     }

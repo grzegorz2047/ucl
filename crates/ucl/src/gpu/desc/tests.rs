@@ -240,6 +240,127 @@ fn decodes_ssharp() {
 }
 
 #[test]
+fn rdna2_sampler_words_round_trips_through_sampler_d3d12() {
+    let cases = [
+        (
+            "linear clamp/wrap/border with bias and comparison",
+            D3D12_SAMPLER_DESC {
+                Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+                AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                AddressV: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+                AddressW: D3D12_TEXTURE_ADDRESS_MODE_BORDER,
+                MipLODBias: -1.5,
+                MaxAnisotropy: 1,
+                ComparisonFunc: D3D12_COMPARISON_FUNC_LESS_EQUAL,
+                BorderColor: [1.0, 1.0, 1.0, 1.0],
+                MinLOD: 0.25,
+                MaxLOD: 13.5,
+            },
+            false,
+            77u32,
+        ),
+        (
+            "anisotropic mirror/mirror_once opaque black border",
+            D3D12_SAMPLER_DESC {
+                Filter: D3D12_FILTER_ANISOTROPIC,
+                AddressU: D3D12_TEXTURE_ADDRESS_MODE_MIRROR,
+                AddressV: D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE,
+                AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                MipLODBias: 2.25,
+                MaxAnisotropy: 8,
+                ComparisonFunc: D3D12_COMPARISON_FUNC_GREATER,
+                BorderColor: [0.0, 0.0, 0.0, 1.0],
+                MinLOD: 0.0,
+                MaxLOD: 15.0,
+            },
+            false,
+            513u32,
+        ),
+        (
+            "comparison point/linear min-mag with point mip",
+            D3D12_SAMPLER_DESC {
+                Filter: D3D12_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT,
+                AddressU: D3D12_TEXTURE_ADDRESS_MODE_BORDER,
+                AddressV: D3D12_TEXTURE_ADDRESS_MODE_BORDER,
+                AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                MipLODBias: 0.0,
+                MaxAnisotropy: 1,
+                ComparisonFunc: D3D12_COMPARISON_FUNC_GREATER_EQUAL,
+                BorderColor: [0.0, 0.0, 0.0, 0.0],
+                MinLOD: 1.0,
+                MaxLOD: 6.0,
+            },
+            true,
+            1023u32,
+        ),
+        (
+            "minimum reduction linear filter",
+            D3D12_SAMPLER_DESC {
+                Filter: D3D12_FILTER_MINIMUM_MIN_MAG_MIP_LINEAR,
+                AddressU: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+                AddressV: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+                AddressW: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+                MipLODBias: -0.5,
+                MaxAnisotropy: 1,
+                ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
+                BorderColor: [0.0; 4],
+                MinLOD: 0.0,
+                MaxLOD: 10.0,
+            },
+            false,
+            12u32,
+        ),
+        (
+            "maximum reduction anisotropic filter",
+            D3D12_SAMPLER_DESC {
+                Filter: D3D12_FILTER_MAXIMUM_ANISOTROPIC,
+                AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                MipLODBias: 0.0,
+                MaxAnisotropy: 16,
+                ComparisonFunc: D3D12_COMPARISON_FUNC_ALWAYS,
+                BorderColor: [1.0; 4],
+                MinLOD: 0.0,
+                MaxLOD: 12.0,
+            },
+            false,
+            0x405u32, // must mask to 0x3FF -> 5
+        ),
+    ];
+    for (label, d, comparison, idx) in cases {
+        let w = rdna2_sampler_words(&d, idx);
+        assert_eq!(w[3] & 0xFFF, idx & 0x3FF, "{label}: heap index masked to 10 bits");
+        let rt = sampler_d3d12(&w, comparison);
+        assert_eq!(rt.Filter, d.Filter, "{label}: Filter");
+        assert_eq!((rt.AddressU, rt.AddressV, rt.AddressW), (d.AddressU, d.AddressV, d.AddressW), "{label}: Address");
+        assert_eq!(rt.MaxAnisotropy, d.MaxAnisotropy, "{label}: MaxAnisotropy");
+        assert_eq!(rt.ComparisonFunc, d.ComparisonFunc, "{label}: ComparisonFunc");
+        assert_eq!(rt.BorderColor, d.BorderColor, "{label}: BorderColor");
+        assert!((rt.MipLODBias - d.MipLODBias).abs() < 1e-4, "{label}: MipLODBias {} vs {}", rt.MipLODBias, d.MipLODBias);
+        assert!((rt.MinLOD - d.MinLOD).abs() < 1e-4, "{label}: MinLOD {} vs {}", rt.MinLOD, d.MinLOD);
+        assert!((rt.MaxLOD - d.MaxLOD).abs() < 1e-4, "{label}: MaxLOD {} vs {}", rt.MaxLOD, d.MaxLOD);
+    }
+    // f32::MAX MaxLOD must clamp cleanly to u4.8 max (0xFFF) without overflowing to 0.
+    let huge = D3D12_SAMPLER_DESC {
+        Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
+        AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        MaxAnisotropy: 1,
+        ComparisonFunc: D3D12_COMPARISON_FUNC(0), // invalid -> NEVER (1)
+        MinLOD: 0.0,
+        MaxLOD: f32::MAX,
+        ..Default::default()
+    };
+    let w = rdna2_sampler_words(&huge, 9);
+    assert_eq!((w[1] >> 12) & 0xFFF, 0xFFF);
+    let rt = sampler_d3d12(&w, false);
+    assert_eq!(rt.ComparisonFunc, D3D12_COMPARISON_FUNC_NEVER);
+    assert!((rt.MaxLOD - (4095.0 / 256.0)).abs() < 1e-4);
+}
+
+#[test]
 fn decodes_vsharp() {
     let b = buffer(&[0x1000, 0x12 | 16 << 16, 64, 4 | 5 << 3 | 6 << 6 | 7 << 9 | 77 << 12]);
     assert_eq!((b.address, b.stride, b.num_records, b.format, b.dst_sel), (0x12_0000_1000, 16, 64, 77, [4, 5, 6, 7]));

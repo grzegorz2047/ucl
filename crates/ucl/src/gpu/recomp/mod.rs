@@ -534,6 +534,12 @@ const _: () = assert!(IO_DIRECT_MS_USER_BASE + IO_DIRECT_MS_USER_WORDS <= IO_GS_
 /// flattening 3D `DispatchMesh(x, y, z)` (`0` when already flattened to 1D `(groups, 1, 1)`).
 pub const IO_DIRECT_MS_DIM_X: usize = 120;
 pub const IO_DIRECT_MS_DIM_XY: usize = 121;
+/// Bit-inverted console `#142` quad sample mask (`!quad_sample_mask`, 64 bits: four 16-bit
+/// per-pixel sample masks across a 2x2 pixel quad). Stored inverted so zero-initialized `io`
+/// buffers default to `0xFFFF_FFFF_FFFF_FFFF` (all samples enabled).
+pub const IO_QUAD_SAMPLE_MASK_LO: usize = 122;
+pub const IO_QUAD_SAMPLE_MASK_HI: usize = 123;
+const _: () = assert!(IO_QUAD_SAMPLE_MASK_HI == IO_QUAD_SAMPLE_MASK_LO + 1);
 
 impl GsInterface {
     /// bytes of one ES vertex in LDS (ESGS item: 16 per ES output register)

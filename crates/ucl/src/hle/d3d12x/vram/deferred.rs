@@ -1611,10 +1611,14 @@ unsafe fn flush_deferred_srv_rewrites_with_limit(
                         if let Some(clamped) = clamped {
                             rewritten_desc = Some(clamped);
                         }
-                        if refused_clamped {
+                        let keep_lazy = refused_mip_clamp_enabled()
+                            && local_budget::any_active()
+                            && has_lazy_levels_raw(real_res.as_raw() as usize);
+                        if refused_clamped || keep_lazy {
                             // Keep this slot in `TRACKED_SRVS` while a temporary `refused_min_mip`
-                            // clamp is active so a later level retry rewrites `ResourceMinLODClamp`
-                            // back down once the refused mips become resident.
+                            // clamp is active OR while lazy-level reserved textures may later hit
+                            // budget-refused fine mips under `UCL_LOCAL_BUDGET`, so clamp/unclamp
+                            // rewrites can always update `ResourceMinLODClamp`.
                             keep_slots.insert((m.slot, m.entry.generation));
                         }
                         super::super::real::native_create_srv(
@@ -1705,10 +1709,27 @@ pub(super) unsafe fn flush_deferred_srv_rewrites_with_gate(
             }
         }
         Err(QuiesceError::TimedOut) => {
-            // Re-queue still-live targets so the next submission retries cleanly.
+            // Re-queue still-live targets (both deferred placeholders and placed non-deferred
+            // textures, matching `prune_pending_deferred_rewrites_and_oldest`) without nesting locks.
             let live: Vec<(usize, std::time::Instant)> = {
-                let d = DEFERRED.lock().unwrap();
-                targets.into_iter().filter(|(r, _)| d.as_ref().is_some_and(|m| m.contains_key(r))).collect()
+                let mut not_deferred = Vec::new();
+                let mut live = Vec::with_capacity(targets.len());
+                {
+                    let d = DEFERRED.lock().unwrap();
+                    for (r, since) in targets {
+                        if d.as_ref().is_some_and(|m| m.contains_key(&r)) {
+                            live.push((r, since));
+                        } else {
+                            not_deferred.push((r, since));
+                        }
+                    }
+                }
+                for (r, since) in not_deferred {
+                    if is_placed_texture(r) {
+                        live.push((r, since));
+                    }
+                }
+                live
             };
             note_rewrite_age(live.iter().map(|(_, since)| since));
             let waiting = live.len();

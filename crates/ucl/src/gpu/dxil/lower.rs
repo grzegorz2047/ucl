@@ -487,6 +487,9 @@ pub struct Lw {
     /// `Partner::Spin` exchange times out or hits bounds failure (`VAR_XDEAD = 1`), matching the
     /// HLSL path's fail-closed `if (ucl_x_dead) { ucl_s_barrier_exit(); return; }`.
     pub xdead_exit: Option<Block>,
+    /// Lazily created block for two-pass `Entry::Mesh` shaders that zeroes the group's `(nv, np)`
+    /// record header before branching to `exit` on `spin_exchange` or `safe_barrier_sync` timeout.
+    pub mesh_dead: Option<Block>,
     /// console waves per group, this thread's console wave and its partner half's lanes
     pub waves: u32,
     pub cw: Value,
@@ -677,6 +680,21 @@ impl Lw {
         self.init.touched.insert(var);
         let b = self.cur();
         self.ssa.write(b, var, v);
+    }
+
+    /// Target block when a wave desynchronizes/times out (`spin_exchange`, or `safe_barrier_sync`
+    /// in two-pass mesh shaders): for two-pass mesh shaders, lazily creates a shared `mesh_dead`
+    /// block that zeroes the group's `(nv, np)` header before branching to `exit`.
+    pub fn xdead_target(&mut self) -> Option<Block> {
+        let exit = self.xdead_exit?;
+        if self.mesh.is_some() {
+            if self.mesh_dead.is_none() {
+                self.mesh_dead = Some(self.block(None));
+            }
+            self.mesh_dead
+        } else {
+            Some(exit)
+        }
     }
 
     /// Creates a block (registered with the SSA builder, sealing itself after `preds` edges).

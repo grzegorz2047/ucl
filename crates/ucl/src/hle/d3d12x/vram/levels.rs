@@ -234,7 +234,7 @@ pub(super) static MIP_TRIM_STATS: [std::sync::atomic::AtomicU64; 4] = [const { s
 /// Whether SRVs of lazy-level textures whose fine mips were refused by `UCL_LOCAL_BUDGET` clamp
 /// `ResourceMinLODClamp` to the finest mapped mip so shaders sample coarse resident mips instead
 /// of unmapped zero tiles (default on; `UCL_REFUSED_MIP_CLAMP=0` disables).
-pub(super) fn refused_mip_clamp_enabled() -> bool {
+pub(in crate::hle::d3d12x) fn refused_mip_clamp_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         let on = match std::env::var("UCL_REFUSED_MIP_CLAMP").ok().as_deref().map(str::trim) {
@@ -2126,12 +2126,18 @@ pub(in crate::hle::d3d12x) unsafe fn map_levels_checked(res: &ID3D12Resource, le
                 break;
             };
             let evictable = !gpu_write && !lv_gpu_written && super::super::residency_priority::enabled();
+            let mut has_any_mapped_mip = t.levels.as_ref().is_some_and(|l| l.finest_mapped_mip().is_some());
             let mut fresh = Vec::new();
             let mut refused_budget = false;
             let mut refused_group_tiles = 0usize;
             let mut target_gone = false;
             for (k, sub, first, n, levels) in todo {
-                let (used, used_extra) = match pages.bind_range_with_raw(dev, res, raw_va, va, console_bytes, total, sub, first as usize..(first + n) as usize, evictable) {
+                let policy = if !has_any_mapped_mip && n == 1 {
+                    PoolBudgetPolicy::CoarseTailEmergency
+                } else {
+                    PoolBudgetPolicy::Normal
+                };
+                let (used, used_extra) = match pages.bind_range_with_raw_policy(dev, res, raw_va, va, console_bytes, total, sub, first as usize..(first + n) as usize, evictable, policy) {
                     BindOutcome::Bound(used, used_extra) => (used, used_extra),
                     BindOutcome::RefusedBudget => {
                         refused_budget = true;
@@ -2143,6 +2149,7 @@ pub(in crate::hle::d3d12x) unsafe fn map_levels_checked(res: &ID3D12Resource, le
                     }
                     BindOutcome::Failed => continue,
                 };
+                has_any_mapped_mip = true;
                 let Some(t) = pages.targets.get_mut(&key) else {
                     pages.release_tiles(used, used_extra, std::time::Instant::now(), false);
                     target_gone = true;
@@ -2448,11 +2455,28 @@ pub(in crate::hle::d3d12x) fn target_va_bytes(resource: usize) -> Option<(usize,
     None
 }
 
+/// Whether `real_key` (an already-resolved PC resource key) is a live lazy-level reserved texture.
+pub(super) fn has_lazy_levels_raw(real_key: usize) -> bool {
+    if real_key == 0 || LEVEL_STATS[0].load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        return false;
+    }
+    let _levels = part(Part::Levels);
+    lock_pages().values().flatten().any(|p| p.targets.get(&real_key).is_some_and(|t| t.levels.is_some()))
+}
+
 /// Whether `resource` is a texture whose levels get their pages one by one (`map_levels`).
 pub(in crate::hle::d3d12x) fn has_lazy_levels(resource: usize) -> bool {
-    let _levels = part(Part::Levels);
     let key = materialized_resource(resource).map_or(resource, |r| r.as_raw() as usize);
-    lock_pages().values().flatten().any(|p| p.targets.get(&key).is_some_and(|t| t.levels.is_some()))
+    has_lazy_levels_raw(key)
+}
+
+/// Whether SRVs of `resource` should remain registered in `TRACKED_SRVS` while
+/// `UCL_REFUSED_MIP_CLAMP` and a residency budget (or active refused clamp) are enabled, so later
+/// `refused_min_mip` clamp/unclamp rewrites can always find and update them.
+pub(in crate::hle::d3d12x) fn should_track_lazy_srv_for_refused_clamp(resource: usize) -> bool {
+    refused_mip_clamp_enabled()
+        && (local_budget::any_active() || has_any_refused_mip_clamp())
+        && has_lazy_levels(resource)
 }
 
 /// Whether `resource` is a texture with lazy levels of which some have no pages yet.

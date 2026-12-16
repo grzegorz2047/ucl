@@ -485,6 +485,8 @@ struct State {
     resolution: Option<super::pso_async::PipelineResolution>,
     /// 32-bit addresses of the view heap and the sampler heap set (0: none)
     heaps: [u32; 2],
+    /// Bit-inverted console `#142` quad sample mask (`!mask`, default `0` = all 64 bits enabled).
+    quad_sample_mask_inv: u64,
     /// the PC allocator (native backing, `native_backing`) this recording is on (`alloc_pool`:
     /// not always the title's allocator)
     allocator: usize,
@@ -641,6 +643,7 @@ fn install_reset(
         s.rs_gfx = 0;
         s.pc_gfx_ops.clear();
         s.heaps = [0; 2];
+        s.quad_sample_mask_inv = 0;
         // (the scratch blocks are in `res_retired` already)
         (s.scratch, s.scratch_id, s.scratch_used, s.scratch_taken, s.scratch_in_args, s.record_open) = (None, 0, 0, 0, false, None);
         let old_shared = s.shared.take();
@@ -875,6 +878,7 @@ fn install_clear_state(
         s.rs_gfx = 0;
         s.pc_gfx_ops.clear();
         s.heaps = [0; 2];
+        s.quad_sample_mask_inv = 0;
         old_resolution
     });
     drop(old_resolution);
@@ -896,6 +900,7 @@ pub(super) struct PreparedSplit {
     pso: usize,
     resolution: Option<super::pso_async::PipelineResolution>,
     heaps: [u32; 2],
+    quad_sample_mask_inv: u64,
 }
 
 impl PreparedSplit {
@@ -929,9 +934,9 @@ pub(super) fn initial_pipeline(list: *mut c_void) -> (usize, Option<super::pso_a
 /// allocates and retires, before the split commits (`install_prepared_split` stores it).
 pub(super) fn prepare_split(from: *mut c_void, to: *mut c_void, allocator: usize) -> PreparedSplit {
     let backing = native_backing(to, allocator);
-    let (layout, args, layout_gfx, args_gfx, rs_gfx, pc_gfx_ops, pso, resolution, heaps, root_uavs) = with(from, |s| {
+    let (layout, args, layout_gfx, args_gfx, rs_gfx, pc_gfx_ops, pso, resolution, heaps, root_uavs, quad_sample_mask_inv) = with(from, |s| {
         (s.layout.clone(), s.args.clone(), s.layout_gfx.clone(), s.args_gfx.clone(), s.rs_gfx, s.pc_gfx_ops.clone(), s.pso,
-            s.resolution.clone(), s.heaps, s.root_uavs)
+            s.resolution.clone(), s.heaps, s.root_uavs, s.quad_sample_mask_inv)
     });
     let (old, old_serial, blocks, res_bufs, res_marks, res_untracked, had_fb, old_shared) = with(to, |s| {
         let old = std::mem::replace(&mut s.allocator, 0);
@@ -967,12 +972,12 @@ pub(super) fn prepare_split(from: *mut c_void, to: *mut c_void, allocator: usize
     console_list::hold_until_reset(old, blocks);
     retire_recording_res_for(to as usize, old_serial, old, res_bufs, res_marks, res_untracked);
     reset_uav_dirty(to);
-    PreparedSplit { to: to as usize, allocator: backing, layout, args, layout_gfx, args_gfx, rs_gfx, pc_gfx_ops, pso, resolution, heaps, root_uavs }
+    PreparedSplit { to: to as usize, allocator: backing, layout, args, layout_gfx, args_gfx, rs_gfx, pc_gfx_ops, pso, resolution, heaps, root_uavs, quad_sample_mask_inv }
 }
 
 /// Install a preflighted split state without cloning or growing the state map.
 pub(super) fn install_prepared_split(prepared: PreparedSplit) {
-    let PreparedSplit { to, allocator, layout, args, layout_gfx, args_gfx, rs_gfx, pc_gfx_ops, pso, resolution, heaps, root_uavs } = prepared;
+    let PreparedSplit { to, allocator, layout, args, layout_gfx, args_gfx, rs_gfx, pc_gfx_ops, pso, resolution, heaps, root_uavs, quad_sample_mask_inv } = prepared;
     let entry = STATES.get(to).expect("prepared split destination state");
     let old_resolution = {
         let mut s = entry.state.lock().unwrap();
@@ -988,6 +993,7 @@ pub(super) fn install_prepared_split(prepared: PreparedSplit) {
         s.pc_gfx_ops = pc_gfx_ops;
         s.pso = pso;
         s.heaps = heaps;
+        s.quad_sample_mask_inv = quad_sample_mask_inv;
         s.invalidate_root_caches();
         std::mem::replace(&mut s.resolution, resolution)
     };
@@ -1368,6 +1374,13 @@ pub(super) fn set_heaps(list: *mut c_void, heaps: &[usize]) {
         bases[sampler as usize] = base;
     }
     with(list, |s| s.heaps = bases);
+}
+
+/// Record console `#142` quad sample mask on `list` (stored inverted so default `0` = all enabled).
+pub(super) fn set_quad_sample_mask(list: *mut c_void, mask: u64) {
+    if !list.is_null() {
+        with(list, |s| s.quad_sample_mask_inv = !mask);
+    }
 }
 
 /// bytes of compute parameter `i` at constant `offset`

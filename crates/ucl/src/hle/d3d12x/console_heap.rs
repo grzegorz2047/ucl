@@ -39,7 +39,7 @@ mod registry;
 use registry::*;
 pub use registry::{
     SAMPLER_SLOT, SLOT, Slot, Taken, base, free, own_pages, own_run, pc_gpu_handle, pc_samplers,
-    register, slot, start, take, unregister,
+    register, sampler_cmp_remaining, sampler_cmp_stride, slot, start, take, unregister,
 };
 #[cfg(test)]
 pub use registry::own_counts;
@@ -100,7 +100,8 @@ pub(super) use inspect::{
 
 mod shared_sampler;
 use shared_sampler::*;
-pub use shared_sampler::{global_sampler_heap, in_global_sampler, shared_sampler_heap};
+pub use shared_sampler::{GLOBAL_SAMPLER_HALF, global_sampler_heap, in_global_sampler, shared_sampler_heap};
+pub(crate) use shared_sampler::comparison_sampler_desc;
 pub(super) use shared_sampler::zero_sampler;
 
 #[cfg(test)]

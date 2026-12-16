@@ -11,9 +11,10 @@ fn warp_device() -> Option<ID3D12Device> {
     dev
 }
 
-/// A shader-visible console sampler heap of 128 slots (a retail title's) made through device
-/// #14: its PC heap holds a sampler at every index a translated shader forms (S# word 3 &
-/// 0x7FF), and each of them, 128 to 2047 too, is the zero sampler slot 0 is. On WARP.
+/// A shader-visible console sampler heap of 128 slots made through device #14 initializes its
+/// standard half (`[0..cmp_stride)`) with the standard zero sampler and its mirrored comparison
+/// half (`[cmp_stride..NumDescriptors)`) with the comparison zero sampler (and likewise for the
+/// shared `GLOBAL_SAMPLER` heap: `[0..1024)` std, `[1024..2048)` cmp). On WARP.
 #[test]
 fn a_shader_visible_sampler_heap_has_the_zero_sampler_at_every_index() {
     let Some(dev) = warp_device() else { return crate::gpu::recomp::runner::skip_test("no WARP device") };
@@ -24,13 +25,28 @@ fn a_shader_visible_sampler_heap_has_the_zero_sampler_at_every_index() {
         let hr = dev_create_descriptor_heap_x(dev.as_raw(), &title, riid, &mut p);
         assert!(hr >= 0 && !p.is_null(), "{hr:#x}");
         let heap = ID3D12DescriptorHeap::from_raw(p);
-        assert_eq!(heap.GetDesc().NumDescriptors, 2048, "the PC heap");
+        let desc = heap.GetDesc();
+        let total = desc.NumDescriptors as usize;
+        let pc_visible = desc.Flags.0 & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE.0 != 0;
+        let half = super::super::super::console_heap::sampler_cmp_stride(128, pc_visible) as usize;
+        assert_eq!(total, if pc_visible { 2048 } else { 256 }, "the PC heap");
         let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
         let inc = dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) as usize;
         let at = |k: usize| std::slice::from_raw_parts((start + k * inc) as *const u8, inc);
         assert!(at(0).iter().any(|&b| b != 0), "the zero sampler is not zero bytes on WARP");
-        for k in 1..2048 {
-            assert_eq!(at(k), at(0), "PC sampler {k}");
+        assert_ne!(at(half), at(0), "comparison half must differ from standard half");
+        for k in 1..half {
+            assert_eq!(at(k), at(0), "PC standard sampler {k}");
+        }
+        for k in half + 1..total {
+            assert_eq!(at(k), at(half), "PC comparison sampler {k}");
+        }
+        if let Some(shared) = super::super::super::console_heap::global_sampler_heap() {
+            assert_eq!(shared.GetDesc().NumDescriptors, 2048, "GLOBAL_SAMPLER size");
+            let gstart = shared.GetCPUDescriptorHandleForHeapStart().ptr;
+            let gat = |k: usize| std::slice::from_raw_parts((gstart + k * inc) as *const u8, inc);
+            assert_eq!(gat(0), at(0), "GLOBAL_SAMPLER[0] must be standard zero sampler");
+            assert_eq!(gat(1024), at(half), "GLOBAL_SAMPLER[1024] must be comparison zero sampler");
         }
     }
 }
@@ -61,7 +77,8 @@ fn a_console_heap_describes_itself_as_the_title_made_it() {
         assert!(hr >= 0 && !p.is_null(), "{hr:#x}");
         let heap = ID3D12DescriptorHeap::from_raw(p);
         assert_eq!(both(p), (sampler, sampler), "the sampler heap");
-        assert_eq!(heap.GetDesc().NumDescriptors, 2048, "UCL's own call");
+        let pc_visible = heap.GetDesc().Flags.0 & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE.0 != 0;
+        assert_eq!(heap.GetDesc().NumDescriptors, if pc_visible { 2048 } else { 256 }, "UCL's own call");
         drop(heap);
         assert!(console_heap_desc(p as usize).is_none(), "released");
 
@@ -632,5 +649,154 @@ fn deferred_small_below_threshold_stays_on_placeholder_and_materializes_committe
         assert_eq!((names_of(&sa).0, names_of(&sb).0, names_of(&sc).0), (GONE, GONE, GONE));
         drop(placeholder);
         assert!(!super::super::super::vram::is_deferred(key));
+    }
+}
+
+#[test]
+fn deferred_lazy_srv_stays_tracked_after_materialization_under_local_budget() {
+    const CHILD: &str = "UCL_TEST_DEFERRED_LAZY_REFUSED_TRACK_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "hle::d3d12x::real::descriptor_heaps::descriptor_heap_tests::deferred_lazy_srv_stays_tracked_after_materialization_under_local_budget",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env_remove("UCL_TEXTURE_BUDGET_EVICT")
+            .env_remove("UCL_SRV_REWRITE_FULL_WAIT")
+            .env("UCL_TEXTURE_LEVEL_PAGES", "1")
+            .env("UCL_VRAM_DEFERRED_LAZY", "1")
+            .env("UCL_REFUSED_MIP_CLAMP", "1")
+            .env("UCL_LOCAL_BUDGET", "4096")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        return;
+    }
+    use super::super::super::console_heap::{in_global, slot, start, SLOT};
+    let Some(dev) = warp_device() else { return crate::gpu::recomp::runner::skip_test("no WARP device") };
+    if crate::gpu::uma::get().is_none() {
+        return crate::gpu::recomp::runner::skip_test("no UMA");
+    }
+    let mut opts = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+    unsafe {
+        if dev.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &mut opts as *mut _ as *mut c_void, std::mem::size_of_val(&opts) as u32).is_err()
+            || opts.ResourceHeapTier.0 < 2
+            || opts.TiledResourcesTier.0 < D3D12_TILED_RESOURCES_TIER_2.0
+        {
+            return crate::gpu::recomp::runner::skip_test("WARP tiled tier < 2");
+        }
+    }
+    assert!(super::super::super::vram::refused_mip_clamp_enabled());
+    assert!(super::super::super::vram::local_budget_any_active());
+    assert!(!super::super::super::vram::budget_evict_enabled());
+
+    let heap_iid = &ID3D12DescriptorHeap::IID as *const windows::core::GUID as *const GUID;
+    let res_iid = &ID3D12Resource::IID as *const windows::core::GUID as *const GUID;
+    unsafe {
+        let heap = |flags: D3D12_DESCRIPTOR_HEAP_FLAGS| {
+            let d = [D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV.0 as u32, 4, flags.0 as u32, 0];
+            let mut p = std::ptr::null_mut();
+            let hr = dev_create_descriptor_heap_x(dev.as_raw(), &d, heap_iid, &mut p);
+            assert!(hr >= 0 && !p.is_null(), "{hr:#x}");
+            ID3D12DescriptorHeap::from_raw(p)
+        };
+        let (cpu_only, visible) = (heap(D3D12_DESCRIPTOR_HEAP_FLAG_NONE), heap(D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE));
+        assert!(in_global(cpu_only.as_raw() as usize) && in_global(visible.as_raw() as usize));
+        let (a, b) = (start(cpu_only.as_raw() as usize).unwrap(), start(visible.as_raw() as usize).unwrap());
+        let c = b + SLOT as u64;
+        let d = b + 2 * SLOT as u64;
+
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 512,
+            Height: 512,
+            DepthOrArraySize: 1,
+            MipLevels: 10,
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+            ..Default::default()
+        };
+        let mut raw = std::ptr::null_mut();
+        let hr = super::super::super::vram::place_pages_with_reason(
+            dev.as_raw(),
+            0x5200_0000,
+            &desc,
+            D3D12_RESOURCE_STATE_COMMON.0 as u32,
+            std::ptr::null(),
+            Some(2 << 20),
+            res_iid,
+            &mut raw,
+        )
+        .expect("deferred placement");
+        assert!(hr >= 0 && !raw.is_null(), "{hr:#x}");
+        let placeholder = ID3D12Resource::from_raw(raw);
+        let key = placeholder.as_raw() as usize;
+
+        let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: desc.Format,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 10, ..Default::default() },
+            },
+        };
+        dev_create_srv_x(dev.as_raw(), placeholder.as_raw(), &view, a);
+        dev_copy_descriptors_simple_x(dev.as_raw(), 1, b, a, XBOX_EXTRA_CBV_SRV_UAV);
+
+        let (sa, sb, sc, sd) = (slot(a).unwrap(), slot(b).unwrap(), slot(c).unwrap(), slot(d).unwrap());
+        let real_res = super::super::super::vram::materialize_deferred(key, false, super::super::super::vram::MaterializeWhy::Upload).expect("materialize");
+        assert!(super::super::super::vram::has_lazy_levels(key));
+
+        // While bulk rewrite of a/b is paused by an in-flight epoch, direct real-view copy into d
+        // must keep d tracked under active refused-mip clamp + local budget.
+        let epoch = super::super::super::vram::reserve_shared_view_epoch();
+        let (receipt, completed) = super::super::super::alloc_pool::submission_receipt_for_test(0, 1);
+        super::super::super::vram::attach_shared_view_epoch(epoch, receipt);
+        dev_copy_descriptors_simple_x(dev.as_raw(), 1, d, a, XBOX_EXTRA_CBV_SRV_UAV);
+        assert!(
+            super::super::super::vram::is_srv_tracked_for_test(&sd),
+            "direct copy of materialized lazy-level texture must remain tracked under local budget"
+        );
+
+        // Flushing deferred rewrites must also keep slots a and b in TRACKED_SRVS so subsequent
+        // refused_min_mip clamp/unclamp passes can rewrite them.
+        completed.store(1, std::sync::atomic::Ordering::Release);
+        super::super::super::vram::flush_deferred_srv_rewrites();
+        assert!(
+            super::super::super::vram::is_srv_tracked_for_test(&sa),
+            "slot a must remain in TRACKED_SRVS after materialization rewrite"
+        );
+        assert!(
+            super::super::super::vram::is_srv_tracked_for_test(&sb),
+            "slot b must remain in TRACKED_SRVS after materialization rewrite"
+        );
+
+        // Fresh post-materialization SRV in slot c must also enter TRACKED_SRVS.
+        dev_create_srv_x(dev.as_raw(), placeholder.as_raw(), &view, c);
+        assert!(
+            super::super::super::vram::is_srv_tracked_for_test(&sc),
+            "post-materialization SRV of lazy-level texture must be tracked under local budget"
+        );
+
+        // Overwriting slot d clears its tracked entry; releasing placeholder clears a/b/c.
+        let null_buf = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            ..Default::default()
+        };
+        dev_create_srv_x(dev.as_raw(), std::ptr::null_mut(), &null_buf, d);
+        assert!(!super::super::super::vram::is_srv_tracked_for_test(&sd), "slot overwrite must clear tracked entry");
+
+        drop(real_res);
+        resource_ending(key);
+        drop(placeholder);
+        assert!(!super::super::super::vram::is_srv_tracked_for_test(&sa), "release must clear slot a");
+        assert!(!super::super::super::vram::is_srv_tracked_for_test(&sb), "release must clear slot b");
+        assert!(!super::super::super::vram::is_srv_tracked_for_test(&sc), "release must clear slot c");
     }
 }

@@ -18,15 +18,24 @@ const TOPS: usize = 64;
 const BOTTOMS: usize = 1 << 16;
 /// top levels walked again a frame
 const A_FRAME: usize = 2;
+/// Maximum backoff shift (`1 << 6 = 64` frames) for repeated transient-incomplete walks.
+const MAX_RETRY_SHIFT: u8 = 6;
 const TILE: u64 = bvh::WALK_TILE;
 
 struct Top {
     va: u64,
-    /// tiles of its own walk, and the CPU tiles they show
+    /// tiles of its own walk, and the CPU tiles they show (including unreadable watched tiles)
     tiles: Vec<(u64, u64)>,
     cpu: Vec<u64>,
     referenced: Vec<u64>,
+    nodes: u64,
     stale: bool,
+    /// a watched tile (top or referenced bottom) was written since the last walk
+    dirty_write: bool,
+    /// exponential backoff shift for consecutive transient-incomplete walks without progress
+    retry_shift: u8,
+    /// earliest `Reg::frame` eligible for a backoff retry when `!dirty_write`
+    next_retry_frame: u64,
     walking: bool,
     /// the frame of its last walk, and `view_want::generation` then
     frame: u64,
@@ -38,6 +47,7 @@ struct Bottom {
     cpu: Vec<u64>,
     nodes: u64,
     stale: bool,
+    dirty_write: bool,
 }
 
 #[derive(Default)]
@@ -85,22 +95,41 @@ fn ask(tiles: &[(u64, u64)]) {
     }
 }
 
-/// The CPU tiles (indices) the GPU tiles a walk of the structure at `base` reached show (its
-/// header's when it reached none: a write there makes it worth another walk)
-fn cpu_tiles(base: u64, tiles: &[(u64, u64)]) -> Vec<u64> {
+/// Whether a walk result represents a transient incomplete read (unwritten header or unreadable
+/// tile that may become readable later) as opposed to a permanently malformed header (`bad node id`
+/// / `parent pointer out of range`) or a complete/limit-capped walk.
+fn is_transient_incomplete(r: &bvh::Reach) -> bool {
+    matches!(r.cut, Some("node unreadable" | "header unreadable"))
+        || (r.nodes == 0 && !matches!(r.cut, Some("bad node id" | "parent pointer out of range")))
+}
+
+/// The CPU tiles (indices) the GPU tiles a walk of the structure at `base` reached or failed to
+/// read show (its header's when both are empty: a write there makes it worth another walk).
+/// `unreadable` tiles are watched ONLY in `Reg::watch`, never passed to `view_want::want`.
+fn cpu_tiles_with(
+    base: u64,
+    tiles: &[(u64, u64)],
+    unreadable: &[(u64, u64)],
+    to_cpu: impl Fn(u64) -> u64,
+) -> Vec<u64> {
     let header = [(base & !(TILE - 1), TILE)];
-    let tiles = if tiles.is_empty() { &header[..] } else { tiles };
-    let mut out: Vec<u64> = tiles
+    let readable = if tiles.is_empty() && unreadable.is_empty() { &header[..] } else { tiles };
+    let mut out: Vec<u64> = readable
         .iter()
+        .chain(unreadable.iter())
         .flat_map(|&(at, len)| (0..len / TILE).map(move |k| at + k * TILE))
         .flat_map(|t| {
-            let c = view_want::cpu(t);
+            let c = to_cpu(t);
             [c / TILE, (c + TILE - 1) / TILE]
         })
         .collect();
     out.sort_unstable();
     out.dedup();
     out
+}
+
+fn cpu_tiles(base: u64, tiles: &[(u64, u64)], unreadable: &[(u64, u64)]) -> Vec<u64> {
+    cpu_tiles_with(base, tiles, unreadable, view_want::cpu)
 }
 
 fn watch(w: &mut HashMap<u64, Vec<u64>>, cpu: &[u64], key: u64, on: bool) {
@@ -115,23 +144,46 @@ fn watch(w: &mut HashMap<u64, Vec<u64>>, cpu: &[u64], key: u64, on: bool) {
     }
 }
 
-/// An acceleration-structure view of the top level at `va` was made: what rays can read of it
-/// and of its bottom levels is asked for; walked again only when the CPU wrote there since.
-pub fn view_made(va: u64) {
-    if !on() {
+fn propagate_bottoms_stale(r: &mut Reg) {
+    if !std::mem::take(&mut r.bottoms_stale) {
         return;
     }
-    let gen = view_want::generation();
-    let known = with(|r| {
-        let frame = r.frame;
-        let t = r.tops.iter_mut().find(|t| t.va == va)?;
-        if t.walking || (t.stale && t.frame == frame) {
-            return Some(Vec::new());
+    let Reg { tops, bottoms, .. } = r;
+    for t in tops.iter_mut() {
+        let mut any_stale = false;
+        let mut any_written = false;
+        for a in &t.referenced {
+            if let Some(b) = bottoms.get(a) {
+                if b.stale {
+                    any_stale = true;
+                }
+                if b.dirty_write {
+                    any_written = true;
+                }
+            }
         }
-        if t.stale {
+        if any_stale {
+            t.stale = true;
+        }
+        if any_written {
+            t.dirty_write = true;
+            t.retry_shift = 0;
+            t.next_retry_frame = 0;
+        }
+    }
+}
+
+fn view_made_lookup(r: &mut Reg, va: u64, gen: (u64, u64)) -> Option<Vec<(u64, u64)>> {
+    let frame = r.frame;
+    propagate_bottoms_stale(r);
+    let t = r.tops.iter_mut().find(|t| t.va == va)?;
+    if t.walking {
+        return Some(Vec::new());
+    }
+    if t.stale {
+        if t.dirty_write || (t.frame != frame && frame >= t.next_retry_frame) {
             return None;
         }
-        // asked for again only when asks were forgotten since
         if t.gen == gen {
             return Some(Vec::new());
         }
@@ -140,8 +192,29 @@ pub fn view_made(va: u64) {
         let Reg { tops, bottoms, .. } = r;
         let t = tops.iter().find(|t| t.va == va)?;
         tiles.extend(t.referenced.iter().filter_map(|a| bottoms.get(a)).flat_map(|b| b.tiles.iter().copied()));
-        Some(tiles)
-    });
+        return Some(tiles);
+    }
+    // asked for again only when asks were forgotten since
+    if t.gen == gen {
+        return Some(Vec::new());
+    }
+    t.gen = gen;
+    let mut tiles = t.tiles.clone();
+    let Reg { tops, bottoms, .. } = r;
+    let t = tops.iter().find(|t| t.va == va)?;
+    tiles.extend(t.referenced.iter().filter_map(|a| bottoms.get(a)).flat_map(|b| b.tiles.iter().copied()));
+    Some(tiles)
+}
+
+/// An acceleration-structure view of the top level at `va` was made: what rays can read of it
+/// and of its bottom levels is asked for; walked again only when the CPU wrote there since or
+/// a transient-incomplete read is eligible for retry.
+pub fn view_made(va: u64) {
+    if !on() {
+        return;
+    }
+    let gen = view_want::generation();
+    let known = with(|r| view_made_lookup(r, va, gen));
     match known {
         Some(tiles) => ask(&tiles),
         None => walk(va),
@@ -162,13 +235,14 @@ pub fn frame() {
 /// `frame` with the registry locked: the top levels to walk again
 fn due(r: &mut Reg) -> Vec<u64> {
     r.frame += 1;
-    if std::mem::take(&mut r.bottoms_stale) {
-        let Reg { tops, bottoms, .. } = r;
-        for t in tops.iter_mut() {
-            t.stale |= t.referenced.iter().any(|a| bottoms.get(a).is_some_and(|b| b.stale));
-        }
-    }
-    let mut due: Vec<(u64, u64)> = r.tops.iter().filter(|t| t.stale && !t.walking).map(|t| (t.frame, t.va)).collect();
+    propagate_bottoms_stale(r);
+    let frame = r.frame;
+    let mut due: Vec<(u64, u64)> = r
+        .tops
+        .iter()
+        .filter(|t| t.stale && !t.walking && (t.dirty_write || frame >= t.next_retry_frame))
+        .map(|t| (t.frame, t.va))
+        .collect();
     due.sort_unstable();
     due.into_iter().take(A_FRAME).map(|d| d.1).collect()
 }
@@ -198,75 +272,200 @@ fn mark_written(r: &mut Reg, dirty: &[usize], page: u64) {
     r.writes += !keys.is_empty() as u64;
     for k in keys {
         if k & 1 != 0 {
-            if let Some(b) = r.bottoms.get_mut(&(k & !1)) {
+            let b_addr = k & !1;
+            if let Some(b) = r.bottoms.get_mut(&b_addr) {
                 b.stale = true;
+                b.dirty_write = true;
                 r.bottoms_stale = true;
+            }
+            for t in &mut r.tops {
+                if t.referenced.contains(&b_addr) {
+                    t.stale = true;
+                    t.dirty_write = true;
+                    t.retry_shift = 0;
+                    t.next_retry_frame = 0;
+                }
             }
         } else if let Some(t) = r.tops.iter_mut().find(|t| t.va == k) {
             t.stale = true;
+            t.dirty_write = true;
+            t.retry_shift = 0;
+            t.next_retry_frame = 0;
         }
     }
 }
 
-fn walk(va: u64) {
-    let frame = with(|r| {
-        if r.tops.iter().any(|t| t.va == va && t.walking) {
-            return None;
-        }
-        if !r.tops.iter().any(|t| t.va == va) {
-            if r.tops.len() >= TOPS {
-                if let Some(i) = (0..r.tops.len()).filter(|&i| !r.tops[i].walking).min_by_key(|&i| r.tops[i].frame) {
-                    let t = r.tops.swap_remove(i);
-                    watch(&mut r.watch, &t.cpu, t.va, false);
-                }
+fn begin_walk(r: &mut Reg, va: u64) -> Option<(u64, u64)> {
+    if r.tops.iter().any(|t| t.va == va && t.walking) {
+        return None;
+    }
+    if !r.tops.iter().any(|t| t.va == va) {
+        if r.tops.len() >= TOPS {
+            if let Some(i) = (0..r.tops.len()).filter(|&i| !r.tops[i].walking).min_by_key(|&i| r.tops[i].frame) {
+                let t = r.tops.swap_remove(i);
+                watch(&mut r.watch, &t.cpu, t.va, false);
             }
-            r.tops.push(Top { va, tiles: Vec::new(), cpu: Vec::new(), referenced: Vec::new(), stale: true, walking: false, frame: 0, gen: (0, 0) });
         }
-        r.tops.iter_mut().find(|t| t.va == va)?.walking = true;
-        Some((r.frame, r.writes))
-    });
-    let Some((frame, writes)) = frame else { return };
+        r.tops.push(Top {
+            va,
+            tiles: Vec::new(),
+            cpu: Vec::new(),
+            referenced: Vec::new(),
+            nodes: 0,
+            stale: true,
+            dirty_write: false,
+            retry_shift: 0,
+            next_retry_frame: 0,
+            walking: false,
+            frame: 0,
+            gen: (0, 0),
+        });
+    }
+    let t = r.tops.iter_mut().find(|t| t.va == va)?;
+    t.walking = true;
+    t.dirty_write = false;
+    Some((r.frame, r.writes))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_walk(
+    r: &mut Reg,
+    va: u64,
+    frame: u64,
+    writes: u64,
+    gen: (u64, u64),
+    s: &bvh::Scene,
+    top_cpu: Vec<u64>,
+    bottoms_cpu: Vec<Vec<u64>>,
+    tiles: &mut Vec<(u64, u64)>,
+    bottoms_cap: usize,
+) -> (u64, u64) {
+    let mut cleared_bottoms = false;
+    if r.bottoms.len() + s.bottoms.len() > bottoms_cap {
+        r.bottoms.clear();
+        r.watch.retain(|_, keys| {
+            keys.retain(|k| k & 1 == 0);
+            !keys.is_empty()
+        });
+        for other in &mut r.tops {
+            if !other.referenced.is_empty() {
+                other.stale = true;
+                other.retry_shift = 0;
+                other.next_retry_frame = 0;
+            }
+        }
+        cleared_bottoms = true;
+    }
+    // (a write the walk may have missed: all of it again next frame)
+    let missed = r.writes != writes;
+    let mut any_bottom_stale = false;
+    for (b, cpu) in s.bottoms.iter().zip(bottoms_cpu) {
+        if let Some(old) = r.bottoms.remove(&b.base) {
+            watch(&mut r.watch, &old.cpu, b.base | 1, false);
+        }
+        watch(&mut r.watch, &cpu, b.base | 1, true);
+        let b_stale = is_transient_incomplete(b) || missed;
+        if b_stale {
+            any_bottom_stale = true;
+        }
+        r.bottoms.insert(
+            b.base,
+            Bottom {
+                tiles: b.tiles.clone(),
+                cpu,
+                nodes: b.nodes,
+                stale: b_stale,
+                dirty_write: missed,
+            },
+        );
+    }
+    let Reg { tops, bottoms, watch: w, bottoms_stale, .. } = r;
+    let Some(t) = tops.iter_mut().find(|t| t.va == va) else {
+        if any_bottom_stale {
+            *bottoms_stale = true;
+        }
+        WATCHING.store(!w.is_empty(), Ordering::Relaxed);
+        return (0, 0);
+    };
+    watch(w, &t.cpu, va, false);
+    watch(w, &top_cpu, va, true);
+    let known: Vec<&Bottom> = s.referenced.iter().filter_map(|a| bottoms.get(a)).collect();
+    let any_ref_bottom_stale = any_bottom_stale || known.iter().any(|b| b.stale);
+    if any_ref_bottom_stale {
+        *bottoms_stale = true;
+    }
+    // (the bottom levels known already: their tiles again once asks were forgotten since)
+    if t.gen != gen {
+        let walked: std::collections::HashSet<u64> = s.bottoms.iter().map(|b| b.base).collect();
+        tiles.extend(
+            s.referenced
+                .iter()
+                .filter(|a| !walked.contains(a))
+                .filter_map(|a| bottoms.get(a))
+                .flat_map(|b| b.tiles.iter().copied()),
+        );
+    }
+    let top_incomplete = is_transient_incomplete(&s.top);
+    let dropped_cached_bottoms = cleared_bottoms && s.referenced.len() > s.bottoms.len();
+    let total_nodes = s.top.nodes + known.iter().map(|b| b.nodes).sum::<u64>();
+    let made_progress = total_nodes > t.nodes || s.top.tiles != t.tiles;
+    let (stale, dirty_write, retry_shift, next_retry_frame) = if missed || dropped_cached_bottoms {
+        (true, missed, 0, 0)
+    } else if top_incomplete || any_ref_bottom_stale {
+        let shift = if made_progress { 0 } else { t.retry_shift };
+        let delay = 1u64 << shift;
+        (true, false, shift.saturating_add(1).min(MAX_RETRY_SHIFT), frame.saturating_add(delay))
+    } else {
+        (false, false, 0, 0)
+    };
+    *t = Top {
+        va,
+        tiles: s.top.tiles.clone(),
+        cpu: top_cpu,
+        referenced: s.referenced.clone(),
+        nodes: total_nodes,
+        stale,
+        dirty_write,
+        retry_shift,
+        next_retry_frame,
+        walking: false,
+        frame,
+        gen,
+    };
+    WATCHING.store(!w.is_empty(), Ordering::Relaxed);
+    (total_nodes, known.iter().flat_map(|b| &b.tiles).map(|x| x.1).sum::<u64>())
+}
+
+fn walk(va: u64) {
+    let Some((frame, writes)) = with(|r| begin_walk(r, va)) else { return };
     let t0 = std::time::Instant::now();
     let s = bvh::walk_scene(&mut read_title, va, &bvh::Limits::default(), &mut |b| with(|r| r.bottoms.get(&b).is_none_or(|x| x.stale)));
     let us = t0.elapsed().as_micros();
     let gen = view_want::generation();
     let mut tiles: Vec<(u64, u64)> = s.top.tiles.iter().chain(s.bottoms.iter().flat_map(|b| &b.tiles)).copied().collect();
-    let top_cpu = cpu_tiles(va, &s.top.tiles);
-    let bottoms_cpu: Vec<Vec<u64>> = s.bottoms.iter().map(|b| cpu_tiles(b.base, &b.tiles)).collect();
-    let (nodes, bottom_bytes) = with(|r| {
-        if r.bottoms.len() + s.bottoms.len() > BOTTOMS {
-            r.bottoms.clear();
-            r.watch.retain(|_, keys| {
-                keys.retain(|k| k & 1 == 0);
-                !keys.is_empty()
-            });
-        }
-        // (a write the walk may have missed: all of it again next frame)
-        let missed = r.writes != writes;
-        for (b, cpu) in s.bottoms.iter().zip(bottoms_cpu) {
-            if let Some(old) = r.bottoms.remove(&b.base) {
-                watch(&mut r.watch, &old.cpu, b.base | 1, false);
-            }
-            watch(&mut r.watch, &cpu, b.base | 1, true);
-            // (one with no node yet is walked again with its top level)
-            r.bottoms.insert(b.base, Bottom { tiles: b.tiles.clone(), cpu, nodes: b.nodes, stale: b.nodes == 0 || missed });
-        }
-        let Reg { tops, bottoms, watch: w, .. } = r;
-        let Some(t) = tops.iter_mut().find(|t| t.va == va) else { return (0, 0) };
-        watch(w, &t.cpu, va, false);
-        watch(w, &top_cpu, va, true);
-        let known: Vec<&Bottom> = s.referenced.iter().filter_map(|a| bottoms.get(a)).collect();
-        // (the bottom levels known already: their tiles again once asks were forgotten since)
-        if t.gen != gen {
-            let walked: std::collections::HashSet<u64> = s.bottoms.iter().map(|b| b.base).collect();
-            tiles.extend(s.referenced.iter().filter(|a| !walked.contains(a)).filter_map(|a| bottoms.get(a)).flat_map(|b| b.tiles.iter().copied()));
-        }
-        // a top level with no node yet (not written, or written by the GPU only) is walked again
-        *t = Top { va, tiles: s.top.tiles.clone(), cpu: top_cpu, referenced: s.referenced.clone(), stale: s.top.nodes == 0 || missed, walking: false, frame, gen };
-        WATCHING.store(!w.is_empty(), Ordering::Relaxed);
-        (s.top.nodes + known.iter().map(|b| b.nodes).sum::<u64>(), known.iter().flat_map(|b| &b.tiles).map(|x| x.1).sum::<u64>())
-    });
+    let top_cpu = cpu_tiles(va, &s.top.tiles, &s.top.unreadable_tiles);
+    let bottoms_cpu: Vec<Vec<u64>> = s.bottoms.iter().map(|b| cpu_tiles(b.base, &b.tiles, &b.unreadable_tiles)).collect();
+    let (nodes, bottom_bytes) = with(|r| finish_walk(r, va, frame, writes, gen, &s, top_cpu, bottoms_cpu, &mut tiles, BOTTOMS));
     ask(&tiles);
+    if let Some(c) = s.cut_info {
+        static SEEN_CUTS: LazyLock<Mutex<std::collections::HashSet<(u64, u64, u32, u32, u32, u64, &'static str)>>> =
+            LazyLock::new(Default::default);
+        let first = {
+            let mut g = SEEN_CUTS.lock().unwrap_or_else(|e| e.into_inner());
+            g.len() < 32 && g.insert((va, c.level_va, c.node, c.h52, c.h56, c.missing_tile, c.reason))
+        };
+        if first {
+            crate::xlog_warn!(
+                "D3D12.X: acceleration structure walk cut (frame={frame}, tlas={va:#x}, level={:#x}, node={:#x}, h52={:#x}, h56={:#x}, missing_tile={:#x}, reason={})",
+                c.level_va,
+                c.node,
+                c.h52,
+                c.h56,
+                c.missing_tile,
+                c.reason,
+            );
+        }
+    }
     static WALKS: AtomicU64 = AtomicU64::new(0);
     let n = WALKS.fetch_add(1, Ordering::Relaxed) + 1;
     if n.is_power_of_two() {

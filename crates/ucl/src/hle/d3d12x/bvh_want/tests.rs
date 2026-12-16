@@ -1,7 +1,48 @@
 use super::*;
 
 fn top(va: u64, cpu: Vec<u64>, referenced: Vec<u64>, frame: u64) -> Top {
-    Top { va, tiles: Vec::new(), cpu, referenced, stale: false, walking: false, frame, gen: (0, 0) }
+    Top {
+        va,
+        tiles: Vec::new(),
+        cpu,
+        referenced,
+        nodes: 1,
+        stale: false,
+        dirty_write: false,
+        retry_shift: 0,
+        next_retry_frame: 0,
+        walking: false,
+        frame,
+        gen: (0, 0),
+    }
+}
+
+/// Drive `view_made` + `walk` against a fake reader and an isolated `Reg` (no global state).
+fn run_view_made(
+    r: &mut Reg,
+    va: u64,
+    gen: (u64, u64),
+    bottoms_cap: usize,
+    read: &mut dyn FnMut(u64, &mut [u8]) -> bool,
+) -> (bool, Vec<(u64, u64)>) {
+    if let Some(tiles) = view_made_lookup(r, va, gen) {
+        return (false, tiles);
+    }
+    let Some((frame, writes)) = begin_walk(r, va) else {
+        return (false, Vec::new());
+    };
+    let s = bvh::walk_scene(read, va, &bvh::Limits::default(), &mut |b| r.bottoms.get(&b).is_none_or(|x| x.stale));
+    let mut tiles: Vec<(u64, u64)> = s.top.tiles.iter().chain(s.bottoms.iter().flat_map(|b| &b.tiles)).copied().collect();
+    let top_cpu = cpu_tiles_with(va, &s.top.tiles, &s.top.unreadable_tiles, |a| a);
+    let bottoms_cpu: Vec<Vec<u64>> = s.bottoms.iter().map(|b| cpu_tiles_with(b.base, &b.tiles, &b.unreadable_tiles, |a| a)).collect();
+    let _ = finish_walk(r, va, frame, writes, gen, &s, top_cpu, bottoms_cpu, &mut tiles, bottoms_cap);
+    (true, tiles)
+}
+
+fn put_u32(buf: &mut [u8], at: usize, words: &[u32]) {
+    for (k, w) in words.iter().enumerate() {
+        buf[at + 4 * k..at + 4 * k + 4].copy_from_slice(&w.to_le_bytes());
+    }
 }
 
 /// A CPU write in a tile a walk read makes that structure stale – a bottom level's makes the
@@ -16,7 +57,7 @@ fn a_write_where_a_walk_read_walks_it_again_once_a_frame() {
         r.tops.push(top(T + k * 0x100, vec![T / TILE + k], vec![B], f));
         watch(&mut r.watch, &[T / TILE + k], T + k * 0x100, true);
     }
-    r.bottoms.insert(B, Bottom { tiles: Vec::new(), cpu: vec![B / TILE, B / TILE + 1], nodes: 9, stale: false });
+    r.bottoms.insert(B, Bottom { tiles: Vec::new(), cpu: vec![B / TILE, B / TILE + 1], nodes: 9, stale: false, dirty_write: false });
     watch(&mut r.watch, &[B / TILE, B / TILE + 1], B | 1, true);
     mark_written(&mut r, &[(T + 3 * TILE) as usize, (B + 5 * TILE) as usize], 0x1000);
     assert!(r.tops.iter().all(|t| !t.stale) && !r.bottoms[&B].stale, "written elsewhere");
@@ -25,6 +66,7 @@ fn a_write_where_a_walk_read_walks_it_again_once_a_frame() {
     assert!(r.tops[1].stale && !r.tops[0].stale && !r.tops[2].stale);
     assert_eq!(due(&mut r), [T + 0x100]);
     r.tops[1].stale = false;
+    r.tops[1].dirty_write = false;
     // a page reaching into the bottom level's second tile
     mark_written(&mut r, &[(B + TILE - 0x1000) as usize], 0x2000);
     assert!(r.bottoms[&B].stale);
@@ -32,7 +74,185 @@ fn a_write_where_a_walk_read_walks_it_again_once_a_frame() {
     // a structure walked again where it is no more
     watch(&mut r.watch, &[T / TILE], T, false);
     r.tops[0].stale = false;
+    r.tops[0].dirty_write = false;
     mark_written(&mut r, &[T as usize], 0x1000);
     assert!(!r.tops[0].stale);
     assert!(!r.watch.contains_key(&(T / TILE)));
+}
+
+/// Codex #2171: valid TLAS -> BLAS with readable header/root box in tile 0 and one child in a
+/// different initially-unmapped 64 KiB tile 1. First walk sees child unavailable (not requested
+/// in `ask`, but watched in `Reg::watch`). Once ONLY the missing child tile becomes readable and
+/// written, the same TLAS VA view re-walks and requests the newly readable child tile.
+#[test]
+fn partial_blas_unreadable_child_tile_rewalks_when_child_tile_arrives() {
+    const TLAS_VA: u64 = 0x1000_0000;
+    const BLAS_VA: u64 = 0x2000_0000;
+    const CHILD_TILE: u64 = BLAS_VA + TILE;
+
+    // Build a 2-tile BLAS: tile 0 holds header + root box32 pointing to triangle child at offset TILE.
+    let mut blas_tile0 = vec![0u8; TILE as usize];
+    let blas_root = (bvh::HEADER_BYTES / 8) as u32 | bvh::BOX32;
+    let child_id = (TILE / 8) as u32; // type 0 triangle at byte offset TILE
+    put_u32(&mut blas_tile0, bvh::ROOT_AT, &[blas_root]);
+    put_u32(&mut blas_tile0, bvh::HEADER_BYTES, &[child_id, bvh::INVALID, bvh::INVALID, bvh::INVALID]);
+
+    let mut blas_tile1 = vec![0u8; TILE as usize];
+    // Triangle at offset 0 of tile 1 (valid 64-byte leaf)
+    put_u32(&mut blas_tile1, 48, &[1, 0, bvh::INVALID, 0x89]);
+
+    // Build a valid TLAS referencing `BLAS_VA` with `blas_root`.
+    let inst = bvh::Instance {
+        transform: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
+        id: 1,
+        mask: 0xFF,
+        contribution: 0,
+        flags: 0,
+        blas_address: BLAS_VA,
+        blas_root,
+        blas_bounds: ([-1.0; 3], [1.0; 3]),
+    };
+    let mut tlas_tile = bvh::build_top(&[inst]).data;
+    tlas_tile.resize(TILE as usize, 0);
+
+    let mut child_mapped = false;
+    let mut r = Reg::default();
+    let gen = (1, 1);
+
+    // 1. First walk: tile 1 of BLAS is unmapped -> header+root walked, child unreadable.
+    let (walked1, tiles1) = run_view_made(&mut r, TLAS_VA, gen, BOTTOMS, &mut |a, out| {
+        let mut try_region = |base: u64, data: &[u8]| {
+            if a >= base && a + out.len() as u64 <= base + data.len() as u64 {
+                out.copy_from_slice(&data[(a - base) as usize..][..out.len()]);
+                true
+            } else {
+                false
+            }
+        };
+        try_region(TLAS_VA, &tlas_tile)
+            || try_region(BLAS_VA, &blas_tile0)
+            || (child_mapped && try_region(CHILD_TILE, &blas_tile1))
+    });
+    assert!(walked1, "first view_made must walk");
+    assert!(tiles1.contains(&(TLAS_VA, TILE)), "TLAS tile requested");
+    assert!(tiles1.contains(&(BLAS_VA, TILE)), "BLAS tile 0 requested");
+    assert!(!tiles1.contains(&(CHILD_TILE, TILE)), "unreadable child tile must NOT be requested in ask()");
+    assert!(r.watch.contains_key(&(CHILD_TILE / TILE)), "unreadable child tile MUST be watched in Reg::watch");
+    assert!(r.bottoms[&BLAS_VA].stale, "incomplete BLAS must remain stale");
+    assert!(r.tops[0].stale, "top referencing incomplete BLAS must remain stale");
+
+    // 2. ONLY the missing child tile becomes readable and is written (BLAS header tile 0 untouched).
+    child_mapped = true;
+    mark_written(&mut r, &[CHILD_TILE as usize], 0x1000);
+
+    // 3. Same VA view (same gen): must re-walk and now request the missing child tile!
+    let (walked2, tiles2) = run_view_made(&mut r, TLAS_VA, gen, BOTTOMS, &mut |a, out| {
+        let mut try_region = |base: u64, data: &[u8]| {
+            if a >= base && a + out.len() as u64 <= base + data.len() as u64 {
+                out.copy_from_slice(&data[(a - base) as usize..][..out.len()]);
+                true
+            } else {
+                false
+            }
+        };
+        try_region(TLAS_VA, &tlas_tile)
+            || try_region(BLAS_VA, &blas_tile0)
+            || (child_mapped && try_region(CHILD_TILE, &blas_tile1))
+    });
+    assert!(walked2, "same VA view must re-walk after missing child tile is written");
+    let covers_child = tiles2.iter().any(|&(at, len)| CHILD_TILE >= at && CHILD_TILE + TILE <= at + len);
+    assert!(covers_child, "missing child tile {CHILD_TILE:#x} must now be requested: {tiles2:x?}");
+    assert!(!r.bottoms[&BLAS_VA].stale, "complete BLAS must clear stale");
+    assert!(!r.tops[0].stale, "top must clear stale once complete");
+}
+
+/// Clearing `r.bottoms` when `BOTTOMS` overflows must invalidate every existing `Top` with
+/// `!referenced.is_empty()` and mark the current `Top` stale if any cached BLAS was skipped and
+/// dropped by the clear.
+#[test]
+fn bottoms_clear_invalidates_existing_tops_and_current_skipped_bottoms() {
+    const TLAS_A: u64 = 0x3000_0000;
+    const TLAS_B: u64 = 0x3100_0000;
+    const BLAS_1: u64 = 0x4000_0000;
+    const BLAS_2: u64 = 0x4100_0000;
+
+    let b1 = bvh::build(&[[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]], 0);
+    let b2 = bvh::build(&[[[2.0, 0.0, 0.0], [3.0, 0.0, 0.0], [2.0, 1.0, 0.0]]], 0);
+    let mk_inst = |addr: u64, b: &bvh::Bvh, id: u32| bvh::Instance {
+        transform: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
+        id,
+        mask: 0xFF,
+        contribution: 0,
+        flags: 0,
+        blas_address: addr,
+        blas_root: b.root,
+        blas_bounds: b.bounds(),
+    };
+    let mut t_a = bvh::build_top(&[mk_inst(BLAS_1, &b1, 1)]).data;
+    t_a.resize(TILE as usize, 0);
+    let mut t_b = bvh::build_top(&[mk_inst(BLAS_1, &b1, 1), mk_inst(BLAS_2, &b2, 2)]).data;
+    t_b.resize(TILE as usize, 0);
+    let mut b1_mem = b1.data.clone();
+    b1_mem.resize(TILE as usize, 0);
+    let mut b2_mem = b2.data.clone();
+    b2_mem.resize(TILE as usize, 0);
+
+    let mut read = |a: u64, out: &mut [u8]| {
+        for (base, data) in [(TLAS_A, &t_a), (TLAS_B, &t_b), (BLAS_1, &b1_mem), (BLAS_2, &b2_mem)] {
+            if a >= base && a + out.len() as u64 <= base + data.len() as u64 {
+                out.copy_from_slice(&data[(a - base) as usize..][..out.len()]);
+                return true;
+            }
+        }
+        false
+    };
+
+    let mut r = Reg::default();
+    // Cap = 1: first walk caches BLAS_1 for TLAS_A cleanly.
+    let (w1, _) = run_view_made(&mut r, TLAS_A, (1, 1), 1, &mut read);
+    assert!(w1);
+    assert!(!r.tops.iter().find(|t| t.va == TLAS_A).unwrap().stale);
+    assert!(r.bottoms.contains_key(&BLAS_1));
+
+    // Second walk (TLAS_B references BLAS_1 [already cached, skipped] + BLAS_2 [walked]):
+    // `r.bottoms.len() + s.bottoms.len() == 2 > 1` clears `r.bottoms`, dropping BLAS_1!
+    let (w2, _) = run_view_made(&mut r, TLAS_B, (1, 1), 1, &mut read);
+    assert!(w2);
+    assert!(r.tops.iter().find(|t| t.va == TLAS_A).unwrap().stale, "existing top A must be invalidated on bottoms.clear()");
+    assert!(r.tops.iter().find(|t| t.va == TLAS_B).unwrap().stale, "current top B must be stale because skipped BLAS_1 was dropped by bottoms.clear()");
+}
+
+/// Permanently malformed BVH headers (`bad node id`) must NOT retry every frame, whereas
+/// transient unreadable structures back off exponentially instead of retrying every frame.
+#[test]
+fn malformed_headers_do_not_retry_and_transient_backs_off() {
+    const BAD_VA: u64 = 0x5000_0000;
+    const UNREAD_VA: u64 = 0x6000_0000;
+
+    let mut bad_mem = vec![0u8; TILE as usize];
+    // Root inside header -> "bad node id"
+    put_u32(&mut bad_mem, bvh::ROOT_AT, &[0x10 | bvh::BOX32]);
+
+    let mut r = Reg::default();
+    let (w_bad, _) = run_view_made(&mut r, BAD_VA, (1, 1), BOTTOMS, &mut |a, out| {
+        if a >= BAD_VA && a + out.len() as u64 <= BAD_VA + TILE {
+            out.copy_from_slice(&bad_mem[(a - BAD_VA) as usize..][..out.len()]);
+            true
+        } else {
+            false
+        }
+    });
+    assert!(w_bad);
+    assert!(!r.tops.iter().find(|t| t.va == BAD_VA).unwrap().stale, "permanently malformed header must not stay stale");
+    assert!(due(&mut r).is_empty(), "malformed header must not retry in due()");
+
+    // Transient unreadable header: retries after 1 frame, then backs off to 2 frames, etc.
+    let (w_unr, _) = run_view_made(&mut r, UNREAD_VA, (1, 1), BOTTOMS, &mut |_, _| false);
+    assert!(w_unr);
+    assert_eq!(due(&mut r), vec![UNREAD_VA], "first transient retry eligible on next frame");
+    // Simulate a second still-unreadable walk on that frame: backoff increases to 2 frames.
+    let (w_unr2, _) = run_view_made(&mut r, UNREAD_VA, (1, 1), BOTTOMS, &mut |_, _| false);
+    assert!(w_unr2);
+    assert!(due(&mut r).is_empty(), "backoff skips immediate next frame");
+    assert_eq!(due(&mut r), vec![UNREAD_VA], "eligible after 2-frame backoff");
 }

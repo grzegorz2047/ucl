@@ -69,6 +69,7 @@ pub(super) unsafe fn ensure_res_buffer_with_cap(this: *mut c_void, need_bytes: u
 /// signature has its shaders index them (`console_list::with_heaps`): the console's mesh
 /// stages take them there as its compute and graphics stages do (s23 / s24 for a mesh stage
 /// with three tables, a root view and two constants).
+#[cfg(test)]
 pub(super) fn two_pass_io(
     layout: Option<&Layout>,
     args: &[u8],
@@ -76,6 +77,18 @@ pub(super) fn two_pass_io(
     compute_pass: bool,
     uma_base: usize,
     heaps: [u32; 2],
+) -> [u32; crate::gpu::recomp::KERNEL_SGPRS] {
+    two_pass_io_with_quad_mask(layout, args, table_at, compute_pass, uma_base, heaps, 0)
+}
+
+pub(super) fn two_pass_io_with_quad_mask(
+    layout: Option<&Layout>,
+    args: &[u8],
+    table_at: u64,
+    compute_pass: bool,
+    uma_base: usize,
+    heaps: [u32; 2],
+    quad_mask_inv: u64,
 ) -> [u32; crate::gpu::recomp::KERNEL_SGPRS] {
     let mut io = [0u32; crate::gpu::recomp::KERNEL_SGPRS];
     match layout {
@@ -91,6 +104,10 @@ pub(super) fn two_pass_io(
         }
     }
     io[crate::gpu::recomp::IO_UMA_BASE_HI] = (uma_base as u64 >> 32) as u32;
+    if !compute_pass {
+        io[crate::gpu::recomp::IO_QUAD_SAMPLE_MASK_LO] = quad_mask_inv as u32;
+        io[crate::gpu::recomp::IO_QUAD_SAMPLE_MASK_HI] = (quad_mask_inv >> 32) as u32;
+    }
     io
 }
 
@@ -185,7 +202,15 @@ pub(super) unsafe fn write_two_pass_stage_locked(
         .arena
         .take(u, io_bytes, 256, &mut s.uma)
         .ok_or("unified memory is full")?;
-    let mut io = two_pass_io(s.layout_gfx.as_deref(), &s.args_gfx, table_at as u64, compute_pass, u.base(), s.heaps);
+    let mut io = two_pass_io_with_quad_mask(
+        s.layout_gfx.as_deref(),
+        &s.args_gfx,
+        table_at as u64,
+        compute_pass,
+        u.base(),
+        s.heaps,
+        s.quad_sample_mask_inv,
+    );
     io[crate::gpu::recomp::IO_MESH_GROUP_BASE] = group_base;
     write_abi_io(&io, io_ptr);
     Ok(io_ptr as usize)

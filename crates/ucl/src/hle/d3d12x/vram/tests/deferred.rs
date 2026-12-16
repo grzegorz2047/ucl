@@ -1235,3 +1235,112 @@ fn present_drain_backoff_and_prune_untracked_pending_rewrites() {
     assert!(prune_pending_deferred_rewrites_and_oldest(later).is_none());
     assert!(!PENDING_DEFERRED_REWRITES_ANY.load(Ordering::Acquire));
 }
+
+#[test]
+fn flush_deferred_srv_rewrites_timeout_retains_placed_non_deferred_textures() {
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    let _lock = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let prev_deferred = DEFERRED_LAZY_FOR_TEST.swap(true, Ordering::SeqCst);
+    let prev_evict = SRV_TRACKING_FOR_TEST.swap(false, Ordering::SeqCst);
+    let res_deferred = 0x710C_0201usize;
+    let res_placed = 0x710C_0202usize;
+    let res_dead = 0x710C_0203usize;
+
+    struct Cleanup {
+        prev_deferred: bool,
+        prev_evict: bool,
+        res_deferred: usize,
+        res_placed: usize,
+        res_dead: usize,
+    }
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            DEFERRED_LAZY_FOR_TEST.store(self.prev_deferred, Ordering::SeqCst);
+            SRV_TRACKING_FOR_TEST.store(self.prev_evict, Ordering::SeqCst);
+            if let Some(m) = DEFERRED.lock().unwrap().as_mut() {
+                if m.remove(&self.res_deferred).is_some() {
+                    DEFERRED_LIVE_COUNT.fetch_sub(1, Ordering::Relaxed);
+                }
+            }
+            PLACED_TEXTURES.remove(self.res_placed);
+            if let Some(p) = PENDING_DEFERRED_REWRITES.lock().unwrap().as_mut() {
+                for k in [self.res_deferred, self.res_placed, self.res_dead] {
+                    p.remove(&k);
+                }
+                if p.is_empty() {
+                    PENDING_DEFERRED_REWRITES_ANY.store(false, Ordering::Release);
+                }
+            }
+            let mut ep = SHARED_VIEW_EPOCHS.lock().unwrap();
+            ep.pending.clear();
+            ep.poisoned = false;
+        }
+    }
+    let _cleanup = Cleanup { prev_deferred, prev_evict, res_deferred, res_placed, res_dead };
+
+    {
+        let mut ep = SHARED_VIEW_EPOCHS.lock().unwrap();
+        ep.pending.clear();
+        ep.poisoned = false;
+    }
+    {
+        let mut d = DEFERRED.lock().unwrap();
+        d.get_or_insert_with(HashMap::new).insert(
+            res_deferred,
+            DeferredEntry {
+                dev_key: 0x710C,
+                va: 0x1200_0000,
+                desc: D3D12_RESOURCE_DESC::default(),
+                initial_state: D3D12_RESOURCE_STATE_COMMON.0 as u32,
+                console_bytes: Some(64 << 10),
+                placeholder_array: 1,
+                prefer_committed: false,
+                is_castable_alias: false,
+                deferred_bytes: 64 << 10,
+                committed_bytes: 0,
+                materialized: None,
+                materialized_reserved: false,
+                materialized_l0: false,
+                texels: None,
+                touch_mask: 0,
+                min_srv_mip: None,
+                whole_upload_due: false,
+            },
+        );
+        DEFERRED_LIVE_COUNT.fetch_add(1, Ordering::Relaxed);
+    }
+    PLACED_TEXTURES.insert(res_placed, ());
+
+    let now = Instant::now();
+    {
+        let mut p = PENDING_DEFERRED_REWRITES.lock().unwrap();
+        let m = p.get_or_insert_with(HashMap::new);
+        m.insert(res_deferred, now - Duration::from_millis(50));
+        m.insert(res_placed, now - Duration::from_millis(40));
+        m.insert(res_dead, now - Duration::from_millis(30));
+        PENDING_DEFERRED_REWRITES_ANY.store(true, Ordering::Release);
+    }
+
+    let (receipt, completed) = super::super::super::alloc_pool::submission_receipt_for_test(0, 1);
+    let epoch = reserve_shared_view_epoch();
+    attach_shared_view_epoch(epoch, receipt);
+
+    let res = unsafe {
+        flush_deferred_srv_rewrites_with(Duration::ZERO, |_, _| {
+            panic!("rewrite callback must not run while epoch is incomplete");
+        })
+    };
+    assert_eq!(res, Err(QuiesceError::TimedOut));
+    assert!(PENDING_DEFERRED_REWRITES_ANY.load(Ordering::Acquire));
+
+    {
+        let p = PENDING_DEFERRED_REWRITES.lock().unwrap();
+        let m = p.as_ref().expect("pending rewrites map");
+        assert!(m.contains_key(&res_deferred), "live deferred placeholder must be re-queued on TimedOut");
+        assert!(m.contains_key(&res_placed), "live placed non-deferred texture must be re-queued on TimedOut");
+        assert!(!m.contains_key(&res_dead), "dead non-deferred non-placed key must be dropped on TimedOut");
+    }
+    completed.store(1, Ordering::Release);
+}

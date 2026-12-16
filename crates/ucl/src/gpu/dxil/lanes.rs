@@ -738,7 +738,7 @@ impl Lw {
             let d1 = lw.selc(fail, 1, d0);
             lw.wr(VAR_XDEAD, d1);
             lw.s.barrier(barrier::TGSM_FENCE);
-            if let Some(exit) = lw.xdead_exit {
+            if let Some(exit) = lw.xdead_target() {
                 let cont = lw.block(Some(1));
                 lw.cond_br(fail, exit, cont);
                 lw.s.m.set_block(cont);
@@ -890,6 +890,17 @@ impl Lw {
             let new_alive = lw.selc(fail, 0, cur_alive);
             lw.wr(VAR_BAR_ALIVE, new_alive);
             lw.s.barrier(mem_fence);
+            if lw.mesh.is_some() {
+                if let Some(target) = lw.xdead_target() {
+                    if lw.init.mem.is_some() {
+                        let p = lw.init.slot(&mut lw.s, VAR_BAR_ALIVE);
+                        lw.s.m.store(p, new_alive, 4);
+                    }
+                    let cont = lw.block(Some(1));
+                    lw.cond_br(fail, target, cont);
+                    lw.s.m.set_block(cont);
+                }
+            }
             Ok(())
         });
     }

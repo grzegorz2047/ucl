@@ -154,6 +154,9 @@ unsafe fn execute_indirect_snapshot(
         count_indirect_skip(dispatches);
         return;
     };
+    if !dispatches {
+        super::super::list_x::note_quad_mask_draw(this, pso, false, max, 1);
+    }
     if super::super::targets::enabled() && dispatches {
         super::super::targets::note_indirect_compute(raw_pso, commands_at, count_at, count_buf != 0, max, super::super::indirect_guard::plain_dispatch(sig));
     }

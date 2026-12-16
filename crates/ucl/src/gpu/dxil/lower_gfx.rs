@@ -39,7 +39,9 @@ pub struct GfxCtx {
     pub viewport: Option<GfxOut>,
     /// VS: starting `exp posN` target (`13`/`14`) for clip/cull vectors (`pos_clip_base`)
     pub pos_clip_base: Option<u64>,
-    /// PS: the inputs `a<k>` (`ranked(inputs, false)`), SV_Target<i> by index, depth, coverage
+    /// PS: SV_Position input signature (used by quad sample mask discard in `finish_gfx`),
+    /// the inputs `a<k>` (`ranked(inputs, false)`), SV_Target<i> by index, depth, coverage
+    pub ps_pos: Option<Sig>,
     pub ps_in: Vec<(Sig, u32)>,
     pub targets: BTreeMap<u32, (GfxOut, u32)>,
     /// PS: mapping from RDNA2 `exp mrt<k>` target index to declared OSG1 `SV_Target<j>` index
@@ -182,6 +184,7 @@ impl Lw {
             layer,
             viewport,
             pos_clip_base,
+            ps_pos: None,
             ps_in: Vec::new(),
             targets: BTreeMap::new(),
             ps_mrt_map: [None; 8],
@@ -347,6 +350,7 @@ impl Lw {
             layer: None,
             viewport: None,
             pos_clip_base: None,
+            ps_pos: Some(pos),
             ps_in,
             targets,
             ps_mrt_map,
@@ -371,13 +375,61 @@ impl Lw {
         self.init.compute = Some(super::lower::ComputeInit { sgpr, vgpr, zero });
     }
 
-    /// The end of a graphics stage: the PS discard, then every output component.
+    /// The end of a graphics stage: the PS discard (including console `#142` quad sample mask),
+    /// then every output component.
     pub fn finish_gfx(&mut self) {
         let mut g = self.gfx.take().expect("graphics entry");
-        if g.ps_vm || g.ps_done {
+        let mut dead: Option<Value> = if g.ps_vm || g.ps_done {
             let live = self.rd(if g.ps_vm { g.live_vm_var } else { g.live_var });
-            let dead = self.cmpc(Pred::Eq, live, 0);
-            g.io.discard(&mut self.s, dead);
+            Some(self.cmpc(Pred::Eq, live, 0))
+        } else {
+            None
+        };
+        if let (Some(_), Some(pos_sig)) = (&g.ps, g.ps_pos) {
+            if let Some(io) = self.init.io {
+                let cur = self.cur();
+                let entry = self.init.entry;
+                let byte_off = (crate::gpu::recomp::IO_QUAD_SAMPLE_MASK_LO as u32) * 4;
+                let inv = if cur == entry {
+                    let off = self.init.io_offset_in_entry(&mut self.s, byte_off);
+                    self.s.raw_load(io, off, 0x3)
+                } else {
+                    let prev = self.s.m.set_insert_before_term(true);
+                    self.s.m.set_block(entry);
+                    let off = self.init.io_offset_in_entry(&mut self.s, byte_off);
+                    let inv = self.s.raw_load(io, off, 0x3);
+                    self.s.m.set_block(cur);
+                    self.s.m.set_insert_before_term(prev);
+                    inv
+                };
+                let (inv_lo, inv_hi) = (inv[0], inv[1]);
+                let px_f = g.io.load_input(&mut self.s, pos_sig, 0, 0);
+                let py_f = g.io.load_input(&mut self.s, pos_sig, 0, 1);
+                let px = self.ftosi(px_f);
+                let py = self.ftosi(py_f);
+                let py_odd = self.andc(py, 1);
+                let py_is_odd = self.nz(py_odd);
+                let inv_w = self.sel(py_is_odd, inv_hi, inv_lo);
+                let px_odd = self.andc(px, 1);
+                let shift = self.shlc(px_odd, 4);
+                let mask_w = self.not(inv_w);
+                let shifted = self.lshr(mask_w, shift);
+                let mask16 = self.andc(shifted, 0xFFFF);
+                let quad_dead = self.cmpc(Pred::Eq, mask16, 0);
+                dead = Some(match dead {
+                    Some(d) => self.lor(d, quad_dead),
+                    None => quad_dead,
+                });
+                if let Some(cov) = g.coverage.as_ref() {
+                    let cov_var = cov.vars[0];
+                    let old_cov = self.rd(cov_var);
+                    let masked_cov = self.and(old_cov, mask16);
+                    self.wr(cov_var, masked_cov);
+                }
+            }
+        }
+        if let Some(d) = dead {
+            g.io.discard(&mut self.s, d);
         }
         let mut all: Vec<&GfxOut> = Vec::new();
         all.extend(g.pos.iter());
@@ -1765,6 +1817,63 @@ mod tests {
                         ir.contains(&format!("call float @dx.op.loadInput.f32(i32 4, i32 3, i32 0, i8 {c},")),
                         "{label} missing Direct-DXIL loadInput for a2(sig 3) comp {c}:\n{ir}"
                     );
+                }
+            }
+        }
+    }
+
+    /// Direct-DXIL pixel shaders must read `io[IO_QUAD_SAMPLE_MASK_LO..=HI]` (`byte offset 488`),
+    /// index the 2x2 quad cell via `SV_Position.xy`, emit `@dx.op.discard`, and mask `SV_Coverage`
+    /// when declared, while validating cleanly with `dxil.dll`.
+    #[test]
+    fn ps_dxil_wires_quad_sample_mask_to_discard_and_coverage() {
+        let plain_ps = prog(&[
+            ("V_MOV_B32", "ENC_VOP1", &[("VDST", 4), ("SRC0", 242)], None), // 1.0f
+            ("EXP", "ENC_EXP", &[("TGT", 0), ("EN", 0xF), ("VSRC0", 4), ("VSRC1", 4), ("VSRC2", 4), ("VSRC3", 4), ("DONE", 1), ("VM", 1)], None),
+        ]);
+        let cov_ps = prog(&[
+            ("V_MOV_B32", "ENC_VOP1", &[("VDST", 4), ("SRC0", 242)], None),
+            ("V_MOV_B32", "ENC_VOP1", &[("VDST", 5), ("SRC0", 131)], None), // sample mask 3
+            ("EXP", "ENC_EXP", &[("TGT", 8), ("EN", 0x5), ("VSRC0", 4), ("VSRC2", 5)], None),
+            ("EXP", "ENC_EXP", &[("TGT", 0), ("EN", 0xF), ("VSRC0", 4), ("VSRC1", 4), ("VSRC2", 4), ("VSRC3", 4), ("DONE", 1), ("VM", 1)], None),
+        ]);
+        let plain_iface = PsInterface {
+            inputs: vec![sig("SV_Position", 0, 1, 3, 0, 0xF)],
+            outputs: vec![sig("SV_Target", 0, 64, 3, 0, 0xF)],
+            input_ena: 0,
+            attrs: None,
+        };
+        let cov_iface = PsInterface {
+            inputs: vec![sig("SV_Position", 0, 1, 3, 0, 0xF)],
+            outputs: vec![
+                sig("SV_Target", 0, 64, 3, 0, 0xF),
+                sig("SV_Depth", 0, 65, 3, 0, 0x1),
+                sig("SV_Coverage", 0, 66, 1, 0, 0x1),
+            ],
+            input_ena: 0,
+            attrs: None,
+        };
+        let quad_off = (crate::gpu::recomp::IO_QUAD_SAMPLE_MASK_LO * 4).to_string();
+        for (label, code, iface, expect_cov) in [
+            ("plain_ps", &plain_ps, &plain_iface, false),
+            ("cov_ps", &cov_ps, &cov_iface, true),
+        ] {
+            let k = translate_pixel(code, ko(), iface).unwrap_or_else(|e| panic!("{label}: {e}"));
+            validate::validate(&k.dxil).unwrap_or_else(|e| panic!("{label} validate: {e}"));
+            if dxc::create_instance().is_some() {
+                let ir = validate::disassemble(&k.dxil).unwrap_or_else(|e| panic!("{label} disasm: {e}"));
+                assert!(
+                    ir.contains(&format!("i32 {quad_off}, i32 undef, i8 3, i32 4")),
+                    "{label}: expected rawBufferLoad of io[122..=123] at byte offset {quad_off}:\n{ir}"
+                );
+                assert!(
+                    ir.contains("call float @dx.op.loadInput.f32(i32 4, i32 0, i32 0, i8 0,")
+                        && ir.contains("call float @dx.op.loadInput.f32(i32 4, i32 0, i32 0, i8 1,"),
+                    "{label}: expected SV_Position.xy loadInput:\n{ir}"
+                );
+                assert!(ir.contains("call void @dx.op.discard(i32 82,"), "{label}: expected dx.op.discard:\n{ir}");
+                if expect_cov {
+                    assert!(ir.contains("and i32") && ir.contains("65535"), "{label}: expected mask16 coverage AND:\n{ir}");
                 }
             }
         }

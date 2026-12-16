@@ -38,7 +38,7 @@ pub struct KernelOptions {
 /// identity (`recomp::pso`): bump it when `pso::direct_compute` / `direct_graphics` change the
 /// containers. An edit of `gpu/dxil` needs no bump, `UCL_DIRECT_DXIL_SOURCE_ID` is its hash
 /// (the `gpu/dxil` sources are not in build.rs's translator source hash).
-pub const TRANSLATOR_VERSION: u32 = 13;
+pub const TRANSLATOR_VERSION: u32 = 14;
 
 /// Console compute shaders (and the kernel tests) go through this translator, with the HLSL
 /// path as the fallback for what it cannot translate yet: the default, and `UCL_DIRECT_DXIL=1`.
@@ -1184,6 +1184,20 @@ fn translate_on_this_thread(
         }
     }
     lw.xdead_exit = None;
+    if let Some(dead) = lw.mesh_dead.take() {
+        lw.s.m.set_block(dead);
+        lw.seal(dead);
+        let first = lw.s.wave_is_first_lane();
+        let _ = lw.guarded(first, &mut |lw| {
+            let rec = lw.mesh.as_ref().expect("mesh").rec;
+            let res = lw.res.expect("mesh res");
+            let off = lw.shlc(rec, 2);
+            let z = lw.c(0);
+            lw.s.raw_store(res, off, &[z, z]);
+            Ok(())
+        });
+        lw.br(exit);
+    }
     lw.s.m.set_block(exit);
     lw.seal(exit);
     // the epilogue uses values of the program's blocks, which were created after `exit`: it goes
@@ -1894,6 +1908,7 @@ impl Lw {
             group_uav_fence: 0,
             uniform_barriers: false,
             xdead_exit: None,
+            mesh_dead: None,
             waves: 1,
             cw: z,
             xn: z,
@@ -2551,19 +2566,31 @@ pub fn mesh_init(lw: &mut Lw, ms: &MsInterface, tid: Value, io: super::shader::R
         pos_clip_base,
         params: ms.params.clone(),
     });
-    mesh_preclear_record(lw, ms, rec, slot, prm, pok);
+    mesh_preclear_record(lw, ms, rec, slot, vtx, vok, prm, pok);
 }
 
 /// Pre-clear a two-pass mesh record before the translated program runs: recycled `FREE_RES`
-/// buffers retain previous draws' headers and primitive indices, so an early-exiting group or
-/// any primitive slot never exported by a lane would otherwise emit stale stretched triangles.
-/// Thread `slot == 0` zeroes `(nv, np)` and every thread marks its stride of primitive slots
-/// with bit 31 (`null_prim`, `0x8000_0000`) using 1-dword stores (`MESH_HEADER = 2` leaves
-/// vertex/primitive offsets 8-byte aligned, so multi-dword `rawBufferStore(..., align=4)` is
-/// avoided); multi-wave groups sync with `ALL_SYNC` before the body can execute
-/// `s_sendmsg(GS_ALLOC_REQ)` or `exp prim`.
-fn mesh_preclear_record(lw: &mut Lw, ms: &MsInterface, rec: Value, slot: Value, prm: Value, pok: Value) {
+/// buffers retain previous draws' headers, vertex positions, and primitive indices, so an
+/// early-exiting group or any vertex/primitive slot never exported by a lane would otherwise emit
+/// stale stretched triangles. Thread `slot == 0` zeroes `(nv, np)`, every thread marks its stride
+/// of primitive slots with bit 31 (`null_prim`, `0x8000_0000`) and each vertex slot's `pos.x`
+/// (`rec + MESH_HEADER + v * vert_dwords`) with quiet NaN (`0x7FC0_0000`) using 1-dword stores
+/// (`MESH_HEADER = 2` leaves vertex/primitive offsets 8-byte aligned, so multi-dword
+/// `rawBufferStore(..., align=4)` is avoided); multi-wave groups sync with `ALL_SYNC` before the
+/// body can execute `s_sendmsg(GS_ALLOC_REQ)` or `exp pos/prim`.
+#[allow(clippy::too_many_arguments)]
+fn mesh_preclear_record(
+    lw: &mut Lw,
+    ms: &MsInterface,
+    rec: Value,
+    slot: Value,
+    vtx: Value,
+    vok: Value,
+    prm: Value,
+    pok: Value,
+) {
     const NULL_PRIM: u32 = 0x8000_0000;
+    const QNAN_POS_X: u32 = 0x7FC0_0000;
     let res = lw.res.expect("mesh res");
     let is_first = lw.cmpc(Pred::Eq, slot, 0);
     lw.guarded(is_first, &mut |lw| {
@@ -2613,6 +2640,55 @@ fn mesh_preclear_record(lw: &mut Lw, ms: &MsInterface, rec: Value, slot: Value, 
                 lw.s.raw_store(res, off, &[null]);
                 Ok(())
             }).expect("mesh prim preclear loop");
+        });
+    }
+
+    // Pre-poison each vertex slot's `pos.x` with qNaN (`0x7FC0_0000`, 1 dword per vertex) so a
+    // primitive indexing an unexported vertex from a recycled `FREE_RES` record is cleanly culled
+    // by the hardware rasterizer instead of stretching to a previous draw's vertex position.
+    let vd = ms.vert_dwords() as u32;
+    let vpasses = ms.max_vertices.div_ceil(threads);
+    if vpasses <= 4 {
+        for pass in 0..vpasses {
+            if pass == 0 {
+                lw.guarded(vok, &mut |lw| {
+                    let off = lw.shlc(vtx, 2);
+                    let qnan = lw.c(QNAN_POS_X);
+                    lw.s.raw_store(res, off, &[qnan]);
+                    Ok(())
+                }).expect("mesh vert preclear pass 0");
+            } else {
+                let idx = lw.addc(slot, pass * threads);
+                let ok = lw.cmpc(Pred::ULt, idx, ms.max_vertices);
+                lw.guarded(ok, &mut |lw| {
+                    let kvd = lw.c(vd);
+                    let dv = lw.mul(idx, kvd);
+                    let base = lw.addc(rec, MESH_HEADER as u32);
+                    let at = lw.add(base, dv);
+                    let off = lw.shlc(at, 2);
+                    let qnan = lw.c(QNAN_POS_X);
+                    lw.s.raw_store(res, off, &[qnan]);
+                    Ok(())
+                }).expect("mesh vert preclear stride");
+            }
+        }
+    } else {
+        let n = lw.c(vpasses);
+        lw.counted_loop(n, &mut |lw, k| {
+            let step = lw.c(threads);
+            let off_t = lw.mul(k, step);
+            let idx = lw.add(slot, off_t);
+            let ok = lw.cmpc(Pred::ULt, idx, ms.max_vertices);
+            lw.guarded(ok, &mut |lw| {
+                let kvd = lw.c(vd);
+                let dv = lw.mul(idx, kvd);
+                let base = lw.addc(rec, MESH_HEADER as u32);
+                let at = lw.add(base, dv);
+                let off = lw.shlc(at, 2);
+                let qnan = lw.c(QNAN_POS_X);
+                lw.s.raw_store(res, off, &[qnan]);
+                Ok(())
+            }).expect("mesh vert preclear loop");
         });
     }
 

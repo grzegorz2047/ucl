@@ -44,7 +44,13 @@ impl Em {
     /// (register `static_sampler_base + i`, space 1), else the sampler heap entry S# word 3
     /// [11:0] names (UCL shader ABI).
     fn sampler_ref(&mut self, pc: u64, comparison: bool, s3: &str) -> String {
-        let Some(&w) = self.static_ss.get(&pc) else { return format!("SamplerDescriptorHeap[NonUniformResourceIndex({s3} & 0x7FFu)]") };
+        let Some(&w) = self.static_ss.get(&pc) else {
+            return if comparison {
+                format!("SamplerDescriptorHeap[NonUniformResourceIndex(({s3} & 0x3FFu) | 0x400u)]")
+            } else {
+                format!("SamplerDescriptorHeap[NonUniformResourceIndex({s3} & 0x3FFu)]")
+            };
+        };
         let i = match self.static_used.iter().position(|&x| x == (w, comparison)) {
             Some(i) => i,
             None => {

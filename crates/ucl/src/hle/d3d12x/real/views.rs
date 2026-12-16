@@ -639,16 +639,26 @@ pub(super) fn cbv_at(u: Option<&crate::gpu::uma::Uma>, va: u64, size: u32) -> Op
     (u.contains(va as usize) || u.is_view(va as usize)).then(|| crate::gpu::desc::cbv_words(va, size))
 }
 
-/// #22 CreateSampler: the PC sampler at the slot's index, the S# in UCL ABI form (word 3
-/// [11:0] = sampler heap index; the state lives in the PC sampler).
+/// #22 CreateSampler: creates the standard PC sampler at `slot.pc_srv` and its mirrored
+/// comparison-filter counterpart at `slot.pc_uav`, publishes both halves to `GLOBAL_SAMPLER`,
+/// and writes real RDNA2 S# words `0..3` (with `slot.index & 0x3FF` in word 3 `[9:0]`).
 pub(in crate::hle::d3d12x) unsafe extern "system" fn dev_create_sampler_x(this: *mut c_void, desc: *const D3D12_SAMPLER_DESC, cpu: u64) {
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailViewDescriptor);
     let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ViewDescriptor);
     let f: unsafe extern "system" fn(*mut c_void, *const D3D12_SAMPLER_DESC, u64) = std::mem::transmute(orig_fn(this, 22));
     let Some(slot) = super::super::console_heap::slot(cpu).filter(|s| s.sampler) else { return f(this, desc, cpu) };
     f(this, desc, slot.pc_srv);
+    if !desc.is_null() && slot.pc_uav != 0 {
+        let cmp = super::super::console_heap::comparison_sampler_desc(&*desc);
+        f(this, &cmp, slot.pc_uav);
+    }
     super::super::console_heap::publish(&slot, false, 0);
-    super::super::console_heap::write(&slot, &[0, 0, 0, slot.index & 0xFFF]);
+    let words = if !desc.is_null() {
+        crate::gpu::desc::rdna2_sampler_words(&*desc, slot.index)
+    } else {
+        [0, 0, 0, slot.index & 0x3FF]
+    };
+    super::super::console_heap::write(&slot, &words);
 }
 
 const INLINE_COPY_RUNS: usize = 4;
@@ -924,6 +934,14 @@ unsafe fn copy_console_slots(this: *mut c_void, n: u32, dst: u64, src: u64, ty: 
     let f: unsafe extern "system" fn(*mut c_void, u32, u64, u64, u32) = std::mem::transmute(orig_fn(this, 24));
     for (d, s, run) in runs.as_slice() {
         f(this, if d.sampler { *run } else { 2 * run }, d.pc_srv, s.pc_srv, ty);
+        if d.sampler && d.pc_uav != 0 && s.pc_uav != 0 {
+            let cmp_run = (*run)
+                .min(super::super::console_heap::sampler_cmp_remaining(d))
+                .min(super::super::console_heap::sampler_cmp_remaining(s));
+            if cmp_run > 0 {
+                f(this, cmp_run, d.pc_uav, s.pc_uav, ty);
+            }
+        }
     }
     let tracking = has_any_shared && super::super::vram::srv_tracking_enabled();
     // `materialized_shared_deferred_copies` only matches shared->shared copies (`src.shared_srv != 0
@@ -998,7 +1016,8 @@ unsafe fn copy_console_slots(this: *mut c_void, n: u32, dst: u64, src: u64, ty: 
                     }
                     native_create_srv(dev, real_res.as_raw(), desc.as_ref(), dst_slot.pc_srv);
                     super::super::console_heap::republish_copied_srv(&dst_slot, placeholder, &sources);
-                    if drop_tracked && !view_at::tracks_resource(placeholder) {
+                    let keep_lazy = super::super::vram::should_track_lazy_srv_for_refused_clamp(real_res.as_raw() as usize);
+                    if drop_tracked && !keep_lazy && !view_at::tracks_resource(placeholder) {
                         clear_tracked_srv_in_slot(&dst_slot);
                     }
                 }
@@ -1650,7 +1669,9 @@ unsafe fn dev_create_srv_inner(
         && (super::super::vram::is_deferred(res as usize)
             || known_view_at
             || ((super::super::vram::budget_evict_enabled()
-                || super::super::vram::has_any_refused_mip_clamp())
+                || super::super::vram::has_any_refused_mip_clamp()
+                || (super::super::vram::refused_mip_clamp_enabled()
+                    && super::super::vram::local_budget_any_active()))
                 && super::super::vram::is_placed_texture(res as usize))
             || view_at::tracks_resource(res as usize));
     let mut tracked_write_lock = if is_bvh || buf_delta_null || !may_track_res || slot.shared_srv == 0 {
@@ -1756,7 +1777,9 @@ unsafe fn dev_create_srv_inner(
                     && (super::super::vram::is_deferred(res as usize)
                         || known_view_at
                         || ((super::super::vram::budget_evict_enabled()
-                            || super::super::vram::has_any_refused_mip_clamp())
+                            || super::super::vram::has_any_refused_mip_clamp()
+                            || (super::super::vram::refused_mip_clamp_enabled()
+                                && super::super::vram::local_budget_any_active()))
                             && super::super::vram::is_placed_texture(res as usize))
                         || view_at::tracks_resource(res as usize));
                 tracked_write_lock = if !still_tracks {
@@ -1879,11 +1902,15 @@ unsafe fn dev_create_srv_inner(
             #[cfg(test)]
             view_at::run_test_between_hit_and_track(res as usize);
             let known_view_at = lease.as_ref().is_some_and(|l| l.is_leased_for(res as usize));
+            let keep_lazy_refused = super::super::vram::should_track_lazy_srv_for_refused_clamp(
+                materialized_res.as_ref().map_or(res as usize, |r| r.as_raw() as usize),
+            );
             let need_track = slot.shared_srv != 0
                 && super::super::vram::srv_tracking_enabled()
                 && (known_view_at
                     || deferred_track
                     || refused_mip_track
+                    || keep_lazy_refused
                     || view_at::tracks_resource(res as usize)
                     || (super::super::vram::budget_evict_enabled()
                         && super::super::vram::is_placed_texture(res as usize)));

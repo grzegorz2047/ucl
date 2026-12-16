@@ -223,7 +223,7 @@ unsafe fn bind_resources(dev: &ID3D12Device, list: &ID3D12GraphicsCommandList, t
     let sheap: ID3D12DescriptorHeap = dev
         .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
             Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
-            NumDescriptors: samplers.len().max(1) as u32,
+            NumDescriptors: crate::hle::d3d12x::console_heap::GLOBAL_SAMPLER_HALF * 2,
             Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
             NodeMask: 0,
         })
@@ -231,7 +231,8 @@ unsafe fn bind_resources(dev: &ID3D12Device, list: &ID3D12GraphicsCommandList, t
     let inc = dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
     let sinc = dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) as usize;
     let at = |h: &ID3D12DescriptorHeap, k: usize, step: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: h.GetCPUDescriptorHandleForHeapStart().ptr + k * step };
-    for (j, sm) in samplers.iter().enumerate() {
+    let cmp_half = crate::hle::d3d12x::console_heap::GLOBAL_SAMPLER_HALF as usize;
+    for (j, sm) in samplers.iter().take(cmp_half).enumerate() {
         let mut sd = D3D12_SAMPLER_DESC {
             Filter: sm.filter,
             AddressU: sm.address,
@@ -246,6 +247,8 @@ unsafe fn bind_resources(dev: &ID3D12Device, list: &ID3D12GraphicsCommandList, t
             sd.ComparisonFunc = c;
         }
         dev.CreateSampler(&sd, at(&sheap, j, sinc));
+        let cmp = crate::hle::d3d12x::console_heap::comparison_sampler_desc(&sd);
+        dev.CreateSampler(&cmp, at(&sheap, j + cmp_half, sinc));
     }
     // all texture data through one upload buffer
     let mut descs = Vec::new();
@@ -1123,7 +1126,7 @@ unsafe fn bind_views(dev: &ID3D12Device, list: &ID3D12GraphicsCommandList, textu
     let sheap: ID3D12DescriptorHeap = dev
         .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
             Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
-            NumDescriptors: samplers.len().max(1) as u32,
+            NumDescriptors: crate::hle::d3d12x::console_heap::GLOBAL_SAMPLER_HALF * 2,
             Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
             NodeMask: 0,
         })
@@ -1131,8 +1134,11 @@ unsafe fn bind_views(dev: &ID3D12Device, list: &ID3D12GraphicsCommandList, textu
     let inc = dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
     let sinc = dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) as usize;
     let at = |h: &ID3D12DescriptorHeap, k: usize, step: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: h.GetCPUDescriptorHandleForHeapStart().ptr + k * step };
-    for (j, sd) in samplers.iter().enumerate() {
+    let cmp_half = crate::hle::d3d12x::console_heap::GLOBAL_SAMPLER_HALF as usize;
+    for (j, sd) in samplers.iter().take(cmp_half).enumerate() {
         dev.CreateSampler(sd, at(&sheap, j, sinc));
+        let cmp = crate::hle::d3d12x::console_heap::comparison_sampler_desc(sd);
+        dev.CreateSampler(&cmp, at(&sheap, j + cmp_half, sinc));
     }
     let mut keep: Vec<windows::core::IUnknown> = vec![heap.cast().map_err(e)?, sheap.cast().map_err(e)?];
     for (i, t) in textures.iter().enumerate() {

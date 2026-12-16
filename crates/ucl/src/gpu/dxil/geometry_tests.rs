@@ -594,6 +594,10 @@ fn gpu_mesh_export_and_preclear_preserve_layout() {
             dis.contains("i32 -2147483648, i32 undef, i32 undef, i32 undef, i8 1, i32 4"),
             "threads={threads}: expected 1-dword null_prim preclear store:\n{dis}"
         );
+        assert!(
+            dis.contains("i32 2143289344, i32 undef, i32 undef, i32 undef, i8 1, i32 4"),
+            "threads={threads}: expected 1-dword qNaN (0x7FC0_0000) vertex pos.x preclear store:\n{dis}"
+        );
         assert_eq!(
             dis.contains("@dx.op.barrier(i32 80, i32 11)"),
             multi_wave,
@@ -655,5 +659,47 @@ fn split_and_vertex_mesh_passthrough_zero_triangles_when_nv_is_zero() {
     if dxc::location().is_ok() {
         dxc::compile(&split_ms, "main", "ms_6_6", &[]).unwrap_or_else(|e| panic!("split MS DXC: {e}\n{split_ms}"));
         dxc::compile(&vert_pt, "main", "vs_6_6", &[]).unwrap_or_else(|e| panic!("vertex PT DXC: {e}\n{vert_pt}"));
+    }
+}
+
+/// Multi-wave two-pass mesh shaders with `S_BARRIER` must validate cleanly with `mesh_dead`
+/// header zeroing on barrier timeout (in addition to entry `mesh_preclear_record` header zero +
+/// qNaN vertex pos.x preclear).
+#[test]
+fn two_pass_mesh_barrier_timeout_zeroes_header_and_validates() {
+    use crate::gpu::recomp::MsInterface;
+    let e = |n: &str, enc: &str, f: &[(&str, u64)], lit: Option<u32>| encode(n, enc, f, lit).unwrap_or_else(|x| panic!("{n}: {x}"));
+    let mut code = Vec::new();
+    code.extend(e("S_BARRIER", "ENC_SOPP", &[], None));
+    code.extend(e("S_MOV_B32", "ENC_SOP1", &[("SDST", 124), ("SSRC0", 255)], Some((1 << 12) | 3)));
+    code.extend(e("S_SENDMSG", "ENC_SOPP", &[("SIMM16", 9)], None));
+    code.extend(e("S_ENDPGM", "ENC_SOPP", &[], None));
+    let ms = MsInterface {
+        outputs: vec![sig("SV_Position", 1, 0, 3)],
+        threads: 128,
+        max_vertices: 192, // > threads to exercise strided qNaN vertex preclear too
+        max_primitives: 64,
+        params: None,
+    };
+    for (label, wave64, split) in [("wave32", false, false), ("wave64_split", true, true)] {
+        let k = super::kernel::translate_mesh(
+            &code,
+            KernelOptions { wave64, split, mem_windows: 1, sampler_base: 0 },
+            &ms,
+        )
+        .unwrap_or_else(|e| panic!("{label}: translate_mesh: {e}"));
+        super::validate::validate(&k.dxil).unwrap_or_else(|e| panic!("{label}: validate: {e}"));
+        if dxc::create_instance().is_some() {
+            let dis = super::validate::disassemble(&k.dxil).expect("disasm");
+            let header_zero_stores = dis.matches("i32 0, i32 0, i32 undef, i32 undef, i8 3, i32 4").count();
+            assert!(
+                header_zero_stores >= 2,
+                "{label}: expected both preclear and mesh_dead header (0,0) stores, got {header_zero_stores}:\n{dis}"
+            );
+            assert!(
+                dis.contains("i32 2143289344, i32 undef, i32 undef, i32 undef, i8 1, i32 4"),
+                "{label}: expected qNaN vertex pos.x preclear store:\n{dis}"
+            );
+        }
     }
 }
