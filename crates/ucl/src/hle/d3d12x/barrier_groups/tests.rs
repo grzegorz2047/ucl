@@ -1309,3 +1309,88 @@ fn plan_barriers_flags_same_layout_rt_and_depth_write_sync() {
     forget(rt_raw);
     forget(ds_raw);
 }
+
+#[test]
+fn pt40_compute_noop_srv_does_not_narrow_direct_last_state() {
+    use std::ffi::c_void;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+
+    unsafe extern "system" fn get_tex_desc(
+        _: *mut c_void,
+        out: *mut D3D12_RESOURCE_DESC,
+    ) -> *mut D3D12_RESOURCE_DESC {
+        out.write(D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 64,
+            Height: 64,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        });
+        out
+    }
+
+    let mut vt = Box::new([0usize; 16]);
+    vt[10] = get_tex_desc as usize;
+    let obj = Box::new(vt.as_ptr());
+    let raw = &*obj as *const *const usize as usize;
+    forget(raw);
+
+    let make_tb = |before: i32, after: i32, acc_b: i32, acc_a: i32| unsafe {
+        D3D12_TEXTURE_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_ALL_SHADING,
+            SyncAfter: D3D12_BARRIER_SYNC_ALL_SHADING,
+            AccessBefore: D3D12_BARRIER_ACCESS(acc_b),
+            AccessAfter: D3D12_BARRIER_ACCESS(acc_a),
+            LayoutBefore: D3D12_BARRIER_LAYOUT(before),
+            LayoutAfter: D3D12_BARRIER_LAYOUT(after),
+            pResource: std::mem::ManuallyDrop::new(Some(ID3D12Resource::from_raw(raw as *mut c_void))),
+            Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
+                IndexOrFirstMipLevel: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                ..Default::default()
+            },
+            Flags: D3D12_TEXTURE_BARRIER_FLAGS(0),
+        }
+    };
+
+    unsafe {
+        // 1. Direct list transitions RT -> SHADER_RESOURCE (0xC0).
+        let tb1 = make_tb(2, 6, D3D12_BARRIER_ACCESS_RENDER_TARGET.0, D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0);
+        let g1 = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_TEXTURE,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: &tb1 },
+        };
+        let p1 = plan_barriers(1, &g1 as *const _ as *const c_void, true);
+        assert_eq!(p1.transitions.len(), 1);
+        assert_eq!(p1.transitions[0][6], SHADER_RESOURCE);
+
+        // 2. Compute list issues no-op SRV -> SRV (0x40 -> 0x40): emits nothing AND must leave LAST at 0xC0!
+        let tb2 = make_tb(6, 6, D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0, D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0);
+        let g2 = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_TEXTURE,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: &tb2 },
+        };
+        let p2 = plan_barriers(1, &g2 as *const _ as *const c_void, false);
+        assert!(p2.transitions.is_empty());
+
+        // 3. Subsequent direct UNDEFINED -> COPY_DEST must observe full StateBefore == 0xC0 (not narrowed 0x40).
+        let tb3 = make_tb(UNDEFINED as i32, 8, D3D12_BARRIER_ACCESS_NO_ACCESS.0, D3D12_BARRIER_ACCESS_COPY_DEST.0);
+        let g3 = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_TEXTURE,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: &tb3 },
+        };
+        let p3 = plan_barriers(1, &g3 as *const _ as *const c_void, true);
+        assert_eq!(p3.transitions.len(), 1);
+        assert_eq!(p3.transitions[0][5], SHADER_RESOURCE);
+        assert_eq!(p3.transitions[0][6], COPY_DEST);
+    }
+
+    forget(raw);
+}

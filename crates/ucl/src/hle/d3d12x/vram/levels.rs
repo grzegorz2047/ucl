@@ -1986,6 +1986,10 @@ pub(in crate::hle::d3d12x) struct MapLevelsOutcome {
     pub(in crate::hle::d3d12x) refused_budget: bool,
     pub(in crate::hle::d3d12x) unmapped_coarse: bool,
     pub(in crate::hle::d3d12x) coarsest_tiles: usize,
+    /// Placement key whose `refused_min_mip` decreased while newly mapped `fresh` mip levels still
+    /// need their texels uploaded; upload callers enqueue `enqueue_pending_deferred_rewrite(key)`
+    /// only after `submit_on` succeeds so shaders never sample uninitialized finer mips.
+    pub(in crate::hle::d3d12x) refused_unclamp_key: Option<usize>,
 }
 
 /// The levels `levels` of `res` (None: all of them) get their pages if they have none yet: a
@@ -1993,7 +1997,11 @@ pub(in crate::hle::d3d12x) struct MapLevelsOutcome {
 /// by this call - the queue the texture is used on next has to wait for that (`before_execute`),
 /// and what the pages held before is another texture's.
 pub(in crate::hle::d3d12x) unsafe fn map_levels(res: &ID3D12Resource, levels: Option<&[u32]>) -> Vec<u32> {
-    map_levels_checked(res, levels).fresh
+    let outcome = map_levels_checked(res, levels);
+    if let Some(key) = outcome.refused_unclamp_key {
+        enqueue_pending_deferred_rewrite(key);
+    }
+    outcome.fresh
 }
 
 /// Like [`map_levels`], also reporting whether any requested, non-trimmed level group was refused
@@ -2212,10 +2220,15 @@ pub(in crate::hle::d3d12x) unsafe fn map_levels_checked(res: &ID3D12Resource, le
     if let Some((dev, pending)) = pending_prio {
         super::super::residency_priority::apply_heaps(&dev, &pending);
     }
+    let mut refused_unclamp_key = None;
     if let Some(rewrite_key) = refused_rewrite_key {
-        enqueue_pending_deferred_rewrite(rewrite_key);
+        if !refused_budget && !fresh.is_empty() {
+            refused_unclamp_key = Some(rewrite_key);
+        } else {
+            enqueue_pending_deferred_rewrite(rewrite_key);
+        }
     }
-    MapLevelsOutcome { fresh, refused_budget, unmapped_coarse, coarsest_tiles }
+    MapLevelsOutcome { fresh, refused_budget, unmapped_coarse, coarsest_tiles, refused_unclamp_key }
 }
 
 /// The levels `zero` of `res` hold no texels now: the title took the memory from under them, as

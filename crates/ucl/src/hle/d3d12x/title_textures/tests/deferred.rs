@@ -860,3 +860,45 @@ fn requeue_materialized_marks_cpu_backed_pending_once_and_invalidates_known() {
     }
     assert_eq!(PENDING.load(Ordering::Relaxed), base_pending);
 }
+
+#[test]
+fn should_requeue_materialized_gates_reasons_backing_and_aliases() {
+    use super::super::super::vram::{should_requeue_materialized, MaterializeWhy};
+
+    for why in [
+        MaterializeWhy::View,
+        MaterializeWhy::Copy,
+        MaterializeWhy::Barrier,
+        MaterializeWhy::BarrierReadOnly,
+        MaterializeWhy::DescriptorCopy,
+    ] {
+        // Committed or L0 fallback (!is_reserved): recycled VRAM pages need whole upload + requeue.
+        assert!(should_requeue_materialized(why, false, false, false, false), "{why:?} committed");
+        // Eagerly bound reserved (reserved_lazy_levels == false) or map_all: pages are mapped & uninitialized.
+        assert!(should_requeue_materialized(why, true, false, false, false), "{why:?} eager reserved");
+        assert!(should_requeue_materialized(why, true, true, true, false), "{why:?} reserved map_all");
+        // Lazy zero-mapped reserved (!map_all): NULL/zero tiles read as zero; fresh levels upload in full.
+        assert!(!should_requeue_materialized(why, true, true, false, false), "{why:?} lazy reserved");
+        // Aliased backing: never overwrite shared GPU-written tiles.
+        assert!(!should_requeue_materialized(why, false, false, false, true), "{why:?} aliased committed");
+        assert!(!should_requeue_materialized(why, true, false, true, true), "{why:?} aliased reserved");
+    }
+
+    // Upload, CpuWrite (WriteToSubresource), and GpuWrite MUST NEVER set whole_upload_due or requeue,
+    // even on committed / map_all backing (otherwise a subsequent partial dirty event overwrites
+    // WriteToSubresource or GPU-written texels with stale title memory).
+    for why in [MaterializeWhy::Upload, MaterializeWhy::CpuWrite, MaterializeWhy::GpuWrite] {
+        for (is_reserved, lazy, map_all, aliases) in [
+            (false, false, false, false),
+            (false, false, true, false),
+            (true, false, true, false),
+            (true, true, true, false),
+            (true, true, false, false),
+        ] {
+            assert!(
+                !should_requeue_materialized(why, is_reserved, lazy, map_all, aliases),
+                "{why:?} ({is_reserved},{lazy},{map_all},{aliases}) must never requeue or set whole_upload_due"
+            );
+        }
+    }
+}

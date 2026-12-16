@@ -725,6 +725,7 @@ unsafe fn emit_commands_with_records(
                         && !enhanced_handled
                         && super::super::barrier_stats::elide_clean_uav_barriers_enabled()
                         && !is_uma_uav_dirty(this)
+                        && !super::super::list_x::has_pending_direct_console_buf_write(this)
                     {
                         super::super::barrier_stats::note_uav_null_elided_clean(1);
                         elided_global = true;
@@ -930,6 +931,8 @@ pub(in crate::hle::d3d12x) unsafe fn flush_two_pass(this: *mut c_void, why: RunE
             (s.serial, ptr, id, bytes, is_shared)
         });
         let open = s.batch_open || (is_shared && s.record_open.is_some());
+        s.deferred_draw_count = 0;
+        s.deferred_has_two_pass = false;
         (std::mem::take(&mut s.deferred), rec, open, s.serial, ctx)
     });
     let inherited_chain_sync = take_chain_synced(this, serial);
@@ -1217,17 +1220,12 @@ pub(in crate::hle::d3d12x) unsafe fn queue_depth_bias(
 
 /// `draw` deferred on `this`; the run is recorded when it reaches `batch_most_for(has_two_pass)`.
 unsafe fn push_deferred(this: *mut c_void, draw: DeferredDraw) {
+    let is_tp = draw.snap.work.is_two_pass();
     let (n, has_two_pass) = with(this, |s| {
         s.deferred.push(RunItem::Draw(draw));
-        let mut count = 0usize;
-        let mut any_tp = false;
-        for item in &s.deferred {
-            if let RunItem::Draw(d) = item {
-                count += 1;
-                any_tp |= d.snap.work.is_two_pass();
-            }
-        }
-        (count, any_tp)
+        s.deferred_draw_count += 1;
+        s.deferred_has_two_pass |= is_tp;
+        (s.deferred_draw_count, s.deferred_has_two_pass)
     });
     mark_deferring(this);
     if n >= batch_most_for(has_two_pass) {

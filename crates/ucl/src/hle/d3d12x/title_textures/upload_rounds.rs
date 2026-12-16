@@ -324,6 +324,8 @@ pub(super) unsafe fn upload_all_with_scanned(
         let mut fallback_meta: Vec<(usize, usize, u64, u64, bool)> = Vec::new();
         // (item index, title placeholder key) whose `whole_upload_due` flag clears only after `submit_on` succeeds
         let mut whole_deferred_keys: Vec<(usize, usize)> = Vec::new();
+        // (item index, placement key) whose `refused_min_mip` SRV unclamp queues only after `submit_on` succeeds
+        let mut refused_unclamp_keys: Vec<(usize, usize)> = Vec::new();
         let (mut bytes, mut device) = (0usize, 0usize);
         while todo.front().is_some_and(|g| batch_fits_at(items.len(), bytes, device, g.d.device, g.bytes, batch_pressure)) {
             if seen == 0 {
@@ -382,6 +384,7 @@ pub(super) unsafe fn upload_all_with_scanned(
                 hook(title_key, real_key);
             }
             let mut mapped_levels = None;
+            let mut deferred_unclamp_key = None;
             if super::super::vram::level_pages() && super::super::vram::has_lazy_levels(real_key) {
                 if let Some(f) = &levels {
                     // (the queue waits for these mappings before the copies: `vram::before_execute`
@@ -404,6 +407,7 @@ pub(super) unsafe fn upload_all_with_scanned(
                             mapped.coarsest_tiles,
                         );
                     }
+                    deferred_unclamp_key = mapped.refused_unclamp_key;
                     changed = with_fresh_levels(changed, &mapped.fresh, &d.tex);
                 }
                 if let Some((mask, fill)) = super::super::vram::levels_for_upload(real_key) {
@@ -453,6 +457,9 @@ pub(super) unsafe fn upload_all_with_scanned(
             if clear_whole_deferred {
                 whole_deferred_keys.push((items.len(), title_key));
             }
+            if let Some(key) = deferred_unclamp_key {
+                refused_unclamp_keys.push((items.len(), key));
+            }
             title_keys.push(title_key);
             generations.push(d.generation);
             items.push(texture_upload::Item { res: upload_res, src: d.src, tex: d.tex, states: d.states, changed, known: Some(Arc::clone(&d.known)), pages: d.pages, mapped_levels });
@@ -496,6 +503,11 @@ pub(super) unsafe fn upload_all_with_scanned(
                 for (idx, key) in whole_deferred_keys {
                     if !failed.iter().any(|f| f.0 == idx) && items[idx].mapped_levels != Some(0) {
                         super::super::vram::deferred_uploaded_whole(key);
+                    }
+                }
+                for (idx, key) in refused_unclamp_keys {
+                    if !failed.iter().any(|f| f.0 == idx) && items[idx].mapped_levels != Some(0) {
+                        super::super::vram::enqueue_pending_deferred_rewrite(key);
                     }
                 }
                 if let Some(to) = to {

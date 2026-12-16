@@ -550,6 +550,8 @@ struct State {
     /// two-pass draws deferred to `flush_two_pass` (`two_pass_defer`) and the title's pipeline
     /// sets between them, in the title's order
     deferred: Vec<RunItem>,
+    deferred_draw_count: usize,
+    deferred_has_two_pass: bool,
     /// the records of deferred draws: a region each from the start (`batch_region`), and whether
     /// the mesh passes of the last run may still read them (no barrier after them)
     batch_buf: Option<TwoPassBuf>,
@@ -792,6 +794,8 @@ impl State {
     /// list let go): dropped, and the buffer of their records for the caller to hold.
     fn end_batch(&mut self) -> Option<TwoPassBuf> {
         self.deferred.clear();
+        self.deferred_draw_count = 0;
+        self.deferred_has_two_pass = false;
         (self.batch_used, self.batch_open) = (0, false);
         self.batch_buf.take()
     }

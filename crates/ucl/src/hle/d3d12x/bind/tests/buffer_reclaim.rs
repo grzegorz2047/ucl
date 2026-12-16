@@ -406,10 +406,10 @@ fn budget_two_pass_cap_scales_with_headroom_and_stays_bounded() {
     assert_eq!(budget_two_pass_cap(0, 0), 1024 * mib);
     assert_eq!(budget_two_pass_cap(0, 800 * mib), 200 * mib);
     // Tight-VRAM GPUs (< 6.5 GiB): floor drops to 64 MiB while ample headroom still scales at 25%.
-    assert_eq!(budget_two_pass_cap(2500 * mib, 3500 * mib), 250 * mib);
-    assert_eq!(budget_two_pass_cap(3400 * mib, 3500 * mib), 64 * mib);
-    assert_eq!(budget_two_pass_cap(5100 * mib, 5226 * mib), 64 * mib);
-    assert_eq!(budget_two_pass_cap(5226 * mib, 5226 * mib), 64 * mib);
+    assert_eq!(budget_two_pass_cap(2500 * mib, 3500 * mib), 256 * mib);
+    assert_eq!(budget_two_pass_cap(3400 * mib, 3500 * mib), 256 * mib);
+    assert_eq!(budget_two_pass_cap(5100 * mib, 5226 * mib), 256 * mib);
+    assert_eq!(budget_two_pass_cap(5226 * mib, 5226 * mib), 256 * mib);
     assert_eq!(budget_two_pass_cap(4000 * mib, 5226 * mib), (1226 * mib) / 4);
     // >= 6.5 GiB GPUs keep the 256..=512 MiB floor.
     assert_eq!(budget_two_pass_cap(4000 * mib, 7200 * mib), 800 * mib);

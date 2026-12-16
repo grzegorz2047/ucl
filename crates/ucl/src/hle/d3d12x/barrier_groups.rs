@@ -413,34 +413,54 @@ fn transitions_of_with_noop(
             with_state(t.res, explicit_before.is_none(), &mut |cur| {
                 cur.plane_stride = stride;
                 cur.planes = planes.clamp(1, 2);
-                let mut emit = |sub: u32, before: Option<u32>| {
+                let mut emit = |sub: u32, before: Option<u32>| -> bool {
                     // A multi-subresource castable resolves its real before-state per list
                     // in copies.rs. Keep a no-op candidate even for a yet unseen mip.
                     let before = if force_keep_noop { before.or(after) } else { before };
                     if let (Some(b), Some(a)) = (before, after) {
                         if b != a || force_keep_noop {
                             out.push([0, flags, t.res as u32, (t.res as u64 >> 32) as u32, sub, b, a, 0]);
+                            return true;
                         }
                     }
+                    false
                 };
                 if let Some(subs) = &range {
                     for &sub in subs.as_slice() {
-                        emit(sub, explicit_before.or_else(|| cur.at(sub)));
-                        if flags != BEGIN_ONLY {
+                        let prev = cur.at(sub);
+                        let emitted = emit(sub, explicit_before.or(prev));
+                        // On a compute list (`pt40_layout` strips `PIXEL_SHADER_RESOURCE`), never
+                        // narrow an already-tracked direct state (e.g. `0xC0 -> 0x40`) when no
+                        // transition was emitted (`b == a`).
+                        if flags != BEGIN_ONLY && (!compute || emitted || prev.is_none()) {
                             cur.set_one(sub, final_state);
                         }
                     }
                 } else {
                     if explicit_before.is_some() || cur.uniform() {
-                        emit(D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, explicit_before.or(cur.states[0]));
+                        let prev = cur.states[0];
+                        let emitted = emit(D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, explicit_before.or(prev));
+                        if flags != BEGIN_ONLY && (!compute || emitted || prev.is_none()) {
+                            cur.set_all(final_state);
+                        }
                     } else {
                         // Never invent a before-state for an untouched mip or plane.
-                        for sub in 0..count {
-                            emit(sub, cur.at(sub));
+                        if compute {
+                            for sub in 0..count {
+                                let prev = cur.at(sub);
+                                let emitted = emit(sub, prev);
+                                if flags != BEGIN_ONLY && (emitted || prev.is_none()) {
+                                    cur.set_one(sub, final_state);
+                                }
+                            }
+                        } else {
+                            for sub in 0..count {
+                                emit(sub, cur.at(sub));
+                            }
+                            if flags != BEGIN_ONLY {
+                                cur.set_all(final_state);
+                            }
                         }
-                    }
-                    if flags != BEGIN_ONLY {
-                        cur.set_all(final_state);
                     }
                 }
             });

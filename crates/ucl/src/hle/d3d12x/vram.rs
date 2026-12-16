@@ -146,12 +146,12 @@ pub(super) use deferred::{
     DEFERRED_WRITE_STATES, barrier_why, deferred_desc, deferred_upload_whole,
     deferred_uploaded_whole, materialized_resource, DeferredSrvAction, resolve_deferred_for_srv,
     materialize_deferred, materialize_deferred_raw_or_self, flush_deferred_srv_rewrites,
-    flush_deferred_srv_rewrites_at_present,
+    flush_deferred_srv_rewrites_at_present, enqueue_pending_deferred_rewrite,
     forget_deferred_with_bytes,
 };
 #[cfg(test)]
 pub(super) use deferred::{
-    materialized_is_reserved, lazy_level_live_count,
+    materialized_is_reserved, lazy_level_live_count, should_requeue_materialized,
 };
 
 mod castable_alias;

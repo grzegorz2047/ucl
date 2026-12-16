@@ -220,6 +220,30 @@ pub(in crate::hle::d3d12x) fn local_vram_budget_for(
     }
 }
 
+/// Dedicated video memory (bytes) of the active UCL D3D12 device's hardware adapter.
+///
+/// Unlike [`local_vram_budget_for`], returns `None` immediately (without allocating a DXGI factory)
+/// when no D3D12 device has been adopted yet—avoiding inspecting an arbitrary `EnumAdapters1(0)`
+/// iGPU before device creation—and queries static `DedicatedVideoMemory` rather than dynamic
+/// OS `QueryVideoMemoryInfo().Budget` so transient OS pressure cannot latch a tight-VRAM policy on
+/// an 8+ GB GPU.
+pub(in crate::hle::d3d12x) fn active_device_dedicated_vram_bytes() -> Option<u64> {
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Direct3D12::ID3D12Device;
+    use windows::Win32::Graphics::Dxgi::*;
+    let raw = super::real::device_raw();
+    let dev = unsafe { ID3D12Device::from_raw_borrowed(&raw) }?;
+    unsafe {
+        let factory: IDXGIFactory4 = CreateDXGIFactory1().ok()?;
+        let adapter: IDXGIAdapter3 = factory.EnumAdapterByLuid(dev.GetAdapterLuid()).ok()?;
+        let desc = adapter.GetDesc1().ok()?;
+        if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 || desc.DedicatedVideoMemory == 0 {
+            return None;
+        }
+        Some(desc.DedicatedVideoMemory as u64)
+    }
+}
+
 /// The commit Windows charges for the process's D3D12 heaps: both DXGI segments less the coherent
 /// UMA windows that DXGI already counts alongside `"UMA window"` on `Kind::Commit`; 0 when either
 /// DXGI segment is unknown.

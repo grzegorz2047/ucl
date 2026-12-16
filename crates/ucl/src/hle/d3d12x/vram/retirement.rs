@@ -1451,46 +1451,6 @@ unsafe fn flush_late_release_with_cap(
 /// Returns local-VRAM bytes reclaimed directly by this pass (sealed pool/arena heaps, swept
 /// `view_at` textures, trimmed mips, sparse default pools, and default transient scratch).
 /// Never holds any lock across COM calls or waits.
-/// One-shot retroactive sparse-tile demotion sweep triggered on first entry into
-/// `local_pressure_active()` during VRAM reclaim. Collects live `vram` and `title_textures` VA
-/// spans (`>= 64 KiB`) strictly outside `sparse::STATE` (zero nested locks) and delegates to
-/// `sparse::demote_texture_tiles_batch` (which reuses `demote_texture_tiles_for`'s exact safety
-/// predicate `e.src == 0 && !pinned && !aliased && sent.all(None)`).
-static RETRO_SPARSE_DEMOTE_DONE: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-unsafe fn maybe_run_retroactive_sparse_demote(dev_key: usize) {
-    if !local_budget::local_pressure_active()
-        || RETRO_SPARSE_DEMOTE_DONE.swap(true, std::sync::atomic::Ordering::AcqRel)
-    {
-        return;
-    }
-    let mut ranges: Vec<(usize, usize)> = {
-        let g = PAGES.lock().unwrap();
-        g.get(&dev_key)
-            .and_then(Option::as_ref)
-            .map(|p| {
-                p.targets
-                    .values()
-                    .filter_map(|t| {
-                        let bytes = t.console_bytes.unwrap_or(t.total as u64 * PAGE as u64);
-                        let bytes = usize::try_from(bytes).ok()?;
-                        (t.va != 0 && bytes >= PAGE).then_some((t.va, bytes))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-    let (gpu_owned, sampled) = super::super::title_textures::placed_texture_ranges_snapshot();
-    ranges.extend(gpu_owned.into_iter().filter(|&(va, len)| va != 0 && len >= PAGE));
-    ranges.extend(sampled.into_iter().filter(|&(va, len)| va != 0 && len >= PAGE));
-    if !ranges.is_empty() {
-        ranges.sort_unstable();
-        ranges.dedup();
-        let _ = super::super::sparse::demote_texture_tiles_batch(&ranges);
-    }
-}
-
 pub(super) unsafe fn reclaim_under_pressure_scoped_with_cause(
     dev: &ID3D12Device,
     dev_key: usize,
@@ -1501,9 +1461,6 @@ pub(super) unsafe fn reclaim_under_pressure_scoped_with_cause(
     let _reclaim = part(Part::Reclaim);
     if cause == ReclaimCause::Oom {
         OOM_RECLAIMS_RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
-    if scope.local {
-        maybe_run_retroactive_sparse_demote(dev_key);
     }
     let hard = local_budget::hard_reclaim_enabled();
     let reclaim_non_local = scope.trims_non_local();

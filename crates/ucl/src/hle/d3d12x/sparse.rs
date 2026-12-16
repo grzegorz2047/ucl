@@ -279,17 +279,18 @@ pub(super) fn demote_textures_policy() -> DemoteTexturesPolicy {
     }) {
         return explicit;
     }
-    // Cache the resolved adapter policy once DXGI reports a non-zero local budget (avoiding
-    // locking in `UnderHardPressure` before the D3D12 device/adapter exists on tight GPUs).
+    // Cache the resolved adapter policy once the active UCL D3D12 device reports its hardware
+    // adapter's static `DedicatedVideoMemory` (avoiding latching an arbitrary iGPU before device
+    // creation or a transient low OS budget dip on an 8+ GB GPU).
     static RESOLVED: AtomicU8 = AtomicU8::new(0);
     match RESOLVED.load(Ordering::Acquire) {
         1 => return DemoteTexturesPolicy::Always,
         2 => return DemoteTexturesPolicy::UnderHardPressure,
         _ => {}
     }
-    let budget = super::memory_report::local_vram_budget_for(None);
-    let policy = demote_textures_policy_for_budget(None, false, budget);
-    if budget.is_some_and(|b| b > 0) {
+    let dedicated = super::memory_report::active_device_dedicated_vram_bytes();
+    let policy = demote_textures_policy_for_budget(None, false, dedicated);
+    if dedicated.is_some_and(|b| b > 0) {
         RESOLVED.store(
             match policy {
                 DemoteTexturesPolicy::Always => 1,
@@ -1620,7 +1621,7 @@ pub use commit::{
 };
 #[cfg(test)]
 pub(crate) use commit::{set_before_decommitted_hook, is_tile_committed_for_test};
-pub(super) use commit::{demote_texture_tiles, demote_texture_tiles_batch};
+pub(super) use commit::demote_texture_tiles;
 
 mod page_views;
 use page_views::*;

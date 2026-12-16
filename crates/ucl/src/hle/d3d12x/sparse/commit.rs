@@ -1056,48 +1056,6 @@ pub(in crate::hle::d3d12x) unsafe fn demote_texture_tiles(va: usize, bytes: usiz
     n
 }
 
-/// Retroactively demote strictly-contained, unpinned, never-CPU-written sparse window tiles under
-/// a pre-collected list of live placed-texture `(va, bytes)` ranges (`bytes >= TILE`), strictly
-/// reusing [`State::demote_texture_tiles_for`]. Caller MUST collect ranges outside `STATE` so no
-/// lock-order inversion can occur. Respects explicit `UCL_SPARSE_DEMOTE_TEXTURES=0` (`Never`).
-pub(in crate::hle::d3d12x) unsafe fn demote_texture_tiles_batch(ranges: &[(usize, usize)]) -> usize {
-    if ranges.is_empty() || demote_textures_policy() == DemoteTexturesPolicy::Never {
-        return 0;
-    }
-    let Some(uma) = crate::gpu::uma::get() else {
-        return 0;
-    };
-    let sparse_ranges: Vec<(usize, usize)> = ranges
-        .iter()
-        .copied()
-        .filter(|&(va, bytes)| bytes >= TILE && uma.is_sparse(va))
-        .collect();
-    if sparse_ranges.is_empty() {
-        return 0;
-    }
-    let mut total = 0usize;
-    for chunk in sparse_ranges.chunks(64) {
-        let mut g = lock_in_turn(&STATE, &SUBMITS_WAITING);
-        let _held = holding(Holder::Other);
-        forget_released(&mut g);
-        let Some(s) = g.as_mut() else {
-            break;
-        };
-        for &(va, bytes) in chunk {
-            total += s.demote_texture_tiles_for(va, bytes);
-        }
-    }
-    if total > 0 {
-        crate::xlog_info!(
-            "sparse windows: retroactive pressure sweep demoted {} tiles ({} MB) across {} placed texture range(s)",
-            total,
-            (total * TILE) >> 20,
-            sparse_ranges.len(),
-        );
-    }
-    total
-}
-
 /// Whether `[p, p + n)` lies in a sparse window and every page is recorded as committed and
 /// writable. False means the caller must ask Windows; this cache only supplies affirmative
 /// answers, avoiding `VirtualQuery` walking a multi-gigabyte sparse reservation.

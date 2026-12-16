@@ -935,6 +935,7 @@ pub(in crate::hle::d3d12x) unsafe fn materialize_deferred(placeholder_raw: usize
             .is_some_and(|pages| aliases_gpu_pages_for(raw_va, va, console_bytes, &pages.pages, &pages.gpu_pages))
     };
     let mut created_reserved: Option<ID3D12Resource> = None;
+    let mut reserved_lazy_levels = false;
     let mut materialized_ranges: Option<Vec<(usize, usize)>> = None;
     let mut budget_refused_bind = false;
     let est = deferred_bytes.max(64 << 10);
@@ -1045,10 +1046,13 @@ pub(in crate::hle::d3d12x) unsafe fn materialize_deferred(placeholder_raw: usize
                 }
                 (outcome, ranges)
             };
+            let has_levels = levels.is_some();
             let (mut outcome, mut ranges) = try_bind(levels);
+            let mut bound_lazy = has_levels && matches!(outcome, BindOutcome::Bound(_, _));
             if matches!(outcome, BindOutcome::Failed) {
                 reclaim_under_pressure(dev, dev_key);
                 (outcome, ranges) = try_bind(None);
+                bound_lazy = false;
             }
             if matches!(outcome, BindOutcome::RefusedBudget) {
                 budget_refused_bind = true;
@@ -1056,6 +1060,7 @@ pub(in crate::hle::d3d12x) unsafe fn materialize_deferred(placeholder_raw: usize
             }
             if matches!(outcome, BindOutcome::Bound(_, _)) {
                 created_reserved = Some(real_res);
+                reserved_lazy_levels = bound_lazy;
                 materialized_ranges = ranges;
             }
         }
@@ -1176,6 +1181,9 @@ pub(in crate::hle::d3d12x) unsafe fn materialize_deferred(placeholder_raw: usize
         0
     };
 
+    let needs_whole_upload =
+        should_requeue_materialized(why, is_reserved, reserved_lazy_levels, map_all, aliases_existing);
+
     // 3. Publish `materialized` under `TRACKED_SRV_WRITES` so concurrent `CreateShaderResourceView`
     //    calls either observe `Materialized` directly or are recorded in `TRACKED_SRVS` before we
     //    check whether any SRVs need rewriting.
@@ -1198,7 +1206,7 @@ pub(in crate::hle::d3d12x) unsafe fn materialize_deferred(placeholder_raw: usize
             entry.materialized = Some(candidate_res.clone());
             entry.materialized_reserved = is_reserved;
             entry.materialized_l0 = live_l0_bytes > 0;
-            entry.whole_upload_due = why != MaterializeWhy::Upload;
+            entry.whole_upload_due = needs_whole_upload;
             let meta = if is_reserved {
                 Some((entry.texels.take(), entry.touch_mask, entry.min_srv_mip))
             } else {
@@ -1320,10 +1328,37 @@ pub(in crate::hle::d3d12x) unsafe fn materialize_deferred(placeholder_raw: usize
     if map_all && is_reserved {
         map_levels(&winner, None);
     }
-    if why != MaterializeWhy::Upload && (!is_reserved || map_all || aliases_existing) {
+    if needs_whole_upload {
         super::super::title_textures::requeue_materialized(placeholder_raw);
     }
     Some(winner)
+}
+
+/// Whether a newly materialized deferred texture starts with uninitialized/recycled backing pages
+/// that need a whole upload from console CPU memory (`entry.whole_upload_due` + `requeue_materialized`).
+///
+/// Strictly restricted to read/view/copy/barrier/descriptor-copy materializations on non-aliased
+/// backing with immediately populated pages (`!is_reserved || !reserved_lazy_levels || map_all`):
+/// NEVER triggers for `Upload` (already uploading), `CpuWrite` (`WriteToSubresource`, where a
+/// subsequent title-memory upload would overwrite the written texels), `GpuWrite`, `aliases_existing`
+/// (shared tiles may already belong to a live GPU-written alias), or lazy zero-mapped reserved
+/// resources (whose unmapped tiles read as zero and whose levels upload in full when mapped via `fresh`).
+pub(in crate::hle::d3d12x) fn should_requeue_materialized(
+    why: MaterializeWhy,
+    is_reserved: bool,
+    reserved_lazy_levels: bool,
+    map_all: bool,
+    aliases_existing: bool,
+) -> bool {
+    matches!(
+        why,
+        MaterializeWhy::View
+            | MaterializeWhy::Copy
+            | MaterializeWhy::Barrier
+            | MaterializeWhy::BarrierReadOnly
+            | MaterializeWhy::DescriptorCopy
+    ) && !aliases_existing
+        && (!is_reserved || !reserved_lazy_levels || map_all)
 }
 
 /// Resolve `resource` for a PC GPU command or non-SRV view: returns `resource` unchanged when it
@@ -1513,7 +1548,7 @@ pub(in crate::hle::d3d12x) unsafe fn flush_deferred_srv_rewrites_at_present() {
     }
 }
 
-pub(super) fn enqueue_pending_deferred_rewrite(resource: usize) {
+pub(in crate::hle::d3d12x) fn enqueue_pending_deferred_rewrite(resource: usize) {
     if resource == 0 {
         return;
     }
