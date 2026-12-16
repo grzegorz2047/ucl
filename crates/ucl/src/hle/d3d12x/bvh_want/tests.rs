@@ -712,12 +712,18 @@ fn canonical_bvh_parity_sorts_normalizes_relocation_includes_cached_bottoms_and_
     assert_eq!(p_async.blases[1].rel_va, BLAS_B_OFF);
     assert_eq!(p_sync.digest, p_async.digest, "equivalent sync/async sets must yield identical FNV-1a digest");
     assert_eq!(p_sync.layout_digest, p_async.layout_digest);
+    assert!(p_sync.valid && p_sync.stale_reason == "none" && p_sync.invalidations == 0);
+    assert!(p_async.valid && p_async.stale_reason == "none" && p_async.invalidations == 0);
 
-    // Log formatting contains mode, digests, cached count, and sorted BLAS entries with tile runs.
-    let sync_line = format_parity_log_line(&p_sync);
-    let async_line = format_parity_log_line(&p_async);
-    assert!(sync_line.contains("mode=sync") && sync_line.contains("cached_blas=1"));
-    assert!(async_line.contains("mode=async") && async_line.contains("cached_blas=0"));
+    // Log formatting contains mode, validity, blas_count, digests, cached count, part, and sorted BLAS entries.
+    let sync_lines = format_parity_log_lines(&p_sync);
+    let async_lines = format_parity_log_lines(&p_async);
+    assert_eq!(sync_lines.len(), 1);
+    assert_eq!(async_lines.len(), 1);
+    let sync_line = &sync_lines[0];
+    let async_line = &async_lines[0];
+    assert!(sync_line.contains("mode=sync") && sync_line.contains("valid=true") && sync_line.contains("stale_reason=none") && sync_line.contains("blas_count=2") && sync_line.contains("cached_blas=1") && sync_line.contains("part=1/1"));
+    assert!(async_line.contains("mode=async") && async_line.contains("valid=true") && async_line.contains("blas_count=2") && async_line.contains("cached_blas=0") && async_line.contains("part=1/1"));
     assert!(sync_line.contains(&format!("digest={:016x}", p_sync.digest)));
     assert!(async_line.contains(&format!("digest={:016x}", p_async.digest)));
     let pos_a = sync_line.find("0x2000000:5:c:(0x0+0x10000)").expect("canonical BLAS_A entry");
@@ -771,12 +777,176 @@ fn canonical_bvh_parity_sorts_normalizes_relocation_includes_cached_bottoms_and_
     assert_ne!(p_shifted.digest, p_sync.digest);
     assert_eq!(p_shifted.layout_digest, p_sync.layout_digest);
 
-    // 5. Log throttling emits on first walk, suppresses identical digest within heartbeat, emits on
-    //    digest change, and re-emits after heartbeat frames.
+    // 5. Log throttling emits on first walk, suppresses identical `(digest, valid, stale_reason)`
+    //    within heartbeat, emits on digest change, and re-emits after heartbeat frames.
     let mut last = HashMap::new();
-    assert!(should_emit_parity_log(&mut last, tlas_sync, 10, p_sync.digest));
-    assert!(!should_emit_parity_log(&mut last, tlas_sync, 11, p_sync.digest));
-    assert!(!should_emit_parity_log(&mut last, tlas_sync, 69, p_sync.digest));
-    assert!(should_emit_parity_log(&mut last, tlas_sync, 70, p_sync.digest));
-    assert!(should_emit_parity_log(&mut last, tlas_sync, 71, p_missing_tile.digest));
+    assert!(should_emit_parity_log(&mut last, tlas_sync, 10, p_sync.digest, true, "none"));
+    assert!(!should_emit_parity_log(&mut last, tlas_sync, 11, p_sync.digest, true, "none"));
+    assert!(!should_emit_parity_log(&mut last, tlas_sync, 69, p_sync.digest, true, "none"));
+    assert!(should_emit_parity_log(&mut last, tlas_sync, 70, p_sync.digest, true, "none"));
+    assert!(should_emit_parity_log(&mut last, tlas_sync, 71, p_missing_tile.digest, true, "none"));
+}
+
+#[test]
+fn bvh_parity_emits_on_validity_transitions_and_chunks_over_512_blases_losslessly() {
+    const VIEW_BASE: u64 = 0x2_0000_0000;
+    const TLAS_OFF: u64 = 0x100_0000;
+    const TLAS_VA: u64 = VIEW_BASE + TLAS_OFF;
+    const BLAS_COUNT: usize = 600;
+
+    // 1. Build a TLAS referencing 600 BLASes (> 512) inserted in reverse order.
+    let mut r = Reg::default();
+    let mut refs = Vec::with_capacity(BLAS_COUNT);
+    for i in (0..BLAS_COUNT).rev() {
+        let blas_va = VIEW_BASE + 0x200_0000 + (i as u64) * (2 * TILE);
+        refs.push(blas_va);
+        r.bottom_map_gen.insert(blas_va, 1);
+        r.bottoms.insert(
+            blas_va,
+            Bottom {
+                tiles: vec![(blas_va, TILE)],
+                cpu: vec![blas_va / TILE],
+                nodes: 3 + (i as u64 % 5),
+                stale: false,
+                dirty_write: false,
+            },
+        );
+    }
+    let total_bottom_nodes: u64 = r.bottoms.values().map(|b| b.nodes).sum();
+    let mut t = top(TLAS_VA, vec![TLAS_VA / TILE], refs, 100);
+    t.tiles = vec![(TLAS_VA, TILE)];
+    t.nodes = 11 + total_bottom_nodes;
+    t.gen = (1, 1);
+    r.tops.push(t);
+
+    // 2. Capture valid snapshot and verify complete un-truncated chunked output covering all 600 BLASes.
+    let p_valid = capture_canonical_parity(
+        &r,
+        TLAS_VA,
+        WalkMode::Async,
+        100,
+        100,
+        55,
+        (1, 1),
+        VIEW_BASE,
+        &HashSet::new(),
+        false,
+    )
+    .expect("valid 600-BLAS parity");
+    assert!(p_valid.valid);
+    assert_eq!(p_valid.stale_reason, "none");
+    assert_eq!(p_valid.invalidations, 0);
+    assert_eq!(p_valid.blases.len(), BLAS_COUNT);
+
+    let lines = format_parity_log_lines(&p_valid);
+    let expected_parts = BLAS_COUNT.div_ceil(PARITY_LOG_BLASES_PER_LINE);
+    assert_eq!(lines.len(), expected_parts, "600 BLASes must chunk across {expected_parts} lines");
+    assert!(lines[0].contains("valid=true stale_reason=none invalidated=false invalidations=0 blas_count=600"));
+    assert!(lines[0].contains("cached_blas=600"));
+
+    let digest_tag = format!("digest={:016x}", p_valid.digest);
+    let mut reconstructed: Vec<String> = Vec::with_capacity(BLAS_COUNT);
+    for (idx, line) in lines.iter().enumerate() {
+        let part_num = idx + 1;
+        assert!(line.starts_with("D3D12.X: bvh_parity "));
+        assert!(line.contains("mode=async"));
+        assert!(line.contains("frame=100"));
+        assert!(line.contains("present=100"));
+        assert!(line.contains("walk=55"));
+        assert!(line.contains(&format!("tlas_rel={TLAS_OFF:#x}")));
+        assert!(line.contains("valid=true"));
+        assert!(line.contains("blas_count=600"));
+        assert!(line.contains(&digest_tag));
+        assert!(line.contains(&format!("part={part_num}/{expected_parts}")));
+        assert!(!line.contains("...+"), "parity output must never truncate BLAS entries");
+
+        let start = line.find("blases=[").expect("blases field") + "blases=[".len();
+        let end = line.rfind(']').expect("closing bracket");
+        let body = &line[start..end];
+        assert!(!body.is_empty());
+        reconstructed.extend(body.split(';').map(str::to_string));
+    }
+    assert_eq!(reconstructed.len(), BLAS_COUNT, "chunked lines must reconstruct all 600 BLASes losslessly");
+    for (i, entry) in reconstructed.iter().enumerate() {
+        let expected_rel_va = 0x200_0000 + (i as u64) * (2 * TILE);
+        let expected_nodes = 3 + (i as u64 % 5);
+        let expected = format!("{expected_rel_va:#x}:{expected_nodes}:c:(0x0+0x10000)");
+        assert_eq!(entry, &expected, "mismatch at canonical BLAS index {i}");
+    }
+
+    // 3. Validity transitions (`valid=true -> valid=false -> valid=true`) with IDENTICAL digest
+    //    MUST trigger parity emission immediately instead of being suppressed by digest dedup.
+    r.tops[0].stale = true;
+    r.tops[0].invalidations = 1;
+    let p_invalid = capture_canonical_parity(
+        &r,
+        TLAS_VA,
+        WalkMode::Async,
+        101,
+        101,
+        56,
+        (1, 1),
+        VIEW_BASE,
+        &HashSet::new(),
+        true,
+    )
+    .expect("invalidated parity");
+    assert_eq!(p_invalid.digest, p_valid.digest, "identical digest across invalidation");
+    assert!(!p_invalid.valid);
+    assert_eq!(p_invalid.stale_reason, "invalidated");
+    assert_eq!(p_invalid.invalidations, 1);
+    let invalid_lines = format_parity_log_lines(&p_invalid);
+    assert!(invalid_lines[0].contains("valid=false stale_reason=invalidated invalidated=true invalidations=1 blas_count=600"));
+
+    let p_top_stale = capture_canonical_parity(
+        &r,
+        TLAS_VA,
+        WalkMode::Async,
+        102,
+        102,
+        57,
+        (1, 1),
+        VIEW_BASE,
+        &HashSet::new(),
+        false,
+    )
+    .expect("top_stale parity");
+    assert_eq!(p_top_stale.digest, p_valid.digest);
+    assert!(!p_top_stale.valid);
+    assert_eq!(p_top_stale.stale_reason, "top_stale");
+
+    r.tops[0].stale = false;
+    let p_regained = capture_canonical_parity(
+        &r,
+        TLAS_VA,
+        WalkMode::Async,
+        103,
+        103,
+        58,
+        (1, 1),
+        VIEW_BASE,
+        &HashSet::new(),
+        false,
+    )
+    .expect("regained valid parity");
+    assert_eq!(p_regained.digest, p_valid.digest);
+    assert!(p_regained.valid);
+    assert_eq!(p_regained.stale_reason, "none");
+    assert_eq!(p_regained.invalidations, 1);
+
+    let mut last = HashMap::new();
+    // Initial valid emission.
+    assert!(should_emit_parity_log(&mut last, TLAS_VA, 100, p_valid.digest, p_valid.valid, p_valid.stale_reason));
+    // Repeated valid with same digest suppressed within heartbeat.
+    assert!(!should_emit_parity_log(&mut last, TLAS_VA, 100, p_valid.digest, p_valid.valid, p_valid.stale_reason));
+    // Transition valid=true -> valid=false (invalidated) with identical digest MUST emit.
+    assert!(should_emit_parity_log(&mut last, TLAS_VA, 101, p_invalid.digest, p_invalid.valid, p_invalid.stale_reason));
+    // Repeated invalidated with same digest suppressed within heartbeat.
+    assert!(!should_emit_parity_log(&mut last, TLAS_VA, 101, p_invalid.digest, p_invalid.valid, p_invalid.stale_reason));
+    // Stale reason change (`invalidated` -> `top_stale`) with identical digest MUST emit.
+    assert!(should_emit_parity_log(&mut last, TLAS_VA, 102, p_top_stale.digest, p_top_stale.valid, p_top_stale.stale_reason));
+    // Transition valid=false -> valid=true (regained validity) with identical digest MUST emit.
+    assert!(should_emit_parity_log(&mut last, TLAS_VA, 103, p_regained.digest, p_regained.valid, p_regained.stale_reason));
+    // Steady valid afterward suppressed again until heartbeat.
+    assert!(!should_emit_parity_log(&mut last, TLAS_VA, 104, p_regained.digest, p_regained.valid, p_regained.stale_reason));
 }

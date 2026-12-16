@@ -143,7 +143,9 @@ impl WalkMode {
 
 const FNV1A_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV1A_PRIME: u64 = 0x0000_0100_0000_01b3;
-const PARITY_LOG_MAX_BLASES: usize = 512;
+/// Number of canonical BLAS entries emitted per `bvh_parity` log line so large scenes (`> 512`
+/// BLAS) chunk losslessly across `part=1/K..K/K` continuation lines with zero truncation.
+const PARITY_LOG_BLASES_PER_LINE: usize = 128;
 const PARITY_LOG_HEARTBEAT_FRAMES: u64 = 60;
 
 #[inline]
@@ -191,7 +193,14 @@ struct CanonicalBvhParity {
     tlas_rel: u64,
     top_nodes: u64,
     total_nodes: u64,
+    /// `true` iff the walk completed without invalidation and neither the top nor any referenced
+    /// BLAS remains stale.
+    valid: bool,
+    /// Machine-readable reason when `!valid` (`"none"` when `valid == true`).
+    stale_reason: &'static str,
     invalidated: bool,
+    /// Cumulative invalidation count recorded on this top (`Top::invalidations`).
+    invalidations: u64,
     /// Coalesced, sorted top tile runs normalized relative to `tlas_va`.
     top_rel_tiles: Vec<(u64, u64)>,
     /// Canonical sorted referenced BLAS entries (including cached bottoms).
@@ -292,6 +301,22 @@ fn capture_canonical_parity(
         }
     }
 
+    let any_blas_stale = blases.iter().any(|b| b.stale);
+    let valid = !invalidated && !t.stale && !any_blas_stale;
+    let stale_reason = if valid {
+        "none"
+    } else if invalidated {
+        "invalidated"
+    } else if t.dirty_write {
+        "dirty_write"
+    } else if t.stale && any_blas_stale {
+        "top_and_blas_stale"
+    } else if t.stale {
+        "top_stale"
+    } else {
+        "blas_stale"
+    };
+
     Some(CanonicalBvhParity {
         mode,
         frame,
@@ -302,7 +327,10 @@ fn capture_canonical_parity(
         tlas_rel,
         top_nodes,
         total_nodes: t.nodes,
+        valid,
+        stale_reason,
         invalidated,
+        invalidations: t.invalidations,
         top_rel_tiles,
         blases,
         digest,
@@ -322,37 +350,16 @@ fn format_tile_runs(runs: &[(u64, u64)]) -> String {
     out
 }
 
-fn format_parity_log_line(p: &CanonicalBvhParity) -> String {
+fn append_blas_entries(out: &mut String, entries: &[CanonicalBlasParity]) {
     use std::fmt::Write as _;
-    let cached_count = p.blases.iter().filter(|b| b.cached).count();
-    let mut out = format!(
-        "D3D12.X: bvh_parity mode={} frame={} present={} walk={} gen=({},{}) tlas_rel={:#x} reloc_base={:#x} invalidated={} top_nodes={} total_nodes={} blas_count={} cached_blas={} digest={:016x} layout_digest={:016x} top_tiles=[{}] blases=[",
-        p.mode.as_str(),
-        p.frame,
-        p.present_seq,
-        p.walk_seq,
-        p.gen.0,
-        p.gen.1,
-        p.tlas_rel,
-        p.reloc_base,
-        p.invalidated,
-        p.top_nodes,
-        p.total_nodes,
-        p.blases.len(),
-        cached_count,
-        p.digest,
-        p.layout_digest,
-        format_tile_runs(&p.top_rel_tiles),
-    );
-    let shown = p.blases.len().min(PARITY_LOG_MAX_BLASES);
-    for (i, b) in p.blases[..shown].iter().enumerate() {
+    for (i, b) in entries.iter().enumerate() {
         if i > 0 {
             out.push(';');
         }
         let src_tag = if b.cached { 'c' } else { 'w' };
         let stale_tag = if b.stale { "!" } else { "" };
         let _ = write!(
-            &mut out,
+            out,
             "{:#x}:{}:{}{}:({})",
             b.rel_va,
             b.nodes,
@@ -361,22 +368,89 @@ fn format_parity_log_line(p: &CanonicalBvhParity) -> String {
             format_tile_runs(&b.rel_tiles),
         );
     }
-    if p.blases.len() > shown {
-        let _ = write!(&mut out, ";...+{}", p.blases.len() - shown);
+}
+
+fn format_parity_log_lines(p: &CanonicalBvhParity) -> Vec<String> {
+    let cached_count = p.blases.iter().filter(|b| b.cached).count();
+    let total_parts = p.blases.len().div_ceil(PARITY_LOG_BLASES_PER_LINE).max(1);
+    let mut lines = Vec::with_capacity(total_parts);
+
+    let first_len = p.blases.len().min(PARITY_LOG_BLASES_PER_LINE);
+    let mut first = format!(
+        "D3D12.X: bvh_parity mode={} frame={} present={} walk={} gen=({},{}) tlas_rel={:#x} reloc_base={:#x} valid={} stale_reason={} invalidated={} invalidations={} blas_count={} cached_blas={} top_nodes={} total_nodes={} digest={:016x} layout_digest={:016x} part=1/{} top_tiles=[{}] blases=[",
+        p.mode.as_str(),
+        p.frame,
+        p.present_seq,
+        p.walk_seq,
+        p.gen.0,
+        p.gen.1,
+        p.tlas_rel,
+        p.reloc_base,
+        p.valid,
+        p.stale_reason,
+        p.invalidated,
+        p.invalidations,
+        p.blases.len(),
+        cached_count,
+        p.top_nodes,
+        p.total_nodes,
+        p.digest,
+        p.layout_digest,
+        total_parts,
+        format_tile_runs(&p.top_rel_tiles),
+    );
+    append_blas_entries(&mut first, &p.blases[..first_len]);
+    first.push(']');
+    lines.push(first);
+
+    for (chunk_idx, chunk) in p.blases[first_len..]
+        .chunks(PARITY_LOG_BLASES_PER_LINE)
+        .enumerate()
+    {
+        let part_num = chunk_idx + 2;
+        let mut line = format!(
+            "D3D12.X: bvh_parity mode={} frame={} present={} walk={} tlas_rel={:#x} valid={} blas_count={} digest={:016x} part={}/{} blases=[",
+            p.mode.as_str(),
+            p.frame,
+            p.present_seq,
+            p.walk_seq,
+            p.tlas_rel,
+            p.valid,
+            p.blases.len(),
+            p.digest,
+            part_num,
+            total_parts,
+        );
+        append_blas_entries(&mut line, chunk);
+        line.push(']');
+        lines.push(line);
     }
-    out.push(']');
-    out
+
+    lines
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ParityEmitState {
+    frame: u64,
+    digest: u64,
+    valid: bool,
+    stale_reason: &'static str,
 }
 
 fn should_emit_parity_log(
-    last_by_tlas: &mut HashMap<u64, (u64, u64)>,
+    last_by_tlas: &mut HashMap<u64, ParityEmitState>,
     tlas_va: u64,
     frame: u64,
     digest: u64,
+    valid: bool,
+    stale_reason: &'static str,
 ) -> bool {
     match last_by_tlas.get(&tlas_va).copied() {
-        Some((last_frame, last_digest))
-            if last_digest == digest && frame.saturating_sub(last_frame) < PARITY_LOG_HEARTBEAT_FRAMES =>
+        Some(last)
+            if last.digest == digest
+                && last.valid == valid
+                && last.stale_reason == stale_reason
+                && frame.saturating_sub(last.frame) < PARITY_LOG_HEARTBEAT_FRAMES =>
         {
             false
         }
@@ -384,7 +458,10 @@ fn should_emit_parity_log(
             if last_by_tlas.len() >= TOPS * 2 && !last_by_tlas.contains_key(&tlas_va) {
                 last_by_tlas.clear();
             }
-            last_by_tlas.insert(tlas_va, (frame, digest));
+            last_by_tlas.insert(
+                tlas_va,
+                ParityEmitState { frame, digest, valid, stale_reason },
+            );
             true
         }
     }
@@ -2039,13 +2116,22 @@ fn walk(va: u64, queue_lag_us: u64, mode: WalkMode) -> bool {
     let total_us = u64::try_from(total_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
 
     if let Some(parity) = parity_snap {
-        static LAST_PARITY: LazyLock<Mutex<HashMap<u64, (u64, u64)>>> = LazyLock::new(Default::default);
+        static LAST_PARITY: LazyLock<Mutex<HashMap<u64, ParityEmitState>>> = LazyLock::new(Default::default);
         let emit = {
             let mut g = LAST_PARITY.lock().unwrap_or_else(|e| e.into_inner());
-            should_emit_parity_log(&mut g, va, parity.frame, parity.digest)
+            should_emit_parity_log(
+                &mut g,
+                va,
+                parity.frame,
+                parity.digest,
+                parity.valid,
+                parity.stale_reason,
+            )
         };
         if emit {
-            crate::xlog_info!("{}", format_parity_log_line(&parity));
+            for line in format_parity_log_lines(&parity) {
+                crate::xlog_info!("{}", line);
+            }
         }
     }
 

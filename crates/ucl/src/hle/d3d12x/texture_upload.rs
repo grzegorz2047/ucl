@@ -1190,11 +1190,9 @@ struct Hashes<'a> {
     src: usize,
     end: usize,
     pages: &'a [AtomicU64],
-    /// Sorted, disjoint byte ranges `(from, to)` relative to `src` that changed (`None`: whole).
-    changed: Option<&'a [(usize, usize)]>,
     /// `true` when every changed page's hash was freshly computed by `changed()` in this same
-    /// refresh round and the caller invalidates any concurrently-dirtied pages via a post-`fill`
-    /// non-reset `GetWriteWatch(0)` check.
+    /// refresh round and the caller invalidates any concurrently-dirtied pages across the entire
+    /// texture extent via a post-`fill` non-reset `GetWriteWatch(0)` check.
     hashes_fresh: bool,
 }
 
@@ -1204,13 +1202,14 @@ impl Hashes<'_> {
     /// and a title may write on between the comparison and here; what is kept is what the PC texture
     /// gets, or older than that (a write from here on is compared with it at the next look).
     ///
-    /// When `all_committed` is `true` and a whole page already holds a non-zero known hash (`prev != 0`):
-    /// - Layer 2 (`self.hashes_fresh`): skips hashing both dirty and clean pages (caller performs
-    ///   post-`fill` `GetWriteWatch(0)` invalidation for concurrent-write ABA safety).
-    /// - Layer 1 (`self.changed == Some(ranges)`): skips hashing untouched clean neighbor pages that
-    ///   do not overlap any range in `ranges`.
-    /// Whenever `all_committed` is `false` (any page in `b` was zero-filled from a hole/decommit),
-    /// every whole page in `b` is still hashed so decommitted neighbors record `whole_zero`.
+    /// `content_hash(slice)` may ONLY be skipped (for both dirty pages and clean neighbors) when
+    /// `self.hashes_fresh && all_committed && prev != 0`: the caller has verified write-watch
+    /// coverage and runs a post-`fill` non-reset `GetWriteWatch(0)` check over the entire texture
+    /// extent to invalidate any page concurrently overwritten during `changed() -> fill()`.
+    /// Whenever `!self.hashes_fresh` (no post-`fill` `GetWriteWatch(0)` guard) or `!all_committed`
+    /// (any page in `b` was zero-filled from a hole/decommit), every copied whole page is hashed
+    /// (with the fast all-zero check when `prev == whole_zero`) so concurrent committed-neighbor
+    /// overwrites and decommits cannot leave stale hashes behind.
     fn note(&self, from: usize, b: &[u8], all_committed: bool) {
         let first = self.src / PAGE * PAGE;
         let whole_zero = whole_zero_hash();
@@ -1223,20 +1222,9 @@ impl Hashes<'_> {
                 let whole = a >= from && z <= from + b.len();
                 if whole {
                     let prev = slot.load(Ordering::Relaxed);
-                    if all_committed && prev != 0 {
-                        if self.hashes_fresh {
-                            p += PAGE;
-                            continue;
-                        }
-                        if let Some(ranges) = self.changed {
-                            let (rel_a, rel_z) = (a - self.src, z - self.src);
-                            let idx = ranges.partition_point(|&(_, hi)| hi <= rel_a);
-                            let overlaps = ranges.get(idx).is_some_and(|&(lo, _)| lo < rel_z);
-                            if !overlaps {
-                                p += PAGE;
-                                continue;
-                            }
-                        }
+                    if self.hashes_fresh && all_committed && prev != 0 {
+                        p += PAGE;
+                        continue;
                     }
                     let slice = &b[a - from..z - from];
                     let h = if slice.len() == PAGE
@@ -1334,7 +1322,6 @@ unsafe fn fill_hashed(
                 src: it.src,
                 end: it.src + it.tex.size() as usize,
                 pages,
-                changed: it.changed.as_deref(),
                 hashes_fresh: hashes_fresh.get(item).copied().unwrap_or(false),
             }
             .note(from, b, all_committed);

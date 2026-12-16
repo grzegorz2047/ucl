@@ -687,7 +687,7 @@ pub(super) unsafe fn upload_all_with_scanned(
                 && d.pages.is_none()
                 && fully_reset
                 && super::look_ahead().is_none()
-                && n >= 16 * PAGE;
+                && n >= 4 * PAGE;
             title_keys.push(title_key);
             generations.push(d.generation);
             planned.push(PlannedUploadItem {
@@ -732,9 +732,10 @@ pub(super) unsafe fn upload_all_with_scanned(
         // (what did not go up is not what the PC texture holds: as a whole at its next write)
         match done {
             Ok((failed, bytes, to)) => {
-                // Layer 2 ABA guard: for any `hashes_fresh` item whose dirty pages skipped
-                // re-hashing inside `fill`, run one non-reset `GetWriteWatch(0)` check now so
-                // any page concurrently dirtied during `changed() -> fill()` is invalidated in
+                // Post-fill ABA guard: for any `hashes_fresh` item whose copied pages (dirty and
+                // clean 64 KiB block neighbors alike) skipped re-hashing inside `fill`, run one
+                // non-reset `GetWriteWatch(0)` over the ENTIRE texture extent `[it.src, it.src + size)`
+                // so any page concurrently dirtied during `changed() -> fill()` is invalidated in
                 // `known` (and fail closed if `GetWriteWatch(0)` fails).
                 for (k, it) in items.iter().enumerate() {
                     if hashes_fresh[k]

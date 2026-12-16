@@ -71,6 +71,7 @@ pub(super) struct QueueUploads {
     pub(super) value: u64,
     pub(super) in_flight: std::collections::VecDeque<(u64, texture_upload::Job)>,
     pub(super) bytes: u64,
+    pub(super) peak_bytes: u64,
 }
 
 unsafe impl Send for QueueUploads {}
@@ -94,6 +95,126 @@ static IN_FLIGHT_JOBS: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomi
 /// Total `UPLOAD` buffer bytes currently held in flight across all queues in `ON_QUEUE`
 /// (lock-free read for `memory_report`'s `"texture upload staging"` row).
 static IN_FLIGHT_BYTES_LIVE: AtomicU64 = AtomicU64::new(0);
+/// Peak total `UPLOAD` buffer bytes observed simultaneously in flight across all queues.
+static IN_FLIGHT_BYTES_PEAK: AtomicU64 = AtomicU64::new(0);
+
+/// Host available physical RAM threshold (`1 GiB`) below which pressure-aware soft-cap
+/// backpressure uses a longer bounded event wait (`20 ms` vs `4 ms`) to keep staging near
+/// `soft_cap`.
+const SOFT_CAP_LOW_HOST_RAM_BYTES: u64 = 1 << 30;
+const SOFT_CAP_WAIT_MS_NORMAL: u32 = 4;
+const SOFT_CAP_WAIT_MS_LOW_RAM: u32 = 20;
+const HARD_CAP_WAIT_MS: u32 = 10_000;
+const STAGING_TELEMETRY_INTERVAL_MS: u64 = 5_000;
+const STAGING_TELEMETRY_WAIT_INTERVAL_MS: u64 = 1_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BackpressureSnapshot {
+    soft_waits: u64,
+    soft_timeouts: u64,
+    hard_waits: u64,
+    hard_timeouts: u64,
+}
+
+struct BackpressureCounters {
+    soft_waits: AtomicU64,
+    soft_timeouts: AtomicU64,
+    hard_waits: AtomicU64,
+    hard_timeouts: AtomicU64,
+}
+
+impl BackpressureCounters {
+    const fn new() -> Self {
+        Self {
+            soft_waits: AtomicU64::new(0),
+            soft_timeouts: AtomicU64::new(0),
+            hard_waits: AtomicU64::new(0),
+            hard_timeouts: AtomicU64::new(0),
+        }
+    }
+
+    fn record_wait_result(&self, is_hard: bool, res: &Result<(), crate::gpu::fence::FenceError>) {
+        let timed_out = matches!(res, Err(crate::gpu::fence::FenceError::Timeout(_)));
+        if is_hard {
+            self.hard_waits.fetch_add(1, Ordering::Relaxed);
+            if timed_out {
+                self.hard_timeouts.fetch_add(1, Ordering::Relaxed);
+            }
+        } else {
+            self.soft_waits.fetch_add(1, Ordering::Relaxed);
+            if timed_out {
+                self.soft_timeouts.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn snapshot(&self) -> BackpressureSnapshot {
+        BackpressureSnapshot {
+            soft_waits: self.soft_waits.load(Ordering::Relaxed),
+            soft_timeouts: self.soft_timeouts.load(Ordering::Relaxed),
+            hard_waits: self.hard_waits.load(Ordering::Relaxed),
+            hard_timeouts: self.hard_timeouts.load(Ordering::Relaxed),
+        }
+    }
+}
+
+static BACKPRESSURE: BackpressureCounters = BackpressureCounters::new();
+static HARD_WAIT_WARNS: AtomicU64 = AtomicU64::new(0);
+static STAGING_TELEMETRY_EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+static LAST_STAGING_TELEMETRY_MS: AtomicU64 = AtomicU64::new(0);
+
+fn should_emit_staging_telemetry(last_ms: &AtomicU64, now_ms: u64, wait_occurred: bool) -> bool {
+    let min_interval = if wait_occurred {
+        STAGING_TELEMETRY_WAIT_INTERVAL_MS
+    } else {
+        STAGING_TELEMETRY_INTERVAL_MS
+    };
+    let prev = last_ms.load(Ordering::Relaxed);
+    let due = if prev == 0 {
+        wait_occurred || now_ms >= min_interval
+    } else {
+        now_ms.saturating_sub(prev) >= min_interval
+    };
+    if !due {
+        return false;
+    }
+    last_ms
+        .compare_exchange(prev, now_ms.max(1), Ordering::AcqRel, Ordering::Relaxed)
+        .is_ok()
+}
+
+fn maybe_log_staging_telemetry(
+    queue_key: usize,
+    queue_bytes: u64,
+    queue_peak: u64,
+    live_bytes: u64,
+    soft_cap: u64,
+    hard_cap: u64,
+    wait_occurred: bool,
+) {
+    let now_ms = STAGING_TELEMETRY_EPOCH
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64;
+    if !should_emit_staging_telemetry(&LAST_STAGING_TELEMETRY_MS, now_ms, wait_occurred) {
+        return;
+    }
+    let snap = BACKPRESSURE.snapshot();
+    let live_peak = IN_FLIGHT_BYTES_PEAK.load(Ordering::Relaxed);
+    crate::xlog_info!(
+        "D3D12.X: texture upload staging queue={queue_key:#x} q_mib={} q_peak_mib={} live_mib={} live_peak_mib={} soft_cap_mib={} hard_cap_mib={} soft_waits={} soft_timeouts={} hard_waits={} hard_timeouts={}",
+        queue_bytes >> 20,
+        queue_peak >> 20,
+        live_bytes >> 20,
+        live_peak >> 20,
+        soft_cap >> 20,
+        hard_cap >> 20,
+        snap.soft_waits,
+        snap.soft_timeouts,
+        snap.hard_waits,
+        snap.hard_timeouts,
+    );
+}
 
 /// Total `UPLOAD` staging buffer bytes currently in flight across all tracked queues.
 pub(in crate::hle::d3d12x) fn in_flight_upload_bytes() -> u64 {
@@ -202,14 +323,24 @@ pub(super) unsafe fn title_queue_for(dev: &ID3D12Device, title: Option<&ID3D12Co
     (qd?.as_raw() == dev.as_raw()).then(|| q.clone())
 }
 
+/// Compute the bounded event-driven wait timeout (ms) for pressure-aware soft-cap backpressure
+/// from cached available host physical RAM (`20 ms` when `< 1 GiB`, `4 ms` otherwise).
+fn soft_cap_wait_ms_for(host_avail_phys: Option<u64>) -> u32 {
+    if host_avail_phys.is_some_and(|avail| avail < SOFT_CAP_LOW_HOST_RAM_BYTES) {
+        SOFT_CAP_WAIT_MS_LOW_RAM
+    } else {
+        SOFT_CAP_WAIT_MS_NORMAL
+    }
+}
+
 /// Fence value of the oldest prefix of `(fence_val, job_bytes)` needed to bring `total_bytes`
-/// down to or below `hard_cap` (`None` if already `<= hard_cap` or empty).
-fn hard_cap_wait_target(
+/// down to or below `cap` (`None` if already `<= cap` or empty).
+fn cap_wait_target(
     in_flight: impl IntoIterator<Item = (u64, u64)>,
     total_bytes: u64,
-    hard_cap: u64,
+    cap: u64,
 ) -> Option<u64> {
-    if total_bytes <= hard_cap {
+    if total_bytes <= cap {
         return None;
     }
     let mut remaining = total_bytes;
@@ -217,11 +348,58 @@ fn hard_cap_wait_target(
     for (v, job_bytes) in in_flight {
         remaining = remaining.saturating_sub(job_bytes);
         target = Some(v);
-        if remaining <= hard_cap {
+        if remaining <= cap {
             break;
         }
     }
     target
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BackpressureTier {
+    Soft,
+    Hard,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BackpressureWait {
+    Soft { target_val: u64, wait_ms: u32 },
+    Hard { target_val: u64, wait_ms: u32 },
+}
+
+/// Choose the backpressure tier and oldest fence prefix needed to return `total_bytes` at or
+/// below the crossed cap (`None` if `total_bytes <= soft_cap` or `in_flight` is empty).
+fn plan_cap_wait_target(
+    in_flight: impl IntoIterator<Item = (u64, u64)>,
+    total_bytes: u64,
+    soft_cap: u64,
+    hard_cap: u64,
+) -> Option<(BackpressureTier, u64)> {
+    if total_bytes > hard_cap {
+        cap_wait_target(in_flight, total_bytes, hard_cap).map(|v| (BackpressureTier::Hard, v))
+    } else if total_bytes > soft_cap {
+        cap_wait_target(in_flight, total_bytes, soft_cap).map(|v| (BackpressureTier::Soft, v))
+    } else {
+        None
+    }
+}
+
+/// Resolve the concrete event-driven wait timeout for a planned backpressure wait outside `slot`.
+fn resolve_backpressure_wait(
+    tier: BackpressureTier,
+    target_val: u64,
+    host_avail_phys: Option<u64>,
+) -> BackpressureWait {
+    match tier {
+        BackpressureTier::Soft => BackpressureWait::Soft {
+            target_val,
+            wait_ms: soft_cap_wait_ms_for(host_avail_phys),
+        },
+        BackpressureTier::Hard => BackpressureWait::Hard {
+            target_val,
+            wait_ms: HARD_CAP_WAIT_MS,
+        },
+    }
 }
 
 /// The uploads of `q` the GPU is done with, oldest first, and, while more than `cap` bytes are in
@@ -883,7 +1061,13 @@ unsafe fn submit_prepared_on_queue_validated(
             Ok(f) => f,
             Err(e) => return SubmitStep::Fatal(e.to_string()),
         };
-        *slot = Some(QueueUploads { fence, value: 0, in_flight: std::collections::VecDeque::new(), bytes: 0 });
+        *slot = Some(QueueUploads {
+            fence,
+            value: 0,
+            in_flight: std::collections::VecDeque::new(),
+            bytes: 0,
+            peak_bytes: 0,
+        });
     }
     let Some(q) = slot.as_mut() else {
         return SubmitStep::Fatal("no fence for the queue".into());
@@ -933,32 +1117,84 @@ unsafe fn submit_prepared_on_queue_validated(
     }
     q.value += 1;
     q.bytes += f.bytes;
+    q.peak_bytes = q.peak_bytes.max(q.bytes);
     let sent = texture_upload::Sent { queue: key, fence: q.fence.clone(), value: q.value };
     let job_bytes = f.bytes;
     q.in_flight.push_back((sent.value, f));
     IN_FLIGHT_JOBS.fetch_add(1, Ordering::Release);
-    IN_FLIGHT_BYTES_LIVE.fetch_add(job_bytes, Ordering::Release);
-    let (_soft_cap, hard_cap) = in_flight_caps_for(crate::util::under_wine());
+    let live_after_push = IN_FLIGHT_BYTES_LIVE
+        .fetch_add(job_bytes, Ordering::Release)
+        .saturating_add(job_bytes);
+    IN_FLIGHT_BYTES_PEAK.fetch_max(live_after_push, Ordering::Relaxed);
+    let (soft_cap, hard_cap) = in_flight_caps_for(crate::util::under_wine());
     // Non-blocking reclaim under the per-queue lock (`wait_ms = 0`, zero sleep inside
-    // `ON_QUEUE`/`REFRESH`). Only emergency `hard_cap` backpressure waits — strictly AFTER
-    // releasing `slot` via an event-driven `fence::wait`.
-    let mut retired = reclaim(q, u64::MAX, 0);
-    let hard_wait = hard_cap_wait_target(
+    // `ON_QUEUE`/`REFRESH`). Both pressure-aware soft-cap and emergency hard-cap waits run
+    // strictly AFTER releasing `slot` and returning already-retired buffers via `give_back`.
+    let retired = reclaim(q, u64::MAX, 0);
+    let wait_target = plan_cap_wait_target(
         q.in_flight.iter().map(|(v, job)| (*v, job.bytes)),
         q.bytes,
+        soft_cap,
         hard_cap,
     )
-    .map(|target_val| (q.fence.clone(), target_val));
+    .map(|(tier, target_val)| (q.fence.clone(), tier, target_val, q.bytes));
+    let mut queue_bytes_final = q.bytes;
+    let mut queue_peak_final = q.peak_bytes;
     drop(slot);
-    if let Some((fence, target_val)) = hard_wait {
-        let _ = crate::gpu::fence::wait(&fence, target_val, dev, None, 10_000);
-        let mut slot = state.lock().unwrap();
-        if let Some(q) = slot.as_mut() {
-            retired.extend(reclaim(q, u64::MAX, 0));
-        }
-        drop(slot);
-    }
+    // Return already-completed staging buffers to `FREE` BEFORE any unlocked fence wait so
+    // concurrent submitters can reuse them immediately.
     retired.into_iter().for_each(texture_upload::give_back);
+    let wait_occurred = if let Some((fence, tier, target_val, bytes_before_wait)) = wait_target {
+        let host_avail = matches!(tier, BackpressureTier::Soft)
+            .then(super::super::vram::cached_host_avail_phys)
+            .flatten();
+        match resolve_backpressure_wait(tier, target_val, host_avail) {
+            BackpressureWait::Soft { target_val, wait_ms } => {
+                let res = crate::gpu::fence::wait(&fence, target_val, dev, None, wait_ms);
+                BACKPRESSURE.record_wait_result(false, &res);
+            }
+            BackpressureWait::Hard { target_val, wait_ms } => {
+                let res = crate::gpu::fence::wait(&fence, target_val, dev, None, wait_ms);
+                BACKPRESSURE.record_wait_result(true, &res);
+                if let Err(err) = &res {
+                    let warns = HARD_WAIT_WARNS.fetch_add(1, Ordering::Relaxed) + 1;
+                    if warns <= 4 || warns.is_power_of_two() {
+                        let snap = BACKPRESSURE.snapshot();
+                        crate::xlog_warn!(
+                            "D3D12.X: texture upload hard-cap wait failed on queue {key:#x} (in_flight={} MiB, hard_cap={} MiB, target={target_val}, hard_timeouts={}, warn=#{warns}): {err}",
+                            bytes_before_wait >> 20,
+                            hard_cap >> 20,
+                            snap.hard_timeouts,
+                        );
+                    }
+                }
+            }
+        }
+        let post_retired = {
+            let mut slot = state.lock().unwrap();
+            if let Some(q) = slot.as_mut() {
+                let r = reclaim(q, u64::MAX, 0);
+                queue_bytes_final = q.bytes;
+                queue_peak_final = q.peak_bytes;
+                r
+            } else {
+                Vec::new()
+            }
+        };
+        post_retired.into_iter().for_each(texture_upload::give_back);
+        true
+    } else {
+        false
+    };
+    maybe_log_staging_telemetry(
+        key,
+        queue_bytes_final,
+        queue_peak_final,
+        IN_FLIGHT_BYTES_LIVE.load(Ordering::Acquire),
+        soft_cap,
+        hard_cap,
+        wait_occurred,
+    );
     SubmitStep::Submitted((failed, bytes, Some(sent)))
 }
 
@@ -1100,14 +1336,14 @@ pub(super) unsafe fn submit_on(dev: &ID3D12Device, queue: &ID3D12CommandQueue, i
 #[test]
 fn reclaim_nonblocking_never_sleeps_past_soft_cap_under_queue_lock() {
     let m = 1u64 << 20;
-    assert_eq!(hard_cap_wait_target([], 0, 256 * m), None);
-    assert_eq!(hard_cap_wait_target([(1, 100 * m), (2, 100 * m)], 200 * m, 256 * m), None);
-    assert_eq!(hard_cap_wait_target([(1, 100 * m), (2, 156 * m)], 256 * m, 256 * m), None);
+    assert_eq!(cap_wait_target([], 0, 256 * m), None);
+    assert_eq!(cap_wait_target([(1, 100 * m), (2, 100 * m)], 200 * m, 256 * m), None);
+    assert_eq!(cap_wait_target([(1, 100 * m), (2, 156 * m)], 256 * m, 256 * m), None);
     assert_eq!(
-        hard_cap_wait_target([(1, 300 * m), (2, 300 * m), (3, 300 * m)], 900 * m, 500 * m),
+        cap_wait_target([(1, 300 * m), (2, 300 * m), (3, 300 * m)], 900 * m, 512 * m),
         Some(2)
     );
-    assert_eq!(hard_cap_wait_target([(7, 3000 * m)], 3000 * m, 2048 * m), Some(7));
+    assert_eq!(cap_wait_target([(7, 3000 * m)], 3000 * m, 2048 * m), Some(7));
 
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
     use windows::Win32::Graphics::Dxgi::*;
@@ -1137,7 +1373,7 @@ fn reclaim_nonblocking_never_sleeps_past_soft_cap_under_queue_lock() {
         in_flight.push_back((2u64, job_pending));
         IN_FLIGHT_JOBS.fetch_add(2, Ordering::Release);
         IN_FLIGHT_BYTES_LIVE.fetch_add(total_bytes, Ordering::Release);
-        let mut q = QueueUploads { fence, value: 2, in_flight, bytes: total_bytes };
+        let mut q = QueueUploads { fence, value: 2, in_flight, bytes: total_bytes, peak_bytes: total_bytes };
 
         let t0 = std::time::Instant::now();
         let mut retired = reclaim(&mut q, u64::MAX, 0);
@@ -1163,4 +1399,77 @@ fn reclaim_nonblocking_never_sleeps_past_soft_cap_under_queue_lock() {
         drop(q);
         retired.into_iter().for_each(texture_upload::give_back);
     }
+}
+
+#[test]
+fn soft_backpressure_policy_and_wait_telemetry_counters() {
+    let m = 1u64 << 20;
+    let g = 1u64 << 30;
+    let (soft_cap, hard_cap) = (512 * m, 2048 * m);
+
+    // 1. Host-RAM pressure policy: `< 1 GiB` selects 20 ms, `>= 1 GiB` or `None` selects 4 ms.
+    assert_eq!(soft_cap_wait_ms_for(None), 4);
+    assert_eq!(soft_cap_wait_ms_for(Some(g)), 4);
+    assert_eq!(soft_cap_wait_ms_for(Some(4 * g)), 4);
+    assert_eq!(soft_cap_wait_ms_for(Some(g - 1)), 20);
+    assert_eq!(soft_cap_wait_ms_for(Some(512 * m)), 20);
+    assert_eq!(soft_cap_wait_ms_for(Some(0)), 20);
+
+    // 2. `plan_cap_wait_target` + `resolve_backpressure_wait` across under-cap, soft-cap, and hard-cap.
+    let under = [(1, 200 * m), (2, 200 * m)];
+    assert_eq!(plan_cap_wait_target(under, 400 * m, soft_cap, hard_cap), None);
+
+    let over_soft = [(10, 200 * m), (11, 200 * m), (12, 200 * m)];
+    assert_eq!(
+        plan_cap_wait_target(over_soft, 600 * m, soft_cap, hard_cap),
+        Some((BackpressureTier::Soft, 10)),
+        "retiring job 10 drops 600 MiB -> 400 MiB <= 512 MiB soft_cap"
+    );
+    assert_eq!(
+        resolve_backpressure_wait(BackpressureTier::Soft, 10, Some(2 * g)),
+        BackpressureWait::Soft { target_val: 10, wait_ms: 4 }
+    );
+    assert_eq!(
+        resolve_backpressure_wait(BackpressureTier::Soft, 10, Some(768 * m)),
+        BackpressureWait::Soft { target_val: 10, wait_ms: 20 }
+    );
+
+    let over_hard = [(20, 800 * m), (21, 800 * m), (22, 800 * m)];
+    assert_eq!(
+        plan_cap_wait_target(over_hard, 2400 * m, soft_cap, hard_cap),
+        Some((BackpressureTier::Hard, 20)),
+        "retiring job 20 drops 2400 MiB -> 1600 MiB <= 2048 MiB hard_cap"
+    );
+    assert_eq!(
+        resolve_backpressure_wait(BackpressureTier::Hard, 20, Some(256 * m)),
+        BackpressureWait::Hard { target_val: 20, wait_ms: 10_000 }
+    );
+
+    // 3. Wait and timeout counters accurately track soft/hard successes vs timeouts vs other errors.
+    let counters = BackpressureCounters::new();
+    counters.record_wait_result(false, &Ok(()));
+    counters.record_wait_result(false, &Err(crate::gpu::fence::FenceError::Timeout(4)));
+    counters.record_wait_result(false, &Err(crate::gpu::fence::FenceError::Timeout(20)));
+    counters.record_wait_result(true, &Ok(()));
+    counters.record_wait_result(true, &Err(crate::gpu::fence::FenceError::Timeout(10_000)));
+    counters.record_wait_result(true, &Err(crate::gpu::fence::FenceError::UnexpectedWait(0xFF)));
+    assert_eq!(
+        counters.snapshot(),
+        BackpressureSnapshot {
+            soft_waits: 3,
+            soft_timeouts: 2,
+            hard_waits: 3,
+            hard_timeouts: 1,
+        }
+    );
+
+    // 4. Staging telemetry throttling: emits immediately on first wait, throttles within interval,
+    //    and emits periodically on interval during steady uploads.
+    let last_ms = AtomicU64::new(0);
+    assert!(!should_emit_staging_telemetry(&last_ms, 200, false));
+    assert!(should_emit_staging_telemetry(&last_ms, 200, true));
+    assert!(!should_emit_staging_telemetry(&last_ms, 900, true));
+    assert!(should_emit_staging_telemetry(&last_ms, 1_200, true));
+    assert!(!should_emit_staging_telemetry(&last_ms, 5_000, false));
+    assert!(should_emit_staging_telemetry(&last_ms, 6_200, false));
 }
