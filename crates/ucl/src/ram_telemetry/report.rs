@@ -290,6 +290,8 @@ pub(crate) struct RamVerdict {
     pub l0_spill_bytes_total_mb: Option<f64>,
     #[serde(default)]
     pub l0_fallback_placed_mb: Option<f64>,
+    #[serde(default)]
+    pub bvh_walk_cache_peak_mb: Option<f64>,
     pub top_owners: Vec<TopOwnerBrief>,
 }
 
@@ -551,7 +553,7 @@ pub(crate) fn format_verdict_line(report: &RamReport) -> String {
         })
         .collect();
     format!(
-        "ram-verdict: status={} uptime={:.1}s hf_steady={}/s hf_peak={}/s etw_pf={} etw_file={} etw_dxcache={} refault={}MB/m(cov={}%,lost={}) peak_ws={}MB peak_pws={}MB({}) peak_commit={}MB proxy={}MB({}) min_avail={}MB other={}% workers_peak={}MB dxcache_peak={}MB l0_spill={}MB l0_fallback={}MB top=[{}]",
+        "ram-verdict: status={} uptime={:.1}s hf_steady={}/s hf_peak={}/s etw_pf={} etw_file={} etw_dxcache={} refault={}MB/m(cov={}%,lost={}) peak_ws={}MB peak_pws={}MB({}) peak_commit={}MB proxy={}MB({}) min_avail={}MB other={}% workers_peak={}MB dxcache_peak={}MB l0_spill={}MB l0_fallback={}MB bvh_cache={}MB top=[{}]",
         v.status,
         report.uptime_s,
         fmt_opt_f64(v.hard_faults_steady_per_s, 2),
@@ -574,6 +576,7 @@ pub(crate) fn format_verdict_line(report: &RamReport) -> String {
         fmt_opt_f64(v.dxcache_resident_peak_mb, 0),
         fmt_opt_f64(v.l0_spill_bytes_total_mb, 1),
         fmt_opt_f64(v.l0_fallback_placed_mb, 1),
+        fmt_opt_f64(v.bvh_walk_cache_peak_mb, 1),
         top.join(","),
     )
 }

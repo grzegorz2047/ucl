@@ -1188,3 +1188,64 @@ fn ws_watch_cpu_ms_and_l0_spill_bytes_serialize_cleanly() {
         "expected l0_fallback metric on verdict line: {verdict_line}"
     );
 }
+
+#[test]
+fn bvh_walk_cache_peak_mb_serializes_roundtrips_and_defaults_none_on_legacy_json() {
+    let report = RamReport {
+        version: 1,
+        run_id: "run-bvh-cache-test".to_string(),
+        pid: 8888,
+        started_at_unix_s: 1_700_001_000,
+        reason: "bvh_cache_test".to_string(),
+        uptime_s: 15.0,
+        verdict: super::report::RamVerdict {
+            status: "measured".to_string(),
+            bvh_walk_cache_peak_mb: Some(64.5),
+            ..super::report::RamVerdict::default()
+        },
+        ..RamReport::default()
+    };
+
+    let json = serde_json::to_string_pretty(&report).expect("serialize RamReport");
+    assert!(
+        json.contains("\"bvh_walk_cache_peak_mb\": 64.5"),
+        "expected bvh_walk_cache_peak_mb field in JSON: {json}"
+    );
+    let parsed: RamReport = serde_json::from_str(&json).expect("deserialize RamReport");
+    assert_eq!(parsed, report);
+
+    // Legacy JSON omitting `bvh_walk_cache_peak_mb` must deserialize with default `None`.
+    let legacy_json: String = json
+        .lines()
+        .filter(|line| !line.contains("\"bvh_walk_cache_peak_mb\""))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!legacy_json.contains("bvh_walk_cache_peak_mb"));
+    let legacy_parsed: RamReport =
+        serde_json::from_str(&legacy_json).expect("deserialize legacy RamReport");
+    assert_eq!(legacy_parsed.verdict.bvh_walk_cache_peak_mb, None);
+
+    let verdict_line = format_verdict_line(&report);
+    assert!(
+        verdict_line.contains("bvh_cache=64.5MB"),
+        "expected bvh_cache metric on verdict line: {verdict_line}"
+    );
+
+    let legacy_verdict_line = format_verdict_line(&legacy_parsed);
+    assert!(
+        legacy_verdict_line.contains("bvh_cache=nullMB"),
+        "expected null bvh_cache metric on legacy verdict line: {legacy_verdict_line}"
+    );
+
+    #[cfg(windows)]
+    {
+        let uma_before = crate::gpu::uma::existing().is_some();
+        let avail_mb = super::cached_avail_phys_mb();
+        assert!(avail_mb.is_some(), "cached_avail_phys_mb must succeed on Windows");
+        assert_eq!(
+            uma_before,
+            crate::gpu::uma::existing().is_some(),
+            "cached_avail_phys_mb must never initialize UMA"
+        );
+    }
+}

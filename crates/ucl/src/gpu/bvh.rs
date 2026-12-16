@@ -440,10 +440,44 @@ impl Bvh {
 pub const WALK_TILE: u64 = 0x1_0000;
 /// node offsets and parent pointers further than this from a structure's base are not followed
 const WALK_SPAN: u64 = 2 << 30;
-/// tiles a walk keeps read (128 MiB): oldest tile is evicted FIFO with buffer reuse on overflow
-const WALK_CACHE: usize = 2048;
+/// tiles a walk keeps read under low host RAM (< 1 GiB available, or unknown): 64 MiB
+pub const WALK_CACHE_LOW_RAM: usize = 1024;
+/// tiles a walk keeps read when host RAM has >= 1 GiB available: 128 MiB
+pub const WALK_CACHE_HIGH_RAM: usize = 2048;
+/// host available physical RAM threshold (MiB) above which walk cache uses `WALK_CACHE_HIGH_RAM`
+const WALK_CACHE_HIGH_RAM_MIN_AVAIL_MB: u64 = 1024;
 /// root ids followed into one bottom level (besides its header's)
 const WALK_ROOTS: usize = 8;
+
+/// Peak live tile-buffer bytes held by any BVH walk cache across walks.
+static WALK_CACHE_PEAK_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Choose bounded FIFO walk tile cache capacity based on host available physical RAM (MiB).
+/// Fails closed to the conservative 64 MiB (`WALK_CACHE_LOW_RAM`) cap whenever `avail_mb` is
+/// unavailable (`None`) or strictly below 1024 MiB (1 GiB).
+pub const fn walk_cache_cap_for_avail_mb(avail_mb: Option<u64>) -> usize {
+    match avail_mb {
+        Some(mb) if mb >= WALK_CACHE_HIGH_RAM_MIN_AVAIL_MB => WALK_CACHE_HIGH_RAM,
+        _ => WALK_CACHE_LOW_RAM,
+    }
+}
+
+/// Peak live bytes held in the BVH walk tile cache across walks.
+pub fn walk_cache_peak_bytes() -> u64 {
+    WALK_CACHE_PEAK_BYTES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub fn reset_walk_cache_peak_for_test() {
+    WALK_CACHE_PEAK_BYTES.store(0, std::sync::atomic::Ordering::Release);
+}
+
+#[inline]
+fn record_walk_cache_peak(live_bytes: u64) {
+    if live_bytes > WALK_CACHE_PEAK_BYTES.load(std::sync::atomic::Ordering::Relaxed) {
+        WALK_CACHE_PEAK_BYTES.fetch_max(live_bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+}
 
 /// How far a walk of the title's structures goes: it reads memory the title may be writing.
 #[derive(Clone, Copy, Debug)]
@@ -519,6 +553,7 @@ struct Mem<'r> {
     tiles: std::collections::HashMap<u64, Option<Box<[u8]>>>,
     ring: std::collections::VecDeque<u64>,
     cache_cap: usize,
+    live_tile_bufs: usize,
     bytes: u64,
     nodes: u64,
     lim: Limits,
@@ -527,7 +562,29 @@ struct Mem<'r> {
 /// a read refused: `Err(true)` the byte cap, `Err(false)` memory that cannot be read
 type Got = Result<(), bool>;
 
-impl Mem<'_> {
+impl<'r> Mem<'r> {
+    fn with_cap(
+        read: &'r mut dyn FnMut(u64, &mut [u8]) -> bool,
+        lim: Limits,
+        cache_cap: usize,
+    ) -> Self {
+        Self {
+            read,
+            tiles: Default::default(),
+            ring: Default::default(),
+            cache_cap: cache_cap.max(1),
+            live_tile_bufs: 0,
+            bytes: 0,
+            nodes: 0,
+            lim,
+        }
+    }
+
+    fn new(read: &'r mut dyn FnMut(u64, &mut [u8]) -> bool, lim: Limits) -> Self {
+        let cap = walk_cache_cap_for_avail_mb(crate::ram_telemetry::cached_avail_phys_mb());
+        Self::with_cap(read, lim, cap)
+    }
+
     fn get(&mut self, at: u64, out: &mut [u8]) -> Got {
         let end = at.checked_add(out.len() as u64).ok_or(false)?;
         let mut p = at;
@@ -544,17 +601,25 @@ impl Mem<'_> {
                 while self.tiles.len() >= cap {
                     if let Some(oldest) = self.ring.pop_front() {
                         if let Some(Some(buf)) = self.tiles.remove(&oldest) {
+                            self.live_tile_bufs = self.live_tile_bufs.saturating_sub(1);
                             recycled = Some(buf);
                         }
                     } else {
                         self.tiles.clear();
+                        self.live_tile_bufs = 0;
                         break;
                     }
                 }
                 self.bytes += WALK_TILE;
                 let mut b = recycled.unwrap_or_else(|| vec![0u8; WALK_TILE as usize].into_boxed_slice());
                 let whole = t.checked_add(WALK_TILE).is_some() && (self.read)(t, &mut b);
-                self.tiles.insert(t, whole.then_some(b));
+                if whole {
+                    self.tiles.insert(t, Some(b));
+                    self.live_tile_bufs += 1;
+                    record_walk_cache_peak((self.live_tile_bufs as u64).saturating_mul(WALK_TILE));
+                } else {
+                    self.tiles.insert(t, None);
+                }
                 self.ring.push_back(t);
             }
             match &self.tiles[&t] {
@@ -723,15 +788,7 @@ fn walk(mem: &mut Mem, base: u64, roots: &[u32], top: bool, found: &mut Vec<(u64
 /// of them cannot be read). A bottom level is walked when `walk(address)` says so (one known
 /// already need not be). Never more than `lim`; what was left out is in the `cut`s.
 pub fn walk_scene(read: &mut dyn FnMut(u64, &mut [u8]) -> bool, base: u64, lim: &Limits, walk_bottom: &mut dyn FnMut(u64) -> bool) -> Scene {
-    let mut mem = Mem {
-        read,
-        tiles: Default::default(),
-        ring: Default::default(),
-        cache_cap: WALK_CACHE,
-        bytes: 0,
-        nodes: 0,
-        lim: *lim,
-    };
+    let mut mem = Mem::new(read, *lim);
     let mut found = Vec::new();
     let top = walk(&mut mem, base, &[], true, &mut found);
     let mut s = Scene { cut: top.cut, cut_info: top.cut_info, top, ..Default::default() };
@@ -892,15 +949,7 @@ mod walk_hardening_tests {
             out.fill((idx + 1) as u8);
             true
         };
-        let mut mem = Mem {
-            read: &mut reader,
-            tiles: Default::default(),
-            ring: Default::default(),
-            cache_cap: 2,
-            bytes: 0,
-            nodes: 0,
-            lim: Limits::default(),
-        };
+        let mut mem = Mem::with_cap(&mut reader, Limits::default(), 2);
         let mut buf = [0u8; 4];
 
         assert_eq!(mem.get(T0, &mut buf), Ok(()));
@@ -912,6 +961,7 @@ mod walk_hardening_tests {
         assert_eq!(buf, [3; 4]);
         assert_eq!(mem.tiles.len(), 2);
         assert_eq!(mem.ring.len(), 2);
+        assert_eq!(mem.live_tile_bufs, 2);
 
         // Re-reading T1 and T2 must hit cache (zero extra reads).
         assert_eq!(mem.get(T1 + 64, &mut buf), Ok(()));
@@ -926,5 +976,76 @@ mod walk_hardening_tests {
         assert_eq!(mem.get(T2 + 128, &mut buf), Ok(()));
         assert_eq!(buf, [3; 4]);
         assert_eq!(counts(), [2, 1, 1]);
+    }
+
+    #[test]
+    fn walk_cache_cap_adapts_to_avail_ram_and_fails_closed_below_1gib() {
+        assert_eq!(WALK_CACHE_LOW_RAM, 1024);
+        assert_eq!(WALK_CACHE_HIGH_RAM, 2048);
+        assert_eq!(walk_cache_cap_for_avail_mb(None), WALK_CACHE_LOW_RAM);
+        assert_eq!(walk_cache_cap_for_avail_mb(Some(0)), WALK_CACHE_LOW_RAM);
+        assert_eq!(walk_cache_cap_for_avail_mb(Some(512)), WALK_CACHE_LOW_RAM);
+        assert_eq!(walk_cache_cap_for_avail_mb(Some(1023)), WALK_CACHE_LOW_RAM);
+        assert_eq!(walk_cache_cap_for_avail_mb(Some(1024)), WALK_CACHE_HIGH_RAM);
+        assert_eq!(walk_cache_cap_for_avail_mb(Some(4096)), WALK_CACHE_HIGH_RAM);
+        assert_eq!(walk_cache_cap_for_avail_mb(Some(u64::MAX)), WALK_CACHE_HIGH_RAM);
+    }
+
+    #[test]
+    fn walk_cache_peak_bytes_tracks_live_tile_high_watermark() {
+        const BASE: u64 = 0x40_0000;
+        const CAP_LARGE: usize = 12;
+        const CAP_SMALL: usize = 3;
+
+        reset_walk_cache_peak_for_test();
+
+        let mut reader = |a: u64, out: &mut [u8]| {
+            if a >= BASE && a < BASE + 20 * WALK_TILE {
+                let idx = ((a - BASE) / WALK_TILE) as u8;
+                out.fill(idx.wrapping_add(1));
+                true
+            } else {
+                false
+            }
+        };
+
+        let mut buf = [0u8; 4];
+        {
+            let mut mem = Mem::with_cap(&mut reader, Limits::default(), CAP_LARGE);
+            for i in 0..20u64 {
+                assert_eq!(mem.get(BASE + i * WALK_TILE, &mut buf), Ok(()));
+                assert_eq!(buf, [(i as u8).wrapping_add(1); 4]);
+                assert!(mem.live_tile_bufs <= CAP_LARGE);
+            }
+            assert_eq!(mem.tiles.len(), CAP_LARGE);
+            assert_eq!(mem.live_tile_bufs, CAP_LARGE);
+        }
+        let peak_after_large = walk_cache_peak_bytes();
+        assert!(
+            peak_after_large >= (CAP_LARGE as u64) * WALK_TILE,
+            "peak bytes ({peak_after_large}) must reflect at least {CAP_LARGE} live tiles"
+        );
+
+        // Subsequent smaller walk must stay capped and never reduce the monotonic peak high-watermark.
+        {
+            let mut mem_small = Mem::with_cap(&mut reader, Limits::default(), CAP_SMALL);
+            for i in 0..6u64 {
+                assert_eq!(mem_small.get(BASE + i * WALK_TILE, &mut buf), Ok(()));
+            }
+            assert_eq!(mem_small.tiles.len(), CAP_SMALL);
+            assert_eq!(mem_small.live_tile_bufs, CAP_SMALL);
+        }
+        assert!(
+            walk_cache_peak_bytes() >= peak_after_large,
+            "walk_cache_peak_bytes must remain a monotonic high-watermark across walks"
+        );
+
+        // `Mem::new` selects one of the two adaptive caps based on cached host available RAM.
+        let mem_auto = Mem::new(&mut reader, Limits::default());
+        assert!(
+            mem_auto.cache_cap == WALK_CACHE_LOW_RAM || mem_auto.cache_cap == WALK_CACHE_HIGH_RAM,
+            "unexpected adaptive cache_cap: {}",
+            mem_auto.cache_cap
+        );
     }
 }

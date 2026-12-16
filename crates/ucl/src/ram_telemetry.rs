@@ -177,6 +177,7 @@ pub(crate) const DEFAULT_L0_SPILL_COMMIT_PCT: u64 = 92;
 const L0_SPILL_HOST_CACHE_TTL: Duration = Duration::from_millis(250);
 
 static CACHED_HOST_COMMIT_PCT: Mutex<Option<(Instant, Option<u64>)>> = Mutex::new(None);
+static CACHED_AVAIL_PHYS_MB: Mutex<Option<(Instant, Option<u64>)>> = Mutex::new(None);
 
 #[cfg(test)]
 thread_local! {
@@ -275,6 +276,29 @@ pub(crate) fn cached_host_commit_used_pct() -> Option<u64> {
     let mut g = CACHED_HOST_COMMIT_PCT.lock().unwrap_or_else(|e| e.into_inner());
     *g = Some((now, fresh));
     fresh
+}
+
+fn update_cached_avail_phys_mb(avail_phys_bytes: Option<u64>, now: Instant) -> Option<u64> {
+    let mb = avail_phys_bytes.map(|b| b >> 20);
+    let mut g = CACHED_AVAIL_PHYS_MB.lock().unwrap_or_else(|e| e.into_inner());
+    *g = Some((now, mb));
+    mb
+}
+
+/// Cached (250 ms TTL) host available physical RAM in MiB (`GlobalMemoryStatusEx`).
+/// Returns `None` if the OS query fails or is unavailable on the platform.
+pub(crate) fn cached_avail_phys_mb() -> Option<u64> {
+    let now = Instant::now();
+    {
+        let g = CACHED_AVAIL_PHYS_MB.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, mb)) = *g {
+            if now.saturating_duration_since(at) < L0_SPILL_HOST_CACHE_TTL {
+                return mb;
+            }
+        }
+    }
+    let fresh = win32::query_host_memory_status().avail_phys_bytes;
+    update_cached_avail_phys_mb(fresh, now)
 }
 
 /// Unified strict host-pressure check (`avail_phys >= 1024 MiB` AND `commit_pct < 92%`) using a
@@ -1019,6 +1043,7 @@ impl SamplerState {
             dxcache_resident_peak_mb: dxcache.resident_peak_bytes.map(to_mb),
             l0_spill_bytes_total_mb: Some(to_mb(l0_spill_bytes_total())),
             l0_fallback_placed_mb: Some(to_mb(l0_fallback_placed_bytes_total())),
+            bvh_walk_cache_peak_mb: Some(to_mb(crate::gpu::bvh::walk_cache_peak_bytes())),
             top_owners,
         };
 
@@ -1262,6 +1287,7 @@ fn run_tick(state_lock: &Mutex<SamplerState>, tick: u64) {
 
     if do_paging || tick % PAGING_TICKS == 0 {
         let host_status = win32::query_host_memory_status();
+        let _ = update_cached_avail_phys_mb(host_status.avail_phys_bytes, Instant::now());
         let (sys_proc, pmc) = if do_paging {
             let pid = win32::current_pid();
             let sp = win32::query_system_process_info(pid);
@@ -1405,6 +1431,7 @@ fn flush_impl(reason: &str, final_shutdown: bool) {
 
     // Quick host + paging + subcount sample outside lock so shutdown never blocks on slow walks.
     let host_status = win32::query_host_memory_status();
+    let _ = update_cached_avail_phys_mb(host_status.avail_phys_bytes, Instant::now());
     let pid = win32::current_pid();
     let sp = win32::query_system_process_info(pid);
     let pmc = win32::query_current_process_memory(sp.and_then(|s| s.working_set_private_bytes));

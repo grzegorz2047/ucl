@@ -138,9 +138,17 @@ struct Reg {
     /// Fail-closed sequence stamped if `in_flight_tiles` exceeds `IN_FLIGHT_TILES_CAP`.
     in_flight_overflow_seq: u64,
     /// Sorted, coalesced, padded CPU tile index spans `[start, end)` covering all registered
-    /// top/bottom BVH tiles while `active_walks > 0` so unrelated process-wide writes skip
-    /// `in_flight_tiles`. Cleared once `active_walks == 0`.
+    /// top/bottom BVH tiles while `active_walks > 0` (monotonically extended across concurrent
+    /// walks so no active walk's starting spans ever shrink) so unrelated process-wide writes
+    /// skip `in_flight_tiles`. Cleared once `active_walks == 0`.
     bvh_tile_spans: Vec<(u64, u64)>,
+    /// Monotonic sequence incremented whenever `mark_written` skips a dirty tile outside
+    /// `bvh_tile_spans` while `active_walks > 0` so warm walks discovering a brand-new
+    /// out-of-span BLAS/tile can detect mid-walk writes without overflowing `in_flight_tiles`.
+    in_flight_filtered_writes: u64,
+    /// Per-walking-top snapshot captured at `begin_walk`: `(in_flight_filtered_writes, bvh_tile_spans)`.
+    /// Removed on `finish_walk_checked` / `abort_walk` (and cleared once `active_walks == 0`).
+    walk_start_state: HashMap<u64, (u64, Vec<(u64, u64)>)>,
     /// Top VAs for which the one-shot max-backoff diagnostic warning has already been logged
     /// since the last `retry_shift = 0` reset or forward walk progress.
     max_backoff_logged: HashSet<u64>,
@@ -653,23 +661,30 @@ fn subtract_tile_runs(after: &[(u64, u64)], before: &[(u64, u64)]) -> Vec<(u64, 
     out
 }
 
-fn rebuild_bvh_tile_spans(r: &mut Reg) {
-    r.bvh_tile_spans.clear();
+fn extend_bvh_tile_spans(r: &mut Reg) {
     if r.watch.is_empty() {
         return;
     }
-    let mut tiles: Vec<u64> = r.watch.keys().copied().collect();
-    tiles.sort_unstable();
-    for tile in tiles {
+    let mut spans = std::mem::take(&mut r.bvh_tile_spans);
+    spans.reserve(r.watch.len());
+    for &tile in r.watch.keys() {
         let lo = tile.saturating_sub(BVH_SPAN_PAD_TILES);
         let hi = tile.saturating_add(1).saturating_add(BVH_SPAN_PAD_TILES);
-        match r.bvh_tile_spans.last_mut() {
-            Some((_, prev_hi)) if lo <= *prev_hi => {
-                *prev_hi = (*prev_hi).max(hi);
-            }
-            _ => r.bvh_tile_spans.push((lo, hi)),
+        spans.push((lo, hi));
+    }
+    spans.sort_unstable();
+    let mut write = 0usize;
+    for read in 1..spans.len() {
+        let (lo, hi) = spans[read];
+        if lo <= spans[write].1 {
+            spans[write].1 = spans[write].1.max(hi);
+        } else {
+            write += 1;
+            spans[write] = (lo, hi);
         }
     }
+    spans.truncate(write + 1);
+    r.bvh_tile_spans = spans;
 }
 
 #[inline]
@@ -920,22 +935,26 @@ fn mark_written(r: &mut Reg, dirty: &[usize], page: u64) {
             .iter()
             .any(|t| t.walking && t.tiles.is_empty() && t.referenced.is_empty());
     let mut any_dirty_tile = false;
+    let mut any_filtered_tile = false;
     let next_seq = r.writes.wrapping_add(1);
     for &a in dirty {
         for t in a as u64 / TILE..=(a as u64 + page.max(1) - 1) / TILE {
             if t != last {
                 last = t;
                 let watched = r.watch.get(&t);
-                if track_in_flight
-                    && (watched.is_some()
+                if track_in_flight {
+                    if watched.is_some()
                         || track_unfiltered_cold
-                        || overlaps_tile_spans(&r.bvh_tile_spans, t))
-                {
-                    any_dirty_tile = true;
-                    if r.in_flight_tiles.contains_key(&t) || r.in_flight_tiles.len() < IN_FLIGHT_TILES_CAP {
-                        r.in_flight_tiles.insert(t, next_seq);
+                        || overlaps_tile_spans(&r.bvh_tile_spans, t)
+                    {
+                        any_dirty_tile = true;
+                        if r.in_flight_tiles.contains_key(&t) || r.in_flight_tiles.len() < IN_FLIGHT_TILES_CAP {
+                            r.in_flight_tiles.insert(t, next_seq);
+                        } else {
+                            r.in_flight_overflow_seq = next_seq;
+                        }
                     } else {
-                        r.in_flight_overflow_seq = next_seq;
+                        any_filtered_tile = true;
                     }
                 }
                 if let Some(ks) = watched {
@@ -943,6 +962,9 @@ fn mark_written(r: &mut Reg, dirty: &[usize], page: u64) {
                 }
             }
         }
+    }
+    if any_filtered_tile {
+        r.in_flight_filtered_writes = r.in_flight_filtered_writes.wrapping_add(1);
     }
     keys.sort_unstable();
     keys.dedup();
@@ -1022,7 +1044,10 @@ fn begin_walk(r: &mut Reg, va: u64) -> Option<(u64, u64)> {
         r.active_walks = r.active_walks.saturating_add(1);
         (r.frame, r.writes)
     };
-    rebuild_bvh_tile_spans(r);
+    extend_bvh_tile_spans(r);
+    let filtered_writes = r.in_flight_filtered_writes;
+    let start_spans = r.bvh_tile_spans.clone();
+    r.walk_start_state.insert(va, (filtered_writes, start_spans));
     Some((frame, writes))
 }
 
@@ -1046,12 +1071,14 @@ fn end_active_walk(r: &mut Reg) {
         r.in_flight_tops.clear();
         r.in_flight_bottoms.clear();
         r.bvh_tile_spans.clear();
+        r.walk_start_state.clear();
     } else {
-        rebuild_bvh_tile_spans(r);
+        extend_bvh_tile_spans(r);
     }
 }
 
 fn abort_walk(r: &mut Reg, va: u64) {
+    r.walk_start_state.remove(&va);
     if let Some(t) = r.tops.iter_mut().find(|t| t.va == va) {
         t.walking = false;
         t.stale = true;
@@ -1110,6 +1137,7 @@ fn finish_walk_checked(
     tiles: &mut Vec<(u64, u64)>,
     bottoms_cap: usize,
 ) -> (u64, u64, bool, Option<TopTelemetry>) {
+    let walk_start = r.walk_start_state.remove(&va);
     match gen_change {
         GenChange::VaRemap => {
             // Actual GPU-view VA remap mid-walk: do NOT publish torn/remapped tiles and do NOT
@@ -1234,12 +1262,23 @@ fn finish_walk_checked(
 
     // Per-TLAS / shared-BLAS / newly-discovered-tile write invalidation since `begin_walk`:
     // unrelated writes to other TLASes or unreferenced BLASes do NOT mark this walk stale.
+    // If any out-of-span write was filtered during a warm walk, newly discovered tiles outside
+    // `start_spans` cannot rely on `in_flight_tiles` alone: publish them immediately while
+    // keeping `stale = true` for one fast rewalk once their tiles are registered in `watch`.
     let overflow = seq_after(r.in_flight_overflow_seq, writes);
+    let (filtered_writes_occurred, start_spans) = match walk_start {
+        Some((start_filtered, spans)) => (
+            seq_after(r.in_flight_filtered_writes, start_filtered),
+            spans,
+        ),
+        None => (false, Vec::new()),
+    };
     let top_dirty_flag = r.tops.iter().find(|t| t.va == va).is_some_and(|t| t.dirty_write);
     let top_in_flight_hit = r.in_flight_tops.get(&va).is_some_and(|&seq| seq_after(seq, writes));
-    let top_tile_hit = top_cpu
-        .iter()
-        .any(|tile| r.in_flight_tiles.get(tile).is_some_and(|&seq| seq_after(seq, writes)));
+    let top_tile_hit = top_cpu.iter().any(|tile| {
+        r.in_flight_tiles.get(tile).is_some_and(|&seq| seq_after(seq, writes))
+            || (filtered_writes_occurred && !overlaps_tile_spans(&start_spans, *tile))
+    });
     let top_missed = overflow || top_dirty_flag || top_in_flight_hit || top_tile_hit;
 
     let bottoms_missed: Vec<bool> = s
@@ -1249,9 +1288,10 @@ fn finish_walk_checked(
         .map(|(b, b_cpu)| {
             overflow
                 || r.in_flight_bottoms.get(&b.base).is_some_and(|&seq| seq_after(seq, writes))
-                || b_cpu
-                    .iter()
-                    .any(|tile| r.in_flight_tiles.get(tile).is_some_and(|&seq| seq_after(seq, writes)))
+                || b_cpu.iter().any(|tile| {
+                    r.in_flight_tiles.get(tile).is_some_and(|&seq| seq_after(seq, writes))
+                        || (filtered_writes_occurred && !overlaps_tile_spans(&start_spans, *tile))
+                })
         })
         .collect();
     let ref_bottom_missed = overflow
@@ -3076,5 +3116,178 @@ mod bg_walk_tests {
             assert!(inv2, "write to newly discovered adjacent BLAS tile must invalidate");
             assert_eq!(delta, vec![(BLAS_1_TILE1, TILE)]);
         }
+    }
+
+    #[test]
+    fn warm_walk_newly_discovered_far_blas_write_mid_walk_stays_stale_and_rewalks() {
+        const TLAS_A: u64 = 0x3800_0000;
+        const BLAS_OLD: u64 = 0x4800_0000;
+        const BLAS_FAR: u64 = 0x3_0000_0000; // >10 GiB away, far outside old `bvh_tile_spans`
+        const BLAS_FAR_TILE1: u64 = BLAS_FAR + TILE;
+        const BLAS_FAR2: u64 = 0x4_0000_0000;
+
+        let blas_old = bvh::build(&[[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]], 0);
+        let mut blas_old_mem = blas_old.data.clone();
+        blas_old_mem.resize(TILE as usize, 0);
+
+        let (mut blas_far_t0, blas_far_t1, blas_far_root) = build_two_tile_blas();
+        let leaf0_id = ((bvh::HEADER_BYTES + 128) / 8) as u32;
+        let leaf1_id = (TILE / 8) as u32;
+        // Start BLAS_FAR with 1 tile (leaf0 only); mid-walk CPU write will expand it to leaf1 (tile 1).
+        put_u32(
+            &mut blas_far_t0,
+            bvh::HEADER_BYTES,
+            &[leaf0_id, bvh::INVALID, bvh::INVALID, bvh::INVALID],
+        );
+
+        let blas_far2 = bvh::build(&[[[2.0, 0.0, 0.0], [3.0, 0.0, 0.0], [2.0, 1.0, 0.0]]], 0);
+        let mut blas_far2_mem = blas_far2.data.clone();
+        blas_far2_mem.resize(TILE as usize, 0);
+
+        let mut tlas_mem =
+            build_tlas_two_blases((BLAS_OLD, blas_old.root), (BLAS_FAR, blas_far_root));
+        let inst0_id = ((bvh::HEADER_BYTES + 128) / 8) as u32 | bvh::INSTANCE;
+        let inst1_id = ((bvh::HEADER_BYTES + 256) / 8) as u32 | bvh::INSTANCE;
+        let inst2_off = bvh::HEADER_BYTES + 384;
+        let inst2_id = (inst2_off / 8) as u32 | bvh::INSTANCE;
+        put_u32(&mut tlas_mem, inst2_off + 56, &[blas_far2.root, (BLAS_FAR2 >> 8) as u32]);
+        // Start TLAS referencing ONLY BLAS_OLD.
+        put_u32(
+            &mut tlas_mem,
+            bvh::HEADER_BYTES,
+            &[inst0_id, bvh::INVALID, bvh::INVALID, bvh::INVALID],
+        );
+
+        let try_region = |a: u64, out: &mut [u8], base: u64, data: &[u8]| {
+            if a >= base && a + out.len() as u64 <= base + data.len() as u64 {
+                out.copy_from_slice(&data[(a - base) as usize..][..out.len()]);
+                true
+            } else {
+                false
+            }
+        };
+
+        let mut r = Reg::default();
+        // 1. Initial walk establishes warm coverage for TLAS_A -> BLAS_OLD.
+        {
+            let mut read = |a: u64, out: &mut [u8]| {
+                try_region(a, out, TLAS_A, &tlas_mem) || try_region(a, out, BLAS_OLD, &blas_old_mem)
+            };
+            let (_, inv0) = walk_with_mid_hook(&mut r, TLAS_A, (1, 1), (1, 1), &mut read, |_| {});
+            assert!(!inv0);
+        }
+        assert!(!r.tops[0].stale);
+        assert_eq!(r.tops[0].referenced, vec![BLAS_OLD]);
+        assert!(!r.bottoms.contains_key(&BLAS_FAR));
+
+        // 2. Warm walk discovers brand-new BLAS_FAR far outside all old `bvh_tile_spans`;
+        //    a CPU write hits BLAS_FAR after worker read and before publish (unchanged VA mapping).
+        put_u32(
+            &mut tlas_mem,
+            bvh::HEADER_BYTES,
+            &[inst0_id, inst1_id, bvh::INVALID, bvh::INVALID],
+        );
+        mark_written(&mut r, &[TLAS_A as usize], 0x1000);
+        let mut far_outside_spans = false;
+        let mut mid_in_flight_len = usize::MAX;
+        let mut mid_overflow = u64::MAX;
+        {
+            let mut read = |a: u64, out: &mut [u8]| {
+                try_region(a, out, TLAS_A, &tlas_mem)
+                    || try_region(a, out, BLAS_OLD, &blas_old_mem)
+                    || try_region(a, out, BLAS_FAR, &blas_far_t0)
+            };
+            let (delta2, inv2) =
+                walk_with_mid_hook(&mut r, TLAS_A, (1, 1), (1, 1), &mut read, |reg| {
+                    far_outside_spans = !reg.watch.contains_key(&(BLAS_FAR / TILE))
+                        && !overlaps_tile_spans(&reg.bvh_tile_spans, BLAS_FAR / TILE);
+                    mark_written(reg, &[BLAS_FAR as usize], 0x1000);
+                    mid_in_flight_len = reg.in_flight_tiles.len();
+                    mid_overflow = reg.in_flight_overflow_seq;
+                });
+            assert!(far_outside_spans, "BLAS_FAR must lie outside prior bvh_tile_spans");
+            assert_eq!(mid_in_flight_len, 0, "out-of-span write must not populate in_flight_tiles");
+            assert_eq!(mid_overflow, 0, "out-of-span write must not trip in_flight_overflow_seq");
+            // (a) Newly discovered BLAS_FAR tile 0 IS published immediately.
+            assert!(
+                covers_tile(&delta2, BLAS_FAR),
+                "newly discovered BLAS_FAR tile must be published immediately: {delta2:x?}"
+            );
+            assert!(
+                !covers_tile(&delta2, TLAS_A) && !covers_tile(&delta2, BLAS_OLD),
+                "must publish only newly added delta: {delta2:x?}"
+            );
+            // (b) `stale` remains true (NOT marked fresh) so a follow-up rewalk captures the write.
+            assert!(inv2, "mid-walk write to newly discovered far BLAS must invalidate");
+        }
+        assert!(
+            r.bottoms[&BLAS_FAR].stale && r.bottoms[&BLAS_FAR].dirty_write,
+            "newly discovered far BLAS must stay stale after mid-walk write"
+        );
+        assert!(
+            r.tops[0].stale && r.tops[0].dirty_write,
+            "top referencing newly discovered far BLAS must stay stale"
+        );
+        assert!(
+            r.watch.contains_key(&(BLAS_FAR / TILE)),
+            "newly discovered far BLAS must now be registered in watch"
+        );
+        assert_eq!(due(&mut r), vec![TLAS_A], "rewalk must be scheduled immediately");
+
+        // 3. Apply the CPU mutation that expanded BLAS_FAR to tile 1, then run the rewalk:
+        //    BLAS_FAR is now covered by `bvh_tile_spans`, the rewalk captures both tiles, and
+        //    `stale` clears cleanly.
+        put_u32(
+            &mut blas_far_t0,
+            bvh::HEADER_BYTES,
+            &[leaf0_id, leaf1_id, bvh::INVALID, bvh::INVALID],
+        );
+        let mut far_now_in_spans = false;
+        {
+            let mut read = |a: u64, out: &mut [u8]| {
+                try_region(a, out, TLAS_A, &tlas_mem)
+                    || try_region(a, out, BLAS_OLD, &blas_old_mem)
+                    || try_region(a, out, BLAS_FAR, &blas_far_t0)
+                    || try_region(a, out, BLAS_FAR_TILE1, &blas_far_t1)
+            };
+            let (tiles3, inv3) =
+                walk_with_mid_hook(&mut r, TLAS_A, (1, 1), (1, 1), &mut read, |reg| {
+                    far_now_in_spans = overlaps_tile_spans(&reg.bvh_tile_spans, BLAS_FAR / TILE);
+                });
+            assert!(far_now_in_spans, "rewalk must now cover BLAS_FAR in bvh_tile_spans");
+            assert!(!inv3, "clean rewalk must succeed without invalidation");
+            assert!(
+                covers_tile(&tiles3, BLAS_FAR) && covers_tile(&tiles3, BLAS_FAR_TILE1),
+                "rewalk must publish updated 2-tile BLAS_FAR coverage: {tiles3:x?}"
+            );
+        }
+        assert_eq!(r.bottoms[&BLAS_FAR].tiles, vec![(BLAS_FAR, 2 * TILE)]);
+        assert_eq!(r.bottoms[&BLAS_FAR].nodes, 3);
+        assert!(!r.bottoms[&BLAS_FAR].stale && !r.bottoms[&BLAS_FAR].dirty_write);
+        assert!(!r.tops[0].stale && !r.tops[0].dirty_write);
+        assert!(due(&mut r).is_empty(), "clean top needs no further rewalk");
+
+        // 4. Discovering another far BLAS (`BLAS_FAR2`) with ZERO mid-walk writes commits fresh
+        //    immediately on the first walk (no unnecessary rewalk).
+        put_u32(
+            &mut tlas_mem,
+            bvh::HEADER_BYTES,
+            &[inst0_id, inst1_id, inst2_id, bvh::INVALID],
+        );
+        mark_written(&mut r, &[TLAS_A as usize], 0x1000);
+        {
+            let mut read = |a: u64, out: &mut [u8]| {
+                try_region(a, out, TLAS_A, &tlas_mem)
+                    || try_region(a, out, BLAS_OLD, &blas_old_mem)
+                    || try_region(a, out, BLAS_FAR, &blas_far_t0)
+                    || try_region(a, out, BLAS_FAR_TILE1, &blas_far_t1)
+                    || try_region(a, out, BLAS_FAR2, &blas_far2_mem)
+            };
+            let (tiles4, inv4) = walk_with_mid_hook(&mut r, TLAS_A, (1, 1), (1, 1), &mut read, |_| {});
+            assert!(!inv4, "far BLAS discovered with zero mid-walk writes must commit clean");
+            assert!(covers_tile(&tiles4, BLAS_FAR2));
+        }
+        assert!(!r.bottoms[&BLAS_FAR2].stale && !r.bottoms[&BLAS_FAR2].dirty_write);
+        assert!(!r.tops[0].stale && !r.tops[0].dirty_write);
     }
 }
