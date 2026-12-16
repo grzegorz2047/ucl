@@ -74,6 +74,7 @@ pub(super) fn preload_headroom_ok_with_hysteresis(
 
 /// Pure headroom predicate for speculative `UCL_PSO_AHEAD` backlog builds aligned with the same
 /// `768/1024 MiB` + `4/5 GiB` hysteresis latch and commit ceilings.
+#[cfg(test)]
 pub(super) fn ahead_headroom_ok_with_hysteresis(
     ram_throttled: bool,
     avail_phys: Option<u64>,
@@ -82,6 +83,56 @@ pub(super) fn ahead_headroom_ok_with_hysteresis(
 ) -> bool {
     preload_headroom_ok_with_hysteresis(
         ram_throttled,
+        avail_phys,
+        commit_used,
+        commit_limit,
+        AHEAD_MIN_AVAIL_PHYS,
+    )
+}
+
+/// Pure headroom predicate for ranked PSO preloads combining RAM/VRAM hysteresis (`ram_throttled`),
+/// active pipeline pressure eviction (`pressure_evicting` + `eviction_avail_enter_bytes`), system
+/// commit ceilings, and physical RAM floor:
+/// - Denies immediately whenever `pressure_evicting` is `true` (including local-VRAM-only pressure
+///   and inside the host-RAM eviction hysteresis band where `avail_phys` is still recovering).
+/// - Otherwise enforces `min_avail_phys.max(eviction_avail_enter_bytes.unwrap_or(0))` so active
+///   eviction policy never races speculative preloads between 2 s pressure turns.
+pub(super) fn preload_headroom_ok_with_policy(
+    ram_throttled: bool,
+    pressure_evicting: bool,
+    eviction_avail_enter_bytes: Option<u64>,
+    avail_phys: Option<u64>,
+    commit_used: u64,
+    commit_limit: u64,
+    min_avail_phys: u64,
+) -> bool {
+    if pressure_evicting {
+        return false;
+    }
+    let effective_min_avail = min_avail_phys.max(eviction_avail_enter_bytes.unwrap_or(0));
+    preload_headroom_ok_with_hysteresis(
+        ram_throttled,
+        avail_phys,
+        commit_used,
+        commit_limit,
+        effective_min_avail,
+    )
+}
+
+/// Pure headroom predicate for speculative `UCL_PSO_AHEAD` backlog builds combining RAM/VRAM
+/// hysteresis and active pipeline pressure eviction policy.
+pub(super) fn ahead_headroom_ok_with_policy(
+    ram_throttled: bool,
+    pressure_evicting: bool,
+    eviction_avail_enter_bytes: Option<u64>,
+    avail_phys: Option<u64>,
+    commit_used: u64,
+    commit_limit: u64,
+) -> bool {
+    preload_headroom_ok_with_policy(
+        ram_throttled,
+        pressure_evicting,
+        eviction_avail_enter_bytes,
         avail_phys,
         commit_used,
         commit_limit,
@@ -151,6 +202,10 @@ pub(super) fn preload_memory_headroom_ok() -> bool {
     if FORCE_PRELOAD_HEADROOM_OFF.load(Ordering::SeqCst) {
         return false;
     }
+    let pressure_evicting = super::pressure_evicting_active();
+    if pressure_evicting {
+        return false;
+    }
     if cfg!(test) {
         return true;
     }
@@ -158,29 +213,57 @@ pub(super) fn preload_memory_headroom_ok() -> bool {
         Some(custom) => (super::super::vram::hard_reclaim_active(), custom),
         None => (super::super::real::cached_blob_ram_throttled(), PRELOAD_MIN_AVAIL_PHYS),
     };
+    let eviction_enter = super::eviction_avail_enter_bytes();
     match cached_host_memory() {
-        Some((avail_phys, commit_used, commit_limit)) => preload_headroom_ok_with_hysteresis(
+        Some((avail_phys, commit_used, commit_limit)) => preload_headroom_ok_with_policy(
             ram_throttled,
+            pressure_evicting,
+            eviction_enter,
             Some(avail_phys),
             commit_used,
             commit_limit,
             min_avail,
         ),
-        None => !ram_throttled,
+        None => preload_headroom_ok_with_policy(
+            ram_throttled,
+            pressure_evicting,
+            eviction_enter,
+            None,
+            0,
+            0,
+            min_avail,
+        ),
     }
 }
 
 /// Whether live host RAM and system commit headroom allow speculative `UCL_PSO_AHEAD` backlog builds.
 pub(super) fn ahead_phys_headroom_ok() -> bool {
+    let pressure_evicting = super::pressure_evicting_active();
+    if pressure_evicting {
+        return false;
+    }
     if cfg!(test) {
         return true;
     }
     let ram_throttled = super::super::real::cached_blob_ram_throttled();
+    let eviction_enter = super::eviction_avail_enter_bytes();
     match cached_host_memory() {
-        Some((avail_phys, commit_used, commit_limit)) => {
-            ahead_headroom_ok_with_hysteresis(ram_throttled, Some(avail_phys), commit_used, commit_limit)
-        }
-        None => !ram_throttled,
+        Some((avail_phys, commit_used, commit_limit)) => ahead_headroom_ok_with_policy(
+            ram_throttled,
+            pressure_evicting,
+            eviction_enter,
+            Some(avail_phys),
+            commit_used,
+            commit_limit,
+        ),
+        None => ahead_headroom_ok_with_policy(
+            ram_throttled,
+            pressure_evicting,
+            eviction_enter,
+            None,
+            0,
+            0,
+        ),
     }
 }
 

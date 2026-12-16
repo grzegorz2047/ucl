@@ -1647,3 +1647,548 @@ fn stall_suppression_preserves_never_used_grace_while_critical_emergency_bypasse
         "critical host emergency must bypass never-used grace"
     );
 }
+
+#[test]
+fn active_eviction_denies_speculative_preload_and_ahead_with_hysteresis_and_shadow_isolation() {
+    const MB: u64 = 1 << 20;
+    const GB: u64 = 1 << 30;
+    let commit_used = 12 * GB;
+    let commit_limit = 24 * GB;
+    let min_avail = used::PRELOAD_MIN_AVAIL_PHYS;
+
+    // Single-owner `UCL_PSO_EVICT_AVAIL_MB` parser clamping and policy-mode gating.
+    assert_eq!(parse_evict_avail_enter_mb(None), DEFAULT_EVICT_AVAIL_ENTER_MB);
+    assert_eq!(parse_evict_avail_enter_mb(Some("invalid")), DEFAULT_EVICT_AVAIL_ENTER_MB);
+    assert_eq!(parse_evict_avail_enter_mb(Some("128")), 256);
+    assert_eq!(parse_evict_avail_enter_mb(Some(" 4096 ")), 4096);
+    assert_eq!(parse_evict_avail_enter_mb(Some("99999")), 32768);
+    assert_eq!(eviction_avail_enter_bytes_for(None, 2048), None);
+    assert_eq!(eviction_avail_enter_bytes_for(Some(PressurePolicyMode::Shadow), 2048), None);
+    assert_eq!(
+        eviction_avail_enter_bytes_for(Some(PressurePolicyMode::Active), 2048),
+        Some(2048 * MB)
+    );
+
+    let active_enter = eviction_avail_enter_bytes_for(Some(PressurePolicyMode::Active), 2048);
+    let shadow_enter = eviction_avail_enter_bytes_for(Some(PressurePolicyMode::Shadow), 2048);
+
+    // Active eviction (`pressure_evicting = true`) denies BOTH preload and build-ahead even with
+    // healthy 1.5 GiB or 4 GiB available RAM (local-VRAM-only pressure or hysteresis band) or None.
+    for avail in [Some(1536 * MB), Some(4 * GB), None] {
+        assert!(
+            !used::preload_headroom_ok_with_policy(
+                false, true, active_enter, avail, commit_used, commit_limit, min_avail,
+            ),
+            "active eviction must deny preload admission for avail={avail:?}"
+        );
+        assert!(
+            !used::ahead_headroom_ok_with_policy(
+                false, true, active_enter, avail, commit_used, commit_limit,
+            ),
+            "active eviction must deny ahead admission for avail={avail:?}"
+        );
+    }
+    // Even with a lower explicit `min_avail_phys`, `pressure_evicting` and `active_enter` apply.
+    assert!(!used::preload_headroom_ok_with_policy(
+        false, true, active_enter, Some(4 * GB), commit_used, commit_limit, 512 * MB,
+    ));
+    assert!(!used::preload_headroom_ok_with_policy(
+        false, false, active_enter, Some(1536 * MB), commit_used, commit_limit, 1024 * MB,
+    ));
+    assert!(!used::preload_headroom_ok_with_policy(
+        false, false, active_enter, Some(2047 * MB), commit_used, commit_limit, min_avail,
+    ));
+    assert!(used::preload_headroom_ok_with_policy(
+        false, false, active_enter, Some(2048 * MB), commit_used, commit_limit, min_avail,
+    ));
+    assert!(!used::ahead_headroom_ok_with_policy(
+        false, false, active_enter, Some(1536 * MB), commit_used, commit_limit,
+    ));
+    assert!(used::ahead_headroom_ok_with_policy(
+        false, false, active_enter, Some(2048 * MB), commit_used, commit_limit,
+    ));
+    // Higher explicit `min_avail_phys` above `active_enter` remains honored.
+    assert!(!used::preload_headroom_ok_with_policy(
+        false, false, active_enter, Some(2500 * MB), commit_used, commit_limit, 3072 * MB,
+    ));
+    assert!(used::preload_headroom_ok_with_policy(
+        false, false, active_enter, Some(3072 * MB), commit_used, commit_limit, 3072 * MB,
+    ));
+
+    // Live admission gates observe `TestPressureEvictingGuard` before the test bypass.
+    assert!(!pressure_evicting_active());
+    assert!(used::preload_memory_headroom_ok());
+    assert!(used::ahead_phys_headroom_ok());
+    {
+        let _evicting = TestPressureEvictingGuard::set(true);
+        assert!(pressure_evicting_active());
+        assert!(!used::preload_memory_headroom_ok());
+        assert!(!used::ahead_phys_headroom_ok());
+        {
+            let _nested_off = TestPressureEvictingGuard::set(false);
+            assert!(!pressure_evicting_active());
+            assert!(used::preload_memory_headroom_ok());
+            assert!(used::ahead_phys_headroom_ok());
+        }
+        assert!(pressure_evicting_active());
+        assert!(!used::preload_memory_headroom_ok());
+        assert!(!used::ahead_phys_headroom_ok());
+    }
+    assert!(!pressure_evicting_active());
+    assert!(used::preload_memory_headroom_ok());
+    assert!(used::ahead_phys_headroom_ok());
+
+    // Hysteretic pause & resume driven by `PressureObserver` (host-RAM and local-VRAM-only),
+    // alongside Shadow (observation-only) isolation.
+    let make_observer = || {
+        let config = PressureAdmissionConfig {
+            enabled: true,
+            low_basis_points: 7_500,
+            high_basis_points: 9_000,
+            max_sample_age_turns: 0,
+            max_evictions_per_turn: 4,
+            ..Default::default()
+        };
+        let limits = EvictionSelectionLimits {
+            max_scan: 8,
+            max_select: 8,
+            min_unused_frames: 600,
+            min_resident_frames: 60,
+        };
+        let host_ram = HostRamPressureConfig {
+            enabled: true,
+            avail_phys_enter_bytes: 2048 * MB,
+            avail_phys_exit_bytes: 3072 * MB,
+            sys_commit_enter_bp: 8_500,
+            sys_commit_exit_bp: 7_500,
+        };
+        PressureObserver::new(config, limits).unwrap().with_host_ram(host_ram)
+    };
+    let mut active_obs = make_observer();
+    let mut shadow_obs = make_observer();
+    let queue = CandidateQueue::<Build, 4>::new();
+    let coordinator = RestorationCoordinator::<4, 4>::new(1).unwrap();
+    let active_flag = AtomicBool::new(false);
+    let shadow_flag = AtomicBool::new(false);
+
+    let step = |obs: &mut PressureObserver,
+                flag: &AtomicBool,
+                policy: PressurePolicyMode,
+                turn: u64,
+                vram_pct: u64,
+                avail_mb: u64| {
+        let host = Some(HostRamSample {
+            avail_phys: avail_mb * MB,
+            commit_used,
+            commit_limit,
+        });
+        let result = match policy {
+            PressurePolicyMode::Active => {
+                obs.evict_exact_batch_on(
+                    &queue, turn, turn * 10, turn * 2, Some(pressure_sample(turn, vram_pct)), host, &coordinator,
+                ).0
+            }
+            PressurePolicyMode::Shadow => obs.observe_exact_with_host_ram_on(
+                &queue, turn, turn * 10, turn * 2, Some(pressure_sample(turn, vram_pct)), host, &coordinator,
+            ),
+        };
+        update_pressure_evicting_flag(flag, Some(policy), result.mode);
+        result.mode
+    };
+
+    // Turn 1: host RAM dips to 1536 MiB (< 2048 MiB) -> Active enters Evicting & blocks preloads;
+    // Shadow observes Evicting but keeps `shadow_flag == false` and does NOT block preloads.
+    assert_eq!(step(&mut active_obs, &active_flag, PressurePolicyMode::Active, 1, 50, 1536), PressureMode::Evicting);
+    assert!(active_flag.load(Ordering::Acquire));
+    assert!(!used::preload_headroom_ok_with_policy(
+        false, active_flag.load(Ordering::Acquire), active_enter, Some(1536 * MB), commit_used, commit_limit, min_avail,
+    ));
+    assert!(!used::ahead_headroom_ok_with_policy(
+        false, active_flag.load(Ordering::Acquire), active_enter, Some(1536 * MB), commit_used, commit_limit,
+    ));
+    assert_eq!(step(&mut shadow_obs, &shadow_flag, PressurePolicyMode::Shadow, 1, 50, 1536), PressureMode::Evicting);
+    assert!(!shadow_flag.load(Ordering::Acquire), "shadow mode must never set active-eviction flag");
+    assert!(used::preload_headroom_ok_with_policy(
+        false, shadow_flag.load(Ordering::Acquire), shadow_enter, Some(1536 * MB), commit_used, commit_limit, min_avail,
+    ));
+    assert!(used::ahead_headroom_ok_with_policy(
+        false, shadow_flag.load(Ordering::Acquire), shadow_enter, Some(1536 * MB), commit_used, commit_limit,
+    ));
+
+    // Turn 2: host RAM rebounds to 2500 MiB (inside 2048..3072 MiB hysteresis band) -> stays
+    // `Evicting`, so speculative preloads and build-ahead stay denied.
+    assert_eq!(step(&mut active_obs, &active_flag, PressurePolicyMode::Active, 2, 50, 2500), PressureMode::Evicting);
+    assert!(active_flag.load(Ordering::Acquire));
+    assert!(!used::preload_headroom_ok_with_policy(
+        false, active_flag.load(Ordering::Acquire), active_enter, Some(2500 * MB), commit_used, commit_limit, min_avail,
+    ));
+    assert!(!used::ahead_headroom_ok_with_policy(
+        false, active_flag.load(Ordering::Acquire), active_enter, Some(2500 * MB), commit_used, commit_limit,
+    ));
+
+    // Turn 3: host RAM recovers above 3072 MiB (3200 MiB) -> exits `Evicting` to `Rehydrating`
+    // and resumes both speculative preload and build-ahead admission.
+    assert_eq!(step(&mut active_obs, &active_flag, PressurePolicyMode::Active, 3, 50, 3200), PressureMode::Rehydrating);
+    assert!(!active_flag.load(Ordering::Acquire));
+    assert_eq!(step(&mut shadow_obs, &shadow_flag, PressurePolicyMode::Shadow, 3, 50, 3200), PressureMode::Rehydrating);
+    assert!(!shadow_flag.load(Ordering::Acquire));
+    assert!(used::preload_headroom_ok_with_policy(
+        false, active_flag.load(Ordering::Acquire), active_enter, Some(3200 * MB), commit_used, commit_limit, min_avail,
+    ));
+    assert!(used::ahead_headroom_ok_with_policy(
+        false, active_flag.load(Ordering::Acquire), active_enter, Some(3200 * MB), commit_used, commit_limit,
+    ));
+
+    // Turn 4: after rehydration completes (`Idle`), admission stays allowed.
+    active_obs.admission.note_rehydration_complete();
+    assert_eq!(step(&mut active_obs, &active_flag, PressurePolicyMode::Active, 4, 50, 3200), PressureMode::Idle);
+    assert!(!active_flag.load(Ordering::Acquire));
+    assert!(used::preload_headroom_ok_with_policy(
+        false, active_flag.load(Ordering::Acquire), active_enter, Some(3200 * MB), commit_used, commit_limit, min_avail,
+    ));
+
+    // Turn 5: local-VRAM-only pressure (>= 90%) with healthy 4 GiB host RAM -> enters `Evicting`
+    // and denies speculative admission; Shadow still does not block admission.
+    assert_eq!(step(&mut active_obs, &active_flag, PressurePolicyMode::Active, 5, 92, 4096), PressureMode::Evicting);
+    assert!(active_flag.load(Ordering::Acquire));
+    assert!(!used::preload_headroom_ok_with_policy(
+        false, active_flag.load(Ordering::Acquire), active_enter, Some(4 * GB), commit_used, commit_limit, min_avail,
+    ));
+    assert!(!used::ahead_headroom_ok_with_policy(
+        false, active_flag.load(Ordering::Acquire), active_enter, Some(4 * GB), commit_used, commit_limit,
+    ));
+    assert_eq!(step(&mut shadow_obs, &shadow_flag, PressurePolicyMode::Shadow, 5, 92, 4096), PressureMode::Evicting);
+    assert!(!shadow_flag.load(Ordering::Acquire));
+    assert!(used::preload_headroom_ok_with_policy(
+        false, shadow_flag.load(Ordering::Acquire), shadow_enter, Some(4 * GB), commit_used, commit_limit, min_avail,
+    ));
+
+    // Turn 6: local VRAM in hysteresis band (80% between 75% and 90%) stays denied; Turn 7 at 70%
+    // exits `Evicting` and resumes admission.
+    assert_eq!(step(&mut active_obs, &active_flag, PressurePolicyMode::Active, 6, 80, 4096), PressureMode::Evicting);
+    assert!(active_flag.load(Ordering::Acquire));
+    assert!(!used::preload_headroom_ok_with_policy(
+        false, active_flag.load(Ordering::Acquire), active_enter, Some(4 * GB), commit_used, commit_limit, min_avail,
+    ));
+    assert_eq!(step(&mut active_obs, &active_flag, PressurePolicyMode::Active, 7, 70, 4096), PressureMode::Rehydrating);
+    assert!(!active_flag.load(Ordering::Acquire));
+    assert!(used::preload_headroom_ok_with_policy(
+        false, active_flag.load(Ordering::Acquire), active_enter, Some(4 * GB), commit_used, commit_limit, min_avail,
+    ));
+    assert!(used::ahead_headroom_ok_with_policy(
+        false, active_flag.load(Ordering::Acquire), active_enter, Some(4 * GB), commit_used, commit_limit,
+    ));
+}
+
+#[test]
+fn active_eviction_pauses_speculative_preloads_while_demand_promotion_and_restoration_complete() {
+    let make_build = |val: usize, runs: &Arc<AtomicUsize>| {
+        let runs = runs.clone();
+        Arc::new(Build::new(
+            Box::new(move || {
+                runs.fetch_add(1, Ordering::AcqRel);
+                val
+            }),
+            false,
+        ))
+    };
+
+    let runs_spec = Arc::new(AtomicUsize::new(0));
+    let runs_want = Arc::new(AtomicUsize::new(0));
+    let runs_wanted_pre = Arc::new(AtomicUsize::new(0));
+    let b_spec = make_build(0xA101, &runs_spec);
+    let b_want = make_build(0xA102, &runs_want);
+    let b_wanted_pre = make_build(0xA103, &runs_wanted_pre);
+
+    let paused = Mutex::new(PausedPreloads::default());
+    b_spec.sent.store(true, Ordering::SeqCst);
+    b_want.sent.store(true, Ordering::SeqCst);
+    assert_eq!(try_pause_preload_with(&b_spec, Some(20), &paused, 16, || {}), PauseOutcome::Paused);
+    assert_eq!(try_pause_preload_with(&b_want, Some(10), &paused, 16, || {}), PauseOutcome::Paused);
+    let iso_q = BuildQueue::new();
+
+    {
+        let _evicting = TestPressureEvictingGuard::set(true);
+        assert!(pressure_evicting_active());
+        assert!(!used::preload_memory_headroom_ok());
+        assert!(!used::ahead_phys_headroom_ok());
+
+        // Speculative paused preloads do NOT resume while active eviction is in progress.
+        assert_eq!(
+            resume_paused_preloads_on(&iso_q, &paused, 8, used::preload_memory_headroom_ok()),
+            0,
+            "speculative paused preloads must stay paused during active eviction"
+        );
+        assert_eq!(runs_spec.load(Ordering::Acquire), 0);
+        assert_eq!(runs_want.load(Ordering::Acquire), 0);
+
+        // 1. Wanted/blocked promotion of a paused preload still runs and completes immediately.
+        {
+            let _want = b_want.want_guard();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let mut done = b_want.done.lock().unwrap();
+            while !*done {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                assert!(!remaining.is_zero(), "wanted/blocked paused preload stalled under active eviction");
+                let (guard, _) = b_want.cv.wait_timeout(done, remaining).unwrap();
+                done = guard;
+            }
+        }
+        assert!(b_want.completed.load(Ordering::Acquire));
+        assert_eq!(b_want.real.load(Ordering::Acquire), 0xA102);
+        assert_eq!(runs_want.load(Ordering::Acquire), 1);
+
+        // 2. A wanted/blocked job already queued with `preload = true` still executes even on a
+        // preload worker thread while `TestPressureEvictingGuard::set(true)` is active.
+        b_wanted_pre.wanted.store(true, Ordering::Release);
+        b_wanted_pre.blocked.store(1, Ordering::Release);
+        b_wanted_pre.sent.store(true, Ordering::SeqCst);
+        let ran_on_preload = std::thread::spawn({
+            let b = b_wanted_pre.clone();
+            move || {
+                let _evicting = TestPressureEvictingGuard::set(true);
+                PRELOAD_WORKER.set(true);
+                assert!(pressure_evicting_active());
+                assert!(!used::preload_memory_headroom_ok());
+                let q = BuildQueue::new();
+                enqueue_on(&q, &b, Priority::Preload, true);
+                let ran = q.try_run_one_between(Priority::Speculative, Priority::Preload);
+                PRELOAD_WORKER.set(false);
+                ran
+            }
+        })
+        .join()
+        .unwrap();
+        assert!(ran_on_preload);
+        assert!(b_wanted_pre.completed.load(Ordering::Acquire));
+        assert_eq!(b_wanted_pre.real.load(Ordering::Acquire), 0xA103);
+        assert_eq!(runs_wanted_pre.load(Ordering::Acquire), 1);
+
+        // Unwanted speculative preload remains paused throughout.
+        assert!(b_spec.paused_preload.load(Ordering::Acquire));
+        assert_eq!(runs_spec.load(Ordering::Acquire), 0);
+
+        // 3. Foreground restoration of an evicted pipeline still completes while active eviction
+        // is denying speculative admission on the very same thread.
+        let vtable = [0usize, rebuild_fake_add_ref as usize, rebuild_fake_release as usize];
+        let mut first = RebuildFakePso { vtable: vtable.as_ptr(), refs: AtomicUsize::new(1) };
+        let mut replacement = RebuildFakePso { vtable: vtable.as_ptr(), refs: AtomicUsize::new(1) };
+        let first_raw = &mut first as *mut RebuildFakePso as usize;
+        let replacement_raw = &mut replacement as *mut RebuildFakePso as usize;
+        let next = Arc::new(AtomicUsize::new(first_raw));
+        let rebuild_calls = Arc::new(AtomicUsize::new(0));
+        let recipe = Recipe::new({
+            let next = next.clone();
+            let calls = rebuild_calls.clone();
+            move || {
+                calls.fetch_add(1, Ordering::AcqRel);
+                next.load(Ordering::Acquire)
+            }
+        });
+        let evicted_build = completed_recipe_build_as(&recipe, PipelineKind::Compute);
+        let coordinator = RestorationCoordinator::<4, 4>::new(1).unwrap();
+        let limits = EvictionSelectionLimits {
+            max_scan: 1,
+            max_select: 1,
+            min_unused_frames: 0,
+            min_resident_frames: 0,
+        };
+        let detached = match detach_exact_eviction_on(
+            selected_candidate(&evicted_build), 1, limits, &coordinator, || {}, || {},
+        ) {
+            ExactDetachAttempt::Detached(detached) => detached,
+            ExactDetachAttempt::Aborted(reason, _) => panic!("exact eviction aborted: {reason:?}"),
+        };
+        let evicted_token = detached.token().clone();
+        detached.retire();
+        assert_eq!(first.refs.load(Ordering::Relaxed), 0);
+        assert_eq!(evicted_build.real.load(Ordering::Acquire), 0);
+
+        next.store(replacement_raw, Ordering::Release);
+        let restore_q = BuildQueue::new();
+        let ticket = coordinator
+            .request_exact_on(&evicted_token, RehydratePriority::Foreground, &restore_q)
+            .expect("foreground restoration must be admitted under active eviction");
+        assert!(restore_q.try_run_one_between(Priority::Speculative, Priority::Blocking));
+        let pin = ticket
+            .wait_and_take_pin()
+            .expect("foreground restoration must succeed under active eviction");
+        assert_eq!((pin.raw(), pin.id(), rebuild_calls.load(Ordering::Acquire)), (replacement_raw, 2, 2));
+        assert_eq!(evicted_build.real.load(Ordering::Acquire), replacement_raw);
+        coordinator.reconcile(4);
+        assert!(evicted_build.eviction_token().is_none());
+        assert!(coordinator.evicted.state(&evicted_token).is_none());
+
+        drop(pin);
+        drop(ticket);
+        let raw_owner = evicted_build.real.swap(0, Ordering::AcqRel);
+        drop(evicted_build);
+        drop(recipe);
+        release(raw_owner);
+        assert_eq!(first.refs.load(Ordering::Relaxed), 0);
+        assert_eq!(replacement.refs.load(Ordering::Relaxed), 0);
+    }
+
+    // Once active eviction exits, the remaining paused speculative preload resumes cleanly without
+    // double-running the already-promoted build.
+    assert!(!pressure_evicting_active());
+    assert!(used::preload_memory_headroom_ok());
+    assert_eq!(
+        resume_paused_preloads_on(&iso_q, &paused, 8, used::preload_memory_headroom_ok()),
+        1
+    );
+    while iso_q.try_run_one_between(Priority::Speculative, Priority::Preload) {}
+    assert!(b_spec.completed.load(Ordering::Acquire));
+    assert_eq!(b_spec.real.load(Ordering::Acquire), 0xA101);
+    assert_eq!(runs_spec.load(Ordering::Acquire), 1);
+    assert_eq!(runs_want.load(Ordering::Acquire), 1);
+}
+
+#[test]
+fn hard_floor_phys_and_commit_bypass_never_used_grace_while_eviction_pauses_preloads() {
+    const MB: u64 = 1 << 20;
+
+    // Exact boundary verification for both `< 1024 MiB` phys and `>= 92%` commit hard floors.
+    assert!(!is_never_used_grace_bypassed(None));
+    assert!(!is_never_used_grace_bypassed(Some(HostRamSample {
+        avail_phys: NEVER_USED_BYPASS_PHYS_BYTES,
+        commit_used: u64::from(NEVER_USED_BYPASS_COMMIT_BP - 1),
+        commit_limit: 10_000,
+    })));
+    assert!(is_never_used_grace_bypassed(Some(HostRamSample {
+        avail_phys: NEVER_USED_BYPASS_PHYS_BYTES - 1,
+        commit_used: 5_000,
+        commit_limit: 10_000,
+    })));
+    assert!(is_never_used_grace_bypassed(Some(HostRamSample {
+        avail_phys: 1500 * MB,
+        commit_used: u64::from(NEVER_USED_BYPASS_COMMIT_BP),
+        commit_limit: 10_000,
+    })));
+
+    let vtable = [0usize, rebuild_fake_add_ref as usize, rebuild_fake_release as usize];
+    let mut native = [
+        RebuildFakePso { vtable: vtable.as_ptr(), refs: AtomicUsize::new(1) },
+        RebuildFakePso { vtable: vtable.as_ptr(), refs: AtomicUsize::new(1) },
+    ];
+    let queue = CandidateQueue::<Build, 8>::new();
+    let mut builds = Vec::new();
+    let mut recipes = Vec::new();
+    for value in &mut native {
+        let raw = value as *mut RebuildFakePso as usize;
+        let recipe = Recipe::new(move || raw);
+        let build = completed_recipe_build_as(&recipe, PipelineKind::Compute);
+        build.completed_frame.store(1, Ordering::Relaxed);
+        build.completed_secs.store(10, Ordering::Relaxed);
+        build.last_use_frame.store(1, Ordering::Relaxed);
+        build.last_use_secs.store(10, Ordering::Relaxed);
+        note_eviction_candidate_identity_on(&build, &queue);
+        builds.push(build);
+        recipes.push(recipe);
+    }
+
+    let config = PressureAdmissionConfig {
+        enabled: true,
+        max_sample_age_turns: 0,
+        max_evictions_per_turn: 1,
+        ..Default::default()
+    };
+    let limits = EvictionSelectionLimits {
+        max_scan: 8,
+        max_select: 8,
+        min_unused_frames: 600,
+        min_resident_frames: 60,
+    };
+    let clock = EvictionClockPolicy {
+        min_unused_secs: 60,
+        min_unused_floor_frames: DEFAULT_WALL_CLOCK_MIN_IDLE_FRAMES,
+        min_resident_secs: 30,
+        skip_pinned: true,
+        min_never_used_secs: DEFAULT_EVICT_NEVER_USED_SECS,
+        bypass_never_used_grace: false,
+        allow_stalled_wall_clock_emergency: false,
+        stall_exclusions: StallExclusionWindow::default(),
+    };
+    let host_ram = HostRamPressureConfig {
+        enabled: true,
+        avail_phys_enter_bytes: 2048 * MB,
+        avail_phys_exit_bytes: 3072 * MB,
+        sys_commit_enter_bp: 8_500,
+        sys_commit_exit_bp: 7_500,
+    };
+    let mut observer = PressureObserver::new(config, limits)
+        .unwrap()
+        .with_clock_policy(clock)
+        .with_host_ram(host_ram);
+    let coordinator = RestorationCoordinator::<8, 8>::new(1).unwrap();
+    let evicting_flag = AtomicBool::new(false);
+    let active_enter = Some(2048 * MB);
+
+    // Turn 1: `1500 MiB` phys and `91%` commit (above hard floors) enters `Evicting` and pauses
+    // speculative preloads, while keeping both never-used preloads inside their 300 s / 600 f grace.
+    let above_floor = HostRamSample {
+        avail_phys: 1500 * MB,
+        commit_used: 9_100 * MB,
+        commit_limit: 10_000 * MB,
+    };
+    let (obs1, detached1) = observer.evict_exact_batch_on(
+        &queue, 1, 60, 80, Some(pressure_sample(1, 50)), Some(above_floor), &coordinator,
+    );
+    update_pressure_evicting_flag(&evicting_flag, Some(PressurePolicyMode::Active), obs1.mode);
+    assert_eq!(obs1.mode, PressureMode::Evicting);
+    assert_eq!(obs1.evicted, 0, "above hard floors, never-used grace must protect 70 s / 59 f preloads");
+    assert!(detached1.is_empty());
+    assert!(evicting_flag.load(Ordering::Acquire));
+    assert!(!used::preload_headroom_ok_with_policy(
+        false, true, active_enter, Some(above_floor.avail_phys), above_floor.commit_used, above_floor.commit_limit, used::PRELOAD_MIN_AVAIL_PHYS,
+    ));
+
+    // Turn 2: `>= 92%` commit hard ceiling (even with `1500 MiB` phys) bypasses never-used grace
+    // and evicts one never-used preload while speculative admission remains denied.
+    let commit_floor = HostRamSample {
+        avail_phys: 1500 * MB,
+        commit_used: 9_200 * MB,
+        commit_limit: 10_000 * MB,
+    };
+    let (obs2, detached2) = observer.evict_exact_batch_on(
+        &queue, 2, 61, 80, Some(pressure_sample(2, 50)), Some(commit_floor), &coordinator,
+    );
+    update_pressure_evicting_flag(&evicting_flag, Some(PressurePolicyMode::Active), obs2.mode);
+    assert_eq!(obs2.mode, PressureMode::Evicting);
+    assert_eq!(obs2.evicted, 1, ">= 92% commit hard ceiling must bypass never-used grace");
+    assert_eq!(detached2.len(), 1);
+    assert!(evicting_flag.load(Ordering::Acquire));
+
+    // Turn 3: `< 1024 MiB` physical RAM hard floor (with 50% commit) bypasses never-used grace
+    // and evicts the remaining never-used preload while speculative admission remains denied.
+    let phys_floor = HostRamSample {
+        avail_phys: NEVER_USED_BYPASS_PHYS_BYTES - 1,
+        commit_used: 5_000 * MB,
+        commit_limit: 10_000 * MB,
+    };
+    let (obs3, detached3) = observer.evict_exact_batch_on(
+        &queue, 3, 62, 80, Some(pressure_sample(3, 50)), Some(phys_floor), &coordinator,
+    );
+    update_pressure_evicting_flag(&evicting_flag, Some(PressurePolicyMode::Active), obs3.mode);
+    assert_eq!(obs3.mode, PressureMode::Evicting);
+    assert_eq!(obs3.evicted, 1, "< 1024 MiB physical hard floor must bypass never-used grace");
+    assert_eq!(detached3.len(), 1);
+    assert!(evicting_flag.load(Ordering::Acquire));
+    assert!(builds.iter().all(|b| b.real.load(Ordering::Acquire) == 0));
+
+    for owner in detached2.into_iter().chain(detached3) {
+        owner.retire();
+    }
+    for build in &builds {
+        if let Some(token) = build.eviction_token() {
+            assert!(build.clear_eviction_token(&token));
+            assert!(coordinator.evicted.finish(&token, EvictedBuildState::Poisoned));
+            assert!(coordinator.evicted.retire(&token));
+        }
+        build.candidate_queued.store(false, Ordering::Release);
+        release(build.real.swap(0, Ordering::AcqRel));
+    }
+    drop(builds);
+    drop(recipes);
+    assert!(native.iter().all(|value| value.refs.load(Ordering::Relaxed) == 0));
+}

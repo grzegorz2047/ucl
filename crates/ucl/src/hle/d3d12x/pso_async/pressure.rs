@@ -753,12 +753,101 @@ pub(super) fn pressure_policy_mode() -> Option<PressurePolicyMode> {
 /// the unrelated high-frequency diagnostics behind `UCL_ACTIVITY`.
 pub(crate) fn pressure_sampling_enabled() -> bool { pressure_policy_mode().is_some() }
 
-fn parse_env_u64(name: &str, default: u64, min: u64, max: u64) -> u64 {
-    std::env::var(name)
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
+/// Lock-free active-eviction indicator updated by `observe_pressure_turn` only when
+/// `PressurePolicyMode::Active` (`UCL_PSO_PRESSURE_EVICT=1`) is enabled. Speculative preload and
+/// build-ahead admission paths read this without taking `pressure_observer()`'s lock.
+static PRESSURE_EVICTING_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    static TEST_PRESSURE_EVICTING_OVERRIDE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) struct TestPressureEvictingGuard(Option<bool>);
+
+#[cfg(test)]
+impl TestPressureEvictingGuard {
+    pub(super) fn set(active: bool) -> Self {
+        Self(TEST_PRESSURE_EVICTING_OVERRIDE.with(|c| c.replace(Some(active))))
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestPressureEvictingGuard {
+    fn drop(&mut self) {
+        TEST_PRESSURE_EVICTING_OVERRIDE.with(|c| c.set(self.0));
+    }
+}
+
+pub(super) fn update_pressure_evicting_flag(
+    flag: &AtomicBool,
+    policy: Option<PressurePolicyMode>,
+    mode: PressureMode,
+) {
+    if policy == Some(PressurePolicyMode::Active) {
+        flag.store(mode == PressureMode::Evicting, Ordering::Release);
+    }
+}
+
+/// Whether active pipeline pressure eviction (`PressurePolicyMode::Active` +
+/// `PressureMode::Evicting`) is currently in progress. Lock-free so callers may query it under
+/// any queue or backlog lock without risking lock-order inversion with `pressure_observer()`.
+pub(super) fn pressure_evicting_active() -> bool {
+    #[cfg(test)]
+    if let Some(override_active) = TEST_PRESSURE_EVICTING_OVERRIDE.with(|c| c.get()) {
+        return override_active;
+    }
+    PRESSURE_EVICTING_ACTIVE.load(Ordering::Acquire)
+}
+
+fn parse_u64_clamped(raw: Option<&str>, default: u64, min: u64, max: u64) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or(default)
         .clamp(min, max)
+}
+
+fn parse_env_u64(name: &str, default: u64, min: u64, max: u64) -> u64 {
+    parse_u64_clamped(std::env::var(name).ok().as_deref(), default, min, max)
+}
+
+pub(super) const DEFAULT_EVICT_AVAIL_ENTER_MB: u64 = 2048;
+const MIN_EVICT_AVAIL_ENTER_MB: u64 = 256;
+const MAX_EVICT_AVAIL_ENTER_MB: u64 = 32768;
+
+pub(super) fn parse_evict_avail_enter_mb(raw: Option<&str>) -> u64 {
+    parse_u64_clamped(
+        raw,
+        DEFAULT_EVICT_AVAIL_ENTER_MB,
+        MIN_EVICT_AVAIL_ENTER_MB,
+        MAX_EVICT_AVAIL_ENTER_MB,
+    )
+}
+
+fn evict_avail_enter_mb() -> u64 {
+    static MB: OnceLock<u64> = OnceLock::new();
+    *MB.get_or_init(|| {
+        parse_evict_avail_enter_mb(std::env::var("UCL_PSO_EVICT_AVAIL_MB").ok().as_deref())
+    })
+}
+
+pub(super) fn eviction_avail_enter_bytes_for(
+    policy: Option<PressurePolicyMode>,
+    avail_enter_mb: u64,
+) -> Option<u64> {
+    (policy == Some(PressurePolicyMode::Active)).then_some(avail_enter_mb << 20)
+}
+
+/// Active host-RAM eviction enter threshold in bytes (`UCL_PSO_EVICT_AVAIL_MB`, default
+/// `2048 MiB`) only when `PressurePolicyMode::Active` (`UCL_PSO_PRESSURE_EVICT=1`) is enabled;
+/// `None` in shadow/disabled mode so observation-only runs never alter speculative admission.
+pub(super) fn eviction_avail_enter_bytes() -> Option<u64> {
+    let policy = pressure_policy_mode();
+    if policy != Some(PressurePolicyMode::Active) {
+        return None;
+    }
+    eviction_avail_enter_bytes_for(policy, evict_avail_enter_mb())
 }
 
 fn pressure_observer() -> Option<&'static Mutex<PressureObserver>> {
@@ -774,7 +863,7 @@ fn pressure_observer() -> Option<&'static Mutex<PressureObserver>> {
             0,
             MAX_BACKOFF_UNUSED_SECS,
         );
-        let avail_enter_mb = parse_env_u64("UCL_PSO_EVICT_AVAIL_MB", 2048, 256, 32768);
+        let avail_enter_mb = evict_avail_enter_mb();
         let config = PressureAdmissionConfig {
             enabled: true,
             max_sample_age_turns: 0,
@@ -837,7 +926,8 @@ pub(crate) fn observe_pressure_turn(
         let backed_off = observer.note_quick_rehydrate_misses(quick_misses).then(|| {
             (observer.clock.min_unused_secs, observer.limits.min_unused_frames)
         });
-        let (observation, detached) = match pressure_policy_mode().expect("pressure observer without a policy") {
+        let policy = pressure_policy_mode().expect("pressure observer without a policy");
+        let (observation, detached) = match policy {
             PressurePolicyMode::Shadow => (observer.observe_exact_with_host_ram_on(
                 eviction_candidates(), turn, super::super::present::presents(), now_secs,
                 sample, host_ram, pipeline_restoration_coordinator(),
@@ -847,6 +937,7 @@ pub(crate) fn observe_pressure_turn(
                 sample, host_ram, pipeline_restoration_coordinator(),
             ),
         };
+        update_pressure_evicting_flag(&PRESSURE_EVICTING_ACTIVE, Some(policy), observation.mode);
         (observation, detached, backed_off)
     };
     if let Some((new_secs, new_frames)) = backed_off {
