@@ -663,28 +663,39 @@ pub(super) unsafe fn split_recording(list: *mut c_void, reason: SegmentReason) -
 
     if ty == D3D12_COMMAND_LIST_TYPE_DIRECT {
         let info = if bound_pso != 0 { device_x::base_depth_bias_info(bound_pso) } else { None };
+        let cur_epoch = real::native_pso_bind_epoch(next_pc);
         let mut applied_native = false;
         if let Some((true, static_bias)) = info {
             let target = depth_bias.unwrap_or(static_bias);
-            if target.is_zero() {
-                applied_native = true;
-            } else if try_native_depth_bias(next_pc, target) {
+            // Reset() bound `init_pso` (loading `static_bias`), so native bias must be emitted
+            // whenever `target != static_bias` (including explicit zero overriding non-zero static bias).
+            if !native_depth_bias_needs_sync(target, static_bias, static_bias, true) {
                 LISTS.with_if_present(next_pc as usize, |s| {
                     s.native_bias = target;
+                    s.bindings.native_bias_epoch = cur_epoch;
+                });
+                applied_native = true;
+            } else if try_native_depth_bias(next_pc, target) {
+                let synced_epoch = real::native_pso_bind_epoch(next_pc);
+                LISTS.with_if_present(next_pc as usize, |s| {
+                    s.native_bias = target;
+                    s.bindings.native_bias_epoch = synced_epoch;
                 });
                 applied_native = true;
             }
         } else if bound_pso == 0 {
             if let Some(b) = depth_bias {
                 if device_x::dynamic_depth_bias_supported(dev_raw as *mut c_void) && try_native_depth_bias(next_pc, b) {
+                    let synced_epoch = real::native_pso_bind_epoch(next_pc);
                     LISTS.with_if_present(next_pc as usize, |s| {
                         s.native_bias = b;
+                        s.bindings.native_bias_epoch = synced_epoch;
                     });
                     applied_native = true;
                 }
             }
         }
-        if depth_bias.is_some() && !applied_native {
+        if needs_fallback_depth_bias_pso(depth_bias, info) && !applied_native {
             LISTS.with_if_present(next_pc as usize, |s| {
                 s.pso_dirty = true;
             });
@@ -1386,28 +1397,37 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
     });
     if ty == D3D12_COMMAND_LIST_TYPE_DIRECT {
         let info = if bound_pso != 0 { device_x::base_depth_bias_info(bound_pso) } else { None };
+        let cur_epoch = real::native_pso_bind_epoch(target);
         let mut applied_native = false;
         if let Some((true, static_bias)) = info {
             let target_bias = depth_bias.unwrap_or(static_bias);
-            if target_bias.is_zero() {
-                applied_native = true;
-            } else if try_native_depth_bias(target, target_bias) {
+            if !native_depth_bias_needs_sync(target_bias, static_bias, static_bias, true) {
                 LISTS.with_if_present(target as usize, |s| {
                     s.native_bias = target_bias;
+                    s.bindings.native_bias_epoch = cur_epoch;
+                });
+                applied_native = true;
+            } else if try_native_depth_bias(target, target_bias) {
+                let synced_epoch = real::native_pso_bind_epoch(target);
+                LISTS.with_if_present(target as usize, |s| {
+                    s.native_bias = target_bias;
+                    s.bindings.native_bias_epoch = synced_epoch;
                 });
                 applied_native = true;
             }
         } else if bound_pso == 0 {
             if let Some(b) = depth_bias {
                 if device_x::dynamic_depth_bias_supported(dev_raw as *mut c_void) && try_native_depth_bias(target, b) {
+                    let synced_epoch = real::native_pso_bind_epoch(target);
                     LISTS.with_if_present(target as usize, |s| {
                         s.native_bias = b;
+                        s.bindings.native_bias_epoch = synced_epoch;
                     });
                     applied_native = true;
                 }
             }
         }
-        if depth_bias.is_some() && !applied_native {
+        if needs_fallback_depth_bias_pso(depth_bias, info) && !applied_native {
             LISTS.with_if_present(target as usize, |s| {
                 s.pso_dirty = true;
             });

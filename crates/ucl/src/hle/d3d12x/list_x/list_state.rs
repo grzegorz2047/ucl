@@ -550,6 +550,7 @@ pub(in crate::hle::d3d12x) fn on_execute_bundle(parent: usize, bundle: usize) {
     super::super::bind::mark_uav_dirty(parent as *mut c_void);
     super::copies::mark_pending_direct_console_buf_write_overflow(parent as *mut c_void);
     super::super::bind::invalidate_pc_root_cache_both(parent as *mut c_void);
+    real::note_native_pso_bind(parent as *mut c_void);
     let track_descriptors = super::super::vram::srv_tracking_enabled();
     let (pins, depth_retained, poisoned, bundle_shared_view) = LISTS
         .with_if_present(bundle, |s| {
@@ -568,6 +569,12 @@ pub(in crate::hle::d3d12x) fn on_execute_bundle(parent: usize, bundle: usize) {
     let (redundant_pins, redundant_depth) = if need_parent_insert {
         LISTS.with(parent, |parent_state| {
             parent_state.bindings.fixed_dedup_valid = 0;
+            parent_state.depth_bias = None;
+            parent_state.native_bias = DepthBias::ZERO;
+            parent_state.bindings.depth_clip_enable = None;
+            parent_state.bindings.draws_since_bias_set = 0;
+            parent_state.bindings.cleared_bias_on_pso_switch = false;
+            parent_state.bindings.native_bias_epoch = u64::MAX;
             if poisoned {
                 parent_state.poisoned = true;
             }
@@ -587,6 +594,12 @@ pub(in crate::hle::d3d12x) fn on_execute_bundle(parent: usize, bundle: usize) {
     } else {
         LISTS.with_if_present(parent, |parent_state| {
             parent_state.bindings.fixed_dedup_valid = 0;
+            parent_state.depth_bias = None;
+            parent_state.native_bias = DepthBias::ZERO;
+            parent_state.bindings.depth_clip_enable = None;
+            parent_state.bindings.draws_since_bias_set = 0;
+            parent_state.bindings.cleared_bias_on_pso_switch = false;
+            parent_state.bindings.native_bias_epoch = u64::MAX;
         });
         (Vec::new(), Vec::new())
     };
@@ -977,9 +990,16 @@ pub(in crate::hle::d3d12x) unsafe fn on_create_with_backing(list: *mut c_void, a
     super::super::real::dispatch_chain::list_reset(key);
     super::super::bind::reset_uav_dirty(list);
     super::super::alloc_pool::created_on(key, backing, ty.0);
+    let cur_epoch = real::native_pso_bind_epoch(list);
     let old = LISTS.replace(
         key,
-        ListState { allocator: alloc, list_type: Some(ty), bound_pso: pso, ..Default::default() },
+        ListState {
+            allocator: alloc,
+            list_type: Some(ty),
+            bound_pso: pso,
+            bindings: Bindings { native_bias_epoch: cur_epoch, ..Default::default() },
+            ..Default::default()
+        },
     );
     if let Some(ref old) = old {
         if old.has_sparse() {
@@ -1039,7 +1059,13 @@ pub(in crate::hle::d3d12x) fn clear_segment_state(list: usize) {
     super::super::real::dispatch_chain::list_reset(list);
     super::super::lut3d::list_reset(list);
     super::super::bind::invalidate_caches_if_present(list as *mut c_void);
+    let cur_epoch = real::native_pso_bind_epoch(list as *mut c_void);
     let Some((old_generations, old_depth_retained, old_castable)) = LISTS.with_if_present(list, |s| {
+        s.bound_pso = 0;
+        s.depth_bias = None;
+        s.native_bias = DepthBias::ZERO;
+        s.pso_dirty = false;
+        s.using_fallback_pso = false;
         s.occlusion = Occlusion::default();
         s.written_ranges.clear();
         s.segment_write_producers.clear();
@@ -1054,6 +1080,7 @@ pub(in crate::hle::d3d12x) fn clear_segment_state(list: usize) {
         s.predication = None;
         s.pred_in_state = false;
         s.bindings = Bindings::default();
+        s.bindings.native_bias_epoch = cur_epoch;
         s.deferred = None;
         s.depth_in_step.clear();
         s.castable_state.clear();
@@ -1174,6 +1201,7 @@ pub(super) unsafe fn reset_pc_inner(this: *mut c_void, alloc: usize, pso: usize)
 
     reset_copy_scratch(this);
     reset_own_alloc(this);
+    let cur_epoch = real::native_pso_bind_epoch(this);
     let (is_bundle, old_generations, old_depth_retained, old_castable) = LISTS.with(this as usize, |s| {
         s.allocator = alloc;
         s.bound_pso = pso;
@@ -1199,6 +1227,7 @@ pub(super) unsafe fn reset_pc_inner(this: *mut c_void, alloc: usize, pso: usize)
         s.predication = None;
         s.pred_in_state = false;
         s.bindings = Bindings::default();
+        s.bindings.native_bias_epoch = cur_epoch;
         s.depth_in_step.clear();
         s.castable_state.clear();
         s.castable_pending_splits.clear();

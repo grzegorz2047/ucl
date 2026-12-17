@@ -2691,7 +2691,8 @@ unsafe extern "system" fn cl_reset(this: *mut c_void, allocator: *mut c_void, in
         if !super::title_textures::is_own_work() && !super::present::presenting() {
             super::title_textures::forget_list_closed(this as usize);
         }
-        super::list_x::on_pc_reset(this);
+        note_native_pso_bind(this);
+        super::list_x::on_pc_reset(this, initial_state as usize);
         prepared.record_generation(this as usize);
         super::dred::reset(this);
         if super::submit_markers::on()
@@ -3989,12 +3990,39 @@ unsafe extern "system" fn cl_om_set_render_targets(this: *mut c_void, n: u32, rt
     }
 }
 
+/// Sharded lock-free epoch counters bumped whenever a native PC `SetPipelineState` executes
+/// (via `bind_pipeline_exact`, `native_set_pipeline_state`, or `indirect_guard`), allowing
+/// `list_x::graphics_state` to detect that hardware dynamic depth bias was reset by D3D12
+/// back to the newly bound PSO's rasterizer state.
+const NATIVE_PSO_EPOCH_SHARDS: usize = 1024;
+static NATIVE_PSO_BIND_EPOCHS: [AtomicU64; NATIVE_PSO_EPOCH_SHARDS] =
+    [const { AtomicU64::new(0) }; NATIVE_PSO_EPOCH_SHARDS];
+
+#[inline]
+fn native_pso_epoch_slot(list: *mut c_void) -> &'static AtomicU64 {
+    let idx = ((list as usize).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54) & (NATIVE_PSO_EPOCH_SHARDS - 1);
+    &NATIVE_PSO_BIND_EPOCHS[idx]
+}
+
+#[inline]
+pub(super) fn native_pso_bind_epoch(list: *mut c_void) -> u64 {
+    native_pso_epoch_slot(list).load(Ordering::Acquire)
+}
+
+#[inline]
+pub(super) fn note_native_pso_bind(list: *mut c_void) {
+    if !list.is_null() {
+        native_pso_epoch_slot(list).fetch_add(1, Ordering::Release);
+    }
+}
+
 /// Bind an already-selected exact native generation without sending its raw pointer back through
 /// the title-address resolver. Used by direct Dispatch after its retained bind is consumed.
 pub(super) unsafe fn bind_pipeline_exact(this: *mut c_void, original: usize, raw: usize) {
     type F = unsafe extern "system" fn(*mut c_void, *mut c_void);
     let f: F = std::mem::transmute(orig_fn(this, slot!(this, "SetPipelineState")));
     f(this, raw as *mut c_void);
+    note_native_pso_bind(this);
     super::dred::mark_pipeline(this, original, raw);
 }
 
@@ -4043,6 +4071,7 @@ pub(super) unsafe fn native_set_pipeline_state(this: *mut c_void, pso: usize) {
     type F = unsafe extern "system" fn(*mut c_void, *mut c_void);
     let f: F = std::mem::transmute(native_fn(this, pc_slot!("ID3D12GraphicsCommandList", "SetPipelineState")));
     f(this, pso as *mut c_void);
+    note_native_pso_bind(this);
 }
 
 /// Native `ID3D12GraphicsCommandList::ResourceBarrier` bypassing any wrapper hooks.
@@ -4103,6 +4132,13 @@ pub(super) unsafe fn native_execute_indirect(
     count: usize,
     count_off: u64,
 ) {
+    const INDIRECT_GRAPHICS_MASK: u16 =
+        (1 << (D3D12_INDIRECT_ARGUMENT_TYPE_DRAW.0 as u16))
+        | (1 << (D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED.0 as u16))
+        | (1 << (D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH.0 as u16));
+    if (super::bind::indirect_signature(sig).arg_types() & INDIRECT_GRAPHICS_MASK) != 0 {
+        super::list_x::prepare_draw(this);
+    }
     type F = unsafe extern "system" fn(*mut c_void, usize, u32, usize, u64, usize, u64);
     let f: F = std::mem::transmute(native_fn(this, pc_slot!("ID3D12GraphicsCommandList", "ExecuteIndirect")));
     f(this, sig, max_count, args, args_off, count, count_off);
@@ -4110,6 +4146,7 @@ pub(super) unsafe fn native_execute_indirect(
 
 /// Native `ID3D12GraphicsCommandList6::DispatchMesh` bypassing any wrapper hooks.
 pub(super) unsafe fn native_dispatch_mesh(this: *mut c_void, x: u32, y: u32, z: u32) {
+    super::list_x::prepare_draw(this);
     type F = unsafe extern "system" fn(*mut c_void, u32, u32, u32);
     let f: F = std::mem::transmute(native_fn(this, pc_slot!("ID3D12GraphicsCommandList6", "DispatchMesh")));
     f(this, x, y, z);
@@ -4298,12 +4335,17 @@ unsafe extern "system" fn cl_execute_indirect(
     cnt_off: u64,
 ) {
     let kind = EI_NOTE_KIND.with(|k| k.get());
+    let sig_info = super::bind::indirect_signature(sig as usize);
+    let is_compute = suppresses_pc_ei_note(kind)
+        || (sig_info.arg_types() & (1 << (D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH.0 as u16))) != 0;
     if suppresses_pc_ei_note(kind) {
         super::bind::mark_uav_dirty(this);
     } else {
         super::bind::mark_rt_ds_dirty(this);
     }
-    super::list_x::prepare_draw(this);
+    if !is_compute {
+        super::list_x::prepare_draw(this);
+    }
     if super::submit_markers::on() && kind == "title PC call" {
         super::submit_markers::note_op(this, super::submit_markers::OpKind::ExecuteIndirect);
     }
@@ -5675,6 +5717,7 @@ unsafe extern "system" fn q_execute_command_lists(this: *mut c_void, n: u32, lis
     #[cfg(test)]
     queue_tests::pause_before_note_execute(this as usize);
     super::present::note_execute(this, &submitted);
+    super::gpu_times::after_submit_sync(this, &submitted);
     if let Some(failure) = fatal_ordering_failure {
         stop_on_submit_ordering_failure(this, failure);
     }

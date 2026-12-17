@@ -74,10 +74,10 @@ fn the_table_ranks_programs_by_time() {
     let mut t = HashMap::new();
     let p = |kind: Kind, a: u64, pso: usize| Program { kind, a, b: if kind == Kind::Graphics { 0x99 } else { 0 }, pso };
     let (x, y, z, w) = (p(Kind::Compute, 1, 0), p(Kind::Graphics, 2, 0), p(Kind::Mesh("GS"), 3, 0), p(Kind::Pc, 0, 0x40));
-    t.insert(x, Total { calls: 2, ns: 500, max: 400, size: [8, 4, 1], indirect: false });
-    t.insert(y, Total { calls: 9, ns: 900, max: 100, size: [3, 2, 0], indirect: false });
-    t.insert(z, Total { calls: 3, ns: 500, max: 200, size: [64, 0, 0], indirect: true });
-    t.insert(w, Total { calls: 1, ns: 50, max: 50, size: [1, 0, 0], indirect: true });
+    t.insert(x, Total { calls: 2, ns: 500, max: 400, size: [8, 4, 1], indirect: false, ..Default::default() });
+    t.insert(y, Total { calls: 9, ns: 900, max: 100, size: [3, 2, 0], indirect: false, ..Default::default() });
+    t.insert(z, Total { calls: 3, ns: 500, max: 200, size: [64, 0, 0], indirect: true, ..Default::default() });
+    t.insert(w, Total { calls: 1, ns: 50, max: 50, size: [1, 0, 0], indirect: true, ..Default::default() });
     let order: Vec<Program> = ranked(&t, 10).into_iter().map(|r| r.0).collect();
     assert_eq!(order, vec![y, z, x, w]);
     assert_eq!(ranked(&t, 2).len(), 2);
@@ -104,7 +104,225 @@ fn the_table_ranks_programs_by_time() {
     assert!(l.iter().any(|s| s.contains("ran out: 3 call(s)")), "{l:#?}");
     assert!(l.iter().any(|s| s.contains("#0 direct 1 lists 1 calls 2.000 ms")), "{l:#?}");
     let row = l.last().unwrap();
-    assert!(row.starts_with(" 1.    2.000 ms/frame  compute cs ") && row.ends_with(": 1 calls (1.0/frame), longest 2.000 ms (2x1x1 groups)"), "{row}");
+    assert!(
+        row.starts_with(" 1.    2.000 ms/frame  [direct] compute cs ")
+            && row.ends_with(": 1 calls (1.0/frame), call mean 2.000 / p50 2.000 / p95 2.000 / max 2.000 ms (2x1x1 groups)"),
+        "{row}"
+    );
+}
+
+#[test]
+fn percentiles_expose_spike_victims_separately_from_median_and_p95() {
+    assert_eq!(sample_percentiles_ns(&[]), (0, 0, 0, 0));
+    assert_eq!(sample_percentiles_ns(&[42]), (42, 42, 42, 42));
+    assert_eq!(sample_percentiles_ns(&[30, 10]), (20, 20, 30, 30));
+    assert_eq!(sample_percentiles_ns(&[100, 10, 50]), (53, 50, 100, 100));
+    // 24 tiny calls (10 us) + 1 huge overlap spike (56.3 ms): p50 and p95 stay at 10 us while max/mean spike.
+    let mut spike = vec![10_000u64; 24];
+    spike.push(56_300_000);
+    let (mean, p50, p95, max) = sample_percentiles_ns(&spike);
+    assert_eq!(p50, 10_000);
+    assert_eq!(p95, 10_000);
+    assert_eq!(max, 56_300_000);
+    assert_eq!(mean, (24 * 10_000 + 56_300_000) / 25);
+    // 20 sorted values 1..=20: nearest-rank p95 is 19.
+    let ramp: Vec<u64> = (1..=20).rev().collect();
+    assert_eq!(sample_percentiles_ns(&ramp), (10, 10, 19, 20));
+}
+
+#[test]
+fn per_queue_totals_overlap_and_percentiles_are_reported() {
+    let cs_direct = op(Kind::Compute, 0x11, [16, 1, 1]);
+    let cs_async = op(Kind::Compute, 0x22, [1, 1, 1]);
+    let cs_shared = op(Kind::Compute, 0x33, [8, 8, 1]);
+    // 1 GHz: 1 tick == 1 ns
+    let hz = 1_000_000_000;
+    let frames = vec![
+        FrameRead {
+            present: 20,
+            wall: Duration::from_millis(12),
+            unmeasured: 0,
+            dropped: 0,
+            submits: vec![
+                SubmitRead {
+                    ty: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    hz,
+                    lists: 1,
+                    bare: 0,
+                    calls: vec![
+                        (cs_direct, 1_000_000, 4_000_000),
+                        (cs_shared, 4_000_000, 5_000_000),
+                    ],
+                },
+                SubmitRead {
+                    ty: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                    hz,
+                    lists: 1,
+                    bare: 0,
+                    calls: vec![
+                        (cs_async, 1_500_000, 1_600_000),
+                        (cs_async, 1_600_000, 1_700_000),
+                        (cs_async, 1_700_000, 7_700_000),
+                        (cs_shared, 7_700_000, 8_700_000),
+                    ],
+                },
+            ],
+        },
+        FrameRead {
+            present: 21,
+            wall: Duration::from_millis(10),
+            unmeasured: 0,
+            dropped: 0,
+            submits: vec![SubmitRead {
+                ty: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                hz,
+                lists: 1,
+                bare: 0,
+                calls: vec![(cs_direct, 10_000_000, 12_000_000)],
+            }],
+        },
+    ];
+    let (totals, sums) = summarize(&frames);
+    assert_eq!(sums[0].direct_calls, 2);
+    assert_eq!(sums[0].direct_ns, 4_000_000);
+    assert_eq!(sums[0].direct_span, Some(4_000_000));
+    assert_eq!(sums[0].compute_calls, 4);
+    assert_eq!(sums[0].compute_ns, 7_200_000);
+    assert_eq!(sums[0].compute_span, Some(7_200_000));
+    assert_eq!(sums[0].span, Some(7_700_000));
+    assert_eq!(queue_label(totals[&cs_direct.program].direct_calls, totals[&cs_direct.program].compute_calls), "direct");
+    assert_eq!(queue_label(totals[&cs_async.program].direct_calls, totals[&cs_async.program].compute_calls), "compute");
+    assert_eq!(queue_label(totals[&cs_shared.program].direct_calls, totals[&cs_shared.program].compute_calls), "direct+compute");
+    let c = Config { frames: 2, after: Duration::ZERO };
+    let wave = |_: u64| None;
+    let out = lines_with_mode(&frames, &c, false, 1 << 17, &wave, true, 5, 1);
+    assert!(out.iter().any(|l| l.contains("sync mode (UCL_GPU_TIMES_SYNC=1): 5 submit(s) drained, 1 skipped")), "{out:#?}");
+    assert!(
+        out.iter().any(|l| l.contains("frame ending at present 20: queues: direct 4.00 ms (2 calls, span 4.00 ms), compute 7.20 ms (4 calls, span 7.20 ms), cross-queue overlap 3.50 ms")),
+        "{out:#?}"
+    );
+    assert!(
+        out.iter().any(|l| l.contains("per-queue average over 2 frame(s): direct 3.00 ms/frame (1.5 calls/frame), compute 3.60 ms/frame (2.0 calls/frame), sum 6.60 ms/frame")),
+        "{out:#?}"
+    );
+    assert!(out.iter().any(|l| l.contains("[compute]") && l.contains("call mean 2.067 / p50 0.100 / p95 6.000 / max 6.000 ms")), "{out:#?}");
+    assert!(out.iter().any(|l| l.contains("[direct+compute]") && l.contains("call mean 1.000 / p50 1.000 / p95 1.000 / max 1.000 ms")), "{out:#?}");
+}
+
+#[test]
+fn compute_split_reports_per_queue_totals_and_percentiles() {
+    let p_direct = Program { kind: Kind::Compute, a: 0x101, b: 0, pso: 0 };
+    let p_async = Program { kind: Kind::Compute, a: 0x202, b: 0, pso: 0 };
+    let hz = 1_000_000_000;
+    let submits = vec![
+        SplitSubmitRead {
+            ty: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            hz,
+            calls: vec![(p_direct, 100, 100_100, 2_100_100)],
+        },
+        SplitSubmitRead {
+            ty: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+            hz,
+            calls: vec![
+                (p_async, 10, 110, 100_110),
+                (p_async, 200, 300, 100_300),
+                (p_async, 400, 500, 5_000_500),
+                (p_async, 0, 10, 20),
+            ],
+        },
+    ];
+    let wave = |_: u64| None;
+    let out = compute_split_lines(&submits, 1, &wave);
+    assert_eq!(out.len(), 3, "{out:#?}");
+    assert!(out[0].contains("direct lead=0.100 dispatch=2.000 ms/frame (1 pairs), compute lead=0.000 dispatch=5.200 ms/frame (3 pairs)"), "{out:#?}");
+    assert!(out[1].contains("[compute]") && out[1].contains("(call mean 1.733 / p50 0.100 / p95 5.000 / max 5.000 ms) pairs=3 invalid=1"), "{out:#?}");
+    assert!(out[2].contains("[direct]") && out[2].contains("(call mean 2.000 / p50 2.000 / p95 2.000 / max 2.000 ms) pairs=1 invalid=0"), "{out:#?}");
+}
+
+#[test]
+fn sync_flag_defaults_off_and_isolates_calls_with_uav_barriers() {
+    assert!(!parse_sync_flag(None));
+    assert!(!parse_sync_flag(Some("")));
+    assert!(!parse_sync_flag(Some("0")));
+    assert!(!parse_sync_flag(Some("true")));
+    assert!(parse_sync_flag(Some("1")));
+    assert!(parse_sync_flag(Some(" 1 ")));
+
+    let c = op(Kind::Compute, 0xc5, [1, 1, 1]);
+    // Normal mode shares the boundary timestamp and emits no UAV barriers.
+    let mut rec_normal = Rec::default();
+    let events_normal: std::cell::RefCell<Vec<&'static str>> = std::cell::RefCell::new(Vec::new());
+    let mut next_q = 0u32;
+    for _ in 0..2 {
+        assert!(open_state(
+            &mut rec_normal,
+            c,
+            false,
+            false,
+            || events_normal.borrow_mut().push("uav"),
+            |_| {
+                events_normal.borrow_mut().push("stamp");
+                let q = next_q;
+                next_q += 1;
+                Some(q)
+            },
+        ));
+        assert!(shut_state(
+            &mut rec_normal,
+            false,
+            || events_normal.borrow_mut().push("uav"),
+            |_| {
+                events_normal.borrow_mut().push("stamp");
+                let q = next_q;
+                next_q += 1;
+                Some(q)
+            },
+        ));
+    }
+    assert_eq!(*events_normal.borrow(), vec!["stamp", "stamp", "stamp"]);
+    assert_eq!(rec_normal.spans[0].start, 0);
+    assert_eq!(rec_normal.spans[0].end, 1);
+    assert_eq!(rec_normal.spans[1].start, 1);
+    assert_eq!(rec_normal.spans[1].end, 2);
+
+    // Sync mode emits UAV barriers before start and before end and never reuses end as next start.
+    let mut rec_sync = Rec::default();
+    let events_sync: std::cell::RefCell<Vec<&'static str>> = std::cell::RefCell::new(Vec::new());
+    let mut next_sync_q = 0u32;
+    for _ in 0..2 {
+        assert!(open_state(
+            &mut rec_sync,
+            c,
+            true,
+            true,
+            || events_sync.borrow_mut().push("uav"),
+            |_| {
+                events_sync.borrow_mut().push("stamp");
+                let q = next_sync_q;
+                next_sync_q += 1;
+                Some(q)
+            },
+        ));
+        assert!(shut_state(
+            &mut rec_sync,
+            true,
+            || events_sync.borrow_mut().push("uav"),
+            |_| {
+                events_sync.borrow_mut().push("stamp");
+                let q = next_sync_q;
+                next_sync_q += 1;
+                Some(q)
+            },
+        ));
+    }
+    assert_eq!(*events_sync.borrow(), vec!["uav", "stamp", "uav", "stamp", "uav", "stamp", "uav", "stamp"]);
+    assert_eq!(rec_sync.spans[0].start, 0);
+    assert_eq!(rec_sync.spans[0].dispatch, Some(0));
+    assert_eq!(rec_sync.spans[0].end, 1);
+    assert_eq!(rec_sync.spans[1].start, 2);
+    assert_eq!(rec_sync.spans[1].dispatch, Some(2));
+    assert_eq!(rec_sync.spans[1].end, 3);
+    assert_eq!(rec_sync.last, None);
 }
 
 /// On a D3D12 device (WARP if no other): two dispatches on a list stamped as the switch

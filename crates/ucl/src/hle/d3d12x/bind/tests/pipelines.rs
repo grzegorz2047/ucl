@@ -1187,7 +1187,7 @@ fn fallback_depth_bias_pso_survives_consecutive_same_base_abi_binds() {
         set_tracked_pipeline_state(this, title_pso);
         list_x::on_set_pipeline_state(this, title_pso);
         with(this, |s| s.heap_bound = true);
-        list_x::set_depth_bias_x(this, -10.0, 0.0, 1.0);
+        list_x::set_depth_bias_x(this, -10, 0.0, 1.0, 1);
 
         let bind_with = |pso: usize| {
             let mut wanted = SmallU64::<16>::new();
@@ -1224,7 +1224,7 @@ fn fallback_depth_bias_pso_survives_consecutive_same_base_abi_binds() {
 
         // Draw #3: bias changes while `base_real` stays the same -> ABI still elides `base_real`,
         // then `prepare_draw` updates PC PSO to `derived2` while preserving `pc_bound_derived_for_base`.
-        list_x::set_depth_bias_x(this, -25.0, 0.0, 2.0);
+        list_x::set_depth_bias_x(this, -25, 0.0, 2.0, 1);
         bind_with(base_real);
         list_x::prepare_draw(this);
         assert_eq!(fake.set_pso_calls.load(Ordering::Relaxed), 3);
@@ -1238,7 +1238,7 @@ fn fallback_depth_bias_pso_survives_consecutive_same_base_abi_binds() {
 
         // Clearing depth bias restores `base_real` and clears `pc_bound_derived_for_base`, so a
         // subsequent same-base draw elides and a different PSO `pso_b` rebinds normally.
-        list_x::set_depth_bias_x(this, 0.0, 0.0, 0.0);
+        list_x::set_depth_bias_x(this, 0, 0.0, 0.0, 1);
         assert_eq!(fake.set_pso_calls.load(Ordering::Relaxed), 4);
         assert_eq!(fake.last_pso.load(Ordering::Acquire), base_real);
         bind_with(base_real);

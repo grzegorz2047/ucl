@@ -233,6 +233,7 @@ unsafe fn execute_indirect_snapshot(
                 };
                 let bind = bind_abi_direct_mesh_borrowed(this, list, raw_pso, effective_pso, None);
                 if bind.is_ok() {
+                    super::super::list_x::prepare_draw(this);
                     mark_rt_ds_dirty(this);
                     pc(this, sig, max, scaled.as_raw() as usize, at + commands as u64, 0, 0);
                 }
@@ -461,6 +462,7 @@ unsafe fn execute_indirect_snapshot(
                     if compute {
                         mark_uav_dirty(this);
                     } else {
+                        super::super::list_x::prepare_draw(this);
                         mark_rt_ds_dirty(this);
                     }
                     if let (false, Some(draw)) = (compute, &draw) {
@@ -708,6 +710,7 @@ unsafe fn execute_indirect_snapshot(
             if dispatches {
                 mark_uav_dirty(this);
             } else {
+                super::super::list_x::prepare_draw(this);
                 mark_rt_ds_dirty(this);
             }
             pc(this, sig, max, args, args_off, count_buf, count_off);
@@ -810,6 +813,9 @@ unsafe fn execute_indirect_snapshot(
     }
     // (binds a compute root signature and a pipeline: before the dispatch's or draw's own)
     let checked = super::super::indirect_guard::check(this, pso, sig, max, args, args_off, count_buf);
+    if checked.is_some() {
+        super::super::real::note_native_pso_bind(this);
+    }
     let effective_pso = if gfx && quad_sample_mask_active(this) {
         super::super::real::quad_mask_variant::resolve_graphics_or_base(pso)
     } else {
@@ -876,6 +882,9 @@ unsafe fn execute_indirect_snapshot(
                 let whole_raw = whole.as_raw() as usize;
                 super::super::real::bind_pipeline_exact(this, raw_pso, whole_raw);
                 set_pc_bound_pso_if_present(this, whole_raw);
+            }
+            if gfx && !dispatches {
+                super::super::list_x::prepare_draw(this);
             }
             ei_work(this, dispatches, super::super::targets::RAN);
             count(if gfx { DRAWS } else { DISPATCHES });

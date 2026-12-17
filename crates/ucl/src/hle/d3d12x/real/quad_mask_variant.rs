@@ -314,10 +314,21 @@ unsafe fn build_variant(entry: &Arc<QuadMaskEntry>) -> Result<Arc<QuadMaskBuilt>
                     return 0;
                 };
                 let (rt_count, rt_formats) = stream_rt_formats(&subs);
-                let mut out = two_pass_mesh_stream(mesh_rs, *draw, ms_dxil, Some(&ps_c.dxil));
-                copy_mesh_stream_state_subobjects(&mut out, &subs, *draw, rt_count, &rt_formats);
+                let mut base_out = two_pass_mesh_stream(mesh_rs, *draw, ms_dxil, Some(&ps_c.dxil));
+                copy_mesh_stream_state_subobjects(&mut base_out, &subs, *draw, rt_count, &rt_formats);
+                let static_bias = stream_static_depth_bias(&subs);
+                let already_dynamic = stream_subobjects(&base_out.0).is_some_and(|s| stream_has_dynamic_depth_bias(&s));
+                let want_dynamic = !already_dynamic
+                    && super::super::device_x::stream_dynamic_depth_bias_enabled()
+                    && super::super::device_x::dynamic_depth_bias_supported(device.as_raw());
+                let (out, injected_dynamic) = if want_dynamic {
+                    stream_with_dynamic_depth_bias(&base_out).unwrap_or_else(|| (base_out.clone(), false))
+                } else {
+                    (base_out.clone(), false)
+                };
+                let mut used_dynamic = already_dynamic || injected_dynamic;
                 let mut noop_cold = || {};
-                match create_two_pass_mesh_pso(
+                let mut created = create_two_pass_mesh_pso(
                     device.as_raw(),
                     &out,
                     mesh_rs,
@@ -325,11 +336,34 @@ unsafe fn build_variant(entry: &Arc<QuadMaskEntry>) -> Result<Arc<QuadMaskBuilt>
                     kind,
                     &iid,
                     &mut noop_cold,
-                ) {
+                );
+                let retry = matches!(
+                    &created,
+                    Err(hr) if injected_dynamic
+                        && !(*hr == crate::util::E_ABORT && super::super::pso_async::is_warm_cutoff())
+                );
+                if retry {
+                    if let Ok(fallback) = create_two_pass_mesh_pso(
+                        device.as_raw(),
+                        &base_out,
+                        mesh_rs,
+                        &ps_c.samplers,
+                        kind,
+                        &iid,
+                        &mut noop_cold,
+                    ) {
+                        created = Ok(fallback);
+                        used_dynamic = false;
+                    }
+                }
+                match created {
                     Ok((mesh_pso, _)) => {
                         let raw = mesh_pso.into_raw();
                         note_live_pso(raw as usize, NativePsoKind::TwoPassMesh, out.shader_bytes());
                         note_pso_rs(raw, mesh_rs);
+                        if used_dynamic {
+                            super::super::device_x::note_dynamic_depth_bias_pso(raw as usize, static_bias);
+                        }
                         job_status.store(S_OK, Ordering::Release);
                         job_rs.store(mesh_rs as usize, Ordering::Release);
                         raw as usize
@@ -358,7 +392,7 @@ unsafe fn build_variant(entry: &Arc<QuadMaskEntry>) -> Result<Arc<QuadMaskBuilt>
                     job_status.store(E_INVALIDARG, Ordering::Release);
                     return 0;
                 };
-                let mut out = two_pass_mesh_stream(mesh_rs, *draw, ms_dxil, Some(&ps_c.dxil));
+                let mut base_out = two_pass_mesh_stream(mesh_rs, *draw, ms_dxil, Some(&ps_c.dxil));
                 let mut rt = D3D12_RT_FORMAT_ARRAY { NumRenderTargets: state.num_rts, RTFormats: state.rt_formats };
                 for f in rt.RTFormats.iter_mut() {
                     *f = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(
@@ -370,19 +404,35 @@ unsafe fn build_variant(entry: &Arc<QuadMaskEntry>) -> Result<Arc<QuadMaskBuilt>
                 );
                 let mut blend = state.blend;
                 sanitize_integer_rt_blend(&mut blend, rt.NumRenderTargets, &rt.RTFormats, logic_op_supported());
-                out.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, &blend);
-                out.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, &state.sample_mask);
-                out.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, &state.rasterizer);
-                out.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, &state.depth_stencil);
-                out.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, &rt);
-                out.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, &dsv);
-                out.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, &state.sample_desc);
-                out.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_NODE_MASK, &state.node_mask);
+                base_out.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, &blend);
+                base_out.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, &state.sample_mask);
+                base_out.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, &state.rasterizer);
+                base_out.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, &state.depth_stencil);
+                base_out.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, &rt);
+                base_out.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, &dsv);
+                base_out.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, &state.sample_desc);
+                base_out.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_NODE_MASK, &state.node_mask);
                 if state.flags.0 != 0 {
-                    out.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS, &state.flags);
+                    base_out.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS, &state.flags);
                 }
+                let clean = |v: f32| if v.is_finite() { v } else { 0.0 };
+                let static_bias = super::super::device_x::DepthBias::new(
+                    state.rasterizer.DepthBias as f32,
+                    clean(state.rasterizer.DepthBiasClamp),
+                    clean(state.rasterizer.SlopeScaledDepthBias),
+                );
+                let already_dynamic = stream_subobjects(&base_out.0).is_some_and(|s| stream_has_dynamic_depth_bias(&s));
+                let want_dynamic = !already_dynamic
+                    && super::super::device_x::stream_dynamic_depth_bias_enabled()
+                    && super::super::device_x::dynamic_depth_bias_supported(device.as_raw());
+                let (out, injected_dynamic) = if want_dynamic {
+                    stream_with_dynamic_depth_bias(&base_out).unwrap_or_else(|| (base_out.clone(), false))
+                } else {
+                    (base_out.clone(), false)
+                };
+                let mut used_dynamic = already_dynamic || injected_dynamic;
                 let mut noop_cold = || {};
-                match create_two_pass_mesh_pso(
+                let mut created = create_two_pass_mesh_pso(
                     device.as_raw(),
                     &out,
                     mesh_rs,
@@ -390,11 +440,34 @@ unsafe fn build_variant(entry: &Arc<QuadMaskEntry>) -> Result<Arc<QuadMaskBuilt>
                     "GS",
                     &iid,
                     &mut noop_cold,
-                ) {
+                );
+                let retry = matches!(
+                    &created,
+                    Err(hr) if injected_dynamic
+                        && !(*hr == crate::util::E_ABORT && super::super::pso_async::is_warm_cutoff())
+                );
+                if retry {
+                    if let Ok(fallback) = create_two_pass_mesh_pso(
+                        device.as_raw(),
+                        &base_out,
+                        mesh_rs,
+                        &ps_c.samplers,
+                        "GS",
+                        &iid,
+                        &mut noop_cold,
+                    ) {
+                        created = Ok(fallback);
+                        used_dynamic = false;
+                    }
+                }
+                match created {
                     Ok((mesh_pso, _)) => {
                         let raw = mesh_pso.into_raw();
                         note_live_pso(raw as usize, NativePsoKind::TwoPassMesh, out.shader_bytes());
                         note_pso_rs(raw, mesh_rs);
+                        if used_dynamic {
+                            super::super::device_x::note_dynamic_depth_bias_pso(raw as usize, static_bias);
+                        }
                         job_status.store(S_OK, Ordering::Release);
                         job_rs.store(mesh_rs as usize, Ordering::Release);
                         raw as usize

@@ -494,7 +494,7 @@ fn clean_uav_barrier_elision_respects_initial_dirty_repeat_and_gpu_work() {
         assert!(!is_uav_dirty(ptr));
 
         // 10. Reset (`on_pc_reset` and `bind::reset`) restores dirty=true so next list's first UAV(NULL) emits.
-        on_pc_reset(ptr);
+        on_pc_reset(ptr, 0);
         assert!(is_uav_dirty(ptr));
         uav_barrier_x(ptr, 0, std::ptr::null());
         assert_eq!(list.take_sent(), vec![uav_null]);

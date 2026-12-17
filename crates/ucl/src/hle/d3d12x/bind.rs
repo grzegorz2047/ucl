@@ -1600,8 +1600,8 @@ pub(super) use root_view_wants::view_span_of;
 mod command_signatures;
 use command_signatures::*;
 pub(super) use command_signatures::{
-    IndirectSignatureInfo, forget_dispatch_mesh_signature, note_dispatch_mesh_signature, note_indirect_sig_layout,
-    note_indirect_signature,
+    IndirectSignatureInfo, forget_dispatch_mesh_signature, indirect_signature, note_dispatch_mesh_signature,
+    note_indirect_sig_layout, note_indirect_signature,
 };
 
 mod resource_barriers;

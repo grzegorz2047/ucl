@@ -68,12 +68,26 @@ fn depth_bias_state_tracks_fallback_and_clear() {
         s.depth_bias = Some(DepthBias::new(-10.0, 0.0, 1.0));
         s.pso_dirty = true;
     }).unwrap();
-    // Switching to a non-dynamic PSO while depth bias is active keeps pso_dirty for fallback
+    // Default (`UCL_DEPTH_BIAS_CLEAR_ON_PSO=1`): switching PSOs clears dynamic depth bias and pso_dirty
     unsafe { on_set_pipeline_state(l, 0xCCC) };
     LISTS.with_if_present(key, |s| {
         assert_eq!(s.bound_pso, 0xCCC);
-        assert!(s.pso_dirty);
+        assert!(s.depth_bias.is_none());
+        assert!(!s.pso_dirty);
+        assert!(s.bindings.cleared_bias_on_pso_switch);
+        // Re-arm an override to verify opt-out sticky mode keeps pso_dirty across PSO switches
+        s.depth_bias = Some(DepthBias::new(-10.0, 0.0, 1.0));
+        s.pso_dirty = true;
     }).unwrap();
+    {
+        let _sticky = graphics_state::set_depth_bias_clear_on_pso_for_test(false);
+        unsafe { on_set_pipeline_state(l, 0xCCE) };
+        LISTS.with_if_present(key, |s| {
+            assert_eq!(s.bound_pso, 0xCCE);
+            assert!(s.depth_bias.is_some());
+            assert!(s.pso_dirty);
+        }).unwrap();
+    }
     // ClearState resets depth bias, native_bias, and dirty flag
     unsafe { on_clear_state(l, 0xDDD) };
     LISTS.with_if_present(key, |s| {
@@ -117,33 +131,52 @@ fn depth_bias_native_list9_and_bundle_fallback() {
         on_create(raw, alloc.as_raw() as usize, pso_dyn_zero, D3D12_COMMAND_LIST_TYPE_DIRECT);
 
         if supported && has_list9 {
-            // Fractional f32 depth bias takes the native ID3D12GraphicsCommandList9 path
-            // without rounding to i32 or dirtying the patched-PSO fallback cache.
-            set_depth_bias_x(raw, -125.75, 0.05, 1.25);
+            // Integer depth bias + fractional clamp/slope take the native ID3D12GraphicsCommandList9
+            // path without dirtying the patched-PSO fallback cache.
+            set_depth_bias_x(raw, -125, 0.05, 1.25, 1);
             LISTS.with_if_present(key, |s| {
-                assert_eq!(s.depth_bias, Some(DepthBias::new(-125.75, 0.05, 1.25)));
-                assert_eq!(s.native_bias, DepthBias::new(-125.75, 0.05, 1.25));
-                assert_eq!(s.native_bias.depth_bias(), -125.75);
+                assert_eq!(s.depth_bias, Some(DepthBias::new(-125.0, 0.05, 1.25)));
+                assert_eq!(s.native_bias, DepthBias::new(-125.0, 0.05, 1.25));
+                assert_eq!(s.native_bias.depth_bias(), -125.0);
+                assert_eq!(s.bindings.depth_clip_enable, Some(true));
                 assert!(!s.pso_dirty);
             }).unwrap();
             assert_eq!(device_x::depth_bias_cache_len(), cache_before);
 
-            // Resetting depth bias to 0 updates native_bias to ZERO without touching fallback cache.
-            set_depth_bias_x(raw, 0.0, 0.0, 0.0);
+            // Explicit (0, 0, 0) override keeps `Some(DepthBias::ZERO)` on the current PSO (must not
+            // collapse to `None`).
+            set_depth_bias_x(raw, 0, 0.0, 0.0, 1);
             LISTS.with_if_present(key, |s| {
-                assert!(s.depth_bias.is_none());
+                assert_eq!(s.depth_bias, Some(DepthBias::ZERO));
                 assert_eq!(s.native_bias, DepthBias::ZERO);
                 assert!(!s.pso_dirty);
             }).unwrap();
 
-            // Binding a dynamic PSO with non-zero static bias syncs native_bias to its static bias.
+            // SetPipelineState to `pso_dyn_static` clears prior PSO override back to `None` and loads
+            // `pso_dyn_static`'s baked static bias natively; explicit `(0, 0, 0)` on `pso_dyn_static`
+            // then overrides it back to 0.
             on_set_pipeline_state(raw, pso_dyn_static);
             LISTS.with_if_present(key, |s| {
+                assert!(s.depth_bias.is_none());
+                assert_eq!(s.native_bias, static_bias);
+                assert!(!s.pso_dirty);
+            }).unwrap();
+            set_depth_bias_x(raw, 0, 0.0, 0.0, 1);
+            LISTS.with_if_present(key, |s| {
+                assert_eq!(s.depth_bias, Some(DepthBias::ZERO));
+                assert_eq!(s.native_bias, DepthBias::ZERO);
+                assert!(!s.pso_dirty);
+            }).unwrap();
+
+            // ClearState clears dynamic override (`None`) and seeds `pso_dyn_static`'s static bias.
+            on_clear_state(raw, pso_dyn_static);
+            LISTS.with_if_present(key, |s| {
+                assert!(s.depth_bias.is_none());
                 assert_eq!(s.native_bias, static_bias);
                 assert!(!s.pso_dirty);
             }).unwrap();
 
-            // Switching back to a zero-static-bias dynamic PSO restores native_bias to ZERO.
+            // Switching back to a zero-static-bias dynamic PSO with `depth_bias == None` restores ZERO.
             on_set_pipeline_state(raw, pso_dyn_zero);
             LISTS.with_if_present(key, |s| {
                 assert_eq!(s.native_bias, DepthBias::ZERO);
@@ -153,7 +186,7 @@ fn depth_bias_native_list9_and_bundle_fallback() {
 
         // Non-dynamic PSO must fall back to the patched-PSO cache (pso_dirty = true).
         on_set_pipeline_state(raw, pso_static_only);
-        set_depth_bias_x(raw, -50.0, 0.0, 0.0);
+        set_depth_bias_x(raw, -50, 0.0, 0.0, 1);
         LISTS.with_if_present(key, |s| {
             assert_eq!(s.depth_bias, Some(DepthBias::new(-50.0, 0.0, 0.0)));
             assert!(s.pso_dirty);
@@ -163,7 +196,7 @@ fn depth_bias_native_list9_and_bundle_fallback() {
         // Bundle lists cannot call ID3D12GraphicsCommandList9::RSSetDepthBias and must fall back.
         let b_raw = 0x9100_00F0usize as *mut c_void;
         on_create(b_raw, 0x100, pso_dyn_zero, D3D12_COMMAND_LIST_TYPE_BUNDLE);
-        set_depth_bias_x(b_raw, -75.0, 0.0, 0.0);
+        set_depth_bias_x(b_raw, -75, 0.0, 0.0, 1);
         LISTS.with_if_present(b_raw as usize, |s| {
             assert!(s.pso_dirty);
             assert_eq!(s.native_bias, DepthBias::ZERO);
@@ -214,26 +247,38 @@ fn depth_bias_native_path_exact_f32_and_list9_fallback() {
         on_create(l, 0x100, pso_dyn_static, D3D12_COMMAND_LIST_TYPE_DIRECT);
         assert_eq!(*calls.borrow(), vec![(key, -500.0, 0.25, 2.0)]);
 
-        // 2. Switching to zero-static-bias dynamic PSO resets native RSSetDepthBias to (0, 0, 0).
+        // 2. Switching to zero-static-bias dynamic PSO loads its baked ZERO bias natively
+        //    without emitting a redundant RSSetDepthBias call.
+        let n_after_create = calls.borrow().len();
         on_set_pipeline_state(l, pso_dyn_zero);
-        assert_eq!(calls.borrow().last(), Some(&(key, 0.0, 0.0, 0.0)));
+        assert_eq!(calls.borrow().len(), n_after_create);
+        LISTS.with_if_present(key, |s| {
+            assert_eq!(s.depth_bias, None);
+            assert_eq!(s.native_bias, DepthBias::ZERO);
+        }).unwrap();
 
-        // 3. Fractional f32 override is forwarded verbatim (no i32 rounding, no fallback PSO cache).
-        set_depth_bias_x(l, -1000.5, 0.05, 1.5);
-        assert_eq!(calls.borrow().last(), Some(&(key, -1000.5, 0.05, 1.5)));
+        // 3. Integer depth bias + fractional clamp/slope are forwarded cleanly (no fallback PSO cache).
+        set_depth_bias_x(l, -1000, 0.05, 1.5, 1);
+        assert_eq!(calls.borrow().last(), Some(&(key, -1000.0, 0.05, 1.5)));
         assert_eq!(device_x::depth_bias_cache_len(), cache_before);
         LISTS.with_if_present(key, |s| {
             assert!(!s.pso_dirty);
-            assert_eq!(s.native_bias, DepthBias::new(-1000.5, 0.05, 1.5));
+            assert_eq!(s.native_bias, DepthBias::new(-1000.0, 0.05, 1.5));
         }).unwrap();
 
-        // 4. Switching between dynamic PSOs while override is active keeps the override without redundant calls.
+        // 4. Switching to `pso_dyn_static` clears the prior PSO override back to `None` and records
+        //    `pso_dyn_static`'s baked static bias without a redundant RSSetDepthBias call.
         let n_before = calls.borrow().len();
         on_set_pipeline_state(l, pso_dyn_static);
         assert_eq!(calls.borrow().len(), n_before);
+        LISTS.with_if_present(key, |s| {
+            assert_eq!(s.depth_bias, None);
+            assert_eq!(s.native_bias, DepthBias::new(-500.0, 0.25, 2.0));
+        }).unwrap();
 
-        // 5. Resetting to (0, 0, 0) sets native bias to (0, 0, 0); ClearState with static-bias PSO re-seeds it.
-        set_depth_bias_x(l, 0.0, 0.0, 0.0);
+        // 5. Explicit (0, 0, 0) on `pso_dyn_static` overrides baked static bias to (0, 0, 0);
+        //    ClearState with static-bias PSO clears override and re-seeds baked bias.
+        set_depth_bias_x(l, 0, 0.0, 0.0, 1);
         assert_eq!(calls.borrow().last(), Some(&(key, 0.0, 0.0, 0.0)));
         on_clear_state(l, pso_dyn_static);
         assert_eq!(calls.borrow().last(), Some(&(key, -500.0, 0.25, 2.0)));
@@ -241,17 +286,17 @@ fn depth_bias_native_path_exact_f32_and_list9_fallback() {
         // 6. If ID3D12GraphicsCommandList9 is unavailable, set_depth_bias_x falls back cleanly to pso_dirty.
         on_set_pipeline_state(l, pso_dyn_zero);
         allow.set(false);
-        set_depth_bias_x(l, -42.5, 0.0, 0.0);
+        set_depth_bias_x(l, -42, 0.0, 0.0, 1);
         LISTS.with_if_present(key, |s| {
             assert!(s.pso_dirty);
-            assert_eq!(s.depth_bias, Some(DepthBias::new(-42.5, 0.0, 0.0)));
+            assert_eq!(s.depth_bias, Some(DepthBias::new(-42.0, 0.0, 0.0)));
         }).unwrap();
 
         // 7. Non-dynamic PSO always uses the patched-PSO fallback and never invokes RSSetDepthBias.
         allow.set(true);
         let n_before = calls.borrow().len();
         on_set_pipeline_state(l, pso_static_only);
-        set_depth_bias_x(l, -10.0, 0.0, 0.0);
+        set_depth_bias_x(l, -10, 0.0, 0.0, 1);
         assert_eq!(calls.borrow().len(), n_before);
         LISTS.with_if_present(key, |s| {
             assert!(s.pso_dirty);
@@ -910,7 +955,7 @@ fn set_predication_buffer_state_transitions_and_lifecycle() {
         // (g) on_pc_reset clears predication & pred_in_state so subsequent before_close emits 0 barriers.
         apply_predication_copy(list_ptr, uma_buf, 0x100, pb_raw, D3D12_PREDICATION_OP_EQUAL_ZERO);
         take_events();
-        on_pc_reset(list_ptr);
+        on_pc_reset(list_ptr, 0);
         before_close(list_ptr);
         assert!(take_events().is_empty(), "on_pc_reset must clear pred_in_state before before_close");
     }
@@ -1246,7 +1291,7 @@ fn fixed_function_state_dedup_invalidated_by_reset_clear_bundle_and_segment_clea
         assert_eq!(snapshot(), [2, 2, 2, 2, 2]);
 
         // PC Reset invalidates all 5 cached fixed-function states.
-        on_pc_reset(list_ptr);
+        on_pc_reset(list_ptr, 0);
         send_all();
         assert_eq!(snapshot(), [3, 3, 3, 3, 3], "on_pc_reset must invalidate dedup cache");
         send_all();
@@ -1457,7 +1502,7 @@ fn d24_convert_helper_draw_invalidates_viewport_and_scissor_dedup() {
         assert_eq!(fake.scissors.lock().unwrap().len(), 4, "subsequent identical scissor must deduplicate again");
 
         // Case 2: fresh/reset list with NO prior title viewport or scissor before helper draw.
-        on_pc_reset(list_ptr);
+        on_pc_reset(list_ptr, 0);
         fake.viewports.lock().unwrap().clear();
         fake.scissors.lock().unwrap().clear();
 
@@ -2008,7 +2053,7 @@ fn topology_dedup_rect_list_and_lifecycle_invalidation() {
         assert_eq!(take_calls(), vec![5], "on_clear_state must invalidate DEDUP_TOPOLOGY");
 
         // 3. PC Reset invalidates DEDUP_TOPOLOGY.
-        on_pc_reset(list_ptr);
+        on_pc_reset(list_ptr, 0);
         ia_set_topology_x(list_ptr, 5);
         ia_set_topology_x(list_ptr, 5);
         assert_eq!(take_calls(), vec![5], "on_pc_reset must invalidate DEDUP_TOPOLOGY");
@@ -2137,7 +2182,7 @@ fn d24_convert_helper_draw_invalidates_topology_dedup_and_bundle_triangle_list()
 
         // 2. Unprimed list (no prior title topology) after helper native set_topo(4) + restore:
         //    title's first ia_set_topology_x(4) must still forward to native vtable.
-        on_pc_reset(list_ptr);
+        on_pc_reset(list_ptr, 0);
         pc::<unsafe extern "system" fn(*mut c_void, u32)>(list_ptr, PC_IA_SET_PRIMITIVE_TOPOLOGY)(list_ptr, 4);
         restore_after_d24_convert(list_ptr, false, true);
         assert_eq!(take_events(), vec![4], "unprimed list must not emit a restore topology call");

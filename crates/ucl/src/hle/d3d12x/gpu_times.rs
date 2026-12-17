@@ -21,9 +21,9 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::mem::{offset_of, size_of, transmute};
+use std::mem::{offset_of, size_of, transmute, ManuallyDrop};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::core::{Interface, HRESULT};
@@ -45,6 +45,20 @@ const MIN_CALLS: u64 = 100;
 const TOP: usize = 60;
 /// how long the report waits for the GPU to write the frames' stamps
 const READ_WAIT: Duration = Duration::from_secs(10);
+/// bounded timeout per post-submit queue drain in `UCL_GPU_TIMES_SYNC=1` mode
+const SYNC_DRAIN_TIMEOUT_MS: u32 = 500;
+
+fn parse_sync_flag(v: Option<&str>) -> bool {
+    matches!(v.map(str::trim), Some("1"))
+}
+
+/// Opt-in `UCL_GPU_TIMES_SYNC=1` (default OFF): isolates each measured call with UAV barriers
+/// plus dedicated `[start, end]` timestamps and drains each Direct/Compute submit before
+/// returning so cross-queue overlap does not skew per-program timing.
+fn sync_times() -> bool {
+    static SYNC: OnceLock<bool> = OnceLock::new();
+    *SYNC.get_or_init(|| parse_sync_flag(std::env::var("UCL_GPU_TIMES_SYNC").ok().as_deref()))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Config {
@@ -246,13 +260,29 @@ fn next_query(runs: &mut Vec<(u32, u32)>, take: impl FnOnce() -> Option<u32>) ->
 type EndQueryFn = unsafe extern "system" fn(*mut c_void, usize, D3D12_QUERY_TYPE, u32);
 type ResolveFn = unsafe extern "system" fn(*mut c_void, usize, D3D12_QUERY_TYPE, u32, u32, usize, u64);
 type GetTypeFn = unsafe extern "system" fn(*mut c_void) -> D3D12_COMMAND_LIST_TYPE;
+type ResourceBarrierFn = unsafe extern "system" fn(*mut c_void, u32, *const D3D12_RESOURCE_BARRIER);
 const END_QUERY: usize = offset_of!(ID3D12GraphicsCommandList_Vtbl, EndQuery) / size_of::<usize>();
 const RESOLVE: usize = offset_of!(ID3D12GraphicsCommandList_Vtbl, ResolveQueryData) / size_of::<usize>();
 const GET_TYPE: usize = offset_of!(ID3D12CommandList_Vtbl, GetType) / size_of::<usize>();
+const RESOURCE_BARRIER: usize = offset_of!(ID3D12GraphicsCommandList_Vtbl, ResourceBarrier) / size_of::<usize>();
 
 unsafe fn list_type(list: *mut c_void) -> D3D12_COMMAND_LIST_TYPE {
     let f: GetTypeFn = transmute(pc_fn(list, GET_TYPE));
     f(list)
+}
+
+unsafe fn uav_barrier(list: *mut c_void) {
+    let b = D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                pResource: ManuallyDrop::new(None),
+            }),
+        },
+    };
+    let f: ResourceBarrierFn = transmute(pc_fn(list, RESOURCE_BARRIER));
+    f(list, 1, &b);
 }
 
 /// A timestamp on `list` (the PC's own EndQuery) in the next query of its recording.
@@ -263,17 +293,31 @@ unsafe fn stamp(heap: &Heap, r: &mut Rec, list: *mut c_void) -> Option<u32> {
     Some(q)
 }
 
-/// Before call `op`: it starts at the stamp after the list's last call, or at one made now.
-/// False: the heap is used up.
-unsafe fn open(heap: &Heap, r: &mut Rec, list: *mut c_void, op: Op) -> bool {
-    open_with_split(heap, r, list, op, split_compute_times())
-}
-
-unsafe fn open_with_split(heap: &Heap, r: &mut Rec, list: *mut c_void, op: Op, split: bool) -> bool {
+fn open_state(
+    r: &mut Rec,
+    op: Op,
+    split: bool,
+    sync: bool,
+    mut emit_uav: impl FnMut(),
+    mut emit_stamp: impl FnMut(&mut Rec) -> Option<u32>,
+) -> bool {
+    if sync {
+        emit_uav();
+        let Some(start) = emit_stamp(r) else { return false };
+        let dispatch = (split && op.program.kind == Kind::Compute).then_some(start);
+        r.last = Some(start);
+        r.open = Some((start, dispatch, op));
+        return true;
+    }
     let previous = r.last;
-    let Some(start) = r.last.or_else(|| stamp(heap, r, list)) else { return false };
+    let Some(start) = (match r.last {
+        Some(q) => Some(q),
+        None => emit_stamp(r),
+    }) else {
+        return false;
+    };
     let dispatch = if split && op.program.kind == Kind::Compute {
-        if previous.is_some() { stamp(heap, r, list) } else { Some(start) }
+        if previous.is_some() { emit_stamp(r) } else { Some(start) }
     } else {
         None
     };
@@ -282,15 +326,48 @@ unsafe fn open_with_split(heap: &Heap, r: &mut Rec, list: *mut c_void, op: Op, s
     true
 }
 
-/// After the call `open` began: its end stamp, the next call's start. False: the heap is used up.
-unsafe fn shut(heap: &Heap, r: &mut Rec, list: *mut c_void) -> bool {
+fn shut_state(
+    r: &mut Rec,
+    sync: bool,
+    mut emit_uav: impl FnMut(),
+    mut emit_stamp: impl FnMut(&mut Rec) -> Option<u32>,
+) -> bool {
     let Some((start, dispatch, op)) = r.open.take() else { return true };
-    let end = stamp(heap, r, list);
+    if sync {
+        emit_uav();
+    }
+    let end = emit_stamp(r);
     if let Some(end) = end {
         r.spans.push(Span { start, dispatch, end, op });
     }
-    r.last = end;
+    r.last = if sync { None } else { end };
     end.is_some()
+}
+
+/// Before call `op`: it starts at the stamp after the list's last call, or at one made now
+/// (or a dedicated barrier + fresh stamp when `UCL_GPU_TIMES_SYNC=1`). False: the heap is full.
+unsafe fn open(heap: &Heap, r: &mut Rec, list: *mut c_void, op: Op) -> bool {
+    open_with_options(heap, r, list, op, split_compute_times(), sync_times())
+}
+
+unsafe fn open_with_options(heap: &Heap, r: &mut Rec, list: *mut c_void, op: Op, split: bool, sync: bool) -> bool {
+    open_state(r, op, split, sync, || uav_barrier(list), |r| stamp(heap, r, list))
+}
+
+#[cfg(test)]
+unsafe fn open_with_split(heap: &Heap, r: &mut Rec, list: *mut c_void, op: Op, split: bool) -> bool {
+    open_with_options(heap, r, list, op, split, false)
+}
+
+/// After the call `open` began: its end stamp (preceded by a UAV barrier in sync mode).
+/// False: the heap is used up.
+unsafe fn shut_with_sync(heap: &Heap, r: &mut Rec, list: *mut c_void, sync: bool) -> bool {
+    shut_state(r, sync, || uav_barrier(list), |r| stamp(heap, r, list))
+}
+
+#[cfg(test)]
+unsafe fn shut(heap: &Heap, r: &mut Rec, list: *mut c_void) -> bool {
+    shut_with_sync(heap, r, list, false)
 }
 
 /// Before `list` closes: its stamps resolved into the readback buffer, its calls kept for its
@@ -359,7 +436,8 @@ pub(super) unsafe fn after(list: *mut c_void) {
         return;
     }
     let Some(heap) = HEAP.get() else { return };
-    if !RECS.with(list as usize, |r| shut(heap, r, list)) {
+    let sync = sync_times();
+    if !RECS.with(list as usize, |r| shut_with_sync(heap, r, list, sync)) {
         UNMEASURED.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -410,6 +488,65 @@ struct Taken {
 static FRAME: Mutex<Option<Frame>> = Mutex::new(None);
 static TAKEN: Mutex<Vec<Taken>> = Mutex::new(Vec::new());
 
+struct SyncQueueFence {
+    fence: ID3D12Fence,
+    next: Mutex<u64>,
+}
+
+// SAFETY: ID3D12Fence is free-threaded; `next` serializes monotonic signal values on this queue.
+unsafe impl Send for SyncQueueFence {}
+unsafe impl Sync for SyncQueueFence {}
+
+static SYNC_QUEUES: Mutex<Option<HashMap<usize, Arc<SyncQueueFence>>>> = Mutex::new(None);
+static SYNC_DRAINS: AtomicU64 = AtomicU64::new(0);
+static SYNC_DRAINS_SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+/// Opt-in `UCL_GPU_TIMES_SYNC=1` post-submit drain. Must be called strictly outside submit /
+/// allocator locks (`q_execute_command_lists` after `note_execute`) so concurrent cross-queue
+/// signals are never blocked; skips when held queues or armed GPU waits are active.
+pub(super) unsafe fn after_submit_sync(queue: *mut c_void, lists: &[*mut c_void]) {
+    if !recording() || !sync_times() || queue.is_null() || lists.is_empty() {
+        return;
+    }
+    let ty = list_type(lists[0]);
+    if ty != D3D12_COMMAND_LIST_TYPE_DIRECT && ty != D3D12_COMMAND_LIST_TYPE_COMPUTE {
+        return;
+    }
+    if super::deferred_queue::has_held_queues() || super::list_x::has_armed_gpu_waits() {
+        SYNC_DRAINS_SKIPPED.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let raw_dev = super::real::device_raw();
+    let Some(dev) = ID3D12Device::from_raw_borrowed(&raw_dev) else { return };
+    let Some(q) = ID3D12CommandQueue::from_raw_borrowed(&queue) else { return };
+    let qf = {
+        let mut map = SYNC_QUEUES.lock().unwrap();
+        let map = map.get_or_insert_with(HashMap::new);
+        if let Some(existing) = map.get(&(queue as usize)) {
+            Arc::clone(existing)
+        } else {
+            let Ok(fence) = dev.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) else { return };
+            let entry = Arc::new(SyncQueueFence { fence, next: Mutex::new(0) });
+            map.insert(queue as usize, Arc::clone(&entry));
+            entry
+        }
+    };
+    let signaled = {
+        let mut next = qf.next.lock().unwrap();
+        let val = next.saturating_add(1);
+        if super::real::native_queue_signal(q, &qf.fence, val).is_ok() {
+            *next = val;
+            Some(val)
+        } else {
+            None
+        }
+    };
+    if let Some(val) = signaled {
+        let _ = crate::gpu::fence::wait(&qf.fence, val, dev, None, SYNC_DRAIN_TIMEOUT_MS);
+        SYNC_DRAINS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 unsafe fn frequency(queue: *mut c_void) -> u64 {
     const SLOT: usize = offset_of!(ID3D12CommandQueue_Vtbl, GetTimestampFrequency) / size_of::<usize>();
     let f: unsafe extern "system" fn(*mut c_void, *mut u64) -> HRESULT = transmute(pc_fn(queue, SLOT));
@@ -456,7 +593,9 @@ pub(super) unsafe fn present(present: u64) {
         if t0.elapsed() < c.after {
             return;
         }
-        let count = (c.frames + 2) * PER_FRAME;
+        let sync_on = sync_times();
+        let per_frame = if sync_on { PER_FRAME * 2 } else { PER_FRAME };
+        let count = (c.frames + 2) * per_frame;
         let raw = super::real::device_raw();
         let made = match ID3D12Device::from_raw_borrowed(&raw) {
             Some(dev) => Heap::make(dev, count),
@@ -475,8 +614,9 @@ pub(super) unsafe fn present(present: u64) {
         *FRAME.lock().unwrap() = Some(Frame::new(true));
         STATE.store(RECORDING, Ordering::Relaxed);
         crate::xlog_info!(
-            "D3D12.X: GPU times: measuring {} frame(s) from present {present} on, in a query heap of {count} timestamps ({PER_FRAME} for each frame)",
-            c.frames
+            "D3D12.X: GPU times: measuring {} frame(s) from present {present} on, in a query heap of {count} timestamps ({per_frame} for each frame){}",
+            c.frames,
+            if sync_on { " [UCL_GPU_TIMES_SYNC=1]" } else { "" }
         );
         return;
     }
@@ -493,8 +633,16 @@ pub(super) unsafe fn present(present: u64) {
     }
     STATE.store(DONE, Ordering::Relaxed);
     *FRAME.lock().unwrap() = None;
+    *SYNC_QUEUES.lock().unwrap() = None;
+    let sync_on = sync_times();
+    let (sync_drains, sync_skipped) = (
+        SYNC_DRAINS.swap(0, Ordering::Relaxed),
+        SYNC_DRAINS_SKIPPED.swap(0, Ordering::Relaxed),
+    );
     let frames = std::mem::take(&mut *taken);
-    let _ = std::thread::Builder::new().name("ucl-gpu-times".into()).spawn(move || report(frames, c, full));
+    let _ = std::thread::Builder::new()
+        .name("ucl-gpu-times".into())
+        .spawn(move || report(frames, c, full, sync_on, sync_drains, sync_skipped));
 }
 
 fn split_compute_times() -> bool {
@@ -507,37 +655,116 @@ fn split_ns(start: u64, middle: u64, end: u64, hz: u64) -> Option<(u64, u64)> {
     Some((ticks_ns(middle - start, hz), ticks_ns(end - middle, hz)))
 }
 
+struct SplitSubmitRead {
+    ty: D3D12_COMMAND_LIST_TYPE,
+    hz: u64,
+    calls: Vec<(Program, u64, u64, u64)>,
+}
+
+#[derive(Default)]
+struct SplitTotal {
+    lead_ns: u64,
+    work_ns: u64,
+    valid: u64,
+    bad: u64,
+    direct_calls: u64,
+    compute_calls: u64,
+    work_samples: Vec<u64>,
+}
+
+fn compute_split_lines(
+    submits: &[SplitSubmitRead],
+    frame_count: usize,
+    wave: &dyn Fn(u64) -> Option<&'static str>,
+) -> Vec<String> {
+    let mut by_program: HashMap<Program, SplitTotal> = HashMap::new();
+    let (mut direct_lead, mut direct_work, mut direct_pairs) = (0u64, 0u64, 0u64);
+    let (mut compute_lead, mut compute_work, mut compute_pairs) = (0u64, 0u64, 0u64);
+    for sub in submits {
+        for &(program, start, mid, end) in &sub.calls {
+            let totals = by_program.entry(program).or_default();
+            if let Some((lead, work)) = split_ns(start, mid, end, sub.hz) {
+                totals.lead_ns += lead;
+                totals.work_ns += work;
+                totals.valid += 1;
+                totals.work_samples.push(work);
+                if sub.ty == D3D12_COMMAND_LIST_TYPE_DIRECT {
+                    totals.direct_calls += 1;
+                    direct_lead += lead;
+                    direct_work += work;
+                    direct_pairs += 1;
+                } else if sub.ty == D3D12_COMMAND_LIST_TYPE_COMPUTE {
+                    totals.compute_calls += 1;
+                    compute_lead += lead;
+                    compute_work += work;
+                    compute_pairs += 1;
+                }
+            } else {
+                totals.bad += 1;
+            }
+        }
+    }
+    if by_program.is_empty() {
+        return Vec::new();
+    }
+    let divisor = 1e6 * frame_count.max(1) as f64;
+    let mut out = vec![format!(
+        "queues: direct lead={:.3} dispatch={:.3} ms/frame ({direct_pairs} pairs), compute lead={:.3} dispatch={:.3} ms/frame ({compute_pairs} pairs)",
+        direct_lead as f64 / divisor,
+        direct_work as f64 / divisor,
+        compute_lead as f64 / divisor,
+        compute_work as f64 / divisor,
+    )];
+    let mut rows: Vec<_> = by_program.into_iter().collect();
+    rows.sort_unstable_by_key(|(p, t)| (std::cmp::Reverse(t.lead_ns + t.work_ns), *p));
+    for (p, t) in rows.into_iter().take(12) {
+        let (mean, p50, p95, max) = sample_percentiles_ns(&t.work_samples);
+        let q = queue_label(t.direct_calls, t.compute_calls);
+        out.push(format!(
+            "[{q}] {} lead={:.3} dispatch={:.3} ms/frame (call mean {:.3} / p50 {:.3} / p95 {:.3} / max {:.3} ms) pairs={} invalid={}",
+            program_text(&p, wave),
+            t.lead_ns as f64 / divisor,
+            t.work_ns as f64 / divisor,
+            mean as f64 / 1e6,
+            p50 as f64 / 1e6,
+            p95 as f64 / 1e6,
+            max as f64 / 1e6,
+            t.valid,
+            t.bad,
+        ));
+    }
+    out
+}
+
 // Preserve the original interval, call counts and ranking. An extra timestamp
 // immediately before compute separates the preceding commands on the same list.
 // Never combine timestamps from different queues or from different recordings.
 fn report_compute_split(frames: &[Taken], heap: &Heap) {
-    let mut by_program: HashMap<Program, (u64, u64, u64, u64)> = HashMap::new();
-    for sub in frames.iter().flat_map(|f| &f.submits) {
-        for sp in &sub.spans {
-            let Some(mid) = sp.dispatch else { continue };
-            let totals = by_program.entry(sp.op.program).or_default();
-            if let Some((lead, work)) = split_ns(heap.word(sp.start), heap.word(mid), heap.word(sp.end), sub.hz) {
-                totals.0 += lead;
-                totals.1 += work;
-                totals.2 += 1;
-            } else {
-                totals.3 += 1;
-            }
-        }
-    }
-    let mut rows: Vec<_> = by_program.into_iter().collect();
-    rows.sort_unstable_by_key(|(p, t)| (std::cmp::Reverse(t.0 + t.1), *p));
-    let divisor = 1e6 * frames.len().max(1) as f64;
-    for (p, (lead, body, valid, bad)) in rows.into_iter().take(12) {
-        crate::xlog_info!(
-            "D3D12.X: GPU compute split: {} lead={:.3} dispatch={:.3} ms/frame pairs={valid} invalid={bad}",
-            program_text(&p, &super::gpu_profile::wave_of), lead as f64 / divisor, body as f64 / divisor
-        );
+    let submits: Vec<SplitSubmitRead> = frames
+        .iter()
+        .flat_map(|f| &f.submits)
+        .map(|sub| SplitSubmitRead {
+            ty: sub.ty,
+            hz: sub.hz,
+            calls: sub
+                .spans
+                .iter()
+                .filter_map(|sp| {
+                    sp.dispatch.map(|mid| {
+                        (sp.op.program, heap.word(sp.start), heap.word(mid), heap.word(sp.end))
+                    })
+                })
+                .collect(),
+        })
+        .filter(|sub| !sub.calls.is_empty())
+        .collect();
+    for line in compute_split_lines(&submits, frames.len(), &super::gpu_profile::wave_of) {
+        crate::xlog_info!("D3D12.X: GPU compute split: {line}");
     }
 }
 
 /// Waits for the GPU to write the frames' stamps (`READ_WAIT` at most) and logs the table.
-fn report(frames: Vec<Taken>, c: Config, full: bool) {
+fn report(frames: Vec<Taken>, c: Config, full: bool, sync_on: bool, sync_drains: u64, sync_skipped: u64) {
     let Some(heap) = HEAP.get() else { return };
     let deadline = Instant::now() + READ_WAIT;
     let all = || frames.iter().flat_map(|f| &f.submits).flat_map(|s| &s.spans).all(|s| {
@@ -563,7 +790,7 @@ fn report(frames: Vec<Taken>, c: Config, full: bool) {
                 .collect(),
         })
         .collect();
-    for line in lines(&reads, &c, full, heap.count, &super::gpu_profile::wave_of) {
+    for line in lines_with_mode(&reads, &c, full, heap.count, &super::gpu_profile::wave_of, sync_on, sync_drains, sync_skipped) {
         crate::xlog_info!("D3D12.X: GPU times: {line}");
     }
 }
@@ -597,6 +824,10 @@ struct Total {
     max: u64,
     size: [u32; 3],
     indirect: bool,
+    /// per-call durations (ns) across measured frames, for median / p95
+    samples: Vec<u64>,
+    direct_calls: u64,
+    compute_calls: u64,
 }
 
 #[derive(Default, Debug, PartialEq)]
@@ -607,6 +838,12 @@ struct FrameSum {
     ns: u64,
     /// first stamp to last, where every submit's queue has the same clock
     span: Option<u64>,
+    direct_calls: u64,
+    direct_ns: u64,
+    direct_span: Option<u64>,
+    compute_calls: u64,
+    compute_ns: u64,
+    compute_span: Option<u64>,
     unmeasured: u64,
     dropped: u64,
     /// stamps not written by the time the report read them, and written out of order
@@ -621,6 +858,44 @@ fn ticks_ns(ticks: u64, hz: u64) -> u64 {
     (ticks as u128 * 1_000_000_000 / hz.max(1) as u128) as u64
 }
 
+/// `(mean, median/p50, p95, max)` in nanoseconds over a program's per-call samples.
+fn sample_percentiles_ns(samples: &[u64]) -> (u64, u64, u64, u64) {
+    let n = samples.len();
+    if n == 0 {
+        return (0, 0, 0, 0);
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_unstable();
+    let sum: u128 = sorted.iter().map(|&x| x as u128).sum();
+    let mean = (sum / n as u128) as u64;
+    let p50 = if n % 2 == 1 {
+        sorted[n / 2]
+    } else {
+        ((sorted[n / 2 - 1] as u128 + sorted[n / 2] as u128) / 2) as u64
+    };
+    let p95_idx = ((95 * n).div_ceil(100)).saturating_sub(1).min(n - 1);
+    let p95 = sorted[p95_idx];
+    let max = sorted[n - 1];
+    (mean, p50, p95, max)
+}
+
+fn total_stats_ns(t: &Total) -> (u64, u64, u64, u64) {
+    if !t.samples.is_empty() {
+        return sample_percentiles_ns(&t.samples);
+    }
+    let mean = if t.calls > 0 { t.ns / t.calls } else { 0 };
+    (mean, mean, t.max, t.max)
+}
+
+fn queue_label(direct_calls: u64, compute_calls: u64) -> &'static str {
+    match (direct_calls > 0, compute_calls > 0) {
+        (true, false) => "direct",
+        (false, true) => "compute",
+        (true, true) => "direct+compute",
+        (false, false) => "other",
+    }
+}
+
 /// The programs' totals over all `frames`, and each frame's sums.
 fn summarize(frames: &[FrameRead]) -> (HashMap<Program, Total>, Vec<FrameSum>) {
     let mut totals: HashMap<Program, Total> = HashMap::new();
@@ -629,8 +904,27 @@ fn summarize(frames: &[FrameRead]) -> (HashMap<Program, Total>, Vec<FrameSum>) {
         let mut s = FrameSum { present: f.present, wall: f.wall, unmeasured: f.unmeasured, dropped: f.dropped, ..Default::default() };
         let one_clock = f.submits.windows(2).all(|w| w[0].hz == w[1].hz);
         let (mut lo, mut hi) = (u64::MAX, 0u64);
+        let (mut direct_clock, mut direct_one_clock, mut d_lo, mut d_hi) = (None::<u64>, true, u64::MAX, 0u64);
+        let (mut compute_clock, mut compute_one_clock, mut c_lo, mut c_hi) = (None::<u64>, true, u64::MAX, 0u64);
         for sub in &f.submits {
             s.bare += sub.bare;
+            let is_direct = sub.ty == D3D12_COMMAND_LIST_TYPE_DIRECT;
+            let is_compute = sub.ty == D3D12_COMMAND_LIST_TYPE_COMPUTE;
+            if sub.hz != 0 {
+                if is_direct {
+                    match direct_clock {
+                        None => direct_clock = Some(sub.hz),
+                        Some(hz) if hz != sub.hz => direct_one_clock = false,
+                        _ => {}
+                    }
+                } else if is_compute {
+                    match compute_clock {
+                        None => compute_clock = Some(sub.hz),
+                        Some(hz) if hz != sub.hz => compute_one_clock = false,
+                        _ => {}
+                    }
+                }
+            }
             let (mut calls, mut ns) = (0, 0);
             for &(op, start, end) in &sub.calls {
                 let t = match stamps(start, end) {
@@ -654,16 +948,37 @@ fn summarize(frames: &[FrameRead]) -> (HashMap<Program, Total>, Vec<FrameSum>) {
                 let total = totals.entry(op.program).or_default();
                 total.calls += 1;
                 total.ns += t;
+                total.samples.push(t);
+                if is_direct {
+                    (d_lo, d_hi) = (d_lo.min(start), d_hi.max(end));
+                    total.direct_calls += 1;
+                } else if is_compute {
+                    (c_lo, c_hi) = (c_lo.min(start), c_hi.max(end));
+                    total.compute_calls += 1;
+                }
                 if t >= total.max {
                     (total.max, total.size, total.indirect) = (t, op.size, op.indirect);
                 }
             }
             s.calls += calls;
             s.ns += ns;
+            if is_direct {
+                s.direct_calls += calls;
+                s.direct_ns += ns;
+            } else if is_compute {
+                s.compute_calls += calls;
+                s.compute_ns += ns;
+            }
             s.submits.push((sub.ty.0, sub.lists, calls, ns));
         }
         if one_clock && hi > lo {
             s.span = f.submits.first().map(|sub| ticks_ns(hi - lo, sub.hz));
+        }
+        if direct_one_clock && d_hi > d_lo {
+            s.direct_span = direct_clock.map(|hz| ticks_ns(d_hi - d_lo, hz));
+        }
+        if compute_one_clock && c_hi > c_lo {
+            s.compute_span = compute_clock.map(|hz| ticks_ns(c_hi - c_lo, hz));
         }
         sums.push(s);
     }
@@ -717,23 +1032,49 @@ fn queue_name(ty: i32) -> &'static str {
 }
 
 /// The report's lines (each logged after `D3D12.X: GPU times: `).
+#[cfg(test)]
 fn lines(frames: &[FrameRead], c: &Config, full: bool, heap_count: u32, wave: &dyn Fn(u64) -> Option<&'static str>) -> Vec<String> {
+    lines_with_mode(frames, c, full, heap_count, wave, false, 0, 0)
+}
+
+fn lines_with_mode(
+    frames: &[FrameRead],
+    c: &Config,
+    full: bool,
+    heap_count: u32,
+    wave: &dyn Fn(u64) -> Option<&'static str>,
+    sync_on: bool,
+    sync_drains: u64,
+    sync_skipped: u64,
+) -> Vec<String> {
     let (totals, sums) = summarize(frames);
     let n = frames.len().max(1) as f64;
     let ms = |ns: u64| ns as f64 / 1e6;
+    let per_frame = if sync_on { PER_FRAME * 2 } else { PER_FRAME };
     let mut out = vec![
         format!(
-            "{} frame(s) measured (of {} asked for; a frame counts with {MIN_CALLS} calls measured or more, not before {} s after the first present); a call's time is its timestamp minus the one before it on its list (one query between two calls)",
+            "{} frame(s) measured (of {} asked for; a frame counts with {MIN_CALLS} calls measured or more, not before {} s after the first present); {}",
             frames.len(),
             c.frames,
-            c.after.as_secs_f64()
+            c.after.as_secs_f64(),
+            if sync_on {
+                "UCL_GPU_TIMES_SYNC=1: each call gets UAV barriers + dedicated [start, end] timestamps and post-submit queue drains"
+            } else {
+                "a call's time is its timestamp minus the one before it on its list (one query between two calls)"
+            }
         ),
         "caveats: a desktop GPU writes a timestamp once the work before it is done while later work may already run, so a call's time is coarse (fine for ranking) and holds what was recorded between the two calls (barriers, copies, clears, UCL's own passes); the direct and compute queues overlap, so sums can pass the wall time; bundles and copy lists get no stamps, a list submitted twice counts once, lists recorded before the measuring began are not measured".into(),
     ];
+    if sync_on {
+        out.push(format!(
+            "sync mode (UCL_GPU_TIMES_SYNC=1): {sync_drains} submit(s) drained, {sync_skipped} skipped due to held/armed GPU waits"
+        ));
+    }
     let unmeasured: u64 = sums.iter().map(|s| s.unmeasured).sum();
     if full || unmeasured > 0 {
-        out.push(format!("the query heap ({heap_count} timestamps, {PER_FRAME} for each frame) ran out: {unmeasured} call(s) in the frames counted were not measured"));
+        out.push(format!("the query heap ({heap_count} timestamps, {per_frame} for each frame) ran out: {unmeasured} call(s) in the frames counted were not measured"));
     }
+    let fmt_span = |sp: Option<u64>| sp.map_or_else(|| "n/a".into(), |ns| format!("{:.2} ms", ms(ns)));
     for s in &sums {
         out.push(format!(
             "frame ending at present {}: wall {:.2} ms, GPU first to last stamp {}, measured {:.2} ms in {} calls; not measured: {} (heap full), {} not read back, {} out of order, {} of a recording never submitted; {} list(s) submitted with no call measured",
@@ -748,20 +1089,50 @@ fn lines(frames: &[FrameRead], c: &Config, full: bool, heap_count: u32, wave: &d
             s.dropped,
             s.bare
         ));
+        let overlap = s.span.map(|sp| (s.direct_ns + s.compute_ns).saturating_sub(sp));
+        out.push(format!(
+            "frame ending at present {}: queues: direct {:.2} ms ({} calls, span {}), compute {:.2} ms ({} calls, span {}), cross-queue overlap {}",
+            s.present,
+            ms(s.direct_ns),
+            s.direct_calls,
+            fmt_span(s.direct_span),
+            ms(s.compute_ns),
+            s.compute_calls,
+            fmt_span(s.compute_span),
+            fmt_span(overlap),
+        ));
         let subs: Vec<String> = s.submits.iter().enumerate().map(|(k, &(ty, lists, calls, ns))| format!("#{k} {} {lists} lists {calls} calls {:.3} ms", queue_name(ty), ms(ns))).collect();
         out.push(format!("frame ending at present {}: {} submit(s): {}", s.present, subs.len(), subs.join(" | ")));
     }
+    let direct_total_ns: u64 = sums.iter().map(|s| s.direct_ns).sum();
+    let direct_total_calls: u64 = sums.iter().map(|s| s.direct_calls).sum();
+    let compute_total_ns: u64 = sums.iter().map(|s| s.compute_ns).sum();
+    let compute_total_calls: u64 = sums.iter().map(|s| s.compute_calls).sum();
+    out.push(format!(
+        "per-queue average over {} frame(s): direct {:.2} ms/frame ({:.1} calls/frame), compute {:.2} ms/frame ({:.1} calls/frame), sum {:.2} ms/frame",
+        frames.len(),
+        ms(direct_total_ns) / n,
+        direct_total_calls as f64 / n,
+        ms(compute_total_ns) / n,
+        compute_total_calls as f64 / n,
+        ms(direct_total_ns + compute_total_ns) / n,
+    ));
     let top = ranked(&totals, TOP);
     out.push(format!("the {} of {} programs with the most GPU time, ms per frame averaged over {} frame(s):", top.len(), totals.len(), frames.len()));
     for (i, (p, t)) in top.iter().enumerate() {
+        let (mean, p50, p95, max) = total_stats_ns(t);
+        let q = queue_label(t.direct_calls, t.compute_calls);
         out.push(format!(
-            "{:>2}. {:>8.3} ms/frame  {}: {} calls ({:.1}/frame), longest {:.3} ms ({})",
+            "{:>2}. {:>8.3} ms/frame  [{q}] {}: {} calls ({:.1}/frame), call mean {:.3} / p50 {:.3} / p95 {:.3} / max {:.3} ms ({})",
             i + 1,
             ms(t.ns) / n,
             program_text(p, wave),
             t.calls,
             t.calls as f64 / n,
-            ms(t.max),
+            ms(mean),
+            ms(p50),
+            ms(p95),
+            ms(max),
             size_text(p.kind, t.size, t.indirect)
         ));
     }
