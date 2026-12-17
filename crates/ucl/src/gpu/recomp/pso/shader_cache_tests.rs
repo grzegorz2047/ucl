@@ -1151,6 +1151,7 @@ fn x64_global_waitcnt_order_defaults_off_in_policy_and_identity() {
     let _uni = emit::set_uniform_mem_handles_for_test(false);
     let _pl = emit::set_x64_pure_lane_w32_for_test(false);
     let _cl = emit::set_x64_compute_linearize_for_test(false);
+    let _cfs = crate::gpu::recomp::set_compute_follow_samplers_for_test(false);
     let _coh = emit::set_coherent_images_mode_for_test(emit::CoherentImagesMode::Off);
 
     // LDS=false, GW=unset -> effective (false, false)
@@ -1456,6 +1457,7 @@ fn coherent_images_sync_salts_only_selected_non_graphics_shaders() {
         let _lds = crate::gpu::recomp::emit::set_x64_lds_mask_demand_for_test(false);
         let _gw = crate::gpu::recomp::emit::set_x64_global_waitcnt_order_for_test(false);
         let _pl = crate::gpu::recomp::emit::set_x64_pure_lane_w32_for_test(false);
+        let _cfs = crate::gpu::recomp::set_compute_follow_samplers_for_test(false);
 
         assert!(!compute_policy_key_for_shader(&ro_blob).coherent_images);
         assert!(compute_policy_key_for_shader(&sync_blob).coherent_images);
@@ -1565,6 +1567,7 @@ fn wave_uniform_handles_and_uniform_barrier_sync_salt_relevant_identities() {
     let _gw = emit::set_x64_global_waitcnt_order_for_test(false);
     let _pl = emit::set_x64_pure_lane_w32_for_test(false);
     let _cl = emit::set_x64_compute_linearize_for_test(false);
+    let _cfs = crate::gpu::recomp::set_compute_follow_samplers_for_test(false);
     let _coh = emit::set_coherent_images_mode_for_test(emit::CoherentImagesMode::Off);
 
     // Wave handle hoisting salts direct Compute/Mesh only when BOTH uniform_mem_handles and
@@ -1694,6 +1697,7 @@ fn run47_compute_cache_key_salting_and_default_policy_flags() {
     let _wh = emit::set_wave_uniform_handles_for_test(false);
     let _ubs = emit::set_x64_uniform_barrier_sync_for_test(false);
     let _cl = emit::set_x64_compute_linearize_for_test(false);
+    let _cfs = crate::gpu::recomp::set_compute_follow_samplers_for_test(false);
     let _coh = emit::set_coherent_images_mode_for_test(emit::CoherentImagesMode::Off);
 
     // Verify each bumped Run47 salt produces an identity distinct from both base and Run46 tags.
@@ -1852,6 +1856,7 @@ fn compute_linearize_flag_salts_only_direct_compute_and_partitions_warm_settings
     let _ubs = emit::set_x64_uniform_barrier_sync_for_test(false);
     let _pp = emit::set_x64_partner_present_verified_for_test(true);
     let _nan = emit::set_two_pass_mesh_preclear_nan_for_test(true);
+    let _cfs = crate::gpu::recomp::set_compute_follow_samplers_for_test(false);
     let _coh = emit::set_coherent_images_mode_for_test(emit::CoherentImagesMode::Off);
 
     let (id_off, pk_off) = {
@@ -1888,5 +1893,74 @@ fn compute_linearize_flag_salts_only_direct_compute_and_partitions_warm_settings
     assert_eq!(translated::salt_x64_compute_linearize(0, Stage::Compute, true, true), 0);
     assert!(!pk_off.x64_compute_linearize);
     assert!(pk_on.x64_compute_linearize);
+    assert_ne!(pk_on, pk_off);
+}
+
+#[test]
+fn compute_follow_samplers_salts_compute_and_mesh_in_direct_and_hlsl_and_defaults_off() {
+    use crate::gpu::dxil::lower_direct_mesh::DirectMeshCaps;
+    use crate::gpu::rdna2::encode;
+    use crate::gpu::recomp::emit;
+
+    let blob = synthetic_fspx_blob(&encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap());
+    let base_id = translated::identity_from_source("compute-follow-samplers-cache-salt-check");
+
+    if std::env::var_os("UCL_COMPUTE_FOLLOW_SAMPLERS").is_none() {
+        assert!(!crate::gpu::recomp::compute_follow_samplers_wanted());
+        assert!(!compute_policy_key_for_shader(&blob).compute_follow_samplers);
+    }
+
+    let _n16 = emit::set_native_16bit_store_for_test(false);
+    let _lds = emit::set_x64_lds_mask_demand_for_test(false);
+    let _gw = emit::set_x64_global_waitcnt_order_for_test(false);
+    let _uni = emit::set_uniform_mem_handles_for_test(false);
+    let _wh = emit::set_wave_uniform_handles_for_test(false);
+    let _pl = emit::set_x64_pure_lane_w32_for_test(false);
+    let _ubs = emit::set_x64_uniform_barrier_sync_for_test(false);
+    let _pp = emit::set_x64_partner_present_verified_for_test(true);
+    let _cl = emit::set_x64_compute_linearize_for_test(false);
+    let _nan = emit::set_two_pass_mesh_preclear_nan_for_test(true);
+    let _coh = emit::set_coherent_images_mode_for_test(emit::CoherentImagesMode::Off);
+
+    let caps = DirectMeshCaps { wave32_only: false, graphics_wave32: false };
+    let (id_cs_off, id_ms_off, dm_key_off, pk_off) = {
+        let _cfs = crate::gpu::recomp::set_compute_follow_samplers_for_test(false);
+        (
+            translated::effective_identity_for(base_id, &blob, Stage::Compute, true),
+            translated::effective_identity_for(base_id, &blob, Stage::Mesh, true),
+            direct_mesh_key_blob(&blob, None, caps, true, false),
+            compute_policy_key_for_shader(&blob),
+        )
+    };
+    let (id_cs_direct_on, id_cs_hlsl_on, id_ms_direct_on, id_ms_hlsl_on, id_ps_on, id_vs_on, id_gs_on, dm_key_on, pk_on) = {
+        let _cfs = crate::gpu::recomp::set_compute_follow_samplers_for_test(true);
+        (
+            translated::effective_identity_for(base_id, &blob, Stage::Compute, true),
+            translated::effective_identity_for(base_id, &blob, Stage::Compute, false),
+            translated::effective_identity_for(base_id, &blob, Stage::Mesh, true),
+            translated::effective_identity_for(base_id, &blob, Stage::Mesh, false),
+            translated::effective_identity_for(base_id, &blob, Stage::Pixel, true),
+            translated::effective_identity_for(base_id, &blob, Stage::Vertex, true),
+            translated::effective_identity_for(base_id, &blob, Stage::Geometry, true),
+            direct_mesh_key_blob(&blob, None, caps, true, false),
+            compute_policy_key_for_shader(&blob),
+        )
+    };
+
+    let want_salt = translated::identity_for(&base_id.to_string(), "ucl-compute-follow-samplers-1");
+    assert_eq!(id_cs_off, base_id, "default-OFF UCL_COMPUTE_FOLLOW_SAMPLERS must keep base Compute identity");
+    assert_eq!(id_ms_off, base_id, "default-OFF UCL_COMPUTE_FOLLOW_SAMPLERS must keep base Mesh identity");
+    assert_eq!(id_cs_direct_on, want_salt, "opt-in UCL_COMPUTE_FOLLOW_SAMPLERS=1 must salt direct Compute");
+    assert_eq!(id_cs_hlsl_on, want_salt, "opt-in UCL_COMPUTE_FOLLOW_SAMPLERS=1 must salt HLSL Compute");
+    assert_eq!(id_ms_direct_on, want_salt, "opt-in UCL_COMPUTE_FOLLOW_SAMPLERS=1 must salt direct Mesh");
+    assert_eq!(id_ms_hlsl_on, want_salt, "opt-in UCL_COMPUTE_FOLLOW_SAMPLERS=1 must salt HLSL Mesh");
+    assert_ne!(id_cs_direct_on, base_id);
+    assert_eq!(id_ps_on, base_id, "Pixel stage must ignore UCL_COMPUTE_FOLLOW_SAMPLERS");
+    assert_eq!(id_vs_on, base_id, "Vertex stage must ignore UCL_COMPUTE_FOLLOW_SAMPLERS");
+    assert_eq!(id_gs_on, base_id, "Geometry stage must ignore UCL_COMPUTE_FOLLOW_SAMPLERS");
+    assert_eq!(translated::salt_compute_follow_samplers(0, Stage::Compute, true), 0);
+    assert_ne!(dm_key_on, dm_key_off, "direct_mesh_key_blob must split on UCL_COMPUTE_FOLLOW_SAMPLERS");
+    assert!(!pk_off.compute_follow_samplers);
+    assert!(pk_on.compute_follow_samplers);
     assert_ne!(pk_on, pk_off);
 }

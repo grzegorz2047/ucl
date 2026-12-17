@@ -51,6 +51,7 @@ pub(crate) struct ComputePolicyKey {
     pub x64_partner_present_verified: bool,
     pub x64_compute_linearize: bool,
     pub two_pass_mesh_preclear_nan: bool,
+    pub compute_follow_samplers: bool,
     pub direct_compact: Option<bool>,
     pub direct_compact_nest: Option<String>,
     pub direct_piece_limit: usize,
@@ -220,6 +221,7 @@ pub(crate) fn compute_policy_key() -> ComputePolicyKey {
         x64_partner_present_verified: crate::gpu::recomp::emit::x64_partner_present_verified_wanted(),
         x64_compute_linearize: crate::gpu::recomp::emit::x64_compute_linearize_wanted(),
         two_pass_mesh_preclear_nan: crate::gpu::recomp::emit::two_pass_mesh_preclear_nan_wanted(),
+        compute_follow_samplers: super::compute_follow_samplers_wanted(),
         // The HLSL path can route enormous compute programs through the direct translator too.
         direct_compact: crate::gpu::dxil::kernel::compact_mode(),
         direct_compact_nest: crate::gpu::dxil::kernel::compact_nest_tag(),
@@ -1253,6 +1255,21 @@ mod translated {
         }
     }
 
+    pub(super) fn salt_compute_follow_samplers(
+        ident: u64,
+        stage: Stage,
+        compute_follow_samplers: bool,
+    ) -> u64 {
+        if ident != 0
+            && matches!(stage, Stage::Compute | Stage::Mesh)
+            && compute_follow_samplers
+        {
+            identity_for(&ident.to_string(), "ucl-compute-follow-samplers-1")
+        } else {
+            ident
+        }
+    }
+
     /// Per-shader cache identity: keeps the base `ident` (preserving warm translated DXIL and
     /// driver PSO caches) unless a selective opt-in translator switch affects this shader.
     pub(super) fn effective_identity(ident: u64, blob: &[u8], stage: Stage) -> u64 {
@@ -1292,6 +1309,7 @@ mod translated {
         let partner_present_verified = crate::gpu::recomp::emit::x64_partner_present_verified_wanted();
         let compute_linearize = crate::gpu::recomp::emit::x64_compute_linearize_wanted();
         let two_pass_mesh_preclear_nan = crate::gpu::recomp::emit::two_pass_mesh_preclear_nan_wanted();
+        let compute_follow_samplers = crate::gpu::recomp::compute_follow_samplers_wanted();
         let has_s_barrier = ident != 0
             && stage == Stage::Compute
             && direct
@@ -1323,7 +1341,8 @@ mod translated {
         let out = salt_x64_uniform_barrier_sync(out, stage, direct, uniform_barrier_sync, has_s_barrier);
         let out = salt_x64_partner_present_verified(out, stage, direct, partner_present_verified);
         let out = salt_x64_compute_linearize(out, stage, direct, compute_linearize);
-        salt_two_pass_mesh_preclear_nan(out, stage, direct, two_pass_mesh_preclear_nan)
+        let out = salt_two_pass_mesh_preclear_nan(out, stage, direct, two_pass_mesh_preclear_nan);
+        salt_compute_follow_samplers(out, stage, compute_follow_samplers)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2279,6 +2298,7 @@ pub(crate) fn direct_mesh_key_blob(
     b.push(crate::gpu::recomp::emit::coherent_images_mode() as u8);
     b.push(crate::gpu::recomp::emit::x64_global_waitcnt_order_wanted() as u8);
     b.push(crate::gpu::recomp::emit::x64_lds_mask_demand_wanted() as u8);
+    b.push(super::compute_follow_samplers_wanted() as u8);
     b
 }
 

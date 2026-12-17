@@ -667,6 +667,8 @@ fn translate_entry_with(
     #[cfg(test)]
     let two_pass_mesh_preclear_nan_test = crate::gpu::recomp::emit::two_pass_mesh_preclear_nan_test_override();
     #[cfg(test)]
+    let compute_follow_samplers_test = crate::gpu::recomp::compute_follow_samplers_test_override();
+    #[cfg(test)]
     let nv_user_zero_override = NV_USER_ZERO_OVERRIDE.with(|c| c.get());
     #[cfg(test)]
     let point_sample_bias_override = super::lower_image::POINT_SAMPLE_BIAS_OVERRIDE.with(|c| c.get());
@@ -704,6 +706,8 @@ fn translate_entry_with(
             let _compute_linearize_guard = x64_compute_linearize_test.map(crate::gpu::recomp::emit::set_x64_compute_linearize_for_test);
             #[cfg(test)]
             let _two_pass_preclear_nan_guard = two_pass_mesh_preclear_nan_test.map(crate::gpu::recomp::emit::set_two_pass_mesh_preclear_nan_for_test);
+            #[cfg(test)]
+            let _compute_follow_samplers_guard = compute_follow_samplers_test.map(crate::gpu::recomp::set_compute_follow_samplers_for_test);
             #[cfg(test)]
             NV_USER_ZERO_OVERRIDE.with(|c| c.set(nv_user_zero_override));
             #[cfg(test)]
@@ -2344,7 +2348,10 @@ impl Lw {
                 slot = slot.max(w);
             }
         }
-        lw.static_samplers = crate::gpu::recomp::constant_samplers(insts, leaders, matches!(entry, Entry::Vertex(_) | Entry::Pixel(_)));
+        let follow_samplers = matches!(entry, Entry::Vertex(_) | Entry::Pixel(_))
+            || (matches!(entry, Entry::Compute(_) | Entry::Mesh(_) | Entry::DirectMesh { .. })
+                && crate::gpu::recomp::compute_follow_samplers_wanted());
+        lw.static_samplers = crate::gpu::recomp::constant_samplers(insts, leaders, follow_samplers);
         let group_threads: Option<u32> = match entry {
             Entry::Vertex(_) | Entry::Pixel(_) => None,
             Entry::Kernel => None,
@@ -2418,6 +2425,23 @@ impl Lw {
         let refine_uniform_handles =
             self.uniform_mem_handles && self.gfx_half.is_none() && !self.has_ps_local_masks && !self.is_kernel_entry;
         let stage = self.s.stage;
+        let stage_tag = match stage {
+            Stage::Vertex => "VS",
+            Stage::Pixel => "PS",
+            Stage::Mesh => "MS",
+            Stage::Compute => {
+                if self.mesh.is_some() {
+                    "MS2"
+                } else if self.geom.is_some() {
+                    "GS"
+                } else {
+                    "CS"
+                }
+            }
+            _ => "OTHER",
+        };
+        let static_resolved = if self.static_used.is_empty() { 0 } else { self.static_samplers.len() };
+        let track_sampler_telemetry = !self.is_kernel_entry;
         let mut dispatch_chain = None;
         let c = if matches!(stage, Stage::Vertex | Stage::Pixel | Stage::Mesh) {
             let info = match stage {
@@ -2440,9 +2464,15 @@ impl Lw {
             } else {
                 self.gfx.take().ok_or("graphics entry without graphics I/O")?.io
             };
+            if track_sampler_telemetry {
+                record_sampler_telemetry(stage_tag, &self.s.m, static_resolved);
+            }
             self.s.try_finish_graphics_with_refine(g_io, info, refine_uniform_handles)
         } else if limit > 0 && (numthreads == [32, 1, 1] || split_tid.is_some()) && hw == 32 {
             self.s.m.optimize();
+            if track_sampler_telemetry {
+                record_sampler_telemetry(stage_tag, &self.s.m, static_resolved);
+            }
             // A split wave64 compute program that exchanges across halves (`Partner::Spin` or
             // `Partner::Present`) cannot be split across independent dispatches: a later piece
             // would restart group-shared exchange counters/barriers without the partner's state.
@@ -2465,8 +2495,20 @@ impl Lw {
                 self.s.m.refine_uniform_heap_handles();
             }
             self.s.finish_optimized(numthreads, Some(hw))
+        } else if self.s.stage != Stage::Compute {
+            Err(format!("finish of a {:?} entry (only compute; graphics use finish_graphics)", self.s.stage))
         } else {
-            self.s.try_finish_with_refine(numthreads, Some(hw), refine_uniform_handles)
+            if !self.s.m.terminated() {
+                self.s.m.ret();
+            }
+            self.s.m.optimize();
+            if track_sampler_telemetry {
+                record_sampler_telemetry(stage_tag, &self.s.m, static_resolved);
+            }
+            if refine_uniform_handles {
+                self.s.m.refine_uniform_heap_handles();
+            }
+            self.s.finish_optimized(numthreads, Some(hw))
         }
         .map_err(|e| format!("direct DXIL builder error: {e}"))?;
         if cfg!(any(test, debug_assertions)) {
@@ -2476,6 +2518,130 @@ impl Lw {
             }
         }
         Ok(Kernel { dxil: c, static_samplers: self.static_used.iter().map(|&(w, c, _)| (w, c)).collect(), dispatch_chain })
+    }
+}
+
+/// Per-translation sampler resolution site counts across static vs heap fallback categories.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct SamplerTelemetryCounts {
+    static_resolved: usize,
+    const_zero_fallback: usize,
+    const_cmp_1024_fallback: usize,
+    dynamic_heap: usize,
+}
+
+fn const_u64_or_fold(m: &super::module::Module, v: Value, depth: u8) -> Option<u64> {
+    if let Some(k) = m.const_u64(v) {
+        return Some(k);
+    }
+    if depth == 0 {
+        return None;
+    }
+    if let Some((op, a, b)) = m.bin_of(v) {
+        return match op {
+            super::module::BinOp::And => {
+                let ca = const_u64_or_fold(m, a, depth - 1);
+                let cb = const_u64_or_fold(m, b, depth - 1);
+                if ca == Some(0) || cb == Some(0) {
+                    Some(0)
+                } else {
+                    Some(ca? & cb?)
+                }
+            }
+            super::module::BinOp::Or => {
+                let ca = const_u64_or_fold(m, a, depth - 1)?;
+                let cb = const_u64_or_fold(m, b, depth - 1)?;
+                Some(ca | cb)
+            }
+            _ => None,
+        };
+    }
+    if let Value::Inst(id) = v {
+        if let super::module::InstInfo::Phi(inc) = m.inst_info(id) {
+            let mut val: Option<u64> = None;
+            for &(iv, _) in inc {
+                if iv == v {
+                    continue;
+                }
+                let c = const_u64_or_fold(m, iv, depth - 1)?;
+                if let Some(prev) = val {
+                    if prev != c {
+                        return None;
+                    }
+                } else {
+                    val = Some(c);
+                }
+            }
+            return val;
+        }
+    }
+    None
+}
+
+fn scan_sampler_telemetry(m: &super::module::Module, static_resolved: usize) -> SamplerTelemetryCounts {
+    use super::module::InstInfo;
+    let nb = m.block_count();
+    let mut counts = SamplerTelemetryCounts { static_resolved, ..Default::default() };
+    if nb == 0 {
+        return counts;
+    }
+    let mut seen = vec![false; nb];
+    let mut stack = vec![0usize];
+    seen[0] = true;
+    while let Some(b) = stack.pop() {
+        for &inst in m.block_insts(Block(b as u32)) {
+            match m.inst_info(inst) {
+                InstInfo::Call("dx.op.createHandleFromHeap", args) if args.len() >= 3 => {
+                    if m.const_u64(args[2]) == Some(1) {
+                        match const_u64_or_fold(m, args[1], 4) {
+                            Some(0) => counts.const_zero_fallback += 1,
+                            Some(1024) => counts.const_cmp_1024_fallback += 1,
+                            _ => counts.dynamic_heap += 1,
+                        }
+                    }
+                }
+                InstInfo::Term(_, succs) => {
+                    for s in succs {
+                        let idx = s.0 as usize;
+                        if idx < nb && !seen[idx] {
+                            seen[idx] = true;
+                            stack.push(idx);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    counts
+}
+
+fn record_sampler_telemetry(stage_tag: &str, m: &super::module::Module, static_resolved: usize) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static SHADERS: AtomicU64 = AtomicU64::new(0);
+    static STATIC: AtomicU64 = AtomicU64::new(0);
+    static CONST_ZERO: AtomicU64 = AtomicU64::new(0);
+    static CONST_CMP_1024: AtomicU64 = AtomicU64::new(0);
+    static DYNAMIC_HEAP: AtomicU64 = AtomicU64::new(0);
+
+    let counts = scan_sampler_telemetry(m, static_resolved);
+    if counts.static_resolved + counts.const_zero_fallback + counts.const_cmp_1024_fallback + counts.dynamic_heap == 0 {
+        return;
+    }
+    let n = SHADERS.fetch_add(1, Relaxed) + 1;
+    let t_static = STATIC.fetch_add(counts.static_resolved as u64, Relaxed) + counts.static_resolved as u64;
+    let t_zero = CONST_ZERO.fetch_add(counts.const_zero_fallback as u64, Relaxed) + counts.const_zero_fallback as u64;
+    let t_cmp = CONST_CMP_1024.fetch_add(counts.const_cmp_1024_fallback as u64, Relaxed) + counts.const_cmp_1024_fallback as u64;
+    let t_dyn = DYNAMIC_HEAP.fetch_add(counts.dynamic_heap as u64, Relaxed) + counts.dynamic_heap as u64;
+    if n <= 8 || n.is_power_of_two() || n % 64 == 0 {
+        let follow = crate::gpu::recomp::compute_follow_samplers_wanted();
+        crate::xlog_info!(
+            "dxil sampler telemetry [{stage_tag}] shader#{n} follow={follow}: this(static={} zero={} cmp1024={} dyn={}) total(static={t_static} zero={t_zero} cmp1024={t_cmp} dyn={t_dyn})",
+            counts.static_resolved,
+            counts.const_zero_fallback,
+            counts.const_cmp_1024_fallback,
+            counts.dynamic_heap,
+        );
     }
 }
 
@@ -3514,4 +3680,83 @@ fn per_sgpr_divergence_taint_isolates_tainted_descriptors_from_uniform_smem() {
         let (unif_ms, _) = count_handles(&k_ms.dxil);
         assert!(unif_ms >= 1, "Mesh stage with untainted SMEM must promote to nonUniform=false");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn compute_follow_samplers_resolves_cross_block_and_preserves_dynamic_slots() {
+    use crate::gpu::rdna2::encode;
+    let ins = |name: &str, enc: &str, f: &[(&str, u64)], lit: Option<u32>| encode(name, enc, f, lit).unwrap();
+    let sample = ins(
+        "IMAGE_SAMPLE_L",
+        "ENC_MIMG",
+        &[("VDATA", 4), ("VADDR", 0), ("SRSRC", 4), ("SSAMP", 6), ("DMASK", 0xF), ("DIM", 1)],
+        None,
+    );
+    let store = ins("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 0), ("DATA", 4), ("SADDR", 0x7D)], None);
+    let endpgm = ins("S_ENDPGM", "ENC_SOPP", &[], None);
+    let linear_clamp: [u32; 4] = [0x0000_0049, 0x0000_0000, 0x0005_0000, 0x0000_0000];
+    let build_prog = |words: [u32; 4]| {
+        let mut code = Vec::new();
+        for (i, w) in words.into_iter().enumerate() {
+            code.extend(ins("S_MOV_B32", "ENC_SOP1", &[("SDST", 24 + i as u64), ("SSRC0", 255)], Some(w)));
+        }
+        let body_dwords = ((sample.len() + store.len()) / 4) as u64;
+        code.extend(ins("S_CBRANCH_EXECZ", "ENC_SOPP", &[("SIMM16", body_dwords)], None));
+        code.extend(&sample);
+        code.extend(&store);
+        code.extend(&endpgm);
+        code
+    };
+    let cs = CsInterface { threads: [64, 1, 1], user_sgprs: 24, ..Default::default() };
+    let opts = KernelOptions { wave64: true, split: false, mem_windows: 1, sampler_base: 0 };
+
+    let static_code = build_prog(linear_clamp);
+    let k_off = {
+        let _g = crate::gpu::recomp::set_compute_follow_samplers_for_test(false);
+        translate_compute(&static_code, opts, &cs).expect("translate cs follow=false")
+    };
+    assert!(k_off.static_samplers.is_empty(), "compute follow=false must stay block-local");
+
+    let k_on = {
+        let _g = crate::gpu::recomp::set_compute_follow_samplers_for_test(true);
+        translate_compute(&static_code, opts, &cs).expect("translate cs follow=true")
+    };
+    assert_eq!(k_on.static_samplers, vec![(linear_clamp, false)]);
+
+    // Legitimate dynamic nonzero heap index (`w[3] & 0xFFF != 0`) stays on the dynamic heap path.
+    let dynamic_slot_code = build_prog([linear_clamp[0], linear_clamp[1], linear_clamp[2], 5]);
+    let k_dyn = {
+        let _g = crate::gpu::recomp::set_compute_follow_samplers_for_test(true);
+        translate_compute(&dynamic_slot_code, opts, &cs).expect("translate cs dynamic slot")
+    };
+    assert!(k_dyn.static_samplers.is_empty(), "nonzero heap slot w[3] must not be promoted to static sampler");
+}
+
+#[cfg(test)]
+#[test]
+fn sampler_telemetry_separates_static_zero_cmp1024_and_dynamic_sites() {
+    let mut s = Shader::new(Stage::Compute, (6, 6));
+    let c0 = s.m.i32c(0);
+    let c1024 = s.m.i32c(1024);
+    let c5 = s.m.i32c(5);
+    let tid = s.thread_id_in_group(0);
+    // Resource heap handle must not be counted as a sampler handle.
+    let _res = s.handle_from_heap(c0, false, false);
+    // Sampler heap handles: const 0, const 1024 (comparison), const 5 (dynamic nonzero), and runtime SSA.
+    let _s0 = s.heap_sampler(c0, false, false);
+    let _scmp = s.heap_sampler(c1024, true, false);
+    let _s5 = s.heap_sampler(c5, false, false);
+    let _sdyn = s.heap_sampler(tid, false, true);
+    s.m.ret();
+    let counts = scan_sampler_telemetry(&s.m, 3);
+    assert_eq!(
+        counts,
+        SamplerTelemetryCounts {
+            static_resolved: 3,
+            const_zero_fallback: 1,
+            const_cmp_1024_fallback: 1,
+            dynamic_heap: 2,
+        }
+    );
 }

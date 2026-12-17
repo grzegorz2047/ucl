@@ -14,9 +14,10 @@ fn view_descriptors_decode_back() {
     assert_eq!((v.address, v.stride, v.num_records, v.format, v.dst_sel), (0x5_1234_5670, 16, 100, 77, [4, 5, 6, 7]));
     assert_eq!((format_bytes(22), format_bytes(29), format_bytes(71), format_bytes(77)), (4, 4, 8, 16));
     let b = bvh_words(0x12_3456_789A_00, true);
-    assert_eq!(b, [0x3456_789A, 0x8000_0012, u32::MAX, 1 << 24]);
+    assert_eq!(b, [0x3456_789A, 0x8000_0012 | (BVH_BOX_GROW_VALUE << 23), u32::MAX, 1 << 24]);
+    assert_eq!((b[1] >> 23) & 0xFF, BVH_BOX_GROW_VALUE);
     assert!(b[3] >> 28 < 8, "BVH descriptor must not look like a T# image to CopyDescriptors");
-    assert_eq!(bvh_words(0x12_3456_789A_00, false)[1], 0x12);
+    assert_eq!(bvh_words(0x12_3456_789A_00, false)[1], 0x12 | (BVH_BOX_GROW_VALUE << 23));
 }
 
 #[test]

@@ -269,30 +269,37 @@ impl Lw {
                     let t2 = lw.f3(d2, inv, Lw::fmul);
                     let mut lo = [pinf; 3];
                     let mut hi = [pinf; 3];
+                    let z = lw.fc(0.0);
                     for c in 0..3 {
                         let ge = lw.fcmp(Pred::FOGe, o[c], gmn[c]);
                         let le = lw.fcmp(Pred::FOLe, o[c], gmx[c]);
                         let slab = lw.land(ge, le);
                         let ii = lw.isinf(inv[c]);
+                        let iz = lw.fcmp(Pred::FOEq, inv[c], z);
+                        let t1_nan = lw.isnan(t1[c]);
+                        let t2_nan = lw.isnan(t2[c]);
+                        let deg_inv = lw.lor(ii, iz);
+                        let deg_t = lw.lor(t1_nan, t2_nan);
+                        let deg = lw.lor(deg_inv, deg_t);
                         let l0 = lw.sel(slab, ninf, pinf);
                         let h0 = lw.sel(slab, pinf, ninf);
                         let mn_t = lw.fmin(t1[c], t2[c]);
                         let mx_t = lw.fmax(t1[c], t2[c]);
-                        lo[c] = lw.sel(ii, l0, mn_t);
-                        hi[c] = lw.sel(ii, h0, mx_t);
+                        lo[c] = lw.sel(deg, l0, mn_t);
+                        hi[c] = lw.sel(deg, h0, mx_t);
                     }
                     let a = lw.fmax(lo[0], lo[1]);
                     let a = lw.fmax(a, lo[2]);
                     let b = lw.fmin(hi[0], hi[1]);
                     let b = lw.fmin(b, hi[2]);
                     let ab = lw.fcmp(Pred::FOLe, a, b);
-                    let z = lw.fc(0.0);
                     let b0 = lw.fcmp(Pred::FOGe, b, z);
                     let at_ = lw.fcmp(Pred::FOLe, a, tmax);
                     let hit = lw.land(all, ab);
                     let x = lw.land(b0, at_);
                     let hit = lw.land(hit, x);
-                    tn[k] = lw.sel(hit, a, pinf);
+                    let a_clamped = lw.fmax(a, z);
+                    tn[k] = lw.sel(hit, a_clamped, pinf);
                     id[k] = lw.sel(hit, child[k], ones);
                 }
                 for (i, j) in [(0usize, 1usize), (2, 3), (0, 2), (1, 3), (1, 2)] {
@@ -2978,6 +2985,106 @@ mod heap_bounds_tests {
             count_tex_loads(&loop_code, "load_in_loop_with_store"),
             6,
             "IMAGE_LOAD in loop with IMAGE_STORE backedge must keep the 3 SRV + 3 UAV runtime split"
+        );
+    }
+
+    #[test]
+    fn bvh_box_slab_guards_zero_times_inf_nan_and_clamps_negative_tn() {
+        use crate::gpu::recomp::runner::{self, KernelState};
+
+        let code = mimg_prog(&[
+            ("IMAGE_BVH_INTERSECT_RAY", &[("VDATA", 16), ("VADDR", 0), ("SRSRC", 3), ("DMASK", 0xF)]),
+        ]);
+        let opts = kernel::KernelOptions { wave64: false, split: false, mem_windows: 1, sampler_base: 0 };
+        let dxil = kernel::translate(&code, opts).expect("translate bvh_intersect_ray");
+        validate::validate(&dxil).expect("validate bvh_intersect_ray");
+        if recomp::dxc::location().is_ok() {
+            let dis = validate::disassemble(&dxil).expect("disassemble bvh_intersect_ray");
+            // 9 ray-input IsNaN checks + 24 box32/box16 slab (t1/t2) IsNaN checks.
+            let isnan_count = dis.matches("@dx.op.isSpecialFloat.f32(i32 8,").count();
+            assert!(
+                isnan_count >= 33,
+                "expected per-axis t1/t2 IsNaN slab guards in bvh_intersect DXIL (got {isnan_count}):\n{dis}"
+            );
+            assert!(
+                dis.lines().any(|l| l.contains("fcmp oeq float") && l.contains("0.000000e+00")),
+                "expected inv == 0.0 slab fallback guard in bvh_intersect DXIL:\n{dis}"
+            );
+            assert!(
+                dis.lines().any(|l| l.contains("@dx.op.binary.f32(i32 35,") && l.contains("float 0.000000e+00)")),
+                "expected fmax(a, 0.0) clamp on tn in bvh_intersect DXIL:\n{dis}"
+            );
+        }
+
+        if runner::wave32_supported() != Ok(true) {
+            return;
+        }
+        // Memory layout:
+        // - Byte 0 (node = 5, Box32): origin-inside-multiple-boxes priority test.
+        //   Child 0 (0x10): tight box [-1..1]^3 (a = -1.0 -> clamped to 0.0)
+        //   Child 1 (0x20): huge enclosing box [-100..100]^3 (a = -100.0 -> clamped to 0.0)
+        //   Child 2 (0x30): ahead box [-1..1]x[-1..1]x[2..4] (a = +2.0)
+        // - Byte 128 (node = (128 / 8) | 4 = 20, Box16): 0.0 * +-inf = NaN slab safety test.
+        //   Child 0 (0x11): [+inf..+inf] x [-1..1] x [-1..1] -> MUST miss for o=(10,0,0), inv=(0,0,1)
+        //   Child 1 (0x22): [-inf..5]    x [-1..1] x [-1..1] -> MUST miss for o=(10,0,0), inv=(0,0,1)
+        //   Child 2 (0x33): [-inf..+inf] x [-1..1] x [2..4]  -> MUST hit  for o=(10,0,0), inv=(0,0,1)
+        let mut mem = vec![0u32; 64];
+        mem[0..4].copy_from_slice(&[0x10, 0x20, 0x30, u32::MAX]);
+        let put_box32 = |mem: &mut [u32], k: usize, mn: [f32; 3], mx: [f32; 3]| {
+            let b = 4 + 6 * k;
+            for c in 0..3 {
+                mem[b + c] = mn[c].to_bits();
+                mem[b + 3 + c] = mx[c].to_bits();
+            }
+        };
+        put_box32(&mut mem, 0, [-1.0, -1.0, -1.0], [1.0, 1.0, 1.0]);
+        put_box32(&mut mem, 1, [-100.0, -100.0, -100.0], [100.0, 100.0, 100.0]);
+        put_box32(&mut mem, 2, [-1.0, -1.0, 2.0], [1.0, 1.0, 4.0]);
+
+        let b16 = 32; // byte offset 128
+        mem[b16..b16 + 4].copy_from_slice(&[0x11, 0x22, 0x33, u32::MAX]);
+        let pack16 = |lo: u16, hi: u16| (lo as u32) | ((hi as u32) << 16);
+        let put_box16 = |mem: &mut [u32], k: usize, mn: [u16; 3], mx: [u16; 3]| {
+            let b = b16 + 4 + 3 * k;
+            mem[b] = pack16(mn[0], mn[1]);
+            mem[b + 1] = pack16(mn[2], mx[0]);
+            mem[b + 2] = pack16(mx[1], mx[2]);
+        };
+        const H_NEG1: u16 = 0xBC00;
+        const H_POS1: u16 = 0x3C00;
+        const H_POS2: u16 = 0x4000;
+        const H_POS4: u16 = 0x4400;
+        const H_POS5: u16 = 0x4500;
+        const H_PINF: u16 = 0x7C00;
+        const H_NINF: u16 = 0xFC00;
+        put_box16(&mut mem, 0, [H_PINF, H_NEG1, H_NEG1], [H_PINF, H_POS1, H_POS1]);
+        put_box16(&mut mem, 1, [H_NINF, H_NEG1, H_NEG1], [H_POS5, H_POS1, H_POS1]);
+        put_box16(&mut mem, 2, [H_NINF, H_NEG1, H_POS2], [H_PINF, H_POS1, H_POS4]);
+
+        let mut st = KernelState::default();
+        st.sgpr[12..16].copy_from_slice(&crate::gpu::desc::bvh_words(0, true));
+        let set_ray = |v: &mut [u32], node: u32, tmax: f32, o: [f32; 3], d: [f32; 3], inv: [f32; 3]| {
+            v[0] = node;
+            v[1] = tmax.to_bits();
+            for c in 0..3 {
+                v[2 + c] = o[c].to_bits();
+                v[5 + c] = d[c].to_bits();
+                v[8 + c] = inv[c].to_bits();
+            }
+        };
+        set_ray(&mut st.vgpr[0], 5, 100.0, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [f32::INFINITY, f32::INFINITY, 1.0]);
+        set_ray(&mut st.vgpr[1], (128 / 8) | 4, 100.0, [10.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]);
+
+        let res = runner::run(&dxil, &st, &mem).expect("GPU run bvh_intersect_ray");
+        assert_eq!(
+            &res.vgpr[0][16..20],
+            &[0x10, 0x20, 0x30, u32::MAX],
+            "clamping tn >= 0.0 must preserve child order when origin lies inside multiple AABBs"
+        );
+        assert_eq!(
+            &res.vgpr[1][16..20],
+            &[0x33, u32::MAX, u32::MAX, u32::MAX],
+            "0.0 * +-inf = NaN in Box16 slab test must fall back to origin-in-slab without false hits"
         );
     }
 }

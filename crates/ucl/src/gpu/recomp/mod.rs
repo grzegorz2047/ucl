@@ -2321,48 +2321,145 @@ fn scalar_constant(d: &Decoded, code: u64) -> Option<u32> {
     })
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_COMPUTE_FOLLOW_SAMPLERS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct TestComputeFollowSamplersGuard {
+    prev: Option<bool>,
+}
+
+#[cfg(test)]
+impl Drop for TestComputeFollowSamplersGuard {
+    fn drop(&mut self) {
+        TEST_COMPUTE_FOLLOW_SAMPLERS.with(|c| c.set(self.prev));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_compute_follow_samplers_for_test(on: bool) -> TestComputeFollowSamplersGuard {
+    let prev = TEST_COMPUTE_FOLLOW_SAMPLERS.with(|c| c.replace(Some(on)));
+    TestComputeFollowSamplersGuard { prev }
+}
+
+#[cfg(test)]
+pub(crate) fn compute_follow_samplers_test_override() -> Option<bool> {
+    TEST_COMPUTE_FOLLOW_SAMPLERS.with(|c| c.get())
+}
+
+/// Whether Compute and Mesh shaders propagate compile-time constant `S#` descriptors across
+/// basic-block boundaries in [`constant_samplers`].
+/// Opt-in (`UCL_COMPUTE_FOLLOW_SAMPLERS=1`/`true`/`on` enables; default off).
+pub(crate) fn compute_follow_samplers_wanted() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_COMPUTE_FOLLOW_SAMPLERS.with(|c| c.get()) {
+        return v;
+    }
+    emit::parse_opt_in_flag(std::env::var("UCL_COMPUTE_FOLLOW_SAMPLERS").ok().as_deref())
+}
+
+/// True for MIMG instructions that actually consume an `S#` sampler descriptor (`SSAMP`).
+fn is_mimg_sampling_op(d: &Decoded) -> bool {
+    d.enc.name == "ENC_MIMG"
+        && (d.inst.name.starts_with("IMAGE_SAMPLE")
+            || d.inst.name.starts_with("IMAGE_GATHER4")
+            || d.inst.name == "IMAGE_GET_LOD")
+}
+
+/// True when `S#` word 3 can be represented as a compile-time static sampler: no runtime
+/// sampler-heap index in `BORDER_COLOR_PTR[11:0]` and no custom border-color table (`type == 3`).
+fn is_static_sampler_word3(w3: u32) -> bool {
+    (w3 & 0xFFF) == 0 && (w3 >> 30) != 3
+}
+
 /// S# built from constants in the code – how the console compiler places the static
-/// samplers of a root signature: for each MIMG instruction whose four sampler SGPRs hold
-/// constants set by s_mov / s_movk / s_brev on every path that reaches it, those words.
+/// samplers of a root signature: for each MIMG sampling/gather/`get_lod` instruction whose
+/// four sampler SGPRs hold valid static `S#` constants on every path that reaches it, those words.
 ///
-/// The constants are followed through the program's branches (the compiler sets an S# before a
-/// loop or an `if` and samples inside it): a register is a constant at a block's start when
-/// every block that leads there leaves it with the same one. A program with a branch whose
-/// target is not known is read block by block, as nothing is known at a block's start then.
-///
-/// `follow`: the stages that draw (vertex and pixel programs). The other programs are read
-/// block by block as before: on a retail title, compute programs read this way gave garbage
-/// counts to `ExecuteIndirect` (2 055 in 75 s, none before) and the device hung.
+/// The constants are followed through the program's branches when `follow` is true (the compiler
+/// sets an S# before a loop or an `if` and samples inside it): a register is a constant at a
+/// block's start when every block that leads there leaves it with the same one. A program with
+/// any call, PC swap, exception return, or branch whose target is not statically known falls
+/// back safely to block-local analysis.
 pub(crate) fn constant_samplers(insts: &[Decoded], leaders: &BTreeSet<u64>, follow: bool) -> BTreeMap<u64, [u32; 4]> {
     type Known = std::collections::HashMap<u64, u32>;
-    // one block's instructions on `known`; the S# of its MIMG instructions into `out`
+    // one block's instructions on `known`; the S# of its MIMG sampling instructions into `out`
     fn run(block: &[Decoded], known: &mut Known, mut out: Option<&mut BTreeMap<u64, [u32; 4]>>) {
         for d in block {
             let f = |n: &str| rdna2::field_value(d.enc, &d.words, n);
-            if d.enc.name == "ENC_MIMG" {
+            if is_mimg_sampling_op(d) {
                 if let (Some(out), Some(s)) = (out.as_deref_mut(), f("SSAMP").map(|v| v * rdna2::register_scale("SSAMP"))) {
-                    if let (Some(a), Some(b), Some(c), Some(e)) = (known.get(&s), known.get(&(s + 1)), known.get(&(s + 2)), known.get(&(s + 3))) {
-                        out.insert(d.pc, [*a, *b, *c, *e]);
+                    if let (Some(&a), Some(&b), Some(&c), Some(&e)) =
+                        (known.get(&s), known.get(&(s + 1)), known.get(&(s + 2)), known.get(&(s + 3)))
+                    {
+                        if is_static_sampler_word3(e) {
+                            out.insert(d.pc, [a, b, c, e]);
+                        }
                     }
                 }
             }
+            if matches!(
+                d.inst.name,
+                "S_MOVRELD_B32"
+                    | "S_MOVRELD_B64"
+                    | "S_MOVRELSD_2_B32"
+                    | "S_CALL_B64"
+                    | "S_SWAPPC_B64"
+                    | "S_RFE_B64"
+                    | "S_RFE_RESTORE_B64"
+            ) {
+                known.clear();
+                continue;
+            }
+            let val32 = |c: u64, known: &Known| -> Option<u32> {
+                match c {
+                    0..=105 => known.get(&c).copied(),
+                    125 => Some(0),
+                    _ => scalar_constant(d, c),
+                }
+            };
             let set: Vec<(u64, u32)> = match d.inst.name {
-                "S_MOV_B32" => f("SDST").zip(f("SSRC0").and_then(|c| scalar_constant(d, c))).map(|(r, v)| vec![(r, v)]).unwrap_or_default(),
+                "S_MOV_B32" => f("SDST")
+                    .zip(f("SSRC0").and_then(|c| val32(c, known)))
+                    .map(|(r, v)| vec![(r, v)])
+                    .unwrap_or_default(),
                 "S_MOVK_I32" => f("SDST").zip(f("SIMM16")).map(|(r, v)| vec![(r, v as u16 as i16 as i32 as u32)]).unwrap_or_default(),
                 // a constant with only high bits set, as the compiler writes it: `s_brev_b32 s66, 40`
-                "S_BREV_B32" => f("SDST").zip(f("SSRC0").and_then(|c| scalar_constant(d, c))).map(|(r, v)| vec![(r, v.reverse_bits())]).unwrap_or_default(),
-                // 64-bit moves of inline integers (sign-extended): S# words that are 0 / -1
+                "S_BREV_B32" => f("SDST")
+                    .zip(f("SSRC0").and_then(|c| val32(c, known)))
+                    .map(|(r, v)| vec![(r, v.reverse_bits())])
+                    .unwrap_or_default(),
+                // 64-bit moves (matches `dxil::lower::Lw::code64(..., f64 = false)`)
                 "S_MOV_B64" => match (f("SDST"), f("SSRC0")) {
+                    (Some(r), Some(c)) if c < 106 => {
+                        let mut copied = Vec::with_capacity(2);
+                        if let Some(&lo) = known.get(&c) {
+                            copied.push((r, lo));
+                        }
+                        if c + 1 < 106 {
+                            if let Some(&hi) = known.get(&(c + 1)) {
+                                copied.push((r + 1, hi));
+                            }
+                        }
+                        copied
+                    }
+                    (Some(r), Some(125)) => vec![(r, 0), (r + 1, 0)],
                     (Some(r), Some(c @ 128..=208)) => {
                         let v = scalar_constant(d, c).unwrap() as i32 as i64;
                         vec![(r, v as u32), (r + 1, (v >> 32) as u32)]
                     }
-                    // a 32-bit literal, zero-extended: `s_mov_b64 s[18:19], 0x18500000`
+                    // 32-bit literal is zero-extended into the 64-bit pair (matching `code64(..., false)`)
                     (Some(r), Some(255)) => d.literal.map(|v| vec![(r, v), (r + 1, 0)]).unwrap_or_default(),
                     _ => Vec::new(),
                 },
                 // a run of set bits: `s_bfm_b32 s17, 12, 12` is 0x00fff000
-                "S_BFM_B32" => match (f("SDST"), f("SSRC0").and_then(|c| scalar_constant(d, c)), f("SSRC1").and_then(|c| scalar_constant(d, c))) {
+                "S_BFM_B32" => match (
+                    f("SDST"),
+                    f("SSRC0").and_then(|c| val32(c, known)),
+                    f("SSRC1").and_then(|c| val32(c, known)),
+                ) {
                     (Some(r), Some(a), Some(b)) => vec![(r, ((1u32 << (a & 31)) - 1) << (b & 31))],
                     _ => Vec::new(),
                 },
@@ -2371,6 +2468,23 @@ pub(crate) fn constant_samplers(insts: &[Decoded], leaders: &BTreeSet<u64>, foll
             for w in rdna2::sgpr_uses(d).1 {
                 known.remove(&w);
             }
+            // SDWA VOPC can write an explicit SGPR (or SGPR pair in wave64) via the extension
+            // dword, which `rdna2::sgpr_uses` does not inspect.
+            if d.variant == rdna2::Variant::Sdwa && d.enc.name == "ENC_VOPC" {
+                if let Some(&ext) = d.words.get(1) {
+                    if (ext >> 15) & 1 != 0 {
+                        let r = ((ext >> 8) & 0x7f) as u64;
+                        known.remove(&r);
+                        known.remove(&(r + 1));
+                    }
+                }
+            }
+            // Defensive clear for lane-to-SGPR reads whose destination is in `VDST`.
+            if matches!(d.inst.name, "V_READFIRSTLANE_B32" | "V_READLANE_B32") {
+                if let Some(r) = f("VDST").or_else(|| f("SDST")) {
+                    known.remove(&r);
+                }
+            }
             for (r, v) in set {
                 if r < 106 {
                     known.insert(r, v);
@@ -2378,24 +2492,69 @@ pub(crate) fn constant_samplers(insts: &[Decoded], leaders: &BTreeSet<u64>, foll
             }
         }
     }
+    // Build a complete leader set so blocks can never merge across an unsplit branch target or
+    // post-branch/terminator/call fallthrough even if a caller passes an incomplete `leaders` set.
+    let mut all_leaders: BTreeSet<u64> = leaders.clone();
+    if let Some(first) = insts.first() {
+        all_leaders.insert(first.pc);
+    }
+    for (i, d) in insts.iter().enumerate() {
+        if let Some(t) = rdna2::branch_target(d) {
+            all_leaders.insert(t);
+            if let Some(next_inst) = insts.get(i + 1) {
+                all_leaders.insert(next_inst.pc);
+            }
+        } else if d.inst.flags & (rdna2::F_TERMINATOR | rdna2::F_BRANCH | rdna2::F_INDIRECT) != 0
+            || matches!(
+                d.inst.name,
+                "S_ENDPGM"
+                    | "S_ENDPGM_SAVED"
+                    | "S_ENDPGM_ORDERED_PS_DONE"
+                    | "S_CALL_B64"
+                    | "S_SWAPPC_B64"
+                    | "S_SETPC_B64"
+                    | "S_RFE_B64"
+                    | "S_RFE_RESTORE_B64"
+            )
+        {
+            if let Some(next_inst) = insts.get(i + 1) {
+                all_leaders.insert(next_inst.pc);
+            }
+        }
+    }
     // the blocks, in address order
-    let mut starts: Vec<usize> = insts.iter().enumerate().filter(|(i, d)| *i == 0 || leaders.contains(&d.pc)).map(|(i, _)| i).collect();
+    let mut starts: Vec<usize> = insts
+        .iter()
+        .enumerate()
+        .filter(|(i, d)| *i == 0 || all_leaders.contains(&d.pc))
+        .map(|(i, _)| i)
+        .collect();
     starts.push(insts.len());
     let blocks: Vec<&[Decoded]> = starts.windows(2).map(|w| &insts[w[0]..w[1]]).filter(|b| !b.is_empty()).collect();
     let at: std::collections::HashMap<u64, usize> = blocks.iter().enumerate().map(|(k, b)| (b[0].pc, k)).collect();
-    // where each block goes on; None: somewhere that is not known
+    // where each block goes on; None: somewhere that is not known (or an unmodeled call/swap/rfe)
     let next: Option<Vec<Vec<usize>>> = blocks
         .iter()
         .enumerate()
         .map(|(k, b)| {
+            if b.iter().any(|inst| {
+                matches!(
+                    inst.inst.name,
+                    "S_CALL_B64" | "S_SWAPPC_B64" | "S_RFE_B64" | "S_RFE_RESTORE_B64" | "S_TRAP"
+                ) || ((inst.inst.name == "S_SETPC_B64" || inst.inst.flags & rdna2::F_INDIRECT != 0)
+                    && rdna2::branch_target(inst).is_none())
+            }) {
+                return None;
+            }
             let d = b.last().unwrap();
             let after = (k + 1 < blocks.len()).then_some(k + 1);
             Some(match (rdna2::branch_target(d), d.inst.name) {
                 (Some(t), n) if n.starts_with("S_CBRANCH") => after.into_iter().chain([*at.get(&t)?]).collect(),
                 (Some(t), "S_BRANCH" | "S_SETPC_B64") => vec![*at.get(&t)?],
                 (Some(_), _) => return None,
-                (None, "S_ENDPGM") => Vec::new(),
-                (None, _) if d.inst.flags & rdna2::F_TERMINATOR != 0 => return None,
+                (None, "S_ENDPGM" | "S_ENDPGM_SAVED" | "S_ENDPGM_ORDERED_PS_DONE") => Vec::new(),
+                (None, "S_SETPC_B64") => return None,
+                (None, _) if d.inst.flags & (rdna2::F_TERMINATOR | rdna2::F_BRANCH | rdna2::F_INDIRECT) != 0 => return None,
                 _ => after.into_iter().collect(),
             })
         })
@@ -2615,7 +2774,9 @@ fn translate_inner(code: &[u8], opt: &Options) -> Result<Translation, String> {
     }
     em.configure_round_modes(&insts, branches == 0);
     em.writes_lds = emit::lds_order_wanted() && emit::writes_lds(&insts);
-    em.static_ss = constant_samplers(&insts, &leaders, matches!(opt.mode, Mode::Vertex(_) | Mode::Pixel(_)));
+    let follow_samplers = matches!(opt.mode, Mode::Vertex(_) | Mode::Pixel(_))
+        || (matches!(opt.mode, Mode::Compute(_) | Mode::Mesh(_)) && compute_follow_samplers_wanted());
+    em.static_ss = constant_samplers(&insts, &leaders, follow_samplers);
     // split wave64: masks only read lane by lane skip the halves' exchange (geometry mode
     // continues from the ES into the GS through s_setpc: left as it is); pixel shaders: they
     // skip the quad reads that give the helper lanes' bits
@@ -3030,5 +3191,276 @@ mod attribute_tests {
         assert_eq!(ps_interp_f16_target(&ps4, 0, 2, 1), Some((2, 1)));
         assert_eq!(ps_interp_f16_target(&ps4, 0, 3, 0), Some((2, 2)));
         assert_eq!(ps_interp_f16_target(&ps4, 0, 3, 1), Some((2, 3)));
+    }
+}
+
+#[cfg(test)]
+mod constant_samplers_tests {
+    use super::*;
+
+    fn decode_all(code: &[u8]) -> (Vec<Decoded>, BTreeSet<u64>) {
+        let mut insts = Vec::new();
+        let mut off = 0usize;
+        while off + 4 <= code.len() {
+            let d = rdna2::decode(&code[off..], off as u64).expect("decode test inst");
+            off += d.len;
+            insts.push(d);
+        }
+        rdna2::resolve_far_jumps(&mut insts);
+        let mut leaders = BTreeSet::from([0u64]);
+        for d in &insts {
+            let next = d.pc + d.len as u64;
+            if let Some(t) = rdna2::branch_target(d) {
+                leaders.insert(t);
+                leaders.insert(next);
+            } else if d.inst.flags & (rdna2::F_TERMINATOR | rdna2::F_BRANCH | rdna2::F_INDIRECT) != 0 {
+                leaders.insert(next);
+            }
+        }
+        (insts, leaders)
+    }
+
+    fn enc(name: &str, enc_name: &str, fields: &[(&str, u64)], lit: Option<u32>) -> Vec<u8> {
+        rdna2::encode(name, enc_name, fields, lit).unwrap_or_else(|e| panic!("encode {name}/{enc_name}: {e}"))
+    }
+
+    fn mov_lit(sdst: u64, v: u32) -> Vec<u8> {
+        enc("S_MOV_B32", "ENC_SOP1", &[("SDST", sdst), ("SSRC0", 255)], Some(v))
+    }
+
+    fn mov_reg(sdst: u64, src: u64) -> Vec<u8> {
+        enc("S_MOV_B32", "ENC_SOP1", &[("SDST", sdst), ("SSRC0", src)], None)
+    }
+
+    fn set_static_s(base: u64, words: [u32; 4]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (i, w) in words.into_iter().enumerate() {
+            out.extend(mov_lit(base + i as u64, w));
+        }
+        out
+    }
+
+    const LINEAR_CLAMP_S: [u32; 4] = [0x0000_0049, 0x0000_0000, 0x0005_0000, 0x0000_0000];
+    const POINT_WRAP_S: [u32; 4] = [0x0000_0000, 0x0000_0000, 0x0000_0000, 0x0000_0000];
+
+    #[test]
+    fn cross_block_compute_static_sampler_resolves_when_followed_and_gated_off_by_default() {
+        let sample = enc(
+            "IMAGE_SAMPLE_L",
+            "ENC_MIMG",
+            &[("VDATA", 4), ("VADDR", 0), ("SRSRC", 4), ("SSAMP", 6), ("DMASK", 0xF), ("DIM", 1)],
+            None,
+        );
+        let endpgm = enc("S_ENDPGM", "ENC_SOPP", &[], None);
+        // Block 0: set s[24..27] = LINEAR_CLAMP_S, S_CBRANCH_EXECZ -> endpgm
+        // Block 1: IMAGE_SAMPLE_L using SSAMP=6 (s[24..27])
+        // Block 2: S_ENDPGM
+        let mut code = set_static_s(24, LINEAR_CLAMP_S);
+        code.extend(enc("S_CBRANCH_EXECZ", "ENC_SOPP", &[("SIMM16", (sample.len() / 4) as u64)], None));
+        let sample_pc = code.len() as u64;
+        code.extend(&sample);
+        code.extend(&endpgm);
+
+        let (insts, leaders) = decode_all(&code);
+        assert!(constant_samplers(&insts, &leaders, false).is_empty(), "block-local must not cross S_CBRANCH_EXECZ");
+        let resolved = constant_samplers(&insts, &leaders, true);
+        assert_eq!(resolved.get(&sample_pc), Some(&LINEAR_CLAMP_S));
+        // Even with an empty caller `leaders` set, internal leader discovery splits the branch cleanly.
+        let resolved_incomplete = constant_samplers(&insts, &BTreeSet::new(), true);
+        assert_eq!(resolved_incomplete.get(&sample_pc), Some(&LINEAR_CLAMP_S));
+
+        // HLSL compute translation honors `UCL_COMPUTE_FOLLOW_SAMPLERS` (default opt-in OFF).
+        let cs = CsInterface { threads: [64, 1, 1], ..Default::default() };
+        let opts = Options { mode: Mode::Compute(cs), wave64: true, ..Default::default() };
+        let t_off = {
+            let _g = set_compute_follow_samplers_for_test(false);
+            translate(&code, &opts).expect("translate compute follow=false")
+        };
+        assert!(t_off.static_samplers.is_empty(), "compute follow=false must not promote cross-block S#");
+        let t_on = {
+            let _g = set_compute_follow_samplers_for_test(true);
+            translate(&code, &opts).expect("translate compute follow=true")
+        };
+        assert_eq!(t_on.static_samplers, vec![(LINEAR_CLAMP_S, false)]);
+    }
+
+    #[test]
+    fn movreld_clobbers_known_samplers() {
+        let mut code = set_static_s(24, LINEAR_CLAMP_S);
+        code.extend(enc("S_MOVRELD_B32", "ENC_SOP1", &[("SDST", 20), ("SSRC0", 128)], None));
+        code.extend(enc(
+            "IMAGE_SAMPLE_L",
+            "ENC_MIMG",
+            &[("VDATA", 4), ("VADDR", 0), ("SRSRC", 4), ("SSAMP", 6), ("DMASK", 0xF), ("DIM", 1)],
+            None,
+        ));
+        code.extend(enc("S_ENDPGM", "ENC_SOPP", &[], None));
+        let (insts, leaders) = decode_all(&code);
+        assert!(constant_samplers(&insts, &leaders, true).is_empty(), "S_MOVRELD_B32 must clobber all known SGPRs");
+    }
+
+    #[test]
+    fn non_sampling_mimg_never_emits_static_sampler() {
+        let mut code = set_static_s(24, LINEAR_CLAMP_S);
+        code.extend(enc(
+            "IMAGE_LOAD",
+            "ENC_MIMG",
+            &[("VDATA", 4), ("VADDR", 0), ("SRSRC", 4), ("SSAMP", 6), ("DMASK", 0xF), ("DIM", 1), ("UNORM", 1)],
+            None,
+        ));
+        code.extend(enc(
+            "IMAGE_BVH64_INTERSECT_RAY",
+            "ENC_MIMG",
+            &[("VDATA", 8), ("VADDR", 0), ("SRSRC", 4), ("SSAMP", 6), ("DMASK", 0xF)],
+            None,
+        ));
+        code.extend(enc("S_ENDPGM", "ENC_SOPP", &[], None));
+        let (insts, leaders) = decode_all(&code);
+        assert!(
+            constant_samplers(&insts, &leaders, true).is_empty(),
+            "IMAGE_LOAD and IMAGE_BVH64_INTERSECT_RAY must never emit static samplers"
+        );
+    }
+
+    #[test]
+    fn nonzero_heap_index_and_custom_border_color_stay_dynamic() {
+        for bad_w3 in [
+            0x0000_0005u32, // legitimate dynamic nonzero sampler-heap index in w[3] & 0xFFF
+            0x0000_0401u32, // comparison heap slot index in w[3] & 0xFFF
+            0xC000_0000u32, // border_color_type == 3 (custom border color table register)
+            0xC000_0003u32, // both type == 3 and nonzero index
+        ] {
+            let words = [LINEAR_CLAMP_S[0], LINEAR_CLAMP_S[1], LINEAR_CLAMP_S[2], bad_w3];
+            let mut code = set_static_s(24, words);
+            code.extend(enc(
+                "IMAGE_SAMPLE_L",
+                "ENC_MIMG",
+                &[("VDATA", 4), ("VADDR", 0), ("SRSRC", 4), ("SSAMP", 6), ("DMASK", 0xF), ("DIM", 1)],
+                None,
+            ));
+            code.extend(enc("S_ENDPGM", "ENC_SOPP", &[], None));
+            let (insts, leaders) = decode_all(&code);
+            assert!(
+                constant_samplers(&insts, &leaders, true).is_empty(),
+                "w3={bad_w3:#010x} must stay on dynamic heap path"
+            );
+        }
+    }
+
+    #[test]
+    fn reg_to_reg_mov_propagates_static_sampler_across_blocks() {
+        let mut code = set_static_s(16, LINEAR_CLAMP_S);
+        // Copy s[16..17] via S_MOV_B64 and s[18..19] via S_MOV_B32 into s[24..27]
+        code.extend(enc("S_MOV_B64", "ENC_SOP1", &[("SDST", 24), ("SSRC0", 16)], None));
+        code.extend(mov_reg(26, 18));
+        code.extend(mov_reg(27, 19));
+        let sample = enc(
+            "IMAGE_SAMPLE_L",
+            "ENC_MIMG",
+            &[("VDATA", 4), ("VADDR", 0), ("SRSRC", 4), ("SSAMP", 6), ("DMASK", 0xF), ("DIM", 1)],
+            None,
+        );
+        code.extend(enc("S_CBRANCH_EXECZ", "ENC_SOPP", &[("SIMM16", (sample.len() / 4) as u64)], None));
+        let sample_pc = code.len() as u64;
+        code.extend(&sample);
+        code.extend(enc("S_ENDPGM", "ENC_SOPP", &[], None));
+        let (insts, leaders) = decode_all(&code);
+        assert_eq!(constant_samplers(&insts, &leaders, true).get(&sample_pc), Some(&LINEAR_CLAMP_S));
+    }
+
+    #[test]
+    fn cross_branch_clobber_or_disagreement_prevents_stale_static_sampler() {
+        let sample = enc(
+            "IMAGE_SAMPLE_L",
+            "ENC_MIMG",
+            &[("VDATA", 4), ("VADDR", 0), ("SRSRC", 4), ("SSAMP", 6), ("DMASK", 0xF), ("DIM", 1)],
+            None,
+        );
+        let endpgm = enc("S_ENDPGM", "ENC_SOPP", &[], None);
+
+        // Case A: Block 0 sets static S#, branch skips SMEM overwrite on one path, other path
+        // overwrites s[24..27] via S_LOAD_DWORDX4 -> join must NOT emit stale static S#.
+        let smem = enc("S_LOAD_DWORDX4", "ENC_SMEM", &[("SDATA", 24), ("SBASE", 0), ("OFFSET", 0), ("SOFFSET", 125)], None);
+        let mut code_a = set_static_s(24, LINEAR_CLAMP_S);
+        code_a.extend(enc("S_CBRANCH_SCC0", "ENC_SOPP", &[("SIMM16", (smem.len() / 4) as u64)], None));
+        code_a.extend(&smem);
+        code_a.extend(&sample);
+        code_a.extend(&endpgm);
+        let (insts_a, leaders_a) = decode_all(&code_a);
+        assert!(
+            constant_samplers(&insts_a, &leaders_a, true).is_empty(),
+            "S_LOAD_DWORDX4 on one incoming branch must invalidate static S# at join"
+        );
+
+        // Case B: One arm sets LINEAR_CLAMP_S, other arm sets POINT_WRAP_S -> join disagrees.
+        let arm_b = set_static_s(24, POINT_WRAP_S);
+        let jump_over_b = enc("S_BRANCH", "ENC_SOPP", &[("SIMM16", (arm_b.len() / 4) as u64)], None);
+        let mut arm_a = set_static_s(24, LINEAR_CLAMP_S);
+        arm_a.extend(&jump_over_b);
+        let mut code_b = enc("S_CBRANCH_SCC0", "ENC_SOPP", &[("SIMM16", (arm_a.len() / 4) as u64)], None);
+        code_b.extend(&arm_a);
+        code_b.extend(&arm_b);
+        code_b.extend(&sample);
+        code_b.extend(&endpgm);
+        let (insts_b, leaders_b) = decode_all(&code_b);
+        assert!(
+            constant_samplers(&insts_b, &leaders_b, true).is_empty(),
+            "conflicting static S# across diamond branches must not emit a static sampler"
+        );
+    }
+
+    #[test]
+    fn unwritten_or_partial_sampler_slot_preserved_on_dynamic_path() {
+        // Unwritten s[24..27] (e.g. dynamic slot passed in user SGPRs) and partially written s[24..26]
+        // without s27 must both stay dynamic.
+        let sample = enc(
+            "IMAGE_SAMPLE_L",
+            "ENC_MIMG",
+            &[("VDATA", 4), ("VADDR", 0), ("SRSRC", 4), ("SSAMP", 6), ("DMASK", 0xF), ("DIM", 1)],
+            None,
+        );
+        let endpgm = enc("S_ENDPGM", "ENC_SOPP", &[], None);
+
+        let mut unwritten = Vec::new();
+        unwritten.extend(&sample);
+        unwritten.extend(&endpgm);
+        let (insts_u, leaders_u) = decode_all(&unwritten);
+        assert!(constant_samplers(&insts_u, &leaders_u, true).is_empty());
+
+        let mut partial = Vec::new();
+        partial.extend(mov_lit(24, LINEAR_CLAMP_S[0]));
+        partial.extend(mov_lit(25, LINEAR_CLAMP_S[1]));
+        partial.extend(mov_lit(26, LINEAR_CLAMP_S[2]));
+        // s27 intentionally unwritten (dynamic heap index in user/loaded SGPR)
+        partial.extend(&sample);
+        partial.extend(&endpgm);
+        let (insts_p, leaders_p) = decode_all(&partial);
+        assert!(constant_samplers(&insts_p, &leaders_p, true).is_empty());
+    }
+
+    #[test]
+    fn indirect_setpc_and_calls_fall_back_to_block_local() {
+        let sample = enc(
+            "IMAGE_SAMPLE_L",
+            "ENC_MIMG",
+            &[("VDATA", 4), ("VADDR", 0), ("SRSRC", 4), ("SSAMP", 6), ("DMASK", 0xF), ("DIM", 1)],
+            None,
+        );
+        let endpgm = enc("S_ENDPGM", "ENC_SOPP", &[], None);
+        for ctrl in [
+            enc("S_SETPC_B64", "ENC_SOP1", &[("SSRC0", 10)], None),
+            enc("S_SWAPPC_B64", "ENC_SOP1", &[("SDST", 12), ("SSRC0", 10)], None),
+            enc("S_CALL_B64", "ENC_SOPK", &[("SDST", 12), ("SIMM16", 2)], None),
+        ] {
+            let mut code = set_static_s(24, LINEAR_CLAMP_S);
+            code.extend(&ctrl);
+            code.extend(&sample);
+            code.extend(&endpgm);
+            let (insts, leaders) = decode_all(&code);
+            assert!(
+                constant_samplers(&insts, &leaders, true).is_empty(),
+                "unmodeled control transfer must fall back to block-local and not carry S# across"
+            );
+        }
     }
 }

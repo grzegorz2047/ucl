@@ -529,11 +529,21 @@ pub fn buffer_words(address: u64, stride: u32, num_records: u32, format: u32) ->
     [address as u32, (address >> 32) as u32 & 0xFFFF | (stride & 0x3FFF) << 16, num_records, 0xFAC | (format & 0x7F) << 12 | 1 << 24 | oob << 28]
 }
 
+/// Default RDNA2/GPURT BVH AABB ULP expansion (`BOX_GROW_VALUE = 6`, word 1 bits `[30:23]`)
+/// preventing floating-point edge cracks between adjacent child AABBs.
+pub const BVH_BOX_GROW_VALUE: u32 = 6;
+
 /// An RDNA2 BVH resource descriptor (SRSRC, 4 dwords) for `image_bvh(64)_intersect_ray`:
-/// word 0 = base address bits 39:8 (256-byte units), word 1 = bits 47:40 | box_sort << 31,
+/// word 0 = base address bits 39:8 (256-byte units),
+/// word 1 = bits 47:40 | `BVH_BOX_GROW_VALUE` << 23 | box_sort << 31,
 /// word 2 = size / max bounds, word 3 = 1 << 24 (triangle return mode 1 = barycentrics;
 /// type bits 31:28 remain 0 < 8 so descriptor copies leave it verbatim instead of treating it
 /// as a T# image).
 pub fn bvh_words(address: u64, box_sort: bool) -> [u32; 4] {
-    [(address >> 8) as u32, ((address >> 40) as u32 & 0xFF) | (u32::from(box_sort) << 31), u32::MAX, 1 << 24]
+    [
+        (address >> 8) as u32,
+        ((address >> 40) as u32 & 0xFF) | (BVH_BOX_GROW_VALUE << 23) | (u32::from(box_sort) << 31),
+        u32::MAX,
+        1 << 24,
+    ]
 }

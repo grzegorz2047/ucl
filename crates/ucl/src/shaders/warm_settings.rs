@@ -8,7 +8,7 @@ pub(crate) fn legacy_warm_settings_key() -> u64 { legacy_warm_settings(std::env:
 // and observation settings do not affect the recipe the driver validates.
 fn semantic_pipeline_setting(name: &str) -> bool {
     matches!(name,
-        "UCL_BAR_ALIVE" | "UCL_BAR_STATE" | "UCL_COHERENT_IMAGES" | "UCL_DEBUG_CS_SUB" | "UCL_DEBUG_LOD0" |
+        "UCL_BAR_ALIVE" | "UCL_BAR_STATE" | "UCL_COHERENT_IMAGES" | "UCL_COMPUTE_FOLLOW_SAMPLERS" | "UCL_DEBUG_CS_SUB" | "UCL_DEBUG_LOD0" |
         "UCL_DEBUG_MAGENTA" | "UCL_DEBUG_NO_CULL" | "UCL_DEBUG_NO_STENCIL" |
         "UCL_DEBUG_PS_EXPR" | "UCL_DEBUG_PS_SUB" | "UCL_DIRECT_COMPACT" |
         "UCL_DIRECT_COMPACT_NEST" | "UCL_DIRECT_DXIL" | "UCL_DIRECT_HUGE" |
@@ -39,6 +39,7 @@ pub(super) fn warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, 
     let mut raw_x64_compute_linearize: Option<String> = None;
     let mut raw_two_pass_mesh_preclear_nan: Option<String> = None;
     let mut raw_direct_mesh: Option<String> = None;
+    let mut raw_compute_follow_samplers: Option<String> = None;
     for (name, value) in vars {
         let name = name.to_string_lossy().to_ascii_uppercase();
         if !semantic_pipeline_setting(&name) {
@@ -104,6 +105,10 @@ pub(super) fn warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, 
             raw_direct_mesh = Some(value);
             continue;
         }
+        if name == "UCL_COMPUTE_FOLLOW_SAMPLERS" {
+            raw_compute_follow_samplers = Some(value);
+            continue;
+        }
         settings.push((name, value));
     }
     let lds_on = crate::gpu::recomp::emit::parse_opt_out_flag(raw_lds_mask_demand.as_deref());
@@ -138,6 +143,9 @@ pub(super) fn warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, 
     }
     if crate::gpu::recomp::emit::parse_opt_in_flag(raw_direct_mesh.as_deref()) {
         settings.push(("UCL_DIRECT_MESH".to_string(), "1".to_string()));
+    }
+    if crate::gpu::recomp::emit::parse_opt_in_flag(raw_compute_follow_samplers.as_deref()) {
+        settings.push(("UCL_COMPUTE_FOLLOW_SAMPLERS".to_string(), "1".to_string()));
     }
     settings.sort();
     let mut bytes = Vec::new();
@@ -438,5 +446,22 @@ mod tests {
         assert_ne!(cl_on_1, dm_on_1);
         assert_eq!(cl_on_true, cl_on_1);
         assert_eq!(cl_on_word, cl_on_1);
+
+        // `UCL_COMPUTE_FOLLOW_SAMPLERS` is opt-in default OFF (`1`/`true`/`on` partitions).
+        assert!(semantic_pipeline_setting("UCL_COMPUTE_FOLLOW_SAMPLERS"));
+        let cfs_off_0 = v2(&[("UCL_DIRECT_DXIL", "1"), ("UCL_COMPUTE_FOLLOW_SAMPLERS", "0")]);
+        let cfs_off_false = v2(&[("UCL_DIRECT_DXIL", "1"), ("UCL_COMPUTE_FOLLOW_SAMPLERS", "false")]);
+        let cfs_off_word = v2(&[("UCL_DIRECT_DXIL", "1"), ("UCL_COMPUTE_FOLLOW_SAMPLERS", " OFF ")]);
+        let cfs_on_1 = v2(&[("UCL_DIRECT_DXIL", "1"), ("UCL_COMPUTE_FOLLOW_SAMPLERS", "1")]);
+        let cfs_on_true = v2(&[("UCL_DIRECT_DXIL", "1"), ("UCL_COMPUTE_FOLLOW_SAMPLERS", "true")]);
+        let cfs_on_word = v2(&[("UCL_DIRECT_DXIL", "1"), ("UCL_COMPUTE_FOLLOW_SAMPLERS", " ON ")]);
+        assert_eq!(cfs_off_0, base);
+        assert_eq!(cfs_off_false, base);
+        assert_eq!(cfs_off_word, base);
+        assert_ne!(cfs_on_1, base);
+        assert_ne!(cfs_on_1, cl_on_1);
+        assert_ne!(cfs_on_1, dm_on_1);
+        assert_eq!(cfs_on_true, cfs_on_1);
+        assert_eq!(cfs_on_word, cfs_on_1);
     }
 }
