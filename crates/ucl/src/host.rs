@@ -771,6 +771,7 @@ pub fn host_main(boot_path: &Path) -> i32 {
                     crate::xlog_info!(
                         "UCL_RUN_SECONDS: {secs} s – ending the title ({shown} frames shown, {presented} PresentX calls)"
                     );
+                    crate::hle::d3d12x::bvh_want::log_summary();
                 },
             ) {
                 crate::hle::d3d12x::real::end_title(0);
@@ -794,6 +795,7 @@ pub fn host_main(boot_path: &Path) -> i32 {
     crate::report::write_final(None);
     crate::ram_telemetry::flush_final("host_exit");
     crate::gpu::recomp::pso::log_final_telemetry();
+    crate::hle::d3d12x::bvh_want::log_summary();
     crate::log::flush();
     crate::hle::d3d12x::pso_async::shutdown_used();
     crate::hle::d3d12x::real::shutdown_indirect_split_records(std::time::Duration::from_millis(500));
@@ -953,6 +955,7 @@ pub mod bench {
             );
             crate::ram_telemetry::flush_final("bench_exit");
             crate::gpu::recomp::pso::log_final_telemetry();
+            crate::hle::d3d12x::bvh_want::log_summary();
             crate::log::flush();
             std::process::exit(0);
         });

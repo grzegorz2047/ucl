@@ -352,7 +352,9 @@ fn walk_reaches_the_parent_pointers() {
     assert_eq!(s.top.cut, None);
     let len = top.data.len() as u64;
     assert_eq!(s.top.tiles, [tiles_of(p(4), p(last) + 4 - p(4)), tiles_of(TOP_AT, len)].concat());
-    put(&mut top.data, 52, &[0, 0xFFFF_FFFC]);
+    // Out-of-range signed parent offset: shift = (0x8000_0000 >> 6) - ((0x8000_0000u32 as i32) >> 2)
+    // = 570_425_344 -> d ≈ -2.125 GiB, exceeding WALK_SPAN (2 GiB) for every node.
+    put(&mut top.data, 52, &[0x8000_0000, 0x8000_0000]);
     let regions = vec![(blas[0].0, blas[0].1.data.clone()), (TOP_AT, top.data.clone())];
     let s = walk_all(&regions, &Limits::default());
     assert_eq!((s.top.parents, s.top.cut), (None, Some("parent pointer out of range")));

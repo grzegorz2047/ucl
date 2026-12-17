@@ -58,6 +58,99 @@ struct Top {
     last_lag_us: u64,
 }
 
+/// Pre-suppression per-top walk outcome, invalidation-predicate, stale-cause, cut-reason,
+/// unreadable-tile, and cache statistics (Codex #2474). Updated on every `finish_walk_checked` /
+/// `abort_walk` BEFORE parity log suppression (`should_emit_parity_log`).
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+struct TopWalkCounters {
+    // Outcome counters (sum == attempts across completed/aborted walks):
+    valid: u64,
+    invalidated: u64,
+    top_and_blas_stale: u64,
+    top_stale: u64,
+    blas_stale: u64,
+    dirty_write_stale: u64,
+    aborted: u64,
+    // Individual invalidation-predicate counters:
+    inv_va_remap: u64,
+    inv_asks_forgotten: u64,
+    inv_overflow: u64,
+    inv_top_dirty: u64,
+    inv_top_in_flight: u64,
+    inv_top_tile_write: u64,
+    inv_top_tile_filtered: u64,
+    inv_bottom_in_flight: u64,
+    inv_bottom_tile_write: u64,
+    inv_bottom_tile_filtered: u64,
+    // Non-invalidation stale causes:
+    stale_top_zero_hdr: u64,
+    stale_top_unreadable: u64,
+    stale_blas_unreadable: u64,
+    stale_bottoms_cleared: u64,
+    // Parity suppression counter:
+    parity_suppressed: u64,
+    // Cut reason counts:
+    cut_header_unreadable: u64,
+    cut_node_unreadable: u64,
+    cut_bad_node_id: u64,
+    cut_parent_oob: u64,
+    cut_caps: u64,
+    cut_other: u64,
+    // Cumulative walk cache and unreadable-tile diagnostics:
+    cache_hits: u64,
+    cache_misses: u64,
+    neg_cache_hits: u64,
+    unreadable_tiles: u64,
+}
+
+impl TopWalkCounters {
+    #[cfg(test)]
+    fn outcome_sum(self) -> u64 {
+        self.valid
+            .saturating_add(self.invalidated)
+            .saturating_add(self.top_and_blas_stale)
+            .saturating_add(self.top_stale)
+            .saturating_add(self.blas_stale)
+            .saturating_add(self.dirty_write_stale)
+            .saturating_add(self.aborted)
+    }
+
+    fn record_scene_diag(&mut self, s: &bvh::Scene) {
+        match s.cut {
+            None => {}
+            Some("header unreadable") => {
+                self.cut_header_unreadable = self.cut_header_unreadable.saturating_add(1);
+            }
+            Some("node unreadable") => {
+                self.cut_node_unreadable = self.cut_node_unreadable.saturating_add(1);
+            }
+            Some("bad node id") => {
+                self.cut_bad_node_id = self.cut_bad_node_id.saturating_add(1);
+            }
+            Some("parent pointer out of range") => {
+                self.cut_parent_oob = self.cut_parent_oob.saturating_add(1);
+            }
+            Some("node cap" | "byte cap" | "bottom-level cap") => {
+                self.cut_caps = self.cut_caps.saturating_add(1);
+            }
+            Some(_) => {
+                self.cut_other = self.cut_other.saturating_add(1);
+            }
+        }
+        self.cache_hits = self.cache_hits.saturating_add(s.stats.cache_hits);
+        self.cache_misses = self.cache_misses.saturating_add(s.stats.cache_misses);
+        self.neg_cache_hits = self.neg_cache_hits.saturating_add(s.stats.neg_cache_hits);
+        let unr: u64 = s
+            .top
+            .unreadable_tiles
+            .iter()
+            .chain(s.bottoms.iter().flat_map(|b| &b.unreadable_tiles))
+            .map(|&(_, len)| len / TILE)
+            .sum();
+        self.unreadable_tiles = self.unreadable_tiles.saturating_add(unr);
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct TopTelemetry {
     va: u64,
@@ -72,6 +165,7 @@ struct TopTelemetry {
     lag_us: u64,
     just_became_valid: bool,
     just_hit_max_backoff: bool,
+    counters: TopWalkCounters,
 }
 
 fn format_top_telemetry_line(t: &TopTelemetry) -> String {
@@ -79,8 +173,9 @@ fn format_top_telemetry_line(t: &TopTelemetry) -> String {
         Some(f) => f.to_string(),
         None => "none".to_string(),
     };
+    let c = t.counters;
     format!(
-        "D3D12.X: bvh_want top va={:#x} first_valid_frame={} dirty_hits={} gen=({},{}) attempts={} invalidations={} published_ranges={} lag_us={}",
+        "D3D12.X: bvh_want top va={:#x} first_valid_frame={} dirty_hits={} gen=({},{}) attempts={} invalidations={} published_ranges={} lag_us={} outcomes(valid={} inv={} top_blas={} top={} blas={} dirty={} abort={}) suppressed={}",
         t.va,
         first_valid,
         t.dirty_hits,
@@ -90,6 +185,14 @@ fn format_top_telemetry_line(t: &TopTelemetry) -> String {
         t.invalidations,
         t.published_ranges,
         t.lag_us,
+        c.valid,
+        c.invalidated,
+        c.top_and_blas_stale,
+        c.top_stale,
+        c.blas_stale,
+        c.dirty_write_stale,
+        c.aborted,
+        c.parity_suppressed,
     )
 }
 
@@ -211,6 +314,25 @@ struct CanonicalBvhParity {
     /// Deterministic 64-bit FNV-1a digest over address-agnostic sorted BLAS `(nodes, rel_tiles)`
     /// + top `(top_nodes, top_rel_tiles)` for cross-run heap-layout parity.
     layout_digest: u64,
+    /// Pre-suppression cumulative counters for this top level.
+    counters: TopWalkCounters,
+}
+
+/// Select relocation base for canonical parity matching `(reloc_base, tlas_rel)`:
+/// - inside GPU view windows -> `view_base`,
+/// - else inside UMA aperture (e.g. Window 3 committed coherent) -> `uma_base`,
+/// - else fallback -> `va`.
+fn resolve_reloc_base(va: u64, view_span: (u64, u64), uma_span: Option<(u64, u64)>) -> u64 {
+    let (view_base, view_len) = view_span;
+    if view_len != 0 && va >= view_base && va < view_base.saturating_add(view_len) {
+        return view_base;
+    }
+    if let Some((uma_base, uma_len)) = uma_span {
+        if uma_len != 0 && va >= uma_base && va < uma_base.saturating_add(uma_len) {
+            return uma_base;
+        }
+    }
+    va
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -242,7 +364,11 @@ fn capture_canonical_parity(
             .flatten();
         let rel_tiles = bottom.map_or_else(Vec::new, |b| canonicalize_rel_tiles(blas_va, &b.tiles));
         let nodes = bottom.map_or(0, |b| b.nodes);
-        let stale = bottom.is_none_or(|b| b.stale);
+        let settled = r
+            .bottom_backoff
+            .get(&blas_va)
+            .is_some_and(|bb| bb.settled_incomplete);
+        let stale = bottom.is_none_or(|b| b.stale && (b.dirty_write || !settled));
         let cached = !walked_bottoms.contains(&blas_va);
         blases.push(CanonicalBlasParity {
             rel_va: blas_va.wrapping_sub(reloc_base),
@@ -317,6 +443,7 @@ fn capture_canonical_parity(
         "blas_stale"
     };
 
+    let counters = r.top_counters.get(&va).copied().unwrap_or_default();
     Some(CanonicalBvhParity {
         mode,
         frame,
@@ -335,6 +462,7 @@ fn capture_canonical_parity(
         blases,
         digest,
         layout_digest,
+        counters,
     })
 }
 
@@ -376,8 +504,9 @@ fn format_parity_log_lines(p: &CanonicalBvhParity) -> Vec<String> {
     let mut lines = Vec::with_capacity(total_parts);
 
     let first_len = p.blases.len().min(PARITY_LOG_BLASES_PER_LINE);
+    let c = p.counters;
     let mut first = format!(
-        "D3D12.X: bvh_parity mode={} frame={} present={} walk={} gen=({},{}) tlas_rel={:#x} reloc_base={:#x} valid={} stale_reason={} invalidated={} invalidations={} blas_count={} cached_blas={} top_nodes={} total_nodes={} digest={:016x} layout_digest={:016x} part=1/{} top_tiles=[{}] blases=[",
+        "D3D12.X: bvh_parity mode={} frame={} present={} walk={} gen=({},{}) tlas_rel={:#x} reloc_base={:#x} valid={} stale_reason={} invalidated={} invalidations={} blas_count={} cached_blas={} top_nodes={} total_nodes={} digest={:016x} layout_digest={:016x} pre_sup=(v={},i={},tb={},t={},b={},d={},a={},sup={}) part=1/{} top_tiles=[{}] blases=[",
         p.mode.as_str(),
         p.frame,
         p.present_seq,
@@ -396,6 +525,14 @@ fn format_parity_log_lines(p: &CanonicalBvhParity) -> Vec<String> {
         p.total_nodes,
         p.digest,
         p.layout_digest,
+        c.valid,
+        c.invalidated,
+        c.top_and_blas_stale,
+        c.top_stale,
+        c.blas_stale,
+        c.dirty_write_stale,
+        c.aborted,
+        c.parity_suppressed,
         total_parts,
         format_tile_runs(&p.top_rel_tiles),
     );
@@ -409,12 +546,13 @@ fn format_parity_log_lines(p: &CanonicalBvhParity) -> Vec<String> {
     {
         let part_num = chunk_idx + 2;
         let mut line = format!(
-            "D3D12.X: bvh_parity mode={} frame={} present={} walk={} tlas_rel={:#x} valid={} blas_count={} digest={:016x} part={}/{} blases=[",
+            "D3D12.X: bvh_parity mode={} frame={} present={} walk={} tlas_rel={:#x} reloc_base={:#x} valid={} blas_count={} digest={:016x} part={}/{} blases=[",
             p.mode.as_str(),
             p.frame,
             p.present_seq,
             p.walk_seq,
             p.tlas_rel,
+            p.reloc_base,
             p.valid,
             p.blases.len(),
             p.digest,
@@ -437,15 +575,15 @@ struct ParityEmitState {
     stale_reason: &'static str,
 }
 
-fn should_emit_parity_log(
-    last_by_tlas: &mut HashMap<u64, ParityEmitState>,
-    tlas_va: u64,
+fn should_emit_parity_log<K: Eq + std::hash::Hash>(
+    last_by_tlas: &mut HashMap<K, ParityEmitState>,
+    tlas_key: K,
     frame: u64,
     digest: u64,
     valid: bool,
     stale_reason: &'static str,
 ) -> bool {
-    match last_by_tlas.get(&tlas_va).copied() {
+    match last_by_tlas.get(&tlas_key).copied() {
         Some(last)
             if last.digest == digest
                 && last.valid == valid
@@ -455,11 +593,11 @@ fn should_emit_parity_log(
             false
         }
         _ => {
-            if last_by_tlas.len() >= TOPS * 2 && !last_by_tlas.contains_key(&tlas_va) {
+            if last_by_tlas.len() >= TOPS * 2 && !last_by_tlas.contains_key(&tlas_key) {
                 last_by_tlas.clear();
             }
             last_by_tlas.insert(
-                tlas_va,
+                tlas_key,
                 ParityEmitState { frame, digest, valid, stale_reason },
             );
             true
@@ -475,12 +613,24 @@ struct Bottom {
     dirty_write: bool,
 }
 
+/// Per-BLAS exponential retry backoff and settled-incomplete state (stored in `Reg::bottom_backoff`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct BottomBackoff {
+    retry_shift: u8,
+    next_retry_frame: u64,
+    settled_incomplete: bool,
+}
+
 #[derive(Default)]
 struct Reg {
     tops: Vec<Top>,
     bottoms: HashMap<u64, Bottom>,
     /// `kernelx::gpu_view_map_gen()` at which each cached `Bottom` in `bottoms` was walked.
     bottom_map_gen: HashMap<u64, u64>,
+    /// Per-BLAS exponential backoff and settled-incomplete state (keyed by BLAS base VA).
+    bottom_backoff: HashMap<u64, BottomBackoff>,
+    /// Pre-suppression per-top walk counters (keyed by TLAS VA).
+    top_counters: HashMap<u64, TopWalkCounters>,
     /// CPU tile (index) → the structures walked there (top level: address, bottom level: | 1)
     watch: HashMap<u64, Vec<u64>>,
     frame: u64,
@@ -783,18 +933,21 @@ fn spawn_bg_worker() -> std::io::Result<std::thread::JoinHandle<()>> {
     spawn_worker_thread("ucl-bvh-walk", || {
         let _exit_guard = WorkerExitGuard(&FRAME_WORKER);
         while let Some((target_frame, lag_us)) = FRAME_WORKER.take_pending_blocking() {
-            let any_invalidated = run_due_walks_at(target_frame, lag_us, WalkMode::Async);
+            let any_invalidated = run_due_walks_at(target_frame, lag_us, WalkMode::Async, false);
             // One bounded immediate retry if a concurrent write/remap invalidated a walk
             // and no newer PresentX frame has already queued another wakeup.
+            // `is_retry = true` keeps `Reg::frame` anchored so retries never drift ahead of `FRAME_SEQ`.
             if any_invalidated && !FRAME_WORKER.has_pending() {
-                let _ = run_due_walks_at(target_frame, 0, WalkMode::Async);
+                let _ = run_due_walks_at(target_frame, 0, WalkMode::Async, true);
             }
+            bvh::trim_walk_scratch_if_idle(target_frame);
         }
     })
 }
 
 fn walk_sync(target_frame: u64) {
-    let _ = run_due_walks_at(target_frame, 0, WalkMode::Sync);
+    let _ = run_due_walks_at(target_frame, 0, WalkMode::Sync, false);
+    bvh::trim_walk_scratch_if_idle(target_frame);
 }
 
 fn dispatch_frame(
@@ -827,9 +980,70 @@ fn on() -> bool {
 
 /// The title's bytes behind GPU address `va` (its CPU view), false when any cannot be read (a
 /// page not committed, or decommitted while read: the kernel's copy fails, nothing faults).
+///
+/// Fast-paths committed coherent UMA windows (always mapped `PAGE_READWRITE` for the lifetime of
+/// `Uma`, never GPU views or lazy-uncommitted) via direct host pointer copy, bypassing both the
+/// `kernelx::mirrors::STATE` lock and the `ReadProcessMemory` kernel syscall.
 fn read_title(va: u64, out: &mut [u8]) -> bool {
+    let is_view = view_want::is_view(va);
+    if !out.is_empty() && !is_view {
+        if let (Ok(at), Some(u)) = (usize::try_from(va), crate::gpu::uma::existing()) {
+            if u.in_committed_window(at, out.len()) {
+                // SAFETY: `in_committed_window` verified `[at, at + out.len())` lies wholly within
+                // a committed coherent UMA window (always readable, never decommitted while `Uma`
+                // lives) and is disjoint from the caller's scratch buffer `out`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(at as *const u8, out.as_mut_ptr(), out.len());
+                }
+                return true;
+            }
+        }
+    }
     let Some(c) = view_want::cpu_run(va, out.len() as u64) else { return false };
-    unsafe { crate::hle::dstorage::read_own(c as usize, out.as_mut_ptr(), out.len()) }
+    // Inside a `PAGE_NOACCESS` view window, `cpu_run` returning `va` itself means `Shows::Nothing`
+    // or `Shows::NoView`: guaranteed unreadable without invoking `ReadProcessMemory`.
+    if is_view && c == va {
+        return false;
+    }
+    let Ok(at) = usize::try_from(c) else { return false };
+    unsafe { crate::hle::dstorage::read_own(at, out.as_mut_ptr(), out.len()) }
+}
+
+/// Whole-64 KiB-tile read fast path for `bvh::walk_scene_tiled`:
+/// - committed coherent UMA -> direct host copy (`TileRead::Whole`, 0 locks, 0 syscalls),
+/// - unmapped `PAGE_NOACCESS` GPU-view tile (`cpu == tile_va`) -> `TileRead::Unreadable` (0 syscalls,
+///   negative-cached for the whole 64 KiB tile),
+/// - mapped GPU-view or sparse/plain tile -> `read_own` (`Whole` or `Partial`).
+fn read_title_tile(tile_va: u64, out: &mut [u8]) -> bvh::TileRead {
+    let is_view = view_want::is_view(tile_va);
+    if !out.is_empty() && !is_view {
+        if let (Ok(at), Some(u)) = (usize::try_from(tile_va), crate::gpu::uma::existing()) {
+            if u.in_committed_window(at, out.len()) {
+                // SAFETY: same committed coherent UMA invariant as `read_title`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(at as *const u8, out.as_mut_ptr(), out.len());
+                }
+                return bvh::TileRead::Whole;
+            }
+        }
+    }
+    if is_view {
+        let c = view_want::cpu(tile_va);
+        if c == tile_va {
+            return bvh::TileRead::Unreadable;
+        }
+        let Ok(at) = usize::try_from(c) else { return bvh::TileRead::Unreadable };
+        return if unsafe { crate::hle::dstorage::read_own(at, out.as_mut_ptr(), out.len()) } {
+            bvh::TileRead::Whole
+        } else {
+            bvh::TileRead::Partial
+        };
+    }
+    if read_title(tile_va, out) {
+        bvh::TileRead::Whole
+    } else {
+        bvh::TileRead::Partial
+    }
 }
 
 fn ask(tiles: &[(u64, u64)]) {
@@ -893,7 +1107,18 @@ fn cpu_tiles_with(
 }
 
 fn cpu_tiles(base: u64, tiles: &[(u64, u64)], unreadable: &[(u64, u64)]) -> Vec<u64> {
-    cpu_tiles_with(base, tiles, unreadable, view_want::cpu)
+    let uma = crate::gpu::uma::existing();
+    cpu_tiles_with(base, tiles, unreadable, |t| {
+        if !view_want::is_view(t)
+            && usize::try_from(t)
+                .ok()
+                .is_some_and(|at| uma.is_some_and(|u| u.is_committed(at)))
+        {
+            t
+        } else {
+            view_want::cpu(t)
+        }
+    })
 }
 
 fn watch(w: &mut HashMap<u64, Vec<u64>>, cpu: &[u64], key: u64, on: bool) {
@@ -912,13 +1137,16 @@ fn propagate_bottoms_stale(r: &mut Reg) {
     if !std::mem::take(&mut r.bottoms_stale) {
         return;
     }
-    let Reg { tops, bottoms, max_backoff_logged, .. } = r;
+    let Reg { tops, bottoms, bottom_backoff, max_backoff_logged, .. } = r;
     for t in tops.iter_mut() {
         let mut any_stale = false;
         let mut any_written = false;
         for a in &t.referenced {
             if let Some(b) = bottoms.get(a) {
-                if b.stale {
+                let settled = bottom_backoff
+                    .get(a)
+                    .is_some_and(|bb| bb.settled_incomplete);
+                if b.stale && (b.dirty_write || !settled) {
                     any_stale = true;
                 }
                 if b.dirty_write {
@@ -1123,6 +1351,7 @@ fn view_made_lookup(r: &mut Reg, va: u64, gen: (u64, u64)) -> Option<Vec<(u64, u
             if let Some(b) = r.bottoms.get_mut(&a) {
                 b.stale = true;
                 b.dirty_write = true;
+                r.bottom_backoff.remove(&a);
                 r.bottoms_stale = true;
             }
         }
@@ -1198,12 +1427,16 @@ pub fn frame() {
         return;
     }
     dispatch_frame(&FRAME_WORKER, frame, sync_walk_enabled(), spawn_bg_worker, walk_sync);
+    bvh::trim_walk_scratch_if_idle(frame);
 }
 
-fn run_due_walks_at(target_frame: u64, lag_us: u64, mode: WalkMode) -> bool {
+fn run_due_walks_at(target_frame: u64, lag_us: u64, mode: WalkMode, is_retry: bool) -> bool {
     let mut any_invalidated = false;
     let gen = view_want::generation();
-    for (idx, va) in with(|r| due_at(r, target_frame, gen)).into_iter().enumerate() {
+    for (idx, va) in with(|r| due_at_with_retry(r, target_frame, gen, is_retry))
+        .into_iter()
+        .enumerate()
+    {
         let lag = if idx == 0 { lag_us } else { 0 };
         if walk(va, lag, mode) {
             any_invalidated = true;
@@ -1214,7 +1447,7 @@ fn run_due_walks_at(target_frame: u64, lag_us: u64, mode: WalkMode) -> bool {
 
 fn due_select(r: &mut Reg, gen: (u64, u64)) -> Vec<u64> {
     {
-        let Reg { tops, bottoms, bottoms_stale, max_backoff_logged, .. } = r;
+        let Reg { tops, bottoms, bottom_backoff, bottoms_stale, max_backoff_logged, .. } = r;
         for t in tops.iter_mut() {
             if t.walking {
                 continue;
@@ -1225,6 +1458,7 @@ fn due_select(r: &mut Reg, gen: (u64, u64)) -> Vec<u64> {
                         if let Some(b) = bottoms.get_mut(a) {
                             b.stale = true;
                             b.dirty_write = true;
+                            bottom_backoff.remove(a);
                             *bottoms_stale = true;
                         }
                     }
@@ -1270,13 +1504,18 @@ fn due(r: &mut Reg) -> Vec<u64> {
     due_with_gen(r, gen)
 }
 
-fn due_at(r: &mut Reg, target_frame: u64, gen: (u64, u64)) -> Vec<u64> {
+fn due_at_with_retry(r: &mut Reg, target_frame: u64, gen: (u64, u64), is_retry: bool) -> Vec<u64> {
     if target_frame > r.frame {
         r.frame = target_frame;
-    } else {
+    } else if !is_retry {
         r.frame = r.frame.saturating_add(1);
     }
     due_select(r, gen)
+}
+
+#[cfg(test)]
+fn due_at(r: &mut Reg, target_frame: u64, gen: (u64, u64)) -> Vec<u64> {
+    due_at_with_retry(r, target_frame, gen, false)
 }
 
 /// Before a submit, the CPU pages written (`page` bytes each): the structures walked there are
@@ -1343,6 +1582,7 @@ fn mark_written(r: &mut Reg, dirty: &[usize], page: u64) {
             if let Some(b) = r.bottoms.get_mut(&b_addr) {
                 b.stale = true;
                 b.dirty_write = true;
+                r.bottom_backoff.remove(&b_addr);
                 r.bottoms_stale = true;
                 any_bottom_written = true;
             }
@@ -1375,6 +1615,7 @@ fn begin_walk(r: &mut Reg, va: u64) -> Option<(u64, u64)> {
                 let t = r.tops.swap_remove(i);
                 watch(&mut r.watch, &t.cpu, t.va, false);
                 r.max_backoff_logged.remove(&t.va);
+                r.top_counters.remove(&t.va);
             }
         }
         r.tops.push(Top {
@@ -1415,12 +1656,24 @@ fn begin_walk(r: &mut Reg, va: u64) -> Option<(u64, u64)> {
 
 fn begin_walk_with_fresh(r: &mut Reg, va: u64, map_gen: u64) -> Option<(u64, u64, HashSet<u64>)> {
     let (frame, write_seq) = begin_walk(r, va)?;
-    let Reg { bottoms, bottom_map_gen, .. } = r;
+    let Reg { bottoms, bottom_map_gen, bottom_backoff, .. } = r;
     let fresh_bottoms: HashSet<u64> = bottoms
         .iter()
         .filter_map(|(&addr, b)| {
             let same_map = bottom_map_gen.get(&addr).is_none_or(|&mg| mg == map_gen);
-            (!b.stale && same_map).then_some(addr)
+            if !same_map {
+                return None;
+            }
+            if !b.stale {
+                return Some(addr);
+            }
+            if b.dirty_write {
+                return None;
+            }
+            let bb = bottom_backoff.get(&addr).copied().unwrap_or_default();
+            // Skip unchanged stale BLASes whose exponential backoff hasn't expired (or that have
+            // settled as permanently incomplete with no intervening CPU write or VA remap).
+            (bb.settled_incomplete || frame < bb.next_retry_frame).then_some(addr)
         })
         .collect();
     Some((frame, write_seq, fresh_bottoms))
@@ -1449,6 +1702,8 @@ fn abort_walk(r: &mut Reg, va: u64) {
         t.retry_shift = 0;
         t.next_retry_frame = 0;
         r.max_backoff_logged.remove(&va);
+        let c = r.top_counters.entry(va).or_default();
+        c.aborted = c.aborted.saturating_add(1);
     }
     end_active_walk(r);
 }
@@ -1484,6 +1739,66 @@ fn finish_walk(
     (nodes, bottom_bytes)
 }
 
+#[derive(Clone, Copy, Default)]
+struct InvalidationPredicates {
+    overflow: bool,
+    top_dirty: bool,
+    top_in_flight: bool,
+    top_tile_write: bool,
+    top_tile_filtered: bool,
+    bottom_in_flight: bool,
+    bottom_tile_write: bool,
+    bottom_tile_filtered: bool,
+}
+
+impl InvalidationPredicates {
+    fn record_into(self, c: &mut TopWalkCounters) {
+        c.invalidated = c.invalidated.saturating_add(1);
+        if self.overflow {
+            c.inv_overflow = c.inv_overflow.saturating_add(1);
+        }
+        if self.top_dirty {
+            c.inv_top_dirty = c.inv_top_dirty.saturating_add(1);
+        }
+        if self.top_in_flight {
+            c.inv_top_in_flight = c.inv_top_in_flight.saturating_add(1);
+        }
+        if self.top_tile_write {
+            c.inv_top_tile_write = c.inv_top_tile_write.saturating_add(1);
+        }
+        if self.top_tile_filtered {
+            c.inv_top_tile_filtered = c.inv_top_tile_filtered.saturating_add(1);
+        }
+        if self.bottom_in_flight {
+            c.inv_bottom_in_flight = c.inv_bottom_in_flight.saturating_add(1);
+        }
+        if self.bottom_tile_write {
+            c.inv_bottom_tile_write = c.inv_bottom_tile_write.saturating_add(1);
+        }
+        if self.bottom_tile_filtered {
+            c.inv_bottom_tile_filtered = c.inv_bottom_tile_filtered.saturating_add(1);
+        }
+    }
+}
+
+/// Advance per-BLAS exponential backoff after an incomplete walk with zero progress.
+/// Returns `true` if the BLAS remains actively stale (`!settled_incomplete`), or `false` once
+/// it has reached `MAX_RETRY_SHIFT` and settled (retaining watches so any write re-arms it).
+fn advance_bottom_backoff(bb: &mut BottomBackoff, frame: u64) -> bool {
+    let shift = bb.retry_shift;
+    if shift >= MAX_RETRY_SHIFT {
+        bb.retry_shift = MAX_RETRY_SHIFT;
+        bb.next_retry_frame = u64::MAX;
+        bb.settled_incomplete = true;
+    } else {
+        let delay = 1u64 << shift;
+        bb.retry_shift = shift.saturating_add(1);
+        bb.next_retry_frame = frame.saturating_add(delay);
+        bb.settled_incomplete = false;
+    }
+    !bb.settled_incomplete
+}
+
 #[allow(clippy::too_many_arguments)]
 fn finish_walk_checked(
     r: &mut Reg,
@@ -1509,7 +1824,15 @@ fn finish_walk_checked(
             let mut prior_bottom_bytes = 0;
             let mut telemetry = None;
             {
-                let Reg { tops, bottoms, bottoms_stale, max_backoff_logged, .. } = r;
+                let Reg {
+                    tops,
+                    bottoms,
+                    bottom_backoff,
+                    bottoms_stale,
+                    max_backoff_logged,
+                    top_counters,
+                    ..
+                } = r;
                 if let Some(t) = tops.iter_mut().find(|t| t.va == va) {
                     t.walking = false;
                     t.stale = true;
@@ -1519,11 +1842,17 @@ fn finish_walk_checked(
                     t.retry_shift = 0;
                     t.next_retry_frame = 0;
                     max_backoff_logged.remove(&va);
+                    let c = top_counters.entry(va).or_default();
+                    c.invalidated = c.invalidated.saturating_add(1);
+                    c.inv_va_remap = c.inv_va_remap.saturating_add(1);
+                    c.record_scene_diag(s);
+                    let counters = *c;
                     prior_nodes = t.nodes;
                     for a in &t.referenced {
                         if let Some(b) = bottoms.get_mut(a) {
                             b.stale = true;
                             b.dirty_write = true;
+                            bottom_backoff.remove(a);
                             *bottoms_stale = true;
                         }
                     }
@@ -1547,6 +1876,7 @@ fn finish_walk_checked(
                         lag_us: t.last_lag_us,
                         just_became_valid: false,
                         just_hit_max_backoff: false,
+                        counters,
                     });
                 }
             }
@@ -1564,7 +1894,14 @@ fn finish_walk_checked(
             let mut prior_bottom_bytes = 0;
             let mut telemetry = None;
             {
-                let Reg { tops, bottoms, bottom_map_gen, max_backoff_logged, .. } = r;
+                let Reg {
+                    tops,
+                    bottoms,
+                    bottom_map_gen,
+                    max_backoff_logged,
+                    top_counters,
+                    ..
+                } = r;
                 if let Some(t) = tops.iter_mut().find(|t| t.va == va) {
                     let has_prior = !t.tiles.is_empty() || !t.referenced.is_empty();
                     let same_mapping = t.gen.0 == gen.0;
@@ -1576,6 +1913,11 @@ fn finish_walk_checked(
                     t.retry_shift = 0;
                     t.next_retry_frame = 0;
                     max_backoff_logged.remove(&va);
+                    let c = top_counters.entry(va).or_default();
+                    c.invalidated = c.invalidated.saturating_add(1);
+                    c.inv_asks_forgotten = c.inv_asks_forgotten.saturating_add(1);
+                    c.record_scene_diag(s);
+                    let counters = *c;
                     prior_nodes = t.nodes;
                     prior_bottom_bytes = t
                         .referenced
@@ -1610,6 +1952,7 @@ fn finish_walk_checked(
                         lag_us: t.last_lag_us,
                         just_became_valid: false,
                         just_hit_max_backoff: false,
+                        counters,
                     });
                 } else {
                     tiles.clear();
@@ -1637,31 +1980,54 @@ fn finish_walk_checked(
     };
     let top_dirty_flag = r.tops.iter().find(|t| t.va == va).is_some_and(|t| t.dirty_write);
     let top_in_flight_hit = r.in_flight_tops.get(&va).is_some_and(|&seq| seq_after(seq, writes));
-    let top_tile_hit = top_cpu.iter().any(|tile| {
-        r.in_flight_tiles.get(tile).is_some_and(|&seq| seq_after(seq, writes))
-            || (filtered_writes_occurred && !overlaps_tile_spans(&start_spans, *tile))
-    });
-    let top_missed = overflow || top_dirty_flag || top_in_flight_hit || top_tile_hit;
+    let top_tile_write_hit = top_cpu
+        .iter()
+        .any(|tile| r.in_flight_tiles.get(tile).is_some_and(|&seq| seq_after(seq, writes)));
+    let top_tile_filtered_hit = filtered_writes_occurred
+        && top_cpu
+            .iter()
+            .any(|tile| !overlaps_tile_spans(&start_spans, *tile));
+    let top_missed = overflow || top_dirty_flag || top_in_flight_hit || top_tile_write_hit || top_tile_filtered_hit;
 
+    let mut bottom_in_flight_any = s.referenced.iter().any(|a| {
+        r.in_flight_bottoms.get(a).is_some_and(|&seq| seq_after(seq, writes))
+    });
+    let mut bottom_tile_write_any = false;
+    let mut bottom_tile_filtered_any = false;
     let bottoms_missed: Vec<bool> = s
         .bottoms
         .iter()
         .zip(&bottoms_cpu)
         .map(|(b, b_cpu)| {
-            overflow
-                || r.in_flight_bottoms.get(&b.base).is_some_and(|&seq| seq_after(seq, writes))
-                || b_cpu.iter().any(|tile| {
-                    r.in_flight_tiles.get(tile).is_some_and(|&seq| seq_after(seq, writes))
-                        || (filtered_writes_occurred && !overlaps_tile_spans(&start_spans, *tile))
-                })
+            let b_if = r
+                .in_flight_bottoms
+                .get(&b.base)
+                .is_some_and(|&seq| seq_after(seq, writes));
+            let b_tw = b_cpu
+                .iter()
+                .any(|tile| r.in_flight_tiles.get(tile).is_some_and(|&seq| seq_after(seq, writes)));
+            let b_tf = filtered_writes_occurred
+                && b_cpu
+                    .iter()
+                    .any(|tile| !overlaps_tile_spans(&start_spans, *tile));
+            bottom_in_flight_any |= b_if;
+            bottom_tile_write_any |= b_tw;
+            bottom_tile_filtered_any |= b_tf;
+            overflow || b_if || b_tw || b_tf
         })
         .collect();
-    let ref_bottom_missed = overflow
-        || s.referenced.iter().any(|a| {
-            r.in_flight_bottoms.get(a).is_some_and(|&seq| seq_after(seq, writes))
-        })
-        || bottoms_missed.iter().any(|&m| m);
+    let ref_bottom_missed = overflow || bottom_in_flight_any || bottoms_missed.iter().any(|&m| m);
     let missed = top_missed || ref_bottom_missed;
+    let inv_preds = InvalidationPredicates {
+        overflow,
+        top_dirty: top_dirty_flag,
+        top_in_flight: top_in_flight_hit,
+        top_tile_write: top_tile_write_hit,
+        top_tile_filtered: top_tile_filtered_hit,
+        bottom_in_flight: bottom_in_flight_any,
+        bottom_tile_write: bottom_tile_write_any,
+        bottom_tile_filtered: bottom_tile_filtered_any,
+    };
 
     // Snapshot prior known coverage for `va` BEFORE updating `r.bottoms` when `missed` fires on
     // the same valid VA mapping, so newly grown bottom tiles are included in the published delta.
@@ -1682,6 +2048,7 @@ fn finish_walk_checked(
     if !missed && r.bottoms.len() + s.bottoms.len() > bottoms_cap {
         r.bottoms.clear();
         r.bottom_map_gen.clear();
+        r.bottom_backoff.clear();
         r.watch.retain(|_, keys| {
             keys.retain(|k| k & 1 == 0);
             !keys.is_empty()
@@ -1711,7 +2078,7 @@ fn finish_walk_checked(
             if let Some(old) = r.bottoms.get_mut(&b.base) {
                 let merged_tiles = merge_tile_runs(&old.tiles, &b.tiles);
                 let merged_cpu = merge_sorted_u64(&old.cpu, &cpu);
-                if merged_tiles != old.tiles {
+                if merged_tiles != old.tiles || b.nodes > old.nodes {
                     any_bottom_grew = true;
                 }
                 if merged_cpu != old.cpu {
@@ -1724,6 +2091,7 @@ fn finish_walk_checked(
                 old.stale = true;
                 old.dirty_write = true;
             }
+            r.bottom_backoff.remove(&b.base);
             any_bottom_stale = true;
             continue;
         }
@@ -1731,11 +2099,14 @@ fn finish_walk_checked(
         if b_incomplete && !b_missed && has_prior_bottom && same_bottom_mapping {
             // Partial or empty incomplete BLAS walk on the same valid mapping: preserve prior
             // valid coverage merged with newly discovered valid ranges and keep watches armed
-            // for unreadable tiles until a complete walk succeeds.
+            // for unreadable tiles, while backing off exponentially per BLAS when no progress
+            // occurs so unchanged unreadable BLASes do not stall every TLAS frame walk.
+            let mut grew = false;
             if let Some(old) = r.bottoms.get_mut(&b.base) {
                 let merged_tiles = merge_tile_runs(&old.tiles, &b.tiles);
                 let merged_cpu = merge_sorted_u64(&old.cpu, &cpu);
-                if merged_tiles != old.tiles {
+                if merged_tiles != old.tiles || b.nodes > old.nodes {
+                    grew = true;
                     any_bottom_grew = true;
                 }
                 watch(&mut r.watch, &old.cpu, b.base | 1, false);
@@ -1746,17 +2117,45 @@ fn finish_walk_checked(
                 old.stale = true;
                 old.dirty_write = false;
             }
-            any_bottom_stale = true;
+            let bb = r.bottom_backoff.entry(b.base).or_default();
+            if grew {
+                bb.retry_shift = 0;
+                bb.settled_incomplete = false;
+            }
+            if advance_bottom_backoff(bb, frame) {
+                any_bottom_stale = true;
+            }
             continue;
         }
 
-        if let Some(old) = r.bottoms.remove(&b.base) {
+        let prior_entry = r.bottoms.remove(&b.base);
+        if let Some(old) = prior_entry.as_ref() {
             watch(&mut r.watch, &old.cpu, b.base | 1, false);
         }
         watch(&mut r.watch, &cpu, b.base | 1, true);
         let b_stale = b_incomplete || b_missed;
-        if b_stale {
+        if !b_stale {
+            r.bottom_backoff.remove(&b.base);
+        } else if b_missed || !same_bottom_mapping {
+            r.bottom_backoff.remove(&b.base);
             any_bottom_stale = true;
+        } else {
+            // Incomplete bottom with no prior readable tiles (first encounter, or still empty on
+            // the same mapping): advance backoff when unchanged; reset on first encounter/growth.
+            let prior_unchanged = prior_entry
+                .as_ref()
+                .is_some_and(|old| old.tiles == b.tiles && b.nodes <= old.nodes);
+            let bb = r.bottom_backoff.entry(b.base).or_default();
+            if !prior_unchanged {
+                if prior_entry.is_some() && (!b.tiles.is_empty() || b.nodes > 0) {
+                    any_bottom_grew = true;
+                }
+                bb.retry_shift = 0;
+                bb.settled_incomplete = false;
+            }
+            if advance_bottom_backoff(bb, frame) {
+                any_bottom_stale = true;
+            }
         }
         r.bottom_map_gen.insert(b.base, gen.0);
         r.bottoms.insert(
@@ -1773,7 +2172,17 @@ fn finish_walk_checked(
 
     let top_incomplete = is_transient_incomplete(&s.top, va);
     let result = {
-        let Reg { tops, bottoms, bottom_map_gen, watch: w, bottoms_stale, max_backoff_logged, .. } = r;
+        let Reg {
+            tops,
+            bottoms,
+            bottom_map_gen,
+            bottom_backoff,
+            watch: w,
+            bottoms_stale,
+            max_backoff_logged,
+            top_counters,
+            ..
+        } = r;
         if let Some(t) = tops.iter_mut().find(|t| t.va == va) {
             let has_prior_top = !t.tiles.is_empty() || !t.referenced.is_empty();
             let same_top_mapping = !has_prior_top || t.gen.0 == gen.0;
@@ -1833,6 +2242,10 @@ fn finish_walk_checked(
                 if any_bottom_stale {
                     *bottoms_stale = true;
                 }
+                let c = top_counters.entry(va).or_default();
+                inv_preds.record_into(c);
+                c.record_scene_diag(s);
+                let counters = *c;
                 let merged_bottom_bytes = t
                     .referenced
                     .iter()
@@ -1854,6 +2267,7 @@ fn finish_walk_checked(
                     lag_us: t.last_lag_us,
                     just_became_valid,
                     just_hit_max_backoff: false,
+                    counters,
                 };
                 (t.nodes, merged_bottom_bytes, true, Some(telemetry))
             } else if missed && has_prior_top && !same_top_mapping {
@@ -1872,6 +2286,10 @@ fn finish_walk_checked(
                 if any_bottom_stale {
                     *bottoms_stale = true;
                 }
+                let c = top_counters.entry(va).or_default();
+                inv_preds.record_into(c);
+                c.record_scene_diag(s);
+                let counters = *c;
                 let telemetry = TopTelemetry {
                     va: t.va,
                     frame: t.frame,
@@ -1885,6 +2303,7 @@ fn finish_walk_checked(
                     lag_us: t.last_lag_us,
                     just_became_valid: false,
                     just_hit_max_backoff: false,
+                    counters,
                 };
                 (0, 0, true, Some(telemetry))
             } else {
@@ -1904,24 +2323,43 @@ fn finish_walk_checked(
                 };
                 watch(w, &t.cpu, va, false);
                 watch(w, &next_cpu, va, true);
-                let known: Vec<&Bottom> = next_referenced
+                let known: Vec<(u64, &Bottom)> = next_referenced
                     .iter()
+                    .copied()
                     .filter(|a| bottom_map_gen.get(a).is_none_or(|&mg| mg == gen.0))
-                    .filter_map(|a| bottoms.get(a))
+                    .filter_map(|a| bottoms.get(&a).map(|b| (a, b)))
                     .collect();
-                let any_ref_bottom_stale = any_bottom_stale || known.iter().any(|b| b.stale);
+                let any_ref_bottom_stale = any_bottom_stale
+                    || known.iter().any(|&(a, b)| {
+                        b.stale
+                            && (b.dirty_write
+                                || !bottom_backoff.get(&a).is_some_and(|bb| bb.settled_incomplete))
+                    });
                 if any_ref_bottom_stale {
                     *bottoms_stale = true;
                 }
+                let min_blas_retry = known
+                    .iter()
+                    .filter_map(|&(a, b)| {
+                        if !b.stale {
+                            return None;
+                        }
+                        if b.dirty_write {
+                            return Some(frame);
+                        }
+                        let bb = bottom_backoff.get(&a).copied().unwrap_or_default();
+                        (!bb.settled_incomplete).then_some(bb.next_retry_frame)
+                    })
+                    .min();
                 // Reissue retained/cached tiles whenever asks were forgotten since `t.gen` (or on
                 // first walk referencing already-cached bottoms).
                 if t.gen != gen {
                     tiles.extend_from_slice(&next_tiles);
-                    tiles.extend(known.iter().flat_map(|b| b.tiles.iter().copied()));
+                    tiles.extend(known.iter().flat_map(|&(_, b)| b.tiles.iter().copied()));
                     coalesce_tile_runs_in_place(tiles);
                 }
                 let dropped_cached_bottoms = cleared_bottoms && s.referenced.len() > s.bottoms.len();
-                let walked_nodes = s.top.nodes + known.iter().map(|b| b.nodes).sum::<u64>();
+                let walked_nodes = s.top.nodes + known.iter().map(|&(_, b)| b.nodes).sum::<u64>();
                 let total_nodes = if merge_prior_top { t.nodes.max(walked_nodes) } else { walked_nodes };
                 let made_progress = total_nodes > t.nodes
                     || next_tiles != t.tiles
@@ -1932,7 +2370,13 @@ fn finish_walk_checked(
                 } else if top_incomplete || any_ref_bottom_stale {
                     let shift = if made_progress { 0 } else { t.retry_shift };
                     let delay = 1u64 << shift;
-                    (true, false, shift.saturating_add(1).min(MAX_RETRY_SHIFT), frame.saturating_add(delay))
+                    let next = if top_incomplete {
+                        frame.saturating_add(delay)
+                    } else {
+                        min_blas_retry
+                            .map_or(frame.saturating_add(delay), |m| m.max(frame.saturating_add(1)))
+                    };
+                    (true, false, shift.saturating_add(1).min(MAX_RETRY_SHIFT), next)
                 } else {
                     (false, false, 0, 0)
                 };
@@ -1978,7 +2422,42 @@ fn finish_walk_checked(
                     published_ranges,
                     last_lag_us: queue_lag_us,
                 };
-                let bottom_bytes = known.iter().flat_map(|b| &b.tiles).map(|x| x.1).sum::<u64>();
+                let c = top_counters.entry(va).or_default();
+                if missed {
+                    inv_preds.record_into(c);
+                } else {
+                    if is_uninitialized_zero_header(&s.top, va) {
+                        c.stale_top_zero_hdr = c.stale_top_zero_hdr.saturating_add(1);
+                    }
+                    if !s.top.unreadable_tiles.is_empty()
+                        || matches!(s.top.cut, Some("node unreadable" | "header unreadable"))
+                    {
+                        c.stale_top_unreadable = c.stale_top_unreadable.saturating_add(1);
+                    }
+                    if s.bottoms.iter().any(|b| {
+                        !b.unreadable_tiles.is_empty()
+                            || matches!(b.cut, Some("node unreadable" | "header unreadable"))
+                    }) {
+                        c.stale_blas_unreadable = c.stale_blas_unreadable.saturating_add(1);
+                    }
+                    if dropped_cached_bottoms {
+                        c.stale_bottoms_cleared = c.stale_bottoms_cleared.saturating_add(1);
+                    }
+                    if !stale && !any_ref_bottom_stale {
+                        c.valid = c.valid.saturating_add(1);
+                    } else if dirty_write {
+                        c.dirty_write_stale = c.dirty_write_stale.saturating_add(1);
+                    } else if stale && any_ref_bottom_stale {
+                        c.top_and_blas_stale = c.top_and_blas_stale.saturating_add(1);
+                    } else if stale {
+                        c.top_stale = c.top_stale.saturating_add(1);
+                    } else {
+                        c.blas_stale = c.blas_stale.saturating_add(1);
+                    }
+                }
+                c.record_scene_diag(s);
+                let counters = *c;
+                let bottom_bytes = known.iter().flat_map(|&(_, b)| &b.tiles).map(|x| x.1).sum::<u64>();
                 let telemetry = TopTelemetry {
                     va: t.va,
                     frame: t.frame,
@@ -1992,6 +2471,7 @@ fn finish_walk_checked(
                     lag_us: t.last_lag_us,
                     just_became_valid,
                     just_hit_max_backoff,
+                    counters,
                 };
                 (total_nodes, bottom_bytes, missed, Some(telemetry))
             }
@@ -2045,7 +2525,13 @@ fn walk(va: u64, queue_lag_us: u64, mode: WalkMode) -> bool {
     let mut guard = WalkGuard { va, finished: false };
 
     let walk_t0 = Instant::now();
-    let s = bvh::walk_scene(&mut read_title, va, &bvh::Limits::default(), &mut |b| !fresh_bottoms.contains(&b));
+    let s = bvh::walk_scene_tiled(
+        &mut read_title_tile,
+        &mut read_title,
+        va,
+        &bvh::Limits::default(),
+        &mut |b| !fresh_bottoms.contains(&b),
+    );
     let walk_us = u64::try_from(walk_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
 
     let cpu_t0 = Instant::now();
@@ -2065,8 +2551,11 @@ fn walk(va: u64, queue_lag_us: u64, mode: WalkMode) -> bool {
         HashSet::new()
     };
     let reloc_base = if parity_on {
-        let (view_base, view_len) = super::bind::view_span();
-        if view_len != 0 && va >= view_base { view_base } else { va }
+        let uma_span = crate::gpu::uma::existing().map(|u| {
+            let (b, l) = u.span();
+            (b as u64, l as u64)
+        });
+        resolve_reloc_base(va, super::bind::view_span(), uma_span)
     } else {
         0
     };
@@ -2116,12 +2605,13 @@ fn walk(va: u64, queue_lag_us: u64, mode: WalkMode) -> bool {
     let total_us = u64::try_from(total_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
 
     if let Some(parity) = parity_snap {
-        static LAST_PARITY: LazyLock<Mutex<HashMap<u64, ParityEmitState>>> = LazyLock::new(Default::default);
+        static LAST_PARITY: LazyLock<Mutex<HashMap<(u64, u64), ParityEmitState>>> =
+            LazyLock::new(Default::default);
         let emit = {
             let mut g = LAST_PARITY.lock().unwrap_or_else(|e| e.into_inner());
             should_emit_parity_log(
                 &mut g,
-                va,
+                (parity.reloc_base, parity.tlas_rel),
                 parity.frame,
                 parity.digest,
                 parity.valid,
@@ -2132,6 +2622,11 @@ fn walk(va: u64, queue_lag_us: u64, mode: WalkMode) -> bool {
             for line in format_parity_log_lines(&parity) {
                 crate::xlog_info!("{}", line);
             }
+        } else {
+            with(|r| {
+                let c = r.top_counters.entry(va).or_default();
+                c.parity_suppressed = c.parity_suppressed.saturating_add(1);
+            });
         }
     }
 
@@ -2153,14 +2648,52 @@ fn walk(va: u64, queue_lag_us: u64, mode: WalkMode) -> bool {
         };
         if first {
             crate::xlog_warn!(
-                "D3D12.X: acceleration structure walk cut (frame={frame}, tlas={va:#x}, level={:#x}, node={:#x}, h52={:#x}, h56={:#x}, missing_tile={:#x}, reason={})",
+                "D3D12.X: acceleration structure walk cut (frame={frame}, tlas={va:#x}, level={:#x}, node={:#x}, h52={:#x}, h56={:#x}, hdr_w0={:#x}, compressed={}, parent={:#x}, children=[{:#x},{:#x},{:#x},{:#x}], missing_tile={:#x}, reason={})",
                 c.level_va,
                 c.node,
                 c.h52,
                 c.h56,
+                c.hdr_w0,
+                c.compressed_hdr,
+                c.parent_node,
+                c.parent_children[0],
+                c.parent_children[1],
+                c.parent_children[2],
+                c.parent_children[3],
                 c.missing_tile,
                 c.reason,
             );
+        }
+    }
+    if let Some(f) = s.far_node_diag {
+        let same_as_cut = s
+            .cut_info
+            .is_some_and(|c| c.level_va == f.level_va && c.node == f.node);
+        if !same_as_cut {
+            static SEEN_FAR_DIAG: LazyLock<Mutex<HashSet<(u64, u64, u32)>>> =
+                LazyLock::new(Default::default);
+            let first = {
+                let mut g = SEEN_FAR_DIAG.lock().unwrap_or_else(|e| e.into_inner());
+                g.len() < 8 && g.insert((va, f.level_va, f.node))
+            };
+            if first {
+                crate::xlog_info!(
+                    "D3D12.X: bvh far-node diag (frame={frame}, tlas={va:#x}, level={:#x}, node={:#x}, off={:#x}, h52={:#x}, h56={:#x}, hdr_w0={:#x}, compressed={}, parent={:#x}, children=[{:#x},{:#x},{:#x},{:#x}], tile={:#x})",
+                    f.level_va,
+                    f.node,
+                    ((f.node & !7) as u64) << 3,
+                    f.h52,
+                    f.h56,
+                    f.hdr_w0,
+                    f.compressed_hdr,
+                    f.parent_node,
+                    f.parent_children[0],
+                    f.parent_children[1],
+                    f.parent_children[2],
+                    f.parent_children[3],
+                    f.missing_tile,
+                );
+            }
         }
     }
     if total_us >= SLOW_WALK_LOG_US {
@@ -2187,6 +2720,135 @@ fn walk(va: u64, queue_lag_us: u64, mode: WalkMode) -> bool {
         );
     }
     invalidated
+}
+
+fn cache_hit_pct(hits: u64, misses: u64, neg_hits: u64) -> f64 {
+    let total = hits.saturating_add(misses).saturating_add(neg_hits);
+    if total == 0 {
+        0.0
+    } else {
+        (hits.saturating_add(neg_hits) as f64) * 100.0 / (total as f64)
+    }
+}
+
+fn format_summary_lines(r: &Reg, present_seq: u64, walk_cache_peak_bytes: u64) -> Vec<String> {
+    if r.tops.is_empty() {
+        return Vec::new();
+    }
+    let mut tops: Vec<&Top> = r.tops.iter().collect();
+    tops.sort_by_key(|t| t.va);
+    let settled_bottoms = r
+        .bottom_backoff
+        .values()
+        .filter(|bb| bb.settled_incomplete)
+        .count();
+
+    let mut tot_attempts = 0u64;
+    let mut tot = TopWalkCounters::default();
+    for t in &tops {
+        tot_attempts = tot_attempts.saturating_add(t.attempts);
+        let c = r.top_counters.get(&t.va).copied().unwrap_or_default();
+        tot.valid = tot.valid.saturating_add(c.valid);
+        tot.invalidated = tot.invalidated.saturating_add(c.invalidated);
+        tot.top_and_blas_stale = tot.top_and_blas_stale.saturating_add(c.top_and_blas_stale);
+        tot.top_stale = tot.top_stale.saturating_add(c.top_stale);
+        tot.blas_stale = tot.blas_stale.saturating_add(c.blas_stale);
+        tot.dirty_write_stale = tot.dirty_write_stale.saturating_add(c.dirty_write_stale);
+        tot.aborted = tot.aborted.saturating_add(c.aborted);
+        tot.parity_suppressed = tot.parity_suppressed.saturating_add(c.parity_suppressed);
+        tot.cache_hits = tot.cache_hits.saturating_add(c.cache_hits);
+        tot.cache_misses = tot.cache_misses.saturating_add(c.cache_misses);
+        tot.neg_cache_hits = tot.neg_cache_hits.saturating_add(c.neg_cache_hits);
+        tot.unreadable_tiles = tot.unreadable_tiles.saturating_add(c.unreadable_tiles);
+    }
+
+    let mut lines = Vec::with_capacity(tops.len() + 1);
+    lines.push(format!(
+        "D3D12.X: bvh_want summary: tops={} bottoms={} settled_bottoms={} frame={} present={} attempts={} outcomes(valid={} inv={} top_blas={} top={} blas={} dirty={} abort={}) parity_suppressed={} cache(hits={} misses={} neg_hits={} hit_pct={:.1}%) unreadable_tiles={} walk_cache_peak_mb={:.1}",
+        tops.len(),
+        r.bottoms.len(),
+        settled_bottoms,
+        r.frame,
+        present_seq,
+        tot_attempts,
+        tot.valid,
+        tot.invalidated,
+        tot.top_and_blas_stale,
+        tot.top_stale,
+        tot.blas_stale,
+        tot.dirty_write_stale,
+        tot.aborted,
+        tot.parity_suppressed,
+        tot.cache_hits,
+        tot.cache_misses,
+        tot.neg_cache_hits,
+        cache_hit_pct(tot.cache_hits, tot.cache_misses, tot.neg_cache_hits),
+        tot.unreadable_tiles,
+        walk_cache_peak_bytes as f64 / (1024.0 * 1024.0),
+    ));
+
+    for t in tops {
+        let c = r.top_counters.get(&t.va).copied().unwrap_or_default();
+        let settled_refs = t
+            .referenced
+            .iter()
+            .filter(|a| r.bottom_backoff.get(a).is_some_and(|bb| bb.settled_incomplete))
+            .count();
+        lines.push(format!(
+            "D3D12.X: bvh_want summary top va={:#x} attempts={} outcomes(valid={} inv={} top_blas={} top={} blas={} dirty={} abort={}) suppressed={} inv_pred(remap={} forget={} ovf={} t_dirty={} t_if={} t_tw={} t_tf={} b_if={} b_tw={} b_tf={}) stale_cause(zero_hdr={} t_unr={} b_unr={} cleared={}) cuts(hdr_unr={} node_unr={} bad_id={} parent_oob={} caps={} other={}) cache(hits={} misses={} neg_hits={} hit_pct={:.1}%) unreadable_tiles={} refs={} settled_refs={} nodes={} stale={}",
+            t.va,
+            t.attempts,
+            c.valid,
+            c.invalidated,
+            c.top_and_blas_stale,
+            c.top_stale,
+            c.blas_stale,
+            c.dirty_write_stale,
+            c.aborted,
+            c.parity_suppressed,
+            c.inv_va_remap,
+            c.inv_asks_forgotten,
+            c.inv_overflow,
+            c.inv_top_dirty,
+            c.inv_top_in_flight,
+            c.inv_top_tile_write,
+            c.inv_top_tile_filtered,
+            c.inv_bottom_in_flight,
+            c.inv_bottom_tile_write,
+            c.inv_bottom_tile_filtered,
+            c.stale_top_zero_hdr,
+            c.stale_top_unreadable,
+            c.stale_blas_unreadable,
+            c.stale_bottoms_cleared,
+            c.cut_header_unreadable,
+            c.cut_node_unreadable,
+            c.cut_bad_node_id,
+            c.cut_parent_oob,
+            c.cut_caps,
+            c.cut_other,
+            c.cache_hits,
+            c.cache_misses,
+            c.neg_cache_hits,
+            cache_hit_pct(c.cache_hits, c.cache_misses, c.neg_cache_hits),
+            c.unreadable_tiles,
+            t.referenced.len(),
+            settled_refs,
+            t.nodes,
+            t.stale,
+        ));
+    }
+    lines
+}
+
+/// Emit shutdown summary of pre-suppression per-top BVH walk counters, cut reasons, unreadable-tile
+/// counts, settled-incomplete BLAS counts, and walk tile cache hit rates.
+pub fn log_summary() {
+    let present_seq = FRAME_SEQ.load(Ordering::Relaxed);
+    let peak_bytes = bvh::walk_cache_peak_bytes();
+    let lines = with(|r| format_summary_lines(r, present_seq, peak_bytes));
+    for line in lines {
+        crate::xlog_info!("{line}");
+    }
 }
 
 #[cfg(test)]
@@ -3702,5 +4364,466 @@ mod bg_walk_tests {
         }
         assert!(!r.bottoms[&BLAS_FAR2].stale && !r.bottoms[&BLAS_FAR2].dirty_write);
         assert!(!r.tops[0].stale && !r.tops[0].dirty_write);
+    }
+
+    #[test]
+    fn due_at_retry_does_not_drift_frame_ahead_of_target_frame() {
+        const TLAS_DIRTY: u64 = 0x5100_0000;
+        const TLAS_BACKOFF: u64 = 0x5200_0000;
+
+        let mut r = Reg { frame: 9, ..Default::default() };
+        r.tops.push(Top {
+            va: TLAS_DIRTY,
+            tiles: Vec::new(),
+            cpu: Vec::new(),
+            referenced: Vec::new(),
+            nodes: 1,
+            stale: true,
+            dirty_write: true,
+            retry_shift: 0,
+            next_retry_frame: 0,
+            walking: false,
+            frame: 9,
+            gen: (1, 1),
+            first_valid_frame: Some(1),
+            dirty_hits: 1,
+            attempts: 1,
+            invalidations: 1,
+            published_ranges: 1,
+            last_lag_us: 0,
+        });
+        r.tops.push(Top {
+            va: TLAS_BACKOFF,
+            tiles: Vec::new(),
+            cpu: Vec::new(),
+            referenced: Vec::new(),
+            nodes: 0,
+            stale: true,
+            dirty_write: false,
+            retry_shift: 2,
+            next_retry_frame: 12,
+            walking: false,
+            frame: 8,
+            gen: (1, 1),
+            first_valid_frame: None,
+            dirty_hits: 0,
+            attempts: 2,
+            invalidations: 0,
+            published_ranges: 0,
+            last_lag_us: 0,
+        });
+
+        // Normal PresentX frame 10 advances `r.frame` to 10 and selects only the dirty top.
+        assert_eq!(due_at_with_retry(&mut r, 10, (1, 1), false), vec![TLAS_DIRTY]);
+        assert_eq!(r.frame, 10);
+
+        // Repeated immediate retries (`is_retry = true`) at target_frame 10 MUST NOT drift
+        // `r.frame` past 10 or wake the backoff top scheduled for frame 12.
+        for _ in 0..5 {
+            assert_eq!(due_at_with_retry(&mut r, 10, (1, 1), true), vec![TLAS_DIRTY]);
+            assert_eq!(r.frame, 10, "immediate retry must not inflate Reg::frame");
+        }
+
+        // Advancing cleanly to frame 11 still respects frame-12 backoff; frame 12 wakes both.
+        r.tops[0].stale = false;
+        r.tops[0].dirty_write = false;
+        assert!(due_at_with_retry(&mut r, 11, (1, 1), false).is_empty());
+        assert_eq!(r.frame, 11);
+        assert_eq!(due_at_with_retry(&mut r, 12, (1, 1), false), vec![TLAS_BACKOFF]);
+        assert_eq!(r.frame, 12);
+    }
+
+    #[test]
+    fn reloc_base_selection_and_tuple_parity_key_match_across_coherent_and_view_windows() {
+        const UMA_BASE: u64 = 0x10_0000_0000;
+        const UMA_LEN: u64 = 0x10_0000_0000; // 16 windows
+        const VIEW_BASE: u64 = 0x14_0000_0000;
+        const VIEW_LEN: u64 = 0x6_0000_0000; // 6 view windows
+
+        // Window 3 committed coherent TLASes resolve to UMA_BASE (distinct non-zero tlas_rel).
+        let tlas_w3_a = 0x13_5c2a_8600u64;
+        let tlas_w3_b = 0x13_5c59_5600u64;
+        let rb_a = resolve_reloc_base(tlas_w3_a, (VIEW_BASE, VIEW_LEN), Some((UMA_BASE, UMA_LEN)));
+        let rb_b = resolve_reloc_base(tlas_w3_b, (VIEW_BASE, VIEW_LEN), Some((UMA_BASE, UMA_LEN)));
+        assert_eq!(rb_a, UMA_BASE);
+        assert_eq!(rb_b, UMA_BASE);
+        assert_eq!(tlas_w3_a.wrapping_sub(rb_a), 0x3_5c2a_8600);
+        assert_eq!(tlas_w3_b.wrapping_sub(rb_b), 0x3_5c59_5600);
+
+        // GPU view window TLAS resolves to VIEW_BASE.
+        let tlas_view = 0x14_0123_0000u64;
+        assert_eq!(
+            resolve_reloc_base(tlas_view, (VIEW_BASE, VIEW_LEN), Some((UMA_BASE, UMA_LEN))),
+            VIEW_BASE
+        );
+
+        // Address outside both UMA and view spans falls back to `va`.
+        let outside = 0x7_0000_1000u64;
+        assert_eq!(
+            resolve_reloc_base(outside, (VIEW_BASE, VIEW_LEN), Some((UMA_BASE, UMA_LEN))),
+            outside
+        );
+
+        // Multi-part parity output (> PARITY_LOG_BLASES_PER_LINE) includes `reloc_base=` on ALL
+        // continuation lines `part=2/K..K/K` and `pre_sup=` on `part=1/K`.
+        const BLAS_N: usize = PARITY_LOG_BLASES_PER_LINE + 5;
+        let mut r = Reg::default();
+        let mut refs = Vec::with_capacity(BLAS_N);
+        for i in 0..BLAS_N {
+            let blas_va = VIEW_BASE + (i as u64) * TILE;
+            refs.push(blas_va);
+            r.bottom_map_gen.insert(blas_va, 1);
+            r.bottoms.insert(
+                blas_va,
+                Bottom {
+                    tiles: vec![(blas_va, TILE)],
+                    cpu: vec![blas_va / TILE],
+                    nodes: 2,
+                    stale: false,
+                    dirty_write: false,
+                },
+            );
+        }
+        r.tops.push(Top {
+            va: tlas_w3_a,
+            tiles: vec![(tlas_w3_a, TILE)],
+            cpu: vec![tlas_w3_a / TILE],
+            referenced: refs,
+            nodes: 10 + 2 * BLAS_N as u64,
+            stale: false,
+            dirty_write: false,
+            retry_shift: 0,
+            next_retry_frame: 0,
+            walking: false,
+            frame: 50,
+            gen: (1, 1),
+            first_valid_frame: Some(1),
+            dirty_hits: 0,
+            attempts: 3,
+            invalidations: 0,
+            published_ranges: BLAS_N + 1,
+            last_lag_us: 0,
+        });
+        let snap = capture_canonical_parity(
+            &r,
+            tlas_w3_a,
+            WalkMode::Async,
+            50,
+            50,
+            9,
+            (1, 1),
+            rb_a,
+            &HashSet::new(),
+            false,
+        )
+        .expect("parity snapshot");
+        assert_eq!(snap.reloc_base, UMA_BASE);
+        assert_eq!(snap.tlas_rel, 0x3_5c2a_8600);
+        // BLASes in Window 4 relative to UMA_BASE do not wrap negative.
+        assert_eq!(snap.blases[0].rel_va, VIEW_BASE - UMA_BASE);
+
+        let lines = format_parity_log_lines(&snap);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("reloc_base=0x1000000000"));
+        assert!(lines[0].contains("pre_sup=(v=0,i=0,tb=0,t=0,b=0,d=0,a=0,sup=0)"));
+        assert!(
+            lines[1].contains("tlas_rel=0x35c2a8600 reloc_base=0x1000000000"),
+            "continuation line must carry reloc_base for lossless chunk joining: {}",
+            lines[1]
+        );
+
+        // `(reloc_base, tlas_rel)` tuple keying tracks distinct relocation bases independently.
+        let mut last: HashMap<(u64, u64), ParityEmitState> = HashMap::new();
+        assert!(should_emit_parity_log(&mut last, (UMA_BASE, 0x1000), 10, 0xDEAD, true, "none"));
+        assert!(!should_emit_parity_log(&mut last, (UMA_BASE, 0x1000), 11, 0xDEAD, true, "none"));
+        assert!(
+            should_emit_parity_log(&mut last, (VIEW_BASE, 0x1000), 11, 0xDEAD, true, "none"),
+            "different reloc_base with same tlas_rel must emit independently"
+        );
+    }
+
+    #[test]
+    fn pre_suppression_top_walk_counters_track_every_outcome_predicate_and_summary() {
+        const TLAS: u64 = 0x5400_0000;
+        const BLAS: u64 = 0x6400_0000;
+        let (valid_tlas, valid_blas) = build_tlas_and_blas(BLAS);
+        let empty_tlas = vec![0u8; TILE as usize];
+
+        let mut r = Reg::default();
+
+        // 1. All-zero header -> `top_stale`, `stale_top_zero_hdr`, `cut_bad_node_id`.
+        {
+            let mut read_zero = |a: u64, out: &mut [u8]| {
+                if a >= TLAS && a + out.len() as u64 <= TLAS + TILE {
+                    out.copy_from_slice(&empty_tlas[(a - TLAS) as usize..][..out.len()]);
+                    true
+                } else {
+                    false
+                }
+            };
+            let (_, inv1) = walk_with_mid_hook(&mut r, TLAS, (1, 1), (1, 1), &mut read_zero, |_| {});
+            assert!(!inv1);
+        }
+
+        let mut read_valid = |a: u64, out: &mut [u8]| {
+            for (base, data) in [(TLAS, &valid_tlas), (BLAS, &valid_blas)] {
+                if a >= base && a + out.len() as u64 <= base + data.len() as u64 {
+                    out.copy_from_slice(&data[(a - base) as usize..][..out.len()]);
+                    return true;
+                }
+            }
+            false
+        };
+
+        // 2. Clean valid walk -> `valid`.
+        let (_, inv2) = walk_with_mid_hook(&mut r, TLAS, (1, 1), (1, 1), &mut read_valid, |_| {});
+        assert!(!inv2);
+
+        // 3. Mid-walk write to TLAS -> `invalidated`, `inv_top_dirty`, `inv_top_in_flight`, `inv_top_tile_write`.
+        let (_, inv3) = walk_with_mid_hook(&mut r, TLAS, (1, 1), (1, 1), &mut read_valid, |reg| {
+            mark_written(reg, &[TLAS as usize], 0x1000);
+        });
+        assert!(inv3);
+
+        // 4. Mid-walk VA remap -> `invalidated`, `inv_va_remap`.
+        let (_, inv4) = walk_with_mid_hook(&mut r, TLAS, (1, 1), (2, 1), &mut read_valid, |_| {});
+        assert!(inv4);
+
+        // 5. Mid-walk ask-forget -> `invalidated`, `inv_asks_forgotten`.
+        let (_, inv5) = walk_with_mid_hook(&mut r, TLAS, (2, 1), (2, 2), &mut read_valid, |_| {});
+        assert!(inv5);
+
+        // 6. Aborted walk -> `aborted`.
+        assert!(begin_walk(&mut r, TLAS).is_some());
+        abort_walk(&mut r, TLAS);
+
+        let top = r.tops.iter().find(|t| t.va == TLAS).unwrap();
+        let c = r.top_counters[&TLAS];
+        assert_eq!(top.attempts, 6);
+        assert_eq!(c.outcome_sum(), top.attempts, "pre-suppression outcomes must sum to attempts");
+        assert_eq!(c.top_stale, 1);
+        assert_eq!(c.stale_top_zero_hdr, 1);
+        assert_eq!(c.cut_bad_node_id, 1);
+        assert_eq!(c.valid, 1);
+        assert_eq!(c.invalidated, 3);
+        assert_eq!(c.inv_top_dirty, 1);
+        assert_eq!(c.inv_top_in_flight, 1);
+        assert_eq!(c.inv_top_tile_write, 1);
+        assert_eq!(c.inv_va_remap, 1);
+        assert_eq!(c.inv_asks_forgotten, 1);
+        assert_eq!(c.aborted, 1);
+        assert!(c.cache_misses > 0);
+
+        let lines = format_summary_lines(&r, 42, 2 << 20);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("tops=1") && lines[0].contains("attempts=6") && lines[0].contains("present=42"));
+        assert!(lines[1].contains("va=0x54000000"));
+        assert!(lines[1].contains("outcomes(valid=1 inv=3 top_blas=0 top=1 blas=0 dirty=0 abort=1)"));
+        assert!(lines[1].contains("inv_pred(remap=1 forget=1 ovf=0 t_dirty=1 t_if=1 t_tw=1"));
+        assert!(lines[1].contains("stale_cause(zero_hdr=1"));
+        assert!(lines[1].contains("cuts(hdr_unr=0 node_unr=0 bad_id=1"));
+    }
+
+    #[test]
+    fn per_blas_backoff_skips_unchanged_unreadable_blases_settles_valid_and_rearms_on_write() {
+        const TLAS: u64 = 0x5800_0000;
+        const BLAS_GOOD: u64 = 0x6800_0000;
+        const BLAS_BAD: u64 = 0x6900_0000;
+        const BLAS_BAD_TILE1: u64 = BLAS_BAD + TILE;
+
+        let blas_good = bvh::build(&[[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]], 0);
+        let mut blas_good_mem = blas_good.data.clone();
+        blas_good_mem.resize(TILE as usize, 0);
+        let (blas_bad_t0, blas_bad_t1, blas_bad_root) = build_two_tile_blas();
+        let tlas_mem = build_tlas_two_blases((BLAS_GOOD, blas_good.root), (BLAS_BAD, blas_bad_root));
+
+        let try_region = |a: u64, out: &mut [u8], base: u64, data: &[u8]| {
+            if a >= base && a + out.len() as u64 <= base + data.len() as u64 {
+                out.copy_from_slice(&data[(a - base) as usize..][..out.len()]);
+                true
+            } else {
+                false
+            }
+        };
+
+        let mut r = Reg::default();
+        let run_walk = |r: &mut Reg, bad_tile1_mapped: bool| -> (Vec<u64>, Vec<(u64, u64)>) {
+            let (frame, writes, fresh) = begin_walk_with_fresh(r, TLAS, 1).expect("begin_walk_with_fresh");
+            let mut read = |a: u64, out: &mut [u8]| {
+                try_region(a, out, TLAS, &tlas_mem)
+                    || try_region(a, out, BLAS_GOOD, &blas_good_mem)
+                    || try_region(a, out, BLAS_BAD, &blas_bad_t0)
+                    || (bad_tile1_mapped && try_region(a, out, BLAS_BAD_TILE1, &blas_bad_t1))
+            };
+            let s = bvh::walk_scene(&mut read, TLAS, &bvh::Limits::default(), &mut |b| !fresh.contains(&b));
+            let walked: Vec<u64> = s.bottoms.iter().map(|b| b.base).collect();
+            let mut tiles: Vec<(u64, u64)> =
+                s.top.tiles.iter().chain(s.bottoms.iter().flat_map(|b| &b.tiles)).copied().collect();
+            let top_cpu = cpu_tiles_with(TLAS, &s.top.tiles, &s.top.unreadable_tiles, |a| a);
+            let bottoms_cpu: Vec<Vec<u64>> = s
+                .bottoms
+                .iter()
+                .map(|b| cpu_tiles_with(b.base, &b.tiles, &b.unreadable_tiles, |a| a))
+                .collect();
+            let (_, _, inv, _) = finish_walk_checked(
+                r,
+                TLAS,
+                frame,
+                writes,
+                (1, 1),
+                GenChange::None,
+                0,
+                &s,
+                top_cpu,
+                bottoms_cpu,
+                &mut tiles,
+                BOTTOMS,
+            );
+            assert!(!inv);
+            (walked, tiles)
+        };
+
+        // Frame 0: cold walk visits BOTH BLASes; BLAS_BAD backs off to frame 1.
+        let (walked0, _) = run_walk(&mut r, false);
+        assert_eq!(walked0, vec![BLAS_GOOD, BLAS_BAD]);
+        assert!(!r.bottoms[&BLAS_GOOD].stale);
+        assert!(r.bottoms[&BLAS_BAD].stale);
+        assert_eq!(
+            r.bottom_backoff[&BLAS_BAD],
+            BottomBackoff { retry_shift: 1, next_retry_frame: 1, settled_incomplete: false }
+        );
+        assert!(r.tops[0].stale && r.tops[0].next_retry_frame == 1);
+
+        // Frame 1: BLAS_BAD is due -> re-walked alone -> zero progress -> next_retry_frame = 3.
+        assert_eq!(due_at(&mut r, 1, (1, 1)), vec![TLAS]);
+        let (walked1, _) = run_walk(&mut r, false);
+        assert_eq!(walked1, vec![BLAS_BAD]);
+        assert_eq!(
+            r.bottom_backoff[&BLAS_BAD],
+            BottomBackoff { retry_shift: 2, next_retry_frame: 3, settled_incomplete: false }
+        );
+
+        // Frame 2: TLAS is dirty-written while BLAS_BAD is untouched and in backoff (2 < 3):
+        // ONLY the TLAS is walked (ZERO BLASes walked!).
+        mark_written(&mut r, &[TLAS as usize], 0x1000);
+        assert_eq!(due_at(&mut r, 2, (1, 1)), vec![TLAS]);
+        let (walked2, _) = run_walk(&mut r, false);
+        assert!(walked2.is_empty(), "unchanged BLAS_BAD in backoff must be skipped on TLAS dirty walk");
+        assert_eq!(r.tops[0].next_retry_frame, 3, "top next_retry_frame must align with min BLAS backoff");
+
+        // Frames 3..=100: BLAS_BAD retries strictly on exponential frames [3, 7, 15, 31, 63], then settles.
+        let mut bad_walk_frames = Vec::new();
+        for f in 3..=100 {
+            if due_at(&mut r, f, (1, 1)).contains(&TLAS) {
+                let (walked, _) = run_walk(&mut r, false);
+                if walked.contains(&BLAS_BAD) {
+                    bad_walk_frames.push(f);
+                }
+            }
+        }
+        assert_eq!(bad_walk_frames, vec![3, 7, 15, 31, 63]);
+        assert!(r.bottom_backoff[&BLAS_BAD].settled_incomplete);
+        assert!(!r.tops[0].stale, "settled unreadable BLAS must not keep poisoning Top::stale");
+        let parity_settled = capture_canonical_parity(
+            &r,
+            TLAS,
+            WalkMode::Async,
+            100,
+            100,
+            20,
+            (1, 1),
+            TLAS,
+            &HashSet::new(),
+            false,
+        )
+        .expect("settled parity");
+        assert!(parity_settled.valid && parity_settled.stale_reason == "none");
+
+        // Dirty TLAS write after BLAS_BAD settled walks ONLY the TLAS and stays valid.
+        mark_written(&mut r, &[TLAS as usize], 0x1000);
+        assert_eq!(due_at(&mut r, 101, (1, 1)), vec![TLAS]);
+        let (walked_settled, _) = run_walk(&mut r, false);
+        assert!(walked_settled.is_empty());
+        assert!(!r.tops[0].stale);
+
+        // Soundness: if BLAS_BAD's missing watched tile 1 later receives a CPU write and maps in,
+        // `mark_written` immediately clears `settled_incomplete` and re-arms BLAS_BAD + Top!
+        mark_written(&mut r, &[BLAS_BAD_TILE1 as usize], 0x1000);
+        assert!(!r.bottom_backoff.contains_key(&BLAS_BAD));
+        assert!(r.bottoms[&BLAS_BAD].stale && r.bottoms[&BLAS_BAD].dirty_write);
+        assert!(r.tops[0].stale && r.tops[0].dirty_write);
+        assert_eq!(due_at(&mut r, 102, (1, 1)), vec![TLAS]);
+        let (walked_recovered, tiles_recovered) = run_walk(&mut r, true);
+        assert_eq!(walked_recovered, vec![BLAS_BAD]);
+        assert!(covers_tile(&tiles_recovered, BLAS_BAD_TILE1));
+        assert_eq!(r.bottoms[&BLAS_BAD].tiles, vec![(BLAS_BAD, 2 * TILE)]);
+        assert!(!r.bottoms[&BLAS_BAD].stale && !r.bottoms[&BLAS_BAD].dirty_write);
+        assert!(!r.tops[0].stale);
+    }
+
+    #[test]
+    fn negative_h56_preceding_parent_tile_propagates_through_bvh_want_watch_and_parity() {
+        const UMA_BASE: u64 = 0x10_0000_0000;
+        const TLAS: u64 = 0x13_5c00_0000;
+        const PREV_TILE: u64 = 0x14_042a_0000;
+        const BLAS_TILE: u64 = PREV_TILE + TILE;
+        const BLAS_VA: u64 = BLAS_TILE + 0x100;
+
+        let blas_root = (bvh::HEADER_BYTES / 8) as u32 | bvh::BOX32;
+        let tri_off = bvh::HEADER_BYTES + 128;
+        let tri_id = (tri_off / 8) as u32;
+        let mut blas_mem = vec![0u8; TILE as usize];
+        put_u32(&mut blas_mem, bvh::ROOT_AT, &[blas_root]);
+        // Negative signed i32 h56 (-27,584 B) places parent pointers in PREV_TILE.
+        put_u32(&mut blas_mem, 52, &[0x100, 0xFFFF_9440]);
+        put_u32(&mut blas_mem, bvh::HEADER_BYTES, &[tri_id, bvh::INVALID, bvh::INVALID, bvh::INVALID]);
+        put_u32(&mut blas_mem, tri_off + 48, &[1, 0, bvh::INVALID, 0x89]);
+
+        let mut tlas_mem = vec![0u8; TILE as usize];
+        let top_root = (bvh::HEADER_BYTES / 8) as u32 | bvh::BOX32;
+        let inst_off = bvh::HEADER_BYTES + 128;
+        let inst_id = (inst_off / 8) as u32 | bvh::INSTANCE;
+        put_u32(&mut tlas_mem, bvh::ROOT_AT, &[top_root]);
+        put_u32(&mut tlas_mem, bvh::HEADER_BYTES, &[inst_id, bvh::INVALID, bvh::INVALID, bvh::INVALID]);
+        put_u32(&mut tlas_mem, inst_off + 56, &[blas_root, (BLAS_VA >> 8) as u32]);
+
+        let mut read = |a: u64, out: &mut [u8]| {
+            for (base, data) in [(TLAS, &tlas_mem), (BLAS_VA, &blas_mem)] {
+                if a >= base && a + out.len() as u64 <= base + data.len() as u64 {
+                    out.copy_from_slice(&data[(a - base) as usize..][..out.len()]);
+                    return true;
+                }
+            }
+            false
+        };
+
+        let mut r = Reg::default();
+        let (tiles, inv) = walk_with_mid_hook(&mut r, TLAS, (1, 1), (1, 1), &mut read, |_| {});
+        assert!(!inv);
+        assert!(!r.tops[0].stale && !r.bottoms[&BLAS_VA].stale);
+        assert!(
+            covers_tile(&tiles, PREV_TILE) && covers_tile(&tiles, BLAS_TILE),
+            "preceding 64 KiB parent-pointer tile must be asked in GPU tiles: {tiles:x?}"
+        );
+        assert!(
+            r.watch.contains_key(&(PREV_TILE / TILE)),
+            "preceding 64 KiB parent-pointer tile must be watched for CPU writes"
+        );
+        let parity = capture_canonical_parity(
+            &r,
+            TLAS,
+            WalkMode::Async,
+            1,
+            1,
+            1,
+            (1, 1),
+            UMA_BASE,
+            &HashSet::new(),
+            false,
+        )
+        .expect("parity snapshot");
+        assert!(parity.valid && parity.stale_reason == "none");
+        assert_eq!(parity.blases.len(), 1);
+        assert_eq!(parity.blases[0].rel_tiles, vec![(PREV_TILE.wrapping_sub(BLAS_VA), 2 * TILE)]);
     }
 }

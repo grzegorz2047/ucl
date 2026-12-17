@@ -33,6 +33,8 @@ pub const BOX32: u32 = 5;
 pub const INSTANCE: u32 = 6;
 pub const INVALID: u32 = u32::MAX;
 pub const HEADER_BYTES: usize = 256;
+/// Compact header size (128 B) used by single-root structures with `h52 == 0x80` and root at `+0x80`.
+const COMPACT_HEADER_BYTES: usize = 128;
 /// header dword holding the root node id
 pub const ROOT_AT: usize = 0x30;
 const BOX_BYTES: usize = 128;
@@ -498,6 +500,20 @@ impl Default for Limits {
     }
 }
 
+/// Dense visited-bitset span: 4 MiB of 64-byte-aligned node offsets = 65,536 bits = 1,024 u64s (8 KiB).
+const VISITED_DENSE_SPAN: u64 = 4 << 20;
+const VISITED_DENSE_WORDS: usize = (VISITED_DENSE_SPAN / 64 / 64) as usize;
+/// 4 KiB subpage granularity inside a 64 KiB `WALK_TILE` for negative unreadable-page caching.
+const NEG_PAGE: u64 = 0x1000;
+/// Relative node offset threshold (16 MiB) for 1-shot far-node diagnostic capture.
+const FAR_NODE_DIAG_OFF: u64 = 16 << 20;
+/// Maximum reusable 64 KiB tile buffers retained in thread-local `MemScratch` between walks (8 MiB).
+pub const MEM_SCRATCH_MAX_BUFS: usize = 128;
+/// Reduced scratch buffer cap under low host RAM (< 1 GiB available or unknown: 2 MiB).
+const MEM_SCRATCH_LOW_RAM_BUFS: usize = 32;
+/// Idle frame threshold after which thread-local `MemScratch` releases retained tile buffers.
+const MEM_SCRATCH_IDLE_FRAMES: u64 = 60;
+
 /// Diagnostic details of the first truncation / unreadable tile encountered during a BVH walk.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WalkCut {
@@ -507,6 +523,35 @@ pub struct WalkCut {
     pub h56: u32,
     pub missing_tile: u64,
     pub reason: &'static str,
+    /// Header dword 0 (`hdr[0..4]`) of `level_va` (0 if header unreadable).
+    pub hdr_w0: u32,
+    /// Whether `is_compressed_header(&hdr)` (bit 24 of `hdr_w0`) was set.
+    pub compressed_hdr: bool,
+    /// Parent box node id that referenced `node` (0 if from header root or extra `roots`).
+    pub parent_node: u32,
+    /// The 4 child-id dwords of `parent_node` (all 0 if from header root or extra `roots`).
+    pub parent_children: [u32; 4],
+}
+
+/// Result of attempting to read an aligned `WALK_TILE` (64 KiB) from title memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TileRead {
+    /// Whole 64 KiB tile was copied into `out`.
+    Whole,
+    /// Whole 64 KiB tile could not be read; sub-ranges inside the tile may still be readable.
+    Partial,
+    /// Entire 64 KiB tile is known unreadable (e.g. unmapped `PAGE_NOACCESS` view tile);
+    /// negative-cache the full tile in O(1) without sub-range probes.
+    Unreadable,
+}
+
+/// Per-walk cache and readability counters for telemetry and shutdown summaries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WalkStats {
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub neg_cache_hits: u64,
+    pub unreadable_reads: u64,
 }
 
 /// What a traversal can read of one structure, found by walking it from its root(s).
@@ -530,6 +575,8 @@ pub struct Reach {
     pub cut: Option<&'static str>,
     /// details of the first truncation / unreadable tile encountered in this structure
     pub cut_info: Option<WalkCut>,
+    /// 1-shot diagnostic snapshot for the first child/node at offset `>= 16 MiB` (even if readable)
+    pub far_node_diag: Option<WalkCut>,
 }
 
 /// A top level and the bottom levels its instance nodes reach (`walk_scene`).
@@ -544,32 +591,235 @@ pub struct Scene {
     pub cut: Option<&'static str>,
     /// details of the first truncation / unreadable tile encountered across the scene
     pub cut_info: Option<WalkCut>,
+    /// 1-shot diagnostic snapshot for the first child/node at offset `>= 16 MiB` across the scene
+    pub far_node_diag: Option<WalkCut>,
+    /// per-walk cache hit/miss and negative-cache statistics
+    pub stats: WalkStats,
 }
 
-/// The title's memory as a walk reads it: whole tiles in a bounded FIFO cache with buffer reuse;
-/// a tile that cannot be read whole is read for the bytes asked only.
-struct Mem<'r> {
+/// Hybrid visited set: reusable 8 KiB dense bitset for 64B-aligned relative offsets `< 4 MiB`
+/// (cleared only over touched words between structures, zero per-BLAS allocations), plus a sparse
+/// `HashSet<u64>` fallback strictly for offsets `>= 4 MiB`.
+struct Visited {
+    dense: Box<[u64; VISITED_DENSE_WORDS]>,
+    dense_touched_end: usize,
+    overflow: std::collections::HashSet<u64>,
+}
+
+impl Visited {
+    fn new() -> Self {
+        let dense: Box<[u64; VISITED_DENSE_WORDS]> =
+            vec![0u64; VISITED_DENSE_WORDS].into_boxed_slice().try_into().unwrap();
+        Self {
+            dense,
+            dense_touched_end: 0,
+            overflow: std::collections::HashSet::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        if self.dense_touched_end > 0 {
+            self.dense[..self.dense_touched_end].fill(0);
+            self.dense_touched_end = 0;
+        }
+        if !self.overflow.is_empty() {
+            self.overflow.clear();
+        }
+    }
+
+    #[inline]
+    fn contains(&self, off: u64) -> bool {
+        let k = off >> 6;
+        if off < VISITED_DENSE_SPAN {
+            let w = (k >> 6) as usize;
+            let bit = 1u64 << (k & 63);
+            w < self.dense_touched_end && (self.dense[w] & bit) != 0
+        } else {
+            self.overflow.contains(&k)
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, off: u64) -> bool {
+        let k = off >> 6;
+        if off < VISITED_DENSE_SPAN {
+            let w = (k >> 6) as usize;
+            let bit = 1u64 << (k & 63);
+            if (self.dense[w] & bit) != 0 {
+                return false;
+            }
+            self.dense[w] |= bit;
+            if w + 1 > self.dense_touched_end {
+                self.dense_touched_end = w + 1;
+            }
+            true
+        } else {
+            self.overflow.insert(k)
+        }
+    }
+}
+
+/// Reusable per-structure traversal buffers shared across every `walk()` call in a `walk_scene()`.
+struct WalkBufs {
+    visited: Visited,
+    /// Offsets that failed readability in the current structure (kept separate from `visited` so
+    /// unreadable nodes never poison `visited` while duplicate edges still terminate in O(1)).
+    unreadable_seen: std::collections::HashSet<u64>,
+    /// Traversal stack entries: `(node_id, parent_node_id, parent_children)`.
+    stack: Vec<(u32, u32, [u32; 4])>,
+}
+
+impl WalkBufs {
+    fn new() -> Self {
+        Self {
+            visited: Visited::new(),
+            unreadable_seen: std::collections::HashSet::new(),
+            stack: Vec::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.visited.clear();
+        if !self.unreadable_seen.is_empty() {
+            self.unreadable_seen.clear();
+        }
+        self.stack.clear();
+    }
+
+    fn shrink(&mut self) {
+        self.clear();
+        if self.visited.overflow.capacity() > 0 {
+            self.visited.overflow.shrink_to_fit();
+        }
+        if self.unreadable_seen.capacity() > 0 {
+            self.unreadable_seen.shrink_to_fit();
+        }
+        if self.stack.capacity() > 0 {
+            self.stack.shrink_to_fit();
+        }
+    }
+}
+
+/// Reusable scratch state shared across BVH walks on a thread:
+/// - reusable 8 KiB hybrid `Visited` bitset + stack (zero per-BLAS heap allocation),
+/// - bounded pool of reusable 64 KiB tile buffers (avoids per-walk allocation / page-fault churn).
+struct MemScratch {
+    walk_bufs: WalkBufs,
+    free_bufs: Vec<Box<[u8]>>,
+    max_bufs: usize,
+    last_used_frame: u64,
+}
+
+impl MemScratch {
+    fn new() -> Self {
+        Self::with_max_bufs(MEM_SCRATCH_MAX_BUFS)
+    }
+
+    fn with_max_bufs(max_bufs: usize) -> Self {
+        Self {
+            walk_bufs: WalkBufs::new(),
+            free_bufs: Vec::new(),
+            max_bufs,
+            last_used_frame: 0,
+        }
+    }
+
+    fn trim_if_idle(&mut self, now_frame: u64) {
+        if now_frame.saturating_sub(self.last_used_frame) > MEM_SCRATCH_IDLE_FRAMES
+            && (!self.free_bufs.is_empty()
+                || self.walk_bufs.visited.overflow.capacity() > 0
+                || self.walk_bufs.unreadable_seen.capacity() > 0
+                || self.walk_bufs.stack.capacity() > 0)
+        {
+            self.free_bufs.clear();
+            self.free_bufs.shrink_to_fit();
+            self.walk_bufs.shrink();
+        }
+    }
+}
+
+fn effective_scratch_max_bufs_for(max_bufs: usize, avail_mb: Option<u64>) -> usize {
+    match avail_mb {
+        Some(mb) if mb >= WALK_CACHE_HIGH_RAM_MIN_AVAIL_MB => max_bufs,
+        _ => max_bufs.min(MEM_SCRATCH_LOW_RAM_BUFS),
+    }
+}
+
+static WALK_SCRATCH_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+thread_local! {
+    static WALK_SCRATCH: std::cell::RefCell<MemScratch> = std::cell::RefCell::new(MemScratch::new());
+}
+
+/// Update the active BVH frame clock and release idle thread-local `MemScratch` tile buffers
+/// when this thread has not walked any BVH for more than 60 frames.
+pub fn trim_walk_scratch_if_idle(now_frame: u64) {
+    WALK_SCRATCH_FRAME.fetch_max(now_frame, std::sync::atomic::Ordering::Relaxed);
+    WALK_SCRATCH.with(|cell| {
+        if let Ok(mut sc) = cell.try_borrow_mut() {
+            sc.trim_if_idle(now_frame);
+        }
+    });
+}
+
+enum CachedTile {
+    /// Whole 64 KiB tile read into a cached scratch buffer.
+    Data(Box<[u8]>),
+    /// Whole 64 KiB tile read failed; `bad_pages` is a 16-bit mask of 4 KiB subpages proven
+    /// unreadable so repeated reads into those 4 KiB pages bail out in O(1).
+    Partial { bad_pages: u16 },
+    /// Entire 64 KiB tile is known unreadable: bail out in O(1) without probing `read`.
+    Unreadable,
+}
+
+enum BufPool<'s> {
+    Borrowed(&'s mut Vec<Box<[u8]>>, usize),
+    #[cfg(test)]
+    Owned(Vec<Box<[u8]>>, usize),
+}
+
+impl BufPool<'_> {
+    #[inline]
+    fn vec_and_max(&mut self) -> (&mut Vec<Box<[u8]>>, usize) {
+        match self {
+            Self::Borrowed(v, m) => (v, *m),
+            #[cfg(test)]
+            Self::Owned(v, m) => (v, *m),
+        }
+    }
+}
+
+/// The title's memory as a walk reads it: whole tiles in a bounded FIFO cache with reusable
+/// 64 KiB scratch buffers and negative caching of unreadable 4 KiB / 64 KiB tiles.
+struct Mem<'r, 't, 's> {
     read: &'r mut dyn FnMut(u64, &mut [u8]) -> bool,
-    tiles: std::collections::HashMap<u64, Option<Box<[u8]>>>,
+    read_tile: Option<&'t mut dyn FnMut(u64, &mut [u8]) -> TileRead>,
+    pool: BufPool<'s>,
+    tiles: std::collections::HashMap<u64, CachedTile>,
     ring: std::collections::VecDeque<u64>,
     cache_cap: usize,
     live_tile_bufs: usize,
     bytes: u64,
     nodes: u64,
     lim: Limits,
+    stats: WalkStats,
 }
 
 /// a read refused: `Err(true)` the byte cap, `Err(false)` memory that cannot be read
 type Got = Result<(), bool>;
 
-impl<'r> Mem<'r> {
-    fn with_cap(
+impl<'r, 't, 's> Mem<'r, 't, 's> {
+    fn with_pool(
         read: &'r mut dyn FnMut(u64, &mut [u8]) -> bool,
+        read_tile: Option<&'t mut dyn FnMut(u64, &mut [u8]) -> TileRead>,
         lim: Limits,
         cache_cap: usize,
+        pool: BufPool<'s>,
     ) -> Self {
         Self {
             read,
+            read_tile,
+            pool,
             tiles: Default::default(),
             ring: Default::default(),
             cache_cap: cache_cap.max(1),
@@ -577,12 +827,56 @@ impl<'r> Mem<'r> {
             bytes: 0,
             nodes: 0,
             lim,
+            stats: WalkStats::default(),
         }
     }
 
-    fn new(read: &'r mut dyn FnMut(u64, &mut [u8]) -> bool, lim: Limits) -> Self {
+    #[cfg(test)]
+    fn with_cap(
+        read: &'r mut dyn FnMut(u64, &mut [u8]) -> bool,
+        lim: Limits,
+        cache_cap: usize,
+    ) -> Mem<'r, 'static, 'static> {
+        Mem::with_pool(read, None, lim, cache_cap, BufPool::Owned(Vec::new(), MEM_SCRATCH_MAX_BUFS))
+    }
+
+    #[cfg(test)]
+    fn new(read: &'r mut dyn FnMut(u64, &mut [u8]) -> bool, lim: Limits) -> Mem<'r, 'static, 'static> {
         let cap = walk_cache_cap_for_avail_mb(crate::ram_telemetry::cached_avail_phys_mb());
-        Self::with_cap(read, lim, cap)
+        Mem::with_cap(read, lim, cap)
+    }
+
+    #[inline]
+    fn pop_free_buf(&mut self) -> Option<Box<[u8]>> {
+        self.pool.vec_and_max().0.pop()
+    }
+
+    #[inline]
+    fn push_free_buf(&mut self, buf: Box<[u8]>) {
+        let (v, max_bufs) = self.pool.vec_and_max();
+        if v.len() < max_bufs {
+            v.push(buf);
+        }
+    }
+
+    fn return_tiles_to_pool(&mut self) {
+        let avail = crate::ram_telemetry::cached_avail_phys_mb();
+        let (_, max_bufs) = self.pool.vec_and_max();
+        let keep = effective_scratch_max_bufs_for(max_bufs, avail);
+        for (_, entry) in self.tiles.drain() {
+            if let CachedTile::Data(buf) = entry {
+                let (v, _) = self.pool.vec_and_max();
+                if v.len() < keep {
+                    v.push(buf);
+                }
+            }
+        }
+        self.ring.clear();
+        self.live_tile_bufs = 0;
+        let (v, _) = self.pool.vec_and_max();
+        if v.len() > keep {
+            v.truncate(keep);
+        }
     }
 
     fn get(&mut self, at: u64, out: &mut [u8]) -> Got {
@@ -592,48 +886,118 @@ impl<'r> Mem<'r> {
             let t = p & !(WALK_TILE - 1);
             let n = (end.min(t.saturating_add(WALK_TILE)) - p) as usize;
             let dst = &mut out[(p - at) as usize..][..n];
-            if !self.tiles.contains_key(&t) {
+            let was_cached = self.tiles.contains_key(&t);
+            if !was_cached {
                 if self.bytes >= self.lim.bytes {
                     return Err(true);
                 }
+                self.stats.cache_misses = self.stats.cache_misses.saturating_add(1);
                 let cap = self.cache_cap.max(1);
                 let mut recycled = None;
                 while self.tiles.len() >= cap {
                     if let Some(oldest) = self.ring.pop_front() {
-                        if let Some(Some(buf)) = self.tiles.remove(&oldest) {
+                        if let Some(CachedTile::Data(buf)) = self.tiles.remove(&oldest) {
                             self.live_tile_bufs = self.live_tile_bufs.saturating_sub(1);
-                            recycled = Some(buf);
+                            if recycled.is_none() {
+                                recycled = Some(buf);
+                            } else {
+                                self.push_free_buf(buf);
+                            }
                         }
                     } else {
-                        self.tiles.clear();
-                        self.live_tile_bufs = 0;
+                        self.return_tiles_to_pool();
                         break;
                     }
                 }
                 self.bytes += WALK_TILE;
-                let mut b = recycled.unwrap_or_else(|| vec![0u8; WALK_TILE as usize].into_boxed_slice());
-                let whole = t.checked_add(WALK_TILE).is_some() && (self.read)(t, &mut b);
-                if whole {
-                    self.tiles.insert(t, Some(b));
-                    self.live_tile_bufs += 1;
-                    record_walk_cache_peak((self.live_tile_bufs as u64).saturating_mul(WALK_TILE));
+                let mut b = recycled
+                    .or_else(|| self.pop_free_buf())
+                    .unwrap_or_else(|| vec![0u8; WALK_TILE as usize].into_boxed_slice());
+                let tile_res = if t.checked_add(WALK_TILE).is_none() {
+                    TileRead::Unreadable
+                } else if let Some(rt) = self.read_tile.as_mut() {
+                    rt(t, &mut b)
+                } else if (self.read)(t, &mut b) {
+                    TileRead::Whole
                 } else {
-                    self.tiles.insert(t, None);
+                    TileRead::Partial
+                };
+                match tile_res {
+                    TileRead::Whole => {
+                        self.tiles.insert(t, CachedTile::Data(b));
+                        self.live_tile_bufs += 1;
+                        record_walk_cache_peak((self.live_tile_bufs as u64).saturating_mul(WALK_TILE));
+                    }
+                    TileRead::Partial => {
+                        self.push_free_buf(b);
+                        self.tiles.insert(t, CachedTile::Partial { bad_pages: 0 });
+                    }
+                    TileRead::Unreadable => {
+                        self.push_free_buf(b);
+                        self.tiles.insert(t, CachedTile::Unreadable);
+                    }
                 }
                 self.ring.push_back(t);
             }
-            match &self.tiles[&t] {
-                Some(b) => dst.copy_from_slice(&b[(p - t) as usize..][..n]),
-                None => {
+            match self.tiles.get_mut(&t) {
+                Some(CachedTile::Data(b)) => {
+                    if was_cached {
+                        self.stats.cache_hits = self.stats.cache_hits.saturating_add(1);
+                    }
+                    dst.copy_from_slice(&b[(p - t) as usize..][..n]);
+                }
+                Some(CachedTile::Unreadable) => {
+                    if was_cached {
+                        self.stats.neg_cache_hits = self.stats.neg_cache_hits.saturating_add(1);
+                    }
+                    self.stats.unreadable_reads = self.stats.unreadable_reads.saturating_add(1);
+                    return Err(false);
+                }
+                Some(slot @ CachedTile::Partial { .. }) => {
+                    let CachedTile::Partial { bad_pages } = slot else { unreachable!() };
+                    let first_pg = ((p - t) / NEG_PAGE) as usize;
+                    let last_pg = ((p + n as u64 - 1 - t) / NEG_PAGE) as usize;
+                    let page_mask = (((1u32 << (last_pg - first_pg + 1)) - 1) << first_pg) as u16;
+                    if (*bad_pages & page_mask) != 0 {
+                        self.stats.neg_cache_hits = self.stats.neg_cache_hits.saturating_add(1);
+                        self.stats.unreadable_reads = self.stats.unreadable_reads.saturating_add(1);
+                        return Err(false);
+                    }
                     self.bytes += n as u64;
                     if !(self.read)(p, dst) {
+                        self.stats.unreadable_reads = self.stats.unreadable_reads.saturating_add(1);
+                        let mut promote = false;
+                        if first_pg == last_pg {
+                            let pg_start = t + (first_pg as u64) * NEG_PAGE;
+                            let mut probe = [0u8; 1];
+                            // Only negative-cache the 4 KiB subpage when its boundaries are also
+                            // unreadable (protects sub-4KiB truncated slices while caching real
+                            // uncommitted 4 KiB OS pages in O(1)).
+                            let start_unreadable = p == pg_start
+                                || (!(self.read)(pg_start, &mut probe)
+                                    && !(self.read)(pg_start + NEG_PAGE - 1, &mut probe));
+                            if start_unreadable {
+                                *bad_pages |= 1u16 << first_pg;
+                                promote = *bad_pages == u16::MAX;
+                            }
+                        }
+                        if promote {
+                            *slot = CachedTile::Unreadable;
+                        }
                         return Err(false);
                     }
                 }
+                None => unreachable!(),
             }
             p += n as u64;
         }
         Ok(())
+    }
+}
+
+impl Drop for Mem<'_, '_, '_> {
+    fn drop(&mut self) {
+        self.return_tiles_to_pool();
     }
 }
 
@@ -668,47 +1032,97 @@ fn coalesce_tiles(mut tiles: Vec<u64>) -> Vec<(u64, u64)> {
 /// Every node the traversal can reach from the header's root and `roots`, once each (a visited
 /// set: no loop, whatever the bytes say). `top`: box and instance nodes (whose (bottom-level
 /// address, root) go to `found`); else box and triangle nodes.
-fn walk(mem: &mut Mem, base: u64, roots: &[u32], top: bool, found: &mut Vec<(u64, u32)>) -> Reach {
+fn walk(
+    mem: &mut Mem<'_, '_, '_>,
+    bufs: &mut WalkBufs,
+    base: u64,
+    roots: &[u32],
+    top: bool,
+    found: &mut Vec<(u64, u32)>,
+) -> Reach {
     let mut r = Reach { base, span: (base, base), ..Default::default() };
     let mut hdr = [0u8; HEADER_BYTES];
     let mut unreadable = Vec::new();
-    let note_cut = |r: &mut Reach, reason: &'static str, node: u32, h52: u32, h56: u32, missing_tile: u64, force: bool| {
+    let note_cut = |r: &mut Reach,
+                    reason: &'static str,
+                    node: u32,
+                    h52: u32,
+                    h56: u32,
+                    missing_tile: u64,
+                    hdr_w0: u32,
+                    compressed_hdr: bool,
+                    parent_node: u32,
+                    parent_children: [u32; 4],
+                    force: bool| {
         if force || r.cut.is_none() {
             r.cut = Some(reason);
         }
         if r.cut_info.is_none() {
-            r.cut_info = Some(WalkCut { level_va: base, node, h52, h56, missing_tile, reason });
+            r.cut_info = Some(WalkCut {
+                level_va: base,
+                node,
+                h52,
+                h56,
+                missing_tile,
+                reason,
+                hdr_w0,
+                compressed_hdr,
+                parent_node,
+                parent_children,
+            });
         }
     };
     if base.checked_add(WALK_SPAN).is_none() {
-        note_cut(&mut r, "header unreadable", 0, 0, 0, base & !(WALK_TILE - 1), true);
+        note_cut(&mut r, "header unreadable", 0, 0, 0, base & !(WALK_TILE - 1), 0, false, 0, [0; 4], true);
         return r;
     }
-    match mem.get(base, &mut hdr) {
+    match mem.get(base, &mut hdr[..COMPACT_HEADER_BYTES]) {
         Ok(()) => {}
         Err(true) => {
-            note_cut(&mut r, "byte cap", 0, 0, 0, base & !(WALK_TILE - 1), true);
+            note_cut(&mut r, "byte cap", 0, 0, 0, base & !(WALK_TILE - 1), 0, false, 0, [0; 4], true);
             return r;
         }
         Err(false) => {
             touch(&mut unreadable, base, HEADER_BYTES as u64);
             r.unreadable_tiles = coalesce_tiles(unreadable);
-            note_cut(&mut r, "header unreadable", 0, 0, 0, base & !(WALK_TILE - 1), true);
+            note_cut(&mut r, "header unreadable", 0, 0, 0, base & !(WALK_TILE - 1), 0, false, 0, [0; 4], true);
             return r;
         }
     }
-    let mut tiles = Vec::new();
-    touch(&mut tiles, base, HEADER_BYTES as u64);
-    r.span.1 = base + HEADER_BYTES as u64;
-    // the parent of node n at base + 4·(n / 64 − shift)
     let (h52, h56) = (word(&hdr, 52), word(&hdr, 56));
-    let shift = (h52 != 0 || h56 != 0).then(|| (h52 >> 6) as i64 - (h56 >> 2) as i64);
+    let hdr_bytes = if h52 == COMPACT_HEADER_BYTES as u32 {
+        COMPACT_HEADER_BYTES as u64
+    } else {
+        match mem.get(base + COMPACT_HEADER_BYTES as u64, &mut hdr[COMPACT_HEADER_BYTES..]) {
+            Ok(()) => HEADER_BYTES as u64,
+            Err(true) => {
+                note_cut(&mut r, "byte cap", 0, 0, 0, base & !(WALK_TILE - 1), 0, false, 0, [0; 4], true);
+                return r;
+            }
+            Err(false) => {
+                touch(&mut unreadable, base, HEADER_BYTES as u64);
+                r.unreadable_tiles = coalesce_tiles(unreadable);
+                note_cut(&mut r, "header unreadable", 0, 0, 0, base & !(WALK_TILE - 1), 0, false, 0, [0; 4], true);
+                return r;
+            }
+        }
+    };
+    let hdr_w0 = word(&hdr, 0);
+    let compressed_hdr = is_compressed_header(&hdr);
+    // the parent of node n at base + 4·(n / 64 − shift); h56 is a signed i32 byte offset
+    // (negative when the parent-pointer table precedes `base`, e.g. in the previous 64 KiB tile).
+    let mut tiles = Vec::new();
+    touch(&mut tiles, base, hdr_bytes);
+    r.span.1 = base + hdr_bytes;
+    let shift = (h52 != 0 || h56 != 0).then(|| (h52 >> 6) as i64 - ((h56 as i32) >> 2) as i64);
     let mut parents: Option<(u64, u64)> = None;
-    let mut seen: Vec<u64> = Vec::new();
-    let mut stack = vec![word(&hdr, ROOT_AT)];
-    stack.extend(roots.iter().rev());
+    bufs.clear();
+    bufs.stack.push((word(&hdr, ROOT_AT), 0, [0; 4]));
+    for &root in roots.iter().rev() {
+        bufs.stack.push((root, 0, [0; 4]));
+    }
     let mut node = [0u8; 128];
-    while let Some(n) = stack.pop() {
+    while let Some((n, parent_node, parent_children)) = bufs.stack.pop() {
         if n == INVALID {
             continue;
         }
@@ -721,33 +1135,83 @@ fn walk(mem: &mut Mem, base: u64, roots: &[u32], top: bool, found: &mut Vec<(u64
             _ => (0, false),
         };
         let off = node_at(n) as u64;
-        if !kind || off < HEADER_BYTES as u64 || off + size > WALK_SPAN {
-            note_cut(&mut r, "bad node id", n, h52, h56, 0, false);
+        if !kind || off < hdr_bytes || off + size > WALK_SPAN {
+            note_cut(&mut r, "bad node id", n, h52, h56, 0, hdr_w0, compressed_hdr, parent_node, parent_children, false);
             continue;
         }
-        let k = (off / 64) as usize;
-        if seen.len() <= k / 64 {
-            seen.resize(k / 64 + 1, 0);
-        }
-        if seen[k / 64] & 1 << (k % 64) != 0 {
+        if bufs.visited.contains(off) || bufs.unreadable_seen.contains(&off) {
             continue;
         }
         if r.nodes >= mem.lim.nodes || mem.nodes >= mem.lim.scene_nodes {
-            note_cut(&mut r, "node cap", n, h52, h56, (base + off) & !(WALK_TILE - 1), true);
+            note_cut(
+                &mut r,
+                "node cap",
+                n,
+                h52,
+                h56,
+                (base + off) & !(WALK_TILE - 1),
+                hdr_w0,
+                compressed_hdr,
+                parent_node,
+                parent_children,
+                true,
+            );
             break;
         }
-        seen[k / 64] |= 1 << (k % 64);
         let at = base + off;
+        if off >= FAR_NODE_DIAG_OFF && r.far_node_diag.is_none() {
+            r.far_node_diag = Some(WalkCut {
+                level_va: base,
+                node: n,
+                h52,
+                h56,
+                missing_tile: at & !(WALK_TILE - 1),
+                reason: "far node >=16MiB",
+                hdr_w0,
+                compressed_hdr,
+                parent_node,
+                parent_children,
+            });
+        }
+        // Check readability BEFORE inserting into `visited` so an unreadable/unmapped node
+        // never poisons `visited` or allocates dense bitset pages for bogus far offsets.
         let b = &mut node[..size as usize];
         match mem.get(at, b) {
-            Ok(()) => {}
+            Ok(()) => {
+                bufs.visited.insert(off);
+            }
             Err(true) => {
-                note_cut(&mut r, "byte cap", n, h52, h56, at & !(WALK_TILE - 1), true);
+                note_cut(
+                    &mut r,
+                    "byte cap",
+                    n,
+                    h52,
+                    h56,
+                    at & !(WALK_TILE - 1),
+                    hdr_w0,
+                    compressed_hdr,
+                    parent_node,
+                    parent_children,
+                    true,
+                );
                 break;
             }
             Err(false) => {
+                bufs.unreadable_seen.insert(off);
                 touch(&mut unreadable, at, size);
-                note_cut(&mut r, "node unreadable", n, h52, h56, at & !(WALK_TILE - 1), false);
+                note_cut(
+                    &mut r,
+                    "node unreadable",
+                    n,
+                    h52,
+                    h56,
+                    at & !(WALK_TILE - 1),
+                    hdr_w0,
+                    compressed_hdr,
+                    parent_node,
+                    parent_children,
+                    false,
+                );
                 continue;
             }
         }
@@ -763,11 +1227,30 @@ fn walk(mem: &mut Mem, base: u64, roots: &[u32], top: bool, found: &mut Vec<(u64
                     parents = Some(parents.map_or((p, p + 4), |(lo, hi)| (lo.min(p), hi.max(p + 4))));
                     touch(&mut tiles, p, 4);
                 }
-                None => note_cut(&mut r, "parent pointer out of range", n, h52, h56, 0, false),
+                None => note_cut(
+                    &mut r,
+                    "parent pointer out of range",
+                    n,
+                    h52,
+                    h56,
+                    0,
+                    hdr_w0,
+                    compressed_hdr,
+                    parent_node,
+                    parent_children,
+                    false,
+                ),
             }
         }
         match ty {
-            BOX32 | 4 => stack.extend((0..4).rev().map(|c| word(b, 4 * c)).filter(|&c| c != INVALID && c != 0)),
+            BOX32 | 4 => {
+                let kids = [word(b, 0), word(b, 4), word(b, 8), word(b, 12)];
+                for &c in kids.iter().rev() {
+                    if c != INVALID && c != 0 {
+                        bufs.stack.push((c, n, kids));
+                    }
+                }
+            }
             INSTANCE => {
                 let (root, addr) = (word(b, 56) & 0x3FFF_FFFF, (word(b, 60) as u64) << 8);
                 if addr != 0 && root != 0x3FFF_FFFF {
@@ -783,17 +1266,30 @@ fn walk(mem: &mut Mem, base: u64, roots: &[u32], top: bool, found: &mut Vec<(u64
     r
 }
 
-/// What a ray traversal can read of the top level at `base` and of the bottom levels its
-/// instance nodes reach, through `read` (copies `out.len()` bytes at an address; false when any
-/// of them cannot be read). A bottom level is walked when `walk(address)` says so (one known
-/// already need not be). Never more than `lim`; what was left out is in the `cut`s.
-pub fn walk_scene(read: &mut dyn FnMut(u64, &mut [u8]) -> bool, base: u64, lim: &Limits, walk_bottom: &mut dyn FnMut(u64) -> bool) -> Scene {
-    let mut mem = Mem::new(read, *lim);
+fn walk_scene_with_scratch(
+    read: &mut dyn FnMut(u64, &mut [u8]) -> bool,
+    read_tile: Option<&mut dyn FnMut(u64, &mut [u8]) -> TileRead>,
+    base: u64,
+    lim: &Limits,
+    walk_bottom: &mut dyn FnMut(u64) -> bool,
+    scratch: &mut MemScratch,
+) -> Scene {
+    scratch.last_used_frame = WALK_SCRATCH_FRAME.load(std::sync::atomic::Ordering::Relaxed);
+    let cap = walk_cache_cap_for_avail_mb(crate::ram_telemetry::cached_avail_phys_mb());
+    let MemScratch { walk_bufs, free_bufs, max_bufs, .. } = scratch;
+    let mut mem = Mem::with_pool(read, read_tile, *lim, cap, BufPool::Borrowed(free_bufs, *max_bufs));
     let mut found = Vec::new();
-    let top = walk(&mut mem, base, &[], true, &mut found);
-    let mut s = Scene { cut: top.cut, cut_info: top.cut_info, top, ..Default::default() };
+    let top = walk(&mut mem, walk_bufs, base, &[], true, &mut found);
+    let mut s = Scene {
+        cut: top.cut,
+        cut_info: top.cut_info,
+        far_node_diag: top.far_node_diag,
+        top,
+        ..Default::default()
+    };
     found.sort_unstable();
     found.dedup();
+    let mut dummy_found = Vec::new();
     for g in found.chunk_by(|a, b| a.0 == b.0) {
         if s.referenced.len() >= lim.bottoms {
             s.cut = s.cut.or(Some("bottom-level cap"));
@@ -804,6 +1300,7 @@ pub fn walk_scene(read: &mut dyn FnMut(u64, &mut [u8]) -> bool, base: u64, lim: 
                 h56: 0,
                 missing_tile: g[0].0 & !(WALK_TILE - 1),
                 reason: "bottom-level cap",
+                ..Default::default()
             }));
             break;
         }
@@ -813,12 +1310,47 @@ pub fn walk_scene(read: &mut dyn FnMut(u64, &mut [u8]) -> bool, base: u64, lim: 
             continue;
         }
         let roots: Vec<u32> = g.iter().take(WALK_ROOTS).map(|x| x.1).collect();
-        let b = walk(&mut mem, addr, &roots, false, &mut Vec::new());
+        dummy_found.clear();
+        let b = walk(&mut mem, walk_bufs, addr, &roots, false, &mut dummy_found);
         s.cut = s.cut.or(b.cut);
         s.cut_info = s.cut_info.or(b.cut_info);
+        s.far_node_diag = s.far_node_diag.or(b.far_node_diag);
         s.bottoms.push(b);
     }
+    s.stats = mem.stats;
     s
+}
+
+/// What a ray traversal can read of the top level at `base` and of the bottom levels its
+/// instance nodes reach, through `read` (copies `out.len()` bytes at an address; false when any
+/// of them cannot be read). A bottom level is walked when `walk_bottom(address)` says so (one
+/// known already need not be). Never more than `lim`; what was left out is in the `cut`s.
+pub fn walk_scene(read: &mut dyn FnMut(u64, &mut [u8]) -> bool, base: u64, lim: &Limits, walk_bottom: &mut dyn FnMut(u64) -> bool) -> Scene {
+    WALK_SCRATCH.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut sc) => walk_scene_with_scratch(read, None, base, lim, walk_bottom, &mut sc),
+        Err(_) => {
+            let mut tmp = MemScratch::new();
+            walk_scene_with_scratch(read, None, base, lim, walk_bottom, &mut tmp)
+        }
+    })
+}
+
+/// Like [`walk_scene`], with a dedicated aligned 64 KiB `read_tile` fast path that can return
+/// [`TileRead::Unreadable`] to negative-cache whole unmapped view tiles in O(1).
+pub fn walk_scene_tiled(
+    read_tile: &mut dyn FnMut(u64, &mut [u8]) -> TileRead,
+    read: &mut dyn FnMut(u64, &mut [u8]) -> bool,
+    base: u64,
+    lim: &Limits,
+    walk_bottom: &mut dyn FnMut(u64) -> bool,
+) -> Scene {
+    WALK_SCRATCH.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut sc) => walk_scene_with_scratch(read, Some(read_tile), base, lim, walk_bottom, &mut sc),
+        Err(_) => {
+            let mut tmp = MemScratch::new();
+            walk_scene_with_scratch(read, Some(read_tile), base, lim, walk_bottom, &mut tmp)
+        }
+    })
 }
 
 #[cfg(test)]
@@ -1047,5 +1579,358 @@ mod walk_hardening_tests {
             "unexpected adaptive cache_cap: {}",
             mem_auto.cache_cap
         );
+    }
+
+    #[test]
+    fn hybrid_visited_uses_8kib_dense_below_4mib_and_overflow_above_4mib() {
+        let mut v = Visited::new();
+        assert_eq!(std::mem::size_of_val(&*v.dense), 8192);
+        assert_eq!(v.dense_touched_end, 0);
+        assert!(v.overflow.is_empty());
+
+        let near_a = HEADER_BYTES as u64;
+        let near_b = VISITED_DENSE_SPAN - 64;
+        assert!(v.insert(near_a));
+        assert!(!v.insert(near_a));
+        assert!(v.insert(near_b));
+        assert!(!v.insert(near_b));
+        assert!(v.contains(near_a) && v.contains(near_b));
+        assert!(v.overflow.is_empty(), "< 4 MiB offsets must stay strictly in the 8 KiB dense bitset");
+        assert_eq!(v.dense_touched_end, VISITED_DENSE_WORDS);
+
+        // Offsets >= 4 MiB (e.g. 4 MiB boundary and 512 MiB far child) go to sparse overflow.
+        let far_a = VISITED_DENSE_SPAN;
+        let far_b = 0x2000_0000u64;
+        assert!(v.insert(far_a));
+        assert!(!v.insert(far_a));
+        assert!(v.insert(far_b));
+        assert!(!v.insert(far_b));
+        assert!(v.contains(far_a) && v.contains(far_b));
+        assert_eq!(v.overflow.len(), 2);
+
+        // Clear resets only touched dense words and overflow cleanly.
+        v.clear();
+        assert_eq!(v.dense_touched_end, 0);
+        assert!(v.overflow.is_empty());
+        assert!(!v.contains(near_a) && !v.contains(near_b) && !v.contains(far_a) && !v.contains(far_b));
+
+        // Subsequent small structure touches only word 0.
+        assert!(v.insert(HEADER_BYTES as u64));
+        assert_eq!(v.dense_touched_end, 1);
+    }
+
+    #[test]
+    fn unreadable_node_does_not_poison_visited_and_deduplicates_duplicate_edges() {
+        const BLAS_VA: u64 = 0x14_0000_0000;
+        let mut blas0 = vec![0u8; WALK_TILE as usize];
+        let root = (HEADER_BYTES / 8) as u32 | BOX32;
+        let near_unreadable_id = (WALK_TILE / 8) as u32; // offset 64 KiB (< 4 MiB)
+        let far_unreadable_id = (0x2000_0000u64 / 8) as u32; // offset 512 MiB (>= 4 MiB)
+        put(&mut blas0, ROOT_AT, &[root]);
+        // Duplicate edges to both near and far unreadable children.
+        put(
+            &mut blas0,
+            HEADER_BYTES,
+            &[near_unreadable_id, near_unreadable_id, far_unreadable_id, far_unreadable_id],
+        );
+
+        let far_probes = std::cell::Cell::new(0usize);
+        let mut reader = |a: u64, out: &mut [u8]| {
+            if a >= BLAS_VA + 0x2000_0000 {
+                far_probes.set(far_probes.get() + 1);
+            }
+            if a >= BLAS_VA && a + out.len() as u64 <= BLAS_VA + blas0.len() as u64 {
+                out.copy_from_slice(&blas0[(a - BLAS_VA) as usize..][..out.len()]);
+                true
+            } else {
+                false
+            }
+        };
+        let mut bufs = WalkBufs::new();
+        let mut mem = Mem::with_cap(&mut reader, Limits::default(), 16);
+        let r = walk(&mut mem, &mut bufs, BLAS_VA, &[], false, &mut Vec::new());
+
+        assert_eq!(r.nodes, 1, "only readable root box counted");
+        assert_eq!(r.cut, Some("node unreadable"));
+        // Readable root is in `visited`; unreadable near/far nodes MUST NOT poison `visited`.
+        assert!(bufs.visited.contains(HEADER_BYTES as u64));
+        assert!(!bufs.visited.contains(WALK_TILE), "unreadable near node must not enter visited");
+        assert!(!bufs.visited.contains(0x2000_0000), "unreadable far node must not enter visited");
+        assert!(bufs.visited.overflow.is_empty(), "unreadable far node must not grow visited.overflow");
+        assert!(bufs.unreadable_seen.contains(&WALK_TILE));
+        assert!(bufs.unreadable_seen.contains(&0x2000_0000));
+        // Duplicate edge to the same far node was deduplicated after the first tile+node miss.
+        assert!(far_probes.get() <= 2, "duplicate unreadable far child must not re-probe repeatedly: {}", far_probes.get());
+    }
+
+    #[test]
+    fn negative_tile_cache_bails_out_in_o1_for_unreadable_4kib_pages_and_64kib_tiles() {
+        const T_PARTIAL: u64 = 0x50_0000;
+        const T_UNREAD: u64 = 0x60_0000;
+
+        // Part A: 4 KiB negative cache inside a partially-readable 64 KiB tile.
+        // Page 0 (0x0000..0x1000) and Page 2 (0x2000..0x3000) are readable; Page 1 (0x1000..0x2000) is not.
+        let page1_calls = std::cell::Cell::new(0usize);
+        let mut partial_reader = |a: u64, out: &mut [u8]| {
+            let end = a + out.len() as u64;
+            if a >= T_PARTIAL + NEG_PAGE && a < T_PARTIAL + 2 * NEG_PAGE {
+                page1_calls.set(page1_calls.get() + 1);
+            }
+            if (a >= T_PARTIAL && end <= T_PARTIAL + NEG_PAGE)
+                || (a >= T_PARTIAL + 2 * NEG_PAGE && end <= T_PARTIAL + 3 * NEG_PAGE)
+            {
+                out.fill(0xAB);
+                true
+            } else {
+                false
+            }
+        };
+        {
+            let mut mem = Mem::with_cap(&mut partial_reader, Limits::default(), 8);
+            let mut buf = [0u8; 64];
+            assert_eq!(mem.get(T_PARTIAL, &mut buf), Ok(()));
+            assert_eq!(buf, [0xAB; 64]);
+            // First miss on page 1 probes page 1 and negative-caches it.
+            assert_eq!(mem.get(T_PARTIAL + NEG_PAGE, &mut buf), Err(false));
+            let calls_after_first = page1_calls.get();
+            assert_eq!(calls_after_first, 1);
+            // Repeated reads to different offsets inside page 1 bail out in O(1) with ZERO reader calls.
+            for off in [0x40u64, 0x200, 0x800, 0xF80] {
+                assert_eq!(mem.get(T_PARTIAL + NEG_PAGE + off, &mut buf), Err(false));
+            }
+            assert_eq!(page1_calls.get(), calls_after_first, "negative 4 KiB page cache must eliminate repeat reads");
+            assert_eq!(mem.stats.neg_cache_hits, 4);
+            // Sibling readable page 2 in the same partial tile still succeeds cleanly.
+            assert_eq!(mem.get(T_PARTIAL + 2 * NEG_PAGE + 0x80, &mut buf), Ok(()));
+            assert_eq!(buf, [0xAB; 64]);
+        }
+
+        // Part B: whole 64 KiB `TileRead::Unreadable` negative cache.
+        let tile_calls = std::cell::Cell::new(0usize);
+        let byte_calls = std::cell::Cell::new(0usize);
+        let mut rt = |t: u64, _out: &mut [u8]| {
+            if t == T_UNREAD {
+                tile_calls.set(tile_calls.get() + 1);
+            }
+            TileRead::Unreadable
+        };
+        let mut rb = |_a: u64, _out: &mut [u8]| {
+            byte_calls.set(byte_calls.get() + 1);
+            false
+        };
+        {
+            let mut pool = Vec::new();
+            let mut mem = Mem::with_pool(&mut rb, Some(&mut rt), Limits::default(), 8, BufPool::Borrowed(&mut pool, 8));
+            let mut buf = [0u8; 64];
+            for pg in 0..8u64 {
+                assert_eq!(mem.get(T_UNREAD + pg * NEG_PAGE, &mut buf), Err(false));
+            }
+            assert_eq!(tile_calls.get(), 1, "TileRead::Unreadable must be queried once per tile");
+            assert_eq!(byte_calls.get(), 0, "TileRead::Unreadable must never invoke byte fallback");
+            assert_eq!(mem.stats.neg_cache_hits, 7);
+        }
+    }
+
+    #[test]
+    fn mem_scratch_reuses_bounded_tile_buffers_across_walks_and_trims_when_idle() {
+        const TOP_VA: u64 = 0x24_0000_0000;
+        // Chain 6 tiles together in one TLAS so walk 1 touches 6 tiles > max_bufs (4).
+        let mut tiles_data: Vec<(u64, Vec<u8>)> = Vec::new();
+        for i in 0..6u64 {
+            let mut tile = vec![0u8; WALK_TILE as usize];
+            if i == 0 {
+                let root = (HEADER_BYTES / 8) as u32 | BOX32;
+                let next_id = (WALK_TILE / 8) as u32 | BOX32;
+                put(&mut tile, ROOT_AT, &[root]);
+                put(&mut tile, HEADER_BYTES, &[next_id, INVALID, INVALID, INVALID]);
+            } else if i < 5 {
+                let next_id = (((i + 1) * WALK_TILE) / 8) as u32 | BOX32;
+                put(&mut tile, 0, &[next_id, INVALID, INVALID, INVALID]);
+            } else {
+                put(&mut tile, 0, &[INVALID; 4]);
+            }
+            tiles_data.push((TOP_VA + i * WALK_TILE, tile));
+        }
+
+        let mut scratch = MemScratch::with_max_bufs(4);
+        let s1 = walk_scene_with_scratch(
+            &mut read_regions(&tiles_data),
+            None,
+            TOP_VA,
+            &Limits::default(),
+            &mut |_| true,
+            &mut scratch,
+        );
+        assert_eq!(s1.top.nodes, 6);
+        assert_eq!(s1.cut, None);
+        assert_eq!(scratch.free_bufs.len(), 4, "retained scratch buffers must be bounded by max_bufs");
+        let ptrs1: std::collections::HashSet<usize> =
+            scratch.free_bufs.iter().map(|b| b.as_ptr() as usize).collect();
+
+        // Second walk over 1 tile reuses existing warm buffers from `scratch.free_bufs`.
+        let mut small_tile = empty().data;
+        small_tile.resize(WALK_TILE as usize, 0);
+        let small_regions = vec![(TOP_VA, small_tile)];
+        let s2 = walk_scene_with_scratch(
+            &mut read_regions(&small_regions),
+            None,
+            TOP_VA,
+            &Limits::default(),
+            &mut |_| true,
+            &mut scratch,
+        );
+        assert_eq!(s2.top.nodes, 1);
+        assert_eq!(scratch.free_bufs.len(), 4);
+        let reused_count = scratch
+            .free_bufs
+            .iter()
+            .filter(|b| ptrs1.contains(&(b.as_ptr() as usize)))
+            .count();
+        assert_eq!(reused_count, 4, "second walk must reuse warm scratch buffers without reallocating");
+
+        // Idle trim releases buffers strictly after > MEM_SCRATCH_IDLE_FRAMES.
+        scratch.last_used_frame = 10;
+        scratch.trim_if_idle(10 + MEM_SCRATCH_IDLE_FRAMES);
+        assert_eq!(scratch.free_bufs.len(), 4, "must retain buffers up to idle threshold");
+        scratch.trim_if_idle(10 + MEM_SCRATCH_IDLE_FRAMES + 1);
+        assert!(scratch.free_bufs.is_empty(), "must release idle buffers past threshold");
+    }
+
+    #[test]
+    fn walk_captures_hdr_w0_compressed_flag_and_parent_children_on_cut_and_far_node() {
+        const TOP_VA: u64 = 0x26_0000_0000;
+        const BLAS_VA: u64 = 0x14_042b_c000;
+        const FAR_OFF: u64 = 0x2000_0000; // 512 MiB
+        const FAR_CHILD: u32 = (FAR_OFF / 8) as u32; // type 0 triangle at +512 MiB
+        const COMPRESSED_W0: u32 = 0x8102_0006; // bit 24 set
+
+        let blas_root = (HEADER_BYTES / 8) as u32 | BOX32;
+        let mut blas0 = vec![0u8; WALK_TILE as usize];
+        put(&mut blas0, 0, &[COMPRESSED_W0]);
+        put(&mut blas0, ROOT_AT, &[blas_root]);
+        put(&mut blas0, HEADER_BYTES, &[FAR_CHILD, INVALID, INVALID, INVALID]);
+
+        let mut tlas = vec![0u8; WALK_TILE as usize];
+        let top_root = (HEADER_BYTES / 8) as u32 | BOX32;
+        let inst_off = HEADER_BYTES + BOX_BYTES;
+        let inst_id = (inst_off / 8) as u32 | INSTANCE;
+        put(&mut tlas, ROOT_AT, &[top_root]);
+        put(&mut tlas, HEADER_BYTES, &[inst_id, INVALID, INVALID, INVALID]);
+        put(&mut tlas, inst_off + 56, &[blas_root, (BLAS_VA >> 8) as u32]);
+
+        // Case A: unreadable far child -> `cut_info` AND `far_node_diag` both capture hdr_w0, compressed, children.
+        let regions_unr = vec![(TOP_VA, tlas.clone()), (BLAS_VA, blas0.clone())];
+        let s_unr = walk_scene(&mut read_regions(&regions_unr), TOP_VA, &Limits::default(), &mut |_| true);
+        let ci = s_unr.cut_info.expect("cut_info populated");
+        assert_eq!(ci.reason, "node unreadable");
+        assert_eq!(ci.hdr_w0, COMPRESSED_W0);
+        assert!(ci.compressed_hdr);
+        assert_eq!(ci.parent_node, blas_root);
+        assert_eq!(ci.parent_children, [FAR_CHILD, INVALID, INVALID, INVALID]);
+        let fd = s_unr.far_node_diag.expect("far_node_diag populated on >= 16 MiB node");
+        assert_eq!(fd.hdr_w0, COMPRESSED_W0);
+        assert!(fd.compressed_hdr);
+        assert_eq!(fd.parent_children, [FAR_CHILD, INVALID, INVALID, INVALID]);
+
+        // Case B: coincidentally readable far tile at +512 MiB -> no cut at all, yet `far_node_diag` still fires!
+        let mut far_tile = vec![0u8; WALK_TILE as usize];
+        put(&mut far_tile, 48, &[1, 0, INVALID, 0x89]);
+        let regions_ok = vec![(TOP_VA, tlas), (BLAS_VA, blas0), (BLAS_VA + FAR_OFF, far_tile)];
+        let s_ok = walk_scene(&mut read_regions(&regions_ok), TOP_VA, &Limits::default(), &mut |_| true);
+        assert_eq!(s_ok.cut, None);
+        assert_eq!(s_ok.cut_info, None);
+        assert_eq!(s_ok.bottoms[0].nodes, 2);
+        let fd_ok = s_ok.far_node_diag.expect("far_node_diag must still capture readable >=16 MiB node");
+        assert_eq!(fd_ok.reason, "far node >=16MiB");
+        assert_eq!(fd_ok.node, FAR_CHILD);
+        assert_eq!(fd_ok.hdr_w0, COMPRESSED_W0);
+        assert!(fd_ok.compressed_hdr);
+        assert_eq!(fd_ok.parent_node, blas_root);
+        assert_eq!(fd_ok.parent_children, [FAR_CHILD, INVALID, INVALID, INVALID]);
+    }
+
+    #[test]
+    fn signed_negative_h56_resolves_parent_pointer_in_preceding_64k_tile() {
+        const TOP_VA: u64 = 0x28_0000_0000;
+        const PREV_TILE: u64 = 0x14_042a_0000;
+        const BLAS_TILE: u64 = PREV_TILE + WALK_TILE; // 0x14_042b_0000
+        const BLAS_VA: u64 = BLAS_TILE + 0x100; // 256 B past 64 KiB tile edge
+
+        // Case 1: h56 = 0xFFFF_9440 (-27,584 B) with h52 = 0x100 on a BLAS at +0x100:
+        // parent pointer for root at off=0x100 lands at BLAS_VA - 27,584 = 0x14_042a_9540
+        // (inside PREV_TILE), with zero "parent pointer out of range" cut!
+        let blas_root = (HEADER_BYTES / 8) as u32 | BOX32;
+        let tri_off = HEADER_BYTES + BOX_BYTES;
+        let tri_id = (tri_off / 8) as u32;
+        let mut blas_mem = vec![0u8; WALK_TILE as usize];
+        put(&mut blas_mem, ROOT_AT, &[blas_root]);
+        put(&mut blas_mem, 52, &[0x100, 0xFFFF_9440]);
+        put(&mut blas_mem, HEADER_BYTES, &[tri_id, INVALID, INVALID, INVALID]);
+        put(&mut blas_mem, tri_off + 48, &[1, 0, INVALID, 0x89]);
+
+        let mut tlas_mem = vec![0u8; WALK_TILE as usize];
+        let top_root = (HEADER_BYTES / 8) as u32 | BOX32;
+        let inst_off = HEADER_BYTES + BOX_BYTES;
+        let inst_id = (inst_off / 8) as u32 | INSTANCE;
+        put(&mut tlas_mem, ROOT_AT, &[top_root]);
+        put(&mut tlas_mem, HEADER_BYTES, &[inst_id, INVALID, INVALID, INVALID]);
+        put(&mut tlas_mem, inst_off + 56, &[blas_root, (BLAS_VA >> 8) as u32]);
+
+        let regions = vec![(TOP_VA, tlas_mem.clone()), (BLAS_VA, blas_mem.clone())];
+        let s = walk_scene(&mut read_regions(&regions), TOP_VA, &Limits::default(), &mut |_| true);
+        assert_eq!(s.cut, None, "negative i32 h56 must not trigger parent pointer out of range");
+        assert_eq!(s.bottoms.len(), 1);
+        let b = &s.bottoms[0];
+        assert_eq!(b.nodes, 2);
+        let expected_p0 = BLAS_VA - 27_584; // root at off=0x100 (k=4), shift=4 - (-6896) = 6900 -> d = -27584
+        let expected_p1 = BLAS_VA - 27_584 + 8; // tri at off=0x180 (k=6) -> d = -27576
+        assert_eq!(b.parents, Some((expected_p0, expected_p1 + 4)));
+        assert_eq!(
+            b.tiles,
+            vec![(PREV_TILE, 2 * WALK_TILE)],
+            "preceding 64 KiB tile holding negative-offset parent pointers must be coalesced into tiles"
+        );
+
+        // Case 2: h56 = 0xFFFF_FF40 (-192 B) with h52 = 0x100: parent at BLAS_VA - 192 = BLAS_TILE + 0x40.
+        put(&mut blas_mem, 52, &[0x100, 0xFFFF_FF40]);
+        let regions2 = vec![(TOP_VA, tlas_mem), (BLAS_VA, blas_mem)];
+        let s2 = walk_scene(&mut read_regions(&regions2), TOP_VA, &Limits::default(), &mut |_| true);
+        assert_eq!(s2.cut, None);
+        assert_eq!(s2.bottoms[0].parents, Some((BLAS_VA - 192, BLAS_VA - 192 + 8 + 4)));
+        assert_eq!(s2.bottoms[0].tiles, vec![(BLAS_TILE, WALK_TILE)]);
+    }
+
+    #[test]
+    fn compact_0x80_header_tlas_instance_and_blas_triangle_walk_cleanly() {
+        const TOP_VA: u64 = 0x2A_0000_0000;
+        const BLAS_VA: u64 = 0x16_0000_0100;
+
+        // Compact BLAS: 128 B header (`h52 = 0x80, h56 = 0x40`) + 64 B TRIANGLE root (`node = 0x10` at off=0x80).
+        // Total size = 192 B (< 256 B) to also verify 128 B fallback read succeeds cleanly.
+        let blas_root: u32 = 0x10; // (0x80 / 8) | type 0 (TRIANGLE)
+        let mut blas = vec![0u8; 192];
+        put(&mut blas, ROOT_AT, &[blas_root]);
+        put(&mut blas, 52, &[0x80, 0x40]);
+        put(&mut blas, 0x80 + 48, &[1, 0, INVALID, 0x89]);
+
+        // Compact TLAS: 128 B header (`h52 = 0x80, h56 = 0x40`) + 128 B INSTANCE root (`node = 0x16` at off=0x80).
+        let top_root: u32 = 0x16; // (0x80 / 8) | INSTANCE (6)
+        let mut tlas = vec![0u8; 256];
+        put(&mut tlas, ROOT_AT, &[top_root]);
+        put(&mut tlas, 52, &[0x80, 0x40]);
+        put(&mut tlas, 0x80 + 56, &[blas_root, (BLAS_VA >> 8) as u32]);
+
+        let regions = vec![(TOP_VA, tlas), (BLAS_VA, blas)];
+        let s = walk_scene(&mut read_regions(&regions), TOP_VA, &Limits::default(), &mut |_| true);
+        assert_eq!(s.cut, None, "compact 0x80 TLAS and BLAS must walk without bad node id cut");
+        assert_eq!(s.top.nodes, 1);
+        assert_eq!(s.top.span, (TOP_VA, TOP_VA + 256));
+        assert_eq!(s.top.parents, Some((TOP_VA + 0x40, TOP_VA + 0x44)));
+        assert_eq!(s.referenced, vec![BLAS_VA]);
+        assert_eq!(s.bottoms.len(), 1);
+        assert_eq!(s.bottoms[0].nodes, 1);
+        assert_eq!(s.bottoms[0].span, (BLAS_VA, BLAS_VA + 192));
+        assert_eq!(s.bottoms[0].parents, Some((BLAS_VA + 0x40, BLAS_VA + 0x44)));
+        assert_eq!(s.bottoms[0].cut, None);
     }
 }
