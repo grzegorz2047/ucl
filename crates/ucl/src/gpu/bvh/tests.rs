@@ -500,3 +500,213 @@ fn walk_records_unreadable_tiles_separately_from_reachable_tiles() {
     assert_eq!(ci.missing_tile, blas_at + WALK_TILE);
     assert_eq!(ci.reason, "node unreadable");
 }
+
+/// Helper: build a valid dehydrated `0x81020006` compressed BLAS header with exact byte size
+/// `(nodes_64b + 1) * 64`.
+fn make_compressed_blas(total_bytes: usize, h52: u32, num_leaves: u32, root: u32) -> Vec<u8> {
+    assert!(total_bytes >= 128 && total_bytes % 64 == 0);
+    let mut data = vec![0u8; total_bytes];
+    let nodes_64b = (total_bytes / 64 - 1) as u32;
+    let off_hier = h52 + num_leaves * 64;
+    let h56 = (64i32 - (num_leaves as i32) * 4) as u32;
+    put(&mut data, 0, &[0x8102_0006, nodes_64b]);
+    put(&mut data, 12, &[num_leaves]);
+    put(&mut data, 40, &[off_hier]);
+    put(&mut data, ROOT_AT, &[root]);
+    put(&mut data, 52, &[h52, h56]);
+    data
+}
+
+#[test]
+fn compressed_blas_valid_header_and_o_n_tiles_walk() {
+    const BLAS_AT: u64 = 0x14_0010_0100;
+    // 256 KiB compressed BLAS spanning 5 tiles (unaligned +0x100 start).
+    const TOTAL: usize = 256 * 1024;
+    let h52 = 0x200u32;
+    let num_leaves = 100u32;
+    let root_off = TOTAL - 128;
+    let root = ((root_off / 8) as u32) | BOX32;
+    let mut blas = make_compressed_blas(TOTAL, h52, num_leaves, root);
+    // Fill interior with dehydrated chunk descriptors (0x0400_0000 / 0x0200_0000) that would
+    // look like +512 MiB child offsets if a node walk were mistakenly attempted.
+    for off in (h52 as usize..TOTAL).step_by(64) {
+        put(&mut blas, off, &[0x0400_0000, 0x0200_0000, 0x0400_0000, 0x0200_0000]);
+    }
+    assert_eq!(compressed_blas_bytes(&blas), Some(TOTAL as u64));
+
+    let inst = Instance {
+        transform: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
+        id: 0,
+        mask: 0xFF,
+        contribution: 0,
+        flags: 0,
+        blas_address: BLAS_AT,
+        blas_root: root,
+        blas_bounds: ([-1.0; 3], [1.0; 3]),
+    };
+    let top = build_top(&[inst]);
+    let regions = vec![(TOP_AT, top.data.clone()), (BLAS_AT, blas.clone())];
+    let s = walk_all(&regions, &Limits::default());
+    assert_eq!(s.cut, None);
+    assert_eq!(s.bottoms.len(), 1);
+    let b = &s.bottoms[0];
+    assert_eq!(b.nodes, (TOTAL / 64 - 1) as u64);
+    assert_eq!(b.span, (BLAS_AT, BLAS_AT + TOTAL as u64));
+    assert_eq!(b.parents, Some((BLAS_AT + 64, BLAS_AT + h52 as u64)));
+    assert_eq!(b.tiles, tiles_of(BLAS_AT, TOTAL as u64));
+    assert!(b.unreadable_tiles.is_empty());
+
+    // Partial truncation: only first 2 tiles readable -> remaining 3 tiles recorded in unreadable_tiles.
+    let partial_len = (2 * WALK_TILE - 0x100) as usize;
+    let regions_part = vec![(TOP_AT, top.data.clone()), (BLAS_AT, blas[..partial_len].to_vec())];
+    let sp = walk_all(&regions_part, &Limits::default());
+    assert_eq!(sp.cut, Some("node unreadable"));
+    let bp = &sp.bottoms[0];
+    assert_eq!(bp.tiles, vec![(BLAS_AT & !(WALK_TILE - 1), 2 * WALK_TILE)]);
+    assert_eq!(
+        bp.unreadable_tiles,
+        vec![((BLAS_AT & !(WALK_TILE - 1)) + 2 * WALK_TILE, 3 * WALK_TILE)]
+    );
+
+    // Byte cap terminates tile probing cleanly with "byte cap".
+    let s_cap = walk_all(&regions, &Limits { bytes: 2 * WALK_TILE, ..Default::default() });
+    assert_eq!(s_cap.cut, Some("byte cap"));
+    assert_eq!(s_cap.bottoms[0].cut, Some("byte cap"));
+}
+
+#[test]
+fn compressed_blas_corrupted_header_falls_back_to_normal_walk() {
+    let valid = make_compressed_blas(4096, 0x100, 16, ((4096 - 128) / 8) as u32 | BOX32);
+    assert_eq!(compressed_blas_bytes(&valid), Some(4096));
+
+    // Short slice (< 64 B) rejected.
+    assert_eq!(compressed_blas_bytes(&valid[..63]), None);
+    // Non-BLAS (bit 31 clear) or uncompressed (bit 24 clear) or wrong version rejected.
+    for bad_w0 in [0x0102_0006u32, 0x8002_0006, 0x8102_0005] {
+        let mut d = valid.clone();
+        put(&mut d, 0, &[bad_w0]);
+        assert_eq!(compressed_blas_bytes(&d), None, "w0={bad_w0:#x}");
+    }
+    // total_bytes < 128 (word 4 == 0) rejected.
+    {
+        let mut d = valid.clone();
+        put(&mut d, 4, &[0]);
+        assert_eq!(compressed_blas_bytes(&d), None);
+    }
+    // off_leaves < 64 rejected.
+    {
+        let mut d = valid.clone();
+        put(&mut d, 52, &[32]);
+        assert_eq!(compressed_blas_bytes(&d), None);
+    }
+    // off_hier mismatch (off_leaves + num_leaves * 64 != off_hier) rejected.
+    {
+        let mut d = valid.clone();
+        put(&mut d, 40, &[0x100 + 17 * 64]);
+        assert_eq!(compressed_blas_bytes(&d), None);
+    }
+    // root offset out of [64, total_bytes - 64] rejected.
+    {
+        let mut d = valid.clone();
+        put(&mut d, ROOT_AT, &[((4096 / 8) as u32) | BOX32]);
+        assert_eq!(compressed_blas_bytes(&d), None);
+    }
+    // Corrupted compressed header in a real walk falls back to standard traversal (and hits bad node id).
+    const BLAS_AT: u64 = 0x14_0020_0000;
+    let mut bad = valid;
+    put(&mut bad, 40, &[0xDEAD_BEEF]); // breaks off_hier invariant
+    put(&mut bad, ROOT_AT, &[0x10 | BOX32]); // root inside header (< 256)
+    let inst = Instance {
+        transform: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
+        id: 0,
+        mask: 0xFF,
+        contribution: 0,
+        flags: 0,
+        blas_address: BLAS_AT,
+        blas_root: 0x10 | BOX32,
+        blas_bounds: ([-1.0; 3], [1.0; 3]),
+    };
+    let top = build_top(&[inst]);
+    let s = walk_all(&[(TOP_AT, top.data), (BLAS_AT, bad)], &Limits::default());
+    assert_eq!(s.bottoms.len(), 1);
+    assert_eq!(s.bottoms[0].nodes, 0);
+    assert_eq!(s.bottoms[0].cut, Some("bad node id"));
+}
+
+#[test]
+fn compressed_blas_compact_128_bytes_does_not_read_past_128b() {
+    // 256-byte aligned (as encoded in TLAS instance word @60 = addr >> 8); only 128 B mapped.
+    const BLAS_AT: u64 = 0x14_0030_FF00;
+    let root = (64 / 8) as u32; // triangle leaf at offset 64
+    let blas = make_compressed_blas(128, 64, 1, root);
+    assert_eq!(compressed_blas_bytes(&blas), Some(128));
+
+    let inst = Instance {
+        transform: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
+        id: 0,
+        mask: 0xFF,
+        contribution: 0,
+        flags: 0,
+        blas_address: BLAS_AT,
+        blas_root: root,
+        blas_bounds: ([-1.0; 3], [1.0; 3]),
+    };
+    let top = build_top(&[inst]);
+    let s = walk_all(&[(TOP_AT, top.data), (BLAS_AT, blas)], &Limits::default());
+    assert_eq!(s.cut, None, "128 B compressed BLAS must not read bytes 128..256");
+    assert_eq!(s.bottoms.len(), 1);
+    let b = &s.bottoms[0];
+    assert_eq!(b.nodes, 1);
+    assert_eq!(b.span, (BLAS_AT, BLAS_AT + 128));
+    assert_eq!(b.parents, None, "h52 == 64 has no parent table");
+    assert_eq!(b.tiles, vec![(BLAS_AT & !(WALK_TILE - 1), WALK_TILE)]);
+    assert!(b.unreadable_tiles.is_empty());
+}
+
+#[test]
+fn static_negative_h56_leaf_nodes_do_not_overtouch_preceding_tile() {
+    const BLAS_TILE: u64 = 0x14_0040_0000;
+    const BLAS_AT: u64 = BLAS_TILE + 0x100; // 256 B into tile (negative offset would hit PREV_TILE)
+    const H52: usize = 0x200; // leaves start at +0x200; parents occupy [0x40 .. 0x200)
+    // Static BLAS formula: h56 = 0x40 - num_leaves * 4 = 64 - 800 = -736 (0xFFFF_FD20).
+    // Box at OFF_HIER (+0x3400) has d = 4 * (0x3400/64 - (0x200/64 - (-736)/4)) = +64.
+    // Leaf at H52 (+0x200) has d = -736 (< -256 -> would falsely land in PREV_TILE if touched).
+    const MANY_LEAVES: usize = 200;
+    const OFF_HIER_MANY: usize = H52 + MANY_LEAVES * 64; // +0x3400
+    let h56 = (64i32 - (MANY_LEAVES as i32) * 4) as u32; // -736 = 0xFFFF_FD20
+
+    let mut blas = vec![0u8; OFF_HIER_MANY + BOX_BYTES];
+    let root = ((OFF_HIER_MANY / 8) as u32) | BOX32;
+    let leaf0 = (H52 / 8) as u32; // triangle leaf at +0x200 -> d = -736 (inside PREV_TILE!)
+    put(&mut blas, 0, &[0x8002_0006]); // rehydrated (uncompressed) static BLAS
+    put(&mut blas, 12, &[MANY_LEAVES as u32]);
+    put(&mut blas, 40, &[OFF_HIER_MANY as u32]);
+    put(&mut blas, ROOT_AT, &[root]);
+    put(&mut blas, 52, &[H52 as u32, h56]);
+    put(&mut blas, OFF_HIER_MANY, &[leaf0, INVALID, INVALID, INVALID]);
+    put(&mut blas, H52 + 48, &[1, 0, INVALID, 0x89]);
+
+    let inst = Instance {
+        transform: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
+        id: 0,
+        mask: 0xFF,
+        contribution: 0,
+        flags: 0,
+        blas_address: BLAS_AT,
+        blas_root: root,
+        blas_bounds: ([-1.0; 3], [1.0; 3]),
+    };
+    let top = build_top(&[inst]);
+    let s = walk_all(&[(TOP_AT, top.data), (BLAS_AT, blas)], &Limits::default());
+    assert_eq!(s.cut, None);
+    assert_eq!(s.bottoms.len(), 1);
+    let b = &s.bottoms[0];
+    assert_eq!(b.nodes, 2);
+    // Only the box node's parent at `BLAS_AT + 0x40` is touched; leaf0's `d = -736` is skipped.
+    assert_eq!(b.parents, Some((BLAS_AT + 0x40, BLAS_AT + 0x44)));
+    assert_eq!(
+        b.tiles,
+        vec![(BLAS_TILE, WALK_TILE)],
+        "static negative-h56 leaf must never falsely touch the preceding 64 KiB tile"
+    );
+}

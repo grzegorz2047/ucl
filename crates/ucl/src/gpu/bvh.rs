@@ -78,10 +78,47 @@ pub fn prebuild_size(leaf_count: u64, top_level: bool) -> u64 {
     (HEADER_BYTES as u64 + nodes + nodes / 64 * 4).div_ceil(1024) * 1024
 }
 
-/// Whether a console BVH header has bit 24 ("compressed / dehydrated", as stored in
-/// `*_bvh4.rpf` before `XboxBvhBuilder::Rehydrate*`) set in dword 0.
+/// Whether a console BVH header has bit 24 ("compressed / dehydrated", as stored before
+/// GPU rehydration) set in dword 0.
 pub fn is_compressed_header(data: &[u8]) -> bool {
     data.len() >= 4 && ((word(data, 0) >> 24) & 1) != 0
+}
+
+/// Validates a compressed (dehydrated) bottom-level acceleration structure header (`0x81020006`
+/// family: version 6, bit 24 compressed, bit 31 BLAS) and returns its exact total byte size
+/// `(totalSizeIn64BNodes + 1) * 64`.
+///
+/// Returns `None` if `hdr` is shorter than 64 bytes or fails any structural invariant check,
+/// letting callers fall back safely to standard traversal / diagnostics.
+pub fn compressed_blas_bytes(hdr: &[u8]) -> Option<u64> {
+    if hdr.len() < 64 {
+        return None;
+    }
+    if (word(hdr, 0) & 0x8100_FFFF) != 0x8100_0006 {
+        return None;
+    }
+    let total_bytes = (word(hdr, 4) as u64).checked_add(1)?.checked_mul(64)?;
+    if !(128..=WALK_SPAN).contains(&total_bytes) {
+        return None;
+    }
+    let off_leaves = word(hdr, 52) as u64;
+    if !(64..=total_bytes).contains(&off_leaves) {
+        return None;
+    }
+    let num_leaves = word(hdr, 12) as u64;
+    let leaf_bytes = num_leaves.checked_mul(64)?;
+    let off_hier = word(hdr, 40) as u64;
+    if off_leaves.checked_add(leaf_bytes) != Some(off_hier) || off_hier > total_bytes {
+        return None;
+    }
+    let root = word(hdr, ROOT_AT);
+    if root != INVALID {
+        let root_off = node_at(root) as u64;
+        if !(64..=total_bytes - 64).contains(&root_off) {
+            return None;
+        }
+    }
+    Some(total_bytes)
 }
 
 /// Bottom level over `tris`; `geometry` goes to every triangle node.
@@ -1090,6 +1127,69 @@ fn walk(
         }
     }
     let (h52, h56) = (word(&hdr, 52), word(&hdr, 56));
+    if !top {
+        if let Some(total_bytes) = compressed_blas_bytes(&hdr) {
+            let hdr_w0 = word(&hdr, 0);
+            let root = word(&hdr, ROOT_AT);
+            let mut tiles = Vec::new();
+            let first_tile = base & !(WALK_TILE - 1);
+            let end = base + total_bytes;
+            let last_tile = (end - 1) & !(WALK_TILE - 1);
+            let mut tile = first_tile;
+            let mut probe = [0u8; 1];
+            while tile <= last_tile {
+                let probe_at = tile.max(base);
+                match mem.get(probe_at, &mut probe) {
+                    Ok(()) => {
+                        touch(&mut tiles, tile, WALK_TILE);
+                    }
+                    Err(true) => {
+                        note_cut(
+                            &mut r,
+                            "byte cap",
+                            root,
+                            h52,
+                            h56,
+                            tile,
+                            hdr_w0,
+                            true,
+                            0,
+                            [0; 4],
+                            true,
+                        );
+                        break;
+                    }
+                    Err(false) => {
+                        touch(&mut unreadable, tile, WALK_TILE);
+                        note_cut(
+                            &mut r,
+                            "node unreadable",
+                            root,
+                            h52,
+                            h56,
+                            tile,
+                            hdr_w0,
+                            true,
+                            0,
+                            [0; 4],
+                            false,
+                        );
+                    }
+                }
+                let Some(next) = tile.checked_add(WALK_TILE) else {
+                    break;
+                };
+                tile = next;
+            }
+            r.nodes = (word(&hdr, 4) as u64).max(1);
+            mem.nodes += 1;
+            r.span = (base, end);
+            r.parents = (h52 > 64).then_some((base + 64, base + h52 as u64));
+            r.tiles = coalesce_tiles(tiles);
+            r.unreadable_tiles = coalesce_tiles(unreadable);
+            return r;
+        }
+    }
     let hdr_bytes = if h52 == COMPACT_HEADER_BYTES as u32 {
         COMPACT_HEADER_BYTES as u64
     } else {
@@ -1222,24 +1322,30 @@ fn walk(
         touch(&mut tiles, at, size);
         if let Some(s) = shift {
             let d = 4 * ((off / 64) as i64 - s);
-            match base.checked_add_signed(d).filter(|_| d.unsigned_abs() <= WALK_SPAN) {
-                Some(p) => {
-                    parents = Some(parents.map_or((p, p + 4), |(lo, hi)| (lo.min(p), hi.max(p + 4))));
-                    touch(&mut tiles, p, 4);
+            // Static (non-updatable) BLASes encode `h56 = 0x40 - num_leaves * 4 < 0` so box
+            // nodes map into `[base + 0x40 .. base + h52)` while leaf nodes have no parent
+            // pointer entry (otherwise `d < 64` falsely touches the preceding 64 KiB tile).
+            let touch_parent = top || (h56 as i32) >= 0 || ty == BOX32 || ty == 4 || d >= 64;
+            if touch_parent {
+                match base.checked_add_signed(d).filter(|_| d.unsigned_abs() <= WALK_SPAN) {
+                    Some(p) => {
+                        parents = Some(parents.map_or((p, p + 4), |(lo, hi)| (lo.min(p), hi.max(p + 4))));
+                        touch(&mut tiles, p, 4);
+                    }
+                    None => note_cut(
+                        &mut r,
+                        "parent pointer out of range",
+                        n,
+                        h52,
+                        h56,
+                        0,
+                        hdr_w0,
+                        compressed_hdr,
+                        parent_node,
+                        parent_children,
+                        false,
+                    ),
                 }
-                None => note_cut(
-                    &mut r,
-                    "parent pointer out of range",
-                    n,
-                    h52,
-                    h56,
-                    0,
-                    hdr_w0,
-                    compressed_hdr,
-                    parent_node,
-                    parent_children,
-                    false,
-                ),
             }
         }
         match ty {
@@ -1882,21 +1988,22 @@ mod walk_hardening_tests {
         assert_eq!(s.bottoms.len(), 1);
         let b = &s.bottoms[0];
         assert_eq!(b.nodes, 2);
-        let expected_p0 = BLAS_VA - 27_584; // root at off=0x100 (k=4), shift=4 - (-6896) = 6900 -> d = -27584
-        let expected_p1 = BLAS_VA - 27_584 + 8; // tri at off=0x180 (k=6) -> d = -27576
-        assert_eq!(b.parents, Some((expected_p0, expected_p1 + 4)));
+        let expected_p0 = BLAS_VA - 27_584; // root box at off=0x100 (k=4), shift=4 - (-6896) = 6900 -> d = -27584
+        // Triangle leaf (`tri_id`) has `d = -27576 < 64` under negative `h56` and is skipped so
+        // static BLAS leaves never falsely touch a preceding 64 KiB tile.
+        assert_eq!(b.parents, Some((expected_p0, expected_p0 + 4)));
         assert_eq!(
             b.tiles,
             vec![(PREV_TILE, 2 * WALK_TILE)],
-            "preceding 64 KiB tile holding negative-offset parent pointers must be coalesced into tiles"
+            "preceding 64 KiB tile holding negative-offset box parent pointer must be coalesced into tiles"
         );
 
-        // Case 2: h56 = 0xFFFF_FF40 (-192 B) with h52 = 0x100: parent at BLAS_VA - 192 = BLAS_TILE + 0x40.
+        // Case 2: h56 = 0xFFFF_FF40 (-192 B) with h52 = 0x100: box parent at BLAS_VA - 192 = BLAS_TILE + 0x40.
         put(&mut blas_mem, 52, &[0x100, 0xFFFF_FF40]);
         let regions2 = vec![(TOP_VA, tlas_mem), (BLAS_VA, blas_mem)];
         let s2 = walk_scene(&mut read_regions(&regions2), TOP_VA, &Limits::default(), &mut |_| true);
         assert_eq!(s2.cut, None);
-        assert_eq!(s2.bottoms[0].parents, Some((BLAS_VA - 192, BLAS_VA - 192 + 8 + 4)));
+        assert_eq!(s2.bottoms[0].parents, Some((BLAS_VA - 192, BLAS_VA - 192 + 4)));
         assert_eq!(s2.bottoms[0].tiles, vec![(BLAS_TILE, WALK_TILE)]);
     }
 

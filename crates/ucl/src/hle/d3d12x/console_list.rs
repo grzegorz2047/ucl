@@ -65,6 +65,17 @@ pub enum Param {
     Table { at: u32 },
 }
 
+/// Kind of a root descriptor parameter (`RTS0` parameter type or runtime root setter).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum RootViewKind {
+    #[default]
+    Unknown = 0,
+    Cbv = 1,
+    Srv = 2,
+    Uav = 3,
+}
+
 /// Where a root signature's arguments go: all of them packed in order (`at`, `size` bytes);
 /// the first `inline` bytes of that are passed in user SGPRs (compute from s4, graphics
 /// stages from s8: `inline_gfx` bytes), the rest is the table.
@@ -139,8 +150,9 @@ const FIRST_SGPR_MS: usize = 16;
 /// layout instead of one of gigabytes, which every Set*RootSignature allocates.
 const MAX_ARGS: u32 = 4096;
 
-/// Layout from a serialized root signature: a DXBC container with RTS0 or a bare RTS0.
-pub fn layout_from_blob(blob: &[u8]) -> Option<Layout> {
+/// Layout and per-parameter descriptor kinds from a serialized root signature: a DXBC container
+/// with `RTS0` or a bare `RTS0`.
+pub fn layout_and_kinds_from_blob(blob: &[u8]) -> Option<(Layout, Vec<RootViewKind>)> {
     let rts0 = match crate::gpu::shader::container_parts(blob) {
         Some(parts) => {
             let p = parts.into_iter().find(|p| p.fourcc == "RTS0")?;
@@ -152,6 +164,7 @@ pub fn layout_from_blob(blob: &[u8]) -> Option<Layout> {
     let (n, poff) = (r(4)? as usize, r(8)? as usize);
     let flags = r(20).unwrap_or(0);
     let mut l = Layout { heaps: [CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED, SAMPLER_HEAP_DIRECTLY_INDEXED].map(|f| flags & f != 0), ..Default::default() };
+    let mut kinds = Vec::with_capacity(n);
     // the parameters go into user SGPRs in order while each fits whole; from the first one
     // that does not, the rest go to the table (packed from its start) – as the console's
     // compiler expects them (HANDOFF: root argument binding). Under FORCE_MEMORY_BASED_ABI every
@@ -160,10 +173,12 @@ pub fn layout_from_blob(blob: &[u8]) -> Option<Layout> {
     let (mut spilled, mut spilled_gfx, mut spilled_ms) = (force_mem, force_mem, force_mem);
     for k in 0..n {
         let (ty, pay) = (r(poff + 12 * k)?, r(poff + 12 * k + 8)? as usize);
-        let p = match ty {
-            1 => Param::Constants { at: l.size, count: r(pay + 8)? },
-            2..=4 => Param::Descriptor { at: l.size },
-            _ => Param::Table { at: l.size },
+        let (p, kind) = match ty {
+            1 => (Param::Constants { at: l.size, count: r(pay + 8)? }, RootViewKind::Unknown),
+            2 => (Param::Descriptor { at: l.size }, RootViewKind::Cbv),
+            3 => (Param::Descriptor { at: l.size }, RootViewKind::Srv),
+            4 => (Param::Descriptor { at: l.size }, RootViewKind::Uav),
+            _ => (Param::Table { at: l.size }, RootViewKind::Unknown),
         };
         let bytes = match p {
             Param::Constants { count, .. } => count.checked_mul(4)?,
@@ -186,14 +201,36 @@ pub fn layout_from_blob(blob: &[u8]) -> Option<Layout> {
         }
         l.size = size;
         l.params.push(p);
+        kinds.push(kind);
     }
-    Some(l)
+    Some((l, kinds))
+}
+
+/// Layout from a serialized root signature: a DXBC container with RTS0 or a bare RTS0.
+pub fn layout_from_blob(blob: &[u8]) -> Option<Layout> {
+    layout_and_kinds_from_blob(blob).map(|(l, _)| l)
 }
 
 /// The addresses of the root views (root CBV / SRV / UAV) among `args`, packed by `l`.
 pub(super) fn root_views<'a>(l: &'a Layout, args: &'a [u8]) -> impl Iterator<Item = u64> + 'a {
     l.params.iter().filter_map(move |p| match *p {
         Param::Descriptor { at } => args.get(at as usize..at as usize + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap())),
+        _ => None,
+    })
+}
+
+/// The `(slot, kind, va)` tuples of the root views (root CBV / SRV / UAV) among `args`, packed by `l`.
+pub(super) fn root_view_entries<'a>(
+    l: &'a Layout,
+    kinds: Option<&'a [RootViewKind]>,
+    args: &'a [u8],
+) -> impl Iterator<Item = (u32, RootViewKind, u64)> + 'a {
+    l.params.iter().enumerate().filter_map(move |(slot, p)| match *p {
+        Param::Descriptor { at } => args.get(at as usize..at as usize + 8).map(|b| {
+            let va = u64::from_le_bytes(b.try_into().unwrap());
+            let kind = kinds.and_then(|ks| ks.get(slot).copied()).unwrap_or(RootViewKind::Unknown);
+            (slot as u32, kind, va)
+        }),
         _ => None,
     })
 }
@@ -346,16 +383,22 @@ fn append_heaps(out: &mut [u32], mut idx: usize, l: &Layout, user_sgprs: Option<
 }
 
 static LAYOUTS: super::sharded::Sharded<Arc<Layout>> = super::sharded::Sharded::new();
+static LAYOUT_KINDS: super::sharded::Sharded<Arc<Vec<RootViewKind>>> = super::sharded::Sharded::new();
 
-/// A root signature was created from `blob`: remember its argument layout.
+/// A root signature was created from `blob`: remember its argument layout and descriptor kinds.
 pub fn note_root_signature(rs: usize, blob: &[u8]) {
-    if let Some(l) = layout_from_blob(blob) {
+    if let Some((l, kinds)) = layout_and_kinds_from_blob(blob) {
         LAYOUTS.insert(rs, Arc::new(l));
+        LAYOUT_KINDS.insert(rs, Arc::new(kinds));
     }
 }
 
 pub(super) fn layout_of(rs: usize) -> Option<Arc<Layout>> {
     LAYOUTS.get(rs)
+}
+
+pub(super) fn descriptor_kinds_of(rs: usize) -> Option<Arc<Vec<RootViewKind>>> {
+    LAYOUT_KINDS.get(rs)
 }
 
 /// Both are the layout of the same root signature object (not merely of one at the same
@@ -662,6 +705,10 @@ unsafe extern "system" fn cl_set_root_constants(this: *mut c_void, i: u32, n: u3
 unsafe extern "system" fn cl_set_root_descriptor(this: *mut c_void, i: u32, va: u64) {
     push(this as usize, &[header(i as usize), va as u32, (va >> 32) as u32]);
 }
+unsafe extern "system" fn cl_set_root_uav(this: *mut c_void, i: u32, va: u64) {
+    super::sparse::note_gpu_write_range(va as usize, 1);
+    cl_set_root_descriptor(this, i, va);
+}
 /// #32 SetDescriptorHeaps(n, heaps)
 unsafe extern "system" fn cl_set_descriptor_heaps(this: *mut c_void, n: u32, heaps: *const usize) {
     let mut w = vec![HEAPS_MARKER, n];
@@ -774,7 +821,7 @@ fn list_vtable() -> usize {
             (39, cl_set_root_constants as usize),
             (41, cl_set_root_descriptor as usize),
             (43, cl_set_root_descriptor as usize),
-            (45, cl_set_root_descriptor as usize),
+            (45, cl_set_root_uav as usize),
             (146, cl_barrier as usize),
             (148, cl_allocate_upload_memory as usize),
         ] {
@@ -972,6 +1019,7 @@ pub unsafe fn close(obj: *mut c_void) -> Result<Translation, String> {
     };
     let mut out = Translation::default();
     let mut layout: Option<Arc<Layout>> = None;
+    let mut layout_kinds: Option<Arc<Vec<RootViewKind>>> = None;
     let mut table: Vec<u8> = Vec::new();
     let mut pso: Option<*const ConsolePso> = None;
     // tracked PC descriptor heaps bound on `list` (for `heap_windows` + `SAMPLER_HEAP_DIRECTLY_INDEXED`)
@@ -992,10 +1040,12 @@ pub unsafe fn close(obj: *mut c_void) -> Result<Translation, String> {
             } else if w0 == RS_MARKER {
                 let r = get(2) as usize | (get(3) as usize) << 32;
                 let new = layout_of(r);
+                let new_kinds = descriptor_kinds_of(r);
                 if !same_layout(&layout, &new) {
                     table = vec![0u8; new.as_ref().map_or(0, |l| l.size as usize)];
                 }
                 layout = new;
+                layout_kinds = new_kinds;
                 at += 4;
             } else if w0 == HEAPS_MARKER {
                 let n = get(1) as usize;
@@ -1152,7 +1202,12 @@ pub unsafe fn close(obj: *mut c_void) -> Result<Translation, String> {
                         let user_sgprs = super::real::pso_user_sgprs_exact(real);
                         // (the list is submitted after this: its root views in a GPU view get their tiles there)
                         super::bind::check_root_views(layout.as_deref(), &table, super::va_checks::Site::TranslatedRootConsoleList, st.pc, real);
-                        super::bind::want_root_views(layout.as_deref(), &table, super::gpu_view_demand::Path::RootView);
+                        super::bind::want_root_views_with_kinds(
+                            layout.as_deref(),
+                            layout_kinds.as_deref().map(Vec::as_slice),
+                            &table,
+                            super::gpu_view_demand::Path::RootView,
+                        );
                         let inline = layout.as_ref().map_or(0, |l| inline_for(l, user_sgprs) as usize).min(table.len());
                         let table_at = uma_copy(st, &table[inline..]).ok_or("UMA: argument table")?;
                         let mut io = match layout.as_ref() {

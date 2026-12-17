@@ -631,3 +631,429 @@ fn a_tile_refused_for_want_of_video_memory_gets_it_later() {
         assert!(v.s.mapped[&w].sent.iter().all(|p| p.is_some()), "what the CPU view held went up");
     }
 }
+
+/// Standalone D3D12 reserved-resource test: creates a 128 KiB reserved buffer with tile 0 mapped
+/// and tile 1 unmapped (`NULL`), executes a minimal compute UAV write to both tile 0 and tile 1,
+/// then maps tile 1 to a fresh zeroed heap tile and reads back both tiles to verify tile 0 keeps
+/// the written pattern while tile 1 silently dropped the unmapped UAV write.
+#[test]
+fn reserved_buffer_unmapped_tile_drops_compute_uav_write_while_mapped_tile_keeps_it() {
+    let Ok(dev) = crate::gpu::recomp::runner::device() else {
+        return crate::gpu::recomp::runner::skip_test("no D3D12 device");
+    };
+    const HLSL: &str = "\
+RWByteAddressBuffer dst : register(u0);
+[numthreads(1, 1, 1)]
+void main() {
+    dst.Store(0, 0x13572468u);
+    dst.Store(4, 0xCAFEBABEu);
+    dst.Store(65536, 0x13572468u);
+    dst.Store(65540, 0xCAFEBABEu);
+}
+";
+    let Ok(dxil) = crate::gpu::recomp::dxc::compile(HLSL, "main", "cs_6_6", &[]) else {
+        return crate::gpu::recomp::runner::skip_test("DXC unavailable");
+    };
+
+    unsafe {
+        let mut reserved: Option<ID3D12Resource> = None;
+        if dev
+            .CreateReservedResource(
+                &buffer_desc(2 * TILE as u64),
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut reserved,
+            )
+            .is_err()
+        {
+            return crate::gpu::recomp::runner::skip_test("no reserved buffers");
+        }
+        let reserved = reserved.expect("reserved buffer");
+
+        let heap_desc = D3D12_HEAP_DESC {
+            SizeInBytes: 2 * TILE as u64,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES | D3D12_HEAP_FLAG_DENY_NON_RT_DS_TEXTURES,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        dev.CreateHeap(&heap_desc, &mut heap).expect("default heap");
+        let heap = heap.expect("heap");
+
+        let queue: ID3D12CommandQueue = dev
+            .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            })
+            .expect("queue");
+        let alloc: ID3D12CommandAllocator =
+            dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("alloc");
+        let list: ID3D12GraphicsCommandList = dev
+            .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None::<&ID3D12PipelineState>)
+            .expect("list");
+        let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("fence");
+
+        let param = D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 0, RegisterSpace: 0 },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        };
+        let rs_desc = D3D12_ROOT_SIGNATURE_DESC {
+            NumParameters: 1,
+            pParameters: &param,
+            NumStaticSamplers: 0,
+            pStaticSamplers: std::ptr::null(),
+            Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+        };
+        let mut ser = None;
+        D3D12SerializeRootSignature(&rs_desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut ser, None)
+            .expect("serialize RS");
+        let ser = ser.expect("serialized RS");
+        let rs: ID3D12RootSignature = dev
+            .CreateRootSignature(
+                0,
+                std::slice::from_raw_parts(ser.GetBufferPointer() as *const u8, ser.GetBufferSize()),
+            )
+            .expect("CreateRootSignature");
+
+        let mut cdesc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::ManuallyDrop::new(Some(rs.clone())),
+            CS: D3D12_SHADER_BYTECODE {
+                pShaderBytecode: dxil.as_ptr() as *const c_void,
+                BytecodeLength: dxil.len(),
+            },
+            ..Default::default()
+        };
+        let pso_res: Result<ID3D12PipelineState, _> = dev.CreateComputePipelineState(&cdesc);
+        std::mem::ManuallyDrop::drop(&mut cdesc.pRootSignature);
+        let pso = pso_res.expect("CreateComputePipelineState");
+
+        // Map tile 0 -> heap tile 0; leave tile 1 explicitly unmapped (`NULL`).
+        let coord0 = D3D12_TILED_RESOURCE_COORDINATE { X: 0, ..Default::default() };
+        let coord1 = D3D12_TILED_RESOURCE_COORDINATE { X: 1, ..Default::default() };
+        let one_tile = D3D12_TILE_REGION_SIZE { NumTiles: 1, UseBox: false.into(), ..Default::default() };
+        let count1 = 1u32;
+        let off0 = 0u32;
+        let off1 = 1u32;
+        let flag_none = D3D12_TILE_RANGE_FLAG_NONE;
+        let flag_null = D3D12_TILE_RANGE_FLAG_NULL;
+        queue.UpdateTileMappings(
+            &reserved,
+            1,
+            Some(&coord0),
+            Some(&one_tile),
+            &heap,
+            1,
+            Some(&flag_none),
+            Some(&off0),
+            Some(&count1),
+            D3D12_TILE_MAPPING_FLAG_NONE,
+        );
+        queue.UpdateTileMappings(
+            &reserved,
+            1,
+            Some(&coord1),
+            Some(&one_tile),
+            None::<&ID3D12Heap>,
+            1,
+            Some(&flag_null),
+            None,
+            Some(&count1),
+            D3D12_TILE_MAPPING_FLAG_NONE,
+        );
+
+        // Execute compute shader writing both tile 0 (offset 0) and tile 1 (offset 65536).
+        list.SetComputeRootSignature(&rs);
+        list.SetPipelineState(&pso);
+        list.SetComputeRootUnorderedAccessView(0, reserved.GetGPUVirtualAddress());
+        list.Dispatch(1, 1, 1);
+        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                    pResource: std::mem::ManuallyDrop::new(None),
+                }),
+            },
+        }]);
+        list.Close().expect("close dispatch list");
+        let cmd: ID3D12CommandList = list.cast().expect("cast list");
+        queue.ExecuteCommandLists(&[Some(cmd)]);
+        queue.Signal(&fence, 1).expect("signal 1");
+        crate::gpu::fence::wait(&fence, 1, &dev, None, 5000).expect("wait dispatch");
+
+        // Now map tile 1 to fresh zeroed heap tile 1 and read back both tiles.
+        queue.UpdateTileMappings(
+            &reserved,
+            1,
+            Some(&coord1),
+            Some(&one_tile),
+            &heap,
+            1,
+            Some(&flag_none),
+            Some(&off1),
+            Some(&count1),
+            D3D12_TILE_MAPPING_FLAG_NONE,
+        );
+
+        let mut rb_desc = buffer_desc(2 * TILE as u64);
+        rb_desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+        let mut readback: Option<ID3D12Resource> = None;
+        dev.CreateCommittedResource(
+            &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+            D3D12_HEAP_FLAG_NONE,
+            &rb_desc,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            None,
+            &mut readback,
+        )
+        .expect("readback buffer");
+        let readback = readback.expect("readback");
+
+        alloc.Reset().expect("reset alloc");
+        list.Reset(&alloc, None::<&ID3D12PipelineState>).expect("reset list");
+        list.CopyBufferRegion(&readback, 0, &reserved, 0, 2 * TILE as u64);
+        list.Close().expect("close readback list");
+        let cmd2: ID3D12CommandList = list.cast().expect("cast list 2");
+        queue.ExecuteCommandLists(&[Some(cmd2)]);
+        queue.Signal(&fence, 2).expect("signal 2");
+        crate::gpu::fence::wait(&fence, 2, &dev, None, 5000).expect("wait readback");
+
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        readback.Map(0, None, Some(&mut ptr)).expect("map readback");
+        let words = std::slice::from_raw_parts(ptr as *const u32, (2 * TILE) / 4);
+        let tile1_base = TILE / 4;
+        assert_eq!(words[0], 0x1357_2468, "mapped tile 0 must retain written pattern dword 0");
+        assert_eq!(words[1], 0xCAFE_BABE, "mapped tile 0 must retain written pattern dword 1");
+        assert_eq!(words[tile1_base], 0, "unmapped tile 1 must drop compute UAV write dword 0");
+        assert_eq!(words[tile1_base + 1], 0, "unmapped tile 1 must drop compute UAV write dword 1");
+        readback.Unmap(0, None);
+    }
+}
+
+/// Verifies always-on `gpu_written_refills` telemetry (first-map after unmapped write, cap-evict
+/// reload, and mirror fill) and opt-in `UCL_GPU_WRITTEN_MIRROR_PIN=1` behavior (pin before submit,
+/// commit on success, rollback on failure, eviction protection, partial-tile neighbor preservation,
+/// stale CPU refill prevention, and clean generation retirement).
+#[test]
+fn gpu_written_mirror_refill_telemetry_pin_eviction_rollback_and_retirement() {
+    struct PinEnvGuard(Option<bool>);
+    impl Drop for PinEnvGuard {
+        fn drop(&mut self) {
+            TEST_GPU_WRITTEN_MIRROR_PIN_OVERRIDE.with(|c| c.set(self.0));
+        }
+    }
+
+    assert!(!parse_gpu_written_mirror_pin_enabled(None));
+    assert!(!parse_gpu_written_mirror_pin_enabled(Some("0")));
+    assert!(parse_gpu_written_mirror_pin_enabled(Some("1")));
+
+    unsafe {
+        let _guard = PinEnvGuard(TEST_GPU_WRITTEN_MIRROR_PIN_OVERRIDE.with(|c| c.replace(Some(false))));
+        assert!(!gpu_written_mirror_pin_enabled());
+
+        let Some(mut v) = Views::new(109) else {
+            return crate::gpu::recomp::runner::skip_test("no reserved buffers");
+        };
+        let (w, c) = (v.w, v.c);
+        v.commit(0, 3);
+        v.write(0, 3, 71);
+
+        // 1. Default-OFF: Submit #1 maps tile 0 and records UAV write over tiles 0 and 1 (tile 1
+        //    is unmapped on submit #1). First-map on writing submit #1 does NOT count as a refill.
+        v.s.asks.push(w);
+        let title = v.title.clone();
+        let (out1, _) = v.s.before_execute_on_uma_with_writes(&title, &[], PAGE, None, &[(w, 2 * TILE)], &[]);
+        assert_eq!(out1, PreparationOutcome::Ready);
+        assert_eq!(v.s.free.mirror_gpu_writes.gpu_written_refills, 0);
+        assert!(v.s.free.mirror_gpu_writes.seen_gpu_written.contains(&w));
+        assert!(v.s.free.mirror_gpu_writes.seen_gpu_written.contains(&(w + TILE)));
+        assert!(v.s.free.mirror_gpu_writes.pinned_committed.is_empty(), "default OFF must not pin");
+        assert_eq!(v.s.free.mirror_gpu_writes.uav_tiles_requested, 2);
+        assert_eq!(v.s.free.mirror_gpu_writes.uav_tiles_mapped, 1);
+        assert_eq!(v.s.free.mirror_gpu_writes.uav_tiles_filled, 1);
+        assert_eq!(v.s.free.mirror_gpu_writes.uav_tiles_ordered, 1);
+
+        // First-map of previously GPU-written unmapped tile 1 increments `gpu_written_refills`.
+        v.s.asks.push(w + TILE);
+        let (out2, _) = v.s.before_execute_on_uma_with_writes(&title, &[], PAGE, None, &[], &[]);
+        assert_eq!(out2, PreparationOutcome::Ready);
+        assert_eq!(v.s.free.mirror_gpu_writes.gpu_written_refills, 1, "first-map after unmapped write must count");
+
+        // Cap eviction under default-OFF evicts cold tile 0; reloading it counts `gpu_written_refills`.
+        v.s.wait_for(v.s.value);
+        v.s.diag.submits += 4;
+        v.s.view_mirror_cap = 1;
+        v.s.asks.push(w + 2 * TILE);
+        let _ = v.s.before_execute_on_uma_with_writes(&title, &[], PAGE, None, &[], &[]);
+        assert!(!v.s.mapped.contains_key(&w), "default-OFF must allow cold cap eviction of tile 0");
+        v.s.view_mirror_cap = 0;
+        v.s.asks.push(w);
+        let _ = v.s.before_execute_on_uma_with_writes(&title, &[], PAGE, None, &[], &[]);
+        assert_eq!(v.s.free.mirror_gpu_writes.gpu_written_refills, 2, "cap-evict reload must count");
+
+        // 2. Opt-in `UCL_GPU_WRITTEN_MIRROR_PIN=1`:
+        TEST_GPU_WRITTEN_MIRROR_PIN_OVERRIDE.with(|c| c.set(Some(true)));
+        assert!(gpu_written_mirror_pin_enabled());
+
+        // Rollback on submit failure (`uploads_ordered = false` -> `ExecutedUntracked`):
+        v.s.free.mirror_gpu_writes.retire_tile(w + 2 * TILE);
+        v.s.mapped.get_mut(&(w + 2 * TILE)).unwrap().gpu_written = false;
+        v.s.uploads_ordered = false;
+        let (fail_out, _) = v.s.before_execute_on_uma_with_writes(
+            &title,
+            &[],
+            PAGE,
+            None,
+            &[(w + 2 * TILE, TILE)],
+            &[],
+        );
+        assert_eq!(fail_out, PreparationOutcome::ExecutedUntracked);
+        assert!(
+            !v.s.free.mirror_gpu_writes.is_pinned(w + 2 * TILE),
+            "failed submit must roll back staged GPU-written pin"
+        );
+        assert!(
+            !v.s.free.mirror_gpu_writes.seen_gpu_written.contains(&(w + 2 * TILE)),
+            "failed submit must roll back seen_gpu_written"
+        );
+        assert!(
+            !v.s.mapped[&(w + 2 * TILE)].gpu_written,
+            "failed submit must roll back TileEntry::gpu_written"
+        );
+        v.s.uploads_ordered = true;
+
+        // Commit pin on Ready submit for tile 0 and verify cold-cap eviction skips it.
+        let (pin_out, _) = v.s.before_execute_on_uma_with_writes(&title, &[], PAGE, None, &[(w, TILE)], &[]);
+        assert_eq!(pin_out, PreparationOutcome::Ready);
+        assert!(v.s.free.mirror_gpu_writes.pinned_committed.contains_key(&w));
+        assert!(v.s.free.mirror_gpu_writes.pinned_staged.is_empty());
+
+        v.s.wait_for(v.s.value);
+        v.s.diag.submits += 4;
+        v.s.view_mirror_cap = 1;
+        let _ = v.s.evict_cold_mirrors_to_cap(v.s.value);
+        assert!(v.s.mapped.contains_key(&w), "pinned GPU-written mirror tile must resist cold cap eviction");
+        assert!(!v.s.mapped.contains_key(&(w + 2 * TILE)), "unpinned cold mirror tile must still evict");
+        v.s.view_mirror_cap = 0;
+
+        // Stale whole-tile CPU refill prevention + partial-tile neighbor preservation:
+        // Simulate GPU modifying dword 0 of tile 0 directly on the GPU, then CPU mutating a
+        // partial-tile neighbor at page 2 (`c + 2 * PAGE`) while stale bytes remain at page 0.
+        let mut up: Option<ID3D12Resource> = None;
+        let mut d = buffer_desc(256);
+        d.Flags = D3D12_RESOURCE_FLAG_NONE;
+        v.dev
+            .CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &d,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                None,
+                &mut up,
+            )
+            .expect("upload");
+        let up = up.expect("upload");
+        let mut p: *mut c_void = std::ptr::null_mut();
+        up.Map(0, None, Some(&mut p)).expect("Map");
+        *(p as *mut u32) = 0x55AA_9966;
+        let alloc: ID3D12CommandAllocator = v.dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("alloc");
+        let list: ID3D12GraphicsCommandList =
+            v.dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).expect("list");
+        list.CopyBufferRegion(&v.buf, 0, &up, 0, 256);
+        list.Close().expect("close");
+        title.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>().unwrap())]);
+        let f: ID3D12Fence = v.dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("fence");
+        title.Signal(&f, 1).expect("signal");
+        crate::gpu::fence::wait(&f, 1, &v.dev, None, 5000).expect("wait gpu write");
+
+        // CPU updates neighbor page 2 while stale CPU bytes remain at page 0; clear `sent[0]` and
+        // push `w` into `v.s.fill` so an unguarded refill WOULD clobber page 0 with stale CPU bytes.
+        *((c + 2 * PAGE) as *mut u32) = 0x7788_1122;
+        v.s.mapped.get_mut(&w).unwrap().sent[0] = None;
+        v.s.fill.push(w);
+        let prevented_before = v.s.free.mirror_gpu_writes.gpu_written_refills_prevented;
+        let (out_keep, _) = v.s.before_execute_on_uma_with_writes(&title, &[c + 2 * PAGE], PAGE, None, &[], &[]);
+        assert_eq!(out_keep, PreparationOutcome::Ready);
+        assert_eq!(
+            v.s.free.mirror_gpu_writes.gpu_written_refills_prevented,
+            prevented_before + 1,
+            "pinned GPU-written mirror tile must suppress stale whole-tile CPU refill"
+        );
+        v.s.wait_for(v.s.value);
+        let buf = v.buf.clone();
+        let gpu_tile0 = v.gpu_bytes(&buf, 0, TILE);
+        let gpu_word0 = u32::from_le_bytes(gpu_tile0[0..4].try_into().unwrap());
+        let gpu_neighbor = u32::from_le_bytes(gpu_tile0[2 * PAGE..2 * PAGE + 4].try_into().unwrap());
+        assert_eq!(gpu_word0, 0x55AA_9966, "GPU-written data at page 0 must survive without stale CPU overwrite");
+        assert_eq!(gpu_neighbor, 0x7788_1122, "partial-tile neighbor CPU write at page 2 must still reach GPU");
+
+        // Generation retirement (`source_decommitted_in` whole tile) cleanly clears pin and seen mark.
+        v.s.source_decommitted_in(c, TILE);
+        assert!(!v.s.free.mirror_gpu_writes.is_pinned(w), "whole-tile decommit must unpin");
+        assert!(!v.s.free.mirror_gpu_writes.seen_gpu_written.contains(&w), "whole-tile decommit must clear seen mark");
+    }
+}
+
+/// Verifies Direct-L0 mirror allocation (`UCL_SPARSE_L0_MIGRATE=1`, default OFF): allocates cold
+/// non-GPU-written `MirrorForce::Asked` tiles in `L0` under local pressure + host headroom while
+/// keeping default-OFF, `MirrorForce::Buffer`, and GPU-written tiles strictly in `L1`.
+#[test]
+fn direct_l0_mirror_allocation_gated_and_excludes_buffers_and_gpu_written() {
+    struct L0EnvGuard {
+        prev_l0: Option<bool>,
+        prev_allow: bool,
+    }
+    impl Drop for L0EnvGuard {
+        fn drop(&mut self) {
+            TEST_SPARSE_L0_MIGRATE_OVERRIDE.with(|c| c.set(self.prev_l0));
+            TEST_ALLOW_L0_MIGRATE_HEAP.with(|c| c.set(self.prev_allow));
+        }
+    }
+
+    unsafe {
+        let _guard = L0EnvGuard {
+            prev_l0: TEST_SPARSE_L0_MIGRATE_OVERRIDE.with(|c| c.replace(Some(false))),
+            prev_allow: TEST_ALLOW_L0_MIGRATE_HEAP.with(|c| c.replace(true)),
+        };
+        let _pressure = crate::hle::d3d12x::vram::set_test_local_pressure(true);
+
+        let Some(mut v) = Views::new(113) else {
+            return crate::gpu::recomp::runner::skip_test("no reserved buffers");
+        };
+        let w = v.w;
+        v.commit(0, 4);
+        v.write(0, 4, 83);
+
+        // 1. Default-OFF (`UCL_SPARSE_L0_MIGRATE=0`): `MirrorForce::Asked` allocates in L1.
+        v.s.asks.push(w);
+        v.submit(&[]);
+        let p0 = v.s.mapped[&w].pool.0 as usize;
+        assert!(v.s.free.is_l1(p0), "default-OFF must allocate mirror tile in L1");
+        assert_eq!(v.s.free.direct_l0_mirror_tiles, 0);
+
+        // 2. Opt-in ON (`UCL_SPARSE_L0_MIGRATE=1`) under pressure: cold `MirrorForce::Asked`
+        //    allocates directly in L0.
+        TEST_SPARSE_L0_MIGRATE_OVERRIDE.with(|c| c.set(Some(true)));
+        v.s.asks.push(w + TILE);
+        v.submit(&[]);
+        let p1 = v.s.mapped[&(w + TILE)].pool.0 as usize;
+        assert!(v.s.free.is_l0(p1), "opt-in Direct-L0 must place cold MirrorForce::Asked tile in L0");
+        assert_eq!(v.s.free.direct_l0_mirror_tiles, 1);
+
+        // 3. `MirrorForce::Buffer` (`buffer_tiles`) stays strictly in L1.
+        let buf_tiles = v.s.buffer_tiles(w + 2 * TILE, TILE);
+        assert_eq!(buf_tiles.len(), 1);
+        let p2 = buf_tiles[0].1 .0 as usize;
+        assert!(v.s.free.is_l1(p2), "placed buffer mirror tile must stay in L1");
+
+        // 4. Previously GPU-written mirror tile stays strictly in L1 even for `MirrorForce::Asked`.
+        v.s.free.mirror_gpu_writes.seen_gpu_written.insert(w + 3 * TILE);
+        v.s.asks.push(w + 3 * TILE);
+        v.submit(&[]);
+        let p3 = v.s.mapped[&(w + 3 * TILE)].pool.0 as usize;
+        assert!(v.s.free.is_l1(p3), "GPU-written mirror tile must stay in L1");
+    }
+}

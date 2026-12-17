@@ -511,6 +511,7 @@ impl State {
             return 0;
         }
         let min_protected_submit = self.diag.submits.saturating_sub(1);
+        let pin_gpu_written = gpu_written_mirror_pin_enabled();
         let mut active_set: FxHashSet<usize> = FxHashSet::default();
         active_set.reserve(self.fill.len() + self.pending.len());
         active_set.extend(self.fill.iter().copied());
@@ -531,6 +532,7 @@ impl State {
                     || self.aliased_tiles.contains_key(&e.pool)
                     || self.is_view_live_or_leaving(w)
                     || active_set.contains(&w)
+                    || (pin_gpu_written && self.free.mirror_gpu_writes.is_pinned(w))
                 {
                     return None;
                 }
@@ -644,7 +646,26 @@ impl State {
             )
             || !self.retired.is_empty();
         let wait = mirror_tile_must_wait(force, at_cap, self.short_of_memory(), at_hand);
-        let got = if wait { None } else { self.take_tile() };
+        let try_direct_l0 = !wait
+            && sparse_l0_migrate_enabled()
+            && matches!(force, MirrorForce::Asked)
+            && (super::super::vram::local_pressure_active()
+                || super::super::vram::local_over_budget_active())
+            && !self.free.mirror_gpu_writes.is_gpu_written_or_pinned(w)
+            && self.l0_host_headroom_ok();
+        let got = if wait {
+            None
+        } else if try_direct_l0 {
+            if let Some((tile, reused)) = self.take_l0_tile_for_mirror(true) {
+                self.free.direct_l0_mirror_tiles += 1;
+                crate::ram_telemetry::note_l0_spill_bytes(TILE as u64);
+                Some((tile, reused))
+            } else {
+                self.take_tile()
+            }
+        } else {
+            self.take_tile()
+        };
         let Some((tile, reused)) = got else {
             if !wait {
                 self.no_memory = Some(std::time::Instant::now());
@@ -974,10 +995,16 @@ impl State {
                 e.bump_sent_rev();
             }
             Some(_) => {
+                self.free.mirror_gpu_writes.retire_tile(w);
                 self.park(w);
                 self.later.push_back((w, to));
             }
-            None => self.later.push_back((w, to)),
+            None => {
+                if !whole {
+                    self.free.mirror_gpu_writes.retire_tile(w);
+                }
+                self.later.push_back((w, to));
+            }
         }
     }
 
@@ -1011,6 +1038,7 @@ impl State {
             }
             let pinned = self.mapped.get(&g).is_some_and(|e| self.pinned.contains_key(&e.pool));
             let had_view = self.in_live_or_again(g);
+            self.free.mirror_gpu_writes.retire_tile(g);
             self.unlink_kept(g);
             self.park(g);
             if pinned {
@@ -1248,6 +1276,7 @@ impl State {
                 // (mapped or refused) even though `mirror_src` stays; a partial decommit leaves
                 // neighbouring pages' immediates valid.
                 if whole_tile {
+                    self.free.mirror_gpu_writes.retire_tile(w);
                     self.link_epoch += 1;
                     self.mirror_link_epoch.insert(w, self.link_epoch);
                     self.refused.remove(&w);
@@ -1284,8 +1313,10 @@ impl State {
         let touches = |x: usize| x < end && x + TILE > a;
         let gone: Vec<usize> = self.mirror_src.iter().filter(|&(&w, &c)| touches(w) || touches(c)).map(|(&w, _)| w).collect();
         for w in gone {
+            self.free.mirror_gpu_writes.retire_tile(w);
             self.drop_mirror(w);
         }
+        self.free.mirror_gpu_writes.retire_range(a, end);
         self.asks.retain(|&w| {
             let keep = !touches(w) && !mirror_source_tile(w).is_some_and(touches);
             if !keep {

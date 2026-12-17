@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex, Weak};
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D12::*;
 
-use super::console_list::{self, Layout, Param};
+use super::console_list::{self, Layout, Param, RootViewKind};
 use crate::gpu::recomp::pso::TwoPassDraw;
 
 const INLINE_ROOT_CONSTANTS: usize = 16;
@@ -464,6 +464,59 @@ pub(super) struct CachedPcRootState {
     pub(super) windows_valid: bool,
 }
 
+/// Per-slot runtime root descriptor kind overrides (`0..64` inline, overflow in `Vec`),
+/// preserving `(slot, kind)` across root updates and mid-list splits even when `RTS0` metadata
+/// is unavailable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RootSlotKinds {
+    inline: [u8; 64],
+    overflow: Vec<(u32, RootViewKind)>,
+}
+
+impl Default for RootSlotKinds {
+    fn default() -> Self {
+        Self { inline: [0; 64], overflow: Vec::new() }
+    }
+}
+
+impl RootSlotKinds {
+    #[inline]
+    fn clear(&mut self) {
+        self.inline.fill(0);
+        self.overflow.clear();
+    }
+
+    #[inline]
+    fn decode(v: u8) -> RootViewKind {
+        match v {
+            1 => RootViewKind::Cbv,
+            2 => RootViewKind::Srv,
+            3 => RootViewKind::Uav,
+            _ => RootViewKind::Unknown,
+        }
+    }
+
+    #[inline]
+    fn get(&self, slot: u32) -> RootViewKind {
+        if slot < 64 {
+            Self::decode(self.inline[slot as usize])
+        } else {
+            self.overflow.iter().find(|&&(s, _)| s == slot).map_or(RootViewKind::Unknown, |&(_, k)| k)
+        }
+    }
+
+    #[inline]
+    fn set(&mut self, slot: u32, kind: RootViewKind) {
+        if slot < 64 {
+            self.inline[slot as usize] = kind as u8;
+        } else if let Some(entry) = self.overflow.iter_mut().find(|(s, _)| *s == slot) {
+            entry.1 = kind;
+        } else if kind != RootViewKind::Unknown {
+            self.overflow.push((slot, kind));
+        }
+    }
+}
+
 #[derive(Default)]
 struct State {
     // Per physical recording. No resource address survives Reset or a recording split.
@@ -471,9 +524,13 @@ struct State {
     root_uavs: u64,
     indirect_inputs: Vec<(u64, u8)>,
     layout: Option<Arc<Layout>>,
+    layout_kinds: Option<Arc<Vec<RootViewKind>>>,
+    slot_kinds: RootSlotKinds,
     args: Vec<u8>,
     /// the graphics root signature's layout and arguments
     layout_gfx: Option<Arc<Layout>>,
+    layout_kinds_gfx: Option<Arc<Vec<RootViewKind>>>,
+    slot_kinds_gfx: RootSlotKinds,
     args_gfx: Vec<u8>,
     /// the title's graphics root signature (a PC object), bound before a draw with an
     /// untranslated pipeline – created with it – since SetGraphicsRootSignature binds nothing
@@ -637,8 +694,12 @@ fn install_reset(
         s.pso = initial_pso;
         let old_resolution = std::mem::replace(&mut s.resolution, resolution);
         s.layout = None;
+        s.layout_kinds = None;
+        s.slot_kinds.clear();
         s.args.clear();
         s.layout_gfx = None;
+        s.layout_kinds_gfx = None;
+        s.slot_kinds_gfx.clear();
         s.args_gfx.clear();
         s.rs_gfx = 0;
         s.pc_gfx_ops.clear();
@@ -714,7 +775,46 @@ impl State {
         self.cached_res_at = 0;
     }
 
+    #[inline]
+    fn effective_root_kind(&self, gfx: bool, slot: u32) -> RootViewKind {
+        let runtime = if gfx { self.slot_kinds_gfx.get(slot) } else { self.slot_kinds.get(slot) };
+        if runtime != RootViewKind::Unknown {
+            return runtime;
+        }
+        let from_layout = if gfx { &self.layout_kinds_gfx } else { &self.layout_kinds };
+        if let Some(k) = from_layout.as_deref().and_then(|ks| ks.get(slot as usize).copied()) {
+            if k != RootViewKind::Unknown {
+                return k;
+            }
+        }
+        if !gfx && slot < 64 && (self.root_uavs & (1u64 << slot)) != 0 {
+            return RootViewKind::Uav;
+        }
+        RootViewKind::Unknown
+    }
+
     fn put_arg_bytes(&mut self, gfx: bool, i: u32, offset: u32, bytes: &[u8]) {
+        self.put_arg_bytes_with_kind(gfx, i, offset, bytes, None);
+    }
+
+    fn put_arg_bytes_with_kind(
+        &mut self,
+        gfx: bool,
+        i: u32,
+        offset: u32,
+        bytes: &[u8],
+        kind: Option<RootViewKind>,
+    ) {
+        let old_kind = self.effective_root_kind(gfx, i);
+        if let Some(k) = kind {
+            if gfx {
+                self.slot_kinds_gfx.set(i, k);
+            } else {
+                self.slot_kinds.set(i, k);
+            }
+        }
+        let new_kind = self.effective_root_kind(gfx, i);
+        let kind_changed = old_kind != new_kind;
         let (layout, args) = if gfx { (&self.layout_gfx, &mut self.args_gfx) } else { (&self.layout, &mut self.args) };
         let Some((at, limit, is_descriptor)) = layout.as_ref().and_then(|l| l.params.get(i as usize)).and_then(|p| match *p {
             Param::Constants { at, count } => {
@@ -735,9 +835,19 @@ impl State {
             if let Some(t) = args.get_mut(at..write_end) {
                 let src = &bytes[..write_end - at];
                 if t == src {
+                    if is_descriptor && kind_changed {
+                        if gfx {
+                            self.cached_want_gfx.mark_slot_dirty(i);
+                        } else {
+                            self.cached_want = None;
+                        }
+                    }
                     return;
                 }
+                let is_uav = old_kind == RootViewKind::Uav || new_kind == RootViewKind::Uav;
                 let keep_want = if is_descriptor
+                    && !is_uav
+                    && !kind_changed
                     && src.len() == 8
                     && t.len() == 8
                     && !super::gpu_view_demand::has_reach_override()
@@ -872,8 +982,12 @@ fn install_clear_state(
         s.pso = pso;
         let old_resolution = std::mem::replace(&mut s.resolution, resolution);
         s.layout = None;
+        s.layout_kinds = None;
+        s.slot_kinds.clear();
         s.args.clear();
         s.layout_gfx = None;
+        s.layout_kinds_gfx = None;
+        s.slot_kinds_gfx.clear();
         s.args_gfx.clear();
         s.rs_gfx = 0;
         s.pc_gfx_ops.clear();
@@ -892,8 +1006,12 @@ pub(super) struct PreparedSplit {
     root_uavs: u64,
     allocator: usize,
     layout: Option<Arc<Layout>>,
+    layout_kinds: Option<Arc<Vec<RootViewKind>>>,
+    slot_kinds: RootSlotKinds,
     args: Vec<u8>,
     layout_gfx: Option<Arc<Layout>>,
+    layout_kinds_gfx: Option<Arc<Vec<RootViewKind>>>,
+    slot_kinds_gfx: RootSlotKinds,
     args_gfx: Vec<u8>,
     rs_gfx: usize,
     pc_gfx_ops: PcGfxOps,
@@ -934,9 +1052,40 @@ pub(super) fn initial_pipeline(list: *mut c_void) -> (usize, Option<super::pso_a
 /// allocates and retires, before the split commits (`install_prepared_split` stores it).
 pub(super) fn prepare_split(from: *mut c_void, to: *mut c_void, allocator: usize) -> PreparedSplit {
     let backing = native_backing(to, allocator);
-    let (layout, args, layout_gfx, args_gfx, rs_gfx, pc_gfx_ops, pso, resolution, heaps, root_uavs, quad_sample_mask_inv) = with(from, |s| {
-        (s.layout.clone(), s.args.clone(), s.layout_gfx.clone(), s.args_gfx.clone(), s.rs_gfx, s.pc_gfx_ops.clone(), s.pso,
-            s.resolution.clone(), s.heaps, s.root_uavs, s.quad_sample_mask_inv)
+    let (
+        layout,
+        layout_kinds,
+        slot_kinds,
+        args,
+        layout_gfx,
+        layout_kinds_gfx,
+        slot_kinds_gfx,
+        args_gfx,
+        rs_gfx,
+        pc_gfx_ops,
+        pso,
+        resolution,
+        heaps,
+        root_uavs,
+        quad_sample_mask_inv,
+    ) = with(from, |s| {
+        (
+            s.layout.clone(),
+            s.layout_kinds.clone(),
+            s.slot_kinds.clone(),
+            s.args.clone(),
+            s.layout_gfx.clone(),
+            s.layout_kinds_gfx.clone(),
+            s.slot_kinds_gfx.clone(),
+            s.args_gfx.clone(),
+            s.rs_gfx,
+            s.pc_gfx_ops.clone(),
+            s.pso,
+            s.resolution.clone(),
+            s.heaps,
+            s.root_uavs,
+            s.quad_sample_mask_inv,
+        )
     });
     let (old, old_serial, blocks, res_bufs, res_marks, res_untracked, had_fb, old_shared) = with(to, |s| {
         let old = std::mem::replace(&mut s.allocator, 0);
@@ -972,12 +1121,48 @@ pub(super) fn prepare_split(from: *mut c_void, to: *mut c_void, allocator: usize
     console_list::hold_until_reset(old, blocks);
     retire_recording_res_for(to as usize, old_serial, old, res_bufs, res_marks, res_untracked);
     reset_uav_dirty(to);
-    PreparedSplit { to: to as usize, allocator: backing, layout, args, layout_gfx, args_gfx, rs_gfx, pc_gfx_ops, pso, resolution, heaps, root_uavs, quad_sample_mask_inv }
+    PreparedSplit {
+        to: to as usize,
+        allocator: backing,
+        layout,
+        layout_kinds,
+        slot_kinds,
+        args,
+        layout_gfx,
+        layout_kinds_gfx,
+        slot_kinds_gfx,
+        args_gfx,
+        rs_gfx,
+        pc_gfx_ops,
+        pso,
+        resolution,
+        heaps,
+        root_uavs,
+        quad_sample_mask_inv,
+    }
 }
 
 /// Install a preflighted split state without cloning or growing the state map.
 pub(super) fn install_prepared_split(prepared: PreparedSplit) {
-    let PreparedSplit { to, allocator, layout, args, layout_gfx, args_gfx, rs_gfx, pc_gfx_ops, pso, resolution, heaps, root_uavs, quad_sample_mask_inv } = prepared;
+    let PreparedSplit {
+        to,
+        allocator,
+        layout,
+        layout_kinds,
+        slot_kinds,
+        args,
+        layout_gfx,
+        layout_kinds_gfx,
+        slot_kinds_gfx,
+        args_gfx,
+        rs_gfx,
+        pc_gfx_ops,
+        pso,
+        resolution,
+        heaps,
+        root_uavs,
+        quad_sample_mask_inv,
+    } = prepared;
     let entry = STATES.get(to).expect("prepared split destination state");
     let old_resolution = {
         let mut s = entry.state.lock().unwrap();
@@ -986,8 +1171,12 @@ pub(super) fn install_prepared_split(prepared: PreparedSplit) {
         s.allocator = allocator;
         s.root_uavs = root_uavs;
         s.layout = layout;
+        s.layout_kinds = layout_kinds;
+        s.slot_kinds = slot_kinds;
         s.args = args;
         s.layout_gfx = layout_gfx;
+        s.layout_kinds_gfx = layout_kinds_gfx;
+        s.slot_kinds_gfx = slot_kinds_gfx;
         s.args_gfx = args_gfx;
         s.rs_gfx = rs_gfx;
         s.pc_gfx_ops = pc_gfx_ops;
@@ -1102,6 +1291,152 @@ unsafe fn ensure_view_heap_cached_with(
 /// `heaps_changed` / reset / clear-state / split invalidates it.
 unsafe fn ensure_view_heap_cached(this: *mut c_void) -> bool {
     ensure_view_heap_cached_with(this, |list| super::list_x::ensure_view_heap(list))
+}
+
+/// Collect non-UAV root-view GPU addresses into `out_non_uav` and active root-UAV `(slot, kind, va)`
+/// bindings into `out_uavs` while holding `BindEntry::state`. Non-UAV slots retain cached delta
+/// scanning; root UAVs are ALWAYS extracted with `(slot, kind, va)` so checked extent resolution,
+/// `(kind, vw_gen, va, extent)` caching, and `gpu_view_demand` run strictly outside the state lock
+/// without dropping length or overwriting with fixed 64 KiB.
+fn collect_want_views_and_uavs_locked(
+    s: &mut State,
+    gfx: bool,
+    span: (u64, u64),
+    vw_gen: (u64, u64),
+    path: super::gpu_view_demand::Path,
+    out_non_uav: &mut SmallU64<16>,
+    out_uavs: &mut SmallRootViews<8>,
+) {
+    if span.1 == 0 {
+        return;
+    }
+    if let Some(l) = if gfx { s.layout_gfx.as_deref() } else { s.layout.as_deref() } {
+        let args = if gfx { &s.args_gfx } else { &s.args };
+        for (slot, p) in l.params.iter().enumerate() {
+            if let Param::Descriptor { at } = *p {
+                if s.effective_root_kind(gfx, slot as u32) == RootViewKind::Uav {
+                    let at = at as usize;
+                    if let Some(bytes) = args.get(at..at + 8) {
+                        let va = u64::from_le_bytes(bytes.try_into().unwrap());
+                        if in_span(span, va) {
+                            out_uavs.push(RootViewBinding {
+                                slot: slot as u32,
+                                kind: RootViewKind::Uav,
+                                va,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if gfx {
+        let slot_copy = match path {
+            super::gpu_view_demand::Path::RootView => Some(s.cached_want_gfx.root_view),
+            super::gpu_view_demand::Path::MeshStage => Some(s.cached_want_gfx.mesh_stage),
+            _ => None,
+        };
+        if let Some(slot) = slot_copy {
+            if slot.vw_gen == Some(vw_gen) && !slot.full_dirty {
+                let mut dirty = slot.dirty_mask;
+                if dirty == 0 {
+                    return;
+                }
+                if let Some(l) = s.layout_gfx.as_deref() {
+                    while dirty != 0 {
+                        let idx = dirty.trailing_zeros() as usize;
+                        dirty &= dirty - 1;
+                        if let Some(&Param::Descriptor { at }) = l.params.get(idx) {
+                            if s.effective_root_kind(true, idx as u32) == RootViewKind::Uav {
+                                continue;
+                            }
+                            let at = at as usize;
+                            if let Some(bytes) = s.args_gfx.get(at..at + 8) {
+                                let va = u64::from_le_bytes(bytes.try_into().unwrap());
+                                if in_span(span, va) {
+                                    out_non_uav.push(va);
+                                }
+                            }
+                        }
+                    }
+                }
+                match path {
+                    super::gpu_view_demand::Path::RootView => s.cached_want_gfx.root_view.dirty_mask = 0,
+                    super::gpu_view_demand::Path::MeshStage => s.cached_want_gfx.mesh_stage.dirty_mask = 0,
+                    _ => {}
+                }
+                return;
+            }
+            if let Some(l) = s.layout_gfx.as_deref() {
+                for (idx, p) in l.params.iter().enumerate() {
+                    if let Param::Descriptor { at } = *p {
+                        if s.effective_root_kind(true, idx as u32) == RootViewKind::Uav {
+                            continue;
+                        }
+                        let at = at as usize;
+                        if let Some(bytes) = s.args_gfx.get(at..at + 8) {
+                            let va = u64::from_le_bytes(bytes.try_into().unwrap());
+                            if in_span(span, va) {
+                                out_non_uav.push(va);
+                            }
+                        }
+                    }
+                }
+            }
+            let slot = match path {
+                super::gpu_view_demand::Path::RootView => &mut s.cached_want_gfx.root_view,
+                super::gpu_view_demand::Path::MeshStage => &mut s.cached_want_gfx.mesh_stage,
+                _ => unreachable!(),
+            };
+            slot.vw_gen = Some(vw_gen);
+            slot.dirty_mask = 0;
+            slot.full_dirty = false;
+        } else {
+            let target = CachedWant { vw_gen, path: path as u8 };
+            if s.cached_want_gfx.other == Some(target) {
+                return;
+            }
+            if let Some(l) = s.layout_gfx.as_deref() {
+                for (idx, p) in l.params.iter().enumerate() {
+                    if let Param::Descriptor { at } = *p {
+                        if s.effective_root_kind(true, idx as u32) == RootViewKind::Uav {
+                            continue;
+                        }
+                        let at = at as usize;
+                        if let Some(bytes) = s.args_gfx.get(at..at + 8) {
+                            let va = u64::from_le_bytes(bytes.try_into().unwrap());
+                            if in_span(span, va) {
+                                out_non_uav.push(va);
+                            }
+                        }
+                    }
+                }
+            }
+            s.cached_want_gfx.other = Some(target);
+        }
+    } else {
+        let target = CachedWant { vw_gen, path: path as u8 };
+        if s.cached_want == Some(target) {
+            return;
+        }
+        if let Some(l) = s.layout.as_deref() {
+            for (idx, p) in l.params.iter().enumerate() {
+                if let Param::Descriptor { at } = *p {
+                    if s.effective_root_kind(false, idx as u32) == RootViewKind::Uav {
+                        continue;
+                    }
+                    let at = at as usize;
+                    if let Some(bytes) = s.args.get(at..at + 8) {
+                        let va = u64::from_le_bytes(bytes.try_into().unwrap());
+                        if in_span(span, va) {
+                            out_non_uav.push(va);
+                        }
+                    }
+                }
+            }
+        }
+        s.cached_want = Some(target);
+    }
 }
 
 /// Collect root-view GPU addresses from `s` into `out` (to be passed to `gpu_view_demand::want` after
@@ -1394,6 +1729,7 @@ pub(super) unsafe extern "system" fn set_graphics_root_signature(this: *mut c_vo
     let _t = crate::hle::api_cost::time_if(super::write_watch_stats::deep(), crate::hle::api_cost::Call::BindState);
     let _c = super::capture::op(this, || Some(super::capture::Op::RootSig { gfx: true, rs: rs as usize }));
     let layout = console_list::layout_of(rs as usize);
+    let kinds = console_list::descriptor_kinds_of(rs as usize);
     with(this, |s| {
         // the same root signature again keeps the bound arguments (D3D12: only a different
         // one invalidates them)
@@ -1401,9 +1737,11 @@ pub(super) unsafe extern "system" fn set_graphics_root_signature(this: *mut c_vo
             let size = layout.as_ref().map_or(0, |l| l.size as usize);
             s.args_gfx.clear();
             s.args_gfx.resize(size, 0);
+            s.slot_kinds_gfx.clear();
             s.invalidate_gfx_caches();
         }
         s.layout_gfx = layout;
+        s.layout_kinds_gfx = kinds;
         s.rs_gfx = rs as usize;
         s.pc_gfx_ops.clear();
     });
@@ -1452,7 +1790,7 @@ pub(super) unsafe extern "system" fn set_graphics_root_cbv(this: *mut c_void, i:
     note_address(va);
     let bytes = va.to_le_bytes();
     with(this, |s| {
-        s.put_arg_bytes(true, i, 0, &bytes);
+        s.put_arg_bytes_with_kind(true, i, 0, &bytes, Some(RootViewKind::Cbv));
         s.pc_gfx_ops.set_cbv(i, va);
     });
 }
@@ -1464,7 +1802,7 @@ pub(super) unsafe extern "system" fn set_graphics_root_srv(this: *mut c_void, i:
     note_address(va);
     let bytes = va.to_le_bytes();
     with(this, |s| {
-        s.put_arg_bytes(true, i, 0, &bytes);
+        s.put_arg_bytes_with_kind(true, i, 0, &bytes, Some(RootViewKind::Srv));
         s.pc_gfx_ops.set_srv(i, va);
     });
 }
@@ -1477,7 +1815,7 @@ pub(super) unsafe extern "system" fn set_graphics_root_uav(this: *mut c_void, i:
     super::sparse::note_gpu_write_range(va as usize, 1);
     let bytes = va.to_le_bytes();
     with(this, |s| {
-        s.put_arg_bytes(true, i, 0, &bytes);
+        s.put_arg_bytes_with_kind(true, i, 0, &bytes, Some(RootViewKind::Uav));
         s.pc_gfx_ops.set_uav(i, va);
     });
 }
@@ -1591,7 +1929,10 @@ fn same_root_view_tile_span(a: u64, b: u64) -> bool {
 
 mod root_view_demand;
 use root_view_demand::*;
-pub(super) use root_view_demand::{check_root_views, in_span, view_span, want_root_views, want_view};
+pub(super) use root_view_demand::{
+    check_root_views, in_span, root_uav_telemetry_snapshot, view_span,
+    want_root_views_with_kinds, want_view,
+};
 #[cfg(test)]
 pub(super) use indirect_executes::classify_slicer_console_va;
 #[cfg(test)]
@@ -2224,15 +2565,18 @@ pub(super) unsafe extern "system" fn set_compute_root_signature(this: *mut c_voi
     let _t = crate::hle::api_cost::time_if(super::write_watch_stats::deep(), crate::hle::api_cost::Call::BindState);
     let _c = super::capture::op(this, || Some(super::capture::Op::RootSig { gfx: false, rs: rs as usize }));
     let layout = console_list::layout_of(rs as usize);
+    let kinds = console_list::descriptor_kinds_of(rs as usize);
     with(this, |s| {
         if !console_list::same_layout(&s.layout, &layout) {
             s.root_uavs = 0;
             let size = layout.as_ref().map_or(0, |l| l.size as usize);
             s.args.clear();
             s.args.resize(size, 0);
+            s.slot_kinds.clear();
             s.invalidate_compute_caches();
         }
         s.layout = layout;
+        s.layout_kinds = kinds;
     });
 }
 
@@ -2270,7 +2614,14 @@ fn put_compute_view(this: *mut c_void, i: u32, va: u64, uav: bool) {
     let _t = crate::hle::api_cost::time_if(super::write_watch_stats::deep(), crate::hle::api_cost::Call::BindState);
     note_address(va);
     with(this, |s| {
-        s.put_arg_bytes(false, i, 0, &va.to_le_bytes());
+        let kind = if uav {
+            Some(RootViewKind::Uav)
+        } else if s.effective_root_kind(false, i) == RootViewKind::Uav {
+            Some(RootViewKind::Srv)
+        } else {
+            None
+        };
+        s.put_arg_bytes_with_kind(false, i, 0, &va.to_le_bytes(), kind);
         if let Some(bit) = 1u64.checked_shl(i) {
             s.root_uavs = (s.root_uavs & !bit) | if uav && va != 0 { bit } else { 0 };
         }

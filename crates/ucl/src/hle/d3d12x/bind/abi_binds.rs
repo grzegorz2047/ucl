@@ -313,6 +313,7 @@ pub(super) struct LockedAbiPrep {
     pub(super) bind_pso: bool,
     pub(super) root_plan: AbiRootBindPlan,
     pub(super) diag: Option<(Option<Arc<Layout>>, Vec<u8>)>,
+    pub(super) wanted_uavs: SmallRootViews<8>,
 }
 
 /// Resolve the 4 static UMA window VAs (`views[2..6]`) and a bitmask of any missing checked
@@ -578,7 +579,16 @@ pub(super) unsafe fn prepare_abi_bind_mode_locked(
         }
         write_abi_io(&io, io_at as *mut u8);
     }
-    collect_want_views_locked(s, gfx, span, vw_gen, super::super::gpu_view_demand::Path::RootView, out_views);
+    let mut wanted_uavs = SmallRootViews::<8>::new();
+    collect_want_views_and_uavs_locked(
+        s,
+        gfx,
+        span,
+        vw_gen,
+        super::super::gpu_view_demand::Path::RootView,
+        out_views,
+        &mut wanted_uavs,
+    );
     let diag = (check_va || any_superseded).then(|| {
         if gfx {
             (s.layout_gfx.clone(), s.args_gfx.clone())
@@ -616,6 +626,7 @@ pub(super) unsafe fn prepare_abi_bind_mode_locked(
         bind_pso,
         root_plan,
         diag,
+        wanted_uavs,
     }))
 }
 
@@ -652,6 +663,13 @@ pub(super) unsafe fn finish_abi_bind_borrowed_with_gen(
     }
     for &va in wanted_views.as_slice() {
         super::super::gpu_view_demand::want_with_gen(super::super::gpu_view_demand::Path::RootView, va, ROOT_VIEW_BYTES, vw_gen);
+    }
+    if !prep.wanted_uavs.as_slice().is_empty() {
+        want_root_uav_bindings(
+            prep.wanted_uavs.as_slice(),
+            super::super::gpu_view_demand::Path::RootView,
+            vw_gen,
+        );
     }
     let w0_base = u.base();
     let w0_size = u.buffer_size(0);
@@ -707,7 +725,7 @@ pub(super) unsafe fn finish_abi_bind_borrowed(
     check_va: bool,
     any_superseded: bool,
 ) -> Result<[u64; 6], String> {
-    let vw_gen = if wanted_views.as_slice().is_empty() {
+    let vw_gen = if wanted_views.as_slice().is_empty() && prep.wanted_uavs.as_slice().is_empty() {
         (0, 0)
     } else {
         super::super::gpu_view_demand::generation()
@@ -786,6 +804,7 @@ pub(super) unsafe fn prepare_direct_mesh_stage(
         res_at: usize,
         note_shared_view_use: bool,
         diag: Option<(Option<Arc<Layout>>, Vec<u8>)>,
+        wanted_uavs: SmallRootViews<8>,
     }
 
     let run_locked = |s: &mut State,
@@ -835,7 +854,16 @@ pub(super) unsafe fn prepare_direct_mesh_stage(
             fill_direct_mesh_ms_io(&mut io, s.layout_gfx.as_deref(), &s.args_gfx, ms_table_at, s.heaps, dims);
             write_abi_io(&io, io_at as *mut u8);
         }
-        collect_want_views_locked(s, true, span, vw_gen, super::super::gpu_view_demand::Path::RootView, out_views);
+        let mut wanted_uavs = SmallRootViews::<8>::new();
+        collect_want_views_and_uavs_locked(
+            s,
+            true,
+            span,
+            vw_gen,
+            super::super::gpu_view_demand::Path::RootView,
+            out_views,
+            &mut wanted_uavs,
+        );
         let diag = (check_va || any_superseded).then(|| (s.layout_gfx.clone(), s.args_gfx.clone()));
         let note_shared_view_use = shared_view_bound
             && !s.shared_view_noted
@@ -843,7 +871,7 @@ pub(super) unsafe fn prepare_direct_mesh_stage(
         if note_shared_view_use {
             s.shared_view_noted = true;
         }
-        Ok(Some(LockedDirectMeshPrep { io_at, res_at, note_shared_view_use, diag }))
+        Ok(Some(LockedDirectMeshPrep { io_at, res_at, note_shared_view_use, diag, wanted_uavs }))
     };
 
     let prep = match with(this, |s| run_locked(s, None, &mut wanted_views)) {
@@ -875,6 +903,13 @@ pub(super) unsafe fn prepare_direct_mesh_stage(
     }
     for &va in wanted_views.as_slice() {
         super::super::gpu_view_demand::want_with_gen(super::super::gpu_view_demand::Path::RootView, va, ROOT_VIEW_BYTES, vw_gen);
+    }
+    if !prep.wanted_uavs.as_slice().is_empty() {
+        want_root_uav_bindings(
+            prep.wanted_uavs.as_slice(),
+            super::super::gpu_view_demand::Path::RootView,
+            vw_gen,
+        );
     }
     let w0_base = u.base();
     let w0_size = u.buffer_size(0);

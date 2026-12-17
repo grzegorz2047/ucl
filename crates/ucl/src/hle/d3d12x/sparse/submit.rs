@@ -219,13 +219,35 @@ pub(super) fn rollback_queue_wait(waited: &mut FxHashMap<usize, u64>, queue: usi
 /// video memory yet, and the write would go nowhere.
 static WRITE_ASKS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 static WRITE_ASKING: AtomicBool = AtomicBool::new(false);
+static MIRROR_WRITE_ASKS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+static MIRROR_WRITE_ASKING: AtomicBool = AtomicBool::new(false);
+
+fn restore_mirror_write_asks(is_global: bool, staged: &mut StagedMirrorGpuWrite) {
+    if is_global && !staged.mirror_write_asks.is_empty() {
+        MIRROR_WRITE_ASKS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .append(&mut staged.mirror_write_asks);
+        MIRROR_WRITE_ASKING.store(true, Ordering::Release);
+    }
+}
 
 /// A list being recorded writes `[va, va + len)` on the GPU with a memory operation (an
-/// immediate, a fill, a copy, a timestamp): with `lazy_commits`, its tiles get their video memory
-/// at the next submit, which comes before the list's (`State::give_memory`). Never waits for the
-/// state.
+/// immediate, a fill, a copy, a timestamp, or a root UAV):
+/// - For view-window addresses, always queues into `MIRROR_WRITE_ASKS` for always-on GPU-written
+///   mirror telemetry and opt-in `UCL_GPU_WRITTEN_MIRROR_PIN=1` protection.
+/// - For non-view sparse windows under `lazy_commits`, queues into `WRITE_ASKS` so tiles get video
+///   memory at the next submit (`State::give_memory`). Never waits for `STATE`.
 pub(in crate::hle::d3d12x) fn will_write(va: usize, len: usize) {
-    if len == 0 || (!lazy_commits() && !HAS_DEMOTED_LAZY.load(Ordering::Relaxed)) {
+    if len == 0 {
+        return;
+    }
+    if crate::gpu::uma::get().is_some_and(|u| u.is_view(va)) {
+        MIRROR_WRITE_ASKS.lock().unwrap_or_else(|e| e.into_inner()).push((va, len));
+        MIRROR_WRITE_ASKING.store(true, Ordering::Release);
+        return;
+    }
+    if !lazy_commits() && !HAS_DEMOTED_LAZY.load(Ordering::Relaxed) {
         return;
     }
     WRITE_ASKS.lock().unwrap_or_else(|e| e.into_inner()).push((va, len));
@@ -233,6 +255,68 @@ pub(in crate::hle::d3d12x) fn will_write(va: usize, len: usize) {
 }
 
 impl State {
+    /// Commit staged GPU-written mirror pins and submit-time root-UAV tile telemetry while holding
+    /// `STATE`; `staged` stays as a rollback token if `native_queue_wait` subsequently fails.
+    pub(super) fn commit_staged_mirror_gpu_writes(&mut self, staged: &StagedMirrorGpuWrite) {
+        let mgw = &mut self.free.mirror_gpu_writes;
+        for &(w, gen) in &staged.newly_pinned {
+            mgw.pinned_staged.remove(&w);
+            mgw.pinned_committed.insert(w, gen);
+        }
+        mgw.uav_tiles_requested = mgw.uav_tiles_requested.saturating_add(staged.uav_req_delta);
+        mgw.uav_tiles_mapped = mgw.uav_tiles_mapped.saturating_add(staged.uav_map_delta);
+        mgw.uav_tiles_filled = mgw.uav_tiles_filled.saturating_add(staged.uav_fill_delta);
+        mgw.uav_tiles_ordered = mgw.uav_tiles_ordered.saturating_add(staged.uav_ord_delta);
+    }
+
+    /// Roll back staged (uncommitted) GPU-written mirror state on `Restart`, `Wait`, non-`Ready`,
+    /// or `!uploads_ordered`.
+    pub(super) fn rollback_staged_mirror_gpu_writes(&mut self, staged: &mut StagedMirrorGpuWrite) {
+        let mgw = &mut self.free.mirror_gpu_writes;
+        for (w, _) in staged.newly_pinned.drain(..) {
+            mgw.pinned_staged.remove(&w);
+        }
+        for w in staged.newly_seen.drain(..) {
+            mgw.seen_gpu_written.remove(&w);
+        }
+        for w in staged.newly_marked_entry.drain(..) {
+            if let Some(e) = self.mapped.get_mut(&w) {
+                e.gpu_written = false;
+            }
+        }
+        staged.uav_req_delta = 0;
+        staged.uav_map_delta = 0;
+        staged.uav_fill_delta = 0;
+        staged.uav_ord_delta = 0;
+    }
+
+    /// Roll back optimistically committed GPU-written mirror pins and telemetry when
+    /// `native_queue_wait` fails after releasing `STATE`.
+    pub(super) fn rollback_committed_mirror_gpu_writes(&mut self, staged: &mut StagedMirrorGpuWrite) {
+        let mgw = &mut self.free.mirror_gpu_writes;
+        for (w, gen) in staged.newly_pinned.drain(..) {
+            if mgw.pinned_committed.get(&w) == Some(&gen) {
+                mgw.pinned_committed.remove(&w);
+            }
+        }
+        for w in staged.newly_seen.drain(..) {
+            mgw.seen_gpu_written.remove(&w);
+        }
+        for w in staged.newly_marked_entry.drain(..) {
+            if let Some(e) = self.mapped.get_mut(&w) {
+                e.gpu_written = false;
+            }
+        }
+        mgw.uav_tiles_requested = mgw.uav_tiles_requested.saturating_sub(staged.uav_req_delta);
+        mgw.uav_tiles_mapped = mgw.uav_tiles_mapped.saturating_sub(staged.uav_map_delta);
+        mgw.uav_tiles_filled = mgw.uav_tiles_filled.saturating_sub(staged.uav_fill_delta);
+        mgw.uav_tiles_ordered = mgw.uav_tiles_ordered.saturating_sub(staged.uav_ord_delta);
+        staged.uav_req_delta = 0;
+        staged.uav_map_delta = 0;
+        staged.uav_fill_delta = 0;
+        staged.uav_ord_delta = 0;
+    }
+
     /// `before_execute` with the state locked: everything up to the queue's wait. Returns the step
     /// and excess recycled `RbJob`s to drop outside `STATE`. `observed`: the retirement fences'
     /// values read before the lock (`poll_retirement_fences`).
@@ -248,11 +332,24 @@ impl State {
         metric_runs: &mut Option<MetricRunTracker>,
         t_started: Option<std::time::Instant>,
     ) -> (SubmitStep, Vec<RbJob>) {
-        self.before_execute_on_with_policy(queue, dirty, page, observed, look, metric_runs, t_started, true)
+        let mut staged = StagedMirrorGpuWrite::default();
+        self.before_execute_on_with_policy_and_writes(
+            queue,
+            dirty,
+            page,
+            observed,
+            look,
+            metric_runs,
+            t_started,
+            true,
+            &[],
+            &[],
+            &mut staged,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) unsafe fn before_execute_on_with_policy(
+    pub(super) unsafe fn before_execute_on_with_policy_and_writes(
         &mut self,
         queue: &ID3D12CommandQueue,
         dirty: &[usize],
@@ -262,6 +359,9 @@ impl State {
         metric_runs: &mut Option<MetricRunTracker>,
         t_started: Option<std::time::Instant>,
         allow_pre_handoff_park: bool,
+        uav_write_tiles: &[usize],
+        tracked_write_tiles: &[usize],
+        staged: &mut StagedMirrorGpuWrite,
     ) -> (SubmitStep, Vec<RbJob>) {
         self.before_execute_on_with_uma(
             queue,
@@ -273,6 +373,9 @@ impl State {
             t_started,
             crate::gpu::uma::get(),
             allow_pre_handoff_park,
+            uav_write_tiles,
+            tracked_write_tiles,
+            staged,
         )
     }
 
@@ -288,6 +391,9 @@ impl State {
         t_started: Option<std::time::Instant>,
         uma: Option<&crate::gpu::uma::Uma>,
         allow_pre_handoff_park: bool,
+        uav_write_tiles: &[usize],
+        tracked_write_tiles: &[usize],
+        staged: &mut StagedMirrorGpuWrite,
     ) -> (SubmitStep, Vec<RbJob>) {
         let t0 = std::time::Instant::now();
         let s = self;
@@ -328,11 +434,32 @@ impl State {
             s.show_again_with_uma(&mut view_wait_budget, uma);
         }
         s.map_mirrors_with_uma(&mut view_wait_budget, uma);
+        let submits_before = s.diag.submits;
         s.diag.submits += 1;
         if s.diag.stats && !(s.later.is_empty() && s.asks.is_empty()) {
             s.diag.deferred += 1;
         }
         s.mirror_writes_with_uma(dirty, page, &mut view_wait_budget, uma);
+        let pin_gpu_written = gpu_written_mirror_pin_enabled();
+        if !uav_write_tiles.is_empty() || !tracked_write_tiles.is_empty() {
+            for &t in uav_write_tiles.iter().chain(tracked_write_tiles.iter()) {
+                if let Some(e) = s.mapped.get_mut(&t) {
+                    e.last_used_submit = s.diag.submits;
+                    if !e.gpu_written {
+                        e.gpu_written = true;
+                        staged.newly_marked_entry.push(t);
+                    }
+                    if e.src != 0
+                        && pin_gpu_written
+                        && !s.free.mirror_gpu_writes.pinned_committed.contains_key(&t)
+                        && !s.free.mirror_gpu_writes.pinned_staged.contains_key(&t)
+                    {
+                        s.free.mirror_gpu_writes.pinned_staged.insert(t, e.gen);
+                        staged.newly_pinned.push((t, e.gen));
+                    }
+                }
+            }
+        }
         let sparse_done = observed_completion(observed, &s.fence, |known, current| known.as_raw() == current.as_raw());
         let _ = s.evict_cold_mirrors_to_cap(sparse_done);
         let t_views = stamp();
@@ -436,6 +563,7 @@ impl State {
                 arm_mode,
                 ArmOrigin::Submit,
                 scan_deadline,
+                Some(submits_before),
                 Self::completion_snapshot_try,
             );
             if compact_outcome.unordered || !s.uploads_ordered {
@@ -480,18 +608,54 @@ impl State {
         // tiles that came to show a CPU view: all of it (what is committed there)
         let mut fill = std::mem::take(&mut s.fill);
         let had_fill = !fill.is_empty();
+        let mut filled_uav_count = 0u64;
+        let track_uav_fills = !uav_write_tiles.is_empty();
         if had_fill {
             fill.sort_unstable();
             fill.dedup();
             for &w in &fill {
                 let Some(entry) = s.mapped.get_mut(&w).filter(|e| e.src != 0) else { continue };
                 entry.last_used_submit = s.diag.submits;
+                if s.free.mirror_gpu_writes.seen_gpu_written.contains(&w) {
+                    s.free.mirror_gpu_writes.gpu_written_refills += 1;
+                    if pin_gpu_written
+                        && s.free.mirror_gpu_writes.pinned_committed.get(&w) == Some(&entry.gen)
+                    {
+                        s.free.mirror_gpu_writes.gpu_written_refills_prevented += 1;
+                        continue;
+                    }
+                }
+                if track_uav_fills && uav_write_tiles.binary_search(&w).is_ok() {
+                    filled_uav_count += 1;
+                }
                 s.counts.fills += 1;
                 for idx in 0..PAGES_PER_TILE {
                     if entry.holes & (1u16 << idx) == 0 {
                         pages.push(PageSlot { cpu: entry.src + idx * PAGE, win: w + idx * PAGE, slot: &mut entry.sent[idx] });
                         s.counts.fill_bytes += PAGE as u64;
                     }
+                }
+            }
+        }
+        // Record this submit's mirror write tiles into `seen_gpu_written` AFTER checking `fill` so
+        // first-map initial CPU uploads on the writing submit itself are never miscounted as stale
+        // refills, while subsequent first-maps (after unmapped writes), cap-evict reloads, and
+        // mirror fills are counted.
+        if !uav_write_tiles.is_empty() {
+            for &t in uav_write_tiles {
+                let is_own_tile = s.mapped.get(&t).is_some_and(|e| e.src == 0);
+                if !is_own_tile && s.free.mirror_gpu_writes.seen_gpu_written.insert(t) {
+                    staged.newly_seen.push(t);
+                }
+            }
+        }
+        if !tracked_write_tiles.is_empty() {
+            for &t in tracked_write_tiles {
+                let is_mirror_tile = s.mirror_src.contains_key(&t)
+                    || s.mapped.get(&t).is_some_and(|e| e.src != 0)
+                    || uma.is_some_and(|u| u.is_view(t));
+                if is_mirror_tile && s.free.mirror_gpu_writes.seen_gpu_written.insert(t) {
+                    staged.newly_seen.push(t);
                 }
             }
         }
@@ -819,8 +983,10 @@ impl State {
                 let ms = |x: &AtomicU64| x.load(Ordering::Relaxed) / 1000;
                 let c = &s.counts;
                 let pv_suffix = s.page_views.as_ref().map_or_else(String::new, PageViews::timing_summary);
+                let mgw = &s.free.mirror_gpu_writes;
+                let uav_tel = super::super::bind::root_uav_telemetry_snapshot();
                 crate::xlog_info!(
-                    "sparse windows timing: write-watch {} ms ({} dirty pages), lock wait {} ms, chunk scan {} ms, upload {} ms ({} runs, {} of them in {} dispatches); GPU views: {} tiles with video memory ({} at most, cap {}), {} filled ({} MB), {} refused, {} given back, {} holes asked again; early copies skipped: {} view, {} own; immediates: {} without tile, {} dropped{}",
+                    "sparse windows timing: write-watch {} ms ({} dirty pages), lock wait {} ms, chunk scan {} ms, upload {} ms ({} runs, {} of them in {} dispatches); GPU views: {} tiles with video memory ({} at most, cap {}), {} filled ({} MB), {} refused, {} given back, {} holes asked again; early copies skipped: {} view, {} own; immediates: {} without tile, {} dropped{}; gpu_written_mirror[refills={} prevented={} pinned={} direct_l0={}]; root_uav[dispatches={} gt64k_bvh={} gt64k_res={} req_t={} sub_req={} sub_map={} sub_fill={} sub_ord={}]",
                     ms(&WATCH[0]),
                     WATCH[1].load(Ordering::Relaxed),
                     ms(&PHASES[0]),
@@ -841,7 +1007,19 @@ impl State {
                     c.early_copy_own,
                     c.imm_without_tile,
                     c.imm_dropped,
-                    pv_suffix
+                    pv_suffix,
+                    mgw.gpu_written_refills,
+                    mgw.gpu_written_refills_prevented,
+                    mgw.pinned_committed.len(),
+                    s.free.direct_l0_mirror_tiles,
+                    uav_tel.dispatches,
+                    uav_tel.gt64k_compressed_bvh,
+                    uav_tel.gt64k_other_resource,
+                    uav_tel.requested_tiles,
+                    mgw.uav_tiles_requested,
+                    mgw.uav_tiles_mapped,
+                    mgw.uav_tiles_filled,
+                    mgw.uav_tiles_ordered,
                 );
                 if sparse_compact_enabled()
                     || sparse_l0_migrate_enabled()
@@ -850,6 +1028,21 @@ impl State {
                     s.log_compaction_summary("submit");
                 }
             }
+        }
+        if !uav_write_tiles.is_empty() {
+            let mapped_uav = uav_write_tiles
+                .iter()
+                .filter(|&&t| s.mapped.get(&t).is_some_and(|e| e.pool != LAZY))
+                .count() as u64;
+            let ordered_uav = if outcome == PreparationOutcome::Ready && s.uploads_ordered {
+                mapped_uav
+            } else {
+                0
+            };
+            staged.uav_req_delta = uav_write_tiles.len() as u64;
+            staged.uav_map_delta = mapped_uav;
+            staged.uav_fill_delta = filled_uav_count;
+            staged.uav_ord_delta = ordered_uav;
         }
         s.retry_pages = retry_journal(outcome, deferred, &captured.runs);
         if let Some(parity) = legacy_parity {
@@ -901,32 +1094,73 @@ impl State {
         page: usize,
         uma: Option<&crate::gpu::uma::Uma>,
     ) -> Vec<RbJob> {
+        self.before_execute_on_uma_with_writes(queue, dirty, page, uma, &[], &[]).1
+    }
+
+    #[cfg(test)]
+    pub(super) unsafe fn before_execute_on_uma_with_writes(
+        &mut self,
+        queue: &ID3D12CommandQueue,
+        dirty: &[usize],
+        page: usize,
+        uma: Option<&crate::gpu::uma::Uma>,
+        uav_writes: &[(usize, usize)],
+        tracked_writes: &[(usize, usize)],
+    ) -> (PreparationOutcome, Vec<RbJob>) {
         let mut metric_runs = None;
         let mut excess = Vec::new();
+        let uav_tiles = if uav_writes.is_empty() { Vec::new() } else { self.window_tiles_for(uav_writes) };
+        let tracked_tiles = if tracked_writes.is_empty() { Vec::new() } else { self.window_tiles_for(tracked_writes) };
         loop {
             let observed = self.observe_retirement_fences();
-            let (step, more) = self.before_execute_on_with_uma(queue, dirty, page, &observed, None, &mut metric_runs, None, uma, true);
+            let mut staged = StagedMirrorGpuWrite::default();
+            let (step, more) = self.before_execute_on_with_uma(
+                queue,
+                dirty,
+                page,
+                &observed,
+                None,
+                &mut metric_runs,
+                None,
+                uma,
+                true,
+                &uav_tiles,
+                &tracked_tiles,
+                &mut staged,
+            );
             excess.extend(more);
             match step {
-                SubmitStep::Restart => {}
+                SubmitStep::Restart => {
+                    self.rollback_staged_mirror_gpu_writes(&mut staged);
+                }
                 SubmitStep::Wait(ticket) => {
+                    self.rollback_staged_mirror_gpu_writes(&mut staged);
                     if crate::gpu::fence::wait(&ticket.fence, ticket.target, &ticket.dev, None, 5000).is_err() {
-                        return excess;
+                        return (PreparationOutcome::RetryRequired, excess);
                     }
                     if self.wait_ticket_valid(&ticket) {
                         self.reclaim_ring();
                     }
                 }
                 SubmitStep::Done(PreparationOutcome::Ready) if self.uploads_ordered => {
+                    self.commit_staged_mirror_gpu_writes(&staged);
                     let q = queue.as_raw() as usize;
                     if reserve_queue_wait(&mut self.waited, q, self.value) {
                         let _ = super::super::real::native_queue_wait(queue, &self.fence, self.value);
                         super::super::list_x::note_internal_wait(q, "sparse uploads and tile mappings", &self.fence, self.value);
                     }
                     self.waited_link_epoch.insert(q, self.link_epoch);
-                    return excess;
+                    return (PreparationOutcome::Ready, excess);
                 }
-                SubmitStep::Done(_) => return excess,
+                SubmitStep::Done(outcome) => {
+                    self.rollback_staged_mirror_gpu_writes(&mut staged);
+                    let final_out = if outcome == PreparationOutcome::Ready {
+                        PreparationOutcome::ExecutedUntracked
+                    } else {
+                        outcome
+                    };
+                    return (final_out, excess);
+                }
             }
         }
     }
@@ -1466,12 +1700,17 @@ unsafe fn before_execute_locked_with_writes(
         note_transfer_metrics_tracker(look.as_deref_mut(), metric_runs.as_ref());
         return (PreparationOutcome::Ready, None, None);
     }
+    let mut mirror_write_asks = Vec::new();
     if is_global {
         if MIRROR_ASKING.swap(false, Ordering::AcqRel) {
             s.asks.append(&mut MIRROR_ASKS.lock().unwrap());
         }
         if REMAPPING.swap(false, Ordering::AcqRel) {
             take_remaps(&mut s.remaps, &mut REMAPS.lock().unwrap());
+        }
+        if MIRROR_WRITE_ASKING.swap(false, Ordering::AcqRel) {
+            mirror_write_asks =
+                std::mem::take(&mut *MIRROR_WRITE_ASKS.lock().unwrap_or_else(|e| e.into_inner()));
         }
         let write_asks = if WRITE_ASKING.swap(false, Ordering::AcqRel) {
             std::mem::take(&mut *WRITE_ASKS.lock().unwrap_or_else(|e| e.into_inner()))
@@ -1480,6 +1719,13 @@ unsafe fn before_execute_locked_with_writes(
         };
         let missing = if lazy_windows() { s.missing_lazy_windows(&write_asks) } else { 0 };
         if missing != 0 {
+            if !mirror_write_asks.is_empty() {
+                MIRROR_WRITE_ASKS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .extend(mirror_write_asks);
+                MIRROR_WRITE_ASKING.store(true, Ordering::Release);
+            }
             if !write_asks.is_empty() {
                 WRITE_ASKS.lock().unwrap_or_else(|e| e.into_inner()).extend(write_asks);
                 WRITE_ASKING.store(true, Ordering::Release);
@@ -1503,16 +1749,21 @@ unsafe fn before_execute_locked_with_writes(
         LOCK_SPLIT.add(LS_ALL, waited);
         HELD.add(HOLDERS + behind, (t_got - t_lock).as_micros() as u64);
     }
-    if !tracked_writes.is_empty() {
-        let next_submit = s.diag.submits.saturating_add(1);
-        for t in s.window_tiles_for(tracked_writes) {
-            if let Some(e) = s.mapped.get_mut(&t) {
-                e.gpu_written = true;
-                e.last_used_submit = next_submit;
-            }
-        }
-    }
-    let (step, excess) = s.before_execute_on_with_policy(
+    let uav_write_tiles = if mirror_write_asks.is_empty() {
+        Vec::new()
+    } else {
+        s.window_tiles_for(&mirror_write_asks)
+    };
+    let tracked_write_tiles = if tracked_writes.is_empty() {
+        Vec::new()
+    } else {
+        s.window_tiles_for(tracked_writes)
+    };
+    let mut staged = StagedMirrorGpuWrite {
+        mirror_write_asks,
+        ..Default::default()
+    };
+    let (step, excess) = s.before_execute_on_with_policy_and_writes(
         queue,
         dirty,
         page,
@@ -1521,14 +1772,19 @@ unsafe fn before_execute_locked_with_writes(
         &mut metric_runs,
         t_started,
         allow_pre_handoff_park,
+        &uav_write_tiles,
+        &tracked_write_tiles,
+        &mut staged,
     );
     let outcome = match step {
         SubmitStep::Restart => {
+            s.rollback_staged_mirror_gpu_writes(&mut staged);
             let pending_prio = s.take_pending_priority_heaps();
             drop(held);
             drop(g);
             drop(observed);
             drop(excess);
+            restore_mirror_write_asks(is_global, &mut staged);
             if pending_prio.is_some() {
                 timing.with_released(uploads, || apply_pending_priorities(pending_prio));
             }
@@ -1538,11 +1794,13 @@ unsafe fn before_execute_locked_with_writes(
             // `to_zero` and `retry_pages` were restored before ownership is released. Another
             // queue may consume either journal; reacquisition is included in UPLOAD_WAIT_US and the
             // next iteration always rebuilds its plan from current state.
+            s.rollback_staged_mirror_gpu_writes(&mut staged);
             let pending_prio = s.take_pending_priority_heaps();
             drop(held);
             drop(g);
             drop(observed);
             drop(excess);
+            restore_mirror_write_asks(is_global, &mut staged);
             let wait_started = t0.map(|_| std::time::Instant::now());
             if !timing.with_released(uploads, || {
                 apply_pending_priorities(pending_prio);
@@ -1563,6 +1821,7 @@ unsafe fn before_execute_locked_with_writes(
     };
     let pending_prio = s.take_pending_priority_heaps();
     if outcome != PreparationOutcome::Ready || !s.uploads_ordered {
+        s.rollback_staged_mirror_gpu_writes(&mut staged);
         if is_global && !s.uploads_ordered {
             super::super::real::set_sparse_uploads_unordered(true);
         }
@@ -1575,12 +1834,14 @@ unsafe fn before_execute_locked_with_writes(
         drop(g);
         drop(observed);
         drop(excess);
+        restore_mirror_write_asks(is_global, &mut staged);
         timing.release(uploads);
         apply_pending_priorities(pending_prio);
         note_transfer_metrics_tracker(look.as_deref_mut(), metric_runs.as_ref());
         return (final_outcome, None, None);
     }
     // the queue waits for the uploads and tile mappings (outside the lock; given back if it fails)
+    s.commit_staged_mirror_gpu_writes(&staged);
     let value = s.value;
     let generation = s.generation;
     let link_epoch = s.link_epoch;
@@ -1624,10 +1885,16 @@ unsafe fn before_execute_locked_with_writes(
             super::super::real::disarm_sparse_prepared_for_submit(q);
             drop(tracked_guard);
             drop(wake_reclaim_dev);
-            let mut g = state_lock.lock().unwrap();
-            if let Some(s) = g.as_mut().filter(|s| s.fence.as_raw() == fence.as_raw() && s.waited.get(&q) == Some(&value)) {
-                rollback_queue_wait(&mut s.waited, q, value, previous);
+            {
+                let mut g = state_lock.lock().unwrap();
+                if let Some(s) = g.as_mut().filter(|s| s.fence.as_raw() == fence.as_raw()) {
+                    if s.waited.get(&q) == Some(&value) {
+                        rollback_queue_wait(&mut s.waited, q, value, previous);
+                    }
+                    s.rollback_committed_mirror_gpu_writes(&mut staged);
+                }
             }
+            restore_mirror_write_asks(is_global, &mut staged);
             note_transfer_metrics_tracker(look.as_deref_mut(), metric_runs.as_ref());
             return (PreparationOutcome::RetryRequired, None, None);
         }
