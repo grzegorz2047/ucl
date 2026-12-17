@@ -405,3 +405,122 @@ fn an_execute_indirect_with_garbage_counts_draws_nothing() {
         );
     }
 }
+
+#[test]
+fn indirect_diag_one_shot_gate_caps_at_limit_and_skips_ok_records() {
+    let counter = AtomicU32::new(0);
+    // `ok` records (flags=0 clean, flags=1 differs-only) must never claim a diagnostic slot.
+    assert_eq!(claim_indirect_diag_slot(&counter, INDIRECT_DIAG_MAX, 0), None);
+    assert_eq!(claim_indirect_diag_slot(&counter, INDIRECT_DIAG_MAX, 1), None);
+    assert_eq!(counter.load(Ordering::Relaxed), 0);
+
+    // `!ok` records (flags bit 1 set) claim slots `1..=INDIRECT_DIAG_MAX`, then stop.
+    for expected in 1..=INDIRECT_DIAG_MAX {
+        let flags = if expected % 2 == 0 { 3 } else { 2 };
+        assert_eq!(claim_indirect_diag_slot(&counter, INDIRECT_DIAG_MAX, flags), Some(expected));
+    }
+    assert_eq!(claim_indirect_diag_slot(&counter, INDIRECT_DIAG_MAX, 2), None);
+    assert_eq!(claim_indirect_diag_slot(&counter, INDIRECT_DIAG_MAX, 3), None);
+    assert_eq!(counter.load(Ordering::Relaxed), INDIRECT_DIAG_MAX);
+}
+
+#[test]
+fn indirect_diag_captures_va_offset_rejected_values_cpu_words_window_and_gpu_written() {
+    use super::super::sparse::{
+        TILE_FLAG_CPU_WRITTEN, TILE_FLAG_GPU_WRITTEN, TILE_FLAG_MIRRORED, TILE_FLAG_PINNED,
+    };
+
+    // Tightest console buffer lookup & offset calculation.
+    let ranges = [(0x1020_0000usize, 0x10000usize), (0x1020_0000usize, 0x1000usize), (0x1030_0000usize, 0usize)];
+    assert_eq!(find_console_buffer_at(&ranges, 0x1020_0100), Some((0x1020_0000, 0x100, 0x1000)));
+    assert_eq!(find_console_buffer_at(&ranges, 0x1020_2000), Some((0x1020_0000, 0x2000, 0x10000)));
+    assert_eq!(find_console_buffer_at(&ranges, 0x1030_0000), None);
+    assert_eq!(find_console_buffer_at(&ranges, 0x1040_0000), None);
+
+    // Read-only CPU snapshot reads valid committed memory and safely rejects invalid addresses.
+    let backing: [u32; 8] = [0xFFFF_0001, 0xFFFF_0002, 0xFFFF_0003, 0x1122_3344, 5, 6, 7, 8];
+    assert_eq!(read_cpu_words_readonly(backing.as_ptr() as usize), Some(backing));
+    assert_eq!(read_cpu_words_readonly(0), None);
+    assert_eq!(read_cpu_words_readonly(usize::MAX - 4), None);
+
+    // Window classification covers sparse, coherent, view, uma-other, and non-uma.
+    let win_sparse = classify_window_from_flags(Some((0, 0x2000_0100)), false, true, false, false, 0);
+    assert_eq!(win_sparse, IndirectWindowClass::Sparse { window: 0, win_off: 0x2000_0100 });
+    assert!(win_sparse.is_sparse_or_view());
+    assert_eq!(win_sparse.cpu_addr(0x1020_0100), 0x1020_0100);
+
+    let win_coherent = classify_window_from_flags(Some((3, 0x400)), false, false, true, true, 0);
+    assert_eq!(win_coherent, IndirectWindowClass::Coherent { window: 3, win_off: 0x400, driver: true });
+    assert!(!win_coherent.is_sparse_or_view());
+
+    let win_view = classify_window_from_flags(Some((8, 0x80)), true, false, false, false, 0x7000_0080);
+    assert_eq!(win_view, IndirectWindowClass::View { window: 8, win_off: 0x80, cpu_addr: 0x7000_0080 });
+    assert!(win_view.is_sparse_or_view());
+    assert_eq!(win_view.cpu_addr(0x1800_0080), 0x7000_0080);
+
+    assert_eq!(classify_window_from_flags(Some((12, 0x10)), false, false, false, false, 0), IndirectWindowClass::UmaOther { window: 12, win_off: 0x10 });
+    assert_eq!(classify_window_from_flags(None, false, false, false, false, 0), IndirectWindowClass::NonUma);
+
+    // Sparse tile flags decoding for unmapped, gpu_written, and mirrored states.
+    let unmapped = decode_sparse_tile_flags(None, true, 77);
+    assert!(!unmapped.mapped && !unmapped.gpu_written && unmapped.mapped_gen == 77);
+    let gpu_tile = decode_sparse_tile_flags(
+        Some(TILE_FLAG_GPU_WRITTEN | TILE_FLAG_CPU_WRITTEN | TILE_FLAG_PINNED),
+        true,
+        88,
+    );
+    assert!(gpu_tile.mapped && gpu_tile.gpu_written && gpu_tile.cpu_written && gpu_tile.pinned);
+    assert!(!gpu_tile.aliased && !gpu_tile.lazy && !gpu_tile.mirrored);
+    let mirror_tile = decode_sparse_tile_flags(Some(TILE_FLAG_MIRRORED), false, 99);
+    assert!(mirror_tile.mapped && mirror_tile.mirrored && !mirror_tile.gpu_written);
+
+    // Format line captures all diagnostic fields cleanly.
+    let diag = IndirectDiag {
+        seq: 1,
+        kind: "Dispatch",
+        shader_id: 0x0123_4567_89AB_CDEF,
+        slot: 42,
+        va: 0x1020_0100,
+        buf: Some((0x1020_0000, 0x100, 0x1000)),
+        rejected: [0xFFFF_0001, 0xFFFF_0002, 0xFFFF_0003, 0],
+        shown: [0xFFFF_0001, 0xFFFF_0002, 0xFFFF_0003],
+        differs: false,
+        window: win_sparse,
+        sparse_tile: Some(gpu_tile),
+        placement_overlap: Some(false),
+        counts_gpu_va: Some(0x9020_0100),
+        cpu_addr: backing.as_ptr() as u64,
+        cpu_words: Some(backing),
+    };
+    let line = diag.format_line();
+    assert!(line.contains("[INDIRECT-DIAG #1/8]"), "{line}");
+    assert!(line.contains("Dispatch shader=0123456789abcdef slot=42"), "{line}");
+    assert!(line.contains("va=0x10200100 (tile=0x10200000+0x100 page_off=0x100 chunk64=4)"), "{line}");
+    assert!(line.contains("buf=0x10200000+0x100(len=0x1000)"), "{line}");
+    assert!(line.contains("rejected=[0xffff0001, 0xffff0002, 0xffff0003, 0x0]"), "{line}");
+    assert!(line.contains("win=sparse(win=0,+0x20000100)"), "{line}");
+    assert!(line.contains("mapped=true gpu_written=true cpu_written=true pinned=true"), "{line}");
+    assert!(line.contains("cpu_words=[0xffff0001, 0xffff0002, 0xffff0003, 0x11223344"), "{line}");
+
+    let coherent_diag = IndirectDiag {
+        seq: 2,
+        kind: "DrawIndexed",
+        shader_id: 0xAA,
+        slot: 7,
+        va: 0x1300_0400,
+        buf: None,
+        rejected: [0xFFFF_1000, 1, 0, 0],
+        shown: [1, 1, 0],
+        differs: true,
+        window: win_coherent,
+        sparse_tile: None,
+        placement_overlap: None,
+        counts_gpu_va: None,
+        cpu_addr: 0x1300_0400,
+        cpu_words: None,
+    };
+    let cline = coherent_diag.format_line();
+    assert!(cline.contains("win=coherent(win=3,+0x400,driver=true)"), "{cline}");
+    assert!(cline.contains("tile=(n/a)"), "{cline}");
+    assert!(cline.contains("cpu_words=<unreadable>"), "{cline}");
+}

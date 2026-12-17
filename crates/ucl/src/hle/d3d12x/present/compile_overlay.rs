@@ -1422,7 +1422,7 @@ mod tests {
                 }
                 let ov_draw = snap.filter(|s| s.visible).map(|s| overlay.prepare(&list, s, slot));
                 assert!(
-                    comp.record(&dev, &list, &dst_tex, rt_w, rt_h, fmt, &planes, slot, ov_draw.as_ref()),
+                    comp.record(&dev, &list, &dst_tex, rt_w, rt_h, fmt, &planes, slot, ov_draw.as_ref(), false),
                     "Compositor::record failed"
                 );
                 list.ResourceBarrier(&[transition(

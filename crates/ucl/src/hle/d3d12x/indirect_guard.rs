@@ -878,6 +878,340 @@ pub(super) fn report_now() {
     }
 }
 
+/// Maximum number of 1-shot `[INDIRECT-DIAG]` dumps emitted on `!ok` records per process.
+const INDIRECT_DIAG_MAX: u32 = 8;
+/// 64 KiB sparse tile alignment and 64 B CPU-dirty chunk size (mirrors `sparse`).
+const SPARSE_TILE_BYTES: u64 = 64 * 1024;
+const SPARSE_CHUNK_BYTES: u64 = 64;
+
+static INDIRECT_DIAG_EMITTED: AtomicU32 = AtomicU32::new(0);
+
+/// Claim a 1-shot diagnostic slot (`1..=max`) strictly on `!ok` records (`(record_flags & 2) != 0`).
+/// Returns `None` for `ok` records or once `max` diagnostics have already been emitted.
+fn claim_indirect_diag_slot(counter: &AtomicU32, max: u32, record_flags: u32) -> Option<u32> {
+    if (record_flags & 2) == 0 {
+        return None;
+    }
+    counter
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| (cur < max).then_some(cur + 1))
+        .ok()
+        .map(|prev| prev + 1)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IndirectWindowClass {
+    Sparse { window: usize, win_off: u64 },
+    View { window: usize, win_off: u64, cpu_addr: u64 },
+    Coherent { window: usize, win_off: u64, driver: bool },
+    UmaOther { window: usize, win_off: u64 },
+    NonUma,
+}
+
+impl IndirectWindowClass {
+    fn cpu_addr(self, va: u64) -> u64 {
+        match self {
+            Self::View { cpu_addr, .. } => cpu_addr,
+            _ => va,
+        }
+    }
+
+    fn is_sparse_or_view(self) -> bool {
+        matches!(self, Self::Sparse { .. } | Self::View { .. })
+    }
+
+    fn format_short(self) -> String {
+        match self {
+            Self::Sparse { window, win_off } => format!("sparse(win={window},+{win_off:#x})"),
+            Self::View { window, win_off, cpu_addr } => {
+                format!("view(win={window},+{win_off:#x},cpu={cpu_addr:#x})")
+            }
+            Self::Coherent { window, win_off, driver } => {
+                format!("coherent(win={window},+{win_off:#x},driver={driver})")
+            }
+            Self::UmaOther { window, win_off } => format!("uma-other(win={window},+{win_off:#x})"),
+            Self::NonUma => "non-uma".to_string(),
+        }
+    }
+}
+
+fn classify_window_from_flags(
+    window: Option<(usize, u64)>,
+    is_view: bool,
+    is_sparse: bool,
+    is_committed: bool,
+    is_driver: bool,
+    view_cpu: u64,
+) -> IndirectWindowClass {
+    let Some((window, win_off)) = window else {
+        return IndirectWindowClass::NonUma;
+    };
+    if is_view {
+        IndirectWindowClass::View { window, win_off, cpu_addr: view_cpu }
+    } else if is_sparse {
+        IndirectWindowClass::Sparse { window, win_off }
+    } else if is_committed {
+        IndirectWindowClass::Coherent { window, win_off, driver: is_driver }
+    } else {
+        IndirectWindowClass::UmaOther { window, win_off }
+    }
+}
+
+fn classify_indirect_window(va: u64) -> IndirectWindowClass {
+    let Some(u) = crate::gpu::uma::existing() else {
+        return IndirectWindowClass::NonUma;
+    };
+    let addr = va as usize;
+    let Some(k) = u.window_of(addr) else {
+        return IndirectWindowClass::NonUma;
+    };
+    let (win_base, _) = u.window(k);
+    let win_off = addr.saturating_sub(win_base) as u64;
+    let is_view = u.is_view_window(k);
+    let view_cpu = if is_view { super::gpu_view_demand::cpu(va) } else { 0 };
+    classify_window_from_flags(
+        Some((k, win_off)),
+        is_view,
+        u.is_sparse_window(k),
+        u.is_committed_window(k),
+        u.is_driver_window(k),
+        view_cpu,
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SparseTileDiag {
+    mapped: bool,
+    gpu_written: bool,
+    cpu_written: bool,
+    pinned: bool,
+    aliased: bool,
+    lazy: bool,
+    mirrored: bool,
+    gpu_telem_enabled: bool,
+    mapped_gen: u64,
+}
+
+fn decode_sparse_tile_flags(flags: Option<u8>, gpu_telem_enabled: bool, mapped_gen: u64) -> SparseTileDiag {
+    match flags {
+        None => SparseTileDiag {
+            mapped: false,
+            gpu_written: false,
+            cpu_written: false,
+            pinned: false,
+            aliased: false,
+            lazy: false,
+            mirrored: false,
+            gpu_telem_enabled,
+            mapped_gen,
+        },
+        Some(f) => SparseTileDiag {
+            mapped: true,
+            gpu_written: (f & super::sparse::TILE_FLAG_GPU_WRITTEN) != 0,
+            cpu_written: (f & super::sparse::TILE_FLAG_CPU_WRITTEN) != 0,
+            pinned: (f & super::sparse::TILE_FLAG_PINNED) != 0,
+            aliased: (f & super::sparse::TILE_FLAG_ALIASED) != 0,
+            lazy: (f & super::sparse::TILE_FLAG_LAZY) != 0,
+            mirrored: (f & super::sparse::TILE_FLAG_MIRRORED) != 0,
+            gpu_telem_enabled,
+            mapped_gen,
+        },
+    }
+}
+
+/// Locate the tightest live console buffer `(base, len)` containing `va`, returning
+/// `(base, offset_in_buffer, len)`.
+fn find_console_buffer_at(ranges: &[(usize, usize)], va: usize) -> Option<(usize, usize, usize)> {
+    ranges
+        .iter()
+        .copied()
+        .filter(|&(base, len)| len > 0 && va >= base && va.saturating_sub(base) < len)
+        .min_by_key(|&(_, len)| len)
+        .map(|(base, len)| (base, va - base, len))
+}
+
+/// Pure read-only snapshot of 8 `u32` words (32 bytes) at `addr`, verifying every spanned page
+/// via `VirtualQuery` (`MEM_COMMIT`, not `PAGE_GUARD` / `PAGE_NOACCESS`) so diagnostics never
+/// fault, never allocate UMA, and never trigger lazy commits.
+fn read_cpu_words_readonly(addr: usize) -> Option<[u32; 8]> {
+    use windows_sys::Win32::System::Memory::{
+        VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS,
+    };
+    const LEN: usize = 32;
+    let end = addr.checked_add(LEN)?;
+    if addr == 0 {
+        return None;
+    }
+    let mut cur = addr;
+    while cur < end {
+        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let n = unsafe {
+            VirtualQuery(
+                cur as *const _,
+                &mut mbi,
+                std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        let base_prot = mbi.Protect & 0xFF;
+        if n == 0
+            || mbi.State != MEM_COMMIT
+            || (mbi.Protect & PAGE_GUARD) != 0
+            || base_prot == PAGE_NOACCESS
+            || base_prot == 0
+        {
+            return None;
+        }
+        let next = (mbi.BaseAddress as usize).checked_add(mbi.RegionSize)?;
+        if next <= cur {
+            return None;
+        }
+        cur = next;
+    }
+    let mut words = [0u32; 8];
+    for (i, slot) in words.iter_mut().enumerate() {
+        *slot = unsafe { ((addr + i * 4) as *const u32).read_unaligned() };
+    }
+    Some(words)
+}
+
+struct IndirectDiag {
+    seq: u32,
+    kind: &'static str,
+    shader_id: u64,
+    slot: u32,
+    va: u64,
+    buf: Option<(usize, usize, usize)>,
+    rejected: [u32; 4],
+    shown: [u32; 3],
+    differs: bool,
+    window: IndirectWindowClass,
+    sparse_tile: Option<SparseTileDiag>,
+    placement_overlap: Option<bool>,
+    counts_gpu_va: Option<u64>,
+    cpu_addr: u64,
+    cpu_words: Option<[u32; 8]>,
+}
+
+impl IndirectDiag {
+    fn format_line(&self) -> String {
+        let tile_va = self.va & !(SPARSE_TILE_BYTES - 1);
+        let tile_off = self.va & (SPARSE_TILE_BYTES - 1);
+        let page_off = self.va & 0xFFF;
+        let chunk64 = page_off / SPARSE_CHUNK_BYTES;
+        let buf_str = match self.buf {
+            Some((base, off, len)) => format!("{base:#x}+{off:#x}(len={len:#x})"),
+            None => "none".to_string(),
+        };
+        let tile_str = match self.sparse_tile {
+            Some(t) => format!(
+                "mapped={} gpu_written={} cpu_written={} pinned={} aliased={} lazy={} mirrored={} telem={} gen={}",
+                t.mapped,
+                t.gpu_written,
+                t.cpu_written,
+                t.pinned,
+                t.aliased,
+                t.lazy,
+                t.mirrored,
+                t.gpu_telem_enabled,
+                t.mapped_gen
+            ),
+            None => "n/a".to_string(),
+        };
+        let pl_str = match self.placement_overlap {
+            Some(v) => v.to_string(),
+            None => "contended".to_string(),
+        };
+        let gpu_va_str = match self.counts_gpu_va {
+            Some(v) => format!("{v:#x}"),
+            None => "none".to_string(),
+        };
+        let cpu_str = match self.cpu_words {
+            Some(w) => format!(
+                "[{:#x}, {:#x}, {:#x}, {:#x}, {:#x}, {:#x}, {:#x}, {:#x}]",
+                w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]
+            ),
+            None => "<unreadable>".to_string(),
+        };
+        format!(
+            "[INDIRECT-DIAG #{}/{}] {} shader={:016x} slot={} va={:#x} (tile={:#x}+{:#x} page_off={:#x} chunk64={}) buf={} rejected=[{:#x}, {:#x}, {:#x}, {:#x}] shown=[{:#x}, {:#x}, {:#x}] differs={} win={} tile=({}) counts_gpu_va={} placement_overlap={} cpu_at={:#x} cpu_words={}",
+            self.seq,
+            INDIRECT_DIAG_MAX,
+            self.kind,
+            self.shader_id,
+            self.slot,
+            self.va,
+            tile_va,
+            tile_off,
+            page_off,
+            chunk64,
+            buf_str,
+            self.rejected[0],
+            self.rejected[1],
+            self.rejected[2],
+            self.rejected[3],
+            self.shown[0],
+            self.shown[1],
+            self.shown[2],
+            self.differs,
+            self.window.format_short(),
+            tile_str,
+            gpu_va_str,
+            pl_str,
+            self.cpu_addr,
+            cpu_str,
+        )
+    }
+}
+
+/// `!ok` slow-path 1-shot diagnostic (first `INDIRECT_DIAG_MAX` bad records; zero cost when `ok`).
+fn maybe_emit_indirect_diag(w: &[u32; 16]) {
+    let Some(seq) = claim_indirect_diag_slot(&INDIRECT_DIAG_EMITTED, INDIRECT_DIAG_MAX, w[13]) else {
+        return;
+    };
+    let kind = match w[12] {
+        0 => "Dispatch",
+        1 => "Draw",
+        2 => "DrawIndexed",
+        _ => "Unknown",
+    };
+    let shader_id = w[4] as u64 | ((w[5] as u64) << 32);
+    let va = w[6] as u64 | ((w[7] as u64) << 32);
+    let window = classify_indirect_window(va);
+    let cpu_addr = window.cpu_addr(va);
+    let cpu_words = read_cpu_words_readonly(cpu_addr as usize);
+    let buf = find_console_buffer_at(&real::console_buffer_ranges(), va as usize);
+    let sparse_tile = if window.is_sparse_or_view() && !super::sparse::state_held_by_current_thread() {
+        let snap = super::sparse::tile_states_snapshot();
+        let tile_va = (va as usize) & !((SPARSE_TILE_BYTES as usize) - 1);
+        Some(decode_sparse_tile_flags(
+            snap.get(tile_va),
+            snap.gpu_telem_enabled,
+            super::sparse::mapped_gen(),
+        ))
+    } else {
+        None
+    };
+    let placement_overlap = super::placements::try_any_placement_overlaps_va(va as usize, COUNT_BYTES);
+    let counts_gpu_va = crate::gpu::uma::existing().and_then(|_| counts_va(va as usize));
+    let diag = IndirectDiag {
+        seq,
+        kind,
+        shader_id,
+        slot: w[14],
+        va,
+        buf,
+        rejected: [w[0], w[1], w[2], w[3]],
+        shown: [w[8], w[9], w[10]],
+        differs: (w[13] & 1) != 0,
+        window,
+        sparse_tile,
+        placement_overlap,
+        counts_gpu_va,
+        cpu_addr,
+        cpu_words,
+    };
+    crate::xlog_warn!("D3D12.X: {}", diag.format_line());
+}
+
 /// Log the counts found out of range since the last time (and how often the window and the
 /// title's buffer held different ones).
 fn report(g: &Guard) {
@@ -887,6 +1221,7 @@ fn report(g: &Guard) {
     let (bad, d, n) = (bad_so_far(g) as u64, g.word(4).load(Ordering::Acquire) as u64, g.word(8).load(Ordering::Acquire));
     let records = RECORDS.try_lock();
     let Ok(mut records) = records else { return };
+    let mut diag_records: Vec<[u32; 16]> = Vec::new();
     while *records < n.min(BAD_KEPT) {
         let at = BAD_AT + *records * BAD_SIZE;
         // (a record the GPU has counted but not written yet is logged the next time)
@@ -902,10 +1237,17 @@ fn report(g: &Guard) {
             _ => format!("VS {id:016x}: {:#x} vertices or indices x {:#x} instances", w[0], w[1]),
         };
         let shown = if w[13] & 1 != 0 { format!(" (the title's buffer shows {:#x}, {:#x}, {:#x})", w[8], w[9], w[10]) } else { String::new() };
-        let verdict = if w[13] & 2 != 0 { "out of range, not run" } else { "run" };
+        let is_bad = w[13] & 2 != 0;
+        let verdict = if is_bad { "out of range, not run" } else { "run" };
         crate::xlog_warn!("D3D12.X: ExecuteIndirect of {what}, arguments at {title:#x}{shown} – {verdict} ({bad} out of range so far)");
+        if is_bad && INDIRECT_DIAG_EMITTED.load(Ordering::Relaxed) < INDIRECT_DIAG_MAX {
+            diag_records.push(w);
+        }
     }
     drop(records);
+    for w in &diag_records {
+        maybe_emit_indirect_diag(w);
+    }
     for (counter, now, what) in [(&BAD, bad, "counts out of range so far, not run"), (&DIFFERED, d, "time(s) the title's buffer did not show the counts the memory window holds")] {
         let last = counter.load(Ordering::Relaxed);
         if logged_again(last, now) && counter.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() && last >= BAD_KEPT as u64 {

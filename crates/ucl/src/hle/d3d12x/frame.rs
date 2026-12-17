@@ -17,6 +17,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use windows::Win32::Graphics::Direct3D12::ID3D12Fence;
 use windows_sys::Win32::Foundation::{CloseHandle, DuplicateHandle, DUPLICATE_SAME_ACCESS, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows_sys::Win32::System::Threading::{
@@ -62,6 +63,28 @@ pub fn parse_interval_override(raw: Option<&str>) -> Option<u32> {
 fn interval_override() -> Option<u32> {
     static OVERRIDE: OnceLock<Option<u32>> = OnceLock::new();
     *OVERRIDE.get_or_init(|| parse_interval_override(std::env::var("UCL_FRAME_INTERVAL_US").ok().as_deref()))
+}
+
+/// `UCL_FLIP_WAIT_GPU`: opt-in (default OFF). When `1` / `true` / `on`, `GetFrameStatisticsX`
+/// reports `E_FAIL` while a token's attached present GPU fence has not yet reached its signaled
+/// value, latching `flip_qpc` once GPU completion (or `u64::MAX` `DeviceRemoved`) is observed.
+pub(super) fn parse_flip_wait_gpu(raw: Option<&str>) -> bool {
+    let Some(s) = raw else { return false };
+    let t = s.trim();
+    t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("on")
+}
+
+fn flip_wait_gpu() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_flip_wait_gpu(std::env::var("UCL_FLIP_WAIT_GPU").ok().as_deref());
+        if on {
+            crate::xlog_info!(
+                "D3D12.X: frame: UCL_FLIP_WAIT_GPU=1 enabled (GetFrameStatisticsX waits for present GPU fence)"
+            );
+        }
+        on
+    })
 }
 
 /// Effective clock thread interval (µs): `None` means uncapped (handled in `wait_frame_event_x`).
@@ -135,12 +158,202 @@ struct Clock {
 
 unsafe impl Send for Clock {}
 
+/// Minimal fence-completion interface so `FlipTable` works identically with real D3D12 fences
+/// (`ID3D12Fence`) and deterministic in-memory test doubles without requiring a GPU device.
+trait FlipFence {
+    fn completed_value(&self) -> u64;
+}
+
+struct SendFence(ID3D12Fence);
+
+// SAFETY: D3D12 fences are free-threaded (`GetCompletedValue` and COM `Release` are safe from
+// any thread).
+unsafe impl Send for SendFence {}
+
+impl FlipFence for SendFence {
+    fn completed_value(&self) -> u64 {
+        unsafe { self.0.GetCompletedValue() }
+    }
+}
+
+struct FlippedEntry<F> {
+    token: u64,
+    origin_qpc: i64,
+    submitted_qpc: i64,
+    flip_qpc: Option<i64>,
+    present_seq: u64,
+    fence: Option<(F, u64)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QueryOutcome {
+    NotFound,
+    PendingGpu {
+        completed: u64,
+        target: u64,
+        age: u64,
+    },
+    Flipped {
+        origin_qpc: i64,
+        flip_qpc: i64,
+        age: u64,
+        incomplete_fence: Option<(u64, u64)>,
+    },
+}
+
+struct FlipTable<F> {
+    entries: VecDeque<FlippedEntry<F>>,
+}
+
+impl<F> FlipTable<F> {
+    const fn new() -> Self {
+        Self { entries: VecDeque::new() }
+    }
+
+    fn record(
+        &mut self,
+        token: u64,
+        origin_qpc: i64,
+        now_qpc: i64,
+        present_seq: u64,
+        fence: Option<(F, u64)>,
+    ) -> Option<FlippedEntry<F>> {
+        let flip_qpc = if fence.is_none() { Some(now_qpc) } else { None };
+        self.entries.push_back(FlippedEntry {
+            token,
+            origin_qpc,
+            submitted_qpc: now_qpc,
+            flip_qpc,
+            present_seq,
+            fence,
+        });
+        if self.entries.len() > FLIPPED_KEEP {
+            self.entries.pop_front()
+        } else {
+            None
+        }
+    }
+}
+
+impl<F: FlipFence> FlipTable<F> {
+    fn query(
+        &mut self,
+        token: u64,
+        current_present_seq: u64,
+        wait_gpu: bool,
+        now_qpc: impl FnOnce() -> i64,
+    ) -> (QueryOutcome, Option<F>) {
+        let Some(entry) = self.entries.iter_mut().rev().find(|e| e.token == token) else {
+            return (QueryOutcome::NotFound, None);
+        };
+        let age = current_present_seq.saturating_sub(entry.present_seq);
+        let mut released_fence = None;
+        let mut incomplete_fence = None;
+        let fence_status = entry
+            .fence
+            .as_ref()
+            .map(|(fence, value)| (fence.completed_value(), *value));
+        if let Some((completed, value)) = fence_status {
+            // `u64::MAX` signals `DXGI_ERROR_DEVICE_REMOVED`: treat as complete/released so
+            // `GetFrameStatisticsX` never deadlocks on device removal.
+            if completed != u64::MAX && completed < value {
+                if wait_gpu {
+                    return (QueryOutcome::PendingGpu { completed, target: value, age }, None);
+                }
+                incomplete_fence = Some((completed, value));
+            } else {
+                released_fence = entry.fence.take().map(|(f, _)| f);
+            }
+        }
+        let flip_qpc = if wait_gpu {
+            *entry.flip_qpc.get_or_insert_with(now_qpc)
+        } else {
+            *entry.flip_qpc.get_or_insert(entry.submitted_qpc)
+        };
+        (
+            QueryOutcome::Flipped {
+                origin_qpc: entry.origin_qpc,
+                flip_qpc,
+                age,
+                incomplete_fence,
+            },
+            released_fence,
+        )
+    }
+}
+
+/// Always-on lightweight telemetry for `GetFrameStatisticsX`:
+/// - `incomplete_fence_hits` (`STATS_INCOMPLETE_FENCE_HITS`): queries hitting a token whose
+///   attached present GPU fence is still incomplete (`completed != u64::MAX && completed < value`)
+/// - `age_buckets`: queried token age in presents (`0, 1, 2, 3, 4+`)
+struct FlipTelemetry {
+    incomplete_fence_hits: AtomicU64,
+    age_buckets: [AtomicU64; 5],
+}
+
+impl FlipTelemetry {
+    const fn new() -> Self {
+        Self {
+            incomplete_fence_hits: AtomicU64::new(0),
+            age_buckets: [const { AtomicU64::new(0) }; 5],
+        }
+    }
+
+    #[inline]
+    fn record_age(&self, age: u64) {
+        self.age_buckets[age.min(4) as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn record_incomplete(&self) -> u64 {
+        self.incomplete_fence_hits.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    fn snapshot(&self) -> (u64, [u64; 5]) {
+        (
+            self.incomplete_fence_hits.load(Ordering::Relaxed),
+            self.age_buckets.each_ref().map(|a| a.load(Ordering::Relaxed)),
+        )
+    }
+}
+
+fn query_flip_stats<F: FlipFence>(
+    table: &mut FlipTable<F>,
+    telemetry: &FlipTelemetry,
+    token: u64,
+    current_present_seq: u64,
+    wait_gpu: bool,
+    now_qpc: impl FnOnce() -> i64,
+) -> (Option<(i64, i64)>, Option<F>, Option<(u64, u64, u64)>) {
+    let (outcome, released) = table.query(token, current_present_seq, wait_gpu, now_qpc);
+    match outcome {
+        QueryOutcome::NotFound => (None, released, None),
+        QueryOutcome::PendingGpu { completed, target, age } => {
+            telemetry.record_age(age);
+            let hit = telemetry.record_incomplete();
+            (None, released, (hit == 1).then_some((completed, target, age)))
+        }
+        QueryOutcome::Flipped { origin_qpc, flip_qpc, age, incomplete_fence } => {
+            telemetry.record_age(age);
+            let first_incomplete = incomplete_fence.and_then(|(c, v)| {
+                let hit = telemetry.record_incomplete();
+                (hit == 1).then_some((c, v, age))
+            });
+            (Some((origin_qpc, flip_qpc)), released, first_incomplete)
+        }
+    }
+}
+
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
 /// (token, qpc of the origin it was issued at)
 static ISSUED: Mutex<VecDeque<(u64, i64)>> = Mutex::new(VecDeque::new());
-/// (token, origin qpc, flip qpc)
-static FLIPPED: Mutex<VecDeque<(u64, i64, i64)>> = Mutex::new(VecDeque::new());
+/// Monotonic present sequence bumped on every `mark_flipped_with_fence(token != 0)`.
+static PRESENT_SEQ: AtomicU64 = AtomicU64::new(0);
+/// Always-on flip-fence readiness and queried token age telemetry.
+static FLIP_TELEMETRY: FlipTelemetry = FlipTelemetry::new();
+/// Flipped frame records (token, origin/flip QPC, present sequence, optional GPU fence).
+static FLIPPED: Mutex<FlipTable<SendFence>> = Mutex::new(FlipTable::new());
 static LAST_ORIGIN: AtomicI64 = AtomicI64::new(0);
 /// qpc of the origins the clock released and no WaitFrameEventX has consumed yet (the origin
 /// semaphore counts up to ORIGIN_SEMAPHORE_MAX): each token gets its own frame's origin, not
@@ -439,7 +652,74 @@ pub unsafe extern "system" fn schedule_frame_event_x(_this: *mut std::ffi::c_voi
 /// that found no flip yet
 static ACTIVITY: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+struct FlipStatsLogState {
+    last_logged_at: Option<std::time::Instant>,
+    last_calls: u64,
+    last_not_flipped: u64,
+    last_incomplete: u64,
+    last_ages: [u64; 5],
+}
+
+static FLIP_STATS_LOG: Mutex<FlipStatsLogState> = Mutex::new(FlipStatsLogState {
+    last_logged_at: None,
+    last_calls: 0,
+    last_not_flipped: 0,
+    last_incomplete: 0,
+    last_ages: [0; 5],
+});
+
+/// Emit a concise telemetry line summarizing `GetFrameStatisticsX` GPU-fence readiness and
+/// queried token age histogram (`0, 1, 2, 3, 4+` presents) whenever new queries occurred since
+/// the previous emission (rate-limited so `activity()` and `presentx` milestones never spam).
+pub(super) fn log_flip_stats_summary(source: &str) {
+    let calls = ACTIVITY[2].load(Ordering::Relaxed);
+    if calls == 0 {
+        return;
+    }
+    let not_flipped = ACTIVITY[3].load(Ordering::Relaxed);
+    let (incomplete, ages) = FLIP_TELEMETRY.snapshot();
+    let delta = {
+        let Ok(mut st) = FLIP_STATS_LOG.try_lock() else { return };
+        if calls == st.last_calls {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if st
+            .last_logged_at
+            .is_some_and(|t| now.duration_since(t) < std::time::Duration::from_millis(1500))
+        {
+            return;
+        }
+        let d_calls = calls.saturating_sub(st.last_calls);
+        let d_not_flipped = not_flipped.saturating_sub(st.last_not_flipped);
+        let d_incomplete = incomplete.saturating_sub(st.last_incomplete);
+        let d_ages: [u64; 5] = std::array::from_fn(|i| ages[i].saturating_sub(st.last_ages[i]));
+        st.last_logged_at = Some(now);
+        st.last_calls = calls;
+        st.last_not_flipped = not_flipped;
+        st.last_incomplete = incomplete;
+        st.last_ages = ages;
+        (d_calls, d_not_flipped, d_incomplete, d_ages)
+    };
+    let (d_calls, d_not_flipped, d_incomplete, d_ages) = delta;
+    crate::xlog_info!(
+        "frame flip-fence ({source}): +{d_calls} stats (+{d_not_flipped} not flipped, +{d_incomplete} incomplete GPU fence; total incomplete={incomplete}), token age +[0:{}, 1:{}, 2:{}, 3:{}, 4+:{}] (total [0:{}, 1:{}, 2:{}, 3:{}, 4+:{}], wait_gpu={})",
+        d_ages[0],
+        d_ages[1],
+        d_ages[2],
+        d_ages[3],
+        d_ages[4],
+        ages[0],
+        ages[1],
+        ages[2],
+        ages[3],
+        ages[4],
+        if flip_wait_gpu() { 1 } else { 0 }
+    );
+}
+
 pub fn activity() -> [u64; 4] {
+    log_flip_stats_summary("activity");
     ACTIVITY.each_ref().map(|a| a.load(Ordering::Relaxed))
 }
 
@@ -549,18 +829,34 @@ pub unsafe extern "system" fn wait_frame_event_x(_this: *mut std::ffi::c_void, t
     hr
 }
 
-/// `PresentX` flipped the frame of `token`.
+/// `PresentX` flipped the frame of `token` (without an attached GPU present fence).
 pub fn mark_flipped(token: u64) {
+    mark_flipped_with_fence(token, None);
+}
+
+/// `PresentX` flipped the frame of `token`, optionally attaching the signaled `(ID3D12Fence, value)`
+/// of the submitted present copy/compositor command list. Callers MUST pass `None` on skipped or
+/// unsignalled paths so `GetFrameStatisticsX` never stalls on an unsignalled fence.
+pub fn mark_flipped_with_fence(token: u64, fence: Option<(ID3D12Fence, u64)>) {
     if token == 0 {
         return;
     }
     // the frame's own origin (a token UCL did not issue: the latest origin)
-    let origin = ISSUED.lock().unwrap().iter().rev().find(|e| e.0 == token).map(|e| e.1).unwrap_or_else(|| LAST_ORIGIN.load(Ordering::Relaxed));
-    let mut f = FLIPPED.lock().unwrap();
-    f.push_back((token, origin, qpc()));
-    while f.len() > FLIPPED_KEEP {
-        f.pop_front();
-    }
+    let origin = ISSUED
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|e| e.0 == token)
+        .map(|e| e.1)
+        .unwrap_or_else(|| LAST_ORIGIN.load(Ordering::Relaxed));
+    let now = qpc();
+    let evicted = {
+        let mut f = FLIPPED.lock().unwrap();
+        let present_seq = PRESENT_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+        f.record(token, origin, now, present_seq, fence.map(|(f, v)| (SendFence(f), v)))
+    };
+    drop(evicted);
 }
 
 /// device #81 GetFrameStatisticsX(token, type, count in/out, statistics): one record
@@ -569,7 +865,18 @@ pub unsafe extern "system" fn frame_statistics_x(_this: *mut std::ffi::c_void, t
     if count.is_null() || stats.is_null() {
         return E_INVALIDARG;
     }
-    let flipped = FLIPPED.lock().unwrap().iter().rev().find(|f| f.0 == token).map(|f| (f.1, f.2));
+    let wait_gpu = flip_wait_gpu();
+    let (flipped, released_fence, first_incomplete) = {
+        let mut table = FLIPPED.lock().unwrap();
+        let cur_seq = PRESENT_SEQ.load(Ordering::Relaxed);
+        query_flip_stats(&mut table, &FLIP_TELEMETRY, token, cur_seq, wait_gpu, qpc)
+    };
+    drop(released_fence);
+    if let Some((completed, target, age)) = first_incomplete {
+        crate::xlog_info!(
+            "D3D12.X: frame: GetFrameStatisticsX queried token {token:#x} while present GPU fence incomplete (completed={completed} < value={target}, age={age}, wait_gpu={wait_gpu})"
+        );
+    }
     ACTIVITY[2].fetch_add(1, Ordering::Relaxed);
     let Some((origin, flip)) = flipped else {
         ACTIVITY[3].fetch_add(1, Ordering::Relaxed);
@@ -671,4 +978,184 @@ fn clock_thread() {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod flip_fence_tests {
+    use super::*;
+
+    #[derive(Clone)]
+    struct MockFence(Arc<AtomicU64>);
+
+    impl MockFence {
+        fn new(initial: u64) -> Self {
+            Self(Arc::new(AtomicU64::new(initial)))
+        }
+
+        fn set(&self, v: u64) {
+            self.0.store(v, Ordering::Release);
+        }
+    }
+
+    impl FlipFence for MockFence {
+        fn completed_value(&self) -> u64 {
+            self.0.load(Ordering::Acquire)
+        }
+    }
+
+    #[test]
+    fn parse_flip_wait_gpu_defaults_off_and_accepts_explicit_enable() {
+        assert!(!parse_flip_wait_gpu(None));
+        assert!(!parse_flip_wait_gpu(Some("")));
+        assert!(!parse_flip_wait_gpu(Some("0")));
+        assert!(!parse_flip_wait_gpu(Some("false")));
+        assert!(!parse_flip_wait_gpu(Some("OFF")));
+        assert!(!parse_flip_wait_gpu(Some("2")));
+        assert!(parse_flip_wait_gpu(Some("1")));
+        assert!(parse_flip_wait_gpu(Some(" 1 ")));
+        assert!(parse_flip_wait_gpu(Some("true")));
+        assert!(parse_flip_wait_gpu(Some("ON")));
+    }
+
+    #[test]
+    fn incomplete_fence_counts_hits_with_wait_gpu_off_and_gates_until_complete_when_on() {
+        // Default OFF (`UCL_FLIP_WAIT_GPU=0`): incomplete fence increments `incomplete_fence_hits`
+        // while still reporting `S_OK` (preserving submitted_qpc) until completion.
+        let mut table = FlipTable::new();
+        let telem = FlipTelemetry::new();
+        let fence = MockFence::new(3);
+        table.record(10, 100, 150, 1, Some((fence.clone(), 5)));
+
+        let (res1, rel1, first1) = query_flip_stats(&mut table, &telem, 10, 1, false, || 999);
+        assert_eq!(res1, Some((100, 150)));
+        assert!(rel1.is_none());
+        assert_eq!(first1, Some((3, 5, 0)));
+        assert_eq!(telem.snapshot(), (1, [1, 0, 0, 0, 0]));
+
+        let (res2, rel2, first2) = query_flip_stats(&mut table, &telem, 10, 1, false, || 999);
+        assert_eq!(res2, Some((100, 150)));
+        assert!(rel2.is_none());
+        assert_eq!(first2, None, "1-shot incomplete log triggers only on first hit");
+        assert_eq!(telem.snapshot(), (2, [2, 0, 0, 0, 0]));
+
+        fence.set(5);
+        let (res3, rel3, first3) = query_flip_stats(&mut table, &telem, 10, 1, false, || 999);
+        assert_eq!(res3, Some((100, 150)));
+        assert!(rel3.is_some(), "completed fence must be released");
+        assert_eq!(first3, None);
+        assert_eq!(telem.snapshot(), (2, [3, 0, 0, 0, 0]));
+
+        // Opt-in ON (`UCL_FLIP_WAIT_GPU=1`): returns `None` (`E_FAIL`) while incomplete,
+        // incrementing `incomplete_fence_hits`, and latches `flip_qpc` once `completed >= value`.
+        let mut wait_table = FlipTable::new();
+        let wait_telem = FlipTelemetry::new();
+        let wait_fence = MockFence::new(4);
+        wait_table.record(20, 200, 250, 2, Some((wait_fence.clone(), 5)));
+
+        let (p1, pre1, pfirst1) = query_flip_stats(&mut wait_table, &wait_telem, 20, 2, true, || 300);
+        assert_eq!(p1, None);
+        assert!(pre1.is_none());
+        assert_eq!(pfirst1, Some((4, 5, 0)));
+        assert_eq!(wait_telem.snapshot(), (1, [1, 0, 0, 0, 0]));
+
+        let (p2, pre2, pfirst2) = query_flip_stats(&mut wait_table, &wait_telem, 20, 2, true, || 310);
+        assert_eq!(p2, None);
+        assert!(pre2.is_none());
+        assert_eq!(pfirst2, None);
+        assert_eq!(wait_telem.snapshot(), (2, [2, 0, 0, 0, 0]));
+
+        wait_fence.set(5);
+        let (ok1, rel_ok1, ok_first1) = query_flip_stats(&mut wait_table, &wait_telem, 20, 2, true, || 320);
+        assert_eq!(ok1, Some((200, 320)));
+        assert!(rel_ok1.is_some());
+        assert_eq!(ok_first1, None);
+        assert_eq!(wait_telem.snapshot(), (2, [3, 0, 0, 0, 0]));
+
+        // Subsequent query keeps the latched `flip_qpc = 320` rather than re-reading QPC.
+        let (ok2, rel_ok2, ok_first2) = query_flip_stats(&mut wait_table, &wait_telem, 20, 2, true, || 888);
+        assert_eq!(ok2, Some((200, 320)));
+        assert!(rel_ok2.is_none());
+        assert_eq!(ok_first2, None);
+        assert_eq!(wait_telem.snapshot(), (2, [4, 0, 0, 0, 0]));
+    }
+
+    #[test]
+    fn device_removed_u64_max_never_stalls_flip_wait_gpu() {
+        let mut table = FlipTable::new();
+        let telem = FlipTelemetry::new();
+        let removed_fence = MockFence::new(u64::MAX);
+        table.record(30, 300, 350, 1, Some((removed_fence, 10)));
+
+        let (res, rel, first) = query_flip_stats(&mut table, &telem, 30, 1, true, || 410);
+        assert_eq!(res, Some((300, 410)));
+        assert!(rel.is_some(), "DeviceRemoved fence must be treated as complete and released");
+        assert_eq!(first, None);
+        assert_eq!(telem.snapshot(), (0, [1, 0, 0, 0, 0]));
+    }
+
+    #[test]
+    fn skipped_none_fence_never_stalls_and_never_increments_incomplete_hits() {
+        let mut table: FlipTable<MockFence> = FlipTable::new();
+        let telem = FlipTelemetry::new();
+        table.record(40, 400, 450, 1, None);
+
+        let (off_res, off_rel, off_first) = query_flip_stats(&mut table, &telem, 40, 1, false, || 500);
+        assert_eq!(off_res, Some((400, 450)));
+        assert!(off_rel.is_none());
+        assert_eq!(off_first, None);
+
+        let (on_res, on_rel, on_first) = query_flip_stats(&mut table, &telem, 40, 1, true, || 600);
+        assert_eq!(on_res, Some((400, 450)));
+        assert!(on_rel.is_none());
+        assert_eq!(on_first, None);
+        assert_eq!(telem.snapshot(), (0, [2, 0, 0, 0, 0]));
+    }
+
+    #[test]
+    fn queried_token_age_histogram_records_exact_buckets_0_to_4_plus() {
+        let mut table: FlipTable<MockFence> = FlipTable::new();
+        let telem = FlipTelemetry::new();
+        for seq in 1..=7u64 {
+            table.record(100 + seq, seq as i64 * 10, seq as i64 * 10 + 5, seq, None);
+        }
+        let cur_seq = 7;
+        // age 0 (token 107) x 1
+        assert!(query_flip_stats(&mut table, &telem, 107, cur_seq, false, || 0).0.is_some());
+        // age 1 (token 106) x 2
+        assert!(query_flip_stats(&mut table, &telem, 106, cur_seq, false, || 0).0.is_some());
+        assert!(query_flip_stats(&mut table, &telem, 106, cur_seq, false, || 0).0.is_some());
+        // age 2 (token 105) x 3
+        for _ in 0..3 {
+            assert!(query_flip_stats(&mut table, &telem, 105, cur_seq, false, || 0).0.is_some());
+        }
+        // age 3 (token 104) x 1
+        assert!(query_flip_stats(&mut table, &telem, 104, cur_seq, false, || 0).0.is_some());
+        // age 4 (token 103) x 1 + age 6 (token 101) x 2 -> 3 total in bucket 4+
+        assert!(query_flip_stats(&mut table, &telem, 103, cur_seq, false, || 0).0.is_some());
+        assert!(query_flip_stats(&mut table, &telem, 101, cur_seq, false, || 0).0.is_some());
+        assert!(query_flip_stats(&mut table, &telem, 101, cur_seq, false, || 0).0.is_some());
+        // unknown token must not affect histogram
+        assert!(query_flip_stats(&mut table, &telem, 9999, cur_seq, false, || 0).0.is_none());
+
+        assert_eq!(telem.snapshot(), (0, [1, 2, 3, 1, 3]));
+    }
+
+    #[test]
+    fn mark_flipped_with_none_fence_reports_s_ok_through_frame_statistics_x() {
+        const TOK: u64 = 0x7F00_0000_0042;
+        mark_flipped_with_fence(TOK, None);
+        let (mut n, mut st) = (1u32, [0u8; 0x40]);
+        unsafe {
+            assert_eq!(frame_statistics_x(std::ptr::null_mut(), TOK, 2, &mut n, st.as_mut_ptr()), S_OK);
+            assert_eq!(n, 1);
+            let ty = u32::from_le_bytes(st[0..4].try_into().unwrap());
+            let origin = i64::from_le_bytes(st[0x10..0x18].try_into().unwrap());
+            let flip = i64::from_le_bytes(st[0x18..0x20].try_into().unwrap());
+            assert_eq!(ty, 2);
+            assert!(flip > 0 && origin <= flip);
+
+            let mut zero = 0u32;
+            assert_eq!(frame_statistics_x(std::ptr::null_mut(), TOK, 0, &mut zero, st.as_mut_ptr()), E_INVALIDARG);
+        }
+    }
+}
 

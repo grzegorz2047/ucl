@@ -208,7 +208,7 @@ fn compositor_blends_ui_plane_over_scene_plane() {
             (scene.clone(), scene.GetDesc(), [0.0, 0.0, 1.0, 1.0]),
             (ui.clone(), ui.GetDesc(), [0.0, 0.0, 1.0, 1.0]),
         ];
-        assert!(comp.record(&dev, &list, &out, 8, 8, DXGI_FORMAT_R8G8B8A8_UNORM, &planes, 0, None));
+        assert!(comp.record(&dev, &list, &out, 8, 8, DXGI_FORMAT_R8G8B8A8_UNORM, &planes, 0, None, false));
         list.ResourceBarrier(&[transition(&out, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
         let out_desc = out.GetDesc();
         let (rb, fp) = readback_copy(&list, &out, &out_desc).unwrap();
@@ -284,7 +284,7 @@ fn compositor_releases_root_sig_and_rejects_invalid_planes() {
             &[(ok.clone(), bad_fmt, full)], &[(ok.clone(), buf, full)], &[],
         ];
         for (idx, planes) in cases.iter().enumerate() {
-            assert!(!comp.record(&dev, &list, &out, 8, 8, DXGI_FORMAT_R8G8B8A8_UNORM, planes, 0, None), "case {idx}");
+            assert!(!comp.record(&dev, &list, &out, 8, 8, DXGI_FORMAT_R8G8B8A8_UNORM, planes, 0, None, false), "case {idx}");
             assert!(comp.psos.is_empty(), "case {idx} mutated compositor state");
         }
         list.Close().unwrap();
@@ -319,7 +319,7 @@ fn compositor_scales_single_plane_sub_rect() {
         list.ResourceBarrier(&[transition(&src, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
         list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None);
         list.ResourceBarrier(&[transition(&src, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON), transition(&out, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
-        assert!(comp.record(&dev, &list, &out, 8, 8, DXGI_FORMAT_R8G8B8A8_UNORM, &[(src.clone(), src.GetDesc(), sub)], 0, None));
+        assert!(comp.record(&dev, &list, &out, 8, 8, DXGI_FORMAT_R8G8B8A8_UNORM, &[(src.clone(), src.GetDesc(), sub)], 0, None, false));
         list.ResourceBarrier(&[transition(&out, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
         let (rb, fp) = readback_copy(&list, &out, &out.GetDesc()).unwrap();
         list.Close().unwrap();

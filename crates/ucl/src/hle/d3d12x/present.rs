@@ -251,17 +251,18 @@ pub fn wrap_vulkan_proc(name: &str, real: usize) -> usize {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PresentOutcome {
-    /// Swapchain `Present` ran synchronously on this thread; caller may mark `token` flipped.
-    Presented,
+    /// Swapchain `Present` ran synchronously on this thread; caller marks `token` flipped with
+    /// the signaled `(fence, value)` submitted for this present's copy/compositor work.
+    Presented { fence: ID3D12Fence, value: u64 },
     /// Copy + `Present` were queued in `deferred_queue`, which owns `frame::mark_flipped(token)`.
     Deferred,
     /// Overlapping `Present` was skipped and `token` was atomically attached to the queued or
     /// actively executing `Present`, which owns `frame::mark_flipped(token)`.
     DeferredAttached,
-    /// Present did not run and no deferred `Present` took ownership of `token`; caller still
-    /// marks `token` flipped so `GetFrameStatisticsX` cannot stall.
+    /// Present did not run (or failed `Signal` / `sc.Present`) and no deferred `Present` took
+    /// ownership of `token`; caller still marks `token` flipped with `None` fence so
+    /// `GetFrameStatisticsX` cannot stall on an unsignalled fence.
     Skipped,
 }
 
@@ -285,12 +286,17 @@ pub unsafe extern "system" fn present_x(queue: *mut c_void, plane_count: u32, pl
     };
     let outcome = present_x_frame(queue, plane_count, planes, params, token);
     match outcome {
-        PresentOutcome::Presented | PresentOutcome::Skipped => {
+        PresentOutcome::Presented { fence, value } => {
             // The title can use flip statistics to decide when to reuse its buffer.
-            // Synchronous presents have already queued our copy and presented; unowned skips
-            // (e.g. `present = "off"` or early error) still report the flip so
-            // `GetFrameStatisticsX` cannot stall.
-            super::frame::mark_flipped(token);
+            // Synchronous presents have already queued our copy/compositor work and signaled
+            // `(fence, value)` before `sc.Present`.
+            super::frame::mark_flipped_with_fence(token, Some((fence, value)));
+        }
+        PresentOutcome::Skipped => {
+            // Unowned skips (e.g. `present = "off"`, failed `Signal`, or early error) MUST NEVER
+            // attach an unsignalled fence; still report the flip so `GetFrameStatisticsX` cannot
+            // stall.
+            super::frame::mark_flipped_with_fence(token, None);
         }
         PresentOutcome::Deferred | PresentOutcome::DeferredAttached => {
             // `deferred_queue` owns `token` and calls `frame::mark_flipped` only after its
@@ -481,6 +487,7 @@ unsafe fn present_x_frame(
             crate::xlog_info!("D3D12.X: {frames} frames presented, {:.1} fps over the last 300", 300.0 / (now - t).as_secs_f64());
         }
         super::va_checks::summary("presentx");
+        super::frame::log_flip_stats_summary("presentx");
     }
     super::real::stop_if_device_removed();
     crate::gpu::pix_capture::present(frames);
@@ -2401,6 +2408,48 @@ unsafe fn overlay_window_metrics(fallback_w: u32, fallback_h: u32) -> (u32, u32,
 const OVERLAY_SRV_OFFSET: usize = MAX_PLANES;
 const COMPOSITOR_SRVS_PER_SLOT: usize = MAX_PLANES + 1;
 
+/// `UCL_COMPOSITOR_PLANE_BARRIERS`: opt-in (default OFF). When `1` / `true` / `on`,
+/// `Compositor::record` emits explicit `COMMON -> PIXEL_SHADER_RESOURCE` and
+/// `PIXEL_SHADER_RESOURCE -> COMMON` subresource-0 barriers around sampling each unique source
+/// plane instead of relying on implicit promotion/decay.
+fn parse_compositor_plane_barriers(raw: Option<&str>) -> bool {
+    let Some(s) = raw else { return false };
+    let t = s.trim();
+    t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("on")
+}
+
+fn compositor_plane_barriers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_compositor_plane_barriers(
+            std::env::var("UCL_COMPOSITOR_PLANE_BARRIERS").ok().as_deref(),
+        );
+        if on {
+            crate::xlog_info!(
+                "present: UCL_COMPOSITOR_PLANE_BARRIERS=1 enabled (explicit COMMON <-> PIXEL_SHADER_RESOURCE source-plane barriers)"
+            );
+        }
+        on
+    })
+}
+
+/// Collect unique source plane indices (excluding `dst_raw`, zero, and duplicate pointers) so
+/// explicit compositor plane barriers never emit duplicate transitions on a single resource.
+fn unique_compositor_plane_indices(plane_raws: &[usize], dst_raw: usize) -> Vec<usize> {
+    let mut out = Vec::with_capacity(plane_raws.len().min(MAX_PLANES));
+    let mut seen = [0usize; MAX_PLANES];
+    let mut seen_len = 0usize;
+    for (i, &raw) in plane_raws.iter().take(MAX_PLANES).enumerate() {
+        if raw == 0 || raw == dst_raw || seen[..seen_len].contains(&raw) {
+            continue;
+        }
+        seen[seen_len] = raw;
+        seen_len += 1;
+        out.push(i);
+    }
+    out
+}
+
 struct Compositor {
     root_sig: ID3D12RootSignature,
     psos: HashMap<i32, (ID3D12PipelineState, ID3D12PipelineState, ID3D12PipelineState)>,
@@ -2591,6 +2640,7 @@ impl Compositor {
         planes: &[(ID3D12Resource, D3D12_RESOURCE_DESC, [f32; 4])],
         slot: usize,
         overlay: Option<&compile_overlay::OverlayDraw<'_>>,
+        plane_barriers: bool,
     ) -> bool {
         let active = &planes[..planes.len().min(MAX_PLANES)];
         let plane_ok = |d: &D3D12_RESOURCE_DESC| {
@@ -2636,6 +2686,26 @@ impl Compositor {
             srv_desc.Anonymous.Texture2D.MipLevels = 1;
             dev.CreateShaderResourceView(res, Some(&srv_desc), srv_cpu);
         }
+        let barrier_planes: Vec<usize> = if plane_barriers {
+            let raws: Vec<usize> = active.iter().map(|(r, _, _)| r.as_raw() as usize).collect();
+            unique_compositor_plane_indices(&raws, dst.as_raw() as usize)
+        } else {
+            Vec::new()
+        };
+        if !barrier_planes.is_empty() {
+            let pre: Vec<D3D12_RESOURCE_BARRIER> = barrier_planes
+                .iter()
+                .map(|&i| {
+                    transition_sub(
+                        &active[i].0,
+                        0,
+                        D3D12_RESOURCE_STATE_COMMON,
+                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                    )
+                })
+                .collect();
+            list.ResourceBarrier(&pre);
+        }
         list.OMSetRenderTargets(1, Some(&rtv_cpu), false, None);
         list.RSSetViewports(&[D3D12_VIEWPORT {
             TopLeftX: 0.0,
@@ -2657,6 +2727,20 @@ impl Compositor {
             gpu.ptr += ((first + i) as u64) * (self.srv_inc as u64);
             list.SetGraphicsRootDescriptorTable(1, gpu);
             list.DrawInstanced(3, 1, 0, 0);
+        }
+        if !barrier_planes.is_empty() {
+            let post: Vec<D3D12_RESOURCE_BARRIER> = barrier_planes
+                .iter()
+                .map(|&i| {
+                    transition_sub(
+                        &active[i].0,
+                        0,
+                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                        D3D12_RESOURCE_STATE_COMMON,
+                    )
+                })
+                .collect();
+            list.ResourceBarrier(&post);
         }
         if let Some(ov) = overlay {
             self.draw_overlay(dev, list, dst_w, dst_h, &overlay_pso, ov, slot);
@@ -3504,7 +3588,7 @@ unsafe fn present_now(
                 crate::xlog_info!("present: compositing {} planes into {w}x{h} {:?} ({})", resolved.len(), fmt, info.join(", "));
             }
             p.list.ResourceBarrier(&[transition(&bb, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
-            if comp.record(&p.dev, &p.list, &bb, w, h, fmt, &resolved, p.ring.cur, None) {
+            if comp.record(&p.dev, &p.list, &bb, w, h, fmt, &resolved, p.ring.cur, None, compositor_plane_barriers()) {
                 let need_bb_copy = due || probe_luma || capture_snap_tex.is_some();
                 if need_bb_copy {
                     p.list.ResourceBarrier(&[transition(&bb, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
@@ -3694,7 +3778,6 @@ unsafe fn present_now(
         crate::xlog_error!("present: submit copy: {e}");
         return PresentOutcome::Skipped;
     }
-    let outcome = if deferred_present { PresentOutcome::Deferred } else { PresentOutcome::Presented };
     drop(queue_timer);
     if captured_snap {
         if let Some(s) = p.last_frame_copy.as_mut() {
@@ -3711,6 +3794,14 @@ unsafe fn present_now(
     }
     let dev = p.dev.clone();
     let dump_wait = (!p.dumps.is_empty()).then(|| (p.fence.clone(), p.value, p.event));
+    // Capture the signaled `(fence, value)` BEFORE releasing `PRESENTER` so `Presented` always
+    // carries the exact fence submitted for this frame (never attaching an unsignalled fence on
+    // `Skipped` or re-reading `p.value` after re-locking).
+    let outcome = if deferred_present {
+        PresentOutcome::Deferred
+    } else {
+        PresentOutcome::Presented { fence: p.fence.clone(), value: p.value }
+    };
     // Release `PRESENTER` before invoking DXGI `sc.Present(0, 0)` while `_gate` remains held so
     // unrelated queue retirements (`quiesce_queue`) never block on DXGI/WDDM stalls while
     // `ResizeBuffers`, concurrent `Present`, and `Presenter::drop` remain strictly serialized.
@@ -5082,6 +5173,7 @@ mod fastpath_tests {
                         &[(target.clone(), guest_desc, [0.0, 0.0, 1.0, 1.0])],
                         slot,
                         None,
+                        false,
                     ),
                     "{name}: Compositor::record must succeed"
                 );
@@ -5172,5 +5264,21 @@ mod fastpath_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn compositor_plane_barriers_defaults_off_and_deduplicates_plane_indices() {
+        assert!(!parse_compositor_plane_barriers(None));
+        assert!(!parse_compositor_plane_barriers(Some("")));
+        assert!(!parse_compositor_plane_barriers(Some("0")));
+        assert!(!parse_compositor_plane_barriers(Some("false")));
+        assert!(!parse_compositor_plane_barriers(Some("OFF")));
+        assert!(parse_compositor_plane_barriers(Some("1")));
+        assert!(parse_compositor_plane_barriers(Some(" true ")));
+        assert!(parse_compositor_plane_barriers(Some("ON")));
+
+        assert_eq!(unique_compositor_plane_indices(&[0x1000, 0x2000], 0x3000), vec![0, 1]);
+        assert_eq!(unique_compositor_plane_indices(&[0x1000, 0x1000, 0x2000], 0x3000), vec![0, 2]);
+        assert_eq!(unique_compositor_plane_indices(&[0, 0x3000, 0x2000], 0x3000), vec![2]);
     }
 }
