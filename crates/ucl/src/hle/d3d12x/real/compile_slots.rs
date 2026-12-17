@@ -1387,16 +1387,16 @@ fn driver_compile_identified_inner<R>(
         let before = stages.map_or_else(String::new, |(vs, ps)| stage_note(super::super::pso_async::job_elapsed(), vs, ps, waited));
         crate::xlog_info!("D3D12.X: driver compile start #{sequence}: {kind} PSO, {bytes} B DXIL{record}{before}");
     }
-    let started = std::time::Instant::now();
-    let _blob = BlobSupplied::set(cached);
-    let _active = ActiveDriverCompileGuard::enter(started, record, bytes, cached);
-    let _active_track = super::super::pso_async::enter_active_driver_compile(kind, sequence, record, bytes);
-    let _in_driver = super::super::pso_async::enter_driver_compile();
     let recipe_id = if super::super::pso_recipes::enabled() {
         super::super::pso_recipes::note_compile_start(kind, bytes, record, cached)
     } else {
         None
     };
+    let started = std::time::Instant::now();
+    let _blob = BlobSupplied::set(cached);
+    let _active = ActiveDriverCompileGuard::enter(started, record, bytes, cached);
+    let _active_track = super::super::pso_async::enter_active_driver_compile(kind, sequence, record, bytes);
+    let _in_driver = super::super::pso_async::enter_driver_compile();
     let r = build();
     drop(_in_driver);
     drop(_active_track);

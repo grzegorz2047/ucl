@@ -257,10 +257,22 @@ pub(in crate::hle::d3d12x) fn peek_at_console_addr(addr32: u32, max_slots: usize
 /// is in one of the console heaps.
 pub fn words_at(addr32: u32) -> Option<[u32; 8]> {
     let u = crate::gpu::uma::get()?;
-    let s = slot((u.base() + addr32 as usize) as u64)?;
+    let cpu = u.base().checked_add(addr32 as usize)? as u64;
+    let heaps = HEAPS.lock().unwrap();
+    let h = heaps.iter().find(|h| {
+        let start = h.shadow as u64;
+        let bytes = (h.n as u64).saturating_mul(h.slot_bytes() as u64);
+        cpu >= start && cpu < start.saturating_add(bytes)
+    })?;
+    let slot_bytes = h.slot_bytes() as usize;
+    let k = ((cpu - h.shadow as u64) / slot_bytes as u64) as usize;
+    let at = h.shadow.checked_add(k.checked_mul(slot_bytes)?)?;
     let mut w = [0u32; 8];
-    unsafe { std::ptr::copy_nonoverlapping(s.at as *const u32, w.as_mut_ptr(), if s.sampler { 4 } else { 8 }) };
-    Some(w)
+    // SAFETY: `HEAPS` is held so `h.shadow` cannot be detached/freed during the read, and
+    // `dstorage::read_own` (`ReadProcessMemory`) returns `false` without faulting if the
+    // title concurrently decommits or reprotects a `Memory::Title` heap page.
+    let ok = unsafe { crate::hle::dstorage::read_own(at, w.as_mut_ptr().cast::<u8>(), slot_bytes) };
+    ok.then_some(w)
 }
 
 /// Exact console words currently in view slots identified by heap generation and slot number.

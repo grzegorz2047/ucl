@@ -101,11 +101,17 @@ pub(in crate::hle::d3d12x) unsafe fn read_committed_into(at: usize, out: &mut [u
         out.fill(0);
         return false;
     };
-    // (the coherent window is committed as a whole: no `VirtualQuery`, which sizes a region by
-    // walking it)
-    if crate::gpu::uma::get().is_some_and(|u| u.in_committed_window(at, len)) {
-        std::ptr::copy_nonoverlapping(at as *const u8, out.as_mut_ptr(), len);
+    if len == 0 {
         return true;
+    }
+    // (the coherent window is committed as a whole: no `VirtualQuery`, which sizes a region by
+    // walking it; `read_own` + `copy_committed_region` keeps 0 `VirtualQuery` calls on the fast
+    // path while failing closed if a page was `VirtualProtect`ed)
+    if crate::gpu::uma::get().is_some_and(|u| u.in_committed_window(at, len)) {
+        if crate::hle::dstorage::read_own(at, out.as_mut_ptr(), len) {
+            return true;
+        }
+        return copy_committed_region(at, out.as_mut_ptr(), len);
     }
     // All of it readable (the usual case): one copy. `VirtualQuery` scans from the page asked
     // about to the end of its run of like pages, and the title's memory is a few runs of hundreds
@@ -114,9 +120,6 @@ pub(in crate::hle::d3d12x) unsafe fn read_committed_into(at: usize, out: &mut [u
     // page (and leaves the guard in place: `title_bytes_leave_guard_pages_alone`). Under Wine
     // that test fails with it (#2844), so there it is region by region.
     let mut read = 0usize;
-    if len == 0 {
-        return true;
-    }
     if !region_walk_only()
         && ReadProcessMemory(GetCurrentProcess(), at as *const c_void, out.as_mut_ptr() as *mut c_void, len, &mut read) != 0
         && read >= len

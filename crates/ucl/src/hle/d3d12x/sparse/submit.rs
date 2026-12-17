@@ -986,7 +986,7 @@ impl State {
                 let mgw = &s.free.mirror_gpu_writes;
                 let uav_tel = super::super::bind::root_uav_telemetry_snapshot();
                 crate::xlog_info!(
-                    "sparse windows timing: write-watch {} ms ({} dirty pages), lock wait {} ms, chunk scan {} ms, upload {} ms ({} runs, {} of them in {} dispatches); GPU views: {} tiles with video memory ({} at most, cap {}), {} filled ({} MB), {} refused, {} given back, {} holes asked again; early copies skipped: {} view, {} own; immediates: {} without tile, {} dropped{}; gpu_written_mirror[refills={} prevented={} pinned={} direct_l0={}]; root_uav[dispatches={} gt64k_bvh={} gt64k_res={} req_t={} sub_req={} sub_map={} sub_fill={} sub_ord={}]",
+                    "sparse windows timing: write-watch {} ms ({} dirty pages), lock wait {} ms, chunk scan {} ms, upload {} ms ({} runs, {} of them in {} dispatches); GPU views: {} tiles with video memory ({} at most, cap {}), {} filled ({} MB), {} refused, {} given back, {} holes asked again; early copies skipped: {} view, {} own; immediates: {} without tile, {} dropped{}; gpu_written_mirror[refills={} prevented={} pinned={} direct_l0={}]; root_uav[dispatches={} gt64k_bvh={} gt64k_res={} req_t={} inv={} remaps={} sub_req={} sub_map={} sub_fill={} sub_ord={}]",
                     ms(&WATCH[0]),
                     WATCH[1].load(Ordering::Relaxed),
                     ms(&PHASES[0]),
@@ -1016,6 +1016,8 @@ impl State {
                     uav_tel.gt64k_compressed_bvh,
                     uav_tel.gt64k_other_resource,
                     uav_tel.requested_tiles,
+                    uav_tel.root_uav_cache_invalidations,
+                    uav_tel.root_uav_remaps,
                     mgw.uav_tiles_requested,
                     mgw.uav_tiles_mapped,
                     mgw.uav_tiles_filled,

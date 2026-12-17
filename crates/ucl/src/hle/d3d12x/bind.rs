@@ -364,14 +364,19 @@ struct GfxWantSlot {
 
 impl GfxWantSlot {
     #[inline]
-    fn mark_slot_dirty(&mut self, i: u32) {
+    fn mark_slot_dirty(&mut self, i: u32) -> bool {
         if self.vw_gen.is_none() {
-            return;
+            return false;
         }
         if i < 64 {
-            self.dirty_mask |= 1u64 << i;
+            let bit = 1u64 << i;
+            let was_clean = (self.dirty_mask & bit) == 0 && !self.full_dirty;
+            self.dirty_mask |= bit;
+            was_clean
         } else {
+            let was_clean = !self.full_dirty;
             self.full_dirty = true;
+            was_clean
         }
     }
 
@@ -395,10 +400,11 @@ struct GfxWantCache {
 
 impl GfxWantCache {
     #[inline]
-    fn mark_slot_dirty(&mut self, i: u32) {
-        self.root_view.mark_slot_dirty(i);
-        self.mesh_stage.mark_slot_dirty(i);
-        self.other = None;
+    fn mark_slot_dirty(&mut self, i: u32) -> bool {
+        let a = self.root_view.mark_slot_dirty(i);
+        let b = self.mesh_stage.mark_slot_dirty(i);
+        let c = self.other.take().is_some();
+        a || b || c
     }
 
     #[cfg(test)]
@@ -834,17 +840,20 @@ impl State {
         if write_end > at {
             if let Some(t) = args.get_mut(at..write_end) {
                 let src = &bytes[..write_end - at];
+                let is_uav = old_kind == RootViewKind::Uav || new_kind == RootViewKind::Uav;
                 if t == src {
                     if is_descriptor && kind_changed {
-                        if gfx {
-                            self.cached_want_gfx.mark_slot_dirty(i);
+                        let invalidated = if gfx {
+                            self.cached_want_gfx.mark_slot_dirty(i)
                         } else {
-                            self.cached_want = None;
+                            self.cached_want.take().is_some()
+                        };
+                        if is_uav && invalidated {
+                            note_root_uav_cache_invalidation();
                         }
                     }
                     return;
                 }
-                let is_uav = old_kind == RootViewKind::Uav || new_kind == RootViewKind::Uav;
                 let keep_want = if is_descriptor
                     && !is_uav
                     && !kind_changed
@@ -863,7 +872,10 @@ impl State {
                 t.copy_from_slice(src);
                 if gfx {
                     if is_descriptor && !keep_want {
-                        self.cached_want_gfx.mark_slot_dirty(i);
+                        let invalidated = self.cached_want_gfx.mark_slot_dirty(i);
+                        if is_uav && invalidated {
+                            note_root_uav_cache_invalidation();
+                        }
                     }
                     if self.cached_table_gfx.is_some_and(|c| write_end > c.inline) {
                         self.cached_table_gfx = None;
@@ -873,7 +885,10 @@ impl State {
                     }
                 } else {
                     if is_descriptor && !keep_want {
-                        self.cached_want = None;
+                        let invalidated = self.cached_want.take().is_some();
+                        if is_uav && invalidated {
+                            note_root_uav_cache_invalidation();
+                        }
                     }
                     if self.cached_table.is_some_and(|c| write_end > c.inline) {
                         self.cached_table = None;
@@ -1545,9 +1560,9 @@ unsafe fn note_superseded_in_tables(u: &crate::gpu::uma::Uma, layout: Option<&La
             continue;
         }
         let addr = u.base() + offset;
-        if u.in_committed_window(addr, table.len()) {
-            std::ptr::copy_nonoverlapping(addr as *const u8, table.as_mut_ptr(), table.len());
-        } else {
+        if !(u.in_committed_window(addr, table.len())
+            && crate::hle::dstorage::read_own(addr, table.as_mut_ptr(), table.len()))
+        {
             table.fill(0);
             super::title_textures::read_committed_into(addr, &mut table);
         }
@@ -2018,8 +2033,19 @@ unsafe fn draw_rects(this: *mut c_void, list: &ID3D12GraphicsCommandList, pso: u
     }
     let mut views = Vec::new();
     for &(slot, (va, bytes, stride), _) in &vbs {
-        let (s, start) = (stride as usize, va as usize + first_vertex as usize * stride as usize);
-        let len = rects * 3 * s;
+        let s = stride as usize;
+        if va == 0 || s == 0 || s % 4 != 0 {
+            return false;
+        }
+        let Some(first_off) = (first_vertex as usize).checked_mul(s) else { return false };
+        let Some(len) = rects.checked_mul(3).and_then(|n| n.checked_mul(s)) else { return false };
+        let Some(end_off) = first_off.checked_add(len) else { return false };
+        if end_off > bytes as usize {
+            return false;
+        }
+        let Some(out_len) = rects.checked_mul(6).and_then(|n| n.checked_mul(s)) else { return false };
+        let Ok(out_bytes) = u32::try_from(out_len) else { return false };
+        let Some(start) = (va as usize).checked_add(first_off) else { return false };
         // (a buffer in a GPU view is read where the CPU has it, its CPU view: the range of the
         // vertices, which must be one piece there)
         let at = if in_views(va) {
@@ -2028,17 +2054,24 @@ unsafe fn draw_rects(this: *mut c_void, list: &ID3D12GraphicsCommandList, pso: u
         } else {
             start
         };
-        if va == 0 || s == 0 || s % 4 != 0 || first_vertex as usize * s + len > bytes as usize || !crate::gpu::shader::readable(at, len) {
+        if at.checked_add(len).is_none() {
             return false;
         }
-        let p = allocate_upload_memory(this, rects * 6 * s, 16);
+        let mut buf = vec![0u8; len];
+        if !crate::hle::dstorage::read_own(at, buf.as_mut_ptr(), len) {
+            return false;
+        }
+        let p = allocate_upload_memory(this, out_len, 16);
         if p.is_null() {
             return false;
         }
-        let word = |v: usize, w: usize| (at as *const u8).add(v * s + w * 4).cast::<u32>().read_unaligned();
+        let word = |v: usize, w: usize| {
+            let off = v * s + w * 4;
+            u32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
+        };
         for r in 0..rects {
             let out = p.add(r * 6 * s);
-            let src = (at as *const u8).add(r * 3 * s);
+            let src = buf.as_ptr().add(r * 3 * s);
             // v0 v1 v2, then v0 v2 v3
             std::ptr::copy_nonoverlapping(src, out, 3 * s);
             std::ptr::copy_nonoverlapping(src, out.add(3 * s), s);
@@ -2053,7 +2086,7 @@ unsafe fn draw_rects(this: *mut c_void, list: &ID3D12GraphicsCommandList, pso: u
         if pc_va == 0 {
             return false;
         }
-        views.push((slot, D3D12_VERTEX_BUFFER_VIEW { BufferLocation: pc_va, SizeInBytes: (rects * 6 * s) as u32, StrideInBytes: stride }));
+        views.push((slot, D3D12_VERTEX_BUFFER_VIEW { BufferLocation: pc_va, SizeInBytes: out_bytes, StrideInBytes: stride }));
     }
     for (slot, v) in &views {
         list.IASetVertexBuffers(*slot, Some(&[*v]));

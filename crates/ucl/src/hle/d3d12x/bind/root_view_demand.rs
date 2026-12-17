@@ -119,6 +119,13 @@ static ROOT_UAV_DISPATCHES: AtomicU64 = AtomicU64::new(0);
 static ROOT_UAV_GT64K_COMPRESSED_BVH: AtomicU64 = AtomicU64::new(0);
 static ROOT_UAV_GT64K_OTHER_RESOURCE: AtomicU64 = AtomicU64::new(0);
 static ROOT_UAV_REQUESTED_TILES: AtomicU64 = AtomicU64::new(0);
+static ROOT_UAV_CACHE_INVALIDATIONS: AtomicU64 = AtomicU64::new(0);
+static ROOT_UAV_REMAPS: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub(super) fn note_root_uav_cache_invalidation() {
+    ROOT_UAV_CACHE_INVALIDATIONS.fetch_add(1, Ordering::Relaxed);
+}
 
 /// Lightweight always-on root-UAV extent telemetry snapshot.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -127,6 +134,8 @@ pub(in crate::hle::d3d12x) struct RootUavTelemetrySnapshot {
     pub gt64k_compressed_bvh: u64,
     pub gt64k_other_resource: u64,
     pub requested_tiles: u64,
+    pub root_uav_cache_invalidations: u64,
+    pub root_uav_remaps: u64,
 }
 
 pub(in crate::hle::d3d12x) fn root_uav_telemetry_snapshot() -> RootUavTelemetrySnapshot {
@@ -135,6 +144,8 @@ pub(in crate::hle::d3d12x) fn root_uav_telemetry_snapshot() -> RootUavTelemetryS
         gt64k_compressed_bvh: ROOT_UAV_GT64K_COMPRESSED_BVH.load(Ordering::Relaxed),
         gt64k_other_resource: ROOT_UAV_GT64K_OTHER_RESOURCE.load(Ordering::Relaxed),
         requested_tiles: ROOT_UAV_REQUESTED_TILES.load(Ordering::Relaxed),
+        root_uav_cache_invalidations: ROOT_UAV_CACHE_INVALIDATIONS.load(Ordering::Relaxed),
+        root_uav_remaps: ROOT_UAV_REMAPS.load(Ordering::Relaxed),
     }
 }
 
@@ -169,6 +180,9 @@ impl RootViewWantCache {
         extent: u64,
     ) -> bool {
         if self.generation != vw_gen {
+            if self.len > 0 {
+                note_root_uav_cache_invalidation();
+            }
             self.generation = vw_gen;
             self.len = 0;
             self.next = 0;
@@ -230,27 +244,42 @@ pub(super) fn resolve_root_uav_extent_with(
     }
 }
 
-/// Generic root-UAV extent resolver (strictly outside `BindEntry::state`):
-/// 1. On 256-byte-aligned readable CPU mirrors, checks `bvh::compressed_blas_bytes(&hdr)`;
-/// 2. Otherwise checks owning live tracked buffer / bounded dedicated view reservation (`<= 16 MiB`);
+/// Guarded 64-byte header read from a CPU address using `dstorage::read_own`
+/// (`ReadProcessMemory`, identical to `bvh_tile_demand.rs`), returning `None` cleanly without
+/// raising an Access Violation if the page is unmapped, uncommitted, `PAGE_NOACCESS`,
+/// `PAGE_GUARD`, or concurrently decommitted/reprotected by a guest thread.
+fn read_hdr64_from_cpu(cpu: u64) -> Option<[u8; 64]> {
+    let at = usize::try_from(cpu).ok()?;
+    if at == 0 {
+        return None;
+    }
+    let mut hdr = [0u8; 64];
+    // SAFETY: `dstorage::read_own` performs a kernel-copied `ReadProcessMemory` on the current
+    // process, returning `false` on unreadable/unmapped/`PAGE_NOACCESS`/`PAGE_GUARD` pages
+    // without faulting or consuming `PAGE_GUARD`.
+    unsafe { crate::hle::dstorage::read_own(at, hdr.as_mut_ptr(), hdr.len()) }.then_some(hdr)
+}
+
+/// Generic root-UAV extent resolver (strictly outside `BindEntry::state`, invoked only when
+/// `UCL_ROOT_UAV_FULL_EXTENT=1`):
+/// 1. On 256-byte-aligned GPU-view addresses with a mapped CPU mirror, reads 64 bytes via
+///    SEH-safe `dstorage::read_own` and checks `bvh::compressed_blas_bytes(&hdr)`;
+/// 2. Otherwise checks guest-owned live console buffers (`real::console_buffer_room_at_va`) or
+///    a bounded dedicated view reservation (`Uma::view_reservation`, `<= 16 MiB`) — never
+///    `real::live_pc_buffer_room`, which tracks unrelated non-UMA PC addresses;
 /// 3. Falls back to `ROOT_VIEW_BYTES` (64 KiB).
 pub(super) fn resolve_root_uav_extent(va: u64) -> ResolvedRootUavExtent {
     resolve_root_uav_extent_with(
         va,
         |addr| {
-            let cpu = super::super::gpu_view_demand::cpu(addr);
-            if cpu == 0 || cpu == addr || !crate::gpu::shader::readable(cpu as usize, 64) {
+            let cpu = super::super::gpu_view_demand::cpu_run(addr, 64)?;
+            if cpu == 0 || cpu == addr {
                 return None;
             }
-            let mut hdr = [0u8; 64];
-            // SAFETY: `shader::readable(cpu, 64)` confirmed 64 readable bytes in the CPU mirror.
-            unsafe {
-                std::ptr::copy_nonoverlapping(cpu as *const u8, hdr.as_mut_ptr(), 64);
-            }
-            Some(hdr)
+            read_hdr64_from_cpu(cpu)
         },
-        |addr, cap| {
-            if let Some(room) = super::super::real::live_pc_buffer_room(addr, cap) {
+        |addr, _cap| {
+            if let Some(room) = super::super::real::console_buffer_room_at_va(addr) {
                 return Some(room);
             }
             crate::gpu::uma::get()
@@ -295,19 +324,20 @@ pub(super) fn want_root_uav_bindings_with(
     let mut any_bvh_gt64k = false;
     let mut any_other_gt64k = false;
     let mut requested_tiles = 0u64;
+    let mut remaps = 0u64;
     for &b in bindings {
         if b.va == 0 {
             continue;
         }
-        let resolved = resolve(b.va);
-        if resolved.bytes > ROOT_VIEW_BYTES {
-            match resolved.source {
-                RootUavExtentSource::CompressedBvh => any_bvh_gt64k = true,
-                RootUavExtentSource::OtherResource => any_other_gt64k = true,
-                RootUavExtentSource::Default64K => {}
-            }
-        }
         let effective_len = if full_extent {
+            let resolved = resolve(b.va);
+            if resolved.bytes > ROOT_VIEW_BYTES {
+                match resolved.source {
+                    RootUavExtentSource::CompressedBvh => any_bvh_gt64k = true,
+                    RootUavExtentSource::OtherResource => any_other_gt64k = true,
+                    RootUavExtentSource::Default64K => {}
+                }
+            }
             resolved.bytes.max(ROOT_VIEW_BYTES)
         } else {
             ROOT_VIEW_BYTES
@@ -316,6 +346,7 @@ pub(super) fn want_root_uav_bindings_with(
         if cache.check_or_insert(b.kind, vw_gen, b.va, effective_len) {
             want(path, b.va, effective_len, vw_gen);
             requested_tiles = requested_tiles.saturating_add(tile_span_count(b.va, effective_len));
+            remaps = remaps.saturating_add(1);
         }
     }
     ROOT_UAV_DISPATCHES.fetch_add(1, Ordering::Relaxed);
@@ -328,11 +359,17 @@ pub(super) fn want_root_uav_bindings_with(
     if requested_tiles != 0 {
         ROOT_UAV_REQUESTED_TILES.fetch_add(requested_tiles, Ordering::Relaxed);
     }
+    if remaps != 0 {
+        ROOT_UAV_REMAPS.fetch_add(remaps, Ordering::Relaxed);
+    }
 }
 
-/// Resolve and request root-UAV bindings strictly OUTSIDE `BindEntry::state`. Always records
-/// lightweight extent telemetry and notifies `sparse::will_write`; expands `gpu_view_demand`
-/// past 64 KiB only when `UCL_ROOT_UAV_FULL_EXTENT=1` (default OFF).
+/// Resolve and request root-UAV bindings strictly OUTSIDE `BindEntry::state`. When
+/// `UCL_ROOT_UAV_FULL_EXTENT=0` (default OFF), stays zero-cost by skipping guest-header /
+/// range resolution completely and demanding `ROOT_VIEW_BYTES` (64 KiB); when
+/// `UCL_ROOT_UAV_FULL_EXTENT=1`, resolves checked extent up to 16 MiB via SEH-safe `read_own`
+/// and guest-owned ranges. Always notifies `sparse::will_write` and updates lightweight
+/// invalidation / remap telemetry.
 pub(super) fn want_root_uav_bindings(
     bindings: &[RootViewBinding],
     path: super::super::gpu_view_demand::Path,
@@ -546,6 +583,7 @@ mod root_uav_extent_tests {
         s.put_arg_bytes_with_kind(false, 0, 0, &(a + 0x1000).to_le_bytes(), Some(RootViewKind::Srv));
         s.put_arg_bytes_with_kind(false, 1, 0, &va1.to_le_bytes(), Some(RootViewKind::Uav));
 
+        let tel_before = root_uav_telemetry_snapshot();
         let mut cache = RootViewWantCache::new();
         let mut demanded: Vec<(u64, u64)> = Vec::new();
         let mut writes: Vec<(u64, u64)> = Vec::new();
@@ -654,6 +692,22 @@ mod root_uav_extent_tests {
                 RootViewBinding { slot: 1, kind: RootViewKind::Uav, va: va2 },
             ]
         );
+
+        let tel_after = root_uav_telemetry_snapshot();
+        // Invalidations: step 2 (bind cache VA update), step 5 (want-cache gen bump), step 6 (bind cache kind change).
+        assert!(
+            tel_after.root_uav_cache_invalidations >= tel_before.root_uav_cache_invalidations + 3,
+            "expected >= 3 root-UAV cache invalidations (before={}, after={})",
+            tel_before.root_uav_cache_invalidations,
+            tel_after.root_uav_cache_invalidations,
+        );
+        // Re-maps: steps 1, 2, 4, 5 (step 3 was a cache hit).
+        assert!(
+            tel_after.root_uav_remaps >= tel_before.root_uav_remaps + 4,
+            "expected >= 4 root-UAV remaps (before={}, after={})",
+            tel_before.root_uav_remaps,
+            tel_after.root_uav_remaps,
+        );
     }
 
     #[test]
@@ -681,7 +735,7 @@ mod root_uav_extent_tests {
             ResolvedRootUavExtent { bytes: ROOT_UAV_MAX_EXTENT_BYTES, source: RootUavExtentSource::OtherResource }
         );
 
-        // 4. Default-OFF flag requests only 64 KiB while STILL incrementing always-on >64 KiB telemetry.
+        // 4. Default-OFF flag is strictly zero-cost: NEVER invokes the extent resolver and requests only 64 KiB.
         assert!(!parse_env_default_off(None));
         assert!(!parse_env_default_off(Some("0")));
         assert!(parse_env_default_off(Some("1")));
@@ -693,34 +747,166 @@ mod root_uav_extent_tests {
         let before = root_uav_telemetry_snapshot();
         let mut cache = RootViewWantCache::new();
         let mut got_off = Vec::new();
+        let mut resolve_calls_off = 0usize;
         want_root_uav_bindings_with(
             &[RootViewBinding { slot: 0, kind: RootViewKind::Uav, va }],
             Path::RootView,
             (1, 0),
             false,
             &mut cache,
-            |_| r_bvh,
+            |_| {
+                resolve_calls_off += 1;
+                r_bvh
+            },
             |_, _| {},
             |_, addr, len, _| got_off.push((addr, len)),
         );
+        assert_eq!(resolve_calls_off, 0, "default-OFF path must never read guest headers or resolve extents");
         assert_eq!(got_off, vec![(va, ROOT_VIEW_BYTES)]);
         let mid = root_uav_telemetry_snapshot();
         assert!(mid.dispatches >= before.dispatches + 1);
-        assert!(mid.gt64k_compressed_bvh >= before.gt64k_compressed_bvh + 1);
+        assert!(mid.root_uav_remaps >= before.root_uav_remaps + 1);
 
-        // 5. Opt-in-ON flag requests full resolved 256 KiB extent (cache misses because extent changed 64K -> 256K).
+        // 5. Opt-in-ON flag invokes resolver, increments >64 KiB telemetry, and requests full resolved 256 KiB extent
+        //    (cache misses because extent changed 64K -> 256K).
         let mut got_on = Vec::new();
+        let mut resolve_calls_on = 0usize;
         want_root_uav_bindings_with(
             &[RootViewBinding { slot: 0, kind: RootViewKind::Uav, va }],
             Path::RootView,
             (1, 0),
             true,
             &mut cache,
-            |_| r_bvh,
+            |_| {
+                resolve_calls_on += 1;
+                r_bvh
+            },
             |_, _| {},
             |_, addr, len, _| got_on.push((addr, len)),
         );
+        assert_eq!(resolve_calls_on, 1);
         assert_eq!(got_on, vec![(va, 256 << 10)]);
+        let after_on = root_uav_telemetry_snapshot();
+        assert!(after_on.gt64k_compressed_bvh >= mid.gt64k_compressed_bvh + 1);
+        assert!(after_on.root_uav_remaps >= mid.root_uav_remaps + 1);
+    }
+
+    #[test]
+    fn root_uav_header_read_falls_back_cleanly_on_noaccess_guard_and_uncommitted_pages() {
+        use windows_sys::Win32::System::Memory::{
+            VirtualAlloc, VirtualFree, VirtualProtect, VirtualQuery, MEMORY_BASIC_INFORMATION,
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_GUARD, PAGE_NOACCESS, PAGE_READWRITE,
+        };
+
+        let hdr_256k = make_compressed_blas_hdr(256 << 10);
+        unsafe {
+            // Reserve 2 pages: page 0 committed RW with a valid compressed BLAS header, page 1 uncommitted.
+            let base = VirtualAlloc(std::ptr::null(), 0x2000, MEM_RESERVE, PAGE_NOACCESS);
+            assert!(!base.is_null(), "VirtualAlloc(MEM_RESERVE) failed");
+            let page0 = VirtualAlloc(base, 0x1000, MEM_COMMIT, PAGE_READWRITE);
+            assert_eq!(page0, base, "VirtualAlloc(MEM_COMMIT) page 0 failed");
+            std::ptr::copy_nonoverlapping(hdr_256k.as_ptr(), page0.cast::<u8>(), hdr_256k.len());
+
+            let page0_va = page0 as usize as u64;
+            let page1_va = (page0 as usize + 0x1000) as u64;
+            assert_eq!(page0_va & 0xFF, 0);
+
+            // 1. Committed readable page resolves CompressedBvh (256 KiB).
+            let ok_res = resolve_root_uav_extent_with(
+                page0_va,
+                read_hdr64_from_cpu,
+                |_, _| None,
+                |_| Some(ROOT_UAV_MAX_EXTENT_BYTES),
+            );
+            assert_eq!(
+                ok_res,
+                ResolvedRootUavExtent {
+                    bytes: 256 << 10,
+                    source: RootUavExtentSource::CompressedBvh,
+                }
+            );
+
+            // 2. PAGE_NOACCESS falls back cleanly to Default64K without AV.
+            let mut old = 0u32;
+            assert_ne!(
+                VirtualProtect(page0 as *const c_void, 0x1000, PAGE_NOACCESS, &mut old),
+                0,
+                "VirtualProtect(PAGE_NOACCESS) failed"
+            );
+            assert_eq!(read_hdr64_from_cpu(page0_va), None);
+            let noaccess_res = resolve_root_uav_extent_with(
+                page0_va,
+                read_hdr64_from_cpu,
+                |_, _| None,
+                |_| Some(ROOT_UAV_MAX_EXTENT_BYTES),
+            );
+            assert_eq!(
+                noaccess_res,
+                ResolvedRootUavExtent {
+                    bytes: ROOT_VIEW_BYTES,
+                    source: RootUavExtentSource::Default64K,
+                }
+            );
+
+            // 3. PAGE_READWRITE | PAGE_GUARD falls back cleanly to Default64K without AV or consuming PAGE_GUARD.
+            assert_ne!(
+                VirtualProtect(
+                    page0 as *const c_void,
+                    0x1000,
+                    PAGE_READWRITE | PAGE_GUARD,
+                    &mut old,
+                ),
+                0,
+                "VirtualProtect(PAGE_READWRITE | PAGE_GUARD) failed"
+            );
+            assert_eq!(read_hdr64_from_cpu(page0_va), None);
+            let guard_res = resolve_root_uav_extent_with(
+                page0_va,
+                read_hdr64_from_cpu,
+                |_, _| None,
+                |_| Some(ROOT_UAV_MAX_EXTENT_BYTES),
+            );
+            assert_eq!(
+                guard_res,
+                ResolvedRootUavExtent {
+                    bytes: ROOT_VIEW_BYTES,
+                    source: RootUavExtentSource::Default64K,
+                }
+            );
+            let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+            assert_ne!(
+                VirtualQuery(
+                    page0 as *const c_void,
+                    &mut mbi,
+                    std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+                ),
+                0
+            );
+            assert_ne!(
+                mbi.Protect & PAGE_GUARD,
+                0,
+                "guarded header read must not consume PAGE_GUARD"
+            );
+
+            // 4. Uncommitted (MEM_RESERVE) page 1 and unmapped low VA fall back cleanly without AV.
+            assert_eq!(read_hdr64_from_cpu(page1_va), None);
+            let uncomm_res = resolve_root_uav_extent_with(
+                page1_va,
+                read_hdr64_from_cpu,
+                |_, _| None,
+                |_| Some(ROOT_UAV_MAX_EXTENT_BYTES),
+            );
+            assert_eq!(
+                uncomm_res,
+                ResolvedRootUavExtent {
+                    bytes: ROOT_VIEW_BYTES,
+                    source: RootUavExtentSource::Default64K,
+                }
+            );
+            assert_eq!(read_hdr64_from_cpu(0x1000), None);
+
+            VirtualFree(base, 0, MEM_RELEASE);
+        }
     }
 
     #[test]

@@ -1121,18 +1121,26 @@ impl Store {
                 continue;
             }
             let path = self.shaders_dir.join(format!("{key:016x}.bin"));
-            if self.write_atomic_once(&path, blob).is_ok() {
-                self.written_shaders.insert(*key as usize, ());
-            } else {
-                return false;
+            match self.write_atomic_once(&path, blob) {
+                Ok(()) => {
+                    self.written_shaders.insert(*key as usize, ());
+                }
+                Err(e) => {
+                    record_capture_failure(snap.id, "shader", &path, &e);
+                    return false;
+                }
             }
         }
         if !self.written_recipes.contains(snap.id as usize) {
             let path = self.recipes_dir.join(format!("{:016x}.rcp", snap.id));
-            if self.write_atomic_once(&path, &snap.encoded).is_ok() {
-                self.written_recipes.insert(snap.id as usize, ());
-            } else {
-                return false;
+            match self.write_atomic_once(&path, &snap.encoded) {
+                Ok(()) => {
+                    self.written_recipes.insert(snap.id as usize, ());
+                }
+                Err(e) => {
+                    record_capture_failure(snap.id, "recipe", &path, &e);
+                    return false;
+                }
             }
         }
         true
@@ -1167,8 +1175,10 @@ impl Store {
         dxil_bytes: usize,
         record: Option<u64>,
         cached: bool,
-    ) -> u64 {
-        let _ = self.persist_snapshot(snap);
+    ) -> Option<u64> {
+        if !self.persist_snapshot(snap) {
+            return None;
+        }
         let rec = match record {
             Some(h) if h != 0 => format!("\"{h:016x}\""),
             _ => "null".to_string(),
@@ -1184,7 +1194,7 @@ impl Store {
             cached,
         );
         self.append_event_line(&line);
-        snap.id
+        Some(snap.id)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1221,7 +1231,9 @@ impl Store {
     }
 
     fn note_variant(&self, snap: &RecipeSnapshot, variant: VariantKind) {
-        let _ = self.persist_snapshot(snap);
+        if !self.persist_snapshot(snap) {
+            return;
+        }
         let line = format!(
             "{{\"ev\":\"variant\",\"id\":\"{:016x}\",\"variant\":\"{}\"}}",
             snap.id,
@@ -1232,6 +1244,32 @@ impl Store {
 }
 
 static STORE: OnceLock<Option<Store>> = OnceLock::new();
+static CAPTURE_FAILURES: AtomicU64 = AtomicU64::new(0);
+
+fn record_capture_failure(id: u64, what: &str, path: &Path, err: &std::io::Error) {
+    let n = CAPTURE_FAILURES.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 8 || n.is_power_of_two() {
+        crate::xlog_warn!(
+            "D3D12.X: UCL_PSO_RECIPE_DUMP failed to persist {what} for recipe {id:016x} ({}): {err} (capture_failures={n})",
+            path.display()
+        );
+    }
+}
+
+/// Number of recipe/shader persistence failures encountered while `UCL_PSO_RECIPE_DUMP` was active.
+pub(crate) fn capture_failures() -> u64 {
+    CAPTURE_FAILURES.load(Ordering::Relaxed)
+}
+
+/// Log a shutdown summary warning if any recipe/shader capture persistence failures occurred.
+pub(crate) fn log_capture_failures_if_any() {
+    let n = capture_failures();
+    if n > 0 {
+        crate::xlog_warn!(
+            "D3D12.X: UCL_PSO_RECIPE_DUMP encountered {n} capture persistence failure(s); unpersisted recipes were omitted from events.jsonl"
+        );
+    }
+}
 
 fn store() -> Option<&'static Store> {
     STORE
@@ -1267,7 +1305,8 @@ pub(crate) fn enabled() -> bool {
 }
 
 /// Persist the thread's active recipe snapshot and emit a flushed `start` event RIGHT BEFORE
-/// entering the driver compiler. Returns `Some(recipe_id)` if recorded.
+/// entering the driver compiler. Returns `Some(recipe_id)` if persisted and recorded, or `None`
+/// if disabled, no active recipe is bound, or persisting the shader/recipe failed.
 pub(crate) fn note_compile_start(
     compile_kind: &str,
     dxil_bytes: usize,
@@ -1276,7 +1315,7 @@ pub(crate) fn note_compile_start(
 ) -> Option<u64> {
     let s = store()?;
     let snap = current_recipe()?;
-    Some(s.note_start(&snap, compile_kind, dxil_bytes, record, cached))
+    s.note_start(&snap, compile_kind, dxil_bytes, record, cached)
 }
 
 /// Emit a flushed `finish` event RIGHT AFTER returning from the driver compiler.
@@ -1791,9 +1830,13 @@ mod tests {
         let snap2 = RecipeSnapshot::from_recipe(&recipe, vec![(key, Arc::clone(&blob))]);
         assert_eq!(snap1.id, snap2.id, "identical recipes must hash to identical ids");
 
-        let id1 = store.note_start(&snap1, "compute", 1024, Some(key), false);
+        let id1 = store
+            .note_start(&snap1, "compute", 1024, Some(key), false)
+            .expect("note_start 1 persisted");
         store.note_finish(id1, "compute", 1024, Some(key), false, 250, Some(true));
-        let id2 = store.note_start(&snap2, "compute", 2048, Some(key), false);
+        let id2 = store
+            .note_start(&snap2, "compute", 2048, Some(key), false)
+            .expect("note_start 2 persisted");
         assert_eq!(id1, id2);
         store.note_variant(&snap2, VariantKind::IndirectWhole);
         store.note_variant(&snap2, VariantKind::RemapFallback);
@@ -1877,5 +1920,83 @@ mod tests {
         let flags_off = std::mem::offset_of!(D3D12_GRAPHICS_PIPELINE_STATE_DESC, Flags);
         let captured_flags = u32::from_le_bytes(raw_desc[flags_off..flags_off + 4].try_into().unwrap());
         assert_eq!(captured_flags, 0, "captured recipe must keep un-mutated guest flags");
+    }
+
+    #[test]
+    fn persist_failure_increments_capture_failures_and_skips_start_event() {
+        let blob: Arc<[u8]> = Arc::from([0xCDu8; 64].as_slice());
+        let key = crate::gpu::shader::fnv64(&blob);
+        let recipe = Recipe::Compute {
+            cs_key: key,
+            flags: 0,
+            node_mask: 0,
+        };
+        let snap = RecipeSnapshot::from_recipe(&recipe, vec![(key, Arc::clone(&blob))]);
+
+        // 1. Replace `recipes` directory with a blocking regular file so recipe persistence fails.
+        let dir_rcp = unique_temp_dir("persist-fail-rcp");
+        let store_rcp = Store::open(dir_rcp.clone()).expect("open store for recipe failure test");
+        let recipes_path = dir_rcp.join("recipes");
+        std::fs::remove_dir(&recipes_path).expect("remove empty recipes dir");
+        std::fs::write(&recipes_path, b"blocking-file").expect("create blocking file at recipes path");
+
+        let before = capture_failures();
+        assert_eq!(
+            store_rcp.note_start(&snap, "compute", 4096, Some(key), false),
+            None,
+            "note_start must return None when recipe persistence fails"
+        );
+        let after_start = capture_failures();
+        assert!(
+            after_start >= before + 1,
+            "recipe persist failure must increment capture_failures (before={before}, after={after_start})"
+        );
+        store_rcp.note_variant(&snap, VariantKind::IndirectWhole);
+        let after_var = capture_failures();
+        assert!(
+            after_var >= after_start + 1,
+            "variant persist failure must also increment capture_failures"
+        );
+        drop(store_rcp);
+        let events_rcp = std::fs::read_to_string(dir_rcp.join("events.jsonl")).unwrap_or_default();
+        assert!(
+            events_rcp.trim().is_empty(),
+            "events.jsonl must not contain Start/Variant events for an unpersisted recipe: {events_rcp:?}"
+        );
+
+        // 2. Replace `shaders` directory with a blocking regular file so shader persistence fails first.
+        let dir_sh = unique_temp_dir("persist-fail-sh");
+        let store_sh = Store::open(dir_sh.clone()).expect("open store for shader failure test");
+        let shaders_path = dir_sh.join("shaders");
+        std::fs::remove_dir(&shaders_path).expect("remove empty shaders dir");
+        std::fs::write(&shaders_path, b"blocking-file").expect("create blocking file at shaders path");
+
+        let before_sh = capture_failures();
+        assert_eq!(
+            store_sh.note_start(&snap, "compute", 4096, Some(key), false),
+            None,
+            "note_start must return None when shader persistence fails"
+        );
+        let after_sh = capture_failures();
+        assert!(
+            after_sh >= before_sh + 1,
+            "shader persist failure must increment capture_failures"
+        );
+        drop(store_sh);
+        let events_sh = std::fs::read_to_string(dir_sh.join("events.jsonl")).unwrap_or_default();
+        assert!(
+            events_sh.trim().is_empty(),
+            "events.jsonl must not contain Start events when shader persistence failed: {events_sh:?}"
+        );
+        assert!(
+            !dir_sh
+                .join("recipes")
+                .join(format!("{:016x}.rcp", snap.id))
+                .exists(),
+            "recipe file must not be written when shader persistence failed"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir_rcp);
+        let _ = std::fs::remove_dir_all(&dir_sh);
     }
 }

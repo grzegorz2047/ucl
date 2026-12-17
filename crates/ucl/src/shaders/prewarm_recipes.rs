@@ -430,6 +430,25 @@ struct BatchState {
     need_recycle: bool,
 }
 
+/// Compute the CLI exit code for `ucl prewarm-recipes`:
+/// - `1`: hard failure (any replay error `errs > 0` or failed driver-blob verification `!verify_ok`)
+/// - `3`: incomplete run (time-capped with `remaining > 0` uncompiled recipes and zero hard failures)
+/// - `0`: complete clean run (`errs == 0`, `verify_ok`, and no time-capped remainder)
+pub(super) fn prewarm_exit_code(
+    errs: usize,
+    verify_ok: bool,
+    time_capped: bool,
+    remaining: usize,
+) -> i32 {
+    if !verify_ok || errs > 0 {
+        1
+    } else if time_capped && remaining > 0 {
+        3
+    } else {
+        0
+    }
+}
+
 pub(super) fn run(dir: &Path, args: &[String]) -> i32 {
     if matches!(dir.to_str(), Some("--help" | "-h")) {
         print!("{HELP}");
@@ -667,14 +686,14 @@ pub(super) fn run(dir: &Path, args: &[String]) -> i32 {
     let ok = ok_count.load(Ordering::Relaxed);
     let errs = err_count.load(Ordering::Relaxed);
     let recycles = recycled_count.load(Ordering::Relaxed);
+    let remaining = plan.len().saturating_sub(cursor);
+    let time_capped = stopped_by_time.load(Ordering::Relaxed);
     println!(
-        "ucl prewarm-recipes: done in {:.1}s (ok={ok}, err={errs}, remaining={}, recycles={}, time_capped={})",
+        "ucl prewarm-recipes: done in {:.1}s (ok={ok}, err={errs}, remaining={remaining}, recycles={recycles}, time_capped={time_capped})",
         started.elapsed().as_secs_f64(),
-        plan.len().saturating_sub(cursor),
-        recycles,
-        stopped_by_time.load(Ordering::Relaxed),
     );
 
+    let mut verify_ok = true;
     if !opts.no_verify {
         let report = driver_cache::verify_written_blobs();
         println!(
@@ -701,11 +720,22 @@ pub(super) fn run(dir: &Path, args: &[String]) -> i32 {
                 report.bad,
                 report.tmp,
             );
-            return 1;
+            verify_ok = false;
         }
     }
 
-    0
+    if errs > 0 {
+        eprintln!(
+            "ucl prewarm-recipes: FAILED ({errs} recipe replay error(s), ok={ok}, remaining={remaining})"
+        );
+    }
+    if time_capped && remaining > 0 {
+        eprintln!(
+            "ucl prewarm-recipes: INCOMPLETE (time-capped with {remaining} remaining)"
+        );
+    }
+
+    prewarm_exit_code(errs, verify_ok, time_capped, remaining)
 }
 
 #[cfg(test)]
@@ -1006,5 +1036,26 @@ mod tests {
         assert!(parse_options(&["--workers".into(), "0".into()]).is_err());
         assert!(parse_options(&["--only".into(), "bogus".into()]).is_err());
         assert!(parse_options(&["--unknown-flag".into()]).is_err());
+    }
+
+    #[test]
+    fn prewarm_exit_code_reports_errors_verification_failures_and_time_capped_incomplete() {
+        // Clean complete run -> 0.
+        assert_eq!(prewarm_exit_code(0, true, false, 0), 0);
+        // Time-capped right as the last item finished (remaining == 0) -> 0.
+        assert_eq!(prewarm_exit_code(0, true, true, 0), 0);
+        // Any replay error must return non-zero (1) even when blob verification passed.
+        assert_eq!(prewarm_exit_code(1, true, false, 0), 1);
+        assert_eq!(prewarm_exit_code(4, true, false, 0), 1);
+        // Failed blob verification must return 1 even with 0 replay errors.
+        assert_eq!(prewarm_exit_code(0, false, false, 0), 1);
+        assert_eq!(prewarm_exit_code(2, false, false, 0), 1);
+        // Time-capped with remaining > 0 and no hard failures -> distinct non-zero exit code 3.
+        assert_eq!(prewarm_exit_code(0, true, true, 1), 3);
+        assert_eq!(prewarm_exit_code(0, true, true, 17), 3);
+        // Hard errors (replay errors or failed verification) take precedence over time-cap status.
+        assert_eq!(prewarm_exit_code(1, true, true, 5), 1);
+        assert_eq!(prewarm_exit_code(0, false, true, 5), 1);
+        assert_eq!(prewarm_exit_code(2, false, true, 5), 1);
     }
 }

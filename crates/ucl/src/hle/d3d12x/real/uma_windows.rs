@@ -114,6 +114,33 @@ impl VaOverlapIndex {
         }
         Ok(Some(first))
     }
+
+    /// Remaining bytes from `va` to the end of the tightest indexed entry covering `va`
+    /// (`start <= va < end`), or `None` if no entry covers `va`.
+    fn room_at(&self, va: usize) -> Option<u64> {
+        debug_assert!(!self.dirty);
+        if self.entries.is_empty() {
+            return None;
+        }
+        let hi = self.entries.partition_point(|&(p, _, _)| p <= va);
+        if hi == 0 || self.prefix_max_end[hi - 1] <= va {
+            return None;
+        }
+        let lo = self.prefix_max_end[..hi].partition_point(|&m| m <= va);
+        let mut best: Option<(usize, usize)> = None;
+        for &(p, e, _) in &self.entries[lo..hi] {
+            if e > va {
+                let len = e - p;
+                let room = e - va;
+                if best.is_none_or(|(best_len, best_room)| {
+                    len < best_len || (len == best_len && room < best_room)
+                }) {
+                    best = Some((len, room));
+                }
+            }
+        }
+        best.map(|(_, room)| room as u64)
+    }
 }
 
 /// Console buffers placed in unified memory (`live`) plus released console buffers still held in
@@ -305,6 +332,24 @@ pub fn console_buffer(res: usize) -> Option<(usize, usize)> {
 /// Where the live console buffers are in unified memory: (address, bytes).
 pub(crate) fn console_buffer_ranges() -> Vec<(usize, usize)> {
     UMA_BUFFERS.lock().unwrap().as_ref().map_or_else(Vec::new, |st| st.live.values().map(|&(p, n, _)| (p, n)).collect())
+}
+
+/// Non-blocking query for remaining bytes from guest UMA VA `va` to the end of the tightest
+/// live console-tracked buffer covering `va` in `UMA_BUFFERS`. Strictly queries guest-owned
+/// UMA buffers (never non-UMA PC buffers from `live_pc_buffer_room`). Returns `None` if no
+/// live console buffer contains `va` or if `UMA_BUFFERS` is contended.
+pub(in crate::hle::d3d12x) fn console_buffer_room_at_va(va: u64) -> Option<u64> {
+    let va = usize::try_from(va).ok()?;
+    if va == 0 || UMA_BUFFERS_COUNT.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let mut g = UMA_BUFFERS.try_lock().ok()?;
+    let st = g.as_mut()?;
+    if st.live.is_empty() {
+        return None;
+    }
+    st.ensure_live_index();
+    st.live_index.room_at(va)
 }
 
 /// Number of live console buffers in unified memory.
@@ -970,5 +1015,34 @@ mod tests {
             })
             .expect("UMA_BUFFERS remained contended");
         assert!(matches!(unique, UniqueConsoleBuffer::Ambiguous));
+    }
+
+    #[test]
+    fn va_overlap_index_room_at_returns_tightest_console_buffer_room() {
+        let mut idx = VaOverlapIndex::default();
+        assert_eq!(idx.room_at(0x1000), None);
+
+        idx.rebuild_from(
+            [
+                (0x1_0000usize, 0x4_0000usize, 1usize), // [0x10000, 0x50000) len 256 KiB
+                (0x2_0000usize, 0x1_0000usize, 2usize), // [0x20000, 0x30000) len 64 KiB (nested)
+                (0x8_0000usize, 0x2_0000usize, 3usize), // [0x80000, 0xA0000) len 128 KiB
+            ]
+            .into_iter(),
+        );
+
+        assert_eq!(idx.room_at(0x0_FFFF), None);
+        assert_eq!(idx.room_at(0x1_0000), Some(0x4_0000));
+        assert_eq!(idx.room_at(0x1_8000), Some(0x3_8000));
+        // Inside nested sub-buffer: tightest enclosing console buffer wins.
+        assert_eq!(idx.room_at(0x2_0000), Some(0x1_0000));
+        assert_eq!(idx.room_at(0x2_4000), Some(0x0_C000));
+        // Past nested sub-buffer end: falls back to outer buffer.
+        assert_eq!(idx.room_at(0x3_0000), Some(0x2_0000));
+        // Exclusive end boundary of outer buffer.
+        assert_eq!(idx.room_at(0x5_0000), None);
+        assert_eq!(idx.room_at(0x7_FFFF), None);
+        assert_eq!(idx.room_at(0x8_1000), Some(0x1_F000));
+        assert_eq!(idx.room_at(0xA_0000), None);
     }
 }

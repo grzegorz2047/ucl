@@ -347,7 +347,7 @@ pub(super) unsafe fn gpu_va_in_probes(
     if bytes == 0 {
         return (0, 0);
     }
-    if !crate::gpu::shader::readable(va as usize, bytes_usize) {
+    let note_dropped_unreadable = || {
         super::super::va_checks::note(
             super::super::va_checks::Site::VertexIndex,
             if va == 0 { super::super::va_checks::Reason::Zero } else { super::super::va_checks::Reason::Unbacked },
@@ -368,13 +368,30 @@ pub(super) unsafe fn gpu_va_in_probes(
                 "D3D12.X: {what} at {va:#x} ({bytes} bytes) is outside unified memory, unreadable, and not a live PC buffer – bound as null (0, 0) (#{n})"
             );
         }
+    };
+    if bytes_usize > (256 << 20) || (va as usize).checked_add(bytes_usize).is_none() {
+        note_dropped_unreadable();
         return (0, 0);
     }
     if mirror {
-        if let Some(p) = mirror_of(va, bytes_usize, what) {
-            let pc = translate_uma(p);
-            return if pc == 0 { (0, 0) } else { (pc, bytes) };
+        match mirror_of_inner(va, bytes_usize, what) {
+            MirrorOutcome::Mapped(p) => {
+                let pc = translate_uma(p);
+                return if pc == 0 { (0, 0) } else { (pc, bytes) };
+            }
+            MirrorOutcome::Unreadable => {
+                note_dropped_unreadable();
+                return (0, 0);
+            }
+            MirrorOutcome::NoRoom => {}
         }
+    }
+    let mut probe = 0u8;
+    if !crate::hle::dstorage::read_own(va as usize, &mut probe, 1)
+        || (bytes_usize > 1 && !crate::hle::dstorage::read_own(va as usize + bytes_usize - 1, &mut probe, 1))
+    {
+        note_dropped_unreadable();
+        return (0, 0);
     }
     let p = alloc_upload(bytes_usize);
     static N: AtomicU64 = AtomicU64::new(0);
@@ -385,7 +402,10 @@ pub(super) unsafe fn gpu_va_in_probes(
         }
         return (0, 0);
     }
-    std::ptr::copy_nonoverlapping(va as *const u8, p, bytes_usize);
+    if !crate::hle::dstorage::read_own(va as usize, p, bytes_usize) {
+        note_dropped_unreadable();
+        return (0, 0);
+    }
     if n < 4 || n.is_power_of_two() {
         crate::xlog_warn!("D3D12.X: {what} at {va:#x} ({bytes} bytes) is outside unified memory – bound as a copy made now (#{n})");
     }
@@ -440,47 +460,102 @@ pub(super) fn mirrored(va: u64, bytes: usize) -> Option<usize> {
     })
 }
 
-/// The mirror address of the title's buffer at `va`; its range's mirror is made (and filled
-/// once) the first time.
-pub(super) unsafe fn mirror_of(va: u64, bytes: usize, what: &str) -> Option<usize> {
+enum MirrorOutcome {
+    Mapped(usize),
+    Unreadable,
+    NoRoom,
+}
+
+unsafe fn mirror_of_inner(va: u64, bytes: usize, what: &str) -> MirrorOutcome {
+    if va == 0 || bytes == 0 || bytes > (256 << 20) || (va as usize).checked_add(bytes).is_none() {
+        return MirrorOutcome::Unreadable;
+    }
     if let Some(p) = mirrored(va, bytes) {
-        return Some(p);
+        return MirrorOutcome::Mapped(p);
+    }
+    let mut probe = 0u8;
+    if !crate::hle::dstorage::read_own(va as usize, &mut probe, 1)
+        || (bytes > 1 && !crate::hle::dstorage::read_own(va as usize + bytes - 1, &mut probe, 1))
+    {
+        return MirrorOutcome::Unreadable;
     }
     let mut g = MIRRORS.lock().unwrap();
     // again under the lock: two lists binding one new range at once must share a mirror (a
     // second one would never be synced – every later lookup finds the first)
     if let Some(&(s, _, m)) = g.iter().find(|&&(s, l, _)| va >= s && va + bytes as u64 <= s + l as u64) {
-        return Some(m + (va - s) as usize);
+        return MirrorOutcome::Mapped(m + (va - s) as usize);
     }
-    let start = va & !0xffff;
-    let len = ((va + bytes as u64 + 0xffff) & !0xffff) - start;
-    // only as much as is the title's readable memory (the view itself is)
-    let (start, len) = if crate::gpu::shader::readable(start as usize, len as usize) { (start, len as usize) } else { (va, bytes) };
-    if MIRROR_BYTES.load(Ordering::Relaxed) + len as u64 > 2 << 30 {
-        static FULL: AtomicBool = AtomicBool::new(false);
-        if !FULL.swap(true, Ordering::Relaxed) {
-            crate::xlog_warn!("D3D12.X: 2 GiB of mirrors for buffers outside unified memory – further ones ({what} at {va:#x}) are bound as a copy made at the bind, which later writes do not reach");
-        }
-        return None;
-    }
-    let u = crate::gpu::uma::get()?;
-    let p = match u.has_sparse().then(|| super::super::sparse::alloc(len, 0x1_0000)).flatten() {
-        Some((p, _)) => p,
-        None => u.alloc(len, 0x1_0000)? as usize,
+    let Some(u) = crate::gpu::uma::get() else {
+        return MirrorOutcome::NoRoom;
     };
-    std::ptr::copy_nonoverlapping(start as *const u8, p as *mut u8, len);
-    // Register the mirrored range before publishing `MIRROR_GENERATION` so any reader observing
-    // this mirror also sees an up-to-date `PC_BUFFER_VA_IN_MIRROR_COUNT`.
-    real::note_mirror_va_range(start, start.saturating_add(len as u64));
-    // Invalidate cached misses before publishing while still holding the lock. A lookup that sees
-    // the new generation blocks on `g` until this range is present in the refreshed snapshot.
-    MIRROR_GENERATION.fetch_add(1, Ordering::Release);
-    g.push((start, len, p));
-    let total = MIRROR_BYTES.fetch_add(len as u64, Ordering::Relaxed) + len as u64;
-    if g.len() <= 8 || g.len().is_power_of_two() {
-        crate::xlog_warn!("D3D12.X: {what} at {va:#x} ({bytes} bytes) is outside unified memory – {start:#x}..{:#x} mirrored at {p:#x}, each draw copies what it reads ({} mirrors, {} MB)", start + len as u64, g.len(), total >> 20);
+    static FULL: AtomicBool = AtomicBool::new(false);
+    let mut try_mirror = |start: u64, len: usize| -> MirrorOutcome {
+        if start == 0 || len == 0 || (start as usize).checked_add(len).is_none() {
+            return MirrorOutcome::Unreadable;
+        }
+        if MIRROR_BYTES.load(Ordering::Relaxed).saturating_add(len as u64) > 2 << 30 {
+            if !FULL.swap(true, Ordering::Relaxed) {
+                crate::xlog_warn!("D3D12.X: 2 GiB of mirrors for buffers outside unified memory – further ones ({what} at {va:#x}) are bound as a copy made at the bind, which later writes do not reach");
+            }
+            return MirrorOutcome::NoRoom;
+        }
+        let (p, from_sparse) = match u.has_sparse().then(|| super::super::sparse::alloc(len, 0x1_0000)).flatten() {
+            Some((p, _)) => (p, true),
+            None => match u.alloc(len, 0x1_0000) {
+                Some(p) => (p as usize, false),
+                None => return MirrorOutcome::NoRoom,
+            },
+        };
+        if !crate::hle::dstorage::read_own(start as usize, p as *mut u8, len) {
+            if from_sparse {
+                super::super::sparse::free(p);
+            } else {
+                u.free(p);
+            }
+            return MirrorOutcome::Unreadable;
+        }
+        // Register the mirrored range before publishing `MIRROR_GENERATION` so any reader observing
+        // this mirror also sees an up-to-date `PC_BUFFER_VA_IN_MIRROR_COUNT`.
+        real::note_mirror_va_range(start, start.saturating_add(len as u64));
+        // Invalidate cached misses before publishing while still holding the lock. A lookup that sees
+        // the new generation blocks on `g` until this range is present in the refreshed snapshot.
+        MIRROR_GENERATION.fetch_add(1, Ordering::Release);
+        g.push((start, len, p));
+        let total = MIRROR_BYTES.fetch_add(len as u64, Ordering::Relaxed) + len as u64;
+        if g.len() <= 8 || g.len().is_power_of_two() {
+            crate::xlog_warn!("D3D12.X: {what} at {va:#x} ({bytes} bytes) is outside unified memory – {start:#x}..{:#x} mirrored at {p:#x}, each draw copies what it reads ({} mirrors, {} MB)", start + len as u64, g.len(), total >> 20);
+        }
+        MirrorOutcome::Mapped(p + (va - start) as usize)
+    };
+    let aligned_start = va & !0xffff;
+    let aligned_len = va
+        .checked_add(bytes as u64)
+        .and_then(|end| end.checked_add(0xffff))
+        .map(|end| (end & !0xffff) - aligned_start)
+        .and_then(|l| usize::try_from(l).ok());
+    if let Some(len) = aligned_len.filter(|&l| aligned_start != 0 && l <= (256 << 20)) {
+        match try_mirror(aligned_start, len) {
+            MirrorOutcome::Mapped(m) => return MirrorOutcome::Mapped(m),
+            MirrorOutcome::Unreadable if (aligned_start, len) == (va, bytes) => {
+                return MirrorOutcome::Unreadable;
+            }
+            MirrorOutcome::NoRoom if len <= bytes => {
+                return MirrorOutcome::NoRoom;
+            }
+            MirrorOutcome::Unreadable | MirrorOutcome::NoRoom => {}
+        }
     }
-    Some(p + (va - start) as usize)
+    try_mirror(va, bytes)
+}
+
+/// The mirror address of the title's buffer at `va`; its range's mirror is made (and filled
+/// once) the first time.
+#[cfg(test)]
+pub(super) unsafe fn mirror_of(va: u64, bytes: usize, what: &str) -> Option<usize> {
+    match mirror_of_inner(va, bytes, what) {
+        MirrorOutcome::Mapped(p) => Some(p),
+        MirrorOutcome::Unreadable | MirrorOutcome::NoRoom => None,
+    }
 }
 
 /// Before a draw on `list`: the parts of mirrored buffers it reads are copied from the title's
@@ -506,8 +581,12 @@ pub(in crate::hle::d3d12x) unsafe fn sync_title_buffers(list: *mut c_void, index
     let copy = |va: u64, mirror: usize, bytes: u32, from: u64, len: u64| {
         let from = from.min(bytes as u64);
         let len = len.min(bytes as u64 - from) as usize;
-        if len > 0 && crate::gpu::shader::readable(va as usize + from as usize, len) {
-            std::ptr::copy_nonoverlapping((va + from) as *const u8, (mirror + from as usize) as *mut u8, len);
+        if len > 0 {
+            if let (Some(src), Some(dst)) = ((va as usize).checked_add(from as usize), mirror.checked_add(from as usize)) {
+                if src.checked_add(len).is_some() {
+                    let _ = crate::hle::dstorage::read_own(src, dst as *mut u8, len);
+                }
+            }
         }
     };
     // the vertices read: [lo, hi)
@@ -518,23 +597,62 @@ pub(in crate::hle::d3d12x) unsafe fn sync_title_buffers(list: *mut c_void, index
             if let Some(m) = mirrors[vbs.len()] {
                 copy(va, m, bytes, from, len);
             }
+            if mirrors[..vbs.len()].iter().all(Option::is_none) {
+                return;
+            }
             let n = (len.min((bytes as u64).saturating_sub(from)) / size) as usize;
-            if n == 0 || !crate::gpu::shader::readable((va + from) as usize, n * size as usize) {
-                (0, u64::MAX)
+            let idx_bytes = n * size as usize;
+            const STACK_INDEX_BYTES: usize = 4096;
+            const MAX_INDEX_SNAP_BYTES: usize = 16 << 20;
+            let src_opt = (va as usize)
+                .checked_add(from as usize)
+                .filter(|s| s.checked_add(idx_bytes).is_some());
+            let mut stack_buf = [0u8; STACK_INDEX_BYTES];
+            let mut heap_buf = Vec::new();
+            let idx_slice: Option<&[u8]> = if n == 0 || idx_bytes > MAX_INDEX_SNAP_BYTES {
+                None
+            } else if let Some(src) = src_opt {
+                if idx_bytes <= STACK_INDEX_BYTES {
+                    if crate::hle::dstorage::read_own(src, stack_buf.as_mut_ptr(), idx_bytes) {
+                        Some(&stack_buf[..idx_bytes])
+                    } else {
+                        None
+                    }
+                } else {
+                    heap_buf.resize(idx_bytes, 0);
+                    if crate::hle::dstorage::read_own(src, heap_buf.as_mut_ptr(), idx_bytes) {
+                        Some(heap_buf.as_slice())
+                    } else {
+                        None
+                    }
+                }
             } else {
-                let at = (va + from) as *const u8;
-                let (mut lo, mut hi) = (u32::MAX, 0u32);
-                for k in 0..n {
-                    let i = if size == 4 { at.add(4 * k).cast::<u32>().read_unaligned() } else { at.add(2 * k).cast::<u16>().read_unaligned() as u32 };
-                    // (a strip's cut value counts as an index: whether 0xffff is one is the
-                    // topology's to say, and a range too wide only copies more)
-                    lo = lo.min(i);
-                    hi = hi.max(i);
+                None
+            };
+            match idx_slice {
+                None => (0, u64::MAX),
+                Some(idx_slice) => {
+                    let (mut lo, mut hi) = (u32::MAX, 0u32);
+                    if size == 4 {
+                        for chunk in idx_slice.chunks_exact(4) {
+                            let i = u32::from_le_bytes(chunk.try_into().unwrap());
+                            // (a strip's cut value counts as an index: whether 0xffff is one is the
+                            // topology's to say, and a range too wide only copies more)
+                            lo = lo.min(i);
+                            hi = hi.max(i);
+                        }
+                    } else {
+                        for chunk in idx_slice.chunks_exact(2) {
+                            let i = u16::from_le_bytes(chunk.try_into().unwrap()) as u32;
+                            lo = lo.min(i);
+                            hi = hi.max(i);
+                        }
+                    }
+                    if lo > hi {
+                        return;
+                    }
+                    ((lo as i64 + base as i64).max(0) as u64, (hi as i64 + base as i64 + 1).max(0) as u64)
                 }
-                if lo > hi {
-                    return;
-                }
-                ((lo as i64 + base as i64).max(0) as u64, (hi as i64 + base as i64 + 1).max(0) as u64)
             }
         }
         (Some(_), None) => (0, u64::MAX),

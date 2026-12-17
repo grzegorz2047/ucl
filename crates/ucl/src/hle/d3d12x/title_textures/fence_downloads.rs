@@ -252,7 +252,9 @@ fn publish_download(download: &ReadyDownload) -> Result<bool, String> {
     let mut current = Vec::new();
     let mut before = Vec::new();
     if coherent {
-        unsafe { std::ptr::copy_nonoverlapping(at as *const u8, console.as_mut_ptr(), size); }
+        if !unsafe { crate::hle::dstorage::read_own(at, console.as_mut_ptr(), size) } {
+            unsafe { read_committed_into(at, &mut console); }
+        }
         before = pt40_page_hashes(at, &console)?;
     } else {
         current = match unsafe { super::super::uma_driver::read_vram_bytes(at, size) } {
