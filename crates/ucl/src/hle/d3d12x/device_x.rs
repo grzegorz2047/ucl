@@ -209,7 +209,7 @@ pub(super) unsafe fn dynamic_depth_bias_supported(dev: *mut c_void) -> bool {
 }
 
 fn stream_dynamic_depth_bias_for(env: Option<&str>) -> bool {
-    !matches!(env.map(str::trim), Some("0"))
+    matches!(env.map(str::trim), Some("1") | Some("true") | Some("TRUE"))
 }
 
 #[cfg(test)]
@@ -236,7 +236,7 @@ pub(super) fn set_stream_dynamic_depth_bias_for_test(enabled: bool) -> TestStrea
 }
 
 /// Env gate for injecting `D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS` on stream/mesh PSOs
-/// (`UCL_STREAM_DYNAMIC_DEPTH_BIAS`, default ON; set `=0` for clean A/B comparison).
+/// (`UCL_STREAM_DYNAMIC_DEPTH_BIAS`, default OFF; set `=1` for single-axis A/B opt-in).
 pub(super) fn stream_dynamic_depth_bias_enabled() -> bool {
     #[cfg(test)]
     if let Some(v) = TEST_STREAM_DYNAMIC_DEPTH_BIAS.with(std::cell::Cell::get) {
@@ -2120,12 +2120,14 @@ mod stream_depth_bias_tests {
     use super::*;
 
     #[test]
-    fn stream_dynamic_depth_bias_env_gate_defaults_on_and_disables_on_zero() {
-        assert!(stream_dynamic_depth_bias_for(None));
-        assert!(stream_dynamic_depth_bias_for(Some("")));
-        assert!(stream_dynamic_depth_bias_for(Some("1")));
+    fn stream_dynamic_depth_bias_env_gate_defaults_off_and_enables_on_one() {
+        assert!(!stream_dynamic_depth_bias_for(None));
+        assert!(!stream_dynamic_depth_bias_for(Some("")));
         assert!(!stream_dynamic_depth_bias_for(Some("0")));
         assert!(!stream_dynamic_depth_bias_for(Some(" 0 ")));
+        assert!(stream_dynamic_depth_bias_for(Some("1")));
+        assert!(stream_dynamic_depth_bias_for(Some(" 1 ")));
+        assert!(stream_dynamic_depth_bias_for(Some("true")));
 
         {
             let _off = set_stream_dynamic_depth_bias_for_test(false);

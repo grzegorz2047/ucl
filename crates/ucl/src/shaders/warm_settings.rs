@@ -17,7 +17,7 @@ fn semantic_pipeline_setting(name: &str) -> bool {
         "UCL_MW" | "UCL_NATIVE_16BIT_STORE" | "UCL_NV_USER_ZERO_WORKAROUND" | "UCL_PAGE_ALIAS" |
         "UCL_PER_ACCESS_COHERENT" | "UCL_PER_LANE" | "UCL_PIXEL" | "UCL_POINT_SAMPLE_BIAS" |
         "UCL_RECOMP_DXIL" | "UCL_RECOMP_NO_STRUCTURED" | "UCL_SAFE_BARRIER" |
-        "UCL_SPLIT_WAVE64" | "UCL_TWO_PASS_DRAW" | "UCL_TWO_PASS_EMPTY_MESH" |
+        "UCL_SPLIT_WAVE64" | "UCL_STREAM_DYNAMIC_DEPTH_BIAS" | "UCL_TWO_PASS_DRAW" | "UCL_TWO_PASS_EMPTY_MESH" |
         "UCL_TWO_PASS_FINITE_POS" | "UCL_TWO_PASS_NO_VIEW_INSTANCING" |
         "UCL_TWO_PASS_MESH_PRECLEAR_NAN" | "UCL_TWO_PASS_TRIVIAL_PS" | "UCL_UNIFORM_MEM_HANDLES" | "UCL_WAVE64_SPIN" |
         "UCL_WAVE_UNIFORM_HANDLES" | "UCL_WT" |
@@ -26,6 +26,12 @@ fn semantic_pipeline_setting(name: &str) -> bool {
         "UCL_XC" | "UCL_XS" | "UCL_XW" | "UCL_X_FAIL" | "UCL_X_LDS_ORDER" |
         "UCL_X_LDS_TOP" | "UCL_X_SLOT" | "UCL_X_SPIN" | "UCL_X_THREADS" | "UCL_X_WAVES")
         || matches!(name, "UCL_DXIL_OPT_V2" | "UCL_WATERFALL_COLLAPSE")
+}
+
+/// Matches `hle::d3d12x::device_x::stream_dynamic_depth_bias_for` (default OFF; opt-in via
+/// `"1"`, `"true"`, or `"TRUE"` after trimming).
+fn parse_stream_dynamic_depth_bias_flag(raw: Option<&str>) -> bool {
+    matches!(raw.map(str::trim), Some("1") | Some("true") | Some("TRUE"))
 }
 
 pub(super) fn warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>) -> u64 {
@@ -40,6 +46,7 @@ pub(super) fn warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, 
     let mut raw_two_pass_mesh_preclear_nan: Option<String> = None;
     let mut raw_direct_mesh: Option<String> = None;
     let mut raw_compute_follow_samplers: Option<String> = None;
+    let mut raw_stream_dynamic_depth_bias: Option<String> = None;
     for (name, value) in vars {
         let name = name.to_string_lossy().to_ascii_uppercase();
         if !semantic_pipeline_setting(&name) {
@@ -109,6 +116,10 @@ pub(super) fn warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, 
             raw_compute_follow_samplers = Some(value);
             continue;
         }
+        if name == "UCL_STREAM_DYNAMIC_DEPTH_BIAS" {
+            raw_stream_dynamic_depth_bias = Some(value);
+            continue;
+        }
         settings.push((name, value));
     }
     let lds_on = crate::gpu::recomp::emit::parse_opt_out_flag(raw_lds_mask_demand.as_deref());
@@ -146,6 +157,9 @@ pub(super) fn warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, 
     }
     if crate::gpu::recomp::emit::parse_opt_in_flag(raw_compute_follow_samplers.as_deref()) {
         settings.push(("UCL_COMPUTE_FOLLOW_SAMPLERS".to_string(), "1".to_string()));
+    }
+    if parse_stream_dynamic_depth_bias_flag(raw_stream_dynamic_depth_bias.as_deref()) {
+        settings.push(("UCL_STREAM_DYNAMIC_DEPTH_BIAS".to_string(), "1".to_string()));
     }
     settings.sort();
     let mut bytes = Vec::new();
@@ -463,5 +477,37 @@ mod tests {
         assert_ne!(cfs_on_1, dm_on_1);
         assert_eq!(cfs_on_true, cfs_on_1);
         assert_eq!(cfs_on_word, cfs_on_1);
+    }
+
+    #[test]
+    fn stream_dynamic_depth_bias_opt_in_partitions_warm_settings_key() {
+        let v2 = |entries: &[(&str, &str)]| {
+            warm_settings(entries.iter().map(|(k, v)| ((*k).into(), (*v).into())))
+        };
+        let base = v2(&[("UCL_DIRECT_DXIL", "1")]);
+
+        assert!(semantic_pipeline_setting("UCL_STREAM_DYNAMIC_DEPTH_BIAS"));
+        // Default OFF: unset, "", "0", trimmed " 0 ", "false", and non-accepted words ("on")
+        // all map identically to the base warm-settings key (matching `device_x::stream_dynamic_depth_bias_for`).
+        let off_empty = v2(&[("UCL_DIRECT_DXIL", "1"), ("UCL_STREAM_DYNAMIC_DEPTH_BIAS", "")]);
+        let off_0 = v2(&[("UCL_DIRECT_DXIL", "1"), ("UCL_STREAM_DYNAMIC_DEPTH_BIAS", "0")]);
+        let off_0_ws = v2(&[("UCL_DIRECT_DXIL", "1"), ("UCL_STREAM_DYNAMIC_DEPTH_BIAS", " 0 ")]);
+        let off_false = v2(&[("UCL_DIRECT_DXIL", "1"), ("UCL_STREAM_DYNAMIC_DEPTH_BIAS", "false")]);
+        let off_on_word = v2(&[("UCL_DIRECT_DXIL", "1"), ("UCL_STREAM_DYNAMIC_DEPTH_BIAS", "on")]);
+        assert_eq!(off_empty, base, "UCL_STREAM_DYNAMIC_DEPTH_BIAS=\"\" must share default-off base key");
+        assert_eq!(off_0, base, "UCL_STREAM_DYNAMIC_DEPTH_BIAS=0 must share default-off base key");
+        assert_eq!(off_0_ws, base, "UCL_STREAM_DYNAMIC_DEPTH_BIAS=\" 0 \" must share default-off base key");
+        assert_eq!(off_false, base, "UCL_STREAM_DYNAMIC_DEPTH_BIAS=false must share default-off base key");
+        assert_eq!(off_on_word, base, "UCL_STREAM_DYNAMIC_DEPTH_BIAS=on is inactive and must share base key");
+
+        // Opt-in ON: "1", " 1 ", "true", and "TRUE" canonicalize to one distinct warm-settings key.
+        let on_1 = v2(&[("UCL_DIRECT_DXIL", "1"), ("UCL_STREAM_DYNAMIC_DEPTH_BIAS", "1")]);
+        let on_1_ws = v2(&[("UCL_DIRECT_DXIL", "1"), ("UCL_STREAM_DYNAMIC_DEPTH_BIAS", " 1 ")]);
+        let on_true = v2(&[("UCL_DIRECT_DXIL", "1"), ("UCL_STREAM_DYNAMIC_DEPTH_BIAS", "true")]);
+        let on_upper = v2(&[("UCL_DIRECT_DXIL", "1"), ("UCL_STREAM_DYNAMIC_DEPTH_BIAS", "TRUE")]);
+        assert_ne!(on_1, base, "UCL_STREAM_DYNAMIC_DEPTH_BIAS=1 must partition warm-settings key");
+        assert_eq!(on_1_ws, on_1, "UCL_STREAM_DYNAMIC_DEPTH_BIAS=\" 1 \" must normalize to =1");
+        assert_eq!(on_true, on_1, "UCL_STREAM_DYNAMIC_DEPTH_BIAS=true must normalize to =1");
+        assert_eq!(on_upper, on_1, "UCL_STREAM_DYNAMIC_DEPTH_BIAS=TRUE must normalize to =1");
     }
 }

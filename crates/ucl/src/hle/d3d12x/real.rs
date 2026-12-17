@@ -4998,8 +4998,28 @@ pub(super) fn in_sparse_submit_handoff() -> bool {
     SPARSE_SUBMIT_HANDOFF_CTX.with(|c| c.borrow().is_some())
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_POST_HANDOFF_FLUSH_OBSERVER: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 #[inline]
 fn flush_sparse_post_handoff_wake() {
+    #[cfg(test)]
+    {
+        let handled = TEST_POST_HANDOFF_FLUSH_OBSERVER.with(|slot| {
+            if let Some(f) = slot.borrow_mut().as_mut() {
+                f();
+                true
+            } else {
+                false
+            }
+        });
+        if handled {
+            return;
+        }
+    }
     let fn_ptr = SPARSE_POST_HANDOFF_WAKE_FN.load(Ordering::Acquire);
     if fn_ptr != 0 {
         let flush: fn() = unsafe { std::mem::transmute(fn_ptr) };
@@ -5140,46 +5160,52 @@ pub(super) unsafe fn verify_sparse_ordered_for_submit_in_turn(queue: *mut c_void
 /// `q_execute_command_lists` and `list_x::kickoff_x`).
 ///
 /// Field declaration order matches reverse-enter drop order: `_tracked_write_guard` drops first,
-/// then `_sparse_handoff_guard`, then `_vram_handoff_guard`.
+/// then `_vram_handoff_guard` exits `VRAM_COMPACTION_HANDOFF_GATE`, then `_sparse_handoff_guard`
+/// exits the sparse handoff gate and flushes any latched post-handoff maintenance wake strictly
+/// AFTER both the VRAM and sparse handoff gates have been released.
 pub(super) struct GuardedTitleSubmission {
     _tracked_write_guard: Option<super::sparse::TrackedWriteGuard>,
-    _sparse_handoff_guard: SparseSubmitHandoffGuard,
     _vram_handoff_guard: CompactionConsumerHandoffGuard<'static>,
+    _sparse_handoff_guard: SparseSubmitHandoffGuard,
 }
 
-/// Enter BOTH production compaction/migration handoff guards (`VRAM_COMPACTION_HANDOFF_GATE` and
-/// `SparseSubmitHandoffGuard`) strictly BEFORE `prepare_title_submission_with_writes`, returning
-/// a [`GuardedTitleSubmission`] to hold across every chunk submission of the call.
+/// Enter BOTH production compaction/migration handoff guards (`SparseSubmitHandoffGuard` and
+/// `VRAM_COMPACTION_HANDOFF_GATE`) strictly BEFORE `prepare_title_submission_with_writes`,
+/// returning a [`GuardedTitleSubmission`] to hold across every chunk submission of the call.
+///
+/// `sparse_handoff_guard` is declared before `vram_handoff_guard` so even if preparation unwinds
+/// before `GuardedTitleSubmission` is constructed, reverse local drop order still releases
+/// `VRAM_COMPACTION_HANDOFF_GATE` before `SparseSubmitHandoffGuard::drop` flushes the wake latch.
 pub(super) unsafe fn begin_guarded_title_submission(
     queue: *mut c_void,
     lists: &[*mut c_void],
     tracked_writes: &[(usize, usize)],
 ) -> GuardedTitleSubmission {
-    let vram_handoff_guard = VRAM_COMPACTION_HANDOFF_GATE.begin_consumer_handoff();
     let sparse_handoff_guard = SparseSubmitHandoffGuard::begin(queue as usize);
+    let vram_handoff_guard = VRAM_COMPACTION_HANDOFF_GATE.begin_consumer_handoff();
     let tracked_write_guard = prepare_title_submission_with_writes(queue, lists, tracked_writes);
     GuardedTitleSubmission {
         _tracked_write_guard: tracked_write_guard,
-        _sparse_handoff_guard: sparse_handoff_guard,
         _vram_handoff_guard: vram_handoff_guard,
+        _sparse_handoff_guard: sparse_handoff_guard,
     }
 }
 
 /// Injectable test wrapper sharing the exact [`GuardedTitleSubmission`] RAII guard setup (both
-/// `VRAM_COMPACTION_HANDOFF_GATE` and `SparseSubmitHandoffGuard`) around a custom prepare step.
+/// `SparseSubmitHandoffGuard` and `VRAM_COMPACTION_HANDOFF_GATE`) around a custom prepare step.
 #[cfg(test)]
 pub(super) fn begin_guarded_title_submission_with<R>(
     queue_key: usize,
     prepare: impl FnOnce() -> R,
 ) -> (GuardedTitleSubmission, R) {
-    let vram_handoff_guard = VRAM_COMPACTION_HANDOFF_GATE.begin_consumer_handoff();
     let sparse_handoff_guard = SparseSubmitHandoffGuard::begin(queue_key);
+    let vram_handoff_guard = VRAM_COMPACTION_HANDOFF_GATE.begin_consumer_handoff();
     let prepared = prepare();
     (
         GuardedTitleSubmission {
             _tracked_write_guard: None,
-            _sparse_handoff_guard: sparse_handoff_guard,
             _vram_handoff_guard: vram_handoff_guard,
+            _sparse_handoff_guard: sparse_handoff_guard,
         },
         prepared,
     )
@@ -6785,6 +6811,136 @@ mod tests {
             OrderRetrySnapshot { initial_ok: 2, retry_1: 1, retry_2: 1, retry_3: 1, stops: 1 }
         );
         assert_eq!(c.poll_interval(20_006, true), None, "subsequent forced poll after drain is empty");
+    }
+
+    #[test]
+    fn guarded_title_submission_flushes_post_handoff_wake_after_both_vram_and_sparse_guards_drop() {
+        struct FlushObserverGuard;
+        impl Drop for FlushObserverGuard {
+            fn drop(&mut self) {
+                TEST_POST_HANDOFF_FLUSH_OBSERVER.with(|slot| *slot.borrow_mut() = None);
+            }
+        }
+
+        // Part 1: Normal drop of `GuardedTitleSubmission` must exit BOTH the VRAM handoff gate
+        // and the sparse handoff gate strictly before `flush_sparse_post_handoff_wake()` runs,
+        // while keeping the two gates' snapshot counters strictly separate.
+        static TEST_VRAM_GATE: CompactionHandoffGate = CompactionHandoffGate::new();
+        const TEST_Q: usize = 0x7E57_9001;
+        let sparse_gate = Arc::new(CompactionHandoffGate::new());
+
+        let sparse_handoff_guard = SparseSubmitHandoffGuard::begin(TEST_Q);
+        let vram_handoff_guard = TEST_VRAM_GATE.begin_consumer_handoff();
+        note_sparse_prepared_for_submit(TEST_Q, Arc::clone(&sparse_gate), 1, 7);
+
+        assert!(in_sparse_submit_handoff());
+        assert_eq!(sparse_gate.active_consumers.load(Ordering::SeqCst), 1);
+        assert_eq!(TEST_VRAM_GATE.active_consumers.load(Ordering::SeqCst), 1);
+        assert!(sparse_gate.try_snapshot().is_none(), "held sparse gate must reject snapshot");
+        assert_eq!(sparse_gate.snapshot_counts(), (0, 1));
+        assert_eq!(TEST_VRAM_GATE.snapshot_counts(), (0, 0), "sparse snapshot must not touch VRAM gate counters");
+        assert!(TEST_VRAM_GATE.try_snapshot().is_none(), "held VRAM gate must reject snapshot");
+        assert_eq!(TEST_VRAM_GATE.snapshot_counts(), (0, 1));
+        assert_eq!(sparse_gate.snapshot_counts(), (0, 1), "VRAM snapshot must not touch sparse gate counters");
+
+        let guarded = GuardedTitleSubmission {
+            _tracked_write_guard: None,
+            _vram_handoff_guard: vram_handoff_guard,
+            _sparse_handoff_guard: sparse_handoff_guard,
+        };
+
+        #[derive(Clone, Copy)]
+        struct FlushSnapshot {
+            in_handoff: bool,
+            sparse_active: usize,
+            vram_active: usize,
+            sparse_snap_ok: bool,
+            vram_after_sparse_snap: (u64, u64),
+            vram_snap_ok: bool,
+            sparse_after_vram_snap: (u64, u64),
+        }
+
+        let observed = Arc::new(Mutex::new(Vec::<FlushSnapshot>::new()));
+        let _reset = FlushObserverGuard;
+        {
+            let obs = Arc::clone(&observed);
+            let sg = Arc::clone(&sparse_gate);
+            TEST_POST_HANDOFF_FLUSH_OBSERVER.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    let in_handoff = in_sparse_submit_handoff();
+                    let sparse_active = sg.active_consumers.load(Ordering::SeqCst);
+                    let vram_active = TEST_VRAM_GATE.active_consumers.load(Ordering::SeqCst);
+                    let sparse_snap_ok = sg.try_snapshot().is_some();
+                    let vram_after_sparse_snap = TEST_VRAM_GATE.snapshot_counts();
+                    let vram_snap_ok = TEST_VRAM_GATE.try_snapshot().is_some();
+                    let sparse_after_vram_snap = sg.snapshot_counts();
+                    obs.lock().unwrap().push(FlushSnapshot {
+                        in_handoff,
+                        sparse_active,
+                        vram_active,
+                        sparse_snap_ok,
+                        vram_after_sparse_snap,
+                        vram_snap_ok,
+                        sparse_after_vram_snap,
+                    });
+                }));
+            });
+        }
+
+        drop(guarded);
+
+        let records = observed.lock().unwrap().clone();
+        assert_eq!(records.len(), 1, "outermost GuardedTitleSubmission drop must flush once");
+        let rec = records[0];
+        assert!(!rec.in_handoff, "flush must run after SparseSubmitHandoffGuard exits TLS scope");
+        assert_eq!(rec.sparse_active, 0, "sparse handoff gate must already be exited at flush time");
+        assert_eq!(rec.vram_active, 0, "VRAM handoff gate must already be exited BEFORE sparse flush");
+        assert!(rec.sparse_snap_ok, "sparse handoff gate must accept try_snapshot() at flush time");
+        assert_eq!(rec.vram_after_sparse_snap, (0, 1), "sparse try_snapshot must keep VRAM gate counters separate");
+        assert!(rec.vram_snap_ok, "VRAM handoff gate must accept try_snapshot() at flush time");
+        assert_eq!(rec.sparse_after_vram_snap, (1, 1), "VRAM try_snapshot must keep sparse gate counters separate");
+        assert_eq!(TEST_VRAM_GATE.snapshot_counts(), (1, 1));
+
+        // Part 2: Preparation unwind inside `begin_guarded_title_submission_with` must also drop
+        // `vram_handoff_guard` before `sparse_handoff_guard` flushes.
+        let sparse_gate2 = Arc::new(CompactionHandoffGate::new());
+        let unwind_obs = Arc::new(Mutex::new(Vec::<(bool, usize, u64)>::new()));
+        let vram_epoch_before_panic = Arc::new(AtomicU64::new(0));
+        {
+            let obs = Arc::clone(&unwind_obs);
+            let sg = Arc::clone(&sparse_gate2);
+            TEST_POST_HANDOFF_FLUSH_OBSERVER.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    obs.lock().unwrap().push((
+                        in_sparse_submit_handoff(),
+                        sg.active_consumers.load(Ordering::SeqCst),
+                        VRAM_COMPACTION_HANDOFF_GATE.epoch.load(Ordering::SeqCst),
+                    ));
+                }));
+            });
+        }
+        let sg_prep = Arc::clone(&sparse_gate2);
+        let ep_prep = Arc::clone(&vram_epoch_before_panic);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _ = begin_guarded_title_submission_with(TEST_Q + 1, || {
+                note_sparse_prepared_for_submit(TEST_Q + 1, sg_prep, 1, 9);
+                ep_prep.store(
+                    VRAM_COMPACTION_HANDOFF_GATE.epoch.load(Ordering::SeqCst),
+                    Ordering::SeqCst,
+                );
+                panic!("simulated prepare unwind");
+            });
+        }));
+        assert!(panicked.is_err());
+        let urec = unwind_obs.lock().unwrap().clone();
+        assert_eq!(urec.len(), 1, "unwind of begin_guarded_title_submission_with must flush once");
+        let (u_in_handoff, u_sparse_active, u_vram_epoch) = urec[0];
+        assert!(!u_in_handoff);
+        assert_eq!(u_sparse_active, 0);
+        assert!(
+            u_vram_epoch > vram_epoch_before_panic.load(Ordering::SeqCst),
+            "VRAM handoff gate must exit (advancing epoch) before sparse flush during unwind"
+        );
     }
 }
 

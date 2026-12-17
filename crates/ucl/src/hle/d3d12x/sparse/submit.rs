@@ -1015,7 +1015,9 @@ const POST_HANDOFF_WAKE_COALESCE_WINDOW: std::time::Duration = std::time::Durati
 
 struct WakeLatchState {
     dev: Option<SendMaintDevice>,
+    armed_generation: u64,
     armed_epoch: u64,
+    last_accepted_generation: u64,
     last_accepted_epoch: u64,
     last_accepted_at: Option<std::time::Instant>,
     retries: u32,
@@ -1026,7 +1028,9 @@ impl WakeLatchState {
     const fn new() -> Self {
         Self {
             dev: None,
+            armed_generation: 0,
             armed_epoch: 0,
+            last_accepted_generation: 0,
             last_accepted_epoch: 0,
             last_accepted_at: None,
             retries: 0,
@@ -1077,19 +1081,27 @@ impl PostHandoffWakeLatch {
         )
     }
 
-    pub(super) fn latch(&self, dev: ID3D12Device, due_epoch: u64) {
+    pub(super) fn latch(&self, dev: ID3D12Device, generation: u64, due_epoch: u64) {
         let drop_dev = {
             let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let key = (generation, due_epoch);
+            let accepted_key = (g.last_accepted_generation, g.last_accepted_epoch);
+            let armed_key = (g.armed_generation, g.armed_epoch);
             if due_epoch != 0
-                && g.last_accepted_epoch == due_epoch
+                && key == accepted_key
                 && g.last_accepted_at
                     .is_some_and(|t| t.elapsed() < POST_HANDOFF_WAKE_COALESCE_WINDOW)
             {
                 Some(SendMaintDevice(dev))
+            } else if g.dev.is_some() && key < armed_key {
+                // Stale older `(generation, epoch)` arriving after a newer submit already latched:
+                // preserve the newer submit's armed wake and its monotonic token.
+                Some(SendMaintDevice(dev))
             } else {
-                let same_armed = g.dev.is_some() && g.armed_epoch == due_epoch;
+                let same_armed = g.dev.is_some() && armed_key == key;
                 let old = g.dev.replace(SendMaintDevice(dev));
                 if !same_armed {
+                    g.armed_generation = generation;
                     g.armed_epoch = due_epoch;
                     g.retries = 0;
                     g.last_attempt = None;
@@ -1102,22 +1114,31 @@ impl PostHandoffWakeLatch {
         drop(drop_dev);
     }
 
-    pub(super) fn disarm(&self) {
+    /// Disarm the wake latch only if its currently armed `(generation, epoch)` token matches
+    /// `(generation, epoch)`. Returns `true` if a matching armed wake was cleared, or `false` if
+    /// already disarmed or a newer submit latched a different `(generation, epoch)`.
+    pub(super) fn disarm_if_epoch(&self, generation: u64, epoch: u64) -> bool {
         if !self.armed.load(Ordering::Acquire) {
-            return;
+            return false;
         }
-        let old = {
+        let (disarmed, old) = {
             let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            g.retries = 0;
-            g.last_attempt = None;
-            self.armed.store(false, Ordering::Release);
-            g.dev.take()
+            if g.dev.is_none() || (g.armed_generation, g.armed_epoch) != (generation, epoch) {
+                (false, None)
+            } else {
+                g.retries = 0;
+                g.last_attempt = None;
+                self.armed.store(false, Ordering::Release);
+                (true, g.dev.take())
+            }
         };
         drop(old);
+        disarmed
     }
 
     pub(super) fn note_worker_skipped(&self) {
         let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.last_accepted_generation = 0;
         g.last_accepted_epoch = 0;
         g.last_accepted_at = None;
     }
@@ -1126,7 +1147,7 @@ impl PostHandoffWakeLatch {
         if !self.armed.load(Ordering::Acquire) {
             return false;
         }
-        let (dev, epoch) = {
+        let (dev, generation, epoch) = {
             let g = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let Some(ref d) = g.dev else {
                 self.armed.store(false, Ordering::Release);
@@ -1137,15 +1158,16 @@ impl PostHandoffWakeLatch {
             {
                 return false;
             }
-            (d.0.clone(), g.armed_epoch)
+            (d.0.clone(), g.armed_generation, g.armed_epoch)
         };
         let accepted = dispatch(&dev, POOL_TILES as u64 * TILE as u64);
         drop(dev);
         let old_dev = {
             let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if g.dev.is_none() || g.armed_epoch != epoch {
+            if g.dev.is_none() || (g.armed_generation, g.armed_epoch) != (generation, epoch) {
                 None
             } else if accepted {
+                g.last_accepted_generation = generation;
                 g.last_accepted_epoch = epoch;
                 g.last_accepted_at = Some(std::time::Instant::now());
                 g.retries = 0;
@@ -1183,13 +1205,13 @@ pub(super) fn set_test_post_handoff_wake_hook(f: Option<Box<dyn FnMut()>>) {
     TEST_POST_HANDOFF_WAKE_HOOK.with(|slot| *slot.borrow_mut() = f);
 }
 
-pub(super) fn latch_post_handoff_maintenance_wake(dev: ID3D12Device, due_epoch: u64) {
+pub(super) fn latch_post_handoff_maintenance_wake(dev: ID3D12Device, generation: u64, due_epoch: u64) {
     super::super::real::register_sparse_post_handoff_wake(flush_post_handoff_maintenance_wake);
-    POST_HANDOFF_WAKE.latch(dev, due_epoch);
+    POST_HANDOFF_WAKE.latch(dev, generation, due_epoch);
 }
 
-pub(super) fn disarm_post_handoff_maintenance_wake() {
-    POST_HANDOFF_WAKE.disarm();
+pub(super) fn disarm_post_handoff_maintenance_wake_if_epoch(generation: u64, epoch: u64) -> bool {
+    POST_HANDOFF_WAKE.disarm_if_epoch(generation, epoch)
 }
 
 pub(super) fn note_post_handoff_worker_skipped() {
@@ -1277,8 +1299,8 @@ pub(in crate::hle::d3d12x) unsafe fn before_execute_with_writes(
         }
         ((outcome, tracked_guard), wake_dev)
     };
-    if let Some((dev, due_epoch)) = wake_reclaim_dev {
-        latch_post_handoff_maintenance_wake(dev, due_epoch);
+    if let Some((dev, generation, due_epoch)) = wake_reclaim_dev {
+        latch_post_handoff_maintenance_wake(dev, generation, due_epoch);
         if !super::super::real::in_sparse_submit_handoff() {
             flush_post_handoff_maintenance_wake();
         }
@@ -1369,7 +1391,7 @@ pub(super) unsafe fn before_execute_locked_with_wake_for_test(
     q: usize,
     queue_gate: Option<&Arc<Mutex<()>>>,
     allow_pre_handoff_park: bool,
-) -> (PreparationOutcome, Option<(ID3D12Device, u64)>) {
+) -> (PreparationOutcome, Option<(ID3D12Device, u64, u64)>) {
     let (mut uploads, mut timing) = UploadGateTiming::acquire(false);
     let mut look = None;
     let (outcome, _, wake) = before_execute_locked_with_writes(
@@ -1407,7 +1429,7 @@ unsafe fn before_execute_locked_with_writes(
     timing: &mut UploadGateTiming,
     tracked_writes: &[(usize, usize)],
     allow_pre_handoff_park: bool,
-) -> (PreparationOutcome, Option<TrackedWriteGuard>, Option<(ID3D12Device, u64)>) {
+) -> (PreparationOutcome, Option<TrackedWriteGuard>, Option<(ID3D12Device, u64, u64)>) {
     let is_global = std::ptr::eq(state_lock, &STATE);
     if is_global {
         super::super::real::register_sparse_submit_verifier(verify_or_rewait_before_execute_raw);
@@ -1566,7 +1588,7 @@ unsafe fn before_execute_locked_with_writes(
     let remap_gen = super::super::real::current_sparse_remap_gen();
     let wake_reclaim_dev = (!allow_pre_handoff_park
         && s.free.has_deferred_submit_compact_due())
-    .then(|| (s.dev.clone(), s.free.deferred_submit_compact_epoch));
+    .then(|| (s.dev.clone(), generation, s.free.deferred_submit_compact_epoch));
     if is_global {
         super::super::real::set_sparse_uploads_unordered(false);
     }

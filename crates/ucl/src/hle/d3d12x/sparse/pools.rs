@@ -1486,6 +1486,7 @@ pub(super) unsafe fn reclaim_under_pressure_deadline_in(
         wait_info,
         mig_marks,
         sparse_val_at_cutoff,
+        wake_token,
         still_due,
         worker_skipped_due,
         compaction_ran,
@@ -1497,6 +1498,7 @@ pub(super) unsafe fn reclaim_under_pressure_deadline_in(
         Option<(ID3D12Fence, u64)>,
         Vec<(ID3D12Fence, u64)>,
         u64,
+        (u64, u64),
         bool,
         bool,
         bool,
@@ -1593,6 +1595,7 @@ pub(super) unsafe fn reclaim_under_pressure_deadline_in(
                 s.log_compaction_summary("reclaim");
             }
         }
+        let wake_token = (s.generation, s.free.deferred_submit_compact_epoch);
         let still_due = s.free.has_deferred_submit_compact_due();
         let done = super::super::real::fence_completed(&s.fence);
         if let Some(c) = cutoff {
@@ -1634,6 +1637,7 @@ pub(super) unsafe fn reclaim_under_pressure_deadline_in(
             wait,
             mig_marks,
             val_at_cutoff,
+            wake_token,
             still_due,
             worker_skipped_due,
             compaction_ran,
@@ -1643,7 +1647,10 @@ pub(super) unsafe fn reclaim_under_pressure_deadline_in(
         if worker_skipped_due {
             submit::note_post_handoff_worker_skipped();
         } else if compaction_ran && !still_due {
-            submit::disarm_post_handoff_maintenance_wake();
+            let _ = submit::disarm_post_handoff_maintenance_wake_if_epoch(
+                wake_token.0,
+                wake_token.1,
+            );
         }
     }
     stats.pools_freed_bytes += dropped1.len() * POOL_TILES as usize * TILE;
@@ -4925,10 +4932,11 @@ mod arm_origin_tests {
                     false,
                 );
                 assert_eq!(outcome, PreparationOutcome::Ready);
-                let (wake_dev, due_epoch) =
+                let (wake_dev, wake_gen, due_epoch) =
                     wake_info.expect("deferred submit compaction must return post-handoff wake info");
+                assert!(wake_gen > 0);
                 assert!(due_epoch > 0);
-                wake_latch.latch(wake_dev.clone(), due_epoch);
+                wake_latch.latch(wake_dev.clone(), wake_gen, due_epoch);
                 assert!(wake_latch.is_armed());
                 assert_eq!(wake_latch.stats(), (1, 0, 0));
                 assert_eq!(wake_dispatches.load(Ordering::SeqCst), 0);
@@ -4982,7 +4990,7 @@ mod arm_origin_tests {
                 assert!(!wake_latch.is_armed(), "accepted wake must disarm latch");
                 assert_eq!(wake_latch.stats(), (1, 1, 1));
 
-                wake_latch.latch(wake_dev, due_epoch);
+                wake_latch.latch(wake_dev, wake_gen, due_epoch);
                 drop(crate::hle::d3d12x::real::SparseSubmitHandoffGuard::begin(tq_raw));
                 assert_eq!(wake_dispatches.load(Ordering::SeqCst), 2, "duplicate latch for accepted epoch must coalesce");
                 assert_eq!(wake_latch.stats(), (1, 1, 1));
@@ -5136,5 +5144,135 @@ mod arm_origin_tests {
                 super::super::tests::finish_queues(&s);
             }
         }
+    }
+
+    #[test]
+    fn post_handoff_latch_disarm_if_epoch_preserves_interleaved_submit_wake() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
+
+        let dev: ID3D12Device = unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory1().expect("DXGI factory");
+            let mut dev: Option<ID3D12Device> = None;
+            if std::env::var_os("UCL_TEST_WARP").is_some()
+                || D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut dev).is_err()
+            {
+                let warp: IDXGIAdapter = factory.EnumWarpAdapter().expect("WARP");
+                D3D12CreateDevice(&warp, D3D_FEATURE_LEVEL_11_0, &mut dev).expect("WARP D3D12 device");
+            }
+            dev.expect("D3D12 device")
+        };
+
+        let latch = Arc::new(PostHandoffWakeLatch::new());
+        let mut free = FreePools::new();
+        let state_gen = 7u64;
+
+        // 1. Submit #1 marks deferred compaction due at (state_gen, ep1) and latches the wake.
+        free.mark_deferred_submit_compact_due();
+        let ep1 = free.deferred_submit_compact_epoch;
+        assert!(ep1 > 0);
+        latch.latch(dev.clone(), state_gen, ep1);
+        assert!(latch.is_armed());
+        assert_eq!(latch.stats(), (1, 0, 0));
+
+        // 2. Worker consumes `due` under `STATE`, capturing `(state_gen, ep1)` and `!still_due`,
+        //    then unlocks `STATE` and pauses BEFORE calling `disarm_if_epoch(state_gen, ep1)`.
+        assert!(free.take_deferred_submit_compact_due());
+        let observed_token = (state_gen, free.deferred_submit_compact_epoch);
+        let still_due = free.has_deferred_submit_compact_due();
+        assert_eq!(observed_token, (state_gen, ep1));
+        assert!(!still_due);
+
+        let b_worker_unlocked = Arc::new(std::sync::Barrier::new(2));
+        let b_submit_latched = Arc::new(std::sync::Barrier::new(2));
+        let latch_w = Arc::clone(&latch);
+        let b_u_w = Arc::clone(&b_worker_unlocked);
+        let b_l_w = Arc::clone(&b_submit_latched);
+        let worker = std::thread::spawn(move || {
+            b_u_w.wait();
+            b_l_w.wait();
+            latch_w.disarm_if_epoch(observed_token.0, observed_token.1)
+        });
+
+        // 3. Forced interleaving: while worker sits between `STATE` unlock and `disarm_if_epoch`,
+        //    a concurrent submit marks due again (advancing `ep1 -> ep1 + 1`) and latches a fresh wake.
+        b_worker_unlocked.wait();
+        free.mark_deferred_submit_compact_due();
+        let ep2 = free.deferred_submit_compact_epoch;
+        assert_eq!(ep2, ep1 + 1, "fresh deferred submit must advance epoch monotonically");
+        assert!(free.has_deferred_submit_compact_due());
+        latch.latch(dev.clone(), state_gen, ep2);
+        // A delayed stale latch for older `(state_gen, ep1)` must not downgrade the armed `(state_gen, ep2)` token.
+        latch.latch(dev.clone(), state_gen, ep1);
+        assert!(latch.is_armed());
+        assert_eq!(latch.stats(), (2, 0, 0));
+
+        // Release worker into `disarm_if_epoch(state_gen, ep1)`: must return `false` and preserve `(state_gen, ep2)`.
+        b_submit_latched.wait();
+        let worker_disarmed = worker.join().expect("worker thread panicked");
+        assert!(
+            !worker_disarmed,
+            "stale disarm_if_epoch(state_gen, ep1) must return false after concurrent submit latched (state_gen, ep2)"
+        );
+        assert!(
+            latch.is_armed(),
+            "interleaved submit's fresh wake must remain armed after stale worker disarm"
+        );
+
+        // Fresh submit's latched wake fires cleanly on post-handoff flush.
+        let mut dispatches = 0usize;
+        assert!(
+            latch.flush_with(|_, bytes| {
+                assert_eq!(bytes, POOL_TILES as u64 * TILE as u64);
+                dispatches += 1;
+                true
+            }),
+            "preserved fresh submit wake must fire on flush"
+        );
+        assert_eq!(dispatches, 1);
+        assert!(!latch.is_armed());
+        assert_eq!(latch.stats(), (2, 1, 0));
+
+        // 4. Matching `(state_gen, ep)` with no concurrent submit disarms cleanly and returns `true`.
+        assert!(free.take_deferred_submit_compact_due());
+        free.mark_deferred_submit_compact_due();
+        let ep3 = free.deferred_submit_compact_epoch;
+        assert_eq!(ep3, ep2 + 1);
+        latch.latch(dev.clone(), state_gen, ep3);
+        assert!(latch.is_armed());
+        assert!(free.take_deferred_submit_compact_due());
+        assert!(
+            latch.disarm_if_epoch(state_gen, ep3),
+            "matching (state_gen, ep) must return true and disarm cleanly"
+        );
+        assert!(!latch.is_armed());
+        assert!(
+            !latch.disarm_if_epoch(state_gen, ep3),
+            "already-disarmed latch must return false"
+        );
+        assert!(
+            !latch.flush_with(|_, _| {
+                dispatches += 1;
+                true
+            }),
+            "disarmed wake must not fire on flush"
+        );
+        assert_eq!(dispatches, 1);
+
+        // 5. Cross-generation protection: a recreated `State` (`state_gen + 1`) starting back at `ep1`
+        //    must not be disarmed by a stale worker holding `(state_gen, ep1)`.
+        let next_gen = state_gen + 1;
+        latch.latch(dev, next_gen, ep1);
+        assert!(latch.is_armed());
+        assert!(
+            !latch.disarm_if_epoch(state_gen, ep1),
+            "stale generation must not disarm newer generation wake even at identical epoch"
+        );
+        assert!(latch.is_armed());
+        assert!(
+            latch.disarm_if_epoch(next_gen, ep1),
+            "matching (next_gen, ep1) must return true and disarm cleanly"
+        );
+        assert!(!latch.is_armed());
     }
 }
