@@ -411,6 +411,11 @@ struct Build {
     by_submit: AtomicBool,
     demand: Mutex<Demand>,
     queued: Mutex<Option<JobHandle>>,
+    /// Monotonic token of the handle currently stored in `queued` (0 = none), updated under `queued`.
+    queued_token: AtomicU64,
+    /// Required-build ticket armed when a queued/mid-pop job is promoted to foreground/blocking
+    /// demand; cleared under `queued` when the matching job finishes, cancels, pauses, or defers.
+    queued_ticket: Mutex<Option<(u64, RequiredBuildTicket)>>,
     /// the queued helpers with its pieces (`queue_helper`)
     helpers: Mutex<Vec<JobHandle>>,
     /// a compute pipeline's console program (`fnv64` of its CS, as in the `[SHADER]` and driver
@@ -1126,6 +1131,8 @@ impl Build {
             by_submit: AtomicBool::new(false),
             demand: Default::default(),
             queued: Mutex::new(None),
+            queued_token: AtomicU64::new(0),
+            queued_ticket: Mutex::new(None),
             helpers: Default::default(),
             record: 0,
             lazy: false,
@@ -1279,16 +1286,74 @@ impl Build {
         self.cv.notify_all();
     }
 
+    /// Clear the stored `queued` handle together with its generation token and any promoted
+    /// required-build ticket while the caller holds `self.queued`.
+    fn clear_queued_slot(&self, queued: &mut Option<JobHandle>) -> Option<JobHandle> {
+        self.queued_token.store(0, Ordering::Release);
+        let dropped_ticket = self
+            .queued_ticket
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let handle = queued.take();
+        drop(dropped_ticket);
+        handle
+    }
+
+    /// Clear `queued`, `queued_token`, and `queued_ticket` only if `queued_token` still matches
+    /// `token` (so a deferred/paused job's cleanup can never disturb a newly submitted job).
+    fn clear_queued_if_token(&self, token: u64) {
+        if token == 0 {
+            return;
+        }
+        let dropped_ticket = {
+            let mut queued = self.queued.lock().unwrap_or_else(|e| e.into_inner());
+            if self.queued_token.load(Ordering::Acquire) == token {
+                self.queued_token.store(0, Ordering::Release);
+                queued.take();
+                self.queued_ticket
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+            } else {
+                None
+            }
+        };
+        drop(dropped_ticket);
+    }
+
     fn promote(&self, priority: Priority) {
-        if let Some(job) = self.queued.lock().unwrap().as_ref() {
-            let _ = job.promote(priority);
+        let queued = self.queued.lock().unwrap();
+        if let Some(job) = queued.as_ref() {
+            if priority >= Priority::BoundSoon {
+                let token = self.queued_token.load(Ordering::Acquire);
+                let ticket = acquire_required_ticket();
+                let promoted = job.promote(priority);
+                if token != 0 && (promoted || job.status() == JobStatus::Running) {
+                    let mut slot = self.queued_ticket.lock().unwrap_or_else(|e| e.into_inner());
+                    if slot.as_ref().is_none_or(|(t, _)| *t != token) {
+                        *slot = Some((token, ticket));
+                    }
+                }
+            } else {
+                let _ = job.promote(priority);
+            }
         }
     }
 
     fn cancel_queued(&self) {
-        if let Some(job) = self.queued.lock().unwrap().take() {
+        let mut queued = self.queued.lock().unwrap();
+        self.queued_token.store(0, Ordering::Release);
+        let dropped_ticket = self
+            .queued_ticket
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(job) = queued.take() {
             let _ = job.cancel();
         }
+        drop(queued);
+        drop(dropped_ticket);
     }
 
     /// One of the title's threads waits for it from now on: the worker building it goes on, at a
@@ -2743,6 +2808,30 @@ pub fn counts() -> (usize, usize, usize) {
 }
 
 static WARM_CUTOFF: AtomicBool = AtomicBool::new(false);
+static OUTSTANDING_REQUIRED_TICKETS: AtomicUsize = AtomicUsize::new(0);
+static NEXT_QUEUED_SUBMIT_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+/// RAII ticket covering the entire lifecycle of a required/demand or in-flight pipeline build
+/// from before enqueue/dispatch until after execution, driver compilation, blob persistence,
+/// and completion/cleanup (or cancellation/drop/bail).
+pub(super) struct RequiredBuildTicket {
+    _sealed: (),
+}
+
+impl Drop for RequiredBuildTicket {
+    fn drop(&mut self) {
+        OUTSTANDING_REQUIRED_TICKETS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+pub(super) fn acquire_required_ticket() -> RequiredBuildTicket {
+    OUTSTANDING_REQUIRED_TICKETS.fetch_add(1, Ordering::AcqRel);
+    RequiredBuildTicket { _sealed: () }
+}
+
+pub(super) fn outstanding_required_tickets() -> usize {
+    OUTSTANDING_REQUIRED_TICKETS.load(Ordering::Acquire)
+}
 
 #[cfg(test)]
 thread_local! {
@@ -2778,7 +2867,7 @@ pub fn is_warm_cutoff() -> bool {
 
 /// Activate warm-mode cutoff, clear unstarted speculative queues, and wake parked compile gates.
 pub fn begin_warm_cutoff() {
-    let first = !WARM_CUTOFF.swap(true, Ordering::AcqRel);
+    let first = !WARM_CUTOFF.swap(true, Ordering::SeqCst);
     if first {
         crate::xlog_info!("D3D12.X: warm cutoff active – stopping speculative preloads and cold compiles");
     }
@@ -2800,18 +2889,105 @@ pub fn warm_drain_max_secs() -> u64 {
     })
 }
 
-fn required_queued_builds_count() -> usize {
-    let fg_pending = queue()
-        .try_pending_counts()
-        .map_or(0, |p| {
-            p[Priority::Blocking.index()]
-                + p[Priority::Foreground.index()]
-                + p[Priority::BoundSoon.index()]
-        });
+/// Explicit terminal outcome of warm-mode drain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::hle::d3d12x) enum WarmDrainStatus {
+    Complete,
+    TimedOut,
+    Failed,
+}
+
+impl WarmDrainStatus {
+    pub(in crate::hle::d3d12x) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Complete => "COMPLETE",
+            Self::TimedOut => "TIMED_OUT",
+            Self::Failed => "FAILED",
+        }
+    }
+}
+
+pub(in crate::hle::d3d12x) fn classify_warm_drain_status(
+    timed_out: bool,
+    unfinished: usize,
+    tickets: usize,
+    report: super::real::driver_cache::BlobVerifyReport,
+) -> WarmDrainStatus {
+    let blob_failed = !report.is_clean();
+    if timed_out {
+        if blob_failed && unfinished == 0 && tickets == 0 {
+            WarmDrainStatus::Failed
+        } else {
+            WarmDrainStatus::TimedOut
+        }
+    } else if blob_failed {
+        WarmDrainStatus::Failed
+    } else if unfinished > 0 || tickets > 0 {
+        WarmDrainStatus::TimedOut
+    } else {
+        WarmDrainStatus::Complete
+    }
+}
+
+pub(in crate::hle::d3d12x) fn format_warm_drain_marker(
+    status: WarmDrainStatus,
+    elapsed_ms: u128,
+    report: super::real::driver_cache::BlobVerifyReport,
+    unfinished: usize,
+    tickets: usize,
+) -> String {
+    format!(
+        "D3D12.X: warm drain {} (elapsed={} ms, expected={}, written={}, failed_stores={}, blobs_ok={}/{}, bad={}, tmp={}, unfinished={}, tickets={})",
+        status.as_str(),
+        elapsed_ms,
+        report.expected,
+        report.written,
+        report.failed_stores,
+        report.blobs_ok,
+        report.expected,
+        report.bad,
+        report.tmp,
+        unfinished,
+        tickets,
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DrainPollSnapshot {
+    cutoff: bool,
+    /// `None` means a queue or registry `try_lock` missed and MUST be treated as busy.
+    required_queued: Option<usize>,
+    tickets: usize,
+    running: usize,
+    active_driver: usize,
+    active_writes: usize,
+}
+
+impl DrainPollSnapshot {
+    const fn is_tentatively_idle(self) -> bool {
+        self.cutoff
+            && matches!(self.required_queued, Some(0))
+            && self.tickets == 0
+            && self.running == 0
+            && self.active_driver == 0
+            && self.active_writes == 0
+    }
+}
+
+/// Non-blocking count of required builds still queued in `BuildQueue`, `PENDING`, and
+/// `Backlog::spared`. Returns `None` on ANY `try_lock` miss so drain polling ALWAYS treats lock
+/// contention as busy (never as empty).
+fn required_queued_builds_count() -> Option<usize> {
+    let p = queue().try_pending_counts()?;
+    let fg_pending = p[Priority::Blocking.index()]
+        + p[Priority::Foreground.index()]
+        + p[Priority::BoundSoon.index()];
     let mut wanted_unstarted = 0usize;
     let mut seen = HashSet::<usize>::new();
     for shard in &PENDING.shards {
-        let Ok(guard) = shard.try_lock() else { continue };
+        let Ok(guard) = shard.try_lock() else {
+            return None;
+        };
         let Some(map) = guard.as_ref() else { continue };
         for p in map.values() {
             let b = &p.build;
@@ -2827,13 +3003,147 @@ fn required_queued_builds_count() -> usize {
             if !seen.insert(Arc::as_ptr(b) as usize) {
                 continue;
             }
-            if b.job.try_lock().is_ok_and(|g| g.is_some()) {
-                wanted_unstarted += 1;
+            match b.job.try_lock() {
+                Ok(g) => {
+                    if g.is_some() {
+                        wanted_unstarted += 1;
+                    }
+                }
+                Err(_) => return None,
             }
         }
     }
-    fg_pending.max(wanted_unstarted) + backlog::wanted_spared_count()
+    let spared = backlog::try_wanted_spared_count()?;
+    Some(fg_pending.max(wanted_unstarted) + spared)
 }
+
+fn sample_drain_poll() -> DrainPollSnapshot {
+    // 1. Cutoff must be active BEFORE checking queues, tickets, or active workers.
+    let cutoff = is_warm_cutoff();
+    // 2. Sample queues BEFORE `tickets` / `running` so a job moving queue -> worker cannot
+    //    vanish between checks; any `try_lock` miss returns `None` (busy).
+    let required_queued = required_queued_builds_count();
+    let tickets = outstanding_required_tickets();
+    let running = RUNNING_BUILDS.load(Ordering::Acquire);
+    let active_driver = active_driver_compiles();
+    let active_writes = super::real::driver_cache::active_keep_writes();
+    DrainPollSnapshot {
+        cutoff,
+        required_queued,
+        tickets,
+        running,
+        active_driver,
+        active_writes,
+    }
+}
+
+/// Authoritative warm-drain idle check: requires `WARM_CUTOFF == true`, zero outstanding
+/// required-build tickets, zero active builds/driver compiles/disk writes, and verifies both
+/// `BuildQueue` foreground bands and `Backlog::spared` empty via blocking lock.
+fn is_drain_idle(snap: DrainPollSnapshot) -> bool {
+    if !snap.is_tentatively_idle() {
+        return false;
+    }
+    let p = queue().pending_counts();
+    let fg_pending = p[Priority::Blocking.index()]
+        + p[Priority::Foreground.index()]
+        + p[Priority::BoundSoon.index()];
+    if fg_pending != 0 || backlog::wanted_spared_count_blocking() != 0 {
+        return false;
+    }
+    is_warm_cutoff()
+        && outstanding_required_tickets() == 0
+        && RUNNING_BUILDS.load(Ordering::Acquire) == 0
+        && active_driver_compiles() == 0
+        && super::real::driver_cache::active_keep_writes() == 0
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DrainState {
+    Idle,
+    InProgress { deadline: std::time::Instant },
+    Done,
+}
+
+/// Extra grace margin beyond the shared poll deadline so concurrent exit callers never race the
+/// leader's post-deadline blob verification, completion marker emission, and log flush into
+/// `ExitProcess` / `end_title`.
+const DRAIN_POST_DEADLINE_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+struct WarmDrainGate {
+    state: Mutex<DrainState>,
+    cv: Condvar,
+}
+
+struct DrainFinishGuard<'a> {
+    gate: &'a WarmDrainGate,
+}
+
+impl Drop for DrainFinishGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        *state = DrainState::Done;
+        drop(state);
+        self.gate.cv.notify_all();
+    }
+}
+
+impl WarmDrainGate {
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new(DrainState::Idle),
+            cv: Condvar::new(),
+        }
+    }
+
+    #[cfg(test)]
+    fn is_in_progress(&self) -> bool {
+        matches!(
+            *self.state.lock().unwrap_or_else(|e| e.into_inner()),
+            DrainState::InProgress { .. }
+        )
+    }
+
+    fn run_once(
+        &self,
+        max_wait: std::time::Duration,
+        drain: impl FnOnce(std::time::Instant, std::time::Instant),
+    ) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match *state {
+            DrainState::Done => {}
+            DrainState::InProgress { deadline } => {
+                let wait_limit = deadline + DRAIN_POST_DEADLINE_GRACE;
+                while matches!(*state, DrainState::InProgress { .. }) {
+                    let now = std::time::Instant::now();
+                    if now >= wait_limit {
+                        break;
+                    }
+                    let rem = wait_limit.saturating_duration_since(now);
+                    let (next, _) = self
+                        .cv
+                        .wait_timeout(state, rem)
+                        .unwrap_or_else(|e| e.into_inner());
+                    state = next;
+                }
+            }
+            DrainState::Idle => {
+                let start = std::time::Instant::now();
+                let deadline = start + max_wait;
+                *state = DrainState::InProgress { deadline };
+                drop(state);
+                let _finish = DrainFinishGuard { gate: self };
+                drain(start, deadline);
+            }
+        }
+    }
+}
+
+static WARM_DRAIN_GATE: WarmDrainGate = WarmDrainGate::new();
+#[cfg(test)]
+static WARM_DRAIN_MARKERS_EMITTED: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+static LAST_WARM_DRAIN_MARKER: Mutex<Option<String>> = Mutex::new(None);
 
 struct UnfinishedDrainItem {
     kind: String,
@@ -2946,32 +3256,30 @@ fn collect_unfinished_for_cutoff() -> Vec<UnfinishedDrainItem> {
     out
 }
 
-/// Enter warm-mode cutoff and drain running/required builds, active driver compiles, and active
-/// disk blob writes up to `max_wait`, then verify written blobs and log any unfinished records.
-pub fn drain_for_cutoff(max_wait: std::time::Duration) {
+fn drain_for_cutoff_leader(
+    start: std::time::Instant,
+    deadline: std::time::Instant,
+    max_wait: std::time::Duration,
+) {
+    // Stop new speculative producers FIRST before polling idle state.
     begin_warm_cutoff();
-    let start = std::time::Instant::now();
-    let deadline = start + max_wait;
     let mut last_log = start;
+    let mut timed_out = false;
+    let mut unfinished_count = 0usize;
     loop {
-        let running = RUNNING_BUILDS.load(Ordering::Acquire);
-        let req_queued = required_queued_builds_count();
-        let active_drv = active_driver_compiles();
-        let active_writes = super::real::driver_cache::active_keep_writes();
-        if running == 0 && req_queued == 0 && active_drv == 0 && active_writes == 0 {
-            crate::xlog_info!(
-                "D3D12.X: warm drain complete in {} ms (bound_s={})",
-                start.elapsed().as_millis(),
-                max_wait.as_secs(),
-            );
+        let snap = sample_drain_poll();
+        if is_drain_idle(snap) {
             break;
         }
         let now = std::time::Instant::now();
         if now >= deadline {
+            timed_out = true;
             let unfinished = collect_unfinished_for_cutoff();
+            unfinished_count = unfinished.len();
             crate::xlog_warn!(
-                "D3D12.X: warm drain unfinished (count={}, bound_s={}):",
-                unfinished.len(),
+                "D3D12.X: warm drain unfinished (count={}, tickets={}, bound_s={}):",
+                unfinished_count,
+                outstanding_required_tickets(),
                 max_wait.as_secs(),
             );
             for item in unfinished.iter().take(64) {
@@ -2991,35 +3299,324 @@ pub fn drain_for_cutoff(max_wait: std::time::Duration) {
             break;
         }
         if now.saturating_duration_since(last_log) >= std::time::Duration::from_secs(5) {
+            let req_str = snap
+                .required_queued
+                .map_or_else(|| "busy".to_string(), |n| n.to_string());
             crate::xlog_info!(
-                "D3D12.X: warm drain waiting ({} s / {} s): running={} required_queued={} active_driver={} active_writes={}",
+                "D3D12.X: warm drain waiting ({} s / {} s): tickets={} running={} required_queued={} active_driver={} active_writes={}",
                 start.elapsed().as_secs(),
                 max_wait.as_secs(),
-                running,
-                req_queued,
-                active_drv,
-                active_writes,
+                snap.tickets,
+                snap.running,
+                req_str,
+                snap.active_driver,
+                snap.active_writes,
             );
             last_log = now;
         }
         let rem = deadline.saturating_duration_since(now);
-        std::thread::sleep(rem.min(std::time::Duration::from_millis(100)));
+        std::thread::sleep(rem.min(std::time::Duration::from_millis(25)));
     }
-    let _ = super::real::driver_cache::verify_written_blobs();
+    let report = super::real::driver_cache::verify_written_blobs();
+    let tickets = outstanding_required_tickets();
+    let status = classify_warm_drain_status(timed_out, unfinished_count, tickets, report);
+    let marker = format_warm_drain_marker(
+        status,
+        start.elapsed().as_millis(),
+        report,
+        unfinished_count,
+        tickets,
+    );
+    match status {
+        WarmDrainStatus::Complete => crate::xlog_info!("{marker}"),
+        WarmDrainStatus::TimedOut | WarmDrainStatus::Failed => crate::xlog_warn!("{marker}"),
+    }
+    #[cfg(test)]
+    {
+        WARM_DRAIN_MARKERS_EMITTED.fetch_add(1, Ordering::AcqRel);
+        *LAST_WARM_DRAIN_MARKER
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(marker);
+    }
     crate::log::flush();
 }
 
+/// Enter warm-mode cutoff and drain running/required builds, active driver compiles, and active
+/// disk blob writes up to `max_wait`, then verify written blobs and emit one explicit completion
+/// marker (`COMPLETE`, `TIMED_OUT`, or `FAILED`). Concurrent callers block until the leader
+/// finishes so no exit path can race to `ExitProcess` / `end_title`.
+pub fn drain_for_cutoff(max_wait: std::time::Duration) {
+    WARM_DRAIN_GATE.run_once(max_wait, |start, deadline| {
+        drain_for_cutoff_leader(start, deadline, max_wait);
+    });
+}
+
 /// If `UCL_WARM_DRAIN_MAX_SECS > 0`, perform warm-mode cutoff and bounded drain once before exit.
+/// Concurrent exit triggers serialize on `WARM_DRAIN_GATE` until draining completes; callers
+/// arriving after completion return immediately.
 pub fn maybe_drain_for_warm_cutoff() {
     let secs = warm_drain_max_secs();
     if secs == 0 {
         return;
     }
-    static DRAINED: AtomicBool = AtomicBool::new(false);
-    if DRAINED.swap(true, Ordering::AcqRel) {
-        return;
-    }
     drain_for_cutoff(std::time::Duration::from_secs(secs));
+}
+
+#[cfg(test)]
+mod warm_drain_tests {
+    use super::*;
+    use super::super::real::driver_cache::BlobVerifyReport;
+
+    #[test]
+    fn warm_drain_status_and_idle_snapshot_fail_closed() {
+        let clean = BlobVerifyReport {
+            expected: 2,
+            written: 2,
+            failed_stores: 0,
+            blobs_ok: 2,
+            bad: 0,
+            tmp: 0,
+        };
+        assert_eq!(
+            classify_warm_drain_status(false, 0, 0, clean),
+            WarmDrainStatus::Complete
+        );
+        // Timeout with unfinished == 0 and tickets == 0 MUST NEVER be COMPLETE!
+        assert_eq!(
+            classify_warm_drain_status(true, 0, 0, clean),
+            WarmDrainStatus::TimedOut
+        );
+        assert_eq!(
+            classify_warm_drain_status(true, 1, 0, clean),
+            WarmDrainStatus::TimedOut
+        );
+        assert_eq!(
+            classify_warm_drain_status(false, 0, 1, clean),
+            WarmDrainStatus::TimedOut
+        );
+        // Any failed store, bad blob, leftover tmp, or blobs_ok != expected => FAILED!
+        assert_eq!(
+            classify_warm_drain_status(
+                false,
+                0,
+                0,
+                BlobVerifyReport {
+                    expected: 1,
+                    written: 0,
+                    failed_stores: 1,
+                    blobs_ok: 0,
+                    bad: 0,
+                    tmp: 0,
+                }
+            ),
+            WarmDrainStatus::Failed
+        );
+        assert_eq!(
+            classify_warm_drain_status(
+                false,
+                0,
+                0,
+                BlobVerifyReport {
+                    expected: 2,
+                    written: 2,
+                    failed_stores: 0,
+                    blobs_ok: 1,
+                    bad: 1,
+                    tmp: 0,
+                }
+            ),
+            WarmDrainStatus::Failed
+        );
+        assert_eq!(
+            classify_warm_drain_status(
+                false,
+                0,
+                0,
+                BlobVerifyReport {
+                    expected: 0,
+                    written: 0,
+                    failed_stores: 0,
+                    blobs_ok: 0,
+                    bad: 0,
+                    tmp: 1,
+                }
+            ),
+            WarmDrainStatus::Failed
+        );
+
+        // `DrainPollSnapshot` treats missing cutoff, `try_lock` miss (`None`), or non-zero
+        // tickets/running/driver/writes as busy.
+        let idle = DrainPollSnapshot {
+            cutoff: true,
+            required_queued: Some(0),
+            tickets: 0,
+            running: 0,
+            active_driver: 0,
+            active_writes: 0,
+        };
+        assert!(idle.is_tentatively_idle());
+        assert!(!DrainPollSnapshot { cutoff: false, ..idle }.is_tentatively_idle());
+        assert!(!DrainPollSnapshot { required_queued: None, ..idle }.is_tentatively_idle());
+        assert!(!DrainPollSnapshot { required_queued: Some(1), ..idle }.is_tentatively_idle());
+        assert!(!DrainPollSnapshot { tickets: 1, ..idle }.is_tentatively_idle());
+        assert!(!DrainPollSnapshot { running: 1, ..idle }.is_tentatively_idle());
+        assert!(!DrainPollSnapshot { active_driver: 1, ..idle }.is_tentatively_idle());
+        assert!(!DrainPollSnapshot { active_writes: 1, ..idle }.is_tentatively_idle());
+    }
+
+    #[test]
+    fn overlapping_exit_triggers_serialize_until_drain_completes_once() {
+        const CHILD: &str = "UCL_TEST_WARM_DRAIN_OVERLAP_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let cache_dir = std::env::temp_dir().join(format!(
+                "ucl-warm-drain-overlap-{}-{}",
+                std::process::id(),
+                timeline_now_us(),
+            ));
+            let _ = std::fs::create_dir_all(&cache_dir);
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "hle::d3d12x::pso_async::warm_drain_tests::overlapping_exit_triggers_serialize_until_drain_completes_once",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("UCL_WARM_DRAIN_MAX_SECS", "5")
+                .env("UCL_DXIL_CACHE", &cache_dir)
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&cache_dir);
+            assert!(
+                output.status.success(),
+                "child test failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+
+        assert_eq!(warm_drain_max_secs(), 5);
+        assert!(!is_warm_cutoff());
+        assert_eq!(WARM_DRAIN_MARKERS_EMITTED.load(Ordering::Acquire), 0);
+
+        // Hold an outstanding RequiredBuildTicket across both overlapping exit callers.
+        let ticket = acquire_required_ticket();
+        assert_eq!(outstanding_required_tickets(), 1);
+        let ticket_released = Arc::new(AtomicBool::new(false));
+
+        // Thread 1 triggers exit drain first and transitions Idle -> InProgress.
+        let t1 = std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            maybe_drain_for_warm_cutoff();
+            started.elapsed()
+        });
+
+        // Wait until Thread 1 has entered InProgress and activated WARM_CUTOFF.
+        let wait_start = std::time::Instant::now();
+        while !(WARM_DRAIN_GATE.is_in_progress() && is_warm_cutoff()) {
+            assert!(
+                wait_start.elapsed() < std::time::Duration::from_secs(2),
+                "thread 1 did not enter InProgress + WARM_CUTOFF in time"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+
+        // Thread 2 arrives concurrently while Thread 1 is draining with the ticket still held.
+        let t2_ready = Arc::new(std::sync::Barrier::new(2));
+        let t2_ready_worker = t2_ready.clone();
+        let t2_returned_early = Arc::new(AtomicBool::new(false));
+        let t2_early_flag = t2_returned_early.clone();
+        let released_for_t2 = ticket_released.clone();
+        let t2_done_at = Arc::new(Mutex::new(None::<std::time::Instant>));
+        let t2_done_slot = t2_done_at.clone();
+        let t2 = std::thread::spawn(move || {
+            t2_ready_worker.wait();
+            let started = std::time::Instant::now();
+            maybe_drain_for_warm_cutoff();
+            let finished_at = std::time::Instant::now();
+            if !released_for_t2.load(Ordering::Acquire) {
+                t2_early_flag.store(true, Ordering::Release);
+            }
+            *t2_done_slot.lock().unwrap() = Some(finished_at);
+            started.elapsed()
+        });
+        t2_ready.wait();
+
+        // Hold the required ticket for 90 ms after Thread 2 starts and verify neither finishes early.
+        std::thread::sleep(std::time::Duration::from_millis(90));
+        assert!(
+            !t2_returned_early.load(Ordering::Acquire),
+            "thread 2 returned early while required ticket was still held!"
+        );
+        assert!(
+            t2_done_at.lock().unwrap().is_none() && !t2.is_finished(),
+            "thread 2 must remain blocked on WarmDrainGate until thread 1 finishes draining"
+        );
+        assert!(!t1.is_finished(), "thread 1 must remain draining while ticket is held");
+        assert_eq!(
+            WARM_DRAIN_MARKERS_EMITTED.load(Ordering::Acquire),
+            0,
+            "completion marker must not be emitted while ticket is held"
+        );
+
+        // Drop the ticket and confirm both threads finish cleanly after release.
+        ticket_released.store(true, Ordering::Release);
+        let release_at = std::time::Instant::now();
+        drop(ticket);
+        assert_eq!(outstanding_required_tickets(), 0);
+
+        let t1_elapsed = t1.join().expect("thread 1 panicked");
+        let t2_elapsed = t2.join().expect("thread 2 panicked");
+        assert!(
+            !t2_returned_early.load(Ordering::Acquire),
+            "thread 2 must never return before the ticket dropped and leader finished"
+        );
+        let t2_finished_at = t2_done_at
+            .lock()
+            .unwrap()
+            .expect("thread 2 finished timestamp");
+        assert!(
+            t2_finished_at >= release_at,
+            "thread 2 finished before ticket release"
+        );
+        assert!(
+            t1_elapsed >= std::time::Duration::from_millis(80),
+            "thread 1 elapsed too short: {t1_elapsed:?}"
+        );
+        assert!(
+            t2_elapsed >= std::time::Duration::from_millis(80),
+            "thread 2 elapsed too short: {t2_elapsed:?}"
+        );
+        assert_eq!(
+            WARM_DRAIN_MARKERS_EMITTED.load(Ordering::Acquire),
+            1,
+            "completion marker must be emitted exactly once across overlapping triggers"
+        );
+        let marker = LAST_WARM_DRAIN_MARKER
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("marker recorded");
+        assert!(
+            marker.starts_with("D3D12.X: warm drain COMPLETE (")
+                && marker.contains("expected=0, written=0, failed_stores=0, blobs_ok=0/0, bad=0, tmp=0, unfinished=0, tickets=0"),
+            "unexpected completion marker: {marker}"
+        );
+
+        // A third caller arriving after Done returns immediately without re-emitting the marker.
+        let c3_start = std::time::Instant::now();
+        maybe_drain_for_warm_cutoff();
+        let c3_elapsed = c3_start.elapsed();
+        assert!(
+            c3_elapsed < std::time::Duration::from_millis(50),
+            "third caller after Done should return immediately, took {c3_elapsed:?}"
+        );
+        assert_eq!(
+            WARM_DRAIN_MARKERS_EMITTED.load(Ordering::Acquire),
+            1,
+            "third caller must not emit a duplicate completion marker"
+        );
+    }
 }
 
 #[cfg(test)]

@@ -383,6 +383,7 @@ pub(super) fn preflight_exact_eviction_with_clock_on<const E: usize, const R: us
 pub(super) struct RestorationAttempt {
     pub(super) token: RehydrateAttemptToken,
     pub(super) job: Mutex<Option<JobHandle>>,
+    promoted_ticket: Mutex<Option<RequiredBuildTicket>>,
     submitted: Condvar,
     foreground: AtomicBool,
     waiters: AtomicUsize,
@@ -424,6 +425,7 @@ impl RestorationAttempt {
         Arc::new(Self {
             token,
             job: Mutex::new(None),
+            promoted_ticket: Mutex::new(None),
             submitted: Condvar::new(),
             foreground: AtomicBool::new(true),
             waiters: AtomicUsize::new(1),
@@ -448,6 +450,32 @@ impl RestorationAttempt {
         }
     }
 
+    fn clear_promoted_ticket(&self) {
+        let dropped = self
+            .promoted_ticket
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        drop(dropped);
+    }
+
+    fn promote_foreground_job(&self, job: &JobHandle) {
+        let ticket = acquire_required_ticket();
+        let promoted = job.promote(Priority::Foreground);
+        if promoted || job.status() == JobStatus::Running {
+            let outcome = self.outcome.lock().unwrap();
+            if outcome.is_none() {
+                let mut slot = self
+                    .promoted_ticket
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if slot.is_none() {
+                    *slot = Some(ticket);
+                }
+            }
+        }
+    }
+
     fn finish(&self, outcome: RestorationOutcome) {
         let succeeded = matches!(outcome, RestorationOutcome::Succeeded(_));
         let mut current = self.outcome.lock().unwrap();
@@ -455,7 +483,13 @@ impl RestorationAttempt {
             return;
         }
         *current = Some(outcome);
+        let dropped_ticket = self
+            .promoted_ticket
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         drop(current);
+        drop(dropped_ticket);
         self.report_terminal(succeeded);
     }
 }
@@ -574,6 +608,7 @@ impl<const E: usize, const R: usize> RestorationCoordinator<E, R> {
                 _ => None,
             };
             if let Some(completion) = completion {
+                attempt.clear_promoted_ticket();
                 if self.receipts.publish(&attempt.token, completion) {
                     attempt.report_terminal(false);
                 }
@@ -647,8 +682,11 @@ impl<const E: usize, const R: usize> RestorationCoordinator<E, R> {
             if priority == RehydratePriority::Foreground {
                 attempt.foreground.store(true, Ordering::Release);
                 super::super::real::notify_compile_gate_priority();
-                if let Some(job) = attempt.job.lock().unwrap().as_ref() {
-                    let _ = job.promote(Priority::Foreground);
+                {
+                    let job_guard = attempt.job.lock().unwrap();
+                    if let Some(job) = job_guard.as_ref() {
+                        attempt.promote_foreground_job(job);
+                    }
                 }
                 let _ = self.receipts.promote(&attempt.token);
             }
@@ -669,7 +707,7 @@ impl<const E: usize, const R: usize> RestorationCoordinator<E, R> {
             }
         }
         let attempt = Arc::new(RestorationAttempt {
-            token: token.clone(), job: Mutex::new(None), submitted: Condvar::new(),
+            token: token.clone(), job: Mutex::new(None), promoted_ticket: Mutex::new(None), submitted: Condvar::new(),
             foreground: AtomicBool::new(priority == RehydratePriority::Foreground),
             waiters: AtomicUsize::new(0),
             outcome: Mutex::new(None),
@@ -709,7 +747,22 @@ impl<const E: usize, const R: usize> RestorationCoordinator<E, R> {
         } else {
             Priority::Speculative
         };
+        if queue_priority <= Priority::Preload && is_warm_cutoff() {
+            let _ = self.receipts.publish(&attempt.token, RehydrateCompletion::Refused);
+            attempt.finish(RestorationOutcome::Failed(RehydrateCompletion::Refused));
+            attempt.submitted.notify_all();
+            return Some(RestorationTicket { receipts: self.receipts.clone(), attempt });
+        }
+        let mut initial_ticket = (queue_priority >= Priority::BoundSoon).then(acquire_required_ticket);
         let job = q.submit(queue_priority, Box::new(move || {
+            let _exec_ticket = initial_ticket.take().unwrap_or_else(acquire_required_ticket);
+            struct ClearRestorePromoted<'a>(&'a RestorationAttempt);
+            impl Drop for ClearRestorePromoted<'_> {
+                fn drop(&mut self) {
+                    self.0.clear_promoted_ticket();
+                }
+            }
+            let _clear_promoted = ClearRestorePromoted(&worker_attempt);
             let started = std::time::Instant::now();
             let (result, proof) = with_restoration_attempt(worker_attempt.clone(), || {
                 #[cfg(test)]
@@ -746,8 +799,12 @@ impl<const E: usize, const R: usize> RestorationCoordinator<E, R> {
         }));
         match job {
             Some(job) => {
-                *attempt.job.lock().unwrap() = Some(job.clone());
-                if attempt.foreground.load(Ordering::Acquire) { let _ = job.promote(Priority::Foreground); }
+                let mut job_slot = attempt.job.lock().unwrap();
+                *job_slot = Some(job.clone());
+                if attempt.foreground.load(Ordering::Acquire) {
+                    attempt.promote_foreground_job(&job);
+                }
+                drop(job_slot);
                 attempt.submitted.notify_all();
             }
             None => {

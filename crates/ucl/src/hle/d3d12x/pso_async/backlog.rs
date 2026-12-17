@@ -445,7 +445,7 @@ fn spawn_backlog_worker_reserved(q: &'static Preload) {
         let idle_timeout = worker_idle_timeout();
         loop {
             let mut idle_since = std::time::Instant::now();
-            let (build, step) = {
+            let (build, step, _backlog_ticket) = {
                 let mut g = q.list.lock().unwrap();
                 loop {
                     let next = g.next_with_unused(
@@ -454,8 +454,9 @@ fn spawn_backlog_worker_reserved(q: &'static Preload) {
                         unused_ahead_allowed(),
                     );
                     BACKLOG.store(g.len(), Ordering::Relaxed);
-                    if let Some(next) = next {
-                        break next;
+                    if let Some((build, step)) = next {
+                        let ticket = matches!(step, Step::Build { .. }).then(acquire_required_ticket);
+                        break (build, step, ticket);
                     }
                     let wait = if g.len() == 0
                         && !g.compute_out
@@ -566,11 +567,15 @@ pub(super) fn send_ahead(build: &Arc<Build>) {
     let Some(q) = preload_backlog_slot() else { return };
     let pushed = {
         let mut b = q.list.lock().unwrap();
-        let ok = b.push_capped(build.clone(), max_unused);
-        if ok {
-            BACKLOG.store(b.len(), Ordering::Relaxed);
+        if is_warm_cutoff() {
+            false
+        } else {
+            let ok = b.push_capped(build.clone(), max_unused);
+            if ok {
+                BACKLOG.store(b.len(), Ordering::Relaxed);
+            }
+            ok
         }
-        ok
     };
     if pushed {
         build.note_enqueue();
@@ -589,10 +594,19 @@ pub(super) fn send_ahead_ranked(build: &Arc<Build>, rank: usize) {
         return;
     }
     let Some(q) = preload_backlog_slot() else { return };
-    {
+    let pushed = {
         let mut b = q.list.lock().unwrap();
-        b.push_ranked(rank, build.clone());
-        BACKLOG.store(b.len(), Ordering::Relaxed);
+        if is_warm_cutoff() {
+            false
+        } else {
+            b.push_ranked(rank, build.clone());
+            BACKLOG.store(b.len(), Ordering::Relaxed);
+            true
+        }
+    };
+    if !pushed {
+        drop(build.warm.lock().unwrap().take());
+        return;
     }
     build.note_enqueue();
     ensure_backlog_workers(q, backlog_target());
@@ -623,10 +637,23 @@ pub(super) fn clear_speculative_on_cutoff() {
     drop(removed);
 }
 
-/// Number of actively wanted `spared` builds still queued in the backlog.
-pub(super) fn wanted_spared_count() -> usize {
+/// Non-blocking count of actively wanted `spared` builds still queued in the backlog.
+/// Returns `None` if `q.list.try_lock()` misses so drain polling treats contention as busy.
+pub(super) fn try_wanted_spared_count() -> Option<usize> {
+    let Some(q) = preload_backlog_slot() else { return Some(0) };
+    let Ok(b) = q.list.try_lock() else { return None };
+    Some(
+        b.spared
+            .iter()
+            .filter(|build| build.wanted.load(Ordering::Acquire) && build.untaken())
+            .count(),
+    )
+}
+
+/// Authoritative blocking count of actively wanted `spared` builds still queued in the backlog.
+pub(super) fn wanted_spared_count_blocking() -> usize {
     let Some(q) = preload_backlog_slot() else { return 0 };
-    let Ok(b) = q.list.try_lock() else { return 0 };
+    let b = q.list.lock().unwrap_or_else(|e| e.into_inner());
     b.spared
         .iter()
         .filter(|build| build.wanted.load(Ordering::Acquire) && build.untaken())
@@ -651,10 +678,18 @@ pub(super) fn send_spared(build: &Arc<Build>, q: Option<&Preload>) {
         schedule(build, Priority::BoundSoon, false, None);
         return;
     };
-    {
+    let pushed = {
         let mut b = q.list.lock().unwrap();
-        b.spared.push_back(build.clone());
-        BACKLOG.store(b.len(), Ordering::Relaxed);
+        if is_warm_cutoff() && !build.wanted.load(Ordering::Acquire) {
+            false
+        } else {
+            b.spared.push_back(build.clone());
+            BACKLOG.store(b.len(), Ordering::Relaxed);
+            true
+        }
+    };
+    if !pushed {
+        return;
     }
     build.note_enqueue();
     if let Some(global) = preload_backlog_slot() {

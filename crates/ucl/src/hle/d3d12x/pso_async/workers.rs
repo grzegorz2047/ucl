@@ -558,6 +558,7 @@ fn start_preload_workers() -> bool {
 
 fn run_reserved_rebuild(build: Arc<Build>, recipe: Recipe) {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_NORMAL};
+    let _ticket = acquire_required_ticket();
     let preload = PRELOAD_WORKER.get();
     BUILDING.with(|b| *b.borrow_mut() = Some(build.clone()));
     if preload {
@@ -852,15 +853,17 @@ pub(super) fn try_pause_preload_with(
             return PauseOutcome::BuildNow;
         }
         // A lock-free claimant won `sent = true` and is dispatching `send_spared`.
-        queued.take();
+        let _ = queued_build.clear_queued_slot(&mut queued);
         return PauseOutcome::ClaimedByDemand;
     }
-    queued.take();
+    let _ = queued_build.clear_queued_slot(&mut queued);
     queued_build.paused_preload.store(true, Ordering::Release);
     drop(queued);
     {
         let mut paused = paused_set.lock().unwrap_or_else(|e| e.into_inner());
-        paused.push_bounded(preload_rank, queued_build, cap);
+        if !is_warm_cutoff() {
+            paused.push_bounded(preload_rank, queued_build, cap);
+        }
     }
     PauseOutcome::Paused
 }
@@ -937,7 +940,7 @@ pub(super) fn try_defer_speculative_build_with(
     }
     let mut queued = build.queued.lock().unwrap();
     if build.orphan.load(Ordering::Acquire) {
-        queued.take();
+        let _ = build.clear_queued_slot(&mut queued);
         drop(queued);
         drop_unstarted_job(build);
         return DeferOutcome::Deferred;
@@ -953,7 +956,7 @@ pub(super) fn try_defer_speculative_build_with(
     build.sent.store(false, Ordering::SeqCst);
     after_clear_sent();
     if build.orphan.load(Ordering::Acquire) {
-        queued.take();
+        let _ = build.clear_queued_slot(&mut queued);
         drop(queued);
         drop_unstarted_job(build);
         return DeferOutcome::Deferred;
@@ -970,10 +973,10 @@ pub(super) fn try_defer_speculative_build_with(
             };
         }
         // A lock-free demand claimant won `sent = true` and owns building `retry_job`.
-        queued.take();
+        let _ = build.clear_queued_slot(&mut queued);
         return DeferOutcome::Deferred;
     }
-    queued.take();
+    let _ = build.clear_queued_slot(&mut queued);
     DeferOutcome::Deferred
 }
 
@@ -992,7 +995,8 @@ fn requeue_paused_preload(q: &BuildQueue, build: &Arc<Build>, rank: Option<usize
         return false;
     }
     let mut queued = build.queued.lock().unwrap();
-    if build.completed.load(Ordering::Acquire)
+    if is_warm_cutoff()
+        || build.completed.load(Ordering::Acquire)
         || build.orphan.load(Ordering::Acquire)
         || build.wanted.load(Ordering::SeqCst)
         || build.blocks()
@@ -1065,6 +1069,17 @@ fn poll_paused_preloads(q: &BuildQueue) -> bool {
     prune_paused_preloads_on(paused, false)
 }
 
+struct ClearQueuedTokenGuard<'a> {
+    build: &'a Build,
+    token: u64,
+}
+
+impl Drop for ClearQueuedTokenGuard<'_> {
+    fn drop(&mut self) {
+        self.build.clear_queued_if_token(self.token);
+    }
+}
+
 fn submit_job(q: &BuildQueue, build: &Arc<Build>, priority: Priority, preload: bool, preload_rank: Option<usize>) -> Option<JobHandle> {
     static PRELOAD_BUILT: AtomicUsize = AtomicUsize::new(0);
     static PRELOAD_START_LOGGED: AtomicBool = AtomicBool::new(false);
@@ -1072,7 +1087,15 @@ fn submit_job(q: &BuildQueue, build: &Arc<Build>, priority: Priority, preload: b
     static PRELOAD_WAS_PAUSED: AtomicBool = AtomicBool::new(false);
     static PRELOAD_DRAIN_LOGGED: AtomicBool = AtomicBool::new(false);
     let queued_build = build.clone();
-    q.submit_ranked(priority, preload_rank, Box::new(move || {
+    let token = NEXT_QUEUED_SUBMIT_TOKEN.fetch_add(1, Ordering::Relaxed);
+    let mut initial_ticket = (!preload || priority >= Priority::BoundSoon).then(acquire_required_ticket);
+    let handle = q.submit_ranked(priority, preload_rank, Box::new(move || {
+        // Hold a required-build ticket across the entire job lifecycle (from before enqueue for
+        // demand jobs, or from pop/entry for speculative jobs already started) until after build
+        // execution, blob store, and `queued` slot cleanup finish. Reverse drop order drops
+        // `_clear_token` BEFORE `_exec_ticket`.
+        let _exec_ticket = initial_ticket.take().unwrap_or_else(acquire_required_ticket);
+        let _clear_token = ClearQueuedTokenGuard { build: &queued_build, token };
         let on_preload_worker = PRELOAD_WORKER.get();
         if should_drop_schedule_for_cutoff(
             is_warm_cutoff(),
@@ -1091,7 +1114,7 @@ fn submit_job(q: &BuildQueue, build: &Arc<Build>, priority: Priority, preload: b
                 queued_build.blocks(),
                 queued_build.by_submit.load(Ordering::SeqCst),
             ) {
-                q_guard.take();
+                let _ = queued_build.clear_queued_slot(&mut q_guard);
                 let _ = queued_build.note_paused_queued();
                 queued_build.sent.store(false, Ordering::SeqCst);
                 return;
@@ -1132,7 +1155,7 @@ fn submit_job(q: &BuildQueue, build: &Arc<Build>, priority: Priority, preload: b
                     && !queued_build.blocks()
                     && !queued_build.by_submit.load(Ordering::SeqCst)
                 {
-                    q_guard.take();
+                    let _ = queued_build.clear_queued_slot(&mut q_guard);
                     let _ = queued_build.note_paused_queued();
                     queued_build.sent.store(false, Ordering::SeqCst);
                     return;
@@ -1183,8 +1206,11 @@ fn submit_job(q: &BuildQueue, build: &Arc<Build>, priority: Priority, preload: b
             }
             BuildQueuedOutcome::Skipped => {}
         }
-        queued_build.queued.lock().unwrap().take();
-    }))
+    }));
+    if handle.is_some() {
+        build.queued_token.store(token, Ordering::Release);
+    }
+    handle
 }
 
 #[cfg(test)]
@@ -1227,6 +1253,16 @@ pub(super) fn schedule(build: &Arc<Build>, priority: Priority, preload: bool, pr
         return;
     }
     let mut queued = build.queued.lock().unwrap();
+    if should_drop_schedule_for_cutoff(
+        is_warm_cutoff(),
+        preload,
+        priority,
+        build.wanted.load(Ordering::Acquire),
+        build.blocks(),
+        build.by_submit.load(Ordering::Acquire),
+    ) {
+        return;
+    }
     let mut refused = false;
     if !build.sent.swap(true, Ordering::SeqCst) {
         build.paused_preload.store(false, Ordering::Release);
@@ -1389,7 +1425,9 @@ impl Drop for HelperPriorityGuard<'_> {
 pub(super) fn queue_helper(q: &'static BuildQueue, pieces: Arc<Pieces>) {
     let parent = pieces.parent.clone();
     let restoring_blocking = pieces.parent_restoring.as_ref().is_some_and(|a| a.is_blocked());
+    let ticket = acquire_required_ticket();
     let work = Box::new(move || {
+        let _ticket = ticket;
         let before = BUILDING.with(|b| b.replace(pieces.parent.clone()));
         let restore = RestoreBuilding(before);
         let before_restoring = RESTORING.with(|r| r.replace(pieces.parent_restoring.clone()));

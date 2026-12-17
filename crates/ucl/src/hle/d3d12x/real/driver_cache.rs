@@ -522,7 +522,59 @@ pub(super) fn counts() -> (u64, u64, u64) {
 static REFERENCE_BLOBS: AtomicBool = AtomicBool::new(false);
 static ACTIVE_KEEPS: Mutex<Option<std::collections::HashSet<PathBuf>>> = Mutex::new(None);
 static ACTIVE_KEEP_WRITES: AtomicUsize = AtomicUsize::new(0);
-static WRITTEN_BLOBS: Mutex<Vec<(PathBuf, u64)>> = Mutex::new(Vec::new());
+static EXPECTED_WRITES: AtomicUsize = AtomicUsize::new(0);
+static FAILED_WRITES: AtomicUsize = AtomicUsize::new(0);
+static WRITTEN_BLOBS: Mutex<Option<std::collections::HashMap<PathBuf, u64>>> = Mutex::new(None);
+
+/// Verification summary for all driver-blob disk store attempts in this process.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BlobVerifyReport {
+    pub expected: usize,
+    pub written: usize,
+    pub failed_stores: usize,
+    pub blobs_ok: usize,
+    pub bad: usize,
+    pub tmp: usize,
+}
+
+impl BlobVerifyReport {
+    pub(crate) const fn is_clean(self) -> bool {
+        self.failed_stores == 0
+            && self.bad == 0
+            && self.tmp == 0
+            && self.blobs_ok == self.expected
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ForcedWriteFailure {
+    SyncData,
+    Rename,
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_FORCE_WRITE_FAILURE: std::cell::Cell<Option<ForcedWriteFailure>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct ForceWriteFailureGuard(Option<ForcedWriteFailure>);
+
+#[cfg(test)]
+impl ForceWriteFailureGuard {
+    pub(crate) fn set(mode: ForcedWriteFailure) -> Self {
+        Self(TEST_FORCE_WRITE_FAILURE.with(|c| c.replace(Some(mode))))
+    }
+}
+
+#[cfg(test)]
+impl Drop for ForceWriteFailureGuard {
+    fn drop(&mut self) {
+        TEST_FORCE_WRITE_FAILURE.with(|c| c.set(self.0));
+    }
+}
 
 struct ActiveKeepWriteGuard;
 
@@ -568,42 +620,71 @@ fn sync_writes_enabled() -> bool {
 fn verify_written_blobs_in(
     driver_dir: &Path,
     entries: &[(PathBuf, u64)],
+    expected: usize,
+    failed_stores: usize,
     pid: u32,
-) -> (usize, usize, usize, usize) {
-    let checked = entries.len();
-    let mut ok = 0usize;
+) -> BlobVerifyReport {
+    let written = entries.len();
+    let mut blobs_ok = 0usize;
     let mut bad = 0usize;
     for (path, expected_len) in entries {
         match std::fs::symlink_metadata(path) {
-            Ok(meta) if meta.is_file() && meta.len() == *expected_len => ok += 1,
+            Ok(meta) if meta.is_file() && meta.len() == *expected_len => blobs_ok += 1,
             _ => bad += 1,
         }
     }
     let marker = format!(".tmp{pid}-");
-    let mut leftover_tmp = 0usize;
+    let mut tmp = 0usize;
     if let Ok(read_dir) = std::fs::read_dir(driver_dir) {
         for entry in read_dir.flatten() {
             let name = entry.file_name();
             if name.to_string_lossy().contains(&marker) {
-                leftover_tmp += 1;
+                tmp += 1;
             }
         }
     }
-    (checked, ok, bad, leftover_tmp)
+    BlobVerifyReport {
+        expected,
+        written,
+        failed_stores,
+        blobs_ok,
+        bad,
+        tmp,
+    }
+}
+
+pub(crate) fn verify_written_blobs_for_dir(driver_dir: &Path) -> BlobVerifyReport {
+    let (entries, expected, failed_stores) = {
+        let mut guard = WRITTEN_BLOBS.lock().unwrap_or_else(|e| e.into_inner());
+        let entries: Vec<(PathBuf, u64)> = guard
+            .take()
+            .map(|map| map.into_iter().collect())
+            .unwrap_or_default();
+        let expected = EXPECTED_WRITES.swap(0, Ordering::AcqRel);
+        let failed_stores = FAILED_WRITES.swap(0, Ordering::AcqRel);
+        (entries, expected, failed_stores)
+    };
+    verify_written_blobs_in(driver_dir, &entries, expected, failed_stores, std::process::id())
 }
 
 /// Verify every driver blob persisted by `KeepTurn::store` in this process (`symlink_metadata` file
-/// check + exact byte length) and count any leftover `*.tmp{pid}-*` staging files in the driver
-/// cache directory.
-pub(crate) fn verify_written_blobs() -> (usize, usize, usize, usize) {
-    let entries = std::mem::take(&mut *WRITTEN_BLOBS.lock().unwrap_or_else(|e| e.into_inner()));
+/// check + exact byte length), account for failed store attempts (`EXPECTED_WRITES` /
+/// `FAILED_WRITES`), and count any leftover `*.tmp{pid}-*` staging files in the driver cache
+/// directory.
+pub(crate) fn verify_written_blobs() -> BlobVerifyReport {
     let driver_dir = crate::gpu::recomp::dxc::cache_dir().join("driver");
-    let (checked, ok, bad, leftover_tmp) =
-        verify_written_blobs_in(&driver_dir, &entries, std::process::id());
+    let report = verify_written_blobs_for_dir(&driver_dir);
     crate::xlog_info!(
-        "D3D12.X: warm drain blob verify: checked={checked} ok={ok} bad={bad} leftover_tmp={leftover_tmp}"
+        "D3D12.X: warm drain blob verify: expected={} written={} failed_stores={} blobs_ok={}/{} bad={} leftover_tmp={}",
+        report.expected,
+        report.written,
+        report.failed_stores,
+        report.blobs_ok,
+        report.expected,
+        report.bad,
+        report.tmp,
     );
-    (checked, ok, bad, leftover_tmp)
+    report
 }
 
 /// Split pipelines with different root ABIs cannot share a persisted driver blob.
@@ -1067,6 +1148,32 @@ fn create_staging_file_with(p: &Path, next: &AtomicU64) -> std::io::Result<(Path
     }
 }
 
+#[cfg(test)]
+fn sync_staging_file(file: &std::fs::File) -> bool {
+    if TEST_FORCE_WRITE_FAILURE.with(std::cell::Cell::get) == Some(ForcedWriteFailure::SyncData) {
+        return false;
+    }
+    !sync_writes_enabled() || file.sync_data().is_ok()
+}
+
+#[cfg(not(test))]
+fn sync_staging_file(file: &std::fs::File) -> bool {
+    !sync_writes_enabled() || file.sync_data().is_ok()
+}
+
+#[cfg(test)]
+fn rename_staging_file(tmp: &Path, target: &Path) -> bool {
+    if TEST_FORCE_WRITE_FAILURE.with(std::cell::Cell::get) == Some(ForcedWriteFailure::Rename) {
+        return false;
+    }
+    std::fs::rename(tmp, target).is_ok()
+}
+
+#[cfg(not(test))]
+fn rename_staging_file(tmp: &Path, target: &Path) -> bool {
+    std::fs::rename(tmp, target).is_ok()
+}
+
 /// `bytes` to `p`, under another name first: a run that is cut short leaves no half file.
 pub fn write(p: &Path, bytes: &[u8]) -> bool {
     use std::io::Write;
@@ -1080,16 +1187,14 @@ pub fn write(p: &Path, bytes: &[u8]) -> bool {
     let Ok((tmp, mut file)) = create_staging_file(p) else { return false };
     let written = {
         let _stall = crate::stall::span(crate::stall::StallKind::CacheIo);
-        let mut ok = file.write_all(bytes).is_ok();
-        if ok && sync_writes_enabled() {
-            ok = file.sync_data().is_ok();
-        }
-        ok
+        file.write_all(bytes).is_ok()
+            && file.flush().is_ok()
+            && sync_staging_file(&file)
     };
     drop(file);
     let ok = written && {
         let _stall = crate::stall::span(crate::stall::StallKind::CacheIo);
-        std::fs::rename(&tmp, p).is_ok()
+        rename_staging_file(&tmp, p)
     };
     if !ok {
         let _stall = crate::stall::span(crate::stall::StallKind::CacheIo);
@@ -1125,17 +1230,31 @@ impl KeepTurn {
 
     pub(super) fn store(&self, blob: &[u8]) -> bool {
         super::super::pso_async::note_storing_blob();
+        EXPECTED_WRITES.fetch_add(1, Ordering::AcqRel);
         if write(&self.0, blob) {
-            WRITTEN_BLOBS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push((self.0.clone(), blob.len() as u64));
+            {
+                let mut guard = WRITTEN_BLOBS.lock().unwrap_or_else(|e| e.into_inner());
+                let replaced_existing = guard
+                    .get_or_insert_with(std::collections::HashMap::new)
+                    .insert(self.0.clone(), blob.len() as u64)
+                    .is_some();
+                if replaced_existing {
+                    EXPECTED_WRITES.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
             let n = STORED.fetch_add(1, Ordering::Relaxed) + 1;
             if n.is_power_of_two() {
                 crate::xlog_info!("D3D12.X: {n} driver blobs kept on disk for the next run (this one: {} ms, {} KB)", self.1.as_millis(), blob.len() >> 10);
             }
             true
         } else {
+            let fails = FAILED_WRITES.fetch_add(1, Ordering::AcqRel) + 1;
+            if fails <= 8 || fails.is_power_of_two() {
+                crate::xlog_warn!(
+                    "D3D12.X: driver blob store failed ({fails} total): {}",
+                    self.0.display()
+                );
+            }
             false
         }
     }
@@ -1202,8 +1321,103 @@ mod warm_drain_tests {
             (bad_len_path.clone(), 10),
             (missing_path.clone(), 4),
         ];
-        let (checked, ok, bad, leftover_tmp) = verify_written_blobs_in(&dir, &entries, 7777);
-        assert_eq!((checked, ok, bad, leftover_tmp), (3, 1, 2, 1));
+        let report = verify_written_blobs_in(&dir, &entries, 3, 0, 7777);
+        assert_eq!(
+            report,
+            BlobVerifyReport {
+                expected: 3,
+                written: 3,
+                failed_stores: 0,
+                blobs_ok: 1,
+                bad: 2,
+                tmp: 1,
+            }
+        );
+        assert!(!report.is_clean());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn forced_blob_write_failure_is_counted_and_marks_warm_drain_failed() {
+        const CHILD: &str = "UCL_TEST_FORCED_BLOB_WRITE_FAIL_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "hle::d3d12x::real::driver_cache::warm_drain_tests::forced_blob_write_failure_is_counted_and_marks_warm_drain_failed",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("UCL_PSO_DISK_CACHE_SYNC", "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "child test failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "ucl-warm-drain-fail-{}-{}",
+            std::process::id(),
+            super::super::super::pso_async::timeline_now_us(),
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+
+        // 1) Inject forced `sync_data` failure through real `KeepTurn::store` -> `write`.
+        let p_sync = dir.join("fail_sync.pso");
+        {
+            let _fail = ForceWriteFailureGuard::set(ForcedWriteFailure::SyncData);
+            let turn = KeepTurn::new(&p_sync, std::time::Duration::from_secs(1), std::time::Duration::ZERO)
+                .expect("KeepTurn must be acquired");
+            assert!(!turn.store(b"compiled-driver-blob"), "forced sync_data failure must return false");
+        }
+        assert!(!p_sync.exists(), "failed store must not leave a target blob");
+
+        let report = verify_written_blobs_for_dir(&dir);
+        assert_eq!(report.expected, 1);
+        assert_eq!(report.failed_stores, 1);
+        assert_eq!(report.written, 0);
+        assert_eq!(report.blobs_ok, 0);
+        assert_eq!(report.bad, 0);
+        assert_eq!(report.tmp, 0);
+        assert!(!report.is_clean());
+
+        let status = super::super::super::pso_async::classify_warm_drain_status(false, 0, 0, report);
+        assert_eq!(
+            status,
+            super::super::super::pso_async::WarmDrainStatus::Failed,
+            "forced write failure must evaluate warm-drain status to FAILED, not COMPLETE"
+        );
+        let marker = super::super::super::pso_async::format_warm_drain_marker(status, 12, report, 0, 0);
+        assert!(
+            marker.starts_with("D3D12.X: warm drain FAILED (")
+                && marker.contains("expected=1, written=0, failed_stores=1, blobs_ok=0/1, bad=0, tmp=0, unfinished=0, tickets=0"),
+            "unexpected FAILED marker: {marker}"
+        );
+
+        // 2) Also verify forced `rename` failure yields identical accounting and FAILED status.
+        let p_rename = dir.join("fail_rename.pso");
+        {
+            let _fail = ForceWriteFailureGuard::set(ForcedWriteFailure::Rename);
+            let turn = KeepTurn::new(&p_rename, std::time::Duration::from_secs(1), std::time::Duration::ZERO)
+                .expect("KeepTurn must be acquired");
+            assert!(!turn.store(b"compiled-driver-blob-2"), "forced rename failure must return false");
+        }
+        assert!(!p_rename.exists(), "failed rename must not leave a target blob");
+
+        let report_rename = verify_written_blobs_for_dir(&dir);
+        assert_eq!(report_rename.expected, 1);
+        assert_eq!(report_rename.failed_stores, 1);
+        assert_eq!(report_rename.written, 0);
+        assert_eq!(report_rename.blobs_ok, 0);
+        assert_eq!(report_rename.tmp, 0, "failed rename must clean up staging tmp file");
+        let status_rename = super::super::super::pso_async::classify_warm_drain_status(false, 0, 0, report_rename);
+        assert_eq!(status_rename, super::super::super::pso_async::WarmDrainStatus::Failed);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
