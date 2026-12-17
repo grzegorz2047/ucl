@@ -163,6 +163,10 @@ pub(super) struct ListState {
     /// Sparse-window `(va, bytes)` ranges written by memory ops (`Write32/64`, `Fill*`,
     /// `CopyMemoryToMemoryX`, timestamps) to copy back to the CPU view after execution.
     pub(super) sparse_writes: Vec<(usize, usize)>,
+    /// Coalesced page-aligned `(va, bytes)` console ranges read by explicit GPU consumers on this
+    /// physical segment (`Copy*`, `IA*`, `DrawIndexedX`, `ExecuteIndirect`) so cooled write-watch
+    /// blocks are rechecked at submit time before `ExecuteCommandLists`.
+    pub(super) sparse_reads: Vec<(usize, usize)>,
     /// Writes into title textures produced by this physical segment.
     pub(super) texture_writes: Vec<super::super::title_textures::GpuWrite>,
     /// Ordered state transitions of tracked textures in this physical segment.
@@ -332,6 +336,17 @@ impl ListState {
         }
         SPARSE_WRITE_LISTS.fetch_sub(1, Ordering::AcqRel);
         (std::mem::take(&mut self.sparse_writes), std::mem::take(&mut self.sparse_imm))
+    }
+
+    #[inline]
+    pub(super) fn record_sparse_read(&mut self, at: usize, len: usize) {
+        if at != 0 && len != 0 && super::super::title_textures::hot_looks_enabled() {
+            super::super::title_textures::coalesce_sparse_read_into(&mut self.sparse_reads, at, len);
+        }
+    }
+
+    pub(super) fn clear_sparse_reads(&mut self) -> Vec<(usize, usize)> {
+        std::mem::take(&mut self.sparse_reads)
     }
 
     pub(super) fn push_write64_signal(&mut self, va: u64, value: u64) {
@@ -1070,6 +1085,7 @@ pub(in crate::hle::d3d12x) fn clear_segment_state(list: usize) {
         s.written_ranges.clear();
         s.segment_write_producers.clear();
         s.clear_sparse_writes();
+        s.clear_sparse_reads();
         s.clear_write64_signals();
         s.clear_waits();
         s.texture_writes.clear();
@@ -1146,6 +1162,15 @@ pub(super) fn note_copy_into(list: usize, dst: usize, offset: u64, n: u64) {
 /// reset`: the primary PC list again, or a stand-in while the primary's last submit runs). Else
 /// `reset_pc`.
 ///
+/// Record a console memory range read by an explicit GPU consumer on `list` so cooled
+/// `UCL_WATCH_HOT=1` blocks overlapping it are rechecked via `GetWriteWatch` at submit time.
+pub(in crate::hle::d3d12x) fn record_sparse_read(list: *mut c_void, at: usize, len: usize) {
+    if at == 0 || len == 0 || !super::super::title_textures::hot_looks_enabled() {
+        return;
+    }
+    LISTS.with_if_present(list as usize, |s| s.record_sparse_read(at, len));
+}
+
 /// # Safety
 /// `this` must be a valid adopted `ID3D12GraphicsCommandList` pointer.
 pub unsafe extern "system" fn reset_x(this: *mut c_void, alloc: usize, pso: usize) -> i32 {
@@ -1216,6 +1241,7 @@ pub(super) unsafe fn reset_pc_inner(this: *mut c_void, alloc: usize, pso: usize)
         s.written_ranges.clear();
         s.segment_write_producers.clear();
         s.clear_sparse_writes();
+        s.clear_sparse_reads();
         s.clear_write64_signals();
         s.clear_waits();
         s.texture_writes.clear();

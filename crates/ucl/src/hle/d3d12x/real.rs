@@ -3524,6 +3524,7 @@ pub fn end_title(code: u32) -> ! {
         });
         let watchdog = rx.recv_timeout(std::time::Duration::from_secs(1)).unwrap_or(0);
         super::depth_uav::log_native_shutdown_summary();
+        super::sparse::log_shutdown_telemetry();
         super::pso_recipes::log_capture_failures_if_any();
         let now_ms = ordering_now_ms();
         SUBMIT_ORDER_COUNTERS.maybe_log("submit_order", now_ms, true);
@@ -5223,10 +5224,11 @@ pub(super) unsafe fn begin_guarded_title_submission(
     queue: *mut c_void,
     lists: &[*mut c_void],
     tracked_writes: &[(usize, usize)],
+    tracked_reads: &[(usize, usize)],
 ) -> GuardedTitleSubmission {
     let sparse_handoff_guard = SparseSubmitHandoffGuard::begin(queue as usize);
     let vram_handoff_guard = VRAM_COMPACTION_HANDOFF_GATE.begin_consumer_handoff();
-    let tracked_write_guard = prepare_title_submission_with_writes(queue, lists, tracked_writes);
+    let tracked_write_guard = prepare_title_submission_with_writes(queue, lists, tracked_writes, tracked_reads);
     GuardedTitleSubmission {
         _tracked_write_guard: tracked_write_guard,
         _vram_handoff_guard: vram_handoff_guard,
@@ -5554,6 +5556,7 @@ unsafe extern "system" fn q_execute_command_lists(this: *mut c_void, n: u32, lis
     }
     let plan = super::list_x::submission_plan(&mapped);
     let tracked_writes = plan.sparse_write_ranges();
+    let tracked_reads = plan.sparse_read_ranges();
     let max_resubmit_wait = super::alloc_pool::resubmit_max_wait();
     let mut chunks = 0usize;
     let mut gate = super::alloc_pool::SubmissionGate::default();
@@ -5590,7 +5593,7 @@ unsafe extern "system" fn q_execute_command_lists(this: *mut c_void, n: u32, lis
         // final queue-turn `ExecuteCommandLists` window so neither VRAM draining-pool compaction
         // nor sparse parked pool migration can swap live mappings out from under an in-flight
         // prepared submission (textures in title memory the CPU wrote since are uploaded first).
-        let _guarded_submit = begin_guarded_title_submission(this, title_lists, &tracked_writes);
+        let _guarded_submit = begin_guarded_title_submission(this, title_lists, &tracked_writes, &tracked_reads);
         super::list_x::note_queue_for_lists(this as usize, &mapped);
         super::gpu_profile::note_queue(this);
         let t_exec = std::time::Instant::now();
@@ -5737,10 +5740,11 @@ pub(super) unsafe fn prepare_title_submission_with_writes(
     queue: *mut c_void,
     lists: &[*mut c_void],
     tracked_writes: &[(usize, usize)],
+    tracked_reads: &[(usize, usize)],
 ) -> Option<super::sparse::TrackedWriteGuard> {
     use super::sparse::PreparationOutcome;
     let t_ref = std::time::Instant::now();
-    let (outcome, tracked_guard) = super::title_textures::refresh_for_with_writes(queue, lists, tracked_writes);
+    let (outcome, tracked_guard) = super::title_textures::refresh_for_with_writes(queue, lists, tracked_writes, tracked_reads);
     super::barrier_stats::note_submit_refresh(t_ref.elapsed());
     if outcome == PreparationOutcome::Ready {
         let t_rw = std::time::Instant::now();

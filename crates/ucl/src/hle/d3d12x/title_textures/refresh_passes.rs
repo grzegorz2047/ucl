@@ -155,8 +155,9 @@ pub(super) unsafe fn refresh_once(
     look: bool,
     mut sample: Option<&mut super::super::sparse::LookSample>,
     tracked_writes: &[(usize, usize)],
+    tracked_reads: &[(usize, usize)],
 ) -> (super::super::sparse::PreparationOutcome, Option<super::super::sparse::TrackedWriteGuard>) {
-    let (outcome, tracked_guard) = refresh_parts(queue, look, sample.as_deref_mut(), tracked_writes);
+    let (outcome, tracked_guard) = refresh_parts(queue, look, sample.as_deref_mut(), tracked_writes, tracked_reads);
     if outcome == super::super::sparse::PreparationOutcome::Ready {
         if let Some(q) = ID3D12CommandQueue::from_raw_borrowed(&queue) {
             let t_wait = sample.is_some().then(std::time::Instant::now);
@@ -174,6 +175,7 @@ unsafe fn refresh_parts(
     look: bool,
     mut sample: Option<&mut super::super::sparse::LookSample>,
     tracked_writes: &[(usize, usize)],
+    tracked_reads: &[(usize, usize)],
 ) -> (super::super::sparse::PreparationOutcome, Option<super::super::sparse::TrackedWriteGuard>) {
     // Reclaim GPU-completed upload jobs before inspecting `TEXTURES`: drops retained destination
     // references outside `ON_QUEUE`/`FREE` so textures released by the title while an earlier
@@ -254,6 +256,18 @@ unsafe fn refresh_parts(
                         measurement.as_mut(),
                         &mut scanned,
                     );
+                    let (cold_bytes, cold_runs) = scan_cold_consumer_reads(
+                        u,
+                        tracked_reads,
+                        &ranges,
+                        &mut buf,
+                        &mut dirty,
+                        &mut page,
+                        measurement.as_mut(),
+                        &mut scanned,
+                    );
+                    scanned_bytes = scanned_bytes.saturating_add(cold_bytes);
+                    scanned_ranges = scanned_ranges.saturating_add(cold_runs);
                 } else {
                     (scanned_bytes, scanned_ranges) = take_call_ranges(
                         &ranges,
@@ -358,6 +372,14 @@ unsafe fn refresh_parts(
         if outcome != super::super::sparse::PreparationOutcome::Ready {
             super::super::real::REFRESH_ORDER_COUNTERS.record_stop();
             super::super::real::REFRESH_ORDER_COUNTERS.maybe_log("refresh_order", now_us() / 1000 + 1, true);
+            // Retain collected dirty pages so a subsequent retry never drops CPU writes whose
+            // OS write-watch bits were reset during this look.
+            DIRTY_BUF.with(|dcell| {
+                let mut dirty = dcell.borrow_mut();
+                if !dirty.is_empty() {
+                    AHEAD.lock().unwrap().append(&mut dirty);
+                }
+            });
             return (outcome, None);
         }
         let mut vram_ready = false;

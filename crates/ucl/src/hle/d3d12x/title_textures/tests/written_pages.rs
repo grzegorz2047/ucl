@@ -1176,3 +1176,138 @@ fn benchmark_parallel_vs_sequential_take_hot() {
         bench_scenario("single-1alloc-4096dirty", &one_alloc, 4096);
     }
 }
+
+#[test]
+fn cold_consumer_runs_clips_to_alloc_ranges_and_subtracts_scanned() {
+    const M: usize = 1 << 20;
+    const PAGE: usize = 0x1000;
+    // Two disjoint watched VirtualAlloc ranges (100..104 MiB and 104..108 MiB) must stay split.
+    let ranges = vec![(100 * M, 4 * M), (104 * M, 4 * M)];
+    // One already-hot scanned run covering 101..102 MiB.
+    let scanned = vec![(101 * M, 1 * M)];
+    // Consumer reads: unaligned copy crossing range boundary + overlapping root CBV + out-of-range addr.
+    let reads = vec![
+        (100 * M + 0x200, 5 * M),      // spans 100..105 MiB + 1 page
+        (101 * M + 0x100, 64 * 1024),  // already covered by `scanned`
+        (200 * M, 4096),               // outside watched ranges
+    ];
+    let cold = cold_consumer_runs(&reads, &ranges, &scanned);
+    assert_eq!(
+        cold,
+        vec![
+            (100 * M, 1 * M),             // 100..101 MiB (before scanned)
+            (102 * M, 2 * M),             // 102..104 MiB (clipped to first alloc)
+            (104 * M, 1 * M + PAGE),      // 104..105 MiB + 1 page (clipped to second alloc)
+        ]
+    );
+    // Already-covered consumer read emits zero cold runs.
+    assert!(cold_consumer_runs(&[(101 * M + 0x100, 0x2000)], &ranges, &scanned).is_empty());
+
+    // `any_range_cold_in_at` must detect both absent and expired Tier-1 blocks so `UCL_LOOK_SKIP=1`
+    // still forces a look at submit time.
+    let mut hb = HotBlocks::default();
+    let t0 = std::time::Instant::now();
+    let keep = std::time::Duration::from_millis(1500);
+    let max_keep = std::time::Duration::from_millis(10_000);
+    seed_hot_range_in_at(&mut hb, 100 * M, HOT_BLOCK, t0, 1);
+    assert!(!any_range_cold_in_at(&hb, &[(100 * M, 4096)], t0 + std::time::Duration::from_millis(500), 1, keep, 16, max_keep));
+    assert!(any_range_cold_in_at(&hb, &[(100 * M, 4096)], t0 + std::time::Duration::from_millis(2300), 1, keep, 16, max_keep));
+    assert!(any_range_cold_in_at(&hb, &[(101 * M, 4096)], t0 + std::time::Duration::from_millis(500), 1, keep, 16, max_keep));
+}
+
+/// Deterministic regression test for cooled-block `UCL_WATCH_HOT=1` staleness (#2623/#2629/#2630):
+/// with an expired `HotBlocks` clock and NO background `ucl-watch-walk`, the very first submit-time
+/// cold-consumer scan across CopyBufferRegion, ExecuteIndirect arg buffer, and root CBV/SRV spans
+/// catches 100% of partial CPU writes on persistent memory, leaves clean pages unreported (never
+/// clobbering unobserved GPU writes), and never pollutes `HOT` with clean static consumer buffers.
+#[test]
+fn cold_consumer_scan_catches_expired_pages_without_walk_and_leaves_clean_blocks_cold() {
+    use windows_sys::Win32::System::Memory::{
+        VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
+    };
+    const MEM_WRITE_WATCH: u32 = 0x20_0000;
+    const PAGE: usize = 0x1000;
+    const SIZE: usize = 5 * HOT_BLOCK; // 5 x 256 KiB so 4 aligned 256 KiB HOT_BLOCKs fit inside
+    unsafe {
+        let raw_base = VirtualAlloc(
+            std::ptr::null(),
+            SIZE,
+            MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+            PAGE_READWRITE,
+        ) as usize;
+        assert_ne!(raw_base, 0, "MEM_WRITE_WATCH VirtualAlloc failed");
+        let base = (raw_base + HOT_BLOCK - 1) & !(HOT_BLOCK - 1);
+
+        let ranges = vec![(raw_base, SIZE)];
+        let mut buf = vec![std::ptr::null_mut::<c_void>(); WATCH_BUF_LEN];
+        let mut page = PAGE as u32;
+        let mut dirty = Vec::new();
+        // Initial reset so only post-idle writes are dirty.
+        take_runs_sequential(&ranges, &ranges, &mut buf, &mut dirty, &mut page, None);
+        dirty.clear();
+
+        // Simulate expired Tier-1 hot blocks (e.g. after a 2300 ms idle or slow Frame-0 PSO build)
+        // with NO background `ucl-watch-walk` running.
+        let t0 = std::time::Instant::now();
+        let t_expired = t0 + std::time::Duration::from_millis(2300);
+        let keep = std::time::Duration::from_millis(1500);
+        let max_keep = std::time::Duration::from_millis(10_000);
+        let mut hb = HotBlocks::default();
+        let ranges_arc = Arc::new(ranges.clone());
+        let _ = hot_runs_in_allocs_framed(&mut hb, &ranges_arc, &ranges, t0, 1, keep, 16, max_keep, 0);
+        // After 2300 ms idle, hot_runs is empty (all blocks cooled out of HOT).
+        let (hot_runs, hot_now) =
+            hot_runs_in_allocs_framed(&mut hb, &ranges_arc, &ranges, t_expired, 1, keep, 16, max_keep, 0);
+        assert!(hot_runs.is_empty(), "all blocks must be cooled after 2300 ms idle");
+        assert_eq!(hot_now, 0);
+
+        // Partial CPU writes on persistent pointers (NO Unmap!):
+        // - block 0 (CopyBufferRegion source): write page +0 and page +16
+        // - block 1 (ExecuteIndirect args): write page +2
+        // - block 2 (Root CBV/SRV): write page +5
+        // - block 3 (clean static consumer buffer): NO CPU write (simulates GPU-only or static VB)
+        let copy_src = base;
+        let indirect_arg = base + HOT_BLOCK + 2 * PAGE;
+        let root_srv = base + 2 * HOT_BLOCK + 5 * PAGE;
+        let clean_vb = base + 3 * HOT_BLOCK;
+        (copy_src as *mut u8).write_volatile(0xA1);
+        ((copy_src + 16 * PAGE) as *mut u8).write_volatile(0xA2);
+        (indirect_arg as *mut u8).write_volatile(0xB1);
+        (root_srv as *mut u8).write_volatile(0xC1);
+
+        let consumer_reads = vec![
+            (copy_src, HOT_BLOCK),
+            (indirect_arg, 16),
+            (root_srv, 4096),
+            (clean_vb, HOT_BLOCK),
+        ];
+        assert!(any_range_cold_in_at(&hb, &consumer_reads, t_expired, 1, keep, 16, max_keep));
+
+        // First post-idle submit scan: take_hot saw `hot_runs = []`, then cold_consumer_runs scans
+        // strictly the uncovered consumer ranges.
+        let mut scanned = hot_runs;
+        let cold_runs = cold_consumer_runs(&consumer_reads, &ranges, &scanned);
+        assert!(!cold_runs.is_empty());
+        take_runs_sequential(&cold_runs, &ranges, &mut buf, &mut dirty, &mut page, None);
+        dirty.sort_unstable();
+        dirty.dedup();
+        assert_eq!(
+            dirty,
+            vec![copy_src, copy_src + 16 * PAGE, indirect_arg, root_srv],
+            "first submit must catch 100% of partial writes and report zero clean/unwritten pages"
+        );
+
+        // Only dirty blocks re-enter HOT; clean block 3 stays cold (no HOT pollution).
+        keep_hot_in_at(&mut hb, &dirty, t_expired, 2);
+        assert!(hb.hot.contains_key(&(base)));
+        assert!(hb.hot.contains_key(&(base + HOT_BLOCK)));
+        assert!(hb.hot.contains_key(&(base + 2 * HOT_BLOCK)));
+        assert!(!hb.hot.contains_key(&clean_vb), "clean static consumer must not pollute HOT");
+
+        // Merging scanned runs makes the subsequent `uncovered_cold_spans` check report zero gaps.
+        merge_scanned_runs(&mut scanned, &cold_runs);
+        assert!(cold_consumer_runs(&consumer_reads, &ranges, &scanned).is_empty());
+
+        VirtualFree(raw_base as *mut c_void, 0, MEM_RELEASE);
+    }
+}

@@ -690,6 +690,144 @@ pub(super) unsafe fn take_hot(
     (covered, run_count)
 }
 
+/// Expand GPU-view read ranges (`WindowKind::View`, excluded from `watch_regions`) into their
+/// underlying CPU mirror backing pages (`list_x::cpu_at`), while passing non-view UMA ranges
+/// through untouched.
+pub(super) fn expand_view_reads(u: &crate::gpu::uma::Uma, reads: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    const VIEW_TILE: usize = 0x1_0000;
+    let mut out = Vec::with_capacity(reads.len());
+    for &(at, len) in reads {
+        if at == 0 || len == 0 {
+            continue;
+        }
+        if u.is_view(at) {
+            let end = at.saturating_add(len);
+            let mut tile = at & !(VIEW_TILE - 1);
+            while tile < end {
+                let cpu = super::super::list_x::cpu_at(tile as u64) as usize;
+                if cpu != 0 {
+                    coalesce_sparse_read_into(&mut out, cpu, VIEW_TILE);
+                }
+                match tile.checked_add(VIEW_TILE) {
+                    Some(next) => tile = next,
+                    None => break,
+                }
+            }
+        } else {
+            coalesce_sparse_read_into(&mut out, at, len);
+        }
+    }
+    out
+}
+
+/// Compute the sorted, disjoint `(base, bytes)` cold consumer runs strictly inside single entries
+/// of `ranges` (each within one OS `VirtualAlloc` allocation) that are NOT yet covered by
+/// `scanned`. Returns empty when all consumer reads were already scanned by `take_hot`.
+pub(super) fn cold_consumer_runs(
+    reads: &[(usize, usize)],
+    ranges: &[(usize, usize)],
+    scanned: &[(usize, usize)],
+) -> Vec<(usize, usize)> {
+    if reads.is_empty() || ranges.is_empty() {
+        return Vec::new();
+    }
+    let mut coalesced = Vec::with_capacity(reads.len());
+    for &(at, len) in reads {
+        coalesce_sparse_read_into(&mut coalesced, at, len);
+    }
+    let mut out = Vec::new();
+    for &(rbase, rlen) in &coalesced {
+        let rlo = rbase;
+        let rhi = rbase.saturating_add(rlen);
+        let idx = ranges.partition_point(|&(b, n)| b.saturating_add(n) <= rlo);
+        for &(rb, rn) in &ranges[idx..] {
+            if rb >= rhi {
+                break;
+            }
+            let lo = rlo.max(rb);
+            let hi = rhi.min(rb.saturating_add(rn));
+            if lo >= hi {
+                continue;
+            }
+            for (glo, ghi) in uncovered_cold_spans(lo, hi, scanned) {
+                if ghi > glo {
+                    out.push((glo, ghi - glo));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Merge newly scanned `extra` runs into sorted, disjoint `scanned_runs` so downstream texture
+/// uploads (`upload_all_with_scanned`) know those spans were scanned & reset in this look.
+pub(super) fn merge_scanned_runs(scanned: &mut Vec<(usize, usize)>, extra: &[(usize, usize)]) {
+    if extra.is_empty() {
+        return;
+    }
+    scanned.extend_from_slice(extra);
+    scanned.sort_unstable_by_key(|&(b, _)| b);
+    let mut write = 0usize;
+    for read in 0..scanned.len() {
+        let (b, n) = scanned[read];
+        if n == 0 {
+            continue;
+        }
+        if write > 0 {
+            let (pb, pn) = scanned[write - 1];
+            let pe = pb.saturating_add(pn);
+            if b <= pe {
+                let ne = pe.max(b.saturating_add(n));
+                scanned[write - 1].1 = ne - pb;
+                continue;
+            }
+        }
+        scanned[write] = (b, n);
+        write += 1;
+    }
+    scanned.truncate(write);
+}
+
+/// Scan any cold (uncovered by `take_hot`) sub-spans of submitted GPU consumer reads via
+/// `GetWriteWatch` strictly before `sparse::before_execute_with_writes` runs.
+///
+/// Only pages that Windows' `MEM_WRITE_WATCH` actually recorded a CPU write to enter `dirty` and
+/// re-activate in `HOT` (`keep_hot_at`): clean static buffers never pollute `HOT` and unobserved
+/// GPU writes are never overwritten.
+pub(super) unsafe fn scan_cold_consumer_reads(
+    u: &crate::gpu::uma::Uma,
+    reads: &[(usize, usize)],
+    ranges: &Arc<Vec<(usize, usize)>>,
+    buf: &mut [*mut c_void],
+    dirty: &mut Vec<usize>,
+    page: &mut u32,
+    measurement: Option<&mut WatchMeasurement>,
+    scanned_runs: &mut Vec<(usize, usize)>,
+) -> (usize, usize) {
+    if reads.is_empty() {
+        return (0, 0);
+    }
+    let expanded = expand_view_reads(u, reads);
+    let cold_runs = cold_consumer_runs(&expanded, ranges.as_slice(), scanned_runs);
+    if cold_runs.is_empty() {
+        return (0, 0);
+    }
+    let first = dirty.len();
+    {
+        let _looking = LookingGuard::enter();
+        take_runs_sequential(&cold_runs, ranges.as_slice(), buf, dirty, page, measurement);
+    }
+    if dirty.len() > first {
+        let now = std::time::Instant::now();
+        let frame = super::super::present::frames();
+        keep_hot_at(&dirty[first..], now, frame);
+    }
+    let covered: usize = cold_runs.iter().map(|r| r.1).sum();
+    let count = cold_runs.len();
+    merge_scanned_runs(scanned_runs, &cold_runs);
+    (covered, count)
+}
+
 pub(super) fn start_walk(ranges: &Arc<Vec<(usize, usize)>>) {
     {
         let mut g = WALK_RANGES.lock().unwrap();

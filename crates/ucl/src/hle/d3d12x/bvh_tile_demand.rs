@@ -2662,6 +2662,39 @@ fn walk(va: u64, queue_lag_us: u64, mode: WalkMode) -> bool {
             );
         }
     }
+    if let Some(rej) = s.compressed_reject {
+        static SEEN_COMPRESSED_REJECT: LazyLock<
+            Mutex<HashSet<(&'static str, u32, u32, u32, u32, u32, u32, u32)>>,
+        > = LazyLock::new(Default::default);
+        let first = {
+            let mut g = SEEN_COMPRESSED_REJECT.lock().unwrap_or_else(|e| e.into_inner());
+            g.len() < 16
+                && g.insert((
+                    rej.reject_reason,
+                    rej.w0,
+                    rej.w4,
+                    rej.w12,
+                    rej.w40,
+                    rej.w48,
+                    rej.w52,
+                    rej.w56,
+                ))
+        };
+        if first {
+            crate::xlog_warn!(
+                "D3D12.X: bvh compressed header rejected (frame={frame}, tlas={va:#x}, level={:#x}, reason={}, w0={:#x}, w4={:#x}, w12={:#x}, w40={:#x}, w48={:#x}, w52={:#x}, w56={:#x})",
+                rej.level_va,
+                rej.reject_reason,
+                rej.w0,
+                rej.w4,
+                rej.w12,
+                rej.w40,
+                rej.w48,
+                rej.w52,
+                rej.w56,
+            );
+        }
+    }
     if let Some(f) = s.far_node_diag {
         let same_as_cut = s
             .cut_info

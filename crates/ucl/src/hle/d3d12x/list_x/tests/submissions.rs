@@ -369,3 +369,36 @@ fn nonempty_no_wait_plan_loop_does_not_index_empty_dependencies() {
     }
     assert_eq!(submitted, vec![vec![list]]);
 }
+
+#[test]
+fn submission_plan_captures_and_coalesces_list_and_bind_sparse_reads() {
+    let list = 0x7ffe_2801usize as *mut c_void;
+    let mut state = ListState::default();
+    // Simulate CopyBufferRegion + ExecuteIndirect + IASetVertexBuffers reads on `ListState`.
+    state.record_sparse_read(0x10_0000_0100, 0x2000);
+    state.record_sparse_read(0x10_0000_2000, 0x1000);
+    state.record_sparse_read(0x10_0010_0000, 0x4000);
+    LISTS.replace(list as usize, state);
+
+    // Simulate SetGraphicsRootShaderResourceView + SetComputeRootConstantBufferView on `bind::State`.
+    unsafe {
+        super::super::super::bind::set_graphics_root_srv(list, 0, 0x10_0020_0040);
+        super::super::super::bind::set_compute_root_descriptor(list, 1, 0x10_0020_0080);
+    }
+
+    let plan = SubmissionPlan::capture(&[list]);
+    let reads = plan.sparse_read_ranges();
+    if super::super::super::title_textures::hot_looks_enabled() {
+        assert!(reads.iter().any(|&(b, n)| b == 0x10_0000_0000 && n == 0x3000), "adjacent list reads must coalesce: {reads:#x?}");
+        assert!(reads.iter().any(|&(b, n)| b == 0x10_0010_0000 && n == 0x4000), "disjoint list read preserved: {reads:#x?}");
+        assert!(reads.iter().any(|&(b, n)| b <= 0x10_0020_0000 && b + n >= 0x10_0020_1000), "bind root SRV/CBV read captured: {reads:#x?}");
+    }
+
+    // Mutating/clearing after capture must not alter captured SubmissionPlan.
+    LISTS.with_if_present(list as usize, |s| {
+        s.clear_sparse_reads();
+    });
+    super::super::super::bind::forget(list);
+    assert_eq!(plan.sparse_read_ranges(), reads);
+    LISTS.remove(list as usize);
+}

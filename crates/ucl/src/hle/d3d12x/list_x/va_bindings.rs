@@ -933,9 +933,10 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn ia_set_vertex_buffers_x(thi
             pc_views[k] = v;
             titles[k] = t;
         }
-        with_bindings(this, |b| {
+        LISTS.with(this as usize, |s| {
             for k in 0..count {
-                b.vertex_buffers.set(start.saturating_add(k as u32), pc_views[k], titles[k]);
+                s.bindings.vertex_buffers.set(start.saturating_add(k as u32), pc_views[k], titles[k]);
+                s.record_sparse_read(titles[k].0 as usize, titles[k].1 as usize);
             }
         });
         f(this, start, n, pc_views.as_ptr())
@@ -947,9 +948,10 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn ia_set_vertex_buffers_x(thi
             pc_views.push(v);
             titles.push(t);
         }
-        with_bindings(this, |b| {
+        LISTS.with(this as usize, |s| {
             for k in 0..count {
-                b.vertex_buffers.set(start.saturating_add(k as u32), pc_views[k], titles[k]);
+                s.bindings.vertex_buffers.set(start.saturating_add(k as u32), pc_views[k], titles[k]);
+                s.record_sparse_read(titles[k].0 as usize, titles[k].1 as usize);
             }
         });
         f(this, start, n, pc_views.as_ptr())
@@ -975,6 +977,7 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn ia_set_index_buffer_x(this:
     LISTS.with(this as usize, |s| {
         s.bindings.index_title = Some(title);
         s.index_buffer = Some(v);
+        s.record_sparse_read(title.0 as usize, title.1 as usize);
     });
     set_index_buffer(this, Some(&v));
 }
@@ -1000,6 +1003,7 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn draw_indexed_x(this: *mut c
     sync_title_buffers(this, None, 0, 0, 2);
     // (indices past the clamped size read as 0)
     let (location, size) = gpu_va(this, va, count.saturating_mul(stride), "DrawIndexedX indices", false);
+    record_sparse_read(this, va as usize, count.saturating_mul(stride) as usize);
     let view = D3D12_INDEX_BUFFER_VIEW { BufferLocation: location, SizeInBytes: size, Format: format };
     set_index_buffer(this, Some(&view));
     super::super::bind::emit_prepared_indexed_draw(&list, count, 1, 0, 0, 0);

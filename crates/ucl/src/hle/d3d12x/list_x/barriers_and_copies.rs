@@ -3546,6 +3546,13 @@ unsafe fn copy_buffer_region_inner(this: *mut c_void, dst: usize, dst_off: u64, 
         }
     }
     note_copy_into(this as usize, dst, dst_off, n);
+    if super::super::title_textures::hot_looks_enabled() {
+        if let Some((base, size)) = real::console_buffer(src) {
+            let off = usize::try_from(src_off).unwrap_or(usize::MAX).min(size);
+            let len = usize::try_from(n).unwrap_or(usize::MAX).min(size.saturating_sub(off));
+            record_sparse_read(this, base.saturating_add(off), len);
+        }
+    }
     note_pending_direct_console_buf_write(this, dst);
     super::super::bind::mark_uav_dirty(this);
     pc::<unsafe extern "system" fn(*mut c_void, usize, u64, usize, u64, u64)>(this, PC_COPY_BUFFER_REGION)(this, dst, dst_off + real::buffer_delta(dst), src, src_off + real::buffer_delta(src), n)
@@ -3998,6 +4005,20 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn copy_texture_region_x(this:
         note_copy_into(this as usize, dst_raw, f.Offset, n);
         note_pending_direct_console_buf_write(this, dst_raw);
     }
+    if super::super::title_textures::hot_looks_enabled() {
+        if let Some(l) = src.as_ref().filter(|l| l.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT) {
+            let f = &l.Anonymous.PlacedFootprint;
+            let src_raw: usize = transmute_copy(&l.pResource);
+            if let Some((base, size)) = real::console_buffer(src_raw) {
+                let n = (f.Footprint.RowPitch as u64)
+                    .saturating_mul(f.Footprint.Height.max(1) as u64)
+                    .saturating_mul(f.Footprint.Depth.max(1) as u64);
+                let off = usize::try_from(f.Offset).unwrap_or(usize::MAX).min(size);
+                let len = usize::try_from(n).unwrap_or(usize::MAX).min(size.saturating_sub(off));
+                record_sparse_read(this, base.saturating_add(off), len);
+            }
+        }
+    }
     let (Some(mut d), Some(mut s)) = (pc_location(dst), pc_location(src)) else { return };
     if super::super::vram::any_deferred() {
         if d.Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX {
@@ -4308,6 +4329,11 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn copy_resource_x(this: *mut 
     let (dd, sd) = (real::buffer_delta(dst), real::buffer_delta(src));
     if dd == 0 && sd == 0 {
         note_copy_into(this as usize, dst, 0, u64::MAX);
+        if super::super::title_textures::hot_looks_enabled() {
+            if let Some((base, size)) = real::console_buffer(src) {
+                record_sparse_read(this, base, size);
+            }
+        }
         super::super::vram::note_copy_source_read(src, None);
         let pc_dst = super::super::vram::materialize_deferred_raw_or_self(dst, true, super::super::vram::MaterializeWhy::GpuWrite);
         let pc_src = super::super::vram::materialize_deferred_raw_or_self(src, false, super::super::vram::MaterializeWhy::Copy);

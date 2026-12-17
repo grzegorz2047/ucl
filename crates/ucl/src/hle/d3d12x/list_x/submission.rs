@@ -8,6 +8,7 @@ pub(super) struct SegmentEffects {
     pub(super) write_producers: RecordedWriteProducers,
     pub(super) write64_signals: Vec<(u64, u64)>,
     pub(super) sparse_writes: Vec<(usize, usize)>,
+    pub(super) sparse_reads: Vec<(usize, usize)>,
     /// Immediates into windows the GPU has a copy of: the CPU's view gets them from UCL.
     pub(super) sparse_imm: Vec<(usize, u64, u8)>,
     pub(super) texture_writes: Vec<super::super::title_textures::GpuWrite>,
@@ -44,13 +45,14 @@ impl SubmissionPlan {
         let mut effects = Vec::with_capacity(lists.len());
         let mut traces = if tracing { Vec::with_capacity(lists.len()) } else { Vec::new() };
         for &list in lists {
-            let (eff, tr) = LISTS
+            let (mut eff, tr) = LISTS
                 .with_if_present(list as usize, |s| {
                     let eff = SegmentEffects {
                         waits: s.pending_waits.clone(),
                         write_producers: s.segment_write_producers.clone(),
                         write64_signals: s.write64_signals.clone(),
                         sparse_writes: s.sparse_writes.clone(),
+                        sparse_reads: s.sparse_reads.clone(),
                         sparse_imm: s.sparse_imm.clone(),
                         texture_writes: s.texture_writes.clone(),
                         texture_transitions: s.texture_transitions.clone(),
@@ -63,6 +65,9 @@ impl SubmissionPlan {
                     (eff, tr)
                 })
                 .unwrap_or_else(|| (SegmentEffects::default(), None));
+            if super::super::title_textures::hot_looks_enabled() {
+                super::super::bind::append_sparse_reads_of(list, &mut eff.sparse_reads);
+            }
             effects.push(eff);
             if tracing {
                 traces.push(tr);
@@ -87,6 +92,19 @@ impl SubmissionPlan {
 
     pub(in crate::hle::d3d12x) fn sparse_write_ranges(&self) -> Vec<(usize, usize)> {
         self.effects.iter().flat_map(|e| e.sparse_writes.iter().copied()).collect()
+    }
+
+    pub(in crate::hle::d3d12x) fn sparse_read_ranges(&self) -> Vec<(usize, usize)> {
+        if !super::super::title_textures::hot_looks_enabled() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for e in &self.effects {
+            for &(at, len) in &e.sparse_reads {
+                super::super::title_textures::coalesce_sparse_read_into(&mut out, at, len);
+            }
+        }
+        out
     }
 
     pub(in crate::hle::d3d12x) fn has_waits(&self) -> bool {

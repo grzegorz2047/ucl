@@ -630,7 +630,11 @@ fn compressed_blas_corrupted_header_falls_back_to_normal_walk() {
     let s = walk_all(&[(TOP_AT, top.data), (BLAS_AT, bad)], &Limits::default());
     assert_eq!(s.bottoms.len(), 1);
     assert_eq!(s.bottoms[0].nodes, 0);
-    assert_eq!(s.bottoms[0].cut, Some("bad node id"));
+    assert_eq!(s.bottoms[0].cut, Some("compressed header rejected"));
+    let rej = s.compressed_reject.expect("compressed_reject populated on invalid compressed header");
+    assert_eq!(rej.level_va, BLAS_AT);
+    assert_eq!(rej.reject_reason, "off_hier_oob");
+    assert_eq!(rej.w40, 0xDEAD_BEEF);
 }
 
 #[test]

@@ -84,41 +84,69 @@ pub fn is_compressed_header(data: &[u8]) -> bool {
     data.len() >= 4 && ((word(data, 0) >> 24) & 1) != 0
 }
 
+/// Diagnostic details of a rejected compressed (`0x81020006` family / bit 24 set) bottom-level
+/// header encountered during a walk, capturing the failing invariant and header dwords (`w0`,
+/// `w4`, `w12`, `w40`, `w48`, `w52`, `w56`) without falling through to the generic child walker.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CompressedHdrReject {
+    pub level_va: u64,
+    pub reject_reason: &'static str,
+    pub w0: u32,
+    pub w4: u32,
+    pub w12: u32,
+    pub w40: u32,
+    pub w48: u32,
+    pub w52: u32,
+    pub w56: u32,
+}
+
 /// Validates a compressed (dehydrated) bottom-level acceleration structure header (`0x81020006`
 /// family: version 6, bit 24 compressed, bit 31 BLAS) and returns its exact total byte size
-/// `(totalSizeIn64BNodes + 1) * 64`.
-///
-/// Returns `None` if `hdr` is shorter than 64 bytes or fails any structural invariant check,
-/// letting callers fall back safely to standard traversal / diagnostics.
-pub fn compressed_blas_bytes(hdr: &[u8]) -> Option<u64> {
+/// `(totalSizeIn64BNodes + 1) * 64`, or a static rejection reason identifying the failing check.
+pub fn compressed_blas_bytes_checked(hdr: &[u8]) -> Result<u64, &'static str> {
     if hdr.len() < 64 {
-        return None;
+        return Err("short_header");
     }
     if (word(hdr, 0) & 0x8100_FFFF) != 0x8100_0006 {
-        return None;
+        return Err("bad_w0");
     }
-    let total_bytes = (word(hdr, 4) as u64).checked_add(1)?.checked_mul(64)?;
+    let total_bytes = (word(hdr, 4) as u64)
+        .checked_add(1)
+        .and_then(|n| n.checked_mul(64))
+        .ok_or("total_bytes_overflow")?;
     if !(128..=WALK_SPAN).contains(&total_bytes) {
-        return None;
+        return Err("total_bytes_oob");
     }
     let off_leaves = word(hdr, 52) as u64;
     if !(64..=total_bytes).contains(&off_leaves) {
-        return None;
+        return Err("off_leaves_oob");
     }
     let num_leaves = word(hdr, 12) as u64;
-    let leaf_bytes = num_leaves.checked_mul(64)?;
+    let leaf_bytes = num_leaves.checked_mul(64).ok_or("leaf_bytes_overflow")?;
     let off_hier = word(hdr, 40) as u64;
-    if off_leaves.checked_add(leaf_bytes) != Some(off_hier) || off_hier > total_bytes {
-        return None;
+    if off_hier > total_bytes {
+        return Err("off_hier_oob");
+    }
+    if off_leaves.checked_add(leaf_bytes) != Some(off_hier) {
+        return Err("off_hier_mismatch");
     }
     let root = word(hdr, ROOT_AT);
     if root != INVALID {
         let root_off = node_at(root) as u64;
         if !(64..=total_bytes - 64).contains(&root_off) {
-            return None;
+            return Err("root_off_oob");
         }
     }
-    Some(total_bytes)
+    Ok(total_bytes)
+}
+
+/// Validates a compressed (dehydrated) bottom-level acceleration structure header (`0x81020006`
+/// family: version 6, bit 24 compressed, bit 31 BLAS) and returns its exact total byte size
+/// `(totalSizeIn64BNodes + 1) * 64`.
+///
+/// Returns `None` if `hdr` is shorter than 64 bytes or fails any structural invariant check.
+pub fn compressed_blas_bytes(hdr: &[u8]) -> Option<u64> {
+    compressed_blas_bytes_checked(hdr).ok()
 }
 
 /// Bottom level over `tris`; `geometry` goes to every triangle node.
@@ -614,6 +642,8 @@ pub struct Reach {
     pub cut_info: Option<WalkCut>,
     /// 1-shot diagnostic snapshot for the first child/node at offset `>= 16 MiB` (even if readable)
     pub far_node_diag: Option<WalkCut>,
+    /// 1-shot diagnostic snapshot for the first rejected compressed BLAS header
+    pub compressed_reject: Option<CompressedHdrReject>,
 }
 
 /// A top level and the bottom levels its instance nodes reach (`walk_scene`).
@@ -630,6 +660,8 @@ pub struct Scene {
     pub cut_info: Option<WalkCut>,
     /// 1-shot diagnostic snapshot for the first child/node at offset `>= 16 MiB` across the scene
     pub far_node_diag: Option<WalkCut>,
+    /// 1-shot diagnostic snapshot for the first rejected compressed BLAS header across the scene
+    pub compressed_reject: Option<CompressedHdrReject>,
     /// per-walk cache hit/miss and negative-cache statistics
     pub stats: WalkStats,
 }
@@ -1127,67 +1159,104 @@ fn walk(
         }
     }
     let (h52, h56) = (word(&hdr, 52), word(&hdr, 56));
-    if !top {
-        if let Some(total_bytes) = compressed_blas_bytes(&hdr) {
-            let hdr_w0 = word(&hdr, 0);
-            let root = word(&hdr, ROOT_AT);
-            let mut tiles = Vec::new();
-            let first_tile = base & !(WALK_TILE - 1);
-            let end = base + total_bytes;
-            let last_tile = (end - 1) & !(WALK_TILE - 1);
-            let mut tile = first_tile;
-            let mut probe = [0u8; 1];
-            while tile <= last_tile {
-                let probe_at = tile.max(base);
-                match mem.get(probe_at, &mut probe) {
-                    Ok(()) => {
-                        touch(&mut tiles, tile, WALK_TILE);
+    if !top && is_compressed_header(&hdr) {
+        let hdr_w0 = word(&hdr, 0);
+        let root = word(&hdr, ROOT_AT);
+        match compressed_blas_bytes_checked(&hdr) {
+            Ok(total_bytes) => {
+                let mut tiles = Vec::new();
+                let first_tile = base & !(WALK_TILE - 1);
+                let end = base + total_bytes;
+                let last_tile = (end - 1) & !(WALK_TILE - 1);
+                let mut tile = first_tile;
+                let mut probe = [0u8; 1];
+                while tile <= last_tile {
+                    let probe_at = tile.max(base);
+                    match mem.get(probe_at, &mut probe) {
+                        Ok(()) => {
+                            touch(&mut tiles, tile, WALK_TILE);
+                        }
+                        Err(true) => {
+                            note_cut(
+                                &mut r,
+                                "byte cap",
+                                root,
+                                h52,
+                                h56,
+                                tile,
+                                hdr_w0,
+                                true,
+                                0,
+                                [0; 4],
+                                true,
+                            );
+                            break;
+                        }
+                        Err(false) => {
+                            touch(&mut unreadable, tile, WALK_TILE);
+                            note_cut(
+                                &mut r,
+                                "node unreadable",
+                                root,
+                                h52,
+                                h56,
+                                tile,
+                                hdr_w0,
+                                true,
+                                0,
+                                [0; 4],
+                                false,
+                            );
+                        }
                     }
-                    Err(true) => {
-                        note_cut(
-                            &mut r,
-                            "byte cap",
-                            root,
-                            h52,
-                            h56,
-                            tile,
-                            hdr_w0,
-                            true,
-                            0,
-                            [0; 4],
-                            true,
-                        );
+                    let Some(next) = tile.checked_add(WALK_TILE) else {
                         break;
-                    }
-                    Err(false) => {
-                        touch(&mut unreadable, tile, WALK_TILE);
-                        note_cut(
-                            &mut r,
-                            "node unreadable",
-                            root,
-                            h52,
-                            h56,
-                            tile,
-                            hdr_w0,
-                            true,
-                            0,
-                            [0; 4],
-                            false,
-                        );
-                    }
+                    };
+                    tile = next;
                 }
-                let Some(next) = tile.checked_add(WALK_TILE) else {
-                    break;
-                };
-                tile = next;
+                r.nodes = (word(&hdr, 4) as u64).max(1);
+                mem.nodes += 1;
+                r.span = (base, end);
+                r.parents = (h52 > 64).then_some((base + 64, base + h52 as u64));
+                r.tiles = coalesce_tiles(tiles);
+                r.unreadable_tiles = coalesce_tiles(unreadable);
+                return r;
             }
-            r.nodes = (word(&hdr, 4) as u64).max(1);
-            mem.nodes += 1;
-            r.span = (base, end);
-            r.parents = (h52 > 64).then_some((base + 64, base + h52 as u64));
-            r.tiles = coalesce_tiles(tiles);
-            r.unreadable_tiles = coalesce_tiles(unreadable);
-            return r;
+            Err(reject_reason) => {
+                // Never feed a dehydrated/compressed header that failed structural validation
+                // into the uncompressed child walker: compressed payload markers (e.g.
+                // `0x04000000`) decode as bogus +512 MiB child offsets. Report an explicit cut
+                // bounded to the header tile and capture the header words for diagnostics.
+                let mut tiles = Vec::new();
+                touch(&mut tiles, base, 64);
+                r.span = (base, base + 64);
+                r.tiles = coalesce_tiles(tiles);
+                r.compressed_reject = Some(CompressedHdrReject {
+                    level_va: base,
+                    reject_reason,
+                    w0: hdr_w0,
+                    w4: word(&hdr, 4),
+                    w12: word(&hdr, 12),
+                    w40: word(&hdr, 40),
+                    w48: root,
+                    w52: h52,
+                    w56: h56,
+                });
+                note_cut(
+                    &mut r,
+                    "compressed header rejected",
+                    root,
+                    h52,
+                    h56,
+                    base & !(WALK_TILE - 1),
+                    hdr_w0,
+                    true,
+                    0,
+                    [0; 4],
+                    true,
+                );
+                return r;
+            }
         }
     }
     let hdr_bytes = if h52 == COMPACT_HEADER_BYTES as u32 {
@@ -1390,6 +1459,7 @@ fn walk_scene_with_scratch(
         cut: top.cut,
         cut_info: top.cut_info,
         far_node_diag: top.far_node_diag,
+        compressed_reject: top.compressed_reject,
         top,
         ..Default::default()
     };
@@ -1421,6 +1491,7 @@ fn walk_scene_with_scratch(
         s.cut = s.cut.or(b.cut);
         s.cut_info = s.cut_info.or(b.cut_info);
         s.far_node_diag = s.far_node_diag.or(b.far_node_diag);
+        s.compressed_reject = s.compressed_reject.or(b.compressed_reject);
         s.bottoms.push(b);
     }
     s.stats = mem.stats;
@@ -1903,16 +1974,16 @@ mod walk_hardening_tests {
     }
 
     #[test]
-    fn walk_captures_hdr_w0_compressed_flag_and_parent_children_on_cut_and_far_node() {
+    fn walk_captures_plain_uncompressed_far_node_on_cut_and_readable_diag() {
         const TOP_VA: u64 = 0x26_0000_0000;
         const BLAS_VA: u64 = 0x14_042b_c000;
         const FAR_OFF: u64 = 0x2000_0000; // 512 MiB
         const FAR_CHILD: u32 = (FAR_OFF / 8) as u32; // type 0 triangle at +512 MiB
-        const COMPRESSED_W0: u32 = 0x8102_0006; // bit 24 set
+        const PLAIN_W0: u32 = 0x8002_0006; // uncompressed BLAS (bit 24 clear)
 
         let blas_root = (HEADER_BYTES / 8) as u32 | BOX32;
         let mut blas0 = vec![0u8; WALK_TILE as usize];
-        put(&mut blas0, 0, &[COMPRESSED_W0]);
+        put(&mut blas0, 0, &[PLAIN_W0]);
         put(&mut blas0, ROOT_AT, &[blas_root]);
         put(&mut blas0, HEADER_BYTES, &[FAR_CHILD, INVALID, INVALID, INVALID]);
 
@@ -1924,21 +1995,21 @@ mod walk_hardening_tests {
         put(&mut tlas, HEADER_BYTES, &[inst_id, INVALID, INVALID, INVALID]);
         put(&mut tlas, inst_off + 56, &[blas_root, (BLAS_VA >> 8) as u32]);
 
-        // Case A: unreadable far child -> `cut_info` AND `far_node_diag` both capture hdr_w0, compressed, children.
+        // Case A: unreadable far child -> `cut_info` AND `far_node_diag` both capture hdr_w0, children.
         let regions_unr = vec![(TOP_VA, tlas.clone()), (BLAS_VA, blas0.clone())];
         let s_unr = walk_scene(&mut read_regions(&regions_unr), TOP_VA, &Limits::default(), &mut |_| true);
         let ci = s_unr.cut_info.expect("cut_info populated");
         assert_eq!(ci.reason, "node unreadable");
-        assert_eq!(ci.hdr_w0, COMPRESSED_W0);
-        assert!(ci.compressed_hdr);
+        assert_eq!(ci.hdr_w0, PLAIN_W0);
+        assert!(!ci.compressed_hdr);
         assert_eq!(ci.parent_node, blas_root);
         assert_eq!(ci.parent_children, [FAR_CHILD, INVALID, INVALID, INVALID]);
         let fd = s_unr.far_node_diag.expect("far_node_diag populated on >= 16 MiB node");
-        assert_eq!(fd.hdr_w0, COMPRESSED_W0);
-        assert!(fd.compressed_hdr);
+        assert_eq!(fd.hdr_w0, PLAIN_W0);
+        assert!(!fd.compressed_hdr);
         assert_eq!(fd.parent_children, [FAR_CHILD, INVALID, INVALID, INVALID]);
 
-        // Case B: coincidentally readable far tile at +512 MiB -> no cut at all, yet `far_node_diag` still fires!
+        // Case B: valid readable uncompressed far tile at +512 MiB -> no cut, yet `far_node_diag` fires!
         let mut far_tile = vec![0u8; WALK_TILE as usize];
         put(&mut far_tile, 48, &[1, 0, INVALID, 0x89]);
         let regions_ok = vec![(TOP_VA, tlas), (BLAS_VA, blas0), (BLAS_VA + FAR_OFF, far_tile)];
@@ -1949,10 +2020,79 @@ mod walk_hardening_tests {
         let fd_ok = s_ok.far_node_diag.expect("far_node_diag must still capture readable >=16 MiB node");
         assert_eq!(fd_ok.reason, "far node >=16MiB");
         assert_eq!(fd_ok.node, FAR_CHILD);
-        assert_eq!(fd_ok.hdr_w0, COMPRESSED_W0);
-        assert!(fd_ok.compressed_hdr);
+        assert_eq!(fd_ok.hdr_w0, PLAIN_W0);
+        assert!(!fd_ok.compressed_hdr);
         assert_eq!(fd_ok.parent_node, blas_root);
         assert_eq!(fd_ok.parent_children, [FAR_CHILD, INVALID, INVALID, INVALID]);
+    }
+
+    #[test]
+    fn walk_rejects_invalid_compressed_header_without_chasing_far_marker() {
+        const TOP_VA: u64 = 0x26_0000_0000;
+        const BLAS_VA: u64 = 0x14_042b_c000;
+        const FAR_OFF: u64 = 0x2000_0000; // 512 MiB
+        const FAR_MARKER: u32 = (FAR_OFF / 8) as u32; // 0x0400_0000
+        const COMPRESSED_W0: u32 = 0x8102_0006;
+
+        let blas_root = (HEADER_BYTES / 8) as u32 | BOX32;
+        let mut blas0 = vec![0u8; WALK_TILE as usize];
+        // Compressed header failing `off_hier_mismatch` (w4=0x7ff, w12=39, w40=0xb00, w52=0x100, w56=0x40).
+        put(&mut blas0, 0, &[COMPRESSED_W0, 0x7ff, 0, 39]);
+        put(&mut blas0, 40, &[0xb00]);
+        put(&mut blas0, ROOT_AT, &[blas_root]);
+        put(&mut blas0, 52, &[0x100, 0x40]);
+        put(&mut blas0, HEADER_BYTES, &[FAR_MARKER, INVALID, INVALID, INVALID]);
+
+        let mut tlas = vec![0u8; WALK_TILE as usize];
+        let top_root = (HEADER_BYTES / 8) as u32 | BOX32;
+        let inst_off = HEADER_BYTES + BOX_BYTES;
+        let inst_id = (inst_off / 8) as u32 | INSTANCE;
+        put(&mut tlas, ROOT_AT, &[top_root]);
+        put(&mut tlas, HEADER_BYTES, &[inst_id, INVALID, INVALID, INVALID]);
+        put(&mut tlas, inst_off + 56, &[blas_root, (BLAS_VA >> 8) as u32]);
+
+        let mut far_tile = vec![0u8; WALK_TILE as usize];
+        put(&mut far_tile, 48, &[1, 0, INVALID, 0x89]);
+        let regions = vec![(TOP_VA, tlas), (BLAS_VA, blas0), (BLAS_VA + FAR_OFF, far_tile)];
+
+        let mut seen = Vec::new();
+        let mut inner = read_regions(&regions);
+        let mut tracked_read = |va: u64, out: &mut [u8]| {
+            seen.push(va);
+            inner(va, out)
+        };
+        let s = walk_scene(&mut tracked_read, TOP_VA, &Limits::default(), &mut |_| true);
+        let blas_tile = BLAS_VA & !(WALK_TILE - 1);
+        let far_tile_va = (BLAS_VA + FAR_OFF) & !(WALK_TILE - 1);
+        assert!(
+            seen.iter().all(|&va| {
+                (va >= TOP_VA && va < TOP_VA + WALK_TILE)
+                    || (va >= blas_tile && va < blas_tile + WALK_TILE)
+            }),
+            "rejected compressed header must read only TLAS/BLAS header tiles: {seen:#x?}"
+        );
+        assert!(
+            seen.iter().all(|&va| va < far_tile_va || va >= far_tile_va + WALK_TILE),
+            "rejected compressed header must never probe remote +512 MiB tile: {seen:#x?}"
+        );
+        assert_eq!(s.cut, Some("compressed header rejected"));
+        assert_eq!(s.far_node_diag, None);
+        let ci = s.cut_info.expect("cut_info populated");
+        assert_eq!(ci.reason, "compressed header rejected");
+        assert!(ci.compressed_hdr);
+        assert_eq!(ci.hdr_w0, COMPRESSED_W0);
+        let rej = s.compressed_reject.expect("compressed_reject captured");
+        assert_eq!(rej.level_va, BLAS_VA);
+        assert_eq!(rej.reject_reason, "off_hier_mismatch");
+        assert_eq!(rej.w0, COMPRESSED_W0);
+        assert_eq!(rej.w4, 0x7ff);
+        assert_eq!(rej.w12, 39);
+        assert_eq!(rej.w40, 0xb00);
+        assert_eq!(rej.w48, blas_root);
+        assert_eq!(rej.w52, 0x100);
+        assert_eq!(rej.w56, 0x40);
+        assert_eq!(s.bottoms[0].tiles, vec![(blas_tile, WALK_TILE)]);
+        assert!(s.bottoms[0].unreadable_tiles.is_empty());
     }
 
     #[test]

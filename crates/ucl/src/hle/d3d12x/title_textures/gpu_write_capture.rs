@@ -1045,6 +1045,15 @@ pub fn address(res: usize) -> Option<usize> {
     t.by_res.get(&res).or_else(|| t.shadowed.get(&res)).map(|e| e.va)
 }
 
+/// CPU-backing `(src, bytes)` range of a tracked texture (for `Unmap` hot-block seeding).
+pub(in crate::hle::d3d12x) fn source_range(res: usize) -> Option<(usize, usize)> {
+    let t = TEXTURES.lock().unwrap();
+    t.by_res
+        .get(&res)
+        .or_else(|| t.shadowed.get(&res))
+        .map(|e| (e.src, e.tex.size() as usize))
+}
+
 /// A recorded transition of a tracked texture. The registration generation keeps a captured
 /// command-list effect from applying to a new resource at a reused COM address.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

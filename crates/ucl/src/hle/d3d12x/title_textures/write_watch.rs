@@ -2,11 +2,13 @@
 use super::*;
 
 /// `refresh` before the title's ExecuteCommandLists of `lists` (its own pointers), registering
-/// `tracked_writes` for page-view remap protection before `sparse::before_execute` releases `STATE`.
+/// `tracked_writes` for page-view remap protection before `sparse::before_execute` releases `STATE`
+/// and scanning any cooled `HOT_BLOCK`s overlapped by `tracked_reads` on submit.
 pub(in crate::hle::d3d12x) unsafe fn refresh_for_with_writes(
     queue: *mut c_void,
     lists: &[*mut c_void],
     tracked_writes: &[(usize, usize)],
+    tracked_reads: &[(usize, usize)],
 ) -> (super::super::sparse::PreparationOutcome, Option<super::super::sparse::TrackedWriteGuard>) {
     if BUSY.with(|b| b.get()) {
         return (super::super::sparse::PreparationOutcome::Ready, None);
@@ -29,12 +31,16 @@ pub(in crate::hle::d3d12x) unsafe fn refresh_for_with_writes(
     }
     let t1 = std::time::Instant::now();
     // (UCL's copy of the frame to its window reads no memory of the title)
-    let look = should_look(old, look_skip(), super::super::present::presenting());
+    let presenting = super::super::present::presenting();
+    let mut look = should_look(old, look_skip(), presenting);
+    if !look && !presenting && !tracked_reads.is_empty() && hot_looks() && any_consumer_read_cold(tracked_reads) {
+        look = true;
+    }
     if look && super::super::write_watch_stats::on() {
         CLOSED_AGO.with(|c| c.set(youngest_closed(lists).map(|t| now_us().saturating_sub(t))));
     }
     let mut sample = measure.then(super::super::sparse::LookSample::default);
-    let (outcome, tracked_guard) = own_work(|| refresh_once(queue, look, sample.as_mut(), tracked_writes));
+    let (outcome, tracked_guard) = own_work(|| refresh_once(queue, look, sample.as_mut(), tracked_writes, tracked_reads));
     super::super::submit_cost::refresh(t1.elapsed());
     if let Some(sample) = sample {
         super::super::sparse::note_look_sample(sample, locked.elapsed(), locked.duration_since(t0));

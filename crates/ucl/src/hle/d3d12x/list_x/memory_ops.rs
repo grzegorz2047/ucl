@@ -37,6 +37,7 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn copy_memory_x(this: *mut c_
         return warn(&N, W, format_args!("{src:#x} → {dst:#x} ({size:#x} bytes) is not in unified memory"));
     };
     note_gpu_write("CopyMemoryToMemoryX", dst as usize, size);
+    record_sparse_read(this, src as usize, usize::try_from(size).unwrap_or(usize::MAX));
     if d == s && dst < src + size && src < dst + size {
         return warn(&N, W, format_args!("{src:#x} → {dst:#x} ({size:#x} bytes) overlap"));
     }

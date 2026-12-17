@@ -5,6 +5,8 @@ pub(super) struct KickoffEffects {
     pub(super) waits: Vec<PendingWait>,
     /// GPU writes and immediates into windows read back after the submit (`ListState::clear_sparse_writes`)
     pub(super) sparse_writes: (Vec<(usize, usize)>, Vec<(usize, u64, u8)>),
+    /// Explicit GPU consumer read ranges recorded on this kickoff segment (`ListState::clear_sparse_reads`)
+    pub(super) sparse_reads: Vec<(usize, usize)>,
     pub(super) texture_writes: Vec<super::super::title_textures::GpuWrite>,
     pub(super) texture_transitions: Vec<super::super::title_textures::Transition>,
     pub(super) uses_shared_view_heap: bool,
@@ -18,6 +20,7 @@ pub(super) fn take_kickoff_effects(state: &mut ListState) -> KickoffEffects {
     let effects = KickoffEffects {
         waits: std::mem::take(&mut state.pending_waits),
         sparse_writes: state.clear_sparse_writes(),
+        sparse_reads: state.clear_sparse_reads(),
         texture_writes: std::mem::take(&mut state.texture_writes),
         texture_transitions: std::mem::take(&mut state.texture_transitions),
         uses_shared_view_heap: std::mem::take(&mut state.uses_shared_view_heap),
@@ -828,6 +831,7 @@ fn move_list_state(from: usize, to: usize) {
     let dropped_retained = s.take_depth_uav_retained();
     let dropped_old = LISTS.replace(to, s).map(|mut old| {
         old.clear_sparse_writes();
+        old.clear_sparse_reads();
         old.clear_write64_signals();
         old.clear_waits();
         old
@@ -1048,11 +1052,11 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
     let effects = match preclose_effects {
         Some(effects) => effects,
         None => LISTS.with_if_present(this as usize, take_kickoff_effects).unwrap_or(KickoffEffects {
-            waits: Vec::new(), sparse_writes: (Vec::new(), Vec::new()), texture_writes: Vec::new(), texture_transitions: Vec::new(), uses_shared_view_heap: false, write64_signals: Vec::new(), cpu_writes: Vec::new(), native_generations: Vec::new(), depth_uav_retained: Vec::new(),
+            waits: Vec::new(), sparse_writes: (Vec::new(), Vec::new()), sparse_reads: Vec::new(), texture_writes: Vec::new(), texture_transitions: Vec::new(), uses_shared_view_heap: false, write64_signals: Vec::new(), cpu_writes: Vec::new(), native_generations: Vec::new(), depth_uav_retained: Vec::new(),
         }),
     };
     let KickoffEffects {
-        waits, sparse_writes, texture_writes, texture_transitions, uses_shared_view_heap,
+        waits, sparse_writes, sparse_reads, texture_writes, texture_transitions, uses_shared_view_heap,
         write64_signals, cpu_writes, native_generations, depth_uav_retained,
     } = effects;
     let q_raw = queue_pin.as_raw();
@@ -1066,15 +1070,31 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
     super::super::capture::kickoff(this, queue);
 
     let mut kickoff_tracked_writes = sparse_writes.0.clone();
+    let mut kickoff_tracked_reads = Vec::new();
+    let hot_on = super::super::title_textures::hot_looks_enabled();
+    if hot_on {
+        for &(at, len) in &sparse_reads {
+            super::super::title_textures::coalesce_sparse_read_into(&mut kickoff_tracked_reads, at, len);
+        }
+        super::super::bind::append_sparse_reads_of(this, &mut kickoff_tracked_reads);
+    }
     let prior_peek = super::super::title_list::peek_prior_for_kickoff(this);
     if !prior_peek.is_empty() {
         for &p in &prior_peek {
             LISTS.with_if_present(p as usize, |s| {
                 kickoff_tracked_writes.extend_from_slice(&s.sparse_writes);
+                if hot_on {
+                    for &(at, len) in &s.sparse_reads {
+                        super::super::title_textures::coalesce_sparse_read_into(&mut kickoff_tracked_reads, at, len);
+                    }
+                }
             });
+            if hot_on {
+                super::super::bind::append_sparse_reads_of(p, &mut kickoff_tracked_reads);
+            }
         }
     }
-    let guarded_submit = real::begin_guarded_title_submission(q_raw, &[this], &kickoff_tracked_writes);
+    let guarded_submit = real::begin_guarded_title_submission(q_raw, &[this], &kickoff_tracked_writes, &kickoff_tracked_reads);
     super::super::gpu_profile::note_queue(q_raw);
     type ExecFn = unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void);
     let exec: ExecFn = transmute_copy(&real::orig_fn(q_raw, PC_QUEUE_EXECUTE_COMMAND_LISTS));
@@ -1259,6 +1279,7 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
                 s.written_ranges.clear();
                 s.segment_write_producers.clear();
                 s.clear_sparse_writes();
+                s.clear_sparse_reads();
                 s.clear_write64_signals();
                 s.clear_waits();
                 s.texture_writes.clear();
@@ -1313,6 +1334,7 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
                     s.written_ranges.clear();
                     s.segment_write_producers.clear();
                     s.clear_sparse_writes();
+                    s.clear_sparse_reads();
                     s.clear_write64_signals();
                     s.clear_waits();
                     s.texture_writes.clear();

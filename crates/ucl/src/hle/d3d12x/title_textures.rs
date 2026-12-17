@@ -355,6 +355,7 @@ pub(super) fn pending_upload_count_for_test() -> usize {
     PENDING.load(Ordering::Relaxed)
 }
 pub use gpu_write_capture::{address, any, forget, overlapping};
+pub(super) use gpu_write_capture::source_range;
 
 thread_local! {
     /// UCL's own submits on this thread (texture uploads): they read no title memory on the GPU,
@@ -399,7 +400,7 @@ pub(super) unsafe fn refresh(queue: *mut c_void) -> super::sparse::PreparationOu
     let _refresh = REFRESH.lock().unwrap();
     let active_t0 = measure.then(std::time::Instant::now);
     let mut look = measure.then(super::sparse::LookSample::default);
-    let (outcome, _tracked_guard) = own_work(|| refresh_once(queue, true, look.as_mut(), &[]));
+    let (outcome, _tracked_guard) = own_work(|| refresh_once(queue, true, look.as_mut(), &[], &[]));
     if let (Some(wait_t0), Some(active_t0), Some(look)) = (wait_t0, active_t0, look) {
         super::sparse::note_look_sample(look, active_t0.elapsed(), active_t0.duration_since(wait_t0));
     }
@@ -423,6 +424,7 @@ pub(super) use write_watch::refresh_for_with_writes;
 
 mod hot_blocks;
 use hot_blocks::*;
+pub(super) use hot_blocks::{coalesce_sparse_read_into, hot_looks as hot_looks_enabled, sparse_reads_cover_page};
 
 mod page_walks;
 use page_walks::*;

@@ -529,6 +529,9 @@ struct State {
     reads_indirect: bool,
     root_uavs: u64,
     indirect_inputs: Vec<(u64, u8)>,
+    /// Coalesced page-aligned `(va, bytes)` console ranges bound via root CBV/SRV/UAV descriptors
+    /// on this recording so cooled write-watch blocks are rechecked at submit time.
+    sparse_reads: Vec<(usize, usize)>,
     layout: Option<Arc<Layout>>,
     layout_kinds: Option<Arc<Vec<RootViewKind>>>,
     slot_kinds: RootSlotKinds,
@@ -693,6 +696,7 @@ fn install_reset(
         s.ei_refs.clear();
         s.reads_indirect = false;
         s.indirect_inputs.clear();
+        s.sparse_reads.clear();
         s.root_uavs = 0;
         s.arena = Default::default();
         s.invalidate_root_caches();
@@ -1034,6 +1038,7 @@ pub(super) struct PreparedSplit {
     resolution: Option<super::pso_async::PipelineResolution>,
     heaps: [u32; 2],
     quad_sample_mask_inv: u64,
+    sparse_reads: Vec<(usize, usize)>,
 }
 
 impl PreparedSplit {
@@ -1083,6 +1088,7 @@ pub(super) fn prepare_split(from: *mut c_void, to: *mut c_void, allocator: usize
         heaps,
         root_uavs,
         quad_sample_mask_inv,
+        sparse_reads,
     ) = with(from, |s| {
         (
             s.layout.clone(),
@@ -1100,6 +1106,7 @@ pub(super) fn prepare_split(from: *mut c_void, to: *mut c_void, allocator: usize
             s.heaps,
             s.root_uavs,
             s.quad_sample_mask_inv,
+            s.sparse_reads.clone(),
         )
     });
     let (old, old_serial, blocks, res_bufs, res_marks, res_untracked, had_fb, old_shared) = with(to, |s| {
@@ -1108,6 +1115,7 @@ pub(super) fn prepare_split(from: *mut c_void, to: *mut c_void, allocator: usize
         s.ei_refs.clear();
         s.reads_indirect = false;
         s.indirect_inputs.clear();
+        s.sparse_reads.clear();
         s.root_uavs = 0;
         s.arena = Default::default();
         s.invalidate_root_caches();
@@ -1154,6 +1162,7 @@ pub(super) fn prepare_split(from: *mut c_void, to: *mut c_void, allocator: usize
         heaps,
         root_uavs,
         quad_sample_mask_inv,
+        sparse_reads,
     }
 }
 
@@ -1177,6 +1186,7 @@ pub(super) fn install_prepared_split(prepared: PreparedSplit) {
         heaps,
         root_uavs,
         quad_sample_mask_inv,
+        sparse_reads,
     } = prepared;
     let entry = STATES.get(to).expect("prepared split destination state");
     let old_resolution = {
@@ -1198,6 +1208,7 @@ pub(super) fn install_prepared_split(prepared: PreparedSplit) {
         s.pso = pso;
         s.heaps = heaps;
         s.quad_sample_mask_inv = quad_sample_mask_inv;
+        s.sparse_reads = sparse_reads;
         s.invalidate_root_caches();
         std::mem::replace(&mut s.resolution, resolution)
     };
@@ -1798,6 +1809,34 @@ pub(super) unsafe extern "system" fn set_graphics_root_constants(this: *mut c_vo
     }
 }
 
+/// Record a root CBV/SRV/UAV GPU address into `s.sparse_reads` when `UCL_WATCH_HOT=1` is active.
+/// Queries `real::console_buffer_room_at_va(va)` only when `va`'s 4 KiB page is not already
+/// covered by `s.sparse_reads` so repeat root binds pay zero extra locks.
+#[inline]
+fn record_root_sparse_read(dst: &mut Vec<(usize, usize)>, va: u64) {
+    if va == 0 || !super::title_textures::hot_looks_enabled() {
+        return;
+    }
+    let at = va as usize;
+    if super::title_textures::sparse_reads_cover_page(dst, at) {
+        return;
+    }
+    const FALLBACK_LEN: usize = 256 << 10;
+    const MAX_LEN: usize = 256 << 20;
+    let len = super::real::console_buffer_room_at_va(va)
+        .map_or(FALLBACK_LEN, |room| usize::try_from(room).unwrap_or(MAX_LEN).clamp(0x1000, MAX_LEN));
+    super::title_textures::coalesce_sparse_read_into(dst, at, len);
+}
+
+/// Coalesce all root-descriptor sparse reads recorded on `list` into `out`.
+pub(super) fn append_sparse_reads_of(list: *mut c_void, out: &mut Vec<(usize, usize)>) {
+    with_if_present(list, |s| {
+        for &(at, len) in &s.sparse_reads {
+            super::title_textures::coalesce_sparse_read_into(out, at, len);
+        }
+    });
+}
+
 /// #42 SetGraphicsRootConstantBufferView (PC #38)
 pub(super) unsafe extern "system" fn set_graphics_root_cbv(this: *mut c_void, i: u32, va: u64) {
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailBind);
@@ -1807,6 +1846,7 @@ pub(super) unsafe extern "system" fn set_graphics_root_cbv(this: *mut c_void, i:
     with(this, |s| {
         s.put_arg_bytes_with_kind(true, i, 0, &bytes, Some(RootViewKind::Cbv));
         s.pc_gfx_ops.set_cbv(i, va);
+        record_root_sparse_read(&mut s.sparse_reads, va);
     });
 }
 
@@ -1819,6 +1859,7 @@ pub(super) unsafe extern "system" fn set_graphics_root_srv(this: *mut c_void, i:
     with(this, |s| {
         s.put_arg_bytes_with_kind(true, i, 0, &bytes, Some(RootViewKind::Srv));
         s.pc_gfx_ops.set_srv(i, va);
+        record_root_sparse_read(&mut s.sparse_reads, va);
     });
 }
 
@@ -1832,6 +1873,7 @@ pub(super) unsafe extern "system" fn set_graphics_root_uav(this: *mut c_void, i:
     with(this, |s| {
         s.put_arg_bytes_with_kind(true, i, 0, &bytes, Some(RootViewKind::Uav));
         s.pc_gfx_ops.set_uav(i, va);
+        record_root_sparse_read(&mut s.sparse_reads, va);
     });
 }
 
@@ -2655,6 +2697,7 @@ fn put_compute_view(this: *mut c_void, i: u32, va: u64, uav: bool) {
             None
         };
         s.put_arg_bytes_with_kind(false, i, 0, &va.to_le_bytes(), kind);
+        record_root_sparse_read(&mut s.sparse_reads, va);
         if let Some(bit) = 1u64.checked_shl(i) {
             s.root_uavs = (s.root_uavs & !bit) | if uav && va != 0 { bit } else { 0 };
         }

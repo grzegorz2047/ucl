@@ -70,6 +70,7 @@ pub(super) unsafe extern "system" fn res_map(this: *mut c_void, sub: u32, range:
         }
         if !data.is_null() {
             *data = p as *mut c_void;
+            super::super::title_textures::mark_hot(p, bytes);
         }
         UNMAPPABLE.lock().unwrap().get_or_insert_with(HashSet::new).insert(this as usize);
         return S_OK;
@@ -263,6 +264,35 @@ pub(super) unsafe extern "system" fn res_set_name(this: *mut c_void, name: *cons
 }
 
 pub(super) unsafe extern "system" fn res_unmap(this: *mut c_void, sub: u32, range: *const c_void) {
+    if super::super::title_textures::hot_looks_enabled() {
+        if let Some((p, bytes)) = console_buffer(this as usize) {
+            if range.is_null() {
+                super::super::title_textures::mark_hot(p, bytes);
+            } else {
+                let r = *(range as *const D3D12_RANGE);
+                if r.End > r.Begin {
+                    let begin = r.Begin.min(bytes);
+                    let end = r.End.min(bytes);
+                    if end > begin {
+                        super::super::title_textures::mark_hot(p + begin, end - begin);
+                    }
+                }
+            }
+        } else if let Some((src, bytes)) = super::super::title_textures::source_range(this as usize) {
+            if range.is_null() {
+                super::super::title_textures::mark_hot(src, bytes);
+            } else {
+                let r = *(range as *const D3D12_RANGE);
+                if r.End > r.Begin {
+                    let begin = r.Begin.min(bytes);
+                    let end = r.End.min(bytes);
+                    if end > begin {
+                        super::super::title_textures::mark_hot(src + begin, end - begin);
+                    }
+                }
+            }
+        }
+    }
     if UNMAPPABLE.lock().unwrap().as_ref().is_some_and(|s| s.contains(&(this as usize))) {
         return;
     }

@@ -268,3 +268,9 @@ void main(uint t : SV_GroupIndex) {
         assert!(wrong.is_empty(), "{} of {TRIES} ExecuteIndirects ran another group count than the one written before them (try, groups): {wrong:?}", wrong.len());
     }
 }
+
+#[test]
+fn resolve_indirect_pipeline_fails_closed_on_zero_pso_without_resolution() {
+    assert_eq!(resolve_indirect_pipeline(0x7E57_7001, 0, None), None);
+    assert_eq!(resolve_indirect_pipeline(0x7E57_7001, 0x1234_5678, None), Some((0x1234_5678, false)));
+}

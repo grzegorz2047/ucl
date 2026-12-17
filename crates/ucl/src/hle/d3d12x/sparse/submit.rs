@@ -980,49 +980,7 @@ impl State {
                         crate::xlog_info!("sparse window spans: {}", summary.join(", "));
                     }
                 }
-                let ms = |x: &AtomicU64| x.load(Ordering::Relaxed) / 1000;
-                let c = &s.counts;
-                let pv_suffix = s.page_views.as_ref().map_or_else(String::new, PageViews::timing_summary);
-                let mgw = &s.free.mirror_gpu_writes;
-                let uav_tel = super::super::bind::root_uav_telemetry_snapshot();
-                crate::xlog_info!(
-                    "sparse windows timing: write-watch {} ms ({} dirty pages), lock wait {} ms, chunk scan {} ms, upload {} ms ({} runs, {} of them in {} dispatches); GPU views: {} tiles with video memory ({} at most, cap {}), {} filled ({} MB), {} refused, {} given back, {} holes asked again; early copies skipped: {} view, {} own; immediates: {} without tile, {} dropped{}; gpu_written_mirror[refills={} prevented={} pinned={} direct_l0={}]; root_uav[dispatches={} gt64k_bvh={} gt64k_res={} req_t={} inv={} remaps={} sub_req={} sub_map={} sub_fill={} sub_ord={}]",
-                    ms(&WATCH[0]),
-                    WATCH[1].load(Ordering::Relaxed),
-                    ms(&PHASES[0]),
-                    ms(&PHASES[1]),
-                    ms(&PHASES[2]),
-                    PHASES[3].load(Ordering::Relaxed),
-                    SCATTERED[1].load(Ordering::Relaxed),
-                    SCATTERED[0].load(Ordering::Relaxed),
-                    s.mirrored,
-                    c.peak,
-                    s.mirror_cap,
-                    c.fills,
-                    c.fill_bytes >> 20,
-                    c.refused,
-                    c.given_back,
-                    c.rechecks,
-                    c.early_copy_view,
-                    c.early_copy_own,
-                    c.imm_without_tile,
-                    c.imm_dropped,
-                    pv_suffix,
-                    mgw.gpu_written_refills,
-                    mgw.gpu_written_refills_prevented,
-                    mgw.pinned_committed.len(),
-                    s.free.direct_l0_mirror_tiles,
-                    uav_tel.dispatches,
-                    uav_tel.gt64k_compressed_bvh,
-                    uav_tel.gt64k_other_resource,
-                    uav_tel.requested_tiles,
-                    uav_tel.root_uav_cache_invalidations,
-                    uav_tel.root_uav_remaps,
-                    mgw.uav_tiles_requested,
-                    mgw.uav_tiles_mapped,
-                    mgw.uav_tiles_filled,
-                    mgw.uav_tiles_ordered,
-                );
+                crate::xlog_info!("sparse windows timing: {}", s.format_timing_summary());
                 if sparse_compact_enabled()
                     || sparse_l0_migrate_enabled()
                     || s.free.has_any_compaction_activity()
@@ -1069,6 +1027,54 @@ impl State {
             None => SubmitStep::Done(outcome),
         };
         (step, excess)
+    }
+
+    /// Format the combined sparse timing, `GPU views`, `gpu_written_mirror`, and `root_uav`
+    /// telemetry summary shared by periodic submit ticks and `end_title` shutdown dumps.
+    pub(super) fn format_timing_summary(&self) -> String {
+        let ms = |x: &AtomicU64| x.load(Ordering::Relaxed) / 1000;
+        let c = &self.counts;
+        let pv_suffix = self.page_views.as_ref().map_or_else(String::new, PageViews::timing_summary);
+        let mgw = &self.free.mirror_gpu_writes;
+        let uav_tel = super::super::bind::root_uav_telemetry_snapshot();
+        format!(
+            "write-watch {} ms ({} dirty pages), lock wait {} ms, chunk scan {} ms, upload {} ms ({} runs, {} of them in {} dispatches); GPU views: {} tiles with video memory ({} at most, cap {}), {} filled ({} MB), {} refused, {} given back, {} holes asked again; early copies skipped: {} view, {} own; immediates: {} without tile, {} dropped{}; gpu_written_mirror[refills={} prevented={} pinned={} direct_l0={}]; root_uav[dispatches={} gt64k_bvh={} gt64k_res={} req_t={} inv={} remaps={} sub_req={} sub_map={} sub_fill={} sub_ord={}]",
+            ms(&WATCH[0]),
+            WATCH[1].load(Ordering::Relaxed),
+            ms(&PHASES[0]),
+            ms(&PHASES[1]),
+            ms(&PHASES[2]),
+            PHASES[3].load(Ordering::Relaxed),
+            SCATTERED[1].load(Ordering::Relaxed),
+            SCATTERED[0].load(Ordering::Relaxed),
+            self.mirrored,
+            c.peak,
+            self.mirror_cap,
+            c.fills,
+            c.fill_bytes >> 20,
+            c.refused,
+            c.given_back,
+            c.rechecks,
+            c.early_copy_view,
+            c.early_copy_own,
+            c.imm_without_tile,
+            c.imm_dropped,
+            pv_suffix,
+            mgw.gpu_written_refills,
+            mgw.gpu_written_refills_prevented,
+            mgw.pinned_committed.len(),
+            self.free.direct_l0_mirror_tiles,
+            uav_tel.dispatches,
+            uav_tel.gt64k_compressed_bvh,
+            uav_tel.gt64k_other_resource,
+            uav_tel.requested_tiles,
+            uav_tel.root_uav_cache_invalidations,
+            uav_tel.root_uav_remaps,
+            mgw.uav_tiles_requested,
+            mgw.uav_tiles_mapped,
+            mgw.uav_tiles_filled,
+            mgw.uav_tiles_ordered,
+        )
     }
 
     /// The retirement fences' values now (`poll_retirement_fences` on a standalone `State`).
@@ -2581,6 +2587,29 @@ pub(super) fn forget_buffer_in(state: &Mutex<Option<State>>, forgotten: &Mutex<V
         }
         Err(std::sync::TryLockError::WouldBlock) => {}
         Err(e) => panic!("sparse state: {e}"),
+    }
+}
+
+pub(in crate::hle::d3d12x) fn log_shutdown_telemetry() {
+    if !state_held_by_current_thread() {
+        if let Ok(g) = STATE.try_lock() {
+            if let Some(s) = g.as_ref() {
+                crate::xlog_info!("sparse windows shutdown summary: {}", s.format_timing_summary());
+                return;
+            }
+        }
+    }
+    let uav_tel = super::super::bind::root_uav_telemetry_snapshot();
+    if uav_tel.dispatches != 0 || uav_tel.requested_tiles != 0 || uav_tel.root_uav_remaps != 0 {
+        crate::xlog_info!(
+            "sparse windows shutdown summary (state unavailable): root_uav[dispatches={} gt64k_bvh={} gt64k_res={} req_t={} inv={} remaps={}]",
+            uav_tel.dispatches,
+            uav_tel.gt64k_compressed_bvh,
+            uav_tel.gt64k_other_resource,
+            uav_tel.requested_tiles,
+            uav_tel.root_uav_cache_invalidations,
+            uav_tel.root_uav_remaps,
+        );
     }
 }
 

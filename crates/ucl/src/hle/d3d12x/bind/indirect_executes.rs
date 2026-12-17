@@ -57,7 +57,7 @@ pub(super) fn resolve_indirect_pipeline(
             }
             super::super::pso_async::IndirectPipelineChoice::Unavailable => None,
         },
-        None => Some((pso, false)),
+        None => (pso != 0).then_some((pso, false)),
     }
 }
 
@@ -129,6 +129,17 @@ unsafe fn execute_indirect_snapshot(
     if pc_args.checked_add(u64::from(max) * u64::from(stride)).is_none() {
         count_indirect_skip(dispatches);
         return;
+    }
+    if super::super::title_textures::hot_looks_enabled() {
+        if let Some((base, remaining)) = commands_at {
+            let bytes = usize::try_from(u64::from(max).saturating_mul(u64::from(stride.max(4))))
+                .unwrap_or(remaining)
+                .min(remaining);
+            super::super::list_x::record_sparse_read(this, base, bytes);
+        }
+        if let Some((base, _)) = counter_at {
+            super::super::list_x::record_sparse_read(this, base, 4);
+        }
     }
     let captured = super::super::capture::on() && dispatches;
     let _c = capture_work(this, || super::super::capture::indirect(sig, captured, max, args, args_off, count_buf, count_off), !captured);

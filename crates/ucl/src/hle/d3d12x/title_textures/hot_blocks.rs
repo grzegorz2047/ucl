@@ -13,7 +13,7 @@ use super::*;
 /// kernel PTE walk, whereas the background walker thread both misses newly written cooled blocks
 /// for one frame and contends on Wine's process-wide virtual-memory lock. Default off under Wine
 /// unless `UCL_WATCH_HOT=1` is set explicitly.
-pub(super) fn hot_looks() -> bool {
+pub(in crate::hle::d3d12x) fn hot_looks() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| hot_looks_for(std::env::var("UCL_WATCH_HOT").ok().as_deref(), crate::util::under_wine()))
 }
@@ -1225,6 +1225,151 @@ pub(super) fn keep_hot_in_at(
 #[cfg(test)]
 pub(super) fn keep_hot_in(h: &mut HotBlocks, pages: &[usize], now: std::time::Instant) {
     keep_hot_in_at(h, pages, now, 0);
+}
+
+/// Whether `HOT_BLOCK` `b` is currently live-hot in `h` at `(now, frame)` under the exact
+/// two-tier expiry predicate used by `hot_runs_in_allocs_framed_tracked`.
+#[inline]
+pub(super) fn is_block_live_hot(
+    h: &HotBlocks,
+    b: usize,
+    now: std::time::Instant,
+    frame: u64,
+    keep: std::time::Duration,
+    keep_frames: u64,
+    max_keep: std::time::Duration,
+) -> bool {
+    let Some(&t) = h.hot.get(&b) else {
+        return false;
+    };
+    let (frames_elapsed, write_frames) = h
+        .hot_frames
+        .get(&b)
+        .filter(|m| m.instant == t)
+        .map_or((u64::MAX, 0), |m| (frame.saturating_sub(m.last_frame), m.write_frames));
+    let eff_frames = effective_keep_frames(keep_frames, write_frames);
+    block_is_hot(now.saturating_duration_since(t), frames_elapsed, keep, eff_frames, max_keep)
+}
+
+/// Whether any `HOT_BLOCK` overlapping any `(at, len)` in `reads` is currently cold (absent or
+/// expired) in `h` at `(now, frame)`.
+pub(super) fn any_range_cold_in_at(
+    h: &HotBlocks,
+    reads: &[(usize, usize)],
+    now: std::time::Instant,
+    frame: u64,
+    keep: std::time::Duration,
+    keep_frames: u64,
+    max_keep: std::time::Duration,
+) -> bool {
+    for &(at, len) in reads {
+        if len == 0 {
+            continue;
+        }
+        let end = at.saturating_add(len);
+        let mut b = at & !(HOT_BLOCK - 1);
+        while b < end {
+            if !is_block_live_hot(h, b, now, frame, keep, keep_frames, max_keep) {
+                return true;
+            }
+            match b.checked_add(HOT_BLOCK) {
+                Some(next) => b = next,
+                None => break,
+            }
+        }
+    }
+    false
+}
+
+/// Whether any submitted GPU consumer read overlaps a cold (evicted or expired) `HOT_BLOCK`.
+/// Used when `UCL_LOOK_SKIP=1` would otherwise skip a look so cooled consumer buffers are still
+/// scanned on submit.
+pub(super) fn any_consumer_read_cold(reads: &[(usize, usize)]) -> bool {
+    if reads.is_empty() || !hot_looks() {
+        return false;
+    }
+    let now = std::time::Instant::now();
+    let frame = super::super::present::frames();
+    let keep = hot_for();
+    let keep_frames = hot_frames();
+    let max_keep = max_hot_for(keep);
+    let expanded = crate::gpu::uma::get().map(|u| super::page_walks::expand_view_reads(u, reads));
+    let check_slice = expanded.as_deref().unwrap_or(reads);
+    let g = HOT.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(h) = g.as_ref() else {
+        return true;
+    };
+    any_range_cold_in_at(h, check_slice, now, frame, keep, keep_frames, max_keep)
+}
+
+/// Coalesce a 4 KiB-page-aligned consumer read `(at, len)` into a sorted, disjoint `(start, len)`
+/// list. Fast-paths exact/contained repeat bindings in O(log N) with zero heap allocation.
+pub(in crate::hle::d3d12x) fn coalesce_sparse_read_into(
+    dst: &mut Vec<(usize, usize)>,
+    at: usize,
+    len: usize,
+) {
+    if at == 0 || len == 0 {
+        return;
+    }
+    const PAGE: usize = 0x1000;
+    let lo = at & !(PAGE - 1);
+    let hi = at.saturating_add(len).saturating_add(PAGE - 1) & !(PAGE - 1);
+    if hi <= lo {
+        return;
+    }
+    // Fast path: already covered by or adjacent to the last entry.
+    if let Some(&mut (ref mut lb, ref mut ln)) = dst.last_mut() {
+        let le = lb.saturating_add(*ln);
+        if lo >= *lb && hi <= le {
+            return;
+        }
+        if lo >= *lb && lo <= le {
+            *ln = hi.saturating_sub(*lb);
+            return;
+        }
+    }
+    let pos = dst.partition_point(|&(b, n)| b.saturating_add(n) < lo);
+    if let Some(&(b, n)) = dst.get(pos) {
+        if b <= lo && hi <= b.saturating_add(n) {
+            return;
+        }
+    }
+    let mut merged_lo = lo;
+    let mut merged_hi = hi;
+    let mut end_idx = pos;
+    while end_idx < dst.len() {
+        let (b, n) = dst[end_idx];
+        if b > merged_hi {
+            break;
+        }
+        merged_lo = merged_lo.min(b);
+        merged_hi = merged_hi.max(b.saturating_add(n));
+        end_idx += 1;
+    }
+    let merged = (merged_lo, merged_hi - merged_lo);
+    if end_idx > pos {
+        dst[pos] = merged;
+        if end_idx > pos + 1 {
+            dst.drain(pos + 1..end_idx);
+        }
+    } else {
+        dst.insert(pos, merged);
+    }
+}
+
+/// Whether `[lo, lo + 4096)` is already covered by sorted, disjoint `(start, len)` intervals.
+#[inline]
+pub(in crate::hle::d3d12x) fn sparse_reads_cover_page(reads: &[(usize, usize)], at: usize) -> bool {
+    if reads.is_empty() || at == 0 {
+        return false;
+    }
+    let lo = at & !0xFFF;
+    let hi = lo.saturating_add(0x1000);
+    let pos = reads.partition_point(|&(b, n)| b.saturating_add(n) <= lo);
+    reads
+        .get(pos)
+        .is_some_and(|&(b, n)| b <= lo && hi <= b.saturating_add(n))
 }
 
 /// The `HOT_BLOCK` blocks of `pages`, which a look found written, are hot from `(now, frame)` on.

@@ -1721,7 +1721,7 @@ pub(super) use readbacks::{IMM_KEEP_MAX, TrackedWriteGuard, drain_rb_pool, pc_ex
 mod submit;
 use submit::*;
 pub use submit::{place_buffer, forget_buffer};
-pub(super) use submit::{will_write, before_execute, before_execute_with_writes, has_owed_buffers, lock_owed_buffer_lifetime, forget_owed_buffer_locked, pool_heap_bytes, retry_owed_buffers};
+pub(super) use submit::{will_write, before_execute, before_execute_with_writes, has_owed_buffers, lock_owed_buffer_lifetime, forget_owed_buffer_locked, pool_heap_bytes, retry_owed_buffers, log_shutdown_telemetry};
 
 mod metrics;
 use metrics::*;
