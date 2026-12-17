@@ -143,7 +143,7 @@ fn history_prefix(reader: impl BufRead, cutoff: HistoryCutoff) -> Result<History
                     }
                 }
             }
-            ["build", _, _, _, _, _, _] => {}
+            ["build", _, _, _, _, _, _] | ["build", _, _, _, _, _, _, _, _, _, _] => {}
             ["present", n] => {
                 let n = n.parse::<u64>().map_err(|_| invalid())?;
                 match cutoff {

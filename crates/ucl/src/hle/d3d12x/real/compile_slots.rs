@@ -1180,6 +1180,18 @@ pub(super) fn should_bail_for_warm_cutoff(cached: bool) -> bool {
     )
 }
 
+thread_local! {
+    /// True when the most recent `driver_compile_identified_*` call on this thread bailed out
+    /// before invoking the driver due to warm-mode cutoff (`E_ABORT`, `0 ms` in driver).
+    static LAST_COMPILE_CUTOFF_CANCELLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the most recent `driver_compile_identified_*` call on this thread was cancelled
+/// pre-driver by warm-mode cutoff (as opposed to an actual driver refusal).
+pub(super) fn last_compile_cancelled_by_cutoff() -> bool {
+    LAST_COMPILE_CUTOFF_CANCELLED.with(std::cell::Cell::get)
+}
+
 /// A timed driver compile with the console record's hash (`fnv64` of the shader container, as in
 /// `[SHADER]` lines and `ucl shaders --measure-pso`) and whether a driver blob was supplied.
 /// Also returns the time spent in the driver alone (not waiting for a slot).
@@ -1192,7 +1204,7 @@ pub(super) fn driver_compile_identified<R>(
     cached: bool,
     build: impl FnOnce() -> R,
 ) -> (R, std::time::Duration) {
-    driver_compile_identified_inner(kind, bytes, gate, record, cached, false, || unreachable!(), build)
+    driver_compile_identified_inner(kind, bytes, gate, record, cached, || false, || unreachable!(), |_| None, build)
 }
 
 /// Production `HRESULT` driver compile wrapper that honors warm-mode cutoff before acquiring a
@@ -1211,8 +1223,9 @@ pub(super) fn driver_compile_identified_hr(
         gate,
         record,
         cached,
-        true,
+        || should_bail_for_warm_cutoff(cached),
         || crate::util::E_ABORT,
+        |hr| Some(*hr >= 0),
         build,
     )
 }
@@ -1224,11 +1237,14 @@ fn driver_compile_identified_inner<R>(
     gate: bool,
     record: Option<u64>,
     cached: bool,
-    allow_cutoff_bail: bool,
+    should_bail: impl Fn() -> bool,
     on_bail: impl FnOnce() -> R,
+    succeeded_of: impl FnOnce(&R) -> Option<bool>,
     build: impl FnOnce() -> R,
 ) -> (R, std::time::Duration) {
-    if allow_cutoff_bail && should_bail_for_warm_cutoff(cached) {
+    LAST_COMPILE_CUTOFF_CANCELLED.with(|c| c.set(false));
+    if should_bail() {
+        LAST_COMPILE_CUTOFF_CANCELLED.with(|c| c.set(true));
         return (on_bail(), std::time::Duration::ZERO);
     }
     let huge_bytes = huge_pso_bytes();
@@ -1263,20 +1279,22 @@ fn driver_compile_identified_inner<R>(
                 super::super::pso_async::build_is_wanted,
                 super::super::pso_async::build_is_ahead,
                 super::super::pso_async::build_yields_to_urgent,
-                || allow_cutoff_bail && should_bail_for_warm_cutoff(cached),
+                || should_bail(),
             ) else {
                 super::super::pso_async::note_driver_slot_exit(0);
                 drop(gate_stall);
+                LAST_COMPILE_CUTOFF_CANCELLED.with(|c| c.set(true));
                 return (on_bail(), std::time::Duration::ZERO);
             };
             Some(guard)
         } else {
             let Some(guard) = try_huge_compile_turn(
                 bytes,
-                || allow_cutoff_bail && should_bail_for_warm_cutoff(cached),
+                || should_bail(),
             ) else {
                 super::super::pso_async::note_driver_slot_exit(0);
                 drop(gate_stall);
+                LAST_COMPILE_CUTOFF_CANCELLED.with(|c| c.set(true));
                 return (on_bail(), std::time::Duration::ZERO);
             };
             Some(guard)
@@ -1314,9 +1332,15 @@ fn driver_compile_identified_inner<R>(
     drop(_active);
     let took = started.elapsed();
     super::super::pso_async::note_build_completion();
-    super::super::pso_manifest::note(super::super::pso_manifest::Event::Build {
-        kind, bytes, record, cached, driver_ms: took.as_millis(), waited_ms: waited.as_millis(),
-    });
+    super::super::pso_manifest::note_driver_build(
+        kind,
+        bytes,
+        record,
+        cached,
+        took.as_millis(),
+        waited.as_millis(),
+        succeeded_of(&r),
+    );
     if let Some(adm) = admission {
         if waited >= std::time::Duration::from_millis(500)
             || took >= std::time::Duration::from_secs(1)
@@ -1737,5 +1761,43 @@ mod warm_cutoff_tests {
         assert_eq!(slots.wanted_waiting.load(Ordering::Acquire), 0);
         assert_eq!(slots.blocked_waiting.load(Ordering::Acquire), 0);
         drop(held);
+    }
+
+    #[test]
+    fn pre_driver_cutoff_bail_marks_thread_local_cancelled_and_skips_driver_call() {
+        let mut driver_called = false;
+        let (hr, took) = driver_compile_identified_inner(
+            "compute",
+            512 << 10,
+            false,
+            Some(0x1234),
+            false,
+            || true,
+            || crate::util::E_ABORT,
+            |r| Some(*r >= 0),
+            || {
+                driver_called = true;
+                crate::util::S_OK
+            },
+        );
+        assert_eq!(hr, crate::util::E_ABORT);
+        assert!(took.is_zero());
+        assert!(!driver_called, "cutoff cancellation must bail before entering driver");
+        assert!(last_compile_cancelled_by_cutoff());
+
+        // Subsequent non-bailed driver compile clears the thread-local flag even if it fails.
+        let (hr2, _) = driver_compile_identified_inner(
+            "compute",
+            64,
+            false,
+            Some(0x5678),
+            false,
+            || false,
+            || crate::util::E_ABORT,
+            |r| Some(*r >= 0),
+            || crate::util::E_INVALIDARG,
+        );
+        assert_eq!(hr2, crate::util::E_INVALIDARG);
+        assert!(!last_compile_cancelled_by_cutoff());
     }
 }

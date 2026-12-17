@@ -210,7 +210,9 @@ pub(super) fn compute_blob_key_for_gen(
 }
 
 pub(super) fn compute_blob(key: (u64, usize, i32)) -> Option<std::sync::Arc<Vec<u8>>> {
-    COMPUTE_BLOBS.get(key)
+    let hit = COMPUTE_BLOBS.get(key);
+    super::super::pso_manifest::note_ram_lookup(key.0, hit.is_some());
+    hit
 }
 
 pub(super) fn has_compute_blob(key: (u64, usize, i32)) -> bool {
@@ -223,6 +225,7 @@ fn forget_compute_blob(key: (u64, usize, i32)) {
 }
 
 pub(super) fn forget_compute_blob_if(key: (u64, usize, i32), expected: &std::sync::Arc<Vec<u8>>) -> bool {
+    super::super::pso_manifest::note_blob_refused(super::super::pso_manifest::BuildMissReason::RefusedOther, false);
     COMPUTE_BLOBS.forget_if(key, expected)
 }
 
@@ -281,6 +284,7 @@ pub(super) fn keep_driver_blob_at<K: Copy + Eq + std::hash::Hash>(
     let memory = !preparing && (dxil_len >= COMPUTE_BLOB_MIN_DXIL || driver_cache::keep_fixtures());
     let to_disk = disk.is_some() && driver_cache::worth_keeping(took, min);
     if !(memory || to_disk) || !cache.reserve(key) {
+        super::super::pso_manifest::note_store_outcome(super::super::pso_manifest::BuildStoreOutcome::Skipped);
         return None;
     }
     let mut keep_turn = disk.filter(|_| to_disk).and_then(|path| driver_cache::KeepTurn::new(path, took, min));
@@ -289,6 +293,7 @@ pub(super) fn keep_driver_blob_at<K: Copy + Eq + std::hash::Hash>(
             turn.record_capture_failed();
         }
         cache.finish(key, None, limit, false);
+        super::super::pso_manifest::note_store_outcome(super::super::pso_manifest::BuildStoreOutcome::Err);
         return None;
     };
     let blob = std::sync::Arc::new(bytes);
@@ -297,6 +302,16 @@ pub(super) fn keep_driver_blob_at<K: Copy + Eq + std::hash::Hash>(
     let persisted = keep_turn.as_mut().is_some_and(|turn| turn.store(&blob));
     // (a blob for the disk only still releases the key, and marks it persisted when written)
     cache.finish(key, memory.then(|| blob.clone()), limit, persisted);
+    let outcome = if persisted {
+        super::super::pso_manifest::BuildStoreOutcome::Stored
+    } else if keep_turn.is_some() {
+        super::super::pso_manifest::BuildStoreOutcome::Err
+    } else if memory {
+        super::super::pso_manifest::BuildStoreOutcome::StoredMem
+    } else {
+        super::super::pso_manifest::BuildStoreOutcome::Skipped
+    };
+    super::super::pso_manifest::note_store_outcome(outcome);
     Some(blob)
 }
 
@@ -308,10 +323,13 @@ pub(super) static GRAPHICS_BLOBS: DriverBlobs<(u64, usize, usize)> = DriverBlobs
 pub(super) const GRAPHICS_BLOBS_MAX: usize = 256 << 20;
 
 pub(super) fn graphics_blob(key: (u64, usize, usize)) -> Option<std::sync::Arc<Vec<u8>>> {
-    GRAPHICS_BLOBS.get(key)
+    let hit = GRAPHICS_BLOBS.get(key);
+    super::super::pso_manifest::note_ram_lookup(key.0, hit.is_some());
+    hit
 }
 
 pub(super) fn forget_graphics_blob_if(key: (u64, usize, usize), expected: &std::sync::Arc<Vec<u8>>) -> bool {
+    super::super::pso_manifest::note_blob_refused(super::super::pso_manifest::BuildMissReason::RefusedOther, false);
     GRAPHICS_BLOBS.forget_if(key, expected)
 }
 

@@ -51,6 +51,8 @@ static R1_WHOLE_TAIL_CALLS: AtomicU64 = AtomicU64::new(0);
 static PIECES_RELEASED: AtomicU64 = AtomicU64::new(0);
 /// retained `whole_code` DXIL heap bytes freed once `whole` settled (`UCL_SPLIT_RELEASE_PIECES=1`)
 static WHOLE_CODE_FREED_BYTES: AtomicU64 = AtomicU64::new(0);
+/// deferred whole-form/piece compiles cancelled pre-driver by warm-mode cutoff (`E_ABORT`, `0 ms`)
+static WHOLE_CUTOFF_CANCELLED: AtomicU64 = AtomicU64::new(0);
 
 pub(super) type TailPieces = Arc<Vec<ID3D12PipelineState>>;
 
@@ -220,7 +222,12 @@ fn counts_snapshot() -> [u64; 29] {
     ]
 }
 
+#[cfg(test)]
 fn format_counts_line(now: &[u64; 29]) -> String {
+    format_counts_line_with_cancelled(now, 0)
+}
+
+fn format_counts_line_with_cancelled(now: &[u64; 29], cutoff_cancelled: u64) -> String {
     let mut line = format!(
         "compute split: {} programs split, {} pieces built, {} chained dispatches issued in {} slabs, {} whole fast-path ({} direct, {} indirect); indirect {} ({} pieces, {} with-whole, {} r1-whole-tail, {} shrunk, {} shrunk-scaled); scratch {} MiB ({} live bufs, most {}, largest dispatch {} in one slab), retired {} MiB (most {}), shrunk {}, shrunk-without-whole {}, {} creates ({:.1} ms total, longest {} ms)",
         now[0], now[1], now[2], now[3],
@@ -243,15 +250,20 @@ fn format_counts_line(now: &[u64; 29]) -> String {
             now[25], now[26], now[27], now[28],
         );
     }
+    if cutoff_cancelled != 0 {
+        use std::fmt::Write;
+        let _ = write!(&mut line, "; cutoff_cancelled {cutoff_cancelled}");
+    }
     line
 }
 
 /// (only when a count changed since the last line: called every 10 s in every run)
 pub(crate) fn log_counts() {
-    static LAST: Mutex<[u64; 29]> = Mutex::new([0; 29]);
+    static LAST: Mutex<([u64; 29], u64)> = Mutex::new(([0; 29], 0));
     let now = counts_snapshot();
-    if std::mem::replace(&mut *LAST.lock().unwrap(), now) != now {
-        crate::xlog_info!("{}", format_counts_line(&now));
+    let cancelled = WHOLE_CUTOFF_CANCELLED.load(Ordering::Relaxed);
+    if std::mem::replace(&mut *LAST.lock().unwrap(), (now, cancelled)) != (now, cancelled) {
+        crate::xlog_info!("{}", format_counts_line_with_cancelled(&now, cancelled));
     }
     log_indirect_stats();
 }
@@ -476,23 +488,68 @@ struct PipelineBuilder {
     scope: driver_cache::DriverCacheScope,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PipelineFailureKind {
+    /// Cancelled before invoking the driver by warm-mode cutoff (`E_ABORT`, `0 ms` in driver).
+    CutoffCancelled,
+    /// Driver actually rejected pipeline creation.
+    DriverRefused,
+}
+
+fn classify_pipeline_failure(
+    hr: HRESULT,
+    in_driver: std::time::Duration,
+    cutoff_active: bool,
+    bailing_before_driver: bool,
+) -> Option<PipelineFailureKind> {
+    if hr >= 0 {
+        return None;
+    }
+    if hr == crate::util::E_ABORT
+        && (bailing_before_driver || (cutoff_active && in_driver.is_zero()))
+    {
+        Some(PipelineFailureKind::CutoffCancelled)
+    } else {
+        Some(PipelineFailureKind::DriverRefused)
+    }
+}
+
 impl PipelineBuilder {
     unsafe fn pipeline(&self, dxil: &[u8], iid: &GUID) -> Result<(ID3D12PipelineState, std::time::Duration, bool), HRESULT> {
         let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC { NodeMask: self.node, Flags: self.flags, ..Default::default() };
         let mut raw = std::ptr::null_mut();
         let (hr, in_driver, reused) = compute_container_scoped(self.device.as_raw(), self.create, &desc, self.signature.as_raw(),
             dxil, &self.samplers, self.record, iid, &mut raw, self.mode, self.scope);
-        // (as `translated_compute_pso_once` logs a huge whole program the driver refuses)
-        if hr < 0 && dxil.len() >= huge_pso_bytes() {
-            let root = driver_cache::ChainRoot::DirectConstants;
-            crate::xlog_warn!(
-                "D3D12.X: the driver refused a dispatch chain's compute PSO of record {:016x} ({} B DXIL, driver cache {}) with {hr:#x} after {} ms in the driver",
-                self.record,
-                dxil.len(),
-                driver_cache::scoped_name_for_chain_root_node(dxil, self.flags.0, root, &self.samplers, self.node, self.scope)
-                    .unwrap_or_else(|| "<unscoped>".to_string()),
-                in_driver.as_millis()
-            );
+        // Mirror `compute_pso.rs:95`: pre-driver warm-cutoff `E_ABORT` cancellation (`0 ms` in
+        // driver) must not be logged or attributed as a driver refusal.
+        match classify_pipeline_failure(
+            hr,
+            in_driver,
+            super::super::pso_async::is_warm_cutoff(),
+            last_compile_cancelled_by_cutoff(),
+        ) {
+            Some(PipelineFailureKind::CutoffCancelled) => {
+                let n = WHOLE_CUTOFF_CANCELLED.fetch_add(1, Ordering::Relaxed) + 1;
+                if n <= 4 || n.is_power_of_two() {
+                    crate::xlog_info!(
+                        "D3D12.X: cancelled deferred dispatch chain compute PSO build of record {:016x} ({} B DXIL) before driver (warm cutoff, #{n})",
+                        self.record,
+                        dxil.len()
+                    );
+                }
+            }
+            Some(PipelineFailureKind::DriverRefused) if dxil.len() >= huge_pso_bytes() => {
+                let root = driver_cache::ChainRoot::DirectConstants;
+                crate::xlog_warn!(
+                    "D3D12.X: the driver refused a dispatch chain's compute PSO of record {:016x} ({} B DXIL, driver cache {}) with {hr:#x} after {} ms in the driver",
+                    self.record,
+                    dxil.len(),
+                    driver_cache::scoped_name_for_chain_root_node(dxil, self.flags.0, root, &self.samplers, self.node, self.scope)
+                        .unwrap_or_else(|| "<unscoped>".to_string()),
+                    in_driver.as_millis()
+                );
+            }
+            Some(PipelineFailureKind::DriverRefused) | None => {}
         }
         if hr >= 0 && !raw.is_null() {
             note_live_pso(raw as usize, NativePsoKind::SplitPiece, dxil.len());
@@ -749,7 +806,15 @@ impl Chain {
                 built
             }
         };
-        result.map_err(|hr| if hr == crate::util::E_OUTOFMEMORY { "whole compute pipeline: out of memory".into() } else { format!("whole compute pipeline ({hr:#x})") })
+        result.map_err(|hr| {
+            if hr == crate::util::E_OUTOFMEMORY {
+                "whole compute pipeline: out of memory".into()
+            } else if hr == crate::util::E_ABORT && super::super::pso_async::is_warm_cutoff() {
+                "whole compute pipeline: cancelled before driver (warm cutoff)".into()
+            } else {
+                format!("whole compute pipeline ({hr:#x})")
+            }
+        })
     }
 }
 
@@ -1209,6 +1274,14 @@ fn queue_whole(chain: &Arc<Chain>) -> bool {
                 // out of memory (`WholeBuild`): no result is kept, and the guard lets a later
                 // dispatch queue it again after `WHOLE_RETRY`
                 Err(_) if guard.job.0.whole.ready().is_none() => drop(guard),
+                Err(_)
+                    if matches!(
+                        guard.job.0.whole.ready(),
+                        Some(Err(hr)) if hr == crate::util::E_ABORT && super::super::pso_async::is_warm_cutoff()
+                    ) =>
+                {
+                    guard.finish();
+                }
                 Err(e) => {
                     crate::xlog_warn!("D3D12.X: the whole form of a split compute program was not built ({e}): its indirect dispatches stay left out");
                     guard.finish();
@@ -2547,5 +2620,39 @@ mod tests_hotpath {
             assert_eq!(fake.uav_calls.load(Ordering::SeqCst), 1);
             assert_eq!(fake.const_calls.load(Ordering::SeqCst), 1);
         }
+    }
+
+    #[test]
+    fn classify_pipeline_failure_distinguishes_pre_driver_cutoff_cancel_from_driver_refusal() {
+        use std::time::Duration;
+        assert_eq!(classify_pipeline_failure(S_OK, Duration::ZERO, true, true), None);
+        assert_eq!(
+            classify_pipeline_failure(crate::util::E_ABORT, Duration::ZERO, true, true),
+            Some(PipelineFailureKind::CutoffCancelled)
+        );
+        assert_eq!(
+            classify_pipeline_failure(crate::util::E_ABORT, Duration::ZERO, true, false),
+            Some(PipelineFailureKind::CutoffCancelled)
+        );
+        assert_eq!(
+            classify_pipeline_failure(crate::util::E_ABORT, Duration::ZERO, false, true),
+            Some(PipelineFailureKind::CutoffCancelled)
+        );
+        // Real driver failure with non-zero driver time or non-cutoff E_ABORT stays DriverRefused.
+        assert_eq!(
+            classify_pipeline_failure(crate::util::E_ABORT, Duration::from_millis(5), true, false),
+            Some(PipelineFailureKind::DriverRefused)
+        );
+        assert_eq!(
+            classify_pipeline_failure(crate::util::E_ABORT, Duration::ZERO, false, false),
+            Some(PipelineFailureKind::DriverRefused)
+        );
+        assert_eq!(
+            classify_pipeline_failure(crate::util::E_OUTOFMEMORY, Duration::ZERO, true, false),
+            Some(PipelineFailureKind::DriverRefused)
+        );
+        let snap = [0u64; 29];
+        assert!(!format_counts_line_with_cancelled(&snap, 0).contains("cutoff_cancelled"));
+        assert!(format_counts_line_with_cancelled(&snap, 3).ends_with("; cutoff_cancelled 3"));
     }
 }

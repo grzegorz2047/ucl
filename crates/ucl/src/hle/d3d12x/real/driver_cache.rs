@@ -855,13 +855,55 @@ pub fn path_for(dxil: &[u8], flags: i32, chained: bool, scope: DriverCacheScope)
     path_for_root(dxil, flags, chained, &[], scope)
 }
 
+fn manifest_key_of_name(name: &str) -> u64 {
+    crate::gpu::shader::fnv64(name.as_bytes())
+}
+
+fn manifest_key_of_path(p: &Path) -> u64 {
+    p.file_name().map_or(0, |n| crate::gpu::shader::fnv64(n.to_string_lossy().as_bytes()))
+}
+
+fn manifest_refusal_reason(hr: crate::util::HRESULT) -> super::super::pso_manifest::BuildMissReason {
+    use super::super::pso_manifest::BuildMissReason;
+    match BlobRefusalBucket::from_hr(hr) {
+        BlobRefusalBucket::InvalidArg => BuildMissReason::RefusedInvalidArg,
+        BlobRefusalBucket::AdapterNotFound => BuildMissReason::RefusedAdapter,
+        BlobRefusalBucket::DriverVersionMismatch => BuildMissReason::RefusedVersion,
+        BlobRefusalBucket::Other => BuildMissReason::RefusedOther,
+    }
+}
+
+fn note_manifest_disk_path(name: Option<&str>, scope: DriverCacheScope) {
+    use super::super::pso_manifest::{self, BuildMissReason};
+    if !pso_manifest::enabled() {
+        return;
+    }
+    let key = name.map(manifest_key_of_name);
+    let unavailable = if !enabled() {
+        Some(BuildMissReason::DiskDisabled)
+    } else if !scope.is_known() {
+        Some(BuildMissReason::ScopeUnknown)
+    } else {
+        None
+    };
+    pso_manifest::note_disk_key(key, unavailable);
+}
+
 pub fn path_for_root(
     dxil: &[u8], flags: i32, chained: bool, samplers: &[StaticSampler], scope: DriverCacheScope,
 ) -> Option<PathBuf> {
     if !enabled() {
+        note_manifest_disk_path(
+            scoped_name_for_root(dxil, flags, chained, samplers, scope).as_deref(),
+            scope,
+        );
         return None;
     }
-    let name = scoped_name_for_root(dxil, flags, chained, samplers, scope)?;
+    let Some(name) = scoped_name_for_root(dxil, flags, chained, samplers, scope) else {
+        note_manifest_disk_path(None, scope);
+        return None;
+    };
+    note_manifest_disk_path(Some(&name), scope);
     Some(crate::gpu::recomp::dxc::cache_dir().join("driver").join(name))
 }
 
@@ -869,9 +911,17 @@ pub fn path_for_root_node(
     dxil: &[u8], flags: i32, chained: bool, samplers: &[StaticSampler], node_mask: u32, scope: DriverCacheScope,
 ) -> Option<PathBuf> {
     if !enabled() {
+        note_manifest_disk_path(
+            scoped_name_for_root_node(dxil, flags, chained, samplers, node_mask, scope).as_deref(),
+            scope,
+        );
         return None;
     }
-    let name = scoped_name_for_root_node(dxil, flags, chained, samplers, node_mask, scope)?;
+    let Some(name) = scoped_name_for_root_node(dxil, flags, chained, samplers, node_mask, scope) else {
+        note_manifest_disk_path(None, scope);
+        return None;
+    };
+    note_manifest_disk_path(Some(&name), scope);
     Some(crate::gpu::recomp::dxc::cache_dir().join("driver").join(name))
 }
 
@@ -879,9 +929,17 @@ pub fn path_for_chain_root_node(
     dxil: &[u8], flags: i32, root: ChainRoot, samplers: &[StaticSampler], node_mask: u32, scope: DriverCacheScope,
 ) -> Option<PathBuf> {
     if !enabled() {
+        note_manifest_disk_path(
+            scoped_name_for_chain_root_node(dxil, flags, root, samplers, node_mask, scope).as_deref(),
+            scope,
+        );
         return None;
     }
-    let name = scoped_name_for_chain_root_node(dxil, flags, root, samplers, node_mask, scope)?;
+    let Some(name) = scoped_name_for_chain_root_node(dxil, flags, root, samplers, node_mask, scope) else {
+        note_manifest_disk_path(None, scope);
+        return None;
+    };
+    note_manifest_disk_path(Some(&name), scope);
     Some(crate::gpu::recomp::dxc::cache_dir().join("driver").join(name))
 }
 
@@ -889,19 +947,30 @@ pub fn path_for_chain_root_node(
 /// disabled or `scope` is `DriverCacheScope::Unknown`.
 pub fn graphics_path_for_scope(key: (u64, usize), scope: DriverCacheScope, windows: u32) -> Option<PathBuf> {
     if !enabled() {
+        let name = graphics_file_hash_for_scope(key, scope, windows).map(|h| graphics_name(h, key.1));
+        note_manifest_disk_path(name.as_deref(), scope);
         return None;
     }
-    let hash = graphics_file_hash_for_scope(key, scope, windows)?;
-    Some(crate::gpu::recomp::dxc::cache_dir().join("driver").join(graphics_name(hash, key.1)))
+    let Some(hash) = graphics_file_hash_for_scope(key, scope, windows) else {
+        note_manifest_disk_path(None, scope);
+        return None;
+    };
+    let name = graphics_name(hash, key.1);
+    note_manifest_disk_path(Some(&name), scope);
+    Some(crate::gpu::recomp::dxc::cache_dir().join("driver").join(name))
 }
 
 /// Scoped graphics disk path when `scoped_hash` already incorporates `scope.digest()` (two-pass
 /// mesh streams). Returns `None` when the disk cache is disabled or `scope` is `Unknown`.
 pub fn graphics_path_with_scope_digest(scoped_hash: u64, bytes: usize, scope: DriverCacheScope) -> Option<PathBuf> {
+    let name = scope.is_known().then(|| graphics_name(scoped_hash, bytes));
     if !enabled() || !scope.is_known() {
+        note_manifest_disk_path(name.as_deref(), scope);
         return None;
     }
-    Some(crate::gpu::recomp::dxc::cache_dir().join("driver").join(graphics_name(scoped_hash, bytes)))
+    let name = name.unwrap();
+    note_manifest_disk_path(Some(&name), scope);
+    Some(crate::gpu::recomp::dxc::cache_dir().join("driver").join(name))
 }
 
 /// The layout of `graphics_file_hash`'s input: a change names every graphics file anew.
@@ -1030,7 +1099,8 @@ pub fn has_blob(p: &Path) -> bool {
     std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file() && m.len() > 0)
 }
 
-pub fn load(p: &Path) -> Option<LoadedBlob> {
+fn load_with_reason(p: &Path) -> Result<LoadedBlob, super::super::pso_manifest::BuildMissReason> {
+    use super::super::pso_manifest::BuildMissReason;
     use windows_sys::Win32::Foundation::GENERIC_READ;
     use windows_sys::Win32::Storage::FileSystem::{
         DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
@@ -1044,23 +1114,59 @@ pub fn load(p: &Path) -> Option<LoadedBlob> {
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(p)
     };
-    let (mut file, invalidatable) = open(GENERIC_READ | DELETE).map(|f| (f, true))
-        .or_else(|_| open(GENERIC_READ).map(|f| (f, false))).ok()?;
+    let (mut file, invalidatable) = match open(GENERIC_READ | DELETE) {
+        Ok(f) => (f, true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Err(BuildMissReason::Absent),
+        Err(_) => match open(GENERIC_READ) {
+            Ok(f) => (f, false),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Err(BuildMissReason::Absent),
+            Err(_) => return Err(BuildMissReason::IoErr),
+        },
+    };
     let mut bytes = Vec::new();
     {
         let _stall = crate::stall::span(crate::stall::StallKind::CacheIo);
-        file.read_to_end(&mut bytes).ok()?;
+        if file.read_to_end(&mut bytes).is_err() {
+            return Err(BuildMissReason::IoErr);
+        }
     }
-    (!bytes.is_empty()).then(|| LoadedBlob { bytes: Arc::new(bytes), file: invalidatable.then_some(file) })
+    if bytes.is_empty() {
+        Err(BuildMissReason::Empty)
+    } else {
+        Ok(LoadedBlob { bytes: Arc::new(bytes), file: invalidatable.then_some(file) })
+    }
+}
+
+#[cfg(test)]
+pub fn load(p: &Path) -> Option<LoadedBlob> {
+    load_with_reason(p).ok()
 }
 
 /// Read a persisted driver blob only when `scope` is known; `DriverCacheScope::Unknown`
 /// always bypasses disk blob import cleanly.
 pub fn load_scoped(p: &Path, scope: DriverCacheScope) -> Option<LoadedBlob> {
+    use super::super::pso_manifest::{self, BuildMissReason};
+    let trace = pso_manifest::enabled();
     if !scope.is_known() {
+        if trace {
+            pso_manifest::note_disk_lookup(manifest_key_of_path(p), Err(BuildMissReason::ScopeUnknown));
+        }
         return None;
     }
-    load(p)
+    match load_with_reason(p) {
+        Ok(blob) => {
+            if trace {
+                pso_manifest::note_disk_lookup(manifest_key_of_path(p), Ok(()));
+            }
+            Some(blob)
+        }
+        Err(reason) => {
+            if trace {
+                pso_manifest::note_disk_lookup(manifest_key_of_path(p), Err(reason));
+            }
+            None
+        }
+    }
 }
 
 fn note_hit() {
@@ -1093,6 +1199,7 @@ pub(super) fn note_result(
         BLOB_TELEMETRY.record_accepted(origin);
         note_hit();
     } else {
+        super::super::pso_manifest::note_blob_refused(manifest_refusal_reason(hr), true);
         BLOB_TELEMETRY.record_refused(origin, hr);
         log_blob_refusal(kind, key_hash, hr, scope, origin);
         note_stale(loaded);
@@ -1108,6 +1215,7 @@ pub(super) fn note_refusal_only(
     key_hash: u64,
     scope: DriverCacheScope,
 ) {
+    super::super::pso_manifest::note_blob_refused(manifest_refusal_reason(hr), true);
     BLOB_TELEMETRY.record_refused(origin, hr);
     log_blob_refusal(kind, key_hash, hr, scope, origin);
 }
