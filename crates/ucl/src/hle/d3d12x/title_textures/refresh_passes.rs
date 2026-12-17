@@ -1,6 +1,115 @@
 //! One refresh: the dirty regions, and the textures they make stale.
 use super::*;
 
+/// Cached per-domain sorted, disjoint half-open `[start, end)` spans keyed independently by
+/// `COARSE_GEN`, `mirrors::shown_gen()`, and `sparse::mapped_gen()`.
+#[derive(Default)]
+struct DomainWatchCache {
+    tex: Option<(u64, Arc<Vec<(usize, usize)>>)>,
+    mirror_place: Option<(u64, Arc<Vec<(usize, usize)>>)>,
+    sparse: Option<(u64, Arc<Vec<(usize, usize)>>)>,
+}
+
+static DOMAIN_WATCH_CACHE: Mutex<DomainWatchCache> = Mutex::new(DomainWatchCache {
+    tex: None,
+    mirror_place: None,
+    sparse: None,
+});
+
+/// Snapshot of sorted, disjoint half-open `[start, end)` 2 MiB coarse spans covering every active
+/// CPU-backed texture's source (`Table::coarse ∪ Table::view_coarse ∪ Table::gpu_view_coarse`),
+/// cached by `COARSE_GEN` so steady-state submits never acquire `TEXTURES.lock()`.
+pub(super) fn cached_texture_spans() -> Arc<Vec<(usize, usize)>> {
+    if CPU_TEXTURES_LEN.load(Ordering::Acquire) == 0 {
+        static EMPTY: std::sync::OnceLock<Arc<Vec<(usize, usize)>>> = std::sync::OnceLock::new();
+        return Arc::clone(EMPTY.get_or_init(|| Arc::new(Vec::new())));
+    }
+    let cur_gen = COARSE_GEN.load(Ordering::Acquire);
+    if let Some(hit) = DOMAIN_WATCH_CACHE
+        .lock()
+        .unwrap()
+        .tex
+        .as_ref()
+        .filter(|(g, _)| *g == cur_gen)
+        .map(|(_, s)| Arc::clone(s))
+    {
+        return hit;
+    }
+    let (mut blocks, gen_under_lock) = {
+        let t = TEXTURES.lock().unwrap();
+        let g = COARSE_GEN.load(Ordering::Acquire);
+        let mut blocks: Vec<usize> =
+            Vec::with_capacity(t.coarse.len() + t.view_coarse.len() + t.gpu_view_coarse.len());
+        blocks.extend(t.coarse.keys().copied());
+        blocks.extend(t.view_coarse.keys().copied());
+        blocks.extend(t.gpu_view_coarse.keys().copied());
+        (blocks, g)
+    };
+    blocks.sort_unstable();
+    blocks.dedup();
+    let merged = Arc::new(merge_touching_spans(
+        blocks
+            .into_iter()
+            .map(|b| (b << SRC_COARSE_SHIFT, (b + 1) << SRC_COARSE_SHIFT)),
+    ));
+    let mut cache = DOMAIN_WATCH_CACHE.lock().unwrap();
+    if cache.tex.as_ref().is_none_or(|(g, _)| *g < gen_under_lock) {
+        cache.tex = Some((gen_under_lock, Arc::clone(&merged)));
+    }
+    merged
+}
+
+/// Snapshot of sorted, disjoint half-open `[start, end)` 2 MiB mirror place spans
+/// (`mirrors::shown_blocks()`), cached by `mirrors::shown_gen()`.
+pub(super) fn cached_mirror_place_spans() -> Arc<Vec<(usize, usize)>> {
+    if !crate::hle::kernelx::mirrors::any_mapped() {
+        static EMPTY: std::sync::OnceLock<Arc<Vec<(usize, usize)>>> = std::sync::OnceLock::new();
+        return Arc::clone(EMPTY.get_or_init(|| Arc::new(Vec::new())));
+    }
+    let cur_gen = crate::hle::kernelx::mirrors::shown_gen();
+    if let Some(hit) = DOMAIN_WATCH_CACHE
+        .lock()
+        .unwrap()
+        .mirror_place
+        .as_ref()
+        .filter(|(g, _)| *g == cur_gen)
+        .map(|(_, s)| Arc::clone(s))
+    {
+        return hit;
+    }
+    let merged = Arc::new(merge_touching_spans(
+        crate::hle::kernelx::mirrors::shown_blocks(),
+    ));
+    let mut cache = DOMAIN_WATCH_CACHE.lock().unwrap();
+    if cache.mirror_place.as_ref().is_none_or(|(g, _)| *g < cur_gen) {
+        cache.mirror_place = Some((cur_gen, Arc::clone(&merged)));
+    }
+    merged
+}
+
+/// Snapshot of sorted, disjoint half-open `[start, end)` mapped sparse CPU spans
+/// (`sparse::mapped_ranges()`), cached by `sparse::mapped_gen()`. Used by clean-upload cooling
+/// to ensure blocks overlapping sparse buffers are never cooled.
+pub(super) fn cached_sparse_spans() -> Arc<Vec<(usize, usize)>> {
+    let cur_gen = super::super::sparse::mapped_gen();
+    if let Some(hit) = DOMAIN_WATCH_CACHE
+        .lock()
+        .unwrap()
+        .sparse
+        .as_ref()
+        .filter(|(g, _)| *g == cur_gen)
+        .map(|(_, s)| Arc::clone(s))
+    {
+        return hit;
+    }
+    let merged = Arc::new(merge_touching_spans(super::super::sparse::mapped_ranges()));
+    let mut cache = DOMAIN_WATCH_CACHE.lock().unwrap();
+    if cache.sparse.as_ref().is_none_or(|(g, _)| *g < cur_gen) {
+        cache.sparse = Some((cur_gen, Arc::clone(&merged)));
+    }
+    merged
+}
+
 thread_local! {
     /// Reusable candidate resource-handle buffer for `refresh_parts`, avoiding a per-submit
     /// `BTreeSet` heap allocation when scanning `TEXTURES`.
