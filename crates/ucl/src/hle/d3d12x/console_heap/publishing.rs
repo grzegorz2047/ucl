@@ -15,7 +15,7 @@ unsafe fn snapshot_single_slot(
     uav: bool,
 ) -> Option<(
     ID3D12Device,
-    (ID3D12DescriptorHeap, Option<std::sync::Arc<own::Page>>),
+    (ID3D12DescriptorHeap, Option<std::sync::Arc<cpu_pages::Page>>),
     PublishLease,
     u64,
     u32,

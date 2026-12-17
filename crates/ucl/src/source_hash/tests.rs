@@ -254,8 +254,6 @@ const NON_TRANSLATOR_RECOMP_SOURCES: &[&str] = &[
     "src/gpu/recomp/partition.rs",
     "src/gpu/recomp/ps_masks.rs",
     "src/gpu/recomp/pso.rs",
-    "src/gpu/recomp/pso/compile_time_bench.rs",
-    "src/gpu/recomp/pso/offline_cold_profile.rs",
     "src/gpu/recomp/runner.rs",
 ];
 

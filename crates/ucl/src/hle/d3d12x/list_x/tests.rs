@@ -6,7 +6,7 @@ mod bound_views;
 mod depth_uav_retention;
 mod draw_state;
 mod generations;
-mod put_off;
+mod deferred_dispatches;
 mod queries;
 mod recorded_writes;
 mod recording;

@@ -189,4 +189,4 @@ pub(super) unsafe extern "system" fn mem_heap_release(this: *mut c_void) -> u32 
 }
 
 #[cfg(test)]
-mod heap_release_order_tests;
+mod release_order_tests;

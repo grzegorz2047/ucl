@@ -351,7 +351,7 @@ pub fn present_blit_point_ps() -> Result<Vec<u8>, String> {
     present_blit_ps_with_sampler(1)
 }
 
-/// 64-byte chunk scatter compute shader for `scatter.rs`:
+/// 64-byte chunk scatter compute shader for `scatter_upload.rs`:
 /// `b0` (`uint chunks`), `t0` (`places`), `t1` (`bytes`), `u0` (`window`), `[numthreads(64, 1, 1)]`.
 pub fn scatter_cs() -> Result<Vec<u8>, String> {
     let mut s = Shader::new(Stage::Compute, (6, 6));
@@ -1943,7 +1943,7 @@ mod tests {
             return;
         };
         let builtin_cs = scatter_cs().expect("built-in scatter_cs");
-        let hlsl_cs = compile_fxc_dynamic(super::super::scatter::PROGRAM, "cs_5_0")
+        let hlsl_cs = compile_fxc_dynamic(super::super::scatter_upload::PROGRAM, "cs_5_0")
             .expect("FXC compile scatter HLSL");
 
         // 67 chunks spans two 64-thread groups (`Dispatch(2, 1, 1)`) and exercises the `i < chunks` tail guard.

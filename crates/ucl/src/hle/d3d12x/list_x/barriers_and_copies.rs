@@ -912,7 +912,7 @@ unsafe fn resolve_scoped_uav_outcome(res: usize) -> ScopedUavOutcome {
 /// barrier for pure non-UAV texture transitions and scopes known-unaliased texture UAV-to-UAV
 /// barriers.
 pub(in crate::hle::d3d12x) unsafe extern "system" fn uav_barrier_x(this: *mut c_void, n: u32, barriers: *const c_void) {
-    let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ListBarrier);
+    let _t = crate::hle::api_cost::time_if(super::super::write_watch_stats::deep(), crate::hle::api_cost::Call::ListBarrier);
     let ty = tracked_list_type(this).unwrap_or_else(|| list_type(this));
     let direct = ty == D3D12_COMMAND_LIST_TYPE_DIRECT;
     let is_copy = ty == D3D12_COMMAND_LIST_TYPE_COPY;
@@ -1350,7 +1350,7 @@ unsafe fn flush_barrier(list: *mut c_void, origin: super::super::barrier_stats::
 /// barrier for everything (or compute flush barrier on compute queues) so distinct console buffers
 /// and committed/title-heap textures outside `placements::REGISTRY` are never missed.
 pub(in crate::hle::d3d12x) unsafe extern "system" fn flush_cache_range_x(this: *mut c_void, flags: u32, wait: u32, _va: u64, bytes: u64) {
-    let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ListBarrier);
+    let _t = crate::hle::api_cost::time_if(super::super::write_watch_stats::deep(), crate::hle::api_cost::Call::ListBarrier);
     if (flags != 0 || wait != 0) && bytes != 0 {
         flush_barrier(this, super::super::barrier_stats::UavNullOrigin::FlushRange);
     }
@@ -1358,7 +1358,7 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn flush_cache_range_x(this: *
 
 /// command list #67 (newer layout: #69) FlushPipelineX(flags, address, bytes)
 pub(in crate::hle::d3d12x) unsafe extern "system" fn flush_pipeline_x(this: *mut c_void, _flags: u32, _va: u64, _bytes: u64) {
-    let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ListBarrier);
+    let _t = crate::hle::api_cost::time_if(super::super::write_watch_stats::deep(), crate::hle::api_cost::Call::ListBarrier);
     flush_barrier(this, super::super::barrier_stats::UavNullOrigin::FlushPipe);
 }
 
@@ -1912,7 +1912,7 @@ unsafe fn resource_barrier_x_inner(
 ) -> BarrierExecResult {
     super::super::submit_markers::note_op(this, super::super::submit_markers::OpKind::Barrier);
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailBarrier);
-    let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ListBarrier);
+    let _t = crate::hle::api_cost::time_if(super::super::write_watch_stats::deep(), crate::hle::api_cost::Call::ListBarrier);
     static N: AtomicU64 = AtomicU64::new(0);
     if (barriers.is_null() || n == 0)
         && enhanced_slot146_global.is_none()
@@ -3473,7 +3473,7 @@ unsafe fn is_buffer(res: usize) -> bool {
 /// DMA list #9 Close: as on the PC; a failure is logged (the title stops on it)
 pub(in crate::hle::d3d12x) unsafe extern "system" fn dma_close_x(this: *mut c_void) -> i32 {
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailListLifecycle);
-    let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ListLifecycle);
+    let _t = crate::hle::api_cost::time_if(super::super::write_watch_stats::deep(), crate::hle::api_cost::Call::ListLifecycle);
     super::super::submit_markers::end_list(this);
     let ext = *(this as *const usize);
     let hr = pc::<unsafe extern "system" fn(*mut c_void) -> i32>(this, 9)(this);
@@ -3527,7 +3527,7 @@ pub(super) fn note_gpu_write(what: &str, va: usize, n: u64) {
 pub(in crate::hle::d3d12x) unsafe extern "system" fn copy_buffer_region_x(this: *mut c_void, dst: usize, dst_off: u64, src: usize, src_off: u64, n: u64) {
     super::super::submit_markers::note_op(this, super::super::submit_markers::OpKind::Copy);
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailCopy);
-    let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ListCopy);
+    let _t = crate::hle::api_cost::time_if(super::super::write_watch_stats::deep(), crate::hle::api_cost::Call::ListCopy);
     let _c = super::super::capture::op(this, || {
         use super::super::capture as c;
         Some(c::Op::Copy { kind: "buffer_region", dst: c::buffer(dst, dst_off), src: c::buffer(src, src_off), at: [0; 3], bx: None, bytes: Some(n), refused: false })
@@ -3856,7 +3856,7 @@ pub(super) const fn has_dsv_clear_flags(flags: u32) -> bool {
 pub(in crate::hle::d3d12x) unsafe extern "system" fn copy_texture_region_x(this: *mut c_void, dst: *const D3D12_TEXTURE_COPY_LOCATION, x: u32, y: u32, z: u32, src: *const D3D12_TEXTURE_COPY_LOCATION, bx: *const D3D12_BOX) {
     super::super::submit_markers::note_op(this, super::super::submit_markers::OpKind::Copy);
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailCopy);
-    let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ListCopy);
+    let _t = crate::hle::api_cost::time_if(super::super::write_watch_stats::deep(), crate::hle::api_cost::Call::ListCopy);
     let bx_ref = bx.as_ref();
     let (self_copy, self_sub) = match (dst.as_ref(), src.as_ref()) {
         (Some(d), Some(s)) => {
@@ -4062,7 +4062,7 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn clear_depth_stencil_x(this:
         return;
     }
     super::super::submit_markers::note_op(this, super::super::submit_markers::OpKind::Clear);
-    let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ListCopy);
+    let _t = crate::hle::api_cost::time_if(super::super::write_watch_stats::deep(), crate::hle::api_cost::Call::ListCopy);
     let _c = super::super::capture::op(this, || Some(super::super::capture::clear("dsv", dsv as u64, None, [depth.to_bits(), stencil as u32, 0, 0], flags, n)));
     if super::super::present::trace_frame() {
         static N: AtomicU64 = AtomicU64::new(0);
@@ -4155,7 +4155,7 @@ pub(in crate::hle::d3d12x) fn uav_clear_target(
 unsafe fn clear_uav(this: *mut c_void, slot: usize, gpu: u64, cpu: u64, res: usize, values: *const c_void, n: u32, rects: *const windows::Win32::Foundation::RECT) {
     super::super::submit_markers::note_op(this, super::super::submit_markers::OpKind::Clear);
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailCopy);
-    let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ListCopy);
+    let _t = crate::hle::api_cost::time_if(super::super::write_watch_stats::deep(), crate::hle::api_cost::Call::ListCopy);
     let raw_values = values.cast::<[u32; 4]>().as_ref().copied();
     let is_float = slot == PC_CLEAR_UAV_FLOAT;
     let capture = super::super::capture::op(this, || {
@@ -4233,7 +4233,7 @@ unsafe fn trace_resolve(what: &str, dst: usize, src: usize, format: i32, extra: 
 pub(in crate::hle::d3d12x) unsafe extern "system" fn resolve_subresource_x(this: *mut c_void, dst: usize, dst_sub: u32, src: usize, src_sub: u32, format: i32) {
     super::super::submit_markers::note_op(this, super::super::submit_markers::OpKind::Resolve);
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailCopy);
-    let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ListCopy);
+    let _t = crate::hle::api_cost::time_if(super::super::write_watch_stats::deep(), crate::hle::api_cost::Call::ListCopy);
     let _c = super::super::capture::op(this, || {
         use super::super::capture as c;
         Some(c::Op::Resolve { dst: c::describe(dst), dst_sub, src: c::describe(src), src_sub, format, region: None })
@@ -4254,7 +4254,7 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn resolve_subresource_x(this:
 pub(in crate::hle::d3d12x) unsafe extern "system" fn resolve_subresource_region_x(this: *mut c_void, dst: usize, dst_sub: u32, x: u32, y: u32, src: usize, src_sub: u32, rect: *const windows::Win32::Foundation::RECT, format: i32, mode: i32) {
     super::super::submit_markers::note_op(this, super::super::submit_markers::OpKind::Resolve);
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailCopy);
-    let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ListCopy);
+    let _t = crate::hle::api_cost::time_if(super::super::write_watch_stats::deep(), crate::hle::api_cost::Call::ListCopy);
     let _c = super::super::capture::op(this, || {
         use super::super::capture as c;
         let r = rect.as_ref().map(|r| [r.left, r.top, r.right, r.bottom]);
@@ -4277,7 +4277,7 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn resolve_subresource_region_
 pub(in crate::hle::d3d12x) unsafe extern "system" fn copy_resource_x(this: *mut c_void, dst: usize, src: usize) {
     super::super::submit_markers::note_op(this, super::super::submit_markers::OpKind::Copy);
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailCopy);
-    let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ListCopy);
+    let _t = crate::hle::api_cost::time_if(super::super::write_watch_stats::deep(), crate::hle::api_cost::Call::ListCopy);
     let self_copy = dst != 0 && dst == src;
     let _c = super::super::capture::op(this, || {
         use super::super::capture as c;
@@ -7028,7 +7028,7 @@ mod tests {
             }
 
             // 2. Same guarantee via `resource_barrier_x` legacy `[2, 0, 0, 0]` (`emitted_global_uav`)
-            //    fallback path (`copies.rs:2267`): must NOT record `SYNC_ALL / ACCESS_COMMON`.
+            //    fallback path (`barriers_and_copies.rs:2267`): must NOT record `SYNC_ALL / ACCESS_COMMON`.
             let _mode = barrier_stats::set_scoped_barriers_mode_for_test(
                 barrier_stats::ScopedBarriersMode::Full,
             );

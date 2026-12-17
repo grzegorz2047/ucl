@@ -4,7 +4,7 @@ use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
-#[path = "../../../library/library_menu.rs"]
+#[path = "../../../library/menu.rs"]
 mod library_menu;
 
 /// Our own TLS callback: ntdll calls it for every thread start/exit in the process.

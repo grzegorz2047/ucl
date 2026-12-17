@@ -157,7 +157,7 @@ unsafe fn with_shared_two_pass_submit_inner(
             }
         }
         let polled = poll_start.elapsed();
-        super::super::watch::own_wait(polled);
+        super::super::gpu_watchdog::own_wait(polled);
         if let Some(lease) = budget_lease.as_mut() {
             lease.record_poll(polled);
         }

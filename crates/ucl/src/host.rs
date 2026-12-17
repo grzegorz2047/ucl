@@ -201,7 +201,7 @@ pub fn host_main(boot_path: &Path) -> i32 {
         crate::xlog_info!("non-console Win64 PE detected: disabling unused D3D12.X, UMA and PresentX stall watchdog");
     }
     crate::debug_tools::init(&boot.config);
-    crate::hle::netoff::install_getnameinfo_guard();
+    crate::hle::offline_network::install_getnameinfo_guard();
     crate::state::set_boot(boot.clone());
     crate::ram_budget::start();
     crate::dxcache_trim::start();
@@ -251,7 +251,7 @@ pub fn host_main(boot_path: &Path) -> i32 {
             let pressure_started_at = std::time::Instant::now();
             let mut cost = crate::hle::api_cost::totals();
             let mut own_cost = crate::hle::api_cost::submitter_totals();
-            let mut views = crate::hle::d3d12x::view_want::totals();
+            let mut views = crate::hle::d3d12x::gpu_view_demand::totals();
             let mut tile_calls = crate::hle::d3d12x::sparse::tile_calls();
             let mut last_mem_queries = crate::hle::kernelx::MemoryQuerySnapshot::default();
             let mut activity_ticks = 0u64;
@@ -369,8 +369,8 @@ pub fn host_main(boot_path: &Path) -> i32 {
                 }
                 own_cost = spent;
                 // the addresses in its GPU view the title gave the GPU, by the path they took
-                let asked = crate::hle::d3d12x::view_want::totals();
-                if let Some(line) = crate::hle::d3d12x::view_want::line(&asked, &views) {
+                let asked = crate::hle::d3d12x::gpu_view_demand::totals();
+                if let Some(line) = crate::hle::d3d12x::gpu_view_demand::line(&asked, &views) {
                     crate::xlog_info!("GPU view (2 s): {line}");
                 }
                 views = asked;
@@ -503,13 +503,13 @@ pub fn host_main(boot_path: &Path) -> i32 {
                         crate::xlog_info!("{hist_line}");
                     }
                 }
-                if crate::hle::d3d12x::memory_report::other_sweep::other_mem_sweep_enabled()
+                if crate::hle::d3d12x::memory_report::va_sweep::other_mem_sweep_enabled()
                     && next_other_sweep_idx < OTHER_MEM_SWEEP_SECS.len()
                     && sampler_started_at.elapsed().as_secs() >= OTHER_MEM_SWEEP_SECS[next_other_sweep_idx]
                 {
                     let tag = format!("{}s", OTHER_MEM_SWEEP_SECS[next_other_sweep_idx]);
                     next_other_sweep_idx += 1;
-                    let sweep = crate::hle::d3d12x::memory_report::other_sweep::capture();
+                    let sweep = crate::hle::d3d12x::memory_report::va_sweep::capture();
                     for line in sweep.format_lines(&tag) {
                         crate::xlog_info!("{line}");
                     }
@@ -771,7 +771,7 @@ pub fn host_main(boot_path: &Path) -> i32 {
                     crate::xlog_info!(
                         "UCL_RUN_SECONDS: {secs} s – ending the title ({shown} frames shown, {presented} PresentX calls)"
                     );
-                    crate::hle::d3d12x::bvh_want::log_summary();
+                    crate::hle::d3d12x::bvh_tile_demand::log_summary();
                 },
             ) {
                 crate::hle::d3d12x::real::end_title(0);
@@ -795,7 +795,7 @@ pub fn host_main(boot_path: &Path) -> i32 {
     crate::report::write_final(None);
     crate::ram_telemetry::flush_final("host_exit");
     crate::gpu::recomp::pso::log_final_telemetry();
-    crate::hle::d3d12x::bvh_want::log_summary();
+    crate::hle::d3d12x::bvh_tile_demand::log_summary();
     crate::log::flush();
     crate::hle::d3d12x::pso_async::shutdown_used();
     crate::hle::d3d12x::real::shutdown_indirect_split_records(std::time::Duration::from_millis(500));
@@ -955,7 +955,7 @@ pub mod bench {
             );
             crate::ram_telemetry::flush_final("bench_exit");
             crate::gpu::recomp::pso::log_final_telemetry();
-            crate::hle::d3d12x::bvh_want::log_summary();
+            crate::hle::d3d12x::bvh_tile_demand::log_summary();
             crate::log::flush();
             std::process::exit(0);
         });
@@ -991,4 +991,4 @@ fn zero_scan_mode() -> ZeroScanMode {
 mod tests;
 
 #[cfg(test)]
-mod trinityxsx_tests;
+mod bench_and_pc_exe_tests;

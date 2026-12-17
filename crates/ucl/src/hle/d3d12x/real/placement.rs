@@ -317,7 +317,7 @@ pub(in crate::hle::d3d12x) unsafe fn place_at_title_address(this: *mut c_void, v
     // video-memory tiles (a GPU view's show its CPU view), so its GPU address is the title's and
     // what reads it (indirect arguments, copies, vertex buffers) reads the title's bytes
     if tiles {
-        let view = super::super::view_want::want(super::super::view_want::Path::PlacedBuffer, va as u64, bytes as u64);
+        let view = super::super::gpu_view_demand::want(super::super::gpu_view_demand::Path::PlacedBuffer, va as u64, bytes as u64);
         let Some((hr, delta)) = placing_uma_buffer(|| super::super::sparse::place_buffer(this, va, &d, state, riid, ppv)) else {
             if view {
                 static ONCE: AtomicU64 = AtomicU64::new(0);

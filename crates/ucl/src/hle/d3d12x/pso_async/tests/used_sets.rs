@@ -8,22 +8,22 @@ fn the_shaders_of_a_used_set_are_kept_for_the_next_run() {
     let (vs, ps, cs) = (0x5e70_0000_0000_0011u64, 0x5e70_0000_0000_0013u64, 0x5e70_0000_0000_0015u64);
     shaders_of(set, vec![vs, ps]);
     shaders_of(other, vec![cs]);
-    assert!(!used::shader_noted(vs) && !used::shader_noted(ps), "made, not used yet");
-    used::note(set);
-    assert!(used::shader_noted(vs) && used::shader_noted(ps), "the shaders of the used set");
-    assert!(!used::shader_noted(cs), "the other set was not used");
+    assert!(!used_pipelines::shader_noted(vs) && !used_pipelines::shader_noted(ps), "made, not used yet");
+    used_pipelines::note(set);
+    assert!(used_pipelines::shader_noted(vs) && used_pipelines::shader_noted(ps), "the shaders of the used set");
+    assert!(!used_pipelines::shader_noted(cs), "the other set was not used");
 }
 
 #[test]
 fn the_keys_of_a_file_are_read_and_other_lines_passed_over() {
-    let keys = used::parse("00000000000000ff\n\nnot a key\n  1a2b \n0\n");
+    let keys = used_pipelines::parse("00000000000000ff\n\nnot a key\n  1a2b \n0\n");
     assert_eq!(keys.len(), 2);
     assert!(keys.contains(&0xff) && keys.contains(&0x1a2b));
 }
 
 #[test]
 fn used_file_ranks_follow_unique_valid_first_occurrences() {
-    let ranks = used::parse_ranked("10\nnot a key\n10\n0\n 20 \ninvalid\n30\n20\n");
+    let ranks = used_pipelines::parse_ranked("10\nnot a key\n10\n0\n 20 \ninvalid\n30\n20\n");
     assert_eq!(ranks.len(), 3);
     assert_eq!(ranks.get(&0x10), Some(&0));
     assert_eq!(ranks.get(&0x20), Some(&1));
@@ -37,7 +37,7 @@ fn used_file_ranks_follow_unique_valid_first_occurrences() {
 fn a_pipeline_an_earlier_run_used_is_built_ahead_of_its_first_use() {
     let (known, unknown) = (0x7E57_7101usize, 0x7E57_7102usize);
     let (known_key, unknown_key) = (0x5EED_0001u64, 0x5EED_0002u64);
-    used::earlier_run_used(known_key);
+    used_pipelines::earlier_run_used(known_key);
     submit_lazy(known, false, Box::new(|| 0x4321), known_key);
     submit_lazy(unknown, false, Box::new(|| 0x4322), unknown_key);
     let start = std::time::Instant::now();
@@ -46,9 +46,9 @@ fn a_pipeline_an_earlier_run_used_is_built_ahead_of_its_first_use() {
     }
     assert!(!is_pending(known), "built by the workers that build ahead, with no bind");
     assert_eq!(resolve(known), 0x4321);
-    assert!(!used::noted(unknown_key), "nobody used it and no earlier run did");
+    assert!(!used_pipelines::noted(unknown_key), "nobody used it and no earlier run did");
     assert_eq!(resolve_wait(unknown), 0x4322);
-    assert!(used::noted(unknown_key) && used::noted(known_key), "a first use is kept for the next run");
+    assert!(used_pipelines::noted(unknown_key) && used_pipelines::noted(known_key), "a first use is kept for the next run");
     released(known);
     released(unknown);
 }

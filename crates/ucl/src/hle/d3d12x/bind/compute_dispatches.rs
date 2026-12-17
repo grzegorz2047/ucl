@@ -58,7 +58,7 @@ fn skip_untranslated_dispatch(pso: usize) {
 
 /// `Dispatch` / `DispatchX(x, y, z, flags)`.
 pub(in crate::hle::d3d12x) unsafe fn dispatch_flags(this: *mut c_void, x: u32, y: u32, z: u32, flags: u32) {
-    let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::DispatchRecord);
+    let _t = crate::hle::api_cost::time_if(super::super::write_watch_stats::deep(), crate::hle::api_cost::Call::DispatchRecord);
     let (bound_pso, resolution) = with(this, |s| (s.pso, s.resolution.clone()));
     let _c = capture_work(this, || captured_dispatch(bound_pso, [x, y, z], flags), false);
     // (recorded at the submit through this call, with everything below: counted there)

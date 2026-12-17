@@ -33,7 +33,7 @@ use std::sync::Mutex;
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D12::*;
 
-mod own;
+mod cpu_pages;
 
 mod registry;
 use registry::*;
@@ -66,15 +66,15 @@ pub use shared_views::{
 };
 pub(super) use shared_views::fill_null_descriptors;
 
-mod view_names;
-use view_names::*;
-pub use view_names::{
+mod slot_resources;
+use slot_resources::*;
+pub use slot_resources::{
     CopySources, GONE, PublishTicket, capture_copy_sources, capture_publish_ticket,
     capture_publish_ticket_for_slot, resource_gone,
 };
-pub(super) use view_names::is_named;
+pub(super) use slot_resources::is_named;
 #[cfg(test)]
-pub(super) use view_names::{
+pub(super) use slot_resources::{
     in_flight_captures_for_test, note_test_shared_view, test_shared_view_name,
 };
 
@@ -109,4 +109,4 @@ pub(super) use shared_sampler::zero_sampler;
 mod tests;
 
 #[cfg(test)]
-mod trinityxsx_tests;
+mod gpu_handle_tests;

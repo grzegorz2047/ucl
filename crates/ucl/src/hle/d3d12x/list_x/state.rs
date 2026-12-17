@@ -548,7 +548,7 @@ pub(in crate::hle::d3d12x) fn resolve_and_record_pipeline_wait(list: usize, pso:
 pub(in crate::hle::d3d12x) fn on_execute_bundle(parent: usize, bundle: usize) {
     super::super::bind::mark_rt_ds_dirty(parent as *mut c_void);
     super::super::bind::mark_uav_dirty(parent as *mut c_void);
-    super::copies::mark_pending_direct_console_buf_write_overflow(parent as *mut c_void);
+    super::barriers_and_copies::mark_pending_direct_console_buf_write_overflow(parent as *mut c_void);
     super::super::bind::invalidate_pc_root_cache_both(parent as *mut c_void);
     real::note_native_pso_bind(parent as *mut c_void);
     let track_descriptors = super::super::vram::srv_tracking_enabled();
@@ -1135,7 +1135,7 @@ pub(super) fn note_copy_into(list: usize, dst: usize, offset: u64, n: u64) {
     let offset = offset.min(bytes as u64);
     let (at, n) = (p as u64 + offset, n.min(bytes as u64 - offset));
     // (a buffer placed in a GPU view is over its tiles already: this counts the path)
-    super::super::bind::want_view(super::super::view_want::Path::CopyInto, at, n);
+    super::super::bind::want_view(super::super::gpu_view_demand::Path::CopyInto, at, n);
     note_write(list, WriteProducer::InSegmentGpu, at, n);
 }
 
@@ -1165,7 +1165,7 @@ pub unsafe extern "system" fn reset_x(this: *mut c_void, alloc: usize, pso: usiz
 /// # Safety
 /// `this` must be a valid adopted `ID3D12GraphicsCommandList` pointer.
 pub(in crate::hle::d3d12x) unsafe fn reset_pc(this: *mut c_void, alloc: usize, pso: usize) -> i32 {
-    let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ListLifecycle);
+    let _t = crate::hle::api_cost::time_if(super::super::write_watch_stats::deep(), crate::hle::api_cost::Call::ListLifecycle);
     reset_pc_inner(this, alloc, pso)
 }
 

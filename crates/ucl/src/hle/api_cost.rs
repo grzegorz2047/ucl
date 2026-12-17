@@ -47,7 +47,7 @@ pub enum Call {
     BindState,
     /// device view creation and descriptor copies
     ViewDescriptor,
-    /// GPU-view tile asks (`view_want::want`; sub-timer, may nest inside draw/dispatch/bind/view/copy)
+    /// GPU-view tile asks (`gpu_view_demand::want`; sub-timer, may nest inside draw/dispatch/bind/view/copy)
     ViewWant,
     /// resource barriers, UAV barriers, and console cache/pipeline flushes
     ListBarrier,

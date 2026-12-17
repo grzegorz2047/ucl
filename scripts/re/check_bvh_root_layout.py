@@ -3,7 +3,7 @@ to the root arguments packed in order (constant = 4 B, root descriptor = 8 B, no
 Every scalar load from the table (s_load from the register pair holding s0/s1) must start
 at a descriptor boundary or inside the constants.
 
-usage: python check_layout.py <dir with the .dxbc files of bvhb_shaders.py> (needs target/debug/ucl.exe)"""
+usage: python check_bvh_root_layout.py <dir with the .dxbc files of bvh_builder_shaders.py> (needs target/debug/ucl.exe)"""
 import os, re, struct, subprocess, sys
 
 UCL = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'target', 'debug', 'ucl.exe')

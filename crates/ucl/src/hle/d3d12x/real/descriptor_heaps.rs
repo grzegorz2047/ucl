@@ -191,4 +191,4 @@ pub(super) unsafe extern "system" fn heap_release(this: *mut c_void) -> u32 {
 }
 
 #[cfg(test)]
-mod descriptor_heap_tests;
+mod tests;

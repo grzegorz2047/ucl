@@ -200,4 +200,4 @@ pub(super) fn note_submission_timing(elapsed: std::time::Duration, lists: usize,
 }
 
 #[cfg(test)]
-mod submission_timing_tests;
+mod tests;

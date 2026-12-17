@@ -305,7 +305,7 @@ unsafe fn prepare_two_pass_stage_inner(
         }
     };
     let span = view_span();
-    let vw_gen = if span.1 != 0 { super::super::view_want::generation() } else { (0, 0) };
+    let vw_gen = if span.1 != 0 { super::super::gpu_view_demand::generation() } else { (0, 0) };
     let check_va = super::super::va_checks::on();
     let mut wanted_views = SmallU64::<16>::new();
     let run_locked = |s: &mut State, set_heap: Option<super::super::list_x::EnsureViewHeapResult>, out_views: &mut SmallU64<16>| -> Result<Option<(usize, bool, Option<(Option<Arc<Layout>>, Vec<u8>)>)>, String> {
@@ -324,7 +324,7 @@ unsafe fn prepare_two_pass_stage_inner(
         }
         let io_at = write_two_pass_stage_locked(s, u, compute_pass, group_base)?;
         let quad_mask_active = s.quad_sample_mask_inv != 0;
-        collect_want_views_locked(s, true, span, vw_gen, super::super::view_want::Path::MeshStage, out_views);
+        collect_want_views_locked(s, true, span, vw_gen, super::super::gpu_view_demand::Path::MeshStage, out_views);
         let diag = check_va.then(|| (s.layout_gfx.clone(), s.args_gfx.clone()));
         Ok(Some((io_at, quad_mask_active, diag)))
     };
@@ -346,7 +346,7 @@ unsafe fn prepare_two_pass_stage_inner(
         check_root_views(layout.as_deref(), &args, super::super::va_checks::Site::TranslatedRootTwoPass, this as usize, stage_pso);
     }
     for &va in wanted_views.as_slice() {
-        super::super::view_want::want_with_gen(super::super::view_want::Path::MeshStage, va, ROOT_VIEW_BYTES, vw_gen);
+        super::super::gpu_view_demand::want_with_gen(super::super::gpu_view_demand::Path::MeshStage, va, ROOT_VIEW_BYTES, vw_gen);
     }
     finish_stage_bind(this, u, first, io_at, res_va, rs, stage_pso, compute_pass)
 }
@@ -371,7 +371,7 @@ pub(super) unsafe fn prepare_two_pass_pair(
         }
     };
     let span = view_span();
-    let vw_gen = if span.1 != 0 { super::super::view_want::generation() } else { (0, 0) };
+    let vw_gen = if span.1 != 0 { super::super::gpu_view_demand::generation() } else { (0, 0) };
     let check_va = super::super::va_checks::on();
     let mut wanted_views = SmallU64::<16>::new();
     let run_locked = |s: &mut State, set_heap: Option<super::super::list_x::EnsureViewHeapResult>, out_views: &mut SmallU64<16>| -> Result<Option<(usize, usize, bool, Option<(Option<Arc<Layout>>, Vec<u8>)>)>, String> {
@@ -391,7 +391,7 @@ pub(super) unsafe fn prepare_two_pass_pair(
         let io_compute = write_two_pass_stage_locked(s, u, true, 0)?;
         let io_mesh = write_two_pass_stage_locked(s, u, false, 0)?;
         let quad_mask_active = s.quad_sample_mask_inv != 0;
-        collect_want_views_locked(s, true, span, vw_gen, super::super::view_want::Path::MeshStage, out_views);
+        collect_want_views_locked(s, true, span, vw_gen, super::super::gpu_view_demand::Path::MeshStage, out_views);
         let diag = check_va.then(|| (s.layout_gfx.clone(), s.args_gfx.clone()));
         Ok(Some((io_compute, io_mesh, quad_mask_active, diag)))
     };
@@ -412,7 +412,7 @@ pub(super) unsafe fn prepare_two_pass_pair(
         check_root_views(layout.as_deref(), &args, super::super::va_checks::Site::TranslatedRootTwoPass, this as usize, mesh_pso);
     }
     for &va in wanted_views.as_slice() {
-        super::super::view_want::want_with_gen(super::super::view_want::Path::MeshStage, va, ROOT_VIEW_BYTES, vw_gen);
+        super::super::gpu_view_demand::want_with_gen(super::super::gpu_view_demand::Path::MeshStage, va, ROOT_VIEW_BYTES, vw_gen);
     }
     let compute = finish_stage_bind(this, u, first, io_compute, res_va, tp.compute_rs, tp.compute, true)?;
     let mesh = finish_stage_bind(this, u, first, io_mesh, res_va, mesh_rs, mesh_pso, false)?;

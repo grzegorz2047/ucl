@@ -179,7 +179,7 @@ fn a_range_in_a_gpu_view_is_reached_at_its_cpu_view() {
 /// kept, and one over pages never named at the CPU view, as before.
 #[test]
 fn a_range_over_gpu_view_pages_kept_apart_is_refused() {
-    use crate::hle::d3d12x::view_want::cpu_run;
+    use crate::hle::d3d12x::gpu_view_demand::cpu_run;
     use crate::hle::kernelx::{self, mirrors::{self, PAGE}};
     use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
     unsafe {

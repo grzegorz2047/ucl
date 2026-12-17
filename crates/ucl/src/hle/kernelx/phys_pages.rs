@@ -1275,7 +1275,7 @@ pub unsafe fn write_physical_pages(pages: &[usize], offset: usize, src: &[u8]) -
     let mut page_off = offset;
     for addr in addrs {
         let chunk = (PHYS_PAGE - page_off).min(src.len() - done);
-        pagelog::note("DirectStorage write by page number", addr + page_off, 0, chunk);
+        page_log::note("DirectStorage write by page number", addr + page_off, 0, chunk);
         std::ptr::copy_nonoverlapping(src.as_ptr().add(done), (addr + page_off) as *mut u8, chunk);
         crate::hle::d3d12x::title_textures::note_known_write(addr + page_off, chunk);
         done += chunk;
@@ -1544,7 +1544,7 @@ pub unsafe extern "system" fn FreeTitlePhysicalPages(_p: HANDLE, n: usize, arr: 
                 let _ = lazy::detach_sparse_phys(at);
                 lazy::unmark(at);
                 note_mapping_at(at);
-                pagelog::note("page freed while mapped (the address keeps its bytes)", at, 0, *arr.add(i));
+                page_log::note("page freed while mapped (the address keeps its bytes)", at, 0, *arr.add(i));
             }
             // (those at home too: their home goes with the block)
             crate::hle::d3d12x::sparse::remapped(&mirrors::page_freed(*arr.add(i)));

@@ -415,7 +415,7 @@ fn transitions_of_with_noop(
                 cur.planes = planes.clamp(1, 2);
                 let mut emit = |sub: u32, before: Option<u32>| -> bool {
                     // A multi-subresource castable resolves its real before-state per list
-                    // in copies.rs. Keep a no-op candidate even for a yet unseen mip.
+                    // in barriers_and_copies.rs. Keep a no-op candidate even for a yet unseen mip.
                     let before = if force_keep_noop { before.or(after) } else { before };
                     if let (Some(b), Some(a)) = (before, after) {
                         if b != a || force_keep_noop {
@@ -995,7 +995,7 @@ pub(super) struct BarrierPlan {
     /// True when any `#146` `TEXTURE` barrier in this batch had `LayoutBefore == UNDEFINED`, UAV
     /// involvement, or same-layout RT/DS sync (including multi-subresource castables kept by
     /// `force_keep_noop` whose true per-subresource state may later reconcile to
-    /// `Skip { need_uav_flush: false }` in `copies.rs`, which MUST then fail closed to global sync
+    /// `Skip { need_uav_flush: false }` in `barriers_and_copies.rs`, which MUST then fail closed to global sync
     /// instead of emitting 0 barriers).
     pub(super) has_undefined_or_uav_texture: bool,
     /// Diagnostic: `#146` call contained only `TEXTURE` barriers with no UAV/write-same-state needs.
@@ -1370,7 +1370,7 @@ pub(super) unsafe fn plan_barriers(n: u32, groups: *const c_void, direct: bool) 
         // `vram::castable_alias`; recording-order `LAST` must neither falsely drop them on
         // `before == after` nor reject a compute transition when another subresource sits in a
         // direct-only state (`reconcile_castable_transition_expanded_with_target` resolves the
-        // true per-subresource `before` state downstream in `copies.rs`).
+        // true per-subresource `before` state downstream in `barriers_and_copies.rs`).
         let multisub_castable = castable_of(res).is_multisub;
         // a depth buffer the PC gave no unordered access (`device_x::pc_resource_desc`) cannot
         // be in UNORDERED_ACCESS: one `depth_uav` keeps is taken from there by
@@ -1478,7 +1478,7 @@ fn log_each() -> bool {
 
 /// Whether a `#146` `GLOBAL` or `BUFFER` barrier entry requires synchronization.
 /// Includes execution-only `ACCESS_NO_ACCESS` entries when `sync_needs_barrier(sb, sa)` is true,
-/// shared between `plan_barriers` and `list_x::copies::try_plan_slot146_scoped_buffers` so the
+/// shared between `plan_barriers` and `list_x::barriers_and_copies::try_plan_slot146_scoped_buffers` so the
 /// scoped buffer planner can never drop an entry that `plan_barriers` expects to synchronize.
 #[inline]
 pub(crate) fn buffer_or_global_entry_needs_sync(sb: u32, sa: u32, ab: u32, aa: u32) -> bool {

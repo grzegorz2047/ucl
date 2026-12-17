@@ -123,14 +123,14 @@ unsafe extern "system" fn unhandled_filter(info: *const EXCEPTION_POINTERS) -> i
                     continue;
                 }
                 seen.push(p & !0xFFFF);
-                let d = crate::hle::kernelx::pagelog::describe(p);
+                let d = crate::hle::kernelx::page_log::describe(p);
                 if !d.is_empty() {
-                    let h = crate::hle::kernelx::pagelog::page_history(p);
+                    let h = crate::hle::kernelx::page_log::page_history(p);
                     let h = if h.is_empty() { String::new() } else { format!(" | history of {h}") };
-                    crate::xlog_error!("page of {n}={p:#x}: {d} | now: {}{h}", crate::hle::kernelx::pagelog::page_bytes(p));
+                    crate::xlog_error!("page of {n}={p:#x}: {d} | now: {}{h}", crate::hle::kernelx::page_log::page_bytes(p));
                 }
             }
-            crate::xlog_error!("page events so far: {}", crate::hle::kernelx::pagelog::counts());
+            crate::xlog_error!("page events so far: {}", crate::hle::kernelx::page_log::counts());
         }
         crate::report::write_final(Some(msg));
         crate::log::flush();

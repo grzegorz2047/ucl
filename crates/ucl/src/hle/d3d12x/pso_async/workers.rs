@@ -1074,7 +1074,7 @@ fn poll_paused_preloads(q: &BuildQueue) -> bool {
         paused.lock().unwrap_or_else(|e| e.into_inner()).entries.clear();
         return false;
     }
-    if used::preload_memory_headroom_ok() {
+    if used_pipelines::preload_memory_headroom_ok() {
         if resume_paused_preloads_on(q, paused, PAUSED_PRELOAD_RESUME_BATCH, true) > 0 {
             return true;
         }
@@ -1147,7 +1147,7 @@ fn submit_job(q: &BuildQueue, build: &Arc<Build>, priority: Priority, preload: b
             && !queued_build.wanted.load(Ordering::Acquire)
             && !queued_build.used.load(Ordering::Acquire)
         {
-            if !used::preload_memory_headroom_ok() && !PRELOAD_WAS_PAUSED.load(Ordering::Acquire) {
+            if !used_pipelines::preload_memory_headroom_ok() && !PRELOAD_WAS_PAUSED.load(Ordering::Acquire) {
                 // Tolerate brief OS `avail_phys` dips (up to 3 s) on the healthy->low transition
                 // before moving ranked preloads to the bounded weak paused set; once paused under
                 // sustained pressure, remaining jobs drain immediately without sleeping 3 s each.
@@ -1158,7 +1158,7 @@ fn submit_job(q: &BuildQueue, build: &Arc<Build>, priority: Priority, preload: b
                             || queued_build.used.load(Ordering::Acquire)
                             || queued_build.orphan.load(Ordering::Acquire)
                             || is_warm_cutoff()
-                            || used::preload_memory_headroom_ok()
+                            || used_pipelines::preload_memory_headroom_ok()
                         {
                             break;
                         }
@@ -1183,12 +1183,12 @@ fn submit_job(q: &BuildQueue, build: &Arc<Build>, priority: Priority, preload: b
                     return;
                 }
             }
-            if !used::preload_memory_headroom_ok() {
+            if !used_pipelines::preload_memory_headroom_ok() {
                 match try_pause_preload(&queued_build, preload_rank) {
                     PauseOutcome::Paused => {
                         PRELOAD_WAS_PAUSED.store(true, Ordering::Release);
                         if !PRELOAD_PAUSED_LOGGED.swap(true, Ordering::AcqRel) {
-                            used::log_preload_memory_snapshot(
+                            used_pipelines::log_preload_memory_snapshot(
                                 "paused by memory headroom",
                                 PRELOAD_BUILT.load(Ordering::Relaxed),
                             );
@@ -1200,7 +1200,7 @@ fn submit_job(q: &BuildQueue, build: &Arc<Build>, priority: Priority, preload: b
                 }
             }
             if !PRELOAD_START_LOGGED.swap(true, Ordering::AcqRel) {
-                used::log_preload_memory_snapshot("start", 0);
+                used_pipelines::log_preload_memory_snapshot("start", 0);
             }
         }
         match build_queued_outcome(&queued_build) {
@@ -1210,19 +1210,19 @@ fn submit_job(q: &BuildQueue, build: &Arc<Build>, priority: Priority, preload: b
                     note_built_ahead();
                     let n = PRELOAD_BUILT.fetch_add(1, Ordering::Relaxed) + 1;
                     if PRELOAD_WAS_PAUSED.load(Ordering::Acquire)
-                        && used::preload_memory_headroom_ok()
+                        && used_pipelines::preload_memory_headroom_ok()
                         && PRELOAD_WAS_PAUSED.swap(false, Ordering::AcqRel)
                     {
                         PRELOAD_PAUSED_LOGGED.store(false, Ordering::Release);
-                        used::log_preload_memory_snapshot("resumed", n);
+                        used_pipelines::log_preload_memory_snapshot("resumed", n);
                     } else if n % 256 == 0 {
-                        used::log_preload_memory_snapshot("checkpoint", n);
+                        used_pipelines::log_preload_memory_snapshot("checkpoint", n);
                     } else if n >= 16
                         && !queue().has_ranked_preloads_queued()
                         && !has_paused_preloads()
                         && !PRELOAD_DRAIN_LOGGED.swap(true, Ordering::AcqRel)
                     {
-                        used::log_preload_memory_snapshot("drained", n);
+                        used_pipelines::log_preload_memory_snapshot("drained", n);
                     }
                 }
             }

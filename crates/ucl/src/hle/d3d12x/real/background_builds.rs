@@ -52,10 +52,10 @@ pub(super) unsafe fn standin_stream(this: *mut c_void, f: PsoFn, desc: *const c_
     hr
 }
 
-/// What the stand-in of `desc` shares its driver pipeline by (`standin::Key`): None for a desc
+/// What the stand-in of `desc` shares its driver pipeline by (`pso_standin::Key`): None for a desc
 /// that cannot be read. The blend, rasterizer and depth state are not in it – a stand-in draws
 /// nothing.
-pub(super) unsafe fn graphics_key(this: *mut c_void, desc: *const c_void) -> Option<super::super::standin::Key> {
+pub(super) unsafe fn graphics_key(this: *mut c_void, desc: *const c_void) -> Option<super::super::pso_standin::Key> {
     let d = &*(desc as *const D3D12_GRAPHICS_PIPELINE_STATE_DESC);
     let mut state = Vec::with_capacity(64);
     for w in [
@@ -73,18 +73,18 @@ pub(super) unsafe fn graphics_key(this: *mut c_void, desc: *const c_void) -> Opt
     {
         state.extend_from_slice(&w.to_le_bytes());
     }
-    Some(super::super::standin::Key { device: this as usize, root_signature: std::mem::transmute_copy::<_, usize>(&d.pRootSignature), kind: 0, state })
+    Some(super::super::pso_standin::Key { device: this as usize, root_signature: std::mem::transmute_copy::<_, usize>(&d.pRootSignature), kind: 0, state })
 }
 
-pub(super) unsafe fn compute_key(this: *mut c_void, desc: *const c_void) -> Option<super::super::standin::Key> {
+pub(super) unsafe fn compute_key(this: *mut c_void, desc: *const c_void) -> Option<super::super::pso_standin::Key> {
     let d = &*(desc as *const D3D12_COMPUTE_PIPELINE_STATE_DESC);
     let state = [d.NodeMask, d.Flags.0 as u32].iter().flat_map(|w| w.to_le_bytes()).collect();
-    Some(super::super::standin::Key { device: this as usize, root_signature: std::mem::transmute_copy::<_, usize>(&d.pRootSignature), kind: 1, state })
+    Some(super::super::pso_standin::Key { device: this as usize, root_signature: std::mem::transmute_copy::<_, usize>(&d.pRootSignature), kind: 1, state })
 }
 
 /// `graphics_key` of a pipeline stream: its subobjects with the stand-in's shaders in place of
 /// the title's, but the state a stand-in does not need.
-pub(super) unsafe fn stream_key(this: *mut c_void, desc: *const c_void) -> Option<super::super::standin::Key> {
+pub(super) unsafe fn stream_key(this: *mut c_void, desc: *const c_void) -> Option<super::super::pso_standin::Key> {
     let (buf, _) = fallback_stream(desc as *const u8)?;
     let (mut state, mut root_signature) = (Vec::new(), 0usize);
     for (ty, p) in stream_subobjects(&buf)? {
@@ -98,7 +98,7 @@ pub(super) unsafe fn stream_key(this: *mut c_void, desc: *const c_void) -> Optio
             }
         }
     }
-    Some(super::super::standin::Key { device: this as usize, root_signature, kind: 2, state })
+    Some(super::super::pso_standin::Key { device: this as usize, root_signature, kind: 2, state })
 }
 
 /// Hand the title `standin`'s result now and build the real pipeline with `build` on a worker.
@@ -111,14 +111,14 @@ pub(super) unsafe fn go_background(
     compute: bool,
     owned: OwnedDesc,
     standin: unsafe fn(*mut c_void, PsoFn, *const c_void, *const GUID, *mut *mut c_void) -> HRESULT,
-    shared_by: unsafe fn(*mut c_void, *const c_void) -> Option<super::super::standin::Key>,
+    shared_by: unsafe fn(*mut c_void, *const c_void) -> Option<super::super::pso_standin::Key>,
     build: unsafe fn(Dev, &OwnedDesc, *mut *mut c_void) -> bool,
 ) -> Option<HRESULT> {
-    let key = if super::super::standin::enabled() && !ppv.is_null() { shared_by(this, desc) } else { None };
+    let key = if super::super::pso_standin::enabled() && !ppv.is_null() { shared_by(this, desc) } else { None };
     let mut driver = 0;
     let hr = match key {
         Some(key) => {
-            let made = super::super::standin::shell(key, || {
+            let made = super::super::pso_standin::shell(key, || {
                 let mut out = std::ptr::null_mut();
                 let hr = standin(this, f, desc, &pc_iid(Kind::PipelineState), &mut out);
                 if hr < 0 || out.is_null() { Err(hr) } else { Ok(out as usize) }

@@ -6,7 +6,7 @@ import tempfile
 import unittest
 
 
-SCRIPT = Path(__file__).resolve().parent / "re" / "bvhb_shaders.py"
+SCRIPT = Path(__file__).resolve().parent / "re" / "bvh_builder_shaders.py"
 
 
 class RootDescriptorTests(unittest.TestCase):

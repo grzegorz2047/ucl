@@ -9,7 +9,7 @@ mod buffer_reclaim;
 mod deferred_draws;
 mod direct_queues;
 mod dispatches;
-mod ei_probe;
+mod indirect_probe;
 mod indirect;
 mod indirect_feedback;
 mod list_states;

@@ -888,7 +888,7 @@ fn plan_barriers_sets_need_global_uav_on_unemitted_undefined_or_uav_texture_barr
         // 3. LayoutBefore == UNDEFINED -> UNORDERED_ACCESS:
         //    - missing LAST (`p3`): MUST fail closed to need_global_uav.
         //    - matching LAST == Some(UAV) on non-depth UAV color texture (`p4`): routes into
-        //      `scoped_uav` (`copies.rs` enforces `texture_is_known_unaliased` before scoping).
+        //      `scoped_uav` (`barriers_and_copies.rs` enforces `texture_is_known_unaliased` before scoping).
         //    - matching LAST == Some(UAV) on depth texture (`p4_depth`): MUST still fail closed so
         //      no depth/HiZ/twin discard semantics are lost.
         forget(raw);

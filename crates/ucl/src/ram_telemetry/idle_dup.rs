@@ -9,7 +9,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
-use crate::hle::d3d12x::memory_report::other_sweep::merge_intervals;
+use crate::hle::d3d12x::memory_report::va_sweep::merge_intervals;
 
 use super::ledger::OwnerId;
 use super::win32::BLOCK_BYTES;

@@ -1392,7 +1392,7 @@ fn drain_single_queue(q_raw: usize, queue: &ID3D12CommandQueue) {
 }
 
 fn run_deferred_present<R>(f: impl FnOnce() -> R) -> R {
-    let _in_driver = super::watch::in_driver(super::watch::Call::Present);
+    let _in_driver = super::gpu_watchdog::in_driver(super::gpu_watchdog::Call::Present);
     // Run DXGI `Present` under `own_work` so internal `queue->ExecuteCommandLists` calls made by
     // `dxgi.dll` take the native fast-path instead of re-entering title submit / write-watch.
     super::title_textures::own_work(f)
@@ -1441,7 +1441,7 @@ fn execute_deferred_op(q_raw: usize, queue: &ID3D12CommandQueue, op: DeferredOp)
             let _lists_guard = DeferredListsGuard { raw_ptrs };
             let raw: Vec<*mut c_void> = lists.iter().map(|l| l.0.as_raw()).collect();
             unsafe {
-                let _in_driver = super::watch::in_driver(super::watch::Call::Execute);
+                let _in_driver = super::gpu_watchdog::in_driver(super::gpu_watchdog::Call::Execute);
                 super::real::raw_native_queue_execute_unlocked(queue, &raw);
             }
             FLUSHED_OPS.fetch_add(1, Ordering::Relaxed);

@@ -326,7 +326,7 @@ fn snapshot_for_device(raw: *mut std::ffi::c_void) -> Snapshot {
     Snapshot { commit: process_commit(), local, non_local, parts, aside_allocators, view_at_textures }
 }
 
-pub mod other_sweep;
+pub mod va_sweep;
 
 #[cfg(test)]
 mod tests;

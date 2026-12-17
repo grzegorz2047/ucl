@@ -34,7 +34,7 @@ fn imm_naming_deduplicates_ignores_non_views_and_clears_on_view_release() {
             assert_ne!(cpu, 0, "CPU view reservation failed");
             assert_ne!(gpu, 0, "GPU view reservation failed");
             assert!(u.is_view(gpu), "GPU view reservation {gpu:#x} must land in a view window");
-            assert!(super::super::super::view_want::is_view(gpu as u64));
+            assert!(super::super::super::gpu_view_demand::is_view(gpu as u64));
 
             note_imm_tiles(gpu + 0x80, 8);
             note_imm_tiles(gpu + TILE + 0x10, 4);

@@ -10,7 +10,7 @@ pub(super) fn preload_enabled() -> bool {
 /// The workers that build lazy pipelines no earlier run used ahead of their first use
 /// (`UCL_PSO_PRELOAD=0`: off, with main's ranked preload), in the order of `Backlog`, on threads
 /// of their own (`ucl-pso-ahead-*`) beside main's preload band (`ucl-pso-pre-*`: the pipelines of
-/// earlier runs, `used::rank`), at the lowest priority: a pipeline that is bound is not held up
+/// earlier runs, `used_pipelines::rank`), at the lowest priority: a pipeline that is bound is not held up
 /// by the ones made ahead (whoever takes `job` first builds it; a bind's wait raises the worker
 /// building it), and the title's own threads are not either.
 pub(super) struct Preload {
@@ -358,7 +358,7 @@ fn unused_ahead_allowed() -> bool {
 pub(super) fn ahead_room() -> bool {
     ahead_room_for(
         ahead_cap() > 0,
-        || super::super::real::big_compile_commit_free(AHEAD_FREE) && used::ahead_phys_headroom_ok(),
+        || super::super::real::big_compile_commit_free(AHEAD_FREE) && used_pipelines::ahead_phys_headroom_ok(),
         || queue().has_ranked_preloads_queued() || workers::has_paused_preloads(),
     )
 }
@@ -552,7 +552,7 @@ fn spawn_backlog_worker_reserved(q: &'static Preload) {
 }
 
 /// A lazy pipeline no earlier run used (called by `submit_as` for a Build it created, `key` != 0,
-/// not known to `used::rank`): to the backlog, built ahead of its first use. Nothing with
+/// not known to `used_pipelines::rank`): to the backlog, built ahead of its first use. Nothing with
 /// `UCL_PSO_AHEAD=0` or without the backlog.
 pub(super) fn send_ahead(build: &Arc<Build>) {
     if is_warm_cutoff() || ahead_cap() == 0 {

@@ -1,7 +1,7 @@
 """Extract the DXBC containers embedded in XboxBvhBuilder.dll and print each one's root
 signature (RTS0) parameters, with b/t/u registers for root CBV/SRV/UAV descriptors.
 
-usage: python bvhb_shaders.py <XboxBvhBuilder.dll> [out dir, default ./bvhb_shaders]"""
+usage: python bvh_builder_shaders.py <XboxBvhBuilder.dll> [out dir, default ./bvhb_shaders]"""
 import os, struct, sys
 
 DLL = sys.argv[1]

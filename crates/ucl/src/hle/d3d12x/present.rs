@@ -273,14 +273,14 @@ pub unsafe extern "system" fn present_x(queue: *mut c_void, plane_count: u32, pl
     let present_span = super::barrier_stats::begin_present_span();
     super::bind::sample_scratch_pressure();
     // (`UCL_LOOK_STATS=2`: a frame's time on the thread that submits, added up)
-    let _cost = super::look_stats::deep().then(|| crate::hle::api_cost::time(crate::hle::api_cost::Call::Present));
+    let _cost = super::write_watch_stats::deep().then(|| crate::hle::api_cost::time(crate::hle::api_cost::Call::Present));
     if plane_count == 0 || planes.is_null() || !crate::gpu::shader::readable(planes as usize, 0x18) {
         return 0;
     }
     wait_while_title_menu_open();
     let token = (planes as *const u64).read_unaligned();
     let _present = {
-        let _cost = super::look_stats::deep().then(|| crate::hle::api_cost::time(crate::hle::api_cost::Call::PresentLockWait));
+        let _cost = super::write_watch_stats::deep().then(|| crate::hle::api_cost::time(crate::hle::api_cost::Call::PresentLockWait));
         PRESENTX_LOCK.lock().unwrap()
     };
     let outcome = present_x_frame(queue, plane_count, planes, params, token);
@@ -471,7 +471,7 @@ unsafe fn present_x_frame(
     super::tiny_uav_probe::present(frames);
     {
         let _bvh = present_part(true, PresentPart::Bvh);
-        super::bvh_want::frame();
+        super::bvh_tile_demand::frame();
     }
     if frames % 300 == 0 {
         // the title's frame rate, for comparing runs (every 300 frames)
@@ -1914,7 +1914,7 @@ pub fn on_queue_console_method(_info: &StubInfo, _caller: usize) {
     }
     BOUNDARIES.fetch_add(1, Ordering::Relaxed);
     LAST_BOUNDARY_MS.store(now_ms(), Ordering::Relaxed);
-    let _cost = super::look_stats::deep().then(|| crate::hle::api_cost::time(crate::hle::api_cost::Call::Present));
+    let _cost = super::write_watch_stats::deep().then(|| crate::hle::api_cost::time(crate::hle::api_cost::Call::Present));
     let _ = unsafe { present_now(Duration::from_millis(4), None, 0) };
 }
 
@@ -3225,7 +3225,7 @@ unsafe fn present_now(
     }
     let gate_timer = present_part(is_frame, PresentPart::Gate);
     let _gate = if is_frame {
-        let _cost = super::look_stats::deep().then(|| crate::hle::api_cost::time(crate::hle::api_cost::Call::PresentLockWait));
+        let _cost = super::write_watch_stats::deep().then(|| crate::hle::api_cost::time(crate::hle::api_cost::Call::PresentLockWait));
         PRESENT_GATE.acquire()
     } else {
         let Some(gate) = PRESENT_GATE.try_acquire() else {
@@ -3239,7 +3239,7 @@ unsafe fn present_now(
     // and flips any late-attached tokens outside `PRESENTER`).
     let mut present_in_flight: Option<super::deferred_queue::PresentInFlightGuard> = None;
     let mut guard = if is_frame {
-        let _cost = super::look_stats::deep().then(|| crate::hle::api_cost::time(crate::hle::api_cost::Call::PresentLockWait));
+        let _cost = super::write_watch_stats::deep().then(|| crate::hle::api_cost::time(crate::hle::api_cost::Call::PresentLockWait));
         PRESENTER.lock().unwrap()
     } else {
         if PRESENTX.load(Ordering::Relaxed) {
@@ -3330,7 +3330,7 @@ unsafe fn present_now(
         drop(guard);
         let waited = {
             let _phase = present_part(is_frame, PresentPart::CopyFence);
-            let _cost = super::look_stats::deep().then(|| crate::hle::api_cost::time(crate::hle::api_cost::Call::PresentCopyWait));
+            let _cost = super::write_watch_stats::deep().then(|| crate::hle::api_cost::time(crate::hle::api_cost::Call::PresentCopyWait));
             fence::wait(&wait.fence, wait.wait_val, &wait.dev, Some(wait.event), wait.timeout_ms)
         };
         guard = PRESENTER.lock().unwrap();
@@ -3368,7 +3368,7 @@ unsafe fn present_now(
     };
     // (up to its Signal: what is left of a present besides the waits and the swap chain's call)
     let record_timer = present_part(is_frame, PresentPart::Record);
-    let recording = super::look_stats::deep().then(|| crate::hle::api_cost::time(crate::hle::api_cost::Call::PresentRecord));
+    let recording = super::write_watch_stats::deep().then(|| crate::hle::api_cost::time(crate::hle::api_cost::Call::PresentRecord));
     if p.alloc.Reset().is_err() || super::submit_markers::reset_ucl_list(&p.dev, &p.list, &p.alloc, "present").is_err() {
         return PresentOutcome::Skipped;
     }
@@ -3721,8 +3721,8 @@ unsafe fn present_now(
     } else {
         let _phase = present_part(is_frame, PresentPart::Swap);
         let _stall = crate::stall::span(crate::stall::StallKind::Present);
-        let _cost = super::look_stats::deep().then(|| crate::hle::api_cost::time(crate::hle::api_cost::Call::PresentSwap));
-        let _in_driver = super::watch::in_driver(super::watch::Call::Present);
+        let _cost = super::write_watch_stats::deep().then(|| crate::hle::api_cost::time(crate::hle::api_cost::Call::PresentSwap));
+        let _in_driver = super::gpu_watchdog::in_driver(super::gpu_watchdog::Call::Present);
         // Run DXGI `Present` under `own_work` so internal `queue->ExecuteCommandLists` calls made
         // by `dxgi.dll` take the native fast-path instead of re-entering the title submission
         // pipeline (`present_reentry` / dirty-page refresh / resubmit waits).
@@ -3747,7 +3747,7 @@ unsafe fn present_now(
     let ready_dumps = if let Some((fence, value, event)) = dump_wait {
         let copied = {
             let _phase = present_part(is_frame, PresentPart::DumpFence);
-            let _cost = super::look_stats::deep().then(|| crate::hle::api_cost::time(crate::hle::api_cost::Call::PresentDumpWait));
+            let _cost = super::write_watch_stats::deep().then(|| crate::hle::api_cost::time(crate::hle::api_cost::Call::PresentDumpWait));
             fence::wait(&fence, value, &dev, Some(event), 2000)
         };
         let mut guard = PRESENTER.lock().unwrap();
@@ -4417,7 +4417,7 @@ mod tests;
 mod frame_dump_tests;
 
 #[cfg(test)]
-mod trinityxsx_tests;
+mod ps5_menu_and_vk_tests;
 
 #[cfg(test)]
 mod fastpath_tests {

@@ -107,13 +107,13 @@ fn worker() -> &'static Mutex<mpsc::Sender<Job>> {
 /// memory in a view window (the CPU cannot touch the GPU view; its tiles show the CPU view, and
 /// the write reaches them as any CPU write does), else at `va`.
 fn cpu_at(va: usize) -> usize {
-    cpu_at_in(va, |a| super::view_want::is_view(a as u64))
+    cpu_at_in(va, |a| super::gpu_view_demand::is_view(a as u64))
 }
 
 /// `cpu_at`, with `in_view` saying which addresses lie in a view window.
 fn cpu_at_in(va: usize, in_view: impl Fn(usize) -> bool) -> usize {
     if in_view(va) {
-        super::view_want::cpu(va as u64) as usize
+        super::gpu_view_demand::cpu(va as u64) as usize
     } else {
         va
     }
@@ -121,7 +121,7 @@ fn cpu_at_in(va: usize, in_view: impl Fn(usize) -> bool) -> usize {
 
 /// The dwords at `va`, if the memory is still there and writable.
 unsafe fn write_now(va: usize, words: &[u32]) {
-    write_now_in(va, words, &|a, n| if super::view_want::is_view(a as u64) { super::view_want::cpu_run(a as u64, n as u64).map(|c| c as usize) } else { Some(a) });
+    write_now_in(va, words, &|a, n| if super::gpu_view_demand::is_view(a as u64) { super::gpu_view_demand::cpu_run(a as u64, n as u64).map(|c| c as usize) } else { Some(a) });
 }
 
 /// `write_now`, with `run` giving where the CPU writes `[a, a + n)` (`cpu_at`) when that is one

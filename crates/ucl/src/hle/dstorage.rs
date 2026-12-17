@@ -34,7 +34,6 @@
 
 #![allow(non_snake_case)]
 
-#[path = "dstorage/parallel.rs"]
 mod parallel;
 
 use std::borrow::Cow;
@@ -1196,13 +1195,13 @@ unsafe fn write_title(p: usize, bytes: &[u8]) -> bool {
 }
 
 /// Where the CPU reads or writes `[p, p + n)` of the title's memory for a request: a GPU view of
-/// its memory in a view window (`d3d12x::view_want`; the CPU cannot touch it) at the CPU view
+/// its memory in a view window (`d3d12x::gpu_view_demand`; the CPU cannot touch it) at the CPU view
 /// behind it, whose pages the view's tiles show – a retail title gives DirectStorage the GPU
 /// view's addresses; any other address as it is. None: the range runs past its GPU view, or its
 /// pages are kept apart (the queue's page mappings: written there, it would land in another
 /// page's bytes).
 fn cpu_range(p: usize, n: usize) -> Option<usize> {
-    cpu_range_in(p, n, |a| crate::hle::d3d12x::view_want::is_view(a as u64))
+    cpu_range_in(p, n, |a| crate::hle::d3d12x::gpu_view_demand::is_view(a as u64))
 }
 
 /// `cpu_range`, with `in_view` saying which addresses lie in a view window.
@@ -1211,7 +1210,7 @@ fn cpu_range_in(p: usize, n: usize, in_view: impl Fn(usize) -> bool) -> Option<u
         return Some(p);
     }
     // (every page of the range, not only its first and last byte)
-    crate::hle::d3d12x::view_want::cpu_run(p as u64, n as u64).map(|c| c as usize)
+    crate::hle::d3d12x::gpu_view_demand::cpu_run(p as u64, n as u64).map(|c| c as usize)
 }
 
 /// Whether `n` bytes at `p` are committed, writable memory.
@@ -1282,7 +1281,7 @@ fn note_request(r: &Request) {
         );
     }
     // destinations in a GPU view (written at its CPU view, `cpu_range`)
-    if !r.dest_physical_pages() && crate::hle::d3d12x::view_want::is_view(r.destination) {
+    if !r.dest_physical_pages() && crate::hle::d3d12x::gpu_view_demand::is_view(r.destination) {
         static VIEW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         static VIEW_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let k = VIEW.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1484,7 +1483,7 @@ unsafe fn execute_with_scratch(
         if r.dest_physical_pages() {
             unsafe { deliver_physical_pages(r, dest_pages, dest_on_stack, &payload[..n])? };
         } else if n > 0 {
-            crate::hle::kernelx::pagelog::note("DirectStorage write", dest, 0, n);
+            crate::hle::kernelx::page_log::note("DirectStorage write", dest, 0, n);
             if sparse_dest {
                 if !unsafe { write_title(dest, &payload[..n]) } {
                     return Err(E_ACCESS_VIOLATION);

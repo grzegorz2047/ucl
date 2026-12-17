@@ -29,7 +29,7 @@ pub mod memory_changes;
 pub(crate) mod window_use;
 pub mod lazy;
 pub mod mirrors;
-pub mod pagelog;
+pub mod page_log;
 
 mod virtual_mem;
 use virtual_mem::*;

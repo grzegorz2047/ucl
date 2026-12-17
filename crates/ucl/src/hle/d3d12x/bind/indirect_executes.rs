@@ -92,7 +92,7 @@ unsafe fn execute_indirect_snapshot(
     let pc: F = std::mem::transmute(super::super::real::orig_fn(this, 59));
     let dispatches = signature.dispatches();
     let _detail = crate::stall::detail_span(if dispatches { crate::stall::StallKind::DetailDispatch } else { crate::stall::StallKind::DetailDraw });
-    let _t = super::super::look_stats::deep().then(|| {
+    let _t = super::super::write_watch_stats::deep().then(|| {
         crate::hle::api_cost::time(if dispatches {
             crate::hle::api_cost::Call::DispatchRecord
         } else {
@@ -246,7 +246,7 @@ unsafe fn execute_indirect_snapshot(
             match run {
                 Ok(()) => {
                     ei_work(this, false, super::super::targets::RAN);
-                    super::super::watch::note(raw_pso, super::super::watch::INDIRECT_DIRECT_MESH, [max, 0, 0]);
+                    super::super::gpu_watchdog::note(raw_pso, super::super::gpu_watchdog::INDIRECT_DIRECT_MESH, [max, 0, 0]);
                     count(DRAWS);
                 }
                 Err(e) => {
@@ -432,10 +432,10 @@ unsafe fn execute_indirect_snapshot(
                     }
                 });
                 let probe = match (dred_ei, fb_dev.as_ref()) {
-                    (true, Some(dev)) => super::ei_probe::record_arg_probe(
+                    (true, Some(dev)) => super::indirect_probe::record_arg_probe(
                         this,
                         dev,
-                        &super::ei_probe::ArgProbe {
+                        &super::indirect_probe::ArgProbe {
                             at,
                             max,
                             stride: msig.byte_stride,
@@ -524,7 +524,7 @@ unsafe fn execute_indirect_snapshot(
                         });
                         if matches!(post_pass_stamp(false, k, max), PostPassStamp::MeshDone) {
                             if let Some(p) = &probe {
-                                super::ei_probe::record_mesh_done_probe(this, p);
+                                super::indirect_probe::record_mesh_done_probe(this, p);
                             }
                         }
                         return Ok(());
@@ -586,10 +586,10 @@ unsafe fn execute_indirect_snapshot(
                     if let Some(p) = &probe {
                         match post_pass_stamp(compute, k, max) {
                             PostPassStamp::Records => {
-                                super::ei_probe::record_records_probe(this, list, &res_buf, va - res_va, p);
+                                super::indirect_probe::record_records_probe(this, list, &res_buf, va - res_va, p);
                             }
                             PostPassStamp::MeshDone => {
-                                super::ei_probe::record_mesh_done_probe(this, p);
+                                super::indirect_probe::record_mesh_done_probe(this, p);
                             }
                             PostPassStamp::None => {}
                         }
@@ -606,7 +606,7 @@ unsafe fn execute_indirect_snapshot(
             match run {
                 Ok(()) => {
                     mesh_work(this, super::super::targets::RAN);
-                    super::super::watch::note(raw_pso, super::super::watch::INDIRECT_MESH, [max, 0, 0]);
+                    super::super::gpu_watchdog::note(raw_pso, super::super::gpu_watchdog::INDIRECT_MESH, [max, 0, 0]);
                     count(DRAWS);
                     static LOGGED: AtomicU64 = AtomicU64::new(0);
                     let n = LOGGED.fetch_add(1, Ordering::Relaxed) + 1;
@@ -873,7 +873,7 @@ unsafe fn execute_indirect_snapshot(
             let barriers = matches!(super::super::list_x::tracked_list_type(this), Some(t) if t == D3D12_COMMAND_LIST_TYPE_DIRECT || t == D3D12_COMMAND_LIST_TYPE_COMPUTE);
             if compute && max == 1 && dispatches && barriers {
                 let (from, at) = checked.as_ref().map_or((args, args_off), |c| c.arguments());
-                clamped = super::super::clamp::before(list, from, at, b.io + 4 * crate::gpu::recomp::IO_GROUP_LIMIT as u64);
+                clamped = super::super::indirect_clamp::before(list, from, at, b.io + 4 * crate::gpu::recomp::IO_GROUP_LIMIT as u64);
                 if clamped.is_some() {
                     rebind(this, list, &b, false);
                 }
@@ -928,7 +928,7 @@ unsafe fn execute_indirect_snapshot(
                         }
                         pc(this, sig, max, from, at, count_buf, count_off);
                     });
-                    super::super::clamp::done(list);
+                    super::super::indirect_clamp::done(list);
                 }
                 (Some(c), None) => {
                     super::super::gpu_profile::note_counts(&t, c.slot);

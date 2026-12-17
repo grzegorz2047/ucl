@@ -4,7 +4,7 @@ use super::super::super::dred::probe::{
     RECCAP_AT, RECL_AT, RECS_DONE_AT, R_ARGS_STAMP, R_COMPUTE, R_COUNT, R_MESH, R_MESH_STAMP,
     R_PRIMS, R_REC0, R_RECCAP, R_RECL, R_RECS_STAMP, R_TITLE, SLOT_BYTES, TITLE_AT,
 };
-use super::super::ei_probe::{
+use super::super::indirect_probe::{
     build_record_seq, last_record, plan_arg_probe, plan_mesh_done_probe, plan_record_probe,
     probe_cmds, probe_op_counts, ArgProbe, ProbeCmd, RecordStep,
 };

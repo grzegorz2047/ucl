@@ -281,20 +281,20 @@ fn ranked_preloads_defer_unknown_build_ahead() {
 
 #[test]
 fn preload_matches_exact_recipes_and_bounds_variants_on_windows_and_wine() {
-    assert_eq!(used::preload_cap_for(None, false), used::WINDOWS_PRELOAD_CAP);
-    assert!(used::preload_headroom_ok_for(Some(3 << 30), 20 << 30, 48 << 30));
-    assert!(used::preload_headroom_ok_for(Some(used::PRELOAD_MIN_AVAIL_PHYS), 40 << 30, 48 << 30));
-    assert!(!used::preload_headroom_ok_for(Some(used::PRELOAD_MIN_AVAIL_PHYS - 1), 20 << 30, 48 << 30));
-    assert!(!used::preload_headroom_ok_for(Some(4 << 30), 41 << 30, 48 << 30));
-    assert!(used::preload_headroom_ok_for(None, 20 << 30, 48 << 30));
-    assert_eq!(used::preload_cap_for(None, true), used::WINE_PRELOAD_CAP);
-    assert_eq!(used::preload_cap_for(Some("64"), false), 64);
-    assert_eq!(used::preload_cap_for(Some("64"), true), 64);
-    assert_eq!(used::preload_cap_for(Some("all"), false), usize::MAX);
-    assert_eq!(used::preload_cap_for(Some("unlimited"), false), usize::MAX);
-    assert_eq!(used::preload_cap_for(Some("all"), true), usize::MAX);
-    assert_eq!(used::preload_cap_for(Some("0"), false), 0);
-    assert_eq!(used::preload_cap_for(Some("0"), true), 0);
+    assert_eq!(used_pipelines::preload_cap_for(None, false), used_pipelines::WINDOWS_PRELOAD_CAP);
+    assert!(used_pipelines::preload_headroom_ok_for(Some(3 << 30), 20 << 30, 48 << 30));
+    assert!(used_pipelines::preload_headroom_ok_for(Some(used_pipelines::PRELOAD_MIN_AVAIL_PHYS), 40 << 30, 48 << 30));
+    assert!(!used_pipelines::preload_headroom_ok_for(Some(used_pipelines::PRELOAD_MIN_AVAIL_PHYS - 1), 20 << 30, 48 << 30));
+    assert!(!used_pipelines::preload_headroom_ok_for(Some(4 << 30), 41 << 30, 48 << 30));
+    assert!(used_pipelines::preload_headroom_ok_for(None, 20 << 30, 48 << 30));
+    assert_eq!(used_pipelines::preload_cap_for(None, true), used_pipelines::WINE_PRELOAD_CAP);
+    assert_eq!(used_pipelines::preload_cap_for(Some("64"), false), 64);
+    assert_eq!(used_pipelines::preload_cap_for(Some("64"), true), 64);
+    assert_eq!(used_pipelines::preload_cap_for(Some("all"), false), usize::MAX);
+    assert_eq!(used_pipelines::preload_cap_for(Some("unlimited"), false), usize::MAX);
+    assert_eq!(used_pipelines::preload_cap_for(Some("all"), true), usize::MAX);
+    assert_eq!(used_pipelines::preload_cap_for(Some("0"), false), 0);
+    assert_eq!(used_pipelines::preload_cap_for(Some("0"), true), 0);
 
     // Windows two-pass rank-ordered admission (cap = 4 over 4 keys):
     //   rank 0 (boot/menu gfx key 0x10): 3 recorded recipes (0xbb, 0xcc, 0xcd)
@@ -309,7 +309,7 @@ fn preload_matches_exact_recipes_and_bounds_variants_on_windows_and_wine() {
         (0x10, vec![0xbb, 0xcc, 0xcd]),
         (0x30, vec![0xd1, 0xd2]),
     ].into_iter().collect();
-    let budget = used::RankedPreloadBudget::build(&earlier, &recipes_by_key, 4);
+    let budget = used_pipelines::RankedPreloadBudget::build(&earlier, &recipes_by_key, 4);
 
     let keys = Mutex::new(HashSet::new());
     let recipes = Mutex::new(HashSet::new());
@@ -318,104 +318,104 @@ fn preload_matches_exact_recipes_and_bounds_variants_on_windows_and_wine() {
     // Even when higher-ranked world pipelines arrive FIRST in asset order, they cannot steal
     // slots from rank 0-2 boot/menu recipes.
     assert_eq!(
-        used::decide_preload_for(false, false, true, 0x40, 0, true, false, 4, Some(&budget), &keys, &recipes, &total),
-        used::PreloadDecision::SkippedRank
+        used_pipelines::decide_preload_for(false, false, true, 0x40, 0, true, false, 4, Some(&budget), &keys, &recipes, &total),
+        used_pipelines::PreloadDecision::SkippedRank
     );
     assert_eq!(
-        used::decide_preload_for(false, false, false, 0x30, 0xd2, true, true, 4, Some(&budget), &keys, &recipes, &total),
-        used::PreloadDecision::SkippedRank
+        used_pipelines::decide_preload_for(false, false, false, 0x30, 0xd2, true, true, 4, Some(&budget), &keys, &recipes, &total),
+        used_pipelines::PreloadDecision::SkippedRank
     );
     assert_eq!(
-        used::decide_preload_for(false, false, false, 0x30, 0xd1, true, true, 4, Some(&budget), &keys, &recipes, &total),
-        used::PreloadDecision::Admitted
+        used_pipelines::decide_preload_for(false, false, false, 0x30, 0xd1, true, true, 4, Some(&budget), &keys, &recipes, &total),
+        used_pipelines::PreloadDecision::Admitted
     );
     // Mesh stream with PS-before-MS runtime key 0x55 (not in recipes_by_key, admitted as a key in
     // Pass 1): first exact matching recipe (0xfa) is admitted into 0x55's key slot; duplicate is
     // SkippedDuplicate; a second distinct recipe (0xfb) on 0x55 gets SkippedRank (staying <= cap);
     // an unmatched variant (0xfc) gets SkippedRecipe.
     assert_eq!(
-        used::decide_preload_for(false, false, false, 0x55, 0xfc, true, false, 4, Some(&budget), &keys, &recipes, &total),
-        used::PreloadDecision::SkippedRecipe
+        used_pipelines::decide_preload_for(false, false, false, 0x55, 0xfc, true, false, 4, Some(&budget), &keys, &recipes, &total),
+        used_pipelines::PreloadDecision::SkippedRecipe
     );
     assert_eq!(
-        used::decide_preload_for(false, false, false, 0x55, 0xfa, true, true, 4, Some(&budget), &keys, &recipes, &total),
-        used::PreloadDecision::Admitted
+        used_pipelines::decide_preload_for(false, false, false, 0x55, 0xfa, true, true, 4, Some(&budget), &keys, &recipes, &total),
+        used_pipelines::PreloadDecision::Admitted
     );
     assert_eq!(
-        used::decide_preload_for(false, false, false, 0x55, 0xfa, true, true, 4, Some(&budget), &keys, &recipes, &total),
-        used::PreloadDecision::SkippedDuplicate
+        used_pipelines::decide_preload_for(false, false, false, 0x55, 0xfa, true, true, 4, Some(&budget), &keys, &recipes, &total),
+        used_pipelines::PreloadDecision::SkippedDuplicate
     );
     assert_eq!(
-        used::decide_preload_for(false, false, false, 0x55, 0xfb, true, true, 4, Some(&budget), &keys, &recipes, &total),
-        used::PreloadDecision::SkippedRank
+        used_pipelines::decide_preload_for(false, false, false, 0x55, 0xfb, true, true, 4, Some(&budget), &keys, &recipes, &total),
+        used_pipelines::PreloadDecision::SkippedRank
     );
     // Rank 0 arriving LAST: unmatched variant is SkippedRecipe, first recorded recipe (0xbb) is
     // guaranteed Admitted, duplicate is SkippedDuplicate, extra variant (0xcc) gets SkippedRank
     // because cap=4 was spent giving ranks 0..3 one slot each; rank 1 compute is guaranteed Admitted.
     assert_eq!(
-        used::decide_preload_for(false, false, false, 0x10, 0xaa, true, false, 4, Some(&budget), &keys, &recipes, &total),
-        used::PreloadDecision::SkippedRecipe
+        used_pipelines::decide_preload_for(false, false, false, 0x10, 0xaa, true, false, 4, Some(&budget), &keys, &recipes, &total),
+        used_pipelines::PreloadDecision::SkippedRecipe
     );
     assert_eq!(
-        used::decide_preload_for(false, false, false, 0x10, 0xbb, true, true, 4, Some(&budget), &keys, &recipes, &total),
-        used::PreloadDecision::Admitted
+        used_pipelines::decide_preload_for(false, false, false, 0x10, 0xbb, true, true, 4, Some(&budget), &keys, &recipes, &total),
+        used_pipelines::PreloadDecision::Admitted
     );
     assert_eq!(
-        used::decide_preload_for(false, false, false, 0x10, 0xbb, true, true, 4, Some(&budget), &keys, &recipes, &total),
-        used::PreloadDecision::SkippedDuplicate
+        used_pipelines::decide_preload_for(false, false, false, 0x10, 0xbb, true, true, 4, Some(&budget), &keys, &recipes, &total),
+        used_pipelines::PreloadDecision::SkippedDuplicate
     );
     assert_eq!(
-        used::decide_preload_for(false, false, false, 0x10, 0xcc, true, true, 4, Some(&budget), &keys, &recipes, &total),
-        used::PreloadDecision::SkippedRank
+        used_pipelines::decide_preload_for(false, false, false, 0x10, 0xcc, true, true, 4, Some(&budget), &keys, &recipes, &total),
+        used_pipelines::PreloadDecision::SkippedRank
     );
     assert_eq!(
-        used::decide_preload_for(false, false, true, 0x20, 0, true, false, 4, Some(&budget), &keys, &recipes, &total),
-        used::PreloadDecision::Admitted
+        used_pipelines::decide_preload_for(false, false, true, 0x20, 0, true, false, 4, Some(&budget), &keys, &recipes, &total),
+        used_pipelines::PreloadDecision::Admitted
     );
     assert_eq!(
-        used::decide_preload_for(false, false, true, 0x20, 0, true, false, 4, Some(&budget), &keys, &recipes, &total),
-        used::PreloadDecision::SkippedDuplicate
+        used_pipelines::decide_preload_for(false, false, true, 0x20, 0, true, false, 4, Some(&budget), &keys, &recipes, &total),
+        used_pipelines::PreloadDecision::SkippedDuplicate
     );
 
     // Pass 2 fills remaining slots in rank order when cap > number of keys (cap = 6 over 5 keys:
     // Pass 1 reserves 5 slots for ranks 0..4, Pass 2 gives the 6th slot to rank 0's 2nd recipe 0xcc).
-    let budget6 = used::RankedPreloadBudget::build(&earlier, &recipes_by_key, 6);
+    let budget6 = used_pipelines::RankedPreloadBudget::build(&earlier, &recipes_by_key, 6);
     let keys6 = Mutex::new(HashSet::new());
     let recipes6 = Mutex::new(HashSet::new());
     let total6 = AtomicUsize::new(0);
     assert_eq!(
-        used::decide_preload_for(false, false, false, 0x10, 0xcc, true, true, 6, Some(&budget6), &keys6, &recipes6, &total6),
-        used::PreloadDecision::Admitted
+        used_pipelines::decide_preload_for(false, false, false, 0x10, 0xcc, true, true, 6, Some(&budget6), &keys6, &recipes6, &total6),
+        used_pipelines::PreloadDecision::Admitted
     );
     assert_eq!(
-        used::decide_preload_for(false, false, false, 0x10, 0xcd, true, true, 6, Some(&budget6), &keys6, &recipes6, &total6),
-        used::PreloadDecision::SkippedRank
+        used_pipelines::decide_preload_for(false, false, false, 0x10, 0xcd, true, true, 6, Some(&budget6), &keys6, &recipes6, &total6),
+        used_pipelines::PreloadDecision::SkippedRank
     );
     assert_eq!(
-        used::decide_preload_for(false, false, true, 0x40, 0, true, false, 6, Some(&budget6), &keys6, &recipes6, &total6),
-        used::PreloadDecision::Admitted
+        used_pipelines::decide_preload_for(false, false, true, 0x40, 0, true, false, 6, Some(&budget6), &keys6, &recipes6, &total6),
+        used_pipelines::PreloadDecision::Admitted
     );
 
     // Cap 0 disables preloading outright (while still filtering unmatched graphics recipes).
     assert_eq!(
-        used::decide_preload_for(false, false, false, 0x50, 0xee, true, false, 0, None, &Mutex::new(HashSet::new()), &Mutex::new(HashSet::new()), &AtomicUsize::new(0)),
-        used::PreloadDecision::SkippedRecipe
+        used_pipelines::decide_preload_for(false, false, false, 0x50, 0xee, true, false, 0, None, &Mutex::new(HashSet::new()), &Mutex::new(HashSet::new()), &AtomicUsize::new(0)),
+        used_pipelines::PreloadDecision::SkippedRecipe
     );
     assert_eq!(
-        used::decide_preload_for(false, false, true, 0x50, 0, false, false, 0, None, &Mutex::new(HashSet::new()), &Mutex::new(HashSet::new()), &AtomicUsize::new(0)),
-        used::PreloadDecision::SkippedCap
+        used_pipelines::decide_preload_for(false, false, true, 0x50, 0, false, false, 0, None, &Mutex::new(HashSet::new()), &Mutex::new(HashSet::new()), &AtomicUsize::new(0)),
+        used_pipelines::PreloadDecision::SkippedCap
     );
 
     // `UCL_PSO_PRELOAD_CAP=all` (usize::MAX) still filters unmatched recipes on Windows unless
     // `UCL_PSO_PRELOAD=all` opts back into all variants.
     let uncapped_total = AtomicUsize::new(0);
     assert_eq!(
-        used::decide_preload_for(false, false, false, 0x60, 0xee, true, false, usize::MAX, None, &keys, &recipes, &uncapped_total),
-        used::PreloadDecision::SkippedRecipe
+        used_pipelines::decide_preload_for(false, false, false, 0x60, 0xee, true, false, usize::MAX, None, &keys, &recipes, &uncapped_total),
+        used_pipelines::PreloadDecision::SkippedRecipe
     );
     assert_eq!(
-        used::decide_preload_for(false, true, false, 0x60, 0xee, true, false, usize::MAX, None, &keys, &recipes, &uncapped_total),
-        used::PreloadDecision::Admitted
+        used_pipelines::decide_preload_for(false, true, false, 0x60, 0xee, true, false, usize::MAX, None, &keys, &recipes, &uncapped_total),
+        used_pipelines::PreloadDecision::Admitted
     );
 
     // Under Wine (`under_wine = true`), the rank cutoff does NOT apply so the PS5/Wine path stays
@@ -424,16 +424,16 @@ fn preload_matches_exact_recipes_and_bounds_variants_on_windows_and_wine() {
     let wine_recipes = Mutex::new(HashSet::new());
     let wine_total = AtomicUsize::new(0);
     assert_eq!(
-        used::decide_preload_for(true, false, true, 0x999, 0, true, false, 2, None, &wine_keys, &wine_recipes, &wine_total),
-        used::PreloadDecision::Admitted
+        used_pipelines::decide_preload_for(true, false, true, 0x999, 0, true, false, 2, None, &wine_keys, &wine_recipes, &wine_total),
+        used_pipelines::PreloadDecision::Admitted
     );
     assert_eq!(
-        used::decide_preload_for(true, false, false, 0x888, 0xf1, true, true, 2, None, &wine_keys, &wine_recipes, &wine_total),
-        used::PreloadDecision::Admitted
+        used_pipelines::decide_preload_for(true, false, false, 0x888, 0xf1, true, true, 2, None, &wine_keys, &wine_recipes, &wine_total),
+        used_pipelines::PreloadDecision::Admitted
     );
     assert_eq!(
-        used::decide_preload_for(true, false, true, 0x777, 0, true, false, 2, None, &wine_keys, &wine_recipes, &wine_total),
-        used::PreloadDecision::SkippedCap
+        used_pipelines::decide_preload_for(true, false, true, 0x777, 0, true, false, 2, None, &wine_keys, &wine_recipes, &wine_total),
+        used_pipelines::PreloadDecision::SkippedCap
     );
 
     // `gfx_records::payload_shader_set_key` extracts the shader-set key from pipeline records
@@ -453,10 +453,10 @@ fn preload_matches_exact_recipes_and_bounds_variants_on_windows_and_wine() {
 
 #[test]
 fn preload_admission_line_reports_preloaded_and_skipped_counts() {
-    let empty = used::PreloadAdmissionStats { cap: 512, ..Default::default() };
+    let empty = used_pipelines::PreloadAdmissionStats { cap: 512, ..Default::default() };
     assert!(preload_admission_line(&empty, &empty).is_none());
 
-    let now = used::PreloadAdmissionStats {
+    let now = used_pipelines::PreloadAdmissionStats {
         admitted: 512,
         skipped_rank: 1500,
         skipped_recipe: 2800,
@@ -891,66 +891,66 @@ fn skip_promotion_slot_releases_when_build_starts_and_skip_frames_dedup_per_fram
 fn preload_headroom_allows_large_menu_private_when_commit_healthy_and_enforces_ceilings() {
     const MB: u64 = 1 << 20;
     const GB: u64 = 1 << 30;
-    let min_avail = used::PRELOAD_MIN_AVAIL_PHYS;
+    let min_avail = used_pipelines::PRELOAD_MIN_AVAIL_PHYS;
     assert_eq!(min_avail, 768 * MB);
 
     // Aligned with `CACHED_BLOB_COMPILES` `768/1024 MiB` phys + `4/5 GiB` commit hysteresis:
     // - Unthrottled (`ram_throttled=false`) with `>= 768 MiB` phys, `< 85%` commit, `>= 4 GiB` free
     //   commit continues preloading.
-    assert_eq!(used::PRELOAD_MIN_AVAIL_PHYS, 768 * MB);
-    assert_eq!(used::AHEAD_MIN_AVAIL_PHYS, 768 * MB);
+    assert_eq!(used_pipelines::PRELOAD_MIN_AVAIL_PHYS, 768 * MB);
+    assert_eq!(used_pipelines::AHEAD_MIN_AVAIL_PHYS, 768 * MB);
     assert!(
-        used::preload_headroom_ok_with_hysteresis(false, Some(768 * MB), 28 * GB, 48 * GB, min_avail),
+        used_pipelines::preload_headroom_ok_with_hysteresis(false, Some(768 * MB), 28 * GB, 48 * GB, min_avail),
         "768 MiB avail_phys with 20 GiB free commit (<85%) and unthrottled latch continues preloading"
     );
     assert!(
-        used::preload_headroom_ok_with_hysteresis(false, Some(1024 * MB), 39 * GB, 48 * GB, min_avail),
+        used_pipelines::preload_headroom_ok_with_hysteresis(false, Some(1024 * MB), 39 * GB, 48 * GB, min_avail),
         "1024 MiB avail_phys with 9 GiB free commit (<85%) and unthrottled latch continues preloading"
     );
 
     // Below 768 MiB physical floor pauses preloads unconditionally (no stale 256/384 MiB bypass).
     assert!(
-        !used::preload_headroom_ok_with_hysteresis(false, Some(767 * MB), 26 * GB, 48 * GB, min_avail),
+        !used_pipelines::preload_headroom_ok_with_hysteresis(false, Some(767 * MB), 26 * GB, 48 * GB, min_avail),
         "avail_phys below 768 MiB must pause preloads"
     );
     assert!(
-        !used::preload_headroom_ok_with_hysteresis(false, Some(403 * MB), 26 * GB, 48 * GB, min_avail),
+        !used_pipelines::preload_headroom_ok_with_hysteresis(false, Some(403 * MB), 26 * GB, 48 * GB, min_avail),
         "403 MiB avail_phys must pause preloads under 768 MiB alignment"
     );
 
     // Active RAM/VRAM hysteresis latch (`ram_throttled=true`) keeps preloads paused at 900 MiB
     // until physical RAM recovers to >= 1024 MiB and free commit to >= 5 GiB.
     assert!(
-        !used::preload_headroom_ok_with_hysteresis(true, Some(900 * MB), 26 * GB, 48 * GB, min_avail),
+        !used_pipelines::preload_headroom_ok_with_hysteresis(true, Some(900 * MB), 26 * GB, 48 * GB, min_avail),
         "active RAM/VRAM hysteresis latch must hold preloads paused at 900 MiB"
     );
     assert!(
-        !used::preload_headroom_ok_with_hysteresis(true, Some(2 * GB), 26 * GB, 48 * GB, min_avail),
+        !used_pipelines::preload_headroom_ok_with_hysteresis(true, Some(2 * GB), 26 * GB, 48 * GB, min_avail),
         "active hard-reclaim / RAM hysteresis latch must pause preloads even above 1024 MiB"
     );
 
     // Explicit `UCL_PRELOAD_MIN_AVAIL_MB` override (e.g. 1536 MiB) is still honored.
     assert!(
-        !used::preload_headroom_ok_with_hysteresis(false, Some(1024 * MB), 26 * GB, 48 * GB, 1536 * MB),
+        !used_pipelines::preload_headroom_ok_with_hysteresis(false, Some(1024 * MB), 26 * GB, 48 * GB, 1536 * MB),
         "explicit min_avail_phys override must still be respected"
     );
 
     // Free commit below 4 GiB or >= 85% sys_commit pauses preloads even when avail_phys is high.
     assert!(
-        !used::preload_headroom_ok_with_hysteresis(false, Some(4 * GB), 13 * GB, 16 * GB, min_avail),
+        !used_pipelines::preload_headroom_ok_with_hysteresis(false, Some(4 * GB), 13 * GB, 16 * GB, min_avail),
         "avail_commit < 4 GiB must pause preloads to prevent commit exhaustion"
     );
     assert!(
-        !used::preload_headroom_ok_with_hysteresis(false, Some(4 * GB), 85 * GB, 100 * GB, min_avail),
+        !used_pipelines::preload_headroom_ok_with_hysteresis(false, Some(4 * GB), 85 * GB, 100 * GB, min_avail),
         "hard >=85% sys_commit cap always pauses preloads"
     );
 
     // Speculative `UCL_PSO_AHEAD` headroom uses the exact same 768/1024 MiB hysteresis + commit gates.
-    assert!(used::ahead_headroom_ok_for(Some(768 * MB), 28 * GB, 48 * GB));
-    assert!(!used::ahead_headroom_ok_for(Some(767 * MB), 28 * GB, 48 * GB));
-    assert!(!used::ahead_headroom_ok_with_hysteresis(true, Some(900 * MB), 28 * GB, 48 * GB));
-    assert!(!used::ahead_headroom_ok_for(Some(4 * GB), 13 * GB, 16 * GB));
-    assert!(!used::ahead_headroom_ok_for(Some(4 * GB), 85 * GB, 100 * GB));
-    assert!(used::ahead_headroom_ok_for(None, 28 * GB, 48 * GB));
-    assert!(!used::ahead_headroom_ok_with_hysteresis(true, None, 28 * GB, 48 * GB));
+    assert!(used_pipelines::ahead_headroom_ok_for(Some(768 * MB), 28 * GB, 48 * GB));
+    assert!(!used_pipelines::ahead_headroom_ok_for(Some(767 * MB), 28 * GB, 48 * GB));
+    assert!(!used_pipelines::ahead_headroom_ok_with_hysteresis(true, Some(900 * MB), 28 * GB, 48 * GB));
+    assert!(!used_pipelines::ahead_headroom_ok_for(Some(4 * GB), 13 * GB, 16 * GB));
+    assert!(!used_pipelines::ahead_headroom_ok_for(Some(4 * GB), 85 * GB, 100 * GB));
+    assert!(used_pipelines::ahead_headroom_ok_for(None, 28 * GB, 48 * GB));
+    assert!(!used_pipelines::ahead_headroom_ok_with_hysteresis(true, None, 28 * GB, 48 * GB));
 }

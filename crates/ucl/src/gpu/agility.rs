@@ -435,5 +435,4 @@ pub fn enable_debug_layer() -> &'static Result<(), String> {
 }
 
 #[cfg(test)]
-#[path = "agility_tests.rs"]
 mod tests;

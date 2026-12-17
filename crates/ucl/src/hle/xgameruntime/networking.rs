@@ -611,7 +611,7 @@ pub unsafe extern "system" fn XNetworkingGetConnectivityHint(out: *mut XNetworki
     if out.is_null() {
         return E_INVALIDARG;
     }
-    if crate::hle::netoff::enabled() {
+    if crate::hle::offline_network::enabled() {
         static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if !LOGGED.swap(true, Ordering::Relaxed) {
             crate::xlog_info!("XNetworkingGetConnectivityHint: UCL_NETWORK=0 → offline (ConnectivityLevelHint::None)");

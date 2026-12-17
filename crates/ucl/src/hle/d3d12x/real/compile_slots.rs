@@ -1060,7 +1060,7 @@ fn refresh_cached_blob_throttle_state() -> (CachedBlobThrottleCause, bool, bool,
 
 /// Unified live RAM/VRAM throttle signal shared between `CACHED_BLOB_COMPILES` (`768/1024 MiB`
 /// phys + `4/5 GiB` free commit hysteresis + hard VRAM reclaim) and speculative preload/ahead
-/// admission (`pso_async::used`).
+/// admission (`pso_async::used_pipelines`).
 pub(in crate::hle::d3d12x) fn cached_blob_ram_throttled() -> bool {
     #[cfg(test)]
     if let Some(forced) = TEST_CACHED_BLOB_THROTTLED.with(|c| c.get()) {

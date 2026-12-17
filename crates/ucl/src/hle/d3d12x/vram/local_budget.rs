@@ -2371,7 +2371,7 @@ fn maybe_trim_alloc_pool_from_observe(hard: bool) {
 /// `RECLAIM_COOLDOWN` and never blocking on `TRACKER` via `try_lock`) when usage exceeds an active
 /// residency ceiling or OS hard-pressure threshold.
 pub fn observe_segments(live_local: Option<Segment>, live_non_local: Option<Segment>) -> bool {
-    let _ = super::super::memory_report::other_sweep::maybe_run_growth_sweep(
+    let _ = super::super::memory_report::va_sweep::maybe_run_growth_sweep(
         live_local,
         live_non_local,
     );
@@ -5457,7 +5457,7 @@ pub(in crate::hle::d3d12x) fn note_buffer_tiles_refused(dev: &ID3D12Device, tile
 
 /// Periodic 2-second status line while local or total residency capping is active.
 pub fn status_line(live_local: Option<Segment>, live_non_local: Option<Segment>) -> Option<String> {
-    let _ = super::super::memory_report::other_sweep::maybe_run_growth_sweep(
+    let _ = super::super::memory_report::va_sweep::maybe_run_growth_sweep(
         live_local,
         live_non_local,
     );

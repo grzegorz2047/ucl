@@ -236,7 +236,7 @@ fn released_queued_pipeline_drops_job_immediately_before_workers_drain() {
     for k in 0..m {
         let standin = 0x7E57_A200usize + k;
         let key = 0x5EED_A200u64 + k as u64;
-        used::earlier_run_used(key);
+        used_pipelines::earlier_run_used(key);
         let (tx, g) = (p_tx.clone(), p_gate.clone());
         submit_lazy(standin, false, Box::new(move || {
             let _ = tx.send(());
@@ -253,7 +253,7 @@ fn released_queued_pipeline_drops_job_immediately_before_workers_drain() {
     }
     let target_p = 0x7E57_A2FFusize;
     let key_p = 0x5EED_A2FFu64;
-    used::earlier_run_used(key_p);
+    used_pipelines::earlier_run_used(key_p);
     let (ran_p, dropped_p) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
     let (ran_job, flag_p) = (ran_p.clone(), DropFlag(dropped_p.clone()));
     submit_lazy(target_p, false, Box::new(move || {
@@ -722,7 +722,7 @@ fn preload_pressure_pauses_drains_and_resumes_independently_while_demand_promote
     struct ResetPreloadPressure;
     impl Drop for ResetPreloadPressure {
         fn drop(&mut self) {
-            used::set_force_preload_headroom_off(false);
+            used_pipelines::set_force_preload_headroom_off(false);
         }
     }
     let _reset = ResetPreloadPressure;
@@ -760,7 +760,7 @@ fn preload_pressure_pauses_drains_and_resumes_independently_while_demand_promote
 
     // (a) Under memory pressure, preload workers drain all ranked jobs from `queue()` into the
     // bounded weak paused set without building any of them.
-    used::set_force_preload_headroom_off(true);
+    used_pipelines::set_force_preload_headroom_off(true);
     schedule(&b_want, Priority::Preload, true, Some(10));
     schedule(&b_bound, Priority::Preload, true, Some(11));
     schedule(&b_orphan, Priority::Preload, true, Some(12));
@@ -806,7 +806,7 @@ fn preload_pressure_pauses_drains_and_resumes_independently_while_demand_promote
 
     // (c) Restoring healthy headroom resumes remaining paused preloads automatically via the
     // preload worker's periodic poll — with ZERO draws, ZERO demand, and ZERO new submits.
-    used::set_force_preload_headroom_off(false);
+    used_pipelines::set_force_preload_headroom_off(false);
     wait_until(
         &|| b_auto_lo.completed.load(Ordering::Acquire) && b_auto_hi.completed.load(Ordering::Acquire),
         "paused ranked preloads must auto-resume on healthy headroom without any demand arriving",

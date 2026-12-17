@@ -30,7 +30,7 @@ pub(in crate::hle::d3d12x) unsafe fn refresh_for_with_writes(
     let t1 = std::time::Instant::now();
     // (UCL's copy of the frame to its window reads no memory of the title)
     let look = should_look(old, look_skip(), super::super::present::presenting());
-    if look && super::super::look_stats::on() {
+    if look && super::super::write_watch_stats::on() {
         CLOSED_AGO.with(|c| c.set(youngest_closed(lists).map(|t| now_us().saturating_sub(t))));
     }
     let mut sample = measure.then(super::super::sparse::LookSample::default);
@@ -181,7 +181,7 @@ pub(super) unsafe fn take_written_with_options(
     let Some(end) = base.checked_add(size) else { return false };
     let mut at = base;
     // (`UCL_LOOK_STATS=2`: each call timed, for the look split)
-    let split = super::super::look_stats::deep();
+    let split = super::super::write_watch_stats::deep();
     let watch_flags = if split_reset { 0 } else { WRITE_WATCH_FLAG_RESET };
     let bounded = bound_watch_pages();
     while at < end {
@@ -203,7 +203,7 @@ pub(super) unsafe fn take_written_with_options(
                 if let Some(log) = deep_log.as_deref_mut() {
                     log.push((took, end - at, pages));
                 } else {
-                    super::super::look_stats::watch_call(took, end - at, pages);
+                    super::super::write_watch_stats::watch_call(took, end - at, pages);
                 }
             }
             if let Some(m) = measurement.as_mut() {

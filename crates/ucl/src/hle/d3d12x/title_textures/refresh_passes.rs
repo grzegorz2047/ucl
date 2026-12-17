@@ -228,11 +228,11 @@ unsafe fn refresh_parts(
             dirty.dedup();
             return dirty.len();
         }
-        if super::super::look_stats::deep() {
+        if super::super::write_watch_stats::deep() {
             // (the walk made a block hot since the look before began: written up to a walk pass
             // ago, and only this look takes it)
             let before = last_look().0;
-            super::super::look_stats::walk_stale(before != 0 && WALK_FOUND.load(Ordering::Acquire) >= before);
+            super::super::write_watch_stats::walk_stale(before != 0 && WALK_FOUND.load(Ordering::Acquire) >= before);
             super::super::sparse::note_look();
         }
         note_look_began(began, frame);
@@ -282,7 +282,7 @@ unsafe fn refresh_parts(
                 });
             }
         }
-        DIRTY_BUF.with(|d| super::super::look_stats::look(&d.borrow(), ahead, watch_t0.elapsed(), CLOSED_AGO.with(|c| c.take())));
+        DIRTY_BUF.with(|d| super::super::write_watch_stats::look(&d.borrow(), ahead, watch_t0.elapsed(), CLOSED_AGO.with(|c| c.take())));
         if let Some(measurement) = &measurement {
             note_watch_measurement(&call_ranges, measurement);
         }
@@ -339,7 +339,7 @@ unsafe fn refresh_parts(
         let mut sparse_retries = 0usize;
         let (outcome, guard) = DIRTY_BUF.with(|dcell| {
             let dirty = dcell.borrow();
-            super::super::bvh_want::written(&dirty, page as usize);
+            super::super::bvh_tile_demand::written(&dirty, page as usize);
             let mut outcome = super::super::sparse::PreparationOutcome::RetryRequired;
             let mut guard = None;
             for attempt in 0..3 {

@@ -475,7 +475,7 @@ impl State {
         #[cfg(target_arch = "x86_64")]
         let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
         let any_lazy = crate::hle::kernelx::lazy::any_sparse_marked();
-        let deep_stats = super::super::look_stats::deep();
+        let deep_stats = super::super::write_watch_stats::deep();
         let mut at = dst;
         let mut src_off = off;
         let end = dst + len;
@@ -509,7 +509,7 @@ impl State {
                                         break;
                                     }
                                 } else if source.iter().any(|&b| b != 0) {
-                                    crate::hle::kernelx::pagelog::note("GPU bytes left out: the tile's memory changed since the copy", pg_at, 0, 0);
+                                    crate::hle::kernelx::page_log::note("GPU bytes left out: the tile's memory changed since the copy", pg_at, 0, 0);
                                 }
                                 pg_at += step;
                                 pg_src += step;
@@ -541,7 +541,7 @@ impl State {
                             let pg = pg_at & !(PAGE - 1);
                             let step = (pg + PAGE).min(tile_end) - pg_at;
                             if std::slice::from_raw_parts(p.add(pg_src), step).iter().any(|&b| b != 0) {
-                                crate::hle::kernelx::pagelog::note("GPU bytes left out: the tile's memory changed since the copy", pg_at, 0, 0);
+                                crate::hle::kernelx::page_log::note("GPU bytes left out: the tile's memory changed since the copy", pg_at, 0, 0);
                             }
                             pg_at += step;
                             pg_src += step;
@@ -578,7 +578,7 @@ impl State {
                                 tile_sent_changed = true;
                             }
                         } else if source.iter().any(|&b| b != 0) {
-                            crate::hle::kernelx::pagelog::note("GPU bytes left out: the tile's memory changed since the copy", pg_at, 0, 0);
+                            crate::hle::kernelx::page_log::note("GPU bytes left out: the tile's memory changed since the copy", pg_at, 0, 0);
                         }
                         pg_at += step;
                         pg_src += step;
@@ -669,7 +669,7 @@ impl State {
             8 => (*(cpu as *const AtomicU64)).store(value, Ordering::Release),
             _ => return,
         }
-        if self.own_pages.len() < OWN_PAGES_MAX && super::super::look_stats::deep() {
+        if self.own_pages.len() < OWN_PAGES_MAX && super::super::write_watch_stats::deep() {
             self.own_pages.push(cpu & !(PAGE - 1));
         }
         if clean {
@@ -1342,7 +1342,7 @@ pub(super) unsafe fn readback_after_execute_with(state_lock: &Mutex<Option<State
     // `false` concurrently on `ucl-defer-flush`).
     let mut need_sync_gate = false;
     let (mut plan, mut excess) = {
-        let t0 = (is_global && super::super::look_stats::deep()).then(std::time::Instant::now);
+        let t0 = (is_global && super::super::write_watch_stats::deep()).then(std::time::Instant::now);
         let mut g = if is_global { lock_for_submit() } else { state_lock.lock().unwrap() };
         let _held = is_global.then(|| holding(Holder::After));
         if let Some(t0) = t0 {
@@ -1363,7 +1363,7 @@ pub(super) unsafe fn readback_after_execute_with(state_lock: &Mutex<Option<State
         let measure = super::super::memory_report::enabled();
         let (mut uploads, timing) = UploadGateTiming::acquire(measure);
         let (sync_plan, sync_excess) = {
-            let t0 = super::super::look_stats::deep().then(std::time::Instant::now);
+            let t0 = super::super::write_watch_stats::deep().then(std::time::Instant::now);
             let mut g = lock_for_submit();
             let _held = holding(Holder::After);
             if let Some(t0) = t0 {
@@ -1501,7 +1501,7 @@ pub unsafe fn settle_readbacks_within(ms: u64) -> bool {
         return true;
     }
     // (`UCL_LOOK_STATS=2`: the time a title's thread spends here when it looks at a fence)
-    let _cost = super::super::look_stats::deep().then(|| crate::hle::api_cost::time(crate::hle::api_cost::Call::FenceSettle));
+    let _cost = super::super::write_watch_stats::deep().then(|| crate::hle::api_cost::time(crate::hle::api_cost::Call::FenceSettle));
     let Some(rb) = readbacks_arc() else { return true };
     settle_readbacks_with(&STATE, &rb, Drain::TitleDone, 300, Some(ms))
 }

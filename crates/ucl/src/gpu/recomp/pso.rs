@@ -16,7 +16,7 @@ use super::{dxc, interface, translate, Mode, Options};
 use crate::gpu::xbox;
 
 #[cfg(test)]
-mod offline_cold_profile;
+mod offline_cold_profile_tests;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Stage {
@@ -3592,7 +3592,7 @@ mod shader_cache_tests;
 mod direct_probe_tests;
 
 #[cfg(test)]
-mod compile_time_bench;
+mod compile_time_bench_tests;
 
 #[cfg(test)]
 mod tgsm_overflow_tests {

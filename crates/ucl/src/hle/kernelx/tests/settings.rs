@@ -7,25 +7,25 @@ fn a_crash_report_names_the_page_last_placed_at_the_address_and_its_bytes() {
     // (addresses no other test notes; the log is shared by the whole process)
     let (old, home, at, other) = (0x7e10_0000_0000usize, 0x7e20_0000_0000usize, 0x7e30_0000_0000usize, 0x7e40_0000_0000usize);
     let (p, q) = (0x7e5a, 0x7e5b);
-    pagelog::reserve();
-    pagelog::note("page mapped (never used: zeros on first touch)", old, 0, p);
+    page_log::reserve();
+    page_log::note("page mapped (never used: zeros on first touch)", old, 0, p);
     // (the handler does not wait for the log either: while another test notes something its event is dropped)
     let noted = (0..500).any(|_| {
-        pagelog::note_from_handler("first touch by a write (committed zeros)", old + 0x40, 0, 0) || {
+        page_log::note_from_handler("first touch by a write (committed zeros)", old + 0x40, 0, 0) || {
             std::thread::sleep(std::time::Duration::from_millis(1));
             false
         }
     });
     assert!(noted, "the first touch is noted once nobody else holds the log");
-    pagelog::note("page unmapped (copied home)", old, 0, p);
-    pagelog::note("page mapped at its home", home, 0, p);
-    pagelog::note("page mapped elsewhere, was never used here", other, at, p);
-    pagelog::note("page mapped (never used: zeros on first touch)", other, 0, q);
-    pagelog::note("DirectStorage write", at - 0x100, 0, 0x200); // bytes, over the page's start
-    pagelog::note("DirectStorage write", 0x7e70_0000_0000, 0, p); // bytes that happen to equal the page number
+    page_log::note("page unmapped (copied home)", old, 0, p);
+    page_log::note("page mapped at its home", home, 0, p);
+    page_log::note("page mapped elsewhere, was never used here", other, at, p);
+    page_log::note("page mapped (never used: zeros on first touch)", other, 0, q);
+    page_log::note("DirectStorage write", at - 0x100, 0, 0x200); // bytes, over the page's start
+    page_log::note("DirectStorage write", 0x7e70_0000_0000, 0, p); // bytes that happen to equal the page number
     // (a crash report does not wait for the log: while another test notes something it says nothing)
     let history = |a: usize| {
-        (0..500).find_map(|_| Some(pagelog::page_history(a)).filter(|h| !h.is_empty()).or_else(|| {
+        (0..500).find_map(|_| Some(page_log::page_history(a)).filter(|h| !h.is_empty()).or_else(|| {
             std::thread::sleep(std::time::Duration::from_millis(1));
             None
         }))
@@ -37,16 +37,16 @@ fn a_crash_report_names_the_page_last_placed_at_the_address_and_its_bytes() {
     }
     assert!(!h.contains("0x7e7000000000"), "a DirectStorage count of bytes is not a page number: {h}");
     assert!(history(other).is_some_and(|h| h.starts_with(&format!("page {q:#x}: "))), "the page placed there after the other one left");
-    assert_eq!(pagelog::page_history(0x7e60_0000_0000), "", "nothing was ever placed there");
+    assert_eq!(page_log::page_history(0x7e60_0000_0000), "", "nothing was ever placed there");
 
     unsafe {
         let a = mem::VirtualAlloc(std::ptr::null(), PHYS_PAGE, mem::MEM_RESERVE, mem::PAGE_READWRITE) as usize;
         assert_ne!(a, 0);
-        assert_eq!(pagelog::page_bytes(a + 0x100), "not committed");
+        assert_eq!(page_log::page_bytes(a + 0x100), "not committed");
         assert!(!mem::VirtualAlloc(a as *const c_void, 0x1000, mem::MEM_COMMIT, mem::PAGE_READWRITE).is_null());
         std::ptr::write_volatile((a + 0x100) as *mut u32, 0x0101_0101);
-        assert_eq!(pagelog::page_bytes(a + 0x100), "4 of 4096 readable bytes not zero (4 of the 256 around the address)");
-        assert_eq!(pagelog::page_bytes(a + 0xF00), "4 of 4096 readable bytes not zero (0 of the 256 around the address)");
+        assert_eq!(page_log::page_bytes(a + 0x100), "4 of 4096 readable bytes not zero (4 of the 256 around the address)");
+        assert_eq!(page_log::page_bytes(a + 0xF00), "4 of 4096 readable bytes not zero (0 of the 256 around the address)");
         mem::VirtualFree(a as *mut c_void, 0, mem::MEM_RELEASE);
     }
 }

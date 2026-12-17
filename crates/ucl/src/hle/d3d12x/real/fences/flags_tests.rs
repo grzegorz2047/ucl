@@ -29,7 +29,7 @@ fn dev_create_fence_sanitizes_console_flags() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "hle::d3d12x::real::fences::fence_flags_tests::dev_create_fence_sanitizes_console_flags",
+                "hle::d3d12x::real::fences::flags_tests::dev_create_fence_sanitizes_console_flags",
                 "--nocapture",
             ])
             .env(CHILD, "1")

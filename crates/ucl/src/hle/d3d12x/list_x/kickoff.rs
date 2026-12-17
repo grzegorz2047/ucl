@@ -167,7 +167,7 @@ impl SplitCarry {
 /// NVIDIA removes the device). The new recording goes onto a spare PC list of the wrapper whose
 /// submits are done, or a new one, reset like `primary` would be. None: it could not be.
 pub(in crate::hle::d3d12x) unsafe fn reset_stand_in(wrapper: *mut c_void, primary: *mut c_void, alloc: usize, pso: usize) -> Option<usize> {
-    let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ListLifecycle);
+    let _t = crate::hle::api_cost::time_if(super::super::write_watch_stats::deep(), crate::hle::api_cost::Call::ListLifecycle);
     let ty = list_type(primary);
     if ty == D3D12_COMMAND_LIST_TYPE_BUNDLE || alloc == 0 {
         return None;
@@ -875,7 +875,7 @@ unsafe fn wait_memory(list: *mut c_void, va: u64, width: u8, comparison: u32, va
     // (the wait reads the memory on the CPU: the title's own memory too, which `cpu_writes` fills;
     // in a GPU view at its CPU view, where what the lists write into its tiles is read back)
     let at = cpu_at(va);
-    super::super::bind::want_view(super::super::view_want::Path::Wait, va, n);
+    super::super::bind::want_view(super::super::gpu_view_demand::Path::Wait, va, n);
     if real::uma_window_buffer_gpu(va as usize, width as usize).is_none() && !crate::gpu::shader::readable(at as usize, width as usize) {
         return warn(&N, what, format_args!("{va:#x} is not readable memory"));
     }

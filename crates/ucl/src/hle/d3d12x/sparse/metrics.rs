@@ -510,7 +510,7 @@ pub(super) static SUBMIT_US: AtomicU64 = AtomicU64::new(0);
 /// for the state's lock and the work before the scan), in µs but where said: a long wait asks for
 /// less work under the lock elsewhere, the parts for less of that work here. (The pages of the
 /// tiles that came to show a CPU view are gathered after it: the scan split's gather.)
-pub(super) static LOCK_SPLIT: super::super::look_stats::Sums<11> = super::super::look_stats::Sums::new();
+pub(super) static LOCK_SPLIT: super::super::write_watch_stats::Sums<11> = super::super::write_watch_stats::Sums::new();
 pub(super) const LS_SUBMITS: usize = 0;
 /// `PHASES[0]` of these submits
 pub(super) const LS_ALL: usize = 1;
@@ -539,7 +539,7 @@ pub(super) static TILE_CALLS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
 /// `calls` UpdateTileMappings of `tiles` tiles of the resource at `base` (`TILE_CALLS`)
 pub(super) fn count_tile_calls(base: usize, unmap: bool, calls: usize, tiles: usize) {
-    let k = if super::super::view_want::is_view(base as u64) { 4 } else { 0 } + if unmap { 2 } else { 0 };
+    let k = if super::super::gpu_view_demand::is_view(base as u64) { 4 } else { 0 } + if unmap { 2 } else { 0 };
     TILE_CALLS[k].fetch_add(calls as u64, Ordering::Relaxed);
     TILE_CALLS[k + 1].fetch_add(tiles as u64, Ordering::Relaxed);
 }
@@ -672,7 +672,7 @@ pub(super) static HOLDER: AtomicU8 = AtomicU8::new(0);
 pub(super) static STATE_OWNER: AtomicU32 = AtomicU32::new(0);
 /// [µs each holder held the lock], [µs submits waited behind each], then the submit's other
 /// waits for it: in its after stage, and for its ranges
-pub(super) static HELD: super::super::look_stats::Sums<{ 2 * HOLDERS + 2 }> = super::super::look_stats::Sums::new();
+pub(super) static HELD: super::super::write_watch_stats::Sums<{ 2 * HOLDERS + 2 }> = super::super::write_watch_stats::Sums::new();
 pub(super) const HELD_AFTER_WAIT: usize = 2 * HOLDERS;
 pub(super) const HELD_RANGES_WAIT: usize = 2 * HOLDERS + 1;
 
@@ -688,7 +688,7 @@ pub(super) struct Holding(Holder, Option<std::time::Instant>);
 pub(super) fn holding(who: Holder) -> Holding {
     HOLDER.store(who as u8, Ordering::Relaxed);
     STATE_OWNER.store(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }, Ordering::Release);
-    Holding(who, super::super::look_stats::deep().then(std::time::Instant::now))
+    Holding(who, super::super::write_watch_stats::deep().then(std::time::Instant::now))
 }
 
 impl Drop for Holding {

@@ -97,7 +97,7 @@ pub(super) fn direct_mesh_dispatch_plan(x: u32, y: u32, z: u32) -> Option<(u32, 
 
 pub(in crate::hle::d3d12x) unsafe extern "system" fn dispatch_mesh(this: *mut c_void, x: u32, y: u32, z: u32) {
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailDraw);
-    let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::DrawRecord);
+    let _t = crate::hle::api_cost::time_if(super::super::write_watch_stats::deep(), crate::hle::api_cost::Call::DrawRecord);
     let _c = capture_work(this, || super::super::capture::WorkKind::DispatchMesh([x, y, z]), true);
     type PcDm = unsafe extern "system" fn(*mut c_void, u32, u32, u32);
     let pc_dm: PcDm = std::mem::transmute(super::super::real::orig_fn(this, 79));
@@ -146,7 +146,7 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn dispatch_mesh(this: *mut c_
             match run {
                 Ok(()) => {
                     mesh_work(this, super::super::targets::RAN);
-                    super::super::watch::note(raw_pso, super::super::watch::DIRECT_MESH, [x, y, z]);
+                    super::super::gpu_watchdog::note(raw_pso, super::super::gpu_watchdog::DIRECT_MESH, [x, y, z]);
                     count(DRAWS);
                 }
                 Err(e) => {
@@ -267,7 +267,7 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn dispatch_mesh(this: *mut c_
         match run {
             Ok(()) => {
                 mesh_work(this, super::super::targets::RAN);
-                super::super::watch::note(raw_pso, super::super::watch::MESH, [groups, 0, 0]);
+                super::super::gpu_watchdog::note(raw_pso, super::super::gpu_watchdog::MESH, [groups, 0, 0]);
                 count(DRAWS);
                 static LOGGED: AtomicU64 = AtomicU64::new(0);
                 let n = LOGGED.fetch_add(1, Ordering::Relaxed) + 1;
@@ -301,7 +301,7 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn dispatch_mesh(this: *mut c_
     super::super::list_x::prepare_draw(this);
     mesh_work(this, super::super::targets::PC);
     count(DRAWS_PC);
-    super::super::watch::note(raw_pso, super::super::watch::PC_MESH, [x, y, z]);
+    super::super::gpu_watchdog::note(raw_pso, super::super::gpu_watchdog::PC_MESH, [x, y, z]);
     mark_rt_ds_dirty(this);
     pc_dm(this, x, y, z);
 }

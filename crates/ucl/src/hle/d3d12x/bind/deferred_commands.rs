@@ -1034,12 +1034,12 @@ pub(in crate::hle::d3d12x) unsafe fn flush_two_pass(this: *mut c_void, why: RunE
     for d in &draws {
         mesh_work(this, super::super::targets::RAN);
         let (what, size) = match d.snap.work {
-            DeferredWork::Mesh { .. } => (super::super::watch::MESH, [d.size[0].saturating_mul(d.size[1]).saturating_mul(d.size[2]), 0, 0]),
-            DeferredWork::Indirect { .. } => (super::super::watch::INDIRECT_MESH, [1, 0, 0]),
-            DeferredWork::DirectMesh { .. } => (super::super::watch::DIRECT_MESH, d.size),
-            DeferredWork::DirectMeshIndirect { max, .. } => (super::super::watch::INDIRECT_DIRECT_MESH, [max, 0, 0]),
+            DeferredWork::Mesh { .. } => (super::super::gpu_watchdog::MESH, [d.size[0].saturating_mul(d.size[1]).saturating_mul(d.size[2]), 0, 0]),
+            DeferredWork::Indirect { .. } => (super::super::gpu_watchdog::INDIRECT_MESH, [1, 0, 0]),
+            DeferredWork::DirectMesh { .. } => (super::super::gpu_watchdog::DIRECT_MESH, d.size),
+            DeferredWork::DirectMeshIndirect { max, .. } => (super::super::gpu_watchdog::INDIRECT_DIRECT_MESH, [max, 0, 0]),
         };
-        super::super::watch::note(d.raw_pso, what, size);
+        super::super::gpu_watchdog::note(d.raw_pso, what, size);
         count(DRAWS);
     }
     static RUNS: AtomicU64 = AtomicU64::new(0);
@@ -2937,7 +2937,7 @@ unsafe fn emit_sliced_execute_indirect(
         }
     });
     mesh_work(this, super::super::targets::RAN);
-    super::super::watch::note(raw_pso, super::super::watch::INDIRECT_MESH, [1, 0, 0]);
+    super::super::gpu_watchdog::note(raw_pso, super::super::gpu_watchdog::INDIRECT_MESH, [1, 0, 0]);
     count(DRAWS);
     static SLICED_LOG: AtomicU64 = AtomicU64::new(0);
     let n = SLICED_LOG.fetch_add(1, Ordering::Relaxed) + 1;

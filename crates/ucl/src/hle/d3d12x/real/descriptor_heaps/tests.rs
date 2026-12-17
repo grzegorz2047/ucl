@@ -110,7 +110,7 @@ fn a_copy_of_a_destroyed_resources_view_is_the_null_view() {
     const CHILD: &str = "UCL_TEST_GONE_VIEW_COPY_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "hle::d3d12x::real::descriptor_heaps::descriptor_heap_tests::a_copy_of_a_destroyed_resources_view_is_the_null_view", "--nocapture"])
+            .args(["--exact", "hle::d3d12x::real::descriptor_heaps::tests::a_copy_of_a_destroyed_resources_view_is_the_null_view", "--nocapture"])
             .env(CHILD, "1")
             .output()
             .unwrap();
@@ -185,7 +185,7 @@ fn a_view_heap_has_its_own_descriptors_a_page_at_a_time() {
     const CHILD: &str = "UCL_TEST_OWN_DESCRIPTOR_PAGES_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "hle::d3d12x::real::descriptor_heaps::descriptor_heap_tests::a_view_heap_has_its_own_descriptors_a_page_at_a_time", "--nocapture"])
+            .args(["--exact", "hle::d3d12x::real::descriptor_heaps::tests::a_view_heap_has_its_own_descriptors_a_page_at_a_time", "--nocapture"])
             .env(CHILD, "1")
             .output()
             .unwrap();
@@ -280,7 +280,7 @@ fn deferred_lazy_srv_and_copies_rewrite_on_materialization_and_null_on_release()
     const CHILD: &str = "UCL_TEST_DEFERRED_SRV_REWRITE_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "hle::d3d12x::real::descriptor_heaps::descriptor_heap_tests::deferred_lazy_srv_and_copies_rewrite_on_materialization_and_null_on_release", "--nocapture"])
+            .args(["--exact", "hle::d3d12x::real::descriptor_heaps::tests::deferred_lazy_srv_and_copies_rewrite_on_materialization_and_null_on_release", "--nocapture"])
             .env(CHILD, "1")
             .env("UCL_TEXTURE_LEVEL_PAGES", "1")
             .env("UCL_VRAM_DEFERRED_LAZY", "1")
@@ -458,7 +458,7 @@ fn deferred_small_below_threshold_stays_on_placeholder_and_materializes_committe
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "hle::d3d12x::real::descriptor_heaps::descriptor_heap_tests::deferred_small_below_threshold_stays_on_placeholder_and_materializes_committed_with_srv_rewrites",
+                "hle::d3d12x::real::descriptor_heaps::tests::deferred_small_below_threshold_stays_on_placeholder_and_materializes_committed_with_srv_rewrites",
                 "--nocapture",
             ])
             .env(CHILD, "1")
@@ -659,7 +659,7 @@ fn deferred_lazy_srv_stays_tracked_after_materialization_under_local_budget() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "hle::d3d12x::real::descriptor_heaps::descriptor_heap_tests::deferred_lazy_srv_stays_tracked_after_materialization_under_local_budget",
+                "hle::d3d12x::real::descriptor_heaps::tests::deferred_lazy_srv_stays_tracked_after_materialization_under_local_budget",
                 "--nocapture",
             ])
             .env(CHILD, "1")

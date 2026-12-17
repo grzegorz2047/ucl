@@ -17,7 +17,7 @@ pub fn cpu_at(va: u64) -> u64 {
 /// `cpu_at` with the view windows `span` (`bind::view_span`).
 pub(super) fn cpu_at_in(span: (u64, u64), va: u64) -> u64 {
     if super::super::bind::in_span(span, va) {
-        super::super::view_want::cpu(va)
+        super::super::gpu_view_demand::cpu(va)
     } else {
         va
     }
@@ -249,7 +249,7 @@ pub(super) unsafe fn gpu_va(list: *mut c_void, va: u64, bytes: u32, what: &str, 
     // in a GPU view: its window's PC address, over tiles asked for here
     if u.is_view(va as usize) && u.is_title_address(va as usize) {
         let clamped = bytes_in_window(u, va, bytes).unwrap_or(bytes);
-        super::super::bind::want_view(super::super::view_want::Path::VertexIndex, va, clamped as u64);
+        super::super::bind::want_view(super::super::gpu_view_demand::Path::VertexIndex, va, clamped as u64);
     }
     gpu_va_in_probes(
         u,
@@ -715,7 +715,7 @@ pub(in crate::hle::d3d12x) fn set_bound_heaps_for_test(
 /// console #32 SetDescriptorHeaps (PC #28)
 pub(in crate::hle::d3d12x) unsafe extern "system" fn set_descriptor_heaps_x(this: *mut c_void, n: u32, heaps: *const usize) {
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailBind);
-    let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::BindState);
+    let _t = crate::hle::api_cost::time_if(super::super::write_watch_stats::deep(), crate::hle::api_cost::Call::BindState);
     const PC_SET_DESCRIPTOR_HEAPS: usize = 28;
     let f = pc::<unsafe extern "system" fn(*mut c_void, u32, *const usize)>(this, PC_SET_DESCRIPTOR_HEAPS);
     let _c = super::super::capture::op(this, || {
@@ -770,7 +770,7 @@ pub(super) const INLINE_VB_CALL: usize = 16;
 /// only when `n > 16`) and records into the flat `[Option<...>; 32]` slot array with zero heap
 /// allocations per call.
 pub(in crate::hle::d3d12x) unsafe extern "system" fn ia_set_vertex_buffers_x(this: *mut c_void, start: u32, n: u32, views: *const D3D12_VERTEX_BUFFER_VIEW) {
-    let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::BindState);
+    let _t = crate::hle::api_cost::time_if(super::super::write_watch_stats::deep(), crate::hle::api_cost::Call::BindState);
     let f = pc::<unsafe extern "system" fn(*mut c_void, u32, u32, *const D3D12_VERTEX_BUFFER_VIEW)>(this, PC_IA_SET_VERTEX_BUFFERS);
     if views.is_null() || n == 0 {
         return f(this, start, n, views);
@@ -841,7 +841,7 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn ia_set_vertex_buffers_x(thi
 /// command list #47 IASetIndexBuffer(view) (PC #43): the address is the title's.
 /// Collapsed to a single sharded `LISTS` lock per call.
 pub(in crate::hle::d3d12x) unsafe extern "system" fn ia_set_index_buffer_x(this: *mut c_void, view: *const D3D12_INDEX_BUFFER_VIEW) {
-    let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::BindState);
+    let _t = crate::hle::api_cost::time_if(super::super::write_watch_stats::deep(), crate::hle::api_cost::Call::BindState);
     if view.is_null() {
         LISTS.with(this as usize, |s| {
             s.index_buffer = None;
@@ -864,7 +864,7 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn ia_set_index_buffer_x(this:
 /// command list #81 DrawIndexedX(index address, index format, index count, flags): one
 /// instance of `count` indices read from that address; the bound index buffer stays
 pub(in crate::hle::d3d12x) unsafe extern "system" fn draw_indexed_x(this: *mut c_void, va: u64, format: DXGI_FORMAT, count: u32, _flags: u32) {
-    let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::DrawRecord);
+    let _t = crate::hle::api_cost::time_if(super::super::write_watch_stats::deep(), crate::hle::api_cost::Call::DrawRecord);
     let _c = super::super::bind::capture_work(this, || super::super::capture::WorkKind::DrawIndexedX { va, format: format.0, indices: count }, true);
     static N: AtomicU64 = AtomicU64::new(0);
     let stride = match format {

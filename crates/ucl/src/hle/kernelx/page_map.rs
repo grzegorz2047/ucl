@@ -1125,7 +1125,7 @@ unsafe fn unmap_away_with(
         if home == Some(at) && crate::gpu::uma::get().is_some_and(|u| u.is_sparse(at)) && lazy::detach_sparse_phys(at) {
             away.gone.remove(&at);
             away.ready.remove(&at);
-            pagelog::note("page unmapped (never used at own sparse home)", at, 0, page);
+            page_log::note("page unmapped (never used at own sparse home)", at, 0, page);
             page_placed(page, at, true, false);
             return false;
         }
@@ -1144,7 +1144,7 @@ unsafe fn unmap_away_with(
                     crate::hle::d3d12x::sparse::decommitted_with_home(at, PHYS_PAGE, home);
                 }
             }
-            pagelog::note("page unmapped (never used there)", at, 0, page);
+            page_log::note("page unmapped (never used there)", at, 0, page);
             page_placed(page, home.unwrap_or(0), true, false);
             return false;
         }
@@ -1153,11 +1153,11 @@ unsafe fn unmap_away_with(
         if home == Some(at) {
             away.gone.remove(&at);
             away.ready.remove(&at);
-            pagelog::note("page unmapped (already at home)", at, 0, page);
+            page_log::note("page unmapped (already at home)", at, 0, page);
             page_placed(page, at, true, true);
             return false;
         }
-        pagelog::note("page unmapped (copied home)", at, 0, page);
+        page_log::note("page unmapped (copied home)", at, 0, page);
         // (a home this call has not given back yet is still committed)
         let was_gone = home.is_some_and(|h| away.gone.remove(&h));
         if let Some(home) = home {
@@ -1260,7 +1260,7 @@ unsafe fn move_away_with(
                     page_placed(page, at, false, false);
                     away.at.insert(at, page);
                     away.page.insert(page, at);
-                    pagelog::note("page aliased lazily from sparse mapping (never used on CPU)", at, old, page);
+                    page_log::note("page aliased lazily from sparse mapping (never used on CPU)", at, old, page);
                     return Ok(true);
                 }
             }
@@ -1272,10 +1272,10 @@ unsafe fn move_away_with(
                 crate::hle::d3d12x::sparse::decommitted_with_home(old, PHYS_PAGE, (home != 0).then_some(home));
             }
         }
-        pagelog::note("page mapped elsewhere, was never used here", old, at, page);
+        page_log::note("page mapped elsewhere, was never used here", old, at, page);
         return Ok(false);
     }
-    pagelog::note("page moved here from its other mapping (that one is given up)", at, old, page);
+    page_log::note("page moved here from its other mapping (that one is given up)", at, old, page);
     // (a destination that cannot be committed leaves the page where it was, mapped as before)
     if !in_uma {
         if !lazy::try_commit_raw(at, PHYS_PAGE) {
@@ -1692,7 +1692,7 @@ unsafe fn map_pages_with(
         }
         away.title.insert_contiguous(home, &pages);
         for (i, &p) in pages.iter().enumerate() {
-            pagelog::note("page mapped at its home", home + i * PHYS_PAGE, away.page.get(&p).copied().unwrap_or(0), p);
+            page_log::note("page mapped at its home", home + i * PHYS_PAGE, away.page.get(&p).copied().unwrap_or(0), p);
         }
         for (i, &p) in pages.iter().enumerate() {
             if let Some(&at) = away.page.get(&p) {
@@ -1931,7 +1931,7 @@ unsafe fn map_pages_with(
             // (the title maps the page at its home too, and that home has bytes the call's
             // snapshot did not see: they stay at the home and `at` starts as zeros)
             if home != at && away.title.get(home) == Some(p) && committed_page(home) {
-                pagelog::note("page mapped lazily while its home holds bytes", at, home, p);
+                page_log::note("page mapped lazily while its home holds bytes", at, home, p);
             }
             detach_reused_home(away, at, home, Some(&mut *ops));
             if in_sparse {
@@ -1959,10 +1959,10 @@ unsafe fn map_pages_with(
                 }
             }
             page_placed(p, at, false, false);
-            pagelog::note("page mapped (never used: zeros on first touch)", at, 0, p);
+            page_log::note("page mapped (never used: zeros on first touch)", at, 0, p);
             continue;
         }
-        pagelog::note("page mapped (its bytes copied from home, or zeros)", at, 0, p);
+        page_log::note("page mapped (its bytes copied from home, or zeros)", at, 0, p);
         if !in_uma(at) && !is_pre {
             match commit_cpu_with_away(away, at, PHYS_PAGE, &[home, at], None, lazy::reclaim_error_limit(), Some(&mut *ops)) {
                 Ok(gave_back) => {

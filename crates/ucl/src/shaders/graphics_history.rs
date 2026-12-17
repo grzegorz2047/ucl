@@ -29,7 +29,7 @@ pub(super) fn exact_graphics_records(
 pub(super) fn prepare_history_graphics(
     inputs: &[Input], recipe_ids: Vec<u64>, windows: u32, adapter: &str,
     progress: &LaunchPreparation, began: std::time::Instant, budget: std::time::Duration,
-    timing: &mut milestone::HistoryTiming,
+    timing: &mut history_manifest::HistoryTiming,
 ) -> Result<(), String> {
     if recipe_ids.is_empty() || began.elapsed() >= budget { return Ok(()) }
     let mut payloads = Vec::new();

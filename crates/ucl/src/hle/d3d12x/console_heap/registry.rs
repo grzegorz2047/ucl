@@ -32,7 +32,7 @@ pub(super) struct Heap {
     pub(super) pages: Vec<u32>,
     /// views in the shared heap: each page's own descriptors (None: no slot of it was used yet);
     /// empty: they lie one after the other from `pc_cpu`
-    pub(super) own: Vec<Option<std::sync::Arc<own::Page>>>,
+    pub(super) own: Vec<Option<std::sync::Arc<cpu_pages::Page>>>,
     /// shader visible as the title made it
     pub(super) visible: bool,
     pub(super) memory: Memory,
@@ -84,17 +84,17 @@ impl Heap {
     }
 
     /// The page of slot `k` gets its own descriptors if it has none yet. False: none are ready
-    /// (`own::refill`, with no lock held, makes some).
+    /// (`cpu_pages::refill`, with no lock held, makes some).
     fn want_own(&mut self, k: u32) -> bool {
         if let Some(p @ None) = self.own.get_mut((k / PAGE_SLOTS) as usize) {
-            *p = own::take();
+            *p = cpu_pages::take();
             return p.is_some();
         }
         true
     }
 
     /// What keeps the own descriptors of slot `k` this heap's (besides the heap object).
-    pub(super) fn own_page(&self, k: u32) -> Option<std::sync::Arc<own::Page>> {
+    pub(super) fn own_page(&self, k: u32) -> Option<std::sync::Arc<cpu_pages::Page>> {
         self.own.get((k / PAGE_SLOTS) as usize).cloned().flatten()
     }
 }
@@ -313,13 +313,13 @@ pub fn register(obj: usize, n: u32, pc_cpu: u64, pc_gpu: u64, inc: u32, sampler:
 /// Whether a view heap in the shared heap can take its own descriptors a page at a time: its PC
 /// heap then needs none of them (`register` with `pc_cpu` 0).
 pub fn own_pages() -> bool {
-    crate::gpu::uma::get().is_some() && own::prepare()
+    crate::gpu::uma::get().is_some() && cpu_pages::prepare()
 }
 
 /// Tests: pages of own descriptors the heaps hold, and PC heaps made for them.
 #[cfg(test)]
 pub fn own_counts() -> (usize, usize) {
-    own::counts()
+    cpu_pages::counts()
 }
 
 /// Slots from `s` on whose own descriptors lie one after the other (`Slot::pc_srv`).
@@ -458,7 +458,7 @@ pub(in crate::hle::d3d12x) struct ViewSlotLease {
     pub index: u32,
     pub(super) _device: ID3D12Device,
     _source_heap: ID3D12DescriptorHeap,
-    _source_page: Option<std::sync::Arc<own::Page>>,
+    _source_page: Option<std::sync::Arc<cpu_pages::Page>>,
     _shared_heap: Option<ID3D12DescriptorHeap>,
 }
 
@@ -562,7 +562,7 @@ pub fn slot(cpu: u64) -> Option<Slot> {
             break;
         }
         drop(heaps);
-        own::refill();
+        cpu_pages::refill();
         heaps = HEAPS.lock().unwrap();
         idx = find(&heaps)?;
     }

@@ -452,7 +452,7 @@ pub(crate) fn snapshot_xmem_heap_live_bytes() -> u64 {
 #[cfg(windows)]
 fn snapshot_va_regions_input() -> Vec<VaRegionInput> {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_IMAGE, MEM_MAPPED, MEM_PRIVATE};
-    crate::hle::d3d12x::memory_report::other_sweep::snapshot_va_regions()
+    crate::hle::d3d12x::memory_report::va_sweep::snapshot_va_regions()
         .into_iter()
         .map(|r| VaRegionInput {
             base: r.base,
@@ -1221,7 +1221,7 @@ fn run_tick(state_lock: &Mutex<SamplerState>, tick: u64) {
             raw_known.extend_from_slice(&known.kernelx_phys_pool);
             raw_known.extend_from_slice(&known.title_xmem_hook);
             let merged =
-                crate::hle::d3d12x::memory_report::other_sweep::merge_intervals(&raw_known);
+                crate::hle::d3d12x::memory_report::va_sweep::merge_intervals(&raw_known);
             let synthetic: Vec<VaRegionInput> = merged
                 .into_iter()
                 .filter_map(|(s, e)| {

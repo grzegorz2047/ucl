@@ -113,7 +113,7 @@ fn write() -> LazyWriteGuard {
 fn install() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| unsafe {
-        super::pagelog::reserve();
+        super::page_log::reserve();
         AddVectoredExceptionHandler(1, Some(handler));
     });
 }
@@ -495,7 +495,7 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
         // exact address. A write may be UCL's own, landing GPU data: `sparse::copy_back`)
         let what = if r.ExceptionInformation[0] == 1 { "first touch by a write (committed zeros)" } else { "first touch by a read (committed zeros)" };
         if mapped {
-            super::pagelog::note_from_handler(what, r.ExceptionInformation[1], 0, 0);
+            super::page_log::note_from_handler(what, r.ExceptionInformation[1], 0, 0);
         }
         return EXCEPTION_CONTINUE_EXECUTION;
     }

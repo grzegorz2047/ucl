@@ -60,7 +60,7 @@ pub(super) unsafe extern "system" fn res_map(this: *mut c_void, sub: u32, range:
                     let begin = r.Begin.min(bytes);
                     let end = r.End.min(bytes);
                     if end > begin {
-                        super::super::view_want::want(super::super::view_want::Path::MapRead, (p + begin) as u64, (end - begin) as u64);
+                        super::super::gpu_view_demand::want(super::super::gpu_view_demand::Path::MapRead, (p + begin) as u64, (end - begin) as u64);
                         super::super::sparse::readback_now(p + begin, end - begin);
                     }
                 }

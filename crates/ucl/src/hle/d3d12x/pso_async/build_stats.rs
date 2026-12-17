@@ -1213,8 +1213,8 @@ pub(super) fn stats_line(now: &Stats, last: &Stats, huge_kb: usize) -> Option<St
 /// The ranked-preload admission summary when it changed since `last` (written 2 s before):
 /// how many earlier-run pipelines were admitted vs skipped (and why).
 pub(super) fn preload_admission_line(
-    now: &used::PreloadAdmissionStats,
-    last: &used::PreloadAdmissionStats,
+    now: &used_pipelines::PreloadAdmissionStats,
+    last: &used_pipelines::PreloadAdmissionStats,
 ) -> Option<String> {
     if now == last || (now.admitted == 0 && now.skipped() == 0) {
         return None;
@@ -1247,7 +1247,7 @@ pub(super) fn start_stats() {
         let _ = std::thread::Builder::new().name("ucl-pso-stats".into()).spawn(|| {
             let mut last = Stats::default();
             let mut last_put_off = PutOffStats::default();
-            let mut last_preload = used::PreloadAdmissionStats::default();
+            let mut last_preload = used_pipelines::PreloadAdmissionStats::default();
             let mut last_presents = super::super::present::presents();
             let mut last_driver_done = super::super::real::driver_build_counts().2;
             let mut last_translate_done = crate::gpu::recomp::dxc::compile_counts().1;
@@ -1445,7 +1445,7 @@ pub(super) fn start_stats() {
                     }
                 }
                 last = now;
-                let now_preload = used::preload_admission_stats();
+                let now_preload = used_pipelines::preload_admission_stats();
                 if let Some(line) = preload_admission_line(&now_preload, &last_preload) {
                     crate::xlog_info!("{line}");
                 }

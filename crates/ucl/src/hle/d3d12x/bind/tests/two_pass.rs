@@ -59,7 +59,7 @@ fn a_draw_with_the_stand_in_of_a_two_pass_pipeline_is_not_recorded_as_its_passes
     assert_eq!(pso_async::resolve_wait(failed), failed);
     assert!(matches!(draw_pipeline(failed, false), DrawPipeline::Other), "a failed build's stand-in draws as before");
     assert!(matches!(draw_pipeline(native, false), DrawPipeline::Other));
-    // a shared stand-in (`standin::shell`): `resolve_wait` gives the driver pipeline behind it
+    // a shared stand-in (`pso_standin::shell`): `resolve_wait` gives the driver pipeline behind it
     let (shell, driver) = (0x7E57_7005usize, 0x7E57_7006usize);
     pso_async::submit_lazy(shell, false, Box::new(|| 0), 0);
     pso_async::shared(shell, driver);
@@ -248,7 +248,7 @@ fn execute_indirect_skips_failed_shared_console_compute_standin() {
     });
     let list_ptr = &*fake as *const FakeAdoptedList as *mut c_void;
 
-    // With shared stand-ins (`standin::shell`), `dev_create_compute_pso` registers the
+    // With shared stand-ins (`pso_standin::shell`), `dev_create_compute_pso` registers the
     // title-facing shell in `CONSOLE_COMPUTE`, while `pso_async::resolve_wait` returns the
     // shared driver pipeline when the background build fails.
     let shell_fail = 0x7210_0001usize;

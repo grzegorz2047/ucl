@@ -804,7 +804,7 @@ fn current_other_commit_bytes(
 
 /// Called from the 2-second background sampler when `UCL_ACTIVITY` is active (zero hot-path
 /// overhead): records the `300 s` `other` commit baseline and runs up to 3 automatic late-run
-/// `other_sweep::capture()` attribution reports (throttled to once every `300 s`) whenever
+/// `va_sweep::capture()` attribution reports (throttled to once every `300 s`) whenever
 /// `other` commit grows `>= 1536 MiB` above the `300 s` baseline.
 pub(in crate::hle::d3d12x) fn maybe_run_growth_sweep(
     local: Option<super::Segment>,

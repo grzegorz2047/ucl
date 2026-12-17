@@ -154,7 +154,7 @@ pub(super) fn done(t0: Instant) {
     add(TOTAL, t0.elapsed());
     // `UCL_LOOK_STATS=2`: the title's submits for `api_cost` (and the thread that makes them),
     // not UCL's own ones inside a submit or a present: those are in that one's time
-    if super::look_stats::deep() && !super::title_textures::is_own_work() && !super::present::presenting() {
+    if super::write_watch_stats::deep() && !super::title_textures::is_own_work() && !super::present::presenting() {
         crate::hle::api_cost::note_submitter();
         crate::hle::api_cost::add(crate::hle::api_cost::Call::Submit, t0.elapsed());
     }

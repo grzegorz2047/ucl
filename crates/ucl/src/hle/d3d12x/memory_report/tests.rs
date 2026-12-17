@@ -445,7 +445,7 @@ fn view_at_textures_is_a_sub_figure_not_added_to_video_total() {
 
 #[test]
 fn other_mem_sweep_disjoint_attribution_does_not_double_count() {
-    use other_sweep::{KnownRanges, RawVaRegion, classify_va_regions};
+    use va_sweep::{KnownRanges, RawVaRegion, classify_va_regions};
     use std::collections::HashSet;
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_IMAGE, MEM_MAPPED, MEM_PRIVATE, MEM_RESERVE, PAGE_READONLY, PAGE_READWRITE,
@@ -547,7 +547,7 @@ fn other_mem_sweep_live_process_captures_heaps_and_private_alloc() {
 
     // Default (UCL_OTHER_MEM_SWEEP_HEAP unset): skips HeapSummary lock while still reporting
     // heap_count and full VA commit breakdown.
-    let sweep = other_sweep::capture();
+    let sweep = va_sweep::capture();
     assert!(sweep.heaps.heap_count > 0, "expected at least one Win32 process heap");
     assert!(
         sweep.heaps.default_heap.is_none(),
@@ -565,8 +565,8 @@ fn other_mem_sweep_live_process_captures_heaps_and_private_alloc() {
     assert!(lines.iter().any(|l| l.contains("other-mem sweep (test,")), "{lines:?}");
 
     // Opt-in (UCL_OTHER_MEM_SWEEP_HEAP=1): queries default-heap HeapSummary cleanly.
-    let _heap_on = other_sweep::set_other_mem_sweep_heap_enabled_for_test(true);
-    let sweep_heap = other_sweep::capture();
+    let _heap_on = va_sweep::set_other_mem_sweep_heap_enabled_for_test(true);
+    let sweep_heap = va_sweep::capture();
     let def = sweep_heap
         .heaps
         .default_heap
@@ -576,7 +576,7 @@ fn other_mem_sweep_live_process_captures_heaps_and_private_alloc() {
 
 #[test]
 fn other_mem_sweep_breaks_down_unknown_private_by_protection() {
-    use other_sweep::{KnownRanges, RawVaRegion, classify_va_regions};
+    use va_sweep::{KnownRanges, RawVaRegion, classify_va_regions};
     use std::collections::HashSet;
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_MAPPED, MEM_PRIVATE, MEM_RESERVE, PAGE_EXECUTE, PAGE_EXECUTE_READ,

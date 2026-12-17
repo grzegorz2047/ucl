@@ -87,8 +87,8 @@ fn indirect_group_counts_are_folded_or_clamped_on_the_gpu() {
     }
 }
 
-/// `clamp::pass` must reject zero base VA with nonzero offset, VA overflow, and reads past buffer
-/// width BEFORE calling `clamp::get` (verified via a mock `ID3D12GraphicsCommandList` whose
+/// `indirect_clamp::pass` must reject zero base VA with nonzero offset, VA overflow, and reads past buffer
+/// width BEFORE calling `indirect_clamp::get` (verified via a mock `ID3D12GraphicsCommandList` whose
 /// `GetDevice` slot traps any call that slips past validation, plus a positive control).
 #[test]
 fn pass_rejects_zero_va_overflow_and_past_width_before_clamp_setup() {
@@ -96,9 +96,9 @@ fn pass_rejects_zero_va_overflow_and_past_width_before_clamp_setup() {
     const CHILD: &str = "UCL_TEST_CLAMP_PASS_VALIDATION_CHILD";
     if std::env::var_os(CHILD).is_none() {
         runner::run_child_test(
-            "hle::d3d12x::clamp::tests::pass_rejects_zero_va_overflow_and_past_width_before_clamp_setup",
+            "hle::d3d12x::indirect_clamp::tests::pass_rejects_zero_va_overflow_and_past_width_before_clamp_setup",
             CHILD,
-            "clamp::pass rejects zero VA, overflow, and past-width before clamp::get",
+            "indirect_clamp::pass rejects zero VA, overflow, and past-width before indirect_clamp::get",
         );
         return;
     }
@@ -156,21 +156,21 @@ fn pass_rejects_zero_va_overflow_and_past_width_before_clamp_setup() {
         let zero_raw = (&mut zero_buf as *mut FakeRes) as usize;
         let overflow_raw = (&mut overflow_buf as *mut FakeRes) as usize;
 
-        // 1. Zero base VA with nonzero `off`: must be rejected before `clamp::get`.
+        // 1. Zero base VA with nonzero `off`: must be rejected before `indirect_clamp::get`.
         assert!(pass(list, zero_raw, 0x40, 0x1000, 65535).is_none());
-        assert!(!fake_list.reached_device.load(Ordering::SeqCst), "zero base VA + nonzero offset must not reach clamp::get");
+        assert!(!fake_list.reached_device.load(Ordering::SeqCst), "zero base VA + nonzero offset must not reach indirect_clamp::get");
 
-        // 2. Overflowing `base_va + off`: must be rejected before `clamp::get`.
+        // 2. Overflowing `base_va + off`: must be rejected before `indirect_clamp::get`.
         assert!(pass(list, overflow_raw, 16, 0x1000, 65535).is_none());
-        assert!(!fake_list.reached_device.load(Ordering::SeqCst), "VA overflow must not reach clamp::get");
+        assert!(!fake_list.reached_device.load(Ordering::SeqCst), "VA overflow must not reach indirect_clamp::get");
 
-        // 3. 12-byte dispatch record past buffer width (`0x200 - 8`): must be rejected before `clamp::get`.
+        // 3. 12-byte dispatch record past buffer width (`0x200 - 8`): must be rejected before `indirect_clamp::get`.
         assert!(pass(list, valid_raw, 0x200 - 8, 0x1000, 65535).is_none());
-        assert!(!fake_list.reached_device.load(Ordering::SeqCst), "past-width read must not reach clamp::get");
+        assert!(!fake_list.reached_device.load(Ordering::SeqCst), "past-width read must not reach indirect_clamp::get");
 
-        // 4. Positive control (last, because `clamp::get` caches in `OnceLock`): valid input reaches `GetDevice`.
+        // 4. Positive control (last, because `indirect_clamp::get` caches in `OnceLock`): valid input reaches `GetDevice`.
         assert!(pass(list, valid_raw, 0x40, 0x1000, 65535).is_none());
-        assert!(fake_list.reached_device.load(Ordering::SeqCst), "valid arguments must pass validation and reach clamp::get");
+        assert!(fake_list.reached_device.load(Ordering::SeqCst), "valid arguments must pass validation and reach indirect_clamp::get");
     }
 }
 

@@ -93,7 +93,7 @@ fn a_write_where_a_mapped_page_is_kept_is_a_known_write() {
         let ranges: [[u32; 3]; 1] = [[0, 0, 1]];
         let batch = [(gpu + PAGE) as u64, 1, ranges.as_ptr() as u64];
         assert!(mirrors::apply_batches(1, batch.as_ptr() as usize, home, 1).is_some());
-        let run = |a: usize, n: usize| super::super::view_want::cpu_run(a as u64, n as u64).map(|c| c as usize);
+        let run = |a: usize, n: usize| super::super::gpu_view_demand::cpu_run(a as u64, n as u64).map(|c| c as usize);
         let _refresh = super::super::title_textures::hold_refresh_for_test();
         let known = |at: usize| super::super::title_textures::known_in(at, PAGE);
         write_now_in(gpu + PAGE + 0x40, &[1, 2], &run);

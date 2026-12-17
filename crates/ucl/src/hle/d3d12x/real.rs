@@ -489,7 +489,7 @@ pub(super) fn init_with_remap(allow_driver_remap: bool) -> Result<String, String
         // being built, for a fence) submits and presents nothing, and the report of the faulting
         // address would never be written. It also times the calls into the driver; a thread of
         // its own takes a stop asked for from outside, from here on (`watch`).
-        super::watch::start();
+        super::gpu_watchdog::start();
         *ADAPTER.lock().unwrap() = name.clone();
         Ok(name)
     }
@@ -2115,18 +2115,18 @@ unsafe extern "system" fn pso_release(this: *mut c_void) -> u32 {
     n
 }
 
-mod pso_notes;
-use pso_notes::*;
-pub use pso_notes::{
+mod pso_registry;
+use pso_registry::*;
+pub use pso_registry::{
     LivePsoKindStats, LivePsoStats, NativePsoKind, has_rect_list_gs, is_console_compute, is_direct_mesh,
     is_translated_compute, is_translated_graphics, live_native_pso_stats, pso_dispatch_remap, pso_layout,
     pso_root_signature, pso_shaders, pso_threads, pso_user_sgprs, skip_named_cs,
 };
-pub(super) use pso_notes::{forget_live_pso, is_direct_mesh_exact, pso_dispatch_remap_exact, pso_root_signature_exact, pso_threads_exact, pso_user_sgprs_exact};
+pub(super) use pso_registry::{forget_live_pso, is_direct_mesh_exact, pso_dispatch_remap_exact, pso_root_signature_exact, pso_threads_exact, pso_user_sgprs_exact};
 #[cfg(test)]
-pub(crate) use pso_notes::register_threads_for_test;
+pub(crate) use pso_registry::register_threads_for_test;
 #[cfg(test)]
-pub(super) use pso_notes::{forget_pso_for_test, live_pso_entry_for_test, note_live_pso_for_test, register_compute_metadata_for_test, register_console_compute_for_test, register_direct_mesh_for_test, register_rect_list_gs_for_test, register_translated_compute_for_test, register_translated_graphics_for_test};
+pub(super) use pso_registry::{forget_pso_for_test, live_pso_entry_for_test, note_live_pso_for_test, register_compute_metadata_for_test, register_console_compute_for_test, register_direct_mesh_for_test, register_rect_list_gs_for_test, register_translated_compute_for_test, register_translated_graphics_for_test};
 
 #[cfg(test)]
 pub(super) unsafe fn adopt_pipeline_for_test(raw: *mut c_void) {
@@ -2605,7 +2605,7 @@ unsafe extern "system" fn cl_close(this: *mut c_void) -> HRESULT {
     let _detail = crate::stall::detail_span_if(!super::title_textures::is_own_work(), crate::stall::StallKind::DetailListLifecycle);
     let poisoned = super::list_x::recording_poisoned(this as usize);
     let _t = crate::hle::api_cost::time_if(
-        super::look_stats::deep() && !super::title_textures::is_own_work() && !super::present::presenting(),
+        super::write_watch_stats::deep() && !super::title_textures::is_own_work() && !super::present::presenting(),
         crate::hle::api_cost::Call::ListLifecycle,
     );
     super::bind::flush_two_pass(this, super::bind::RunEnd::Close);
@@ -2665,7 +2665,7 @@ pub(super) fn submission_rejected_for_test(lists: &[*mut c_void]) -> bool {
 unsafe extern "system" fn cl_reset(this: *mut c_void, allocator: *mut c_void, initial_state: *mut c_void) -> HRESULT {
     let _detail = crate::stall::detail_span_if(!super::title_textures::is_own_work(), crate::stall::StallKind::DetailListLifecycle);
     let _t = crate::hle::api_cost::time_if(
-        super::look_stats::deep() && !super::title_textures::is_own_work() && !super::present::presenting(),
+        super::write_watch_stats::deep() && !super::title_textures::is_own_work() && !super::present::presenting(),
         crate::hle::api_cost::Call::ListLifecycle,
     );
     let ext = *(this as *const usize);
@@ -3680,7 +3680,7 @@ pub(crate) mod driver_cache;
 mod driver_blobs;
 use driver_blobs::*;
 pub(crate) use driver_blobs::ram_telemetry_stats as driver_blobs_ram_telemetry_stats;
-pub(crate) use super::standin::ram_telemetry_stats as standin_ram_telemetry_stats;
+pub(crate) use super::pso_standin::ram_telemetry_stats as standin_ram_telemetry_stats;
 #[cfg(test)]
 pub(super) use driver_blobs::graphics_blob_key;
 
@@ -3870,7 +3870,7 @@ fn default_rtv_desc_with_format(rd: &D3D12_RESOURCE_DESC, fmt: u32) -> Option<D3
 unsafe extern "system" fn dev_create_rtv(this: *mut c_void, res: *mut c_void, desc: *const c_void, handle: usize) {
     let _detail = crate::stall::detail_span_if(!super::title_textures::is_own_work(), crate::stall::StallKind::DetailViewDescriptor);
     let _t = crate::hle::api_cost::time_if(
-        super::look_stats::deep() && !super::title_textures::is_own_work() && !super::present::presenting(),
+        super::write_watch_stats::deep() && !super::title_textures::is_own_work() && !super::present::presenting(),
         crate::hle::api_cost::Call::ViewDescriptor,
     );
     type F = unsafe extern "system" fn(*mut c_void, *mut c_void, *const c_void, usize);
@@ -3936,7 +3936,7 @@ unsafe extern "system" fn cl_clear_rtv(this: *mut c_void, rtv: usize, color: *co
     super::submit_markers::note_op(this, super::submit_markers::OpKind::Clear);
     let _detail = crate::stall::detail_span_if(!super::title_textures::is_own_work(), crate::stall::StallKind::DetailCopy);
     let _t = crate::hle::api_cost::time_if(
-        super::look_stats::deep() && !super::title_textures::is_own_work() && !super::present::presenting(),
+        super::write_watch_stats::deep() && !super::title_textures::is_own_work() && !super::present::presenting(),
         crate::hle::api_cost::Call::ListCopy,
     );
     type F = unsafe extern "system" fn(*mut c_void, usize, *const [f32; 4], u32, *const c_void);
@@ -3962,7 +3962,7 @@ unsafe extern "system" fn cl_clear_rtv(this: *mut c_void, rtv: usize, color: *co
 unsafe extern "system" fn cl_om_set_render_targets(this: *mut c_void, n: u32, rtvs: *const usize, single: i32, dsv: *const usize) {
     let _detail = crate::stall::detail_span_if(!super::title_textures::is_own_work(), crate::stall::StallKind::DetailBind);
     let _t = crate::hle::api_cost::time_if(
-        super::look_stats::deep() && !super::title_textures::is_own_work() && !super::present::presenting(),
+        super::write_watch_stats::deep() && !super::title_textures::is_own_work() && !super::present::presenting(),
         crate::hle::api_cost::Call::BindState,
     );
     type F = unsafe extern "system" fn(*mut c_void, u32, *const usize, i32, *const usize);
@@ -4523,7 +4523,7 @@ pub(super) unsafe fn reset_pc_allocator(raw: *mut c_void) -> HRESULT {
 unsafe extern "system" fn alloc_reset(this: *mut c_void) -> HRESULT {
     let _detail = crate::stall::detail_span_if(!super::title_textures::is_own_work(), crate::stall::StallKind::DetailListLifecycle);
     let _t = crate::hle::api_cost::time_if(
-        super::look_stats::deep() && !super::title_textures::is_own_work() && !super::present::presenting(),
+        super::write_watch_stats::deep() && !super::title_textures::is_own_work() && !super::present::presenting(),
         crate::hle::api_cost::Call::ListLifecycle,
     );
     // Lists may still hold recordings on it that the title submits again (`alloc_pool`). UMA
@@ -5522,7 +5522,7 @@ unsafe extern "system" fn q_execute_command_lists(this: *mut c_void, n: u32, lis
     // (`pso_async::title_held`)
     let _in_pc = super::pso_async::pc_call();
     // (not while a stop for a driver error is being handled: `watch`)
-    super::watch::wait_while_held();
+    super::gpu_watchdog::wait_while_held();
     let submit_span = super::barrier_stats::begin_submit_span();
     let submit_t0 = submit_span.started();
     let mut preparation_stall = crate::stall::span(crate::stall::StallKind::SubmitPreparation);
@@ -5645,7 +5645,7 @@ unsafe extern "system" fn q_execute_command_lists(this: *mut c_void, n: u32, lis
                                     |exec_lists| {
                                         let started = std::time::Instant::now();
                                         {
-                                            let _in_driver = super::watch::in_driver(super::watch::Call::Execute);
+                                            let _in_driver = super::gpu_watchdog::in_driver(super::gpu_watchdog::Call::Execute);
                                             super::deferred_queue::submit_execute_raw(this, exec_lists, || {
                                                 f(this, exec_lists.len() as u32, exec_lists.as_ptr());
                                             });
@@ -5829,7 +5829,7 @@ mod init_tests;
 mod release_tests;
 
 #[cfg(test)]
-mod own_program_tests;
+mod internal_pso_refusal_tests;
 
 #[cfg(test)]
 mod dred_tests;
@@ -5841,7 +5841,7 @@ mod rect_list_pso_tests;
 mod fallback_stream_tests;
 
 #[cfg(test)]
-mod this_first_tests;
+mod hidden_return_abi_tests;
 
 #[cfg(test)]
 mod cache_report_tests;
@@ -5859,7 +5859,7 @@ mod gpu_view_tests;
 mod map_tests;
 
 #[cfg(test)]
-mod mesh_stream_tests;
+mod pso_stream_tests;
 
 #[cfg(test)]
 mod list_release_tests;

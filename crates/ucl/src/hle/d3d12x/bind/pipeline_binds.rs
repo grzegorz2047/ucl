@@ -6,7 +6,7 @@ use super::*;
 /// run, between the mesh passes where it came, `on_pipeline`; another records the run first).
 pub(in crate::hle::d3d12x) unsafe extern "system" fn set_pipeline_state(this: *mut c_void, pso: *mut c_void) {
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailBind);
-    let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::BindState);
+    let _t = crate::hle::api_cost::time_if(super::super::write_watch_stats::deep(), crate::hle::api_cost::Call::BindState);
     let pso = pso as usize;
     let resolution = super::super::pso_async::begin_pipeline_resolution(pso);
     if resolution.is_none() {

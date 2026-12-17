@@ -501,7 +501,7 @@ fn lazy_pipelines_and_the_waits_for_them_are_counted() {
         0x6161
     }), 0);
     let key = 0x5EED_C002u64;
-    used::earlier_run_used(key);
+    used_pipelines::earlier_run_used(key);
     submit_lazy(ahead, false, Box::new(|| 0x6262), key);
     let start = std::time::Instant::now();
     while is_pending(ahead) && start.elapsed() < std::time::Duration::from_secs(10) {
@@ -571,7 +571,7 @@ fn a_lazy_graphics_pipeline_is_translated_then_built_ahead_of_its_first_use() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "hle::d3d12x::pso_async::used_tests::waits::a_lazy_graphics_pipeline_is_translated_then_built_ahead_of_its_first_use",
+                "hle::d3d12x::pso_async::tests::waits::a_lazy_graphics_pipeline_is_translated_then_built_ahead_of_its_first_use",
                 "--nocapture",
             ])
             .env(CHILD, "1")
@@ -630,9 +630,9 @@ fn a_lazy_graphics_pipeline_is_translated_then_built_ahead_of_its_first_use() {
             );
         }
         let q = preload_backlog().expect("backlog enabled in child");
-        used::earlier_run_used(0x5EED_C0F0); // rank 0: inside cap 1
-        used::earlier_run_used(0x5EED_C0F1); // rank 1: SkippedRank -> send_ahead_ranked
-        let before_skipped = used::preload_admission_stats().skipped_rank;
+        used_pipelines::earlier_run_used(0x5EED_C0F0); // rank 0: inside cap 1
+        used_pipelines::earlier_run_used(0x5EED_C0F1); // rank 1: SkippedRank -> send_ahead_ranked
+        let before_skipped = used_pipelines::preload_admission_stats().skipped_rank;
         let before_warmed = WARMED.load(Ordering::Relaxed);
         let ranked_standin = 0x7E57_C0F1usize;
         let ranked_warmed = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -662,7 +662,7 @@ fn a_lazy_graphics_pipeline_is_translated_then_built_ahead_of_its_first_use() {
         assert!(!is_pending(ranked_standin), "rank-skipped graphics pipeline built via used_warm -> used_cold");
         assert_eq!(resolve(ranked_standin), 0x6565, "rank-skipped graphics pipeline warmed before build");
         assert_eq!(
-            used::preload_admission_stats().skipped_rank,
+            used_pipelines::preload_admission_stats().skipped_rank,
             before_skipped + 1,
             "must take SkippedRank -> send_ahead_ranked path"
         );
@@ -1482,10 +1482,10 @@ fn paused_preload_completes_when_wanted_from_another_thread() {
     struct ForceHeadroomOffGuard;
     impl Drop for ForceHeadroomOffGuard {
         fn drop(&mut self) {
-            used::set_force_preload_headroom_off(false);
+            used_pipelines::set_force_preload_headroom_off(false);
         }
     }
-    used::set_force_preload_headroom_off(true);
+    used_pipelines::set_force_preload_headroom_off(true);
     let _guard = ForceHeadroomOffGuard;
 
     // 1. Deterministic post-pause `want()` from another thread.
@@ -2217,10 +2217,10 @@ fn paused_preload_last_owner_release_while_waiter_pinned_wakes_and_balances() {
     struct ForceHeadroomOffGuard;
     impl Drop for ForceHeadroomOffGuard {
         fn drop(&mut self) {
-            used::set_force_preload_headroom_off(false);
+            used_pipelines::set_force_preload_headroom_off(false);
         }
     }
-    used::set_force_preload_headroom_off(true);
+    used_pipelines::set_force_preload_headroom_off(true);
     let _guard = ForceHeadroomOffGuard;
 
     // Case A: Paused preload, waiter pins `Arc<Pending>`, last owner calls `released(standin)`

@@ -16,7 +16,7 @@ use crate::hle::d3d12x::gfx_records;
 use crate::hle::d3d12x::pso_async::WORKER_STACK;
 pub(crate) mod pso_corpus;
 pub(crate) mod pipeline_library;
-mod milestone;
+mod history_manifest;
 mod warm_blobs;
 mod warm_pack;
 mod warm_library;
@@ -235,7 +235,7 @@ pub fn run(path: &Path, args: &[String]) -> i32 {
     if let Some((manifest, cutoff)) = milestone {
         // it translates and builds on its thread: the workers' stack
         let windows = runtime_windows();
-        return match on_worker_stack("ucl-milestone", || milestone::run(&input, manifest, cutoff, windows, opts.split)) {
+        return match on_worker_stack("ucl-milestone", || history_manifest::run(&input, manifest, cutoff, windows, opts.split)) {
             Ok(()) => 0,
             Err(e) => { eprintln!("ucl shaders: {e}"); 2 }
         };

@@ -22,7 +22,7 @@ pub mod gameinput;
 pub mod kbm;
 pub mod kernelx;
 pub mod mfplat;
-pub mod netoff;
+pub mod offline_network;
 pub mod opus;
 pub mod playstation;
 pub mod thread_priority;
@@ -115,12 +115,12 @@ fn build(config: &Config) -> Registry {
         HleModule::new(ACPHAL, acphal::exports(), &[]),
         HleModule::new(GAMEINPUT, gameinput::exports(), &[]),
     ];
-    let offline = netoff::enabled();
+    let offline = offline_network::enabled();
     if offline {
         // the system's own network functions too, for whatever reaches them (#305)
-        netoff::install_system_hooks();
-        let mut m = HleModule::new(netoff::NETOFF, netoff::exports(), &[SELF]);
-        m.ordinals = netoff::ordinals().into_iter().collect();
+        offline_network::install_system_hooks();
+        let mut m = HleModule::new(offline_network::NETOFF, offline_network::exports(), &[SELF]);
+        m.ordinals = offline_network::ordinals().into_iter().collect();
         modules.push(m);
     }
     let idx = |n: &str| modules.iter().position(|m| m.name == n).unwrap();
@@ -194,7 +194,7 @@ fn build(config: &Config) -> Registry {
         routes.push((p.into(), Route::Hle(c)));
     }
     if offline {
-        let n = idx(netoff::NETOFF);
+        let n = idx(offline_network::NETOFF);
         for p in ["winhttp.dll", "ws2_32.dll"] {
             routes.push((p.into(), Route::Hle(n)));
         }

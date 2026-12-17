@@ -642,7 +642,7 @@ fn note_coherent_image_no_uav_fallback() {
 
 /// V# of a buffer view (raw: 4-byte elements, num_records in bytes; structured / typed:
 /// stride = element size, num_records in elements); empty when the buffer is not in UMA. A
-/// buffer placed in a GPU view asks for the tiles of the range viewed (`view_want`).
+/// buffer placed in a GPU view asks for the tiles of the range viewed (`gpu_view_demand`).
 fn buffer_view(res: usize, format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, first: u64, n: u32, stride: u32, raw: bool) -> [u32; 4] {
     let Some((at, bytes)) = console_buffer(res) else {
         note_buffer_view();
@@ -660,7 +660,7 @@ fn buffer_view(res: usize, format: windows::Win32::Graphics::Dxgi::Common::DXGI_
     let base = at as u64 + first * elem as u64;
     let room = (bytes as u64).saturating_sub(first * elem as u64);
     let records = if stride == 0 { (n as u64 * 4).min(room) } else { (n as u64).min(room / stride as u64) };
-    super::super::view_want::want(super::super::view_want::Path::BufferView, base, if stride == 0 { records } else { records * stride as u64 });
+    super::super::gpu_view_demand::want(super::super::gpu_view_demand::Path::BufferView, base, if stride == 0 { records } else { records * stride as u64 });
     crate::gpu::desc::buffer_words(base, stride, records as u32, fmt)
 }
 
@@ -701,10 +701,10 @@ fn check_desc_window(site: super::super::va_checks::Site, va: u64, bytes: u64) {
 /// #17 CreateConstantBufferView: a V# of float4 rows at the buffer's console address
 /// (`desc::cbv_words`; unified memory, anything else gets an empty V#). No PC CBV: translated
 /// shaders read buffers through `mem`. One in a GPU view of the title's memory asks for its
-/// tiles (`view_want`).
+/// tiles (`gpu_view_demand`).
 pub(super) unsafe extern "system" fn dev_create_cbv_x(this: *mut c_void, desc: *const D3D12_CONSTANT_BUFFER_VIEW_DESC, cpu: u64) {
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailViewDescriptor);
-    let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ViewDescriptor);
+    let _t = crate::hle::api_cost::time_if(super::super::write_watch_stats::deep(), crate::hle::api_cost::Call::ViewDescriptor);
     let Some(slot) = super::super::console_heap::slot(cpu).filter(|s| !s.sampler) else {
         if super::super::va_checks::on() {
             if let Some(d) = desc.as_ref() {
@@ -737,7 +737,7 @@ pub(super) unsafe extern "system" fn dev_create_cbv_x(this: *mut c_void, desc: *
         note_buffer_view();
         crate::gpu::desc::cbv_words(0, 0)
     });
-    super::super::view_want::want(super::super::view_want::Path::Cbv, va, size as u64);
+    super::super::gpu_view_demand::want(super::super::gpu_view_demand::Path::Cbv, va, size as u64);
     let _slot_guard = begin_untracked_slot_overwrite(&slot);
     super::super::console_heap::write(&slot, &words);
 }
@@ -755,7 +755,7 @@ pub(super) fn cbv_at(u: Option<&crate::gpu::uma::Uma>, va: u64, size: u32) -> Op
 /// and writes real RDNA2 S# words `0..3` (with `slot.index & 0x3FF` in word 3 `[9:0]`).
 pub(in crate::hle::d3d12x) unsafe extern "system" fn dev_create_sampler_x(this: *mut c_void, desc: *const D3D12_SAMPLER_DESC, cpu: u64) {
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailViewDescriptor);
-    let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ViewDescriptor);
+    let _t = crate::hle::api_cost::time_if(super::super::write_watch_stats::deep(), crate::hle::api_cost::Call::ViewDescriptor);
     let f: unsafe extern "system" fn(*mut c_void, *const D3D12_SAMPLER_DESC, u64) = std::mem::transmute(orig_fn(this, 22));
     let Some(slot) = super::super::console_heap::slot(cpu).filter(|s| s.sampler) else { return f(this, desc, cpu) };
     f(this, desc, slot.pc_srv);
@@ -1189,7 +1189,7 @@ fn note_mixed_copy() {
 /// #24 CopyDescriptorsSimple(n, dst, src, type)
 pub(super) unsafe extern "system" fn dev_copy_descriptors_simple_x(this: *mut c_void, n: u32, dst: u64, src: u64, ty: u32) {
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailViewDescriptor);
-    let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ViewDescriptor);
+    let _t = crate::hle::api_cost::time_if(super::super::write_watch_stats::deep(), crate::hle::api_cost::Call::ViewDescriptor);
     let ty = pc_heap_type(ty);
     note_copy_call("CopyDescriptorsSimple", n, dst, src);
     if copy_console_slots(this, n, dst, src, ty) {
@@ -1259,7 +1259,7 @@ fn classify_copy_descriptors(
 #[allow(clippy::too_many_arguments)]
 pub(super) unsafe extern "system" fn dev_copy_descriptors_x(this: *mut c_void, nd: u32, dsts: *const u64, dsizes: *const u32, ns: u32, srcs: *const u64, ssizes: *const u32, ty: u32) {
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailViewDescriptor);
-    let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ViewDescriptor);
+    let _t = crate::hle::api_cost::time_if(super::super::write_watch_stats::deep(), crate::hle::api_cost::Call::ViewDescriptor);
     let ty = pc_heap_type(ty);
     let dst_slice = if nd > 0 && !dsts.is_null() { std::slice::from_raw_parts(dsts, nd as usize) } else { &[] };
     let dsize_slice = (!dst_slice.is_empty() && !dsizes.is_null()).then(|| std::slice::from_raw_parts(dsizes, dst_slice.len()));
@@ -1341,7 +1341,7 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn dev_create_uav_checked_x(
     cpu: u64,
 ) {
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailViewDescriptor);
-    let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ViewDescriptor);
+    let _t = crate::hle::api_cost::time_if(super::super::write_watch_stats::deep(), crate::hle::api_cost::Call::ViewDescriptor);
     dev_create_uav_checked_inner(this, res, counter, desc, cpu);
 }
 
@@ -1413,7 +1413,7 @@ unsafe fn dev_create_uav_checked_inner(
 /// #21 CreateDepthStencilView: the console's view formats as the PC's (`pc_view_format`).
 pub(super) unsafe extern "system" fn dev_create_dsv_x(this: *mut c_void, res: *mut c_void, desc: *const D3D12_DEPTH_STENCIL_VIEW_DESC, cpu: u64) {
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailViewDescriptor);
-    let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ViewDescriptor);
+    let _t = crate::hle::api_cost::time_if(super::super::write_watch_stats::deep(), crate::hle::api_cost::Call::ViewDescriptor);
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *const D3D12_DEPTH_STENCIL_VIEW_DESC, u64) = std::mem::transmute(orig_fn(this, 21));
     let held_real = super::super::vram::materialize_deferred(res as usize, true, super::super::vram::MaterializeWhy::View);
     let pc_res = held_real.as_ref().map_or(res, |r| r.as_raw());
@@ -1599,7 +1599,7 @@ fn pin_srv_and_consume_lease(
 
 pub(in crate::hle::d3d12x) unsafe extern "system" fn dev_create_srv_x(this: *mut c_void, res: *mut c_void, desc: *const D3D12_SHADER_RESOURCE_VIEW_DESC, cpu: u64) {
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailViewDescriptor);
-    let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ViewDescriptor);
+    let _t = crate::hle::api_cost::time_if(super::super::write_watch_stats::deep(), crate::hle::api_cost::Call::ViewDescriptor);
     dev_create_srv_inner(this, res, desc, cpu, None);
 }
 
@@ -1871,7 +1871,7 @@ unsafe fn dev_create_srv_inner(
             // in a GPU view: its tiles are asked for from the root's on (the size is not known; the
             // build wrote the nodes through views that asked for theirs, and a buffer placed there
             // has all its tiles)
-            let view = super::super::view_want::want(super::super::view_want::Path::Bvh, va, 0x1_0000);
+            let view = super::super::gpu_view_demand::want(super::super::gpu_view_demand::Path::Bvh, va, 0x1_0000);
             let in_uma = va != 0 && (view || crate::gpu::uma::get().is_some_and(|u| u.contains(va as usize)));
             // `UCL_BVH_EMPTY=1` (a test): every acceleration structure is an empty one – the application's
             // rays hit nothing. Tells what its ray tracing shaders do to the picture and the device.
@@ -1885,8 +1885,8 @@ unsafe fn dev_create_srv_inner(
             });
             if in_uma && !empty {
                 // and what rays read past it: the rest of the top level, its bottom levels, the
-                // parent pointers (`bvh_want`; `UCL_BVH_WALK=0`: the 64 KiB above only)
-                super::super::bvh_want::view_made(va);
+                // parent pointers (`bvh_tile_demand`; `UCL_BVH_WALK=0`: the 64 KiB above only)
+                super::super::bvh_tile_demand::view_made(va);
                 let w = crate::gpu::desc::bvh_words(va, true);
                 return super::super::console_heap::write(&slot, &[w[0], w[1], w[2], w[3], 0, 0, 0, 0]);
             }
@@ -2200,18 +2200,18 @@ pub(super) unsafe extern "system" fn dev_create_srv_at_x(this: *mut c_void, rdes
     let v = (view as *const D3D12_SHADER_RESOURCE_VIEW_DESC).read_unaligned();
     if v.ViewDimension == D3D12_SRV_DIMENSION_BUFFER {
         let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailViewDescriptor);
-        let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ViewDescriptor);
+        let _t = crate::hle::api_cost::time_if(super::super::write_watch_stats::deep(), crate::hle::api_cost::Call::ViewDescriptor);
         let Some(slot) = super::super::console_heap::slot(cpu) else { return };
         let _slot_guard = begin_untracked_slot_overwrite(&slot);
         let b = &v.Anonymous.Buffer;
         let raw = b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
         let (words, at, len) = buffer_words_at_checked(Some(super::super::va_checks::Site::DescBufferSrv), va, v.Format, b.FirstElement, b.NumElements, b.StructureByteStride, raw);
-        super::super::view_want::want(super::super::view_want::Path::ViewAt, at, len);
+        super::super::gpu_view_demand::want(super::super::gpu_view_demand::Path::ViewAt, at, len);
         return super::super::console_heap::write(&slot, &words);
     }
     let lease = view_at::resource_at_pinned(this, rdesc, va, view_at::PinFlags::NONE);
     let r = lease.raw();
-    let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ViewDescriptor);
+    let _t = crate::hle::api_cost::time_if(super::super::write_watch_stats::deep(), crate::hle::api_cost::Call::ViewDescriptor);
     dev_create_srv_inner(this, r, &v, cpu, Some(lease));
 }
 
@@ -2225,7 +2225,7 @@ pub(super) unsafe extern "system" fn dev_create_uav_at_x(this: *mut c_void, rdes
     let v = (view as *const D3D12_UNORDERED_ACCESS_VIEW_DESC).read_unaligned();
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailViewDescriptor);
     if v.ViewDimension == D3D12_UAV_DIMENSION_BUFFER {
-        let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ViewDescriptor);
+        let _t = crate::hle::api_cost::time_if(super::super::write_watch_stats::deep(), crate::hle::api_cost::Call::ViewDescriptor);
         let Some(slot) = super::super::console_heap::slot(cpu) else { return };
         let _slot_guard = begin_untracked_slot_overwrite(&slot);
         let b = &v.Anonymous.Buffer;
@@ -2237,14 +2237,14 @@ pub(super) unsafe extern "system" fn dev_create_uav_at_x(this: *mut c_void, rdes
             super::super::tiny_uav_probe::note_uav_buffer(at, len, stride, fmt, v.Format);
         }
         super::super::sparse::note_gpu_write_range(at as usize, usize::try_from(len).unwrap_or(usize::MAX));
-        super::super::view_want::want(super::super::view_want::Path::ViewAt, at, len);
+        super::super::gpu_view_demand::want(super::super::gpu_view_demand::Path::ViewAt, at, len);
         return super::super::console_heap::write(&slot, &words);
     }
     if !rdesc.is_null() && va != 0 && crate::gpu::shader::readable(rdesc as usize, 0x38) {
         let x = view_at_key((rdesc as *const [u8; 0x38]).read_unaligned());
         if let Some(native_res) = super::super::depth_uav::lease_live_native_at(va as usize, &x) {
             let r = native_res.as_raw();
-            let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ViewDescriptor);
+            let _t = crate::hle::api_cost::time_if(super::super::write_watch_stats::deep(), crate::hle::api_cost::Call::ViewDescriptor);
             dev_create_uav_inner(this, r, std::ptr::null_mut(), &v, cpu, true);
             drop(native_res);
             return;
@@ -2254,7 +2254,7 @@ pub(super) unsafe extern "system" fn dev_create_uav_at_x(this: *mut c_void, rdes
     let r = lease.raw();
     #[cfg(test)]
     view_at::run_test_between_uav_hit_and_create(r as usize);
-    let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ViewDescriptor);
+    let _t = crate::hle::api_cost::time_if(super::super::write_watch_stats::deep(), crate::hle::api_cost::Call::ViewDescriptor);
     dev_create_uav_inner(this, r, std::ptr::null_mut(), &v, cpu, true);
     drop(lease);
 }
@@ -2304,7 +2304,7 @@ fn buffer_words_at_checked(
 }
 
 /// V# of `n` elements from element `first` of the buffer at `va`, and the bytes it covers
-/// (address, length): what a view in a GPU view asks the tiles of (`view_want`).
+/// (address, length): what a view in a GPU view asks the tiles of (`gpu_view_demand`).
 #[cfg(test)]
 pub(super) fn buffer_words_at(va: u64, format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, first: u64, n: u32, stride: u32, raw: bool) -> ([u32; 4], u64, u64) {
     buffer_words_at_checked(None, va, format, first, n, stride, raw)

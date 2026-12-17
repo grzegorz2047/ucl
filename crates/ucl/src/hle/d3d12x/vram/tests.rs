@@ -15,7 +15,7 @@ mod rgb9e5_probe;
 mod texel_ranges;
 mod tile_pools;
 mod tracked_views;
-mod wave2_vram;
+mod compaction_and_eviction;
 
 /// A placement's arena id, with heaps numbered as they are made.
 fn take(a: &mut Arenas<u32>, va: usize, bytes: usize, align: usize, now: Instant) -> u64 {

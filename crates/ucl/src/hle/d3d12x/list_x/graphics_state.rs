@@ -1678,7 +1678,7 @@ pub unsafe extern "system" fn set_predication_buffer_x(this: *mut c_void, desc: 
         return warn(&N, "SetPredicationBufferX", format_args!("unknown predication op {op_raw}"));
     }
     // (the GPU alone reads the predicate: in a GPU view, from its tile)
-    super::super::bind::want_view(super::super::view_want::Path::MemoryOp, va, 8);
+    super::super::bind::want_view(super::super::gpu_view_demand::Path::MemoryOp, va, 8);
     let Some((uma_buf, off)) = real::uma_window_buffer_gpu(va as usize, 8).filter(|&(b, _)| b != 0 && va.is_multiple_of(8)) else {
         return warn(&N, "SetPredicationBufferX", format_args!("{va:#x} is not 8-byte aligned in unified memory"));
     };
@@ -2165,7 +2165,7 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn resolve_query_data_x(this: 
     let Some(at) = pc_va.checked_add(pc_offset).filter(|a| a.checked_add(bytes).is_some()) else { return };
     if super::super::sparse::imm_naming_enabled() {
         if let Some((p, _)) = buffer {
-            if super::super::view_want::is_view(p as u64) {
+            if super::super::gpu_view_demand::is_view(p as u64) {
                 super::super::sparse::check_resolve_query_not_view(
                     p + offset as usize,
                     bytes as usize,

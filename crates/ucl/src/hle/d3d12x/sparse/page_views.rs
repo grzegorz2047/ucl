@@ -1114,8 +1114,8 @@ pub(super) fn fill_pages() -> usize {
 /// apply an automatic LRU eviction cap on native Windows (`!under_wine()`).
 /// Resolve the GPU view mirror LRU eviction cap (in 64 KiB tiles; `0` = unbounded) from
 /// `UCL_VIEW_MIRROR_CAP_MB`.
-/// - Defaults to `0` (OFF / opt-in only) everywhere: `view_want` uses a TLS hot-hit cache and
-///   re-executed command lists/bundles do not re-run `view_want`, so proactive eviction without
+/// - Defaults to `0` (OFF / opt-in only) everywhere: `gpu_view_demand` uses a TLS hot-hit cache and
+///   re-executed command lists/bundles do not re-run `gpu_view_demand`, so proactive eviction without
 ///   explicit opt-in could unmap a live bound tile on the same submit.
 /// - Explicit `UCL_VIEW_MIRROR_CAP_MB=0|off|false` disables the cap (`0`).
 /// - Explicit positive integer MiB enables opt-in LRU eviction at that cap in tiles.

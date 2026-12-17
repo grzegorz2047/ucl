@@ -4,7 +4,7 @@
 //! pipeline (shaders that draw nothing) at once and the real one is built on a worker; binding
 //! (`SetPipelineState`, console list replay, the two-pass lookups) uses the real one as soon
 //! as it is there. A lazy pipeline (`lazy`) is built at its first use or ahead of it: those
-//! of earlier runs in their order (`used::rank`), every other one at the lowest priority
+//! of earlier runs in their order (`used_pipelines::rank`), every other one at the lowest priority
 //! (`Backlog`). A draw or dispatch with a pipeline still being built waits for it
 //! (`resolve_wait`) where it is used, a `Dispatch` at its submit (`waits_for`,
 //! `need_by_submit`): both compute dispatches and graphics draws wait until built by default
@@ -47,13 +47,13 @@ struct Pending {
     /// Exact serialized graphics/mesh recipe identity for the first-use manifest; 0 = none.
     manifest_recipe: AtomicU64,
     track_used: bool,
-    /// it was used (`used::note` is told once)
+    /// it was used (`used_pipelines::note` is told once)
     used: std::sync::atomic::AtomicBool,
     /// a bind waited for it longer than `wait_budget`: binds go on without it until it is built
     late: std::sync::atomic::AtomicBool,
     /// its dispatches may be left out while it is built (`image_only`): binds do not wait for it
     spared: std::sync::atomic::AtomicBool,
-    /// what its first use tells besides `used::note` (`on_first_use`)
+    /// what its first use tells besides `used_pipelines::note` (`on_first_use`)
     on_use: Mutex<Option<OnUse>>,
 }
 
@@ -1586,7 +1586,7 @@ impl Pending {
         };
         if self.key != 0 && super::pso_manifest::note_first(&self.used, event) {
             if self.track_used {
-                used::note(self.key);
+                used_pipelines::note(self.key);
                 let on_use = self.on_use.lock().unwrap().take();
                 if let Some(f) = on_use {
                     f();
@@ -2000,18 +2000,18 @@ fn rebuild_reserved_pinned(
     }
     (result, published)
 }
-mod pc_calls;
-use pc_calls::*;
-pub use pc_calls::{PcCall, pc_call, pc_call_stall_held, pso_held, title_held};
-pub(super) use pc_calls::building_here;
+mod title_waits;
+use title_waits::*;
+pub use title_waits::{PcCall, pc_call, pc_call_stall_held, pso_held, title_held};
+pub(super) use title_waits::building_here;
 #[cfg(test)]
-pub(crate) use pc_calls::{PcCalls, PC_CALL_HOLDS_AFTER};
+pub(crate) use title_waits::{PcCalls, PC_CALL_HOLDS_AFTER};
 
-mod put_off;
-use put_off::*;
-pub(super) use put_off::{PutOff, at_submit, is_at_submit, note_put_off};
+mod deferred_stats;
+use deferred_stats::*;
+pub(super) use deferred_stats::{PutOff, at_submit, is_at_submit, note_put_off};
 #[cfg(test)]
-pub(super) use put_off::put_off_count;
+pub(super) use deferred_stats::put_off_count;
 
 pub fn enabled() -> bool {
     std::env::var("UCL_ASYNC_PSO").map_or(true, |v| v != "0")
@@ -2317,10 +2317,10 @@ pub(super) fn ahead_enabled() -> bool {
 
 /// Whether an earlier run used any pipeline with shader-set key `key`.
 pub(super) fn has_earlier_key(key: u64) -> bool {
-    used::rank(key).is_some()
+    used_pipelines::rank(key).is_some()
 }
 
-/// What the first use of lazy pipeline `standin` tells besides `used::note`: a graphics one's
+/// What the first use of lazy pipeline `standin` tells besides `used_pipelines::note`: a graphics one's
 /// description for the next run's preparation (`gfx_records::note`). Told before the title has
 /// the stand-in.
 pub(super) fn on_first_use_fn(standin: usize, f: OnUse) {
@@ -2344,7 +2344,7 @@ pub(super) fn on_first_use_graphics(standin: usize, payload: Vec<u8>) {
 
 /// The shaders of a pipeline's set, told when the set's key is made (`real::OwnedDesc`).
 pub(crate) fn shaders_of(key: u64, shaders: Vec<u64>) {
-    used::parts(key, shaders);
+    used_pipelines::parts(key, shaders);
 }
 
 /// Whether the active console profile is Xbox Series S (`lockhart`): checks `state::boot()`
@@ -2385,25 +2385,25 @@ pub(crate) fn used_shaders_name() -> String {
 /// or `used-shaders-lockhart.txt` beside the DXIL cache): what a title's shader preparation
 /// translates. Empty before a run with this list has used a pipeline.
 pub fn earlier_used_shaders() -> std::collections::HashSet<u64> {
-    used::parse(&std::fs::read_to_string(crate::gpu::recomp::dxc::cache_dir().join(used_shaders_name())).unwrap_or_default())
+    used_pipelines::parse(&std::fs::read_to_string(crate::gpu::recomp::dxc::cache_dir().join(used_shaders_name())).unwrap_or_default())
 }
 
 /// The keys of the pipelines earlier runs used (`used-pipelines.txt` or
 /// `used-pipelines-lockhart.txt` beside the DXIL cache): what
 /// `ucl shaders --precompile --used-only` builds.
 pub fn earlier_used_keys() -> std::collections::HashSet<u64> {
-    used::parse(&std::fs::read_to_string(crate::gpu::recomp::dxc::cache_dir().join(used_pipelines_name())).unwrap_or_default())
+    used_pipelines::parse(&std::fs::read_to_string(crate::gpu::recomp::dxc::cache_dir().join(used_pipelines_name())).unwrap_or_default())
 }
 
 /// Ask the used-pipeline writer to finish without ever joining it unboundedly.
 pub fn shutdown_used() {
-    used::shutdown(std::time::Duration::from_millis(500));
+    used_pipelines::shutdown(std::time::Duration::from_millis(500));
 }
 
 /// Best effort at process termination: only the one writer touches the append handle, and a
 /// loader-lock-blocked writer cannot hold termination longer than `timeout`.
 pub fn flush_used_bounded(timeout: std::time::Duration) {
-    used::shutdown(timeout);
+    used_pipelines::shutdown(timeout);
 }
 
 /// The pipelines a title used, by a hash of their shaders, kept between runs
@@ -2415,12 +2415,12 @@ pub fn flush_used_bounded(timeout: std::time::Duration) {
 /// built while the title loads instead (`preload`): measured on a build that skips a dispatch
 /// instead of waiting for its pipeline, ~2 170 dispatches were skipped in those frames without
 /// this and 94 – 150 with it.
-mod used;
+mod used_pipelines;
 
 mod backlog;
 use backlog::*;
 #[cfg(test)]
-mod used_tests;
+mod tests;
 
 fn entry(pso: usize) -> Option<Arc<Pending>> {
     PENDING.get(pso)
@@ -2461,7 +2461,7 @@ impl Pending {
     }
 }
 
-/// Stand-in `standin` is no driver object (`standin::shell`): binds get `driver` in its place.
+/// Stand-in `standin` is no driver object (`pso_standin::shell`): binds get `driver` in its place.
 /// Told before the title has the stand-in.
 pub fn shared(standin: usize, driver: usize) {
     if let Some(p) = entry(standin) {

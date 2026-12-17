@@ -196,7 +196,7 @@ pub(super) unsafe extern "system" fn fence_set_event_on_completion(this: *mut c_
     if event.is_null() || !super::super::sparse::readbacks_async() {
         let hr = {
             let _t = crate::hle::api_cost::time_if(
-                event.is_null() && super::super::look_stats::deep() && !super::super::title_textures::is_own_work() && !super::super::present::presenting(),
+                event.is_null() && super::super::write_watch_stats::deep() && !super::super::title_textures::is_own_work() && !super::super::present::presenting(),
                 crate::hle::api_cost::Call::FenceWait,
             );
             f(this, value, event)
@@ -243,7 +243,7 @@ pub(super) unsafe extern "system" fn fence_signal(this: *mut c_void, value: u64)
 }
 
 #[cfg(test)]
-mod fence_flags_tests;
+mod flags_tests;
 
 #[cfg(test)]
 mod fast_fence_tests {

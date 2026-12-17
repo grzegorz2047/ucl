@@ -495,4 +495,4 @@ pub(super) unsafe fn own_stream(desc: *const c_void) -> Option<OwnedDesc> {
 }
 
 #[cfg(test)]
-mod owned_desc_tests;
+mod tests;

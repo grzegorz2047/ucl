@@ -592,7 +592,7 @@ fn async_compute_pso_success_and_failure_in_dispatch_and_execute_indirect() {
     assert_eq!(fake.execute_indirect_calls.load(Ordering::Relaxed), 1, "a dispatch of an untranslated console compute pipeline must not reach the PC ExecuteIndirect");
     assert!(after[DISPATCHES_SKIPPED] > before[DISPATCHES_SKIPPED]);
 
-    // 3b. The same with a shared stand-in (`standin::shell`): the failed build resolves to the
+    // 3b. The same with a shared stand-in (`pso_standin::shell`): the failed build resolves to the
     // driver pipeline, which was never registered – the title's object is
     let shell_fail = 0x7200_0005usize;
     let driver = 0x7200_0006usize;
@@ -784,7 +784,7 @@ fn cached_table_and_want_reuse_and_invalidation_invariants() {
         let io1 = unsafe { write_two_pass_stage_locked(s, &u, false, 0) }.unwrap();
         let t1 = s.cached_table_gfx.expect("table cached after first stage").table_at;
         let mut views = SmallU64::<16>::new();
-        collect_want_views_locked(s, true, span, (1, 0), super::super::super::view_want::Path::MeshStage, &mut views);
+        collect_want_views_locked(s, true, span, (1, 0), super::super::super::gpu_view_demand::Path::MeshStage, &mut views);
         assert_eq!(views.as_slice(), &[view_va]);
 
         // Unchanged args reuse exact same table_at and skip duplicate want_root_views collection.
@@ -792,7 +792,7 @@ fn cached_table_and_want_reuse_and_invalidation_invariants() {
         assert_ne!(io1, io2, "io block is still freshly allocated per stage");
         assert_eq!(s.cached_table_gfx.unwrap().table_at, t1, "unchanged args must reuse cached table_at");
         let mut views2 = SmallU64::<16>::new();
-        collect_want_views_locked(s, true, span, (1, 0), super::super::super::view_want::Path::MeshStage, &mut views2);
+        collect_want_views_locked(s, true, span, (1, 0), super::super::super::gpu_view_demand::Path::MeshStage, &mut views2);
         assert!(views2.as_slice().is_empty(), "unchanged want cache must skip redundant collection");
 
         // Writing identical bytes to spilled descriptor keeps both caches valid.
@@ -818,7 +818,7 @@ fn cached_table_and_want_reuse_and_invalidation_invariants() {
         assert!(s.cached_want_gfx.is_none(), "descriptor write to new tile must invalidate cached_want_gfx");
         assert!(s.cached_table_gfx.is_none(), "spilled descriptor write must invalidate cached_table_gfx");
         let mut views3 = SmallU64::<16>::new();
-        collect_want_views_locked(s, true, span, (1, 0), super::super::super::view_want::Path::MeshStage, &mut views3);
+        collect_want_views_locked(s, true, span, (1, 0), super::super::super::gpu_view_demand::Path::MeshStage, &mut views3);
         assert_eq!(views3.as_slice(), &[view_va2]);
 
         // Crossing from aligned tile (t, t) to unaligned (t, t + 1) invalidates cached_want_gfx so the new tail tile is asked.
@@ -826,7 +826,7 @@ fn cached_table_and_want_reuse_and_invalidation_invariants() {
         s.put_arg_bytes(true, 1, 0, &view_va2_off1.to_le_bytes());
         assert!(s.cached_want_gfx.is_none(), "tile-boundary expansion must invalidate cached_want_gfx");
         let mut views4 = SmallU64::<16>::new();
-        collect_want_views_locked(s, true, span, (1, 0), super::super::super::view_want::Path::MeshStage, &mut views4);
+        collect_want_views_locked(s, true, span, (1, 0), super::super::super::gpu_view_demand::Path::MeshStage, &mut views4);
         assert_eq!(views4.as_slice(), &[view_va2_off1]);
 
         // Updating root descriptor within the exact same 64 KiB tile span preserves cached_want_gfx while invalidating spilled table.
@@ -835,27 +835,27 @@ fn cached_table_and_want_reuse_and_invalidation_invariants() {
         assert!(s.cached_want_gfx.is_some(), "same-tile root descriptor update must preserve cached_want_gfx");
         assert!(s.cached_table_gfx.is_none(), "spilled descriptor write must still invalidate cached_table_gfx");
         let mut views5 = SmallU64::<16>::new();
-        collect_want_views_locked(s, true, span, (1, 0), super::super::super::view_want::Path::MeshStage, &mut views5);
+        collect_want_views_locked(s, true, span, (1, 0), super::super::super::gpu_view_demand::Path::MeshStage, &mut views5);
         assert!(views5.as_slice().is_empty(), "preserved cached_want_gfx must skip redundant MeshStage view collection");
 
         // Switching to Path::RootView runs collection once for RootView while preserving MeshStage cache;
         // alternating back to MeshStage and RootView at unchanged generation skips redundant collection.
         let mut views_path = SmallU64::<16>::new();
-        collect_want_views_locked(s, true, span, (1, 0), super::super::super::view_want::Path::RootView, &mut views_path);
+        collect_want_views_locked(s, true, span, (1, 0), super::super::super::gpu_view_demand::Path::RootView, &mut views_path);
         assert_eq!(views_path.as_slice(), &[view_va2_off2]);
         let mut views_mesh_again = SmallU64::<16>::new();
-        collect_want_views_locked(s, true, span, (1, 0), super::super::super::view_want::Path::MeshStage, &mut views_mesh_again);
+        collect_want_views_locked(s, true, span, (1, 0), super::super::super::gpu_view_demand::Path::MeshStage, &mut views_mesh_again);
         assert!(views_mesh_again.as_slice().is_empty(), "RootView pass must NOT evict cached MeshStage");
         let mut views_root_again = SmallU64::<16>::new();
-        collect_want_views_locked(s, true, span, (1, 0), super::super::super::view_want::Path::RootView, &mut views_root_again);
+        collect_want_views_locked(s, true, span, (1, 0), super::super::super::gpu_view_demand::Path::RootView, &mut views_root_again);
         assert!(views_root_again.as_slice().is_empty(), "MeshStage pass must NOT evict cached RootView");
 
         // Bumping generation invalidates both paths independently.
         let mut views_gen = SmallU64::<16>::new();
-        collect_want_views_locked(s, true, span, (2, 0), super::super::super::view_want::Path::RootView, &mut views_gen);
+        collect_want_views_locked(s, true, span, (2, 0), super::super::super::gpu_view_demand::Path::RootView, &mut views_gen);
         assert_eq!(views_gen.as_slice(), &[view_va2_off2]);
         let mut views_gen_mesh = SmallU64::<16>::new();
-        collect_want_views_locked(s, true, span, (2, 0), super::super::super::view_want::Path::MeshStage, &mut views_gen_mesh);
+        collect_want_views_locked(s, true, span, (2, 0), super::super::super::gpu_view_demand::Path::MeshStage, &mut views_gen_mesh);
         assert_eq!(views_gen_mesh.as_slice(), &[view_va2_off2]);
 
         // Populate table cache again before testing lifecycle invalidations.
@@ -925,11 +925,11 @@ fn gfx_want_cache_per_slot_dirty_mask_rechecks_only_changed_slots() {
 
         // 1. Initial MeshStage & RootView collections perform a full scan of all 4 slots.
         let mut init_ms = SmallU64::<16>::new();
-        collect_want_views_locked(s, true, span, (1, 0), super::super::super::view_want::Path::MeshStage, &mut init_ms);
+        collect_want_views_locked(s, true, span, (1, 0), super::super::super::gpu_view_demand::Path::MeshStage, &mut init_ms);
         assert_eq!(init_ms.as_slice(), &[va1, va2, va3, va5]);
 
         let mut init_rv = SmallU64::<16>::new();
-        collect_want_views_locked(s, true, span, (1, 0), super::super::super::view_want::Path::RootView, &mut init_rv);
+        collect_want_views_locked(s, true, span, (1, 0), super::super::super::gpu_view_demand::Path::RootView, &mut init_rv);
         assert_eq!(init_rv.as_slice(), &[va1, va2, va3, va5]);
 
         // 2. Single-slot tile-span change (slot 2 moves to a new 64 KiB tile):
@@ -939,15 +939,15 @@ fn gfx_want_cache_per_slot_dirty_mask_rechecks_only_changed_slots() {
         s.put_arg_bytes(true, 2, 0, &va2_new.to_le_bytes());
 
         let mut single_ms = SmallU64::<16>::new();
-        collect_want_views_locked(s, true, span, (1, 0), super::super::super::view_want::Path::MeshStage, &mut single_ms);
+        collect_want_views_locked(s, true, span, (1, 0), super::super::super::gpu_view_demand::Path::MeshStage, &mut single_ms);
         assert_eq!(single_ms.as_slice(), &[va2_new], "single-slot change must re-check only dirty slot 2");
 
         let mut repeat_ms = SmallU64::<16>::new();
-        collect_want_views_locked(s, true, span, (1, 0), super::super::super::view_want::Path::MeshStage, &mut repeat_ms);
+        collect_want_views_locked(s, true, span, (1, 0), super::super::super::gpu_view_demand::Path::MeshStage, &mut repeat_ms);
         assert!(repeat_ms.as_slice().is_empty(), "clean MeshStage after single-slot flush must emit nothing");
 
         let mut single_rv = SmallU64::<16>::new();
-        collect_want_views_locked(s, true, span, (1, 0), super::super::super::view_want::Path::RootView, &mut single_rv);
+        collect_want_views_locked(s, true, span, (1, 0), super::super::super::gpu_view_demand::Path::RootView, &mut single_rv);
         assert_eq!(single_rv.as_slice(), &[va2_new], "RootView must independently flush only dirty slot 2");
 
         // 3. Multiple-slot tile-span update (slots 1 and 5 change, slot 3 stays within same tile):
@@ -960,35 +960,35 @@ fn gfx_want_cache_per_slot_dirty_mask_rechecks_only_changed_slots() {
         s.put_arg_bytes(true, 3, 0, &va3_same_tile.to_le_bytes());
 
         let mut multi_ms = SmallU64::<16>::new();
-        collect_want_views_locked(s, true, span, (1, 0), super::super::super::view_want::Path::MeshStage, &mut multi_ms);
+        collect_want_views_locked(s, true, span, (1, 0), super::super::super::gpu_view_demand::Path::MeshStage, &mut multi_ms);
         assert_eq!(multi_ms.as_slice(), &[va1_new, va5_new], "multi-slot update must emit only dirty slots 1 and 5");
 
         // 4. Moving slot 3 outside view span and back in: outside emits nothing; back in emits slot 3 only.
         s.put_arg_bytes(true, 3, 0, &outside_va.to_le_bytes());
         let mut out_ms = SmallU64::<16>::new();
-        collect_want_views_locked(s, true, span, (1, 0), super::super::super::view_want::Path::MeshStage, &mut out_ms);
+        collect_want_views_locked(s, true, span, (1, 0), super::super::super::gpu_view_demand::Path::MeshStage, &mut out_ms);
         assert!(out_ms.as_slice().is_empty(), "dirty slot moved outside span must emit nothing");
         let va3_back = 0x8_0033_0000u64;
         s.put_arg_bytes(true, 3, 0, &va3_back.to_le_bytes());
         let mut back_ms = SmallU64::<16>::new();
-        collect_want_views_locked(s, true, span, (1, 0), super::super::super::view_want::Path::MeshStage, &mut back_ms);
+        collect_want_views_locked(s, true, span, (1, 0), super::super::super::gpu_view_demand::Path::MeshStage, &mut back_ms);
         assert_eq!(back_ms.as_slice(), &[va3_back], "slot moved back into span must be emitted");
 
         // 5. Generation bump (`vw_gen = (2, 0)`) performs a full refresh of all 4 slots even when clean.
         let mut gen_ms = SmallU64::<16>::new();
-        collect_want_views_locked(s, true, span, (2, 0), super::super::super::view_want::Path::MeshStage, &mut gen_ms);
+        collect_want_views_locked(s, true, span, (2, 0), super::super::super::gpu_view_demand::Path::MeshStage, &mut gen_ms);
         assert_eq!(gen_ms.as_slice(), &[va1_new, va2_new, va3_back, va5_new], "generation bump must refresh all slots");
 
         // 6. Full invalidation (`invalidate_gfx_caches`) performs a full refresh even at same generation.
         s.invalidate_gfx_caches();
         let mut inv_ms = SmallU64::<16>::new();
-        collect_want_views_locked(s, true, span, (2, 0), super::super::super::view_want::Path::MeshStage, &mut inv_ms);
+        collect_want_views_locked(s, true, span, (2, 0), super::super::super::gpu_view_demand::Path::MeshStage, &mut inv_ms);
         assert_eq!(inv_ms.as_slice(), &[va1_new, va2_new, va3_back, va5_new], "invalidation must refresh all slots");
 
         // 7. Parameter index >= 64 fails closed to full scan (`full_dirty = true`).
         s.cached_want_gfx.mark_slot_dirty(64);
         let mut hi_ms = SmallU64::<16>::new();
-        collect_want_views_locked(s, true, span, (2, 0), super::super::super::view_want::Path::MeshStage, &mut hi_ms);
+        collect_want_views_locked(s, true, span, (2, 0), super::super::super::gpu_view_demand::Path::MeshStage, &mut hi_ms);
         assert_eq!(hi_ms.as_slice(), &[va1_new, va2_new, va3_back, va5_new], "param >= 64 must fail closed to full scan");
     });
 

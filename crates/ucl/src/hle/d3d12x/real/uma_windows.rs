@@ -475,8 +475,8 @@ pub(in crate::hle::d3d12x) fn uma_window_buffer(p: usize, len: usize) -> Option<
 }
 
 /// `uma_window_buffer`, and a view window's buffer too: for a caller that hands the range to
-/// the GPU only, or reads and writes it on the CPU at `view_want::cpu` of the address (the CPU
-/// cannot touch a GPU view), and that has asked for its tiles (`view_want::want`).
+/// the GPU only, or reads and writes it on the CPU at `gpu_view_demand::cpu` of the address (the CPU
+/// cannot touch a GPU view), and that has asked for its tiles (`gpu_view_demand::want`).
 pub(in crate::hle::d3d12x) fn uma_window_buffer_gpu(p: usize, len: usize) -> Option<(usize, u64)> {
     let u = crate::gpu::uma::get()?;
     let k = u.window_of(p)?;

@@ -2412,7 +2412,7 @@ unsafe fn wait_for_previous_submits_with(
         }
         other => other,
     };
-    super::watch::own_wait(start.elapsed());
+    super::gpu_watchdog::own_wait(start.elapsed());
 
     match poll_result {
         ResubmitPollResult::Removed => {

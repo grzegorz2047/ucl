@@ -378,7 +378,7 @@ impl WatchPool {
             Err(std::sync::TryLockError::WouldBlock) => return false,
         };
         let measure = measurement.is_some();
-        let deep = super::super::look_stats::deep();
+        let deep = super::super::write_watch_stats::deep();
         let batch_t0 = measure.then(std::time::Instant::now);
         let (active_workers, caller_slices) = {
             let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -448,7 +448,7 @@ impl WatchPool {
                     out.calls = 0;
                     if deep {
                         for (took, bytes, pages) in out.deep_calls.drain(..) {
-                            super::super::look_stats::watch_call(took, bytes, pages);
+                            super::super::write_watch_stats::watch_call(took, bytes, pages);
                         }
                     } else {
                         out.deep_calls.clear();
@@ -761,7 +761,7 @@ unsafe fn walk() {
         }
         // (`UCL_LOOK_STATS=2`: how long a pass takes – how long a write to a block no look takes
         // may wait to be found)
-        let pass = super::super::look_stats::deep().then(std::time::Instant::now);
+        let pass = super::super::write_watch_stats::deep().then(std::time::Instant::now);
         // Skip blocks that are already freshly hot (per-submit `take_hot` scans them directly)
         // while keeping 100% coverage of all cold blocks and blocks within `walk_hot_margin` of
         // cooling. When `keep < 500 ms`, `fresh_hot_blocks_into` returns `false` and we bypass
@@ -796,7 +796,7 @@ unsafe fn walk() {
         );
         last_pass = std::time::Instant::now();
         if let Some(pass) = pass {
-            super::super::look_stats::walk_pass(pass.elapsed());
+            super::super::write_watch_stats::walk_pass(pass.elapsed());
         }
         // a pass takes the process's memory lock per 8 MiB chunk; the 50 ms pause keeps
         // background walking from contending with the title's own submits and allocations

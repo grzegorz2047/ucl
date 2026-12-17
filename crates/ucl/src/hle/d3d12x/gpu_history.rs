@@ -673,7 +673,7 @@ fn is_report_writer() -> bool {
 
 /// Whether the calling thread is either `ucl-gpu-watch` or the active removal-report writer.
 pub(crate) fn is_watch_or_report_writer() -> bool {
-    should_abort_self_wait(super::watch::is_watch_thread(), is_report_writer())
+    should_abort_self_wait(super::gpu_watchdog::is_watch_thread(), is_report_writer())
 }
 
 /// Marks any pending removal report as finished/aborted and clears the active writer TID so
@@ -708,7 +708,7 @@ pub fn wait_for_report() {
     }
     // If no watch thread runs and no writer is active, write any pending removal report once on
     // this thread instead of sleeping for the timeout waiting for a watch thread that is not there.
-    if !super::watch::running() && !writer_active() {
+    if !super::gpu_watchdog::running() && !writer_active() {
         if LOST.get().is_some() {
             if !ORPHAN_REPORT_CLAIMED.swap(true, Ordering::AcqRel) {
                 super::real::log_device_removed();
@@ -727,7 +727,7 @@ pub fn wait_for_report() {
         || OVER.load(Ordering::Acquire),
         report_pending,
         writer_active,
-        super::watch::poll_age_ms,
+        super::gpu_watchdog::poll_age_ms,
     );
     OVER.store(true, Ordering::Release);
 }
@@ -770,7 +770,7 @@ fn wait_until_settled(start: Instant, limit: Duration, pending: impl Fn() -> boo
 
 /// How long the watch thread's poll of the device has been out, if that is too long.
 fn poll_stands() -> Option<u64> {
-    super::watch::poll_age_ms().filter(|&ms| ms > POLL_STANDS_MS)
+    super::gpu_watchdog::poll_age_ms().filter(|&ms| ms > POLL_STANDS_MS)
 }
 
 fn sample_while_healthy(poll_late: bool, sample: impl FnOnce()) -> bool {

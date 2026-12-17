@@ -578,7 +578,7 @@ pub(super) unsafe fn prepare_abi_bind_mode_locked(
         }
         write_abi_io(&io, io_at as *mut u8);
     }
-    collect_want_views_locked(s, gfx, span, vw_gen, super::super::view_want::Path::RootView, out_views);
+    collect_want_views_locked(s, gfx, span, vw_gen, super::super::gpu_view_demand::Path::RootView, out_views);
     let diag = (check_va || any_superseded).then(|| {
         if gfx {
             (s.layout_gfx.clone(), s.args_gfx.clone())
@@ -651,7 +651,7 @@ pub(super) unsafe fn finish_abi_bind_borrowed_with_gen(
         }
     }
     for &va in wanted_views.as_slice() {
-        super::super::view_want::want_with_gen(super::super::view_want::Path::RootView, va, ROOT_VIEW_BYTES, vw_gen);
+        super::super::gpu_view_demand::want_with_gen(super::super::gpu_view_demand::Path::RootView, va, ROOT_VIEW_BYTES, vw_gen);
     }
     let w0_base = u.base();
     let w0_size = u.buffer_size(0);
@@ -710,7 +710,7 @@ pub(super) unsafe fn finish_abi_bind_borrowed(
     let vw_gen = if wanted_views.as_slice().is_empty() {
         (0, 0)
     } else {
-        super::super::view_want::generation()
+        super::super::gpu_view_demand::generation()
     };
     finish_abi_bind_borrowed_with_gen(
         this, list, u, original, pso, gfx, root, rs_raw, first, win_vas, prep, wanted_views, vw_gen,
@@ -777,7 +777,7 @@ pub(super) unsafe fn prepare_direct_mesh_stage(
         note_missing_abi_windows(u, first, missing_mask, super::super::va_checks::Site::AbiGfx, this as usize, pso);
     }
     let span = view_span();
-    let vw_gen = if span.1 != 0 { super::super::view_want::generation() } else { (0, 0) };
+    let vw_gen = if span.1 != 0 { super::super::gpu_view_demand::generation() } else { (0, 0) };
     let any_superseded = super::super::placements::any_superseded();
     let mut wanted_views = SmallU64::<16>::new();
 
@@ -835,7 +835,7 @@ pub(super) unsafe fn prepare_direct_mesh_stage(
             fill_direct_mesh_ms_io(&mut io, s.layout_gfx.as_deref(), &s.args_gfx, ms_table_at, s.heaps, dims);
             write_abi_io(&io, io_at as *mut u8);
         }
-        collect_want_views_locked(s, true, span, vw_gen, super::super::view_want::Path::RootView, out_views);
+        collect_want_views_locked(s, true, span, vw_gen, super::super::gpu_view_demand::Path::RootView, out_views);
         let diag = (check_va || any_superseded).then(|| (s.layout_gfx.clone(), s.args_gfx.clone()));
         let note_shared_view_use = shared_view_bound
             && !s.shared_view_noted
@@ -874,7 +874,7 @@ pub(super) unsafe fn prepare_direct_mesh_stage(
         }
     }
     for &va in wanted_views.as_slice() {
-        super::super::view_want::want_with_gen(super::super::view_want::Path::RootView, va, ROOT_VIEW_BYTES, vw_gen);
+        super::super::gpu_view_demand::want_with_gen(super::super::gpu_view_demand::Path::RootView, va, ROOT_VIEW_BYTES, vw_gen);
     }
     let w0_base = u.base();
     let w0_size = u.buffer_size(0);
@@ -963,7 +963,7 @@ unsafe fn bind_abi_graphics_mode_borrowed(
         note_missing_abi_windows(u, first, missing_mask, super::super::va_checks::Site::AbiGfx, this as usize, pso);
     }
     let span = view_span();
-    let vw_gen = if span.1 != 0 { super::super::view_want::generation() } else { (0, 0) };
+    let vw_gen = if span.1 != 0 { super::super::gpu_view_demand::generation() } else { (0, 0) };
     let any_superseded = super::super::placements::any_superseded();
     let mut wanted_views = SmallU64::<16>::new();
     let prep = match with(this, |s| {
@@ -1049,7 +1049,7 @@ pub(super) unsafe fn bind_abi_with_root_borrowed(
         note_missing_abi_windows(u, first, missing_mask, abi_site, this as usize, pso);
     }
     let span = view_span();
-    let vw_gen = if span.1 != 0 { super::super::view_want::generation() } else { (0, 0) };
+    let vw_gen = if span.1 != 0 { super::super::gpu_view_demand::generation() } else { (0, 0) };
     let any_superseded = super::super::placements::any_superseded();
     let mut wanted_views = SmallU64::<16>::new();
 

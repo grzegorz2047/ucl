@@ -1,7 +1,7 @@
 //! Which root views a draw or dispatch wants as GPU views of unified memory.
 use super::*;
 
-/// Bytes asked for at a root view's address in a GPU view (`view_want`). A root view names an
+/// Bytes asked for at a root view's address in a GPU view (`gpu_view_demand`). A root view names an
 /// address and no size, and no lookup by address says which of the title's buffers it lies in.
 pub(super) const ROOT_VIEW_BYTES: u64 = 64 << 10;
 
@@ -31,9 +31,9 @@ pub(in crate::hle::d3d12x) fn in_views(va: u64) -> bool {
     in_span(view_span(), va)
 }
 
-/// `view_want::want` for an address the title gave the GPU: one compare for any other address.
-pub(in crate::hle::d3d12x) fn want_view(path: super::super::view_want::Path, va: u64, len: u64) -> bool {
-    in_views(va) && super::super::view_want::want(path, va, len)
+/// `gpu_view_demand::want` for an address the title gave the GPU: one compare for any other address.
+pub(in crate::hle::d3d12x) fn want_view(path: super::super::gpu_view_demand::Path, va: u64, len: u64) -> bool {
+    in_views(va) && super::super::gpu_view_demand::want(path, va, len)
 }
 
 /// The root views of `args` (packed by `layout`) in the view windows `span`, and the bytes asked
@@ -45,14 +45,14 @@ pub(super) fn root_views_wanted<'a>(layout: &'a Layout, args: &'a [u8], span: (u
 /// A bind of the root arguments `args`: the tiles of the root views among them that lie in a GPU
 /// view are asked for (on `path`), before the list that reads them is submitted. Without view
 /// windows one compare a bind.
-pub(in crate::hle::d3d12x) fn want_root_views(layout: Option<&Layout>, args: &[u8], path: super::super::view_want::Path) {
+pub(in crate::hle::d3d12x) fn want_root_views(layout: Option<&Layout>, args: &[u8], path: super::super::gpu_view_demand::Path) {
     let span = view_span();
     if span.1 == 0 {
         return;
     }
     let Some(l) = layout else { return };
     for (va, len) in root_views_wanted(l, args, span) {
-        super::super::view_want::want(path, va, len);
+        super::super::gpu_view_demand::want(path, va, len);
     }
 }
 

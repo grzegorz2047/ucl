@@ -17,7 +17,7 @@ const MAX_FILL: u64 = 256 << 20;
 /// command list #60 CopyMemoryToMemoryX(destination, source, size, flags)
 pub(in crate::hle::d3d12x) unsafe extern "system" fn copy_memory_x(this: *mut c_void, dst: u64, src: u64, size: u64, _flags: u32) {
     super::super::submit_markers::note_op(this, super::super::submit_markers::OpKind::Copy);
-    let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ListCopy);
+    let _t = crate::hle::api_cost::time_if(super::super::write_watch_stats::deep(), crate::hle::api_cost::Call::ListCopy);
     static N: AtomicU64 = AtomicU64::new(0);
     const W: &str = "CopyMemoryToMemoryX";
     let refused = size == 0 || !size.is_multiple_of(4);
@@ -30,8 +30,8 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn copy_memory_x(this: *mut c_
     }
     // In a GPU view: its tiles, asked for here, are filled from the CPU view before the list runs,
     // and what the copy writes is read back to the CPU view (`note_write`)
-    super::super::bind::want_view(super::super::view_want::Path::MemoryOp, src, size);
-    super::super::bind::want_view(super::super::view_want::Path::MemoryOp, dst, size);
+    super::super::bind::want_view(super::super::gpu_view_demand::Path::MemoryOp, src, size);
+    super::super::bind::want_view(super::super::gpu_view_demand::Path::MemoryOp, dst, size);
     let (Some((d, doff)), Some((s, soff))) = (real::uma_window_buffer_gpu(dst as usize, size as usize), real::uma_window_buffer_gpu(src as usize, size as usize)) else {
         note_gpu_write("CopyMemoryToMemoryX", dst as usize, size);
         return warn(&N, W, format_args!("{src:#x} → {dst:#x} ({size:#x} bytes) is not in unified memory"));
@@ -293,7 +293,7 @@ unsafe fn fill(list: *mut c_void, va: u64, size: u64, pat: [u8; 16], unit: u64, 
         return warn(&N, what, format_args!("size {size:#x} (a non-zero multiple of {unit} up to {MAX_FILL:#x} is filled)"));
     }
     // (in a GPU view: on its tiles, read back to the CPU view after the submit)
-    super::super::bind::want_view(super::super::view_want::Path::MemoryOp, va, size);
+    super::super::bind::want_view(super::super::gpu_view_demand::Path::MemoryOp, va, size);
     let Some((d, off)) = real::uma_window_buffer_gpu(va as usize, size as usize) else {
         return warn(&N, what, format_args!("{va:#x} ({size:#x} bytes) is not in unified memory"));
     };
@@ -315,21 +315,21 @@ pub(super) fn pattern(bytes: &[u8]) -> [u8; 16] {
 /// command list #61 FillMemoryWith32BitValueX(address, size, value)
 pub(in crate::hle::d3d12x) unsafe extern "system" fn fill32_x(this: *mut c_void, va: u64, size: u64, value: u32) {
     super::super::submit_markers::note_op(this, super::super::submit_markers::OpKind::Copy);
-    let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ListCopy);
+    let _t = crate::hle::api_cost::time_if(super::super::write_watch_stats::deep(), crate::hle::api_cost::Call::ListCopy);
     fill(this, va, size, pattern(&value.to_le_bytes()), 4, "FillMemoryWith32BitValueX");
 }
 
 /// command list #62 FillMemoryWith64BitValueX(address, size, value)
 pub(in crate::hle::d3d12x) unsafe extern "system" fn fill64_x(this: *mut c_void, va: u64, size: u64, value: u64) {
     super::super::submit_markers::note_op(this, super::super::submit_markers::OpKind::Copy);
-    let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ListCopy);
+    let _t = crate::hle::api_cost::time_if(super::super::write_watch_stats::deep(), crate::hle::api_cost::Call::ListCopy);
     fill(this, va, size, pattern(&value.to_le_bytes()), 8, "FillMemoryWith64BitValueX");
 }
 
 /// command list #63 FillMemoryWith128BitValueX(address, size, value*)
 pub(in crate::hle::d3d12x) unsafe extern "system" fn fill128_x(this: *mut c_void, va: u64, size: u64, value: *const [u8; 16]) {
     super::super::submit_markers::note_op(this, super::super::submit_markers::OpKind::Copy);
-    let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ListCopy);
+    let _t = crate::hle::api_cost::time_if(super::super::write_watch_stats::deep(), crate::hle::api_cost::Call::ListCopy);
     if !value.is_null() {
         fill(this, va, size, value.read_unaligned(), 16, "FillMemoryWith128BitValueX");
     }
@@ -387,7 +387,7 @@ pub(super) unsafe fn write(list: *mut c_void, va: u64, words: &[u32], mode: D3D1
         return warn(&N, what, format_args!("{va:#x} is not {n}-byte aligned"));
     }
     // (in a GPU view: on its tiles, and the CPU view gets the value after the submit)
-    super::super::bind::want_view(super::super::view_want::Path::MemoryOp, va, n);
+    super::super::bind::want_view(super::super::gpu_view_demand::Path::MemoryOp, va, n);
     let (Some((d, _)), Some(at)) = (real::uma_window_buffer_gpu(va as usize, n as usize), real::uma_va_of(va as usize)) else {
         // the title's own memory: written by the CPU once the GPU is there (never a GPU view)
         if super::super::cpu_writes::writable(va as usize, n as usize) {
@@ -406,7 +406,7 @@ pub(super) unsafe fn write(list: *mut c_void, va: u64, words: &[u32], mode: D3D1
     // Name GPU-view tiles for any immediate write (including > 2 words and `UCL_IMM_BY_CPU=0`)
     // right after destination resolution; short-circuits on one relaxed load when naming is off.
     let naming_on = super::super::sparse::imm_naming_enabled();
-    let is_view = naming_on && super::super::view_want::is_view(va);
+    let is_view = naming_on && super::super::gpu_view_demand::is_view(va);
     let route = name_imm_write(va, words.len(), naming_on, is_view, imm_by_cpu(), read_back(va));
     // into a window the GPU only has a copy of: the CPU's view gets the value from UCL
     if route == ImmWriteRoute::CpuStore {
@@ -483,7 +483,7 @@ unsafe fn timestamp(list: *mut c_void, va: u64, what: &str) {
         return warn(&N, what, format_args!("{va:#x} is not 8-byte aligned"));
     }
     // (in a GPU view: resolved into its tile, read back to the CPU view after the submit)
-    super::super::bind::want_view(super::super::view_want::Path::MemoryOp, va, 8);
+    super::super::bind::want_view(super::super::gpu_view_demand::Path::MemoryOp, va, 8);
     let uma_dst = real::uma_window_buffer_gpu(va as usize, 8);
     if uma_dst.is_none() && !super::super::cpu_writes::writable(va as usize, 8) {
         return warn(&N, what, format_args!("{va:#x} is not in unified memory"));
@@ -550,14 +550,14 @@ unsafe fn timestamp(list: *mut c_void, va: u64, what: &str) {
 /// # Safety
 /// `this` must be a valid adopted `ID3D12GraphicsCommandList` pointer.
 pub unsafe extern "system" fn write32_bottom_x(this: *mut c_void, va: u64, value: u32, _flush: u32, flags: u32) {
-    let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ListCopy);
+    let _t = crate::hle::api_cost::time_if(super::super::write_watch_stats::deep(), crate::hle::api_cost::Call::ListCopy);
     record_write_trace(this, va, value as u64, flags, "W32B");
     write(this, va, &[value], D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT, "Write32BitValueBottomOfPipeX");
 }
 
 /// command list #70 Write64BitValueBottomOfPipeX(address, value, flush, flags)
 pub(in crate::hle::d3d12x) unsafe extern "system" fn write64_bottom_x(this: *mut c_void, va: u64, value: u64, _flush: u32, flags: u32) {
-    let _t = crate::hle::api_cost::time_if(super::super::look_stats::deep(), crate::hle::api_cost::Call::ListCopy);
+    let _t = crate::hle::api_cost::time_if(super::super::write_watch_stats::deep(), crate::hle::api_cost::Call::ListCopy);
     const W: &str = "Write64BitValueBottomOfPipeX";
     record_write_trace(this, va, value, flags, "W64B");
     if flags & BOTTOM_TIMESTAMPS != 0 {

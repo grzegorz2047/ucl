@@ -246,11 +246,11 @@ fn check_barrier_texture_copy(zero: bool) {
             }
             list.ClearRenderTargetView(handle, &[0.0, 1.0, 0.0, 1.0], None);
             if zero {
-                assert!(copies::discard_color_supported(&desc));
-                assert!(!copies::discard_color_supported(&D3D12_RESOURCE_DESC { MipLevels: 2, ..desc }));
-                assert!(!copies::discard_color_supported(&D3D12_RESOURCE_DESC { DepthOrArraySize: 2, ..desc }));
-                assert!(!copies::discard_color_supported(&D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_D32_FLOAT, ..desc }));
-                assert!(copies::zero_discard_rt(&texture, |h| list.ClearRenderTargetView(h, &[0.0; 4], None)));
+                assert!(barriers_and_copies::discard_color_supported(&desc));
+                assert!(!barriers_and_copies::discard_color_supported(&D3D12_RESOURCE_DESC { MipLevels: 2, ..desc }));
+                assert!(!barriers_and_copies::discard_color_supported(&D3D12_RESOURCE_DESC { DepthOrArraySize: 2, ..desc }));
+                assert!(!barriers_and_copies::discard_color_supported(&D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_D32_FLOAT, ..desc }));
+                assert!(barriers_and_copies::zero_discard_rt(&texture, |h| list.ClearRenderTargetView(h, &[0.0; 4], None)));
                 if flags.len() == 2 {
                     let rect = windows::Win32::Foundation::RECT { left: 0, top: 0, right: 2, bottom: 4 };
                     list.ClearRenderTargetView(handle, &[1.0, 0.0, 0.0, 1.0], Some(&[rect]));

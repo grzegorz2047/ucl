@@ -1750,7 +1750,7 @@ fn shader_cache_dirs() -> Vec<PathBuf> {
 
 /// The library profile's vkd3d-proton cache folder (`configs/trinityxsx-library.profile`).
 const LIBRARY_VKD3D_CACHE: &str = "C:\\UCL\\cache\\trinityxsx-library";
-/// The vkd3d-proton cache folder of PC games handed off to prospero-win (`library_gog.rs`).
+/// The vkd3d-proton cache folder of PC games handed off to prospero-win (`library/gog.rs`).
 const PC_GAME_VKD3D_CACHE: &str = "C:\\UCL\\cache\\pc-game";
 
 /// Create the vkd3d-proton cache folders. vkd3d-proton writes its cache into

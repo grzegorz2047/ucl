@@ -17,7 +17,7 @@
 //! go to that window's buffer (`real::uma_window_buffer_gpu`), which is in COMMON between them.
 //! An index buffer at such an address is given to the PC as the window buffer's GPU address.
 //! An address in a GPU view of the title's memory (a view window) has its tiles asked for first
-//! (`view_want`); what the lists write there is read back to its CPU view, and the CPU reads its
+//! (`gpu_view_demand`); what the lists write there is read back to its CPU view, and the CPU reads its
 //! values there (`cpu_at`): the CPU cannot touch the GPU view.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -216,19 +216,19 @@ fn warn(counter: &AtomicU64, what: &str, why: std::fmt::Arguments) {
 pub(crate) mod enhanced_barriers;
 use enhanced_barriers::NativeBarrierCache;
 
-mod list_state;
-use list_state::*;
-pub use list_state::{on_create, reset_x};
+mod state;
+use state::*;
+pub use state::{on_create, reset_x};
 #[cfg(feature = "pipeline-resolution-bench")]
-pub use list_state::EmissionBookkeepingBench;
-pub(super) use list_state::{
+pub use state::EmissionBookkeepingBench;
+pub(super) use state::{
     Deferred, any_recording_poisoned, clear_segment_state, clear_texture_transitions, execute_bundle,
     note_shared_view_heap_use, note_texture_transitions, on_allocator_release, on_console_list_create,
     on_create_with_backing, on_execute_bundle, on_release, poison_recording, record_native_generation,
     recording_poisoned, reset_pc, resolve_and_record_pipeline_wait, retain_depth_uav_resources,
 };
 #[cfg(test)]
-pub(super) use list_state::{bound_pipeline_for_test, has_list_state, native_generation_count_for_test};
+pub(super) use state::{bound_pipeline_for_test, has_list_state, native_generation_count_for_test};
 
 mod sync_graph;
 use sync_graph::*;
@@ -268,9 +268,9 @@ pub(super) use memory_ops::{
     write32_top_x, write64_bottom_x, write64_top_x,
 };
 
-mod copies;
-use copies::*;
-pub(super) use copies::{
+mod barriers_and_copies;
+use barriers_and_copies::*;
+pub(super) use barriers_and_copies::{
     can_elide_subsumed_global_barrier, clear_depth_stencil_x,
     clear_pending_direct_console_buf_write, clear_uav_float_x,
     clear_uav_uint_x, copy_buffer_region_x, copy_resource_flags_x, copy_resource_x,

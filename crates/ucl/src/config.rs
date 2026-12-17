@@ -349,4 +349,4 @@ impl Boot {
 mod tests;
 
 #[cfg(test)]
-mod trinityxsx_tests;
+mod vkd3d_feature_level_tests;

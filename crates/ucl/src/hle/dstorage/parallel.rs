@@ -1136,5 +1136,4 @@ pub(super) fn run(queue: &QueueInner, pool: Arc<DecompressPool>, rx: mpsc::Recei
 }
 
 #[cfg(test)]
-#[path = "parallel_tests.rs"]
 mod tests;

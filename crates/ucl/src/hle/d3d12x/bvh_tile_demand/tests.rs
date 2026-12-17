@@ -263,7 +263,7 @@ fn malformed_headers_do_not_retry_and_transient_backs_off() {
     assert_eq!(due(&mut r), vec![UNREAD_VA], "eligible after 2-frame backoff");
 }
 
-/// Drive a walk initiated by `due()` (simulating `bvh_want::frame()` without `mark_written`).
+/// Drive a walk initiated by `due()` (simulating `bvh_tile_demand::frame()` without `mark_written`).
 fn run_due_walk(
     r: &mut Reg,
     va: u64,

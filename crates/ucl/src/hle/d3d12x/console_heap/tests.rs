@@ -2550,9 +2550,9 @@ fn republish_copied_srv_preserves_null_after_retire_between_publish_range_and_di
 }
 
 
-/// Every fresh chunk created by `own::prepare` must have all `CHUNK_PAGES * PAGE_DESCRIPTORS`
+/// Every fresh chunk created by `cpu_pages::prepare` must have all `CHUNK_PAGES * PAGE_DESCRIPTORS`
 /// descriptors populated with null SRV/UAV pairs (via `fill_nulls` when `GLOBAL.nulls` is present,
-/// and via `null_views_in` otherwise) before any page enters `ready`, with `own::PAGES` unlocked.
+/// and via `null_views_in` otherwise) before any page enters `ready`, with `cpu_pages::PAGES` unlocked.
 /// Recycled pages also fall back to `null_views_in` when `GLOBAL.nulls` is absent.
 #[test]
 fn own_prepare_fills_new_chunks_and_recycled_pages_with_null_views() {
@@ -2563,7 +2563,7 @@ fn own_prepare_fills_new_chunks_and_recycled_pages_with_null_views() {
         crate::gpu::recomp::runner::run_child_test(
             "hle::d3d12x::console_heap::tests::own_prepare_fills_new_chunks_and_recycled_pages_with_null_views",
             CHILD,
-            "own::prepare null chunk fill",
+            "cpu_pages::prepare null chunk fill",
         );
         return;
     }
@@ -2572,8 +2572,8 @@ fn own_prepare_fills_new_chunks_and_recycled_pages_with_null_views() {
     const NULLS_CPU: u64 = 0x5000_0000;
     const CHUNK0_CPU: u64 = 0x6000_0000;
     const CHUNK1_CPU: u64 = 0x7000_0000;
-    const CHUNK_DESCS: usize = own::TEST_CHUNK_DESCRIPTORS as usize;
-    const PAGE_DESCS: usize = own::TEST_PAGE_DESCRIPTORS as usize;
+    const CHUNK_DESCS: usize = cpu_pages::TEST_CHUNK_DESCRIPTORS as usize;
+    const PAGE_DESCS: usize = cpu_pages::TEST_PAGE_DESCRIPTORS as usize;
     const PAGE_BYTES: u64 = PAGE_DESCS as u64 * INC as u64;
 
     static NEXT_CHUNK: AtomicUsize = AtomicUsize::new(0);
@@ -2623,8 +2623,8 @@ fn own_prepare_fills_new_chunks_and_recycled_pages_with_null_views() {
         _iid: *const windows::core::GUID,
         out: *mut *mut c_void,
     ) -> windows::core::HRESULT {
-        UNLOCKED_IN_CALLS.fetch_and(own::pages_unlocked_for_test(), Ordering::SeqCst);
-        assert_eq!((*desc).NumDescriptors, own::TEST_CHUNK_DESCRIPTORS);
+        UNLOCKED_IN_CALLS.fetch_and(cpu_pages::pages_unlocked_for_test(), Ordering::SeqCst);
+        assert_eq!((*desc).NumDescriptors, cpu_pages::TEST_CHUNK_DESCRIPTORS);
         let idx = NEXT_CHUNK.fetch_add(1, Ordering::SeqCst);
         let ptr = CHUNK_HEAPS.lock().unwrap()[idx] as *mut c_void;
         *out = ptr;
@@ -2636,9 +2636,9 @@ fn own_prepare_fills_new_chunks_and_recycled_pages_with_null_views() {
         desc: *const D3D12_SHADER_RESOURCE_VIEW_DESC,
         at: D3D12_CPU_DESCRIPTOR_HANDLE,
     ) {
-        UNLOCKED_IN_CALLS.fetch_and(own::pages_unlocked_for_test(), Ordering::SeqCst);
+        UNLOCKED_IN_CALLS.fetch_and(cpu_pages::pages_unlocked_for_test(), Ordering::SeqCst);
         if let Some(page) = page_of_addr(at.ptr as u64) {
-            NOT_READY_DURING_FILL.fetch_and(own::ready_contains_for_test(page) == Some(false), Ordering::SeqCst);
+            NOT_READY_DURING_FILL.fetch_and(cpu_pages::ready_contains_for_test(page) == Some(false), Ordering::SeqCst);
         }
         let d = &*desc;
         assert_eq!(d.Format, windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM);
@@ -2652,9 +2652,9 @@ fn own_prepare_fills_new_chunks_and_recycled_pages_with_null_views() {
         desc: *const D3D12_UNORDERED_ACCESS_VIEW_DESC,
         at: D3D12_CPU_DESCRIPTOR_HANDLE,
     ) {
-        UNLOCKED_IN_CALLS.fetch_and(own::pages_unlocked_for_test(), Ordering::SeqCst);
+        UNLOCKED_IN_CALLS.fetch_and(cpu_pages::pages_unlocked_for_test(), Ordering::SeqCst);
         if let Some(page) = page_of_addr(at.ptr as u64) {
-            NOT_READY_DURING_FILL.fetch_and(own::ready_contains_for_test(page) == Some(false), Ordering::SeqCst);
+            NOT_READY_DURING_FILL.fetch_and(cpu_pages::ready_contains_for_test(page) == Some(false), Ordering::SeqCst);
         }
         assert!(counter.is_null());
         let d = &*desc;
@@ -2669,9 +2669,9 @@ fn own_prepare_fills_new_chunks_and_recycled_pages_with_null_views() {
         src: D3D12_CPU_DESCRIPTOR_HANDLE,
         _ty: D3D12_DESCRIPTOR_HEAP_TYPE,
     ) {
-        UNLOCKED_IN_CALLS.fetch_and(own::pages_unlocked_for_test(), Ordering::SeqCst);
+        UNLOCKED_IN_CALLS.fetch_and(cpu_pages::pages_unlocked_for_test(), Ordering::SeqCst);
         if let Some(page) = page_of_addr(dst.ptr as u64) {
-            NOT_READY_DURING_FILL.fetch_and(own::ready_contains_for_test(page) == Some(false), Ordering::SeqCst);
+            NOT_READY_DURING_FILL.fetch_and(cpu_pages::ready_contains_for_test(page) == Some(false), Ordering::SeqCst);
         }
         COPIES.lock().unwrap().push((n, dst.ptr as u64, src.ptr as u64));
     }
@@ -2727,7 +2727,7 @@ fn own_prepare_fills_new_chunks_and_recycled_pages_with_null_views() {
 
         // 1. Fresh chunk with `GLOBAL.nulls = Some`: every descriptor 0..CHUNK_DESCS must be
         //    copied from `NULLS_CPU` with preserved even-SRV / odd-UAV parity before entering `ready`.
-        assert!(own::prepare());
+        assert!(cpu_pages::prepare());
         let copies = COPIES.lock().unwrap().clone();
         let mut filled = vec![false; CHUNK_DESCS];
         for (n, dst, src) in copies {
@@ -2745,15 +2745,15 @@ fn own_prepare_fills_new_chunks_and_recycled_pages_with_null_views() {
             "every descriptor in a new chunk must be initialized with null views",
         );
         assert!(DIRECT_VIEWS.lock().unwrap().is_empty());
-        assert!(UNLOCKED_IN_CALLS.load(Ordering::SeqCst), "own::PAGES must be unlocked during null fill");
+        assert!(UNLOCKED_IN_CALLS.load(Ordering::SeqCst), "cpu_pages::PAGES must be unlocked during null fill");
         assert!(NOT_READY_DURING_FILL.load(Ordering::SeqCst), "new chunk pages must be filled before entering ready");
 
         // Take all pages of chunk 0; keep all but one alive, drop one into `used`.
         let mut held = Vec::new();
-        for _ in 0..own::TEST_CHUNK_PAGES {
-            held.push(own::take().expect("page from chunk 0"));
+        for _ in 0..cpu_pages::TEST_CHUNK_PAGES {
+            held.push(cpu_pages::take().expect("page from chunk 0"));
         }
-        assert!(own::take().is_none(), "chunk 0 ready pool exhausted");
+        assert!(cpu_pages::take().is_none(), "chunk 0 ready pool exhausted");
         let recycled_cpu = held.pop().unwrap().cpu();
         RECYCLED_CPU.store(recycled_cpu, Ordering::SeqCst);
 
@@ -2762,7 +2762,7 @@ fn own_prepare_fills_new_chunks_and_recycled_pages_with_null_views() {
         GLOBAL.lock().unwrap().as_mut().unwrap().nulls = None;
         COPIES.lock().unwrap().clear();
         DIRECT_VIEWS.lock().unwrap().clear();
-        assert!(own::prepare());
+        assert!(cpu_pages::prepare());
         assert!(COPIES.lock().unwrap().is_empty(), "without GLOBAL.nulls, fallback writes directly");
         let direct = DIRECT_VIEWS.lock().unwrap().clone();
         let mut recycled_seen = vec![false; PAGE_DESCS];
@@ -2783,17 +2783,17 @@ fn own_prepare_fills_new_chunks_and_recycled_pages_with_null_views() {
         }
         assert!(recycled_seen.iter().all(|&ok| ok), "recycled page must be filled when GLOBAL.nulls is None");
         assert!(chunk1_seen.iter().all(|&ok| ok), "new chunk must be filled when GLOBAL.nulls is None");
-        assert!(UNLOCKED_IN_CALLS.load(Ordering::SeqCst), "own::PAGES must stay unlocked during fallback");
+        assert!(UNLOCKED_IN_CALLS.load(Ordering::SeqCst), "cpu_pages::PAGES must stay unlocked during fallback");
         assert!(NOT_READY_DURING_FILL.load(Ordering::SeqCst), "recycled and new pages must be filled before entering ready");
 
         drop(held);
-        own::reset_for_test();
+        cpu_pages::reset_for_test();
         *GLOBAL.lock().unwrap() = None;
     }
     super::super::real::unregister_test_ext_vtable(ext_ptr as usize);
 }
 
-/// On a real adopted D3D12 device (WARP), `own::prepare` fills new chunks both with `GLOBAL.nulls`
+/// On a real adopted D3D12 device (WARP), `cpu_pages::prepare` fills new chunks both with `GLOBAL.nulls`
 /// and via the direct `null_views_in` fallback past UCL's device hooks without billing view hooks
 /// or re-entering `dev_create_srv_x`/`dev_create_uav_checked_x`, and the prepared pages copy
 /// cleanly into a shader-visible descriptor heap.
@@ -2806,12 +2806,12 @@ fn own_prepare_and_null_views_in_work_on_adopted_warp_device() {
         crate::gpu::recomp::runner::run_child_test(
             "hle::d3d12x::console_heap::tests::own_prepare_and_null_views_in_work_on_adopted_warp_device",
             CHILD,
-            "own::prepare null views on adopted WARP device",
+            "cpu_pages::prepare null views on adopted WARP device",
         );
         return;
     }
     std::env::set_var("UCL_LOOK_STATS", "2");
-    assert!(super::super::look_stats::deep(), "UCL_LOOK_STATS=2 must enable api_cost counting");
+    assert!(super::super::write_watch_stats::deep(), "UCL_LOOK_STATS=2 must enable api_cost counting");
     let dev = unsafe {
         let mut dev: Option<ID3D12Device> = None;
         match CreateDXGIFactory1::<IDXGIFactory4>().and_then(|f| f.EnumWarpAdapter::<IDXGIAdapter>()) {
@@ -2824,7 +2824,7 @@ fn own_prepare_and_null_views_in_work_on_adopted_warp_device() {
         let view_heap: ID3D12DescriptorHeap = dev
             .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                NumDescriptors: own::TEST_PAGE_DESCRIPTORS,
+                NumDescriptors: cpu_pages::TEST_PAGE_DESCRIPTORS,
                 Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                 NodeMask: 0,
             })
@@ -2846,7 +2846,7 @@ fn own_prepare_and_null_views_in_work_on_adopted_warp_device() {
             gpu: view_heap.GetGPUDescriptorHandleForHeapStart().ptr,
             heap: view_heap,
             inc: view_inc,
-            cap: own::TEST_PAGE_DESCRIPTORS,
+            cap: cpu_pages::TEST_PAGE_DESCRIPTORS,
             next: crate::gpu::recomp::MEM_NULL_STORE + 1,
             free: Vec::new(),
             retired: VecDeque::new(),
@@ -2858,24 +2858,24 @@ fn own_prepare_and_null_views_in_work_on_adopted_warp_device() {
         let before = view_calls();
 
         // Chunk 1 via `GLOBAL.nulls` (`fill_nulls` -> `orig_fn` #24).
-        assert!(own::prepare());
+        assert!(cpu_pages::prepare());
         assert_eq!(view_calls(), before, "fill_nulls on adopted device must not re-enter view hooks");
         let mut held = Vec::new();
-        for _ in 0..own::TEST_CHUNK_PAGES {
-            held.push(own::take().expect("page from chunk 1"));
+        for _ in 0..cpu_pages::TEST_CHUNK_PAGES {
+            held.push(cpu_pages::take().expect("page from chunk 1"));
         }
-        copy_views(&dev, own::TEST_PAGE_DESCRIPTORS, view_cpu, held[0].cpu());
+        copy_views(&dev, cpu_pages::TEST_PAGE_DESCRIPTORS, view_cpu, held[0].cpu());
 
         // Chunk 2 via direct `write_null_views` fallback on the adopted device (`orig_fn` #18/#19).
         GLOBAL.lock().unwrap().as_mut().unwrap().nulls = None;
-        assert!(own::prepare());
+        assert!(cpu_pages::prepare());
         assert_eq!(view_calls(), before, "null_views_in on adopted device must bypass CreateSRV/CreateUAV hooks via orig_fn");
-        let page2 = own::take().expect("page from chunk 2");
+        let page2 = cpu_pages::take().expect("page from chunk 2");
         assert_ne!(page2.cpu(), 0);
-        copy_views(&dev, own::TEST_PAGE_DESCRIPTORS, view_cpu, page2.cpu());
+        copy_views(&dev, cpu_pages::TEST_PAGE_DESCRIPTORS, view_cpu, page2.cpu());
 
         drop((page2, held));
-        own::reset_for_test();
+        cpu_pages::reset_for_test();
         *GLOBAL.lock().unwrap() = None;
     }
 }
@@ -3569,8 +3569,8 @@ fn shared_heap_fallback_without_own_pages_fills_full_cpu_heap_with_nulls() {
         out: *mut *mut c_void,
     ) -> windows::core::HRESULT {
         let d = &*desc;
-        // Fail `own::make_chunk` so `own_pages()` returns false; succeed for the title's 2*N heap.
-        if d.NumDescriptors == own::TEST_CHUNK_DESCRIPTORS {
+        // Fail `cpu_pages::make_chunk` so `own_pages()` returns false; succeed for the title's 2*N heap.
+        if d.NumDescriptors == cpu_pages::TEST_CHUNK_DESCRIPTORS {
             *out = std::ptr::null_mut();
             return windows::Win32::Foundation::E_OUTOFMEMORY;
         }
@@ -3761,7 +3761,7 @@ fn shared_heap_fallback_without_own_pages_fills_full_cpu_heap_with_nulls() {
         assert!(COPIES.lock().unwrap().is_empty());
 
         HEAPS.lock().unwrap().clear();
-        own::reset_for_test();
+        cpu_pages::reset_for_test();
         *GLOBAL.lock().unwrap() = None;
     }
     super::super::real::unregister_test_ext_vtable(heap_ext_ptr as usize);

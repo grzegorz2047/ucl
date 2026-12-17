@@ -151,7 +151,7 @@ pub(super) fn resolve_wait_pending(p: &Arc<Pending>, pso: usize, budget: Option<
     if let Some(budget) = budget {
         // Only non-spared, not-yet-late compute at submission. Explicit overrides
         // and the normal 16 ms floor survive an exhausted shared window.
-        let budget = if p.compute && put_off::producer_candidate()
+        let budget = if p.compute && deferred_stats::producer_candidate()
             && !p.late.load(Ordering::Acquire) && !p.spared.load(Ordering::Acquire)
             && budget == std::time::Duration::from_millis(DEFAULT_CS_WAIT_MS)
             && wait_budget().is_none() && cs_wait_setting() == GfxWaitSetting::DefaultPhaseAware
@@ -877,17 +877,17 @@ fn producer_wait_budget(normal: std::time::Duration) -> std::time::Duration {
 #[test]
 fn producer_scope_is_nested_and_the_extra_window_expires() {
     use std::time::{Duration, Instant};
-    assert!(!put_off::producer_candidate());
+    assert!(!deferred_stats::producer_candidate());
     {
         let mut submit = at_submit();
         submit.indirect_follows(true);
         {
             let _nested = at_submit();
-            assert!(!put_off::producer_candidate());
+            assert!(!deferred_stats::producer_candidate());
         }
-        assert!(put_off::producer_candidate());
+        assert!(deferred_stats::producer_candidate());
     }
-    assert!(!put_off::producer_candidate());
+    assert!(!deferred_stats::producer_candidate());
     let mut window = None;
     let t = Instant::now();
     let ms = Duration::from_millis;

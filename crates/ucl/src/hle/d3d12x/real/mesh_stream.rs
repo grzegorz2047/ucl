@@ -702,4 +702,4 @@ unsafe fn mesh_stream_for_dump<'a>(subs: &[(u32, &'a [u8])]) -> Option<MeshStrea
 }
 
 #[cfg(test)]
-mod mesh_slot_tests;
+mod slot_tests;

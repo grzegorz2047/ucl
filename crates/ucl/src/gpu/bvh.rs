@@ -568,7 +568,7 @@ pub struct Reach {
     /// the `WALK_TILE` tiles of all of it, as (address, bytes) runs
     pub tiles: Vec<(u64, u64)>,
     /// the `WALK_TILE` tiles of unreadable header/node reads (`Err(false)`), as (address, bytes)
-    /// runs; kept separate from `tiles` so `view_want::ask` is never spammed while `Reg::watch`
+    /// runs; kept separate from `tiles` so `gpu_view_demand::ask` is never spammed while `Reg::watch`
     /// can still detect when those tiles later become populated.
     pub unreadable_tiles: Vec<(u64, u64)>,
     /// why the walk left something out
@@ -1416,7 +1416,7 @@ mod walk_hardening_tests {
         assert_eq!(s16.bottoms[0].nodes, 2);
 
         // An all-zero header root (`ROOT_AT == 0`) must STILL report `"bad node id"` with node 0
-        // so `bvh_want::is_uninitialized_zero_header` keeps detecting uninitialized headers.
+        // so `bvh_tile_demand::is_uninitialized_zero_header` keeps detecting uninitialized headers.
         let zero_tlas = vec![0u8; WALK_TILE as usize];
         let zero_regions = vec![(TOP_VA, zero_tlas)];
         let sz = walk_scene(&mut read_regions(&zero_regions), TOP_VA, &Limits::default(), &mut |_| true);

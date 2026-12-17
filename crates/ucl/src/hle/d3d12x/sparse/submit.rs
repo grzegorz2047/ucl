@@ -293,7 +293,7 @@ impl State {
         let s = self;
         let q = queue.as_raw() as usize;
         // (`UCL_LOOK_STATS=2`: the time after each step, and the work counted so far)
-        let split = super::super::look_stats::deep();
+        let split = super::super::write_watch_stats::deep();
         let stamp = || split.then(std::time::Instant::now);
         let work0: [u64; 4] = std::array::from_fn(|k| if split { TILE_WORK[k].load(Ordering::Relaxed) } else { 0 });
         // UCL's own writes since the look before, and those of them this look found (before the
@@ -675,16 +675,16 @@ impl State {
         fill.clear();
         s.fill = fill;
         // (`UCL_LOOK_STATS=2`: the gather of the pages apart from their scan)
-        let t_gathered = super::super::look_stats::deep().then(std::time::Instant::now);
+        let t_gathered = super::super::write_watch_stats::deep().then(std::time::Instant::now);
         let (use_capture, shares) = scan_pages_for_submit(&pages, &mut s.upload_scratch, &mut captured);
         let t_scan_end = std::time::Instant::now();
-        super::super::look_stats::scan(pages.len(), &captured.runs);
+        super::super::write_watch_stats::scan(pages.len(), &captured.runs);
         if let Some(t_gathered) = t_gathered {
-            super::super::look_stats::scan_split(t_gathered - t_locked, t_scan_end - t_gathered, shares);
+            super::super::write_watch_stats::scan_split(t_gathered - t_locked, t_scan_end - t_gathered, shares);
         }
         if let Some((written, found)) = own {
             let (scanned, unchanged) = own_scanned(&found, &pages, &captured.runs);
-            super::super::look_stats::own_writes(written, found.len(), scanned, unchanged);
+            super::super::write_watch_stats::own_writes(written, found.len(), scanned, unchanged);
         }
         pages.clear();
         s.upload_scratch.pages = pages;
@@ -1446,7 +1446,7 @@ unsafe fn before_execute_locked_with_writes(
     let mut g = lock_first(state_lock, &SUBMITS_WAITING);
     FLUSHERS_WAITING.fetch_sub(1, Ordering::AcqRel);
     let held = is_global.then(|| holding(Holder::Submit));
-    let t_got = super::super::look_stats::deep().then(std::time::Instant::now);
+    let t_got = super::super::write_watch_stats::deep().then(std::time::Instant::now);
     if is_global {
         forget_released(&mut g);
     }

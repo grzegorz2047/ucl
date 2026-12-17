@@ -2572,7 +2572,7 @@ pub fn stop_if_device_removed() {
     let Some(dev) = (unsafe { ID3D12Device::from_raw_borrowed(&raw) }) else { return };
     if let Err(e) = unsafe { dev.GetDeviceRemovedReason() } {
         report_removed(dev, &e);
-        super::super::watch::report("the device was removed");
+        super::super::gpu_watchdog::report("the device was removed");
         let msg = format!("the D3D12 device was removed ({:#x}: {}) – the title is stopped", e.code().0 as u32, e.message());
         crate::xlog_error!("{msg}");
         crate::report::write_final(Some(msg));

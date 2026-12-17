@@ -3,10 +3,10 @@
 //! The title's shaders walk a top level from its root, jump through each instance node into a
 //! bottom level by address and read parent pointers on the way back (`bvh`); only the view of
 //! the top level is ever made. So the structures are walked on the CPU side of the views
-//! (`bvh::walk_scene`) and every tile reached is asked for (`view_want::want`): when the view is
+//! (`bvh::walk_scene`) and every tile reached is asked for (`gpu_view_demand::want`): when the view is
 //! made, and again – once a frame at most – after the CPU wrote a tile a walk read.
 
-use super::view_want::{self, Path};
+use super::gpu_view_demand::{self, Path};
 use crate::gpu::bvh;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -46,7 +46,7 @@ struct Top {
     /// earliest `Reg::frame` eligible for a backoff retry when `!dirty_write`
     next_retry_frame: u64,
     walking: bool,
-    /// the frame of its last walk, and `view_want::generation` then
+    /// the frame of its last walk, and `gpu_view_demand::generation` then
     frame: u64,
     gen: (u64, u64),
     /// Per-TLAS-VA diagnostic telemetry.
@@ -705,7 +705,7 @@ fn parse_sync_walk_enabled(sync_env: Option<&str>, async_env: Option<&str>) -> b
     true
 }
 
-/// Safe default `true`: run `bvh_want::frame()` synchronously on `PresentX` until the background
+/// Safe default `true`: run `bvh_tile_demand::frame()` synchronously on `PresentX` until the background
 /// async worker is verified. Opt into async via `UCL_BVH_WALK_SYNC=0` or `UCL_BVH_WALK_ASYNC=1`.
 fn sync_walk_enabled() -> bool {
     static SYNC: LazyLock<bool> = LazyLock::new(|| {
@@ -986,7 +986,7 @@ fn on() -> bool {
 /// windows are never GPU views), while still reading through `dstorage::read_own` so a guest
 /// `VirtualProtect(PAGE_NOACCESS|PAGE_GUARD)` on any page fails closed instead of faulting.
 fn read_title(va: u64, out: &mut [u8]) -> bool {
-    let is_view = view_want::is_view(va);
+    let is_view = gpu_view_demand::is_view(va);
     if !out.is_empty() && !is_view {
         if let (Ok(at), Some(u)) = (usize::try_from(va), crate::gpu::uma::existing()) {
             if u.in_committed_window(at, out.len()) {
@@ -994,7 +994,7 @@ fn read_title(va: u64, out: &mut [u8]) -> bool {
             }
         }
     }
-    let Some(c) = view_want::cpu_run(va, out.len() as u64) else { return false };
+    let Some(c) = gpu_view_demand::cpu_run(va, out.len() as u64) else { return false };
     // Inside a `PAGE_NOACCESS` view window, `cpu_run` returning `va` itself means `Shows::Nothing`
     // or `Shows::NoView`: guaranteed unreadable without invoking `ReadProcessMemory`.
     if is_view && c == va {
@@ -1012,7 +1012,7 @@ fn read_title(va: u64, out: &mut [u8]) -> bool {
 ///   negative-cached for the whole 64 KiB tile),
 /// - mapped GPU-view or sparse/plain tile -> `read_own` (`Whole` or `Partial`).
 fn read_title_tile(tile_va: u64, out: &mut [u8]) -> bvh::TileRead {
-    let is_view = view_want::is_view(tile_va);
+    let is_view = gpu_view_demand::is_view(tile_va);
     if !out.is_empty() && !is_view {
         if let (Ok(at), Some(u)) = (usize::try_from(tile_va), crate::gpu::uma::existing()) {
             if u.in_committed_window(at, out.len()) {
@@ -1025,7 +1025,7 @@ fn read_title_tile(tile_va: u64, out: &mut [u8]) -> bvh::TileRead {
         }
     }
     if is_view {
-        let c = view_want::cpu(tile_va);
+        let c = gpu_view_demand::cpu(tile_va);
         if c == tile_va {
             return bvh::TileRead::Unreadable;
         }
@@ -1045,7 +1045,7 @@ fn read_title_tile(tile_va: u64, out: &mut [u8]) -> bvh::TileRead {
 
 fn ask(tiles: &[(u64, u64)]) {
     for &(at, len) in tiles {
-        view_want::want(Path::Bvh, at, len);
+        gpu_view_demand::want(Path::Bvh, at, len);
     }
 }
 
@@ -1080,7 +1080,7 @@ fn is_transient_incomplete(r: &bvh::Reach, va: u64) -> bool {
 
 /// The CPU tiles (indices) the GPU tiles a walk of the structure at `base` reached or failed to
 /// read show (its header's when both are empty: a write there makes it worth another walk).
-/// `unreadable` tiles are watched ONLY in `Reg::watch`, never passed to `view_want::want`.
+/// `unreadable` tiles are watched ONLY in `Reg::watch`, never passed to `gpu_view_demand::want`.
 fn cpu_tiles_with(
     base: u64,
     tiles: &[(u64, u64)],
@@ -1106,14 +1106,14 @@ fn cpu_tiles_with(
 fn cpu_tiles(base: u64, tiles: &[(u64, u64)], unreadable: &[(u64, u64)]) -> Vec<u64> {
     let uma = crate::gpu::uma::existing();
     cpu_tiles_with(base, tiles, unreadable, |t| {
-        if !view_want::is_view(t)
+        if !gpu_view_demand::is_view(t)
             && usize::try_from(t)
                 .ok()
                 .is_some_and(|at| uma.is_some_and(|u| u.is_committed(at)))
         {
             t
         } else {
-            view_want::cpu(t)
+            gpu_view_demand::cpu(t)
         }
     })
 }
@@ -1401,7 +1401,7 @@ pub fn view_made(va: u64) {
         return;
     }
     HAS_TOPS.store(true, Ordering::Relaxed);
-    let gen = view_want::generation();
+    let gen = gpu_view_demand::generation();
     let known = with(|r| view_made_lookup(r, va, gen));
     match known {
         Some(tiles) => ask(&tiles),
@@ -1429,7 +1429,7 @@ pub fn frame() {
 
 fn run_due_walks_at(target_frame: u64, lag_us: u64, mode: WalkMode, is_retry: bool) -> bool {
     let mut any_invalidated = false;
-    let gen = view_want::generation();
+    let gen = gpu_view_demand::generation();
     for (idx, va) in with(|r| due_at_with_retry(r, target_frame, gen, is_retry))
         .into_iter()
         .enumerate()
@@ -2503,7 +2503,7 @@ impl Drop for WalkGuard {
 fn walk(va: u64, queue_lag_us: u64, mode: WalkMode) -> bool {
     let total_t0 = Instant::now();
     ACTIVE_WALKS.fetch_add(1, Ordering::AcqRel);
-    let gen_before = view_want::generation();
+    let gen_before = gpu_view_demand::generation();
     let Some((frame, writes, fresh_bottoms)) = with(|r| begin_walk_with_fresh(r, va, gen_before.0)) else {
         ACTIVE_WALKS.fetch_sub(1, Ordering::AcqRel);
         // Another thread beat us to `begin_walk` while `va` is already walking. If asks were
@@ -2535,7 +2535,7 @@ fn walk(va: u64, queue_lag_us: u64, mode: WalkMode) -> bool {
     let mut tiles: Vec<(u64, u64)> = s.top.tiles.iter().chain(s.bottoms.iter().flat_map(|b| &b.tiles)).copied().collect();
     let top_cpu = cpu_tiles(va, &s.top.tiles, &s.top.unreadable_tiles);
     let bottoms_cpu: Vec<Vec<u64>> = s.bottoms.iter().map(|b| cpu_tiles(b.base, &b.tiles, &b.unreadable_tiles)).collect();
-    let gen_after = view_want::generation();
+    let gen_after = gpu_view_demand::generation();
     let gen_change = GenChange::between(gen_before, gen_after);
     let cpu_tiles_us = u64::try_from(cpu_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
 

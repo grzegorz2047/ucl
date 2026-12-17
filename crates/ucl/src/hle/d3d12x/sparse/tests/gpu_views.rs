@@ -179,7 +179,7 @@ fn a_tile_of_a_gpu_view_shows_the_page_mapped_there() {
         // while unmapped: no new ask)
         assert_eq!(map_mirror(w + TILE, 0x100), 0, "still asked for");
         map_pages_at(w, &[[0, 2, 1], [0, 1, 1]], h, 3);
-        assert_eq!(super::super::super::view_want::cpu_run((w + TILE - 8) as u64, 16), None, "two pages kept apart");
+        assert_eq!(super::super::super::gpu_view_demand::cpu_run((w + TILE - 8) as u64, 16), None, "two pages kept apart");
         v.take_remaps(3);
         v.submit(&[]);
         assert!(v.gpu_bytes(&buf, 0, TILE) == pool[2], "the new page");
@@ -210,7 +210,7 @@ fn a_buffer_over_a_remapped_tile_reads_the_new_page() {
         let w = v.w;
         let pool: Vec<Vec<u8>> = (0..2).map(|k| fill_tile(h + k * TILE, 60 + k as u64)).collect();
         // pool page 0 at view page 0, view page 1 unmapped; the buffer's tiles are asked for
-        // (as a placed buffer's are, `view_want`)
+        // (as a placed buffer's are, `gpu_view_demand`)
         map_pages_at(w, &[[0, 0, 1], [2, 0, 1]], h, 2);
         v.ask(2);
         let mut res: Option<ID3D12Resource> = None;

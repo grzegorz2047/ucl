@@ -84,19 +84,19 @@ pub(crate) fn prepare_for_launch(root: &Path, progress: &LaunchPreparation) -> R
     let corpus = pso_corpus::discover(root)?;
     let cutoff = std::env::var("UCL_PREPARE_HISTORY_PRESENT").ok();
     let seconds = std::env::var("UCL_PREPARE_HISTORY_SECONDS").ok();
-    if let Some(options) = milestone::launch_options(cutoff.as_deref(), seconds.as_deref())? {
+    if let Some(options) = history_manifest::launch_options(cutoff.as_deref(), seconds.as_deref())? {
         let inputs = title_inputs(root)?;
         if inputs.is_empty() { return Err("No shader records are available for history preparation".into()) }
         let _ = open_preparation_device(&progress.adapter);
         let windows = recomp::pso::windows_for(crate::gpu::uma::configured_runtime_windows() as u32);
         let manifest = crate::gpu::recomp::dxc::cache_dir().join("pso-manifest.txt");
-        let selected = milestone::launch_selection(&manifest, &options)?;
+        let selected = history_manifest::launch_selection(&manifest, &options)?;
         progress.done.store(0, Ordering::Relaxed);
         progress.total.store(selected.compute.len() + selected.graphics.len(), Ordering::Relaxed);
         progress.workers.store(1, Ordering::Relaxed);
         let began = std::time::Instant::now();
-        let mut timing = milestone::HistoryTiming::new(began, options.budget);
-        milestone::prepare_launch(&inputs, selected.compute, &options, windows, &progress.adapter, progress, began, &mut timing)?;
+        let mut timing = history_manifest::HistoryTiming::new(began, options.budget);
+        history_manifest::prepare_launch(&inputs, selected.compute, &options, windows, &progress.adapter, progress, began, &mut timing)?;
         prepare_history_graphics(&inputs, selected.graphics, windows, &progress.adapter, progress, began, options.budget, &mut timing)?;
         timing.finish();
         return Ok(());

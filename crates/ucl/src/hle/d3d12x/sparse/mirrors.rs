@@ -6,7 +6,7 @@ use super::*;
 /// (`forget_mirrors`) or left out (`State::map_mirrors`).
 pub(super) static MIRROR_ASKED: super::super::sharded::Sharded<()> = super::super::sharded::Sharded::new();
 /// How often a tile left `MIRROR_ASKED` (a view that went, a tile given back with its source):
-/// whoever remembers having asked (`view_want`'s threads) asks again.
+/// whoever remembers having asked (`gpu_view_demand`'s threads) asks again.
 pub(super) static MIRROR_FORGOTTEN: AtomicU64 = AtomicU64::new(0);
 
 /// Counts up whenever a tile that was asked for may be asked for again (`map_mirror` would
@@ -454,7 +454,7 @@ impl State {
 
     /// `unlink_mirror`, the ask kept: `w` is linked again (`remap_mirrors`), or waits asked for
     /// until its GPU-view page shows something. (Forgotten, every recording thread's memory of its
-    /// asks would empty at each such change, `view_want`.)
+    /// asks would empty at each such change, `gpu_view_demand`.)
     pub(super) fn unlink_kept(&mut self, w: usize) -> bool {
         let Some(c) = self.mirror_src.remove(&w) else { return false };
         if self.page_views.is_some() {
@@ -496,7 +496,7 @@ impl State {
     /// - NEVER evicts tiles queued in `fill`/`pending`, whose initial sparse map/fill fence has not
     ///   completed (`e.not_before > sparse_done`), or created/touched in the current/immediately-prior
     ///   submit (`e.last_used_submit >= min_protected_submit`);
-    /// - Unlinks the mirror and calls `forget_ask` so future `view_want` accesses seamlessly re-map
+    /// - Unlinks the mirror and calls `forget_ask` so future `gpu_view_demand` accesses seamlessly re-map
     ///   and re-fill the tile;
     /// - Always moves evicted tiles into `self.parked` (bypassing `UCL_VIEW_KEEP`) so
     ///   `flush_parked_with` unmaps them and quarantines their pool tiles behind `self.queue` and
@@ -1323,7 +1323,7 @@ impl State {
 /// tiles of GPU views show (never the views' own addresses): where a CPU write has to reach the
 /// GPU.
 pub fn mapped_ranges() -> Vec<(usize, usize)> {
-    let t0 = super::super::look_stats::deep().then(std::time::Instant::now);
+    let t0 = super::super::write_watch_stats::deep().then(std::time::Instant::now);
     let g = lock_for_submit();
     let _held = holding(Holder::Ranges);
     if let Some(t0) = t0 {

@@ -137,13 +137,13 @@ fn asked_lately(va: u64, len: u64, generation: (u64, u64)) -> bool {
     })
 }
 
-/// The title gave `[va, va + len)` to the GPU on `path` using a caller-supplied `view_want::generation()`
+/// The title gave `[va, va + len)` to the GPU on `path` using a caller-supplied `gpu_view_demand::generation()`
 /// snapshot (avoiding redundant generation atomic loads in callers that already snapshotted it).
 pub(super) fn want_with_gen(path: Path, va: u64, len: u64, generation: (u64, u64)) -> bool {
     if va == 0 || len == 0 || !is_view(va) {
         return false;
     }
-    let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::ViewWant);
+    let _t = crate::hle::api_cost::time_if(super::write_watch_stats::deep(), crate::hle::api_cost::Call::ViewWant);
     CALLS[path as usize].fetch_add(1, Ordering::Relaxed);
     let len = reach(path, va, len);
     if !asked_lately(va, len, generation) {

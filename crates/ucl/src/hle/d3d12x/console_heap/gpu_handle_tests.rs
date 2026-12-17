@@ -105,7 +105,7 @@ fn pc_gpu_handle_of_a_view_in_the_shared_heap_is_its_place_there() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "hle::d3d12x::console_heap::trinityxsx_tests::pc_gpu_handle_of_a_view_in_the_shared_heap_is_its_place_there",
+                "hle::d3d12x::console_heap::gpu_handle_tests::pc_gpu_handle_of_a_view_in_the_shared_heap_is_its_place_there",
                 "--nocapture",
             ])
             .env(CHILD, "1")
@@ -160,7 +160,7 @@ fn global_sweep_active_skips_incremental_drain_while_blocking_drain_still_reclai
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "hle::d3d12x::console_heap::trinityxsx_tests::global_sweep_active_skips_incremental_drain_while_blocking_drain_still_reclaims",
+                "hle::d3d12x::console_heap::gpu_handle_tests::global_sweep_active_skips_incremental_drain_while_blocking_drain_still_reclaims",
                 "--nocapture",
             ])
             .env(CHILD, "1")
@@ -249,7 +249,7 @@ fn publish_range_drains_retired_descriptors_and_retries_on_page_of_exhaustion() 
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "hle::d3d12x::console_heap::trinityxsx_tests::publish_range_drains_retired_descriptors_and_retries_on_page_of_exhaustion",
+                "hle::d3d12x::console_heap::gpu_handle_tests::publish_range_drains_retired_descriptors_and_retries_on_page_of_exhaustion",
                 "--nocapture",
             ])
             .env(CHILD, "1")

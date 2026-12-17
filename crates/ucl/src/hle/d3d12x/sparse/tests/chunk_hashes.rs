@@ -377,13 +377,13 @@ fn partition_small_runs_resolves_once_and_reuses_scratch_across_windows_and_mirr
     // 4 distinct tiles queried across 5 runs in t0/t1/t2/w1 (cached across the 3 runs in t0 + t0->t1).
     assert_eq!(tile_lookups.get(), 4, "consecutive runs in the same tile must reuse cached tile lookup");
 
-    // Verify `scatter::pieces_into` matches `scatter::pieces` on the resolved small runs.
+    // Verify `scatter_upload::pieces_into` matches `scatter_upload::pieces` on the resolved small runs.
     let mut pieces = Vec::new();
-    super::super::super::scatter::pieces_into(&small, SCATTER_CHUNKS, &mut pieces, |r| {
+    super::super::super::scatter_upload::pieces_into(&small, SCATTER_CHUNKS, &mut pieces, |r| {
         Some((r.window, r.win_base, r.at, r.len))
     });
     let plain_small: Vec<(usize, usize)> = small.iter().map(|r| (r.at, r.len)).collect();
-    let expected_pieces = super::super::super::scatter::pieces(&plain_small, SCATTER_CHUNKS, |a| {
+    let expected_pieces = super::super::super::scatter_upload::pieces(&plain_small, SCATTER_CHUNKS, |a| {
         windows.iter().enumerate().find_map(|(i, &(b, l))| (a >= b && a < b + l).then_some((i, b)))
     });
     assert_eq!(pieces, expected_pieces);

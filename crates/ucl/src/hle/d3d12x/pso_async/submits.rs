@@ -225,16 +225,16 @@ fn submit_as(
     ONCE.call_once(|| {
         crate::xlog_info!(
             "D3D12.X: pipelines whose shaders are not compiled yet get a stand-in and are built in the background (preload cap {}, build-ahead {})",
-            used::preload_cap_label(),
+            used_pipelines::preload_cap_label(),
             ahead_cap_label(),
         );
     });
     if send {
         schedule(&build, Priority::BoundSoon, false, None);
-    } else if let Some(rank) = used::rank(key).filter(|_| preload_enabled()) {
-        match used::allow_preload(compute, key, recipe_id, rank) {
-            used::PreloadDecision::Admitted => schedule(&build, Priority::Preload, true, Some(rank)),
-            used::PreloadDecision::SkippedRank | used::PreloadDecision::SkippedCap if created => {
+    } else if let Some(rank) = used_pipelines::rank(key).filter(|_| preload_enabled()) {
+        match used_pipelines::allow_preload(compute, key, recipe_id, rank) {
+            used_pipelines::PreloadDecision::Admitted => schedule(&build, Priority::Preload, true, Some(rank)),
+            used_pipelines::PreloadDecision::SkippedRank | used_pipelines::PreloadDecision::SkippedCap if created => {
                 send_ahead_ranked(&build, rank);
             }
             _ => {}

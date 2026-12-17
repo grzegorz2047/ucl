@@ -2723,7 +2723,7 @@ impl State {
         scratch: &mut UploadScratch,
     ) -> Result<bool, UploadStep> {
         let len = if captured.is_some() { scratch.cap_runs.len() } else { runs.len() };
-        if len < SCATTER_FROM || !super::super::scatter::on() {
+        if len < SCATTER_FROM || !super::super::scatter_upload::on() {
             return Ok(false);
         }
         // Resolve `(window, win_base, cpu_src)` once per run into reused scratch vectors instead of
@@ -2789,7 +2789,7 @@ impl State {
         let dev_raw = dev.as_raw() as usize;
         let Some(pass) = (match scatter {
             Some((cached_dev, pass)) if *cached_dev == dev_raw => pass.as_deref(),
-            slot => slot.insert((dev_raw, super::super::scatter::of(dev))).1.as_deref(),
+            slot => slot.insert((dev_raw, super::super::scatter_upload::of(dev))).1.as_deref(),
         }) else {
             return Ok(false);
         };
@@ -2804,7 +2804,7 @@ impl State {
             *staging_va = (staging_raw, va);
             va
         };
-        super::super::scatter::pieces_into(small, SCATTER_CHUNKS, pieces, |r| {
+        super::super::scatter_upload::pieces_into(small, SCATTER_CHUNKS, pieces, |r| {
             Some((r.window, r.win_base, r.at, r.len))
         });
         jobs.reserve(small.len());
@@ -2812,7 +2812,7 @@ impl State {
         let ring = super::super::sparse_submit_ring::on();
         for piece in pieces.iter() {
             // the table of the piece and its chunks in one part of the ring
-            let bytes = super::super::scatter::Scatter::bytes(piece.chunks);
+            let bytes = super::super::scatter_upload::Scatter::bytes(piece.chunks);
             let mut at = self.ring_write.next_multiple_of(RING_ALIGN as u64);
             let to_end = STAGING - at as usize % STAGING;
             if bytes > to_end {
@@ -2859,7 +2859,7 @@ impl State {
             places.clear();
             places.reserve(piece.chunks);
             let mut place_ptr = places.as_mut_ptr();
-            let mut data = off + super::super::scatter::Scatter::data_at(piece.chunks);
+            let mut data = off + super::super::scatter_upload::Scatter::data_at(piece.chunks);
             for (idx_in_piece, r) in small[piece.runs.clone()].iter().enumerate() {
                 let mut cur_rel = (r.at - piece.base) as u32;
                 let chunks = r.len / CHUNK;
@@ -3313,7 +3313,7 @@ pub(super) struct CopyHashScratch {
 #[derive(Default)]
 pub(super) struct UploadScratch {
     /// Per-`State` cached scatter pipeline keyed by `ID3D12Device` raw pointer identity.
-    scatter: Option<(usize, Option<Arc<super::super::scatter::Scatter>>)>,
+    scatter: Option<(usize, Option<Arc<super::super::scatter_upload::Scatter>>)>,
     staging_va: (usize, u64),
     window_vas: Vec<(usize, u64)>,
     small: Vec<SmallRun>,
@@ -3321,7 +3321,7 @@ pub(super) struct UploadScratch {
     single: Vec<(usize, usize)>,
     cap_runs: Vec<CapturedSpan>,
     cap_single: Vec<CapturedSpan>,
-    pieces: Vec<super::super::scatter::Piece>,
+    pieces: Vec<super::super::scatter_upload::Piece>,
     jobs: Vec<UploadCopyJob>,
     uavs: Vec<usize>,
     places: Vec<u32>,
@@ -4284,9 +4284,9 @@ mod upload_hash_tests {
     #[test]
     fn scatter_run_32k_partition_and_scatter_invariants() {
         assert_eq!(SCATTER_RUN, 32 << 10);
-        assert!(SCATTER_CHUNKS <= super::super::super::scatter::MAX_CHUNKS);
+        assert!(SCATTER_CHUNKS <= super::super::super::scatter_upload::MAX_CHUNKS);
         assert!(SCATTER_RUN / CHUNK <= SCATTER_CHUNKS);
-        assert!(super::super::super::scatter::Scatter::bytes(SCATTER_CHUNKS) <= STAGING);
+        assert!(super::super::super::scatter_upload::Scatter::bytes(SCATTER_CHUNKS) <= STAGING);
 
         let w0 = 0x3_0000_0000usize;
         let windows = [(w0, crate::gpu::uma::WINDOW)];

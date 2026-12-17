@@ -106,12 +106,12 @@ fn guard_vas_uses_native_pc_va_and_checks_widths_and_alignment() {
     assert_eq!(guard_vas(Some(u64::MAX - 7), 16, || Some(0x200), 12, None, false), None);
     assert_eq!(guard_vas(native_base, 2, || Some(0x200), 12, None, false), None);
     // Clamp helper shares the same native VA, alignment, and 12-byte width rules.
-    assert_eq!(super::super::clamp::clamp_arg_va(native_base, 0xC0, 0x200), Some(0xABCD_00C0));
-    assert_eq!(super::super::clamp::clamp_arg_va(native_base, 0x200 - 12, 0x200), Some(0xABCD_01F4));
-    assert_eq!(super::super::clamp::clamp_arg_va(native_base, 0x200 - 8, 0x200), None);
-    assert_eq!(super::super::clamp::clamp_arg_va(None, 0xC0, 0x200), None);
-    assert_eq!(super::super::clamp::clamp_arg_va(Some(0), 0xC0, 0x200), None);
-    assert_eq!(super::super::clamp::clamp_arg_va(Some(u64::MAX - 7), 16, u64::MAX), None);
+    assert_eq!(super::super::indirect_clamp::clamp_arg_va(native_base, 0xC0, 0x200), Some(0xABCD_00C0));
+    assert_eq!(super::super::indirect_clamp::clamp_arg_va(native_base, 0x200 - 12, 0x200), Some(0xABCD_01F4));
+    assert_eq!(super::super::indirect_clamp::clamp_arg_va(native_base, 0x200 - 8, 0x200), None);
+    assert_eq!(super::super::indirect_clamp::clamp_arg_va(None, 0xC0, 0x200), None);
+    assert_eq!(super::super::indirect_clamp::clamp_arg_va(Some(0), 0xC0, 0x200), None);
+    assert_eq!(super::super::indirect_clamp::clamp_arg_va(Some(u64::MAX - 7), 16, u64::MAX), None);
 }
 
 /// `indirect_guard::check` must reject zero base VA with nonzero offset, VA overflow, and reads

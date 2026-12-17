@@ -37,7 +37,7 @@ use super::{
     SHARED, SHRUNK,
 };
 use crate::gpu::recomp::pso;
-use crate::hle::d3d12x::{alloc_pool, late_release, list_x, pso_async, real, title_textures, vram, watch};
+use crate::hle::d3d12x::{alloc_pool, late_release, list_x, pso_async, real, title_textures, vram, gpu_watchdog};
 
 /// Default ceiling per shared scratch buffer (64 MiB), keeping one DIRECT + one COMPUTE
 /// shared buffer within 128 MiB even when `UCL_SPLIT_SCRATCH_MB` is at its 256 MiB default.
@@ -1003,7 +1003,7 @@ where
             }
         }
         let polled = poll_start.elapsed();
-        watch::own_wait(polled);
+        gpu_watchdog::own_wait(polled);
         if let Some(lease) = budget_lease.as_mut() {
             lease.record_poll(polled);
         }

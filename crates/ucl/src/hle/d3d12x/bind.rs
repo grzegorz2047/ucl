@@ -346,7 +346,7 @@ struct CachedTable {
     table_at: usize,
 }
 
-/// Cached `want_root_views` result for the current root arguments, view generation, and `view_want::Path`.
+/// Cached `want_root_views` result for the current root arguments, view generation, and `gpu_view_demand::Path`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CachedWant {
     vw_gen: (u64, u64),
@@ -382,7 +382,7 @@ impl GfxWantSlot {
     }
 }
 
-/// Per-`view_want::Path` graphics root-view cache so alternating between ordinary draws
+/// Per-`gpu_view_demand::Path` graphics root-view cache so alternating between ordinary draws
 /// (`Path::RootView`) and two-pass mesh stages (`Path::MeshStage`) never evicts each other,
 /// and updating a single root descriptor re-checks only that dirty slot instead of rescanning
 /// every graphics root descriptor.
@@ -413,7 +413,7 @@ impl GfxWantCache {
 }
 
 /// Stack-backed collector for root-view GPU addresses gathered under a bind-state lock so
-/// `view_want::want` always runs after releasing the lock.
+/// `gpu_view_demand::want` always runs after releasing the lock.
 enum SmallU64<const N: usize> {
     Inline { items: [u64; N], len: usize },
     Heap(Vec<u64>),
@@ -587,16 +587,16 @@ mod free_buffers;
 use free_buffers::*;
 pub(super) use free_buffers::{drain_free_res, release_allocator_res};
 
-mod bind_states;
-use bind_states::*;
-pub use bind_states::activity;
-pub(super) use bind_states::{
+mod states;
+use states::*;
+pub use states::activity;
+pub(super) use states::{
     clear_after_legacy_uav_barrier, clear_rt_ds_dirty, clear_uav_dirty, clear_uma_uav_dirty,
     is_legacy_uav_only, is_rt_ds_dirty, is_uav_dirty, is_uma_uav_dirty, last_global_barrier,
     mark_rt_ds_dirty, mark_uav_dirty, note_last_global_barrier, reset_uav_dirty,
 };
 #[cfg(feature = "pipeline-resolution-bench")]
-pub use bind_states::BindStateBench;
+pub use states::BindStateBench;
 
 fn native_backing(list: *mut c_void, allocator: usize) -> usize {
     if allocator == 0 {
@@ -740,11 +740,11 @@ impl State {
                 let keep_want = if is_descriptor
                     && src.len() == 8
                     && t.len() == 8
-                    && !super::view_want::has_reach_override()
+                    && !super::gpu_view_demand::has_reach_override()
                 {
                     let old_va = u64::from_le_bytes(t[..8].try_into().unwrap());
                     let new_va = u64::from_le_bytes(src[..8].try_into().unwrap());
-                    let span = root_view_wants::view_span();
+                    let span = root_view_demand::view_span();
                     (span.1 != 0 && !in_span(span, old_va) && !in_span(span, new_va))
                         || (old_va != 0 && new_va != 0 && same_root_view_tile_span(old_va, new_va))
                 } else {
@@ -1104,7 +1104,7 @@ unsafe fn ensure_view_heap_cached(this: *mut c_void) -> bool {
     ensure_view_heap_cached_with(this, |list| super::list_x::ensure_view_heap(list))
 }
 
-/// Collect root-view GPU addresses from `s` into `out` (to be passed to `view_want::want` after
+/// Collect root-view GPU addresses from `s` into `out` (to be passed to `gpu_view_demand::want` after
 /// releasing the bind-state lock) unless already checked for the current root args, view
 /// generation, and `path`. Call only after all fallible arena allocations for the bind succeed.
 fn collect_want_views_locked(
@@ -1112,7 +1112,7 @@ fn collect_want_views_locked(
     gfx: bool,
     span: (u64, u64),
     vw_gen: (u64, u64),
-    path: super::view_want::Path,
+    path: super::gpu_view_demand::Path,
     out: &mut SmallU64<16>,
 ) {
     if span.1 == 0 {
@@ -1120,8 +1120,8 @@ fn collect_want_views_locked(
     }
     if gfx {
         let slot = match path {
-            super::view_want::Path::RootView => Some(&mut s.cached_want_gfx.root_view),
-            super::view_want::Path::MeshStage => Some(&mut s.cached_want_gfx.mesh_stage),
+            super::gpu_view_demand::Path::RootView => Some(&mut s.cached_want_gfx.root_view),
+            super::gpu_view_demand::Path::MeshStage => Some(&mut s.cached_want_gfx.mesh_stage),
             _ => None,
         };
         if let Some(slot) = slot {
@@ -1391,7 +1391,7 @@ fn put(list: *mut c_void, i: u32, offset: u32, bytes: &[u8]) {
 /// #34 SetGraphicsRootSignature (PC #30)
 pub(super) unsafe extern "system" fn set_graphics_root_signature(this: *mut c_void, rs: *mut c_void) {
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailBind);
-    let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::BindState);
+    let _t = crate::hle::api_cost::time_if(super::write_watch_stats::deep(), crate::hle::api_cost::Call::BindState);
     let _c = super::capture::op(this, || Some(super::capture::Op::RootSig { gfx: true, rs: rs as usize }));
     let layout = console_list::layout_of(rs as usize);
     with(this, |s| {
@@ -1412,7 +1412,7 @@ pub(super) unsafe extern "system" fn set_graphics_root_signature(this: *mut c_vo
 /// #36 SetGraphicsRootDescriptorTable (PC #32)
 pub(super) unsafe extern "system" fn set_graphics_root_table(this: *mut c_void, i: u32, handle: u64) {
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailBind);
-    let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::BindState);
+    let _t = crate::hle::api_cost::time_if(super::write_watch_stats::deep(), crate::hle::api_cost::Call::BindState);
     let bytes = (handle as u32).to_le_bytes();
     with(this, |s| {
         s.put_arg_bytes(true, i, 0, &bytes);
@@ -1423,7 +1423,7 @@ pub(super) unsafe extern "system" fn set_graphics_root_table(this: *mut c_void, 
 /// #38 SetGraphicsRoot32BitConstant (PC #34)
 pub(super) unsafe extern "system" fn set_graphics_root_constant(this: *mut c_void, i: u32, value: u32, offset: u32) {
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailBind);
-    let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::BindState);
+    let _t = crate::hle::api_cost::time_if(super::write_watch_stats::deep(), crate::hle::api_cost::Call::BindState);
     let bytes = value.to_le_bytes();
     with(this, |s| {
         s.put_arg_bytes(true, i, offset, &bytes);
@@ -1434,7 +1434,7 @@ pub(super) unsafe extern "system" fn set_graphics_root_constant(this: *mut c_voi
 /// #40 SetGraphicsRoot32BitConstants (PC #36)
 pub(super) unsafe extern "system" fn set_graphics_root_constants(this: *mut c_void, i: u32, n: u32, data: *const u32, offset: u32) {
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailBind);
-    let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::BindState);
+    let _t = crate::hle::api_cost::time_if(super::write_watch_stats::deep(), crate::hle::api_cost::Call::BindState);
     if !data.is_null() {
         let slice = std::slice::from_raw_parts(data, n as usize);
         let words = RootWords::from_slice(slice);
@@ -1448,7 +1448,7 @@ pub(super) unsafe extern "system" fn set_graphics_root_constants(this: *mut c_vo
 /// #42 SetGraphicsRootConstantBufferView (PC #38)
 pub(super) unsafe extern "system" fn set_graphics_root_cbv(this: *mut c_void, i: u32, va: u64) {
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailBind);
-    let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::BindState);
+    let _t = crate::hle::api_cost::time_if(super::write_watch_stats::deep(), crate::hle::api_cost::Call::BindState);
     note_address(va);
     let bytes = va.to_le_bytes();
     with(this, |s| {
@@ -1460,7 +1460,7 @@ pub(super) unsafe extern "system" fn set_graphics_root_cbv(this: *mut c_void, i:
 /// #44 SetGraphicsRootShaderResourceView (PC #40)
 pub(super) unsafe extern "system" fn set_graphics_root_srv(this: *mut c_void, i: u32, va: u64) {
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailBind);
-    let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::BindState);
+    let _t = crate::hle::api_cost::time_if(super::write_watch_stats::deep(), crate::hle::api_cost::Call::BindState);
     note_address(va);
     let bytes = va.to_le_bytes();
     with(this, |s| {
@@ -1472,7 +1472,7 @@ pub(super) unsafe extern "system" fn set_graphics_root_srv(this: *mut c_void, i:
 /// #46 SetGraphicsRootUnorderedAccessView (PC #42)
 pub(super) unsafe extern "system" fn set_graphics_root_uav(this: *mut c_void, i: u32, va: u64) {
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailBind);
-    let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::BindState);
+    let _t = crate::hle::api_cost::time_if(super::write_watch_stats::deep(), crate::hle::api_cost::Call::BindState);
     note_address(va);
     super::sparse::note_gpu_write_range(va as usize, 1);
     let bytes = va.to_le_bytes();
@@ -1589,13 +1589,13 @@ fn same_root_view_tile_span(a: u64, b: u64) -> bool {
     span(a) == span(b)
 }
 
-mod root_view_wants;
-use root_view_wants::*;
-pub(super) use root_view_wants::{check_root_views, in_span, view_span, want_root_views, want_view};
+mod root_view_demand;
+use root_view_demand::*;
+pub(super) use root_view_demand::{check_root_views, in_span, view_span, want_root_views, want_view};
 #[cfg(test)]
 pub(super) use indirect_executes::classify_slicer_console_va;
 #[cfg(test)]
-pub(super) use root_view_wants::view_span_of;
+pub(super) use root_view_demand::view_span_of;
 
 mod command_signatures;
 use command_signatures::*;
@@ -1635,7 +1635,7 @@ use scaled_args::*;
 #[cfg(test)]
 pub(super) use scaled_args::SCALE_ARGS_HLSL;
 
-mod ei_probe;
+mod indirect_probe;
 
 mod mesh_dispatches;
 use mesh_dispatches::*;
@@ -1682,7 +1682,7 @@ unsafe fn draw_rects(this: *mut c_void, list: &ID3D12GraphicsCommandList, pso: u
         // (a buffer in a GPU view is read where the CPU has it, its CPU view: the range of the
         // vertices, which must be one piece there)
         let at = if in_views(va) {
-            let Some(c) = super::view_want::cpu_run(start as u64, len as u64) else { return false };
+            let Some(c) = super::gpu_view_demand::cpu_run(start as u64, len as u64) else { return false };
             c as usize
         } else {
             start
@@ -1776,7 +1776,7 @@ unsafe fn note_small_or_rect_draw(this: *mut c_void, pso: usize, indexed: bool, 
 /// #12 DrawInstanced
 pub(super) unsafe extern "system" fn draw_instanced(this: *mut c_void, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32) {
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailDraw);
-    let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::DrawRecord);
+    let _t = crate::hle::api_cost::time_if(super::write_watch_stats::deep(), crate::hle::api_cost::Call::DrawRecord);
     let _c = capture_work(this, || super::capture::WorkKind::Draw { vertices, instances, first_vertex, first_instance }, true);
     DRAW_ARGS.with(|d| d.set((false, vertices, instances, first_vertex, 0)));
     if let Some(list) = ID3D12GraphicsCommandList::from_raw_borrowed(&this) {
@@ -1817,7 +1817,7 @@ static STOP_ABI_TEST: Mutex<()> = Mutex::new(());
 /// #13 DrawIndexedInstanced
 pub(super) unsafe extern "system" fn draw_indexed_instanced(this: *mut c_void, indices: u32, instances: u32, first_index: u32, base_vertex: i32, first_instance: u32) {
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailDraw);
-    let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::DrawRecord);
+    let _t = crate::hle::api_cost::time_if(super::write_watch_stats::deep(), crate::hle::api_cost::Call::DrawRecord);
     let _c = capture_work(this, || super::capture::WorkKind::DrawIndexed { indices, instances, first_index, base_vertex, first_instance }, true);
     DRAW_ARGS.with(|d| d.set((true, indices, instances, first_index, base_vertex)));
     if let Some(list) = ID3D12GraphicsCommandList::from_raw_borrowed(&this) {
@@ -2025,7 +2025,7 @@ unsafe fn graphics_bound_borrowed(this: *mut c_void, list: &ID3D12GraphicsComman
     let check_va = super::va_checks::on();
     let any_superseded = super::placements::any_superseded();
     let span = view_span();
-    let vw_gen = if span.1 != 0 { super::view_want::generation() } else { (0, 0) };
+    let vw_gen = if span.1 != 0 { super::gpu_view_demand::generation() } else { (0, 0) };
     let fast_uma = if !trace_on {
         uma_opt.and_then(|u| {
             let first = first_window(super::real::uma_window_va(0), u.shadowed()).ok()?;
@@ -2221,7 +2221,7 @@ pub(super) use draw_traces::{trace_dsv_formats, trace_formats};
 /// #33 SetComputeRootSignature (PC #29)
 pub(super) unsafe extern "system" fn set_compute_root_signature(this: *mut c_void, rs: *mut c_void) {
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailBind);
-    let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::BindState);
+    let _t = crate::hle::api_cost::time_if(super::write_watch_stats::deep(), crate::hle::api_cost::Call::BindState);
     let _c = super::capture::op(this, || Some(super::capture::Op::RootSig { gfx: false, rs: rs as usize }));
     let layout = console_list::layout_of(rs as usize);
     with(this, |s| {
@@ -2239,21 +2239,21 @@ pub(super) unsafe extern "system" fn set_compute_root_signature(this: *mut c_voi
 /// #35 SetComputeRootDescriptorTable (PC #31): the table's console address, 32 bits
 pub(super) unsafe extern "system" fn set_compute_root_table(this: *mut c_void, i: u32, handle: u64) {
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailBind);
-    let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::BindState);
+    let _t = crate::hle::api_cost::time_if(super::write_watch_stats::deep(), crate::hle::api_cost::Call::BindState);
     put(this, i, 0, &(handle as u32).to_le_bytes());
 }
 
 /// #37 SetComputeRoot32BitConstant (PC #33)
 pub(super) unsafe extern "system" fn set_compute_root_constant(this: *mut c_void, i: u32, value: u32, offset: u32) {
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailBind);
-    let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::BindState);
+    let _t = crate::hle::api_cost::time_if(super::write_watch_stats::deep(), crate::hle::api_cost::Call::BindState);
     put(this, i, offset, &value.to_le_bytes());
 }
 
 /// #39 SetComputeRoot32BitConstants (PC #35)
 pub(super) unsafe extern "system" fn set_compute_root_constants(this: *mut c_void, i: u32, n: u32, data: *const u32, offset: u32) {
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailBind);
-    let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::BindState);
+    let _t = crate::hle::api_cost::time_if(super::write_watch_stats::deep(), crate::hle::api_cost::Call::BindState);
     if !data.is_null() {
         let slice = std::slice::from_raw_parts(data, n as usize);
         with(this, |s| s.put_arg_words(false, i, offset, slice));
@@ -2267,7 +2267,7 @@ pub(super) unsafe extern "system" fn set_compute_root_descriptor(this: *mut c_vo
 
 fn put_compute_view(this: *mut c_void, i: u32, va: u64, uav: bool) {
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailBind);
-    let _t = crate::hle::api_cost::time_if(super::look_stats::deep(), crate::hle::api_cost::Call::BindState);
+    let _t = crate::hle::api_cost::time_if(super::write_watch_stats::deep(), crate::hle::api_cost::Call::BindState);
     note_address(va);
     with(this, |s| {
         s.put_arg_bytes(false, i, 0, &va.to_le_bytes());
@@ -2329,7 +2329,7 @@ fn state_locks_available_for_test(list: usize) -> bool {
 mod tests;
 
 #[cfg(test)]
-mod trinityxsx_tests;
+mod pc_gfx_roots_tests;
 
 #[cfg(test)]
 mod hotpath_tests {

@@ -735,7 +735,7 @@ pub(super) unsafe fn check(list: *mut c_void, pso: usize, sig: usize, max: u32, 
     // (in a GPU view: its window, which has the arguments once their tiles are asked for; the
     // program reads them on the GPU only)
     if let Some(t) = title {
-        super::bind::want_view(super::view_want::Path::MemoryOp, t as u64, COUNT_BYTES as u64);
+        super::bind::want_view(super::gpu_view_demand::Path::MemoryOp, t as u64, COUNT_BYTES as u64);
     }
     let counts = title.and_then(counts_va);
     let compare_on = compare();
@@ -839,7 +839,7 @@ impl Checked {
     }
 
     /// Where the checked counts are (buffer, offset), for a pass that reads them as a UAV in place
-    /// of `run` (`clamp::before`); `read` after it.
+    /// of `run` (`indirect_clamp::before`); `read` after it.
     pub(super) fn arguments(&self) -> (usize, u64) {
         (self.guard.out.as_raw() as usize, self.slot as u64 * SLOT as u64)
     }

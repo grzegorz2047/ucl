@@ -1654,7 +1654,7 @@ fn active_eviction_denies_speculative_preload_and_ahead_with_hysteresis_and_shad
     const GB: u64 = 1 << 30;
     let commit_used = 12 * GB;
     let commit_limit = 24 * GB;
-    let min_avail = used::PRELOAD_MIN_AVAIL_PHYS;
+    let min_avail = used_pipelines::PRELOAD_MIN_AVAIL_PHYS;
 
     // Single-owner `UCL_PSO_EVICT_AVAIL_MB` parser clamping and policy-mode gating.
     assert_eq!(parse_evict_avail_enter_mb(None), DEFAULT_EVICT_AVAIL_ENTER_MB);
@@ -1676,67 +1676,67 @@ fn active_eviction_denies_speculative_preload_and_ahead_with_hysteresis_and_shad
     // healthy 1.5 GiB or 4 GiB available RAM (local-VRAM-only pressure or hysteresis band) or None.
     for avail in [Some(1536 * MB), Some(4 * GB), None] {
         assert!(
-            !used::preload_headroom_ok_with_policy(
+            !used_pipelines::preload_headroom_ok_with_policy(
                 false, true, active_enter, avail, commit_used, commit_limit, min_avail,
             ),
             "active eviction must deny preload admission for avail={avail:?}"
         );
         assert!(
-            !used::ahead_headroom_ok_with_policy(
+            !used_pipelines::ahead_headroom_ok_with_policy(
                 false, true, active_enter, avail, commit_used, commit_limit,
             ),
             "active eviction must deny ahead admission for avail={avail:?}"
         );
     }
     // Even with a lower explicit `min_avail_phys`, `pressure_evicting` and `active_enter` apply.
-    assert!(!used::preload_headroom_ok_with_policy(
+    assert!(!used_pipelines::preload_headroom_ok_with_policy(
         false, true, active_enter, Some(4 * GB), commit_used, commit_limit, 512 * MB,
     ));
-    assert!(!used::preload_headroom_ok_with_policy(
+    assert!(!used_pipelines::preload_headroom_ok_with_policy(
         false, false, active_enter, Some(1536 * MB), commit_used, commit_limit, 1024 * MB,
     ));
-    assert!(!used::preload_headroom_ok_with_policy(
+    assert!(!used_pipelines::preload_headroom_ok_with_policy(
         false, false, active_enter, Some(2047 * MB), commit_used, commit_limit, min_avail,
     ));
-    assert!(used::preload_headroom_ok_with_policy(
+    assert!(used_pipelines::preload_headroom_ok_with_policy(
         false, false, active_enter, Some(2048 * MB), commit_used, commit_limit, min_avail,
     ));
-    assert!(!used::ahead_headroom_ok_with_policy(
+    assert!(!used_pipelines::ahead_headroom_ok_with_policy(
         false, false, active_enter, Some(1536 * MB), commit_used, commit_limit,
     ));
-    assert!(used::ahead_headroom_ok_with_policy(
+    assert!(used_pipelines::ahead_headroom_ok_with_policy(
         false, false, active_enter, Some(2048 * MB), commit_used, commit_limit,
     ));
     // Higher explicit `min_avail_phys` above `active_enter` remains honored.
-    assert!(!used::preload_headroom_ok_with_policy(
+    assert!(!used_pipelines::preload_headroom_ok_with_policy(
         false, false, active_enter, Some(2500 * MB), commit_used, commit_limit, 3072 * MB,
     ));
-    assert!(used::preload_headroom_ok_with_policy(
+    assert!(used_pipelines::preload_headroom_ok_with_policy(
         false, false, active_enter, Some(3072 * MB), commit_used, commit_limit, 3072 * MB,
     ));
 
     // Live admission gates observe `TestPressureEvictingGuard` before the test bypass.
     assert!(!pressure_evicting_active());
-    assert!(used::preload_memory_headroom_ok());
-    assert!(used::ahead_phys_headroom_ok());
+    assert!(used_pipelines::preload_memory_headroom_ok());
+    assert!(used_pipelines::ahead_phys_headroom_ok());
     {
         let _evicting = TestPressureEvictingGuard::set(true);
         assert!(pressure_evicting_active());
-        assert!(!used::preload_memory_headroom_ok());
-        assert!(!used::ahead_phys_headroom_ok());
+        assert!(!used_pipelines::preload_memory_headroom_ok());
+        assert!(!used_pipelines::ahead_phys_headroom_ok());
         {
             let _nested_off = TestPressureEvictingGuard::set(false);
             assert!(!pressure_evicting_active());
-            assert!(used::preload_memory_headroom_ok());
-            assert!(used::ahead_phys_headroom_ok());
+            assert!(used_pipelines::preload_memory_headroom_ok());
+            assert!(used_pipelines::ahead_phys_headroom_ok());
         }
         assert!(pressure_evicting_active());
-        assert!(!used::preload_memory_headroom_ok());
-        assert!(!used::ahead_phys_headroom_ok());
+        assert!(!used_pipelines::preload_memory_headroom_ok());
+        assert!(!used_pipelines::ahead_phys_headroom_ok());
     }
     assert!(!pressure_evicting_active());
-    assert!(used::preload_memory_headroom_ok());
-    assert!(used::ahead_phys_headroom_ok());
+    assert!(used_pipelines::preload_memory_headroom_ok());
+    assert!(used_pipelines::ahead_phys_headroom_ok());
 
     // Hysteretic pause & resume driven by `PressureObserver` (host-RAM and local-VRAM-only),
     // alongside Shadow (observation-only) isolation.
@@ -1800,18 +1800,18 @@ fn active_eviction_denies_speculative_preload_and_ahead_with_hysteresis_and_shad
     // Shadow observes Evicting but keeps `shadow_flag == false` and does NOT block preloads.
     assert_eq!(step(&mut active_obs, &active_flag, PressurePolicyMode::Active, 1, 50, 1536), PressureMode::Evicting);
     assert!(active_flag.load(Ordering::Acquire));
-    assert!(!used::preload_headroom_ok_with_policy(
+    assert!(!used_pipelines::preload_headroom_ok_with_policy(
         false, active_flag.load(Ordering::Acquire), active_enter, Some(1536 * MB), commit_used, commit_limit, min_avail,
     ));
-    assert!(!used::ahead_headroom_ok_with_policy(
+    assert!(!used_pipelines::ahead_headroom_ok_with_policy(
         false, active_flag.load(Ordering::Acquire), active_enter, Some(1536 * MB), commit_used, commit_limit,
     ));
     assert_eq!(step(&mut shadow_obs, &shadow_flag, PressurePolicyMode::Shadow, 1, 50, 1536), PressureMode::Evicting);
     assert!(!shadow_flag.load(Ordering::Acquire), "shadow mode must never set active-eviction flag");
-    assert!(used::preload_headroom_ok_with_policy(
+    assert!(used_pipelines::preload_headroom_ok_with_policy(
         false, shadow_flag.load(Ordering::Acquire), shadow_enter, Some(1536 * MB), commit_used, commit_limit, min_avail,
     ));
-    assert!(used::ahead_headroom_ok_with_policy(
+    assert!(used_pipelines::ahead_headroom_ok_with_policy(
         false, shadow_flag.load(Ordering::Acquire), shadow_enter, Some(1536 * MB), commit_used, commit_limit,
     ));
 
@@ -1819,10 +1819,10 @@ fn active_eviction_denies_speculative_preload_and_ahead_with_hysteresis_and_shad
     // `Evicting`, so speculative preloads and build-ahead stay denied.
     assert_eq!(step(&mut active_obs, &active_flag, PressurePolicyMode::Active, 2, 50, 2500), PressureMode::Evicting);
     assert!(active_flag.load(Ordering::Acquire));
-    assert!(!used::preload_headroom_ok_with_policy(
+    assert!(!used_pipelines::preload_headroom_ok_with_policy(
         false, active_flag.load(Ordering::Acquire), active_enter, Some(2500 * MB), commit_used, commit_limit, min_avail,
     ));
-    assert!(!used::ahead_headroom_ok_with_policy(
+    assert!(!used_pipelines::ahead_headroom_ok_with_policy(
         false, active_flag.load(Ordering::Acquire), active_enter, Some(2500 * MB), commit_used, commit_limit,
     ));
 
@@ -1832,10 +1832,10 @@ fn active_eviction_denies_speculative_preload_and_ahead_with_hysteresis_and_shad
     assert!(!active_flag.load(Ordering::Acquire));
     assert_eq!(step(&mut shadow_obs, &shadow_flag, PressurePolicyMode::Shadow, 3, 50, 3200), PressureMode::Rehydrating);
     assert!(!shadow_flag.load(Ordering::Acquire));
-    assert!(used::preload_headroom_ok_with_policy(
+    assert!(used_pipelines::preload_headroom_ok_with_policy(
         false, active_flag.load(Ordering::Acquire), active_enter, Some(3200 * MB), commit_used, commit_limit, min_avail,
     ));
-    assert!(used::ahead_headroom_ok_with_policy(
+    assert!(used_pipelines::ahead_headroom_ok_with_policy(
         false, active_flag.load(Ordering::Acquire), active_enter, Some(3200 * MB), commit_used, commit_limit,
     ));
 
@@ -1843,7 +1843,7 @@ fn active_eviction_denies_speculative_preload_and_ahead_with_hysteresis_and_shad
     active_obs.admission.note_rehydration_complete();
     assert_eq!(step(&mut active_obs, &active_flag, PressurePolicyMode::Active, 4, 50, 3200), PressureMode::Idle);
     assert!(!active_flag.load(Ordering::Acquire));
-    assert!(used::preload_headroom_ok_with_policy(
+    assert!(used_pipelines::preload_headroom_ok_with_policy(
         false, active_flag.load(Ordering::Acquire), active_enter, Some(3200 * MB), commit_used, commit_limit, min_avail,
     ));
 
@@ -1851,15 +1851,15 @@ fn active_eviction_denies_speculative_preload_and_ahead_with_hysteresis_and_shad
     // and denies speculative admission; Shadow still does not block admission.
     assert_eq!(step(&mut active_obs, &active_flag, PressurePolicyMode::Active, 5, 92, 4096), PressureMode::Evicting);
     assert!(active_flag.load(Ordering::Acquire));
-    assert!(!used::preload_headroom_ok_with_policy(
+    assert!(!used_pipelines::preload_headroom_ok_with_policy(
         false, active_flag.load(Ordering::Acquire), active_enter, Some(4 * GB), commit_used, commit_limit, min_avail,
     ));
-    assert!(!used::ahead_headroom_ok_with_policy(
+    assert!(!used_pipelines::ahead_headroom_ok_with_policy(
         false, active_flag.load(Ordering::Acquire), active_enter, Some(4 * GB), commit_used, commit_limit,
     ));
     assert_eq!(step(&mut shadow_obs, &shadow_flag, PressurePolicyMode::Shadow, 5, 92, 4096), PressureMode::Evicting);
     assert!(!shadow_flag.load(Ordering::Acquire));
-    assert!(used::preload_headroom_ok_with_policy(
+    assert!(used_pipelines::preload_headroom_ok_with_policy(
         false, shadow_flag.load(Ordering::Acquire), shadow_enter, Some(4 * GB), commit_used, commit_limit, min_avail,
     ));
 
@@ -1867,15 +1867,15 @@ fn active_eviction_denies_speculative_preload_and_ahead_with_hysteresis_and_shad
     // exits `Evicting` and resumes admission.
     assert_eq!(step(&mut active_obs, &active_flag, PressurePolicyMode::Active, 6, 80, 4096), PressureMode::Evicting);
     assert!(active_flag.load(Ordering::Acquire));
-    assert!(!used::preload_headroom_ok_with_policy(
+    assert!(!used_pipelines::preload_headroom_ok_with_policy(
         false, active_flag.load(Ordering::Acquire), active_enter, Some(4 * GB), commit_used, commit_limit, min_avail,
     ));
     assert_eq!(step(&mut active_obs, &active_flag, PressurePolicyMode::Active, 7, 70, 4096), PressureMode::Rehydrating);
     assert!(!active_flag.load(Ordering::Acquire));
-    assert!(used::preload_headroom_ok_with_policy(
+    assert!(used_pipelines::preload_headroom_ok_with_policy(
         false, active_flag.load(Ordering::Acquire), active_enter, Some(4 * GB), commit_used, commit_limit, min_avail,
     ));
-    assert!(used::ahead_headroom_ok_with_policy(
+    assert!(used_pipelines::ahead_headroom_ok_with_policy(
         false, active_flag.load(Ordering::Acquire), active_enter, Some(4 * GB), commit_used, commit_limit,
     ));
 }
@@ -1910,12 +1910,12 @@ fn active_eviction_pauses_speculative_preloads_while_demand_promotion_and_restor
     {
         let _evicting = TestPressureEvictingGuard::set(true);
         assert!(pressure_evicting_active());
-        assert!(!used::preload_memory_headroom_ok());
-        assert!(!used::ahead_phys_headroom_ok());
+        assert!(!used_pipelines::preload_memory_headroom_ok());
+        assert!(!used_pipelines::ahead_phys_headroom_ok());
 
         // Speculative paused preloads do NOT resume while active eviction is in progress.
         assert_eq!(
-            resume_paused_preloads_on(&iso_q, &paused, 8, used::preload_memory_headroom_ok()),
+            resume_paused_preloads_on(&iso_q, &paused, 8, used_pipelines::preload_memory_headroom_ok()),
             0,
             "speculative paused preloads must stay paused during active eviction"
         );
@@ -1949,7 +1949,7 @@ fn active_eviction_pauses_speculative_preloads_while_demand_promotion_and_restor
                 let _evicting = TestPressureEvictingGuard::set(true);
                 PRELOAD_WORKER.set(true);
                 assert!(pressure_evicting_active());
-                assert!(!used::preload_memory_headroom_ok());
+                assert!(!used_pipelines::preload_memory_headroom_ok());
                 let q = BuildQueue::new();
                 enqueue_on(&q, &b, Priority::Preload, true);
                 let ran = q.try_run_one_between(Priority::Speculative, Priority::Preload);
@@ -2032,9 +2032,9 @@ fn active_eviction_pauses_speculative_preloads_while_demand_promotion_and_restor
     // Once active eviction exits, the remaining paused speculative preload resumes cleanly without
     // double-running the already-promoted build.
     assert!(!pressure_evicting_active());
-    assert!(used::preload_memory_headroom_ok());
+    assert!(used_pipelines::preload_memory_headroom_ok());
     assert_eq!(
-        resume_paused_preloads_on(&iso_q, &paused, 8, used::preload_memory_headroom_ok()),
+        resume_paused_preloads_on(&iso_q, &paused, 8, used_pipelines::preload_memory_headroom_ok()),
         1
     );
     while iso_q.try_run_one_between(Priority::Speculative, Priority::Preload) {}
@@ -2139,8 +2139,8 @@ fn hard_floor_phys_and_commit_bypass_never_used_grace_while_eviction_pauses_prel
     assert_eq!(obs1.evicted, 0, "above hard floors, never-used grace must protect 70 s / 59 f preloads");
     assert!(detached1.is_empty());
     assert!(evicting_flag.load(Ordering::Acquire));
-    assert!(!used::preload_headroom_ok_with_policy(
-        false, true, active_enter, Some(above_floor.avail_phys), above_floor.commit_used, above_floor.commit_limit, used::PRELOAD_MIN_AVAIL_PHYS,
+    assert!(!used_pipelines::preload_headroom_ok_with_policy(
+        false, true, active_enter, Some(above_floor.avail_phys), above_floor.commit_used, above_floor.commit_limit, used_pipelines::PRELOAD_MIN_AVAIL_PHYS,
     ));
 
     // Turn 2: `>= 92%` commit hard ceiling (even with `1500 MiB` phys) bypasses never-used grace

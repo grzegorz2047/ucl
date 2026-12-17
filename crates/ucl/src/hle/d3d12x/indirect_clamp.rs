@@ -201,7 +201,7 @@ pub(super) fn clamp_arg_va(native_va: Option<u64>, off: u64, width: u64) -> Opti
         .filter(|&v| v % 4 == 0)
 }
 
-/// Resolve the native PC GPU VA for `clamp::pass` (slot 11's `make_split` already routes UCL
+/// Resolve the native PC GPU VA for `indirect_clamp::pass` (slot 11's `make_split` already routes UCL
 /// callers to the PC arm), rejecting zero base VA, overflow, misalignment, and out-of-range reads.
 pub(super) unsafe fn resolve_clamp_arg_va(res: &ID3D12Resource, off: u64, width: u64) -> Option<u64> {
     let base_va = res.GetGPUVirtualAddress();

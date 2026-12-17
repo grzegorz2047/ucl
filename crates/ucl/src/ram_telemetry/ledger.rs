@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use crate::hle::d3d12x::memory_report::other_sweep::{merge_intervals, split_against_mask};
+use crate::hle::d3d12x::memory_report::va_sweep::{merge_intervals, split_against_mask};
 
 use super::win32::{is_driver_nocache_or_wc_protect, BLOCK_BYTES, PAGE_BYTES};
 
@@ -224,7 +224,7 @@ pub(crate) fn partition_va_regions(
     }
     let mut other_by_base: BTreeMap<usize, BaseAcc> = BTreeMap::new();
 
-    // Helper: extract overlap of `rem` against `mask` via `other_sweep::split_against_mask`,
+    // Helper: extract overlap of `rem` against `mask` via `va_sweep::split_against_mask`,
     // attributing every overlapping slice strictly once to `owner`.
     let claim = |rem: &[(usize, usize)],
                  mask: &[(usize, usize)],

@@ -87,7 +87,7 @@ const SCATTER_CHUNKS: usize = 1 << 16;
 
 const PAGE: usize = 0x1000;
 const PAGES_PER_TILE: usize = TILE / PAGE;
-const CHUNK: usize = super::scatter::CHUNK;
+const CHUNK: usize = super::scatter_upload::CHUNK;
 const CHUNKS: usize = PAGE / CHUNK;
 
 /// Fast non-cryptographic integer hasher for page/tile lookup maps on the hot submit path.
@@ -557,7 +557,7 @@ struct State {
     /// reusable scratch buffers for `upload_dirty` / `scatter_small` (avoids per-submit heap allocs)
     upload_scratch: UploadScratch,
     /// `UCL_LOOK_STATS=2`: the title's pages UCL wrote itself since the last look (copies back
-    /// landed, immediates stored; `OWN_PAGES_MAX` at most), for `look_stats::own_writes`
+    /// landed, immediates stored; `OWN_PAGES_MAX` at most), for `write_watch_stats::own_writes`
     own_pages: Vec<usize>,
     /// CPU tile → the window tiles over it (tiles of a GPU view, `map_mirror`), with video memory
     /// or not: what the CPU writes there goes to each of them. Several can show one CPU tile

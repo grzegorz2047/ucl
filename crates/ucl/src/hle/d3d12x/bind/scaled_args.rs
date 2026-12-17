@@ -549,12 +549,12 @@ pub(super) unsafe fn prepare_scaled_args_sliced(
     let u = crate::gpu::uma::get().ok_or("no unified memory")?;
     let commands = (max as u64).saturating_mul(stride as u64);
     // only the GPU reads them: in a GPU view too, once its tiles are asked for
-    want_view(super::super::view_want::Path::MemoryOp, src as u64, commands);
+    want_view(super::super::gpu_view_demand::Path::MemoryOp, src as u64, commands);
     let src_buf = super::super::real::uma_window_buffer_gpu(src, commands as usize).ok_or("the indirect arguments are not in one memory window")?;
     let src_va = super::super::real::uma_va_of(src).ok_or("unified memory is not open on the GPU")?;
     let (count_va, count_buf) = match count {
         Some(p) => {
-            want_view(super::super::view_want::Path::MemoryOp, p as u64, 4);
+            want_view(super::super::gpu_view_demand::Path::MemoryOp, p as u64, 4);
             let cb = super::super::real::uma_window_buffer_gpu(p, 4).ok_or("the indirect count is not in a memory window")?;
             (Some(super::super::real::uma_va_of(p).ok_or("unified memory is not open on the GPU")?), Some(cb))
         }

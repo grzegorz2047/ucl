@@ -197,5 +197,4 @@ pub fn no_match(factory: &IDXGIFactory6, sel: &Selector) -> String {
 }
 
 #[cfg(test)]
-#[path = "adapter_tests.rs"]
 mod tests;

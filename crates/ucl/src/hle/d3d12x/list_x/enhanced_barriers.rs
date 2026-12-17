@@ -1008,7 +1008,7 @@ pub(crate) const fn two_pass_scratch_transition_params(
 }
 
 /// Emit one `D3D12_BUFFER_BARRIER` and one `D3D12_GLOBAL_BARRIER` in a single
-/// `ID3D12GraphicsCommandList7::Barrier` call (used by `clamp::pass`).
+/// `ID3D12GraphicsCommandList7::Barrier` call (used by `indirect_clamp::pass`).
 pub(crate) unsafe fn emit_buffer_and_global_barrier(
     list: *mut c_void,
     res: &ID3D12Resource,
