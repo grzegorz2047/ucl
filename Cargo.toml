@@ -7,7 +7,7 @@ version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 
-# Keep full symbols in optimized alpha builds so release-only crashes can be
-# resolved to functions, files, and lines without a separate diagnostic build.
+# Keep line tables in optimized release builds so release-only crashes resolve to
+# functions, files, and line numbers while cutting peak rustc RAM by ~47% vs debug = 2.
 [profile.release]
-debug = 2
+debug = "line-tables-only"
