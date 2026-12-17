@@ -161,9 +161,14 @@ pub(super) unsafe extern "system" fn fence_get_completed_value(this: *mut c_void
     super::super::title_textures::safe_fence_value(this as usize, v)
 }
 
-/// A `fence_set_event_on_completion` wait: the title's event, UCL's own event the fence sets, and
-/// the thread-pool wait on it (0 until registered)
+/// Bounded wait ceiling when aligning `SetEventOnCompletion` wakeups with `safe_fence_value`.
+const FENCE_WAIT_VISIBLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A `fence_set_event_on_completion` wait: an owned clone of the fence, the awaited value, the
+/// title's event, UCL's own event the fence sets, and the thread-pool wait on it (0 until registered).
 struct FenceWait {
+    fence: ID3D12Fence,
+    value: u64,
     own: *mut c_void,
     title: *mut c_void,
     wait: AtomicUsize,
@@ -173,6 +178,11 @@ unsafe extern "system" fn fence_wait_fired(ctx: *mut c_void, _timed_out: bool) {
     use windows_sys::Win32::System::Threading::{SetEvent, UnregisterWaitEx};
     let w = ctx as *mut FenceWait;
     super::super::sparse::settle_readbacks_try();
+    let _ = super::super::title_textures::wait_safe_fence_value(
+        &(*w).fence,
+        (*w).value,
+        FENCE_WAIT_VISIBLE_TIMEOUT,
+    );
     SetEvent((*w).title);
     let mut wh = (*w).wait.load(Ordering::Acquire);
     while wh == 0 {
@@ -186,14 +196,15 @@ unsafe extern "system" fn fence_wait_fired(ctx: *mut c_void, _timed_out: bool) {
 }
 
 /// Fence::SetEventOnCompletion. Once copies back land asynchronously, the title's event is set
-/// after the fence is reached and the copies back it covers landed: the fence sets an event of
-/// UCL's own, and a thread-pool wait on that settles them and sets the title's. A null event
-/// (a blocking wait) settles them after it.
+/// after the fence is reached, sparse readbacks settle, and `title_textures::safe_fence_value`
+/// visibly reaches `value`: the fence sets an event of UCL's own, and a thread-pool wait on that
+/// aligns visibility before setting the title's event. A null event (blocking wait) settles and
+/// aligns visibility before returning.
 pub(super) unsafe extern "system" fn fence_set_event_on_completion(this: *mut c_void, value: u64, event: *mut c_void) -> HRESULT {
     use windows_sys::Win32::System::Threading::{CreateEventW, RegisterWaitForSingleObject, UnregisterWaitEx, INFINITE, WT_EXECUTEONLYONCE};
     let _fence_span = super::super::barrier_stats::title_other_span(super::super::barrier_stats::TitleOtherPart::Fence);
     let f: unsafe extern "system" fn(*mut c_void, u64, *mut c_void) -> HRESULT = std::mem::transmute(orig_fn(this, pc_slot!("ID3D12Fence", "SetEventOnCompletion")));
-    if event.is_null() || !super::super::sparse::readbacks_async() {
+    if event.is_null() || (!super::super::sparse::readbacks_async() && !super::super::title_textures::any()) {
         let hr = {
             let _t = crate::hle::api_cost::time_if(
                 event.is_null() && super::super::write_watch_stats::deep() && !super::super::title_textures::is_own_work() && !super::super::present::presenting(),
@@ -201,16 +212,26 @@ pub(super) unsafe extern "system" fn fence_set_event_on_completion(this: *mut c_
             );
             f(this, value, event)
         };
-        if event.is_null() {
+        if event.is_null() && hr >= 0 {
             super::super::sparse::settle_readbacks_try();
+            if let Some(fence) = ID3D12Fence::from_raw_borrowed(&this) {
+                let _ = super::super::title_textures::wait_safe_fence_value(
+                    fence,
+                    value,
+                    FENCE_WAIT_VISIBLE_TIMEOUT,
+                );
+            }
         }
         return hr;
     }
+    let Some(fence) = ID3D12Fence::from_raw_borrowed(&this).cloned() else {
+        return f(this, value, event);
+    };
     let own = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
     if own.is_null() {
         return f(this, value, event);
     }
-    let w = Box::into_raw(Box::new(FenceWait { own, title: event, wait: AtomicUsize::new(0) }));
+    let w = Box::into_raw(Box::new(FenceWait { fence, value, own, title: event, wait: AtomicUsize::new(0) }));
     let mut wh = std::ptr::null_mut();
     if RegisterWaitForSingleObject(&mut wh, own, Some(fence_wait_fired), w as *const c_void, INFINITE, WT_EXECUTEONLYONCE) == 0 {
         windows_sys::Win32::Foundation::CloseHandle(own);

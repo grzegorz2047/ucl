@@ -55,8 +55,11 @@ static FENCE_DOWNLOADS: Mutex<FenceDownloadState> = Mutex::new(FenceDownloadStat
     processing: BTreeSet::new(),
     tying: BTreeMap::new(),
 });
+static FENCE_DOWNLOADS_CV: std::sync::Condvar = std::sync::Condvar::new();
 static DOWNLOADS_PENDING: AtomicBool = AtomicBool::new(false);
 static SAFE_VALUE_EPOCH: AtomicU64 = AtomicU64::new(1);
+static FENCE_WAIT_EARLY_FIRES: AtomicU64 = AtomicU64::new(0);
+static FENCE_WAIT_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
 pub(super) static SCHEDULED_DOWNLOADS: Mutex<BTreeSet<(usize, u64, u64, u32, u64)>> = Mutex::new(BTreeSet::new());
 pub(super) static SAFE_FENCE_VALUES: Mutex<BTreeMap<usize, u64>> = Mutex::new(BTreeMap::new());
 
@@ -188,11 +191,17 @@ pub(in crate::hle::d3d12x) unsafe fn tie_downloads(fence: *mut c_void, value: u6
     if downloads.is_empty() { return }
     let Some(fence) = ID3D12Fence::from_raw_borrowed(&fence).cloned() else { return };
     let key = fence.as_raw() as usize;
+    let pre_completed = super::super::real::native_fence_completed(&fence);
     {
         SAFE_VALUE_EPOCH.fetch_add(1, Ordering::AcqRel);
         let mut state = FENCE_DOWNLOADS.lock().unwrap();
         if state.begin_tie(key) {
-            ensure_safe_baseline(&mut SAFE_FENCE_VALUES.lock().unwrap(), key);
+            let mut safe = SAFE_FENCE_VALUES.lock().unwrap();
+            if pre_completed != u64::MAX {
+                note_safe_value(&mut safe, key, pre_completed.min(value.saturating_sub(1)));
+            } else {
+                ensure_safe_baseline(&mut safe, key);
+            }
         }
         DOWNLOADS_PENDING.store(true, Ordering::Release);
     }
@@ -209,6 +218,7 @@ pub(in crate::hle::d3d12x) unsafe fn tie_downloads(fence: *mut c_void, value: u6
         state.batches.push(FenceDownloads { fence: fence.clone(), value, downloads: downloads.into_iter().map(Some).collect() });
         state.finish_tie(key);
         DOWNLOADS_PENDING.store(true, Ordering::Release);
+        FENCE_DOWNLOADS_CV.notify_all();
     }
     let _ = fence.SetEventOnCompletion(value, event);
 }
@@ -491,6 +501,7 @@ pub(in crate::hle::d3d12x) fn complete_fence_downloads(fence: usize, value: u64)
         if batches.is_empty() {
             state.processing.remove(&fence);
             note_safe_value(&mut SAFE_FENCE_VALUES.lock().unwrap(), fence, value);
+            FENCE_DOWNLOADS_CV.notify_all();
             return true;
         }
         batches
@@ -533,13 +544,30 @@ pub(in crate::hle::d3d12x) fn complete_fence_downloads(fence: usize, value: u64)
         ok &= !matching_through(&state.batches, value, |batch| {
             (batch.fence.as_raw() as usize == fence).then_some(batch.value)
         });
-        ok &= !state.tie_in_progress(fence);
+        let tying = state.tie_in_progress(fence);
+        ok &= !tying;
         restore_before_matching(&mut state.batches, batches, |batch| batch.fence.as_raw() as usize == fence);
         state.processing.remove(&fence);
         if ok {
             note_safe_value(&mut SAFE_FENCE_VALUES.lock().unwrap(), fence, value);
+        } else if !tying {
+            // Earlier batches on this fence may have published cleanly while a higher pipelined
+            // batch (`m > target`) is still in flight: advance the visible watermark only up to
+            // `min(value, min_pending - 1)` where zero unpublished downloads remain.
+            if let Some(min_pending) = state
+                .batches
+                .iter()
+                .filter(|b| b.fence.as_raw() as usize == fence)
+                .map(|b| b.value)
+                .min()
+            {
+                if min_pending > 0 {
+                    note_safe_value(&mut SAFE_FENCE_VALUES.lock().unwrap(), fence, value.min(min_pending - 1));
+                }
+            }
         }
         DOWNLOADS_PENDING.store(state.any_pending(), Ordering::Release);
+        FENCE_DOWNLOADS_CV.notify_all();
     }
     for download in done {
         super::super::late_release::let_go("a finished download's buffer and list", download);
@@ -585,6 +613,95 @@ pub(in crate::hle::d3d12x) fn safe_fence_value(fence: usize, native: u64) -> u64
     }
 }
 
+/// Internal testable core for [`wait_safe_fence_value`].
+fn wait_safe_fence_value_with(
+    key: usize,
+    target: u64,
+    timeout: std::time::Duration,
+    mut native_completed: impl FnMut() -> u64,
+    mut device_removed: impl FnMut() -> bool,
+) -> u64 {
+    let mut native = native_completed();
+    if native == u64::MAX {
+        return u64::MAX;
+    }
+    let mut vis = safe_fence_value(key, native);
+    if vis >= target {
+        return vis;
+    }
+    if native >= target {
+        FENCE_WAIT_EARLY_FIRES.fetch_add(1, Ordering::Relaxed);
+    }
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if device_removed() {
+            break;
+        }
+        let waited_cv = {
+            let state = FENCE_DOWNLOADS.lock().unwrap();
+            if state.processing.contains(&key) || state.tie_in_progress(key) {
+                let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                let _ = FENCE_DOWNLOADS_CV.wait_timeout(state, rem.min(std::time::Duration::from_millis(2)));
+                true
+            } else {
+                false
+            }
+        };
+        native = native_completed();
+        if native == u64::MAX {
+            return u64::MAX;
+        }
+        vis = safe_fence_value(key, native);
+        if vis >= target {
+            return vis;
+        }
+        if std::time::Instant::now() >= deadline {
+            let n = FENCE_WAIT_TIMEOUTS.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 8 || n.is_power_of_two() {
+                crate::xlog_warn!(
+                    "D3D12.X: fence completion wait timed out before visible watermark reached target (fence={key:#x}, target={target}, native={native}, visible={vis}, #{n})"
+                );
+            }
+            break;
+        }
+        if !waited_cv {
+            std::thread::sleep(std::time::Duration::from_micros(250));
+        }
+    }
+    vis
+}
+
+/// Block (bounded by `timeout`) until `fence`'s visible `safe_fence_value` reaches at least
+/// `target`, aligning `SetEventOnCompletion` event delivery and blocking waits with
+/// `GetCompletedValue` visibility. Never advances `SAFE_FENCE_VALUES` by fiat.
+pub(in crate::hle::d3d12x) unsafe fn wait_safe_fence_value(
+    fence: &ID3D12Fence,
+    target: u64,
+    timeout: std::time::Duration,
+) -> u64 {
+    let key = fence.as_raw() as usize;
+    wait_safe_fence_value_with(
+        key,
+        target,
+        timeout,
+        || super::super::real::fence_completed(fence),
+        || super::super::real::device_is_removed_nonstopping(),
+    )
+}
+
+/// Log how many `SetEventOnCompletion` callbacks/waits observed hardware completion before
+/// `safe_fence_value` became visible (and any bounded timeouts).
+pub(in crate::hle::d3d12x) fn log_fence_wait_telemetry() {
+    let early = FENCE_WAIT_EARLY_FIRES.load(Ordering::Relaxed);
+    let timeouts = FENCE_WAIT_TIMEOUTS.load(Ordering::Relaxed);
+    crate::xlog_info!(
+        "D3D12.X: fence wait visibility summary: early_fires={early}, timeouts={timeouts}"
+    );
+}
+
 /// Poll pending title fences even when a title never requested a completed-value mirror.
 pub(in crate::hle::d3d12x) fn poll_fence_downloads() {
     if !DOWNLOADS_PENDING.load(Ordering::Acquire) { return }
@@ -597,5 +714,55 @@ pub(in crate::hle::d3d12x) fn poll_fence_downloads() {
         if value != u64::MAX {
             let _ = complete_fence_downloads(fence.as_raw() as usize, value);
         }
+    }
+}
+
+#[cfg(test)]
+mod wait_visibility_tests {
+    use super::*;
+
+    #[test]
+    fn wait_safe_fence_value_waits_for_concurrent_processing_and_never_exposes_early_value() {
+        const FENCE: usize = 0x7E57_F001;
+        let before_early = FENCE_WAIT_EARLY_FIRES.load(Ordering::Relaxed);
+        for serial in 1u64..=32 {
+            // Seed safe watermark at `serial - 1` and hold `processing` on `FENCE` as if
+            // `fence_x::poll_fence_downloads` is actively publishing a texture download batch.
+            {
+                let mut safe = SAFE_FENCE_VALUES.lock().unwrap();
+                safe.insert(FENCE, serial - 1);
+            }
+            {
+                let mut state = FENCE_DOWNLOADS.lock().unwrap();
+                assert!(state.processing.insert(FENCE));
+                DOWNLOADS_PENDING.store(true, Ordering::Release);
+            }
+            // Release `processing` from a worker thread shortly after the waiter blocks.
+            let releaser = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                let mut state = FENCE_DOWNLOADS.lock().unwrap();
+                state.processing.remove(&FENCE);
+                note_safe_value(&mut SAFE_FENCE_VALUES.lock().unwrap(), FENCE, serial);
+                DOWNLOADS_PENDING.store(state.any_pending(), Ordering::Release);
+                FENCE_DOWNLOADS_CV.notify_all();
+            });
+            let vis = wait_safe_fence_value_with(
+                FENCE,
+                serial,
+                std::time::Duration::from_secs(2),
+                || serial,
+                || false,
+            );
+            assert!(vis >= serial, "wait_safe_fence_value returned early {vis} < {serial}");
+            // Immediate post-wait `safe_fence_value` query must also observe `>= serial`.
+            let immediate = safe_fence_value(FENCE, serial);
+            assert!(immediate >= serial, "immediate post-wait safe_fence_value {immediate} < {serial}");
+            releaser.join().unwrap();
+        }
+        assert!(
+            FENCE_WAIT_EARLY_FIRES.load(Ordering::Relaxed) >= before_early + 32,
+            "early-fire counter must record hardware-ahead-of-visible waits"
+        );
+        SAFE_FENCE_VALUES.lock().unwrap().remove(&FENCE);
     }
 }
