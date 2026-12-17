@@ -48,8 +48,132 @@ fn wait_gates() -> &'static Mutex<HashMap<usize, Arc<BeforeExecuteGate>>> {
     GATES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Monotonic invalidation epoch bumped whenever any queue wait gate is removed (`forget_queue`),
+/// so thread-local weak gate caches never alias a reused queue address.
+static WAIT_GATES_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Maintenance cadence (ms) for periodic reclaim / idle-page / retained-fence sweeps inside
+/// `before_execute` when no new mappings, held unmaps, or retiring batches exist.
+pub(super) const BEFORE_EXECUTE_MAINT_HEALTHY_MS: u64 = 50;
+pub(super) const BEFORE_EXECUTE_MAINT_PRESSURE_MS: u64 = 25;
+
+static BEFORE_EXECUTE_EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+/// Last monotonic clock timestamp (ms, `>= 1`; `0` = never ran) when `before_execute` completed a
+/// full maintenance pass.
+static LAST_BEFORE_EXECUTE_MAINT_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+/// Lock-free hint recording whether the most recent `before_execute` slow pass observed positive
+/// `target_slack_excess_bytes()` (tightening the maintenance cadence to `PRESSURE_MS`).
+static BEFORE_EXECUTE_SLACK_HINT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[inline]
+fn before_execute_clock_ms() -> u64 {
+    let origin = *BEFORE_EXECUTE_EPOCH.get_or_init(std::time::Instant::now);
+    let ms = std::time::Instant::now()
+        .saturating_duration_since(origin)
+        .as_millis()
+        .min((u64::MAX - 1) as u128) as u64;
+    ms + 1
+}
+
+/// Maintenance cadence (ms) before an already-synced `before_execute` queue re-enters the slow
+/// path to check `pages.last_reclaim`, slack pressure, and retained in-flight fences.
+#[inline]
+pub(super) const fn before_execute_maint_interval_ms(
+    hard_or_dmem_hard: bool,
+    over_local_or_dmem_soft: bool,
+    slack_hint: bool,
+) -> u64 {
+    if hard_or_dmem_hard || over_local_or_dmem_soft || slack_hint {
+        BEFORE_EXECUTE_MAINT_PRESSURE_MS
+    } else {
+        BEFORE_EXECUTE_MAINT_HEALTHY_MS
+    }
+}
+
+/// Pure fast-path guard for `vram::before_execute`: allows skipping `wait_gates`, `wait_gate.serial`,
+/// `GetDevice`, `PAGES.lock()`, and `sweep_retained_in_flight_fences` ONLY when `cur_gen != 0`
+/// (compaction sync ordered), this queue already synchronized to `cur_gen` with no wait failure,
+/// zero `HeldUnmap`s and zero `RETIRING_BATCHES` exist, and periodic maintenance is not due.
+#[inline]
+pub(super) const fn can_fast_path_before_execute(
+    cur_gen: u64,
+    queue_synced: bool,
+    wait_failed: bool,
+    held_unmaps: usize,
+    retiring_batches: usize,
+    maint_due: bool,
+) -> bool {
+    cur_gen != 0
+        && queue_synced
+        && !wait_failed
+        && held_unmaps == 0
+        && retiring_batches == 0
+        && !maint_due
+}
+
+const TL_WAIT_GATE_SLOTS: usize = 4;
+
+struct TlWaitGateCache {
+    epoch: u64,
+    slots: [Option<(usize, std::sync::Weak<BeforeExecuteGate>)>; TL_WAIT_GATE_SLOTS],
+    next: usize,
+}
+
+impl TlWaitGateCache {
+    const fn new() -> Self {
+        Self {
+            epoch: 0,
+            slots: [None, None, None, None],
+            next: 0,
+        }
+    }
+
+    fn reset_if_stale(&mut self, cur_epoch: u64) {
+        if self.epoch != cur_epoch {
+            self.epoch = cur_epoch;
+            for slot in &mut self.slots {
+                *slot = None;
+            }
+            self.next = 0;
+        }
+    }
+
+    fn get(&mut self, cur_epoch: u64, queue_key: usize) -> Option<Arc<BeforeExecuteGate>> {
+        self.reset_if_stale(cur_epoch);
+        for slot in &mut self.slots {
+            if let Some((k, weak)) = slot.as_ref() {
+                if *k == queue_key {
+                    if let Some(arc) = weak.upgrade() {
+                        return Some(arc);
+                    }
+                    *slot = None;
+                    return None;
+                }
+            }
+        }
+        None
+    }
+
+    fn insert(&mut self, cur_epoch: u64, queue_key: usize, gate: &Arc<BeforeExecuteGate>) {
+        self.reset_if_stale(cur_epoch);
+        for slot in &mut self.slots {
+            if slot.as_ref().is_some_and(|(k, _)| *k == queue_key) {
+                *slot = Some((queue_key, Arc::downgrade(gate)));
+                return;
+            }
+        }
+        let idx = self.next % TL_WAIT_GATE_SLOTS;
+        self.slots[idx] = Some((queue_key, Arc::downgrade(gate)));
+        self.next = self.next.wrapping_add(1);
+    }
+}
+
 pub(super) fn remove_wait_gate<D>(gates: &Mutex<HashMap<usize, Arc<BeforeExecuteQueue<D>>>>, queue: usize) -> Option<Arc<BeforeExecuteQueue<D>>> {
-    gates.lock().unwrap().remove(&queue)
+    let removed = gates.lock().unwrap().remove(&queue);
+    WAIT_GATES_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+    removed
 }
 
 /// CPU time inside the residency work one `UCL_ACTIVITY` look caused. The look owns this
@@ -74,6 +198,31 @@ pub(in crate::hle::d3d12x) struct BeforeExecuteTiming {
 thread_local! {
     static BEFORE_EXECUTE_TIMING: std::cell::RefCell<Option<BeforeExecuteTiming>> = const { std::cell::RefCell::new(None) };
     static IN_SOFT_BUDGET_RECLAIM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TL_WAIT_GATE: std::cell::RefCell<TlWaitGateCache> = const { std::cell::RefCell::new(TlWaitGateCache::new()) };
+}
+
+/// Lock-free check whether `queue_key` is already synchronized to `cur_gen` via the thread-local
+/// weak gate cache (falling back to one `wait_gates()` lookup on cold thread/queue misses and
+/// populating the weak cache without extending any `ID3D12Device` lifetime).
+#[inline]
+fn is_queue_synced_fast(queue_key: usize, cur_gen: u64) -> bool {
+    if cur_gen == 0 {
+        return false;
+    }
+    let epoch = WAIT_GATES_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+    if let Some(gate) = TL_WAIT_GATE.with(|c| c.borrow_mut().get(epoch, queue_key)) {
+        return gate.is_synced_to(cur_gen);
+    }
+    let gate = wait_gates().lock().unwrap().get(&queue_key).cloned();
+    let Some(gate) = gate else {
+        return false;
+    };
+    let synced = gate.is_synced_to(cur_gen);
+    let epoch_after = WAIT_GATES_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+    if epoch_after == epoch {
+        TL_WAIT_GATE.with(|c| c.borrow_mut().insert(epoch, queue_key, &gate));
+    }
+    synced
 }
 
 pub(super) struct SoftBudgetReclaimScope(bool);
@@ -2311,15 +2460,11 @@ pub(super) fn can_mark_submit_synced(
 pub(in crate::hle::d3d12x) unsafe fn before_execute_for_upload(queue: &ID3D12CommandQueue) -> bool {
     let queue_key = queue.as_raw() as usize;
     let cur_gen = current_submit_work_gen();
-    if cur_gen != 0 && !super::super::real::has_vram_wait_failed(queue_key) {
-        let already_synced = wait_gates()
-            .lock()
-            .unwrap()
-            .get(&queue_key)
-            .is_some_and(|gate| gate.is_synced_to(cur_gen));
-        if already_synced {
-            return true;
-        }
+    if cur_gen != 0
+        && !super::super::real::has_vram_wait_failed(queue_key)
+        && is_queue_synced_fast(queue_key, cur_gen)
+    {
+        return true;
     }
     before_execute(queue)
 }
@@ -2334,11 +2479,55 @@ pub(in crate::hle::d3d12x) unsafe fn before_execute_for_upload(queue: &ID3D12Com
 /// device remains `compaction_sync_unordered` or `native_queue_wait` fails.
 pub(in crate::hle::d3d12x) unsafe fn before_execute(queue: &ID3D12CommandQueue) -> bool {
     super::super::real::register_vram_submit_verifier(verify_pages_ordered_for_submit_raw);
+    let queue_key = queue.as_raw() as usize;
+    let cur_gen = current_submit_work_gen();
+    let hard = local_budget::hard_reclaim_active() || local_budget::local_pressure_active();
+    let over_local =
+        local_budget::local_over_budget_active() || local_budget::local_pressure_active();
+    let dmem = super::super::governor::level();
+    let slack_hint = BEFORE_EXECUTE_SLACK_HINT.load(std::sync::atomic::Ordering::Relaxed);
+    let maint_interval_ms = before_execute_maint_interval_ms(
+        hard || dmem >= super::super::governor::Level::Hard,
+        over_local || dmem >= super::super::governor::Level::Soft,
+        slack_hint,
+    );
+    let now_ms = before_execute_clock_ms();
+    let last_maint = LAST_BEFORE_EXECUTE_MAINT_MS.load(std::sync::atomic::Ordering::Relaxed);
+    let maint_due = last_maint == 0 || now_ms.saturating_sub(last_maint) >= maint_interval_ms;
+    let held_unmaps = HELD_UNMAPS_COUNT.load(std::sync::atomic::Ordering::Acquire);
+    let retiring_batches = RETIRING_BATCHES.load(std::sync::atomic::Ordering::Acquire);
+    let wait_failed = super::super::real::has_vram_wait_failed(queue_key);
+    let fast_eligible = can_fast_path_before_execute(
+        cur_gen,
+        true,
+        wait_failed,
+        held_unmaps,
+        retiring_batches,
+        maint_due,
+    );
+    if fast_eligible && is_queue_synced_fast(queue_key, cur_gen) {
+        // Advance the compaction submission handoff epoch so any concurrent compaction pre-copy
+        // drain snapshot still aborts fail-closed even when a caller invokes `before_execute`
+        // outside `GuardedTitleSubmission`.
+        let _ = super::super::real::VRAM_COMPACTION_HANDOFF_GATE.note_before_execute();
+        if before_execute_timing_active() {
+            record_before_execute_timing(BeforeExecuteTiming {
+                calls: 1,
+                device_cache_hits: 1,
+                ..Default::default()
+            });
+        }
+        return true;
+    }
+
     let measure = before_execute_timing_active();
     let mut measured = BeforeExecuteTiming { calls: measure as usize, ..Default::default() };
     let gate_started = measure.then(std::time::Instant::now);
-    let queue_key = queue.as_raw() as usize;
+    let wait_gate_epoch = WAIT_GATES_EPOCH.load(std::sync::atomic::Ordering::Acquire);
     let wait_gate = wait_gates().lock().unwrap().entry(queue_key).or_default().clone();
+    if WAIT_GATES_EPOCH.load(std::sync::atomic::Ordering::Acquire) == wait_gate_epoch {
+        TL_WAIT_GATE.with(|c| c.borrow_mut().insert(wait_gate_epoch, queue_key, &wait_gate));
+    }
     let _queue_serial = wait_gate.serial.lock().unwrap();
     if let Some(started) = gate_started {
         measured.gate_wait = started.elapsed();
@@ -2375,16 +2564,13 @@ pub(in crate::hle::d3d12x) unsafe fn before_execute(queue: &ID3D12CommandQueue) 
     if let Some(started) = poll_started {
         measured.unmap_poll = started.elapsed();
     }
-    let hard = local_budget::hard_reclaim_active() || local_budget::local_pressure_active();
-    let over_local =
-        local_budget::local_over_budget_active() || local_budget::local_pressure_active();
-    let dmem = super::super::governor::level();
     let mut policy = periodic_reclaim_policy_for(
         hard || dmem >= super::super::governor::Level::Hard,
         over_local || dmem >= super::super::governor::Level::Soft,
         keep_spare_pools(),
     );
     let mut slack_async_reclaim_bytes = 0u64;
+    let mut saw_slack_excess = false;
     let mut synced_gen = 0u64;
     let mut sync_unordered = false;
     let mut do_reclaim = false;
@@ -2438,6 +2624,7 @@ pub(in crate::hle::d3d12x) unsafe fn before_execute(queue: &ID3D12CommandQueue) 
                     }
                 }
                 let slack_excess = pages.target_slack_excess_bytes();
+                saw_slack_excess = slack_excess > 0;
                 if slack_excess > 0 {
                     policy = periodic_reclaim_policy_with_slack(
                         hard || dmem >= super::super::governor::Level::Hard,
@@ -2530,6 +2717,7 @@ pub(in crate::hle::d3d12x) unsafe fn before_execute(queue: &ID3D12CommandQueue) 
                     }
                 }
                 let slack_excess = pages.target_slack_excess_bytes();
+                saw_slack_excess = slack_excess > 0;
                 if slack_excess > 0 {
                     policy = periodic_reclaim_policy_with_slack(
                         hard || dmem >= super::super::governor::Level::Hard,
@@ -2685,6 +2873,10 @@ pub(in crate::hle::d3d12x) unsafe fn before_execute(queue: &ID3D12CommandQueue) 
         local_budget::request_async_reclaim(dev, slack_async_reclaim_bytes, false);
     }
     super::super::console_heap::sweep_retained_in_flight_fences();
+    BEFORE_EXECUTE_SLACK_HINT.store(saw_slack_excess, std::sync::atomic::Ordering::Relaxed);
+    if wait_ok {
+        LAST_BEFORE_EXECUTE_MAINT_MS.store(before_execute_clock_ms(), std::sync::atomic::Ordering::Relaxed);
+    }
     if let Some(started) = retirement_started {
         measured.retirement = started.elapsed();
         measured.retirement_passes = retire as usize;
@@ -3139,5 +3331,38 @@ mod reclaim_policy_tests {
         drop(_budget);
         drop(_hook);
         local_budget::reset_global_tracker_for_test();
+    }
+
+    #[test]
+    fn before_execute_fast_path_guard_enforces_gen_unmaps_retiring_wait_fail_and_maint_cadence() {
+        // Healthy vs pressure/slack maintenance cadences.
+        assert_eq!(before_execute_maint_interval_ms(false, false, false), BEFORE_EXECUTE_MAINT_HEALTHY_MS);
+        assert_eq!(before_execute_maint_interval_ms(true, false, false), BEFORE_EXECUTE_MAINT_PRESSURE_MS);
+        assert_eq!(before_execute_maint_interval_ms(false, true, false), BEFORE_EXECUTE_MAINT_PRESSURE_MS);
+        assert_eq!(before_execute_maint_interval_ms(false, false, true), BEFORE_EXECUTE_MAINT_PRESSURE_MS);
+
+        // Fast-path requires ALL guards clean simultaneously.
+        assert!(can_fast_path_before_execute(5, true, false, 0, 0, false));
+        // Unordered compaction sync (`cur_gen == 0`) blocks fast path.
+        assert!(!can_fast_path_before_execute(0, true, false, 0, 0, false));
+        // Unsynced queue blocks fast path.
+        assert!(!can_fast_path_before_execute(5, false, false, 0, 0, false));
+        // Prior wait failure blocks fast path.
+        assert!(!can_fast_path_before_execute(5, true, true, 0, 0, false));
+        // Any pending `HeldUnmap` blocks fast path.
+        assert!(!can_fast_path_before_execute(5, true, false, 1, 0, false));
+        // Any pending `RETIRING_BATCHES` blocks fast path.
+        assert!(!can_fast_path_before_execute(5, true, false, 0, 1, false));
+        // Periodic maintenance due blocks fast path so reclaim & fence sweeps run on schedule.
+        assert!(!can_fast_path_before_execute(5, true, false, 0, 0, true));
+
+        // `remove_wait_gate` must bump `WAIT_GATES_EPOCH` so thread-local weak caches invalidate
+        // immediately on queue address reuse.
+        let gates = Mutex::new(HashMap::<usize, Arc<BeforeExecuteQueue<u32>>>::new());
+        let gate = Arc::new(BeforeExecuteQueue::<u32>::default());
+        gates.lock().unwrap().insert(0x4242, gate);
+        let epoch_before = WAIT_GATES_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+        assert!(remove_wait_gate(&gates, 0x4242).is_some());
+        assert!(WAIT_GATES_EPOCH.load(std::sync::atomic::Ordering::Acquire) > epoch_before);
     }
 }

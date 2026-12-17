@@ -313,17 +313,37 @@ unsafe fn refresh_parts(
     // that show it: the textures read through their pages find it by their own range (sparse had
     // the real addresses above)
     let t_mirrors = sample.is_some().then(std::time::Instant::now);
-    let dirty_len = if crate::hle::kernelx::mirrors::any_mapped() {
+    let dirty_len = if dirty_len > 0 && crate::hle::kernelx::mirrors::any_mapped() {
         DIRTY_BUF.with(|dcell| {
             let mut dirty = dcell.borrow_mut();
-            TWINS_BUF.with(|tcell| {
-                let mut twins = tcell.borrow_mut();
-                twins.clear();
-                crate::hle::kernelx::mirrors::views_of_written(&dirty, &mut twins);
-                dirty.extend_from_slice(&twins);
-            });
-            dirty.sort_unstable();
-            dirty.dedup();
+            let may_hit_mirror = if !crate::hle::kernelx::mirrors::any_pairs() {
+                let place_spans = cached_mirror_place_spans();
+                dirty_overlaps_spans(&dirty, page as usize, &place_spans)
+            } else {
+                let dirty_lo = dirty[0];
+                let dirty_hi = dirty[dirty.len() - 1].saturating_add(page as usize);
+                crate::hle::kernelx::mirrors::blocks_scoped_barrier(
+                    dirty_lo,
+                    dirty_hi.saturating_sub(dirty_lo),
+                )
+            };
+            if may_hit_mirror {
+                let added_twins = TWINS_BUF.with(|tcell| {
+                    let mut twins = tcell.borrow_mut();
+                    twins.clear();
+                    crate::hle::kernelx::mirrors::views_of_written(&dirty, &mut twins);
+                    if twins.is_empty() {
+                        false
+                    } else {
+                        dirty.extend_from_slice(&twins);
+                        true
+                    }
+                });
+                if added_twins {
+                    dirty.sort_unstable();
+                    dirty.dedup();
+                }
+            }
             dirty.len()
         })
     } else {
@@ -341,8 +361,22 @@ unsafe fn refresh_parts(
     if let (Some(sample), Some(t_sr)) = (sample.as_deref_mut(), t_stream_recheck) {
         super::super::sparse::note_look_recheck_ranges(sample, t_sr.elapsed());
     }
-    if dirty_len == 0 && PENDING.load(Ordering::Relaxed) == 0 && AGAIN.lock().unwrap().is_empty() {
-        return (super::super::sparse::PreparationOutcome::Ready, tracked_guard);
+    let has_pending = PENDING.load(Ordering::Acquire) != 0;
+    if !has_pending {
+        let dirty_domains = if dirty_len > 0 {
+            let tex_spans = cached_texture_spans();
+            let hits_tex = DIRTY_BUF.with(|dcell| {
+                dirty_overlaps_spans(&dcell.borrow(), page as usize, &tex_spans)
+            });
+            if hits_tex { WATCH_DOMAIN_TEXTURE } else { 0 }
+        } else {
+            0
+        };
+        if (dirty_domains & WATCH_DOMAIN_TEXTURE) == 0
+            && should_skip_texture_selection(dirty_domains, false, !AGAIN.lock().unwrap().is_empty())
+        {
+            return (super::super::sparse::PreparationOutcome::Ready, tracked_guard);
+        }
     }
     // Bounded 120 s stall-hold guard that only engages if this refresh/upload batch runs
     // >= 250 ms; clean frames exit above and short upload passes never pause title Sleep.

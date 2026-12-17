@@ -95,6 +95,141 @@ fn dirty_pages_to_rel_ranges(src: usize, size: usize, page_size: usize, pages: &
     out
 }
 
+/// Compute the exact 4 KiB page-aligned bounding span `(watch_base, watch_len)` covering EVERY
+/// source byte read/copied by `texture_upload::fill_hashed` for `(src, size, tex, changed,
+/// mapped_levels)`.
+///
+/// Preserves 100% neighbor-ABA soundness (every dirty page AND every committed 64 KiB tiled-block
+/// neighbor read alongside it falls inside `[watch_base, watch_base + watch_len)`), while skipping
+/// untouched mips, blocks, and array slices outside the copied span. Returns `None` when zero
+/// source bytes were copied, and fails closed to the full texture extent `[src, src + size)` for
+/// whole uploads (`changed.is_none()`), 3D volumes (`depth > 0`), or missing texel metadata.
+pub(super) fn aba_watch_span(
+    src: usize,
+    size: usize,
+    tex: &xg::Texture,
+    changed: Option<&[(usize, usize)]>,
+    mapped_levels: Option<u64>,
+) -> Option<(usize, usize)> {
+    const PAGE: usize = 0x1000;
+    if size == 0 {
+        return None;
+    }
+    let full = || {
+        let lo = src & !(PAGE - 1);
+        let hi = src.checked_add(size)?.checked_next_multiple_of(PAGE)?;
+        (lo < hi).then_some((lo, hi - lo))
+    };
+    let Some(changed_ranges) = changed else {
+        return full();
+    };
+    if changed_ranges.is_empty() || mapped_levels == Some(0) {
+        return None;
+    }
+    let Some(s) = tex.texels() else {
+        return full();
+    };
+    if s.depth > 0 {
+        return full();
+    }
+    let c = &s.chain;
+    let array = s.array as usize;
+    let total_chain = c.slice_bytes.saturating_mul(array);
+    if c.slice_bytes == 0 || total_chain == 0 {
+        return full();
+    }
+    let mut min_off = usize::MAX;
+    let mut max_off = 0usize;
+    let mut slice_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut part_spans: Vec<(usize, usize, usize)> = Vec::new();
+    let mut part_rects: Vec<(usize, crate::gpu::tiling::Rect)> = Vec::new();
+
+    let mut record_slice = |slice: usize,
+                            slice_ranges: &[(usize, usize)],
+                            part_spans: &mut Vec<(usize, usize, usize)>,
+                            part_rects: &mut Vec<(usize, crate::gpu::tiling::Rect)>| {
+        c.parts_with_scratch(slice_ranges, part_spans, part_rects);
+        let slice_base = slice.saturating_mul(c.slice_bytes);
+        for &(level, rect) in part_rects.iter() {
+            if let Some(mask) = mapped_levels {
+                if level >= 64 || (mask & (1u64 << level)) == 0 {
+                    continue;
+                }
+            }
+            let l = &c.levels[level];
+            let (lo, hi) = if l.tail.is_some() {
+                (slice_base, slice_base.saturating_add(c.layout.block_bytes))
+            } else if c.layout.mode == 0 && c.layout.base_xor == 0 && l.origin == (0, 0) {
+                let stride = l.pitch << c.layout.elem_log2;
+                let x_off = rect.x0 << c.layout.elem_log2;
+                let lo = slice_base
+                    .saturating_add(l.offset)
+                    .saturating_add(rect.y0.saturating_mul(stride))
+                    .saturating_add(x_off);
+                let hi = slice_base
+                    .saturating_add(l.offset)
+                    .saturating_add(rect.y1.saturating_mul(stride));
+                (lo, hi)
+            } else {
+                let (rows, cols) = c.blocks_of(level, rect);
+                if rows.is_empty() || cols.is_empty() {
+                    continue;
+                }
+                let first_off = c.block_at(level, cols.start, rows.start);
+                let last_off = c.block_at(level, cols.end - 1, rows.end - 1);
+                (
+                    slice_base.saturating_add(first_off),
+                    slice_base
+                        .saturating_add(last_off)
+                        .saturating_add(c.layout.block_bytes),
+                )
+            };
+            let lo = lo.min(size);
+            let hi = hi.min(size);
+            if lo < hi {
+                min_off = min_off.min(lo);
+                max_off = max_off.max(hi);
+            }
+        }
+    };
+
+    let mut slice = 0usize;
+    for &(from, to) in changed_ranges {
+        let (mut from, to) = (from, to.min(total_chain));
+        while from < to {
+            let of = from / c.slice_bytes;
+            if of != slice && !slice_ranges.is_empty() {
+                record_slice(slice, &slice_ranges, &mut part_spans, &mut part_rects);
+                slice_ranges.clear();
+            }
+            slice = of;
+            let end = to.min((of + 1) * c.slice_bytes);
+            slice_ranges.push((from - of * c.slice_bytes, end - of * c.slice_bytes));
+            from = end;
+        }
+    }
+    if !slice_ranges.is_empty() {
+        record_slice(slice, &slice_ranges, &mut part_spans, &mut part_rects);
+    }
+    if min_off >= max_off {
+        return None;
+    }
+    let Some(abs_lo) = src.checked_add(min_off) else {
+        return full();
+    };
+    let Some(abs_hi_raw) = src.checked_add(max_off) else {
+        return full();
+    };
+    let watch_lo = abs_lo & !(PAGE - 1);
+    let Some(watch_hi) = abs_hi_raw
+        .min(src.saturating_add(size))
+        .checked_next_multiple_of(PAGE)
+    else {
+        return full();
+    };
+    (watch_lo < watch_hi).then_some((watch_lo, watch_hi - watch_lo))
+}
+
 /// Collect any sub-spans of `[start, end)` not covered by sorted, disjoint `scanned` `(base, size)`
 /// runs so `upload_all_with_scanned` never queries `written_pages` for spans just scanned & reset
 /// atomically in this look pass. Returns empty with zero heap allocation when fully covered.
@@ -343,8 +478,7 @@ pub(super) unsafe fn upload_all_with_scanned(
                         }
                         let size = d.tex.size() as usize;
                         let (from, to) = (dirty.partition_point(|&p| p + page <= d.src), dirty.partition_point(|&p| p < d.src + size));
-                        to > from
-                            && g.as_ref().is_some_and(|h| (d.src & !(HOT_BLOCK - 1)..d.src + size).step_by(HOT_BLOCK).all(|b| h.hot.contains_key(&b)))
+                        to > from && g.as_ref().is_some_and(|h| range_all_hot_in(h, d.src, size))
                     })
                     .collect()
             })
@@ -516,6 +650,7 @@ pub(super) unsafe fn upload_all_with_scanned(
         let mut placeholders: Vec<ID3D12Resource> = Vec::new();
         let (mut items, mut known): (Vec<texture_upload::Item>, Vec<texture_upload::Known>) = (Vec::new(), Vec::new());
         let mut hashes_fresh: Vec<bool> = Vec::new();
+        let mut cool_eligible: Vec<bool> = Vec::new();
         let mut planned: Vec<PlannedUploadItem> = Vec::new();
         let mut title_keys: Vec<usize> = Vec::new();
         let mut generations: Vec<u64> = Vec::new();
@@ -688,6 +823,20 @@ pub(super) unsafe fn upload_all_with_scanned(
                 && fully_reset
                 && super::look_ahead().is_none()
                 && n >= 4 * PAGE;
+            let all_levels_mapped = match mapped_levels {
+                None => true,
+                Some(mask) => {
+                    let count = d.tex.texels().map_or(0, |s| s.chain.levels.len() as u32);
+                    count > 0 && (0..count).all(|l| l < 64 && (mask & (1u64 << l)) != 0)
+                }
+            };
+            let item_cool_eligible = hot_looks()
+                && reported
+                && !d.target
+                && d.pages.is_none()
+                && changed.is_none()
+                && size >= HOT_SUBBLOCK
+                && all_levels_mapped;
             title_keys.push(title_key);
             generations.push(d.generation);
             planned.push(PlannedUploadItem {
@@ -698,6 +847,7 @@ pub(super) unsafe fn upload_all_with_scanned(
                 suppressed_gpu_written: false,
             });
             hashes_fresh.push(item_hashes_fresh);
+            cool_eligible.push(item_cool_eligible);
             items.push(texture_upload::Item { res: upload_res, src: d.src, tex: d.tex, states: d.states, changed, known: Some(Arc::clone(&d.known)), pages: d.pages, mapped_levels });
             known.push(d.known);
         }
@@ -734,25 +884,35 @@ pub(super) unsafe fn upload_all_with_scanned(
             Ok((failed, bytes, to)) => {
                 // Post-fill ABA guard: for any `hashes_fresh` item whose copied pages (dirty and
                 // clean 64 KiB block neighbors alike) skipped re-hashing inside `fill`, run one
-                // non-reset `GetWriteWatch(0)` over the ENTIRE texture extent `[it.src, it.src + size)`
-                // so any page concurrently dirtied during `changed() -> fill()` is invalidated in
-                // `known` (and fail closed if `GetWriteWatch(0)` fails).
+                // non-reset `GetWriteWatch(0)` over the exact bounding span `[watch_base,
+                // watch_base + watch_len)` covering ALL pages actually read/copied for this upload
+                // (skipping untouched mips/blocks/slices outside the copied span) so any page
+                // concurrently dirtied during `changed() -> fill()` is invalidated in `known`
+                // (and fail closed if `GetWriteWatch(0)` fails).
                 for (k, it) in items.iter().enumerate() {
                     if hashes_fresh[k]
                         && !planned[k].suppressed_gpu_written
                         && !failed.iter().any(|f| f.0 == k)
                     {
                         let size = it.tex.size() as usize;
-                        match written_pages_checked(it.src, size) {
-                            Some((dirtied, page_size)) if !dirtied.is_empty() => {
-                                let ranges = dirty_pages_to_rel_ranges(it.src, size, page_size, &dirtied);
-                                if !ranges.is_empty() {
-                                    texture_upload::not_known(&known[k], it.src, Some(&ranges));
+                        if let Some((watch_base, watch_len)) = aba_watch_span(
+                            it.src,
+                            size,
+                            &it.tex,
+                            it.changed.as_deref(),
+                            it.mapped_levels,
+                        ) {
+                            match written_pages_checked(watch_base, watch_len) {
+                                Some((dirtied, page_size)) if !dirtied.is_empty() => {
+                                    let ranges = dirty_pages_to_rel_ranges(it.src, size, page_size, &dirtied);
+                                    if !ranges.is_empty() {
+                                        texture_upload::not_known(&known[k], it.src, Some(&ranges));
+                                    }
                                 }
-                            }
-                            Some(_) => {}
-                            None => {
-                                texture_upload::not_known(&known[k], it.src, None);
+                                Some(_) => {}
+                                None => {
+                                    texture_upload::not_known(&known[k], it.src, None);
+                                }
                             }
                         }
                     }
@@ -796,6 +956,7 @@ pub(super) unsafe fn upload_all_with_scanned(
                         &failed_indices,
                     );
                 }
+                let mut to_cool: Vec<(usize, usize)> = Vec::new();
                 if let Some(to) = to {
                     let waited = match cached_waited_q {
                         Some((d, w)) if d == device => w,
@@ -813,6 +974,8 @@ pub(super) unsafe fn upload_all_with_scanned(
                         // (UCL's own queue waits for none of the title's)
                         if texture_upload::sent(&known[k], it.changed.as_deref(), &to, if to.queue == waited { 0 } else { waited }) {
                             AGAIN.lock().unwrap().insert(title_keys[k]);
+                        } else if cool_eligible[k] {
+                            to_cool.push((it.src, it.tex.size() as usize));
                         }
                     }
                     // Batches returning `to == None` submitted no GPU copies (`pieces.is_empty()`),
@@ -823,6 +986,14 @@ pub(super) unsafe fn upload_all_with_scanned(
                             if !planned[idx].suppressed_gpu_written && !failed.iter().any(|f| f.0 == idx) {
                                 t.record_fallback_upload(res_raw, generation, sent_bytes, nonzero);
                             }
+                        }
+                    }
+                }
+                if !to_cool.is_empty() {
+                    let sparse_spans = cached_sparse_spans();
+                    for (c_src, c_size) in to_cool {
+                        if !crate::hle::kernelx::mirrors::blocks_scoped_barrier(c_src, c_size) {
+                            cool_after_clean_upload(c_src, c_size, &[&sparse_spans]);
                         }
                     }
                 }
@@ -958,4 +1129,88 @@ pub unsafe fn upload_and_wait(dev: &ID3D12Device, queue: &ID3D12CommandQueue, re
     texture::wait(dev, queue)?;
     job.into_iter().for_each(texture_upload::give_back);
     failed.into_iter().next().map_or(Ok(()), |(_, e)| Err(e))
+}
+
+#[cfg(test)]
+mod aba_span_tests {
+    use super::*;
+
+    #[test]
+    fn aba_watch_span_narrows_to_copied_blocks_while_covering_all_64k_neighbors_and_failing_closed() {
+        const PAGE: usize = 0x1000;
+        let src = 0x5_0000_0000usize;
+
+        // 1. 256x256 R8G8B8A8_UNORM (format 28), 1 mip, 64 KiB tiled (layout 0x109): 4 blocks (256 KiB),
+        //    matching `texture_upload/tests.rs`'s neighbor-ABA layout.
+        //    Dirtying page 0 (`0..4 KiB`) copies the entire 64 KiB block 0 (`0..64 KiB`, covering
+        //    neighbor page 1 at `4..8 KiB` for neighbor-ABA soundness) while skipping blocks 1..3!
+        let desc_2d = super::super::tests::console_desc(3, 256, 256, 1, 1, 28, 0x109);
+        let tex_2d = xg::Texture::new(&desc_2d).expect("2D tiled texture");
+        let size_2d = tex_2d.size() as usize;
+        assert_eq!(size_2d, 4 * 0x1_0000);
+        assert_eq!(
+            aba_watch_span(src, size_2d, &tex_2d, Some(&[(0, PAGE)]), None),
+            Some((src, 0x1_0000)),
+            "single dirty page must expand to full 64 KiB block covering neighbor page B while skipping blocks 1..3"
+        );
+        // Dirtying 1 page in block 2 (`0x2_0000..0x2_1000`) covers ONLY `[src + 0x2_0000, +64 KiB)`.
+        assert_eq!(
+            aba_watch_span(src, size_2d, &tex_2d, Some(&[(0x2_0000, 0x2_1000)]), None),
+            Some((src + 0x2_0000, 0x1_0000))
+        );
+        // Whole upload (`changed == None`) fails closed to full texture extent.
+        assert_eq!(
+            aba_watch_span(src, size_2d, &tex_2d, None, None),
+            Some((src, size_2d))
+        );
+        // Unmapped level mask (`Some(0)`) copies nothing -> skips `GetWriteWatch(0)` completely.
+        assert_eq!(
+            aba_watch_span(src, size_2d, &tex_2d, Some(&[(0, PAGE)]), Some(0)),
+            None
+        );
+
+        // 2. Multi-mip 2048x1024 BC7 (format 98, 12 mips, 64 KiB tiled layout 0x11B): dirtying one
+        //    page near the end of mip 0 covers only its 64 KiB block, excluding all fine mips/tail
+        //    and earlier mip-0 blocks.
+        let desc_mip = super::super::tests::console_desc(3, 2048, 1024, 1, 12, 98, 0x11B);
+        let tex_mip = xg::Texture::new(&desc_mip).expect("multi-mip BC7 texture");
+        let size_mip = tex_mip.size() as usize;
+        assert!(size_mip >= 2 << 20);
+        let mip0_tail_off = size_mip - 0x1_0000;
+        let span_mip = aba_watch_span(
+            src,
+            size_mip,
+            &tex_mip,
+            Some(&[(mip0_tail_off, mip0_tail_off + PAGE)]),
+            None,
+        )
+        .expect("single dirty mip-0 block span");
+        assert!(span_mip.0 >= src + mip0_tail_off && span_mip.0 < src + size_mip);
+        assert!(
+            span_mip.1 <= 0x1_0000,
+            "narrowed multi-mip ABA span ({:#x}) must cover only the touched 64 KiB block, not the whole {:#x} texture",
+            span_mip.1,
+            size_mip
+        );
+        // Filtering out mip 0 via `mapped_levels` excludes that dirty mip-0 block cleanly.
+        assert_eq!(
+            aba_watch_span(
+                src,
+                size_mip,
+                &tex_mip,
+                Some(&[(mip0_tail_off, mip0_tail_off + PAGE)]),
+                Some(!1u64),
+            ),
+            None
+        );
+
+        // 3. 3D volume texture (`dim = 4`, `depth > 0`): always fails closed to full `[src, src + size)`.
+        let desc_3d = super::super::tests::console_desc(4, 40, 24, 6, 3, 28, 0x105);
+        let tex_3d = xg::Texture::new(&desc_3d).expect("3D volume texture");
+        let size_3d = tex_3d.size() as usize;
+        assert_eq!(
+            aba_watch_span(src, size_3d, &tex_3d, Some(&[(0, PAGE)]), None),
+            Some((src, size_3d.next_multiple_of(PAGE)))
+        );
+    }
 }

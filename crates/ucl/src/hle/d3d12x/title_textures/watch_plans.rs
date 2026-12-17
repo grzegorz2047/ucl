@@ -1,4 +1,188 @@
-//! Which ranges of a texture are watched, with small gaps closed.
+//! Which ranges of a texture are watched, with small gaps closed, plus domain-tagged span
+//! caches (`SPARSE | TEXTURE | MIRROR`) so per-submit refresh passes skip untouched subsystems.
+use super::*;
+
+/// Domain bitflags describing which tracked watch subsystems overlap a dirty page set.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) const WATCH_DOMAIN_SPARSE: u8 = 1 << 0;
+pub(super) const WATCH_DOMAIN_TEXTURE: u8 = 1 << 1;
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) const WATCH_DOMAIN_MIRROR: u8 = 1 << 2;
+
+/// Pure decision predicate for skipping `TEXTURES.lock()` and `touched_by_into` in
+/// `refresh_parts`: safe only when zero dirty pages overlap any active texture coarse span AND
+/// neither `PENDING` nor `AGAIN` has queued texture work.
+#[inline]
+pub(super) const fn should_skip_texture_selection(
+    dirty_domains: u8,
+    has_pending: bool,
+    has_again: bool,
+) -> bool {
+    !has_pending && !has_again && (dirty_domains & WATCH_DOMAIN_TEXTURE) == 0
+}
+
+/// Cached per-domain sorted, disjoint half-open `[start, end)` spans keyed independently by
+/// `COARSE_GEN`, `mirrors::shown_gen()`, and `sparse::mapped_gen()`.
+#[derive(Default)]
+struct DomainWatchCache {
+    tex: Option<(u64, Arc<Vec<(usize, usize)>>)>,
+    mirror_place: Option<(u64, Arc<Vec<(usize, usize)>>)>,
+    sparse: Option<(u64, Arc<Vec<(usize, usize)>>)>,
+}
+
+static DOMAIN_WATCH_CACHE: Mutex<DomainWatchCache> = Mutex::new(DomainWatchCache {
+    tex: None,
+    mirror_place: None,
+    sparse: None,
+});
+
+/// Snapshot of sorted, disjoint half-open `[start, end)` 2 MiB coarse spans covering every active
+/// CPU-backed texture's source (`Table::coarse ∪ Table::view_coarse ∪ Table::gpu_view_coarse`),
+/// cached by `COARSE_GEN` so steady-state submits never acquire `TEXTURES.lock()`.
+pub(super) fn cached_texture_spans() -> Arc<Vec<(usize, usize)>> {
+    if CPU_TEXTURES_LEN.load(Ordering::Acquire) == 0 {
+        static EMPTY: std::sync::OnceLock<Arc<Vec<(usize, usize)>>> = std::sync::OnceLock::new();
+        return Arc::clone(EMPTY.get_or_init(|| Arc::new(Vec::new())));
+    }
+    let cur_gen = COARSE_GEN.load(Ordering::Acquire);
+    if let Some(hit) = DOMAIN_WATCH_CACHE
+        .lock()
+        .unwrap()
+        .tex
+        .as_ref()
+        .filter(|(g, _)| *g == cur_gen)
+        .map(|(_, s)| Arc::clone(s))
+    {
+        return hit;
+    }
+    let (mut blocks, gen_under_lock) = {
+        let t = TEXTURES.lock().unwrap();
+        let g = COARSE_GEN.load(Ordering::Acquire);
+        let mut blocks: Vec<usize> =
+            Vec::with_capacity(t.coarse.len() + t.view_coarse.len() + t.gpu_view_coarse.len());
+        blocks.extend(t.coarse.keys().copied());
+        blocks.extend(t.view_coarse.keys().copied());
+        blocks.extend(t.gpu_view_coarse.keys().copied());
+        (blocks, g)
+    };
+    blocks.sort_unstable();
+    blocks.dedup();
+    let merged = Arc::new(merge_touching_spans(
+        blocks
+            .into_iter()
+            .map(|b| (b << SRC_COARSE_SHIFT, (b + 1) << SRC_COARSE_SHIFT)),
+    ));
+    let mut cache = DOMAIN_WATCH_CACHE.lock().unwrap();
+    if cache.tex.as_ref().is_none_or(|(g, _)| *g < gen_under_lock) {
+        cache.tex = Some((gen_under_lock, Arc::clone(&merged)));
+    }
+    merged
+}
+
+/// Snapshot of sorted, disjoint half-open `[start, end)` 2 MiB mirror place spans
+/// (`mirrors::shown_blocks()`), cached by `mirrors::shown_gen()`.
+pub(super) fn cached_mirror_place_spans() -> Arc<Vec<(usize, usize)>> {
+    if !crate::hle::kernelx::mirrors::any_mapped() {
+        static EMPTY: std::sync::OnceLock<Arc<Vec<(usize, usize)>>> = std::sync::OnceLock::new();
+        return Arc::clone(EMPTY.get_or_init(|| Arc::new(Vec::new())));
+    }
+    let cur_gen = crate::hle::kernelx::mirrors::shown_gen();
+    if let Some(hit) = DOMAIN_WATCH_CACHE
+        .lock()
+        .unwrap()
+        .mirror_place
+        .as_ref()
+        .filter(|(g, _)| *g == cur_gen)
+        .map(|(_, s)| Arc::clone(s))
+    {
+        return hit;
+    }
+    let merged = Arc::new(merge_touching_spans(
+        crate::hle::kernelx::mirrors::shown_blocks(),
+    ));
+    let mut cache = DOMAIN_WATCH_CACHE.lock().unwrap();
+    if cache.mirror_place.as_ref().is_none_or(|(g, _)| *g < cur_gen) {
+        cache.mirror_place = Some((cur_gen, Arc::clone(&merged)));
+    }
+    merged
+}
+
+/// Snapshot of sorted, disjoint half-open `[start, end)` mapped sparse CPU spans
+/// (`sparse::mapped_ranges()`), cached by `sparse::mapped_gen()`. Used by clean-upload cooling
+/// to ensure blocks overlapping sparse buffers are never cooled.
+pub(super) fn cached_sparse_spans() -> Arc<Vec<(usize, usize)>> {
+    let cur_gen = super::super::sparse::mapped_gen();
+    if let Some(hit) = DOMAIN_WATCH_CACHE
+        .lock()
+        .unwrap()
+        .sparse
+        .as_ref()
+        .filter(|(g, _)| *g == cur_gen)
+        .map(|(_, s)| Arc::clone(s))
+    {
+        return hit;
+    }
+    let merged = Arc::new(merge_touching_spans(super::super::sparse::mapped_ranges()));
+    let mut cache = DOMAIN_WATCH_CACHE.lock().unwrap();
+    if cache.sparse.as_ref().is_none_or(|(g, _)| *g < cur_gen) {
+        cache.sparse = Some((cur_gen, Arc::clone(&merged)));
+    }
+    merged
+}
+
+/// Whether any dirty page `[p, p + page)` in sorted `dirty` overlaps any half-open interval
+/// `[start, end)` in sorted, disjoint `spans`. Runs in O(1) on bounding-box mismatch and
+/// galloping binary search otherwise, with zero heap allocations.
+pub(super) fn dirty_overlaps_spans(dirty: &[usize], page: usize, spans: &[(usize, usize)]) -> bool {
+    if dirty.is_empty() || spans.is_empty() || page == 0 {
+        return false;
+    }
+    let dirty_first = dirty[0];
+    let dirty_last_end = dirty[dirty.len() - 1].saturating_add(page);
+    let span_first = spans[0].0;
+    let span_last_end = spans[spans.len() - 1].1;
+    if dirty_last_end <= span_first || span_last_end <= dirty_first {
+        return false;
+    }
+    let mut di = dirty.partition_point(|&p| p.saturating_add(page) <= span_first);
+    let mut si = spans.partition_point(|&(_, end)| end <= dirty_first);
+    while di < dirty.len() && si < spans.len() {
+        let p = dirty[di];
+        let p_end = p.saturating_add(page);
+        let (s_start, s_end) = spans[si];
+        if p_end <= s_start {
+            di += 1 + dirty[di + 1..].partition_point(|&q| q.saturating_add(page) <= s_start);
+        } else if s_end <= p {
+            si += 1 + spans[si + 1..].partition_point(|&(_, e)| e <= p);
+        } else {
+            return true;
+        }
+    }
+    false
+}
+
+/// Classify which watch domains (`WATCH_DOMAIN_SPARSE | WATCH_DOMAIN_TEXTURE | WATCH_DOMAIN_MIRROR`)
+/// are overlapped by sorted dirty pages `dirty` (`page` bytes each).
+#[cfg(test)]
+pub(super) fn classify_dirty_domains(
+    dirty: &[usize],
+    page: usize,
+    sparse_spans: &[(usize, usize)],
+    tex_spans: &[(usize, usize)],
+    mirror_spans: &[(usize, usize)],
+) -> u8 {
+    let mut mask = 0u8;
+    if dirty_overlaps_spans(dirty, page, sparse_spans) {
+        mask |= WATCH_DOMAIN_SPARSE;
+    }
+    if dirty_overlaps_spans(dirty, page, tex_spans) {
+        mask |= WATCH_DOMAIN_TEXTURE;
+    }
+    if dirty_overlaps_spans(dirty, page, mirror_spans) {
+        mask |= WATCH_DOMAIN_MIRROR;
+    }
+    mask
+}
 
 /// Ranges closer than this are scanned as one. A write-watch call costs ~3.5 µs however little it
 /// covers, while 2 GiB of committed pages took 0.8–1.3 ms on Windows 11: an extra call breaks even
@@ -306,5 +490,37 @@ mod watch_gap_tests {
 
         // Disabled gap (0) preserves original ranges verbatim.
         assert_eq!(coalesce_ranges_in_allocs(&ranges, &allocs, 0), ranges.to_vec());
+    }
+
+    #[test]
+    fn dirty_overlaps_spans_and_domain_classification_skip_untouched_subsystems() {
+        let page = 0x1000usize;
+        let m = 1usize << 20;
+        let sparse_spans = [(0x100 * m, 0x104 * m), (0x120 * m, 0x122 * m)];
+        let tex_spans = [(0x200 * m, 0x208 * m), (0x240 * m, 0x242 * m)];
+        let mirror_spans = [(0x300 * m, 0x302 * m)];
+
+        // Empty dirty or empty spans -> zero domains touched.
+        assert_eq!(classify_dirty_domains(&[], page, &sparse_spans, &tex_spans, &mirror_spans), 0);
+        assert!(!dirty_overlaps_spans(&[0x100 * m], page, &[]));
+
+        // Pure sparse dirty pages: only SPARSE bit set; TEXTURE & MIRROR skipped cleanly.
+        let sparse_only = [0x100 * m, 0x100 * m + page, 0x121 * m + 0xF000];
+        let sparse_mask = classify_dirty_domains(&sparse_only, page, &sparse_spans, &tex_spans, &mirror_spans);
+        assert_eq!(sparse_mask, WATCH_DOMAIN_SPARSE);
+        assert!(should_skip_texture_selection(sparse_mask, false, false));
+        assert!(!should_skip_texture_selection(sparse_mask, true, false));
+        assert!(!should_skip_texture_selection(sparse_mask, false, true));
+
+        // Exact half-open boundary checks: page ending right at span start or starting right at
+        // span end MUST NOT report overlap; page at span_end - page MUST report overlap.
+        assert!(!dirty_overlaps_spans(&[0x200 * m - page, 0x208 * m], page, &tex_spans));
+        assert!(dirty_overlaps_spans(&[0x200 * m - page, 0x208 * m - page], page, &tex_spans));
+
+        // Interleaved dirty pages skipping over gaps between spans: hits TEXTURE + MIRROR only.
+        let mixed = [0x050 * m, 0x150 * m, 0x241 * m, 0x301 * m, 0x400 * m];
+        let mixed_mask = classify_dirty_domains(&mixed, page, &sparse_spans, &tex_spans, &mirror_spans);
+        assert_eq!(mixed_mask, WATCH_DOMAIN_TEXTURE | WATCH_DOMAIN_MIRROR);
+        assert!(!should_skip_texture_selection(mixed_mask, false, false));
     }
 }

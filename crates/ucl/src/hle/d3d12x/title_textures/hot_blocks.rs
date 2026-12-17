@@ -26,18 +26,21 @@ pub(super) fn hot_looks_for(env: Option<&str>, under_wine: bool) -> bool {
     }
 }
 
-/// Base unit of hot-block tracking (`256 KiB`): 8x finer than 2 MiB so isolated 4 KiB writes do
-/// not keep 2 MiB of clean neighboring pages hot across looks, while still small enough to keep
-/// `HotBlocks::hot` compact. Every key stored in `HotBlocks::hot` represents `[b, b + HOT_BLOCK)`.
+/// Base unit of hot-block bucket storage (`256 KiB`). Every key stored in `HotBlocks::hot`
+/// represents `[b, b + HOT_BLOCK)`, subdivided into four 64 KiB [`HOT_SUBBLOCK`] slots inside
+/// `HotFrameMeta` so production scans operate at 64 KiB (`sparse::TILE`) granularity while keeping
+/// `HotBlocks::hot` compact.
 pub(super) const HOT_BLOCK: usize = 256 << 10;
+/// Runtime hot-tracking granularity (`64 KiB`, matching `sparse::TILE`): 4x finer than `HOT_BLOCK`
+/// so isolated 4 KiB writes keep only their touched 64 KiB tile hot instead of 256 KiB.
+pub(super) const HOT_SUBBLOCK: usize = 64 << 10;
+const SUBBLOCKS_PER_HOT_BLOCK: usize = HOT_BLOCK / HOT_SUBBLOCK;
+const ALL_SUBBLOCKS_MASK: u8 = (1u8 << SUBBLOCKS_PER_HOT_BLOCK) - 1;
 /// Maximum runtime hot-block promotion granularity (`2 MiB`) via `UCL_WATCH_HOT_BLOCK_KB`.
 pub(super) const MAX_HOT_BLOCK: usize = 2 << 20;
 
-/// Parse `UCL_WATCH_HOT_BLOCK_KB` into an active hot-block promotion granularity in bytes.
-/// Valid values are power-of-two KiB sizes clamped to `[HOT_BLOCK, MAX_HOT_BLOCK]`
-/// (`256`, `512`, `1024`, `2048` KiB; non-powers-of-two round up to the next power of two).
-/// Because `HotBlocks::hot` always stores `HOT_BLOCK`-sized (`256 KiB`) constituent entries,
-/// `cold_walk_ranges`, `mark_hot`, and `all_hot` remain 100% consistent at every override.
+/// Legacy parser for `UCL_WATCH_HOT_BLOCK_KB` at `HOT_BLOCK` floor (retained for unit tests).
+#[cfg(test)]
 pub(super) fn hot_block_bytes_for(env: Option<&str>) -> usize {
     let Some(kb) = env.and_then(|v| v.trim().parse::<usize>().ok()).filter(|&v| v > 0) else {
         return HOT_BLOCK;
@@ -52,48 +55,81 @@ pub(super) fn hot_block_bytes_for(env: Option<&str>) -> usize {
     bytes.next_power_of_two().clamp(HOT_BLOCK, MAX_HOT_BLOCK)
 }
 
-/// Active hot-block promotion granularity in bytes (`UCL_WATCH_HOT_BLOCK_KB`, default `256 KiB`).
+/// Parse `UCL_WATCH_HOT_BLOCK_KB` into an active runtime promotion granularity in bytes.
+/// Defaults to [`HOT_SUBBLOCK`] (`64 KiB`) and clamps power-of-two KiB sizes to
+/// `[HOT_SUBBLOCK, MAX_HOT_BLOCK]` (`64`, `128`, `256`, `512`, `1024`, `2048` KiB).
+pub(super) fn runtime_hot_block_bytes_for(env: Option<&str>) -> usize {
+    let Some(kb) = env.and_then(|v| v.trim().parse::<usize>().ok()).filter(|&v| v > 0) else {
+        return HOT_SUBBLOCK;
+    };
+    let bytes = kb.saturating_mul(1 << 10);
+    if bytes <= HOT_SUBBLOCK {
+        return HOT_SUBBLOCK;
+    }
+    if bytes >= MAX_HOT_BLOCK {
+        return MAX_HOT_BLOCK;
+    }
+    bytes.next_power_of_two().clamp(HOT_SUBBLOCK, MAX_HOT_BLOCK)
+}
+
+/// Active hot-block promotion granularity in bytes (`UCL_WATCH_HOT_BLOCK_KB`, default `64 KiB`).
 pub(super) fn hot_block_bytes() -> usize {
     static BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *BYTES.get_or_init(|| hot_block_bytes_for(std::env::var("UCL_WATCH_HOT_BLOCK_KB").ok().as_deref()))
+    *BYTES.get_or_init(|| runtime_hot_block_bytes_for(std::env::var("UCL_WATCH_HOT_BLOCK_KB").ok().as_deref()))
 }
-/// Default coalescing gap (MiB) for adjacent hot blocks inside one `MEM_WRITE_WATCH` allocation:
-/// keeps hot-block runs tight (`2 MiB`) so `take_hot` does not walk hundreds of MiB of cold gaps
-/// between sparse hot islands, while still coalescing tightly spaced blocks inside the same OS
-/// allocation. Overridable via `UCL_WATCH_GAP_MB`.
+/// Legacy default coalescing gap constant (MiB), retained for existing unit tests.
+#[cfg(test)]
 pub(super) const DEFAULT_HOT_GAP_MB: usize = 2;
 
+#[cfg(test)]
 pub(super) fn hot_gap_for(env: Option<&str>) -> usize {
     env.and_then(|v| v.trim().parse::<usize>().ok())
         .unwrap_or(DEFAULT_HOT_GAP_MB)
         .saturating_mul(1 << 20)
 }
 
-/// the gap up to which hot blocks go into one write-watch call (`UCL_WATCH_GAP_MB`, 8 MiB unless
-/// given): bridges small cold gaps inside one OS allocation without scanning hundreds of MiB of
-/// cold memory between distant hot islands
+/// Tight runtime coalescing gap (`512 KiB`) when `UCL_WATCH_GAP_MB` is unset, keeping per-submit
+/// hot runs from bridging multi-MiB cold gaps between sparse hot 64 KiB tiles.
+pub(super) const RUNTIME_HOT_GAP_BYTES: usize = 512 << 10;
+
+pub(super) fn runtime_hot_gap_for(env: Option<&str>) -> usize {
+    match env.and_then(|v| v.trim().parse::<usize>().ok()) {
+        Some(mb) => mb.saturating_mul(1 << 20),
+        None => RUNTIME_HOT_GAP_BYTES,
+    }
+}
+
+/// The gap up to which hot blocks go into one write-watch call (`UCL_WATCH_GAP_MB`, default
+/// `512 KiB` unless given): bridges small cold gaps inside one OS allocation without scanning
+/// hundreds of MiB of cold memory between distant hot islands.
 pub(super) fn hot_gap() -> usize {
     static GAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *GAP.get_or_init(|| hot_gap_for(std::env::var("UCL_WATCH_GAP_MB").ok().as_deref()))
+    *GAP.get_or_init(|| runtime_hot_gap_for(std::env::var("UCL_WATCH_GAP_MB").ok().as_deref()))
 }
-/// Default wall-clock TTL (ms) before a hot block cools (`UCL_WATCH_HOT_MS`, default `1500`).
+/// Legacy default wall-clock TTL constant (ms), retained for existing unit tests.
+#[cfg(test)]
 pub(super) const DEFAULT_HOT_MS: u64 = 1500;
-/// Default frame-count TTL before a **repeatedly written** hot block cools (`UCL_WATCH_HOT_FRAMES`,
-/// default `16`). At low FPS (e.g. 2 FPS = 500 ms/frame), 1,500 ms is only 3 frames, causing
-/// multi-frame dynamic ring buffers in sparse windows to expire between CPU writes; keeping a
-/// block written across 2+ distinct frames hot until BOTH `elapsed >= hot_ms` AND
-/// `frames_elapsed >= hot_frames` (capped at `MAX_HOT_MS`) eliminates the low-FPS blind window
-/// while one-shot streaming uploads (`write_frames <= 1`) still expire strictly at `hot_ms`
-/// (`1,500 ms`) and dynamic blocks tighten back to `hot_ms` automatically above ~11 FPS.
+/// Legacy default frame-count TTL constant, retained for existing unit tests.
+#[cfg(test)]
 pub(super) const DEFAULT_HOT_FRAMES: u64 = 16;
 /// Upper clamp for `UCL_WATCH_HOT_FRAMES`.
 pub(super) const MAX_HOT_FRAMES: u64 = 256;
-/// Safety wall-clock ceiling (ms) so stalled or paused menus (where the frame counter stops
-/// advancing) still cool stale hot blocks after 10 s.
+/// Legacy wall-clock ceiling constant (ms), retained for existing unit tests.
+#[cfg(test)]
 pub(super) const MAX_HOT_MS: u64 = 10_000;
+/// Runtime default wall-clock TTL (ms) before a one-shot hot sub-block cools (`UCL_WATCH_HOT_MS`,
+/// default `500 ms`).
+pub(super) const RUNTIME_HOT_MS: u64 = 500;
+/// Runtime default frame-count TTL before a repeatedly-written hot sub-block cools
+/// (`UCL_WATCH_HOT_FRAMES`, default `4`).
+pub(super) const RUNTIME_HOT_FRAMES: u64 = 4;
+/// Runtime wall-clock ceiling (ms) for frame-extended Tier-2 hot sub-blocks (`1,500 ms`: still
+/// `>= 3` frames at 2 FPS and `>= 22` frames at 15 FPS while preventing cold blocks from remaining
+/// hot for 10 seconds across ~170 submits).
+pub(super) const RUNTIME_MAX_HOT_MS: u64 = 1_500;
 
-/// a block nothing was written to for this long is left to the walk again (`UCL_WATCH_HOT_MS`,
-/// 1500 unless given)
+/// A block nothing was written to for this long is left to the walk again (`UCL_WATCH_HOT_MS`,
+/// `500 ms` unless given).
 pub(super) fn hot_for() -> std::time::Duration {
     static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     std::time::Duration::from_millis(*MS.get_or_init(|| {
@@ -101,29 +137,44 @@ pub(super) fn hot_for() -> std::time::Duration {
             .ok()
             .and_then(|v| v.trim().parse().ok())
             .filter(|&v| v >= 20)
-            .unwrap_or(DEFAULT_HOT_MS)
+            .unwrap_or(RUNTIME_HOT_MS)
     }))
 }
 
-/// Parse `UCL_WATCH_HOT_FRAMES` (`0` disables frame-count extension and uses pure wall-clock
-/// `UCL_WATCH_HOT_MS`; defaults to `16` frames, clamped to `<= MAX_HOT_FRAMES`).
+/// Legacy parser for `UCL_WATCH_HOT_FRAMES` (default `16`), retained for existing unit tests.
+#[cfg(test)]
 pub(super) fn hot_frames_for(env: Option<&str>) -> u64 {
     env.and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or(DEFAULT_HOT_FRAMES)
         .min(MAX_HOT_FRAMES)
 }
 
-/// Minimum present frames a hot block stays hot before cooling (`UCL_WATCH_HOT_FRAMES`, default
-/// `16`; `0` disables frame-count extension).
-pub(super) fn hot_frames() -> u64 {
-    static FRAMES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *FRAMES.get_or_init(|| hot_frames_for(std::env::var("UCL_WATCH_HOT_FRAMES").ok().as_deref()))
+/// Parse `UCL_WATCH_HOT_FRAMES` for runtime hot-block expiry (`0` disables frame-count extension;
+/// defaults to `RUNTIME_HOT_FRAMES = 4`, clamped to `<= MAX_HOT_FRAMES`).
+pub(super) fn runtime_hot_frames_for(env: Option<&str>) -> u64 {
+    env.and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(RUNTIME_HOT_FRAMES)
+        .min(MAX_HOT_FRAMES)
 }
 
-/// Safety wall-clock ceiling for frame-aware hot TTL (`max(keep, MAX_HOT_MS)`).
+/// Minimum present frames a repeatedly-written hot sub-block stays hot before cooling
+/// (`UCL_WATCH_HOT_FRAMES`, default `4`; `0` disables frame-count extension).
+pub(super) fn hot_frames() -> u64 {
+    static FRAMES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *FRAMES.get_or_init(|| runtime_hot_frames_for(std::env::var("UCL_WATCH_HOT_FRAMES").ok().as_deref()))
+}
+
+/// Legacy wall-clock ceiling helper (`max(keep, MAX_HOT_MS)`), retained for existing unit tests.
+#[cfg(test)]
 #[inline]
 pub(super) fn max_hot_for(keep: std::time::Duration) -> std::time::Duration {
     keep.max(std::time::Duration::from_millis(MAX_HOT_MS))
+}
+
+/// Runtime safety wall-clock ceiling for frame-aware hot TTL (`max(keep, RUNTIME_MAX_HOT_MS)`).
+#[inline]
+pub(super) fn runtime_max_hot_for(keep: std::time::Duration) -> std::time::Duration {
+    keep.max(std::time::Duration::from_millis(RUNTIME_MAX_HOT_MS))
 }
 
 /// Safety margin before `hot_for()` expiry during which `ucl-watch-walk` resumes scanning a
@@ -211,7 +262,16 @@ pub(super) const RECENT_EVICTED_TTL: std::time::Duration = std::time::Duration::
 /// Hard cap on `HotBlocks::recent_evicted_one_shot` entries (~128 KiB worst-case memory).
 pub(super) const RECENT_EVICTED_MAX: usize = 4096;
 
-/// Per-block frame metadata for two-tier hot TTL.
+/// Per-64 KiB sub-block two-tier hot state inside one 256 KiB `HOT_BLOCK`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SubHotMeta {
+    instant: std::time::Instant,
+    last_frame: u64,
+    write_frames: u8,
+}
+
+/// Per-block frame metadata for two-tier hot TTL, tracking both block-level summary fields and
+/// four independent 64 KiB (`HOT_SUBBLOCK`) slots.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct HotFrameMeta {
     instant: std::time::Instant,
@@ -222,6 +282,93 @@ struct HotFrameMeta {
     /// - `1`: observed written in a single frame (one-shot Tier 1 -> expires at `HOT_MS`)
     /// - `>= 2`: observed written across 2+ distinct frames (repeated Tier 2 -> frame-aware TTL)
     write_frames: u8,
+    /// Independent 64 KiB sub-block hotness slots for `[b + i*64K, b + (i+1)*64K)`.
+    sub: [Option<SubHotMeta>; SUBBLOCKS_PER_HOT_BLOCK],
+}
+
+impl HotFrameMeta {
+    #[inline]
+    fn from_mask(mask: u8, instant: std::time::Instant, last_frame: u64, write_frames: u8) -> Self {
+        let mut sub = [None; SUBBLOCKS_PER_HOT_BLOCK];
+        for (i, slot) in sub.iter_mut().enumerate() {
+            if mask & (1u8 << i) != 0 {
+                *slot = Some(SubHotMeta { instant, last_frame, write_frames });
+            }
+        }
+        Self { instant, last_frame, write_frames, sub }
+    }
+
+    #[inline]
+    fn sub_mask(&self) -> u8 {
+        let mut m = 0u8;
+        for (i, slot) in self.sub.iter().enumerate() {
+            if slot.is_some() {
+                m |= 1u8 << i;
+            }
+        }
+        m
+    }
+
+    /// Recompute `instant`, `last_frame`, and `write_frames` from active `sub` slots.
+    /// Returns `false` when all 4 sub-blocks are cold (`None`).
+    #[inline]
+    fn sync_from_subs(&mut self) -> bool {
+        let mut max_instant: Option<std::time::Instant> = None;
+        let mut best_wf = 0u8;
+        let mut best_lf = 0u64;
+        for sm in self.sub.iter().flatten() {
+            max_instant = Some(max_instant.map_or(sm.instant, |cur| cur.max(sm.instant)));
+            if sm.write_frames > best_wf || (sm.write_frames == best_wf && sm.last_frame > best_lf) {
+                best_wf = sm.write_frames;
+                best_lf = sm.last_frame;
+            }
+        }
+        let Some(inst) = max_instant else {
+            return false;
+        };
+        self.instant = inst;
+        self.write_frames = best_wf;
+        self.last_frame = best_lf;
+        true
+    }
+}
+
+/// Bitmask of 64 KiB sub-blocks inside `HOT_BLOCK` `b` overlapping `[lo, hi)`.
+#[inline]
+fn sub_mask_for_span(b: usize, lo: usize, hi: usize) -> u8 {
+    let b_end = b.saturating_add(HOT_BLOCK);
+    let s_lo = lo.max(b);
+    let s_hi = hi.min(b_end);
+    if s_lo >= s_hi {
+        return 0;
+    }
+    let first = (s_lo - b) / HOT_SUBBLOCK;
+    let last = (s_hi - 1 - b) / HOT_SUBBLOCK;
+    let mut mask = 0u8;
+    for i in first..=last.min(SUBBLOCKS_PER_HOT_BLOCK - 1) {
+        mask |= 1u8 << i;
+    }
+    mask
+}
+
+/// Emit contiguous active 64 KiB sub-block intervals `(lo, hi)` inside `HOT_BLOCK` `b` for `mask`.
+#[inline]
+fn for_each_mask_span(b: usize, mask: u8, mut f: impl FnMut(usize, usize)) {
+    let mut i = 0usize;
+    while i < SUBBLOCKS_PER_HOT_BLOCK {
+        if mask & (1u8 << i) == 0 {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < SUBBLOCKS_PER_HOT_BLOCK && mask & (1u8 << i) != 0 {
+            i += 1;
+        }
+        f(
+            b.saturating_add(start * HOT_SUBBLOCK),
+            b.saturating_add(i * HOT_SUBBLOCK),
+        );
+    }
 }
 
 /// Minimum spacing between expiry re-checks in `HotBlocks::plan_cache` so blocks with staggered
@@ -304,44 +451,59 @@ fn prune_recent_evicted(
     }
 }
 
-/// Seed a block as hot without counting a consumed CPU write (newly mapped `ranges` entry or
-/// pre-write `write_notes::mark_hot` hint). Preserves an existing block's `write_frames` tier
-/// (and keeps `last_frame` intact while `write_frames <= 1` so a subsequent write on a newer frame
-/// still promotes `1 -> 2`).
+/// Seed the 64 KiB sub-blocks named by `mask` inside `HOT_BLOCK` `b` as hot without counting a
+/// consumed CPU write (newly mapped `ranges` entry or pre-write `write_notes::mark_hot` hint).
+/// Preserves existing per-subblock `write_frames` tiers and `last_frame` while `write_frames <= 1`.
 #[inline]
-fn seed_hot(h: &mut HotBlocks, b: usize, now: std::time::Instant, frame: u64) {
+fn seed_hot_submask(h: &mut HotBlocks, b: usize, mask: u8, now: std::time::Instant, frame: u64) {
+    if mask == 0 {
+        return;
+    }
     let prev_t = h.hot.get(&b).copied();
-    let next_meta = match prev_t {
-        Some(prev_t) => {
-            let next_t = prev_t.max(now);
-            match h.hot_frames.get(&b).copied().filter(|m| m.instant == prev_t) {
-                Some(m) => HotFrameMeta {
-                    instant: next_t,
-                    last_frame: if m.write_frames >= 2 { m.last_frame.max(frame) } else { m.last_frame },
-                    write_frames: m.write_frames,
-                },
-                None => HotFrameMeta {
-                    instant: next_t,
-                    last_frame: frame,
-                    write_frames: 0,
-                },
-            }
-        }
+    let mut meta = match prev_t {
+        Some(prev_t) => match h.hot_frames.get(&b).copied().filter(|m| m.instant == prev_t) {
+            Some(m) => m,
+            None => HotFrameMeta::from_mask(ALL_SUBBLOCKS_MASK, prev_t, frame, 0),
+        },
         None => HotFrameMeta {
             instant: now,
             last_frame: frame,
             write_frames: 0,
+            sub: [None; SUBBLOCKS_PER_HOT_BLOCK],
         },
     };
-    if prev_t.is_none() {
+    let prev_mask = if prev_t.is_some() { meta.sub_mask() } else { 0 };
+    for i in 0..SUBBLOCKS_PER_HOT_BLOCK {
+        if mask & (1u8 << i) == 0 {
+            continue;
+        }
+        meta.sub[i] = match meta.sub[i] {
+            Some(sm) => Some(SubHotMeta {
+                instant: sm.instant.max(now),
+                last_frame: if sm.write_frames >= 2 { sm.last_frame.max(frame) } else { sm.last_frame },
+                write_frames: sm.write_frames,
+            }),
+            None => Some(SubHotMeta {
+                instant: now,
+                last_frame: frame,
+                write_frames: 0,
+            }),
+        };
+    }
+    meta.instant = prev_t.map_or(now, |pt| pt.max(now));
+    if meta.write_frames >= 2 {
+        meta.last_frame = meta.last_frame.max(frame);
+    }
+    let next_mask = meta.sub_mask();
+    if prev_t.is_none() || next_mask != prev_mask {
         h.version = h.version.wrapping_add(1);
     }
-    h.hot.insert(b, next_meta.instant);
-    h.hot_frames.insert(b, next_meta);
+    h.hot.insert(b, meta.instant);
+    h.hot_frames.insert(b, meta);
 }
 
-/// Seed every `HOT_BLOCK` overlapping `[at, at + len)` as hot at `(now, frame)` without falsely
-/// promoting one-shot blocks to the repeated-write tier.
+/// Seed every 64 KiB sub-block overlapping `[at, at + len)` as hot at `(now, frame)` without
+/// falsely promoting one-shot blocks to the repeated-write tier.
 pub(super) fn seed_hot_range_in_at(
     h: &mut HotBlocks,
     at: usize,
@@ -355,7 +517,8 @@ pub(super) fn seed_hot_range_in_at(
     let end = at.saturating_add(len);
     let mut b = at & !(HOT_BLOCK - 1);
     while b < end {
-        seed_hot(h, b, now, frame);
+        let mask = sub_mask_for_span(b, at, end);
+        seed_hot_submask(h, b, mask, now, frame);
         match b.checked_add(HOT_BLOCK) {
             Some(next) => b = next,
             None => break,
@@ -363,23 +526,50 @@ pub(super) fn seed_hot_range_in_at(
     }
 }
 
-/// Record a consumed CPU write to `HOT_BLOCK` `b` at `(now, frame)`:
+/// Record a consumed CPU write to 64 KiB sub-block `sb` at `(now, frame)`:
 /// - First observed write (`Absent` or `write_frames == 0`): checks `recent_evicted_one_shot` and
-///   promotes directly to `write_frames = 2` (Tier 2) if `b` recently expired as a `write_frames == 1`
-///   block within `RECENT_EVICTED_TTL` (`30 s`) on an earlier frame (`frame > prev_frame`); otherwise
-///   starts at `write_frames = 1`, `last_frame = frame`.
-/// - Subsequent write on a strictly newer present frame (`frame > last_frame`, which also implies
-///   `frame > 0`): increments `write_frames` (promoting `1 -> 2` into Tier 2) and updates `last_frame`.
-/// - Same frame (`frame == last_frame`) or `frame == 0`: refreshes `instant` while keeping `write_frames` unchanged.
+///   promotes directly to `write_frames = 2` (Tier 2) if recently expired as a `write_frames == 1`
+///   entry within `RECENT_EVICTED_TTL` (`30 s`) on an earlier frame (`frame > prev_frame`);
+///   otherwise starts at `write_frames = 1`, `last_frame = frame`.
+/// - Subsequent write on a strictly newer present frame (`frame > last_frame`): increments
+///   `write_frames` (promoting `1 -> 2` into Tier 2) and updates `last_frame`.
+/// - Same frame (`frame == last_frame`) or `frame == 0`: refreshes `instant` while keeping
+///   `write_frames` unchanged.
 #[inline]
-fn touch_hot(h: &mut HotBlocks, b: usize, now: std::time::Instant, frame: u64) {
+fn touch_hot_subblock(h: &mut HotBlocks, sb: usize, now: std::time::Instant, frame: u64) {
+    let b = sb & !(HOT_BLOCK - 1);
+    let idx = (sb - b) / HOT_SUBBLOCK;
     let prev_t = h.hot.get(&b).copied();
     let prev_meta = prev_t.and_then(|t| h.hot_frames.get(&b).copied().filter(|m| m.instant == t));
-    let remembered = h.recent_evicted_one_shot.remove(&b);
+    let remembered = h
+        .recent_evicted_one_shot
+        .remove(&sb)
+        .or_else(|| (sb != b).then(|| h.recent_evicted_one_shot.remove(&b)).flatten());
     let promoted_from_evicted = remembered.is_some_and(|(evict_at, prev_frame)| {
         frame > prev_frame && now.saturating_duration_since(evict_at) <= RECENT_EVICTED_TTL
     });
-    let (last_frame, write_frames) = match prev_meta {
+    let mut meta = match (prev_t, prev_meta) {
+        (_, Some(m)) => m,
+        (Some(pt), None) => HotFrameMeta::from_mask(ALL_SUBBLOCKS_MASK, pt, frame, 0),
+        (None, None) => HotFrameMeta {
+            instant: now,
+            last_frame: frame,
+            write_frames: 0,
+            sub: [None; SUBBLOCKS_PER_HOT_BLOCK],
+        },
+    };
+    let prev_sub = meta.sub[idx];
+    let (sub_lf, sub_wf) = match prev_sub {
+        Some(sm) if sm.write_frames == 0 => (frame, if promoted_from_evicted { 2 } else { 1 }),
+        Some(sm) if frame > sm.last_frame => (frame, sm.write_frames.saturating_add(1)),
+        Some(sm) => {
+            let wf = if sm.write_frames < 2 && promoted_from_evicted { 2 } else { sm.write_frames };
+            (sm.last_frame, wf)
+        }
+        None => (frame, if promoted_from_evicted { 2 } else { 1 }),
+    };
+    meta.sub[idx] = Some(SubHotMeta { instant: now, last_frame: sub_lf, write_frames: sub_wf });
+    let (blk_lf, blk_wf) = match prev_meta {
         Some(m) if m.write_frames == 0 => (frame, if promoted_from_evicted { 2 } else { 1 }),
         Some(m) if frame > m.last_frame => (frame, m.write_frames.saturating_add(1)),
         Some(m) => {
@@ -388,13 +578,24 @@ fn touch_hot(h: &mut HotBlocks, b: usize, now: std::time::Instant, frame: u64) {
         }
         None => (frame, if promoted_from_evicted { 2 } else { 1 }),
     };
-    // Refreshing an already-hot block forward only extends its lifetime without changing hot-block
+    meta.instant = prev_t.map_or(now, |pt| if now < pt { now } else { pt.max(now) });
+    meta.last_frame = blk_lf;
+    meta.write_frames = blk_wf;
+    // Refreshing an already-hot sub-block forward extends its lifetime without changing hot
     // membership or coalesced runs; bump `version` only when membership grows or time moves back.
-    if prev_t.is_none_or(|old_t| now < old_t) {
+    if prev_t.is_none() || prev_sub.is_none() || prev_sub.is_some_and(|sm| now < sm.instant) {
         h.version = h.version.wrapping_add(1);
     }
-    h.hot.insert(b, now);
-    h.hot_frames.insert(b, HotFrameMeta { instant: now, last_frame, write_frames });
+    h.hot.insert(b, meta.instant);
+    h.hot_frames.insert(b, meta);
+}
+
+#[cfg(test)]
+#[inline]
+fn touch_hot(h: &mut HotBlocks, b: usize, now: std::time::Instant, frame: u64) {
+    for i in 0..SUBBLOCKS_PER_HOT_BLOCK {
+        touch_hot_subblock(h, b.saturating_add(i * HOT_SUBBLOCK), now, frame);
+    }
 }
 
 pub(super) static HOT: Mutex<Option<HotBlocks>> = Mutex::new(None);
@@ -431,8 +632,10 @@ fn sorted_watch_ranges(ranges: &[(usize, usize)]) -> std::borrow::Cow<'_, [(usiz
 }
 
 /// Tracked core of `hot_runs_in_allocs_framed`: returns `(runs, hot_now, earliest_wall_expire,
-/// earliest_frame_expire)` so `cached_hot_runs_with_groups_in` knows the earliest wall timestamp
-/// and present frame at which any currently hot block can expire.
+/// earliest_frame_expire, hot_spans)`. When `subblock_runs` is `true` (production `take_hot` /
+/// `take_round`), expiry and run emission operate at 64 KiB (`HOT_SUBBLOCK`) granularity; when
+/// `false` (legacy `HOT_BLOCK`-granularity unit tests), expiry and emission operate on whole
+/// 256 KiB `HOT_BLOCK` entries.
 #[allow(clippy::too_many_arguments)]
 fn hot_runs_in_allocs_framed_tracked(
     h: &mut HotBlocks,
@@ -444,7 +647,14 @@ fn hot_runs_in_allocs_framed_tracked(
     keep_frames: u64,
     max_keep: std::time::Duration,
     gap: usize,
-) -> (Vec<(usize, usize)>, usize, Option<std::time::Instant>, Option<u64>) {
+    subblock_runs: bool,
+) -> (
+    Vec<(usize, usize)>,
+    usize,
+    Option<std::time::Instant>,
+    Option<u64>,
+    Vec<(usize, usize)>,
+) {
     let sorted_ranges = sorted_watch_ranges(ranges);
     if !h.ranges.as_ref().is_some_and(|r| Arc::ptr_eq(r, ranges)) {
         // Compare byte coverage, not just block membership. A newly mapped page may
@@ -487,51 +697,111 @@ fn hot_runs_in_allocs_framed_tracked(
     let mut evicted_one_shot = false;
     let mut earliest_wall_expire: Option<std::time::Instant> = None;
     let mut earliest_frame_expire: Option<u64> = None;
+    let mut any_sub_expired = false;
     let hot_before = h.hot.len();
-    h.hot.retain(|&b, &mut t| {
-        let elapsed = now.saturating_duration_since(t);
-        // Inside the wall-clock floor neither tier can expire. Avoid a second
-        // tree lookup per hot block on every submit.
-        if elapsed < keep {
-            if let Some(exp) = t.checked_add(keep) {
-                earliest_wall_expire = Some(earliest_wall_expire.map_or(exp, |cur| cur.min(exp)));
-            }
-            return true;
-        }
-        let meta = h.hot_frames.get(&b).copied().filter(|m| m.instant == t);
-        let alive = match meta {
-            Some(meta) => {
-                let eff_frames = effective_keep_frames(keep_frames, meta.write_frames);
-                let frames_elapsed = frame.saturating_sub(meta.last_frame);
-                let keep_alive = block_is_hot(elapsed, frames_elapsed, keep, eff_frames, ceiling);
-                if keep_alive {
-                    if let Some(exp) = t.checked_add(ceiling) {
-                        earliest_wall_expire = Some(earliest_wall_expire.map_or(exp, |cur| cur.min(exp)));
+    if subblock_runs {
+        h.hot.retain(|&b, t| {
+            let cur_t = *t;
+            match h.hot_frames.entry(b) {
+                std::collections::btree_map::Entry::Occupied(mut o) if o.get().instant == cur_t => {
+                    let meta = o.get_mut();
+                    for s in 0..SUBBLOCKS_PER_HOT_BLOCK {
+                        let Some(sm) = meta.sub[s] else { continue };
+                        let elapsed = now.saturating_duration_since(sm.instant);
+                        if elapsed < keep {
+                            if let Some(exp) = sm.instant.checked_add(keep) {
+                                earliest_wall_expire = Some(earliest_wall_expire.map_or(exp, |cur| cur.min(exp)));
+                            }
+                            continue;
+                        }
+                        let eff_frames = effective_keep_frames(keep_frames, sm.write_frames);
+                        let frames_elapsed = frame.saturating_sub(sm.last_frame);
+                        if block_is_hot(elapsed, frames_elapsed, keep, eff_frames, ceiling) {
+                            if let Some(exp) = sm.instant.checked_add(ceiling) {
+                                earliest_wall_expire = Some(earliest_wall_expire.map_or(exp, |cur| cur.min(exp)));
+                            }
+                            let exp_frame = sm.last_frame.saturating_add(eff_frames);
+                            earliest_frame_expire =
+                                Some(earliest_frame_expire.map_or(exp_frame, |cur| cur.min(exp_frame)));
+                        } else {
+                            meta.sub[s] = None;
+                            any_sub_expired = true;
+                            if sm.write_frames == 1 {
+                                h.recent_evicted_one_shot
+                                    .insert(b.saturating_add(s * HOT_SUBBLOCK), (now, sm.last_frame));
+                                evicted_one_shot = true;
+                            }
+                        }
                     }
-                    let exp_frame = meta.last_frame.saturating_add(eff_frames);
-                    earliest_frame_expire =
-                        Some(earliest_frame_expire.map_or(exp_frame, |cur| cur.min(exp_frame)));
+                    if meta.sync_from_subs() {
+                        *t = meta.instant;
+                        true
+                    } else {
+                        o.remove();
+                        false
+                    }
                 }
-                keep_alive
-            }
-            None => {
-                // Entry was inserted directly into `h.hot` without matching frame metadata:
-                // treat as one-shot (strict wall-clock `keep`), matching `fresh_hot_blocks_into_in_framed`.
-                elapsed < keep
-            }
-        };
-        if !alive {
-            h.hot_frames.remove(&b);
-            if let Some(m) = meta {
-                if m.write_frames == 1 {
-                    h.recent_evicted_one_shot.insert(b, (now, m.last_frame));
-                    evicted_one_shot = true;
+                entry => {
+                    let elapsed = now.saturating_duration_since(cur_t);
+                    if elapsed < keep {
+                        if let Some(exp) = cur_t.checked_add(keep) {
+                            earliest_wall_expire = Some(earliest_wall_expire.map_or(exp, |cur| cur.min(exp)));
+                        }
+                        return true;
+                    }
+                    if let std::collections::btree_map::Entry::Occupied(o) = entry {
+                        o.remove();
+                    }
+                    false
                 }
             }
-        }
-        alive
-    });
-    if h.hot.len() != hot_before {
+        });
+    } else {
+        h.hot.retain(|&b, &mut t| {
+            let elapsed = now.saturating_duration_since(t);
+            // Inside the wall-clock floor neither tier can expire. Avoid a second
+            // tree lookup per hot block on every submit.
+            if elapsed < keep {
+                if let Some(exp) = t.checked_add(keep) {
+                    earliest_wall_expire = Some(earliest_wall_expire.map_or(exp, |cur| cur.min(exp)));
+                }
+                return true;
+            }
+            let meta = h.hot_frames.get(&b).copied().filter(|m| m.instant == t);
+            let alive = match meta {
+                Some(meta) => {
+                    let eff_frames = effective_keep_frames(keep_frames, meta.write_frames);
+                    let frames_elapsed = frame.saturating_sub(meta.last_frame);
+                    let keep_alive = block_is_hot(elapsed, frames_elapsed, keep, eff_frames, ceiling);
+                    if keep_alive {
+                        if let Some(exp) = t.checked_add(ceiling) {
+                            earliest_wall_expire = Some(earliest_wall_expire.map_or(exp, |cur| cur.min(exp)));
+                        }
+                        let exp_frame = meta.last_frame.saturating_add(eff_frames);
+                        earliest_frame_expire =
+                            Some(earliest_frame_expire.map_or(exp_frame, |cur| cur.min(exp_frame)));
+                    }
+                    keep_alive
+                }
+                None => {
+                    // Entry was inserted directly into `h.hot` without matching frame metadata:
+                    // treat as one-shot (strict wall-clock `keep`), matching `fresh_hot_blocks_into_in_framed`.
+                    elapsed < keep
+                }
+            };
+            if !alive {
+                h.hot_frames.remove(&b);
+                if let Some(m) = meta {
+                    if m.write_frames == 1 {
+                        h.recent_evicted_one_shot.insert(b, (now, m.last_frame));
+                        evicted_one_shot = true;
+                    }
+                }
+            }
+            alive
+        });
+    }
+    if h.hot.len() != hot_before || any_sub_expired {
         h.version = h.version.wrapping_add(1);
     }
     if evicted_one_shot {
@@ -541,20 +811,26 @@ fn hot_runs_in_allocs_framed_tracked(
         h.hot_frames.retain(|b, _| h.hot.contains_key(b));
     }
     let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut hot_spans: Vec<(usize, usize)> = Vec::new();
     let mut range_cursor = 0usize;
-    for (&b, _) in h.hot.iter() {
-        let b_end = b.saturating_add(HOT_BLOCK);
+    let mut push_segment = |seg_lo: usize, seg_hi: usize| {
+        if subblock_runs {
+            match hot_spans.last_mut() {
+                Some(last) if seg_lo <= last.1 => last.1 = last.1.max(seg_hi),
+                _ => hot_spans.push((seg_lo, seg_hi)),
+            }
+        }
         while range_cursor < sorted_ranges.len()
-            && sorted_ranges[range_cursor].0.saturating_add(sorted_ranges[range_cursor].1) <= b
+            && sorted_ranges[range_cursor].0.saturating_add(sorted_ranges[range_cursor].1) <= seg_lo
         {
             range_cursor += 1;
         }
         let mut j = range_cursor;
         while let Some(&(base, size)) = sorted_ranges.get(j) {
-            if base >= b_end {
+            if base >= seg_hi {
                 break;
             }
-            let (lo, hi) = (b.max(base), b_end.min(base.saturating_add(size)));
+            let (lo, hi) = (seg_lo.max(base), seg_hi.min(base.saturating_add(size)));
             if lo < hi {
                 match runs.last_mut() {
                     // one call for hot blocks up to `gap` apart inside the same watched range or
@@ -572,8 +848,20 @@ fn hot_runs_in_allocs_framed_tracked(
             }
             j += 1;
         }
+    };
+    for (&b, &t) in h.hot.iter() {
+        if subblock_runs {
+            let mask = h
+                .hot_frames
+                .get(&b)
+                .filter(|m| m.instant == t)
+                .map_or(ALL_SUBBLOCKS_MASK, HotFrameMeta::sub_mask);
+            for_each_mask_span(b, mask, &mut push_segment);
+        } else {
+            push_segment(b, b.saturating_add(HOT_BLOCK));
+        }
     }
-    (runs, h.hot.len(), earliest_wall_expire, earliest_frame_expire)
+    (runs, h.hot.len(), earliest_wall_expire, earliest_frame_expire, hot_spans)
 }
 
 /// Pure core of `hot_runs` with optional underlying `VirtualAlloc` bounds (`alloc_regions`) and
@@ -595,8 +883,18 @@ pub(super) fn hot_runs_in_allocs_framed(
     max_keep: std::time::Duration,
     gap: usize,
 ) -> (Vec<(usize, usize)>, usize) {
-    let (runs, hot_now, _, _) =
-        hot_runs_in_allocs_framed_tracked(h, ranges, alloc_regions, now, frame, keep, keep_frames, max_keep, gap);
+    let (runs, hot_now, _, _, _) = hot_runs_in_allocs_framed_tracked(
+        h,
+        ranges,
+        alloc_regions,
+        now,
+        frame,
+        keep,
+        keep_frames,
+        max_keep,
+        gap,
+        false,
+    );
     h.plan_cache = None;
     (runs, hot_now)
 }
@@ -640,30 +938,40 @@ fn update_alloc_regions_monotonic(h: &mut HotBlocks, res_gen: u64, allocs: Vec<(
     }
 }
 
-// Cut the largest whole cold gaps inside existing runs. Never join two runs or
-// cut a partially hot block. At most one extra GetWriteWatch call per cut.
-fn bounded_watch_runs(
+// Cut the largest whole cold gaps inside existing runs using exact sorted, disjoint active
+// hot spans `(lo, hi)`. Never joins two runs or cuts an active hot span.
+fn bounded_watch_runs_for_spans(
     runs: Vec<(usize, usize)>,
-    hot: &BTreeMap<usize, std::time::Instant>,
+    hot_spans: &[(usize, usize)],
     budget: usize,
 ) -> Vec<(usize, usize)> {
-    if budget == 0 || hot.len() < 2 { return runs; }
+    if budget == 0 || hot_spans.len() < 2 {
+        return runs;
+    }
     use std::cmp::Reverse;
     let mut holes = std::collections::BinaryHeap::new();
-    let mut prev = None;
+    let mut prev_end: Option<usize> = None;
     let mut j = 0;
-    for &b in hot.keys() {
-        let start = prev.replace(b.saturating_add(HOT_BLOCK));
+    for &(b, b_end) in hot_spans {
+        let start = prev_end.replace(b_end);
         let Some(a) = start else { continue };
-        if b.saturating_sub(a) < (2 << 20) { continue; }
-        while j < runs.len() && runs[j].0.saturating_add(runs[j].1) <= a { j += 1; }
+        if b.saturating_sub(a) < (2 << 20) {
+            continue;
+        }
+        while j < runs.len() && runs[j].0.saturating_add(runs[j].1) <= a {
+            j += 1;
+        }
         let Some(&(base, bytes)) = runs.get(j) else { break };
         if base < a && b < base.saturating_add(bytes) {
             holes.push(Reverse((b - a, a, b)));
-            if holes.len() > budget { holes.pop(); }
+            if holes.len() > budget {
+                holes.pop();
+            }
         }
     }
-    if holes.is_empty() { return runs; }
+    if holes.is_empty() {
+        return runs;
+    }
     let mut cuts: Vec<_> = holes.into_iter().map(|Reverse((_, a, b))| (a, b)).collect();
     cuts.sort_unstable();
     let mut cuts = cuts.into_iter().peekable();
@@ -671,7 +979,9 @@ fn bounded_watch_runs(
     for (mut base, bytes) in runs {
         let end = base.saturating_add(bytes);
         while let Some(&(a, b)) = cuts.peek() {
-            if a >= end { break; }
+            if a >= end {
+                break;
+            }
             debug_assert!(base < a && b < end);
             out.push((base, a - base));
             base = b;
@@ -680,6 +990,18 @@ fn bounded_watch_runs(
         out.push((base, end - base));
     }
     out
+}
+
+// Cut the largest whole cold gaps inside existing runs. Never join two runs or
+// cut a partially hot block. At most one extra GetWriteWatch call per cut.
+#[cfg(test)]
+fn bounded_watch_runs(
+    runs: Vec<(usize, usize)>,
+    hot: &BTreeMap<usize, std::time::Instant>,
+    budget: usize,
+) -> Vec<(usize, usize)> {
+    let spans: Vec<(usize, usize)> = hot.keys().map(|&b| (b, b.saturating_add(HOT_BLOCK))).collect();
+    bounded_watch_runs_for_spans(runs, &spans, budget)
 }
 
 /// Default maximum extra `GetWriteWatch` cuts splitting cold holes `>= 2 MiB` inside coalesced
@@ -867,7 +1189,7 @@ fn cached_hot_runs_with_groups_in(
     }
     let allocs = std::mem::take(&mut h.alloc_regions);
     let gap = density_gap(params.gap_cap, h.hot.len(), h.known.len(), params.adaptive);
-    let (runs, hot_now, earliest_wall_expire, earliest_frame_expire) =
+    let (runs, hot_now, earliest_wall_expire, earliest_frame_expire, hot_spans) =
         hot_runs_in_allocs_framed_tracked(
             h,
             ranges,
@@ -878,8 +1200,9 @@ fn cached_hot_runs_with_groups_in(
             params.keep_frames,
             params.max_keep,
             gap,
+            true,
         );
-    let runs = bounded_watch_runs(runs, &h.hot, params.cut_budget);
+    let runs = bounded_watch_runs_for_spans(runs, &hot_spans, params.cut_budget);
     let alloc_groups = group_runs_by_alloc(&runs, &allocs);
     let covered = runs.iter().map(|r| r.1).sum();
     h.alloc_regions = allocs;
@@ -911,7 +1234,7 @@ pub(super) fn hot_runs_with_groups_at(
     let res_gen = crate::hle::kernelx::graphics_reservations_gen();
     let keep = hot_for();
     let keep_frames = hot_frames();
-    let max_keep = max_hot_for(keep);
+    let max_keep = runtime_max_hot_for(keep);
     let params = HotPlanParams {
         keep,
         keep_frames,
@@ -956,6 +1279,7 @@ pub(super) fn hot_runs_at(
 /// frame-count safety margins into `out` without reallocating in steady state. Returns `false`
 /// when `walk_hot_margin(keep)` is `None` (`keep < 500 ms`), signalling `ucl-watch-walk` to bypass
 /// hot-block skipping.
+#[cfg(test)]
 pub(super) fn fresh_hot_blocks_into_in_framed(
     h: &HotBlocks,
     now: std::time::Instant,
@@ -1004,6 +1328,62 @@ pub(super) fn fresh_hot_blocks_into_in_framed(
     true
 }
 
+/// Snapshot sorted 64 KiB (`HOT_SUBBLOCK`) bases in `h` that are freshly hot across BOTH wall-time
+/// and frame-count safety margins into `out` without reallocating in steady state. Guarantees
+/// `fresh_64k ⊆ production_hot_runs` with zero blind window on partial 256 KiB blocks.
+pub(super) fn fresh_hot_subblocks_into_in_framed(
+    h: &HotBlocks,
+    now: std::time::Instant,
+    frame: u64,
+    keep: std::time::Duration,
+    keep_frames: u64,
+    max_keep: std::time::Duration,
+    out: &mut Vec<usize>,
+) -> bool {
+    out.clear();
+    let Some(margin) = walk_hot_margin(keep) else {
+        return false;
+    };
+    let ceiling = max_keep.max(keep);
+    let wall_fresh = keep.saturating_sub(margin);
+    for (&b, &t) in h.hot.iter() {
+        match h.hot_frames.get(&b).copied().filter(|m| m.instant == t) {
+            Some(meta) => {
+                for (s, slot) in meta.sub.iter().enumerate() {
+                    let Some(sm) = *slot else { continue };
+                    let elapsed = now.saturating_duration_since(sm.instant);
+                    let is_fresh = if elapsed < wall_fresh {
+                        true
+                    } else if keep_frames == 0 {
+                        false
+                    } else {
+                        let eff_frames = effective_keep_frames(keep_frames, sm.write_frames);
+                        block_is_fresh_for_walk(
+                            elapsed,
+                            frame.saturating_sub(sm.last_frame),
+                            keep,
+                            margin,
+                            eff_frames,
+                            ceiling,
+                        )
+                    };
+                    if is_fresh {
+                        out.push(b.saturating_add(s * HOT_SUBBLOCK));
+                    }
+                }
+            }
+            None => {
+                if now.saturating_duration_since(t) < wall_fresh {
+                    for s in 0..SUBBLOCKS_PER_HOT_BLOCK {
+                        out.push(b.saturating_add(s * HOT_SUBBLOCK));
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
 /// Snapshot sorted `HOT_BLOCK` bases in `h` that are freshly hot (`age < keep - margin`,
 /// wall-clock-only `keep_frames = 0`) into `out`.
 #[cfg(test)]
@@ -1028,11 +1408,10 @@ pub(super) fn fresh_hot_blocks_in(
     fresh_hot_blocks_into_in(h, now, keep, &mut out).then_some(out)
 }
 
-/// Snapshot sorted `HOT_BLOCK` bases currently guaranteed hot across `walk_hot_margin` and
-/// `walk_hot_frame_margin` into `out` so `ucl-watch-walk` skips redundant kernel `GetWriteWatch(0)`
-/// calls on hot blocks without per-pass heap allocations. Returns `false` when `keep < 500 ms`,
-/// bypassing hot-block skipping.
-pub(super) fn fresh_hot_blocks_into_at(
+/// Snapshot sorted 64 KiB (`HOT_SUBBLOCK`) bases currently guaranteed hot across `walk_hot_margin`
+/// and `walk_hot_frame_margin` into `out` so `ucl-watch-walk` skips redundant kernel
+/// `GetWriteWatch(0)` calls on hot sub-blocks without per-pass heap allocations.
+pub(super) fn fresh_hot_subblocks_into_at(
     now: std::time::Instant,
     frame: u64,
     out: &mut Vec<usize>,
@@ -1043,18 +1422,19 @@ pub(super) fn fresh_hot_blocks_into_at(
         return false;
     }
     let keep_frames = hot_frames();
-    let max_keep = max_hot_for(keep);
+    let max_keep = runtime_max_hot_for(keep);
     let g = HOT.lock().unwrap();
     let Some(h) = g.as_ref() else { return true };
-    fresh_hot_blocks_into_in_framed(h, now, frame, keep, keep_frames, max_keep, out)
+    fresh_hot_subblocks_into_in_framed(h, now, frame, keep, keep_frames, max_keep, out)
 }
 
-/// Subtract sorted `HOT_BLOCK` `hot_blocks` (`[b, b + HOT_BLOCK)`) from sorted, disjoint allocation
+/// Subtract sorted `unit`-sized hot blocks (`[b, b + unit)`) from sorted, disjoint allocation
 /// `ranges` (`(base, size)`) into `out` (reusing its capacity). Every returned span stays strictly
 /// inside one input allocation and `out ∪ (hot ∩ ranges) == ranges`.
-pub(super) fn cold_walk_ranges_into(
+fn cold_walk_ranges_with_unit_into(
     ranges: &[(usize, usize)],
     hot_blocks: &[usize],
+    unit: usize,
     out: &mut Vec<(usize, usize)>,
 ) {
     out.clear();
@@ -1075,9 +1455,9 @@ pub(super) fn cold_walk_ranges_into(
         let end = base.saturating_add(size);
         let mut cur = base;
         if base < prev_end {
-            j = hot_blocks.partition_point(|&b| b.saturating_add(HOT_BLOCK) <= cur);
-        } else if j < hot_blocks.len() && hot_blocks[j].saturating_add(HOT_BLOCK) <= cur {
-            j += 1 + hot_blocks[j + 1..].partition_point(|&b| b.saturating_add(HOT_BLOCK) <= cur);
+            j = hot_blocks.partition_point(|&b| b.saturating_add(unit) <= cur);
+        } else if j < hot_blocks.len() && hot_blocks[j].saturating_add(unit) <= cur {
+            j += 1 + hot_blocks[j + 1..].partition_point(|&b| b.saturating_add(unit) <= cur);
         }
         prev_end = end;
         let mut k = j;
@@ -1088,7 +1468,7 @@ pub(super) fn cold_walk_ranges_into(
             if b > cur {
                 out.push((cur, b - cur));
             }
-            cur = cur.max(b.saturating_add(HOT_BLOCK)).min(end);
+            cur = cur.max(b.saturating_add(unit)).min(end);
             if cur >= end {
                 break;
             }
@@ -1101,6 +1481,28 @@ pub(super) fn cold_walk_ranges_into(
     }
 }
 
+/// Subtract sorted `HOT_SUBBLOCK` (`64 KiB`) `hot_subblocks` from sorted, disjoint allocation
+/// `ranges` (`(base, size)`) into `out`.
+pub(super) fn cold_walk_subblock_ranges_into(
+    ranges: &[(usize, usize)],
+    hot_subblocks: &[usize],
+    out: &mut Vec<(usize, usize)>,
+) {
+    cold_walk_ranges_with_unit_into(ranges, hot_subblocks, HOT_SUBBLOCK, out);
+}
+
+/// Subtract sorted `HOT_BLOCK` `hot_blocks` (`[b, b + HOT_BLOCK)`) from sorted, disjoint allocation
+/// `ranges` (`(base, size)`) into `out` (reusing its capacity). Every returned span stays strictly
+/// inside one input allocation and `out ∪ (hot ∩ ranges) == ranges`.
+#[cfg(test)]
+pub(super) fn cold_walk_ranges_into(
+    ranges: &[(usize, usize)],
+    hot_blocks: &[usize],
+    out: &mut Vec<(usize, usize)>,
+) {
+    cold_walk_ranges_with_unit_into(ranges, hot_blocks, HOT_BLOCK, out);
+}
+
 /// Subtract sorted `HOT_BLOCK` `hot_blocks` (`[b, b + HOT_BLOCK)`) from sorted, disjoint allocation
 /// `ranges` (`(base, size)`). Every returned span stays strictly inside one input allocation and
 /// `cold_walk_ranges(ranges, hot) ∪ (hot ∩ ranges) == ranges`.
@@ -1111,12 +1513,72 @@ pub(super) fn cold_walk_ranges(ranges: &[(usize, usize)], hot_blocks: &[usize]) 
     out
 }
 
+/// Promote cold 64 KiB (`HOT_SUBBLOCK`) sub-blocks discovered by `ucl-watch-walk`
+/// (`GetWriteWatch(0)` peek) into `h.hot` / `h.hot_frames` at `(now, frame)`, returning how many
+/// sub-blocks newly became hot. Preserves `write_frames` and `last_frame` on already-hot
+/// sub-blocks so non-destructive walk peeks never falsely promote one-shot blocks to Tier 2.
+pub(super) fn promote_walk_subblocks_at(
+    h: &mut HotBlocks,
+    subblocks: &[usize],
+    now: std::time::Instant,
+    frame: u64,
+) -> u64 {
+    let mut promoted = 0u64;
+    for &sb in subblocks {
+        let sb = sb & !(HOT_SUBBLOCK - 1);
+        let b = sb & !(HOT_BLOCK - 1);
+        let idx = (sb - b) / HOT_SUBBLOCK;
+        match h.hot.entry(b) {
+            std::collections::btree_map::Entry::Vacant(v) => {
+                v.insert(now);
+                h.hot_frames.insert(
+                    b,
+                    HotFrameMeta::from_mask(1u8 << idx, now, frame, 0),
+                );
+                promoted += 1;
+            }
+            std::collections::btree_map::Entry::Occupied(mut o) => {
+                let prev_t = *o.get();
+                let mut meta = match h.hot_frames.get(&b).copied().filter(|m| m.instant == prev_t) {
+                    Some(m) => m,
+                    None => HotFrameMeta::from_mask(ALL_SUBBLOCKS_MASK, prev_t, frame, 0),
+                };
+                match meta.sub[idx] {
+                    Some(sm) => {
+                        meta.sub[idx] = Some(SubHotMeta {
+                            instant: sm.instant.max(now),
+                            last_frame: if sm.write_frames >= 2 { sm.last_frame.max(frame) } else { sm.last_frame },
+                            write_frames: sm.write_frames,
+                        });
+                    }
+                    None => {
+                        meta.sub[idx] = Some(SubHotMeta {
+                            instant: now,
+                            last_frame: frame,
+                            write_frames: 0,
+                        });
+                        promoted += 1;
+                    }
+                }
+                let next_t = prev_t.max(now);
+                meta.instant = next_t;
+                if meta.write_frames >= 2 {
+                    meta.last_frame = meta.last_frame.max(frame);
+                }
+                *o.get_mut() = next_t;
+                h.hot_frames.insert(b, meta);
+            }
+        }
+    }
+    if promoted > 0 {
+        h.version = h.version.wrapping_add(1);
+    }
+    promoted
+}
+
 /// Promote cold `HOT_BLOCK` blocks discovered by `ucl-watch-walk` (`GetWriteWatch(0)` peek) into
-/// `h.hot` at `(now, frame)` (returning how many newly became hot), and refresh existing
-/// near-expiry entries so a cooling block with a fresh write cannot expire before the next submit
-/// scans it. Because `walk()` peeks without resetting dirty bits, it never inflates `write_frames`
-/// (newly promoted blocks start at `write_frames = 0` and existing `write_frames <= 1` blocks keep
-/// their `last_frame` so the subsequent `take_hot` reset look accurately counts distinct write frames).
+/// `h.hot` at `(now, frame)` (returning how many newly became hot).
+#[cfg(test)]
 pub(super) fn promote_walk_blocks_at(
     h: &mut HotBlocks,
     blocks: &[usize],
@@ -1128,7 +1590,7 @@ pub(super) fn promote_walk_blocks_at(
         match h.hot.entry(b) {
             std::collections::btree_map::Entry::Vacant(v) => {
                 v.insert(now);
-                h.hot_frames.insert(b, HotFrameMeta { instant: now, last_frame: frame, write_frames: 0 });
+                h.hot_frames.insert(b, HotFrameMeta::from_mask(ALL_SUBBLOCKS_MASK, now, frame, 0));
                 promoted += 1;
             }
             std::collections::btree_map::Entry::Occupied(mut o) => {
@@ -1136,12 +1598,28 @@ pub(super) fn promote_walk_blocks_at(
                 let prev_meta = h.hot_frames.get(&b).copied().filter(|m| m.instant == prev_t);
                 let next_t = prev_t.max(now);
                 *o.get_mut() = next_t;
-                let (last_frame, write_frames) = match prev_meta {
-                    Some(m) if m.write_frames >= 2 => (m.last_frame.max(frame), m.write_frames),
-                    Some(m) => (m.last_frame, m.write_frames),
-                    None => (frame, 0),
+                let mut meta = match prev_meta {
+                    Some(mut m) => {
+                        m.instant = next_t;
+                        if m.write_frames >= 2 {
+                            m.last_frame = m.last_frame.max(frame);
+                        }
+                        for slot in &mut m.sub {
+                            *slot = match *slot {
+                                Some(sm) => Some(SubHotMeta {
+                                    instant: sm.instant.max(now),
+                                    last_frame: if sm.write_frames >= 2 { sm.last_frame.max(frame) } else { sm.last_frame },
+                                    write_frames: sm.write_frames,
+                                }),
+                                None => Some(SubHotMeta { instant: now, last_frame: frame, write_frames: 0 }),
+                            };
+                        }
+                        m
+                    }
+                    None => HotFrameMeta::from_mask(ALL_SUBBLOCKS_MASK, next_t, frame, 0),
                 };
-                h.hot_frames.insert(b, HotFrameMeta { instant: next_t, last_frame, write_frames });
+                meta.instant = next_t;
+                h.hot_frames.insert(b, meta);
             }
         }
     }
@@ -1200,11 +1678,11 @@ pub(super) fn mark_pages_hot_in(
     mark_pages_hot_in_at(h, pages, now, 0, block_size);
 }
 
-/// Refresh only the exact `HOT_BLOCK` (256 KiB) blocks of `pages` that a look actually scanned
-/// and found written at `(now, frame)`. Never expands to coarser `hot_block_bytes()` groups during
-/// a submit look: promoting an unscanned sibling `HOT_BLOCK` into `h.hot` before `upload_all`
-/// checks `all_hot` would make `upload_all` skip `written_pages` on a texture spanning that
-/// unscanned sibling.
+/// Refresh only the exact 64 KiB (`HOT_SUBBLOCK`) sub-blocks of `pages` that a look actually
+/// scanned and found written at `(now, frame)`. Never expands to coarser `hot_block_bytes()`
+/// groups during a submit look: promoting an unscanned sibling sub-block into `h.hot` before
+/// `upload_all` checks `range_all_hot_in` would make `upload_all` skip `written_pages` on a
+/// texture spanning that unscanned sibling.
 pub(super) fn keep_hot_in_at(
     h: &mut HotBlocks,
     pages: &[usize],
@@ -1213,21 +1691,21 @@ pub(super) fn keep_hot_in_at(
 ) {
     let mut last = usize::MAX;
     for &p in pages {
-        let b = p & !(HOT_BLOCK - 1);
-        if b != last {
-            touch_hot(h, b, now, frame);
-            last = b;
+        let sb = p & !(HOT_SUBBLOCK - 1);
+        if sb != last {
+            touch_hot_subblock(h, sb, now, frame);
+            last = sb;
         }
     }
 }
 
-/// Refresh only the exact `HOT_BLOCK` (256 KiB) blocks of `pages` (frame `0`).
+/// Refresh only the exact 64 KiB sub-blocks of `pages` (frame `0`).
 #[cfg(test)]
 pub(super) fn keep_hot_in(h: &mut HotBlocks, pages: &[usize], now: std::time::Instant) {
     keep_hot_in_at(h, pages, now, 0);
 }
 
-/// The `HOT_BLOCK` blocks of `pages`, which a look found written, are hot from `(now, frame)` on.
+/// The 64 KiB sub-blocks of `pages`, which a look found written, are hot from `(now, frame)` on.
 pub(super) fn keep_hot_at(pages: &[usize], now: std::time::Instant, frame: u64) {
     if pages.is_empty() {
         return;
@@ -1237,7 +1715,7 @@ pub(super) fn keep_hot_at(pages: &[usize], now: std::time::Instant, frame: u64) 
     }
 }
 
-/// The `HOT_BLOCK` blocks of `pages` are seeded into `HOT` as newly warm (`write_frames = 0`)
+/// The 64 KiB sub-blocks of `pages` are seeded into `HOT` as newly warm (`write_frames = 0`)
 /// so the next `take_hot` look scans and resets any un-reset OS dirty bits there.
 pub(super) fn seed_hot_blocks_at(pages: &[usize], now: std::time::Instant, frame: u64) {
     if pages.is_empty() {
@@ -1247,12 +1725,140 @@ pub(super) fn seed_hot_blocks_at(pages: &[usize], now: std::time::Instant, frame
     let h = g.get_or_insert_with(HotBlocks::default);
     let mut last = usize::MAX;
     for &p in pages {
-        let b = p & !(HOT_BLOCK - 1);
-        if b != last {
-            seed_hot(h, b, now, frame);
-            last = b;
+        let sb = p & !(HOT_SUBBLOCK - 1);
+        if sb != last {
+            let b = sb & !(HOT_BLOCK - 1);
+            let idx = (sb - b) / HOT_SUBBLOCK;
+            seed_hot_submask(h, b, 1u8 << idx, now, frame);
+            last = sb;
         }
     }
+}
+
+/// Whether every 64 KiB sub-block overlapping `[start, start + len)` is currently hot in `h`.
+pub(super) fn range_all_hot_in(h: &HotBlocks, start: usize, len: usize) -> bool {
+    if len == 0 {
+        return true;
+    }
+    let Some(end) = start.checked_add(len) else {
+        return false;
+    };
+    let mut sb = start & !(HOT_SUBBLOCK - 1);
+    while sb < end {
+        let b = sb & !(HOT_BLOCK - 1);
+        let idx = (sb - b) / HOT_SUBBLOCK;
+        let Some(&t) = h.hot.get(&b) else {
+            return false;
+        };
+        if let Some(meta) = h.hot_frames.get(&b).filter(|m| m.instant == t) {
+            if meta.sub[idx].is_none() {
+                return false;
+            }
+        }
+        match sb.checked_add(HOT_SUBBLOCK) {
+            Some(next) => sb = next,
+            None => break,
+        }
+    }
+    true
+}
+
+/// Whether half-open `[lo, hi)` overlaps any interval in sorted, disjoint half-open `spans`.
+#[inline]
+fn span_overlaps_sorted_half_open(lo: usize, hi: usize, spans: &[(usize, usize)]) -> bool {
+    if lo >= hi || spans.is_empty() {
+        return false;
+    }
+    let idx = spans.partition_point(|&(_, end)| end <= lo);
+    spans.get(idx).is_some_and(|&(start, _)| start < hi)
+}
+
+/// Cool strictly-interior Tier-1 (`write_frames <= 1`) 64 KiB sub-blocks of `[src, src + size)`
+/// that do NOT overlap any interval in `protected_spans` (sparse mapped ranges, mirror backing
+/// ranges). Preserves partial boundary sub-blocks, Tier-2 dynamic sub-blocks (`write_frames >= 2`),
+/// and any sub-block sharing space with `protected_spans`. Returns the number of sub-blocks cooled.
+pub(super) fn cool_range_in(
+    h: &mut HotBlocks,
+    src: usize,
+    size: usize,
+    protected_spans: &[&[(usize, usize)]],
+    now: std::time::Instant,
+) -> usize {
+    if size < HOT_SUBBLOCK {
+        return 0;
+    }
+    let Some(first_sb) = src.checked_next_multiple_of(HOT_SUBBLOCK) else {
+        return 0;
+    };
+    let Some(end) = src.checked_add(size) else {
+        return 0;
+    };
+    let last_end = end & !(HOT_SUBBLOCK - 1);
+    if first_sb >= last_end {
+        return 0;
+    }
+    let mut cooled = 0usize;
+    let mut evicted_one_shot = false;
+    let mut sb = first_sb;
+    while sb < last_end {
+        let sb_end = sb.saturating_add(HOT_SUBBLOCK);
+        let protected = protected_spans
+            .iter()
+            .any(|spans| span_overlaps_sorted_half_open(sb, sb_end, spans));
+        if !protected {
+            let b = sb & !(HOT_BLOCK - 1);
+            let idx = (sb - b) / HOT_SUBBLOCK;
+            if let Some(&t) = h.hot.get(&b) {
+                if let std::collections::btree_map::Entry::Occupied(mut o) = h.hot_frames.entry(b) {
+                    if o.get().instant == t {
+                        let meta = o.get_mut();
+                        if let Some(sm) = meta.sub[idx] {
+                            if sm.write_frames <= 1 {
+                                meta.sub[idx] = None;
+                                cooled += 1;
+                                if sm.write_frames == 1 {
+                                    h.recent_evicted_one_shot.insert(sb, (now, sm.last_frame));
+                                    evicted_one_shot = true;
+                                }
+                                if meta.sync_from_subs() {
+                                    h.hot.insert(b, meta.instant);
+                                } else {
+                                    h.hot.remove(&b);
+                                    o.remove();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        sb = sb_end;
+    }
+    if cooled > 0 {
+        h.version = h.version.wrapping_add(1);
+    }
+    if evicted_one_shot {
+        prune_recent_evicted(&mut h.recent_evicted_one_shot, now);
+    }
+    cooled
+}
+
+/// Immediately cool strictly-interior Tier-1 64 KiB sub-blocks of a clean, non-streaming resident
+/// texture upload `[src, src + size)` that have zero overlap with `protected_spans` (sparse or
+/// mirror ranges), so static uploaded textures stop getting polled on every subsequent submit.
+/// Future writes remain covered by `mark_hot`, `note_known_write`, and background `ucl-watch-walk`.
+pub(super) fn cool_after_clean_upload(
+    src: usize,
+    size: usize,
+    protected_spans: &[&[(usize, usize)]],
+) -> usize {
+    if size < HOT_SUBBLOCK || !hot_looks() {
+        return 0;
+    }
+    let now = std::time::Instant::now();
+    let mut g = HOT.lock().unwrap();
+    let Some(h) = g.as_mut() else { return 0 };
+    cool_range_in(h, src, size, protected_spans, now)
 }
 
 /// The `HOT_BLOCK` blocks of `pages`, which a look found written, are hot from `now` on at the
@@ -1707,18 +2313,20 @@ mod hot_alloc_coalesce_tests {
         let p2 = cached_hot_runs_with_groups_in(&mut hb, &ranges, t0 + Duration::from_millis(200), 3, params);
         assert!(Arc::ptr_eq(&p0, &p2), "refreshing already-hot block forward must still hit plan_cache");
 
-        // Crossing `t0 + keep` (500 ms) invalidates cache: b1 & b2 expire while b0 stays hot (written at 140 ms).
+        // Crossing `t0 + keep` (500 ms) invalidates cache: b1 & b2 expire while b0's untouched
+        // sub-blocks 1..4 also cool, narrowing b0 from 256 KiB down to the single 64 KiB sub-block
+        // actually written at 140 ms!
         let p3 = cached_hot_runs_with_groups_in(&mut hb, &ranges, t0 + Duration::from_millis(500), 4, params);
         assert!(!Arc::ptr_eq(&p0, &p3), "wall-clock expiry must invalidate cached plan");
         assert_eq!(p3.hot_now, 1);
-        assert_eq!(p3.runs, vec![(b0, HOT_BLOCK)]);
+        assert_eq!(p3.runs, vec![(b0, HOT_SUBBLOCK)]);
 
         // Re-promoting a cold block via `promote_walk_blocks_at` bumps `version` and invalidates immediately.
         assert_eq!(promote_walk_blocks_at(&mut hb, &[b2], t0 + Duration::from_millis(520), 4), 1);
         let p4 = cached_hot_runs_with_groups_in(&mut hb, &ranges, t0 + Duration::from_millis(520), 4, params);
         assert!(!Arc::ptr_eq(&p3, &p4), "newly promoted hot block must invalidate cached plan");
         assert_eq!(p4.hot_now, 2);
-        assert_eq!(p4.runs, vec![(b0, HOT_BLOCK), (b2, HOT_BLOCK)]);
+        assert_eq!(p4.runs, vec![(b0, HOT_SUBBLOCK), (b2, HOT_BLOCK)]);
 
         // Updating `alloc_regions` bumps `version` and rebuilds `alloc_groups` immediately.
         update_alloc_regions_monotonic(&mut hb, 2, vec![(base, 6 * m), (base + 6 * m, 10 * m)]);
@@ -1726,11 +2334,12 @@ mod hot_alloc_coalesce_tests {
         assert!(!Arc::ptr_eq(&p4, &p5), "alloc_regions update must invalidate cached plan");
         assert_eq!(p5.alloc_groups, vec![0..1, 1..2]);
 
-        // Tier 2 frame expiry: at t0 + 140 + 500 = 640 ms (frame 5, delta 2 < 4), b0 survives via
-        // Tier 2 (last_frame = 3, keep_frames = 4 -> expires at frame 7); b2 expires at 1020 ms.
+        // Tier 2 frame expiry: at t0 + 140 + 500 = 640 ms (frame 5, delta 2 < 4), b0's written
+        // 64 KiB sub-block survives via Tier 2 (last_frame = 3, keep_frames = 4 -> expires at
+        // frame 7); b2 expires at 1020 ms.
         let p6 = cached_hot_runs_with_groups_in(&mut hb, &ranges, t0 + Duration::from_millis(1020), 6, params);
         assert_eq!(p6.hot_now, 1);
-        assert_eq!(p6.runs, vec![(b0, HOT_BLOCK)]);
+        assert_eq!(p6.runs, vec![(b0, HOT_SUBBLOCK)]);
         // Frame 6 still hits cache for b0; frame 7 (3 + 4) crosses `next_expire_frame` and evicts b0!
         let p6_hit = cached_hot_runs_with_groups_in(&mut hb, &ranges, t0 + Duration::from_millis(1030), 6, params);
         assert!(Arc::ptr_eq(&p6, &p6_hit), "Tier 2 block before expiry frame must hit cache");
@@ -1738,5 +2347,90 @@ mod hot_alloc_coalesce_tests {
         assert!(!Arc::ptr_eq(&p6, &p7), "reaching Tier 2 expiry frame must invalidate cached plan");
         assert_eq!(p7.hot_now, 0);
         assert!(p7.runs.is_empty());
+    }
+
+    #[test]
+    fn subblock_64k_runtime_defaults_and_clean_upload_cooling_respect_sparse_and_tier2() {
+        use std::time::{Duration, Instant};
+
+        // Runtime default policy verification.
+        assert_eq!(HOT_SUBBLOCK, 64 << 10);
+        assert_eq!(runtime_hot_block_bytes_for(None), 64 << 10);
+        assert_eq!(runtime_hot_block_bytes_for(Some("64")), 64 << 10);
+        assert_eq!(runtime_hot_block_bytes_for(Some("128")), 128 << 10);
+        assert_eq!(runtime_hot_block_bytes_for(Some("256")), 256 << 10);
+        assert_eq!(runtime_hot_gap_for(None), 512 << 10);
+        assert_eq!(runtime_hot_gap_for(Some("8")), 8 << 20);
+        assert_eq!(runtime_hot_frames_for(None), 4);
+        assert_eq!(runtime_max_hot_for(Duration::from_millis(500)), Duration::from_millis(1500));
+
+        // Clean upload cooling: strictly interior, skips sparse/mirror overlap, skips Tier-2.
+        let base = 0xC_0000_0000usize;
+        let ranges = Arc::new(vec![(base, 4 * HOT_BLOCK)]);
+        let t0 = Instant::now();
+        let mut hb = HotBlocks::default();
+        update_alloc_regions_monotonic(&mut hb, 1, vec![(base, 16 << 20)]);
+        let params = HotPlanParams {
+            keep: Duration::from_millis(500),
+            keep_frames: 4,
+            max_keep: Duration::from_millis(1500),
+            gap_cap: 0,
+            adaptive: false,
+            cut_budget: 0,
+        };
+
+        // Seed 4 * 256 KiB = 16 sub-blocks of 64 KiB, then write 1-shot to block 0 and Tier-2 to
+        // sub-block [base + 2*64K, base + 3*64K).
+        let _ = cached_hot_runs_with_groups_in(&mut hb, &ranges, t0, 1, params);
+        keep_hot_in_at(&mut hb, &[base + 0x1000, base + 2 * HOT_SUBBLOCK + 0x1000], t0, 1);
+        keep_hot_in_at(&mut hb, &[base + 2 * HOT_SUBBLOCK + 0x1000], t0 + Duration::from_millis(10), 2);
+
+        // Protect sub-block [base + 1*64K, base + 2*64K) as sparse.
+        let sparse_spans = [(base + HOT_SUBBLOCK, base + 2 * HOT_SUBBLOCK)];
+        // Cool unaligned texture [base + 0x1000, base + 4*64K + 0x1000):
+        // - sub 0 [base, base+64K) is partial leading -> NOT cooled!
+        // - sub 1 [base+64K, base+128K) overlaps sparse -> NOT cooled!
+        // - sub 2 [base+128K, base+192K) is Tier-2 -> NOT cooled!
+        // - sub 3 [base+192K, base+256K) is strict interior, Tier-1, unprotected -> COOLED!
+        let cooled = cool_range_in(
+            &mut hb,
+            base + 0x1000,
+            4 * HOT_SUBBLOCK,
+            &[&sparse_spans],
+            t0 + Duration::from_millis(20),
+        );
+        assert_eq!(cooled, 1, "only strict-interior unprotected Tier-1 sub-block 3 may cool");
+
+        let plan = cached_hot_runs_with_groups_in(&mut hb, &ranges, t0 + Duration::from_millis(20), 2, params);
+        // Block 0 now emits [base, base + 3*64K) (sub 3 excluded!); blocks 1..3 remain [base+256K, base+1M).
+        assert_eq!(
+            plan.runs,
+            vec![(base, 3 * HOT_SUBBLOCK), (base + HOT_BLOCK, 3 * HOT_BLOCK)]
+        );
+        assert!(!range_all_hot_in(&hb, base + 3 * HOT_SUBBLOCK, HOT_SUBBLOCK));
+        assert!(range_all_hot_in(&hb, base, 3 * HOT_SUBBLOCK));
+
+        // Verify fresh_hot_subblocks + cold_walk_subblock_ranges lossless partition on the cooled sub-block:
+        // sub-block 3 MUST appear in cold_walk_subblock_ranges so background walk sees any future write!
+        let mut fresh_subs = Vec::new();
+        assert!(fresh_hot_subblocks_into_in_framed(
+            &hb,
+            t0 + Duration::from_millis(20),
+            2,
+            params.keep,
+            params.keep_frames,
+            params.max_keep,
+            &mut fresh_subs,
+        ));
+        assert!(!fresh_subs.contains(&(base + 3 * HOT_SUBBLOCK)));
+        let mut cold_subs = Vec::new();
+        cold_walk_subblock_ranges_into(&ranges, &fresh_subs, &mut cold_subs);
+        assert_eq!(cold_subs, vec![(base + 3 * HOT_SUBBLOCK, HOT_SUBBLOCK)]);
+
+        // Cool an aligned full 256 KiB texture at block 1 with no sparse overlap -> all 4 sub-blocks cool,
+        // removing block 1 completely from `hb.hot`.
+        let cooled_b1 = cool_range_in(&mut hb, base + HOT_BLOCK, HOT_BLOCK, &[&sparse_spans], t0 + Duration::from_millis(25));
+        assert_eq!(cooled_b1, 4);
+        assert!(!hb.hot.contains_key(&(base + HOT_BLOCK)));
     }
 }
