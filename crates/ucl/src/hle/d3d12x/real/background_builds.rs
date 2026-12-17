@@ -228,10 +228,14 @@ unsafe fn warm_graphics(dev: Dev, d: &OwnedDesc) {
         return;
     }
     let split = graphics_wave32(this);
-    if console_to_dxil_for(vs, Stage::Vertex, 0, split).is_err() {
-        return;
+    {
+        let _tr_guard = super::super::pso_async::enter_translate();
+        if console_to_dxil_for(vs, Stage::Vertex, 0, split).is_err() {
+            return;
+        }
     }
     if let Some(ps) = shader_bytes(&desc.PS).filter(|p| is_console(p)) {
+        let _tr_guard = super::super::pso_async::enter_translate();
         let _ = console_to_dxil_for(ps, Stage::Pixel, 0, split);
     }
 }

@@ -785,6 +785,7 @@ impl<const R: usize> RestorationTicket<R> {
     ) -> Result<NativeGeneration, RehydrateCompletion> {
         let waiting = self.attempt.outcome.lock().unwrap().is_none();
         let start = std::time::Instant::now();
+        let wait_enter_us = timeline_now_us();
         let start_phase = current_compile_phase();
         let at_submit = is_at_submit();
         let stage = if !waiting {
@@ -805,6 +806,11 @@ impl<const R: usize> RestorationTicket<R> {
                 None => "submitting",
             }
         };
+        let build_arc = match pending {
+            Some(p) => Some(p.build.clone()),
+            None => self.attempt.token.evicted.build.upgrade(),
+        };
+        let start_stage = build_arc.as_ref().map(|b| b.live_stage());
         let (kind, record, key, recipe) = match pending {
             Some(p) => (
                 if p.compute { "compute" } else { "graphics" },
@@ -812,17 +818,14 @@ impl<const R: usize> RestorationTicket<R> {
                 p.key,
                 p.manifest_recipe.load(Ordering::Acquire),
             ),
-            None => {
-                let build = self.attempt.token.evicted.build.upgrade();
-                (
-                    build.as_ref().map_or("graphics", |b| {
-                        if b.is_compute() { "compute" } else { "graphics" }
-                    }),
-                    build.as_ref().map_or(0, |b| b.record),
-                    0,
-                    0,
-                )
-            }
+            None => (
+                build_arc.as_ref().map_or("graphics", |b| {
+                    if b.is_compute() { "compute" } else { "graphics" }
+                }),
+                build_arc.as_ref().map_or(0, |b| b.record),
+                0,
+                0,
+            ),
         };
         let evicted_generation = self.attempt.token.evicted.native.id;
         struct ActiveRestoreWaitGuard {
@@ -836,7 +839,15 @@ impl<const R: usize> RestorationTicket<R> {
             }
         }
         let active_guard = waiting.then(|| ActiveRestoreWaitGuard {
-            id: begin_active_wait(start),
+            id: begin_active_wait_for(
+                start,
+                build_arc.as_ref().map(Arc::downgrade),
+                kind,
+                "restoration",
+                record,
+                key,
+                recipe,
+            ),
             start,
         });
         let wait_id = active_guard.as_ref().map_or(0, |g| g.id);
@@ -884,37 +895,54 @@ impl<const R: usize> RestorationTicket<R> {
                 Ok(pin) => pin.id(),
                 Err(_) => evicted_generation,
             };
-            if waited >= std::time::Duration::from_secs(1) {
-                crate::xlog_warn!(
-                    "D3D12.X: thread {} waited {} ms for a {} pipeline restoration wait_id={} cause=restoration stage={} gen={} record={:016x} key={:016x} recipe={:016x} phase={} at_submit={}",
-                    unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() },
-                    waited_ms,
-                    kind,
-                    wait_id,
-                    stage,
-                    report_gen,
-                    record,
-                    key,
-                    recipe,
-                    start_phase.as_str(),
-                    at_submit,
-                );
-            }
-            if waited_ms >= SLOW_WAIT_LOG_MS {
-                record_completed_slow_wait(SlowWaitSample {
-                    wait_id,
-                    kind,
-                    cause: "restoration",
-                    stage,
-                    generation: report_gen,
-                    outcome: if result.is_ok() { "restored" } else { "restore_failed" },
-                    record,
-                    key,
-                    recipe,
-                    phase: start_phase,
-                    at_submit,
-                    waited_ms,
+            let log_long = waited >= std::time::Duration::from_secs(1);
+            let log_slow = waited_ms >= SLOW_WAIT_LOG_MS;
+            if log_long || log_slow {
+                let trace = build_arc.as_ref().map(|b| WaitTimelineTrace {
+                    start_stage: start_stage.unwrap_or_else(|| b.live_stage()),
+                    end_stage: b.live_stage(),
+                    wait_enter_us,
+                    wake_us: timeline_now_us(),
+                    timeline: b.timeline.snapshot(),
                 });
+                if log_long {
+                    let stage_desc = trace
+                        .as_ref()
+                        .map_or_else(|| format!("stage={stage}"), WaitTimelineTrace::format_fields);
+                    crate::xlog_warn!(
+                        "D3D12.X: thread {} waited {} ms for a {} pipeline restoration wait_id={} cause=restoration {} gen={} record={:016x} key={:016x} recipe={:016x} phase={} at_submit={}",
+                        unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() },
+                        waited_ms,
+                        kind,
+                        wait_id,
+                        stage_desc,
+                        report_gen,
+                        record,
+                        key,
+                        recipe,
+                        start_phase.as_str(),
+                        at_submit,
+                    );
+                }
+                if log_slow {
+                    record_completed_slow_wait_with_trace(
+                        SlowWaitSample {
+                            wait_id,
+                            kind,
+                            cause: "restoration",
+                            stage,
+                            generation: report_gen,
+                            outcome: if result.is_ok() { "restored" } else { "restore_failed" },
+                            record,
+                            key,
+                            recipe,
+                            phase: start_phase,
+                            at_submit,
+                            waited_ms,
+                        },
+                        trace.as_ref(),
+                    );
+                }
             }
         }
         result

@@ -716,6 +716,34 @@ pub(super) fn format_slow_wait_line(sample: &SlowWaitSample, bucket: SlowWaitBuc
     )
 }
 
+pub(super) fn format_slow_wait_line_with_trace(
+    sample: &SlowWaitSample,
+    bucket: SlowWaitBucket,
+    trace: Option<&WaitTimelineTrace>,
+) -> String {
+    let Some(trace) = trace else {
+        return format_slow_wait_line(sample, bucket);
+    };
+    format!(
+        "D3D12.X: slow pipeline wait {} ms (count={} total={} ms max={} ms) kind={} wait_id={} cause={} {} gen={} outcome={} record={:016x} key={:016x} recipe={:016x} phase={} at_submit={}",
+        sample.waited_ms,
+        bucket.count,
+        bucket.total_ms,
+        bucket.max_ms,
+        sample.kind,
+        sample.wait_id,
+        sample.cause,
+        trace.format_fields(),
+        sample.generation,
+        sample.outcome,
+        sample.record,
+        sample.key,
+        sample.recipe,
+        sample.phase.as_str(),
+        sample.at_submit,
+    )
+}
+
 pub(super) fn format_slow_wait_summary_line(s: &SlowWaitSummary) -> String {
     format!(
         "D3D12.X: slow pipeline waits (>={} ms): total={} ({} ms, max={} ms) [cold={}({} ms) restoration={}({} ms) backlog={}({} ms) paused_preload={}({} ms)]",
@@ -762,7 +790,10 @@ pub(super) fn format_all_wait_causes_line(s: &AllDurationWaitSummary) -> String 
     )
 }
 
-pub(super) fn record_completed_slow_wait(sample: SlowWaitSample) {
+pub(super) fn record_completed_slow_wait_with_trace(
+    sample: SlowWaitSample,
+    trace: Option<&WaitTimelineTrace>,
+) {
     if sample.waited_ms < SLOW_WAIT_LOG_MS {
         return;
     }
@@ -772,7 +803,7 @@ pub(super) fn record_completed_slow_wait(sample: SlowWaitSample) {
     };
     if let Some(bucket) = bucket {
         if bucket.count == 1 || bucket.count.is_power_of_two() {
-            crate::xlog_info!("{}", format_slow_wait_line(&sample, bucket));
+            crate::xlog_info!("{}", format_slow_wait_line_with_trace(&sample, bucket, trace));
         }
     }
 }
@@ -789,26 +820,55 @@ pub(super) fn all_duration_wait_summary_snapshot() -> AllDurationWaitSummary {
     *ALL_DURATION_WAITS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Strict leaf table of active bind waits `(id, started_at, start_phase)` so 2 s telemetry and
-/// watchdog dumps observe the age of an in-flight wait before it returns, and restoration waits
-/// retain a consistent start-phase filter.
-static ACTIVE_WAITS: Mutex<Vec<(u64, std::time::Instant, CompilePhase)>> = Mutex::new(Vec::new());
+struct ActiveWaitEntry {
+    id: u64,
+    start: std::time::Instant,
+    phase: CompilePhase,
+    build: Option<Weak<Build>>,
+    kind: &'static str,
+    cause: &'static str,
+    record: u64,
+    key: u64,
+    recipe: u64,
+}
 
-pub(super) fn begin_active_wait(start: std::time::Instant) -> u64 {
+/// Strict leaf table of active bind waits retaining a weak `Build` handle so periodic stalled-wait
+/// heartbeats and watchdog dumps observe live stage + `drv_seq` instead of stale enqueue snapshots.
+static ACTIVE_WAITS: Mutex<Vec<ActiveWaitEntry>> = Mutex::new(Vec::new());
+
+pub(super) fn begin_active_wait_for(
+    start: std::time::Instant,
+    build: Option<Weak<Build>>,
+    kind: &'static str,
+    cause: &'static str,
+    record: u64,
+    key: u64,
+    recipe: u64,
+) -> u64 {
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let phase = current_compile_phase();
     ACTIVE_WAITS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push((id, start, phase));
+        .push(ActiveWaitEntry {
+            id,
+            start,
+            phase,
+            build,
+            kind,
+            cause,
+            record,
+            key,
+            recipe,
+        });
     id
 }
 
 fn remove_active_wait(id: u64) -> Option<CompilePhase> {
     let mut active = ACTIVE_WAITS.lock().unwrap_or_else(|e| e.into_inner());
-    let pos = active.iter().position(|&(x, _, _)| x == id)?;
-    Some(active.swap_remove(pos).2)
+    let pos = active.iter().position(|e| e.id == id)?;
+    Some(active.swap_remove(pos).phase)
 }
 
 fn record_completed_wait(waited_us: u64, phase: CompilePhase, cause: &'static str) {
@@ -843,10 +903,45 @@ pub(super) fn active_longest_wait_us_try() -> Option<u64> {
     let now = std::time::Instant::now();
     let max_us = active
         .iter()
-        .map(|&(_, started, _)| now.saturating_duration_since(started).as_micros().min(u64::MAX as u128) as u64)
+        .map(|e| now.saturating_duration_since(e.start).as_micros().min(u64::MAX as u128) as u64)
         .max()
         .unwrap_or(0);
     Some(max_us)
+}
+
+/// Lock-free (`try_lock`-only) periodic heartbeat of active pipeline waits older than `min_age_ms`,
+/// reporting live `stage`, `build_seq`, and `drv_seq` from each wait's `Weak<Build>`.
+pub(super) fn format_stalled_active_waits_line(min_age_ms: u64) -> Option<String> {
+    let active = ACTIVE_WAITS.try_lock().ok()?;
+    let now = std::time::Instant::now();
+    let mut stalled = Vec::new();
+    for entry in active.iter() {
+        let elapsed_ms = now.saturating_duration_since(entry.start).as_millis().min(u64::MAX as u128) as u64;
+        if elapsed_ms < min_age_ms {
+            continue;
+        }
+        let (stage, bseq, dseq) = match entry.build.as_ref().and_then(Weak::upgrade) {
+            Some(b) => (b.live_stage().as_str(), b.timeline.build_seq(), b.timeline.driver_seq()),
+            None => ("unknown", 0, 0),
+        };
+        stalled.push((elapsed_ms, entry.id, entry.kind, entry.cause, stage, bseq, dseq, entry.record, entry.key, entry.recipe));
+    }
+    if stalled.is_empty() {
+        return None;
+    }
+    stalled.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let total = stalled.len();
+    stalled.truncate(8);
+    let details = stalled
+        .iter()
+        .map(|(elapsed_ms, id, kind, cause, stage, bseq, dseq, record, key, recipe)| {
+            format!(
+                "wait_id={id} kind={kind} cause={cause} elapsed_ms={elapsed_ms} stage={stage} build_seq={bseq} drv_seq={dseq} record={record:016x} key={key:016x} recipe={recipe:016x}"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    Some(format!("D3D12.X: active pipeline waits (>={min_age_ms} ms): count={total} [{details}]"))
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -940,6 +1035,9 @@ pub(in crate::hle::d3d12x) fn watchdog_compile_summary() -> String {
         record: u64,
         key: u64,
         state: &'static str,
+        live_stage: &'static str,
+        build_seq: u64,
+        drv_seq: u64,
     }
     let mut seen = HashSet::<usize>::new();
     let mut items = Vec::<PendingInfo>::new();
@@ -987,6 +1085,9 @@ pub(in crate::hle::d3d12x) fn watchdog_compile_summary() -> String {
                 record: b.record,
                 key: p.key,
                 state,
+                live_stage: b.live_stage().as_str(),
+                build_seq: b.timeline.build_seq(),
+                drv_seq: b.timeline.driver_seq(),
             });
         }
     }
@@ -1034,9 +1135,9 @@ pub(in crate::hle::d3d12x) fn watchdog_compile_summary() -> String {
                     "needed".to_string()
                 };
                 if flags.is_empty() {
-                    format!("{kind} {id} {wait_s} {}", it.state)
+                    format!("{kind} {id} {wait_s} {} stage={} bseq={} dseq={}", it.state, it.live_stage, it.build_seq, it.drv_seq)
                 } else {
-                    format!("{kind} {id} {} {wait_s} {}", flags.join("/"), it.state)
+                    format!("{kind} {id} {} {wait_s} {} stage={} bseq={} dseq={}", flags.join("/"), it.state, it.live_stage, it.build_seq, it.drv_seq)
                 }
             })
             .collect::<Vec<_>>()
@@ -1327,6 +1428,9 @@ pub(super) fn start_stats() {
                 }
                 blob_ticks += 1;
                 if blob_ticks % 5 == 0 {
+                    if let Some(stalled_line) = format_stalled_active_waits_line(1000) {
+                        crate::xlog_warn!("{stalled_line}");
+                    }
                     let (blob_total, blob_line) = super::super::real::driver_blob_build_summary();
                     if blob_total > last_blob_total {
                         crate::xlog_info!("D3D12.X: {blob_line}");
@@ -1453,5 +1557,181 @@ mod tests {
         let _ = note_gfx_standin_draw();
         on_present();
         assert!(FRAME_STANDIN_PEAK.load(Ordering::Relaxed) >= 3);
+    }
+
+    #[test]
+    fn build_timeline_stage_transitions_earliest_cas_and_trace_formatting() {
+        let build = Arc::new(Build::new_keyed_kind(
+            Box::new(|| 0),
+            false,
+            None,
+            None,
+            PipelineKind::Compute,
+        ));
+        let bseq = build.timeline.build_seq();
+        assert!(bseq >= 1, "build_seq must be assigned monotonically");
+        assert_eq!(build.live_stage(), BuildStage::Unscheduled);
+        assert_eq!(build.live_stage().as_str(), "unscheduled");
+
+        // Unset phases format cleanly as `-`.
+        let empty = build.timeline.snapshot();
+        assert_eq!(
+            empty.format_tl_ms(100_000, 150_000),
+            "tl_ms(q=- tr=- slot=- drv=- store=- wake=-)"
+        );
+
+        // Earliest-wins CAS keeps first enqueue_us and translate_start_us; stage progresses cleanly.
+        build.timeline.note_enqueue_at(1_000_000);
+        assert_eq!(build.live_stage(), BuildStage::Queued);
+        build.timeline.note_enqueue_at(2_000_000);
+        build.timeline.note_dequeue_at(1_050_000);
+
+        build.timeline.note_translate_start_at(1_060_000);
+        assert_eq!(build.live_stage(), BuildStage::Translating);
+        build.timeline.note_translate_start_at(1_090_000);
+        build.timeline.note_translate_end_at(1_180_000);
+
+        build.timeline.note_driver_slot_enter_at(1_190_000);
+        assert_eq!(build.live_stage(), BuildStage::DriverSlotWait);
+        build.timeline.note_driver_slot_exit_at(42, 1_440_000);
+
+        build.timeline.note_driver_compile_start_at(1_450_000);
+        assert_eq!(build.live_stage(), BuildStage::DriverCompiling);
+        build.timeline.note_driver_compile_end_at(2_950_000);
+
+        build.timeline.note_storing_blob();
+        assert_eq!(build.live_stage(), BuildStage::StoringBlob);
+
+        build.timeline.note_complete_at(3_020_000);
+        assert_eq!(build.live_stage(), BuildStage::Done);
+
+        let snap = build.timeline.snapshot();
+        assert_eq!(snap.build_seq, bseq);
+        assert_eq!(snap.driver_seq, 42);
+        assert_eq!(snap.enqueue_us, 1_000_000);
+        assert_eq!(snap.translate_start_us, 1_060_000);
+        assert_eq!(
+            snap.format_tl_ms(1_010_000, 3_035_000),
+            "tl_ms(q=50 tr=120 slot=250 drv=1500 store=70 wake=15)"
+        );
+
+        // Saturating diffs handle reversed/racing clocks without underflow.
+        assert_eq!(
+            snap.format_tl_ms(3_100_000, 3_050_000),
+            "tl_ms(q=50 tr=120 slot=250 drv=1500 store=70 wake=0)"
+        );
+
+        let trace = WaitTimelineTrace {
+            start_stage: BuildStage::Queued,
+            end_stage: BuildStage::Done,
+            wait_enter_us: 1_010_000,
+            wake_us: 3_035_000,
+            timeline: snap,
+        };
+        let sample = SlowWaitSample {
+            wait_id: 7,
+            kind: "compute",
+            cause: "cold",
+            stage: "queued",
+            generation: 0,
+            outcome: "built",
+            record: 0x1122_3344_5566_7788,
+            key: 0x99AA,
+            recipe: 0xBBCC,
+            phase: CompilePhase::Gameplay,
+            at_submit: false,
+            waited_ms: 2025,
+        };
+        let line = format_slow_wait_line_with_trace(
+            &sample,
+            SlowWaitBucket { count: 1, total_ms: 2025, max_ms: 2025 },
+            Some(&trace),
+        );
+        assert!(
+            line.contains(&format!(
+                "stage=queued->done build_seq={bseq} drv_seq=42 tl_ms(q=50 tr=120 slot=250 drv=1500 store=70 wake=15)"
+            )),
+            "unexpected slow-wait trace line: {line}"
+        );
+
+        // Active-wait heartbeat reads LIVE stage and drv_seq through Weak<Build>.
+        let wait_id = begin_active_wait_for(
+            std::time::Instant::now() - std::time::Duration::from_millis(1500),
+            Some(Arc::downgrade(&build)),
+            "compute",
+            "cold",
+            0x1122_3344_5566_7788,
+            0x99AA,
+            0xBBCC,
+        );
+        let live_line = format_stalled_active_waits_line(1000).expect("stalled wait reported");
+        assert!(
+            live_line.contains(&format!("wait_id={wait_id}"))
+                && live_line.contains("stage=done")
+                && live_line.contains("drv_seq=42"),
+            "unexpected stalled active wait heartbeat: {live_line}"
+        );
+        let _ = remove_active_wait(wait_id);
+    }
+
+    #[test]
+    fn warm_cutoff_gates_speculative_backlog_and_preload_schedule() {
+        assert_eq!(parse_warm_drain_max_secs(None), 0);
+        assert_eq!(parse_warm_drain_max_secs(Some("")), 0);
+        assert_eq!(parse_warm_drain_max_secs(Some("bad")), 0);
+        assert_eq!(parse_warm_drain_max_secs(Some("0")), 0);
+        assert_eq!(parse_warm_drain_max_secs(Some(" 45 ")), 45);
+
+        assert!(workers::should_drop_schedule_for_cutoff(true, true, Priority::Preload, false, false, false));
+        assert!(workers::should_drop_schedule_for_cutoff(true, false, Priority::Speculative, false, false, false));
+        assert!(!workers::should_drop_schedule_for_cutoff(true, true, Priority::Preload, true, false, false));
+        assert!(!workers::should_drop_schedule_for_cutoff(true, false, Priority::Blocking, false, true, false));
+        assert!(!workers::should_drop_schedule_for_cutoff(true, false, Priority::Foreground, false, false, true));
+        assert!(!workers::should_drop_schedule_for_cutoff(false, true, Priority::Preload, false, false, false));
+
+        {
+            let _cutoff = TestWarmCutoffGuard::set(true);
+            assert!(is_warm_cutoff());
+        }
+        assert!(!is_warm_cutoff() || WARM_CUTOFF.load(Ordering::Acquire));
+
+        let mut b = Backlog::default();
+        let make_build = |rec: u64, kind: PipelineKind, warm: bool| {
+            Arc::new(
+                Build::new_keyed_kind(Box::new(|| 0), false, None, None, kind)
+                    .with_submit(true, rec, warm.then(|| Box::new(|| {}) as Warm)),
+            )
+        };
+        b.push(make_build(1, PipelineKind::Compute, false));
+        b.push(make_build(2, PipelineKind::Graphics, true));
+        b.push_ranked(10, make_build(3, PipelineKind::Compute, false));
+        b.push_ranked(11, make_build(4, PipelineKind::Graphics, true));
+        let spared_unwanted = make_build(5, PipelineKind::Compute, false);
+        spared_unwanted.sent.store(true, Ordering::Release);
+        b.spared.push_back(spared_unwanted);
+        let spared_wanted = make_build(6, PipelineKind::Compute, false);
+        spared_wanted.sent.store(true, Ordering::Release);
+        spared_wanted.wanted.store(true, Ordering::Release);
+        b.spared.push_back(spared_wanted);
+
+        // Under cutoff: only explicitly wanted spared item pops; all speculative lanes stay blocked.
+        let (first, _) = b.next_with_cutoff(true, true, true, true).expect("wanted spared pops under cutoff");
+        assert_eq!(first.record, 6);
+        b.built(false, true);
+        assert!(
+            b.next_with_cutoff(true, true, true, true).is_none(),
+            "cutoff must not pop speculative Warm/unused/ranked/unwanted-spared items"
+        );
+
+        // `clear_speculative` clears every unstarted speculative lane while keeping wanted spared.
+        let spared_wanted_2 = make_build(7, PipelineKind::Compute, false);
+        spared_wanted_2.sent.store(true, Ordering::Release);
+        spared_wanted_2.wanted.store(true, Ordering::Release);
+        b.spared.push_back(spared_wanted_2);
+        let removed = b.clear_speculative();
+        assert_eq!(removed.len(), 5);
+        assert_eq!(b.len(), 1);
+        assert_eq!(b.spared.len(), 1);
+        assert_eq!(b.spared[0].record, 7);
     }
 }

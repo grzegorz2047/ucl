@@ -756,6 +756,7 @@ pub fn host_main(boot_path: &Path) -> i32 {
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_secs(secs));
             // (before anything the title still needs is shut down)
+            crate::hle::d3d12x::pso_async::maybe_drain_for_warm_cutoff();
             crate::hle::d3d12x::gpu_history::wait_for_report();
             let (shown, presented) = crate::hle::d3d12x::present::counters();
             crate::xlog_info!("UCL_RUN_SECONDS: {secs} s – ending the title ({shown} frames shown, {presented} PresentX calls)");

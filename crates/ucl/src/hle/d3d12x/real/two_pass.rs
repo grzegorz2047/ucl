@@ -376,7 +376,10 @@ pub(super) fn two_pass_ps(ps: Option<&[u8]>, split_wave64: bool, rt32_mask: u8) 
 pub(super) fn two_pass_ps_with(ps: Option<&[u8]>, split_wave64: bool, rt32_mask: u8, quad_sample_mask: bool) -> Result<(Option<Vec<u8>>, Vec<crate::gpu::recomp::pso::StaticSampler>), String> {
     use crate::gpu::recomp::pso::{console_ps_to_dxil_with, is_console};
     match ps {
-        Some(p) if is_console(p) => console_ps_to_dxil_with(p, 0, split_wave64, rt32_mask, quad_sample_mask).map(|c| (Some(c.dxil), c.samplers)).map_err(|e| format!("PS: {e}")),
+        Some(p) if is_console(p) => {
+            let _tr_guard = super::super::pso_async::enter_translate();
+            console_ps_to_dxil_with(p, 0, split_wave64, rt32_mask, quad_sample_mask).map(|c| (Some(c.dxil), c.samplers)).map_err(|e| format!("PS: {e}"))
+        }
         Some(p) => Ok((Some(p.to_vec()), Vec::new())),
         None => Ok((None, Vec::new())),
     }
@@ -425,7 +428,7 @@ pub(super) unsafe fn create_two_pass_mesh_pso(
         let desc = [stream.0.len(), stream.0.as_ptr() as usize];
         let mut raw = std::ptr::null_mut();
         let mem_start = blob.is_some().then(memory_avail_mb).flatten();
-        let (hr, took) = driver_compile_identified(label, mesh_bytes, false, None, blob.is_some(), || {
+        let (hr, took) = driver_compile_identified_hr(label, mesh_bytes, false, None, blob.is_some(), || {
             finish_pso(this, fs, desc.as_ptr().cast(), riid, &mut raw)
         });
         if let Some(b) = blob {
@@ -513,25 +516,38 @@ pub(super) unsafe fn finish_two_pass(this: *mut c_void, stream: &StreamOut, tp: 
     let mut slot = None;
     let mut take_cold_slot = || {
         if gate && slot.is_none() {
+            if should_bail_for_warm_cutoff(false) {
+                return;
+            }
             let waited = std::time::Instant::now();
             let gate_stall = crate::stall::span(crate::stall::StallKind::DriverCompileGate);
-            slot = Some(if medium {
-                big_compile_turn(
+            super::super::pso_async::note_driver_slot_enter();
+            slot = if medium {
+                try_big_compile_turn_with_priority(
                     &MEDIUM_COMPILES,
                     || big_compile_commit_free(big_compile_headroom(bytes)),
+                    super::super::pso_async::build_is_blocked,
                     super::super::pso_async::build_is_wanted,
                     super::super::pso_async::build_is_ahead,
+                    super::super::pso_async::build_yields_to_urgent,
+                    || should_bail_for_warm_cutoff(false),
                 )
             } else {
-                huge_compile_turn(bytes)
-            });
+                try_huge_compile_turn(bytes, || should_bail_for_warm_cutoff(false))
+            };
+            super::super::pso_async::note_driver_slot_exit(0);
             drop(gate_stall);
-            crate::xlog_info!("D3D12.X: two-pass {kind} PSO ({bytes} B DXIL) gated, waited {} ms", waited.elapsed().as_millis());
+            if slot.is_some() {
+                crate::xlog_info!("D3D12.X: two-pass {kind} PSO ({bytes} B DXIL) gated, waited {} ms", waited.elapsed().as_millis());
+            }
         }
     };
     let (mesh_pso, greused) = match create_two_pass_mesh_pso(this, stream, mesh_rs, ps_samplers, kind, riid, &mut take_cold_slot) {
         Ok(pair) => pair,
         Err(hr) => {
+            if hr == crate::util::E_ABORT && super::super::pso_async::is_warm_cutoff() {
+                return hr;
+            }
             note_translation_error(format!("the driver rejected the {} pipeline from the console {kind} ({hr:#x})", if tp.draw == TwoPassDraw::Vertices { "vertex" } else { "mesh" }));
             return E_INVALIDARG;
         }
@@ -576,7 +592,7 @@ pub(super) unsafe fn finish_two_pass(this: *mut c_void, stream: &StreamOut, tp: 
     let c_mem_start = ccached.is_some().then(memory_avail_mb).flatten();
     let (mut hc, mut cin_driver) = if compute_from_library {
         (S_OK, std::time::Duration::ZERO)
-    } else { driver_compile_identified("compute pass", tp.cs.len(), false, None, ccached.is_some(), || {
+    } else { driver_compile_identified_hr("compute pass", tp.cs.len(), false, None, ccached.is_some(), || {
         driver_pso(fc, this, &cdesc as *const _ as *const c_void, &iid, &mut compute)
     }) };
     if let Some(b) = ccached.as_deref() {
@@ -602,7 +618,7 @@ pub(super) unsafe fn finish_two_pass(this: *mut c_void, stream: &StreamOut, tp: 
         take_cold_slot();
         cdesc.CachedPSO = D3D12_CACHED_PIPELINE_STATE::default();
         compute = std::ptr::null_mut();
-        let (retried, took) = driver_compile_identified("compute pass retry", tp.cs.len(), false, None, false, || {
+        let (retried, took) = driver_compile_identified_hr("compute pass retry", tp.cs.len(), false, None, false, || {
             driver_pso(fc, this, &cdesc as *const _ as *const c_void, &iid, &mut compute)
         });
         hc = retried;
@@ -627,6 +643,9 @@ pub(super) unsafe fn finish_two_pass(this: *mut c_void, stream: &StreamOut, tp: 
     }
     drop(slot);
     if hc < 0 || compute.is_null() {
+        if hc == crate::util::E_ABORT && super::super::pso_async::is_warm_cutoff() {
+            return hc;
+        }
         note_translation_error(format!("the driver rejected the compute pass of the console {kind} ({hc:#x})"));
         return E_INVALIDARG;
     }
@@ -677,8 +696,12 @@ pub(super) unsafe fn translated_gs_pso(this: *mut c_void, d: &D3D12_GRAPHICS_PIP
     if let Some(p) = shader_bytes(&d.PS).filter(|p| crate::gpu::recomp::pso::is_console(p)) {
         super::gfx_export_audit::audit_console_ps(p, d.NumRenderTargets, &d.RTVFormats);
     }
+    let gs_tp = {
+        let _tr_guard = super::super::pso_async::enter_translate();
+        crate::gpu::recomp::pso::console_geometry(vs, gs, shader_bytes(&d.PS), wave32_only(this))
+    };
     let (tp, (ps, ps_samplers)) = match (
-        crate::gpu::recomp::pso::console_geometry(vs, gs, shader_bytes(&d.PS), wave32_only(this)),
+        gs_tp,
         two_pass_ps(shader_bytes(&d.PS), graphics_wave32(this), rt32),
     ) {
         (Ok(tp), Ok(ps)) => (tp, ps),

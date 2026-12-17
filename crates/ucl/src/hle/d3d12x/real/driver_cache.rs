@@ -4,7 +4,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 /// Bumpable cache generation tag mixed into driver-blob file names, graphics file hashes,
 /// and in-memory driver-blob keys so warm cache runs can never mismatch static-sampler
@@ -521,6 +521,90 @@ pub(super) fn counts() -> (u64, u64, u64) {
 
 static REFERENCE_BLOBS: AtomicBool = AtomicBool::new(false);
 static ACTIVE_KEEPS: Mutex<Option<std::collections::HashSet<PathBuf>>> = Mutex::new(None);
+static ACTIVE_KEEP_WRITES: AtomicUsize = AtomicUsize::new(0);
+static WRITTEN_BLOBS: Mutex<Vec<(PathBuf, u64)>> = Mutex::new(Vec::new());
+
+struct ActiveKeepWriteGuard;
+
+impl ActiveKeepWriteGuard {
+    fn enter() -> Self {
+        ACTIVE_KEEP_WRITES.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for ActiveKeepWriteGuard {
+    fn drop(&mut self) {
+        ACTIVE_KEEP_WRITES.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Number of active driver-blob keep/write operations currently in flight (`KeepTurn` or `write`).
+pub(crate) fn active_keep_writes() -> usize {
+    ACTIVE_KEEP_WRITES.load(Ordering::Acquire)
+}
+
+fn parse_sync_writes(drain_secs: Option<&str>, sync_env: Option<&str>) -> bool {
+    let drain_on = drain_secs
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .is_some_and(|n| n > 0);
+    let sync_on = sync_env.is_some_and(|v| {
+        let t = v.trim();
+        t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("on")
+    });
+    drain_on || sync_on
+}
+
+fn sync_writes_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        parse_sync_writes(
+            std::env::var("UCL_WARM_DRAIN_MAX_SECS").ok().as_deref(),
+            std::env::var("UCL_PSO_DISK_CACHE_SYNC").ok().as_deref(),
+        )
+    })
+}
+
+fn verify_written_blobs_in(
+    driver_dir: &Path,
+    entries: &[(PathBuf, u64)],
+    pid: u32,
+) -> (usize, usize, usize, usize) {
+    let checked = entries.len();
+    let mut ok = 0usize;
+    let mut bad = 0usize;
+    for (path, expected_len) in entries {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_file() && meta.len() == *expected_len => ok += 1,
+            _ => bad += 1,
+        }
+    }
+    let marker = format!(".tmp{pid}-");
+    let mut leftover_tmp = 0usize;
+    if let Ok(read_dir) = std::fs::read_dir(driver_dir) {
+        for entry in read_dir.flatten() {
+            let name = entry.file_name();
+            if name.to_string_lossy().contains(&marker) {
+                leftover_tmp += 1;
+            }
+        }
+    }
+    (checked, ok, bad, leftover_tmp)
+}
+
+/// Verify every driver blob persisted by `KeepTurn::store` in this process (`symlink_metadata` file
+/// check + exact byte length) and count any leftover `*.tmp{pid}-*` staging files in the driver
+/// cache directory.
+pub(crate) fn verify_written_blobs() -> (usize, usize, usize, usize) {
+    let entries = std::mem::take(&mut *WRITTEN_BLOBS.lock().unwrap_or_else(|e| e.into_inner()));
+    let driver_dir = crate::gpu::recomp::dxc::cache_dir().join("driver");
+    let (checked, ok, bad, leftover_tmp) =
+        verify_written_blobs_in(&driver_dir, &entries, std::process::id());
+    crate::xlog_info!(
+        "D3D12.X: warm drain blob verify: checked={checked} ok={ok} bad={bad} leftover_tmp={leftover_tmp}"
+    );
+    (checked, ok, bad, leftover_tmp)
+}
 
 /// Split pipelines with different root ABIs cannot share a persisted driver blob.
 #[allow(dead_code)]
@@ -989,13 +1073,18 @@ pub fn write(p: &Path, bytes: &[u8]) -> bool {
     if bytes.is_empty() {
         return false;
     }
+    let _active = ActiveKeepWriteGuard::enter();
     if let Some(dir) = p.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
     let Ok((tmp, mut file)) = create_staging_file(p) else { return false };
     let written = {
         let _stall = crate::stall::span(crate::stall::StallKind::CacheIo);
-        file.write_all(bytes).is_ok()
+        let mut ok = file.write_all(bytes).is_ok();
+        if ok && sync_writes_enabled() {
+            ok = file.sync_data().is_ok();
+        }
+        ok
     };
     drop(file);
     let ok = written && {
@@ -1020,7 +1109,7 @@ pub(super) fn worth_keeping(took: std::time::Duration, min: std::time::Duration)
 /// pathname before capturing bytes as well as reserving the in-memory key. A build shorter
 /// than `min` gets no turn (`keep_threshold`, `compute_keep_threshold`; zero for a
 /// preparation worker).
-pub(super) struct KeepTurn(PathBuf, std::time::Duration);
+pub(super) struct KeepTurn(PathBuf, std::time::Duration, #[allow(dead_code)] ActiveKeepWriteGuard);
 
 impl KeepTurn {
     pub(super) fn new(p: &Path, took: std::time::Duration, min: std::time::Duration) -> Option<Self> {
@@ -1028,11 +1117,19 @@ impl KeepTurn {
             return None;
         }
         let mut active = ACTIVE_KEEPS.lock().unwrap();
-        active.get_or_insert_with(std::collections::HashSet::new).insert(p.to_owned()).then(|| Self(p.to_owned(), took))
+        active.get_or_insert_with(std::collections::HashSet::new).insert(p.to_owned()).then(|| {
+            super::super::pso_async::note_storing_blob();
+            Self(p.to_owned(), took, ActiveKeepWriteGuard::enter())
+        })
     }
 
     pub(super) fn store(&self, blob: &[u8]) -> bool {
+        super::super::pso_async::note_storing_blob();
         if write(&self.0, blob) {
+            WRITTEN_BLOBS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((self.0.clone(), blob.len() as u64));
             let n = STORED.fetch_add(1, Ordering::Relaxed) + 1;
             if n.is_power_of_two() {
                 crate::xlog_info!("D3D12.X: {n} driver blobs kept on disk for the next run (this one: {} ms, {} KB)", self.1.as_millis(), blob.len() >> 10);
@@ -1064,3 +1161,49 @@ pub fn keep(p: &Path, blob: &[u8], took: std::time::Duration) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod warm_drain_tests {
+    use super::*;
+
+    #[test]
+    fn sync_writes_parser_and_written_blob_verifier() {
+        assert!(!parse_sync_writes(None, None));
+        assert!(!parse_sync_writes(Some("0"), Some("0")));
+        assert!(parse_sync_writes(Some("30"), None));
+        assert!(parse_sync_writes(None, Some("1")));
+        assert!(parse_sync_writes(Some("0"), Some("true")));
+
+        let before = active_keep_writes();
+        {
+            let _g = ActiveKeepWriteGuard::enter();
+            assert_eq!(active_keep_writes(), before + 1);
+        }
+        assert_eq!(active_keep_writes(), before);
+
+        let dir = std::env::temp_dir().join(format!(
+            "ucl-warm-blob-verify-{}-{}",
+            std::process::id(),
+            super::super::super::pso_async::timeline_now_us()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let ok_path = dir.join("ok.pso");
+        let bad_len_path = dir.join("bad_len.pso");
+        let missing_path = dir.join("missing.pso");
+        let tmp_own = dir.join(format!("aborted.tmp{}-0", 7777u32));
+        let tmp_other = dir.join("aborted.tmp8888-0");
+        assert!(write(&ok_path, b"abcdef"));
+        assert!(write(&bad_len_path, b"abc"));
+        let _ = std::fs::write(&tmp_own, b"half");
+        let _ = std::fs::write(&tmp_other, b"other");
+
+        let entries = vec![
+            (ok_path.clone(), 6),
+            (bad_len_path.clone(), 10),
+            (missing_path.clone(), 4),
+        ];
+        let (checked, ok, bad, leftover_tmp) = verify_written_blobs_in(&dir, &entries, 7777);
+        assert_eq!((checked, ok, bad, leftover_tmp), (3, 1, 2, 1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

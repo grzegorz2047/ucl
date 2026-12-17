@@ -76,8 +76,279 @@ impl PipelineKind {
     }
 }
 
+/// Process-wide monotonic epoch for lock-free per-build timeline timestamps.
+static TIMELINE_EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+static NEXT_BUILD_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Process-wide monotonic microseconds (`>= 1` so `0` unambiguously means unset).
+pub(super) fn timeline_now_us() -> u64 {
+    let us = TIMELINE_EPOCH
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_micros();
+    (us.min((u64::MAX - 1) as u128) as u64) + 1
+}
+
+/// Live pipeline build stage recorded lock-free on `BuildTimeline`.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BuildStage {
+    Unscheduled = 0,
+    Queued = 1,
+    Translating = 2,
+    DriverSlotWait = 3,
+    DriverCompiling = 4,
+    StoringBlob = 5,
+    Done = 6,
+}
+
+impl BuildStage {
+    pub(super) const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Queued,
+            2 => Self::Translating,
+            3 => Self::DriverSlotWait,
+            4 => Self::DriverCompiling,
+            5 => Self::StoringBlob,
+            6 => Self::Done,
+            _ => Self::Unscheduled,
+        }
+    }
+
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unscheduled => "unscheduled",
+            Self::Queued => "queued",
+            Self::Translating => "translating",
+            Self::DriverSlotWait => "driver_slot_wait",
+            Self::DriverCompiling => "driver_compiling",
+            Self::StoringBlob => "storing_blob",
+            Self::Done => "done",
+        }
+    }
+}
+
+/// Zero-allocation, lock-free per-build timeline embedded directly in `Build`.
+pub(super) struct BuildTimeline {
+    build_seq: AtomicU64,
+    driver_seq: AtomicU64,
+    enqueue_us: AtomicU64,
+    dequeue_us: AtomicU64,
+    translate_start_us: AtomicU64,
+    translate_end_us: AtomicU64,
+    slot_enter_us: AtomicU64,
+    slot_exit_us: AtomicU64,
+    driver_start_us: AtomicU64,
+    driver_end_us: AtomicU64,
+    complete_us: AtomicU64,
+    live_stage: AtomicU8,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct TimelineSnapshot {
+    pub(super) build_seq: u64,
+    pub(super) driver_seq: u64,
+    pub(super) enqueue_us: u64,
+    pub(super) dequeue_us: u64,
+    pub(super) translate_start_us: u64,
+    pub(super) translate_end_us: u64,
+    pub(super) slot_enter_us: u64,
+    pub(super) slot_exit_us: u64,
+    pub(super) driver_start_us: u64,
+    pub(super) driver_end_us: u64,
+    pub(super) complete_us: u64,
+    pub(super) live_stage: u8,
+}
+
+impl BuildTimeline {
+    fn new(build_seq: u64) -> Self {
+        Self {
+            build_seq: AtomicU64::new(build_seq),
+            driver_seq: AtomicU64::new(0),
+            enqueue_us: AtomicU64::new(0),
+            dequeue_us: AtomicU64::new(0),
+            translate_start_us: AtomicU64::new(0),
+            translate_end_us: AtomicU64::new(0),
+            slot_enter_us: AtomicU64::new(0),
+            slot_exit_us: AtomicU64::new(0),
+            driver_start_us: AtomicU64::new(0),
+            driver_end_us: AtomicU64::new(0),
+            complete_us: AtomicU64::new(0),
+            live_stage: AtomicU8::new(BuildStage::Unscheduled as u8),
+        }
+    }
+
+    #[inline]
+    pub(super) fn build_seq(&self) -> u64 {
+        self.build_seq.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(super) fn driver_seq(&self) -> u64 {
+        self.driver_seq.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(super) fn live_stage(&self) -> BuildStage {
+        BuildStage::from_u8(self.live_stage.load(Ordering::Acquire))
+    }
+
+    #[inline]
+    fn set_stage(&self, stage: BuildStage) {
+        self.live_stage.store(stage as u8, Ordering::Release);
+    }
+
+    #[inline]
+    pub(super) fn note_enqueue_at(&self, t: u64) {
+        let _ = self.enqueue_us.compare_exchange(0, t, Ordering::Relaxed, Ordering::Relaxed);
+        let _ = self.live_stage.compare_exchange(
+            BuildStage::Unscheduled as u8,
+            BuildStage::Queued as u8,
+            Ordering::Release,
+            Ordering::Acquire,
+        );
+    }
+
+    #[inline]
+    pub(super) fn note_dequeue_at(&self, t: u64) {
+        let _ = self.dequeue_us.compare_exchange(0, t, Ordering::Relaxed, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(super) fn note_translate_start_at(&self, t: u64) {
+        let _ = self.translate_start_us.compare_exchange(0, t, Ordering::Relaxed, Ordering::Relaxed);
+        self.set_stage(BuildStage::Translating);
+    }
+
+    #[inline]
+    pub(super) fn note_translate_end_at(&self, t: u64) {
+        self.translate_end_us.store(t, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(super) fn note_driver_slot_enter_at(&self, t: u64) {
+        let _ = self.slot_enter_us.compare_exchange(0, t, Ordering::Relaxed, Ordering::Relaxed);
+        self.set_stage(BuildStage::DriverSlotWait);
+    }
+
+    #[inline]
+    pub(super) fn note_driver_slot_exit_at(&self, seq: u64, t: u64) {
+        if seq != 0 {
+            self.driver_seq.store(seq, Ordering::Relaxed);
+        }
+        if self.slot_enter_us.load(Ordering::Relaxed) != 0 {
+            self.slot_exit_us.store(t, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub(super) fn note_driver_compile_start_at(&self, t: u64) {
+        let _ = self.driver_start_us.compare_exchange(0, t, Ordering::Relaxed, Ordering::Relaxed);
+        self.set_stage(BuildStage::DriverCompiling);
+    }
+
+    #[inline]
+    pub(super) fn note_driver_compile_end_at(&self, t: u64) {
+        self.driver_end_us.store(t, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(super) fn note_storing_blob(&self) {
+        self.set_stage(BuildStage::StoringBlob);
+    }
+
+    #[inline]
+    pub(super) fn note_complete_at(&self, t: u64) {
+        self.complete_us.store(t, Ordering::Relaxed);
+        self.set_stage(BuildStage::Done);
+    }
+
+    pub(super) fn snapshot(&self) -> TimelineSnapshot {
+        TimelineSnapshot {
+            build_seq: self.build_seq.load(Ordering::Relaxed),
+            driver_seq: self.driver_seq.load(Ordering::Relaxed),
+            enqueue_us: self.enqueue_us.load(Ordering::Relaxed),
+            dequeue_us: self.dequeue_us.load(Ordering::Relaxed),
+            translate_start_us: self.translate_start_us.load(Ordering::Relaxed),
+            translate_end_us: self.translate_end_us.load(Ordering::Relaxed),
+            slot_enter_us: self.slot_enter_us.load(Ordering::Relaxed),
+            slot_exit_us: self.slot_exit_us.load(Ordering::Relaxed),
+            driver_start_us: self.driver_start_us.load(Ordering::Relaxed),
+            driver_end_us: self.driver_end_us.load(Ordering::Relaxed),
+            complete_us: self.complete_us.load(Ordering::Relaxed),
+            live_stage: self.live_stage.load(Ordering::Acquire),
+        }
+    }
+}
+
+fn fmt_phase_ms(start_us: u64, end_us: u64) -> String {
+    if start_us == 0 || end_us == 0 {
+        "-".to_string()
+    } else {
+        (end_us.saturating_sub(start_us) / 1000).to_string()
+    }
+}
+
+impl TimelineSnapshot {
+    pub(super) fn format_tl_ms(&self, wait_enter_us: u64, wake_us: u64) -> String {
+        let wake_start = if self.complete_us != 0 {
+            self.complete_us.max(wait_enter_us)
+        } else {
+            0
+        };
+        format!(
+            "tl_ms(q={} tr={} slot={} drv={} store={} wake={})",
+            fmt_phase_ms(self.enqueue_us, self.dequeue_us),
+            fmt_phase_ms(self.translate_start_us, self.translate_end_us),
+            fmt_phase_ms(self.slot_enter_us, self.slot_exit_us),
+            fmt_phase_ms(self.driver_start_us, self.driver_end_us),
+            fmt_phase_ms(self.driver_end_us, self.complete_us),
+            fmt_phase_ms(wake_start, wake_us),
+        )
+    }
+
+    pub(super) fn earliest_started_us(&self) -> u64 {
+        for t in [
+            self.enqueue_us,
+            self.dequeue_us,
+            self.translate_start_us,
+            self.slot_enter_us,
+            self.driver_start_us,
+        ] {
+            if t != 0 {
+                return t;
+            }
+        }
+        0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct WaitTimelineTrace {
+    pub(super) start_stage: BuildStage,
+    pub(super) end_stage: BuildStage,
+    pub(super) wait_enter_us: u64,
+    pub(super) wake_us: u64,
+    pub(super) timeline: TimelineSnapshot,
+}
+
+impl WaitTimelineTrace {
+    pub(super) fn format_fields(&self) -> String {
+        format!(
+            "stage={}->{} build_seq={} drv_seq={} {}",
+            self.start_stage.as_str(),
+            self.end_stage.as_str(),
+            self.timeline.build_seq,
+            self.timeline.driver_seq,
+            self.timeline.format_tl_ms(self.wait_enter_us, self.wake_us),
+        )
+    }
+}
+
 /// A pipeline build independent of the title-visible stand-ins that requested it.
 struct Build {
+    /// Lock-free monotonic timestamps and live stage for per-wait diagnostics and drain reporting.
+    timeline: BuildTimeline,
     /// Authoritative pipeline kind supplied by its creation path. Never infer this from the
     /// optional compute coalescing key: not every compute build has one.
     kind: PipelineKind,
@@ -357,6 +628,71 @@ pub(super) fn build_yields_to_urgent() -> bool {
     })
 }
 
+/// RAII guard marking the current worker's `Build` as translating shaders via DXC.
+pub(super) struct TranslateGuard(Option<Arc<Build>>);
+
+impl Drop for TranslateGuard {
+    fn drop(&mut self) {
+        if let Some(build) = self.0.take() {
+            build.timeline.note_translate_end_at(timeline_now_us());
+        }
+    }
+}
+
+/// Mark the current worker's `Build` as translating until the returned guard drops (no-op off workers).
+pub(super) fn enter_translate() -> TranslateGuard {
+    let build = BUILDING.with(|b| b.borrow().clone());
+    if let Some(ref b) = build {
+        b.timeline.note_translate_start_at(timeline_now_us());
+    }
+    TranslateGuard(build)
+}
+
+/// Mark the current worker's `Build` as waiting on a driver compile slot/gate.
+pub(super) fn note_driver_slot_enter() {
+    BUILDING.with(|b| {
+        if let Some(build) = b.borrow().as_ref() {
+            build.timeline.note_driver_slot_enter_at(timeline_now_us());
+        }
+    });
+}
+
+/// Mark the current worker's `Build` as having exited a driver compile slot/gate with `seq`.
+pub(super) fn note_driver_slot_exit(seq: u64) {
+    BUILDING.with(|b| {
+        if let Some(build) = b.borrow().as_ref() {
+            build.timeline.note_driver_slot_exit_at(seq, timeline_now_us());
+        }
+    });
+}
+
+/// Mark the current worker's `Build` as entering D3D12 driver compilation.
+pub(super) fn note_driver_compile_start() {
+    BUILDING.with(|b| {
+        if let Some(build) = b.borrow().as_ref() {
+            build.timeline.note_driver_compile_start_at(timeline_now_us());
+        }
+    });
+}
+
+/// Mark the current worker's `Build` as exiting D3D12 driver compilation.
+pub(super) fn note_driver_compile_end() {
+    BUILDING.with(|b| {
+        if let Some(build) = b.borrow().as_ref() {
+            build.timeline.note_driver_compile_end_at(timeline_now_us());
+        }
+    });
+}
+
+/// Mark the current worker's `Build` as storing a compiled driver blob to disk.
+pub(super) fn note_storing_blob() {
+    BUILDING.with(|b| {
+        if let Some(build) = b.borrow().as_ref() {
+            build.timeline.note_storing_blob();
+        }
+    });
+}
+
 /// RAII guard marking the current worker's `Build` as actively executing inside D3D12
 /// `Create*PipelineState` (past all compile-slot gates).
 pub(super) struct InDriverGuard(Option<Arc<Build>>);
@@ -364,7 +700,10 @@ pub(super) struct InDriverGuard(Option<Arc<Build>>);
 impl Drop for InDriverGuard {
     fn drop(&mut self) {
         if let Some(build) = self.0.take() {
+            build.timeline.note_driver_compile_end_at(timeline_now_us());
             build.in_driver.fetch_sub(1, Ordering::AcqRel);
+        } else {
+            note_driver_compile_end();
         }
     }
 }
@@ -376,7 +715,72 @@ pub(super) fn enter_driver_compile() -> InDriverGuard {
     if let Some(ref b) = build {
         b.in_driver.fetch_add(1, Ordering::AcqRel);
     }
+    note_driver_compile_start();
     InDriverGuard(build)
+}
+
+struct ActiveDriverCompileTrack {
+    id: u64,
+    kind: String,
+    build_seq: u64,
+    drv_seq: u64,
+    record: u64,
+    dxil_bytes: usize,
+    started_us: u64,
+    build: Option<Weak<Build>>,
+}
+
+static ACTIVE_DRIVER_COMPILES_COUNT: AtomicUsize = AtomicUsize::new(0);
+static NEXT_ACTIVE_DRIVER_TRACK_ID: AtomicU64 = AtomicU64::new(1);
+static ACTIVE_DRIVER_COMPILE_REGISTRY: Mutex<Vec<ActiveDriverCompileTrack>> = Mutex::new(Vec::new());
+
+pub(super) struct ActiveDriverTrackGuard {
+    id: u64,
+}
+
+impl Drop for ActiveDriverTrackGuard {
+    fn drop(&mut self) {
+        let removed = {
+            let mut reg = ACTIVE_DRIVER_COMPILE_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+            reg.iter()
+                .position(|e| e.id == self.id)
+                .map(|pos| reg.swap_remove(pos))
+        };
+        drop(removed);
+        ACTIVE_DRIVER_COMPILES_COUNT.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+pub(super) fn enter_active_driver_compile(
+    kind: &str,
+    drv_seq: u64,
+    record: Option<u64>,
+    dxil_bytes: usize,
+) -> ActiveDriverTrackGuard {
+    let id = NEXT_ACTIVE_DRIVER_TRACK_ID.fetch_add(1, Ordering::Relaxed);
+    let build = BUILDING.with(|b| b.borrow().clone());
+    let build_seq = build.as_ref().map_or(0, |b| b.timeline.build_seq());
+    let rec = record.filter(|&r| r != 0).unwrap_or_else(|| build.as_ref().map_or(0, |b| b.record));
+    let started_us = timeline_now_us();
+    ACTIVE_DRIVER_COMPILES_COUNT.fetch_add(1, Ordering::AcqRel);
+    ACTIVE_DRIVER_COMPILE_REGISTRY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(ActiveDriverCompileTrack {
+            id,
+            kind: kind.to_string(),
+            build_seq,
+            drv_seq,
+            record: rec,
+            dxil_bytes,
+            started_us,
+            build: build.as_ref().map(Arc::downgrade),
+        });
+    ActiveDriverTrackGuard { id }
+}
+
+pub(super) fn active_driver_compiles() -> usize {
+    ACTIVE_DRIVER_COMPILES_COUNT.load(Ordering::Acquire)
 }
 
 /// Run `f` with `build_is_late() == true` on the current thread, restoring the previous state on
@@ -474,10 +878,19 @@ fn set_after_defer_retry_now_for_test(hook: impl FnOnce() + 'static) -> AfterDef
     AfterDeferRetryNowGuard(prev)
 }
 
+static RUNNING_BUILDS: AtomicUsize = AtomicUsize::new(0);
+
 struct RunningBuild<'a> {
     build: &'a Build,
     preload: bool,
     normal_pool: bool,
+}
+
+impl<'a> RunningBuild<'a> {
+    fn enter(build: &'a Build, preload: bool, normal_pool: bool) -> Self {
+        RUNNING_BUILDS.fetch_add(1, Ordering::AcqRel);
+        Self { build, preload, normal_pool }
+    }
 }
 
 impl Drop for RunningBuild<'_> {
@@ -497,6 +910,7 @@ impl Drop for RunningBuild<'_> {
             }
         }
         BUILDING.with(|b| *b.borrow_mut() = None);
+        RUNNING_BUILDS.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -581,6 +995,7 @@ fn run_build_inner(
         let normal_pool = !preload && workers::is_normal_pool() && workers::normal_below_normal_enabled();
         clear_speculative_deferred();
         BUILDING.with(|b| *b.borrow_mut() = Some(build.clone()));
+        build.note_dequeue();
         if preload || normal_pool {
             let mut d = build.demand.lock().unwrap();
             let tid = unsafe { GetCurrentThreadId() };
@@ -594,7 +1009,7 @@ fn run_build_inner(
             }
         }
         let real = {
-            let _running = RunningBuild { build, preload, normal_pool };
+            let _running = RunningBuild::enter(build, preload, normal_pool);
             run_timed_job(build, job)
         };
         let (deferred, stashed_job) = take_speculative_deferred();
@@ -679,7 +1094,9 @@ impl Build {
         recipe: Option<Recipe>,
         kind: PipelineKind,
     ) -> Self {
+        let build_seq = NEXT_BUILD_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
         Self {
+            timeline: BuildTimeline::new(build_seq),
             kind,
             compute_key,
             recipe,
@@ -830,6 +1247,26 @@ impl Build {
         self.finish_queued_in(&QUEUED_BUILDS);
     }
 
+    #[inline]
+    fn live_stage(&self) -> BuildStage {
+        self.timeline.live_stage()
+    }
+
+    #[inline]
+    fn note_enqueue(&self) {
+        self.timeline.note_enqueue_at(timeline_now_us());
+    }
+
+    #[inline]
+    fn note_dequeue(&self) {
+        self.timeline.note_dequeue_at(timeline_now_us());
+    }
+
+    #[inline]
+    fn note_complete(&self) {
+        self.timeline.note_complete_at(timeline_now_us());
+    }
+
     /// Publish terminal state after the caller has installed the result while holding `done`.
     /// The release flag is observational only; waiters and exact owner transitions keep using
     /// the mutex so the condvar predicate and generation lifetime cannot be separated.
@@ -838,6 +1275,7 @@ impl Build {
         *done = true;
         self.finish_queued();
         self.completed.store(true, Ordering::Release);
+        self.note_complete();
         self.cv.notify_all();
     }
 
@@ -2302,6 +2740,286 @@ pub fn describe(pso: usize) -> Option<String> {
 /// (built in the background, failed, still building)
 pub fn counts() -> (usize, usize, usize) {
     (BUILT.load(Ordering::Relaxed), FAILED.load(Ordering::Relaxed), QUEUED_BUILDS.load(Ordering::Relaxed))
+}
+
+static WARM_CUTOFF: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    static TEST_WARM_CUTOFF_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) struct TestWarmCutoffGuard(Option<bool>);
+
+#[cfg(test)]
+impl TestWarmCutoffGuard {
+    pub(super) fn set(cutoff: bool) -> Self {
+        Self(TEST_WARM_CUTOFF_OVERRIDE.with(|c| c.replace(Some(cutoff))))
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestWarmCutoffGuard {
+    fn drop(&mut self) {
+        TEST_WARM_CUTOFF_OVERRIDE.with(|c| c.set(self.0));
+    }
+}
+
+/// Whether warm-mode shutdown cutoff is active: speculative preloads, backlog warms/builds, and
+/// unwanted cold driver compiles stop starting so active/required work and disk writes can drain.
+pub fn is_warm_cutoff() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_WARM_CUTOFF_OVERRIDE.with(std::cell::Cell::get) {
+        return v;
+    }
+    WARM_CUTOFF.load(Ordering::Acquire)
+}
+
+/// Activate warm-mode cutoff, clear unstarted speculative queues, and wake parked compile gates.
+pub fn begin_warm_cutoff() {
+    let first = !WARM_CUTOFF.swap(true, Ordering::AcqRel);
+    if first {
+        crate::xlog_info!("D3D12.X: warm cutoff active – stopping speculative preloads and cold compiles");
+    }
+    backlog::clear_speculative_on_cutoff();
+    workers::clear_paused_preloads_on_cutoff();
+    super::real::notify_compile_gate_priority();
+}
+
+pub(super) fn parse_warm_drain_max_secs(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0)
+}
+
+/// Maximum seconds to drain active compiles and disk blob writes on warm-mode exit
+/// (`UCL_WARM_DRAIN_MAX_SECS`, default `0` = disabled).
+pub fn warm_drain_max_secs() -> u64 {
+    static SECS: OnceLock<u64> = OnceLock::new();
+    *SECS.get_or_init(|| {
+        parse_warm_drain_max_secs(std::env::var("UCL_WARM_DRAIN_MAX_SECS").ok().as_deref())
+    })
+}
+
+fn required_queued_builds_count() -> usize {
+    let fg_pending = queue()
+        .try_pending_counts()
+        .map_or(0, |p| {
+            p[Priority::Blocking.index()]
+                + p[Priority::Foreground.index()]
+                + p[Priority::BoundSoon.index()]
+        });
+    let mut wanted_unstarted = 0usize;
+    let mut seen = HashSet::<usize>::new();
+    for shard in &PENDING.shards {
+        let Ok(guard) = shard.try_lock() else { continue };
+        let Some(map) = guard.as_ref() else { continue };
+        for p in map.values() {
+            let b = &p.build;
+            if b.completed.load(Ordering::Acquire)
+                || b.orphan.load(Ordering::Acquire)
+                || !b.sent.load(Ordering::Acquire)
+            {
+                continue;
+            }
+            if !(b.wanted.load(Ordering::Acquire) || b.blocks() || b.by_submit.load(Ordering::Acquire)) {
+                continue;
+            }
+            if !seen.insert(Arc::as_ptr(b) as usize) {
+                continue;
+            }
+            if b.job.try_lock().is_ok_and(|g| g.is_some()) {
+                wanted_unstarted += 1;
+            }
+        }
+    }
+    fg_pending.max(wanted_unstarted) + backlog::wanted_spared_count()
+}
+
+struct UnfinishedDrainItem {
+    kind: String,
+    build_seq: u64,
+    drv_seq: u64,
+    stage: &'static str,
+    elapsed_ms: u64,
+    record: u64,
+    key: u64,
+    recipe: u64,
+    dxil_bytes: usize,
+}
+
+fn collect_unfinished_for_cutoff() -> Vec<UnfinishedDrainItem> {
+    let now_us = timeline_now_us();
+    let mut pending_meta: HashMap<u64, (u64, u64, u64, &'static str)> = HashMap::new();
+    let mut pending_items: Vec<UnfinishedDrainItem> = Vec::new();
+    let mut seen_pending = HashSet::<usize>::new();
+    for shard in &PENDING.shards {
+        let Ok(guard) = shard.try_lock() else { continue };
+        let Some(map) = guard.as_ref() else { continue };
+        for p in map.values() {
+            let b = &p.build;
+            let bseq = b.timeline.build_seq();
+            let kind = if p.compute { "compute" } else { "graphics" };
+            let recipe = p.manifest_recipe.load(Ordering::Acquire);
+            pending_meta.entry(bseq).or_insert((b.record, p.key, recipe, kind));
+            if b.completed.load(Ordering::Acquire) || b.orphan.load(Ordering::Acquire) {
+                continue;
+            }
+            let running = b.is_in_driver() || b.job.try_lock().is_ok_and(|g| g.is_none());
+            let required = b.sent.load(Ordering::Acquire)
+                && (b.wanted.load(Ordering::Acquire) || b.blocks() || b.by_submit.load(Ordering::Acquire));
+            if !running && !required {
+                continue;
+            }
+            if !seen_pending.insert(Arc::as_ptr(b) as usize) {
+                continue;
+            }
+            let tl = b.timeline.snapshot();
+            let started_us = tl.earliest_started_us();
+            let elapsed_ms = if started_us != 0 {
+                now_us.saturating_sub(started_us) / 1000
+            } else {
+                0
+            };
+            pending_items.push(UnfinishedDrainItem {
+                kind: kind.to_string(),
+                build_seq: tl.build_seq,
+                drv_seq: tl.driver_seq,
+                stage: BuildStage::from_u8(tl.live_stage).as_str(),
+                elapsed_ms,
+                record: b.record,
+                key: p.key,
+                recipe,
+                dxil_bytes: 0,
+            });
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut seen_bseq = HashSet::<u64>::new();
+    if let Ok(reg) = ACTIVE_DRIVER_COMPILE_REGISTRY.try_lock() {
+        for entry in reg.iter() {
+            let (meta_rec, key, recipe, meta_kind) = pending_meta
+                .get(&entry.build_seq)
+                .copied()
+                .unwrap_or((0, 0, 0, ""));
+            let stage = entry
+                .build
+                .as_ref()
+                .and_then(Weak::upgrade)
+                .map_or(BuildStage::DriverCompiling.as_str(), |b| b.live_stage().as_str());
+            let record = if entry.record != 0 { entry.record } else { meta_rec };
+            let kind = if entry.kind.is_empty() && !meta_kind.is_empty() {
+                meta_kind.to_string()
+            } else {
+                entry.kind.clone()
+            };
+            if entry.build_seq != 0 {
+                seen_bseq.insert(entry.build_seq);
+            }
+            out.push(UnfinishedDrainItem {
+                kind,
+                build_seq: entry.build_seq,
+                drv_seq: entry.drv_seq,
+                stage,
+                elapsed_ms: now_us.saturating_sub(entry.started_us) / 1000,
+                record,
+                key,
+                recipe,
+                dxil_bytes: entry.dxil_bytes,
+            });
+        }
+    }
+
+    for item in pending_items {
+        if item.build_seq != 0 && seen_bseq.contains(&item.build_seq) {
+            continue;
+        }
+        out.push(item);
+    }
+
+    out.sort_by(|a, b| {
+        b.elapsed_ms
+            .cmp(&a.elapsed_ms)
+            .then_with(|| a.build_seq.cmp(&b.build_seq))
+            .then_with(|| a.drv_seq.cmp(&b.drv_seq))
+    });
+    out
+}
+
+/// Enter warm-mode cutoff and drain running/required builds, active driver compiles, and active
+/// disk blob writes up to `max_wait`, then verify written blobs and log any unfinished records.
+pub fn drain_for_cutoff(max_wait: std::time::Duration) {
+    begin_warm_cutoff();
+    let start = std::time::Instant::now();
+    let deadline = start + max_wait;
+    let mut last_log = start;
+    loop {
+        let running = RUNNING_BUILDS.load(Ordering::Acquire);
+        let req_queued = required_queued_builds_count();
+        let active_drv = active_driver_compiles();
+        let active_writes = super::real::driver_cache::active_keep_writes();
+        if running == 0 && req_queued == 0 && active_drv == 0 && active_writes == 0 {
+            crate::xlog_info!(
+                "D3D12.X: warm drain complete in {} ms (bound_s={})",
+                start.elapsed().as_millis(),
+                max_wait.as_secs(),
+            );
+            break;
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            let unfinished = collect_unfinished_for_cutoff();
+            crate::xlog_warn!(
+                "D3D12.X: warm drain unfinished (count={}, bound_s={}):",
+                unfinished.len(),
+                max_wait.as_secs(),
+            );
+            for item in unfinished.iter().take(64) {
+                crate::xlog_warn!(
+                    "  unfinished: kind={} build_seq={} drv_seq={} stage={} elapsed_ms={} record={:016x} key={:016x} recipe={:016x} dxil_bytes={}",
+                    item.kind,
+                    item.build_seq,
+                    item.drv_seq,
+                    item.stage,
+                    item.elapsed_ms,
+                    item.record,
+                    item.key,
+                    item.recipe,
+                    item.dxil_bytes,
+                );
+            }
+            break;
+        }
+        if now.saturating_duration_since(last_log) >= std::time::Duration::from_secs(5) {
+            crate::xlog_info!(
+                "D3D12.X: warm drain waiting ({} s / {} s): running={} required_queued={} active_driver={} active_writes={}",
+                start.elapsed().as_secs(),
+                max_wait.as_secs(),
+                running,
+                req_queued,
+                active_drv,
+                active_writes,
+            );
+            last_log = now;
+        }
+        let rem = deadline.saturating_duration_since(now);
+        std::thread::sleep(rem.min(std::time::Duration::from_millis(100)));
+    }
+    let _ = super::real::driver_cache::verify_written_blobs();
+    crate::log::flush();
+}
+
+/// If `UCL_WARM_DRAIN_MAX_SECS > 0`, perform warm-mode cutoff and bounded drain once before exit.
+pub fn maybe_drain_for_warm_cutoff() {
+    let secs = warm_drain_max_secs();
+    if secs == 0 {
+        return;
+    }
+    static DRAINED: AtomicBool = AtomicBool::new(false);
+    if DRAINED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    drain_for_cutoff(std::time::Duration::from_secs(secs));
 }
 
 #[cfg(test)]

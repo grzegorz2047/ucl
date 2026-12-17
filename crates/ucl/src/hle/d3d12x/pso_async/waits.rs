@@ -211,6 +211,7 @@ pub(super) fn snapshot_wait_cause(p: &Pending) -> &'static str {
 }
 
 /// Snapshot worker stage lock-free / `try_lock`-only before sleeping.
+#[cfg(test)]
 pub(super) fn snapshot_worker_stage(build: &Build) -> &'static str {
     if build.completed.load(Ordering::Acquire) {
         "done"
@@ -231,17 +232,18 @@ pub(super) fn snapshot_worker_stage(build: &Build) -> &'static str {
 
 /// A wait of one of the title's threads for a pipeline still being built: the title is held
 /// (`title_held`), the time is counted (`api_cost::Call::PipelineWait`, the pipeline line),
-/// the first wait for a pipeline that passes 1 s is logged with the thread, cause, stage, key,
-/// and recipe – and every completed wait >= 100 ms is separately aggregated per generation so
-/// `Build.warned` never suppresses repeat waits across generations.
+/// the first wait for a pipeline that passes 1 s is logged with the thread, cause, live stage
+/// transition, timeline breakdown, key, and recipe – and every completed wait >= 100 ms is
+/// separately aggregated per generation so `Build.warned` never suppresses repeat waits.
 pub(super) struct Wait<'a> {
     p: &'a Pending,
     start: std::time::Instant,
+    wait_enter_us: u64,
     active_id: u64,
     at_submit: bool,
     start_phase: CompilePhase,
     cause: &'static str,
-    stage: &'static str,
+    start_stage: BuildStage,
     generation: u64,
     key: u64,
     recipe: u64,
@@ -258,7 +260,20 @@ const LONG_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 impl<'a> Wait<'a> {
     fn new(p: &'a Pending) -> Wait<'a> {
         let start = std::time::Instant::now();
-        let active_id = begin_active_wait(start);
+        let wait_enter_us = timeline_now_us();
+        let cause = snapshot_wait_cause(p);
+        let start_stage = p.build.live_stage();
+        let recipe = p.manifest_recipe.load(Ordering::Acquire);
+        let kind = if p.compute { "compute" } else { "graphics" };
+        let active_id = begin_active_wait_for(
+            start,
+            Some(Arc::downgrade(&p.build)),
+            kind,
+            cause,
+            p.build.record,
+            p.key,
+            recipe,
+        );
         let at_submit = is_at_submit();
         if at_submit {
             SUBMITS_HELD.fetch_add(1, Ordering::AcqRel);
@@ -267,14 +282,15 @@ impl<'a> Wait<'a> {
         Wait {
             p,
             start,
+            wait_enter_us,
             active_id,
             at_submit,
             start_phase: current_compile_phase(),
-            cause: snapshot_wait_cause(p),
-            stage: snapshot_worker_stage(&p.build),
+            cause,
+            start_stage,
             generation,
             key: p.key,
-            recipe: p.manifest_recipe.load(Ordering::Acquire),
+            recipe,
             outcome: "ended",
             logged: false,
             _held: Held::new(),
@@ -290,6 +306,19 @@ impl<'a> Wait<'a> {
         if self.p.compute { "compute" } else { "graphics" }
     }
 
+    fn sample_trace(&self) -> WaitTimelineTrace {
+        let wake_us = timeline_now_us();
+        let end_stage = self.p.build.live_stage();
+        let timeline = self.p.build.timeline.snapshot();
+        WaitTimelineTrace {
+            start_stage: self.start_stage,
+            end_stage,
+            wait_enter_us: self.wait_enter_us,
+            wake_us,
+            timeline,
+        }
+    }
+
     /// Until the pipeline is built (true) or `budget` from the start of the wait is over
     /// (false; None: no budget).
     fn until_done(&mut self, budget: Option<std::time::Duration>) -> bool {
@@ -298,14 +327,15 @@ impl<'a> Wait<'a> {
             let waited = self.start.elapsed();
             if waited >= LONG_WAIT && !build.warned.swap(true, Ordering::Relaxed) {
                 self.logged = true;
+                let trace = self.sample_trace();
                 crate::xlog_warn!(
-                    "D3D12.X: thread {} has waited {} ms for a {} pipeline still being built (its draw or dispatch stands still) wait_id={} cause={} stage={} gen={} record={:016x} key={:016x} recipe={:016x} phase={} at_submit={} budget_ms={:?}",
+                    "D3D12.X: thread {} has waited {} ms for a {} pipeline still being built (its draw or dispatch stands still) wait_id={} cause={} {} gen={} record={:016x} key={:016x} recipe={:016x} phase={} at_submit={} budget_ms={:?}",
                     unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() },
                     waited.as_millis(),
                     self.kind(),
                     self.active_id,
                     self.cause,
-                    self.stage,
+                    trace.format_fields(),
                     self.generation,
                     build.record,
                     self.key,
@@ -347,38 +377,46 @@ impl Drop for Wait<'_> {
             SUBMIT_WAITS.fetch_add(1, Ordering::Relaxed);
             SUBMIT_WAIT_US.fetch_add(waited_us, Ordering::Relaxed);
         }
-        if self.logged || (waited >= LONG_WAIT && !self.p.build.warned.swap(true, Ordering::Relaxed)) {
-            crate::xlog_warn!(
-                "D3D12.X: thread {} waited {} ms for a {} pipeline being built wait_id={} cause={} stage={} gen={} record={:016x} key={:016x} recipe={:016x} phase={} at_submit={}",
-                unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() },
-                waited.as_millis(),
-                self.kind(),
-                self.active_id,
-                self.cause,
-                self.stage,
-                self.generation,
-                self.p.build.record,
-                self.key,
-                self.recipe,
-                self.start_phase.as_str(),
-                self.at_submit
-            );
-        }
-        if waited_ms >= SLOW_WAIT_LOG_MS {
-            record_completed_slow_wait(SlowWaitSample {
-                wait_id: self.active_id,
-                kind: self.kind(),
-                cause: self.cause,
-                stage: self.stage,
-                generation: self.generation,
-                outcome: self.outcome,
-                record: self.p.build.record,
-                key: self.key,
-                recipe: self.recipe,
-                phase: self.start_phase,
-                at_submit: self.at_submit,
-                waited_ms,
-            });
+        let log_long = self.logged || (waited >= LONG_WAIT && !self.p.build.warned.swap(true, Ordering::Relaxed));
+        let log_slow = waited_ms >= SLOW_WAIT_LOG_MS;
+        if log_long || log_slow {
+            let trace = self.sample_trace();
+            if log_long {
+                crate::xlog_warn!(
+                    "D3D12.X: thread {} waited {} ms for a {} pipeline being built wait_id={} cause={} {} gen={} record={:016x} key={:016x} recipe={:016x} phase={} at_submit={}",
+                    unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() },
+                    waited.as_millis(),
+                    self.kind(),
+                    self.active_id,
+                    self.cause,
+                    trace.format_fields(),
+                    self.generation,
+                    self.p.build.record,
+                    self.key,
+                    self.recipe,
+                    self.start_phase.as_str(),
+                    self.at_submit
+                );
+            }
+            if log_slow {
+                record_completed_slow_wait_with_trace(
+                    SlowWaitSample {
+                        wait_id: self.active_id,
+                        kind: self.kind(),
+                        cause: self.cause,
+                        stage: self.start_stage.as_str(),
+                        generation: self.generation,
+                        outcome: self.outcome,
+                        record: self.p.build.record,
+                        key: self.key,
+                        recipe: self.recipe,
+                        phase: self.start_phase,
+                        at_submit: self.at_submit,
+                        waited_ms,
+                    },
+                    Some(&trace),
+                );
+            }
         }
     }
 }

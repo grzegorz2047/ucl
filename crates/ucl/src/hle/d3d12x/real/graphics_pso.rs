@@ -85,11 +85,14 @@ pub(super) unsafe fn translated_graphics_pso_once_with(this: *mut c_void, f: Pso
     let split = graphics_wave32(this);
     super::gfx_export_audit::audit_console_vs(vs);
     let vs_started = std::time::Instant::now();
-    let vs_c = match console_to_dxil_for(vs, Stage::Vertex, 0, split) {
-        Ok(b) => b,
-        Err(e) => {
-            note_translation_error(format!("VS: {e}"));
-            return None;
+    let vs_c = {
+        let _tr_guard = super::super::pso_async::enter_translate();
+        match console_to_dxil_for(vs, Stage::Vertex, 0, split) {
+            Ok(b) => b,
+            Err(e) => {
+                note_translation_error(format!("VS: {e}"));
+                return None;
+            }
         }
     };
     let mut samplers = vs_c.samplers;
@@ -101,6 +104,7 @@ pub(super) unsafe fn translated_graphics_pso_once_with(this: *mut c_void, f: Pso
     let ps_dxil = match shader_bytes(&d.PS) {
         Some(p) if is_console(p) => {
             super::gfx_export_audit::audit_console_ps(p, d.NumRenderTargets, &d.RTVFormats);
+            let _tr_guard = super::super::pso_async::enter_translate();
             match crate::gpu::recomp::pso::console_ps_to_dxil_with(p, 0, split, rt32, quad_sample_mask) {
                 Ok(b) => {
                     samplers.extend(b.samplers);
@@ -195,7 +199,7 @@ pub(super) unsafe fn translated_graphics_pso_once_with(this: *mut c_void, f: Pso
                 driver_cache::note_result(stale_hr, loaded.take(), origin, blob_kind, disk_key.0, scope);
             }
         },
-        |label, has_cached, f| driver_compile_identified(label, bytes, gate_compute_driver_compile(has_cached), Some(ps_hash), has_cached, f),
+        |label, has_cached, f| driver_compile_identified_hr(label, bytes, gate_compute_driver_compile(has_cached), Some(ps_hash), has_cached, f),
         |c| if depth_bounds {
             let stream = depth_bounds_stream(c);
             let desc = D3D12_PIPELINE_STATE_STREAM_DESC { SizeInBytes: stream.0.len(), pPipelineStateSubobjectStream: stream.0.as_ptr() as _ };
@@ -241,6 +245,9 @@ pub(super) unsafe fn translated_graphics_pso_once_with(this: *mut c_void, f: Pso
         }
     }
     if hr < 0 {
+        if hr == crate::util::E_ABORT && super::super::pso_async::is_warm_cutoff() {
+            return None;
+        }
         note_translation_error(format!(
             "the driver rejected the PSO with the translated shaders ({hr:#x}; topology type {}, {} render targets, DSV format {}, HS {}, GS {})",
             copy.PrimitiveTopologyType.0,

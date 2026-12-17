@@ -26,11 +26,14 @@ pub(super) unsafe fn translated_compute_pso_once(this: *mut c_void, f: PsoFn, de
     if super::super::pso_async::lazy() && crate::gpu::recomp::dxc::defer() {
         return Some(Err(()));
     }
-    let compiled = match console_to_dxil_for(cs, Stage::Compute, 0, wave32_only(this)) {
-        Ok(b) => b,
-        Err(e) => {
-            note_translation_error(format!("CS: {e}"));
-            return Some(Err(()));
+    let compiled = {
+        let _tr_guard = super::super::pso_async::enter_translate();
+        match console_to_dxil_for(cs, Stage::Compute, 0, wave32_only(this)) {
+            Ok(b) => b,
+            Err(e) => {
+                note_translation_error(format!("CS: {e}"));
+                return Some(Err(()));
+            }
         }
     };
     let dxil = compiled.dxil;
@@ -89,6 +92,9 @@ pub(super) unsafe fn translated_compute_pso_once(this: *mut c_void, f: PsoFn, de
     };
     LAST_COMPUTE_RS.with(|c| c.set(rs as usize));
     if hr < 0 {
+        if hr == crate::util::E_ABORT && super::super::pso_async::is_warm_cutoff() {
+            return Some(Err(()));
+        }
         // A huge program's verdict in the log itself: `note_translation_error` goes to the
         // report, or to the notes of a cached-only attempt – a retail title's 13.8 MB program
         // took an AMD driver 15 – 23 s and ~15 GB to refuse with E_OUTOFMEMORY in every run, and
@@ -205,7 +211,7 @@ pub(super) unsafe fn compute_container_scoped(this: *mut c_void, f: PsoFn, d: &D
     }
     // in the background, a few at a time and within the commit headroom the program asks for
     let mem_start = cached.is_some().then(memory_avail_mb).flatten();
-    let (mut hr, mut in_driver) = driver_compile_identified(
+    let (mut hr, mut in_driver) = driver_compile_identified_hr(
         "compute",
         dxil.len(),
         gate_compute_driver_compile(cached.is_some()),
@@ -243,7 +249,7 @@ pub(super) unsafe fn compute_container_scoped(this: *mut c_void, f: PsoFn, d: &D
             return (hr, in_driver, false);
         }
         copy.CachedPSO = D3D12_CACHED_PIPELINE_STATE::default();
-        let (retried, took) = driver_compile_identified(
+        let (retried, took) = driver_compile_identified_hr(
             "compute retry",
             dxil.len(),
             gate_compute_driver_compile(false),

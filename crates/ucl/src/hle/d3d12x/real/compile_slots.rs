@@ -1159,10 +1159,78 @@ pub(super) fn pso_trace() -> bool {
     *V.get_or_init(|| std::env::var("UCL_PSO_TRACE").is_ok_and(|v| v.trim() == "1"))
 }
 
+/// Whether a worker thread must bail before acquiring a cold driver compile slot under warm-mode
+/// cutoff (`is_warm_cutoff() && !build_is_wanted()`).
+pub(super) fn should_bail_for_warm_cutoff_for(
+    cutoff: bool,
+    cached: bool,
+    worker: bool,
+    wanted: bool,
+) -> bool {
+    cutoff && !cached && worker && !wanted
+}
+
+pub(super) fn should_bail_for_warm_cutoff(cached: bool) -> bool {
+    let worker = std::thread::current().name().is_some_and(|n| n.starts_with("ucl-pso"));
+    should_bail_for_warm_cutoff_for(
+        super::super::pso_async::is_warm_cutoff(),
+        cached,
+        worker,
+        super::super::pso_async::build_is_wanted(),
+    )
+}
+
 /// A timed driver compile with the console record's hash (`fnv64` of the shader container, as in
 /// `[SHADER]` lines and `ucl shaders --measure-pso`) and whether a driver blob was supplied.
 /// Also returns the time spent in the driver alone (not waiting for a slot).
-pub(super) fn driver_compile_identified<R>(kind: &str, bytes: usize, gate: bool, record: Option<u64>, cached: bool, build: impl FnOnce() -> R) -> (R, std::time::Duration) {
+#[cfg(test)]
+pub(super) fn driver_compile_identified<R>(
+    kind: &str,
+    bytes: usize,
+    gate: bool,
+    record: Option<u64>,
+    cached: bool,
+    build: impl FnOnce() -> R,
+) -> (R, std::time::Duration) {
+    driver_compile_identified_inner(kind, bytes, gate, record, cached, false, || unreachable!(), build)
+}
+
+/// Production `HRESULT` driver compile wrapper that honors warm-mode cutoff before acquiring a
+/// cold compile slot (bailing cleanly with `E_ABORT` for non-wanted worker compiles).
+pub(super) fn driver_compile_identified_hr(
+    kind: &str,
+    bytes: usize,
+    gate: bool,
+    record: Option<u64>,
+    cached: bool,
+    build: impl FnOnce() -> HRESULT,
+) -> (HRESULT, std::time::Duration) {
+    driver_compile_identified_inner(
+        kind,
+        bytes,
+        gate,
+        record,
+        cached,
+        true,
+        || crate::util::E_ABORT,
+        build,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn driver_compile_identified_inner<R>(
+    kind: &str,
+    bytes: usize,
+    gate: bool,
+    record: Option<u64>,
+    cached: bool,
+    allow_cutoff_bail: bool,
+    on_bail: impl FnOnce() -> R,
+    build: impl FnOnce() -> R,
+) -> (R, std::time::Duration) {
+    if allow_cutoff_bail && should_bail_for_warm_cutoff(cached) {
+        return (on_bail(), std::time::Duration::ZERO);
+    }
     let huge_bytes = huge_pso_bytes();
     let worker = std::thread::current().name().is_some_and(|n| n.starts_with("ucl-pso"));
     let medium = gate && worker && medium_compute_compile(kind, bytes, huge_bytes, ADAPTER_VENDOR.load(Ordering::Acquire));
@@ -1171,7 +1239,10 @@ pub(super) fn driver_compile_identified<R>(kind: &str, bytes: usize, gate: bool,
     let gated = medium || huge || cached_gated;
     let waited = std::time::Instant::now();
     let gate_stall = gated.then(|| crate::stall::span(crate::stall::StallKind::DriverCompileGate)).flatten();
-    let _slot = gated.then(|| {
+    if gated {
+        super::super::pso_async::note_driver_slot_enter();
+    }
+    let _slot = if gated {
         let _waiting = (!cached_gated).then(|| DRIVER_BUILDS.waiting());
         if cached_gated {
             let guard = big_compile_turn_with_priority(
@@ -1183,25 +1254,42 @@ pub(super) fn driver_compile_identified<R>(kind: &str, bytes: usize, gate: bool,
                 super::super::pso_async::build_yields_to_urgent,
             );
             CACHED_BLOB_THROTTLE.record_admission();
-            guard
+            Some(guard)
         } else if medium {
-            big_compile_turn_with_priority(
+            let Some(guard) = try_big_compile_turn_with_priority(
                 &MEDIUM_COMPILES,
                 || big_compile_commit_free(big_compile_headroom(bytes)),
                 super::super::pso_async::build_is_blocked,
                 super::super::pso_async::build_is_wanted,
                 super::super::pso_async::build_is_ahead,
                 super::super::pso_async::build_yields_to_urgent,
-            )
+                || allow_cutoff_bail && should_bail_for_warm_cutoff(cached),
+            ) else {
+                super::super::pso_async::note_driver_slot_exit(0);
+                drop(gate_stall);
+                return (on_bail(), std::time::Duration::ZERO);
+            };
+            Some(guard)
         } else {
-            huge_compile_turn(bytes)
+            let Some(guard) = try_huge_compile_turn(
+                bytes,
+                || allow_cutoff_bail && should_bail_for_warm_cutoff(cached),
+            ) else {
+                super::super::pso_async::note_driver_slot_exit(0);
+                drop(gate_stall);
+                return (on_bail(), std::time::Duration::ZERO);
+            };
+            Some(guard)
         }
-    });
+    } else {
+        None
+    };
     drop(gate_stall);
     let waited = waited.elapsed();
     let admission = _slot.as_ref().map(SlotGuard::admission);
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
     let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1;
+    super::super::pso_async::note_driver_slot_exit(sequence);
     let log = pso_trace() || bytes >= huge_bytes || medium;
     if bytes >= huge_bytes {
         super::super::pso_async::note_huge();
@@ -1218,9 +1306,11 @@ pub(super) fn driver_compile_identified<R>(kind: &str, bytes: usize, gate: bool,
     let started = std::time::Instant::now();
     let _blob = BlobSupplied::set(cached);
     let _active = ActiveDriverCompileGuard::enter(started, record, bytes, cached);
+    let _active_track = super::super::pso_async::enter_active_driver_compile(kind, sequence, record, bytes);
     let _in_driver = super::super::pso_async::enter_driver_compile();
     let r = build();
     drop(_in_driver);
+    drop(_active_track);
     drop(_active);
     let took = started.elapsed();
     super::super::pso_async::note_build_completion();
@@ -1310,10 +1400,12 @@ pub(super) fn gate_compute_driver_compile(has_cached_blob: bool) -> bool {
 /// yields to `slots.urgent > 0` so blocked/needed builds go first. In a lane closed to builds
 /// ahead (`Slots::ahead`: giant compiles), `ahead` takes no slot at all until its pipeline is
 /// used, while `late` may still proceed once no urgent/wanted build is waiting.
+#[cfg(test)]
 pub(super) fn big_compile_turn(slots: &'static Slots, commit_free: impl Fn() -> bool, wanted: impl Fn() -> bool, ahead: impl Fn() -> bool) -> SlotGuard {
     big_compile_turn_with_late(slots, commit_free, wanted, ahead, || false)
 }
 
+#[cfg(test)]
 pub(super) fn big_compile_turn_with_late(
     slots: &'static Slots,
     commit_free: impl Fn() -> bool,
@@ -1332,6 +1424,21 @@ pub(in crate::hle::d3d12x) fn big_compile_turn_with_priority(
     ahead: impl Fn() -> bool,
     late: impl Fn() -> bool,
 ) -> SlotGuard {
+    try_big_compile_turn_with_priority(slots, commit_free, blocked, wanted, ahead, late, || false)
+        .expect("unconditional big compile slot")
+}
+
+/// Like [`big_compile_turn_with_priority`], returning `None` cleanly whenever `bail()` becomes
+/// true before or while waiting for a slot (e.g. warm-mode cutoff for non-wanted cold compiles).
+pub(super) fn try_big_compile_turn_with_priority(
+    slots: &'static Slots,
+    commit_free: impl Fn() -> bool,
+    blocked: impl Fn() -> bool,
+    wanted: impl Fn() -> bool,
+    ahead: impl Fn() -> bool,
+    late: impl Fn() -> bool,
+    bail: impl Fn() -> bool,
+) -> Option<SlotGuard> {
     struct WaitCounts<'a> {
         slots: &'a Slots,
         urgent: bool,
@@ -1377,6 +1484,14 @@ pub(in crate::hle::d3d12x) fn big_compile_turn_with_priority(
     let mut counts = WaitCounts { slots, urgent: false, wanted: false, blocked: false };
     let mut parked = None;
     let guard = loop {
+        if bail() {
+            let had_waiter = counts.blocked || counts.wanted || counts.urgent;
+            counts.set(false, false, false);
+            if had_waiter {
+                slots.cv.notify_all();
+            }
+            return None;
+        }
         let is_blocked = blocked();
         let is_wanted = is_blocked || wanted();
         let (most, wanted_cap, allow_blocked_overflow, ahead_cap) = slots.caps();
@@ -1460,25 +1575,34 @@ pub(in crate::hle::d3d12x) fn big_compile_turn_with_priority(
         n = slots.cv.wait_timeout(n, LOOK).unwrap().0;
     };
     drop(counts);
-    guard
+    Some(guard)
 }
 
-/// `big_compile_turn_with_priority` of a huge driver compile of `bytes` on a worker. A build ahead
-/// of its pipeline's first use in a lane closed to it waits there until the pipeline is used; on a
-/// backlog worker another worker takes its place meanwhile (`pso_async::build_parks`).
-pub(in crate::hle::d3d12x) fn huge_compile_turn(bytes: usize) -> SlotGuard {
+pub(super) fn try_huge_compile_turn(bytes: usize, bail: impl Fn() -> bool) -> Option<SlotGuard> {
+    if bail() {
+        return None;
+    }
     let slots = compile_slots(bytes);
     if !slots.ahead && super::super::pso_async::build_is_ahead() {
         super::super::pso_async::build_parks();
     }
-    big_compile_turn_with_priority(
+    try_big_compile_turn_with_priority(
         slots,
         || big_compile_commit_free(headroom_for(bytes, super::super::pso_async::build_is_late())),
         super::super::pso_async::build_is_blocked,
         super::super::pso_async::build_is_wanted,
         super::super::pso_async::build_is_ahead,
         super::super::pso_async::build_yields_to_urgent,
+        bail,
     )
+}
+
+/// `big_compile_turn_with_priority` of a huge driver compile of `bytes` on a worker. A build ahead
+/// of its pipeline's first use in a lane closed to it waits there until the pipeline is used; on a
+/// backlog worker another worker takes its place meanwhile (`pso_async::build_parks`).
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn huge_compile_turn(bytes: usize) -> SlotGuard {
+    try_huge_compile_turn(bytes, || false).expect("unconditional huge compile slot")
 }
 
 /// The commit headroom a huge compile of `bytes` waits for (`big_compile_headroom`), halved for
@@ -1576,3 +1700,42 @@ mod piece_width_tests;
 
 #[cfg(test)]
 mod big_compile_tests;
+
+#[cfg(test)]
+mod warm_cutoff_tests {
+    use super::*;
+
+    #[test]
+    fn warm_cutoff_bails_unwanted_cold_worker_compiles_and_wakes_gate_waiters() {
+        assert!(should_bail_for_warm_cutoff_for(true, false, true, false));
+        assert!(!should_bail_for_warm_cutoff_for(false, false, true, false));
+        assert!(!should_bail_for_warm_cutoff_for(true, true, true, false));
+        assert!(!should_bail_for_warm_cutoff_for(true, false, false, false));
+        assert!(!should_bail_for_warm_cutoff_for(true, false, true, true));
+
+        let slots: &'static Slots = Box::leak(Box::new(Slots::new(1, 1)));
+        let held = big_compile_turn_with_priority(slots, || true, || false, || false, || false, || false);
+        let bailed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let bailed_t = bailed.clone();
+        let waiter = std::thread::spawn(move || {
+            try_big_compile_turn_with_priority(
+                slots,
+                || true,
+                || false,
+                || false,
+                || false,
+                || false,
+                || bailed_t.load(Ordering::Acquire),
+            )
+            .is_none()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        bailed.store(true, Ordering::Release);
+        slots.cv.notify_all();
+        assert!(waiter.join().unwrap(), "parked unwanted compile must bail when cutoff triggers");
+        assert_eq!(slots.urgent.load(Ordering::Acquire), 0);
+        assert_eq!(slots.wanted_waiting.load(Ordering::Acquire), 0);
+        assert_eq!(slots.blocked_waiting.load(Ordering::Acquire), 0);
+        drop(held);
+    }
+}

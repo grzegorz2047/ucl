@@ -567,7 +567,7 @@ fn run_reserved_rebuild(build: Arc<Build>, recipe: Recipe) {
             unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL) };
         }
     }
-    let _running = RunningBuild { build: &build, preload, normal_pool: false };
+    let _running = RunningBuild::enter(&build, preload, false);
     let _ = rebuild_reserved(&build, &recipe);
 }
 
@@ -744,6 +744,23 @@ pub(super) fn paused_preloads() -> &'static Mutex<PausedPreloads> {
 
 pub(super) fn has_paused_preloads() -> bool {
     !paused_preloads().lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+}
+
+/// Clear all paused speculative preloads when warm-mode cutoff begins.
+pub(super) fn clear_paused_preloads_on_cutoff() {
+    paused_preloads().lock().unwrap_or_else(|e| e.into_inner()).entries.clear();
+}
+
+/// Whether `schedule` / preload dispatch must drop a speculative build under warm-mode cutoff.
+pub(super) fn should_drop_schedule_for_cutoff(
+    cutoff: bool,
+    preload: bool,
+    priority: Priority,
+    wanted: bool,
+    blocks: bool,
+    by_submit: bool,
+) -> bool {
+    cutoff && (preload || priority <= Priority::Preload) && !wanted && !blocks && !by_submit
 }
 
 /// Remove dead, completed, orphaned, or already-demanded weak references from `paused`, dropping
@@ -971,6 +988,9 @@ fn try_pause_preload(queued_build: &Arc<Build>, preload_rank: Option<usize>) -> 
 }
 
 fn requeue_paused_preload(q: &BuildQueue, build: &Arc<Build>, rank: Option<usize>) -> bool {
+    if is_warm_cutoff() {
+        return false;
+    }
     let mut queued = build.queued.lock().unwrap();
     if build.completed.load(Ordering::Acquire)
         || build.orphan.load(Ordering::Acquire)
@@ -987,6 +1007,7 @@ fn requeue_paused_preload(q: &BuildQueue, build: &Arc<Build>, rank: Option<usize
         *queued = submit_job(q, build, Priority::Preload, true, rank);
         if queued.is_some() {
             build.note_queued();
+            build.note_enqueue();
             return true;
         }
         build.sent.store(false, Ordering::SeqCst);
@@ -1005,6 +1026,10 @@ pub(super) fn resume_paused_preloads_on(
     max_batch: usize,
     headroom_ok: bool,
 ) -> usize {
+    if is_warm_cutoff() {
+        paused.lock().unwrap_or_else(|e| e.into_inner()).entries.clear();
+        return 0;
+    }
     if max_batch == 0 || !headroom_ok {
         return 0;
     }
@@ -1027,6 +1052,10 @@ pub(super) fn resume_paused_preloads_on(
 /// builds arrive. Returns `true` while paused work still requires keeping a preload worker alive.
 fn poll_paused_preloads(q: &BuildQueue) -> bool {
     let paused = paused_preloads();
+    if is_warm_cutoff() {
+        paused.lock().unwrap_or_else(|e| e.into_inner()).entries.clear();
+        return false;
+    }
     if used::preload_memory_headroom_ok() {
         if resume_paused_preloads_on(q, paused, PAUSED_PRELOAD_RESUME_BATCH, true) > 0 {
             return true;
@@ -1045,6 +1074,29 @@ fn submit_job(q: &BuildQueue, build: &Arc<Build>, priority: Priority, preload: b
     let queued_build = build.clone();
     q.submit_ranked(priority, preload_rank, Box::new(move || {
         let on_preload_worker = PRELOAD_WORKER.get();
+        if should_drop_schedule_for_cutoff(
+            is_warm_cutoff(),
+            preload,
+            priority,
+            queued_build.wanted.load(Ordering::Acquire),
+            queued_build.blocks(),
+            queued_build.by_submit.load(Ordering::Acquire),
+        ) {
+            let mut q_guard = queued_build.queued.lock().unwrap();
+            if should_drop_schedule_for_cutoff(
+                is_warm_cutoff(),
+                preload,
+                priority,
+                queued_build.wanted.load(Ordering::SeqCst),
+                queued_build.blocks(),
+                queued_build.by_submit.load(Ordering::SeqCst),
+            ) {
+                q_guard.take();
+                let _ = queued_build.note_paused_queued();
+                queued_build.sent.store(false, Ordering::SeqCst);
+                return;
+            }
+        }
         if preload
             && on_preload_worker
             && !queued_build.wanted.load(Ordering::Acquire)
@@ -1060,12 +1112,30 @@ fn submit_job(q: &BuildQueue, build: &Arc<Build>, priority: Priority, preload: b
                             || queued_build.blocks()
                             || queued_build.used.load(Ordering::Acquire)
                             || queued_build.orphan.load(Ordering::Acquire)
+                            || is_warm_cutoff()
                             || used::preload_memory_headroom_ok()
                         {
                             break;
                         }
                         std::thread::sleep(std::time::Duration::from_millis(250));
                     }
+                }
+            }
+            if is_warm_cutoff()
+                && !queued_build.wanted.load(Ordering::Acquire)
+                && !queued_build.blocks()
+                && !queued_build.by_submit.load(Ordering::Acquire)
+            {
+                let mut q_guard = queued_build.queued.lock().unwrap();
+                if is_warm_cutoff()
+                    && !queued_build.wanted.load(Ordering::SeqCst)
+                    && !queued_build.blocks()
+                    && !queued_build.by_submit.load(Ordering::SeqCst)
+                {
+                    q_guard.take();
+                    let _ = queued_build.note_paused_queued();
+                    queued_build.sent.store(false, Ordering::SeqCst);
+                    return;
                 }
             }
             if !used::preload_memory_headroom_ok() {
@@ -1131,10 +1201,23 @@ pub(super) fn enqueue_foreground(build: &Arc<Build>) {
     let mut queued = build.queued.lock().unwrap();
     if queued.is_none() {
         *queued = submit_job(queue(), build, Priority::Foreground, false, None);
+        if queued.is_some() {
+            build.note_enqueue();
+        }
     }
 }
 
 pub(super) fn schedule(build: &Arc<Build>, priority: Priority, preload: bool, preload_rank: Option<usize>) {
+    if should_drop_schedule_for_cutoff(
+        is_warm_cutoff(),
+        preload,
+        priority,
+        build.wanted.load(Ordering::Acquire),
+        build.blocks(),
+        build.by_submit.load(Ordering::Acquire),
+    ) {
+        return;
+    }
     if preload {
         if !start_preload_workers() {
             return;
@@ -1157,6 +1240,7 @@ pub(super) fn schedule(build: &Arc<Build>, priority: Priority, preload: bool, pr
         *queued = submit_job(queue(), build, priority, preload, preload_rank);
         if queued.is_some() {
             build.note_queued();
+            build.note_enqueue();
         } else {
             refused = true;
         }

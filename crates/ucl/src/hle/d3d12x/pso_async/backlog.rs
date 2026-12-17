@@ -167,6 +167,19 @@ impl Backlog {
         builds: bool,
         unused_allowed: bool,
     ) -> Option<(Arc<Build>, Step)> {
+        self.next_with_cutoff(ahead, builds, unused_allowed, is_warm_cutoff())
+    }
+
+    /// Like `next_with_unused`, additionally honoring warm-mode cutoff (`cutoff == true`):
+    /// stops popping speculative (`Warm`, unused, ranked, and non-wanted `spared`) items so only
+    /// explicitly wanted `spared` builds may still start.
+    pub(super) fn next_with_cutoff(
+        &mut self,
+        ahead: bool,
+        builds: bool,
+        unused_allowed: bool,
+        cutoff: bool,
+    ) -> Option<(Arc<Build>, Step)> {
         // (`sent`: its copy in another lane is passed over there)
         if self.spared_out < MAX_SPARED_IN_FLIGHT {
             self.spared.retain(|build| build.untaken());
@@ -176,12 +189,14 @@ impl Backlog {
                     return Some((build, Step::Build { ahead: false, new_compute: true }));
                 }
             }
-            if let Some(build) = self.spared.pop_front() {
-                self.spared_out += 1;
-                return Some((build, Step::Build { ahead: false, new_compute: true }));
+            if !cutoff {
+                if let Some(build) = self.spared.pop_front() {
+                    self.spared_out += 1;
+                    return Some((build, Step::Build { ahead: false, new_compute: true }));
+                }
             }
         }
-        if !ahead {
+        if cutoff || !ahead {
             return None;
         }
         if builds && !self.compute_out {
@@ -245,6 +260,29 @@ impl Backlog {
             }
         }
         None
+    }
+
+    /// Clear all unstarted speculative queues (`used_compute`, `compute`, `used_warm`, `used_cold`,
+    /// `warm`, `cold`, and non-wanted `spared`), returning the removed builds so the caller drops
+    /// them outside the backlog lock.
+    pub(super) fn clear_speculative(&mut self) -> Vec<Arc<Build>> {
+        let mut removed = Vec::new();
+        removed.extend(std::mem::take(&mut self.used_compute).into_values());
+        removed.extend(self.compute.drain(..));
+        removed.extend(std::mem::take(&mut self.used_warm).into_values());
+        removed.extend(std::mem::take(&mut self.used_cold).into_values());
+        removed.extend(self.warm.drain(..));
+        removed.extend(self.cold.drain(..));
+        let mut kept_spared = std::collections::VecDeque::new();
+        while let Some(build) = self.spared.pop_front() {
+            if build.wanted.load(Ordering::Acquire) && build.untaken() {
+                kept_spared.push_back(build);
+            } else {
+                removed.push(build);
+            }
+        }
+        self.spared = kept_spared;
+        removed
     }
 
     /// The build `next` handed out as `Step::Build` is over (built, or taken by a bind).
@@ -456,7 +494,13 @@ fn spawn_backlog_worker_reserved(q: &'static Preload) {
                     WARMED.fetch_add(1, Ordering::Relaxed);
                     {
                         let mut b = q.list.lock().unwrap();
-                        b.warm_finished(rank, build);
+                        if is_warm_cutoff() {
+                            if rank.is_some() {
+                                b.used_warms_in_flight = b.used_warms_in_flight.saturating_sub(1);
+                            }
+                        } else {
+                            b.warm_finished(rank, build);
+                        }
                         BACKLOG.store(b.len(), Ordering::Relaxed);
                     }
                     if rank.is_some() {
@@ -469,6 +513,12 @@ fn spawn_backlog_worker_reserved(q: &'static Preload) {
             // (released meanwhile: its job goes; None: a bind's worker took it and builds it)
             let job = if build.orphan.load(Ordering::Acquire) {
                 drop_unstarted_job(&build);
+                None
+            } else if is_warm_cutoff()
+                && !build.wanted.load(Ordering::Acquire)
+                && !build.blocks()
+                && !build.by_submit.load(Ordering::Acquire)
+            {
                 None
             } else {
                 build.job.lock().unwrap().take()
@@ -504,7 +554,8 @@ fn spawn_backlog_worker_reserved(q: &'static Preload) {
 /// not known to `used::rank`): to the backlog, built ahead of its first use. Nothing with
 /// `UCL_PSO_AHEAD=0` or without the backlog.
 pub(super) fn send_ahead(build: &Arc<Build>) {
-    if ahead_cap() == 0 {
+    if is_warm_cutoff() || ahead_cap() == 0 {
+        drop(build.warm.lock().unwrap().take());
         return;
     }
     let max_unused = ahead_backlog_max();
@@ -522,6 +573,7 @@ pub(super) fn send_ahead(build: &Arc<Build>) {
         ok
     };
     if pushed {
+        build.note_enqueue();
         ensure_backlog_workers(q, backlog_target());
         q.cv.notify_one();
     } else {
@@ -532,7 +584,8 @@ pub(super) fn send_ahead(build: &Arc<Build>) {
 /// An earlier-used pipeline excluded from the main preload band by `UCL_PSO_PRELOAD_CAP`: when
 /// `UCL_PSO_AHEAD > 0`, queue it in the backlog ahead of unused pipelines in ascending rank order.
 pub(super) fn send_ahead_ranked(build: &Arc<Build>, rank: usize) {
-    if ahead_cap() == 0 {
+    if is_warm_cutoff() || ahead_cap() == 0 {
+        drop(build.warm.lock().unwrap().take());
         return;
     }
     let Some(q) = preload_backlog_slot() else { return };
@@ -541,6 +594,7 @@ pub(super) fn send_ahead_ranked(build: &Arc<Build>, rank: usize) {
         b.push_ranked(rank, build.clone());
         BACKLOG.store(b.len(), Ordering::Relaxed);
     }
+    build.note_enqueue();
     ensure_backlog_workers(q, backlog_target());
     q.cv.notify_one();
 }
@@ -552,6 +606,33 @@ pub(super) fn notify_backlog() {
     }
 }
 
+/// Clear all unstarted speculative backlog queues and wake backlog workers when warm-mode cutoff
+/// begins so workers stop popping speculative work cleanly.
+pub(super) fn clear_speculative_on_cutoff() {
+    let Some(q) = preload_backlog_slot() else { return };
+    let removed = {
+        let mut b = q.list.lock().unwrap();
+        let removed = b.clear_speculative();
+        BACKLOG.store(b.len(), Ordering::Relaxed);
+        removed
+    };
+    q.cv.notify_all();
+    for build in &removed {
+        drop(build.warm.lock().unwrap().take());
+    }
+    drop(removed);
+}
+
+/// Number of actively wanted `spared` builds still queued in the backlog.
+pub(super) fn wanted_spared_count() -> usize {
+    let Some(q) = preload_backlog_slot() else { return 0 };
+    let Ok(b) = q.list.try_lock() else { return 0 };
+    b.spared
+        .iter()
+        .filter(|build| build.wanted.load(Ordering::Acquire) && build.untaken())
+        .count()
+}
+
 /// The build of a pipeline binds do not wait for (`image_only`) goes to the backlog `q`, in the
 /// `Backlog::spared` lane (up to `MAX_SPARED_IN_FLIGHT` concurrently), not to the workers builds a
 /// bind waits for go to: there each of them, unwanted, waited for the one unwanted slot of huge
@@ -559,6 +640,9 @@ pub(super) fn notify_backlog() {
 /// queue behind them. The caller has set `build.sent` (`resolve_spared`). Without the backlog
 /// (`UCL_PSO_PRELOAD=0`): to those workers.
 pub(super) fn send_spared(build: &Arc<Build>, q: Option<&Preload>) {
+    if is_warm_cutoff() && !build.wanted.load(Ordering::Acquire) {
+        return;
+    }
     build.spared.store(true, Ordering::Release);
     build.paused_preload.store(false, Ordering::Release);
     let Some(q) = q else {
@@ -572,6 +656,7 @@ pub(super) fn send_spared(build: &Arc<Build>, q: Option<&Preload>) {
         b.spared.push_back(build.clone());
         BACKLOG.store(b.len(), Ordering::Relaxed);
     }
+    build.note_enqueue();
     if let Some(global) = preload_backlog_slot() {
         if std::ptr::eq(q, global) {
             ensure_backlog_workers(global, backlog_target());
