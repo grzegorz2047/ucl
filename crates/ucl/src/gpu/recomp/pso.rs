@@ -5,7 +5,7 @@
 //! directly indexed descriptor heaps (images / samplers). Mapping the title's root arguments
 //! onto that ABI at draw time is the next step (needs the console runtime's user-data layout).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
@@ -486,6 +486,21 @@ fn flat_compute_only_for_one_native_wave_and_distinct_cache_windows() {
 }
 
 fn console_to_dxil_in_with(blob: &[u8], stage: Stage, sampler_base: u32, split_wave64: bool, windows: u32, rt32_mask: u8, quad_sample_mask: bool) -> Result<Compiled, String> {
+    console_to_dxil_in_cache(&dxc::cache_dir(), shader_cache(), blob, stage, sampler_base, split_wave64, windows, rt32_mask, quad_sample_mask)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn console_to_dxil_in_cache(
+    cache_dir: &std::path::Path,
+    cache: &Mutex<ShaderCache>,
+    blob: &[u8],
+    stage: Stage,
+    sampler_base: u32,
+    split_wave64: bool,
+    windows: u32,
+    rt32_mask: u8,
+    quad_sample_mask: bool,
+) -> Result<Compiled, String> {
     let windows = windows_for_stage(windows, stage);
     let windows = if stage == Stage::Compute { compute_windows_for_blob(blob, windows) } else { windows };
     let rt32_mask = if stage == Stage::Pixel { rt32_mask } else { 0 };
@@ -508,12 +523,12 @@ fn console_to_dxil_in_with(blob: &[u8], stage: Stage, sampler_base: u32, split_w
         quad_sample_mask,
         nv_user_zero,
         exact_rcp,
-        cache_dir: dxc::cache_dir(),
+        cache_dir: cache_dir.to_path_buf(),
     };
     // with `UCL_DIRECT_DXIL` the disk entries live under their own identity (backend tag,
     // direct translator version, routing mode): never mixed with the HLSL path's entries
-    let from_disk = || translated::cached_for_ps(&dxc::cache_dir(), blob, stage, sampler_base, windows, split_wave64, rt32_mask, quad_sample_mask, compile_one);
-    cached_shader(shader_cache(), key, blob, from_disk).map(|shader| shader.as_ref().clone())
+    let from_disk = || translated::cached_for_ps(cache_dir, blob, stage, sampler_base, windows, split_wave64, rt32_mask, quad_sample_mask, compile_one);
+    cached_shader(cache, key, blob, from_disk).map(|shader| shader.as_ref().clone())
 }
 
 /// Translations on disk: a console program's (DXIL, static samplers) by its bytes, so a run
@@ -1431,7 +1446,10 @@ fn compile_console_shader(blob: &[u8], stage: Stage, sampler_base: u32, windows:
                 note_compute_path(blob, "direct DXIL (UCL_DIRECT_DXIL)");
                 return Ok((c, false));
             }
-            Err(e) => direct_fallback("CS", &e),
+            Err(e) => {
+                note_tgsm_overflow_if_any("CS", crate::gpu::shader::fnv64(blob), TgsmOverflowBackend::Direct, &e);
+                direct_fallback("CS", &e);
+            }
         }
     }
     // a huge compute program through the direct translator also with `UCL_DIRECT_DXIL=0`:
@@ -1445,7 +1463,10 @@ fn compile_console_shader(blob: &[u8], stage: Stage, sampler_base: u32, windows:
                     return Ok((c, true));
                 }
                 Ok(_) => {}
-                Err(e) => crate::xlog_info!("[SHADER] huge-program direct DXIL unavailable: {}", e.lines().next().unwrap_or("")),
+                Err(e) => {
+                    note_tgsm_overflow_if_any("CS", crate::gpu::shader::fnv64(blob), TgsmOverflowBackend::Direct, &e);
+                    crate::xlog_info!("[SHADER] huge-program direct DXIL unavailable: {}", e.lines().next().unwrap_or(""));
+                }
             }
         }
     }
@@ -1464,7 +1485,13 @@ fn compile_console_shader(blob: &[u8], stage: Stage, sampler_base: u32, windows:
             Err(e) => direct_fallback(if stage == Stage::Vertex { "VS" } else { "PS" }, &e),
         }
     }
-    let (mut t, profile) = console_translation_with_ps(blob, stage, sampler_base, windows, split_wave64, false, rt32_mask, quad_sample_mask)?;
+    let (mut t, profile) = match console_translation_with_ps(blob, stage, sampler_base, windows, split_wave64, false, rt32_mask, quad_sample_mask) {
+        Ok(v) => v,
+        Err(e) => {
+            note_tgsm_overflow_if_any(stage_tag(stage), crate::gpu::shader::fnv64(blob), TgsmOverflowBackend::Hlsl, &e);
+            return Err(e);
+        }
+    };
     if cs_subs.is_none() && enormous(stage, t.hlsl.len()) && !crate::gpu::dxil::kernel::enabled() {
         if dxc::defer() {
             return Err("DXIL not compiled yet".into());
@@ -1480,7 +1507,10 @@ fn compile_console_shader(blob: &[u8], stage: Stage, sampler_base: u32, windows:
                 note_compute_path(blob, "direct DXIL (its HLSL is enormous)");
                 return Ok((c, true));
             }
-            Err(e) => direct_fallback("CS", &e),
+            Err(e) => {
+                note_tgsm_overflow_if_any("CS", crate::gpu::shader::fnv64(blob), TgsmOverflowBackend::Direct, &e);
+                direct_fallback("CS", &e);
+            }
         }
     }
     let mut edited = false;
@@ -1926,6 +1956,129 @@ fn direct_fallback(stage: &str, err: &str) {
     crate::xlog_info!("[SHADER] direct DXIL fallback stage={stage} reason=\"{reason}\" detail=\"{}\" – HLSL path", err.lines().next().unwrap_or(""));
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TgsmOverflowBackend {
+    Direct,
+    Hlsl,
+}
+
+/// Unsampled process-wide TGSM overflow totals across direct DXIL and HLSL paths.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TgsmOverflowTotals {
+    pub attempts: u64,
+    pub unique: u64,
+    pub direct_attempts: u64,
+    pub hlsl_attempts: u64,
+}
+
+static TGSM_OVERFLOW_ATTEMPTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TGSM_OVERFLOW_DIRECT_ATTEMPTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TGSM_OVERFLOW_HLSL_ATTEMPTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TGSM_OVERFLOW_UNIQUE: OnceLock<Mutex<HashSet<u64>>> = OnceLock::new();
+
+fn stage_tag(stage: Stage) -> &'static str {
+    match stage {
+        Stage::Vertex => "VS",
+        Stage::Pixel => "PS",
+        Stage::Compute => "CS",
+        Stage::Mesh => "MS",
+        Stage::Geometry => "GS",
+    }
+}
+
+fn hlsl_tgsm_overflow_error(t: &super::Translation) -> Option<String> {
+    t.unsupported_why
+        .keys()
+        .find(|k| k.starts_with("HLSL TGSM overflow"))
+        .cloned()
+}
+
+fn is_tgsm_overflow_error(err: &str) -> bool {
+    err.contains("TGSM overflow")
+}
+
+fn note_tgsm_overflow(stage: &str, blob_hash: u64, backend: TgsmOverflowBackend, err: &str) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let attempts = TGSM_OVERFLOW_ATTEMPTS.fetch_add(1, Relaxed) + 1;
+    let (tag, direct, hlsl) = match backend {
+        TgsmOverflowBackend::Direct => (
+            "direct",
+            TGSM_OVERFLOW_DIRECT_ATTEMPTS.fetch_add(1, Relaxed) + 1,
+            TGSM_OVERFLOW_HLSL_ATTEMPTS.load(Relaxed),
+        ),
+        TgsmOverflowBackend::Hlsl => (
+            "hlsl",
+            TGSM_OVERFLOW_DIRECT_ATTEMPTS.load(Relaxed),
+            TGSM_OVERFLOW_HLSL_ATTEMPTS.fetch_add(1, Relaxed) + 1,
+        ),
+    };
+    let unique = {
+        let mut set = TGSM_OVERFLOW_UNIQUE
+            .get_or_init(|| Mutex::new(HashSet::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        set.insert(blob_hash);
+        set.len() as u64
+    };
+    if attempts <= 16 || attempts.is_power_of_two() || attempts % 64 == 0 {
+        crate::xlog_info!(
+            "dxil tgsm overflow [{stage}/{tag}] attempts={attempts} unique={unique} (direct_attempts={direct} hlsl_attempts={hlsl}): {}",
+            err.lines().next().unwrap_or("")
+        );
+    }
+}
+
+fn note_tgsm_overflow_if_any(stage: &str, blob_hash: u64, backend: TgsmOverflowBackend, err: &str) {
+    if is_tgsm_overflow_error(err) {
+        note_tgsm_overflow(stage, blob_hash, backend, err);
+    }
+}
+
+pub fn tgsm_overflow_totals() -> TgsmOverflowTotals {
+    use std::sync::atomic::Ordering::Relaxed;
+    let unique = TGSM_OVERFLOW_UNIQUE
+        .get()
+        .map_or(0, |m| m.lock().unwrap_or_else(|e| e.into_inner()).len() as u64);
+    TgsmOverflowTotals {
+        attempts: TGSM_OVERFLOW_ATTEMPTS.load(Relaxed),
+        unique,
+        direct_attempts: TGSM_OVERFLOW_DIRECT_ATTEMPTS.load(Relaxed),
+        hlsl_attempts: TGSM_OVERFLOW_HLSL_ATTEMPTS.load(Relaxed),
+    }
+}
+
+/// Emit unsampled final telemetry totals for split-wave64 partner classification / single-buffer
+/// fallbacks, TGSM overflow attempts / unique records, and sampler resolution categories.
+pub fn log_final_telemetry() {
+    let p = crate::gpu::dxil::kernel::partner_telemetry_totals();
+    crate::xlog_info!(
+        "dxil split-wave64 partner final: total={} missing={} present={} present_linear={} spin={} single_buf_fallback={}",
+        p.total,
+        p.missing,
+        p.present,
+        p.present_linear,
+        p.spin,
+        p.single_buf_fallback,
+    );
+    let t = tgsm_overflow_totals();
+    crate::xlog_info!(
+        "dxil tgsm overflow final: attempts={} unique={} (direct_attempts={} hlsl_attempts={})",
+        t.attempts,
+        t.unique,
+        t.direct_attempts,
+        t.hlsl_attempts,
+    );
+    let s = crate::gpu::dxil::kernel::sampler_telemetry_totals();
+    crate::xlog_info!(
+        "dxil sampler final: shaders={} static={} zero={} cmp1024={} dyn={}",
+        s.shaders,
+        s.static_resolved,
+        s.const_zero,
+        s.const_cmp_1024,
+        s.dynamic_heap,
+    );
+}
+
 /// Whether the program takes an address in its code region for something else than a far jump
 /// (`rdna2::resolve_far_jumps`): an `s_getpc_b64` the compiler emits to reach the constant
 /// data after the program.
@@ -2030,6 +2183,9 @@ pub(crate) fn console_translation_with_ps(blob: &[u8], stage: Stage, sampler_bas
         let cs = super::CsInterface::from_rsrc2(f.threads, f.rsrc2);
         let t = translate(f.code, &Options { mode: Mode::Compute(cs), wave64: super::detect_wave64(f.code), split_wave64, static_sampler_base: sampler_base, mem_windows: windows, no_remap, ..Default::default() })?;
         if !t.complete() {
+            if let Some(err) = hlsl_tgsm_overflow_error(&t) {
+                return Err(err);
+            }
             let missing: Vec<&String> = t.unsupported.keys().collect();
             return Err(format!("incomplete translation, missing: {missing:?}"));
         }
@@ -2060,6 +2216,9 @@ pub(crate) fn console_translation_with_ps(blob: &[u8], stage: Stage, sampler_bas
     let code = &f.data[p.offset..p.offset + p.len];
     let t = translate(code, &Options { mode, wave64: super::fssm_wave64(f, code), split_wave64, static_sampler_base: sampler_base, mem_windows: windows, rodata: f.rodata(p), no_remap, ps_rt32_mask: rt32_mask, ps_quad_sample_mask: stage == Stage::Pixel && quad_sample_mask, ..Default::default() })?;
     if !t.complete() {
+        if let Some(err) = hlsl_tgsm_overflow_error(&t) {
+            return Err(err);
+        }
         let missing: Vec<&String> = t.unsupported.keys().collect();
         return Err(format!("incomplete translation, missing: {missing:?}"));
     }
@@ -2168,11 +2327,18 @@ fn compile_console_mesh(
                 dump_direct(blob, &k.dxil);
                 return Ok(Compiled { dispatch_chain: None, dxil: k.dxil, samplers: k.static_samplers, dispatch_remap: None });
             }
-            Err(e) => direct_fallback("MS", &e),
+            Err(e) => {
+                note_tgsm_overflow_if_any("MS", crate::gpu::shader::fnv64(blob), TgsmOverflowBackend::Direct, &e);
+                direct_fallback("MS", &e);
+            }
         }
     }
     let t = translate(code, &Options { mode: Mode::Mesh(ms.clone()), wave64, split_wave64, mem_windows: windows, rodata, ..Default::default() })?;
     if !t.complete() {
+        if let Some(err) = hlsl_tgsm_overflow_error(&t) {
+            note_tgsm_overflow("MS", crate::gpu::shader::fnv64(blob), TgsmOverflowBackend::Hlsl, &err);
+            return Err(err);
+        }
         let missing: Vec<&String> = t.unsupported.keys().collect();
         return Err(format!("incomplete translation, missing: {missing:?}"));
     }
@@ -2353,14 +2519,20 @@ pub fn console_direct_mesh(
             mem_windows: dm_windows,
             sampler_base: 0,
         };
-        let k = crate::gpu::dxil::kernel::translate_direct_mesh_rodata(
+        let k = match crate::gpu::dxil::kernel::translate_direct_mesh_rodata(
             code,
             o,
             &ms,
             ps_inputs.as_deref(),
             guest_wave64,
             &rodata,
-        )?;
+        ) {
+            Ok(k) => k,
+            Err(e) => {
+                note_tgsm_overflow_if_any("MS", crate::gpu::shader::fnv64(blob), TgsmOverflowBackend::Direct, &e);
+                return Err(e);
+            }
+        };
         dump_direct(blob, &k.dxil);
         Ok(Compiled {
             dispatch_chain: None,
@@ -2493,11 +2665,18 @@ fn compile_console_geometry(code: &[u8], g: super::GsInterface, split_wave64: bo
                 crate::gpu::dxil::coverage::record_translated("GS");
                 return Ok(Compiled { dispatch_chain: None, dxil: k.dxil, samplers: k.static_samplers, dispatch_remap: None });
             }
-            Err(e) => direct_fallback("GS", &e),
+            Err(e) => {
+                note_tgsm_overflow_if_any("GS", crate::gpu::shader::fnv64(code), TgsmOverflowBackend::Direct, &e);
+                direct_fallback("GS", &e);
+            }
         }
     }
     let t = super::translate_geometry(code, g, split_wave64, windows)?;
     if !t.complete() {
+        if let Some(err) = hlsl_tgsm_overflow_error(&t) {
+            note_tgsm_overflow("GS", crate::gpu::shader::fnv64(code), TgsmOverflowBackend::Hlsl, &err);
+            return Err(err);
+        }
         let missing: Vec<&String> = t.unsupported.keys().collect();
         return Err(format!("incomplete translation, missing: {missing:?}"));
     }
@@ -3414,3 +3593,207 @@ mod direct_probe_tests;
 
 #[cfg(test)]
 mod compile_time_bench;
+
+#[cfg(test)]
+mod tgsm_overflow_tests {
+    use super::*;
+
+    fn synthetic_compute_container(code: &[u8], threads: [u32; 3], lds_bytes: u32, hash_tag: [u8; 20]) -> Vec<u8> {
+        use crate::gpu::xbox::tests::{container, dxil_part, fssm};
+        assert_eq!(lds_bytes % 512, 0);
+        let mut f = fssm(code, &[(6, 3)]);
+        let rsrc2 = (lds_bytes / 512) << 15;
+        // Stage 0 descriptor sits at +0x100; COMPUTE_PGM_RSRC2 at +0x38, numthreads at +0x3C..+0x48.
+        f[0x138..0x13C].copy_from_slice(&rsrc2.to_le_bytes());
+        f[0x13C..0x140].copy_from_slice(&threads[0].to_le_bytes());
+        f[0x140..0x144].copy_from_slice(&threads[1].to_le_bytes());
+        f[0x144..0x148].copy_from_slice(&threads[2].to_le_bytes());
+        container(&[
+            (b"SFI0", &[0; 8]),
+            (b"HASH", &hash_tag),
+            (b"DXIL", &dxil_part(5, &[f])),
+        ])
+    }
+
+    fn tgsm_lds_bpermute_code() -> Vec<u8> {
+        let ins = |n: &str, e: &str, f: &[(&str, u64)]| crate::gpu::rdna2::encode(n, e, f, None).unwrap();
+        let ins_lit = |n: &str, e: &str, f: &[(&str, u64)], lit: u32| crate::gpu::rdna2::encode(n, e, f, Some(lit)).unwrap();
+        [
+            ins_lit("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 1), ("SRC0", 255), ("VSRC1", 0)], 7552),
+            ins("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 2), ("SRC0", 130), ("VSRC1", 1)]),
+            ins_lit("V_OR_B32", "ENC_VOP2", &[("VDST", 3), ("SRC0", 255), ("VSRC1", 1)], 0xA500_0000),
+            ins("DS_WRITE_B32", "ENC_DS", &[("ADDR", 2), ("DATA0", 3)]),
+            ins("V_XOR_B32", "ENC_VOP2", &[("VDST", 4), ("SRC0", 161), ("VSRC1", 0)]),
+            ins("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 4), ("SRC0", 130), ("VSRC1", 4)]),
+            ins("DS_BPERMUTE_B32", "ENC_DS", &[("VDST", 5), ("ADDR", 4), ("DATA0", 3)]),
+            ins("DS_READ_B32", "ENC_DS", &[("VDST", 8), ("ADDR", 2)]),
+            ins("S_WAITCNT", "ENC_SOPP", &[("SIMM16", 0)]),
+            ins("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 10), ("SRC0", 130), ("VSRC1", 0)]),
+            ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 11), ("SRC0", 128)]),
+            ins("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 10), ("DATA", 8), ("SADDR", 125)]),
+            ins_lit("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 12), ("SRC0", 255), ("VSRC1", 10)], 256 * 4),
+            ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 13), ("SRC0", 128)]),
+            ins("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 12), ("DATA", 5), ("SADDR", 125)]),
+            ins("S_ENDPGM", "ENC_SOPP", &[]),
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn production_console_cs_tgsm_overflow_fails_closed_caches_refusal_and_allows_31232b() {
+        let _pp = crate::gpu::recomp::emit::set_x64_partner_present_verified_for_test(true);
+        let code = tgsm_lds_bpermute_code();
+        let overflow_blob = synthetic_compute_container(&code, [256, 1, 1], 32_256, *b"TGSM_OVERFLOW_32256!");
+        let fit_blob = synthetic_compute_container(&code, [256, 1, 1], 31_232, *b"TGSM_SINGLEBUF_31232");
+        let hlsl_fit_blob = synthetic_compute_container(&code, [256, 1, 1], 30_208, *b"TGSM_HLSL_FIT_30208!");
+
+        let overflow_cs = compute_interface(&overflow_blob).expect("parse 32_256 B compute container");
+        assert_eq!(overflow_cs.threads, [256, 1, 1]);
+        assert_eq!(overflow_cs.lds_bytes, Some(32_256));
+        let fit_cs = compute_interface(&fit_blob).expect("parse 31_232 B compute container");
+        assert_eq!(fit_cs.threads, [256, 1, 1]);
+        assert_eq!(fit_cs.lds_bytes, Some(31_232));
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("ucl-tgsm-overflow-{}-{nonce}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = Mutex::new(ShaderCache::new(64 << 20));
+
+        // 1. First call on 32_256 B container fails closed with TGSM overflow on both direct DXIL
+        //    and HLSL fallback, incrementing attempt counters and recording the unique shader.
+        let before = tgsm_overflow_totals();
+        let err1 = console_to_dxil_in_cache(&dir, &cache, &overflow_blob, Stage::Compute, 0, true, 1, 0, false)
+            .err()
+            .expect("32_256 B compute container with 256 threads + ds_bpermute_b32 must fail closed");
+        assert!(err1.contains("TGSM overflow"), "expected TGSM overflow error, got: {err1}");
+        assert!(err1.contains("HLSL TGSM overflow"), "expected HLSL TGSM guard refusal, got: {err1}");
+        assert!(cache.lock().unwrap().entries.is_empty(), "refused shader must never enter RAM ShaderCache");
+
+        let after1 = tgsm_overflow_totals();
+        assert!(
+            after1.hlsl_attempts >= before.hlsl_attempts + 1,
+            "expected hlsl_attempts to increment: before={before:?} after={after1:?}"
+        );
+        if crate::gpu::dxil::kernel::enabled() || huge_direct_min().is_some() {
+            assert!(
+                after1.direct_attempts >= before.direct_attempts + 1,
+                "expected direct_attempts to increment: before={before:?} after={after1:?}"
+            );
+            assert!(
+                after1.attempts >= before.attempts + 2,
+                "expected attempts to include direct + hlsl: before={before:?} after={after1:?}"
+            );
+        }
+        assert!(after1.unique >= 1, "expected unique >= 1: {after1:?}");
+        let overflow_hash = crate::gpu::shader::fnv64(&overflow_blob);
+        assert!(
+            TGSM_OVERFLOW_UNIQUE
+                .get()
+                .is_some_and(|m| m.lock().unwrap_or_else(|e| e.into_inner()).contains(&overflow_hash)),
+            "unique TGSM overflow set must record the overflow container"
+        );
+
+        // 2. Second call on the same container & cache hits the cached refusal without re-running
+        //    DXC or silently succeeding.
+        let err2 = console_to_dxil_in_cache(&dir, &cache, &overflow_blob, Stage::Compute, 0, true, 1, 0, false)
+            .err()
+            .expect("repeat call on overflowing 32_256 B container must remain refused");
+        assert_eq!(err2, err1, "repeat call must return the exact cached refusal");
+        assert!(cache.lock().unwrap().entries.is_empty(), "repeat refused shader must not enter RAM ShaderCache");
+
+        if cache_allowed(Stage::Compute, |n| std::env::var_os(n).is_some()) && translated::identity() != 0 {
+            let cached_err = translated::cached_for_ps(
+                &dir,
+                &overflow_blob,
+                Stage::Compute,
+                0,
+                1,
+                true,
+                0,
+                false,
+                || panic!("repeat call must hit cached refusal instead of re-translating or invoking DXC"),
+            )
+            .err()
+            .expect("cached refusal must return Err");
+            assert_eq!(cached_err, err1);
+        } else {
+            let mut calls = 0usize;
+            let r1 = translated::cached_rerouted_for_ps(
+                &dir,
+                0x5447_534d,
+                0x1111_2222,
+                &overflow_blob,
+                Stage::Compute,
+                0,
+                1,
+                true,
+                0,
+                false,
+                || {
+                    calls += 1;
+                    compile_console_shader(&overflow_blob, Stage::Compute, 0, 1, true, 0, false)
+                },
+            )
+            .err()
+            .expect("first refusal must fail closed");
+            assert!(r1.contains("HLSL TGSM overflow"), "{r1}");
+            let r2 = translated::cached_rerouted_for_ps(
+                &dir,
+                0x5447_534d,
+                0x1111_2222,
+                &overflow_blob,
+                Stage::Compute,
+                0,
+                1,
+                true,
+                0,
+                false,
+                || panic!("repeat call must hit cached refusal"),
+            )
+            .err()
+            .expect("second refusal must hit cache");
+            assert_eq!(r2, r1);
+            assert_eq!(calls, 1);
+        }
+
+        // HLSL rejects 31_232 B (7808 > 7671) and keeps fitting 30_208 B (7552 <= 7671) intact.
+        let hlsl_31232_err = console_translation_with_ps(&fit_blob, Stage::Compute, 0, 1, true, false, 0, false)
+            .err()
+            .expect("HLSL must reject 31_232 B (7808 > 7671) rather than clamping onto 7670");
+        assert!(hlsl_31232_err.contains("HLSL TGSM overflow"), "{hlsl_31232_err}");
+        let (hlsl_ok, profile) = console_translation_with_ps(&hlsl_fit_blob, Stage::Compute, 0, 1, true, false, 0, false)
+            .expect("30_208 B (7552 <= 7671) must emit HLSL cleanly");
+        assert_eq!(profile, "cs_6_6");
+        assert!(hlsl_ok.hlsl.contains("#define UCL_X_LDS_TOP 7670u"));
+
+        // 3. 31_232 B (7808 dwords) succeeds cleanly via direct DXIL single-buffer fallback through
+        //    the production container path and increments unsampled single_buf_fallback telemetry.
+        let partner_before = crate::gpu::dxil::kernel::partner_telemetry_totals();
+        let compiled_fit = if crate::gpu::dxil::kernel::enabled() {
+            console_to_dxil_in_cache(&dir, &cache, &fit_blob, Stage::Compute, 0, true, 1, 0, false)
+                .expect("31_232 B (7808 dwords) container must succeed via direct DXIL single-buffer fallback")
+        } else {
+            direct_compute(&fit_blob, 0, 1, true)
+                .expect("31_232 B (7808 dwords) container must succeed via direct DXIL single-buffer fallback")
+        };
+        crate::gpu::dxil::validate::validate(&compiled_fit.dxil)
+            .expect("31_232 B direct DXIL single-buffer container must validate");
+        let partner_after = crate::gpu::dxil::kernel::partner_telemetry_totals();
+        assert!(
+            partner_after.single_buf_fallback >= partner_before.single_buf_fallback + 1,
+            "31_232 B single-buffer fallback must increment unsampled single_buf_fallback counter: before={partner_before:?} after={partner_after:?}"
+        );
+        assert!(
+            partner_after.present >= partner_before.present + 1,
+            "31_232 B must increment unsampled partner present counter: before={partner_before:?} after={partner_after:?}"
+        );
+
+        log_final_telemetry();
+        crate::gpu::dxil::kernel::log_final_telemetry();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

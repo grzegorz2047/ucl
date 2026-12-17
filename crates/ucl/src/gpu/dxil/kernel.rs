@@ -1093,8 +1093,7 @@ fn translate_on_this_thread(
         guest_lds_bytes,
     )?;
     if compute && split && lw.partner == Partner::Present && !lw.present_double_buf {
-        static SINGLE_BUF_FALLBACKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = SINGLE_BUF_FALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let n = PARTNER_SINGLE_BUF_FALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         if n <= 8 || n.is_power_of_two() || n % 64 == 0 {
             crate::xlog_info!(
                 "dxil split-wave64 Partner::Present single-buffer fallback #{n}: lds={uses_lds_storage} guest_lds_bytes={guest_lds_bytes:?} xslot={} waves={} lds_top={}",
@@ -2582,36 +2581,62 @@ enum PartnerTelemetryKind {
     Spin,
 }
 
+static PARTNER_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PARTNER_MISSING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PARTNER_PRESENT_DIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PARTNER_PRESENT_LINEAR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PARTNER_SPIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PARTNER_SINGLE_BUF_FALLBACKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Unsampled process-wide totals for split-wave64 compute partner classification and
+/// `Partner::Present` single-buffer fallbacks.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PartnerTelemetryTotals {
+    pub total: u64,
+    pub missing: u64,
+    pub present: u64,
+    pub present_linear: u64,
+    pub spin: u64,
+    pub single_buf_fallback: u64,
+}
+
+pub fn partner_telemetry_totals() -> PartnerTelemetryTotals {
+    use std::sync::atomic::Ordering::Relaxed;
+    PartnerTelemetryTotals {
+        total: PARTNER_TOTAL.load(Relaxed),
+        missing: PARTNER_MISSING.load(Relaxed),
+        present: PARTNER_PRESENT_DIRECT.load(Relaxed),
+        present_linear: PARTNER_PRESENT_LINEAR.load(Relaxed),
+        spin: PARTNER_SPIN.load(Relaxed),
+        single_buf_fallback: PARTNER_SINGLE_BUF_FALLBACKS.load(Relaxed),
+    }
+}
+
 fn record_compute_partner_telemetry(kind: PartnerTelemetryKind) {
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-    static TOTAL: AtomicU64 = AtomicU64::new(0);
-    static MISSING: AtomicU64 = AtomicU64::new(0);
-    static PRESENT_DIRECT: AtomicU64 = AtomicU64::new(0);
-    static PRESENT_LINEAR: AtomicU64 = AtomicU64::new(0);
-    static SPIN: AtomicU64 = AtomicU64::new(0);
+    use std::sync::atomic::Ordering::Relaxed;
 
     match kind {
         PartnerTelemetryKind::Missing => {
-            MISSING.fetch_add(1, Relaxed);
+            PARTNER_MISSING.fetch_add(1, Relaxed);
         }
         PartnerTelemetryKind::PresentDirect => {
-            PRESENT_DIRECT.fetch_add(1, Relaxed);
+            PARTNER_PRESENT_DIRECT.fetch_add(1, Relaxed);
         }
         PartnerTelemetryKind::PresentLinear => {
-            PRESENT_LINEAR.fetch_add(1, Relaxed);
+            PARTNER_PRESENT_LINEAR.fetch_add(1, Relaxed);
         }
         PartnerTelemetryKind::Spin => {
-            SPIN.fetch_add(1, Relaxed);
+            PARTNER_SPIN.fetch_add(1, Relaxed);
         }
     }
-    let total = TOTAL.fetch_add(1, Relaxed) + 1;
+    let total = PARTNER_TOTAL.fetch_add(1, Relaxed) + 1;
     if total <= 16 || total.is_power_of_two() || total % 32 == 0 {
         crate::xlog_info!(
             "dxil split-wave64 partner telemetry: total={total} missing={} present={} present_linear={} spin={}",
-            MISSING.load(Relaxed),
-            PRESENT_DIRECT.load(Relaxed),
-            PRESENT_LINEAR.load(Relaxed),
-            SPIN.load(Relaxed),
+            PARTNER_MISSING.load(Relaxed),
+            PARTNER_PRESENT_DIRECT.load(Relaxed),
+            PARTNER_PRESENT_LINEAR.load(Relaxed),
+            PARTNER_SPIN.load(Relaxed),
         );
     }
 }
@@ -2711,23 +2736,69 @@ fn scan_sampler_telemetry(m: &super::module::Module, static_resolved: usize) -> 
     counts
 }
 
+static SAMPLER_SHADERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SAMPLER_STATIC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SAMPLER_CONST_ZERO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SAMPLER_CONST_CMP_1024: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SAMPLER_DYNAMIC_HEAP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Unsampled process-wide totals for direct DXIL sampler resolution categories.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SamplerTelemetryTotals {
+    pub shaders: u64,
+    pub static_resolved: u64,
+    pub const_zero: u64,
+    pub const_cmp_1024: u64,
+    pub dynamic_heap: u64,
+}
+
+pub fn sampler_telemetry_totals() -> SamplerTelemetryTotals {
+    use std::sync::atomic::Ordering::Relaxed;
+    SamplerTelemetryTotals {
+        shaders: SAMPLER_SHADERS.load(Relaxed),
+        static_resolved: SAMPLER_STATIC.load(Relaxed),
+        const_zero: SAMPLER_CONST_ZERO.load(Relaxed),
+        const_cmp_1024: SAMPLER_CONST_CMP_1024.load(Relaxed),
+        dynamic_heap: SAMPLER_DYNAMIC_HEAP.load(Relaxed),
+    }
+}
+
+/// Emit unsampled final totals for split-wave64 partner classification / single-buffer
+/// fallbacks and sampler resolution categories.
+pub fn log_final_telemetry() {
+    let p = partner_telemetry_totals();
+    crate::xlog_info!(
+        "dxil split-wave64 partner final: total={} missing={} present={} present_linear={} spin={} single_buf_fallback={}",
+        p.total,
+        p.missing,
+        p.present,
+        p.present_linear,
+        p.spin,
+        p.single_buf_fallback,
+    );
+    let s = sampler_telemetry_totals();
+    crate::xlog_info!(
+        "dxil sampler final: shaders={} static={} zero={} cmp1024={} dyn={}",
+        s.shaders,
+        s.static_resolved,
+        s.const_zero,
+        s.const_cmp_1024,
+        s.dynamic_heap,
+    );
+}
+
 fn record_sampler_telemetry(stage_tag: &str, m: &super::module::Module, static_resolved: usize) {
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-    static SHADERS: AtomicU64 = AtomicU64::new(0);
-    static STATIC: AtomicU64 = AtomicU64::new(0);
-    static CONST_ZERO: AtomicU64 = AtomicU64::new(0);
-    static CONST_CMP_1024: AtomicU64 = AtomicU64::new(0);
-    static DYNAMIC_HEAP: AtomicU64 = AtomicU64::new(0);
+    use std::sync::atomic::Ordering::Relaxed;
 
     let counts = scan_sampler_telemetry(m, static_resolved);
     if counts.static_resolved + counts.const_zero_fallback + counts.const_cmp_1024_fallback + counts.dynamic_heap == 0 {
         return;
     }
-    let n = SHADERS.fetch_add(1, Relaxed) + 1;
-    let t_static = STATIC.fetch_add(counts.static_resolved as u64, Relaxed) + counts.static_resolved as u64;
-    let t_zero = CONST_ZERO.fetch_add(counts.const_zero_fallback as u64, Relaxed) + counts.const_zero_fallback as u64;
-    let t_cmp = CONST_CMP_1024.fetch_add(counts.const_cmp_1024_fallback as u64, Relaxed) + counts.const_cmp_1024_fallback as u64;
-    let t_dyn = DYNAMIC_HEAP.fetch_add(counts.dynamic_heap as u64, Relaxed) + counts.dynamic_heap as u64;
+    let n = SAMPLER_SHADERS.fetch_add(1, Relaxed) + 1;
+    let t_static = SAMPLER_STATIC.fetch_add(counts.static_resolved as u64, Relaxed) + counts.static_resolved as u64;
+    let t_zero = SAMPLER_CONST_ZERO.fetch_add(counts.const_zero_fallback as u64, Relaxed) + counts.const_zero_fallback as u64;
+    let t_cmp = SAMPLER_CONST_CMP_1024.fetch_add(counts.const_cmp_1024_fallback as u64, Relaxed) + counts.const_cmp_1024_fallback as u64;
+    let t_dyn = SAMPLER_DYNAMIC_HEAP.fetch_add(counts.dynamic_heap as u64, Relaxed) + counts.dynamic_heap as u64;
     if n <= 8 || n.is_power_of_two() || n % 64 == 0 {
         let follow = crate::gpu::recomp::compute_follow_samplers_wanted();
         crate::xlog_info!(
