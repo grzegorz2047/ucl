@@ -193,6 +193,17 @@ pub(super) unsafe fn copy_mesh_stream_state_subobjects(
     }
 }
 
+fn clone_two_pass(tp: &crate::gpu::recomp::pso::TwoPass) -> crate::gpu::recomp::pso::TwoPass {
+    crate::gpu::recomp::pso::TwoPass {
+        cs: tp.cs.clone(),
+        draw: tp.draw,
+        ms: tp.ms.clone(),
+        record: tp.record.clone(),
+        mesh_groups_per_record: tp.mesh_groups_per_record,
+        samplers: tp.samplers.clone(),
+    }
+}
+
 /// Attempt direct 1-pass `ms_6_6` pipeline creation (`UCL_DIRECT_MESH=1`). Returns `Some(hr)`
 /// when the pipeline succeeded cleanly on the driver; returns `None` (after recording telemetry)
 /// so the caller seamlessly falls back to the 2-pass path.
@@ -220,17 +231,20 @@ unsafe fn try_direct_mesh_stream(
         .map(direct_mesh_caps_for_device)
         .unwrap_or_else(|| direct_mesh_caps_from_wave_range(None));
     let windows = mem_windows();
-    let ms_compiled = match console_direct_mesh(ms, ps, caps, windows) {
-        DirectMeshOutcome::Compiled(c) => c,
-        DirectMeshOutcome::Ineligible(reason) => {
-            record_direct_mesh_fallback(reason);
-            return None;
-        }
-        DirectMeshOutcome::Failed(err) => {
-            if !crate::gpu::recomp::dxc::cached_only_missed() && err != "DXIL not compiled yet" {
-                record_direct_mesh_fallback(DirectMeshRejectReason::TranslateFailed);
+    let ms_compiled = {
+        let _tr_guard = super::super::pso_async::enter_translate();
+        match console_direct_mesh(ms, ps, caps, windows) {
+            DirectMeshOutcome::Compiled(c) => c,
+            DirectMeshOutcome::Ineligible(reason) => {
+                record_direct_mesh_fallback(reason);
+                return None;
             }
-            return None;
+            DirectMeshOutcome::Failed(err) => {
+                if !crate::gpu::recomp::dxc::cached_only_missed() && err != "DXIL not compiled yet" {
+                    record_direct_mesh_fallback(DirectMeshRejectReason::TranslateFailed);
+                }
+                return None;
+            }
         }
     };
 
@@ -251,8 +265,19 @@ unsafe fn try_direct_mesh_stream(
         return None;
     };
 
-    let mut out = two_pass_mesh_stream(rs, TwoPassDraw::Mesh, &ms_compiled.dxil, ps_dxil.as_deref());
-    copy_mesh_stream_state_subobjects(&mut out, subs, TwoPassDraw::Vertices, rt_count, rt_formats);
+    let mut base_out = two_pass_mesh_stream(rs, TwoPassDraw::Mesh, &ms_compiled.dxil, ps_dxil.as_deref());
+    copy_mesh_stream_state_subobjects(&mut base_out, subs, TwoPassDraw::Vertices, rt_count, rt_formats);
+    let static_bias = stream_static_depth_bias(subs);
+    let already_dynamic = stream_subobjects(&base_out.0).is_some_and(|s| stream_has_dynamic_depth_bias(&s));
+    let want_dynamic = !already_dynamic
+        && super::super::device_x::stream_dynamic_depth_bias_enabled()
+        && super::super::device_x::dynamic_depth_bias_supported(this);
+    let (out, injected_dynamic) = if want_dynamic {
+        stream_with_dynamic_depth_bias(&base_out).unwrap_or_else(|| (base_out.clone(), false))
+    } else {
+        (base_out.clone(), false)
+    };
+    let mut used_dynamic = already_dynamic || injected_dynamic;
 
     let origin = driver_cache::current_blob_origin();
     let scope = driver_cache_scope(this);
@@ -292,10 +317,10 @@ unsafe fn try_direct_mesh_stream(
     let rejected_generation = gcached.clone();
 
     let fs: PsoFn = std::mem::transmute(orig_fn(this, slot_of(this, "CreatePipelineState")));
-    let create_dm = |label, blob: Option<&[u8]>| {
+    let create_dm = |label, base_stream: &StreamOut, blob: Option<&[u8]>| {
         let mut cached_stream;
         let stream = if let Some(blob) = blob {
-            cached_stream = StreamOut(out.0.clone(), out.1);
+            cached_stream = StreamOut(base_stream.0.clone(), base_stream.1);
             cached_stream.put(
                 D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO,
                 &D3D12_CACHED_PIPELINE_STATE {
@@ -305,12 +330,12 @@ unsafe fn try_direct_mesh_stream(
             );
             &cached_stream
         } else {
-            &out
+            base_stream
         };
         let d = [stream.0.len(), stream.0.as_ptr() as usize];
         let mut raw = std::ptr::null_mut();
         let mem_start = blob.is_some().then(memory_avail_mb).flatten();
-        let (hr, took) = driver_compile_identified(label, shader_bytes, blob.is_none(), None, blob.is_some(), || {
+        let (hr, took) = driver_compile_identified_hr(label, shader_bytes, blob.is_none(), None, blob.is_some(), || {
             finish_pso(this, fs, d.as_ptr().cast(), riid, &mut raw)
         });
         if let Some(b) = blob {
@@ -322,7 +347,7 @@ unsafe fn try_direct_mesh_stream(
     if gcached.is_none() && gfrom_disk {
         driver_cache::note_cold_miss(origin);
     }
-    let (mut hr, mut dm_pso, mut took) = create_dm("direct mesh", gcached.as_deref().map(Vec::as_slice));
+    let (mut hr, mut dm_pso, mut took) = create_dm("direct mesh", &out, gcached.as_deref().map(Vec::as_slice));
     let ghash = gkey.map_or(0, |(h, _, _)| h);
     let mut reused = gcached.is_some();
     if (hr < 0 || dm_pso.is_none()) && gcached.is_some() {
@@ -340,10 +365,28 @@ unsafe fn try_direct_mesh_stream(
                 scope,
             );
         }
-        (hr, dm_pso, took) = create_dm("direct mesh retry", None);
+        (hr, dm_pso, took) = create_dm("direct mesh retry", &out, None);
         reused = false;
     }
+    if (hr < 0 || dm_pso.is_none())
+        && injected_dynamic
+        && !(hr == crate::util::E_ABORT && super::super::pso_async::is_warm_cutoff())
+    {
+        drop(dm_pso.take());
+        let (hr_retry, pso_retry, took_retry) =
+            create_dm("direct mesh retry without dynamic depth bias", &base_out, None);
+        if hr_retry >= 0 && pso_retry.is_some() {
+            hr = hr_retry;
+            dm_pso = pso_retry;
+            took = took_retry;
+            reused = false;
+            used_dynamic = false;
+        }
+    }
     let Some(dm_pso) = dm_pso.filter(|_| hr >= 0) else {
+        if hr == crate::util::E_ABORT && super::super::pso_async::is_warm_cutoff() {
+            return Some(hr);
+        }
         static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         if LOGGED.fetch_add(1, Ordering::Relaxed) < 8 {
             crate::xlog_warn!("D3D12.X: direct 1-pass mesh PSO refused by driver ({hr:#x}) – falling back to two-pass");
@@ -360,7 +403,7 @@ unsafe fn try_direct_mesh_stream(
                 GRAPHICS_BLOBS.admit(key, blob.clone(), GRAPHICS_BLOBS_MAX);
                 driver_cache::note_result(hr, gloaded.take(), origin, "direct-mesh", ghash, scope);
             }
-        } else {
+        } else if !injected_dynamic || used_dynamic {
             let kept = keep_driver_blob(
                 &GRAPHICS_BLOBS,
                 GRAPHICS_BLOBS_MAX,
@@ -382,6 +425,9 @@ unsafe fn try_direct_mesh_stream(
     note_live_pso(raw as usize, NativePsoKind::DirectMesh, shader_bytes);
     note_pso_rs(raw, rs);
     note_direct_mesh(raw as usize);
+    if used_dynamic {
+        super::super::device_x::note_dynamic_depth_bias_pso(raw as usize, static_bias);
+    }
     super::super::dred::label(raw as usize, &[("ms", Some(ms)), ("ps", console_ps)]);
     PSO_SHADERS
         .lock()
@@ -506,7 +552,11 @@ unsafe fn translated_mesh_stream_once(this: *mut c_void, desc: *const c_void, ri
             return None;
         }
     }
-    let (tp, (ps, ps_samplers)) = match (console_mesh(ms, ps, wave32_only(this), two_pass_draw(this)), two_pass_ps(ps, graphics_wave32(this), rt32)) {
+    let ms_tp = {
+        let _tr_guard = super::super::pso_async::enter_translate();
+        console_mesh(ms, ps, wave32_only(this), two_pass_draw(this))
+    };
+    let (tp, (ps, ps_samplers)) = match (ms_tp, two_pass_ps(ps, graphics_wave32(this), rt32)) {
         (Ok(tp), Ok(ps)) => (tp, ps),
         (Err(e), _) => {
             note_translation_error(format!("MS: {e}"));
@@ -529,16 +579,45 @@ unsafe fn translated_mesh_stream_once(this: *mut c_void, desc: *const c_void, ri
         ps => ps,
     };
     // the title's state (blend, rasteriser, depth, formats …) with UCL's RS and shaders
-    let mut out = two_pass_mesh_stream(rs, tp.draw, &tp.ms, ps.as_deref());
+    let mut base_out = two_pass_mesh_stream(rs, tp.draw, &tp.ms, ps.as_deref());
     note_two_pass_view_instancing(&subs, &tp.record);
-    copy_mesh_stream_state_subobjects(&mut out, &subs, tp.draw, rt_count, &rt_formats);
+    copy_mesh_stream_state_subobjects(&mut base_out, &subs, tp.draw, rt_count, &rt_formats);
+    let static_bias = stream_static_depth_bias(&subs);
+    let already_dynamic = stream_subobjects(&base_out.0).is_some_and(|s| stream_has_dynamic_depth_bias(&s));
+    let want_dynamic = !already_dynamic
+        && super::super::device_x::stream_dynamic_depth_bias_enabled()
+        && super::super::device_x::dynamic_depth_bias_supported(this);
+    let (out, injected_dynamic) = if want_dynamic {
+        stream_with_dynamic_depth_bias(&base_out).unwrap_or_else(|| (base_out.clone(), false))
+    } else {
+        (base_out.clone(), false)
+    };
+    let mut used_dynamic = already_dynamic || injected_dynamic;
     let node_mask = stream_node_mask(&subs);
     let views = view_instance_count(&subs);
     let tp_draw = tp.draw;
     let qm_ms_dxil = (!two_pass_trivial_ps() && console_ps.is_some_and(is_console))
         .then(|| intern_shader_blob(&tp.ms));
-    let hr = finish_two_pass(this, &out, tp, rs, &ps_samplers, node_mask, "MS", riid, ppv);
+    let tp_retry = injected_dynamic.then(|| clone_two_pass(&tp));
+    let mut hr = finish_two_pass(this, &out, tp, rs, &ps_samplers, node_mask, "MS", riid, ppv);
+    if hr < 0
+        && injected_dynamic
+        && !(hr == crate::util::E_ABORT && super::super::pso_async::is_warm_cutoff())
+    {
+        if let Some(tp_fallback) = tp_retry {
+            let mut retry_out = two_pass_mesh_stream(rs, tp_fallback.draw, &tp_fallback.ms, ps.as_deref());
+            copy_mesh_stream_state_subobjects(&mut retry_out, &subs, tp_fallback.draw, rt_count, &rt_formats);
+            let hr_retry = finish_two_pass(this, &retry_out, tp_fallback, rs, &ps_samplers, node_mask, "MS", riid, ppv);
+            if hr_retry >= 0 {
+                hr = hr_retry;
+                used_dynamic = false;
+            }
+        }
+    }
     if hr >= 0 {
+        if used_dynamic && !ppv.is_null() && !(*ppv).is_null() {
+            super::super::device_x::note_dynamic_depth_bias_pso(*ppv as usize, static_bias);
+        }
         if let (Some(ms_dxil), Some(cp)) = (qm_ms_dxil, console_ps.filter(|p| is_console(p))) {
             if !(*ppv).is_null() {
                 if let Some(owned) = own_stream(desc) {

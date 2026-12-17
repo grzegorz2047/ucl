@@ -99,7 +99,7 @@ pub(super) fn create_graphics_stream_cached(
     }
     let label = if cached.is_some() { "graphics stream retry" } else { "graphics stream" };
     let (hr, took) = run(label, false, stream);
-    if rejected_rect_list_gs(hr, without_rect_gs.is_some()) {
+    if hr != crate::util::E_ABORT && rejected_rect_list_gs(hr, without_rect_gs.is_some()) {
         note_translation_error(format!("the driver rejected the graphics stream with the rect list GS ({hr:#x}): rect list drawn as triangles"));
         let (fallback, fallback_took) = run("graphics stream without rect GS", false, without_rect_gs.unwrap());
         return GraphicsStreamBuild {
@@ -144,7 +144,10 @@ pub(super) unsafe fn translated_graphics_stream_once_with(this: *mut c_void, des
     if super::super::pso_async::lazy() && crate::gpu::recomp::dxc::defer() { return None; }
     let split = graphics_wave32(this);
     super::gfx_export_audit::audit_console_vs(vs);
-    let vs_c = match console_to_dxil_for(vs, Stage::Vertex, 0, split) { Ok(b) => b, Err(e) => { note_translation_error(format!("VS: {e}")); return Some(E_INVALIDARG); } };
+    let vs_c = {
+        let _tr_guard = super::super::pso_async::enter_translate();
+        match console_to_dxil_for(vs, Stage::Vertex, 0, split) { Ok(b) => b, Err(e) => { note_translation_error(format!("VS: {e}")); return Some(E_INVALIDARG); } }
+    };
     let mut samplers = vs_c.samplers;
     let vs_samplers = samplers.len();
     let console_ps = subs.iter().find(|s| s.0 == 2).and_then(|s| payload_shader(s.1));
@@ -153,6 +156,7 @@ pub(super) unsafe fn translated_graphics_stream_once_with(this: *mut c_void, des
     let ps_dxil = match console_ps {
         Some(p) if is_console(p) => {
             super::gfx_export_audit::audit_console_ps(p, rt_count, &rt_formats);
+            let _tr_guard = super::super::pso_async::enter_translate();
             match crate::gpu::recomp::pso::console_ps_to_dxil_with(p, 0, split, rt32, quad_sample_mask) {
                 Ok(b) => { samplers.extend(b.samplers); Some(b.dxil) }
                 Err(e) => { note_translation_error(format!("PS: {e}")); return Some(E_INVALIDARG); }
@@ -168,8 +172,27 @@ pub(super) unsafe fn translated_graphics_stream_once_with(this: *mut c_void, des
     let (no_stencil, no_cull) = (debug_pso_switch("UCL_DEBUG_NO_STENCIL", ps_hash), debug_pso_switch("UCL_DEBUG_NO_CULL", ps_hash));
     let fs: PsoFn = std::mem::transmute(orig_fn(this, slot_of(this, "CreatePipelineState")));
     let caps = stream_caps_for(this);
-    let stream = rewrite_graphics_stream_with_caps(&subs, rs, &vs_c.dxil, ps_dxil.as_deref(), rect_gs.as_deref(), no_stencil, no_cull, caps);
-    let without_rect_gs = rect_gs.as_ref().map(|_| rewrite_graphics_stream_with_caps(&subs, rs, &vs_c.dxil, ps_dxil.as_deref(), None, no_stencil, no_cull, caps));
+    let base_stream = rewrite_graphics_stream_with_caps(&subs, rs, &vs_c.dxil, ps_dxil.as_deref(), rect_gs.as_deref(), no_stencil, no_cull, caps);
+    let base_without_rect_gs = rect_gs.as_ref().map(|_| rewrite_graphics_stream_with_caps(&subs, rs, &vs_c.dxil, ps_dxil.as_deref(), None, no_stencil, no_cull, caps));
+    let static_bias = stream_static_depth_bias(&subs);
+    let already_dynamic = stream_has_dynamic_depth_bias(&subs);
+    let want_dynamic = !already_dynamic
+        && !stream_has_active_stream_output(&subs)
+        && super::super::device_x::stream_dynamic_depth_bias_enabled()
+        && super::super::device_x::dynamic_depth_bias_supported(this);
+    let (stream, injected_dynamic) = if want_dynamic {
+        stream_with_dynamic_depth_bias(&base_stream).unwrap_or_else(|| (base_stream.clone(), false))
+    } else {
+        (base_stream.clone(), false)
+    };
+    let without_rect_gs = if injected_dynamic {
+        base_without_rect_gs
+            .as_ref()
+            .map(|s| stream_with_dynamic_depth_bias(s).map_or_else(|| s.clone(), |(out, _)| out))
+    } else {
+        base_without_rect_gs.clone()
+    };
+    let mut used_dynamic = already_dynamic || injected_dynamic;
     let origin = driver_cache::current_blob_origin();
     let scope = driver_cache_scope(this);
     let mem_windows = crate::gpu::recomp::pso::mem_windows();
@@ -200,15 +223,16 @@ pub(super) unsafe fn translated_graphics_stream_once_with(this: *mut c_void, des
     if from_disk && cached.is_none() {
         driver_cache::note_cold_miss(origin);
     }
-    let submit = |label: &str, has_cached: bool, out: &StreamOut| {
+    let submit_ppv = ppv;
+    let mut submit = |label: &str, has_cached: bool, out: &StreamOut| {
         let d = [out.0.len(), out.0.as_ptr() as usize];
-        driver_compile_identified(label, out.shader_bytes(), gate_compute_driver_compile(has_cached), Some(ps_hash), has_cached,
-            || finish_pso(this, fs, d.as_ptr() as *const c_void, riid, ppv))
+        driver_compile_identified_hr(label, out.shader_bytes(), gate_compute_driver_compile(has_cached), Some(ps_hash), has_cached,
+            || finish_pso(this, fs, d.as_ptr() as *const c_void, riid, submit_ppv))
     };
     let blob_key_hash = disk_key.map_or(ps_hash, |(h, _)| h);
     let rejected_generation = cached.clone();
     let mem_start = cached.is_some().then(memory_avail_mb).flatten();
-    let build = if let Some(pso) = library_pso {
+    let mut build = if let Some(pso) = library_pso {
         *ppv = adopt_library_pso(pso);
         GraphicsStreamBuild {
             hr: S_OK,
@@ -230,9 +254,28 @@ pub(super) unsafe fn translated_graphics_stream_once_with(this: *mut c_void, des
                     driver_cache::note_result(stale_hr, loaded.take(), origin, "graphics-stream", blob_key_hash, scope);
                 }
             },
-            submit,
+            &mut submit,
         )
     };
+    if build.hr < 0
+        && injected_dynamic
+        && !(build.hr == crate::util::E_ABORT && super::super::pso_async::is_warm_cutoff())
+    {
+        let retry = create_graphics_stream_cached(
+            &base_stream,
+            base_without_rect_gs.as_ref(),
+            None,
+            |_| {},
+            &mut submit,
+        );
+        if retry.hr >= 0 {
+            build = GraphicsStreamBuild {
+                cache_eligible: false,
+                ..retry
+            };
+            used_dynamic = false;
+        }
+    }
     let hr = build.hr;
     if build.reused {
         if let Some(blob) = cached.as_ref() {
@@ -261,7 +304,9 @@ pub(super) unsafe fn translated_graphics_stream_once_with(this: *mut c_void, des
     } else if !build.reused && from_disk && loaded.is_some() {
         driver_cache::note_refusal_only(hr, origin, "graphics-stream", blob_key_hash, scope);
     }
-    if let Some((hash, bytes)) = disk_key.filter(|_| hr >= 0 && (without_rect_gs.is_none() || build.used_rect_gs)) {
+    if let Some((hash, bytes)) = disk_key.filter(|_| {
+        hr >= 0 && (!injected_dynamic || used_dynamic) && (without_rect_gs.is_none() || build.used_rect_gs)
+    }) {
         if !ppv.is_null() && !(*ppv).is_null() {
             if let Some(pso) = ID3D12PipelineState::from_raw_borrowed(&*ppv) {
                 if let Err(e) = crate::shaders::pipeline_library::store(driver_cache::graphics_name(hash, bytes), pso) {
@@ -272,6 +317,9 @@ pub(super) unsafe fn translated_graphics_stream_once_with(this: *mut c_void, des
         }
     }
     if hr < 0 {
+        if hr == crate::util::E_ABORT && super::super::pso_async::is_warm_cutoff() {
+            return Some(hr);
+        }
         note_translation_error(format!("the driver rejected the graphics stream with the translated shaders ({hr:#x})"));
         return Some(hr);
     }
@@ -284,6 +332,9 @@ pub(super) unsafe fn translated_graphics_stream_once_with(this: *mut c_void, des
         };
         note_live_pso(*ppv as usize, NativePsoKind::Graphics, final_bytes);
         note_pso_rs(*ppv, rs);
+        if used_dynamic {
+            super::super::device_x::note_dynamic_depth_bias_pso(*ppv as usize, static_bias);
+        }
         super::super::dred::label(*ppv as usize, &[("vs", Some(vs)), ("ps", console_ps)]);
         TRANSLATED_GRAPHICS.insert(*ppv as usize, ());
         if build.used_rect_gs {
@@ -326,10 +377,43 @@ unsafe fn pipeline_state(this: *mut c_void, desc: *const c_void, riid: *const GU
         return hr;
     }
     match stream_pipeline_for(this, desc) {
-        StreamPipeline::Graphics(d, cacheable) => {
+        StreamPipeline::Graphics(mut d, cacheable) => {
+            let orig_flags = d.Flags;
+            let already_dynamic = (orig_flags.0 as u32 & super::super::device_x::FLAG_DYNAMIC_DEPTH_BIAS) != 0;
+            let has_console_gs = shader_bytes(&d.GS).is_some_and(crate::gpu::recomp::pso::is_console);
+            let want_dynamic = !already_dynamic
+                && !has_console_gs
+                && d.StreamOutput.NumEntries == 0
+                && super::super::device_x::stream_dynamic_depth_bias_enabled()
+                && super::super::device_x::dynamic_depth_bias_supported(this);
+            let mut used_dynamic = already_dynamic && !has_console_gs;
+            if want_dynamic {
+                d.Flags = D3D12_PIPELINE_STATE_FLAGS(
+                    orig_flags.0 | super::super::device_x::FLAG_DYNAMIC_DEPTH_BIAS as i32,
+                );
+                used_dynamic = true;
+            }
+            let clean = |v: f32| if v.is_finite() { v } else { 0.0 };
+            let static_bias = super::super::device_x::DepthBias::new(
+                clean(d.RasterizerState.DepthBias as f32),
+                clean(d.RasterizerState.DepthBiasClamp),
+                clean(d.RasterizerState.SlopeScaledDepthBias),
+            );
             let g = &*d as *const _ as *const c_void;
-            let hr = graphics_pso(this, g, riid, ppv, true, cacheable);
-            note_pipeline_for_dump(this, g, ppv, hr);
+            let mut hr = graphics_pso(this, g, riid, ppv, true, cacheable);
+            if hr < 0
+                && want_dynamic
+                && !(hr == crate::util::E_ABORT && super::super::pso_async::is_warm_cutoff())
+            {
+                d.Flags = orig_flags;
+                used_dynamic = false;
+                let g_orig = &*d as *const _ as *const c_void;
+                hr = graphics_pso(this, g_orig, riid, ppv, true, cacheable);
+            }
+            if hr >= 0 && used_dynamic && !ppv.is_null() && !(*ppv).is_null() {
+                super::super::device_x::note_dynamic_depth_bias_pso(*ppv as usize, static_bias);
+            }
+            note_pipeline_for_dump(this, &*d as *const _ as *const c_void, ppv, hr);
             return hr;
         }
         StreamPipeline::GraphicsStream => {
@@ -352,9 +436,49 @@ unsafe fn pipeline_state(this: *mut c_void, desc: *const c_void, riid: *const GU
     if stream_has_unreadable_shader(desc) {
         return E_INVALIDARG;
     }
-    let hr = finish_pso(this, f, desc, riid, ppv);
+    let mut dyn_pc_stream: Option<(StreamOut, super::super::device_x::DepthBias)> = None;
+    let mut pc_already_dynamic: Option<super::super::device_x::DepthBias> = None;
+    if crate::gpu::shader::readable(desc as usize, 16) {
+        let (size, base) = (*(desc as *const usize), *((desc as usize + 8) as *const usize));
+        if size >= 8 && crate::gpu::shader::readable(base, size) {
+            let raw = std::slice::from_raw_parts(base as *const u8, size);
+            let (subs, ok) = known_subobjects_checked(raw);
+            if ok {
+                let is_raster = subs.iter().any(|(ty, p)| matches!(*ty, 1 | 25) && payload_shader(p).is_some())
+                    && !subs.iter().any(|(ty, p)| *ty == 6 && payload_shader(p).is_some());
+                if is_raster {
+                    let static_bias = stream_static_depth_bias(&subs);
+                    if stream_has_dynamic_depth_bias(&subs) {
+                        pc_already_dynamic = Some(static_bias);
+                    } else if !stream_has_active_stream_output(&subs)
+                        && super::super::device_x::stream_dynamic_depth_bias_enabled()
+                        && super::super::device_x::dynamic_depth_bias_supported(this)
+                    {
+                        let base_stream = StreamOut(raw.to_vec(), 0);
+                        if let Some((out, true)) = stream_with_dynamic_depth_bias(&base_stream) {
+                            dyn_pc_stream = Some((out, static_bias));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let (hr, pc_used_dynamic) = if let Some((out, static_bias)) = dyn_pc_stream {
+        let d = [out.0.len(), out.0.as_ptr() as usize];
+        let hr_dyn = finish_pso(this, f, d.as_ptr() as *const c_void, riid, ppv);
+        if hr_dyn >= 0 {
+            (hr_dyn, Some(static_bias))
+        } else {
+            (finish_pso(this, f, desc, riid, ppv), None)
+        }
+    } else {
+        (finish_pso(this, f, desc, riid, ppv), pc_already_dynamic)
+    };
     if hr >= 0 && !ppv.is_null() && !(*ppv).is_null() {
         note_live_pso(*ppv as usize, NativePsoKind::Other, 0);
+        if let Some(static_bias) = pc_used_dynamic {
+            super::super::device_x::note_dynamic_depth_bias_pso(*ppv as usize, static_bias);
+        }
     }
     if hr >= 0 || !crate::gpu::shader::readable(desc as usize, 16) {
         return hr;

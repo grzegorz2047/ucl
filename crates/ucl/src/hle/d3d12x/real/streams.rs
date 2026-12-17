@@ -158,6 +158,112 @@ pub(super) unsafe fn read_sub<T>(p: &[u8]) -> T {
     d
 }
 
+/// Whether a parsed pipeline stream defines active stream output (`NumEntries != 0`).
+pub(super) unsafe fn stream_has_active_stream_output(subs: &[(u32, &[u8])]) -> bool {
+    subs.iter()
+        .find(|(ty, _)| *ty == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT.0 as u32)
+        .is_some_and(|(_, p)| read_sub::<D3D12_STREAM_OUTPUT_DESC>(p).NumEntries != 0)
+}
+
+/// Whether a parsed pipeline stream already sets `D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS`.
+pub(super) fn stream_has_dynamic_depth_bias(subs: &[(u32, &[u8])]) -> bool {
+    subs.iter()
+        .find(|(ty, p)| *ty == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS.0 as u32 && p.len() >= 4)
+        .is_some_and(|(_, p)| {
+            (u32::from_le_bytes(p[..4].try_into().unwrap()) & super::super::device_x::FLAG_DYNAMIC_DEPTH_BIAS) != 0
+        })
+}
+
+/// Extract static rasterizer depth bias from `#10` (`RASTERIZER`), `#27` (`RASTERIZER1`), or
+/// `#28` (`RASTERIZER2`) subobjects (defaulting to `DepthBias::ZERO`).
+pub(super) unsafe fn stream_static_depth_bias(subs: &[(u32, &[u8])]) -> super::super::device_x::DepthBias {
+    let clean = |v: f32| if v.is_finite() { v } else { 0.0 };
+    let mut bias = super::super::device_x::DepthBias::ZERO;
+    for &(ty, p) in subs {
+        match ty {
+            10 => {
+                let r: D3D12_RASTERIZER_DESC = read_sub(p);
+                bias = super::super::device_x::DepthBias::new(
+                    clean(r.DepthBias as f32),
+                    clean(r.DepthBiasClamp),
+                    clean(r.SlopeScaledDepthBias),
+                );
+            }
+            27 => {
+                let r: D3D12_RASTERIZER_DESC1 = read_sub(p);
+                bias = super::super::device_x::DepthBias::new(
+                    clean(r.DepthBias),
+                    clean(r.DepthBiasClamp),
+                    clean(r.SlopeScaledDepthBias),
+                );
+            }
+            28 => {
+                let r: D3D12_RASTERIZER_DESC2 = read_sub(p);
+                bias = super::super::device_x::DepthBias::new(
+                    clean(r.DepthBias),
+                    clean(r.DepthBiasClamp),
+                    clean(r.SlopeScaledDepthBias),
+                );
+            }
+            _ => {}
+        }
+    }
+    bias
+}
+
+/// Return a copy of `stream` with `D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS` set in
+/// subobject `#20` (`FLAGS`), patching `#20` in-place when already present or appending a single
+/// 8-byte-aligned `#20` subobject when absent. Returns `Some((stream, injected))` where `injected`
+/// is `true` iff the flag bit was added, or `None` if `stream` contains an unknown/truncated
+/// subobject layout.
+pub(super) fn stream_with_dynamic_depth_bias(stream: &StreamOut) -> Option<(StreamOut, bool)> {
+    let buf = &stream.0;
+    let flags_ty = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS.0 as u32;
+    let mut off = 0usize;
+    let mut flags_payload_off: Option<usize> = None;
+    while off < buf.len() {
+        let header = off.checked_add(8)?;
+        if header > buf.len() {
+            return None;
+        }
+        let ty = u32::from_le_bytes(buf[off..off + 4].try_into().ok()?);
+        let (psize, palign) = super::super::null::subobject_payload(ty)?;
+        let poff = if palign == 8 { 8 } else { 4 };
+        let start = off.checked_add(poff)?;
+        let end = start.checked_add(psize)?;
+        if end > buf.len() {
+            return None;
+        }
+        if ty == flags_ty {
+            if psize < 4 {
+                return None;
+            }
+            flags_payload_off = Some(start);
+        }
+        let next = end.checked_add(7).map(|n| n & !7)?;
+        if next > buf.len() {
+            return None;
+        }
+        off = next;
+    }
+    let dyn_bit = super::super::device_x::FLAG_DYNAMIC_DEPTH_BIAS;
+    if let Some(start) = flags_payload_off {
+        let orig = u32::from_le_bytes(buf[start..start + 4].try_into().ok()?);
+        if (orig & dyn_bit) != 0 {
+            return Some((stream.clone(), false));
+        }
+        let mut out = stream.clone();
+        out.0[start..start + 4].copy_from_slice(&(orig | dyn_bit).to_le_bytes());
+        return Some((out, true));
+    }
+    let mut out = stream.clone();
+    let aligned = (out.0.len() + 7) & !7;
+    out.0.resize(aligned, 0);
+    let flags = D3D12_PIPELINE_STATE_FLAGS(dyn_bit as i32);
+    out.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS, &flags);
+    Some((out, true))
+}
+
 /// Host D3D12 runtime/device capabilities governing optional graphics-stream subobjects:
 /// - `depth_bounds`: `D3D12_FEATURE_D3D12_OPTIONS2::DepthBoundsTestSupported` (`DEPTH_STENCIL1` #21
 ///   and `DEPTH_STENCIL2` #26 with `DepthBoundsTestEnable != 0`).
@@ -1015,5 +1121,110 @@ mod tests {
         };
         let parsed_stripped = stream_subobjects(&rew_stripped.0).expect("valid stripped stream");
         assert!(parsed_stripped.iter().all(|(ty, _)| *ty != 22), "unsupported #22 must be omitted");
+    }
+
+    #[test]
+    fn stream_with_dynamic_depth_bias_injects_aligned_flags_without_duplicates_and_salts_cache_keys() {
+        use crate::hle::d3d12x::device_x::FLAG_DYNAMIC_DEPTH_BIAS;
+        let mut base = StreamOut::default();
+        base.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, &(0x1000usize as *mut c_void));
+        base.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, b"PC VS");
+        base.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, &u32::MAX);
+        assert_eq!(base.0.len() % 8, 0);
+
+        // Appends a single 8-byte-aligned #20 FLAGS subobject when absent.
+        let (with_dyn, injected) = stream_with_dynamic_depth_bias(&base).expect("inject flags");
+        assert!(injected);
+        assert_eq!(with_dyn.0.len(), base.0.len() + 8);
+        assert_eq!(with_dyn.0.len() % 8, 0);
+        let subs_dyn = stream_subobjects(&with_dyn.0).expect("valid stream with appended flags");
+        assert_eq!(subs_dyn.iter().filter(|(ty, _)| *ty == 20).count(), 1);
+        assert!(stream_has_dynamic_depth_bias(&subs_dyn));
+        assert_eq!(
+            u32::from_le_bytes(subs_dyn.iter().find(|(ty, _)| *ty == 20).unwrap().1[..4].try_into().unwrap()),
+            FLAG_DYNAMIC_DEPTH_BIAS
+        );
+
+        // Cache keys stay valid (no duplicate #20) and differ from non-dynamic stream.
+        assert_ne!(
+            unsafe { two_pass_identity::graphics_stream_key(&base.0, &[], 1) }.expect("base key"),
+            unsafe { two_pass_identity::graphics_stream_key(&with_dyn.0, &[], 1) }.expect("dyn key"),
+        );
+
+        // Idempotent when FLAG_DYNAMIC_DEPTH_BIAS is already set.
+        let (again, injected_again) = stream_with_dynamic_depth_bias(&with_dyn).expect("idempotent");
+        assert!(!injected_again);
+        assert_eq!(again.0, with_dyn.0);
+
+        // Patches existing #20 FLAGS in-place (preserving existing flag bits without duplicating #20).
+        let mut with_existing = base.clone();
+        with_existing.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS, &D3D12_PIPELINE_STATE_FLAG_TOOL_DEBUG);
+        let (patched, injected_patch) = stream_with_dynamic_depth_bias(&with_existing).expect("patch flags");
+        assert!(injected_patch);
+        assert_eq!(patched.0.len(), with_existing.0.len());
+        let subs_patched = stream_subobjects(&patched.0).expect("valid patched stream");
+        assert_eq!(subs_patched.iter().filter(|(ty, _)| *ty == 20).count(), 1);
+        let got_flags = u32::from_le_bytes(subs_patched.iter().find(|(ty, _)| *ty == 20).unwrap().1[..4].try_into().unwrap());
+        assert_eq!(
+            got_flags,
+            (D3D12_PIPELINE_STATE_FLAG_TOOL_DEBUG.0 as u32) | FLAG_DYNAMIC_DEPTH_BIAS
+        );
+    }
+
+    #[test]
+    fn stream_static_depth_bias_reads_rasterizer_v0_v1_v2_and_defaults_zero() {
+        use crate::hle::d3d12x::device_x::DepthBias;
+        let mut s_empty = StreamOut::default();
+        s_empty.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, &u32::MAX);
+        let subs_empty = stream_subobjects(&s_empty.0).unwrap();
+        assert_eq!(unsafe { stream_static_depth_bias(&subs_empty) }, DepthBias::ZERO);
+
+        let mut s0 = StreamOut::default();
+        s0.put(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER,
+            &D3D12_RASTERIZER_DESC {
+                DepthBias: -7,
+                DepthBiasClamp: 0.25,
+                SlopeScaledDepthBias: 1.5,
+                ..Default::default()
+            },
+        );
+        let subs0 = stream_subobjects(&s0.0).unwrap();
+        assert_eq!(
+            unsafe { stream_static_depth_bias(&subs0) },
+            DepthBias::new(-7.0, 0.25, 1.5)
+        );
+
+        let mut s1 = StreamOut::default();
+        s1.put(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER1,
+            &D3D12_RASTERIZER_DESC1 {
+                DepthBias: 3.25,
+                DepthBiasClamp: -0.5,
+                SlopeScaledDepthBias: 2.0,
+                ..Default::default()
+            },
+        );
+        let subs1 = stream_subobjects(&s1.0).unwrap();
+        assert_eq!(
+            unsafe { stream_static_depth_bias(&subs1) },
+            DepthBias::new(3.25, -0.5, 2.0)
+        );
+
+        let mut s2 = StreamOut::default();
+        s2.put(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER2,
+            &D3D12_RASTERIZER_DESC2 {
+                DepthBias: -1.75,
+                DepthBiasClamp: 0.125,
+                SlopeScaledDepthBias: 0.75,
+                ..Default::default()
+            },
+        );
+        let subs2 = stream_subobjects(&s2.0).unwrap();
+        assert_eq!(
+            unsafe { stream_static_depth_bias(&subs2) },
+            DepthBias::new(-1.75, 0.125, 0.75)
+        );
     }
 }

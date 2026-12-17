@@ -15,8 +15,8 @@
 
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr, CString};
-use std::sync::atomic::{AtomicI8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicI8, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -208,6 +208,46 @@ pub(super) unsafe fn dynamic_depth_bias_supported(dev: *mut c_void) -> bool {
     ID3D12Device::from_raw_borrowed(&dev).is_some_and(probe_dynamic_depth_bias)
 }
 
+fn stream_dynamic_depth_bias_for(env: Option<&str>) -> bool {
+    !matches!(env.map(str::trim), Some("0"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_STREAM_DYNAMIC_DEPTH_BIAS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) struct TestStreamDynamicDepthBiasGuard {
+    prev: Option<bool>,
+}
+
+#[cfg(test)]
+impl Drop for TestStreamDynamicDepthBiasGuard {
+    fn drop(&mut self) {
+        TEST_STREAM_DYNAMIC_DEPTH_BIAS.with(|c| c.set(self.prev));
+    }
+}
+
+#[cfg(test)]
+pub(super) fn set_stream_dynamic_depth_bias_for_test(enabled: bool) -> TestStreamDynamicDepthBiasGuard {
+    let prev = TEST_STREAM_DYNAMIC_DEPTH_BIAS.with(|c| c.replace(Some(enabled)));
+    TestStreamDynamicDepthBiasGuard { prev }
+}
+
+/// Env gate for injecting `D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS` on stream/mesh PSOs
+/// (`UCL_STREAM_DYNAMIC_DEPTH_BIAS`, default ON; set `=0` for clean A/B comparison).
+pub(super) fn stream_dynamic_depth_bias_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_STREAM_DYNAMIC_DEPTH_BIAS.with(std::cell::Cell::get) {
+        return v;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        stream_dynamic_depth_bias_for(std::env::var("UCL_STREAM_DYNAMIC_DEPTH_BIAS").ok().as_deref())
+    })
+}
+
 /// Create a graphics PSO, enabling `D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS` when the
 /// device supports it (retrying without the flag if creation fails), and record it as a base.
 unsafe fn create_graphics_pso_tracked(this: *mut c_void, desc: *const c_void, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
@@ -248,7 +288,7 @@ const INPUT_LAYOUT: usize = 0x228;
 const CACHED_PSO: usize = 0x278;
 /// Flags field in D3D12_GRAPHICS_PIPELINE_STATE_DESC
 const PSO_FLAGS: usize = 0x288;
-const FLAG_DYNAMIC_DEPTH_BIAS: u32 = D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS.0 as u32;
+pub(super) const FLAG_DYNAMIC_DEPTH_BIAS: u32 = D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS.0 as u32;
 /// RasterizerState.{DepthBias, DepthBiasClamp, SlopeScaledDepthBias} in D3D12_GRAPHICS_PIPELINE_STATE_DESC
 const RASTERIZER_DEPTH_BIAS: usize = 0x1D0;
 const RASTERIZER_DEPTH_BIAS_CLAMP: usize = 0x1D4;
@@ -374,6 +414,15 @@ struct ShaderPool {
 /// Lock order when nested: `DEPTH_BIAS_PSOS` -> `BASES` (`BASES` shard lock must NEVER wrap
 /// `DEPTH_BIAS_PSOS`).
 static BASES: super::sharded::Sharded<Arc<Base>> = super::sharded::Sharded::new();
+/// Stream/mesh PSOs created with `D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS`: maps PSO handle
+/// (or stand-in for projected `StreamPipeline::Graphics`) -> its static rasterizer depth bias.
+static DYNAMIC_BIAS_PSOS: super::sharded::Sharded<DepthBias> = super::sharded::Sharded::new();
+/// Set once any stream/mesh PSO with a non-zero static depth bias is created with dynamic depth
+/// bias, so lazy-resolved PSOs still sync their static bias at draw time even without an explicit
+/// `RSSetDepthBiasX` override.
+static STREAM_NONZERO_STATIC_BIAS: AtomicBool = AtomicBool::new(false);
+/// Diagnostic counter of native `RSSetDepthBias` emissions targeting a stream/mesh PSO.
+static STREAM_DYN_BIAS_APPLIED: AtomicU64 = AtomicU64::new(0);
 /// Deduplicated shader bytecode pool shared across tracked `Base` graphics PSOs.
 static BASE_SHADERS: Mutex<Option<ShaderPool>> = Mutex::new(None);
 /// Cached derived PSOs for `RSSetDepthBiasX`: (base PSO, override) → owned derived PSO.
@@ -469,12 +518,76 @@ unsafe fn note_base(pso: *mut c_void, desc: *const c_void, dynamic_depth_bias: b
     BASES.insert(pso as usize, base);
 }
 
-/// Depth-bias metadata for a tracked graphics PSO: `(created_with_dynamic_depth_bias, static_bias)`.
+/// Register a stream/mesh PSO created with `D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS` so
+/// `base_depth_bias_info` enables native `RSSetDepthBias` and preserves its static bias.
+pub(super) fn note_dynamic_depth_bias_pso(pso: usize, static_bias: DepthBias) {
+    if pso == 0 {
+        return;
+    }
+    DYNAMIC_BIAS_PSOS.insert(pso, static_bias);
+    if !static_bias.is_zero() {
+        STREAM_NONZERO_STATIC_BIAS.store(true, Ordering::Release);
+    }
+}
+
+/// Whether any tracked stream/mesh PSO carries a non-zero static depth bias under
+/// `D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS`.
+pub(super) fn any_stream_nonzero_static_bias() -> bool {
+    STREAM_NONZERO_STATIC_BIAS.load(Ordering::Acquire)
+}
+
+/// Whether `pso` (or its resolved native PSO) is a stream/mesh PSO tracked in `DYNAMIC_BIAS_PSOS`.
+pub(super) fn is_dynamic_depth_bias_stream_pso(pso: usize) -> bool {
+    if pso == 0 {
+        return false;
+    }
+    if DYNAMIC_BIAS_PSOS.contains(pso) {
+        return true;
+    }
+    let resolved = super::pso_async::peek(pso);
+    resolved != 0 && resolved != pso && DYNAMIC_BIAS_PSOS.contains(resolved)
+}
+
+/// Record a milestone diagnostic log when native `RSSetDepthBias` applies on a stream/mesh PSO.
+pub(super) fn note_stream_dynamic_depth_bias_applied(pso: usize, bias: DepthBias) {
+    let n = STREAM_DYN_BIAS_APPLIED.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 8 || n.is_power_of_two() {
+        crate::xlog_info!(
+            "D3D12.X: native RSSetDepthBias applied on stream/mesh PSO #{n} (pso={pso:#x}, bias={}, clamp={}, slope={})",
+            bias.depth_bias(),
+            bias.depth_bias_clamp(),
+            bias.slope_scaled_depth_bias(),
+        );
+    }
+}
+
+#[cfg(test)]
+pub(super) fn stream_dynamic_depth_bias_applied_count() -> u64 {
+    STREAM_DYN_BIAS_APPLIED.load(Ordering::Relaxed)
+}
+
+/// Depth-bias metadata for a tracked graphics/stream/mesh PSO:
+/// `(created_with_dynamic_depth_bias, static_bias)`.
 pub(super) fn base_depth_bias_info(pso: usize) -> Option<(bool, DepthBias)> {
     if pso == 0 {
         return None;
     }
-    BASES.read(pso, |b| (b.dynamic_depth_bias, b.static_bias))
+    if let Some(info) = BASES.read(pso, |b| (b.dynamic_depth_bias, b.static_bias)) {
+        return Some(info);
+    }
+    if let Some(static_bias) = DYNAMIC_BIAS_PSOS.get(pso) {
+        return Some((true, static_bias));
+    }
+    let resolved = super::pso_async::peek(pso);
+    if resolved != 0 && resolved != pso {
+        if let Some(info) = BASES.read(resolved, |b| (b.dynamic_depth_bias, b.static_bias)) {
+            return Some(info);
+        }
+        if let Some(static_bias) = DYNAMIC_BIAS_PSOS.get(resolved) {
+            return Some((true, static_bias));
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -508,6 +621,7 @@ pub(super) fn register_test_depth_bias_pso(base: usize, bias: DepthBias, derived
 /// them outside `pipeline_library::block_loads()` without re-entering `pso_release` under the gate.
 pub(super) fn take_base_for_forget(pso: usize) -> Vec<usize> {
     drop(BASES.remove(pso));
+    let _ = DYNAMIC_BIAS_PSOS.remove(pso);
     let mut g = DEPTH_BIAS_PSOS.lock().unwrap();
     match g.as_mut() {
         Some(m) => {
@@ -2000,3 +2114,45 @@ pub(super) unsafe extern "system" fn create_command_signature_x(this: *mut c_voi
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod stream_depth_bias_tests {
+    use super::*;
+
+    #[test]
+    fn stream_dynamic_depth_bias_env_gate_defaults_on_and_disables_on_zero() {
+        assert!(stream_dynamic_depth_bias_for(None));
+        assert!(stream_dynamic_depth_bias_for(Some("")));
+        assert!(stream_dynamic_depth_bias_for(Some("1")));
+        assert!(!stream_dynamic_depth_bias_for(Some("0")));
+        assert!(!stream_dynamic_depth_bias_for(Some(" 0 ")));
+
+        {
+            let _off = set_stream_dynamic_depth_bias_for_test(false);
+            assert!(!stream_dynamic_depth_bias_enabled());
+            {
+                let _on = set_stream_dynamic_depth_bias_for_test(true);
+                assert!(stream_dynamic_depth_bias_enabled());
+            }
+            assert!(!stream_dynamic_depth_bias_enabled());
+        }
+    }
+
+    #[test]
+    fn dynamic_depth_bias_stream_pso_tracks_static_bias_and_cleans_up_on_forget() {
+        let pso = 0x0000_57EA_B1A5_0001usize;
+        let static_bias = DepthBias::new(12.5, 0.05, 1.75);
+        forget_base(pso);
+        assert_eq!(base_depth_bias_info(pso), None);
+        assert!(!is_dynamic_depth_bias_stream_pso(pso));
+
+        note_dynamic_depth_bias_pso(pso, static_bias);
+        assert_eq!(base_depth_bias_info(pso), Some((true, static_bias)));
+        assert!(is_dynamic_depth_bias_stream_pso(pso));
+        assert!(any_stream_nonzero_static_bias());
+
+        forget_base(pso);
+        assert_eq!(base_depth_bias_info(pso), None);
+        assert!(!is_dynamic_depth_bias_stream_pso(pso));
+    }
+}

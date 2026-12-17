@@ -138,6 +138,7 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn dispatch_mesh(this: *mut c_
             };
             let run = bind_abi_direct_mesh_borrowed(this, list, raw_pso, effective_pso, dims_io);
             if run.is_ok() {
+                super::super::list_x::prepare_draw(this);
                 mark_rt_ds_dirty(this);
                 pc_dm(this, dx, dy, dz);
             }
@@ -169,8 +170,13 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn dispatch_mesh(this: *mut c_
     // (UCL_TWO_PASS_BATCH=2: deferred, or the deferred ones recorded before this one. A draw by a
     // vertex shader is not: a run's draws are DispatchMesh calls)
     if let Some(tp) = &tp {
-        if two_pass_defer() && tp.draw == TwoPassDraw::Mesh && defer_dispatch_mesh(this, tp, pso, raw_pso, [x, y, z]) {
-            return;
+        if two_pass_defer() && tp.draw == TwoPassDraw::Mesh {
+            if DEFERRING_LISTS.load(Ordering::Relaxed) == 0 || !DEFERRING.contains(this as usize) {
+                super::super::list_x::prepare_draw(this);
+            }
+            if defer_dispatch_mesh(this, tp, pso, raw_pso, [x, y, z]) {
+                return;
+            }
         }
     }
     flush_two_pass(this, RunEnd::Draw);
@@ -240,6 +246,7 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn dispatch_mesh(this: *mut c_
                 if compute {
                     mark_uav_dirty(this);
                 } else {
+                    super::super::list_x::prepare_draw(this);
                     mark_rt_ds_dirty(this);
                 }
                 if compute {
@@ -291,6 +298,7 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn dispatch_mesh(this: *mut c_
         count(DRAWS_SKIPPED);
         return;
     }
+    super::super::list_x::prepare_draw(this);
     mesh_work(this, super::super::targets::PC);
     count(DRAWS_PC);
     super::super::watch::note(raw_pso, super::super::watch::PC_MESH, [x, y, z]);
@@ -322,5 +330,108 @@ mod tests {
             Some((1000, 100, 1, Some([1000, 100, 1])))
         );
         assert_eq!(direct_mesh_dispatch_plan(u32::MAX, 2, 1), None);
+    }
+
+    #[test]
+    fn dispatch_mesh_flushes_pending_dynamic_depth_bias_before_pc_dispatch_mesh() {
+        use super::*;
+
+        #[derive(Debug, PartialEq, Eq)]
+        enum Event {
+            SetGfxRs(usize),
+            SetDepthBias(u32, u32, u32),
+            DispatchMesh(u32, u32, u32),
+        }
+
+        #[repr(C)]
+        struct FakeMeshCl {
+            vt: *const usize,
+            events: Mutex<Vec<Event>>,
+        }
+
+        unsafe extern "system" fn fake_qi(
+            this: *mut c_void,
+            riid: *const windows::core::GUID,
+            ppv: *mut *mut c_void,
+        ) -> i32 {
+            if !riid.is_null() && *riid == ID3D12GraphicsCommandList9::IID {
+                *ppv = this;
+                0
+            } else {
+                *ppv = std::ptr::null_mut();
+                0x8000_4002u32 as i32
+            }
+        }
+        unsafe extern "system" fn fake_addref(_this: *mut c_void) -> u32 { 2 }
+        unsafe extern "system" fn fake_release(_this: *mut c_void) -> u32 { 1 }
+        unsafe extern "system" fn fake_set_gfx_rs(this: *mut c_void, rs: *mut c_void) {
+            (*(this as *const FakeMeshCl)).events.lock().unwrap().push(Event::SetGfxRs(rs as usize));
+        }
+        unsafe extern "system" fn fake_set_depth_bias(this: *mut c_void, b: f32, c: f32, s: f32) {
+            (*(this as *const FakeMeshCl))
+                .events
+                .lock()
+                .unwrap()
+                .push(Event::SetDepthBias(b.to_bits(), c.to_bits(), s.to_bits()));
+        }
+        unsafe extern "system" fn fake_dispatch_mesh(this: *mut c_void, x: u32, y: u32, z: u32) {
+            (*(this as *const FakeMeshCl)).events.lock().unwrap().push(Event::DispatchMesh(x, y, z));
+        }
+
+        let mut orig_vt = [0usize; 84];
+        orig_vt[79] = fake_dispatch_mesh as usize;
+        let mut ext_backing = [0usize; 85];
+        ext_backing[0] = orig_vt.as_ptr() as usize;
+        ext_backing[1] = fake_qi as usize;
+        ext_backing[2] = fake_addref as usize;
+        ext_backing[3] = fake_release as usize;
+        ext_backing[1 + 30] = fake_set_gfx_rs as usize;
+        ext_backing[1 + 82] = fake_set_depth_bias as usize;
+
+        let fake = Box::new(FakeMeshCl {
+            vt: unsafe { ext_backing.as_ptr().add(1) },
+            events: Mutex::new(Vec::new()),
+        });
+        let list_ptr = &*fake as *const FakeMeshCl as *mut c_void;
+        let list_key = list_ptr as usize;
+        let alloc = 0x5545_1001usize;
+        let mesh_pso = 0x5545_2001usize;
+        let fake_rs = 0x5545_3001usize;
+
+        crate::hle::d3d12x::device_x::forget_base(mesh_pso);
+        unsafe {
+            crate::hle::d3d12x::list_x::on_create(list_ptr, alloc, 0, D3D12_COMMAND_LIST_TYPE_DIRECT);
+            with(list_ptr, |s| {
+                s.pso = mesh_pso;
+                s.rs_gfx = fake_rs;
+            });
+            // Bind and bias while the mesh stream PSO is not yet registered (simulating lazy build).
+            crate::hle::d3d12x::list_x::on_set_pipeline_state(list_ptr, mesh_pso);
+            crate::hle::d3d12x::list_x::apply_depth_bias(list_ptr, -6.25, 0.1, 1.5);
+            assert!(fake.events.lock().unwrap().is_empty());
+
+            // Register the resolved dynamic-bias mesh PSO, then dispatch.
+            crate::hle::d3d12x::device_x::note_dynamic_depth_bias_pso(
+                mesh_pso,
+                crate::hle::d3d12x::device_x::DepthBias::ZERO,
+            );
+            dispatch_mesh(list_ptr, 4, 2, 1);
+        }
+
+        assert_eq!(
+            *fake.events.lock().unwrap(),
+            vec![
+                Event::SetGfxRs(fake_rs),
+                Event::SetDepthBias((-6.25f32).to_bits(), 0.1f32.to_bits(), 1.5f32.to_bits()),
+                Event::DispatchMesh(4, 2, 1),
+            ],
+            "dispatch_mesh must flush pending dynamic depth bias onto RS before DispatchMesh"
+        );
+
+        crate::hle::d3d12x::device_x::forget_base(mesh_pso);
+        crate::hle::d3d12x::list_x::on_release(list_key);
+        remove_state_for_test(list_ptr);
+        crate::hle::d3d12x::alloc_pool::forget_list(list_key);
+        unsafe { crate::hle::d3d12x::alloc_pool::forget(alloc) };
     }
 }

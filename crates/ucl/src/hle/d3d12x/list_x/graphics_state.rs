@@ -1230,6 +1230,12 @@ pub(in crate::hle::d3d12x) unsafe fn on_set_pipeline_state(list: *mut c_void, ps
             LISTS.with_if_present(key, |s| {
                 s.native_bias = target;
             });
+            if !target.is_zero() {
+                DEPTH_BIAS_USED.store(true, Ordering::Release);
+            }
+            if device_x::is_dynamic_depth_bias_stream_pso(pso) {
+                device_x::note_stream_dynamic_depth_bias_applied(pso, target);
+            }
         } else if has_override {
             LISTS.with_if_present(key, |s| {
                 s.pso_dirty = true;
@@ -1262,6 +1268,10 @@ pub(in crate::hle::d3d12x) unsafe fn on_clear_state(list: *mut c_void, pso: usiz
                 LISTS.with_if_present(key, |s| {
                     s.native_bias = static_bias;
                 });
+                DEPTH_BIAS_USED.store(true, Ordering::Release);
+                if device_x::is_dynamic_depth_bias_stream_pso(pso) {
+                    device_x::note_stream_dynamic_depth_bias_applied(pso, static_bias);
+                }
             }
         }
     }
@@ -1419,6 +1429,10 @@ pub(in crate::hle::d3d12x) fn on_pc_reset(list: *mut c_void) {
     let clear_predication = PREDICATION_USED.load(Ordering::Acquire);
     let Some(old_generations) = LISTS.with_if_present(list as usize, |s| {
         s.poisoned = false;
+        s.depth_bias = None;
+        s.native_bias = DepthBias::ZERO;
+        s.pso_dirty = false;
+        s.using_fallback_pso = false;
         s.depth_bounds = None;
         s.bindings = Bindings::default();
         if clear_predication {
@@ -1584,6 +1598,12 @@ pub(in crate::hle::d3d12x) unsafe fn apply_depth_bias(this: *mut c_void, depth_b
             LISTS.with_if_present(key, |s| {
                 s.native_bias = target;
             });
+            if !target.is_zero() {
+                DEPTH_BIAS_USED.store(true, Ordering::Release);
+            }
+            if bound_pso != 0 && device_x::is_dynamic_depth_bias_stream_pso(bound_pso) {
+                device_x::note_stream_dynamic_depth_bias_applied(bound_pso, target);
+            }
             return;
         }
         // ID3D12GraphicsCommandList9 unavailable: fall through to patched-PSO fallback.
@@ -1622,24 +1642,79 @@ pub(in crate::hle::d3d12x) unsafe fn apply_depth_bias(this: *mut c_void, depth_b
     }
 }
 
-/// Apply a pending fallback `RSSetDepthBiasX` override before a draw call on `list`.
+/// Apply a pending `RSSetDepthBiasX` override or lazy-resolved native dynamic depth bias before
+/// a draw or mesh dispatch on `list`.
 pub(in crate::hle::d3d12x) unsafe fn prepare_draw(list: *mut c_void) {
-    if !DEPTH_BIAS_USED.load(Ordering::Acquire) {
+    if !DEPTH_BIAS_USED.load(Ordering::Acquire) && !device_x::any_stream_nonzero_static_bias() {
         return;
     }
-    let Some((bound_pso, bias)) = LISTS
+    let Some((bound_pso, bias, native_bias, pso_dirty, using_fallback, is_bundle)) = LISTS
         .with_if_present(list as usize, |s| {
             if !s.pso_dirty {
-                return None;
+                if let Some(b) = s.depth_bias {
+                    if b == s.native_bias {
+                        return None;
+                    }
+                } else if s.native_bias.is_zero() && !device_x::any_stream_nonzero_static_bias() {
+                    return None;
+                }
             }
-            s.pso_dirty = false;
-            Some((s.bound_pso, s.depth_bias))
+            Some((
+                s.bound_pso,
+                s.depth_bias,
+                s.native_bias,
+                s.pso_dirty,
+                s.using_fallback_pso,
+                s.list_type == Some(D3D12_COMMAND_LIST_TYPE_BUNDLE),
+            ))
         })
         .flatten()
     else {
         return;
     };
     if bound_pso == 0 {
+        return;
+    }
+    if !is_bundle {
+        if let Some((true, static_bias)) = device_x::base_depth_bias_info(bound_pso) {
+            let target = bias.unwrap_or(static_bias);
+            if target != native_bias {
+                if try_native_depth_bias(list, target) {
+                    LISTS.with_if_present(list as usize, |s| {
+                        s.native_bias = target;
+                        s.pso_dirty = false;
+                    });
+                    if !target.is_zero() {
+                        DEPTH_BIAS_USED.store(true, Ordering::Release);
+                    }
+                    if device_x::is_dynamic_depth_bias_stream_pso(bound_pso) {
+                        device_x::note_stream_dynamic_depth_bias_applied(bound_pso, target);
+                    }
+                    return;
+                }
+            } else {
+                if pso_dirty {
+                    LISTS.with_if_present(list as usize, |s| {
+                        s.pso_dirty = false;
+                    });
+                }
+                return;
+            }
+        }
+    }
+    if !pso_dirty {
+        return;
+    }
+    let popped = LISTS
+        .with_if_present(list as usize, |s| {
+            if !s.pso_dirty {
+                return false;
+            }
+            s.pso_dirty = false;
+            true
+        })
+        .unwrap_or(false);
+    if !popped {
         return;
     }
     let (target, is_fallback) = match bias {
@@ -1656,7 +1731,8 @@ pub(in crate::hle::d3d12x) unsafe fn prepare_draw(list: *mut c_void) {
                 }
             }
         }
-        None => (bound_pso, false),
+        None if using_fallback => (bound_pso, false),
+        None => return,
     };
     let resolved = resolve_and_record_pipeline(list as usize, target);
     let resolved = if resolved != 0 && super::super::bind::quad_sample_mask_active(list) {
@@ -1830,4 +1906,191 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn resolve_query_data_x(this: 
     let modes = vec![D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT; params.len()];
     type W = unsafe extern "system" fn(*mut c_void, u32, *const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER, *const D3D12_WRITEBUFFERIMMEDIATE_MODE);
     pc::<W>(this, PC_WRITE_BUFFER_IMMEDIATE)(this, params.len() as u32, params.as_ptr(), modes.as_ptr());
+}
+
+#[cfg(test)]
+mod h2_depth_bias_tests {
+    use super::*;
+
+    struct NativeBiasHookGuard;
+    impl Drop for NativeBiasHookGuard {
+        fn drop(&mut self) {
+            TEST_NATIVE_BIAS.with(|h| *h.borrow_mut() = None);
+        }
+    }
+
+    #[repr(C)]
+    struct FakeDepthBiasList {
+        vt: *const usize,
+        pso_calls: AtomicUsize,
+    }
+
+    unsafe extern "system" fn fake_set_pso(this: *mut c_void, _pso: usize) {
+        (*(this as *const FakeDepthBiasList)).pso_calls.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn install_native_bias_log() -> (Arc<Mutex<Vec<(usize, DepthBias)>>>, NativeBiasHookGuard) {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&log);
+        TEST_NATIVE_BIAS.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |list, bias| {
+                sink.lock().unwrap().push((list, bias));
+                true
+            }));
+        });
+        (log, NativeBiasHookGuard)
+    }
+
+    #[test]
+    fn on_pc_reset_clears_native_bias_so_next_frame_reemits_rs_set_depth_bias() {
+        let (log, _hook) = install_native_bias_log();
+        let mut orig_vt = [0usize; 64];
+        orig_vt[PC_SET_PIPELINE_STATE] = fake_set_pso as usize;
+        let mut ext_vt = [0usize; 2];
+        ext_vt[0] = orig_vt.as_ptr() as usize;
+
+        let fake = Box::new(FakeDepthBiasList {
+            vt: unsafe { ext_vt.as_ptr().add(1) },
+            pso_calls: AtomicUsize::new(0),
+        });
+        let list_ptr = &*fake as *const FakeDepthBiasList as *mut c_void;
+        let list_key = list_ptr as usize;
+        let alloc = 0x5544_1001usize;
+        let stream_pso = 0x5544_2001usize;
+        let shadow_bias = DepthBias::new(-4.5, 0.05, 1.5);
+
+        device_x::forget_base(stream_pso);
+        device_x::note_dynamic_depth_bias_pso(stream_pso, DepthBias::ZERO);
+
+        unsafe {
+            on_create(list_ptr, alloc, 0, D3D12_COMMAND_LIST_TYPE_DIRECT);
+            on_set_pipeline_state(list_ptr, stream_pso);
+            apply_depth_bias(list_ptr, -4.5, 0.05, 1.5);
+            // Redundant call in the same recording deduplicates against native_bias.
+            apply_depth_bias(list_ptr, -4.5, 0.05, 1.5);
+            assert_eq!(*log.lock().unwrap(), vec![(list_key, shadow_bias)]);
+
+            // PC Reset() clears hardware dynamic depth bias to 0; on_pc_reset must clear cached native_bias.
+            on_pc_reset(list_ptr);
+            LISTS
+                .with_if_present(list_key, |s| {
+                    assert_eq!(s.native_bias, DepthBias::ZERO);
+                    assert_eq!(s.depth_bias, None);
+                    assert!(!s.pso_dirty);
+                    assert!(!s.using_fallback_pso);
+                })
+                .unwrap();
+
+            // Next frame sets the exact same bias: hardware RSSetDepthBias must fire again.
+            on_set_pipeline_state(list_ptr, stream_pso);
+            apply_depth_bias(list_ptr, -4.5, 0.05, 1.5);
+            assert_eq!(*log.lock().unwrap(), vec![(list_key, shadow_bias), (list_key, shadow_bias)]);
+            assert_eq!(fake.pso_calls.load(Ordering::Relaxed), 0);
+        }
+
+        device_x::forget_base(stream_pso);
+        on_release(list_key);
+        crate::hle::d3d12x::bind::remove_state_for_test(list_ptr);
+        crate::hle::d3d12x::alloc_pool::forget_list(list_key);
+        unsafe { crate::hle::d3d12x::alloc_pool::forget(alloc) };
+    }
+
+    #[test]
+    fn dynamic_depth_bias_reaches_graphics_stream_and_mesh_stream_draws() {
+        let (log, _hook) = install_native_bias_log();
+        let mut orig_vt = [0usize; 64];
+        orig_vt[PC_SET_PIPELINE_STATE] = fake_set_pso as usize;
+        let mut ext_vt = [0usize; 2];
+        ext_vt[0] = orig_vt.as_ptr() as usize;
+
+        let fake = Box::new(FakeDepthBiasList {
+            vt: unsafe { ext_vt.as_ptr().add(1) },
+            pso_calls: AtomicUsize::new(0),
+        });
+        let list_ptr = &*fake as *const FakeDepthBiasList as *mut c_void;
+        let list_key = list_ptr as usize;
+        let alloc = 0x5544_1002usize;
+        let gfx_stream_pso = 0x5544_2002usize;
+        let mesh_stream_pso = 0x5544_2003usize;
+        let mesh_static_pso = 0x5544_2004usize;
+
+        device_x::forget_base(gfx_stream_pso);
+        device_x::forget_base(mesh_stream_pso);
+        device_x::forget_base(mesh_static_pso);
+
+        let gfx_static = DepthBias::new(2.0, 0.0, 0.5);
+        let gfx_override = DepthBias::new(-8.25, 0.125, 2.0);
+        let mesh_override = DepthBias::new(-16.5, 0.25, 3.0);
+        let mesh_static = DepthBias::new(5.5, 0.1, 1.25);
+
+        let before_count = device_x::stream_dynamic_depth_bias_applied_count();
+        device_x::note_dynamic_depth_bias_pso(gfx_stream_pso, gfx_static);
+
+        unsafe {
+            on_create(list_ptr, alloc, 0, D3D12_COMMAND_LIST_TYPE_DIRECT);
+
+            // 1. Graphics stream PSO: binding syncs static bias; RSSetDepthBiasX emits exact f32 override.
+            on_set_pipeline_state(list_ptr, gfx_stream_pso);
+            apply_depth_bias(list_ptr, -8.25, 0.125, 2.0);
+            prepare_draw(list_ptr);
+            assert_eq!(
+                *log.lock().unwrap(),
+                vec![(list_key, gfx_static), (list_key, gfx_override)],
+                "graphics stream PSO must sync static bias on bind and override on RSSetDepthBiasX"
+            );
+
+            // 2. Mesh stream PSO (lazy stand-in): bound & biased before background build completes,
+            //    then resolved before DispatchMesh -> prepare_draw emits native RSSetDepthBias without SetPipelineState.
+            on_set_pipeline_state(list_ptr, mesh_stream_pso);
+            apply_depth_bias(list_ptr, -16.5, 0.25, 3.0);
+            assert_eq!(
+                log.lock().unwrap().len(),
+                2,
+                "unbuilt stand-in must defer until resolution"
+            );
+            device_x::note_dynamic_depth_bias_pso(mesh_stream_pso, DepthBias::ZERO);
+            prepare_draw(list_ptr);
+            assert_eq!(
+                *log.lock().unwrap(),
+                vec![
+                    (list_key, gfx_static),
+                    (list_key, gfx_override),
+                    (list_key, mesh_override),
+                ],
+                "prepare_draw before mesh dispatch must emit deferred dynamic depth bias once resolved"
+            );
+            // Second draw with the same mesh PSO & bias deduplicates cleanly.
+            prepare_draw(list_ptr);
+            assert_eq!(log.lock().unwrap().len(), 3);
+
+            // 3. Lazy-resolved mesh stream PSO with non-zero static bias and no RSSetDepthBiasX override.
+            on_pc_reset(list_ptr);
+            on_set_pipeline_state(list_ptr, mesh_static_pso);
+            device_x::note_dynamic_depth_bias_pso(mesh_static_pso, mesh_static);
+            prepare_draw(list_ptr);
+            assert_eq!(
+                log.lock().unwrap().last().copied(),
+                Some((list_key, mesh_static)),
+                "prepare_draw must restore non-zero static bias when a lazy mesh PSO resolves"
+            );
+
+            assert_eq!(
+                fake.pso_calls.load(Ordering::Relaxed),
+                0,
+                "native dynamic depth bias on stream/mesh PSOs must never call SetPipelineState"
+            );
+            assert!(
+                device_x::stream_dynamic_depth_bias_applied_count() >= before_count + 4,
+                "diagnostic counter must increment for stream/mesh dynamic depth bias emissions"
+            );
+        }
+
+        device_x::forget_base(gfx_stream_pso);
+        device_x::forget_base(mesh_stream_pso);
+        device_x::forget_base(mesh_static_pso);
+        on_release(list_key);
+        crate::hle::d3d12x::bind::remove_state_for_test(list_ptr);
+        crate::hle::d3d12x::alloc_pool::forget_list(list_key);
+        unsafe { crate::hle::d3d12x::alloc_pool::forget(alloc) };
+    }
 }
