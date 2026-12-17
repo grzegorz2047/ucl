@@ -1685,7 +1685,7 @@ pub(super) use pools::{memory_bytes_for, reclaim_under_pressure_deadline, tile_n
 mod commit;
 use commit::*;
 pub use commit::{
-    committed, committed_with_protection, alias_physical_tile, alias_physical_tiles_and_commit,
+    DeferredSparseOp, apply_deferred_ops, committed, committed_with_protection, alias_physical_tile, alias_physical_tiles_and_commit,
     forget_physical_homes, decommitted, decommitted_with_home, decommitted_ranges_with_homes,
     decommit, send_pending, known_writable, protection_changed,
 };

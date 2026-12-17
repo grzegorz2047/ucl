@@ -372,6 +372,124 @@ fn record_alias_tile_reused(count: u64) {
     }
 }
 
+/// Coalesce 64 KiB tile addresses into sorted, deduplicated contiguous `(start, len)` runs.
+fn coalesce_tile_runs(pages: &[usize]) -> Vec<(usize, usize)> {
+    if pages.is_empty() {
+        return Vec::new();
+    }
+    let mut sorted: Vec<usize> = pages.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i < sorted.len() {
+        let start = sorted[i];
+        let mut end = start.saturating_add(TILE);
+        i += 1;
+        while i < sorted.len() && sorted[i] == end {
+            end = end.saturating_add(TILE);
+            i += 1;
+        }
+        runs.push((start, end - start));
+    }
+    runs
+}
+
+/// Chronologically ordered sparse operation batched across a single `MapTitlePhysicalPages` /
+/// `XMemMapPhysicalPagesScatter` call.
+#[derive(Clone, Copy, Debug)]
+pub enum DeferredSparseOp {
+    Commit(usize),
+    Alias { old: Option<usize>, home: usize, at: usize },
+}
+
+/// Apply batched sparse commits and physical-tile aliases in arrival order under a single `STATE`
+/// lock acquisition. Contiguous non-aliased commits are coalesced, while any pending commit over a
+/// `parked`/`kept` tile is flushed before a subsequent `Alias` so tile reuse forgets its stale
+/// `phys_home_tile` index before a later page in the same scatter can alias it.
+pub unsafe fn apply_deferred_ops(ops: &[DeferredSparseOp], mut on_alias: impl FnMut(usize, bool)) {
+    if ops.is_empty() {
+        return;
+    }
+    let all_ats: Vec<usize> = ops
+        .iter()
+        .map(|&op| match op {
+            DeferredSparseOp::Commit(at) | DeferredSparseOp::Alias { at, .. } => at,
+        })
+        .collect();
+    let pre_runs = coalesce_tile_runs(&all_ats);
+    for &(start, len) in &pre_runs {
+        super::super::title_textures::mark_hot(start, len);
+        ensure_windows_in_range(start, len);
+    }
+    let mut reused_count = 0u64;
+    let pending_prio = {
+        let mut g = lock_in_turn(&STATE, &SUBMITS_WAITING);
+        let _held = holding(Holder::Commits);
+        forget_released(&mut g);
+        let Some(s) = g.as_mut() else {
+            for (idx, &op) in ops.iter().enumerate() {
+                if matches!(op, DeferredSparseOp::Alias { .. }) {
+                    on_alias(idx, false);
+                }
+            }
+            for &(start, len) in &pre_runs {
+                let (s0, e0) = page_span(start, len);
+                early_add(&mut EARLY.lock().unwrap(), s0, e0);
+                early_remove(&mut EARLY_NOT_RW.lock().unwrap(), s0, e0);
+            }
+            return;
+        };
+        let u = crate::gpu::uma::get();
+        let mut pending_commits: Vec<usize> = Vec::new();
+        let mut pending_has_reusable = false;
+        let flush_pending = |s: &mut State, pending: &mut Vec<usize>, has_reusable: &mut bool| {
+            if pending.is_empty() {
+                return;
+            }
+            for (start, len) in coalesce_tile_runs(pending) {
+                s.commit_range_with_protection(start, len, true);
+            }
+            pending.clear();
+            *has_reusable = false;
+        };
+        for (idx, &op) in ops.iter().enumerate() {
+            match op {
+                DeferredSparseOp::Commit(at) => {
+                    pending_commits.push(at);
+                    if !pending_has_reusable && (s.parked.contains_key(&at) || s.kept.contains_key(&at)) {
+                        pending_has_reusable = true;
+                    }
+                }
+                DeferredSparseOp::Alias { old, home, at } => {
+                    if pending_has_reusable {
+                        flush_pending(s, &mut pending_commits, &mut pending_has_reusable);
+                    }
+                    let aliased = at.is_multiple_of(TILE)
+                        && (old.is_some() || (home != 0 && HAS_PHYS_HOME_TILES.load(Ordering::Acquire)))
+                        && u.is_some_and(|u| u.is_sparse(at))
+                        && s.alias_physical_tile(old, home, at);
+                    on_alias(idx, aliased);
+                    if aliased {
+                        reused_count += 1;
+                    } else {
+                        pending_commits.push(at);
+                        if !pending_has_reusable && (s.parked.contains_key(&at) || s.kept.contains_key(&at)) {
+                            pending_has_reusable = true;
+                        }
+                    }
+                }
+            }
+        }
+        flush_pending(s, &mut pending_commits, &mut pending_has_reusable);
+        s.take_pending_priority_heaps()
+    };
+    if reused_count > 0 {
+        record_alias_tile_reused(reused_count);
+    }
+    apply_pending_priorities(pending_prio);
+}
+
 /// Try to map sparse window tile `at` onto an existing pinned pool tile belonging to the same
 /// physical page (via its previous VA `old` or its physical home `home`), avoiding allocating a
 /// duplicate 64 KiB pool tile when `MapTitlePhysicalPages` moves a page away from a placed buffer.

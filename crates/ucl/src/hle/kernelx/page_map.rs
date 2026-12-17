@@ -231,28 +231,26 @@ fn coalesce_sparse_commit_pages(pages: &[usize]) -> Vec<(usize, usize)> {
     runs
 }
 
-struct DeferredSparseAlias {
-    old: Option<usize>,
-    home: usize,
-    at: usize,
+struct DeferredSparseEntry {
+    op: crate::hle::d3d12x::sparse::DeferredSparseOp,
     dirty_after_commit: bool,
     force_dirty_if_aliased: bool,
 }
 
 /// Batched sparse-window alias and commit operations accumulated across an entire
 /// `MapTitlePhysicalPages` / `XMemMapPhysicalPagesScatter` call while holding `AWAY`, then flushed
-/// strictly BEFORE dropping `TitlePages::changing` while still holding `AWAY` (`AWAY -> STATE`),
-/// with all non-aliased destination pages sorted and coalesced into minimal `sparse::committed`
-/// runs. Flushing before `drop(changing)` guarantees lock-free `title_pages` / `phys_pages`
-/// readers never observe a newly published home key while `sparse::State` still lacks the
-/// aliased/committed binding, and runs strictly before deferred decommits detach old VAs outside
-/// `AWAY`. Any intra-call hazard (reusing, unmapping, detaching, or mid-call give-back of a
-/// pending VA) flushes immediately to preserve exact chronological ordering.
+/// strictly BEFORE dropping `TitlePages::changing` while still holding `AWAY` (`AWAY -> STATE`)
+/// in arrival order under one `STATE` lock acquisition. Non-aliased destination pages are coalesced
+/// into minimal `sparse::committed` runs while any pending commit over a `parked`/`kept` tile
+/// flushes before a subsequent alias so stale `phys_home_tile` entries are cleared in causal order.
+/// Flushing before `drop(changing)` guarantees lock-free `title_pages` / `phys_pages` readers never
+/// observe a newly published home key while `sparse::State` still lacks the aliased/committed
+/// binding, and runs strictly before deferred decommits detach old VAs outside `AWAY`. Any
+/// intra-call hazard (reusing, unmapping, detaching, or mid-call give-back of a pending VA) flushes
+/// immediately to preserve exact chronological ordering.
 #[derive(Default)]
 struct DeferredSparseOps {
-    aliases: Vec<DeferredSparseAlias>,
-    commits: Vec<usize>,
-    dirty_after_commit: Vec<usize>,
+    entries: Vec<DeferredSparseEntry>,
     touched: std::collections::HashSet<usize>,
     min_va: usize,
     max_end: usize,
@@ -261,7 +259,7 @@ struct DeferredSparseOps {
 impl DeferredSparseOps {
     #[inline]
     fn is_empty(&self) -> bool {
-        self.aliases.is_empty() && self.commits.is_empty()
+        self.entries.is_empty()
     }
 
     #[inline]
@@ -279,10 +277,11 @@ impl DeferredSparseOps {
 
     #[inline]
     fn push_commit(&mut self, at: usize, dirty_after_commit: bool) {
-        self.commits.push(at);
-        if dirty_after_commit {
-            self.dirty_after_commit.push(at);
-        }
+        self.entries.push(DeferredSparseEntry {
+            op: crate::hle::d3d12x::sparse::DeferredSparseOp::Commit(at),
+            dirty_after_commit,
+            force_dirty_if_aliased: false,
+        });
         self.note_va(at);
     }
 
@@ -299,10 +298,8 @@ impl DeferredSparseOps {
             self.push_commit(at, dirty_after_commit);
             return;
         }
-        self.aliases.push(DeferredSparseAlias {
-            old,
-            home,
-            at,
+        self.entries.push(DeferredSparseEntry {
+            op: crate::hle::d3d12x::sparse::DeferredSparseOp::Alias { old, home, at },
             dirty_after_commit,
             force_dirty_if_aliased,
         });
@@ -337,41 +334,38 @@ impl DeferredSparseOps {
         false
     }
 
-    /// Execute pending physical-tile aliases first, then coalesce all non-aliased + direct commit
-    /// pages into contiguous `sparse::committed(start, len)` runs, and finally re-dirty committed
-    /// CPU-copied/cold pages strictly after `sparse::committed` so a concurrent write-watch reset
-    /// between copy and commit can never hide CPU bytes from the GPU.
+    /// Execute batched commits and aliases in arrival order under one `sparse::STATE` lock hold,
+    /// then re-dirty committed CPU-copied/cold pages strictly after `sparse::apply_deferred_ops`
+    /// so a concurrent write-watch reset between copy and commit can never hide CPU bytes from
+    /// the GPU.
     unsafe fn flush(&mut self) {
         if self.is_empty() {
             return;
         }
-        let mut post_dirty = std::mem::take(&mut self.dirty_after_commit);
-        let mut commits = std::mem::take(&mut self.commits);
-        for a in self.aliases.drain(..) {
-            if crate::hle::d3d12x::sparse::alias_physical_tile(a.old, a.home, a.at) {
-                if a.force_dirty_if_aliased {
-                    post_dirty.push(a.at);
-                }
-            } else {
-                commits.push(a.at);
-                if a.dirty_after_commit {
-                    post_dirty.push(a.at);
-                }
-            }
-        }
+        let entries = std::mem::take(&mut self.entries);
         self.touched.clear();
         self.min_va = 0;
         self.max_end = 0;
-        if !commits.is_empty() {
-            for (start, len) in coalesce_sparse_commit_pages(&commits) {
-                crate::hle::d3d12x::sparse::committed(start, len);
+        let ops: Vec<crate::hle::d3d12x::sparse::DeferredSparseOp> = entries.iter().map(|e| e.op).collect();
+        let mut post_dirty: Vec<usize> = Vec::new();
+        for e in &entries {
+            if matches!(e.op, crate::hle::d3d12x::sparse::DeferredSparseOp::Commit(_)) && e.dirty_after_commit {
+                if let crate::hle::d3d12x::sparse::DeferredSparseOp::Commit(at) = e.op {
+                    post_dirty.push(at);
+                }
             }
         }
+        crate::hle::d3d12x::sparse::apply_deferred_ops(&ops, |idx, aliased| {
+            let e = &entries[idx];
+            if let crate::hle::d3d12x::sparse::DeferredSparseOp::Alias { at, .. } = e.op {
+                if (aliased && e.force_dirty_if_aliased) || (!aliased && e.dirty_after_commit) {
+                    post_dirty.push(at);
+                }
+            }
+        });
         if !post_dirty.is_empty() {
-            post_dirty.sort_unstable();
-            post_dirty.dedup();
-            for at in post_dirty {
-                touch_pages_dirty(at, PHYS_PAGE);
+            for (start, len) in coalesce_sparse_commit_pages(&post_dirty) {
+                touch_pages_dirty(start, len);
             }
         }
     }
