@@ -155,17 +155,17 @@ pub(super) unsafe fn go_background(
     let recipe_id = described.as_deref().map_or(0, super::super::gfx_records::payload_key);
     // (a compute pipeline's console program, as `translated_compute_pso` names it in the log)
     let record = match &owned {
-        OwnedDesc::Compute(_, blobs) => blobs.first().map_or(0, |cs| crate::gpu::shader::fnv64(cs)),
+        OwnedDesc::Compute(_, blobs, _) => blobs.first().map_or(0, |cs| crate::gpu::shader::fnv64(cs)),
         _ => 0,
     };
     let build_key = match &owned {
-        OwnedDesc::Compute(desc, shaders) => shaders.first().map(|shader| {
+        OwnedDesc::Compute(desc, shaders, _) => shaders.first().map(|shader| {
             compute_build_key::ComputeBuildKey::capture(this as usize, desc, shader.clone(), wave32_only(this))
         }),
         _ => None,
     };
     // a big compute program that writes nothing but images: binds can go on without it
-    let image_only = compute && super::super::pso_async::image_skip() && matches!(&owned, OwnedDesc::Compute(_, b) if b.first().is_some_and(|b| crate::gpu::effects::big_and_image_only(b)));
+    let image_only = compute && super::super::pso_async::image_skip() && matches!(&owned, OwnedDesc::Compute(_, b, _) if b.first().is_some_and(|b| crate::gpu::effects::big_and_image_only(b)));
     let owned = std::sync::Arc::new(owned);
     let weak_owned = (lazy && !eager_record && !compute).then(|| std::sync::Arc::downgrade(&owned));
     // (only a lazy pipeline is warmed: the backlog translates what it holds before the driver builds)
@@ -241,6 +241,9 @@ unsafe fn warm_graphics(dev: Dev, d: &OwnedDesc) {
 }
 
 fn run_owned_build(dev: Dev, owned: &Arc<OwnedDesc>, build: unsafe fn(Dev, &OwnedDesc, *mut *mut c_void) -> bool) -> usize {
+    let _recipe = owned
+        .recipe_snapshot()
+        .map(|snap| super::super::pso_recipes::enter_active_recipe(Some(snap)));
     let mut out: *mut c_void = std::ptr::null_mut();
     if unsafe { build(dev, owned, &mut out) } && !out.is_null() {
         out as usize

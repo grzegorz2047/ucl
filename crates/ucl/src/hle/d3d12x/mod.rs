@@ -55,6 +55,7 @@ pub mod present;
 pub mod pso_async;
 mod queue_submit;
 mod pso_manifest;
+pub(crate) mod pso_recipes;
 pub mod real;
 pub(crate) use real::scratch_creates_status_line;
 pub(crate) use real::split_scratch_status_line;

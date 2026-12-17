@@ -251,6 +251,11 @@ pub(super) fn stream_dynamic_depth_bias_enabled() -> bool {
 /// Create a graphics PSO, enabling `D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS` when the
 /// device supports it (retrying without the flag if creation fails), and record it as a base.
 unsafe fn create_graphics_pso_tracked(this: *mut c_void, desc: *const c_void, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
+    let _raw_recipe = if super::pso_recipes::enabled() {
+        super::pso_recipes::enter_raw_legacy_graphics(desc)
+    } else {
+        None
+    };
     let mut used_dynamic = false;
     let hr = if !desc.is_null() && crate::gpu::shader::readable(desc as usize, GFX_DESC) {
         let orig = GfxDesc((desc as *const [u8; GFX_DESC]).read_unaligned());
@@ -695,6 +700,11 @@ pub(super) unsafe fn depth_bias_pso(dev: *mut c_void, base: usize, bias: DepthBi
     let mut d = b.desc_with_owned_shaders();
     clear_dynamic_depth_bias(&mut d.0);
     bias.patch_desc(&mut d.0);
+    let _raw_recipe = if super::pso_recipes::enabled() {
+        super::pso_recipes::enter_raw_legacy_graphics(d.0.as_ptr() as *const c_void)
+    } else {
+        None
+    };
     let mut out: *mut c_void = std::ptr::null_mut();
     let hr = real::dev_create_graphics_pso(dev, d.0.as_ptr() as *const c_void, &IID_PIPELINE_STATE, &mut out);
     if hr < 0 || out.is_null() {

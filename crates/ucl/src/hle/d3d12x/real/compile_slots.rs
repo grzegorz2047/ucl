@@ -376,17 +376,30 @@ fn big_compiles_at_once(wanted: bool) -> usize {
     let bulk = super::super::pso_async::compile_phase()
         == super::super::pso_async::COMPILE_PHASE_BULK_COMPILE;
     let cores = std::thread::available_parallelism().map_or(4, usize::from);
-    big_slots_for_phase(
+    let phys = physical_ram_status();
+    let ram_cap = compile_slots_ram_cap_enabled();
+    let ram_throttled = if ram_cap {
+        let prev = BULK_BIG_RAM_THROTTLED.load(Ordering::Relaxed);
+        let next = update_bulk_big_ram_throttle(prev, phys.map(|(_, avail)| avail));
+        if next != prev {
+            BULK_BIG_RAM_THROTTLED.store(next, Ordering::Relaxed);
+        }
+        next
+    } else {
+        false
+    };
+    big_slots_for_phase_with_throttle(
         base,
         wanted,
         dxc::commit_free(),
-        physical_ram_status(),
+        phys,
         dxc::memory_reserve(),
         BIG_COMPILE_COMMIT,
         dxc::compile_threads(),
-        compile_slots_ram_cap_enabled(),
+        ram_cap,
         bulk,
         cores,
+        ram_throttled,
     )
 }
 
@@ -395,6 +408,24 @@ fn big_compiles_at_once(wanted: bool) -> usize {
 const BIG_COMPILE_COMMIT: u64 = 3 << 29;
 /// Minimum free commit reserve preserved before expanding huge compile slots during `BulkCompile`.
 const BULK_COMPILE_COMMIT_RESERVE: u64 = 4 << 30;
+/// Physical-RAM floor below which extra `BulkCompile` huge slots (`> regular`) are withheld.
+const BULK_BIG_PHYS_LOW: u64 = 768 << 20;
+/// Physical-RAM recovery threshold (hysteresis) required before re-enabling extra `BulkCompile`
+/// huge slots after throttling, preventing oscillation under memory pressure.
+const BULK_BIG_PHYS_HIGH: u64 = 1024 << 20;
+
+static BULK_BIG_RAM_THROTTLED: AtomicBool = AtomicBool::new(false);
+
+fn update_bulk_big_ram_throttle(currently_throttled: bool, avail_phys: Option<u64>) -> bool {
+    if avail_phys.is_some_and(|p| p < BULK_BIG_PHYS_LOW) {
+        return true;
+    }
+    if currently_throttled {
+        !avail_phys.is_none_or(|p| p >= BULK_BIG_PHYS_HIGH)
+    } else {
+        false
+    }
+}
 
 /// Physical-RAM ceiling on concurrent huge driver compiles when `UCL_COMPILE_SLOTS_RAM_CAP` is on.
 fn ram_tier_big_cap(total_phys: Option<u64>, wanted: bool) -> usize {
@@ -454,8 +485,11 @@ fn big_slots_with_ram(
 }
 
 /// Phase-aware huge compile concurrency: in `BulkCompile` when a build is wanted, allow extra
-/// parallel huge compiles up to `bulk_ram_tier_big_cap` bounded by free commit headroom over
-/// `BULK_COMPILE_COMMIT_RESERVE`; in `Gameplay`/`Idle` retain the conservative `big_slots_with_ram`.
+/// parallel huge compiles (`> regular`) up to `bulk_ram_tier_big_cap` bounded by free commit
+/// headroom over `BULK_COMPILE_COMMIT_RESERVE`, gated by live physical-RAM surplus with hysteresis
+/// so a large pagefile cannot expand huge compiles above `regular` when available physical RAM is
+/// tight while always preserving forward progress (`>= regular`).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn big_slots_for_phase(
     base: usize,
@@ -469,8 +503,40 @@ fn big_slots_for_phase(
     bulk: bool,
     cores: usize,
 ) -> usize {
+    big_slots_for_phase_with_throttle(
+        base,
+        wanted,
+        commit_free,
+        phys,
+        reserve,
+        each,
+        threads,
+        ram_cap,
+        bulk,
+        cores,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn big_slots_for_phase_with_throttle(
+    base: usize,
+    wanted: bool,
+    commit_free: Option<u64>,
+    phys: Option<(u64, u64)>,
+    reserve: u64,
+    each: u64,
+    threads: usize,
+    ram_cap: bool,
+    bulk: bool,
+    cores: usize,
+    ram_throttled: bool,
+) -> usize {
     let regular = big_slots_with_ram(base, wanted, commit_free, phys, reserve, each, threads, ram_cap);
     if !(bulk && wanted) {
+        return regular;
+    }
+    if ram_cap && (ram_throttled || phys.is_some_and(|(_, avail)| avail < BULK_BIG_PHYS_LOW)) {
         return regular;
     }
     let bulk_cap = bulk_ram_tier_big_cap(phys.map(|(total, _)| total), cores).max(base);
@@ -1326,11 +1392,20 @@ fn driver_compile_identified_inner<R>(
     let _active = ActiveDriverCompileGuard::enter(started, record, bytes, cached);
     let _active_track = super::super::pso_async::enter_active_driver_compile(kind, sequence, record, bytes);
     let _in_driver = super::super::pso_async::enter_driver_compile();
+    let recipe_id = if super::super::pso_recipes::enabled() {
+        super::super::pso_recipes::note_compile_start(kind, bytes, record, cached)
+    } else {
+        None
+    };
     let r = build();
     drop(_in_driver);
     drop(_active_track);
     drop(_active);
     let took = started.elapsed();
+    let succeeded = succeeded_of(&r);
+    if let Some(id) = recipe_id {
+        super::super::pso_recipes::note_compile_finish(id, kind, bytes, record, cached, took.as_millis(), succeeded);
+    }
     super::super::pso_async::note_build_completion();
     super::super::pso_manifest::note_driver_build(
         kind,
@@ -1339,7 +1414,7 @@ fn driver_compile_identified_inner<R>(
         cached,
         took.as_millis(),
         waited.as_millis(),
-        succeeded_of(&r),
+        succeeded,
     );
     if let Some(adm) = admission {
         if waited >= std::time::Duration::from_millis(500)
@@ -1799,5 +1874,105 @@ mod warm_cutoff_tests {
         );
         assert_eq!(hr2, crate::util::E_INVALIDARG);
         assert!(!last_compile_cancelled_by_cutoff());
+    }
+}
+
+#[cfg(test)]
+mod bulk_ram_gate_tests {
+    use super::*;
+
+    #[test]
+    fn bulk_big_slots_withheld_below_physical_ram_floor_and_recover_with_hysteresis() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        let each = BIG_COMPILE_COMMIT;
+
+        // 16 GiB total, <512 MiB available, 16 GiB free commit, cores >= 8, base = 2, wanted bulk:
+        // extra bulk slots (> regular) must be gated off so cap stays at regular == 2 (not 4).
+        let low_phys = Some((16 * GIB, 400 * MIB));
+        let regular = big_slots_with_ram(2, true, Some(16 * GIB), low_phys, 6 * GIB, each, 12, true);
+        assert_eq!(regular, 2);
+        let cap = big_slots_for_phase(2, true, Some(16 * GIB), low_phys, 6 * GIB, each, 12, true, true, 8);
+        assert_eq!(cap, regular, "low physical RAM must hold bulk wanted cap at regular (2, not 4)");
+
+        // Forward progress is always preserved (>= regular, >= base) even at near-zero physical RAM.
+        let tiny_phys = Some((16 * GIB, 64 * MIB));
+        assert_eq!(
+            big_slots_for_phase(2, true, Some(16 * GIB), tiny_phys, 6 * GIB, each, 12, true, true, 12),
+            2
+        );
+        assert_eq!(
+            big_slots_for_phase(1, false, Some(16 * GIB), tiny_phys, 6 * GIB, each, 12, true, true, 12),
+            1
+        );
+
+        // Hysteresis: latching below 768 MiB stays throttled at 850 MiB (< 1024 MiB recovery floor)
+        // and recovers to 4 once physical RAM reaches >= 1024 MiB.
+        assert!(update_bulk_big_ram_throttle(false, Some(400 * MIB)));
+        assert!(update_bulk_big_ram_throttle(false, Some(767 * MIB)));
+        assert!(!update_bulk_big_ram_throttle(false, Some(768 * MIB)));
+
+        let throttled = update_bulk_big_ram_throttle(false, Some(400 * MIB));
+        assert!(throttled);
+        let mid_phys = Some((16 * GIB, 900 * MIB));
+        let still_throttled = update_bulk_big_ram_throttle(throttled, Some(900 * MIB));
+        assert!(still_throttled, "must remain latched below 1024 MiB recovery floor");
+        assert_eq!(
+            big_slots_for_phase_with_throttle(
+                2,
+                true,
+                Some(16 * GIB),
+                mid_phys,
+                6 * GIB,
+                each,
+                12,
+                true,
+                true,
+                8,
+                still_throttled,
+            ),
+            2,
+            "latched hysteresis must keep extra bulk slots withheld at 900 MiB"
+        );
+
+        let recovered_phys = Some((16 * GIB, 1024 * MIB));
+        let recovered = update_bulk_big_ram_throttle(still_throttled, Some(1024 * MIB));
+        assert!(!recovered, "must release hysteresis once avail phys >= 1024 MiB");
+        assert_eq!(
+            big_slots_for_phase_with_throttle(
+                2,
+                true,
+                Some(16 * GIB),
+                recovered_phys,
+                6 * GIB,
+                each,
+                12,
+                true,
+                true,
+                8,
+                recovered,
+            ),
+            4,
+            "extra bulk slots must recover once physical RAM surplus returns"
+        );
+
+        // Explicit opt-out (`ram_cap = false`, UCL_COMPILE_SLOTS_RAM_CAP=0) bypasses the gate
+        // and admits all commit-room slots (`(16 GiB - 6 GiB) / 1.5 GiB + 1 = 7`).
+        assert_eq!(
+            big_slots_for_phase_with_throttle(
+                2,
+                true,
+                Some(16 * GIB),
+                low_phys,
+                6 * GIB,
+                each,
+                12,
+                false,
+                true,
+                8,
+                true,
+            ),
+            7
+        );
     }
 }

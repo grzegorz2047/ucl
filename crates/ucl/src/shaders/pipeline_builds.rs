@@ -226,6 +226,7 @@ pub(super) fn open_preparation_device(
             (created.device, created.vendor)
         };
         crate::hle::d3d12x::real::driver_cache::note_vendor(vendor);
+        crate::hle::d3d12x::real::PreparedDevice::note_adapter_vendor(vendor);
         crate::gpu::dxil::kernel::note_target_vendor(vendor);
         crate::hle::d3d12x::real::probe_preparation_device_caps(&dev);
         Ok((dev, vendor))

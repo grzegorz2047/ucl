@@ -13,6 +13,7 @@ struct Fallback {
     split_wave64: bool,
     windows: u32,
     whole: dispatch_chain::WholeBuild<ID3D12PipelineState>,
+    recipe: Option<Arc<super::super::pso_recipes::RecipeSnapshot>>,
 }
 
 static FALLBACKS: LazyLock<Mutex<HashMap<usize, Arc<Fallback>>>> = LazyLock::new(Default::default);
@@ -28,10 +29,16 @@ pub(super) unsafe fn note(pso: usize, this: *mut c_void, create: PsoFn, rs: usiz
         let Some(device) = ID3D12Device::from_raw_borrowed(&this) else { return };
         let raw_rs = rs as *mut c_void;
         let Some(signature) = ID3D12RootSignature::from_raw_borrowed(&raw_rs) else { return };
+        let recipe = if super::super::pso_recipes::enabled() {
+            super::super::pso_recipes::current_recipe()
+        } else {
+            None
+        };
         let old = FALLBACKS.lock().unwrap().insert(pso, Arc::new(Fallback {
             device: device.clone(), create, signature: signature.clone(), samplers: samplers.to_vec(), flags, node, record,
             cs: cs.to_vec(), split_wave64, windows,
             whole: dispatch_chain::WholeBuild::new(),
+            recipe,
         }));
         drop(old);
     }
@@ -46,10 +53,20 @@ pub(in crate::hle::d3d12x) unsafe fn whole(pso: usize) -> Result<ID3D12PipelineS
 pub(in crate::hle::d3d12x) unsafe fn whole_exact(pso: usize) -> Result<ID3D12PipelineState, String> {
     let fb = FALLBACKS.lock().unwrap().get(&pso).cloned().ok_or("no remap fallback")?;
     fb.whole.get_or_build(std::time::Instant::now(), || {
+        if super::super::pso_recipes::enabled() {
+            super::super::pso_recipes::note_variant_for(
+                fb.recipe.as_deref(),
+                super::super::pso_recipes::VariantKind::RemapFallback,
+            );
+        }
         let status = Arc::new(std::sync::atomic::AtomicI32::new(E_INVALIDARG));
         let dxil_len = Arc::new(AtomicUsize::new(0));
         let (job_fb, job_status, job_len) = (fb.clone(), status.clone(), dxil_len.clone());
         let raw = super::super::pso_async::build_foreground(Box::new(move || unsafe {
+            let _recipe = job_fb
+                .recipe
+                .as_ref()
+                .map(|snap| super::super::pso_recipes::enter_active_recipe(Some(snap)));
             let dxil = match crate::gpu::recomp::pso::console_dxil_noremap(&job_fb.cs, job_fb.split_wave64, job_fb.windows) {
                 Ok(dxil) => dxil,
                 Err(e) => {

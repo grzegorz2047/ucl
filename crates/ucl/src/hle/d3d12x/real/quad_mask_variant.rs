@@ -108,6 +108,7 @@ unsafe impl Sync for Recipe {}
 
 struct QuadMaskEntry {
     recipe: Recipe,
+    recipe_snap: Option<Arc<super::super::pso_recipes::RecipeSnapshot>>,
     built: dispatch_chain::WholeBuild<Arc<QuadMaskBuilt>>,
 }
 
@@ -123,10 +124,22 @@ fn insert_recipe(base_pso: usize, recipe: Recipe) {
     if base_pso == 0 {
         return;
     }
+    let recipe_snap = if super::super::pso_recipes::enabled() {
+        super::super::pso_recipes::current_recipe().or_else(|| match &recipe {
+            Recipe::Graphics { owned, .. }
+            | Recipe::GraphicsStream { owned, .. }
+            | Recipe::DirectMesh { owned, .. }
+            | Recipe::TwoPassMesh { owned, .. } => owned.recipe_snapshot().cloned(),
+            _ => None,
+        })
+    } else {
+        None
+    };
     let old = VARIANTS.insert(
         base_pso,
         Arc::new(QuadMaskEntry {
             recipe,
+            recipe_snap,
             built: dispatch_chain::WholeBuild::new(),
         }),
     );
@@ -228,11 +241,21 @@ unsafe fn build_variant(entry: &Arc<QuadMaskEntry>) -> Result<Arc<QuadMaskBuilt>
         }));
     }
 
+    if super::super::pso_recipes::enabled() {
+        super::super::pso_recipes::note_variant_for(
+            entry.recipe_snap.as_deref(),
+            super::super::pso_recipes::VariantKind::QuadSampleMask,
+        );
+    }
     let build_t0 = std::time::Instant::now();
     let status = Arc::new(std::sync::atomic::AtomicI32::new(E_INVALIDARG));
     let rs_out = Arc::new(AtomicUsize::new(0));
     let (job_entry, job_status, job_rs) = (entry.clone(), status.clone(), rs_out.clone());
     let raw = super::super::pso_async::build_foreground(Box::new(move || unsafe {
+        let _recipe = job_entry
+            .recipe_snap
+            .as_ref()
+            .map(|snap| super::super::pso_recipes::enter_active_recipe(Some(snap)));
         let iid = pc_iid(Kind::PipelineState);
         match &job_entry.recipe {
             Recipe::Graphics { device, create, owned, cacheable, depth_bounds } => {

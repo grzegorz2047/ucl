@@ -124,6 +124,11 @@ pub fn pso_precompile(game: &Path, args: &[String]) -> i32 {
     run(&pack, &all)
 }
 
+/// Replay a captured PSO recipe directory (`UCL_PSO_RECIPE_DUMP`) offline into the driver-blob cache.
+pub fn prewarm_recipes(dir: &Path, args: &[String]) -> i32 {
+    prewarm_recipes::run(dir, args)
+}
+
 /// A title's shader package: the path itself when it is a file, else `shaders.rpf` in its folder.
 fn shader_package(game: &Path) -> Option<PathBuf> {
     if game.is_file() {
@@ -134,6 +139,14 @@ fn shader_package(game: &Path) -> Option<PathBuf> {
 }
 
 pub fn run(path: &Path, args: &[String]) -> i32 {
+    if args.iter().any(|a| a == "--prewarm-recipes") {
+        let filtered: Vec<String> = args
+            .iter()
+            .filter(|a| a.as_str() != "--prewarm-recipes")
+            .cloned()
+            .collect();
+        return prewarm_recipes::run(path, &filtered);
+    }
     let opts = match parse_args(args) {
         Ok(o) => o,
         Err(e) => {
@@ -446,6 +459,8 @@ use graphics_workers::*;
 
 mod precompiles;
 use precompiles::*;
+
+mod prewarm_recipes;
 
 mod reports;
 use reports::*;

@@ -363,6 +363,11 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn dev_create_pipeline_state(t
 }
 
 unsafe fn pipeline_state(this: *mut c_void, desc: *const c_void, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
+    let _raw_recipe = if super::super::pso_recipes::enabled() {
+        super::super::pso_recipes::enter_raw_stream(desc)
+    } else {
+        None
+    };
     super::super::null::capture_stream_desc(desc as *const u8);
     let f: PsoFn = std::mem::transmute(orig_fn(this, slot_of(this, "CreatePipelineState")));
     let (translated, missed) = if super::super::pso_async::enabled() { attempt(|| translated_mesh_stream(this, desc, riid, ppv)) } else { (translated_mesh_stream(this, desc, riid, ppv), false) };

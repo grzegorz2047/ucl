@@ -155,7 +155,7 @@ pub(in crate::hle::d3d12x) unsafe fn chain_for_test(dev: &ID3D12Device, whole: b
         flags: D3D12_PIPELINE_STATE_FLAG_NONE, node: 0, record: 0, mode: ComputeBuild::DirectChain, scope: driver_cache_scope(dev.as_raw()) });
     CHAINS.lock().unwrap().insert(first.as_raw() as usize, Arc::new(Chain { builder, tail: Mutex::new(Some(Arc::new(vec![first.clone()]))), words: 4,
         whole_code_bytes: 0, whole_code: Mutex::new(Vec::new()), whole: built, indirect_noted: AtomicBool::new(false), whole_sent: AtomicBool::new(!whole),
-        shrunk_hits: Arc::new(AtomicU32::new(0)) }));
+        shrunk_hits: Arc::new(AtomicU32::new(0)), recipe: None }));
     Some((first, rs))
 }
 
@@ -1756,6 +1756,7 @@ impl FakeChainFixture {
                 indirect_noted: AtomicBool::new(false),
                 whole_sent: AtomicBool::new(whole_sent),
                 shrunk_hits: Arc::new(AtomicU32::new(0)),
+                recipe: None,
             }),
         );
         if allocator != 0 {
@@ -2263,6 +2264,7 @@ fn two_lists_sharing_tier1_scratch_match_unsplit_whole_on_gpu() {
         indirect_noted: AtomicBool::new(false),
         whole_sent: AtomicBool::new(true),
         shrunk_hits: Arc::new(AtomicU32::new(0)),
+        recipe: None,
     });
 
     // Create private test COM objects under `own_work` so parallel tests adopting `runner::device()`
@@ -4065,6 +4067,7 @@ fn execute_indirect_room_zero_without_whole_scales_rounds_and_writes_every_group
             // Suppress background whole compilation so `has_whole` remains deterministically false.
             whole_sent: AtomicBool::new(true),
             shrunk_hits: Arc::new(AtomicU32::new(0)),
+            recipe: None,
         }),
     );
 

@@ -60,6 +60,9 @@ Usage:
       Fills the caches the run reads (DXIL, driver blobs); what is cached is skipped.
       --records FILE / --used: only the programs of these record hashes / pipeline keys.
       Run it with the run's UCL_DIRECT_DXIL / UCL_HEAP_WINDOWS: they change the keys.
+  ucl prewarm-recipes <recipe dir> [--workers 1|2] [--min-free-mb N] [--windows N] [--dry-run]
+      Offline replay of captured PSO recipes (from UCL_PSO_RECIPE_DUMP=<dir|1>) into the
+      driver-blob cache, unfinished and largest compiles first, gated by free physical RAM.
   ucl cache status <game folder | file.exe>
       Compares the saved native-pipeline receipt with this build without preparing pipelines.
   ucl rpf <package.rpf> [--top N] [--find NAME] [--extract NAME --out DIR]
@@ -110,12 +113,31 @@ fn main() {
         Some("disasm") if args.len() >= 2 => ucl::disasm::run(&PathBuf::from(&args[1]), &args[2..]),
         Some("shaders") if args.len() >= 2 => ucl::shaders::run(&PathBuf::from(&args[1]), &args[2..]),
         Some("pso-precompile") if args.len() >= 2 => ucl::shaders::pso_precompile(&PathBuf::from(&args[1]), &args[2..]),
+        Some("prewarm-recipes") => {
+            if args.len() >= 2 && !args[1].starts_with('-') {
+                ucl::shaders::prewarm_recipes(&PathBuf::from(&args[1]), &args[2..])
+            } else if args.iter().any(|a| a == "--help" || a == "-h") {
+                ucl::shaders::prewarm_recipes(&PathBuf::from("--help"), &[])
+            } else if let Some(dir) = std::env::var_os("UCL_PREWARM_RECIPES").filter(|v| !v.is_empty()) {
+                ucl::shaders::prewarm_recipes(&PathBuf::from(dir), &args[1..])
+            } else {
+                eprintln!("ucl prewarm-recipes: missing <recipe dir> (or set UCL_PREWARM_RECIPES)");
+                2
+            }
+        }
+        Some("--prewarm-recipes") if args.len() >= 2 => {
+            ucl::shaders::prewarm_recipes(&PathBuf::from(&args[1]), &args[2..])
+        }
         Some("cache") if args.get(1).map(String::as_str) == Some("status") && args.len() >= 3 =>
             ucl::shaders::cache_status(&PathBuf::from(&args[2])),
         Some("rpf") if args.len() >= 2 => ucl::rpf::run(&PathBuf::from(&args[1]), &args[2..]),
         Some("--version") | Some("-V") => {
             println!("ucl {}", env!("CARGO_PKG_VERSION"));
             0
+        }
+        None if std::env::var_os("UCL_PREWARM_RECIPES").is_some_and(|v| !v.is_empty()) => {
+            let dir = std::env::var_os("UCL_PREWARM_RECIPES").unwrap();
+            ucl::shaders::prewarm_recipes(&PathBuf::from(dir), &[])
         }
         None if started_by_double_click() => run_picked_game(),
         _ => {

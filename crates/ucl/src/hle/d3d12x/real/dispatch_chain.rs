@@ -168,6 +168,12 @@ fn indirect_used() -> &'static IndirectUsed {
 fn note_indirect_use(chain: &Chain) {
     if !chain.indirect_noted.swap(true, Ordering::Relaxed) {
         indirect_used().now.note(chain.builder.record);
+        if super::super::pso_recipes::enabled() {
+            super::super::pso_recipes::note_variant_for(
+                chain.recipe.as_deref(),
+                super::super::pso_recipes::VariantKind::IndirectWhole,
+            );
+        }
     }
 }
 
@@ -711,6 +717,8 @@ struct Chain {
     whole_sent: AtomicBool,
     /// Indirect dispatches that shrank (or skipped) without a ready whole form; drives Tier-1 priority.
     shrunk_hits: Arc<AtomicU32>,
+    /// Optional captured recipe snapshot (`None` unless `UCL_PSO_RECIPE_DUMP` is enabled).
+    recipe: Option<Arc<super::super::pso_recipes::RecipeSnapshot>>,
 }
 
 /// A chain for the thread that builds its whole form (D3D12 objects are free-threaded).
@@ -782,6 +790,10 @@ impl Chain {
                 // (only when a title thread is held while this compile lasts, as in any other long PC call)
                 let _call = on_title_thread.then(super::super::pso_async::pc_call);
                 let built = self.whole.get_or_build(std::time::Instant::now(), || {
+                    let _recipe = self
+                        .recipe
+                        .as_ref()
+                        .map(|snap| super::super::pso_recipes::enter_active_recipe(Some(snap)));
                     let code = self.whole_code.lock().unwrap().clone();
                     let bytes = code.len();
                     let started = std::time::Instant::now();
@@ -1067,6 +1079,103 @@ unsafe fn signature_for(dev: &ID3D12Device, samplers: &[pso::StaticSampler]) -> 
     Some(SIGNATURES.lock().unwrap().entry(key).or_insert(created).clone())
 }
 
+/// Evict cached dispatch-chain root signatures belonging to a recycled preparation device so the
+/// temporary `ID3D12Device` is released cleanly.
+pub(super) fn evict_signatures_for_device(dev_raw: usize) {
+    let stale: Vec<ID3D12RootSignature> = {
+        let mut map = SIGNATURES.lock().unwrap_or_else(|e| e.into_inner());
+        let keys: Vec<(usize, Vec<u32>)> =
+            map.keys().filter(|(d, _)| *d == dev_raw).cloned().collect();
+        keys.into_iter().filter_map(|k| map.remove(&k)).collect()
+    };
+    drop(stale);
+}
+
+/// Offline preparation helper: compile and persist every piece of a split compute dispatch chain
+/// under `ComputeBuild::DirectChain` on the caller's thread, releasing each PSO immediately without
+/// registering into live `CHAINS` or spawning `ucl-pso-whole` background threads.
+pub(super) unsafe fn prepare_pieces(
+    this: *mut c_void,
+    create: PsoFn,
+    desc: &D3D12_COMPUTE_PIPELINE_STATE_DESC,
+    record: u64,
+    samplers: &[pso::StaticSampler],
+    plan: &DispatchChain,
+) -> Result<(), String> {
+    if plan.pieces.len() < 2 {
+        return Err("dispatch chain has fewer than 2 pieces".into());
+    }
+    let dev = ID3D12Device::from_raw_borrowed(&this).ok_or("null device")?;
+    let signature = signature_for(dev, samplers).ok_or("dispatch-chain root signature failed")?;
+    let scope = driver_cache_scope(this);
+    let iid = pc_iid(Kind::PipelineState);
+    let lengths: Vec<usize> = plan.pieces.iter().map(Vec::len).collect();
+    for orig_i in lpt_piece_order(&lengths) {
+        let piece = &plan.pieces[orig_i];
+        let mut raw = std::ptr::null_mut();
+        let (hr, _, _) = compute_container_scoped(
+            this,
+            create,
+            desc,
+            signature.as_raw(),
+            piece,
+            samplers,
+            record,
+            &iid,
+            &mut raw,
+            ComputeBuild::DirectChain,
+            scope,
+        );
+        if !raw.is_null() {
+            forget_pso(raw as usize);
+            super::super::pso_async::release(raw as usize);
+        }
+        if hr < 0 {
+            return Err(format!("dispatch chain piece {orig_i} failed ({hr:#x})"));
+        }
+    }
+    Ok(())
+}
+
+/// Offline preparation helper: compile and persist the `DirectChain` whole form of a split compute
+/// shader on the caller's thread and release it immediately.
+pub(super) unsafe fn prepare_direct_chain_whole(
+    this: *mut c_void,
+    create: PsoFn,
+    desc: &D3D12_COMPUTE_PIPELINE_STATE_DESC,
+    record: u64,
+    whole: &[u8],
+    samplers: &[pso::StaticSampler],
+) -> Result<(), String> {
+    let dev = ID3D12Device::from_raw_borrowed(&this).ok_or("null device")?;
+    let signature = signature_for(dev, samplers).ok_or("dispatch-chain root signature failed")?;
+    let scope = driver_cache_scope(this);
+    let iid = pc_iid(Kind::PipelineState);
+    let mut raw = std::ptr::null_mut();
+    let (hr, _, _) = compute_container_scoped(
+        this,
+        create,
+        desc,
+        signature.as_raw(),
+        whole,
+        samplers,
+        record,
+        &iid,
+        &mut raw,
+        ComputeBuild::DirectChain,
+        scope,
+    );
+    if !raw.is_null() {
+        forget_pso(raw as usize);
+        super::super::pso_async::release(raw as usize);
+    }
+    if hr < 0 {
+        Err(format!("dispatch chain whole form failed ({hr:#x})"))
+    } else {
+        Ok(())
+    }
+}
+
 /// Try loading a previously cached whole PSO saved under the `DirectChain` root signature
 /// (`Chain::whole` -> `ChainRoot::DirectConstants`) so warm runs bypass split-piece builds and
 /// split scratch entirely while keeping root params 6 & 7 bound via `set_unused_roots`.
@@ -1134,13 +1243,24 @@ pub(super) unsafe fn build(this: *mut c_void, create: PsoFn, desc: &D3D12_COMPUT
     let rs = signature.as_raw() as usize;
     let builder = Arc::new(PipelineBuilder { device: dev.clone(), create, signature, samplers: samplers.to_vec(),
         flags: desc.Flags, node: desc.NodeMask, record, mode: ComputeBuild::DirectChain, scope: driver_cache_scope(this) });
+    let active_recipe = if super::super::pso_recipes::enabled() {
+        super::super::pso_recipes::current_recipe()
+    } else {
+        None
+    };
     let lengths: Vec<usize> = plan.pieces.iter().map(Vec::len).collect();
     let order = lpt_piece_order(&lengths);
     let jobs = order.iter().map(|&orig_i| {
         let plan = plan.clone();
         let builder = builder.clone();
+        let piece_recipe = active_recipe.clone();
         let iid = if orig_i == 0 { *iid } else { pc_iid(Kind::PipelineState) };
-        Box::new(move || builder.pipeline(&plan.pieces[orig_i], &iid).map_or(0, |(p, _, _)| p.into_raw() as usize)) as super::super::pso_async::Job
+        Box::new(move || {
+            let _recipe = piece_recipe
+                .as_ref()
+                .map(|snap| super::super::pso_recipes::enter_active_recipe(Some(snap)));
+            builder.pipeline(&plan.pieces[orig_i], &iid).map_or(0, |(p, _, _)| p.into_raw() as usize)
+        }) as super::super::pso_async::Job
     }).collect();
     // Take ownership of every success (in original piece order), including when a different piece failed.
     let largest = lengths.iter().copied().max().unwrap_or(0);
@@ -1163,6 +1283,7 @@ pub(super) unsafe fn build(this: *mut c_void, create: PsoFn, desc: &D3D12_COMPUT
         indirect_noted: AtomicBool::new(false),
         whole_sent: AtomicBool::new(false),
         shrunk_hits: Arc::new(AtomicU32::new(0)),
+        recipe: active_recipe,
     });
     // Initialize the journal on this preparation worker, never on the first recording call.
     let _ = indirect_used();

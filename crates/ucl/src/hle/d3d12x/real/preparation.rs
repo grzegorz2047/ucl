@@ -54,6 +54,612 @@ impl PreparedDevice {
     pub(crate) fn raw(&self) -> usize {
         self.raw
     }
+
+    /// Record the active preparation adapter's PCI vendor ID so vendor-gated compile paths
+    /// (`medium_compute_compile`, etc.) match the live runtime device during offline replay.
+    pub(crate) fn note_adapter_vendor(vendor: u32) {
+        ADAPTER_VENDOR.store(vendor, Ordering::Release);
+    }
+
+    /// Replay a captured compute PSO recipe on `device` through the exact live translation and
+    /// driver-cache persistence path: tries `ComputeBuild::Whole` first (so live gameplay gets
+    /// single-blob `CachedWhole` hits), falls back to `dispatch_chain` pieces on failure (plus
+    /// `DirectChain` whole when `prewarm_indirect_whole`), and optionally warms `remap_fallback`.
+    /// Releases every created PSO immediately.
+    pub(crate) unsafe fn prepare_compute(
+        device: usize,
+        cs: &[u8],
+        flags: i32,
+        node_mask: u32,
+        prewarm_indirect_whole: bool,
+        prewarm_remap_fallback: bool,
+    ) -> Result<(), String> {
+        use crate::gpu::recomp::pso::{console_to_dxil_for, is_console, Stage};
+        if !is_console(cs) {
+            return Err("compute shader is not a console container".into());
+        }
+        let this = device as *mut c_void;
+        let split = wave32_only(this);
+        let f: PsoFn = std::mem::transmute(orig_fn(this, slot_of(this, "CreateComputePipelineState")));
+        let record = crate::gpu::shader::fnv64(cs);
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            NodeMask: node_mask,
+            Flags: D3D12_PIPELINE_STATE_FLAGS(flags),
+            ..Default::default()
+        };
+        with_switch_fallback(|| -> Result<(), String> {
+            let compiled = console_to_dxil_for(cs, Stage::Compute, 0, split)
+                .map_err(|e| format!("CS translation failed: {e}"))?;
+            let rs = abi_rs_for(this, &compiled.samplers)
+                .ok_or_else(|| "compute ABI root signature failed".to_string())?;
+            let iid = pc_iid(Kind::PipelineState);
+            let mut out: *mut c_void = std::ptr::null_mut();
+            let (hr, _, _) = compute_container(
+                this,
+                f,
+                &desc,
+                rs,
+                &compiled.dxil,
+                &compiled.samplers,
+                record,
+                &iid,
+                &mut out,
+                ComputeBuild::Whole,
+            );
+            if !out.is_null() {
+                forget_pso(out as usize);
+                super::super::pso_async::release(out as usize);
+            }
+            super::super::late_release::drain_known(true);
+            let mut primary = if hr >= 0 {
+                Ok(())
+            } else {
+                Err(format!("compute Whole PSO failed ({hr:#x})"))
+            };
+            if primary.is_err() {
+                if let Some(plan) = compiled.dispatch_chain.as_deref().filter(|p| p.pieces.len() >= 2) {
+                    primary = dispatch_chain::prepare_pieces(
+                        this,
+                        f,
+                        &desc,
+                        record,
+                        &compiled.samplers,
+                        plan,
+                    );
+                    super::super::late_release::drain_known(true);
+                    if primary.is_ok() && prewarm_indirect_whole {
+                        let _ = dispatch_chain::prepare_direct_chain_whole(
+                            this,
+                            f,
+                            &desc,
+                            record,
+                            &compiled.dxil,
+                            &compiled.samplers,
+                        );
+                        super::super::late_release::drain_known(true);
+                    }
+                }
+            }
+            if primary.is_ok() && prewarm_remap_fallback && compiled.dispatch_remap.is_some() {
+                let mem_windows = crate::gpu::recomp::pso::mem_windows();
+                if let Ok(noremap_dxil) =
+                    crate::gpu::recomp::pso::console_dxil_noremap(cs, split, mem_windows)
+                {
+                    let mut fb_out: *mut c_void = std::ptr::null_mut();
+                    let _ = compute_container(
+                        this,
+                        f,
+                        &desc,
+                        rs,
+                        &noremap_dxil,
+                        &compiled.samplers,
+                        record,
+                        &iid,
+                        &mut fb_out,
+                        ComputeBuild::Whole,
+                    );
+                    if !fb_out.is_null() {
+                        forget_pso(fb_out as usize);
+                        super::super::pso_async::release(fb_out as usize);
+                    }
+                    super::super::late_release::drain_known(true);
+                }
+            }
+            primary
+        })
+    }
+
+    /// Replay a captured un-mutated legacy `D3D12_GRAPHICS_PIPELINE_STATE_DESC` recipe on `device`,
+    /// applying the exact live `OPTIONS16` dynamic depth bias policy (with retry without the flag
+    /// on failure), `with_switch_fallback`, optional `quad_sample_mask` variant, and immediate
+    /// release/drain.
+    pub(crate) unsafe fn prepare_legacy_graphics(
+        device: usize,
+        raw_desc: &[u8; super::super::pso_recipes::GFX_DESC_SIZE],
+        inputs: &[super::super::pso_recipes::InputElementRecipe],
+        stream_output: Option<&super::super::pso_recipes::StreamOutputRecipe>,
+        stages: [Option<&[u8]>; 5],
+        prewarm_quad_mask: bool,
+    ) -> Result<(), String> {
+        let mut input_names: Vec<std::ffi::CString> = Vec::with_capacity(inputs.len());
+        let mut input_elems: Vec<D3D12_INPUT_ELEMENT_DESC> = Vec::with_capacity(inputs.len());
+        for e in inputs {
+            let semantic_ptr = match &e.semantic_name {
+                Some(bytes) => {
+                    let c = std::ffi::CString::new(bytes.as_slice())
+                        .map_err(|_| "NUL byte in input semantic name".to_string())?;
+                    let ptr = PCSTR(c.as_ptr().cast());
+                    input_names.push(c);
+                    ptr
+                }
+                None => PCSTR(std::ptr::null()),
+            };
+            input_elems.push(D3D12_INPUT_ELEMENT_DESC {
+                SemanticName: semantic_ptr,
+                SemanticIndex: e.semantic_index,
+                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(e.format),
+                InputSlot: e.input_slot,
+                AlignedByteOffset: e.aligned_byte_offset,
+                InputSlotClass: D3D12_INPUT_CLASSIFICATION(e.input_slot_class),
+                InstanceDataStepRate: e.instance_data_step_rate,
+            });
+        }
+        let mut so_names: Vec<std::ffi::CString> = Vec::new();
+        let mut so_entries: Vec<D3D12_SO_DECLARATION_ENTRY> = Vec::new();
+        let mut so_strides: Vec<u32> = Vec::new();
+        let so_desc = if let Some(so) = stream_output {
+            for e in &so.entries {
+                let semantic_ptr = match &e.semantic_name {
+                    Some(bytes) => {
+                        let c = std::ffi::CString::new(bytes.as_slice())
+                            .map_err(|_| "NUL byte in stream-output semantic name".to_string())?;
+                        let ptr = PCSTR(c.as_ptr().cast());
+                        so_names.push(c);
+                        ptr
+                    }
+                    None => PCSTR(std::ptr::null()),
+                };
+                so_entries.push(D3D12_SO_DECLARATION_ENTRY {
+                    Stream: e.stream,
+                    SemanticName: semantic_ptr,
+                    SemanticIndex: e.semantic_index,
+                    StartComponent: e.start_component,
+                    ComponentCount: e.component_count,
+                    OutputSlot: e.output_slot,
+                });
+            }
+            so_strides.extend_from_slice(&so.strides);
+            D3D12_STREAM_OUTPUT_DESC {
+                pSODeclaration: if so_entries.is_empty() {
+                    std::ptr::null()
+                } else {
+                    so_entries.as_ptr()
+                },
+                NumEntries: so_entries.len() as u32,
+                pBufferStrides: if so_strides.is_empty() {
+                    std::ptr::null()
+                } else {
+                    so_strides.as_ptr()
+                },
+                NumStrides: so_strides.len() as u32,
+                RasterizedStream: so.rasterized_stream,
+            }
+        } else {
+            D3D12_STREAM_OUTPUT_DESC::default()
+        };
+
+        let mut desc: D3D12_GRAPHICS_PIPELINE_STATE_DESC =
+            std::ptr::read_unaligned(raw_desc.as_ptr().cast());
+        desc.pRootSignature = std::mem::ManuallyDrop::new(None);
+        desc.CachedPSO = D3D12_CACHED_PIPELINE_STATE::default();
+        desc.VS = stages[0].map(bytecode).unwrap_or_default();
+        desc.PS = stages[1].map(bytecode).unwrap_or_default();
+        desc.DS = stages[2].map(bytecode).unwrap_or_default();
+        desc.HS = stages[3].map(bytecode).unwrap_or_default();
+        desc.GS = stages[4].map(bytecode).unwrap_or_default();
+        desc.InputLayout = D3D12_INPUT_LAYOUT_DESC {
+            pInputElementDescs: if input_elems.is_empty() {
+                std::ptr::null()
+            } else {
+                input_elems.as_ptr()
+            },
+            NumElements: input_elems.len() as u32,
+        };
+        desc.StreamOutput = so_desc;
+
+        let this = device as *mut c_void;
+        let f: PsoFn =
+            std::mem::transmute(orig_fn(this, slot_of(this, "CreateGraphicsPipelineState")));
+        let orig_flags = desc.Flags;
+        let already_dynamic =
+            (orig_flags.0 as u32 & super::super::device_x::FLAG_DYNAMIC_DEPTH_BIAS) != 0;
+        let want_dynamic = !already_dynamic
+            && desc.StreamOutput.NumEntries == 0
+            && super::super::device_x::dynamic_depth_bias_supported(this);
+        let has_console_ps = stages[1].is_some_and(crate::gpu::recomp::pso::is_console);
+
+        let run_once =
+            |d: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, quad_mask: bool| -> Result<(), String> {
+                let mut out: *mut c_void = std::ptr::null_mut();
+                let hr = with_switch_fallback(|| {
+                    translated_graphics_pso_once_with(
+                        this,
+                        f,
+                        d as *const _ as *const c_void,
+                        &pc_iid(Kind::PipelineState),
+                        &mut out,
+                        true,
+                        false,
+                        quad_mask,
+                    )
+                });
+                let ok = matches!(hr, Some(h) if h >= 0) && !out.is_null();
+                if !out.is_null() {
+                    forget_pso(out as usize);
+                    super::super::pso_async::release(out as usize);
+                }
+                super::super::late_release::drain_known(true);
+                if ok {
+                    Ok(())
+                } else {
+                    match hr {
+                        Some(h) => Err(format!("legacy graphics PSO failed ({h:#x})")),
+                        None => Err("legacy graphics PSO could not be translated".into()),
+                    }
+                }
+            };
+
+        if want_dynamic {
+            desc.Flags = D3D12_PIPELINE_STATE_FLAGS(
+                orig_flags.0 | super::super::device_x::FLAG_DYNAMIC_DEPTH_BIAS as i32,
+            );
+            if run_once(&desc, false).is_ok() {
+                if prewarm_quad_mask && has_console_ps {
+                    let _ = run_once(&desc, true);
+                }
+                drop((input_elems, input_names, so_entries, so_strides, so_names));
+                return Ok(());
+            }
+            desc.Flags = orig_flags;
+        }
+        let res = run_once(&desc, false);
+        if res.is_ok() && prewarm_quad_mask && has_console_ps {
+            let _ = run_once(&desc, true);
+        }
+        drop((input_elems, input_names, so_entries, so_strides, so_names));
+        res
+    }
+
+    /// Replay a captured un-mutated pipeline-state stream recipe on `device` through the exact
+    /// live dispatch order (`translated_mesh_stream` -> `stream_pipeline_for` ->
+    /// `StreamPipeline::Graphics` with `stream_dynamic_depth_bias_enabled()` / `GraphicsStream` /
+    /// `Compute`), releasing and draining every created PSO immediately.
+    pub(crate) unsafe fn prepare_stream<'a>(
+        device: usize,
+        subobjects: &[super::super::pso_recipes::StreamSubobjectRecipe],
+        shader_lookup: &dyn Fn(u64) -> Option<&'a [u8]>,
+        prewarm_indirect_whole: bool,
+        prewarm_remap_fallback: bool,
+        prewarm_quad_mask: bool,
+    ) -> Result<(), String> {
+        let built = ReconstructedStream::build(subobjects, shader_lookup)?;
+        let desc = [built.stream.0.len(), built.stream.0.as_ptr() as usize];
+        let desc_ptr = desc.as_ptr() as *const c_void;
+        let this = device as *mut c_void;
+        let iid = pc_iid(Kind::PipelineState);
+
+        let mut out: *mut c_void = std::ptr::null_mut();
+        if let Some(hr) = translated_mesh_stream(this, desc_ptr, &iid, &mut out) {
+            if !out.is_null() {
+                forget_pso(out as usize);
+                super::super::pso_async::release(out as usize);
+            }
+            super::super::late_release::drain_known(true);
+            if hr >= 0 && prewarm_quad_mask {
+                let mut qout: *mut c_void = std::ptr::null_mut();
+                if translated_direct_mesh_quad_mask_variant(this, desc_ptr, &iid, &mut qout)
+                    .is_some()
+                    && !qout.is_null()
+                {
+                    forget_pso(qout as usize);
+                    super::super::pso_async::release(qout as usize);
+                }
+                super::super::late_release::drain_known(true);
+            }
+            drop(built);
+            return if hr >= 0 {
+                Ok(())
+            } else {
+                Err(format!("mesh stream PSO failed ({hr:#x})"))
+            };
+        }
+
+        let res = match stream_pipeline_for(this, desc_ptr) {
+            StreamPipeline::Graphics(mut d, cacheable) => {
+                let gfx_f: PsoFn = std::mem::transmute(orig_fn(
+                    this,
+                    slot_of(this, "CreateGraphicsPipelineState"),
+                ));
+                let orig_flags = d.Flags;
+                let already_dynamic =
+                    (orig_flags.0 as u32 & super::super::device_x::FLAG_DYNAMIC_DEPTH_BIAS) != 0;
+                let has_console_gs =
+                    shader_bytes(&d.GS).is_some_and(crate::gpu::recomp::pso::is_console);
+                let has_console_ps =
+                    shader_bytes(&d.PS).is_some_and(crate::gpu::recomp::pso::is_console);
+                let want_dynamic = !already_dynamic
+                    && !has_console_gs
+                    && d.StreamOutput.NumEntries == 0
+                    && super::super::device_x::stream_dynamic_depth_bias_enabled()
+                    && super::super::device_x::dynamic_depth_bias_supported(this);
+                let run_gfx =
+                    |gd: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, quad_mask: bool| -> Result<(), String> {
+                        let mut g_out: *mut c_void = std::ptr::null_mut();
+                        let hr = with_switch_fallback(|| {
+                            translated_graphics_pso_once_with(
+                                this,
+                                gfx_f,
+                                gd as *const _ as *const c_void,
+                                &iid,
+                                &mut g_out,
+                                cacheable,
+                                false,
+                                quad_mask,
+                            )
+                        });
+                        let ok = matches!(hr, Some(h) if h >= 0) && !g_out.is_null();
+                        if !g_out.is_null() {
+                            forget_pso(g_out as usize);
+                            super::super::pso_async::release(g_out as usize);
+                        }
+                        super::super::late_release::drain_known(true);
+                        if ok {
+                            Ok(())
+                        } else {
+                            match hr {
+                                Some(h) => Err(format!("stream-projected graphics PSO failed ({h:#x})")),
+                                None => Err("stream-projected graphics PSO could not be translated".into()),
+                            }
+                        }
+                    };
+                if want_dynamic {
+                    d.Flags = D3D12_PIPELINE_STATE_FLAGS(
+                        orig_flags.0 | super::super::device_x::FLAG_DYNAMIC_DEPTH_BIAS as i32,
+                    );
+                    if run_gfx(&d, false).is_ok() {
+                        if prewarm_quad_mask && has_console_ps {
+                            let _ = run_gfx(&d, true);
+                        }
+                        Ok(())
+                    } else {
+                        d.Flags = orig_flags;
+                        let res = run_gfx(&d, false);
+                        if res.is_ok() && prewarm_quad_mask && has_console_ps {
+                            let _ = run_gfx(&d, true);
+                        }
+                        res
+                    }
+                } else {
+                    let res = run_gfx(&d, false);
+                    if res.is_ok() && prewarm_quad_mask && has_console_ps {
+                        let _ = run_gfx(&d, true);
+                    }
+                    res
+                }
+            }
+            StreamPipeline::GraphicsStream => {
+                let mut gs_out: *mut c_void = std::ptr::null_mut();
+                let hr = translated_graphics_stream(this, desc_ptr, &iid, &mut gs_out);
+                let ok = matches!(hr, Some(h) if h >= 0) && !gs_out.is_null();
+                if !gs_out.is_null() {
+                    forget_pso(gs_out as usize);
+                    super::super::pso_async::release(gs_out as usize);
+                }
+                super::super::late_release::drain_known(true);
+                if ok && prewarm_quad_mask {
+                    let mut qout: *mut c_void = std::ptr::null_mut();
+                    let _ = with_switch_fallback(|| {
+                        translated_graphics_stream_once_with(this, desc_ptr, &iid, &mut qout, true)
+                    });
+                    if !qout.is_null() {
+                        forget_pso(qout as usize);
+                        super::super::pso_async::release(qout as usize);
+                    }
+                    super::super::late_release::drain_known(true);
+                }
+                if ok {
+                    Ok(())
+                } else {
+                    match hr {
+                        Some(h) => Err(format!("graphics stream PSO failed ({h:#x})")),
+                        None => Err("graphics stream PSO could not be translated".into()),
+                    }
+                }
+            }
+            StreamPipeline::Compute(d) => {
+                let cs = shader_bytes(&d.CS)
+                    .ok_or_else(|| "compute stream missing shader bytecode".to_string())?;
+                Self::prepare_compute(
+                    device,
+                    cs,
+                    d.Flags.0,
+                    d.NodeMask,
+                    prewarm_indirect_whole,
+                    prewarm_remap_fallback,
+                )
+            }
+            StreamPipeline::Unknown => {
+                Err("stream recipe does not contain a translatable console pipeline".into())
+            }
+        };
+        drop(built);
+        res
+    }
+}
+
+struct ReconstructedStream {
+    stream: StreamOut,
+    _input_names: Vec<std::ffi::CString>,
+    _input_elems: Vec<Box<[D3D12_INPUT_ELEMENT_DESC]>>,
+    _so_names: Vec<std::ffi::CString>,
+    _so_entries: Vec<Box<[D3D12_SO_DECLARATION_ENTRY]>>,
+    _so_strides: Vec<Box<[u32]>>,
+    _view_locs: Vec<Box<[D3D12_VIEW_INSTANCE_LOCATION]>>,
+}
+
+impl ReconstructedStream {
+    fn build<'a>(
+        subobjects: &[super::super::pso_recipes::StreamSubobjectRecipe],
+        shader_lookup: &dyn Fn(u64) -> Option<&'a [u8]>,
+    ) -> Result<Self, String> {
+        use super::super::pso_recipes::StreamSubobjectRecipe;
+        let mut stream = StreamOut::default();
+        let mut input_names: Vec<std::ffi::CString> = Vec::new();
+        let mut input_elems: Vec<Box<[D3D12_INPUT_ELEMENT_DESC]>> = Vec::new();
+        let mut so_names: Vec<std::ffi::CString> = Vec::new();
+        let mut so_entries: Vec<Box<[D3D12_SO_DECLARATION_ENTRY]>> = Vec::new();
+        let mut so_strides: Vec<Box<[u32]>> = Vec::new();
+        let mut view_locs: Vec<Box<[D3D12_VIEW_INSTANCE_LOCATION]>> = Vec::new();
+
+        for sub in subobjects {
+            match sub {
+                StreamSubobjectRecipe::Shader { ty, shader_key } => {
+                    let sub_ty = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE(*ty as i32);
+                    match shader_key {
+                        Some(key) => {
+                            let bytes = shader_lookup(*key)
+                                .ok_or_else(|| format!("missing shader blob {key:016x}"))?;
+                            stream.shader(sub_ty, bytes);
+                        }
+                        None => {
+                            stream.put(sub_ty, &D3D12_SHADER_BYTECODE::default());
+                        }
+                    }
+                }
+                StreamSubobjectRecipe::StreamOutput(so) => {
+                    let mut entries = Vec::with_capacity(so.entries.len());
+                    for e in &so.entries {
+                        let semantic_ptr = match &e.semantic_name {
+                            Some(bytes) => {
+                                let c = std::ffi::CString::new(bytes.as_slice()).map_err(|_| {
+                                    "NUL byte in stream-output semantic name".to_string()
+                                })?;
+                                let ptr = PCSTR(c.as_ptr().cast());
+                                so_names.push(c);
+                                ptr
+                            }
+                            None => PCSTR(std::ptr::null()),
+                        };
+                        entries.push(D3D12_SO_DECLARATION_ENTRY {
+                            Stream: e.stream,
+                            SemanticName: semantic_ptr,
+                            SemanticIndex: e.semantic_index,
+                            StartComponent: e.start_component,
+                            ComponentCount: e.component_count,
+                            OutputSlot: e.output_slot,
+                        });
+                    }
+                    let boxed_entries = entries.into_boxed_slice();
+                    let boxed_strides = so.strides.clone().into_boxed_slice();
+                    let desc = D3D12_STREAM_OUTPUT_DESC {
+                        pSODeclaration: if boxed_entries.is_empty() {
+                            std::ptr::null()
+                        } else {
+                            boxed_entries.as_ptr()
+                        },
+                        NumEntries: boxed_entries.len() as u32,
+                        pBufferStrides: if boxed_strides.is_empty() {
+                            std::ptr::null()
+                        } else {
+                            boxed_strides.as_ptr()
+                        },
+                        NumStrides: boxed_strides.len() as u32,
+                        RasterizedStream: so.rasterized_stream,
+                    };
+                    so_entries.push(boxed_entries);
+                    so_strides.push(boxed_strides);
+                    stream.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT, &desc);
+                }
+                StreamSubobjectRecipe::InputLayout(inputs) => {
+                    let mut elems = Vec::with_capacity(inputs.len());
+                    for e in inputs {
+                        let semantic_ptr = match &e.semantic_name {
+                            Some(bytes) => {
+                                let c = std::ffi::CString::new(bytes.as_slice())
+                                    .map_err(|_| "NUL byte in input semantic name".to_string())?;
+                                let ptr = PCSTR(c.as_ptr().cast());
+                                input_names.push(c);
+                                ptr
+                            }
+                            None => PCSTR(std::ptr::null()),
+                        };
+                        elems.push(D3D12_INPUT_ELEMENT_DESC {
+                            SemanticName: semantic_ptr,
+                            SemanticIndex: e.semantic_index,
+                            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(e.format),
+                            InputSlot: e.input_slot,
+                            AlignedByteOffset: e.aligned_byte_offset,
+                            InputSlotClass: D3D12_INPUT_CLASSIFICATION(e.input_slot_class),
+                            InstanceDataStepRate: e.instance_data_step_rate,
+                        });
+                    }
+                    let boxed = elems.into_boxed_slice();
+                    let desc = D3D12_INPUT_LAYOUT_DESC {
+                        pInputElementDescs: if boxed.is_empty() {
+                            std::ptr::null()
+                        } else {
+                            boxed.as_ptr()
+                        },
+                        NumElements: boxed.len() as u32,
+                    };
+                    input_elems.push(boxed);
+                    stream.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT, &desc);
+                }
+                StreamSubobjectRecipe::ViewInstancing(vi) => {
+                    let locs: Box<[D3D12_VIEW_INSTANCE_LOCATION]> = vi
+                        .locations
+                        .iter()
+                        .map(|&(vp, rt)| D3D12_VIEW_INSTANCE_LOCATION {
+                            ViewportArrayIndex: vp,
+                            RenderTargetArrayIndex: rt,
+                        })
+                        .collect();
+                    let desc = D3D12_VIEW_INSTANCING_DESC {
+                        ViewInstanceCount: locs.len() as u32,
+                        pViewInstanceLocations: if locs.is_empty() {
+                            std::ptr::null()
+                        } else {
+                            locs.as_ptr()
+                        },
+                        Flags: D3D12_VIEW_INSTANCING_FLAGS(vi.flags),
+                    };
+                    view_locs.push(locs);
+                    stream.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING, &desc);
+                }
+                StreamSubobjectRecipe::Raw { ty, payload } => {
+                    let Some((expected, palign)) = super::super::null::subobject_payload(*ty) else {
+                        return Err(format!("unsupported stream subobject type {ty}"));
+                    };
+                    if payload.len() != expected {
+                        return Err(format!(
+                            "stream subobject {ty} length {} != expected {expected}",
+                            payload.len()
+                        ));
+                    }
+                    stream.raw(*ty, payload, palign == 8);
+                }
+            }
+        }
+        Ok(Self {
+            stream,
+            _input_names: input_names,
+            _input_elems: input_elems,
+            _so_names: so_names,
+            _so_entries: so_entries,
+            _so_strides: so_strides,
+            _view_locs: view_locs,
+        })
+    }
 }
 
 impl Drop for PreparedDevice {
@@ -102,6 +708,7 @@ unsafe fn release_prepared_device(dev_raw: usize) {
     // Release any two-pass compute pipelines queued onto `late_release` before releasing the
     // temporary preparation device.
     super::super::late_release::drain_known(true);
+    dispatch_chain::evict_signatures_for_device(dev_raw);
     for rs in evict_abi_rs_for_device(dev_raw) {
         drop(ID3D12RootSignature::from_raw(rs as *mut c_void));
     }
@@ -616,3 +1223,245 @@ pub(crate) fn preparation_driver_cache_scope_for_adapter(configured: &str) -> dr
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod recipe_replay_tests {
+    use super::*;
+    use crate::hle::d3d12x::pso_recipes::{self, Recipe};
+    use std::ffi::CString;
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R32G32B32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM,
+    };
+
+    #[test]
+    fn stream_recipe_h2_0_vs_h2_1_key_identity_parity() {
+        let vs = crate::gpu::xbox::tests::sample(
+            1,
+            &[crate::gpu::xbox::tests::fssm(&crate::gpu::xbox::tests::CODE, &[])],
+        );
+        let ps = crate::gpu::xbox::tests::sample(
+            0,
+            &[crate::gpu::xbox::tests::fssm(&crate::gpu::xbox::tests::CODE, &[(5, 1)])],
+        );
+        let vs_key = crate::gpu::shader::fnv64(&vs);
+        let ps_key = crate::gpu::shader::fnv64(&ps);
+        let vs_dxil = [0x11u8; 48];
+        let ps_dxil = [0x22u8; 36];
+        let caps = StreamCaps {
+            depth_bounds: true,
+            independent_stencil_masks: true,
+            view_instancing: true,
+        };
+        let sem = CString::new("POSITION").unwrap();
+        let elems = [D3D12_INPUT_ELEMENT_DESC {
+            SemanticName: PCSTR(sem.as_ptr().cast()),
+            SemanticIndex: 0,
+            Format: DXGI_FORMAT_R32G32B32_FLOAT,
+            InputSlot: 0,
+            AlignedByteOffset: 0,
+            InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
+            InstanceDataStepRate: 0,
+        }];
+        let mut rt = D3D12_RT_FORMAT_ARRAY {
+            NumRenderTargets: 1,
+            ..Default::default()
+        };
+        rt.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+
+        // 1) Native GraphicsStream (uses #28 RASTERIZER2 with fractional depth bias so it stays a stream).
+        let r2 = D3D12_RASTERIZER_DESC2 {
+            FillMode: D3D12_FILL_MODE_SOLID,
+            CullMode: D3D12_CULL_MODE_BACK,
+            DepthBias: -1.5,
+            LineRasterizationMode: D3D12_LINE_RASTERIZATION_MODE_QUADRILATERAL_NARROW,
+            ..Default::default()
+        };
+        let mut live_ext = StreamOut::default();
+        live_ext.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, &vs);
+        live_ext.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, &ps);
+        live_ext.put(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT,
+            &D3D12_INPUT_LAYOUT_DESC {
+                pInputElementDescs: elems.as_ptr(),
+                NumElements: 1,
+            },
+        );
+        live_ext.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER2, &r2);
+        live_ext.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, &rt);
+        live_ext.put(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT,
+            &DXGI_FORMAT_D32_FLOAT,
+        );
+        live_ext.put(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY,
+            &D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+        );
+
+        let live_ext_desc = [live_ext.0.len(), live_ext.0.as_ptr() as usize];
+        let snap = unsafe { pso_recipes::capture_stream_for_test(live_ext_desc.as_ptr().cast()) }
+            .expect("capture native graphics stream");
+        let encoded = snap.decode_recipe().unwrap().encode();
+        let Recipe::Stream { subobjects } = Recipe::decode(&encoded).unwrap() else {
+            panic!("expected Stream recipe");
+        };
+        let lookup = |k: u64| {
+            if k == vs_key {
+                Some(vs.as_slice())
+            } else if k == ps_key {
+                Some(ps.as_slice())
+            } else {
+                None
+            }
+        };
+        let replayed = ReconstructedStream::build(&subobjects, &lookup).expect("reconstruct stream");
+
+        let stream_key_for = |raw_buf: &[u8], h2_enabled: bool| -> (u64, usize) {
+            let _h2 = crate::hle::d3d12x::device_x::set_stream_dynamic_depth_bias_for_test(h2_enabled);
+            let (subs, ok) = known_subobjects_checked(raw_buf);
+            assert!(ok);
+            let base = unsafe {
+                rewrite_graphics_stream_with_caps(
+                    &subs,
+                    std::ptr::null_mut(),
+                    &vs_dxil,
+                    Some(&ps_dxil),
+                    None,
+                    false,
+                    false,
+                    caps,
+                )
+            };
+            let want_dynamic = !stream_has_dynamic_depth_bias(&subs)
+                && !unsafe { stream_has_active_stream_output(&subs) }
+                && crate::hle::d3d12x::device_x::stream_dynamic_depth_bias_enabled();
+            let final_stream = if want_dynamic {
+                stream_with_dynamic_depth_bias(&base).unwrap().0
+            } else {
+                base
+            };
+            unsafe {
+                two_pass_identity::graphics_stream_key_for_stages(&final_stream.0, &[], 0, 4)
+                    .expect("canonical graphics stream key")
+            }
+        };
+
+        let live_h2_0 = stream_key_for(&live_ext.0, false);
+        let replay_h2_0 = stream_key_for(&replayed.stream.0, false);
+        assert_eq!(live_h2_0, replay_h2_0, "H2=0 stream key must match live identically");
+
+        let live_h2_1 = stream_key_for(&live_ext.0, true);
+        let replay_h2_1 = stream_key_for(&replayed.stream.0, true);
+        assert_eq!(live_h2_1, replay_h2_1, "H2=1 stream key must match live identically");
+        assert_ne!(
+            replay_h2_0, replay_h2_1,
+            "same captured un-mutated recipe must yield distinct keys under H2=0 vs H2=1"
+        );
+
+        // 2) Stream projected to StreamPipeline::Graphics (standard #10 RASTERIZER).
+        let mut live_proj = StreamOut::default();
+        live_proj.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, &vs);
+        live_proj.shader(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, &ps);
+        live_proj.put(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER,
+            &D3D12_RASTERIZER_DESC {
+                FillMode: D3D12_FILL_MODE_SOLID,
+                CullMode: D3D12_CULL_MODE_BACK,
+                ..Default::default()
+            },
+        );
+        live_proj.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, &rt);
+        live_proj.put(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY,
+            &D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+        );
+        let live_proj_desc = [live_proj.0.len(), live_proj.0.as_ptr() as usize];
+        let snap_proj =
+            unsafe { pso_recipes::capture_stream_for_test(live_proj_desc.as_ptr().cast()) }
+                .expect("capture projected graphics stream");
+        let Recipe::Stream { subobjects: proj_subs } =
+            Recipe::decode(&snap_proj.decode_recipe().unwrap().encode()).unwrap()
+        else {
+            panic!("expected Stream recipe");
+        };
+        let replayed_proj = ReconstructedStream::build(&proj_subs, &lookup).unwrap();
+
+        let proj_key_for = |raw_buf: &[u8], h2_enabled: bool| -> (u64, usize) {
+            let _h2 = crate::hle::d3d12x::device_x::set_stream_dynamic_depth_bias_for_test(h2_enabled);
+            let d = [raw_buf.len(), raw_buf.as_ptr() as usize];
+            let StreamPipeline::Graphics(mut g, _) =
+                (unsafe { stream_pipeline_for(std::ptr::null_mut(), d.as_ptr().cast()) })
+            else {
+                panic!("expected StreamPipeline::Graphics projection");
+            };
+            if crate::hle::d3d12x::device_x::stream_dynamic_depth_bias_enabled() {
+                g.Flags = D3D12_PIPELINE_STATE_FLAGS(
+                    g.Flags.0 | crate::hle::d3d12x::device_x::FLAG_DYNAMIC_DEPTH_BIAS as i32,
+                );
+            }
+            unsafe { graphics_blob_key_for_stages(&g, &vs_dxil, Some(&ps_dxil), None, &[], 0) }
+        };
+
+        let live_p0 = proj_key_for(&live_proj.0, false);
+        let replay_p0 = proj_key_for(&replayed_proj.stream.0, false);
+        assert_eq!(live_p0, replay_p0, "H2=0 projected graphics key must match live");
+
+        let live_p1 = proj_key_for(&live_proj.0, true);
+        let replay_p1 = proj_key_for(&replayed_proj.stream.0, true);
+        assert_eq!(live_p1, replay_p1, "H2=1 projected graphics key must match live");
+        assert_ne!(replay_p0, replay_p1, "projected stream key must change between H2=0 and H2=1");
+    }
+
+    #[test]
+    fn compute_recipe_flags_node_mask_and_windows_key_identity_parity() {
+        let cs_dxil = [0x5Au8; 128];
+        let scope = driver_cache::DriverCacheScope::WindowsD3d12 {
+            adapter_driver: 0xABCD_1234,
+            agility_sdk: Some(615),
+        };
+        let recipe = Recipe::Compute {
+            cs_key: crate::gpu::shader::fnv64(&cs_dxil),
+            flags: 0x01,
+            node_mask: 1,
+        };
+        let decoded = Recipe::decode(&recipe.encode()).unwrap();
+        let Recipe::Compute { flags, node_mask, .. } = decoded else {
+            panic!("expected Compute recipe");
+        };
+        assert_eq!(canonical_node_mask(node_mask), 0);
+        let live_name = driver_cache::scoped_name_for_root_node(
+            &cs_dxil,
+            0x01,
+            false,
+            &[],
+            canonical_node_mask(1),
+            scope,
+        );
+        let replay_name = driver_cache::scoped_name_for_root_node(
+            &cs_dxil,
+            flags,
+            false,
+            &[],
+            canonical_node_mask(node_mask),
+            scope,
+        );
+        assert_eq!(live_name, replay_name);
+        assert_ne!(
+            replay_name,
+            driver_cache::scoped_name_for_root_node(&cs_dxil, 0, false, &[], 0, scope),
+            "distinct Flags must not alias"
+        );
+        assert_ne!(
+            replay_name,
+            driver_cache::scoped_name_for_root_node(&cs_dxil, flags, false, &[], 2, scope),
+            "distinct non-0/1 NodeMask must not alias"
+        );
+        let w1 = crate::gpu::recomp::pso::windows_for(1);
+        let w4 = crate::gpu::recomp::pso::windows_for(4);
+        assert_ne!(w1, w4);
+        assert_ne!(
+            driver_cache::graphics_file_hash_for_scope((0x1234, 64), scope, w1),
+            driver_cache::graphics_file_hash_for_scope((0x1234, 64), scope, w4),
+            "distinct mem_windows must not alias driver cache hashes"
+        );
+    }
+}

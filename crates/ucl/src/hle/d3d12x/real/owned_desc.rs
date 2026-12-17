@@ -7,14 +7,24 @@ use super::*;
 /// The title's borrowed root signature is cleared; translated paths install UCL's ABI signature.
 #[allow(dead_code)] // the slices only keep the copies alive
 pub(super) enum OwnedDesc {
-    Compute(Box<D3D12_COMPUTE_PIPELINE_STATE_DESC>, Box<[Arc<[u8]>]>),
-    Graphics(Box<D3D12_GRAPHICS_PIPELINE_STATE_DESC>, Box<[Arc<[u8]>]>, Box<[D3D12_INPUT_ELEMENT_DESC]>),
+    Compute(
+        Box<D3D12_COMPUTE_PIPELINE_STATE_DESC>,
+        Box<[Arc<[u8]>]>,
+        Option<Arc<super::super::pso_recipes::RecipeSnapshot>>,
+    ),
+    Graphics(
+        Box<D3D12_GRAPHICS_PIPELINE_STATE_DESC>,
+        Box<[Arc<[u8]>]>,
+        Box<[D3D12_INPUT_ELEMENT_DESC]>,
+        Option<Arc<super::super::pso_recipes::RecipeSnapshot>>,
+    ),
     Stream(
         [usize; 2],
         Box<[u8]>,
         Box<[Arc<[u8]>]>,
         Box<[Arc<[D3D12_INPUT_ELEMENT_DESC]>]>,
         Box<[Arc<[D3D12_VIEW_INSTANCE_LOCATION]>]>,
+        Option<Arc<super::super::pso_recipes::RecipeSnapshot>>,
     ),
 }
 
@@ -54,9 +64,17 @@ mod shaders_key_tests;
 impl OwnedDesc {
     fn shader_blobs(&self) -> &[Arc<[u8]>] {
         match self {
-            OwnedDesc::Compute(_, b) => b,
+            OwnedDesc::Compute(_, b, _) => b,
             OwnedDesc::Graphics(_, b, ..) => b,
             OwnedDesc::Stream(_, _, b, ..) => b,
+        }
+    }
+
+    pub(super) fn recipe_snapshot(&self) -> Option<&Arc<super::super::pso_recipes::RecipeSnapshot>> {
+        match self {
+            OwnedDesc::Compute(_, _, r)
+            | OwnedDesc::Graphics(_, _, _, r)
+            | OwnedDesc::Stream(_, _, _, _, _, r) => r.as_ref(),
         }
     }
 
@@ -95,7 +113,7 @@ impl OwnedDesc {
 
     pub(super) fn ptr(&self) -> *const c_void {
         match self {
-            OwnedDesc::Compute(d, _) => &**d as *const _ as *const c_void,
+            OwnedDesc::Compute(d, ..) => &**d as *const _ as *const c_void,
             OwnedDesc::Graphics(d, ..) => &**d as *const _ as *const c_void,
             OwnedDesc::Stream(d, ..) => d.as_ptr() as *const c_void,
         }
@@ -178,7 +196,17 @@ pub(super) unsafe fn own_compute(desc: *const c_void) -> Option<OwnedDesc> {
     // Console translation installs its ABI root signature. Do not retain the title's borrowed one.
     d.pRootSignature = std::mem::ManuallyDrop::new(None);
     d.CachedPSO = D3D12_CACHED_PIPELINE_STATE::default();
-    Some(OwnedDesc::Compute(d, blobs.into_boxed_slice()))
+    let blobs = blobs.into_boxed_slice();
+    let recipe = if super::super::pso_recipes::enabled() {
+        super::super::pso_recipes::current_recipe().or_else(|| {
+            blobs.first().and_then(|cs| {
+                super::super::pso_recipes::snapshot_compute(d.Flags.0, d.NodeMask, Arc::clone(cs))
+            })
+        })
+    } else {
+        None
+    };
+    Some(OwnedDesc::Compute(d, blobs, recipe))
 }
 
 /// None with stream output (not copied; such pipelines are built in the call).
@@ -208,7 +236,14 @@ pub(super) unsafe fn own_graphics(desc: *const c_void) -> Option<OwnedDesc> {
     let elems = elems.into_boxed_slice();
     d.InputLayout = D3D12_INPUT_LAYOUT_DESC { pInputElementDescs: if elems.is_empty() { std::ptr::null() } else { elems.as_ptr() }, NumElements: elems.len() as u32 };
     d.CachedPSO = D3D12_CACHED_PIPELINE_STATE::default();
-    Some(OwnedDesc::Graphics(d, blobs.into_boxed_slice(), elems))
+    let blobs = blobs.into_boxed_slice();
+    let recipe = if super::super::pso_recipes::enabled() {
+        super::super::pso_recipes::current_recipe()
+            .or_else(|| super::super::pso_recipes::snapshot_graphics_with_blobs(&d, &blobs))
+    } else {
+        None
+    };
+    Some(OwnedDesc::Graphics(d, blobs, elems, recipe))
 }
 
 pub(super) const MAX_INPUT_ELEMENTS: usize = 64;
@@ -484,6 +519,12 @@ pub(super) unsafe fn own_stream(desc: *const c_void) -> Option<OwnedDesc> {
     blobs.sort_by_key(|(rank, _)| *rank);
     let blobs: Box<[Arc<[u8]>]> = blobs.into_iter().map(|(_, b)| b).collect();
     let buf = buf.into_boxed_slice();
+    let recipe = if super::super::pso_recipes::enabled() {
+        super::super::pso_recipes::current_recipe()
+            .or_else(|| super::super::pso_recipes::snapshot_stream_with_blobs(&buf, &blobs))
+    } else {
+        None
+    };
     let d = [buf.len(), buf.as_ptr() as usize];
     Some(OwnedDesc::Stream(
         d,
@@ -491,6 +532,7 @@ pub(super) unsafe fn own_stream(desc: *const c_void) -> Option<OwnedDesc> {
         blobs,
         input_layouts.into_boxed_slice(),
         view_instancing.into_boxed_slice(),
+        recipe,
     ))
 }
 
