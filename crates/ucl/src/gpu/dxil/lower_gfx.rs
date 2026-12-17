@@ -8,9 +8,11 @@
 //! without a DONE export.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use super::graphics::{CompType as GCt, GraphicsIo, Interp, SemKind, Sig, SigElement as GSig};
 use super::lower::{err, LResult, Lw};
+use super::lower_direct_mesh::{extract_compact_link, DmCompactLink, DmPsChannelSrc};
 use super::module::{CastOp, Pred, Value};
 use crate::gpu::dxbc::SigElement;
 use crate::gpu::rdna2::{self, Decoded};
@@ -43,6 +45,10 @@ pub struct GfxCtx {
     /// the inputs `a<k>` (`ranked(inputs, false)`), SV_Target<i> by index, depth, coverage
     pub ps_pos: Option<Sig>,
     pub ps_in: Vec<(Sig, u32)>,
+    /// Optional fallback `DmCompactLink` (`UCL_DIRECT_MESH_COMPACT_LINK=1`) remapping PS
+    /// `v_interp_*` reads from dense packed `TEXCOORD` rows in `compact_sigs`.
+    pub compact_link: Option<Arc<DmCompactLink>>,
+    pub compact_sigs: Vec<Sig>,
     pub targets: BTreeMap<u32, (GfxOut, u32)>,
     /// PS: mapping from RDNA2 `exp mrt<k>` target index to declared OSG1 `SV_Target<j>` index
     pub ps_mrt_map: [Option<u32>; 8],
@@ -190,6 +196,8 @@ impl Lw {
             pos_clip_base,
             ps_pos: None,
             ps_in: Vec::new(),
+            compact_link: None,
+            compact_sigs: Vec::new(),
             targets: BTreeMap::new(),
             ps_mrt_map: [None; 8],
             depth: None,
@@ -215,6 +223,9 @@ impl Lw {
         writes_coverage: bool,
         quad_sample_mask: bool,
     ) {
+        let (clean_inputs, compact_link) = extract_compact_link(&ps.inputs);
+        let clean_ps = PsInterface { inputs: clean_inputs.to_vec(), ..ps.clone() };
+        let ps = &clean_ps;
         let mut io = GraphicsIo::new(super::container::Stage::Pixel);
         let conservative = ps.outputs.iter().any(|e| matches!(e.system_value, 67 | 68));
         let mut pos_e = GSig::new("SV_Position", 0, SemKind::Position, GCt::F32, 4);
@@ -223,33 +234,44 @@ impl Lw {
         }
         let pos = io.input(pos_e);
         let mut ps_in = Vec::new();
-        for (k, e) in ranked(&ps.inputs, false).iter().enumerate() {
-            let attr = ps_slot_attribute(ps, k);
-            let attr_info = attr.and_then(|a| ps.attrs.as_deref()?.get(a).copied());
-            let m = attr.and_then(|a| modes.get(&(a as u32))).cloned().unwrap_or_default();
-            if !matches!(e.component_type, 1..=6) {
-                crate::xlog_info!(
-                    "dxil: PS input {k} ({}) has unexpected component_type={}",
-                    e.semantic(),
-                    e.component_type
-                );
+        let mut compact_sigs = Vec::new();
+        if let Some(link) = compact_link.as_deref() {
+            if link.rows.iter().any(|r| r.ct == GCt::F16) {
+                self.s.require(super::shader::Feature::NativeLowPrecision);
             }
-            let float = matches!(e.component_type, 3 | 6);
-            let interp = if !float || attr_info.is_some_and(|a| a.flat) {
-                Interp::Constant
-            } else {
-                match m.as_str() {
-                    "sample" => Interp::LinearSample,
-                    "centroid" => Interp::LinearCentroid,
-                    "noperspective" => Interp::LinearNoperspective,
-                    "noperspective centroid" => Interp::LinearNoperspectiveCentroid,
-                    "noperspective sample" => Interp::LinearNoperspectiveSample,
-                    "nointerpolation" => Interp::Constant,
-                    _ => Interp::Linear,
+            for row in &link.rows {
+                let s = io.input(GSig::user("TEXCOORD", row.index, row.ct, row.cols).interp(row.interp));
+                compact_sigs.push(s);
+            }
+        } else {
+            for (k, e) in ranked(&ps.inputs, false).iter().enumerate() {
+                let attr = ps_slot_attribute(ps, k);
+                let attr_info = attr.and_then(|a| ps.attrs.as_deref()?.get(a).copied());
+                let m = attr.and_then(|a| modes.get(&(a as u32))).cloned().unwrap_or_default();
+                if !matches!(e.component_type, 1..=6) {
+                    crate::xlog_info!(
+                        "dxil: PS input {k} ({}) has unexpected component_type={}",
+                        e.semantic(),
+                        e.component_type
+                    );
                 }
-            };
-            let s = io.input(GSig::user(&e.name, e.index, gct(e.component_type), 4).interp(interp));
-            ps_in.push((s, e.component_type));
+                let float = matches!(e.component_type, 3 | 6);
+                let interp = if !float || attr_info.is_some_and(|a| a.flat) {
+                    Interp::Constant
+                } else {
+                    match m.as_str() {
+                        "sample" => Interp::LinearSample,
+                        "centroid" => Interp::LinearCentroid,
+                        "noperspective" => Interp::LinearNoperspective,
+                        "noperspective centroid" => Interp::LinearNoperspectiveCentroid,
+                        "noperspective sample" => Interp::LinearNoperspectiveSample,
+                        "nointerpolation" => Interp::Constant,
+                        _ => Interp::Linear,
+                    }
+                };
+                let s = io.input(GSig::user(&e.name, e.index, gct(e.component_type), 4).interp(interp));
+                ps_in.push((s, e.component_type));
+            }
         }
         // DXIL wants SV_IsFrontFace as uint (`bool` in HLSL becomes uint 0 / 0xFFFFFFFF)
         let ff = (ps.input_ena >> 12 & 1 == 1).then(|| io.input(GSig::new("SV_IsFrontFace", 0, SemKind::IsFrontFace, GCt::U32, 1).interp(Interp::Constant)));
@@ -359,6 +381,8 @@ impl Lw {
             pos_clip_base: None,
             ps_pos: Some(pos),
             ps_in,
+            compact_link,
+            compact_sigs,
             targets,
             ps_mrt_map,
             depth,
@@ -718,6 +742,126 @@ impl Lw {
             };
             (slot, chan as usize)
         };
+        if let Some(link) = self.gfx.as_ref().and_then(|g| g.compact_link.clone()) {
+            if name == "v_interp_p1_f32" {
+                return Ok(());
+            }
+            if name == "v_interp_mov_f32" && ij != 2 {
+                return err(d, "v_interp_mov p10/p20");
+            }
+            if !matches!(name, "v_interp_p2_f32" | "v_interp_mov_f32" | "v_interp_p2_f16") {
+                return err(d, "interpolation");
+            }
+            let merge_f16 = |lw: &mut Lw, h: Value| {
+                let cur = lw.vreg(vdst);
+                let hi = rdna2::field_value(d.enc, &d.words, "OP_SEL").unwrap_or(0) >> 3 & 1 == 1;
+                let v = if hi {
+                    let l = lw.andc(cur, 0xFFFF);
+                    let hs = lw.shlc(h, 16);
+                    lw.or(l, hs)
+                } else {
+                    let hh = lw.andc(cur, 0xFFFF_0000);
+                    lw.or(hh, h)
+                };
+                lw.write32(&dst, v);
+            };
+            let src = link.ps_map.get(&(slot, comp)).copied().unwrap_or(DmPsChannelSrc::ConstZero);
+            match src {
+                DmPsChannelSrc::ConstZero => match name {
+                    "v_interp_p2_f32" | "v_interp_mov_f32" => {
+                        let z = self.c(0);
+                        self.write32(&dst, z);
+                    }
+                    "v_interp_p2_f16" => {
+                        let z = self.c(0);
+                        merge_f16(self, z);
+                    }
+                    _ => unreachable!(),
+                },
+                DmPsChannelSrc::PackedF16 { row_idx, col, hi_half } => {
+                    let w = {
+                        let g = self.gfx.as_mut().expect("gfx");
+                        let sig = g.compact_sigs[row_idx];
+                        g.io.load_input(&mut self.s, sig, 0, col)
+                    };
+                    let h = if hi_half { self.lshrc(w, 16) } else { self.andc(w, 0xFFFF) };
+                    match name {
+                        "v_interp_mov_f32" => self.write32(&dst, h),
+                        "v_interp_p2_f16" => merge_f16(self, h),
+                        "v_interp_p2_f32" => {
+                            let f = self.s.f16_to_f32(h);
+                            let v = self.bits(f);
+                            self.write32(&dst, v);
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                DmPsChannelSrc::Direct { row_idx, col, orig_ct, row_ct } => {
+                    let x = {
+                        let g = self.gfx.as_mut().expect("gfx");
+                        let sig = g.compact_sigs[row_idx];
+                        g.io.load_input(&mut self.s, sig, 0, col)
+                    };
+                    let as_f32_direct = |lw: &mut Lw, v: Value| -> Value {
+                        match row_ct {
+                            GCt::F32 => v,
+                            GCt::F16 => {
+                                let f32_ty = lw.s.m.f32();
+                                lw.s.m.cast(CastOp::FPExt, v, f32_ty)
+                            }
+                            _ => {
+                                let f32_ty = lw.s.m.f32();
+                                match orig_ct {
+                                    1 | 4 => lw.s.m.cast(CastOp::UIToFP, v, f32_ty),
+                                    2 | 5 => lw.s.m.cast(CastOp::SIToFP, v, f32_ty),
+                                    _ => lw.f(v),
+                                }
+                            }
+                        }
+                    };
+                    match name {
+                        "v_interp_p2_f32" => {
+                            let xf = as_f32_direct(self, x);
+                            let v = self.bits(xf);
+                            self.write32(&dst, v);
+                        }
+                        "v_interp_mov_f32" => {
+                            let v = if ps_mov_is_fp16(&ps, attr as usize, slot) {
+                                if row_ct == GCt::F16 {
+                                    let i16_ty = self.s.m.int(16);
+                                    let b16 = self.s.m.bitcast(x, i16_ty);
+                                    let i32_ty = self.s.m.i32();
+                                    self.s.m.cast(CastOp::ZExt, b16, i32_ty)
+                                } else {
+                                    let xf = as_f32_direct(self, x);
+                                    self.f32_to_f16_rne(xf)
+                                }
+                            } else if row_ct == GCt::F16 {
+                                let xf = as_f32_direct(self, x);
+                                self.bits(xf)
+                            } else {
+                                self.bits(x)
+                            };
+                            self.write32(&dst, v);
+                        }
+                        "v_interp_p2_f16" => {
+                            let h = if row_ct == GCt::F16 {
+                                let i16_ty = self.s.m.int(16);
+                                let b16 = self.s.m.bitcast(x, i16_ty);
+                                let i32_ty = self.s.m.i32();
+                                self.s.m.cast(CastOp::ZExt, b16, i32_ty)
+                            } else {
+                                let xf = as_f32_direct(self, x);
+                                self.to_f16(xf)
+                            };
+                            merge_f16(self, h);
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+            }
+            return Ok(());
+        }
         let load = |lw: &mut Lw| -> (Value, u32) {
             let g = lw.gfx.as_mut().expect("gfx");
             let (sig, ct) = g.ps_in[slot];
@@ -1912,6 +2056,138 @@ mod tests {
                     assert!(ir.contains("and i32") && ir.contains("65535"), "{label}: expected mask16 coverage AND:\n{ir}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn ps_compact_link_unpacks_flat_f16_const_zero_and_linear_inputs() {
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+        use super::super::graphics::{CompType as GCt, Interp};
+        use super::super::lower_direct_mesh::{
+            translate_pixel_with_compact_link, DmCompactLink, DmCompactOutComp, DmCompactRow, DmConvKind,
+            DmPsChannelSrc,
+        };
+        use crate::gpu::recomp::PsAttr;
+
+        const V: u64 = 256;
+        let ps = PsInterface {
+            inputs: vec![
+                sig("SV_Position", 0, 1, 3, 0, 0xF),
+                sig("TEXCOORD", 0, 0, 6, 1, 0xF), // slot 0: flat packed f16 (x/y packed 2:1, z ConstZero)
+                sig("TEXCOORD", 1, 0, 1, 2, 0xF), // slot 1: flat uint (x Direct U32)
+                sig("TEXCOORD", 2, 0, 3, 3, 0xF), // slot 2: linear f32 (x Direct F32, y ConstZero)
+                sig("TEXCOORD", 3, 0, 3, 4, 0xF), // slot 3: completely dead
+            ],
+            outputs: vec![sig("SV_Target", 0, 64, 3, 0, 0xF)],
+            input_ena: 0x302,
+            attrs: Some(vec![
+                PsAttr { kind: 6, register: 1, hi_register: None, mask: 0xF, spi_slot: 0, flags: 25, flat: true },
+                PsAttr { kind: 6, register: 2, hi_register: None, mask: 0xF, spi_slot: 1, flags: 1, flat: true },
+                PsAttr { kind: 6, register: 3, hi_register: None, mask: 0xF, spi_slot: 2, flags: 2, flat: false },
+                PsAttr { kind: 6, register: 4, hi_register: None, mask: 0xF, spi_slot: 3, flags: 2, flat: false },
+            ]),
+        };
+
+        let mut ps_map = BTreeMap::new();
+        ps_map.insert((0, 0), DmPsChannelSrc::PackedF16 { row_idx: 0, col: 0, hi_half: false });
+        ps_map.insert((0, 1), DmPsChannelSrc::PackedF16 { row_idx: 0, col: 0, hi_half: true });
+        ps_map.insert((0, 2), DmPsChannelSrc::ConstZero);
+        ps_map.insert((1, 0), DmPsChannelSrc::Direct { row_idx: 0, col: 1, orig_ct: 1, row_ct: GCt::U32 });
+        ps_map.insert((2, 0), DmPsChannelSrc::Direct { row_idx: 1, col: 0, orig_ct: 3, row_ct: GCt::F32 });
+        ps_map.insert((2, 1), DmPsChannelSrc::ConstZero);
+
+        let link = Arc::new(DmCompactLink {
+            rows: vec![
+                DmCompactRow {
+                    index: 0,
+                    ct: GCt::U32,
+                    interp: Interp::Constant,
+                    cols: 2,
+                    comps: vec![
+                        DmCompactOutComp::PackedF16Pair {
+                            lo: (1, 0, DmConvKind::ToF16Bits),
+                            hi: Some((1, 1, DmConvKind::ToF16Bits)),
+                        },
+                        DmCompactOutComp::Single { reg: 2, chan: 0, conv: DmConvKind::Raw },
+                    ],
+                },
+                DmCompactRow {
+                    index: 1,
+                    ct: GCt::F32,
+                    interp: Interp::Linear,
+                    cols: 1,
+                    comps: vec![DmCompactOutComp::Single { reg: 3, chan: 0, conv: DmConvKind::Raw }],
+                },
+            ],
+            ps_map,
+            orig_rows: 5,
+            compact_rows: 3,
+            ps_live_channels: 6,
+            ms_live_channels: 4,
+            f16_row_bytes: 16,
+            digest: 0x1234_5678,
+        });
+
+        let ps_code = prog(&[
+            // attr 0 (flat packed f16):
+            // - chan 0 high 0 -> (0,0) lo16 into v4[15:0]; chan 1 high 0 -> (0,2) ConstZero into v4[31:16]
+            // - chan 0 high 1 -> (0,1) hi16 (>> 16) into v5[15:0] (cannot fold back with lo16)
+            ("V_INTERP_P1LL_F16", "ENC_VOP3", &[("VDST", 4), ("SRC0", 0), ("SRC1", V)], None),
+            ("V_INTERP_P2_F16", "ENC_VOP3", &[("VDST", 4), ("SRC0", 0), ("SRC1", V + 1), ("SRC2", V + 4), ("OP_SEL", 0)], None),
+            ("V_INTERP_P2_F16", "ENC_VOP3", &[("VDST", 4), ("SRC0", 0x40), ("SRC1", V + 1), ("SRC2", V + 4), ("OP_SEL", 8)], None),
+            ("V_INTERP_P1LL_F16", "ENC_VOP3", &[("VDST", 5), ("SRC0", 0x100), ("SRC1", V)], None),
+            ("V_INTERP_P2_F16", "ENC_VOP3", &[("VDST", 5), ("SRC0", 0x100), ("SRC1", V + 1), ("SRC2", V + 5), ("OP_SEL", 0)], None),
+            // attr 1 (flat uint): mov -> (1,0) Direct U32
+            ("V_INTERP_MOV_F32", "ENC_VINTRP", &[("VDST", 6), ("VSRC", 2), ("ATTR", 1), ("ATTRCHAN", 0)], None),
+            // attr 2 (linear f32): p2 -> (2,0) Direct F32 into v7, (2,1) ConstZero into v8
+            ("V_INTERP_P1_F32", "ENC_VINTRP", &[("VDST", 7), ("VSRC", 0), ("ATTR", 2), ("ATTRCHAN", 0)], None),
+            ("V_INTERP_P2_F32", "ENC_VINTRP", &[("VDST", 7), ("VSRC", 1), ("ATTR", 2), ("ATTRCHAN", 0)], None),
+            ("V_INTERP_P1_F32", "ENC_VINTRP", &[("VDST", 8), ("VSRC", 0), ("ATTR", 2), ("ATTRCHAN", 1)], None),
+            ("V_INTERP_P2_F32", "ENC_VINTRP", &[("VDST", 8), ("VSRC", 1), ("ATTR", 2), ("ATTRCHAN", 1)], None),
+            ("EXP", "ENC_EXP", &[("TGT", 0), ("EN", 0xF), ("VSRC0", 4), ("VSRC1", 5), ("VSRC2", 6), ("VSRC3", 7), ("DONE", 1), ("VM", 1)], None),
+        ]);
+
+        let w32 = KernelOptions { wave64: false, ..ko() };
+        let k = translate_pixel_with_compact_link(&ps_code, w32, &ps, &[], 0, false, link)
+            .expect("translate compact PS");
+        validate::validate(&k.dxil).expect("validate compact PS");
+
+        let (isg, _) = crate::gpu::dxbc::signatures(&k.dxil);
+        let tex: Vec<(u32, u32, u8)> = isg
+            .iter()
+            .filter(|e| e.name == "TEXCOORD")
+            .map(|e| (e.index, e.component_type, e.mask))
+            .collect();
+        assert_eq!(
+            tex,
+            vec![(0, 1, 0x3), (1, 3, 0x1)],
+            "compact PS ISG1 must declare only the 2 dense TEXCOORD rows (uint2 flat + float1 linear)"
+        );
+
+        if dxc::create_instance().is_some() {
+            let ir = validate::disassemble(&k.dxil).expect("disasm compact PS");
+            // Sig IDs: 0 = SV_Position, 1 = TEXCOORD0 (uint2), 2 = TEXCOORD1 (float1).
+            assert!(
+                ir.contains("call i32 @dx.op.loadInput.i32(i32 4, i32 1, i32 0, i8 0,"),
+                "expected PackedF16 load from compact TEXCOORD0.x:\n{ir}"
+            );
+            assert!(
+                ir.contains("lshr i32") && ir.contains(", 16"),
+                "expected hi-half >> 16 unpack for PackedF16:\n{ir}"
+            );
+            assert!(
+                ir.contains("call i32 @dx.op.loadInput.i32(i32 4, i32 1, i32 0, i8 1,"),
+                "expected Direct U32 load from compact TEXCOORD0.y:\n{ir}"
+            );
+            assert!(
+                ir.contains("call float @dx.op.loadInput.f32(i32 4, i32 2, i32 0, i8 0,"),
+                "expected Direct F32 load from compact TEXCOORD1.x:\n{ir}"
+            );
+            assert!(
+                !ir.contains("i32 4, i32 3,") && !ir.contains("i32 4, i32 4,"),
+                "dead inputs and ConstZero channels must not emit loadInput:\n{ir}"
+            );
         }
     }
 }

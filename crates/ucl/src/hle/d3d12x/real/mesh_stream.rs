@@ -204,6 +204,162 @@ fn clone_two_pass(tp: &crate::gpu::recomp::pso::TwoPass) -> crate::gpu::recomp::
     }
 }
 
+type CompactDmCacheKey = (u64, u64, bool, bool, u32, bool, u8, bool, bool, bool);
+
+#[derive(Clone)]
+struct CompactDmPair {
+    ms_dxil: Vec<u8>,
+    ms_samplers: Vec<crate::gpu::recomp::pso::StaticSampler>,
+    ps_dxil: Vec<u8>,
+    ps_samplers: Vec<crate::gpu::recomp::pso::StaticSampler>,
+}
+
+enum CompactDmOutcome {
+    Compiled(CompactDmPair),
+    Ineligible(crate::gpu::dxil::coverage::DirectMeshRejectReason),
+    Deferred,
+    Failed,
+}
+
+/// Fallback-only (`UCL_DIRECT_MESH_COMPACT_LINK=1`) dense MS↔PS repacking compiler invoked ONLY
+/// when standard DirectMesh rejects a pipeline with `PassthroughSplit`.
+#[allow(clippy::too_many_arguments)]
+fn compile_direct_mesh_compact_pair(
+    ms_blob: &[u8],
+    ps_blob: &[u8],
+    caps: crate::gpu::dxil::lower_direct_mesh::DirectMeshCaps,
+    windows: u32,
+    split_ps: bool,
+    rt32_mask: u8,
+    quad_sample_mask: bool,
+) -> CompactDmOutcome {
+    use crate::gpu::dxil::coverage::DirectMeshRejectReason;
+    use crate::gpu::dxil::lower_direct_mesh::{
+        assess_direct_mesh_eligibility_compact, translate_direct_mesh_with_compact_link,
+        translate_pixel_with_compact_link,
+    };
+    use crate::gpu::recomp::Mode;
+
+    static CACHE: OnceLock<Mutex<HashMap<CompactDmCacheKey, CompactDmPair>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key: CompactDmCacheKey = (
+        crate::gpu::shader::fnv64(ms_blob),
+        crate::gpu::shader::fnv64(ps_blob),
+        caps.wave32_only,
+        caps.graphics_wave32,
+        windows,
+        split_ps,
+        rt32_mask,
+        quad_sample_mask,
+        crate::gpu::dxil::kernel::nv_user_zero_enabled(),
+        crate::gpu::dxil::kernel::exact_rcp_enabled(),
+    );
+    if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned() {
+        return CompactDmOutcome::Compiled(hit);
+    }
+
+    let Some(ms_sh) = crate::gpu::xbox::parse(ms_blob) else {
+        return CompactDmOutcome::Ineligible(DirectMeshRejectReason::PassthroughSplit);
+    };
+    let Some(ms_f) = ms_sh.fssm.iter().find(|f| f.stages.first().is_some_and(|s| s.hw == 7)) else {
+        return CompactDmOutcome::Ineligible(DirectMeshRejectReason::PassthroughSplit);
+    };
+    let Some(Mode::Mesh(ms_iface)) = crate::gpu::recomp::interface(ms_blob, &ms_sh, ms_f) else {
+        return CompactDmOutcome::Ineligible(DirectMeshRejectReason::PassthroughSplit);
+    };
+    let Some(ms_p) = ms_f.programs.first() else {
+        return CompactDmOutcome::Ineligible(DirectMeshRejectReason::PassthroughSplit);
+    };
+    let Some(ms_code) = ms_f.data.get(ms_p.offset..ms_p.offset + ms_p.len) else {
+        return CompactDmOutcome::Ineligible(DirectMeshRejectReason::PassthroughSplit);
+    };
+
+    let Some(ps_sh) = crate::gpu::xbox::parse(ps_blob) else {
+        return CompactDmOutcome::Ineligible(DirectMeshRejectReason::PassthroughSplit);
+    };
+    let Some(ps_f) = ps_sh.fssm.iter().find(|f| f.stages.first().is_some_and(|s| s.hw == 5)) else {
+        return CompactDmOutcome::Ineligible(DirectMeshRejectReason::PassthroughSplit);
+    };
+    let Some(Mode::Pixel(ps_iface)) = crate::gpu::recomp::interface(ps_blob, &ps_sh, ps_f) else {
+        return CompactDmOutcome::Ineligible(DirectMeshRejectReason::PassthroughSplit);
+    };
+    let Some(ps_p) = ps_f.programs.first() else {
+        return CompactDmOutcome::Ineligible(DirectMeshRejectReason::PassthroughSplit);
+    };
+    let Some(ps_code) = ps_f.data.get(ps_p.offset..ps_p.offset + ps_p.len) else {
+        return CompactDmOutcome::Ineligible(DirectMeshRejectReason::PassthroughSplit);
+    };
+
+    let guest_wave64 = crate::gpu::recomp::fssm_wave64(ms_f, ms_code);
+    let ps_wave64 = crate::gpu::recomp::fssm_wave64(ps_f, ps_code);
+    let (elig, link) = match assess_direct_mesh_eligibility_compact(
+        ms_code,
+        &ms_iface,
+        ps_code,
+        &ps_iface,
+        guest_wave64,
+        caps,
+    ) {
+        Ok(res) => res,
+        Err(reason) => return CompactDmOutcome::Ineligible(reason),
+    };
+
+    if crate::gpu::recomp::dxc::defer() {
+        return CompactDmOutcome::Deferred;
+    }
+
+    let dm_windows = windows & !crate::gpu::recomp::HEAP_FLAT;
+    let ms_opts = crate::gpu::dxil::kernel::KernelOptions {
+        wave64: elig.exec_wave64,
+        split: elig.split_wave64,
+        mem_windows: dm_windows,
+        sampler_base: 0,
+    };
+    let ms_rodata = ms_f.rodata(ms_p);
+    let Ok(k_ms) = translate_direct_mesh_with_compact_link(
+        ms_code,
+        ms_opts,
+        &ms_iface,
+        &ps_iface.inputs,
+        guest_wave64,
+        &ms_rodata,
+        link.clone(),
+    ) else {
+        return CompactDmOutcome::Failed;
+    };
+
+    let ps_opts = crate::gpu::dxil::kernel::KernelOptions {
+        wave64: ps_wave64,
+        split: ps_wave64 && split_ps,
+        mem_windows: windows,
+        sampler_base: 0,
+    };
+    let ps_rodata = ps_f.rodata(ps_p);
+    let Ok(k_ps) = translate_pixel_with_compact_link(
+        ps_code,
+        ps_opts,
+        &ps_iface,
+        &ps_rodata,
+        rt32_mask,
+        quad_sample_mask,
+        link,
+    ) else {
+        return CompactDmOutcome::Failed;
+    };
+
+    let pair = CompactDmPair {
+        ms_dxil: k_ms.dxil,
+        ms_samplers: k_ms.static_samplers,
+        ps_dxil: k_ps.dxil,
+        ps_samplers: k_ps.static_samplers,
+    };
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() < 512 {
+        guard.insert(key, pair.clone());
+    }
+    CompactDmOutcome::Compiled(pair)
+}
+
 /// Attempt direct 1-pass `ms_6_6` pipeline creation (`UCL_DIRECT_MESH=1`). Returns `Some(hr)`
 /// when the pipeline succeeded cleanly on the driver; returns `None` (after recording telemetry)
 /// so the caller seamlessly falls back to the 2-pass path.
@@ -223,7 +379,7 @@ unsafe fn try_direct_mesh_stream(
 ) -> Option<HRESULT> {
     use crate::gpu::dxil::coverage::{record_direct_mesh_fallback, record_direct_mesh_qualified, DirectMeshRejectReason};
     use crate::gpu::recomp::pso::{
-        console_direct_mesh, direct_mesh_caps_for_device, direct_mesh_caps_from_wave_range, mem_windows,
+        console_direct_mesh, direct_mesh_caps_for_device, direct_mesh_caps_from_wave_range, is_console, mem_windows,
         DirectMeshOutcome, TwoPassDraw,
     };
 
@@ -231,33 +387,67 @@ unsafe fn try_direct_mesh_stream(
         .map(direct_mesh_caps_for_device)
         .unwrap_or_else(|| direct_mesh_caps_from_wave_range(None));
     let windows = mem_windows();
-    let ms_compiled = {
+    let dm_outcome = {
         let _tr_guard = super::super::pso_async::enter_translate();
-        match console_direct_mesh(ms, ps, caps, windows) {
-            DirectMeshOutcome::Compiled(c) => c,
-            DirectMeshOutcome::Ineligible(reason) => {
-                record_direct_mesh_fallback(reason);
-                return None;
-            }
-            DirectMeshOutcome::Failed(err) => {
-                if !crate::gpu::recomp::dxc::cached_only_missed() && err != "DXIL not compiled yet" {
-                    record_direct_mesh_fallback(DirectMeshRejectReason::TranslateFailed);
+        console_direct_mesh(ms, ps, caps, windows)
+    };
+    let (ms_dxil, mut samplers, ps_dxil, ps_samplers) = match dm_outcome {
+        DirectMeshOutcome::Compiled(c) => {
+            let (ps_dxil, ps_samplers) = match two_pass_ps_with(ps, graphics_wave32(this), rt32, quad_sample_mask) {
+                Ok(pair) => pair,
+                Err(_) => {
+                    if !crate::gpu::recomp::dxc::cached_only_missed() {
+                        record_direct_mesh_fallback(DirectMeshRejectReason::TranslateFailed);
+                    }
+                    return None;
                 }
-                return None;
+            };
+            (c.dxil, c.samplers, ps_dxil, ps_samplers)
+        }
+        DirectMeshOutcome::Ineligible(DirectMeshRejectReason::PassthroughSplit)
+            if crate::gpu::dxil::lower_direct_mesh::direct_mesh_compact_link_wanted()
+                && ps.is_some_and(is_console) =>
+        {
+            let compact_outcome = {
+                let _tr_guard = super::super::pso_async::enter_translate();
+                compile_direct_mesh_compact_pair(
+                    ms,
+                    ps.unwrap(),
+                    caps,
+                    windows,
+                    graphics_wave32(this),
+                    rt32,
+                    quad_sample_mask,
+                )
+            };
+            match compact_outcome {
+                CompactDmOutcome::Compiled(pair) => {
+                    (pair.ms_dxil, pair.ms_samplers, Some(pair.ps_dxil), pair.ps_samplers)
+                }
+                CompactDmOutcome::Ineligible(reason) => {
+                    record_direct_mesh_fallback(reason);
+                    return None;
+                }
+                CompactDmOutcome::Deferred => return None,
+                CompactDmOutcome::Failed => {
+                    if !crate::gpu::recomp::dxc::cached_only_missed() {
+                        record_direct_mesh_fallback(DirectMeshRejectReason::TranslateFailed);
+                    }
+                    return None;
+                }
             }
         }
-    };
-
-    let (ps_dxil, ps_samplers) = match two_pass_ps_with(ps, graphics_wave32(this), rt32, quad_sample_mask) {
-        Ok(pair) => pair,
-        Err(_) => {
-            if !crate::gpu::recomp::dxc::cached_only_missed() {
+        DirectMeshOutcome::Ineligible(reason) => {
+            record_direct_mesh_fallback(reason);
+            return None;
+        }
+        DirectMeshOutcome::Failed(err) => {
+            if !crate::gpu::recomp::dxc::cached_only_missed() && err != "DXIL not compiled yet" {
                 record_direct_mesh_fallback(DirectMeshRejectReason::TranslateFailed);
             }
             return None;
         }
     };
-    let mut samplers = ms_compiled.samplers;
     let ms_samplers = samplers.len();
     samplers.extend(ps_samplers);
     let Some(rs) = abi_rs_for_mesh_stages(this, &samplers, ms_samplers) else {
@@ -265,7 +455,7 @@ unsafe fn try_direct_mesh_stream(
         return None;
     };
 
-    let mut base_out = two_pass_mesh_stream(rs, TwoPassDraw::Mesh, &ms_compiled.dxil, ps_dxil.as_deref());
+    let mut base_out = two_pass_mesh_stream(rs, TwoPassDraw::Mesh, &ms_dxil, ps_dxil.as_deref());
     copy_mesh_stream_state_subobjects(&mut base_out, subs, TwoPassDraw::Vertices, rt_count, rt_formats);
     let static_bias = stream_static_depth_bias(subs);
     let already_dynamic = stream_subobjects(&base_out.0).is_some_and(|s| stream_has_dynamic_depth_bias(&s));
@@ -439,7 +629,7 @@ unsafe fn try_direct_mesh_stream(
     if n < 5 || n % 1000 == 0 || pso_trace() {
         crate::xlog_info!(
             "D3D12.X: direct 1-pass mesh PSO #{n} (MS {} B + PS {} B DXIL; blob reused: {reused})",
-            ms_compiled.dxil.len(),
+            ms_dxil.len(),
             ps_dxil.as_ref().map_or(0, Vec::len)
         );
     }

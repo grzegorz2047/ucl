@@ -22,7 +22,7 @@ use super::pure_lane::{
 };
 use crate::gpu::rdna2::{self, Decoded};
 use crate::gpu::recomp::CsInterface;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// D3D12 `cs_6_6` thread-group shared memory limit in 32-bit dwords (32 KiB).
 const TGSM_DWORDS: u32 = 8192;
@@ -226,6 +226,38 @@ impl Lw {
             }
             Ok(needs_dm_loop_any.then(|| (self.s.groupshared("ucl_dm_loop_any", i32, 2), 0)))
         }
+    }
+
+    /// Pre-gate for `UCL_X64_COMPUTE_LINEARIZE=1` (`Partner::Present` with divergent
+    /// `SyncLoop` requiring 8 bytes for `ucl_dm_loop_any[2]`): returns `true` iff
+    /// `Partner::Present` storage + `dm_loop_any` (`2` dwords) fits within the 32 KiB
+    /// (`8192` dwords) D3D12 `cs_6_6` TGSM ceiling alongside guest LDS without clamping
+    /// any guest LDS dword.
+    pub fn can_fit_dm_loop_any(
+        &self,
+        lds: bool,
+        slot: u32,
+        guest_lds_bytes: Option<u32>,
+    ) -> bool {
+        if !self.split || self.pure_lane_split {
+            if !lds {
+                return true;
+            }
+            return match guest_lds_bytes.filter(|&b| b > 0) {
+                Some(bytes) => (bytes.div_ceil(4) as u64) <= (TGSM_DWORDS as u64 - 3),
+                None => true,
+            };
+        }
+        plan_present_double_buf(
+            self.s.stage,
+            lds,
+            slot.max(1),
+            self.waves,
+            false,
+            true,
+            guest_lds_bytes,
+        )
+        .is_ok()
     }
 
     /// Lane setup at the start of the entry block (after [`Lw::setup_storage`]).
@@ -527,30 +559,21 @@ const SPIN_XC_EXIT: u32 = 0x4000_0000;
 const SPIN_XC_FLAGS: u32 = SPIN_XC_FAIL | SPIN_XC_EXIT;
 /// Lower 30-bit arrival counter mask (`0x3FFF_FFFF`).
 const SPIN_XC_COUNT_MASK: u32 = 0x3FFF_FFFF;
-/// Minimum per-poll LCG delay steps on early polls (`n < 64`) for fast uncontended rendezvous.
-const POLL_BACKOFF_MIN_DELAY: u32 = 4;
-/// Steady-state per-poll LCG delay steps (`n >= 1792`), reducing TGSM atomic polling frequency
-/// by ~6-8x vs 4-step straight-line backoff while keeping DXIL size compact (1 inner loop).
-const POLL_BACKOFF_MAX_DELAY: u32 = 32;
-/// Ramp shift (`delay = min(4 + (n >> 6), 32)`), matching HLSL `PRELUDE_SAFE_BARRIER`.
-const POLL_BACKOFF_RAMP_SHIFT: u32 = 6;
-/// Calibrated poll budget for `spin_exchange` and `safe_barrier_sync` (`1 << 22` = 4,194,304
-/// outer polls with ramping 4..=32 inner LCG backoff ≈ 134.2M LCG steps ≈ ~735 ms on Ampere;
-/// safely below the 2 s Windows TDR ceiling while restoring full preemption headroom and lowering
-/// TGSM atomic contention vs 4-step straight-line polling).
-const POLL_TIMEOUT_BUDGET: u32 = 1 << 22;
+/// Straight-line unrolled LCG backoff steps per outer poll iteration (0 extra basic blocks,
+/// 0 PHIs, 0 inner loops/self-loops). 8 steps cuts TGSM atomic polling rate in half vs 4-step
+/// straight-line backoff without reintroducing inner self-loops in giant compute shaders.
+const POLL_BACKOFF_STEPS: u32 = 8;
+/// Calibrated poll budget for `spin_exchange` and `safe_barrier_sync` (`1 << 24` = 16,777,216
+/// outer polls × 8 straight-line LCG steps = 134,217,728 LCG steps ≈ ~735 ms on Ampere;
+/// safely below the 2 s Windows TDR ceiling while preserving full preemption headroom and
+/// keeping zero inner loops/self-loops).
+const POLL_TIMEOUT_BUDGET: u32 = 1 << 24;
 
-/// Exact cumulative inner LCG steps executed across `n = 0..POLL_TIMEOUT_BUDGET` (excluding the
+/// Exact cumulative LCG steps executed across `n = 0..POLL_TIMEOUT_BUDGET` (excluding the
 /// ~2^-32 `acc == 0xA5A5_5A5A` anchor increment).
 #[cfg(test)]
 const fn poll_timeout_total_lcg_steps() -> u64 {
-    let ramp_span = (POLL_BACKOFF_MAX_DELAY - POLL_BACKOFF_MIN_DELAY) as u64;
-    let step_block = 1u64 << POLL_BACKOFF_RAMP_SHIFT;
-    let ramp_polls = ramp_span * step_block;
-    let ramp_steps = step_block
-        * (ramp_span * (POLL_BACKOFF_MIN_DELAY as u64 + POLL_BACKOFF_MAX_DELAY as u64 - 1) / 2);
-    let steady_polls = (POLL_TIMEOUT_BUDGET as u64).saturating_sub(ramp_polls);
-    ramp_steps + steady_polls * (POLL_BACKOFF_MAX_DELAY as u64)
+    (POLL_TIMEOUT_BUDGET as u64) * (POLL_BACKOFF_STEPS as u64)
 }
 /// Packed `UCL_BAR_STATE` (`bar[base + 1]`) bit layout:
 /// `gen[31:16] | alive[15:8] | arrived[7:0]`.
@@ -873,46 +896,22 @@ impl Lw {
         self.spin_exchange(&stores, &loads)
     }
 
-    /// Compact bounded ramping pure-ALU poll backoff (`delay = min(4 + (n >> 6), 32)`, LCG
-    /// anchored via `acc1 == 0xA5A5_5A5A` into `n + 1 + extra`, matching HLSL
-    /// `PRELUDE_SAFE_BARRIER`): keeps early polls low-latency (`4` steps) while ramping to `32`
-    /// steps under contention (~6-8x lower TGSM atomic poll frequency and ~735 ms total timeout
-    /// budget at `POLL_TIMEOUT_BUDGET = 1 << 22`) in just 2 compact basic blocks. Because
-    /// `seed = poll_val ^ n` depends on the opaque `gs_atomic` result `poll_val`, the inner loop
-    /// survives `Module::optimize()` and GPU backend DCE.
+    /// Loop-free straight-line pure-ALU poll backoff (`POLL_BACKOFF_STEPS` = 8 unrolled dependent
+    /// LCG steps anchored via `acc == 0xA5A5_5A5A` into `n + 1 + extra`): emits 0 extra basic
+    /// blocks, 0 PHIs, and 0 inner self-loops/back-edges. Because `s0 = poll_val ^ n` depends on
+    /// the opaque `gs_atomic` result `poll_val`, the 8-step LCG chain survives `Module::optimize()`
+    /// and GPU backend DCE, cutting TGSM atomic polling rate in half vs 4-step backoff while
+    /// delivering 134,217,728 total LCG steps (~735 ms on Ampere) at `POLL_TIMEOUT_BUDGET = 1 << 24`.
     fn emit_poll_backoff(&mut self, n: Value, poll_val: Value) -> Value {
-        let i32 = self.s.m.i32();
-        let shifted = self.lshrc(n, POLL_BACKOFF_RAMP_SHIFT);
-        let raw_delay = self.addc(shifted, POLL_BACKOFF_MIN_DELAY);
-        let max_delay = self.c(POLL_BACKOFF_MAX_DELAY);
-        let delay = self.umin(raw_delay, max_delay);
-        let seed = self.xor(poll_val, n);
-
-        let bk_pre = self.cur();
-        let bk_lp = self.block(Some(2));
-        let bk_done = self.block(Some(1));
-        self.br(bk_lp);
-
-        self.s.m.set_block(bk_lp);
-        let bi = self.s.m.phi(i32);
-        let acc = self.s.m.phi(i32);
-        let z0 = self.c(0);
-        self.s.m.add_incoming(bi, z0, bk_pre);
-        self.s.m.add_incoming(acc, seed, bk_pre);
         let lcg_mul = self.c(1_664_525);
-        let acc_mul = self.mul(acc, lcg_mul);
-        let acc1 = self.addc(acc_mul, 1_013_904_223);
-        let bi1 = self.addc(bi, 1);
-        let keep = self.cmp(Pred::ULt, bi1, delay);
-        let bk_back = self.cur();
-        self.cond_br(keep, bk_lp, bk_done);
-        self.s.m.add_incoming(bi, bi1, bk_back);
-        self.s.m.add_incoming(acc, acc1, bk_back);
-
-        self.s.m.set_block(bk_done);
-        let hit = self.cmpc(Pred::Eq, acc1, 0xA5A5_5A5A);
-        let z1 = self.c(0);
-        let extra = self.selc(hit, 1, z1);
+        let mut acc = self.xor(poll_val, n);
+        for _ in 0..POLL_BACKOFF_STEPS {
+            let acc_mul = self.mul(acc, lcg_mul);
+            acc = self.addc(acc_mul, 1_013_904_223);
+        }
+        let hit = self.cmpc(Pred::Eq, acc, 0xA5A5_5A5A);
+        let z = self.c(0);
+        let extra = self.selc(hit, 1, z);
         let n_inc = self.addc(n, 1);
         self.add(n_inc, extra)
     }
@@ -990,7 +989,7 @@ impl Lw {
                 let ex = lw.block(Some(3));
                 lw.cond_br(bounds_fail, ex, lp);
 
-                // Outer poll loop (`pre -> lp -> check_timeout [-> bk_lp -> bk_done] [-> timeout] -> lp | ex`).
+                // Outer poll loop (`pre -> lp -> check_timeout [-> timeout] -> lp | ex`, flat depth-1).
                 // Precedence preserved identically: FAIL > done > EXIT.
                 lw.s.m.set_block(lp);
                 let n = lw.s.m.phi(i32);
@@ -1332,9 +1331,10 @@ impl Lw {
                     lw.br(fail_exit);
                 }
 
-                // Phase 2: Poll `bar[state_idx]` until `gen != a_gen` with compact ramping
-                // 4..=32-step dependent LCG backoff. Every arrival and `safe_barrier_exit()`
-                // already advances `gen` atomically in its own CAS, so polling only observes `gen`.
+                // Phase 2 (Loop 2, flat depth-1): Poll `bar[state_idx]` until `gen != a_gen` with
+                // loop-free 8-step unrolled dependent LCG backoff. Every arrival and
+                // `safe_barrier_exit()` already advances `gen` atomically in its own CAS, so
+                // polling only observes `gen`.
                 lw.s.m.set_block(poll_lp);
                 let n = lw.s.m.phi(i32);
                 lw.s.m.add_incoming(n, z0, arr_won);
@@ -1880,6 +1880,27 @@ fn all_scalar_writes(d: &Decoded, uncond_writes: u128) -> u128 {
             }
         }
     }
+    if d.variant == rdna2::Variant::Sdwa && !d.inst.name.starts_with("V_CMPX_") {
+        let sdwa_ext = if d.enc.name == "ENC_VOP2"
+            && d.ienc.operands.iter().any(|o| o.output && o.ty == "OPR_VCC")
+        {
+            rdna2::encoding("VOP2_VOP_SDWA_SDST_ENC")
+        } else {
+            super::lower::ext_encoding(d)
+        };
+        if let Some(ext) = sdwa_ext {
+            if ext.field("SD").is_some()
+                && rdna2::field_value(ext, &d.words, "SD").unwrap_or(0) == 1
+            {
+                if let Some(sd) = rdna2::field_value(ext, &d.words, "SDST") {
+                    if sd <= 127 && sd != 125 {
+                        let n = 2u64.min(128 - sd);
+                        all |= (((1u128 << n) - 1) << sd) & !SCC_BIT;
+                    }
+                }
+            }
+        }
+    }
     if scc_reads_writes(d).1 {
         all |= SCC_BIT;
     }
@@ -2414,6 +2435,328 @@ pub(super) enum ComputePartnerPlan {
     Present(BTreeMap<usize, usize>),
 }
 
+/// Detailed Phase-2A analysis output pairing [`ComputePartnerPlan`] with any `S_CBRANCH_EXECZ`
+/// sync-diamond headers elided under `UCL_X64_SYNC_DIAMOND_ELIDE=1`.
+#[derive(Debug)]
+pub(super) struct ComputePartnerAnalysis {
+    pub plan: ComputePartnerPlan,
+    pub elided_execz: BTreeSet<usize>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_X64_SYNC_DIAMOND_ELIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) struct TestX64SyncDiamondElideGuard {
+    prev: Option<bool>,
+}
+
+#[cfg(test)]
+impl Drop for TestX64SyncDiamondElideGuard {
+    fn drop(&mut self) {
+        TEST_X64_SYNC_DIAMOND_ELIDE.with(|c| c.set(self.prev));
+    }
+}
+
+#[cfg(test)]
+pub(super) fn set_x64_sync_diamond_elide_for_test(on: bool) -> TestX64SyncDiamondElideGuard {
+    let prev = TEST_X64_SYNC_DIAMOND_ELIDE.with(|c| c.replace(Some(on)));
+    TestX64SyncDiamondElideGuard { prev }
+}
+
+/// Opt-in flag (`UCL_X64_SYNC_DIAMOND_ELIDE=1`/`true`/`on`, default OFF) enabling Phase-2A
+/// `S_CBRANCH_EXECZ` sync-diamond elision.
+pub(super) fn x64_sync_diamond_elide_wanted() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_X64_SYNC_DIAMOND_ELIDE.with(|c| c.get()) {
+        return v;
+    }
+    std::env::var("UCL_X64_SYNC_DIAMOND_ELIDE")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
+}
+
+fn dst64_mask_local(code: u64) -> Option<u128> {
+    if code <= 126 && code != 125 {
+        Some((3u128 << code) & !(1u128 << 125))
+    } else {
+        None
+    }
+}
+
+/// Conservative union of all non-`EXEC` scalar registers (`s0..s105`, `VCC`, `TTMP`, `M0`, `SCC`)
+/// potentially written by any instruction inside `region`, including SDWA `SD=1` `SDST` redirects,
+/// `V_READFIRSTLANE_B32`, and `V_READLANE_B32`.
+fn region_written_non_exec(cfg: &Cfg, region: &[bool]) -> u128 {
+    const EXEC_MASK: u128 = 3 << 126;
+    const NON_EXEC: u128 = !EXEC_MASK;
+    let mut written = 0u128;
+    for (b, &in_r) in region.iter().enumerate() {
+        if !in_r {
+            continue;
+        }
+        for &idx in &cfg.blocks[b].insts {
+            let d = &cfg.insts[idx];
+            let (_, uncond_w) = inst_sgpr_scc_rw(d);
+            written |= all_scalar_writes(d, uncond_w) & NON_EXEC;
+            if is_valu_mask_producer(d) {
+                match valu_mask_dst(d) {
+                    Some(dst) => written |= dst & NON_EXEC,
+                    None => written |= NON_EXEC,
+                }
+            }
+            if matches!(d.inst.name, "V_READFIRSTLANE_B32" | "V_READLANE_B32") {
+                match field(d, "VDST") {
+                    Some(vdst) if vdst <= 127 && vdst != 125 => written |= (1u128 << vdst) & NON_EXEC,
+                    Some(125) => {}
+                    _ => written |= NON_EXEC,
+                }
+            }
+        }
+    }
+    written
+}
+
+/// Proves that if `EXEC == 0` on entry to `start`, then `EXEC` stays `0` at every instruction in
+/// `region` (so entering `region` with `EXEC == 0` performs identical zero vector/memory effects).
+fn region_exec_stays_zero(cfg: &Cfg, start: usize, region: &[bool]) -> bool {
+    const EXEC_MASK: u128 = 3 << 126;
+    if !region[start] {
+        return true;
+    }
+    let nb = cfg.blocks.len();
+    let mut visited = vec![false; nb];
+    let mut in_zero = vec![0u128; nb];
+    visited[start] = true;
+    in_zero[start] = EXEC_MASK;
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (b, &in_r) in region.iter().enumerate() {
+            if !in_r || !visited[b] {
+                continue;
+            }
+            let mut z = in_zero[b];
+            for &idx in &cfg.blocks[b].insts {
+                let d = &cfg.insts[idx];
+                let n = d.inst.name;
+                let s0_zero = field(d, "SSRC0").is_some_and(|c| {
+                    c == 128
+                        || (c <= 126
+                            && c != 125
+                            && c % 2 == 0
+                            && (z & (3u128 << c)) == (3u128 << c))
+                });
+                let s1_zero = field(d, "SSRC1").is_some_and(|c| {
+                    c == 128
+                        || (c <= 126
+                            && c != 125
+                            && c % 2 == 0
+                            && (z & (3u128 << c)) == (3u128 << c))
+                });
+                match n {
+                    "S_MOV_B64" => {
+                        let Some(dm) = field(d, "SDST").and_then(dst64_mask_local) else {
+                            return false;
+                        };
+                        if (dm & EXEC_MASK) != 0 && !s0_zero {
+                            return false;
+                        }
+                        if s0_zero {
+                            z |= dm;
+                        } else {
+                            z &= !dm;
+                        }
+                    }
+                    "S_AND_B64" => {
+                        let Some(dm) = field(d, "SDST").and_then(dst64_mask_local) else {
+                            return false;
+                        };
+                        let out_zero = s0_zero || s1_zero;
+                        if (dm & EXEC_MASK) != 0 && !out_zero {
+                            return false;
+                        }
+                        if out_zero {
+                            z |= dm;
+                        } else {
+                            z &= !dm;
+                        }
+                    }
+                    "S_ANDN2_B64" => {
+                        let Some(dm) = field(d, "SDST").and_then(dst64_mask_local) else {
+                            return false;
+                        };
+                        if (dm & EXEC_MASK) != 0 && !s0_zero {
+                            return false;
+                        }
+                        if s0_zero {
+                            z |= dm;
+                        } else {
+                            z &= !dm;
+                        }
+                    }
+                    "S_OR_B64" | "S_XOR_B64" => {
+                        let Some(dm) = field(d, "SDST").and_then(dst64_mask_local) else {
+                            return false;
+                        };
+                        let out_zero = s0_zero && s1_zero;
+                        if (dm & EXEC_MASK) != 0 && !out_zero {
+                            return false;
+                        }
+                        if out_zero {
+                            z |= dm;
+                        } else {
+                            z &= !dm;
+                        }
+                    }
+                    "S_AND_SAVEEXEC_B64" => {
+                        let Some(dm) = field(d, "SDST").and_then(dst64_mask_local) else {
+                            return false;
+                        };
+                        z |= dm | EXEC_MASK;
+                    }
+                    "S_ANDN2_SAVEEXEC_B64" | "S_OR_SAVEEXEC_B64" | "S_XOR_SAVEEXEC_B64" => {
+                        let Some(dm) = field(d, "SDST").and_then(dst64_mask_local) else {
+                            return false;
+                        };
+                        if !s0_zero {
+                            return false;
+                        }
+                        z |= dm | EXEC_MASK;
+                    }
+                    _ if is_valu_mask_producer(d) => {
+                        let Some(dm) = valu_mask_dst(d) else {
+                            return false;
+                        };
+                        z |= dm;
+                    }
+                    _ => {
+                        let (_, uncond_w) = inst_sgpr_scc_rw(d);
+                        let all_w = all_scalar_writes(d, uncond_w);
+                        if (all_w & EXEC_MASK) != 0 {
+                            return false;
+                        }
+                        z &= !all_w;
+                        if matches!(n, "V_READFIRSTLANE_B32" | "V_READLANE_B32") {
+                            if let Some(vdst) = field(d, "VDST").filter(|&r| r <= 127 && r != 125) {
+                                if vdst >= 126 {
+                                    return false;
+                                }
+                                z &= !(1u128 << vdst);
+                            }
+                        }
+                    }
+                }
+            }
+            for succ in block_succs(&cfg.blocks[b].term) {
+                if !region[succ] {
+                    continue;
+                }
+                if !visited[succ] {
+                    visited[succ] = true;
+                    in_zero[succ] = z;
+                    changed = true;
+                } else {
+                    let nz = in_zero[succ] & z;
+                    if nz != in_zero[succ] {
+                        in_zero[succ] = nz;
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Phase-2A soundness predicate for eliding an `S_CBRANCH_EXECZ` skip-diamond around a
+/// cross-half sync region: returns `Some((body_entry, merge, region))` iff:
+/// - `b` terminates with `S_CBRANCH_EXECZ` whose true (skip) arm jumps directly to `ipdom[b] == Some(merge)`
+///   with `rpo_pos[merge] > rpo_pos[b]` and non-empty forward-acyclic body `region` starting at `body_entry`;
+/// - `region` contains at least one interior sync (`has_sync`), zero exits, zero loop headers,
+///   and zero `EXEC`-independent side-effect ops (`S_BARRIER`, `SMEM`, `S_SENDMSG*`, `S_TRAP`,
+///   `S_SETREG*`, `S_MOVRELD*`/`S_MOVRELSD*`, indirect/call/endpgm, `DS_PERMUTE_B32`);
+/// - `region_exec_stays_zero(cfg, body_entry, &region)` holds;
+/// - every non-`EXEC` scalar written in `region` is dead at `merge` (`(written & live_in[merge]) == 0`).
+#[allow(clippy::too_many_arguments)]
+fn execz_diamond_elidable(
+    cfg: &Cfg,
+    b: usize,
+    rpo_pos: &[usize],
+    ipdom: &[Option<usize>],
+    live_in: &[u128],
+    has_sync: &[bool],
+    is_exit: &[bool],
+    is_loop_header: &[bool],
+) -> Option<(usize, usize, Vec<bool>)> {
+    let Term::Cond(bi, t, f) = cfg.blocks[b].term else {
+        return None;
+    };
+    if cfg.insts[bi].inst.name != "S_CBRANCH_EXECZ" {
+        return None;
+    }
+    let merge = ipdom[b]?;
+    if t != merge || f == merge || rpo_pos[merge] == usize::MAX || rpo_pos[merge] <= rpo_pos[b] {
+        return None;
+    }
+    let body_entry = f;
+    let region = reach_stopping_at(cfg, body_entry, Some(merge), None);
+    if !region[body_entry] || region[b] {
+        return None;
+    }
+    let mut region_has_sync = false;
+    for (x, &in_r) in region.iter().enumerate() {
+        if !in_r {
+            continue;
+        }
+        if rpo_pos[x] == usize::MAX || rpo_pos[x] <= rpo_pos[b] || is_exit[x] || is_loop_header[x] {
+            return None;
+        }
+        if has_sync[x] {
+            region_has_sync = true;
+        }
+        for succ in block_succs(&cfg.blocks[x].term) {
+            if succ != merge && (!region[succ] || rpo_pos[succ] <= rpo_pos[x]) {
+                return None;
+            }
+        }
+        for &idx in &cfg.blocks[x].insts {
+            let d = &cfg.insts[idx];
+            let n = d.inst.name;
+            if n == "S_BARRIER"
+                || d.enc.name == "ENC_SMEM"
+                || n.starts_with("S_SENDMSG")
+                || n == "S_TRAP"
+                || n.starts_with("S_SETREG")
+                || n.starts_with("S_ENDPGM")
+                || n.starts_with("S_RFE")
+                || n.starts_with("S_SETPC")
+                || n.starts_with("S_SWAPPC")
+                || n.starts_with("S_CALL")
+                || n.starts_with("S_MOVRELD")
+                || n.starts_with("S_MOVRELSD")
+                || n == "DS_PERMUTE_B32"
+                || (d.inst.flags & rdna2::F_INDIRECT) != 0
+            {
+                return None;
+            }
+        }
+    }
+    if !region_has_sync {
+        return None;
+    }
+    if !region_exec_stays_zero(cfg, body_entry, &region) {
+        return None;
+    }
+    if (region_written_non_exec(cfg, &region) & live_in[merge]) != 0 {
+        return None;
+    }
+    Some((body_entry, merge, region))
+}
+
 /// Backward liveness of all scalar registers (`s0..s105`, `VCC`, `TTMP`, `M0`, `SCC`, `EXEC`)
 /// at basic-block entry for `cfg_compute_partner_present_safe`.
 ///
@@ -2688,6 +3031,31 @@ pub(super) fn cfg_compute_partner_present_safe(
     waterfall_seeds: &super::waterfall::WaterfallSeeds,
     spin: &SpinExchangeCtx<'_>,
 ) -> Option<ComputePartnerPlan> {
+    let analysis = analyze_compute_partner_present(
+        cfg,
+        cs,
+        waterfall_seeds,
+        spin,
+        x64_sync_diamond_elide_wanted(),
+    )?;
+    // Fail closed if the plan requires `S_CBRANCH_EXECZ` branch elision that the caller's CFG
+    // emitter does not apply (`ComputePartnerPlan::Present` carries loop-break targets only).
+    if !analysis.elided_execz.is_empty() {
+        return None;
+    }
+    Some(analysis.plan)
+}
+
+/// Phase-2A extended partner-present verifier returning both [`ComputePartnerPlan`] and the set
+/// of `S_CBRANCH_EXECZ` skip-diamond headers eligible for branch elision when
+/// `allow_execz_elide` (`UCL_X64_SYNC_DIAMOND_ELIDE=1`) is enabled.
+pub(super) fn analyze_compute_partner_present(
+    cfg: &Cfg,
+    cs: &CsInterface,
+    waterfall_seeds: &super::waterfall::WaterfallSeeds,
+    spin: &SpinExchangeCtx<'_>,
+    allow_execz_elide: bool,
+) -> Option<ComputePartnerAnalysis> {
     const VCC_MASK: u128 = 3 << 106;
     const TTMP_MASK: u128 = ((1u128 << 16) - 1) << 108;
     const SCC_BIT: u128 = 1 << 125;
@@ -2733,7 +3101,10 @@ pub(super) fn cfg_compute_partner_present_safe(
     if !scan.any_sync {
         // Zero interior `GROUP_SYNC` barriers or exchanges: no partner storage or early-exit
         // suppression needed (`Partner::Missing` preserves `compute_gate` `leave = true` + `live_exec`).
-        return Some(ComputePartnerPlan::NoSync);
+        return Some(ComputePartnerAnalysis {
+            plan: ComputePartnerPlan::NoSync,
+            elided_execz: BTreeSet::new(),
+        });
     }
     let has_dcache_inv = scan.has_dcache_inv;
     let ipdom = compute_postdominators(cfg);
@@ -2787,8 +3158,11 @@ pub(super) fn cfg_compute_partner_present_safe(
     let mut visited = vec![false; nb];
     let mut div_block = vec![false; nb];
     let mut cond_regions: Vec<Option<Vec<bool>>> = vec![None; nb];
-    visited[entry] = true;
-    in_taint[entry] = init_taint;
+    let mut elided_execz: BTreeSet<usize> = BTreeSet::new();
+    let mut is_loop_header = vec![false; nb];
+    for &(h, _) in &all_loops {
+        is_loop_header[h] = true;
+    }
 
     let step_block = |b: usize, mut taint: u128, in_div: bool| -> u128 {
         for &idx in &cfg.blocks[b].insts {
@@ -2913,41 +3287,103 @@ pub(super) fn cfg_compute_partner_present_safe(
         }
     };
 
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for &b in &cfg.rpo {
-            if !visited[b] {
-                continue;
-            }
-            let taint = step_block(b, in_taint[b], div_block[b]);
-            if let Term::Cond(bi, t, f) = cfg.blocks[b].term {
-                let bn = cfg.insts[bi].inst.name;
-                if term_is_divergent(bn, taint) {
-                    let region = cond_regions[b].get_or_insert_with(|| cond_region(b, t, f));
-                    for (x, &in_reg) in region.iter().enumerate() {
-                        if in_reg && !div_block[x] {
-                            div_block[x] = true;
+    let run_fixpoint = |in_taint: &mut Vec<u128>,
+                        visited: &mut Vec<bool>,
+                        div_block: &mut Vec<bool>,
+                        cond_regions: &mut Vec<Option<Vec<bool>>>,
+                        elided: &BTreeSet<usize>| {
+        in_taint.fill(0);
+        visited.fill(false);
+        div_block.fill(false);
+        visited[entry] = true;
+        in_taint[entry] = init_taint;
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &b in &cfg.rpo {
+                if !visited[b] {
+                    continue;
+                }
+                let taint = step_block(b, in_taint[b], div_block[b]);
+                if let Term::Cond(bi, t, f) = cfg.blocks[b].term {
+                    if elided.contains(&b) {
+                        // Elided `S_CBRANCH_EXECZ` jumps unconditionally to `body_entry` (`f`)
+                        // without marking its skip-diamond into `div_block`.
+                        let edge_taint = (taint & live_in[f])
+                            | if !single_console_wave { EXEC_MASK | VCC_MASK } else { 0 };
+                        if !visited[f] {
+                            visited[f] = true;
+                            in_taint[f] = edge_taint;
+                            changed = true;
+                        } else {
+                            let nt = in_taint[f] | edge_taint;
+                            if nt != in_taint[f] {
+                                in_taint[f] = nt;
+                                changed = true;
+                            }
+                        }
+                        continue;
+                    }
+                    let bn = cfg.insts[bi].inst.name;
+                    if term_is_divergent(bn, taint) {
+                        let region = cond_regions[b].get_or_insert_with(|| cond_region(b, t, f));
+                        for (x, &in_reg) in region.iter().enumerate() {
+                            if in_reg && !div_block[x] {
+                                div_block[x] = true;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                for succ in block_succs(&cfg.blocks[b].term) {
+                    let edge_taint = (taint & live_in[succ])
+                        | if !single_console_wave { EXEC_MASK | VCC_MASK } else { 0 };
+                    if !visited[succ] {
+                        visited[succ] = true;
+                        in_taint[succ] = edge_taint;
+                        changed = true;
+                    } else {
+                        let nt = in_taint[succ] | edge_taint;
+                        if nt != in_taint[succ] {
+                            in_taint[succ] = nt;
                             changed = true;
                         }
                     }
                 }
             }
-            for succ in block_succs(&cfg.blocks[b].term) {
-                let edge_taint = (taint & live_in[succ])
-                    | if !single_console_wave { EXEC_MASK | VCC_MASK } else { 0 };
-                if !visited[succ] {
-                    visited[succ] = true;
-                    in_taint[succ] = edge_taint;
-                    changed = true;
-                } else {
-                    let nt = in_taint[succ] | edge_taint;
-                    if nt != in_taint[succ] {
-                        in_taint[succ] = nt;
-                        changed = true;
-                    }
+        }
+    };
+
+    run_fixpoint(&mut in_taint, &mut visited, &mut div_block, &mut cond_regions, &elided_execz);
+
+    if allow_execz_elide {
+        for &b in &cfg.rpo {
+            if !visited[b] || div_block[b] {
+                continue;
+            }
+            if let Some((_body_entry, merge, region)) = execz_diamond_elidable(
+                cfg,
+                b,
+                &rpo_pos,
+                &ipdom,
+                &live_in,
+                &scan.has_sync,
+                &scan.is_exit,
+                &is_loop_header,
+            ) {
+                // Never elide an `S_CBRANCH_EXECZ` whose skip target crosses out of a containing loop.
+                let crosses_loop = all_loops.iter().any(|(_, loop_body)| {
+                    loop_body[b]
+                        && (!loop_body[merge]
+                            || region.iter().enumerate().any(|(x, &in_r)| in_r && !loop_body[x]))
+                });
+                if !crosses_loop {
+                    elided_execz.insert(b);
                 }
             }
+        }
+        if !elided_execz.is_empty() {
+            run_fixpoint(&mut in_taint, &mut visited, &mut div_block, &mut cond_regions, &elided_execz);
         }
     }
 
@@ -2987,7 +3423,7 @@ pub(super) fn cfg_compute_partner_present_safe(
         }
 
         for &b in &cfg.rpo {
-            if !visited[b] {
+            if !visited[b] || elided_execz.contains(&b) {
                 continue;
             }
             let taint = block_end_taint[b];
@@ -3070,7 +3506,10 @@ pub(super) fn cfg_compute_partner_present_safe(
                 continue;
             }
         }
-        return Some(ComputePartnerPlan::Present(break_targets));
+        return Some(ComputePartnerAnalysis {
+            plan: ComputePartnerPlan::Present(break_targets),
+            elided_execz,
+        });
     }
 }
 
@@ -4140,6 +4579,96 @@ pub(super) fn plan_linearize(
                     }
                 }
             }
+        }
+    }
+
+    // Phase-2A opt-in (`UCL_X64_SYNC_DIAMOND_ELIDE=1`, default OFF): promote a top-level
+    // single-block `S_CBRANCH_EXECZ` sync-diamond immediately following an `always_run` block to
+    // `always_run = true` so `emit_dm_dag_items` skips `cur_blk == body` / `block_guard` selects.
+    if x64_sync_diamond_elide_wanted() && exits.len() == 1 {
+        let can_reach_exit = compute_can_reach_exit(cfg);
+        if cfg.rpo.iter().all(|&b| can_reach_exit[b]) {
+            let ipdom = compute_postdominators(cfg);
+            let live_in = compute_sgpr_scc_liveness(cfg);
+            let is_exit_blk: Vec<bool> = (0..nb)
+                .map(|b| matches!(cfg.blocks[b].term, Term::End))
+                .collect();
+            let is_hdr_blk: Vec<bool> = (0..nb).map(|b| cfg.headers.contains(&b)).collect();
+            for idx in 0..items.len().saturating_sub(1) {
+                let (pred_b, body_b) = match (&items[idx], &items[idx + 1]) {
+                    (
+                        DirectMeshDagItem::Block { b, always_run: true, .. },
+                        DirectMeshDagItem::Block { b: body, has_sync: true, always_run: false },
+                    ) => (*b, *body),
+                    _ => continue,
+                };
+                if cfg.blocks[body_b].preds.len() != 1 || cfg.blocks[body_b].preds[0] != pred_b {
+                    continue;
+                }
+                let Term::Cond(_, merge, f) = cfg.blocks[pred_b].term else {
+                    continue;
+                };
+                if f != body_b || !matches!(cfg.blocks[body_b].term, Term::Jump(m) if m == merge) {
+                    continue;
+                }
+                if let Some((body_entry, m, _)) = execz_diamond_elidable(
+                    cfg,
+                    pred_b,
+                    &rpo_pos,
+                    &ipdom,
+                    &live_in,
+                    &block_has_sync,
+                    &is_exit_blk,
+                    &is_hdr_blk,
+                ) {
+                    if body_entry == body_b && m == merge {
+                        if let DirectMeshDagItem::Block { always_run, .. } = &mut items[idx + 1] {
+                            *always_run = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Phase-2B soundness guard: reject `S_SETREG*` and non-NOP `S_SENDMSG` inside any
+    // non-`always_run` `has_sync` block (and any `has_sync` block inside a `SyncLoop`, where
+    // `emit_dm_dag_items` sets `force_guarded = true`) because `block_guard` does not predicate
+    // scalar hardware-register or message side effects.
+    let has_unsafe_guarded_sync_op = |b: usize| -> bool {
+        cfg.blocks[b].insts.iter().any(|&idx| {
+            let d = &cfg.insts[idx];
+            let n = d.inst.name;
+            if n.starts_with("S_SETREG") {
+                return true;
+            }
+            if n == "S_SENDMSG" {
+                let msg = rdna2::field_value(d.enc, &d.words, "SIMM16").unwrap_or(0) & 0xF;
+                return match barrier_mode {
+                    LinearizeBarrierMode::Linearize => msg != 0,
+                    LinearizeBarrierMode::Reject | LinearizeBarrierMode::Elide => !matches!(msg, 0 | 9),
+                };
+            }
+            n.starts_with("S_SENDMSG")
+        })
+    };
+    for item in &items {
+        match item {
+            DirectMeshDagItem::Block { b, has_sync: true, always_run: false } => {
+                if has_unsafe_guarded_sync_op(*b) {
+                    return None;
+                }
+            }
+            DirectMeshDagItem::SyncLoop { body_items, .. } => {
+                for bi in body_items {
+                    if let DirectMeshDagItem::Block { b, has_sync: true, .. } = bi {
+                        if has_unsafe_guarded_sync_op(*b) {
+                            return None;
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -5977,12 +6506,12 @@ mod uniform_barrier_sync_tests {
                 "safe_barrier_sync/exit must emit single-word packed CAS for arrival, timeout withdrawal, and exit:\n{dis}"
             );
             assert!(
-                main_body.contains("4194304"),
-                "safe_barrier_sync must use 1<<22 (4194304) poll timeout budget:\n{dis}"
+                main_body.contains("16777216"),
+                "safe_barrier_sync must use 1<<24 (16777216) poll timeout budget:\n{dis}"
             );
             assert!(
                 main_body.contains("1664525") && main_body.contains("1013904223"),
-                "safe_barrier_sync ramping LCG backoff must survive Module::optimize():\n{dis}"
+                "safe_barrier_sync loop-free LCG backoff must survive Module::optimize():\n{dis}"
             );
             assert!(
                 main_body.lines().any(|l| l.contains("icmp uge i32 ") && l.ends_with(", 256")),
@@ -6435,8 +6964,8 @@ mod uniform_barrier_sync_tests {
                     && main_body.contains("mul i32 ")
                     && main_body.contains("1664525")
                     && main_body.contains("1013904223")
-                    && main_body.contains("4194304"),
-                "ramping LCG backoff + 1<<22 budget must survive Module::optimize():\n{dis}"
+                    && main_body.contains("16777216"),
+                "loop-free 8-step LCG backoff + 1<<24 budget must survive Module::optimize():\n{dis}"
             );
         }
 
@@ -6815,7 +7344,7 @@ mod uniform_barrier_sync_tests {
             cmpxchg_count: usize,
             lcg_muls: usize,
             lcg_adds: usize,
-            has_budget_4m: bool,
+            has_budget_16m: bool,
         }
         let analyze_module = |m: &super::super::module::Module| -> LoopStats {
             use super::super::module::{BinOp, Block, InstInfo, Value};
@@ -6916,7 +7445,7 @@ mod uniform_barrier_sync_tests {
             let mut cmpxchg_count = 0usize;
             let mut lcg_muls = 0usize;
             let mut lcg_adds = 0usize;
-            let mut has_budget_4m = false;
+            let mut has_budget_16m = false;
             for &b in &order {
                 for &inst in m.block_insts(Block(b as u32)) {
                     match m.inst_info(inst) {
@@ -6925,8 +7454,8 @@ mod uniform_barrier_sync_tests {
                         }
                         InstInfo::Other(ops) => {
                             for v in ops {
-                                if m.const_u64(v) == Some(1 << 22) {
-                                    has_budget_4m = true;
+                                if m.const_u64(v) == Some(1 << 24) {
+                                    has_budget_16m = true;
                                 }
                             }
                         }
@@ -6956,13 +7485,13 @@ mod uniform_barrier_sync_tests {
                 cmpxchg_count,
                 lcg_muls,
                 lcg_adds,
-                has_budget_4m,
+                has_budget_16m,
             }
         };
 
-        // (a) `spin_exchange`: compact bounded inner backoff self-loop (`bk_lp`, `self_loops == 1`)
-        //     inside the outer poll loop (`unique_headers == 2`, `max_loop_depth == 2`), 11 BBs
-        //     total, 1 LCG step in `bk_lp`, and `POLL_TIMEOUT_BUDGET == 1 << 22` (~735 ms).
+        // (a) `spin_exchange`: loop-free 8-step straight-line LCG backoff (`self_loops == 0`),
+        //     flat depth-1 outer poll loop ONLY (`unique_headers == 1`, `max_loop_depth == 1`),
+        //     9 BBs total (0 backoff BBs), 8 LCG steps, and `POLL_TIMEOUT_BUDGET == 1 << 24` (~735 ms).
         let cs64 = CsInterface {
             threads: [64, 1, 1],
             tid_components: 1,
@@ -6985,8 +7514,8 @@ mod uniform_barrier_sync_tests {
         let after_spin_bb = lw_spin.s.m.block_count();
         assert_eq!(
             after_spin_bb - before_spin_bb,
-            11,
-            "spin_exchange must emit 5 guarded(first) BBs + 2 backoff BBs + guarded(go) + join_first + cont (11 total)"
+            9,
+            "spin_exchange must emit 5 guarded(first) BBs + 0 backoff BBs + guarded(go) + join_first + cont (9 total)"
         );
         let off = lw_spin.shlc(tid, 2);
         lw_spin.s.raw_store(mem, off, &[got]);
@@ -6999,35 +7528,42 @@ mod uniform_barrier_sync_tests {
         lw_spin.s.m.optimize();
         let spin_stats = analyze_module(&lw_spin.s.m);
         assert_eq!(
-            spin_stats.self_loops, 1,
-            "spin_exchange must emit 1 compact bounded bk_lp self-loop (got {})",
+            spin_stats.self_loops, 0,
+            "spin_exchange must emit 0 self-loops (loop-free straight-line backoff, got {})",
             spin_stats.self_loops
         );
         assert_eq!(
-            spin_stats.unique_headers, 2,
-            "spin_exchange must emit outer poll loop + inner bk_lp header (got {})",
+            spin_stats.unique_headers, 1,
+            "spin_exchange must emit only the flat outer poll loop header (got {})",
             spin_stats.unique_headers
         );
         assert_eq!(
-            spin_stats.max_loop_depth, 2,
-            "spin_exchange must keep max loop depth 2 (poll + bk_lp, got {})",
+            spin_stats.max_loop_depth, 1,
+            "spin_exchange must keep max loop depth 1 (flat outer poll loop only, got {})",
             spin_stats.max_loop_depth
         );
-        assert_eq!(spin_stats.lcg_muls, 1, "emit_poll_backoff loop must emit 1 LCG multiply");
-        assert_eq!(spin_stats.lcg_adds, 1, "emit_poll_backoff loop must emit 1 LCG add");
-        assert!(spin_stats.has_budget_4m, "spin_exchange must use POLL_TIMEOUT_BUDGET = 1<<22");
+        assert_eq!(
+            spin_stats.lcg_muls,
+            super::POLL_BACKOFF_STEPS as usize,
+            "loop-free emit_poll_backoff must emit 8 LCG multiplies"
+        );
+        assert_eq!(
+            spin_stats.lcg_adds,
+            super::POLL_BACKOFF_STEPS as usize,
+            "loop-free emit_poll_backoff must emit 8 LCG adds"
+        );
+        assert!(spin_stats.has_budget_16m, "spin_exchange must use POLL_TIMEOUT_BUDGET = 1<<24");
         assert!(
-            spin_stats.reachable_blocks <= 18,
-            "spin_exchange shader with bounded backoff loop must stay compact (got {} BBs)",
+            spin_stats.reachable_blocks <= 16,
+            "spin_exchange shader with loop-free backoff must stay compact (got {} BBs)",
             spin_stats.reachable_blocks
         );
         let k_spin = lw_spin.finish([64, 1, 1], 32).expect("finish spin_exchange test");
-        validate::validate(&k_spin.dxil).expect("validate spin_exchange with ramping backoff");
+        validate::validate(&k_spin.dxil).expect("validate spin_exchange with loop-free backoff");
 
-        // (b) `safe_barrier_sync` with `xdead_target()`: 12-BB `guarded(go)` core (including
-        //     `bk_lp`/`bk_done`), 5 loop headers (`arr_lp`, `poll_lp`, `bk_lp`, `to_lp`,
-        //     `safe_barrier_exit`), 3 total `cmpxchg`s (arrival CAS exhaustion delegates
-        //     `dec_alive` to `tail` via `ok = 2`).
+        // (b) `safe_barrier_sync` with `xdead_target()`: 10-BB `guarded(go)` core (0 backoff BBs),
+        //     4 flat depth-1 loop headers (`arr_lp`, `poll_lp`, `to_lp`, `safe_barrier_exit`),
+        //     3 total `cmpxchg`s (arrival CAS exhaustion delegates `dec_alive` to `tail` via `ok = 2`).
         let bar_bytes = encode("S_BARRIER", "ENC_SOPP", &[], None).unwrap();
         let bar_dec = crate::gpu::rdna2::decode(&bar_bytes, 0).expect("decode S_BARRIER");
         let bar_leaders: std::collections::BTreeSet<u64> = std::iter::once(0u64).collect();
@@ -7056,8 +7592,8 @@ mod uniform_barrier_sync_tests {
         let after_bar_bb = lw_bar.s.m.block_count();
         assert_eq!(
             after_bar_bb - before_bar_bb,
-            14,
-            "safe_barrier_sync with xdead_target must emit 12 guarded(go) BBs + join + cont (14 total)"
+            12,
+            "safe_barrier_sync with xdead_target must emit 10 guarded(go) BBs + join + cont (12 total, 0 backoff BBs)"
         );
         let mem_b = lw_bar.mems[0];
         let off_b = lw_bar.shlc(tid_b, 2);
@@ -7071,13 +7607,13 @@ mod uniform_barrier_sync_tests {
         lw_bar.s.m.optimize();
         let bar_stats = analyze_module(&lw_bar.s.m);
         assert_eq!(
-            bar_stats.max_loop_depth, 2,
-            "safe_barrier_sync + safe_barrier_exit must keep max loop depth 2 (poll + bk_lp, got {})",
+            bar_stats.max_loop_depth, 1,
+            "safe_barrier_sync + safe_barrier_exit must keep flat max loop depth 1 (0 inner backoff loops, got {})",
             bar_stats.max_loop_depth
         );
         assert_eq!(
-            bar_stats.unique_headers, 5,
-            "safe_barrier_sync (arr_lp, poll_lp, bk_lp, to_lp) + safe_barrier_exit must have 5 headers (got {})",
+            bar_stats.unique_headers, 4,
+            "safe_barrier_sync (arr_lp, poll_lp, to_lp) + safe_barrier_exit must have 4 headers (got {})",
             bar_stats.unique_headers
         );
         assert_eq!(
@@ -7085,14 +7621,22 @@ mod uniform_barrier_sync_tests {
             "xdead_target path must omit inline arr_fail dec_alive CAS (expected 3 cmpxchg, got {})",
             bar_stats.cmpxchg_count
         );
-        assert_eq!(bar_stats.lcg_muls, 1, "safe_barrier_sync backoff loop must emit 1 LCG multiply");
-        assert_eq!(bar_stats.lcg_adds, 1, "safe_barrier_sync backoff loop must emit 1 LCG add");
-        assert!(bar_stats.has_budget_4m, "safe_barrier_sync must use POLL_TIMEOUT_BUDGET = 1<<22");
+        assert_eq!(
+            bar_stats.lcg_muls,
+            super::POLL_BACKOFF_STEPS as usize,
+            "safe_barrier_sync loop-free backoff must emit 8 LCG multiplies"
+        );
+        assert_eq!(
+            bar_stats.lcg_adds,
+            super::POLL_BACKOFF_STEPS as usize,
+            "safe_barrier_sync loop-free backoff must emit 8 LCG adds"
+        );
+        assert!(bar_stats.has_budget_16m, "safe_barrier_sync must use POLL_TIMEOUT_BUDGET = 1<<24");
         let k_bar = lw_bar.finish([128, 1, 1], 32).expect("finish safe_barrier_sync xdead test");
-        validate::validate(&k_bar.dxil).expect("validate safe_barrier_sync with xdead");
+        validate::validate(&k_bar.dxil).expect("validate safe_barrier_sync with loop-free backoff");
 
         // (c) `safe_barrier_sync` without `xdead_target()`: retains inline `dec_alive` in `arr_fail`
-        //     for standalone harnesses while keeping max loop depth 2.
+        //     for standalone harnesses while keeping flat max loop depth 1.
         let mut lw_nox = super::super::lower::Lw::new(
             std::slice::from_ref(&bar_dec),
             &bar_leaders,
@@ -7115,8 +7659,8 @@ mod uniform_barrier_sync_tests {
         lw_nox.s.m.optimize();
         let nox_stats = analyze_module(&lw_nox.s.m);
         assert_eq!(
-            nox_stats.max_loop_depth, 2,
-            "safe_barrier_sync without xdead_target must keep max loop depth 2 (got {})",
+            nox_stats.max_loop_depth, 1,
+            "safe_barrier_sync without xdead_target must keep flat max loop depth 1 (got {})",
             nox_stats.max_loop_depth
         );
         assert_eq!(
@@ -7896,21 +8440,20 @@ mod uniform_barrier_sync_tests {
 
         let ins = |n: &str, e: &str, f: &[(&str, u64)]| encode(n, e, f, None).unwrap();
 
-        // 1. Spin timeout budget & TGSM backoff calibration:
-        //    `POLL_TIMEOUT_BUDGET = 1 << 22` with `4..=32` ramping delay produces ~134.2M LCG steps
-        //    (4x more total work than `1 << 23` x 4 = 33.55M steps -> restores ~735 ms timeout) and
-        //    an 8x steady-state LCG-to-atomic ratio (`32 / 4`) cutting TGSM atomic contention ~6-8x.
-        assert_eq!(super::POLL_TIMEOUT_BUDGET, 1 << 22);
-        assert_eq!(super::POLL_BACKOFF_MIN_DELAY, 4);
-        assert_eq!(super::POLL_BACKOFF_MAX_DELAY, 32);
+        // 1. Spin timeout budget & loop-free TGSM backoff calibration:
+        //    `POLL_TIMEOUT_BUDGET = 1 << 24` with 8 straight-line unrolled LCG steps produces
+        //    134,217,728 LCG steps (~735 ms on Ampere, >= 100M steps) with 0 inner self-loops
+        //    and cuts TGSM atomic polling rate in half vs 4-step backoff.
+        assert_eq!(super::POLL_TIMEOUT_BUDGET, 1 << 24);
+        assert_eq!(super::POLL_BACKOFF_STEPS, 8);
         let total_steps = super::poll_timeout_total_lcg_steps();
         assert_eq!(
-            total_steps, 134_191_744,
-            "expected exact 134,191,744 cumulative LCG steps across 4..=32 ramp + 1<<22 budget"
+            total_steps, 134_217_728,
+            "expected exact 134,217,728 cumulative LCG steps across 8-step unrolled backoff + 1<<24 budget"
         );
         assert!(
-            total_steps >= 4 * ((1u64 << 23) * 4) - 100_000,
-            "restored backoff budget must provide ~4x work over 4-step straight-line (got {total_steps})"
+            total_steps >= 100_000_000,
+            "loop-free backoff budget must preserve >= 100M total LCG steps (~735 ms timeout, got {total_steps})"
         );
 
         // 2. `compute_sgpr_scc_liveness` preserves `SCC` (bit 125) on SDWA `S0=1/VSRC0=253` and
@@ -8028,6 +8571,382 @@ mod uniform_barrier_sync_tests {
         assert!(
             inv_scan.has_sync[target_b],
             "DS_WRITE_B32 at invalidated extra_break_preds target must fail closed with has_sync=true"
+        );
+    }
+
+    #[test]
+    fn sdwa_sd1_sdst_taints_scalar_write_in_all_uniformity_verifiers() {
+        use std::collections::BTreeMap;
+
+        let ins = |n: &str, e: &str, f: &[(&str, u64)]| encode(n, e, f, None).unwrap();
+
+        // 1. Direct unit check on `all_scalar_writes`:
+        //    - `V_CMP_EQ_U32` SDWA `SD=1, SDST=10` writes `s[10:11]` (`3u128 << 10`).
+        //    - `SD=1, SDST=125` (NULL) must NOT taint `SCC` (bit 125).
+        //    - `SD=0, SDST=10` writes `VCC` (`3u128 << 106`) and must NOT taint `s[10:11]`.
+        let sd1_s10 = ins(
+            "V_CMP_EQ_U32",
+            "VOPC_VOP_SDWA_SDST_ENC",
+            &[("SRC0", 0xF9), ("VSRC0", 0), ("VSRC1", 1), ("SRC0_SEL", 6), ("SRC1_SEL", 6), ("SD", 1), ("SDST", 10)],
+        );
+        let d_s10 = crate::gpu::rdna2::decode(&sd1_s10, 0).expect("decode sd1 s10");
+        let (_, uw_s10) = super::inst_sgpr_scc_rw(&d_s10);
+        let aw_s10 = super::all_scalar_writes(&d_s10, uw_s10);
+        assert_eq!(
+            aw_s10 & (3u128 << 10),
+            3u128 << 10,
+            "SDWA SD=1 SDST=10 must taint both s10 and s11 in all_scalar_writes (got {aw_s10:#034x})"
+        );
+
+        let sd1_null = ins(
+            "V_CMP_EQ_U32",
+            "VOPC_VOP_SDWA_SDST_ENC",
+            &[("SRC0", 0xF9), ("VSRC0", 0), ("VSRC1", 1), ("SRC0_SEL", 6), ("SRC1_SEL", 6), ("SD", 1), ("SDST", 125)],
+        );
+        let d_null = crate::gpu::rdna2::decode(&sd1_null, 0).expect("decode sd1 null");
+        let (_, uw_null) = super::inst_sgpr_scc_rw(&d_null);
+        let aw_null = super::all_scalar_writes(&d_null, uw_null);
+        assert_eq!(aw_null & (1u128 << 125), 0, "SDWA SD=1 SDST=125 (NULL) must not set SCC bit");
+
+        let sd0_s10 = ins(
+            "V_CMP_EQ_U32",
+            "VOPC_VOP_SDWA_SDST_ENC",
+            &[("SRC0", 0xF9), ("VSRC0", 0), ("VSRC1", 1), ("SRC0_SEL", 6), ("SRC1_SEL", 6), ("SD", 0), ("SDST", 10)],
+        );
+        let d_sd0 = crate::gpu::rdna2::decode(&sd0_s10, 0).expect("decode sd0 s10");
+        let (_, uw_sd0) = super::inst_sgpr_scc_rw(&d_sd0);
+        let aw_sd0 = super::all_scalar_writes(&d_sd0, uw_sd0);
+        assert_eq!(aw_sd0 & (3u128 << 10), 0, "SDWA SD=0 must not taint SDST=10");
+        assert_eq!(aw_sd0 & (3u128 << 106), 3u128 << 106, "SDWA SD=0 must write VCC");
+
+        // 2. End-to-end uniformity verifier regression (128t multi-wave):
+        //    `s10 = 0; v_cmp_eq_u32_sdwa SD=1, SDST=10, v0, v1; s_cmp_eq s10, 0; s_cbranch_scc0 +1; s_barrier; s_endpgm`
+        //    Previously all multi-wave uniformity verifiers left `s10` untainted and falsely accepted!
+        let code = [
+            ins("S_MOV_B32", "ENC_SOP1", &[("SDST", 10), ("SSRC0", 128)]),
+            sd1_s10,
+            ins("S_CMP_EQ_U32", "ENC_SOPC", &[("SSRC0", 10), ("SSRC1", 128)]),
+            ins("S_CBRANCH_SCC0", "ENC_SOPP", &[("SIMM16", 1)]),
+            ins("S_BARRIER", "ENC_SOPP", &[]),
+            ins("S_ENDPGM", "ENC_SOPP", &[]),
+        ]
+        .concat();
+        let cfg = super::super::cfg::Cfg::build(&code).expect("sdwa taint cfg");
+        let cs128 = CsInterface {
+            threads: [128, 1, 1],
+            tid_components: 1,
+            ..Default::default()
+        };
+        let empty_wl = BTreeMap::new();
+        let empty_be = BTreeMap::new();
+        let spin_ctx = super::SpinExchangeCtx {
+            uses_spin: true,
+            track_global_order: false,
+            whole_live: &empty_wl,
+            batch_end: &empty_be,
+        };
+        let empty_seeds: super::super::waterfall::WaterfallSeeds = Default::default();
+        assert!(
+            super::cfg_compute_partner_present_safe(&cfg, &cs128, &empty_seeds, &spin_ctx).is_none(),
+            "SDWA SD=1 SDST=10 must taint s10 and fail closed in cfg_compute_partner_present_safe"
+        );
+        assert!(
+            !super::cfg_barriers_are_workgroup_uniform(&cfg, &cs128, &empty_seeds, &spin_ctx),
+            "SDWA SD=1 SDST=10 must taint s10 and fail closed in cfg_barriers_are_workgroup_uniform"
+        );
+        assert!(
+            !super::cfg_direct_mesh_sync_uniform(&cfg, 128, true, true, false, &empty_seeds, &spin_ctx),
+            "SDWA SD=1 SDST=10 must taint s10 and fail closed in cfg_direct_mesh_sync_uniform"
+        );
+    }
+
+    #[test]
+    fn x64_sync_diamond_elide_opt_in_elides_execz_sync_diamond_and_rejects_unsafe_cases() {
+        use std::collections::BTreeMap;
+
+        let ins = |n: &str, e: &str, f: &[(&str, u64)]| encode(n, e, f, None).unwrap();
+
+        // Flag defaults to OFF when unset (or forced off).
+        if std::env::var_os("UCL_X64_SYNC_DIAMOND_ELIDE").is_none() {
+            assert!(!super::x64_sync_diamond_elide_wanted(), "UCL_X64_SYNC_DIAMOND_ELIDE must default OFF");
+        }
+
+        let cs128 = CsInterface {
+            threads: [128, 1, 1],
+            tid_components: 1,
+            ..Default::default()
+        };
+        let empty_wl = BTreeMap::new();
+        let empty_be = BTreeMap::new();
+        let spin_ctx = super::SpinExchangeCtx {
+            uses_spin: true,
+            track_global_order: false,
+            whole_live: &empty_wl,
+            batch_end: &empty_be,
+        };
+        let empty_seeds: super::super::waterfall::WaterfallSeeds = Default::default();
+
+        let build_execz_diamond = |body: Vec<u8>, merge: Vec<u8>| -> Vec<u8> {
+            assert_eq!(body.len() % 4, 0);
+            [
+                ins("V_CMP_LT_U32", "ENC_VOPC", &[("SRC0", 192), ("VSRC1", 0)]),
+                ins("S_AND_SAVEEXEC_B64", "ENC_SOP1", &[("SDST", 10), ("SSRC0", 106)]),
+                ins("S_CBRANCH_EXECZ", "ENC_SOPP", &[("SIMM16", (body.len() / 4) as u64)]),
+                body,
+                merge,
+                ins("S_ENDPGM", "ENC_SOPP", &[]),
+            ]
+            .concat()
+        };
+
+        // Positive case: `S_CBRANCH_EXECZ` skips `V_READLANE_B32 s12, v0, 35; V_ADD_NC_U32 v2, s12, v0`
+        // where `s12` is dead at `merge` (merge restores `EXEC` and stores `v2`).
+        let safe_body = [
+            ins("V_READLANE_B32", "ENC_VOP3", &[("VDST", 12), ("SRC0", 256), ("SRC1", 163)]),
+            ins("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 2), ("SRC0", 12), ("VSRC1", 0)]),
+        ]
+        .concat();
+        let safe_merge = [
+            ins("S_MOV_B64", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 10)]),
+            ins("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 6), ("SRC0", 130), ("VSRC1", 0)]),
+            ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 7), ("SRC0", 128)]),
+            ins("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 6), ("DATA", 2), ("SADDR", 125)]),
+        ]
+        .concat();
+        let safe_code = build_execz_diamond(safe_body, safe_merge.clone());
+        let safe_cfg = super::super::cfg::Cfg::build(&safe_code).expect("safe execz cfg");
+        let b0 = safe_cfg.rpo[0];
+        assert!(
+            super::analyze_compute_partner_present(&safe_cfg, &cs128, &empty_seeds, &spin_ctx, false).is_none(),
+            "with elision OFF, S_CBRANCH_EXECZ around V_READLANE must fail closed"
+        );
+        let elided = super::analyze_compute_partner_present(&safe_cfg, &cs128, &empty_seeds, &spin_ctx, true)
+            .expect("with elision ON, safe S_CBRANCH_EXECZ sync-diamond must qualify");
+        assert!(
+            elided.elided_execz.contains(&b0),
+            "elided_execz must record the S_CBRANCH_EXECZ header block {b0}: {:?}",
+            elided.elided_execz
+        );
+
+        // Linearizer integration: when `UCL_X64_SYNC_DIAMOND_ELIDE=1`, single-block `always_run`
+        // `S_CBRANCH_EXECZ` sync-diamond promotes its sync body to `always_run == true` (zero
+        // `block_guard` selects), and translates + validates cleanly.
+        {
+            let _off = super::set_x64_sync_diamond_elide_for_test(false);
+            let items_off = super::plan_linearize(
+                &safe_cfg,
+                128,
+                true,
+                true,
+                super::LinearizeBarrierMode::Linearize,
+                0,
+                &empty_seeds,
+                &spin_ctx,
+            )
+            .expect("linearize safe execz off");
+            assert!(
+                items_off.iter().any(|it| matches!(it, super::DirectMeshDagItem::Block { has_sync: true, always_run: false, .. })),
+                "with UCL_X64_SYNC_DIAMOND_ELIDE=0, sync body must stay guarded (always_run=false): {items_off:?}"
+            );
+        }
+        {
+            let _on = super::set_x64_sync_diamond_elide_for_test(true);
+            let _lin = recomp::emit::set_x64_compute_linearize_for_test(true);
+            let items_on = super::plan_linearize(
+                &safe_cfg,
+                128,
+                true,
+                true,
+                super::LinearizeBarrierMode::Linearize,
+                0,
+                &empty_seeds,
+                &spin_ctx,
+            )
+            .expect("linearize safe execz on");
+            assert!(
+                items_on.iter().any(|it| matches!(it, super::DirectMeshDagItem::Block { has_sync: true, always_run: true, .. })),
+                "with UCL_X64_SYNC_DIAMOND_ELIDE=1, elidable sync body must promote to always_run=true: {items_on:?}"
+            );
+            let k = kernel::translate_compute(&safe_code, split_opts(), &cs128)
+                .expect("translate elided execz sync-diamond");
+            validate::validate(&k.dxil).expect("validate elided execz sync-diamond");
+        }
+
+        // Negative 1: `s12` written by `V_READLANE_B32` inside diamond IS live at `merge` -> reject.
+        let live_merge = [
+            ins("S_MOV_B64", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 10)]),
+            ins("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 2), ("SRC0", 12), ("VSRC1", 0)]),
+        ]
+        .concat();
+        let live_code = build_execz_diamond(
+            ins("V_READLANE_B32", "ENC_VOP3", &[("VDST", 12), ("SRC0", 256), ("SRC1", 163)]),
+            live_merge,
+        );
+        let live_cfg = super::super::cfg::Cfg::build(&live_code).expect("live s12 cfg");
+        assert!(
+            super::analyze_compute_partner_present(&live_cfg, &cs128, &empty_seeds, &spin_ctx, true).is_none(),
+            "live non-EXEC SGPR written inside EXECZ diamond must fail closed"
+        );
+
+        // Negative 2: `S_BARRIER` inside diamond -> reject.
+        let bar_code = build_execz_diamond(ins("S_BARRIER", "ENC_SOPP", &[]), safe_merge.clone());
+        let bar_cfg = super::super::cfg::Cfg::build(&bar_code).expect("bar diamond cfg");
+        assert!(
+            super::analyze_compute_partner_present(&bar_cfg, &cs128, &empty_seeds, &spin_ctx, true).is_none(),
+            "S_BARRIER inside EXECZ diamond must fail closed"
+        );
+
+        // Negative 3: unguarded `SMEM` (`S_LOAD_DWORD`) inside diamond -> reject.
+        let smem_body = [
+            ins("S_LOAD_DWORD", "ENC_SMEM", &[("SDATA", 14), ("SBASE", 0), ("OFFSET", 16), ("SOFFSET", 125)]),
+            ins("V_READLANE_B32", "ENC_VOP3", &[("VDST", 12), ("SRC0", 256), ("SRC1", 163)]),
+        ]
+        .concat();
+        let smem_code = build_execz_diamond(smem_body, safe_merge.clone());
+        let smem_cfg = super::super::cfg::Cfg::build(&smem_code).expect("smem diamond cfg");
+        assert!(
+            super::analyze_compute_partner_present(&smem_cfg, &cs128, &empty_seeds, &spin_ctx, true).is_none(),
+            "unguarded SMEM inside EXECZ diamond must fail closed"
+        );
+
+        // Negative 4: `S_NOT_B64 exec, exec` inside diamond breaks `EXEC == 0` invariant -> reject.
+        let exec_mut_body = [
+            ins("S_NOT_B64", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 126)]),
+            ins("V_READLANE_B32", "ENC_VOP3", &[("VDST", 12), ("SRC0", 256), ("SRC1", 163)]),
+        ]
+        .concat();
+        let exec_mut_code = build_execz_diamond(exec_mut_body, safe_merge);
+        let exec_mut_cfg = super::super::cfg::Cfg::build(&exec_mut_code).expect("exec mut cfg");
+        assert!(
+            super::analyze_compute_partner_present(&exec_mut_cfg, &cs128, &empty_seeds, &spin_ctx, true).is_none(),
+            "non-zero EXEC mutation inside EXECZ diamond must fail closed"
+        );
+    }
+
+    #[test]
+    fn can_fit_dm_loop_any_pregate_and_linearize_rejects_sendmsg_setreg_in_guarded_sync() {
+        use std::collections::BTreeMap;
+
+        let ins = |n: &str, e: &str, f: &[(&str, u64)]| encode(n, e, f, None).unwrap();
+
+        // Keep `UCL_X64_COMPUTE_LINEARIZE` default OFF when env var is unset.
+        if std::env::var_os("UCL_X64_COMPUTE_LINEARIZE").is_none() {
+            assert!(!recomp::emit::x64_compute_linearize_wanted(), "UCL_X64_COMPUTE_LINEARIZE must default OFF");
+        }
+
+        // 1. `Lw::can_fit_dm_loop_any` exact 32 KiB TGSM boundary check on 256t (`waves = 4`, `slot = 32`):
+        //    Single-buffered `Partner::Present`: 2 * 32 * 4 = 256 dwords + 1 xw + 2 dm_loop_any = 259 dwords.
+        //    Max guest LDS = 8192 - 259 = 7933 dwords (31,732 B).
+        let cs256 = CsInterface {
+            threads: [256, 1, 1],
+            tid_components: 1,
+            lds_bytes: Some(7933 * 4),
+            ..Default::default()
+        };
+        let lw256 = super::super::lower::Lw::new(
+            &[],
+            &Default::default(),
+            split_opts(),
+            &kernel::Entry::Compute(cs256),
+        );
+        assert!(lw256.can_fit_dm_loop_any(false, 32, None), "no-LDS must fit dm_loop_any");
+        assert!(
+            lw256.can_fit_dm_loop_any(true, 32, Some(7933 * 4)),
+            "7933 dwords + 256 + 1 + 2 == 8192 must fit dm_loop_any"
+        );
+        assert!(
+            !lw256.can_fit_dm_loop_any(true, 32, Some(7934 * 4)),
+            "7934 dwords + 256 + 1 + 2 == 8193 must fail can_fit_dm_loop_any pre-gate"
+        );
+        assert!(
+            !lw256.can_fit_dm_loop_any(true, 32, Some(32_256)),
+            "32_256 B guest LDS must fail can_fit_dm_loop_any pre-gate"
+        );
+
+        // 2. `plan_linearize` rejects `S_SETREG*` and non-NOP `S_SENDMSG` inside non-`always_run`
+        //    `has_sync` blocks, while allowing `S_SENDMSG(0)` (`MSG_NOP`).
+        let empty_wl = BTreeMap::new();
+        let empty_be = BTreeMap::new();
+        let spin_ctx = super::SpinExchangeCtx {
+            uses_spin: true,
+            track_global_order: false,
+            whole_live: &empty_wl,
+            batch_end: &empty_be,
+        };
+        let empty_seeds: super::super::waterfall::WaterfallSeeds = Default::default();
+
+        let mk_guarded_sync = |extra: Vec<u8>| -> Vec<u8> {
+            let body = [ins("S_BARRIER", "ENC_SOPP", &[]), extra].concat();
+            [
+                ins("V_CMP_LT_U32", "ENC_VOPC", &[("SRC0", 192), ("VSRC1", 0)]),
+                ins("S_CBRANCH_VCCZ", "ENC_SOPP", &[("SIMM16", (body.len() / 4) as u64)]),
+                body,
+                ins("S_ENDPGM", "ENC_SOPP", &[]),
+            ]
+            .concat()
+        };
+
+        let setreg_cfg = super::super::cfg::Cfg::build(&mk_guarded_sync(ins(
+            "S_SETREG_B32",
+            "ENC_SOPK",
+            &[("SDST", 0), ("SIMM16", 0x0801)],
+        )))
+        .expect("setreg cfg");
+        assert!(
+            super::plan_linearize(
+                &setreg_cfg,
+                128,
+                true,
+                true,
+                super::LinearizeBarrierMode::Linearize,
+                0,
+                &empty_seeds,
+                &spin_ctx,
+            )
+            .is_none(),
+            "S_SETREG inside non-always_run has_sync block must be rejected by plan_linearize"
+        );
+
+        let sendmsg_cfg = super::super::cfg::Cfg::build(&mk_guarded_sync(ins(
+            "S_SENDMSG",
+            "ENC_SOPP",
+            &[("SIMM16", 1)],
+        )))
+        .expect("sendmsg cfg");
+        assert!(
+            super::plan_linearize(
+                &sendmsg_cfg,
+                128,
+                true,
+                true,
+                super::LinearizeBarrierMode::Linearize,
+                0,
+                &empty_seeds,
+                &spin_ctx,
+            )
+            .is_none(),
+            "non-NOP S_SENDMSG inside non-always_run has_sync block must be rejected by plan_linearize"
+        );
+
+        let sendmsg_nop_cfg = super::super::cfg::Cfg::build(&mk_guarded_sync(ins(
+            "S_SENDMSG",
+            "ENC_SOPP",
+            &[("SIMM16", 0)],
+        )))
+        .expect("sendmsg nop cfg");
+        assert!(
+            super::plan_linearize(
+                &sendmsg_nop_cfg,
+                128,
+                true,
+                true,
+                super::LinearizeBarrierMode::Linearize,
+                0,
+                &empty_seeds,
+                &spin_ctx,
+            )
+            .is_some(),
+            "S_SENDMSG(0) (MSG_NOP) inside non-always_run has_sync block remains allowed"
         );
     }
 }

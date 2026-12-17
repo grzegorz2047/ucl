@@ -19,18 +19,21 @@
 //!   `emitIndices` (culling null/out-of-range primitives to `(0, 0, 0)`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use super::coverage::DirectMeshRejectReason;
-use super::graphics::{CompType as GCt, GraphicsIo, SemKind, Sig, SigElement as GSig};
+use super::graphics::{CompType as GCt, GraphicsIo, Interp, SemKind, Sig, SigElement as GSig};
 use super::lower::{err, ComputeInit, LResult, Lw, VAR_DM_PRIM, VAR_DM_VERT, VAR_DM_VERT_MAX, VAR_SCC};
-use super::module::{Pred, Value};
+use super::module::{CastOp, Pred, Value};
 use super::ops::{barrier, GroupShared};
 use super::shader::RawUav;
 use crate::gpu::dxbc::SigElement;
 use crate::gpu::rdna2::{self, Decoded, Variant};
 use crate::gpu::recomp::{
-    elements_at, output_comp_count, output_comp_start, output_param, pos_clip_exports, ranked,
-    MsInterface, ParamPacking, IO_DIRECT_MS_USER_BASE,
+    elements_at, output_comp_count, output_comp_start, output_param, pos_clip_exports, ps_attribute_slot,
+    ps_interp_f16_target, ps_mov_is_fp16, ps_slot_attribute, ranked, MsInterface, ParamPacking, PsInterface,
+    IO_DIRECT_MS_USER_BASE,
 };
 
 /// D3D12 / DXIL 6.6 hard groupshared memory limit for `ms_6_6` mesh shaders (28 KiB).
@@ -56,10 +59,11 @@ pub struct DirectMeshEligibility {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum DmConvKind {
+pub enum DmConvKind {
     Raw,
     F16ToF32,
     Sx16,
+    ToF16Bits,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -68,14 +72,790 @@ enum DmChannelKey {
     Param(u32, u8, DmConvKind),
 }
 
+/// Source of one component `(0..4)` of a compact `TEXCOORD` MS vertex output row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DmCompactOutComp {
+    /// Single 32-bit (or linear `f16`) channel from MS register `reg`, channel `chan`, with `conv`.
+    Single {
+        reg: u32,
+        chan: u8,
+        conv: DmConvKind,
+    },
+    /// Two flat `f16` channels packed 2:1 into one `u32` (`lo` in `[15:0]`, `hi` in `[31:16]`).
+    PackedF16Pair {
+        lo: (u32, u8, DmConvKind),
+        hi: Option<(u32, u8, DmConvKind)>,
+    },
+}
+
+/// One dense packed `TEXCOORD{index}` row shared identically between MS `OSG1` and PS `ISG1`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DmCompactRow {
+    pub index: u32,
+    pub ct: GCt,
+    pub interp: Interp,
+    pub cols: u8,
+    pub comps: Vec<DmCompactOutComp>,
+}
+
+/// How PS `interp_gfx` reconstructs a guest `(slot, comp)` read under [`DmCompactLink`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DmPsChannelSrc {
+    /// Dead or unexported by MS -> constant `0` (0 MS channels).
+    ConstZero,
+    /// Directly stored in `rows[row_idx]` column `col`.
+    Direct {
+        row_idx: usize,
+        col: u8,
+        orig_ct: u32,
+        row_ct: GCt,
+    },
+    /// Flat `f16` channel packed 2:1 into a `u32` at `rows[row_idx]` column `col`.
+    PackedF16 {
+        row_idx: usize,
+        col: u8,
+        hi_half: bool,
+    },
+}
+
+/// Fallback-only dense MS↔PS vertex link plan (`UCL_DIRECT_MESH_COMPACT_LINK=1`) eliminating
+/// dead/unexported PS inputs, `cols: 4` padding, and flat `PackedF16` 2x expansion so
+/// `[split=32]` `19..21`-row MS↔PS pipelines fit within the 32 KiB `ms_6_6` output budget.
+#[derive(Clone, Debug)]
+pub struct DmCompactLink {
+    pub rows: Vec<DmCompactRow>,
+    pub ps_map: BTreeMap<(usize, usize), DmPsChannelSrc>,
+    pub orig_rows: u32,
+    pub compact_rows: u32,
+    pub ps_live_channels: u32,
+    pub ms_live_channels: u32,
+    pub f16_row_bytes: u32,
+    pub digest: u64,
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_DIRECT_MESH_COMPACT_LINK: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub struct TestDirectMeshCompactLinkGuard {
+    prev: Option<bool>,
+}
+
+#[cfg(test)]
+impl Drop for TestDirectMeshCompactLinkGuard {
+    fn drop(&mut self) {
+        TEST_DIRECT_MESH_COMPACT_LINK.with(|c| c.set(self.prev));
+    }
+}
+
+#[cfg(test)]
+pub fn set_direct_mesh_compact_link_for_test(on: bool) -> TestDirectMeshCompactLinkGuard {
+    let prev = TEST_DIRECT_MESH_COMPACT_LINK.with(|c| c.replace(Some(on)));
+    TestDirectMeshCompactLinkGuard { prev }
+}
+
+/// Opt-in flag (`UCL_DIRECT_MESH_COMPACT_LINK=1`/`true`/`on`, default OFF) enabling
+/// fallback-only MS↔PS dense live-channel repacking ([`DmCompactLink`]) when standard
+/// DirectMesh rejects a pipeline with [`DirectMeshRejectReason::PassthroughSplit`].
+pub fn direct_mesh_compact_link_wanted() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_DIRECT_MESH_COMPACT_LINK.with(|c| c.get()) {
+        return v;
+    }
+    std::env::var("UCL_DIRECT_MESH_COMPACT_LINK")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
+}
+
+const COMPACT_LINK_SENTINEL: &str = "__UCL_DM_COMPACT_LINK__";
+static NEXT_COMPACT_LINK_TOKEN: AtomicU64 = AtomicU64::new(1);
+static ACTIVE_COMPACT_LINKS: OnceLock<Mutex<HashMap<u64, Arc<DmCompactLink>>>> = OnceLock::new();
+
+/// RAII token registration keeping a [`DmCompactLink`] accessible across
+/// `kernel::translate_*` worker-thread boundaries without polluting unrelated translations.
+pub struct CompactLinkGuard {
+    token: u64,
+}
+
+impl CompactLinkGuard {
+    pub fn sentinel(&self) -> SigElement {
+        SigElement {
+            name: COMPACT_LINK_SENTINEL.into(),
+            index: self.token as u32,
+            system_value: u32::MAX,
+            component_type: 0,
+            register: (self.token >> 32) as u32,
+            mask: 0,
+            rw_mask: 0,
+            stream: 0,
+        }
+    }
+}
+
+impl Drop for CompactLinkGuard {
+    fn drop(&mut self) {
+        if let Some(m) = ACTIVE_COMPACT_LINKS.get() {
+            if let Ok(mut map) = m.lock() {
+                map.remove(&self.token);
+            }
+        }
+    }
+}
+
+pub fn register_compact_link(link: Arc<DmCompactLink>) -> CompactLinkGuard {
+    let token = NEXT_COMPACT_LINK_TOKEN.fetch_add(1, Ordering::Relaxed);
+    let map = ACTIVE_COMPACT_LINKS.get_or_init(|| Mutex::new(HashMap::new()));
+    map.lock().unwrap_or_else(|e| e.into_inner()).insert(token, link);
+    CompactLinkGuard { token }
+}
+
+/// Strips any trailing [`COMPACT_LINK_SENTINEL`] element from `inputs` and looks up the
+/// corresponding [`DmCompactLink`]. O(1) tail check with zero cost on standard paths.
+pub(super) fn extract_compact_link<'a>(
+    inputs: &'a [SigElement],
+) -> (&'a [SigElement], Option<Arc<DmCompactLink>>) {
+    let Some(last) = inputs.last() else {
+        return (inputs, None);
+    };
+    if last.system_value != u32::MAX || last.name != COMPACT_LINK_SENTINEL {
+        return (inputs, None);
+    }
+    let token = (last.index as u64) | ((last.register as u64) << 32);
+    let link = ACTIVE_COMPACT_LINKS
+        .get()
+        .and_then(|m| m.lock().ok())
+        .and_then(|map| map.get(&token).cloned());
+    (&inputs[..inputs.len() - 1], link)
+}
+
+/// Translates a DirectMesh `ms_6_6` shader using the given fallback [`DmCompactLink`].
+#[allow(clippy::too_many_arguments)]
+pub fn translate_direct_mesh_with_compact_link(
+    code: &[u8],
+    o: super::kernel::KernelOptions,
+    ms: &MsInterface,
+    ps_inputs: &[SigElement],
+    guest_wave64: bool,
+    rodata: &[(u32, Vec<u32>)],
+    link: Arc<DmCompactLink>,
+) -> Result<super::kernel::Kernel, String> {
+    let guard = register_compact_link(link);
+    let mut tagged = Vec::with_capacity(ps_inputs.len() + 1);
+    tagged.extend_from_slice(ps_inputs);
+    tagged.push(guard.sentinel());
+    super::kernel::translate_direct_mesh_rodata(code, o, ms, Some(&tagged), guest_wave64, rodata)
+}
+
+/// Translates a linked console `ps_6_6` shader consuming the given fallback [`DmCompactLink`].
+#[allow(clippy::too_many_arguments)]
+pub fn translate_pixel_with_compact_link(
+    code: &[u8],
+    o: super::kernel::KernelOptions,
+    ps: &PsInterface,
+    rodata: &[(u32, Vec<u32>)],
+    ps_rt32_mask: u8,
+    ps_quad_sample_mask: bool,
+    link: Arc<DmCompactLink>,
+) -> Result<super::kernel::Kernel, String> {
+    let guard = register_compact_link(link);
+    let mut tagged_ps = ps.clone();
+    tagged_ps.inputs.push(guard.sentinel());
+    super::kernel::translate_entry_rodata_ps(
+        code,
+        o,
+        super::kernel::Entry::Pixel(tagged_ps),
+        rodata,
+        ps_rt32_mask,
+        ps_quad_sample_mask,
+    )
+}
+
+/// Build a minimal `ms_6_6` probe shader emitting `SV_Position` plus `f16_rows` `half4`
+/// (`CompType::F16`) vertex outputs with `max_vertices = 128, max_primitives = 1`.
+fn build_f16_row_probe_mesh(f16_rows: u32, native16: bool) -> Result<Vec<u8>, String> {
+    let mut s = super::shader::Shader::new(super::container::Stage::Mesh, (6, 6));
+    if native16 {
+        s.require(super::shader::Feature::NativeLowPrecision);
+    }
+    let mut io = GraphicsIo::new(super::container::Stage::Mesh);
+    let pos = io.output(GSig::new("SV_Position", 0, SemKind::Position, GCt::F32, 4));
+    let mut outs = Vec::with_capacity(f16_rows as usize);
+    for i in 0..f16_rows {
+        outs.push(io.output(GSig::user("TEXCOORD", i, GCt::F16, 4)));
+    }
+    let tid = s.flattened_thread_id_in_group();
+    let v3 = s.m.i32c(3);
+    let p1 = s.m.i32c(1);
+    io.set_mesh_output_counts(&mut s, v3, p1);
+    let f32_0 = s.m.f32c(0);
+    let f32_1 = s.m.f32c(0x3F80_0000);
+    let f16_ty = s.m.f16();
+    let f16_0 = s.m.const_float(f16_ty, 0);
+    let lt3 = s.m.cmp(Pred::ULt, tid, v3);
+    let then_v = s.m.new_block();
+    let after_v = s.m.new_block();
+    s.m.cond_br(lt3, then_v, after_v);
+    s.m.set_block(then_v);
+    for (c, &v) in [f32_0, f32_0, f32_0, f32_1].iter().enumerate() {
+        io.store_vertex_output(&mut s, pos, 0, c as u8, v, tid);
+    }
+    for sig in &outs {
+        for c in 0..4u8 {
+            io.store_vertex_output(&mut s, *sig, 0, c, f16_0, tid);
+        }
+    }
+    s.m.br(after_v);
+    s.m.set_block(after_v);
+    let z = s.m.i32c(0);
+    let eq0 = s.m.cmp(Pred::Eq, tid, z);
+    let then_p = s.m.new_block();
+    let done = s.m.new_block();
+    s.m.cond_br(eq0, then_p, done);
+    s.m.set_block(then_p);
+    let i1 = s.m.i32c(1);
+    let i2 = s.m.i32c(2);
+    io.emit_indices(&mut s, z, &[z, i1, i2]);
+    s.m.br(done);
+    s.m.set_block(done);
+    s.m.ret();
+    s.try_finish_graphics(
+        io,
+        super::graphics::StageInfo::Mesh {
+            numthreads: [32, 1, 1],
+            max_vertices: 128,
+            max_primitives: 1,
+            topology: super::graphics::Topology::Triangle,
+            payload_bytes: 0,
+        },
+    )
+}
+
+/// Empirically probes whether the loaded DXIL validator (>= 1.8) accounts `CompType::F16`
+/// (`half4`) mesh vertex output rows as 8 B/row instead of 16 B/row against the 32 KiB
+/// (`32,768` B) mesh output ceiling. Fails closed to `16` when no >= 1.8 validator is loaded
+/// or when the validator rejects the 17-row (`1*F32 + 16*F16`, 128-vertex) probe (DXIL 6.6
+/// accounts every 4-component signature row as 16 bytes).
+pub fn probe_validator_f16_row_bytes() -> u32 {
+    static BYTES: OnceLock<u32> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        if !super::validate::validator_supported() {
+            return 16;
+        }
+        match build_f16_row_probe_mesh(16, true) {
+            Ok(dxil) if super::validate::validate(&dxil).is_ok() => 8,
+            _ => 16,
+        }
+    })
+}
+
+fn interp_from_u8(v: u8) -> Interp {
+    match v {
+        1 => Interp::Constant,
+        2 => Interp::Linear,
+        3 => Interp::LinearCentroid,
+        4 => Interp::LinearNoperspective,
+        5 => Interp::LinearNoperspectiveCentroid,
+        6 => Interp::LinearSample,
+        7 => Interp::LinearNoperspectiveSample,
+        _ => Interp::Linear,
+    }
+}
+
+fn fnv1a_step(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    h
+}
+
+impl DmCompactLink {
+    /// Build a fallback dense live-channel link plan between an NGG mesh shader (`ms_code`, `ms`)
+    /// and a linked console pixel shader (`ps_code`, `ps`). Returns `None` (fail closed) on any
+    /// decode failure or unresolvable PS `v_interp_*` instruction.
+    pub fn build(
+        ms_code: &[u8],
+        ms: &MsInterface,
+        ps_code: &[u8],
+        ps: &PsInterface,
+    ) -> Option<Self> {
+        let ms_cfg = super::cfg::Cfg::build(ms_code).ok()?;
+        let ps_cfg = super::cfg::Cfg::build(ps_code).ok()?;
+        Self::build_from_insts(ms_code, ms, &ms_cfg.insts, ps, &ps_cfg.insts)
+    }
+
+    fn build_from_insts(
+        ms_code: &[u8],
+        ms: &MsInterface,
+        ms_insts: &[Decoded],
+        ps: &PsInterface,
+        ps_insts: &[Decoded],
+    ) -> Option<Self> {
+        // Pass 1: PS live-read set (`(slot, comp)` + read kind + `Interp` mode).
+        let modes = crate::gpu::recomp::emit::ps_attr_modes(ps_insts, ps.input_ena);
+        let ps_slots = ranked(&ps.inputs, false);
+        let mut slot_interp = Vec::with_capacity(ps_slots.len());
+        let mut slot_ct = Vec::with_capacity(ps_slots.len());
+        for (k, e) in ps_slots.iter().enumerate() {
+            let attr = ps_slot_attribute(ps, k);
+            let attr_info = attr.and_then(|a| ps.attrs.as_deref()?.get(a).copied());
+            let m = attr.and_then(|a| modes.get(&(a as u32))).cloned().unwrap_or_default();
+            let float = matches!(e.component_type, 3 | 6);
+            let interp = if !float || attr_info.is_some_and(|a| a.flat) {
+                Interp::Constant
+            } else {
+                match m.as_str() {
+                    "sample" => Interp::LinearSample,
+                    "centroid" => Interp::LinearCentroid,
+                    "noperspective" => Interp::LinearNoperspective,
+                    "noperspective centroid" => Interp::LinearNoperspectiveCentroid,
+                    "noperspective sample" => Interp::LinearNoperspectiveSample,
+                    "nointerpolation" => Interp::Constant,
+                    _ => Interp::Linear,
+                }
+            };
+            slot_interp.push(interp);
+            slot_ct.push(e.component_type);
+        }
+
+        #[derive(Default, Clone, Copy)]
+        struct PsReadFlags {
+            has_f32_or_raw: bool,
+            has_f16: bool,
+        }
+
+        let mut ps_reads: BTreeMap<(usize, usize), PsReadFlags> = BTreeMap::new();
+        let mut ps_has_setreg = false;
+        for d in ps_insts {
+            if d.inst.name.starts_with("S_SETREG") {
+                ps_has_setreg = true;
+            }
+            if d.enc.name != "ENC_VINTRP" && !d.inst.name.starts_with("V_INTERP_") {
+                continue;
+            }
+            let name = d.inst.name.to_ascii_lowercase();
+            if matches!(name.as_str(), "v_interp_p1_f32" | "v_interp_p1ll_f16" | "v_interp_p1lv_f16") {
+                continue;
+            }
+            if !matches!(name.as_str(), "v_interp_p2_f32" | "v_interp_mov_f32" | "v_interp_p2_f16") {
+                return None;
+            }
+            let f = |n: &str| rdna2::field_value(d.enc, &d.words, n).unwrap_or(0);
+            let (ij, attr, chan, high) = if d.enc.name == "ENC_VINTRP" {
+                (f("VSRC"), f("ATTR"), f("ATTRCHAN"), 0)
+            } else {
+                let s0 = f("SRC0");
+                let s1 = f("SRC1");
+                (
+                    if s1 >= 256 { s1 - 256 } else { s1 },
+                    s0 & 0x3F,
+                    (s0 >> 6) & 3,
+                    (s0 >> 8) & 1,
+                )
+            };
+            if name == "v_interp_mov_f32" && ij != 2 {
+                return None;
+            }
+            let (slot, comp) = if name == "v_interp_p2_f16" {
+                ps_interp_f16_target(ps, attr as usize, chan as usize, high as usize)
+                    .or_else(|| ps_attribute_slot(ps, attr as usize, chan as usize).map(|s| (s, chan as usize)))?
+            } else {
+                let slot = ps_attribute_slot(ps, attr as usize, chan as usize)?;
+                (slot, chan as usize)
+            };
+            if slot >= ps_slots.len() || comp >= 4 {
+                return None;
+            }
+            let entry = ps_reads.entry((slot, comp)).or_default();
+            match name.as_str() {
+                "v_interp_p2_f16" => entry.has_f16 = true,
+                "v_interp_mov_f32" => {
+                    if ps_mov_is_fp16(ps, attr as usize, slot) {
+                        entry.has_f16 = true;
+                    } else {
+                        entry.has_f32_or_raw = true;
+                    }
+                }
+                _ => entry.has_f32_or_raw = true,
+            }
+        }
+
+        // Pass 2: MS live-write set & native-f16 register tracking.
+        let pos_clip_base = crate::gpu::recomp::pos_clip_base(ms_code, &ms.outputs, ms.params.as_deref(), ms_insts);
+        let orig_plan = DmPlanSpec::compute(ms, Some(&ps.inputs), ms_insts, pos_clip_base);
+        let orig_rows = orig_plan.packed_output_rows();
+
+        let ms_slots = ranked(&ms.outputs, true);
+        let mut raw32_compr_regs = BTreeSet::new();
+        let mut reg_has_non_f16 = BTreeSet::new();
+        let mut reg_has_f16 = BTreeSet::new();
+        let mut written_reg_chan: BTreeSet<(u32, u8)> = BTreeSet::new();
+        for d in ms_insts {
+            if d.enc.name != "ENC_EXP" {
+                continue;
+            }
+            let f = |n: &str| rdna2::field_value(d.enc, &d.words, n).unwrap_or(0);
+            let (en, tgt, compr) = (f("EN"), f("TGT"), f("COMPR") != 0);
+            let enabled = |c: usize| if compr { (en >> (c / 2 * 2)) & 3 != 0 } else { (en >> c) & 1 == 1 };
+            match tgt {
+                13..=15 => {
+                    for (j, _comp_idx, chan) in pos_clip_exports(&ms.outputs, pos_clip_base, tgt) {
+                        if enabled(chan) {
+                            let e = ms_slots[j];
+                            written_reg_chan.insert((e.register, chan as u8));
+                            reg_has_non_f16.insert(e.register);
+                        }
+                    }
+                }
+                32..=63 => {
+                    let k = (tgt - 32) as usize;
+                    let Some(param) = output_param(&ms.outputs, ms.params.as_deref(), k) else {
+                        continue;
+                    };
+                    match param.packing {
+                        ParamPacking::PackedF16 => {
+                            for (reg, dword_base) in std::iter::once((param.register, 0usize))
+                                .chain(param.hi_register.map(|hi| (hi, 2usize)))
+                            {
+                                reg_has_f16.insert(reg);
+                                for j in elements_at(&ms.outputs, true, reg) {
+                                    let e = ms_slots[j];
+                                    let start = output_comp_start(e);
+                                    let n = output_comp_count(e);
+                                    for comp_idx in 0..n {
+                                        let chan = start + comp_idx;
+                                        if chan < 4 && (en >> (dword_base + chan / 2)) & 1 != 0 {
+                                            written_reg_chan.insert((e.register, chan as u8));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        ParamPacking::UnpackedF16 => {
+                            reg_has_f16.insert(param.register);
+                            for j in elements_at(&ms.outputs, true, param.register) {
+                                let e = ms_slots[j];
+                                let start = output_comp_start(e);
+                                let n = output_comp_count(e);
+                                for comp_idx in 0..n {
+                                    let chan = start + comp_idx;
+                                    if chan < 4 && enabled(chan) {
+                                        written_reg_chan.insert((e.register, chan as u8));
+                                    }
+                                }
+                            }
+                        }
+                        ParamPacking::Raw32 => {
+                            if compr {
+                                raw32_compr_regs.insert(param.register);
+                            }
+                            for j in elements_at(&ms.outputs, true, param.register) {
+                                let e = ms_slots[j];
+                                if compr && matches!(e.component_type, 3 | 6) {
+                                    reg_has_f16.insert(e.register);
+                                } else {
+                                    reg_has_non_f16.insert(e.register);
+                                }
+                                let start = output_comp_start(e);
+                                let n = output_comp_count(e);
+                                for comp_idx in 0..n {
+                                    let chan = start + comp_idx;
+                                    if chan < 4 && enabled(chan) {
+                                        written_reg_chan.insert((e.register, chan as u8));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Pass 3: Intersect PS live reads with MS live writes & classify into dense buckets.
+        let mut ps_map: BTreeMap<(usize, usize), DmPsChannelSrc> = BTreeMap::new();
+        let mut flat_f16_map: BTreeMap<(u32, u8, DmConvKind), Vec<(usize, usize)>> = BTreeMap::new();
+        let mut flat_u32_map: BTreeMap<(u32, u8, DmConvKind), Vec<(usize, usize, u32)>> = BTreeMap::new();
+        let mut interp_map: BTreeMap<u8, BTreeMap<(u32, u8, DmConvKind), (bool, Vec<(usize, usize, u32)>)>> =
+            BTreeMap::new();
+
+        let mut ms_live_keys: BTreeSet<(u32, u8)> = BTreeSet::new();
+        for (&(slot, comp), &rflags) in &ps_reads {
+            let pe = ps_slots[slot];
+            let ms_elem = ms_slots.iter().copied().find(|o| {
+                o.system_value == 0 && o.name.eq_ignore_ascii_case(&pe.name) && o.index == pe.index
+            });
+            let Some(o) = ms_elem else {
+                ps_map.insert((slot, comp), DmPsChannelSrc::ConstZero);
+                continue;
+            };
+            if comp >= output_comp_count(o) {
+                ps_map.insert((slot, comp), DmPsChannelSrc::ConstZero);
+                continue;
+            }
+            let chan = output_comp_start(o) + comp;
+            if chan >= 4 || !written_reg_chan.contains(&(o.register, chan as u8)) {
+                ps_map.insert((slot, comp), DmPsChannelSrc::ConstZero);
+                continue;
+            }
+            ms_live_keys.insert((o.register, chan as u8));
+            let interp = slot_interp[slot];
+            let orig_ct = slot_ct[slot];
+            let native_f16_reg = reg_has_f16.contains(&o.register) && !reg_has_non_f16.contains(&o.register);
+            if interp == Interp::Constant {
+                if rflags.has_f16 && !rflags.has_f32_or_raw && (!ps_has_setreg || native_f16_reg) {
+                    flat_f16_map
+                        .entry((o.register, chan as u8, DmConvKind::ToF16Bits))
+                        .or_default()
+                        .push((slot, comp));
+                } else {
+                    let conv = param_conv_kind(o, &raw32_compr_regs);
+                    flat_u32_map
+                        .entry((o.register, chan as u8, conv))
+                        .or_default()
+                        .push((slot, comp, orig_ct));
+                }
+            } else {
+                let conv = param_conv_kind(o, &raw32_compr_regs);
+                let f16_only = rflags.has_f16 && !rflags.has_f32_or_raw;
+                let entry = interp_map
+                    .entry(interp as u8)
+                    .or_default()
+                    .entry((o.register, chan as u8, conv))
+                    .or_insert_with(|| (true, Vec::new()));
+                entry.0 &= f16_only;
+                entry.1.push((slot, comp, orig_ct));
+            }
+        }
+
+        // Pack rows: flat bucket (2:1 f16 pairs + 4:1 u32 sharing `uint4` rows), then each
+        // interpolated bucket (4:1 `float4`, or `half4` when validator counts F16 as 8 B/row).
+        let f16_row_bytes = probe_validator_f16_row_bytes();
+        let mut rows: Vec<DmCompactRow> = Vec::new();
+        let mut next_sem_idx = 0u32;
+
+        // Flat bucket -> `CompType::U32`, `Interp::Constant`.
+        enum FlatUnit {
+            F16Pair {
+                lo: (u32, u8, DmConvKind),
+                lo_ps: Vec<(usize, usize)>,
+                hi: Option<(u32, u8, DmConvKind)>,
+                hi_ps: Vec<(usize, usize)>,
+            },
+            U32Single {
+                src: (u32, u8, DmConvKind),
+                ps_targets: Vec<(usize, usize, u32)>,
+            },
+        }
+        let mut flat_units: Vec<FlatUnit> = Vec::new();
+        let mut f16_iter = flat_f16_map.into_iter();
+        while let Some((lo, lo_ps)) = f16_iter.next() {
+            if let Some((hi, hi_ps)) = f16_iter.next() {
+                flat_units.push(FlatUnit::F16Pair { lo, lo_ps, hi: Some(hi), hi_ps });
+            } else {
+                flat_units.push(FlatUnit::F16Pair { lo, lo_ps, hi: None, hi_ps: Vec::new() });
+            }
+        }
+        for (src, ps_targets) in flat_u32_map {
+            flat_units.push(FlatUnit::U32Single { src, ps_targets });
+        }
+        for chunk in flat_units.chunks(4) {
+            let row_idx = rows.len();
+            let mut comps = Vec::with_capacity(chunk.len());
+            for (col, unit) in chunk.iter().enumerate() {
+                match unit {
+                    FlatUnit::F16Pair { lo, lo_ps, hi, hi_ps } => {
+                        comps.push(DmCompactOutComp::PackedF16Pair { lo: *lo, hi: *hi });
+                        for &(slot, comp) in lo_ps {
+                            ps_map.insert(
+                                (slot, comp),
+                                DmPsChannelSrc::PackedF16 { row_idx, col: col as u8, hi_half: false },
+                            );
+                        }
+                        for &(slot, comp) in hi_ps {
+                            ps_map.insert(
+                                (slot, comp),
+                                DmPsChannelSrc::PackedF16 { row_idx, col: col as u8, hi_half: true },
+                            );
+                        }
+                    }
+                    FlatUnit::U32Single { src, ps_targets } => {
+                        comps.push(DmCompactOutComp::Single { reg: src.0, chan: src.1, conv: src.2 });
+                        for &(slot, comp, orig_ct) in ps_targets {
+                            ps_map.insert(
+                                (slot, comp),
+                                DmPsChannelSrc::Direct {
+                                    row_idx,
+                                    col: col as u8,
+                                    orig_ct,
+                                    row_ct: GCt::U32,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+            rows.push(DmCompactRow {
+                index: next_sem_idx,
+                ct: GCt::U32,
+                interp: Interp::Constant,
+                cols: comps.len() as u8,
+                comps,
+            });
+            next_sem_idx += 1;
+        }
+
+        // Interpolated buckets (`Linear`, `LinearCentroid`, `LinearNoperspective`, etc.).
+        for (interp_u8, entries) in interp_map {
+            let interp = interp_from_u8(interp_u8);
+            let mut f16_items: Vec<((u32, u8, DmConvKind), Vec<(usize, usize, u32)>)> = Vec::new();
+            let mut f32_items: Vec<((u32, u8, DmConvKind), Vec<(usize, usize, u32)>)> = Vec::new();
+            for (src, (f16_only, ps_targets)) in entries {
+                if f16_row_bytes == 8 && f16_only {
+                    f16_items.push((src, ps_targets));
+                } else {
+                    f32_items.push((src, ps_targets));
+                }
+            }
+            if !f32_items.is_empty() {
+                let rem = f16_items.len() % 4;
+                if rem != 0 {
+                    let split_at = f16_items.len() - rem;
+                    f32_items.extend(f16_items.drain(split_at..));
+                }
+            }
+            for (row_ct, list) in [(GCt::F16, f16_items), (GCt::F32, f32_items)] {
+                for chunk in list.chunks(4) {
+                    let row_idx = rows.len();
+                    let mut comps = Vec::with_capacity(chunk.len());
+                    for (col, (src, ps_targets)) in chunk.iter().enumerate() {
+                        comps.push(DmCompactOutComp::Single { reg: src.0, chan: src.1, conv: src.2 });
+                        for &(slot, comp, orig_ct) in ps_targets {
+                            ps_map.insert(
+                                (slot, comp),
+                                DmPsChannelSrc::Direct {
+                                    row_idx,
+                                    col: col as u8,
+                                    orig_ct,
+                                    row_ct,
+                                },
+                            );
+                        }
+                    }
+                    rows.push(DmCompactRow {
+                        index: next_sem_idx,
+                        ct: row_ct,
+                        interp,
+                        cols: comps.len() as u8,
+                        comps,
+                    });
+                    next_sem_idx += 1;
+                }
+            }
+        }
+
+        let compact_rows = Self::count_ms_output_rows(ms, &rows);
+        let digest = Self::compute_digest(&rows, &ps_map, f16_row_bytes);
+        Some(Self {
+            rows,
+            ps_map,
+            orig_rows,
+            compact_rows,
+            ps_live_channels: ps_reads.len() as u32,
+            ms_live_channels: ms_live_keys.len() as u32,
+            f16_row_bytes,
+            digest,
+        })
+    }
+
+    fn count_ms_output_rows(ms: &MsInterface, rows: &[DmCompactRow]) -> u32 {
+        let mut gfx_io = GraphicsIo::new(super::container::Stage::Mesh);
+        let _ = gfx_io.output(GSig::new("SV_Position", 0, SemKind::Position, GCt::F32, 4));
+        for row in rows {
+            let _ = gfx_io.output(GSig::user("TEXCOORD", row.index, row.ct, row.cols).interp(row.interp));
+        }
+        for o in ranked(&ms.outputs, true) {
+            if matches!(o.system_value, 2 | 3) {
+                let _ = gfx_io.output(GSig::new(&o.name, o.index, sig_sem_kind(o), gct(o.component_type), out_comps(o)));
+            }
+        }
+        gfx_io.output_vectors()
+    }
+
+    /// Exact per-vertex output bytes counted by the DXIL validator (`16 B/row` on DXIL 6.6;
+    /// `8 B/row` for `CompType::F16` rows only when `probe_validator_f16_row_bytes() == 8`).
+    pub fn vertex_bytes(&self) -> u32 {
+        let f16_rows = if self.f16_row_bytes == 8 {
+            self.rows.iter().filter(|r| r.ct == GCt::F16).count() as u32
+        } else {
+            0
+        };
+        let full_rows = self.compact_rows.saturating_sub(f16_rows);
+        (full_rows * 16 + f16_rows * 8).max(16)
+    }
+
+    fn compute_digest(
+        rows: &[DmCompactRow],
+        ps_map: &BTreeMap<(usize, usize), DmPsChannelSrc>,
+        f16_row_bytes: u32,
+    ) -> u64 {
+        let mut h = 0xCBF2_9CE4_8422_2325u64;
+        h = fnv1a_step(h, b"UCLDMCL1");
+        h = fnv1a_step(h, &f16_row_bytes.to_le_bytes());
+        h = fnv1a_step(h, &(rows.len() as u32).to_le_bytes());
+        for r in rows {
+            h = fnv1a_step(h, &r.index.to_le_bytes());
+            h = fnv1a_step(h, &[r.ct as u8, r.interp as u8, r.cols]);
+            for c in &r.comps {
+                match *c {
+                    DmCompactOutComp::Single { reg, chan, conv } => {
+                        h = fnv1a_step(h, &[0, chan, conv as u8]);
+                        h = fnv1a_step(h, &reg.to_le_bytes());
+                    }
+                    DmCompactOutComp::PackedF16Pair { lo, hi } => {
+                        h = fnv1a_step(h, &[1, lo.1, lo.2 as u8]);
+                        h = fnv1a_step(h, &lo.0.to_le_bytes());
+                        if let Some(hi) = hi {
+                            h = fnv1a_step(h, &[1, hi.1, hi.2 as u8]);
+                            h = fnv1a_step(h, &hi.0.to_le_bytes());
+                        } else {
+                            h = fnv1a_step(h, &[0]);
+                        }
+                    }
+                }
+            }
+        }
+        for (&(slot, comp), &src) in ps_map {
+            h = fnv1a_step(h, &(slot as u32).to_le_bytes());
+            h = fnv1a_step(h, &(comp as u32).to_le_bytes());
+            match src {
+                DmPsChannelSrc::ConstZero => h = fnv1a_step(h, &[0]),
+                DmPsChannelSrc::Direct { row_idx, col, orig_ct, row_ct } => {
+                    h = fnv1a_step(h, &[1, col, row_ct as u8]);
+                    h = fnv1a_step(h, &(row_idx as u32).to_le_bytes());
+                    h = fnv1a_step(h, &orig_ct.to_le_bytes());
+                }
+                DmPsChannelSrc::PackedF16 { row_idx, col, hi_half } => {
+                    h = fnv1a_step(h, &[2, col, hi_half as u8]);
+                    h = fnv1a_step(h, &(row_idx as u32).to_le_bytes());
+                }
+            }
+        }
+        h
+    }
+}
+
 struct DmOutputSpec {
     name: String,
     index: u32,
     kind: SemKind,
     ct: GCt,
+    interp: Option<Interp>,
     cols: u8,
-    float: bool,
     ms_slot: Option<usize>,
+    compact_comps: Option<Vec<DmCompactOutComp>>,
 }
 
 struct DmPlanSpec {
@@ -85,11 +865,17 @@ struct DmPlanSpec {
     vert_dwords: u32,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum DmOutCompStage {
+    Single(Option<u32>),
+    PackedF16Pair(Option<u32>, Option<u32>),
+}
+
 pub struct DirectMeshOut {
     pub sig: Sig,
     pub cols: u8,
-    pub float: bool,
-    pub stage_dwords: [Option<u32>; 4],
+    pub ct: GCt,
+    pub stage_comps: [DmOutCompStage; 4],
 }
 
 pub struct DirectMeshCtx {
@@ -138,12 +924,18 @@ fn param_conv_kind(e: &SigElement, raw32_compr_regs: &BTreeSet<u32>) -> DmConvKi
     }
 }
 
+/// Maximum whole-record `max_vertices` that DXIL `ms_6_6` accepts for `vertex_bytes` bytes per
+/// vertex output record, accounted in 32-vertex chunks against the 32 KiB mesh payload ceiling.
+fn direct_mesh_max_vertices_cap_bytes(vertex_bytes: u32) -> u32 {
+    let vbytes = vertex_bytes.max(16);
+    (32_768 / vbytes).min(256) / 32 * 32
+}
+
 /// Maximum whole-record `max_vertices` that DXIL `ms_6_6` accepts for `total_rows` packed
 /// `float4` vertex output rows (including `SV_Position`), accounted in 32-vertex chunks
 /// against the 32 KiB mesh payload ceiling.
 fn direct_mesh_max_vertices_cap_rows(total_rows: u32) -> u32 {
-    let vbytes = 16 * total_rows.max(1);
-    (32_768 / vbytes).min(256) / 32 * 32
+    direct_mesh_max_vertices_cap_bytes(16 * total_rows.max(1))
 }
 
 /// Conservative forward dataflow upper bound on `M0 & 0x3FF` (`vtx_cnt`) across every reachable
@@ -555,9 +1347,10 @@ impl DmPlanSpec {
             index: 0,
             kind: SemKind::Position,
             ct: GCt::F32,
+            interp: None,
             cols: 4,
-            float: true,
             ms_slot: None,
+            compact_comps: None,
         });
         match ps_inputs {
             None => {
@@ -567,9 +1360,10 @@ impl DmPlanSpec {
                         index: e.index,
                         kind: sig_sem_kind(e),
                         ct: gct(e.component_type),
+                        interp: None,
                         cols: out_comps(e),
-                        float: !matches!(e.component_type, 1 | 2 | 4 | 5),
                         ms_slot: Some(k),
+                        compact_comps: None,
                     });
                 }
             }
@@ -583,9 +1377,10 @@ impl DmPlanSpec {
                         index: e.index,
                         kind: SemKind::Arbitrary,
                         ct: gct(e.component_type),
+                        interp: None,
                         cols: 4,
-                        float: !matches!(e.component_type, 1 | 2 | 4 | 5),
                         ms_slot,
+                        compact_comps: None,
                     });
                 }
                 for (k, o) in slots.iter().enumerate() {
@@ -595,9 +1390,10 @@ impl DmPlanSpec {
                             index: o.index,
                             kind: sig_sem_kind(o),
                             ct: gct(o.component_type),
+                            interp: None,
                             cols: out_comps(o),
-                            float: !matches!(o.component_type, 1 | 2 | 4 | 5),
                             ms_slot: Some(k),
+                            compact_comps: None,
                         });
                     }
                 }
@@ -737,12 +1533,192 @@ impl DmPlanSpec {
         }
     }
 
-    /// Exact number of packed DXIL `OSG1` `float4` vertex output rows (matching
-    /// `GraphicsIo::place(Dir::Out)`), packing narrow clip/cull distances and `<4`-col outputs.
+    /// Build a [`DmPlanSpec`] from a fallback [`DmCompactLink`], emitting dense packed
+    /// `TEXCOORD` rows (`SV_Position` + `link.rows` + clip/cull) and staging only live channels.
+    fn compute_compact(
+        ms: &MsInterface,
+        link: &DmCompactLink,
+        insts: &[Decoded],
+        pos_clip_base: Option<u64>,
+    ) -> Self {
+        let slots = ranked(&ms.outputs, true);
+        let mut raw32_compr_regs = BTreeSet::new();
+        let mut written_pos0 = [false; 4];
+        let mut written_reg_chan: BTreeSet<(u32, u8)> = BTreeSet::new();
+        for d in insts {
+            if d.enc.name != "ENC_EXP" {
+                continue;
+            }
+            let f = |n: &str| rdna2::field_value(d.enc, &d.words, n).unwrap_or(0);
+            let (en, tgt, compr) = (f("EN"), f("TGT"), f("COMPR") != 0);
+            let enabled = |c: usize| if compr { (en >> (c / 2 * 2)) & 3 != 0 } else { (en >> c) & 1 == 1 };
+            match tgt {
+                12 => {
+                    for c in 0..4 {
+                        if enabled(c) {
+                            written_pos0[c] = true;
+                        }
+                    }
+                }
+                13..=15 => {
+                    for (j, _comp_idx, chan) in pos_clip_exports(&ms.outputs, pos_clip_base, tgt) {
+                        if enabled(chan) {
+                            written_reg_chan.insert((slots[j].register, chan as u8));
+                        }
+                    }
+                }
+                32..=63 => {
+                    let k = (tgt - 32) as usize;
+                    let Some(param) = output_param(&ms.outputs, ms.params.as_deref(), k) else {
+                        continue;
+                    };
+                    if compr && param.packing == ParamPacking::Raw32 {
+                        raw32_compr_regs.insert(param.register);
+                    }
+                    match param.packing {
+                        ParamPacking::PackedF16 => {
+                            for (reg, dword_base) in std::iter::once((param.register, 0usize))
+                                .chain(param.hi_register.map(|hi| (hi, 2usize)))
+                            {
+                                for j in elements_at(&ms.outputs, true, reg) {
+                                    let e = slots[j];
+                                    let start = output_comp_start(e);
+                                    let n = output_comp_count(e);
+                                    for comp_idx in 0..n {
+                                        let chan = start + comp_idx;
+                                        if chan < 4 && (en >> (dword_base + chan / 2)) & 1 != 0 {
+                                            written_reg_chan.insert((e.register, chan as u8));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        ParamPacking::UnpackedF16 | ParamPacking::Raw32 => {
+                            for j in elements_at(&ms.outputs, true, param.register) {
+                                let e = slots[j];
+                                let start = output_comp_start(e);
+                                let n = output_comp_count(e);
+                                for comp_idx in 0..n {
+                                    let chan = start + comp_idx;
+                                    if chan < 4 && enabled(chan) {
+                                        written_reg_chan.insert((e.register, chan as u8));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut outputs = Vec::with_capacity(1 + link.rows.len() + 2);
+        outputs.push(DmOutputSpec {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: SemKind::Position,
+            ct: GCt::F32,
+            interp: None,
+            cols: 4,
+            ms_slot: None,
+            compact_comps: None,
+        });
+        for row in &link.rows {
+            outputs.push(DmOutputSpec {
+                name: "TEXCOORD".into(),
+                index: row.index,
+                kind: SemKind::Arbitrary,
+                ct: row.ct,
+                interp: Some(row.interp),
+                cols: row.cols,
+                ms_slot: None,
+                compact_comps: Some(row.comps.clone()),
+            });
+        }
+        for (k, o) in slots.iter().enumerate() {
+            if matches!(o.system_value, 2 | 3) {
+                outputs.push(DmOutputSpec {
+                    name: o.name.clone(),
+                    index: o.index,
+                    kind: sig_sem_kind(o),
+                    ct: gct(o.component_type),
+                    interp: None,
+                    cols: out_comps(o),
+                    ms_slot: Some(k),
+                    compact_comps: None,
+                });
+            }
+        }
+
+        let mut channel_to_dword = BTreeMap::new();
+        let mut next_dword = 0u32;
+        let mut alloc = |key: DmChannelKey| {
+            channel_to_dword.entry(key).or_insert_with(|| {
+                let d = next_dword;
+                next_dword += 1;
+                d
+            });
+        };
+        for (c, &w) in written_pos0.iter().enumerate() {
+            if w {
+                alloc(DmChannelKey::Pos0(c as u8));
+            }
+        }
+        for spec in &outputs[1..] {
+            if let Some(comps) = &spec.compact_comps {
+                for comp in comps {
+                    match *comp {
+                        DmCompactOutComp::Single { reg, chan, conv } => {
+                            if written_reg_chan.contains(&(reg, chan)) {
+                                alloc(DmChannelKey::Param(reg, chan, conv));
+                            }
+                        }
+                        DmCompactOutComp::PackedF16Pair { lo, hi } => {
+                            if written_reg_chan.contains(&(lo.0, lo.1)) {
+                                alloc(DmChannelKey::Param(lo.0, lo.1, lo.2));
+                            }
+                            if let Some(hi) = hi {
+                                if written_reg_chan.contains(&(hi.0, hi.1)) {
+                                    alloc(DmChannelKey::Param(hi.0, hi.1, hi.2));
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if let Some(j) = spec.ms_slot {
+                let e = slots[j];
+                let start = output_comp_start(e);
+                let n = output_comp_count(e);
+                for comp_idx in 0..n {
+                    let chan = start + comp_idx;
+                    if chan < 4 && written_reg_chan.contains(&(e.register, chan as u8)) {
+                        alloc(DmChannelKey::Param(
+                            e.register,
+                            chan as u8,
+                            param_conv_kind(e, &raw32_compr_regs),
+                        ));
+                    }
+                }
+            }
+        }
+        Self {
+            outputs,
+            channel_to_dword,
+            raw32_compr_regs,
+            vert_dwords: next_dword,
+        }
+    }
+
+    /// Exact number of packed DXIL `OSG1` vertex output rows (matching `GraphicsIo::place(Dir::Out)`),
+    /// packing narrow clip/cull distances and `<4`-col outputs.
     fn packed_output_rows(&self) -> u32 {
         let mut gfx_io = GraphicsIo::new(super::container::Stage::Mesh);
         for spec in &self.outputs {
-            let _ = gfx_io.output(GSig::new(&spec.name, spec.index, spec.kind, spec.ct, spec.cols));
+            let mut gsig = GSig::new(&spec.name, spec.index, spec.kind, spec.ct, spec.cols);
+            if let Some(ip) = spec.interp {
+                gsig = gsig.interp(ip);
+            }
+            let _ = gfx_io.output(gsig);
         }
         gfx_io.output_vectors()
     }
@@ -800,6 +1776,61 @@ pub fn assess_direct_mesh_eligibility(
     code: &[u8],
     ms: &MsInterface,
     ps_inputs: Option<&[SigElement]>,
+    guest_wave64: bool,
+    caps: DirectMeshCaps,
+) -> Result<DirectMeshEligibility, DirectMeshRejectReason> {
+    assess_direct_mesh_eligibility_inner(code, ms, ps_inputs, None, guest_wave64, caps)
+}
+
+/// Fallback-only eligibility gate for `UCL_DIRECT_MESH_COMPACT_LINK=1`: builds a dense
+/// [`DmCompactLink`] from `(ms_code, ms, ps_code, ps)` and verifies the compacted MS↔PS pair
+/// fits within the 32 KiB `ms_6_6` output budget and all DirectMesh wave/sync/TGSM invariants.
+pub fn assess_direct_mesh_eligibility_compact(
+    ms_code: &[u8],
+    ms: &MsInterface,
+    ps_code: &[u8],
+    ps: &PsInterface,
+    guest_wave64: bool,
+    caps: DirectMeshCaps,
+) -> Result<(DirectMeshEligibility, Arc<DmCompactLink>), DirectMeshRejectReason> {
+    let link = DmCompactLink::build(ms_code, ms, ps_code, ps)
+        .ok_or(DirectMeshRejectReason::PassthroughSplit)?;
+    let elig = assess_direct_mesh_eligibility_inner(
+        ms_code,
+        ms,
+        Some(&ps.inputs),
+        Some(&link),
+        guest_wave64,
+        caps,
+    )?;
+    Ok((elig, Arc::new(link)))
+}
+
+fn log_residual_passthrough_split_once(link: &DmCompactLink, max_vertices: u32, eff_vertices: u32, cap: u32) {
+    static SEEN: OnceLock<Mutex<BTreeSet<u64>>> = OnceLock::new();
+    let set = SEEN.get_or_init(|| Mutex::new(BTreeSet::new()));
+    let mut guard = set.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() < 16 && guard.insert(link.digest) {
+        crate::xlog_info!(
+            "[DIRECT-MESH-SPLIT] residual PassthroughSplit after DmCompactLink: orig_rows={} compact_rows={} vertex_bytes={} f16_row_bytes={} ps_live_ch={} ms_live_ch={} max_verts={} eff_verts={} cap={}",
+            link.orig_rows,
+            link.compact_rows,
+            link.vertex_bytes(),
+            link.f16_row_bytes,
+            link.ps_live_channels,
+            link.ms_live_channels,
+            max_vertices,
+            eff_vertices,
+            cap,
+        );
+    }
+}
+
+fn assess_direct_mesh_eligibility_inner(
+    code: &[u8],
+    ms: &MsInterface,
+    ps_inputs: Option<&[SigElement]>,
+    compact_link: Option<&DmCompactLink>,
     guest_wave64: bool,
     caps: DirectMeshCaps,
 ) -> Result<DirectMeshEligibility, DirectMeshRejectReason> {
@@ -923,7 +1954,10 @@ pub fn assess_direct_mesh_eligibility(
     };
 
     let pos_clip_base = crate::gpu::recomp::pos_clip_base(code, &ms.outputs, ms.params.as_deref(), &cfg.insts);
-    let plan = DmPlanSpec::compute(ms, ps_inputs, &cfg.insts, pos_clip_base);
+    let plan = match compact_link {
+        Some(link) => DmPlanSpec::compute_compact(ms, link, &cfg.insts, pos_clip_base),
+        None => DmPlanSpec::compute(ms, ps_inputs, &cfg.insts, pos_clip_base),
+    };
     let total_rows = plan.packed_output_rows();
     if total_rows == 0 || total_rows > 32 || plan.vert_dwords > VAR_DM_VERT_MAX {
         return Err(DirectMeshRejectReason::OutputBudget);
@@ -935,7 +1969,14 @@ pub fn assess_direct_mesh_eligibility(
     let waterfall_seeds =
         super::waterfall::collapse_for_stage(&mut cfg, exec_wave64, split_wave64, None, coherent_images);
     let effective_max_vertices = static_gs_alloc_max_vertices(&cfg, ms, &waterfall_seeds);
-    if effective_max_vertices > direct_mesh_max_vertices_cap_rows(total_rows) {
+    let max_verts_cap = match compact_link {
+        Some(link) => direct_mesh_max_vertices_cap_bytes(link.vertex_bytes()),
+        None => direct_mesh_max_vertices_cap_rows(total_rows),
+    };
+    if effective_max_vertices > max_verts_cap {
+        if let Some(link) = compact_link {
+            log_residual_passthrough_split_once(link, ms.max_vertices, effective_max_vertices, max_verts_cap);
+        }
         return Err(DirectMeshRejectReason::PassthroughSplit);
     }
     let all_masks = std::env::var_os("UCL_X64_ALL_MASKS").is_some();
@@ -1029,7 +2070,20 @@ pub fn direct_mesh_init(
     pos_clip_base: Option<u64>,
     extra_tgsm_bytes: usize,
 ) -> LResult<()> {
-    let plan = DmPlanSpec::compute(ms, ps_inputs, &cfg.insts, pos_clip_base);
+    let (clean_ps_inputs, compact_link) = match ps_inputs {
+        Some(ins) => {
+            let (clean, link) = extract_compact_link(ins);
+            (Some(clean), link)
+        }
+        None => (None, None),
+    };
+    let plan = match compact_link.as_deref() {
+        Some(link) => DmPlanSpec::compute_compact(ms, link, &cfg.insts, pos_clip_base),
+        None => DmPlanSpec::compute(ms, clean_ps_inputs, &cfg.insts, pos_clip_base),
+    };
+    if plan.outputs.iter().any(|o| o.ct == GCt::F16) {
+        lw.s.require(super::shader::Feature::NativeLowPrecision);
+    }
     if plan.vert_dwords > VAR_DM_VERT_MAX {
         return Err(format!(
             "direct mesh staged component count {} exceeds limit ({VAR_DM_VERT_MAX})",
@@ -1094,32 +2148,60 @@ pub fn direct_mesh_init(
     let mut gfx_io = GraphicsIo::new(super::container::Stage::Mesh);
     let mut out_elements = Vec::with_capacity(plan.outputs.len());
     for (elem_idx, spec) in plan.outputs.iter().enumerate() {
-        let sig = gfx_io.output(GSig::new(&spec.name, spec.index, spec.kind, spec.ct, spec.cols));
-        let mut stage_dwords_map = [None; 4];
-        for c in 0..spec.cols as usize {
-            let key = if elem_idx == 0 {
-                Some(DmChannelKey::Pos0(c as u8))
-            } else {
-                spec.ms_slot.and_then(|j| {
-                    let e = slots[j];
-                    if c >= output_comp_count(e) {
-                        return None;
+        let mut gsig = GSig::new(&spec.name, spec.index, spec.kind, spec.ct, spec.cols);
+        if let Some(ip) = spec.interp {
+            gsig = gsig.interp(ip);
+        }
+        let sig = gfx_io.output(gsig);
+        let mut stage_comps = [DmOutCompStage::Single(None); 4];
+        if let Some(comps) = &spec.compact_comps {
+            for (c, comp) in comps.iter().enumerate() {
+                stage_comps[c] = match *comp {
+                    DmCompactOutComp::Single { reg, chan, conv } => {
+                        DmOutCompStage::Single(
+                            plan.channel_to_dword.get(&DmChannelKey::Param(reg, chan, conv)).copied(),
+                        )
                     }
-                    let chan = output_comp_start(e) + c;
-                    (chan < 4).then(|| {
-                        DmChannelKey::Param(e.register, chan as u8, param_conv_kind(e, &plan.raw32_compr_regs))
+                    DmCompactOutComp::PackedF16Pair { lo, hi } => {
+                        let lo_dw = plan
+                            .channel_to_dword
+                            .get(&DmChannelKey::Param(lo.0, lo.1, lo.2))
+                            .copied();
+                        let hi_dw = hi.and_then(|h| {
+                            plan.channel_to_dword
+                                .get(&DmChannelKey::Param(h.0, h.1, h.2))
+                                .copied()
+                        });
+                        DmOutCompStage::PackedF16Pair(lo_dw, hi_dw)
+                    }
+                };
+            }
+        } else {
+            for c in 0..spec.cols as usize {
+                let key = if elem_idx == 0 {
+                    Some(DmChannelKey::Pos0(c as u8))
+                } else {
+                    spec.ms_slot.and_then(|j| {
+                        let e = slots[j];
+                        if c >= output_comp_count(e) {
+                            return None;
+                        }
+                        let chan = output_comp_start(e) + c;
+                        (chan < 4).then(|| {
+                            DmChannelKey::Param(e.register, chan as u8, param_conv_kind(e, &plan.raw32_compr_regs))
+                        })
                     })
-                })
-            };
-            if let Some(d) = key.and_then(|k| plan.channel_to_dword.get(&k).copied()) {
-                stage_dwords_map[c] = Some(d);
+                };
+                if let Some(d) = key.and_then(|k| plan.channel_to_dword.get(&k).copied()) {
+                    stage_comps[c] = DmOutCompStage::Single(Some(d));
+                }
             }
         }
         out_elements.push(DirectMeshOut {
             sig,
             cols: spec.cols,
-            float: spec.float,
-            stage_dwords: stage_dwords_map,
+            ct: spec.ct,
+            stage_comps,
         });
     }
 
@@ -1302,16 +2384,24 @@ impl Lw {
                                             continue;
                                         }
                                         let key = DmChannelKey::Param(e.register, chan as u8, conv);
-                                        if let Some(&dw) = ch_map.get(&key) {
+                                        let key_f16 = DmChannelKey::Param(e.register, chan as u8, DmConvKind::ToF16Bits);
+                                        let dw_main = ch_map.get(&key).copied();
+                                        let dw_f16 = ch_map.get(&key_f16).copied();
+                                        if dw_main.is_some() || dw_f16.is_some() {
                                             let r = srcs[dword_base + chan / 2];
                                             let raw16 = if chan % 2 == 0 {
                                                 self.andc(r, 0xFFFF)
                                             } else {
                                                 self.lshrc(r, 16)
                                             };
-                                            let f = self.s.f16_to_f32(raw16);
-                                            let v = self.bits(f);
-                                            push_st(VAR_DM_VERT + dw, v);
+                                            if let Some(dw) = dw_main {
+                                                let f = self.s.f16_to_f32(raw16);
+                                                let v = self.bits(f);
+                                                push_st(VAR_DM_VERT + dw, v);
+                                            }
+                                            if let Some(dw) = dw_f16 {
+                                                push_st(VAR_DM_VERT + dw, raw16);
+                                            }
                                         }
                                     }
                                 }
@@ -1327,12 +2417,20 @@ impl Lw {
                                     let chan = start + comp_idx;
                                     if chan < 4 && enabled(chan) {
                                         let key = DmChannelKey::Param(e.register, chan as u8, conv);
-                                        if let Some(&dw) = ch_map.get(&key) {
+                                        let key_f16 = DmChannelKey::Param(e.register, chan as u8, DmConvKind::ToF16Bits);
+                                        let dw_main = ch_map.get(&key).copied();
+                                        let dw_f16 = ch_map.get(&key_f16).copied();
+                                        if dw_main.is_some() || dw_f16.is_some() {
                                             let raw = comp(self, chan);
                                             let raw16 = self.andc(raw, 0xFFFF);
-                                            let f = self.s.f16_to_f32(raw16);
-                                            let v = self.bits(f);
-                                            push_st(VAR_DM_VERT + dw, v);
+                                            if let Some(dw) = dw_main {
+                                                let f = self.s.f16_to_f32(raw16);
+                                                let v = self.bits(f);
+                                                push_st(VAR_DM_VERT + dw, v);
+                                            }
+                                            if let Some(dw) = dw_f16 {
+                                                push_st(VAR_DM_VERT + dw, raw16);
+                                            }
                                         }
                                     }
                                 }
@@ -1348,17 +2446,49 @@ impl Lw {
                                     let chan = start + comp_idx;
                                     if chan < 4 && enabled(chan) {
                                         let key = DmChannelKey::Param(e.register, chan as u8, conv);
-                                        if let Some(&dw) = ch_map.get(&key) {
+                                        let key_f16 = DmChannelKey::Param(e.register, chan as u8, DmConvKind::ToF16Bits);
+                                        let dw_main = ch_map.get(&key).copied();
+                                        let dw_f16 = ch_map.get(&key_f16).copied();
+                                        if dw_main.is_some() || dw_f16.is_some() {
                                             let raw = comp(self, chan);
-                                            let v = match (e.component_type, compr) {
-                                                (3 | 6, true) => {
-                                                    let f = self.s.f16_to_f32(raw);
-                                                    self.bits(f)
-                                                }
-                                                (2 | 5, true) => self.sx16(raw),
-                                                _ => raw,
-                                            };
-                                            push_st(VAR_DM_VERT + dw, v);
+                                            if let Some(dw) = dw_main {
+                                                let v = match (e.component_type, compr) {
+                                                    (3 | 6, true) => {
+                                                        let f = self.s.f16_to_f32(raw);
+                                                        self.bits(f)
+                                                    }
+                                                    (2 | 5, true) => self.sx16(raw),
+                                                    _ => raw,
+                                                };
+                                                push_st(VAR_DM_VERT + dw, v);
+                                            }
+                                            if let Some(dw) = dw_f16 {
+                                                let h16 = match (e.component_type, compr) {
+                                                    (3 | 6, true) => self.andc(raw, 0xFFFF),
+                                                    (3 | 6, false) => {
+                                                        let f = self.f(raw);
+                                                        self.f32_to_f16_rne(f)
+                                                    }
+                                                    (1 | 4, _) => {
+                                                        let f32_ty = self.s.m.f32();
+                                                        let f = self.s.m.cast(CastOp::UIToFP, raw, f32_ty);
+                                                        self.f32_to_f16_rne(f)
+                                                    }
+                                                    (2 | 5, true) => {
+                                                        let sx = self.sx16(raw);
+                                                        let f32_ty = self.s.m.f32();
+                                                        let f = self.s.m.cast(CastOp::SIToFP, sx, f32_ty);
+                                                        self.f32_to_f16_rne(f)
+                                                    }
+                                                    (2 | 5, false) => {
+                                                        let f32_ty = self.s.m.f32();
+                                                        let f = self.s.m.cast(CastOp::SIToFP, raw, f32_ty);
+                                                        self.f32_to_f16_rne(f)
+                                                    }
+                                                    _ => self.andc(raw, 0xFFFF),
+                                                };
+                                                push_st(VAR_DM_VERT + dw, h16);
+                                            }
                                         }
                                     }
                                 }
@@ -1391,10 +2521,10 @@ impl Lw {
     pub fn direct_mesh_epilogue(&mut self) -> LResult<()> {
         let (slot, tgsm, vert_dwords, ms, out_specs) = {
             let dm = self.direct_mesh.as_ref().expect("direct_mesh");
-            let specs: Vec<(Sig, u8, bool, [Option<u32>; 4])> = dm
+            let specs: Vec<(Sig, u8, GCt, [DmOutCompStage; 4])> = dm
                 .out_elements
                 .iter()
-                .map(|o| (o.sig, o.cols, o.float, o.stage_dwords))
+                .map(|o| (o.sig, o.cols, o.ct, o.stage_comps))
                 .collect();
             (dm.slot, dm.tgsm, dm.vert_dwords, dm.ms.clone(), specs)
         };
@@ -1425,13 +2555,39 @@ impl Lw {
         let threads = ms.threads.max(1);
         let ok_v = self.cmp(Pred::ULt, slot, nv);
         self.guarded(ok_v, &mut |lw| {
-            for &(sig, cols, float, stage_dwords) in &out_specs {
+            for &(sig, cols, ct, stage_comps) in &out_specs {
                 for c in 0..cols {
-                    let raw = match stage_dwords[c as usize] {
-                        Some(d) => staged_verts[d as usize],
-                        None => lw.c(0),
+                    let val = match stage_comps[c as usize] {
+                        DmOutCompStage::Single(dw) => {
+                            let raw = match dw {
+                                Some(d) => staged_verts[d as usize],
+                                None => lw.c(0),
+                            };
+                            match ct {
+                                GCt::F32 => lw.f(raw),
+                                GCt::F16 => {
+                                    let f = lw.f(raw);
+                                    let f16_ty = lw.s.m.f16();
+                                    lw.s.m.cast(CastOp::FPTrunc, f, f16_ty)
+                                }
+                                _ => raw,
+                            }
+                        }
+                        DmOutCompStage::PackedF16Pair(lo_dw, hi_dw) => {
+                            let lo = match lo_dw {
+                                Some(d) => lw.andc(staged_verts[d as usize], 0xFFFF),
+                                None => lw.c(0),
+                            };
+                            match hi_dw {
+                                Some(d) => {
+                                    let hi = lw.andc(staged_verts[d as usize], 0xFFFF);
+                                    let hi_sh = lw.shlc(hi, 16);
+                                    lw.or(lo, hi_sh)
+                                }
+                                None => lo,
+                            }
+                        }
                     };
-                    let val = if float { lw.f(raw) } else { raw };
                     let dm = lw.direct_mesh.as_mut().expect("direct_mesh");
                     dm.io.store_vertex_output(&mut lw.s, sig, 0, c, val, slot);
                 }
@@ -1443,9 +2599,18 @@ impl Lw {
         if ms.max_vertices > threads {
             let start = self.addc(slot, threads);
             while_idx_lt(self, start, nv, threads, |lw, vidx| {
-                for &(sig, cols, float, _) in &out_specs {
-                    let z = lw.c(0);
-                    let val = if float { lw.f(z) } else { z };
+                for &(sig, cols, ct, _) in &out_specs {
+                    let val = match ct {
+                        GCt::F32 => {
+                            let z = lw.c(0);
+                            lw.f(z)
+                        }
+                        GCt::F16 => {
+                            let f16_ty = lw.s.m.f16();
+                            lw.s.m.const_float(f16_ty, 0)
+                        }
+                        _ => lw.c(0),
+                    };
                     for c in 0..cols {
                         let dm = lw.direct_mesh.as_mut().expect("direct_mesh");
                         dm.io.store_vertex_output(&mut lw.s, sig, 0, c, val, vidx);
@@ -2523,5 +3688,256 @@ mod tests {
             bound_sdwa >= 63,
             "SDWA redirected mask destination SDST=s4 must not under-approximate max_vertices (got {bound_sdwa}, expected >= 63)"
         );
+    }
+
+    #[test]
+    fn direct_mesh_f16_row_validator_accounting_matches_dxil_dll() {
+        // Default OFF check & opt-in toggle for `UCL_DIRECT_MESH_COMPACT_LINK`.
+        if std::env::var_os("UCL_DIRECT_MESH_COMPACT_LINK").is_none() {
+            assert!(
+                !direct_mesh_compact_link_wanted(),
+                "UCL_DIRECT_MESH_COMPACT_LINK must default OFF"
+            );
+        }
+        {
+            let _on = set_direct_mesh_compact_link_for_test(true);
+            assert!(direct_mesh_compact_link_wanted());
+        }
+        // 16 rows (SV_Position + 15 half4) @ 128 verts = 32,768 B -> must ALWAYS validate cleanly.
+        let dxil_16 = build_f16_row_probe_mesh(15, true).expect("build 16-row F16 probe");
+        validate::validate(&dxil_16).expect("16-row F16 mesh (128 verts) must validate");
+
+        // 17 rows (SV_Position + 16 half4) @ 128 verts: empirically verify validator accounting
+        // (16 B/row on DXIL 6.6 -> rejected; 8 B/row if a validator ever supports it -> accepted)
+        // matches `probe_validator_f16_row_bytes()`.
+        let dxil_17 = build_f16_row_probe_mesh(16, true).expect("build 17-row F16 probe");
+        let probed = probe_validator_f16_row_bytes();
+        if validate::validator_supported() {
+            let ok_17 = validate::validate(&dxil_17).is_ok();
+            assert_eq!(
+                probed,
+                if ok_17 { 8 } else { 16 },
+                "probe_validator_f16_row_bytes() must match dxil.dll 17-row F16 validation result"
+            );
+        } else {
+            assert_eq!(probed, 16, "without >= 1.8 validator, probe must fail closed to 16 B/row");
+        }
+    }
+
+    #[test]
+    fn direct_mesh_compact_link_qualifies_20row_split32_mesh_and_validates_ms_and_ps() {
+        use crate::gpu::recomp::{OutputParam, PsAttr, PsInterface};
+
+        const V: u64 = 256;
+        let rtx3060 = DirectMeshCaps { wave32_only: true, graphics_wave32: true };
+
+        // Construct a 20-row 128v/128t `[split=32]` MS↔PS pair (exceeds 16-row ceiling -> standard
+        // DirectMesh rejects with `PassthroughSplit`):
+        // - Row 0: `SV_Position`
+        // - Params 0..3 (`ParamPacking::PackedF16`): 4 packed params expanding to 8 PS inputs
+        //   (`TEXCOORD0..7`, regs 1..=8), of which `TEXCOORD0..3` are flat f16 (16 f16 channels ->
+        //   2 `uint4` rows!) and `TEXCOORD4..7` are linear f16 with only `.xy` live in PS (8 ch -> 2 rows).
+        // - Params 4..11 (`ParamPacking::Raw32`): 8 float4 params (`TEXCOORD8..15`, regs 9..=16),
+        //   of which 4 are dead in PS, 4 have `.xyz` live (12 ch -> 3 rows).
+        // - Params 12..14 (`ParamPacking::Raw32`): 3 flat uint params (`TEXCOORD16..18`, regs 17..=19),
+        //   each with only `.x` live in PS (3 ch -> 1 `uint4` row).
+        // Total unpacked rows = 1 + 8 + 8 + 3 = 20 rows (cap 96 < 128 -> PassthroughSplit).
+        // Compact rows = 1 (SV_Position) + 3 (flat: 8 f16 pairs + 3 u32 = 11 u32 -> 3 uint4 rows)
+        //              + 5 (linear: 8 + 12 = 20 f32 -> 5 float4 rows) = 9 rows <= 16 (cap 128 == 128!).
+        let mut ms_outputs = vec![sig("SV_Position", 1, 3, 0, 0xF)];
+        let mut ps_inputs = vec![sig("SV_Position", 1, 3, 0, 0xF)];
+        let mut ms_params = Vec::new();
+        let mut ps_attrs = Vec::new();
+
+        // 4 PackedF16 params -> 8 registers (1..=8), TEXCOORD0..7
+        for p in 0..4u32 {
+            let lo_reg = 1 + p * 2;
+            let hi_reg = lo_reg + 1;
+            let lo_idx = p * 2;
+            let hi_idx = lo_idx + 1;
+            let is_flat = p < 2;
+            ms_outputs.push(SigElement { index: lo_idx, ..sig("TEXCOORD", 0, 6, lo_reg, 0xF) });
+            ms_outputs.push(SigElement { index: hi_idx, ..sig("TEXCOORD", 0, 6, hi_reg, 0xF) });
+            ps_inputs.push(SigElement { index: lo_idx, ..sig("TEXCOORD", 0, 6, lo_reg, 0xF) });
+            ps_inputs.push(SigElement { index: hi_idx, ..sig("TEXCOORD", 0, 6, hi_reg, 0xF) });
+            ms_params.push(OutputParam {
+                register: lo_reg,
+                hi_register: Some(hi_reg),
+                packing: ParamPacking::PackedF16,
+            });
+            ps_attrs.push(PsAttr {
+                kind: 6,
+                register: lo_reg as u8,
+                hi_register: Some(hi_reg as u8),
+                mask: 0xF,
+                spi_slot: p as u8,
+                flags: if is_flat { 25 } else { 26 },
+                flat: is_flat,
+            });
+        }
+        // 8 linear float4 params -> regs 9..=16, TEXCOORD8..15
+        for i in 0..8u32 {
+            let reg = 9 + i;
+            let idx = 8 + i;
+            ms_outputs.push(SigElement { index: idx, ..sig("TEXCOORD", 0, 3, reg, 0xF) });
+            ps_inputs.push(SigElement { index: idx, ..sig("TEXCOORD", 0, 3, reg, 0xF) });
+            ms_params.push(OutputParam {
+                register: reg,
+                hi_register: None,
+                packing: ParamPacking::Raw32,
+            });
+            ps_attrs.push(PsAttr {
+                kind: 6,
+                register: reg as u8,
+                hi_register: None,
+                mask: 0xF,
+                spi_slot: (4 + i) as u8,
+                flags: 2,
+                flat: false,
+            });
+        }
+        // 3 flat uint params -> regs 17..=19, TEXCOORD16..18
+        for i in 0..3u32 {
+            let reg = 17 + i;
+            let idx = 16 + i;
+            ms_outputs.push(SigElement { index: idx, ..sig("TEXCOORD", 0, 1, reg, 0xF) });
+            ps_inputs.push(SigElement { index: idx, ..sig("TEXCOORD", 0, 1, reg, 0xF) });
+            ms_params.push(OutputParam {
+                register: reg,
+                hi_register: None,
+                packing: ParamPacking::Raw32,
+            });
+            ps_attrs.push(PsAttr {
+                kind: 6,
+                register: reg as u8,
+                hi_register: None,
+                mask: 0xF,
+                spi_slot: (12 + i) as u8,
+                flags: 1,
+                flat: true,
+            });
+        }
+
+        let ms = MsInterface {
+            outputs: ms_outputs,
+            threads: 128,
+            max_vertices: 128,
+            max_primitives: 128,
+            params: Some(ms_params),
+        };
+        let ps = PsInterface {
+            inputs: ps_inputs.clone(),
+            outputs: vec![sig("SV_Target", 64, 3, 0, 0xF)],
+            input_ena: 0x302, // linear center I/J in v0/v1 + pos.xy
+            attrs: Some(ps_attrs),
+        };
+
+        // MS exports dynamic M0 (unbounded -> eff_max_vertices = 128) + pos0 + all 15 params + prim.
+        let mut ms_ops: Vec<(&str, &str, Vec<(&str, u64)>, Option<u32>)> = vec![
+            ("S_MOV_B32", "ENC_SOP1", vec![("SDST", 124), ("SSRC0", 0)], None),
+            ("S_SENDMSG", "ENC_SOPP", vec![("SIMM16", 9)], None),
+            ("V_MOV_B32", "ENC_VOP1", vec![("VDST", 2), ("SRC0", 242)], None), // 1.0f
+            ("EXP", "ENC_EXP", vec![("TGT", 12), ("EN", 0xF), ("VSRC0", 2), ("VSRC1", 2), ("VSRC2", 2), ("VSRC3", 2)], None),
+        ];
+        for p in 0..15u64 {
+            ms_ops.push((
+                "EXP",
+                "ENC_EXP",
+                vec![("TGT", 32 + p), ("EN", 0xF), ("VSRC0", 2), ("VSRC1", 2), ("VSRC2", 2), ("VSRC3", 2)],
+                None,
+            ));
+        }
+        ms_ops.push(("EXP", "ENC_EXP", vec![("TGT", 20), ("EN", 1), ("VSRC0", 5), ("DONE", 1)], None));
+        let mut ms_code = Vec::new();
+        for (n, e, f, l) in &ms_ops {
+            ms_code.extend(encode(n, e, f, *l).unwrap());
+        }
+        ms_code.extend(encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap());
+
+        // PS reads:
+        // - attr 0..1 (flat PackedF16): all 8 f16 channels per attr via `v_interp_p2_f16` (16 flat f16 ch)
+        // - attr 2..3 (linear PackedF16): only lo.xy + hi.xy via `v_interp_p2_f16` (8 linear f16 ch)
+        // - attr 4..7 (linear float4): .xyz via `v_interp_p2_f32` (12 linear f32 ch); attr 8..11 DEAD!
+        // - attr 12..14 (flat uint): .x via `v_interp_mov_f32` (3 flat u32 ch)
+        // Plus one unexported/dead channel check via extra PS attr if needed.
+        let mut ps_code = Vec::new();
+        for acc in 10..14u64 {
+            ps_code.extend(encode("V_MOV_B32", "ENC_VOP1", &[("VDST", acc), ("SRC0", 128)], None).unwrap());
+        }
+        for attr in 0..2u64 {
+            for chan in 0..4u64 {
+                for high in 0..2u64 {
+                    let s0 = attr | (chan << 6) | (high << 8);
+                    ps_code.extend(encode("V_INTERP_P1LL_F16", "ENC_VOP3", &[("VDST", 4), ("SRC0", s0), ("SRC1", V)], None).unwrap());
+                    ps_code.extend(encode("V_INTERP_P2_F16", "ENC_VOP3", &[("VDST", 4), ("SRC0", s0), ("SRC1", V + 1), ("SRC2", V + 4), ("OP_SEL", if high == 1 { 8 } else { 0 })], None).unwrap());
+                    ps_code.extend(encode("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 10), ("SRC0", V + 10), ("VSRC1", 4)], None).unwrap());
+                }
+            }
+        }
+        for attr in 2..4u64 {
+            for chan in 0..2u64 {
+                for high in 0..2u64 {
+                    let s0 = attr | (chan << 6) | (high << 8);
+                    ps_code.extend(encode("V_INTERP_P1LL_F16", "ENC_VOP3", &[("VDST", 5), ("SRC0", s0), ("SRC1", V)], None).unwrap());
+                    ps_code.extend(encode("V_INTERP_P2_F16", "ENC_VOP3", &[("VDST", 5), ("SRC0", s0), ("SRC1", V + 1), ("SRC2", V + 5), ("OP_SEL", if high == 1 { 8 } else { 0 })], None).unwrap());
+                    ps_code.extend(encode("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 11), ("SRC0", V + 11), ("VSRC1", 5)], None).unwrap());
+                }
+            }
+        }
+        for attr in 4..8u64 {
+            for chan in 0..3u64 {
+                ps_code.extend(encode("V_INTERP_P1_F32", "ENC_VINTRP", &[("VDST", 6), ("VSRC", 0), ("ATTR", attr), ("ATTRCHAN", chan)], None).unwrap());
+                ps_code.extend(encode("V_INTERP_P2_F32", "ENC_VINTRP", &[("VDST", 6), ("VSRC", 1), ("ATTR", attr), ("ATTRCHAN", chan)], None).unwrap());
+                ps_code.extend(encode("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 12), ("SRC0", V + 12), ("VSRC1", 6)], None).unwrap());
+            }
+        }
+        for attr in 12..15u64 {
+            ps_code.extend(encode("V_INTERP_MOV_F32", "ENC_VINTRP", &[("VDST", 7), ("VSRC", 2), ("ATTR", attr), ("ATTRCHAN", 0)], None).unwrap());
+            ps_code.extend(encode("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 13), ("SRC0", V + 13), ("VSRC1", 7)], None).unwrap());
+        }
+        ps_code.extend(encode("EXP", "ENC_EXP", &[("TGT", 0), ("EN", 0xF), ("VSRC0", 10), ("VSRC1", 11), ("VSRC2", 12), ("VSRC3", 13), ("DONE", 1), ("VM", 1)], None).unwrap());
+        ps_code.extend(encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap());
+
+        // 1. Standard DirectMesh MUST reject with `PassthroughSplit` (20 rows -> cap 96 < 128).
+        assert_eq!(
+            assess_direct_mesh_eligibility(&ms_code, &ms, Some(&ps_inputs), false, rtx3060),
+            Err(DirectMeshRejectReason::PassthroughSplit),
+            "20-row 128v mesh must reject with PassthroughSplit without compact link"
+        );
+
+        // 2. Fallback `DmCompactLink` repacks 20 rows -> 9 rows (cap 128 == 128) and qualifies!
+        let (_elig, link) = assess_direct_mesh_eligibility_compact(&ms_code, &ms, &ps_code, &ps, false, rtx3060)
+            .expect("20-row 128v mesh must qualify via DmCompactLink");
+        assert_eq!(link.orig_rows, 20, "expected 20 original rows");
+        assert_eq!(link.compact_rows, 9, "expected 1 SV_Position + 3 flat uint4 + 5 linear float4 = 9 compact rows");
+        assert!(
+            link.rows.iter().any(|r| r.comps.iter().any(|c| matches!(c, DmCompactOutComp::PackedF16Pair { hi: Some(_), .. }))),
+            "flat f16 channels must be packed 2:1 into uint4"
+        );
+
+        // 3. Translate & validate BOTH compact MS and compact PS via `dxil.dll`.
+        let opts = KernelOptions { wave64: false, split: false, mem_windows: 1, sampler_base: 0 };
+        let k_ms = translate_direct_mesh_with_compact_link(&ms_code, opts, &ms, &ps_inputs, false, &[], link.clone())
+            .expect("translate compact DirectMesh MS");
+        validate::validate(&k_ms.dxil).expect("validate compact DirectMesh MS");
+        let k_ps = translate_pixel_with_compact_link(&ps_code, opts, &ps, &[], 0, false, link.clone())
+            .expect("translate compact DirectMesh PS");
+        validate::validate(&k_ps.dxil).expect("validate compact DirectMesh PS");
+
+        // 4. Verify MS OSG1 and PS ISG1 declare identical compact TEXCOORD rows (8 user rows).
+        let (_, ms_osg) = crate::gpu::dxbc::signatures(&k_ms.dxil);
+        let (ps_isg, _) = crate::gpu::dxbc::signatures(&k_ps.dxil);
+        let ms_tex: Vec<(u32, u32, u8)> = ms_osg
+            .iter()
+            .filter(|e| e.name == "TEXCOORD")
+            .map(|e| (e.index, e.component_type, e.mask))
+            .collect();
+        let ps_tex: Vec<(u32, u32, u8)> = ps_isg
+            .iter()
+            .filter(|e| e.name == "TEXCOORD")
+            .map(|e| (e.index, e.component_type, e.mask))
+            .collect();
+        assert_eq!(ms_tex.len(), 8, "expected 8 compact TEXCOORD rows (3 flat uint4 + 5 linear float4)");
+        assert_eq!(ms_tex, ps_tex, "MS OSG1 and PS ISG1 compact TEXCOORD signatures must match 1:1");
     }
 }
