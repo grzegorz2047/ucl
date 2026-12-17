@@ -843,38 +843,11 @@ impl State {
                     c.imm_dropped,
                     pv_suffix
                 );
-                if s.free.compacted_l1_tiles > 0
-                    || s.free.migrated_l0_tiles > 0
-                    || s.free.pools_drained > 0
-                    || s.free.migration_parked_plans > 0
-                    || s.free.migration_aborted_tiles > 0
+                if sparse_compact_enabled()
+                    || sparse_l0_migrate_enabled()
+                    || s.free.has_any_compaction_activity()
                 {
-                    let l0_pools = s
-                        .pools
-                        .iter()
-                        .enumerate()
-                        .filter(|&(h, p)| p.is_some() && s.free.is_l0(h))
-                        .count();
-                    crate::xlog_info!(
-                        "sparse pool compaction: drained {} L1 pools, compacted {} L1 tiles ({} MB), migrated {} cold tiles to L0 ({} MB), immediate {} tiles, parked {} plans (submit {}, reclaim {}; {} tiles committed [submit {}, reclaim {}]), aborted {} tiles (submit {}, reclaim {}), live L0 pools {} ({} MB)",
-                        s.free.pools_drained,
-                        s.free.compacted_l1_tiles,
-                        (s.free.compacted_l1_tiles as usize * TILE) >> 20,
-                        s.free.migrated_l0_tiles,
-                        (s.free.migrated_l0_tiles as usize * TILE) >> 20,
-                        s.free.migration_immediate_tiles,
-                        s.free.migration_parked_plans,
-                        s.free.migration_parked_plans_submit,
-                        s.free.migration_parked_plans_reclaim,
-                        s.free.migration_parked_committed_tiles,
-                        s.free.migration_parked_committed_tiles_submit,
-                        s.free.migration_parked_committed_tiles_reclaim,
-                        s.free.migration_aborted_tiles,
-                        s.free.migration_aborted_tiles_submit,
-                        s.free.migration_aborted_tiles_reclaim,
-                        l0_pools,
-                        (l0_pools * POOL_TILES as usize * TILE) >> 20,
-                    );
+                    s.log_compaction_summary("submit");
                 }
             }
         }
@@ -1031,6 +1004,223 @@ impl State {
     }
 }
 
+struct SendMaintDevice(ID3D12Device);
+// D3D12 devices are free-threaded COM objects.
+unsafe impl Send for SendMaintDevice {}
+
+const POST_HANDOFF_WAKE_IMMEDIATE_RETRIES: u32 = 4;
+const POST_HANDOFF_WAKE_MAX_RETRIES: u32 = 64;
+const POST_HANDOFF_WAKE_RETRY_GAP: std::time::Duration = std::time::Duration::from_millis(25);
+const POST_HANDOFF_WAKE_COALESCE_WINDOW: std::time::Duration = std::time::Duration::from_millis(250);
+
+struct WakeLatchState {
+    dev: Option<SendMaintDevice>,
+    armed_epoch: u64,
+    last_accepted_epoch: u64,
+    last_accepted_at: Option<std::time::Instant>,
+    retries: u32,
+    last_attempt: Option<std::time::Instant>,
+}
+
+impl WakeLatchState {
+    const fn new() -> Self {
+        Self {
+            dev: None,
+            armed_epoch: 0,
+            last_accepted_epoch: 0,
+            last_accepted_at: None,
+            retries: 0,
+            last_attempt: None,
+        }
+    }
+}
+
+/// Coalesced post-handoff maintenance wake latch held strictly outside `STATE`.
+///
+/// Armed when `before_execute_locked_with_writes` sees `has_deferred_submit_compact_due()` and
+/// flushed from `SparseSubmitHandoffGuard::drop` strictly AFTER `gate.exit_raw()` releases the
+/// submission handoff gate (so `ucl-local-reclaim` wakes against a quiescent gate rather than
+/// hitting `handoff snap busy`). Retries boundedly on subsequent drops if the reclaim tracker
+/// rejects the wake (busy/cooldown/in-flight), while coalescing duplicate wakes for an already
+/// accepted deferred-due epoch.
+pub(super) struct PostHandoffWakeLatch {
+    armed: AtomicBool,
+    state: Mutex<WakeLatchState>,
+    requested: AtomicU64,
+    accepted: AtomicU64,
+    deferred_busy: AtomicU64,
+}
+
+impl PostHandoffWakeLatch {
+    pub(super) const fn new() -> Self {
+        Self {
+            armed: AtomicBool::new(false),
+            state: Mutex::new(WakeLatchState::new()),
+            requested: AtomicU64::new(0),
+            accepted: AtomicU64::new(0),
+            deferred_busy: AtomicU64::new(0),
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn is_armed(&self) -> bool {
+        self.armed.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(super) fn stats(&self) -> (u64, u64, u64) {
+        (
+            self.requested.load(Ordering::Relaxed),
+            self.accepted.load(Ordering::Relaxed),
+            self.deferred_busy.load(Ordering::Relaxed),
+        )
+    }
+
+    pub(super) fn latch(&self, dev: ID3D12Device, due_epoch: u64) {
+        let drop_dev = {
+            let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if due_epoch != 0
+                && g.last_accepted_epoch == due_epoch
+                && g.last_accepted_at
+                    .is_some_and(|t| t.elapsed() < POST_HANDOFF_WAKE_COALESCE_WINDOW)
+            {
+                Some(SendMaintDevice(dev))
+            } else {
+                let same_armed = g.dev.is_some() && g.armed_epoch == due_epoch;
+                let old = g.dev.replace(SendMaintDevice(dev));
+                if !same_armed {
+                    g.armed_epoch = due_epoch;
+                    g.retries = 0;
+                    g.last_attempt = None;
+                    self.requested.fetch_add(1, Ordering::Relaxed);
+                    self.armed.store(true, Ordering::Release);
+                }
+                old
+            }
+        };
+        drop(drop_dev);
+    }
+
+    pub(super) fn disarm(&self) {
+        if !self.armed.load(Ordering::Acquire) {
+            return;
+        }
+        let old = {
+            let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            g.retries = 0;
+            g.last_attempt = None;
+            self.armed.store(false, Ordering::Release);
+            g.dev.take()
+        };
+        drop(old);
+    }
+
+    pub(super) fn note_worker_skipped(&self) {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.last_accepted_epoch = 0;
+        g.last_accepted_at = None;
+    }
+
+    pub(super) fn flush_with(&self, dispatch: impl FnOnce(&ID3D12Device, u64) -> bool) -> bool {
+        if !self.armed.load(Ordering::Acquire) {
+            return false;
+        }
+        let (dev, epoch) = {
+            let g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(ref d) = g.dev else {
+                self.armed.store(false, Ordering::Release);
+                return false;
+            };
+            if g.retries >= POST_HANDOFF_WAKE_IMMEDIATE_RETRIES
+                && g.last_attempt.is_some_and(|t| t.elapsed() < POST_HANDOFF_WAKE_RETRY_GAP)
+            {
+                return false;
+            }
+            (d.0.clone(), g.armed_epoch)
+        };
+        let accepted = dispatch(&dev, POOL_TILES as u64 * TILE as u64);
+        drop(dev);
+        let old_dev = {
+            let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if g.dev.is_none() || g.armed_epoch != epoch {
+                None
+            } else if accepted {
+                g.last_accepted_epoch = epoch;
+                g.last_accepted_at = Some(std::time::Instant::now());
+                g.retries = 0;
+                g.last_attempt = None;
+                self.armed.store(false, Ordering::Release);
+                self.accepted.fetch_add(1, Ordering::Relaxed);
+                g.dev.take()
+            } else {
+                self.deferred_busy.fetch_add(1, Ordering::Relaxed);
+                g.retries = g.retries.saturating_add(1);
+                g.last_attempt = Some(std::time::Instant::now());
+                if g.retries >= POST_HANDOFF_WAKE_MAX_RETRIES {
+                    self.armed.store(false, Ordering::Release);
+                    g.dev.take()
+                } else {
+                    None
+                }
+            }
+        };
+        drop(old_dev);
+        accepted
+    }
+}
+
+static POST_HANDOFF_WAKE: PostHandoffWakeLatch = PostHandoffWakeLatch::new();
+
+#[cfg(test)]
+thread_local! {
+    static TEST_POST_HANDOFF_WAKE_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn set_test_post_handoff_wake_hook(f: Option<Box<dyn FnMut()>>) {
+    TEST_POST_HANDOFF_WAKE_HOOK.with(|slot| *slot.borrow_mut() = f);
+}
+
+pub(super) fn latch_post_handoff_maintenance_wake(dev: ID3D12Device, due_epoch: u64) {
+    super::super::real::register_sparse_post_handoff_wake(flush_post_handoff_maintenance_wake);
+    POST_HANDOFF_WAKE.latch(dev, due_epoch);
+}
+
+pub(super) fn disarm_post_handoff_maintenance_wake() {
+    POST_HANDOFF_WAKE.disarm();
+}
+
+pub(super) fn note_post_handoff_worker_skipped() {
+    POST_HANDOFF_WAKE.note_worker_skipped();
+}
+
+#[inline]
+pub(super) fn post_handoff_wake_stats() -> (u64, u64, u64) {
+    POST_HANDOFF_WAKE.stats()
+}
+
+pub(super) fn flush_post_handoff_maintenance_wake() {
+    #[cfg(test)]
+    {
+        let handled = TEST_POST_HANDOFF_WAKE_HOOK.with(|slot| {
+            if let Some(f) = slot.borrow_mut().as_mut() {
+                f();
+                true
+            } else {
+                false
+            }
+        });
+        if handled {
+            return;
+        }
+    }
+    let _ = POST_HANDOFF_WAKE.flush_with(|dev, bytes| {
+        super::super::vram::request_async_reclaim_for_maintenance(dev, bytes)
+    });
+}
+
 /// Before a title submit on `queue`: what the title committed and decommitted mapped and unmapped
 /// on the GPU, the tiles over CPU views and what they show, and the CPU writes at `dirty` (pages
 /// of `page` bytes, sorted) uploaded; the queue then waits for all of it. `look`
@@ -1071,6 +1261,7 @@ pub(in crate::hle::d3d12x) unsafe fn before_execute_with_writes(
             dirty,
             page,
             q,
+            Some(&queue_gate),
             t_entry,
             t0,
             &mut look,
@@ -1086,11 +1277,11 @@ pub(in crate::hle::d3d12x) unsafe fn before_execute_with_writes(
         }
         ((outcome, tracked_guard), wake_dev)
     };
-    if let Some(dev) = wake_reclaim_dev {
-        let _ = super::super::vram::request_async_reclaim_for_maintenance(
-            &dev,
-            POOL_TILES as u64 * TILE as u64,
-        );
+    if let Some((dev, due_epoch)) = wake_reclaim_dev {
+        latch_post_handoff_maintenance_wake(dev, due_epoch);
+        if !super::super::real::in_sparse_submit_handoff() {
+            flush_post_handoff_maintenance_wake();
+        }
     }
     res
 }
@@ -1156,6 +1347,7 @@ pub(super) unsafe fn before_execute_locked_with_policy(
         dirty,
         page,
         q,
+        None,
         t_entry,
         t0,
         look,
@@ -1167,6 +1359,39 @@ pub(super) unsafe fn before_execute_locked_with_policy(
     .0
 }
 
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn before_execute_locked_with_wake_for_test(
+    state_lock: &Mutex<Option<State>>,
+    queue: &ID3D12CommandQueue,
+    dirty: &[usize],
+    page: usize,
+    q: usize,
+    queue_gate: Option<&Arc<Mutex<()>>>,
+    allow_pre_handoff_park: bool,
+) -> (PreparationOutcome, Option<(ID3D12Device, u64)>) {
+    let (mut uploads, mut timing) = UploadGateTiming::acquire(false);
+    let mut look = None;
+    let (outcome, _, wake) = before_execute_locked_with_writes(
+        state_lock,
+        queue,
+        dirty,
+        page,
+        q,
+        queue_gate,
+        std::time::Instant::now(),
+        None,
+        &mut look,
+        &mut uploads,
+        &mut timing,
+        &[],
+        allow_pre_handoff_park,
+    );
+    let _ = timing.finish();
+    drop(uploads.take());
+    (outcome, wake)
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn before_execute_locked_with_writes(
     state_lock: &Mutex<Option<State>>,
@@ -1174,6 +1399,7 @@ unsafe fn before_execute_locked_with_writes(
     dirty: &[usize],
     page: usize,
     q: usize,
+    queue_gate: Option<&Arc<Mutex<()>>>,
     t_entry: std::time::Instant,
     t0: Option<std::time::Instant>,
     look: &mut Option<&mut LookSample>,
@@ -1181,10 +1407,11 @@ unsafe fn before_execute_locked_with_writes(
     timing: &mut UploadGateTiming,
     tracked_writes: &[(usize, usize)],
     allow_pre_handoff_park: bool,
-) -> (PreparationOutcome, Option<TrackedWriteGuard>, Option<ID3D12Device>) {
+) -> (PreparationOutcome, Option<TrackedWriteGuard>, Option<(ID3D12Device, u64)>) {
     let is_global = std::ptr::eq(state_lock, &STATE);
     if is_global {
         super::super::real::register_sparse_submit_verifier(verify_or_rewait_before_execute_raw);
+        super::super::real::register_sparse_post_handoff_wake(flush_post_handoff_maintenance_wake);
     }
     let mut metric_runs = look.is_some().then_some(MetricRunTracker::Fresh);
     'prepare: loop {
@@ -1208,7 +1435,7 @@ unsafe fn before_execute_locked_with_writes(
         note_transfer_metrics_tracker(look.as_deref_mut(), metric_runs.as_ref());
         return (PreparationOutcome::Ready, None, None);
     };
-    if !s.serves_queue(queue) {
+    if !s.serves_queue_with_gate(queue, queue_gate) {
         // (the windows' journals stay for the next submit on their own device)
         static TOLD: AtomicBool = AtomicBool::new(false);
         if !TOLD.swap(true, Ordering::Relaxed) {
@@ -1337,10 +1564,9 @@ unsafe fn before_execute_locked_with_writes(
     let link_epoch = s.link_epoch;
     let handoff_gate = s.handoff_gate();
     let remap_gen = super::super::real::current_sparse_remap_gen();
-    let wake_reclaim_dev = (is_global
-        && !allow_pre_handoff_park
+    let wake_reclaim_dev = (!allow_pre_handoff_park
         && s.free.has_deferred_submit_compact_due())
-    .then(|| s.dev.clone());
+    .then(|| (s.dev.clone(), s.free.deferred_submit_compact_epoch));
     if is_global {
         super::super::real::set_sparse_uploads_unordered(false);
     }

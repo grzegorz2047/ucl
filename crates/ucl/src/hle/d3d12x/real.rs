@@ -3633,13 +3633,13 @@ use compile_slots::*;
 pub(super) use compile_slots::{
     active_driver_compiles_summary, active_driver_cpu_progress_snapshot,
     active_fresh_driver_compile_count, big_compile_commit_free,
-    cached_blob_ram_throttled, huge_compile_turn, huge_pso_bytes,
+    cached_blob_ram_throttled, huge_pso_bytes,
     longest_active_driver_compile_ms, notify_compile_gate_priority,
     sample_active_driver_cpu_progress, thread_cpu_time_100ns,
 };
 #[cfg(test)]
 pub(super) use compile_slots::{
-    GIANT_DRIVER_COMPILE, Slots, big_compile_turn_with_priority,
+    GIANT_DRIVER_COMPILE, Slots, big_compile_turn_with_priority, huge_compile_turn,
 };
 pub(crate) use compile_slots::piece_builds_at_once;
 
@@ -4982,8 +4982,29 @@ pub(super) fn sparse_uploads_unordered() -> bool {
     SPARSE_UPLOADS_UNORDERED.load(Ordering::SeqCst)
 }
 
+static SPARSE_POST_HANDOFF_WAKE_FN: AtomicUsize = AtomicUsize::new(0);
+
 pub(super) fn register_sparse_submit_verifier(f: unsafe fn(*mut c_void, u64, u64) -> bool) {
     SPARSE_VERIFY_SUBMIT_FN.store(f as usize, Ordering::Release);
+}
+
+pub(super) fn register_sparse_post_handoff_wake(f: fn()) {
+    SPARSE_POST_HANDOFF_WAKE_FN.store(f as usize, Ordering::Release);
+}
+
+/// Whether the current thread is inside an active [`SparseSubmitHandoffGuard`] submission scope.
+#[inline]
+pub(super) fn in_sparse_submit_handoff() -> bool {
+    SPARSE_SUBMIT_HANDOFF_CTX.with(|c| c.borrow().is_some())
+}
+
+#[inline]
+fn flush_sparse_post_handoff_wake() {
+    let fn_ptr = SPARSE_POST_HANDOFF_WAKE_FN.load(Ordering::Acquire);
+    if fn_ptr != 0 {
+        let flush: fn() = unsafe { std::mem::transmute(fn_ptr) };
+        flush();
+    }
 }
 
 /// Production RAII guard covering a title submission from `sparse::before_execute` (capturing `V`)
@@ -5015,11 +5036,15 @@ impl SparseSubmitHandoffGuard {
 
 impl Drop for SparseSubmitHandoffGuard {
     fn drop(&mut self) {
+        let is_outermost = self.prev.is_none();
         let cur = SPARSE_SUBMIT_HANDOFF_CTX.with(|c| {
             std::mem::replace(&mut *c.borrow_mut(), self.prev.take())
         });
         if let Some(gate) = cur.and_then(|h| h.armed_gate) {
             gate.exit_raw();
+        }
+        if is_outermost {
+            flush_sparse_post_handoff_wake();
         }
     }
 }

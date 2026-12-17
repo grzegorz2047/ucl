@@ -1625,7 +1625,58 @@ impl State {
             }
         }
     }
+}
 
+/// Per-queue canonical `IUnknown` device-identity cache bound to the queue's live `WAIT_GATES`
+/// `Arc<Mutex<()>>` token via `Weak`.
+///
+/// Zero-ABA invariant: `WAIT_GATES` holds the long-lived strong `Arc<Mutex<()>>` for queue `q`
+/// until `forget_queue` removes `q` on queue destruction. Storing a `Weak<Mutex<()>>` keeps any
+/// retired `ArcInner` address pinned until replaced or pruned, so a new queue reusing address `q`
+/// gets a distinct `Arc::as_ptr` and always misses and re-queries `queue.GetDevice()`.
+pub(super) struct QueueDeviceCache {
+    entries: Mutex<FxHashMap<usize, (std::sync::Weak<Mutex<()>>, usize)>>,
+}
+
+impl QueueDeviceCache {
+    pub(super) fn new() -> Self {
+        Self { entries: Mutex::new(FxHashMap::default()) }
+    }
+
+    pub(super) fn lookup_or_query(
+        &self,
+        queue_raw: usize,
+        gate: &Arc<Mutex<()>>,
+        query: impl FnOnce() -> Option<usize>,
+    ) -> Option<usize> {
+        let gate_ptr = Arc::as_ptr(gate);
+        {
+            let g = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((weak, dev_raw)) = g.get(&queue_raw) {
+                if std::ptr::eq(weak.as_ptr(), gate_ptr) {
+                    return Some(*dev_raw);
+                }
+            }
+        }
+        let dev_raw = query().filter(|&r| r != 0)?;
+        {
+            let mut g = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            g.retain(|_, (w, _)| w.strong_count() > 0);
+            g.insert(queue_raw, (Arc::downgrade(gate), dev_raw));
+        }
+        Some(dev_raw)
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.entries.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+}
+
+static QUEUE_DEVICE_CACHE: std::sync::LazyLock<QueueDeviceCache> =
+    std::sync::LazyLock::new(QueueDeviceCache::new);
+
+impl State {
     /// Whether `queue` was made by the device the windows live on. A queue of another device (a
     /// second adapter, or a library's device of its own) cannot reach the windows' resources, and a
     /// wait on `fence` there fails (E_INVALIDARG): its submits have nothing of the windows to wait
@@ -1637,6 +1688,38 @@ impl State {
         }
         let (Some(dev), Ok(own)) = (dev, self.dev.cast::<windows::core::IUnknown>()) else { return true };
         dev.as_raw() == own.as_raw()
+    }
+
+    /// Cached fast-path for [`serves_queue`] using `queue`'s live `WAIT_GATES` token so steady-state
+    /// submits avoid per-submit COM `queue.GetDevice()` / `QueryInterface` calls with zero ABA risk.
+    pub(super) unsafe fn serves_queue_with_gate(
+        &mut self,
+        queue: &ID3D12CommandQueue,
+        gate: Option<&Arc<Mutex<()>>>,
+    ) -> bool {
+        let Some(gate) = gate else {
+            return self.serves_queue(queue);
+        };
+        let own_raw = if self.free.own_dev_iunknown != 0 {
+            self.free.own_dev_iunknown
+        } else if let Ok(own) = self.dev.cast::<windows::core::IUnknown>() {
+            let raw = own.as_raw() as usize;
+            self.free.own_dev_iunknown = raw;
+            raw
+        } else {
+            return true;
+        };
+        let q_raw = queue.as_raw() as usize;
+        let Some(dev_raw) = QUEUE_DEVICE_CACHE.lookup_or_query(q_raw, gate, || {
+            let mut dev: Option<windows::core::IUnknown> = None;
+            if queue.GetDevice(&mut dev).is_err() {
+                return None;
+            }
+            dev.map(|d| d.as_raw() as usize)
+        }) else {
+            return true;
+        };
+        dev_raw == own_raw
     }
 
     /// Acquire the next upload command slot, or return a ticket to wait for without `STATE`.

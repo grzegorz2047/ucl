@@ -42,6 +42,26 @@ const SPARSE_COMPACT_RECLAIM_MAX_WALL: std::time::Duration =
 /// Maximum wall time an armed Phase-1 migration checkpoint stays alive before expiring cleanly.
 const PENDING_MIGRATION_TTL: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// Maximum consecutive transient failures (`scan_deadline` timeout, busy handoff snapshot, or
+/// blocked-VA lock contention) before deferred submit-origin compaction clears `due` until the
+/// next submit cadence re-arms it.
+pub(super) const MAX_DEFERRED_SUBMIT_RETRIES: u32 = 8;
+
+/// Maximum eligible source pools scanned in one bounded-deadline window when `L0` migration makes
+/// many pools eligible simultaneously; rotates via `FreePools::scan_pool_cursor`.
+const SPARSE_COMPACT_SCAN_POOL_WINDOW: usize = 64;
+
+/// Minimum interval between periodic background-reclaim sparse compaction summary logs.
+const SPARSE_COMPACT_RECLAIM_LOG_INTERVAL: std::time::Duration =
+    std::time::Duration::from_secs(10);
+
+static RECLAIM_LOCK_MISSED: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub(super) fn reclaim_lock_missed_count() -> u64 {
+    RECLAIM_LOCK_MISSED.load(Ordering::Relaxed)
+}
+
 pub(super) fn parse_sparse_compact_enabled(raw: Option<&str>) -> bool {
     match raw.map(str::trim).filter(|s| !s.is_empty()) {
         Some(v) => v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on"),
@@ -171,6 +191,47 @@ pub(super) struct PoolCandidateSummary {
 pub(super) enum ArmOrigin {
     Submit,
     Reclaim,
+}
+
+/// Per-`ArmOrigin` sparse compaction/migration diagnostic counters so runs with zero armed or
+/// committed plans still expose exact attempt, skip, timeout, and no-candidate breakdowns.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct OriginCompactStats {
+    pub(super) attempts: u64,
+    pub(super) skipped_budget: u64,
+    pub(super) skipped_busy: u64,
+    pub(super) scan_timeouts: u64,
+    pub(super) no_candidates: u64,
+    pub(super) armed_plans: u64,
+    pub(super) committed_tiles: u64,
+    pub(super) aborted_tiles: u64,
+}
+
+/// Resumable incremental scan state persisted across `scan_deadline` timeouts so partial scans
+/// resume from the exact `BTreeMap` VA cursor in `State::runs` (and mirror phase) instead of
+/// restarting at tile 0 and aborting after 1024 entries.
+struct ResumableCompactScan {
+    mapping_epoch: u64,
+    link_epoch: u64,
+    pools_len: usize,
+    mapped_len: usize,
+    mirrored: usize,
+    demoted_lazy: usize,
+    compact_l1: bool,
+    migrate_l0: bool,
+    drain_free_pct: usize,
+    next_run_va: Option<usize>,
+    runs_done: bool,
+    mirror_vas: Vec<usize>,
+    mirror_idx: usize,
+    seen_in_mapped: usize,
+    chunks: u32,
+    dirty_excluded_any: bool,
+    window_used: bool,
+    next_pool_cursor: usize,
+    remaining_candidates: usize,
+    candidates: Vec<Option<PoolCandidateSummary>>,
+    l1_dest_pools: Vec<(u32, usize)>,
 }
 
 /// Phase-1 arming mode for `State::compact_and_migrate_pools_with_policy`.
@@ -495,6 +556,17 @@ pub(super) struct FreePools {
     /// in flight (`!ready_now`), deferring Phase-1 parking to a fresh post-handoff snapshot so the
     /// triggering submission's own `note_sparse_prepared_for_submit` never self-invalidates it.
     pub(super) deferred_submit_compact_due: bool,
+    /// Monotonic epoch bumped whenever `deferred_submit_compact_due` transitions `false -> true`
+    /// or is re-armed after a transient worker failure, allowing `PostHandoffWakeLatch` to
+    /// coalesce duplicate wakes for the same epoch while still re-waking after retries.
+    pub(super) deferred_submit_compact_epoch: u64,
+    /// Consecutive transient failures (`scan_deadline`, busy handoff gate, or blocked-VA lock) on
+    /// deferred submit compaction; reset to `0` on fresh trigger, `no_candidates`, or arm/commit.
+    pub(super) deferred_submit_compact_retries: u32,
+    /// Round-robin pool cursor used when `scan_deadline` bounds a scan over many eligible pools.
+    scan_pool_cursor: usize,
+    /// Resumable in-progress scan state persisted across `scan_deadline` timeouts.
+    partial_scan: Option<ResumableCompactScan>,
     /// Brief wall-clock backoff after an `L0` heap allocation is withheld or fails, preventing
     /// repeated `L0_WITHHELD_*` increments while capped.
     l0_backoff_until: Option<std::time::Instant>,
@@ -512,6 +584,17 @@ pub(super) struct FreePools {
     pub(super) migration_aborted_tiles_submit: u64,
     pub(super) migration_aborted_tiles_reclaim: u64,
     pub(super) pools_drained: u64,
+    /// Full diagnostic counters split by `ArmOrigin`.
+    pub(super) submit_stats: OriginCompactStats,
+    pub(super) reclaim_stats: OriginCompactStats,
+    /// Last logged `(snapshot_ok, snapshot_busy)` values from `sparse_handoff_gate_for(generation)`
+    /// for computing per-checkpoint deltas distinct from `vram/pages.rs`'s handoff gate.
+    last_logged_handoff_snap_ok: u64,
+    last_logged_handoff_snap_busy: u64,
+    /// Last wall-clock timestamp when background reclaim logged a compaction summary line.
+    pub(super) last_reclaim_compact_log_at: Option<std::time::Instant>,
+    /// Cached canonical `IUnknown` raw pointer of `State::dev` for zero-COM `serves_queue_with_gate`.
+    pub(super) own_dev_iunknown: usize,
     /// Tiles whose copy or post-remap fence signal failed unordered: retained off the free list
     /// until device teardown so neither source nor destination tiles are ever recycled while a
     /// remap/copy has no covering GPU fence signal.
@@ -530,6 +613,13 @@ pub(super) struct FreePools {
 
 impl Drop for FreePools {
     fn drop(&mut self) {
+        if (sparse_compact_enabled() || sparse_l0_migrate_enabled() || self.has_any_compaction_activity())
+            && (self.handoff_gate.is_some() || self.has_any_compaction_activity())
+        {
+            let l0_pools = self.tier.iter().filter(|&&t| t == PoolTier::L0).count();
+            let line = self.format_compaction_summary("shutdown", l0_pools);
+            crate::xlog_info!("{line}");
+        }
         if let Some((gen, _)) = self.handoff_gate.take() {
             super::super::real::forget_sparse_handoff_gate(gen);
         }
@@ -574,12 +664,49 @@ impl FreePools {
 
     #[inline]
     pub(super) fn mark_deferred_submit_compact_due(&mut self) {
-        self.deferred_submit_compact_due = true;
+        if !self.deferred_submit_compact_due {
+            self.deferred_submit_compact_due = true;
+            self.deferred_submit_compact_epoch =
+                self.deferred_submit_compact_epoch.wrapping_add(1).max(1);
+        }
+        self.deferred_submit_compact_retries = 0;
     }
 
     #[inline]
     pub(super) fn take_deferred_submit_compact_due(&mut self) -> bool {
         std::mem::replace(&mut self.deferred_submit_compact_due, false)
+    }
+
+    /// Re-arm `deferred_submit_compact_due` after a transient worker failure (`scan_deadline`
+    /// timeout, busy handoff snapshot, or blocked-VA lock contention), up to
+    /// [`MAX_DEFERRED_SUBMIT_RETRIES`] consecutive failures.
+    #[inline]
+    pub(super) fn rearm_deferred_submit_compact_on_transient(&mut self) -> bool {
+        self.deferred_submit_compact_retries =
+            self.deferred_submit_compact_retries.saturating_add(1);
+        if self.deferred_submit_compact_retries >= MAX_DEFERRED_SUBMIT_RETRIES {
+            self.deferred_submit_compact_due = false;
+            self.partial_scan = None;
+            return false;
+        }
+        self.deferred_submit_compact_due = true;
+        self.deferred_submit_compact_epoch =
+            self.deferred_submit_compact_epoch.wrapping_add(1).max(1);
+        true
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn has_partial_scan(&self) -> bool {
+        self.partial_scan.is_some()
+    }
+
+    #[inline]
+    pub(super) fn origin_stats_mut(&mut self, origin: ArmOrigin) -> &mut OriginCompactStats {
+        match origin {
+            ArmOrigin::Submit => &mut self.submit_stats,
+            ArmOrigin::Reclaim => &mut self.reclaim_stats,
+        }
     }
 
     #[inline]
@@ -589,6 +716,7 @@ impl FreePools {
             ArmOrigin::Submit => self.migration_parked_plans_submit += 1,
             ArmOrigin::Reclaim => self.migration_parked_plans_reclaim += 1,
         }
+        self.origin_stats_mut(origin).armed_plans += 1;
     }
 
     #[inline]
@@ -598,6 +726,13 @@ impl FreePools {
             ArmOrigin::Submit => self.migration_parked_committed_tiles_submit += tiles,
             ArmOrigin::Reclaim => self.migration_parked_committed_tiles_reclaim += tiles,
         }
+        self.origin_stats_mut(origin).committed_tiles += tiles;
+    }
+
+    #[inline]
+    pub(super) fn note_migration_immediate_committed(&mut self, origin: ArmOrigin, tiles: u64) {
+        self.migration_immediate_tiles += tiles;
+        self.origin_stats_mut(origin).committed_tiles += tiles;
     }
 
     #[inline]
@@ -607,6 +742,85 @@ impl FreePools {
             ArmOrigin::Submit => self.migration_aborted_tiles_submit += tiles,
             ArmOrigin::Reclaim => self.migration_aborted_tiles_reclaim += tiles,
         }
+        self.origin_stats_mut(origin).aborted_tiles += tiles;
+    }
+
+    #[inline]
+    pub(super) fn has_any_compaction_activity(&self) -> bool {
+        self.compacted_l1_tiles > 0
+            || self.migrated_l0_tiles > 0
+            || self.pools_drained > 0
+            || self.migration_parked_plans > 0
+            || self.migration_aborted_tiles > 0
+            || self.submit_stats.attempts > 0
+            || self.reclaim_stats.attempts > 0
+            || self.submit_stats.skipped_budget > 0
+            || self.reclaim_stats.skipped_budget > 0
+            || self.submit_stats.scan_timeouts > 0
+            || self.reclaim_stats.scan_timeouts > 0
+    }
+
+    /// Format a full sparse compaction diagnostic line including per-`ArmOrigin` attempt/skip/
+    /// timeout/no-candidate counters, post-handoff wake counters, and separate
+    /// `sparse_handoff_gate_for(generation)` snap `ok`/`busy` totals + deltas.
+    pub(super) fn format_compaction_summary(&mut self, tag: &str, l0_pools: usize) -> String {
+        let (snap_ok, snap_busy) = self
+            .handoff_gate
+            .as_ref()
+            .map_or((0, 0), |(_, g)| g.snapshot_counts());
+        let delta_ok = snap_ok.saturating_sub(self.last_logged_handoff_snap_ok);
+        let delta_busy = snap_busy.saturating_sub(self.last_logged_handoff_snap_busy);
+        self.last_logged_handoff_snap_ok = snap_ok;
+        self.last_logged_handoff_snap_busy = snap_busy;
+        let (wake_req, wake_ok, wake_busy) = submit::post_handoff_wake_stats();
+        let lock_miss = reclaim_lock_missed_count();
+        let sub = self.submit_stats;
+        let rec = self.reclaim_stats;
+        format!(
+            "sparse pool compaction [{tag}]: drained {} L1 pools, compacted {} L1 tiles ({} MB), migrated {} cold tiles to L0 ({} MB), immediate {} tiles, parked {} plans (submit {}, reclaim {}; {} tiles committed [submit {}, reclaim {}]), aborted {} tiles (submit {}, reclaim {}), live L0 pools {} ({} MB); submit[att={} skip_bgt={} skip_busy={} timeout={} nocand={} armed={} comm={} abort={}] reclaim[att={} skip_bgt={} skip_busy={} timeout={} nocand={} armed={} comm={} abort={}]; wake[req={} ok={} busy={} due={} lock_miss={}]; sparse_handoff_snap[ok={}(+{}) busy={}(+{})]",
+            self.pools_drained,
+            self.compacted_l1_tiles,
+            (self.compacted_l1_tiles as usize * TILE) >> 20,
+            self.migrated_l0_tiles,
+            (self.migrated_l0_tiles as usize * TILE) >> 20,
+            self.migration_immediate_tiles,
+            self.migration_parked_plans,
+            self.migration_parked_plans_submit,
+            self.migration_parked_plans_reclaim,
+            self.migration_parked_committed_tiles,
+            self.migration_parked_committed_tiles_submit,
+            self.migration_parked_committed_tiles_reclaim,
+            self.migration_aborted_tiles,
+            self.migration_aborted_tiles_submit,
+            self.migration_aborted_tiles_reclaim,
+            l0_pools,
+            (l0_pools * POOL_TILES as usize * TILE) >> 20,
+            sub.attempts,
+            sub.skipped_budget,
+            sub.skipped_busy,
+            sub.scan_timeouts,
+            sub.no_candidates,
+            sub.armed_plans,
+            sub.committed_tiles,
+            sub.aborted_tiles,
+            rec.attempts,
+            rec.skipped_budget,
+            rec.skipped_busy,
+            rec.scan_timeouts,
+            rec.no_candidates,
+            rec.armed_plans,
+            rec.committed_tiles,
+            rec.aborted_tiles,
+            wake_req,
+            wake_ok,
+            wake_busy,
+            u8::from(self.deferred_submit_compact_due),
+            lock_miss,
+            snap_ok,
+            delta_ok,
+            snap_busy,
+            delta_busy,
+        )
     }
 
     fn pending_migration_unreached_marks(&self) -> Vec<(ID3D12Fence, u64)> {
@@ -1069,19 +1283,31 @@ pub(in crate::hle::d3d12x) struct SparseReclaimStats {
     pub(in crate::hle::d3d12x) lock_missed: bool,
 }
 
-fn try_lock_state_bounded(
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_RECLAIM_WORKER_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn try_lock_state_bounded_in<'a>(
+    state_lock: &'a Mutex<Option<State>>,
     timeout: std::time::Duration,
-) -> Option<std::sync::MutexGuard<'static, Option<State>>> {
+) -> Option<std::sync::MutexGuard<'a, Option<State>>> {
+    let is_global = std::ptr::eq(state_lock, &STATE);
     let deadline = std::time::Instant::now() + timeout;
     loop {
-        match STATE.try_lock() {
+        match state_lock.try_lock() {
             Ok(mut g) => {
-                forget_released(&mut g);
+                if is_global {
+                    forget_released(&mut g);
+                }
                 return Some(g);
             }
             Err(std::sync::TryLockError::Poisoned(e)) => {
                 let mut g = e.into_inner();
-                forget_released(&mut g);
+                if is_global {
+                    forget_released(&mut g);
+                }
                 return Some(g);
             }
             Err(std::sync::TryLockError::WouldBlock) => {
@@ -1153,9 +1379,26 @@ pub(in crate::hle::d3d12x) unsafe fn reclaim_under_pressure_deadline(
     hard: bool,
     deadline: Option<std::time::Instant>,
 ) -> SparseReclaimStats {
+    reclaim_under_pressure_deadline_in(&STATE, cutoff, hard, deadline)
+}
+
+pub(super) unsafe fn reclaim_under_pressure_deadline_in(
+    state_lock: &Mutex<Option<State>>,
+    cutoff: Option<std::time::Instant>,
+    hard: bool,
+    deadline: Option<std::time::Instant>,
+) -> SparseReclaimStats {
     const LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(10);
     const FENCE_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
 
+    #[cfg(test)]
+    TEST_RECLAIM_WORKER_HOOK.with(|slot| {
+        if let Some(f) = slot.borrow_mut().as_mut() {
+            f();
+        }
+    });
+
+    let is_global = std::ptr::eq(state_lock, &STATE);
     let rem_capped = |cap: std::time::Duration| -> std::time::Duration {
         match deadline {
             Some(dl) => dl.saturating_duration_since(std::time::Instant::now()).min(cap),
@@ -1165,14 +1408,29 @@ pub(in crate::hle::d3d12x) unsafe fn reclaim_under_pressure_deadline(
     let acquire_state = |cap: std::time::Duration| {
         let wait = rem_capped(cap);
         if wait.is_zero() {
-            STATE.try_lock().ok()
+            match state_lock.try_lock() {
+                Ok(mut g) => {
+                    if is_global {
+                        forget_released(&mut g);
+                    }
+                    Some(g)
+                }
+                Err(std::sync::TryLockError::Poisoned(e)) => {
+                    let mut g = e.into_inner();
+                    if is_global {
+                        forget_released(&mut g);
+                    }
+                    Some(g)
+                }
+                Err(std::sync::TryLockError::WouldBlock) => None,
+            }
         } else {
-            try_lock_state_bounded(wait)
+            try_lock_state_bounded_in(state_lock, wait)
         }
     };
 
     let mut stats = SparseReclaimStats::default();
-    if hard || super::super::vram::host_phys_low() {
+    if is_global && (hard || super::super::vram::host_phys_low()) {
         stats.readback_pool_freed_bytes = drain_rb_pool();
     }
     if !hard {
@@ -1182,11 +1440,15 @@ pub(in crate::hle::d3d12x) unsafe fn reclaim_under_pressure_deadline(
             Vec<usize>,
             Vec<ID3D12Resource>,
         ) = {
-            let Ok(mut g) = STATE.try_lock() else {
+            let Ok(mut g) = state_lock.try_lock() else {
                 stats.lock_missed = true;
+                if is_global {
+                    RECLAIM_LOCK_MISSED.fetch_add(1, Ordering::Relaxed);
+                    submit::note_post_handoff_worker_skipped();
+                }
                 return stats;
             };
-            let _held = holding(Holder::Other);
+            let _held = is_global.then(|| holding(Holder::Other));
             let Some(s) = g.as_mut() else { return stats };
             let done = super::super::real::fence_completed(&s.fence);
             let now = std::time::Instant::now();
@@ -1224,6 +1486,9 @@ pub(in crate::hle::d3d12x) unsafe fn reclaim_under_pressure_deadline(
         wait_info,
         mig_marks,
         sparse_val_at_cutoff,
+        still_due,
+        worker_skipped_due,
+        compaction_ran,
     ): (
         Vec<ID3D12Heap>,
         Vec<ID3D12Heap>,
@@ -1232,75 +1497,103 @@ pub(in crate::hle::d3d12x) unsafe fn reclaim_under_pressure_deadline(
         Option<(ID3D12Fence, u64)>,
         Vec<(ID3D12Fence, u64)>,
         u64,
+        bool,
+        bool,
+        bool,
     ) = {
         let Some(mut g) = acquire_state(LOCK_WAIT) else {
             stats.lock_missed = true;
+            if is_global {
+                RECLAIM_LOCK_MISSED.fetch_add(1, Ordering::Relaxed);
+                submit::note_post_handoff_worker_skipped();
+            }
             return stats;
         };
-        let _held = holding(Holder::Other);
+        let _held = is_global.then(|| holding(Holder::Other));
         let Some(s) = g.as_mut() else { return stats };
         let val_at_cutoff = s.value;
         let pre_done = super::super::real::fence_completed(&s.fence);
         let _ = s.evict_cold_mirrors_to_cap(pre_done);
         let _ = s.flush_parked_with(None);
         let _ = s.drain_quarantined();
+        let compact_enabled = sparse_compact_enabled() || sparse_l0_migrate_enabled();
         let allow_compaction = !super::super::vram::in_soft_budget_reclaim();
-        if allow_compaction
-            && (sparse_compact_enabled() || sparse_l0_migrate_enabled())
-            && deadline.is_none_or(|dl| {
-                dl.saturating_duration_since(std::time::Instant::now()) > std::time::Duration::from_millis(2)
-            })
-        {
-            let now_compact = std::time::Instant::now();
-            let scan_deadline = Some(match deadline {
-                Some(dl) => dl.min(now_compact + SPARSE_COMPACT_RECLAIM_MAX_WALL),
-                None => now_compact + SPARSE_COMPACT_RECLAIM_MAX_WALL,
-            });
-            let done_compact = super::super::real::fence_completed(&s.fence);
-            let allow_l0 = super::super::vram::local_over_budget_active()
-                || super::super::vram::hard_reclaim_active();
-            let out = if s.free.has_pending_migration() {
-                s.poll_pending_pool_migration_with(
-                    done_compact,
-                    allow_l0,
-                    State::completion_snapshot_try,
-                )
+        let deadline_ok = deadline.is_none_or(|dl| {
+            dl.saturating_duration_since(std::time::Instant::now()) > std::time::Duration::from_millis(2)
+        });
+        let mut worker_skipped_due = false;
+        let mut compaction_ran = false;
+        if compact_enabled {
+            if allow_compaction && deadline_ok {
+                compaction_ran = true;
+                let now_compact = std::time::Instant::now();
+                let scan_deadline = Some(match deadline {
+                    Some(dl) => dl.min(now_compact + SPARSE_COMPACT_RECLAIM_MAX_WALL),
+                    None => now_compact + SPARSE_COMPACT_RECLAIM_MAX_WALL,
+                });
+                let done_compact = super::super::real::fence_completed(&s.fence);
+                let allow_l0 = super::super::vram::local_over_budget_active()
+                    || super::super::vram::hard_reclaim_active();
+                let out = if s.free.has_pending_migration() {
+                    s.poll_pending_pool_migration_with(
+                        done_compact,
+                        allow_l0,
+                        State::completion_snapshot_try,
+                    )
+                } else if s.free.has_deferred_submit_compact_due() {
+                    s.arm_deferred_submit_compaction_with(
+                        done_compact,
+                        true,
+                        allow_l0,
+                        SPARSE_MIGRATE_RECLAIM_BATCH_MAX,
+                        scan_deadline,
+                        State::completion_snapshot_try,
+                    )
+                } else if should_run_sparse_compact_scan(
+                    s.free.last_compact_reclaim_at,
+                    now_compact,
+                    SPARSE_COMPACT_RECLAIM_MIN_INTERVAL,
+                ) {
+                    s.free.last_compact_reclaim_at = Some(now_compact);
+                    let empty_dirty = FxHashSet::default();
+                    s.compact_and_migrate_pools_with_policy(
+                        None,
+                        &empty_dirty,
+                        done_compact,
+                        true,
+                        allow_l0,
+                        SPARSE_MIGRATE_RECLAIM_BATCH_MAX,
+                        CompactArmMode::ArmAndPark,
+                        ArmOrigin::Reclaim,
+                        scan_deadline,
+                        State::completion_snapshot_try,
+                    )
+                } else {
+                    CompactionOutcome::default()
+                };
+                if is_global && (out.unordered || !s.uploads_ordered) {
+                    super::super::real::set_sparse_uploads_unordered(true);
+                }
+                let _ = s.drain_quarantined();
             } else if s.free.has_deferred_submit_compact_due() {
-                s.arm_deferred_submit_compaction_with(
-                    done_compact,
-                    true,
-                    allow_l0,
-                    SPARSE_MIGRATE_RECLAIM_BATCH_MAX,
-                    scan_deadline,
-                    State::completion_snapshot_try,
-                )
+                s.free.submit_stats.skipped_budget += 1;
+                worker_skipped_due = true;
             } else if should_run_sparse_compact_scan(
                 s.free.last_compact_reclaim_at,
-                now_compact,
+                std::time::Instant::now(),
                 SPARSE_COMPACT_RECLAIM_MIN_INTERVAL,
             ) {
-                s.free.last_compact_reclaim_at = Some(now_compact);
-                let empty_dirty = FxHashSet::default();
-                s.compact_and_migrate_pools_with_policy(
-                    None,
-                    &empty_dirty,
-                    done_compact,
-                    true,
-                    allow_l0,
-                    SPARSE_MIGRATE_RECLAIM_BATCH_MAX,
-                    CompactArmMode::ArmAndPark,
-                    ArmOrigin::Reclaim,
-                    scan_deadline,
-                    State::completion_snapshot_try,
-                )
-            } else {
-                CompactionOutcome::default()
-            };
-            if out.unordered || !s.uploads_ordered {
-                super::super::real::set_sparse_uploads_unordered(true);
+                s.free.reclaim_stats.skipped_budget += 1;
             }
-            let _ = s.drain_quarantined();
+            if s.free
+                .last_reclaim_compact_log_at
+                .is_none_or(|t| t.elapsed() >= SPARSE_COMPACT_RECLAIM_LOG_INTERVAL)
+            {
+                s.free.last_reclaim_compact_log_at = Some(std::time::Instant::now());
+                s.log_compaction_summary("reclaim");
+            }
         }
+        let still_due = s.free.has_deferred_submit_compact_due();
         let done = super::super::real::fence_completed(&s.fence);
         if let Some(c) = cutoff {
             if done >= val_at_cutoff {
@@ -1333,8 +1626,26 @@ pub(in crate::hle::d3d12x) unsafe fn reclaim_under_pressure_deadline(
         let need_cutoff_wait = cutoff.is_some() && done < val_at_cutoff && !s.cooling.is_empty();
         let wait_target = max_pending_retired.max(if need_cutoff_wait { val_at_cutoff } else { 0 });
         let wait = (wait_target > done).then(|| (s.fence.clone(), wait_target));
-        (gone, l0_gone, l0_raws, copy_bufs, wait, mig_marks, val_at_cutoff)
+        (
+            gone,
+            l0_gone,
+            l0_raws,
+            copy_bufs,
+            wait,
+            mig_marks,
+            val_at_cutoff,
+            still_due,
+            worker_skipped_due,
+            compaction_ran,
+        )
     };
+    if is_global {
+        if worker_skipped_due {
+            submit::note_post_handoff_worker_skipped();
+        } else if compaction_ran && !still_due {
+            submit::disarm_post_handoff_maintenance_wake();
+        }
+    }
     stats.pools_freed_bytes += dropped1.len() * POOL_TILES as usize * TILE;
     drop(dropped1_copy_bufs);
     drop(dropped1);
@@ -1368,7 +1679,7 @@ pub(in crate::hle::d3d12x) unsafe fn reclaim_under_pressure_deadline(
             let Some(mut g) = acquire_state(LOCK_WAIT) else {
                 return stats;
             };
-            let _held = holding(Holder::Other);
+            let _held = is_global.then(|| holding(Holder::Other));
             let Some(s) = g.as_mut() else { return stats };
             if !super::super::vram::in_soft_budget_reclaim() && s.free.has_pending_migration() {
                 let done_now = super::super::real::fence_completed(&s.fence);
@@ -1379,7 +1690,7 @@ pub(in crate::hle::d3d12x) unsafe fn reclaim_under_pressure_deadline(
                     allow_l0,
                     State::completion_snapshot_try,
                 );
-                if out.unordered || !s.uploads_ordered {
+                if is_global && (out.unordered || !s.uploads_ordered) {
                     super::super::real::set_sparse_uploads_unordered(true);
                 }
             }
@@ -1991,6 +2302,20 @@ impl State {
         gate
     }
 
+    /// Log the full sparse pool compaction diagnostic line (always emitted when sparse compaction
+    /// or L0 migration is enabled, even with zero armed/committed plans).
+    pub(super) fn log_compaction_summary(&mut self, tag: &str) {
+        let _ = self.handoff_gate();
+        let l0_pools = self
+            .pools
+            .iter()
+            .enumerate()
+            .filter(|&(h, p)| p.is_some() && self.free.is_l0(h))
+            .count();
+        let line = self.free.format_compaction_summary(tag, l0_pools);
+        crate::xlog_info!("{line}");
+    }
+
     /// Phase-2 atomic execution of an armed migration batch once its Phase-1 `Behind` checkpoint
     /// has completed across all prior GPU queues.
     #[allow(clippy::too_many_arguments)]
@@ -2274,7 +2599,7 @@ impl State {
         if from_parked {
             self.free.note_migration_parked_committed(origin, committed_tiles);
         } else {
-            self.free.migration_immediate_tiles += committed_tiles;
+            self.free.note_migration_immediate_committed(origin, committed_tiles);
         }
         self.free.pools_drained += drained_pools;
         if migrated_l0 > 0 {
@@ -2367,6 +2692,8 @@ impl State {
     ) -> CompactionOutcome {
         if !self.uploads_ordered {
             self.free.deferred_submit_compact_due = false;
+            self.free.deferred_submit_compact_retries = 0;
+            self.free.partial_scan = None;
             if let Some(mut pm) = self.free.pending_migration.take() {
                 let n: usize = pm.pools.iter().map(|p| p.tiles.len()).sum();
                 super::super::present::drop_later(std::mem::take(&mut pm.behind.todo));
@@ -2502,8 +2829,12 @@ impl State {
         let l0_host_ok = l0_env_ok && l0_host_headroom_ok();
         let migrate_l0 = l0_host_ok && (has_reusable_l0 || !l0_backoff);
         if !compact_l1 && !migrate_l0 {
+            if sparse_compact_enabled() || sparse_l0_migrate_enabled() {
+                self.free.origin_stats_mut(origin).skipped_budget += 1;
+            }
             return CompactionOutcome::default();
         }
+        self.free.origin_stats_mut(origin).attempts += 1;
         let max_l0_tiles = if migrate_l0 {
             if !l0_backoff && l0_host_ok {
                 max_tiles
@@ -2517,58 +2848,169 @@ impl State {
             0
         };
 
-        let mut by_pool: FxHashMap<u32, PoolCandidateSummary> = FxHashMap::default();
-        for (h, slot) in self.pools.iter().enumerate() {
-            if slot.is_some() && self.free.is_l1(h) {
-                let hu = h as u32;
-                by_pool.insert(
-                    hu,
-                    PoolCandidateSummary {
-                        heap: hu,
-                        free_tiles: self.free.heap_len(h),
+        let Some(blocked_vas) = self.build_migration_blocked_vas(dirty_tiles) else {
+            self.free.origin_stats_mut(origin).skipped_busy += 1;
+            if arm_mode == CompactArmMode::ImmediateOrDeferPark {
+                self.free.mark_deferred_submit_compact_due();
+            } else if arm_mode == CompactArmMode::ArmAndPark && origin == ArmOrigin::Submit {
+                let _ = self.free.rearm_deferred_submit_compact_on_transient();
+            }
+            return CompactionOutcome::default();
+        };
+
+        let drain_free_pct = sparse_drain_free_pct();
+        let can_resume = self.free.partial_scan.as_ref().is_some_and(|ps| {
+            ps.mapping_epoch == self.mapping_epoch
+                && ps.link_epoch == self.link_epoch
+                && ps.pools_len == self.pools.len()
+                && ps.mapped_len == self.mapped.len()
+                && ps.mirrored == self.mirrored
+                && ps.demoted_lazy == self.demoted_lazy
+                && ps.compact_l1 == compact_l1
+                && ps.migrate_l0 == migrate_l0
+                && ps.drain_free_pct == drain_free_pct
+                && !ps.dirty_excluded_any
+        });
+        let mut scan = if can_resume {
+            let mut ps = self.free.partial_scan.take().unwrap();
+            ps.chunks = ps.chunks.saturating_add(1);
+            ps
+        } else {
+            self.free.partial_scan = None;
+            let pools_len = self.pools.len();
+            let mut l1_dest_pools: Vec<(u32, usize)> = Vec::new();
+            let mut draining_ids: Vec<(usize, usize)> = Vec::new();
+            let mut other_source_ids: Vec<(usize, usize)> = Vec::new();
+            for (h, slot) in self.pools.iter().enumerate() {
+                if slot.is_none() || !self.free.is_l1(h) {
+                    continue;
+                }
+                let free_tiles = self.free.heap_len(h);
+                if free_tiles >= POOL_TILES as usize {
+                    continue;
+                }
+                if free_tiles > 0 {
+                    l1_dest_pools.push((h as u32, free_tiles));
+                }
+                let is_draining_free = compact_l1
+                    && free_tiles.saturating_mul(100)
+                        >= (POOL_TILES as usize).saturating_mul(drain_free_pct);
+                if is_draining_free {
+                    draining_ids.push((h, free_tiles));
+                } else if migrate_l0 {
+                    other_source_ids.push((h, free_tiles));
+                }
+            }
+            let total_sources = draining_ids.len() + other_source_ids.len();
+            if total_sources == 0 || (!migrate_l0 && l1_dest_pools.len() < 2) {
+                self.free.origin_stats_mut(origin).no_candidates += 1;
+                if origin == ArmOrigin::Submit {
+                    self.free.deferred_submit_compact_retries = 0;
+                }
+                return CompactionOutcome::default();
+            }
+            let use_window =
+                scan_deadline.is_some() && total_sources > SPARSE_COMPACT_SCAN_POOL_WINDOW;
+            let mut candidates: Vec<Option<PoolCandidateSummary>> = vec![None; pools_len];
+            let mut remaining_candidates = 0usize;
+            let mut next_pool_cursor = self.free.scan_pool_cursor;
+            if !use_window {
+                for (h, free_tiles) in draining_ids.into_iter().chain(other_source_ids.into_iter()) {
+                    candidates[h] = Some(PoolCandidateSummary {
+                        heap: h as u32,
+                        free_tiles,
                         unmovable_tiles: 0,
                         cold_tiles: Vec::new(),
                         warm_tiles: Vec::new(),
-                    },
-                );
+                    });
+                    remaining_candidates += 1;
+                }
+            } else {
+                let start_cursor = if pools_len > 0 {
+                    self.free.scan_pool_cursor % pools_len
+                } else {
+                    0
+                };
+                let mut ordered: Vec<(usize, usize)> = Vec::with_capacity(total_sources);
+                for list in [draining_ids, other_source_ids] {
+                    let split = list.partition_point(|&(h, _)| h < start_cursor);
+                    ordered.extend_from_slice(&list[split..]);
+                    ordered.extend_from_slice(&list[..split]);
+                }
+                for (h, free_tiles) in ordered.into_iter().take(SPARSE_COMPACT_SCAN_POOL_WINDOW) {
+                    candidates[h] = Some(PoolCandidateSummary {
+                        heap: h as u32,
+                        free_tiles,
+                        unmovable_tiles: 0,
+                        cold_tiles: Vec::new(),
+                        warm_tiles: Vec::new(),
+                    });
+                    remaining_candidates += 1;
+                    next_pool_cursor = (h + 1) % pools_len.max(1);
+                }
             }
-        }
-        if by_pool.is_empty() {
-            return CompactionOutcome::default();
-        }
-
-        for &(h, _) in self.parked.values().chain(self.kept.values()) {
-            if let Some(sum) = by_pool.get_mut(&h) {
-                sum.unmovable_tiles += 1;
+            for &(h, _) in self.parked.values().chain(self.kept.values()) {
+                if let Some(slot) = candidates.get_mut(h as usize) {
+                    if slot.take().is_some() {
+                        remaining_candidates = remaining_candidates.saturating_sub(1);
+                    }
+                }
             }
-        }
-
-        let Some(blocked_vas) = self.build_migration_blocked_vas(dirty_tiles) else {
-            return CompactionOutcome::default();
+            if remaining_candidates == 0 {
+                if use_window {
+                    self.free.scan_pool_cursor = next_pool_cursor;
+                }
+                self.free.origin_stats_mut(origin).no_candidates += 1;
+                if origin == ArmOrigin::Submit {
+                    self.free.deferred_submit_compact_retries = 0;
+                }
+                return CompactionOutcome::default();
+            }
+            ResumableCompactScan {
+                mapping_epoch: self.mapping_epoch,
+                link_epoch: self.link_epoch,
+                pools_len,
+                mapped_len: self.mapped.len(),
+                mirrored: self.mirrored,
+                demoted_lazy: self.demoted_lazy,
+                compact_l1,
+                migrate_l0,
+                drain_free_pct,
+                next_run_va: None,
+                runs_done: false,
+                mirror_vas: Vec::new(),
+                mirror_idx: 0,
+                seen_in_mapped: 0,
+                chunks: 1,
+                dirty_excluded_any: false,
+                window_used: use_window,
+                next_pool_cursor,
+                remaining_candidates,
+                candidates,
+                l1_dest_pools,
+            }
         };
+
         let cold_age = sparse_migrate_cold_submits();
         let now_submit = self.diag.submits;
         let has_blocked = !blocked_vas.is_empty();
+        let has_dirty = !dirty_tiles.is_empty();
         let has_pinned = !self.pinned.is_empty();
         let has_aliased = !self.aliased_tiles.is_empty();
         let has_phys_home = !self.tile_phys_home.is_empty();
         let has_pv = self.page_views.is_some();
         let has_pv_gone = self.page_views.as_ref().is_some_and(|pv| !pv.gone.is_empty());
 
-        for (checked, (&va, e)) in self.mapped.iter().enumerate() {
-            if (checked & 1023) == 1023
-                && scan_deadline.is_some_and(|dl| std::time::Instant::now() >= dl)
-            {
-                if arm_mode == CompactArmMode::ImmediateOrDeferPark {
-                    self.free.mark_deferred_submit_compact_due();
-                }
-                return CompactionOutcome::default();
-            }
+        let inspect_tile = |scan: &mut ResumableCompactScan, va: usize, e: &TileEntry| {
             if e.pool == LAZY || e.pool.0 == SHADOW_POOL {
-                continue;
+                return;
             }
-            let Some(sum) = by_pool.get_mut(&e.pool.0) else {
-                continue;
+            let h = e.pool.0 as usize;
+            let Some(slot) = scan.candidates.get_mut(h) else {
+                return;
+            };
+            let Some(sum) = slot.as_mut() else {
+                return;
             };
             let pv_blocked = has_pv
                 && (self.has_view_or_again(va)
@@ -2584,8 +3026,12 @@ impl State {
                 || (has_phys_home && self.tile_phys_home.contains_key(&e.pool))
                 || self.window_index(va).is_none();
             if unmovable {
-                sum.unmovable_tiles += 1;
-                continue;
+                if has_dirty && dirty_tiles.contains(&va) {
+                    scan.dirty_excluded_any = true;
+                }
+                *slot = None;
+                scan.remaining_candidates = scan.remaining_candidates.saturating_sub(1);
+                return;
             }
             let is_cold = is_tile_cold_for_l0_migration(
                 e.gpu_written,
@@ -2608,18 +3054,217 @@ impl State {
             } else {
                 sum.warm_tiles.push(armed);
             }
+        };
+
+        let mut checked = 0usize;
+        let mut timed_out = false;
+        if !scan.runs_done && scan.remaining_candidates > 0 {
+            let head = scan.next_run_va.and_then(|resume_va| {
+                self.runs
+                    .range(..=resume_va)
+                    .next_back()
+                    .and_then(|(_, &end)| (end > resume_va).then_some((resume_va, end)))
+            });
+            let tail_bound = scan
+                .next_run_va
+                .map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded);
+            let run_iter = head.into_iter().chain(
+                self.runs
+                    .range((tail_bound, std::ops::Bound::Unbounded))
+                    .map(|(&s, &e)| (s, e)),
+            );
+            'runs_loop: for (run_start, run_end) in run_iter {
+                let mut va = run_start;
+                while va < run_end {
+                    if (checked & 1023) == 1023
+                        && scan_deadline.is_some_and(|dl| std::time::Instant::now() >= dl)
+                    {
+                        scan.next_run_va = Some(va);
+                        timed_out = true;
+                        break 'runs_loop;
+                    }
+                    checked += 1;
+                    if let Some(e) = self.mapped.get(&va) {
+                        scan.seen_in_mapped += 1;
+                        inspect_tile(&mut scan, va, e);
+                        if scan.remaining_candidates == 0 {
+                            break 'runs_loop;
+                        }
+                    }
+                    match va.checked_add(TILE) {
+                        Some(next) => va = next,
+                        None => break,
+                    }
+                }
+            }
+            if !timed_out {
+                scan.runs_done = true;
+                scan.next_run_va = None;
+            }
         }
 
-        let summaries: Vec<PoolCandidateSummary> = by_pool.into_values().collect();
+        if !timed_out && scan.remaining_candidates > 0 && !self.mirror_src.is_empty() {
+            if scan.mirror_vas.is_empty() && scan.mirror_idx == 0 {
+                scan.mirror_vas = self.mirror_src.keys().copied().collect();
+            }
+            while scan.mirror_idx < scan.mirror_vas.len() {
+                if (checked & 1023) == 1023
+                    && scan_deadline.is_some_and(|dl| std::time::Instant::now() >= dl)
+                {
+                    timed_out = true;
+                    break;
+                }
+                let va = scan.mirror_vas[scan.mirror_idx];
+                scan.mirror_idx += 1;
+                checked += 1;
+                if let Some(e) = self.mapped.get(&va) {
+                    scan.seen_in_mapped += 1;
+                    inspect_tile(&mut scan, va, e);
+                    if scan.remaining_candidates == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if !timed_out && scan.remaining_candidates > 0 && scan.seen_in_mapped < self.mapped.len() {
+            // Safety fallback for any mapped tile not indexed in `runs` or `mirror_src`.
+            for (&va, e) in &self.mapped {
+                let in_runs = self
+                    .runs
+                    .range(..=va)
+                    .next_back()
+                    .is_some_and(|(_, &end)| end > va);
+                if !in_runs && !self.mirror_src.contains_key(&va) {
+                    inspect_tile(&mut scan, va, e);
+                    if scan.remaining_candidates == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if timed_out {
+            self.free.partial_scan = Some(scan);
+            self.free.origin_stats_mut(origin).scan_timeouts += 1;
+            if arm_mode == CompactArmMode::ImmediateOrDeferPark {
+                self.free.mark_deferred_submit_compact_due();
+            } else if arm_mode == CompactArmMode::ArmAndPark && origin == ArmOrigin::Submit {
+                let _ = self.free.rearm_deferred_submit_compact_on_transient();
+            }
+            return CompactionOutcome::default();
+        }
+
+        if scan.window_used {
+            self.free.scan_pool_cursor = scan.next_pool_cursor;
+        }
+
+        if scan.chunks > 1 && scan.remaining_candidates > 0 {
+            for (h, slot) in scan.candidates.iter_mut().enumerate() {
+                let Some(sum) = slot.as_mut() else {
+                    continue;
+                };
+                if self.pools.get(h).and_then(Option::as_ref).is_none() || !self.free.is_l1(h) {
+                    *slot = None;
+                    scan.remaining_candidates = scan.remaining_candidates.saturating_sub(1);
+                    continue;
+                }
+                sum.free_tiles = self.free.heap_len(h);
+                let mut refreshed_cold = Vec::new();
+                let mut refreshed_warm = Vec::new();
+                let mut valid = true;
+                for t in sum.cold_tiles.iter().chain(sum.warm_tiles.iter()) {
+                    let Some(e) = self.mapped.get(&t.va) else {
+                        valid = false;
+                        break;
+                    };
+                    let pv_blocked = has_pv
+                        && (self.has_view_or_again(t.va)
+                            || (has_pv_gone
+                                && self.page_views.as_ref().is_some_and(|pv| {
+                                    pv.gone.iter().any(|b| b.overlaps(t.va, t.va.saturating_add(TILE)))
+                                })));
+                    let unmovable = e.pool != t.src_tile
+                        || (has_blocked && blocked_vas.contains(&t.va))
+                        || !fence_reached(sparse_done, e.not_before)
+                        || pv_blocked
+                        || (has_pinned && self.pinned.contains_key(&e.pool))
+                        || (has_aliased && self.aliased_tiles.contains_key(&e.pool))
+                        || (has_phys_home && self.tile_phys_home.contains_key(&e.pool))
+                        || self.window_index(t.va).is_none();
+                    if unmovable {
+                        valid = false;
+                        break;
+                    }
+                    let armed = ArmedMigrationTile {
+                        va: t.va,
+                        src_tile: e.pool,
+                        sent_rev: e.sent_rev,
+                        gen: e.gen,
+                        holes: e.holes,
+                        last_used_submit: e.last_used_submit,
+                        gpu_written: e.gpu_written,
+                        to_l0: false,
+                    };
+                    if is_tile_cold_for_l0_migration(
+                        e.gpu_written,
+                        e.last_used_submit,
+                        now_submit,
+                        cold_age,
+                    ) {
+                        refreshed_cold.push(armed);
+                    } else {
+                        refreshed_warm.push(armed);
+                    }
+                }
+                if !valid {
+                    *slot = None;
+                    scan.remaining_candidates = scan.remaining_candidates.saturating_sub(1);
+                } else {
+                    sum.cold_tiles = refreshed_cold;
+                    sum.warm_tiles = refreshed_warm;
+                }
+            }
+        }
+
+        let mut summaries: Vec<PoolCandidateSummary> = Vec::new();
+        let mut included_heaps: FxHashSet<u32> = FxHashSet::default();
+        for sum in scan.candidates.into_iter().flatten() {
+            included_heaps.insert(sum.heap);
+            summaries.push(sum);
+        }
+        for (h, _) in scan.l1_dest_pools {
+            if included_heaps.contains(&h) {
+                continue;
+            }
+            let hi = h as usize;
+            if self.pools.get(hi).and_then(Option::as_ref).is_some() && self.free.is_l1(hi) {
+                let free_tiles = self.free.heap_len(hi);
+                if free_tiles > 0 && free_tiles < POOL_TILES as usize {
+                    summaries.push(PoolCandidateSummary {
+                        heap: h,
+                        free_tiles,
+                        unmovable_tiles: 1,
+                        cold_tiles: Vec::new(),
+                        warm_tiles: Vec::new(),
+                    });
+                }
+            }
+        }
+
         let plans = select_pool_compaction_and_migration_plans(
             &summaries,
             compact_l1,
-            sparse_drain_free_pct(),
+            drain_free_pct,
             migrate_l0 && max_l0_tiles > 0,
             max_tiles,
             max_l0_tiles,
         );
         if plans.is_empty() {
+            self.free.origin_stats_mut(origin).no_candidates += 1;
+            if origin == ArmOrigin::Submit {
+                self.free.deferred_submit_compact_retries = 0;
+            }
             return CompactionOutcome::default();
         }
 
@@ -2642,13 +3287,16 @@ impl State {
                     .all(|(f, v)| fence_reached(super::super::real::fence_completed(f), *v));
             super::super::present::drop_later(std::mem::take(&mut behind.todo));
             if !ready_now {
+                self.free.origin_stats_mut(origin).skipped_busy += 1;
                 self.free.mark_deferred_submit_compact_due();
                 return CompactionOutcome::default();
             }
             let Some(armed_handoff_epoch) = handoff_gate.try_snapshot() else {
+                self.free.origin_stats_mut(origin).skipped_busy += 1;
                 self.free.mark_deferred_submit_compact_due();
                 return CompactionOutcome::default();
             };
+            self.free.deferred_submit_compact_retries = 0;
             return self.commit_armed_migration(
                 plans,
                 now_submit,
@@ -2664,11 +3312,15 @@ impl State {
         }
 
         let Some(armed_handoff_epoch) = handoff_gate.try_snapshot() else {
+            self.free.origin_stats_mut(origin).skipped_busy += 1;
             if origin == ArmOrigin::Submit {
-                self.free.mark_deferred_submit_compact_due();
+                let _ = self.free.rearm_deferred_submit_compact_on_transient();
             }
             return CompactionOutcome::default();
         };
+        if origin == ArmOrigin::Submit {
+            self.free.deferred_submit_compact_retries = 0;
+        }
 
         let extra_owned = extra
             .filter(|q| super::super::present::queue_accepts_internal_work(q.as_raw() as usize))
@@ -3969,6 +4621,518 @@ mod arm_origin_tests {
                 assert_eq!(s.free.migration_aborted_tiles_submit, 2);
                 assert_eq!(s.mapped[&va_a].pool, orig_a);
                 assert_eq!(s.mapped[&va_b].pool, orig_b);
+                super::super::tests::finish_queues(&s);
+            }
+        }
+    }
+
+    #[test]
+    fn queue_device_cache_hits_and_invalidates_on_gate_drop_without_aba() {
+        let cache = QueueDeviceCache::new();
+        let mut calls = 0usize;
+        let q_raw = 0x1234_0000usize;
+        let gate1 = Arc::new(Mutex::new(()));
+
+        let d1 = cache.lookup_or_query(q_raw, &gate1, || {
+            calls += 1;
+            Some(0xDEAD_0001)
+        });
+        assert_eq!(d1, Some(0xDEAD_0001));
+        assert_eq!(calls, 1);
+
+        // Repeat lookup on same live `WAIT_GATES` token hits cache with zero COM calls.
+        let d2 = cache.lookup_or_query(q_raw, &gate1, || {
+            calls += 1;
+            Some(0xDEAD_9999)
+        });
+        assert_eq!(d2, Some(0xDEAD_0001));
+        assert_eq!(calls, 1);
+
+        // Simulating `forget_queue`: dropping `gate1` leaves only the `Weak` pinning the dead
+        // `ArcInner`, so a new queue reusing address `q_raw` gets a distinct `Arc` address and
+        // misses cleanly without ABA.
+        drop(gate1);
+        let gate2 = Arc::new(Mutex::new(()));
+        let d3 = cache.lookup_or_query(q_raw, &gate2, || {
+            calls += 1;
+            Some(0xBEEF_0002)
+        });
+        assert_eq!(d3, Some(0xBEEF_0002));
+        assert_eq!(calls, 2);
+
+        // Dropping `gate2` and inserting an unrelated queue prunes the retired entry.
+        drop(gate2);
+        let gate3 = Arc::new(Mutex::new(()));
+        let d4 = cache.lookup_or_query(0x5678_0000, &gate3, || {
+            calls += 1;
+            Some(0xCAFE_0003)
+        });
+        assert_eq!(d4, Some(0xCAFE_0003));
+        assert_eq!(calls, 3);
+        assert_eq!(cache.len(), 1);
+
+        // Bounded consecutive transient retry cap for deferred submit compaction.
+        let mut free = FreePools::new();
+        free.mark_deferred_submit_compact_due();
+        let mut prev_epoch = free.deferred_submit_compact_epoch;
+        for _ in 0..(MAX_DEFERRED_SUBMIT_RETRIES - 1) {
+            assert!(free.take_deferred_submit_compact_due());
+            assert!(free.rearm_deferred_submit_compact_on_transient());
+            assert!(free.has_deferred_submit_compact_due());
+            assert!(free.deferred_submit_compact_epoch > prev_epoch);
+            prev_epoch = free.deferred_submit_compact_epoch;
+        }
+        assert!(free.take_deferred_submit_compact_due());
+        assert!(
+            !free.rearm_deferred_submit_compact_on_transient(),
+            "consecutive transient failures must stop at MAX_DEFERRED_SUBMIT_RETRIES"
+        );
+        assert!(!free.has_deferred_submit_compact_due());
+    }
+
+    #[test]
+    fn deferred_submit_liveness_resumable_scan_post_handoff_wake_and_reclaim_origin() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE};
+
+        struct FreeBase(usize);
+        impl Drop for FreeBase {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = VirtualFree(self.0 as *mut c_void, 0, MEM_RELEASE);
+                }
+            }
+        }
+        struct SignalOnDrop(ID3D12Fence, u64);
+        impl Drop for SignalOnDrop {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = self.0.Signal(self.1);
+                }
+            }
+        }
+        struct SendTestFence(ID3D12Fence);
+        // D3D12 fences are free-threaded COM objects.
+        unsafe impl Send for SendTestFence {}
+
+        struct CompactEnvGuard {
+            prev_compact: Option<bool>,
+            prev_l0: Option<bool>,
+        }
+        impl Drop for CompactEnvGuard {
+            fn drop(&mut self) {
+                TEST_SPARSE_COMPACT_OVERRIDE.with(|c| c.set(self.prev_compact));
+                TEST_SPARSE_L0_MIGRATE_OVERRIDE.with(|c| c.set(self.prev_l0));
+            }
+        }
+        struct WakeHookGuard;
+        impl Drop for WakeHookGuard {
+            fn drop(&mut self) {
+                set_test_post_handoff_wake_hook(None);
+            }
+        }
+        struct WorkerHookGuard;
+        impl Drop for WorkerHookGuard {
+            fn drop(&mut self) {
+                TEST_RECLAIM_WORKER_HOOK.with(|s| *s.borrow_mut() = None);
+            }
+        }
+
+        unsafe fn make_fragmented_state(extra_full_pools: usize) -> (FreeBase, State, usize, usize, u32) {
+            let factory: IDXGIFactory4 = CreateDXGIFactory1().expect("DXGI factory");
+            let mut dev: Option<ID3D12Device> = None;
+            if std::env::var_os("UCL_TEST_WARP").is_some()
+                || D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut dev).is_err()
+            {
+                let warp: IDXGIAdapter = factory.EnumWarpAdapter().expect("WARP");
+                D3D12CreateDevice(&warp, D3D_FEATURE_LEVEL_11_0, &mut dev).expect("WARP D3D12 device");
+            }
+            let dev = dev.expect("D3D12 device");
+            let full_pools = 1 + extra_full_pools;
+            let total_pools = full_pools + 1;
+            let tiles = POOL_TILES as usize * total_pools;
+            let base = VirtualAlloc(std::ptr::null(), tiles * TILE, MEM_RESERVE, PAGE_NOACCESS) as usize;
+            assert!(base != 0 && base % TILE == 0);
+            let free_base = FreeBase(base);
+            let mut reserved: Option<ID3D12Resource> = None;
+            dev.CreateReservedResource(
+                &buffer_desc((tiles * TILE) as u64),
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut reserved,
+            )
+            .expect("CreateReservedResource");
+            let mut s = new_state(&dev, vec![(base, reserved.expect("reserved"))]).expect("state");
+
+            let map_tiles = full_pools * POOL_TILES as usize + 2;
+            s.ensure_mapped(base, map_tiles * TILE, |_| (0, 0));
+            s.flush_pending();
+            s.fill.clear();
+            s.to_zero.clear();
+            s.wait_for(s.value);
+
+            let va_a = base + (full_pools * POOL_TILES as usize) * TILE;
+            let va_b = base + (full_pools * POOL_TILES as usize + 1) * TILE;
+            let dst_pool = s.mapped[&base].pool.0;
+            assert_ne!(s.mapped[&va_a].pool.0, dst_pool);
+            assert_eq!(s.mapped[&va_a].pool.0, s.mapped[&va_b].pool.0);
+
+            s.decommit_range(base, 4 * TILE);
+            assert!(s.flush_parked_for(&[], &[], false));
+            {
+                let _snap = super::super::tests::set_test_completion_snapshot(|| {
+                    crate::hle::d3d12x::present::QueueCompletionTry::Ready {
+                        active: Vec::new(),
+                        retiring: Vec::new(),
+                    }
+                });
+                s.wait_for(s.value);
+                assert!(s.drain_quarantined_with(|_| u64::MAX));
+            }
+            s.free.drain_cooling_with(
+                &mut s.cooling,
+                std::time::Instant::now(),
+                std::time::Duration::ZERO,
+            );
+            (free_base, s, va_a, va_b, dst_pool)
+        }
+
+        fn run_on_bg_worker(
+            state_lock: &Arc<Mutex<Option<State>>>,
+            worker_entries: &Arc<AtomicUsize>,
+            blocker: Option<ID3D12Fence>,
+        ) {
+            let state_w = Arc::clone(state_lock);
+            let entries_w = Arc::clone(worker_entries);
+            let blocker_w = blocker.map(SendTestFence);
+            std::thread::spawn(move || {
+                let _env = CompactEnvGuard {
+                    prev_compact: TEST_SPARSE_COMPACT_OVERRIDE.with(|c| c.replace(Some(true))),
+                    prev_l0: TEST_SPARSE_L0_MIGRATE_OVERRIDE.with(|c| c.replace(Some(false))),
+                };
+                let _pressure = crate::hle::d3d12x::vram::set_test_local_pressure(true);
+                let _snap = super::super::tests::set_test_completion_snapshot(move || {
+                    let retiring = match &blocker_w {
+                        Some(f) => vec![(f.0.clone(), 1)],
+                        None => Vec::new(),
+                    };
+                    crate::hle::d3d12x::present::QueueCompletionTry::Ready {
+                        active: Vec::new(),
+                        retiring,
+                    }
+                });
+                let _hook = WorkerHookGuard;
+                TEST_RECLAIM_WORKER_HOOK.with(|slot| {
+                    *slot.borrow_mut() = Some(Box::new(move || {
+                        entries_w.fetch_add(1, Ordering::SeqCst);
+                    }));
+                });
+                unsafe {
+                    let _ = reclaim_under_pressure_deadline_in(
+                        &state_w,
+                        None,
+                        true,
+                        Some(std::time::Instant::now() + std::time::Duration::from_secs(2)),
+                    );
+                }
+            })
+            .join()
+            .expect("background reclaim worker thread panicked");
+        }
+
+        unsafe {
+            let _env = CompactEnvGuard {
+                prev_compact: TEST_SPARSE_COMPACT_OVERRIDE.with(|c| c.replace(Some(true))),
+                prev_l0: TEST_SPARSE_L0_MIGRATE_OVERRIDE.with(|c| c.replace(Some(false))),
+            };
+            let _pressure = crate::hle::d3d12x::vram::set_test_local_pressure(true);
+            let worker_entries = Arc::new(AtomicUsize::new(0));
+
+            // Part 1: Deferred submit liveness with > 1024 mapped entries, latched post-handoff
+            // wake + busy rejection retry + dedup, busy handoff snapshot, expired scan_deadline
+            // preserving `due` + advancing resumable VA cursor, then background worker arming
+            // EXACTLY ONE `ArmOrigin::Submit` plan (ZERO `ArmOrigin::Reclaim`) and committing it.
+            {
+                let (_free, mut s, va_a, va_b, dst_pool) = make_fragmented_state(16);
+                assert!(
+                    s.mapped.len() > 1024,
+                    "test requires > 1024 mapped entries to exercise 1024-entry deadline check (got {})",
+                    s.mapped.len()
+                );
+                let title_q: ID3D12CommandQueue = s
+                    .dev
+                    .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default())
+                    .expect("title queue");
+                let tq_raw = title_q.as_raw() as usize;
+                let queue_gate = Arc::new(Mutex::new(()));
+                let blocker: ID3D12Fence =
+                    s.dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("blocker fence");
+                let _unblock = SignalOnDrop(blocker.clone(), 1);
+                let blocker_snap = blocker.clone();
+                let _snap = super::super::tests::set_test_completion_snapshot(move || {
+                    crate::hle::d3d12x::present::QueueCompletionTry::Ready {
+                        active: Vec::new(),
+                        retiring: vec![(blocker_snap.clone(), 1)],
+                    }
+                });
+                s.diag.submits = SPARSE_COMPACT_SUBMIT_CADENCE;
+                s.free.last_compact_submit = 0;
+
+                let sparse_gate = s.handoff_gate();
+                let state_lock = Arc::new(Mutex::new(Some(s)));
+
+                let wake_latch = Arc::new(PostHandoffWakeLatch::new());
+                let reject_remaining = Arc::new(AtomicUsize::new(1));
+                let wake_dispatches = Arc::new(AtomicUsize::new(0));
+                crate::hle::d3d12x::real::register_sparse_post_handoff_wake(
+                    flush_post_handoff_maintenance_wake,
+                );
+                let _wake_hook = WakeHookGuard;
+                {
+                    let latch_h = Arc::clone(&wake_latch);
+                    let reject_h = Arc::clone(&reject_remaining);
+                    let disp_h = Arc::clone(&wake_dispatches);
+                    set_test_post_handoff_wake_hook(Some(Box::new(move || {
+                        assert!(
+                            !crate::hle::d3d12x::real::in_sparse_submit_handoff(),
+                            "post-handoff maintenance wake must flush strictly after handoff guard drop"
+                        );
+                        let _ = latch_h.flush_with(|_dev, bytes| {
+                            assert_eq!(bytes, POOL_TILES as u64 * TILE as u64);
+                            disp_h.fetch_add(1, Ordering::SeqCst);
+                            if reject_h.load(Ordering::SeqCst) > 0 {
+                                reject_h.fetch_sub(1, Ordering::SeqCst);
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                    })));
+                }
+
+                // A. Outer wrapper (`ImmediateOrDeferPark`) sets `due` + latches wake, never
+                //    flushing or arming while `SparseSubmitHandoffGuard` holds the handoff gate.
+                let handoff_guard = crate::hle::d3d12x::real::SparseSubmitHandoffGuard::begin(tq_raw);
+                assert!(crate::hle::d3d12x::real::in_sparse_submit_handoff());
+                let (outcome, wake_info) = before_execute_locked_with_wake_for_test(
+                    &state_lock,
+                    &title_q,
+                    &[],
+                    PAGE,
+                    tq_raw,
+                    Some(&queue_gate),
+                    false,
+                );
+                assert_eq!(outcome, PreparationOutcome::Ready);
+                let (wake_dev, due_epoch) =
+                    wake_info.expect("deferred submit compaction must return post-handoff wake info");
+                assert!(due_epoch > 0);
+                wake_latch.latch(wake_dev.clone(), due_epoch);
+                assert!(wake_latch.is_armed());
+                assert_eq!(wake_latch.stats(), (1, 0, 0));
+                assert_eq!(wake_dispatches.load(Ordering::SeqCst), 0);
+
+                // B. Early busy handoff snapshot while `handoff_guard` is held refuses to arm
+                //    and preserves `deferred_submit_compact_due`.
+                {
+                    let mut g = state_lock.lock().unwrap();
+                    let s = g.as_mut().unwrap();
+                    assert!(s.free.own_dev_iunknown != 0, "serves_queue_with_gate must cache device IUnknown");
+                    assert!(!s.free.has_pending_migration());
+                    assert!(s.free.has_deferred_submit_compact_due());
+                    assert_eq!(s.free.submit_stats.armed_plans, 0);
+                    assert_eq!(s.free.reclaim_stats.armed_plans, 0);
+
+                    let (_, busy_before) = sparse_gate.snapshot_counts();
+                    let sub_busy_before = s.free.submit_stats.skipped_busy;
+                    let done = crate::hle::d3d12x::real::fence_completed(&s.fence);
+                    let busy_out = s.arm_deferred_submit_compaction_with(
+                        done,
+                        true,
+                        false,
+                        SPARSE_MIGRATE_SUBMIT_BATCH_MAX,
+                        None,
+                        || crate::hle::d3d12x::present::QueueCompletionTry::Ready {
+                            active: Vec::new(),
+                            retiring: vec![(blocker.clone(), 1)],
+                        },
+                    );
+                    assert_eq!(busy_out, CompactionOutcome::default());
+                    assert!(!s.free.has_pending_migration());
+                    assert!(s.free.has_deferred_submit_compact_due());
+                    assert_eq!(s.free.submit_stats.skipped_busy, sub_busy_before + 1);
+                    assert!(
+                        sparse_gate.snapshot_counts().1 > busy_before,
+                        "sparse handoff gate must record snapshot_busy"
+                    );
+                    assert!(!s.free.has_partial_scan());
+                }
+
+                // C. Dropping `handoff_guard` releases the gate and flushes the latched wake;
+                //    first dispatch is rejected (`false` -> latch stays armed), next drop retries
+                //    and accepts once, and duplicate latches for the same epoch do not re-fire.
+                drop(handoff_guard);
+                assert_eq!(wake_dispatches.load(Ordering::SeqCst), 1);
+                assert!(wake_latch.is_armed(), "rejected wake must keep latch armed for retry");
+                assert_eq!(wake_latch.stats(), (1, 0, 1));
+
+                drop(crate::hle::d3d12x::real::SparseSubmitHandoffGuard::begin(tq_raw));
+                assert_eq!(wake_dispatches.load(Ordering::SeqCst), 2);
+                assert!(!wake_latch.is_armed(), "accepted wake must disarm latch");
+                assert_eq!(wake_latch.stats(), (1, 1, 1));
+
+                wake_latch.latch(wake_dev, due_epoch);
+                drop(crate::hle::d3d12x::real::SparseSubmitHandoffGuard::begin(tq_raw));
+                assert_eq!(wake_dispatches.load(Ordering::SeqCst), 2, "duplicate latch for accepted epoch must coalesce");
+                assert_eq!(wake_latch.stats(), (1, 1, 1));
+
+                // D. Expired `scan_deadline` across > 1024 mapped entries preserves `due` and
+                //    persists the resumable VA cursor instead of losing deferred Submit work.
+                {
+                    let mut g = state_lock.lock().unwrap();
+                    let s = g.as_mut().unwrap();
+                    let done = crate::hle::d3d12x::real::fence_completed(&s.fence);
+                    let to_out = s.arm_deferred_submit_compaction_with(
+                        done,
+                        true,
+                        false,
+                        SPARSE_MIGRATE_SUBMIT_BATCH_MAX,
+                        Some(std::time::Instant::now()),
+                        || crate::hle::d3d12x::present::QueueCompletionTry::Ready {
+                            active: Vec::new(),
+                            retiring: vec![(blocker.clone(), 1)],
+                        },
+                    );
+                    assert_eq!(to_out, CompactionOutcome::default());
+                    assert!(!s.free.has_pending_migration());
+                    assert_eq!(s.free.submit_stats.scan_timeouts, 1);
+                    assert!(
+                        s.free.has_deferred_submit_compact_due(),
+                        "expired scan_deadline must preserve deferred_submit_compact_due"
+                    );
+                    assert!(
+                        s.free.has_partial_scan(),
+                        "expired scan_deadline must save resumable VA cursor"
+                    );
+                }
+
+                // E. Background worker thread retries once (resuming from saved VA cursor) and
+                //    parks EXACTLY ONE `ArmOrigin::Submit` plan and ZERO `ArmOrigin::Reclaim` plans.
+                let (sub_park_0, rec_park_0, sub_armed_0, rec_armed_0, ok_0) = {
+                    let g = state_lock.lock().unwrap();
+                    let s = g.as_ref().unwrap();
+                    (
+                        s.free.migration_parked_plans_submit,
+                        s.free.migration_parked_plans_reclaim,
+                        s.free.submit_stats.armed_plans,
+                        s.free.reclaim_stats.armed_plans,
+                        sparse_gate.snapshot_counts().0,
+                    )
+                };
+                run_on_bg_worker(&state_lock, &worker_entries, Some(blocker.clone()));
+                assert_eq!(worker_entries.load(Ordering::SeqCst), 1, "worker entry hook must fire");
+                {
+                    let g = state_lock.lock().unwrap();
+                    let s = g.as_ref().unwrap();
+                    assert!(s.free.has_pending_migration());
+                    assert!(!s.free.has_deferred_submit_compact_due());
+                    assert!(!s.free.has_partial_scan(), "worker retry must resume and finish scan");
+                    assert_eq!(s.free.migration_parked_plans_submit - sub_park_0, 1);
+                    assert_eq!(s.free.submit_stats.armed_plans - sub_armed_0, 1);
+                    assert_eq!(s.free.migration_parked_plans_reclaim - rec_park_0, 0);
+                    assert_eq!(s.free.reclaim_stats.armed_plans - rec_armed_0, 0);
+                    assert!(
+                        sparse_gate.snapshot_counts().0 > ok_0,
+                        "sparse handoff gate must record snapshot_ok delta"
+                    );
+                }
+
+                // Extra background worker pump while still blocked must NOT duplicate the park.
+                run_on_bg_worker(&state_lock, &worker_entries, Some(blocker.clone()));
+                assert_eq!(worker_entries.load(Ordering::SeqCst), 2);
+                {
+                    let g = state_lock.lock().unwrap();
+                    let s = g.as_ref().unwrap();
+                    assert!(s.free.has_pending_migration());
+                    assert_eq!(s.free.migration_parked_plans_submit - sub_park_0, 1);
+                    assert_eq!(s.free.migration_parked_plans_reclaim - rec_park_0, 0);
+                }
+
+                // F. Signal fence then poll on worker -> commits 1 `Submit` plan (`committed > 0`,
+                //    `Reclaim` `committed == 0`) and formats summary with sparse handoff deltas.
+                blocker.Signal(1).expect("signal blocker");
+                run_on_bg_worker(&state_lock, &worker_entries, None);
+                assert_eq!(worker_entries.load(Ordering::SeqCst), 3);
+                {
+                    let mut g = state_lock.lock().unwrap();
+                    let s = g.as_mut().unwrap();
+                    assert!(!s.free.has_pending_migration());
+                    assert_eq!(s.free.migration_parked_committed_tiles_submit, 2);
+                    assert_eq!(s.free.submit_stats.committed_tiles, 2);
+                    assert_eq!(s.free.migration_parked_committed_tiles_reclaim, 0);
+                    assert_eq!(s.free.reclaim_stats.committed_tiles, 0);
+                    assert_eq!(s.free.migration_aborted_tiles, 0);
+                    assert_eq!(s.mapped[&va_a].pool.0, dst_pool);
+                    assert_eq!(s.mapped[&va_b].pool.0, dst_pool);
+
+                    let line1 = s.free.format_compaction_summary("test", 0);
+                    assert!(line1.contains("submit["));
+                    assert!(line1.contains("reclaim["));
+                    assert!(line1.contains("wake["));
+                    assert!(line1.contains("sparse_handoff_snap[ok="));
+                    let line2 = s.free.format_compaction_summary("test", 0);
+                    assert!(
+                        line2.contains("(+0)"),
+                        "second consecutive summary without new snapshots must report zero delta: {line2}"
+                    );
+                }
+
+                RAN_BEHIND.lock().unwrap().remove(&tq_raw);
+                crate::hle::d3d12x::queue_submit::release(tq_raw, || 0);
+                let s = state_lock.lock().unwrap().take().unwrap();
+                super::super::tests::finish_queues(&s);
+            }
+
+            // Part 2: Independent `ArmOrigin::Reclaim` pass with no deferred submit -> worker
+            // parks EXACTLY ONE `ArmOrigin::Reclaim` plan (ZERO `ArmOrigin::Submit`) and commits it.
+            {
+                let (_free, s, va_a, va_b, dst_pool) = make_fragmented_state(0);
+                assert!(!s.free.has_deferred_submit_compact_due());
+                let blocker: ID3D12Fence =
+                    s.dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("reclaim blocker");
+                let _unblock = SignalOnDrop(blocker.clone(), 1);
+                let state_lock = Arc::new(Mutex::new(Some(s)));
+
+                run_on_bg_worker(&state_lock, &worker_entries, Some(blocker.clone()));
+                assert_eq!(worker_entries.load(Ordering::SeqCst), 4);
+                {
+                    let g = state_lock.lock().unwrap();
+                    let s = g.as_ref().unwrap();
+                    assert!(s.free.has_pending_migration());
+                    assert_eq!(s.free.migration_parked_plans_reclaim, 1);
+                    assert_eq!(s.free.reclaim_stats.armed_plans, 1);
+                    assert_eq!(s.free.migration_parked_plans_submit, 0);
+                    assert_eq!(s.free.submit_stats.armed_plans, 0);
+                }
+
+                blocker.Signal(1).expect("signal reclaim blocker");
+                run_on_bg_worker(&state_lock, &worker_entries, None);
+                assert_eq!(worker_entries.load(Ordering::SeqCst), 5);
+                {
+                    let g = state_lock.lock().unwrap();
+                    let s = g.as_ref().unwrap();
+                    assert!(!s.free.has_pending_migration());
+                    assert_eq!(s.free.migration_parked_committed_tiles_reclaim, 2);
+                    assert_eq!(s.free.reclaim_stats.committed_tiles, 2);
+                    assert_eq!(s.free.migration_parked_committed_tiles_submit, 0);
+                    assert_eq!(s.free.submit_stats.committed_tiles, 0);
+                    assert_eq!(s.free.migration_aborted_tiles, 0);
+                    assert_eq!(s.mapped[&va_a].pool.0, dst_pool);
+                    assert_eq!(s.mapped[&va_b].pool.0, dst_pool);
+                }
+
+                let s = state_lock.lock().unwrap().take().unwrap();
                 super::super::tests::finish_queues(&s);
             }
         }
