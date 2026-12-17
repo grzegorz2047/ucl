@@ -1,3 +1,4 @@
+#![cfg(feature = "t-core-host")]
 use super::{InflightBuilds, InflightGuard, PipelineCacheIdentity, PipelineRoot};
 use std::path::PathBuf;
 use std::sync::{mpsc, Condvar, Mutex};

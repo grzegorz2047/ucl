@@ -701,6 +701,7 @@ fn watch_cut_budget() -> usize {
 
 #[cfg(test)]
 mod bounded_run_tests {
+    #![cfg(feature = "t-d3d12x-sparse")]
     use super::*;
 
     #[test]
@@ -1425,6 +1426,7 @@ pub(super) fn block_write_frames_in(h: &HotBlocks, addr: usize) -> u8 {
 
 #[cfg(test)]
 mod hot_alloc_coalesce_tests {
+    #![cfg(feature = "t-d3d12x-sparse")]
     use super::*;
 
     #[test]

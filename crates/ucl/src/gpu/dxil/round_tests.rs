@@ -1,3 +1,4 @@
+#![cfg(feature = "t-dxil")]
 //! Directed f32 rounding in the direct translator (`lower_round`), on the GPU against a CPU
 //! reference that rounds exact results (integer arithmetic with a sticky bit, independent of
 //! the translator's f64 method).

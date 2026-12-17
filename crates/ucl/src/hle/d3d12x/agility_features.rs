@@ -602,6 +602,7 @@ pub fn tight_alignment_stats() -> TightAlignmentStats {
 
 #[cfg(test)]
 mod tests {
+    #![cfg(feature = "t-d3d12x-misc")]
     use std::mem::{align_of, offset_of, size_of};
     use std::time::Duration;
 

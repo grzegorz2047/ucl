@@ -147,6 +147,7 @@ pub fn disassemble(container: &[u8]) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+    #![cfg(feature = "t-dxil")]
     /// Malformed input must come back as `Err`, never as a panic or UB in the
     /// FFI glue (empty error blobs may carry a null buffer pointer).
     #[test]

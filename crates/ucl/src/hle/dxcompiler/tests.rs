@@ -1,3 +1,4 @@
+#![cfg(feature = "t-core-host")]
 #[test]
 fn the_console_compiler_is_the_pc_one() {
     use windows::core::Interface;

@@ -1,3 +1,4 @@
+#![cfg(feature = "t-d3d12x-vram")]
 use super::*;
 
 const K64: usize = 0x1_0000;

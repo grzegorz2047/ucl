@@ -2868,6 +2868,7 @@ fn translate_inner(code: &[u8], opt: &Options) -> Result<Translation, String> {
 
 #[cfg(test)]
 mod attribute_tests {
+    #![cfg(feature = "t-recomp")]
     use super::*;
 
     fn input(name: &str, index: u32, register: u32, rw_mask: u8) -> SigElement {
@@ -3196,6 +3197,7 @@ mod attribute_tests {
 
 #[cfg(test)]
 mod constant_samplers_tests {
+    #![cfg(feature = "t-recomp")]
     use super::*;
 
     fn decode_all(code: &[u8]) -> (Vec<Decoded>, BTreeSet<u64>) {

@@ -4677,6 +4677,7 @@ pub(super) fn plan_linearize(
 
 #[cfg(test)]
 mod ps_ballot_tests {
+    #![cfg(feature = "t-dxil")]
     use super::super::kernel::{self, KernelOptions};
     use super::super::validate;
     use crate::gpu::dxbc::SigElement;
@@ -5248,6 +5249,7 @@ mod ps_ballot_tests {
 
 #[cfg(test)]
 mod uniform_barrier_sync_tests {
+    #![cfg(feature = "t-dxil")]
     use super::super::kernel::{self, KernelOptions};
     use super::super::validate;
     use crate::gpu::rdna2::encode;

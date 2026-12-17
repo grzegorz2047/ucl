@@ -1,3 +1,4 @@
+#![cfg(feature = "t-recomp")]
 use super::*;
 
 /// The switch form (no heap windows, or a pipeline retried in it) has 4 root UAVs: a wider

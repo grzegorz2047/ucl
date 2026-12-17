@@ -1,3 +1,4 @@
+#![cfg(feature = "t-core-host")]
 use super::*;
 use std::io::{BufRead, BufReader, Write};
 use std::time::{Duration, Instant};

@@ -1,3 +1,4 @@
+#![cfg(feature = "t-core-host")]
 use super::*;
 
 fn xma2(channels: u16, rate: u32, samples: u32, bpb: u32, blocks: u16) -> Xma2WaveFormatEx {

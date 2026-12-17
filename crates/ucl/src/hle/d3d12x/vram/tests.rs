@@ -1,3 +1,4 @@
+#![cfg(feature = "t-d3d12x-vram")]
 use super::*;
 use std::time::{Duration, Instant};
 

@@ -1,3 +1,4 @@
+#![cfg(feature = "t-d3d12x-real")]
 use super::*;
 
 /// A title's Map reaches the PC's only for a resource the PC can map: a buffer in an upload,

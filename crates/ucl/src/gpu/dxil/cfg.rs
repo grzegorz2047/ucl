@@ -401,6 +401,7 @@ fn irreducible_edge(blocks: &[CfgBlock], rpo: &[usize]) -> Option<(usize, usize)
 
 #[cfg(test)]
 mod tests {
+    #![cfg(feature = "t-dxil")]
     use super::*;
 
     fn blk(term: Term) -> CfgBlock {

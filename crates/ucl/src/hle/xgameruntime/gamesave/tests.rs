@@ -1,3 +1,4 @@
+#![cfg(feature = "t-core-host")]
 use super::*;
 use super::super::taskqueue::{
     XTaskQueueCloseHandle, XTaskQueueCreate, XTaskQueueDispatch, XTaskQueueTerminate,

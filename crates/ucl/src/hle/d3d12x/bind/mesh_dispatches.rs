@@ -316,6 +316,7 @@ pub(super) unsafe fn mesh_work(this: *mut c_void, outcome: usize) {
 
 #[cfg(test)]
 mod tests {
+    #![cfg(feature = "t-d3d12x-bind-pso")]
     use super::direct_mesh_dispatch_plan;
 
     #[test]

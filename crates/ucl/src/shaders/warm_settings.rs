@@ -209,6 +209,7 @@ fn legacy_warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, std:
 
 #[cfg(test)]
 mod tests {
+    #![cfg(feature = "t-core-host")]
     use super::*;
 
     #[test]

@@ -1,3 +1,4 @@
+#![cfg(feature = "t-core-host")]
 use super::*;
 
 fn fnv1a(bytes: &[u8]) -> u64 {

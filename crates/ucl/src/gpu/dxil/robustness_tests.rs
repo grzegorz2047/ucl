@@ -1,3 +1,4 @@
+#![cfg(feature = "t-dxil")]
 //! Determinism of the direct translator (same input → byte-identical containers, in
 //! separate translator instances and threads) and builder misuse reported as errors.
 

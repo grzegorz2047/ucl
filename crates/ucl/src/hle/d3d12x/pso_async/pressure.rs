@@ -1133,6 +1133,7 @@ pub(crate) fn observe_pressure_turn(
 
 #[cfg(test)]
 mod tight_vram_tests {
+    #![cfg(feature = "t-d3d12x-bind-pso")]
     use super::*;
 
     #[repr(C)]

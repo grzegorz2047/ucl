@@ -830,6 +830,7 @@ pub(in crate::hle::d3d12x) unsafe fn poll_two_pass_feedback(queue: *mut c_void) 
 
 #[cfg(test)]
 mod tests {
+    #![cfg(feature = "t-d3d12x-bind-pso")]
     use super::*;
 
     #[test]

@@ -1420,6 +1420,7 @@ mod tests;
 
 #[cfg(test)]
 mod warm_drain_tests {
+    #![cfg(feature = "t-d3d12x-real")]
     use super::*;
 
     #[test]

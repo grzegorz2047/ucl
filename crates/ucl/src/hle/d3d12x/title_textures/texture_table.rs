@@ -757,6 +757,7 @@ pub(super) unsafe fn clone_resources(ptrs: &[usize]) -> Vec<ID3D12Resource> {
 
 #[cfg(test)]
 mod touched_by_tests {
+    #![cfg(feature = "t-d3d12x-sparse")]
     use super::*;
 
     fn brute_force_matches(entries: &[(usize, usize, usize)], dirty: &[usize], page: usize) -> BTreeSet<usize> {
@@ -859,6 +860,7 @@ mod touched_by_tests {
 
 #[cfg(test)]
 mod mirror_gpu_blocks_tests {
+    #![cfg(feature = "t-d3d12x-sparse")]
     use super::*;
 
     fn test_entry(va: usize, src: usize, in_gpu_view: bool, paged: bool, cpu_backed: bool) -> Entry {

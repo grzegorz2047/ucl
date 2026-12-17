@@ -214,6 +214,7 @@ pub fn signed(v: i64) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #![cfg(feature = "t-dxil")]
     use super::*;
 
     #[test]

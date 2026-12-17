@@ -1,3 +1,4 @@
+#![cfg(feature = "t-d3d12x-real")]
 use super::*;
 
 const REFUSED: HRESULT = 0x8007_0057u32 as i32;

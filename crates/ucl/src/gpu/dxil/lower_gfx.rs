@@ -920,6 +920,7 @@ impl Lw {
 
 #[cfg(test)]
 mod tests {
+    #![cfg(feature = "t-dxil")]
     use super::super::kernel::{translate_mesh, translate_pixel, translate_vertex, KernelOptions};
     use super::super::validate;
     use crate::gpu::dxbc::SigElement;

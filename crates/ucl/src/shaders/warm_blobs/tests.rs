@@ -1,3 +1,4 @@
+#![cfg(feature = "t-core-host")]
 use super::*;
 #[test]
 fn warm_receipt_matches_only_the_validated_blob_and_layout() {

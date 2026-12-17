@@ -1,3 +1,4 @@
+#![cfg(feature = "t-d3d12x-misc")]
 use super::*;
 
 fn object(ptr: usize, va: u64, size: u64, heap: u64, offset: u64) -> Object {

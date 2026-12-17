@@ -230,6 +230,7 @@ impl Init {
 
 #[cfg(test)]
 mod init_tests {
+    #![cfg(feature = "t-dxil")]
     use super::{Init, VAR_BUDGET};
     use crate::gpu::dxil::{container::Stage, shader::Shader};
     use std::collections::{BTreeSet, HashMap};
@@ -2658,6 +2659,7 @@ fn fold_bin(op: BinOp, x: u64, y: u64, w: u32) -> Option<u64> {
 
 #[cfg(test)]
 mod saveexec_tests {
+    #![cfg(feature = "t-dxil")]
     use std::collections::BTreeSet;
 
     use super::Lw;
@@ -2776,6 +2778,7 @@ mod saveexec_tests {
 
 #[cfg(test)]
 mod bfm_ffbh_tests {
+    #![cfg(feature = "t-dxil")]
     use super::super::kernel::{self, KernelOptions};
     use super::super::validate;
     use crate::gpu::rdna2::encode;
@@ -2909,6 +2912,7 @@ mod bfm_ffbh_tests {
 
 #[cfg(test)]
 mod wave_hoist_tests {
+    #![cfg(feature = "t-dxil")]
     use std::collections::BTreeSet;
 
     use super::Lw;

@@ -2773,6 +2773,7 @@ mod pc_gfx_roots_tests;
 
 #[cfg(test)]
 mod hotpath_tests {
+    #![cfg(feature = "t-d3d12x-bind-pso")]
     use super::*;
 
     #[test]

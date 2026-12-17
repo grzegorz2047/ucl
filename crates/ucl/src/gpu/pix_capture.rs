@@ -426,6 +426,7 @@ pub fn present(frame: u64) {
 
 #[cfg(test)]
 mod tests {
+    #![cfg(feature = "t-core-host")]
     use super::*;
 
     #[test]

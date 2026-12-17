@@ -1,3 +1,4 @@
+#![cfg(feature = "t-core-host")]
 use super::*;
 use windows_sys::Win32::System::Memory::*;
 

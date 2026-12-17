@@ -444,6 +444,7 @@ pub(crate) fn log_shader_heap_quota_once(vendor: u32, warp: bool) {
 
 #[cfg(test)]
 mod tests {
+    #![cfg(feature = "t-core-host")]
     use super::*;
 
     #[test]

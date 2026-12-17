@@ -1,3 +1,4 @@
+#![cfg(feature = "t-dxil")]
 //! Pure-Rust unit tests for the B6b NVIDIA visual-artifact DXIL fixes:
 //! 1. NVIDIA graphics `IO_USER_ZERO` dynamic offset on user-data SGPR loads;
 //! 2. Non-PoT constant point `SampleLevel` UV bias (`+(1/512)/mip_size`);

@@ -1,3 +1,4 @@
+#![cfg(feature = "t-d3d12x-real")]
 use super::*;
 
 /// A device on the software adapter, adopted as a title's is.

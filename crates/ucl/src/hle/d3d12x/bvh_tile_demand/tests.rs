@@ -1,3 +1,4 @@
+#![cfg(feature = "t-d3d12x-vram")]
 use super::*;
 
 fn top(va: u64, cpu: Vec<u64>, referenced: Vec<u64>, frame: u64) -> Top {

@@ -399,6 +399,7 @@ fn two_pass_cs_key_for_gen(
 
 #[cfg(test)]
 mod tests {
+    #![cfg(feature = "t-d3d12x-real")]
     use super::*;
     use super::super::StreamOut;
     use std::ffi::c_void;

@@ -975,6 +975,7 @@ pub fn analyze_code(code: &[u8], wave64: bool) -> R<Summary> {
 
 #[cfg(test)]
 mod tests {
+    #![cfg(feature = "t-recomp")]
     use super::*;
 
     const V: u64 = 256;

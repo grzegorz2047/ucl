@@ -731,6 +731,7 @@ impl Module {
 
 #[cfg(test)]
 mod tests {
+    #![cfg(feature = "t-dxil")]
     use crate::gpu::{
         dxil::{
             container::Stage,

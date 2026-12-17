@@ -1,3 +1,4 @@
+#![cfg(feature = "t-d3d12x-misc")]
 use super::*;
 
 /// A console resource description: 2D, `w`x`h`, one slice and mip, `samples`, `flags`.

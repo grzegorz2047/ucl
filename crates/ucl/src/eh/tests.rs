@@ -1,3 +1,4 @@
+#![cfg(feature = "t-core-host")]
 use super::*;
 
 /// recursion whose frames hold return addresses and saved registers that change as it runs

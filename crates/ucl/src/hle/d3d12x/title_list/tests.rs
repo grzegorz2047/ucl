@@ -1,3 +1,4 @@
+#![cfg(feature = "t-d3d12x-misc")]
 use super::*;
 
 /// A stand-in PC object: slot 5 returns `this`, slots 0 / 2 count.

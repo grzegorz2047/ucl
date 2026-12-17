@@ -308,6 +308,7 @@ pub(super) fn batch_records_bytes() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #![cfg(feature = "t-d3d12x-bind-pso")]
     use super::*;
     use std::sync::{Arc, Mutex};
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;

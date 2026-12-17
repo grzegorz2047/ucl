@@ -1,3 +1,4 @@
+#![cfg(feature = "t-core-host")]
 use super::*;
 use crate::hle::xgameruntime::xasync::XAsyncGetStatus;
 

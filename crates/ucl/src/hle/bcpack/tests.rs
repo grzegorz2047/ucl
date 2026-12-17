@@ -1,3 +1,4 @@
+#![cfg(feature = "t-core-host")]
 //! Stream tests: truncated input and the modes that have no decoder, and the lane stage against
 //! the synthetic fixtures of `tests/data/bcpack` (built by its `generate.py`, an encoder written
 //! from the format notes, not from this decoder).

@@ -1,3 +1,4 @@
+#![cfg(feature = "t-d3d12x-real")]
 use super::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 

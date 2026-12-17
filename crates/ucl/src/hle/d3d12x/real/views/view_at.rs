@@ -2414,6 +2414,7 @@ pub(super) fn test_reset_registry() {
 
 #[cfg(test)]
 mod pressure_thrash_protection_tests {
+    #![cfg(feature = "t-d3d12x-real")]
     use super::*;
 
     #[test]

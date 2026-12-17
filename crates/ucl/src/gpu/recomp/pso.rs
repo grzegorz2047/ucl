@@ -3596,6 +3596,7 @@ mod compile_time_bench_tests;
 
 #[cfg(test)]
 mod tgsm_overflow_tests {
+    #![cfg(feature = "t-recomp")]
     use super::*;
 
     fn synthetic_compute_container(code: &[u8], threads: [u32; 3], lds_bytes: u32, hash_tag: [u8; 20]) -> Vec<u8> {

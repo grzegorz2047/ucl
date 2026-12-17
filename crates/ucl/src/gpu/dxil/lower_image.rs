@@ -898,6 +898,7 @@ impl Lw {
 
 #[cfg(test)]
 mod gather4_lod_tests {
+    #![cfg(feature = "t-dxil")]
     use super::super::kernel::{translate_full, KernelOptions};
     use super::super::validate::validate;
     use crate::gpu::rdna2;
@@ -2277,6 +2278,7 @@ impl Lw {
 
 #[cfg(test)]
 mod heap_bounds_tests {
+    #![cfg(feature = "t-dxil")]
     use crate::gpu::dxil::{kernel, validate};
     use crate::gpu::rdna2;
     use crate::gpu::recomp;

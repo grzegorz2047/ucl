@@ -1,3 +1,4 @@
+#![cfg(feature = "t-dxil")]
 //! Checks of the direct compute translator (`kernel`, `lower`): translated
 //! programs pass the validator. The GPU differential tests are the
 //! recompiler's instruction tests run with `UCL_DIRECT_DXIL=1`.

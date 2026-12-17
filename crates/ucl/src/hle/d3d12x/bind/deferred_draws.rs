@@ -317,6 +317,7 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn before_list_call(caller: us
 
 #[cfg(test)]
 mod before_list_call_fast_skip_tests {
+    #![cfg(feature = "t-d3d12x-bind-pso")]
     use super::*;
 
     #[test]

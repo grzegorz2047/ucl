@@ -1,3 +1,4 @@
+#![cfg(feature = "t-d3d12x-real")]
 use super::*;
 
 /// Threads that ask at once share one device (each had made one and opened the memory windows

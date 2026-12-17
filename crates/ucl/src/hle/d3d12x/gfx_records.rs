@@ -1140,6 +1140,7 @@ pub(crate) fn note(payload: Vec<u8>) {
 
 #[cfg(test)]
 mod tests {
+    #![cfg(feature = "t-d3d12x-misc")]
     use super::*;
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 

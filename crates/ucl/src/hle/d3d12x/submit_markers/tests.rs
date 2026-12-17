@@ -1,3 +1,4 @@
+#![cfg(feature = "t-d3d12x-misc")]
 use super::*;
 
 fn mk_slots(pairs: &[(u32, (u32, u32))]) -> HashMap<u32, (u32, u32)> {

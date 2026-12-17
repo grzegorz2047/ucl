@@ -1,3 +1,4 @@
+#![cfg(feature = "t-core-host")]
 use super::*;
 use crate::pe::{Layout, Pe, IMAGE_REL_BASED_DIR64};
 

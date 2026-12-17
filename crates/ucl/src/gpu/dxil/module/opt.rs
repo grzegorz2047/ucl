@@ -4180,6 +4180,7 @@ fn resolve(repl: &mut [Option<Value>], v: Value) -> Value {
 
 #[cfg(test)]
 mod tests {
+    #![cfg(feature = "t-dxil")]
     use super::*;
 
     fn count_calls(m: &Module, target_fn: u32) -> usize {
@@ -6552,6 +6553,7 @@ mod tests {
 
 #[cfg(test)]
 mod int_minmax_tests {
+    #![cfg(feature = "t-dxil")]
     use super::*;
     use crate::gpu::dxil::{
         kernel::{self, KernelOptions},

@@ -1,3 +1,4 @@
+#![cfg(feature = "t-core-host")]
 use super::*;
 
 /// Changes after a moment, as far as they are kept, cut to what is asked for. (Addresses no

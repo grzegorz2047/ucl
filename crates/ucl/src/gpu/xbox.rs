@@ -1162,6 +1162,7 @@ pub(crate) mod tests {
 
 #[cfg(test)]
 mod merged_es_tests {
+    #![cfg(feature = "t-core-host")]
     use super::*;
 
     /// An ES merged with its GS ends with the jump into the GS code, not s_endpgm: one
@@ -1182,6 +1183,7 @@ mod merged_es_tests {
 /// `rdna2_scan` against the same walks with `rdna2::decode`, as they were.
 #[cfg(test)]
 mod scan_tests {
+    #![cfg(feature = "t-core-host")]
     use super::*;
     use crate::gpu::rdna2_scan::tests::rng;
 

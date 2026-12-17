@@ -1,3 +1,4 @@
+#![cfg(feature = "t-d3d12x-real")]
 use super::*;
 
 fn via(p: FootprintPlan) -> (u32, u64, Vec<RowCopy>) {

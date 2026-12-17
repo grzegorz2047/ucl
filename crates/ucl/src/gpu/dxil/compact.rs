@@ -1028,6 +1028,7 @@ pub fn emit_with_nest(lw: &mut Lw, cfg: &Cfg, p: &Plan, head: Block, exit: Block
 
 #[cfg(test)]
 mod liveness_tests {
+    #![cfg(feature = "t-dxil")]
     use super::*;
     use crate::gpu::rdna2;
 

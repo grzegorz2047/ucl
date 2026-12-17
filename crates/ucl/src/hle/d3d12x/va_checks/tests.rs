@@ -1,3 +1,4 @@
+#![cfg(feature = "t-d3d12x-misc")]
 use std::cell::Cell;
 
 use super::*;

@@ -4443,6 +4443,7 @@ fn level_mask(resource: usize, fill: bool) -> Option<(u64, Vec<u32>, u64)> {
 
 #[cfg(test)]
 mod level_retry_clamp_tests {
+    #![cfg(feature = "t-d3d12x-vram")]
     use super::*;
 
     #[test]

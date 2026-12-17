@@ -269,6 +269,7 @@ impl Drop for ThreadEnableGuard {
 
 #[cfg(test)]
 mod tests {
+    #![cfg(feature = "t-d3d12x-misc")]
     use super::*;
     use std::sync::Mutex;
 

@@ -980,6 +980,7 @@ pub fn find_programs(blob: &[u8]) -> Vec<(usize, usize)> {
 
 #[cfg(test)]
 mod tests {
+    #![cfg(feature = "t-core-host")]
     use super::*;
     use std::collections::HashMap;
 

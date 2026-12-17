@@ -981,6 +981,7 @@ mod tests;
 
 #[cfg(test)]
 mod flip_fence_tests {
+    #![cfg(feature = "t-d3d12x-misc")]
     use super::*;
 
     #[derive(Clone)]

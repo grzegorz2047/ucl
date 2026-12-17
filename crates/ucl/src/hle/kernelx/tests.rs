@@ -1,18 +1,31 @@
 use super::*;
 use crate::gpu::recomp::runner::{child_skip, run_child_test};
 
+#[cfg(feature = "t-core-host")]
 mod cpu_views;
+#[cfg(feature = "t-core-host")]
 mod decommit;
+#[cfg(feature = "t-core-host")]
 mod gpu_views;
+#[cfg(feature = "t-core-host")]
 mod lazy_commit;
+#[cfg(feature = "t-core-host")]
 mod memory_calls;
+#[cfg(feature = "t-core-host")]
 mod page_homes;
+#[cfg(feature = "t-core-host")]
 mod page_moves;
+#[cfg(feature = "t-core-host")]
 mod physical_pages;
+#[cfg(feature = "t-core-host")]
 mod queries;
+#[cfg(feature = "t-core-host")]
 mod release;
+#[cfg(feature = "t-core-host")]
 mod settings;
+#[cfg(feature = "t-core-host")]
 mod timing;
+#[cfg(feature = "t-core-host")]
 mod zero_pages;
 
 /// Serializes in-process tests that enable `lazy::set_sparse_cpu_for_tests(Some(true))` so

@@ -1,3 +1,4 @@
+#![cfg(feature = "t-d3d12x-misc")]
 use super::*;
 
 /// The line names only the paths used since the totals before, with their new bytes.

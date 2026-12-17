@@ -1,3 +1,4 @@
+#![cfg(feature = "t-d3d12x-misc")]
 use super::*;
 
 fn draw(pso: usize, targets: &[usize], root: Vec<RootArg>) -> Op {

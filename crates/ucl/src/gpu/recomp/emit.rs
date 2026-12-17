@@ -1246,6 +1246,7 @@ pub(super) use prelude::{x64_spin_for, lds_order_for};
 
 #[cfg(test)]
 mod tests {
+    #![cfg(feature = "t-recomp")]
     use super::{mem_accessors, PRELUDE, PRELUDE_MEM};
 
     #[test]

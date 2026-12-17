@@ -1,10 +1,12 @@
 use super::*;
 
+#[cfg(feature = "t-d3d12x-real")]
 #[test]
 fn indirect_used_records_parse_unique_nonzero_hex() {
     assert_eq!(parse_used("1\n0000000000000002\ninvalid\n0\n1\n"), [1, 2].into());
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 #[test]
 fn lpt_piece_order_puts_largest_dxil_first_with_stable_ties() {
     assert_eq!(lpt_piece_order(&[10_000, 90_000, 20_000, 90_000, 5_000]), [1, 3, 2, 0, 4]);
@@ -12,12 +14,15 @@ fn lpt_piece_order_puts_largest_dxil_first_with_stable_ties() {
     assert!(lpt_piece_order(&[]).is_empty());
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 const MB: u64 = 1 << 20;
 
+#[cfg(feature = "t-d3d12x-real")]
 /// Serializes GPU tests in this module that share Windows D3D12's process-wide singleton
 /// `ID3D12Device` COM pointer (`dev_raw`) across `SHARED_SLOTS` / `FREE_SCRATCH` / `LEDGER`.
 static GPU_SCRATCH_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+#[cfg(feature = "t-d3d12x-real")]
 #[test]
 fn indirect_command_storage_covers_the_fixed_recording_at_64k_granularity() {
     assert_eq!(command_storage_bytes(12), 64 << 10);
@@ -26,6 +31,7 @@ fn indirect_command_storage_covers_the_fixed_recording_at_64k_granularity() {
         >= pso::chain_tail_offset(1024) + 12);
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 #[test]
 fn signature_identity_includes_sampler_words_order_and_comparison() {
     let a = ([1, 2, 3, 4], false);
@@ -35,6 +41,7 @@ fn signature_identity_includes_sampler_words_order_and_comparison() {
     assert_ne!(sampler_key(&[a]), sampler_key(&[([1, 2, 3, 4], true)]));
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 #[test]
 fn remapped_grid_scales_only_its_dimension_and_refuses_overflow() {
     assert_eq!(remapped_grid([3, 5, 7], Some((4, 1))), Some([3, 20, 7]));
@@ -48,6 +55,7 @@ fn remapped_grid_scales_only_its_dimension_and_refuses_overflow() {
     assert_eq!(remapped_grid([1, 1, 1], Some((2, 3))), None);
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 #[test]
 fn released_pipeline_does_not_lend_its_remap_to_address_reuse() {
     let pso = 0x7E57_6400usize;
@@ -57,6 +65,7 @@ fn released_pipeline_does_not_lend_its_remap_to_address_reuse() {
     assert_eq!(super::super::pso_dispatch_remap(pso), None);
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 #[test]
 fn a_list_recorded_after_another_goes_on_in_its_scratch() {
     let _gpu_lock = GPU_SCRATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -92,6 +101,7 @@ fn a_list_recorded_after_another_goes_on_in_its_scratch() {
     }
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 #[test]
 fn a_chains_scratch_is_bounded_by_what_all_recordings_hold() {
     let group = 187 << 10;
@@ -111,6 +121,7 @@ fn a_chains_scratch_is_bounded_by_what_all_recordings_hold() {
     assert_eq!(scratch_bytes(9 * MB, 9 * MB, 4 * MB, Some(MB), 400 * MB, 384 * MB), (9 * MB, true));
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 #[test]
 fn a_non_oom_whole_failure_is_final_only_for_that_chain() {
     let at = std::time::Instant::now();
@@ -124,6 +135,7 @@ fn a_non_oom_whole_failure_is_final_only_for_that_chain() {
     assert_eq!(rebuilt.get_or_build(at, || Ok(7)), Ok(7), "a new chain after policy/cache changes still builds");
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 #[test]
 fn a_whole_oom_is_throttled_then_retried() {
     let at = std::time::Instant::now();
@@ -159,6 +171,7 @@ pub(in crate::hle::d3d12x) unsafe fn chain_for_test(dev: &ID3D12Device, whole: b
     Some((first, rs))
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 #[test]
 fn failed_binding_keeps_indirect_commands_until_allocator_reset() {
     let _gpu_lock = GPU_SCRATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -203,6 +216,7 @@ fn failed_binding_keeps_indirect_commands_until_allocator_reset() {
     }
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 /// An indirect dispatch of a split program runs the chain's own pieces under its root signature
 /// at once, with no other build and no whole form there: it never waits for the whole form
 /// (only queues it, for the slicer's overflow tail).
@@ -250,6 +264,7 @@ fn an_indirect_dispatch_runs_its_chain_without_any_whole_form() {
     }
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 #[test]
 fn remap_compile_oom_retries_but_deterministic_failure_is_final() {
     let at = std::time::Instant::now();
@@ -264,6 +279,7 @@ fn remap_compile_oom_retries_but_deterministic_failure_is_final() {
     assert_eq!(deterministic.get_or_build(at + WHOLE_RETRY, || Ok(8)), Err(crate::util::E_INVALIDARG));
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 #[test]
 fn whole_worker_runs_all_jobs_on_one_late_thread() {
     use std::collections::HashSet;
@@ -295,6 +311,7 @@ fn whole_worker_runs_all_jobs_on_one_late_thread() {
     assert!(rows.iter().all(|(_, name, late)| name.as_deref() == Some("ucl-pso-whole") && *late));
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 #[test]
 fn with_late_build_resets_after_return_and_panic() {
     use super::super::super::pso_async::{build_is_late, with_late_build};
@@ -314,6 +331,7 @@ fn with_late_build_resets_after_return_and_panic() {
     assert!(!build_is_late());
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 #[test]
 fn whole_worker_survives_a_panicking_job_and_runs_queued_work() {
     use std::sync::{mpsc, Arc};
@@ -365,6 +383,7 @@ fn whole_worker_survives_a_panicking_job_and_runs_queued_work() {
     assert_eq!(tid3, worker_tid);
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 #[test]
 fn whole_worker_runs_at_lowest_thread_priority() {
     use std::sync::mpsc;
@@ -444,6 +463,7 @@ fn whole_worker_runs_at_lowest_thread_priority() {
     );
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 #[test]
 fn whole_fast_lane_finishes_tier0_while_tier2_blocks_slow_worker() {
     use std::sync::mpsc;
@@ -583,6 +603,7 @@ fn whole_fast_lane_finishes_tier0_while_tier2_blocks_slow_worker() {
         .expect("blocking Tier-2 job finished after release");
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 #[test]
 fn whole_queue_two_workers_classify_and_wake_idle_slow_worker() {
     use std::sync::mpsc;
@@ -688,6 +709,7 @@ fn whole_queue_two_workers_classify_and_wake_idle_slow_worker() {
     );
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 #[test]
 fn whole_queue_tier0_pops_highest_dynamic_shrunk_hits_first_and_slow_worker_helps() {
     let queue = WholeQueue::new();
@@ -731,6 +753,7 @@ fn whole_queue_tier0_pops_highest_dynamic_shrunk_hits_first_and_slow_worker_help
     assert_eq!(*order.lock().unwrap(), vec!["t0-b", "t0-c", "t0-a"]);
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 #[test]
 fn whole_queue_tier0_cached_and_small_overtake_tier1_and_tier2() {
     use std::sync::mpsc;
@@ -824,6 +847,7 @@ fn whole_queue_tier0_cached_and_small_overtake_tier1_and_tier2() {
     );
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 #[test]
 fn whole_queue_tier1_pops_highest_dynamic_shrunk_hits_first() {
     let queue = WholeQueue::new();
@@ -873,6 +897,7 @@ fn whole_queue_tier1_pops_highest_dynamic_shrunk_hits_first() {
     );
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 #[test]
 fn whole_queue_preserves_fifo_within_each_priority_tier() {
     let queue = WholeQueue::new();
@@ -927,6 +952,7 @@ fn whole_queue_preserves_fifo_within_each_priority_tier() {
     );
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 #[test]
 fn whole_queue_survives_panicking_probe_and_rejects_push_after_close() {
     let queue = WholeQueue::new();
@@ -964,6 +990,7 @@ fn whole_queue_survives_panicking_probe_and_rejects_push_after_close() {
     assert_eq!(tiers, vec![WholeTier::Fast, WholeTier::Speculative]);
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 #[test]
 fn compute_blob_cached_detects_ram_and_disk_blobs() {
     let dxil = b"ucl-whole-prio-ram-probe-unique-dxil-payload";
@@ -1049,6 +1076,7 @@ fn compute_blob_cached_detects_ram_and_disk_blobs() {
     assert!(driver_cache::has_blob(&populated));
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 #[test]
 fn two_reservations_share_the_total() {
     let group = 187 << 10;
@@ -1072,6 +1100,7 @@ fn two_reservations_share_the_total() {
     assert_eq!(ledger.charged_bytes(), 384 * MB);
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 #[test]
 fn stale_plan_must_not_commit() {
     let group = 187 << 10;
@@ -1109,6 +1138,7 @@ fn stale_plan_must_not_commit() {
     assert_eq!(ledger2.charged_bytes(), 380 * MB);
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 #[test]
 fn failed_create_rolls_back() {
     let group = 187 << 10;
@@ -1130,6 +1160,7 @@ fn failed_create_rolls_back() {
     assert_eq!(ledger.charged_bytes(), 0);
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 #[test]
 fn over_budget_returns_least_immediately() {
     use std::sync::mpsc;
@@ -1157,6 +1188,7 @@ fn over_budget_returns_least_immediately() {
     assert_eq!(final_charged, 1000 * MB + LEAST);
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 #[test]
 fn retired_scratch_stays_charged_until_freed() {
     let group = 187 << 10;
@@ -1192,6 +1224,7 @@ fn retired_scratch_stays_charged_until_freed() {
     r3.commit();
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 #[test]
 fn gone_once_only_known_addresses() {
     let group = 187 << 10;
@@ -1222,6 +1255,7 @@ fn gone_once_only_known_addresses() {
     assert_eq!(ledger.gone_before(raw), None);
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 #[test]
 fn synchronous_retire_frees_now() {
     let group = 187 << 10;
@@ -1240,6 +1274,7 @@ fn synchronous_retire_frees_now() {
     r2.commit();
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 #[test]
 fn retired_switch_parses() {
     assert!(!retired_on(Some("0")));
@@ -1249,6 +1284,7 @@ fn retired_switch_parses() {
     assert!(retired_on(Some("")));
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 #[test]
 fn plan_reports_shrink() {
     let group = 187 << 10;
@@ -1288,6 +1324,7 @@ fn plan_reports_shrink() {
     assert!(second.3, "shrunk reservation must report shrunk = true");
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 #[test]
 fn inner_dispatch_chain_suppresses_pc_ei_notes_and_restores_kind_on_unwind() {
     assert!(super::super::suppresses_pc_ei_note("dispatch chain"));
@@ -1312,6 +1349,7 @@ fn inner_dispatch_chain_suppresses_pc_ei_notes_and_restores_kind_on_unwind() {
     assert_eq!(super::super::EI_NOTE_KIND.with(|k| k.get()), "title PC call");
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 #[test]
 fn indirect_stats_switch_parses() {
     assert!(!indirect_stats_on(None));
@@ -1324,6 +1362,7 @@ fn indirect_stats_switch_parses() {
     assert!(indirect_stats_on(Some(" 1 \n")));
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 #[test]
 fn indirect_stats_decode_and_format_cover_all_bins_and_overflows() {
     let empty = IndirectStats::decode(&[0u32; INDIRECT_STATS_WORDS]);
@@ -1376,6 +1415,7 @@ fn indirect_stats_decode_and_format_cover_all_bins_and_overflows() {
     );
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 #[test]
 fn counts_line_formats_indirect_and_live_buffer_metrics() {
     let base = [
@@ -1438,6 +1478,7 @@ fn counts_line_formats_indirect_and_live_buffer_metrics() {
     );
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 #[test]
 fn scratch_create_window_formats_and_resets() {
     use std::time::Duration;
@@ -1465,11 +1506,13 @@ fn scratch_create_window_formats_and_resets() {
     assert_eq!(metrics.take_status_line(), None, "second quiet follow-up window stays silent");
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 #[test]
 fn is_split_returns_false_for_unknown_pso() {
     assert!(!is_split(0x7E57_DEAD));
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 #[test]
 fn execute_indirect_with_brackets_only_split_recordings_and_updates_counters() {
     let _gpu_lock = GPU_SCRATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1588,11 +1631,13 @@ fn execute_indirect_with_brackets_only_split_recordings_and_updates_counters() {
     }
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 #[repr(C)]
 struct FakeCom {
     _vt: *const usize,
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 #[repr(C)]
 struct FakeAdoptedList {
     _vt: *const usize,
@@ -1602,26 +1647,31 @@ struct FakeAdoptedList {
     dispatches: Mutex<Vec<[u32; 3]>>,
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 unsafe extern "system" fn fake_com_ref(_this: *mut c_void) -> u32 {
     1
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 unsafe extern "system" fn fake_list_get_type(this: *mut c_void) -> D3D12_COMMAND_LIST_TYPE {
     let list = &*(this as *const FakeAdoptedList);
     list.get_type_calls.fetch_add(1, Ordering::Relaxed);
     list.get_type
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 unsafe extern "system" fn fake_list_dispatch(this: *mut c_void, x: u32, y: u32, z: u32) {
     let list = &*(this as *const FakeAdoptedList);
     list.dispatches.lock().unwrap().push([x, y, z]);
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 unsafe extern "system" fn fake_list_set_pso(this: *mut c_void, pso: *mut c_void) {
     let list = &*(this as *const FakeAdoptedList);
     list.set_pso_calls.lock().unwrap().push(pso as usize);
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 unsafe extern "system" fn never_create_pso(
     _: *mut c_void,
     _: *const c_void,
@@ -1631,6 +1681,7 @@ unsafe extern "system" fn never_create_pso(
     E_INVALIDARG
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 #[derive(Clone, Copy)]
 enum FakeWholeState {
     Pending,
@@ -1638,12 +1689,14 @@ enum FakeWholeState {
     Failed,
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 struct ChainCleanup {
     key: usize,
     list: usize,
     allocator: usize,
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 impl Drop for ChainCleanup {
     fn drop(&mut self) {
         forget(self.key);
@@ -1658,6 +1711,7 @@ impl Drop for ChainCleanup {
     }
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 struct FakeChainFixture {
     // Dropped first so `Chain` releases its COM handles while fake objects and vtables are alive.
     _cleanup: ChainCleanup,
@@ -1673,6 +1727,7 @@ struct FakeChainFixture {
     _com_vt: Box<[usize; 3]>,
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 impl FakeChainFixture {
     unsafe fn new(
         state: FakeWholeState,
@@ -1795,6 +1850,7 @@ impl FakeChainFixture {
     }
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 #[test]
 fn prefer_whole_switch_parses_default_off_and_restores_on_unwind() {
     assert!(!prefer_whole_on(None));
@@ -1821,6 +1877,7 @@ fn prefer_whole_switch_parses_default_off_and_restores_on_unwind() {
     assert!(!prefer_whole_enabled());
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 #[test]
 fn execute_indirect_short_circuits_when_whole_is_ready() {
     // Default off (`UCL_SPLIT_PREFER_WHOLE=0`): even with a ready whole form, `execute_indirect`
@@ -1906,6 +1963,7 @@ fn execute_indirect_short_circuits_when_whole_is_ready() {
     }
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 #[test]
 fn execute_indirect_stays_on_chain_when_whole_is_pending_or_failed() {
     let _on = TestPreferWholeGuard::enable();
@@ -1931,6 +1989,7 @@ fn execute_indirect_stays_on_chain_when_whole_is_pending_or_failed() {
     }
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 #[test]
 fn direct_dispatch_short_circuits_when_whole_is_ready() {
     // Default off (`UCL_SPLIT_PREFER_WHOLE=0`): a ready whole form does not short-circuit before
@@ -2011,6 +2070,7 @@ fn direct_dispatch_short_circuits_when_whole_is_ready() {
     }
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 #[test]
 fn failed_whole_form_still_runs_indirect_chain() {
     let _gpu_lock = GPU_SCRATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -2061,6 +2121,7 @@ fn failed_whole_form_still_runs_indirect_chain() {
     }
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 #[test]
 fn two_lists_sharing_tier1_scratch_match_unsplit_whole_on_gpu() {
     let _gpu_lock = GPU_SCRATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -2533,6 +2594,7 @@ fn two_lists_sharing_tier1_scratch_match_unsplit_whole_on_gpu() {
     assert_eq!(out2, expected2, "list2 shared-scratch split output differed from unsplit whole form");
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 #[test]
 fn r1_whole_tail_switch_parses_default_on_gating_and_restores_on_unwind() {
     assert!(r1_whole_tail_on(None));
@@ -2575,6 +2637,7 @@ fn r1_whole_tail_switch_parses_default_on_gating_and_restores_on_unwind() {
     assert!(!r1_whole_tail_enabled());
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 #[test]
 fn execute_indirect_r1_whole_tail_counts_only_when_whole_is_ready() {
     let _gpu_lock = GPU_SCRATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -2968,6 +3031,7 @@ fn execute_indirect_r1_whole_tail_counts_only_when_whole_is_ready() {
     }
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 #[test]
 fn r1_whole_tail_matches_unsplit_whole_on_gpu() {
     let _gpu_lock = GPU_SCRATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -3398,6 +3462,7 @@ fn r1_whole_tail_matches_unsplit_whole_on_gpu() {
     assert_eq!(cmds_tail[5], 0, "active=1 must store whole_tail_active=0 at tail+20");
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 /// GPU stress test at `rounds == 8` with `used == rounds` (zero trailing empty rounds) and no DRED:
 /// runs the real indirect split chain (`record_indirect_slicer` + `record_dispatch_chain_indirect` +
 /// `restore_indirect_commands`) immediately followed by a consumer compute dispatch reading the
@@ -3856,6 +3921,7 @@ void main(uint3 dtid : SV_DispatchThreadID) {
     );
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 #[test]
 fn shrunk_indirect_round_scaling_policy_and_nominal_bytes() {
     // Kill switch parser: default ON, explicit 0/false/off disables.
@@ -3919,6 +3985,7 @@ fn shrunk_indirect_round_scaling_policy_and_nominal_bytes() {
     assert_eq!(indirect_rounds_for_scratch(8, false, false, true, 2 * MB, 32 * MB, 0), 256);
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 /// Real GPU end-to-end regression test for forced `room == 0` (`LEAST = 2 MiB` shrunk scratch)
 /// without a ready whole PSO (`has_whole == false`) on a big indirect grid (`needed > base_rounds`):
 /// - With `UCL_SPLIT_INDIRECT_SCALE_SHRUNK=0`, reproduces the silent-skip bug (`0` groups written).
@@ -4209,6 +4276,7 @@ fn execute_indirect_room_zero_without_whole_scales_rounds_and_writes_every_group
     );
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 #[test]
 fn direct_whole_and_release_pieces_switches_default_off() {
     assert!(!direct_whole_on(None));
@@ -4244,6 +4312,7 @@ fn direct_whole_and_release_pieces_switches_default_off() {
     );
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 #[test]
 fn direct_dispatch_queues_whole_only_when_direct_whole_enabled() {
     unsafe {
@@ -4292,6 +4361,7 @@ fn direct_dispatch_queues_whole_only_when_direct_whole_enabled() {
     }
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 #[test]
 fn settled_whole_frees_dxil_and_retires_tail_safely_with_arc_retention() {
     unsafe {
@@ -4367,6 +4437,7 @@ fn settled_whole_frees_dxil_and_retires_tail_safely_with_arc_retention() {
     }
 }
 
+#[cfg(feature = "t-d3d12x-real")]
 #[test]
 fn tiny_direct_scratch_reuse_trap_and_scaled_round_cap_policy() {
     let group = 209 << 10;

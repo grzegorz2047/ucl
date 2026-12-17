@@ -1,3 +1,4 @@
+#![cfg(feature = "t-core-host")]
 use super::*;
 use crate::pe::{DIR_EXPORT, IMAGE_FILE_DLL, IMAGE_FILE_MACHINE_AMD64};
 

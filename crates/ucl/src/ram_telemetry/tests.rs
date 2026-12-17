@@ -1,3 +1,4 @@
+#![cfg(feature = "t-core-host")]
 //! Unit tests for Step 0 RAM telemetry (`ram-only-no-paging`).
 
 use std::collections::{BTreeMap, HashSet};

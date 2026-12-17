@@ -375,6 +375,7 @@ unsafe fn create_root_sig(dev: &ID3D12Device, params: &[D3D12_ROOT_PARAMETER]) -
 
 #[cfg(test)]
 mod tests {
+    #![cfg(feature = "t-d3d12x-misc")]
     use super::*;
 
     #[test]

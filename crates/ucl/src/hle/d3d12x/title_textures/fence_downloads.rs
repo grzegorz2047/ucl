@@ -839,6 +839,7 @@ pub(in crate::hle::d3d12x) fn poll_fence_downloads() {
 
 #[cfg(test)]
 mod wait_visibility_tests {
+    #![cfg(feature = "t-d3d12x-sparse")]
     use super::*;
 
     static WAIT_TEST_LOCK: Mutex<()> = Mutex::new(());

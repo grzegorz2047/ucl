@@ -378,6 +378,7 @@ pub(super) fn note_watch_measurement(ranges: &[(usize, usize)], measurement: &Wa
 
 #[cfg(test)]
 mod coalesce_page_run_tests {
+    #![cfg(feature = "t-d3d12x-sparse")]
     use super::*;
 
     #[test]

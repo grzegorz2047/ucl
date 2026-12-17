@@ -178,6 +178,7 @@ impl Drop for Held {
 
 #[cfg(test)]
 mod tests {
+    #![cfg(feature = "t-d3d12x-bind-pso")]
     use super::*;
     use std::time::{Duration, Instant};
 

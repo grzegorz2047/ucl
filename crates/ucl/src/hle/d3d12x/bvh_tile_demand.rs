@@ -2886,6 +2886,7 @@ mod tests;
 
 #[cfg(test)]
 mod bg_walk_tests {
+    #![cfg(feature = "t-d3d12x-vram")]
     use super::*;
     use std::sync::{mpsc, Arc};
     use std::time::Duration;

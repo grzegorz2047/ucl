@@ -3263,6 +3263,7 @@ mod tests;
 
 #[cfg(test)]
 mod title_reset_fastpath_tests {
+    #![cfg(feature = "t-d3d12x-misc")]
     use std::time::{Duration, Instant};
 
     use super::*;

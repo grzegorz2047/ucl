@@ -4350,6 +4350,7 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn copy_resource_x(this: *mut 
 
 #[cfg(test)]
 mod tests {
+    #![cfg(feature = "t-d3d12x-real")]
     use super::*;
     use crate::hle::d3d12x::{barrier_stats, bind, vram};
     use std::sync::{Arc, Mutex};

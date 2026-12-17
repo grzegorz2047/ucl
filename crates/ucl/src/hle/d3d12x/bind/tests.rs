@@ -5,19 +5,33 @@ use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::mpsc;
 use std::time::Duration;
 
+#[cfg(feature = "t-d3d12x-bind-pso")]
 mod buffer_reclaim;
+#[cfg(feature = "t-d3d12x-bind-pso")]
 mod deferred_draws;
+#[cfg(feature = "t-d3d12x-bind-pso")]
 mod direct_queues;
+#[cfg(feature = "t-d3d12x-bind-pso")]
 mod dispatches;
+#[cfg(feature = "t-d3d12x-bind-pso")]
 mod indirect_probe;
+#[cfg(feature = "t-d3d12x-bind-pso")]
 mod indirect;
+#[cfg(feature = "t-d3d12x-bind-pso")]
 mod indirect_feedback;
+#[cfg(feature = "t-d3d12x-bind-pso")]
 mod list_states;
+#[cfg(feature = "t-d3d12x-bind-pso")]
 mod pipelines;
+#[cfg(feature = "t-d3d12x-bind-pso")]
 mod shared_gate;
+#[cfg(feature = "t-d3d12x-bind-pso")]
 mod shared_gpu;
+#[cfg(feature = "t-d3d12x-bind-pso")]
 mod shared_records;
+#[cfg(feature = "t-d3d12x-bind-pso")]
 mod two_pass;
+#[cfg(feature = "t-d3d12x-bind-pso")]
 mod two_pass_holders;
 
 /// Minimal RTS0 v2 root signature blob with one 4-constant parameter.

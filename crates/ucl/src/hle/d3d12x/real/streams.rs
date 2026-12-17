@@ -868,6 +868,7 @@ pub(super) fn subobjects_have_unreadable_shader(subs: &[(u32, &[u8])]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #![cfg(feature = "t-d3d12x-real")]
     use super::*;
 
     fn sample_console_shader() -> Vec<u8> {

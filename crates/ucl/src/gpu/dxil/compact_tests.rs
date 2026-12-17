@@ -1,3 +1,4 @@
+#![cfg(feature = "t-dxil")]
 //! The compact form (`compact`) against the plain one.
 
 use super::kernel::{compact_mode, translate_full, translate_full_as, KernelOptions};

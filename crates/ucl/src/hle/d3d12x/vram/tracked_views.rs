@@ -1564,6 +1564,7 @@ pub(super) fn reconciled_tracked_srvs() -> Vec<(SrvSlot, TrackedSrv)> {
 
 #[cfg(test)]
 mod staging_srv_tests {
+    #![cfg(feature = "t-d3d12x-vram")]
     use super::*;
 
     fn test_console_slot(generation: u64, k: u32, shared_srv: u64) -> crate::hle::d3d12x::console_heap::Slot {

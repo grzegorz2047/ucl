@@ -1,3 +1,4 @@
+#![cfg(feature = "t-core-host")]
 use super::*;
 
 /// Ranges of calls join, one inside another takes back its own only, and an address in one

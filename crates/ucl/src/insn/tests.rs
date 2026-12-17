@@ -1,3 +1,4 @@
+#![cfg(feature = "t-core-host")]
 use super::*;
 
 /// EXTRQ / INSERTQ as AMD's manual gives them: a length of 0 is 64.

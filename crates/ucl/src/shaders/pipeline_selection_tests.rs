@@ -1,3 +1,4 @@
+#![cfg(feature = "t-core-host")]
 use super::*;
 
 fn job(used: bool, bytes: usize) -> PipelineJob {

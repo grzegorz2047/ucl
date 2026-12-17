@@ -1,3 +1,4 @@
+#![cfg(feature = "t-d3d12x-bind-pso")]
 use super::*;
 
 /// GPU addresses far above user-mode space (UMA is reserved below 1 TiB): used with a live PC

@@ -1470,6 +1470,7 @@ impl Lw {
 
 #[cfg(test)]
 mod cmp64_tests {
+    #![cfg(feature = "t-dxil")]
     use crate::gpu::dxil::{kernel, validate};
     use crate::gpu::rdna2;
     use crate::gpu::recomp;
@@ -1533,6 +1534,7 @@ mod cmp64_tests {
 
 #[cfg(test)]
 mod i16_clamp_mask_tests {
+    #![cfg(feature = "t-dxil")]
     use crate::gpu::dxil::{kernel, validate};
     use crate::gpu::rdna2;
     use crate::gpu::recomp::runner;
@@ -1710,6 +1712,7 @@ mod i16_clamp_mask_tests {
 
 #[cfg(test)]
 mod rcp_d_tests {
+    #![cfg(feature = "t-dxil")]
     use crate::gpu::dxil::{kernel, validate};
     use crate::gpu::rdna2;
     use crate::gpu::recomp::runner;
@@ -1837,6 +1840,7 @@ mod rcp_d_tests {
 
 #[cfg(test)]
 mod valu16_clamp_tests {
+    #![cfg(feature = "t-dxil")]
     use crate::gpu::dxil::{kernel, validate};
     use crate::gpu::rdna2;
     use crate::gpu::recomp::runner;

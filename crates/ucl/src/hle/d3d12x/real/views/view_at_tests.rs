@@ -1,3 +1,4 @@
+#![cfg(feature = "t-d3d12x-real")]
 use std::time::{Duration, Instant};
 
 use super::view_at::*;

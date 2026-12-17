@@ -1,3 +1,4 @@
+#![cfg(feature = "t-d3d12x-sparse")]
 use super::*;
 
 fn ms(n: u64) {

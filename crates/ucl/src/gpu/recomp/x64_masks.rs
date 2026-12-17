@@ -797,6 +797,7 @@ pub fn full_mask_destinations(insts: &[Decoded], end_reads_all: bool, wave64: bo
 
 #[cfg(test)]
 mod tests {
+    #![cfg(feature = "t-recomp")]
     use super::*;
 
     fn program(bytes: &[u8]) -> Vec<Decoded> {

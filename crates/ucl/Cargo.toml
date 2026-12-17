@@ -10,6 +10,27 @@ name = "ucl"
 path = "src/lib.rs"
 
 [features]
+# Default enables all unit-test shards so `cargo test` runs the full suite on
+# large-RAM machines/CI; 16 GB hosts can run one shard at a time via
+# `--no-default-features --features <shard>` (see `scripts/test.ps1 -Sharded`).
+default = [
+    "t-core-host",
+    "t-d3d12x-sparse",
+    "t-d3d12x-vram",
+    "t-d3d12x-real",
+    "t-d3d12x-bind-pso",
+    "t-d3d12x-misc",
+    "t-recomp",
+    "t-dxil",
+]
+t-core-host = []
+t-d3d12x-sparse = []
+t-d3d12x-vram = []
+t-d3d12x-real = []
+t-d3d12x-bind-pso = []
+t-d3d12x-misc = []
+t-recomp = []
+t-dxil = []
 pipeline-resolution-bench = []
 texture-selection-bench = []
 mutants = []

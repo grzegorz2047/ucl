@@ -2922,6 +2922,7 @@ unsafe fn finalize_session(session: Arc<ActiveSession>, end_frame: u64) {
 
 #[cfg(test)]
 mod tests {
+    #![cfg(feature = "t-d3d12x-misc")]
     use super::*;
 
     #[test]

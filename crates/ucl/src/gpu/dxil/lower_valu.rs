@@ -1782,6 +1782,7 @@ impl Lw {
 
 #[cfg(test)]
 mod valu_carry_tests {
+    #![cfg(feature = "t-dxil")]
     use super::super::kernel::{self, KernelOptions};
     use super::super::validate;
     use crate::gpu::rdna2::encode;
@@ -1889,6 +1890,7 @@ mod valu_carry_tests {
 
 #[cfg(test)]
 mod valu_exact_tests {
+    #![cfg(feature = "t-dxil")]
     use super::super::kernel::{self, KernelOptions};
     use super::super::validate;
     use crate::gpu::rdna2::encode;

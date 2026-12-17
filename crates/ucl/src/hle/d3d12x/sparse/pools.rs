@@ -4479,6 +4479,7 @@ impl State {
 
 #[cfg(test)]
 mod arm_origin_tests {
+    #![cfg(feature = "t-d3d12x-sparse")]
     use super::*;
 
     #[test]

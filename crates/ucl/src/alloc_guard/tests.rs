@@ -1,3 +1,4 @@
+#![cfg(feature = "t-core-host")]
 use super::*;
 use std::cell::Cell;
 use std::fmt::Write as _;

@@ -1563,6 +1563,7 @@ mod memory_gate_tests;
 
 #[cfg(test)]
 mod digest_tests {
+    #![cfg(feature = "t-recomp")]
     use super::stamp_dxil_digest;
 
     fn unsigned_dxbc(len: usize) -> Vec<u8> {

@@ -196,6 +196,7 @@ unsafe fn abi_rs_raw(this: *mut c_void) -> Option<*mut c_void> {
 
 #[cfg(test)]
 mod tests {
+    #![cfg(feature = "t-d3d12x-real")]
     use super::*;
 
     #[test]

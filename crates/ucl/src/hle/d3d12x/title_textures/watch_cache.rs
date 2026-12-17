@@ -427,6 +427,7 @@ pub(super) fn cached_watch_ranges(u: &crate::gpu::uma::Uma, measure: bool) -> (A
 
 #[cfg(test)]
 mod exact_mirror_watch_tests {
+    #![cfg(feature = "t-d3d12x-sparse")]
     use super::*;
     use crate::hle::kernelx::mirrors;
 

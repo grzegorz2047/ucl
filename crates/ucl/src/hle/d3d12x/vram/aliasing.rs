@@ -1432,6 +1432,7 @@ impl Pages {
 
 #[cfg(test)]
 mod bucket_and_retry_tests {
+    #![cfg(feature = "t-d3d12x-vram")]
     use super::*;
 
     #[test]

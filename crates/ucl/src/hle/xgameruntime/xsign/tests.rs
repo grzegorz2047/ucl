@@ -1,3 +1,4 @@
+#![cfg(feature = "t-core-host")]
 use super::*;
 
 fn base64_decode(input: &str) -> Vec<u8> {

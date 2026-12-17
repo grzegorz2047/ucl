@@ -741,6 +741,7 @@ pub fn dxc_fn_attrs(op: u32) -> Option<FnAttrs> {
 
 #[cfg(test)]
 mod pops_rov_tests {
+    #![cfg(feature = "t-dxil")]
     use super::super::kernel::{self, KernelOptions};
     use super::super::validate;
     use crate::gpu::rdna2;

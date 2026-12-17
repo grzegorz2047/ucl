@@ -738,6 +738,7 @@ pub(in crate::hle::d3d12x) fn note_quad_mask_draw(
 
 #[cfg(test)]
 mod quad_mask_tests {
+    #![cfg(feature = "t-d3d12x-real")]
     use super::*;
 
     #[test]
@@ -2187,6 +2188,7 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn resolve_query_data_x(this: 
 
 #[cfg(test)]
 mod h2_depth_bias_tests {
+    #![cfg(feature = "t-d3d12x-real")]
     use super::*;
 
     struct NativeBiasHookGuard;

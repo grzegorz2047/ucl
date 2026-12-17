@@ -499,6 +499,7 @@ pub fn compute_with(code: &[u8], cs: &super::CsInterface, o: KernelOptions) -> R
 
 #[cfg(test)]
 mod tests {
+    #![cfg(feature = "t-recomp")]
     use super::super::lower::tests::*;
     use super::super::{dxc, runner, translate, Mode, Options};
     use std::io::Write;

@@ -1,3 +1,4 @@
+#![cfg(feature = "t-recomp")]
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;

@@ -1,3 +1,4 @@
+#![cfg(feature = "t-core-host")]
 use super::*;
 
 /// Arena blocks come from UCL's pool while the title holds the rest of window 0, and go

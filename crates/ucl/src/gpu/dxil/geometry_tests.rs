@@ -1,3 +1,4 @@
+#![cfg(feature = "t-dxil")]
 //! Geometry mode in the direct translator: a GS with per-lane loops and cuts, validated in
 //! every form and its records compared on the GPU with a model (and the HLSL path's native form).
 

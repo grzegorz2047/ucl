@@ -1,3 +1,4 @@
+#![cfg(feature = "t-core-host")]
 use super::*;
 
 fn record(name: &str, payload: &[u8]) -> Vec<u8> {

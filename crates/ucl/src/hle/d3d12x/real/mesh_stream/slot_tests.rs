@@ -1,3 +1,4 @@
+#![cfg(feature = "t-d3d12x-real")]
 use super::{console_ms_in_as_slot, fallback_stream, mesh_shader_slots};
 use crate::gpu::xbox::tests::{sample, fssm, CODE};
 

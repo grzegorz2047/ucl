@@ -1,3 +1,4 @@
+#![cfg(feature = "t-recomp")]
 use super::*;
 
 /// The probe contract for both direct compute routes (`UCL_DIRECT_DXIL=1` and the default

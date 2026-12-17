@@ -1,3 +1,4 @@
+#![cfg(feature = "t-d3d12x-misc")]
 use super::*;
 
 /// Texels of the formats a lookup table has, as the floats a shader would read.

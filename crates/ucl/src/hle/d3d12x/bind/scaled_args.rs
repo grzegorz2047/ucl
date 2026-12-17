@@ -598,6 +598,7 @@ pub(super) fn scratch_state(in_args: bool) -> D3D12_RESOURCE_STATES {
 
 #[cfg(test)]
 mod tests {
+    #![cfg(feature = "t-d3d12x-bind-pso")]
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Barrier};

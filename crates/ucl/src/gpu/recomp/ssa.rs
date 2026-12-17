@@ -212,6 +212,7 @@ impl<V: Copy + Eq + Hash + std::fmt::Debug> Ssa<V> {
 
 #[cfg(test)]
 mod tests {
+    #![cfg(feature = "t-recomp")]
     use super::*;
 
     /// Records what the construction asks of a module builder.

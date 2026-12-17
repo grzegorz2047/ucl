@@ -493,6 +493,7 @@ pub fn stats() -> ShaderStats {
 
 #[cfg(test)]
 mod tests {
+    #![cfg(feature = "t-core-host")]
     /// Ranges of any size are answered page by page: committed pages (touched or not) are
     /// readable, a reserved or no-access page anywhere in the range is not.
     #[test]

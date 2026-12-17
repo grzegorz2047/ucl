@@ -834,6 +834,7 @@ pub(super) unsafe fn open_uma(device: &ID3D12Device, allow_driver_remap: bool) {
 
 #[cfg(test)]
 mod tests {
+    #![cfg(feature = "t-d3d12x-real")]
     use super::*;
 
     #[test]

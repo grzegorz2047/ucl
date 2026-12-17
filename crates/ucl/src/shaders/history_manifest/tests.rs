@@ -1,3 +1,4 @@
+#![cfg(feature = "t-core-host")]
 use super::*;
 
 const EVENTS: &str = "# ucl pso manifest v1: seq\n0\t0\tuse\t0000000000000009\tcompute\tready\n1\t0\tuse\t0000000000000002\tgraphics\tcold\n2\t1\tbuild\tcompute\t100\t-\t-\t2\t0\n3\t2\tuse\t0000000000000001\tcompute\tcold\n4\t2\tuse\t0000000000000009\tcompute\tcold\n5\t2\tpresent\t1\n6\t3\tuse\t0000000000000003\tcompute\tcold\n7\t3\tpresent\t2\n";

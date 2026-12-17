@@ -1,15 +1,26 @@
 use super::*;
 
+#[cfg(feature = "t-d3d12x-sparse")]
 mod deferred;
+#[cfg(feature = "t-d3d12x-sparse")]
 mod downloads;
+#[cfg(feature = "t-d3d12x-sparse")]
 mod gpu_writes;
+#[cfg(feature = "t-d3d12x-sparse")]
 mod level_pages;
+#[cfg(feature = "t-d3d12x-sparse")]
 mod page_sources;
+#[cfg(feature = "t-d3d12x-sparse")]
 mod placements;
+#[cfg(feature = "t-d3d12x-sparse")]
 mod stream_recheck;
+#[cfg(feature = "t-d3d12x-sparse")]
 mod title_bytes;
+#[cfg(feature = "t-d3d12x-sparse")]
 mod title_queue_uploads;
+#[cfg(feature = "t-d3d12x-sparse")]
 mod watch_ranges;
+#[cfg(feature = "t-d3d12x-sparse")]
 mod written_pages;
 
 unsafe fn read_r8(dev: &ID3D12Device, queue: &ID3D12CommandQueue, texture: &ID3D12Resource) -> Vec<u8> {

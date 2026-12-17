@@ -241,6 +241,7 @@ impl Ssa {
 
 #[cfg(test)]
 mod tests {
+    #![cfg(feature = "t-dxil")]
     use super::*;
     use crate::gpu::dxil::container::Stage;
 

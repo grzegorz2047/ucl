@@ -2046,6 +2046,7 @@ fn deferred_emit_commands_uses_scoped_buffer_barriers_and_fails_closed_on_consol
 
 #[cfg(test)]
 mod pso_replay_tests {
+    #![cfg(feature = "t-d3d12x-bind-pso")]
     use super::*;
 
     #[repr(C)]

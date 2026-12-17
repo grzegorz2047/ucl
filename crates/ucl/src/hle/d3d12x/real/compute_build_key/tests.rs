@@ -1,3 +1,4 @@
+#![cfg(feature = "t-d3d12x-real")]
 use super::*;
 use std::collections::hash_map::DefaultHasher;
 

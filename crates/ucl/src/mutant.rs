@@ -38,6 +38,7 @@ pub fn on(id: u32) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #![cfg(feature = "t-core-host")]
     use super::*;
 
     #[test]

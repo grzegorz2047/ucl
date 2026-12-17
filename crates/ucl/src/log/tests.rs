@@ -1,3 +1,4 @@
+#![cfg(feature = "t-core-host")]
 use super::*;
 
 static LOG_TEST_LOCK: Mutex<()> = Mutex::new(());

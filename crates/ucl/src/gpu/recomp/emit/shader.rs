@@ -870,6 +870,7 @@ static uint ucl_cap = 1u << 16;
 
 #[cfg(test)]
 mod tgsm_budget_tests {
+    #![cfg(feature = "t-recomp")]
     use super::check_hlsl_tgsm_budget;
 
     #[test]

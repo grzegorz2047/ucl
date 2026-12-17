@@ -1934,6 +1934,7 @@ uint fclass64(double f) {
 
 #[cfg(test)]
 mod opt_out_flag_tests {
+    #![cfg(feature = "t-recomp")]
     use super::{
         direct_mesh_wanted, native_16bit_store_wanted, parse_opt_in_flag, parse_opt_out_flag,
         set_direct_mesh_for_test, set_native_16bit_store_for_test,

@@ -739,6 +739,7 @@ pub(crate) unsafe fn replay_graphics_stream_record(
 
 #[cfg(test)]
 mod tests {
+    #![cfg(feature = "t-d3d12x-real")]
     use super::*;
 
     #[test]

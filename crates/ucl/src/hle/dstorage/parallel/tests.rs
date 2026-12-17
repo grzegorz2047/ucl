@@ -1,3 +1,4 @@
+#![cfg(feature = "t-core-host")]
 use super::super::*;
 use super::*;
 use std::io::Write;

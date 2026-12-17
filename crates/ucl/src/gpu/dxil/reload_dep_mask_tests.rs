@@ -1,3 +1,4 @@
+#![cfg(feature = "t-dxil")]
 use super::*;
 
 /// The precomputed u128 dependency mask must agree with the per-register `reads` scan for

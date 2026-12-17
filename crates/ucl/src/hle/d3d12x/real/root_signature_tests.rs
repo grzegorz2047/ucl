@@ -1,3 +1,4 @@
+#![cfg(feature = "t-d3d12x-real")]
 use super::*;
 
 /// A DXBC-wrapped root signature carrying Xbox high-bit flags (`0x0300_0000`:

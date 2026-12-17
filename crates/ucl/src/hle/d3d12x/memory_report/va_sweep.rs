@@ -853,6 +853,7 @@ pub(in crate::hle::d3d12x) fn maybe_run_growth_sweep(
 
 #[cfg(test)]
 mod tests {
+    #![cfg(feature = "t-d3d12x-vram")]
     use super::*;
     use std::time::{Duration, Instant};
 

@@ -306,6 +306,7 @@ pub(super) unsafe fn default_uav_buffer(dev: &ID3D12Device, bytes: u64, what: &s
 
 #[cfg(test)]
 mod tests {
+    #![cfg(feature = "t-d3d12x-bind-pso")]
     use super::*;
     use std::sync::atomic::AtomicUsize;
     use std::sync::{Arc, Mutex};

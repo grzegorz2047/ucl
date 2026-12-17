@@ -1,3 +1,4 @@
+#![cfg(feature = "t-d3d12x-sparse")]
 use super::*;
 
 /// The written pages of a texture are compared one by one: a page never compared has changed,

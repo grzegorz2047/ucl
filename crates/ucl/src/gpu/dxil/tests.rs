@@ -1,3 +1,4 @@
+#![cfg(feature = "t-dxil")]
 //! End-to-end checks of emitted DXIL: the SDK validator accepts it, DXC
 //! disassembles it, and D3D12 runs it on the GPU with the recompiler's
 //! kernel ABI (u0 `io`, u1 `res` root UAVs).

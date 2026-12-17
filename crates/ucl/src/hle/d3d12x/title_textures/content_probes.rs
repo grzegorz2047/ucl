@@ -361,6 +361,7 @@ pub(in crate::hle::d3d12x) unsafe fn create_upload_queue_for_test(dev: &ID3D12De
 
 #[cfg(test)]
 mod probe_ordering_tests {
+    #![cfg(feature = "t-d3d12x-sparse")]
     use super::*;
 
     #[test]

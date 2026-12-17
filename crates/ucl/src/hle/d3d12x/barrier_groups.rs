@@ -1491,6 +1491,7 @@ mod tests;
 
 #[cfg(test)]
 mod tests_hotpath {
+    #![cfg(feature = "t-d3d12x-misc")]
     use super::*;
     use std::sync::atomic::AtomicU32;
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};

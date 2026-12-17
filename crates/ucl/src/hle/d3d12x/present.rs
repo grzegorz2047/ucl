@@ -4512,6 +4512,7 @@ mod ps5_menu_and_vk_tests;
 
 #[cfg(test)]
 mod fastpath_tests {
+    #![cfg(feature = "t-d3d12x-misc")]
     use super::*;
     use std::sync::atomic::AtomicUsize;
     use std::sync::Arc;

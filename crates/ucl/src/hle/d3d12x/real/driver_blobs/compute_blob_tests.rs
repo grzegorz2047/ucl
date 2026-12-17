@@ -1,3 +1,4 @@
+#![cfg(feature = "t-d3d12x-real")]
 #[test]
 fn recorded_split_selects_cached_whole_or_pieces() {
     use super::*;

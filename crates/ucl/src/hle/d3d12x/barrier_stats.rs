@@ -1187,6 +1187,7 @@ pub(super) fn on_present(frames: u64) {
 
 #[cfg(test)]
 mod slow_frame_tests {
+    #![cfg(feature = "t-d3d12x-misc")]
     use super::*;
 
     #[test]

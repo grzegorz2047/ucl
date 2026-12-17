@@ -1,3 +1,4 @@
+#![cfg(feature = "t-core-host")]
 use super::{build_with_blob, BlobBuild};
 
 /// A driver for `build_with_blob`: each create is recorded with the blob it was handed, and

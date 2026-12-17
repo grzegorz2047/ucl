@@ -1,3 +1,4 @@
+#![cfg(feature = "t-d3d12x-misc")]
 use super::*;
 
 /// A read is known when it returns, or – an overlapped one – at the first look that finds it

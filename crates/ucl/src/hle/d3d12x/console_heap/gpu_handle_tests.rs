@@ -1,3 +1,4 @@
+#![cfg(feature = "t-d3d12x-misc")]
 use super::*;
 
 /// A console heap entry at a fake address far above user-mode space (UMA is reserved below

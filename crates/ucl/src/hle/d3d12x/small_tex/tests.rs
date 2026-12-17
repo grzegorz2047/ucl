@@ -1,3 +1,4 @@
+#![cfg(feature = "t-d3d12x-vram")]
 use super::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_SAMPLE_DESC};
 

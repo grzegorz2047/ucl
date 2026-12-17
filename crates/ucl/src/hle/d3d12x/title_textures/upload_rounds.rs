@@ -1111,6 +1111,7 @@ pub unsafe fn upload_and_wait(dev: &ID3D12Device, queue: &ID3D12CommandQueue, re
 
 #[cfg(test)]
 mod aba_span_tests {
+    #![cfg(feature = "t-d3d12x-sparse")]
     use super::*;
 
     #[test]

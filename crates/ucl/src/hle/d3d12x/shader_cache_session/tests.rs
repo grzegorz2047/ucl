@@ -1,3 +1,4 @@
+#![cfg(feature = "t-d3d12x-misc")]
 use super::*;
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
 

@@ -2617,6 +2617,7 @@ pub(in crate::hle::d3d12x) mod tests;
 
 #[cfg(test)]
 mod tests_hotpath {
+    #![cfg(feature = "t-d3d12x-real")]
     use super::*;
 
     #[test]

@@ -1,3 +1,4 @@
+#![cfg(feature = "t-core-host")]
 use super::*;
 
 /// The SDK's library on this PC: `UCL_SAMPLE_AFTERMATH_DLL`, else the SDK unpacked beside the

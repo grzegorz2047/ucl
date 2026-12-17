@@ -2805,6 +2805,7 @@ mod view_at_tests;
 
 #[cfg(test)]
 mod descriptor_range_walk_tests {
+    #![cfg(feature = "t-d3d12x-real")]
     use std::ffi::c_void;
     use std::sync::Mutex;
 
@@ -3073,6 +3074,7 @@ mod descriptor_range_walk_tests {
 
 #[cfg(test)]
 mod worker_recording_fastpath_tests {
+    #![cfg(feature = "t-d3d12x-real")]
     use std::cell::Cell;
     use std::collections::HashSet;
     use std::sync::atomic::AtomicBool;

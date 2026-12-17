@@ -204,6 +204,7 @@ pub(super) fn start(into_history: bool) {
 
 #[cfg(test)]
 mod tests {
+    #![cfg(feature = "t-d3d12x-misc")]
     use super::*;
 
     fn sample(available: u64) -> Sample {

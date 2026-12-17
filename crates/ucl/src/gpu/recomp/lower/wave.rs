@@ -526,6 +526,7 @@ impl<I: Ir> Lower<'_, I> {
 
 #[cfg(test)]
 mod tests {
+    #![cfg(feature = "t-recomp")]
     use super::super::super::{dxc, lower_dxil, runner, translate, Options};
     use super::super::tests::{decode, encode_line, gpu_waves, run_mem, state, ENDPGM, I};
 

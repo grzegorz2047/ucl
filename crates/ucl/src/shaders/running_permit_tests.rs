@@ -1,3 +1,4 @@
+#![cfg(feature = "t-core-host")]
 use super::RunningPermit;
 use std::sync::{mpsc, Condvar, Mutex};
 use std::time::Duration;

@@ -1,3 +1,4 @@
+#![cfg(feature = "t-recomp")]
 //! Programs linked with their memory accessors (`emit::linked_form`, `dxc::compile_linked`): the
 //! linked form does what the whole one does, and keeps what a program declares. They live in
 //! their own file because `tests.rs` ends at a place where every merged change adds its own tests.

@@ -2660,6 +2660,7 @@ impl Lw {
 
 #[cfg(test)]
 mod tests {
+    #![cfg(feature = "t-dxil")]
     use super::*;
     use crate::gpu::dxil::{kernel::{translate_direct_mesh_rodata, KernelOptions}, validate};
     use crate::gpu::rdna2::encode;

@@ -45,7 +45,13 @@ fn preparation_source_id(mut id: u64) -> u64 {
         .arg("-vV").output().expect("read compiler identity");
     assert!(rustc.status.success());
     add_source(&mut id, &rustc.stdout);
-    let mut features: Vec<_> = std::env::vars().filter(|(name,_)| name.starts_with("CARGO_FEATURE_")).collect();
+    let mut features: Vec<_> = std::env::vars()
+        .filter(|(name, _)| {
+            name.starts_with("CARGO_FEATURE_")
+                && name != "CARGO_FEATURE_DEFAULT"
+                && !name.starts_with("CARGO_FEATURE_T_")
+        })
+        .collect();
     features.sort();
     for (name, value) in features { add(&mut id, name.as_bytes()); add(&mut id, value.as_bytes()); add(&mut id, &[0]); }
     id

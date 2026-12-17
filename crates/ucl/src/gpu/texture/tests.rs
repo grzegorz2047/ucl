@@ -1,3 +1,4 @@
+#![cfg(feature = "t-core-host")]
 use super::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 

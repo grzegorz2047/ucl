@@ -1583,6 +1583,7 @@ fn exec_branch_is_safe(
 
 #[cfg(test)]
 mod tests {
+    #![cfg(feature = "t-dxil")]
     use super::*;
     use crate::gpu::dxil::kernel::{self, KernelOptions};
     use crate::gpu::recomp::{emit, runner, KERNEL_SGPRS};

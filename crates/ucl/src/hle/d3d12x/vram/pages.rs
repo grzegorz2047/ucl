@@ -5269,6 +5269,7 @@ unsafe fn compact_one_draining_heap(
 
 #[cfg(test)]
 mod tile_pool_class_tests {
+    #![cfg(feature = "t-d3d12x-vram")]
     use super::*;
 
     #[test]

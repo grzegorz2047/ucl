@@ -1,3 +1,4 @@
+#![cfg(feature = "t-dxil")]
 //! Randomised differential testing of the emitter: a seeded generator of
 //! random-but-valid compute kernels (straight-line and branchy integer and
 //! float arithmetic with phis, loops, switches and selects; group-shared

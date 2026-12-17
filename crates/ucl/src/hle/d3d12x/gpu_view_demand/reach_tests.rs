@@ -1,3 +1,4 @@
+#![cfg(feature = "t-d3d12x-misc")]
 /// Only a view without a size reaches further, only when asked to, and never past the
 /// view window it is in.
 #[test]

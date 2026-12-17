@@ -4185,6 +4185,7 @@ impl Lw {
 
 #[cfg(test)]
 mod stage_guard_tests {
+    #![cfg(feature = "t-dxil")]
     use super::super::kernel::{self, KernelOptions};
     use super::super::validate;
     use crate::gpu::dxbc::SigElement;
@@ -4317,6 +4318,7 @@ mod stage_guard_tests {
 
 #[cfg(test)]
 mod norm_decode_tests {
+    #![cfg(feature = "t-dxil")]
     use super::NORM_SCALE_LO_BITS;
     use super::super::kernel::{self, KernelOptions};
     use super::super::validate;

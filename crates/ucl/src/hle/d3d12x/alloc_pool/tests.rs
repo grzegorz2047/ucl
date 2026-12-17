@@ -1,3 +1,4 @@
+#![cfg(feature = "t-d3d12x-misc")]
 use super::*;
 
 /// Whether this thread can take STATE, waiting up to 2 s while another thread holds it: other

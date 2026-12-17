@@ -1,3 +1,4 @@
+#![cfg(feature = "t-d3d12x-misc")]
 use super::*;
 use std::ffi::{c_char, CStr};
 use std::sync::atomic::AtomicUsize;

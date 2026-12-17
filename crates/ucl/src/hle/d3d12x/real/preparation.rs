@@ -1226,6 +1226,7 @@ mod tests;
 
 #[cfg(test)]
 mod recipe_replay_tests {
+    #![cfg(feature = "t-d3d12x-real")]
     use super::*;
     use crate::hle::d3d12x::pso_recipes::{self, Recipe};
     use std::ffi::CString;

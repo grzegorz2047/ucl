@@ -304,6 +304,7 @@ mod reload_dep_mask_tests;
 
 #[cfg(test)]
 mod tests {
+    #![cfg(feature = "t-dxil")]
     use super::*;
 
     type I = (&'static str, &'static str, &'static [(&'static str, u64)]);

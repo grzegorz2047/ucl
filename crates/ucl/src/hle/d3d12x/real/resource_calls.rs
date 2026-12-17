@@ -1313,6 +1313,7 @@ impl Drop for TestPcBufferVaGuard {
 
 #[cfg(test)]
 mod desc_cache_release_tests {
+    #![cfg(feature = "t-d3d12x-real")]
     use super::*;
     use std::sync::atomic::AtomicBool;
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
@@ -1726,6 +1727,7 @@ mod desc_cache_release_tests {
 
 #[cfg(test)]
 mod promoted_srgb_desc_tests {
+    #![cfg(feature = "t-d3d12x-real")]
     use super::*;
     use windows::Win32::Graphics::Dxgi::Common::{
         DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_TYPELESS, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,

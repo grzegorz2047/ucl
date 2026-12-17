@@ -1,3 +1,4 @@
+#![cfg(feature = "t-d3d12x-misc")]
 use super::*;
 
 /// A CPU-visible buffer that takes UAV access (a custom heap), mapped.

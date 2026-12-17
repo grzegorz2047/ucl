@@ -125,6 +125,7 @@ pub fn psv(blob: &[u8]) -> Option<Psv> {
 
 #[cfg(test)]
 mod tests {
+    #![cfg(feature = "t-core-host")]
     use super::*;
 
     /// ISG1 with POSITION (xyz) at register 0 and SV_VertexID at register 1.

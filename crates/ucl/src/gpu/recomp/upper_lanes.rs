@@ -854,6 +854,7 @@ pub fn analyze_for(insts: &[Decoded], wave64: bool) -> UpperLanes {
 
 #[cfg(test)]
 mod tests {
+    #![cfg(feature = "t-recomp")]
     use super::*;
     use crate::gpu::rdna2::encode;
 

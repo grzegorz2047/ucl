@@ -1,3 +1,4 @@
+#![cfg(feature = "t-core-host")]
 use super::{
     default_pipeline_threads, default_pipeline_threads_for_workers, inferred_outer_workers,
     pipeline_cap_kb, prepare_chain_fallback_roots, PipelineRoot,

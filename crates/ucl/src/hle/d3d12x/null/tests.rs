@@ -1,3 +1,4 @@
+#![cfg(feature = "t-d3d12x-misc")]
 use super::*;
 
 /// The stream subobject table pinned to the PC headers: type numbers from the `windows`

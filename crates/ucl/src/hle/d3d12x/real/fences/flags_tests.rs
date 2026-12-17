@@ -1,3 +1,4 @@
+#![cfg(feature = "t-d3d12x-real")]
 use super::*;
 
 fn warp_device() -> Option<ID3D12Device> {

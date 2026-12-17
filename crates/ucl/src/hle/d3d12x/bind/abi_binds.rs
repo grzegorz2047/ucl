@@ -1204,6 +1204,7 @@ pub(super) unsafe fn bind_abi_with_root_resolved(
 
 #[cfg(test)]
 mod abi_io_tests {
+    #![cfg(feature = "t-d3d12x-bind-pso")]
     use super::*;
     use crate::gpu::recomp::{
         IO_GROUP_LIMIT, IO_LOOP_BUDGET, IO_QUAD_SAMPLE_MASK_HI, IO_QUAD_SAMPLE_MASK_LO,

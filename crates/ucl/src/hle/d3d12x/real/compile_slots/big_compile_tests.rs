@@ -1,3 +1,4 @@
+#![cfg(feature = "t-d3d12x-real")]
 use super::*;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};

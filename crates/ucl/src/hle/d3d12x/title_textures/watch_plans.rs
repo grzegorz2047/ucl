@@ -277,6 +277,7 @@ pub(super) fn coalesce_ranges_in_allocs(
 
 #[cfg(test)]
 mod watch_gap_tests {
+    #![cfg(feature = "t-d3d12x-sparse")]
     use super::*;
 
     #[test]

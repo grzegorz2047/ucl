@@ -265,6 +265,7 @@ pub fn start() {
 
 #[cfg(test)]
 mod tests {
+    #![cfg(feature = "t-core-host")]
     use super::*;
 
     #[test]

@@ -911,6 +911,7 @@ pub(super) fn shown_at(g: usize) -> Option<Shown> {
 
 #[cfg(test)]
 mod shown_pages_tests {
+    #![cfg(feature = "t-core-host")]
     use super::*;
 
     #[test]

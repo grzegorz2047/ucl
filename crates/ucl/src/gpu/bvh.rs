@@ -1535,6 +1535,7 @@ pub(crate) mod tests;
 
 #[cfg(test)]
 mod walk_hardening_tests {
+    #![cfg(feature = "t-core-host")]
     use super::*;
 
     fn read_regions(regions: &[(u64, Vec<u8>)]) -> impl FnMut(u64, &mut [u8]) -> bool + '_ {

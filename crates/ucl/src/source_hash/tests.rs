@@ -1,3 +1,4 @@
+#![cfg(feature = "t-core-host")]
 use super::{
     add, add_code, add_source, code_of, direct_sources, token, Tok, PER_LANE_SOURCES, PREPARATION_LAYOUT_SOURCES,
     TRANSLATOR_SOURCES,

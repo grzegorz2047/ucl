@@ -45,6 +45,7 @@ impl ActivityCounts {
 
 #[cfg(test)]
 mod tests {
+    #![cfg(feature = "t-d3d12x-bind-pso")]
     use super::*;
 
     #[test]

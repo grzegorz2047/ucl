@@ -1,3 +1,4 @@
+#![cfg(feature = "t-d3d12x-real")]
 use super::*;
 
 /// Removes a synthetic test vtable's entry from `CLASSES` and `EXTS` on drop so stack/mock

@@ -276,6 +276,7 @@ pub(super) fn plan_with(cfg: &Cfg, precise_lds_sopk: bool, allow_batch: bool) ->
 
 #[cfg(test)]
 mod tests {
+    #![cfg(feature = "t-dxil")]
     use super::*;
     fn ins(n: &str, enc: &str, operands: &[(&str, u64)]) -> Vec<u8> {
         rdna2::encode(n, enc, operands, None).unwrap()

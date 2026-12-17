@@ -1,3 +1,4 @@
+#![cfg(feature = "t-d3d12x-real")]
 use super::*;
 
 fn load_bytes(p: &Path) -> Option<Vec<u8>> {

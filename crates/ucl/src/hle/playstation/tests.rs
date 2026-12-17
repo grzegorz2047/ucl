@@ -1,3 +1,4 @@
+#![cfg(feature = "t-core-host")]
 use super::*;
 
 /// A DualShock 4 report and a DualSense USB report with the same input give the same

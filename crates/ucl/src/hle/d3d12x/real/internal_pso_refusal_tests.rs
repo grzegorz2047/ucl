@@ -1,3 +1,4 @@
+#![cfg(feature = "t-d3d12x-real")]
 use super::*;
 
 /// A program the driver refuses: a title's becomes one that does nothing, so the title goes on;

@@ -1,3 +1,4 @@
+#![cfg(feature = "t-core-host")]
 use super::*;
 use std::path::PathBuf;
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, GENERIC_WRITE};

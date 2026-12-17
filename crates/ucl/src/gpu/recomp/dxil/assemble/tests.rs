@@ -1,3 +1,4 @@
+#![cfg(feature = "t-recomp")]
 use super::super::super::runner;
 
 /// A CS of the ABI root signature, written by hand: `mem[i] = 3 i + 1` through `u2`.

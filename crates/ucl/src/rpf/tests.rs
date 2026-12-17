@@ -1,3 +1,4 @@
+#![cfg(feature = "t-core-host")]
 use super::*;
 use std::time::{SystemTime, UNIX_EPOCH};
 

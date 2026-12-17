@@ -1,3 +1,4 @@
+#![cfg(feature = "t-d3d12x-real")]
 use super::*;
 use crate::hle::d3d12x::barrier_stats;
 use crate::hle::d3d12x::list_x::{

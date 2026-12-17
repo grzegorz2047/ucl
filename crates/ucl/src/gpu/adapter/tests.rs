@@ -1,3 +1,4 @@
+#![cfg(feature = "t-core-host")]
 use super::{first_device, select_indices, Selector, LEVELS};
 
 #[test]

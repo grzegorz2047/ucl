@@ -2849,6 +2849,7 @@ pub(in crate::hle::d3d12x) unsafe fn register_test_castable_alias(
 
 #[cfg(test)]
 mod tests {
+    #![cfg(feature = "t-d3d12x-vram")]
     use super::*;
     use std::sync::atomic::AtomicUsize;
 

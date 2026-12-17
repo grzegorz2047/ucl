@@ -1522,6 +1522,7 @@ pub(crate) fn load_shader_blob(dir: &Path, key: u64) -> Result<Vec<u8>, String> 
 
 #[cfg(test)]
 mod tests {
+    #![cfg(feature = "t-d3d12x-misc")]
     use super::*;
     use std::ffi::CString;
     use windows::core::PCSTR;

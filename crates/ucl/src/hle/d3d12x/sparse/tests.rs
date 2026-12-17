@@ -1,32 +1,60 @@
 use super::*;
 
+#[cfg(feature = "t-d3d12x-sparse")]
 mod chunk_hashes;
+#[cfg(feature = "t-d3d12x-sparse")]
 mod commit_recovery;
+#[cfg(feature = "t-d3d12x-sparse")]
 mod coordination;
+#[cfg(feature = "t-d3d12x-sparse")]
 mod cpu_views;
+#[cfg(feature = "t-d3d12x-sparse")]
 mod early_commits;
+#[cfg(feature = "t-d3d12x-sparse")]
 mod gpu_views;
+#[cfg(feature = "t-d3d12x-sparse")]
 mod holes;
+#[cfg(feature = "t-d3d12x-sparse")]
 mod immediates;
+#[cfg(feature = "t-d3d12x-sparse")]
 mod late_readbacks;
+#[cfg(feature = "t-d3d12x-sparse")]
 mod lazy_tiles;
+#[cfg(feature = "t-d3d12x-sparse")]
 mod memory_release;
+#[cfg(feature = "t-d3d12x-sparse")]
 mod metrics;
+#[cfg(feature = "t-d3d12x-sparse")]
 mod page_view_drops;
+#[cfg(feature = "t-d3d12x-sparse")]
 mod page_view_making;
+#[cfg(feature = "t-d3d12x-sparse")]
 mod page_view_reclaim;
+#[cfg(feature = "t-d3d12x-sparse")]
 mod page_view_states;
+#[cfg(feature = "t-d3d12x-sparse")]
 mod page_view_walk;
+#[cfg(feature = "t-d3d12x-sparse")]
 mod page_view_writes;
+#[cfg(feature = "t-d3d12x-sparse")]
 mod pool_compaction;
+#[cfg(feature = "t-d3d12x-sparse")]
 mod quarantine;
+#[cfg(feature = "t-d3d12x-sparse")]
 mod readback_order;
+#[cfg(feature = "t-d3d12x-sparse")]
 mod readbacks;
+#[cfg(feature = "t-d3d12x-sparse")]
 mod sparse_windows;
+#[cfg(feature = "t-d3d12x-sparse")]
 mod state_lock;
+#[cfg(feature = "t-d3d12x-sparse")]
 mod tile_homes;
+#[cfg(feature = "t-d3d12x-sparse")]
 mod tile_reuse;
+#[cfg(feature = "t-d3d12x-sparse")]
 mod upload_ring;
+#[cfg(feature = "t-d3d12x-sparse")]
 mod upload_slots;
 
 thread_local! {

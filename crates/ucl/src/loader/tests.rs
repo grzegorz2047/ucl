@@ -1,3 +1,4 @@
+#![cfg(feature = "t-core-host")]
 use super::*;
 
 /// The test title's layout (release build): headers, .text, .rdata, .data, .pdata, .reloc

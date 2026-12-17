@@ -1,3 +1,4 @@
+#![cfg(feature = "t-core-host")]
 use super::{
     record_fresh_creation, PersistenceCounters, PersistenceOutcome, PersistenceSnapshot,
 };

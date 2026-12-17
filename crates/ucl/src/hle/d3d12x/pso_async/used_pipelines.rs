@@ -799,6 +799,7 @@ pub fn earlier_run_used(key: u64) {
 
 #[cfg(test)]
 mod tests {
+    #![cfg(feature = "t-d3d12x-bind-pso")]
     use super::*;
 
     #[test]

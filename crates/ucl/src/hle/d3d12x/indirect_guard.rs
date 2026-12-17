@@ -1261,6 +1261,7 @@ mod tests;
 
 #[cfg(test)]
 mod tests_hotpath {
+    #![cfg(feature = "t-d3d12x-misc")]
     use super::*;
 
     struct MockGuard {

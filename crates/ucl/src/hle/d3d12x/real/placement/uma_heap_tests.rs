@@ -1,3 +1,4 @@
+#![cfg(feature = "t-d3d12x-real")]
 use super::*;
 
 /// A console buffer whose first fit crosses two segments of a mixed window goes to the next

@@ -693,6 +693,7 @@ pub(super) fn add_free_bufs(bufs: Vec<TwoPassBuf>) -> Vec<TwoPassBuf> {
 
 #[cfg(test)]
 mod healthy_reuse_tests {
+    #![cfg(feature = "t-d3d12x-bind-pso")]
     use super::*;
     use std::time::{Duration, Instant};
 

@@ -229,6 +229,7 @@ pub(super) fn audit_console_vs(blob: &[u8]) {
 
 #[cfg(test)]
 mod tests {
+    #![cfg(feature = "t-d3d12x-real")]
     use super::*;
     use crate::gpu::dxbc::SigElement;
     use crate::gpu::rdna2::encode;

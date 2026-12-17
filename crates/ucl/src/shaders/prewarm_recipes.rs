@@ -740,6 +740,7 @@ pub(super) fn run(dir: &Path, args: &[String]) -> i32 {
 
 #[cfg(test)]
 mod tests {
+    #![cfg(feature = "t-core-host")]
     use super::*;
     use crate::hle::d3d12x::pso_recipes::StreamSubobjectRecipe;
 

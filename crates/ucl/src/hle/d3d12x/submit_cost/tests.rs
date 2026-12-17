@@ -1,3 +1,4 @@
+#![cfg(feature = "t-d3d12x-misc")]
 use super::*;
 
 /// 1024 submits get a line whenever they come; fewer get one after 10 s, none gets none.

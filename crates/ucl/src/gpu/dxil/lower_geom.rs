@@ -294,6 +294,7 @@ impl Lw {
 
 #[cfg(test)]
 mod tests {
+    #![cfg(feature = "t-dxil")]
     use super::super::kernel::{translate_geometry, KernelOptions};
     use crate::gpu::dxbc::SigElement;
     use crate::gpu::rdna2::encode;

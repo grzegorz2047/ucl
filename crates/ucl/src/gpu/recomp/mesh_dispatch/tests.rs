@@ -1,3 +1,4 @@
+#![cfg(feature = "t-recomp")]
 use super::*;
 
 #[test]

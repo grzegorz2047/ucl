@@ -1,3 +1,4 @@
+#![cfg(feature = "t-dxil")]
 //! GPU equivalence for the guarded-select fold, including inactive lanes.
 
 use super::kernel::{translate, KernelOptions};

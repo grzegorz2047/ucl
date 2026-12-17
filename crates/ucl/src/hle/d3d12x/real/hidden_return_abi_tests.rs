@@ -1,3 +1,4 @@
+#![cfg(feature = "t-d3d12x-real")]
 use super::*;
 
 /// `this_first`: either argument order, and a return buffer whose first word is a stale copy

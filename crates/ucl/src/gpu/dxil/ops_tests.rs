@@ -1,3 +1,4 @@
+#![cfg(feature = "t-dxil")]
 //! Tests of the `dx.op` helpers in [`super::ops`]: every emitted kernel must
 //! pass DXC's validator; where the runner can bind the resources, the kernel
 //! also runs on the GPU (wave32, 32 threads) and is compared with a CPU

@@ -1,3 +1,4 @@
+#![cfg(feature = "t-dxil")]
 //! Multisampled textures: the `dx.op` helpers (`Texture2DMS` / `Texture2DMSArray` loads,
 //! sample counts, sample positions) and the direct translator's MSAA image instructions
 //! (`image_load` / `image_msaa_load` / `image_get_resinfo` with DIM 2D_MSAA(_ARRAY)), run on

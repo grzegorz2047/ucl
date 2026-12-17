@@ -2103,6 +2103,7 @@ mod tests;
 
 #[cfg(test)]
 mod present_fastpath_tests {
+    #![cfg(feature = "t-d3d12x-misc")]
     use super::*;
     use crate::hle::d3d12x::title_textures;
 

@@ -1,3 +1,4 @@
+#![cfg(feature = "t-d3d12x-vram")]
 use super::{build_segments, decide, parse_mixed};
 
 /// Runs the test `name` of this module again in a process of its own; true: this is that

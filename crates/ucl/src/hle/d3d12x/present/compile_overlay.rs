@@ -828,6 +828,7 @@ fn glyph_5x7(ch: char) -> [u8; FONT_H] {
 
 #[cfg(test)]
 mod tests {
+    #![cfg(feature = "t-d3d12x-misc")]
     use super::*;
 
     #[test]

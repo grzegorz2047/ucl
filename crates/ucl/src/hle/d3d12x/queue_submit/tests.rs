@@ -1,3 +1,4 @@
+#![cfg(feature = "t-d3d12x-misc")]
 use super::*;
 use std::ffi::c_void;
 use std::sync::mpsc;

@@ -4008,6 +4008,7 @@ unsafe fn run_copies_and_hash(jobs: &mut Vec<UploadCopyJob>, staging: *mut u8, u
 
 #[cfg(test)]
 mod upload_hash_tests {
+    #![cfg(feature = "t-d3d12x-sparse")]
     use super::*;
 
     #[test]

@@ -1,3 +1,4 @@
+#![cfg(feature = "t-recomp")]
 //! Memory windows from the descriptor heap (`Options::heap_windows`): the raw view a window gets
 //! (`runner::raw_window_uav`) on a real 4 GiB reserved buffer.
 

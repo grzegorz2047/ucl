@@ -1,3 +1,4 @@
+#![cfg(feature = "t-d3d12x-misc")]
 use super::super::list_x;
 use super::*;
 use crate::gpu::{fence, recomp::runner::{self, skip_test}};

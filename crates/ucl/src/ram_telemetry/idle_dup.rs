@@ -600,6 +600,7 @@ pub(crate) fn compute_owner_idle_dup(
 
 #[cfg(test)]
 mod tests {
+    #![cfg(feature = "t-core-host")]
     use super::*;
 
     #[test]

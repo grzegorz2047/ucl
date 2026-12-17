@@ -1,3 +1,4 @@
+#![cfg(feature = "t-recomp")]
 use std::ffi::c_void;
 use std::sync::Mutex;
 

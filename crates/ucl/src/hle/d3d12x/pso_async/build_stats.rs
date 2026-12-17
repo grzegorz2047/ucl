@@ -1463,6 +1463,7 @@ pub(super) static QUEUED_BUILDS: AtomicUsize = AtomicUsize::new(0);
 
 #[cfg(test)]
 mod tests {
+    #![cfg(feature = "t-d3d12x-bind-pso")]
     use super::*;
 
     #[test]

@@ -723,6 +723,7 @@ pub unsafe extern "system" fn DisableThreadLibraryCalls(h: usize) -> BOOL {
 
 #[cfg(test)]
 mod tests {
+    #![cfg(feature = "t-core-host")]
     use super::*;
     use std::sync::atomic::AtomicBool;
     use std::time::{Duration, Instant};

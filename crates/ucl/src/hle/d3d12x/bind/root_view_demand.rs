@@ -509,6 +509,7 @@ pub(in crate::hle::d3d12x) fn check_root_views(
 
 #[cfg(test)]
 mod root_uav_extent_tests {
+    #![cfg(feature = "t-d3d12x-bind-pso")]
     use super::*;
     use super::super::super::gpu_view_demand::Path;
 

@@ -1,3 +1,4 @@
+#![cfg(feature = "t-d3d12x-misc")]
 use super::*;
 
 extern "system" fn original(a: u64, b: u64, c: u64, d: u64, e: u64, f: f64) -> u64 {

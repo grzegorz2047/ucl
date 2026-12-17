@@ -1,3 +1,4 @@
+#![cfg(feature = "t-core-host")]
 use super::*;
 use crate::pe::ImportName;
 use crate::resolver::Source;

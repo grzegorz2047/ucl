@@ -2388,6 +2388,7 @@ pub(crate) unsafe fn test_scatter_with_hook(
 
 #[cfg(test)]
 mod batch_coalesce_tests {
+    #![cfg(feature = "t-core-host")]
     use super::*;
 
     #[test]

@@ -458,6 +458,7 @@ pub fn dump_fallbacks() {
 
 #[cfg(test)]
 mod tests {
+    #![cfg(feature = "t-dxil")]
     use super::*;
     use crate::gpu::rdna2;
 

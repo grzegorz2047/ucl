@@ -1,3 +1,4 @@
+#![cfg(feature = "t-core-host")]
 use super::{abort, begin, finish, store, NativeLibrary, BUILD_TEST};
 use crate::gpu::recomp;
 use crate::shaders::Pipelines;

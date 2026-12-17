@@ -1,3 +1,4 @@
+#![cfg(feature = "t-d3d12x-misc")]
 use super::*;
 
 /// Every T# index the translated shaders accept, and its UAV at `tw0 + 1`, is inside the

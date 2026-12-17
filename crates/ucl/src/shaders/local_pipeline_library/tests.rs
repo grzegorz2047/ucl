@@ -1,3 +1,4 @@
+#![cfg(feature = "t-core-host")]
 use super::*;
 use crate::hle::d3d12x::real::driver_cache;
 use crate::shaders::{compute_library_name, PipelineRoot};

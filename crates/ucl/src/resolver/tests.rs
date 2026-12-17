@@ -1,3 +1,4 @@
+#![cfg(feature = "t-core-host")]
 use super::*;
 
 /// advapi32 imports go to kernelx: the registry functions the GDK thunks use for the device

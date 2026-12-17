@@ -365,6 +365,7 @@ mod flags_tests;
 
 #[cfg(test)]
 mod wait_caller_tests {
+    #![cfg(feature = "t-d3d12x-real")]
     use super::*;
     use super::super::super::title_textures::FenceVisibilityWait;
 
@@ -417,6 +418,7 @@ mod wait_caller_tests {
 
 #[cfg(test)]
 mod fast_fence_tests {
+    #![cfg(feature = "t-d3d12x-real")]
     use super::*;
 
     #[test]

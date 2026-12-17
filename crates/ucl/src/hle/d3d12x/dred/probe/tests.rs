@@ -1,3 +1,4 @@
+#![cfg(feature = "t-d3d12x-misc")]
 use super::*;
 
 fn poke_u32(buf: &mut [u8; SLOT_BYTES], off: usize, v: u32) {

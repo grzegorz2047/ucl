@@ -3527,6 +3527,7 @@ pub fn finish_for_shutdown(
 
 #[cfg(test)]
 mod warm_drain_tests {
+    #![cfg(feature = "t-d3d12x-bind-pso")]
     use super::*;
     use super::super::real::driver_cache::BlobVerifyReport;
 

@@ -768,6 +768,7 @@ fn merged_class_intervals(mask: u32, table: &[(u32, u32, u32)]) -> Vec<(u32, u32
 
 #[cfg(test)]
 mod disable_math_refactoring_tests {
+    #![cfg(feature = "t-dxil")]
     use super::super::kernel::{self, KernelOptions};
     use super::super::validate;
     use crate::gpu::rdna2;
@@ -919,6 +920,7 @@ mod disable_math_refactoring_tests {
 
 #[cfg(test)]
 mod fclass_const_tests {
+    #![cfg(feature = "t-dxil")]
     use super::super::kernel::{translate, KernelOptions};
     use super::super::validate;
     use super::{merged_class_intervals, F32_ABS_CLASSES, F32_RAW_CLASSES};

@@ -2889,6 +2889,7 @@ pub(in crate::hle::d3d12x) unsafe fn before_execute(queue: &ID3D12CommandQueue) 
 
 #[cfg(test)]
 mod reclaim_policy_tests {
+    #![cfg(feature = "t-d3d12x-vram")]
     use super::*;
 
     #[test]

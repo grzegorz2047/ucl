@@ -1,3 +1,4 @@
+#![cfg(feature = "t-core-host")]
 use super::{claim_path_for, Claim, ClaimAcquire};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;

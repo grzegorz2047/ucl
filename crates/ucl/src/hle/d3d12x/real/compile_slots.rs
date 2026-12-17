@@ -1802,6 +1802,7 @@ mod big_compile_tests;
 
 #[cfg(test)]
 mod warm_cutoff_tests {
+    #![cfg(feature = "t-d3d12x-real")]
     use super::*;
 
     #[test]
@@ -1879,6 +1880,7 @@ mod warm_cutoff_tests {
 
 #[cfg(test)]
 mod bulk_ram_gate_tests {
+    #![cfg(feature = "t-d3d12x-real")]
     use super::*;
 
     #[test]

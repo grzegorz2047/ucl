@@ -2360,6 +2360,7 @@ pub fn deferred_lazy_summary() -> Option<String> {
 
 #[cfg(test)]
 mod deferred_soft_reclaim_tests {
+    #![cfg(feature = "t-d3d12x-vram")]
     use super::*;
     use std::cell::Cell;
     use std::time::{Duration, Instant};

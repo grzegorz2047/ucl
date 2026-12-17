@@ -5546,6 +5546,7 @@ pub fn status_line(live_local: Option<Segment>, live_non_local: Option<Segment>)
 
 #[cfg(test)]
 mod over_budget_policy_tests {
+    #![cfg(feature = "t-d3d12x-vram")]
     use super::*;
 
     #[test]

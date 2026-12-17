@@ -1,3 +1,4 @@
+#![cfg(feature = "t-d3d12x-real")]
 use super::*;
 use super::super::driver_cache::DriverCacheScope;
 use crate::util::{E_NOINTERFACE, HRESULT, S_OK};

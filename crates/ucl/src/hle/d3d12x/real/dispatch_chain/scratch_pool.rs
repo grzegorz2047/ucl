@@ -2511,6 +2511,7 @@ pub(super) fn remove_device_for_test(dev: usize) {
 
 #[cfg(test)]
 mod tests {
+    #![cfg(feature = "t-d3d12x-real")]
     use super::super::Ledger;
     use super::*;
 

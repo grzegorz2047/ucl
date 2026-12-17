@@ -1573,6 +1573,7 @@ pub(in crate::hle::d3d12x) unsafe fn place_in_existing_arena(
 
 #[cfg(test)]
 mod placement_drop_tests {
+    #![cfg(feature = "t-d3d12x-vram")]
     use std::collections::HashMap;
     use windows::core::Interface;
     use windows::Win32::Graphics::Direct3D12::*;

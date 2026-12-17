@@ -607,6 +607,7 @@ impl Drop for TestRecordPriorityGuard {
 
 #[cfg(test)]
 mod tests {
+    #![cfg(feature = "t-core-host")]
     use super::*;
 
     #[test]

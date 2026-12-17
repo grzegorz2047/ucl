@@ -469,6 +469,7 @@ pub fn analyze(code: &[u8]) -> MeshWaveReport {
 
 #[cfg(test)]
 mod tests {
+    #![cfg(feature = "t-recomp")]
     use super::*;
     use crate::gpu::rdna2::encode;
 

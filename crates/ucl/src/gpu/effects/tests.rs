@@ -1,3 +1,4 @@
+#![cfg(feature = "t-core-host")]
 use super::*;
 
 fn asm(insts: &[(&str, &str, &[(&str, u64)])]) -> Vec<u8> {

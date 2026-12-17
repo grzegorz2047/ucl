@@ -1130,6 +1130,7 @@ pub(in crate::hle::d3d12x) fn apply_transition(states: &mut Vec<D3D12_RESOURCE_S
 
 #[cfg(test)]
 mod level_retry_wave_tests {
+    #![cfg(feature = "t-d3d12x-sparse")]
     use super::*;
 
     fn mk(

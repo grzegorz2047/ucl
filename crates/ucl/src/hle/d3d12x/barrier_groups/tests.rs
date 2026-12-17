@@ -1,3 +1,4 @@
+#![cfg(feature = "t-d3d12x-misc")]
 use super::*;
 
 const ALL: u32 = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
