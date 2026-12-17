@@ -1843,22 +1843,49 @@ pub(super) fn cool_range_in(
     cooled
 }
 
+/// Whether immediate Tier-1 clean-upload cooling is enabled (`UCL_WATCH_COOL_ON_CLEAN=1`,
+/// default OFF). Kept opt-in because a whole upload bypasses `item_hashes_fresh` and the post-fill
+/// peek, so immediately cooling a newly written Tier-1 sub-block could hide a concurrent CPU write
+/// until a cold walk and prevent Tier-2 promotion on the second write frame.
+pub(super) fn cool_on_clean_upload_for(env: Option<&str>) -> bool {
+    matches!(env.map(str::trim), Some("1") | Some("true") | Some("TRUE"))
+}
+
+pub(super) fn cool_on_clean_upload() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        cool_on_clean_upload_for(std::env::var("UCL_WATCH_COOL_ON_CLEAN").ok().as_deref())
+    })
+}
+
 /// Immediately cool strictly-interior Tier-1 64 KiB sub-blocks of a clean, non-streaming resident
 /// texture upload `[src, src + size)` that have zero overlap with `protected_spans` (sparse or
-/// mirror ranges), so static uploaded textures stop getting polled on every subsequent submit.
+/// mirror ranges), when opt-in `UCL_WATCH_COOL_ON_CLEAN=1` is enabled.
 /// Future writes remain covered by `mark_hot`, `note_known_write`, and background `ucl-watch-walk`.
 pub(super) fn cool_after_clean_upload(
     src: usize,
     size: usize,
     protected_spans: &[&[(usize, usize)]],
 ) -> usize {
-    if size < HOT_SUBBLOCK || !hot_looks() {
+    if size < HOT_SUBBLOCK || !hot_looks() || !cool_on_clean_upload() {
         return 0;
     }
     let now = std::time::Instant::now();
     let mut g = HOT.lock().unwrap();
     let Some(h) = g.as_mut() else { return 0 };
     cool_range_in(h, src, size, protected_spans, now)
+}
+
+#[cfg(test)]
+pub(super) fn subblock_write_frames_in(h: &HotBlocks, addr: usize) -> u8 {
+    let sb = addr & !(HOT_SUBBLOCK - 1);
+    let b = sb & !(HOT_BLOCK - 1);
+    let idx = (sb - b) / HOT_SUBBLOCK;
+    let Some(&t) = h.hot.get(&b) else { return 0 };
+    let Some(meta) = h.hot_frames.get(&b).filter(|m| m.instant == t) else {
+        return 0;
+    };
+    meta.sub[idx].map_or(0, |s| s.write_frames)
 }
 
 /// The `HOT_BLOCK` blocks of `pages`, which a look found written, are hot from `now` on at the

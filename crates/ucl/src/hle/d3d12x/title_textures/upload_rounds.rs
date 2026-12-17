@@ -831,6 +831,7 @@ pub(super) unsafe fn upload_all_with_scanned(
                 }
             };
             let item_cool_eligible = hot_looks()
+                && cool_on_clean_upload()
                 && reported
                 && !d.target
                 && d.pages.is_none()
@@ -1212,5 +1213,263 @@ mod aba_span_tests {
             aba_watch_span(src, size_3d, &tex_3d, Some(&[(0, PAGE)]), None),
             Some((src, size_3d.next_multiple_of(PAGE)))
         );
+    }
+
+    /// Helper: allocate a 256 KiB-aligned, isolated `MEM_WRITE_WATCH` buffer on Windows.
+    struct IsolatedWatchBuf {
+        alloc: *mut c_void,
+        src: usize,
+        size: usize,
+    }
+
+    impl IsolatedWatchBuf {
+        unsafe fn new(size: usize, align: usize) -> Self {
+            use windows_sys::Win32::System::Memory::{
+                VirtualAlloc, MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE,
+            };
+            const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+            let reserve = size + align;
+            let alloc = unsafe {
+                VirtualAlloc(
+                    std::ptr::null(),
+                    reserve,
+                    MEM_COMMIT | MEM_RESERVE | MEM_WRITE_WATCH,
+                    PAGE_READWRITE,
+                )
+            };
+            assert!(!alloc.is_null(), "VirtualAlloc(MEM_WRITE_WATCH) failed");
+            let base = alloc as usize;
+            let src = base.next_multiple_of(align);
+            assert!(src + size <= base + reserve);
+            Self { alloc, src, size }
+        }
+
+        /// Simulate a hot-only submit look over `h` (with NO background cold walker running):
+        /// computes `hot_runs_in_allocs_framed`, calls resetting `GetWriteWatch(1)` ONLY on those
+        /// hot runs, and refreshes `keep_hot_in_at` at `(now, frame)`.
+        unsafe fn hot_only_look(
+            &self,
+            h: &mut HotBlocks,
+            now: std::time::Instant,
+            frame: u64,
+        ) -> Vec<usize> {
+            use windows_sys::Win32::System::Memory::GetWriteWatch;
+            const WRITE_WATCH_FLAG_RESET: u32 = 0x01;
+            let watched = Arc::new(vec![(self.src, self.size)]);
+            let allocs = [(self.src, self.size)];
+            let runs = hot_runs_in_allocs_framed(
+                h,
+                &watched,
+                &allocs,
+                now,
+                frame,
+                std::time::Duration::from_millis(RUNTIME_HOT_MS),
+                RUNTIME_HOT_FRAMES,
+                std::time::Duration::from_millis(RUNTIME_MAX_HOT_MS),
+                RUNTIME_HOT_GAP_BYTES,
+            )
+            .0;
+            let mut written = Vec::new();
+            let mut buf = vec![std::ptr::null_mut::<c_void>(); 256];
+            for (rbase, rlen) in runs {
+                let mut count = buf.len();
+                let mut page_size = 0u32;
+                let rc = unsafe {
+                    GetWriteWatch(
+                        WRITE_WATCH_FLAG_RESET,
+                        rbase as *const c_void,
+                        rlen,
+                        buf.as_mut_ptr(),
+                        &mut count,
+                        &mut page_size,
+                    )
+                };
+                assert_eq!(rc, 0, "GetWriteWatch(RESET) failed on hot run");
+                for &p in &buf[..count] {
+                    written.push(p as usize);
+                }
+            }
+            written.sort_unstable();
+            written.dedup();
+            keep_hot_in_at(h, &written, now, frame);
+            written
+        }
+    }
+
+    impl Drop for IsolatedWatchBuf {
+        fn drop(&mut self) {
+            use windows_sys::Win32::System::Memory::{VirtualFree, MEM_RELEASE};
+            unsafe {
+                let _ = VirtualFree(self.alloc, 0, MEM_RELEASE);
+            }
+        }
+    }
+
+    /// Codex #2483 / Claude #2484 Test 1:
+    /// With walker held (no cold walk) and an isolated 256 KiB aligned texture, a whole upload
+    /// (`changed = None`, which bypasses `item_hashes_fresh` and post-fill peek) must NOT
+    /// immediately cool Tier-1 sub-blocks by default (`cool_on_clean_upload_for(None) == false`).
+    /// A write landing at `+192 KiB` after copy is therefore consumed on the very next hot-only
+    /// submit and promotes the `+192 KiB` sub-block to Tier 2 (`write_frames >= 2`).
+    #[test]
+    fn whole_upload_concurrent_192k_write_is_consumed_next_submit_and_promotes_tier2() {
+        const PAGE: usize = 0x1000;
+        const OFF_192K: usize = 192 << 10;
+        assert!(!cool_on_clean_upload_for(None), "immediate clean-upload cooling must default OFF");
+        assert!(!cool_on_clean_upload_for(Some("0")));
+        assert!(cool_on_clean_upload_for(Some("1")));
+
+        let desc = super::super::tests::console_desc(3, 256, 256, 1, 1, 28, 0x109);
+        let tex = xg::Texture::new(&desc).expect("256x256 RGBA8 64 KiB tiled");
+        let size = tex.size() as usize;
+        assert_eq!(size, 256 << 10);
+
+        unsafe {
+            let buf = IsolatedWatchBuf::new(size, HOT_BLOCK);
+            let t0 = std::time::Instant::now();
+            let mut h = HotBlocks::default();
+            let known: texture_upload::Known = Default::default();
+
+            // Frame 1: title fills all 4 sub-blocks of the texture; Submit 1 hot-only look consumes
+            // the initial dirty pages (first hot observation: Tier 1, `write_frames == 1`) and
+            // performs a whole upload (`changed = None` -> `all_sent`).
+            std::ptr::write_bytes(buf.src as *mut u8, 0x11, size);
+            let w1 = buf.hot_only_look(&mut h, t0, 1);
+            assert!(w1.contains(&(buf.src + OFF_192K)), "initial whole write must be observed");
+            assert_eq!(subblock_write_frames_in(&h, buf.src + OFF_192K), 1);
+
+            // Simulate whole-upload copy reading CPU bytes and recording `all_sent` baseline.
+            let _baseline = texture_upload::changed(
+                &[texture_upload::Written { src: buf.src, size, dirty: &w1, known: &known, pages: None }],
+                true,
+            );
+            texture_upload::all_sent(&known, buf.src, size);
+            // Hash all pages into `known` as a clean whole upload baseline.
+            let all_pages: Vec<usize> = (0..size / PAGE).map(|i| buf.src + i * PAGE).collect();
+            let _ = texture_upload::changed(
+                &[texture_upload::Written { src: buf.src, size, dirty: &all_pages, known: &known, pages: None }],
+                true,
+            );
+
+            // Concurrent write lands at `+192 KiB` AFTER the whole-upload copy, right where
+            // post-upload cooling used to run. Because `cool_on_clean_upload()` defaults OFF,
+            // cooling does NOT run.
+            *((buf.src + OFF_192K) as *mut u8) = 0x7A;
+            if cool_on_clean_upload_for(None) {
+                let _ = cool_range_in(&mut h, buf.src, size, &[], t0);
+            }
+            assert!(
+                range_all_hot_in(&h, buf.src + OFF_192K, HOT_SUBBLOCK),
+                "+192 KiB sub-block must stay hot for the next submit look after a whole upload"
+            );
+
+            // Frame 2: next submit runs ONLY a hot-only look (walker held, no cold walk).
+            // Must consume `+192 KiB`, detect the changed page, and promote `+192 KiB` to Tier 2!
+            let t1 = t0 + std::time::Duration::from_millis(16);
+            let w2 = buf.hot_only_look(&mut h, t1, 2);
+            assert!(
+                w2.contains(&(buf.src + OFF_192K)),
+                "next hot-only submit must consume the +192 KiB write without waiting for a cold walk"
+            );
+            let (mut changes, _) = texture_upload::changed(
+                &[texture_upload::Written { src: buf.src, size, dirty: &w2, known: &known, pages: None }],
+                true,
+            );
+            assert_eq!(
+                changes.remove(0),
+                texture_upload::Change::Parts(vec![(OFF_192K, OFF_192K + PAGE)]),
+                "+192 KiB page delta must be uploaded on the very next submit"
+            );
+            assert!(
+                subblock_write_frames_in(&h, buf.src + OFF_192K) >= 2,
+                "+192 KiB sub-block must promote to Tier 2 on its second observed write frame"
+            );
+        }
+    }
+
+    /// Codex #2483 / Claude #2484 Test 2:
+    /// With walker held and an isolated 256 KiB aligned texture, a partial fill at offset 0
+    /// narrows its post-fill ABA `GetWriteWatch(0)` peek to `[src, src + 64 KiB)` while a
+    /// concurrent write lands at non-neighbor `+192 KiB`. That `+192 KiB` write must remain
+    /// intact in OS write-watch bits, be consumed on the next hot-only submit without a cold
+    /// walk, and promote `+192 KiB` to Tier 2.
+    #[test]
+    fn partial_fill_at_offset_0_with_concurrent_192k_write_is_consumed_next_submit_and_promotes_tier2() {
+        const PAGE: usize = 0x1000;
+        const OFF_192K: usize = 192 << 10;
+
+        let desc = super::super::tests::console_desc(3, 256, 256, 1, 1, 28, 0x109);
+        let tex = xg::Texture::new(&desc).expect("256x256 RGBA8 64 KiB tiled");
+        let size = tex.size() as usize;
+        assert_eq!(size, 256 << 10);
+
+        unsafe {
+            let buf = IsolatedWatchBuf::new(size, HOT_BLOCK);
+            let t0 = std::time::Instant::now();
+            let mut h = HotBlocks::default();
+            let known: texture_upload::Known = Default::default();
+
+            // Frame 1: initial full upload seeds all 4 sub-blocks hot (Tier 1, `write_frames == 1`)
+            // and records per-page hashes in `known`.
+            std::ptr::write_bytes(buf.src as *mut u8, 0x22, size);
+            let w1 = buf.hot_only_look(&mut h, t0, 1);
+            assert_eq!(w1.len(), size / PAGE);
+            texture_upload::all_sent(&known, buf.src, size);
+            let _ = texture_upload::changed(
+                &[texture_upload::Written { src: buf.src, size, dirty: &w1, known: &known, pages: None }],
+                true,
+            );
+            assert_eq!(subblock_write_frames_in(&h, buf.src + OFF_192K), 1);
+
+            // Frame 2: title writes at offset 0; Submit 1 hot-only look consumes offset 0 and plans
+            // a partial fill `changed = Some([(0, PAGE)])`.
+            let t1 = t0 + std::time::Duration::from_millis(16);
+            *(buf.src as *mut u8) = 0x33;
+            let w2 = buf.hot_only_look(&mut h, t1, 2);
+            assert_eq!(w2, vec![buf.src]);
+            let (mut ch2, _) = texture_upload::changed(
+                &[texture_upload::Written { src: buf.src, size, dirty: &w2, known: &known, pages: None }],
+                true,
+            );
+            let texture_upload::Change::Parts(parts2) = ch2.remove(0) else {
+                panic!("expected partial upload at offset 0");
+            };
+            assert_eq!(parts2, vec![(0, PAGE)]);
+
+            // Concurrent write lands at non-neighbor `+192 KiB` during the offset-0 partial fill.
+            *((buf.src + OFF_192K) as *mut u8) = 0x99;
+
+            // Post-fill ABA guard checks ONLY the narrowed `aba_watch_span` `[src, src + 64 KiB)`
+            // using non-resetting `GetWriteWatch(0)` — must NOT clear or lose `+192 KiB`.
+            let (watch_base, watch_len) =
+                aba_watch_span(buf.src, size, &tex, Some(&parts2), None).expect("narrow ABA span");
+            assert_eq!((watch_base, watch_len), (buf.src, HOT_SUBBLOCK));
+            let (aba_dirty, _) =
+                written_pages_checked(watch_base, watch_len).expect("GetWriteWatch(0) ok");
+            assert!(aba_dirty.is_empty(), "offset-0 block itself was not re-dirtied during fill");
+
+            // Frame 3: next submit runs ONLY a hot-only look (walker held, no cold walk).
+            // Must consume `+192 KiB`, detect the page change against Frame 1's `known` hash,
+            // and promote `+192 KiB` to Tier 2 (`write_frames >= 2`)!
+            let t2 = t1 + std::time::Duration::from_millis(16);
+            let w3 = buf.hot_only_look(&mut h, t2, 3);
+            assert!(
+                w3.contains(&(buf.src + OFF_192K)),
+                "concurrent +192 KiB write during offset-0 partial fill must be consumed on the next submit"
+            );
+            let (mut ch3, _) = texture_upload::changed(
+                &[texture_upload::Written { src: buf.src, size, dirty: &w3, known: &known, pages: None }],
+                true,
+            );
+            assert_eq!(
+                ch3.remove(0),
+                texture_upload::Change::Parts(vec![(OFF_192K, OFF_192K + PAGE)]),
+                "+192 KiB page delta must be uploaded on the next submit"
+            );
+            assert!(
+                subblock_write_frames_in(&h, buf.src + OFF_192K) >= 2,
+                "+192 KiB sub-block must promote to Tier 2 on its second observed write frame"
+            );
+        }
     }
 }
