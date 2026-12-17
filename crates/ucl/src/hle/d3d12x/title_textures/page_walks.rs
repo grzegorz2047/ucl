@@ -702,12 +702,12 @@ pub(super) fn start_walk(ranges: &Arc<Vec<(usize, usize)>>) {
         let _ = std::thread::Builder::new().name("ucl-watch-walk".into()).spawn(|| unsafe { walk() });
         let keep = hot_for();
         crate::xlog_info!(
-            "D3D12.X: a look for CPU writes takes the {} KiB blocks written in the last {} ms (1-shot) / {} frames (repeated, max {} ms, gap {} KiB); a thread walks the rest (UCL_WATCH_HOT=0: every look walks everything)",
+            "D3D12.X: a look for CPU writes takes the {} KiB blocks written in the last {} ms (1-shot) / {} frames (repeated, max {} ms, gap {} MiB); a thread walks the rest (UCL_WATCH_HOT=0: every look walks everything)",
             hot_block_bytes() >> 10,
             keep.as_millis(),
             hot_frames(),
-            runtime_max_hot_for(keep).as_millis(),
-            hot_gap() >> 10
+            max_hot_for(keep).as_millis(),
+            hot_gap() >> 20
         );
     });
 }
@@ -717,23 +717,8 @@ pub(super) fn start_walk(ranges: &Arc<Vec<(usize, usize)>>) {
 /// while fitting 100%-dirty 4 KiB pages into a 2048-slot buffer in one call.
 pub(super) const WALK_STEP: usize = 8 << 20;
 pub(super) const WALK_ACTIVE_PAUSE: std::time::Duration = std::time::Duration::from_millis(50);
-/// Pause between `ucl-watch-walk` passes while frame submits are active (`250 ms`), keeping
-/// background OS VAD-lock / TLB activity from contending with active frame submits.
-pub(super) const WALK_SUBMIT_PAUSE: std::time::Duration = std::time::Duration::from_millis(250);
 pub(super) const WALK_IDLE_THRESHOLD_US: u64 = 5_000_000;
 pub(super) const WALK_IDLE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
-
-/// Sleep duration after a `ucl-watch-walk` pass: pauses `250 ms` while title submissions are
-/// actively arriving (`<= WALK_IDLE_THRESHOLD_US`) so background `GetWriteWatch(0)` scans do not
-/// contend on the OS VAD lock with active frame submits, and keeps `WALK_ACTIVE_PAUSE` (`50 ms`)
-/// otherwise.
-pub(super) fn walk_post_pass_pause(last_submit_us: u64, now_us_val: u64) -> std::time::Duration {
-    if last_submit_us != 0 && now_us_val.saturating_sub(last_submit_us) <= WALK_IDLE_THRESHOLD_US {
-        WALK_SUBMIT_PAUSE
-    } else {
-        WALK_ACTIVE_PAUSE
-    }
-}
 
 /// Whether `ucl-watch-walk` should run a scan pass now. Runs every active tick while submits are
 /// recent (`<= 5 s` since `LAST_SUBMIT`, so low-FPS frames or frame spikes never back off); while
@@ -750,7 +735,7 @@ pub(super) fn walk_should_run(
 }
 
 /// The walk: all watched memory in steps of 8 MiB, without taking the written pages (they stay
-/// reported until a look takes them); a 64 KiB sub-block with a written page is hot from then on.
+/// reported until a look takes them); a block with a written page is hot from then on.
 unsafe fn walk() {
     crate::hle::thread_priority::boost_xcl_frame_thread("ucl-watch-walk");
     let mut buf: Vec<*mut c_void> = vec![std::ptr::null_mut(); WALK_STEP >> 12];
@@ -777,33 +762,32 @@ unsafe fn walk() {
         // (`UCL_LOOK_STATS=2`: how long a pass takes – how long a write to a block no look takes
         // may wait to be found)
         let pass = super::super::look_stats::deep().then(std::time::Instant::now);
-        // Skip 64 KiB sub-blocks that are already freshly hot (per-submit `take_hot` scans them
-        // directly) while keeping 100% coverage of all cold sub-blocks and sub-blocks within
-        // `walk_hot_margin` of cooling. When `keep < 500 ms`, `fresh_hot_subblocks_into_at`
-        // returns `false` and we bypass skipping to scan every watched range.
+        // Skip blocks that are already freshly hot (per-submit `take_hot` scans them directly)
+        // while keeping 100% coverage of all cold blocks and blocks within `walk_hot_margin` of
+        // cooling. When `keep < 500 ms`, `fresh_hot_blocks_into` returns `false` and we bypass
+        // skipping to scan every watched range.
         let walk_now = std::time::Instant::now();
         let walk_frame = super::super::present::frames();
         let scan_ranges: &[(usize, usize)] =
-            if fresh_hot_subblocks_into_at(walk_now, walk_frame, &mut hot_scratch) && !hot_scratch.is_empty() {
-                cold_walk_subblock_ranges_into(&ranges, &hot_scratch, &mut cold_scratch);
+            if fresh_hot_blocks_into_at(walk_now, walk_frame, &mut hot_scratch) && !hot_scratch.is_empty() {
+                cold_walk_ranges_into(&ranges, &hot_scratch, &mut cold_scratch);
                 &cold_scratch[..]
             } else {
                 &ranges[..]
             };
-        scan_walk_ranges_with_unit(
+        scan_walk_ranges_with_block(
             scan_ranges,
             WALK_STEP,
             hot_block_bytes(),
-            HOT_SUBBLOCK,
             &mut buf,
             &mut found,
             true,
-            |subblocks| {
+            |blocks| {
                 let now = std::time::Instant::now();
                 let frame = super::super::present::frames();
                 let mut g = HOT.lock().unwrap();
                 let h = g.get_or_insert_with(HotBlocks::default);
-                let promoted = promote_walk_subblocks_at(h, subblocks, now, frame);
+                let promoted = promote_walk_blocks_at(h, blocks, now, frame);
                 if promoted > 0 {
                     HOT_STATS[3].fetch_add(promoted, Ordering::Relaxed);
                     WALK_FOUND.fetch_max(now_us(), Ordering::Release);
@@ -814,29 +798,25 @@ unsafe fn walk() {
         if let Some(pass) = pass {
             super::super::look_stats::walk_pass(pass.elapsed());
         }
-        // A pass takes the process's memory lock per 8 MiB chunk; pause 250 ms during active frame
-        // submits so background walking does not contend with the title's submits and allocations.
-        std::thread::sleep(walk_post_pass_pause(
-            LAST_SUBMIT.load(Ordering::Relaxed),
-            now_us(),
-        ));
+        // a pass takes the process's memory lock per 8 MiB chunk; the 50 ms pause keeps
+        // background walking from contending with the title's own submits and allocations
+        std::thread::sleep(WALK_ACTIVE_PAUSE);
     }
 }
 
 /// Peek `cold_ranges` in `step`-byte chunks using `GetWriteWatch(0)` (without resetting OS dirty
-/// bits) and pass each step's written `unit`-sized bases (covering every `block_size` promotion
-/// group touched by a dirty page) to `on_found`.
-unsafe fn scan_walk_ranges_with_unit(
+/// bits) and pass each step's written `HOT_BLOCK` (`256 KiB`) bases (covering every `block_size`
+/// promotion group touched by a dirty page) to `on_found`.
+pub(super) unsafe fn scan_walk_ranges_with_block(
     cold_ranges: &[(usize, usize)],
     step: usize,
     block_size: usize,
-    unit: usize,
     buf: &mut [*mut c_void],
     found: &mut Vec<usize>,
     yield_while_looking: bool,
     mut on_found: impl FnMut(&[usize]),
 ) {
-    debug_assert!(unit.is_power_of_two() && block_size >= unit && block_size.is_power_of_two());
+    debug_assert!(block_size >= HOT_BLOCK && block_size.is_power_of_two());
     let mask = !(block_size - 1);
     let bounded = bound_watch_pages();
     for &(base, size) in cold_ranges {
@@ -870,7 +850,7 @@ unsafe fn scan_walk_ranges_with_unit(
                         let g_end = group.saturating_add(block_size);
                         while b < g_end {
                             found.push(b);
-                            match b.checked_add(unit) {
+                            match b.checked_add(HOT_BLOCK) {
                                 Some(next) => b = next,
                                 None => break,
                             }
@@ -897,31 +877,6 @@ unsafe fn scan_walk_ranges_with_unit(
 }
 
 /// Peek `cold_ranges` in `step`-byte chunks using `GetWriteWatch(0)` (without resetting OS dirty
-/// bits) and pass each step's written `HOT_BLOCK` (`256 KiB`) bases (covering every `block_size`
-/// promotion group touched by a dirty page) to `on_found`.
-#[cfg(test)]
-pub(super) unsafe fn scan_walk_ranges_with_block(
-    cold_ranges: &[(usize, usize)],
-    step: usize,
-    block_size: usize,
-    buf: &mut [*mut c_void],
-    found: &mut Vec<usize>,
-    yield_while_looking: bool,
-    on_found: impl FnMut(&[usize]),
-) {
-    scan_walk_ranges_with_unit(
-        cold_ranges,
-        step,
-        block_size,
-        HOT_BLOCK,
-        buf,
-        found,
-        yield_while_looking,
-        on_found,
-    );
-}
-
-/// Peek `cold_ranges` in `step`-byte chunks using `GetWriteWatch(0)` (without resetting OS dirty
 /// bits) and pass each step's written `HOT_BLOCK` bases to `on_found`.
 #[cfg(test)]
 pub(super) unsafe fn scan_walk_ranges(
@@ -933,24 +888,4 @@ pub(super) unsafe fn scan_walk_ranges(
     on_found: impl FnMut(&[usize]),
 ) {
     scan_walk_ranges_with_block(cold_ranges, step, HOT_BLOCK, buf, found, yield_while_looking, on_found);
-}
-
-#[cfg(test)]
-mod walk_pause_tests {
-    use super::*;
-
-    #[test]
-    fn walk_post_pass_pause_backs_off_to_250ms_during_active_submits() {
-        assert_eq!(WALK_SUBMIT_PAUSE, std::time::Duration::from_millis(250));
-        assert_eq!(walk_post_pass_pause(0, 1_000_000), WALK_ACTIVE_PAUSE);
-        assert_eq!(walk_post_pass_pause(1_000_000, 1_100_000), WALK_SUBMIT_PAUSE);
-        assert_eq!(
-            walk_post_pass_pause(1_000_000, 1_000_000 + WALK_IDLE_THRESHOLD_US),
-            WALK_SUBMIT_PAUSE
-        );
-        assert_eq!(
-            walk_post_pass_pause(1_000_000, 1_000_000 + WALK_IDLE_THRESHOLD_US + 1),
-            WALK_ACTIVE_PAUSE
-        );
-    }
 }

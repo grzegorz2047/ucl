@@ -2,18 +2,16 @@
 use super::*;
 
 /// Cached per-domain sorted, disjoint half-open `[start, end)` spans keyed independently by
-/// `COARSE_GEN`, `mirrors::shown_gen()`, and `sparse::mapped_gen()`.
+/// `COARSE_GEN` and `mirrors::shown_gen()`.
 #[derive(Default)]
 struct DomainWatchCache {
     tex: Option<(u64, Arc<Vec<(usize, usize)>>)>,
     mirror_place: Option<(u64, Arc<Vec<(usize, usize)>>)>,
-    sparse: Option<(u64, Arc<Vec<(usize, usize)>>)>,
 }
 
 static DOMAIN_WATCH_CACHE: Mutex<DomainWatchCache> = Mutex::new(DomainWatchCache {
     tex: None,
     mirror_place: None,
-    sparse: None,
 });
 
 /// Snapshot of sorted, disjoint half-open `[start, end)` 2 MiB coarse spans covering every active
@@ -83,29 +81,6 @@ pub(super) fn cached_mirror_place_spans() -> Arc<Vec<(usize, usize)>> {
     let mut cache = DOMAIN_WATCH_CACHE.lock().unwrap();
     if cache.mirror_place.as_ref().is_none_or(|(g, _)| *g < cur_gen) {
         cache.mirror_place = Some((cur_gen, Arc::clone(&merged)));
-    }
-    merged
-}
-
-/// Snapshot of sorted, disjoint half-open `[start, end)` mapped sparse CPU spans
-/// (`sparse::mapped_ranges()`), cached by `sparse::mapped_gen()`. Used by clean-upload cooling
-/// to ensure blocks overlapping sparse buffers are never cooled.
-pub(super) fn cached_sparse_spans() -> Arc<Vec<(usize, usize)>> {
-    let cur_gen = super::super::sparse::mapped_gen();
-    if let Some(hit) = DOMAIN_WATCH_CACHE
-        .lock()
-        .unwrap()
-        .sparse
-        .as_ref()
-        .filter(|(g, _)| *g == cur_gen)
-        .map(|(_, s)| Arc::clone(s))
-    {
-        return hit;
-    }
-    let merged = Arc::new(merge_touching_spans(super::super::sparse::mapped_ranges()));
-    let mut cache = DOMAIN_WATCH_CACHE.lock().unwrap();
-    if cache.sparse.as_ref().is_none_or(|(g, _)| *g < cur_gen) {
-        cache.sparse = Some((cur_gen, Arc::clone(&merged)));
     }
     merged
 }
