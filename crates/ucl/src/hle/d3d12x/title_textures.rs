@@ -487,11 +487,16 @@ mod fence_downloads;
 #[cfg(test)]
 use fence_downloads::*;
 pub(super) use fence_downloads::{
-    FenceVisibilityWait, PreparedDownloads, SubmitDownloadsError, begin_fence_wait_shutdown,
-    complete_fence_downloads, log_fence_wait_telemetry, note_fence_wait_wrapper_fallback,
-    notify_fence_waiters, poll_fence_downloads, prepare_downloads, safe_fence_value,
-    submit_prepared_downloads, tie_downloads, wait_safe_fence_value,
+    FenceVisibilityWait, PreparedDownloads, SubmitDownloadsError, audit_fence_wait_release,
+    begin_fence_wait_shutdown, complete_fence_downloads, fence_wait_shutdown_event,
+    fence_wait_shutting_down, note_fence_wait_withheld_event,
+    note_fence_wait_wrapper_fallback, notify_fence_waiters, poll_fence_downloads,
+    prepare_downloads, safe_fence_value, submit_prepared_downloads, tie_downloads,
+    wait_safe_fence_value,
 };
+pub(crate) use fence_downloads::{log_fence_wait_telemetry, log_fence_wait_telemetry_periodic};
+#[cfg(test)]
+pub(super) use fence_downloads::fence_wait_withheld_count_for_test;
 
 
 #[cfg(test)]

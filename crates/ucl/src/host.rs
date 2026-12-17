@@ -214,6 +214,7 @@ pub fn host_main(boot_path: &Path) -> i32 {
     let _ = std::thread::Builder::new().name("ucl-split-counts".into()).spawn(|| loop {
         std::thread::sleep(std::time::Duration::from_secs(10));
         crate::hle::d3d12x::real::log_dispatch_chain_counts();
+        crate::hle::d3d12x::title_textures::log_fence_wait_telemetry_periodic();
     });
     // Activity diagnostics and pressure policy share one bounded two-second sampler. Pressure-only
     // mode queries only adapter-local usage; it does not enable the activity hot-path probes.
@@ -796,6 +797,8 @@ pub fn host_main(boot_path: &Path) -> i32 {
     crate::ram_telemetry::flush_final("host_exit");
     crate::gpu::recomp::pso::log_final_telemetry();
     crate::hle::d3d12x::bvh_tile_demand::log_summary();
+    crate::hle::d3d12x::title_textures::log_fence_wait_telemetry();
+    crate::hle::d3d12x::bind::log_slicer_va_summary(true);
     crate::log::flush();
     crate::hle::d3d12x::pso_async::shutdown_used();
     crate::hle::d3d12x::real::shutdown_indirect_split_records(std::time::Duration::from_millis(500));

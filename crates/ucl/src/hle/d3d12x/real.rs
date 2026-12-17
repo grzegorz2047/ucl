@@ -3526,6 +3526,7 @@ pub fn end_title(code: u32) -> ! {
         super::depth_uav::log_native_shutdown_summary();
         super::sparse::log_shutdown_telemetry();
         super::title_textures::log_fence_wait_telemetry();
+        super::bind::log_slicer_va_summary(true);
         super::pso_recipes::log_capture_failures_if_any();
         let now_ms = ordering_now_ms();
         SUBMIT_ORDER_COUNTERS.maybe_log("submit_order", now_ms, true);

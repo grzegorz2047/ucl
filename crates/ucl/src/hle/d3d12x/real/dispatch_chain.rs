@@ -284,7 +284,7 @@ fn indirect_stats_on(val: Option<&str>) -> bool {
 
 /// Opt-in GPU rounds histogram for split `ExecuteIndirect` (`UCL_SPLIT_INDIRECT_STATS=1`,
 /// default off: zero extra root parameter, UAV, buffer, or GPU atomics when off).
-fn indirect_stats_enabled() -> bool {
+pub(in crate::hle::d3d12x) fn indirect_stats_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| indirect_stats_on(std::env::var("UCL_SPLIT_INDIRECT_STATS").ok().as_deref()))
 }
@@ -459,6 +459,7 @@ fn log_indirect_stats() {
     if !indirect_stats_enabled() {
         return;
     }
+    super::super::bind::log_slicer_va_summary(false);
     let Some(buf) = INDIRECT_STATS.lock().unwrap().clone() else {
         return;
     };

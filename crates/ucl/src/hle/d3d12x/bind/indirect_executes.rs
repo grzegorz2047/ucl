@@ -1553,12 +1553,296 @@ pub(in crate::hle::d3d12x) fn classify_slicer_console_va(
     None
 }
 
+/// Which VA source `indirect_address` selected (or why it fell back to `Indirect::Whole`) for a
+/// split-compute `ExecuteIndirect` slicer read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum SlicerVaSource {
+    ConsoleUma,
+    ConsoleUmaNone,
+    ConsolePastEnd,
+    PcResource,
+    PcResourceNone,
+}
+
+impl SlicerVaSource {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::ConsoleUma => "console_uma",
+            Self::ConsoleUmaNone => "console_uma_none",
+            Self::ConsolePastEnd => "console_past_end",
+            Self::PcResource => "pc_res",
+            Self::PcResourceNone => "pc_res_none",
+        }
+    }
+}
+
+/// UMA window class covering `console_at` when `console_buffer` matched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum UmaWindowKind {
+    Coherent,
+    Sparse,
+    View,
+    Other,
+    Unmapped,
+    NonConsole,
+}
+
+impl UmaWindowKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Coherent => "coherent",
+            Self::Sparse => "sparse",
+            Self::View => "view",
+            Self::Other => "other",
+            Self::Unmapped => "unmapped",
+            Self::NonConsole => "non_console",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SlicerVaPairDiag {
+    source: SlicerVaSource,
+    window_kind: UmaWindowKind,
+    selected_va: Option<u64>,
+    uma_va: Option<u64>,
+    res_va: Option<u64>,
+    console_at: Option<u64>,
+    title_offset: u64,
+    pc_offset: u64,
+    buffer_delta: u64,
+    pso: usize,
+    resource: usize,
+}
+
+impl SlicerVaPairDiag {
+    fn va_match(&self) -> Option<bool> {
+        match (self.uma_va, self.res_va) {
+            (Some(u), Some(r)) => Some(u == r),
+            _ => None,
+        }
+    }
+
+    fn va_diff(&self) -> Option<i128> {
+        match (self.uma_va, self.res_va) {
+            (Some(u), Some(r)) => Some(u as i128 - r as i128),
+            _ => None,
+        }
+    }
+
+    fn format_sample(&self) -> String {
+        let fmt_opt = |v: Option<u64>| v.map_or_else(|| "none".to_string(), |x| format!("{x:#x}"));
+        let match_str = match self.va_match() {
+            Some(true) => "true",
+            Some(false) => "false",
+            None => "n/a",
+        };
+        let diff_str = match self.va_diff() {
+            Some(d) if d >= 0 => format!("+{d:#x}"),
+            Some(d) => format!("-{:#x}", d.unsigned_abs()),
+            None => "n/a".to_string(),
+        };
+        format!(
+            "D3D12.X: split indirect args VA diag: source={} win={} match={} selected={} uma_va={} res_va={} diff={} console_at={} title_off={:#x} pc_off={:#x} delta={:#x} pso={:#x} res={:#x}",
+            self.source.as_str(),
+            self.window_kind.as_str(),
+            match_str,
+            fmt_opt(self.selected_va),
+            fmt_opt(self.uma_va),
+            fmt_opt(self.res_va),
+            diff_str,
+            fmt_opt(self.console_at),
+            self.title_offset,
+            self.pc_offset,
+            self.buffer_delta,
+            self.pso,
+            self.resource,
+        )
+    }
+}
+
+#[derive(Default)]
+struct SlicerVaDiagState {
+    total_calls: u64,
+    src_console_uma: u64,
+    src_console_uma_none: u64,
+    src_console_past_end: u64,
+    src_pc_res: u64,
+    src_pc_res_none: u64,
+    pair_match: u64,
+    pair_mismatch: u64,
+    pair_one_missing: u64,
+    win_coherent: u64,
+    win_sparse: u64,
+    win_view: u64,
+    win_other: u64,
+    win_unmapped: u64,
+    logged_mismatches: std::collections::BTreeSet<(u8, u8, usize)>,
+    logged_others: std::collections::BTreeSet<(u8, u8, u8, usize)>,
+    last_logged_total: u64,
+}
+
+impl SlicerVaDiagState {
+    /// Record one split-indirect VA pair observation; returns a formatted sample log line when
+    /// this `(source, window_kind, match, pso)` key is within the bounded sample cap (16 distinct
+    /// mismatch keys + 16 distinct non-mismatch keys).
+    fn record(&mut self, sample: SlicerVaPairDiag) -> Option<String> {
+        self.total_calls += 1;
+        match sample.source {
+            SlicerVaSource::ConsoleUma => self.src_console_uma += 1,
+            SlicerVaSource::ConsoleUmaNone => self.src_console_uma_none += 1,
+            SlicerVaSource::ConsolePastEnd => self.src_console_past_end += 1,
+            SlicerVaSource::PcResource => self.src_pc_res += 1,
+            SlicerVaSource::PcResourceNone => self.src_pc_res_none += 1,
+        }
+        match sample.va_match() {
+            Some(true) => self.pair_match += 1,
+            Some(false) => self.pair_mismatch += 1,
+            None => self.pair_one_missing += 1,
+        }
+        match sample.window_kind {
+            UmaWindowKind::Coherent => self.win_coherent += 1,
+            UmaWindowKind::Sparse => self.win_sparse += 1,
+            UmaWindowKind::View => self.win_view += 1,
+            UmaWindowKind::Other => self.win_other += 1,
+            UmaWindowKind::Unmapped => self.win_unmapped += 1,
+            UmaWindowKind::NonConsole => {}
+        }
+        let src_tag = sample.source as u8;
+        let win_tag = sample.window_kind as u8;
+        let emit = if sample.va_match() == Some(false) {
+            self.logged_mismatches.len() < 16
+                && self.logged_mismatches.insert((src_tag, win_tag, sample.pso))
+        } else {
+            let m_tag = match sample.va_match() {
+                Some(true) => 1,
+                Some(false) => 2,
+                None => 0,
+            };
+            self.logged_others.len() < 16
+                && self.logged_others.insert((src_tag, win_tag, m_tag, sample.pso))
+        };
+        emit.then(|| sample.format_sample())
+    }
+
+    fn format_summary(&mut self, force: bool) -> Option<String> {
+        if self.total_calls == 0 || (!force && self.total_calls == self.last_logged_total) {
+            return None;
+        }
+        self.last_logged_total = self.total_calls;
+        Some(format!(
+            "D3D12.X: split indirect args VA summary: calls={} sources(console_uma={} uma_none={} past_end={} pc_res={} pc_none={}) pair(match={} mismatch={} one_missing={}) win(coherent={} sparse={} view={} other={} unmapped={})",
+            self.total_calls,
+            self.src_console_uma,
+            self.src_console_uma_none,
+            self.src_console_past_end,
+            self.src_pc_res,
+            self.src_pc_res_none,
+            self.pair_match,
+            self.pair_mismatch,
+            self.pair_one_missing,
+            self.win_coherent,
+            self.win_sparse,
+            self.win_view,
+            self.win_other,
+            self.win_unmapped,
+        ))
+    }
+}
+
+static SLICER_VA_DIAG: Mutex<SlicerVaDiagState> = Mutex::new(SlicerVaDiagState {
+    total_calls: 0,
+    src_console_uma: 0,
+    src_console_uma_none: 0,
+    src_console_past_end: 0,
+    src_pc_res: 0,
+    src_pc_res_none: 0,
+    pair_match: 0,
+    pair_mismatch: 0,
+    pair_one_missing: 0,
+    win_coherent: 0,
+    win_sparse: 0,
+    win_view: 0,
+    win_other: 0,
+    win_unmapped: 0,
+    logged_mismatches: std::collections::BTreeSet::new(),
+    logged_others: std::collections::BTreeSet::new(),
+    last_logged_total: 0,
+});
+
+fn classify_uma_window_kind(at: usize) -> UmaWindowKind {
+    let Some(u) = crate::gpu::uma::get() else {
+        return UmaWindowKind::Unmapped;
+    };
+    let Some(k) = u.window_of(at) else {
+        return UmaWindowKind::Unmapped;
+    };
+    if u.is_view_window(k) {
+        UmaWindowKind::View
+    } else if u.is_sparse_window(k) {
+        UmaWindowKind::Sparse
+    } else if u.in_committed_window(at, 12) {
+        UmaWindowKind::Coherent
+    } else {
+        UmaWindowKind::Other
+    }
+}
+
+unsafe fn res_gpu_va_at(resource: usize, pc_offset: u64) -> Option<u64> {
+    let raw = resource as *mut c_void;
+    let r = ID3D12Resource::from_raw_borrowed(&raw)?;
+    Some(r.GetGPUVirtualAddress())
+        .filter(|&address| address != 0)
+        .and_then(|address| address.checked_add(pc_offset))
+}
+
+fn note_slicer_va_pair(sample: SlicerVaPairDiag) {
+    let line = SLICER_VA_DIAG
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .record(sample);
+    if let Some(line) = line {
+        crate::xlog_info!("{line}");
+    }
+}
+
+/// Log the aggregated `UCL_SPLIT_INDIRECT_STATS=1` slicer VA-pair summary (periodic or shutdown).
+/// Uses `try_lock` so calling from `NtTerminateProcess` / shutdown paths can never deadlock.
+pub(crate) fn log_slicer_va_summary(force: bool) {
+    if !super::super::real::dispatch_chain::indirect_stats_enabled() {
+        return;
+    }
+    let line = SLICER_VA_DIAG
+        .try_lock()
+        .ok()
+        .and_then(|mut st| st.format_summary(force));
+    if let Some(line) = line {
+        crate::xlog_info!("{line}");
+    }
+}
+
 unsafe fn indirect_address(list: usize, pso: usize, resource: usize, title_offset: u64, pc_offset: u64) -> Option<u64> {
     use super::super::va_checks::{self, Cover, Detail, Reason, Site};
+    let diag_on = super::super::real::dispatch_chain::indirect_stats_enabled();
     match super::super::real::console_buffer(resource) {
         Some((base, size)) if title_offset.checked_add(12).is_some_and(|end| end <= size as u64) => {
             let at = base + title_offset as usize;
             let va = super::super::real::uma_va_of(at);
+            if diag_on {
+                note_slicer_va_pair(SlicerVaPairDiag {
+                    source: if va.is_some() { SlicerVaSource::ConsoleUma } else { SlicerVaSource::ConsoleUmaNone },
+                    window_kind: classify_uma_window_kind(at),
+                    selected_va: va,
+                    uma_va: va,
+                    res_va: res_gpu_va_at(resource, pc_offset),
+                    console_at: Some(at as u64),
+                    title_offset,
+                    pc_offset,
+                    buffer_delta: super::super::real::buffer_delta(resource),
+                    pso,
+                    resource,
+                });
+            }
             if va_checks::on() {
                 let reason = crate::gpu::uma::get().map_or(Some(Reason::Unbacked), |u| {
                     classify_slicer_console_va(
@@ -1587,6 +1871,22 @@ unsafe fn indirect_address(list: usize, pso: usize, resource: usize, title_offse
             va
         }
         Some((base, size)) => {
+            if diag_on {
+                let at = (base as u64).wrapping_add(title_offset);
+                note_slicer_va_pair(SlicerVaPairDiag {
+                    source: SlicerVaSource::ConsolePastEnd,
+                    window_kind: classify_uma_window_kind(at as usize),
+                    selected_va: None,
+                    uma_va: None,
+                    res_va: res_gpu_va_at(resource, pc_offset),
+                    console_at: Some(at),
+                    title_offset,
+                    pc_offset,
+                    buffer_delta: super::super::real::buffer_delta(resource),
+                    pso,
+                    resource,
+                });
+            }
             va_checks::note(Site::IndirectSlicer, Reason::PastEnd, || Detail {
                 console: (base as u64).wrapping_add(title_offset),
                 pc: 0,
@@ -1600,10 +1900,60 @@ unsafe fn indirect_address(list: usize, pso: usize, resource: usize, title_offse
         }
         None => {
             let raw = resource as *mut c_void;
-            let r = ID3D12Resource::from_raw_borrowed(&raw)?;
-            let address = Some(r.GetGPUVirtualAddress())
+            let Some(r) = ID3D12Resource::from_raw_borrowed(&raw) else {
+                if diag_on {
+                    note_slicer_va_pair(SlicerVaPairDiag {
+                        source: SlicerVaSource::PcResourceNone,
+                        window_kind: UmaWindowKind::NonConsole,
+                        selected_va: None,
+                        uma_va: None,
+                        res_va: None,
+                        console_at: None,
+                        title_offset,
+                        pc_offset,
+                        buffer_delta: super::super::real::buffer_delta(resource),
+                        pso,
+                        resource,
+                    });
+                }
+                return None;
+            };
+            let Some(address) = Some(r.GetGPUVirtualAddress())
                 .filter(|&address| address != 0)
-                .and_then(|address| address.checked_add(pc_offset))?;
+                .and_then(|address| address.checked_add(pc_offset))
+            else {
+                if diag_on {
+                    note_slicer_va_pair(SlicerVaPairDiag {
+                        source: SlicerVaSource::PcResourceNone,
+                        window_kind: UmaWindowKind::NonConsole,
+                        selected_va: None,
+                        uma_va: None,
+                        res_va: None,
+                        console_at: None,
+                        title_offset,
+                        pc_offset,
+                        buffer_delta: super::super::real::buffer_delta(resource),
+                        pso,
+                        resource,
+                    });
+                }
+                return None;
+            };
+            if diag_on {
+                note_slicer_va_pair(SlicerVaPairDiag {
+                    source: SlicerVaSource::PcResource,
+                    window_kind: UmaWindowKind::NonConsole,
+                    selected_va: Some(address),
+                    uma_va: None,
+                    res_va: Some(address),
+                    console_at: None,
+                    title_offset,
+                    pc_offset,
+                    buffer_delta: super::super::real::buffer_delta(resource),
+                    pso,
+                    resource,
+                });
+            }
             if va_checks::on() {
                 let d = r.GetDesc();
                 if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && va_checks::args_past_width(pc_offset, 12, d.Width) {
@@ -1620,6 +1970,121 @@ unsafe fn indirect_address(list: usize, pso: usize, resource: usize, title_offse
             }
             Some(address)
         }
+    }
+}
+
+#[cfg(test)]
+mod slicer_va_diag_tests {
+    #![cfg(feature = "t-d3d12x-bind-pso")]
+    use super::*;
+
+    #[test]
+    fn slicer_va_diag_records_sources_pairs_diffs_and_caps() {
+        let mut st = SlicerVaDiagState::default();
+        assert!(st.format_summary(true).is_none());
+
+        // Matching console UMA VA vs resource GPU VA.
+        let s_match = SlicerVaPairDiag {
+            source: SlicerVaSource::ConsoleUma,
+            window_kind: UmaWindowKind::Coherent,
+            selected_va: Some(0x1_0000_1000),
+            uma_va: Some(0x1_0000_1000),
+            res_va: Some(0x1_0000_1000),
+            console_at: Some(0x5000_1000),
+            title_offset: 0x1000,
+            pc_offset: 0x1000,
+            buffer_delta: 0,
+            pso: 0xAAA1,
+            resource: 0xBBB1,
+        };
+        let line1 = st.record(s_match).expect("first sample must log");
+        assert!(line1.contains("source=console_uma"));
+        assert!(line1.contains("win=coherent"));
+        assert!(line1.contains("match=true"));
+        assert!(line1.contains("diff=+0x0"));
+        // Same key dedups on repeat.
+        assert!(st.record(s_match).is_none());
+
+        // Mismatching UMA VA vs resource GPU VA (negative signed diff).
+        let s_mismatch = SlicerVaPairDiag {
+            source: SlicerVaSource::ConsoleUma,
+            window_kind: UmaWindowKind::Sparse,
+            selected_va: Some(0x2_0000_0000),
+            uma_va: Some(0x2_0000_0000),
+            res_va: Some(0x2_0000_1000),
+            console_at: Some(0x6000_0000),
+            title_offset: 0x40,
+            pc_offset: 0x1040,
+            buffer_delta: 0x1000,
+            pso: 0xAAA2,
+            resource: 0xBBB2,
+        };
+        let line2 = st.record(s_mismatch).expect("mismatch sample must log");
+        assert!(line2.contains("source=console_uma"));
+        assert!(line2.contains("win=sparse"));
+        assert!(line2.contains("match=false"));
+        assert!(line2.contains("diff=-0x1000"));
+        assert!(line2.contains("delta=0x1000"));
+
+        // Unbacked console UMA + non-console PC resource.
+        let s_uma_none = SlicerVaPairDiag {
+            source: SlicerVaSource::ConsoleUmaNone,
+            window_kind: UmaWindowKind::View,
+            selected_va: None,
+            uma_va: None,
+            res_va: Some(0x3_0000_0000),
+            console_at: Some(0x7000_0000),
+            title_offset: 0,
+            pc_offset: 0,
+            buffer_delta: 0,
+            pso: 0xAAA3,
+            resource: 0xBBB3,
+        };
+        let line3 = st.record(s_uma_none).expect("uma_none sample must log");
+        assert!(line3.contains("source=console_uma_none"));
+        assert!(line3.contains("win=view"));
+        assert!(line3.contains("match=n/a"));
+        assert!(line3.contains("selected=none"));
+        assert!(line3.contains("res_va=0x300000000"));
+
+        let s_pc = SlicerVaPairDiag {
+            source: SlicerVaSource::PcResource,
+            window_kind: UmaWindowKind::NonConsole,
+            selected_va: Some(0x4_0000_0080),
+            uma_va: None,
+            res_va: Some(0x4_0000_0080),
+            console_at: None,
+            title_offset: 0x80,
+            pc_offset: 0x80,
+            buffer_delta: 0,
+            pso: 0xAAA4,
+            resource: 0xBBB4,
+        };
+        let line4 = st.record(s_pc).expect("pc_res sample must log");
+        assert!(line4.contains("source=pc_res"));
+        assert!(line4.contains("win=non_console"));
+
+        let summary = st.format_summary(false).expect("summary must emit on first call");
+        assert!(summary.contains("calls=5"));
+        assert!(summary.contains("console_uma=3"));
+        assert!(summary.contains("uma_none=1"));
+        assert!(summary.contains("pc_res=1"));
+        assert!(summary.contains("match=2"));
+        assert!(summary.contains("mismatch=1"));
+        assert!(summary.contains("one_missing=2"));
+        assert!(summary.contains("coherent=2 sparse=1 view=1"));
+
+        // Unchanged total skips periodic summary, but force=true emits final summary.
+        assert!(st.format_summary(false).is_none());
+        assert!(st.format_summary(true).is_some());
+
+        // Cap distinct mismatch samples at 16.
+        for i in 0..20usize {
+            let mut m = s_mismatch;
+            m.pso = 0xC000 + i;
+            let _ = st.record(m);
+        }
+        assert_eq!(st.logged_mismatches.len(), 16);
     }
 }
 

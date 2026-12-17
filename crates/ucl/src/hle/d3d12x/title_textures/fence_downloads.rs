@@ -59,11 +59,16 @@ static FENCE_DOWNLOADS_CV: std::sync::Condvar = std::sync::Condvar::new();
 static DOWNLOADS_PENDING: AtomicBool = AtomicBool::new(false);
 static SAFE_VALUE_EPOCH: AtomicU64 = AtomicU64::new(1);
 static FENCE_WAIT_SHUTDOWN: AtomicBool = AtomicBool::new(false);
+static FENCE_WAIT_SHUTDOWN_EVENT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static FENCE_WAIT_INTERCEPTED: AtomicU64 = AtomicU64::new(0);
-static FENCE_WAIT_EARLY_TITLE_WAKES: AtomicU64 = AtomicU64::new(0);
+/// Post-wait audit counter: increments only if a non-device-removed release wakes the title while
+/// `safe_fence_value < target`. External title-side early-wake proof still comes from Lab fixtures.
+static FENCE_WAIT_UNALIGNED_RELEASES: AtomicU64 = AtomicU64::new(0);
+static FENCE_WAIT_WITHHELD_EVENTS: AtomicU64 = AtomicU64::new(0);
 static FENCE_WAIT_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
 static FENCE_WAIT_DEVICE_REMOVED: AtomicU64 = AtomicU64::new(0);
 static FENCE_WAIT_WORKER_STOPPED: AtomicU64 = AtomicU64::new(0);
+static FENCE_WAIT_CANCELLED: AtomicU64 = AtomicU64::new(0);
 static FENCE_WAIT_WRAPPER_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 
 /// Terminal outcome of waiting for `safe_fence_value(fence, native)` to reach `target`.
@@ -81,15 +86,106 @@ pub(in crate::hle::d3d12x) enum FenceVisibilityWait {
     TimedOut { visible: u64 },
 }
 
+impl FenceVisibilityWait {
+    /// Visibility watermark captured at the wait decision point.
+    pub(in crate::hle::d3d12x) fn visible(self) -> u64 {
+        match self {
+            Self::Ready { visible }
+            | Self::DeviceRemoved { visible }
+            | Self::WorkerStopped { visible }
+            | Self::Cancelled { visible }
+            | Self::TimedOut { visible } => visible,
+        }
+    }
+}
+
 /// Wake any threads waiting on `FENCE_DOWNLOADS_CV` (e.g., on worker exit).
 pub(in crate::hle::d3d12x) fn notify_fence_waiters() {
     FENCE_DOWNLOADS_CV.notify_all();
 }
 
+/// Whether `end_title` has initiated fence-wait shutdown.
+pub(in crate::hle::d3d12x) fn fence_wait_shutting_down() -> bool {
+    FENCE_WAIT_SHUTDOWN.load(Ordering::Acquire)
+}
+
+/// Process-lifetime manual-reset Win32 event signaled by [`begin_fence_wait_shutdown`] so fallback
+/// waiter threads can wake immediately via `WaitForMultipleObjects` without polling.
+pub(in crate::hle::d3d12x) fn fence_wait_shutdown_event() -> *mut c_void {
+    let existing = FENCE_WAIT_SHUTDOWN_EVENT.load(Ordering::Acquire);
+    if existing != 0 {
+        return existing as *mut c_void;
+    }
+    let initial = i32::from(FENCE_WAIT_SHUTDOWN.load(Ordering::Acquire));
+    let h = unsafe {
+        windows_sys::Win32::System::Threading::CreateEventW(
+            std::ptr::null(),
+            1, // manual-reset
+            initial,
+            std::ptr::null(),
+        )
+    };
+    if h.is_null() {
+        return std::ptr::null_mut();
+    }
+    match FENCE_WAIT_SHUTDOWN_EVENT.compare_exchange(
+        0,
+        h as usize,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    ) {
+        Ok(_) => {
+            if FENCE_WAIT_SHUTDOWN.load(Ordering::Acquire) {
+                unsafe {
+                    windows_sys::Win32::System::Threading::SetEvent(h);
+                }
+            }
+            h
+        }
+        Err(winner) => {
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(h);
+            }
+            winner as *mut c_void
+        }
+    }
+}
+
 /// Cancel pending fence visibility waits cleanly during `end_title`.
 pub(in crate::hle::d3d12x) fn begin_fence_wait_shutdown() {
     FENCE_WAIT_SHUTDOWN.store(true, Ordering::Release);
+    let h = FENCE_WAIT_SHUTDOWN_EVENT.load(Ordering::Acquire);
+    if h != 0 {
+        unsafe {
+            windows_sys::Win32::System::Threading::SetEvent(h as *mut c_void);
+        }
+    }
     FENCE_DOWNLOADS_CV.notify_all();
+}
+
+/// Audit a post-wait release point (title event signal or blocking wait `S_OK` return). Increments
+/// `FENCE_WAIT_UNALIGNED_RELEASES` and logs an error if a non-device-removed wake occurred with
+/// `visible < target`. Returns `true` iff an unaligned release was detected.
+pub(in crate::hle::d3d12x) fn audit_fence_wait_release(
+    fence: usize,
+    target: u64,
+    visible: u64,
+    device_removed: bool,
+    woke_title: bool,
+) -> bool {
+    if woke_title && !device_removed && visible < target {
+        FENCE_WAIT_UNALIGNED_RELEASES.fetch_add(1, Ordering::Relaxed);
+        crate::xlog_error!(
+            "D3D12.X: fence wait released title with visible={visible} < target={target} (fence={fence:#x})"
+        );
+        return true;
+    }
+    false
+}
+
+/// Record that a title fence event was withheld after abnormal visibility wait termination.
+pub(in crate::hle::d3d12x) fn note_fence_wait_withheld_event() {
+    FENCE_WAIT_WITHHELD_EVENTS.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Record a fallback path when `RegisterWaitForSingleObject` / `CreateEventW` failed.
@@ -725,6 +821,7 @@ fn wait_safe_fence_value_once_with(
         return FenceVisibilityWait::Ready { visible: vis };
     }
     if cancelled() {
+        FENCE_WAIT_CANCELLED.fetch_add(1, Ordering::Relaxed);
         return FenceVisibilityWait::Cancelled { visible: vis };
     }
     if worker_stopped() {
@@ -742,7 +839,7 @@ fn wait_safe_fence_value_once_with(
 /// removed, the `ucl-fences` worker stops, or shutdown cancels the wait. Never wakes the title
 /// early while device and worker remain alive (`max_slices == None` in production).
 #[allow(clippy::too_many_arguments)]
-fn wait_safe_fence_value_slices_with(
+fn wait_safe_fence_value_slices_with_hook(
     key: usize,
     target: u64,
     slice: std::time::Duration,
@@ -751,6 +848,7 @@ fn wait_safe_fence_value_slices_with(
     mut device_removed: impl FnMut() -> bool,
     mut worker_stopped: impl FnMut() -> bool,
     mut cancelled: impl FnMut() -> bool,
+    mut on_slice_timeout: impl FnMut(usize),
 ) -> FenceVisibilityWait {
     let mut counted_intercept = false;
     let mut warned = false;
@@ -776,6 +874,7 @@ fn wait_safe_fence_value_slices_with(
                         slice,
                     );
                 }
+                on_slice_timeout(slices);
                 if max_slices.is_some_and(|limit| slices >= limit) {
                     return FenceVisibilityWait::TimedOut { visible };
                 }
@@ -783,6 +882,30 @@ fn wait_safe_fence_value_slices_with(
             terminal => return terminal,
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wait_safe_fence_value_slices_with(
+    key: usize,
+    target: u64,
+    slice: std::time::Duration,
+    max_slices: Option<usize>,
+    native_completed: impl FnMut() -> u64,
+    device_removed: impl FnMut() -> bool,
+    worker_stopped: impl FnMut() -> bool,
+    cancelled: impl FnMut() -> bool,
+) -> FenceVisibilityWait {
+    wait_safe_fence_value_slices_with_hook(
+        key,
+        target,
+        slice,
+        max_slices,
+        native_completed,
+        device_removed,
+        worker_stopped,
+        cancelled,
+        |_| {},
+    )
 }
 
 /// Block in bounded `slice` increments until `fence`'s visible `safe_fence_value` reaches at least
@@ -807,19 +930,60 @@ pub(in crate::hle::d3d12x) unsafe fn wait_safe_fence_value(
     )
 }
 
+fn fence_wait_telemetry_snapshot() -> [u64; 8] {
+    [
+        FENCE_WAIT_INTERCEPTED.load(Ordering::Relaxed),
+        FENCE_WAIT_UNALIGNED_RELEASES.load(Ordering::Relaxed),
+        FENCE_WAIT_WITHHELD_EVENTS.load(Ordering::Relaxed),
+        FENCE_WAIT_TIMEOUTS.load(Ordering::Relaxed),
+        FENCE_WAIT_DEVICE_REMOVED.load(Ordering::Relaxed),
+        FENCE_WAIT_WORKER_STOPPED.load(Ordering::Relaxed),
+        FENCE_WAIT_CANCELLED.load(Ordering::Relaxed),
+        FENCE_WAIT_WRAPPER_FALLBACKS.load(Ordering::Relaxed),
+    ]
+}
+
+fn format_fence_wait_telemetry(c: [u64; 8]) -> String {
+    format!(
+        "D3D12.X: fence wait visibility summary: intercepted={}, unaligned_releases={}, withheld_events={}, timeouts={}, device_removed={}, worker_stopped={}, cancelled={}, wrapper_fallbacks={}",
+        c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]
+    )
+}
+
+fn should_emit_periodic_fence_telemetry(last: &mut Option<[u64; 8]>, now: [u64; 8]) -> bool {
+    if *last == Some(now) {
+        false
+    } else {
+        *last = Some(now);
+        true
+    }
+}
+
 /// Log how many native fence completions arrived ahead of `safe_fence_value` (intercepted and
-/// held), any actual early title wakes (must stay 0), slice timeouts, removals, worker stops,
-/// and wrapper registration fallbacks.
-pub(in crate::hle::d3d12x) fn log_fence_wait_telemetry() {
-    let intercepted = FENCE_WAIT_INTERCEPTED.load(Ordering::Relaxed);
-    let early_wakes = FENCE_WAIT_EARLY_TITLE_WAKES.load(Ordering::Relaxed);
-    let timeouts = FENCE_WAIT_TIMEOUTS.load(Ordering::Relaxed);
-    let removed = FENCE_WAIT_DEVICE_REMOVED.load(Ordering::Relaxed);
-    let stopped = FENCE_WAIT_WORKER_STOPPED.load(Ordering::Relaxed);
-    let fallbacks = FENCE_WAIT_WRAPPER_FALLBACKS.load(Ordering::Relaxed);
-    crate::xlog_info!(
-        "D3D12.X: fence wait visibility summary: intercepted={intercepted}, early_wakes={early_wakes}, timeouts={timeouts}, device_removed={removed}, worker_stopped={stopped}, wrapper_fallbacks={fallbacks}"
-    );
+/// held), any post-wait unaligned releases caught by UCL's own release audit, withheld title
+/// events, slice timeouts, removals, worker stops, shutdown cancellations, and wrapper fallbacks.
+/// Lock-free (reads only atomics), safe to call on normal exit, `ExitProcess`, and `end_title`.
+pub(crate) fn log_fence_wait_telemetry() {
+    crate::xlog_info!("{}", format_fence_wait_telemetry(fence_wait_telemetry_snapshot()));
+}
+
+/// Periodic sampler called every 10 s: emits an initial zero baseline on the first tick even if
+/// all counters are 0, and re-emits whenever any counter changes.
+pub(crate) fn log_fence_wait_telemetry_periodic() {
+    static LAST: Mutex<Option<[u64; 8]>> = Mutex::new(None);
+    let now = fence_wait_telemetry_snapshot();
+    let emit = LAST
+        .try_lock()
+        .map(|mut last| should_emit_periodic_fence_telemetry(&mut last, now))
+        .unwrap_or(false);
+    if emit {
+        crate::xlog_info!("{}", format_fence_wait_telemetry(now));
+    }
+}
+
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn fence_wait_withheld_count_for_test() -> u64 {
+    FENCE_WAIT_WITHHELD_EVENTS.load(Ordering::Relaxed)
 }
 
 /// Poll pending title fences even when a title never requested a completed-value mirror.
@@ -849,7 +1013,7 @@ mod wait_visibility_tests {
         let _lock = WAIT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         const FENCE: usize = 0x7E57_F001;
         let before_intercepted = FENCE_WAIT_INTERCEPTED.load(Ordering::Relaxed);
-        let before_early = FENCE_WAIT_EARLY_TITLE_WAKES.load(Ordering::Relaxed);
+        let before_unaligned = FENCE_WAIT_UNALIGNED_RELEASES.load(Ordering::Relaxed);
         for serial in 1u64..=32 {
             // Seed safe watermark at `serial - 1` and hold `processing` on `FENCE` as if
             // `fence_x::poll_fence_downloads` is actively publishing a texture download batch.
@@ -896,9 +1060,9 @@ mod wait_visibility_tests {
             "intercepted counter must record hardware-ahead-of-visible waits"
         );
         assert_eq!(
-            FENCE_WAIT_EARLY_TITLE_WAKES.load(Ordering::Relaxed),
-            before_early,
-            "aligned waits must record zero early title wakes"
+            FENCE_WAIT_UNALIGNED_RELEASES.load(Ordering::Relaxed),
+            before_unaligned,
+            "aligned waits must record zero unaligned releases"
         );
         SAFE_FENCE_VALUES.lock().unwrap().remove(&FENCE);
     }
@@ -955,6 +1119,7 @@ mod wait_visibility_tests {
         let before_timeouts = FENCE_WAIT_TIMEOUTS.load(Ordering::Relaxed);
         let before_removed = FENCE_WAIT_DEVICE_REMOVED.load(Ordering::Relaxed);
         let before_stopped = FENCE_WAIT_WORKER_STOPPED.load(Ordering::Relaxed);
+        let before_cancelled = FENCE_WAIT_CANCELLED.load(Ordering::Relaxed);
 
         let removed = wait_safe_fence_value_slices_with(
             FENCE,
@@ -993,6 +1158,10 @@ mod wait_visibility_tests {
             || true,
         );
         assert_eq!(cancelled, FenceVisibilityWait::Cancelled { visible: 1 });
+        assert!(
+            FENCE_WAIT_CANCELLED.load(Ordering::Relaxed) >= before_cancelled + 1,
+            "cancelled wait must increment FENCE_WAIT_CANCELLED"
+        );
         assert_eq!(
             FENCE_WAIT_TIMEOUTS.load(Ordering::Relaxed),
             before_timeouts,
@@ -1000,15 +1169,27 @@ mod wait_visibility_tests {
         );
 
         // Multi-slice retry keeps waiting across a timed-out slice and succeeds once released.
+        // Synchronize on a test-private per-wait condvar triggered inside this wait's own
+        // slice-timeout branch so parallel tests and Windows' 15.6 ms timer tick cannot race it.
+        let slice_timed_out =
+            std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let releaser_sig = std::sync::Arc::clone(&slice_timed_out);
         let releaser = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(12));
+            let (lock, cvar) = &*releaser_sig;
+            let guard = lock.lock().unwrap();
+            let (guard, _) = cvar
+                .wait_timeout_while(guard, std::time::Duration::from_secs(2), |timed_out| !*timed_out)
+                .unwrap();
+            let observed = *guard;
+            drop(guard);
             let mut state = FENCE_DOWNLOADS.lock().unwrap();
             state.processing.remove(&FENCE);
             note_safe_value(&mut SAFE_FENCE_VALUES.lock().unwrap(), FENCE, 2);
             DOWNLOADS_PENDING.store(state.any_pending(), Ordering::Release);
             FENCE_DOWNLOADS_CV.notify_all();
+            observed
         });
-        let retried = wait_safe_fence_value_slices_with(
+        let retried = wait_safe_fence_value_slices_with_hook(
             FENCE,
             2,
             std::time::Duration::from_millis(4),
@@ -1017,13 +1198,97 @@ mod wait_visibility_tests {
             || false,
             || false,
             || false,
+            |_slices| {
+                let (lock, cvar) = &*slice_timed_out;
+                *lock.lock().unwrap() = true;
+                cvar.notify_all();
+            },
         );
-        releaser.join().unwrap();
+        assert!(
+            releaser.join().unwrap(),
+            "releaser hit 2s guard without observing a slice timeout on this wait"
+        );
         assert_eq!(retried, FenceVisibilityWait::Ready { visible: 2 });
         assert!(
             FENCE_WAIT_TIMEOUTS.load(Ordering::Relaxed) >= before_timeouts + 1,
             "multi-slice wait must record at least one slice timeout before succeeding"
         );
         SAFE_FENCE_VALUES.lock().unwrap().remove(&FENCE);
+    }
+
+    #[test]
+    fn positive_control_fence_wait_telemetry_counters_increment() {
+        let _lock = WAIT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let before_unaligned = FENCE_WAIT_UNALIGNED_RELEASES.load(Ordering::Relaxed);
+        let before_withheld = FENCE_WAIT_WITHHELD_EVENTS.load(Ordering::Relaxed);
+        let before_fallbacks = FENCE_WAIT_WRAPPER_FALLBACKS.load(Ordering::Relaxed);
+
+        // Aligned wake, device-removed wake, and withheld non-wake must NOT trip unaligned counter.
+        assert!(!audit_fence_wait_release(0x7E57_F004, 10, 10, false, true));
+        assert!(!audit_fence_wait_release(0x7E57_F004, 10, u64::MAX, true, true));
+        assert!(!audit_fence_wait_release(0x7E57_F004, 10, 9, false, false));
+        assert_eq!(FENCE_WAIT_UNALIGNED_RELEASES.load(Ordering::Relaxed), before_unaligned);
+
+        // Deliberate unaligned release (woke title with visible < target while device healthy) MUST move counter.
+        assert!(audit_fence_wait_release(0x7E57_F004, 10, 9, false, true));
+        assert_eq!(FENCE_WAIT_UNALIGNED_RELEASES.load(Ordering::Relaxed), before_unaligned + 1);
+
+        // Positive controls for withheld events and wrapper fallback counters.
+        note_fence_wait_withheld_event();
+        assert_eq!(FENCE_WAIT_WITHHELD_EVENTS.load(Ordering::Relaxed), before_withheld + 1);
+
+        note_fence_wait_wrapper_fallback();
+        assert_eq!(FENCE_WAIT_WRAPPER_FALLBACKS.load(Ordering::Relaxed), before_fallbacks + 1);
+    }
+
+    #[test]
+    fn audit_uses_decision_visible_even_if_safe_value_advances_afterward() {
+        let _lock = WAIT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        const FENCE: usize = 0x7E57_F005;
+        let before_unaligned = FENCE_WAIT_UNALIGNED_RELEASES.load(Ordering::Relaxed);
+        {
+            SAFE_FENCE_VALUES.lock().unwrap().insert(FENCE, 9);
+            let mut state = FENCE_DOWNLOADS.lock().unwrap();
+            assert!(state.processing.insert(FENCE));
+            DOWNLOADS_PENDING.store(true, Ordering::Release);
+        }
+        // Snapshot the watermark seen at the release decision before concurrent progress.
+        let decision_visible = safe_fence_value(FENCE, 10);
+        assert_eq!(decision_visible, 9);
+
+        // Concurrent worker advances visibility to target=10 BEFORE the audit runs.
+        {
+            let mut state = FENCE_DOWNLOADS.lock().unwrap();
+            state.processing.remove(&FENCE);
+            note_safe_value(&mut SAFE_FENCE_VALUES.lock().unwrap(), FENCE, 10);
+            DOWNLOADS_PENDING.store(state.any_pending(), Ordering::Release);
+        }
+        assert_eq!(safe_fence_value(FENCE, 10), 10);
+
+        // Auditing the decision-time `visible` (9) must still count the unaligned release even
+        // though live `safe_fence_value` has already caught up to 10.
+        assert!(audit_fence_wait_release(FENCE, 10, decision_visible, false, true));
+        assert_eq!(FENCE_WAIT_UNALIGNED_RELEASES.load(Ordering::Relaxed), before_unaligned + 1);
+        SAFE_FENCE_VALUES.lock().unwrap().remove(&FENCE);
+    }
+
+    #[test]
+    fn periodic_fence_telemetry_emits_initial_zero_baseline_and_updates_on_change() {
+        let mut last = None;
+        let zeros = [0u64; 8];
+        // First tick MUST emit an explicit zero baseline even when all counters are 0.
+        assert!(should_emit_periodic_fence_telemetry(&mut last, zeros));
+        // Unchanged second tick suppresses duplicate noise.
+        assert!(!should_emit_periodic_fence_telemetry(&mut last, zeros));
+        // Any counter movement triggers a fresh emission.
+        let mut moved = zeros;
+        moved[0] = 1;
+        assert!(should_emit_periodic_fence_telemetry(&mut last, moved));
+        assert!(!should_emit_periodic_fence_telemetry(&mut last, moved));
+        let line = format_fence_wait_telemetry(moved);
+        assert!(line.contains("intercepted=1"));
+        assert!(line.contains("unaligned_releases=0"));
+        assert!(line.contains("withheld_events=0"));
+        assert!(line.contains("wrapper_fallbacks=0"));
     }
 }

@@ -171,6 +171,8 @@ unsafe extern "system" fn hk_nt_terminate_process(h: isize, status: i32) -> i32 
         }
         driver_exceptions::log_report("the end", true);
         crate::hle::d3d12x::memory_trace::log_least("the end");
+        crate::hle::d3d12x::title_textures::log_fence_wait_telemetry();
+        crate::hle::d3d12x::bind::log_slicer_va_summary(true);
         crate::log::flush();
         crate::hle::d3d12x::pso_async::flush_used_bounded(std::time::Duration::from_millis(100));
         crate::hle::d3d12x::real::flush_indirect_split_records(std::time::Duration::from_millis(100));

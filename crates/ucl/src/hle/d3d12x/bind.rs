@@ -2058,6 +2058,7 @@ pub(super) use indirect_executes::{
     buf_ref_of, classify_indirect_address, execute_indirect, execute_indirect_retained,
     note_dispatch_chain_indirect, note_pc_execute_indirect,
 };
+pub(crate) use indirect_executes::log_slicer_va_summary;
 
 /// A DrawInstanced of the console's rect list (three corners of each rectangle, the fourth
 /// implied) as two triangles a rectangle; false: not a rect list, or one this cannot expand
