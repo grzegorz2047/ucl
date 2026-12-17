@@ -6182,5 +6182,87 @@ mod norm_decode_tests {
             assert_eq!(got_r8_mt, want_r8, "MTBUF 8_8_8_8_UNORM mismatch at off={off}");
             assert_eq!(got_r8_dyn, want_r8, "dynamic MUBUF 8_8_8_8_UNORM mismatch at off={off}");
         }
+
+        // 3. Bit-exact GPU parity of `fmt_pack_rgba8_unorm` (fmt=56 fast path) against forced
+        //    generic `fmt_pack` + `st_bytes` (fmt=14 `8_8_UNORM`, 2x 8-bit UNORM channels, both
+        //    MTBUF and dynamic MUBUF generic fallback) on edge-case IEEE floats: NaN (quiet/
+        //    payload/negative), <0, -0.0, +0.0, subnormal, 0.5/255 RNE ties (0.5, 1.5, 2.5,
+        //    3.5, 254.5), >1.0, +inf, and -inf.
+        let k_mt_rg8_generic = kernel::translate_compute(&build_dyn_fmt(Some(14)), opts_1win, &cs).expect("mt rg8 generic");
+        validate::validate(&k_mt_rg8_generic.dxil).expect("validate mt rg8 generic");
+        if recomp::dxc::location().is_ok() {
+            let dis_gen = validate::disassemble(&k_mubuf_dyn.dxil).expect("disasm mubuf dyn");
+            assert!(
+                dis_gen.contains("@dx.op.legacyF32ToF16("),
+                "dynamic MUBUF must include the forced generic fmt_pack slow path for fmt=14:\n{dis_gen}"
+            );
+        }
+        let edges: [u32; 16] = [
+            f32::NAN.to_bits(),
+            0x7FC1_2345, // quiet NaN with payload
+            0xFFC0_0001, // negative quiet NaN
+            (-1.0f32).to_bits(),
+            (-0.0f32).to_bits(),
+            0.0f32.to_bits(),
+            1e-40f32.to_bits(),
+            (0.5f32 / 255.0).to_bits(),
+            (1.5f32 / 255.0).to_bits(),
+            (2.5f32 / 255.0).to_bits(),
+            (3.5f32 / 255.0).to_bits(),
+            (254.5f32 / 255.0).to_bits(),
+            1.0f32.to_bits(),
+            1.5f32.to_bits(),
+            f32::INFINITY.to_bits(),
+            f32::NEG_INFINITY.to_bits(),
+        ];
+        // Pack all 16 edge values across lanes 0..7 (each lane tests 2 pairs: (x,y) and (z,w))
+        let mut edge_mem = vec![0xA5A5_5A5Au32; 512];
+        for lane in 0..8usize {
+            let i0 = (lane * 2) % edges.len();
+            let i1 = (lane * 2 + 1) % edges.len();
+            edge_mem[256 + lane * 4] = edges[i0];
+            edge_mem[256 + lane * 4 + 1] = edges[i1];
+            edge_mem[256 + lane * 4 + 2] = edges[(i0 + 4) % edges.len()];
+            edge_mem[256 + lane * 4 + 3] = edges[(i1 + 4) % edges.len()];
+        }
+        let mut io_edge = [0u32; KERNEL_SGPRS];
+        io_edge[0] = 0;
+        io_edge[1] = 0;
+        io_edge[2] = 24 * 8;
+        io_edge[3] = 4 | (5 << 3) | (6 << 6) | (7 << 9) | (56 << 12);
+        io_edge[4] = 0; // aligned fast path
+        let out_fast_mt = runner::dispatch(&k_mt_rgba8.dxil, [1, 1, 1], &io_edge, &edge_mem).unwrap();
+        let out_fast_dyn = runner::dispatch(&k_mubuf_dyn.dxil, [1, 1, 1], &io_edge, &edge_mem).unwrap();
+        io_edge[3] = 4 | (5 << 3) | (6 << 6) | (7 << 9) | (14 << 12);
+        let out_slow_mt = runner::dispatch(&k_mt_rg8_generic.dxil, [1, 1, 1], &io_edge, &edge_mem).unwrap();
+        let out_slow_dyn = runner::dispatch(&k_mubuf_dyn.dxil, [1, 1, 1], &io_edge, &edge_mem).unwrap();
+        let b_fast_mt: Vec<u8> = out_fast_mt[..256].iter().flat_map(|w| w.to_le_bytes()).collect();
+        let b_fast_dyn: Vec<u8> = out_fast_dyn[..256].iter().flat_map(|w| w.to_le_bytes()).collect();
+        let b_slow_mt: Vec<u8> = out_slow_mt[..256].iter().flat_map(|w| w.to_le_bytes()).collect();
+        let b_slow_dyn: Vec<u8> = out_slow_dyn[..256].iter().flat_map(|w| w.to_le_bytes()).collect();
+        assert_eq!(b_fast_mt, b_fast_dyn, "MTBUF vs dynamic MUBUF rgba8_unorm edge-case mismatch");
+        assert_eq!(b_slow_mt, b_slow_dyn, "MTBUF vs dynamic MUBUF generic 8_8_UNORM mismatch");
+        for lane in 0..8usize {
+            let pos = lane * 24;
+            // Channels 0 and 1 must match forced generic fmt_pack (fmt=14) bit-for-bit!
+            assert_eq!(
+                &b_fast_mt[pos..pos + 2],
+                &b_slow_dyn[pos..pos + 2],
+                "fast rgba8_unorm vs forced generic fmt_pack mismatch on lane {lane} (bits={:#x}, {:#x})",
+                edge_mem[256 + lane * 4],
+                edge_mem[256 + lane * 4 + 1]
+            );
+            // Also verify exact IEEE RNE expectations for all 4 channels (NaN -> 0, ties -> even).
+            for c in 0..4usize {
+                let f = f32::from_bits(edge_mem[256 + lane * 4 + c]);
+                let want = if f.is_nan() { 0 } else { (f.clamp(0.0, 1.0) * 255.0).round_ties_even() as u8 };
+                assert_eq!(
+                    b_fast_mt[pos + c],
+                    want,
+                    "rgba8_unorm IEEE RNE edge mismatch lane={lane} ch={c} bits={:#x}",
+                    edge_mem[256 + lane * 4 + c]
+                );
+            }
+        }
     }
 }

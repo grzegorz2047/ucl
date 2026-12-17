@@ -1315,7 +1315,7 @@ pub(in crate::hle::d3d12x) unsafe fn on_set_pipeline_state(list: *mut c_void, ps
             s.bindings.native_bias_epoch = cur_epoch;
             s.bindings.depth_clip_enable = None;
             s.bindings.draws_since_bias_set = 0;
-            s.bindings.cleared_bias_on_pso_switch = old_bias.is_some();
+            s.bindings.cleared_bias_on_pso_switch |= old_bias.is_some();
             old_bias.map(|b| (old_pso, b, draws_used))
         });
         if !static_bias.is_zero() {
@@ -1691,6 +1691,7 @@ pub unsafe extern "system" fn set_predication_buffer_x(this: *mut c_void, desc: 
 /// Diagnostic counter for `RSSetDepthBiasX` calls requesting `DepthClipEnable = 0` (arg 5),
 /// which PC `ID3D12GraphicsCommandList9::RSSetDepthBias` cannot toggle dynamically.
 static DEPTH_CLIP_DISABLE_REQUESTS: AtomicU64 = AtomicU64::new(0);
+static DRAWS_AFTER_PSO_CLEARED_BIAS: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(test)]
 fn depth_clip_disable_requests_for_test() -> u64 {
@@ -1926,7 +1927,6 @@ pub(in crate::hle::d3d12x) unsafe fn prepare_draw(list: *mut c_void) {
         .flatten();
     if draw_after_cleared_pso != 0 {
         if let Some((true, sb)) = device_x::base_depth_bias_info(draw_after_cleared_pso) {
-            static DRAWS_AFTER_PSO_CLEARED_BIAS: AtomicU64 = AtomicU64::new(0);
             let n = DRAWS_AFTER_PSO_CLEARED_BIAS.fetch_add(1, Ordering::Relaxed) + 1;
             if n <= 8 || n.is_power_of_two() {
                 crate::xlog_info!(
@@ -2618,23 +2618,39 @@ mod h2_depth_bias_tests {
             );
 
             // 2. Guest SetPipelineState to pso_b clears the prior PSO's RSSetDepthBiasX override
-            //    back to pso_b's baked static bias (ZERO), so a subsequent draw does NOT leak -2.0.
+            //    back to pso_b's baked static bias (ZERO), and binding a third PSO (pso_c) without
+            //    a new RSSetDepthBiasX MUST preserve `cleared_bias_on_pso_switch` until the draw
+            //    (A(bias) -> B -> C -> draw).
+            let pso_c = 0x0000_7357_B1A5_0033usize;
+            device_x::note_dynamic_depth_bias_pso(pso_c, DepthBias::ZERO);
             real::native_set_pipeline_state(list_ptr, pso_b);
             on_set_pipeline_state(list_ptr, pso_b);
-            prepare_draw(list_ptr);
+            real::native_set_pipeline_state(list_ptr, pso_c);
+            on_set_pipeline_state(list_ptr, pso_c);
             LISTS
                 .with_if_present(list_key, |s| {
                     assert_eq!(s.depth_bias, None);
                     assert_eq!(s.native_bias, DepthBias::ZERO);
+                    assert!(
+                        s.bindings.cleared_bias_on_pso_switch,
+                        "second PSO switch C must preserve cleared_bias_on_pso_switch from A(bias) -> B"
+                    );
                 })
                 .unwrap();
+            let before_draws_after_clear = DRAWS_AFTER_PSO_CLEARED_BIAS.load(Ordering::Relaxed);
+            prepare_draw(list_ptr);
+            assert!(
+                DRAWS_AFTER_PSO_CLEARED_BIAS.load(Ordering::Relaxed) > before_draws_after_clear,
+                "A(bias) -> B -> C -> draw must be counted by DRAWS_AFTER_PSO_CLEARED_BIAS"
+            );
             assert_eq!(
                 log.lock().unwrap().len(),
                 2,
-                "guest SetPipelineState must clear prior PSO override instead of leaking -2.0 onto pso_b"
+                "guest SetPipelineState must clear prior PSO override instead of leaking -2.0 onto pso_b/pso_c"
             );
-            assert_eq!(fake.pso_calls.load(Ordering::Relaxed), 2);
+            assert_eq!(fake.pso_calls.load(Ordering::Relaxed), 3);
             assert_eq!(fake.ei_calls.load(Ordering::Relaxed), 2);
+            device_x::forget_base(pso_c);
         }
 
         device_x::forget_base(pso_a);

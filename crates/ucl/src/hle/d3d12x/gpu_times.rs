@@ -844,6 +844,8 @@ struct FrameSum {
     compute_calls: u64,
     compute_ns: u64,
     compute_span: Option<u64>,
+    /// True cross-queue overlap (intersection of merged direct and compute intervals on a common clock).
+    cross_queue_overlap: Option<u64>,
     unmeasured: u64,
     dropped: u64,
     /// stamps not written by the time the report read them, and written out of order
@@ -896,6 +898,44 @@ fn queue_label(direct_calls: u64, compute_calls: u64) -> &'static str {
     }
 }
 
+/// Merge overlapping or adjacent half-open `[start, end)` tick intervals.
+fn merge_intervals(mut iv: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    iv.retain(|&(a, b)| b > a);
+    if iv.len() <= 1 {
+        return iv;
+    }
+    iv.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(iv.len());
+    for (a, b) in iv {
+        if let Some(last) = merged.last_mut() {
+            if a <= last.1 {
+                last.1 = last.1.max(b);
+                continue;
+            }
+        }
+        merged.push((a, b));
+    }
+    merged
+}
+
+/// Total intersecting tick duration between two sorted, merged half-open interval lists.
+fn intersect_intervals_ticks(a: &[(u64, u64)], b: &[(u64, u64)]) -> u64 {
+    let (mut i, mut j, mut total) = (0usize, 0usize, 0u64);
+    while i < a.len() && j < b.len() {
+        let lo = a[i].0.max(b[j].0);
+        let hi = a[i].1.min(b[j].1);
+        if hi > lo {
+            total = total.saturating_add(hi - lo);
+        }
+        if a[i].1 < b[j].1 {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    total
+}
+
 /// The programs' totals over all `frames`, and each frame's sums.
 fn summarize(frames: &[FrameRead]) -> (HashMap<Program, Total>, Vec<FrameSum>) {
     let mut totals: HashMap<Program, Total> = HashMap::new();
@@ -906,6 +946,8 @@ fn summarize(frames: &[FrameRead]) -> (HashMap<Program, Total>, Vec<FrameSum>) {
         let (mut lo, mut hi) = (u64::MAX, 0u64);
         let (mut direct_clock, mut direct_one_clock, mut d_lo, mut d_hi) = (None::<u64>, true, u64::MAX, 0u64);
         let (mut compute_clock, mut compute_one_clock, mut c_lo, mut c_hi) = (None::<u64>, true, u64::MAX, 0u64);
+        let mut direct_iv: Vec<(u64, u64)> = Vec::new();
+        let mut compute_iv: Vec<(u64, u64)> = Vec::new();
         for sub in &f.submits {
             s.bare += sub.bare;
             let is_direct = sub.ty == D3D12_COMMAND_LIST_TYPE_DIRECT;
@@ -951,9 +993,11 @@ fn summarize(frames: &[FrameRead]) -> (HashMap<Program, Total>, Vec<FrameSum>) {
                 total.samples.push(t);
                 if is_direct {
                     (d_lo, d_hi) = (d_lo.min(start), d_hi.max(end));
+                    direct_iv.push((start, end));
                     total.direct_calls += 1;
                 } else if is_compute {
                     (c_lo, c_hi) = (c_lo.min(start), c_hi.max(end));
+                    compute_iv.push((start, end));
                     total.compute_calls += 1;
                 }
                 if t >= total.max {
@@ -972,7 +1016,14 @@ fn summarize(frames: &[FrameRead]) -> (HashMap<Program, Total>, Vec<FrameSum>) {
             s.submits.push((sub.ty.0, sub.lists, calls, ns));
         }
         if one_clock && hi > lo {
+            let hz = f.submits.first().map_or(0, |sub| sub.hz);
             s.span = f.submits.first().map(|sub| ticks_ns(hi - lo, sub.hz));
+            if hz != 0 {
+                let d_merged = merge_intervals(direct_iv);
+                let c_merged = merge_intervals(compute_iv);
+                let ov_ticks = intersect_intervals_ticks(&d_merged, &c_merged);
+                s.cross_queue_overlap = Some(ticks_ns(ov_ticks, hz));
+            }
         }
         if direct_one_clock && d_hi > d_lo {
             s.direct_span = direct_clock.map(|hz| ticks_ns(d_hi - d_lo, hz));
@@ -1089,7 +1140,6 @@ fn lines_with_mode(
             s.dropped,
             s.bare
         ));
-        let overlap = s.span.map(|sp| (s.direct_ns + s.compute_ns).saturating_sub(sp));
         out.push(format!(
             "frame ending at present {}: queues: direct {:.2} ms ({} calls, span {}), compute {:.2} ms ({} calls, span {}), cross-queue overlap {}",
             s.present,
@@ -1099,7 +1149,7 @@ fn lines_with_mode(
             ms(s.compute_ns),
             s.compute_calls,
             fmt_span(s.compute_span),
-            fmt_span(overlap),
+            fmt_span(s.cross_queue_overlap),
         ));
         let subs: Vec<String> = s.submits.iter().enumerate().map(|(k, &(ty, lists, calls, ns))| format!("#{k} {} {lists} lists {calls} calls {:.3} ms", queue_name(ty), ms(ns))).collect();
         out.push(format!("frame ending at present {}: {} submit(s): {}", s.present, subs.len(), subs.join(" | ")));

@@ -979,23 +979,18 @@ fn on() -> bool {
 }
 
 /// The title's bytes behind GPU address `va` (its CPU view), false when any cannot be read (a
-/// page not committed, or decommitted while read: the kernel's copy fails, nothing faults).
+/// page not committed, protected `PAGE_NOACCESS`/`PAGE_GUARD`, or decommitted while read: the
+/// kernel's copy fails, nothing faults).
 ///
-/// Fast-paths committed coherent UMA windows (always mapped `PAGE_READWRITE` for the lifetime of
-/// `Uma`, never GPU views or lazy-uncommitted) via direct host pointer copy, bypassing both the
-/// `kernelx::mirrors::STATE` lock and the `ReadProcessMemory` kernel syscall.
+/// Fast-paths committed coherent UMA windows by bypassing `kernelx::mirrors::STATE` (committed
+/// windows are never GPU views), while still reading through `dstorage::read_own` so a guest
+/// `VirtualProtect(PAGE_NOACCESS|PAGE_GUARD)` on any page fails closed instead of faulting.
 fn read_title(va: u64, out: &mut [u8]) -> bool {
     let is_view = view_want::is_view(va);
     if !out.is_empty() && !is_view {
         if let (Ok(at), Some(u)) = (usize::try_from(va), crate::gpu::uma::existing()) {
             if u.in_committed_window(at, out.len()) {
-                // SAFETY: `in_committed_window` verified `[at, at + out.len())` lies wholly within
-                // a committed coherent UMA window (always readable, never decommitted while `Uma`
-                // lives) and is disjoint from the caller's scratch buffer `out`.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(at as *const u8, out.as_mut_ptr(), out.len());
-                }
-                return true;
+                return unsafe { crate::hle::dstorage::read_own(at, out.as_mut_ptr(), out.len()) };
             }
         }
     }
@@ -1010,7 +1005,9 @@ fn read_title(va: u64, out: &mut [u8]) -> bool {
 }
 
 /// Whole-64 KiB-tile read fast path for `bvh::walk_scene_tiled`:
-/// - committed coherent UMA -> direct host copy (`TileRead::Whole`, 0 locks, 0 syscalls),
+/// - committed coherent UMA -> `dstorage::read_own` directly on the coherent address (bypasses
+///   `mirrors::STATE`, returns `TileRead::Whole` on success or `TileRead::Partial` if a sibling
+///   4 KiB page was marked `PAGE_NOACCESS`/`PAGE_GUARD` via `VirtualProtect`),
 /// - unmapped `PAGE_NOACCESS` GPU-view tile (`cpu == tile_va`) -> `TileRead::Unreadable` (0 syscalls,
 ///   negative-cached for the whole 64 KiB tile),
 /// - mapped GPU-view or sparse/plain tile -> `read_own` (`Whole` or `Partial`).
@@ -1019,11 +1016,11 @@ fn read_title_tile(tile_va: u64, out: &mut [u8]) -> bvh::TileRead {
     if !out.is_empty() && !is_view {
         if let (Ok(at), Some(u)) = (usize::try_from(tile_va), crate::gpu::uma::existing()) {
             if u.in_committed_window(at, out.len()) {
-                // SAFETY: same committed coherent UMA invariant as `read_title`.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(at as *const u8, out.as_mut_ptr(), out.len());
-                }
-                return bvh::TileRead::Whole;
+                return if unsafe { crate::hle::dstorage::read_own(at, out.as_mut_ptr(), out.len()) } {
+                    bvh::TileRead::Whole
+                } else {
+                    bvh::TileRead::Partial
+                };
             }
         }
     }
@@ -4825,5 +4822,54 @@ mod bg_walk_tests {
         assert!(parity.valid && parity.stale_reason == "none");
         assert_eq!(parity.blases.len(), 1);
         assert_eq!(parity.blases[0].rel_tiles, vec![(PREV_TILE.wrapping_sub(BLAS_VA), 2 * TILE)]);
+    }
+
+    #[test]
+    fn unreadable_sibling_4k_page_falls_back_to_partial_without_fault() {
+        use windows_sys::Win32::System::Memory::{
+            VirtualAlloc, VirtualFree, VirtualProtect, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE,
+            PAGE_NOACCESS, PAGE_READWRITE,
+        };
+
+        // Allocate a real 64 KiB tile and mark the second 4 KiB sibling page PAGE_NOACCESS.
+        // Reading the tile via `read_title_tile` (`read_own`) must return `Partial` without
+        // faulting, walk the valid BVH header + root on page 0 cleanly, and report unreadable
+        // cleanly if a child points into the protected sibling page.
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null(), TILE as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            assert!(!base.is_null(), "VirtualAlloc 64 KiB tile failed");
+            let tile_va = base as usize as u64;
+            let mem = std::slice::from_raw_parts_mut(base as *mut u8, TILE as usize);
+            let root = (bvh::HEADER_BYTES / 8) as u32 | bvh::BOX32;
+            let good_inst_off = bvh::HEADER_BYTES + 128;
+            let good_inst_id = (good_inst_off / 8) as u32 | bvh::INSTANCE;
+            let bad_inst_off = 0x1000usize; // sits on sibling 4 KiB page 1
+            let bad_inst_id = (bad_inst_off / 8) as u32 | bvh::INSTANCE;
+            put_u32(mem, bvh::ROOT_AT, &[root]);
+            put_u32(mem, bvh::HEADER_BYTES, &[good_inst_id, bad_inst_id, bvh::INVALID, bvh::INVALID]);
+            // good_inst_off has zero BLAS addr (skipped cleanly); bad_inst_off sits on PAGE_NOACCESS page 1.
+
+            let mut old = 0u32;
+            let ok = VirtualProtect((base as usize + 0x1000) as *const std::ffi::c_void, 0x1000, PAGE_NOACCESS, &mut old);
+            assert_ne!(ok, 0, "VirtualProtect(PAGE_NOACCESS) failed");
+
+            let mut scratch = vec![0u8; TILE as usize];
+            assert_eq!(read_title_tile(tile_va, &mut scratch), bvh::TileRead::Partial);
+
+            let mut read_sub = |a: u64, out: &mut [u8]| read_title(a, out);
+            let mut read_tile = |a: u64, out: &mut [u8]| read_title_tile(a, out);
+            let scene = bvh::walk_scene_tiled(
+                &mut read_tile,
+                &mut read_sub,
+                tile_va,
+                &bvh::Limits::default(),
+                &mut |_| true,
+            );
+            assert_eq!(scene.top.cut, Some("node unreadable"));
+            assert_eq!(scene.top.nodes, 2, "root box + readable sibling instance on page 0 must walk cleanly");
+            assert!(scene.stats.unreadable_reads >= 1);
+
+            VirtualFree(base, 0, MEM_RELEASE);
+        }
     }
 }

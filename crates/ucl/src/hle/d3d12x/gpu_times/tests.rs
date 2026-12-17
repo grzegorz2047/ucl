@@ -210,6 +210,64 @@ fn per_queue_totals_overlap_and_percentiles_are_reported() {
 }
 
 #[test]
+fn cross_queue_overlap_intersects_merged_intervals_for_disconnected_direct_calls() {
+    // Direct runs [1, 3] and [9, 11] ms while compute runs [1, 3] ms:
+    // summed calls (6 ms) - first-to-last span (10 ms) would falsely report 0 ms,
+    // whereas merged-interval intersection reports the true 2.00 ms overlap.
+    let hz = 1_000_000_000;
+    let d = op(Kind::Graphics, 0x10, [3, 1, 1]);
+    let c = op(Kind::Compute, 0x20, [1, 1, 1]);
+    let frame = FrameRead {
+        present: 42,
+        wall: Duration::from_millis(12),
+        unmeasured: 0,
+        dropped: 0,
+        submits: vec![
+            SubmitRead {
+                ty: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                hz,
+                lists: 1,
+                bare: 0,
+                calls: vec![
+                    (d, 1_000_000, 3_000_000),
+                    (d, 9_000_000, 11_000_000),
+                ],
+            },
+            SubmitRead {
+                ty: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                hz,
+                lists: 1,
+                bare: 0,
+                calls: vec![(c, 1_000_000, 3_000_000)],
+            },
+        ],
+    };
+    let frames = [frame];
+    let (_, sums) = summarize(&frames);
+    assert_eq!(sums[0].span, Some(10_000_000));
+    assert_eq!(sums[0].cross_queue_overlap, Some(2_000_000));
+    let out = lines(&frames, &Config { frames: 1, after: Duration::ZERO }, false, 1 << 16, &|_| None);
+    assert!(
+        out.iter().any(|l| l.contains("cross-queue overlap 2.00 ms")),
+        "expected true 2.00 ms interval intersection overlap:\n{out:#?}"
+    );
+
+    // Different queue clocks must report n/a instead of comparing uncalibrated ticks.
+    let diff_clock = FrameRead {
+        present: 43,
+        wall: Duration::from_millis(12),
+        unmeasured: 0,
+        dropped: 0,
+        submits: vec![
+            SubmitRead { ty: D3D12_COMMAND_LIST_TYPE_DIRECT, hz: 1_000_000_000, lists: 1, bare: 0, calls: vec![(d, 1_000_000, 3_000_000)] },
+            SubmitRead { ty: D3D12_COMMAND_LIST_TYPE_COMPUTE, hz: 500_000_000, lists: 1, bare: 0, calls: vec![(c, 500_000, 1_500_000)] },
+        ],
+    };
+    let (_, sums_diff) = summarize(&[diff_clock]);
+    assert_eq!(sums_diff[0].cross_queue_overlap, None);
+}
+
+#[test]
 fn compute_split_reports_per_queue_totals_and_percentiles() {
     let p_direct = Program { kind: Kind::Compute, a: 0x101, b: 0, pso: 0 };
     let p_async = Program { kind: Kind::Compute, a: 0x202, b: 0, pso: 0 };
