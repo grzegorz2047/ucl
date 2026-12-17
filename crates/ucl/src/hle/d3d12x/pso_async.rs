@@ -413,6 +413,10 @@ struct Build {
     queued: Mutex<Option<JobHandle>>,
     /// Monotonic token of the handle currently stored in `queued` (0 = none), updated under `queued`.
     queued_token: AtomicU64,
+    /// True when the handle currently stored in `queued` was admitted as required/foreground work
+    /// (holding an `Exec` ticket from enqueue or a `Promoted` ticket from pre-cutoff promotion).
+    /// Updated under `queued`; cleared whenever `queued` is cleared or cancelled.
+    queued_required: AtomicBool,
     /// Required-build ticket armed when a queued/mid-pop job is promoted to foreground/blocking
     /// demand; cleared under `queued` when the matching job finishes, cancels, pauses, or defers.
     queued_ticket: Mutex<Option<(u64, RequiredBuildTicket)>>,
@@ -1132,6 +1136,7 @@ impl Build {
             demand: Default::default(),
             queued: Mutex::new(None),
             queued_token: AtomicU64::new(0),
+            queued_required: AtomicBool::new(false),
             queued_ticket: Mutex::new(None),
             helpers: Default::default(),
             record: 0,
@@ -1290,6 +1295,7 @@ impl Build {
     /// required-build ticket while the caller holds `self.queued`.
     fn clear_queued_slot(&self, queued: &mut Option<JobHandle>) -> Option<JobHandle> {
         self.queued_token.store(0, Ordering::Release);
+        self.queued_required.store(false, Ordering::Release);
         let dropped_ticket = self
             .queued_ticket
             .lock()
@@ -1310,6 +1316,7 @@ impl Build {
             let mut queued = self.queued.lock().unwrap_or_else(|e| e.into_inner());
             if self.queued_token.load(Ordering::Acquire) == token {
                 self.queued_token.store(0, Ordering::Release);
+                self.queued_required.store(false, Ordering::Release);
                 queued.take();
                 self.queued_ticket
                     .lock()
@@ -1323,20 +1330,56 @@ impl Build {
     }
 
     fn promote(&self, priority: Priority) {
-        let queued = self.queued.lock().unwrap();
-        if let Some(job) = queued.as_ref() {
-            if priority >= Priority::BoundSoon {
-                let token = self.queued_token.load(Ordering::Acquire);
-                let ticket = acquire_required_ticket();
-                let promoted = job.promote(priority);
-                if token != 0 && (promoted || job.status() == JobStatus::Running) {
-                    let mut slot = self.queued_ticket.lock().unwrap_or_else(|e| e.into_inner());
-                    if slot.as_ref().is_none_or(|(t, _)| *t != token) {
-                        *slot = Some((token, ticket));
-                    }
-                }
-            } else {
+        let mut queued = self.queued.lock().unwrap();
+        if queued.is_none() {
+            return;
+        }
+        if priority < Priority::BoundSoon {
+            if let Some(job) = queued.as_ref() {
                 let _ = job.promote(priority);
+            }
+            return;
+        }
+        if self.queued_required.load(Ordering::Acquire) {
+            // Already admitted as foreground/required work (already holds its enqueue or
+            // prior promotion ticket): allow priority escalation even during warm cutoff
+            // without acquiring a duplicate second ticket.
+            if let Some(job) = queued.as_ref() {
+                let _ = job.promote(priority);
+            }
+            return;
+        }
+        if is_warm_cutoff() {
+            // Sealed under warm-mode cutoff: never upgrade an unstarted speculative/preload
+            // job into new foreground work; cancel it if still queued, or let an already
+            // running job finish cleanly.
+            if queued.as_ref().is_some_and(JobHandle::cancel) {
+                let _ = self.clear_queued_slot(&mut queued);
+                let _ = self.note_paused_queued();
+                self.sent.store(false, Ordering::SeqCst);
+            }
+            return;
+        }
+        let token = self.queued_token.load(Ordering::Acquire);
+        let ticket = acquire_promoted_ticket();
+        if is_warm_cutoff() {
+            // Dekker re-check: `acquire_promoted_ticket()` incremented tickets (`SeqCst`)
+            // before checking `WARM_CUTOFF` (`SeqCst`), closing any promotion/idle race.
+            if queued.as_ref().is_some_and(JobHandle::cancel) {
+                let _ = self.clear_queued_slot(&mut queued);
+                let _ = self.note_paused_queued();
+                self.sent.store(false, Ordering::SeqCst);
+            }
+            return;
+        }
+        let active = queued
+            .as_ref()
+            .is_some_and(|job| job.promote(priority) || job.status() == JobStatus::Running);
+        if token != 0 && active {
+            self.queued_required.store(true, Ordering::Release);
+            let mut slot = self.queued_ticket.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.as_ref().is_none_or(|(t, _)| *t != token) {
+                *slot = Some((token, ticket));
             }
         }
     }
@@ -1344,6 +1387,7 @@ impl Build {
     fn cancel_queued(&self) {
         let mut queued = self.queued.lock().unwrap();
         self.queued_token.store(0, Ordering::Release);
+        self.queued_required.store(false, Ordering::Release);
         let dropped_ticket = self
             .queued_ticket
             .lock()
@@ -1383,7 +1427,9 @@ impl Build {
     /// memory pressure, `promote` synchronizes with `self.queued` and we immediately re-schedule
     /// it on the normal workers so a blocking waiter can never strand on a paused preload.
     fn wanted_now(self: &Arc<Self>, priority: Priority) {
-        let _ = start_normal_workers();
+        if !is_warm_cutoff() {
+            let _ = start_normal_workers();
+        }
         self.promote(priority);
         if self.paused_preload.swap(false, Ordering::AcqRel)
             && !self.completed.load(Ordering::Acquire)
@@ -2438,6 +2484,9 @@ fn resolve_pending(p: &Pending, pso: usize) -> usize {
             // backlog's lane, as `resolve_spared` sends it: a bind no longer waits for a compute
             // pipeline, its dispatch does)
             let stand = p.stand(pso);
+            if is_warm_cutoff() {
+                return stand;
+            }
             if p.is_spared_now() {
                 if !p.build.sent.swap(true, Ordering::SeqCst) {
                     send_spared(&p.build, preload_backlog());
@@ -2511,7 +2560,8 @@ fn note_cs_unbuilt_skip_pso_at_with_budget(
         return;
     }
 
-    if !p.build.sent.load(Ordering::Acquire)
+    if is_warm_cutoff()
+        || !p.build.sent.load(Ordering::Acquire)
         || p.build.orphan.load(Ordering::Acquire)
         || p.build.real.load(Ordering::Acquire) != 0
     {
@@ -2758,6 +2808,9 @@ pub fn want(pso: usize) {
 
 /// (`want`) Whether this call counted the submit among the waiters.
 fn want_ahead(p: &Pending) -> bool {
+    if is_warm_cutoff() {
+        return false;
+    }
     {
         // (under the lock: a wait that makes it late takes `ahead` back after it, `resolve_within`)
         let mut d = p.build.demand.lock().unwrap();
@@ -2778,7 +2831,7 @@ pub fn need_by_submit(pso: usize) {
 }
 
 fn need_pending_by_submit(p: &Arc<Pending>) {
-    if p.build.by_submit.load(Ordering::Acquire) {
+    if is_warm_cutoff() || p.build.by_submit.load(Ordering::Acquire) {
         return;
     }
     want_ahead(p);
@@ -2809,28 +2862,75 @@ pub fn counts() -> (usize, usize, usize) {
 
 static WARM_CUTOFF: AtomicBool = AtomicBool::new(false);
 static OUTSTANDING_REQUIRED_TICKETS: AtomicUsize = AtomicUsize::new(0);
+static OUTSTANDING_EXEC_TICKETS: AtomicUsize = AtomicUsize::new(0);
+static OUTSTANDING_PROMOTED_TICKETS: AtomicUsize = AtomicUsize::new(0);
 static NEXT_QUEUED_SUBMIT_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Copy)]
+enum TicketOrigin {
+    Other,
+    Exec,
+    Promoted,
+}
 
 /// RAII ticket covering the entire lifecycle of a required/demand or in-flight pipeline build
 /// from before enqueue/dispatch until after execution, driver compilation, blob persistence,
 /// and completion/cleanup (or cancellation/drop/bail).
 pub(super) struct RequiredBuildTicket {
-    _sealed: (),
+    origin: TicketOrigin,
 }
 
 impl Drop for RequiredBuildTicket {
     fn drop(&mut self) {
-        OUTSTANDING_REQUIRED_TICKETS.fetch_sub(1, Ordering::AcqRel);
+        match self.origin {
+            TicketOrigin::Other => {}
+            TicketOrigin::Exec => {
+                OUTSTANDING_EXEC_TICKETS.fetch_sub(1, Ordering::AcqRel);
+            }
+            TicketOrigin::Promoted => {
+                OUTSTANDING_PROMOTED_TICKETS.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        OUTSTANDING_REQUIRED_TICKETS.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
+fn acquire_ticket(origin: TicketOrigin) -> RequiredBuildTicket {
+    OUTSTANDING_REQUIRED_TICKETS.fetch_add(1, Ordering::SeqCst);
+    match origin {
+        TicketOrigin::Other => {}
+        TicketOrigin::Exec => {
+            OUTSTANDING_EXEC_TICKETS.fetch_add(1, Ordering::AcqRel);
+        }
+        TicketOrigin::Promoted => {
+            OUTSTANDING_PROMOTED_TICKETS.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+    RequiredBuildTicket { origin }
+}
+
 pub(super) fn acquire_required_ticket() -> RequiredBuildTicket {
-    OUTSTANDING_REQUIRED_TICKETS.fetch_add(1, Ordering::AcqRel);
-    RequiredBuildTicket { _sealed: () }
+    acquire_ticket(TicketOrigin::Other)
+}
+
+pub(super) fn acquire_exec_ticket() -> RequiredBuildTicket {
+    acquire_ticket(TicketOrigin::Exec)
+}
+
+fn acquire_promoted_ticket() -> RequiredBuildTicket {
+    acquire_ticket(TicketOrigin::Promoted)
 }
 
 pub(super) fn outstanding_required_tickets() -> usize {
-    OUTSTANDING_REQUIRED_TICKETS.load(Ordering::Acquire)
+    OUTSTANDING_REQUIRED_TICKETS.load(Ordering::SeqCst)
+}
+
+fn outstanding_ticket_breakdown() -> (usize, usize, usize, usize) {
+    let total = outstanding_required_tickets();
+    let exec = OUTSTANDING_EXEC_TICKETS.load(Ordering::Acquire);
+    let promoted = OUTSTANDING_PROMOTED_TICKETS.load(Ordering::Acquire);
+    let other = total.saturating_sub(exec.saturating_add(promoted));
+    (total, exec, promoted, other)
 }
 
 #[cfg(test)]
@@ -2862,7 +2962,7 @@ pub fn is_warm_cutoff() -> bool {
     if let Some(v) = TEST_WARM_CUTOFF_OVERRIDE.with(std::cell::Cell::get) {
         return v;
     }
-    WARM_CUTOFF.load(Ordering::Acquire)
+    WARM_CUTOFF.load(Ordering::SeqCst)
 }
 
 /// Activate warm-mode cutoff, clear unstarted speculative queues, and wake parked compile gates.
@@ -3061,14 +3161,9 @@ fn is_drain_idle(snap: DrainPollSnapshot) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DrainState {
     Idle,
-    InProgress { deadline: std::time::Instant },
+    InProgress,
     Done,
 }
-
-/// Extra grace margin beyond the shared poll deadline so concurrent exit callers never race the
-/// leader's post-deadline blob verification, completion marker emission, and log flush into
-/// `ExitProcess` / `end_title`.
-const DRAIN_POST_DEADLINE_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 struct WarmDrainGate {
     state: Mutex<DrainState>,
@@ -3100,7 +3195,7 @@ impl WarmDrainGate {
     fn is_in_progress(&self) -> bool {
         matches!(
             *self.state.lock().unwrap_or_else(|e| e.into_inner()),
-            DrainState::InProgress { .. }
+            DrainState::InProgress
         )
     }
 
@@ -3112,25 +3207,18 @@ impl WarmDrainGate {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         match *state {
             DrainState::Done => {}
-            DrainState::InProgress { deadline } => {
-                let wait_limit = deadline + DRAIN_POST_DEADLINE_GRACE;
-                while matches!(*state, DrainState::InProgress { .. }) {
-                    let now = std::time::Instant::now();
-                    if now >= wait_limit {
-                        break;
-                    }
-                    let rem = wait_limit.saturating_duration_since(now);
-                    let (next, _) = self
-                        .cv
-                        .wait_timeout(state, rem)
-                        .unwrap_or_else(|e| e.into_inner());
-                    state = next;
+            DrainState::InProgress => {
+                // Keep process exit strictly with the drain leader: wait until the leader's
+                // panic-safe `DrainFinishGuard` transitions `InProgress -> Done` after bounded
+                // polling, blob verification, completion marker emission, and log flush.
+                while matches!(*state, DrainState::InProgress) {
+                    state = self.cv.wait(state).unwrap_or_else(|e| e.into_inner());
                 }
             }
             DrainState::Idle => {
                 let start = std::time::Instant::now();
                 let deadline = start + max_wait;
-                *state = DrainState::InProgress { deadline };
+                *state = DrainState::InProgress;
                 drop(state);
                 let _finish = DrainFinishGuard { gate: self };
                 drain(start, deadline);
@@ -3276,10 +3364,15 @@ fn drain_for_cutoff_leader(
             timed_out = true;
             let unfinished = collect_unfinished_for_cutoff();
             unfinished_count = unfinished.len();
+            let (tickets_total, tickets_exec, tickets_promoted, tickets_other) =
+                outstanding_ticket_breakdown();
             crate::xlog_warn!(
-                "D3D12.X: warm drain unfinished (count={}, tickets={}, bound_s={}):",
+                "D3D12.X: warm drain unfinished (count={}, tickets={} [exec={}, promoted={}, other={}], bound_s={}):",
                 unfinished_count,
-                outstanding_required_tickets(),
+                tickets_total,
+                tickets_exec,
+                tickets_promoted,
+                tickets_other,
                 max_wait.as_secs(),
             );
             for item in unfinished.iter().take(64) {
@@ -3302,11 +3395,16 @@ fn drain_for_cutoff_leader(
             let req_str = snap
                 .required_queued
                 .map_or_else(|| "busy".to_string(), |n| n.to_string());
+            let (_, tickets_exec, tickets_promoted, tickets_other) =
+                outstanding_ticket_breakdown();
             crate::xlog_info!(
-                "D3D12.X: warm drain waiting ({} s / {} s): tickets={} running={} required_queued={} active_driver={} active_writes={}",
+                "D3D12.X: warm drain waiting ({} s / {} s): tickets={} (exec={} promoted={} other={}) running={} required_queued={} active_driver={} active_writes={}",
                 start.elapsed().as_secs(),
                 max_wait.as_secs(),
                 snap.tickets,
+                tickets_exec,
+                tickets_promoted,
+                tickets_other,
                 snap.running,
                 req_str,
                 snap.active_driver,
@@ -3616,6 +3714,212 @@ mod warm_drain_tests {
             1,
             "third caller must not emit a duplicate completion marker"
         );
+    }
+
+    #[test]
+    fn follower_waits_past_deadline_until_leader_finishes_drain() {
+        let gate = Arc::new(WarmDrainGate::new());
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let leader_done = Arc::new(AtomicBool::new(false));
+
+        let g1 = gate.clone();
+        let e1 = entered.clone();
+        let d1 = leader_done.clone();
+        let leader = std::thread::spawn(move || {
+            g1.run_once(std::time::Duration::from_millis(10), |_start, _deadline| {
+                e1.wait();
+                // Stay in the leader drain well beyond `max_wait` (10 ms) to exercise
+                // post-deadline verification + marker emission + log flush.
+                std::thread::sleep(std::time::Duration::from_millis(80));
+                d1.store(true, Ordering::Release);
+            });
+        });
+
+        entered.wait();
+        assert!(gate.is_in_progress());
+
+        let g2 = gate.clone();
+        let d2 = leader_done.clone();
+        let follower_saw_done = Arc::new(AtomicBool::new(false));
+        let f2 = follower_saw_done.clone();
+        let follower = std::thread::spawn(move || {
+            g2.run_once(std::time::Duration::from_millis(10), |_, _| {
+                panic!("follower must never execute drain closure");
+            });
+            f2.store(d2.load(Ordering::Acquire), Ordering::Release);
+        });
+
+        std::thread::sleep(std::time::Duration::from_millis(35));
+        assert!(
+            !follower.is_finished(),
+            "follower must remain blocked past deadline while leader is still InProgress"
+        );
+
+        leader.join().expect("leader panicked");
+        follower.join().expect("follower panicked");
+        assert!(
+            follower_saw_done.load(Ordering::Acquire),
+            "follower must wake strictly after leader finishes and DrainFinishGuard marks Done"
+        );
+    }
+
+    #[test]
+    fn warm_cutoff_seals_new_foreground_demand_while_existing_work_finishes() {
+        const CHILD: &str = "UCL_TEST_WARM_CUTOFF_SEAL_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "hle::d3d12x::pso_async::warm_drain_tests::warm_cutoff_seals_new_foreground_demand_while_existing_work_finishes",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "child test failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+
+        assert!(!is_warm_cutoff());
+        assert!(!workers::should_seal_new_schedule_for_cutoff(false));
+        assert!(workers::should_seal_new_schedule_for_cutoff(true));
+        assert_eq!(outstanding_required_tickets(), 0);
+
+        let q = BuildQueue::new();
+
+        // 1) Admitted foreground build before cutoff holds 1 ticket across promote and completes.
+        let fg_runs = Arc::new(AtomicUsize::new(0));
+        let fg_runs_c = fg_runs.clone();
+        let existing_fg = Arc::new(Build::new(
+            Box::new(move || {
+                fg_runs_c.fetch_add(1, Ordering::AcqRel);
+                0x7001
+            }),
+            false,
+        ));
+        existing_fg.sent.store(true, Ordering::Release);
+        workers::enqueue_on(&q, &existing_fg, Priority::BoundSoon, false);
+        assert!(existing_fg.queued.lock().unwrap().is_some());
+        assert!(existing_fg.queued_required.load(Ordering::Acquire));
+        assert_eq!(outstanding_required_tickets(), 1);
+        existing_fg.promote(Priority::Foreground);
+        assert_eq!(
+            outstanding_required_tickets(),
+            1,
+            "promoting an already-required foreground build must not duplicate its ticket"
+        );
+
+        // 2) Speculative preload queued before cutoff holds 0 tickets until promoted.
+        let pre_runs = Arc::new(AtomicUsize::new(0));
+        let pre_runs_c = pre_runs.clone();
+        let existing_preload = Arc::new(Build::new(
+            Box::new(move || {
+                pre_runs_c.fetch_add(1, Ordering::AcqRel);
+                0x7002
+            }),
+            false,
+        ));
+        existing_preload.sent.store(true, Ordering::Release);
+        workers::enqueue_on(&q, &existing_preload, Priority::Preload, true);
+        assert!(existing_preload.queued.lock().unwrap().is_some());
+        assert!(!existing_preload.queued_required.load(Ordering::Acquire));
+        assert_eq!(outstanding_required_tickets(), 1);
+
+        // Activate warm-mode cutoff.
+        begin_warm_cutoff();
+        assert!(is_warm_cutoff());
+
+        // Existing foreground build may still be escalated after cutoff without duplicating tickets.
+        existing_fg.promote(Priority::Blocking);
+        assert!(existing_fg.queued.lock().unwrap().is_some());
+        assert_eq!(outstanding_required_tickets(), 1);
+
+        // Unstarted speculative preload promoted after cutoff is cancelled instead of admitted.
+        existing_preload.promote(Priority::Blocking);
+        assert!(existing_preload.queued.lock().unwrap().is_none());
+        assert!(!existing_preload.sent.load(Ordering::Acquire));
+        assert_eq!(outstanding_required_tickets(), 1);
+
+        // Brand-new external foreground demand after cutoff is sealed across all admission paths.
+        let new_runs = Arc::new(AtomicUsize::new(0));
+        let make_new_build = |counter: &Arc<AtomicUsize>| {
+            let c = counter.clone();
+            Arc::new(Build::new(
+                Box::new(move || {
+                    c.fetch_add(1, Ordering::AcqRel);
+                    0x7099
+                }),
+                false,
+            ))
+        };
+        let new_bound = make_new_build(&new_runs);
+        workers::schedule(&new_bound, Priority::BoundSoon, false, None);
+        assert!(!new_bound.sent.load(Ordering::Acquire));
+        assert!(new_bound.queued.lock().unwrap().is_none());
+
+        let new_fg = make_new_build(&new_runs);
+        workers::schedule(&new_fg, Priority::Foreground, false, None);
+        assert!(!new_fg.sent.load(Ordering::Acquire));
+        assert!(new_fg.queued.lock().unwrap().is_none());
+
+        let new_enq = make_new_build(&new_runs);
+        new_enq.sent.store(true, Ordering::Release);
+        workers::enqueue_foreground(&new_enq);
+        assert!(new_enq.queued.lock().unwrap().is_none());
+
+        let c_bf = new_runs.clone();
+        assert_eq!(
+            workers::build_foreground(Box::new(move || {
+                c_bf.fetch_add(1, Ordering::AcqRel);
+                0x70AA
+            })),
+            0,
+            "build_foreground after cutoff must return 0 immediately without admitting or deadlocking"
+        );
+
+        let new_blocking = make_new_build(&new_runs);
+        {
+            let _want = new_blocking.want_guard();
+            workers::schedule(&new_blocking, Priority::Blocking, false, None);
+        }
+        assert!(
+            new_blocking.completed.load(Ordering::Acquire)
+                && new_blocking.real.load(Ordering::Acquire) == 0,
+            "unsent blocking demand under cutoff must complete with 0 so waiters never deadlock"
+        );
+
+        let new_lazy = make_new_build(&new_runs);
+        let p_lazy = Arc::new(Pending {
+            build: new_lazy.clone(),
+            driver: AtomicUsize::new(0),
+            compute: false,
+            key: 0,
+            manifest_recipe: AtomicU64::new(0),
+            track_used: false,
+            used: AtomicBool::new(false),
+            late: AtomicBool::new(false),
+            spared: AtomicBool::new(false),
+            on_use: Mutex::new(None),
+        });
+        assert_eq!(resolve_pending(&p_lazy, 0x9999), 0x9999);
+        assert!(!want_ahead(&p_lazy));
+        need_pending_by_submit(&p_lazy);
+        assert!(!new_lazy.sent.load(Ordering::Acquire));
+        assert!(!new_lazy.by_submit.load(Ordering::Acquire));
+        assert_eq!(outstanding_required_tickets(), 1);
+
+        // Drain the isolated queue: ONLY the pre-cutoff foreground build runs and releases its ticket.
+        while q.try_run_one() {}
+        assert_eq!(fg_runs.load(Ordering::Acquire), 1);
+        assert_eq!(existing_fg.real.load(Ordering::Acquire), 0x7001);
+        assert_eq!(pre_runs.load(Ordering::Acquire), 0);
+        assert_eq!(new_runs.load(Ordering::Acquire), 0);
+        assert_eq!(outstanding_required_tickets(), 0);
     }
 }
 

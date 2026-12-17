@@ -283,15 +283,18 @@ pub(super) fn keep_driver_blob_at<K: Copy + Eq + std::hash::Hash>(
     if !(memory || to_disk) || !cache.reserve(key) {
         return None;
     }
-    let keep_turn = disk.filter(|_| to_disk).and_then(|path| driver_cache::KeepTurn::new(path, took, min));
+    let mut keep_turn = disk.filter(|_| to_disk).and_then(|path| driver_cache::KeepTurn::new(path, took, min));
     let Some(bytes) = read().filter(|bytes| !bytes.is_empty()) else {
+        if let Some(turn) = keep_turn.as_mut() {
+            turn.record_capture_failed();
+        }
         cache.finish(key, None, limit, false);
         return None;
     };
     let blob = std::sync::Arc::new(bytes);
     // Publish to disk before exposing the blob through RAM: a concurrent consumer cannot reject
     // this generation while its staging file is being renamed into place.
-    let persisted = keep_turn.as_ref().is_some_and(|turn| turn.store(&blob));
+    let persisted = keep_turn.as_mut().is_some_and(|turn| turn.store(&blob));
     // (a blob for the disk only still releases the key, and marks it persisted when written)
     cache.finish(key, memory.then(|| blob.clone()), limit, persisted);
     Some(blob)

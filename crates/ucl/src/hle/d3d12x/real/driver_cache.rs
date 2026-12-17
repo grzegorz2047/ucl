@@ -1214,7 +1214,12 @@ pub(super) fn worth_keeping(took: std::time::Duration, min: std::time::Duration)
 /// pathname before capturing bytes as well as reserving the in-memory key. A build shorter
 /// than `min` gets no turn (`keep_threshold`, `compute_keep_threshold`; zero for a
 /// preparation worker).
-pub(super) struct KeepTurn(PathBuf, std::time::Duration, #[allow(dead_code)] ActiveKeepWriteGuard);
+pub(super) struct KeepTurn {
+    path: PathBuf,
+    took: std::time::Duration,
+    accounted: bool,
+    _active: ActiveKeepWriteGuard,
+}
 
 impl KeepTurn {
     pub(super) fn new(p: &Path, took: std::time::Duration, min: std::time::Duration) -> Option<Self> {
@@ -1224,19 +1229,40 @@ impl KeepTurn {
         let mut active = ACTIVE_KEEPS.lock().unwrap();
         active.get_or_insert_with(std::collections::HashSet::new).insert(p.to_owned()).then(|| {
             super::super::pso_async::note_storing_blob();
-            Self(p.to_owned(), took, ActiveKeepWriteGuard::enter())
+            Self {
+                path: p.to_owned(),
+                took,
+                accounted: false,
+                _active: ActiveKeepWriteGuard::enter(),
+            }
         })
     }
 
-    pub(super) fn store(&self, blob: &[u8]) -> bool {
-        super::super::pso_async::note_storing_blob();
+    pub(super) fn record_capture_failed(&mut self) {
+        if self.accounted {
+            return;
+        }
+        self.accounted = true;
         EXPECTED_WRITES.fetch_add(1, Ordering::AcqRel);
-        if write(&self.0, blob) {
+        let fails = FAILED_WRITES.fetch_add(1, Ordering::AcqRel) + 1;
+        if fails <= 8 || fails.is_power_of_two() {
+            crate::xlog_warn!(
+                "D3D12.X: driver blob capture failed (None/empty, {fails} store failures total): {}",
+                self.path.display()
+            );
+        }
+    }
+
+    pub(super) fn store(&mut self, blob: &[u8]) -> bool {
+        super::super::pso_async::note_storing_blob();
+        self.accounted = true;
+        EXPECTED_WRITES.fetch_add(1, Ordering::AcqRel);
+        if write(&self.path, blob) {
             {
                 let mut guard = WRITTEN_BLOBS.lock().unwrap_or_else(|e| e.into_inner());
                 let replaced_existing = guard
                     .get_or_insert_with(std::collections::HashMap::new)
-                    .insert(self.0.clone(), blob.len() as u64)
+                    .insert(self.path.clone(), blob.len() as u64)
                     .is_some();
                 if replaced_existing {
                     EXPECTED_WRITES.fetch_sub(1, Ordering::AcqRel);
@@ -1244,7 +1270,7 @@ impl KeepTurn {
             }
             let n = STORED.fetch_add(1, Ordering::Relaxed) + 1;
             if n.is_power_of_two() {
-                crate::xlog_info!("D3D12.X: {n} driver blobs kept on disk for the next run (this one: {} ms, {} KB)", self.1.as_millis(), blob.len() >> 10);
+                crate::xlog_info!("D3D12.X: {n} driver blobs kept on disk for the next run (this one: {} ms, {} KB)", self.took.as_millis(), blob.len() >> 10);
             }
             true
         } else {
@@ -1252,7 +1278,7 @@ impl KeepTurn {
             if fails <= 8 || fails.is_power_of_two() {
                 crate::xlog_warn!(
                     "D3D12.X: driver blob store failed ({fails} total): {}",
-                    self.0.display()
+                    self.path.display()
                 );
             }
             false
@@ -1262,8 +1288,11 @@ impl KeepTurn {
 
 impl Drop for KeepTurn {
     fn drop(&mut self) {
-        if let Some(active) = ACTIVE_KEEPS.lock().unwrap().as_mut() {
-            active.remove(&self.0);
+        if !self.accounted {
+            self.record_capture_failed();
+        }
+        if let Some(active) = ACTIVE_KEEPS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            active.remove(&self.path);
         }
     }
 }
@@ -1271,7 +1300,7 @@ impl Drop for KeepTurn {
 /// Keep `blob`, of a compute build that took `took`, for the next run.
 #[cfg(test)]
 pub fn keep(p: &Path, blob: &[u8], took: std::time::Duration) -> bool {
-    if let Some(turn) = KeepTurn::new(p, took, compute_keep_threshold()) {
+    if let Some(mut turn) = KeepTurn::new(p, took, compute_keep_threshold()) {
         turn.store(blob)
     } else {
         false
@@ -1371,7 +1400,7 @@ mod warm_drain_tests {
         let p_sync = dir.join("fail_sync.pso");
         {
             let _fail = ForceWriteFailureGuard::set(ForcedWriteFailure::SyncData);
-            let turn = KeepTurn::new(&p_sync, std::time::Duration::from_secs(1), std::time::Duration::ZERO)
+            let mut turn = KeepTurn::new(&p_sync, std::time::Duration::from_secs(1), std::time::Duration::ZERO)
                 .expect("KeepTurn must be acquired");
             assert!(!turn.store(b"compiled-driver-blob"), "forced sync_data failure must return false");
         }
@@ -1403,7 +1432,7 @@ mod warm_drain_tests {
         let p_rename = dir.join("fail_rename.pso");
         {
             let _fail = ForceWriteFailureGuard::set(ForcedWriteFailure::Rename);
-            let turn = KeepTurn::new(&p_rename, std::time::Duration::from_secs(1), std::time::Duration::ZERO)
+            let mut turn = KeepTurn::new(&p_rename, std::time::Duration::from_secs(1), std::time::Duration::ZERO)
                 .expect("KeepTurn must be acquired");
             assert!(!turn.store(b"compiled-driver-blob-2"), "forced rename failure must return false");
         }
@@ -1417,6 +1446,150 @@ mod warm_drain_tests {
         assert_eq!(report_rename.tmp, 0, "failed rename must clean up staging tmp file");
         let status_rename = super::super::super::pso_async::classify_warm_drain_status(false, 0, 0, report_rename);
         assert_eq!(status_rename, super::super::super::pso_async::WarmDrainStatus::Failed);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_blob_capture_none_and_empty_with_disk_turn_marks_warm_drain_failed() {
+        const CHILD: &str = "UCL_TEST_CAPTURE_FAIL_DISK_TURN_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "hle::d3d12x::real::driver_cache::warm_drain_tests::failed_blob_capture_none_and_empty_with_disk_turn_marks_warm_drain_failed",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "child test failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "ucl-warm-drain-capture-fail-{}-{}",
+            std::process::id(),
+            super::super::super::pso_async::timeline_now_us(),
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let cache = super::super::driver_blobs::DriverBlobs::new();
+
+        // 1) `GetCachedBlob` returns `None` while holding a disk `KeepTurn`.
+        let p_none = dir.join("capture_none.pso");
+        let kept_none = super::super::driver_blobs::keep_driver_blob_at(
+            &cache,
+            1 << 20,
+            1u64,
+            64 << 10,
+            Some(&p_none),
+            std::time::Duration::from_secs(1),
+            std::time::Duration::ZERO,
+            || None,
+        );
+        assert!(kept_none.is_none());
+        assert!(!p_none.exists());
+        let report_none = verify_written_blobs_for_dir(&dir);
+        assert_eq!(report_none.expected, 1);
+        assert_eq!(report_none.failed_stores, 1);
+        assert_eq!(report_none.written, 0);
+        assert_eq!(report_none.blobs_ok, 0);
+        assert!(!report_none.is_clean());
+        assert_eq!(
+            super::super::super::pso_async::classify_warm_drain_status(false, 0, 0, report_none),
+            super::super::super::pso_async::WarmDrainStatus::Failed,
+            "None capture with a disk turn must evaluate to FAILED, not COMPLETE"
+        );
+
+        // 2) `GetCachedBlob` returns an empty slice (`Vec::new()`) while holding a disk `KeepTurn`.
+        let p_empty = dir.join("capture_empty.pso");
+        let kept_empty = super::super::driver_blobs::keep_driver_blob_at(
+            &cache,
+            1 << 20,
+            2u64,
+            64 << 10,
+            Some(&p_empty),
+            std::time::Duration::from_secs(1),
+            std::time::Duration::ZERO,
+            || Some(Vec::new()),
+        );
+        assert!(kept_empty.is_none());
+        assert!(!p_empty.exists());
+        let report_empty = verify_written_blobs_for_dir(&dir);
+        assert_eq!(report_empty.expected, 1);
+        assert_eq!(report_empty.failed_stores, 1);
+        assert_eq!(report_empty.written, 0);
+        assert_eq!(report_empty.blobs_ok, 0);
+        assert!(!report_empty.is_clean());
+        assert_eq!(
+            super::super::super::pso_async::classify_warm_drain_status(false, 0, 0, report_empty),
+            super::super::super::pso_async::WarmDrainStatus::Failed,
+            "empty capture with a disk turn must evaluate to FAILED, not COMPLETE"
+        );
+
+        // 3) RAM-only captures without a disk turn (`disk = None`) must NOT count as disk store failures.
+        assert!(super::super::driver_blobs::keep_driver_blob_at(
+            &cache,
+            1 << 20,
+            3u64,
+            64 << 10,
+            None,
+            std::time::Duration::from_secs(1),
+            std::time::Duration::ZERO,
+            || None,
+        ).is_none());
+        assert!(super::super::driver_blobs::keep_driver_blob_at(
+            &cache,
+            1 << 20,
+            4u64,
+            64 << 10,
+            None,
+            std::time::Duration::from_secs(1),
+            std::time::Duration::ZERO,
+            || Some(Vec::new()),
+        ).is_none());
+        let report_ram_only = verify_written_blobs_for_dir(&dir);
+        assert_eq!(report_ram_only.expected, 0);
+        assert_eq!(report_ram_only.failed_stores, 0);
+        assert_eq!(report_ram_only.written, 0);
+        assert!(report_ram_only.is_clean());
+        assert_eq!(
+            super::super::super::pso_async::classify_warm_drain_status(false, 0, 0, report_ram_only),
+            super::super::super::pso_async::WarmDrainStatus::Complete
+        );
+
+        // 4) Dropping an unaccounted `KeepTurn` (e.g. unwind during capture) still accounts once
+        //    and releases `ACTIVE_KEEPS` so a retry can acquire and store cleanly.
+        let p_drop = dir.join("capture_drop.pso");
+        {
+            let turn = KeepTurn::new(&p_drop, std::time::Duration::from_secs(1), std::time::Duration::ZERO)
+                .expect("KeepTurn must be acquired");
+            drop(turn);
+        }
+        let report_drop = verify_written_blobs_for_dir(&dir);
+        assert_eq!(report_drop.expected, 1);
+        assert_eq!(report_drop.failed_stores, 1);
+        assert_eq!(report_drop.written, 0);
+        assert_eq!(
+            super::super::super::pso_async::classify_warm_drain_status(false, 0, 0, report_drop),
+            super::super::super::pso_async::WarmDrainStatus::Failed
+        );
+        {
+            let mut retry = KeepTurn::new(&p_drop, std::time::Duration::from_secs(1), std::time::Duration::ZERO)
+                .expect("dropped KeepTurn must release ACTIVE_KEEPS");
+            assert!(retry.store(b"recovered-blob"));
+        }
+        let report_retry = verify_written_blobs_for_dir(&dir);
+        assert_eq!(report_retry.expected, 1);
+        assert_eq!(report_retry.failed_stores, 0);
+        assert_eq!(report_retry.written, 1);
+        assert_eq!(report_retry.blobs_ok, 1);
+        assert!(report_retry.is_clean());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -558,7 +558,7 @@ fn start_preload_workers() -> bool {
 
 fn run_reserved_rebuild(build: Arc<Build>, recipe: Recipe) {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_NORMAL};
-    let _ticket = acquire_required_ticket();
+    let _ticket = acquire_exec_ticket();
     let preload = PRELOAD_WORKER.get();
     BUILDING.with(|b| *b.borrow_mut() = Some(build.clone()));
     if preload {
@@ -596,6 +596,9 @@ pub(super) fn reserve_rehydrate_on(build: &Arc<Build>) -> Result<RehydrateReserv
 }
 
 pub(super) fn request_rebuild_on(build: Arc<Build>, q: &BuildQueue) -> RebuildRequest {
+    if should_seal_new_schedule_for_cutoff(is_warm_cutoff()) {
+        return RebuildRequest::Unavailable;
+    }
     if !build.completed.load(Ordering::Acquire) {
         return RebuildRequest::NotReady;
     }
@@ -622,6 +625,9 @@ pub(super) fn request_rebuild_on(build: Arc<Build>, q: &BuildQueue) -> RebuildRe
 }
 
 pub(super) fn request_rehydrate_on(build: Arc<Build>, q: &BuildQueue) -> RehydrateRequest {
+    if should_seal_new_schedule_for_cutoff(is_warm_cutoff()) {
+        return RehydrateRequest::Unavailable;
+    }
     let reservation = match reserve_rehydrate_on(&build) {
         Ok(reservation) => reservation,
         Err(result) => return result,
@@ -752,7 +758,15 @@ pub(super) fn clear_paused_preloads_on_cutoff() {
     paused_preloads().lock().unwrap_or_else(|e| e.into_inner()).entries.clear();
 }
 
-/// Whether `schedule` / preload dispatch must drop a speculative build under warm-mode cutoff.
+/// Whether `schedule` / `enqueue_foreground` / `build_foreground` must seal brand-new external
+/// build admissions once warm-mode cutoff is active (so still-running title threads cannot feed
+/// new foreground or speculative work into `BuildQueue` during shutdown drain, while already
+/// admitted / queued / in-flight builds continue to completion).
+pub(super) fn should_seal_new_schedule_for_cutoff(cutoff: bool) -> bool {
+    cutoff
+}
+
+/// Whether a queued speculative/preload job must bail out on pop under warm-mode cutoff.
 pub(super) fn should_drop_schedule_for_cutoff(
     cutoff: bool,
     preload: bool,
@@ -1088,13 +1102,21 @@ fn submit_job(q: &BuildQueue, build: &Arc<Build>, priority: Priority, preload: b
     static PRELOAD_DRAIN_LOGGED: AtomicBool = AtomicBool::new(false);
     let queued_build = build.clone();
     let token = NEXT_QUEUED_SUBMIT_TOKEN.fetch_add(1, Ordering::Relaxed);
-    let mut initial_ticket = (!preload || priority >= Priority::BoundSoon).then(acquire_required_ticket);
+    let required_at_submit = !preload || priority >= Priority::BoundSoon;
+    let mut initial_ticket = required_at_submit.then(acquire_exec_ticket);
+    // Dekker seal: `acquire_exec_ticket()` incremented `OUTSTANDING_REQUIRED_TICKETS` (`SeqCst`)
+    // BEFORE checking `is_warm_cutoff()` (`SeqCst`). If cutoff became active, drop the ticket and
+    // refuse to admit this brand-new job so shutdown drain cannot miss a late foreground submit.
+    if should_seal_new_schedule_for_cutoff(is_warm_cutoff()) {
+        drop(initial_ticket);
+        return None;
+    }
     let handle = q.submit_ranked(priority, preload_rank, Box::new(move || {
         // Hold a required-build ticket across the entire job lifecycle (from before enqueue for
         // demand jobs, or from pop/entry for speculative jobs already started) until after build
         // execution, blob store, and `queued` slot cleanup finish. Reverse drop order drops
         // `_clear_token` BEFORE `_exec_ticket`.
-        let _exec_ticket = initial_ticket.take().unwrap_or_else(acquire_required_ticket);
+        let _exec_ticket = initial_ticket.take().unwrap_or_else(acquire_exec_ticket);
         let _clear_token = ClearQueuedTokenGuard { build: &queued_build, token };
         let on_preload_worker = PRELOAD_WORKER.get();
         if should_drop_schedule_for_cutoff(
@@ -1209,6 +1231,7 @@ fn submit_job(q: &BuildQueue, build: &Arc<Build>, priority: Priority, preload: b
     }));
     if handle.is_some() {
         build.queued_token.store(token, Ordering::Release);
+        build.queued_required.store(required_at_submit, Ordering::Release);
     }
     handle
 }
@@ -1221,10 +1244,16 @@ pub(super) fn enqueue_on(q: &BuildQueue, build: &Arc<Build>, priority: Priority,
 /// Enqueue an already-sent build (e.g. parked in `Backlog::spared`) onto the normal worker queue
 /// at `Foreground` priority if it does not yet have a handle on `queue()`.
 pub(super) fn enqueue_foreground(build: &Arc<Build>) {
+    if should_seal_new_schedule_for_cutoff(is_warm_cutoff()) {
+        return;
+    }
     if !start_normal_workers() {
         return;
     }
     let mut queued = build.queued.lock().unwrap();
+    if should_seal_new_schedule_for_cutoff(is_warm_cutoff()) {
+        return;
+    }
     if queued.is_none() {
         *queued = submit_job(queue(), build, Priority::Foreground, false, None);
         if queued.is_some() {
@@ -1233,15 +1262,24 @@ pub(super) fn enqueue_foreground(build: &Arc<Build>) {
     }
 }
 
+/// Under warm-mode cutoff, brand-new unsent builds are sealed from entering `BuildQueue`.
+/// If a non-preload caller is actively blocked on `build.cv` (`build.blocks()`), claim the unsent
+/// build and complete it with `0` (stand-in) so the waiting thread cannot deadlock; already-sent,
+/// queued, or in-flight builds are left strictly untouched.
+fn seal_unsent_blocking_build(build: &Arc<Build>, preload: bool) {
+    if preload || !build.blocks() {
+        return;
+    }
+    let queued = build.queued.lock().unwrap();
+    if !build.sent.swap(true, Ordering::SeqCst) {
+        drop(queued);
+        fail_unrunnable_build(build);
+    }
+}
+
 pub(super) fn schedule(build: &Arc<Build>, priority: Priority, preload: bool, preload_rank: Option<usize>) {
-    if should_drop_schedule_for_cutoff(
-        is_warm_cutoff(),
-        preload,
-        priority,
-        build.wanted.load(Ordering::Acquire),
-        build.blocks(),
-        build.by_submit.load(Ordering::Acquire),
-    ) {
+    if should_seal_new_schedule_for_cutoff(is_warm_cutoff()) {
+        seal_unsent_blocking_build(build, preload);
         return;
     }
     if preload {
@@ -1253,14 +1291,12 @@ pub(super) fn schedule(build: &Arc<Build>, priority: Priority, preload: bool, pr
         return;
     }
     let mut queued = build.queued.lock().unwrap();
-    if should_drop_schedule_for_cutoff(
-        is_warm_cutoff(),
-        preload,
-        priority,
-        build.wanted.load(Ordering::Acquire),
-        build.blocks(),
-        build.by_submit.load(Ordering::Acquire),
-    ) {
+    if should_seal_new_schedule_for_cutoff(is_warm_cutoff()) {
+        let fail_blocking = !preload && build.blocks() && !build.sent.swap(true, Ordering::SeqCst);
+        drop(queued);
+        if fail_blocking {
+            fail_unrunnable_build(build);
+        }
         return;
     }
     let mut refused = false;
@@ -1277,6 +1313,12 @@ pub(super) fn schedule(build: &Arc<Build>, priority: Priority, preload: bool, pr
         if queued.is_some() {
             build.note_queued();
             build.note_enqueue();
+        } else if should_seal_new_schedule_for_cutoff(is_warm_cutoff()) {
+            if !preload && build.blocks() {
+                refused = true;
+            } else {
+                build.sent.store(false, Ordering::SeqCst);
+            }
         } else {
             refused = true;
         }
@@ -1425,7 +1467,7 @@ impl Drop for HelperPriorityGuard<'_> {
 pub(super) fn queue_helper(q: &'static BuildQueue, pieces: Arc<Pieces>) {
     let parent = pieces.parent.clone();
     let restoring_blocking = pieces.parent_restoring.as_ref().is_some_and(|a| a.is_blocked());
-    let ticket = acquire_required_ticket();
+    let ticket = acquire_exec_ticket();
     let work = Box::new(move || {
         let _ticket = ticket;
         let before = BUILDING.with(|b| b.replace(pieces.parent.clone()));
@@ -1507,6 +1549,10 @@ pub(in crate::hle::d3d12x) fn build_pieces(jobs: Vec<Job>, largest: usize) -> Ve
 /// Run one demanded auxiliary pipeline build on the foreground worker queue and wait for it.
 /// Unlike `build_pieces`, the caller never drains or executes the job itself.
 pub(in crate::hle::d3d12x) fn build_foreground(job: Job) -> usize {
+    if should_seal_new_schedule_for_cutoff(is_warm_cutoff()) {
+        drop(job);
+        return 0;
+    }
     let build = Arc::new(Build::new(job, false));
     let _want = build.want_guard();
     schedule(&build, Priority::Blocking, false, None);
