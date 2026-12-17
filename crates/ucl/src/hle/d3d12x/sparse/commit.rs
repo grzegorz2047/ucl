@@ -404,9 +404,15 @@ pub enum DeferredSparseOp {
 }
 
 /// Apply batched sparse commits and physical-tile aliases in arrival order under a single `STATE`
-/// lock acquisition. Contiguous non-aliased commits are coalesced, while any pending commit over a
-/// `parked`/`kept` tile is flushed before a subsequent `Alias` so tile reuse forgets its stale
-/// `phys_home_tile` index before a later page in the same scatter can alias it.
+/// lock acquisition.
+///
+/// **Batch-independence contract:** callers (such as `kernelx::page_map::DeferredSparseOps`) must
+/// split/flush the batch before pushing any operation whose `at`, `old`, or `home` overlaps a VA
+/// already touched in the same batch. Within an independent batch, contiguous non-aliased commits
+/// are coalesced, while any pending commit over a `parked`/`kept` tile flushes before a subsequent
+/// `Alias` so cross-VA reuse clears stale `phys_home_tile` entries before a later page in the same
+/// scatter can alias that pinned tile. `on_alias(idx, aliased)` reports the alias attempt outcome
+/// at step `idx` (before any trailing commit flush).
 pub unsafe fn apply_deferred_ops(ops: &[DeferredSparseOp], mut on_alias: impl FnMut(usize, bool)) {
     if ops.is_empty() {
         return;

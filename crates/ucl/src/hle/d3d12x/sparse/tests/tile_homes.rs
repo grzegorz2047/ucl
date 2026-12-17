@@ -1750,3 +1750,274 @@ fn batched_decommit_without_early_flush_flushes_at_end_and_keeps_home_aliases() 
         assert!(v.s.parked.is_empty());
     }
 }
+
+/// Public scatter regression tests (#2621/#2622): `XMemMapPhysicalPagesScatter` with repeated VA
+/// `[(X, P), (X, Q)]` and repeated physical page `[(X, P), (Y, P)]` must split batches cleanly
+/// (tripping zero `DeferredSparseOps::push_alias` debug assertions) and match sequential
+/// `MapTitlePhysicalPages` calls on final CPU/GPU bytes and pinned pool tile identity.
+#[test]
+fn scatter_repeated_va_and_repeated_page_match_sequential_maps() {
+    use crate::hle::kernelx;
+    use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
+    const MEM_64K_PAGES: u32 = 0x2040_0000;
+
+    unsafe {
+        if super::super::super::backend() != super::super::super::Backend::Real {
+            return crate::gpu::recomp::runner::skip_test("non-real backend");
+        }
+        let _ = super::super::super::real::device_raw();
+        let Some(u) = crate::gpu::uma::get() else {
+            return crate::gpu::recomp::runner::skip_test("no unified memory");
+        };
+        if !u.has_sparse() || STATE.lock().unwrap().is_none() {
+            return crate::gpu::recomp::runner::skip_test("no sparse state");
+        }
+        struct Guard {
+            pages: Vec<usize>,
+            vas: Vec<usize>,
+            buf_raw: usize,
+            title_q_raw: usize,
+        }
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                if STATE.is_poisoned() {
+                    return;
+                }
+                unsafe {
+                    if self.buf_raw != 0 {
+                        forget_buffer(self.buf_raw);
+                        drop(ID3D12Resource::from_raw(self.buf_raw as *mut c_void));
+                    }
+                    for &va in &self.vas {
+                        if va != 0 {
+                            let _ = kernelx::MapTitlePhysicalPages(va as *mut c_void, 1, 0, PAGE_READWRITE, std::ptr::null_mut());
+                        }
+                    }
+                    if !self.pages.is_empty() {
+                        let _ = kernelx::FreeTitlePhysicalPages(std::ptr::null_mut(), self.pages.len(), self.pages.as_mut_ptr());
+                    }
+                    for &va in &self.vas {
+                        if va != 0 {
+                            let _ = kernelx::VirtualFree(va as *mut c_void, 0, MEM_RELEASE);
+                        }
+                    }
+                    if self.title_q_raw != 0 {
+                        super::super::super::queue_submit::release(self.title_q_raw, || 0);
+                    }
+                }
+            }
+        }
+        struct LazyGuard;
+        impl Drop for LazyGuard {
+            fn drop(&mut self) {
+                kernelx::lazy::set_sparse_cpu_for_tests(None);
+            }
+        }
+        kernelx::lazy::set_sparse_cpu_for_tests(Some(false));
+        let _lazy_guard = LazyGuard;
+
+        const PAT_P: u32 = 0xCAFE_1111;
+        const PAT_Q: u32 = 0xBEEF_2222;
+        const PAT_INIT: u32 = 0xABCD_0000;
+
+        // Helper running case 1: [(X, P), (X, Q)] over a pinned buffer at X (scatter vs sequential).
+        let run_repeated_va = |use_scatter: bool| -> Option<(bool, u32, u32, u32)> {
+            let mut num = 3usize;
+            let mut pages = [0usize; 3];
+            assert_eq!(kernelx::AllocateTitlePhysicalPages(std::ptr::null_mut(), 0, &mut num, pages.as_mut_ptr()), 1);
+            let (init_p, p, q) = (pages[0], pages[1], pages[2]);
+            let x = kernelx::VirtualAlloc(std::ptr::null(), TILE, MEM_RESERVE | MEM_64K_PAGES, PAGE_READWRITE) as usize;
+            assert_ne!(x, 0);
+            let mut guard = Guard { pages: pages.to_vec(), vas: vec![x], buf_raw: 0, title_q_raw: 0 };
+            if !u.is_sparse(x) {
+                return None;
+            }
+            let dev = STATE.lock().unwrap().as_ref().unwrap().dev.clone();
+            let title_q: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).expect("title queue");
+            guard.title_q_raw = title_q.as_raw() as usize;
+            assert_eq!(before_execute(&title_q, &[], PAGE, None), PreparationOutcome::Ready);
+
+            // Seed P and Q at their physical homes, and pin a tile T at X via placed buffer.
+            let hp = kernelx::test_page_home(p).expect("P home");
+            let mut one_p = [p];
+            assert_eq!(kernelx::MapTitlePhysicalPages(std::ptr::null_mut(), 1, 0, PAGE_READWRITE, one_p.as_mut_ptr()) as usize, hp);
+            std::ptr::write_volatile(hp as *mut u32, PAT_P);
+            let hq = kernelx::test_page_home(q).expect("Q home");
+            let mut one_q = [q];
+            assert_eq!(kernelx::MapTitlePhysicalPages(std::ptr::null_mut(), 1, 0, PAGE_READWRITE, one_q.as_mut_ptr()) as usize, hq);
+            std::ptr::write_volatile(hq as *mut u32, PAT_Q);
+
+            let mut one_init = [init_p];
+            assert_eq!(kernelx::MapTitlePhysicalPages(x as *mut c_void, 1, 0, PAGE_READWRITE, one_init.as_mut_ptr()) as usize, x);
+            std::ptr::write_volatile(x as *mut u32, PAT_INIT);
+            let x_pages: Vec<usize> = (0..TILE).step_by(PAGE).map(|o| x + o).collect();
+            assert_eq!(before_execute(&title_q, &x_pages, PAGE, None), PreparationOutcome::Ready);
+
+            let buf_desc = buffer_desc(TILE as u64);
+            let mut placed_raw: *mut c_void = std::ptr::null_mut();
+            let placed = place_buffer_in(
+                &STATE,
+                &FORGOTTEN,
+                x,
+                &buf_desc,
+                D3D12_RESOURCE_STATE_COMMON.0 as u32,
+                |d| {
+                    let mut res: Option<ID3D12Resource> = None;
+                    let hr = dev.CreateReservedResource(d, D3D12_RESOURCE_STATE_COMMON, None, &mut res).map(|_| 0).unwrap_or(-1);
+                    let raw = res?.into_raw();
+                    placed_raw = raw;
+                    Some((hr, raw))
+                },
+                |raw| {
+                    if !raw.is_null() {
+                        drop(ID3D12Resource::from_raw(raw));
+                    }
+                },
+            );
+            assert!(placed.is_some() && !placed_raw.is_null());
+            guard.buf_raw = placed_raw as usize;
+            let tile_t = STATE.lock().unwrap().as_ref().unwrap().mapped[&x].pool;
+
+            if use_scatter {
+                let _ = kernelx::test_take_deferred_sparse_flush_stats();
+                let addrs = [x as *mut c_void, x as *mut c_void];
+                let mut sp = [p as u64, q as u64];
+                assert_eq!(kernelx::XMemMapPhysicalPagesScatter(addrs.as_ptr(), 2, sp.as_mut_ptr()), 1);
+                let (flushes, max_batch) = kernelx::test_take_deferred_sparse_flush_stats();
+                assert!(
+                    flushes >= 2 && max_batch == 1,
+                    "scatter [(X,P),(X,Q)] must split into single-op flushes (flushes={flushes}, max_batch={max_batch})",
+                );
+            } else {
+                let mut one_p = [p];
+                assert_eq!(kernelx::MapTitlePhysicalPages(x as *mut c_void, 1, 0, PAGE_READWRITE, one_p.as_mut_ptr()) as usize, x);
+                let mut one_q = [q];
+                assert_eq!(kernelx::MapTitlePhysicalPages(x as *mut c_void, 1, 0, PAGE_READWRITE, one_q.as_mut_ptr()) as usize, x);
+            }
+            assert_eq!(kernelx::test_mapped_va_for_page(q), Some(x), "use_scatter={use_scatter}: final owner of Q must be X");
+            assert_ne!(kernelx::test_mapped_va_for_page(p), Some(x), "use_scatter={use_scatter}: P must no longer own X");
+            assert_eq!(before_execute(&title_q, &x_pages, PAGE, None), PreparationOutcome::Ready);
+
+            let cpu_x = std::ptr::read_volatile(x as *const u32);
+            let (kept_t, gpu_x, gpu_buf) = {
+                let mut g = STATE.lock().unwrap();
+                let s = g.as_mut().unwrap();
+                let wi = s.window_index(x).unwrap();
+                let (wb, wr) = (s.windows[wi].0, s.windows[wi].1.clone());
+                let buf_ref = ID3D12Resource::from_raw_borrowed(&(placed_raw as *mut c_void)).unwrap().clone();
+                (
+                    s.mapped.get(&x).map(|e| e.pool) == Some(tile_t),
+                    read_global_res_u32(s, &wr, (x - wb) as u64),
+                    read_global_res_u32(s, &buf_ref, 0),
+                )
+            };
+            drop(guard);
+            Some((kept_t, cpu_x, gpu_x, gpu_buf))
+        };
+
+        // Helper running case 2: [(X, P), (Y, P)] moving physical page P twice (scatter vs sequential).
+        let run_repeated_page = |use_scatter: bool| -> Option<(bool, u32, u32)> {
+            let mut num = 1usize;
+            let mut pages = [0usize; 1];
+            assert_eq!(kernelx::AllocateTitlePhysicalPages(std::ptr::null_mut(), 0, &mut num, pages.as_mut_ptr()), 1);
+            let p = pages[0];
+            let x = kernelx::VirtualAlloc(std::ptr::null(), TILE, MEM_RESERVE | MEM_64K_PAGES, PAGE_READWRITE) as usize;
+            let y = kernelx::VirtualAlloc(std::ptr::null(), TILE, MEM_RESERVE | MEM_64K_PAGES, PAGE_READWRITE) as usize;
+            let seed = kernelx::VirtualAlloc(std::ptr::null(), TILE, MEM_RESERVE | MEM_64K_PAGES, PAGE_READWRITE) as usize;
+            assert!(x != 0 && y != 0 && seed != 0);
+            let mut guard = Guard { pages: pages.to_vec(), vas: vec![x, y, seed], buf_raw: 0, title_q_raw: 0 };
+            if !u.is_sparse(x) || !u.is_sparse(y) || !u.is_sparse(seed) {
+                return None;
+            }
+            let dev = STATE.lock().unwrap().as_ref().unwrap().dev.clone();
+            let title_q: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).expect("title queue");
+            guard.title_q_raw = title_q.as_raw() as usize;
+            assert_eq!(before_execute(&title_q, &[], PAGE, None), PreparationOutcome::Ready);
+
+            // Place pinned buffer at `seed` holding P with PAT_P so moving P -> X -> Y aliases tile T.
+            let mut one_p = [p];
+            assert_eq!(kernelx::MapTitlePhysicalPages(seed as *mut c_void, 1, 0, PAGE_READWRITE, one_p.as_mut_ptr()) as usize, seed);
+            std::ptr::write_volatile(seed as *mut u32, PAT_P);
+            let seed_pages: Vec<usize> = (0..TILE).step_by(PAGE).map(|o| seed + o).collect();
+            assert_eq!(before_execute(&title_q, &seed_pages, PAGE, None), PreparationOutcome::Ready);
+
+            let buf_desc = buffer_desc(TILE as u64);
+            let mut placed_raw: *mut c_void = std::ptr::null_mut();
+            let placed = place_buffer_in(
+                &STATE,
+                &FORGOTTEN,
+                seed,
+                &buf_desc,
+                D3D12_RESOURCE_STATE_COMMON.0 as u32,
+                |d| {
+                    let mut res: Option<ID3D12Resource> = None;
+                    let hr = dev.CreateReservedResource(d, D3D12_RESOURCE_STATE_COMMON, None, &mut res).map(|_| 0).unwrap_or(-1);
+                    let raw = res?.into_raw();
+                    placed_raw = raw;
+                    Some((hr, raw))
+                },
+                |raw| {
+                    if !raw.is_null() {
+                        drop(ID3D12Resource::from_raw(raw));
+                    }
+                },
+            );
+            assert!(placed.is_some() && !placed_raw.is_null());
+            guard.buf_raw = placed_raw as usize;
+            let tile_t = STATE.lock().unwrap().as_ref().unwrap().mapped[&seed].pool;
+
+            if use_scatter {
+                let _ = kernelx::test_take_deferred_sparse_flush_stats();
+                let addrs = [x as *mut c_void, y as *mut c_void];
+                let mut sp = [p as u64, p as u64];
+                assert_eq!(kernelx::XMemMapPhysicalPagesScatter(addrs.as_ptr(), 2, sp.as_mut_ptr()), 1);
+                let (flushes, max_batch) = kernelx::test_take_deferred_sparse_flush_stats();
+                assert!(
+                    flushes >= 1 && max_batch == 1,
+                    "scatter [(X,P),(Y,P)] must split X's deferred op out before Y runs (flushes={flushes}, max_batch={max_batch})",
+                );
+            } else {
+                let mut one_p = [p];
+                assert_eq!(kernelx::MapTitlePhysicalPages(x as *mut c_void, 1, 0, PAGE_READWRITE, one_p.as_mut_ptr()) as usize, x);
+                let mut one_p2 = [p];
+                assert_eq!(kernelx::MapTitlePhysicalPages(y as *mut c_void, 1, 0, PAGE_READWRITE, one_p2.as_mut_ptr()) as usize, y);
+            }
+            assert_eq!(kernelx::test_mapped_va_for_page(p), Some(y), "use_scatter={use_scatter}: final owner of P must be Y");
+            let y_pages: Vec<usize> = (0..TILE).step_by(PAGE).map(|o| y + o).collect();
+            assert_eq!(before_execute(&title_q, &y_pages, PAGE, None), PreparationOutcome::Ready);
+
+            let cpu_y = std::ptr::read_volatile(y as *const u32);
+            let (aliased_t, gpu_y) = {
+                let mut g = STATE.lock().unwrap();
+                let s = g.as_mut().unwrap();
+                assert!(!s.mapped.contains_key(&x), "use_scatter={use_scatter}: X should be unmapped after P moved to Y");
+                let wi = s.window_index(y).unwrap();
+                let (wb, wr) = (s.windows[wi].0, s.windows[wi].1.clone());
+                (
+                    s.mapped.get(&y).map(|e| e.pool) == Some(tile_t),
+                    read_global_res_u32(s, &wr, (y - wb) as u64),
+                )
+            };
+            drop(guard);
+            Some((aliased_t, cpu_y, gpu_y))
+        };
+
+        let Some(seq_va) = run_repeated_va(false) else {
+            return crate::gpu::recomp::runner::skip_test("address not in sparse window");
+        };
+        let Some(scat_va) = run_repeated_va(true) else {
+            return crate::gpu::recomp::runner::skip_test("address not in sparse window");
+        };
+        assert_eq!(scat_va, (true, PAT_Q, PAT_Q, PAT_Q), "scatter [(X,P),(X,Q)] must keep pinned tile T and show Q");
+        assert_eq!(scat_va, seq_va, "scatter [(X,P),(X,Q)] must match sequential maps");
+
+        let Some(seq_pg) = run_repeated_page(false) else {
+            return crate::gpu::recomp::runner::skip_test("address not in sparse window");
+        };
+        let Some(scat_pg) = run_repeated_page(true) else {
+            return crate::gpu::recomp::runner::skip_test("address not in sparse window");
+        };
+        assert_eq!(scat_pg, (true, PAT_P, PAT_P), "scatter [(X,P),(Y,P)] must alias pinned tile T at Y and show P");
+        assert_eq!(scat_pg, seq_pg, "scatter [(X,P),(Y,P)] must match sequential maps");
+    }
+}

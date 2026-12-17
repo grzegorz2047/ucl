@@ -79,7 +79,7 @@ pub use page_map::{
 };
 pub(crate) use page_map::commit_cpu_copy;
 #[cfg(test)]
-pub(crate) use page_map::test_scatter_with_hook;
+pub(crate) use page_map::{test_mapped_va_for_page, test_scatter_with_hook, test_take_deferred_sparse_flush_stats};
 
 mod zero_scan;
 use zero_scan::*;

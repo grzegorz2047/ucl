@@ -294,6 +294,14 @@ impl DeferredSparseOps {
         dirty_after_commit: bool,
         force_dirty_if_aliased: bool,
     ) {
+        debug_assert!(
+            !self.touches(at),
+            "DeferredSparseOps::push_alias: caller must flush before reusing pending destination {at:#x}"
+        );
+        debug_assert!(
+            old.is_none_or(|o| !self.touches(o)),
+            "DeferredSparseOps::push_alias: caller must flush before aliasing pending source {old:#x?}"
+        );
         if old.is_none() && home == 0 {
             self.push_commit(at, dirty_after_commit);
             return;
@@ -341,6 +349,11 @@ impl DeferredSparseOps {
     unsafe fn flush(&mut self) {
         if self.is_empty() {
             return;
+        }
+        #[cfg(test)]
+        {
+            DEFERRED_SPARSE_FLUSHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            DEFERRED_SPARSE_MAX_BATCH.fetch_max(self.entries.len(), std::sync::atomic::Ordering::Relaxed);
         }
         let entries = std::mem::take(&mut self.entries);
         self.touched.clear();
@@ -2320,6 +2333,24 @@ pub unsafe extern "system" fn XMemMapPhysicalPagesScatter(addresses: *const *mut
         t2.duration_since(t1).as_nanos().min(u64::MAX as u128) as u64,
     );
     ok as BOOL
+}
+
+#[cfg(test)]
+static DEFERRED_SPARSE_FLUSHES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static DEFERRED_SPARSE_MAX_BATCH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) fn test_take_deferred_sparse_flush_stats() -> (usize, usize) {
+    (
+        DEFERRED_SPARSE_FLUSHES.swap(0, std::sync::atomic::Ordering::Relaxed),
+        DEFERRED_SPARSE_MAX_BATCH.swap(0, std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn test_mapped_va_for_page(p: usize) -> Option<usize> {
+    AWAY.lock().unwrap().as_ref().and_then(|a| a.page.get(&p).copied())
 }
 
 #[cfg(test)]
