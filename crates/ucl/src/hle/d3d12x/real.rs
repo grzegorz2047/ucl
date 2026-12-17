@@ -3536,6 +3536,7 @@ pub fn end_title(code: u32) -> ! {
         // hang at the end of a run)
         super::gpu_history::begin_end();
         super::deferred_queue::begin_shutdown();
+        super::title_textures::begin_fence_wait_shutdown();
         suspend_other_threads(watchdog);
         for &f in FENCES.read().unwrap_or_else(|e| e.into_inner()).iter() {
             let fr = f as *mut c_void;

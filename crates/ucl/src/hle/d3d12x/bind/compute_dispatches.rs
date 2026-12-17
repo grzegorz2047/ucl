@@ -4,7 +4,7 @@ use super::*;
 /// #14 Dispatch: with a translated pipeline, on UCL's ABI with the kept root arguments
 pub(in crate::hle::d3d12x) unsafe extern "system" fn dispatch(this: *mut c_void, x: u32, y: u32, z: u32) {
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailDispatch);
-    dispatch_flags(this, x, y, z, 0);
+    let _ = dispatch_flags(this, x, y, z, 0);
 }
 
 /// `DispatchX` flag: x, y, z are thread counts, not group counts; the console launches whole
@@ -56,8 +56,9 @@ fn skip_untranslated_dispatch(pso: usize) {
     count(DISPATCHES_SKIPPED);
 }
 
-/// `Dispatch` / `DispatchX(x, y, z, flags)`.
-pub(in crate::hle::d3d12x) unsafe fn dispatch_flags(this: *mut c_void, x: u32, y: u32, z: u32, flags: u32) {
+/// `Dispatch` / `DispatchX(x, y, z, flags)`. Returns `true` iff a translated dispatch was
+/// actually emitted onto `this` (`false` when deferred or skipped).
+pub(in crate::hle::d3d12x) unsafe fn dispatch_flags(this: *mut c_void, x: u32, y: u32, z: u32, flags: u32) -> bool {
     let _t = crate::hle::api_cost::time_if(super::super::write_watch_stats::deep(), crate::hle::api_cost::Call::DispatchRecord);
     let (bound_pso, resolution) = with(this, |s| (s.pso, s.resolution.clone()));
     let _c = capture_work(this, || captured_dispatch(bound_pso, [x, y, z], flags), false);
@@ -65,7 +66,7 @@ pub(in crate::hle::d3d12x) unsafe fn dispatch_flags(this: *mut c_void, x: u32, y
     if let Some(resolution) = &resolution {
         if super::super::list_x::defer_retained(this, resolution, super::super::list_x::Deferred::Dispatch(x, y, z, flags)) {
             super::super::capture::outcome(super::super::capture::Outcome::Deferred);
-            return;
+            return false;
         }
     }
     super::super::submit_markers::note_op(this, super::super::submit_markers::OpKind::Dispatch);
@@ -74,20 +75,20 @@ pub(in crate::hle::d3d12x) unsafe fn dispatch_flags(this: *mut c_void, x: u32, y
         super::super::pso_async::note_cs_unbuilt_skip_pso(bound_pso);
         super::super::targets::note_compute(bound_pso, super::super::targets::Dispatched::Direct([0; 3]));
         skip_untranslated_dispatch(bound_pso);
-        return;
+        return false;
     };
     // what it launches: its groups (a `DispatchX` with thread dimensions: whole groups of the
     // pipeline's console group shape), and the thread limits; None: thread dimensions on a
     // pipeline whose group shape is not known, nothing launched (noted with no groups)
     let launch = dispatch_groups(pso, [x, y, z], flags);
     super::super::targets::note_compute(bound_pso, super::super::targets::Dispatched::Direct(launch.map_or([0; 3], |(g, _)| g)));
-    let Some(list) = ID3D12GraphicsCommandList::from_raw_borrowed(&this) else { return };
+    let Some(list) = ID3D12GraphicsCommandList::from_raw_borrowed(&this) else { return false };
     if !super::super::real::is_translated_compute(pso) {
         super::super::pso_async::note_cs_unbuilt_skip_pso(bound_pso);
         // a console pipeline without a translation (including a background build that
         // failed): nothing to run (its root arguments were not given to the PC list either)
         skip_untranslated_dispatch(pso);
-        return;
+        return false;
     }
     let Some((groups, limits)) = launch else {
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -95,7 +96,7 @@ pub(in crate::hle::d3d12x) unsafe fn dispatch_flags(this: *mut c_void, x: u32, y
             crate::xlog_warn!("D3D12.X: DispatchX of {x}x{y}x{z} threads (flags {flags:#x}) with a pipeline whose group shape is not known ({pso:#x}) skipped");
         }
         count(DISPATCHES_SKIPPED);
-        return;
+        return false;
     };
     if flags != 0 {
         // each kind of flags once: what titles pass, and what it launches
@@ -111,13 +112,17 @@ pub(in crate::hle::d3d12x) unsafe fn dispatch_flags(this: *mut c_void, x: u32, y
     // (more groups than the PC takes in one dimension are folded or left out there, not skipped)
     let done = translated_dispatch(this, list, bound_pso, pso, groups[0], groups[1], groups[2], limits);
     match done {
-        Ok(()) => count(DISPATCHES),
+        Ok(()) => {
+            count(DISPATCHES);
+            true
+        }
         Err(e) => {
             count(DISPATCHES_SKIPPED);
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
                 crate::xlog_warn!("D3D12.X: Dispatch with a translated pipeline skipped: {e}");
             }
+            false
         }
     }
 }

@@ -146,8 +146,19 @@ fn a_put_off_call_whose_close_fails_is_not_submitted() {
         })));
         let close_fn: unsafe extern "system" fn(*mut c_void) -> i32 = std::mem::transmute(*(*(wrap as *const *const usize)).add(9));
         assert_eq!(close_fn(wrap), 0);
+        let dropped_before = pso_async::put_off_count(pso_async::PutOff::Dropped);
+        let recorded_before = pso_async::put_off_count(pso_async::PutOff::Recorded);
         BUILD.store(true, Ordering::Release);
         record_deferred(wrap);
+        assert!(
+            pso_async::put_off_count(pso_async::PutOff::Dropped) > dropped_before,
+            "failed Close must count as PutOff::Dropped"
+        );
+        assert_eq!(
+            pso_async::put_off_count(pso_async::PutOff::Recorded),
+            recorded_before,
+            "failed Close must never count as PutOff::Recorded"
+        );
         assert!(!CLOSE_HOOK.lock().unwrap().iter().any(|h| h.0 == wrap as usize), "the replay closed its segment");
         assert!((REFUSED.load(Ordering::Acquire) as i32) < 0, "the runtime refused the recording ({:#x})", REFUSED.load(Ordering::Acquire));
         // what the submit collects after the replay (`q_execute_command_lists`)

@@ -58,8 +58,44 @@ static FENCE_DOWNLOADS: Mutex<FenceDownloadState> = Mutex::new(FenceDownloadStat
 static FENCE_DOWNLOADS_CV: std::sync::Condvar = std::sync::Condvar::new();
 static DOWNLOADS_PENDING: AtomicBool = AtomicBool::new(false);
 static SAFE_VALUE_EPOCH: AtomicU64 = AtomicU64::new(1);
-static FENCE_WAIT_EARLY_FIRES: AtomicU64 = AtomicU64::new(0);
+static FENCE_WAIT_SHUTDOWN: AtomicBool = AtomicBool::new(false);
+static FENCE_WAIT_INTERCEPTED: AtomicU64 = AtomicU64::new(0);
+static FENCE_WAIT_EARLY_TITLE_WAKES: AtomicU64 = AtomicU64::new(0);
 static FENCE_WAIT_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+static FENCE_WAIT_DEVICE_REMOVED: AtomicU64 = AtomicU64::new(0);
+static FENCE_WAIT_WORKER_STOPPED: AtomicU64 = AtomicU64::new(0);
+static FENCE_WAIT_WRAPPER_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+
+/// Terminal outcome of waiting for `safe_fence_value(fence, native)` to reach `target`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::hle::d3d12x) enum FenceVisibilityWait {
+    /// Visible watermark reached `>= target`.
+    Ready { visible: u64 },
+    /// Device removal observed (`GetDeviceRemovedReason` failed or native returned `u64::MAX`).
+    DeviceRemoved { visible: u64 },
+    /// The background `ucl-fences` download worker died or failed to spawn while waiting.
+    WorkerStopped { visible: u64 },
+    /// Process shutdown (`end_title`) cancelled the wait.
+    Cancelled { visible: u64 },
+    /// Bounded wait slice expired with device and worker alive while `visible < target`.
+    TimedOut { visible: u64 },
+}
+
+/// Wake any threads waiting on `FENCE_DOWNLOADS_CV` (e.g., on worker exit).
+pub(in crate::hle::d3d12x) fn notify_fence_waiters() {
+    FENCE_DOWNLOADS_CV.notify_all();
+}
+
+/// Cancel pending fence visibility waits cleanly during `end_title`.
+pub(in crate::hle::d3d12x) fn begin_fence_wait_shutdown() {
+    FENCE_WAIT_SHUTDOWN.store(true, Ordering::Release);
+    FENCE_DOWNLOADS_CV.notify_all();
+}
+
+/// Record a fallback path when `RegisterWaitForSingleObject` / `CreateEventW` failed.
+pub(in crate::hle::d3d12x) fn note_fence_wait_wrapper_fallback() {
+    FENCE_WAIT_WRAPPER_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+}
 pub(super) static SCHEDULED_DOWNLOADS: Mutex<BTreeSet<(usize, u64, u64, u32, u64)>> = Mutex::new(BTreeSet::new());
 pub(super) static SAFE_FENCE_VALUES: Mutex<BTreeMap<usize, u64>> = Mutex::new(BTreeMap::new());
 
@@ -613,92 +649,176 @@ pub(in crate::hle::d3d12x) fn safe_fence_value(fence: usize, native: u64) -> u64
     }
 }
 
-/// Internal testable core for [`wait_safe_fence_value`].
-fn wait_safe_fence_value_with(
+/// Internal testable single-slice core for [`wait_safe_fence_value`].
+/// Every exit flows through a single post-lock visibility/removal/liveness/timeout decision so
+/// an expired slice while `processing`/`tying` is always counted once and never silently skipped.
+#[allow(clippy::too_many_arguments)]
+fn wait_safe_fence_value_once_with(
     key: usize,
     target: u64,
     timeout: std::time::Duration,
-    mut native_completed: impl FnMut() -> u64,
-    mut device_removed: impl FnMut() -> bool,
-) -> u64 {
+    counted_intercept: &mut bool,
+    native_completed: &mut impl FnMut() -> u64,
+    device_removed: &mut impl FnMut() -> bool,
+    worker_stopped: &mut impl FnMut() -> bool,
+    cancelled: &mut impl FnMut() -> bool,
+) -> FenceVisibilityWait {
     let mut native = native_completed();
-    if native == u64::MAX {
-        return u64::MAX;
+    if device_removed() || (native == u64::MAX && !cancelled()) {
+        FENCE_WAIT_DEVICE_REMOVED.fetch_add(1, Ordering::Relaxed);
+        return FenceVisibilityWait::DeviceRemoved { visible: u64::MAX };
     }
-    let mut vis = safe_fence_value(key, native);
+    let vis = safe_fence_value(key, native);
     if vis >= target {
-        return vis;
+        return FenceVisibilityWait::Ready { visible: vis };
     }
-    if native >= target {
-        FENCE_WAIT_EARLY_FIRES.fetch_add(1, Ordering::Relaxed);
+    if native >= target && !*counted_intercept {
+        *counted_intercept = true;
+        FENCE_WAIT_INTERCEPTED.fetch_add(1, Ordering::Relaxed);
     }
     let deadline = std::time::Instant::now() + timeout;
     loop {
-        if device_removed() {
+        if device_removed() || cancelled() || worker_stopped() {
+            break;
+        }
+        let rem = deadline.saturating_duration_since(std::time::Instant::now());
+        if rem.is_zero() {
             break;
         }
         let waited_cv = {
-            let state = FENCE_DOWNLOADS.lock().unwrap();
+            let state = FENCE_DOWNLOADS.lock().unwrap_or_else(|e| e.into_inner());
             if state.processing.contains(&key) || state.tie_in_progress(key) {
-                let rem = deadline.saturating_duration_since(std::time::Instant::now());
-                if rem.is_zero() {
-                    break;
-                }
-                let _ = FENCE_DOWNLOADS_CV.wait_timeout(state, rem.min(std::time::Duration::from_millis(2)));
+                let _ = FENCE_DOWNLOADS_CV
+                    .wait_timeout(state, rem.min(std::time::Duration::from_millis(2)));
                 true
             } else {
                 false
             }
         };
-        native = native_completed();
-        if native == u64::MAX {
-            return u64::MAX;
-        }
-        vis = safe_fence_value(key, native);
-        if vis >= target {
-            return vis;
-        }
-        if std::time::Instant::now() >= deadline {
-            let n = FENCE_WAIT_TIMEOUTS.fetch_add(1, Ordering::Relaxed) + 1;
-            if n <= 8 || n.is_power_of_two() {
-                crate::xlog_warn!(
-                    "D3D12.X: fence completion wait timed out before visible watermark reached target (fence={key:#x}, target={target}, native={native}, visible={vis}, #{n})"
-                );
+        if !waited_cv {
+            let rem_after = deadline.saturating_duration_since(std::time::Instant::now());
+            if !rem_after.is_zero() {
+                std::thread::sleep(rem_after.min(std::time::Duration::from_micros(250)));
             }
+        }
+        native = native_completed();
+        if device_removed() || (native == u64::MAX && !cancelled()) {
             break;
         }
-        if !waited_cv {
-            std::thread::sleep(std::time::Duration::from_micros(250));
+        let vis = safe_fence_value(key, native);
+        if vis >= target {
+            return FenceVisibilityWait::Ready { visible: vis };
+        }
+        if native >= target && !*counted_intercept {
+            *counted_intercept = true;
+            FENCE_WAIT_INTERCEPTED.fetch_add(1, Ordering::Relaxed);
         }
     }
-    vis
+    // Single terminal decision outside all locks after rechecking visibility.
+    let native = native_completed();
+    if device_removed() || (native == u64::MAX && !cancelled()) {
+        FENCE_WAIT_DEVICE_REMOVED.fetch_add(1, Ordering::Relaxed);
+        return FenceVisibilityWait::DeviceRemoved { visible: u64::MAX };
+    }
+    let vis = safe_fence_value(key, native);
+    if vis >= target {
+        return FenceVisibilityWait::Ready { visible: vis };
+    }
+    if cancelled() {
+        return FenceVisibilityWait::Cancelled { visible: vis };
+    }
+    if worker_stopped() {
+        FENCE_WAIT_WORKER_STOPPED.fetch_add(1, Ordering::Relaxed);
+        crate::xlog_error!(
+            "D3D12.X: fence completion wait aborted because ucl-fences worker stopped (fence={key:#x}, target={target}, native={native}, visible={vis})"
+        );
+        return FenceVisibilityWait::WorkerStopped { visible: vis };
+    }
+    FENCE_WAIT_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+    FenceVisibilityWait::TimedOut { visible: vis }
 }
 
-/// Block (bounded by `timeout`) until `fence`'s visible `safe_fence_value` reaches at least
+/// Wait in bounded `slice` increments until `safe_fence_value` reaches `target`, the device is
+/// removed, the `ucl-fences` worker stops, or shutdown cancels the wait. Never wakes the title
+/// early while device and worker remain alive (`max_slices == None` in production).
+#[allow(clippy::too_many_arguments)]
+fn wait_safe_fence_value_slices_with(
+    key: usize,
+    target: u64,
+    slice: std::time::Duration,
+    max_slices: Option<usize>,
+    mut native_completed: impl FnMut() -> u64,
+    mut device_removed: impl FnMut() -> bool,
+    mut worker_stopped: impl FnMut() -> bool,
+    mut cancelled: impl FnMut() -> bool,
+) -> FenceVisibilityWait {
+    let mut counted_intercept = false;
+    let mut warned = false;
+    let mut slices = 0usize;
+    loop {
+        let outcome = wait_safe_fence_value_once_with(
+            key,
+            target,
+            slice,
+            &mut counted_intercept,
+            &mut native_completed,
+            &mut device_removed,
+            &mut worker_stopped,
+            &mut cancelled,
+        );
+        match outcome {
+            FenceVisibilityWait::TimedOut { visible } => {
+                slices += 1;
+                if !warned {
+                    warned = true;
+                    crate::xlog_warn!(
+                        "D3D12.X: fence completion wait exceeded {:?} slice while device/worker alive; continuing to wait (fence={key:#x}, target={target}, visible={visible})",
+                        slice,
+                    );
+                }
+                if max_slices.is_some_and(|limit| slices >= limit) {
+                    return FenceVisibilityWait::TimedOut { visible };
+                }
+            }
+            terminal => return terminal,
+        }
+    }
+}
+
+/// Block in bounded `slice` increments until `fence`'s visible `safe_fence_value` reaches at least
 /// `target`, aligning `SetEventOnCompletion` event delivery and blocking waits with
-/// `GetCompletedValue` visibility. Never advances `SAFE_FENCE_VALUES` by fiat.
+/// `GetCompletedValue` visibility. Never advances `SAFE_FENCE_VALUES` by fiat and never falls
+/// through to an early title wake while the device and worker are alive.
 pub(in crate::hle::d3d12x) unsafe fn wait_safe_fence_value(
     fence: &ID3D12Fence,
     target: u64,
-    timeout: std::time::Duration,
-) -> u64 {
+    slice: std::time::Duration,
+) -> FenceVisibilityWait {
     let key = fence.as_raw() as usize;
-    wait_safe_fence_value_with(
+    wait_safe_fence_value_slices_with(
         key,
         target,
-        timeout,
+        slice,
+        None,
         || super::super::real::fence_completed(fence),
         || super::super::real::device_is_removed_nonstopping(),
+        super::super::fence_x::worker_stopped,
+        || FENCE_WAIT_SHUTDOWN.load(Ordering::Acquire),
     )
 }
 
-/// Log how many `SetEventOnCompletion` callbacks/waits observed hardware completion before
-/// `safe_fence_value` became visible (and any bounded timeouts).
+/// Log how many native fence completions arrived ahead of `safe_fence_value` (intercepted and
+/// held), any actual early title wakes (must stay 0), slice timeouts, removals, worker stops,
+/// and wrapper registration fallbacks.
 pub(in crate::hle::d3d12x) fn log_fence_wait_telemetry() {
-    let early = FENCE_WAIT_EARLY_FIRES.load(Ordering::Relaxed);
+    let intercepted = FENCE_WAIT_INTERCEPTED.load(Ordering::Relaxed);
+    let early_wakes = FENCE_WAIT_EARLY_TITLE_WAKES.load(Ordering::Relaxed);
     let timeouts = FENCE_WAIT_TIMEOUTS.load(Ordering::Relaxed);
+    let removed = FENCE_WAIT_DEVICE_REMOVED.load(Ordering::Relaxed);
+    let stopped = FENCE_WAIT_WORKER_STOPPED.load(Ordering::Relaxed);
+    let fallbacks = FENCE_WAIT_WRAPPER_FALLBACKS.load(Ordering::Relaxed);
     crate::xlog_info!(
-        "D3D12.X: fence wait visibility summary: early_fires={early}, timeouts={timeouts}"
+        "D3D12.X: fence wait visibility summary: intercepted={intercepted}, early_wakes={early_wakes}, timeouts={timeouts}, device_removed={removed}, worker_stopped={stopped}, wrapper_fallbacks={fallbacks}"
     );
 }
 
@@ -721,10 +841,14 @@ pub(in crate::hle::d3d12x) fn poll_fence_downloads() {
 mod wait_visibility_tests {
     use super::*;
 
+    static WAIT_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn wait_safe_fence_value_waits_for_concurrent_processing_and_never_exposes_early_value() {
+        let _lock = WAIT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         const FENCE: usize = 0x7E57_F001;
-        let before_early = FENCE_WAIT_EARLY_FIRES.load(Ordering::Relaxed);
+        let before_intercepted = FENCE_WAIT_INTERCEPTED.load(Ordering::Relaxed);
+        let before_early = FENCE_WAIT_EARLY_TITLE_WAKES.load(Ordering::Relaxed);
         for serial in 1u64..=32 {
             // Seed safe watermark at `serial - 1` and hold `processing` on `FENCE` as if
             // `fence_x::poll_fence_downloads` is actively publishing a texture download batch.
@@ -746,22 +870,158 @@ mod wait_visibility_tests {
                 DOWNLOADS_PENDING.store(state.any_pending(), Ordering::Release);
                 FENCE_DOWNLOADS_CV.notify_all();
             });
-            let vis = wait_safe_fence_value_with(
+            let outcome = wait_safe_fence_value_slices_with(
                 FENCE,
                 serial,
                 std::time::Duration::from_secs(2),
+                Some(1),
                 || serial,
                 || false,
+                || false,
+                || false,
             );
-            assert!(vis >= serial, "wait_safe_fence_value returned early {vis} < {serial}");
+            assert_eq!(
+                outcome,
+                FenceVisibilityWait::Ready { visible: serial },
+                "wait_safe_fence_value did not return Ready at {serial}"
+            );
             // Immediate post-wait `safe_fence_value` query must also observe `>= serial`.
             let immediate = safe_fence_value(FENCE, serial);
             assert!(immediate >= serial, "immediate post-wait safe_fence_value {immediate} < {serial}");
             releaser.join().unwrap();
         }
         assert!(
-            FENCE_WAIT_EARLY_FIRES.load(Ordering::Relaxed) >= before_early + 32,
-            "early-fire counter must record hardware-ahead-of-visible waits"
+            FENCE_WAIT_INTERCEPTED.load(Ordering::Relaxed) >= before_intercepted + 32,
+            "intercepted counter must record hardware-ahead-of-visible waits"
+        );
+        assert_eq!(
+            FENCE_WAIT_EARLY_TITLE_WAKES.load(Ordering::Relaxed),
+            before_early,
+            "aligned waits must record zero early title wakes"
+        );
+        SAFE_FENCE_VALUES.lock().unwrap().remove(&FENCE);
+    }
+
+    #[test]
+    fn wait_safe_fence_value_zero_budget_while_processing_counts_timeout_once() {
+        let _lock = WAIT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        const FENCE: usize = 0x7E57_F002;
+        {
+            SAFE_FENCE_VALUES.lock().unwrap().insert(FENCE, 4);
+            let mut state = FENCE_DOWNLOADS.lock().unwrap();
+            assert!(state.processing.insert(FENCE));
+            DOWNLOADS_PENDING.store(true, Ordering::Release);
+        }
+        let before_timeouts = FENCE_WAIT_TIMEOUTS.load(Ordering::Relaxed);
+        let before_intercepted = FENCE_WAIT_INTERCEPTED.load(Ordering::Relaxed);
+        let outcome = wait_safe_fence_value_slices_with(
+            FENCE,
+            5,
+            std::time::Duration::ZERO,
+            Some(1),
+            || 5,
+            || false,
+            || false,
+            || false,
+        );
+        assert_eq!(outcome, FenceVisibilityWait::TimedOut { visible: 4 });
+        assert_eq!(
+            FENCE_WAIT_TIMEOUTS.load(Ordering::Relaxed),
+            before_timeouts + 1,
+            "zero-budget expiry during processing must increment FENCE_WAIT_TIMEOUTS exactly once"
+        );
+        assert!(
+            FENCE_WAIT_INTERCEPTED.load(Ordering::Relaxed) >= before_intercepted + 1,
+            "native ahead of visible must be recorded as intercepted"
+        );
+        // Cleanup
+        let mut state = FENCE_DOWNLOADS.lock().unwrap();
+        state.processing.remove(&FENCE);
+        DOWNLOADS_PENDING.store(state.any_pending(), Ordering::Release);
+        SAFE_FENCE_VALUES.lock().unwrap().remove(&FENCE);
+    }
+
+    #[test]
+    fn wait_safe_fence_value_distinguishes_device_removed_worker_stopped_and_cancelled() {
+        let _lock = WAIT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        const FENCE: usize = 0x7E57_F003;
+        {
+            SAFE_FENCE_VALUES.lock().unwrap().insert(FENCE, 1);
+            let mut state = FENCE_DOWNLOADS.lock().unwrap();
+            assert!(state.processing.insert(FENCE));
+            DOWNLOADS_PENDING.store(true, Ordering::Release);
+        }
+        let before_timeouts = FENCE_WAIT_TIMEOUTS.load(Ordering::Relaxed);
+        let before_removed = FENCE_WAIT_DEVICE_REMOVED.load(Ordering::Relaxed);
+        let before_stopped = FENCE_WAIT_WORKER_STOPPED.load(Ordering::Relaxed);
+
+        let removed = wait_safe_fence_value_slices_with(
+            FENCE,
+            2,
+            std::time::Duration::from_millis(50),
+            Some(1),
+            || 2,
+            || true,
+            || false,
+            || false,
+        );
+        assert_eq!(removed, FenceVisibilityWait::DeviceRemoved { visible: u64::MAX });
+        assert!(FENCE_WAIT_DEVICE_REMOVED.load(Ordering::Relaxed) >= before_removed + 1);
+
+        let stopped = wait_safe_fence_value_slices_with(
+            FENCE,
+            2,
+            std::time::Duration::from_millis(50),
+            Some(1),
+            || 2,
+            || false,
+            || true,
+            || false,
+        );
+        assert_eq!(stopped, FenceVisibilityWait::WorkerStopped { visible: 1 });
+        assert!(FENCE_WAIT_WORKER_STOPPED.load(Ordering::Relaxed) >= before_stopped + 1);
+
+        let cancelled = wait_safe_fence_value_slices_with(
+            FENCE,
+            2,
+            std::time::Duration::from_millis(50),
+            Some(1),
+            || 2,
+            || false,
+            || false,
+            || true,
+        );
+        assert_eq!(cancelled, FenceVisibilityWait::Cancelled { visible: 1 });
+        assert_eq!(
+            FENCE_WAIT_TIMEOUTS.load(Ordering::Relaxed),
+            before_timeouts,
+            "removal, worker stop, and shutdown must not be miscounted as timeouts"
+        );
+
+        // Multi-slice retry keeps waiting across a timed-out slice and succeeds once released.
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(12));
+            let mut state = FENCE_DOWNLOADS.lock().unwrap();
+            state.processing.remove(&FENCE);
+            note_safe_value(&mut SAFE_FENCE_VALUES.lock().unwrap(), FENCE, 2);
+            DOWNLOADS_PENDING.store(state.any_pending(), Ordering::Release);
+            FENCE_DOWNLOADS_CV.notify_all();
+        });
+        let retried = wait_safe_fence_value_slices_with(
+            FENCE,
+            2,
+            std::time::Duration::from_millis(4),
+            None,
+            || 2,
+            || false,
+            || false,
+            || false,
+        );
+        releaser.join().unwrap();
+        assert_eq!(retried, FenceVisibilityWait::Ready { visible: 2 });
+        assert!(
+            FENCE_WAIT_TIMEOUTS.load(Ordering::Relaxed) >= before_timeouts + 1,
+            "multi-slice wait must record at least one slice timeout before succeeding"
         );
         SAFE_FENCE_VALUES.lock().unwrap().remove(&FENCE);
     }

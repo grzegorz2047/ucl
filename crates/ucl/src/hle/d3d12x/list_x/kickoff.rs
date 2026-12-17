@@ -420,19 +420,14 @@ pub(in crate::hle::d3d12x) unsafe fn record_deferred(wrapper: *mut c_void) {
         if p != 0 {
             super::super::dred::mark_pipeline(seg, p, super::super::pso_async::peek(p));
         }
-        match what {
+        let emitted = match what {
             Deferred::Dispatch(x, y, z, flags) => super::super::bind::dispatch_flags(seg, x, y, z, flags),
             Deferred::Indirect { sig, max, args, args_off, count_buf, count_off, signature } => {
                 super::super::bind::execute_indirect_retained(
                     seg, sig, max, args, args_off, count_buf, count_off, signature,
                 )
             }
-        }
-        let built = super::super::pso_async::has_real(super::super::bind::bound_pso(seg));
-        if trace && index < prefix.before_read {
-            inputs.report(seg, index, built);
-        }
-        super::super::pso_async::note_put_off(if built { super::super::pso_async::PutOff::Recorded } else { super::super::pso_async::PutOff::Skipped });
+        };
         super::super::bind::flush_two_pass(seg, super::super::bind::RunEnd::Segment);
         super::super::gpu_times::before_close(seg);
         super::super::submit_markers::end_list(seg);
@@ -445,13 +440,25 @@ pub(in crate::hle::d3d12x) unsafe fn record_deferred(wrapper: *mut c_void) {
             // and the next one does not follow it
             static CLOSE_ERR: AtomicU64 = AtomicU64::new(0);
             warn(&CLOSE_ERR, "deferred call", format_args!("Close failed ({hr:#x}), the call is dropped"));
+            if trace && index < prefix.before_read {
+                inputs.report(seg, index, false);
+            }
             super::super::bind::dispatch_dropped();
+            super::super::pso_async::note_put_off(super::super::pso_async::PutOff::Dropped);
             if let Some(last) = last {
                 super::super::bind::pass_arena(seg, last);
             }
             super::super::title_list::drop_segment(wrapper, seg);
             continue;
         }
+        if trace && index < prefix.before_read {
+            inputs.report(seg, index, emitted);
+        }
+        super::super::pso_async::note_put_off(if emitted {
+            super::super::pso_async::PutOff::Recorded
+        } else {
+            super::super::pso_async::PutOff::Skipped
+        });
         last = Some(seg);
     }
 }

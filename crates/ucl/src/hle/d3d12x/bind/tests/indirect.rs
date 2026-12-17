@@ -273,4 +273,30 @@ void main(uint t : SV_GroupIndex) {
 fn resolve_indirect_pipeline_fails_closed_on_zero_pso_without_resolution() {
     assert_eq!(resolve_indirect_pipeline(0x7E57_7001, 0, None), None);
     assert_eq!(resolve_indirect_pipeline(0x7E57_7001, 0x1234_5678, None), Some((0x1234_5678, false)));
+    assert!(!pso_async::has_real(0), "zero pipeline handle must never count as real");
+}
+
+#[test]
+fn overlapping_root_sparse_reads_extend_uncovered_tail() {
+    let base = 0x7E58_0000usize;
+    let mut reads = Vec::new();
+    // Unknown-VA 256 KiB fallback at `base`.
+    record_root_sparse_read_with(&mut reads, base as u64, |_| None);
+    assert_eq!(reads, vec![(base, 256 << 10)]);
+    // Rebind at `base + 252 KiB` (unknown VA): start page is inside `[base, base + 256 KiB)`
+    // but the +252 KiB tail `[base + 256 KiB, base + 508 KiB)` must NOT be omitted.
+    record_root_sparse_read_with(&mut reads, (base + (252 << 10)) as u64, |_| None);
+    assert_eq!(reads, vec![(base, 508 << 10)]);
+    // Known 1 MiB console buffer starting at `base` extends further to 1 MiB.
+    record_root_sparse_read_with(&mut reads, base as u64, |_| Some(1 << 20));
+    assert_eq!(reads, vec![(base, 1 << 20)]);
+    // Subrange fully inside `[base, base + 1 MiB)` is covered and leaves `reads` unchanged.
+    record_root_sparse_read_with(&mut reads, (base + (252 << 10)) as u64, |_| Some(772 << 10));
+    assert_eq!(reads, vec![(base, 1 << 20)]);
+    // Partial overlap with a smaller prior span `[base + 2 MiB, base + 2 MiB + 4 KiB)` extends to full length.
+    let other = base + (2 << 20);
+    record_root_sparse_read_with(&mut reads, other as u64, |_| Some(4 << 10));
+    assert_eq!(reads, vec![(base, 1 << 20), (other, 4 << 10)]);
+    record_root_sparse_read_with(&mut reads, other as u64, |_| Some(64 << 10));
+    assert_eq!(reads, vec![(base, 1 << 20), (other, 64 << 10)]);
 }

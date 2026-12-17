@@ -164,9 +164,12 @@ fn title_pipeline_binds_use_one_retained_identity_and_fail_closed() {
     assert_eq!(FAKE_CLEAR_CALLS.load(Ordering::Relaxed), before_clears, "eligible omission reset logical root state");
     assert!(!list_x::recording_poisoned(list as usize));
     unsafe {
-        dispatch_flags(list, 1, 1, 1, 0);
-        execute_indirect_retained(
-            list, 1, 1, 0, 0, 0, 0, IndirectSignatureInfo::new(true, false, None),
+        assert!(!dispatch_flags(list, 1, 1, 1, 0), "unavailable Dispatch must report emitted=false");
+        assert!(
+            !execute_indirect_retained(
+                list, 1, 1, 0, 0, 0, 0, IndirectSignatureInfo::new(true, false, None),
+            ),
+            "unavailable ExecuteIndirect must report emitted=false"
         );
     }
     assert_eq!(fake.dispatch_calls.load(Ordering::Relaxed), 0, "unavailable Dispatch executed the preceding PSO");

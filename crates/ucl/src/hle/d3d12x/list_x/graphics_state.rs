@@ -1455,7 +1455,7 @@ pub(in crate::hle::d3d12x) unsafe fn apply_depth_bounds(this: *mut c_void, min: 
 
 /// command list #78 DispatchX(x, y, z, flags)
 pub(in crate::hle::d3d12x) unsafe extern "system" fn dispatch_x(this: *mut c_void, x: u32, y: u32, z: u32, flags: u32) {
-    super::super::bind::dispatch_flags(this, x, y, z, flags);
+    let _ = super::super::bind::dispatch_flags(this, x, y, z, flags);
 }
 
 /// Return `list`'s dedicated 256-byte predication buffer, creating it lazily in `COMMON` state.

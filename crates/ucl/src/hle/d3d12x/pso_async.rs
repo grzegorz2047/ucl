@@ -2769,7 +2769,7 @@ pub fn released(pso: usize) -> usize {
 /// Whether a draw or dispatch with `pso` now has the pipeline it stands for: not a stand-in, or
 /// one whose build succeeded (`put_off_line`'s skipped ones are those that had not).
 pub(super) fn has_real(pso: usize) -> bool {
-    entry(pso).is_none_or(|p| p.build.real.load(Ordering::Acquire) != 0)
+    pso != 0 && entry(pso).is_none_or(|p| p.build.real.load(Ordering::Acquire) != 0)
 }
 
 /// `pso` is a stand-in whose real pipeline is still being built.

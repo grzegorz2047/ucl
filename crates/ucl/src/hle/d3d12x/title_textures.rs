@@ -424,7 +424,7 @@ pub(super) use write_watch::refresh_for_with_writes;
 
 mod hot_blocks;
 use hot_blocks::*;
-pub(super) use hot_blocks::{coalesce_sparse_read_into, hot_looks as hot_looks_enabled, sparse_reads_cover_page};
+pub(super) use hot_blocks::{coalesce_sparse_read_into, hot_looks as hot_looks_enabled, sparse_reads_cover_range};
 
 mod page_walks;
 use page_walks::*;
@@ -486,7 +486,12 @@ use download_plans::*;
 mod fence_downloads;
 #[cfg(test)]
 use fence_downloads::*;
-pub(super) use fence_downloads::{PreparedDownloads, SubmitDownloadsError, complete_fence_downloads, log_fence_wait_telemetry, poll_fence_downloads, prepare_downloads, safe_fence_value, submit_prepared_downloads, tie_downloads, wait_safe_fence_value};
+pub(super) use fence_downloads::{
+    FenceVisibilityWait, PreparedDownloads, SubmitDownloadsError, begin_fence_wait_shutdown,
+    complete_fence_downloads, log_fence_wait_telemetry, note_fence_wait_wrapper_fallback,
+    notify_fence_waiters, poll_fence_downloads, prepare_downloads, safe_fence_value,
+    submit_prepared_downloads, tie_downloads, wait_safe_fence_value,
+};
 
 
 #[cfg(test)]

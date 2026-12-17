@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use windows::core::Interface;
 use windows::Win32::Foundation::HANDLE;
@@ -153,12 +153,28 @@ fn table() -> &'static FenceTable {
     T.get_or_init(FenceTable::new)
 }
 
+static WORKER_EXITED: AtomicBool = AtomicBool::new(false);
+
+/// True once the `ucl-fences` background worker failed to spawn or exited unexpectedly.
+pub(super) fn worker_stopped() -> bool {
+    WORKER_EXITED.load(Ordering::Acquire)
+}
+
 /// the event a completion sets (auto-reset); the first use starts the thread that follows it
 fn event() -> usize {
     static E: OnceLock<usize> = OnceLock::new();
     *E.get_or_init(|| unsafe {
         let e = th::CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) as usize;
         let spawned = std::thread::Builder::new().name("ucl-fences".into()).spawn(move || {
+            struct WorkerExitGuard;
+            impl Drop for WorkerExitGuard {
+                fn drop(&mut self) {
+                    WORKER_EXITED.store(true, Ordering::Release);
+                    crate::xlog_error!("D3D12.X: ucl-fences worker exited unexpectedly");
+                    super::title_textures::notify_fence_waiters();
+                }
+            }
+            let _exit_guard = WorkerExitGuard;
             crate::hle::thread_priority::boost_xcl_frame_thread("ucl-fences");
             loop {
                 th::WaitForSingleObject(e as _, th::INFINITE);
@@ -167,7 +183,9 @@ fn event() -> usize {
             }
         });
         if let Err(err) = spawned {
+            WORKER_EXITED.store(true, Ordering::Release);
             crate::xlog_error!("D3D12.X: no thread for the fences' completed values: {err}");
+            super::title_textures::notify_fence_waiters();
         }
         e
     })

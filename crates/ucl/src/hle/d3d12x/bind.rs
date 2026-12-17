@@ -1809,23 +1809,36 @@ pub(super) unsafe extern "system" fn set_graphics_root_constants(this: *mut c_vo
     }
 }
 
+/// Testable core for [`record_root_sparse_read`]: checks full-interval coverage so overlapping
+/// root reads (such as an unknown-VA 256 KiB fallback followed by a rebind at `+252 KiB`) always
+/// extend through their uncovered tail.
+#[inline]
+fn record_root_sparse_read_with(
+    dst: &mut Vec<(usize, usize)>,
+    va: u64,
+    room_at_va: impl FnOnce(u64) -> Option<u64>,
+) {
+    if va == 0 {
+        return;
+    }
+    const FALLBACK_LEN: usize = 256 << 10;
+    const MAX_LEN: usize = 256 << 20;
+    let at = va as usize;
+    let len = room_at_va(va)
+        .map_or(FALLBACK_LEN, |room| usize::try_from(room).unwrap_or(MAX_LEN).clamp(0x1000, MAX_LEN));
+    if super::title_textures::sparse_reads_cover_range(dst, at, len) {
+        return;
+    }
+    super::title_textures::coalesce_sparse_read_into(dst, at, len);
+}
+
 /// Record a root CBV/SRV/UAV GPU address into `s.sparse_reads` when `UCL_WATCH_HOT=1` is active.
-/// Queries `real::console_buffer_room_at_va(va)` only when `va`'s 4 KiB page is not already
-/// covered by `s.sparse_reads` so repeat root binds pay zero extra locks.
 #[inline]
 fn record_root_sparse_read(dst: &mut Vec<(usize, usize)>, va: u64) {
     if va == 0 || !super::title_textures::hot_looks_enabled() {
         return;
     }
-    let at = va as usize;
-    if super::title_textures::sparse_reads_cover_page(dst, at) {
-        return;
-    }
-    const FALLBACK_LEN: usize = 256 << 10;
-    const MAX_LEN: usize = 256 << 20;
-    let len = super::real::console_buffer_room_at_va(va)
-        .map_or(FALLBACK_LEN, |room| usize::try_from(room).unwrap_or(MAX_LEN).clamp(0x1000, MAX_LEN));
-    super::title_textures::coalesce_sparse_read_into(dst, at, len);
+    record_root_sparse_read_with(dst, va, super::real::console_buffer_room_at_va);
 }
 
 /// Coalesce all root-descriptor sparse reads recorded on `list` into `out`.

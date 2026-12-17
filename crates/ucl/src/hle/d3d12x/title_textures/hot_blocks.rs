@@ -1358,14 +1358,23 @@ pub(in crate::hle::d3d12x) fn coalesce_sparse_read_into(
     }
 }
 
-/// Whether `[lo, lo + 4096)` is already covered by sorted, disjoint `(start, len)` intervals.
+/// Whether the full page-aligned span `[at, at + len)` is already covered by sorted, disjoint
+/// `(start, len)` intervals.
 #[inline]
-pub(in crate::hle::d3d12x) fn sparse_reads_cover_page(reads: &[(usize, usize)], at: usize) -> bool {
-    if reads.is_empty() || at == 0 {
+pub(in crate::hle::d3d12x) fn sparse_reads_cover_range(
+    reads: &[(usize, usize)],
+    at: usize,
+    len: usize,
+) -> bool {
+    if reads.is_empty() || at == 0 || len == 0 {
         return false;
     }
-    let lo = at & !0xFFF;
-    let hi = lo.saturating_add(0x1000);
+    const PAGE: usize = 0x1000;
+    let lo = at & !(PAGE - 1);
+    let hi = at.saturating_add(len).saturating_add(PAGE - 1) & !(PAGE - 1);
+    if hi <= lo {
+        return false;
+    }
     let pos = reads.partition_point(|&(b, n)| b.saturating_add(n) <= lo);
     reads
         .get(pos)

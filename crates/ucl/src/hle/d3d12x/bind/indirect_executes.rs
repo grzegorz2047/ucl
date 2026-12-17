@@ -21,17 +21,18 @@ pub(in crate::hle::d3d12x) unsafe fn execute_indirect_classified(
         }
         (state.pso, state.resolution.clone())
     });
-    execute_indirect_snapshot(
+    let _ = execute_indirect_snapshot(
         this, sig, max, args, args_off, count_buf, count_off, signature, pso, resolution, true,
-    )
+    );
 }
 
 /// A put-off dispatching ExecuteIndirect recorded at the submit (`list_x`): as the title's call,
-/// never put off again.
+/// never put off again. Returns `true` iff indirect work was actually emitted onto `this`
+/// (`false` when skipped or dropped).
 pub(in crate::hle::d3d12x) unsafe fn execute_indirect_retained(
     this: *mut c_void, sig: usize, max: u32, args: usize, args_off: u64,
     count_buf: usize, count_off: u64, signature: IndirectSignatureInfo,
-) {
+) -> bool {
     let (pso, resolution) = with(this, |state| (state.pso, state.resolution.clone()));
     execute_indirect_snapshot(
         this, sig, max, args, args_off, count_buf, count_off, signature, pso, resolution, false,
@@ -87,7 +88,7 @@ unsafe fn execute_indirect_snapshot(
     this: *mut c_void, sig: usize, max: u32, args: usize, args_off: u64,
     count_buf: usize, count_off: u64, signature: IndirectSignatureInfo, raw_pso: usize,
     resolution: Option<super::super::pso_async::PipelineResolution>, allow_defer: bool,
-) {
+) -> bool {
     type F = unsafe extern "system" fn(*mut c_void, usize, u32, usize, u64, usize, u64);
     let pc: F = std::mem::transmute(super::super::real::orig_fn(this, 59));
     let dispatches = signature.dispatches();
@@ -101,14 +102,14 @@ unsafe fn execute_indirect_snapshot(
     });
     // Validate before capture reads CPU addresses or the dispatch is deferred.
     if max == 0 {
-        return;
+        return false;
     }
     let stride = signature.record_stride();
     let arguments = indirect_range(args, args_off, u64::from(stride.max(4)));
     let counter = if count_buf == 0 { Some((0, None)) } else { indirect_range(count_buf, count_off, 4) };
     let (Some((pc_args, commands_at)), Some((pc_count, counter_at))) = (arguments, counter) else {
         count_indirect_skip(dispatches);
-        return;
+        return false;
     };
     let count_at = counter_at.map(|(at, _)| at);
     let max = if let Some((_, n)) = commands_at.filter(|_| stride != 0) {
@@ -118,7 +119,7 @@ unsafe fn execute_indirect_snapshot(
             // the tail would silently change an exact command count.
             if count_buf == 0 {
                 count_indirect_skip(dispatches);
-                return;
+                return false;
             }
             note_clamped_indirect(max, fits, n);
         }
@@ -128,7 +129,7 @@ unsafe fn execute_indirect_snapshot(
     };
     if pc_args.checked_add(u64::from(max) * u64::from(stride)).is_none() {
         count_indirect_skip(dispatches);
-        return;
+        return false;
     }
     if super::super::title_textures::hot_looks_enabled() {
         if let Some((base, remaining)) = commands_at {
@@ -156,14 +157,14 @@ unsafe fn execute_indirect_snapshot(
             sig, max, args, args_off, count_buf, count_off, signature,
         }) {
             super::super::capture::outcome(super::super::capture::Outcome::Deferred);
-            return;
+            return false;
         }
     }
     super::super::submit_markers::note_op(this, super::super::submit_markers::OpKind::ExecuteIndirect);
     let Some((pso, bound_unbuilt)) = resolve_indirect_pipeline(this as usize, raw_pso, resolution) else {
         ei_work(this, dispatches, super::super::targets::SKIPPED);
         count_indirect_skip(dispatches);
-        return;
+        return false;
     };
     if !dispatches {
         super::super::list_x::note_quad_mask_draw(this, pso, false, max, 1);
@@ -185,10 +186,10 @@ unsafe fn execute_indirect_snapshot(
                         "D3D12.X: ExecuteIndirect with a direct 1-pass mesh pipeline and a non-plain DispatchMesh signature skipped"
                     );
                 }
-                return;
+                return false;
             };
             if max == 0 || args == 0 {
-                return;
+                return false;
             }
             let validated = (|| -> Result<(usize, u32, Option<usize>), String> {
                 let Some((src, n)) = commands_at else {
@@ -218,16 +219,16 @@ unsafe fn execute_indirect_snapshot(
                             "D3D12.X: direct 1-pass mesh ExecuteIndirect skipped: {e} ({n} for this reason so far)"
                         );
                     }
-                    return;
+                    return false;
                 }
             };
             if two_pass_defer()
                 && defer_direct_mesh_indirect(this, pso, raw_pso, sig, msig, max, src, count_ptr)
             {
-                return;
+                return true;
             }
             flush_two_pass(this, RunEnd::Draw);
-            let Some(list) = ID3D12GraphicsCommandList::from_raw_borrowed(&this) else { return };
+            let Some(list) = ID3D12GraphicsCommandList::from_raw_borrowed(&this) else { return false };
             super::super::gpu_times::before(this, pso, super::super::gpu_times::Kind::DirectMesh, [max, 0, 0], true);
             let run = (|| -> Result<(), String> {
                 let commands = max as usize * msig.byte_stride as usize;
@@ -259,6 +260,7 @@ unsafe fn execute_indirect_snapshot(
                     ei_work(this, false, super::super::targets::RAN);
                     super::super::gpu_watchdog::note(raw_pso, super::super::gpu_watchdog::INDIRECT_DIRECT_MESH, [max, 0, 0]);
                     count(DRAWS);
+                    return true;
                 }
                 Err(e) => {
                     ei_work(this, false, super::super::targets::SKIPPED);
@@ -268,9 +270,9 @@ unsafe fn execute_indirect_snapshot(
                             "D3D12.X: direct 1-pass mesh ExecuteIndirect skipped: {e} ({n} for this reason so far)"
                         );
                     }
+                    return false;
                 }
             }
-            return;
         }
         // A pipeline still being built (or whose build finished after the resolve): its
         // stand-in draws nothing, and the list may hold UCL's ABI root signature from a
@@ -288,7 +290,7 @@ unsafe fn execute_indirect_snapshot(
             if N.fetch_add(1, Ordering::Relaxed) < 4 {
                 crate::xlog_warn!("D3D12.X: ExecuteIndirect with a pipeline that is still being built skipped");
             }
-            return;
+            return false;
         }
         DrawPipeline::Other => None,
     };
@@ -305,7 +307,7 @@ unsafe fn execute_indirect_snapshot(
             if N.fetch_add(1, Ordering::Relaxed) < 4 {
                 crate::xlog_warn!("D3D12.X: ExecuteIndirect with a two-pass pipeline and a signature that is not a plain DispatchMesh one (root arguments, or no companion Dispatch) skipped");
             }
-            return;
+            return false;
         };
         // (UCL_TWO_PASS_BATCH=2: one command whose arguments and count are in unified memory
         // deferred; anything else as without, after the deferred draws before it. Not with a vertex
@@ -319,13 +321,13 @@ unsafe fn execute_indirect_snapshot(
             };
             if let (Some(src), Some(count)) = (src, count) {
                 if defer_execute_indirect(this, &tp, pso, raw_pso, sig, msig, max, src, count) {
-                    return;
+                    return true;
                 }
             }
         }
         flush_two_pass(this, RunEnd::Draw);
         {
-            let Some(list) = ID3D12GraphicsCommandList::from_raw_borrowed(&this) else { return };
+            let Some(list) = ID3D12GraphicsCommandList::from_raw_borrowed(&this) else { return false };
             super::super::gpu_times::before(this, pso, super::super::gpu_times::Kind::Mesh(tp.kind), [max, 0, 0], true);
             let run = (|| -> Result<(), String> {
                 if max == 0 || args == 0 {
@@ -624,6 +626,7 @@ unsafe fn execute_indirect_snapshot(
                     if n <= 8 || n.is_power_of_two() {
                         crate::xlog_info!("D3D12.X: two-pass ExecuteIndirect(DispatchMesh) #{n} (max {max}, {} pass, split {}, kind {})", if tp.draw == TwoPassDraw::Vertices { "vertex" } else { "mesh" }, tp.mesh_groups_per_record, tp.kind);
                     }
+                    return true;
                 }
                 Err(e) => {
                     mesh_work(this, super::super::targets::SKIPPED);
@@ -631,9 +634,9 @@ unsafe fn execute_indirect_snapshot(
                     if let Some(n) = indirect_skip_to_log(&e) {
                         crate::xlog_warn!("D3D12.X: two-pass ExecuteIndirect skipped: {e} ({n} for this reason so far)");
                     }
+                    return false;
                 }
             }
-            return;
         }
     }
     flush_two_pass(this, RunEnd::Draw);
@@ -655,7 +658,7 @@ unsafe fn execute_indirect_snapshot(
                     "D3D12.X: ExecuteIndirect with mesh pipeline ({pso:#x}) skipped – PC pipeline is a mesh shader"
                 );
             }
-            return;
+            return false;
         }
         // a console compute program without a translation (its build failed): nothing to run,
         // as for Dispatch. The PC call would run it with the list's compute root signature, which
@@ -671,17 +674,17 @@ unsafe fn execute_indirect_snapshot(
             if N.fetch_add(1, Ordering::Relaxed) < 4 {
                 crate::xlog_warn!("D3D12.X: ExecuteIndirect dispatch with a pipeline that has no translated console shader ({raw_pso:#x}) skipped");
             }
-            return;
+            return false;
         }
         // a PC pipeline: the title's root signature, as for a draw (`graphics_bound`)
         // (a dispatch does not use it: it goes on without one)
-        let Some(list) = ID3D12GraphicsCommandList::from_raw_borrowed(&this) else { return };
+        let Some(list) = ID3D12GraphicsCommandList::from_raw_borrowed(&this) else { return false };
         if !dispatches {
             if let Err(why) = bind_title_root_signature(this, list) {
                 note_title_root_skip(why);
                 ei_work(this, dispatches, super::super::targets::SKIPPED);
                 count(DRAWS_SKIPPED);
-                return;
+                return false;
             }
         } else {
             super::super::va_checks::note(
@@ -730,7 +733,7 @@ unsafe fn execute_indirect_snapshot(
             invalidate_pc_root_cache(this, false);
         }
         super::super::gpu_profile::end(this, t);
-        return;
+        return true;
     }
     if signature.root_changes() {
         ei_work(this, dispatches, super::super::targets::SKIPPED);
@@ -738,11 +741,11 @@ unsafe fn execute_indirect_snapshot(
         if N.fetch_add(1, Ordering::Relaxed) < 4 {
             crate::xlog_warn!("D3D12.X: ExecuteIndirect that changes root arguments with a translated pipeline skipped");
         }
-        return;
+        return false;
     }
-    let Some(list) = ID3D12GraphicsCommandList::from_raw_borrowed(&this) else { return };
+    let Some(list) = ID3D12GraphicsCommandList::from_raw_borrowed(&this) else { return false };
     if !gfx && super::super::real::skip_named_cs(pso) {
-        return;
+        return false;
     }
     // an indirect draw gets its frame trace line as a direct one (`graphics_bound`), marked
     if gfx && super::super::present::trace_frame() {
@@ -808,7 +811,7 @@ unsafe fn execute_indirect_snapshot(
                 }
                 ei_work(this, dispatches, super::super::targets::RAN);
                 count(DISPATCHES);
-                return;
+                return true;
             }
             Ok(Indirect::Whole) => {}
             Err(e) => {
@@ -818,7 +821,7 @@ unsafe fn execute_indirect_snapshot(
                 if N.fetch_add(1, Ordering::Relaxed) < 4 {
                     crate::xlog_warn!("D3D12.X: split ExecuteIndirect skipped: {e}");
                 }
-                return;
+                return false;
             }
         }
     }
@@ -848,7 +851,7 @@ unsafe fn execute_indirect_snapshot(
                             }
                             ei_work(this, dispatches, super::super::targets::SKIPPED);
                             count(DISPATCHES_SKIPPED);
-                            return;
+                            return false;
                         }
                     }
                 }
@@ -863,7 +866,7 @@ unsafe fn execute_indirect_snapshot(
                         }
                         ei_work(this, dispatches, super::super::targets::SKIPPED);
                         count(DISPATCHES_SKIPPED);
-                        return;
+                        return false;
                     }
                     Err(e) => {
                         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -872,7 +875,7 @@ unsafe fn execute_indirect_snapshot(
                         }
                         ei_work(this, dispatches, super::super::targets::SKIPPED);
                         count(DISPATCHES_SKIPPED);
-                        return;
+                        return false;
                     }
                 }
             }
@@ -995,6 +998,7 @@ unsafe fn execute_indirect_snapshot(
                     view_heap,
                 );
             }
+            true
         }
         Err(e) => {
             ei_work(this, dispatches, super::super::targets::SKIPPED);
@@ -1003,6 +1007,7 @@ unsafe fn execute_indirect_snapshot(
             if N.fetch_add(1, Ordering::Relaxed) < 4 {
                 crate::xlog_warn!("D3D12.X: ExecuteIndirect with a translated pipeline skipped: {e}");
             }
+            false
         }
     }
 }

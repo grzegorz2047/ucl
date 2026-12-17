@@ -161,8 +161,49 @@ pub(super) unsafe extern "system" fn fence_get_completed_value(this: *mut c_void
     super::super::title_textures::safe_fence_value(this as usize, v)
 }
 
-/// Bounded wait ceiling when aligning `SetEventOnCompletion` wakeups with `safe_fence_value`.
-const FENCE_WAIT_VISIBLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// Bounded wait slice when aligning `SetEventOnCompletion` wakeups with `safe_fence_value`.
+/// If a slice expires while the device and `ucl-fences` worker are alive, the wait warns once
+/// and keeps waiting in bounded slices rather than waking the title early with stale data.
+const FENCE_WAIT_VISIBLE_SLICE: std::time::Duration = std::time::Duration::from_secs(5);
+
+const HR_DEVICE_REMOVED: HRESULT = windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED.0;
+const HR_E_FAIL: HRESULT = 0x8000_4005u32 as i32;
+const HR_E_OUTOFMEMORY: HRESULT = 0x8007_000Eu32 as i32;
+
+/// Map the visibility wait outcome on the blocking `SetEventOnCompletion(value, NULL)` path
+/// onto an honest `HRESULT`. Never returns fake `S_OK` when the wait did not reach `Ready`.
+fn decide_blocking_fence_wait(hr: HRESULT, outcome: super::super::title_textures::FenceVisibilityWait) -> HRESULT {
+    use super::super::title_textures::FenceVisibilityWait;
+    match outcome {
+        FenceVisibilityWait::Ready { .. } => hr,
+        FenceVisibilityWait::DeviceRemoved { .. } => HR_DEVICE_REMOVED,
+        FenceVisibilityWait::WorkerStopped { .. }
+        | FenceVisibilityWait::Cancelled { .. }
+        | FenceVisibilityWait::TimedOut { .. } => HR_E_FAIL,
+    }
+}
+
+/// Decide whether the `SetEventOnCompletion(value, event)` callback should signal the title's
+/// event. Only `Ready` and `DeviceRemoved` (which matches D3D12's device-removal event signaling
+/// with `GetCompletedValue() == u64::MAX`) signal the title; abnormal termination never wakes
+/// the title early with stale visibility.
+fn should_signal_title_event(
+    fence: usize,
+    target: u64,
+    outcome: super::super::title_textures::FenceVisibilityWait,
+) -> bool {
+    use super::super::title_textures::FenceVisibilityWait;
+    match outcome {
+        FenceVisibilityWait::Ready { .. } | FenceVisibilityWait::DeviceRemoved { .. } => true,
+        FenceVisibilityWait::Cancelled { .. } => false,
+        FenceVisibilityWait::WorkerStopped { visible } | FenceVisibilityWait::TimedOut { visible } => {
+            crate::xlog_error!(
+                "D3D12.X: withholding title fence event after abnormal visibility wait termination (fence={fence:#x}, target={target}, visible={visible}, outcome={outcome:?})"
+            );
+            false
+        }
+    }
+}
 
 /// A `fence_set_event_on_completion` wait: an owned clone of the fence, the awaited value, the
 /// title's event, UCL's own event the fence sets, and the thread-pool wait on it (0 until registered).
@@ -174,16 +215,25 @@ struct FenceWait {
     wait: AtomicUsize,
 }
 
-unsafe extern "system" fn fence_wait_fired(ctx: *mut c_void, _timed_out: bool) {
-    use windows_sys::Win32::System::Threading::{SetEvent, UnregisterWaitEx};
-    let w = ctx as *mut FenceWait;
+/// Shared completion step for both thread-pool and fallback-thread fence waiters.
+unsafe fn complete_fence_wait(w: *mut FenceWait) {
+    use windows_sys::Win32::System::Threading::SetEvent;
     super::super::sparse::settle_readbacks_try();
-    let _ = super::super::title_textures::wait_safe_fence_value(
+    let fence_key = (*w).fence.as_raw() as usize;
+    let outcome = super::super::title_textures::wait_safe_fence_value(
         &(*w).fence,
         (*w).value,
-        FENCE_WAIT_VISIBLE_TIMEOUT,
+        FENCE_WAIT_VISIBLE_SLICE,
     );
-    SetEvent((*w).title);
+    if should_signal_title_event(fence_key, (*w).value, outcome) {
+        SetEvent((*w).title);
+    }
+}
+
+unsafe extern "system" fn fence_wait_fired(ctx: *mut c_void, _timed_out: bool) {
+    use windows_sys::Win32::System::Threading::UnregisterWaitEx;
+    let w = ctx as *mut FenceWait;
+    complete_fence_wait(w);
     let mut wh = (*w).wait.load(Ordering::Acquire);
     while wh == 0 {
         std::hint::spin_loop();
@@ -193,6 +243,49 @@ unsafe extern "system" fn fence_wait_fired(ctx: *mut c_void, _timed_out: bool) {
     UnregisterWaitEx(wh as *mut c_void, std::ptr::null_mut());
     windows_sys::Win32::Foundation::CloseHandle((*w).own);
     drop(Box::from_raw(w));
+}
+
+/// Fallback waiter when `RegisterWaitForSingleObject` fails: keeps visibility alignment intact
+/// on a dedicated one-shot thread instead of silently falling back to an unaligned raw wait.
+unsafe fn fence_set_event_fallback_thread(
+    f: unsafe extern "system" fn(*mut c_void, u64, *mut c_void) -> HRESULT,
+    this: *mut c_void,
+    value: u64,
+    w: *mut FenceWait,
+) -> HRESULT {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    use windows_sys::Win32::System::Threading::{SetEvent, WaitForSingleObject, INFINITE};
+    super::super::title_textures::note_fence_wait_wrapper_fallback();
+    let own_raw = (*w).own as usize;
+    let w_raw = w as usize;
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancelled_bg = Arc::clone(&cancelled);
+    let spawned = std::thread::Builder::new().name("ucl-fence-wait".into()).spawn(move || {
+        let own = own_raw as *mut c_void;
+        let w = w_raw as *mut FenceWait;
+        WaitForSingleObject(own, INFINITE);
+        if !cancelled_bg.load(Ordering::Acquire) {
+            complete_fence_wait(w);
+        }
+        windows_sys::Win32::Foundation::CloseHandle(own);
+        drop(Box::from_raw(w));
+    });
+    if let Err(err) = spawned {
+        crate::xlog_error!(
+            "D3D12.X: RegisterWaitForSingleObject and fallback waiter thread both failed for fence {:#x} value {value}: {err}",
+            this as usize
+        );
+        windows_sys::Win32::Foundation::CloseHandle((*w).own);
+        drop(Box::from_raw(w));
+        return HR_E_OUTOFMEMORY;
+    }
+    let hr = f(this, value, own_raw as *mut c_void);
+    if hr < 0 {
+        cancelled.store(true, Ordering::Release);
+        SetEvent(own_raw as *mut c_void);
+    }
+    hr
 }
 
 /// Fence::SetEventOnCompletion. Once copies back land asynchronously, the title's event is set
@@ -214,29 +307,33 @@ pub(super) unsafe extern "system" fn fence_set_event_on_completion(this: *mut c_
         };
         if event.is_null() && hr >= 0 {
             super::super::sparse::settle_readbacks_try();
-            if let Some(fence) = ID3D12Fence::from_raw_borrowed(&this) {
-                let _ = super::super::title_textures::wait_safe_fence_value(
-                    fence,
-                    value,
-                    FENCE_WAIT_VISIBLE_TIMEOUT,
-                );
-            }
+            let Some(fence) = ID3D12Fence::from_raw_borrowed(&this) else {
+                return HR_E_FAIL;
+            };
+            let outcome = super::super::title_textures::wait_safe_fence_value(
+                fence,
+                value,
+                FENCE_WAIT_VISIBLE_SLICE,
+            );
+            return decide_blocking_fence_wait(hr, outcome);
         }
         return hr;
     }
     let Some(fence) = ID3D12Fence::from_raw_borrowed(&this).cloned() else {
-        return f(this, value, event);
+        super::super::title_textures::note_fence_wait_wrapper_fallback();
+        crate::xlog_error!("D3D12.X: fence_set_event_on_completion could not borrow fence {:p}", this);
+        return HR_E_FAIL;
     };
     let own = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
     if own.is_null() {
-        return f(this, value, event);
+        super::super::title_textures::note_fence_wait_wrapper_fallback();
+        crate::xlog_error!("D3D12.X: CreateEventW failed for fence visibility wrapper on {:p}", this);
+        return HR_E_OUTOFMEMORY;
     }
     let w = Box::into_raw(Box::new(FenceWait { fence, value, own, title: event, wait: AtomicUsize::new(0) }));
     let mut wh = std::ptr::null_mut();
     if RegisterWaitForSingleObject(&mut wh, own, Some(fence_wait_fired), w as *const c_void, INFINITE, WT_EXECUTEONLYONCE) == 0 {
-        windows_sys::Win32::Foundation::CloseHandle(own);
-        drop(Box::from_raw(w));
-        return f(this, value, event);
+        return fence_set_event_fallback_thread(f, this, value, w);
     }
     (*w).wait.store(wh as usize, Ordering::Release);
     let hr = f(this, value, own);
@@ -265,6 +362,58 @@ pub(super) unsafe extern "system" fn fence_signal(this: *mut c_void, value: u64)
 
 #[cfg(test)]
 mod flags_tests;
+
+#[cfg(test)]
+mod wait_caller_tests {
+    use super::*;
+    use super::super::super::title_textures::FenceVisibilityWait;
+
+    #[test]
+    fn blocking_wait_outcome_propagates_device_removal_and_never_fakes_success() {
+        assert_eq!(decide_blocking_fence_wait(0, FenceVisibilityWait::Ready { visible: 7 }), 0);
+        assert_eq!(
+            decide_blocking_fence_wait(0, FenceVisibilityWait::DeviceRemoved { visible: u64::MAX }),
+            HR_DEVICE_REMOVED
+        );
+        assert_eq!(
+            decide_blocking_fence_wait(0, FenceVisibilityWait::WorkerStopped { visible: 6 }),
+            HR_E_FAIL
+        );
+        assert_eq!(
+            decide_blocking_fence_wait(0, FenceVisibilityWait::Cancelled { visible: 6 }),
+            HR_E_FAIL
+        );
+        assert_eq!(
+            decide_blocking_fence_wait(0, FenceVisibilityWait::TimedOut { visible: 6 }),
+            HR_E_FAIL
+        );
+    }
+
+    #[test]
+    fn event_callback_signals_only_ready_or_device_removed() {
+        assert!(should_signal_title_event(0x1000, 7, FenceVisibilityWait::Ready { visible: 7 }));
+        assert!(should_signal_title_event(
+            0x1000,
+            7,
+            FenceVisibilityWait::DeviceRemoved { visible: u64::MAX }
+        ));
+        assert!(!should_signal_title_event(
+            0x1000,
+            7,
+            FenceVisibilityWait::WorkerStopped { visible: 6 }
+        ));
+        assert!(!should_signal_title_event(
+            0x1000,
+            7,
+            FenceVisibilityWait::Cancelled { visible: 6 }
+        ));
+        assert!(!should_signal_title_event(
+            0x1000,
+            7,
+            FenceVisibilityWait::TimedOut { visible: 6 }
+        ));
+    }
+}
 
 #[cfg(test)]
 mod fast_fence_tests {
