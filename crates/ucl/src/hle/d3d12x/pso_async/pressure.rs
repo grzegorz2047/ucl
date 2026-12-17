@@ -59,9 +59,98 @@ pub(super) const NEVER_USED_BYPASS_COMMIT_BP: u16 = 9_200;
 /// Default minimum residency (seconds since `completed_secs`) before a never-used preloaded
 /// pipeline may be evicted under normal pressure (`UCL_PSO_EVICT_NEVER_USED_S`).
 pub(super) const DEFAULT_EVICT_NEVER_USED_SECS: u64 = 300;
+/// Tight-VRAM opt-in defaults (`UCL_PSO_TIGHT_VRAM_EVICT=1`, default OFF).
+pub(super) const TIGHT_VRAM_EVICT_PER_TURN: u64 = 32;
+pub(super) const TIGHT_VRAM_EVICT_IDLE_SECS: u64 = 20;
+pub(super) const TIGHT_VRAM_EVICT_NEVER_USED_SECS: u64 = 30;
+pub(super) const TIGHT_VRAM_MIN_UNUSED_FRAMES: u64 = 120;
+pub(super) const TIGHT_VRAM_MIN_RESIDENT_SECS: u64 = 20;
+/// Local VRAM utilization ratio (`90%`) at or above which `UCL_PSO_TIGHT_VRAM_EVICT=1` bypasses
+/// `min_never_used_secs` so preloaded unused pipelines can reclaim shader heap memory promptly.
+pub(super) const TIGHT_VRAM_NEVER_USED_BYPASS_BP: u16 = 9_000;
 /// Number of advancing presents required after a stalled period before wall-clock eviction may
-/// resume (outside a critical host-memory emergency).
+/// resume (outside a critical host-memory emergency or tight-VRAM over-budget stall override).
 pub(super) const STALL_RECOVERY_GRACE_FRAMES: u64 = DEFAULT_WALL_CLOCK_MIN_IDLE_FRAMES;
+
+/// Parse `UCL_PSO_TIGHT_VRAM_EVICT` (opt-in default OFF; `1`/`true`/`on` enables).
+pub(super) fn parse_tight_vram_evict(value: Option<&str>) -> bool {
+    match value.map(str::trim) {
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on") => true,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_TIGHT_VRAM_EVICT_OVERRIDE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) struct TestTightVramEvictGuard(Option<bool>);
+
+#[cfg(test)]
+impl TestTightVramEvictGuard {
+    pub(super) fn set(enabled: bool) -> Self {
+        Self(TEST_TIGHT_VRAM_EVICT_OVERRIDE.with(|c| c.replace(Some(enabled))))
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestTightVramEvictGuard {
+    fn drop(&mut self) {
+        TEST_TIGHT_VRAM_EVICT_OVERRIDE.with(|c| c.set(self.0));
+    }
+}
+
+/// Whether opt-in tight-VRAM PSO eviction and preload capping (`UCL_PSO_TIGHT_VRAM_EVICT=1`,
+/// default OFF) is enabled.
+pub(super) fn tight_vram_evict_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(ov) = TEST_TIGHT_VRAM_EVICT_OVERRIDE.with(|c| c.get()) {
+        return ov;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        parse_tight_vram_evict(std::env::var("UCL_PSO_TIGHT_VRAM_EVICT").ok().as_deref())
+    })
+}
+
+/// True when `tight_vram_evict` is enabled and adapter-local VRAM is under pressure
+/// (`sample.usage >= 90%` of `sample.budget` OR `hard_reclaim_active`), bypassing
+/// `min_never_used_secs` so idle preloaded pipelines can be evicted early.
+pub(super) fn is_tight_vram_never_used_bypass(
+    tight_vram_evict: bool,
+    sample: Option<PressureSample>,
+    hard_reclaim_active: bool,
+) -> bool {
+    if !tight_vram_evict {
+        return false;
+    }
+    if hard_reclaim_active {
+        return true;
+    }
+    sample.is_some_and(|s| {
+        s.segment.budget != 0
+            && u128::from(s.segment.usage) * 10_000
+                >= u128::from(s.segment.budget) * u128::from(TIGHT_VRAM_NEVER_USED_BYPASS_BP)
+    })
+}
+
+/// True when `tight_vram_evict` is enabled and local VRAM exceeds its budget
+/// (`sample.usage > sample.budget` OR `local_over_budget_active`), allowing wall-clock eviction
+/// to proceed during compile stalls instead of blocking until frames resume.
+pub(super) fn is_tight_vram_stall_evict_emergency(
+    tight_vram_evict: bool,
+    sample: Option<PressureSample>,
+    local_over_budget_active: bool,
+) -> bool {
+    if !tight_vram_evict {
+        return false;
+    }
+    local_over_budget_active
+        || sample.is_some_and(|s| s.segment.budget != 0 && s.segment.usage > s.segment.budget)
+}
 
 pub(super) fn is_critical_host_emergency(host_ram: Option<HostRamSample>) -> bool {
     let Some(h) = host_ram else {
@@ -112,18 +201,40 @@ pub(super) fn effective_clock_for_turn(
     clock
 }
 
-pub(super) fn effective_clock_for_turn_with_host_ram(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn effective_clock_for_turn_with_vram(
     mut clock: EvictionClockPolicy,
+    wall_clock_suppressed: bool,
+    stall_exclusions: StallExclusionWindow,
+    sample: Option<PressureSample>,
+    host_ram: Option<HostRamSample>,
+    tight_vram_evict: bool,
+    local_over_budget_active: bool,
+    hard_reclaim_active: bool,
+) -> EvictionClockPolicy {
+    clock.bypass_never_used_grace = is_never_used_grace_bypassed(host_ram)
+        || is_tight_vram_never_used_bypass(tight_vram_evict, sample, hard_reclaim_active);
+    let stall_emergency = is_critical_host_emergency(host_ram)
+        || is_tight_vram_stall_evict_emergency(tight_vram_evict, sample, local_over_budget_active);
+    effective_clock_for_turn(clock, wall_clock_suppressed, stall_exclusions, stall_emergency)
+}
+
+#[cfg(test)]
+pub(super) fn effective_clock_for_turn_with_host_ram(
+    clock: EvictionClockPolicy,
     wall_clock_suppressed: bool,
     stall_exclusions: StallExclusionWindow,
     host_ram: Option<HostRamSample>,
 ) -> EvictionClockPolicy {
-    clock.bypass_never_used_grace = is_never_used_grace_bypassed(host_ram);
-    effective_clock_for_turn(
+    effective_clock_for_turn_with_vram(
         clock,
         wall_clock_suppressed,
         stall_exclusions,
-        is_critical_host_emergency(host_ram),
+        None,
+        host_ram,
+        false,
+        false,
+        false,
     )
 }
 
@@ -392,6 +503,7 @@ pub(super) struct PressureObserver {
     pub(super) admission: PressureAdmission,
     pub(super) limits: EvictionSelectionLimits,
     pub(super) clock: EvictionClockPolicy,
+    tight_vram_evict: bool,
     last_quick_misses: u64,
     last_policy_frame: Option<u64>,
     last_policy_secs: Option<u64>,
@@ -417,6 +529,7 @@ impl PressureObserver {
             held: Vec::with_capacity(limits.max_scan),
             limits,
             clock: EvictionClockPolicy::default(),
+            tight_vram_evict: false,
             last_quick_misses: 0,
             last_policy_frame: None,
             last_policy_secs: None,
@@ -436,6 +549,11 @@ impl PressureObserver {
 
     pub(super) fn with_host_ram(mut self, host_ram: HostRamPressureConfig) -> Self {
         self.admission = self.admission.with_host_ram(host_ram);
+        self
+    }
+
+    pub(super) fn with_tight_vram_evict(mut self, enabled: bool) -> Self {
+        self.tight_vram_evict = enabled;
         self
     }
 
@@ -674,11 +792,23 @@ impl PressureObserver {
             }
         }
         after_drain();
-        let effective_clock = effective_clock_for_turn_with_host_ram(
+        let (local_over_budget, hard_reclaim) = if self.tight_vram_evict {
+            (
+                super::super::vram::local_over_budget_active(),
+                super::super::vram::hard_reclaim_active(),
+            )
+        } else {
+            (false, false)
+        };
+        let effective_clock = effective_clock_for_turn_with_vram(
             self.clock,
             self.wall_clock_aging_suppressed(frame),
             self.stall_exclusions,
+            sample,
             host_ram,
+            self.tight_vram_evict,
+            local_over_budget,
+            hard_reclaim,
         );
         let (selected, deferred) =
             partition_eviction_candidates_with_clock(drained, frame, now_secs, limits, effective_clock);
@@ -808,10 +938,6 @@ fn parse_u64_clamped(raw: Option<&str>, default: u64, min: u64, max: u64) -> u64
         .clamp(min, max)
 }
 
-fn parse_env_u64(name: &str, default: u64, min: u64, max: u64) -> u64 {
-    parse_u64_clamped(std::env::var(name).ok().as_deref(), default, min, max)
-}
-
 pub(super) const DEFAULT_EVICT_AVAIL_ENTER_MB: u64 = 2048;
 const MIN_EVICT_AVAIL_ENTER_MB: u64 = 256;
 const MAX_EVICT_AVAIL_ENTER_MB: u64 = 32768;
@@ -850,19 +976,62 @@ pub(super) fn eviction_avail_enter_bytes() -> Option<u64> {
     eviction_avail_enter_bytes_for(policy, evict_avail_enter_mb())
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct PressureObserverDefaults {
+    pub(super) per_turn: usize,
+    pub(super) idle_secs: u64,
+    pub(super) never_used_secs: u64,
+    pub(super) min_unused_frames: u64,
+    pub(super) min_resident_secs: u64,
+}
+
+pub(super) fn resolve_pressure_observer_defaults(
+    tight_vram_evict: bool,
+    per_turn_env: Option<&str>,
+    idle_env: Option<&str>,
+    never_used_env: Option<&str>,
+) -> PressureObserverDefaults {
+    let default_per_turn = if tight_vram_evict { TIGHT_VRAM_EVICT_PER_TURN } else { 16 };
+    let default_idle_secs = if tight_vram_evict { TIGHT_VRAM_EVICT_IDLE_SECS } else { 60 };
+    let default_never_used_secs = if tight_vram_evict {
+        TIGHT_VRAM_EVICT_NEVER_USED_SECS
+    } else {
+        DEFAULT_EVICT_NEVER_USED_SECS
+    };
+    let min_unused_frames = if tight_vram_evict { TIGHT_VRAM_MIN_UNUSED_FRAMES } else { 600 };
+    let per_turn = parse_u64_clamped(per_turn_env, default_per_turn, 1, 64) as usize;
+    let idle_secs = parse_u64_clamped(idle_env, default_idle_secs, 10, MAX_BACKOFF_UNUSED_SECS);
+    let never_used_secs = parse_u64_clamped(never_used_env, default_never_used_secs, 0, MAX_BACKOFF_UNUSED_SECS);
+    let min_resident_secs = if tight_vram_evict {
+        idle_secs.min(TIGHT_VRAM_MIN_RESIDENT_SECS)
+    } else {
+        30
+    };
+    PressureObserverDefaults {
+        per_turn,
+        idle_secs,
+        never_used_secs,
+        min_unused_frames,
+        min_resident_secs,
+    }
+}
+
 fn pressure_observer() -> Option<&'static Mutex<PressureObserver>> {
     static OBSERVER: OnceLock<Option<Mutex<PressureObserver>>> = OnceLock::new();
     OBSERVER.get_or_init(|| {
         let policy = pressure_policy_mode()?;
         debug_assert!(rebuild_recipes_enabled());
-        let per_turn = parse_env_u64("UCL_PSO_EVICT_PER_TURN", 16, 1, 64) as usize;
-        let idle_secs = parse_env_u64("UCL_PSO_EVICT_IDLE_S", 60, 10, MAX_BACKOFF_UNUSED_SECS);
-        let never_used_secs = parse_env_u64(
-            "UCL_PSO_EVICT_NEVER_USED_S",
-            DEFAULT_EVICT_NEVER_USED_SECS,
-            0,
-            MAX_BACKOFF_UNUSED_SECS,
+        let tight_vram = tight_vram_evict_enabled();
+        let defaults = resolve_pressure_observer_defaults(
+            tight_vram,
+            std::env::var("UCL_PSO_EVICT_PER_TURN").ok().as_deref(),
+            std::env::var("UCL_PSO_EVICT_IDLE_S").ok().as_deref(),
+            std::env::var("UCL_PSO_EVICT_NEVER_USED_S").ok().as_deref(),
         );
+        let per_turn = defaults.per_turn;
+        let idle_secs = defaults.idle_secs;
+        let never_used_secs = defaults.never_used_secs;
+        let min_unused_frames = defaults.min_unused_frames;
         let avail_enter_mb = evict_avail_enter_mb();
         let config = PressureAdmissionConfig {
             enabled: true,
@@ -873,13 +1042,13 @@ fn pressure_observer() -> Option<&'static Mutex<PressureObserver>> {
         let limits = EvictionSelectionLimits {
             max_scan: 256,
             max_select: per_turn.saturating_mul(2).max(16),
-            min_unused_frames: 600,
+            min_unused_frames,
             min_resident_frames: 60,
         };
         let clock = EvictionClockPolicy {
             min_unused_secs: idle_secs,
             min_unused_floor_frames: DEFAULT_WALL_CLOCK_MIN_IDLE_FRAMES,
-            min_resident_secs: 30,
+            min_resident_secs: defaults.min_resident_secs,
             skip_pinned: true,
             min_never_used_secs: never_used_secs,
             bypass_never_used_grace: false,
@@ -894,16 +1063,22 @@ fn pressure_observer() -> Option<&'static Mutex<PressureObserver>> {
             sys_commit_exit_bp: 7_500,
         };
         let gfx_label = if evict_graphics_enabled() { "compute+graphics" } else { "compute-only" };
+        let tight_label = if tight_vram { ", tight_vram=1" } else { "" };
         match policy {
             PressurePolicyMode::Shadow => crate::xlog_info!(
-                "D3D12.X: UCL_PSO_PRESSURE_OBSERVE=1 - shadowing {gfx_label} pipeline pressure eviction (idle>={idle_secs}s/600f, never_used>={never_used_secs}s, avail_phys<{avail_enter_mb} MB or commit>=85% or local>=90%)"
+                "D3D12.X: UCL_PSO_PRESSURE_OBSERVE=1 - shadowing {gfx_label} pipeline pressure eviction (idle>={idle_secs}s/{min_unused_frames}f, never_used>={never_used_secs}s{tight_label}, avail_phys<{avail_enter_mb} MB or commit>=85% or local>=90%)"
             ),
             PressurePolicyMode::Active => crate::xlog_info!(
-                "D3D12.X: UCL_PSO_PRESSURE_EVICT=1 - evicting old rebuildable {gfx_label} pipelines (up to {per_turn}/turn, idle>={idle_secs}s/600f, never_used>={never_used_secs}s, avail_phys<{avail_enter_mb} MB or commit>=85% or local>=90%)"
+                "D3D12.X: UCL_PSO_PRESSURE_EVICT=1 - evicting old rebuildable {gfx_label} pipelines (up to {per_turn}/turn, idle>={idle_secs}s/{min_unused_frames}f, never_used>={never_used_secs}s{tight_label}, avail_phys<{avail_enter_mb} MB or commit>=85% or local>=90%)"
             ),
         }
-        PressureObserver::new(config, limits)
-            .map(|o| Mutex::new(o.with_clock_policy(clock).with_host_ram(host_ram)))
+        PressureObserver::new(config, limits).map(|o| {
+            Mutex::new(
+                o.with_clock_policy(clock)
+                    .with_host_ram(host_ram)
+                    .with_tight_vram_evict(tight_vram),
+            )
+        })
     }).as_ref()
 }
 
@@ -954,4 +1129,340 @@ pub(crate) fn observe_pressure_turn(
         pipeline_pressure_stats(),
         restoration_driver_ms,
     ))
+}
+
+#[cfg(test)]
+mod tight_vram_tests {
+    use super::*;
+
+    #[repr(C)]
+    struct FakeTightPso {
+        vtable: *const usize,
+        refs: AtomicUsize,
+    }
+
+    unsafe extern "system" fn fake_tight_add_ref(this: *mut std::ffi::c_void) -> u32 {
+        (*(this as *mut FakeTightPso)).refs.fetch_add(1, Ordering::Relaxed) as u32 + 1
+    }
+
+    unsafe extern "system" fn fake_tight_release(this: *mut std::ffi::c_void) -> u32 {
+        (*(this as *mut FakeTightPso)).refs.fetch_sub(1, Ordering::Relaxed) as u32 - 1
+    }
+
+    fn vram_sample(turn: u64, usage: u64, budget: u64) -> PressureSample {
+        PressureSample {
+            observed_turn: turn,
+            segment: crate::hle::d3d12x::memory_report::Segment { usage, budget },
+        }
+    }
+
+    fn build_completed(recipe: &Recipe) -> Arc<Build> {
+        let build = Arc::new(Build::new_keyed_kind(
+            recipe.initial_job(),
+            false,
+            None,
+            Some(recipe.clone()),
+            PipelineKind::Compute,
+        ));
+        let job = build.job.lock().unwrap().take().unwrap();
+        complete(&build, job());
+        build
+    }
+
+    #[test]
+    fn tight_vram_evict_defaults_off_and_preserves_legacy_policy() {
+        assert!(!parse_tight_vram_evict(None));
+        assert!(!parse_tight_vram_evict(Some("")));
+        assert!(!parse_tight_vram_evict(Some("0")));
+        assert!(!parse_tight_vram_evict(Some("false")));
+        assert!(!parse_tight_vram_evict(Some("off")));
+        assert!(!parse_tight_vram_evict(Some("bogus")));
+        assert!(parse_tight_vram_evict(Some("1")));
+        assert!(parse_tight_vram_evict(Some(" true ")));
+        assert!(parse_tight_vram_evict(Some("ON")));
+
+        {
+            let _off = TestTightVramEvictGuard::set(false);
+            assert!(!tight_vram_evict_enabled());
+            let _on = TestTightVramEvictGuard::set(true);
+            assert!(tight_vram_evict_enabled());
+        }
+
+        // Default OFF preserves exact legacy observer defaults.
+        assert_eq!(
+            resolve_pressure_observer_defaults(false, None, None, None),
+            PressureObserverDefaults {
+                per_turn: 16,
+                idle_secs: 60,
+                never_used_secs: DEFAULT_EVICT_NEVER_USED_SECS,
+                min_unused_frames: 600,
+                min_resident_secs: 30,
+            }
+        );
+
+        // Opt-in ON applies tight-VRAM defaults while still honoring explicit env overrides.
+        assert_eq!(
+            resolve_pressure_observer_defaults(true, None, None, None),
+            PressureObserverDefaults {
+                per_turn: 32,
+                idle_secs: 20,
+                never_used_secs: 30,
+                min_unused_frames: 120,
+                min_resident_secs: 20,
+            }
+        );
+        assert_eq!(
+            resolve_pressure_observer_defaults(true, Some("12"), Some("45"), Some("90")),
+            PressureObserverDefaults {
+                per_turn: 12,
+                idle_secs: 45,
+                never_used_secs: 90,
+                min_unused_frames: 120,
+                min_resident_secs: 20,
+            }
+        );
+
+        // Default OFF must NEVER bypass never-used grace or stall suppression on local VRAM alone.
+        let over_vram = Some(vram_sample(1, 5_500, 5_226));
+        assert!(!is_tight_vram_never_used_bypass(false, over_vram, true));
+        assert!(!is_tight_vram_stall_evict_emergency(false, over_vram, true));
+
+        let healthy_host = Some(HostRamSample {
+            avail_phys: 4 << 30,
+            commit_used: 5_000,
+            commit_limit: 10_000,
+        });
+        let base_clock = EvictionClockPolicy {
+            min_unused_secs: 60,
+            min_unused_floor_frames: DEFAULT_WALL_CLOCK_MIN_IDLE_FRAMES,
+            min_resident_secs: 30,
+            skip_pinned: true,
+            min_never_used_secs: DEFAULT_EVICT_NEVER_USED_SECS,
+            bypass_never_used_grace: false,
+            allow_stalled_wall_clock_emergency: false,
+            stall_exclusions: StallExclusionWindow::default(),
+        };
+        let legacy_stalled = effective_clock_for_turn_with_vram(
+            base_clock,
+            true,
+            StallExclusionWindow::default(),
+            over_vram,
+            healthy_host,
+            false,
+            true,
+            true,
+        );
+        assert!(!legacy_stalled.bypass_never_used_grace);
+        assert!(!legacy_stalled.allow_stalled_wall_clock_emergency);
+        assert_eq!(legacy_stalled.min_unused_secs, 0);
+        assert_eq!(legacy_stalled.min_resident_secs, 0);
+
+        // Legacy `effective_clock_for_turn_with_host_ram` wrapper remains consistent.
+        let host_only = effective_clock_for_turn_with_host_ram(
+            base_clock,
+            true,
+            StallExclusionWindow::default(),
+            healthy_host,
+        );
+        assert_eq!(host_only, legacy_stalled);
+    }
+
+    #[test]
+    fn tight_vram_evict_opt_in_bypasses_never_used_grace_and_enables_stall_wall_clock_eviction() {
+        // 1. Threshold checks for local >= 90% / hard_reclaim and local > local_budget.
+        assert!(!is_tight_vram_never_used_bypass(true, Some(vram_sample(1, 89, 100)), false));
+        assert!(is_tight_vram_never_used_bypass(true, Some(vram_sample(1, 90, 100)), false));
+        assert!(is_tight_vram_never_used_bypass(true, Some(vram_sample(1, 70, 100)), true));
+        assert!(!is_tight_vram_stall_evict_emergency(true, Some(vram_sample(1, 100, 100)), false));
+        assert!(is_tight_vram_stall_evict_emergency(true, Some(vram_sample(1, 101, 100)), false));
+        assert!(is_tight_vram_stall_evict_emergency(true, Some(vram_sample(1, 90, 100)), true));
+
+        let vtable = [0usize, fake_tight_add_ref as usize, fake_tight_release as usize];
+        let healthy_host = Some(HostRamSample {
+            avail_phys: 4 << 30,
+            commit_used: 5_000,
+            commit_limit: 10_000,
+        });
+
+        // 2. Compile stall with `local > local_budget`:
+        //    - Default OFF observer (`tight_vram_evict = false`) blocks wall-clock eviction during stall.
+        //    - Opt-in ON observer (`tight_vram_evict = true`) evicts idle-used + never-used pipelines
+        //      aged >= 20s during the stall, while keeping a freshly completed (5s) pipeline resident.
+        for tight_on in [false, true] {
+            let mut native = [
+                FakeTightPso { vtable: vtable.as_ptr(), refs: AtomicUsize::new(1) },
+                FakeTightPso { vtable: vtable.as_ptr(), refs: AtomicUsize::new(1) },
+                FakeTightPso { vtable: vtable.as_ptr(), refs: AtomicUsize::new(1) },
+            ];
+            let queue = CandidateQueue::<Build, 8>::new();
+            let mut builds = Vec::new();
+            let mut recipes = Vec::new();
+            for value in &mut native {
+                let raw = value as *mut FakeTightPso as usize;
+                let recipe = Recipe::new(move || raw);
+                let build = build_completed(&recipe);
+                builds.push(build);
+                recipes.push(recipe);
+            }
+            // Build 0: previously used, idle for 25s (frame stalled at 100).
+            builds[0].used.store(true, Ordering::Release);
+            builds[0].completed_frame.store(100, Ordering::Relaxed);
+            builds[0].last_use_frame.store(100, Ordering::Relaxed);
+            builds[0].completed_secs.store(100, Ordering::Relaxed);
+            builds[0].last_use_secs.store(100, Ordering::Relaxed);
+            // Build 1: never-used preload completed 25s ago (frame stalled at 100).
+            builds[1].completed_frame.store(100, Ordering::Relaxed);
+            builds[1].last_use_frame.store(100, Ordering::Relaxed);
+            builds[1].completed_secs.store(100, Ordering::Relaxed);
+            builds[1].last_use_secs.store(100, Ordering::Relaxed);
+            // Build 2: freshly completed 5s ago (< 20s idle threshold) -> must stay resident.
+            builds[2].completed_frame.store(100, Ordering::Relaxed);
+            builds[2].last_use_frame.store(100, Ordering::Relaxed);
+            builds[2].completed_secs.store(120, Ordering::Relaxed);
+            builds[2].last_use_secs.store(120, Ordering::Relaxed);
+            for b in &builds {
+                note_eviction_candidate_identity_on(b, &queue);
+            }
+
+            let defaults = resolve_pressure_observer_defaults(tight_on, None, None, None);
+            let config = PressureAdmissionConfig {
+                enabled: true,
+                max_sample_age_turns: 0,
+                max_evictions_per_turn: defaults.per_turn,
+                ..Default::default()
+            };
+            let limits = EvictionSelectionLimits {
+                max_scan: 16,
+                max_select: 16,
+                min_unused_frames: defaults.min_unused_frames,
+                min_resident_frames: 60,
+            };
+            let clock = EvictionClockPolicy {
+                min_unused_secs: defaults.idle_secs,
+                min_unused_floor_frames: DEFAULT_WALL_CLOCK_MIN_IDLE_FRAMES,
+                min_resident_secs: defaults.min_resident_secs,
+                skip_pinned: true,
+                min_never_used_secs: defaults.never_used_secs,
+                bypass_never_used_grace: false,
+                allow_stalled_wall_clock_emergency: false,
+                stall_exclusions: StallExclusionWindow::default(),
+            };
+            let mut observer = PressureObserver::new(config, limits)
+                .unwrap()
+                .with_clock_policy(clock)
+                .with_tight_vram_evict(tight_on);
+            let coordinator = RestorationCoordinator::<8, 8>::new(1).unwrap();
+
+            // Turn 1 establishes last_policy_frame = 100 (healthy VRAM -> Idle).
+            let (obs1, det1) = observer.evict_exact_batch_on(
+                &queue, 1, 100, 110, Some(vram_sample(1, 3_000, 5_226)), healthy_host, &coordinator,
+            );
+            assert_eq!(obs1.mode, PressureMode::Idle);
+            assert!(det1.is_empty());
+
+            // Turn 2: frame stays stalled at 100, wall clock advances to 125s, local > local_budget.
+            let (obs2, det2) = observer.evict_exact_batch_on(
+                &queue, 2, 100, 125, Some(vram_sample(2, 5_500, 5_226)), healthy_host, &coordinator,
+            );
+            assert_eq!(obs2.mode, PressureMode::Evicting);
+            if tight_on {
+                assert_eq!(obs2.evicted, 2, "tight_vram_evict=1 must evict aged used + never-used pipelines during over-budget compile stall");
+                assert_eq!(det2.len(), 2);
+                assert_eq!(builds[0].real.load(Ordering::Acquire), 0);
+                assert_eq!(builds[1].real.load(Ordering::Acquire), 0);
+                assert_ne!(builds[2].real.load(Ordering::Acquire), 0, "freshly built 5s PSO must stay resident");
+            } else {
+                assert_eq!(obs2.evicted, 0, "default-OFF must keep stall suppression intact during compile stall");
+                assert!(det2.is_empty());
+            }
+
+            for owner in det2 {
+                owner.retire();
+            }
+            for build in &builds {
+                if let Some(token) = build.eviction_token() {
+                    assert!(build.clear_eviction_token(&token));
+                    assert!(coordinator.evicted.finish(&token, EvictedBuildState::Poisoned));
+                    assert!(coordinator.evicted.retire(&token));
+                }
+                build.candidate_queued.store(false, Ordering::Release);
+                release(build.real.swap(0, Ordering::AcqRel));
+            }
+            drop(builds);
+            drop(recipes);
+            assert!(native.iter().all(|value| value.refs.load(Ordering::Relaxed) == 0));
+        }
+
+        // 3. Advancing frames at local == 90% (NOT over budget): tight_vram_evict=1 bypasses
+        //    `min_never_used_secs = 30` so a 25s-old never-used preload evicts once >= 8 frames
+        //    have passed, whereas default-OFF keeps it protected under 300s never-used grace.
+        for tight_on in [false, true] {
+            let mut native = FakeTightPso { vtable: vtable.as_ptr(), refs: AtomicUsize::new(1) };
+            let raw = &mut native as *mut FakeTightPso as usize;
+            let recipe = Recipe::new(move || raw);
+            let build = build_completed(&recipe);
+            build.completed_frame.store(100, Ordering::Relaxed);
+            build.last_use_frame.store(100, Ordering::Relaxed);
+            build.completed_secs.store(100, Ordering::Relaxed);
+            build.last_use_secs.store(100, Ordering::Relaxed);
+            let queue = CandidateQueue::<Build, 4>::new();
+            note_eviction_candidate_identity_on(&build, &queue);
+
+            let defaults = resolve_pressure_observer_defaults(tight_on, None, None, None);
+            let config = PressureAdmissionConfig {
+                enabled: true,
+                max_sample_age_turns: 0,
+                max_evictions_per_turn: defaults.per_turn,
+                ..Default::default()
+            };
+            let limits = EvictionSelectionLimits {
+                max_scan: 8,
+                max_select: 8,
+                min_unused_frames: defaults.min_unused_frames,
+                min_resident_frames: 60,
+            };
+            let clock = EvictionClockPolicy {
+                min_unused_secs: defaults.idle_secs,
+                min_unused_floor_frames: DEFAULT_WALL_CLOCK_MIN_IDLE_FRAMES,
+                min_resident_secs: defaults.min_resident_secs,
+                skip_pinned: true,
+                min_never_used_secs: defaults.never_used_secs,
+                bypass_never_used_grace: false,
+                allow_stalled_wall_clock_emergency: false,
+                stall_exclusions: StallExclusionWindow::default(),
+            };
+            let mut observer = PressureObserver::new(config, limits)
+                .unwrap()
+                .with_clock_policy(clock)
+                .with_tight_vram_evict(tight_on);
+            let coordinator = RestorationCoordinator::<4, 4>::new(1).unwrap();
+
+            // 10 frames advanced (>= 8 frame floor), 25s elapsed (>= 20s idle, < 30s never_used), local = 90%.
+            let (obs, det) = observer.evict_exact_batch_on(
+                &queue, 1, 110, 125, Some(vram_sample(1, 90, 100)), healthy_host, &coordinator,
+            );
+            assert_eq!(obs.mode, PressureMode::Evicting);
+            if tight_on {
+                assert_eq!(obs.evicted, 1, "local >= 90% must bypass min_never_used_secs when tight_vram_evict=1");
+                assert_eq!(det.len(), 1);
+            } else {
+                assert_eq!(obs.evicted, 0, "default-OFF must keep min_never_used_secs intact at local 90%");
+                assert!(det.is_empty());
+            }
+
+            for owner in det {
+                owner.retire();
+            }
+            if let Some(token) = build.eviction_token() {
+                assert!(build.clear_eviction_token(&token));
+                assert!(coordinator.evicted.finish(&token, EvictedBuildState::Poisoned));
+                assert!(coordinator.evicted.retire(&token));
+            }
+            build.candidate_queued.store(false, Ordering::Release);
+            release(build.real.swap(0, Ordering::AcqRel));
+            drop(build);
+            drop(recipe);
+            assert_eq!(native.refs.load(Ordering::Relaxed), 0);
+        }
+    }
 }

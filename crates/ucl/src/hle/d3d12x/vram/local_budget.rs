@@ -1279,6 +1279,8 @@ thread_local! {
     static TEST_L0_FALLBACK_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Per-thread override for `soft_l0_margin_bytes()` (`UCL_LOCAL_SOFT_L0_MARGIN_MB`).
     static TEST_SOFT_L0_MARGIN_OVERRIDE: std::cell::Cell<Option<Option<u64>>> = const { std::cell::Cell::new(None) };
+    /// Per-thread override for `soft_l0_cap_bytes()` (`UCL_LOCAL_SOFT_L0_CAP_MB`).
+    static TEST_SOFT_L0_CAP_OVERRIDE: std::cell::Cell<Option<Option<u64>>> = const { std::cell::Cell::new(None) };
     /// Per-thread override for `soft_l0_burst_bytes()` (`UCL_LOCAL_SOFT_L0_BURST_MB`).
     static TEST_SOFT_L0_BURST_OVERRIDE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     /// Per-thread override for `cached_host_memory_avail()` during unit tests.
@@ -2698,13 +2700,35 @@ pub(super) fn soft_l0_commit_floor_bytes() -> Option<u64> {
 }
 
 /// Maximum live bytes of soft-spilled `CUSTOM(L0)` cold sampled textures (`UCL_LOCAL_SOFT_L0_CAP_MB`,
-/// default 512 MB; `0` disables).
+/// default 512 MB; `0` disables; honors any user-configured MiB ceiling without hidden clamping).
 pub(super) fn soft_l0_cap_bytes() -> Option<u64> {
+    #[cfg(test)]
+    if let Some(ov) = TEST_SOFT_L0_CAP_OVERRIDE.with(|c| c.get()) {
+        return ov;
+    }
     static CAP: OnceLock<Option<u64>> = OnceLock::new();
     *CAP.get_or_init(|| {
         let raw = std::env::var("UCL_LOCAL_SOFT_L0_CAP_MB").ok();
         parse_soft_l0_cap(raw.as_deref())
     })
+}
+
+#[cfg(test)]
+pub(super) struct TestSoftL0CapGuard {
+    prev: Option<Option<u64>>,
+}
+
+#[cfg(test)]
+impl Drop for TestSoftL0CapGuard {
+    fn drop(&mut self) {
+        TEST_SOFT_L0_CAP_OVERRIDE.with(|c| c.set(self.prev));
+    }
+}
+
+#[cfg(test)]
+pub(super) fn set_test_soft_l0_cap_bytes(cap: Option<u64>) -> TestSoftL0CapGuard {
+    let prev = TEST_SOFT_L0_CAP_OVERRIDE.with(|c| c.replace(Some(cap)));
+    TestSoftL0CapGuard { prev }
 }
 
 /// Dynamic burst ceiling above `soft_l0_cap_bytes()` under active local VRAM overflow

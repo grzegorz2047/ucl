@@ -153,12 +153,24 @@ pub(super) const COARSE_EMERGENCY_HEAP_PAGES: u32 = COARSE_RESERVE_TILES as u32;
 /// Draining-pool compaction free-ratio numerator/denominator (`>= 75%` free).
 pub(super) const DRAINING_POOL_FREE_NUM: usize = 3;
 pub(super) const DRAINING_POOL_FREE_DEN: usize = 4;
+/// Slack-over-cap (`target_slack_over_cap()`, `> 128 MiB`) draining-pool compaction free-ratio
+/// numerator/denominator (`>= 50%` free), active only under opt-in `UCL_VRAM_POOL_COMPACT=1`.
+pub(super) const DRAINING_POOL_SLACK_FREE_NUM: usize = 1;
+pub(super) const DRAINING_POOL_SLACK_FREE_DEN: usize = 2;
 /// Maximum live tiles migrated out of a single draining pool heap in one compaction step (4 MiB).
 pub(super) const COMPACT_MAX_LIVE_TILES_PER_HEAP: usize = 64;
+/// Maximum live tiles migrated per heap during 50%-free slack-over-cap compaction (2 MiB).
+pub(super) const COMPACT_SLACK_MAX_LIVE_TILES_PER_HEAP: usize = 32;
 /// Maximum draining pool heaps compacted per pressure reclaim pass.
 pub(super) const COMPACT_MAX_HEAPS_PER_PASS: usize = 1;
+/// Maximum draining pool heaps compacted per pass when `target_slack_over_cap()` under
+/// `UCL_VRAM_POOL_COMPACT=1`.
+pub(super) const COMPACT_SLACK_MAX_HEAPS_PER_PASS: usize = 4;
 /// Minimum interval between draining-pool compaction passes per process.
 pub(super) const COMPACT_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+/// Minimum interval between draining-pool compaction passes when `target_slack_over_cap()` under
+/// `UCL_VRAM_POOL_COMPACT=1`.
+pub(super) const COMPACT_SLACK_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
 /// Brief retry backoff when draining-pool compaction defers because `COMPACTION_HANDOFF_GATE` is
 /// busy with an in-flight title submission (avoids burning the full 500 ms attempt cooldown).
 pub(super) const COMPACT_BUSY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(50);
@@ -167,6 +179,93 @@ pub(super) const COMPACT_MAX_WALL_DEFAULT: std::time::Duration = std::time::Dura
 /// Minimum idle age (ms) since last upload/touch before a read-only sampled texture's tiles are
 /// eligible for draining-pool migration.
 pub(super) const COMPACT_MIN_COLD_MS: u64 = 500;
+
+/// Threshold and pacing parameters for draining-pool compaction (`UCL_VRAM_POOL_COMPACT=1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct CompactionThresholdPolicy {
+    pub(super) free_num: usize,
+    pub(super) free_den: usize,
+    pub(super) max_live_tiles_per_heap: usize,
+    pub(super) max_heaps_per_pass: usize,
+    pub(super) min_interval: std::time::Duration,
+    pub(super) allow_monotonic_peer_dest: bool,
+}
+
+impl CompactionThresholdPolicy {
+    pub(super) const DEFAULT: Self = Self {
+        free_num: DRAINING_POOL_FREE_NUM,
+        free_den: DRAINING_POOL_FREE_DEN,
+        max_live_tiles_per_heap: COMPACT_MAX_LIVE_TILES_PER_HEAP,
+        max_heaps_per_pass: COMPACT_MAX_HEAPS_PER_PASS,
+        min_interval: COMPACT_MIN_INTERVAL,
+        allow_monotonic_peer_dest: false,
+    };
+
+    pub(super) const SLACK_OVER_CAP: Self = Self {
+        free_num: DRAINING_POOL_SLACK_FREE_NUM,
+        free_den: DRAINING_POOL_SLACK_FREE_DEN,
+        max_live_tiles_per_heap: COMPACT_SLACK_MAX_LIVE_TILES_PER_HEAP,
+        max_heaps_per_pass: COMPACT_SLACK_MAX_HEAPS_PER_PASS,
+        min_interval: COMPACT_SLACK_MIN_INTERVAL,
+        allow_monotonic_peer_dest: true,
+    };
+
+    #[inline]
+    pub(super) const fn for_slack_over_cap(slack_over_cap: bool) -> Self {
+        if slack_over_cap {
+            Self::SLACK_OVER_CAP
+        } else {
+            Self::DEFAULT
+        }
+    }
+
+    #[inline]
+    pub(super) const fn drain_threshold_for_cap(self, cap: usize) -> usize {
+        if cap >= self.free_den {
+            (cap * self.free_num) / self.free_den
+        } else {
+            cap
+        }
+    }
+
+    /// Whether destination heap `dst_h` (with `dst_len` free of `dst_cap`) may receive tiles
+    /// migrated out of `src_h` (with optional `src_free` free tiles):
+    /// - Always accepts truly denser non-empty pools (`0 < dst_len < drain_threshold`).
+    /// - Under `SLACK_OVER_CAP`, also permits strictly monotonic consolidation among `50%..75%`
+    ///   free peer heaps (`dst_len < hard_drain` and `(dst_len, dst_h) < (src_free, src_h)`),
+    ///   turning pairs of half-full pools into full + empty sealable pools with zero oscillation
+    ///   and without contaminating `>= 75%` draining or empty pools.
+    #[inline]
+    pub(super) const fn dest_accepts_heap(
+        self,
+        dst_h: usize,
+        dst_len: usize,
+        dst_cap: usize,
+        src_h: usize,
+        src_free: Option<usize>,
+    ) -> bool {
+        if dst_len == 0 || dst_len >= dst_cap {
+            return false;
+        }
+        let drain_threshold = self.drain_threshold_for_cap(dst_cap);
+        if dst_len < drain_threshold {
+            return true;
+        }
+        if self.allow_monotonic_peer_dest {
+            let hard_drain = if dst_cap >= DRAINING_POOL_FREE_DEN {
+                (dst_cap * DRAINING_POOL_FREE_NUM) / DRAINING_POOL_FREE_DEN
+            } else {
+                dst_cap
+            };
+            if dst_len < hard_drain {
+                if let Some(sf) = src_free {
+                    return dst_len < sf || (dst_len == sf && dst_h < src_h);
+                }
+            }
+        }
+        false
+    }
+}
 
 pub(super) fn parse_coarse_reserve_tiles(raw: Option<&str>) -> usize {
     match raw.map(str::trim).filter(|s| !s.is_empty()) {
@@ -669,6 +768,7 @@ impl TilePool {
                 pool_pages,
                 Self::PRESSURE_PACK_HEAPS,
                 true,
+                false,
             ) else {
                 break;
             };
@@ -1012,13 +1112,15 @@ impl TilePool {
         }
     }
 
-    /// Free tiles available across denser (`< 75%` free, non-draining, non-empty) live pools of
-    /// class `evictable`, excluding `exclude_heap`.
-    pub(super) fn denser_free_tiles_for_class(
+    /// Free tiles available across denser destination live pools of class `evictable` under
+    /// `policy`, excluding `exclude_heap`.
+    pub(super) fn denser_free_tiles_for_class_with_policy(
         &self,
         evictable: bool,
         exclude_heap: usize,
+        src_free: Option<usize>,
         pool_pages: u32,
+        policy: CompactionThresholdPolicy,
     ) -> usize {
         self.free_by_heap
             .iter()
@@ -1033,21 +1135,21 @@ impl TilePool {
                 }
                 let len = tiles.len();
                 let cap = self.heap_cap(h, pool_pages);
-                let drain_threshold = if cap >= DRAINING_POOL_FREE_DEN {
-                    (cap * DRAINING_POOL_FREE_NUM) / DRAINING_POOL_FREE_DEN
-                } else {
-                    cap
-                };
-                len > 0 && len < drain_threshold
+                policy.dest_accepts_heap(h, len, cap, exclude_heap, src_free)
             })
             .map(|(_, tiles)| tiles.len())
             .sum()
     }
 
-    /// Select fragmented draining pools (`>= 75%` free, `0 < live_tiles <= COMPACT_MAX_LIVE_TILES_PER_HEAP`,
-    /// zero cooling/coarse-reserve tiles pinned in the heap) whose live tiles fit completely into
-    /// denser existing pools (`< 75%` free) of the same class, ordered by fewest live tiles first.
-    pub(super) fn draining_compaction_candidates(&self, pool_pages: u32) -> Vec<DrainingHeapCandidate> {
+    /// Select fragmented draining pools matching `policy` (`>= free_num/free_den` free,
+    /// `0 < live_tiles <= policy.max_live_tiles_per_heap`, zero cooling/coarse-reserve tiles
+    /// pinned in the heap) whose live tiles fit completely into eligible denser destination pools
+    /// of the same class, ordered by fewest live tiles first.
+    pub(super) fn draining_compaction_candidates_with_policy(
+        &self,
+        pool_pages: u32,
+        policy: CompactionThresholdPolicy,
+    ) -> Vec<DrainingHeapCandidate> {
         let mut out = Vec::new();
         for (h, tiles) in self.free_by_heap.iter().enumerate() {
             if !self.live.get(h).copied().unwrap_or(false)
@@ -1056,18 +1158,18 @@ impl TilePool {
                 continue;
             }
             let cap = self.heap_cap(h, pool_pages);
-            if cap < DRAINING_POOL_FREE_DEN {
+            if cap < policy.free_den {
                 continue;
             }
             let free_tiles = tiles.len();
             if free_tiles >= cap {
                 continue;
             }
-            if free_tiles.saturating_mul(DRAINING_POOL_FREE_DEN) < cap.saturating_mul(DRAINING_POOL_FREE_NUM) {
+            if free_tiles.saturating_mul(policy.free_den) < cap.saturating_mul(policy.free_num) {
                 continue;
             }
             let live_tiles = cap - free_tiles;
-            if live_tiles == 0 || live_tiles > COMPACT_MAX_LIVE_TILES_PER_HEAP {
+            if live_tiles == 0 || live_tiles > policy.max_live_tiles_per_heap {
                 continue;
             }
             let h_u32 = h as u32;
@@ -1078,7 +1180,14 @@ impl TilePool {
             if self.coarse_reserve[evictable as usize].iter().any(|&(rh, _)| rh == h_u32) {
                 continue;
             }
-            if self.denser_free_tiles_for_class(evictable, h, pool_pages) < live_tiles {
+            if self.denser_free_tiles_for_class_with_policy(
+                evictable,
+                h,
+                Some(free_tiles),
+                pool_pages,
+                policy,
+            ) < live_tiles
+            {
                 continue;
             }
             out.push(DrainingHeapCandidate {
@@ -1093,20 +1202,35 @@ impl TilePool {
         out
     }
 
-    /// Take `count` tiles strictly from denser existing pools (`0 < free < 75%` of heap capacity)
-    /// of class `evictable`, excluding `exclude_heap`, without ever allocating a new heap or
-    /// touching draining/empty heaps. Rolls back completely if fewer than `count` tiles exist.
-    pub(super) fn take_from_denser_pools(
+    /// Select fragmented draining pools using [`CompactionThresholdPolicy::DEFAULT`] (`>= 75%` free).
+    #[cfg(test)]
+    pub(super) fn draining_compaction_candidates(&self, pool_pages: u32) -> Vec<DrainingHeapCandidate> {
+        self.draining_compaction_candidates_with_policy(pool_pages, CompactionThresholdPolicy::DEFAULT)
+    }
+
+    /// Take `count` tiles strictly from denser existing destination pools matching `policy` of
+    /// class `evictable`, excluding `exclude_heap`, without ever allocating a new heap or touching
+    /// `>= 75%` draining/empty heaps. Rolls back completely if fewer than `count` tiles exist.
+    pub(super) fn take_from_denser_pools_with_policy(
         &mut self,
         count: usize,
         evictable: bool,
         exclude_heap: usize,
+        src_free: Option<usize>,
         pool_pages: u32,
+        policy: CompactionThresholdPolicy,
     ) -> Option<Vec<Tile>> {
         if count == 0 {
             return Some(Vec::new());
         }
-        if self.denser_free_tiles_for_class(evictable, exclude_heap, pool_pages) < count {
+        if self.denser_free_tiles_for_class_with_policy(
+            evictable,
+            exclude_heap,
+            src_free,
+            pool_pages,
+            policy,
+        ) < count
+        {
             return None;
         }
         let mut out = Vec::with_capacity(count);
@@ -1124,12 +1248,7 @@ impl TilePool {
                 }
                 let len = tiles.len();
                 let cap = self.heap_cap(h, pool_pages);
-                let drain_threshold = if cap >= DRAINING_POOL_FREE_DEN {
-                    (cap * DRAINING_POOL_FREE_NUM) / DRAINING_POOL_FREE_DEN
-                } else {
-                    cap
-                };
-                if len == 0 || len >= drain_threshold {
+                if !policy.dest_accepts_heap(h, len, cap, exclude_heap, src_free) {
                     continue;
                 }
                 if len >= rem && best_fit.is_none_or(|(bh, blen)| len < blen || (len == blen && h < bh)) {
@@ -1155,6 +1274,27 @@ impl TilePool {
             self.free_total -= take;
         }
         Some(out)
+    }
+
+    /// Take `count` tiles strictly from denser existing pools (`0 < free < 75%` of heap capacity)
+    /// of class `evictable`, excluding `exclude_heap`, without ever allocating a new heap or
+    /// touching draining/empty heaps. Rolls back completely if fewer than `count` tiles exist.
+    #[cfg(test)]
+    pub(super) fn take_from_denser_pools(
+        &mut self,
+        count: usize,
+        evictable: bool,
+        exclude_heap: usize,
+        pool_pages: u32,
+    ) -> Option<Vec<Tile>> {
+        self.take_from_denser_pools_with_policy(
+            count,
+            evictable,
+            exclude_heap,
+            None,
+            pool_pages,
+            CompactionThresholdPolicy::DEFAULT,
+        )
     }
 
     /// Free tiles currently available in live evictable (sampled-texture) pool heaps.
@@ -1274,9 +1414,20 @@ impl TilePool {
         max_pack_heaps: usize,
     ) -> Option<usize> {
         let pack_all_fuller = max_pack_heaps >= Self::PRESSURE_PACK_HEAPS && super::compact_enabled();
-        self.pick_heap_for_pool_with_pack_all(rem, preferred, evictable, pool_pages, max_pack_heaps, pack_all_fuller)
+        let prefer_single_heap =
+            vram_pool_compact_enabled() && rem > 0 && pool_pages > 0 && rem <= pool_pages as usize;
+        self.pick_heap_for_pool_with_pack_all(
+            rem,
+            preferred,
+            evictable,
+            pool_pages,
+            max_pack_heaps,
+            pack_all_fuller,
+            prefer_single_heap,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn pick_heap_for_pool_with_pack_all(
         &self,
         rem: usize,
@@ -1285,6 +1436,7 @@ impl TilePool {
         pool_pages: u32,
         max_pack_heaps: usize,
         pack_all_fuller: bool,
+        prefer_single_heap: bool,
     ) -> Option<usize> {
         if self.free_total == 0 {
             return None;
@@ -1391,6 +1543,21 @@ impl TilePool {
         // Tier 1: best-fit non-draining fuller heap (`rem <= len < drain_threshold`).
         if let Some((h, _)) = best_fuller {
             return Some(h);
+        }
+        // When `UCL_VRAM_POOL_COMPACT=1` is opted in and the request fits in a single heap
+        // (`missing <= pool_pages`), prefer any single fitting heap (preferred -> best-fit draining
+        // -> empty) before splitting the batch across multiple heaps so `Levels` mip groups remain
+        // pure-single-heap and eligible for `group_is_pure_single_heap` during draining compaction.
+        if prefer_single_heap {
+            if let Some(h) = draining_preferred {
+                return Some(h);
+            }
+            if let Some((h, _)) = best_draining {
+                return Some(h);
+            }
+            if let Some(h) = first_empty {
+                return Some(h);
+            }
         }
         // Under pressure allow at most one extra chunk to protect an almost empty
         // preferred heap. Only reuse cooled tiles of the same class. No live remaps.
@@ -1524,6 +1691,8 @@ impl TilePool {
         let mut out_normal = Vec::with_capacity(count);
         let mut out_reserve = Vec::new();
         let pack_all_fuller = max_pack_heaps >= Self::PRESSURE_PACK_HEAPS && super::compact_enabled();
+        let want_single_heap =
+            vram_pool_compact_enabled() && pool_pages > 0 && count <= pool_pages as usize;
         let mut chunks_used = 0usize;
         let mut added_emergency_heap = false;
         while out_normal.len() + out_reserve.len() < count {
@@ -1532,7 +1701,16 @@ impl TilePool {
             // After deliberately bypassing a draining preferred heap do not prefer
             // it again for the tail of the same request.
             let hint = if chunks_used > 0 && max_pack_heaps >= Self::PRESSURE_PACK_HEAPS { None } else { preferred };
-            if let Some(h) = self.pick_heap_for_pool_with_pack_all(rem, hint, evictable, pool_pages, pack_budget, pack_all_fuller) {
+            let prefer_single_heap = want_single_heap && chunks_used == 0;
+            if let Some(h) = self.pick_heap_for_pool_with_pack_all(
+                rem,
+                hint,
+                evictable,
+                pool_pages,
+                pack_budget,
+                pack_all_fuller,
+                prefer_single_heap,
+            ) {
                 chunks_used = chunks_used.saturating_add(1);
                 if self.dirty_sort[h] {
                     self.free_by_heap[h].sort_unstable_by(|a, b| b.cmp(a));
@@ -4302,9 +4480,16 @@ pub(super) unsafe fn compact_draining_pools_with_deadline(
     if pass_deadline.is_some_and(|dl| now >= dl) {
         return CompactionOutcome::default();
     }
+    let slack_over_cap = {
+        let g = lock_pages();
+        g.get(&dev_key)
+            .and_then(Option::as_ref)
+            .is_some_and(Pages::target_slack_over_cap)
+    };
+    let policy = CompactionThresholdPolicy::for_slack_over_cap(slack_over_cap);
     {
         let state = LAST_COMPACT_STATE.lock().unwrap_or_else(|e| e.into_inner());
-        if !state.is_allowed(now, COMPACT_MIN_INTERVAL) {
+        if !state.is_allowed(now, policy.min_interval) {
             return CompactionOutcome::default();
         }
     }
@@ -4316,7 +4501,7 @@ pub(super) unsafe fn compact_draining_pools_with_deadline(
     let mut outcome = CompactionOutcome::default();
     let mut saw_busy = false;
     let mut made_attempt = false;
-    for _ in 0..COMPACT_MAX_HEAPS_PER_PASS {
+    for _ in 0..policy.max_heaps_per_pass {
         if dev.GetDeviceRemovedReason().is_err() {
             break;
         }
@@ -4324,7 +4509,7 @@ pub(super) unsafe fn compact_draining_pools_with_deadline(
         if rem_wait.is_zero() {
             break;
         }
-        match compact_one_draining_heap(dev, dev_key, now, rem_wait, deadline) {
+        match compact_one_draining_heap(dev, dev_key, now, rem_wait, deadline, policy) {
             CompactOneResult::Evacuated(migrated, heap_bytes) => {
                 made_attempt = true;
                 outcome.heaps_evacuated += 1;
@@ -4380,6 +4565,7 @@ unsafe fn compact_one_draining_heap(
     now: std::time::Instant,
     queue_wait: std::time::Duration,
     deadline: std::time::Instant,
+    policy: CompactionThresholdPolicy,
 ) -> CompactOneResult {
     let now_ms = live_evict_clock_ms();
 
@@ -4394,7 +4580,10 @@ unsafe fn compact_one_draining_heap(
             return CompactOneResult::NoWork;
         }
         pages.pool.drain_cooling(now);
-        !pages.pool.draining_compaction_candidates(pages.pool_pages).is_empty()
+        !pages
+            .pool
+            .draining_compaction_candidates_with_policy(pages.pool_pages, policy)
+            .is_empty()
     };
     if !has_candidate {
         return CompactOneResult::NoWork;
@@ -4430,7 +4619,9 @@ unsafe fn compact_one_draining_heap(
             return CompactOneResult::HandoffBusy;
         }
         let pages_q_raw = pages.queue.as_raw() as usize;
-        let candidates = pages.pool.draining_compaction_candidates(pages.pool_pages);
+        let candidates = pages
+            .pool
+            .draining_compaction_candidates_with_policy(pages.pool_pages, policy);
         let plan_deadline = deadline.min(std::time::Instant::now() + COMPACT_MAX_WALL_DEFAULT);
         let mut chosen = None;
         for cand in candidates {
@@ -4738,15 +4929,23 @@ unsafe fn compact_one_draining_heap(
                     };
                     let src_h = candidate.heap;
                     let src_idx = src_h as usize;
+                    let cur_src_free = pages.pool.free_by_heap.get(src_idx).map(Vec::len);
                     let still_valid = !pages.pool.is_compaction_sync_unordered()
                         && COMPACTION_HANDOFF_GATE.is_still_clean(handoff_snap)
                         && pages.pool.live.get(src_idx).copied().unwrap_or(false)
                         && !pages.pool.heap_draining_locked.get(src_idx).copied().unwrap_or(false)
                         && !pages.pool.cooling.iter().any(|e| e.0.0 == src_h)
                         && !pages.pool.has_quarantined_in_heap(src_h)
+                        && cur_src_free == Some(candidate.free_tiles)
                         && pages
                             .pool
-                            .denser_free_tiles_for_class(candidate.evictable, src_idx, pages.pool_pages)
+                            .denser_free_tiles_for_class_with_policy(
+                                candidate.evictable,
+                                src_idx,
+                                cur_src_free,
+                                pages.pool_pages,
+                                policy,
+                            )
                             >= candidate.live_tiles
                         && plans.iter().all(|p| {
                             if !group_is_pure_single_heap(&p.old_tiles, src_h) {
@@ -4797,11 +4996,13 @@ unsafe fn compact_one_draining_heap(
                     if !still_valid || dev.GetDeviceRemovedReason().is_err() {
                         return None;
                     }
-                    let dst_tiles = pages.pool.take_from_denser_pools(
+                    let dst_tiles = pages.pool.take_from_denser_pools_with_policy(
                         candidate.live_tiles,
                         candidate.evictable,
                         src_idx,
+                        cur_src_free,
                         pages.pool_pages,
+                        policy,
                     )?;
                     let Some((group_new_tiles, old_tiles_to_cool, page_updates)) =
                         build_compaction_tile_swaps(&plans, src_h, &dst_tiles)

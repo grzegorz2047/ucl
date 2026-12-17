@@ -1831,6 +1831,7 @@ pub(in crate::hle::d3d12x) unsafe fn flush_deferred_srv_rewrites() {
 /// rapid camera cuts never leave newly streamed textures on the 4x4 zero placeholder for seconds.
 pub(in crate::hle::d3d12x) unsafe fn flush_deferred_srv_rewrites_at_present() {
     LAST_PRESENT_FLUSH_MS.store(srv_rewrite_clock_ms(), std::sync::atomic::Ordering::Release);
+    super::levels::run_present_drain_live_mip_evict();
     if !PENDING_DEFERRED_REWRITES_ANY.load(std::sync::atomic::Ordering::Acquire) {
         return;
     }

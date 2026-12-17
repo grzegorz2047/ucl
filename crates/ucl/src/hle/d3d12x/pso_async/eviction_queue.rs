@@ -382,12 +382,14 @@ pub(super) struct EvictionClockPolicy {
     /// preloaded pipeline (`!build.used`) becomes eligible for normal pressure eviction
     /// (`UCL_PSO_EVICT_NEVER_USED_S`, default 300 s; `0` disables the grace in unit tests).
     pub(super) min_never_used_secs: u64,
-    /// True when host available physical RAM drops below the hard floor (`< 1024 MiB`) or system
-    /// commit reaches the hard ceiling (`>= 92%`), allowing never-used preloads to yield to the
-    /// RAM floor before imminent OOM.
+    /// True when host available physical RAM drops below the hard floor (`< 1024 MiB`), system
+    /// commit reaches the hard ceiling (`>= 92%`), or opt-in tight-VRAM eviction
+    /// (`UCL_PSO_TIGHT_VRAM_EVICT=1`) observes local VRAM pressure (`>= 90%` / `hard_reclaim`),
+    /// allowing never-used preloads to yield early.
     pub(super) bypass_never_used_grace: bool,
-    /// True only during critical host-RAM (`< 256 MiB` available physical) or hard system-commit
-    /// (`>= 95%`) emergencies, allowing wall-clock-only eviction to bypass the frame-advance floor.
+    /// True during critical host-RAM (`< 256 MiB` available physical) / hard system-commit
+    /// (`>= 95%`) emergencies, OR during compile stalls under opt-in `UCL_PSO_TIGHT_VRAM_EVICT=1`
+    /// when `local > local_budget`, allowing wall-clock-only eviction to bypass the frame-advance floor.
     pub(super) allow_stalled_wall_clock_emergency: bool,
     /// Recent stalled wall-clock spans excluded from wall-clock idle/resident age once frames resume.
     pub(super) stall_exclusions: StallExclusionWindow,
@@ -483,7 +485,7 @@ pub(super) fn partition_eviction_candidates_with_clock(
     if limits.max_select == 0 {
         return (Vec::new(), candidates);
     }
-    let mut ranked: Vec<(bool, SelectedEvictionCandidate)> = Vec::new();
+    let mut ranked: Vec<(bool, u64, u64, SelectedEvictionCandidate)> = Vec::new();
     let mut deferred = Vec::new();
     for candidate in candidates {
         // A bind after the journal record was drained still updates this atomic while the
@@ -496,11 +498,24 @@ pub(super) fn partition_eviction_candidates_with_clock(
         let never_used = !candidate.build.used.load(Ordering::Acquire);
         let unused_frames = conservative_frame_age(now, last_use);
         let resident_frames = conservative_frame_age(now, completed);
+        let (unused_secs, resident_secs) = if clock.allow_stalled_wall_clock_emergency {
+            (
+                conservative_frame_age(now_secs, last_use_s),
+                conservative_frame_age(now_secs, completed_s),
+            )
+        } else {
+            (
+                clock.stall_exclusions.active_age_secs(now_secs, last_use_s),
+                clock.stall_exclusions.active_age_secs(now_secs, completed_s),
+            )
+        };
         if candidate_is_old_enough(
             now, now_secs, last_use, completed, last_use_s, completed_s, never_used, limits, clock,
         ) {
             ranked.push((
                 never_used,
+                unused_secs,
+                resident_secs,
                 SelectedEvictionCandidate { candidate, unused_frames, resident_frames },
             ));
         } else {
@@ -508,17 +523,20 @@ pub(super) fn partition_eviction_candidates_with_clock(
         }
     }
     // Always evict already-used cold-eligible pipelines (`never_used == false`) ahead of
-    // never-used preloads (`never_used == true`), preserving oldest-first ordering within each tier.
+    // never-used preloads (`never_used == true`), preserving oldest-first ordering within each tier
+    // (breaking frame-age ties during compile stalls by oldest wall-clock idle/resident age).
     ranked.sort_unstable_by(|a, b| {
         a.0.cmp(&b.0)
-            .then_with(|| b.1.unused_frames.cmp(&a.1.unused_frames))
-            .then_with(|| b.1.resident_frames.cmp(&a.1.resident_frames))
+            .then_with(|| b.3.unused_frames.cmp(&a.3.unused_frames))
+            .then_with(|| b.3.resident_frames.cmp(&a.3.resident_frames))
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.2.cmp(&a.2))
             .then_with(|| {
-                (Arc::as_ptr(&a.1.candidate.build) as usize)
-                    .cmp(&(Arc::as_ptr(&b.1.candidate.build) as usize))
+                (Arc::as_ptr(&a.3.candidate.build) as usize)
+                    .cmp(&(Arc::as_ptr(&b.3.candidate.build) as usize))
             })
     });
-    let mut selected: Vec<SelectedEvictionCandidate> = ranked.into_iter().map(|(_, s)| s).collect();
+    let mut selected: Vec<SelectedEvictionCandidate> = ranked.into_iter().map(|(_, _, _, s)| s).collect();
     if selected.len() > limits.max_select {
         deferred.extend(selected.drain(limits.max_select..).map(|selected| selected.candidate));
     }

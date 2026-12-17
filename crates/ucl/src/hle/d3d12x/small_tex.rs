@@ -31,22 +31,66 @@ const UNITS: usize = (HEAP_BYTES / UNIT) as usize;
 
 /// DXGI local budget / VRAM threshold below which 4 KiB small-texture packing defaults on (9 GiB).
 const LOW_VRAM_BUDGET_BYTES: u64 = 9 << 30;
+/// Adapter VRAM threshold (`<= 6 GiB`) at or below which `UCL_SMALL_TEX_L0_SPILL=1` proactively
+/// spills cold small textures into 4 MiB L0 heaps once local usage comes within
+/// [`SMALL_TEX_PROACTIVE_L0_MARGIN_BYTES`] (`1024 MiB`) of local budget.
+pub(in crate::hle::d3d12x) const SMALL_TEX_TIGHT_VRAM_BYTES: u64 = 6 << 30;
+/// Proactive local-VRAM margin (`1024 MiB` below local budget) on `<= 6 GiB` GPUs when
+/// `UCL_SMALL_TEX_L0_SPILL=1` is enabled.
+pub(in crate::hle::d3d12x) const SMALL_TEX_PROACTIVE_L0_MARGIN_BYTES: u64 = 1024 << 20;
+const LOCAL_SEG_CACHE_TTL: std::time::Duration = std::time::Duration::from_millis(100);
 
-fn parse_l0_spill_enabled(env: Option<&str>) -> bool {
+/// Opt-in L0 spill mode for `UCL_SMALL_TEX_L0_SPILL` (default OFF):
+/// - `Off`: default OFF — never spills small textures to L0.
+/// - `PressureOrProactive` (`"1"` / `"true"` / `"on"`): spills under local VRAM pressure, OR
+///   proactively on `<= 6 GiB` GPUs once `local_usage >= local_budget.saturating_sub(1024 MiB)`.
+/// - `AlwaysProactive` (`"2"` / `"proactive"` / `"always"`): spills cold small sampled textures
+///   to L0 immediately from startup (while strictly enforcing all host RAM, commit, soft-L0 cap,
+///   and non-local headroom guards).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::hle::d3d12x) enum SmallTexL0SpillMode {
+    Off,
+    PressureOrProactive,
+    AlwaysProactive,
+}
+
+impl SmallTexL0SpillMode {
+    #[inline]
+    pub(in crate::hle::d3d12x) const fn is_enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
+pub(in crate::hle::d3d12x) fn parse_l0_spill_mode(env: Option<&str>) -> SmallTexL0SpillMode {
     match env.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(v) => v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on"),
-        None => false,
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on") => {
+            SmallTexL0SpillMode::PressureOrProactive
+        }
+        Some(v)
+            if v == "2"
+                || v.eq_ignore_ascii_case("proactive")
+                || v.eq_ignore_ascii_case("always") =>
+        {
+            SmallTexL0SpillMode::AlwaysProactive
+        }
+        _ => SmallTexL0SpillMode::Off,
     }
 }
 
 #[cfg(test)]
+fn parse_l0_spill_enabled(env: Option<&str>) -> bool {
+    parse_l0_spill_mode(env).is_enabled()
+}
+
+#[cfg(test)]
 thread_local! {
-    static TEST_L0_SPILL_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_L0_SPILL_OVERRIDE: std::cell::Cell<Option<SmallTexL0SpillMode>> =
+        const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
 struct TestL0SpillGuard {
-    prev: Option<bool>,
+    prev: Option<SmallTexL0SpillMode>,
 }
 
 #[cfg(test)]
@@ -58,27 +102,68 @@ impl Drop for TestL0SpillGuard {
 
 #[cfg(test)]
 fn set_test_l0_spill_enabled(enabled: bool) -> TestL0SpillGuard {
-    let prev = TEST_L0_SPILL_OVERRIDE.with(|c| c.replace(Some(enabled)));
+    let mode = if enabled {
+        SmallTexL0SpillMode::PressureOrProactive
+    } else {
+        SmallTexL0SpillMode::Off
+    };
+    let prev = TEST_L0_SPILL_OVERRIDE.with(|c| c.replace(Some(mode)));
     TestL0SpillGuard { prev }
 }
 
-/// Whether cold read-only small sampled textures may spill into 4 MiB `CUSTOM(L0)` heaps when
-/// local VRAM is under pressure and host RAM / commit / soft-L0 cap guards allow
-/// (`UCL_SMALL_TEX_L0_SPILL`, opt-in default off; `"1"` / `"true"` / `"on"` enables).
-fn l0_spill_enabled() -> bool {
+/// Active `UCL_SMALL_TEX_L0_SPILL` mode (opt-in default OFF).
+fn l0_spill_mode() -> SmallTexL0SpillMode {
     #[cfg(test)]
     if let Some(ov) = TEST_L0_SPILL_OVERRIDE.with(|c| c.get()) {
         return ov;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
+    static MODE: std::sync::OnceLock<SmallTexL0SpillMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
         let env = std::env::var("UCL_SMALL_TEX_L0_SPILL").ok();
-        let on = parse_l0_spill_enabled(env.as_deref());
-        if on {
-            crate::xlog_info!("D3D12.X: UCL_SMALL_TEX_L0_SPILL=1 - cold small textures may spill into L0 heaps under local pressure");
+        let mode = parse_l0_spill_mode(env.as_deref());
+        match mode {
+            SmallTexL0SpillMode::Off => {}
+            SmallTexL0SpillMode::PressureOrProactive => crate::xlog_info!(
+                "D3D12.X: UCL_SMALL_TEX_L0_SPILL=1 - cold small textures spill into L0 heaps under local pressure or proactively within 1024 MiB of local budget on <= 6 GiB GPUs"
+            ),
+            SmallTexL0SpillMode::AlwaysProactive => crate::xlog_info!(
+                "D3D12.X: UCL_SMALL_TEX_L0_SPILL=2 - cold small textures spill proactively into L0 heaps from startup when host/L0 guards hold"
+            ),
         }
-        on
+        mode
     })
+}
+
+/// Whether cold read-only small sampled textures may spill into 4 MiB `CUSTOM(L0)` heaps.
+#[cfg(test)]
+fn l0_spill_enabled() -> bool {
+    l0_spill_mode().is_enabled()
+}
+
+fn cached_adapter_vram_bytes(dev: &ID3D12Device) -> Option<u64> {
+    static VRAM_BYTES: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *VRAM_BYTES.get_or_init(|| {
+        super::memory_report::active_device_dedicated_vram_bytes()
+            .or_else(|| super::memory_report::local_vram_budget_for(Some(dev)))
+    })
+}
+
+fn cached_local_segment() -> Option<super::memory_report::Segment> {
+    static CACHE: Mutex<Option<(std::time::Instant, Option<super::memory_report::Segment>)>> =
+        Mutex::new(None);
+    let now = std::time::Instant::now();
+    if let Ok(g) = CACHE.lock() {
+        if let Some((at, seg)) = *g {
+            if now.saturating_duration_since(at) < LOCAL_SEG_CACHE_TTL {
+                return seg;
+            }
+        }
+    }
+    let fresh = super::memory_report::local_segment();
+    if let Ok(mut g) = CACHE.lock() {
+        *g = Some((now, fresh));
+    }
+    fresh
 }
 
 /// Pure eligibility check: only single-sample, non-buffer, read-only sampled textures (no RT/DS/UAV)
@@ -91,6 +176,40 @@ fn is_cold_sampled_small_tex_desc(desc: &D3D12_RESOURCE_DESC) -> bool {
         && desc.Dimension != D3D12_RESOURCE_DIMENSION_UNKNOWN
         && (desc.Flags & shut).0 == 0
         && desc.SampleDesc.Count == 1
+}
+
+/// Pure trigger predicate deciding whether local VRAM pressure or proactive headroom policy asks
+/// `small_tex::place` to spill cold small sampled textures into 4 MiB `CUSTOM(L0)` heaps:
+/// - `Off`: always `false`.
+/// - `AlwaysProactive` (`UCL_SMALL_TEX_L0_SPILL=2` / `proactive`): `true` immediately from startup.
+/// - `PressureOrProactive` (`UCL_SMALL_TEX_L0_SPILL=1`): `true` when `local_pressure` is active,
+///   OR on `<= 6 GiB` GPUs once `local_usage >= local_budget.saturating_sub(1024 MiB)`.
+pub(in crate::hle::d3d12x) fn small_tex_l0_trigger_active(
+    mode: SmallTexL0SpillMode,
+    local_pressure: bool,
+    adapter_vram_bytes: Option<u64>,
+    local_segment: Option<super::memory_report::Segment>,
+) -> bool {
+    match mode {
+        SmallTexL0SpillMode::Off => false,
+        SmallTexL0SpillMode::AlwaysProactive => true,
+        SmallTexL0SpillMode::PressureOrProactive => {
+            if local_pressure {
+                return true;
+            }
+            let Some(seg) = local_segment else {
+                return false;
+            };
+            if seg.budget == 0 {
+                return false;
+            }
+            let tight_gpu = adapter_vram_bytes
+                .filter(|&b| b > 0)
+                .unwrap_or(seg.budget)
+                <= SMALL_TEX_TIGHT_VRAM_BYTES;
+            tight_gpu && seg.usage >= seg.budget.saturating_sub(SMALL_TEX_PROACTIVE_L0_MARGIN_BYTES)
+        }
+    }
 }
 
 /// Pure policy deciding whether `small_tex::place` should prefer a 4 MiB `CUSTOM(L0)` non-local
@@ -113,6 +232,32 @@ fn should_prefer_l0_heap(
         && !host_phys_low
         && !hard_total_pressure
         && !non_local_low
+}
+
+/// Pure combined policy incorporating `SmallTexL0SpillMode`, proactive `<= 6 GiB` headroom
+/// triggering, and all host-RAM / commit / residency guards.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::hle::d3d12x) fn should_prefer_l0_heap_proactive(
+    desc: &D3D12_RESOURCE_DESC,
+    mode: SmallTexL0SpillMode,
+    local_pressure: bool,
+    adapter_vram_bytes: Option<u64>,
+    local_segment: Option<super::memory_report::Segment>,
+    l0_host_headroom_ok: bool,
+    host_phys_low: bool,
+    hard_total_pressure: bool,
+    non_local_low: bool,
+) -> bool {
+    let triggered = small_tex_l0_trigger_active(mode, local_pressure, adapter_vram_bytes, local_segment);
+    should_prefer_l0_heap(
+        desc,
+        mode.is_enabled(),
+        triggered,
+        l0_host_headroom_ok,
+        host_phys_low,
+        hard_total_pressure,
+        non_local_low,
+    )
 }
 
 fn enabled_for_budget(env: Option<&str>, under_wine: bool, local_budget_bytes: Option<u64>) -> bool {
@@ -413,18 +558,27 @@ pub(super) unsafe fn place(this: *mut c_void, desc: &D3D12_RESOURCE_DESC, state:
         Alignment: 0,
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
     };
-    let spill_on = l0_spill_enabled();
+    let spill_mode = l0_spill_mode();
+    let spill_on = spill_mode.is_enabled();
     let local_pressure = super::vram::local_over_budget_active()
         || super::vram::local_pressure_active()
         || super::vram::hard_reclaim_active();
+    let (adapter_vram, local_seg) =
+        if spill_mode == SmallTexL0SpillMode::PressureOrProactive && !local_pressure {
+            (cached_adapter_vram_bytes(dev), cached_local_segment())
+        } else {
+            (None, None)
+        };
     let l0_host_ok = spill_on
         && crate::ram_telemetry::l0_spill_host_headroom_ok_with_avail(
             super::vram::cached_host_avail_phys(),
         );
-    let prefer_l0 = should_prefer_l0_heap(
+    let prefer_l0 = should_prefer_l0_heap_proactive(
         desc,
-        spill_on,
+        spill_mode,
         local_pressure,
+        adapter_vram,
+        local_seg,
         l0_host_ok,
         super::vram::host_phys_low(),
         super::vram::hard_total_pressure_active(),

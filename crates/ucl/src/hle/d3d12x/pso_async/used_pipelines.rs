@@ -288,6 +288,11 @@ pub(super) fn log_preload_memory_snapshot(stage: &str, built: usize) {
 /// so previously used pipelines preload at the menu while commit headroom is abundant (~30 ms/blob)
 /// without ever exhausting system commit or pushing a 16 GiB host into OOM.
 pub(super) const WINDOWS_PRELOAD_CAP: usize = 2048;
+/// Scaled Windows preload cap on `<= 6 GiB` GPUs when `UCL_PSO_TIGHT_VRAM_EVICT=1` (opt-in default
+/// OFF) and `UCL_PSO_PRELOAD_CAP` is not explicitly configured.
+pub(super) const TIGHT_VRAM_WINDOWS_PRELOAD_CAP: usize = 768;
+/// Dedicated/local VRAM threshold (`<= 6 GiB`) at or below which tight-VRAM preload scaling applies.
+pub(super) const TIGHT_VRAM_PRELOAD_BYTES: u64 = 6 << 30;
 
 /// Rank-ordered preload budget precomputed from `used-pipelines.txt` and
 /// `used-graphics-pipelines.bin` on Windows (`!under_wine`). Reserves at most `cap` exact
@@ -417,11 +422,28 @@ pub fn parse_ranked(text: &str) -> HashMap<u64, usize> {
     ranked
 }
 
-pub(super) fn preload_cap_default(under_wine: bool) -> usize {
-    if under_wine { WINE_PRELOAD_CAP } else { WINDOWS_PRELOAD_CAP }
+pub(super) fn preload_cap_default_for_vram(
+    under_wine: bool,
+    tight_vram_evict: bool,
+    local_vram_bytes: Option<u64>,
+) -> usize {
+    if under_wine {
+        WINE_PRELOAD_CAP
+    } else if tight_vram_evict
+        && local_vram_bytes.is_some_and(|b| b > 0 && b <= TIGHT_VRAM_PRELOAD_BYTES)
+    {
+        TIGHT_VRAM_WINDOWS_PRELOAD_CAP
+    } else {
+        WINDOWS_PRELOAD_CAP
+    }
 }
 
-pub(super) fn preload_cap_for(v: Option<&str>, under_wine: bool) -> usize {
+pub(super) fn preload_cap_for_vram(
+    v: Option<&str>,
+    under_wine: bool,
+    tight_vram_evict: bool,
+    local_vram_bytes: Option<u64>,
+) -> usize {
     if let Some(raw) = v.map(str::trim).filter(|s| !s.is_empty()) {
         if raw.eq_ignore_ascii_case("all") || raw.eq_ignore_ascii_case("unlimited") {
             return usize::MAX;
@@ -430,17 +452,44 @@ pub(super) fn preload_cap_for(v: Option<&str>, under_wine: bool) -> usize {
             return n;
         }
     }
-    preload_cap_default(under_wine)
+    preload_cap_default_for_vram(under_wine, tight_vram_evict, local_vram_bytes)
+}
+
+#[cfg(test)]
+pub(super) fn preload_cap_for(v: Option<&str>, under_wine: bool) -> usize {
+    preload_cap_for_vram(v, under_wine, false, None)
+}
+
+fn tight_vram_local_bytes_if_enabled() -> Option<u64> {
+    if crate::util::under_wine() || !super::tight_vram_evict_enabled() {
+        return None;
+    }
+    super::super::memory_report::active_device_dedicated_vram_bytes()
+        .or_else(|| super::super::memory_report::local_vram_budget_for(None))
 }
 
 fn preload_cap() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
-    *CAP.get_or_init(|| preload_cap_for(std::env::var("UCL_PSO_PRELOAD_CAP").ok().as_deref(), crate::util::under_wine()))
+    *CAP.get_or_init(|| {
+        let env = std::env::var("UCL_PSO_PRELOAD_CAP").ok();
+        let under_wine = crate::util::under_wine();
+        let tight_vram = super::tight_vram_evict_enabled();
+        let local_bytes = if env.as_deref().map(str::trim).is_some_and(|s| !s.is_empty()) {
+            None
+        } else {
+            tight_vram_local_bytes_if_enabled()
+        };
+        preload_cap_for_vram(env.as_deref(), under_wine, tight_vram, local_bytes)
+    })
 }
 
 pub(super) fn preload_cap_label() -> String {
     let cap = preload_cap();
-    let default = preload_cap_default(crate::util::under_wine());
+    let default = preload_cap_default_for_vram(
+        crate::util::under_wine(),
+        super::tight_vram_evict_enabled(),
+        tight_vram_local_bytes_if_enabled(),
+    );
     if cap == usize::MAX {
         format!("uncapped (default {default})")
     } else {
@@ -824,5 +873,42 @@ mod tests {
                 "rank {rank} must be admitted under UCL_PSO_PRELOAD_CAP=4096"
             );
         }
+    }
+
+    #[test]
+    fn tight_vram_evict_scales_windows_preload_cap_to_768_on_6gib_gpus_without_overriding_explicit_cap() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+
+        // Default OFF (`tight_vram_evict = false`): always preserves 2048 even on <= 6 GiB GPUs.
+        assert_eq!(preload_cap_for_vram(None, false, false, Some(6 * GIB)), WINDOWS_PRELOAD_CAP);
+        assert_eq!(preload_cap_for_vram(None, false, false, Some(5_226 * MIB)), WINDOWS_PRELOAD_CAP);
+
+        // Opt-in ON (`tight_vram_evict = true`): scales to 768 on <= 6 GiB GPUs, keeps 2048 on > 6 GiB.
+        assert_eq!(
+            preload_cap_for_vram(None, false, true, Some(6 * GIB)),
+            TIGHT_VRAM_WINDOWS_PRELOAD_CAP
+        );
+        assert_eq!(
+            preload_cap_for_vram(None, false, true, Some(5_226 * MIB)),
+            TIGHT_VRAM_WINDOWS_PRELOAD_CAP
+        );
+        assert_eq!(
+            preload_cap_for_vram(None, false, true, Some(8 * GIB)),
+            WINDOWS_PRELOAD_CAP
+        );
+        assert_eq!(
+            preload_cap_for_vram(None, false, true, None),
+            WINDOWS_PRELOAD_CAP
+        );
+        assert_eq!(
+            preload_cap_for_vram(None, false, true, Some(0)),
+            WINDOWS_PRELOAD_CAP
+        );
+
+        // Explicit `UCL_PSO_PRELOAD_CAP` always wins over tight-VRAM auto-scaling, and Wine stays 256.
+        assert_eq!(preload_cap_for_vram(Some("1024"), false, true, Some(6 * GIB)), 1024);
+        assert_eq!(preload_cap_for_vram(Some("all"), false, true, Some(6 * GIB)), usize::MAX);
+        assert_eq!(preload_cap_for_vram(None, true, true, Some(6 * GIB)), WINE_PRELOAD_CAP);
     }
 }

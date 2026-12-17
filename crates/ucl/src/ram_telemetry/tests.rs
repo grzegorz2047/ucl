@@ -458,18 +458,22 @@ fn idle_and_gpu_duplicated_intersection_with_honest_nulls() {
     let b1 = b0 + BLOCK_BYTES;
     let b2 = b1 + BLOCK_BYTES;
     let b3 = b2 + BLOCK_BYTES;
+    let b4 = b3 + BLOCK_BYTES;
 
     let res_blocks = vec![
         (b0, BLOCK_BYTES as u64), // hot (written 2 s ago), GPU-duplicated
         (b1, BLOCK_BYTES as u64), // idle 20 s, GPU-duplicated
-        (b2, BLOCK_BYTES as u64), // idle 90 s (never written, uptime = 90 s), GPU-duplicated (half-block)
-        (b3, BLOCK_BYTES as u64), // idle 90 s, NOT GPU-duplicated
+        (b2, BLOCK_BYTES as u64), // idle 90 s (written at t=0), GPU-duplicated (half-block)
+        (b3, BLOCK_BYTES as u64), // idle 90 s (written at t=0), NOT GPU-duplicated
+        (b4, BLOCK_BYTES as u64), // no observed write (must NOT substitute process uptime)
     ];
     let mut writes = BTreeMap::new();
     let now_ms = 90_000u64;
     let uptime_ms = 90_000u64;
     writes.insert(b0, now_ms - 2_000);
     writes.insert(b1, now_ms - 20_000);
+    writes.insert(b2, 0);
+    writes.insert(b3, 0);
 
     // GPU-duplicated spans cover b0 (full), b1 (full), and the first half of b2.
     let gpu_dup = vec![(b0, b2 + BLOCK_BYTES / 2)];
@@ -486,8 +490,8 @@ fn idle_and_gpu_duplicated_intersection_with_honest_nulls() {
     assert_eq!(
         got,
         OwnerIdleDup {
-            idle_10s_bytes: Some(3 * BLOCK_BYTES as u64), // b1 + b2 + b3
-            idle_60s_bytes: Some(2 * BLOCK_BYTES as u64), // b2 + b3
+            idle_10s_bytes: Some(3 * BLOCK_BYTES as u64), // b1 + b2 + b3 (NOT b4!)
+            idle_60s_bytes: Some(2 * BLOCK_BYTES as u64), // b2 + b3 (NOT b4!)
             gpu_duplicated_bytes: Some(2 * BLOCK_BYTES as u64 + (BLOCK_BYTES as u64) / 2), // b0 + b1 + half b2
             reclaimable_idle_10s_gpu_dup_bytes: Some(BLOCK_BYTES as u64 + (BLOCK_BYTES as u64) / 2), // b1 + half b2
             reclaimable_idle_60s_gpu_dup_bytes: Some((BLOCK_BYTES as u64) / 2), // half b2

@@ -2002,3 +2002,347 @@ fn draining_pool_compaction_cooldown_preserves_attempt_interval_on_handoff_busy(
     assert!(!cd.is_allowed(t2 + Duration::from_millis(10), COMPACT_MIN_INTERVAL));
     assert!(cd.is_allowed(t2 + COMPACT_BUSY_BACKOFF, COMPACT_MIN_INTERVAL));
 }
+
+#[test]
+fn proactive_small_tex_l0_spill_and_raised_soft_l0_cap_burst() {
+    use crate::hle::d3d12x::memory_report::Segment;
+    use crate::hle::d3d12x::small_tex::{
+        parse_l0_spill_mode, should_prefer_l0_heap_proactive, small_tex_l0_trigger_active,
+        SmallTexL0SpillMode, SMALL_TEX_PROACTIVE_L0_MARGIN_BYTES, SMALL_TEX_TIGHT_VRAM_BYTES,
+    };
+    use crate::hle::d3d12x::vram::local_budget;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+
+    // 1. Parser & default-OFF behavior for `UCL_SMALL_TEX_L0_SPILL`.
+    assert_eq!(parse_l0_spill_mode(None), SmallTexL0SpillMode::Off);
+    assert_eq!(parse_l0_spill_mode(Some("")), SmallTexL0SpillMode::Off);
+    assert_eq!(parse_l0_spill_mode(Some("0")), SmallTexL0SpillMode::Off);
+    assert_eq!(parse_l0_spill_mode(Some("false")), SmallTexL0SpillMode::Off);
+    assert_eq!(parse_l0_spill_mode(Some("off")), SmallTexL0SpillMode::Off);
+    assert_eq!(parse_l0_spill_mode(Some("1")), SmallTexL0SpillMode::PressureOrProactive);
+    assert_eq!(parse_l0_spill_mode(Some("true")), SmallTexL0SpillMode::PressureOrProactive);
+    assert_eq!(parse_l0_spill_mode(Some("ON")), SmallTexL0SpillMode::PressureOrProactive);
+    assert_eq!(parse_l0_spill_mode(Some("2")), SmallTexL0SpillMode::AlwaysProactive);
+    assert_eq!(parse_l0_spill_mode(Some("proactive")), SmallTexL0SpillMode::AlwaysProactive);
+    assert_eq!(parse_l0_spill_mode(Some("ALWAYS")), SmallTexL0SpillMode::AlwaysProactive);
+
+    let cold_2d = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Alignment: 0,
+        Width: 64,
+        Height: 64,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        Flags: D3D12_RESOURCE_FLAG_NONE,
+    };
+    let rt_2d = D3D12_RESOURCE_DESC {
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        ..cold_2d
+    };
+
+    // 2. On <= 6 GiB GPUs (e.g. 5,226 MiB local budget), `UCL_SMALL_TEX_L0_SPILL=1` proactively
+    //    triggers once `local_usage >= local_budget - 1024 MiB` (4,202 MiB) BEFORE local pressure
+    //    saturates, while > 6 GiB GPUs stay quiet until `local_pressure` engages.
+    assert_eq!(SMALL_TEX_TIGHT_VRAM_BYTES, 6 * GIB);
+    assert_eq!(SMALL_TEX_PROACTIVE_L0_MARGIN_BYTES, 1024 * MIB);
+    let budget_6g = 5_226 * MIB;
+    let below_proactive = Some(Segment { usage: 4_201 * MIB, budget: budget_6g });
+    let at_proactive = Some(Segment { usage: 4_202 * MIB, budget: budget_6g });
+    let mid_load = Some(Segment { usage: 4_500 * MIB, budget: budget_6g });
+
+    assert!(!small_tex_l0_trigger_active(SmallTexL0SpillMode::Off, true, Some(6 * GIB), at_proactive));
+    assert!(!small_tex_l0_trigger_active(SmallTexL0SpillMode::PressureOrProactive, false, Some(6 * GIB), below_proactive));
+    assert!(small_tex_l0_trigger_active(SmallTexL0SpillMode::PressureOrProactive, false, Some(6 * GIB), at_proactive));
+    assert!(small_tex_l0_trigger_active(SmallTexL0SpillMode::PressureOrProactive, false, Some(6 * GIB), mid_load));
+    assert!(should_prefer_l0_heap_proactive(
+        &cold_2d, SmallTexL0SpillMode::PressureOrProactive, false, Some(6 * GIB), at_proactive, true, false, false, false
+    ));
+    assert!(!should_prefer_l0_heap_proactive(
+        &rt_2d, SmallTexL0SpillMode::PressureOrProactive, false, Some(6 * GIB), at_proactive, true, false, false, false
+    ));
+    assert!(!should_prefer_l0_heap_proactive(
+        &cold_2d, SmallTexL0SpillMode::PressureOrProactive, false, Some(6 * GIB), at_proactive, false, false, false, false
+    ));
+
+    // On 8 GiB GPU (`> 6 GiB`), proactive threshold does not fire without `local_pressure`.
+    let seg_8g = Some(Segment { usage: 6_500 * MIB, budget: 7_200 * MIB });
+    assert!(!small_tex_l0_trigger_active(SmallTexL0SpillMode::PressureOrProactive, false, Some(8 * GIB), seg_8g));
+    assert!(small_tex_l0_trigger_active(SmallTexL0SpillMode::PressureOrProactive, true, Some(8 * GIB), seg_8g));
+
+    // `UCL_SMALL_TEX_L0_SPILL=2` (`AlwaysProactive`) triggers immediately from startup (0 usage)
+    // while still honoring RT/DS/UAV and host/non-local safety guards.
+    let startup_seg = Some(Segment { usage: 0, budget: budget_6g });
+    assert!(should_prefer_l0_heap_proactive(
+        &cold_2d, SmallTexL0SpillMode::AlwaysProactive, false, Some(8 * GIB), startup_seg, true, false, false, false
+    ));
+    assert!(!should_prefer_l0_heap_proactive(
+        &cold_2d, SmallTexL0SpillMode::AlwaysProactive, false, Some(8 * GIB), startup_seg, true, false, false, true
+    ));
+
+    // 3. Raised `UCL_LOCAL_SOFT_L0_CAP_MB=1280` and `UCL_LOCAL_SOFT_L0_BURST_MB=512` work with
+    //    zero hidden caps clamping them below user-configured values, while defaults stay 512 / 0.
+    assert_eq!(local_budget::parse_soft_l0_cap(None), Some(512 * MIB));
+    assert_eq!(local_budget::parse_soft_l0_burst(None), 0);
+    assert_eq!(local_budget::parse_soft_l0_cap(Some("1280")), Some(1280 * MIB));
+    assert_eq!(local_budget::parse_soft_l0_burst(Some("512")), 512 * MIB);
+    {
+        let _cap_g = local_budget::set_test_soft_l0_cap_bytes(Some(1280 * MIB));
+        let _burst_g = local_budget::set_test_soft_l0_burst_bytes(512 * MIB);
+        assert_eq!(local_budget::soft_l0_cap_bytes(), Some(1280 * MIB));
+        assert_eq!(local_budget::soft_l0_burst_bytes(), 512 * MIB);
+    }
+
+    let cfg = local_budget::BudgetConfig {
+        local_bytes: None,
+        local_os_margin_bytes: Some(256 * MIB),
+        local_os_margin_auto: true,
+        total_headroom_bytes: Some(512 * MIB),
+    };
+    let soft_margin = Some(256 * MIB);
+    let phys_floor = Some(256 * MIB);
+    let commit_floor = Some(4_096 * MIB);
+    let healthy_host = Some(local_budget::HostMemoryAvail {
+        avail_phys: 1_536 * MIB,
+        avail_commit: 11_900 * MIB,
+    });
+    let under_os = local_budget::MemorySample {
+        local_usage: 5_000 * MIB,
+        local_os_budget: 5_226 * MIB,
+        non_local_usage: 5_256 * MIB,
+        non_local_os_budget: 7_395 * MIB,
+    };
+    let over_os = local_budget::MemorySample {
+        local_usage: 5_500 * MIB,
+        ..under_os
+    };
+    let cap_1280 = local_budget::parse_soft_l0_cap(Some("1280"));
+    let burst_512 = local_budget::parse_soft_l0_burst(Some("512"));
+
+    // Below OS budget: full 1280 MiB cap applies without hidden 512 MiB clamping (no burst yet).
+    assert_eq!(
+        local_budget::effective_soft_l0_cap_bytes_with_burst(
+            under_os, 16 * MIB, cap_1280, burst_512, healthy_host, phys_floor, commit_floor, true
+        ),
+        Some(1280 * MIB)
+    );
+    assert!(local_budget::should_soft_spill_to_l0_with_burst(
+        under_os, 0, 16 * MIB, cfg, soft_margin, true, false, false, D3D12_RESOURCE_FLAG_NONE,
+        900 * MIB, cap_1280, burst_512, healthy_host, phys_floor, commit_floor, true,
+    ));
+
+    // Over OS budget: bursts cleanly to full 1280 + 512 = 1792 MiB with zero hidden clamping.
+    assert_eq!(
+        local_budget::effective_soft_l0_cap_bytes_with_burst(
+            over_os, 16 * MIB, cap_1280, burst_512, healthy_host, phys_floor, commit_floor, true
+        ),
+        Some((1280 + 512) * MIB)
+    );
+    assert!(local_budget::should_soft_spill_to_l0_with_burst(
+        over_os, 0, 16 * MIB, cfg, soft_margin, true, false, false, D3D12_RESOURCE_FLAG_NONE,
+        1_700 * MIB, cap_1280, burst_512, healthy_host, phys_floor, commit_floor, true,
+    ));
+    assert!(!local_budget::should_soft_spill_to_l0_with_burst(
+        over_os, 0, 16 * MIB, cfg, soft_margin, true, false, false, D3D12_RESOURCE_FLAG_NONE,
+        1_792 * MIB, cap_1280, burst_512, healthy_host, phys_floor, commit_floor, true,
+    ));
+}
+
+#[test]
+fn target_pool_50pct_slack_compaction_and_single_heap_fit_preference() {
+    let now = Instant::now();
+
+    // 1. Policy escalation when `target_slack_over_cap()` is true under `UCL_VRAM_POOL_COMPACT=1`.
+    let base_pol = CompactionThresholdPolicy::for_slack_over_cap(false);
+    assert_eq!(base_pol.free_num, 3);
+    assert_eq!(base_pol.free_den, 4);
+    assert_eq!(base_pol.max_live_tiles_per_heap, 64);
+    assert_eq!(base_pol.max_heaps_per_pass, 1);
+    assert_eq!(base_pol.min_interval, Duration::from_millis(500));
+
+    let slack_pol = CompactionThresholdPolicy::for_slack_over_cap(true);
+    assert_eq!(slack_pol.free_num, 1);
+    assert_eq!(slack_pol.free_den, 2);
+    assert_eq!(slack_pol.max_live_tiles_per_heap, 32);
+    assert_eq!(slack_pol.max_heaps_per_pass, 4);
+    assert_eq!(slack_pol.min_interval, Duration::from_millis(200));
+
+    // 2. 64-tile (4 MiB) heaps: 50%..74% free heaps are skipped under DEFAULT (75%) and selected
+    //    under SLACK_OVER_CAP (50%, <= 32 live tiles/heap).
+    let pool_pages = 64u32;
+    let mut pool = TilePool::with_coarse_reserve(0);
+    for h in 0..4u32 {
+        pool.add_heap_at(h, pool_pages, true);
+    }
+    let take_n = |pool: &mut TilePool, h: usize, n: usize| {
+        for _ in 0..n {
+            let _ = pool.free_by_heap[h].pop().unwrap();
+            pool.free_total -= 1;
+        }
+    };
+    take_n(&mut pool, 0, 44); // Heap 0: 20 free / 44 live (31.25% free -> denser destination)
+    take_n(&mut pool, 1, 32); // Heap 1: 32 free / 32 live (50.0% free -> eligible under 50% slack policy)
+    take_n(&mut pool, 2, 33); // Heap 2: 31 free / 33 live (48.4% free -> denser destination, not draining)
+    take_n(&mut pool, 3, 24); // Heap 3: 40 free / 24 live (62.5% free -> eligible under 50% slack policy)
+
+    assert!(
+        pool.draining_compaction_candidates_with_policy(pool_pages, base_pol).is_empty(),
+        "no heap reaches >= 75% free under default compaction policy"
+    );
+    let slack_cands = pool.draining_compaction_candidates_with_policy(pool_pages, slack_pol);
+    assert_eq!(slack_cands.len(), 2, "heaps 3 (24 live) and 1 (32 live) must qualify at >= 50% free");
+    assert_eq!(slack_cands[0].heap, 3);
+    assert_eq!(slack_cands[0].live_tiles, 24);
+    assert_eq!(slack_cands[1].heap, 1);
+    assert_eq!(slack_cands[1].live_tiles, 32);
+
+    // 128-tile heap at 50% free has 64 live tiles (> 32 slack cap) -> excluded by 32-tile cap.
+    let mut large_pool = TilePool::with_coarse_reserve(0);
+    large_pool.add_heap_at(0, 128, true);
+    large_pool.add_heap_at(1, 128, true);
+    take_n(&mut large_pool, 0, 70); // 58 free (45% free -> denser)
+    take_n(&mut large_pool, 1, 64); // 64 free / 64 live (50% free, exceeds 32 live-tile cap)
+    assert!(
+        large_pool.draining_compaction_candidates_with_policy(128, slack_pol).is_empty(),
+        "50%-free heap with 64 live tiles must be rejected by the 32 live-tile slack cap"
+    );
+
+    // Monotonic peer consolidation: two 50%-free 64-tile heaps consolidate Heap 1 -> Heap 0
+    // with zero oscillation (Heap 0 does not evacuate into Heap 1).
+    let mut peer_pool = TilePool::with_coarse_reserve(0);
+    peer_pool.add_heap_at(0, pool_pages, true);
+    peer_pool.add_heap_at(1, pool_pages, true);
+    take_n(&mut peer_pool, 0, 32); // 32 free / 32 live
+    take_n(&mut peer_pool, 1, 32); // 32 free / 32 live
+    let peer_cands = peer_pool.draining_compaction_candidates_with_policy(pool_pages, slack_pol);
+    assert_eq!(peer_cands.len(), 1, "only higher-index peer heap 1 may evacuate into peer heap 0");
+    assert_eq!(peer_cands[0].heap, 1);
+    let peer_dst = peer_pool
+        .take_from_denser_pools_with_policy(32, true, 1, Some(32), pool_pages, slack_pol)
+        .expect("peer heap 0 must accept all 32 tiles from peer heap 1");
+    assert_eq!(peer_dst.len(), 32);
+    assert!(peer_dst.iter().all(|&(h, _)| h == 0));
+
+    // 3. Single-heap fit preference when `UCL_VRAM_POOL_COMPACT=1` and `missing <= pool_pages`:
+    //    3 fuller heaps (6 free each = 18 total) + 1 draining heap (50 free); request = 16 tiles.
+    let make_split_vs_single_pool = || {
+        let mut p = TilePool::with_coarse_reserve(0);
+        for h in 0..4u32 {
+            p.add_heap_at(h, pool_pages, true);
+        }
+        take_n(&mut p, 0, 14); // Heap 0: 50 free (single-heap fit for 16)
+        take_n(&mut p, 1, 58); // Heap 1: 6 free
+        take_n(&mut p, 2, 58); // Heap 2: 6 free
+        take_n(&mut p, 3, 58); // Heap 3: 6 free
+        p
+    };
+
+    // Default OFF (`UCL_VRAM_POOL_COMPACT=0`): packs across fuller heaps 1..=3 (preserves baseline).
+    {
+        let _off = set_test_vram_pool_compact_enabled(false);
+        let mut p = make_split_vs_single_pool();
+        let tiles = p
+            .take_batch_with_policy(
+                16, None, true, now, pool_pages, TilePool::STEADY_PACK_HEAPS,
+                PoolBudgetPolicy::Bypass, false, || panic!("existing heaps cover 16"),
+            )
+            .unwrap();
+        assert_eq!(tiles.len(), 16);
+        assert!(tiles.iter().all(|&(h, _)| h != 0), "default OFF must preserve multi-heap fuller packing");
+    }
+
+    // Opt-in ON (`UCL_VRAM_POOL_COMPACT=1`): prefers single-heap fit (`missing = 16 <= 64`) so
+    // the entire `Levels` group lands in ONE heap and passes `group_is_pure_single_heap`.
+    {
+        let _on = set_test_vram_pool_compact_enabled(true);
+        let mut p = make_split_vs_single_pool();
+        let tiles = p
+            .take_batch_with_policy(
+                16, None, true, now, pool_pages, TilePool::PRESSURE_PACK_HEAPS,
+                PoolBudgetPolicy::Bypass, false, || panic!("existing single heap fits 16"),
+            )
+            .unwrap();
+        assert_eq!(tiles.len(), 16);
+        assert!(
+            group_is_pure_single_heap(&tiles, 0),
+            "UCL_VRAM_POOL_COMPACT=1 must prefer single-heap fit when missing <= pool_pages"
+        );
+
+        // When NO single heap has >= 16 free tiles, falls back cleanly to multi-heap packing
+        // without allocating a new heap.
+        let mut scattered = TilePool::with_coarse_reserve(0);
+        for h in 0..3u32 {
+            scattered.add_heap_at(h, pool_pages, true);
+            take_n(&mut scattered, h as usize, 58); // 6 free each (18 total, max single = 6 < 16)
+        }
+        let fallback_tiles = scattered
+            .take_batch_with_policy(
+                16, None, true, now, pool_pages, TilePool::PRESSURE_PACK_HEAPS,
+                PoolBudgetPolicy::Bypass, false, || panic!("must fall back to scattered heaps"),
+            )
+            .unwrap();
+        assert_eq!(fallback_tiles.len(), 16);
+    }
+}
+
+#[test]
+fn live_mip_evict_max_per_pass_scales_over_os_budget_and_keeps_guards_intact() {
+    use crate::hle::d3d12x::governor;
+    use crate::hle::d3d12x::vram::local_budget::{
+        set_test_hard_pressure_level, set_test_hard_reclaim_enabled, HardPressureLevel,
+    };
+
+    assert_eq!(LIVE_MIP_EVICT_MAX_PER_PASS, 8);
+    assert_eq!(LIVE_MIP_EVICT_OVER_OS_MAX_PER_PASS, 32);
+    assert_eq!(live_mip_evict_max_per_pass_for(false), 8);
+    assert_eq!(live_mip_evict_max_per_pass_for(true), 32);
+
+    let _hard_on = set_test_hard_reclaim_enabled(true);
+    {
+        let _lvl = set_test_hard_pressure_level(HardPressureLevel::None);
+        assert!(!live_mip_evict_local_over_os_budget());
+        assert_eq!(live_mip_evict_max_per_pass_for(live_mip_evict_local_over_os_budget()), 8);
+    }
+    {
+        let _lvl = set_test_hard_pressure_level(HardPressureLevel::TotalNearOsBudget);
+        assert!(!live_mip_evict_local_over_os_budget());
+        assert_eq!(live_mip_evict_max_per_pass_for(live_mip_evict_local_over_os_budget()), 8);
+    }
+    {
+        let _lvl = set_test_hard_pressure_level(HardPressureLevel::LocalOverOsBudget);
+        assert!(live_mip_evict_local_over_os_budget());
+        assert_eq!(live_mip_evict_max_per_pass_for(live_mip_evict_local_over_os_budget()), 32);
+    }
+    {
+        let _lvl = set_test_hard_pressure_level(HardPressureLevel::Both);
+        assert!(live_mip_evict_local_over_os_budget());
+        assert_eq!(live_mip_evict_max_per_pass_for(live_mip_evict_local_over_os_budget()), 32);
+    }
+
+    // All `< 512x512` and `mips - 3` safety guards remain 100% intact while `over_os_budget == true`.
+    assert_eq!(
+        pressure_clamp_for_dims(256, 256, None, governor::Level::Critical, true, false, true),
+        0,
+        "< 512x512 textures must never be clamped even when local > os_budget"
+    );
+    let mut lv = Levels::new(&[(0, 16), (16, 4), (20, 1)], Some((21, 1)), 22, 6).unwrap();
+    for g in &mut lv.groups {
+        g.3 = true;
+    }
+    lv.min_srv_mip = Some(0);
+    lv.last_activity_ms = 1_000;
+    // Even if asked for clamp_depth = 6, `live_evict_target_cutoff` caps strictly at `mips - 3 = 3`.
+    let cutoff = live_evict_target_cutoff(&lv, false, 5_000, LIVE_MIP_EVICT_MIN_COLD_MS, 6);
+    assert_eq!(cutoff, Some(3), "mips - 3 coarsest floor must remain intact");
+
+    // `run_present_drain_live_mip_evict` is an immediate no-op when `UCL_LIVE_MIP_EVICT` is OFF.
+    {
+        let _off = set_test_live_mip_evict_enabled(false);
+        run_present_drain_live_mip_evict();
+    }
+}

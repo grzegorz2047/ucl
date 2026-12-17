@@ -300,6 +300,9 @@ pub(super) const fn pool_budget_policy_for_level_group(
 pub(super) const LIVE_MIP_EVICT_MIN_COLD_MS: u64 = 1_000;
 /// Maximum live tiled textures queued for Phase-1 live fine-mip eviction per pressure pass.
 pub(super) const LIVE_MIP_EVICT_MAX_PER_PASS: usize = 8;
+/// Escalated Phase-1 live fine-mip eviction cap per pass while adapter local VRAM strictly
+/// exceeds OS `local.Budget` (`UCL_LIVE_MIP_EVICT=1`, opt-in default OFF).
+pub(super) const LIVE_MIP_EVICT_OVER_OS_MAX_PER_PASS: usize = 32;
 /// Minimum interval between Phase-1 live fine-mip eviction scans so background reclaim never
 /// continuously locks `PAGES` + `TRACKED_SRVS` + `SHARED_VIEW_EPOCHS`.
 pub(super) const LIVE_MIP_EVICT_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
@@ -312,6 +315,32 @@ pub(super) const MAP_LEVELS_POLL_EVICT_MAX_TEXTURES: usize = 4;
 pub(super) const MAP_LEVELS_POLL_EVICT_MAX_WALL: std::time::Duration = std::time::Duration::from_millis(1);
 
 static LAST_LIVE_EVICT_AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+/// Records whether a mid-frame Phase-1 eviction pass timed out waiting for `SHARED_VIEW_EPOCHS`
+/// quiescence so the immediately following quiet `PresentX` drain can run without waiting out the
+/// full 500 ms mid-frame cooldown.
+static LIVE_EVICT_MIDFRAME_TIMED_OUT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Pure Phase-1 live fine-mip eviction per-pass cap: scales `8 -> 32` while `local > os_budget`
+/// (strictly under opt-in `UCL_LIVE_MIP_EVICT=1`), keeping all `< 512x512` / `mips - 3` /
+/// `ResourceMinLODClamp` guards unchanged.
+#[inline]
+pub(super) const fn live_mip_evict_max_per_pass_for(over_os_budget: bool) -> usize {
+    if over_os_budget {
+        LIVE_MIP_EVICT_OVER_OS_MAX_PER_PASS
+    } else {
+        LIVE_MIP_EVICT_MAX_PER_PASS
+    }
+}
+
+#[inline]
+pub(super) fn live_mip_evict_local_over_os_budget() -> bool {
+    matches!(
+        local_budget::hard_pressure_level(),
+        local_budget::HardPressureLevel::LocalOverOsBudget
+            | local_budget::HardPressureLevel::Both
+    )
+}
 
 /// Pure wall-clock cooldown check for Phase-1 live fine-mip eviction passes.
 #[inline]
@@ -2705,6 +2734,16 @@ pub(super) unsafe fn begin_live_fine_mip_eviction_with_deadline(
     queue_wait: std::time::Duration,
     deadline: Option<std::time::Instant>,
 ) -> u64 {
+    begin_live_fine_mip_eviction_inner(dev, dev_key, queue_wait, deadline, false)
+}
+
+unsafe fn begin_live_fine_mip_eviction_inner(
+    dev: &ID3D12Device,
+    dev_key: usize,
+    queue_wait: std::time::Duration,
+    deadline: Option<std::time::Instant>,
+    from_present_drain: bool,
+) -> u64 {
     if !live_mip_evict_enabled()
         || !refused_mip_clamp_enabled()
         || !srv_tracking_enabled()
@@ -2737,9 +2776,13 @@ pub(super) unsafe fn begin_live_fine_mip_eviction_with_deadline(
     if deadline.is_some_and(|dl| now >= dl) {
         return 0;
     }
+    let bypass_midframe_timeout_cooldown = from_present_drain
+        && LIVE_EVICT_MIDFRAME_TIMED_OUT.swap(false, std::sync::atomic::Ordering::AcqRel);
     {
         let mut last = LAST_LIVE_EVICT_AT.lock().unwrap_or_else(|e| e.into_inner());
-        if !should_run_live_mip_evict(*last, now, LIVE_MIP_EVICT_MIN_INTERVAL) {
+        if !bypass_midframe_timeout_cooldown
+            && !should_run_live_mip_evict(*last, now, LIVE_MIP_EVICT_MIN_INTERVAL)
+        {
             return 0;
         }
         *last = Some(now);
@@ -2806,7 +2849,8 @@ pub(super) unsafe fn begin_live_fine_mip_eviction_with_deadline(
         return 0;
     }
     candidates.sort_unstable_by_key(|c| (c.last_activity_ms, std::cmp::Reverse(c.mapped_fine_tiles)));
-    candidates.truncate(LIVE_MIP_EVICT_MAX_PER_PASS);
+    let max_per_pass = live_mip_evict_max_per_pass_for(live_mip_evict_local_over_os_budget());
+    candidates.truncate(max_per_pass);
 
     // Step 2: Strictly outside `PAGES`, verify every candidate has >= 1 tracked SRV in
     // `TRACKED_SRVS` and every tracked SRV is clampable to `target_cutoff`. Fail closed if a
@@ -3014,8 +3058,14 @@ pub(super) unsafe fn begin_live_fine_mip_eviction_with_deadline(
     );
 
     let clamped_pks: HashSet<usize> = match quiesce_res {
-        Ok(set) => set,
+        Ok(set) => {
+            LIVE_EVICT_MIDFRAME_TIMED_OUT.store(false, std::sync::atomic::Ordering::Release);
+            set
+        }
         Err(_) => {
+            if !from_present_drain {
+                LIVE_EVICT_MIDFRAME_TIMED_OUT.store(true, std::sync::atomic::Ordering::Release);
+            }
             LIVE_MIP_EVICT_STATS[3].fetch_add(armed.len() as u64, std::sync::atomic::Ordering::Relaxed);
             HashSet::new()
         }
@@ -3090,6 +3140,55 @@ pub(super) unsafe fn begin_live_fine_mip_eviction_with_deadline(
         enqueue_pending_deferred_rewrite(pk);
     }
     queued
+}
+
+/// Frame-boundary (`PresentX`) Phase-1 + Phase-2 live fine-mip eviction drain (`UCL_LIVE_MIP_EVICT=1`,
+/// opt-in default OFF). Intended to be invoked inside `flush_deferred_srv_rewrites_at_present()`
+/// where shared-view epochs are quiescent across frame boundaries, keeping all `< 512x512`,
+/// `mips - 3`, `MostDetailedMip > 0`, `untracked_srv`, and `ResourceMinLODClamp` guards intact.
+/// Returns immediately with zero lock/DXGI traffic when `UCL_LIVE_MIP_EVICT` is off or VRAM is healthy.
+pub(crate) fn run_present_drain_live_mip_evict() {
+    if !live_mip_evict_enabled()
+        || !refused_mip_clamp_enabled()
+        || !srv_tracking_enabled()
+        || !mip_pressure_active()
+        || LEVEL_STATS[0].load(std::sync::atomic::Ordering::Relaxed) == 0
+    {
+        return;
+    }
+    if super::super::deferred_queue::has_held_queues()
+        || super::super::list_x::has_armed_gpu_waits()
+    {
+        return;
+    }
+    let raw_dev = super::super::real::device_raw();
+    if raw_dev.is_null() {
+        return;
+    }
+    let dev_key = raw_dev as usize;
+    let Some(dev) = (unsafe { ID3D12Device::from_raw_borrowed(&raw_dev) }).cloned() else {
+        return;
+    };
+    if unsafe { dev.GetDeviceRemovedReason() }.is_err() {
+        return;
+    }
+    let now = std::time::Instant::now();
+    let deadline = now + LIVE_MIP_EVICT_QUIESCE_MAX_WAIT;
+    if PENDING_LIVE_MIP_UNMAPS_COUNT.load(std::sync::atomic::Ordering::Acquire) > 0 {
+        let _ = unsafe {
+            poll_live_fine_mip_eviction_bounded(
+                Some(dev_key),
+                16,
+                Some(std::time::Duration::from_millis(2)),
+            )
+        };
+    }
+    let rem = deadline.saturating_duration_since(std::time::Instant::now());
+    if !rem.is_zero() {
+        let _ = unsafe {
+            begin_live_fine_mip_eviction_inner(&dev, dev_key, rem, Some(deadline), true)
+        };
+    }
 }
 
 /// Reclaim mapped top mip groups from lazy-level sampled textures on `dev_key`:
