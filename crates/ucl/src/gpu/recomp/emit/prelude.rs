@@ -1326,11 +1326,25 @@ pub(crate) fn code_needs_selective_coherent_images(code: &[u8]) -> bool {
 ///
 /// All barrier state lives in a single 32-bit TGSM word `UCL_BAR_STATE`:
 /// `(gen: 16 bits [31:16], alive: 8 bits [15:8], arrived: 8 bits [7:0])` (D3D12 workgroups have
-/// `<= 1024` threads = `<= 32` Wave32 waves, well within 8 bits). Every arrival, early exit, and
-/// timeout withdrawal (`alive - 1` and `arrived - 1` simultaneously) executes via a single-word
-/// atomic CAS (`<= 256` retries) so no polling wave can ever observe a decremented `alive` with a
-/// timed-out wave's stale arrival still counted. `UCL_BAR_ALIVE` is kept zero-initialized as the
-/// companion 2-word storage slot and per-group TGSM timeout diagnostic counter.
+/// `<= 1024` threads = `<= 32` Wave32 waves, strictly `<= 255` waves for the 8-bit `alive` and
+/// `arrived` fields). Every arrival, early exit, and timeout withdrawal (`alive - 1` and
+/// `arrived - 1` simultaneously) executes via a single-word atomic CAS (`<= 256` retries) so no
+/// polling wave can ever observe a decremented `alive` with a timed-out wave's stale arrival still
+/// counted. `UCL_BAR_ALIVE` is kept zero-initialized as the companion 2-word storage slot and
+/// per-group TGSM timeout diagnostic counter.
+///
+/// **Timeout-CAS-exhaustion (`>= 256` retries) fail-closed contract:** with `<= 32` hardware waves
+/// in a D3D12 workgroup, every failed CAS strictly requires another wave to make progress, so 256
+/// retries exceeds maximum contention on valid hardware. If all 256 timeout-withdrawal CAS retries
+/// still fail and the final observed `_tcur >> 16` differs from `_gen`, the barrier legitimately
+/// advanced and the wave succeeds (`_ok = 1`, keeping `ucl_bar_alive = true`). If all 256 retries
+/// fail while `(_tcur >> 16) == _gen`, the wave intentionally fails closed without mutating
+/// `UCL_BAR_STATE` (`_ok = 0`, increments `UCL_BAR_ALIVE` diag, clears `ucl_bar_alive = false` so
+/// `ucl_s_barrier_exit()` will not issue a standalone `alive - 1` while this wave's arrival may
+/// still be counted); surviving waves then fall back to their bounded poll timeout rather than
+/// corrupting `arrived >= alive` into a premature barrier release or risking a TDR hang. On
+/// arrival-CAS exhaustion, this wave never incremented `arrived`, so it withdraws only `alive` via
+/// `ucl_s_barrier_dec_alive()`.
 pub(super) const PRELUDE_SAFE_BARRIER: &str = r#"
 static bool ucl_bar_alive = true;
 void ucl_s_barrier_init(uint gi) {

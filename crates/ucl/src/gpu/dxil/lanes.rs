@@ -60,10 +60,12 @@ impl Lw {
             let dm_loop_any = needs_dm_loop_any.then(|| (g, 8191 - bar_words - 2));
             if self.split {
                 // HLSL: exchange base = 8192 - slots - counters - 1 (- 2 if safe_bar) (- 2 if dm_loop_any)
-                // (Partner::Spin: 4 · slot per console wave + 2 counters each; Partner::Present
-                // uses GROUP_SYNC with single-buffered 2 · slot per console wave and zero counters).
+                // (`Partner::Spin`: 4 * slot per console wave + 2 counters each; `Partner::Present`:
+                // double-buffered 4 * slot per console wave with zero counters for 1 `GROUP_SYNC` per
+                // exchange, or single-buffered 2 * slot on `Stage::Mesh`).
                 if self.partner == Partner::Present {
-                    let slots = 2 * self.xslot * self.waves;
+                    let mult = if self.present_double_buffered() { 4 } else { 2 };
+                    let slots = mult * self.xslot * self.waves;
                     let base = 8192 - slots - 1 - bar_words - dm_words;
                     self.lds_top = base - 1;
                     self.xs = Some((g, base));
@@ -404,13 +406,15 @@ const SPIN_XC_EXIT: u32 = 0x4000_0000;
 const SPIN_XC_FLAGS: u32 = SPIN_XC_FAIL | SPIN_XC_EXIT;
 /// Lower 30-bit arrival counter mask (`0x3FFF_FFFF`).
 const SPIN_XC_COUNT_MASK: u32 = 0x3FFF_FFFF;
-/// Calibrated poll budget for `spin_exchange` and `safe_barrier_sync` (~270 ms at 2 GHz with
-/// ramping pure-ALU backoff; safely below the 2 s Windows TDR ceiling).
-const POLL_TIMEOUT_BUDGET: u32 = 1 << 22;
+/// Calibrated poll budget for `spin_exchange` and `safe_barrier_sync` (`1 << 23` = 8,388,608
+/// iterations with 4-step straight-line dependent LCG backoff; safely below the 2 s Windows TDR
+/// ceiling while keeping every poll loop flat at depth 1).
+const POLL_TIMEOUT_BUDGET: u32 = 1 << 23;
 /// Packed `UCL_BAR_STATE` (`bar[base + 1]`) bit layout:
 /// `gen[31:16] | alive[15:8] | arrived[7:0]`.
-/// D3D12 Compute/Mesh workgroups have at most 1024 threads (`<= 32` Wave32 hardware waves),
-/// so `alive` and `arrived` fit cleanly in 8 bits (`0..=255`) with a 16-bit wrapping generation.
+/// D3D12 Compute/Mesh workgroups have at most 1024 threads (`<= 32` Wave32 hardware waves,
+/// enforced `<= 255` in [`Lw::safe_barrier_init`]), so `alive` and `arrived` fit cleanly in
+/// 8 bits (`0..=255`) with a 16-bit wrapping generation.
 const BAR_ARR_MASK: u32 = 0x0000_00FF;
 const BAR_ALIVE_SHIFT: u32 = 8;
 const BAR_ALIVE_MASK: u32 = 0x0000_FF00;
@@ -418,7 +422,10 @@ const BAR_GEN_SHIFT: u32 = 16;
 const BAR_GEN_MASK: u32 = 0x0000_FFFF;
 /// Maximum CAS retries for single-word packed `UCL_BAR_STATE` transitions. With `<= 32` hardware
 /// waves in a D3D12 workgroup, every failed CAS strictly requires another wave to make progress,
-/// so 256 retries guarantees success on every valid hardware execution.
+/// so 256 retries guarantees success on every valid hardware execution. If a timeout CAS still
+/// exhausts all 256 retries with `(orig >> 16) == my_gen`, the wave fails closed without
+/// mutating `UCL_BAR_STATE` (`ok = 0`, clears `VAR_BAR_ALIVE = 0`, increments timeout diag, and
+/// exits via `xdead_target()`) so it never hangs or causes a premature barrier release.
 const BAR_CAS_MAX_RETRIES: u32 = 256;
 
 pub(super) fn is_global_store_or_atomic(d: &crate::gpu::rdna2::Decoded) -> bool {
@@ -616,6 +623,69 @@ impl Lw {
         }
     }
 
+    /// Whether `Partner::Present` double-buffers `xs` (`4 * xslot * waves` words indexed by
+    /// `VAR_XK & 1`) so every exchange emits 1 `GROUP_SYNC` instead of 2. DirectMesh
+    /// (`Stage::Mesh`) keeps single-buffered `2 * xslot * waves` to match
+    /// `lower_direct_mesh::split_and_barrier_tgsm_bytes`'s 28 KiB TGSM eligibility budget.
+    fn present_double_buffered(&self) -> bool {
+        self.s.stage != super::container::Stage::Mesh
+    }
+
+    /// Computes `(mine_base, theirs_base, next_xk)` for a `Partner::Present` exchange on `xs`.
+    /// When double-buffered, indexes `((cw * 2 + half) * 2 + (xk & 1)) * slot + base` (matching
+    /// `Partner::Spin`'s `4 * xslot * waves` layout) so a single `GROUP_SYNC` suffices: parity `p`
+    /// cannot be overwritten until the subsequent exchange at parity `p ^ 1` completes its
+    /// `GROUP_SYNC`, guaranteeing both halves finished reading parity `p`.
+    fn present_slot_bases(&mut self, base: u32, slot: u32) -> (Value, Value, Option<Value>) {
+        let h = self.half;
+        let one = self.c(1);
+        let o = self.xor(h, one);
+        let (mut mine_idx, mut theirs_idx) = if self.waves > 1 {
+            let cw2 = self.shlc(self.cw, 1);
+            (self.add(cw2, h), self.add(cw2, o))
+        } else {
+            (h, o)
+        };
+        let next_xk = if self.present_double_buffered() {
+            let k = self.rd(super::lower::VAR_XK);
+            let par = self.andc(k, 1);
+            let m2 = self.shlc(mine_idx, 1);
+            mine_idx = self.add(m2, par);
+            let t2 = self.shlc(theirs_idx, 1);
+            theirs_idx = self.add(t2, par);
+            Some(self.addc(k, 1))
+        } else {
+            None
+        };
+        let scale = |lw: &mut Lw, idx: Value| -> Value {
+            let scaled = if slot == 1 {
+                idx
+            } else if slot.is_power_of_two() {
+                lw.shlc(idx, slot.trailing_zeros())
+            } else {
+                let ks = lw.c(slot);
+                lw.mul(idx, ks)
+            };
+            lw.addc(scaled, base)
+        };
+        let mine = scale(self, mine_idx);
+        let theirs = scale(self, theirs_idx);
+        (mine, theirs, next_xk)
+    }
+
+    /// Commits the `Partner::Present` parity counter unconditionally (bypassing `block_guard` in
+    /// linearized sync blocks so every hardware wave keeps `VAR_XK` in lockstep), or emits the
+    /// trailing `GROUP_SYNC` on single-buffered `Stage::Mesh`.
+    fn finish_present_exchange(&mut self, next_xk: Option<Value>) {
+        if let Some(k1) = next_xk {
+            let prev_guard = self.block_guard.take();
+            self.wr(super::lower::VAR_XK, k1);
+            self.block_guard = prev_guard;
+        } else {
+            self.meet();
+        }
+    }
+
     /// Split form: this half gives `vals` (uniform in the half), gets the other half's.
     pub fn exchange_n(&mut self, vals: &[Value]) -> Vec<Value> {
         match self.partner.clone() {
@@ -626,26 +696,13 @@ impl Lw {
         let (xs, base) = self.xs_storage();
         let slot = self.xslot;
         assert!(vals.len() as u32 <= slot, "exchange of {} words, slot {slot}", vals.len());
-        let h = self.half;
-        let k = self.c(slot);
-        let one = self.c(1);
-        let o = self.xor(h, one);
-        let (mine_idx, theirs_idx) = if self.waves > 1 {
-            let cw2 = self.shlc(self.cw, 1);
-            (self.add(cw2, h), self.add(cw2, o))
-        } else {
-            (h, o)
-        };
-        let mine = self.mul(mine_idx, k);
-        let mine = self.addc(mine, base);
+        let (mine, theirs, next_xk) = self.present_slot_bases(base, slot);
         for (i, &v) in vals.iter().enumerate() {
             let at = self.addc(mine, i as u32);
             let p = self.s.gs_ptr(xs, at);
             self.s.m.store(p, v, 4);
         }
         self.meet();
-        let theirs = self.mul(theirs_idx, k);
-        let theirs = self.addc(theirs, base);
         let has_partner = (self.waves > 1).then(|| self.cmpc(Pred::Ne, self.xn, 0));
         let mut out = Vec::new();
         for i in 0..vals.len() {
@@ -661,7 +718,7 @@ impl Lw {
             };
             out.push(v);
         }
-        self.meet();
+        self.finish_present_exchange(next_xk);
         out
     }
 
@@ -677,43 +734,25 @@ impl Lw {
         self.spin_exchange(&stores, &loads)
     }
 
-    /// Pure-ALU ramping poll backoff (`delay = min(4 + (n >> 6), 32)`, LCG anchored via
-    /// `acc == 0xA5A5_5A5A` into `n + 1 + extra`): throttles SM shared-memory atomic contention
-    /// without extra TGSM or intrinsics, and survives `Module::optimize()` and GPU backend
-    /// loop-deletion passes because `acc` depends on the opaque `gs_atomic` result `poll_val`.
+    /// Loop-free 4-step dependent LCG ALU backoff (0 extra basic blocks, 0 PHIs, 0 loops):
+    /// spaces consecutive shared-memory poll atomics with a 4-multiply serial dependency chain
+    /// anchored via `s4 == 0xA5A5_5A5A` into `n + 1 + extra`. Because `s0 = poll_val ^ n` depends
+    /// on the opaque `gs_atomic` result `poll_val`, every step survives `Module::optimize()` and
+    /// GPU backend DCE while keeping every poll loop flat (depth 1).
     fn emit_poll_backoff(&mut self, n: Value, poll_val: Value) -> Value {
-        let i32 = self.s.m.i32();
-        let shifted = self.lshrc(n, 6);
-        let raw_delay = self.addc(shifted, 4);
-        let max_delay = self.c(32);
-        let delay = self.umin(raw_delay, max_delay);
-        let seed = self.xor(poll_val, n);
-
-        let bk_pre = self.cur();
-        let bk_lp = self.block(Some(2));
-        let bk_done = self.block(Some(1));
-        self.br(bk_lp);
-
-        self.s.m.set_block(bk_lp);
-        let bi = self.s.m.phi(i32);
-        let acc = self.s.m.phi(i32);
+        let k_mul = self.c(1_664_525);
+        let s0 = self.xor(poll_val, n);
+        let s1 = self.mul(s0, k_mul);
+        let s1 = self.addc(s1, 1_013_904_223);
+        let s2 = self.mul(s1, k_mul);
+        let s2 = self.addc(s2, 1_013_904_223);
+        let s3 = self.mul(s2, k_mul);
+        let s3 = self.addc(s3, 1_013_904_223);
+        let s4 = self.mul(s3, k_mul);
+        let s4 = self.addc(s4, 1_013_904_223);
+        let hit = self.cmpc(Pred::Eq, s4, 0xA5A5_5A5A);
         let z0 = self.c(0);
-        self.s.m.add_incoming(bi, z0, bk_pre);
-        self.s.m.add_incoming(acc, seed, bk_pre);
-        let lcg_mul = self.c(1_664_525);
-        let acc_mul = self.mul(acc, lcg_mul);
-        let acc1 = self.addc(acc_mul, 1_013_904_223);
-        let bi1 = self.addc(bi, 1);
-        let keep = self.cmp(Pred::ULt, bi1, delay);
-        let bk_back = self.cur();
-        self.cond_br(keep, bk_lp, bk_done);
-        self.s.m.add_incoming(bi, bi1, bk_back);
-        self.s.m.add_incoming(acc, acc1, bk_back);
-
-        self.s.m.set_block(bk_done);
-        let hit = self.cmpc(Pred::Eq, acc1, 0xA5A5_5A5A);
-        let z1 = self.c(0);
-        let extra = self.selc(hit, 1, z1);
+        let extra = self.selc(hit, 1, z0);
         let n_inc = self.addc(n, 1);
         self.add(n_inc, extra)
     }
@@ -776,44 +815,42 @@ impl Lw {
             let other = lw.add(other, ho);
             let other = lw.addc(other, cbase);
             lw.guarded(first, &mut |lw| {
-                let old = lw.s.gs_atomic(super::module::RmwOp::Add, xc, own, lanes);
+                let old = lw.s.gs_atomic(RmwOp::Add, xc, own, lanes);
                 let after = lw.add(old, lanes);
                 let bounds = lw.or(old, after);
                 let bounds = lw.or(bounds, need);
                 let bounds_high = lw.andc(bounds, SPIN_XC_FLAGS);
                 let bounds_fail = lw.cmpc(Pred::Ne, bounds_high, 0);
+                let i32 = lw.s.m.i32();
+                let z0 = lw.c(0);
                 let pre = lw.cur();
                 let lp = lw.block(Some(3));
-                let check_done = lw.block(Some(1));
-                let check_exit = lw.block(Some(1));
                 let check_timeout = lw.block(Some(1));
                 let timeout = lw.block(Some(1));
-                let check_race = lw.block(Some(1));
-                let check_race_exit = lw.block(Some(1));
-                let retry = lw.block(Some(1));
-                let success = lw.block(Some(2));
-                let failure = lw.block(Some(5));
-                let ex = lw.block(Some(2));
-                lw.cond_br(bounds_fail, failure, lp);
+                let ex = lw.block(Some(3));
+                lw.cond_br(bounds_fail, ex, lp);
+
+                // Sole depth-1 poll loop (`pre -> lp -> check_timeout [-> timeout] -> lp | ex`).
+                // Precedence preserved identically: FAIL > done > EXIT.
                 lw.s.m.set_block(lp);
-                let i32 = lw.s.m.i32();
                 let n = lw.s.m.phi(i32);
-                let z = lw.c(0);
-                lw.s.m.add_incoming(n, z, pre);
-                let c = lw.s.gs_atomic(super::module::RmwOp::Add, xc, other, z);
+                lw.s.m.add_incoming(n, z0, pre);
+                let c = lw.s.gs_atomic(RmwOp::Add, xc, other, z0);
                 let partner_high = lw.andc(c, SPIN_XC_FAIL);
                 let partner_failed = lw.cmpc(Pred::Ne, partner_high, 0);
-                lw.cond_br(partner_failed, failure, check_done);
-
-                lw.s.m.set_block(check_done);
                 let cnt = lw.andc(c, SPIN_XC_COUNT_MASK);
                 let done = lw.cmp(Pred::UGe, cnt, need);
-                lw.cond_br(done, success, check_exit);
-
-                lw.s.m.set_block(check_exit);
+                let not_failed = lw.lnot(partner_failed);
+                let is_ok = lw.land(not_failed, done);
                 let partner_exit_bit = lw.andc(c, SPIN_XC_EXIT);
                 let partner_exited = lw.cmpc(Pred::Ne, partner_exit_bit, 0);
-                lw.cond_br(partner_exited, failure, check_timeout);
+                let not_ok = lw.lnot(is_ok);
+                let exit_fail = lw.land(not_ok, partner_exited);
+                let is_fail = lw.lor(partner_failed, exit_fail);
+                let leave = lw.lor(is_ok, is_fail);
+                let lp_ok = lw.selc(is_ok, 1, z0);
+                let lp_from = lw.cur();
+                lw.cond_br(leave, ex, check_timeout);
 
                 lw.s.m.set_block(check_timeout);
                 let n1 = lw.emit_poll_backoff(n, c);
@@ -828,34 +865,28 @@ impl Lw {
                 let marked_partner = lw.cmp(Pred::Eq, actual, c);
                 let actual_high = lw.andc(actual, SPIN_XC_FAIL);
                 let already_failed = lw.cmpc(Pred::Ne, actual_high, 0);
-                let failed = lw.lor(marked_partner, already_failed);
-                lw.cond_br(failed, failure, check_race);
-
-                lw.s.m.set_block(check_race);
+                let actual_failed = lw.lor(marked_partner, already_failed);
                 let actual_cnt = lw.andc(actual, SPIN_XC_COUNT_MASK);
-                let raced_done = lw.cmp(Pred::UGe, actual_cnt, need);
-                lw.cond_br(raced_done, success, check_race_exit);
-
-                lw.s.m.set_block(check_race_exit);
+                let actual_done = lw.cmp(Pred::UGe, actual_cnt, need);
+                let not_actual_failed = lw.lnot(actual_failed);
+                let raced_ok = lw.land(not_actual_failed, actual_done);
                 let actual_exit = lw.andc(actual, SPIN_XC_EXIT);
                 let raced_exit = lw.cmpc(Pred::Ne, actual_exit, 0);
-                lw.cond_br(raced_exit, failure, retry);
-
-                lw.s.m.set_block(retry);
-                let retry_from = lw.cur();
-                lw.br(lp);
-                lw.s.m.add_incoming(n, n1, retry_from);
-
-                lw.s.m.set_block(success);
-                lw.wr(ok, one);
-                lw.br(ex);
-
-                lw.s.m.set_block(failure);
-                let zero = lw.c(0);
-                lw.wr(ok, zero);
-                lw.br(ex);
+                let not_raced_ok = lw.lnot(raced_ok);
+                let raced_exit_fail = lw.land(not_raced_ok, raced_exit);
+                let raced_fail = lw.lor(actual_failed, raced_exit_fail);
+                let t_leave = lw.lor(raced_ok, raced_fail);
+                let t_ok = lw.selc(raced_ok, 1, z0);
+                let timeout_from = lw.cur();
+                lw.cond_br(t_leave, ex, lp);
+                lw.s.m.add_incoming(n, n1, timeout_from);
 
                 lw.s.m.set_block(ex);
+                let ok_val = lw.s.m.phi(i32);
+                lw.s.m.add_incoming(ok_val, z0, pre);
+                lw.s.m.add_incoming(ok_val, lp_ok, lp_from);
+                lw.s.m.add_incoming(ok_val, t_ok, timeout_from);
+                lw.wr(ok, ok_val);
                 Ok(())
             })?;
             let okv = lw.rd(ok);
@@ -896,6 +927,17 @@ impl Lw {
     /// diagnostic counter; `bar[base + 1]` packed as `(gen<<16) | (alive<<8) | arrived`).
     pub fn safe_barrier_init(&mut self) {
         let Some((bar, base)) = self.safe_bar else { return };
+        assert!(
+            self.waves <= 255,
+            "safe_barrier packed 8-bit alive/arrived requires <= 255 waves, got {}",
+            self.waves
+        );
+        if let Some(hw_waves) = self.barrier_waves {
+            assert!(
+                hw_waves <= 255,
+                "safe_barrier packed 8-bit alive/arrived requires <= 255 hardware waves, got {hw_waves}"
+            );
+        }
         let zero = self.c(0);
         let diag_idx = self.c(base);
         let state_idx = self.c(base + 1);
@@ -1021,8 +1063,22 @@ impl Lw {
     /// All state (`gen[31:16] | alive[15:8] | arrived[7:0]`) lives in a single 32-bit TGSM word
     /// (`bar[base + 1]`), updated exclusively via single-word CAS so arrival, exit, and timeout
     /// withdrawal (`alive - 1` and `arrived - 1` simultaneously) are immune to cross-wave
-    /// interleaving races. On CAS retry exhaustion (`>= 256` retries), this wave fails closed
-    /// (`ok = 0`, clears `VAR_BAR_ALIVE = 0`, exits via `xdead_target()`).
+    /// interleaving races (`<= 255` waves enforced by [`Lw::safe_barrier_init`]).
+    ///
+    /// **CAS retry exhaustion (`>= 256` retries) fail-closed contract:**
+    /// - **Arrival CAS exhaustion:** this wave never incremented `arrived`, so it withdraws only
+    ///   `alive` (passing `ok = 2` with `VAR_BAR_ALIVE = 1` to `xdead_target()` so the shader's
+    ///   single `safe_barrier_exit()` at `tail` runs `emit_safe_barrier_dec_alive()` once per
+    ///   shader; unit-test harnesses without `xdead_target()` withdraw `alive` inline with
+    ///   `ok = 0`).
+    /// - **Timeout CAS exhaustion:** if the final 256th CAS observes `(orig >> 16) != a_gen`,
+    ///   the barrier legitimately advanced -> succeed (`ok = 1`, keep `VAR_BAR_ALIVE = 1`).
+    ///   Otherwise (`(orig >> 16) == a_gen`), this wave intentionally fails closed without
+    ///   mutating `UCL_BAR_STATE` (`ok = 0`, increments `bar[base]` timeout diag, clears
+    ///   `VAR_BAR_ALIVE = 0` so `safe_barrier_exit()` will not issue a standalone `alive - 1`
+    ///   while our arrival may still be counted, and exits via `xdead_target()`). Surviving waves
+    ///   fall back to their bounded `POLL_TIMEOUT_BUDGET` rather than observing a premature
+    ///   barrier release or hanging indefinitely.
     pub fn safe_barrier_sync(&mut self) {
         let Some((bar, base)) = self.safe_bar else { return };
         // Publish before signalling and acquire after waiting. A hardware group
@@ -1040,6 +1096,7 @@ impl Lw {
             let first = lw.s.wave_is_first_lane();
             let has_lanes = lw.cmpc(Pred::Ne, lanes, 0);
             let go = lw.land(first, has_lanes);
+            let xdead = lw.xdead_target();
             lw.guarded(go, &mut |lw| {
                 let diag_idx = lw.c(base);
                 let state_idx = lw.c(base + 1);
@@ -1049,21 +1106,19 @@ impl Lw {
 
                 let arr_pre = lw.cur();
                 let arr_lp = lw.block(Some(2));
+                let arr_done = lw.block(Some(1));
                 let arr_won = lw.block(Some(1));
-                let arr_retry = lw.block(Some(1));
-                let arr_fail = lw.block(Some(1));
+                let arr_fail_inline = xdead.is_none().then(|| lw.block(Some(1)));
                 let poll_lp = lw.block(Some(2));
                 let chk_timeout = lw.block(Some(1));
                 let to_lp = lw.block(Some(2));
-                let to_chk_tries = lw.block(Some(1));
-                let to_cas = lw.block(Some(1));
-                let ok_exit = lw.block(Some(3));
-                let fail_exit = lw.block(Some(3));
-                let ex = lw.block(Some(2));
+                let to_done = lw.block(Some(1));
+                let fail_exit = lw.block(Some(2));
+                let ex = lw.block(Some(4));
                 lw.br(arr_lp);
 
-                // Phase 1: Single-word atomic arrival CAS (`arrived + 1`, advancing `gen`
-                // atomically when `alive == 0 || arrived + 1 >= alive`).
+                // Phase 1 (Loop 1, 1 BB, depth 1): Single-word atomic arrival CAS (`arrived + 1`,
+                // advancing `gen` atomically when `alive == 0 || arrived + 1 >= alive`).
                 lw.s.m.set_block(arr_lp);
                 let a_cur = lw.s.m.phi(i32);
                 let a_tries = lw.s.m.phi(i32);
@@ -1087,38 +1142,47 @@ impl Lw {
                 let a_desired = lw.sel(a_adv, a_adv_state, a_stay_state);
                 let a_orig = lw.s.gs_cmpxchg(bar, state_idx, a_cur, a_desired);
                 let a_won = lw.cmp(Pred::Eq, a_orig, a_cur);
-                lw.cond_br(a_won, arr_won, arr_retry);
+                let a_tries1 = lw.addc(a_tries, 1);
+                let a_exhausted = lw.cmpc(Pred::UGe, a_tries1, BAR_CAS_MAX_RETRIES);
+                let a_done = lw.lor(a_won, a_exhausted);
+                let a_back = lw.cur();
+                lw.s.m.add_incoming(a_cur, a_orig, a_back);
+                lw.s.m.add_incoming(a_tries, a_tries1, a_back);
+                lw.cond_br(a_done, arr_done, arr_lp);
+
+                lw.s.m.set_block(arr_done);
+                if let Some(arr_fail) = arr_fail_inline {
+                    lw.cond_br(a_won, arr_won, arr_fail);
+                } else {
+                    // Fail-closed on arrival CAS retry exhaustion: this wave NEVER incremented
+                    // `arrived`, so pass `ok = 2` (keeping `VAR_BAR_ALIVE = 1`) and let the
+                    // shader's single `safe_barrier_exit()` at `tail` decrement `alive` once.
+                    lw.cond_br(a_won, arr_won, fail_exit);
+                }
 
                 lw.s.m.set_block(arr_won);
                 // If `a_adv` held, this wave completed the barrier immediately (`ok = 1`).
                 // Otherwise poll until `gen` changes from `a_gen`.
-                lw.cond_br(a_adv, ok_exit, poll_lp);
+                lw.cond_br(a_adv, ex, poll_lp);
 
-                lw.s.m.set_block(arr_retry);
-                let a_tries1 = lw.addc(a_tries, 1);
-                let a_exhausted = lw.cmpc(Pred::UGe, a_tries1, BAR_CAS_MAX_RETRIES);
-                let a_back = lw.cur();
-                lw.s.m.add_incoming(a_cur, a_orig, a_back);
-                lw.s.m.add_incoming(a_tries, a_tries1, a_back);
-                lw.cond_br(a_exhausted, arr_fail, arr_lp);
+                if let Some(arr_fail) = arr_fail_inline {
+                    // Unit-test harnesses without `xdead_target()`: withdraw only `alive` inline.
+                    lw.s.m.set_block(arr_fail);
+                    lw.emit_safe_barrier_dec_alive(bar, state_idx);
+                    lw.br(fail_exit);
+                }
 
-                // Fail-closed on arrival CAS retry exhaustion: this wave NEVER incremented
-                // `arrived`, so withdraw only `alive` (never `arrived`) before exiting.
-                lw.s.m.set_block(arr_fail);
-                lw.emit_safe_barrier_dec_alive(bar, state_idx);
-                lw.br(fail_exit);
-
-                // Phase 2: Poll `bar[state_idx]` until `gen != a_gen` with non-DCE ramping ALU
-                // backoff. Every arrival and `safe_barrier_exit()` already advances `gen`
-                // atomically in its own CAS, so polling only observes `gen`.
+                // Phase 2 (Loop 2, 2 BBs, depth 1): Poll `bar[state_idx]` until `gen != a_gen`
+                // with loop-free 4-step dependent LCG backoff. Every arrival and
+                // `safe_barrier_exit()` already advances `gen` atomically in its own CAS, so
+                // polling only observes `gen`.
                 lw.s.m.set_block(poll_lp);
                 let n = lw.s.m.phi(i32);
-                let zp = lw.c(0);
-                lw.s.m.add_incoming(n, zp, arr_won);
-                let s_val = lw.s.gs_atomic(RmwOp::Add, bar, state_idx, zp);
+                lw.s.m.add_incoming(n, z0, arr_won);
+                let s_val = lw.s.gs_atomic(RmwOp::Add, bar, state_idx, z0);
                 let s_gen = lw.lshrc(s_val, BAR_GEN_SHIFT);
                 let gen_done = lw.cmp(Pred::Ne, s_gen, a_gen);
-                lw.cond_br(gen_done, ok_exit, chk_timeout);
+                lw.cond_br(gen_done, ex, chk_timeout);
 
                 lw.s.m.set_block(chk_timeout);
                 let n1 = lw.emit_poll_backoff(n, s_val);
@@ -1127,39 +1191,30 @@ impl Lw {
                 lw.s.m.add_incoming(n, n1, poll_me);
                 lw.cond_br(timed_out, to_lp, poll_lp);
 
-                // Phase 3: Single-word atomic timeout CAS.
-                // - Case A (`t_gen != a_gen`): generation legitimately advanced right as we timed
-                //   out -> succeed (`ok = 1`) without modifying `alive` or `arrived`.
-                // - Case B (`t_gen == a_gen`): atomically decrement BOTH `alive` and `arrived` in
-                //   one CAS so no polling wave can ever observe a reduced `alive` with our stale
-                //   arrival still counted.
-                // - Retry exhaustion (`t_tries >= 256` while `t_gen == a_gen`): fail-closed
-                //   (`ok = 0`, clear `VAR_BAR_ALIVE = 0`, exit via `xdead_target()`).
+                // Phase 3 (Loop 3, 1 BB, depth 1): Single-word atomic timeout CAS.
+                // Loop invariant: `(t_cur >> BAR_GEN_SHIFT) == a_gen` holds on entry from
+                // `chk_timeout` (reached only when `gen_done == false`) and on every retry
+                // backedge (taken only when `t_orig_gen_done == false`).
+                // - Case A (`t_orig_gen_done`): CAS failed because `gen` legitimately advanced ->
+                //   succeed (`ok = 1`) without mutating `alive` or `arrived` (even on try 256).
+                // - Case B (`t_won`): atomically decremented BOTH `alive` and `arrived` ->
+                //   fail-closed (`ok = 0`, clear `VAR_BAR_ALIVE = 0`, exit via `xdead_target()`).
+                // - Retry exhaustion (`t_exhausted && !t_orig_gen_done`): 256 CAS tries failed
+                //   while `gen == a_gen` -> fail-closed (`ok = 0`, clear `VAR_BAR_ALIVE = 0`).
                 lw.s.m.set_block(to_lp);
                 let t_cur = lw.s.m.phi(i32);
                 let t_tries = lw.s.m.phi(i32);
-                let zt = lw.c(0);
                 lw.s.m.add_incoming(t_cur, s_val, poll_me);
-                lw.s.m.add_incoming(t_tries, zt, poll_me);
-                let t_gen = lw.lshrc(t_cur, BAR_GEN_SHIFT);
-                let t_gen_done = lw.cmp(Pred::Ne, t_gen, a_gen);
-                lw.cond_br(t_gen_done, ok_exit, to_chk_tries);
-
-                lw.s.m.set_block(to_chk_tries);
-                let t_exhausted = lw.cmpc(Pred::UGe, t_tries, BAR_CAS_MAX_RETRIES);
-                lw.cond_br(t_exhausted, fail_exit, to_cas);
-
-                lw.s.m.set_block(to_cas);
+                lw.s.m.add_incoming(t_tries, z0, poll_me);
                 let t_alive_bits = lw.andc(t_cur, BAR_ALIVE_MASK);
                 let t_alive = lw.lshrc(t_alive_bits, BAR_ALIVE_SHIFT);
                 let t_arr = lw.andc(t_cur, BAR_ARR_MASK);
                 let t_has_alive = lw.cmpc(Pred::Ne, t_alive, 0);
                 let t_has_arr = lw.cmpc(Pred::Ne, t_arr, 0);
-                let t_one = lw.c(1);
-                let t_alive_dec = lw.sub(t_alive, t_one);
-                let t_arr_dec = lw.sub(t_arr, t_one);
-                let t_new_alive = lw.sel(t_has_alive, t_alive_dec, zt);
-                let t_rem_arr = lw.sel(t_has_arr, t_arr_dec, zt);
+                let t_alive_dec = lw.sub(t_alive, one);
+                let t_arr_dec = lw.sub(t_arr, one);
+                let t_new_alive = lw.sel(t_has_alive, t_alive_dec, z0);
+                let t_rem_arr = lw.sel(t_has_arr, t_arr_dec, z0);
                 let t_no_alive = lw.cmpc(Pred::Eq, t_new_alive, 0);
                 let t_rem_ge = lw.cmp(Pred::UGe, t_rem_arr, t_new_alive);
                 let t_adv = lw.lor(t_no_alive, t_rem_ge);
@@ -1170,41 +1225,58 @@ impl Lw {
                 let t_desired = lw.sel(t_adv, t_adv_state, t_stay_state);
                 let t_orig = lw.s.gs_cmpxchg(bar, state_idx, t_cur, t_desired);
                 let t_won = lw.cmp(Pred::Eq, t_orig, t_cur);
+                let t_orig_gen = lw.lshrc(t_orig, BAR_GEN_SHIFT);
+                let t_orig_gen_done = lw.cmp(Pred::Ne, t_orig_gen, a_gen);
                 let t_tries1 = lw.addc(t_tries, 1);
+                let t_exhausted = lw.cmpc(Pred::UGe, t_tries1, BAR_CAS_MAX_RETRIES);
+                let t_stop = lw.lor(t_won, t_orig_gen_done);
+                let t_done = lw.lor(t_stop, t_exhausted);
                 let t_back = lw.cur();
                 lw.s.m.add_incoming(t_cur, t_orig, t_back);
                 lw.s.m.add_incoming(t_tries, t_tries1, t_back);
-                lw.cond_br(t_won, fail_exit, to_lp);
+                lw.cond_br(t_done, to_done, to_lp);
 
-                lw.s.m.set_block(ok_exit);
-                let ok1 = lw.c(1);
-                lw.wr(ok_var, ok1);
-                lw.br(ex);
+                lw.s.m.set_block(to_done);
+                lw.cond_br(t_orig_gen_done, ex, fail_exit);
 
                 lw.s.m.set_block(fail_exit);
-                let diag1 = lw.c(1);
-                lw.s.gs_atomic(RmwOp::Add, bar, diag_idx, diag1);
-                let ok0 = lw.c(0);
-                lw.wr(ok_var, ok0);
+                let fail_ok = if xdead.is_some() {
+                    let p = lw.s.m.phi(i32);
+                    let two = lw.c(2);
+                    lw.s.m.add_incoming(p, two, arr_done);
+                    lw.s.m.add_incoming(p, z0, to_done);
+                    p
+                } else {
+                    z0
+                };
+                lw.s.gs_atomic(RmwOp::Add, bar, diag_idx, one);
+                let fail_from = lw.cur();
                 lw.br(ex);
 
                 lw.s.m.set_block(ex);
+                let ok_val = lw.s.m.phi(i32);
+                lw.s.m.add_incoming(ok_val, one, arr_won);
+                lw.s.m.add_incoming(ok_val, one, poll_lp);
+                lw.s.m.add_incoming(ok_val, one, to_done);
+                lw.s.m.add_incoming(ok_val, fail_ok, fail_from);
+                lw.wr(ok_var, ok_val);
                 Ok(())
             })?;
             let okv = lw.rd(ok_var);
             let okf = lw.s.wave_read_lane_first(okv);
-            let fail = lw.cmpc(Pred::Eq, okf, 0);
+            let clear_alive = lw.cmpc(Pred::Eq, okf, 0);
             let cur_alive = lw.rd(VAR_BAR_ALIVE);
-            let new_alive = lw.selc(fail, 0, cur_alive);
+            let new_alive = lw.selc(clear_alive, 0, cur_alive);
             lw.wr(VAR_BAR_ALIVE, new_alive);
             lw.s.barrier(mem_fence);
             if lw.init.mem.is_some() {
                 let p = lw.init.slot(&mut lw.s, VAR_BAR_ALIVE);
                 lw.s.m.store(p, new_alive, 4);
             }
-            if let Some(target) = lw.xdead_target() {
+            if let Some(target) = xdead {
+                let leave = lw.cmpc(Pred::Ne, okf, 1);
                 let cont = lw.block(Some(1));
-                lw.cond_br(fail, target, cont);
+                lw.cond_br(leave, target, cont);
                 lw.s.m.set_block(cont);
             }
             Ok(())
@@ -1217,7 +1289,8 @@ impl Lw {
             return x;
         }
         let i32 = self.s.m.i32();
-        let x = self.s.groupshared("ucl_xs", i32, (2 * self.xslot * self.waves) as u64);
+        let mult = if self.partner == Partner::Present && self.present_double_buffered() { 4 } else { 2 };
+        let x = self.s.groupshared("ucl_xs", i32, (mult * self.xslot * self.waves) as u64);
         self.xs = Some((x, 0));
         (x, 0)
     }
@@ -1254,24 +1327,15 @@ impl Lw {
             return self.sel(same, own, z);
         }
         let (xs, base) = self.xs_storage();
+        let slot = self.xslot;
+        assert!(slot >= 32, "read_lane_any requires xslot >= 32, got {slot}");
         let h = self.half;
-        let one = self.c(1);
-        let o = self.xor(h, one);
-        let (mine_idx, theirs_idx) = if self.waves > 1 {
-            let cw2 = self.shlc(self.cw, 1);
-            (self.add(cw2, h), self.add(cw2, o))
-        } else {
-            (h, o)
-        };
-        let mine = self.shlc(mine_idx, 5);
-        let mine = self.addc(mine, base);
+        let (mine, theirs, next_xk) = self.present_slot_bases(base, slot);
         let l31 = self.lane31;
         let at = self.add(mine, l31);
         let p = self.s.gs_ptr(xs, at);
         self.s.m.store(p, v, 4);
         self.meet();
-        let theirs = self.shlc(theirs_idx, 5);
-        let theirs = self.addc(theirs, base);
         let src31 = self.andc(l, 31);
         let at = self.add(theirs, src31);
         let q = self.s.gs_ptr(xs, at);
@@ -1283,7 +1347,7 @@ impl Lw {
         } else {
             other
         };
-        self.meet();
+        self.finish_present_exchange(next_xk);
         let own = self.s.wave_read_lane_at(v, src31);
         let lh = self.lshrc(l, 5);
         let same = self.cmp(Pred::Eq, lh, h);
@@ -2105,8 +2169,31 @@ fn compute_divergent_loop_breaks(
                 let Term::Cond(bi, t, f) = cfg.blocks[b].term else {
                     return false;
                 };
-                (!body[t] || !body[f] || t == h || f == h)
-                    && term_is_divergent(cfg.insts[bi].inst.name, block_end_taint[b])
+                if !term_is_divergent(cfg.insts[bi].inst.name, block_end_taint[b]) {
+                    return false;
+                }
+                if !body[t] || !body[f] {
+                    return true;
+                }
+                if t == h || f == h {
+                    // A tail-continue `b -> h` whose alternate arm stays strictly inside `body`
+                    // and reconverges at `ipdom[b] == Some(h)` without syncs, inner sync loops,
+                    // or exits executes the exact same trip count on every wave and does not make
+                    // loop `h` divergent.
+                    let safe_tail = b != h && ipdom[b] == Some(h) && {
+                        let rt = reach_stopping_at(cfg, t, Some(h), None);
+                        let rf = reach_stopping_at(cfg, f, Some(h), None);
+                        (0..nb).all(|x| {
+                            !(rt[x] || rf[x])
+                                || (body[x]
+                                    && !has_sync[x]
+                                    && !is_sync_loop_header[x]
+                                    && !is_exit[x])
+                        })
+                    };
+                    return !safe_tail;
+                }
+                false
             });
         if !is_div_loop {
             continue;
@@ -2168,6 +2255,90 @@ pub(super) enum ComputePartnerPlan {
     Present(BTreeMap<usize, usize>),
 }
 
+/// Backward liveness of all scalar registers (`s0..s105`, `VCC`, `TTMP`, `M0`, `SCC`, `EXEC`)
+/// at basic-block entry for `cfg_compute_partner_present_safe`.
+///
+/// Any bit `r` with `live_in[b] & (1 << r) == 0` is provably never read along any path from `b`
+/// before being unconditionally overwritten (or exiting), allowing dead scratch SGPR/SCC taint
+/// from a local sync-free `div_block` to be pruned cleanly on edges into `b`.
+fn compute_sgpr_scc_liveness(cfg: &Cfg) -> Vec<u128> {
+    const VCC_MASK: u128 = 3 << 106;
+    const SCC_BIT: u128 = 1 << 125;
+    const EXEC_MASK: u128 = 3 << 126;
+
+    let nb = cfg.blocks.len();
+    let mut block_use = vec![0u128; nb];
+    let mut block_def = vec![0u128; nb];
+    for &b in &cfg.rpo {
+        let mut u = 0u128;
+        let mut def = 0u128;
+        for &idx in &cfg.blocks[b].insts {
+            let d = &cfg.insts[idx];
+            let n = d.inst.name;
+            let (mut r, mut w) = inst_sgpr_scc_rw(d);
+            if n == "V_READFIRSTLANE_B32" || n.contains("SAVEEXEC") || n.starts_with("V_CMPX") {
+                r |= EXEC_MASK;
+            }
+            if matches!(
+                n,
+                "V_CNDMASK_B32" | "V_ADD_CO_CI_U32" | "V_SUB_CO_CI_U32" | "V_SUBREV_CO_CI_U32"
+            ) {
+                let code = field(d, "SRC2").unwrap_or(106);
+                if code <= 126 && code != 125 && code % 2 == 0 {
+                    r |= 3u128 << code;
+                } else if code <= 127 && code != 125 {
+                    r |= 1u128 << code;
+                }
+            }
+            if n.starts_with("S_MOVREL") {
+                r |= !0u128;
+                w = 0;
+            }
+            if matches!(n, "V_READFIRSTLANE_B32" | "V_READLANE_B32") {
+                if let Some(reg) = field(d, "VDST").filter(|&reg| reg <= 127 && reg != 125) {
+                    w |= 1u128 << reg;
+                }
+            }
+            if is_valu_mask_producer(d) && !n.starts_with("V_CMPX") {
+                if let Some(mb) = valu_mask_dst(d) {
+                    w |= mb & !EXEC_MASK;
+                }
+            }
+            u |= r & !def;
+            def |= w;
+        }
+        if let Term::Cond(bi, _, _) = cfg.blocks[b].term {
+            let term_r = match cfg.insts[bi].inst.name {
+                "S_CBRANCH_SCC0" | "S_CBRANCH_SCC1" => SCC_BIT,
+                "S_CBRANCH_VCCZ" | "S_CBRANCH_VCCNZ" => VCC_MASK,
+                "S_CBRANCH_EXECZ" | "S_CBRANCH_EXECNZ" => EXEC_MASK,
+                _ => !0u128,
+            };
+            u |= term_r & !def;
+        }
+        block_use[b] = u;
+        block_def[b] = def;
+    }
+
+    let mut live_in = vec![0u128; nb];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in cfg.rpo.iter().rev() {
+            let mut out = 0u128;
+            for succ in block_succs(&cfg.blocks[b].term) {
+                out |= live_in[succ];
+            }
+            let lin = block_use[b] | (out & !block_def[b]);
+            if lin != live_in[b] {
+                live_in[b] = lin;
+                changed = true;
+            }
+        }
+    }
+    live_in
+}
+
 /// Sound static verifier for enabling `Partner::Present` (`GROUP_SYNC` cross-half exchanges and
 /// direct `GROUP_SYNC` `S_BARRIER`, zero spin counters, zero `safe_bar`, zero `xdead_exit`) on
 /// split-wave64 compute shaders (`group_threads > 32`, non-compact).
@@ -2178,7 +2349,10 @@ pub(super) enum ComputePartnerPlan {
 ///   identical across both halves; only unexchanged (half-local) masks, `TTMP`, `waterfall_seeds`,
 ///   and non-deterministic scalar ops taint half divergence.
 /// - When `waves >= 2` (`> 64` threads), applies strict multi-wave taint (`VCC | TTMP | EXEC |
-///   tg_size`), rejecting any wave-divergent branch or loop controlling any sync point or exit.
+///   tg_size`), pruning dead scratch SGPR/SCC taint via backward liveness on block edges and
+///   applying IPDOM-scoped reconvergence checks to divergent branches (including waterfall-seeded
+///   branches, post-sync early exits where `!can_reach_sync[b]`, and sync-free tail-continue
+///   `t == h || f == h` branches inside uniform sync loops where `ipdom[b] == Some(h)`).
 ///
 /// Returns `Some(plan)` when provably deadlock-free, or `None` to fail closed to `Partner::Spin`.
 pub(super) fn cfg_compute_partner_present_safe(
@@ -2209,11 +2383,15 @@ pub(super) fn cfg_compute_partner_present_safe(
 
     let writes_lds = crate::gpu::recomp::emit::lds_order_wanted()
         && crate::gpu::recomp::emit::writes_lds(&cfg.insts);
+    let lds_waw = crate::gpu::recomp::emit::x64_lds_mask_demand_wanted();
+    let track_xlw_ssa = writes_lds && !spin.track_global_order;
+    let mut xlw_out: Vec<Option<u32>> = vec![None; nb];
     let mut has_sync = vec![false; nb];
     let mut any_sync = false;
     let mut has_dcache_inv = false;
     let mut is_exit = vec![false; nb];
     let mut exits = Vec::new();
+    let entry = cfg.rpo[0];
     for &b in &cfg.rpo {
         let term_idx = match cfg.blocks[b].term {
             Term::Cond(bi, _, _) => {
@@ -2238,19 +2416,87 @@ pub(super) fn cfg_compute_partner_present_safe(
             }
             Term::Jump(_) => None,
         };
+        // Forward RPO mirror of SSA `VAR_XLW` (`Lw::lds_in_order`): when every predecessor precedes
+        // `b` in RPO (`b` is sealed during lowering) and agrees on the same constant `Some(v)`,
+        // `Ssa::read` returns `const v` directly with no PHI. Unsealed loop headers and mismatched
+        // joins stay `None` (fail-closed) so `lds_in_order` never unexpectedly emits `GROUP_SYNC`.
+        let mut cur_xlw: Option<u32> = if !track_xlw_ssa {
+            None
+        } else if b == entry {
+            if cfg.blocks[b].preds.is_empty() { Some(0) } else { None }
+        } else if !cfg.blocks[b].preds.is_empty()
+            && cfg.blocks[b].preds.iter().all(|&p| rpo_pos[p] < rpo_pos[b])
+        {
+            let first = xlw_out[cfg.blocks[b].preds[0]];
+            if first.is_some()
+                && cfg.blocks[b].preds[1..].iter().all(|&p| xlw_out[p] == first)
+            {
+                first
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         for &idx in &cfg.blocks[b].insts {
             let d = &cfg.insts[idx];
-            if d.inst.name == "S_BARRIER" || inst_may_direct_mesh_exchange(d, spin, writes_lds) {
+            let n = d.inst.name;
+            if n == "S_BARRIER" {
                 has_sync[b] = true;
                 any_sync = true;
+                if track_xlw_ssa {
+                    cur_xlw = Some(0);
+                }
+            } else if d.enc.name == "ENC_DS" {
+                match n {
+                    "DS_NOP" | "DS_SWIZZLE_B32" => {}
+                    "DS_BPERMUTE_B32" | "DS_PERMUTE_B32" => {
+                        has_sync[b] = true;
+                        any_sync = true;
+                        if track_xlw_ssa {
+                            cur_xlw = Some(0);
+                        }
+                    }
+                    _ if writes_lds => {
+                        if track_xlw_ssa {
+                            let lower = n.to_ascii_lowercase();
+                            let (mut wait, set) = crate::gpu::recomp::emit::x64_lds_order(&lower);
+                            if lds_waw && lower.starts_with("ds_write") && !lower.contains("src2") {
+                                wait |= set;
+                            }
+                            if wait == 0 {
+                                cur_xlw = cur_xlw.map(|v| v | set);
+                            } else if let Some(v) = cur_xlw.filter(|&v| (v & wait) == 0) {
+                                cur_xlw = Some(v | set);
+                            } else {
+                                has_sync[b] = true;
+                                any_sync = true;
+                                cur_xlw = Some(set);
+                            }
+                        } else {
+                            has_sync[b] = true;
+                            any_sync = true;
+                        }
+                    }
+                    _ => {}
+                }
+            } else if (spin.track_global_order && is_zero_global_waitcnt(d))
+                || inst_may_exchange_common(d, spin)
+            {
+                has_sync[b] = true;
+                any_sync = true;
+                if track_xlw_ssa && cur_xlw != Some(0) {
+                    cur_xlw = None;
+                }
             }
-            if matches!(d.inst.name, "S_DCACHE_INV" | "S_GL1_INV" | "BUFFER_GL1_INV") {
+            if matches!(n, "S_DCACHE_INV" | "S_GL1_INV" | "BUFFER_GL1_INV") {
                 has_dcache_inv = true;
             }
-            if d.inst.name.starts_with("S_ENDPGM") {
+            if n.starts_with("S_ENDPGM") {
                 return None;
             }
         }
+        xlw_out[b] = cur_xlw;
         for idx in cfg.blocks[b].insts.iter().copied().chain(term_idx) {
             let d = &cfg.insts[idx];
             let n = d.inst.name;
@@ -2279,6 +2525,7 @@ pub(super) fn cfg_compute_partner_present_safe(
         return Some(ComputePartnerPlan::NoSync);
     }
     let ipdom = compute_postdominators(cfg);
+    let live_in = compute_sgpr_scc_liveness(cfg);
 
     let mut can_reach_sync = vec![false; nb];
     let mut q = VecDeque::new();
@@ -2349,16 +2596,14 @@ pub(super) fn cfg_compute_partner_present_safe(
         m
     };
 
-    let entry = cfg.rpo[0];
     let mut in_taint = vec![0u128; nb];
-    let mut in_wf_taint = vec![0u128; nb];
     let mut visited = vec![false; nb];
     let mut div_block = vec![false; nb];
     let mut cond_regions: Vec<Option<Vec<bool>>> = vec![None; nb];
     visited[entry] = true;
     in_taint[entry] = init_taint;
 
-    let step_block = |b: usize, mut taint: u128, mut wf_taint: u128, in_div: bool| -> (u128, u128) {
+    let step_block = |b: usize, mut taint: u128, in_div: bool| -> u128 {
         for &idx in &cfg.blocks[b].insts {
             let d = &cfg.insts[idx];
             let (mut reads, uncond_writes) = inst_sgpr_scc_rw(d);
@@ -2372,13 +2617,7 @@ pub(super) fn cfg_compute_partner_present_safe(
                 })
             });
             if seed_w != 0 {
-                wf_taint |= seed_w;
                 taint |= seed_w;
-            }
-            if in_div || (reads & wf_taint) != 0 {
-                wf_taint |= all_writes;
-            } else {
-                wf_taint &= !uncond_writes;
             }
 
             if single_console_wave {
@@ -2468,7 +2707,7 @@ pub(super) fn cfg_compute_partner_present_safe(
                 taint |= EXEC_MASK | VCC_MASK;
             }
         }
-        (taint, wf_taint)
+        taint
     };
 
     let term_is_divergent = |bn: &str, taint: u128| -> bool {
@@ -2494,7 +2733,7 @@ pub(super) fn cfg_compute_partner_present_safe(
             if !visited[b] {
                 continue;
             }
-            let (taint, wf_taint) = step_block(b, in_taint[b], in_wf_taint[b], div_block[b]);
+            let taint = step_block(b, in_taint[b], div_block[b]);
             if let Term::Cond(bi, t, f) = cfg.blocks[b].term {
                 let bn = cfg.insts[bi].inst.name;
                 if term_is_divergent(bn, taint) {
@@ -2508,17 +2747,16 @@ pub(super) fn cfg_compute_partner_present_safe(
                 }
             }
             for succ in block_succs(&cfg.blocks[b].term) {
+                let edge_taint = (taint & live_in[succ])
+                    | if !single_console_wave { EXEC_MASK | VCC_MASK } else { 0 };
                 if !visited[succ] {
                     visited[succ] = true;
-                    in_taint[succ] = taint;
-                    in_wf_taint[succ] = wf_taint;
+                    in_taint[succ] = edge_taint;
                     changed = true;
                 } else {
-                    let nt = in_taint[succ] | taint;
-                    let nwf = in_wf_taint[succ] | wf_taint;
-                    if nt != in_taint[succ] || nwf != in_wf_taint[succ] {
+                    let nt = in_taint[succ] | edge_taint;
+                    if nt != in_taint[succ] {
                         in_taint[succ] = nt;
-                        in_wf_taint[succ] = nwf;
                         changed = true;
                     }
                 }
@@ -2531,39 +2769,42 @@ pub(super) fn cfg_compute_partner_present_safe(
         if !visited[b] {
             continue;
         }
-        if is_exit[b] && div_block[b] {
-            return None;
-        }
-        let (taint, wf_taint) = step_block(b, in_taint[b], in_wf_taint[b], div_block[b]);
+        let taint = step_block(b, in_taint[b], div_block[b]);
         block_end_taint[b] = taint;
         let Term::Cond(bi, t, f) = cfg.blocks[b].term else {
             continue;
         };
         let bn = cfg.insts[bi].inst.name;
-        let wf_at_term = !waterfall_seeds.is_empty()
-            && match bn {
-                "S_CBRANCH_SCC0" | "S_CBRANCH_SCC1" => (wf_taint & SCC_BIT) != 0,
-                "S_CBRANCH_VCCZ" | "S_CBRANCH_VCCNZ" => (wf_taint & VCC_MASK) != 0 || !single_console_wave,
-                "S_CBRANCH_EXECZ" | "S_CBRANCH_EXECNZ" => (wf_taint & EXEC_MASK) != 0 || !single_console_wave,
-                _ => true,
-            };
-        if wf_at_term && (can_reach_sync[b] || exits.len() > 1) {
-            return None;
-        }
         if !term_is_divergent(bn, taint) {
             continue;
         }
+        let region = cond_regions[b].get_or_insert_with(|| cond_region(b, t, f));
         for &(h, ref body) in &sync_loops {
-            if body[b] && (!body[t] || !body[f] || t == h || f == h) {
+            if !body[b] {
+                continue;
+            }
+            if !body[t] || !body[f] {
                 return None;
             }
+            if t == h || f == h {
+                let safe_tail = b != h
+                    && ipdom[b] == Some(h)
+                    && region.iter().enumerate().all(|(x, &in_reg)| {
+                        !in_reg
+                            || (body[x]
+                                && !has_sync[x]
+                                && !is_sync_loop_header[x]
+                                && !is_exit[x])
+                    });
+                if !safe_tail {
+                    return None;
+                }
+            }
         }
-        let region = cond_regions[b].get_or_insert_with(|| cond_region(b, t, f));
-        if region
-            .iter()
-            .enumerate()
-            .any(|(x, &in_reg)| in_reg && (has_sync[x] || is_sync_loop_header[x] || is_exit[x]))
-        {
+        let succ_can_reach_sync = can_reach_sync[t] || can_reach_sync[f];
+        if region.iter().enumerate().any(|(x, &in_reg)| {
+            in_reg && (has_sync[x] || is_sync_loop_header[x] || (succ_can_reach_sync && is_exit[x]))
+        }) {
             return None;
         }
     }
@@ -4826,8 +5067,7 @@ mod uniform_barrier_sync_tests {
                 dis.contains("dx.op.barrier(i32 80, i32 9)") && !dis.contains("@ucl_xc") && !dis.contains("@ucl_bar"),
                 "64t uniform loop+exchanges must use Partner::Present (0 ucl_xc/ucl_bar):\n{dis}"
             );
-            // Verify TGSM storage shrunk to `2 * xslot * waves` (omitting `ucl_xc` spin counters):
-            // 4096 B guest LDS = 1024 dwords; with Partner::Present, `ucl_lds` shrinks vs Partner::Spin.
+            // Verify double-buffered `Partner::Present` (`4 * xslot * waves`, zero `ucl_xc`/`ucl_bar`).
             let dis_spin = validate::disassemble(&k64_spin.dxil).expect("disasm 64t Spin");
             assert!(dis_spin.contains("@ucl_bar") || dis_spin.contains("cmpxchg"), "Spin fallback must use spin/safe_bar:\n{dis_spin}");
         }
@@ -5487,12 +5727,12 @@ mod uniform_barrier_sync_tests {
                 "safe_barrier_sync/exit must emit single-word packed CAS for arrival, timeout withdrawal, and exit:\n{dis}"
             );
             assert!(
-                main_body.contains("4194304"),
-                "safe_barrier_sync must use 1<<22 (4194304) poll timeout budget:\n{dis}"
+                main_body.contains("8388608"),
+                "safe_barrier_sync must use 1<<23 (8388608) poll timeout budget:\n{dis}"
             );
             assert!(
                 main_body.contains("1664525") && main_body.contains("1013904223"),
-                "safe_barrier_sync ramping ALU LCG backoff must survive Module::optimize():\n{dis}"
+                "safe_barrier_sync straight-line LCG backoff must survive Module::optimize():\n{dis}"
             );
             assert!(
                 main_body.lines().any(|l| l.contains("icmp uge i32 ") && l.ends_with(", 256")),
@@ -5945,8 +6185,8 @@ mod uniform_barrier_sync_tests {
                     && main_body.contains("mul i32 ")
                     && main_body.contains("1664525")
                     && main_body.contains("1013904223")
-                    && main_body.contains("4194304"),
-                "ramping LCG backoff loop + 1<<22 budget must survive Module::optimize():\n{dis}"
+                    && main_body.contains("8388608"),
+                "straight-line 4-step LCG backoff + 1<<23 budget must survive Module::optimize():\n{dis}"
             );
         }
 
@@ -6312,6 +6552,866 @@ mod uniform_barrier_sync_tests {
                     && !dis_gw.contains("@ucl_bar"),
                 "linearized track_global_order compute must use Partner::Present GROUP_SYNC:\n{dis_gw}"
             );
+        }
+    }
+
+    #[test]
+    fn spin_exchange_and_safe_barrier_keep_depth1_flat_loops_and_enforce_wave_cap() {
+        struct LoopStats {
+            reachable_blocks: usize,
+            self_loops: usize,
+            unique_headers: usize,
+            max_loop_depth: usize,
+            cmpxchg_count: usize,
+            lcg_muls: usize,
+            lcg_adds: usize,
+            has_budget_8m: bool,
+        }
+        let analyze_module = |m: &super::super::module::Module| -> LoopStats {
+            use super::super::module::{BinOp, Block, InstInfo, Value};
+            let n = m.block_count();
+            let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
+            for b in 0..n {
+                let insts = m.block_insts(Block(b as u32));
+                if let Some(&last) = insts.last() {
+                    if let InstInfo::Term(_, ss) = m.inst_info(last) {
+                        for s in ss {
+                            let su = s.0 as usize;
+                            if su < n && !succs[b].contains(&su) {
+                                succs[b].push(su);
+                            }
+                        }
+                    }
+                }
+            }
+            let mut reach = vec![false; n];
+            let mut order: Vec<usize> = Vec::new();
+            let mut queue = std::collections::VecDeque::new();
+            if n > 0 {
+                reach[0] = true;
+                queue.push_back(0);
+            }
+            while let Some(u) = queue.pop_front() {
+                order.push(u);
+                for &v in &succs[u] {
+                    if !reach[v] {
+                        reach[v] = true;
+                        queue.push_back(v);
+                    }
+                }
+            }
+            let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+            for &u in &order {
+                for &v in &succs[u] {
+                    preds[v].push(u);
+                }
+            }
+            let mut dom: Vec<Vec<bool>> = vec![vec![true; n]; n];
+            if n > 0 {
+                dom[0] = vec![false; n];
+                dom[0][0] = true;
+            }
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for &b in &order {
+                    if b == 0 {
+                        continue;
+                    }
+                    let mut next = vec![true; n];
+                    for &p in &preds[b] {
+                        for i in 0..n {
+                            next[i] &= dom[p][i];
+                        }
+                    }
+                    next[b] = true;
+                    if next != dom[b] {
+                        dom[b] = next;
+                        changed = true;
+                    }
+                }
+            }
+            let mut self_loops = 0usize;
+            let mut header_latches: std::collections::BTreeMap<usize, Vec<usize>> =
+                std::collections::BTreeMap::new();
+            for &u in &order {
+                for &v in &succs[u] {
+                    if dom[u][v] {
+                        if u == v {
+                            self_loops += 1;
+                        }
+                        header_latches.entry(v).or_default().push(u);
+                    }
+                }
+            }
+            let mut depth = vec![0usize; n];
+            for (&h, latches) in &header_latches {
+                let mut inside = vec![false; n];
+                inside[h] = true;
+                let mut stack = latches.clone();
+                while let Some(x) = stack.pop() {
+                    if !inside[x] {
+                        inside[x] = true;
+                        stack.extend(preds[x].iter().copied());
+                    }
+                }
+                for &b in &order {
+                    if inside[b] {
+                        depth[b] += 1;
+                    }
+                }
+            }
+            let max_loop_depth = order.iter().map(|&b| depth[b]).max().unwrap_or(0);
+
+            let mut cmpxchg_count = 0usize;
+            let mut lcg_muls = 0usize;
+            let mut lcg_adds = 0usize;
+            let mut has_budget_8m = false;
+            for &b in &order {
+                for &inst in m.block_insts(Block(b as u32)) {
+                    match m.inst_info(inst) {
+                        InstInfo::Atomic(ops) if ops.len() == 3 => {
+                            cmpxchg_count += 1;
+                        }
+                        InstInfo::Other(ops) => {
+                            for v in ops {
+                                if m.const_u64(v) == Some(1 << 23) {
+                                    has_budget_8m = true;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    if let Some((op, a, b_op)) = m.bin_of(Value::Inst(inst)) {
+                        if op == BinOp::Mul
+                            && (m.const_u64(a) == Some(1_664_525)
+                                || m.const_u64(b_op) == Some(1_664_525))
+                        {
+                            lcg_muls += 1;
+                        }
+                        if op == BinOp::Add
+                            && (m.const_u64(a) == Some(1_013_904_223)
+                                || m.const_u64(b_op) == Some(1_013_904_223))
+                        {
+                            lcg_adds += 1;
+                        }
+                    }
+                }
+            }
+            LoopStats {
+                reachable_blocks: order.len(),
+                self_loops,
+                unique_headers: header_latches.len(),
+                max_loop_depth,
+                cmpxchg_count,
+                lcg_muls,
+                lcg_adds,
+                has_budget_8m,
+            }
+        };
+
+        // (a) `spin_exchange`: zero nested `bk_lp` self-loops (`self_loops == 0`), sole depth-1
+        //     poll loop (`unique_headers == 1`, `max_loop_depth == 1`), 5-BB `guarded(first)` core,
+        //     4-step LCG ALU chain, and `POLL_TIMEOUT_BUDGET == 1 << 23`.
+        let cs64 = CsInterface {
+            threads: [64, 1, 1],
+            tid_components: 1,
+            ..Default::default()
+        };
+        let mut lw_spin = super::super::lower::Lw::new(
+            &[],
+            &Default::default(),
+            split_opts(),
+            &kernel::Entry::Compute(cs64),
+        );
+        assert_eq!(lw_spin.partner, super::super::lower::Partner::Spin);
+        let (tid, _) = lw_spin.setup_lanes_compute([64, 1, 1], false);
+        let mem = lw_spin.mems[0];
+        let exit = lw_spin.block(None);
+        lw_spin.xdead_exit = Some(exit);
+        let before_spin_bb = lw_spin.s.m.block_count();
+        let half = lw_spin.half;
+        let got = lw_spin.exchange(half);
+        let after_spin_bb = lw_spin.s.m.block_count();
+        assert_eq!(
+            after_spin_bb - before_spin_bb,
+            9,
+            "spin_exchange must emit 5 guarded(first) BBs + guarded(go) + join_first + cont (9 total)"
+        );
+        let off = lw_spin.shlc(tid, 2);
+        lw_spin.s.raw_store(mem, off, &[got]);
+        lw_spin.br(exit);
+        lw_spin.xdead_exit = None;
+        lw_spin.s.m.set_block(exit);
+        lw_spin.seal(exit);
+        lw_spin.spin_exchange_exit();
+        lw_spin.s.m.ret();
+        lw_spin.s.m.optimize();
+        let spin_stats = analyze_module(&lw_spin.s.m);
+        assert_eq!(
+            spin_stats.self_loops, 0,
+            "spin_exchange must emit zero nested bk_lp self-loops (got {})",
+            spin_stats.self_loops
+        );
+        assert_eq!(
+            spin_stats.unique_headers, 1,
+            "spin_exchange must emit a single poll loop header (got {})",
+            spin_stats.unique_headers
+        );
+        assert_eq!(
+            spin_stats.max_loop_depth, 1,
+            "spin_exchange must stay strictly depth-1 (got depth {})",
+            spin_stats.max_loop_depth
+        );
+        assert_eq!(spin_stats.lcg_muls, 4, "emit_poll_backoff must keep 4 dependent LCG multiplies");
+        assert_eq!(spin_stats.lcg_adds, 4, "emit_poll_backoff must keep 4 dependent LCG adds");
+        assert!(spin_stats.has_budget_8m, "spin_exchange must use POLL_TIMEOUT_BUDGET = 1<<23");
+        assert!(
+            spin_stats.reachable_blocks <= 16,
+            "flattened spin_exchange shader must stay compact (got {} BBs)",
+            spin_stats.reachable_blocks
+        );
+        let k_spin = lw_spin.finish([64, 1, 1], 32).expect("finish spin_exchange test");
+        validate::validate(&k_spin.dxil).expect("validate flattened spin_exchange");
+
+        // (b) `safe_barrier_sync` with `xdead_target()`: 10-BB `guarded(go)` core, 3 flat depth-1
+        //     loops inside `safe_barrier_sync` (+ 1 in `safe_barrier_exit`), 3 total `cmpxchg`s
+        //     (arrival CAS exhaustion delegates `dec_alive` to `tail` via `ok = 2`).
+        let bar_bytes = encode("S_BARRIER", "ENC_SOPP", &[], None).unwrap();
+        let bar_dec = crate::gpu::rdna2::decode(&bar_bytes, 0).expect("decode S_BARRIER");
+        let bar_leaders: std::collections::BTreeSet<u64> = std::iter::once(0u64).collect();
+        let cs128 = CsInterface {
+            threads: [128, 1, 1],
+            tid_components: 1,
+            ..Default::default()
+        };
+        let mut lw_bar = super::super::lower::Lw::new(
+            std::slice::from_ref(&bar_dec),
+            &bar_leaders,
+            split_opts(),
+            &kernel::Entry::Compute(cs128.clone()),
+        );
+        if lw_bar.safe_bar.is_none() {
+            let i32 = lw_bar.s.m.i32();
+            let g = lw_bar.s.groupshared("ucl_bar", i32, 2);
+            lw_bar.safe_bar = Some((g, 0));
+        }
+        let (tid_b, _) = lw_bar.setup_lanes_compute([128, 1, 1], false);
+        lw_bar.safe_barrier_init();
+        let exit_b = lw_bar.block(None);
+        lw_bar.xdead_exit = Some(exit_b);
+        let before_bar_bb = lw_bar.s.m.block_count();
+        lw_bar.safe_barrier_sync();
+        let after_bar_bb = lw_bar.s.m.block_count();
+        assert_eq!(
+            after_bar_bb - before_bar_bb,
+            12,
+            "safe_barrier_sync with xdead_target must emit 10 guarded(go) BBs + join + cont (12 total)"
+        );
+        let mem_b = lw_bar.mems[0];
+        let off_b = lw_bar.shlc(tid_b, 2);
+        lw_bar.s.raw_store(mem_b, off_b, &[tid_b]);
+        lw_bar.br(exit_b);
+        lw_bar.xdead_exit = None;
+        lw_bar.s.m.set_block(exit_b);
+        lw_bar.seal(exit_b);
+        lw_bar.safe_barrier_exit();
+        lw_bar.s.m.ret();
+        lw_bar.s.m.optimize();
+        let bar_stats = analyze_module(&lw_bar.s.m);
+        assert_eq!(
+            bar_stats.max_loop_depth, 1,
+            "safe_barrier_sync + safe_barrier_exit must keep all loops strictly depth-1 (got {})",
+            bar_stats.max_loop_depth
+        );
+        assert_eq!(
+            bar_stats.unique_headers, 4,
+            "safe_barrier_sync (3 flat loops) + safe_barrier_exit (1 flat loop) must have 4 headers (got {})",
+            bar_stats.unique_headers
+        );
+        assert_eq!(
+            bar_stats.cmpxchg_count, 3,
+            "xdead_target path must omit inline arr_fail dec_alive CAS (expected 3 cmpxchg, got {})",
+            bar_stats.cmpxchg_count
+        );
+        assert_eq!(bar_stats.lcg_muls, 4, "safe_barrier_sync must keep 4 dependent LCG multiplies");
+        assert_eq!(bar_stats.lcg_adds, 4, "safe_barrier_sync must keep 4 dependent LCG adds");
+        assert!(bar_stats.has_budget_8m, "safe_barrier_sync must use POLL_TIMEOUT_BUDGET = 1<<23");
+        let k_bar = lw_bar.finish([128, 1, 1], 32).expect("finish safe_barrier_sync xdead test");
+        validate::validate(&k_bar.dxil).expect("validate flattened safe_barrier_sync with xdead");
+
+        // (c) `safe_barrier_sync` without `xdead_target()`: retains inline `dec_alive` in `arr_fail`
+        //     for standalone harnesses while keeping every loop strictly depth-1.
+        let mut lw_nox = super::super::lower::Lw::new(
+            std::slice::from_ref(&bar_dec),
+            &bar_leaders,
+            split_opts(),
+            &kernel::Entry::Compute(cs128.clone()),
+        );
+        if lw_nox.safe_bar.is_none() {
+            let i32 = lw_nox.s.m.i32();
+            let g = lw_nox.s.groupshared("ucl_bar", i32, 2);
+            lw_nox.safe_bar = Some((g, 0));
+        }
+        let (tid_n, _) = lw_nox.setup_lanes_compute([128, 1, 1], false);
+        lw_nox.safe_barrier_init();
+        lw_nox.xdead_exit = None;
+        lw_nox.safe_barrier_sync();
+        let mem_n = lw_nox.mems[0];
+        let off_n = lw_nox.shlc(tid_n, 2);
+        lw_nox.s.raw_store(mem_n, off_n, &[tid_n]);
+        lw_nox.s.m.ret();
+        lw_nox.s.m.optimize();
+        let nox_stats = analyze_module(&lw_nox.s.m);
+        assert_eq!(
+            nox_stats.max_loop_depth, 1,
+            "safe_barrier_sync without xdead_target must keep all loops depth-1 (got {})",
+            nox_stats.max_loop_depth
+        );
+        assert_eq!(
+            nox_stats.cmpxchg_count, 3,
+            "no-xdead harness must inline arr_fail dec_alive CAS alongside arr_lp and to_lp (got {})",
+            nox_stats.cmpxchg_count
+        );
+        let k_nox = lw_nox.finish([128, 1, 1], 32).expect("finish safe_barrier_sync no-xdead test");
+        validate::validate(&k_nox.dxil).expect("validate flattened safe_barrier_sync without xdead");
+
+        // (d) `safe_barrier_init` enforces `waves <= 255` (and `barrier_waves <= 255`) for the
+        //     8-bit packed `alive` / `arrived` fields, while accepting `255`.
+        let make_bar_lw = |waves: u32, barrier_waves: Option<u32>| {
+            let mut lw = super::super::lower::Lw::new(
+                &[],
+                &Default::default(),
+                split_opts(),
+                &kernel::Entry::Compute(cs128.clone()),
+            );
+            let i32 = lw.s.m.i32();
+            let g = lw.s.groupshared("ucl_bar", i32, 2);
+            lw.safe_bar = Some((g, 0));
+            lw.waves = waves;
+            lw.barrier_waves = barrier_waves;
+            lw
+        };
+        let panic_waves = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut lw = make_bar_lw(256, Some(256));
+            lw.safe_barrier_init();
+        }));
+        assert!(panic_waves.is_err(), "safe_barrier_init must reject waves > 255");
+
+        let panic_hw = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut lw = make_bar_lw(128, Some(256));
+            lw.safe_barrier_init();
+        }));
+        assert!(panic_hw.is_err(), "safe_barrier_init must reject barrier_waves > 255");
+
+        let ok_255 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut lw = make_bar_lw(255, Some(255));
+            lw.safe_barrier_init();
+        }));
+        assert!(ok_255.is_ok(), "safe_barrier_init must accept waves == 255");
+    }
+
+    #[test]
+    fn double_buffered_partner_present_emits_one_barrier_per_exchange_and_interleaves_bpermute() {
+        use crate::gpu::recomp::{runner, KERNEL_SGPRS};
+
+        let ins = |n: &str, e: &str, f: &[(&str, u64)]| encode(n, e, f, None).unwrap();
+        let split_opts = split_opts();
+        let syncs = |dis: &str| dis.matches("@dx.op.barrier(i32 80, i32 9)").count();
+
+        // (a) 3 consecutive `xslot = 1` `Partner::Present` exchanges (`V_READLANE_B32` x 3) on
+        //     both 64t (waves=1) and 128t (waves=2): must emit 1 `GROUP_SYNC` per exchange
+        //     (1 setup + 3 exchanges = 4 total, not 7) with double-buffered `@ucl_xs` (`4 * waves`).
+        let code_3rl = [
+            ins("V_READLANE_B32", "ENC_VOP3", &[("VDST", 10), ("SRC0", 256), ("SRC1", 163)]), // lane 35
+            ins("V_READLANE_B32", "ENC_VOP3", &[("VDST", 11), ("SRC0", 256), ("SRC1", 133)]), // lane 5
+            ins("V_READLANE_B32", "ENC_VOP3", &[("VDST", 12), ("SRC0", 256), ("SRC1", 175)]), // lane 47
+            ins("S_ADD_U32", "ENC_SOP2", &[("SDST", 10), ("SSRC0", 10), ("SSRC1", 11)]),
+            ins("S_ADD_U32", "ENC_SOP2", &[("SDST", 10), ("SSRC0", 10), ("SSRC1", 12)]),
+            ins("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 4), ("SRC0", 10), ("VSRC1", 0)]),
+            ins("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 6), ("SRC0", 130), ("VSRC1", 0)]),
+            ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 7), ("SRC0", 128)]),
+            ins("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 6), ("DATA", 4), ("SADDR", 125)]),
+            ins("S_ENDPGM", "ENC_SOPP", &[]),
+        ]
+        .concat();
+
+        // (b) 5 interleaved exchanges mixing `exchange_n` (`V_CMP` whole-live ballot + `V_READLANE`)
+        //     and `read_lane_any` (`DS_BPERMUTE_B32`): verifies both share `VAR_XK` parity slots
+        //     without colliding and emit 1 `GROUP_SYNC` per exchange (1 setup + 5 = 6 total, not 11).
+        let code_interleaved = [
+            ins("V_CMP_LT_U32", "ENC_VOP3", &[("VDST", 106), ("SRC0", 256), ("SRC1", 168)]), // tid < 40
+            ins("S_BCNT1_I32_B64", "ENC_SOP1", &[("SDST", 10), ("SSRC0", 106)]),
+            ins("V_XOR_B32", "ENC_VOP2", &[("VDST", 1), ("SRC0", 161), ("VSRC1", 0)]),       // tid ^ 33
+            ins("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 1), ("SRC0", 130), ("VSRC1", 1)]),
+            ins("DS_BPERMUTE_B32", "ENC_DS", &[("VDST", 2), ("ADDR", 1), ("DATA0", 0)]),
+            ins("V_READLANE_B32", "ENC_VOP3", &[("VDST", 11), ("SRC0", 256 + 2), ("SRC1", 169)]), // lane 41
+            ins("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 3), ("SRC0", 147), ("VSRC1", 0)]),   // tid + 19
+            ins("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 3), ("SRC0", 130), ("VSRC1", 3)]),
+            ins("DS_BPERMUTE_B32", "ENC_DS", &[("VDST", 4), ("ADDR", 3), ("DATA0", 2)]),
+            ins("V_CMP_LT_U32", "ENC_VOP3", &[("VDST", 106), ("SRC0", 256 + 4), ("SRC1", 158)]), // v4 < 30
+            ins("S_BCNT1_I32_B64", "ENC_SOP1", &[("SDST", 12), ("SSRC0", 106)]),
+            ins("S_ADD_U32", "ENC_SOP2", &[("SDST", 10), ("SSRC0", 10), ("SSRC1", 11)]),
+            ins("S_ADD_U32", "ENC_SOP2", &[("SDST", 10), ("SSRC0", 10), ("SSRC1", 12)]),
+            ins("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 5), ("SRC0", 256 + 2), ("VSRC1", 4)]),
+            ins("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 5), ("SRC0", 10), ("VSRC1", 5)]),
+            ins("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 6), ("SRC0", 130), ("VSRC1", 0)]),
+            ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 7), ("SRC0", 128)]),
+            ins("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 6), ("DATA", 5), ("SADDR", 125)]),
+            ins("S_ENDPGM", "ENC_SOPP", &[]),
+        ]
+        .concat();
+
+        // (c) Uniform 4-iteration loop with 3 exchanges per iteration (`DS_BPERMUTE_B32` +
+        //     `V_READLANE_B32` + `V_CMP_LT_U32`, odd count so `VAR_XK` flips parity across backedges):
+        //     must emit 1 setup + 3 loop-body `GROUP_SYNC`s = 4 total (not 7).
+        let loop_body = [
+            ins("V_XOR_B32", "ENC_VOP2", &[("VDST", 1), ("SRC0", 163), ("VSRC1", 0)]), // tid ^ 35
+            ins("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 1), ("SRC0", 130), ("VSRC1", 1)]),
+            ins("DS_BPERMUTE_B32", "ENC_DS", &[("VDST", 3), ("ADDR", 1), ("DATA0", 2)]),
+            ins("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 2), ("SRC0", 256 + 2), ("VSRC1", 3)]),
+            ins("V_READLANE_B32", "ENC_VOP3", &[("VDST", 10), ("SRC0", 256 + 2), ("SRC1", 165)]), // lane 37
+            ins("S_ADD_U32", "ENC_SOP2", &[("SDST", 9), ("SSRC0", 9), ("SSRC1", 10)]),
+            ins("V_CMP_LT_U32", "ENC_VOP3", &[("VDST", 106), ("SRC0", 256), ("SRC1", 173)]), // tid < 45
+            ins("S_BCNT1_I32_B64", "ENC_SOP1", &[("SDST", 11), ("SSRC0", 106)]),
+            ins("S_ADD_U32", "ENC_SOP2", &[("SDST", 9), ("SSRC0", 9), ("SSRC1", 11)]),
+            ins("S_ADD_U32", "ENC_SOP2", &[("SDST", 8), ("SSRC0", 8), ("SSRC1", 129)]),
+            ins("S_CMP_LT_U32", "ENC_SOPC", &[("SSRC0", 8), ("SSRC1", 132)]), // s8 < 4
+        ]
+        .concat();
+        let loop_back = (-((loop_body.len() as i64 + 4) / 4)) as u16 as u64;
+        let mut code_loop = [
+            ins("S_MOV_B32", "ENC_SOP1", &[("SDST", 8), ("SSRC0", 128)]),
+            ins("S_MOV_B32", "ENC_SOP1", &[("SDST", 9), ("SSRC0", 128)]),
+            ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 2), ("SRC0", 256)]),
+        ]
+        .concat();
+        code_loop.extend_from_slice(&loop_body);
+        code_loop.extend_from_slice(&encode("S_CBRANCH_SCC1", "ENC_SOPP", &[("SIMM16", loop_back)], None).unwrap());
+        code_loop.extend_from_slice(&[
+            ins("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 4), ("SRC0", 9), ("VSRC1", 2)]),
+            ins("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 6), ("SRC0", 130), ("VSRC1", 0)]),
+            ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 7), ("SRC0", 128)]),
+            ins("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 6), ("DATA", 4), ("SADDR", 125)]),
+            ins("S_ENDPGM", "ENC_SOPP", &[]),
+        ].concat());
+
+        for threads in [64u32, 128] {
+            let waves = threads / 64;
+            let cs_t = CsInterface {
+                threads: [threads, 1, 1],
+                tid_components: 1,
+                ..Default::default()
+            };
+            for (label, code, want_syncs, want_xslot) in [
+                ("3_readlane", &code_3rl, 4usize, 1u32),
+                ("5_interleaved", &code_interleaved, 6, 32),
+                ("loop_3_exchanges", &code_loop, 4, 32),
+            ] {
+                let k_pp = kernel::translate_compute(code, split_opts, &cs_t)
+                    .unwrap_or_else(|e| panic!("{label} {threads}t Present: {e}"));
+                validate::validate(&k_pp.dxil)
+                    .unwrap_or_else(|e| panic!("{label} {threads}t Present validate: {e}"));
+                let k_spin = {
+                    let _off = recomp::emit::set_x64_partner_present_verified_for_test(false);
+                    kernel::translate_compute(code, split_opts, &cs_t)
+                        .unwrap_or_else(|e| panic!("{label} {threads}t Spin: {e}"))
+                };
+                validate::validate(&k_spin.dxil)
+                    .unwrap_or_else(|e| panic!("{label} {threads}t Spin validate: {e}"));
+                if recomp::dxc::location().is_ok() {
+                    let dis = validate::disassemble(&k_pp.dxil).expect("disasm");
+                    assert_eq!(
+                        syncs(&dis),
+                        want_syncs,
+                        "{label} {threads}t must emit 1 GROUP_SYNC per exchange (expected {want_syncs} total):\n{dis}"
+                    );
+                    let want_xs = format!("@ucl_xs = external addrspace(3) global [{} x i32]", 4 * want_xslot * waves);
+                    assert!(
+                        dis.contains(&want_xs) && !dis.contains("@ucl_xc") && !dis.contains("@ucl_bar"),
+                        "{label} {threads}t must allocate double-buffered `{want_xs}` with zero @ucl_xc/@ucl_bar:\n{dis}"
+                    );
+                }
+                if runner::wave32_supported() == Ok(true) {
+                    let init = vec![0u32; threads as usize];
+                    let got = runner::dispatch(&k_pp.dxil, [1, 1, 1], &[0; KERNEL_SGPRS], &init).unwrap();
+                    let want = runner::dispatch(&k_spin.dxil, [1, 1, 1], &[0; KERNEL_SGPRS], &init).unwrap();
+                    assert_eq!(
+                        &got[..threads as usize],
+                        &want[..threads as usize],
+                        "{label} {threads}t double-buffered Partner::Present must match Partner::Spin bit-for-bit"
+                    );
+                    if label == "3_readlane" {
+                        for tid in 0..threads as usize {
+                            let base = (tid / 64) as u32 * 64;
+                            let exp = (base + 35) + (base + 5) + (base + 47) + tid as u32;
+                            assert_eq!(got[tid], exp, "3_readlane {threads}t exact mismatch at tid={tid}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn partner_present_verifier_ipdom_widening_positive_and_negative_cases() {
+        use crate::gpu::recomp::{runner, KERNEL_SGPRS};
+
+        let ins = |n: &str, e: &str, f: &[(&str, u64)]| encode(n, e, f, None).unwrap();
+        let rel = |from_bytes: usize, to_bytes: usize| -> u64 {
+            let diff = to_bytes as i64 - (from_bytes as i64 + 4);
+            assert_eq!(diff % 4, 0, "misaligned branch offset {from_bytes} -> {to_bytes}");
+            ((diff / 4) as i16) as u16 as u64
+        };
+        let split_opts = split_opts();
+        let cs128 = CsInterface {
+            threads: [128, 1, 1],
+            user_sgprs: 4,
+            tgid: [false; 3],
+            tg_size: false,
+            tid_components: 1,
+            lds_bytes: None,
+        };
+        let cs128_lds = CsInterface {
+            lds_bytes: Some(4096),
+            ..cs128.clone()
+        };
+        let empty_wl = std::collections::BTreeMap::new();
+        let empty_be = std::collections::BTreeMap::new();
+        let spin_ctx = super::SpinExchangeCtx {
+            uses_spin: true,
+            track_global_order: false,
+            whole_live: &empty_wl,
+            batch_end: &empty_be,
+        };
+        let empty_seeds: super::super::waterfall::WaterfallSeeds = Default::default();
+
+        // 1. Waterfall seed outside sync region:
+        //    Positive: seeded branch guards sync-free SALU before reconverging at `S_BARRIER`.
+        let wf_pos_code = [
+            ins("S_NOP", "ENC_SOPP", &[("SIMM16", 0)]),
+            ins("S_CMP_EQ_U32", "ENC_SOPC", &[("SSRC0", 10), ("SSRC1", 128)]),
+            ins("S_CBRANCH_SCC0", "ENC_SOPP", &[("SIMM16", 1)]),
+            ins("S_ADD_U32", "ENC_SOP2", &[("SDST", 11), ("SSRC0", 11), ("SSRC1", 129)]),
+            ins("S_BARRIER", "ENC_SOPP", &[]),
+            ins("S_ENDPGM", "ENC_SOPP", &[]),
+        ]
+        .concat();
+        let wf_pos_cfg = super::super::cfg::Cfg::build(&wf_pos_code).expect("wf_pos cfg");
+        let mut wf_pos_seeds: super::super::waterfall::WaterfallSeeds = Default::default();
+        wf_pos_seeds.insert(wf_pos_cfg.insts[0].pc, vec![(10, 0)]);
+        assert!(
+            matches!(
+                super::cfg_compute_partner_present_safe(&wf_pos_cfg, &cs128, &wf_pos_seeds, &spin_ctx),
+                Some(super::ComputePartnerPlan::Present(_))
+            ),
+            "waterfall-seeded branch strictly outside sync region must qualify for Partner::Present"
+        );
+        //    Negative: waterfall-seeded branch wrapping `S_BARRIER` on 128t must still fail closed.
+        let wf_neg_code = [
+            ins("S_NOP", "ENC_SOPP", &[("SIMM16", 0)]),
+            ins("S_CMP_EQ_U32", "ENC_SOPC", &[("SSRC0", 10), ("SSRC1", 128)]),
+            ins("S_CBRANCH_SCC0", "ENC_SOPP", &[("SIMM16", 1)]),
+            ins("S_BARRIER", "ENC_SOPP", &[]),
+            ins("S_ENDPGM", "ENC_SOPP", &[]),
+        ]
+        .concat();
+        let wf_neg_cfg = super::super::cfg::Cfg::build(&wf_neg_code).expect("wf_neg cfg");
+        let mut wf_neg_seeds: super::super::waterfall::WaterfallSeeds = Default::default();
+        wf_neg_seeds.insert(wf_neg_cfg.insts[0].pc, vec![(10, 0)]);
+        assert!(
+            super::cfg_compute_partner_present_safe(&wf_neg_cfg, &cs128, &wf_neg_seeds, &spin_ctx).is_none(),
+            "waterfall-seeded branch wrapping S_BARRIER must still fail closed"
+        );
+
+        // 2. Dead scratch SGPR / SCC taint pruned via backward liveness at IPDOM:
+        //    Positive: `s10` and `SCC` written inside sync-free `div_block`, dead at join `b2`,
+        //    followed by uniform branch on `s0` around `S_BARRIER`.
+        let liveness_pos_code = [
+            ins("V_CMP_LT_U32", "ENC_VOPC", &[("SRC0", 144), ("VSRC1", 0)]),
+            ins("S_CBRANCH_VCCZ", "ENC_SOPP", &[("SIMM16", 2)]), // skips 2 dwords -> pc 16
+            ins("S_MOV_B32", "ENC_SOP1", &[("SDST", 10), ("SSRC0", 135)]),
+            ins("S_CMP_EQ_U32", "ENC_SOPC", &[("SSRC0", 10), ("SSRC1", 135)]),
+            ins("S_CMP_EQ_U32", "ENC_SOPC", &[("SSRC0", 0), ("SSRC1", 128)]), // pc 16 (join)
+            ins("S_CBRANCH_SCC0", "ENC_SOPP", &[("SIMM16", 1)]),
+            ins("S_BARRIER", "ENC_SOPP", &[]),
+            ins("S_ENDPGM", "ENC_SOPP", &[]),
+        ]
+        .concat();
+        let live_pos_cfg = super::super::cfg::Cfg::build(&liveness_pos_code).expect("live_pos cfg");
+        let live_in_pos = super::compute_sgpr_scc_liveness(&live_pos_cfg);
+        let join_b = live_pos_cfg
+            .blocks
+            .iter()
+            .position(|blk| blk.pc == 16)
+            .expect("join block at pc 16");
+        assert_eq!(live_in_pos[join_b] & (1u128 << 10), 0, "dead scratch s10 must be pruned at join");
+        assert_eq!(live_in_pos[join_b] & (1u128 << 125), 0, "dead scratch SCC must be pruned at join");
+        assert_ne!(live_in_pos[join_b] & (1u128 << 0), 0, "live uniform s0 must stay live at join");
+        assert!(
+            matches!(
+                super::cfg_compute_partner_present_safe(&live_pos_cfg, &cs128, &empty_seeds, &spin_ctx),
+                Some(super::ComputePartnerPlan::Present(_))
+            ),
+            "dead scratch SGPR/SCC from local div_block must not poison downstream uniform sync branch"
+        );
+        //    Negative: live scratch `s10` written in `div_block` and read at join before `S_BARRIER`
+        //    must keep taint and fail closed.
+        let liveness_neg_code = [
+            ins("V_CMP_LT_U32", "ENC_VOPC", &[("SRC0", 144), ("VSRC1", 0)]),
+            ins("S_CBRANCH_VCCZ", "ENC_SOPP", &[("SIMM16", 2)]),
+            ins("S_MOV_B32", "ENC_SOP1", &[("SDST", 10), ("SSRC0", 135)]),
+            ins("S_CMP_EQ_U32", "ENC_SOPC", &[("SSRC0", 10), ("SSRC1", 135)]),
+            ins("S_CMP_EQ_U32", "ENC_SOPC", &[("SSRC0", 10), ("SSRC1", 128)]), // reads live s10!
+            ins("S_CBRANCH_SCC0", "ENC_SOPP", &[("SIMM16", 1)]),
+            ins("S_BARRIER", "ENC_SOPP", &[]),
+            ins("S_ENDPGM", "ENC_SOPP", &[]),
+        ]
+        .concat();
+        let live_neg_cfg = super::super::cfg::Cfg::build(&liveness_neg_code).expect("live_neg cfg");
+        let live_in_neg = super::compute_sgpr_scc_liveness(&live_neg_cfg);
+        let join_neg_b = live_neg_cfg
+            .blocks
+            .iter()
+            .position(|blk| blk.pc == 16)
+            .expect("join block at pc 16");
+        assert_ne!(live_in_neg[join_neg_b] & (1u128 << 10), 0, "live s10 must stay in live_in");
+        assert!(
+            super::cfg_compute_partner_present_safe(&live_neg_cfg, &cs128, &empty_seeds, &spin_ctx).is_none(),
+            "live scratch SGPR leaking from div_block to sync branch must still fail closed"
+        );
+
+        // 3. Post-sync divergent early `S_ENDPGM` (`!can_reach_sync[t] && !can_reach_sync[f]`):
+        //    Positive: all syncs finish before the divergent early exit.
+        let post_work = [
+            ins("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 6), ("SRC0", 130), ("VSRC1", 0)]),
+            ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 7), ("SRC0", 128)]),
+            ins("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 4), ("SRC0", 133), ("VSRC1", 0)]),
+            ins("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 6), ("DATA", 4), ("SADDR", 125)]),
+            ins("S_ENDPGM", "ENC_SOPP", &[]),
+        ]
+        .concat();
+        let post_exit_code = [
+            ins("S_BARRIER", "ENC_SOPP", &[]),
+            ins("V_CMP_LT_U32", "ENC_VOPC", &[("SRC0", 192), ("VSRC1", 0)]), // 64 < tid (Wave 1)
+            ins("S_CBRANCH_VCCZ", "ENC_SOPP", &[("SIMM16", (post_work.len() / 4) as u64)]),
+            post_work,
+            ins("S_ENDPGM", "ENC_SOPP", &[]),
+        ]
+        .concat();
+        let post_exit_cfg = super::super::cfg::Cfg::build(&post_exit_code).expect("post_exit cfg");
+        assert!(
+            matches!(
+                super::cfg_compute_partner_present_safe(&post_exit_cfg, &cs128, &empty_seeds, &spin_ctx),
+                Some(super::ComputePartnerPlan::Present(_))
+            ),
+            "post-sync divergent early S_ENDPGM must qualify for Partner::Present"
+        );
+        let k_post_pp = kernel::translate_compute(&post_exit_code, split_opts, &cs128).expect("translate post_exit");
+        validate::validate(&k_post_pp.dxil).expect("validate post_exit");
+        let k_post_spin = {
+            let _off = recomp::emit::set_x64_partner_present_verified_for_test(false);
+            kernel::translate_compute(&post_exit_code, split_opts, &cs128).expect("translate post_exit spin")
+        };
+        if recomp::dxc::location().is_ok() {
+            let dis = validate::disassemble(&k_post_pp.dxil).expect("disasm post_exit");
+            assert!(
+                dis.contains("dx.op.barrier(i32 80, i32 9)") && !dis.contains("@ucl_xc") && !dis.contains("@ucl_bar"),
+                "post-sync divergent early exit must use Partner::Present GROUP_SYNC:\n{dis}"
+            );
+        }
+        //    Negative: pre-sync divergent early `S_ENDPGM` (`can_reach_sync` on other arm) must fail closed.
+        let pre_exit_code = [
+            ins("V_CMP_LT_U32", "ENC_VOPC", &[("SRC0", 192), ("VSRC1", 0)]),
+            ins("S_CBRANCH_VCCZ", "ENC_SOPP", &[("SIMM16", 1)]),
+            ins("S_ENDPGM", "ENC_SOPP", &[]),
+            ins("S_BARRIER", "ENC_SOPP", &[]),
+            ins("S_ENDPGM", "ENC_SOPP", &[]),
+        ]
+        .concat();
+        let pre_exit_cfg = super::super::cfg::Cfg::build(&pre_exit_code).expect("pre_exit cfg");
+        assert!(
+            super::cfg_compute_partner_present_safe(&pre_exit_cfg, &cs128, &empty_seeds, &spin_ctx).is_none(),
+            "pre-sync divergent early S_ENDPGM must still fail closed"
+        );
+
+        // 4. Tail-continue (`t == h || f == h`) inside uniform sync-bearing loop (`ipdom[b] == Some(h)`):
+        //    Positive: uniform loop `h` with `S_BARRIER`, divergent tail `if` whose skip arm jumps
+        //    directly to `h` while the taken arm runs sync-free work and jumps to `h`.
+        let build_tail_loop = |work_inst: Vec<u8>, div_branch_to_done: bool| -> Vec<u8> {
+            assert_eq!(work_inst.len(), 4);
+            // Layout:
+            //   0: S_MOV s8, 0;  4: V_MOV v2, 0
+            //   8 (h): S_BARRIER; 12: S_ADD s8, s8, 1; 16: S_CMP_LT s8, 5; 20: S_CBRANCH_SCC0 -> 40
+            //  24 (b): V_CMP_LT vcc, 64, v0; 28: S_CBRANCH_VCCZ -> (40 if div_branch_to_done else 8)
+            //  32 (work): <work_inst>; 36: S_BRANCH -> 8
+            //  40 (done): V_LSHLREV v6, 2, v0; 44: V_MOV v7, 0; 48: GLOBAL_STORE; 56: S_ENDPGM
+            let div_target = if div_branch_to_done { 40 } else { 8 };
+            [
+                ins("S_MOV_B32", "ENC_SOP1", &[("SDST", 8), ("SSRC0", 128)]),
+                ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 2), ("SRC0", 128)]),
+                ins("S_BARRIER", "ENC_SOPP", &[]),
+                ins("S_ADD_U32", "ENC_SOP2", &[("SDST", 8), ("SSRC0", 8), ("SSRC1", 129)]),
+                ins("S_CMP_LT_U32", "ENC_SOPC", &[("SSRC0", 8), ("SSRC1", 133)]), // s8 < 5 (4 body iters)
+                ins("S_CBRANCH_SCC0", "ENC_SOPP", &[("SIMM16", rel(20, 40))]),
+                ins("V_CMP_LT_U32", "ENC_VOPC", &[("SRC0", 192), ("VSRC1", 0)]),
+                ins("S_CBRANCH_VCCZ", "ENC_SOPP", &[("SIMM16", rel(28, div_target))]),
+                work_inst,
+                ins("S_BRANCH", "ENC_SOPP", &[("SIMM16", rel(36, 8))]),
+                ins("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 6), ("SRC0", 130), ("VSRC1", 0)]),
+                ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 7), ("SRC0", 128)]),
+                ins("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 6), ("DATA", 2), ("SADDR", 125)]),
+                ins("S_ENDPGM", "ENC_SOPP", &[]),
+            ]
+            .concat()
+        };
+        let tail_pos_code = build_tail_loop(
+            ins("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 2), ("SRC0", 129), ("VSRC1", 2)]),
+            false,
+        );
+        let tail_pos_cfg = super::super::cfg::Cfg::build(&tail_pos_code).expect("tail_pos cfg");
+        match super::cfg_compute_partner_present_safe(&tail_pos_cfg, &cs128, &empty_seeds, &spin_ctx) {
+            Some(super::ComputePartnerPlan::Present(breaks)) => {
+                assert!(breaks.is_empty(), "uniform sync loop with safe tail-continue must not be marked divergent: {breaks:?}");
+            }
+            other => panic!("safe tail-continue in uniform sync loop must qualify for Partner::Present, got {other:?}"),
+        }
+        let k_tail_pp = kernel::translate_compute(&tail_pos_code, split_opts, &cs128).expect("translate tail_pos");
+        validate::validate(&k_tail_pp.dxil).expect("validate tail_pos");
+        let k_tail_spin = {
+            let _off = recomp::emit::set_x64_partner_present_verified_for_test(false);
+            kernel::translate_compute(&tail_pos_code, split_opts, &cs128).expect("translate tail_pos spin")
+        };
+        if recomp::dxc::location().is_ok() {
+            let dis = validate::disassemble(&k_tail_pp.dxil).expect("disasm tail_pos");
+            assert!(
+                dis.contains("dx.op.barrier(i32 80, i32 9)") && !dis.contains("@ucl_xc") && !dis.contains("@ucl_bar"),
+                "safe tail-continue in uniform sync loop must use Partner::Present GROUP_SYNC:\n{dis}"
+            );
+        }
+        //    Negative 4a: tail-continue skipping a second `S_BARRIER` in `work` must fail closed.
+        let tail_sync_work = build_tail_loop(ins("S_BARRIER", "ENC_SOPP", &[]), false);
+        let tail_sync_cfg = super::super::cfg::Cfg::build(&tail_sync_work).expect("tail_sync cfg");
+        assert!(
+            super::cfg_compute_partner_present_safe(&tail_sync_cfg, &cs128, &empty_seeds, &spin_ctx).is_none(),
+            "tail-continue skipping an interior S_BARRIER must still fail closed"
+        );
+        //    Negative 4b: tail-continue mutating loop induction SGPR `s8` in `work` must fail closed.
+        let tail_mut_iv = build_tail_loop(
+            ins("S_ADD_U32", "ENC_SOP2", &[("SDST", 8), ("SSRC0", 8), ("SSRC1", 129)]),
+            false,
+        );
+        let tail_mut_cfg = super::super::cfg::Cfg::build(&tail_mut_iv).expect("tail_mut cfg");
+        assert!(
+            super::cfg_compute_partner_present_safe(&tail_mut_cfg, &cs128, &empty_seeds, &spin_ctx).is_none(),
+            "tail-continue mutating loop induction SGPR must taint loop exit and fail closed"
+        );
+        //    Negative 4c: divergent branch inside uniform sync loop exiting loop body must fail closed.
+        let tail_exit_loop = build_tail_loop(
+            ins("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 2), ("SRC0", 129), ("VSRC1", 2)]),
+            true,
+        );
+        let tail_exit_cfg = super::super::cfg::Cfg::build(&tail_exit_loop).expect("tail_exit cfg");
+        assert!(
+            super::cfg_compute_partner_present_safe(&tail_exit_cfg, &cs128, &empty_seeds, &spin_ctx).is_none(),
+            "divergent exit out of a uniform sync loop must still fail closed"
+        );
+
+        // 5. Static forward RPO `VAR_XLW` dataflow for `lds_in_order`:
+        //    Positive: single guarded `DS_WRITE_B32` immediately after `S_BARRIER` (`xlw == 0`)
+        //    emits zero `GROUP_SYNC` inside the divergent block and qualifies for `Partner::Present`.
+        let lds_pos_code = [
+            ins("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 1), ("SRC0", 130), ("VSRC1", 0)]),
+            ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 3), ("SRC0", 128)]),
+            ins("DS_WRITE_B32", "ENC_DS", &[("ADDR", 1), ("DATA0", 3)]),
+            ins("S_BARRIER", "ENC_SOPP", &[]),
+            ins("V_CMP_LT_U32", "ENC_VOPC", &[("SRC0", 192), ("VSRC1", 0)]),
+            ins("S_CBRANCH_VCCZ", "ENC_SOPP", &[("SIMM16", 2)]), // skips 8B DS_WRITE_B32
+            ins("DS_WRITE_B32", "ENC_DS", &[("ADDR", 1), ("DATA0", 0)]),
+            ins("S_BARRIER", "ENC_SOPP", &[]),
+            ins("DS_READ_B32", "ENC_DS", &[("VDST", 2), ("ADDR", 1)]),
+            ins("S_WAITCNT", "ENC_SOPP", &[("SIMM16", 0)]),
+            ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 6), ("SRC0", 256 + 1)]),
+            ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 7), ("SRC0", 128)]),
+            ins("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 6), ("DATA", 2), ("SADDR", 125)]),
+            ins("S_ENDPGM", "ENC_SOPP", &[]),
+        ]
+        .concat();
+        let lds_pos_cfg = super::super::cfg::Cfg::build(&lds_pos_code).expect("lds_pos cfg");
+        assert!(
+            matches!(
+                super::cfg_compute_partner_present_safe(&lds_pos_cfg, &cs128_lds, &empty_seeds, &spin_ctx),
+                Some(super::ComputePartnerPlan::Present(_))
+            ),
+            "guarded DS_WRITE_B32 right after S_BARRIER (xlw == 0) must qualify for Partner::Present"
+        );
+        let k_lds_pp = kernel::translate_compute(&lds_pos_code, split_opts, &cs128_lds).expect("translate lds_pos");
+        validate::validate(&k_lds_pp.dxil).expect("validate lds_pos");
+        let k_lds_spin = {
+            let _off = recomp::emit::set_x64_partner_present_verified_for_test(false);
+            kernel::translate_compute(&lds_pos_code, split_opts, &cs128_lds).expect("translate lds_pos spin")
+        };
+        if recomp::dxc::location().is_ok() {
+            let dis = validate::disassemble(&k_lds_pp.dxil).expect("disasm lds_pos");
+            assert!(
+                dis.contains("dx.op.barrier(i32 80, i32 9)") && !dis.contains("@ucl_xc") && !dis.contains("@ucl_bar"),
+                "guarded DS_WRITE_B32 right after S_BARRIER must use Partner::Present GROUP_SYNC:\n{dis}"
+            );
+        }
+        //    Negative 5a: divergent `DS_WRITE_B32` + `DS_READ_B32` triggers `lds_in_order` meet -> fail closed.
+        let lds_neg_raw_code = [
+            ins("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 1), ("SRC0", 130), ("VSRC1", 0)]),
+            ins("S_BARRIER", "ENC_SOPP", &[]),
+            ins("V_CMP_LT_U32", "ENC_VOPC", &[("SRC0", 192), ("VSRC1", 0)]),
+            ins("S_CBRANCH_VCCZ", "ENC_SOPP", &[("SIMM16", 4)]), // skips 16B DS_WRITE + DS_READ
+            ins("DS_WRITE_B32", "ENC_DS", &[("ADDR", 1), ("DATA0", 0)]),
+            ins("DS_READ_B32", "ENC_DS", &[("VDST", 2), ("ADDR", 1)]),
+            ins("S_BARRIER", "ENC_SOPP", &[]),
+            ins("S_ENDPGM", "ENC_SOPP", &[]),
+        ]
+        .concat();
+        let lds_neg_raw_cfg = super::super::cfg::Cfg::build(&lds_neg_raw_code).expect("lds_neg_raw cfg");
+        assert!(
+            super::cfg_compute_partner_present_safe(&lds_neg_raw_cfg, &cs128_lds, &empty_seeds, &spin_ctx).is_none(),
+            "divergent DS_WRITE + DS_READ must trigger lds_in_order sync and fail closed"
+        );
+        //    Negative 5b: divergent `DS_WRITE_B32` inside a loop BEFORE any in-loop `S_BARRIER`
+        //    reads an unsealed loop-header PHI for `VAR_XLW` (`cur_xlw == None`) -> must fail closed.
+        let lds_neg_loop_code = [
+            ins("S_MOV_B32", "ENC_SOP1", &[("SDST", 8), ("SSRC0", 128)]), // 0
+            ins("S_BARRIER", "ENC_SOPP", &[]),                             // 4
+            ins("V_CMP_LT_U32", "ENC_VOPC", &[("SRC0", 192), ("VSRC1", 0)]), // 8 (loop header h)
+            ins("S_CBRANCH_VCCZ", "ENC_SOPP", &[("SIMM16", 2)]),           // 12 -> 24
+            ins("DS_WRITE_B32", "ENC_DS", &[("ADDR", 1), ("DATA0", 0)]),   // 16 (8B)
+            ins("S_BARRIER", "ENC_SOPP", &[]),                             // 24
+            ins("S_ADD_U32", "ENC_SOP2", &[("SDST", 8), ("SSRC0", 8), ("SSRC1", 129)]), // 28
+            ins("S_CMP_LT_U32", "ENC_SOPC", &[("SSRC0", 8), ("SSRC1", 132)]), // 32
+            ins("S_CBRANCH_SCC1", "ENC_SOPP", &[("SIMM16", rel(36, 8))]),  // 36 -> 8
+            ins("S_ENDPGM", "ENC_SOPP", &[]),                              // 40
+        ]
+        .concat();
+        let lds_neg_loop_cfg = super::super::cfg::Cfg::build(&lds_neg_loop_code).expect("lds_neg_loop cfg");
+        assert!(
+            super::cfg_compute_partner_present_safe(&lds_neg_loop_cfg, &cs128_lds, &empty_seeds, &spin_ctx).is_none(),
+            "divergent DS_WRITE before in-loop S_BARRIER hits unsealed VAR_XLW PHI and must fail closed"
+        );
+
+        // Live GPU parity across all widened end-to-end shaders (post-sync exit, tail-continue, LDS xlw==0).
+        if runner::wave32_supported() == Ok(true) {
+            for (label, k_pp, k_sp) in [
+                ("post_sync_exit", &k_post_pp, &k_post_spin),
+                ("tail_continue", &k_tail_pp, &k_tail_spin),
+                ("lds_xlw_zero", &k_lds_pp, &k_lds_spin),
+            ] {
+                let init = vec![0xBEEF_0000u32; 128];
+                let got = runner::dispatch(&k_pp.dxil, [1, 1, 1], &[0; KERNEL_SGPRS], &init).unwrap();
+                let want = runner::dispatch(&k_sp.dxil, [1, 1, 1], &[0; KERNEL_SGPRS], &init).unwrap();
+                assert_eq!(
+                    &got[..128],
+                    &want[..128],
+                    "{label}: widened Partner::Present must match Partner::Spin bit-for-bit"
+                );
+            }
         }
     }
 }

@@ -150,7 +150,27 @@ fn uses_with(d: &Decoded, precise_lds_sopk: bool) -> Uses {
         }
         if o.input && o.field.and_then(field) == Some(253) { read |= SCC; }
     }
-    if d.variant != Variant::Plain { read |= SCC | EXEC; }
+    match d.variant {
+        Variant::Plain => {}
+        Variant::Sdwa => {
+            // SDWA is strictly per-lane (`act()`); `x64_masks::uses` already records any
+            // scalar SGPR/VCC/EXEC source selected via `S0`/`S1`, so only `src_scc` (253)
+            // needs an explicit SCC read here.
+            if let Some(e) = crate::gpu::recomp::emit::ext_encoding(d) {
+                let fv = |n: &str| rdna2::field_value(e, &d.words, n).unwrap_or(0);
+                if (fv("S0") == 1 && fv("VSRC0") == 253)
+                    || (e.field("VSRC1").is_some() && fv("S1") == 1 && fv("VSRC1") == 253)
+                {
+                    read |= SCC;
+                }
+            } else {
+                read |= SCC | EXEC;
+            }
+        }
+        Variant::Dpp8 | Variant::Dpp16 => {
+            read |= EXEC;
+        }
+    }
     if name == "V_READFIRSTLANE_B32" { read |= EXEC; }
     if name.starts_with("S_CBRANCH_VCC") { read |= VCC; }
     if name.starts_with("S_CBRANCH_EXEC") { read |= EXEC; }
@@ -752,5 +772,43 @@ mod tests {
         if std::env::var_os("UCL_WAVE_UNIFORM_HANDLES").is_none() {
             assert!(!crate::gpu::recomp::emit::wave_uniform_handles_wanted());
         }
+    }
+
+    #[test]
+    fn sdwa_does_not_taint_whole_exec_while_dpp16_does() {
+        // v_mov_b32_sdwa v1, v2 (VGPR src0, strictly per-lane)
+        let sdwa_vgpr = vec![0xf9, 0x02, 0x02, 0x7e, 0x02, 0x06, 0x06, 0x00];
+        assert_eq!(rdna2::decode(&sdwa_vgpr, 0).unwrap().variant, Variant::Sdwa);
+        // v_add_f32_sdwa v5, v1, v2 (VOP2 SDWA with VGPR sources)
+        let sdwa_vop2: Vec<u8> = [0x060a_04f9u32, 0x0606_c601].iter().flat_map(|w| w.to_le_bytes()).collect();
+        assert_eq!(rdna2::decode(&sdwa_vop2, 0).unwrap().variant, Variant::Sdwa);
+        // v_mov_b32_sdwa v1, scc (S0 = 1, VSRC0 = 253 -> explicitly reads SCC)
+        let sdwa_scc = vec![0xf9, 0x02, 0x02, 0x7e, 0xfd, 0x06, 0x86, 0x00];
+        assert_eq!(rdna2::decode(&sdwa_scc, 0).unwrap().variant, Variant::Sdwa);
+        // v_mov_b32_dpp v1, v3 quad_perm:[3,2,1,0] (cross-lane DPP16 reads whole EXEC)
+        let dpp16 = vec![0xfa, 0x02, 0x02, 0x7e, 0x03, 0x1b, 0x00, 0xff];
+        assert_eq!(rdna2::decode(&dpp16, 0).unwrap().variant, Variant::Dpp16);
+
+        let masked = |op: Vec<u8>| [cmp(2, 130), saveexec(6, 2), op, mov64(126, 6)];
+        assert_eq!(
+            plan(&program(&masked(sdwa_vgpr))).demand[&0],
+            0,
+            "VOP1 SDWA with VGPR operand must not force cross-half EXEC exchange"
+        );
+        assert_eq!(
+            plan(&program(&masked(sdwa_vop2))).demand[&0],
+            0,
+            "VOP2 SDWA with VGPR operands must not force cross-half EXEC exchange"
+        );
+        assert_ne!(
+            plan(&program(&masked(sdwa_scc))).demand[&0],
+            0,
+            "SDWA reading src_scc (253) must still keep SCC whole-live"
+        );
+        assert_ne!(
+            plan(&program(&masked(dpp16))).demand[&0],
+            0,
+            "DPP16 reading neighbor lanes must still force cross-half EXEC exchange"
+        );
     }
 }
