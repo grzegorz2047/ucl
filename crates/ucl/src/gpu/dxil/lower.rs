@@ -523,6 +523,12 @@ pub struct Lw {
     /// the split form's partner half: present, missing (a console wave of at most 32
     /// threads: its masks / lane reads see 0), or the exchange is not supported here
     pub partner: Partner,
+    /// Whether `Partner::Present` double-buffers `xs` (`4 * xslot * waves` words indexed by
+    /// `VAR_XK & 1`, 1 `GROUP_SYNC` per exchange) instead of single-buffered `2 * xslot * waves`
+    /// (2 `GROUP_SYNC`s per exchange). Initialized conservatively to `false` until
+    /// `Lw::setup_storage_with_dm_loop` proves double-buffering fits within the 32 KiB TGSM
+    /// budget without clamping any guest LDS dword (always `false` on `Stage::Mesh` / `DirectMesh`).
+    pub present_double_buf: bool,
     /// mesh mode: the record slots
     pub mesh: Option<MeshCtx>,
     /// geometry mode (ES+GS)

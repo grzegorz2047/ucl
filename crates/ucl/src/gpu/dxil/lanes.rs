@@ -24,6 +24,105 @@ use crate::gpu::rdna2::{self, Decoded};
 use crate::gpu::recomp::CsInterface;
 use std::collections::{BTreeMap, VecDeque};
 
+/// D3D12 `cs_6_6` thread-group shared memory limit in 32-bit dwords (32 KiB).
+const TGSM_DWORDS: u32 = 8192;
+
+/// Capacity check for `Partner::Present` exchange storage against the 32 KiB (`8192` dwords)
+/// D3D12 TGSM budget.
+///
+/// Returns:
+/// - `Ok(true)`: double-buffered (`4 * xslot * waves` dwords, 1 `GROUP_SYNC` per exchange) is
+///   proven to fit alongside guest LDS and all non-`xs` TGSM overhead (`xw`, `safe_bar`,
+///   `dm_loop_any`) without clamping any guest LDS dword (`lds_top >= guest_dwords - 1`).
+/// - `Ok(false)`: single-buffered (`2 * xslot * waves` dwords, 2 `GROUP_SYNC`s per exchange)
+///   is selected — either because `stage == Stage::Mesh` (`DirectMesh` keeps its 28 KiB budget
+///   formula in `lower_direct_mesh::split_and_barrier_tgsm_bytes`), because `lds == true` with
+///   unknown/zero `guest_lds_bytes` (conservative fallback so an unknown-size LDS shader never
+///   loses guest LDS headroom), or because `4 * xslot * waves` would clamp guest LDS while
+///   `2 * xslot * waves` fits cleanly.
+/// - `Err(...)`: neither double-buffered nor single-buffered scratch fits within 32 KiB alongside
+///   guest LDS and overhead (fail closed — never silently clamp/alias guest LDS).
+pub(super) fn plan_present_double_buf(
+    stage: super::container::Stage,
+    lds: bool,
+    xslot: u32,
+    waves: u32,
+    safe_bar: bool,
+    needs_dm_loop_any: bool,
+    guest_lds_bytes: Option<u32>,
+) -> Result<bool, String> {
+    let limit = TGSM_DWORDS as u64;
+    let bar_words = if safe_bar { 2u64 } else { 0u64 };
+    let dm_words = if needs_dm_loop_any { 2u64 } else { 0u64 };
+    let overhead = 1u64 + bar_words + dm_words; // 1 for xw + optional safe_bar + optional dm_loop_any
+    let xw_base = (xslot.max(1) as u64).checked_mul(waves as u64);
+    let double_slots = xw_base.and_then(|v| v.checked_mul(4));
+    let single_slots = xw_base.and_then(|v| v.checked_mul(2));
+
+    let fits = |guest_dwords: u64, slots: Option<u64>| -> bool {
+        slots
+            .and_then(|s| s.checked_add(overhead))
+            .and_then(|t| t.checked_add(guest_dwords))
+            .is_some_and(|total| total <= limit)
+    };
+
+    // DirectMesh (`Stage::Mesh`) keeps single-buffered `2 * xslot * waves` to match
+    // `lower_direct_mesh::split_and_barrier_tgsm_bytes`'s 28 KiB TGSM eligibility budget.
+    if stage == super::container::Stage::Mesh {
+        if fits(0, single_slots) {
+            return Ok(false);
+        }
+        return Err(format!(
+            "split wave64 Partner::Present TGSM overflow on DirectMesh (xslot={xslot}, waves={waves})"
+        ));
+    }
+
+    if !lds {
+        // No `ucl_lds` allocated (guest LDS = 0 dwords).
+        if fits(0, double_slots) {
+            return Ok(true);
+        }
+        if fits(0, single_slots) {
+            return Ok(false);
+        }
+        return Err(format!(
+            "split wave64 Partner::Present TGSM overflow without LDS (xslot={xslot}, waves={waves}, overhead={overhead} dwords > {TGSM_DWORDS})"
+        ));
+    }
+
+    // `lds == true`: `ucl_lds[8192]` holds guest LDS `[0..=lds_top]` below scratch + overhead.
+    match guest_lds_bytes.filter(|&b| b > 0) {
+        Some(bytes) => {
+            let guest_dwords = bytes.div_ceil(4) as u64;
+            if fits(guest_dwords, double_slots) {
+                Ok(true)
+            } else if fits(guest_dwords, single_slots) {
+                Ok(false)
+            } else {
+                let single_need = single_slots
+                    .and_then(|s| s.checked_add(overhead))
+                    .unwrap_or(u64::MAX);
+                Err(format!(
+                    "split wave64 Partner::Present TGSM overflow: guest LDS ({bytes} B = {guest_dwords} dwords) + single-buffered scratch ({single_need} dwords, xslot={xslot}, waves={waves}) exceeds {TGSM_DWORDS} dwords (32 KiB)"
+                ))
+            }
+        }
+        None => {
+            // Unknown (or 0-declared) guest LDS size while shader accesses LDS via `DS_*`:
+            // stay conservatively single-buffered (`2 * xslot * waves`) so guest LDS headroom is
+            // never reduced vs pre-double-buffering, and require at least 1 guest LDS dword
+            // (`single_slots + overhead < 8192`).
+            if fits(1, single_slots) {
+                Ok(false)
+            } else {
+                Err(format!(
+                    "split wave64 Partner::Present TGSM overflow with unknown guest LDS size (xslot={xslot}, waves={waves}, overhead={overhead} dwords >= {TGSM_DWORDS})"
+                ))
+            }
+        }
+    }
+}
+
 impl Lw {
     /// Groupshared storage, created in the entry block before anything else:
     /// the program's LDS (`lds_words` > 0), multi-wave safe-barrier counters
@@ -31,23 +130,44 @@ impl Lw {
     /// words — in the top of the LDS block when there is one (D3D12 allows
     /// 32 KB, the whole LDS), as the HLSL kernel lays it out.
     pub fn setup_storage(&mut self, lds: bool, slot: u32, safe_bar: bool) {
-        let _ = self.setup_storage_with_dm_loop(lds, slot, safe_bar, false);
+        if let Err(e) = self.setup_storage_with_dm_loop(lds, slot, safe_bar, false, None) {
+            self.exchange_error = Some(e);
+        }
     }
 
     /// Like [`Lw::setup_storage`], also provisioning the 2-word double-buffered lockstep flag for
     /// divergent `SyncLoop`s inside `ucl_lds[8192]` when `lds == true` (staying within the 32 KiB
     /// `cs_6_6` TGSM cap) or as a dedicated `ucl_dm_loop_any[2]` groupshared array when `!lds`.
+    ///
+    /// Decides `self.present_double_buf` against the proven 32 KiB (`8192` dwords) TGSM budget
+    /// after final `partner`, `xslot`, `waves`, `safe_bar`, `needs_dm_loop_any`, and
+    /// `guest_lds_bytes` are known, falling back to single-buffered 2-sync when `4 * xslot * waves`
+    /// would clamp guest LDS and failing closed (`Err`) when even `2 * xslot * waves` cannot fit.
     pub(super) fn setup_storage_with_dm_loop(
         &mut self,
         lds: bool,
         slot: u32,
         safe_bar: bool,
         needs_dm_loop_any: bool,
-    ) -> Option<(super::ops::GroupShared, u32)> {
+        guest_lds_bytes: Option<u32>,
+    ) -> Result<Option<(super::ops::GroupShared, u32)>, String> {
         let i32 = self.s.m.i32();
         self.xslot = slot.max(1);
+        self.present_double_buf = if self.split && !self.pure_lane_split && self.partner == Partner::Present {
+            plan_present_double_buf(
+                self.s.stage,
+                lds,
+                self.xslot,
+                self.waves,
+                safe_bar,
+                needs_dm_loop_any,
+                guest_lds_bytes,
+            )?
+        } else {
+            false
+        };
         if lds {
-            let g = self.s.groupshared("ucl_lds", i32, 8192);
+            let g = self.s.groupshared("ucl_lds", i32, TGSM_DWORDS as u64);
             self.lds = Some(g);
             if safe_bar {
                 // Words 8189 = UCL_BAR_ALIVE (zero-init / per-group timeout diag counter),
@@ -62,17 +182,18 @@ impl Lw {
                 // HLSL: exchange base = 8192 - slots - counters - 1 (- 2 if safe_bar) (- 2 if dm_loop_any)
                 // (`Partner::Spin`: 4 * slot per console wave + 2 counters each; `Partner::Present`:
                 // double-buffered 4 * slot per console wave with zero counters for 1 `GROUP_SYNC` per
-                // exchange, or single-buffered 2 * slot on `Stage::Mesh`).
+                // exchange when `self.present_double_buf` fits within 32 KiB without clamping guest
+                // LDS, or single-buffered 2 * slot with 2 `GROUP_SYNC`s otherwise).
                 if self.partner == Partner::Present {
-                    let mult = if self.present_double_buffered() { 4 } else { 2 };
+                    let mult = if self.present_double_buf { 4 } else { 2 };
                     let slots = mult * self.xslot * self.waves;
-                    let base = 8192 - slots - 1 - bar_words - dm_words;
+                    let base = TGSM_DWORDS - slots - 1 - bar_words - dm_words;
                     self.lds_top = base - 1;
                     self.xs = Some((g, base));
                     self.xw = Some((g, 8191));
                 } else {
                     let slots = 4 * self.xslot * self.waves;
-                    let base = 8192 - slots - 2 * self.waves - 1 - bar_words - dm_words;
+                    let base = TGSM_DWORDS - slots - 2 * self.waves - 1 - bar_words - dm_words;
                     self.lds_top = base - 1;
                     self.xs = Some((g, base));
                     self.xc = Some((g, base + slots));
@@ -87,7 +208,7 @@ impl Lw {
                     8191
                 };
             }
-            dm_loop_any
+            Ok(dm_loop_any)
         } else {
             if self.split && !self.pure_lane_split {
                 let w = self.s.groupshared("ucl_xw", i32, 1);
@@ -103,7 +224,7 @@ impl Lw {
                 let b = self.s.groupshared("ucl_bar", i32, 2);
                 self.safe_bar = Some((b, 0));
             }
-            needs_dm_loop_any.then(|| (self.s.groupshared("ucl_dm_loop_any", i32, 2), 0))
+            Ok(needs_dm_loop_any.then(|| (self.s.groupshared("ucl_dm_loop_any", i32, 2), 0)))
         }
     }
 
@@ -623,19 +744,13 @@ impl Lw {
         }
     }
 
-    /// Whether `Partner::Present` double-buffers `xs` (`4 * xslot * waves` words indexed by
-    /// `VAR_XK & 1`) so every exchange emits 1 `GROUP_SYNC` instead of 2. DirectMesh
-    /// (`Stage::Mesh`) keeps single-buffered `2 * xslot * waves` to match
-    /// `lower_direct_mesh::split_and_barrier_tgsm_bytes`'s 28 KiB TGSM eligibility budget.
-    fn present_double_buffered(&self) -> bool {
-        self.s.stage != super::container::Stage::Mesh
-    }
-
     /// Computes `(mine_base, theirs_base, next_xk)` for a `Partner::Present` exchange on `xs`.
-    /// When double-buffered, indexes `((cw * 2 + half) * 2 + (xk & 1)) * slot + base` (matching
-    /// `Partner::Spin`'s `4 * xslot * waves` layout) so a single `GROUP_SYNC` suffices: parity `p`
-    /// cannot be overwritten until the subsequent exchange at parity `p ^ 1` completes its
-    /// `GROUP_SYNC`, guaranteeing both halves finished reading parity `p`.
+    /// When `self.present_double_buf` is set, indexes `((cw * 2 + half) * 2 + (xk & 1)) * slot + base`
+    /// (matching `Partner::Spin`'s `4 * xslot * waves` layout) so a single `GROUP_SYNC` suffices:
+    /// parity `p` cannot be overwritten until the subsequent exchange at parity `p ^ 1` completes
+    /// its `GROUP_SYNC`, guaranteeing both halves finished reading parity `p`. When
+    /// `!self.present_double_buf`, uses single-buffered `(cw * 2 + half) * slot + base` with no
+    /// `VAR_XK` parity offset and pairs with a trailing `GROUP_SYNC` in [`Lw::finish_present_exchange`].
     fn present_slot_bases(&mut self, base: u32, slot: u32) -> (Value, Value, Option<Value>) {
         let h = self.half;
         let one = self.c(1);
@@ -646,7 +761,7 @@ impl Lw {
         } else {
             (h, o)
         };
-        let next_xk = if self.present_double_buffered() {
+        let next_xk = if self.present_double_buf {
             let k = self.rd(super::lower::VAR_XK);
             let par = self.andc(k, 1);
             let m2 = self.shlc(mine_idx, 1);
@@ -674,10 +789,13 @@ impl Lw {
     }
 
     /// Commits the `Partner::Present` parity counter unconditionally (bypassing `block_guard` in
-    /// linearized sync blocks so every hardware wave keeps `VAR_XK` in lockstep), or emits the
-    /// trailing `GROUP_SYNC` on single-buffered `Stage::Mesh`.
+    /// linearized sync blocks so every hardware wave keeps `VAR_XK` in lockstep) when
+    /// `self.present_double_buf` is enabled, or emits the trailing `GROUP_SYNC` on single-buffered
+    /// paths (`Stage::Mesh` / high-LDS single-buffer fallback).
     fn finish_present_exchange(&mut self, next_xk: Option<Value>) {
-        if let Some(k1) = next_xk {
+        debug_assert_eq!(next_xk.is_some(), self.present_double_buf);
+        if self.present_double_buf {
+            let k1 = next_xk.expect("double-buffered Partner::Present must provide next_xk");
             let prev_guard = self.block_guard.take();
             self.wr(super::lower::VAR_XK, k1);
             self.block_guard = prev_guard;
@@ -1289,7 +1407,7 @@ impl Lw {
             return x;
         }
         let i32 = self.s.m.i32();
-        let mult = if self.partner == Partner::Present && self.present_double_buffered() { 4 } else { 2 };
+        let mult = if self.partner == Partner::Present && self.present_double_buf { 4 } else { 2 };
         let x = self.s.groupshared("ucl_xs", i32, (mult * self.xslot * self.waves) as u64);
         self.xs = Some((x, 0));
         (x, 0)
@@ -7410,6 +7528,230 @@ mod uniform_barrier_sync_tests {
                     &got[..128],
                     &want[..128],
                     "{label}: widened Partner::Present must match Partner::Spin bit-for-bit"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn partner_present_high_guest_lds_falls_back_to_single_buffer_and_preserves_7678_7679_7807() {
+        use super::super::container::Stage;
+        use crate::gpu::recomp::{runner, KERNEL_SGPRS};
+
+        // 1. Direct unit checks on `plan_present_double_buf` TGSM capacity math:
+        //    256t (waves=4), DS_BPERMUTE_B32 (xslot=32), no safe_bar / dm_loop_any -> overhead = 1 (xw):
+        //    - double_slots = 4 * 32 * 4 = 512 -> max guest LDS for double-buf = 8192 - 512 - 1 = 7679 dwords (30_716 B).
+        //    - single_slots = 2 * 32 * 4 = 256 -> max guest LDS for single-buf = 8192 - 256 - 1 = 7935 dwords (31_740 B).
+        assert_eq!(
+            super::plan_present_double_buf(Stage::Compute, true, 32, 4, false, false, Some(7679 * 4)),
+            Ok(true),
+            "7679 dwords + 512 double-buf + 1 xw == 8192 must select double-buffer"
+        );
+        assert_eq!(
+            super::plan_present_double_buf(Stage::Compute, true, 32, 4, false, false, Some(7679 * 4 + 1)),
+            Ok(false),
+            "7680 dwords + 512 double-buf + 1 xw == 8193 must fall back to single-buffer"
+        );
+        assert_eq!(
+            super::plan_present_double_buf(Stage::Compute, true, 32, 4, false, false, Some(31_232)),
+            Ok(false),
+            "61*512 = 31_232 B (7808 dwords) with waves=4, xslot=32 must select single-buffer"
+        );
+        assert_eq!(
+            super::plan_present_double_buf(Stage::Compute, true, 32, 4, false, false, Some(7935 * 4)),
+            Ok(false),
+            "7935 dwords + 256 single-buf + 1 xw == 8192 must fit single-buffer"
+        );
+        assert!(
+            super::plan_present_double_buf(Stage::Compute, true, 32, 4, false, false, Some(7935 * 4 + 1)).is_err(),
+            "7936 dwords + 256 single-buf + 1 xw == 8193 must fail closed"
+        );
+        assert!(
+            super::plan_present_double_buf(Stage::Compute, true, 32, 4, false, false, Some(32_256)).is_err(),
+            "32_256 B (8064 dwords) + 256 single-buf + 1 xw == 8321 must fail closed"
+        );
+        // Lockstep loop overhead (`dm_loop_any = 2`) accounted for in capacity check:
+        assert_eq!(
+            super::plan_present_double_buf(Stage::Compute, true, 32, 4, false, true, Some(7933 * 4)),
+            Ok(false),
+            "7933 dwords + 256 single-buf + 1 xw + 2 dm == 8192 must fit single-buffer"
+        );
+        assert!(
+            super::plan_present_double_buf(Stage::Compute, true, 32, 4, false, true, Some(7934 * 4)).is_err(),
+            "7934 dwords + 256 single-buf + 1 xw + 2 dm == 8193 must fail closed"
+        );
+        // Unknown or zero-declared guest LDS size with active LDS accesses stays single-buffered:
+        assert_eq!(
+            super::plan_present_double_buf(Stage::Compute, true, 32, 4, false, false, None),
+            Ok(false),
+            "unknown guest LDS size with real LDS accesses must stay conservatively single-buffered"
+        );
+        assert_eq!(
+            super::plan_present_double_buf(Stage::Compute, true, 32, 4, false, false, Some(0)),
+            Ok(false),
+            "zero-declared guest LDS size with real LDS accesses must stay conservatively single-buffered"
+        );
+        // DirectMesh (`Stage::Mesh`) always remains single-buffered; no-LDS Compute double-buffers:
+        assert_eq!(
+            super::plan_present_double_buf(Stage::Mesh, false, 32, 4, false, false, None),
+            Ok(false),
+            "DirectMesh must stay single-buffered"
+        );
+        assert_eq!(
+            super::plan_present_double_buf(Stage::Compute, false, 32, 4, false, false, None),
+            Ok(true),
+            "no-LDS Compute must double-buffer"
+        );
+
+        // 2. End-to-end uniform split-wave64 compute shader:
+        //    - 256 threads (`waves = 4`), `lds_bytes: Some(31_232)` (`61 * 512`, `7808` dwords),
+        //      no loops, no `S_BARRIER` / `safe_bar`.
+        //    - Each thread `tid` (`0..255`) writes a distinct sentinel `0xA500_0000 | (7552 + tid)`
+        //      to guest LDS dword `7552 + tid` (covering `7552..=7807`, including `7678` at `tid=126`,
+        //      `7679` at `tid=127`, and `7807` at `tid=255`), executes two back-to-back cross-half
+        //      `DS_BPERMUTE_B32` exchanges (`xslot = 32`), reads its LDS dword back, and stores the
+        //      LDS readback to `mem[tid]` and the 2nd bpermute result to `mem[256 + tid]`.
+        let ins = |n: &str, e: &str, f: &[(&str, u64)]| encode(n, e, f, None).unwrap();
+        let ins_lit = |n: &str, e: &str, f: &[(&str, u64)], lit: u32| encode(n, e, f, Some(lit)).unwrap();
+        let code = [
+            ins_lit("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 1), ("SRC0", 255), ("VSRC1", 0)], 7552),
+            ins("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 2), ("SRC0", 130), ("VSRC1", 1)]),
+            ins_lit("V_OR_B32", "ENC_VOP2", &[("VDST", 3), ("SRC0", 255), ("VSRC1", 1)], 0xA500_0000),
+            ins("DS_WRITE_B32", "ENC_DS", &[("ADDR", 2), ("DATA0", 3)]),
+            // 1st cross-half `DS_BPERMUTE_B32`: lane `l ^ 33` (inline const 161 = 33).
+            ins("V_XOR_B32", "ENC_VOP2", &[("VDST", 4), ("SRC0", 161), ("VSRC1", 0)]),
+            ins("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 4), ("SRC0", 130), ("VSRC1", 4)]),
+            ins("DS_BPERMUTE_B32", "ENC_DS", &[("VDST", 5), ("ADDR", 4), ("DATA0", 3)]),
+            // 2nd back-to-back cross-half `DS_BPERMUTE_B32`: lane `l ^ 37` (inline const 165 = 37).
+            ins("V_XOR_B32", "ENC_VOP2", &[("VDST", 6), ("SRC0", 165), ("VSRC1", 0)]),
+            ins("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 6), ("SRC0", 130), ("VSRC1", 6)]),
+            ins("DS_BPERMUTE_B32", "ENC_DS", &[("VDST", 7), ("ADDR", 6), ("DATA0", 5)]),
+            // Read back guest LDS dword `7552 + tid` after both exchanges.
+            ins("DS_READ_B32", "ENC_DS", &[("VDST", 8), ("ADDR", 2)]),
+            ins("S_WAITCNT", "ENC_SOPP", &[("SIMM16", 0)]),
+            // Store LDS readback to `mem[tid]` and 2nd bpermute to `mem[256 + tid]`.
+            ins("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 10), ("SRC0", 130), ("VSRC1", 0)]),
+            ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 11), ("SRC0", 128)]),
+            ins("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 10), ("DATA", 8), ("SADDR", 125)]),
+            ins_lit("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 12), ("SRC0", 255), ("VSRC1", 10)], 256 * 4),
+            ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 13), ("SRC0", 128)]),
+            ins("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 12), ("DATA", 7), ("SADDR", 125)]),
+            ins("S_ENDPGM", "ENC_SOPP", &[]),
+        ]
+        .concat();
+
+        let opts = split_opts();
+        let mk_cs = |lds_bytes: Option<u32>| CsInterface {
+            threads: [256, 1, 1],
+            tid_components: 1,
+            lds_bytes,
+            ..Default::default()
+        };
+        let syncs = |dis: &str| dis.matches("@dx.op.barrier(i32 80, i32 9)").count();
+
+        // (a) High guest LDS (`31_232` B = `7808` dwords): falls back to single-buffer 2-sync
+        //     (`lds_top = 7934 >= 7807`, 1 setup + 2 * 2 bpermute syncs = 5 GROUP_SYNCs).
+        let k_high = kernel::translate_compute(&code, opts, &mk_cs(Some(31_232)))
+            .expect("31_232 B guest LDS + waves=4, xslot=32 must succeed via single-buffer fallback");
+        validate::validate(&k_high.dxil).expect("validate high-LDS single-buffer Partner::Present");
+
+        // (b) Small guest LDS (`4096` B = `1024` dwords): still selects double-buffer 1-sync
+        //     (`lds_top = 7678`, 1 setup + 2 * 1 bpermute syncs = 3 GROUP_SYNCs).
+        let k_low = kernel::translate_compute(&code, opts, &mk_cs(Some(4096)))
+            .expect("4096 B guest LDS must succeed via double-buffered Partner::Present");
+        validate::validate(&k_low.dxil).expect("validate low-LDS double-buffered Partner::Present");
+
+        // (c) Unknown guest LDS (`None`): conservatively selects single-buffer 2-sync (`lds_top = 7934`).
+        let k_unknown = kernel::translate_compute(&code, opts, &mk_cs(None))
+            .expect("unknown guest LDS size must succeed via conservative single-buffer fallback");
+        validate::validate(&k_unknown.dxil).expect("validate unknown-LDS single-buffer Partner::Present");
+
+        // (d) Overflowing guest LDS (`32_256` B = `8064` dwords): even `2 * 32 * 4 = 256` dwords
+        //     cannot fit (`8064 + 256 + 1 = 8321 > 8192`) -> must fail closed rather than clamping.
+        let err_overflow = kernel::translate_compute(&code, opts, &mk_cs(Some(32_256)))
+            .err()
+            .expect("32_256 B guest LDS with waves=4, xslot=32 must fail closed");
+        assert!(
+            err_overflow.contains("TGSM overflow"),
+            "expected TGSM overflow error, got: {err_overflow}"
+        );
+
+        if recomp::dxc::location().is_ok() {
+            let dis_high = validate::disassemble(&k_high.dxil).expect("disasm high-LDS");
+            assert_eq!(
+                syncs(&dis_high),
+                5,
+                "31_232 B single-buffer fallback must emit 1 setup + 2*2 bpermute GROUP_SYNCs (5 total):\n{dis_high}"
+            );
+            assert!(
+                !dis_high.contains("@ucl_xc") && !dis_high.contains("@ucl_bar"),
+                "single-buffer Partner::Present fallback must not allocate spin/safe_bar storage:\n{dis_high}"
+            );
+            assert!(
+                dis_high
+                    .lines()
+                    .any(|l| l.contains("@dx.op.binary.i32(i32 40,") && l.contains(", i32 7934)")),
+                "high-LDS single-buffer fallback must clamp at lds_top=7934 (>= 7807):\n{dis_high}"
+            );
+            assert!(
+                !dis_high
+                    .lines()
+                    .any(|l| l.contains("@dx.op.binary.i32(i32 40,") && l.contains(", i32 7678)")),
+                "high-LDS single-buffer fallback must NOT clamp at double-buffered lds_top=7678:\n{dis_high}"
+            );
+
+            let dis_low = validate::disassemble(&k_low.dxil).expect("disasm low-LDS");
+            assert_eq!(
+                syncs(&dis_low),
+                3,
+                "4096 B guest LDS must keep double-buffered 1-sync (1 setup + 2*1 = 3 total):\n{dis_low}"
+            );
+
+            let dis_unknown = validate::disassemble(&k_unknown.dxil).expect("disasm unknown-LDS");
+            assert_eq!(
+                syncs(&dis_unknown),
+                5,
+                "unknown guest LDS with real DS_* accesses must conservatively use single-buffer 2-sync (5 total):\n{dis_unknown}"
+            );
+            assert!(
+                dis_unknown
+                    .lines()
+                    .any(|l| l.contains("@dx.op.binary.i32(i32 40,") && l.contains(", i32 7934)")),
+                "unknown guest LDS must keep single-buffer lds_top=7934:\n{dis_unknown}"
+            );
+        }
+
+        // (e) Live GPU verification: all 256 guest LDS dwords `7552..=7807` (including the three
+        //     boundary sentinels `7678`, `7679`, and `7807`) remain distinct and intact after two
+        //     back-to-back cross-half `DS_BPERMUTE_B32` exchanges, and both bpermutes return exact values.
+        if runner::wave32_supported() == Ok(true) {
+            let init = vec![0u32; 512];
+            let got = runner::dispatch(&k_high.dxil, [1, 1, 1], &[0; KERNEL_SGPRS], &init).unwrap();
+            let s7678 = got[7678 - 7552];
+            let s7679 = got[7679 - 7552];
+            let s7807 = got[7807 - 7552];
+            assert_eq!(s7678, 0xA500_0000 | 7678, "guest LDS dword 7678 sentinel corrupted");
+            assert_eq!(s7679, 0xA500_0000 | 7679, "guest LDS dword 7679 sentinel aliased/clamped");
+            assert_eq!(s7807, 0xA500_0000 | 7807, "guest LDS dword 7807 sentinel aliased/clamped");
+            assert!(
+                s7678 != s7679 && s7679 != s7807 && s7678 != s7807,
+                "sentinels at 7678/7679/7807 must remain distinct: {s7678:#x}, {s7679:#x}, {s7807:#x}"
+            );
+            for tid in 0..256usize {
+                let dword = 7552 + tid as u32;
+                assert_eq!(
+                    got[tid],
+                    0xA500_0000 | dword,
+                    "guest LDS dword {dword} (tid={tid}) mismatch after single-buffer Partner::Present exchanges"
+                );
+                let wave_base = (tid as u32 / 64) * 64;
+                let lane = tid as u32 & 63;
+                // 1st bpermute reads `lane ^ 33`, 2nd reads `(lane ^ 37) ^ 33 = lane ^ 4`.
+                let want_bp = 0xA500_0000 | (7552 + wave_base + (lane ^ 4));
+                assert_eq!(
+                    got[256 + tid],
+                    want_bp,
+                    "back-to-back single-buffer DS_BPERMUTE_B32 mismatch at tid={tid}"
                 );
             }
         }

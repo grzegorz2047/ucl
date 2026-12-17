@@ -909,11 +909,13 @@ fn translate_on_this_thread(
                 ) {
                     Some(super::lanes::ComputePartnerPlan::NoSync) => {
                         lw.partner = Partner::Missing;
+                        record_compute_partner_telemetry(PartnerTelemetryKind::Missing);
                         true
                     }
                     Some(super::lanes::ComputePartnerPlan::Present(breaks)) => {
                         lw.partner = Partner::Present;
                         loop_break_targets = breaks;
+                        record_compute_partner_telemetry(PartnerTelemetryKind::PresentDirect);
                         true
                     }
                     None => {
@@ -938,8 +940,10 @@ fn translate_on_this_thread(
                             ) {
                                 lw.partner = Partner::Present;
                                 dm_linear = Some(items);
+                                record_compute_partner_telemetry(PartnerTelemetryKind::PresentLinear);
                                 true
                             } else if crate::gpu::recomp::emit::x64_uniform_barrier_sync_wanted() {
+                                record_compute_partner_telemetry(PartnerTelemetryKind::Spin);
                                 super::lanes::cfg_barriers_are_workgroup_uniform(
                                     &cfg,
                                     cs,
@@ -947,9 +951,11 @@ fn translate_on_this_thread(
                                     &spin,
                                 )
                             } else {
+                                record_compute_partner_telemetry(PartnerTelemetryKind::Spin);
                                 false
                             }
                         } else if crate::gpu::recomp::emit::x64_uniform_barrier_sync_wanted() {
+                            record_compute_partner_telemetry(PartnerTelemetryKind::Spin);
                             super::lanes::cfg_barriers_are_workgroup_uniform(
                                 &cfg,
                                 cs,
@@ -957,13 +963,20 @@ fn translate_on_this_thread(
                                 &spin,
                             )
                         } else {
+                            record_compute_partner_telemetry(PartnerTelemetryKind::Spin);
                             false
                         }
                     }
                 }
             } else if crate::gpu::recomp::emit::x64_uniform_barrier_sync_wanted() {
+                if !pure_lane_split && total_threads > 32 {
+                    record_compute_partner_telemetry(PartnerTelemetryKind::Spin);
+                }
                 super::lanes::cfg_barriers_are_workgroup_uniform(&cfg, cs, &waterfall_seeds, &spin)
             } else {
+                if !pure_lane_split && total_threads > 32 {
+                    record_compute_partner_telemetry(PartnerTelemetryKind::Spin);
+                }
                 false
             }
         }
@@ -1066,6 +1079,10 @@ fn translate_on_this_thread(
     let needs_dm_loop_any = dm_linear
         .as_deref()
         .is_some_and(super::lanes::dm_linear_needs_loop_any);
+    let guest_lds_bytes = match &entry {
+        Entry::Compute(cs) => cs.lds_bytes,
+        _ => None,
+    };
     let dm_loop_any = lw.finalize_storage(
         uses_lds_storage,
         storage_slot,
@@ -1073,7 +1090,20 @@ fn translate_on_this_thread(
         mesh_spin,
         uniform_barriers,
         needs_dm_loop_any,
-    );
+        guest_lds_bytes,
+    )?;
+    if compute && split && lw.partner == Partner::Present && !lw.present_double_buf {
+        static SINGLE_BUF_FALLBACKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SINGLE_BUF_FALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n <= 8 || n.is_power_of_two() || n % 64 == 0 {
+            crate::xlog_info!(
+                "dxil split-wave64 Partner::Present single-buffer fallback #{n}: lds={uses_lds_storage} guest_lds_bytes={guest_lds_bytes:?} xslot={} waves={} lds_top={}",
+                lw.xslot,
+                lw.waves,
+                lw.lds_top,
+            );
+        }
+    }
     let uses_lds = lw.lds.is_some();
     let res = lw.res;
     let io = lw.init.io.expect("the I/O buffer");
@@ -2116,10 +2146,25 @@ impl Lw {
     pub fn new(insts: &[Decoded], leaders: &BTreeSet<u64>, o: KernelOptions, entry: &Entry) -> Lw {
         let (mut lw, uses_lds, storage_slot, has_s_barrier, mesh_spin) =
             Self::build_with_slot(insts, leaders, o, entry, 1, false, None);
-        let _ = lw.finalize_storage(uses_lds, storage_slot, has_s_barrier, mesh_spin, false, false);
+        let guest_lds_bytes = match entry {
+            Entry::Compute(cs) => cs.lds_bytes,
+            _ => None,
+        };
+        if let Err(e) = lw.finalize_storage(
+            uses_lds,
+            storage_slot,
+            has_s_barrier,
+            mesh_spin,
+            false,
+            false,
+            guest_lds_bytes,
+        ) {
+            lw.exchange_error = Some(e);
+        }
         lw
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finalize_storage(
         &mut self,
         uses_lds: bool,
@@ -2128,12 +2173,19 @@ impl Lw {
         mesh_spin: bool,
         uniform_barriers: bool,
         needs_dm_loop_any: bool,
-    ) -> Option<(super::ops::GroupShared, u32)> {
+        guest_lds_bytes: Option<u32>,
+    ) -> Result<Option<(super::ops::GroupShared, u32)>, String> {
         let safe_bar = self.barrier_waves.is_some_and(|w| w > 1)
             && has_s_barrier
             && !uniform_barriers
             && (crate::gpu::recomp::emit::safe_barrier_wanted() || mesh_spin);
-        self.setup_storage_with_dm_loop(uses_lds, storage_slot, safe_bar, needs_dm_loop_any)
+        self.setup_storage_with_dm_loop(
+            uses_lds,
+            storage_slot,
+            safe_bar,
+            needs_dm_loop_any,
+            guest_lds_bytes,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2288,6 +2340,7 @@ impl Lw {
             lds_top: 8191,
             dpp_enable: None,
             partner: Partner::Present,
+            present_double_buf: false,
             mesh: None,
             geom: None,
             gfx: None,
@@ -2518,6 +2571,48 @@ impl Lw {
             }
         }
         Ok(Kernel { dxil: c, static_samplers: self.static_used.iter().map(|&(w, c, _)| (w, c)).collect(), dispatch_chain })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PartnerTelemetryKind {
+    Missing,
+    PresentDirect,
+    PresentLinear,
+    Spin,
+}
+
+fn record_compute_partner_telemetry(kind: PartnerTelemetryKind) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static TOTAL: AtomicU64 = AtomicU64::new(0);
+    static MISSING: AtomicU64 = AtomicU64::new(0);
+    static PRESENT_DIRECT: AtomicU64 = AtomicU64::new(0);
+    static PRESENT_LINEAR: AtomicU64 = AtomicU64::new(0);
+    static SPIN: AtomicU64 = AtomicU64::new(0);
+
+    match kind {
+        PartnerTelemetryKind::Missing => {
+            MISSING.fetch_add(1, Relaxed);
+        }
+        PartnerTelemetryKind::PresentDirect => {
+            PRESENT_DIRECT.fetch_add(1, Relaxed);
+        }
+        PartnerTelemetryKind::PresentLinear => {
+            PRESENT_LINEAR.fetch_add(1, Relaxed);
+        }
+        PartnerTelemetryKind::Spin => {
+            SPIN.fetch_add(1, Relaxed);
+        }
+    }
+    let total = TOTAL.fetch_add(1, Relaxed) + 1;
+    if total <= 16 || total.is_power_of_two() || total % 32 == 0 {
+        crate::xlog_info!(
+            "dxil split-wave64 partner telemetry: total={total} missing={} present={} present_linear={} spin={}",
+            MISSING.load(Relaxed),
+            PRESENT_DIRECT.load(Relaxed),
+            PRESENT_LINEAR.load(Relaxed),
+            SPIN.load(Relaxed),
+        );
     }
 }
 
@@ -3476,13 +3571,19 @@ fn lds_compare_batch_gates_on_tgsm_budget_and_skips_direct_mesh() {
 
     // 2. Compare DXIL exchange count: `lds_bytes: Some(4096)` batches the 3 compares into
     //    1 exchange (fewer `dx.op.barrier` calls under default-ON `Partner::Present`, and fewer
-    //    `atomicrmw` spin exchanges under `UCL_X64_PARTNER_PRESENT_VERIFIED=0`).
+    //    `atomicrmw` spin exchanges under `UCL_X64_PARTNER_PRESENT_VERIFIED=0`), while
+    //    `Some(32_768 - 56)` disables 3-word batching yet fits unbatched `xslot = 1` in 32 KiB.
+    //    Full `Some(32_768)` fails closed under `Partner::Present` rather than clamping guest LDS.
     let opts = KernelOptions { wave64: true, split: true, mem_windows: 1, sampler_base: 0 };
     let _lds = emit::set_x64_lds_mask_demand_for_test(true);
     let k_fit = translate_compute(&code, opts, &mk_cs(Some(4096))).expect("translate lds fit");
-    let k_over = translate_compute(&code, opts, &mk_cs(Some(32_768))).expect("translate lds overflow");
+    let k_over = translate_compute(&code, opts, &mk_cs(Some(32_768 - 56))).expect("translate lds batch overflow");
+    assert!(
+        translate_compute(&code, opts, &mk_cs(Some(32_768))).is_err(),
+        "32 KiB guest LDS + Partner::Present scratch must fail closed rather than clamping guest LDS"
+    );
     super::validate::validate(&k_fit.dxil).expect("validate lds fit");
-    super::validate::validate(&k_over.dxil).expect("validate lds overflow");
+    super::validate::validate(&k_over.dxil).expect("validate lds batch overflow");
     if crate::gpu::recomp::dxc::location().is_ok() {
         let dis_fit = super::validate::disassemble(&k_fit.dxil).expect("disasm fit");
         let dis_over = super::validate::disassemble(&k_over.dxil).expect("disasm over");
@@ -3494,7 +3595,7 @@ fn lds_compare_batch_gates_on_tgsm_budget_and_skips_direct_mesh() {
         );
         let _pp_off = emit::set_x64_partner_present_verified_for_test(false);
         let k_fit_spin = translate_compute(&code, opts, &mk_cs(Some(4096))).expect("translate lds fit spin");
-        let k_over_spin = translate_compute(&code, opts, &mk_cs(Some(32_768))).expect("translate lds over spin");
+        let k_over_spin = translate_compute(&code, opts, &mk_cs(Some(32_768 - 56))).expect("translate lds over spin");
         let dis_fit_s = super::validate::disassemble(&k_fit_spin.dxil).expect("disasm fit spin");
         let dis_over_s = super::validate::disassemble(&k_over_spin.dxil).expect("disasm over spin");
         let a_fit = dis_fit_s.matches("atomicrmw").count();
