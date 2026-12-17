@@ -667,11 +667,18 @@ impl Lw {
 
     /// True when dynamic `WaveActiveAllEqual` + `WaveReadLaneFirst` memory-handle hoisting is
     /// enabled and safe for the current shader stage and execution mode (`uniform_mem_handles`,
-    /// `wave_uniform_handles`, `sgprs_uniform()`, and non-graphics SM 6.6 stage).
+    /// `wave_uniform_handles`, `gfx_half.is_none()`, and non-graphics SM 6.6 stage).
+    ///
+    /// Unlike static [`Self::sgprs_uniform`], this does not gate on `!gfx_sgpr_divergent` or
+    /// `waterfall_seeds.is_empty()`: `with_heap_uav_maybe_hoist` dynamically verifies wave-wide
+    /// handle equality via `WaveActiveAllEqual(i)` across all currently active hardware lanes and
+    /// falls back to the `nonUniform=true` warp-waterfall path whenever lanes disagree at runtime.
+    /// Keeping `gfx_half.is_none()` prevents hoisting when two console wave32s are fused into one
+    /// hardware wave64, and `gfx.is_none()` keeps VS/PS out of wave-hoisting.
     pub(super) fn can_wave_hoist_mem_handle(&self) -> bool {
         self.uniform_mem_handles
             && self.wave_uniform_handles
-            && self.sgprs_uniform()
+            && self.gfx_half.is_none()
             && self.gfx.is_none()
     }
 
@@ -2896,6 +2903,179 @@ mod bfm_ffbh_tests {
             let want_s64 = ((1u64 << (sw & 63)).wrapping_sub(1)) << (so & 63);
             assert_eq!(rb.sgpr[6], want_s64 as u32, "s_bfm_b64 lo({sw}, {so})");
             assert_eq!(rb.sgpr[7], (want_s64 >> 32) as u32, "s_bfm_b64 hi({sw}, {so})");
+        }
+    }
+}
+
+#[cfg(test)]
+mod wave_hoist_tests {
+    use std::collections::BTreeSet;
+
+    use super::Lw;
+    use crate::gpu::dxbc::SigElement;
+    use crate::gpu::dxil::kernel::{self, Entry, KernelOptions};
+    use crate::gpu::dxil::validate;
+    use crate::gpu::rdna2::{self, encode};
+    use crate::gpu::recomp::{self, CsInterface, PsInterface, HEAP_FLAT, HEAP_WINDOWS};
+
+    #[test]
+    fn can_wave_hoist_allows_divergent_sgpr_compute_while_gating_gfx_half_and_gfx() {
+        let cs = CsInterface {
+            threads: [32, 1, 1],
+            user_sgprs: 4,
+            tid_components: 1,
+            ..Default::default()
+        };
+        let opts_heap = KernelOptions {
+            wave64: false,
+            split: false,
+            mem_windows: 4 | HEAP_WINDOWS | HEAP_FLAT,
+            sampler_base: 0,
+        };
+
+        // Compute shader with V_READFIRSTLANE_B32 (sets `gfx_sgpr_divergent = true`) + VGPR64
+        // GLOBAL_LOAD_DWORD and GLOBAL_STORE_DWORD.
+        let rfl_vgpr64: Vec<u8> = [
+            encode("V_READFIRSTLANE_B32", "ENC_VOP1", &[("VDST", 8), ("SRC0", 256)], None).unwrap(),
+            encode("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 4), ("SRC0", 130), ("VSRC1", 0)], None).unwrap(),
+            encode("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 5), ("SRC0", 8), ("VSRC1", 0)], None).unwrap(),
+            encode("GLOBAL_LOAD_DWORD", "ENC_FLAT_GLBL", &[("VDST", 2), ("ADDR", 4), ("SADDR", 0x7D)], None).unwrap(),
+            encode("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 4), ("DATA", 2), ("SADDR", 0x7D)], None).unwrap(),
+            encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap(),
+        ]
+        .concat();
+
+        // 1. Direct gate check on `Lw::can_wave_hoist_mem_handle()`.
+        let rfl_inst = rdna2::decode(&rfl_vgpr64, 0).expect("decode V_READFIRSTLANE_B32");
+        let leaders: BTreeSet<u64> = [0].into_iter().collect();
+        {
+            let _uh = recomp::emit::set_uniform_mem_handles_for_test(true);
+            let _wh = recomp::emit::set_wave_uniform_handles_for_test(true);
+            let mut lw = Lw::new(&[rfl_inst], &leaders, opts_heap, &Entry::Compute(cs.clone()));
+            assert!(lw.gfx_sgpr_divergent, "V_READFIRSTLANE_B32 must set gfx_sgpr_divergent");
+            assert!(
+                !lw.sgprs_uniform(),
+                "static sgprs_uniform() must remain false when gfx_sgpr_divergent is set"
+            );
+            assert!(
+                lw.can_wave_hoist_mem_handle(),
+                "can_wave_hoist_mem_handle() must allow dynamic wave hoisting despite gfx_sgpr_divergent"
+            );
+            lw.waterfall_seeds.insert(0, vec![(8, 0)]);
+            assert!(
+                lw.can_wave_hoist_mem_handle(),
+                "can_wave_hoist_mem_handle() must remain enabled under collapsed waterfall seeds"
+            );
+            let half_flag = lw.b(true);
+            lw.gfx_half = Some(half_flag);
+            assert!(
+                !lw.can_wave_hoist_mem_handle(),
+                "can_wave_hoist_mem_handle() must fail closed when gfx_half.is_some()"
+            );
+            lw.gfx_half = None;
+            lw.wave_uniform_handles = false;
+            assert!(
+                !lw.can_wave_hoist_mem_handle(),
+                "can_wave_hoist_mem_handle() must respect wave_uniform_handles=false"
+            );
+            lw.wave_uniform_handles = true;
+            lw.uniform_mem_handles = false;
+            assert!(
+                !lw.can_wave_hoist_mem_handle(),
+                "can_wave_hoist_mem_handle() must respect uniform_mem_handles=false"
+            );
+        }
+
+        // 2. Full compute translation with V_READFIRSTLANE_B32 + VGPR64 global ops:
+        //    wave_uniform_handles=1 emits WaveActiveAllEqual + WaveReadLaneFirst + uniform fast
+        //    path + nonUniform=true fallback (0 Handle phis); wave_uniform_handles=0 omits it.
+        let count_handles = |dis: &str| -> (usize, usize) {
+            let unif = dis
+                .lines()
+                .filter(|l| l.contains("@dx.op.createHandleFromHeap(") && l.contains("i1 false, i1 false)"))
+                .count();
+            let nonunif = dis
+                .lines()
+                .filter(|l| l.contains("@dx.op.createHandleFromHeap(") && l.contains("i1 false, i1 true)"))
+                .count();
+            (unif, nonunif)
+        };
+        let _uh = recomp::emit::set_uniform_mem_handles_for_test(true);
+        let k_on = {
+            let _wh = recomp::emit::set_wave_uniform_handles_for_test(true);
+            kernel::translate_compute(&rfl_vgpr64, opts_heap, &cs).expect("translate rfl vgpr64 on")
+        };
+        validate::validate(&k_on.dxil).expect("validate rfl vgpr64 on");
+        let k_off = {
+            let _wh = recomp::emit::set_wave_uniform_handles_for_test(false);
+            kernel::translate_compute(&rfl_vgpr64, opts_heap, &cs).expect("translate rfl vgpr64 off")
+        };
+        validate::validate(&k_off.dxil).expect("validate rfl vgpr64 off");
+
+        if recomp::dxc::location().is_ok() {
+            let dis_on = validate::disassemble(&k_on.dxil).expect("disasm on");
+            let (u_on, nu_on) = count_handles(&dis_on);
+            assert!(
+                dis_on.contains("@dx.op.waveActiveAllEqual."),
+                "rfl+vgpr64 with wave_uniform_handles=1 must emit waveActiveAllEqual:\n{dis_on}"
+            );
+            assert!(
+                dis_on.contains("@dx.op.waveReadLaneFirst."),
+                "rfl+vgpr64 with wave_uniform_handles=1 must emit waveReadLaneFirst:\n{dis_on}"
+            );
+            assert!(
+                u_on >= 2 && nu_on >= 2,
+                "rfl+vgpr64 must emit both uniform fast-path and nonUniform fallback handles (u={u_on}, nu={nu_on}):\n{dis_on}"
+            );
+            assert!(!dis_on.contains("phi %dx.types.Handle"), "must never phi %dx.types.Handle:\n{dis_on}");
+
+            let dis_off = validate::disassemble(&k_off.dxil).expect("disasm off");
+            let (u_off, nu_off) = count_handles(&dis_off);
+            assert!(
+                !dis_off.contains("@dx.op.waveActiveAllEqual."),
+                "wave_uniform_handles=0 must not emit waveActiveAllEqual:\n{dis_off}"
+            );
+            assert_eq!(u_off, 0, "wave_uniform_handles=0 must keep VGPR64 ops non-uniform:\n{dis_off}");
+            assert!(nu_off >= 2, "wave_uniform_handles=0 must emit non-uniform handles:\n{dis_off}");
+
+            // 3. Pixel stage must never wave-hoist handles even with wave_uniform_handles=1.
+            let sig = |name: &str, system_value: u32| SigElement {
+                name: name.into(),
+                index: 0,
+                system_value,
+                component_type: 3,
+                register: 0,
+                mask: 0xF,
+                rw_mask: 0xF,
+                stream: 0,
+            };
+            let ps_code: Vec<u8> = [
+                encode("V_MOV_B32", "ENC_VOP1", &[("VDST", 4), ("SRC0", 256)], None).unwrap(),
+                encode("V_MOV_B32", "ENC_VOP1", &[("VDST", 5), ("SRC0", 256)], None).unwrap(),
+                encode("GLOBAL_LOAD_DWORD", "ENC_FLAT_GLBL", &[("VDST", 2), ("ADDR", 4), ("SADDR", 0x7D)], None).unwrap(),
+                encode("EXP", "ENC_EXP", &[("TGT", 0), ("EN", 0xF), ("VSRC0", 2), ("VSRC1", 2), ("VSRC2", 2), ("VSRC3", 2), ("DONE", 1), ("VM", 1)], None).unwrap(),
+                encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap(),
+            ]
+            .concat();
+            let ps = PsInterface {
+                inputs: vec![sig("SV_Position", 1)],
+                outputs: vec![sig("SV_Target", 64)],
+                input_ena: 0x2,
+                attrs: None,
+            };
+            let opts_ps = KernelOptions {
+                wave64: true,
+                split: false,
+                mem_windows: 4 | HEAP_WINDOWS,
+                sampler_base: 0,
+            };
+            let _wh = recomp::emit::set_wave_uniform_handles_for_test(true);
+            let k_ps = kernel::translate_pixel(&ps_code, opts_ps, &ps).expect("translate ps");
+            let dis_ps = validate::disassemble(&k_ps.dxil).expect("disasm ps");
+            assert!(
+                !dis_ps.contains("@dx.op.waveActiveAllEqual."),
+                "Pixel stage must never wave-hoist memory handles:\n{dis_ps}"
+            );
         }
     }
 }

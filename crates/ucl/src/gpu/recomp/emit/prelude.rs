@@ -375,12 +375,13 @@ uint4 bvh_intersect(uint type, uint at, float tmax, float3 o, float3 d, float3 i
             float3 gmx = float3(bvh_grow_hi(mx.x, grow), bvh_grow_hi(mx.y, grow), bvh_grow_hi(mx.z, grow));
             float3 t1 = (gmn - o) * inv, t2 = (gmx - o) * inv;
             bool3 in_slab = and(o >= gmn, o <= gmx);
-            float3 lo = select(isinf(inv), select(in_slab, ninf, pinf), min(t1, t2));
-            float3 hi = select(isinf(inv), select(in_slab, pinf, ninf), max(t1, t2));
+            bool3 deg = or(or(isinf(inv), inv == 0.0f), or(isnan(t1), isnan(t2)));
+            float3 lo = select(deg, select(in_slab, ninf, pinf), min(t1, t2));
+            float3 hi = select(deg, select(in_slab, pinf, ninf), max(t1, t2));
             float a = max(max(lo.x, lo.y), lo.z);
             float b = min(min(hi.x, hi.y), hi.z);
             bool hit = and(and(valid, a <= b), and(b >= 0.0f, a <= tmax));
-            tn[k] = hit ? a : asfloat(0x7F800000u);
+            tn[k] = hit ? max(a, 0.0f) : asfloat(0x7F800000u);
             id[k] = hit ? child[k] : 0xFFFFFFFFu;
         }
         if (sort) {
@@ -1996,5 +1997,23 @@ mod opt_out_flag_tests {
         assert!(x64_compute_linearize_wanted());
         let _cl_off = set_x64_compute_linearize_for_test(false);
         assert!(!x64_compute_linearize_wanted());
+    }
+
+    #[test]
+    fn bvh_intersect_hlsl_matches_dxil_slab_nan_zero_inv_and_tn_clamp() {
+        let start = super::PRELUDE_MEM
+            .find("uint4 bvh_intersect(")
+            .expect("bvh_intersect in PRELUDE_MEM");
+        let rest = &super::PRELUDE_MEM[start..];
+        let end = rest.find("\n}\n").expect("bvh_intersect closing brace");
+        let body = &rest[..end + 2];
+        assert!(
+            body.contains("or(or(isinf(inv), inv == 0.0f), or(isnan(t1), isnan(t2)))"),
+            "HLSL bvh_intersect must guard inv == 0.0f and isnan(t1)/isnan(t2) alongside isinf(inv):\n{body}"
+        );
+        assert!(
+            body.contains("tn[k] = hit ? max(a, 0.0f) : asfloat(0x7F800000u);"),
+            "HLSL bvh_intersect must clamp tn[k] to max(a, 0.0f) to match DXIL:\n{body}"
+        );
     }
 }

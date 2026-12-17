@@ -202,6 +202,11 @@ pub struct FmtDesc {
     pub sign_bit: Value,
     pub normalized: Value,
     pub float_format: Value,
+    /// True when `info` is one of the 12 exact 32-bit raw pass-through formats
+    /// (`32`, `32_32`, `32_32_32`, `32_32_32_32` × `{UINT, SINT, FLOAT}`, `nb ∈ {4,8,12,16}`).
+    pub raw32: Value,
+    /// True when `info` is `8_8_8_8_UNORM` (format index 56, `nb == 4`).
+    pub rgba8_unorm: Value,
 }
 
 /// IEEE-754 `f32` bits of `2^-k / (2^k - 1)` for normalized effective bit-width
@@ -1034,13 +1039,30 @@ impl Lw {
     /// tail lowering using native `rawBufferStore.i16` when `native_16bit_store` is active
     /// and atomic RMW only for truly unaligned partial bytes).
     fn st_bytes(&mut self, a: Value, r: [Value; 4], n: Value) -> LResult<()> {
+        self.st_bytes_inner(a, r, n, false)
+    }
+    /// `FormatStore` byte-store entry point: `n` is `desc.nb ∈ {0, 1, 2, 4, 8, 12, 16}`
+    /// (bounded `<= 16` with no odd 5..15 sizes), enabling tighter aligned 4/8/12/16B fast paths.
+    fn st_bytes_format(&mut self, a: Value, r: [Value; 4], n: Value) -> LResult<()> {
+        self.st_bytes_inner(a, r, n, true)
+    }
+    fn st_bytes_inner(&mut self, a: Value, r: [Value; 4], n: Value, format_store: bool) -> LResult<()> {
         if self.s.m.const_u64(n) == Some(0) {
             return Ok(());
         }
         if self.native_16bit_store && self.s.m.const_u64(n) == Some(2) {
             return self.st_short_native(a, r[0]);
         }
-        self.st_bytes_rmw(a, r, n)
+        // Statically proven 4-byte alignment + 4/8/12/16-byte element size: emit a direct
+        // coalesced `rawBufferStore.i32`, completely bypassing `st_bytes_rmw` and the 15-block
+        // head/body/tail RMW CFG while permitting wave-uniform handle hoisting.
+        if let Some(k) = self.s.m.const_u64(n) {
+            if matches!(k, 4 | 8 | 12 | 16) && (self.s.m.known_zero_bits_i32(a, 8) & 3) == 3 {
+                self.mem_st_n(None, a, &r[..(k as usize / 4)]);
+                return Ok(());
+            }
+        }
+        self.st_bytes_rmw_with_mode(a, r, n, format_store)
     }
     fn st_part_on(&mut self, hoisted: Option<RawUav>, b: Value, m: Value, v: Value) {
         match hoisted {
@@ -1100,7 +1122,15 @@ impl Lw {
         self.bin(BinOp::LShr, word, s)
     }
 
-    fn st_whole_upto(&mut self, hoisted: Option<RawUav>, b: Value, r: [Value; 4], n: Value, max_dwords: usize) {
+    fn st_whole_upto(
+        &mut self,
+        hoisted: Option<RawUav>,
+        b: Value,
+        r: [Value; 4],
+        n: Value,
+        max_dwords: usize,
+        n_bounded_16: bool,
+    ) {
         let emit = |lw: &mut Lw, count: usize| match hoisted {
             Some(m) => lw.s.raw_store(m, b, &r[..count]),
             None => lw.mem_st_n(None, b, &r[..count]),
@@ -1124,8 +1154,15 @@ impl Lw {
             });
             return;
         }
-        let k_max = self.c((max_dwords * 4) as u32);
-        let n_clamped = self.umin(n, k_max);
+        let max_bytes = (max_dwords * 4) as u32;
+        let n_clamped = if (n_bounded_16 && max_dwords == 4)
+            || self.s.m.unsigned_range_i32(n, 8).1 <= max_bytes
+        {
+            n
+        } else {
+            let k_max = self.c(max_bytes);
+            self.umin(n, k_max)
+        };
         let from = self.cur();
         let arms: Vec<_> = (0..max_dwords).map(|_| self.block(None)).collect();
         let join = self.block(None);
@@ -1144,8 +1181,8 @@ impl Lw {
         self.s.m.set_block(join);
     }
 
-    fn st_whole(&mut self, hoisted: Option<RawUav>, b: Value, r: [Value; 4], n: Value) {
-        self.st_whole_upto(hoisted, b, r, n, 4);
+    fn st_whole(&mut self, hoisted: Option<RawUav>, b: Value, r: [Value; 4], n: Value, n_bounded_16: bool) {
+        self.st_whole_upto(hoisted, b, r, n, 4, n_bounded_16);
     }
 
     /// Lower non-`whole` byte stores (`n <= max_rem <= 16`) via race-free head / aligned-4B-body /
@@ -1168,6 +1205,7 @@ impl Lw {
         let a_kz = self.s.m.known_zero_bits_i32(a, 8);
         let n_kz = self.s.m.known_zero_bits_i32(n, 8);
         let start_a2_aligned = (a_kz & 1) == 1;
+        let start_a4_aligned = (a_kz & 3) == 3;
         let start_n_even = (n_kz & 1) == 1;
 
         if self.native_16bit_store {
@@ -1200,7 +1238,7 @@ impl Lw {
             }
 
             // 2. 2B head if `(cur & 2) != 0 && rem >= 2` -> aligns `cur` to 4B whenever `rem >= 4`.
-            if max_rem >= 2 {
+            if max_rem >= 2 && !start_a4_aligned {
                 let bit1 = self.andc(cur, 2);
                 let at2 = self.cmpc(Pred::Ne, bit1, 0);
                 let has2 = self.cmpc(Pred::UGe, rem, 2);
@@ -1221,7 +1259,7 @@ impl Lw {
                     off = self.sel(do_h2, off2, off);
                 }
             }
-        } else {
+        } else if !start_a4_aligned {
             // Unaligned 1..=3B head if `(cur & 3) != 0 && rem != 0` -> aligns `cur` to 4B whenever `rem > 0`.
             let mis = self.andc(cur, 3);
             let has_mis = self.cmpc(Pred::Ne, mis, 0);
@@ -1253,7 +1291,10 @@ impl Lw {
         }
 
         // 3. Aligned 4B body (`rem & !3` bytes at 4B-aligned `cur`; `off` is in `0..=3`!).
-        if max_rem >= 4 {
+        // Entered strictly on the `!whole` path (`(a & 3) != 0 || (n & 3) != 0`), so remaining
+        // aligned body dwords cannot exceed `(max_rem - 1) / 4` (0 for `max_rem <= 4`, at most 3).
+        let body_max_dwords = ((max_rem.saturating_sub(1)) / 4).min(3) as usize;
+        if body_max_dwords > 0 {
             let body_bytes = self.andc(rem, !3);
             let has_body = self.cmpc(Pred::Ne, body_bytes, 0);
             if self.s.m.const_u64(has_body) != Some(0) {
@@ -1273,8 +1314,7 @@ impl Lw {
                         self.sel(sz, r[i], lo)
                     };
                 }
-                let max_dwords = (max_rem / 4).min(4) as usize;
-                self.st_whole_upto(hoisted, cur, body_vals, body_bytes, max_dwords);
+                self.st_whole_upto(hoisted, cur, body_vals, body_bytes, body_max_dwords, false);
                 let cur_b = self.add(cur, body_bytes);
                 let rem_b = self.andc(rem, 3);
                 let off_b = self.add(off, body_bytes);
@@ -1338,12 +1378,22 @@ impl Lw {
         Ok(())
     }
 
-    fn st_bytes_rmw_body(&mut self, hoisted: Option<RawUav>, a: Value, r: [Value; 4], n: Value) -> LResult<()> {
+    fn st_bytes_rmw_body(
+        &mut self,
+        hoisted: Option<RawUav>,
+        a: Value,
+        r: [Value; 4],
+        n: Value,
+        format_store: bool,
+    ) -> LResult<()> {
         if self.s.m.const_u64(n) == Some(0) {
             return Ok(());
         }
         let max_rem = self.s.m.const_u64(n).map(|k| (k as u32).min(16)).unwrap_or(16);
-        let n_clamped = if self.s.m.const_u64(n).is_some_and(|k| k <= 16) {
+        let n_bounded_16 = format_store
+            || self.s.m.const_u64(n).is_some_and(|k| k <= 16)
+            || self.s.m.unsigned_range_i32(n, 8).1 <= 16;
+        let n_clamped = if n_bounded_16 {
             n
         } else {
             let k16 = self.c(16);
@@ -1361,7 +1411,8 @@ impl Lw {
         }
         let a_kz = self.s.m.known_zero_bits_i32(a, 8);
         let n_kz = self.s.m.known_zero_bits_i32(n_clamped, 8);
-        let sz = if (a_kz & 3) == 3 {
+        let a4_aligned = (a_kz & 3) == 3;
+        let sz = if a4_aligned {
             self.b(true)
         } else {
             let a3 = self.andc(a, 3);
@@ -1374,11 +1425,14 @@ impl Lw {
             self.cmpc(Pred::Eq, n3, 0)
         };
         let whole = self.land(sz, nz3);
+        // On a 4B-aligned `FormatStore` (`n ∈ {0,1,2,4,8,12,16}`), `!whole` implies `n ∈ {1,2}`,
+        // collapsing the fallback CFG down to 1B/2B without any 4B head/body machinery.
+        let non_whole_max_rem = if format_store && a4_aligned { max_rem.min(2) } else { max_rem };
         let emit_non_whole = |lw: &mut Lw| -> LResult<()> {
             // When `native_16bit_store` is active, short-circuit 2-byte-aligned 2B stores
             // (`(a & 1) == 0 && n == 2`, common in dynamic `FormatStore`) directly to a single
             // `rawBufferStore.i16` before entering the 15-block head/body/tail RMW CFG.
-            if lw.native_16bit_store && max_rem >= 2 {
+            if lw.native_16bit_store && non_whole_max_rem >= 2 {
                 let a2_aligned = if (a_kz & 1) == 1 {
                     lw.b(true)
                 } else {
@@ -1387,6 +1441,7 @@ impl Lw {
                 };
                 let is_n2 = lw.cmpc(Pred::Eq, n_clamped, 2);
                 let fast_i16 = lw.land(a2_aligned, is_n2);
+                let slow_max_rem = if format_store && a4_aligned { 1 } else { non_whole_max_rem };
                 match lw.s.m.const_u64(fast_i16) {
                     Some(1) => {
                         lw.raw_store_i16_on(hoisted, a, r[0]);
@@ -1405,7 +1460,7 @@ impl Lw {
                         lw.raw_store_i16_on(hoisted, a, r[0]);
                         lw.s.m.br(join);
                         lw.s.m.set_block(slow);
-                        lw.st_bytes_head_body_tail(hoisted, a, r, n_clamped, max_rem)?;
+                        lw.st_bytes_head_body_tail(hoisted, a, r, n_clamped, slow_max_rem)?;
                         lw.s.m.br(join);
                         lw.ssa.seal_region_join(join, from, from, Vec::new());
                         lw.s.m.set_block(join);
@@ -1413,11 +1468,11 @@ impl Lw {
                     }
                 }
             }
-            lw.st_bytes_head_body_tail(hoisted, a, r, n_clamped, max_rem)
+            lw.st_bytes_head_body_tail(hoisted, a, r, n_clamped, non_whole_max_rem)
         };
         match self.s.m.const_u64(whole) {
             Some(1) => {
-                self.st_whole(hoisted, a, r, n_clamped);
+                self.st_whole(hoisted, a, r, n_clamped, n_bounded_16);
                 Ok(())
             }
             Some(0) => emit_non_whole(self),
@@ -1430,7 +1485,7 @@ impl Lw {
                 self.seal(then);
                 self.seal(els);
                 self.s.m.set_block(then);
-                self.st_whole(hoisted, a, r, n_clamped);
+                self.st_whole(hoisted, a, r, n_clamped, n_bounded_16);
                 self.s.m.br(join);
                 self.s.m.set_block(els);
                 emit_non_whole(self)?;
@@ -1442,7 +1497,12 @@ impl Lw {
         }
     }
 
+    #[cfg(test)]
     fn st_bytes_rmw(&mut self, a: Value, r: [Value; 4], n: Value) -> LResult<()> {
+        self.st_bytes_rmw_with_mode(a, r, n, false)
+    }
+
+    fn st_bytes_rmw_with_mode(&mut self, a: Value, r: [Value; 4], n: Value, format_store: bool) -> LResult<()> {
         // Hoist one window check + UAV handle across the whole/part body whenever `with_mem_void`
         // emits a single arm (heap windows, single root window, or compile-time-constant window).
         // `VAR_WIN` is fixed for the access's 4 GiB UMA window (matching `mem_st_n` and `ld_raw`).
@@ -1457,11 +1517,11 @@ impl Lw {
         if hoist {
             let mut res = Ok(());
             self.with_mem_void_opt(None, false, &mut |lw, m| {
-                res = lw.st_bytes_rmw_body(Some(m), a, r, n);
+                res = lw.st_bytes_rmw_body(Some(m), a, r, n, format_store);
             });
             res
         } else {
-            self.st_bytes_rmw_body(None, a, r, n)
+            self.st_bytes_rmw_body(None, a, r, n, format_store)
         }
     }
 
@@ -1653,7 +1713,23 @@ impl Lw {
             let float_format = lw.cmpc(Pred::Eq, ty, 6);
             let nb = lw.fmt_bytes(info);
             let has = lw.nz(n);
-            FmtDesc { info, n, ty, isint, nb, has, sign_bit, normalized, float_format }
+            let w0 = lw.lshrc(info, 8);
+            let w0 = lw.andc(w0, 63);
+            let raw32 = lw.cmpc(Pred::Eq, w0, 32);
+            let rgba8_unorm = lw.cmpc(Pred::Eq, info, buf_format_info(56));
+            FmtDesc {
+                info,
+                n,
+                ty,
+                isint,
+                nb,
+                has,
+                sign_bit,
+                normalized,
+                float_format,
+                raw32,
+                rgba8_unorm,
+            }
         });
         self.fmt_desc_cache.insert(key, desc);
         desc
@@ -2099,6 +2175,99 @@ impl Lw {
             off = self.add(off, wa);
         }
         r
+    }
+
+    /// Direct 4-byte `8_8_8_8_UNORM` packer (bit-identical to `fmt_pack(v, buf_format_info(56))`,
+    /// deduplicating identical SSA channel values with zero `legacyF32ToF16` or bit-spill ops).
+    fn fmt_pack_rgba8_unorm(&mut self, v: [Value; 4]) -> Value {
+        let z = self.c(0);
+        let f255 = self.fc(255.0);
+        let mut enc = [z; 4];
+        for c in 0..4usize {
+            let vc = v[c];
+            if self.s.m.const_u64(vc) == Some(0) {
+                continue;
+            }
+            if let Some(prev) = (0..c).find(|&p| v[p] == vc) {
+                enc[c] = enc[prev];
+                continue;
+            }
+            let f = self.f(vc);
+            let sat = self.un(super::ops_core::op::SATURATE, f);
+            let scaled = self.fmul(sat, f255);
+            let rounded = self.un(super::ops_core::op::ROUND_NE, scaled);
+            let u = self.ftoui(rounded);
+            enc[c] = self.andc(u, 0xFF);
+        }
+        let mut acc = enc[0];
+        for c in 1..4usize {
+            if self.s.m.const_u64(enc[c]) != Some(0) {
+                let sh = self.shlc(enc[c], (8 * c) as u32);
+                acc = self.or(acc, sh);
+            }
+        }
+        acc
+    }
+
+    /// Fast-path format packing for `FormatStore`:
+    /// - `desc.raw32` (`32*`, `32_32*`, `32_32_32*`, `32_32_32_32*` `{UINT, SINT, FLOAT}`):
+    ///   zero conversion, returns `v` directly (`nb ∈ {4, 8, 12, 16}`).
+    /// - `desc.rgba8_unorm` (`8_8_8_8_UNORM`, `nb == 4`): direct 4-byte UNORM packer.
+    /// - Fallback: single general `fmt_pack(v, desc.info)` instance (pure SSA, empty var log).
+    fn fmt_pack_fast(&mut self, v: [Value; 4], desc: &FmtDesc) -> [Value; 4] {
+        let z = self.c(0);
+        if self.s.m.const_u64(desc.raw32) == Some(1) {
+            return v;
+        }
+        if self.s.m.const_u64(desc.rgba8_unorm) == Some(1) {
+            return [self.fmt_pack_rgba8_unorm(v), z, z, z];
+        }
+        if self.s.m.const_u64(desc.raw32) == Some(0)
+            && self.s.m.const_u64(desc.rgba8_unorm) == Some(0)
+        {
+            return self.fmt_pack(v, desc.info);
+        }
+        let from = self.cur();
+        let b_rgba_check = self.block(None);
+        let b_rgba = self.block(None);
+        let b_gen = self.block(None);
+        let join = self.block(None);
+
+        self.cond_br(desc.raw32, join, b_rgba_check);
+        self.seal(b_rgba_check);
+
+        self.s.m.set_block(b_rgba_check);
+        self.cond_br(desc.rgba8_unorm, b_rgba, b_gen);
+        self.seal(b_rgba);
+        self.seal(b_gen);
+
+        self.s.m.set_block(b_rgba);
+        let rgba0 = self.fmt_pack_rgba8_unorm(v);
+        let rgba_vals = [rgba0, z, z, z];
+        let b_rgba_end = self.cur();
+        self.s.m.br(join);
+
+        self.s.m.set_block(b_gen);
+        let gen_vals = self.fmt_pack(v, desc.info);
+        let b_gen_end = self.cur();
+        self.s.m.br(join);
+
+        self.ssa.seal_region_join(join, from, from, Vec::new());
+        self.s.m.set_block(join);
+        let i32 = self.s.m.i32();
+        let mut out = [z; 4];
+        for j in 0..4usize {
+            if v[j] == rgba_vals[j] && v[j] == gen_vals[j] {
+                out[j] = v[j];
+            } else {
+                let phi = self.s.m.phi(i32);
+                self.s.m.add_incoming(phi, v[j], from);
+                self.s.m.add_incoming(phi, rgba_vals[j], b_rgba_end);
+                self.s.m.add_incoming(phi, gen_vals[j], b_gen_end);
+                out[j] = phi;
+            }
+        }
+        out
     }
 
     // ------------------------------------------------------------ d16
@@ -2736,8 +2905,8 @@ impl Lw {
                 };
                 let c = self.land(act, ok);
                 self.guarded(c, &mut |lw| {
-                    let packed = lw.fmt_pack(vals, info);
-                    lw.st_bytes(a, packed, nb)
+                    let packed = lw.fmt_pack_fast(vals, &desc);
+                    lw.st_bytes_format(a, packed, nb)
                 })
             }
         }
@@ -5804,6 +5973,214 @@ mod norm_decode_tests {
                     "Tier-2 static range bound must need ZERO wave intrinsics:\n{dis}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn format_store_aligned_fast_path_and_misaligned_fallback_parity() {
+        use super::super::kernel::{self, KernelOptions};
+        use super::super::validate;
+        use crate::gpu::rdna2::encode;
+        use crate::gpu::recomp::{self, runner, CsInterface, HEAP_FLAT, HEAP_WINDOWS, KERNEL_SGPRS};
+
+        let ins = |n: &str, e: &str, f: &[(&str, u64)]| encode(n, e, f, None).unwrap();
+        let cs = CsInterface {
+            threads: [32, 1, 1],
+            user_sgprs: 8,
+            tid_components: 1,
+            ..Default::default()
+        };
+        let opts_heap = KernelOptions {
+            wave64: false,
+            split: false,
+            mem_windows: 4 | HEAP_WINDOWS | HEAP_FLAT,
+            sampler_base: 0,
+        };
+        let opts_1win = KernelOptions {
+            wave64: false,
+            split: false,
+            mem_windows: 1,
+            sampler_base: 0,
+        };
+
+        // 1. Statically 4B-aligned MTBUF `FormatStore` for 4/8/12/16B raw32 + `8_8_8_8_UNORM`:
+        //    `d0 = 0`, `stride = 0`, `d2 = 512`, `v1 = v0 << 4` (16B aligned) -> direct
+        //    `rawBufferStore.i32` with 0 atomics, 0 `legacyF32ToF16`, and 0 `switch`!
+        for &(fmt, mask, label) in &[
+            (22u64, 1u8, "32_FLOAT"),
+            (64, 3, "32_32_FLOAT"),
+            (74, 7, "32_32_32_FLOAT"),
+            (77, 15, "32_32_32_32_FLOAT"),
+            (56, 1, "8_8_8_8_UNORM"),
+        ] {
+            let aligned_mtbuf: Vec<u8> = [
+                ins("S_MOV_B32", "ENC_SOP1", &[("SDST", 0), ("SSRC0", 128)]),
+                ins("S_MOV_B32", "ENC_SOP1", &[("SDST", 1), ("SSRC0", 128)]),
+                encode("S_MOV_B32", "ENC_SOP1", &[("SDST", 2), ("SSRC0", 255)], Some(512)).unwrap(),
+                ins("S_MOV_B32", "ENC_SOP1", &[("SDST", 3), ("SSRC0", 128)]),
+                ins("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 1), ("SRC0", 132), ("VSRC1", 0)]), // tid * 16
+                ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 2), ("SRC0", 242)]), // 1.0f
+                ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 3), ("SRC0", 240)]), // 0.5f
+                ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 4), ("SRC0", 128)]), // 0.0f
+                ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 5), ("SRC0", 242)]), // 1.0f
+                ins(
+                    "TBUFFER_STORE_FORMAT_XYZW",
+                    "ENC_MTBUF",
+                    &[
+                        ("VDATA", 2),
+                        ("VADDR", 1),
+                        ("SRSRC", 0),
+                        ("SOFFSET", 128),
+                        ("OFFEN", 1),
+                        ("FORMAT", fmt),
+                    ],
+                ),
+                ins("S_ENDPGM", "ENC_SOPP", &[]),
+            ]
+            .concat();
+            let k = kernel::translate_compute(&aligned_mtbuf, opts_heap, &cs).expect(label);
+            validate::validate(&k.dxil).expect(label);
+            if recomp::dxc::location().is_ok() {
+                let dis = validate::disassemble(&k.dxil).expect(label);
+                let pat = format!("i8 {mask}, i32 4)");
+                assert!(
+                    dis.contains(&pat),
+                    "{label}: statically aligned FormatStore must emit direct rawBufferStore mask {mask}:\n{dis}"
+                );
+                assert!(
+                    !dis.contains("@dx.op.atomicBinOp."),
+                    "{label}: statically aligned FormatStore must emit 0 atomics:\n{dis}"
+                );
+                assert!(
+                    !dis.contains("@dx.op.legacyF32ToF16("),
+                    "{label}: raw32/rgba8_unorm fast path must emit 0 legacyF32ToF16:\n{dis}"
+                );
+                assert!(
+                    !dis.contains("switch i32 "),
+                    "{label}: statically aligned constant-width FormatStore must emit 0 switches:\n{dis}"
+                );
+            }
+        }
+
+        // 2. Runtime-unaligned vs aligned `TBUFFER_STORE_FORMAT_XYZW` (4B/8B/16B) and dynamic
+        //    `BUFFER_STORE_FORMAT_XYZW` (`raw32` + `8_8_8_8_UNORM` + fallback `16_16_16_16_FLOAT`):
+        //    byte offset `v1 = v0 * 24 + s4` (`s4 ∈ 0..4` tests aligned AND misaligned runtime paths!)
+        //    with `s2 = 24 * 16` so lanes 16..31 are OOB and must preserve sentinel bytes.
+        let build_dyn_fmt = |mtbuf_fmt: Option<u64>| -> Vec<u8> {
+            let store = match mtbuf_fmt {
+                Some(fmt) => ins(
+                    "TBUFFER_STORE_FORMAT_XYZW",
+                    "ENC_MTBUF",
+                    &[
+                        ("VDATA", 2),
+                        ("VADDR", 1),
+                        ("SRSRC", 0),
+                        ("SOFFSET", 128),
+                        ("OFFEN", 1),
+                        ("FORMAT", fmt),
+                    ],
+                ),
+                None => ins(
+                    "BUFFER_STORE_FORMAT_XYZW",
+                    "ENC_MUBUF",
+                    &[("VDATA", 2), ("VADDR", 1), ("SRSRC", 0), ("SOFFSET", 128), ("OFFEN", 1)],
+                ),
+            };
+            [
+                // v1 = tid * 24 + s4
+                encode("V_MUL_LO_U32", "ENC_VOP3", &[("VDST", 1), ("SRC0", 256), ("SRC1", 128 + 24)], None).unwrap(),
+                ins("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 1), ("SRC0", 4), ("VSRC1", 1)]),
+                // Load 4 distinct payload dwords per lane from mem[256 + tid*4 .. +3]
+                ins("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 6), ("SRC0", 132), ("VSRC1", 0)]),
+                encode("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 6), ("SRC0", 255), ("VSRC1", 6)], Some(256 * 4)).unwrap(),
+                ins("V_MOV_B32", "ENC_VOP1", &[("VDST", 7), ("SRC0", 128)]),
+                ins("GLOBAL_LOAD_DWORDX4", "ENC_FLAT_GLBL", &[("VDST", 2), ("ADDR", 6), ("SADDR", 125)]),
+                store,
+                ins("S_ENDPGM", "ENC_SOPP", &[]),
+            ]
+            .concat()
+        };
+
+        let k_mt_32x4 = kernel::translate_compute(&build_dyn_fmt(Some(77)), opts_1win, &cs).expect("mt 32x4");
+        let k_mt_rgba8 = kernel::translate_compute(&build_dyn_fmt(Some(56)), opts_1win, &cs).expect("mt rgba8");
+        let k_mubuf_dyn = kernel::translate_compute(&build_dyn_fmt(None), opts_1win, &cs).expect("mubuf dyn");
+        validate::validate(&k_mt_32x4.dxil).expect("validate mt 32x4");
+        validate::validate(&k_mt_rgba8.dxil).expect("validate mt rgba8");
+        validate::validate(&k_mubuf_dyn.dxil).expect("validate mubuf dyn");
+
+        if recomp::dxc::location().is_ok() {
+            let dis_mt = validate::disassemble(&k_mt_32x4.dxil).expect("disasm mt 32x4");
+            assert!(
+                dis_mt.contains("i8 15, i32 4)") && dis_mt.contains("@dx.op.atomicBinOp."),
+                "unaligned-possible MTBUF 32x4 must emit direct aligned store + atomic RMW fallback:\n{dis_mt}"
+            );
+            let dis_r8 = validate::disassemble(&k_mt_rgba8.dxil).expect("disasm mt rgba8");
+            assert!(
+                !dis_r8.contains("@dx.op.legacyF32ToF16(") && dis_r8.contains("i8 1, i32 4)"),
+                "MTBUF 8_8_8_8_UNORM must bypass general fmt_pack and emit 4B fast store:\n{dis_r8}"
+            );
+        }
+
+        if runner::wave32_supported() != Ok(true) {
+            return runner::skip_test("no wave32");
+        }
+
+        let mut init_mem = vec![0xDEAD_BEEFu32; 512];
+        for lane in 0..32usize {
+            let v: [f32; 4] = [
+                (lane as f32) / 31.0,
+                1.0 - (lane as f32) / 31.0,
+                0.5,
+                if lane & 1 == 0 { 0.0 } else { 1.0 },
+            ];
+            for c in 0..4usize {
+                init_mem[256 + lane * 4 + c] = v[c].to_bits();
+            }
+        }
+        let init_bytes: Vec<u8> = init_mem[..256].iter().flat_map(|w| w.to_le_bytes()).collect();
+        let pack_unorm8 = |f: f32| -> u8 { (f.clamp(0.0, 1.0) * 255.0).round_ties_even() as u8 };
+
+        // Verify both aligned (off=0) and misaligned (off=1, 2, 3) stores + OOB clamping (lanes >= 16).
+        for off in 0..4u32 {
+            let mut io = [0u32; KERNEL_SGPRS];
+            io[0] = 0;
+            io[1] = 0; // stride = 0 (raw byte bounds check: off + nb <= d2)
+            io[2] = 24 * 16; // lanes 0..15 in-bounds, lanes 16..31 OOB
+            io[4] = off;
+
+            // 2a. MTBUF 32_32_32_32_FLOAT (16B) vs dynamic MUBUF fmt=77
+            io[3] = 4 | (5 << 3) | (6 << 6) | (7 << 9) | (77 << 12);
+            let out_mt = runner::dispatch(&k_mt_32x4.dxil, [1, 1, 1], &io, &init_mem).unwrap();
+            let out_dyn = runner::dispatch(&k_mubuf_dyn.dxil, [1, 1, 1], &io, &init_mem).unwrap();
+            let got_mt: Vec<u8> = out_mt[..256].iter().flat_map(|w| w.to_le_bytes()).collect();
+            let got_dyn: Vec<u8> = out_dyn[..256].iter().flat_map(|w| w.to_le_bytes()).collect();
+            let mut want = init_bytes.clone();
+            for lane in 0..16usize {
+                let pos = lane * 24 + off as usize;
+                for c in 0..4usize {
+                    want[pos + c * 4..pos + c * 4 + 4]
+                        .copy_from_slice(&init_mem[256 + lane * 4 + c].to_le_bytes());
+                }
+            }
+            assert_eq!(got_mt, want, "MTBUF 32x4 mismatch at off={off}");
+            assert_eq!(got_dyn, want, "dynamic MUBUF raw32 (fmt=77) mismatch at off={off}");
+
+            // 2b. MTBUF 8_8_8_8_UNORM (4B) vs dynamic MUBUF fmt=56
+            io[3] = 4 | (5 << 3) | (6 << 6) | (7 << 9) | (56 << 12);
+            let out_r8_mt = runner::dispatch(&k_mt_rgba8.dxil, [1, 1, 1], &io, &init_mem).unwrap();
+            let out_r8_dyn = runner::dispatch(&k_mubuf_dyn.dxil, [1, 1, 1], &io, &init_mem).unwrap();
+            let got_r8_mt: Vec<u8> = out_r8_mt[..256].iter().flat_map(|w| w.to_le_bytes()).collect();
+            let got_r8_dyn: Vec<u8> = out_r8_dyn[..256].iter().flat_map(|w| w.to_le_bytes()).collect();
+            let mut want_r8 = init_bytes.clone();
+            for lane in 0..16usize {
+                let pos = lane * 24 + off as usize;
+                for c in 0..4usize {
+                    let f = f32::from_bits(init_mem[256 + lane * 4 + c]);
+                    want_r8[pos + c] = pack_unorm8(f);
+                }
+            }
+            assert_eq!(got_r8_mt, want_r8, "MTBUF 8_8_8_8_UNORM mismatch at off={off}");
+            assert_eq!(got_r8_dyn, want_r8, "dynamic MUBUF 8_8_8_8_UNORM mismatch at off={off}");
         }
     }
 }

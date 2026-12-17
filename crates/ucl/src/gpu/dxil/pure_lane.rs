@@ -363,10 +363,12 @@ fn per_lane_mask_src_code(d: &Decoded) -> Option<u64> {
 }
 
 /// Non-EXEC SGPR register bits read as a per-lane mask (omitted by `x64_masks::uses`).
+/// RDNA2 64-bit mask reads (`code64`) consume the consecutive pair `(r, r + 1)` even when `r`
+/// is odd (excluding `NULL` = 125 and never polluting `SCC` bit 125 for `M0` = 124).
 fn per_lane_mask_read_bits(d: &Decoded) -> u128 {
     match per_lane_mask_src_code(d) {
-        Some(r) if r <= 126 && r != 125 && r % 2 == 0 => 3u128 << r,
-        Some(r) if r <= 127 && r != 125 => 1u128 << r,
+        Some(r) if r <= 126 && r != 125 => (3u128 << r) & !SCC,
+        Some(127) => 1u128 << 127,
         _ => 0,
     }
 }
@@ -384,7 +386,22 @@ pub(super) fn scc_reads_writes(d: &Decoded) -> (bool, bool) {
                 w = true;
             }
         }
-        if o.input && o.field.and_then(|f| field(d, f)) == Some(253) {
+        if o.input
+            && !(d.variant == Variant::Sdwa && matches!(o.field, Some("SRC0" | "VSRC1")))
+            && o.field.and_then(|f| field(d, f)) == Some(253)
+        {
+            r = true;
+        }
+    }
+    if d.variant == Variant::Sdwa {
+        if let Some(e) = crate::gpu::recomp::emit::ext_encoding(d) {
+            let fv = |name: &str| rdna2::field_value(e, &d.words, name).unwrap_or(0);
+            if (fv("S0") == 1 && fv("VSRC0") == 253)
+                || (e.field("VSRC1").is_some() && fv("S1") == 1 && fv("VSRC1") == 253)
+            {
+                r = true;
+            }
+        } else {
             r = true;
         }
     }
@@ -2278,5 +2295,128 @@ mod tests {
                 "pure_lane W3 must match split-wave64 bit-for-bit for s0={s0}, s1={s1}, s2={s2}"
             );
         }
+    }
+
+    #[test]
+    fn sdwa_src_scc_and_odd_src2_mask_read_bits_are_exact() {
+        // 1. SDWA `S0=1, VSRC0=253` (VOP1) and `S0/S1=1, VSRC0/VSRC1=253` (VOP2) must mark SCC read.
+        let vop1_s0_scc = rdna2::decode(
+            &rdna2::encode(
+                "V_MOV_B32",
+                "VOP1_VOP_SDWA",
+                &[("VDST", 1), ("SRC0", 0xF9), ("VSRC0", 253), ("S0", 1), ("SRC0_SEL", 6), ("DST_SEL", 6)],
+                None,
+            )
+            .unwrap(),
+            0,
+        )
+        .unwrap();
+        assert_eq!(vop1_s0_scc.variant, Variant::Sdwa);
+        assert!(scc_reads_writes(&vop1_s0_scc).0, "VOP1 SDWA S0=1 VSRC0=253 must read SCC");
+        assert_ne!(inst_sgpr_scc_rw(&vop1_s0_scc).0 & SCC, 0);
+
+        let vop2_s1_scc = rdna2::decode(
+            &rdna2::encode(
+                "V_ADD_NC_U32",
+                "VOP2_VOP_SDWA",
+                &[
+                    ("VDST", 2),
+                    ("SRC0", 0xF9),
+                    ("VSRC0", 0),
+                    ("VSRC1", 253),
+                    ("S1", 1),
+                    ("SRC0_SEL", 6),
+                    ("SRC1_SEL", 6),
+                    ("DST_SEL", 6),
+                ],
+                None,
+            )
+            .unwrap(),
+            0,
+        )
+        .unwrap();
+        assert_eq!(vop2_s1_scc.variant, Variant::Sdwa);
+        assert!(scc_reads_writes(&vop2_s1_scc).0, "VOP2 SDWA S1=1 VSRC1=253 must read SCC");
+        assert_ne!(inst_sgpr_scc_rw(&vop2_s1_scc).0 & SCC, 0);
+
+        let vop2_s0_scc = rdna2::decode(
+            &rdna2::encode(
+                "V_ADD_NC_U32",
+                "VOP2_VOP_SDWA",
+                &[
+                    ("VDST", 2),
+                    ("SRC0", 0xF9),
+                    ("VSRC0", 253),
+                    ("S0", 1),
+                    ("VSRC1", 3),
+                    ("SRC0_SEL", 6),
+                    ("SRC1_SEL", 6),
+                    ("DST_SEL", 6),
+                ],
+                None,
+            )
+            .unwrap(),
+            0,
+        )
+        .unwrap();
+        assert!(scc_reads_writes(&vop2_s0_scc).0, "VOP2 SDWA S0=1 VSRC0=253 must read SCC");
+        assert_ne!(inst_sgpr_scc_rw(&vop2_s0_scc).0 & SCC, 0);
+
+        // Contrast: SDWA with S0=0, VSRC0=253 and S1=0, VSRC1=253 reads VGPR v253, NOT SCC.
+        let vop2_vgpr253 = rdna2::decode(
+            &rdna2::encode(
+                "V_ADD_NC_U32",
+                "VOP2_VOP_SDWA",
+                &[
+                    ("VDST", 2),
+                    ("SRC0", 0xF9),
+                    ("VSRC0", 253),
+                    ("VSRC1", 253),
+                    ("SRC0_SEL", 6),
+                    ("SRC1_SEL", 6),
+                    ("DST_SEL", 6),
+                ],
+                None,
+            )
+            .unwrap(),
+            0,
+        )
+        .unwrap();
+        assert!(!scc_reads_writes(&vop2_vgpr253).0, "SDWA VGPR v253 (S0=0, S1=0) must not read SCC");
+        assert_eq!(inst_sgpr_scc_rw(&vop2_vgpr253).0 & SCC, 0);
+
+        // 2. Odd SRC2 per-lane mask read must cover the full 2-SGPR pair `3u128 << code`.
+        let cnd_odd = rdna2::decode(
+            &rdna2::encode("V_CNDMASK_B32", "ENC_VOP3", &[("VDST", 2), ("SRC0", 256), ("SRC1", 257), ("SRC2", 3)], None).unwrap(),
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            per_lane_mask_read_bits(&cnd_odd),
+            3u128 << 3,
+            "odd SRC2=3 must mark both s3 and s4"
+        );
+        let cnd_m0 = rdna2::decode(
+            &rdna2::encode("V_CNDMASK_B32", "ENC_VOP3", &[("VDST", 2), ("SRC0", 256), ("SRC1", 257), ("SRC2", 124)], None).unwrap(),
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            per_lane_mask_read_bits(&cnd_m0),
+            1u128 << 124,
+            "SRC2=124 (M0) must not pollute SCC bit 125"
+        );
+        let cnd_null = rdna2::decode(
+            &rdna2::encode("V_CNDMASK_B32", "ENC_VOP3", &[("VDST", 2), ("SRC0", 256), ("SRC1", 257), ("SRC2", 125)], None).unwrap(),
+            0,
+        )
+        .unwrap();
+        assert_eq!(per_lane_mask_read_bits(&cnd_null), 0, "SRC2=125 (NULL) reads no SGPR");
+        let cnd_exec_hi = rdna2::decode(
+            &rdna2::encode("V_CNDMASK_B32", "ENC_VOP3", &[("VDST", 2), ("SRC0", 256), ("SRC1", 257), ("SRC2", 127)], None).unwrap(),
+            0,
+        )
+        .unwrap();
+        assert_eq!(per_lane_mask_read_bits(&cnd_exec_hi), 1u128 << 127, "SRC2=127 reads EXEC_HI");
     }
 }
