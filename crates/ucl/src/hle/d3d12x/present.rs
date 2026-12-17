@@ -1944,11 +1944,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
     match msg {
         WM_CLOSE => {
-            crate::xlog_info!("UCL window closed – ending the game process");
-            super::pso_async::maybe_drain_for_warm_cutoff();
-            crate::report::write_final(None);
-            crate::log::flush();
-            windows::Win32::System::Threading::ExitProcess(0);
+            if let Some(_exit_owner) = super::pso_async::finish_for_shutdown(
+                "wm_close",
+                || crate::xlog_info!("UCL window closed – ending the game process"),
+                || {},
+            ) {
+                windows::Win32::System::Threading::ExitProcess(0);
+            }
+            LRESULT(0)
         }
         WM_DESTROY => {
             PostQuitMessage(0);

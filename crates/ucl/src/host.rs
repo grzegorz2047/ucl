@@ -755,24 +755,26 @@ pub fn host_main(boot_path: &Path) -> i32 {
     if let Some(secs) = std::env::var("UCL_RUN_SECONDS").ok().and_then(|v| v.parse::<u64>().ok()) {
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_secs(secs));
-            // Emit the pre-drain gameplay boundary BEFORE `maybe_drain_for_warm_cutoff()` so
-            // harnesses can separate steady gameplay metrics from shutdown drain duration.
-            let (pre_shown, pre_presented) = crate::hle::d3d12x::present::counters();
-            crate::xlog_info!(
-                "D3D12.X: warm cutoff reached (t={secs} s, frames={pre_shown}, presents={pre_presented})"
-            );
             // (before anything the title still needs is shut down)
-            crate::hle::d3d12x::pso_async::maybe_drain_for_warm_cutoff();
-            crate::hle::d3d12x::gpu_history::wait_for_report();
-            let (shown, presented) = crate::hle::d3d12x::present::counters();
-            crate::xlog_info!("UCL_RUN_SECONDS: {secs} s – ending the title ({shown} frames shown, {presented} PresentX calls)");
-            crate::report::write_final(None);
-            crate::ram_telemetry::flush_final("run_seconds");
-            crate::gpu::recomp::pso::log_final_telemetry();
-            crate::log::flush();
-            crate::hle::d3d12x::pso_async::shutdown_used();
-            crate::hle::d3d12x::real::shutdown_indirect_split_records(std::time::Duration::from_millis(500));
-            crate::hle::d3d12x::real::end_title(0);
+            if let Some(_exit_owner) = crate::hle::d3d12x::pso_async::finish_for_shutdown(
+                "run_seconds",
+                || {
+                    // Emit the pre-drain gameplay boundary BEFORE warm cutoff activates so
+                    // harnesses can separate steady gameplay metrics from shutdown drain duration.
+                    let (pre_shown, pre_presented) = crate::hle::d3d12x::present::counters();
+                    crate::xlog_info!(
+                        "D3D12.X: warm cutoff reached (t={secs} s, frames={pre_shown}, presents={pre_presented})"
+                    );
+                },
+                || {
+                    let (shown, presented) = crate::hle::d3d12x::present::counters();
+                    crate::xlog_info!(
+                        "UCL_RUN_SECONDS: {secs} s – ending the title ({shown} frames shown, {presented} PresentX calls)"
+                    );
+                },
+            ) {
+                crate::hle::d3d12x::real::end_title(0);
+            }
         });
     }
 

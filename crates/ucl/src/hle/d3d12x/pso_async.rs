@@ -3183,6 +3183,13 @@ impl Drop for DrainFinishGuard<'_> {
     }
 }
 
+/// Explicit capability token returned ONLY to the single caller that won `WarmDrainGate`
+/// (`Idle -> InProgress -> Done`), authorizing it (and no follower) to terminate the process.
+#[derive(Debug)]
+pub struct ShutdownExitOwner {
+    _private: (),
+}
+
 impl WarmDrainGate {
     const fn new() -> Self {
         Self {
@@ -3199,21 +3206,24 @@ impl WarmDrainGate {
         )
     }
 
-    fn run_once(
+    fn run_once_with_finalizer(
         &self,
         max_wait: std::time::Duration,
         drain: impl FnOnce(std::time::Instant, std::time::Instant),
-    ) {
+        finalizer: impl FnOnce(),
+    ) -> Option<ShutdownExitOwner> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         match *state {
-            DrainState::Done => {}
+            DrainState::Done => None,
             DrainState::InProgress => {
-                // Keep process exit strictly with the drain leader: wait until the leader's
+                // Keep process exit strictly with the single drain leader: wait until the leader's
                 // panic-safe `DrainFinishGuard` transitions `InProgress -> Done` after bounded
-                // polling, blob verification, completion marker emission, and log flush.
+                // polling, blob verification, completion marker emission, and the single common
+                // shutdown finalizer (final report, telemetry, used-list flush, log flush).
                 while matches!(*state, DrainState::InProgress) {
                     state = self.cv.wait(state).unwrap_or_else(|e| e.into_inner());
                 }
+                None
             }
             DrainState::Idle => {
                 let start = std::time::Instant::now();
@@ -3222,8 +3232,18 @@ impl WarmDrainGate {
                 drop(state);
                 let _finish = DrainFinishGuard { gate: self };
                 drain(start, deadline);
+                finalizer();
+                Some(ShutdownExitOwner { _private: () })
             }
         }
+    }
+
+    fn run_once(
+        &self,
+        max_wait: std::time::Duration,
+        drain: impl FnOnce(std::time::Instant, std::time::Instant),
+    ) -> Option<ShutdownExitOwner> {
+        self.run_once_with_finalizer(max_wait, drain, || {})
     }
 }
 
@@ -3442,22 +3462,67 @@ fn drain_for_cutoff_leader(
 /// Enter warm-mode cutoff and drain running/required builds, active driver compiles, and active
 /// disk blob writes up to `max_wait`, then verify written blobs and emit one explicit completion
 /// marker (`COMPLETE`, `TIMED_OUT`, or `FAILED`). Concurrent callers block until the leader
-/// finishes so no exit path can race to `ExitProcess` / `end_title`.
-pub fn drain_for_cutoff(max_wait: std::time::Duration) {
+/// finishes; ONLY the single leader receives `Some(ShutdownExitOwner)`.
+pub fn drain_for_cutoff(max_wait: std::time::Duration) -> Option<ShutdownExitOwner> {
     WARM_DRAIN_GATE.run_once(max_wait, |start, deadline| {
         drain_for_cutoff_leader(start, deadline, max_wait);
-    });
+    })
 }
 
 /// If `UCL_WARM_DRAIN_MAX_SECS > 0`, perform warm-mode cutoff and bounded drain once before exit.
-/// Concurrent exit triggers serialize on `WARM_DRAIN_GATE` until draining completes; callers
-/// arriving after completion return immediately.
-pub fn maybe_drain_for_warm_cutoff() {
+/// Concurrent exit triggers serialize on `WARM_DRAIN_GATE` until draining completes; ONLY the
+/// single leader receives `Some(ShutdownExitOwner)`.
+pub fn maybe_drain_for_warm_cutoff() -> Option<ShutdownExitOwner> {
     let secs = warm_drain_max_secs();
     if secs == 0 {
-        return;
+        return WARM_DRAIN_GATE.run_once(std::time::Duration::ZERO, |_, _| {});
     }
-    drain_for_cutoff(std::time::Duration::from_secs(secs));
+    drain_for_cutoff(std::time::Duration::from_secs(secs))
+}
+
+fn run_common_shutdown_finalizer(reason: &str, before_report: impl FnOnce()) {
+    super::gpu_history::wait_for_report();
+    before_report();
+    crate::report::write_final(None);
+    crate::ram_telemetry::flush_final(reason);
+    crate::gpu::recomp::pso::log_final_telemetry();
+    crate::log::flush();
+    shutdown_used();
+    super::real::shutdown_indirect_split_records(std::time::Duration::from_millis(500));
+    crate::log::flush();
+}
+
+/// Common shutdown entry point shared by `UCL_RUN_SECONDS` and `WM_CLOSE`.
+///
+/// Serializes overlapping exit triggers on `WARM_DRAIN_GATE`:
+/// - The single leader runs `before_drain`, performs warm cutoff drain when
+///   `UCL_WARM_DRAIN_MAX_SECS > 0`, then runs the ONE common shutdown finalizer
+///   (`gpu_history::wait_for_report`, `before_report`, `report::write_final`,
+///   `ram_telemetry::flush_final`, `pso::log_final_telemetry`, `shutdown_used`,
+///   `shutdown_indirect_split_records`, and `log::flush`) BEFORE publishing `DrainState::Done`,
+///   returning `Some(ShutdownExitOwner)` authorizing process exit.
+/// - Concurrent and late followers block until drain + finalization complete and receive `None`,
+///   performing no duplicate finalization and never racing to `ExitProcess` / `end_title`.
+#[must_use]
+pub fn finish_for_shutdown(
+    reason: &str,
+    before_drain: impl FnOnce(),
+    before_report: impl FnOnce(),
+) -> Option<ShutdownExitOwner> {
+    let secs = warm_drain_max_secs();
+    let max_wait = std::time::Duration::from_secs(secs);
+    WARM_DRAIN_GATE.run_once_with_finalizer(
+        max_wait,
+        |start, deadline| {
+            before_drain();
+            if secs > 0 {
+                drain_for_cutoff_leader(start, deadline, max_wait);
+            }
+        },
+        || {
+            run_common_shutdown_finalizer(reason, before_report);
+        },
+    )
 }
 
 #[cfg(test)]
@@ -3605,8 +3670,8 @@ mod warm_drain_tests {
         // Thread 1 triggers exit drain first and transitions Idle -> InProgress.
         let t1 = std::thread::spawn(move || {
             let started = std::time::Instant::now();
-            maybe_drain_for_warm_cutoff();
-            started.elapsed()
+            let is_owner = maybe_drain_for_warm_cutoff().is_some();
+            (started.elapsed(), is_owner)
         });
 
         // Wait until Thread 1 has entered InProgress and activated WARM_CUTOFF.
@@ -3630,13 +3695,13 @@ mod warm_drain_tests {
         let t2 = std::thread::spawn(move || {
             t2_ready_worker.wait();
             let started = std::time::Instant::now();
-            maybe_drain_for_warm_cutoff();
+            let is_owner = maybe_drain_for_warm_cutoff().is_some();
             let finished_at = std::time::Instant::now();
             if !released_for_t2.load(Ordering::Acquire) {
                 t2_early_flag.store(true, Ordering::Release);
             }
             *t2_done_slot.lock().unwrap() = Some(finished_at);
-            started.elapsed()
+            (started.elapsed(), is_owner)
         });
         t2_ready.wait();
 
@@ -3663,8 +3728,10 @@ mod warm_drain_tests {
         drop(ticket);
         assert_eq!(outstanding_required_tickets(), 0);
 
-        let t1_elapsed = t1.join().expect("thread 1 panicked");
-        let t2_elapsed = t2.join().expect("thread 2 panicked");
+        let (t1_elapsed, t1_owner) = t1.join().expect("thread 1 panicked");
+        let (t2_elapsed, t2_owner) = t2.join().expect("thread 2 panicked");
+        assert!(t1_owner, "leader thread 1 must receive exit-owner token");
+        assert!(!t2_owner, "follower thread 2 must NOT receive exit-owner token");
         assert!(
             !t2_returned_early.load(Ordering::Acquire),
             "thread 2 must never return before the ticket dropped and leader finished"
@@ -3703,7 +3770,10 @@ mod warm_drain_tests {
 
         // A third caller arriving after Done returns immediately without re-emitting the marker.
         let c3_start = std::time::Instant::now();
-        maybe_drain_for_warm_cutoff();
+        assert!(
+            maybe_drain_for_warm_cutoff().is_none(),
+            "late caller arriving after Done must NOT receive exit-owner token"
+        );
         let c3_elapsed = c3_start.elapsed();
         assert!(
             c3_elapsed < std::time::Duration::from_millis(50),
@@ -3726,13 +3796,14 @@ mod warm_drain_tests {
         let e1 = entered.clone();
         let d1 = leader_done.clone();
         let leader = std::thread::spawn(move || {
-            g1.run_once(std::time::Duration::from_millis(10), |_start, _deadline| {
+            let owner = g1.run_once(std::time::Duration::from_millis(10), |_start, _deadline| {
                 e1.wait();
                 // Stay in the leader drain well beyond `max_wait` (10 ms) to exercise
                 // post-deadline verification + marker emission + log flush.
                 std::thread::sleep(std::time::Duration::from_millis(80));
                 d1.store(true, Ordering::Release);
             });
+            assert!(owner.is_some(), "leader must receive exit-owner token");
         });
 
         entered.wait();
@@ -3743,9 +3814,10 @@ mod warm_drain_tests {
         let follower_saw_done = Arc::new(AtomicBool::new(false));
         let f2 = follower_saw_done.clone();
         let follower = std::thread::spawn(move || {
-            g2.run_once(std::time::Duration::from_millis(10), |_, _| {
+            let owner = g2.run_once(std::time::Duration::from_millis(10), |_, _| {
                 panic!("follower must never execute drain closure");
             });
+            assert!(owner.is_none(), "follower must NOT receive exit-owner token");
             f2.store(d2.load(Ordering::Acquire), Ordering::Release);
         });
 
@@ -3920,6 +3992,520 @@ mod warm_drain_tests {
         assert_eq!(pre_runs.load(Ordering::Acquire), 0);
         assert_eq!(new_runs.load(Ordering::Acquire), 0);
         assert_eq!(outstanding_required_tickets(), 0);
+    }
+
+    #[repr(C)]
+    struct TestRestoreFakePso {
+        _vtable: *const usize,
+        refs: AtomicUsize,
+    }
+
+    unsafe extern "system" fn test_restore_fake_add_ref(this: *mut std::ffi::c_void) -> u32 {
+        (*(this as *mut TestRestoreFakePso))
+            .refs
+            .fetch_add(1, Ordering::Relaxed) as u32
+            + 1
+    }
+
+    unsafe extern "system" fn test_restore_fake_release(this: *mut std::ffi::c_void) -> u32 {
+        (*(this as *mut TestRestoreFakePso))
+            .refs
+            .fetch_sub(1, Ordering::Relaxed) as u32
+            - 1
+    }
+
+    #[test]
+    fn post_cutoff_restoration_rejects_new_exact_admission_and_leaves_state_unchanged() {
+        const CHILD: &str = "UCL_TEST_POST_CUTOFF_RESTORE_NEW_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "hle::d3d12x::pso_async::warm_drain_tests::post_cutoff_restoration_rejects_new_exact_admission_and_leaves_state_unchanged",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "child test failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+
+        assert!(!is_warm_cutoff());
+        assert_eq!(outstanding_required_tickets(), 0);
+
+        let vtable = [
+            0usize,
+            test_restore_fake_add_ref as usize,
+            test_restore_fake_release as usize,
+        ];
+        let mut first = TestRestoreFakePso {
+            _vtable: vtable.as_ptr(),
+            refs: AtomicUsize::new(1),
+        };
+        let mut replacement = TestRestoreFakePso {
+            _vtable: vtable.as_ptr(),
+            refs: AtomicUsize::new(1),
+        };
+        let first_raw = &mut first as *mut TestRestoreFakePso as usize;
+        let replacement_raw = &mut replacement as *mut TestRestoreFakePso as usize;
+        let next = Arc::new(AtomicUsize::new(first_raw));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let build_next = next.clone();
+        let build_calls = calls.clone();
+        let recipe = Recipe::new(move || {
+            build_calls.fetch_add(1, Ordering::AcqRel);
+            build_next.load(Ordering::Acquire)
+        });
+        let build = Arc::new(Build::new_keyed(
+            recipe.initial_job(),
+            false,
+            None,
+            Some(recipe.clone()),
+        ));
+        let initial = build.job.lock().unwrap().take().unwrap();
+        complete(&build, initial());
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+
+        let stats = Arc::new(PipelinePressureCounters::default());
+        let coordinator =
+            RestorationCoordinator::<2, 2>::new_with_pressure_stats(701, Some(stats.clone()))
+                .unwrap();
+        let pin = recipe.pin_with_residency(first_raw).0.unwrap();
+        let evicted = coordinator
+            .install_eviction(&build, pin.ledger_identity())
+            .unwrap()
+            .commit();
+        drop(pin);
+        assert_eq!(
+            try_evict_current(&build),
+            EvictResult::Evicted { generation: 1 }
+        );
+        next.store(replacement_raw, Ordering::Release);
+
+        let q = BuildQueue::new();
+        begin_warm_cutoff();
+        assert!(is_warm_cutoff());
+
+        let before_pending = q.pending_counts();
+        assert!(coordinator.receipts.records(2).is_empty());
+        assert!(coordinator.attempts.lock().unwrap().is_empty());
+        assert_eq!(
+            coordinator.evicted.state(&evicted),
+            Some(EvictedBuildState::Evicted)
+        );
+        assert_eq!(stats.snapshot(), PipelinePressureStats::default());
+        assert_eq!(stats.rehydrate_quick_misses.load(Ordering::Relaxed), 0);
+        assert_eq!(outstanding_required_tickets(), 0);
+
+        // Forced post-cutoff admission for a brand-new exact eviction must be rejected for both
+        // foreground and background priorities without mutating queue, receipts, ledger, or stats.
+        assert!(
+            coordinator
+                .request_exact_on(&evicted, RehydratePriority::Foreground, &q)
+                .is_none(),
+            "new foreground exact restoration after cutoff must be rejected"
+        );
+        assert!(
+            coordinator
+                .request_exact_on(&evicted, RehydratePriority::Background, &q)
+                .is_none(),
+            "new background exact restoration after cutoff must be rejected"
+        );
+
+        assert_eq!(q.pending_counts(), before_pending);
+        assert!(!q.try_run_one());
+        assert!(coordinator.receipts.records(2).is_empty());
+        assert!(coordinator.attempts.lock().unwrap().is_empty());
+        assert_eq!(
+            coordinator.evicted.state(&evicted),
+            Some(EvictedBuildState::Evicted)
+        );
+        assert_eq!(stats.snapshot(), PipelinePressureStats::default());
+        assert_eq!(stats.rehydrate_quick_misses.load(Ordering::Relaxed), 0);
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+        assert_eq!(outstanding_required_tickets(), 0);
+
+        assert!(build.clear_eviction_token(&evicted));
+        assert!(coordinator.evicted.finish(&evicted, EvictedBuildState::Poisoned));
+        assert!(coordinator.evicted.retire(&evicted));
+        drop(build);
+        drop(recipe);
+        assert_eq!(first.refs.load(Ordering::Relaxed), 0);
+        assert_eq!(replacement.refs.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn post_cutoff_restoration_rejects_background_promotion_while_allowing_join_on_required() {
+        const CHILD: &str = "UCL_TEST_POST_CUTOFF_RESTORE_PROMO_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "hle::d3d12x::pso_async::warm_drain_tests::post_cutoff_restoration_rejects_background_promotion_while_allowing_join_on_required",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "child test failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+
+        assert!(!is_warm_cutoff());
+        assert_eq!(outstanding_required_tickets(), 0);
+
+        let vtable = [
+            0usize,
+            test_restore_fake_add_ref as usize,
+            test_restore_fake_release as usize,
+        ];
+        let mut first_bg = TestRestoreFakePso {
+            _vtable: vtable.as_ptr(),
+            refs: AtomicUsize::new(1),
+        };
+        let mut repl_bg = TestRestoreFakePso {
+            _vtable: vtable.as_ptr(),
+            refs: AtomicUsize::new(1),
+        };
+        let mut first_req = TestRestoreFakePso {
+            _vtable: vtable.as_ptr(),
+            refs: AtomicUsize::new(1),
+        };
+        let mut repl_req = TestRestoreFakePso {
+            _vtable: vtable.as_ptr(),
+            refs: AtomicUsize::new(1),
+        };
+        let first_bg_raw = &mut first_bg as *mut TestRestoreFakePso as usize;
+        let repl_bg_raw = &mut repl_bg as *mut TestRestoreFakePso as usize;
+        let first_req_raw = &mut first_req as *mut TestRestoreFakePso as usize;
+        let repl_req_raw = &mut repl_req as *mut TestRestoreFakePso as usize;
+
+        let next_bg = Arc::new(AtomicUsize::new(first_bg_raw));
+        let calls_bg = Arc::new(AtomicUsize::new(0));
+        let nb = next_bg.clone();
+        let cb = calls_bg.clone();
+        let recipe_bg = Recipe::new(move || {
+            cb.fetch_add(1, Ordering::AcqRel);
+            nb.load(Ordering::Acquire)
+        });
+        let build_bg = Arc::new(Build::new_keyed(
+            recipe_bg.initial_job(),
+            false,
+            None,
+            Some(recipe_bg.clone()),
+        ));
+        let init_bg = build_bg.job.lock().unwrap().take().unwrap();
+        complete(&build_bg, init_bg());
+
+        let next_req = Arc::new(AtomicUsize::new(first_req_raw));
+        let calls_req = Arc::new(AtomicUsize::new(0));
+        let nr = next_req.clone();
+        let cr = calls_req.clone();
+        let recipe_req = Recipe::new(move || {
+            cr.fetch_add(1, Ordering::AcqRel);
+            nr.load(Ordering::Acquire)
+        });
+        let build_req = Arc::new(Build::new_keyed(
+            recipe_req.initial_job(),
+            false,
+            None,
+            Some(recipe_req.clone()),
+        ));
+        let init_req = build_req.job.lock().unwrap().take().unwrap();
+        complete(&build_req, init_req());
+
+        let stats = Arc::new(PipelinePressureCounters::default());
+        let coordinator =
+            RestorationCoordinator::<4, 4>::new_with_pressure_stats(702, Some(stats.clone()))
+                .unwrap();
+
+        let pin_bg = recipe_bg.pin_with_residency(first_bg_raw).0.unwrap();
+        let evicted_bg = coordinator
+            .install_eviction(&build_bg, pin_bg.ledger_identity())
+            .unwrap()
+            .commit();
+        drop(pin_bg);
+        assert_eq!(
+            try_evict_current(&build_bg),
+            EvictResult::Evicted { generation: 1 }
+        );
+        next_bg.store(repl_bg_raw, Ordering::Release);
+
+        let pin_req = recipe_req.pin_with_residency(first_req_raw).0.unwrap();
+        let evicted_req = coordinator
+            .install_eviction(&build_req, pin_req.ledger_identity())
+            .unwrap()
+            .commit();
+        drop(pin_req);
+        assert_eq!(
+            try_evict_current(&build_req),
+            EvictResult::Evicted { generation: 1 }
+        );
+        next_req.store(repl_req_raw, Ordering::Release);
+
+        let q = BuildQueue::new();
+
+        // Pre-cutoff: queue one speculative background attempt (0 tickets) and one required
+        // foreground attempt (1 ticket).
+        let bg_ticket = coordinator
+            .request_exact_on(&evicted_bg, RehydratePriority::Background, &q)
+            .expect("pre-cutoff background restoration");
+        assert_eq!(q.pending_counts()[Priority::Speculative.index()], 1);
+        assert_eq!(q.pending_counts()[Priority::Foreground.index()], 0);
+        assert_eq!(outstanding_required_tickets(), 0);
+
+        let req_ticket = coordinator
+            .request_exact_on(&evicted_req, RehydratePriority::Foreground, &q)
+            .expect("pre-cutoff foreground restoration");
+        assert_eq!(q.pending_counts()[Priority::Speculative.index()], 1);
+        assert_eq!(q.pending_counts()[Priority::Foreground.index()], 1);
+        assert_eq!(
+            outstanding_required_tickets(),
+            1,
+            "foreground admission must transfer a single ticket without double-ticketing"
+        );
+
+        // Activate warm cutoff and snapshot queue, receipts, counters, and tickets.
+        begin_warm_cutoff();
+        assert!(is_warm_cutoff());
+
+        let before_pending = q.pending_counts();
+        let before_stats = stats.snapshot();
+        let before_tickets = outstanding_required_tickets();
+        let bg_attempt = coordinator
+            .attempts
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|a| a.token.exact(bg_ticket.token()))
+            .cloned()
+            .expect("background attempt present");
+        let bg_job = bg_attempt
+            .job
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("background job queued");
+        assert!(!bg_attempt.is_required() && !bg_attempt.is_foreground());
+
+        // Forced post-cutoff promotion of the existing speculative background attempt MUST fail
+        // via both `request_exact_on(Foreground)` and `promote_foreground_job`, leaving queue,
+        // receipts, tickets, flags, and counters unchanged.
+        assert!(
+            coordinator
+                .request_exact_on(&evicted_bg, RehydratePriority::Foreground, &q)
+                .is_none(),
+            "post-cutoff foreground request must not promote speculative background attempt"
+        );
+        assert!(
+            !bg_attempt.promote_foreground_job(&bg_job),
+            "post-cutoff promote_foreground_job must reject unrequired background attempt"
+        );
+        assert_eq!(q.pending_counts(), before_pending);
+        assert_eq!(outstanding_required_tickets(), before_tickets);
+        assert_eq!(stats.snapshot(), before_stats);
+        assert!(!bg_attempt.is_required() && !bg_attempt.is_foreground());
+        let records = coordinator.receipts.records(4);
+        assert_eq!(records.len(), 2);
+        let bg_rec = records
+            .iter()
+            .find(|r| r.token.exact(bg_ticket.token()))
+            .expect("background receipt present");
+        assert_eq!(bg_rec.state, RehydrateCompletion::Queued);
+        assert_eq!(bg_rec.priority, RehydratePriority::Background);
+
+        // Joining the ALREADY-REQUIRED foreground attempt after cutoff IS permitted without
+        // mutating queue, receipts, counters, or duplicating tickets.
+        let joined = coordinator
+            .request_exact_on(&evicted_req, RehydratePriority::Foreground, &q)
+            .expect("joining an already-required restoration must remain allowed after cutoff");
+        assert!(joined.token().exact(req_ticket.token()));
+        assert_eq!(q.pending_counts(), before_pending);
+        assert_eq!(outstanding_required_tickets(), before_tickets);
+        assert_eq!(stats.snapshot(), before_stats);
+
+        // Drain the foreground band: the pre-cutoff required job finishes and releases its ticket.
+        assert!(q.try_run_one_between(Priority::BoundSoon, Priority::Blocking));
+        let pin1 = req_ticket.wait_and_take_pin().expect("required restoration pin");
+        let pin2 = joined.wait_and_take_pin().expect("joined restoration pin");
+        assert_eq!(pin1.raw(), repl_req_raw);
+        assert_eq!(pin2.raw(), repl_req_raw);
+        assert_eq!(calls_req.load(Ordering::Acquire), 2);
+        assert_eq!(outstanding_required_tickets(), 0);
+
+        // Even if a worker later pops the leftover speculative background job under cutoff, it
+        // bails out as Refused without running the rebuild recipe.
+        assert!(q.try_run_one());
+        assert_eq!(
+            bg_ticket.wait_and_take_pin().err(),
+            Some(RehydrateCompletion::Refused)
+        );
+        assert_eq!(calls_bg.load(Ordering::Acquire), 1);
+        assert_eq!(outstanding_required_tickets(), 0);
+
+        drop(pin1);
+        drop(pin2);
+        drop(joined);
+        drop(req_ticket);
+        drop(bg_ticket);
+        drop(bg_job);
+        drop(bg_attempt);
+        assert_eq!(coordinator.reconcile(4), 2);
+
+        let raw_owner_req = build_req.real.swap(0, Ordering::AcqRel);
+        assert!(build_bg.clear_eviction_token(&evicted_bg));
+        assert!(coordinator.evicted.finish(&evicted_bg, EvictedBuildState::Poisoned));
+        assert!(coordinator.evicted.retire(&evicted_bg));
+        drop(build_req);
+        drop(recipe_req);
+        release(raw_owner_req);
+        drop(build_bg);
+        drop(recipe_bg);
+        assert_eq!(first_bg.refs.load(Ordering::Relaxed), 0);
+        assert_eq!(repl_bg.refs.load(Ordering::Relaxed), 1);
+        assert_eq!(first_req.refs.load(Ordering::Relaxed), 0);
+        assert_eq!(repl_req.refs.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn warm_drain_single_exit_owner_both_caller_orders_runs_one_finalizer_and_one_exit() {
+        struct OrderState {
+            gate: WarmDrainGate,
+            leader_after_drain: std::sync::Barrier,
+            follower_arriving: std::sync::Barrier,
+            drain_count: AtomicUsize,
+            finalizer_count: AtomicUsize,
+            report_count: AtomicUsize,
+            telemetry_count: AtomicUsize,
+            shutdown_used_count: AtomicUsize,
+            exit_count: AtomicUsize,
+            finalizer_done: AtomicBool,
+            leader_caller: Mutex<Option<&'static str>>,
+        }
+
+        fn run_shutdown_caller(
+            caller: &'static str,
+            is_leader_side: bool,
+            state: Arc<OrderState>,
+            allow_finish_rx: Option<mpsc::Receiver<()>>,
+        ) -> (bool, bool, std::time::Duration) {
+            if !is_leader_side {
+                state.leader_after_drain.wait();
+                state.follower_arriving.wait();
+            }
+            let started = std::time::Instant::now();
+            let owner = state.gate.run_once_with_finalizer(
+                std::time::Duration::from_millis(20),
+                |_start, _deadline| {
+                    state.drain_count.fetch_add(1, Ordering::AcqRel);
+                    if is_leader_side {
+                        state.leader_after_drain.wait();
+                    }
+                },
+                || {
+                    // Pause >= 50 ms after drain inside the single common finalizer while the
+                    // follower arrives and blocks on `WarmDrainGate`.
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    if let Some(rx) = allow_finish_rx {
+                        rx.recv().expect("release post-drain finalizer");
+                    }
+                    state.finalizer_count.fetch_add(1, Ordering::AcqRel);
+                    state.report_count.fetch_add(1, Ordering::AcqRel);
+                    state.telemetry_count.fetch_add(1, Ordering::AcqRel);
+                    state.shutdown_used_count.fetch_add(1, Ordering::AcqRel);
+                    *state.leader_caller.lock().unwrap() = Some(caller);
+                    state.finalizer_done.store(true, Ordering::Release);
+                },
+            );
+            let elapsed = started.elapsed();
+            let saw_finalizer_done = state.finalizer_done.load(Ordering::Acquire);
+            let is_exit_owner = owner.is_some();
+            if is_exit_owner {
+                state.exit_count.fetch_add(1, Ordering::AcqRel);
+            }
+            (is_exit_owner, saw_finalizer_done, elapsed)
+        }
+
+        for (leader_name, follower_name) in [("timer", "wm_close"), ("wm_close", "timer")] {
+            let state = Arc::new(OrderState {
+                gate: WarmDrainGate::new(),
+                leader_after_drain: std::sync::Barrier::new(2),
+                follower_arriving: std::sync::Barrier::new(2),
+                drain_count: AtomicUsize::new(0),
+                finalizer_count: AtomicUsize::new(0),
+                report_count: AtomicUsize::new(0),
+                telemetry_count: AtomicUsize::new(0),
+                shutdown_used_count: AtomicUsize::new(0),
+                exit_count: AtomicUsize::new(0),
+                finalizer_done: AtomicBool::new(false),
+                leader_caller: Mutex::new(None),
+            });
+            let (release_tx, release_rx) = mpsc::channel();
+
+            let s_leader = state.clone();
+            let t_leader = std::thread::spawn(move || {
+                run_shutdown_caller(leader_name, true, s_leader, Some(release_rx))
+            });
+            let s_follower = state.clone();
+            let t_follower = std::thread::spawn(move || {
+                run_shutdown_caller(follower_name, false, s_follower, None)
+            });
+
+            // Wait until leader has finished drain and follower is entering `WarmDrainGate`.
+            state.follower_arriving.wait();
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            assert!(
+                !t_follower.is_finished(),
+                "order {leader_name}->{follower_name}: follower must stay blocked during post-drain finalizer"
+            );
+            assert!(
+                !state.finalizer_done.load(Ordering::Acquire)
+                    && state.exit_count.load(Ordering::Acquire) == 0,
+                "order {leader_name}->{follower_name}: neither finalizer completion nor exit may happen early"
+            );
+
+            release_tx.send(()).unwrap();
+
+            let (leader_is_owner, leader_saw_done, leader_elapsed) =
+                t_leader.join().expect("leader panicked");
+            let (follower_is_owner, follower_saw_done, _follower_elapsed) =
+                t_follower.join().expect("follower panicked");
+
+            assert!(
+                leader_elapsed >= std::time::Duration::from_millis(45),
+                "order {leader_name}->{follower_name}: leader pause elapsed too short: {leader_elapsed:?}"
+            );
+            assert!(
+                leader_is_owner,
+                "order {leader_name}->{follower_name}: leader must receive exit-owner token"
+            );
+            assert!(
+                !follower_is_owner,
+                "order {leader_name}->{follower_name}: follower must NOT receive exit-owner token"
+            );
+            assert!(
+                leader_saw_done && follower_saw_done,
+                "order {leader_name}->{follower_name}: follower must wake strictly after finalizer completes"
+            );
+            assert_eq!(state.drain_count.load(Ordering::Acquire), 1);
+            assert_eq!(state.finalizer_count.load(Ordering::Acquire), 1);
+            assert_eq!(state.report_count.load(Ordering::Acquire), 1);
+            assert_eq!(state.telemetry_count.load(Ordering::Acquire), 1);
+            assert_eq!(state.shutdown_used_count.load(Ordering::Acquire), 1);
+            assert_eq!(state.exit_count.load(Ordering::Acquire), 1);
+            assert_eq!(*state.leader_caller.lock().unwrap(), Some(leader_name));
+        }
     }
 }
 

@@ -384,7 +384,13 @@ pub(super) struct RestorationAttempt {
     pub(super) token: RehydrateAttemptToken,
     pub(super) job: Mutex<Option<JobHandle>>,
     promoted_ticket: Mutex<Option<RequiredBuildTicket>>,
+    worker_exited: AtomicBool,
     submitted: Condvar,
+    /// True once this attempt was admitted pre-cutoff as required/foreground work (either
+    /// initially created as `Foreground` holding an `Exec` admission ticket, or promoted
+    /// pre-cutoff from `Background` holding a `Promoted` ticket). Never flips `false -> true`
+    /// after `WARM_CUTOFF`.
+    required: AtomicBool,
     foreground: AtomicBool,
     waiters: AtomicUsize,
     outcome: Mutex<Option<RestorationOutcome>>,
@@ -407,6 +413,10 @@ enum RestorationOutcome {
 }
 
 impl RestorationAttempt {
+    pub(super) fn is_required(&self) -> bool {
+        self.required.load(Ordering::Acquire)
+    }
+
     pub(super) fn is_foreground(&self) -> bool {
         self.foreground.load(Ordering::Acquire)
     }
@@ -426,7 +436,9 @@ impl RestorationAttempt {
             token,
             job: Mutex::new(None),
             promoted_ticket: Mutex::new(None),
+            worker_exited: AtomicBool::new(false),
             submitted: Condvar::new(),
+            required: AtomicBool::new(true),
             foreground: AtomicBool::new(true),
             waiters: AtomicUsize::new(1),
             outcome: Mutex::new(None),
@@ -459,21 +471,101 @@ impl RestorationAttempt {
         drop(dropped);
     }
 
-    fn promote_foreground_job(&self, job: &JobHandle) {
-        let ticket = acquire_required_ticket();
-        let promoted = job.promote(Priority::Foreground);
-        if promoted || job.status() == JobStatus::Running {
-            let outcome = self.outcome.lock().unwrap();
-            if outcome.is_none() {
-                let mut slot = self
-                    .promoted_ticket
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if slot.is_none() {
-                    *slot = Some(ticket);
-                }
+    fn mark_worker_exited_and_clear_promoted(&self) {
+        let dropped = {
+            let mut slot = self
+                .promoted_ticket
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            self.worker_exited.store(true, Ordering::Release);
+            slot.take()
+        };
+        drop(dropped);
+    }
+
+    fn install_promoted_ticket(&self, ticket: RequiredBuildTicket) {
+        let outcome = self.outcome.lock().unwrap();
+        if outcome.is_none() {
+            let mut slot = self
+                .promoted_ticket
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !self.worker_exited.load(Ordering::Acquire) && slot.is_none() {
+                *slot = Some(ticket);
             }
         }
+    }
+
+    /// Promote a queued/running background attempt into foreground/required work. Uses Dekker
+    /// ordering (`acquire_promoted_ticket` `SeqCst` +1 BEFORE `is_warm_cutoff()` `SeqCst`) so
+    /// post-cutoff calls drop the ticket and refuse promotion with queue, flags, and counters
+    /// unchanged.
+    pub(super) fn promote_foreground_job(&self, job: &JobHandle) -> bool {
+        if self.is_required() {
+            let _ = job.promote(Priority::Foreground);
+            return true;
+        }
+        let ticket = acquire_promoted_ticket();
+        if is_warm_cutoff() {
+            drop(ticket);
+            return false;
+        }
+        let promoted = job.promote(Priority::Foreground);
+        if promoted || job.status() == JobStatus::Running {
+            self.install_promoted_ticket(ticket);
+        } else {
+            drop(ticket);
+        }
+        self.required.store(true, Ordering::Release);
+        self.foreground.store(true, Ordering::Release);
+        true
+    }
+
+    /// Promote an existing restoration attempt (already published or still submitting) to
+    /// foreground/required work. Allows joining already-required attempts after cutoff without
+    /// duplicating tickets; refuses post-cutoff promotion of speculative background attempts
+    /// while leaving queue, receipts, flags, and counters unchanged.
+    fn try_promote_foreground<const R: usize>(
+        &self,
+        receipts: &RehydrateReceiptRegistry<R>,
+    ) -> bool {
+        if self.is_required() {
+            self.foreground.store(true, Ordering::Release);
+            super::super::real::notify_compile_gate_priority();
+            let job_guard = self.job.lock().unwrap();
+            if let Some(job) = job_guard.as_ref() {
+                let _ = job.promote(Priority::Foreground);
+            }
+            return true;
+        }
+        let job_guard = self.job.lock().unwrap();
+        if self.is_required() {
+            self.foreground.store(true, Ordering::Release);
+            if let Some(job) = job_guard.as_ref() {
+                let _ = job.promote(Priority::Foreground);
+            }
+            drop(job_guard);
+            super::super::real::notify_compile_gate_priority();
+            return true;
+        }
+        if let Some(job) = job_guard.as_ref() {
+            if !self.promote_foreground_job(job) {
+                return false;
+            }
+        } else {
+            let ticket = acquire_promoted_ticket();
+            if is_warm_cutoff() {
+                drop(ticket);
+                return false;
+            }
+            self.install_promoted_ticket(ticket);
+            self.required.store(true, Ordering::Release);
+            self.foreground.store(true, Ordering::Release);
+        }
+        drop(job_guard);
+        super::super::real::notify_compile_gate_priority();
+        let _ = receipts.promote(&self.token);
+        true
     }
 
     fn finish(&self, outcome: RestorationOutcome) {
@@ -680,17 +772,25 @@ impl<const E: usize, const R: usize> RestorationCoordinator<E, R> {
             .find(|attempt| attempt.token.evicted.exact(evicted)).cloned() {
             drop(admission);
             if priority == RehydratePriority::Foreground {
-                attempt.foreground.store(true, Ordering::Release);
-                super::super::real::notify_compile_gate_priority();
-                {
-                    let job_guard = attempt.job.lock().unwrap();
-                    if let Some(job) = job_guard.as_ref() {
-                        attempt.promote_foreground_job(job);
-                    }
+                if !attempt.try_promote_foreground(&self.receipts) {
+                    return None;
                 }
-                let _ = self.receipts.promote(&attempt.token);
+                return Some(RestorationTicket { receipts: self.receipts.clone(), attempt });
+            }
+            if !attempt.is_required() && is_warm_cutoff() {
+                return None;
             }
             return Some(RestorationTicket { receipts: self.receipts.clone(), attempt });
+        }
+        let admitted_foreground = priority == RehydratePriority::Foreground;
+        // Dekker seal: acquire the required admission ticket (`SeqCst` +1) BEFORE checking
+        // `WARM_CUTOFF` (`SeqCst`), and BEFORE reserving receipts, updating counters, or
+        // publishing a new attempt. Under warm cutoff, drop the ticket and return `None` with
+        // queue, receipts, ledger, and counters unchanged.
+        let mut initial_ticket = admitted_foreground.then(acquire_exec_ticket);
+        if is_warm_cutoff() {
+            drop(initial_ticket);
+            return None;
         }
         let receipt = match self.receipts.reserve_unique(evicted, true) {
             Ok(Some(receipt)) => receipt,
@@ -707,11 +807,17 @@ impl<const E: usize, const R: usize> RestorationCoordinator<E, R> {
             }
         }
         let attempt = Arc::new(RestorationAttempt {
-            token: token.clone(), job: Mutex::new(None), promoted_ticket: Mutex::new(None), submitted: Condvar::new(),
-            foreground: AtomicBool::new(priority == RehydratePriority::Foreground),
+            token: token.clone(),
+            job: Mutex::new(None),
+            promoted_ticket: Mutex::new(None),
+            worker_exited: AtomicBool::new(false),
+            submitted: Condvar::new(),
+            required: AtomicBool::new(admitted_foreground),
+            foreground: AtomicBool::new(admitted_foreground),
             waiters: AtomicUsize::new(0),
             outcome: Mutex::new(None),
-            pressure_stats: self.pressure_stats.clone(), pressure_reported: AtomicBool::new(false),
+            pressure_stats: self.pressure_stats.clone(),
+            pressure_reported: AtomicBool::new(false),
         });
         self.attempts.lock().unwrap().push(attempt.clone());
         drop(admission);
@@ -742,27 +848,34 @@ impl<const E: usize, const R: usize> RestorationCoordinator<E, R> {
         let captured = self.captured.clone();
         #[cfg(test)]
         let before_rebuild = self.before_rebuild.clone();
-        let queue_priority = if attempt.foreground.load(Ordering::Acquire) {
+        let is_required = attempt.is_required();
+        let queue_priority = if is_required || attempt.foreground.load(Ordering::Acquire) {
             Priority::Foreground
         } else {
             Priority::Speculative
         };
-        if queue_priority <= Priority::Preload && is_warm_cutoff() {
+        if !is_required && is_warm_cutoff() {
+            drop(reservation);
             let _ = self.receipts.publish(&attempt.token, RehydrateCompletion::Refused);
             attempt.finish(RestorationOutcome::Failed(RehydrateCompletion::Refused));
             attempt.submitted.notify_all();
             return Some(RestorationTicket { receipts: self.receipts.clone(), attempt });
         }
-        let mut initial_ticket = (queue_priority >= Priority::BoundSoon).then(acquire_required_ticket);
         let job = q.submit(queue_priority, Box::new(move || {
-            let _exec_ticket = initial_ticket.take().unwrap_or_else(acquire_required_ticket);
+            let _exec_ticket = initial_ticket.take().unwrap_or_else(acquire_exec_ticket);
             struct ClearRestorePromoted<'a>(&'a RestorationAttempt);
             impl Drop for ClearRestorePromoted<'_> {
                 fn drop(&mut self) {
-                    self.0.clear_promoted_ticket();
+                    self.0.mark_worker_exited_and_clear_promoted();
                 }
             }
             let _clear_promoted = ClearRestorePromoted(&worker_attempt);
+            if !worker_attempt.is_required() && is_warm_cutoff() {
+                drop(reservation);
+                let _ = receipts.publish(&token, RehydrateCompletion::Refused);
+                worker_attempt.finish(RestorationOutcome::Failed(RehydrateCompletion::Refused));
+                return;
+            }
             let started = std::time::Instant::now();
             let (result, proof) = with_restoration_attempt(worker_attempt.clone(), || {
                 #[cfg(test)]
@@ -801,8 +914,11 @@ impl<const E: usize, const R: usize> RestorationCoordinator<E, R> {
             Some(job) => {
                 let mut job_slot = attempt.job.lock().unwrap();
                 *job_slot = Some(job.clone());
-                if attempt.foreground.load(Ordering::Acquire) {
-                    attempt.promote_foreground_job(&job);
+                if attempt.is_required() {
+                    let promoted = job.promote(Priority::Foreground);
+                    if !promoted && !matches!(job.status(), JobStatus::Queued | JobStatus::Running) {
+                        attempt.clear_promoted_ticket();
+                    }
                 }
                 drop(job_slot);
                 attempt.submitted.notify_all();
@@ -817,7 +933,9 @@ impl<const E: usize, const R: usize> RestorationCoordinator<E, R> {
     }
 
     pub(super) fn request_foreground(&self, evicted: &EvictedBuildToken) -> Option<RestorationTicket<R>> {
-        if !start_normal_workers() { return None }
+        if !is_warm_cutoff() && !start_normal_workers() {
+            return None;
+        }
         self.request_exact_on(evicted, RehydratePriority::Foreground, queue())
     }
 }
@@ -924,7 +1042,9 @@ impl<const R: usize> RestorationTicket<R> {
         drop(job);
         let status = queued.map(|job| {
             // (one of the title's threads: ahead of what a submit will wait for)
-            let _ = job.promote(Priority::Blocking);
+            if self.attempt.is_required() || !is_warm_cutoff() {
+                let _ = job.promote(Priority::Blocking);
+            }
             job.wait()
         });
         let outcome = self.attempt.outcome.lock().unwrap();
