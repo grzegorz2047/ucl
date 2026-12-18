@@ -2401,3 +2401,89 @@ unsafe extern "system" fn EtxFillCommonFields_v7(_a: *mut c_void, _b: *mut u8, _
 pub fn etwplus_exports() -> Vec<(&'static str, usize)> {
     crate::hle_exports!(EtxRegister, EtxUnregister, EtxEventWrite, EtxFillCommonFields_v7)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[repr(C)]
+    struct MockDispatchedHandler {
+        vtbl: *const [usize; 4],
+        add_refs: AtomicU32,
+        releases: AtomicU32,
+        invokes: AtomicU32,
+    }
+
+    unsafe extern "system" fn mock_qi(_: *mut c_void, _: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+        if !ppv.is_null() { *ppv = ptr::null_mut(); }
+        E_NOINTERFACE
+    }
+    unsafe extern "system" fn mock_add_ref(this: *mut c_void) -> u32 {
+        (*(this as *const MockDispatchedHandler)).add_refs.fetch_add(1, Ordering::Relaxed) + 1
+    }
+    unsafe extern "system" fn mock_release(this: *mut c_void) -> u32 {
+        (*(this as *const MockDispatchedHandler)).releases.fetch_add(1, Ordering::Relaxed) + 1
+    }
+    unsafe extern "system" fn mock_invoke(this: *mut c_void) -> HRESULT {
+        (*(this as *const MockDispatchedHandler)).invokes.fetch_add(1, Ordering::Relaxed);
+        S_OK
+    }
+
+    #[test]
+    fn core_dispatcher_run_async_queues_and_invokes_handler_on_process_events() {
+        let mock_vtbl: [usize; 4] = [
+            mock_qi as usize,
+            mock_add_ref as usize,
+            mock_release as usize,
+            mock_invoke as usize,
+        ];
+        unsafe {
+            let disp = new_core_dispatcher();
+            let mut handler = MockDispatchedHandler {
+                vtbl: &mock_vtbl,
+                add_refs: AtomicU32::new(0),
+                releases: AtomicU32::new(0),
+                invokes: AtomicU32::new(0),
+            };
+            let mut action: *mut c_void = ptr::null_mut();
+            let hr = disp_run_async(disp, 0, &mut handler as *mut _ as *mut c_void, &mut action);
+            assert_eq!(hr, S_OK);
+            assert!(!action.is_null());
+            assert_eq!(handler.add_refs.load(Ordering::Acquire), 1);
+            assert_eq!(handler.invokes.load(Ordering::Acquire), 0, "must defer until ProcessEvents");
+
+            let hr2 = disp_process_events(disp, 3);
+            assert_eq!(hr2, S_OK);
+            assert_eq!(handler.invokes.load(Ordering::Acquire), 1);
+            assert_eq!(handler.releases.load(Ordering::Acquire), 1);
+
+            let vtbl = *(action as *const *const usize);
+            let rel: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(*vtbl.add(2));
+            rel(action);
+            disp_release(disp);
+        }
+    }
+
+    #[test]
+    fn package_id_and_guid_display_return_generic_offline_identity() {
+        assert_eq!(
+            format!("{IID_ICORE_WINDOW}"),
+            "79b9d5f2-879e-4b89-b798-79e47598030c"
+        );
+        unsafe {
+            let mut s: HString = ptr::null_mut();
+            assert_eq!(pid_name(ptr::null_mut(), &mut s), S_OK);
+            assert_eq!(hstring_to_string(s), "Title");
+            delete_hstring(s);
+
+            s = ptr::null_mut();
+            assert_eq!(ca_get_id(ptr::null_mut(), &mut s), S_OK);
+            assert_eq!(hstring_to_string(s), "Title.App");
+            delete_hstring(s);
+
+            let mut ver = [0u16; 4];
+            assert_eq!(pid_version(ptr::null_mut(), &mut ver), S_OK);
+            assert_eq!(ver, [1, 0, 0, 0]);
+        }
+    }
+}

@@ -1339,3 +1339,30 @@ pub unsafe extern "system" fn XMemVirtualQuery(process: HANDLE, address: *const 
     write_xmem_flags(info, (cpu as u32) | ((gpu as u32) << 1));
     1
 }
+
+#[cfg(test)]
+mod mapped_image_tests {
+    use super::*;
+
+    #[test]
+    fn show_mapped_image_guards_null_short_and_non_image_private_allocs() {
+        unsafe {
+            // Null / undersized output must be a safe no-op.
+            show_mapped_image(std::ptr::null_mut(), 0);
+            let mut mbi: mem::MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+            mbi.State = mem::MEM_COMMIT;
+            mbi.Type = mem::MEM_PRIVATE;
+            show_mapped_image(&mut mbi, 4);
+            assert_eq!(mbi.Type, mem::MEM_PRIVATE);
+
+            // An ordinary private allocation outside UCL's manually-mapped PE registry stays MEM_PRIVATE.
+            let p = mem::VirtualAlloc(std::ptr::null(), 0x1000, mem::MEM_COMMIT | mem::MEM_RESERVE, mem::PAGE_READWRITE);
+            assert!(!p.is_null());
+            let n = VirtualQuery(p, &mut mbi, std::mem::size_of::<mem::MEMORY_BASIC_INFORMATION>());
+            assert_eq!(n, std::mem::size_of::<mem::MEMORY_BASIC_INFORMATION>());
+            assert_eq!(mbi.State, mem::MEM_COMMIT);
+            assert_eq!(mbi.Type, mem::MEM_PRIVATE);
+            let _ = mem::VirtualFree(p, 0, mem::MEM_RELEASE);
+        }
+    }
+}

@@ -368,6 +368,20 @@ pub(in crate::hle::d3d12x) fn embedded_dxil_active() -> bool {
     EMBEDDED_DXIL_ACTIVE.load(Ordering::Acquire)
 }
 
+fn unwrap_embedded_dxil_stages(stages: [Option<&[u8]>; 5]) -> Option<[Option<Vec<u8>>; 5]> {
+    let mut unwrapped: [Option<Vec<u8>>; 5] = [None, None, None, None, None];
+    let mut any_unwrapped = false;
+    for (i, st) in stages.iter().enumerate() {
+        let Some(bytes) = *st else { continue };
+        if crate::gpu::recomp::pso::is_console(bytes) {
+            let pc_dxil = crate::gpu::xbox::extract_embedded_dxil(bytes)?;
+            unwrapped[i] = Some(pc_dxil);
+            any_unwrapped = true;
+        }
+    }
+    any_unwrapped.then_some(unwrapped)
+}
+
 /// If every console shader stage in `desc` carries embedded real DXIL bitcode (Xbox One XDAT),
 /// unwrap them into clean PC DXIL containers and build the graphics PSO natively on PC D3D12.
 unsafe fn try_embedded_dxil_graphics_pso(
@@ -388,19 +402,7 @@ unsafe fn try_embedded_dxil_graphics_pso(
         shader_bytes(&orig.HS),
         shader_bytes(&orig.GS),
     ];
-    let mut unwrapped: [Option<Vec<u8>>; 5] = [None, None, None, None, None];
-    let mut any_unwrapped = false;
-    for (i, st) in stages.iter().enumerate() {
-        let Some(bytes) = *st else { continue };
-        if crate::gpu::recomp::pso::is_console(bytes) {
-            let pc_dxil = crate::gpu::xbox::extract_embedded_dxil(bytes)?;
-            unwrapped[i] = Some(pc_dxil);
-            any_unwrapped = true;
-        }
-    }
-    if !any_unwrapped {
-        return None;
-    }
+    let unwrapped = unwrap_embedded_dxil_stages(stages)?;
 
     let mut copy: D3D12_GRAPHICS_PIPELINE_STATE_DESC = std::ptr::read(orig);
     if let Some(b) = &unwrapped[0] { copy.VS = bytecode(b); }
@@ -473,5 +475,37 @@ pub(super) unsafe fn graphics_pso(this: *mut c_void, desc: *const c_void, riid: 
         hr2
     } else {
         hr
+    }
+}
+
+#[cfg(test)]
+mod embedded_dxil_pso_tests {
+    use super::*;
+    use crate::gpu::xbox::tests::{container, embedded_dxil_sample, fssm, sample, CODE};
+
+    #[test]
+    fn embedded_dxil_pso_unwraps_console_stages_and_skips_xsx_nobc() {
+        let vs_emb = embedded_dxil_sample(1);
+        let ps_emb = embedded_dxil_sample(0);
+        let ps_nobc = sample(0, &[fssm(&CODE, &[(5, 1)])]);
+        let pc_only = container(&[(b"OSGN", &[0u8; 8])]);
+
+        // Pure PC shaders do not engage embedded DXIL unwrapping.
+        assert!(unwrap_embedded_dxil_stages([Some(&pc_only), None, None, None, None]).is_none());
+
+        // XSX RDNA2 NOBC shaders must stay on the RDNA2 translation path.
+        assert!(unwrap_embedded_dxil_stages([Some(&ps_nobc), None, None, None, None]).is_none());
+
+        // Mixed embedded-DXIL + NOBC stages must bail out atomically.
+        assert!(unwrap_embedded_dxil_stages([Some(&vs_emb), Some(&ps_nobc), None, None, None]).is_none());
+
+        // All console stages carrying real embedded DXIL unwrap cleanly to PC DXIL containers.
+        let out = unwrap_embedded_dxil_stages([Some(&vs_emb), Some(&ps_emb), None, None, None])
+            .expect("embedded DXIL stages must unwrap");
+        assert!(out[0].is_some() && out[1].is_some());
+        assert!(out[2].is_none() && out[3].is_none() && out[4].is_none());
+        assert!(!crate::gpu::xbox::is_xbox(out[0].as_ref().unwrap()));
+        assert!(!crate::gpu::xbox::is_xbox(out[1].as_ref().unwrap()));
+        assert!(!embedded_dxil_active());
     }
 }

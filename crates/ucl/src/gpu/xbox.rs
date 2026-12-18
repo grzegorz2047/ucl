@@ -963,6 +963,68 @@ pub(crate) mod tests {
         assert_eq!(vs.fssm.iter().map(|f| f.stage_label()).collect::<Vec<_>>(), vec!["ES", "VS"]);
     }
 
+    pub(crate) fn embedded_dxil_sample(kind: u32) -> Vec<u8> {
+        // Build an XDAT DXIL part whose nested header (entry 0x07) carries real LLVM bitcode
+        // ("BC\xC0\xDE") and is >= 0x20 bytes, matching an Xbox One embedded-DXIL container.
+        let mut nested = program_header(kind, 9, 0x10);
+        nested.extend_from_slice(b"BC\xc0\xde\x01\x02\x03\x04\x05\x06\x07\x08");
+        let blobs: Vec<(u32, Vec<u8>)> = vec![
+            (0x12, (0u8..16).collect()),
+            (XDAT_NESTED_HEADER, nested),
+        ];
+        let table = 0x18 + 12;
+        let mut data_at = table + blobs.len() * 12;
+        let mut xdat = b"XDAT".to_vec();
+        le32(&mut xdat, blobs.len() as u32);
+        le32(&mut xdat, table as u32);
+        for (id, b) in &blobs {
+            le32(&mut xdat, *id);
+            le32(&mut xdat, data_at as u32);
+            le32(&mut xdat, b.len() as u32);
+            data_at += b.len();
+        }
+        for (_, b) in &blobs {
+            xdat.extend_from_slice(b);
+        }
+        let mut outer = program_header(kind, 0x8000_0007, (0x10 + xdat.len()) as u32);
+        outer.extend_from_slice(&xdat);
+        outer.extend_from_slice(b"NOBC");
+        container(&[(b"SFI0", &[0; 8]), (b"OSGN", &[0xAA; 12]), (b"DXIL", &outer)])
+    }
+
+    #[test]
+    fn extract_embedded_dxil_unwraps_real_bitcode_and_rehashes_container() {
+        let blob = embedded_dxil_sample(0);
+        assert!(is_xbox(&blob));
+        let pc = extract_embedded_dxil(&blob).expect("must unwrap embedded BC\\xC0\\xDE DXIL");
+        assert!(!is_xbox(&pc), "unwrapped container must not retain XDAT wrapper");
+        assert_eq!(&pc[0..4], b"DXBC");
+        assert_eq!(&pc[4..20], &crate::gpu::dxil::container::hash(&pc[20..]));
+        let parts = container_parts(&pc).expect("valid rebuilt DXBC container");
+        let fourccs: Vec<&str> = parts.iter().map(|p| p.fourcc.as_str()).collect();
+        assert_eq!(fourccs, vec!["SFI0", "OSGN", "DXIL"]);
+        let osgn = parts.iter().find(|p| p.fourcc == "OSGN").unwrap();
+        assert_eq!(&pc[osgn.offset..osgn.offset + osgn.size], &[0xAA; 12]);
+        let dxil = parts.iter().find(|p| p.fourcc == "DXIL").unwrap();
+        let dxil_bytes = &pc[dxil.offset..dxil.offset + dxil.size];
+        assert_eq!(&dxil_bytes[8..12], b"DXIL");
+        let bc_off = u32::from_le_bytes(dxil_bytes[0x10..0x14].try_into().unwrap()) as usize;
+        assert_eq!(&dxil_bytes[8 + bc_off..8 + bc_off + 4], b"BC\xc0\xde");
+    }
+
+    #[test]
+    fn extract_embedded_dxil_rejects_nobc_and_pc_containers() {
+        let nobc = sample(0, &[fssm(&CODE, &[(5, 1)])]);
+        assert!(is_xbox(&nobc));
+        assert!(extract_embedded_dxil(&nobc).is_none());
+
+        let mut pc_dxil = program_header(0, 7, 0x10);
+        pc_dxil.extend_from_slice(b"BC\xc0\xde");
+        let pc = container(&[(b"DXIL", &pc_dxil)]);
+        assert!(!is_xbox(&pc));
+        assert!(extract_embedded_dxil(&pc).is_none());
+    }
+
     #[test]
     fn branch_target_after_endpgm_belongs_to_the_program() {
         // s_cbranch_scc0 → +12 ; s_mov ; s_endpgm ; [+12] s_mov ; s_endpgm  (PS discard exit)

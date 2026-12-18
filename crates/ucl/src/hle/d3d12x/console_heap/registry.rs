@@ -427,6 +427,40 @@ pub fn pc_gpu_handle(handle: u64) -> Option<u64> {
     (h.pc_gpu != 0).then(|| h.pc_gpu + (2 * s.k * h.inc) as u64)
 }
 
+const PC_TABLE_MAX: u32 = 8;
+
+/// Collect up to `PC_TABLE_MAX` contiguous non-zero source CPU descriptor handles starting at
+/// console slot `start_k` (out of `heap_slots`), stopping at the first unpopulated slot.
+fn pc_table_collect_srcs(
+    start_k: u32,
+    heap_slots: u32,
+    mut own_cpu: impl FnMut(u32) -> u64,
+) -> ([u64; PC_TABLE_MAX as usize], u32) {
+    let mut srcs = [0u64; PC_TABLE_MAX as usize];
+    let avail = heap_slots.saturating_sub(start_k).min(PC_TABLE_MAX);
+    let mut count = 0u32;
+    for j in 0..avail {
+        let cpu = own_cpu(start_k + j);
+        if cpu == 0 {
+            break;
+        }
+        srcs[j as usize] = cpu;
+        count += 1;
+    }
+    (srcs, count)
+}
+
+/// Reserve `count` contiguous stride-1 slots inside `[ring_base, ring_base + ring_len)`.
+fn pc_table_ring_advance(
+    ring_base: u32,
+    ring_len: u32,
+    cur: &std::sync::atomic::AtomicU32,
+    count: u32,
+) -> u32 {
+    let pos = cur.fetch_add(count, Ordering::Relaxed) % (ring_len - PC_TABLE_MAX);
+    ring_base + pos
+}
+
 /// Shader-visible PC GPU descriptor table handle for native PC DXIL pipelines.
 ///
 /// UCL's shared view heap interleaves SRV/UAV at stride 2 (`2*k`, `2*k+1`) for RDNA2-translated
@@ -435,7 +469,6 @@ pub fn pc_gpu_handle(handle: u64) -> Option<u64> {
 /// to `PC_TABLE_MAX` contiguous console slots (`own_cpu(k + j)`) into a dedicated ring inside
 /// `GLOBAL`. For sampler tables it returns the handle in `GLOBAL_SAMPLER` when hosted there.
 pub unsafe fn pc_gpu_table_handle(handle: u64) -> Option<u64> {
-    const PC_TABLE_MAX: u32 = 8;
     const PC_TABLE_RING_SLOTS: u32 = 524_288;
     static PC_RING_BASE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
     static PC_RING_LEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -467,29 +500,20 @@ pub unsafe fn pc_gpu_table_handle(handle: u64) -> Option<u64> {
     }
 
     // Collect up to PC_TABLE_MAX contiguous source CPU handles (`pc_srv`) from the console heap.
-    let mut srcs = [0u64; PC_TABLE_MAX as usize];
-    let mut count = 0u32;
     let mut owner_pages = Vec::new();
-    {
+    let (srcs, count) = {
         let heaps = HEAPS.lock().unwrap();
         let h = heaps.iter().find(|h| full >= h.shadow as u64 && full < (h.shadow + (h.n * h.slot_bytes()) as usize) as u64)?;
-        let avail = h.n.saturating_sub(s.k).min(PC_TABLE_MAX);
-        if avail == 0 {
-            return pc_gpu_handle(handle);
-        }
-        for j in 0..avail {
-            let slot_idx = s.k + j;
+        pc_table_collect_srcs(s.k, h.n, |slot_idx| {
             let cpu = h.own_cpu(slot_idx);
-            if cpu == 0 {
-                break;
+            if cpu != 0 {
+                if let Some(Some(page)) = h.own.get((slot_idx / PAGE_SLOTS) as usize) {
+                    owner_pages.push(page.clone());
+                }
             }
-            if let Some(Some(page)) = h.own.get((slot_idx / PAGE_SLOTS) as usize) {
-                owner_pages.push(page.clone());
-            }
-            srcs[j as usize] = cpu;
-            count += 1;
-        }
-    }
+            cpu
+        })
+    };
     if count == 0 {
         return pc_gpu_handle(handle);
     }
@@ -515,8 +539,7 @@ pub unsafe fn pc_gpu_table_handle(handle: u64) -> Option<u64> {
         (g.dev.clone(), g.cpu, g.gpu, g.inc, base, len)
     };
 
-    let pos = PC_RING_CUR.fetch_add(count, Ordering::Relaxed) % (ring_len - PC_TABLE_MAX);
-    let dst_idx = ring_base + pos;
+    let dst_idx = pc_table_ring_advance(ring_base, ring_len, &PC_RING_CUR, count);
     for j in 0..count {
         let dst = g_cpu + (dst_idx + j) as u64 * g_inc as u64;
         copy_views(&dev, 1, dst, srcs[j as usize]);
@@ -717,4 +740,51 @@ pub fn slot(cpu: u64) -> Option<Slot> {
         }
     }
     Some(finish_view_slot(&heaps[idx], k, page))
+}
+
+#[cfg(test)]
+mod pc_table_handle_tests {
+    use super::*;
+
+    #[test]
+    fn pc_gpu_table_handle_zero_and_xsx_bypass_match_pc_gpu_handle() {
+        assert!(!crate::hle::d3d12x::real::embedded_dxil_active());
+        unsafe {
+            assert_eq!(pc_gpu_table_handle(0), None);
+            assert_eq!(pc_gpu_table_handle(0x1234_5678_9ABC), pc_gpu_handle(0x1234_5678_9ABC));
+        }
+    }
+
+    #[test]
+    fn pc_table_compaction_packs_stride2_into_contiguous_stride1_ring_slots() {
+        // Simulate a stride-2 source heap (slot k -> base + 2*k*32), with a gap at slot 5.
+        let own_cpu = |k: u32| -> u64 {
+            if k == 5 { 0 } else { 0x1000 + (2 * k as u64) * 32 }
+        };
+        let (srcs, count) = pc_table_collect_srcs(2, 32, own_cpu);
+        assert_eq!(count, 3, "must stop at first unpopulated slot (k=5)");
+        assert_eq!(&srcs[..3], &[0x1000 + 4 * 32, 0x1000 + 6 * 32, 0x1000 + 8 * 32]);
+
+        // Clamp to PC_TABLE_MAX (8) when more than 8 contiguous slots exist.
+        let (srcs_full, count_full) = pc_table_collect_srcs(6, 32, own_cpu);
+        assert_eq!(count_full, PC_TABLE_MAX);
+        assert_eq!(srcs_full[0], 0x1000 + 12 * 32);
+        assert_eq!(srcs_full[7], 0x1000 + 26 * 32);
+
+        // Ring allocator yields contiguous stride-1 bases and wraps strictly within [base, base + len - PC_TABLE_MAX).
+        let cur = std::sync::atomic::AtomicU32::new(0);
+        let ring_base = 1000;
+        let ring_len = 24; // usable span = 16
+        let a = pc_table_ring_advance(ring_base, ring_len, &cur, 3);
+        let b = pc_table_ring_advance(ring_base, ring_len, &cur, 5);
+        let c = pc_table_ring_advance(ring_base, ring_len, &cur, 8);
+        let d = pc_table_ring_advance(ring_base, ring_len, &cur, 4);
+        assert_eq!(a, 1000);
+        assert_eq!(b, 1003);
+        assert_eq!(c, 1008);
+        assert_eq!(d, 1000, "16 % 16 wraps back to ring_base");
+        for idx in [a, b, c, d] {
+            assert!(idx >= ring_base && idx + PC_TABLE_MAX <= ring_base + ring_len);
+        }
+    }
 }

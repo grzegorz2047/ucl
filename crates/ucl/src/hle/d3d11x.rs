@@ -6266,4 +6266,72 @@ mod tests {
         assert_eq!(levels[2], Gcn2dMipLayout { offset: 40960, pitch_elems: 16, height_elems: 8, is_2d: false });
         assert_eq!(levels[3], Gcn2dMipLayout { offset: 43008, pitch_elems: 8, height_elems: 8, is_2d: false });
     }
+
+    #[test]
+    fn gcn_2d_thin1_offset_is_bijective_within_macro_surface() {
+        // Every (x, y) element in a 128x128 surface must map to a unique element slot inside
+        // the tiled surface footprint (no collisions or out-of-bounds writes).
+        for bpe in [4usize, 8, 16] {
+            let p2d = gcn_2d_params(bpe);
+            let (levels, total) = gcn_2d_thin1_mip_chain(128, 128, 1, 1, 1, bpe, &p2d);
+            let lv = levels[0];
+            assert!(lv.is_2d);
+            let pitch = lv.pitch_elems;
+            let mut seen = vec![false; total / bpe];
+            for y in 0..128 {
+                for x in 0..128 {
+                    let byte_off = gcn_2d_thin1_offset(x, y, pitch, bpe, &p2d);
+                    assert_eq!(byte_off % bpe, 0);
+                    let slot = byte_off / bpe;
+                    assert!(slot < seen.len(), "OOB slot {slot} >= {} for bpe={bpe} ({x},{y})", seen.len());
+                    assert!(!seen[slot], "collision at slot {slot} for bpe={bpe} ({x},{y})");
+                    seen[slot] = true;
+                }
+            }
+            assert_eq!(seen.iter().filter(|&&v| v).count(), 128 * 128);
+        }
+    }
+
+    #[test]
+    fn d3d11x_abi_v1_vs_v2_layouts_iids_and_topology() {
+        // Inline context struct ABI offsets
+        assert_eq!(std::mem::offset_of!(D3D11ContextXObj, out_of_line_flags), 0x168);
+        assert_eq!(std::mem::offset_of!(D3D11ContextXObj, m_function), 0x1A8);
+        assert_eq!(std::mem::offset_of!(D3D11ContextXV2Obj, udm_topology), 0x170);
+        assert_eq!(std::mem::offset_of!(D3D11ContextXV2Obj, out_of_line_flags), 0x390);
+        assert_eq!(std::mem::offset_of!(D3D11ContextXV2Obj, m_function), 0x3D0);
+
+        // Vtable slot alignment between ABI v1 (8 DeviceChild slots) and ABI v2+ (9 DeviceChild slots + inlined topology)
+        let v1 = context_x_vtbl();
+        let v2 = context_x_vtbl_v2();
+        assert_eq!(v1[0], v2[0]); // QueryInterface
+        assert_eq!(v1[8], v2[9]); // pre-topology +1 shift: VSSetConstantBuffers
+        assert_eq!(v1[13], v2[14]); // pre-topology +1 shift: DrawIndexed
+        assert_eq!(v1[34], v2[34]); // post-topology 0 shift: OMSetRenderTargets (+0x3D0 + 34*8 = +0x4E0)
+        assert_eq!(v1[54], v2[54]); // post-topology 0 shift: ClearDepthStencilView (+0x3D0 + 54*8 = +0x580)
+        assert_eq!(v1[155], v2[157]); // ContextX +2 shift: InsertFence
+        assert_eq!(v1[161], v2[163]); // ContextX +2 shift: PSSetFastConstantBuffer
+        assert_ne!(v1[10], v2[10]); // v2 uses packed CE-RAM PSSetShaderResources at slot 10
+
+        // ContextX IID matching across XDK revisions + early ERA IID
+        assert!(is_context_x_iid(IID_ID3D11_CONTEXTX));
+        assert!(is_context_x_iid(IID_ID3D11_CONTEXTX_EARLY));
+        assert!(is_context_x_iid(Guid::new(
+            0x48800095,
+            0x7134,
+            0x4BE7,
+            [0x91, 0x86, 0xB8, 0x6B, 0xEC, 0xB2, 0x64, 0x77],
+        )));
+        assert!(!is_context_x_iid(IID_ID3D11_DEVICE));
+        assert!(!is_context_x_iid(IID_ID3D11_CONTEXT));
+
+        // Topology register decoding & console misc flag scrubbing
+        assert_eq!(decode_xbox_v2_topology(0), None);
+        assert_eq!(decode_xbox_v2_topology(4), Some(4)); // direct TRIANGLELIST
+        assert_eq!(decode_xbox_v2_topology(4u64 << 41), Some(4)); // DI_PT_TRILIST
+        assert_eq!(decode_xbox_v2_topology(6u64 << 41), Some(5)); // DI_PT_TRISTRIP -> TRIANGLESTRIP
+        assert_eq!(decode_xbox_v2_topology(17u64 << 41), Some(4)); // DI_PT_RECTLIST -> TRIANGLELIST
+        assert_eq!(decode_xbox_v2_topology((9u64 << 41) | (3u64 << 52)), Some(35)); // 3-cp patchlist
+        assert_eq!(convert_misc_flags(D3D11X_MISC_FLAGS_MASK | 0x4), 0x4);
+    }
 }

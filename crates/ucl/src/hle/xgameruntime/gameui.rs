@@ -420,3 +420,48 @@ pub unsafe extern "system" fn XGameUiShowErrorDialogAsync(b: *mut XAsyncBlock, e
 pub unsafe extern "system" fn XGameUiShowErrorDialogResult(b: *mut XAsyncBlock) -> HRESULT {
     XAsyncGetResult(b, &ERROR_DIALOG_IDENTITY as *const u8 as *const c_void, 0, std::ptr::null_mut(), std::ptr::null_mut())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hle::xgameruntime::xasync::XAsyncGetStatus;
+    use crate::util::S_OK;
+
+    #[test]
+    fn gameui_rejects_null_async_blocks_and_output_pointers() {
+        unsafe {
+            assert_eq!(
+                XGameUiShowTextEntryAsync(std::ptr::null_mut(), std::ptr::null(), std::ptr::null(), std::ptr::null(), 0, 32),
+                E_INVALIDARG
+            );
+            assert_eq!(XGameUiShowTextEntryResultSize(std::ptr::null_mut(), std::ptr::null_mut()), E_INVALIDARG);
+            assert_eq!(XGameUiShowTextEntryResult(std::ptr::null_mut(), 0, std::ptr::null_mut(), std::ptr::null_mut()), E_INVALIDARG);
+            assert_eq!(
+                XGameUiShowMessageDialogAsync(
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0,
+                    0,
+                ),
+                E_INVALIDARG
+            );
+            assert_eq!(XGameUiShowMessageDialogResult(std::ptr::null_mut(), std::ptr::null_mut()), E_INVALIDARG);
+            assert_eq!(XGameUiShowErrorDialogAsync(std::ptr::null_mut(), 0, std::ptr::null()), E_INVALIDARG);
+        }
+    }
+
+    #[test]
+    fn gameui_show_error_dialog_completes_offline_without_ui_prompt() {
+        unsafe {
+            let mut block: XAsyncBlock = std::mem::zeroed();
+            let ctx = b"offline-test\0";
+            assert_eq!(XGameUiShowErrorDialogAsync(&mut block, 0x8007_0005u32 as i32, ctx.as_ptr()), S_OK);
+            assert_eq!(XAsyncGetStatus(&mut block, true), S_OK);
+            assert_eq!(XGameUiShowErrorDialogResult(&mut block), S_OK);
+        }
+    }
+}
