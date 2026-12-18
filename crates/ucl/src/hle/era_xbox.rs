@@ -1787,7 +1787,7 @@ fn poll_era_raw_reading() -> RawGamepadReading {
     let s = crate::hle::gameinput::poll();
     // Monotonic microsecond timestamp (safe non-zero counter)
     let ts = (crate::log::uptime() * 1_000_000.0) as u64 + 1;
-    // Exact 1:1 bit shift verified in XboxOnePlayer.exe:
+    // Exact 1:1 bit mapping from Xbox One ERA GamepadButtons to XInput:
     // gameinput: bit 0=MENU(0x1), 1=VIEW(0x2), 2=A(0x4) ... 13=RSTICK(0x2000)
     // ERA GamepadButtons: bit 2=Menu(0x4), 3=View(0x8), 4=A(0x10) ... 15=RightThumbstick(0x8000)
     RawGamepadReading {

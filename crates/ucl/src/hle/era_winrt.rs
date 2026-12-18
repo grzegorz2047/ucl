@@ -1492,7 +1492,7 @@ unsafe extern "system" fn ca_get_trust(_: *mut c_void, t: *mut i32) -> HRESULT {
     S_OK
 }
 unsafe extern "system" fn ca_get_id(_: *mut c_void, out: *mut HString) -> HRESULT {
-    if !out.is_null() { *out = make_hstring("Viper.App"); }
+    if !out.is_null() { *out = make_hstring("Title.App"); }
     S_OK
 }
 unsafe extern "system" fn ca_add_event(_: *mut c_void, _: *mut c_void, tok: *mut i64) -> HRESULT {
@@ -1545,7 +1545,7 @@ unsafe extern "system" fn ca_run(_: *mut c_void, view_source: *mut c_void) -> HR
         return hr;
     }
 
-    let entry = make_hstring("Viper.App");
+    let entry = make_hstring("Title.App");
     crate::xlog_info!("era: IFrameworkView::Load");
     let hr = ((*view_vtbl).load)(view, entry);
     crate::xlog_info!("era: IFrameworkView::Load -> hr={:#x}", hr as u32);
@@ -1733,7 +1733,7 @@ unsafe extern "system" fn lae_get_arguments(_: *mut c_void, out: *mut HString) -
     S_OK
 }
 unsafe extern "system" fn lae_get_tile_id(_: *mut c_void, out: *mut HString) -> HRESULT {
-    if !out.is_null() { *out = make_hstring("Viper.App"); }
+    if !out.is_null() { *out = make_hstring("Title.App"); }
     S_OK
 }
 
@@ -1987,11 +1987,11 @@ unsafe extern "system" fn pkg_get_dependencies(_: *mut c_void, out: *mut *mut c_
     S_OK
 }
 unsafe extern "system" fn pid_name(_: *mut c_void, s: *mut HString) -> HRESULT {
-    if !s.is_null() { *s = make_hstring("Viper"); }
+    if !s.is_null() { *s = make_hstring("Title"); }
     S_OK
 }
 unsafe extern "system" fn pid_version(_: *mut c_void, v: *mut [u16; 4]) -> HRESULT {
-    if !v.is_null() { *v = [1, 0, 1, 2]; }
+    if !v.is_null() { *v = [1, 0, 0, 0]; }
     S_OK
 }
 unsafe extern "system" fn pid_arch(_: *mut c_void, a: *mut i32) -> HRESULT {
@@ -2007,15 +2007,15 @@ unsafe extern "system" fn pid_pub(_: *mut c_void, s: *mut HString) -> HRESULT {
     S_OK
 }
 unsafe extern "system" fn pid_pub_id(_: *mut c_void, s: *mut HString) -> HRESULT {
-    if !s.is_null() { *s = make_hstring("zjr0dfhgjwvde"); }
+    if !s.is_null() { *s = make_hstring("0000000000000"); }
     S_OK
 }
 unsafe extern "system" fn pid_full_name(_: *mut c_void, s: *mut HString) -> HRESULT {
-    if !s.is_null() { *s = make_hstring("Viper_1.0.1.2_x64__zjr0dfhgjwvde"); }
+    if !s.is_null() { *s = make_hstring("Title_1.0.0.0_x64__0000000000000"); }
     S_OK
 }
 unsafe extern "system" fn pid_family_name(_: *mut c_void, s: *mut HString) -> HRESULT {
-    if !s.is_null() { *s = make_hstring("Viper_zjr0dfhgjwvde"); }
+    if !s.is_null() { *s = make_hstring("Title_0000000000000"); }
     S_OK
 }
 unsafe extern "system" fn folder_stub_1(_: *mut c_void, out: *mut *mut c_void) -> HRESULT {

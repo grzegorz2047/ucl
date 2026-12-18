@@ -1,10 +1,10 @@
 //! Xbox One ERA `d3d11_x.dll` HLE module (isolated from `d3d12_x.dll` / `d3d12_xs.dll`).
 //!
 //! Supports both Xbox One ERA D3D11X ABI generations (auto-selected via `pParameters->Version`):
-//! - **ABI v1** (`6.2.11064..6.2.11294`, `version < 0x20000`, e.g. `0x10009` / Dance Central Spotlight):
+//! - **ABI v1** (`6.2.11064..6.2.11294`, `version < 0x20000`, e.g. `0x10009`):
 //!   - `IDXGIObject` has `SetPrivateDataInterfaceGraphics` at slot 5 (+1 shift on DXGI interfaces).
 //!   - `ID3D11DeviceChild` has 8 slots (0..7); `ID3D11DeviceContextX` embeds `m_Function` at `+0x1A8`.
-//! - **ABI v2+** (`>= 6.2.13004 / 6.2.13346`, `version >= 0x20000`, e.g. `0x20011` / 7 Days to Die):
+//! - **ABI v2+** (`>= 6.2.13004 / 6.2.13346`, `version >= 0x20000`, e.g. `0x20011` / `0x20012`):
 //!   - `IDXGIObject` removes `SetPrivateDataInterfaceGraphics` (0 shift — matches PC DXGI slots).
 //!   - `ID3D11DeviceChild` adds `SetName` at slot 8 (9 slots: 0..8).
 //!   - `ID3D11DeviceContextX` embeds `D3D11XShaderUserDataManagerDraw` (`0x228` B), moves
@@ -3305,7 +3305,7 @@ unsafe fn dump_pc_draw_state(this: *mut c_void, draw_n: u64, count: u32, start: 
 }
 
 unsafe extern "system" fn ctx_draw_indexed(this: *mut c_void, start_and_count: u64, base_vertex: i32) {
-    // Xbox One packs (IndexCount << 32) | StartIndexLocation in both v1 and v2 (verified in viper & XboxOnePlayer)
+    // Xbox One packs (IndexCount << 32) | StartIndexLocation in both v1 and v2.
     let start = (start_and_count & 0xFFFF_FFFF) as u32;
     let count = (start_and_count >> 32) as u32;
     ctx_sync_v2_topology(this);
@@ -4069,7 +4069,7 @@ fn context_x_vtbl() -> &'static [usize; CTX_VTBL_LEN] {
     })
 }
 
-/// Xbox One ABI v2+ (`>= 6.2.13346`, `version >= 0x20000`, e.g. 7 Days to Die / August 2015 XDK):
+/// Xbox One ABI v2+ (`>= 6.2.13346`, `version >= 0x20000`):
 /// - `ID3D11DeviceChild` adds `SetName` at slot 8 (+1 shift on slots 9..25 vs v1).
 /// - `IASetPrimitiveTopology` is inlined into `D3D11XShaderUserDataManagerDraw::m_Topology` (+0x170)
 ///   and removed from the vtable, so slots 26..115 (`VSSetShaderResources`..`FinishCommandList`)
@@ -4758,7 +4758,7 @@ unsafe extern "system" fn dev_create_placement_buffer(
     // usage on PC so `UpdateSubresource` can sync them cleanly on bind.
     d.Usage = D3D11_USAGE_DEFAULT;
     d.CPUAccessFlags = 0;
-    // On Xbox One, titles (e.g. Valkyria Chronicles 4) create zero-cost placeholder placement
+    // On Xbox One, titles may create zero-cost placeholder placement
     // buffers with `va = NULL` and `ByteWidth = entire GPU heap` (e.g. 384 MiB) for CB/VB/IB.
     // Cap CBs to D3D11's 64 KiB HLSL maximum and `va = NULL` VB/IB placeholders to 16 MiB so
     // PC VRAM is not exhausted by multi-GB placeholder allocations.
