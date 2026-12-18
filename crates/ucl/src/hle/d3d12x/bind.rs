@@ -1949,7 +1949,7 @@ unsafe fn replay_pc_graphics_ops(list: &ID3D12GraphicsCommandList, ops: PcGfxOps
     for op in ops {
         match op {
             PcGfxOp::Table(i, handle) => {
-                if let Some(gpu) = super::console_heap::pc_gpu_handle(handle) {
+                if let Some(gpu) = super::console_heap::pc_gpu_table_handle(handle) {
                     list.SetGraphicsRootDescriptorTable(i, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu });
                 }
             }

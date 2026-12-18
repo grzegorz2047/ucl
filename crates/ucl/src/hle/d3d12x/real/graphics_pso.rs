@@ -359,10 +359,80 @@ pub(super) unsafe fn note_pipeline_for_dump(this: *mut c_void, desc: *const c_vo
     super::super::capture::note_graphics(*ppv as usize, d, &stages, graphics_wave32(this));
 }
 
+/// Set once an Xbox One embedded-DXIL graphics PSO (`XDAT` entry `0x07` with real `BC\xC0\xDE`
+/// bitcode) is built natively on PC D3D12. Stays `false` for all Xbox Series X|S RDNA2 (`NOBC`)
+/// titles so their CBV and descriptor-heap hot paths remain 100% untouched.
+static EMBEDDED_DXIL_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(in crate::hle::d3d12x) fn embedded_dxil_active() -> bool {
+    EMBEDDED_DXIL_ACTIVE.load(Ordering::Acquire)
+}
+
+/// If every console shader stage in `desc` carries embedded real DXIL bitcode (Xbox One XDAT),
+/// unwrap them into clean PC DXIL containers and build the graphics PSO natively on PC D3D12.
+unsafe fn try_embedded_dxil_graphics_pso(
+    this: *mut c_void,
+    f: PsoFn,
+    desc: *const c_void,
+    riid: *const GUID,
+    ppv: *mut *mut c_void,
+) -> Option<HRESULT> {
+    if desc.is_null() || !crate::gpu::shader::readable(desc as usize, std::mem::size_of::<D3D12_GRAPHICS_PIPELINE_STATE_DESC>()) {
+        return None;
+    }
+    let orig = &*(desc as *const D3D12_GRAPHICS_PIPELINE_STATE_DESC);
+    let stages = [
+        shader_bytes(&orig.VS),
+        shader_bytes(&orig.PS),
+        shader_bytes(&orig.DS),
+        shader_bytes(&orig.HS),
+        shader_bytes(&orig.GS),
+    ];
+    let mut unwrapped: [Option<Vec<u8>>; 5] = [None, None, None, None, None];
+    let mut any_unwrapped = false;
+    for (i, st) in stages.iter().enumerate() {
+        let Some(bytes) = *st else { continue };
+        if crate::gpu::recomp::pso::is_console(bytes) {
+            let pc_dxil = crate::gpu::xbox::extract_embedded_dxil(bytes)?;
+            unwrapped[i] = Some(pc_dxil);
+            any_unwrapped = true;
+        }
+    }
+    if !any_unwrapped {
+        return None;
+    }
+
+    let mut copy: D3D12_GRAPHICS_PIPELINE_STATE_DESC = std::ptr::read(orig);
+    if let Some(b) = &unwrapped[0] { copy.VS = bytecode(b); }
+    if let Some(b) = &unwrapped[1] { copy.PS = bytecode(b); }
+    if let Some(b) = &unwrapped[2] { copy.DS = bytecode(b); }
+    if let Some(b) = &unwrapped[3] { copy.HS = bytecode(b); }
+    if let Some(b) = &unwrapped[4] { copy.GS = bytecode(b); }
+    copy.CachedPSO = D3D12_CACHED_PIPELINE_STATE::default();
+    pc_topology_type(&mut copy);
+
+    let hr = finish_pso(this, f, &copy as *const _ as *const c_void, riid, ppv);
+    static LOGGED: AtomicU64 = AtomicU64::new(0);
+    let n = LOGGED.fetch_add(1, Ordering::Relaxed);
+    if n < 8 {
+        crate::xlog_info!("D3D12.X: embedded Xbox One DXIL graphics PSO #{n} -> hr={hr:#x}");
+    }
+    if hr >= 0 && !ppv.is_null() && !(*ppv).is_null() {
+        EMBEDDED_DXIL_ACTIVE.store(true, Ordering::Release);
+        let total: usize = unwrapped.iter().flatten().map(Vec::len).sum();
+        note_live_pso(*ppv as usize, NativePsoKind::Other, total);
+        return Some(hr);
+    }
+    None
+}
+
 /// `dev_create_graphics_pso`; `stream`: the desc is a pipeline stream's (`stream_pipeline`).
 pub(super) unsafe fn graphics_pso(this: *mut c_void, desc: *const c_void, riid: *const GUID, ppv: *mut *mut c_void, stream: bool, cacheable: bool) -> HRESULT {
     super::super::null::capture_graphics_desc(desc as *const u8);
     let f: PsoFn = std::mem::transmute(orig_fn(this, slot_of(this, "CreateGraphicsPipelineState")));
+    if let Some(hr) = try_embedded_dxil_graphics_pso(this, f, desc, riid, ppv) {
+        return hr;
+    }
     let (translated, missed) = if super::super::pso_async::enabled() { attempt(|| translated_graphics_pso(this, f, desc, riid, ppv, cacheable)) } else { (translated_graphics_pso(this, f, desc, riid, ppv, cacheable), false) };
     if missed {
         let build = if cacheable { build_graphics } else { build_graphics_uncacheable };

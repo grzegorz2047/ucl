@@ -6,6 +6,7 @@
 pub mod accessibility;
 pub mod api;
 pub mod gamesave;
+pub mod gameui;
 pub mod gdk_table;
 pub mod networking;
 pub mod taskqueue;
@@ -19,6 +20,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use crate::util::{write_cstr_out, E_INVALIDARG, E_NOT_FOUND, E_NOT_SUFFICIENT_BUFFER, E_NOT_SUPPORTED, HRESULT, S_OK};
 use accessibility::*;
 use gamesave::*;
+use gameui::*;
 use networking::*;
 use taskqueue::*;
 use api::{InitializeApiImpl, InitializeApiImplEx, InitializeApiImplEx2, QueryApiImpl, UninitializeApiImpl, XErrorReport};
@@ -166,6 +168,14 @@ pub fn exports() -> Vec<(&'static str, usize)> {
         // store (offline)
         XStoreCreateContext,
         XStoreCloseContextHandle,
+        // game UI (native Win32 offline dialogs)
+        XGameUiShowTextEntryAsync,
+        XGameUiShowTextEntryResultSize,
+        XGameUiShowTextEntryResult,
+        XGameUiShowMessageDialogAsync,
+        XGameUiShowMessageDialogResult,
+        XGameUiShowErrorDialogAsync,
+        XGameUiShowErrorDialogResult,
     ]
 }
 

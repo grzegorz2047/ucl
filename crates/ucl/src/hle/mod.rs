@@ -91,6 +91,8 @@ pub const MFPLAT: &str = "mfplat.dll";
 pub const DXCOMPILER: &str = "dxcompiler_xs.dll";
 /// the console's texture layout library (`xg`)
 pub const XG: &str = "xg_xs.dll";
+/// Xbox One texture layout library (`xg_x.dll`, 0x1740-byte XG_RESOURCE_LAYOUT)
+pub const XG_X: &str = "xg_x.dll";
 /// the console's DirectStorage (`dstorage`)
 pub const XCRDAPI: &str = "xcrdapi.dll";
 /// the console's user32 subset (windows, the message loop): the PC user32
@@ -112,6 +114,7 @@ fn build(config: &Config) -> Registry {
         HleModule::new(MINUSERX, user::exports(), &["user32.dll"]),
         HleModule::new(XCRDAPI, dstorage::exports(), &[]),
         HleModule::new(XG, xg::exports(), &[]),
+        HleModule::new(XG_X, xg::exports_xb1(), &[]),
         HleModule::new(ACPHAL, acphal::exports(), &[]),
         HleModule::new(GAMEINPUT, gameinput::exports(), &[]),
     ];
@@ -182,7 +185,9 @@ fn build(config: &Config) -> Registry {
     let s = idx(XCRDAPI);
     routes.push((XCRDAPI.into(), Route::Hle(s)));
     let g = idx(XG);
-    routes.push((XG.into(), Route::Hle(g)));
+    routes.push(("xg_xs.dll".into(), Route::Hle(g)));
+    let gx = idx(XG_X);
+    routes.push(("xg_x.dll".into(), Route::Hle(gx)));
     let ap = idx(ACPHAL);
     for p in ["acphal.dll", "xapu.dll", "chad.dll"] {
         routes.push((p.into(), Route::Hle(ap)));

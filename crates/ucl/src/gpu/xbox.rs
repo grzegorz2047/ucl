@@ -201,6 +201,73 @@ pub fn is_xbox(blob: &[u8]) -> bool {
     find_xdat(blob).is_some()
 }
 
+/// Xbox One (`d3d12_x.dll`) shader containers often embed real LLVM/DXIL bitcode (`BC\xC0\xDE`)
+/// inside XDAT entry `0x07` (`XDAT_NESTED_HEADER`) instead of `"NOBC"`.
+/// When present, rebuild a clean PC-compatible DXBC/DXIL container with the XDAT wrapper stripped
+/// and a freshly computed retail DXBC digest so PC Direct3D 12 can run the shader natively.
+pub fn extract_embedded_dxil(blob: &[u8]) -> Option<Vec<u8>> {
+    let parts = container_parts(blob)?;
+    let (dxil_part, x) = find_xdat(blob)?;
+    let d = &blob[dxil_part.offset..dxil_part.offset + dxil_part.size];
+    let entries = xdat_entries(d, x)?;
+    let &(_, offset, size) = entries.iter().find(|&&(id, _, _)| id == XDAT_NESTED_HEADER)?;
+    let nested_bytes = d.get(offset..offset + size)?;
+    // Verify nested DxilProgramHeader contains real LLVM bitcode ("BC\xC0\xDE"), not "NOBC".
+    if nested_bytes.len() < 0x20 || &nested_bytes[8..12] != b"DXIL" {
+        return None;
+    }
+    let bc_off = rd32(nested_bytes, 0x10)? as usize;
+    let bc_abs = 8usize.checked_add(bc_off)?;
+    if nested_bytes.get(bc_abs..bc_abs + 4) != Some(b"BC\xc0\xde") {
+        return None;
+    }
+
+    // Rebuild DXBC container replacing the DXIL part with `nested_bytes`.
+    let mut new_parts: Vec<(&[u8], &[u8])> = Vec::with_capacity(parts.len());
+    for p in &parts {
+        let fcc = p.fourcc.as_bytes();
+        if fcc.len() != 4 {
+            continue;
+        }
+        if p.fourcc == "DXIL" {
+            new_parts.push((b"DXIL", nested_bytes));
+        } else {
+            new_parts.push((fcc, &blob[p.offset..p.offset + p.size]));
+        }
+    }
+
+    let header_size = 32 + new_parts.len() * 4;
+    let mut total_size = header_size;
+    for &(_, data) in &new_parts {
+        total_size += 8 + ((data.len() + 3) & !3);
+    }
+
+    let mut out = Vec::with_capacity(total_size);
+    out.extend_from_slice(b"DXBC");
+    out.extend_from_slice(&[0u8; 16]); // digest placeholder
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&(total_size as u32).to_le_bytes());
+    out.extend_from_slice(&(new_parts.len() as u32).to_le_bytes());
+
+    let mut cur = header_size;
+    for &(_, data) in &new_parts {
+        out.extend_from_slice(&(cur as u32).to_le_bytes());
+        cur += 8 + ((data.len() + 3) & !3);
+    }
+    for &(fcc, data) in &new_parts {
+        out.extend_from_slice(fcc);
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(data);
+        while out.len() % 4 != 0 {
+            out.push(0);
+        }
+    }
+
+    let digest = super::dxil::container::hash(&out[20..]);
+    out[4..20].copy_from_slice(&digest);
+    Some(out)
+}
+
 /// Parse a console shader container. `None` when the blob is not one (no DXBC container,
 /// no DXIL part or no XDAT inside it) – PC shaders included.
 pub fn parse(blob: &[u8]) -> Option<XboxShader> {

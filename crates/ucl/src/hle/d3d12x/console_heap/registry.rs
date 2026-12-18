@@ -427,6 +427,104 @@ pub fn pc_gpu_handle(handle: u64) -> Option<u64> {
     (h.pc_gpu != 0).then(|| h.pc_gpu + (2 * s.k * h.inc) as u64)
 }
 
+/// Shader-visible PC GPU descriptor table handle for native PC DXIL pipelines.
+///
+/// UCL's shared view heap interleaves SRV/UAV at stride 2 (`2*k`, `2*k+1`) for RDNA2-translated
+/// shaders, whereas native PC DXIL descriptor tables (`SetGraphicsRootDescriptorTable`) expect
+/// contiguous stride-1 descriptors (`base + 0, base + 1, ...`). For view tables this compacts up
+/// to `PC_TABLE_MAX` contiguous console slots (`own_cpu(k + j)`) into a dedicated ring inside
+/// `GLOBAL`. For sampler tables it returns the handle in `GLOBAL_SAMPLER` when hosted there.
+pub unsafe fn pc_gpu_table_handle(handle: u64) -> Option<u64> {
+    const PC_TABLE_MAX: u32 = 8;
+    const PC_TABLE_RING_SLOTS: u32 = 524_288;
+    static PC_RING_BASE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+    static PC_RING_LEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    static PC_RING_CUR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+    if handle == 0 {
+        return None;
+    }
+    if !super::super::real::embedded_dxil_active() {
+        return pc_gpu_handle(handle);
+    }
+    let full = if handle < (1u64 << 32) {
+        crate::gpu::uma::get().map(|u| u.base() as u64 + handle)?
+    } else {
+        handle
+    };
+    let s = slot(full)?;
+    if s.sampler {
+        if s.shared_srv != 0 {
+            let gs = GLOBAL_SAMPLER.lock().unwrap();
+            if let Some(g) = gs.as_ref() {
+                let base_gpu = g.heap.GetGPUDescriptorHandleForHeapStart().ptr;
+                return Some(base_gpu + s.index as u64 * g.inc as u64);
+            }
+        }
+        let heaps = HEAPS.lock().unwrap();
+        let h = heaps.iter().find(|h| full >= h.shadow as u64 && full < (h.shadow + (h.n * h.slot_bytes()) as usize) as u64)?;
+        return (h.pc_gpu != 0).then(|| h.pc_gpu + (s.k * h.inc) as u64);
+    }
+
+    // Collect up to PC_TABLE_MAX contiguous source CPU handles (`pc_srv`) from the console heap.
+    let mut srcs = [0u64; PC_TABLE_MAX as usize];
+    let mut count = 0u32;
+    let mut owner_pages = Vec::new();
+    {
+        let heaps = HEAPS.lock().unwrap();
+        let h = heaps.iter().find(|h| full >= h.shadow as u64 && full < (h.shadow + (h.n * h.slot_bytes()) as usize) as u64)?;
+        let avail = h.n.saturating_sub(s.k).min(PC_TABLE_MAX);
+        if avail == 0 {
+            return pc_gpu_handle(handle);
+        }
+        for j in 0..avail {
+            let slot_idx = s.k + j;
+            let cpu = h.own_cpu(slot_idx);
+            if cpu == 0 {
+                break;
+            }
+            if let Some(Some(page)) = h.own.get((slot_idx / PAGE_SLOTS) as usize) {
+                owner_pages.push(page.clone());
+            }
+            srcs[j as usize] = cpu;
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return pc_gpu_handle(handle);
+    }
+
+    let (dev, g_cpu, g_gpu, g_inc, ring_base, ring_len) = {
+        let mut guard = GLOBAL.lock().unwrap();
+        let g = guard.as_mut()?;
+        let mut base = PC_RING_BASE.load(Ordering::Acquire);
+        let mut len = PC_RING_LEN.load(Ordering::Acquire);
+        if base == u32::MAX {
+            let avail_global = g.cap.saturating_sub(g.next);
+            let want = PC_TABLE_RING_SLOTS.min(avail_global / 2);
+            if want >= PC_TABLE_MAX * 2 {
+                base = g.next;
+                g.next += want;
+                len = want;
+                PC_RING_LEN.store(len, Ordering::Release);
+                PC_RING_BASE.store(base, Ordering::Release);
+            } else {
+                return Some(g.gpu + s.index as u64 * g.inc as u64);
+            }
+        }
+        (g.dev.clone(), g.cpu, g.gpu, g.inc, base, len)
+    };
+
+    let pos = PC_RING_CUR.fetch_add(count, Ordering::Relaxed) % (ring_len - PC_TABLE_MAX);
+    let dst_idx = ring_base + pos;
+    for j in 0..count {
+        let dst = g_cpu + (dst_idx + j) as u64 * g_inc as u64;
+        copy_views(&dev, 1, dst, srcs[j as usize]);
+    }
+    drop(owner_pages);
+    Some(g_gpu + dst_idx as u64 * g_inc as u64)
+}
+
 /// A console slot: where its descriptor goes and its PC descriptors.
 #[derive(Clone, Copy, Debug)]
 pub struct Slot {

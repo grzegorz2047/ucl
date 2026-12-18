@@ -702,6 +702,101 @@ fn check_desc_window(site: super::super::va_checks::Site, va: u64, bytes: u64) {
 /// (`desc::cbv_words`; unified memory, anything else gets an empty V#). No PC CBV: translated
 /// shaders read buffers through `mem`. One in a GPU view of the title's memory asks for its
 /// tiles (`gpu_view_demand`).
+/// 256-byte-aligned upload ring for Xbox One CBVs whose `BufferLocation` is only 16-byte aligned
+/// (PC D3D12 `CreateConstantBufferView` requires 256-byte alignment and triggers device removal otherwise).
+struct AlignedCbvRing {
+    _res: ID3D12Resource,
+    cpu: *mut u8,
+    gpu: u64,
+    cap: usize,
+}
+unsafe impl Send for AlignedCbvRing {}
+
+static ALIGNED_CBV_RING: Mutex<Option<AlignedCbvRing>> = Mutex::new(None);
+static ALIGNED_CBV_CUR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+unsafe fn stage_aligned_cbv(this: *mut c_void, console_va: u64, size: u32) -> Option<u64> {
+    const RING_CAP: usize = 64 << 20; // 64 MiB raw PC upload ring (zero mid-frame wraparound)
+    let copy_len = size as usize;
+    let aligned_len = (copy_len + 255) & !255;
+    if copy_len == 0 || aligned_len > 65536 {
+        return None;
+    }
+    let src_addr = super::super::list_x::cpu_at(console_va) as usize;
+    if !crate::gpu::shader::readable(src_addr, copy_len) {
+        return None;
+    }
+    let (ring_cpu, ring_gpu, cap) = {
+        let mut g = ALIGNED_CBV_RING.lock().unwrap();
+        if g.is_none() {
+            let hp = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_UPLOAD,
+                ..Default::default()
+            };
+            let rd = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Alignment: 0,
+                Width: RING_CAP as u64,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN,
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: D3D12_RESOURCE_FLAG_NONE,
+            };
+            // Call raw PC ID3D12Device::CreateCommittedResource (#27) directly, bypassing UCL's
+            // console UMA hook so this ring is a pure PC upload buffer with direct CPU->GPU writes.
+            type RawCreateCommitted = unsafe extern "system" fn(
+                *mut c_void,
+                *const D3D12_HEAP_PROPERTIES,
+                D3D12_HEAP_FLAGS,
+                *const D3D12_RESOURCE_DESC,
+                D3D12_RESOURCE_STATES,
+                *const D3D12_CLEAR_VALUE,
+                *const windows::core::GUID,
+                *mut *mut c_void,
+            ) -> HRESULT;
+            let raw_create: RawCreateCommitted = std::mem::transmute(orig_fn(this, 27));
+            let mut raw_res: *mut c_void = std::ptr::null_mut();
+            let iid = <ID3D12Resource as windows::core::Interface>::IID;
+            let hr = raw_create(
+                this,
+                &hp,
+                D3D12_HEAP_FLAG_NONE,
+                &rd,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                std::ptr::null(),
+                &iid,
+                &mut raw_res,
+            );
+            if hr >= 0 && !raw_res.is_null() {
+                let r = ID3D12Resource::from_raw(raw_res);
+                let mut mapped: *mut c_void = std::ptr::null_mut();
+                let range = D3D12_RANGE { Begin: 0, End: 0 };
+                if r.Map(0, Some(&range), Some(&mut mapped)).is_ok() && !mapped.is_null() {
+                    let gpu = r.GetGPUVirtualAddress();
+                    *g = Some(AlignedCbvRing {
+                        _res: r,
+                        cpu: mapped as *mut u8,
+                        gpu,
+                        cap: RING_CAP,
+                    });
+                }
+            }
+        }
+        let r = g.as_ref()?;
+        (r.cpu, r.gpu, r.cap)
+    };
+    let off = ALIGNED_CBV_CUR.fetch_add(aligned_len, Ordering::Relaxed) % (cap - 65536);
+    let dst = ring_cpu.add(off);
+    std::ptr::copy_nonoverlapping(src_addr as *const u8, dst, copy_len);
+    if aligned_len > copy_len {
+        std::ptr::write_bytes(dst.add(copy_len), 0, aligned_len - copy_len);
+    }
+    Some(ring_gpu + off as u64)
+}
+
 pub(super) unsafe extern "system" fn dev_create_cbv_x(this: *mut c_void, desc: *const D3D12_CONSTANT_BUFFER_VIEW_DESC, cpu: u64) {
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailViewDescriptor);
     let _t = crate::hle::api_cost::time_if(super::super::write_watch_stats::deep(), crate::hle::api_cost::Call::ViewDescriptor);
@@ -740,6 +835,23 @@ pub(super) unsafe extern "system" fn dev_create_cbv_x(this: *mut c_void, desc: *
     super::super::gpu_view_demand::want(super::super::gpu_view_demand::Path::Cbv, va, size as u64);
     let _slot_guard = begin_untracked_slot_overwrite(&slot);
     super::super::console_heap::write(&slot, &words);
+    if slot.pc_srv != 0 && super::graphics_pso::embedded_dxil_active() {
+        let raw_pc_va = if va == 0 { 0 } else { super::super::list_x::pc_va_of(va) };
+        let pc_va = if va != 0 && (raw_pc_va == 0 || (raw_pc_va & 255) != 0) {
+            stage_aligned_cbv(this, va, size).unwrap_or(0)
+        } else {
+            raw_pc_va
+        };
+        let aligned_size = size.saturating_add(255) & !255;
+        let pc_desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+            BufferLocation: pc_va,
+            SizeInBytes: if pc_va == 0 { 0 } else { aligned_size },
+        };
+        let f: unsafe extern "system" fn(*mut c_void, *const D3D12_CONSTANT_BUFFER_VIEW_DESC, u64) =
+            std::mem::transmute(orig_fn(this, 17));
+        f(this, &pc_desc, slot.pc_srv);
+        super::super::console_heap::publish(&slot, false, 0);
+    }
 }
 
 /// The V# of a constant buffer view of `size` bytes at `va`, when shaders reach it there: the

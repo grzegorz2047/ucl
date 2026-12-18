@@ -38,7 +38,8 @@ mod cpu_pages;
 mod registry;
 use registry::*;
 pub use registry::{
-    SAMPLER_SLOT, SLOT, Slot, Taken, base, free, own_pages, own_run, pc_gpu_handle, pc_samplers,
+    SAMPLER_SLOT, SLOT, Slot, Taken, base, free, own_pages, own_run, pc_gpu_handle,
+    pc_gpu_table_handle, pc_samplers,
     register, sampler_cmp_copy_span, sampler_cmp_range, sampler_cmp_remaining, sampler_cmp_stride,
     sampler_zero_split, slot, start, take, unregister,
 };
