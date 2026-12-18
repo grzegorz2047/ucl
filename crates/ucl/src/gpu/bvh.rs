@@ -1277,24 +1277,39 @@ fn walk(
             }
         }
     }
-    let hdr_bytes = if h52 == COMPACT_HEADER_BYTES as u32 {
+    let hdr_w0 = word(&hdr, 0);
+    // Uncompressed v6 BLASes (`0x80000006` / `0x80020006`) use a 64-byte header followed by a
+    // parent table `[64..h52)` and 64-byte leaves starting at `h52`. Small BLASes can have
+    // `h52` in `64..256` (e.g. `0x80` or `0xc0`), so their first leaf sits below `HEADER_BYTES`
+    // (256) and must not be cut as `bad node id`.
+    let small_v6_blas = !top
+        && (hdr_w0 & 0x8100_FFFF) == 0x8000_0006
+        && (COMPACT_HEADER_BYTES as u32..HEADER_BYTES as u32).contains(&h52)
+        && h52 % 64 == 0;
+    let want_hdr_bytes = if h52 == COMPACT_HEADER_BYTES as u32 {
+        COMPACT_HEADER_BYTES
+    } else if small_v6_blas {
+        h52 as usize
+    } else {
+        HEADER_BYTES
+    };
+    let hdr_bytes = if want_hdr_bytes == COMPACT_HEADER_BYTES {
         COMPACT_HEADER_BYTES as u64
     } else {
-        match mem.get(base + COMPACT_HEADER_BYTES as u64, &mut hdr[COMPACT_HEADER_BYTES..]) {
-            Ok(()) => HEADER_BYTES as u64,
+        match mem.get(base + COMPACT_HEADER_BYTES as u64, &mut hdr[COMPACT_HEADER_BYTES..want_hdr_bytes]) {
+            Ok(()) => want_hdr_bytes as u64,
             Err(true) => {
                 note_cut(&mut r, "byte cap", 0, 0, 0, base & !(WALK_TILE - 1), 0, false, 0, [0; 4], true);
                 return r;
             }
             Err(false) => {
-                touch(&mut unreadable, base, HEADER_BYTES as u64);
+                touch(&mut unreadable, base, want_hdr_bytes as u64);
                 r.unreadable_tiles = coalesce_tiles(unreadable);
                 note_cut(&mut r, "header unreadable", 0, 0, 0, base & !(WALK_TILE - 1), 0, false, 0, [0; 4], true);
                 return r;
             }
         }
     };
-    let hdr_w0 = word(&hdr, 0);
     let compressed_hdr = is_compressed_header(&hdr);
     // the parent of node n at base + 4·(n / 64 − shift); h56 is a signed i32 byte offset
     // (negative when the parent-pointer table precedes `base`, e.g. in the previous 64 KiB tile).

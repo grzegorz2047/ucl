@@ -778,3 +778,84 @@ fn static_negative_h56_leaf_nodes_do_not_overtouch_preceding_tile() {
         "static negative-h56 leaf must never falsely touch the preceding 64 KiB tile"
     );
 }
+
+#[test]
+fn small_uncompressed_v6_blas_with_h52_below_256_walks_leaves_and_rejects_parent_table_nodes() {
+    const BLAS_AT: u64 = 0x14_0050_0100;
+    // Real hardware uncompressed small v6 BLAS (`0x80000006`) with 64 B header, 128 B parent table
+    // `[0x40..0xc0)`, leaves starting at `h52 = 0xc0` (`node 0x18`, `0x20`), and root box32 at
+    // `0x200` (`node 0x44`, children `[0x18, INVALID, 0x20, INVALID]`).
+    let h52 = 0xc0u32;
+    let h56 = 0x40u32;
+    let root = ((0x200 / 8) as u32) | BOX32; // 0x44
+    let leaf0 = (0xc0 / 8) as u32; // 0x18 (below HEADER_BYTES = 256!)
+    let leaf1 = (0x100 / 8) as u32; // 0x20
+    let mut blas = vec![0u8; 0x200 + BOX_BYTES];
+    put(&mut blas, 0, &[0x8000_0006]);
+    put(&mut blas, 12, &[2]);
+    put(&mut blas, 40, &[0x200]);
+    put(&mut blas, ROOT_AT, &[root]);
+    put(&mut blas, 52, &[h52, h56]);
+    put(&mut blas, 0x200, &[leaf0, INVALID, leaf1, INVALID]);
+
+    let inst = Instance {
+        transform: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
+        id: 0,
+        mask: 0xFF,
+        contribution: 0,
+        flags: 0,
+        blas_address: BLAS_AT,
+        blas_root: root,
+        blas_bounds: ([-1.0; 3], [1.0; 3]),
+    };
+    let top = build_top(&[inst]);
+    let s = walk_all(&[(TOP_AT, top.data.clone()), (BLAS_AT, blas.clone())], &Limits::default());
+    assert_eq!(s.cut, None, "leaf0 at +0xc0 must not be cut as bad node id");
+    assert_eq!(s.bottoms.len(), 1);
+    let b = &s.bottoms[0];
+    assert_eq!(b.nodes, 3);
+    assert_eq!(b.cut, None);
+    // leaf0 (+0xc0) parent is at +0x40; root (+0x200) parent is at +0x54..+0x58.
+    assert_eq!(b.parents, Some((BLAS_AT + 0x40, BLAS_AT + 0x58)));
+    assert_eq!(b.span, (BLAS_AT, BLAS_AT + 0x200 + BOX_BYTES as u64));
+
+    // A bogus child pointing inside the parent table `[0x40..0xc0)` (`node 0x08` -> +0x40 < h52)
+    // must still be rejected as `bad node id`.
+    put(&mut blas, 0x200, &[0x08, INVALID, leaf1, INVALID]);
+    let s_bad = walk_all(&[(TOP_AT, top.data.clone()), (BLAS_AT, blas.clone())], &Limits::default());
+    assert_eq!(s_bad.bottoms[0].cut, Some("bad node id"));
+
+    // Second observed small v6 size: `h52 = 0x80` (64 B parent table `[0x40..0x80)`, leaf0 at
+    // `+0x80` -> `node 0x10`). Leaf at `+0x80` walks cleanly; node inside `[0x40..0x80)` is cut.
+    {
+        let leaf_80 = (0x80 / 8) as u32; // 0x10
+        let mut blas80 = vec![0u8; 0x200 + BOX_BYTES];
+        put(&mut blas80, 0, &[0x8000_0006]);
+        put(&mut blas80, 12, &[2]);
+        put(&mut blas80, 40, &[0x200]);
+        put(&mut blas80, ROOT_AT, &[root]);
+        put(&mut blas80, 52, &[0x80, 0x40]);
+        put(&mut blas80, 0x200, &[leaf_80, INVALID, leaf1, INVALID]);
+        let s80 = walk_all(&[(TOP_AT, top.data.clone()), (BLAS_AT, blas80.clone())], &Limits::default());
+        assert_eq!(s80.cut, None, "leaf at +0x80 must not be cut as bad node id");
+        assert_eq!(s80.bottoms[0].nodes, 3);
+        assert_eq!(s80.bottoms[0].cut, None);
+        put(&mut blas80, 0x200, &[0x08, INVALID, leaf1, INVALID]);
+        let s80_bad = walk_all(&[(TOP_AT, top.data.clone()), (BLAS_AT, blas80)], &Limits::default());
+        assert_eq!(s80_bad.bottoms[0].cut, Some("bad node id"));
+    }
+
+    // Non-64B-aligned `h52` (e.g. `0xa0`) must NOT take the compact path and stays on the 256 B
+    // header bound (`leaf0 = 0x18` at `+0xc0 < 256` is cut as `bad node id`).
+    {
+        let mut unaligned = vec![0u8; 0x200 + BOX_BYTES];
+        put(&mut unaligned, 0, &[0x8000_0006]);
+        put(&mut unaligned, 12, &[2]);
+        put(&mut unaligned, 40, &[0x200]);
+        put(&mut unaligned, ROOT_AT, &[root]);
+        put(&mut unaligned, 52, &[0xa0, 0x40]);
+        put(&mut unaligned, 0x200, &[leaf0, INVALID, leaf1, INVALID]);
+        let su = walk_all(&[(TOP_AT, top.data), (BLAS_AT, unaligned)], &Limits::default());
+        assert_eq!(su.bottoms[0].cut, Some("bad node id"));
+    }
+}
