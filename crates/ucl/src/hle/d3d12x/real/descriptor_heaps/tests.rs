@@ -614,7 +614,7 @@ fn deferred_small_below_threshold_stays_on_placeholder_and_materializes_committe
         assert_eq!(bytes(sb.shared_srv), placeholder_view, "slot b shared SRV stays on placeholder while busy");
         let busy_summary = super::super::super::vram::deferred_lazy_summary().expect("deferred summary while busy");
         assert!(
-            busy_summary.contains("1 not quiet; 1 textures waiting"),
+            busy_summary.contains("1 not quiet;") && busy_summary.contains("1 textures waiting"),
             "busy flush summary must report waiting texture: {busy_summary}"
         );
 
@@ -642,7 +642,7 @@ fn deferred_small_below_threshold_stays_on_placeholder_and_materializes_committe
             "memory_report counts the committed resource of a materialized small texture"
         );
         assert!(summary.contains("srv-rewrite flushes 2"), "{summary}");
-        assert!(summary.contains("1 not quiet; 0 textures waiting"), "{summary}");
+        assert!(summary.contains("1 not quiet;") && summary.contains("0 textures waiting"), "{summary}");
         assert!(!summary.contains("max waited 0 ms"), "waited rewrite must report non-zero max waited: {summary}");
 
         drop(real_res);

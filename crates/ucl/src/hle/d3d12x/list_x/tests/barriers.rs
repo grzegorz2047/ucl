@@ -523,6 +523,7 @@ fn scoped_uav_barrier_keeps_list_dirty_for_subsequent_global_uav() {
     let scoped_uav = [2, 0, tex_raw as u32, (tex_raw as u64 >> 32) as u32, 0, 0, 0, 0];
     let global_uav = [2, 0, 0, 0, 0, 0, 0, 0];
 
+    let _vram_lock = super::super::super::vram::VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     unsafe {
         // Without positive `PAGES` ownership, an unknown texture pointer MUST fail closed to global UAV(NULL).
         assert!(is_uav_dirty(ptr));
@@ -903,6 +904,7 @@ fn scoped_full_slot146_multisub_castable_skip_and_non_uav_layout_uav_access_neve
     let rt_lo = rt_raw as u32;
     let rt_hi = (rt_raw as u64 >> 32) as u32;
 
+    let _vram_lock = super::super::super::vram::VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     unsafe {
         let multi_res = ID3D12Resource::from_raw_borrowed(&multi_ptr).unwrap();
         super::super::super::vram::register_castable_primary_with_override(
@@ -1300,6 +1302,7 @@ fn has_castable_ops_gates_non_castable_lists_and_is_buffer_uses_tls_cache() {
     const PAIR: &[DXGI_FORMAT] = &[DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R9G9B9E5_SHAREDEXP];
     super::super::super::barrier_groups::forget(cast_raw);
 
+    let _vram_lock = super::super::super::vram::VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     unsafe {
         let cast_res = ID3D12Resource::from_raw_borrowed(&cast_ptr).unwrap();
         super::super::super::vram::register_castable_primary_with_override(

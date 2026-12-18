@@ -4495,6 +4495,7 @@ mod tests {
             let alias = alias_opt.unwrap();
             let alias_raw = alias.as_raw() as usize;
 
+            let _vram_lock = vram::VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let _guard = vram::register_test_castable_alias(
                 alias_raw,
                 primary_raw,
@@ -6334,6 +6335,7 @@ mod tests {
             barrier_stats::ScopedBarriersMode::Off,
         );
 
+        let _vram_lock = vram::VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let registered = super::super::super::depth_uav::register_with_twins_for_test(
             depth_raw,
             64,

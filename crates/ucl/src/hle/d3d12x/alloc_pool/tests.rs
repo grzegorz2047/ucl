@@ -3350,10 +3350,10 @@ fn current_resolves_swaps_without_locking_state_and_reset_list_commits_once() {
     assert_eq!(recording_backing(list), None);
 
     // Successful native reset commits `of_list`, `types`, and `recordings` under one STATE lock
-    // (holding STATE is forbidden during the driver reset callback, verified via `try_lock`).
+    // (holding STATE on this thread is forbidden during the driver reset callback).
     let hr_ok = reset_list(list, alloc, D3D12_COMMAND_LIST_TYPE_DIRECT.0, |backing| {
         assert_eq!(backing, spare);
-        assert!(STATE.try_lock().is_ok(), "STATE must not be held during reset callback");
+        assert!(state_free_on_this_thread(), "STATE must not be held during reset callback");
         0
     });
     assert_eq!(hr_ok, 0);

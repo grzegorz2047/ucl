@@ -382,7 +382,7 @@ fn sharded_lists_concurrent_access_and_aba_release_safety() {
                     });
                     assert_eq!(LISTS.with_if_present(key, |s| s.bound_pso), Some(iter + 100));
                     clear_segment_state(key);
-                    assert_eq!(LISTS.with_if_present(key, |s| s.bound_pso), Some(iter + 100));
+                    assert_eq!(LISTS.with_if_present(key, |s| (s.allocator, s.bound_pso)), Some((alloc, 0)));
                     on_release(key);
                     assert!(!LISTS.contains(key));
                     assert_eq!(LISTS.tracked_type(key), None);

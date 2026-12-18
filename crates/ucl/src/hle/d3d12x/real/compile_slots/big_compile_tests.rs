@@ -818,7 +818,10 @@ fn adaptive_cached_blob_caps_speculative_ahead_to_one_unthrottled_and_zero_throt
             || true,
             || false,
             || promoted_t.load(Ordering::Acquire),
-            || !promoted_t.load(Ordering::Acquire),
+            // `wanted` takes precedence over `ahead` inside `big_compile_turn_with_priority`;
+            // keeping `ahead = || true` avoids a TOCTOU window where `promoted` flips between
+            // the two predicate evaluations and classifies the waiter as `Normal`.
+            || true,
             || false,
         );
         let _ = p_tx.send(g.admission().class);

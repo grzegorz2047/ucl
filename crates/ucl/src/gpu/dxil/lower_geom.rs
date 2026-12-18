@@ -314,7 +314,9 @@ mod tests {
             let k = translate_geometry(&code, KernelOptions { wave64: true, split, mem_windows: 1, sampler_base: 0 }, &g).unwrap();
             if split && dxc::location().is_ok() {
                 let text = crate::gpu::dxil::validate::disassemble(&k.dxil).unwrap();
-                assert!(text.lines().any(|l| l.contains("@dx.op.binary.i32(i32 40,") && l.contains(", i32 8184)")), "missing lds_top clamp:\n{text}");
+                // Split Geometry allocates single-buffered `Partner::Present` scratch (`2 * 1 + 1 = 3`
+                // dwords at the top of 8192-dword TGSM), clamping guest LDS to `lds_top = 8188`.
+                assert!(text.lines().any(|l| l.contains("@dx.op.binary.i32(i32 40,") && l.contains(", i32 8188)")), "missing lds_top clamp:\n{text}");
                 assert!(text.contains("icmp ult i32 ") && text.contains(", 63"), "missing k < maxv guard:\n{text}");
             }
         }

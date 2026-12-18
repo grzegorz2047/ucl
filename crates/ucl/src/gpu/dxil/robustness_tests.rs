@@ -111,8 +111,9 @@ fn a_group_barrier_of_several_hardware_waves_uses_safe_barrier_directly() {
     let cs = |threads| CsInterface { threads, user_sgprs: 4, tgid: [true, false, false], tg_size: false, tid_components: 1, lds_bytes: None };
     // 16 x 16 threads: 8 hardware waves in the split form, 4 native 64-lane ones, 8 of a
     // 32-lane program; and the two 32-lane halves of one console wave.
-    // Non-split multi-wave compute always uses `safe_barrier_sync`; split compute skips it
-    // only when `UCL_X64_UNIFORM_BARRIER_SYNC=1` proves all barriers workgroup-uniform.
+    // Non-split multi-wave compute always uses `safe_barrier_sync`; split compute lowers uniform
+    // barriers to `GROUP_SYNC` when `Partner::Present` (default ON) or `UCL_X64_UNIFORM_BARRIER_SYNC=1`
+    // proves all barriers workgroup-uniform, and falls back to `safe_barrier_sync` when both are off.
     for (wave64, split, threads) in [(true, false, [16, 16, 1]), (false, false, [16, 16, 1])] {
         let k = kernel::translate_compute(&code, o(wave64, split), &cs(threads))
             .unwrap_or_else(|e| panic!("failed to translate wave64 {wave64}, split {split}, {threads:?}: {e}"));
@@ -120,16 +121,19 @@ fn a_group_barrier_of_several_hardware_waves_uses_safe_barrier_directly() {
         assert!(dis.contains("@ucl_bar = external addrspace(3) global [2 x i32]"), "expected safe barrier storage: {dis}");
         assert!(dis.contains("cmpxchg"), "expected safe barrier cmpxchg: {dis}");
     }
-    if std::env::var_os("UCL_X64_UNIFORM_BARRIER_SYNC").is_none() {
+    if std::env::var_os("UCL_X64_PARTNER_PRESENT_VERIFIED").is_none()
+        && std::env::var_os("UCL_X64_UNIFORM_BARRIER_SYNC").is_none()
+    {
         for threads in [[16, 16, 1], [64, 1, 1]] {
             let k = kernel::translate_compute(&code, o(true, true), &cs(threads))
-                .unwrap_or_else(|e| panic!("failed to translate split default safe_barrier {threads:?}: {e}"));
+                .unwrap_or_else(|e| panic!("failed to translate split default Partner::Present {threads:?}: {e}"));
             let dis = super::validate::disassemble(&k.dxil).expect("disassemble");
-            assert!(dis.contains("@ucl_bar = external addrspace(3) global [2 x i32]"), "expected default safe barrier storage: {dis}");
-            assert!(dis.contains("cmpxchg"), "expected default safe barrier cmpxchg: {dis}");
+            assert!(dis.contains("dx.op.barrier(i32 80, i32 9)"), "expected default Partner::Present GROUP_SYNC: {dis}");
+            assert!(!dis.contains("@ucl_bar"), "default Partner::Present split compute must omit @ucl_bar: {dis}");
         }
     }
     for threads in [[16, 16, 1], [64, 1, 1]] {
+        let _pp_off = crate::gpu::recomp::emit::set_x64_partner_present_verified_for_test(false);
         let _off = crate::gpu::recomp::emit::set_x64_uniform_barrier_sync_for_test(false);
         let k = kernel::translate_compute(&code, o(true, true), &cs(threads))
             .unwrap_or_else(|e| panic!("failed to translate split safe_barrier {threads:?}: {e}"));
@@ -138,6 +142,7 @@ fn a_group_barrier_of_several_hardware_waves_uses_safe_barrier_directly() {
         assert!(dis.contains("cmpxchg"), "expected safe barrier cmpxchg: {dis}");
     }
     for threads in [[16, 16, 1], [64, 1, 1]] {
+        let _pp_off = crate::gpu::recomp::emit::set_x64_partner_present_verified_for_test(false);
         let _on = crate::gpu::recomp::emit::set_x64_uniform_barrier_sync_for_test(true);
         let k = kernel::translate_compute(&code, o(true, true), &cs(threads))
             .unwrap_or_else(|e| panic!("failed to translate split uniform barrier {threads:?}: {e}"));
@@ -154,12 +159,15 @@ fn a_group_barrier_of_several_hardware_waves_uses_safe_barrier_directly() {
     kernel::translate(&code, o(true, true)).expect("kernel");
     // a mesh program's compute pass: two console waves a group, as a retail title's
     let ms = |threads| crate::gpu::recomp::MsInterface { outputs: vec![el("SV_Position", 0, 1, 3, 0, 0xF)], threads, max_vertices: 64, max_primitives: 64, params: None };
-    for split in [true, false] {
-        let k = kernel::translate_mesh(&code, o(true, split), &ms(128))
-            .unwrap_or_else(|e| panic!("mesh pass failed (split {split}): {e}"));
-        let dis = super::validate::disassemble(&k.dxil).expect("disassemble");
-        assert!(dis.contains("@ucl_bar = external addrspace(3) global [2 x i32]"), "mesh safe barrier storage (split {split}): {dis}");
-        assert!(dis.contains("cmpxchg"), "mesh safe barrier cmpxchg (split {split}): {dis}");
+    {
+        let _pp_off = crate::gpu::recomp::emit::set_x64_partner_present_verified_for_test(false);
+        for split in [true, false] {
+            let k = kernel::translate_mesh(&code, o(true, split), &ms(128))
+                .unwrap_or_else(|e| panic!("mesh pass failed (split {split}): {e}"));
+            let dis = super::validate::disassemble(&k.dxil).expect("disassemble");
+            assert!(dis.contains("@ucl_bar = external addrspace(3) global [2 x i32]"), "mesh safe barrier storage (split {split}): {dis}");
+            assert!(dis.contains("cmpxchg"), "mesh safe barrier cmpxchg (split {split}): {dis}");
+        }
     }
     let one_ms = kernel::translate_mesh(&code, o(true, false), &ms(64)).expect("a mesh pass of one 64-lane wave");
     assert!(!super::validate::disassemble(&one_ms.dxil).expect("dis").contains("@ucl_bar"));
@@ -170,13 +178,26 @@ fn a_group_barrier_of_several_hardware_waves_uses_safe_barrier_directly() {
         ("S_BARRIER", "ENC_SOPP", &[], None),
         ("DS_READ_B32", "ENC_DS", &[("VDST", 2), ("ADDR", 1)], None),
     ]);
-    for split in [true, false] {
-        let k = kernel::translate_mesh(&with_lds, o(true, split), &ms(128))
-            .unwrap_or_else(|e| panic!("mesh+LDS safe barrier failed (split {split}): {e}"));
+    {
+        let _pp_off = crate::gpu::recomp::emit::set_x64_partner_present_verified_for_test(false);
+        for split in [true, false] {
+            let k = kernel::translate_mesh(&with_lds, o(true, split), &ms(128))
+                .unwrap_or_else(|e| panic!("mesh+LDS safe barrier failed (split {split}): {e}"));
+            let dis = super::validate::disassemble(&k.dxil).expect("disassemble");
+            assert!(dis.contains("@ucl_lds = external addrspace(3) global [8192 x i32]"), "expected ucl_lds: {dis}");
+            assert!(!dis.contains("@ucl_bar"), "LDS shader must not allocate extra @ucl_bar past 32 KiB: {dis}");
+            assert!(dis.contains("cmpxchg"), "expected safe barrier cmpxchg in LDS shader: {dis}");
+        }
+    }
+    // Under verified `Partner::Present`, uniform split mesh+LDS lowers `S_BARRIER` to `GROUP_SYNC`.
+    {
+        let _pp_on = crate::gpu::recomp::emit::set_x64_partner_present_verified_for_test(true);
+        let k = kernel::translate_mesh(&with_lds, o(true, true), &ms(128))
+            .unwrap_or_else(|e| panic!("mesh+LDS Partner::Present failed: {e}"));
         let dis = super::validate::disassemble(&k.dxil).expect("disassemble");
         assert!(dis.contains("@ucl_lds = external addrspace(3) global [8192 x i32]"), "expected ucl_lds: {dis}");
-        assert!(!dis.contains("@ucl_bar"), "LDS shader must not allocate extra @ucl_bar past 32 KiB: {dis}");
-        assert!(dis.contains("cmpxchg"), "expected safe barrier cmpxchg in LDS shader: {dis}");
+        assert!(!dis.contains("@ucl_bar"), "Partner::Present mesh+LDS must omit @ucl_bar: {dis}");
+        assert!(dis.contains("dx.op.barrier(i32 80, i32 9)"), "Partner::Present mesh+LDS must use GROUP_SYNC: {dis}");
     }
 }
 

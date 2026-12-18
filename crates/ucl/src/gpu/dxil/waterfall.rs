@@ -2973,9 +2973,10 @@ mod tests {
         }
         {
             let _gw_on = crate::gpu::recomp::emit::set_x64_global_waitcnt_order_for_test(true);
-            let k = super::super::kernel::translate_compute(&gcode, ko, &cs).expect("translate split-w64 global+waterfall");
-            super::super::validate::validate(&k.dxil).expect("validate split-w64 global+waterfall");
-            let dis = super::super::validate::disassemble(&k.dxil).expect("disasm split-w64 global+waterfall");
+            let _pp_off = crate::gpu::recomp::emit::set_x64_partner_present_verified_for_test(false);
+            let k = super::super::kernel::translate_compute(&gcode, ko, &cs).expect("translate split-w64 global+waterfall (spin)");
+            super::super::validate::validate(&k.dxil).expect("validate split-w64 global+waterfall (spin)");
+            let dis = super::super::validate::disassemble(&k.dxil).expect("disasm split-w64 global+waterfall (spin)");
             assert!(!dis.contains("@dx.op.waveReadLaneAt"), "waterfall loop must still collapse:\n{dis}");
             assert!(
                 dis.contains("call void @dx.op.barrier(i32 80, i32 2)"),
@@ -2983,7 +2984,23 @@ mod tests {
             );
             assert!(
                 dis.contains("call void @dx.op.barrier(i32 80, i32 8)"),
-                "collapsed waterfall S_WAITCNT vmcnt(0) must emit spin_exchange TGSM_FENCE under UCL_X64_GLOBAL_WAITCNT_ORDER=1:\n{dis}"
+                "collapsed waterfall S_WAITCNT vmcnt(0) must emit spin_exchange TGSM_FENCE under Partner::Spin:\n{dis}"
+            );
+        }
+        {
+            let _gw_on = crate::gpu::recomp::emit::set_x64_global_waitcnt_order_for_test(true);
+            let _pp_on = crate::gpu::recomp::emit::set_x64_partner_present_verified_for_test(true);
+            let k = super::super::kernel::translate_compute(&gcode, ko, &cs).expect("translate split-w64 global+waterfall (present)");
+            super::super::validate::validate(&k.dxil).expect("validate split-w64 global+waterfall (present)");
+            let dis = super::super::validate::disassemble(&k.dxil).expect("disasm split-w64 global+waterfall (present)");
+            assert!(!dis.contains("@dx.op.waveReadLaneAt"), "waterfall loop must still collapse:\n{dis}");
+            assert!(
+                dis.contains("call void @dx.op.barrier(i32 80, i32 2)"),
+                "collapsed waterfall S_WAITCNT vmcnt(0) must emit UAV_FENCE_GLOBAL under Partner::Present:\n{dis}"
+            );
+            assert!(
+                dis.matches("call void @dx.op.barrier(i32 80, i32 9)").count() >= 2,
+                "collapsed waterfall S_WAITCNT vmcnt(0) must emit GROUP_SYNC meet under Partner::Present:\n{dis}"
             );
         }
     }

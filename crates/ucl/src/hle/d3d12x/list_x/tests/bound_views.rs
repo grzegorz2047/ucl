@@ -130,6 +130,7 @@ fn a_wait_on_a_gpu_view_reads_its_cpu_view() {
     const SIZE: usize = 0x2D_0000;
     let u = sixteen_windows();
     let span = super::super::super::bind::view_span_of(&u);
+    let _vram_lock = super::super::super::vram::VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let g = u.view_reserve(SIZE).expect("a GPU view");
     unsafe {
         let c = VirtualAlloc(std::ptr::null(), SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize;

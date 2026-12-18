@@ -1017,19 +1017,49 @@ fn gpu_native_16bit_raw_store_handles_even_odd_and_8bit() {
         sampler_base: 0,
     };
 
-    let heap_raw_counts = |dis: &str| -> (usize, usize) {
+    let heap_raw_counts = |dis: &str| -> (usize, Vec<String>) {
         let mut plain = 0usize;
-        let mut coh = 0usize;
+        let mut coh_handles = Vec::new();
         for line in dis.lines() {
             if line.contains("dx.op.annotateHandle") {
                 if line.contains("{ i32 4107, i32 0 }") {
                     plain += 1;
                 } else if line.contains("{ i32 20491, i32 0 }") {
-                    coh += 1;
+                    if let Some((lhs, _)) = line.trim().split_once(" = ") {
+                        coh_handles.push(lhs.to_string());
+                    }
                 }
             }
         }
-        (plain, coh)
+        (plain, coh_handles)
+    };
+    let assert_coherent_handles_only_atomic_add = |dis: &str, coh_handles: &[String], ctx: &str| {
+        // Uniform-handle hoisting may split the single GLOBAL_ATOMIC_ADD into a uniform fast handle
+        // and a non-uniform slow handle (1..=2 handles); every coherent handle must feed ONLY
+        // `dx.op.atomicBinOp` Add (op 0), never plain stores or `st_part` And/Or RMWs.
+        assert!(
+            (1..=2).contains(&coh_handles.len()),
+            "{ctx}: only GLOBAL_ATOMIC_ADD must use globallycoherent handle (coh={coh_handles:?})\n{dis}"
+        );
+        let mut atomic_add_uses = 0usize;
+        for h in coh_handles {
+            let needle = format!("%dx.types.Handle {h},");
+            let add_needle = format!("@dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle {h}, i32 0,");
+            for line in dis.lines() {
+                if line.contains(&needle) {
+                    assert!(
+                        line.contains(&add_needle),
+                        "{ctx}: coherent handle {h} used by non-Add op: {line}\n{dis}"
+                    );
+                    atomic_add_uses += 1;
+                }
+            }
+        }
+        assert_eq!(
+            atomic_add_uses,
+            coh_handles.len(),
+            "{ctx}: every coherent handle must be consumed by GLOBAL_ATOMIC_ADD (uses={atomic_add_uses}, coh={coh_handles:?})\n{dis}"
+        );
     };
 
     let (dxil_on, dxil_off) = {
@@ -1052,8 +1082,8 @@ fn gpu_native_16bit_raw_store_handles_even_odd_and_8bit() {
                 "UCL_NATIVE_16BIT_STORE=1 must emit rawBufferStore.i16:\n{dis_on}"
             );
             let (plain_on, coh_on) = heap_raw_counts(&dis_on);
-            assert!(plain_on >= 4, "native 16-bit + plain st_part RMWs must use plain handles (plain={plain_on}, coh={coh_on})");
-            assert_eq!(coh_on, 1, "only GLOBAL_ATOMIC_ADD must use globallycoherent handle (plain={plain_on}, coh={coh_on})");
+            assert!(plain_on >= 4, "native 16-bit + plain st_part RMWs must use plain handles (plain={plain_on}, coh={})", coh_on.len());
+            assert_coherent_handles_only_atomic_add(&dis_on, &coh_on, "native 16-bit on");
 
             let dis_off = crate::gpu::dxil::validate::disassemble(&k_off.dxil).unwrap();
             assert!(
@@ -1061,7 +1091,7 @@ fn gpu_native_16bit_raw_store_handles_even_odd_and_8bit() {
                 "opt-out (off) must not emit rawBufferStore.i16"
             );
             let (_, coh_off) = heap_raw_counts(&dis_off);
-            assert_eq!(coh_off, 1, "non-GLC st_part RMWs must use plain handle even when native 16-bit is off (coh={coh_off})");
+            assert_coherent_handles_only_atomic_add(&dis_off, &coh_off, "native 16-bit off");
         }
         (k_on.dxil, k_off.dxil)
     };

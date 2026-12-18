@@ -22,6 +22,7 @@ fn resolve_rejects_unrepresentable_ranges_before_recording() {
     let mut list = List { vt: unsafe { ext.as_ptr().add(1) }, seen: Vec::new() };
     let ptr = (&mut list as *mut List).cast();
     let dest = 0x7700_0240;
+    let _vram_lock = super::super::super::vram::VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     real::set_test_console_buffer(dest, Some((0x4560_0000, 64)));
     let resolve = |first, count, offset| unsafe {
         resolve_query_data_x(ptr, 0x1000, D3D12_QUERY_TYPE_TIMESTAMP, first, count, dest, offset)

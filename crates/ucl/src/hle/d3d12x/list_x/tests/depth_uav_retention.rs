@@ -106,6 +106,7 @@ fn resource_barrier_retains_depth_and_stencil_twins_across_early_release_and_sub
     let (stencil_twin, stencil_twin_ref) = make_tracked_resource(stencil_outside);
     let (through, through_ref) = make_tracked_resource(through_outside);
 
+    let _vram_lock = super::super::super::vram::VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // Console format 20 (D32S8, PC format 19) with DEPTH_WRITE (0x10) initial state.
     assert!(super::super::super::depth_uav::register_with_twins_for_test(
         depth_raw,
@@ -194,6 +195,7 @@ fn uav_clear_and_bundle_retain_depth_uav_twin_and_release_outside_lists() {
     let bundle = 0x7E57_D002usize;
     let parent = 0x7E57_D003usize;
 
+    let _vram_lock = super::super::super::vram::VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     assert!(super::super::super::depth_uav::register_with_twins_for_test(
         depth_raw,
         64,
