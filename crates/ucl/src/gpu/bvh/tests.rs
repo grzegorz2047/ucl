@@ -502,13 +502,13 @@ fn walk_records_unreadable_tiles_separately_from_reachable_tiles() {
 }
 
 /// Helper: build a valid dehydrated `0x81020006` compressed BLAS header with exact byte size
-/// `(nodes_64b + 1) * 64`. `h52` is header-relative (`leaf_start = 64 + h52`), while `w40`
-/// (`off_hier`) is absolute (`64 + h52 + num_leaves * 64`).
+/// `(nodes_64b + 1) * 64`. `h52` (`off_leaves`) is absolute (`>= 64`), and `w40` (`off_hier`)
+/// is 128-byte aligned past the leaf array (`(h52 + num_leaves * 64).next_multiple_of(128)`).
 fn make_compressed_blas(total_bytes: usize, h52: u32, num_leaves: u32, root: u32) -> Vec<u8> {
     assert!(total_bytes >= 128 && total_bytes % 64 == 0);
     let mut data = vec![0u8; total_bytes];
     let nodes_64b = (total_bytes / 64 - 1) as u32;
-    let off_hier = COMPRESSED_HEADER_BYTES as u32 + h52 + num_leaves * 64;
+    let off_hier = (h52 + num_leaves * 64).next_multiple_of(128);
     let h56 = (64i32 - (num_leaves as i32) * 4) as u32;
     put(&mut data, 0, &[0x8102_0006, nodes_64b]);
     put(&mut data, 12, &[num_leaves]);
@@ -530,7 +530,7 @@ fn compressed_blas_valid_header_and_o_n_tiles_walk() {
     let mut blas = make_compressed_blas(TOTAL, h52, num_leaves, root);
     // Fill interior with dehydrated chunk descriptors (0x0400_0000 / 0x0200_0000) that would
     // look like +512 MiB child offsets if a node walk were mistakenly attempted.
-    for off in (COMPRESSED_HEADER_BYTES + h52 as usize..TOTAL).step_by(64) {
+    for off in (h52 as usize..TOTAL).step_by(64) {
         put(&mut blas, off, &[0x0400_0000, 0x0200_0000, 0x0400_0000, 0x0200_0000]);
     }
     assert_eq!(compressed_blas_bytes(&blas), Some(TOTAL as u64));
@@ -553,7 +553,7 @@ fn compressed_blas_valid_header_and_o_n_tiles_walk() {
     let b = &s.bottoms[0];
     assert_eq!(b.nodes, (TOTAL / 64 - 1) as u64);
     assert_eq!(b.span, (BLAS_AT, BLAS_AT + TOTAL as u64));
-    assert_eq!(b.parents, Some((BLAS_AT + 64, BLAS_AT + 64 + h52 as u64)));
+    assert_eq!(b.parents, Some((BLAS_AT + 64, BLAS_AT + h52 as u64)));
     assert_eq!(b.tiles, tiles_of(BLAS_AT, TOTAL as u64));
     assert!(b.unreadable_tiles.is_empty());
 
@@ -594,21 +594,79 @@ fn compressed_blas_corrupted_header_falls_back_to_normal_walk() {
         put(&mut d, 4, &[0]);
         assert_eq!(compressed_blas_bytes(&d), None);
     }
-    // Header-relative w52 < 64 (e.g. w52 == 0) is legal when 64 + w52 + num_leaves*64 == off_hier.
+    // Both odd and even leaf counts align off_hier up to 128 B.
     {
-        let zero_rel = make_compressed_blas(4096, 0, 16, ((4096 - 128) / 8) as u32 | BOX32);
-        assert_eq!(compressed_blas_bytes_checked(&zero_rel), Ok(4096));
+        let odd_leaves = make_compressed_blas(4096, 0x100, 15, ((4096 - 128) / 8) as u32 | BOX32);
+        assert_eq!(compressed_blas_bytes_checked(&odd_leaves), Ok(4096));
     }
-    // Absolute leaf_start (64 + w52) > total_bytes rejected with off_leaves_oob.
+    // Absolute w52 < 64 or > total_bytes rejected with off_leaves_oob.
     {
         let mut d = valid.clone();
-        put(&mut d, 52, &[4096]);
+        put(&mut d, 52, &[32]);
         assert_eq!(compressed_blas_bytes_checked(&d), Err("off_leaves_oob"));
     }
-    // off_hier mismatch (including the legacy absolute w52 + num_leaves * 64 without +64) rejected.
     {
         let mut d = valid.clone();
-        put(&mut d, 40, &[0x100 + 16 * 64]);
+        put(&mut d, 52, &[4096 + 64]);
+        assert_eq!(compressed_blas_bytes_checked(&d), Err("off_leaves_oob"));
+    }
+    // (a) Non-64B-aligned w52 is rejected explicitly (never silently rounded up by align_up(128)),
+    // while 64B-aligned non-128B-aligned w52 (e.g. 0xc0) is handled explicitly via the 128B
+    // hierarchy alignment rule.
+    {
+        let mut d = valid.clone();
+        put(&mut d, 12, &[1]);
+        put(&mut d, 52, &[0x60]); // 32B-aligned, not 64B-aligned; (0x60 + 64).next_multiple_of(128) would be 0x100
+        put(&mut d, 40, &[0x100]);
+        assert_eq!(compressed_blas_bytes_checked(&d), Err("off_leaves_unaligned"));
+    }
+    {
+        // w52 = 0xc0 (64B-aligned, non-128B-aligned): 1 leaf ends at 0x100 (already 128B-aligned);
+        // 2 leaves end at 0x140 -> requires 128B-aligned w40 = 0x180 (0x140 rejected).
+        let ok_c0_1 = make_compressed_blas(4096, 0xc0, 1, ((4096 - 128) / 8) as u32 | BOX32);
+        assert_eq!(compressed_blas_bytes_checked(&ok_c0_1), Ok(4096));
+        let ok_c0_2 = make_compressed_blas(4096, 0xc0, 2, ((4096 - 128) / 8) as u32 | BOX32);
+        assert_eq!(compressed_blas_bytes_checked(&ok_c0_2), Ok(4096));
+        let mut bad_c0_2 = ok_c0_2;
+        put(&mut bad_c0_2, 40, &[0x140]);
+        assert_eq!(compressed_blas_bytes_checked(&bad_c0_2), Err("off_hier_mismatch"));
+    }
+    // (b) Overflow near u32::MAX (and u32-wrapping leaf_bytes) is rejected cleanly via u64 checked
+    // arithmetic / checked_next_multiple_of without panic or wraparound spoofing.
+    {
+        let mut d = valid.clone();
+        put(&mut d, 12, &[u32::MAX]);
+        assert_eq!(compressed_blas_bytes_checked(&d), Err("off_hier_mismatch"));
+    }
+    {
+        // In 32-bit wrapping math: 0x80 + 0x03ff_ffff * 64 wraps to 0x40 -> align_up(128) == 0x80.
+        let mut d = valid.clone();
+        put(&mut d, 52, &[0x80]);
+        put(&mut d, 12, &[0x03ff_ffff]);
+        put(&mut d, 40, &[0x80]);
+        assert_eq!(compressed_blas_bytes_checked(&d), Err("off_hier_mismatch"));
+    }
+    {
+        let mut d = valid.clone();
+        put(&mut d, 52, &[u32::MAX]);
+        assert_eq!(compressed_blas_bytes_checked(&d), Err("off_leaves_oob"));
+    }
+    {
+        let mut d = valid.clone();
+        put(&mut d, 4, &[u32::MAX]);
+        assert_eq!(compressed_blas_bytes_checked(&d), Err("total_bytes_oob"));
+    }
+    // (c) Hierarchy starting exactly at total_bytes - 64 (0x440 - 0x40 = 0x400, 128B-aligned).
+    {
+        let root_at_tail = ((0x400 / 8) as u32) | BOX32;
+        let tail_hier = make_compressed_blas(0x440, 0x80, 14, root_at_tail);
+        assert_eq!(word(&tail_hier, 40), 0x400);
+        assert_eq!(compressed_blas_bytes_checked(&tail_hier), Ok(0x440));
+    }
+    // off_hier mismatch (e.g. off by +64 on an even leaf count, or unaligned) rejected.
+    {
+        let mut d = valid.clone();
+        put(&mut d, 40, &[0x100 + 17 * 64]);
         assert_eq!(compressed_blas_bytes_checked(&d), Err("off_hier_mismatch"));
     }
     // root offset out of [64, total_bytes - 64] rejected.
@@ -648,7 +706,7 @@ fn compressed_blas_compact_128_bytes_does_not_read_past_128b() {
     // 256-byte aligned (as encoded in TLAS instance word @60 = addr >> 8); only 128 B mapped.
     const BLAS_AT: u64 = 0x14_0030_FF00;
     let root = (64 / 8) as u32; // triangle leaf at offset 64
-    let blas = make_compressed_blas(128, 0, 1, root);
+    let blas = make_compressed_blas(128, 64, 1, root);
     assert_eq!(compressed_blas_bytes(&blas), Some(128));
 
     let inst = Instance {
@@ -668,7 +726,7 @@ fn compressed_blas_compact_128_bytes_does_not_read_past_128b() {
     let b = &s.bottoms[0];
     assert_eq!(b.nodes, 1);
     assert_eq!(b.span, (BLAS_AT, BLAS_AT + 128));
-    assert_eq!(b.parents, None, "h52 == 0 has no parent table");
+    assert_eq!(b.parents, None, "h52 == 64 has no parent table");
     assert_eq!(b.tiles, vec![(BLAS_AT & !(WALK_TILE - 1), WALK_TILE)]);
     assert!(b.unreadable_tiles.is_empty());
 }

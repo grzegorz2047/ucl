@@ -106,12 +106,12 @@ pub struct CompressedHdrReject {
 /// family: version 6, bit 24 compressed, bit 31 BLAS) and returns its exact total byte size
 /// `(totalSizeIn64BNodes + 1) * 64`, or a static rejection reason identifying the failing check.
 ///
-/// Offset convention asymmetry observed across real hardware headers:
-/// - `w52` (`off_leaves`) is **header-relative** (measured from the end of the 64-byte header at
-///   `+0x40`), so the leaf array starts at absolute byte offset `leaf_start = 64 + w52` (allowing
-///   `w52 < 64`, e.g. `w52 == 0` when no parent table precedes the leaves).
-/// - `w40` (`off_hier`) is **absolute** from byte 0 of the BLAS, satisfying
-///   `w40 == (64 + w52) + w12 * 64 <= total_bytes`.
+/// Layout confirmed across both even- and odd-leaf-count hardware headers:
+/// - `w52` (`off_leaves`) is **absolute** from byte 0 (`64 <= w52 <= total_bytes`, 64-byte
+///   aligned), preceded by the parent table `[64 .. w52)` when `w52 > 64`.
+/// - `w40` (`off_hier`) is **absolute** from byte 0 and **128-byte aligned** (box32 hierarchy
+///   alignment), satisfying `w40 == (w52 + w12 * 64).next_multiple_of(128) <= total_bytes`
+///   (exact `w52 + w12 * 64` when `w52 + w12 * 64` is 128-byte aligned, `+64` pad otherwise).
 pub fn compressed_blas_bytes_checked(hdr: &[u8]) -> Result<u64, &'static str> {
     if hdr.len() < COMPRESSED_HEADER_BYTES {
         return Err("short_header");
@@ -126,11 +126,12 @@ pub fn compressed_blas_bytes_checked(hdr: &[u8]) -> Result<u64, &'static str> {
     if !(128..=WALK_SPAN).contains(&total_bytes) {
         return Err("total_bytes_oob");
     }
-    let leaf_start = (word(hdr, 52) as u64)
-        .checked_add(COMPRESSED_HEADER_BYTES as u64)
-        .ok_or("off_leaves_oob")?;
-    if leaf_start > total_bytes {
+    let off_leaves = word(hdr, 52) as u64;
+    if !(COMPRESSED_HEADER_BYTES as u64..=total_bytes).contains(&off_leaves) {
         return Err("off_leaves_oob");
+    }
+    if off_leaves % 64 != 0 {
+        return Err("off_leaves_unaligned");
     }
     let num_leaves = word(hdr, 12) as u64;
     let leaf_bytes = num_leaves.checked_mul(64).ok_or("leaf_bytes_overflow")?;
@@ -138,7 +139,10 @@ pub fn compressed_blas_bytes_checked(hdr: &[u8]) -> Result<u64, &'static str> {
     if off_hier > total_bytes {
         return Err("off_hier_oob");
     }
-    if leaf_start.checked_add(leaf_bytes) != Some(off_hier) {
+    let expected_hier = off_leaves
+        .checked_add(leaf_bytes)
+        .and_then(|end| end.checked_next_multiple_of(128));
+    if expected_hier != Some(off_hier) {
         return Err("off_hier_mismatch");
     }
     let root = word(hdr, ROOT_AT);
@@ -1228,9 +1232,9 @@ fn walk(
                 r.nodes = (word(&hdr, 4) as u64).max(1);
                 mem.nodes += 1;
                 r.span = (base, end);
-                r.parents = (h52 > 0).then_some((
+                r.parents = (h52 > COMPRESSED_HEADER_BYTES as u32).then_some((
                     base + COMPRESSED_HEADER_BYTES as u64,
-                    base + COMPRESSED_HEADER_BYTES as u64 + h52 as u64,
+                    base + h52 as u64,
                 ));
                 r.tiles = coalesce_tiles(tiles);
                 r.unreadable_tiles = coalesce_tiles(unreadable);
@@ -2051,8 +2055,8 @@ mod walk_hardening_tests {
 
         let blas_root = (HEADER_BYTES / 8) as u32 | BOX32;
         let mut blas0 = vec![0u8; WALK_TILE as usize];
-        // Compressed header failing `off_hier_mismatch`: expected w40 = 0x40 + 0x100 + 39*64 = 0xb00,
-        // but intentionally corrupted to 0xac0 (missing the +0x40 header base).
+        // Compressed header failing `off_hier_mismatch`: expected
+        // align_up(0x100 + 39*64, 128) = 0xb00, corrupted to 0xac0 (unaligned / missing 64 B pad).
         put(&mut blas0, 0, &[COMPRESSED_W0, 0x7ff, 0, 39]);
         put(&mut blas0, 40, &[0xac0]);
         put(&mut blas0, ROOT_AT, &[blas_root]);
@@ -2114,14 +2118,21 @@ mod walk_hardening_tests {
     #[test]
     fn compressed_blas_accepts_multiple_real_header_shapes_and_walks_o_n_tiles() {
         const COMPRESSED_W0: u32 = 0x8102_0006;
-        // Multiple distinct real hardware `0x81020006` header shapes spanning small (1 KiB),
-        // medium (3 KiB / 128 KiB), and large (768 KiB) BLASes with positive and negative w56.
+        // Real hardware `0x81020006` header shapes spanning BOTH odd and even `w12` leaf counts
+        // across small (704 B / 1 KiB), medium (3 KiB / 128 KiB), and large (768 KiB / 1.2 MiB)
+        // BLASes with positive and negative w56 (`w40 == align_up(w52 + w12 * 64, 128)`).
         let shapes: &[(u32, u32, u32, u32, u32, u32, u64)] = &[
             // (w4, w12, w40, w48, w52, w56, expected_total_bytes)
+            // Odd w12 -> +64 B alignment pad to 128 B boundary:
             (0x000f, 0x0009, 0x00300, 0x00074, 0x0080, 0x0000_0040, 0x00400),
             (0x002e, 0x001b, 0x00800, 0x0016c, 0x0100, 0x0000_0040, 0x00bc0),
             (0x07ff, 39,     0x00b00, ((HEADER_BYTES / 8) as u32) | BOX32, 0x0100, 0x0000_0040, 0x20000),
             (0x3005, 0x1b45, 0x72000, 0x1801c, 0x4e80, 0xffff_9340, 0xc0180),
+            // Even w12 -> exact w52 + w12 * 64 (already 128 B aligned):
+            (0x000a, 0x0006, 0x00200, 0x0004c, 0x0080, 0x0000_0040, 0x002c0),
+            (0x0037, 0x001e, 0x00900, 0x001b4, 0x0180, 0x0000_0040, 0x00e00),
+            (0x07ff, 40,     0x00b00, ((HEADER_BYTES / 8) as u32) | BOX32, 0x0100, 0x0000_0040, 0x20000),
+            (0x4b0d, 0x288e, 0xaa600, 0x2585c, 0x8280, 0xffff_5e40, 0x12c380),
         ];
         for &(w4, w12, w40, w48, w52, w56, expected) in shapes {
             let mut hdr = [0u8; COMPRESSED_HEADER_BYTES];
