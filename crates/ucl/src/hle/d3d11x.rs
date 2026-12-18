@@ -60,6 +60,18 @@ const IID_ID3D11_CONTEXT1: Guid = Guid::new(0xBB2C6FAA, 0xB5FB, 0x4082, [0x8E, 0
 const IID_ID3D11_CONTEXT2: Guid = Guid::new(0x420D5B32, 0xB90C, 0x4DA4, [0xBE, 0xF0, 0x35, 0x9F, 0x6A, 0x24, 0xA8, 0x3A]);
 const IID_ID3D11_CONTEXTX: Guid = Guid::new(0x48800095, 0x7134, 0x4BE7, [0x91, 0x86, 0xB8, 0x6B, 0xEC, 0xB2, 0x40, 0x4D]);
 const IID_ID3D11_CONTEXTX_EARLY: Guid = Guid::new(0x9458FE06, 0xC78D, 0x47F7, [0x96, 0xA0, 0xEC, 0x7B, 0x72, 0x7B, 0xE1, 0xE9]);
+
+/// Xbox One XDK `ID3D11DeviceContextX` IIDs share the prefix
+/// `48800095-7134-4BE7-9186-B86BECB2xxxx` with the last two bytes encoding the XDK revision
+/// (e.g. `404D`, `6477`), alongside the early ERA IID `9458FE06-C78D-47F7-96A0-EC7B727BE1E9`.
+#[inline]
+fn is_context_x_iid(g: Guid) -> bool {
+    (g.data1 == IID_ID3D11_CONTEXTX.data1
+        && g.data2 == IID_ID3D11_CONTEXTX.data2
+        && g.data3 == IID_ID3D11_CONTEXTX.data3
+        && g.data4[..6] == IID_ID3D11_CONTEXTX.data4[..6])
+        || g == IID_ID3D11_CONTEXTX_EARLY
+}
 const IID_ID3D11_DEVICE_CHILD: Guid = Guid::new(0x1841E5C8, 0x16B0, 0x489B, [0xBC, 0xC8, 0x44, 0xCF, 0xB0, 0xD5, 0xDE, 0xAE]);
 const IID_IDXGI_OBJECT: Guid = Guid::new(0xAEC22FB8, 0x76F3, 0x4639, [0x9B, 0xE0, 0x28, 0xEB, 0x43, 0xA6, 0x7A, 0x2E]);
 const IID_IDXGI_DEVICE: Guid = Guid::new(0x54EC77FA, 0x1377, 0x44E6, [0x8C, 0x32, 0x88, 0xFD, 0x5F, 0x44, 0xC8, 0x4C]);
@@ -2009,7 +2021,14 @@ unsafe fn wrap_context_x(inner: *mut c_void, dev_wrapper: *mut c_void) -> *mut c
 unsafe extern "system" fn ctx_qi(this: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
     if ppv.is_null() { return E_POINTER; }
     let g = *riid;
-    if g == IID_IUNKNOWN || g == IID_IGRAPHICS_UNKNOWN || g == IID_ID3D11_CONTEXT || g == IID_ID3D11_CONTEXT1 || g == IID_ID3D11_CONTEXT2 || g == IID_ID3D11_CONTEXTX {
+    if g == IID_IUNKNOWN
+        || g == IID_IGRAPHICS_UNKNOWN
+        || g == IID_ID3D11_DEVICE_CHILD
+        || g == IID_ID3D11_CONTEXT
+        || g == IID_ID3D11_CONTEXT1
+        || g == IID_ID3D11_CONTEXT2
+        || is_context_x_iid(g)
+    {
         ctx_add_ref(this);
         *ppv = this;
         return S_OK;
@@ -5261,8 +5280,7 @@ unsafe extern "system" fn ctx_std_qi(this: *mut c_void, riid: *const Guid, ppv: 
         || g == IID_ID3D11_CONTEXT
         || g == IID_ID3D11_CONTEXT1
         || g == IID_ID3D11_CONTEXT2
-        || g == IID_ID3D11_CONTEXTX
-        || g == IID_ID3D11_CONTEXTX_EARLY
+        || is_context_x_iid(g)
     {
         ctx_add_ref(this);
         *ppv = this;
@@ -5588,6 +5606,62 @@ fn gcn_2d_thin1_offset(x: usize, y: usize, pitch_elems: usize, bpe: usize, p: &G
     pi_off | (pipe << 8) | (bank << (8 + p.pipe_bits)) | (hi_off << (8 + p.pipe_bits + p.bank_bits))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Gcn2dMipLayout {
+    offset: usize,
+    pitch_elems: usize,
+    height_elems: usize,
+    is_2d: bool,
+}
+
+/// Computes per-mip offsets, element pitches, element heights, and 2D/1D tiling mode for an
+/// Xbox One GCN `XG_TILE_MODE_2D_THIN_1` (14) texture surface.
+///
+/// On AMD Sea Islands (GFX7 / CIK), mip 0 is always 2D-macro-tiled with its width padded to a
+/// multiple of `macro_w` (`pitch0`). Smaller mip levels (`m >= 1`) transition to `1D_THIN` once
+/// `mw < macro_w || mh < macro_h`, and their element pitch inherits `pitch0 >> m` (clamped to
+/// `max(mw, 8)` and aligned to 8 elements) rather than shrinking directly to `align8(mw)`.
+fn gcn_2d_thin1_mip_chain(
+    width: u32,
+    height: u32,
+    mips: usize,
+    array_sz: usize,
+    blk_dim: usize,
+    bpe: usize,
+    p2d: &Gcn2dParams,
+) -> (Vec<Gcn2dMipLayout>, usize) {
+    let bw0 = (width.max(1) as usize + blk_dim - 1) / blk_dim;
+    let pitch0 = (bw0 + p2d.macro_w - 1) & !(p2d.macro_w - 1);
+    let macro_align = (p2d.macro_w * p2d.macro_h * bpe).max(256);
+    let mut out = Vec::with_capacity(mips);
+    let mut cur = 0usize;
+    for m in 0..mips {
+        let mw = ((width >> m).max(1) as usize + blk_dim - 1) / blk_dim;
+        let mh = ((height >> m).max(1) as usize + blk_dim - 1) / blk_dim;
+        let is_2d = m == 0 || (mw >= p2d.macro_w && mh >= p2d.macro_h);
+        let align = if is_2d { macro_align } else { 256 };
+        cur = (cur + align - 1) & !(align - 1);
+        let offset = cur;
+        let (pw, ph) = if is_2d {
+            (
+                (mw + p2d.macro_w - 1) & !(p2d.macro_w - 1),
+                (mh + p2d.macro_h - 1) & !(p2d.macro_h - 1),
+            )
+        } else {
+            let pw_base = (pitch0 >> m).max(mw);
+            (((pw_base + 7) & !7).max(8), ((mh + 7) & !7).max(8))
+        };
+        out.push(Gcn2dMipLayout {
+            offset,
+            pitch_elems: pw,
+            height_elems: ph,
+            is_2d,
+        });
+        cur += pw * ph * bpe * array_sz;
+    }
+    (out, cur)
+}
+
 /// Detiles an Xbox One GCN placement 2D texture (LINEAR=8, 1D_THIN=13, 2D_THIN_1=14) into
 /// linear `D3D11_SUBRESOURCE_DATA` buffers for PC `ID3D11Device::CreateTexture2D`.
 unsafe fn build_detiled_subresources(
@@ -5613,8 +5687,8 @@ unsafe fn build_detiled_subresources(
     let mut bufs: Vec<Vec<u8>> = Vec::with_capacity(array_sz * mips);
     let mut subs: Vec<D3D11_SUBRESOURCE_DATA> = Vec::with_capacity(array_sz * mips);
 
-    // Pre-build xg::Texture for 1D_THIN when needed
-    let xg_tex = if tile_mode != 8 {
+    // Pre-build xg::Texture for 1D_THIN (tile_mode == 13) or other non-linear/non-2D_THIN_1 modes.
+    let xg_tex = if tile_mode != 8 && tile_mode != 14 {
         let mut d12 = [0u8; 0x38];
         d12[0x00..0x04].copy_from_slice(&3u32.to_le_bytes()); // TEXTURE2D
         d12[0x10..0x18].copy_from_slice(&(d.Width.max(1) as u64).to_le_bytes());
@@ -5623,43 +5697,20 @@ unsafe fn build_detiled_subresources(
         d12[0x1E..0x20].copy_from_slice(&(mips as u16).to_le_bytes());
         d12[0x20..0x24].copy_from_slice(&(d.Format.0 as u32).to_le_bytes());
         d12[0x24..0x28].copy_from_slice(&1u32.to_le_bytes());
+        if tile_mode == 13 {
+            d12[0x2C..0x30].copy_from_slice(&0x10Du32.to_le_bytes());
+        }
         crate::hle::xg::Texture::new(&d12).ok()
     } else {
         None
     };
 
     let p2d = gcn_2d_params(bpe);
-    let mut mip_offsets_2d = vec![0usize; mips];
-    let mut mip_pitches_2d = vec![0usize; mips];
-    let mut mip_heights_2d = vec![0usize; mips];
-    let mut mip_is_2d = vec![false; mips];
-    if tile_mode == 14 {
-        let mut cur = 0usize;
-        for m in 0..mips {
-            let mw = ((d.Width >> m).max(1) as usize + blk_dim - 1) / blk_dim;
-            let mh = ((d.Height >> m).max(1) as usize + blk_dim - 1) / blk_dim;
-            let use_2d = m == 0 || (mw >= p2d.macro_w && mh >= p2d.macro_h);
-            mip_is_2d[m] = use_2d;
-            let align = if use_2d {
-                (p2d.macro_w * p2d.macro_h * bpe / (p2d.num_pipes * p2d.banks) * p2d.num_pipes * p2d.banks).max(256)
-            } else {
-                256
-            };
-            cur = (cur + align - 1) & !(align - 1);
-            mip_offsets_2d[m] = cur;
-            let (pw, ph) = if use_2d {
-                (
-                    (mw + p2d.macro_w - 1) & !(p2d.macro_w - 1),
-                    (mh + p2d.macro_h - 1) & !(p2d.macro_h - 1),
-                )
-            } else {
-                (((mw + 7) & !7).max(8), ((mh + 7) & !7).max(8))
-            };
-            mip_pitches_2d[m] = pw;
-            mip_heights_2d[m] = ph;
-            cur += pw * ph * bpe * array_sz;
-        }
-    }
+    let mips_2d = if tile_mode == 14 {
+        gcn_2d_thin1_mip_chain(d.Width, d.Height, mips, array_sz, blk_dim, bpe, &p2d).0
+    } else {
+        Vec::new()
+    };
 
     let mut linear_off = 0usize;
     for slice in 0..array_sz {
@@ -5682,38 +5733,45 @@ unsafe fn build_detiled_subresources(
                     }
                 }
                 linear_off += src_pitch * bh;
-            } else if tile_mode == 14 && mip_is_2d[m] {
-                let base = mip_offsets_2d[m];
-                let pw = mip_pitches_2d[m];
-                let ph = mip_heights_2d[m];
-                let slice_base = base + slice * pw * ph * bpe;
-                for y in 0..bh {
-                    for x in 0..bw {
-                        let s_off = slice_base + gcn_2d_thin1_offset(x, y, pw, bpe, &p2d);
-                        if s_off + bpe <= src.len() {
-                            let d_off = y * row_pitch + x * bpe;
-                            out_buf[d_off..d_off + bpe].copy_from_slice(&src[s_off..s_off + bpe]);
+            } else if tile_mode == 14 {
+                let mip = mips_2d[m];
+                let slice_base = mip.offset + slice * mip.pitch_elems * mip.height_elems * bpe;
+                if mip.is_2d {
+                    for y in 0..bh {
+                        for x in 0..bw {
+                            let s_off =
+                                slice_base + gcn_2d_thin1_offset(x, y, mip.pitch_elems, bpe, &p2d);
+                            if s_off + bpe <= src.len() {
+                                let d_off = y * row_pitch + x * bpe;
+                                out_buf[d_off..d_off + bpe]
+                                    .copy_from_slice(&src[s_off..s_off + bpe]);
+                            }
                         }
                     }
-                }
-            } else if let Some(ref tex) = xg_tex {
-                let base_2d = if tile_mode == 14 { Some(mip_offsets_2d[m]) } else { None };
-                let pw = ((bw + 7) & !7).max(8);
-                let ph = ((bh + 7) & !7).max(8);
-                for y in 0..bh {
-                    for x in 0..bw {
-                        let s_off = if let Some(b2d) = base_2d {
+                } else {
+                    let tiles_per_row = mip.pitch_elems >> 3;
+                    for y in 0..bh {
+                        for x in 0..bw {
                             let micro_idx = (x & 1)
                                 | ((y & 1) << 1)
                                 | (((x >> 1) & 1) << 2)
                                 | (((y >> 1) & 1) << 3)
                                 | (((x >> 2) & 1) << 4)
                                 | (((y >> 2) & 1) << 5);
-                            let tile_idx = (y >> 3) * (pw >> 3) + (x >> 3);
-                            b2d + (slice * (pw * ph) + tile_idx * 64 + micro_idx) * bpe
-                        } else {
-                            tex.element_offset(m, x, y, slice) as usize
-                        };
+                            let tile_idx = (y >> 3) * tiles_per_row + (x >> 3);
+                            let s_off = slice_base + (tile_idx * 64 + micro_idx) * bpe;
+                            if s_off + bpe <= src.len() {
+                                let d_off = y * row_pitch + x * bpe;
+                                out_buf[d_off..d_off + bpe]
+                                    .copy_from_slice(&src[s_off..s_off + bpe]);
+                            }
+                        }
+                    }
+                }
+            } else if let Some(ref tex) = xg_tex {
+                for y in 0..bh {
+                    for x in 0..bw {
+                        let s_off = tex.element_offset(m, x, y, slice) as usize;
                         if s_off + bpe <= src.len() {
                             let d_off = y * row_pitch + x * bpe;
                             out_buf[d_off..d_off + bpe].copy_from_slice(&src[s_off..s_off + bpe]);
@@ -5951,6 +6009,37 @@ pub unsafe extern "system" fn D3D11CreateDevice_era(
     pFeatureLevel: *mut D3D_FEATURE_LEVEL,
     ppImmediateContext: *mut *mut c_void,
 ) -> HRESULT {
+    // Xbox One XDK `d3d11_x.h` defines `D3D11_SDK_VERSION` as `0x1xxxx` (ABI v1) or `0x2xxxx`
+    // (ABI v2+, `m_Function` @ `+0x3D0`), whereas standard PC / early-ERA `d3d11.h` passes `7`.
+    if sdk_version >= 0x10000 {
+        let v2 = sdk_version >= 0x20000;
+        D3D11_STD_ABI.store(false, Ordering::Release);
+        D3D11X_ABI_V2.store(v2, Ordering::Release);
+        crate::xlog_info!(
+            "d3d11x: D3D11CreateDevice(flags={flags:#x}, sdk={sdk_version:#x}) -> XDK ABI {}",
+            if v2 { "v2+ (m_Function @ +0x3D0)" } else { "v1 (m_Function @ +0x1A8)" }
+        );
+        let _ = crate::hle::era_winrt::ensure_era_window();
+        return match create_pc_d3d11_device(pFeatureLevel) {
+            Ok((dev, ctx)) => {
+                let (dev_wrap, ctx_wrap) = make_wrapped_device_and_context(dev, ctx);
+                if !ppDevice.is_null() {
+                    *ppDevice = dev_wrap;
+                }
+                if !ppImmediateContext.is_null() {
+                    *ppImmediateContext = ctx_wrap;
+                }
+                crate::xlog_info!(
+                    "d3d11x: created ID3D11DeviceX={:#x}, ID3D11DeviceContextX={:#x} (m_Function @ +{})",
+                    dev_wrap as usize,
+                    ctx_wrap as usize,
+                    if v2 { "0x3D0" } else { "0x1A8" }
+                );
+                S_OK
+            }
+            Err(hr) => hr,
+        };
+    }
     D3D11_STD_ABI.store(true, Ordering::Release);
     D3D11X_ABI_V2.store(false, Ordering::Release);
     crate::xlog_info!("d3d11x: D3D11CreateDevice(flags={flags:#x}, sdk={sdk_version}) -> std 0-shift PC D3D11/DXGI ABI");
@@ -6118,4 +6207,63 @@ pub fn exports() -> Vec<(&'static str, usize)> {
         ("D3DFreeGraphicsMemory", D3DFreeGraphicsMemory as usize),
         ("D3DMapEsramMemory", D3DMapEsramMemory as usize),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gcn_2d_thin1_mip_chain_matches_console_surface_sizes() {
+        // (width, height, mips, blk_dim, bpe, expected_total_bytes)
+        let cases: &[(u32, u32, usize, usize, usize, usize)] = &[
+            // BC1 (bpe=8, blk=4)
+            (64, 64, 7, 4, 8, 21504),
+            (64, 256, 9, 4, 8, 46080),
+            (128, 32, 8, 4, 8, 22016),
+            (128, 64, 8, 4, 8, 22016),
+            (128, 128, 8, 4, 8, 24064),
+            (128, 256, 9, 4, 8, 46080),
+            (512, 128, 10, 4, 8, 47104),
+            (512, 512, 10, 4, 8, 177152),
+            // BC2/BC3 (bpe=16, blk=4)
+            (64, 32, 7, 4, 16, 43008),
+            (64, 64, 7, 4, 16, 43008),
+            (64, 128, 8, 4, 16, 48128),
+            (64, 256, 9, 4, 16, 92160),
+            (64, 512, 10, 4, 16, 180224),
+            (128, 32, 8, 4, 16, 44032),
+            (128, 64, 8, 4, 16, 44032),
+            (128, 128, 8, 4, 16, 48128),
+            (128, 256, 9, 4, 16, 92160),
+            (128, 512, 10, 4, 16, 180224),
+            (128, 1024, 11, 4, 16, 356352),
+            (256, 256, 9, 4, 16, 92160),
+            // B8G8R8A8 (bpe=4, blk=1)
+            (256, 256, 1, 1, 4, 262144),
+            (256, 256, 9, 1, 4, 350208),
+            (512, 256, 10, 1, 4, 699904),
+            (512, 512, 10, 1, 4, 1398784),
+            (1024, 1024, 11, 1, 4, 5593088),
+            (2048, 2048, 12, 1, 4, 22370304),
+        ];
+
+        for &(w, h, mips, blk, bpe, expected) in cases {
+            let p2d = gcn_2d_params(bpe);
+            let (_, total) = gcn_2d_thin1_mip_chain(w, h, mips, 1, blk, bpe, &p2d);
+            assert_eq!(
+                total, expected,
+                "size mismatch for {w}x{h} mips={mips} blk={blk} bpe={bpe}"
+            );
+        }
+
+        // Verify 128x128 BC2/BC3 mip 1 inherits pitch0 >> 1 = 32 elements (not 16)
+        // so mip 2 starts at offset 40960 (32768 + 32*16*16), not 36864.
+        let p2d = gcn_2d_params(16);
+        let (levels, _) = gcn_2d_thin1_mip_chain(128, 128, 8, 1, 4, 16, &p2d);
+        assert_eq!(levels[0], Gcn2dMipLayout { offset: 0, pitch_elems: 64, height_elems: 32, is_2d: true });
+        assert_eq!(levels[1], Gcn2dMipLayout { offset: 32768, pitch_elems: 32, height_elems: 16, is_2d: false });
+        assert_eq!(levels[2], Gcn2dMipLayout { offset: 40960, pitch_elems: 16, height_elems: 8, is_2d: false });
+        assert_eq!(levels[3], Gcn2dMipLayout { offset: 43008, pitch_elems: 8, height_elems: 8, is_2d: false });
+    }
 }

@@ -1239,6 +1239,22 @@ unsafe fn show_lazy_sparse(mbi: *mut mem::MEMORY_BASIC_INFORMATION, n: usize) {
     m.RegionSize = end - base;
 }
 
+/// Manually mapped title/game PE images are backed by `VirtualAlloc` (`MEM_PRIVATE`), whereas
+/// OS-loaded images report `MEM_IMAGE`. Report `MEM_IMAGE` for committed regions inside a
+/// mapped PE image so runtimes and collectors scanning `MEM_IMAGE` data segments discover
+/// static roots in the title executable and its DLLs.
+unsafe fn show_mapped_image(mbi: *mut mem::MEMORY_BASIC_INFORMATION, n: usize) {
+    if mbi.is_null() || n < std::mem::size_of::<mem::MEMORY_BASIC_INFORMATION>() {
+        return;
+    }
+    let m = &mut *mbi;
+    if m.State == mem::MEM_COMMIT
+        && crate::modules::image_base_for_addr(m.BaseAddress as usize).is_some()
+    {
+        m.Type = mem::MEM_IMAGE;
+    }
+}
+
 pub unsafe extern "system" fn VirtualQuery(address: *const c_void, mbi: *mut mem::MEMORY_BASIC_INFORMATION, len: usize) -> usize {
     if !address.is_null() {
         wait_pending_vm_range(address as usize, 0x1000);
@@ -1248,6 +1264,7 @@ pub unsafe extern "system" fn VirtualQuery(address: *const c_void, mbi: *mut mem
     }
     let n = mem::VirtualQuery(address, mbi, len);
     show_lazy_sparse(mbi, n);
+    show_mapped_image(mbi, n);
     n
 }
 
@@ -1261,6 +1278,7 @@ pub unsafe extern "system" fn VirtualQueryEx(process: HANDLE, address: *const c_
         }
         let n = mem::VirtualQueryEx(process, address, mbi, len);
         show_lazy_sparse(mbi, n);
+        show_mapped_image(mbi, n);
         return n;
     }
     mem::VirtualQueryEx(process, address, mbi, len)
@@ -1307,6 +1325,7 @@ pub unsafe extern "system" fn XMemVirtualQuery(process: HANDLE, address: *const 
     }
     if is_current_process(process) {
         show_lazy_sparse(mbi, n);
+        show_mapped_image(mbi, n);
     }
     const READABLE: u32 = mem::PAGE_READONLY
         | mem::PAGE_READWRITE

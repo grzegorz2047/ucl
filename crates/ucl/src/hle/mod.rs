@@ -200,7 +200,7 @@ fn build(config: &Config) -> Registry {
     routes.push(("etwplus.dll".into(), Route::Hle(idx(ETWPLUS))));
     routes.push(("d3dcompiler_46.dll".into(), Route::Hle(idx(D3DCOMPILER46))));
     let a = idx(XAUDIO2);
-    for p in ["xaudio2_9.dll", "xaudio2_9redist.dll"] {
+    for p in ["xaudio2_9.dll", "xaudio2_9d.dll", "xaudio2_9redist.dll"] {
         routes.push((p.into(), Route::Hle(a)));
     }
     let mf = idx(MFPLAT);

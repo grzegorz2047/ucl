@@ -14,10 +14,11 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{GetStockObject, UpdateWindow};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect,
-    LoadCursorW, PeekMessageW, PostQuitMessage, RegisterClassExW, ShowWindow, TranslateMessage,
-    CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, IDC_ARROW, MSG, PM_REMOVE, SW_SHOW,
-    WM_CLOSE, WM_DESTROY, WM_QUIT, WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    GetClientRect, LoadCursorW, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, IDC_ARROW, MSG,
+    PM_REMOVE, SW_SHOW, WM_CLOSE, WM_DESTROY, WM_QUIT, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
+    WS_VISIBLE,
 };
 
 use crate::util::{HRESULT, S_OK};
@@ -31,6 +32,8 @@ const REGDB_E_CLASSNOTREG: HRESULT = 0x8004_0154_u32 as i32;
 static ERA_MODE: AtomicBool = AtomicBool::new(false);
 static ERA_HWND: AtomicIsize = AtomicIsize::new(0);
 static ERA_QUIT: AtomicBool = AtomicBool::new(false);
+static DISPATCHER_PROCESS_SEEN: AtomicBool = AtomicBool::new(false);
+static PENDING_DISPATCH_HANDLERS: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
 
 pub fn set_era_mode(enabled: bool) {
     if enabled && !ERA_MODE.swap(true, Ordering::Relaxed) {
@@ -105,6 +108,9 @@ pub const IID_IPACKAGE: Guid = Guid::new(0x163C792F, 0xCB75, 0x413C, [0xBF, 0x23
 pub const IID_IPACKAGE_ID: Guid = Guid::new(0x1ADB665E, 0x37C7, 0x4790, [0x99, 0x80, 0xDD, 0x7A, 0xE7, 0x4E, 0x8B, 0xB2]);
 pub const IID_ISTORAGE_ITEM: Guid = Guid::new(0x4207A996, 0xCA2F, 0x42F7, [0xBD, 0xE8, 0x8B, 0x10, 0x45, 0x7A, 0x7F, 0x30]);
 pub const IID_ISTORAGE_FOLDER: Guid = Guid::new(0x72D1CB78, 0xB3EF, 0x4F75, [0xA8, 0x0B, 0x6F, 0xD9, 0xDA, 0xE2, 0x94, 0x4B]);
+pub const IID_ICORE_WINDOW_EVENT_ARGS: Guid = Guid::new(0x272B1EF3, 0xC633, 0x4DA5, [0xA2, 0x6C, 0xC6, 0xD0, 0xF5, 0x6B, 0x29, 0xDA]);
+pub const IID_IVISIBILITY_CHANGED_EVENT_ARGS: Guid = Guid::new(0xBF9918EA, 0xD801, 0x4564, [0xA4, 0x95, 0xB1, 0xE8, 0x4F, 0x8A, 0xD0, 0x85]);
+pub const IID_IWINDOW_ACTIVATED_EVENT_ARGS: Guid = Guid::new(0x179D65E7, 0x4658, 0x4CB6, [0xAA, 0x13, 0x41, 0xD0, 0x94, 0xEA, 0x25, 0x5E]);
 
 pub type HString = *mut c_void;
 
@@ -220,12 +226,13 @@ unsafe extern "system" fn era_wndproc(
         WM_CLOSE => {
             crate::hle::kbm::release();
             ERA_QUIT.store(true, Ordering::Release);
-            PostQuitMessage(0);
+            DestroyWindow(hwnd);
             0
         }
         WM_DESTROY => {
             crate::hle::kbm::release();
             ERA_QUIT.store(true, Ordering::Release);
+            ERA_HWND.store(0, Ordering::Release);
             PostQuitMessage(0);
             0
         }
@@ -235,6 +242,9 @@ unsafe extern "system" fn era_wndproc(
 
 pub fn pump_era_messages() {
     unsafe {
+        if !DISPATCHER_PROCESS_SEEN.load(Ordering::Acquire) {
+            dispatch_pending_run_async();
+        }
         let mut msg: MSG = std::mem::zeroed();
         while PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
             if msg.message == WM_QUIT {
@@ -321,6 +331,13 @@ pub fn ensure_era_window() -> HWND {
                 DispatchMessageW(&msg);
             }
             ERA_QUIT.store(true, Ordering::Release);
+            ERA_HWND.store(0, Ordering::Release);
+            crate::hle::kbm::release();
+            crate::xlog_info!("era: CoreWindow closed — exiting title process");
+            // Brief grace period for any in-flight storage flush or title shutdown before exiting,
+            // since console ERA titles typically never break out of their main loop on window close.
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            std::process::exit(0);
         });
     rx.recv().unwrap_or(0) as HWND
 }
@@ -449,11 +466,47 @@ unsafe extern "system" fn disp_has_thread_access(_: *mut CoreDispatcherObj, out:
     S_OK
 }
 
+unsafe fn enqueue_dispatched_handler(handler: *mut c_void) {
+    if handler.is_null() {
+        return;
+    }
+    let vtbl = *(handler as *const *const usize);
+    let add_ref: unsafe extern "system" fn(*mut c_void) -> u32 =
+        std::mem::transmute(*vtbl.add(1));
+    add_ref(handler);
+    PENDING_DISPATCH_HANDLERS.lock().unwrap().push(handler as usize);
+}
+
+unsafe fn dispatch_pending_run_async() {
+    let handlers: Vec<usize> = {
+        let mut q = PENDING_DISPATCH_HANDLERS.lock().unwrap();
+        if q.is_empty() {
+            return;
+        }
+        std::mem::take(&mut *q)
+    };
+    for raw in handlers {
+        let h = raw as *mut c_void;
+        let vtbl = *(h as *const *const usize);
+        let invoke: unsafe extern "system" fn(*mut c_void) -> HRESULT =
+            std::mem::transmute(*vtbl.add(3));
+        let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+            std::mem::transmute(*vtbl.add(2));
+        let _ = invoke(h);
+        release(h);
+    }
+}
+
 unsafe extern "system" fn disp_process_events(_: *mut CoreDispatcherObj, options: i32) -> HRESULT {
     // 0=ProcessOneAndAllPending, 1=ProcessOneIfPresent, 2=ProcessUntilQuit, 3=ProcessAllIfPresent
+    DISPATCHER_PROCESS_SEEN.store(true, Ordering::Release);
+    dispatch_pending_window_events();
+    dispatch_pending_run_async();
     let mut msg: MSG = std::mem::zeroed();
     if options == 2 {
         while !ERA_QUIT.load(Ordering::Acquire) {
+            dispatch_pending_window_events();
+            dispatch_pending_run_async();
             while PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
                 if msg.message == WM_QUIT {
                     ERA_QUIT.store(true, Ordering::Release);
@@ -480,12 +533,14 @@ unsafe extern "system" fn disp_process_events(_: *mut CoreDispatcherObj, options
     S_OK
 }
 
-unsafe extern "system" fn disp_run_async(_: *mut CoreDispatcherObj, _: i32, _: *mut c_void, out: *mut *mut c_void) -> HRESULT {
+unsafe extern "system" fn disp_run_async(_: *mut CoreDispatcherObj, _: i32, handler: *mut c_void, out: *mut *mut c_void) -> HRESULT {
+    enqueue_dispatched_handler(handler);
     if !out.is_null() { *out = crate::hle::era_xbox::new_completed_async_action(); }
     S_OK
 }
 
-unsafe extern "system" fn disp_run_idle_async(_: *mut CoreDispatcherObj, _: *mut c_void, out: *mut *mut c_void) -> HRESULT {
+unsafe extern "system" fn disp_run_idle_async(_: *mut CoreDispatcherObj, handler: *mut c_void, out: *mut *mut c_void) -> HRESULT {
+    enqueue_dispatched_handler(handler);
     if !out.is_null() { *out = crate::hle::era_xbox::new_completed_async_action(); }
     S_OK
 }
@@ -564,6 +619,9 @@ struct CoreWindowObj {
     refs: AtomicU32,
     dispatcher: *mut CoreDispatcherObj,
     next_token: AtomicU32,
+    activated_handlers: std::sync::Mutex<Vec<(i64, usize)>>,
+    visibility_handlers: std::sync::Mutex<Vec<(i64, usize)>>,
+    pending_activate_events: AtomicBool,
 }
 
 static CORE_WINDOW_VTBL: CoreWindowVtbl = CoreWindowVtbl {
@@ -582,8 +640,8 @@ static CORE_WINDOW_VTBL: CoreWindowVtbl = CoreWindowVtbl {
     close: cw_close,
     get_async_key_state: cw_get_key_state,
     get_key_state: cw_get_key_state,
-    add_activated: cw_add_event,
-    remove_activated: cw_remove_event,
+    add_activated: cw_add_activated,
+    remove_activated: cw_remove_activated,
     add_character_received: cw_add_event,
     remove_character_received: cw_remove_event,
     add_closed: cw_add_event,
@@ -602,8 +660,8 @@ static CORE_WINDOW_VTBL: CoreWindowVtbl = CoreWindowVtbl {
     remove_pointer_exited: cw_remove_event,
     add_size_changed: cw_add_event,
     remove_size_changed: cw_remove_event,
-    add_visibility_changed: cw_add_event,
-    remove_visibility_changed: cw_remove_event,
+    add_visibility_changed: cw_add_visibility_changed,
+    remove_visibility_changed: cw_remove_visibility_changed,
     add_pointer_wheel: cw_add_event,
     remove_pointer_wheel: cw_remove_event,
     remove_pointer_pressed: cw_remove_event,
@@ -622,7 +680,204 @@ fn new_core_window() -> *mut CoreWindowObj {
         refs: AtomicU32::new(1),
         dispatcher: new_core_dispatcher(),
         next_token: AtomicU32::new(1),
+        activated_handlers: std::sync::Mutex::new(Vec::new()),
+        visibility_handlers: std::sync::Mutex::new(Vec::new()),
+        pending_activate_events: AtomicBool::new(false),
     }))
+}
+
+#[repr(C)]
+struct VisibilityChangedArgsVtbl {
+    qi: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> HRESULT,
+    add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+    release: unsafe extern "system" fn(*mut c_void) -> u32,
+    get_iids: unsafe extern "system" fn(*mut c_void, *mut u32, *mut *mut Guid) -> HRESULT,
+    get_runtime_class_name: unsafe extern "system" fn(*mut c_void, *mut HString) -> HRESULT,
+    get_trust_level: unsafe extern "system" fn(*mut c_void, *mut i32) -> HRESULT,
+    get_visible: unsafe extern "system" fn(*mut c_void, *mut u8) -> HRESULT,
+    get_handled: unsafe extern "system" fn(*mut c_void, *mut u8) -> HRESULT,
+    put_handled: unsafe extern "system" fn(*mut c_void, u8) -> HRESULT,
+}
+
+#[repr(C)]
+struct VisibilityChangedArgsObj {
+    vtbl: *const VisibilityChangedArgsVtbl,
+    refs: AtomicU32,
+    visible: u8,
+    handled: AtomicBool,
+}
+
+static VISIBILITY_ARGS_VTBL: VisibilityChangedArgsVtbl = VisibilityChangedArgsVtbl {
+    qi: vis_args_qi,
+    add_ref: vis_args_add_ref,
+    release: vis_args_release,
+    get_iids: ca_get_iids,
+    get_runtime_class_name: vis_args_class_name,
+    get_trust_level: ca_get_trust,
+    get_visible: vis_args_get_visible,
+    get_handled: vis_args_get_handled,
+    put_handled: vis_args_put_handled,
+};
+
+fn new_visibility_changed_args(visible: bool) -> *mut c_void {
+    Box::into_raw(Box::new(VisibilityChangedArgsObj {
+        vtbl: &VISIBILITY_ARGS_VTBL,
+        refs: AtomicU32::new(1),
+        visible: visible as u8,
+        handled: AtomicBool::new(false),
+    })) as *mut c_void
+}
+
+unsafe extern "system" fn vis_args_qi(this: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+    if ppv.is_null() { return E_POINTER; }
+    let g = *riid;
+    if g == IID_IUNKNOWN
+        || g == IID_IINSPECTABLE
+        || g == IID_IAGILE_OBJECT
+        || g == IID_ICORE_WINDOW_EVENT_ARGS
+        || g == IID_IVISIBILITY_CHANGED_EVENT_ARGS
+    {
+        vis_args_add_ref(this);
+        *ppv = this;
+        return S_OK;
+    }
+    *ppv = ptr::null_mut();
+    E_NOINTERFACE
+}
+unsafe extern "system" fn vis_args_add_ref(this: *mut c_void) -> u32 {
+    (*(this as *mut VisibilityChangedArgsObj)).refs.fetch_add(1, Ordering::Relaxed) + 1
+}
+unsafe extern "system" fn vis_args_release(this: *mut c_void) -> u32 {
+    let obj = this as *mut VisibilityChangedArgsObj;
+    let prev = (*obj).refs.fetch_sub(1, Ordering::AcqRel);
+    if prev == 1 {
+        drop(Box::from_raw(obj));
+        0
+    } else {
+        prev - 1
+    }
+}
+unsafe extern "system" fn vis_args_class_name(_: *mut c_void, s: *mut HString) -> HRESULT {
+    if !s.is_null() { *s = make_hstring("Windows.UI.Core.VisibilityChangedEventArgs"); }
+    S_OK
+}
+unsafe extern "system" fn vis_args_get_visible(this: *mut c_void, out: *mut u8) -> HRESULT {
+    if !out.is_null() { *out = (*(this as *const VisibilityChangedArgsObj)).visible; }
+    S_OK
+}
+unsafe extern "system" fn vis_args_get_handled(this: *mut c_void, out: *mut u8) -> HRESULT {
+    if !out.is_null() {
+        *out = (*(this as *const VisibilityChangedArgsObj)).handled.load(Ordering::Relaxed) as u8;
+    }
+    S_OK
+}
+unsafe extern "system" fn vis_args_put_handled(this: *mut c_void, v: u8) -> HRESULT {
+    (*(this as *const VisibilityChangedArgsObj)).handled.store(v != 0, Ordering::Relaxed);
+    S_OK
+}
+
+#[repr(C)]
+struct WindowActivatedArgsVtbl {
+    qi: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> HRESULT,
+    add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+    release: unsafe extern "system" fn(*mut c_void) -> u32,
+    get_iids: unsafe extern "system" fn(*mut c_void, *mut u32, *mut *mut Guid) -> HRESULT,
+    get_runtime_class_name: unsafe extern "system" fn(*mut c_void, *mut HString) -> HRESULT,
+    get_trust_level: unsafe extern "system" fn(*mut c_void, *mut i32) -> HRESULT,
+    get_window_activation_state: unsafe extern "system" fn(*mut c_void, *mut i32) -> HRESULT,
+    get_handled: unsafe extern "system" fn(*mut c_void, *mut u8) -> HRESULT,
+    put_handled: unsafe extern "system" fn(*mut c_void, u8) -> HRESULT,
+}
+
+#[repr(C)]
+struct WindowActivatedArgsObj {
+    vtbl: *const WindowActivatedArgsVtbl,
+    refs: AtomicU32,
+    state: i32,
+    handled: AtomicBool,
+}
+
+static WINDOW_ACTIVATED_ARGS_VTBL: WindowActivatedArgsVtbl = WindowActivatedArgsVtbl {
+    qi: act_args_qi,
+    add_ref: act_args_add_ref,
+    release: act_args_release,
+    get_iids: ca_get_iids,
+    get_runtime_class_name: act_args_class_name,
+    get_trust_level: ca_get_trust,
+    get_window_activation_state: act_args_get_state,
+    get_handled: act_args_get_handled,
+    put_handled: act_args_put_handled,
+};
+
+fn new_window_activated_args(state: i32) -> *mut c_void {
+    Box::into_raw(Box::new(WindowActivatedArgsObj {
+        vtbl: &WINDOW_ACTIVATED_ARGS_VTBL,
+        refs: AtomicU32::new(1),
+        state,
+        handled: AtomicBool::new(false),
+    })) as *mut c_void
+}
+
+unsafe extern "system" fn act_args_qi(this: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+    if ppv.is_null() { return E_POINTER; }
+    let g = *riid;
+    if g == IID_IUNKNOWN
+        || g == IID_IINSPECTABLE
+        || g == IID_IAGILE_OBJECT
+        || g == IID_ICORE_WINDOW_EVENT_ARGS
+        || g == IID_IWINDOW_ACTIVATED_EVENT_ARGS
+    {
+        act_args_add_ref(this);
+        *ppv = this;
+        return S_OK;
+    }
+    *ppv = ptr::null_mut();
+    E_NOINTERFACE
+}
+unsafe extern "system" fn act_args_add_ref(this: *mut c_void) -> u32 {
+    (*(this as *mut WindowActivatedArgsObj)).refs.fetch_add(1, Ordering::Relaxed) + 1
+}
+unsafe extern "system" fn act_args_release(this: *mut c_void) -> u32 {
+    let obj = this as *mut WindowActivatedArgsObj;
+    let prev = (*obj).refs.fetch_sub(1, Ordering::AcqRel);
+    if prev == 1 {
+        drop(Box::from_raw(obj));
+        0
+    } else {
+        prev - 1
+    }
+}
+unsafe extern "system" fn act_args_class_name(_: *mut c_void, s: *mut HString) -> HRESULT {
+    if !s.is_null() { *s = make_hstring("Windows.UI.Core.WindowActivatedEventArgs"); }
+    S_OK
+}
+unsafe extern "system" fn act_args_get_state(this: *mut c_void, out: *mut i32) -> HRESULT {
+    if !out.is_null() { *out = (*(this as *const WindowActivatedArgsObj)).state; }
+    S_OK
+}
+unsafe extern "system" fn act_args_get_handled(this: *mut c_void, out: *mut u8) -> HRESULT {
+    if !out.is_null() {
+        *out = (*(this as *const WindowActivatedArgsObj)).handled.load(Ordering::Relaxed) as u8;
+    }
+    S_OK
+}
+unsafe extern "system" fn act_args_put_handled(this: *mut c_void, v: u8) -> HRESULT {
+    (*(this as *const WindowActivatedArgsObj)).handled.store(v != 0, Ordering::Relaxed);
+    S_OK
+}
+
+unsafe fn com_handler_add_ref(handler: *mut c_void) {
+    if !handler.is_null() {
+        let vtbl = *(handler as *const *const unsafe extern "system" fn(*mut c_void) -> u32);
+        (*vtbl.add(1))(handler);
+    }
+}
+
+unsafe fn com_handler_release(handler: *mut c_void) {
+    if !handler.is_null() {
+        let vtbl = *(handler as *const *const unsafe extern "system" fn(*mut c_void) -> u32);
+        (*vtbl.add(2))(handler);
+    }
 }
 
 unsafe extern "system" fn cw_qi(this: *mut CoreWindowObj, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
@@ -645,6 +900,11 @@ unsafe extern "system" fn cw_add_ref(this: *mut CoreWindowObj) -> u32 {
 unsafe extern "system" fn cw_release(this: *mut CoreWindowObj) -> u32 {
     let prev = (*this).refs.fetch_sub(1, Ordering::AcqRel);
     if prev == 1 {
+        let act: Vec<usize> = (*this).activated_handlers.lock().unwrap().drain(..).map(|(_, p)| p).collect();
+        let vis: Vec<usize> = (*this).visibility_handlers.lock().unwrap().drain(..).map(|(_, p)| p).collect();
+        for p in act.into_iter().chain(vis) {
+            com_handler_release(p as *mut c_void);
+        }
         disp_release((*this).dispatcher);
         drop(Box::from_raw(this));
         0
@@ -705,22 +965,149 @@ unsafe extern "system" fn cw_get_visible(_: *mut CoreWindowObj, v: *mut u8) -> H
     S_OK
 }
 
-unsafe extern "system" fn cw_activate(_: *mut CoreWindowObj) -> HRESULT {
+unsafe fn dispatch_pending_window_events() {
+    let this = CURRENT_WINDOW.load(Ordering::Acquire) as *mut CoreWindowObj;
+    if this.is_null() {
+        return;
+    }
+    if !(*this).pending_activate_events.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let vis_handlers: Vec<*mut c_void> = {
+        let guard = (*this).visibility_handlers.lock().unwrap();
+        guard
+            .iter()
+            .map(|&(_, addr)| {
+                let p = addr as *mut c_void;
+                com_handler_add_ref(p);
+                p
+            })
+            .collect()
+    };
+    let act_handlers: Vec<*mut c_void> = {
+        let guard = (*this).activated_handlers.lock().unwrap();
+        guard
+            .iter()
+            .map(|&(_, addr)| {
+                let p = addr as *mut c_void;
+                com_handler_add_ref(p);
+                p
+            })
+            .collect()
+    };
+    if !vis_handlers.is_empty() || !act_handlers.is_empty() {
+        crate::xlog_info!(
+            "era: CoreDispatcher::ProcessEvents firing {} visibility + {} activated handler(s)",
+            vis_handlers.len(),
+            act_handlers.len()
+        );
+    }
+    if !vis_handlers.is_empty() {
+        let args = new_visibility_changed_args(true);
+        for handler in vis_handlers {
+            let vtbl = *(handler as *const *const unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) -> HRESULT);
+            let _ = (*vtbl.add(3))(handler, this as *mut c_void, args);
+            com_handler_release(handler);
+        }
+        vis_args_release(args);
+    }
+    if !act_handlers.is_empty() {
+        // CoreWindowActivationState::CodeActivated = 0
+        let args = new_window_activated_args(0);
+        for handler in act_handlers {
+            let vtbl = *(handler as *const *const unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) -> HRESULT);
+            let _ = (*vtbl.add(3))(handler, this as *mut c_void, args);
+            com_handler_release(handler);
+        }
+        act_args_release(args);
+    }
+}
+
+unsafe extern "system" fn cw_activate(this: *mut CoreWindowObj) -> HRESULT {
     let hwnd = ensure_era_window();
     if !hwnd.is_null() {
         ShowWindow(hwnd, SW_SHOW);
         UpdateWindow(hwnd);
     }
+    // Queue VisibilityChanged + Activated for delivery during CoreDispatcher::ProcessEvents,
+    // matching WinRT's message-loop dispatch order so titles finish Run() setup first.
+    (*this).pending_activate_events.store(true, Ordering::Release);
     S_OK
 }
 
 unsafe extern "system" fn cw_close(_: *mut CoreWindowObj) -> HRESULT {
     ERA_QUIT.store(true, Ordering::Release);
+    let hwnd = era_hwnd();
+    if !hwnd.is_null() {
+        PostMessageW(hwnd, WM_CLOSE, 0, 0);
+    }
     S_OK
 }
 
 unsafe extern "system" fn cw_get_key_state(_: *mut CoreWindowObj, _: i32, out: *mut u32) -> HRESULT {
     if !out.is_null() { *out = 0; }
+    S_OK
+}
+
+unsafe extern "system" fn cw_add_activated(this: *mut CoreWindowObj, handler: *mut c_void, tok: *mut i64) -> HRESULT {
+    let token = (*this).next_token.fetch_add(1, Ordering::Relaxed) as i64;
+    if !handler.is_null() {
+        com_handler_add_ref(handler);
+        (*this).activated_handlers.lock().unwrap().push((token, handler as usize));
+    }
+    if !tok.is_null() {
+        *tok = token;
+    }
+    S_OK
+}
+
+unsafe extern "system" fn cw_remove_activated(this: *mut CoreWindowObj, token: i64) -> HRESULT {
+    let mut removed = Vec::new();
+    {
+        let mut guard = (*this).activated_handlers.lock().unwrap();
+        guard.retain(|&(t, addr)| {
+            if t == token {
+                removed.push(addr);
+                false
+            } else {
+                true
+            }
+        });
+    }
+    for addr in removed {
+        com_handler_release(addr as *mut c_void);
+    }
+    S_OK
+}
+
+unsafe extern "system" fn cw_add_visibility_changed(this: *mut CoreWindowObj, handler: *mut c_void, tok: *mut i64) -> HRESULT {
+    let token = (*this).next_token.fetch_add(1, Ordering::Relaxed) as i64;
+    if !handler.is_null() {
+        com_handler_add_ref(handler);
+        (*this).visibility_handlers.lock().unwrap().push((token, handler as usize));
+    }
+    if !tok.is_null() {
+        *tok = token;
+    }
+    S_OK
+}
+
+unsafe extern "system" fn cw_remove_visibility_changed(this: *mut CoreWindowObj, token: i64) -> HRESULT {
+    let mut removed = Vec::new();
+    {
+        let mut guard = (*this).visibility_handlers.lock().unwrap();
+        guard.retain(|&(t, addr)| {
+            if t == token {
+                removed.push(addr);
+                false
+            } else {
+                true
+            }
+        });
+    }
+    for addr in removed {
+        com_handler_release(addr as *mut c_void);
+    }
     S_OK
 }
 
@@ -1204,6 +1591,10 @@ unsafe extern "system" fn ca_get_res_avail(_: *mut c_void, out: *mut u32) -> HRE
 }
 unsafe extern "system" fn ca_exit(_: *mut c_void) -> HRESULT {
     ERA_QUIT.store(true, Ordering::Release);
+    let hwnd = era_hwnd();
+    if !hwnd.is_null() {
+        PostMessageW(hwnd, WM_CLOSE, 0, 0);
+    }
     S_OK
 }
 

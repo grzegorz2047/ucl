@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::ptr;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -21,6 +21,7 @@ use crate::hle::era_winrt::{
 };
 use crate::util::{HRESULT, S_OK};
 
+const E_ABORT: HRESULT = 0x8000_4004_u32 as i32;
 const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;
 const E_POINTER: HRESULT = 0x8000_4003_u32 as i32;
 const E_BOUNDS: HRESULT = 0x8000_000B_u32 as i32;
@@ -52,6 +53,16 @@ const IID_ICONNECTED_STORAGE_CONTAINER2: Guid = Guid::new(0xAF964B72, 0xEC65, 0x
 const IID_ICONTAINER_INFO_QUERY_RESULT2: Guid = Guid::new(0xF8A8CDFE, 0x1D10, 0x42A5, [0xB0, 0x1E, 0x41, 0x71, 0x8E, 0x18, 0x3C, 0xA9]);
 const IID_IITERABLE_MAP_STRING_BUFFER: Guid = Guid::new(0x3C9FFA92, 0x5123, 0x5AC4, [0xB1, 0x11, 0x03, 0xC2, 0x15, 0xF0, 0xC5, 0x1C]);
 const IID_IITERABLE_HSTRING: Guid = Guid::new(0xE2FCC7C1, 0x3BFC, 0x5A0B, [0xB2, 0xB0, 0x72, 0xE7, 0x69, 0xD1, 0xCB, 0x7E]);
+const IID_IITERABLE_CONTAINER_INFO: Guid = Guid::new(0xCD84DCCA, 0xB42A, 0x5D4F, [0xBF, 0xDC, 0x32, 0x4F, 0x2E, 0xC1, 0x42, 0xBB]);
+const IID_IITERABLE_CONTAINER_INFO_U8: Guid = Guid::new(0xF0E21FA2, 0xF44A, 0x54D2, [0xBE, 0xE2, 0x0E, 0x84, 0xF1, 0x01, 0xC8, 0xE3]);
+const IID_IITERABLE_CONTAINER_INFO2: Guid = Guid::new(0x53F0BB98, 0x9AEF, 0x5D69, [0x9C, 0xF4, 0xBA, 0x72, 0x2A, 0xF7, 0x80, 0xDE]);
+const IID_IITERABLE_CONTAINER_INFO2_U4: Guid = Guid::new(0x95BE37E4, 0xBEC4, 0x540C, [0x88, 0x9D, 0x1E, 0xFE, 0x9A, 0xFD, 0x62, 0x9B]);
+const IID_IITERABLE_BLOB_INFO: Guid = Guid::new(0x14CC6C4B, 0x2594, 0x55A4, [0xB0, 0xAE, 0x78, 0x1D, 0x25, 0x3A, 0xF0, 0x9F]);
+const IID_IITERABLE_BLOB_INFO_U8: Guid = Guid::new(0x3C3EAB61, 0x54BD, 0x519E, [0xA3, 0x14, 0x57, 0x4F, 0x30, 0x0C, 0xAF, 0x34]);
+const IID_IITERABLE_USER: Guid = Guid::new(0x1E1813FD, 0xF62E, 0x5198, [0xB2, 0x07, 0x9A, 0xA8, 0x77, 0x14, 0x7C, 0x08]);
+const IID_IITERABLE_IUSER: Guid = Guid::new(0x2298A13C, 0x5E9B, 0x5CF2, [0xA4, 0xD6, 0xC9, 0x6A, 0x2C, 0xBA, 0x32, 0x89]);
+const IID_IITERABLE_IGAMEPAD: Guid = Guid::new(0x757AA947, 0xAAEC, 0x535F, [0x84, 0x1A, 0x9B, 0x1B, 0x10, 0x35, 0x83, 0x56]);
+const IID_IITERABLE_ICONTROLLER: Guid = Guid::new(0xCCE13A9A, 0xD2D6, 0x54C7, [0xB6, 0x5E, 0x6E, 0x07, 0xD7, 0xD8, 0x1D, 0xAA]);
 const IID_IBUFFER: Guid = Guid::new(0x905A0FE0, 0xBC53, 0x11DF, [0x8C, 0x49, 0x00, 0x1E, 0x4F, 0xC6, 0x86, 0xDA]);
 const IID_IBUFFER_BYTE_ACCESS: Guid = Guid::new(0x905A0FEF, 0xBC53, 0x11DF, [0x8C, 0x49, 0x00, 0x1E, 0x4F, 0xC6, 0x86, 0xDA]);
 const IID_ISYSTEM_UI_STATICS: Guid = Guid::new(0x1A0DD80E, 0x3F9D, 0x4CFA, [0x8E, 0x50, 0x0E, 0x2E, 0xBD, 0x1A, 0xA7, 0x2F]);
@@ -380,8 +391,43 @@ struct VectorViewVtbl {
 }
 
 #[repr(C)]
+struct VectorIterableVtbl {
+    qi: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> HRESULT,
+    add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+    release: unsafe extern "system" fn(*mut c_void) -> u32,
+    get_iids: unsafe extern "system" fn(*mut c_void, *mut u32, *mut *mut Guid) -> HRESULT,
+    get_runtime_class_name: unsafe extern "system" fn(*mut c_void, *mut HString) -> HRESULT,
+    get_trust_level: unsafe extern "system" fn(*mut c_void, *mut i32) -> HRESULT,
+    first: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
+}
+
+#[repr(C)]
+struct VectorIteratorVtbl {
+    qi: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> HRESULT,
+    add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+    release: unsafe extern "system" fn(*mut c_void) -> u32,
+    get_iids: unsafe extern "system" fn(*mut c_void, *mut u32, *mut *mut Guid) -> HRESULT,
+    get_runtime_class_name: unsafe extern "system" fn(*mut c_void, *mut HString) -> HRESULT,
+    get_trust_level: unsafe extern "system" fn(*mut c_void, *mut i32) -> HRESULT,
+    get_current: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
+    get_has_current: unsafe extern "system" fn(*mut c_void, *mut u8) -> HRESULT,
+    move_next: unsafe extern "system" fn(*mut c_void, *mut u8) -> HRESULT,
+    get_many: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void, *mut u32) -> HRESULT,
+}
+
+#[repr(C)]
+struct VectorIteratorObj {
+    vtbl: *const VectorIteratorVtbl,
+    refs: AtomicU32,
+    items: Vec<usize>,
+    idx: AtomicUsize,
+    ftm: std::sync::atomic::AtomicUsize,
+}
+
+#[repr(C)]
 struct VectorViewObj {
     vtbl: *const VectorViewVtbl,
+    vtbl_iter: *const VectorIterableVtbl,
     refs: AtomicU32,
     items: Vec<usize>,
     ftm: std::sync::atomic::AtomicUsize,
@@ -400,6 +446,29 @@ static VECTOR_VIEW_VTBL: VectorViewVtbl = VectorViewVtbl {
     get_many: vv_get_many,
 };
 
+static VECTOR_ITERABLE_VTBL: VectorIterableVtbl = VectorIterableVtbl {
+    qi: vv_iter_qi,
+    add_ref: vv_iter_add_ref,
+    release: vv_iter_release,
+    get_iids: stub_get_iids,
+    get_runtime_class_name: vv_class_name,
+    get_trust_level: stub_get_trust,
+    first: vv_first,
+};
+
+static VECTOR_ITERATOR_VTBL: VectorIteratorVtbl = VectorIteratorVtbl {
+    qi: viter_qi,
+    add_ref: viter_add_ref,
+    release: viter_release,
+    get_iids: stub_get_iids,
+    get_runtime_class_name: vv_class_name,
+    get_trust_level: stub_get_trust,
+    get_current: viter_current,
+    get_has_current: viter_has_current,
+    move_next: viter_move_next,
+    get_many: viter_get_many,
+};
+
 pub fn new_empty_vector_view() -> *mut c_void {
     new_vector_view(vec![])
 }
@@ -407,13 +476,37 @@ pub fn new_empty_vector_view() -> *mut c_void {
 fn new_vector_view(items: Vec<*mut c_void>) -> *mut c_void {
     Box::into_raw(Box::new(VectorViewObj {
         vtbl: &VECTOR_VIEW_VTBL,
+        vtbl_iter: &VECTOR_ITERABLE_VTBL,
         refs: AtomicU32::new(1),
         items: items.into_iter().map(|p| p as usize).collect(),
         ftm: std::sync::atomic::AtomicUsize::new(0),
     })) as *mut c_void
 }
 
-unsafe extern "system" fn vv_qi(this: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+unsafe fn vv_from_iter(this: *mut c_void) -> *mut c_void {
+    (this as *mut u8).sub(std::mem::offset_of!(VectorViewObj, vtbl_iter)) as *mut c_void
+}
+
+unsafe fn new_vector_iterator(items: &[usize]) -> *mut c_void {
+    for &p in items {
+        let ptr_val = p as *mut c_void;
+        if !ptr_val.is_null() {
+            let vtbl = *(ptr_val as *const *const usize);
+            let add_ref: unsafe extern "system" fn(*mut c_void) -> u32 =
+                std::mem::transmute(*vtbl.add(1));
+            add_ref(ptr_val);
+        }
+    }
+    Box::into_raw(Box::new(VectorIteratorObj {
+        vtbl: &VECTOR_ITERATOR_VTBL,
+        refs: AtomicU32::new(1),
+        items: items.to_vec(),
+        idx: AtomicUsize::new(0),
+        ftm: std::sync::atomic::AtomicUsize::new(0),
+    })) as *mut c_void
+}
+
+unsafe extern "system" fn viter_qi(this: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
     if ppv.is_null() { return E_POINTER; }
     let g = *riid;
     if g == IID_INOMARSHAL {
@@ -421,10 +514,127 @@ unsafe extern "system" fn vv_qi(this: *mut c_void, riid: *const Guid, ppv: *mut 
         return E_NOINTERFACE;
     }
     if g == IID_IMARSHAL || g == IID_IMARSHAL2 {
-        return ftm_qi(this, &(*(this as *const VectorViewObj)).ftm, riid, ppv);
+        return ftm_qi(this, &(*(this as *const VectorIteratorObj)).ftm, riid, ppv);
+    }
+    viter_add_ref(this);
+    *ppv = this;
+    S_OK
+}
+unsafe extern "system" fn viter_add_ref(this: *mut c_void) -> u32 {
+    (*(this as *mut VectorIteratorObj)).refs.fetch_add(1, Ordering::Relaxed) + 1
+}
+unsafe extern "system" fn viter_release(this: *mut c_void) -> u32 {
+    let obj = this as *mut VectorIteratorObj;
+    let prev = (*obj).refs.fetch_sub(1, Ordering::AcqRel);
+    if prev == 1 {
+        for &p in &(*obj).items {
+            com_release(p as *mut c_void);
+        }
+        ftm_drop(&(*obj).ftm);
+        drop(Box::from_raw(obj));
+        0
+    } else {
+        prev - 1
+    }
+}
+unsafe extern "system" fn viter_current(this: *mut c_void, out: *mut *mut c_void) -> HRESULT {
+    if out.is_null() { return E_POINTER; }
+    let obj = &*(this as *const VectorIteratorObj);
+    let i = obj.idx.load(Ordering::Relaxed);
+    let Some(&p) = obj.items.get(i) else {
+        *out = ptr::null_mut();
+        return E_BOUNDS;
+    };
+    let ptr_val = p as *mut c_void;
+    if !ptr_val.is_null() {
+        let vtbl = *(ptr_val as *const *const usize);
+        let add_ref: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(*vtbl.add(1));
+        add_ref(ptr_val);
+    }
+    *out = ptr_val;
+    S_OK
+}
+unsafe extern "system" fn viter_has_current(this: *mut c_void, out: *mut u8) -> HRESULT {
+    let obj = &*(this as *const VectorIteratorObj);
+    if !out.is_null() {
+        *out = (obj.idx.load(Ordering::Relaxed) < obj.items.len()) as u8;
+    }
+    S_OK
+}
+unsafe extern "system" fn viter_move_next(this: *mut c_void, out: *mut u8) -> HRESULT {
+    let obj = &*(this as *const VectorIteratorObj);
+    let cur = obj.idx.load(Ordering::Relaxed);
+    let next = (cur + 1).min(obj.items.len());
+    obj.idx.store(next, Ordering::Relaxed);
+    if !out.is_null() {
+        *out = (next < obj.items.len()) as u8;
+    }
+    S_OK
+}
+unsafe extern "system" fn viter_get_many(
+    this: *mut c_void,
+    cap: u32,
+    out: *mut *mut c_void,
+    actual: *mut u32,
+) -> HRESULT {
+    let obj = &*(this as *const VectorIteratorObj);
+    let mut cur = obj.idx.load(Ordering::Relaxed);
+    let mut n = 0u32;
+    if !out.is_null() {
+        while n < cap && cur < obj.items.len() {
+            let ptr_val = obj.items[cur] as *mut c_void;
+            if !ptr_val.is_null() {
+                let vtbl = *(ptr_val as *const *const usize);
+                let add_ref: unsafe extern "system" fn(*mut c_void) -> u32 =
+                    std::mem::transmute(*vtbl.add(1));
+                add_ref(ptr_val);
+            }
+            *out.add(n as usize) = ptr_val;
+            cur += 1;
+            n += 1;
+        }
+        obj.idx.store(cur, Ordering::Relaxed);
+    }
+    if !actual.is_null() { *actual = n; }
+    S_OK
+}
+
+unsafe extern "system" fn vv_qi(this: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+    if ppv.is_null() { return E_POINTER; }
+    let obj = this as *mut VectorViewObj;
+    let g = *riid;
+    if g == IID_INOMARSHAL {
+        *ppv = ptr::null_mut();
+        return E_NOINTERFACE;
+    }
+    if g == IID_IMARSHAL || g == IID_IMARSHAL2 {
+        return ftm_qi(this, &(*obj).ftm, riid, ppv);
     }
     vv_add_ref(this);
-    *ppv = this;
+    if g == IID_IITERABLE_USER
+        || g == IID_IITERABLE_IUSER
+        || g == IID_IITERABLE_IGAMEPAD
+        || g == IID_IITERABLE_ICONTROLLER
+    {
+        *ppv = &mut (*obj).vtbl_iter as *mut *const VectorIterableVtbl as *mut c_void;
+    } else {
+        *ppv = this;
+    }
+    S_OK
+}
+unsafe extern "system" fn vv_iter_qi(this: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+    vv_qi(vv_from_iter(this), riid, ppv)
+}
+unsafe extern "system" fn vv_iter_add_ref(this: *mut c_void) -> u32 {
+    vv_add_ref(vv_from_iter(this))
+}
+unsafe extern "system" fn vv_iter_release(this: *mut c_void) -> u32 {
+    vv_release(vv_from_iter(this))
+}
+unsafe extern "system" fn vv_first(this: *mut c_void, out: *mut *mut c_void) -> HRESULT {
+    if out.is_null() { return E_POINTER; }
+    let obj = &*(vv_from_iter(this) as *const VectorViewObj);
+    *out = new_vector_iterator(&obj.items);
     S_OK
 }
 unsafe extern "system" fn vv_add_ref(this: *mut c_void) -> u32 {
@@ -2673,8 +2883,169 @@ struct BlobInfo {
 const _: () = assert!(std::mem::size_of::<BlobInfo>() == 16);
 
 #[repr(C)]
+struct ContainerInfoIteratorObj {
+    vtbl: *const [usize; 16],
+    refs: AtomicU32,
+    items: Vec<(String, u64, String, i64)>,
+    idx: AtomicUsize,
+    ftm: AtomicUsize,
+}
+
+unsafe fn new_container_info_iterator(
+    items: Vec<(String, u64, String, i64)>,
+    v2: bool,
+) -> *mut c_void {
+    Box::into_raw(Box::new(ContainerInfoIteratorObj {
+        vtbl: if v2 {
+            container_info2_iterator_vtbl()
+        } else {
+            container_info_iterator_vtbl()
+        },
+        refs: AtomicU32::new(1),
+        items,
+        idx: AtomicUsize::new(0),
+        ftm: AtomicUsize::new(0),
+    })) as *mut c_void
+}
+unsafe extern "system" fn citer_qi(this: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+    if ppv.is_null() { return E_POINTER; }
+    let g = *riid;
+    if g == IID_INOMARSHAL { *ppv = ptr::null_mut(); return E_NOINTERFACE; }
+    if g == IID_IMARSHAL || g == IID_IMARSHAL2 {
+        return ftm_qi(this, &(*(this as *const ContainerInfoIteratorObj)).ftm, riid, ppv);
+    }
+    citer_add_ref(this);
+    *ppv = this;
+    S_OK
+}
+unsafe extern "system" fn citer_add_ref(this: *mut c_void) -> u32 {
+    (*(this as *mut ContainerInfoIteratorObj)).refs.fetch_add(1, Ordering::Relaxed) + 1
+}
+unsafe extern "system" fn citer_release(this: *mut c_void) -> u32 {
+    let obj = this as *mut ContainerInfoIteratorObj;
+    let prev = (*obj).refs.fetch_sub(1, Ordering::AcqRel);
+    if prev == 1 { ftm_drop(&(*obj).ftm); drop(Box::from_raw(obj)); 0 } else { prev - 1 }
+}
+unsafe extern "system" fn citer_has_current(this: *mut c_void, out: *mut u8) -> HRESULT {
+    let obj = &*(this as *const ContainerInfoIteratorObj);
+    if !out.is_null() {
+        *out = (obj.idx.load(Ordering::Relaxed) < obj.items.len()) as u8;
+    }
+    S_OK
+}
+unsafe extern "system" fn citer_move_next(this: *mut c_void, out: *mut u8) -> HRESULT {
+    let obj = &*(this as *const ContainerInfoIteratorObj);
+    let cur = obj.idx.load(Ordering::Relaxed);
+    let next = (cur + 1).min(obj.items.len());
+    obj.idx.store(next, Ordering::Relaxed);
+    if !out.is_null() {
+        *out = (next < obj.items.len()) as u8;
+    }
+    S_OK
+}
+unsafe extern "system" fn citer1_current(this: *mut c_void, out: *mut ContainerInfo) -> HRESULT {
+    if out.is_null() { return E_POINTER; }
+    let obj = &*(this as *const ContainerInfoIteratorObj);
+    let i = obj.idx.load(Ordering::Relaxed);
+    let Some((name, total, _, _)) = obj.items.get(i) else { return E_BOUNDS; };
+    *out = ContainerInfo { name: make_hstring(name), total_size: *total };
+    S_OK
+}
+unsafe extern "system" fn citer1_get_many(
+    this: *mut c_void,
+    cap: u32,
+    out: *mut ContainerInfo,
+    actual: *mut u32,
+) -> HRESULT {
+    let obj = &*(this as *const ContainerInfoIteratorObj);
+    let mut cur = obj.idx.load(Ordering::Relaxed);
+    let mut n = 0u32;
+    if !out.is_null() {
+        while n < cap && cur < obj.items.len() {
+            let (name, total, _, _) = &obj.items[cur];
+            *out.add(n as usize) = ContainerInfo { name: make_hstring(name), total_size: *total };
+            cur += 1;
+            n += 1;
+        }
+        obj.idx.store(cur, Ordering::Relaxed);
+    }
+    if !actual.is_null() { *actual = n; }
+    S_OK
+}
+unsafe extern "system" fn citer2_current(this: *mut c_void, out: *mut ContainerInfo2) -> HRESULT {
+    if out.is_null() { return E_POINTER; }
+    let obj = &*(this as *const ContainerInfoIteratorObj);
+    let i = obj.idx.load(Ordering::Relaxed);
+    let Some((name, total, disp, mtime)) = obj.items.get(i) else { return E_BOUNDS; };
+    *out = ContainerInfo2 {
+        name: make_hstring(name),
+        total_size: *total,
+        display_name: make_hstring(disp),
+        last_modified_time: *mtime,
+        needs_sync: 0,
+        _pad: [0; 7],
+    };
+    S_OK
+}
+unsafe extern "system" fn citer2_get_many(
+    this: *mut c_void,
+    cap: u32,
+    out: *mut ContainerInfo2,
+    actual: *mut u32,
+) -> HRESULT {
+    let obj = &*(this as *const ContainerInfoIteratorObj);
+    let mut cur = obj.idx.load(Ordering::Relaxed);
+    let mut n = 0u32;
+    if !out.is_null() {
+        while n < cap && cur < obj.items.len() {
+            let (name, total, disp, mtime) = &obj.items[cur];
+            *out.add(n as usize) = ContainerInfo2 {
+                name: make_hstring(name),
+                total_size: *total,
+                display_name: make_hstring(disp),
+                last_modified_time: *mtime,
+                needs_sync: 0,
+                _pad: [0; 7],
+            };
+            cur += 1;
+            n += 1;
+        }
+        obj.idx.store(cur, Ordering::Relaxed);
+    }
+    if !actual.is_null() { *actual = n; }
+    S_OK
+}
+fn container_info_iterator_vtbl() -> &'static [usize; 16] {
+    static V: OnceLock<[usize; 16]> = OnceLock::new();
+    V.get_or_init(|| {
+        let mut s = [sr_noop as usize; 16];
+        s[0] = citer_qi as usize; s[1] = citer_add_ref as usize; s[2] = citer_release as usize;
+        s[3] = stub_get_iids as usize; s[4] = vv_class_name as usize; s[5] = stub_get_trust as usize;
+        s[6] = citer1_current as usize;
+        s[7] = citer_has_current as usize;
+        s[8] = citer_move_next as usize;
+        s[9] = citer1_get_many as usize;
+        s
+    })
+}
+fn container_info2_iterator_vtbl() -> &'static [usize; 16] {
+    static V: OnceLock<[usize; 16]> = OnceLock::new();
+    V.get_or_init(|| {
+        let mut s = [sr_noop as usize; 16];
+        s[0] = citer_qi as usize; s[1] = citer_add_ref as usize; s[2] = citer_release as usize;
+        s[3] = stub_get_iids as usize; s[4] = vv_class_name as usize; s[5] = stub_get_trust as usize;
+        s[6] = citer2_current as usize;
+        s[7] = citer_has_current as usize;
+        s[8] = citer_move_next as usize;
+        s[9] = citer2_get_many as usize;
+        s
+    })
+}
+
+#[repr(C)]
 struct ContainerInfoViewObj {
     vtbl: *const [usize; 16],
+    vtbl_iter: *const [usize; 16],
     refs: AtomicU32,
     items: Vec<(String, u64, String, i64)>,
     ftm: AtomicUsize,
@@ -2683,20 +3054,33 @@ struct ContainerInfoViewObj {
 unsafe fn new_container_info_view(items: Vec<(String, u64, String, i64)>, v2: bool) -> *mut c_void {
     Box::into_raw(Box::new(ContainerInfoViewObj {
         vtbl: if v2 { container_info2_view_vtbl() } else { container_info_view_vtbl() },
+        vtbl_iter: if v2 { container_info2_view_iter_vtbl() } else { container_info_view_iter_vtbl() },
         refs: AtomicU32::new(1),
         items,
         ftm: AtomicUsize::new(0),
     })) as *mut c_void
 }
+unsafe fn civ_from_iter(this: *mut c_void) -> *mut c_void {
+    (this as *mut u8).sub(std::mem::offset_of!(ContainerInfoViewObj, vtbl_iter)) as *mut c_void
+}
 unsafe extern "system" fn civ_qi(this: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
     if ppv.is_null() { return E_POINTER; }
+    let obj = this as *mut ContainerInfoViewObj;
     let g = *riid;
     if g == IID_INOMARSHAL { *ppv = ptr::null_mut(); return E_NOINTERFACE; }
     if g == IID_IMARSHAL || g == IID_IMARSHAL2 {
-        return ftm_qi(this, &(*(this as *const ContainerInfoViewObj)).ftm, riid, ppv);
+        return ftm_qi(this, &(*obj).ftm, riid, ppv);
     }
     civ_add_ref(this);
-    *ppv = this;
+    if g == IID_IITERABLE_CONTAINER_INFO
+        || g == IID_IITERABLE_CONTAINER_INFO_U8
+        || g == IID_IITERABLE_CONTAINER_INFO2
+        || g == IID_IITERABLE_CONTAINER_INFO2_U4
+    {
+        *ppv = &mut (*obj).vtbl_iter as *mut *const [usize; 16] as *mut c_void;
+    } else {
+        *ppv = this;
+    }
     S_OK
 }
 unsafe extern "system" fn civ_add_ref(this: *mut c_void) -> u32 {
@@ -2706,6 +3090,47 @@ unsafe extern "system" fn civ_release(this: *mut c_void) -> u32 {
     let obj = this as *mut ContainerInfoViewObj;
     let prev = (*obj).refs.fetch_sub(1, Ordering::AcqRel);
     if prev == 1 { ftm_drop(&(*obj).ftm); drop(Box::from_raw(obj)); 0 } else { prev - 1 }
+}
+unsafe extern "system" fn civ_iter_qi(this: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+    civ_qi(civ_from_iter(this), riid, ppv)
+}
+unsafe extern "system" fn civ_iter_add_ref(this: *mut c_void) -> u32 {
+    civ_add_ref(civ_from_iter(this))
+}
+unsafe extern "system" fn civ_iter_release(this: *mut c_void) -> u32 {
+    civ_release(civ_from_iter(this))
+}
+unsafe extern "system" fn civ1_first(this: *mut c_void, out: *mut *mut c_void) -> HRESULT {
+    if out.is_null() { return E_POINTER; }
+    let obj = &*(civ_from_iter(this) as *const ContainerInfoViewObj);
+    *out = new_container_info_iterator(obj.items.clone(), false);
+    S_OK
+}
+unsafe extern "system" fn civ2_first(this: *mut c_void, out: *mut *mut c_void) -> HRESULT {
+    if out.is_null() { return E_POINTER; }
+    let obj = &*(civ_from_iter(this) as *const ContainerInfoViewObj);
+    *out = new_container_info_iterator(obj.items.clone(), true);
+    S_OK
+}
+fn container_info_view_iter_vtbl() -> &'static [usize; 16] {
+    static V: OnceLock<[usize; 16]> = OnceLock::new();
+    V.get_or_init(|| {
+        let mut s = [sr_noop as usize; 16];
+        s[0] = civ_iter_qi as usize; s[1] = civ_iter_add_ref as usize; s[2] = civ_iter_release as usize;
+        s[3] = stub_get_iids as usize; s[4] = vv_class_name as usize; s[5] = stub_get_trust as usize;
+        s[6] = civ1_first as usize;
+        s
+    })
+}
+fn container_info2_view_iter_vtbl() -> &'static [usize; 16] {
+    static V: OnceLock<[usize; 16]> = OnceLock::new();
+    V.get_or_init(|| {
+        let mut s = [sr_noop as usize; 16];
+        s[0] = civ_iter_qi as usize; s[1] = civ_iter_add_ref as usize; s[2] = civ_iter_release as usize;
+        s[3] = stub_get_iids as usize; s[4] = vv_class_name as usize; s[5] = stub_get_trust as usize;
+        s[6] = civ2_first as usize;
+        s
+    })
 }
 unsafe extern "system" fn civ_size(this: *mut c_void, out: *mut u32) -> HRESULT {
     if !out.is_null() { *out = (*(this as *const ContainerInfoViewObj)).items.len() as u32; }
@@ -2810,8 +3235,106 @@ fn container_info2_view_vtbl() -> &'static [usize; 16] {
 }
 
 #[repr(C)]
+struct BlobInfoIteratorObj {
+    vtbl: *const [usize; 16],
+    refs: AtomicU32,
+    items: Vec<(String, u32)>,
+    idx: AtomicUsize,
+    ftm: AtomicUsize,
+}
+
+unsafe fn new_blob_info_iterator(items: Vec<(String, u32)>) -> *mut c_void {
+    Box::into_raw(Box::new(BlobInfoIteratorObj {
+        vtbl: blob_info_iterator_vtbl(),
+        refs: AtomicU32::new(1),
+        items,
+        idx: AtomicUsize::new(0),
+        ftm: AtomicUsize::new(0),
+    })) as *mut c_void
+}
+unsafe extern "system" fn biter_qi(this: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+    if ppv.is_null() { return E_POINTER; }
+    let g = *riid;
+    if g == IID_INOMARSHAL { *ppv = ptr::null_mut(); return E_NOINTERFACE; }
+    if g == IID_IMARSHAL || g == IID_IMARSHAL2 {
+        return ftm_qi(this, &(*(this as *const BlobInfoIteratorObj)).ftm, riid, ppv);
+    }
+    biter_add_ref(this);
+    *ppv = this;
+    S_OK
+}
+unsafe extern "system" fn biter_add_ref(this: *mut c_void) -> u32 {
+    (*(this as *mut BlobInfoIteratorObj)).refs.fetch_add(1, Ordering::Relaxed) + 1
+}
+unsafe extern "system" fn biter_release(this: *mut c_void) -> u32 {
+    let obj = this as *mut BlobInfoIteratorObj;
+    let prev = (*obj).refs.fetch_sub(1, Ordering::AcqRel);
+    if prev == 1 { ftm_drop(&(*obj).ftm); drop(Box::from_raw(obj)); 0 } else { prev - 1 }
+}
+unsafe extern "system" fn biter_current(this: *mut c_void, out: *mut BlobInfo) -> HRESULT {
+    if out.is_null() { return E_POINTER; }
+    let obj = &*(this as *const BlobInfoIteratorObj);
+    let i = obj.idx.load(Ordering::Relaxed);
+    let Some((name, size)) = obj.items.get(i) else { return E_BOUNDS; };
+    *out = BlobInfo { name: make_hstring(name), size: *size, _pad: 0 };
+    S_OK
+}
+unsafe extern "system" fn biter_has_current(this: *mut c_void, out: *mut u8) -> HRESULT {
+    let obj = &*(this as *const BlobInfoIteratorObj);
+    if !out.is_null() {
+        *out = (obj.idx.load(Ordering::Relaxed) < obj.items.len()) as u8;
+    }
+    S_OK
+}
+unsafe extern "system" fn biter_move_next(this: *mut c_void, out: *mut u8) -> HRESULT {
+    let obj = &*(this as *const BlobInfoIteratorObj);
+    let cur = obj.idx.load(Ordering::Relaxed);
+    let next = (cur + 1).min(obj.items.len());
+    obj.idx.store(next, Ordering::Relaxed);
+    if !out.is_null() {
+        *out = (next < obj.items.len()) as u8;
+    }
+    S_OK
+}
+unsafe extern "system" fn biter_get_many(
+    this: *mut c_void,
+    cap: u32,
+    out: *mut BlobInfo,
+    actual: *mut u32,
+) -> HRESULT {
+    let obj = &*(this as *const BlobInfoIteratorObj);
+    let mut cur = obj.idx.load(Ordering::Relaxed);
+    let mut n = 0u32;
+    if !out.is_null() {
+        while n < cap && cur < obj.items.len() {
+            let (name, size) = &obj.items[cur];
+            *out.add(n as usize) = BlobInfo { name: make_hstring(name), size: *size, _pad: 0 };
+            cur += 1;
+            n += 1;
+        }
+        obj.idx.store(cur, Ordering::Relaxed);
+    }
+    if !actual.is_null() { *actual = n; }
+    S_OK
+}
+fn blob_info_iterator_vtbl() -> &'static [usize; 16] {
+    static V: OnceLock<[usize; 16]> = OnceLock::new();
+    V.get_or_init(|| {
+        let mut s = [sr_noop as usize; 16];
+        s[0] = biter_qi as usize; s[1] = biter_add_ref as usize; s[2] = biter_release as usize;
+        s[3] = stub_get_iids as usize; s[4] = vv_class_name as usize; s[5] = stub_get_trust as usize;
+        s[6] = biter_current as usize;
+        s[7] = biter_has_current as usize;
+        s[8] = biter_move_next as usize;
+        s[9] = biter_get_many as usize;
+        s
+    })
+}
+
+#[repr(C)]
 struct BlobInfoViewObj {
     vtbl: *const [usize; 16],
+    vtbl_iter: *const [usize; 16],
     refs: AtomicU32,
     items: Vec<(String, u32)>,
     ftm: AtomicUsize,
@@ -2820,20 +3343,29 @@ struct BlobInfoViewObj {
 unsafe fn new_blob_info_view(items: Vec<(String, u32)>) -> *mut c_void {
     Box::into_raw(Box::new(BlobInfoViewObj {
         vtbl: blob_info_view_vtbl(),
+        vtbl_iter: blob_info_view_iter_vtbl(),
         refs: AtomicU32::new(1),
         items,
         ftm: AtomicUsize::new(0),
     })) as *mut c_void
 }
+unsafe fn biv_from_iter(this: *mut c_void) -> *mut c_void {
+    (this as *mut u8).sub(std::mem::offset_of!(BlobInfoViewObj, vtbl_iter)) as *mut c_void
+}
 unsafe extern "system" fn biv_qi(this: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
     if ppv.is_null() { return E_POINTER; }
+    let obj = this as *mut BlobInfoViewObj;
     let g = *riid;
     if g == IID_INOMARSHAL { *ppv = ptr::null_mut(); return E_NOINTERFACE; }
     if g == IID_IMARSHAL || g == IID_IMARSHAL2 {
-        return ftm_qi(this, &(*(this as *const BlobInfoViewObj)).ftm, riid, ppv);
+        return ftm_qi(this, &(*obj).ftm, riid, ppv);
     }
     biv_add_ref(this);
-    *ppv = this;
+    if g == IID_IITERABLE_BLOB_INFO || g == IID_IITERABLE_BLOB_INFO_U8 {
+        *ppv = &mut (*obj).vtbl_iter as *mut *const [usize; 16] as *mut c_void;
+    } else {
+        *ppv = this;
+    }
     S_OK
 }
 unsafe extern "system" fn biv_add_ref(this: *mut c_void) -> u32 {
@@ -2843,6 +3375,31 @@ unsafe extern "system" fn biv_release(this: *mut c_void) -> u32 {
     let obj = this as *mut BlobInfoViewObj;
     let prev = (*obj).refs.fetch_sub(1, Ordering::AcqRel);
     if prev == 1 { ftm_drop(&(*obj).ftm); drop(Box::from_raw(obj)); 0 } else { prev - 1 }
+}
+unsafe extern "system" fn biv_iter_qi(this: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+    biv_qi(biv_from_iter(this), riid, ppv)
+}
+unsafe extern "system" fn biv_iter_add_ref(this: *mut c_void) -> u32 {
+    biv_add_ref(biv_from_iter(this))
+}
+unsafe extern "system" fn biv_iter_release(this: *mut c_void) -> u32 {
+    biv_release(biv_from_iter(this))
+}
+unsafe extern "system" fn biv_first(this: *mut c_void, out: *mut *mut c_void) -> HRESULT {
+    if out.is_null() { return E_POINTER; }
+    let obj = &*(biv_from_iter(this) as *const BlobInfoViewObj);
+    *out = new_blob_info_iterator(obj.items.clone());
+    S_OK
+}
+fn blob_info_view_iter_vtbl() -> &'static [usize; 16] {
+    static V: OnceLock<[usize; 16]> = OnceLock::new();
+    V.get_or_init(|| {
+        let mut s = [sr_noop as usize; 16];
+        s[0] = biv_iter_qi as usize; s[1] = biv_iter_add_ref as usize; s[2] = biv_iter_release as usize;
+        s[3] = stub_get_iids as usize; s[4] = vv_class_name as usize; s[5] = stub_get_trust as usize;
+        s[6] = biv_first as usize;
+        s
+    })
 }
 unsafe extern "system" fn biv_size(this: *mut c_void, out: *mut u32) -> HRESULT {
     if !out.is_null() { *out = (*(this as *const BlobInfoViewObj)).items.len() as u32; }
@@ -3787,18 +4344,22 @@ unsafe extern "system" fn sysui_show_virtual_keyboard(
     _: *mut c_void,
     default_text: HString,
     title_text: HString,
-    _desc_text: HString,
-    _input_scope: u32,
+    desc_text: HString,
+    input_scope: u32,
     out: *mut *mut c_void,
 ) -> HRESULT {
     let def = hstring_to_string(default_text);
     let title = hstring_to_string(title_text);
-    let chosen = next_virtual_keyboard_text(&def);
-    crate::xlog_info!(
-        "era_xbox: SystemUI::ShowVirtualKeyboardAsync(default='{def}', title='{title}') -> '{chosen}'"
-    );
+    let desc = hstring_to_string(desc_text);
+    // VirtualKeyboardInputScope::Password == 31 in WinRT / ERA SDK.
+    let is_password = input_scope == 31;
+    let op = launch_virtual_keyboard(def, title, desc, is_password);
     if !out.is_null() {
-        *out = new_completed_async_op_hstring(chosen);
+        *out = op;
+    } else if !op.is_null() {
+        let vtbl = *(op as *const *const usize);
+        let rel: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(*vtbl.add(2));
+        rel(op);
     }
     S_OK
 }
@@ -3807,12 +4368,628 @@ unsafe extern "system" fn sysui_show_virtual_keyboard_opts(
     _options: usize,
     out: *mut *mut c_void,
 ) -> HRESULT {
-    let chosen = next_virtual_keyboard_text("");
-    crate::xlog_info!("era_xbox: SystemUI::ShowVirtualKeyboardWithOptionsAsync() -> '{chosen}'");
+    let op = launch_virtual_keyboard(String::new(), String::new(), String::new(), false);
     if !out.is_null() {
-        *out = new_completed_async_op_hstring(chosen);
+        *out = op;
+    } else if !op.is_null() {
+        let vtbl = *(op as *const *const usize);
+        let rel: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(*vtbl.add(2));
+        rel(op);
     }
     S_OK
+}
+
+struct PendingHStringState {
+    /// 0 = Started, 1 = Completed, 2 = Canceled, 3 = Error
+    status: i32,
+    result: String,
+    handler: usize,
+    handler_invoked: bool,
+    dialog_hwnd: isize,
+}
+
+#[repr(C)]
+struct PendingAsyncHStringObj {
+    vtbl_op: *const AsyncActionVtbl,
+    vtbl_info: *const AsyncInfoVtbl,
+    refs: AtomicU32,
+    state: Mutex<PendingHStringState>,
+    ftm: AtomicUsize,
+}
+
+static PENDING_HSTRING_OP_VTBL: AsyncActionVtbl = AsyncActionVtbl {
+    qi: pending_hs_qi,
+    add_ref: pending_hs_add_ref,
+    release: pending_hs_release,
+    get_iids: stub_get_iids,
+    get_runtime_class_name: pending_hs_class_name,
+    get_trust_level: stub_get_trust,
+    put_completed: pending_hs_put_completed,
+    get_completed: pending_hs_get_completed,
+    get_results: pending_hs_get_results,
+};
+
+static PENDING_HSTRING_INFO_VTBL: AsyncInfoVtbl = AsyncInfoVtbl {
+    qi: pending_hs_info_qi,
+    add_ref: pending_hs_info_add_ref,
+    release: pending_hs_info_release,
+    get_iids: stub_get_iids,
+    get_runtime_class_name: pending_hs_class_name,
+    get_trust_level: stub_get_trust,
+    get_id: async_get_id,
+    get_status: pending_hs_get_status,
+    get_error_code: pending_hs_get_error,
+    cancel: pending_hs_cancel,
+    close: async_noop,
+};
+
+unsafe fn pending_hs_from_info(this: *mut c_void) -> *mut PendingAsyncHStringObj {
+    (this as *mut u8).sub(std::mem::offset_of!(PendingAsyncHStringObj, vtbl_info))
+        as *mut PendingAsyncHStringObj
+}
+
+fn new_pending_async_op_hstring(initial_status: i32) -> *mut PendingAsyncHStringObj {
+    Box::into_raw(Box::new(PendingAsyncHStringObj {
+        vtbl_op: &PENDING_HSTRING_OP_VTBL,
+        vtbl_info: &PENDING_HSTRING_INFO_VTBL,
+        refs: AtomicU32::new(1),
+        state: Mutex::new(PendingHStringState {
+            status: initial_status,
+            result: String::new(),
+            handler: 0,
+            handler_invoked: false,
+            dialog_hwnd: 0,
+        }),
+        ftm: AtomicUsize::new(0),
+    }))
+}
+
+unsafe extern "system" fn pending_hs_qi(
+    this: *mut c_void,
+    riid: *const Guid,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    let obj = this as *mut PendingAsyncHStringObj;
+    let g = *riid;
+    if g == IID_INOMARSHAL {
+        *ppv = ptr::null_mut();
+        return E_NOINTERFACE;
+    }
+    if g == IID_IMARSHAL || g == IID_IMARSHAL2 {
+        return ftm_qi(this, &(*obj).ftm, riid, ppv);
+    }
+    if g == IID_IASYNC_INFO {
+        pending_hs_add_ref(this);
+        *ppv = &mut (*obj).vtbl_info as *mut *const AsyncInfoVtbl as *mut c_void;
+        return S_OK;
+    }
+    pending_hs_add_ref(this);
+    *ppv = this;
+    S_OK
+}
+
+unsafe extern "system" fn pending_hs_add_ref(this: *mut c_void) -> u32 {
+    (*(this as *mut PendingAsyncHStringObj)).refs.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+unsafe extern "system" fn pending_hs_release(this: *mut c_void) -> u32 {
+    let obj = this as *mut PendingAsyncHStringObj;
+    let prev = (*obj).refs.fetch_sub(1, Ordering::AcqRel);
+    if prev == 1 {
+        ftm_drop(&(*obj).ftm);
+        let h = (*obj).state.lock().unwrap().handler;
+        if h != 0 {
+            let hp = h as *mut c_void;
+            let vtbl = *(hp as *const *const usize);
+            let rel: unsafe extern "system" fn(*mut c_void) -> u32 =
+                std::mem::transmute(*vtbl.add(2));
+            rel(hp);
+        }
+        drop(Box::from_raw(obj));
+        0
+    } else {
+        prev - 1
+    }
+}
+
+unsafe extern "system" fn pending_hs_info_qi(
+    this: *mut c_void,
+    riid: *const Guid,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    pending_hs_qi(pending_hs_from_info(this) as *mut c_void, riid, ppv)
+}
+unsafe extern "system" fn pending_hs_info_add_ref(this: *mut c_void) -> u32 {
+    pending_hs_add_ref(pending_hs_from_info(this) as *mut c_void)
+}
+unsafe extern "system" fn pending_hs_info_release(this: *mut c_void) -> u32 {
+    pending_hs_release(pending_hs_from_info(this) as *mut c_void)
+}
+unsafe extern "system" fn pending_hs_class_name(_: *mut c_void, s: *mut HString) -> HRESULT {
+    if !s.is_null() {
+        *s = make_hstring("Windows.Foundation.IAsyncOperation`1<String>");
+    }
+    S_OK
+}
+
+unsafe extern "system" fn pending_hs_put_completed(this: *mut c_void, handler: *mut c_void) -> HRESULT {
+    if handler.is_null() {
+        return S_OK;
+    }
+    let obj = &*(this as *const PendingAsyncHStringObj);
+    let immediate_status = {
+        let mut st = obj.state.lock().unwrap();
+        if st.status != 0 {
+            if st.handler_invoked {
+                None
+            } else {
+                st.handler_invoked = true;
+                Some(st.status)
+            }
+        } else {
+            let old = st.handler;
+            let vtbl = *(handler as *const *const usize);
+            let add_ref: unsafe extern "system" fn(*mut c_void) -> u32 =
+                std::mem::transmute(*vtbl.add(1));
+            add_ref(handler);
+            st.handler = handler as usize;
+            if old != 0 {
+                let hp = old as *mut c_void;
+                let ovtbl = *(hp as *const *const usize);
+                let rel: unsafe extern "system" fn(*mut c_void) -> u32 =
+                    std::mem::transmute(*ovtbl.add(2));
+                rel(hp);
+            }
+            None
+        }
+    };
+    if let Some(status) = immediate_status {
+        pending_hs_add_ref(this);
+        let vtbl = *(handler as *const *const usize);
+        let invoke: unsafe extern "system" fn(*mut c_void, *mut c_void, i32) -> HRESULT =
+            std::mem::transmute(*vtbl.add(3));
+        let _ = invoke(handler, this, status);
+        pending_hs_release(this);
+    }
+    S_OK
+}
+
+unsafe extern "system" fn pending_hs_get_completed(
+    this: *mut c_void,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    if !out.is_null() {
+        let obj = &*(this as *const PendingAsyncHStringObj);
+        let h = obj.state.lock().unwrap().handler;
+        if h != 0 {
+            let hp = h as *mut c_void;
+            let vtbl = *(hp as *const *const usize);
+            let add_ref: unsafe extern "system" fn(*mut c_void) -> u32 =
+                std::mem::transmute(*vtbl.add(1));
+            add_ref(hp);
+            *out = hp;
+        } else {
+            *out = ptr::null_mut();
+        }
+    }
+    S_OK
+}
+
+unsafe extern "system" fn pending_hs_get_results(
+    this: *mut c_void,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    let obj = &*(this as *const PendingAsyncHStringObj);
+    let st = obj.state.lock().unwrap();
+    if st.status != 1 {
+        if !out.is_null() {
+            *out = ptr::null_mut();
+        }
+        return E_ABORT;
+    }
+    if !out.is_null() {
+        *(out as *mut HString) = make_hstring(&st.result);
+    }
+    S_OK
+}
+
+unsafe extern "system" fn pending_hs_get_status(this: *mut c_void, out: *mut i32) -> HRESULT {
+    let obj = &*(pending_hs_from_info(this));
+    if !out.is_null() {
+        *out = obj.state.lock().unwrap().status;
+    }
+    S_OK
+}
+
+unsafe extern "system" fn pending_hs_get_error(this: *mut c_void, out: *mut HRESULT) -> HRESULT {
+    let obj = &*(pending_hs_from_info(this));
+    if !out.is_null() {
+        let st = obj.state.lock().unwrap();
+        *out = if st.status == 1 || st.status == 0 { S_OK } else { E_ABORT };
+    }
+    S_OK
+}
+
+unsafe extern "system" fn pending_hs_cancel(this: *mut c_void) -> HRESULT {
+    let obj = &*(pending_hs_from_info(this));
+    let dlg = obj.state.lock().unwrap().dialog_hwnd;
+    if dlg != 0 {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+        PostMessageW(dlg as HWND, WM_CLOSE, 0, 0);
+    }
+    S_OK
+}
+
+unsafe fn pending_hs_complete(op: *mut PendingAsyncHStringObj, result: Option<String>) {
+    let (status, handler) = {
+        let mut st = (*op).state.lock().unwrap();
+        st.dialog_hwnd = 0;
+        let status = match result {
+            Some(text) => {
+                st.result = text;
+                1 // AsyncStatus::Completed
+            }
+            None => 2, // AsyncStatus::Canceled
+        };
+        st.status = status;
+        let h = if st.handler_invoked {
+            0
+        } else {
+            let taken = st.handler;
+            st.handler = 0;
+            if taken != 0 {
+                st.handler_invoked = true;
+            }
+            taken
+        };
+        (status, h)
+    };
+    if handler != 0 {
+        let hp = handler as *mut c_void;
+        let vtbl = *(hp as *const *const usize);
+        let invoke: unsafe extern "system" fn(*mut c_void, *mut c_void, i32) -> HRESULT =
+            std::mem::transmute(*vtbl.add(3));
+        let rel: unsafe extern "system" fn(*mut c_void) -> u32 =
+            std::mem::transmute(*vtbl.add(2));
+        let _ = invoke(hp, op as *mut c_void, status);
+        rel(hp);
+    }
+}
+
+static VKB_OPEN: AtomicBool = AtomicBool::new(false);
+static VKB_ACTIVE_HWND: AtomicIsize = AtomicIsize::new(0);
+
+unsafe fn launch_virtual_keyboard(
+    def: String,
+    title: String,
+    desc: String,
+    is_password: bool,
+) -> *mut c_void {
+    if let Ok(fixed) = std::env::var("UCL_VKB_TEXT") {
+        crate::xlog_info!(
+            "era_xbox: SystemUI::ShowVirtualKeyboardAsync(default='{def}', title='{title}') -> '{fixed}' (UCL_VKB_TEXT)"
+        );
+        return new_completed_async_op_hstring(fixed);
+    }
+    let auto_mode = std::env::var("UCL_VKB_AUTO").ok().as_deref() == Some("1")
+        || std::env::var("UCL_PRESS_AT").is_ok_and(|v| !v.trim().is_empty());
+    if auto_mode {
+        let chosen = next_virtual_keyboard_text(&def);
+        crate::xlog_info!(
+            "era_xbox: SystemUI::ShowVirtualKeyboardAsync(default='{def}', title='{title}') -> '{chosen}' (auto)"
+        );
+        return new_completed_async_op_hstring(chosen);
+    }
+    if VKB_OPEN.swap(true, Ordering::AcqRel) {
+        let existing = VKB_ACTIVE_HWND.load(Ordering::Acquire);
+        if existing != 0 {
+            use windows_sys::Win32::Foundation::HWND;
+            use windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
+            SetForegroundWindow(existing as HWND);
+        }
+        crate::xlog_info!(
+            "era_xbox: SystemUI::ShowVirtualKeyboardAsync ignored duplicate while dialog is open"
+        );
+        return new_pending_async_op_hstring(2) as *mut c_void;
+    }
+    crate::hle::kbm::release();
+    let op = new_pending_async_op_hstring(0);
+    // Keep one ref for the dialog thread; caller holds the initial ref.
+    pending_hs_add_ref(op as *mut c_void);
+    let op_addr = op as usize;
+    crate::xlog_info!(
+        "era_xbox: SystemUI::ShowVirtualKeyboardAsync(default='{def}', title='{title}') -> opening native input dialog"
+    );
+    let fallback_def = def.clone();
+    let spawned = std::thread::Builder::new()
+        .name("ucl-vkbd".into())
+        .spawn(move || unsafe {
+            let op_ptr = op_addr as *mut PendingAsyncHStringObj;
+            let res = show_native_text_input_dialog(&def, &title, &desc, is_password, op_ptr);
+            VKB_ACTIVE_HWND.store(0, Ordering::Release);
+            VKB_OPEN.store(false, Ordering::Release);
+            match &res {
+                Some(t) => crate::xlog_info!("era_xbox: virtual keyboard submitted '{t}'"),
+                None => crate::xlog_info!("era_xbox: virtual keyboard canceled"),
+            }
+            pending_hs_complete(op_ptr, res);
+            pending_hs_release(op_ptr as *mut c_void);
+        });
+    if spawned.is_err() {
+        VKB_OPEN.store(false, Ordering::Release);
+        let fallback = next_virtual_keyboard_text(&fallback_def);
+        pending_hs_complete(op, Some(fallback));
+        pending_hs_release(op as *mut c_void);
+    }
+    op as *mut c_void
+}
+
+struct VkbdDialogData {
+    edit: isize,
+    result: Option<String>,
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn SetFocus(hwnd: windows_sys::Win32::Foundation::HWND) -> windows_sys::Win32::Foundation::HWND;
+}
+
+unsafe extern "system" fn vkbd_wndproc(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows_sys::Win32::Foundation::WPARAM,
+    lparam: windows_sys::Win32::Foundation::LPARAM,
+) -> windows_sys::Win32::Foundation::LRESULT {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DefWindowProcW, DestroyWindow, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
+        PostQuitMessage, GWLP_USERDATA, WM_CLOSE, WM_COMMAND, WM_DESTROY,
+    };
+    const IDOK_ID: usize = 1;
+    const IDCANCEL_ID: usize = 2;
+
+    match msg {
+        WM_COMMAND => {
+            let id = wparam & 0xFFFF;
+            if id == IDOK_ID {
+                let data = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut VkbdDialogData;
+                if !data.is_null() {
+                    let edit = (*data).edit as HWND;
+                    let len = GetWindowTextLengthW(edit).max(0) as usize;
+                    let mut buf = vec![0u16; len + 1];
+                    let got = GetWindowTextW(edit, buf.as_mut_ptr(), (len + 1) as i32).max(0) as usize;
+                    (*data).result = Some(String::from_utf16_lossy(&buf[..got]));
+                }
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            if id == IDCANCEL_ID {
+                let data = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut VkbdDialogData;
+                if !data.is_null() {
+                    (*data).result = None;
+                }
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_CLOSE => {
+            let data = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut VkbdDialogData;
+            if !data.is_null() {
+                (*data).result = None;
+            }
+            DestroyWindow(hwnd);
+            0
+        }
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+unsafe fn show_native_text_input_dialog(
+    default_text: &str,
+    title: &str,
+    description: &str,
+    is_password: bool,
+    op: *mut PendingAsyncHStringObj,
+) -> Option<String> {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::Graphics::Gdi::{GetStockObject, UpdateWindow, DEFAULT_GUI_FONT, HBRUSH};
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DispatchMessageW, GetMessageW, GetSystemMetrics, GetWindowRect,
+        IsDialogMessageW, LoadCursorW, RegisterClassExW, SendMessageW, SetForegroundWindow,
+        SetWindowLongPtrW, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA,
+        IDC_ARROW, MSG, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, WM_SETFONT, WNDCLASSEXW, WS_BORDER,
+        WS_CAPTION, WS_CHILD, WS_EX_DLGMODALFRAME, WS_EX_TOPMOST, WS_OVERLAPPED, WS_SYSMENU,
+        WS_TABSTOP, WS_VISIBLE,
+    };
+
+    const ES_AUTOHSCROLL: u32 = 0x0080;
+    const ES_PASSWORD: u32 = 0x0020;
+    const BS_DEFPUSHBUTTON: u32 = 0x0001;
+    const BS_PUSHBUTTON: u32 = 0x0000;
+    const EM_SETSEL: u32 = 0x00B1;
+
+    let hinst = GetModuleHandleW(ptr::null());
+    let cls: Vec<u16> = "UclVirtualKeyboardDialog\0".encode_utf16().collect();
+    static REGISTERED: OnceLock<()> = OnceLock::new();
+    REGISTERED.get_or_init(|| {
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(vkbd_wndproc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: ptr::null_mut(),
+            hCursor: LoadCursorW(ptr::null_mut(), IDC_ARROW),
+            hbrBackground: (15usize + 1) as HBRUSH, // COLOR_BTNFACE + 1
+            lpszMenuName: ptr::null(),
+            lpszClassName: cls.as_ptr(),
+            hIconSm: ptr::null_mut(),
+        };
+        RegisterClassExW(&wc);
+    });
+
+    let dlg_w = 440i32;
+    let dlg_h = 164i32;
+    let mut x = (GetSystemMetrics(SM_CXSCREEN) - dlg_w) / 2;
+    let mut y = (GetSystemMetrics(SM_CYSCREEN) - dlg_h) / 2;
+    let game_hwnd = crate::hle::era_winrt::era_hwnd();
+    if !game_hwnd.is_null() {
+        let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        if GetWindowRect(game_hwnd, &mut rc) != 0 && rc.right > rc.left && rc.bottom > rc.top {
+            x = rc.left + ((rc.right - rc.left) - dlg_w) / 2;
+            y = rc.top + ((rc.bottom - rc.top) - dlg_h) / 2;
+        }
+    }
+
+    let win_title_str = if title.trim().is_empty() { "Virtual Keyboard" } else { title };
+    let win_title: Vec<u16> = win_title_str.encode_utf16().chain(std::iter::once(0)).collect();
+    let dlg = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_DLGMODALFRAME,
+        cls.as_ptr(),
+        win_title.as_ptr(),
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+        x,
+        y,
+        dlg_w,
+        dlg_h,
+        ptr::null_mut(),
+        ptr::null_mut(),
+        hinst,
+        ptr::null(),
+    );
+    if dlg.is_null() {
+        return None;
+    }
+
+    let font = GetStockObject(DEFAULT_GUI_FONT) as usize;
+    let static_cls: Vec<u16> = "STATIC\0".encode_utf16().collect();
+    let edit_cls: Vec<u16> = "EDIT\0".encode_utf16().collect();
+    let btn_cls: Vec<u16> = "BUTTON\0".encode_utf16().collect();
+
+    let prompt_str = if description.trim().is_empty() {
+        "Enter text (Enter = OK, Esc = Cancel):"
+    } else {
+        description
+    };
+    let prompt_w: Vec<u16> = prompt_str.encode_utf16().chain(std::iter::once(0)).collect();
+    let lbl = CreateWindowExW(
+        0,
+        static_cls.as_ptr(),
+        prompt_w.as_ptr(),
+        WS_CHILD | WS_VISIBLE,
+        16,
+        12,
+        396,
+        20,
+        dlg,
+        ptr::null_mut(),
+        hinst,
+        ptr::null(),
+    );
+    if !lbl.is_null() {
+        SendMessageW(lbl, WM_SETFONT, font, 1);
+    }
+
+    let def_w: Vec<u16> = default_text.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut edit_style = WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL;
+    if is_password {
+        edit_style |= ES_PASSWORD;
+    }
+    let edit = CreateWindowExW(
+        0,
+        edit_cls.as_ptr(),
+        def_w.as_ptr(),
+        edit_style,
+        16,
+        38,
+        396,
+        26,
+        dlg,
+        100usize as _,
+        hinst,
+        ptr::null(),
+    );
+    if !edit.is_null() {
+        SendMessageW(edit, WM_SETFONT, font, 1);
+        SendMessageW(edit, EM_SETSEL, 0, -1);
+    }
+
+    let ok_w: Vec<u16> = "OK\0".encode_utf16().collect();
+    let ok_btn = CreateWindowExW(
+        0,
+        btn_cls.as_ptr(),
+        ok_w.as_ptr(),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+        236,
+        78,
+        84,
+        28,
+        dlg,
+        1usize as _, // IDOK
+        hinst,
+        ptr::null(),
+    );
+    if !ok_btn.is_null() {
+        SendMessageW(ok_btn, WM_SETFONT, font, 1);
+    }
+
+    let cancel_w: Vec<u16> = "Cancel\0".encode_utf16().collect();
+    let cancel_btn = CreateWindowExW(
+        0,
+        btn_cls.as_ptr(),
+        cancel_w.as_ptr(),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+        328,
+        78,
+        84,
+        28,
+        dlg,
+        2usize as _, // IDCANCEL
+        hinst,
+        ptr::null(),
+    );
+    if !cancel_btn.is_null() {
+        SendMessageW(cancel_btn, WM_SETFONT, font, 1);
+    }
+
+    let mut data = VkbdDialogData {
+        edit: edit as isize,
+        result: None,
+    };
+    SetWindowLongPtrW(dlg, GWLP_USERDATA, (&mut data as *mut VkbdDialogData) as isize);
+    VKB_ACTIVE_HWND.store(dlg as isize, Ordering::Release);
+    (*op).state.lock().unwrap().dialog_hwnd = dlg as isize;
+
+    ShowWindow(dlg, SW_SHOW);
+    UpdateWindow(dlg);
+    SetForegroundWindow(dlg);
+    if !edit.is_null() {
+        SetFocus(edit);
+    }
+
+    let mut msg: MSG = std::mem::zeroed();
+    while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
+        if IsDialogMessageW(dlg, &msg) == 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    if !game_hwnd.is_null() {
+        SetForegroundWindow(game_hwnd);
+    }
+    data.result
 }
 fn system_ui_statics_vtbl() -> &'static [usize; 40] {
     static V: OnceLock<[usize; 40]> = OnceLock::new();
@@ -4076,10 +5253,16 @@ unsafe extern "system" fn xlc_svc_async_stub(
     a4: usize,
     a5: usize,
     a6: usize,
+    a7: usize,
+    a8: usize,
+    a9: usize,
+    a10: usize,
 ) -> HRESULT {
     let sp_anchor: usize = 0;
     let sp = &sp_anchor as *const usize as usize;
-    let candidates = [a6, a5, a4, a3, a2, a1];
+    // Check common 1..6-argument out-slots first so stale stack values beyond the real
+    // argument count cannot shadow the true out-parameter, then fall back to 7..10-arg calls.
+    let candidates = [a6, a5, a4, a3, a2, a1, a7, a8, a9, a10];
     let mut filled = false;
     for &c in &candidates {
         // Caller's WinRT ComPtr<IAsyncOperation<T>> out-slot lives on the stack right above
@@ -4098,6 +5281,78 @@ unsafe extern "system" fn xlc_svc_async_stub(
         crate::xlog_info!(
             "era_xbox: Microsoft.Xbox.Services.Service async stub (filled_out={filled}, a1={a1:#x}, a2={a2:#x}, a3={a3:#x})"
         );
+    }
+    S_OK
+}
+unsafe extern "system" fn ach_update_5(
+    _: *mut c_void,
+    _xuid: usize,
+    _title_id: u32,
+    _ach_id: usize,
+    _pct: u32,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    if !out.is_null() { *out = new_completed_async_action(); }
+    S_OK
+}
+unsafe extern "system" fn ach_get_for_title_8(
+    _: *mut c_void,
+    _xuid: usize,
+    _title_id: u32,
+    _ach_type: u32,
+    _unlocked_only: u8,
+    _order_by: u32,
+    _skip: u32,
+    _max_items: u32,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    if !out.is_null() { *out = new_failed_async_op(0x8000_4005_u32 as i32); }
+    S_OK
+}
+unsafe extern "system" fn ach_get_4(
+    _: *mut c_void,
+    _xuid: usize,
+    _scid: usize,
+    _ach_id: usize,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    if !out.is_null() { *out = new_failed_async_op(0x8000_4005_u32 as i32); }
+    S_OK
+}
+unsafe extern "system" fn ach_update_6(
+    _: *mut c_void,
+    _xuid: usize,
+    _title_id: u32,
+    _scid: usize,
+    _ach_id: usize,
+    _pct: u32,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    if !out.is_null() { *out = new_completed_async_action(); }
+    S_OK
+}
+fn achievement_service_vtbl() -> &'static [usize; 40] {
+    static V: std::sync::OnceLock<[usize; 40]> = std::sync::OnceLock::new();
+    V.get_or_init(|| {
+        let mut s = [xlc_svc_async_stub as usize; 40];
+        s[0] = user_qi as usize; s[1] = static_add_ref as usize; s[2] = static_release as usize;
+        s[3] = stub_get_iids as usize; s[4] = sr_info_desc as usize; s[5] = stub_get_trust as usize;
+        // IAchievementService: 6=UpdateAchievementAsync(5), 7=GetAchievementsForTitleIdAsync(8),
+        // 8=GetAchievementAsync(4), 9=UpdateAchievementAsync(6)
+        s[6] = ach_update_5 as usize;
+        s[7] = ach_get_for_title_8 as usize;
+        s[8] = ach_get_4 as usize;
+        s[9] = ach_update_6 as usize;
+        s
+    })
+}
+unsafe extern "system" fn xlc_get_achievement_service(_: *mut c_void, out: *mut *mut c_void) -> HRESULT {
+    if !out.is_null() {
+        static OBJ: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let p = *OBJ.get_or_init(|| {
+            Box::into_raw(Box::new(SpeechDynObj { vtbl: achievement_service_vtbl() })) as usize
+        });
+        *out = p as *mut c_void;
     }
     S_OK
 }
@@ -4142,8 +5397,9 @@ fn xbox_live_context_vtbl() -> &'static [usize; 40] {
         let mut s = [xlc_get_generic_service as usize; 40];
         s[0] = user_qi as usize; s[1] = static_add_ref as usize; s[2] = static_release as usize;
         s[3] = stub_get_iids as usize; s[4] = sr_info_desc as usize; s[5] = stub_get_trust as usize;
-        s[6] = xlc_get_user as usize;             // User
-        s[16] = xlc_get_presence_service as usize; // PresenceService
+        s[6] = xlc_get_user as usize;                // User
+        s[8] = xlc_get_achievement_service as usize; // AchievementService
+        s[16] = xlc_get_presence_service as usize;   // PresenceService
         s[21] = xlc_get_settings as usize;        // Settings
         s[22] = xlc_get_string_service as usize;  // StringService
         s
@@ -4491,6 +5747,91 @@ pub unsafe fn get_activation_factory(
             crate::xlog_info!("era_xbox: providing generic WinRT factory for '{leaked}' ({riid})");
             *ppv = new_generic_xbox_factory(leaked);
             S_OK
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn container_and_blob_info_views_support_iiterable() {
+        unsafe {
+            let view = new_container_info_view(
+                vec![
+                    ("Slot0".to_string(), 4096, "Slot 0".to_string(), 12345),
+                    ("Slot1".to_string(), 8192, "Slot 1".to_string(), 67890),
+                ],
+                false,
+            );
+            let iterable = com_qi(view, &IID_IITERABLE_CONTAINER_INFO);
+            assert!(!iterable.is_null());
+            assert_ne!(iterable, view);
+
+            let vtbl = *(iterable as *const *const usize);
+            let first: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT =
+                std::mem::transmute(*vtbl.add(6));
+            let mut iter: *mut c_void = ptr::null_mut();
+            assert_eq!(first(iterable, &mut iter), S_OK);
+            assert!(!iter.is_null());
+
+            let ivtbl = *(iter as *const *const usize);
+            let get_current: unsafe extern "system" fn(*mut c_void, *mut ContainerInfo) -> HRESULT =
+                std::mem::transmute(*ivtbl.add(6));
+            let get_has_current: unsafe extern "system" fn(*mut c_void, *mut u8) -> HRESULT =
+                std::mem::transmute(*ivtbl.add(7));
+            let move_next: unsafe extern "system" fn(*mut c_void, *mut u8) -> HRESULT =
+                std::mem::transmute(*ivtbl.add(8));
+
+            let mut collected = Vec::new();
+            loop {
+                let mut has = 0u8;
+                assert_eq!(get_has_current(iter, &mut has), S_OK);
+                if has == 0 {
+                    break;
+                }
+                let mut info = ContainerInfo { name: ptr::null_mut(), total_size: 0 };
+                assert_eq!(get_current(iter, &mut info), S_OK);
+                collected.push((hstring_to_string(info.name), info.total_size));
+                delete_hstring(info.name);
+                let mut moved = 0u8;
+                assert_eq!(move_next(iter, &mut moved), S_OK);
+                if moved == 0 {
+                    break;
+                }
+            }
+            assert_eq!(collected, vec![("Slot0".to_string(), 4096), ("Slot1".to_string(), 8192)]);
+
+            // Past-the-end get_Current must return E_BOUNDS.
+            let mut past = ContainerInfo { name: ptr::null_mut(), total_size: 0 };
+            assert_eq!(get_current(iter, &mut past), E_BOUNDS);
+
+            com_release(iter);
+            com_release(iterable);
+            com_release(view);
+
+            // BlobInfoView IIterable round-trip
+            let bview = new_blob_info_view(vec![("Data".to_string(), 1024)]);
+            let biter_iface = com_qi(bview, &IID_IITERABLE_BLOB_INFO);
+            assert!(!biter_iface.is_null());
+            assert_ne!(biter_iface, bview);
+            let bvtbl = *(biter_iface as *const *const usize);
+            let bfirst: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT =
+                std::mem::transmute(*bvtbl.add(6));
+            let mut biter: *mut c_void = ptr::null_mut();
+            assert_eq!(bfirst(biter_iface, &mut biter), S_OK);
+            let bivtbl = *(biter as *const *const usize);
+            let bcurrent: unsafe extern "system" fn(*mut c_void, *mut BlobInfo) -> HRESULT =
+                std::mem::transmute(*bivtbl.add(6));
+            let mut binfo = BlobInfo { name: ptr::null_mut(), size: 0, _pad: 0 };
+            assert_eq!(bcurrent(biter, &mut binfo), S_OK);
+            assert_eq!(hstring_to_string(binfo.name), "Data");
+            assert_eq!(binfo.size, 1024);
+            delete_hstring(binfo.name);
+            com_release(biter);
+            com_release(biter_iface);
+            com_release(bview);
         }
     }
 }

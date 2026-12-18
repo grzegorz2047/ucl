@@ -66,10 +66,18 @@ const CO_E_NOTINITIALIZED: HRESULT = 0x8004_01F0u32 as i32;
 
 const ENGINE_CREATE_SOURCE_VOICE: usize = 5;
 const ENGINE_CREATE_MASTERING_VOICE: usize = 7;
+const ENGINE_START: usize = 8;
+const ENGINE_STOP: usize = 9;
+const VOICE_SET_VOLUME: usize = 12;
 const VOICE_DESTROY: usize = 18;
 const VOICE_SUBMIT_SOURCE_BUFFER: usize = 21;
 const VOICE_FLUSH_SOURCE_BUFFERS: usize = 22;
 const VOICE_GET_STATE: usize = 25;
+
+fn trace_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("UCL_TRACE_XAUDIO").is_ok_and(|v| !v.is_empty() && v != "0"))
+}
 
 /// Size of the shared silence buffer (zero pages are only backed once read).
 const SILENCE_BYTES: usize = 32 << 20;
@@ -161,9 +169,12 @@ type DestroyVoiceFn = unsafe extern "system" fn(*mut c_void);
 type SubmitSourceBufferFn = unsafe extern "system" fn(*mut c_void, *const XAudio2Buffer, *const c_void) -> HRESULT;
 type FlushSourceBuffersFn = unsafe extern "system" fn(*mut c_void) -> HRESULT;
 type GetStateFn = unsafe extern "system" fn(*mut c_void, *mut XAudio2VoiceState, u32);
+type StartEngineFn = unsafe extern "system" fn(*mut c_void) -> HRESULT;
+type StopEngineFn = unsafe extern "system" fn(*mut c_void);
+type SetVolumeFn = unsafe extern "system" fn(*mut c_void, f32, u32) -> HRESULT;
 
 pub fn exports() -> Vec<(&'static str, usize)> {
-    crate::hle_exports![XAudio2Create, XAudio2CreateWithVersionInfo]
+    crate::hle_exports![XAudio2Create, XAudio2CreateWithVersionInfo, CreateXAudio2Object]
 }
 
 // ---------------------------------------------------------------------------------------
@@ -695,6 +706,9 @@ unsafe extern "system" fn decoded_cb_voice_error(this: *mut c_void, ctx: *mut c_
         .get(&(ctx as usize))
         .map(|b| b.orig_context as *mut c_void)
         .unwrap_or(ctx);
+    if trace_on() {
+        crate::xlog_warn!("XAudio2[trace]: OnVoiceError(ctx={orig:p}, hr={:#x})", hr as u32);
+    }
     if let Some((obj, vt)) = title_cb_vtbl(cb.state.title_cb) {
         ((*vt).voice_error)(obj, orig, hr);
     }
@@ -851,6 +865,10 @@ unsafe fn create_engine(pp: *mut *mut c_void, flags: u32, processor: u32) -> HRE
     }
     patch(*pp, ENGINE_CREATE_SOURCE_VOICE, create_source_voice as usize);
     patch(*pp, ENGINE_CREATE_MASTERING_VOICE, create_mastering_voice as usize);
+    if trace_on() {
+        patch(*pp, ENGINE_START, start_engine as usize);
+        patch(*pp, ENGINE_STOP, stop_engine as usize);
+    }
     ENGINES.fetch_add(1, Ordering::Relaxed);
     crate::xlog_info!("XAudio2: engine created (system XAudio2 2.9, flags {clean:#x})");
     S_OK
@@ -861,6 +879,17 @@ pub unsafe extern "system" fn XAudio2Create(pp: *mut *mut c_void, flags: u32, pr
 }
 
 pub unsafe extern "system" fn XAudio2CreateWithVersionInfo(pp: *mut *mut c_void, flags: u32, processor: u32, _ntddi: u32) -> HRESULT {
+    create_engine(pp, flags, processor)
+}
+
+/// Xbox One ERA `xaudio2.lib` static thunk loads `xaudio2_9.dll` via `LoadLibraryExW` and
+/// resolves `CreateXAudio2Object(ppXAudio2, Flags, Processor, pReserved)`.
+pub unsafe extern "system" fn CreateXAudio2Object(
+    pp: *mut *mut c_void,
+    flags: u32,
+    processor: u32,
+    _reserved: *mut c_void,
+) -> HRESULT {
     create_engine(pp, flags, processor)
 }
 
@@ -996,6 +1025,13 @@ unsafe extern "system" fn create_source_voice(
                 if hr >= 0 && XMA_VOICES.fetch_add(1, Ordering::Relaxed) == 0 {
                     crate::xlog_info!("XAudio2: {label} voice ({pcm_ch} ch., {pcm_rate} Hz) → real PCM16 decoding via hle::xma2");
                 }
+                if trace_on() {
+                    crate::xlog_info!(
+                        "XAudio2[trace]: CreateSourceVoice({label} v={:p}, ch={pcm_ch}, rate={pcm_rate}, cb={cb:p}, flags={flags:#x}) -> {:#x}",
+                        *pp,
+                        hr as u32
+                    );
+                }
                 return hr;
             }
             Err(e) => {
@@ -1037,6 +1073,15 @@ unsafe extern "system" fn create_source_voice(
     }
     let voice = *pp;
     patch_source_voice(voice);
+    if trace_on() {
+        let w = fmt.read_unaligned();
+        let (ch, rate) = (w.channels, w.rate);
+        crate::xlog_info!(
+            "XAudio2[trace]: CreateSourceVoice(tag={tag:#x} v={voice:p}, ch={ch}, rate={rate}, cb={cb:p}, silent={}) -> {:#x}",
+            silent.is_some(),
+            hr as u32
+        );
+    }
     SOURCE_VOICES.fetch_add(1, Ordering::Relaxed);
     if let Some(i) = silent {
         {
@@ -1105,8 +1150,34 @@ unsafe extern "system" fn create_mastering_voice(
         crate::xlog_error!("XAudio2: CreateMasteringVoice failed ({:#x}) – no audio device?", hr as u32);
     } else {
         MASTERING.fetch_add(1, Ordering::Relaxed);
+        if trace_on() && !pp.is_null() && !(*pp).is_null() {
+            patch(*pp, VOICE_SET_VOLUME, mastering_set_volume as usize);
+            crate::xlog_info!("XAudio2[trace]: CreateMasteringVoice(v={:p}, ch={channels}, rate={rate}, cat={category}) -> S_OK", *pp);
+        }
     }
     hr
+}
+
+unsafe extern "system" fn start_engine(this: *mut c_void) -> HRESULT {
+    let Some(orig) = original(this, ENGINE_START) else { return E_FAIL };
+    let orig: StartEngineFn = std::mem::transmute(orig);
+    let hr = orig(this);
+    crate::xlog_info!("XAudio2[trace]: StartEngine -> {:#x}", hr as u32);
+    hr
+}
+
+unsafe extern "system" fn stop_engine(this: *mut c_void) {
+    let Some(orig) = original(this, ENGINE_STOP) else { return };
+    let orig: StopEngineFn = std::mem::transmute(orig);
+    crate::xlog_info!("XAudio2[trace]: StopEngine()");
+    orig(this);
+}
+
+unsafe extern "system" fn mastering_set_volume(this: *mut c_void, vol: f32, op_set: u32) -> HRESULT {
+    let Some(orig) = original(this, VOICE_SET_VOLUME) else { return E_FAIL };
+    let orig: SetVolumeFn = std::mem::transmute(orig);
+    crate::xlog_info!("XAudio2[trace]: MasteringVoice::SetVolume({vol:.4}, op={op_set:#x})");
+    orig(this, vol, op_set)
 }
 
 fn silence() -> *const u8 {
@@ -1206,6 +1277,11 @@ unsafe fn submit_decoded_buffer(
         nb.audio_data = boxed._pcm.as_ptr() as *const u8;
         nb.audio_bytes = (boxed._pcm.len() * 2) as u32;
     }
+    let peak_pre = if trace_on() {
+        boxed._pcm.iter().map(|&s| s.unsigned_abs()).max().unwrap_or(0)
+    } else {
+        0
+    };
     let token = &*boxed as *const DecodedBuffer as usize;
     state.live_buffers.lock().unwrap().insert(token, boxed);
 
@@ -1214,6 +1290,34 @@ unsafe fn submit_decoded_buffer(
     let hr = orig(this, &nb, std::ptr::null());
     if hr < 0 {
         state.live_buffers.lock().unwrap().remove(&token);
+    }
+    if trace_on() {
+        static SUB_CNT: AtomicU64 = AtomicU64::new(0);
+        let n = SUB_CNT.fetch_add(1, Ordering::Relaxed);
+        let peak = peak_pre;
+        if n < 80 || hr < 0 || peak == 0 || n % 200 == 0 {
+            let (ob, of, opb, opl, olb, oll, olc) = (
+                orig_buf.audio_bytes,
+                orig_buf.flags,
+                orig_buf.play_begin,
+                orig_buf.play_length,
+                orig_buf.loop_begin,
+                orig_buf.loop_length,
+                orig_buf.loop_count,
+            );
+            let (nb_bytes, npb, npl, nlb, nll, nlc) = (
+                nb.audio_bytes,
+                nb.play_begin,
+                nb.play_length,
+                nb.loop_begin,
+                nb.loop_length,
+                nb.loop_count,
+            );
+            crate::xlog_info!(
+                "XAudio2[trace]: Submit#{n} v={this:p} in=({ob}B fl={of:#x} pb={opb} pl={opl} lb={olb} ll={oll} lc={olc}) -> pcm=({nb_bytes}B pb={npb} pl={npl} lb={nlb} ll={nll} lc={nlc} pk={peak}) hr={:#x}",
+                hr as u32
+            );
+        }
     }
     hr
 }
@@ -1262,6 +1366,9 @@ unsafe extern "system" fn flush_source_buffers(this: *mut c_void) -> HRESULT {
             .and_then(|m| m.get(&(this as usize)).map(|h| Arc::clone(&h.state)));
         if let Some(state) = state {
             state.decoder.lock().unwrap().flush();
+            if trace_on() {
+                crate::xlog_info!("XAudio2[trace]: FlushSourceBuffers(v={this:p}) -> S_OK");
+            }
         }
     }
     hr
@@ -1282,6 +1389,8 @@ unsafe extern "system" fn get_state(this: *mut c_void, state_out: *mut XAudio2Vo
             if cur != 0 {
                 if let Some(buf) = voice_state.live_buffers.lock().unwrap().get(&cur) {
                     (*state_out).current_buffer_context = buf.orig_context as *mut c_void;
+                } else {
+                    (*state_out).current_buffer_context = std::ptr::null_mut();
                 }
             }
         }
