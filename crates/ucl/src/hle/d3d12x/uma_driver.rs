@@ -717,9 +717,12 @@ pub(super) fn note_coherent_dirty_pages(win_idx: usize, win_base: usize, win_siz
     if start >= dirty.len() || dirty[start] >= win_end {
         return;
     }
+    let win_mb = win_size >> 20;
     if COHERENT_WIN_INDEX.load(Ordering::Relaxed) != win_idx {
         COHERENT_WIN_INDEX.store(win_idx, Ordering::Relaxed);
-        COHERENT_WIN_MB.store(win_size >> 20, Ordering::Relaxed);
+    }
+    if COHERENT_WIN_MB.load(Ordering::Relaxed) != win_mb {
+        COHERENT_WIN_MB.store(win_mb, Ordering::Relaxed);
     }
     let mut cur_slice = usize::MAX;
     let mut cur_count = 0u64;

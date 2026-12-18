@@ -276,10 +276,12 @@ fn grooming_leaves_a_window_under_1_gib_only_its_hole() {
 #[test]
 fn coherent_hot_slice_histogram_buckets_and_formats_hottest_slices() {
     use super::*;
-    // Clear any prior test state in the static histogram before testing.
+    // Simulate a prior run recording a smaller window size at the same coherent window index
+    // (as happens when another parallel test exercises the default 512 MiB coherent window 3).
+    let win_base = 0x3_0000_0000usize;
+    note_coherent_dirty_pages(3, win_base, 512usize << 20, &[win_base + 0x1000]);
     let _ = coherent_hot_slices_status_line();
 
-    let win_base = 0x3_0000_0000usize;
     let win_size = 3328usize << 20; // ~3.25 GiB coherent window
     let mut dirty = vec![
         0x1_0000_1000usize, // below coherent window -> ignored
