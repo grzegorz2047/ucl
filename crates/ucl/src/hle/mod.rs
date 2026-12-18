@@ -217,7 +217,9 @@ fn build(config: &Config) -> Registry {
     let g = idx(XG);
     routes.push(("xg_xs.dll".into(), Route::Hle(g)));
     let gx = idx(XG_X);
-    routes.push(("xg_x.dll".into(), Route::Hle(gx)));
+    for p in ["xg_x.dll", "xg.dll"] {
+        routes.push((p.into(), Route::Hle(gx)));
+    }
     let ap = idx(ACPHAL);
     for p in ["acphal.dll", "xapu.dll", "chad.dll"] {
         routes.push((p.into(), Route::Hle(ap)));

@@ -4068,9 +4068,55 @@ unsafe extern "system" fn xlc_get_presence_service(_: *mut c_void, out: *mut *mu
     }
     S_OK
 }
+unsafe extern "system" fn xlc_svc_async_stub(
+    _this: *mut c_void,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+    a5: usize,
+    a6: usize,
+) -> HRESULT {
+    let sp_anchor: usize = 0;
+    let sp = &sp_anchor as *const usize as usize;
+    let candidates = [a6, a5, a4, a3, a2, a1];
+    let mut filled = false;
+    for &c in &candidates {
+        // Caller's WinRT ComPtr<IAsyncOperation<T>> out-slot lives on the stack right above
+        // our frame and is zero-initialized prior to the call.
+        if c > sp && c < sp.saturating_add(0x4000) && (c & 7) == 0 {
+            let slot = c as *mut *mut c_void;
+            if (*slot).is_null() {
+                *slot = new_failed_async_op(0x8000_4005_u32 as i32);
+                filled = true;
+                break;
+            }
+        }
+    }
+    static N: AtomicU32 = AtomicU32::new(0);
+    if N.fetch_add(1, Ordering::Relaxed) < 12 {
+        crate::xlog_info!(
+            "era_xbox: Microsoft.Xbox.Services.Service async stub (filled_out={filled}, a1={a1:#x}, a2={a2:#x}, a3={a3:#x})"
+        );
+    }
+    S_OK
+}
+fn xbox_live_service_vtbl() -> &'static [usize; 40] {
+    static V: std::sync::OnceLock<[usize; 40]> = std::sync::OnceLock::new();
+    V.get_or_init(|| {
+        let mut s = [xlc_svc_async_stub as usize; 40];
+        s[0] = user_qi as usize; s[1] = static_add_ref as usize; s[2] = static_release as usize;
+        s[3] = stub_get_iids as usize; s[4] = sr_info_desc as usize; s[5] = stub_get_trust as usize;
+        s
+    })
+}
 unsafe extern "system" fn xlc_get_generic_service(_: *mut c_void, out: *mut *mut c_void) -> HRESULT {
     if !out.is_null() {
-        *out = new_generic_xbox("Microsoft.Xbox.Services.Service");
+        static OBJ: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let p = *OBJ.get_or_init(|| {
+            Box::into_raw(Box::new(SpeechDynObj { vtbl: xbox_live_service_vtbl() })) as usize
+        });
+        *out = p as *mut c_void;
     }
     S_OK
 }
@@ -4207,6 +4253,102 @@ fn xbox_live_config_vtbl() -> &'static [usize; 40] {
 // Dispatcher for all Windows.Xbox.* and Microsoft.Xbox.* classes
 // ---------------------------------------------------------------------------------------
 
+unsafe extern "system" fn sdat_get_by_name(_: *mut c_void, _name: HString, out: *mut *mut c_void) -> HRESULT {
+    if !out.is_null() {
+        static OBJ: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let p = *OBJ.get_or_init(|| {
+            Box::into_raw(Box::new(SpeechDynObj { vtbl: sdat_instance_vtbl() })) as usize
+        });
+        *out = p as *mut c_void;
+    }
+    S_OK
+}
+unsafe extern "system" fn sdat_get_templates(_: *mut c_void, out: *mut *mut c_void) -> HRESULT {
+    if !out.is_null() {
+        *out = new_empty_vector_view();
+    }
+    S_OK
+}
+unsafe extern "system" fn sdat_get_name(_: *mut c_void, out: *mut HString) -> HRESULT {
+    if !out.is_null() {
+        *out = make_hstring("Default");
+    }
+    S_OK
+}
+unsafe extern "system" fn sdat_sock_get_proto(_: *mut c_void, out: *mut i32) -> HRESULT {
+    if !out.is_null() {
+        *out = 1; // UDP
+    }
+    S_OK
+}
+unsafe extern "system" fn sdat_sock_get_port(_: *mut c_void, out: *mut u16) -> HRESULT {
+    if !out.is_null() {
+        *out = 1000;
+    }
+    S_OK
+}
+fn sdat_sock_desc_vtbl() -> &'static [usize; 40] {
+    static V: std::sync::OnceLock<[usize; 40]> = std::sync::OnceLock::new();
+    V.get_or_init(|| {
+        let mut s = [sr_noop as usize; 40];
+        s[0] = user_qi as usize; s[1] = static_add_ref as usize; s[2] = static_release as usize;
+        s[3] = stub_get_iids as usize; s[4] = sr_info_desc as usize; s[5] = stub_get_trust as usize;
+        s[6] = sdat_get_name as usize;      // get_Name
+        s[7] = sdat_sock_get_proto as usize; // get_IpProtocol
+        s[8] = sdat_sock_get_port as usize;  // get_BoundPortRangeLower
+        s[9] = sdat_sock_get_port as usize;  // get_BoundPortRangeUpper
+        s[10] = sdat_get_u32_zero as usize;  // get_AllowedUsages
+        s
+    })
+}
+unsafe extern "system" fn sdat_get_sock_desc(_: *mut c_void, out: *mut *mut c_void) -> HRESULT {
+    if !out.is_null() {
+        static OBJ: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let p = *OBJ.get_or_init(|| {
+            Box::into_raw(Box::new(SpeechDynObj { vtbl: sdat_sock_desc_vtbl() })) as usize
+        });
+        *out = p as *mut c_void;
+    }
+    S_OK
+}
+unsafe extern "system" fn sdat_get_u32_zero(_: *mut c_void, out: *mut u32) -> HRESULT {
+    if !out.is_null() {
+        *out = 0;
+    }
+    S_OK
+}
+fn sdat_statics_vtbl() -> &'static [usize; 40] {
+    static V: std::sync::OnceLock<[usize; 40]> = std::sync::OnceLock::new();
+    V.get_or_init(|| {
+        let mut s = [sr_noop as usize; 40];
+        s[0] = user_qi as usize; s[1] = static_add_ref as usize; s[2] = static_release as usize;
+        s[3] = stub_get_iids as usize; s[4] = sr_info_desc as usize; s[5] = stub_get_trust as usize;
+        s[6] = sdat_get_by_name as usize;   // GetTemplateByName(HSTRING, out)
+        s[7] = sdat_get_templates as usize; // get_Templates(out)
+        s
+    })
+}
+fn sdat_instance_vtbl() -> &'static [usize; 40] {
+    static V: std::sync::OnceLock<[usize; 40]> = std::sync::OnceLock::new();
+    V.get_or_init(|| {
+        let mut s = [sr_noop as usize; 40];
+        s[0] = user_qi as usize; s[1] = static_add_ref as usize; s[2] = static_release as usize;
+        s[3] = stub_get_iids as usize; s[4] = sr_info_desc as usize; s[5] = stub_get_trust as usize;
+        s[6] = xlc_svc_async_stub as usize;  // CreateAssociationAsync
+        s[7] = xlc_svc_async_stub as usize;  // CreateAssociationForMultiplayerSessionAsync
+        s[8] = xlc_svc_async_stub as usize;  // CreateAssociationNamedSocketAsync
+        s[9] = xlc_svc_async_stub as usize;  // CreateCertificateRequestAsync
+        s[10] = xlc_svc_async_stub as usize; // InstallCertificateAsync
+        s[13] = sdat_get_name as usize;      // get_Name
+        s[14] = sdat_get_sock_desc as usize; // get_InitiatorSocketDescription
+        s[15] = sdat_get_sock_desc as usize; // get_AcceptorSocketDescription
+        s[16] = sdat_get_u32_zero as usize;  // get_AllowedUsages
+        s[17] = sdat_get_templates as usize; // get_Associations -> IVectorView
+        s[18] = sdat_get_u32_zero as usize;  // get_MultiplayerSessionRequirement
+        s
+    })
+}
+
 pub unsafe fn get_activation_factory(
     class_name: &str,
     riid: &Guid,
@@ -4327,6 +4469,14 @@ pub unsafe fn get_activation_factory(
         "Windows.Xbox.UI.SystemUI" => {
             static OBJ: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
             let p = *OBJ.get_or_init(|| Box::into_raw(Box::new(SpeechDynObj { vtbl: system_ui_statics_vtbl() })) as usize);
+            *ppv = p as *mut c_void;
+            S_OK
+        }
+        "Windows.Xbox.Networking.SecureDeviceAssociationTemplate" => {
+            static OBJ: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+            let p = *OBJ.get_or_init(|| {
+                Box::into_raw(Box::new(SpeechDynObj { vtbl: sdat_statics_vtbl() })) as usize
+            });
             *ppv = p as *mut c_void;
             S_OK
         }

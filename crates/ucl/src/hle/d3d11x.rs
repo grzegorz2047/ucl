@@ -59,6 +59,8 @@ const IID_ID3D11_CONTEXT: Guid = Guid::new(0xC0BFA96C, 0xE089, 0x44FB, [0x8E, 0x
 const IID_ID3D11_CONTEXT1: Guid = Guid::new(0xBB2C6FAA, 0xB5FB, 0x4082, [0x8E, 0x6B, 0x38, 0x8B, 0x8C, 0xFA, 0x90, 0xE1]);
 const IID_ID3D11_CONTEXT2: Guid = Guid::new(0x420D5B32, 0xB90C, 0x4DA4, [0xBE, 0xF0, 0x35, 0x9F, 0x6A, 0x24, 0xA8, 0x3A]);
 const IID_ID3D11_CONTEXTX: Guid = Guid::new(0x48800095, 0x7134, 0x4BE7, [0x91, 0x86, 0xB8, 0x6B, 0xEC, 0xB2, 0x40, 0x4D]);
+const IID_ID3D11_CONTEXTX_EARLY: Guid = Guid::new(0x9458FE06, 0xC78D, 0x47F7, [0x96, 0xA0, 0xEC, 0x7B, 0x72, 0x7B, 0xE1, 0xE9]);
+const IID_ID3D11_DEVICE_CHILD: Guid = Guid::new(0x1841E5C8, 0x16B0, 0x489B, [0xBC, 0xC8, 0x44, 0xCF, 0xB0, 0xD5, 0xDE, 0xAE]);
 const IID_IDXGI_OBJECT: Guid = Guid::new(0xAEC22FB8, 0x76F3, 0x4639, [0x9B, 0xE0, 0x28, 0xEB, 0x43, 0xA6, 0x7A, 0x2E]);
 const IID_IDXGI_DEVICE: Guid = Guid::new(0x54EC77FA, 0x1377, 0x44E6, [0x8C, 0x32, 0x88, 0xFD, 0x5F, 0x44, 0xC8, 0x4C]);
 const IID_IDXGI_DEVICE1: Guid = Guid::new(0x77DB970F, 0x6276, 0x48BA, [0xBA, 0x28, 0x07, 0x01, 0x43, 0xB4, 0x39, 0x2C]);
@@ -71,6 +73,7 @@ const IID_IDXGI_FACTORY2: Guid = Guid::new(0x50C83A1C, 0xE072, 0x4C48, [0x87, 0x
 const IID_IDXGI_SWAP_CHAIN: Guid = Guid::new(0x310D36A0, 0xD2E7, 0x4C0A, [0xAA, 0x04, 0x6A, 0x9D, 0x23, 0xB8, 0x88, 0x6A]);
 const IID_IDXGI_SWAP_CHAIN1: Guid = Guid::new(0x790A45F7, 0x0D42, 0x4876, [0x98, 0x3A, 0x0A, 0x55, 0xCF, 0xE6, 0xF4, 0xAA]);
 const IID_ID3D11_TEXTURE2D: Guid = Guid::new(0x6F15AAF2, 0xD208, 0x4E89, [0x9A, 0xB4, 0x48, 0x95, 0x35, 0xD3, 0x4F, 0x9C]);
+const IID_ID3D11_MULTITHREAD: Guid = Guid::new(0x9B7E4E00, 0x342C, 0x4106, [0xA1, 0x9F, 0x4F, 0x27, 0x04, 0xF6, 0x89, 0xF0]);
 
 #[repr(C)]
 pub struct D3D11X_CREATE_DEVICE_PARAMETERS {
@@ -99,10 +102,32 @@ static FENCE_COUNTER: AtomicU64 = AtomicU64::new(1);
 static LAST_DEV_WRAPPER: AtomicUsize = AtomicUsize::new(0);
 /// `true` when `D3D11XCreateDeviceX` was called with `Version >= 0x20000` (`ABI >= 6.2.13004.0`).
 static D3D11X_ABI_V2: AtomicBool = AtomicBool::new(false);
+/// `true` when early Xbox One ERA title (`kernelx.dll` + `d3d11.dll`) routes `d3d11.dll` here.
+static INTERCEPT_D3D11_DLL: AtomicBool = AtomicBool::new(false);
+/// `true` when `D3D11CreateDevice` (standard 0-shift PC D3D11/DXGI ABI) was used instead of `D3D11XCreateDeviceX`.
+static D3D11_STD_ABI: AtomicBool = AtomicBool::new(false);
+
+pub fn set_intercept_d3d11_dll(v: bool) {
+    INTERCEPT_D3D11_DLL.store(v, Ordering::Release);
+}
+
+pub fn intercept_d3d11_dll() -> bool {
+    INTERCEPT_D3D11_DLL.load(Ordering::Acquire)
+}
 
 #[inline(always)]
 fn is_abi_v2() -> bool {
     D3D11X_ABI_V2.load(Ordering::Acquire)
+}
+
+#[inline(always)]
+fn is_std_d3d11() -> bool {
+    D3D11_STD_ABI.load(Ordering::Acquire)
+}
+
+#[inline(always)]
+fn is_dxgi_zero_shift() -> bool {
+    is_abi_v2() || is_std_d3d11()
 }
 
 static STAT_DRAW: AtomicU64 = AtomicU64::new(0);
@@ -555,6 +580,9 @@ unsafe fn wrap_child(inner: *mut c_void, kind: ChildKind, dev_wrapper: *mut c_vo
     if inner.is_null() {
         return ptr::null_mut();
     }
+    if is_std_d3d11() {
+        return inner;
+    }
     let v2 = is_abi_v2();
     let vtbl = match (kind, v2) {
         (ChildKind::Resource, false) => child_res_vtbl(),
@@ -990,7 +1018,7 @@ unsafe fn wrap_dxgi_swapchain1(inner: *mut c_void, dev_wrapper: *mut c_void, w: 
     }
     let proxy = sc_make_proxy_tex(dev, w, h, fmt);
     Box::into_raw(Box::new(DxgiSwapChain1Obj {
-        vtbl: if is_abi_v2() { dxgi_swapchain1_vtbl_v2() } else { dxgi_swapchain1_vtbl() },
+        vtbl: if is_dxgi_zero_shift() { dxgi_swapchain1_vtbl_v2() } else { dxgi_swapchain1_vtbl() },
         refs: AtomicU32::new(1),
         _pad: 0,
         magic: SWAPCHAIN_WRAPPER_MAGIC,
@@ -1055,6 +1083,102 @@ unsafe extern "system" fn sc_release(this: *mut c_void) -> u32 {
     }
 }
 unsafe extern "system" fn sc_noop(_: *mut c_void, _: usize, _: usize, _: usize, _: usize, _: usize) -> HRESULT { S_OK }
+unsafe fn maybe_dump_proxy_bmp(sc_wrapper: *mut c_void, frame_idx: u32) {
+    if !matches!(frame_idx, 30 | 180 | 600 | 1200) {
+        return;
+    }
+    let Ok(base) = std::env::var("UCL_D3D11_DUMP_PATH") else {
+        return;
+    };
+    if base.is_empty() || sc_wrapper.is_null() {
+        return;
+    }
+    let obj = &*(sc_wrapper as *const DxgiSwapChain1Obj);
+    if obj.magic != SWAPCHAIN_WRAPPER_MAGIC || obj.dev_wrapper.is_null() {
+        return;
+    }
+    let proxy = obj.proxy_tex.load(Ordering::Acquire) as *mut c_void;
+    let pc_dev = unwrap_pc_device(obj.dev_wrapper);
+    let dev = &*(obj.dev_wrapper as *const D3D11DeviceXObj);
+    if proxy.is_null() || pc_dev.is_null() || dev.ctx_wrapper.is_null() {
+        return;
+    }
+    let imm_ctx = ctx_inner(dev.ctx_wrapper);
+    let mut desc: D3D11_TEXTURE2D_DESC = std::mem::zeroed();
+    let get_desc: unsafe extern "system" fn(*mut c_void, *mut D3D11_TEXTURE2D_DESC) =
+        std::mem::transmute(pc_slot(proxy, 10));
+    get_desc(proxy, &mut desc);
+    if desc.Width == 0 || desc.Height == 0 {
+        return;
+    }
+    let mut stg_desc = desc;
+    stg_desc.Usage = windows::Win32::Graphics::Direct3D11::D3D11_USAGE_STAGING;
+    stg_desc.BindFlags = 0;
+    stg_desc.CPUAccessFlags = 0x20000; // D3D11_CPU_ACCESS_READ
+    stg_desc.MiscFlags = 0;
+    let create_t2d: unsafe extern "system" fn(*mut c_void, *const D3D11_TEXTURE2D_DESC, *const c_void, *mut *mut c_void) -> HRESULT =
+        std::mem::transmute(pc_slot(pc_dev, 5));
+    let mut stg: *mut c_void = ptr::null_mut();
+    if create_t2d(pc_dev, &stg_desc, ptr::null(), &mut stg) < 0 || stg.is_null() {
+        return;
+    }
+    let copy: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) =
+        std::mem::transmute(pc_slot(imm_ctx, 47));
+    copy(imm_ctx, stg, proxy);
+    let mut mapped = D3D11MappedSubresourceRaw { p_data: ptr::null_mut(), row_pitch: 0, depth_pitch: 0 };
+    let map_fn: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32, u32, *mut D3D11MappedSubresourceRaw) -> HRESULT =
+        std::mem::transmute(pc_slot(imm_ctx, 14));
+    if map_fn(imm_ctx, stg, 0, 1 /* D3D11_MAP_READ */, 0, &mut mapped) >= 0 && !mapped.p_data.is_null() {
+        let w = desc.Width as usize;
+        let h = desc.Height as usize;
+        let is_rgba = matches!(desc.Format.0, 28 | 29);
+        let row_bytes = w * 3;
+        let pad = (4 - (row_bytes % 4)) % 4;
+        let stride = row_bytes + pad;
+        let img_bytes = stride * h;
+        let file_sz = 54 + img_bytes;
+        let mut bmp = Vec::with_capacity(file_sz);
+        bmp.extend_from_slice(b"BM");
+        bmp.extend_from_slice(&(file_sz as u32).to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(&54u32.to_le_bytes());
+        bmp.extend_from_slice(&40u32.to_le_bytes());
+        bmp.extend_from_slice(&(w as i32).to_le_bytes());
+        bmp.extend_from_slice(&(h as i32).to_le_bytes());
+        bmp.extend_from_slice(&1u16.to_le_bytes());
+        bmp.extend_from_slice(&24u16.to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(&(img_bytes as u32).to_le_bytes());
+        bmp.extend_from_slice(&[0u8; 16]);
+        let mut non_black: u64 = 0;
+        for y in (0..h).rev() {
+            let row = mapped.p_data.add(y * mapped.row_pitch as usize);
+            for x in 0..w {
+                let p = row.add(x * 4);
+                let (b, g, r) = if is_rgba { (*p.add(2), *p.add(1), *p) } else { (*p, *p.add(1), *p.add(2)) };
+                if (r | g | b) > 4 {
+                    non_black += 1;
+                }
+                bmp.push(b);
+                bmp.push(g);
+                bmp.push(r);
+            }
+            for _ in 0..pad {
+                bmp.push(0);
+            }
+        }
+        let unmap_fn: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) =
+            std::mem::transmute(pc_slot(imm_ctx, 15));
+        unmap_fn(imm_ctx, stg, 0);
+        let path = format!("{base}_{frame_idx}.bmp");
+        if std::fs::write(&path, &bmp).is_ok() {
+            crate::xlog_info!("d3d11x: dumped frame #{frame_idx} ({w}x{h}, non_black={non_black}) -> {path}");
+        }
+    }
+    let rel: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(pc_slot(stg, 2));
+    rel(stg);
+}
+
 unsafe extern "system" fn sc_present(this: *mut c_void, sync: u32, flags: u32) -> HRESULT {
     crate::hle::era_winrt::pump_era_messages();
     let obj = &*(this as *mut DxgiSwapChain1Obj);
@@ -1063,6 +1187,7 @@ unsafe extern "system" fn sc_present(this: *mut c_void, sync: u32, flags: u32) -
     if c < 5 {
         crate::xlog_info!("d3d11x: IDXGISwapChain::Present(#{c}, sync={sync}, flags={flags:#x}) ENTER");
     }
+    maybe_dump_proxy_bmp(this, c);
     sc_blit_proxy_to_backbuffer(this);
     let f: unsafe extern "system" fn(*mut c_void, u32, u32) -> HRESULT = std::mem::transmute(pc_slot(obj.inner, 8));
     let hr = f(obj.inner, sync.min(1), 0);
@@ -1082,7 +1207,7 @@ unsafe extern "system" fn sc_get_buffer(this: *mut c_void, buf: u32, riid: *cons
         if !ppv.is_null() {
             if hr >= 0 && !pc_buf.is_null() {
                 let wrap = wrap_child(pc_buf, ChildKind::Resource, obj.dev_wrapper);
-                if pc_buf == proxy {
+                if pc_buf == proxy && !is_std_d3d11() {
                     (*(wrap as *mut D3D11ChildObj)).sc_owner = this;
                     if let Ok(mut list) = obj.buf_wrappers.lock() {
                         list.push(wrap as usize);
@@ -1174,13 +1299,23 @@ unsafe extern "system" fn sc_get_desc1(this: *mut c_void, desc: *mut c_void) -> 
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT = std::mem::transmute(pc_slot(obj.inner, 18));
     f(obj.inner, desc)
 }
-unsafe extern "system" fn sc_present1(this: *mut c_void, sync: u32, _flags: u32, params: *const c_void) -> HRESULT {
+unsafe extern "system" fn sc_present1(this: *mut c_void, sync: u32, flags: u32, params: *const c_void) -> HRESULT {
     crate::hle::era_winrt::pump_era_messages();
+    static N: AtomicU32 = AtomicU32::new(0);
+    let c = N.fetch_add(1, Ordering::Relaxed);
+    if c < 5 {
+        crate::xlog_info!("d3d11x: IDXGISwapChain1::Present1(#{c}, sync={sync}, flags={flags:#x}) ENTER");
+    }
+    maybe_dump_proxy_bmp(this, c);
     sc_blit_proxy_to_backbuffer(this);
     let obj = &*(this as *mut DxgiSwapChain1Obj);
     let f: unsafe extern "system" fn(*mut c_void, u32, u32, *const c_void) -> HRESULT =
         std::mem::transmute(pc_slot(obj.inner, 22));
-    f(obj.inner, sync.min(1), 0, params)
+    let hr = f(obj.inner, sync.min(1), 0, params);
+    if c < 5 || c % 300 == 0 {
+        crate::xlog_info!("d3d11x: IDXGISwapChain1::Present1(#{c}, sync={sync}, flags={flags:#x}) -> {hr:#x}");
+    }
+    hr
 }
 
 unsafe extern "system" fn sc_get_device(this: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
@@ -1255,7 +1390,7 @@ struct DxgiFactory2Obj {
 
 unsafe fn wrap_dxgi_factory2(inner: IDXGIFactory2) -> *mut c_void {
     Box::into_raw(Box::new(DxgiFactory2Obj {
-        vtbl: if is_abi_v2() { dxgi_factory2_vtbl_v2() } else { dxgi_factory2_vtbl() },
+        vtbl: if is_dxgi_zero_shift() { dxgi_factory2_vtbl_v2() } else { dxgi_factory2_vtbl() },
         refs: AtomicU32::new(1),
         inner: inner.into_raw(),
     })) as *mut c_void
@@ -1415,7 +1550,7 @@ struct DxgiAdapterObj {
 
 unsafe fn wrap_dxgi_adapter(inner: *mut c_void) -> *mut c_void {
     Box::into_raw(Box::new(DxgiAdapterObj {
-        vtbl: if is_abi_v2() { dxgi_adapter_vtbl_v2() } else { dxgi_adapter_vtbl() },
+        vtbl: if is_dxgi_zero_shift() { dxgi_adapter_vtbl_v2() } else { dxgi_adapter_vtbl() },
         refs: AtomicU32::new(1),
         inner,
     })) as *mut c_void
@@ -1462,7 +1597,7 @@ unsafe extern "system" fn adp_get_parent(this: *mut c_void, riid: *const Guid, p
             let hr = f(obj.inner, &IID_IDXGI_FACTORY2, &mut raw_fac);
             if hr >= 0 && !raw_fac.is_null() {
                 *ppv = Box::into_raw(Box::new(DxgiFactory2Obj {
-                    vtbl: if is_abi_v2() { dxgi_factory2_vtbl_v2() } else { dxgi_factory2_vtbl() },
+                    vtbl: if is_dxgi_zero_shift() { dxgi_factory2_vtbl_v2() } else { dxgi_factory2_vtbl() },
                     refs: AtomicU32::new(1),
                     inner: raw_fac,
                 })) as *mut c_void;
@@ -1543,7 +1678,7 @@ unsafe fn wrap_dxgi_device(inner: IDXGIDevice, dev_wrapper: *mut c_void) -> *mut
         dev_add_ref(dev_wrapper);
     }
     Box::into_raw(Box::new(DxgiDeviceObj {
-        vtbl: if is_abi_v2() { dxgi_device_vtbl_v2() } else { dxgi_device_vtbl() },
+        vtbl: if is_dxgi_zero_shift() { dxgi_device_vtbl_v2() } else { dxgi_device_vtbl() },
         refs: AtomicU32::new(1),
         _pad: 0,
         magic: DXGI_DEVICE_WRAPPER_MAGIC,
@@ -1742,13 +1877,24 @@ const _: () = assert!(std::mem::offset_of!(D3D11ContextXV2Obj, udm_topology) == 
 const _: () = assert!(std::mem::offset_of!(D3D11ContextXV2Obj, out_of_line_flags) == 0x390);
 const _: () = assert!(std::mem::offset_of!(D3D11ContextXV2Obj, m_function) == 0x3D0);
 
+const CTX_STD_VTBL_LEN: usize = 160;
+
+#[repr(C)]
+struct D3D11ContextStdObj {
+    vtbl: *const [usize; CTX_STD_VTBL_LEN], // 0x000
+    refs: AtomicU32,                        // 0x008
+    abi_v2: u32,                            // 0x00C (2 = standard PC 0-shift D3D11)
+    dev_wrapper: *mut c_void,               // 0x010
+    inner: *mut c_void,                     // 0x018 (real PC ID3D11DeviceContext[1/2])
+}
+
 #[inline(always)]
 unsafe fn ctx_inner(this: *mut c_void) -> *mut c_void {
     let hdr = &*(this as *const D3D11ContextXObj);
-    if hdr.abi_v2 != 0 {
-        (*(this as *const D3D11ContextXV2Obj)).inner
-    } else {
-        hdr.inner
+    match hdr.abi_v2 {
+        1 => (*(this as *const D3D11ContextXV2Obj)).inner,
+        2 => (*(this as *const D3D11ContextStdObj)).inner,
+        _ => hdr.inner,
     }
 }
 
@@ -1882,7 +2028,9 @@ unsafe extern "system" fn ctx_release(this: *mut c_void) -> u32 {
         let inner = ctx_inner(this);
         let rel: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(pc_slot(inner, 2));
         rel(inner);
-        if (*obj).abi_v2 != 0 {
+        if (*obj).abi_v2 == 2 {
+            drop(Box::from_raw(this as *mut D3D11ContextStdObj));
+        } else if (*obj).abi_v2 != 0 {
             let v2 = this as *mut D3D11ContextXV2Obj;
             for entry in &mut (*v2).bound_vbs {
                 if !entry.child.is_null() {
@@ -4030,6 +4178,16 @@ unsafe extern "system" fn dev_qi(this: *mut c_void, riid: *const Guid, ppv: *mut
     if ppv.is_null() { return E_POINTER; }
     let obj = &*(this as *mut D3D11DeviceXObj);
     let g = *riid;
+    if is_std_d3d11() && g == IID_ID3D11_PERF_DEVICEX {
+        dev_add_ref(this);
+        *ppv = Box::into_raw(Box::new(D3D11DeviceXEarlyObj {
+            vtbl: device_x_early_vtbl(),
+            refs: AtomicU32::new(1),
+            _pad: 0,
+            dev_wrapper: this,
+        })) as *mut c_void;
+        return S_OK;
+    }
     if g == IID_IUNKNOWN
         || g == IID_IGRAPHICS_UNKNOWN
         || g == IID_ID3D11_DEVICE
@@ -4050,6 +4208,14 @@ unsafe extern "system" fn dev_qi(this: *mut c_void, riid: *const Guid, ppv: *mut
                 return S_OK;
             }
             Err(e) => return e.code().0,
+        }
+    }
+    if g == IID_ID3D11_MULTITHREAD || is_std_d3d11() {
+        let qi: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> HRESULT =
+            std::mem::transmute(pc_slot(obj.inner, 0));
+        let hr = qi(obj.inner, riid, ppv);
+        if hr >= 0 {
+            return hr;
         }
     }
     crate::xlog_info!("d3d11x: ID3D11DeviceX::QI unknown {g}");
@@ -4241,7 +4407,7 @@ macro_rules! dev_create_view {
             let hr = f(obj.inner, pc_res, desc, if out.is_null() { ptr::null_mut() } else { &mut pc_out });
             if !out.is_null() {
                 let w = if hr >= 0 && !pc_out.is_null() { wrap_child(pc_out, ChildKind::View, this) } else { ptr::null_mut() };
-                if !w.is_null() && ($pc_slot == 9 || $pc_slot == 10) {
+                if !w.is_null() && !is_std_d3d11() && ($pc_slot == 9 || $pc_slot == 10) {
                     record_view_dims(w, pc_res, desc, $pc_slot == 10);
                 }
                 *out = w;
@@ -4303,10 +4469,12 @@ unsafe extern "system" fn dev_create_vs(
     if !out.is_null() {
         *out = if hr >= 0 && !pc_out.is_null() {
             let w = wrap_child(pc_out, ChildKind::State, this);
-            if let Some(sizes) = parse_dxbc_cb_sizes(bc, len) {
-                let c = &mut *(w as *mut D3D11ChildObj);
-                c.has_cb_sizes = 1;
-                c.cb_sizes = sizes;
+            if !is_std_d3d11() {
+                if let Some(sizes) = parse_dxbc_cb_sizes(bc, len) {
+                    let c = &mut *(w as *mut D3D11ChildObj);
+                    c.has_cb_sizes = 1;
+                    c.cb_sizes = sizes;
+                }
             }
             w
         } else {
@@ -4346,10 +4514,12 @@ unsafe extern "system" fn dev_create_ps(
     if !out.is_null() {
         *out = if hr >= 0 && !pc_out.is_null() {
             let w = wrap_child(pc_out, ChildKind::State, this);
-            if let Some(sizes) = parse_dxbc_cb_sizes(bc, len) {
-                let c = &mut *(w as *mut D3D11ChildObj);
-                c.has_cb_sizes = 1;
-                c.cb_sizes = sizes;
+            if !is_std_d3d11() {
+                if let Some(sizes) = parse_dxbc_cb_sizes(bc, len) {
+                    let c = &mut *(w as *mut D3D11ChildObj);
+                    c.has_cb_sizes = 1;
+                    c.cb_sizes = sizes;
+                }
             }
             w
         } else {
@@ -4390,10 +4560,12 @@ macro_rules! dev_create_shader_wrap {
             if !out.is_null() {
                 *out = if hr >= 0 && !pc_out.is_null() {
                     let w = wrap_child(pc_out, ChildKind::State, this);
-                    if let Some(sizes) = parse_dxbc_cb_sizes(bc, len) {
-                        let c = &mut *(w as *mut D3D11ChildObj);
-                        c.has_cb_sizes = 1;
-                        c.cb_sizes = sizes;
+                    if !is_std_d3d11() {
+                        if let Some(sizes) = parse_dxbc_cb_sizes(bc, len) {
+                            let c = &mut *(w as *mut D3D11ChildObj);
+                            c.has_cb_sizes = 1;
+                            c.cb_sizes = sizes;
+                        }
                     }
                     w
                 } else {
@@ -4511,9 +4683,11 @@ unsafe extern "system" fn dev_create_sampler(
     if !out.is_null() {
         *out = if hr >= 0 && !pc_out.is_null() {
             let wrapped = wrap_child(pc_out, ChildKind::State, this);
-            let child = &mut *(wrapped as *mut D3D11ChildObj);
-            child.xbox_data[0] = DESC_SMP_MAGIC;
-            child.xbox_data[1] = pc_out as usize as u64;
+            if !is_std_d3d11() {
+                let child = &mut *(wrapped as *mut D3D11ChildObj);
+                child.xbox_data[0] = DESC_SMP_MAGIC;
+                child.xbox_data[1] = pc_out as usize as u64;
+            }
             wrapped
         } else {
             ptr::null_mut()
@@ -4578,7 +4752,7 @@ unsafe extern "system" fn dev_create_placement_buffer(
     let has_readable = !va.is_null() && readable_cpu_bytes(va) >= d.ByteWidth as usize;
     let init_ptr = if has_readable { &init as *const _ as *const c_void } else { ptr::null() };
     let hr = dev_create_buffer(this, &d, init_ptr, out);
-    if hr >= 0 && !out.is_null() && !(*out).is_null() {
+    if hr >= 0 && !out.is_null() && !(*out).is_null() && !is_std_d3d11() {
         let child = &mut *(*out as *mut D3D11ChildObj);
         child.placement_va = va;
         child.placement_size = d.ByteWidth;
@@ -5076,6 +5250,657 @@ unsafe fn make_wrapped_device_and_context(
     (dev_box as *mut c_void, ctx_wrap)
 }
 
+unsafe extern "system" fn ctx_std_qi(this: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    let g = *riid;
+    if g == IID_IUNKNOWN
+        || g == IID_IGRAPHICS_UNKNOWN
+        || g == IID_ID3D11_DEVICE_CHILD
+        || g == IID_ID3D11_CONTEXT
+        || g == IID_ID3D11_CONTEXT1
+        || g == IID_ID3D11_CONTEXT2
+        || g == IID_ID3D11_CONTEXTX
+        || g == IID_ID3D11_CONTEXTX_EARLY
+    {
+        ctx_add_ref(this);
+        *ppv = this;
+        return S_OK;
+    }
+    let inner = (*(this as *const D3D11ContextStdObj)).inner;
+    let qi: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> HRESULT =
+        std::mem::transmute(pc_slot(inner, 0));
+    let hr = qi(inner, riid, ppv);
+    if hr < 0 {
+        crate::xlog_info!("d3d11x: std ID3D11DeviceContext::QI unknown {g} -> {hr:#x}");
+    }
+    hr
+}
+
+macro_rules! ctx_std_fwd {
+    ($name:ident, $slot:expr) => {
+        unsafe extern "system" fn $name(
+            this: *mut c_void,
+            a1: usize,
+            a2: usize,
+            a3: usize,
+            a4: usize,
+            a5: usize,
+            a6: usize,
+            a7: usize,
+            a8: usize,
+            a9: usize,
+        ) -> usize {
+            let inner = (*(this as *const D3D11ContextStdObj)).inner;
+            let f: unsafe extern "system" fn(*mut c_void, usize, usize, usize, usize, usize, usize, usize, usize, usize) -> usize =
+                std::mem::transmute(pc_slot(inner, $slot));
+            f(inner, a1, a2, a3, a4, a5, a6, a7, a8, a9)
+        }
+    };
+}
+
+macro_rules! ctx_std_x_stub {
+    ($name:ident, $slot:expr) => {
+        unsafe extern "system" fn $name(_this: *mut c_void, a1: usize, a2: usize, a3: usize) -> HRESULT {
+            static N: AtomicU32 = AtomicU32::new(0);
+            if N.fetch_add(1, Ordering::Relaxed) < 4 {
+                crate::xlog_warn!("d3d11x: std ID3D11DeviceContextX::slot[{}]({:#x}, {:#x}, {:#x}) stubbed", $slot, a1, a2, a3);
+            }
+            S_OK
+        }
+    };
+}
+
+ctx_std_fwd!(cs_004, 4); ctx_std_fwd!(cs_005, 5); ctx_std_fwd!(cs_006, 6); ctx_std_fwd!(cs_007, 7);
+ctx_std_fwd!(cs_008, 8); ctx_std_fwd!(cs_009, 9); ctx_std_fwd!(cs_010, 10); ctx_std_fwd!(cs_011, 11);
+ctx_std_fwd!(cs_012, 12); ctx_std_fwd!(cs_013, 13); ctx_std_fwd!(cs_014, 14); ctx_std_fwd!(cs_015, 15);
+ctx_std_fwd!(cs_016, 16); ctx_std_fwd!(cs_017, 17); ctx_std_fwd!(cs_018, 18); ctx_std_fwd!(cs_019, 19);
+ctx_std_fwd!(cs_020, 20); ctx_std_fwd!(cs_021, 21); ctx_std_fwd!(cs_022, 22); ctx_std_fwd!(cs_023, 23);
+ctx_std_fwd!(cs_024, 24); ctx_std_fwd!(cs_025, 25); ctx_std_fwd!(cs_026, 26); ctx_std_fwd!(cs_027, 27);
+ctx_std_fwd!(cs_028, 28); ctx_std_fwd!(cs_029, 29); ctx_std_fwd!(cs_030, 30); ctx_std_fwd!(cs_031, 31);
+ctx_std_fwd!(cs_032, 32); ctx_std_fwd!(cs_033, 33); ctx_std_fwd!(cs_034, 34); ctx_std_fwd!(cs_035, 35);
+ctx_std_fwd!(cs_036, 36); ctx_std_fwd!(cs_037, 37); ctx_std_fwd!(cs_038, 38); ctx_std_fwd!(cs_039, 39);
+ctx_std_fwd!(cs_040, 40); ctx_std_fwd!(cs_041, 41); ctx_std_fwd!(cs_042, 42); ctx_std_fwd!(cs_043, 43);
+ctx_std_fwd!(cs_044, 44); ctx_std_fwd!(cs_045, 45); ctx_std_fwd!(cs_046, 46); ctx_std_fwd!(cs_047, 47);
+ctx_std_fwd!(cs_048, 48); ctx_std_fwd!(cs_049, 49); ctx_std_fwd!(cs_050, 50); ctx_std_fwd!(cs_051, 51);
+ctx_std_fwd!(cs_052, 52); ctx_std_fwd!(cs_054, 54); ctx_std_fwd!(cs_057, 57); ctx_std_fwd!(cs_058, 58);
+ctx_std_fwd!(cs_059, 59); ctx_std_fwd!(cs_060, 60); ctx_std_fwd!(cs_061, 61); ctx_std_fwd!(cs_062, 62);
+ctx_std_fwd!(cs_063, 63); ctx_std_fwd!(cs_064, 64); ctx_std_fwd!(cs_065, 65); ctx_std_fwd!(cs_066, 66);
+ctx_std_fwd!(cs_067, 67); ctx_std_fwd!(cs_068, 68); ctx_std_fwd!(cs_069, 69); ctx_std_fwd!(cs_070, 70);
+ctx_std_fwd!(cs_071, 71); ctx_std_fwd!(cs_072, 72); ctx_std_fwd!(cs_073, 73); ctx_std_fwd!(cs_074, 74);
+ctx_std_fwd!(cs_075, 75); ctx_std_fwd!(cs_076, 76); ctx_std_fwd!(cs_077, 77); ctx_std_fwd!(cs_078, 78);
+ctx_std_fwd!(cs_079, 79); ctx_std_fwd!(cs_080, 80); ctx_std_fwd!(cs_081, 81); ctx_std_fwd!(cs_082, 82);
+ctx_std_fwd!(cs_083, 83); ctx_std_fwd!(cs_084, 84); ctx_std_fwd!(cs_085, 85); ctx_std_fwd!(cs_086, 86);
+ctx_std_fwd!(cs_087, 87); ctx_std_fwd!(cs_088, 88); ctx_std_fwd!(cs_089, 89); ctx_std_fwd!(cs_090, 90);
+ctx_std_fwd!(cs_091, 91); ctx_std_fwd!(cs_092, 92); ctx_std_fwd!(cs_093, 93); ctx_std_fwd!(cs_094, 94);
+ctx_std_fwd!(cs_095, 95); ctx_std_fwd!(cs_096, 96); ctx_std_fwd!(cs_097, 97); ctx_std_fwd!(cs_098, 98);
+ctx_std_fwd!(cs_099, 99); ctx_std_fwd!(cs_100, 100); ctx_std_fwd!(cs_101, 101); ctx_std_fwd!(cs_102, 102);
+ctx_std_fwd!(cs_103, 103); ctx_std_fwd!(cs_104, 104); ctx_std_fwd!(cs_105, 105); ctx_std_fwd!(cs_106, 106);
+ctx_std_fwd!(cs_107, 107); ctx_std_fwd!(cs_108, 108); ctx_std_fwd!(cs_109, 109); ctx_std_fwd!(cs_110, 110);
+ctx_std_fwd!(cs_111, 111); ctx_std_fwd!(cs_112, 112); ctx_std_fwd!(cs_113, 113); ctx_std_fwd!(cs_114, 114);
+ctx_std_fwd!(cs_115, 115); ctx_std_fwd!(cs_116, 116); ctx_std_fwd!(cs_117, 117); ctx_std_fwd!(cs_118, 118);
+ctx_std_fwd!(cs_119, 119); ctx_std_fwd!(cs_120, 120); ctx_std_fwd!(cs_121, 121); ctx_std_fwd!(cs_122, 122);
+ctx_std_fwd!(cs_123, 123); ctx_std_fwd!(cs_124, 124); ctx_std_fwd!(cs_125, 125); ctx_std_fwd!(cs_126, 126);
+ctx_std_fwd!(cs_127, 127); ctx_std_fwd!(cs_128, 128); ctx_std_fwd!(cs_129, 129); ctx_std_fwd!(cs_130, 130);
+ctx_std_fwd!(cs_131, 131); ctx_std_fwd!(cs_132, 132); ctx_std_fwd!(cs_133, 133);
+
+ctx_std_x_stub!(cs_x134, 134); ctx_std_x_stub!(cs_x135, 135); ctx_std_x_stub!(cs_x136, 136);
+ctx_std_x_stub!(cs_x137, 137); ctx_std_x_stub!(cs_x138, 138); ctx_std_x_stub!(cs_x139, 139);
+ctx_std_x_stub!(cs_x140, 140); ctx_std_x_stub!(cs_x141, 141); ctx_std_x_stub!(cs_x142, 142);
+ctx_std_x_stub!(cs_x143, 143); ctx_std_x_stub!(cs_x144, 144); ctx_std_x_stub!(cs_x145, 145);
+ctx_std_x_stub!(cs_x146, 146); ctx_std_x_stub!(cs_x147, 147); ctx_std_x_stub!(cs_x148, 148);
+ctx_std_x_stub!(cs_x149, 149); ctx_std_x_stub!(cs_x150, 150);
+
+fn context_std_vtbl() -> &'static [usize; CTX_STD_VTBL_LEN] {
+    static V: std::sync::OnceLock<[usize; CTX_STD_VTBL_LEN]> = std::sync::OnceLock::new();
+    V.get_or_init(|| {
+        let mut s = [cs_x150 as usize; CTX_STD_VTBL_LEN];
+        s[0] = ctx_std_qi as usize;
+        s[1] = ctx_add_ref as usize;
+        s[2] = ctx_release as usize;
+        s[3] = ctx_get_device as usize;
+        s[4] = cs_004 as usize; s[5] = cs_005 as usize; s[6] = cs_006 as usize; s[7] = cs_007 as usize;
+        s[8] = cs_008 as usize; s[9] = cs_009 as usize; s[10] = cs_010 as usize; s[11] = cs_011 as usize;
+        s[12] = cs_012 as usize; s[13] = cs_013 as usize; s[14] = cs_014 as usize; s[15] = cs_015 as usize;
+        s[16] = cs_016 as usize; s[17] = cs_017 as usize; s[18] = cs_018 as usize; s[19] = cs_019 as usize;
+        s[20] = cs_020 as usize; s[21] = cs_021 as usize; s[22] = cs_022 as usize; s[23] = cs_023 as usize;
+        s[24] = cs_024 as usize; s[25] = cs_025 as usize; s[26] = cs_026 as usize; s[27] = cs_027 as usize;
+        s[28] = cs_028 as usize; s[29] = cs_029 as usize; s[30] = cs_030 as usize; s[31] = cs_031 as usize;
+        s[32] = cs_032 as usize; s[33] = cs_033 as usize; s[34] = cs_034 as usize; s[35] = cs_035 as usize;
+        s[36] = cs_036 as usize; s[37] = cs_037 as usize; s[38] = cs_038 as usize; s[39] = cs_039 as usize;
+        s[40] = cs_040 as usize; s[41] = cs_041 as usize; s[42] = cs_042 as usize; s[43] = cs_043 as usize;
+        s[44] = cs_044 as usize; s[45] = cs_045 as usize; s[46] = cs_046 as usize; s[47] = cs_047 as usize;
+        s[48] = cs_048 as usize; s[49] = cs_049 as usize; s[50] = cs_050 as usize; s[51] = cs_051 as usize;
+        s[52] = cs_052 as usize;
+        s[53] = ctx_clear_dsv as usize;    // float depth in XMM3!
+        s[54] = cs_054 as usize;
+        s[55] = ctx_set_min_lod as usize;  // float min_lod in XMM2!
+        s[56] = ctx_get_min_lod as usize;  // float return in XMM0!
+        s[57] = cs_057 as usize; s[58] = cs_058 as usize; s[59] = cs_059 as usize; s[60] = cs_060 as usize;
+        s[61] = cs_061 as usize; s[62] = cs_062 as usize; s[63] = cs_063 as usize; s[64] = cs_064 as usize;
+        s[65] = cs_065 as usize; s[66] = cs_066 as usize; s[67] = cs_067 as usize; s[68] = cs_068 as usize;
+        s[69] = cs_069 as usize; s[70] = cs_070 as usize; s[71] = cs_071 as usize; s[72] = cs_072 as usize;
+        s[73] = cs_073 as usize; s[74] = cs_074 as usize; s[75] = cs_075 as usize; s[76] = cs_076 as usize;
+        s[77] = cs_077 as usize; s[78] = cs_078 as usize; s[79] = cs_079 as usize; s[80] = cs_080 as usize;
+        s[81] = cs_081 as usize; s[82] = cs_082 as usize; s[83] = cs_083 as usize; s[84] = cs_084 as usize;
+        s[85] = cs_085 as usize; s[86] = cs_086 as usize; s[87] = cs_087 as usize; s[88] = cs_088 as usize;
+        s[89] = cs_089 as usize; s[90] = cs_090 as usize; s[91] = cs_091 as usize; s[92] = cs_092 as usize;
+        s[93] = cs_093 as usize; s[94] = cs_094 as usize; s[95] = cs_095 as usize; s[96] = cs_096 as usize;
+        s[97] = cs_097 as usize; s[98] = cs_098 as usize; s[99] = cs_099 as usize; s[100] = cs_100 as usize;
+        s[101] = cs_101 as usize; s[102] = cs_102 as usize; s[103] = cs_103 as usize; s[104] = cs_104 as usize;
+        s[105] = cs_105 as usize; s[106] = cs_106 as usize; s[107] = cs_107 as usize; s[108] = cs_108 as usize;
+        s[109] = cs_109 as usize; s[110] = cs_110 as usize; s[111] = cs_111 as usize; s[112] = cs_112 as usize;
+        s[113] = cs_113 as usize; s[114] = cs_114 as usize;
+        s[115] = cs_115 as usize; s[116] = cs_116 as usize; s[117] = cs_117 as usize; s[118] = cs_118 as usize;
+        s[119] = cs_119 as usize; s[120] = cs_120 as usize; s[121] = cs_121 as usize; s[122] = cs_122 as usize;
+        s[123] = cs_123 as usize; s[124] = cs_124 as usize; s[125] = cs_125 as usize; s[126] = cs_126 as usize;
+        s[127] = cs_127 as usize; s[128] = cs_128 as usize; s[129] = cs_129 as usize; s[130] = cs_130 as usize;
+        s[131] = cs_131 as usize; s[132] = cs_132 as usize; s[133] = cs_133 as usize;
+        s[134] = cs_x134 as usize; s[135] = cs_x135 as usize; s[136] = cs_x136 as usize;
+        s[137] = cs_x137 as usize; s[138] = cs_x138 as usize; s[139] = cs_x139 as usize;
+        s[140] = cs_x140 as usize; s[141] = cs_x141 as usize; s[142] = cs_x142 as usize;
+        s[143] = cs_x143 as usize; s[144] = cs_x144 as usize; s[145] = cs_x145 as usize;
+        s[146] = cs_x146 as usize; s[147] = cs_x147 as usize; s[148] = cs_x148 as usize;
+        s[149] = cs_x149 as usize;
+        s
+    })
+}
+
+unsafe fn wrap_context_std(raw_ctx: *mut c_void, dev_wrapper: *mut c_void) -> *mut c_void {
+    // Upgrade to ID3D11DeviceContext1 so slots 115..133 are valid on the underlying PC vtable.
+    let qi: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> HRESULT =
+        std::mem::transmute(pc_slot(raw_ctx, 0));
+    let mut ctx1: *mut c_void = ptr::null_mut();
+    let inner = if qi(raw_ctx, &IID_ID3D11_CONTEXT1, &mut ctx1) >= 0 && !ctx1.is_null() {
+        let rel: unsafe extern "system" fn(*mut c_void) -> u32 =
+            std::mem::transmute(pc_slot(raw_ctx, 2));
+        rel(raw_ctx);
+        ctx1
+    } else {
+        raw_ctx
+    };
+    Box::into_raw(Box::new(D3D11ContextStdObj {
+        vtbl: context_std_vtbl(),
+        refs: AtomicU32::new(1),
+        abi_v2: 2,
+        dev_wrapper,
+        inner,
+    })) as *mut c_void
+}
+
+unsafe extern "system" fn dev_create_deferred_ctx_std(
+    this: *mut c_void,
+    _flags: u32,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    let obj = &*(this as *mut D3D11DeviceXObj);
+    let f: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> HRESULT =
+        std::mem::transmute(pc_slot(obj.inner, 27));
+    let mut pc_ctx: *mut c_void = ptr::null_mut();
+    let hr = f(obj.inner, 0, if out.is_null() { ptr::null_mut() } else { &mut pc_ctx });
+    if !out.is_null() {
+        *out = if hr >= 0 && !pc_ctx.is_null() { wrap_context_std(pc_ctx, this) } else { ptr::null_mut() };
+    }
+    hr
+}
+
+// ---------------------------------------------------------------------------------------
+// Early Xbox One ERA `d3d11.dll` `ID3D11DeviceX` (88671610-712e-4f1e-84ab-01b5948bd373):
+// inherits directly from `IUnknown`, with `CreatePlacementTexture2D` at slot 11 (`+0x58`).
+// ---------------------------------------------------------------------------------------
+
+#[repr(C)]
+struct D3D11DeviceXEarlyObj {
+    vtbl: *const [usize; 32],
+    refs: AtomicU32,
+    _pad: u32,
+    dev_wrapper: *mut c_void,
+}
+
+unsafe extern "system" fn devx_early_qi(this: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    let g = *riid;
+    if g == IID_IUNKNOWN || g == IID_IGRAPHICS_UNKNOWN || g == IID_ID3D11_PERF_DEVICEX {
+        devx_early_add_ref(this);
+        *ppv = this;
+        return S_OK;
+    }
+    let obj = &*(this as *const D3D11DeviceXEarlyObj);
+    dev_qi(obj.dev_wrapper, riid, ppv)
+}
+
+unsafe extern "system" fn devx_early_add_ref(this: *mut c_void) -> u32 {
+    (*(this as *mut D3D11DeviceXEarlyObj)).refs.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+unsafe extern "system" fn devx_early_release(this: *mut c_void) -> u32 {
+    let obj = this as *mut D3D11DeviceXEarlyObj;
+    let prev = (*obj).refs.fetch_sub(1, Ordering::AcqRel);
+    if prev == 1 {
+        dev_release((*obj).dev_wrapper);
+        drop(Box::from_raw(obj));
+        0
+    } else {
+        prev - 1
+    }
+}
+
+unsafe extern "system" fn devx_early_get_imm_ctx(this: *mut c_void, out: *mut *mut c_void) {
+    let obj = &*(this as *const D3D11DeviceXEarlyObj);
+    dev_get_immediate_ctx(obj.dev_wrapper, out);
+}
+
+unsafe extern "system" fn devx_early_create_def_ctx(this: *mut c_void, flags: u32, out: *mut *mut c_void) -> HRESULT {
+    let obj = &*(this as *const D3D11DeviceXEarlyObj);
+    dev_create_deferred_ctx_std(obj.dev_wrapper, flags, out)
+}
+
+unsafe extern "system" fn devx_early_create_placement_buf(
+    this: *mut c_void,
+    desc: *const D3D11_BUFFER_DESC,
+    va: *mut c_void,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    let obj = &*(this as *const D3D11DeviceXEarlyObj);
+    dev_create_placement_buffer(obj.dev_wrapper, desc, va, out)
+}
+
+#[derive(Clone, Copy)]
+struct Gcn2dParams {
+    num_pipes: usize,
+    pipe_bits: usize,
+    banks: usize,
+    bank_bits: usize,
+    bank_w: usize,
+    bank_h: usize,
+    macro_w: usize,
+    macro_h: usize,
+}
+
+#[inline(always)]
+fn gcn_2d_params(bpe: usize) -> Gcn2dParams {
+    // Xbox One (AMD Sea Islands / GFX7) 4-pipe P4_16x16, 8-bank macro-tile configuration.
+    let (bank_w, bank_h, aspect): (usize, usize, usize) = match bpe {
+        1 => (1, 4, 4),
+        2 => (1, 2, 4),
+        _ => (1, 1, 2),
+    };
+    let num_pipes = 4usize;
+    let pipe_bits = 2usize;
+    let banks = 8usize;
+    let bank_bits = 3usize;
+    let macro_w = (8 * bank_w * num_pipes) * aspect;
+    let macro_h = (8 * bank_h * banks) / aspect;
+    Gcn2dParams {
+        num_pipes,
+        pipe_bits,
+        banks,
+        bank_bits,
+        bank_w,
+        bank_h,
+        macro_w,
+        macro_h,
+    }
+}
+
+/// Exact AMD CIK (Sea Islands / GFX7) `EgBasedLib::ComputeSurfaceAddrFromCoordMacroTiled`
+/// for `XG_TILE_MODE_2D_THIN_1` (14, non-displayable 8×8 Morton micro-tile, `P4_16x16`, 8 banks).
+#[inline(always)]
+fn gcn_2d_thin1_offset(x: usize, y: usize, pitch_elems: usize, bpe: usize, p: &Gcn2dParams) -> usize {
+    // Non-displayable 8×8 micro-tile Morton index (x0, y0, x1, y1, x2, y2)
+    let elem_idx = (x & 1)
+        | ((y & 1) << 1)
+        | (((x >> 1) & 1) << 2)
+        | (((y >> 1) & 1) << 3)
+        | (((x >> 2) & 1) << 4)
+        | (((y >> 2) & 1) << 5);
+    let elem_off = elem_idx * bpe;
+    let micro_bytes = 64 * bpe;
+
+    // ADDR_PIPECFG_P4_16x16
+    let p0 = ((x >> 3) ^ (y >> 3) ^ (x >> 4)) & 1;
+    let p1 = ((x >> 4) ^ (y >> 4)) & 1;
+    let pipe = p0 | (p1 << 1);
+
+    let tx = (x >> 3) / (p.bank_w * p.num_pipes);
+    let ty = (y >> 3) / p.bank_h;
+    let b0 = (tx & 1) ^ ((ty >> 2) & 1);
+    let b1 = ((tx >> 1) & 1) ^ ((ty >> 1) & 1) ^ ((ty >> 2) & 1);
+    let b2 = ((tx >> 2) & 1) ^ (ty & 1);
+    let bank = b0 | (b1 << 1) | (b2 << 2);
+
+    let macro_tile_bytes = (micro_bytes * (p.macro_w >> 3) * (p.macro_h >> 3)) / (p.num_pipes * p.banks);
+    let macros_per_row = pitch_elems / p.macro_w;
+    let mx = x / p.macro_w;
+    let my = y / p.macro_h;
+    let macro_tile_off = (my * macros_per_row + mx) * macro_tile_bytes;
+
+    let tile_row = (y >> 3) % p.bank_h;
+    let tile_col = ((x >> 3) / p.num_pipes) % p.bank_w;
+    let tile_off = (tile_row * p.bank_w + tile_col) * micro_bytes;
+
+    let total_off = macro_tile_off + elem_off + tile_off;
+    let pi_off = total_off & 0xFF;
+    let hi_off = total_off >> 8;
+    pi_off | (pipe << 8) | (bank << (8 + p.pipe_bits)) | (hi_off << (8 + p.pipe_bits + p.bank_bits))
+}
+
+/// Detiles an Xbox One GCN placement 2D texture (LINEAR=8, 1D_THIN=13, 2D_THIN_1=14) into
+/// linear `D3D11_SUBRESOURCE_DATA` buffers for PC `ID3D11Device::CreateTexture2D`.
+unsafe fn build_detiled_subresources(
+    d: &D3D11_TEXTURE2D_DESC,
+    tile_mode: u32,
+    va: *const c_void,
+) -> Option<(Vec<Vec<u8>>, Vec<D3D11_SUBRESOURCE_DATA>)> {
+    if va.is_null() {
+        return None;
+    }
+    let avail = readable_cpu_bytes(va);
+    if avail == 0 {
+        return None;
+    }
+    let (elem_log2, blk_dim) = crate::hle::xg::element(d.Format.0 as u32)?;
+    let bpe = 1usize << elem_log2;
+    let blk_dim = blk_dim as usize;
+    let array_sz = d.ArraySize.max(1) as usize;
+    let max_mips = ((d.Width.max(d.Height).max(1) as f64).log2().floor() as u32) + 1;
+    let mips = if d.MipLevels == 0 { max_mips } else { d.MipLevels.min(max_mips) } as usize;
+    let src = std::slice::from_raw_parts(va as *const u8, avail);
+
+    let mut bufs: Vec<Vec<u8>> = Vec::with_capacity(array_sz * mips);
+    let mut subs: Vec<D3D11_SUBRESOURCE_DATA> = Vec::with_capacity(array_sz * mips);
+
+    // Pre-build xg::Texture for 1D_THIN when needed
+    let xg_tex = if tile_mode != 8 {
+        let mut d12 = [0u8; 0x38];
+        d12[0x00..0x04].copy_from_slice(&3u32.to_le_bytes()); // TEXTURE2D
+        d12[0x10..0x18].copy_from_slice(&(d.Width.max(1) as u64).to_le_bytes());
+        d12[0x18..0x1C].copy_from_slice(&d.Height.max(1).to_le_bytes());
+        d12[0x1C..0x1E].copy_from_slice(&(array_sz as u16).to_le_bytes());
+        d12[0x1E..0x20].copy_from_slice(&(mips as u16).to_le_bytes());
+        d12[0x20..0x24].copy_from_slice(&(d.Format.0 as u32).to_le_bytes());
+        d12[0x24..0x28].copy_from_slice(&1u32.to_le_bytes());
+        crate::hle::xg::Texture::new(&d12).ok()
+    } else {
+        None
+    };
+
+    let p2d = gcn_2d_params(bpe);
+    let mut mip_offsets_2d = vec![0usize; mips];
+    let mut mip_pitches_2d = vec![0usize; mips];
+    let mut mip_heights_2d = vec![0usize; mips];
+    let mut mip_is_2d = vec![false; mips];
+    if tile_mode == 14 {
+        let mut cur = 0usize;
+        for m in 0..mips {
+            let mw = ((d.Width >> m).max(1) as usize + blk_dim - 1) / blk_dim;
+            let mh = ((d.Height >> m).max(1) as usize + blk_dim - 1) / blk_dim;
+            let use_2d = m == 0 || (mw >= p2d.macro_w && mh >= p2d.macro_h);
+            mip_is_2d[m] = use_2d;
+            let align = if use_2d {
+                (p2d.macro_w * p2d.macro_h * bpe / (p2d.num_pipes * p2d.banks) * p2d.num_pipes * p2d.banks).max(256)
+            } else {
+                256
+            };
+            cur = (cur + align - 1) & !(align - 1);
+            mip_offsets_2d[m] = cur;
+            let (pw, ph) = if use_2d {
+                (
+                    (mw + p2d.macro_w - 1) & !(p2d.macro_w - 1),
+                    (mh + p2d.macro_h - 1) & !(p2d.macro_h - 1),
+                )
+            } else {
+                (((mw + 7) & !7).max(8), ((mh + 7) & !7).max(8))
+            };
+            mip_pitches_2d[m] = pw;
+            mip_heights_2d[m] = ph;
+            cur += pw * ph * bpe * array_sz;
+        }
+    }
+
+    let mut linear_off = 0usize;
+    for slice in 0..array_sz {
+        for m in 0..mips {
+            let w_px = (d.Width >> m).max(1) as usize;
+            let h_px = (d.Height >> m).max(1) as usize;
+            let bw = (w_px + blk_dim - 1) / blk_dim;
+            let bh = (h_px + blk_dim - 1) / blk_dim;
+            let row_pitch = bw * bpe;
+            let slice_bytes = row_pitch * bh;
+            let mut out_buf = vec![0u8; slice_bytes];
+
+            if tile_mode == 8 {
+                let src_pitch = (row_pitch + 255) & !255;
+                for y in 0..bh {
+                    let s_off = linear_off + y * src_pitch;
+                    if s_off + row_pitch <= src.len() {
+                        out_buf[y * row_pitch..(y + 1) * row_pitch]
+                            .copy_from_slice(&src[s_off..s_off + row_pitch]);
+                    }
+                }
+                linear_off += src_pitch * bh;
+            } else if tile_mode == 14 && mip_is_2d[m] {
+                let base = mip_offsets_2d[m];
+                let pw = mip_pitches_2d[m];
+                let ph = mip_heights_2d[m];
+                let slice_base = base + slice * pw * ph * bpe;
+                for y in 0..bh {
+                    for x in 0..bw {
+                        let s_off = slice_base + gcn_2d_thin1_offset(x, y, pw, bpe, &p2d);
+                        if s_off + bpe <= src.len() {
+                            let d_off = y * row_pitch + x * bpe;
+                            out_buf[d_off..d_off + bpe].copy_from_slice(&src[s_off..s_off + bpe]);
+                        }
+                    }
+                }
+            } else if let Some(ref tex) = xg_tex {
+                let base_2d = if tile_mode == 14 { Some(mip_offsets_2d[m]) } else { None };
+                let pw = ((bw + 7) & !7).max(8);
+                let ph = ((bh + 7) & !7).max(8);
+                for y in 0..bh {
+                    for x in 0..bw {
+                        let s_off = if let Some(b2d) = base_2d {
+                            let micro_idx = (x & 1)
+                                | ((y & 1) << 1)
+                                | (((x >> 1) & 1) << 2)
+                                | (((y >> 1) & 1) << 3)
+                                | (((x >> 2) & 1) << 4)
+                                | (((y >> 2) & 1) << 5);
+                            let tile_idx = (y >> 3) * (pw >> 3) + (x >> 3);
+                            b2d + (slice * (pw * ph) + tile_idx * 64 + micro_idx) * bpe
+                        } else {
+                            tex.element_offset(m, x, y, slice) as usize
+                        };
+                        if s_off + bpe <= src.len() {
+                            let d_off = y * row_pitch + x * bpe;
+                            out_buf[d_off..d_off + bpe].copy_from_slice(&src[s_off..s_off + bpe]);
+                        }
+                    }
+                }
+            }
+
+            subs.push(D3D11_SUBRESOURCE_DATA {
+                pSysMem: out_buf.as_ptr() as *const c_void,
+                SysMemPitch: row_pitch as u32,
+                SysMemSlicePitch: slice_bytes as u32,
+            });
+            bufs.push(out_buf);
+        }
+    }
+    Some((bufs, subs))
+}
+
+unsafe extern "system" fn devx_early_create_placement_tex2d(
+    this: *mut c_void,
+    desc: *const D3D11_TEXTURE2D_DESC,
+    tile_mode: u32,
+    pitch: u32,
+    va: *mut c_void,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    let obj = &*(this as *const D3D11DeviceXEarlyObj);
+    let mut d = *desc;
+    d.Usage = D3D11_USAGE_DEFAULT;
+    d.CPUAccessFlags = 0;
+    let detiled = build_detiled_subresources(&d, tile_mode, va);
+    let init_ptr = detiled
+        .as_ref()
+        .map(|(_, s)| s.as_ptr() as *const c_void)
+        .unwrap_or(ptr::null());
+    let mut hr = dev_create_tex2d(obj.dev_wrapper, &d, init_ptr, out);
+    if hr < 0 && !init_ptr.is_null() {
+        hr = dev_create_tex2d(obj.dev_wrapper, &d, ptr::null(), out);
+    }
+    static N: AtomicU32 = AtomicU32::new(0);
+    if N.fetch_add(1, Ordering::Relaxed) < 8 {
+        crate::xlog_info!(
+            "d3d11x: EarlyDeviceX::CreatePlacementTexture2D({}x{}, mips={}, arr={}, fmt={:?}, tile={tile_mode}, pitch={pitch}, va={:#x}, detiled={}) -> hr={:#x}",
+            d.Width, d.Height, d.MipLevels, d.ArraySize, d.Format, va as usize, detiled.is_some(), hr as u32
+        );
+    }
+    hr
+}
+
+unsafe extern "system" fn devx_early_create_placement_tex1d(
+    this: *mut c_void,
+    desc: *const D3D11_TEXTURE1D_DESC,
+    _tile_mode: u32,
+    _pitch: u32,
+    _va: *mut c_void,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    let obj = &*(this as *const D3D11DeviceXEarlyObj);
+    dev_create_tex1d(obj.dev_wrapper, desc, ptr::null(), out)
+}
+
+unsafe extern "system" fn devx_early_create_placement_tex3d(
+    this: *mut c_void,
+    desc: *const D3D11_TEXTURE3D_DESC,
+    _tile_mode: u32,
+    _pitch: u32,
+    _va: *mut c_void,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    let obj = &*(this as *const D3D11DeviceXEarlyObj);
+    dev_create_tex3d(obj.dev_wrapper, desc, ptr::null(), out)
+}
+
+macro_rules! devx_early_stub {
+    ($name:ident, $slot:expr) => {
+        unsafe extern "system" fn $name(_this: *mut c_void, a1: usize, a2: usize, a3: usize) -> HRESULT {
+            static N: AtomicU32 = AtomicU32::new(0);
+            if N.fetch_add(1, Ordering::Relaxed) < 4 {
+                crate::xlog_warn!("d3d11x: EarlyDeviceX::slot[{}]({:#x}, {:#x}, {:#x}) stubbed", $slot, a1, a2, a3);
+            }
+            S_OK
+        }
+    };
+}
+
+devx_early_stub!(de_s05, 5); devx_early_stub!(de_s06, 6); devx_early_stub!(de_s07, 7); devx_early_stub!(de_s08, 8);
+devx_early_stub!(de_s13, 13); devx_early_stub!(de_s14, 14); devx_early_stub!(de_s15, 15); devx_early_stub!(de_s16, 16);
+devx_early_stub!(de_s17, 17); devx_early_stub!(de_s18, 18); devx_early_stub!(de_s19, 19); devx_early_stub!(de_s20, 20);
+
+fn device_x_early_vtbl() -> &'static [usize; 32] {
+    static V: std::sync::OnceLock<[usize; 32]> = std::sync::OnceLock::new();
+    V.get_or_init(|| {
+        let mut s = [de_s20 as usize; 32];
+        s[0] = devx_early_qi as usize;
+        s[1] = devx_early_add_ref as usize;
+        s[2] = devx_early_release as usize;
+        s[3] = devx_early_get_imm_ctx as usize;
+        s[4] = devx_early_create_def_ctx as usize;
+        s[5] = de_s05 as usize; s[6] = de_s06 as usize; s[7] = de_s07 as usize; s[8] = de_s08 as usize;
+        s[9] = devx_early_create_placement_buf as usize;
+        s[10] = devx_early_create_placement_tex1d as usize;
+        s[11] = devx_early_create_placement_tex2d as usize;
+        s[12] = devx_early_create_placement_tex3d as usize;
+        s[13] = de_s13 as usize; s[14] = de_s14 as usize; s[15] = de_s15 as usize; s[16] = de_s16 as usize;
+        s[17] = de_s17 as usize; s[18] = de_s18 as usize; s[19] = de_s19 as usize;
+        s
+    })
+}
+
+fn device_std_vtbl() -> &'static [usize; 90] {
+    static V: std::sync::OnceLock<[usize; 90]> = std::sync::OnceLock::new();
+    V.get_or_init(|| {
+        let mut s = [dev_x82 as usize; 90];
+        s[0] = dev_qi as usize;
+        s[1] = dev_add_ref as usize;
+        s[2] = dev_release as usize;
+        s[3] = dev_create_buffer as usize;
+        s[4] = dev_create_tex1d as usize;
+        s[5] = dev_create_tex2d as usize;
+        s[6] = dev_create_tex3d as usize;
+        s[7] = dev_create_srv as usize;
+        s[8] = dev_create_uav as usize;
+        s[9] = dev_create_rtv as usize;
+        s[10] = dev_create_dsv as usize;
+        s[11] = dev_create_input_layout as usize;
+        s[12] = dev_create_vs as usize;
+        s[13] = dev_create_gs as usize;
+        s[14] = dev_s14 as usize;
+        s[15] = dev_create_ps as usize;
+        s[16] = dev_create_hs as usize;
+        s[17] = dev_create_ds as usize;
+        s[18] = dev_create_cs as usize;
+        s[19] = dev_s19 as usize;
+        s[20] = dev_create_blend as usize;
+        s[21] = dev_create_dss as usize;
+        s[22] = dev_create_rs as usize;
+        s[23] = dev_create_sampler as usize;
+        s[24] = dev_create_query as usize;
+        s[25] = dev_create_predicate as usize;
+        s[26] = dev_create_counter as usize;
+        s[27] = dev_create_deferred_ctx_std as usize;
+        s[28] = dev_s28 as usize; s[29] = dev_s29 as usize; s[30] = dev_s30 as usize;
+        s[31] = dev_s31 as usize; s[32] = dev_s32 as usize; s[33] = dev_s33 as usize;
+        s[34] = dev_s34 as usize; s[35] = dev_s35 as usize; s[36] = dev_s36 as usize;
+        // Standard PC ID3D11Device (no SetPrivateDataInterfaceGraphics):
+        // 37=GetFeatureLevel, 38=GetCreationFlags, 39=GetDeviceRemovedReason,
+        // 40=GetImmediateContext, 41=SetExceptionMode, 42=GetExceptionMode
+        s[37] = dev_s38 as usize;
+        s[38] = dev_s39 as usize;
+        s[39] = dev_s40 as usize;
+        s[40] = dev_get_immediate_ctx as usize;
+        s[41] = dev_s42 as usize;
+        s[42] = dev_s43 as usize;
+        // ID3D11Device1 (43..49)
+        s[43] = dev_get_immediate_ctx as usize;
+        s[44] = dev_create_deferred_ctx_std as usize;
+        s[45] = dev_x46 as usize;
+        s[46] = dev_x47 as usize;
+        s[47] = dev_x48 as usize;
+        s[48] = dev_x49 as usize;
+        s[49] = dev_x50 as usize;
+        s
+    })
+}
+
+unsafe fn make_wrapped_std_device_and_context(
+    dev: ID3D11Device,
+    ctx: ID3D11DeviceContext,
+) -> (*mut c_void, *mut c_void) {
+    let raw_dev = dev.into_raw();
+    let raw_ctx = ctx.into_raw();
+    let dev_box = Box::into_raw(Box::new(D3D11DeviceXObj {
+        vtbl: device_std_vtbl(),
+        refs: AtomicU32::new(2),
+        _pad: 0,
+        magic: DEVICE_WRAPPER_MAGIC,
+        inner: raw_dev,
+        ctx_wrapper: ptr::null_mut(),
+    }));
+    let ctx_wrap = wrap_context_std(raw_ctx, dev_box as *mut c_void);
+    ctx_add_ref(ctx_wrap);
+    (*dev_box).ctx_wrapper = ctx_wrap;
+    let _ = LAST_DEV_WRAPPER.compare_exchange(0, dev_box as usize, Ordering::AcqRel, Ordering::Acquire);
+    (dev_box as *mut c_void, ctx_wrap)
+}
+
 pub unsafe extern "system" fn D3D11XCreateDeviceX(
     pParameters: *const D3D11X_CREATE_DEVICE_PARAMETERS,
     ppDevice: *mut *mut c_void,
@@ -5084,6 +5909,7 @@ pub unsafe extern "system" fn D3D11XCreateDeviceX(
     let ver = if pParameters.is_null() { 0 } else { (*pParameters).Version };
     let flags = if pParameters.is_null() { 0 } else { (*pParameters).Flags };
     let v2 = ver >= 0x20000;
+    D3D11_STD_ABI.store(false, Ordering::Release);
     D3D11X_ABI_V2.store(v2, Ordering::Release);
     crate::xlog_info!(
         "d3d11x: D3D11XCreateDeviceX(version={ver:#x}, flags={flags:#x}) -> ABI {}",
@@ -5117,25 +5943,31 @@ pub unsafe extern "system" fn D3D11CreateDevice_era(
     _adapter: *mut c_void,
     _driver_type: u32,
     _software: *mut c_void,
-    _flags: u32,
+    flags: u32,
     _levels: *const u32,
     _num_levels: u32,
-    _sdk_version: u32,
+    sdk_version: u32,
     ppDevice: *mut *mut c_void,
     pFeatureLevel: *mut D3D_FEATURE_LEVEL,
     ppImmediateContext: *mut *mut c_void,
 ) -> HRESULT {
-    crate::xlog_info!("d3d11x: D3D11CreateDevice");
+    D3D11_STD_ABI.store(true, Ordering::Release);
+    D3D11X_ABI_V2.store(false, Ordering::Release);
+    crate::xlog_info!("d3d11x: D3D11CreateDevice(flags={flags:#x}, sdk={sdk_version}) -> std 0-shift PC D3D11/DXGI ABI");
     let _ = crate::hle::era_winrt::ensure_era_window();
     match create_pc_d3d11_device(pFeatureLevel) {
         Ok((dev, ctx)) => {
-            let (dev_wrap, ctx_wrap) = make_wrapped_device_and_context(dev, ctx);
+            let (dev_wrap, ctx_wrap) = make_wrapped_std_device_and_context(dev, ctx);
             if !ppDevice.is_null() {
                 *ppDevice = dev_wrap;
             }
             if !ppImmediateContext.is_null() {
                 *ppImmediateContext = ctx_wrap;
             }
+            crate::xlog_info!(
+                "d3d11x: created std ID3D11Device={:#x}, ID3D11DeviceContext={:#x}",
+                dev_wrap as usize, ctx_wrap as usize
+            );
             S_OK
         }
         Err(hr) => hr,

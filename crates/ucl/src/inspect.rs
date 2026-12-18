@@ -59,6 +59,33 @@ pub fn console_imports(path: &Path) -> Option<Vec<String>> {
     Some(out)
 }
 
+/// True when `path` is an early Xbox One ERA title that imports `kernelx.dll` + standard
+/// `d3d11.dll` (pre-`d3d11_x.dll`) and does not import `d3d12_x.dll` or `d3d12_xs.dll`.
+pub fn has_era_d3d11_import(path: &Path) -> bool {
+    let Ok(data) = std::fs::read(path) else {
+        return false;
+    };
+    let Ok(pe) = Pe::parse(&data, Layout::File) else {
+        return false;
+    };
+    let mut all = pe.imports().unwrap_or_default();
+    all.extend(pe.delay_imports().unwrap_or_default());
+    let mut has_kernelx = false;
+    let mut has_d3d11 = false;
+    let mut has_d3d12 = false;
+    for d in &all {
+        let key = crate::util::dll_key(&d.dll);
+        if key == crate::hle::KERNELX {
+            has_kernelx = true;
+        } else if key == "d3d11.dll" {
+            has_d3d11 = true;
+        } else if matches!(key.as_str(), "d3d12_x.dll" | "d3d12_xs.dll" | "d3d12x.dll") {
+            has_d3d12 = true;
+        }
+    }
+    has_kernelx && has_d3d11 && !has_d3d12
+}
+
 fn status(s: &Source) -> String {
     match s {
         Source::Hle(m) => format!("HLE ({m})"),

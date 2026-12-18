@@ -216,6 +216,13 @@ fn resolve_inner(key: &str, what: &ImportName, depth: u32) -> (usize, Source) {
 
 fn resolve_inner_opt(key: &str, what: &ImportName, depth: u32, allow_stub: bool) -> Option<(usize, Source)> {
     let reg = registry();
+    if key == "d3d11.dll" && crate::hle::d3d11x::intercept_d3d11_dll() {
+        if let Some(m) = reg.module_by_name(crate::hle::D3D11X) {
+            return resolve_hle(m, key, what)
+                .or_else(|| system_proc(key, what).map(|a| (a, Source::System(key.to_string()))))
+                .or_else(|| allow_stub.then(|| stub_for(key, Some(m.name), what)));
+        }
+    }
     match reg.route(key) {
         Some(Route::Stub) => {
             return allow_stub.then(|| {
@@ -230,7 +237,7 @@ fn resolve_inner_opt(key: &str, what: &ImportName, depth: u32, allow_stub: bool)
             }
         }
         Some(Route::Hle(i)) => {
-            if matches!(key, "d3d12_x.dll" | "d3d11_x.dll" | "xg_x.dll") {
+            if matches!(key, "d3d12_x.dll" | "d3d11_x.dll" | "xg_x.dll" | "xg.dll") {
                 crate::hle::xg::set_xbox_one_mode(true);
             }
             if matches!(key, "d3d11_x.dll" | "vccorlib110.dll") {
@@ -374,6 +381,17 @@ pub fn resolve_import(dll: &str, what: &ImportName, importer: &str, delay: bool)
 pub fn classify(dll: &str, what: &ImportName) -> Source {
     let key = dll_key(dll);
     let reg = registry();
+    if key == "d3d11.dll" && crate::hle::d3d11x::intercept_d3d11_dll() {
+        if let Some(m) = reg.module_by_name(crate::hle::D3D11X) {
+            if let Some((_, s)) = resolve_hle(m, &key, what) {
+                return s;
+            }
+            if system_proc(&key, what).is_some() {
+                return Source::System(key);
+            }
+            return Source::Stub;
+        }
+    }
     match reg.route(&key) {
         Some(Route::Stub) => Source::Stub,
         Some(Route::System) => {
@@ -409,9 +427,12 @@ pub fn classify(dll: &str, what: &ImportName) -> Source {
 pub fn load_library(name: &str) -> Option<usize> {
     let key = dll_key(name);
     let reg = registry();
+    if key == "d3d11.dll" && crate::hle::d3d11x::intercept_d3d11_dll() {
+        return Some(modules::hle_handle(crate::hle::D3D11X));
+    }
     match reg.route(&key) {
         Some(Route::Hle(i)) => {
-            if matches!(key.as_str(), "d3d12_x.dll" | "d3d11_x.dll" | "xg_x.dll") {
+            if matches!(key.as_str(), "d3d12_x.dll" | "d3d11_x.dll" | "xg_x.dll" | "xg.dll") {
                 crate::hle::xg::set_xbox_one_mode(true);
             }
             if matches!(key.as_str(), "d3d11_x.dll" | "vccorlib110.dll") {
