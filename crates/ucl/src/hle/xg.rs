@@ -71,6 +71,7 @@ pub fn exports_xb1() -> Vec<(&'static str, usize)> {
     vec![
         ("XGCreateTextureComputer", XGCreateTextureComputerXb1 as usize),
         ("XGComputeOptimalTileMode", XGComputeOptimalTileMode as usize),
+        ("XGComputeOptimalDepthStencilTileModes", XGComputeOptimalDepthStencilTileModes as usize),
         ("XGCreateTexture2DComputer", XGCreateTexture2DComputer as usize),
     ]
 }
@@ -568,6 +569,71 @@ fn vtbl_xb1() -> &'static [usize] {
     })
 }
 
+fn vtbl_era() -> &'static [usize] {
+    static V: OnceLock<&'static [usize]> = OnceLock::new();
+    V.get_or_init(|| {
+        let mut v = vec![
+            add_ref as usize,
+            release as usize,
+            get_resource_layout_era as usize,
+            get_size as usize,
+            get_alignment as usize,
+            get_mip_offset as usize,
+            get_texel_offset as usize,
+            not_implemented as usize,
+            copy_into as usize,
+            copy_from as usize,
+            get_resource_tiling as usize,
+        ];
+        for i in v.len()..12 {
+            let (stub, _) = crate::stubs::make_stub_info("xg_x.dll", &format!("XGTextureAddressComputerEra::#{i}"), E_NOTIMPL as u32 as u64);
+            v.push(stub);
+        }
+        Box::leak(v.into_boxed_slice())
+    })
+}
+
+/// Xbox One 2014 ERA (`xg_x.dll` `XGCreateTexture2DComputer`) `XG_RESOURCE_LAYOUT`:
+/// 0xD40 bytes (0x18 header + 4 planes * 0x348 + 8). Smaller than GDK XB1 (0x1740) and XSX (0x1B40),
+/// so writing `0x1740` or `0x1B40` overflows the caller's stack frame.
+const ERA_LAYOUT_BYTES: usize = 0xD40;
+const ERA_PLANE_BYTES: usize = 0x348;
+
+unsafe extern "system" fn get_resource_layout_era(p: *mut c_void, out: *mut u8) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    let t = tex(p);
+    let b = std::slice::from_raw_parts_mut(out, ERA_LAYOUT_BYTES);
+    b.fill(0);
+    let w32 = |buf: &mut [u8], o: usize, v: u32| buf[o..o + 4].copy_from_slice(&v.to_le_bytes());
+    let w64 = |buf: &mut [u8], o: usize, v: u64| buf[o..o + 8].copy_from_slice(&v.to_le_bytes());
+
+    w64(b, 0x00, t.size());
+    w64(b, 0x08, t.alignment());
+    w32(b, 0x10, t.mips);
+    w32(b, 0x14, t.planes.len().min(4) as u32);
+    for (pi, pl) in t.planes.iter().take(4).enumerate() {
+        let po = XB1_PLANE_OFFSET + pi * ERA_PLANE_BYTES;
+        w32(b, po, pl.usage);
+        w64(b, po + 0x10, pl.offset);
+        match &pl.kind {
+            PlaneKind::Surface(s) => {
+                w64(b, po + 0x08, s.size());
+                w64(b, po + 0x18, s.alignment());
+                w32(b, po + 0x20, s.bpe);
+            }
+            PlaneKind::Meta { bytes, align } => {
+                w64(b, po + 0x08, *bytes);
+                w64(b, po + 0x18, *align);
+            }
+            PlaneKind::Blank => {}
+        }
+    }
+    w32(b, ERA_LAYOUT_BYTES - 8, t.dimension);
+    S_OK
+}
+
 /// Xbox One (`xg_x.dll`) `XG_RESOURCE_LAYOUT`:
 /// 0x18 header + 4 planes * 0x5C8 (0x28 plane header + 15 mips * 0x60) + 8 = 0x1740 bytes.
 /// `Plane[0].MipLayout[m].OffsetBytes` is at `0x48 + m * 0x60`.
@@ -722,6 +788,7 @@ pub unsafe extern "system" fn XGComputeOptimalTileMode(
     _depth_or_array: u32,
     _sample_count: u32,
     bind_flags: u32,
+    _misc_flags: u32,
 ) -> u32 {
     if dim <= 2 {
         8 // XG_TILE_MODE_LINEAR
@@ -732,8 +799,30 @@ pub unsafe extern "system" fn XGComputeOptimalTileMode(
     }
 }
 
+/// Xbox One (`xg_x.dll`): 8-arg signature
+/// `HRESULT XGComputeOptimalDepthStencilTileModes(format, w, h, array, samples_or_esram, flags, out_depth, out_stencil)`.
+pub unsafe extern "system" fn XGComputeOptimalDepthStencilTileModes(
+    _format: u32,
+    _width: u32,
+    _height: u32,
+    _array_size: u32,
+    _sample_count: u32,
+    _flags: u32,
+    p_depth_tile_mode: *mut u32,
+    p_stencil_tile_mode: *mut u32,
+) -> HRESULT {
+    if !p_depth_tile_mode.is_null() {
+        *p_depth_tile_mode = 0; // XG_TILE_MODE_2D_THIN_DEPTH
+    }
+    if !p_stencil_tile_mode.is_null() {
+        *p_stencil_tile_mode = 0;
+    }
+    S_OK
+}
+
 /// Xbox One (`xg_x.dll`): `HRESULT XGCreateTexture2DComputer(const XG_TEXTURE2D_DESC*, XGTextureAddressComputer**)`.
-/// Translates `XG_TEXTURE2D_DESC` to a `D3D12_RESOURCE_DESC` and reuses `Texture::new`.
+/// Translates `XG_TEXTURE2D_DESC` to a `D3D12_RESOURCE_DESC` and reuses `Texture::new` with the
+/// 0xD40-byte ERA `XG_RESOURCE_LAYOUT` vtable (`vtbl_era`).
 pub unsafe extern "system" fn XGCreateTexture2DComputer(desc: *const u8, out: *mut *mut c_void) -> HRESULT {
     if desc.is_null() || out.is_null() {
         return E_POINTER;
@@ -741,8 +830,8 @@ pub unsafe extern "system" fn XGCreateTexture2DComputer(desc: *const u8, out: *m
     *out = std::ptr::null_mut();
     let raw = std::slice::from_raw_parts(desc, 0x3C);
     let u = |o: usize| u32::from_le_bytes(raw[o..o + 4].try_into().unwrap());
-    let width = u(0x00) as u64;
-    let height = u(0x04);
+    let width = u(0x00).max(1) as u64;
+    let height = u(0x04).max(1);
     let mips = u(0x08) as u16;
     let array = u(0x0C).max(1) as u16;
     let format = u(0x10);
@@ -750,14 +839,17 @@ pub unsafe extern "system" fn XGCreateTexture2DComputer(desc: *const u8, out: *m
     let bind_flags = u(0x20);
     let tile_mode = u(0x34);
 
+    // Texture::new only models samples == 1; scale width for MSAA ESRAM sizing queries.
+    let eff_width = (width * samples as u64).min(16384);
+
     let mut d12 = [0u8; 0x38];
     d12[0x00..0x04].copy_from_slice(&3u32.to_le_bytes()); // TEXTURE2D
-    d12[0x10..0x18].copy_from_slice(&width.to_le_bytes());
+    d12[0x10..0x18].copy_from_slice(&eff_width.to_le_bytes());
     d12[0x18..0x1C].copy_from_slice(&height.to_le_bytes());
     d12[0x1C..0x1E].copy_from_slice(&array.to_le_bytes());
     d12[0x1E..0x20].copy_from_slice(&mips.to_le_bytes());
     d12[0x20..0x24].copy_from_slice(&format.to_le_bytes());
-    d12[0x24..0x28].copy_from_slice(&samples.to_le_bytes());
+    d12[0x24..0x28].copy_from_slice(&1u32.to_le_bytes());
     let layout: u32 = if tile_mode == 8 { 1 } else { 0 };
     d12[0x2C..0x30].copy_from_slice(&layout.to_le_bytes());
     let mut flags: u32 = 0;
@@ -774,7 +866,7 @@ pub unsafe extern "system" fn XGCreateTexture2DComputer(desc: *const u8, out: *m
 
     match Texture::new(&d12) {
         Ok(tex) => {
-            *out = Box::into_raw(Box::new(Computer { vtbl: vtbl_xb1().as_ptr(), refs: AtomicU32::new(1), tex })) as *mut c_void;
+            *out = Box::into_raw(Box::new(Computer { vtbl: vtbl_era().as_ptr(), refs: AtomicU32::new(1), tex })) as *mut c_void;
             S_OK
         }
         Err(hr) => {

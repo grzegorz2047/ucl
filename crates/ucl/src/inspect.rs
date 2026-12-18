@@ -46,7 +46,11 @@ pub fn console_imports(path: &Path) -> Option<Vec<String>> {
         let console = key == crate::hle::KERNELX
             || reg
                 .hle_for(&key)
-                .map(|m| m.name == crate::hle::XGAMERUNTIME || m.name == crate::hle::D3D12X)
+                .map(|m| {
+                    m.name == crate::hle::XGAMERUNTIME
+                        || m.name == crate::hle::D3D12X
+                        || m.name == crate::hle::D3D11X
+                })
                 .unwrap_or(false);
         if console && !out.contains(&key) {
             out.push(key);

@@ -759,27 +759,35 @@ unsafe extern "system" fn cpp_exception_logger(info: *mut EXCEPTION_POINTERS) ->
     if rec.ExceptionCode as u32 == ILLEGAL_INSTRUCTION {
         return emulate_console_only(&mut *(*info).ContextRecord);
     }
-    // `UCL_TRACE_FAULTS=1`: access violations as they are raised (the first 32), before the
+    // `UCL_TRACE_FAULTS=1`: non-C++ exceptions as they are raised (the first 64), before the
     // title's handlers – a title whose own crash filter ends the process leaves no other trace
-    if rec.ExceptionCode as u32 == 0xC000_0005 && rec.NumberParameters >= 2 {
+    if rec.ExceptionCode != THREAD_NAME && rec.ExceptionCode != CPP {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         static N: AtomicUsize = AtomicUsize::new(0);
-        if *ON.get_or_init(|| std::env::var_os("UCL_TRACE_FAULTS").is_some()) && N.fetch_add(1, Ordering::Relaxed) < 32 {
+        if *ON.get_or_init(|| std::env::var_os("UCL_TRACE_FAULTS").is_some()) && N.fetch_add(1, Ordering::Relaxed) < 64 {
             let c = &*(*info).ContextRecord;
-            let op = match rec.ExceptionInformation[0] {
-                0 => "read",
-                1 => "write",
-                8 => "execute",
-                _ => "?",
+            let code = rec.ExceptionCode as u32;
+            let detail = if code == 0xC000_0005 && rec.NumberParameters >= 2 {
+                let op = match rec.ExceptionInformation[0] {
+                    0 => "read",
+                    1 => "write",
+                    8 => "execute",
+                    _ => "?",
+                };
+                format!(" ({op} at {:#x})", rec.ExceptionInformation[1])
+            } else if rec.NumberParameters >= 1 {
+                format!(" (p0={:#x})", rec.ExceptionInformation[0])
+            } else {
+                String::new()
             };
             crate::xlog_warn!(
-                "access violation ({op} at {:#x}) in {}; rax={:#x} rcx={:#x} rdx={:#x} r8={:#x}; on the stack: {}",
-                rec.ExceptionInformation[1],
+                "first-chance exception {code:#010x}{detail} in {}; rax={:#x} rcx={:#x} rdx={:#x} r8={:#x} rsp={:#x}; on the stack: {}",
                 modules::describe_address(rec.ExceptionAddress as usize),
                 c.Rax,
                 c.Rcx,
                 c.Rdx,
                 c.R8,
+                c.Rsp,
                 stack_callers(c.Rsp as usize)
             );
         }

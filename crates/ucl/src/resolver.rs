@@ -230,8 +230,11 @@ fn resolve_inner_opt(key: &str, what: &ImportName, depth: u32, allow_stub: bool)
             }
         }
         Some(Route::Hle(i)) => {
-            if matches!(key, "d3d12_x.dll" | "xg_x.dll") {
+            if matches!(key, "d3d12_x.dll" | "d3d11_x.dll" | "xg_x.dll") {
                 crate::hle::xg::set_xbox_one_mode(true);
+            }
+            if matches!(key, "d3d11_x.dll" | "vccorlib110.dll") {
+                crate::hle::era_winrt::set_era_mode(true);
             }
             let m = &reg.modules[*i];
             let fallback = (m.name != key).then_some(m.name);
@@ -408,8 +411,11 @@ pub fn load_library(name: &str) -> Option<usize> {
     let reg = registry();
     match reg.route(&key) {
         Some(Route::Hle(i)) => {
-            if matches!(key.as_str(), "d3d12_x.dll" | "xg_x.dll") {
+            if matches!(key.as_str(), "d3d12_x.dll" | "d3d11_x.dll" | "xg_x.dll") {
                 crate::hle::xg::set_xbox_one_mode(true);
+            }
+            if matches!(key.as_str(), "d3d11_x.dll" | "vccorlib110.dll") {
+                crate::hle::era_winrt::set_era_mode(true);
             }
             let m = &reg.modules[*i];
             if m.aliases_are_system() && key != m.name {
