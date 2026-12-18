@@ -9,7 +9,7 @@ use super::{
     record_dispatch_chain_slabs, record_indirect_slicer, record_indirect_slicer_bound,
     record_indirect_slicer_count_with, record_indirect_slicer_with, ChainSlabBinding,
     CHAIN_COMMAND_BYTES, CHAIN_COUNT_TAIL_BYTES, CHAIN_DISPATCH_AT, CHAIN_R0_COUNT_OFFSET,
-    CHAIN_TAIL_DISPATCH_BYTES, CHAIN_WHOLE_COUNT_OFFSET,
+    CHAIN_ROUND_COUNT_AT, CHAIN_TAIL_DISPATCH_BYTES, CHAIN_WHOLE_COUNT_OFFSET,
 };
 use windows::core::Interface;
 use windows::Win32::Foundation::E_NOINTERFACE;
@@ -87,6 +87,7 @@ fn indirect_whole_arguments_follow_aligned_piece_commands() {
         assert_eq!(tail, u64::from(rounds * CHAIN_COMMAND_BYTES));
         assert_eq!(tail % 256, 0);
         assert_eq!(CHAIN_DISPATCH_AT, 32);
+        assert_eq!(CHAIN_ROUND_COUNT_AT, 48);
     }
 }
 
@@ -115,6 +116,14 @@ fn slabs_cover_a_dispatch_once_within_their_size() {
 
 #[test]
 fn indirect_slicer_stats_hlsl_compiles_to_valid_dxil() {
+    for src in [
+        super::INDIRECT_SLICER,
+        super::INDIRECT_SLICER_STATS,
+        super::INDIRECT_SLICER_COUNT,
+        super::INDIRECT_SLICER_COUNT_STATS,
+    ] {
+        assert!(src.contains("cmds.Store(at + 48, all(n != 0) ? 1u : 0u);"));
+    }
     if super::dxc::location().is_err() {
         crate::gpu::recomp::runner::skip_test("no DXC");
         return;
@@ -478,8 +487,8 @@ fn record_dispatch_chain_indirect_omits_only_leading_barrier() {
             max: 1,
             cmds: cmds_raw as usize,
             offset,
-            count_buf: 0,
-            count_off: 0,
+            count_buf: cmds_raw as usize,
+            count_off: offset + CHAIN_ROUND_COUNT_AT,
         };
 
         record_dispatch_chain_indirect(list, sig, cmds, 2, scratch, [p0, p1, p2], |piece| {
@@ -1077,6 +1086,28 @@ fn whole_and_split_chain_produce_bit_identical_uav_outputs() {
                 "loop indirect slicer+chain (most={most}) vs whole"
             );
         }
+        // Per-round GPU count buffer (`CHAIN_ROUND_COUNT_AT`):
+        // 1. Trailing inactive rounds (`rounds > used`) are skipped without corrupting output.
+        assert_eq!(
+            runner::dispatch_split_indirect_with_rounds(&loop_chain, loop_groups, &loop_initial, 3, 8).unwrap(),
+            loop_whole_out,
+            "loop indirect slicer+chain with trailing inactive rounds (used=2, rounds=8)"
+        );
+        // 2. Zero-grid inputs skip every round on the GPU and leave UAV memory untouched.
+        for zero_grid in [[0, 2, 1], [3, 0, 1], [3, 2, 0]] {
+            assert_eq!(
+                runner::dispatch_split_indirect_with_rounds(&loop_chain, zero_grid, &loop_initial, 3, 4).unwrap(),
+                loop_initial,
+                "loop indirect zero_grid={zero_grid:?} must skip every round via count buffer"
+            );
+        }
+        // 3. Partial-overflow inputs (`needed > rounds`) mark all piece rounds inactive (`count=0`)
+        //    so the piece chain alone leaves UAV memory untouched (whole-tail handles the grid).
+        assert_eq!(
+            runner::dispatch_split_indirect_with_rounds(&loop_chain, loop_groups, &loop_initial, 1, 2).unwrap(),
+            loop_initial,
+            "loop indirect partial overflow (needed=6 > rounds=2) must skip all piece rounds"
+        );
     }
 
     // Program B: divergent early-exit, forward skip across intermediate piece, and 3D grid.

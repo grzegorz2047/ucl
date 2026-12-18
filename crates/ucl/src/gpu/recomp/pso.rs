@@ -2958,12 +2958,19 @@ pub(crate) unsafe fn record_dispatch_chain<'a>(
 }
 
 /// One round of an indirect chain (written by `INDIRECT_SLICER`): the eight words a direct
-/// dispatch sets as its root constants, then its Dispatch arguments, shared by every piece in
-/// that round (`chain_command_signature`).
+/// dispatch sets as its root constants, then its Dispatch arguments, then a 4-byte GPU
+/// `ExecuteIndirect` count (`1` for active rounds, `0` for empty/skipped rounds), shared by every
+/// piece in that round (`chain_command_signature`).
 pub(crate) const CHAIN_COMMAND_BYTES: u32 = 256;
 pub(crate) const CHAIN_DISPATCH_AT: u64 = 32;
-// (`chain_command_signature` reads the Dispatch arguments right after its eight root constants)
+pub(crate) const CHAIN_ROUND_COUNT_AT: u64 = 48;
+// (`chain_command_signature` reads the Dispatch arguments right after its eight root constants;
+// `CHAIN_ROUND_COUNT_AT` sits in the 4-byte-aligned padding past the 12-byte dispatch arguments
+// inside the same 256-byte round slot)
 const _: () = assert!(CHAIN_DISPATCH_AT == 8 * 4);
+const _: () = assert!(CHAIN_ROUND_COUNT_AT >= CHAIN_DISPATCH_AT + 12);
+const _: () = assert!(CHAIN_ROUND_COUNT_AT % 4 == 0);
+const _: () = assert!(CHAIN_ROUND_COUNT_AT + 4 <= CHAIN_COMMAND_BYTES as u64);
 
 /// The command signature of a chain piece's indirect dispatch under the chain root signature
 /// `rs` (`dispatch_chain_root_signature`): a round's eight words go to the root constants a
@@ -3016,6 +3023,7 @@ void put(uint r, uint3 n, uint3 o) {
     cmds.Store4(at, uint4(n, 0));
     cmds.Store4(at + 16, uint4(o, 0));
     cmds.Store3(at + 32, n);
+    cmds.Store(at + 48, all(n != 0) ? 1u : 0u);
 }
 [RootSignature(RS)]
 [numthreads(1, 1, 1)]
@@ -3054,6 +3062,7 @@ void put(uint r, uint3 n, uint3 o) {
     cmds.Store4(at, uint4(n, 0));
     cmds.Store4(at + 16, uint4(o, 0));
     cmds.Store3(at + 32, n);
+    cmds.Store(at + 48, all(n != 0) ? 1u : 0u);
 }
 [RootSignature(RS)]
 [numthreads(1, 1, 1)]
@@ -3113,6 +3122,7 @@ void put(uint r, uint3 n, uint3 o) {
     cmds.Store4(at, uint4(n, 0));
     cmds.Store4(at + 16, uint4(o, 0));
     cmds.Store3(at + 32, n);
+    cmds.Store(at + 48, all(n != 0) ? 1u : 0u);
 }
 [RootSignature(RS)]
 [numthreads(1, 1, 1)]
@@ -3155,6 +3165,7 @@ void put(uint r, uint3 n, uint3 o) {
     cmds.Store4(at, uint4(n, 0));
     cmds.Store4(at + 16, uint4(o, 0));
     cmds.Store3(at + 32, n);
+    cmds.Store(at + 48, all(n != 0) ? 1u : 0u);
 }
 [RootSignature(RS)]
 [numthreads(1, 1, 1)]
@@ -3390,12 +3401,16 @@ pub(crate) unsafe fn restore_indirect_commands(list: &ID3D12GraphicsCommandList,
 }
 
 /// The pieces of a chain for the `rounds` the slicer wrote into `commands`, under the chain root
-/// signature: `sig` is its `chain_command_signature`. Assumes `record_indirect_slicer` ran
-/// immediately prior (its leading `UAV(NULL)` barrier already drains any earlier writes to
-/// `scratch` and title UAVs, so `(r == 0, piece == 0)` needs no extra UAV barrier). Emits a
-/// trailing `UAV(NULL)` barrier after the final piece when at least one `ExecuteIndirect` was
-/// recorded, preventing RAW hazards when `used == rounds` (no trailing empty rounds to flush
-/// the last piece's writes before `restore_indirect_commands` and subsequent title consumers).
+/// signature: `sig` is its `chain_command_signature`. Each piece `ExecuteIndirect` passes
+/// `commands` at `offset + CHAIN_ROUND_COUNT_AT` as `pCountBuffer` (`1` for active rounds, `0`
+/// for trailing empty, zero-grid, or partial-overflow rounds) so inactive rounds skip dispatch
+/// launch on the GPU front-end with zero extra command-buffer bytes. Assumes
+/// `record_indirect_slicer` ran immediately prior (its leading `UAV(NULL)` barrier already drains
+/// any earlier writes to `scratch` and title UAVs, so `(r == 0, piece == 0)` needs no extra UAV
+/// barrier). Emits a trailing `UAV(NULL)` barrier after the final piece when at least one
+/// `ExecuteIndirect` was recorded, preventing RAW hazards when `used == rounds` (no trailing empty
+/// rounds to flush the last piece's writes before `restore_indirect_commands` and subsequent title
+/// consumers).
 pub(crate) unsafe fn record_dispatch_chain_indirect<'a>(
     list: &ID3D12GraphicsCommandList, sig: &ID3D12CommandSignature, commands: &ID3D12Resource, rounds: u32,
     scratch: &ID3D12Resource, pieces: impl IntoIterator<Item = &'a ID3D12PipelineState> + Clone,
@@ -3405,12 +3420,13 @@ pub(crate) unsafe fn record_dispatch_chain_indirect<'a>(
     let mut emitted_indirect = false;
     for r in 0..rounds {
         let offset = u64::from(r) * u64::from(CHAIN_COMMAND_BYTES);
+        let count_offset = offset + CHAIN_ROUND_COUNT_AT;
         for (i, piece) in pieces.clone().into_iter().enumerate() {
             if r != 0 || i != 0 {
                 split_chain_inter_piece_barrier(list);
             }
             bind_pipeline(piece);
-            list.ExecuteIndirect(sig, 1, commands, offset, None::<&ID3D12Resource>, 0);
+            list.ExecuteIndirect(sig, 1, commands, offset, commands, count_offset);
             emitted_indirect = true;
         }
     }

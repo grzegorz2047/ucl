@@ -2101,7 +2101,16 @@ pub(crate) fn dispatch_split_by(
 pub(crate) fn dispatch_split_indirect_by(
     chain: &crate::gpu::dxil::kernel::DispatchChain, groups: [u32; 3], mem: &[u32], most: u64,
 ) -> Result<Vec<u32>, String> {
-    dispatch_split_forms(chain, groups, &[], mem, most, 1, false, true).map(|(m, _)| m)
+    dispatch_split_forms(chain, groups, &[], mem, most, 1, false, Some(0)).map(|(m, _)| m)
+}
+
+/// `dispatch_split_indirect_by` with an explicit slicer `rounds` count, allowing tests to exercise
+/// trailing inactive rounds (`rounds > used`), `zero_grid` inputs, and `partial` overflow rounds.
+#[cfg(test)]
+pub(crate) fn dispatch_split_indirect_with_rounds(
+    chain: &crate::gpu::dxil::kernel::DispatchChain, groups: [u32; 3], mem: &[u32], most: u64, rounds: u32,
+) -> Result<Vec<u32>, String> {
+    dispatch_split_forms(chain, groups, &[], mem, most, 1, false, Some(rounds)).map(|(m, _)| m)
 }
 
 #[cfg(test)]
@@ -2109,14 +2118,14 @@ pub(crate) fn dispatch_split_samples(
     chain: &crate::gpu::dxil::kernel::DispatchChain, groups: [u32; 3], sgprs: &[u32], mem: &[u32],
     most: u64, reps: usize, timed: bool,
 ) -> Result<(Vec<u32>, Vec<f64>), String> {
-    dispatch_split_forms(chain, groups, sgprs, mem, most, reps, timed, false)
+    dispatch_split_forms(chain, groups, sgprs, mem, most, reps, timed, None)
 }
 
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn dispatch_split_forms(
     chain: &crate::gpu::dxil::kernel::DispatchChain, groups: [u32; 3], sgprs: &[u32], mem: &[u32],
-    most: u64, reps: usize, timed: bool, indirect: bool,
+    most: u64, reps: usize, timed: bool, indirect_rounds: Option<u32>,
 ) -> Result<(Vec<u32>, Vec<f64>), String> {
     let mut g = GPU.lock().unwrap();
     let gpu = g.get_or_insert_with(init).as_mut().map_err(|e| e.clone())?;
@@ -2129,7 +2138,7 @@ fn dispatch_split_forms(
         }).map_err(e)
     }).collect::<Result<_,_>>()?;
     dispatch_with(&gpu.dev, &gpu.queue, &gpu.fence, &mut gpu.value, &pieces[0], &rs, groups, sgprs, mem, reps, timed,
-                  Some((&pieces, chain.dwords_per_group, most, indirect)))
+                  Some((&pieces, chain.dwords_per_group, most, indirect_rounds)))
 }
 
 /// `dispatch` run `reps` times in one command list (a UAV barrier between them, memory not
@@ -2184,7 +2193,7 @@ pub(crate) fn profile_buffer_forms(
                 let i = variant - 1;
                 let words = chains[i].dwords_per_group;
                 let most = (budget / (u64::from(words) * 4)).max(1);
-                (&pieces[i][0], &rs, Some((pieces[i].as_slice(), words, most, false)))
+                (&pieces[i][0], &rs, Some((pieces[i].as_slice(), words, most, None)))
             };
             let (out, times) = dispatch_with(&gpu.dev, &gpu.queue, &gpu.fence, &mut gpu.value, pso, signature,
                 groups, sgprs, mem, 12, true, chain)?;
@@ -2225,8 +2234,8 @@ fn dispatch_with(
     mem: &[u32],
     reps: usize,
     timed: bool,
-    // (pieces, scratch words per group, groups at once, dispatched indirectly)
-    chain: Option<(&[ID3D12PipelineState], u32, u64, bool)>,
+    // (pieces, scratch words per group, groups at once, indirect rounds: Some(0)=auto, Some(r)=explicit)
+    chain: Option<(&[ID3D12PipelineState], u32, u64, Option<u32>)>,
 ) -> Result<(Vec<u32>, Vec<f64>), String> {
     dispatch_with_views(dev, queue, fence, value, pso, rs, groups, sgprs, mem, reps, timed, chain, &[])
 }
@@ -2244,8 +2253,8 @@ fn dispatch_with_views(
     mem: &[u32],
     reps: usize,
     timed: bool,
-    // (pieces, scratch words per group, groups at once, dispatched indirectly)
-    chain: Option<(&[ID3D12PipelineState], u32, u64, bool)>,
+    // (pieces, scratch words per group, groups at once, indirect rounds: Some(0)=auto, Some(r)=explicit)
+    chain: Option<(&[ID3D12PipelineState], u32, u64, Option<u32>)>,
     textures: &[TestTexture],
 ) -> Result<(Vec<u32>, Vec<f64>), String> {
     let mut io = sgprs.to_vec();
@@ -2315,10 +2324,14 @@ fn dispatch_with_views(
         };
         bind_root();
         // an indirect chain: the groups in an argument buffer, the slicer's commands (a round for
-        // each slab) and the pieces' command signature
+        // each slab, or an explicit `rounds` count) and the pieces' command signature
         let indirect = match chain {
-            Some((_, _, most, true)) => {
-                let rounds = super::pso::dispatch_slabs(groups, most).len() as u32;
+            Some((_, _, most, Some(explicit_rounds))) => {
+                let rounds = if explicit_rounds == 0 {
+                    super::pso::dispatch_slabs(groups, most).len() as u32
+                } else {
+                    explicit_rounds
+                };
                 let args = buffer(dev, 12, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, false)?;
                 let mut a = std::ptr::null_mut();
                 args.Map(0, None, Some(&mut a)).map_err(e)?;
@@ -2330,8 +2343,8 @@ fn dispatch_with_views(
             _ => None,
         };
         let scratch = chain.map(|(_, words, most, _)| {
-            let first = super::pso::dispatch_slabs(groups, most)[0].1;
-            let bytes = first.iter().fold(4 * u64::from(words), |n, &g| n * u64::from(g));
+            let first = super::pso::dispatch_slabs(groups, most).first().map_or([1, 1, 1], |s| s.1);
+            let bytes = first.iter().fold(4 * u64::from(words), |n, &g| n * u64::from(g)).max(4);
             buffer(dev, bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true)
         }).transpose()?;
         // `reps` dispatches, each between two timestamps when `timed`

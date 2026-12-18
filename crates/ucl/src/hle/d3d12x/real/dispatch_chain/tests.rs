@@ -2895,8 +2895,12 @@ fn execute_indirect_r1_whole_tail_counts_only_when_whole_is_ready() {
                 "pending whole must record rounds * P piece EIs"
             );
             assert!(
-                pending_eis.iter().all(|e| e.count_buf == 0 && e.count_off == 0),
-                "pending whole fallback must not pass a count buffer"
+                pending_eis.iter().all(|e| {
+                    e.count_buf != 0
+                        && e.count_buf == e.cmds
+                        && e.count_off == e.arg_off + pso::CHAIN_ROUND_COUNT_AT
+                }),
+                "pending whole fallback must use per-round count buffer at arg_off + CHAIN_ROUND_COUNT_AT (not r1-whole-tail)"
             );
             spy.uav_null_barriers.store(0, Ordering::Relaxed);
             spy.other_uav_barriers.store(0, Ordering::Relaxed);
@@ -2998,9 +3002,18 @@ fn execute_indirect_r1_whole_tail_counts_only_when_whole_is_ready() {
                     1 + std_rounds as usize * 2,
                     "kill switch =0 with ready whole must record 1 whole-tail + rounds * P piece EIs"
                 );
+                assert_eq!(
+                    (off_eis[0].arg_off, off_eis[0].count_buf, off_eis[0].count_off),
+                    (pso::chain_tail_offset(std_rounds), 0, 0),
+                    "kill switch =0 whole-tail EI must keep NULL count buffer at chain_tail_offset"
+                );
                 assert!(
-                    off_eis.iter().all(|e| e.count_buf == 0 && e.count_off == 0),
-                    "kill switch =0 must not pass a count buffer"
+                    off_eis[1..].iter().all(|e| {
+                        e.count_buf != 0
+                            && e.count_buf == e.cmds
+                            && e.count_off == e.arg_off + pso::CHAIN_ROUND_COUNT_AT
+                    }),
+                    "kill switch =0 piece EIs must use per-round count buffer at arg_off + CHAIN_ROUND_COUNT_AT"
                 );
             }
 

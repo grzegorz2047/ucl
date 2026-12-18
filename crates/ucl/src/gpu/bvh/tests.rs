@@ -502,12 +502,13 @@ fn walk_records_unreadable_tiles_separately_from_reachable_tiles() {
 }
 
 /// Helper: build a valid dehydrated `0x81020006` compressed BLAS header with exact byte size
-/// `(nodes_64b + 1) * 64`.
+/// `(nodes_64b + 1) * 64`. `h52` is header-relative (`leaf_start = 64 + h52`), while `w40`
+/// (`off_hier`) is absolute (`64 + h52 + num_leaves * 64`).
 fn make_compressed_blas(total_bytes: usize, h52: u32, num_leaves: u32, root: u32) -> Vec<u8> {
     assert!(total_bytes >= 128 && total_bytes % 64 == 0);
     let mut data = vec![0u8; total_bytes];
     let nodes_64b = (total_bytes / 64 - 1) as u32;
-    let off_hier = h52 + num_leaves * 64;
+    let off_hier = COMPRESSED_HEADER_BYTES as u32 + h52 + num_leaves * 64;
     let h56 = (64i32 - (num_leaves as i32) * 4) as u32;
     put(&mut data, 0, &[0x8102_0006, nodes_64b]);
     put(&mut data, 12, &[num_leaves]);
@@ -529,7 +530,7 @@ fn compressed_blas_valid_header_and_o_n_tiles_walk() {
     let mut blas = make_compressed_blas(TOTAL, h52, num_leaves, root);
     // Fill interior with dehydrated chunk descriptors (0x0400_0000 / 0x0200_0000) that would
     // look like +512 MiB child offsets if a node walk were mistakenly attempted.
-    for off in (h52 as usize..TOTAL).step_by(64) {
+    for off in (COMPRESSED_HEADER_BYTES + h52 as usize..TOTAL).step_by(64) {
         put(&mut blas, off, &[0x0400_0000, 0x0200_0000, 0x0400_0000, 0x0200_0000]);
     }
     assert_eq!(compressed_blas_bytes(&blas), Some(TOTAL as u64));
@@ -552,7 +553,7 @@ fn compressed_blas_valid_header_and_o_n_tiles_walk() {
     let b = &s.bottoms[0];
     assert_eq!(b.nodes, (TOTAL / 64 - 1) as u64);
     assert_eq!(b.span, (BLAS_AT, BLAS_AT + TOTAL as u64));
-    assert_eq!(b.parents, Some((BLAS_AT + 64, BLAS_AT + h52 as u64)));
+    assert_eq!(b.parents, Some((BLAS_AT + 64, BLAS_AT + 64 + h52 as u64)));
     assert_eq!(b.tiles, tiles_of(BLAS_AT, TOTAL as u64));
     assert!(b.unreadable_tiles.is_empty());
 
@@ -593,17 +594,22 @@ fn compressed_blas_corrupted_header_falls_back_to_normal_walk() {
         put(&mut d, 4, &[0]);
         assert_eq!(compressed_blas_bytes(&d), None);
     }
-    // off_leaves < 64 rejected.
+    // Header-relative w52 < 64 (e.g. w52 == 0) is legal when 64 + w52 + num_leaves*64 == off_hier.
     {
-        let mut d = valid.clone();
-        put(&mut d, 52, &[32]);
-        assert_eq!(compressed_blas_bytes(&d), None);
+        let zero_rel = make_compressed_blas(4096, 0, 16, ((4096 - 128) / 8) as u32 | BOX32);
+        assert_eq!(compressed_blas_bytes_checked(&zero_rel), Ok(4096));
     }
-    // off_hier mismatch (off_leaves + num_leaves * 64 != off_hier) rejected.
+    // Absolute leaf_start (64 + w52) > total_bytes rejected with off_leaves_oob.
     {
         let mut d = valid.clone();
-        put(&mut d, 40, &[0x100 + 17 * 64]);
-        assert_eq!(compressed_blas_bytes(&d), None);
+        put(&mut d, 52, &[4096]);
+        assert_eq!(compressed_blas_bytes_checked(&d), Err("off_leaves_oob"));
+    }
+    // off_hier mismatch (including the legacy absolute w52 + num_leaves * 64 without +64) rejected.
+    {
+        let mut d = valid.clone();
+        put(&mut d, 40, &[0x100 + 16 * 64]);
+        assert_eq!(compressed_blas_bytes_checked(&d), Err("off_hier_mismatch"));
     }
     // root offset out of [64, total_bytes - 64] rejected.
     {
@@ -642,7 +648,7 @@ fn compressed_blas_compact_128_bytes_does_not_read_past_128b() {
     // 256-byte aligned (as encoded in TLAS instance word @60 = addr >> 8); only 128 B mapped.
     const BLAS_AT: u64 = 0x14_0030_FF00;
     let root = (64 / 8) as u32; // triangle leaf at offset 64
-    let blas = make_compressed_blas(128, 64, 1, root);
+    let blas = make_compressed_blas(128, 0, 1, root);
     assert_eq!(compressed_blas_bytes(&blas), Some(128));
 
     let inst = Instance {
@@ -662,7 +668,7 @@ fn compressed_blas_compact_128_bytes_does_not_read_past_128b() {
     let b = &s.bottoms[0];
     assert_eq!(b.nodes, 1);
     assert_eq!(b.span, (BLAS_AT, BLAS_AT + 128));
-    assert_eq!(b.parents, None, "h52 == 64 has no parent table");
+    assert_eq!(b.parents, None, "h52 == 0 has no parent table");
     assert_eq!(b.tiles, vec![(BLAS_AT & !(WALK_TILE - 1), WALK_TILE)]);
     assert!(b.unreadable_tiles.is_empty());
 }

@@ -35,6 +35,8 @@ pub const INVALID: u32 = u32::MAX;
 pub const HEADER_BYTES: usize = 256;
 /// Compact header size (128 B) used by single-root structures with `h52 == 0x80` and root at `+0x80`.
 const COMPACT_HEADER_BYTES: usize = 128;
+/// Dehydrated/compressed (`0x81020006` family) BLAS header size (64 B = `0x40`).
+const COMPRESSED_HEADER_BYTES: usize = 64;
 /// header dword holding the root node id
 pub const ROOT_AT: usize = 0x30;
 const BOX_BYTES: usize = 128;
@@ -103,8 +105,15 @@ pub struct CompressedHdrReject {
 /// Validates a compressed (dehydrated) bottom-level acceleration structure header (`0x81020006`
 /// family: version 6, bit 24 compressed, bit 31 BLAS) and returns its exact total byte size
 /// `(totalSizeIn64BNodes + 1) * 64`, or a static rejection reason identifying the failing check.
+///
+/// Offset convention asymmetry observed across real hardware headers:
+/// - `w52` (`off_leaves`) is **header-relative** (measured from the end of the 64-byte header at
+///   `+0x40`), so the leaf array starts at absolute byte offset `leaf_start = 64 + w52` (allowing
+///   `w52 < 64`, e.g. `w52 == 0` when no parent table precedes the leaves).
+/// - `w40` (`off_hier`) is **absolute** from byte 0 of the BLAS, satisfying
+///   `w40 == (64 + w52) + w12 * 64 <= total_bytes`.
 pub fn compressed_blas_bytes_checked(hdr: &[u8]) -> Result<u64, &'static str> {
-    if hdr.len() < 64 {
+    if hdr.len() < COMPRESSED_HEADER_BYTES {
         return Err("short_header");
     }
     if (word(hdr, 0) & 0x8100_FFFF) != 0x8100_0006 {
@@ -117,8 +126,10 @@ pub fn compressed_blas_bytes_checked(hdr: &[u8]) -> Result<u64, &'static str> {
     if !(128..=WALK_SPAN).contains(&total_bytes) {
         return Err("total_bytes_oob");
     }
-    let off_leaves = word(hdr, 52) as u64;
-    if !(64..=total_bytes).contains(&off_leaves) {
+    let leaf_start = (word(hdr, 52) as u64)
+        .checked_add(COMPRESSED_HEADER_BYTES as u64)
+        .ok_or("off_leaves_oob")?;
+    if leaf_start > total_bytes {
         return Err("off_leaves_oob");
     }
     let num_leaves = word(hdr, 12) as u64;
@@ -127,13 +138,13 @@ pub fn compressed_blas_bytes_checked(hdr: &[u8]) -> Result<u64, &'static str> {
     if off_hier > total_bytes {
         return Err("off_hier_oob");
     }
-    if off_leaves.checked_add(leaf_bytes) != Some(off_hier) {
+    if leaf_start.checked_add(leaf_bytes) != Some(off_hier) {
         return Err("off_hier_mismatch");
     }
     let root = word(hdr, ROOT_AT);
     if root != INVALID {
         let root_off = node_at(root) as u64;
-        if !(64..=total_bytes - 64).contains(&root_off) {
+        if !(COMPRESSED_HEADER_BYTES as u64..=total_bytes - 64).contains(&root_off) {
             return Err("root_off_oob");
         }
     }
@@ -1217,7 +1228,10 @@ fn walk(
                 r.nodes = (word(&hdr, 4) as u64).max(1);
                 mem.nodes += 1;
                 r.span = (base, end);
-                r.parents = (h52 > 64).then_some((base + 64, base + h52 as u64));
+                r.parents = (h52 > 0).then_some((
+                    base + COMPRESSED_HEADER_BYTES as u64,
+                    base + COMPRESSED_HEADER_BYTES as u64 + h52 as u64,
+                ));
                 r.tiles = coalesce_tiles(tiles);
                 r.unreadable_tiles = coalesce_tiles(unreadable);
                 return r;
@@ -2037,9 +2051,10 @@ mod walk_hardening_tests {
 
         let blas_root = (HEADER_BYTES / 8) as u32 | BOX32;
         let mut blas0 = vec![0u8; WALK_TILE as usize];
-        // Compressed header failing `off_hier_mismatch` (w4=0x7ff, w12=39, w40=0xb00, w52=0x100, w56=0x40).
+        // Compressed header failing `off_hier_mismatch`: expected w40 = 0x40 + 0x100 + 39*64 = 0xb00,
+        // but intentionally corrupted to 0xac0 (missing the +0x40 header base).
         put(&mut blas0, 0, &[COMPRESSED_W0, 0x7ff, 0, 39]);
-        put(&mut blas0, 40, &[0xb00]);
+        put(&mut blas0, 40, &[0xac0]);
         put(&mut blas0, ROOT_AT, &[blas_root]);
         put(&mut blas0, 52, &[0x100, 0x40]);
         put(&mut blas0, HEADER_BYTES, &[FAR_MARKER, INVALID, INVALID, INVALID]);
@@ -2088,11 +2103,71 @@ mod walk_hardening_tests {
         assert_eq!(rej.w0, COMPRESSED_W0);
         assert_eq!(rej.w4, 0x7ff);
         assert_eq!(rej.w12, 39);
-        assert_eq!(rej.w40, 0xb00);
+        assert_eq!(rej.w40, 0xac0);
         assert_eq!(rej.w48, blas_root);
         assert_eq!(rej.w52, 0x100);
         assert_eq!(rej.w56, 0x40);
         assert_eq!(s.bottoms[0].tiles, vec![(blas_tile, WALK_TILE)]);
+        assert!(s.bottoms[0].unreadable_tiles.is_empty());
+    }
+
+    #[test]
+    fn compressed_blas_accepts_multiple_real_header_shapes_and_walks_o_n_tiles() {
+        const COMPRESSED_W0: u32 = 0x8102_0006;
+        // Multiple distinct real hardware `0x81020006` header shapes spanning small (1 KiB),
+        // medium (3 KiB / 128 KiB), and large (768 KiB) BLASes with positive and negative w56.
+        let shapes: &[(u32, u32, u32, u32, u32, u32, u64)] = &[
+            // (w4, w12, w40, w48, w52, w56, expected_total_bytes)
+            (0x000f, 0x0009, 0x00300, 0x00074, 0x0080, 0x0000_0040, 0x00400),
+            (0x002e, 0x001b, 0x00800, 0x0016c, 0x0100, 0x0000_0040, 0x00bc0),
+            (0x07ff, 39,     0x00b00, ((HEADER_BYTES / 8) as u32) | BOX32, 0x0100, 0x0000_0040, 0x20000),
+            (0x3005, 0x1b45, 0x72000, 0x1801c, 0x4e80, 0xffff_9340, 0xc0180),
+        ];
+        for &(w4, w12, w40, w48, w52, w56, expected) in shapes {
+            let mut hdr = [0u8; COMPRESSED_HEADER_BYTES];
+            put(&mut hdr, 0, &[COMPRESSED_W0, w4, 0, w12]);
+            put(&mut hdr, 40, &[w40]);
+            put(&mut hdr, ROOT_AT, &[w48]);
+            put(&mut hdr, 52, &[w52, w56]);
+            assert_eq!(
+                compressed_blas_bytes_checked(&hdr),
+                Ok(expected),
+                "real compressed BLAS shape w4={w4:#x} w12={w12:#x} w40={w40:#x} w52={w52:#x} must pass"
+            );
+        }
+
+        // End-to-end walk on the 128 KiB real shape (w4=0x7ff, w12=39, w40=0xb00, w52=0x100)
+        // with a bogus +512 MiB far marker in the payload: must walk cleanly across its 2 tiles
+        // with zero cuts, zero compressed_reject, and zero far-tile reads.
+        const TOP_VA: u64 = 0x26_0000_0000;
+        const BLAS_VA: u64 = 0x14_042b_0000;
+        const FAR_OFF: u64 = 0x2000_0000;
+        const FAR_MARKER: u32 = (FAR_OFF / 8) as u32;
+        let blas_root = (HEADER_BYTES / 8) as u32 | BOX32;
+        let mut blas = vec![0u8; 0x20000];
+        put(&mut blas, 0, &[COMPRESSED_W0, 0x7ff, 0, 39]);
+        put(&mut blas, 40, &[0xb00]);
+        put(&mut blas, ROOT_AT, &[blas_root]);
+        put(&mut blas, 52, &[0x100, 0x40]);
+        put(&mut blas, HEADER_BYTES, &[FAR_MARKER, INVALID, INVALID, INVALID]);
+
+        let mut tlas = vec![0u8; WALK_TILE as usize];
+        let top_root = (HEADER_BYTES / 8) as u32 | BOX32;
+        let inst_off = HEADER_BYTES + BOX_BYTES;
+        let inst_id = (inst_off / 8) as u32 | INSTANCE;
+        put(&mut tlas, ROOT_AT, &[top_root]);
+        put(&mut tlas, HEADER_BYTES, &[inst_id, INVALID, INVALID, INVALID]);
+        put(&mut tlas, inst_off + 56, &[blas_root, (BLAS_VA >> 8) as u32]);
+
+        let regions = vec![(TOP_VA, tlas), (BLAS_VA, blas)];
+        let mut inner = read_regions(&regions);
+        let s = walk_scene(&mut inner, TOP_VA, &Limits::default(), &mut |_| true);
+        assert_eq!(s.cut, None);
+        assert_eq!(s.compressed_reject, None);
+        assert_eq!(s.far_node_diag, None);
+        assert_eq!(s.bottoms.len(), 1);
+        assert_eq!(s.bottoms[0].span, (BLAS_VA, BLAS_VA + 0x20000));
+        assert_eq!(s.bottoms[0].tiles, vec![(BLAS_VA, 0x20000)]);
         assert!(s.bottoms[0].unreadable_tiles.is_empty());
     }
 

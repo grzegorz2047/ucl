@@ -516,9 +516,9 @@ mod root_uav_extent_tests {
     fn make_compressed_blas_hdr(total_bytes: u64) -> [u8; 64] {
         let mut hdr = [0u8; 64];
         let total_blocks = (total_bytes / 64).saturating_sub(1) as u32;
-        let off_leaves: u32 = 128;
+        let off_leaves: u32 = 128; // header-relative (leaf array starts at 64 + off_leaves)
         let n_leaves: u32 = 1;
-        let off_hier: u32 = off_leaves + n_leaves * 64;
+        let off_hier: u32 = 64 + off_leaves + n_leaves * 64;
         hdr[0..4].copy_from_slice(&0x8102_0006u32.to_le_bytes());
         hdr[4..8].copy_from_slice(&total_blocks.to_le_bytes());
         hdr[12..16].copy_from_slice(&n_leaves.to_le_bytes());
