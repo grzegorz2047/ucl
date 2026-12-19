@@ -68,6 +68,7 @@ pub(super) static NEXT_PAGE_INDEX: AtomicUsize = AtomicUsize::new(0);
 /// including error returns.
 #[derive(Default)]
 pub(super) struct AwayReclaimBudget {
+    pub(super) home_drains: super::page_map::HomeDrains,
     pub(super) spent: std::time::Duration,
     pub(super) rounds: u64,
 }
