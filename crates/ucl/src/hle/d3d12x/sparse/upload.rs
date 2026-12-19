@@ -111,6 +111,66 @@ pub(super) fn push_run(out: &mut Vec<(usize, usize)>, addr: usize, len: usize) {
     }
 }
 
+/// Hoisted AVX2 `_mm256_mul_epu32` hash constants so tight per-chunk loops load `HASH_P`/`HASH_S`
+/// into YMM registers once per page/span instead of rebuilding 8 vector constants on every chunk.
+#[cfg(target_arch = "x86_64")]
+struct Avx2HashConsts {
+    p0: std::arch::x86_64::__m256i,
+    p1: std::arch::x86_64::__m256i,
+    p2: std::arch::x86_64::__m256i,
+    p3: std::arch::x86_64::__m256i,
+    s0: std::arch::x86_64::__m256i,
+    s1: std::arch::x86_64::__m256i,
+    s2: std::arch::x86_64::__m256i,
+    s3: std::arch::x86_64::__m256i,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl Avx2HashConsts {
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn new() -> Self {
+        use std::arch::x86_64::*;
+        Self {
+            p0: _mm256_setr_epi32(HASH_P[0] as i32, 0, HASH_P[1] as i32, 0, HASH_P[2] as i32, 0, HASH_P[3] as i32, 0),
+            p1: _mm256_setr_epi32(HASH_P[1] as i32, 0, HASH_P[2] as i32, 0, HASH_P[3] as i32, 0, HASH_P[0] as i32, 0),
+            p2: _mm256_setr_epi32(HASH_P[2] as i32, 0, HASH_P[3] as i32, 0, HASH_P[0] as i32, 0, HASH_P[1] as i32, 0),
+            p3: _mm256_setr_epi32(HASH_P[3] as i32, 0, HASH_P[0] as i32, 0, HASH_P[1] as i32, 0, HASH_P[2] as i32, 0),
+            s0: _mm256_setr_epi32(HASH_S[0] as i32, 0, HASH_S[1] as i32, 0, HASH_S[2] as i32, 0, HASH_S[3] as i32, 0),
+            s1: _mm256_setr_epi32(HASH_S[1] as i32, 0, HASH_S[2] as i32, 0, HASH_S[3] as i32, 0, HASH_S[0] as i32, 0),
+            s2: _mm256_setr_epi32(HASH_S[2] as i32, 0, HASH_S[3] as i32, 0, HASH_S[0] as i32, 0, HASH_S[1] as i32, 0),
+            s3: _mm256_setr_epi32(HASH_S[3] as i32, 0, HASH_S[0] as i32, 0, HASH_S[1] as i32, 0, HASH_S[2] as i32, 0),
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn hash_pair(
+        &self,
+        v0: std::arch::x86_64::__m256i,
+        v1: std::arch::x86_64::__m256i,
+    ) -> u64 {
+        use std::arch::x86_64::*;
+        let m0 = _mm256_mul_epu32(_mm256_xor_si256(v0, self.s0), self.p0);
+        let m1 = _mm256_mul_epu32(_mm256_xor_si256(_mm256_srli_epi64::<32>(v0), self.s1), self.p1);
+        let m2 = _mm256_mul_epu32(_mm256_xor_si256(v1, self.s2), self.p2);
+        let m3 = _mm256_mul_epu32(_mm256_xor_si256(_mm256_srli_epi64::<32>(v1), self.s3), self.p3);
+
+        let acc = _mm256_add_epi64(
+            _mm256_xor_si256(m0, _mm256_shuffle_epi32::<0xB1>(m1)),
+            _mm256_xor_si256(m2, _mm256_shuffle_epi32::<0xB1>(m3)),
+        );
+        let lo128 = _mm256_castsi256_si128(acc);
+        let hi128 = _mm256_extracti128_si256::<1>(acc);
+        let hi_rot = _mm_xor_si128(_mm_slli_epi64::<17>(hi128), _mm_srli_epi64::<47>(hi128));
+        let f128 = _mm_add_epi64(lo128, hi_rot);
+        let a = _mm_cvtsi128_si64(f128) as u64;
+        let b = _mm_extract_epi64::<1>(f128) as u64;
+        let h = (a ^ b.rotate_left(29)).wrapping_mul(K0);
+        h ^ (h >> 32)
+    }
+}
+
 /// Vectorized 4-lane AVX2 `_mm256_mul_epu32` hash over two 256-bit registers (64 bytes),
 /// keeping the entire mix in YMM registers with only 2 GPR extractions and bit-for-bit parity
 /// with scalar `hash_words`.
@@ -118,33 +178,7 @@ pub(super) fn push_run(out: &mut Vec<(usize, usize)>, addr: usize, len: usize) {
 #[target_feature(enable = "avx2")]
 #[inline]
 unsafe fn hash_m256_pair(v0: std::arch::x86_64::__m256i, v1: std::arch::x86_64::__m256i) -> u64 {
-    use std::arch::x86_64::*;
-    let p0 = _mm256_setr_epi32(HASH_P[0] as i32, 0, HASH_P[1] as i32, 0, HASH_P[2] as i32, 0, HASH_P[3] as i32, 0);
-    let p1 = _mm256_setr_epi32(HASH_P[1] as i32, 0, HASH_P[2] as i32, 0, HASH_P[3] as i32, 0, HASH_P[0] as i32, 0);
-    let p2 = _mm256_setr_epi32(HASH_P[2] as i32, 0, HASH_P[3] as i32, 0, HASH_P[0] as i32, 0, HASH_P[1] as i32, 0);
-    let p3 = _mm256_setr_epi32(HASH_P[3] as i32, 0, HASH_P[0] as i32, 0, HASH_P[1] as i32, 0, HASH_P[2] as i32, 0);
-    let s0 = _mm256_setr_epi32(HASH_S[0] as i32, 0, HASH_S[1] as i32, 0, HASH_S[2] as i32, 0, HASH_S[3] as i32, 0);
-    let s1 = _mm256_setr_epi32(HASH_S[1] as i32, 0, HASH_S[2] as i32, 0, HASH_S[3] as i32, 0, HASH_S[0] as i32, 0);
-    let s2 = _mm256_setr_epi32(HASH_S[2] as i32, 0, HASH_S[3] as i32, 0, HASH_S[0] as i32, 0, HASH_S[1] as i32, 0);
-    let s3 = _mm256_setr_epi32(HASH_S[3] as i32, 0, HASH_S[0] as i32, 0, HASH_S[1] as i32, 0, HASH_S[2] as i32, 0);
-
-    let m0 = _mm256_mul_epu32(_mm256_xor_si256(v0, s0), p0);
-    let m1 = _mm256_mul_epu32(_mm256_xor_si256(_mm256_srli_epi64::<32>(v0), s1), p1);
-    let m2 = _mm256_mul_epu32(_mm256_xor_si256(v1, s2), p2);
-    let m3 = _mm256_mul_epu32(_mm256_xor_si256(_mm256_srli_epi64::<32>(v1), s3), p3);
-
-    let acc = _mm256_add_epi64(
-        _mm256_xor_si256(m0, _mm256_shuffle_epi32::<0xB1>(m1)),
-        _mm256_xor_si256(m2, _mm256_shuffle_epi32::<0xB1>(m3)),
-    );
-    let lo128 = _mm256_castsi256_si128(acc);
-    let hi128 = _mm256_extracti128_si256::<1>(acc);
-    let hi_rot = _mm_xor_si128(_mm_slli_epi64::<17>(hi128), _mm_srli_epi64::<47>(hi128));
-    let f128 = _mm_add_epi64(lo128, hi_rot);
-    let a = _mm_cvtsi128_si64(f128) as u64;
-    let b = _mm_extract_epi64::<1>(f128) as u64;
-    let h = (a ^ b.rotate_left(29)).wrapping_mul(K0);
-    h ^ (h >> 32)
+    Avx2HashConsts::new().hash_pair(v0, v1)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -271,6 +305,7 @@ pub(super) unsafe fn land_page_avx2(
     let mut outcome = LandOutcome::default();
     let page_ptr = page.as_mut_ptr();
     let src_ptr = src.as_ptr();
+    let hc = Avx2HashConsts::new();
     while offset < end {
         let chunk = offset / CHUNK;
         let chunk_start = chunk * CHUNK;
@@ -289,7 +324,7 @@ pub(super) unsafe fn land_page_avx2(
                     let sz = _mm256_or_si256(s0, s1);
                     let is_zero = _mm256_testz_si256(sz, sz) != 0;
                     if !(is_zero && slot.is_none()) {
-                        let new_hash = if is_zero { ZERO_HASH } else { hash_m256_pair(s0, s1) };
+                        let new_hash = if is_zero { ZERO_HASH } else { hc.hash_pair(s0, s1) };
                         let expected = slot.as_deref().map_or(ZERO_HASH, |s| s[chunk]);
                         if new_hash != expected {
                             slot.get_or_insert_with(|| Box::new(ZERO_HASHES))[chunk] = new_hash;
@@ -304,16 +339,16 @@ pub(super) unsafe fn land_page_avx2(
                 let expected = slot.as_deref().map_or(ZERO_HASH, |s| s[chunk]);
                 if expected == ZERO_HASH {
                     let pz = _mm256_or_si256(p0, p1);
-                    _mm256_testz_si256(pz, pz) != 0 || hash_m256_pair(p0, p1) == ZERO_HASH
+                    _mm256_testz_si256(pz, pz) != 0 || hc.hash_pair(p0, p1) == ZERO_HASH
                 } else {
-                    hash_m256_pair(p0, p1) == expected
+                    hc.hash_pair(p0, p1) == expected
                 }
             };
             if should_land {
                 _mm256_storeu_si256(pp.cast::<__m256i>(), s0);
                 _mm256_storeu_si256(pp.add(32).cast::<__m256i>(), s1);
                 let sz = _mm256_or_si256(s0, s1);
-                let new_hash = if _mm256_testz_si256(sz, sz) != 0 { ZERO_HASH } else { hash_m256_pair(s0, s1) };
+                let new_hash = if _mm256_testz_si256(sz, sz) != 0 { ZERO_HASH } else { hc.hash_pair(s0, s1) };
                 if new_hash != ZERO_HASH || slot.is_some() {
                     slot.get_or_insert_with(|| Box::new(ZERO_HASHES))[chunk] = new_hash;
                 }
@@ -531,7 +566,7 @@ pub(super) const SCAN_CAPTURE_MAX_PAGES: usize = 2048;
 pub(super) const MAX_RETAINED_CAPTURE_BYTES: usize = 4 << 20;
 const MAX_MAIN_CAPTURE_BYTES: usize = 2 << 20;
 const KEEP_MAIN_CAPTURE_BYTES: usize = 1 << 20;
-const MAX_RETAINED_CAPTURE_WORKERS: usize = 16;
+const MAX_RETAINED_CAPTURE_WORKERS: usize = 32;
 
 /// Sentinel piece index indicating captured bytes and hashes reside in the serial
 /// `ScanCapture::{bytes, hashes}` buffers rather than a parallel worker slice
@@ -844,6 +879,7 @@ unsafe fn scan_page_chunks_avx2_with<E: ChunkEmit>(
         return;
     }
     let base = page.as_ptr();
+    let hc = Avx2HashConsts::new();
     if let Some(sent) = slot.as_deref() {
         for k in lo..hi {
             let p = base.add(k * CHUNK);
@@ -853,13 +889,13 @@ unsafe fn scan_page_chunks_avx2_with<E: ChunkEmit>(
             if expected == ZERO_HASH {
                 let combined = _mm256_or_si256(v0, v1);
                 if _mm256_testz_si256(combined, combined) == 0 {
-                    let h = hash_m256_pair(v0, v1);
+                    let h = hc.hash_pair(v0, v1);
                     if h != ZERO_HASH {
                         out.emit_avx2_chunk(pg + k * CHUNK, v0, v1, h);
                     }
                 }
             } else {
-                let h = hash_m256_pair(v0, v1);
+                let h = hc.hash_pair(v0, v1);
                 if h != expected {
                     out.emit_avx2_chunk(pg + k * CHUNK, v0, v1, h);
                 }
@@ -884,13 +920,13 @@ unsafe fn scan_page_chunks_avx2_with<E: ChunkEmit>(
             continue;
         }
         if _mm256_testz_si256(c0, c0) == 0 {
-            let h0 = hash_m256_pair(v0, v1);
+            let h0 = hc.hash_pair(v0, v1);
             if h0 != ZERO_HASH {
                 out.emit_avx2_chunk(pg + k * CHUNK, v0, v1, h0);
             }
         }
         if _mm256_testz_si256(c1, c1) == 0 {
-            let h1 = hash_m256_pair(v2, v3);
+            let h1 = hc.hash_pair(v2, v3);
             if h1 != ZERO_HASH {
                 out.emit_avx2_chunk(pg + (k + 1) * CHUNK, v2, v3, h1);
             }
@@ -903,7 +939,7 @@ unsafe fn scan_page_chunks_avx2_with<E: ChunkEmit>(
         let v1 = std::ptr::read_volatile(p.add(32).cast::<UnalignedM256>()).0;
         let combined = _mm256_or_si256(v0, v1);
         if _mm256_testz_si256(combined, combined) == 0 {
-            let h = hash_m256_pair(v0, v1);
+            let h = hc.hash_pair(v0, v1);
             if h != ZERO_HASH {
                 out.emit_avx2_chunk(pg + k * CHUNK, v0, v1, h);
             }
@@ -3358,8 +3394,8 @@ impl UploadScratch {
     /// Clear capture scratch and strictly bound total retained capacity across `scan_captured` +
     /// ALL `scan_cap_outs` entries (including inactive tail entries) to `<= MAX_RETAINED_CAPTURE_BYTES`.
     pub(super) fn trim_capture_retention(&mut self) {
-        const WORKER_TRIM_MAX: usize = 128 << 10;
-        const WORKER_TRIM_KEEP: usize = 64 << 10;
+        const WORKER_TRIM_MAX: usize = 256 << 10;
+        const WORKER_TRIM_KEEP: usize = 128 << 10;
         self.scan_captured
             .shrink_to_budget(MAX_MAIN_CAPTURE_BYTES, KEEP_MAIN_CAPTURE_BYTES);
         for worker in &mut self.scan_cap_outs {
@@ -5326,6 +5362,34 @@ mod upload_hash_tests {
         let v0 = _mm256_loadu_si256(chunk.as_ptr().cast::<__m256i>());
         let v1 = _mm256_loadu_si256(chunk.as_ptr().add(32).cast::<__m256i>());
         hash_m256_pair(v0, v1)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn hash_chunks_hoisted_avx2_for_test(chunks: &[[u8; CHUNK]]) -> Vec<u64> {
+        use std::arch::x86_64::*;
+        let hc = Avx2HashConsts::new();
+        chunks
+            .iter()
+            .map(|c| {
+                let v0 = _mm256_loadu_si256(c.as_ptr().cast::<__m256i>());
+                let v1 = _mm256_loadu_si256(c.as_ptr().add(32).cast::<__m256i>());
+                hc.hash_pair(v0, v1)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn hoisted_avx2_hash_consts_matches_scalar_across_multiple_chunks() {
+        let chunks: Vec<[u8; CHUNK]> = (0..16u8)
+            .map(|k| std::array::from_fn(|i| (i as u8).wrapping_mul(37).wrapping_add(k.wrapping_mul(19))))
+            .collect();
+        let expected: Vec<u64> = chunks.iter().map(chunk_hash).collect();
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            let got = unsafe { hash_chunks_hoisted_avx2_for_test(&chunks) };
+            assert_eq!(got, expected);
+        }
     }
 
     #[test]
