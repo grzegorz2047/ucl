@@ -2059,7 +2059,7 @@ pub(crate) fn dispatch_with_textures(
         })
     }
     .map_err(|x| format!("CreateComputePipelineState: {x}"))?;
-    dispatch_with_views(&gpu.dev, &gpu.queue, &gpu.fence, &mut gpu.value, &pso, &gpu.rs, groups, sgprs, mem, 1, false, None, textures).map(|(m, _)| m)
+    dispatch_with_views(&gpu.dev, &gpu.queue, &gpu.fence, &mut gpu.value, &pso, &gpu.rs, groups, sgprs, mem, 1, false, None, textures, #[cfg(all(test, feature = "t-recomp"))] None).map(|(m, _)| m)
 }
 
 pub fn dispatch_remapped(dxil: &[u8], mut groups: [u32; 3], remap: Option<(u32, u32)>, sgprs: &[u32], mem: &[u32]) -> Result<Vec<u32>, String> {
@@ -2079,6 +2079,43 @@ pub fn dispatch_remapped(dxil: &[u8], mut groups: [u32; 3], remap: Option<(u32, 
     .map_err(|x| format!("CreateComputePipelineState: {x}"))?;
     dispatch_with(&gpu.dev, &gpu.queue, &gpu.fence, &mut gpu.value, &pso, &gpu.rs, groups, sgprs, mem, 1, false, None).map(|(m, _)| m)
 }
+
+/// One true ExecuteIndirect on the ordinary Whole ABI, or the real slicer + tail + pieces.
+/// The test explicitly builds all PSOs. No cache selection, PSO workers or guest data.
+#[cfg(all(test, feature = "t-recomp"))]
+pub(crate) fn checked_whole_ei(
+    dxil: &[u8], groups: [u32; 3], mem: &[u32],
+    split: Option<(&crate::gpu::dxil::kernel::DispatchChain, u64, u32)>,
+) -> Result<Vec<u32>, String> {
+    let mut guard = GPU.lock().unwrap();
+    let gpu = guard.get_or_insert_with(init).as_mut().map_err(|x| x.clone())?;
+    let rs = if split.is_some() {
+        super::pso::dispatch_chain_root_signature(&gpu.dev, &[])?
+    } else {
+        super::pso::abi_root_signature_with(&gpu.dev, true, &[])?
+    };
+    let build = |code: &[u8]| unsafe {
+        gpu.dev.CreateComputePipelineState::<ID3D12PipelineState>(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: transmute_copy(&rs),
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+            ..Default::default()
+        }).map_err(e)
+    };
+    let whole = build(dxil)?;
+    let mut pieces = Vec::new();
+    let chain = if let Some((c, most, rounds)) = split {
+        if c.pieces.len() < 2 || most == 0 || rounds == 0 || c.dwords_per_group == 0 {
+            return Err("invalid synthetic split layout".into());
+        }
+        for piece in &c.pieces { pieces.push(build(piece)?); }
+        Some((pieces.as_slice(), c.dwords_per_group, most, Some(rounds)))
+    } else {
+        None
+    };
+    dispatch_with_views(&gpu.dev, &gpu.queue, &gpu.fence, &mut gpu.value, &whole, &rs,
+                        groups, &[], mem, 1, false, chain, &[], Some(&whole)).map(|(m, _)| m)
+}
+
 
 #[cfg(test)]
 pub(crate) fn dispatch_split(
@@ -2237,7 +2274,7 @@ fn dispatch_with(
     // (pieces, scratch words per group, groups at once, indirect rounds: Some(0)=auto, Some(r)=explicit)
     chain: Option<(&[ID3D12PipelineState], u32, u64, Option<u32>)>,
 ) -> Result<(Vec<u32>, Vec<f64>), String> {
-    dispatch_with_views(dev, queue, fence, value, pso, rs, groups, sgprs, mem, reps, timed, chain, &[])
+    dispatch_with_views(dev, queue, fence, value, pso, rs, groups, sgprs, mem, reps, timed, chain, &[], #[cfg(all(test, feature = "t-recomp"))] None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2256,6 +2293,7 @@ fn dispatch_with_views(
     // (pieces, scratch words per group, groups at once, indirect rounds: Some(0)=auto, Some(r)=explicit)
     chain: Option<(&[ID3D12PipelineState], u32, u64, Option<u32>)>,
     textures: &[TestTexture],
+    #[cfg(all(test, feature = "t-recomp"))] check_ei: Option<&ID3D12PipelineState>,
 ) -> Result<(Vec<u32>, Vec<f64>), String> {
     let mut io = sgprs.to_vec();
     io.resize(KERNEL_SGPRS, 0);
@@ -2325,6 +2363,20 @@ fn dispatch_with_views(
         bind_root();
         // an indirect chain: the groups in an argument buffer, the slicer's commands (a round for
         // each slab, or an explicit `rounds` count) and the pieces' command signature
+        #[cfg(all(test, feature = "t-recomp"))]
+        let checked = if let Some(whole) = check_ei {
+            if reps != 1 || timed { return Err("invalid checked EI pass".into()); }
+            let sig = super::pso::dispatch_command_signature(dev)?;
+            // A 12-byte record ending exactly at the end of the buffer. Offset
+            // zero would fetch a null X dimension and fail the nonzero cases.
+            let args = buffer(dev, 16, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, false)?;
+            let mut a = std::ptr::null_mut();
+            args.Map(0, None, Some(&mut a)).map_err(e)?;
+            let data = [0u32,groups[0],groups[1],groups[2]];
+            std::ptr::copy_nonoverlapping(data.as_ptr(),a.cast::<u32>(),4);
+            args.Unmap(0,None);
+            Some((whole,sig,args))
+        } else { None };
         let indirect = match chain {
             Some((_, _, most, Some(explicit_rounds))) => {
                 let rounds = if explicit_rounds == 0 {
@@ -2365,9 +2417,26 @@ fn dispatch_with_views(
             if let Some((heap, _)) = &queries {
                 list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, 2 * k);
             }
+            #[cfg(all(test, feature = "t-recomp"))]
+            if let Some((whole, sig, args)) = &checked {
+                if chain.is_none() {
+                    list.SetPipelineState(*whole);
+                    list.ExecuteIndirect(sig, 1, args, 4, None::<&ID3D12Resource>, 0);
+                    continue;
+                }
+            }
             if let (Some((pieces, _, most, _)), Some(scratch), Some((rounds, args, commands, sig))) = (chain, &scratch, &indirect) {
                 super::pso::record_indirect_slicer(&list, args.GetGPUVirtualAddress(), *rounds, most, commands, |slicer| list.SetPipelineState(slicer))?;
                 bind_root();
+                #[cfg(all(test, feature = "t-recomp"))]
+                if let Some((whole, whole_sig, _)) = &checked {
+                    // Same extended ABI as the pieces. Never leave a root view unbound.
+                    list.SetComputeRootUnorderedAccessView(6, scratch.GetGPUVirtualAddress());
+                    list.SetComputeRoot32BitConstants(7, 8, [0u32;8].as_ptr().cast(), 0);
+                    list.SetPipelineState(*whole);
+                    list.ExecuteIndirect(whole_sig, 1, commands, super::pso::chain_tail_offset(*rounds),
+                                         None::<&ID3D12Resource>, 0);
+                }
                 super::pso::record_dispatch_chain_indirect(&list, sig, commands, *rounds, scratch, pieces, |piece| list.SetPipelineState(piece));
                 super::pso::restore_indirect_commands(&list, commands);
             } else if let (Some((pieces, _, most, _)), Some(scratch)) = (chain, &scratch) {

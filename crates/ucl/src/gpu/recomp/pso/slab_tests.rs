@@ -123,6 +123,7 @@ fn indirect_slicer_stats_hlsl_compiles_to_valid_dxil() {
         super::INDIRECT_SLICER_COUNT_STATS,
     ] {
         assert!(src.contains("cmds.Store(at + 48, all(n != 0) ? 1u : 0u);"));
+        assert!(src.contains("s = max(s, 1u);\n    uint3 c = (g + s - 1) / s;"));
     }
     if super::dxc::location().is_err() {
         crate::gpu::recomp::runner::skip_test("no DXC");
@@ -134,6 +135,10 @@ fn indirect_slicer_stats_hlsl_compiles_to_valid_dxil() {
         .expect("stats indirect slicer HLSL compiles");
     assert!(super::dxc::valid_dxil_container(&base));
     assert!(super::dxc::valid_dxil_container(&stats));
+    for src in [super::INDIRECT_SLICER_COUNT, super::INDIRECT_SLICER_COUNT_STATS] {
+        let bytes = super::dxc::compile(src, "main", "cs_6_0", &[]).expect("count variant");
+        assert!(super::dxc::valid_dxil_container(&bytes));
+    }
     assert_ne!(base, stats, "stats variant must carry distinct bytecode/root signature");
 }
 
@@ -869,6 +874,10 @@ fn record_dispatch_chain_indirect_r1_emits_piece_barriers_and_count_buffer() {
 }
 
 fn build_split_loop_program() -> (Vec<u8>, crate::gpu::dxil::kernel::DispatchChain) {
+    build_split_loop_with_prefix(0)
+}
+
+fn build_split_loop_with_prefix(prefix: u32) -> (Vec<u8>, crate::gpu::dxil::kernel::DispatchChain) {
     use crate::gpu::dxil::kernel::{Entry, KernelOptions};
     use crate::gpu::dxil::lower::Lw;
     use crate::gpu::dxil::module::{BinOp, CastOp, Pred};
@@ -888,7 +897,8 @@ fn build_split_loop_program() -> (Vec<u8>, crate::gpu::dxil::kernel::DispatchCha
     let count = lw.c(32);
     let base = lw.mul(group, count);
     let index = lw.add(base, tid);
-    let offset = lw.shlc(index, 2);
+    let address_index = if prefix == 0 { index } else { lw.addc(index, prefix) };
+    let offset = lw.shlc(address_index, 2);
     let original = lw.s.raw_load(mem, offset, 1)[0];
 
     let i64_ty = lw.s.m.i64();
@@ -1155,4 +1165,87 @@ fn whole_and_split_chain_produce_bit_identical_uav_outputs() {
             );
         }
     }
+}
+
+const CHECK_PAD: usize = 32;
+const CHECK_ROUNDS: u32 = 16;
+const CHECK_MOST: u64 = 3;
+
+fn ei_reference(groups: [u32; 3]) -> (Vec<u32>, Vec<u32>) {
+    // Program has row pitch 3 groups, 32 lanes and only one Z layer.
+    assert!(groups[0] <= 3 && groups[1] <= 17 && groups[2] <= 1);
+    let extent = 3 * 17 * 32;
+    let mut input: Vec<_> = (0..extent + 2 * CHECK_PAD)
+        .map(|i| 0xfbad_0000u32 ^ i as u32)
+        .collect();
+    for i in 0..extent {
+        input[CHECK_PAD + i] = 7 + 13 * i as u32;
+    }
+    let mut expected = input.clone();
+    for _ in 0..groups[2] {
+        for y in 0..groups[1] {
+            for x in 0..groups[0] {
+                for lane in 0..32 {
+                    let i = (3*y + x) * 32 + lane;
+                    let p = CHECK_PAD + i as usize;
+                    let v = input[p];
+                    // Sum 12 rounds times 1..4 trips, then consume the live 64-bit tag.
+                    expected[p] = v + ((lane & 3) + 1) * (12 * v + 546) + (v ^ i);
+                    assert_ne!(expected[p], v);
+                }
+            }
+        }
+    }
+    (input, expected)
+}
+
+const EI_CASES: [[u32; 3]; 8] = [
+    [0,16,1], [3,0,1], [3,16,0], [1,1,1],
+    [3,1,1], [3,15,1], [3,16,1], [3,17,1],
+];
+
+#[test]
+fn guarded_ei_reference_counts_full_and_partial_rows() {
+    for groups in EI_CASES {
+        let (input, expected) = ei_reference(groups);
+        let changes = input.iter().zip(&expected).filter(|(a,b)| a != b).count();
+        assert_eq!(changes, groups.iter().product::<u32>() as usize * 32);
+        assert_eq!(input[..CHECK_PAD], expected[..CHECK_PAD]);
+        assert_eq!(input[input.len()-CHECK_PAD..], expected[expected.len()-CHECK_PAD..]);
+    }
+}
+
+#[test]
+#[ignore = "hardware Wave32 and DXC required, isolated synthetic readback"]
+fn guarded_whole_vs_split_execute_indirect() {
+    use crate::gpu::recomp::{dxc, runner};
+    assert!(dxc::location().is_ok(), "DXC missing, refusing a partial pass");
+    let adapter = runner::adapter().unwrap();
+    assert!(!adapter.to_ascii_lowercase().contains("warp"));
+    assert!(runner::wave32_supported().unwrap());
+    let (whole, chain) = build_split_loop_with_prefix(CHECK_PAD as u32);
+    assert!(chain.pieces.len() >= 3);
+    eprintln!("checked-ei adapter={adapter} pieces={} words_per_group={}",chain.pieces.len(),chain.dwords_per_group);
+    for groups in EI_CASES {
+        let (input, expected) = ei_reference(groups);
+        let slabs = dispatch_slabs(groups, CHECK_MOST).len();
+        let overflow = slabs > CHECK_ROUNDS as usize;
+        assert_eq!(overflow, groups == [3,17,1]);
+        let check = |arm: &str, data: Vec<u32>, want: &[u32]| {
+            assert_eq!(data.len(), want.len());
+            if let Some(pos) = data.iter().zip(want).position(|(a,b)| a != b) {
+                panic!("{arm} {groups:?} word {pos}: got {} expected {}",data[pos],want[pos]);
+            }
+        };
+        check("whole-ei", runner::checked_whole_ei(&whole,groups,&input,None).unwrap(), &expected);
+        // Pieces alone must be inactive on overflow. They are never accepted as a
+        // complete result on this input. The next check requires a full tail output.
+        check("pieces-ei", runner::dispatch_split_indirect_with_rounds(
+            &chain,groups,&input,CHECK_MOST,CHECK_ROUNDS).unwrap(),
+            if overflow { &input } else { &expected });
+        check("tail+pieces-ei", runner::checked_whole_ei(
+            &whole,groups,&input,Some((&chain,CHECK_MOST,CHECK_ROUNDS))).unwrap(), &expected);
+        eprintln!("checked-ei grid={groups:?} slabs={slabs} overflow={overflow} words={} paths=3 ok",expected.len());
+    }
+    eprintln!("checked-ei cases=8 readbacks=24 guards=32 ok");
 }
