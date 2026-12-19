@@ -1371,3 +1371,120 @@ fn dirty_regions_diagnostic_is_gated_behind_deep_stats() {
     assert!(!should_note_dirty_regions(false));
     assert!(should_note_dirty_regions(true));
 }
+
+#[test]
+fn cold_consumer_reads_parallel_plan_gates_on_alloc_groups_and_matches_sequential_dirty_pages() {
+    const MB: usize = 1 << 20;
+    const PAGE: usize = 0x1000;
+    const ALLOC_COUNT: usize = 4;
+    const ALLOC_SIZE: usize = 16 * MB;
+
+    // 1. Decision gating: threads < 2, single alloc group, or below byte threshold stay sequential.
+    let small_runs = [(0x1000_0000, 4 * MB), (0x2000_0000, 4 * MB)];
+    let small_allocs = [(0x1000_0000, 16 * MB), (0x2000_0000, 16 * MB)];
+    assert!(should_parallelize_cold_consumer_runs(&small_runs, &small_allocs, 1).is_none());
+    assert!(should_parallelize_cold_consumer_runs(&small_runs, &small_allocs, 3).is_none());
+
+    let single_alloc_runs = [
+        (0x1000_0000, 16 * MB),
+        (0x1100_0000, 16 * MB),
+        (0x1200_0000, 16 * MB),
+        (0x1300_0000, 16 * MB),
+    ];
+    assert!(should_parallelize_cold_consumer_runs(&single_alloc_runs, &[(0x1000_0000, 64 * MB)], 3).is_none());
+
+    let multi_alloc_runs = [
+        (0x1000_0000, 16 * MB),
+        (0x2000_0000, 16 * MB),
+        (0x3000_0000, 16 * MB),
+        (0x4000_0000, 16 * MB),
+    ];
+    let multi_allocs = [
+        (0x1000_0000, 16 * MB),
+        (0x2000_0000, 16 * MB),
+        (0x3000_0000, 16 * MB),
+        (0x4000_0000, 16 * MB),
+    ];
+    let (groups, total) = should_parallelize_cold_consumer_runs(&multi_alloc_runs, &multi_allocs, 3)
+        .expect("4 x 16 MiB across 4 allocs must parallelize");
+    assert_eq!(total, 64 * MB);
+    assert_eq!(groups.len(), 4);
+
+    // 2. Real MEM_WRITE_WATCH multi-allocation parity: WatchPool::execute vs take_runs_sequential.
+    unsafe {
+        use windows_sys::Win32::System::Memory::{
+            VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+
+        let mut allocs = Vec::with_capacity(ALLOC_COUNT);
+        for _ in 0..ALLOC_COUNT {
+            let p = VirtualAlloc(
+                std::ptr::null(),
+                ALLOC_SIZE,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            ) as usize;
+            assert_ne!(p, 0, "MEM_WRITE_WATCH VirtualAlloc failed");
+            allocs.push((p, ALLOC_SIZE));
+        }
+        allocs.sort_unstable();
+
+        let mut cold_runs = allocs.clone();
+        let mut buf = vec![std::ptr::null_mut::<c_void>(); WATCH_BUF_LEN];
+        let mut page = PAGE as u32;
+        let mut scratch = Vec::new();
+        // Initial reset so only our controlled writes are dirty.
+        take_runs_sequential(&cold_runs, &allocs, &mut buf, &mut scratch, &mut page, None);
+
+        let write_pattern = |seed: u8| {
+            let mut expected = Vec::new();
+            for (i, &(base, size)) in allocs.iter().enumerate() {
+                let p0 = base + (i + 1) * PAGE;
+                let p1 = base + size - (i + 2) * PAGE;
+                (p0 as *mut u8).write_volatile(seed.wrapping_add(i as u8));
+                (p1 as *mut u8).write_volatile(seed.wrapping_add(i as u8).wrapping_add(1));
+                expected.push(p0);
+                expected.push(p1);
+            }
+            expected.sort_unstable();
+            expected
+        };
+
+        let expected_seq = write_pattern(0x31);
+        let mut seq_dirty = Vec::new();
+        take_runs_sequential(&cold_runs, &allocs, &mut buf, &mut seq_dirty, &mut page, None);
+        seq_dirty.sort_unstable();
+        seq_dirty.dedup();
+        assert_eq!(seq_dirty, expected_seq);
+
+        cold_runs.sort_unstable_by_key(|&(b, _)| b);
+        let (plan_groups, plan_bytes) = should_parallelize_cold_consumer_runs(&cold_runs, &allocs, 3)
+            .expect("real 4 x 16 MiB cold runs must parallelize");
+        assert_eq!(plan_bytes, ALLOC_COUNT * ALLOC_SIZE);
+
+        let pool = WatchPool::new(2).expect("WatchPool::new(2)");
+        let expected_par = write_pattern(0x63);
+        let mut par_dirty = Vec::new();
+        let mut par_m = WatchMeasurement::default();
+        let ran_par = pool.execute(
+            &cold_runs,
+            &plan_groups,
+            &allocs,
+            &mut buf,
+            &mut par_dirty,
+            &mut page,
+            Some(&mut par_m),
+            3,
+        );
+        assert!(ran_par, "expected parallel execution on 4 x 16 MiB cold consumer runs");
+        assert_eq!(par_m.calls, cold_runs.len() as u64);
+        par_dirty.sort_unstable();
+        par_dirty.dedup();
+        assert_eq!(par_dirty, expected_par);
+
+        for (base, _) in allocs {
+            VirtualFree(base as *mut c_void, 0, MEM_RELEASE);
+        }
+    }
+}
