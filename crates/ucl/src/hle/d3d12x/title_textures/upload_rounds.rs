@@ -95,6 +95,111 @@ fn dirty_pages_to_rel_ranges(src: usize, size: usize, page_size: usize, pages: &
     out
 }
 
+const ABA_COALESCE_PAGE: usize = 0x1000;
+const ABA_COALESCE_MAX_GAP: usize = 64 << 10;
+const ABA_COALESCE_MAX_SPAN: usize = 4 << 20;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AbaWatchItem {
+    item_idx: usize,
+    watch_base: usize,
+    watch_len: usize,
+    page_lo: usize,
+    page_hi: usize,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct CoalescedAbaGroup {
+    lo: usize,
+    hi: usize,
+    items: Vec<AbaWatchItem>,
+}
+
+fn coalesce_aba_watch_items(
+    mut items: Vec<AbaWatchItem>,
+    max_gap: usize,
+    max_span: usize,
+) -> Vec<CoalescedAbaGroup> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    items.sort_unstable_by_key(|it| (it.page_lo, it.page_hi, it.item_idx));
+    let mut groups: Vec<CoalescedAbaGroup> = Vec::with_capacity(items.len());
+    for it in items {
+        if let Some(cur) = groups.last_mut() {
+            let new_hi = cur.hi.max(it.page_hi);
+            if it.page_lo <= cur.hi.saturating_add(max_gap)
+                && new_hi.saturating_sub(cur.lo) <= max_span
+            {
+                cur.hi = new_hi;
+                cur.items.push(it);
+                continue;
+            }
+        }
+        groups.push(CoalescedAbaGroup { lo: it.page_lo, hi: it.page_hi, items: vec![it] });
+    }
+    groups
+}
+
+fn filter_sorted_pages_for_span(
+    sorted_pages: &[usize],
+    page_lo: usize,
+    page_hi: usize,
+    page_size: usize,
+) -> &[usize] {
+    let start = sorted_pages.partition_point(|&p| p.saturating_add(page_size) <= page_lo);
+    let end = sorted_pages.partition_point(|&p| p < page_hi);
+    if start < end { &sorted_pages[start..end] } else { &[] }
+}
+
+fn run_coalesced_aba_checks<Q, F>(
+    items: Vec<AbaWatchItem>,
+    max_gap: usize,
+    max_span: usize,
+    mut query: Q,
+    mut on_result: F,
+) where
+    Q: FnMut(usize, usize) -> Option<(Vec<usize>, usize)>,
+    F: FnMut(usize, Option<(&[usize], usize)>),
+{
+    for group in coalesce_aba_watch_items(items, max_gap, max_span) {
+        match query(group.lo, group.hi - group.lo) {
+            Some((mut dirtied, page_size)) => {
+                if dirtied.is_empty() {
+                    for it in &group.items {
+                        on_result(it.item_idx, Some((&[], page_size)));
+                    }
+                } else {
+                    dirtied.sort_unstable();
+                    for it in &group.items {
+                        let sub = filter_sorted_pages_for_span(
+                            &dirtied,
+                            it.page_lo,
+                            it.page_hi,
+                            page_size,
+                        );
+                        on_result(it.item_idx, Some((sub, page_size)));
+                    }
+                }
+            }
+            None => {
+                if group.items.len() == 1 {
+                    on_result(group.items[0].item_idx, None);
+                } else {
+                    for it in &group.items {
+                        match query(it.watch_base, it.watch_len) {
+                            Some((dirtied, page_size)) => {
+                                on_result(it.item_idx, Some((&dirtied, page_size)));
+                            }
+                            None => on_result(it.item_idx, None),
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Compute the exact 4 KiB page-aligned bounding span `(watch_base, watch_len)` covering EVERY
 /// source byte read/copied by `texture_upload::fill_hashed` for `(src, size, tex, changed,
 /// mapped_levels)`.
@@ -878,6 +983,7 @@ pub(super) unsafe fn upload_all_with_scanned(
                 // (skipping untouched mips/blocks/slices outside the copied span) so any page
                 // concurrently dirtied during `changed() -> fill()` is invalidated in `known`
                 // (and fail closed if `GetWriteWatch(0)` fails).
+                let mut aba_items = Vec::new();
                 for (k, it) in items.iter().enumerate() {
                     if hashes_fresh[k]
                         && !planned[k].suppressed_gpu_written
@@ -891,9 +997,41 @@ pub(super) unsafe fn upload_all_with_scanned(
                             it.changed.as_deref(),
                             it.mapped_levels,
                         ) {
-                            match written_pages_checked(watch_base, watch_len) {
+                            let page_lo = watch_base & !(ABA_COALESCE_PAGE - 1);
+                            let page_hi = watch_base
+                                .checked_add(watch_len)
+                                .and_then(|end| end.checked_next_multiple_of(ABA_COALESCE_PAGE));
+                            match page_hi {
+                                Some(page_hi) if page_lo < page_hi => aba_items.push(AbaWatchItem {
+                                    item_idx: k,
+                                    watch_base,
+                                    watch_len,
+                                    page_lo,
+                                    page_hi,
+                                }),
+                                _ => {
+                                    texture_upload::not_known(&known[k], it.src, None);
+                                }
+                            }
+                        }
+                    }
+                }
+                if !aba_items.is_empty() {
+                    run_coalesced_aba_checks(
+                        aba_items,
+                        ABA_COALESCE_MAX_GAP,
+                        ABA_COALESCE_MAX_SPAN,
+                        |base, len| written_pages_checked(base, len),
+                        |k, res| {
+                            let it = &items[k];
+                            match res {
                                 Some((dirtied, page_size)) if !dirtied.is_empty() => {
-                                    let ranges = dirty_pages_to_rel_ranges(it.src, size, page_size, &dirtied);
+                                    let ranges = dirty_pages_to_rel_ranges(
+                                        it.src,
+                                        it.tex.size() as usize,
+                                        page_size,
+                                        dirtied,
+                                    );
                                     if !ranges.is_empty() {
                                         texture_upload::not_known(&known[k], it.src, Some(&ranges));
                                     }
@@ -903,8 +1041,8 @@ pub(super) unsafe fn upload_all_with_scanned(
                                     texture_upload::not_known(&known[k], it.src, None);
                                 }
                             }
-                        }
-                    }
+                        },
+                    );
                 }
                 if !failed.is_empty() {
                     let at = std::time::Instant::now() + RETRY_AFTER;
@@ -1441,6 +1579,220 @@ mod aba_span_tests {
                 block_write_frames_in(&h, buf.src + OFF_192K) >= 2,
                 "+192 KiB block must promote to Tier 2 on its second observed write frame"
             );
+        }
+    }
+
+    #[test]
+    fn coalesce_aba_watch_items_merges_within_gap_and_respects_max_span() {
+        let base = 0x1000_0000usize;
+        let mk = |item_idx, off, len| AbaWatchItem {
+            item_idx,
+            watch_base: base + off,
+            watch_len: len,
+            page_lo: base + off,
+            page_hi: base + off + len,
+        };
+        let items = vec![
+            // Out of order; overlapping + adjacent + exact 64 KiB gap merge into one group.
+            mk(2, 0x2_0000, 0x1_0000),
+            mk(0, 0x0_0000, 0x1_0000),
+            mk(1, 0x0_8000, 0x0_8000),
+            // Gap > 64 KiB splits into a new group.
+            mk(3, 0x4_1000, 0x1_0000),
+            // Span > max_span (128 KiB below) splits even when adjacent.
+            mk(4, 0x5_1000, 0x1_0000),
+            mk(5, 0x6_1000, 0x1_0000),
+        ];
+        let groups = coalesce_aba_watch_items(items, 0x1_0000, 0x3_0000);
+        assert_eq!(groups.len(), 2);
+        assert_eq!((groups[0].lo, groups[0].hi), (base, base + 0x3_0000));
+        assert_eq!(groups[0].items.iter().map(|i| i.item_idx).collect::<Vec<_>>(), vec![0, 1, 2]);
+        assert_eq!((groups[1].lo, groups[1].hi), (base + 0x4_1000, base + 0x7_1000));
+        assert_eq!(groups[1].items.iter().map(|i| i.item_idx).collect::<Vec<_>>(), vec![3, 4, 5]);
+
+        // Adjacent item pushing span past `max_span` starts a third group.
+        let split = coalesce_aba_watch_items(
+            vec![mk(0, 0, 0x2_0000), mk(1, 0x2_0000, 0x2_0000)],
+            0x1_0000,
+            0x3_0000,
+        );
+        assert_eq!(split.len(), 2);
+    }
+
+    #[test]
+    fn run_coalesced_aba_checks_isolates_narrow_spans_and_falls_back_on_group_failure() {
+        const PAGE: usize = 0x1000;
+        let base = 0x2000_0000usize;
+        let mk = |item_idx, off, len| AbaWatchItem {
+            item_idx,
+            watch_base: base + off,
+            watch_len: len,
+            page_lo: base + off,
+            page_hi: base + off + len,
+        };
+
+        // 1) Coalesced hit isolates gap and neighbor dirty pages per item (even unsorted return).
+        let items = vec![
+            mk(0, 0x0_0000, 0x1_0000),
+            mk(1, 0x2_0000, 0x1_0000), // 64 KiB gap [0x1_0000, 0x2_0000)
+        ];
+        let mut calls = Vec::new();
+        let mut results = std::collections::BTreeMap::new();
+        run_coalesced_aba_checks(
+            items,
+            0x1_0000,
+            0x40_0000,
+            |qbase, qlen| {
+                calls.push((qbase, qlen));
+                // Return dirty page in item 1 AND in the gap, unsorted.
+                Some((vec![base + 0x2_4000, base + 0x1_2000], PAGE))
+            },
+            |idx, res| {
+                results.insert(idx, res.map(|(p, ps)| (p.to_vec(), ps)));
+            },
+        );
+        assert_eq!(calls, vec![(base, 0x3_0000)]);
+        assert_eq!(results[&0], Some((vec![], PAGE)));
+        assert_eq!(results[&1], Some((vec![base + 0x2_4000], PAGE)));
+
+        // 2) Merged `None` falls back per item without invalidating valid items.
+        let items2 = vec![mk(0, 0x0_0000, 0x1_0000), mk(1, 0x1_0000, 0x1_0000)];
+        let mut calls2 = Vec::new();
+        let mut results2 = std::collections::BTreeMap::new();
+        run_coalesced_aba_checks(
+            items2,
+            0x1_0000,
+            0x40_0000,
+            |qbase, qlen| {
+                calls2.push((qbase, qlen));
+                if qlen == 0x2_0000 {
+                    None
+                } else if qbase == base {
+                    Some((vec![], PAGE))
+                } else {
+                    None
+                }
+            },
+            |idx, res| {
+                results2.insert(idx, res.map(|(p, ps)| (p.to_vec(), ps)));
+            },
+        );
+        assert_eq!(calls2, vec![(base, 0x2_0000), (base, 0x1_0000), (base + 0x1_0000, 0x1_0000)]);
+        assert_eq!(results2[&0], Some((vec![], PAGE)));
+        assert_eq!(results2[&1], None);
+
+        // 3) Single-item group fails closed with no redundant retry.
+        let mut calls3 = 0usize;
+        let mut got_none = false;
+        run_coalesced_aba_checks(
+            vec![mk(7, 0, 0x1_0000)],
+            0x1_0000,
+            0x40_0000,
+            |_, _| {
+                calls3 += 1;
+                None
+            },
+            |idx, res| {
+                assert_eq!(idx, 7);
+                got_none = res.is_none();
+            },
+        );
+        assert_eq!(calls3, 1);
+        assert!(got_none);
+    }
+
+    #[test]
+    fn coalesced_aba_watch_real_mem_write_watch_single_and_split_allocs() {
+        const PAGE: usize = 0x1000;
+        const SPAN: usize = 0x1_0000;
+        unsafe {
+            // Single allocation: two textures separated by 64 KiB coalesce into 1 OS query.
+            let buf = IsolatedWatchBuf::new(4 * SPAN, 4 * SPAN);
+            // Reset write-watch state once so only our targeted write shows up.
+            let _ = written_pages_checked(buf.src, 4 * SPAN).expect("initial peek");
+            let mut reset_buf = [std::ptr::null_mut::<c_void>(); 64];
+            let mut n = reset_buf.len();
+            let mut ps = 0u32;
+            let rc = GetWriteWatch(
+                1,
+                buf.src as *const c_void,
+                4 * SPAN,
+                reset_buf.as_mut_ptr(),
+                &mut n,
+                &mut ps,
+            );
+            assert_eq!(rc, 0);
+
+            // Dirty only the second texture's second page.
+            let dirty_addr = buf.src + 2 * SPAN + PAGE;
+            *(dirty_addr as *mut u8) = 0x5A;
+
+            let items = vec![
+                AbaWatchItem {
+                    item_idx: 0,
+                    watch_base: buf.src,
+                    watch_len: SPAN,
+                    page_lo: buf.src,
+                    page_hi: buf.src + SPAN,
+                },
+                AbaWatchItem {
+                    item_idx: 1,
+                    watch_base: buf.src + 2 * SPAN,
+                    watch_len: SPAN,
+                    page_lo: buf.src + 2 * SPAN,
+                    page_hi: buf.src + 3 * SPAN,
+                },
+            ];
+            let mut queries = 0usize;
+            let mut results = std::collections::BTreeMap::new();
+            run_coalesced_aba_checks(
+                items,
+                ABA_COALESCE_MAX_GAP,
+                ABA_COALESCE_MAX_SPAN,
+                |base, len| {
+                    queries += 1;
+                    written_pages_checked(base, len)
+                },
+                |idx, res| {
+                    results.insert(idx, res.map(|(p, _)| p.to_vec()));
+                },
+            );
+            assert_eq!(queries, 1, "two nearby textures in one allocation coalesce into 1 query");
+            assert_eq!(results[&0], Some(vec![]));
+            assert_eq!(results[&1], Some(vec![dirty_addr]));
+
+            // Split allocations: force a merged query failure when spanning two separate allocs,
+            // confirming per-item fallback succeeds for both real `MEM_WRITE_WATCH` buffers.
+            let buf_a = IsolatedWatchBuf::new(SPAN, SPAN);
+            let buf_b = IsolatedWatchBuf::new(SPAN, SPAN);
+            let (lo, hi) = if buf_a.src < buf_b.src {
+                (buf_a.src, buf_b.src)
+            } else {
+                (buf_b.src, buf_a.src)
+            };
+            let split_items = vec![
+                AbaWatchItem { item_idx: 0, watch_base: lo, watch_len: SPAN, page_lo: lo, page_hi: lo + SPAN },
+                AbaWatchItem { item_idx: 1, watch_base: hi, watch_len: SPAN, page_lo: hi, page_hi: hi + SPAN },
+            ];
+            let mut split_results = std::collections::BTreeMap::new();
+            run_coalesced_aba_checks(
+                split_items,
+                usize::MAX,
+                usize::MAX,
+                |base, len| {
+                    if len > SPAN {
+                        // Simulate OS failure for a cross-allocation span.
+                        None
+                    } else {
+                        written_pages_checked(base, len)
+                    }
+                },
+                |idx, res| {
+                    split_results.insert(idx, res.is_some());
+                },
+            );
+            assert_eq!(split_results[&0], true);
+            assert_eq!(split_results[&1], true);
         }
     }
 }
