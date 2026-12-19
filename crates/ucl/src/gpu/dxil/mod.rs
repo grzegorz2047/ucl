@@ -36,6 +36,7 @@ mod lower_round;
 mod lower_valu;
 mod lower_wide;
 mod lower_window;
+pub(crate) mod single_window;
 pub mod module;
 pub mod ops;
 pub mod ops_core;

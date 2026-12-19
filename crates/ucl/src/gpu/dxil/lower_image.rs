@@ -137,10 +137,12 @@ impl Lw {
     }
 
     /// Move a finite float32 upward toward +inf by `g` ULPs (leaving NaN/Inf/g=0 unchanged).
-    fn bvh_grow_hi(&mut self, x: Value, g: Value) -> Value {
+    fn bvh_grow_hi(&mut self, x: Value, g: Value, g_nz: Value) -> Value {
+        if self.s.m.const_u64(g) == Some(0) {
+            return x;
+        }
         let u = self.bits(x);
         let mag = self.andc(u, 0x7FFF_FFFF);
-        let g_nz = self.nz(g);
         let finite = self.cmpc(Pred::ULt, mag, 0x7F80_0000);
         let active = self.land(g_nz, finite);
         let sign = self.andc(u, 0x8000_0000);
@@ -161,17 +163,18 @@ impl Lw {
     }
 
     /// Move a finite float32 downward toward -inf by `g` ULPs (leaving NaN/Inf/g=0 unchanged).
-    fn bvh_grow_lo(&mut self, x: Value, g: Value) -> Value {
+    fn bvh_grow_lo(&mut self, x: Value, g: Value, g_nz: Value) -> Value {
+        if self.s.m.const_u64(g) == Some(0) {
+            return x;
+        }
         let u = self.bits(x);
         let sign_bit = self.c(0x8000_0000);
         let neg_u = self.xor(u, sign_bit);
         let neg_x = self.f(neg_u);
-        let grown = self.bvh_grow_hi(neg_x, g);
+        let grown = self.bvh_grow_hi(neg_x, g, g_nz);
         let grown_u = self.bits(grown);
         let back_u = self.xor(grown_u, sign_bit);
-        let g_nz = self.nz(g);
-        let res = self.sel(g_nz, back_u, u);
-        self.f(res)
+        self.f(back_u)
     }
 
     /// `bvh_intersect`: one BVH node → 4 result dwords (written to temporaries).
@@ -209,6 +212,15 @@ impl Lw {
             bad_ray = self.lor(bad_ray, bc);
         }
         let ray_ok = self.lnot(bad_ray);
+        // Hoist zero constant, grow != 0 predicate, and per-axis inv degeneracy (isinf || == 0)
+        // once across all 8 Box32/Box16 child slab tests.
+        let z = self.fc(0.0);
+        let grow_nz = self.nz(grow);
+        let deg_inv = [0, 1, 2].map(|c| {
+            let ii = self.isinf(inv[c]);
+            let iz = self.fcmp(Pred::FOEq, inv[c], z);
+            self.lor(ii, iz)
+        });
         for box32 in [true, false] {
             let is_ty = self.cmpc(Pred::Eq, ty, if box32 { 5 } else { 4 });
             let is = self.land(ray_ok, is_ty);
@@ -261,26 +273,22 @@ impl Lw {
                         let le = lw.fcmp(Pred::FOLe, mn[c], mx[c]);
                         all = lw.land(all, le);
                     }
-                    let gmn = [lw.bvh_grow_lo(mn[0], grow), lw.bvh_grow_lo(mn[1], grow), lw.bvh_grow_lo(mn[2], grow)];
-                    let gmx = [lw.bvh_grow_hi(mx[0], grow), lw.bvh_grow_hi(mx[1], grow), lw.bvh_grow_hi(mx[2], grow)];
+                    let gmn = [lw.bvh_grow_lo(mn[0], grow, grow_nz), lw.bvh_grow_lo(mn[1], grow, grow_nz), lw.bvh_grow_lo(mn[2], grow, grow_nz)];
+                    let gmx = [lw.bvh_grow_hi(mx[0], grow, grow_nz), lw.bvh_grow_hi(mx[1], grow, grow_nz), lw.bvh_grow_hi(mx[2], grow, grow_nz)];
                     let d1 = lw.f3(gmn, o, Lw::fsub);
                     let t1 = lw.f3(d1, inv, Lw::fmul);
                     let d2 = lw.f3(gmx, o, Lw::fsub);
                     let t2 = lw.f3(d2, inv, Lw::fmul);
                     let mut lo = [pinf; 3];
                     let mut hi = [pinf; 3];
-                    let z = lw.fc(0.0);
                     for c in 0..3 {
                         let ge = lw.fcmp(Pred::FOGe, o[c], gmn[c]);
                         let le = lw.fcmp(Pred::FOLe, o[c], gmx[c]);
                         let slab = lw.land(ge, le);
-                        let ii = lw.isinf(inv[c]);
-                        let iz = lw.fcmp(Pred::FOEq, inv[c], z);
                         let t1_nan = lw.isnan(t1[c]);
                         let t2_nan = lw.isnan(t2[c]);
-                        let deg_inv = lw.lor(ii, iz);
                         let deg_t = lw.lor(t1_nan, t2_nan);
-                        let deg = lw.lor(deg_inv, deg_t);
+                        let deg = lw.lor(deg_inv[c], deg_t);
                         let l0 = lw.sel(slab, ninf, pinf);
                         let h0 = lw.sel(slab, pinf, ninf);
                         let mn_t = lw.fmin(t1[c], t2[c]);
@@ -3118,6 +3126,12 @@ mod heap_bounds_tests {
             assert!(
                 dis.lines().any(|l| l.contains("@dx.op.binary.f32(i32 35,") && l.contains("float 0.000000e+00)")),
                 "expected fmax(a, 0.0) clamp on tn in bvh_intersect DXIL:\n{dis}"
+            );
+            // Hoisted inv degeneracy must emit at most 6 isInf ops (3 ray-input + 3 hoisted), not 27.
+            let isinf_count = dis.matches("@dx.op.isSpecialFloat.f32(i32 9,").count();
+            assert!(
+                isinf_count <= 6,
+                "expected hoisted inv isInf checks (<= 6, got {isinf_count}):\n{dis}"
             );
         }
 

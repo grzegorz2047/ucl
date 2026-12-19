@@ -72,7 +72,8 @@ impl ComputeBuildKey {
         shader: Arc<[u8]>,
         split_wave64: bool,
     ) -> Self {
-        let policy = crate::gpu::recomp::pso::compute_policy_key_for_shader(&shader);
+        let mut policy = crate::gpu::recomp::pso::compute_policy_key_for_shader(&shader);
+        policy.x64_compact_lds &= split_wave64;
         let windows = crate::gpu::recomp::pso::compute_windows_for_blob(&shader, crate::gpu::recomp::pso::mem_windows());
         Self::from_descriptor(
             device,

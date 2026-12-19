@@ -50,6 +50,7 @@ pub(crate) struct ComputePolicyKey {
     pub x64_uniform_barrier_sync: bool,
     pub x64_partner_present_verified: bool,
     pub x64_compute_linearize: bool,
+    pub x64_compact_lds: bool,
     pub two_pass_mesh_preclear_nan: bool,
     pub compute_follow_samplers: bool,
     pub direct_compact: Option<bool>,
@@ -60,8 +61,27 @@ pub(crate) struct ComputePolicyKey {
     pub exact_rcp: bool,
 }
 
+/// Filter the cache namespace before lowering. This conservative subset can still
+/// fall back to the original storage planner if the CFG needs counter synchronization.
+fn compact_lds_candidate(blob: &[u8], stage: Stage, split: bool) -> bool {
+    use crate::gpu::dxil::kernel::compact_lds;
+    if !split || stage != Stage::Compute || !compact_lds::enabled() {
+        return false;
+    }
+    let Some(sh) = xbox::parse(blob) else { return false };
+    let Some(f) = sh.fssm.iter().find(|f| f.stages.first().is_some_and(|s| s.hw == 6)) else { return false };
+    let Some(Mode::Compute(cs)) = interface(blob, &sh, f) else { return false };
+    if !compact_lds::candidate(&cs, true, split) {
+        return false;
+    }
+    let Some(p) = f.programs.first() else { return false };
+    let Some(code) = f.data.get(p.offset..p.offset.saturating_add(p.len)) else { return false };
+    super::fssm_wave64(f, code)
+}
+
 pub(crate) fn compute_policy_key_for_shader(shader: &[u8]) -> ComputePolicyKey {
     let mut k = compute_policy_key();
+    k.x64_compact_lds = k.x64_compact_lds && compact_lds_candidate(shader, Stage::Compute, true);
     if k.native_16bit_store
         && !crate::gpu::dxil::compute_blob_uses_native_16bit_store(shader)
     {
@@ -220,6 +240,7 @@ pub(crate) fn compute_policy_key() -> ComputePolicyKey {
         x64_uniform_barrier_sync: crate::gpu::recomp::emit::x64_uniform_barrier_sync_wanted(),
         x64_partner_present_verified: crate::gpu::recomp::emit::x64_partner_present_verified_wanted(),
         x64_compute_linearize: crate::gpu::recomp::emit::x64_compute_linearize_wanted(),
+        x64_compact_lds: crate::gpu::dxil::kernel::compact_lds::enabled(),
         two_pass_mesh_preclear_nan: crate::gpu::recomp::emit::two_pass_mesh_preclear_nan_wanted(),
         compute_follow_samplers: super::compute_follow_samplers_wanted(),
         // The HLSL path can route enormous compute programs through the direct translator too.
@@ -532,6 +553,7 @@ fn console_to_dxil_in_cache(
         quad_sample_mask,
         nv_user_zero,
         exact_rcp,
+        compact_lds: compact_lds_candidate(blob, stage, split_wave64),
         cache_dir: cache_dir.to_path_buf(),
     };
     // with `UCL_DIRECT_DXIL` the disk entries live under their own identity (backend tag,
@@ -596,7 +618,34 @@ mod translated {
 
     /// The direct translator's version: `TRANSLATOR_VERSION` and the hash of its sources (build.rs).
     pub(super) fn direct_version(version: u32, source: &str) -> u64 {
-        identity_for(source, &version.to_string())
+        let id = identity_for(source, &version.to_string());
+        single_window_version(id, crate::gpu::dxil::single_window::enabled())
+    }
+
+    fn single_window_version(id: u64, enabled: bool) -> u64 {
+        if enabled {
+            identity_for(&id.to_string(), "single-window-path-v1")
+        } else {
+            id
+        }
+    }
+
+    #[cfg(all(test, feature = "t-recomp"))]
+    #[test]
+    fn single_window_cache_namespaces() {
+        let src = env!("UCL_DIRECT_DXIL_SOURCE_ID");
+        let v = crate::gpu::dxil::kernel::TRANSLATOR_VERSION;
+        let base = identity_for(src, &v.to_string());
+        let off = single_window_version(base, false);
+        let on = single_window_version(base, true);
+        assert_eq!(off, base);
+        assert_ne!(off, on);
+        for b in [Backend::DirectCompute, Backend::DirectAll] {
+            assert_ne!(identity_with("s", "t", b, off), identity_with("s", "t", b, on));
+        }
+        assert_eq!(identity_with("s", "t", Backend::Hlsl, off), identity_with("s", "t", Backend::Hlsl, on));
+        let enabled = std::env::var("UCL_DXIL_SINGLE_WINDOW_PATH").as_deref() == Ok("1");
+        assert_eq!(direct_version(v, src), single_window_version(base, enabled));
     }
 
     /// `identity_for` of `backend`: unchanged for the HLSL path (its entries stay valid),
@@ -1390,6 +1439,13 @@ mod translated {
         out
     }
 
+    pub(super) fn compact_lds_identity(ident: u64, active: bool) -> u64 {
+        if ident == 0 || !active {
+            return ident;
+        }
+        identity_for(&ident.to_string(), concat!("ucl-x64-proven-lds-v2-", env!("UCL_DIRECT_DXIL_SOURCE_ID")))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn cached_rerouted_for_ps(
         dir: &Path,
@@ -1407,8 +1463,9 @@ mod translated {
         if ident == 0 {
             return translate().map(|(c, _)| c);
         }
-        let ident = effective_identity(ident, blob, stage);
-        let rerouted_direct = effective_identity_for(direct, blob, stage, true);
+        let compact = super::compact_lds_candidate(blob, stage, split);
+        let ident = compact_lds_identity(effective_identity(ident, blob, stage), compact);
+        let rerouted_direct = compact_lds_identity(effective_identity_for(direct, blob, stage, true), compact);
         let rerouted = rerouted_identity(ident, rerouted_direct);
         for id in [ident, rerouted] {
             if let Some(c) = load_in(&file_for_ps(dir, id, blob, stage, sampler_base, windows, split, rt32_mask, quad_sample_mask), id, blob) {
@@ -1699,6 +1756,7 @@ struct ShaderKey {
     quad_sample_mask: bool,
     nv_user_zero: bool,
     exact_rcp: bool,
+    compact_lds: bool,
     cache_dir: PathBuf,
 }
 
@@ -2407,6 +2465,7 @@ fn console_mesh_cs_with(
             quad_sample_mask: false,
             nv_user_zero: false,
             exact_rcp: crate::gpu::dxil::kernel::exact_rcp_enabled(),
+            compact_lds: false,
             cache_dir: cache_dir.to_path_buf(),
         };
         let from_disk = || translated::cached_for(cache_dir, blob, Stage::Mesh, 0, windows, split, 0, || compile_one().map(|c| (c, false)));
@@ -2585,6 +2644,7 @@ pub fn console_direct_mesh(
             quad_sample_mask: false,
             nv_user_zero: crate::gpu::dxil::kernel::nv_user_zero_enabled(),
             exact_rcp: crate::gpu::dxil::kernel::exact_rcp_enabled(),
+            compact_lds: false,
             cache_dir: dir.clone(),
         };
         let from_disk = || {
@@ -2750,6 +2810,7 @@ fn console_geometry_cs_with(
             quad_sample_mask: false,
             nv_user_zero: false,
             exact_rcp: crate::gpu::dxil::kernel::exact_rcp_enabled(),
+            compact_lds: false,
             cache_dir: cache_dir.to_path_buf(),
         };
         let from_disk = || translated::cached_for(cache_dir, &blob, Stage::Geometry, 0, windows, split_wave64, 0, || compile_one().map(|c| (c, false)));

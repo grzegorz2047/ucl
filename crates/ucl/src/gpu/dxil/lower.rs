@@ -408,6 +408,8 @@ pub struct Lw {
     /// `Entry::Kernel` test-harness entry (`u0` holds per-lane VGPRs alongside SGPRs);
     /// disables post-`optimize()` heap-handle uniformity refinement.
     pub is_kernel_entry: bool,
+    /// Guest compute only. Mesh and Geometry can also lower to Stage::Compute.
+    pub is_compute_entry: bool,
     /// True while lowering an instruction whose active memory window (`VAR_WIN`) is provably
     /// wave-uniform (e.g. RDNA2 SMEM `s_load_*` / `s_buffer_load_*`).
     pub cur_win_uniform: bool,

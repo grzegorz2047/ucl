@@ -293,7 +293,7 @@ pub(crate) fn patch_ps_32bit_exports(insts: &mut [Decoded], rt32_mask: u8, mrt_m
                 ((256..512).contains(&s0) && s1 < 256).then(|| (s0 - 256, s1))
             }
             "ENC_VOP3" => {
-                if f("ABS") != 0 || f("NEG") != 0 || f("CLMP") != 0 || f("OMOD") != 0 {
+                if f("ABS") != 0 || f("NEG") != 0 || f("CLAMP") != 0 || f("OMOD") != 0 {
                     return None;
                 }
                 let s0 = f("SRC0");
@@ -3464,5 +3464,32 @@ mod constant_samplers_tests {
                 "unmodeled control transfer must fall back to block-local and not carry S# across"
             );
         }
+    }
+
+    #[test]
+    fn patch_ps_32bit_exports_preserves_vop3_pkrtz_with_clamp() {
+        let enc = |n, e, f: &[(&str, u64)], lit| rdna2::encode(n, e, f, lit).unwrap();
+        let make_prog = |clamp: u64| {
+            let mut code = enc(
+                "V_CVT_PKRTZ_F16_F32",
+                "ENC_VOP3",
+                &[("VDST", 0), ("SRC0", 256 + 1), ("SRC1", 256 + 2), ("CLAMP", clamp)],
+                None,
+            );
+            code.extend(enc("EXP", "ENC_EXP", &[("TARGET", 0), ("EN", 0x3), ("COMPR", 1), ("VSRC0", 0), ("DONE", 1)], None));
+            code.extend(enc("S_ENDPGM", "ENC_SOPP", &[], None));
+            decode_all(&code).0
+        };
+        let mut map = [None; 8];
+        map[0] = Some(0);
+
+        let mut clamped = make_prog(1);
+        patch_ps_32bit_exports(&mut clamped, 1, &map);
+        assert_eq!(clamped[1].inst.name, "EXP");
+        assert_eq!(rdna2::field_value(clamped[1].enc, &clamped[1].words, "COMPR"), Some(1), "CLAMP=1 VOP3 PKRTZ must stay compressed");
+
+        let mut unclamped = make_prog(0);
+        patch_ps_32bit_exports(&mut unclamped, 1, &map);
+        assert_eq!(rdna2::field_value(unclamped[1].enc, &unclamped[1].words, "COMPR"), Some(0), "CLAMP=0 VOP3 PKRTZ must expand to 32-bit");
     }
 }

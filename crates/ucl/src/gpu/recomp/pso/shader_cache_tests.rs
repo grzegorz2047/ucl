@@ -290,6 +290,7 @@ fn key(hash: u64) -> ShaderKey {
         quad_sample_mask: false,
         nv_user_zero: false,
         exact_rcp: false,
+        compact_lds: false,
         cache_dir: "cache".into(),
     }
 }
@@ -1229,6 +1230,7 @@ fn nv_user_zero_partitions_only_graphics_cache_identities_and_keys() {
         quad_sample_mask: false,
         nv_user_zero: false,
         exact_rcp: false,
+        compact_lds: false,
         cache_dir: PathBuf::from("cache"),
     };
     let key_on = ShaderKey { nv_user_zero: true, ..key_off.clone() };
@@ -1964,4 +1966,23 @@ fn compute_follow_samplers_salts_compute_and_mesh_in_direct_and_hlsl_and_default
     assert!(!pk_off.compute_follow_samplers);
     assert!(pk_on.compute_follow_samplers);
     assert_ne!(pk_on, pk_off);
+}
+
+#[test]
+fn compact_lds_cache_identity_is_scoped() {
+    use translated::compact_lds_identity;
+    assert_eq!(compact_lds_identity(0, true), 0);
+    assert_eq!(compact_lds_identity(0, false), 0);
+    assert_eq!(compact_lds_identity(42, false), 42);
+    assert_ne!(compact_lds_identity(42, true), 42);
+    assert_ne!(compact_lds_identity(42, true), compact_lds_identity(43, true));
+
+    let actual = env!("UCL_DIRECT_DXIL_SOURCE_ID");
+    assert_eq!(actual.len(), 16);
+    assert!(actual.bytes().all(|b| b.is_ascii_hexdigit()));
+    for stage in [Stage::Vertex,Stage::Pixel,Stage::Mesh,Stage::Geometry] {
+        assert!(!compact_lds_candidate(&[],stage,true));
+    }
+    assert!(!compact_lds_candidate(&[],Stage::Compute,false));
+    assert!(!compact_lds_candidate(&[],Stage::Compute,true));
 }
