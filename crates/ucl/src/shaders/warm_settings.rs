@@ -25,7 +25,7 @@ fn semantic_pipeline_setting(name: &str) -> bool {
         "UCL_X64_PARTNER_PRESENT_VERIFIED" | "UCL_X64_PURE_LANE_W32" | "UCL_X64_UNIFORM_BARRIER_SYNC" |
         "UCL_XC" | "UCL_XS" | "UCL_XW" | "UCL_X_FAIL" | "UCL_X_LDS_ORDER" |
         "UCL_X_LDS_TOP" | "UCL_X_SLOT" | "UCL_X_SPIN" | "UCL_X_THREADS" | "UCL_X_WAVES")
-        || matches!(name, "UCL_DXIL_OPT_V2" | "UCL_WATERFALL_COLLAPSE")
+        || matches!(name, "UCL_DXIL_OPT_V2" | "UCL_WATERFALL_COLLAPSE" | "UCL_X64_COMPACT_LDS" | "UCL_DXIL_SINGLE_WINDOW_PATH")
 }
 
 /// Matches `hle::d3d12x::device_x::stream_dynamic_depth_bias_for` (default OFF; opt-in via
@@ -53,6 +53,7 @@ pub(super) fn warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, 
             continue;
         }
         let value = value.to_string_lossy().into_owned();
+        if name == "UCL_DXIL_SINGLE_WINDOW_PATH" && value != "1" { continue; }
         // `UCL_COHERENT_IMAGES=sync` and `=0` share the base warm pack (`local-*.plib` and
         // `translated/v2/`): selected shaders carry their own translated DXIL & pipeline-library
         // entry name, while ~90-95% of pipelines remain warm hits. Only global `=1`/`all`
@@ -178,6 +179,7 @@ fn legacy_warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, std:
     for (name, value) in vars {
         let name = name.to_string_lossy().to_ascii_uppercase();
         if !name.starts_with("UCL_") { continue; }
+        if name == "UCL_DXIL_SINGLE_WINDOW_PATH" && value.to_string_lossy() != "1" { continue; }
         if matches!(name.as_str(),
             "UCL_HOST" | "UCL_DATA_ROOT" | "UCL_ADAPTER" | "UCL_DXIL_CACHE" | "UCL_UMA_MB" |
             "UCL_PRECOMPILE_PARENT" | "UCL_PREPARATION_PARENT" | "UCL_PREPARATION_MENU" |
@@ -692,4 +694,17 @@ fn history_scan_pack_preserves_warm_settings_and_migration() {
     changed[0].1 = "0".into();
     assert_ne!(warm_settings(base.clone()), warm_settings(changed.clone()));
     assert_ne!(legacy_warm_settings(base), legacy_warm_settings(changed));
+}
+
+#[cfg(all(test, any(feature = "t-recomp", feature = "t-d3d12x-real", feature = "t-core-host")))]
+#[test]
+fn single_window_warm_keys() {
+    use std::ffi::OsString;
+    let vars = |v: &str| vec![(OsString::from("UCL_DXIL_SINGLE_WINDOW_PATH"), OsString::from(v))];
+    for off in ["0", "", "true"] {
+        assert_eq!(warm_settings(vars(off)), warm_settings(Vec::new()));
+        assert_eq!(legacy_warm_settings(vars(off)), legacy_warm_settings(Vec::new()));
+    }
+    assert_ne!(warm_settings(vars("1")), warm_settings(Vec::new()));
+    assert_ne!(legacy_warm_settings(vars("1")), legacy_warm_settings(Vec::new()));
 }

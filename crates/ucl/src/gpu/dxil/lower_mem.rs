@@ -402,6 +402,12 @@ impl Lw {
             if nonuniform && self.uniform_mem_handles {
                 if let Some(bf) = self.cur_win_bounded_fast {
                     let prev_fast = self.cur_win_bounded_fast.take();
+                    if super::single_window::use_slow(self, bf) {
+                        // Same guarded fallback as the failed vote, including no secondary wave hoist.
+                        let slow = self.with_mem_many_tys_opt(guard, false, out_tys, f);
+                        self.cur_win_bounded_fast = prev_fast;
+                        return slow;
+                    }
                     let (no_carry, base_w) = self.eval_bounded_fast(bf, w, guard);
                     let from = self.cur();
                     let fast = self.block(None);
@@ -729,6 +735,12 @@ impl Lw {
             if !win_uniform && self.uniform_mem_handles {
                 if let Some(bf) = self.cur_win_bounded_fast {
                     let prev_fast = self.cur_win_bounded_fast.take();
+                    if super::single_window::use_slow(self, bf) {
+                        // Same guarded fallback as the failed vote, including no secondary wave hoist.
+                        let slow = self.with_mem_i32s_opt(guard, false, n, f);
+                        self.cur_win_bounded_fast = prev_fast;
+                        return slow;
+                    }
                     let (no_carry, base_w) = self.eval_bounded_fast(bf, w, guard);
                     let from = self.cur();
                     let fast = self.block(None);
@@ -823,6 +835,12 @@ impl Lw {
             if !self.cur_win_uniform && self.uniform_mem_handles && self.s.m.const_u64(w).is_none() {
                 if let Some(bf) = self.cur_win_bounded_fast {
                     let prev_fast = self.cur_win_bounded_fast.take();
+                    if super::single_window::use_slow(self, bf) {
+                        // Same guarded fallback as the failed vote, including no secondary wave hoist.
+                        self.with_mem_void_opt(guard, false, f);
+                        self.cur_win_bounded_fast = prev_fast;
+                        return;
+                    }
                     let (no_carry, base_w) = self.eval_bounded_fast(bf, w, guard);
                     let from = self.cur();
                     let fast = self.block(None);

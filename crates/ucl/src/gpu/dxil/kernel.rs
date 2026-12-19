@@ -9,6 +9,12 @@
 //! `recomp::CsInterface`): user SGPRs from `io`, then the enabled group ids
 //! and TG_SIZE; v0..v2 = thread id in the group; results only through memory.
 
+#[path = "compact_lds.rs"]
+pub(crate) mod compact_lds;
+
+#[path = "lds_proof.rs"]
+mod lds_proof;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::cfg::{Cfg, Term};
@@ -289,7 +295,7 @@ fn uses_native_16bit_store(entry: &Entry, wanted: bool) -> bool {
 /// `pso::translated::effective_identity`); Vertex, Pixel, and Geometry retain non-uniform handles
 /// to guarantee zero bindless graphics texture/sampler scalarization.
 fn uses_uniform_mem_handles(entry: &Entry, wanted: bool) -> bool {
-    wanted && matches!(entry, Entry::Kernel | Entry::Compute(_) | Entry::Mesh(_))
+    wanted && matches!(entry, Entry::Kernel | Entry::Compute(_) | Entry::Mesh(_) | Entry::DirectMesh { .. })
 }
 
 #[cfg(test)]
@@ -377,6 +383,8 @@ fn uniform_mem_handles_marks_smem_uniform_and_dedups_st_part_handles() {
     assert!(uses_uniform_mem_handles(&Entry::Kernel, true));
     assert!(uses_uniform_mem_handles(&Entry::Compute(CsInterface::default()), true));
     assert!(uses_uniform_mem_handles(&Entry::Mesh(MsInterface::default()), true));
+    assert!(uses_uniform_mem_handles(&Entry::DirectMesh { ms: MsInterface::default(), ps_inputs: None, guest_wave64: false }, true));
+    assert!(!uses_uniform_mem_handles(&Entry::DirectMesh { ms: MsInterface::default(), ps_inputs: None, guest_wave64: false }, false));
     assert!(!uses_uniform_mem_handles(&Entry::Vertex(VsInterface::default()), true));
     assert!(!uses_uniform_mem_handles(&Entry::Pixel(PsInterface::default()), true));
     assert!(!uses_uniform_mem_handles(&Entry::Geometry(GsInterface::default()), true));
@@ -644,6 +652,8 @@ fn translate_entry_with(
     #[cfg(test)]
     let no_waterfall_collapse = super::waterfall::NO_WATERFALL_COLLAPSE.with(|c| c.get());
     #[cfg(test)]
+    let window_probe = super::single_window::probe::current();
+    #[cfg(test)]
     let per_access_coherent_test = crate::gpu::recomp::emit::per_access_coherent_test_override();
     #[cfg(test)]
     let coherent_images_test = crate::gpu::recomp::emit::coherent_images_test_override();
@@ -683,6 +693,8 @@ fn translate_entry_with(
             super::module::NO_SELECT_FOLD.with(|c| c.set(no_select_fold));
             #[cfg(test)]
             super::waterfall::NO_WATERFALL_COLLAPSE.with(|c| c.set(no_waterfall_collapse));
+            #[cfg(test)]
+            let _window_probe = super::single_window::probe::enter(window_probe);
             #[cfg(test)]
             let _per_access_guard = per_access_coherent_test.map(crate::gpu::recomp::emit::set_per_access_coherent_for_test);
             #[cfg(test)]
@@ -1095,15 +1107,22 @@ fn translate_on_this_thread(
         Entry::Compute(cs) => cs.lds_bytes,
         _ => None,
     };
-    let dm_loop_any = lw.finalize_storage(
-        uses_lds_storage,
-        storage_slot,
-        has_s_barrier,
-        mesh_spin,
-        uniform_barriers,
-        needs_dm_loop_any,
-        guest_lds_bytes,
-    )?;
+    let dm_loop_any = if compact_lds::enabled() && compact_lds::install(
+        &mut lw, &entry, &cfg, uses_lds_storage, storage_slot, has_s_barrier, mesh_spin,
+        uniform_barriers, needs_dm_loop_any,
+    ) {
+        None
+    } else {
+        lw.finalize_storage(
+            uses_lds_storage,
+            storage_slot,
+            has_s_barrier,
+            mesh_spin,
+            uniform_barriers,
+            needs_dm_loop_any,
+            guest_lds_bytes,
+        )?
+    };
     if compute && split && lw.partner == Partner::Present && !lw.present_double_buf {
         let n = PARTNER_SINGLE_BUF_FALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         if n <= 8 || n.is_power_of_two() || n % 64 == 0 {
@@ -2320,6 +2339,7 @@ impl Lw {
             sgpr_div_branch_pcs: Default::default(),
             has_ps_local_masks: false,
             is_kernel_entry: kernel,
+            is_compute_entry: matches!(entry, Entry::Compute(_)),
             cur_win_uniform: false,
             cur_win_bounded_fast: None,
             cur_img_srsrc_nonuniform: true,
