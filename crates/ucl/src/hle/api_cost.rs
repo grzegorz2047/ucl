@@ -102,6 +102,7 @@ pub const fn is_sub_call(call: Call) -> bool {
 /// Coherent single-writer `(count, ns)` counter pair protected by a seqlock generation
 /// (odd while updating, even when quiescent). Safe for `ON_SUBMITTER` because `SUBMITTER`
 /// latches at most one thread ID via `compare_exchange(0, tid)` for the process lifetime.
+#[repr(align(64))]
 struct CounterPair {
     seq: AtomicU64,
     count: AtomicU64,
@@ -145,8 +146,18 @@ impl CounterPair {
     }
 }
 
-/// calls, nanoseconds (sub-µs calls accumulate without per-call truncation; exposed as µs)
-static COST: [[AtomicU64; 2]; CALLS.len()] = [const { [AtomicU64::new(0), AtomicU64::new(0)] }; CALLS.len()];
+#[repr(align(64))]
+struct PaddedCost([AtomicU64; 2]);
+
+impl PaddedCost {
+    const fn new() -> Self {
+        Self([AtomicU64::new(0), AtomicU64::new(0)])
+    }
+}
+
+/// calls, nanoseconds (sub-µs calls accumulate without per-call truncation; exposed as µs).
+/// Padded to 64-byte cache lines to eliminate multi-thread false sharing across adjacent slots.
+static COST: [PaddedCost; CALLS.len()] = [const { PaddedCost::new() }; CALLS.len()];
 /// the same on the submitting thread (`SUBMITTER`), read coherently via `CounterPair`'s seqlock
 static ON_SUBMITTER: [CounterPair; CALLS.len()] = [const { CounterPair::new() }; CALLS.len()];
 /// the thread that makes the title's submits (0: none seen, or `UCL_LOOK_STATS` is not 2)
@@ -182,7 +193,7 @@ fn this_thread() -> u32 {
 pub fn add(call: Call, d: Duration) {
     let ns = d.as_nanos().min(u64::MAX as u128) as u64;
     let idx = call as usize;
-    let c = &COST[idx];
+    let c = &COST[idx].0;
     c[0].fetch_add(1, Ordering::Relaxed);
     c[1].fetch_add(ns, Ordering::Relaxed);
     let s = SUBMITTER.load(Ordering::Acquire);
@@ -200,7 +211,7 @@ pub fn note_submitter() {
 
 /// (calls, microseconds) so far, in the order of `CALLS`.
 pub fn totals() -> [(u64, u64); CALLS.len()] {
-    std::array::from_fn(|k| (COST[k][0].load(Ordering::Relaxed), COST[k][1].load(Ordering::Relaxed) / 1000))
+    std::array::from_fn(|k| (COST[k].0[0].load(Ordering::Relaxed), COST[k].0[1].load(Ordering::Relaxed) / 1000))
 }
 
 /// Coherent `(calls, microseconds)` snapshot of the submitting thread, in the order of `CALLS`.

@@ -171,3 +171,11 @@ fn submitter_summary_describes_straddling_completed_call_without_untimed_claim()
     assert_eq!(tick2, "1 blocking fence waits in 2500 ms; completed 2500 ms (window 2000 ms)");
     assert!(!tick2.contains("untimed"), "{tick2}");
 }
+
+#[test]
+fn cost_and_counter_pair_are_cache_line_aligned() {
+    assert!(std::mem::align_of::<PaddedCost>() >= 64);
+    assert!(std::mem::size_of::<PaddedCost>() >= 64);
+    assert!(std::mem::align_of::<CounterPair>() >= 64);
+    assert!(std::mem::size_of::<CounterPair>() >= 64);
+}
