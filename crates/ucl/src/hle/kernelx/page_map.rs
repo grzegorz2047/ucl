@@ -2,6 +2,105 @@
 
 use super::*;
 
+/// One update per mid-call drain, never per page. The scope is reset by
+/// AwayReclaimScope at the beginning and end of an individual mapping.
+#[derive(Default, Clone, Copy)]
+pub(super) struct HomeDrains {
+    sum: usize,
+    high: usize,
+    drains: usize,
+}
+
+impl HomeDrains {
+    fn add(&mut self, pages: usize) {
+        self.sum = self.sum.saturating_add(pages);
+        self.high = self.high.max(pages);
+        self.drains = self.drains.saturating_add(1);
+    }
+}
+
+mod home_trace {
+    use super::HomeDrains;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::OnceLock;
+
+    #[derive(Default)]
+    struct Counts {
+        calls: AtomicU64,
+        os_high: AtomicU64,
+        os_large: AtomicU64,
+        home_high: AtomicU64,
+        home_large: AtomicU64,
+    }
+
+    fn crossing(old: u64, new: u64) -> bool {
+        new > 512 && (old <= 512 || new.ilog2() > old.ilog2())
+    }
+
+    impl Counts {
+        fn record(&self, os: u64, home: u64) -> Option<[u64; 5]> {
+            let count = self.calls.fetch_add(1, Relaxed).wrapping_add(1);
+            let old_os = self.os_high.fetch_max(os, Relaxed);
+            let old_home = self.home_high.fetch_max(home, Relaxed);
+            if os > 512 {
+                self.os_large.fetch_add(1, Relaxed);
+            }
+            if home > 512 {
+                self.home_large.fetch_add(1, Relaxed);
+            }
+            (count.is_power_of_two() || crossing(old_os, os) || crossing(old_home, home)).then(|| {
+                [count, old_os.max(os), self.os_large.load(Relaxed), old_home.max(home), self.home_large.load(Relaxed)]
+            })
+        }
+    }
+
+    // Only after dropping both AWAY and the pending decommit guard. Count
+    // prepared OS ranges and accepted home pages independently. An accepted
+    // decommit may cover uncommitted pages. Neither metric measures RSS.
+    pub(super) fn observe(
+        scatter: bool, null: bool, n: usize, os: usize, sparse: usize, early: HomeDrains,
+        tail: usize, ok: bool, map_us: u128, tail_us: u128,
+    ) {
+        static ACTIVE: OnceLock<bool> = OnceLock::new();
+        if n <= 512 || !*ACTIVE.get_or_init(|| std::env::var("UCL_TRACE_HOME_RETURNS").as_deref() == Ok("1")) {
+            return;
+        }
+        static ALL: OnceLock<[Counts; 4]> = OnceLock::new();
+        let stats = &ALL.get_or_init(Default::default)[2 * scatter as usize + null as usize];
+        let high = early.high.max(tail);
+        if let Some([calls, os_high, os_large, home_high, home_large]) = stats.record(os as u64, high as u64) {
+            crate::xlog_info!(
+                "kernelx: home returns n_gt512=1 scatter={} null={} calls={calls} os_high={os_high} os_large={os_large} home_high={home_high} home_large={home_large} n={n} os={os} sparse={sparse} early={} drains={} largest={} tail={tail} ok={} map_us={map_us} tail_us={tail_us}",
+                scatter as u8, null as u8, early.sum, early.drains, early.high, ok as u8
+            );
+        }
+    }
+
+    #[test]
+    fn home_trace_detects_separate_pressure_directions() {
+        let c = Counts::default();
+        assert_eq!(c.record(512, 512), Some([1, 512, 0, 512, 0]));
+        assert_eq!(c.record(0, 0), Some([2, 512, 0, 512, 0]));
+        assert_eq!(c.record(513, 0), Some([3, 513, 1, 512, 0]));
+        assert_eq!(c.record(0, 0), Some([4, 513, 1, 512, 0]));
+        assert_eq!(c.record(0, 513), Some([5, 513, 1, 513, 1]));
+        assert_eq!(c.record(999, 999), None);
+        assert_eq!(c.record(0, 1024), Some([7, 999, 2, 1024, 3]));
+        assert_eq!(Counts::default().record(0, 4096), Some([1, 0, 0, 4096, 1]));
+    }
+
+    #[test]
+    fn home_trace_distinguishes_peak_from_total() {
+        let mut d = HomeDrains::default();
+        for n in [512, 512, 512, 0, 128] {
+            d.add(n);
+        }
+        assert_eq!((d.drains, d.sum, d.high), (5, 1664, 512));
+        let next = HomeDrains::default();
+        assert_eq!((next.drains, next.sum, next.high), (0, 0, 0));
+    }
+}
+
 /// Where UCL keeps page `page`'s bytes now: the address the title mapped it at last, else its
 /// home (`true`); `(0, false)` when no allocated page has that number. Caller holds AWAY.
 pub(super) fn place_of(away: Option<&Away>, page: usize) -> (usize, bool) {
@@ -475,6 +574,121 @@ pub(crate) unsafe fn commit_cpu_copy(start: usize, len: usize) -> bool {
     !commit_cpu_alloc(start as *const c_void, len, mem::MEM_COMMIT, mem::PAGE_READWRITE).is_null()
 }
 
+/// Adjacent sparse windows can have distinct OS reservations. Never merge
+/// a sparse window with plain addresses on its other side either.
+#[inline]
+fn follows_in_home_window(end: usize, next: usize) -> bool {
+    end == next && end % crate::gpu::uma::WINDOW != 0
+}
+
+/// Old homes sorted by address may span adjacent, separately reserved physical
+/// blocks. Keep a single OS call in the common case. On rejection, retry each
+/// complete title page once and credit only successful calls. These counts
+/// describe accepted decommits, not resident bytes or page-file savings.
+#[inline]
+fn return_home_pages(start: usize, len: usize, mut release: impl FnMut(usize, usize) -> bool) -> usize {
+    debug_assert!(len > 0 && len % PHYS_PAGE == 0);
+    if release(start, len) {
+        return len / PHYS_PAGE;
+    }
+    if len == PHYS_PAGE {
+        return 0;
+    }
+    (0..len / PHYS_PAGE)
+        .filter(|&i| release(start + i * PHYS_PAGE, PHYS_PAGE))
+        .count()
+}
+
+#[cfg(test)]
+mod home_return_tests {
+    use super::{follows_in_home_window, return_home_pages, PHYS_PAGE as P};
+
+    #[test]
+    fn adjacent_windows_do_not_share_a_release() {
+        let w = crate::gpu::uma::WINDOW;
+        assert!(follows_in_home_window(w - P, w - P));
+        assert!(!follows_in_home_window(w, w));
+        assert!(!follows_in_home_window(w + P, w + 2 * P));
+    }
+
+    #[test]
+    fn fast_path_uses_one_call() {
+        let mut calls = Vec::new();
+        let released = return_home_pages(P, 4 * P, |a, n| {
+            calls.push((a, n));
+            true
+        });
+        assert_eq!(released, 4);
+        assert_eq!(calls, [(P, 4 * P)]);
+    }
+
+    #[test]
+    fn rejected_range_is_returned_page_by_page() {
+        let mut calls = Vec::new();
+        let pages = return_home_pages(2 * P, 3 * P, |a, n| {
+            calls.push((a, n));
+            n == P
+        });
+        assert_eq!(pages, 3);
+        assert_eq!(calls, [(2 * P, 3 * P), (2 * P, P), (3 * P, P), (4 * P, P)]);
+    }
+
+    #[test]
+    fn a_failed_page_is_never_credited_or_retried_alone() {
+        let mut calls = 0;
+        let released = return_home_pages(P, P, |_, _| {
+            calls += 1;
+            false
+        });
+        assert_eq!(released, 0);
+        assert_eq!(calls, 1);
+        assert_eq!(return_home_pages(P, 3 * P, |a, n| n == P && a != 2 * P), 2);
+        assert_eq!(return_home_pages(P, 3 * P, |_, _| false), 0);
+    }
+}
+
+#[cfg(all(test, feature = "t-core-host", target_os = "windows"))]
+#[test]
+fn home_return_across_real_reservations() {
+    // Restrict all VM operations to pages owned by this test. Never assume
+    // addresses are still available after releasing the probe reservation.
+    const P: usize = PHYS_PAGE;
+    unsafe {
+        let p = (0..8)
+            .find_map(|_| {
+                let probe = mem::VirtualAlloc(std::ptr::null(), 3 * P, mem::MEM_RESERVE, mem::PAGE_READWRITE);
+                assert!(!probe.is_null());
+                let base = probe as usize;
+                assert_ne!(mem::VirtualFree(probe, 0, mem::MEM_RELEASE), 0);
+                let mut owned = Vec::new();
+                for (a, n) in [(base, 2 * P), (base + 2 * P, P)] {
+                    let ptr = mem::VirtualAlloc(a as *const c_void, n, mem::MEM_RESERVE | mem::MEM_COMMIT, mem::PAGE_READWRITE);
+                    if !ptr.is_null() {
+                        owned.push(ptr);
+                    }
+                    if ptr as usize != a {
+                        for v in owned {
+                            assert_ne!(mem::VirtualFree(v, 0, mem::MEM_RELEASE), 0);
+                        }
+                        return None;
+                    }
+                }
+                Some(base)
+            })
+            .expect("two consecutive reservations");
+        for i in 0..3 {
+            std::ptr::write_bytes((p + i * P) as *mut u8, 0x31 + i as u8, P);
+            assert!(committed_page(p + i * P));
+        }
+        let count = finish_give_back_runs(&[(p, p + 3 * P)]);
+        let left = (0..3).filter(|i| committed_page(p + i * P)).count();
+        for a in [p, p + 2 * P] {
+            assert_ne!(mem::VirtualFree(a as *mut c_void, 0, mem::MEM_RELEASE), 0);
+        }
+        assert_eq!((count, left), (3, 0));
+    }
+}
+
 /// Collect contiguous old homes from `away.gone` into `(start, end)` runs, keeping out any
 /// address in `away.at`, `away.ready`, `keep_out`, or `keep_range` (preserving them in
 /// `away.gone`), and clear `away.own_home_tiles` for the collected runs while `AWAY` is held.
@@ -514,7 +728,7 @@ unsafe fn take_give_back_runs_except(
         let start = homes[i];
         let mut end = start + PHYS_PAGE;
         i += 1;
-        while i < homes.len() && homes[i] == end {
+        while i < homes.len() && follows_in_home_window(end, homes[i]) {
             end += PHYS_PAGE;
             i += 1;
         }
@@ -600,7 +814,7 @@ fn coalesce_os_decommit_ranges(ranges: &[(usize, usize)]) -> Vec<(usize, usize)>
 /// Decommit prepared old-home `(start, end)` runs AND any deferred unmap/sparse decommits in
 /// sparse/OS memory, batching all sparse notifications into one `sparse::STATE` acquisition and
 /// coalescing contiguous `defer.os_decommit` ranges into minimal `VirtualFree(MEM_DECOMMIT)` runs.
-/// Returns committed 64 KiB home count decommitted from `runs`. Safe to run either under `AWAY`
+/// Returns the number of 64 KiB homes accepted by the OS. Safe to run either under `AWAY`
 /// (mid-call `give_back_homes_except`) or outside `AWAY` guarded by `PendingDecommitGuard`.
 unsafe fn finish_give_back_and_deferred(runs: &[(usize, usize)], defer: &DeferredDecommits) -> usize {
     let uma = crate::gpu::uma::get();
@@ -624,11 +838,10 @@ unsafe fn finish_give_back_and_deferred(runs: &[(usize, usize)], defer: &Deferre
         // (a tile may show a page kept at its home: `source_part`)
         let all_lazy = lazy::unmark_sparse_if_all(start, end - start);
         if !all_lazy {
-            source_going(start, end - start, false, || {
-                mem::VirtualFree(start as *mut c_void, end - start, mem::MEM_DECOMMIT)
+            let pages = return_home_pages(start, end - start, |a, n| {
+                source_going(a, n, false, || mem::VirtualFree(a as *mut c_void, n, mem::MEM_DECOMMIT)) != 0
             });
             lazy::unmark_sparse(start, end - start);
-            let pages = (end - start) / PHYS_PAGE;
             decommitted += pages;
             #[cfg(test)]
             tests::HOMES_GIVEN_BACK.with(|c| c.set(c.get() + pages));
@@ -697,7 +910,9 @@ unsafe fn give_back_homes_except(
     keep_range: Option<&std::ops::Range<usize>>,
 ) -> usize {
     let runs = take_give_back_runs_except(away, keep_out, keep_range);
-    finish_give_back_runs(&runs)
+    let returned = finish_give_back_runs(&runs);
+    away.reclaim.home_drains.add(returned);
+    returned
 }
 
 /// The homes `move_home_away` collected, decommitted in runs of neighbouring pages.
@@ -864,6 +1079,66 @@ unsafe fn touch_pages_dirty(base: usize, len: usize) {
     }
 }
 
+/// Retry an invalid single VirtualAlloc only for two adjacent plain home
+/// reservations. The caller has resolved every home, holds AWAY, and has not
+/// published the new mapping. Keep the whole copy-back interval protected.
+unsafe fn commit_two_plain_homes(
+    away: &mut Away,
+    u: &crate::gpu::uma::Uma,
+    range: &std::ops::Range<usize>,
+    ops: &mut DeferredSparseOps,
+) -> bool {
+    let (a, end) = (range.start, range.end);
+    let (base, size) = u.span();
+    if end <= a || (a < base.saturating_add(size) && end > base)
+        || mirrors::blocks_scoped_barrier(a, end - a)
+    {
+        return false;
+    }
+    // Preflight both halves before changing either. Reject holes, guard
+    // pages, mixed protection/state within a half, and a third reservation.
+    unsafe fn part(p: usize) -> Option<(usize, usize, bool)> {
+        let mut m: mem::MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+        if mem::VirtualQuery(p as *const c_void, &mut m, std::mem::size_of_val(&m)) == 0
+            || m.Type != mem::MEM_PRIVATE
+            || m.AllocationBase.is_null()
+            || m.AllocationProtect != mem::PAGE_READWRITE
+            || !(m.State == mem::MEM_RESERVE || (m.State == mem::MEM_COMMIT && m.Protect == mem::PAGE_READWRITE))
+        {
+            return None;
+        }
+        let next = (m.BaseAddress as usize).checked_add(m.RegionSize)?;
+        Some((m.AllocationBase as usize, next, m.State == mem::MEM_RESERVE))
+    }
+    let Some((first, b, reserve_a)) = part(a) else { return false };
+    if b <= a || b >= end || b % PHYS_PAGE != 0 {
+        return false;
+    }
+    let Some((second, stop, reserve_b)) = part(b) else { return false };
+    if first == second || second != b || stop < end || !(reserve_a || reserve_b) {
+        return false;
+    }
+    let mut commit = |p, len| {
+        commit_cpu_with_away(away, p, len, &[], Some(range), lazy::reclaim_error_limit(), Some(&mut *ops)).is_ok()
+    };
+    if reserve_a && !commit(a, b - a) {
+        return false;
+    }
+    if reserve_b && !commit(b, end - b) {
+        if reserve_a {
+            // Only a freshly committed, unpublished prefix can be undone.
+            // Never decommit an existing home or touch the old source.
+            let err = fnd::GetLastError();
+            if source_going(a, b - a, false, || mem::VirtualFree(a as *mut c_void, b - a, mem::MEM_DECOMMIT)) == 0 {
+                crate::xlog_warn!("physical pages: plain home rollback failed ({} bytes, error {})", b - a, fnd::GetLastError());
+            }
+            fnd::SetLastError(err);
+        }
+        return false;
+    }
+    true
+}
+
 /// `n` pages from `home` committed and backed in sparse VRAM if `home` lies in a sparse window
 /// (a sparse home is only reserved, or CPU-committed as cold unmapped storage, until mapped here).
 /// When `aliases` supplies `(home_va, old_va)` pairs for pages moving back from pinned sparse
@@ -953,7 +1228,10 @@ unsafe fn commit_homes_with_aliases(
         return true;
     }
     let already_committed = committed_range(home, len);
-    if !already_committed && commit_cpu_with_away(away, home, len, &[], Some(&keep_range), lazy::reclaim_error_limit(), Some(&mut *ops)).is_err() {
+    if !already_committed
+        && commit_cpu_with_away(away, home, len, &[], Some(&keep_range), lazy::reclaim_error_limit(), Some(&mut *ops)).is_err()
+        && !(n > 1 && is_bad_commit_request(fnd::GetLastError()) && commit_two_plain_homes(away, u, &keep_range, ops))
+    {
         crate::xlog_warn!("physical pages: {n} at their home {home:#x} could not be committed");
         return false;
     }
@@ -1523,6 +1801,7 @@ pub unsafe extern "system" fn MapTitlePhysicalPages(va: *mut c_void, n: usize, _
     let t1;
     let r;
     let give_back_runs;
+    let early;
     let mut defer = DeferredDecommits::default();
     let mut sparse_ops = DeferredSparseOps::default();
     let pending_guard;
@@ -1540,6 +1819,7 @@ pub unsafe extern "system" fn MapTitlePhysicalPages(va: *mut c_void, n: usize, _
         t1 = std::time::Instant::now();
         drop(changing);
         give_back_runs = take_give_back_runs_except(&mut away, &[], None);
+        early = away.reclaim.home_drains;
         let mut all_pending = give_back_runs.clone();
         defer.extend_pending_ranges(&mut all_pending);
         coalesce_sorted_ranges(&mut all_pending);
@@ -1552,13 +1832,21 @@ pub unsafe extern "system" fn MapTitlePhysicalPages(va: *mut c_void, n: usize, _
             hook();
         }
     }
-    finish_give_back_and_deferred(&give_back_runs, &defer);
+    let tail = finish_give_back_and_deferred(&give_back_runs, &defer);
     drop(pending_guard);
     let t2 = std::time::Instant::now();
     record_page_map_phase_split(
         t1.duration_since(t0).as_nanos().min(u64::MAX as u128) as u64,
         t2.duration_since(t1).as_nanos().min(u64::MAX as u128) as u64,
     );
+    if n > 512 {
+        let error = fnd::GetLastError();
+        home_trace::observe(
+            false, arr.is_null(), n, defer.os_decommit.len(), defer.sparse.len(), early, tail, !r.is_null(),
+            t1.duration_since(t0).as_micros(), t2.duration_since(t1).as_micros(),
+        );
+        fnd::SetLastError(error);
+    }
     r
 }
 
@@ -2164,6 +2452,7 @@ pub unsafe extern "system" fn XMemMapPhysicalPagesScatter(addresses: *const *mut
     let t1;
     let ok;
     let give_back_runs;
+    let early;
     let mut defer = DeferredDecommits::default();
     let mut sparse_ops = DeferredSparseOps::default();
     let pending_guard;
@@ -2313,6 +2602,7 @@ pub unsafe extern "system" fn XMemMapPhysicalPagesScatter(addresses: *const *mut
         let ready: Vec<usize> = away.ready.drain().collect();
         away.gone.extend(ready);
         give_back_runs = take_give_back_runs_except(&mut away, &[], None);
+        early = away.reclaim.home_drains;
         let mut all_pending = give_back_runs.clone();
         defer.extend_pending_ranges(&mut all_pending);
         coalesce_sorted_ranges(&mut all_pending);
@@ -2325,13 +2615,21 @@ pub unsafe extern "system" fn XMemMapPhysicalPagesScatter(addresses: *const *mut
             hook();
         }
     }
-    finish_give_back_and_deferred(&give_back_runs, &defer);
+    let tail = finish_give_back_and_deferred(&give_back_runs, &defer);
     drop(pending_guard);
     let t2 = std::time::Instant::now();
     record_page_map_phase_split(
         t1.duration_since(t0).as_nanos().min(u64::MAX as u128) as u64,
         t2.duration_since(t1).as_nanos().min(u64::MAX as u128) as u64,
     );
+    if n > 512 {
+        let error = fnd::GetLastError();
+        home_trace::observe(
+            true, pages.is_null(), n, defer.os_decommit.len(), defer.sparse.len(), early, tail, ok,
+            t1.duration_since(t0).as_micros(), t2.duration_since(t1).as_micros(),
+        );
+        fnd::SetLastError(error);
+    }
     ok as BOOL
 }
 
@@ -2390,6 +2688,90 @@ pub(crate) unsafe fn test_scatter_with_hook(
 mod batch_coalesce_tests {
     #![cfg(feature = "t-core-host")]
     use super::*;
+
+    /// Model two AllocateTitlePhysicalPages plain fallbacks without exhausting UMA.
+    /// Real Windows VM, real map/copy-back and release. No GPU submits.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "native Windows VM, run alone with --test-threads=1"]
+    fn plain_adjacent_home_commit_rolls_back_then_preserves_all_data() {
+        const P: usize = PHYS_PAGE;
+        unsafe fn pair() -> (usize, usize) {
+            for _ in 0..16 {
+                let probe = mem::VirtualAlloc(std::ptr::null(), 3 * P, mem::MEM_RESERVE, mem::PAGE_READWRITE);
+                assert!(!probe.is_null());
+                let mid = (probe as usize + 2 * P) as *mut c_void;
+                assert_ne!(mem::VirtualFree(probe, 0, mem::MEM_RELEASE), 0);
+                let a = mem::VirtualAlloc(probe, 2 * P, mem::MEM_RESERVE, mem::PAGE_READWRITE);
+                if a.is_null() {
+                    continue;
+                }
+                assert_eq!(a, probe);
+                let b = mem::VirtualAlloc(mid, P, mem::MEM_RESERVE, mem::PAGE_READWRITE);
+                if b == mid {
+                    return (a as usize, b as usize);
+                }
+                assert!(b.is_null());
+                assert_ne!(mem::VirtualFree(a, 0, mem::MEM_RELEASE), 0);
+            }
+            panic!("no adjacent plain reservations");
+        }
+        unsafe {
+            assert!(crate::gpu::uma::get().is_some());
+            let (a, b) = pair();
+            let src = mem::VirtualAlloc(std::ptr::null(), 3 * P, mem::MEM_RESERVE | mem::MEM_COMMIT, mem::PAGE_READWRITE);
+            assert!(!src.is_null());
+            let first = NEXT_PAGE_INDEX.fetch_add(3, Ordering::Relaxed);
+            let mut pages = [page_number(first), page_number(first + 1), page_number(first + 2)];
+            {
+                let mut blocks = PHYS_BLOCKS.lock().unwrap();
+                assert!(blocks.insert(first, PhysBlock::new(2, a)).is_none());
+                assert!(blocks.insert(first + 2, PhysBlock::new(1, b)).is_none());
+            }
+            assert_eq!(MapTitlePhysicalPages(src, 3, 0, 0, pages.as_mut_ptr()), src);
+            let data: Vec<u8> = (0..3 * P).map(|i| ((i * 13 + i / 4096 + 17) & 255) as u8).collect();
+            std::ptr::copy_nonoverlapping(data.as_ptr(), src.cast::<u8>(), data.len());
+            assert!(!committed_page(a) && !committed_page(a + P) && !committed_page(b));
+            // The second reservation fails after a fresh prefix, then again with
+            // an existing prefix. Only the fresh commit may be rolled back.
+            for existing in [false, true] {
+                if existing {
+                    assert!(lazy::try_commit_raw(a, 2 * P));
+                    std::ptr::write_bytes(a as *mut u8, 0x5a, 2 * P);
+                }
+                let reached = std::rc::Rc::new(std::cell::Cell::new(false));
+                let seen = reached.clone();
+                let _no_reclaim = lazy::set_reclaim_views_hook(|| false);
+                let _fail = lazy::set_commit_fail_hook(move |start, len| {
+                    if start == b && len == P {
+                        seen.set(committed_page(a) && committed_page(a + P));
+                        return true;
+                    }
+                    false
+                });
+                let res = MapTitlePhysicalPages(std::ptr::null_mut(), 3, 0, 0, pages.as_mut_ptr());
+                assert!(res.is_null() && reached.get());
+                assert_eq!(committed_page(a), existing);
+                assert_eq!(committed_page(a + P), existing);
+                assert!(!committed_page(b));
+                if existing {
+                    assert!(std::slice::from_raw_parts(a as *const u8, 2 * P).iter().all(|&x| x == 0x5a));
+                }
+                assert!((0..3).all(|i| physical_page_at(src as usize + i * P)));
+                assert_eq!(std::slice::from_raw_parts(src.cast::<u8>(), data.len()), data.as_slice());
+            }
+            assert_ne!(mem::VirtualFree(a as *mut c_void, 2 * P, mem::MEM_DECOMMIT), 0);
+            let res = MapTitlePhysicalPages(std::ptr::null_mut(), 3, 0, 0, pages.as_mut_ptr());
+            assert_eq!(res as usize, a);
+            assert!(committed_range(a, 3 * P));
+            // Keep the slices inside their respective Windows allocations.
+            assert_eq!(std::slice::from_raw_parts(a as *const u8, 2 * P), &data[..2 * P]);
+            assert_eq!(std::slice::from_raw_parts(b as *const u8, P), &data[2 * P..]);
+            assert!((0..3).all(|i| !physical_page_at(src as usize + i * P)));
+            assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), 3, pages.as_mut_ptr()), 1);
+            assert_ne!(mem::VirtualFree(src, 0, mem::MEM_RELEASE), 0);
+        }
+    }
 
     #[test]
     fn coalesce_os_decommit_ranges_merges_unsorted_adjacent_overlapping_and_keeps_disjoint() {
