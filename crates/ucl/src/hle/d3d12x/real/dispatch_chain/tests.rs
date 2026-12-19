@@ -4585,3 +4585,36 @@ fn tiny_direct_scratch_reuse_trap_and_scaled_round_cap_policy() {
     assert!(!gated.claim_wait_budget(100 + WHOLE_WAIT_RETRY_COOLDOWN_MS - 1, WHOLE_WAIT_RETRY_COOLDOWN_MS));
     assert!(gated.claim_wait_budget(100 + WHOLE_WAIT_RETRY_COOLDOWN_MS, WHOLE_WAIT_RETRY_COOLDOWN_MS));
 }
+
+#[cfg(feature = "t-d3d12x-real")]
+#[test]
+fn scratch_total_scales_for_wine_tight_ram_and_env_override() {
+    const GIB: u64 = 1 << 30;
+    // Explicit env override wins everywhere (clamped at 4096 MiB).
+    assert_eq!(resolve_scratch_total_bytes(Some("256"), true, Some(16 * GIB)), 256 << 20);
+    assert_eq!(resolve_scratch_total_bytes(Some(" 64 "), false, Some(32 * GIB)), 64 << 20);
+    assert_eq!(resolve_scratch_total_bytes(Some("9999"), false, Some(32 * GIB)), 4096 << 20);
+    // Invalid / zero env values fall back to host defaults.
+    assert_eq!(resolve_scratch_total_bytes(Some("0"), true, Some(32 * GIB)), 128 << 20);
+    assert_eq!(resolve_scratch_total_bytes(Some("bad"), false, Some(16 * GIB)), 192 << 20);
+    assert_eq!(resolve_scratch_total_bytes(Some("bad"), false, Some(32 * GIB)), 384 << 20);
+    // Host-aware defaults.
+    assert_eq!(resolve_scratch_total_bytes(None, true, Some(32 * GIB)), 128 << 20);
+    assert_eq!(resolve_scratch_total_bytes(None, false, Some(16 * GIB)), 192 << 20);
+    assert_eq!(resolve_scratch_total_bytes(None, false, Some(17 * GIB)), 192 << 20);
+    assert_eq!(resolve_scratch_total_bytes(None, false, Some(17 * GIB + 1)), 384 << 20);
+    assert_eq!(resolve_scratch_total_bytes(None, false, None), 384 << 20);
+    assert_eq!(resolve_scratch_total_bytes(None, false, Some(0)), 384 << 20);
+}
+
+#[cfg(feature = "t-d3d12x-real")]
+#[test]
+fn scratch_pool_pressure_responds_to_host_ram_and_dmem_governor() {
+    use crate::hle::d3d12x::governor::Level;
+    assert!(!scratch_pool::scratch_pool_pressured(false, false, Level::Green));
+    assert!(scratch_pool::scratch_pool_pressured(true, false, Level::Green));
+    assert!(scratch_pool::scratch_pool_pressured(false, true, Level::Green));
+    assert!(scratch_pool::scratch_pool_pressured(false, false, Level::Soft));
+    assert!(scratch_pool::scratch_pool_pressured(false, false, Level::Hard));
+    assert!(scratch_pool::scratch_pool_pressured(false, false, Level::Critical));
+}
