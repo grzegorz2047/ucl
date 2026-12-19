@@ -234,3 +234,130 @@ fn speculative_direct_mesh_policy_and_unified_gate_event_format() {
     }
     assert!(cached_blob_throttle_summary().contains("spec_dm_deferred="));
 }
+
+mod cached_mesh_pressure {
+    use super::*;
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    type Sample = fn() -> Option<(u64, u64, u64)>;
+
+    fn low() -> Option<(u64, u64, u64)> {
+        Some((16 * GIB, 1035 << 20, 16 * GIB))
+    }
+
+    fn high() -> Option<(u64, u64, u64)> {
+        Some((16 * GIB, 3 * GIB, 16 * GIB))
+    }
+
+    // The test lane fixes the ordinary capacity to avoid sampling the host.
+    // Inject mesh pressure independently, with one poll before cancellation.
+    fn try_once(slots: &'static Slots, class: GateClass, mesh: Option<Sample>) -> Option<SlotGuard> {
+        let tried = Cell::new(false);
+        try_compile_turn_inner(
+            slots,
+            || true,
+            || class == GateClass::Blocked,
+            || class == GateClass::Wanted,
+            || class == GateClass::Ahead,
+            || class == GateClass::Late,
+            || tried.replace(true),
+            mesh,
+        )
+    }
+
+    #[test]
+    fn only_large_adaptive_mesh_hits_are_selected() {
+        let adaptive = SlotsMode::CachedBlob;
+        assert!(cached_mesh_candidate(adaptive, "direct mesh", 64 << 10));
+        assert!(cached_mesh_candidate(adaptive, "direct mesh", 286392));
+        assert!(!cached_mesh_candidate(adaptive, "direct mesh", (64 << 10) - 1));
+        assert!(!cached_mesh_candidate(adaptive, "compute", 512 << 10));
+        assert!(!cached_mesh_candidate(adaptive, "direct mesh retry", 512 << 10));
+        for mode in [SlotsMode::Fixed, SlotsMode::Big, SlotsMode::CachedBlobFixed] {
+            assert!(!cached_mesh_candidate(mode, "direct mesh", 128 << 10));
+        }
+    }
+
+    #[test]
+    fn admission_requires_physical_and_commit_recovery() {
+        let check = |old, gib: u64, mib: u64, free: u64| {
+            cached_mesh_limit(old, Some((gib * GIB, mib << 20, free * GIB)))
+        };
+        assert_eq!(cached_mesh_limit(false, None), Some(2 * GIB));
+        assert_eq!(check(false, 16, 2047, 18), Some(2 * GIB));
+        assert_eq!(check(false, 16, 2048, 18), None);
+        assert!(check(true, 16, 2559, 18).is_some());
+        assert!(check(true, 16, 2560, 4).is_some());
+        assert_eq!(check(true, 16, 2560, 5), None);
+        assert_eq!(check(false, 32, 768, 6), None);
+        assert_eq!(check(false, 32, 767, 6), Some(768 << 20));
+        assert_eq!(check(true, 32, 1024, 5), None);
+        assert!(check(true, 32, 1023, 5).is_some());
+        assert!(check(false, 32, 4096, 3).is_some());
+    }
+
+    #[test]
+    fn pressure_serializes_even_blocked_mesh_without_serializing_cheap_hits() {
+        static LANE: Slots = Slots::new_cached_blob_fixed(4, 5);
+        let first = try_once(&LANE, GateClass::Blocked, Some(low)).unwrap();
+        for class in [GateClass::Ahead, GateClass::Late, GateClass::Normal, GateClass::Wanted, GateClass::Blocked] {
+            assert!(try_once(&LANE, class, Some(low)).is_none());
+            assert_eq!(try_once(&LANE, class, None).unwrap().admission().class, class);
+        }
+        assert_eq!(*LANE.n.lock().unwrap(), 1);
+        assert_eq!(LANE.mesh_active.load(Ordering::Relaxed), 1);
+        assert_eq!(LANE.ahead_active.load(Ordering::Relaxed), 0);
+        assert_eq!(LANE.urgent.load(Ordering::Relaxed), 0);
+        assert_eq!(LANE.wanted_waiting.load(Ordering::Relaxed), 0);
+        assert_eq!(LANE.blocked_waiting.load(Ordering::Relaxed), 0);
+        drop(first);
+        assert_eq!(LANE.mesh_active.load(Ordering::Relaxed), 0);
+        assert!(try_once(&LANE, GateClass::Wanted, Some(low)).is_some());
+    }
+
+    #[test]
+    fn pressure_drop_counts_loads_already_in_flight_then_reopens() {
+        static LANE: Slots = Slots::new_cached_blob_fixed(4, 5);
+        let a = try_once(&LANE, GateClass::Ahead, Some(high)).unwrap();
+        let b = try_once(&LANE, GateClass::Wanted, Some(high)).unwrap();
+        assert!(try_once(&LANE, GateClass::Blocked, Some(low)).is_none());
+        drop(a);
+        assert!(try_once(&LANE, GateClass::Blocked, Some(low)).is_none());
+        let c = try_once(&LANE, GateClass::Blocked, Some(high)).unwrap();
+        assert_eq!(LANE.mesh_active.load(Ordering::Relaxed), 2);
+        drop((b, c));
+        assert_eq!(*LANE.n.lock().unwrap(), 0);
+        assert_eq!(LANE.mesh_active.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn blocked_waiter_promotes_and_advances_on_release() {
+        static LANE: Slots = Slots::new_cached_blob_fixed(4, 5);
+        let holder = try_once(&LANE, GateClass::Wanted, Some(low)).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let since = std::time::Instant::now();
+            let polls = Cell::new(0);
+            let held = try_compile_turn_inner(
+                &LANE, || true, || polls.get() >= 2, || false, || true, || false,
+                || {
+                    polls.set(polls.get() + 1);
+                    // The preceding poll registered the promoted blocked waiter.
+                    if polls.get() == 3 { tx.send(()).unwrap() }
+                    since.elapsed() >= Duration::from_secs(8)
+                },
+                Some(low),
+            );
+            held.map(|g| g.admission().class)
+        });
+        rx.recv_timeout(Duration::from_secs(4)).unwrap();
+        assert_eq!(LANE.blocked_waiting.load(Ordering::Acquire), 1);
+        assert!(try_once(&LANE, GateClass::Wanted, None).is_none());
+        assert!(try_once(&LANE, GateClass::Blocked, None).is_some());
+        drop(holder);
+        assert_eq!(worker.join().unwrap(), Some(GateClass::Blocked));
+        assert_eq!(LANE.blocked_waiting.load(Ordering::Acquire), 0);
+        assert_eq!(LANE.mesh_active.load(Ordering::Relaxed), 0);
+    }
+}
