@@ -1127,3 +1127,48 @@ fn frame_aware_hot_ttl_protects_low_fps_tightens_high_fps_respects_cap_and_walk_
         assert!(in_hot || in_cold, "zero blind spot invariant failed at block {blk_idx}");
     }
 }
+
+#[test]
+fn console_heap_write_seeds_hot_block() {
+    if !hot_looks() {
+        return;
+    }
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut backing = [0u32; 8];
+    let at = backing.as_mut_ptr() as usize;
+    let blk = at & !(HOT_BLOCK - 1);
+    let had_hot = {
+        let mut g = HOT.lock().unwrap();
+        let existed = g.is_some();
+        let h = g.get_or_insert_with(HotBlocks::default);
+        h.hot.remove(&blk);
+        existed
+    };
+    let slot = super::super::super::console_heap::Slot {
+        generation: 1,
+        at,
+        index: 0,
+        pc_srv: 0,
+        pc_uav: 0,
+        pc_gpu_uav: 0,
+        sampler: false,
+        shared_srv: 0,
+        k: 0,
+        remaining: 1,
+    };
+    let words = [0x1122_3344u32, 0x5566_7788, 0x99aa_bbcc, 0xddee_ff00];
+    super::super::super::console_heap::write(&slot, &words);
+    assert_eq!(&backing[..4], &words);
+    {
+        let mut g = HOT.lock().unwrap();
+        let h = g.as_mut().unwrap();
+        assert!(
+            h.hot.contains_key(&blk),
+            "console_heap::write must seed the written slot's hot block for UCL_WATCH_HOT=1"
+        );
+        h.hot.remove(&blk);
+        if !had_hot && h.hot.is_empty() {
+            *g = None;
+        }
+    }
+}

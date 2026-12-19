@@ -34,6 +34,12 @@ pub fn named_by_index(i: u32) -> usize {
 pub fn write(s: &Slot, words: &[u32]) {
     let n = words.len().min(if s.sampler { 4 } else { 8 });
     unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), s.at as *mut u32, n) };
+    // Shader-visible console descriptor heaps live in sparse window 0 (write-watched).
+    // Keep the written slot's hot block seeded so `UCL_WATCH_HOT=1` uploads newly written
+    // T#/V#/S# descriptors on the very next submit even after a heap block cooled off.
+    if s.at != 0 && n > 0 {
+        super::super::title_textures::mark_hot(s.at, n * 4);
+    }
 }
 
 /// Copy a console slot's descriptor to another slot of the same kind, the PC heap index

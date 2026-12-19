@@ -640,6 +640,23 @@ fn note_coherent_image_no_uav_fallback() {
     }
 }
 
+/// Upper bound on buffer-view byte length seeded hot at descriptor creation (`4 MiB`).
+/// Covers transient CBVs (`<= 64 KiB`) and dynamic vertex/instance/skinning buffer SRVs/UAVs
+/// without pinning giant bindless mega-buffers hot under `UCL_WATCH_HOT=1`.
+const DESCRIPTOR_BUFFER_HOT_MAX_BYTES: u64 = 4 << 20;
+
+#[inline]
+pub(super) fn should_mark_descriptor_buffer_hot(va: u64, len: u64) -> bool {
+    va != 0 && len > 0 && len <= DESCRIPTOR_BUFFER_HOT_MAX_BYTES
+}
+
+#[inline]
+fn mark_descriptor_buffer_hot(va: u64, len: u64) {
+    if should_mark_descriptor_buffer_hot(va, len) {
+        super::super::title_textures::mark_hot(va as usize, len as usize);
+    }
+}
+
 /// V# of a buffer view (raw: 4-byte elements, num_records in bytes; structured / typed:
 /// stride = element size, num_records in elements); empty when the buffer is not in UMA. A
 /// buffer placed in a GPU view asks for the tiles of the range viewed (`gpu_view_demand`).
@@ -660,7 +677,9 @@ fn buffer_view(res: usize, format: windows::Win32::Graphics::Dxgi::Common::DXGI_
     let base = at as u64 + first * elem as u64;
     let room = (bytes as u64).saturating_sub(first * elem as u64);
     let records = if stride == 0 { (n as u64 * 4).min(room) } else { (n as u64).min(room / stride as u64) };
-    super::super::gpu_view_demand::want(super::super::gpu_view_demand::Path::BufferView, base, if stride == 0 { records } else { records * stride as u64 });
+    let byte_len = if stride == 0 { records } else { records * stride as u64 };
+    mark_descriptor_buffer_hot(base, byte_len);
+    super::super::gpu_view_demand::want(super::super::gpu_view_demand::Path::BufferView, base, byte_len);
     crate::gpu::desc::buffer_words(base, stride, records as u32, fmt)
 }
 
@@ -832,6 +851,7 @@ pub(super) unsafe extern "system" fn dev_create_cbv_x(this: *mut c_void, desc: *
         note_buffer_view();
         crate::gpu::desc::cbv_words(0, 0)
     });
+    mark_descriptor_buffer_hot(va, size as u64);
     super::super::gpu_view_demand::want(super::super::gpu_view_demand::Path::Cbv, va, size as u64);
     let _slot_guard = begin_untracked_slot_overwrite(&slot);
     super::super::console_heap::write(&slot, &words);
@@ -2318,6 +2338,7 @@ pub(super) unsafe extern "system" fn dev_create_srv_at_x(this: *mut c_void, rdes
         let b = &v.Anonymous.Buffer;
         let raw = b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
         let (words, at, len) = buffer_words_at_checked(Some(super::super::va_checks::Site::DescBufferSrv), va, v.Format, b.FirstElement, b.NumElements, b.StructureByteStride, raw);
+        mark_descriptor_buffer_hot(at, len);
         super::super::gpu_view_demand::want(super::super::gpu_view_demand::Path::ViewAt, at, len);
         return super::super::console_heap::write(&slot, &words);
     }
@@ -2349,6 +2370,7 @@ pub(super) unsafe extern "system" fn dev_create_uav_at_x(this: *mut c_void, rdes
             super::super::tiny_uav_probe::note_uav_buffer(at, len, stride, fmt, v.Format);
         }
         super::super::sparse::note_gpu_write_range(at as usize, usize::try_from(len).unwrap_or(usize::MAX));
+        mark_descriptor_buffer_hot(at, len);
         super::super::gpu_view_demand::want(super::super::gpu_view_demand::Path::ViewAt, at, len);
         return super::super::console_heap::write(&slot, &words);
     }
@@ -3450,5 +3472,18 @@ mod worker_recording_fastpath_tests {
             assert_eq!(map.contains(&s.index), is_srv, "slot {i} tracked_map vs desc mismatch");
             assert_eq!(bits.may_have(s), is_srv, "slot {i} bitset vs desc mismatch");
         }
+    }
+
+    #[test]
+    fn descriptor_buffer_hot_seeding_bounds() {
+        assert!(!super::should_mark_descriptor_buffer_hot(0, 256));
+        assert!(!super::should_mark_descriptor_buffer_hot(0x4_0000_0000, 0));
+        assert!(super::should_mark_descriptor_buffer_hot(0x4_0000_0000, 256));
+        assert!(super::should_mark_descriptor_buffer_hot(0x4_0000_0000, 65536));
+        assert!(super::should_mark_descriptor_buffer_hot(0x4_0000_0000, super::DESCRIPTOR_BUFFER_HOT_MAX_BYTES));
+        assert!(!super::should_mark_descriptor_buffer_hot(
+            0x4_0000_0000,
+            super::DESCRIPTOR_BUFFER_HOT_MAX_BYTES + 1,
+        ));
     }
 }
