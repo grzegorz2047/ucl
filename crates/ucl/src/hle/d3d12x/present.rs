@@ -5091,7 +5091,19 @@ mod fastpath_tests {
                 let native_desc = native_resource_desc(&target);
                 assert_eq!(native_desc.Format, typeless_fmt, "{name}: native GetDesc must stay typeless");
                 if let Ok(res2) = target.cast::<ID3D12Resource2>() {
-                    assert_eq!(res2.GetDesc1().Format, typeless_fmt, "{name}: native GetDesc1 must stay typeless");
+                    let raw2 = res2.as_raw();
+                    let slot1 = std::mem::offset_of!(
+                        windows::Win32::Graphics::Direct3D12::ID3D12Resource2_Vtbl,
+                        GetDesc1
+                    ) / std::mem::size_of::<usize>();
+                    type GetDesc1Fn = unsafe extern "system" fn(
+                        *mut std::ffi::c_void,
+                        *mut windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC1,
+                    ) -> *mut windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC1;
+                    let f1: GetDesc1Fn = std::mem::transmute(super::super::real::native_fn(raw2, slot1));
+                    let mut native_desc1 = windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC1::default();
+                    f1(raw2, &mut native_desc1);
+                    assert_eq!(native_desc1.Format, typeless_fmt, "{name}: native GetDesc1 must stay typeless");
                 }
                 assert_eq!(
                     backbuffer_like(target_raw).expect("promoted display target must be backbuffer_like").Format,
