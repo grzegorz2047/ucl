@@ -387,3 +387,16 @@ fn disk_watermark_cannot_raise_the_host_cap() {
     cache.finish(7, None, 32, false);
     assert!(cache.admit_with_ceiling(7, std::sync::Arc::new(vec![1; 8]), 32, usize::MAX));
 }
+
+#[test]
+fn driver_blob_reclaim_defaults_on_under_wine_and_respects_overrides() {
+    use super::*;
+    assert!(!parse_driver_blob_reclaim(None, false));
+    assert!(parse_driver_blob_reclaim(None, true));
+    assert!(!parse_driver_blob_reclaim(Some("0"), true));
+    assert!(!parse_driver_blob_reclaim(Some("off"), true));
+    assert!(parse_driver_blob_reclaim(Some("1"), false));
+    assert!(parse_driver_blob_reclaim(Some("true"), false));
+    assert!(parse_driver_blob_reclaim(Some("bad"), true));
+    assert!(!parse_driver_blob_reclaim(Some("bad"), false));
+}
