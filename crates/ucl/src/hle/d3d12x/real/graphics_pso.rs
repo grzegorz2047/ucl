@@ -231,7 +231,7 @@ pub(super) unsafe fn translated_graphics_pso_once_with(this: *mut c_void, f: Pso
             crate::shaders::warm_replay::accepted(Some(p), &b);
         }
     } else if build.reused && from_disk {
-        GRAPHICS_BLOBS.admit(gkey, cached.as_ref().unwrap().clone(), GRAPHICS_BLOBS_MAX);
+        GRAPHICS_BLOBS.admit_disk_hit(gkey, cached.as_ref().unwrap(), GRAPHICS_BLOBS_MAX);
         driver_cache::note_result(hr, loaded.take(), origin, blob_kind, disk_key.0, scope);
     }
     // Never store a GS-less fallback from `retry_without_rect_gs` under the with-GS `gkey`:

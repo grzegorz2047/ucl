@@ -195,10 +195,195 @@ fn driver_blob_ram_limit_scales_for_16gib_ram_wine_and_env_override() {
 }
 
 #[test]
+fn finish_keeps_the_blob_locked_until_the_persisted_marker_is_visible() {
+    // Hashing the key observes both map updates on the publishing thread.
+    // A gap here lets a rejection erase the bytes before finish stores its Weak,
+    // blocking all later attempts to reserve the key. No scheduling race needed.
+    #[derive(Copy, Clone, PartialEq, Eq)]
+    struct Probe;
+    static CACHE: super::DriverBlobs<Probe> = super::DriverBlobs::new();
+    impl std::hash::Hash for Probe {
+        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+            assert!(matches!(CACHE.blobs.try_lock(), Err(std::sync::TryLockError::WouldBlock)));
+            state.write_u8(1);
+        }
+    }
+
+    assert!(CACHE.reserve(Probe));
+    CACHE.finish(Probe, Some(std::sync::Arc::new(vec![1])), 32, true);
+    assert!(CACHE.contains(Probe));
+}
+
+#[test]
+fn driver_blob_reclaim_is_adaptive_and_disk_hits_remain_reloadable() {
+    use super::*;
+    const GIB: u64 = 1 << 30;
+    assert!(skip_disk_admission(false, Some(16 * GIB), false));
+    assert!(skip_disk_admission(true, Some(32 * GIB), false));
+    assert!(skip_disk_admission(false, None, true));
+    assert!(!skip_disk_admission(false, Some(32 * GIB), false));
+    assert!(!skip_disk_admission(false, Some(0), false));
+    assert!(!skip_disk_admission(false, None, false));
+
+    let cache = DriverBlobs::new();
+    let dir = std::env::temp_dir().join(format!("ucl-blob-reclaim-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("example.pso");
+    let ms = std::time::Duration::from_millis;
+    let blob = keep_driver_blob_at(&cache, 1 << 20, 1u64, 1 << 20, Some(&path), ms(228), ms(20),
+        || Some(vec![0x5a; 4096])).unwrap();
+    let weak = std::sync::Arc::downgrade(&blob);
+    assert_eq!(cache.telemetry_stats().0, 4096);
+    assert_eq!(cache.reclaim_persisted(0, true), 0, "the publishing caller still owns this generation");
+    drop(blob);
+    let t = cache.telemetry_stats().2.unwrap();
+    assert_eq!(cache.reclaim_persisted(t + DRIVER_BLOB_IDLE_MS - 1, false), 0);
+    assert_eq!(cache.reclaim_persisted(t + DRIVER_BLOB_IDLE_MS, false), 4096);
+    assert!(weak.upgrade().is_none());
+    assert_eq!(cache.telemetry_stats().0, 0);
+    let loaded = driver_cache::load(&path).unwrap().shared();
+    assert_eq!(loaded.as_slice(), &[0x5a; 4096]);
+    let accepted = cache.admit_disk_hit(1, &loaded, 1 << 20);
+    assert_eq!(cache.contains(1), accepted);
+    if !driver_blob_reclaim_enabled() { assert!(accepted); }
+    assert_eq!(cache.reclaim_persisted(t, true), 0, "driver has the accepted bytes");
+    drop(loaded);
+    assert_eq!(cache.reclaim_persisted(t, true), if accepted { 4096 } else { 0 });
+
+    // Simulate losing the file. A stale Weak must not block a replacement.
+    std::fs::remove_file(&path).unwrap();
+    assert!(driver_cache::load(&path).is_none());
+    assert!(cache.reserve(1));
+    cache.finish(1, Some(std::sync::Arc::new(vec![3; 64])), 1024, false);
+    assert_eq!(cache.reclaim_persisted(u64::MAX, true), 0);
+    assert_eq!(cache.get(1).unwrap().as_slice(), &[3; 64]);
+    std::fs::remove_dir(&dir).unwrap();
+}
+
+#[test]
+fn driver_blob_reclaim_preserves_owners_and_rejects_stale_generations() {
+    use super::DriverBlobs;
+    use std::sync::Arc;
+    let cache = DriverBlobs::new();
+    assert!(cache.reserve(1u64)); // capture in progress
+    assert!(cache.reserve(2));
+    cache.finish(2, None, 4096, true); // persisted only, no map entry
+    assert!(cache.reserve(3));
+    cache.finish(3, Some(Arc::new(vec![1; 19])), 4096, false); // failed disk write
+    let old = Arc::new(vec![0; 31]);
+    assert!(cache.admit(4, old.clone(), 4096)); // lookup in flight
+    assert!(cache.admit(5, Arc::new(vec![2; 101]), 4096));
+    {
+        let _held = cache.keeping.lock().unwrap();
+        assert_eq!(cache.reclaim_persisted(1, true), 0, "busy lock must defer the poll");
+    }
+    assert_eq!(cache.reclaim_persisted(1, true), 101);
+    assert_eq!(cache.telemetry_stats().0, 50);
+    assert_eq!(cache.telemetry_stats().1, 2);
+    assert!(!cache.reserve(1));
+    assert!(!cache.reserve(2));
+    assert!(cache.contains(3));
+    assert!(cache.forget_if(4, &old));
+    assert!(cache.admit(4, Arc::new(vec![9; 29]), 4096));
+    assert!(!cache.forget_if(4, &old));
+    assert_eq!(cache.reclaim_persisted(1, true), 29);
+    assert_eq!(cache.reclaim_persisted(1, true), 0);
+    assert_eq!(cache.telemetry_stats().0, 19);
+    cache.finish(1, None, 4096, false);
+}
+
+/// Run in an isolated process. Exercise the low-RAM caps with real touched
+/// allocations but synthetic bytes. OS counters are diagnostics, not pass criteria.
+#[test]
+#[ignore = "manual 160 MiB driver cache working-set probe"]
+fn benchmark_driver_blob_reclaim_residency() {
+    use super::*;
+    use std::sync::Arc;
+    let c = DriverBlobs::<usize>::new();
+    let g = DriverBlobs::<usize>::new();
+    let sample = |phase: &str| {
+        let mem = crate::ram_telemetry::win32::query_current_process_memory(None).unwrap();
+        let resident = c.telemetry_stats().0 + g.telemetry_stats().0;
+        eprintln!("driver-ram phase={phase} enabled={} cache={resident} ws={} pws={:?} commit={} source={}",
+            driver_blob_reclaim_enabled(), mem.working_set_bytes, mem.private_working_set_bytes,
+            mem.private_commit_bytes, mem.private_working_set_source);
+        resident
+    };
+    let fill = |hit: bool| {
+        for (cache, n, size, cap) in [
+            (&c, 512usize, 192usize << 10, COMPUTE_BLOBS_MAX),
+            (&g, 256, 256 << 10, GRAPHICS_BLOBS_MAX),
+        ] {
+            for key in 0..n {
+                let blob = Arc::new(vec![(key % 251 + 1) as u8; size]);
+                std::hint::black_box(&blob);
+                if hit {
+                    cache.admit_disk_hit(key, &blob, cap);
+                } else {
+                    assert!(cache.reserve(key));
+                    cache.finish(key, Some(blob), cap, true);
+                }
+            }
+        }
+    };
+    assert_eq!(sample("empty"), 0);
+    fill(false);
+    let peak = sample("after_publish");
+    assert!(peak > 0 && peak <= 160 << 20);
+    let start = std::time::Instant::now();
+    let released = c.reclaim_persisted(0, true) + g.reclaim_persisted(0, true);
+    eprintln!("driver-ram released={released} elapsed_us={}", start.elapsed().as_micros());
+    assert_eq!(released as u64, peak);
+    assert_eq!(sample("after_pressure"), 0);
+    fill(true);
+    let hits = sample("after_disk_hits");
+    if !driver_blob_reclaim_enabled() {
+        assert_eq!(hits, peak);
+    } else if skip_disk_admission(crate::util::under_wine(), driver_blob_host_bytes(), false) {
+        assert_eq!(hits, 0);
+    }
+}
+
+#[test]
 fn compute_blob_key_changes_with_generation() {
     let dxil = b"compute-dxil-payload";
     let generation = super::driver_cache::GENERATION;
     let cur = super::compute_blob_key_for(dxil, 0x1000, 0, 0);
     assert_eq!(cur, super::compute_blob_key_for_gen(dxil, 0x1000, 0, 0, generation));
     assert_ne!(cur, super::compute_blob_key_for_gen(dxil, 0x1000, 0, 0, generation + 1));
+}
+
+#[test]
+fn disk_watermark_does_not_spend_space_reserved_for_fresh_captures() {
+    use super::*;
+    use std::sync::Arc;
+    let cache = DriverBlobs::<usize>::new();
+    assert!(cache.admit_with_ceiling(1, Arc::new(vec![1; 16]), 64, 16));
+    let disk = Arc::new(vec![2; 1]);
+    assert!(!cache.admit_with_ceiling(2, disk.clone(), 64, 16));
+    assert_eq!(Arc::strong_count(&disk), 1);
+    // Failed admission did not create an owner or a persistence marker.
+    assert!(cache.reserve(2));
+    cache.finish(2, Some(Arc::new(vec![3; 32])), 64, false);
+    assert_eq!(cache.telemetry_stats().0, 48);
+    assert!(!cache.admit_with_ceiling(3, disk, 64, 47));
+    assert_eq!(cache.reclaim_persisted(0, true), 16);
+    assert_eq!(cache.get(2).unwrap().as_slice(), &[3; 32]);
+    assert!(cache.reserve(1));
+    cache.finish(1, None, 64, false);
+}
+
+#[test]
+fn disk_watermark_cannot_raise_the_host_cap() {
+    use super::*;
+    assert_eq!(driver_disk_ceiling(Some(" 16 ")), 16 << 20);
+    for value in [None, Some(""), Some("0"), Some("off"), Some("-1"), Some("18446744073709551615")] {
+        assert_eq!(driver_disk_ceiling(value), usize::MAX);
+    }
+    let cache = DriverBlobs::<usize>::new();
+    assert!(!cache.admit_with_ceiling(7, std::sync::Arc::new(vec![1; 33]), 32, driver_disk_ceiling(Some("16"))));
+    assert!(cache.reserve(7));
+    assert!(!cache.admit_with_ceiling(7, std::sync::Arc::new(vec![1; 8]), 32, usize::MAX));
+    cache.finish(7, None, 32, false);
+    assert!(cache.admit_with_ceiling(7, std::sync::Arc::new(vec![1; 8]), 32, usize::MAX));
 }

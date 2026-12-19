@@ -192,7 +192,8 @@ fn legacy_warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, std:
             // how long binds wait and how many huge builds run at once, which builds keep a file,
             // the sync watchdogs, dumps, DRED, the network, thread dumps, placement retirement
             // and its log
-            "UCL_PSO_WAIT_MS" | "UCL_GFX_PSO_WAIT_MS" |
+            "UCL_PSO_WAIT_MS" | "UCL_GFX_PSO_WAIT_MS" | "UCL_DRIVER_BLOBS_RECLAIM" |
+            "UCL_DRIVER_BLOBS_DISK_MB" | "UCL_FRAME_DUMP_PACKED" |
             "UCL_HUGE_PSO_WANTED_CONCURRENCY" | "UCL_PSO_DISK_CACHE_MIN_MS" | "UCL_PSO_DISK_CACHE_COMPUTE_MIN_MS" | "UCL_PREPARE_CACHE_ONLY" |
             "UCL_PREPARE_STRICT" | "UCL_PREPARE_GFX_CHUNK" | "UCL_PREPARE_COMPUTE_CHUNKS" |
             "UCL_GPU_WAIT_TIMEOUT_MS" | "UCL_WAIT_TIMEOUT_MS" | "UCL_DUMP_TARGETS" | "UCL_DUMP_AFTER_S" |
@@ -205,6 +206,22 @@ fn legacy_warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, std:
     }
     settings.sort();
     warm_blobs::digest(&settings)
+}
+
+#[cfg(all(test, any(feature = "t-d3d12x-real", feature = "t-core-host")))]
+#[test]
+fn driver_blob_reclaim_is_cache_neutral() {
+    let vars = |v: Option<&str>| {
+        let mut settings = vec![(std::ffi::OsString::from("UCL_DIRECT_DXIL"), std::ffi::OsString::from("1"))];
+        if let Some(value) = v {
+            settings.push(("UCL_DRIVER_BLOBS_RECLAIM".into(), value.into()));
+        }
+        settings
+    };
+    for mode in ["0", "1"] {
+        assert_eq!(warm_settings(vars(None)), warm_settings(vars(Some(mode))));
+        assert_eq!(legacy_warm_settings(vars(None)), legacy_warm_settings(vars(Some(mode))));
+    }
 }
 
 #[cfg(test)]
@@ -511,4 +528,20 @@ mod tests {
         assert_eq!(on_true, on_1, "UCL_STREAM_DYNAMIC_DEPTH_BIAS=true must normalize to =1");
         assert_eq!(on_upper, on_1, "UCL_STREAM_DYNAMIC_DEPTH_BIAS=TRUE must normalize to =1");
     }
+}
+
+#[cfg(all(test, any(feature = "t-d3d12x-real", feature = "t-core-host")))]
+#[test]
+fn disk_watermark_and_dump_preserve_warm_library_migration() {
+    let base = vec![(std::ffi::OsString::from("UCL_DIRECT_DXIL"), std::ffi::OsString::from("1"))];
+    for (name, value) in [("UCL_DRIVER_BLOBS_DISK_MB", "16"), ("UCL_FRAME_DUMP_PACKED", "1")] {
+        let mut settings = base.clone();
+        settings.push((name.into(), value.into()));
+        assert_eq!(warm_settings(base.clone()), warm_settings(settings.clone()));
+        assert_eq!(legacy_warm_settings(base.clone()), legacy_warm_settings(settings));
+    }
+    // A semantic change must remain visible to the migration check.
+    let mut changed = base.clone();
+    changed[0].1 = "0".into();
+    assert_ne!(legacy_warm_settings(base), legacy_warm_settings(changed));
 }

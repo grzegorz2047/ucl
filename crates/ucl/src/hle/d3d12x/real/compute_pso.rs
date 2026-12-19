@@ -266,7 +266,7 @@ pub(super) unsafe fn compute_container_scoped(this: *mut c_void, f: PsoFn, d: &D
         keep_driver_blob_at(&COMPUTE_BLOBS, COMPUTE_BLOBS_MAX, key, dxil.len(), disk.as_deref(), persist_took,
             driver_cache::compute_keep_threshold(), || read_pso_cached_blob(*ppv));
     } else if reused && from_disk {
-        COMPUTE_BLOBS.admit(key, cached.as_ref().unwrap().clone(), COMPUTE_BLOBS_MAX);
+        COMPUTE_BLOBS.admit_disk_hit(key, cached.as_ref().unwrap(), COMPUTE_BLOBS_MAX);
         driver_cache::note_result(hr, loaded.take(), origin, blob_kind, blob_key_hash, scope);
     }
     (hr, in_driver, reused)

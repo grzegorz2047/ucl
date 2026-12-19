@@ -4409,6 +4409,8 @@ fn parse_frame_dump_full(val: Option<&str>) -> bool {
         || trimmed.eq_ignore_ascii_case("off"))
 }
 
+mod dump_texels;
+
 unsafe fn write_frame(rb: &ID3D12Resource, fp: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT, format: DXGI_FORMAT, tag: &str) {
     let mut p: *mut c_void = std::ptr::null_mut();
     if rb.Map(0, None, Some(&mut p)).is_err() || p.is_null() {
@@ -4431,7 +4433,8 @@ unsafe fn write_frame(rb: &ID3D12Resource, fp: &D3D12_PLACED_SUBRESOURCE_FOOTPRI
         bmp.extend_from_slice(&0u32.to_le_bytes());
     }
     let (mut lit, mut decoded) = (0usize, true);
-    let mut raw: HashMap<u32, usize> = HashMap::new();
+    let packed = std::env::var("UCL_FRAME_DUMP_PACKED").is_ok_and(|v| v.trim() == "1");
+    let mut raw = dump_texels::RawTexels::new(ow * oh, packed);
     // (a texel of 1, 2, 8 or 16 bytes is read at its own size: read as 4 bytes at a 4-byte
     // stride, an HDR target showed every other half texel and a one-byte one ran past its row)
     let bytes = super::targets::texel_bytes(format);
@@ -4442,7 +4445,7 @@ unsafe fn write_frame(rb: &ID3D12Resource, fp: &D3D12_PLACED_SUBRESOURCE_FOOTPRI
             let mut first = [0u8; 4];
             first[..bytes.min(4)].copy_from_slice(&texel[..bytes.min(4)]);
             let t = u32::from_le_bytes(first);
-            *raw.entry(t).or_default() += 1;
+            raw.record(t);
             let c = texel_rgb(format, texel).unwrap_or_else(|| {
                 decoded = false;
                 [0; 3]
@@ -4485,9 +4488,8 @@ unsafe fn write_frame(rb: &ID3D12Resource, fp: &D3D12_PLACED_SUBRESOURCE_FOOTPRI
         ow * oh,
         if decoded { "" } else { " (format not decoded)" }
     );
-    let mut top: Vec<(u32, usize)> = raw.into_iter().collect();
-    top.sort_by_key(|x| std::cmp::Reverse(x.1));
-    crate::xlog_info!("present: {tag} {n} raw texels (most common): {}", top.iter().take(6).map(|(v, c)| format!("{v:#010x}×{c}")).collect::<Vec<_>>().join(" "));
+    let top = raw.top();
+    crate::xlog_info!("present: {tag} {n} raw texels (most common): {}", top.iter().map(|(v, c)| format!("{v:#010x}×{c}")).collect::<Vec<_>>().join(" "));
 }
 
 impl Drop for Presenter {
