@@ -65,6 +65,12 @@ pub(in crate::hle::d3d12x) fn in_soft_budget_reclaim() -> bool {
     retirement::in_soft_budget_reclaim()
 }
 
+pub(crate) use local_budget::{
+    hard_total_pressure_active,
+    host_phys_low,
+    non_local_headroom_low,
+};
+
 pub(in crate::hle::d3d12x) use local_budget::{
     all_default_enabled as local_budget_all_default_enabled,
     any_active as local_budget_any_active,
@@ -74,13 +80,10 @@ pub(in crate::hle::d3d12x) use local_budget::{
     compact_enabled,
     fallback_heap_properties,
     hard_reclaim_active,
-    hard_total_pressure_active,
-    host_phys_low,
     live_l0_bytes,
     local_over_budget_active,
     local_pressure_active,
     mark_budget_refused_place as mark_local_budget_refused_place,
-    non_local_headroom_low,
     note_buffer_tiles_refused as note_local_budget_buffer_tiles_refused,
     note_default_alloc as note_local_budget_default_alloc,
     note_fallback_committed as note_local_budget_fallback_committed,

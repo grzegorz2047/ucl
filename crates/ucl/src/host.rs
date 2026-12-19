@@ -318,6 +318,7 @@ pub fn host_main(boot_path: &Path) -> i32 {
                     let _ = crate::hle::d3d12x::observe_vram_segments(sampled_local, sampled_non_local);
                     let _ = crate::hle::d3d12x::trim_upload_pool_under_pressure();
                     let _ = crate::hle::d3d12x::trim_readback_pool_under_pressure();
+                    let _ = crate::gpu::texture::trim_uploaders_under_pressure();
                 }
                 if pressure {
                     pressure_turn = pressure_turn.wrapping_add(1);

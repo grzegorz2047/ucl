@@ -452,8 +452,12 @@ static TRIMMED_ASIDE: AtomicU64 = AtomicU64::new(0);
 
 /// Default idle age (seconds) before releasing excess put-aside allocators during routine trims.
 const DEFAULT_IDLE_SECS: u64 = 15;
+/// Shorter idle age (seconds) under Wine where command allocators draw from the shared pool.
+const WINE_IDLE_SECS: u64 = 5;
 /// Default warm put-aside allocators retained per command-list type during routine trims.
 const DEFAULT_KEEP_IDLE_PER_TYPE: usize = 8;
+/// Tighter warm put-aside ring retained per command-list type under Wine.
+const WINE_KEEP_IDLE_PER_TYPE: usize = 2;
 /// Warm put-aside allocators retained per command-list type under hard VRAM pressure (capped by
 /// `normal_keep`), avoiding frame-to-frame `CreateCommandAllocator` churn while draining bursts.
 const HARD_KEEP_IDLE_PER_TYPE: usize = 1;
@@ -493,26 +497,57 @@ fn reclaim_aside_enabled() -> bool {
     })
 }
 
-fn parse_idle_secs(raw: Option<&str>) -> u64 {
+fn parse_idle_secs_for(raw: Option<&str>, under_wine: bool) -> u64 {
+    let default = if under_wine { WINE_IDLE_SECS } else { DEFAULT_IDLE_SECS };
     raw.and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(DEFAULT_IDLE_SECS)
+        .unwrap_or(default)
         .clamp(1, 300)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn parse_idle_secs(raw: Option<&str>) -> u64 {
+    parse_idle_secs_for(raw, false)
 }
 
 fn idle_secs() -> u64 {
     static SECS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *SECS.get_or_init(|| parse_idle_secs(std::env::var("UCL_ALLOC_POOL_IDLE_SECS").ok().as_deref()))
+    *SECS.get_or_init(|| {
+        parse_idle_secs_for(
+            std::env::var("UCL_ALLOC_POOL_IDLE_SECS").ok().as_deref(),
+            crate::util::under_wine(),
+        )
+    })
 }
 
-fn parse_keep_idle_per_type(raw: Option<&str>) -> usize {
+fn parse_keep_idle_per_type_for(raw: Option<&str>, under_wine: bool) -> usize {
+    let default = if under_wine { WINE_KEEP_IDLE_PER_TYPE } else { DEFAULT_KEEP_IDLE_PER_TYPE };
     raw.and_then(|v| v.trim().parse::<usize>().ok())
-        .unwrap_or(DEFAULT_KEEP_IDLE_PER_TYPE)
+        .unwrap_or(default)
         .clamp(0, 256)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn parse_keep_idle_per_type(raw: Option<&str>) -> usize {
+    parse_keep_idle_per_type_for(raw, false)
 }
 
 fn keep_idle_per_type() -> usize {
     static KEEP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *KEEP.get_or_init(|| parse_keep_idle_per_type(std::env::var("UCL_ALLOC_POOL_KEEP_IDLE").ok().as_deref()))
+    *KEEP.get_or_init(|| {
+        parse_keep_idle_per_type_for(
+            std::env::var("UCL_ALLOC_POOL_KEEP_IDLE").ok().as_deref(),
+            crate::util::under_wine(),
+        )
+    })
+}
+
+const fn effective_hard_trim(
+    hard: bool,
+    host_phys_low: bool,
+    dmem: super::governor::Level,
+) -> bool {
+    use super::governor::Level;
+    hard || host_phys_low || matches!(dmem, Level::Soft | Level::Hard | Level::Critical)
 }
 
 fn aside_trim_policy(hard: bool, normal_keep: usize, normal_idle_secs: u64) -> (usize, std::time::Duration, usize) {
@@ -597,7 +632,8 @@ pub(super) unsafe fn trim_idle_aside(hard: bool) -> usize {
             return 0;
         }
     }
-    let (keep_per_type, min_idle, max_release) = aside_trim_policy(hard, keep_idle_per_type(), idle_secs());
+    let policy_hard = effective_hard_trim(hard, super::vram::host_phys_low(), super::governor::level());
+    let (keep_per_type, min_idle, max_release) = aside_trim_policy(policy_hard, keep_idle_per_type(), idle_secs());
     let freed = trim_idle_aside_with(
         now,
         keep_per_type,
