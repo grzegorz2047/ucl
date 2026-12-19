@@ -134,6 +134,12 @@ pub(super) const DEFAULT_SOFT_L0_CAP_BYTES: u64 = DEFAULT_SOFT_L0_CAP_MB << 20;
 pub(super) const DEFAULT_SMALL_TEX_L0_CAP_MB: u64 = 384;
 pub(super) const DEFAULT_SMALL_TEX_L0_CAP_BYTES: u64 = DEFAULT_SMALL_TEX_L0_CAP_MB << 20;
 
+/// Maximum live bytes of dedicated sparse `CUSTOM(L0)` mirror heaps allowed at once
+/// (`UCL_SPARSE_L0_MIRROR_CAP_MB`, default 512 MB; `0` disables). Tracked separately from both
+/// `DEFAULT_SOFT_L0_CAP_MB` (`deferred`) and `DEFAULT_SMALL_TEX_L0_CAP_MB` (`small_tex`).
+pub(super) const DEFAULT_SPARSE_L0_MIRROR_CAP_MB: u64 = 512;
+pub(super) const DEFAULT_SPARSE_L0_MIRROR_CAP_BYTES: u64 = DEFAULT_SPARSE_L0_MIRROR_CAP_MB << 20;
+
 /// Default dynamic burst added above `UCL_LOCAL_SOFT_L0_CAP_MB` (`0` = opt-in disabled by
 /// default; set `UCL_LOCAL_SOFT_L0_BURST_MB=256` to opt into dynamic bursting when local VRAM
 /// strictly exceeds `local_os_budget` while non-local headroom `>= 512 MiB` and the strict host
@@ -527,6 +533,19 @@ pub(super) fn parse_small_tex_l0_cap_mb(raw: Option<&str>) -> Option<u64> {
         Ok(0) => None,
         Ok(mb) => Some(mb.saturating_mul(1u64 << 20)),
         Err(_) => Some(DEFAULT_SMALL_TEX_L0_CAP_BYTES),
+    }
+}
+
+/// Parse `UCL_SPARSE_L0_MIRROR_CAP_MB=<MB>`: unset/empty/invalid uses
+/// `DEFAULT_SPARSE_L0_MIRROR_CAP_BYTES` (512 MB), `"0"` disables dedicated sparse L0 mirror heaps.
+pub(super) fn parse_sparse_l0_mirror_cap_mb(raw: Option<&str>) -> Option<u64> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Some(DEFAULT_SPARSE_L0_MIRROR_CAP_BYTES);
+    };
+    match s.parse::<u64>() {
+        Ok(0) => None,
+        Ok(mb) => Some(mb.saturating_mul(1u64 << 20)),
+        Err(_) => Some(DEFAULT_SPARSE_L0_MIRROR_CAP_BYTES),
     }
 }
 
@@ -1022,6 +1041,32 @@ pub(super) fn should_allow_small_tex_l0_heap(
             .is_none()
 }
 
+/// Pure policy deciding whether a dedicated sparse `CUSTOM(L0)` mirror heap fits within its
+/// separate `UCL_SPARSE_L0_MIRROR_CAP_MB` quota (independent of `deferred` and `small_tex`) while
+/// respecting UMA exclusion, combined OS residency, and host RAM/commit floors.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn should_allow_sparse_l0_heap(
+    l0_enabled: bool,
+    is_uma: bool,
+    sparse_live_l0_bytes: u64,
+    alloc_bytes: u64,
+    sparse_cap_bytes: Option<u64>,
+    total_fits: bool,
+    host_mem: Option<HostMemoryAvail>,
+    host_floor_bytes: Option<u64>,
+    commit_floor_bytes: Option<u64>,
+) -> bool {
+    let Some(cap) = sparse_cap_bytes.filter(|&c| c > 0) else {
+        return false;
+    };
+    l0_enabled
+        && !is_uma
+        && total_fits
+        && soft_l0_cap_allows(sparse_live_l0_bytes, alloc_bytes, Some(cap))
+        && host_memory_withhold_reason(host_mem, alloc_bytes, host_floor_bytes, commit_floor_bytes)
+            .is_none()
+}
+
 /// Pure policy deciding whether an always-proactive `prefer_committed` cold sampled texture may
 /// spill directly to `CUSTOM(L0)` from startup (bypassing the `soft_ceiling` wait) while strictly
 /// enforcing UMA exclusion, cold-RO flags, combined OS residency, `effective_soft_l0_cap_bytes`,
@@ -1237,6 +1282,8 @@ static HARD_SPARSE_BYTES: AtomicU64 = AtomicU64::new(0);
 static HARD_STAGING_BYTES: AtomicU64 = AtomicU64::new(0);
 static LIVE_L0_BYTES: AtomicU64 = AtomicU64::new(0);
 static SMALL_TEX_LIVE_L0_BYTES: AtomicU64 = AtomicU64::new(0);
+static SPARSE_LIVE_L0_BYTES: AtomicU64 = AtomicU64::new(0);
+static LAST_LOCAL_USAGE_BYTES: AtomicU64 = AtomicU64::new(0);
 static LAST_REPORT_L0_SPILL_BYTES: AtomicU64 = AtomicU64::new(0);
 static OS_TRIM_BACKOFF_RESET_EPOCH: AtomicU64 = AtomicU64::new(0);
 
@@ -1372,6 +1419,8 @@ thread_local! {
     static TEST_SOFT_L0_CAP_OVERRIDE: std::cell::Cell<Option<Option<u64>>> = const { std::cell::Cell::new(None) };
     /// Per-thread override for `small_tex_l0_cap_bytes()` (`UCL_SMALL_TEX_L0_CAP_MB`).
     static TEST_SMALL_TEX_L0_CAP_OVERRIDE: std::cell::Cell<Option<Option<u64>>> = const { std::cell::Cell::new(None) };
+    /// Per-thread override for `sparse_l0_mirror_cap_bytes()` (`UCL_SPARSE_L0_MIRROR_CAP_MB`).
+    static TEST_SPARSE_L0_MIRROR_CAP_OVERRIDE: std::cell::Cell<Option<Option<u64>>> = const { std::cell::Cell::new(None) };
     /// Per-thread override for `soft_l0_burst_bytes()` (`UCL_LOCAL_SOFT_L0_BURST_MB`).
     static TEST_SOFT_L0_BURST_OVERRIDE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     /// Per-thread override for `cached_host_memory_avail()` during unit tests.
@@ -1642,6 +1691,8 @@ pub(in crate::hle::d3d12x) fn reset_global_tracker_for_test() {
     HARD_STAGING_BYTES.store(0, Ordering::Release);
     LIVE_L0_BYTES.store(0, Ordering::Release);
     SMALL_TEX_LIVE_L0_BYTES.store(0, Ordering::Release);
+    SPARSE_LIVE_L0_BYTES.store(0, Ordering::Release);
+    LAST_LOCAL_USAGE_BYTES.store(0, Ordering::Release);
     LAST_REPORT_L0_SPILL_BYTES.store(0, Ordering::Release);
     crate::ram_telemetry::reset_l0_spill_bytes_for_test();
     OS_TRIM_BACKOFF_RESET_EPOCH.store(0, Ordering::Release);
@@ -2341,6 +2392,7 @@ pub(super) fn update_hard_pressure(sample: MemorySample, config: BudgetConfig) -
     track_local_overrun(sample, level);
     LOCAL_OVER_BUDGET.store(evaluate_local_over_budget(sample, config), Ordering::Release);
     LOCAL_PRESSURE.store(evaluate_local_pressure(sample, config), Ordering::Release);
+    LAST_LOCAL_USAGE_BYTES.store(sample.local_usage, Ordering::Release);
     let non_local_low = sample.non_local_os_budget > 0
         && sample.non_local_os_budget.saturating_sub(sample.non_local_usage)
             < super::NON_LOCAL_STAGING_KEEP_HEADROOM;
@@ -2920,6 +2972,108 @@ pub(in crate::hle::d3d12x) unsafe fn small_tex_l0_heap_properties(
     }
 }
 
+/// Maximum live bytes of dedicated sparse `CUSTOM(L0)` mirror heaps (`UCL_SPARSE_L0_MIRROR_CAP_MB`,
+/// default 512 MB; `0` disables).
+pub(super) fn sparse_l0_mirror_cap_bytes() -> Option<u64> {
+    #[cfg(test)]
+    if let Some(ov) = TEST_SPARSE_L0_MIRROR_CAP_OVERRIDE.with(|c| c.get()) {
+        return ov;
+    }
+    static CAP: OnceLock<Option<u64>> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let raw = std::env::var("UCL_SPARSE_L0_MIRROR_CAP_MB").ok();
+        parse_sparse_l0_mirror_cap_mb(raw.as_deref())
+    })
+}
+
+#[cfg(test)]
+pub(super) struct TestSparseL0MirrorCapGuard {
+    prev: Option<Option<u64>>,
+}
+
+#[cfg(test)]
+impl Drop for TestSparseL0MirrorCapGuard {
+    fn drop(&mut self) {
+        TEST_SPARSE_L0_MIRROR_CAP_OVERRIDE.with(|c| c.set(self.prev));
+    }
+}
+
+#[cfg(test)]
+pub(super) fn set_test_sparse_l0_mirror_cap_bytes(cap: Option<u64>) -> TestSparseL0MirrorCapGuard {
+    let prev = TEST_SPARSE_L0_MIRROR_CAP_OVERRIDE.with(|c| c.replace(Some(cap)));
+    TestSparseL0MirrorCapGuard { prev }
+}
+
+/// Return `CUSTOM(L0)` heap properties for a dedicated sparse mirror pool heap if its separate
+/// `UCL_SPARSE_L0_MIRROR_CAP_MB` quota, combined OS residency, UMA exclusion, and host RAM/commit
+/// floors all permit allocation.
+pub(in crate::hle::d3d12x) unsafe fn sparse_l0_heap_properties(
+    dev: &ID3D12Device,
+    alloc_bytes: u64,
+) -> Option<D3D12_HEAP_PROPERTIES> {
+    remember_device(dev);
+    let l0_on = l0_fallback_enabled();
+    let cap = sparse_l0_mirror_cap_bytes()?;
+    if !l0_on || device_is_uma(dev) {
+        return None;
+    }
+    let config = configured_config();
+    let now = Instant::now();
+    let cached_state = {
+        let tracker = TRACKER.lock().unwrap();
+        match tracker.cached {
+            Some(c) if now.saturating_duration_since(c.at) < CACHE_TTL => Some((
+                total_residency_fits(c.sample, tracker.in_flight_bytes, alloc_bytes, config),
+                tracker.sparse_live_l0_bytes,
+            )),
+            _ => None,
+        }
+    };
+    let (total_fits, sparse_live_l0) = match cached_state {
+        Some(pair) => pair,
+        None => match query_memory_sample(dev) {
+            Some(sample) => {
+                let tracker = TRACKER.lock().unwrap();
+                let fits = total_residency_fits(sample, tracker.in_flight_bytes, alloc_bytes, config);
+                (fits, tracker.sparse_live_l0_bytes)
+            }
+            None => {
+                let l0 = TRACKER.lock().unwrap().sparse_live_l0_bytes;
+                (true, l0)
+            }
+        },
+    };
+    let phys_floor = soft_l0_host_floor_bytes();
+    let commit_floor = soft_l0_commit_floor_bytes();
+    let host_mem = if phys_floor.is_some() || commit_floor.is_some() {
+        cached_host_memory_avail(now)
+    } else {
+        None
+    };
+    if should_allow_sparse_l0_heap(
+        l0_on,
+        false,
+        sparse_live_l0,
+        alloc_bytes,
+        Some(cap),
+        total_fits,
+        host_mem,
+        phys_floor,
+        commit_floor,
+    ) {
+        Some(l0_heap_properties())
+    } else {
+        None
+    }
+}
+
+/// Lock-free cached DXGI local VRAM usage from the latest `update_hard_pressure` sample.
+#[inline]
+pub(in crate::hle::d3d12x) fn cached_local_usage_bytes() -> Option<u64> {
+    let v = LAST_LOCAL_USAGE_BYTES.load(Ordering::Acquire);
+    (v > 0).then_some(v)
+}
+
 /// Dynamic burst ceiling above `soft_l0_cap_bytes()` under active local VRAM overflow
 /// (`UCL_LOCAL_SOFT_L0_BURST_MB`, default `0`, opt-in e.g. `256` MiB).
 pub(super) fn soft_l0_burst_bytes() -> u64 {
@@ -3345,6 +3499,8 @@ pub(super) struct LocalBudgetTracker {
     live_l0_resources: Option<std::collections::HashMap<usize, u64>>,
     small_tex_live_l0_bytes: u64,
     small_tex_live_l0_resources: Option<std::collections::HashMap<usize, u64>>,
+    sparse_live_l0_bytes: u64,
+    sparse_live_l0_resources: Option<std::collections::HashMap<usize, u64>>,
     cached_host_mem: Option<(Instant, HostMemoryAvail)>,
     remap_refused_targets: u64,
     remap_refused_attempts: u64,
@@ -3383,6 +3539,8 @@ impl LocalBudgetTracker {
             live_l0_resources: None,
             small_tex_live_l0_bytes: 0,
             small_tex_live_l0_resources: None,
+            sparse_live_l0_bytes: 0,
+            sparse_live_l0_resources: None,
             cached_host_mem: None,
             remap_refused_targets: 0,
             remap_refused_attempts: 0,
@@ -3898,6 +4056,30 @@ impl LocalBudgetTracker {
             return 0;
         };
         self.small_tex_live_l0_bytes = self.small_tex_live_l0_bytes.saturating_sub(prev);
+        prev
+    }
+
+    /// Track a dedicated sparse `CUSTOM(L0)` mirror heap separately from `live_l0_bytes` and `small_tex`.
+    pub(super) fn note_sparse_l0(&mut self, key: usize, bytes: u64) {
+        if key == 0 || bytes == 0 {
+            return;
+        }
+        let map = self.sparse_live_l0_resources.get_or_insert_with(std::collections::HashMap::new);
+        if let Some(prev) = map.insert(key, bytes) {
+            self.sparse_live_l0_bytes = self.sparse_live_l0_bytes.saturating_sub(prev);
+        }
+        self.sparse_live_l0_bytes = self.sparse_live_l0_bytes.saturating_add(bytes);
+    }
+
+    /// Release a tracked dedicated sparse `CUSTOM(L0)` mirror heap when retired or dropped.
+    pub(super) fn release_sparse_l0(&mut self, key: usize) -> u64 {
+        if key == 0 {
+            return 0;
+        }
+        let Some(prev) = self.sparse_live_l0_resources.as_mut().and_then(|m| m.remove(&key)) else {
+            return 0;
+        };
+        self.sparse_live_l0_bytes = self.sparse_live_l0_bytes.saturating_sub(prev);
         prev
     }
 
@@ -5724,6 +5906,35 @@ pub(in crate::hle::d3d12x) fn small_tex_live_l0_bytes() -> u64 {
     SMALL_TEX_LIVE_L0_BYTES.load(Ordering::Acquire)
 }
 
+/// Track a dedicated sparse `CUSTOM(L0)` mirror heap against `UCL_SPARSE_L0_MIRROR_CAP_MB` without
+/// consuming `deferred`'s `UCL_LOCAL_SOFT_L0_CAP_MB` or `small_tex`'s `UCL_SMALL_TEX_L0_CAP_MB`.
+pub(in crate::hle::d3d12x) fn track_sparse_l0_resource(raw: usize, bytes: u64) {
+    if raw == 0 || bytes == 0 {
+        return;
+    }
+    let mut tracker = TRACKER.lock().unwrap();
+    tracker.note_sparse_l0(raw, bytes);
+    SPARSE_LIVE_L0_BYTES.store(tracker.sparse_live_l0_bytes, Ordering::Release);
+}
+
+/// Untrack a dedicated sparse `CUSTOM(L0)` mirror heap on retirement or pool drop.
+pub(in crate::hle::d3d12x) fn untrack_sparse_l0_resource(raw: usize) {
+    if raw == 0 || SPARSE_LIVE_L0_BYTES.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut tracker = TRACKER.lock().unwrap();
+    if tracker.release_sparse_l0(raw) > 0 {
+        SPARSE_LIVE_L0_BYTES.store(tracker.sparse_live_l0_bytes, Ordering::Release);
+    }
+}
+
+/// Total bytes currently held by dedicated sparse `CUSTOM(L0)` mirror heaps.
+#[inline]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(in crate::hle::d3d12x) fn sparse_live_l0_bytes() -> u64 {
+    SPARSE_LIVE_L0_BYTES.load(Ordering::Acquire)
+}
+
 /// Account for a non-failing internal `DEFAULT` allocation (e.g. split scratch, indirect command
 /// storage, two-pass UAV buffers) in `local_budget`'s optimistic local-usage cache and wake
 /// `ucl-local-reclaim` asynchronously if cached usage is now over ceiling.
@@ -6980,5 +7191,99 @@ mod over_budget_policy_tests {
         ), "soft-L0 cap must remain enforced");
 
         reset_global_tracker_for_test();
+    }
+
+    #[test]
+    fn sparse_l0_mirror_quota_is_independent_and_cached_local_usage_tracks_samples() {
+        const MB: u64 = 1 << 20;
+        let _g = test_global_lock();
+        reset_global_tracker_for_test();
+        let _budget = set_test_budget(Some(5000 * MB), None);
+
+        assert_eq!(DEFAULT_SPARSE_L0_MIRROR_CAP_MB, 512);
+        assert_eq!(parse_sparse_l0_mirror_cap_mb(None), Some(512 * MB));
+        assert_eq!(parse_sparse_l0_mirror_cap_mb(Some("")), Some(512 * MB));
+        assert_eq!(parse_sparse_l0_mirror_cap_mb(Some("0")), None);
+        assert_eq!(parse_sparse_l0_mirror_cap_mb(Some("256")), Some(256 * MB));
+        assert_eq!(parse_sparse_l0_mirror_cap_mb(Some("bad")), Some(512 * MB));
+
+        {
+            let _cap = set_test_sparse_l0_mirror_cap_bytes(Some(256 * MB));
+            assert_eq!(sparse_l0_mirror_cap_bytes(), Some(256 * MB));
+        }
+
+        let healthy_host = Some(HostMemoryAvail {
+            avail_phys: 2048 * MB,
+            avail_commit: 8192 * MB,
+        });
+        let low_phys = Some(HostMemoryAvail {
+            avail_phys: 128 * MB,
+            avail_commit: 8192 * MB,
+        });
+
+        // Full deferred (512 MiB) and small_tex (384 MiB) quotas must NOT block sparse L0 mirrors.
+        note_live_l0(0xD001, 512 * MB);
+        track_small_tex_l0_resource(0xA001, 384 * MB);
+        assert_eq!(sparse_live_l0_bytes(), 0);
+        assert!(should_allow_sparse_l0_heap(
+            true,
+            false,
+            sparse_live_l0_bytes(),
+            4 * MB,
+            Some(512 * MB),
+            true,
+            healthy_host,
+            Some(256 * MB),
+            Some(4096 * MB),
+        ));
+
+        // Full sparse quota blocks further sparse L0 heaps without touching deferred or small_tex.
+        track_sparse_l0_resource(0xB001, 512 * MB);
+        assert_eq!(sparse_live_l0_bytes(), 512 * MB);
+        assert_eq!(live_l0_bytes(), 512 * MB);
+        assert_eq!(small_tex_live_l0_bytes(), 384 * MB);
+        assert!(!should_allow_sparse_l0_heap(
+            true,
+            false,
+            sparse_live_l0_bytes(),
+            4 * MB,
+            Some(512 * MB),
+            true,
+            healthy_host,
+            Some(256 * MB),
+            Some(4096 * MB),
+        ));
+        untrack_sparse_l0_resource(0xB001);
+        assert_eq!(sparse_live_l0_bytes(), 0);
+        assert!(!should_allow_sparse_l0_heap(
+            true, true, 0, 4 * MB, Some(512 * MB), true, healthy_host, Some(256 * MB), Some(4096 * MB),
+        ));
+        assert!(!should_allow_sparse_l0_heap(
+            true, false, 0, 4 * MB, None, true, healthy_host, Some(256 * MB), Some(4096 * MB),
+        ));
+        assert!(!should_allow_sparse_l0_heap(
+            true, false, 0, 4 * MB, Some(512 * MB), false, healthy_host, Some(256 * MB), Some(4096 * MB),
+        ));
+        assert!(!should_allow_sparse_l0_heap(
+            true, false, 0, 4 * MB, Some(512 * MB), true, low_phys, Some(256 * MB), Some(4096 * MB),
+        ));
+
+        // Cached local VRAM usage updates from `update_hard_pressure` and resets cleanly.
+        assert_eq!(cached_local_usage_bytes(), None);
+        let sample = MemorySample {
+            local_usage: 2500 * MB,
+            local_os_budget: 5226 * MB,
+            non_local_usage: 256 * MB,
+            non_local_os_budget: 8192 * MB,
+        };
+        let cfg = BudgetConfig {
+            local_bytes: Some(4970 * MB),
+            ..BudgetConfig::default()
+        };
+        let _ = update_hard_pressure(sample, cfg);
+        assert_eq!(cached_local_usage_bytes(), Some(2500 * MB));
+
+        reset_global_tracker_for_test();
+        assert_eq!(cached_local_usage_bytes(), None);
     }
 }

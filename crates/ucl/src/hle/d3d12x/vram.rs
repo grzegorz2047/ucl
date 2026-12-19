@@ -70,6 +70,7 @@ pub(in crate::hle::d3d12x) use local_budget::{
     any_active as local_budget_any_active,
     arm_os_trim_worker,
     cached_host_avail_phys,
+    cached_local_usage_bytes,
     compact_enabled,
     fallback_heap_properties,
     hard_reclaim_active,
@@ -90,12 +91,15 @@ pub(in crate::hle::d3d12x) use local_budget::{
     record_hard_reclaim,
     reserve as reserve_local_budget,
     small_tex_l0_heap_properties,
+    sparse_l0_heap_properties,
     sparse_reclaim_open_epoch as local_budget_sparse_reclaim_open_epoch,
     take_budget_refused_place,
     track_live_l0_resource,
     track_small_tex_l0_resource,
+    track_sparse_l0_resource,
     untrack_live_l0_resource,
     untrack_small_tex_l0_resource,
+    untrack_sparse_l0_resource,
 };
 #[cfg(test)]
 pub(in crate::hle::d3d12x) use local_budget::{

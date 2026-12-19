@@ -426,6 +426,27 @@ pub fn cpu_of(va: usize) -> usize {
     }
 }
 
+/// Pure trigger deciding whether a sparse mirror tile should allocate directly from the
+/// dedicated `L0` pool quota (under pressure/over-budget OR proactively from `>= 2 GiB` local VRAM).
+#[inline]
+pub(super) fn should_try_direct_l0_mirror(
+    wait: bool,
+    l0_migrate_enabled: bool,
+    is_asked: bool,
+    local_pressure_or_over: bool,
+    local_usage_bytes: Option<u64>,
+    gpu_written_or_pinned: bool,
+    host_headroom_ok: bool,
+) -> bool {
+    !wait
+        && l0_migrate_enabled
+        && is_asked
+        && (local_pressure_or_over
+            || local_usage_bytes.is_some_and(|u| u >= SPARSE_DIRECT_L0_PROACTIVE_LOCAL_BYTES))
+        && !gpu_written_or_pinned
+        && host_headroom_ok
+}
+
 impl State {
     /// Window tile `w` shows CPU tile `c` (with video memory or not yet).
     pub(super) fn link_mirror(&mut self, w: usize, c: usize) {
@@ -646,13 +667,16 @@ impl State {
             )
             || !self.retired.is_empty();
         let wait = mirror_tile_must_wait(force, at_cap, self.short_of_memory(), at_hand);
-        let try_direct_l0 = !wait
-            && sparse_l0_migrate_enabled()
-            && matches!(force, MirrorForce::Asked)
-            && (super::super::vram::local_pressure_active()
-                || super::super::vram::local_over_budget_active())
-            && !self.free.mirror_gpu_writes.is_gpu_written_or_pinned(w)
-            && self.l0_host_headroom_ok();
+        let try_direct_l0 = should_try_direct_l0_mirror(
+            wait,
+            sparse_l0_migrate_enabled(),
+            matches!(force, MirrorForce::Asked),
+            super::super::vram::local_pressure_active()
+                || super::super::vram::local_over_budget_active(),
+            super::super::vram::cached_local_usage_bytes(),
+            self.free.mirror_gpu_writes.is_gpu_written_or_pinned(w),
+            self.l0_host_headroom_ok(),
+        );
         let got = if wait {
             None
         } else if try_direct_l0 {

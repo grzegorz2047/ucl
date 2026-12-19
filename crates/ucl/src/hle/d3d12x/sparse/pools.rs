@@ -7,6 +7,12 @@ use super::*;
 /// its remaining live tiles into another partially-full `L1` pool (or `L0` if cold) so the entire
 /// 4 MiB `L1` heap returns to the OS (`UCL_SPARSE_DRAIN_FREE_PCT`, default `75`).
 pub(super) const SPARSE_DRAIN_FREE_PCT_DEFAULT: usize = 75;
+/// Lowered draining free-tile percentage active under local VRAM pressure when
+/// `UCL_SPARSE_DRAIN_FREE_PCT` is not explicitly overridden.
+pub(super) const SPARSE_DRAIN_FREE_PCT_PRESSURE: usize = 40;
+/// Local VRAM usage threshold (`2 GiB`) at or above which `UCL_SPARSE_L0_MIGRATE=1` proactively
+/// places eligible non-GPU-written sparse mirrors directly into dedicated `L0` heaps.
+pub(super) const SPARSE_DIRECT_L0_PROACTIVE_LOCAL_BYTES: u64 = 2 << 30;
 
 /// Default minimum submit age since `TileEntry::last_used_submit` before a non-GPU-written `L1`
 /// sparse tile is considered cold for lossless `L1 -> L0` migration
@@ -92,6 +98,25 @@ pub(super) fn parse_sparse_drain_free_pct(raw: Option<&str>) -> usize {
     }
 }
 
+pub(super) fn parse_sparse_drain_free_pct_override(raw: Option<&str>) -> Option<usize> {
+    let s = raw.map(str::trim).filter(|s| !s.is_empty())?;
+    match s.parse::<usize>() {
+        Ok(0) | Err(_) => None,
+        Ok(pct) => Some(pct.min(99)),
+    }
+}
+
+pub(super) const fn effective_sparse_drain_free_pct(
+    env_override: Option<usize>,
+    local_pressure: bool,
+) -> usize {
+    match env_override {
+        Some(pct) => pct,
+        None if local_pressure => SPARSE_DRAIN_FREE_PCT_PRESSURE,
+        None => SPARSE_DRAIN_FREE_PCT_DEFAULT,
+    }
+}
+
 pub(super) fn parse_sparse_l0_migrate_enabled(raw: Option<&str>) -> bool {
     match raw.map(str::trim).filter(|s| !s.is_empty()) {
         Some(v) => v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on"),
@@ -118,11 +143,20 @@ pub(super) fn sparse_compact_enabled() -> bool {
     })
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn sparse_drain_free_pct() -> usize {
     static PCT: OnceLock<usize> = OnceLock::new();
     *PCT.get_or_init(|| {
         let raw = std::env::var("UCL_SPARSE_DRAIN_FREE_PCT").ok();
         parse_sparse_drain_free_pct(raw.as_deref())
+    })
+}
+
+fn configured_sparse_drain_free_pct_override() -> Option<usize> {
+    static PCT: OnceLock<Option<usize>> = OnceLock::new();
+    *PCT.get_or_init(|| {
+        let raw = std::env::var("UCL_SPARSE_DRAIN_FREE_PCT").ok();
+        parse_sparse_drain_free_pct_override(raw.as_deref())
     })
 }
 
@@ -546,11 +580,11 @@ fn aliasing_barrier_all() -> D3D12_RESOURCE_BARRIER {
     }
 }
 
-/// Drop GPU-completed retired `L0` sparse pool heaps and untrack them from `live_l0_bytes`
+/// Drop GPU-completed retired `L0` sparse pool heaps and untrack them from `sparse_live_l0_bytes`
 /// strictly outside `STATE`.
 pub(super) fn drop_retired_l0_heaps(heaps: Vec<ID3D12Heap>, raws: Vec<usize>) {
     for raw in raws {
-        super::super::vram::untrack_live_l0_resource(raw);
+        super::super::vram::untrack_sparse_l0_resource(raw);
     }
     drop(heaps);
 }
@@ -643,7 +677,7 @@ pub(super) struct FreePools {
     /// Retired `L0` pool heaps awaiting GPU completion (separate from `State::retired` so
     /// `take_tile` never reuses an `L0` heap for an `L1` allocation).
     pub(super) retired_l0: Vec<(ID3D12Heap, u64, std::time::Instant)>,
-    /// Raw pointers of live `L0` pool heaps tracked in `vram::track_live_l0_resource`.
+    /// Raw pointers of live `L0` pool heaps tracked in `vram::track_sparse_l0_resource`.
     tracked_l0_raws: Vec<usize>,
     /// Active Phase-1 armed migration checkpoint awaiting prior title queue completion.
     pending_migration: Option<PendingMigration>,
@@ -729,7 +763,7 @@ impl Drop for FreePools {
             super::super::real::forget_sparse_handoff_gate(gen);
         }
         for raw in self.tracked_l0_raws.drain(..) {
-            super::super::vram::untrack_live_l0_resource(raw);
+            super::super::vram::untrack_sparse_l0_resource(raw);
         }
     }
 }
@@ -2227,18 +2261,14 @@ impl State {
             {
                 return None;
             }
-            let (props, used_l0, _total_over) = super::super::vram::fallback_heap_properties(
+            let Some(props) = super::super::vram::sparse_l0_heap_properties(
                 &self.dev,
-                true,
-                false,
-                D3D12_RESOURCE_FLAG_NONE,
                 alloc_bytes,
-            );
-            if !used_l0 {
+            ) else {
                 self.free.l0_backoff_until =
                     Some(std::time::Instant::now() + std::time::Duration::from_millis(500));
                 return None;
-            }
+            };
             props
         };
 
@@ -2257,11 +2287,9 @@ impl State {
         }
         let heap = heap?;
         let raw = heap.as_raw() as usize;
-        // Track the live L0 pool heap against `soft_l0_cap_bytes` without routing through
-        // `note_local_budget_fallback_l0`: Wave 2 migrated tile bytes are accounted directly
-        // into `ram_telemetry::note_l0_spill_bytes` upon commit so pre-existing fallback
-        // placement and Wave 2 migrations are never conflated or double-counted.
-        super::super::vram::track_live_l0_resource(raw, alloc_bytes);
+        // Track the live sparse L0 pool heap under its dedicated `UCL_SPARSE_L0_MIRROR_CAP_MB`
+        // quota without routing through `note_local_budget_fallback_l0` or cannibalizing `deferred`.
+        super::super::vram::track_sparse_l0_resource(raw, alloc_bytes);
         self.free.track_l0_raw(raw);
         self.free.l0_backoff_until = None;
         if super::super::residency_priority::enabled() {
@@ -3039,7 +3067,10 @@ impl State {
             return CompactionOutcome::default();
         };
 
-        let drain_free_pct = sparse_drain_free_pct();
+        let drain_free_pct = effective_sparse_drain_free_pct(
+            configured_sparse_drain_free_pct_override(),
+            local_over_budget || super::super::vram::local_pressure_active(),
+        );
         let can_resume = self.free.partial_scan.as_ref().is_some_and(|ps| {
             ps.mapping_epoch == self.mapping_epoch
                 && ps.link_epoch == self.link_epoch
