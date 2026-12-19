@@ -357,25 +357,90 @@ pub(in crate::hle::d3d12x) fn vsharp_buffer_range(w: &[u32; 4]) -> Option<(usize
     Some((usize::try_from(b.address).ok()?, usize::try_from(byte_len).ok()?))
 }
 
+/// Read the first 16 bytes of every title descriptor. A group never crosses a
+/// 4 KiB boundary or touches bytes past the last requested prefix. Do not retain
+/// a copy after the bind. The caller holds HEAPS, not the bind lock.
+#[inline]
+fn title_buffer_ranges(table: usize, count: usize, out: &mut [(usize, usize)]) -> (usize, bool) {
+    title_buffer_ranges_with(table, count, out, |at, dst, len| unsafe {
+        crate::hle::dstorage::read_own(at, dst, len)
+    })
+}
+
+#[inline]
+fn title_buffer_ranges_with(
+    table: usize,
+    count: usize,
+    out: &mut [(usize, usize)],
+    mut read: impl FnMut(usize, *mut u8, usize) -> bool,
+) -> (usize, bool) {
+    const PREFIX: usize = 16;
+    const STEP: usize = SLOT as usize;
+    const PAGE: usize = 4096;
+    if count == 0 || count > MAX_TABLE_SCAN_SLOTS || count > out.len()
+        || table.checked_add((count - 1) * STEP + PREFIX).is_none() {
+        return (0, false);
+    }
+    let mut found = 0;
+    let mut off = 0;
+    let mut complete = true;
+    while off < count {
+        let start = table + off * STEP;
+        let left = PAGE - (start & (PAGE - 1));
+        let group = (count - off).min(1 + left.saturating_sub(PREFIX) / STEP);
+        if group > 1 {
+            let mut rows = [[0u32; STEP / 4]; MAX_TABLE_SCAN_SLOTS];
+            if read(start, rows.as_mut_ptr().cast(), (group - 1) * STEP + PREFIX) {
+                for row in &rows[..group] {
+                    let prefix = [row[0], row[1], row[2], row[3]];
+                    if let Some(range) = vsharp_buffer_range(&prefix) {
+                        out[found] = range;
+                        found += 1;
+                    }
+                }
+                off += group;
+                continue;
+            }
+            // Discard the whole failed destination, including partial writes.
+            // Preserve the old scalar stop-at-first-hole behavior and allow retry.
+            complete = false;
+        }
+        for k in 0..group {
+            let mut w = [0u32; 4];
+            if !read(start + k * STEP, w.as_mut_ptr().cast(), PREFIX) {
+                return (found, false);
+            }
+            if let Some(range) = vsharp_buffer_range(&w) {
+                out[found] = range;
+                found += 1;
+            }
+        }
+        off += group;
+    }
+    (found, complete)
+}
+
 /// Collect the descriptor table's own slice plus all valid buffer V# backing `(va, byte_len)`
 /// ranges from up to `max_slots` contiguous slots starting at console GPU handle `handle`.
 ///
 /// Uses direct reads for UCL-owned `Memory::Sparse`/`Memory::Uma` heaps while holding `HEAPS`,
 /// and `dstorage::read_own` for `Memory::Title` heaps. Must be called without holding `bind` locks.
+/// Returns the number of recorded ranges and whether the full requested scan
+/// succeeded. Keep the table and any prefix on failure, but allow a retry.
 pub(in crate::hle::d3d12x) fn table_buffer_ranges(
     handle: u64,
     max_slots: u16,
     out: &mut [(usize, usize); MAX_TABLE_SCAN_SLOTS + 1],
-) -> usize {
+) -> (usize, bool) {
     if handle == 0 || max_slots == 0 {
-        return 0;
+        return (0, false);
     }
     let Some(u) = crate::gpu::uma::get() else {
-        return 0;
+        return (0, false);
     };
     let cpu = if handle < (1u64 << 32) {
         let Some(addr) = u.base().checked_add(handle as usize) else {
-            return 0;
+            return (0, false);
         };
         addr
     } else {
@@ -390,39 +455,34 @@ pub(in crate::hle::d3d12x) fn table_buffer_ranges(
         let bytes = (h.n as usize).saturating_mul(SLOT as usize);
         cpu >= start && cpu < start.saturating_add(bytes)
     }) else {
-        return 0;
+        return (0, false);
     };
     let start_slot = (cpu - h.shadow) / (SLOT as usize);
     let count = (max_slots as usize)
         .min((h.n as usize).saturating_sub(start_slot))
         .min(MAX_TABLE_SCAN_SLOTS);
     if count == 0 {
-        return 0;
+        return (0, false);
     }
     let table_addr = h.shadow + start_slot * (SLOT as usize);
     let mut n = 0usize;
     out[n] = (table_addr, count * (SLOT as usize));
     n += 1;
-    let title_mem = h.memory == Memory::Title;
+    if h.memory == Memory::Title {
+        let (found, full) = title_buffer_ranges(table_addr, count, &mut out[n..]);
+        return (n + found, full && count == (max_slots as usize).min(MAX_TABLE_SCAN_SLOTS));
+    }
     for off in 0..count {
         let slot_addr = table_addr + off * (SLOT as usize);
         let mut w = [0u32; 4];
-        if title_mem {
-            let ok = unsafe { crate::hle::dstorage::read_own(slot_addr, w.as_mut_ptr().cast::<u8>(), 16) };
-            if !ok {
-                break;
-            }
-        } else {
-            // SAFETY: `HEAPS` is held and UCL-owned `Sparse`/`Uma` shadow memory stays committed
-            // until the heap is removed from `HEAPS` and freed.
-            unsafe { std::ptr::copy_nonoverlapping(slot_addr as *const u32, w.as_mut_ptr(), 4) };
-        }
+        // SAFETY: HEAPS is held until the owned shadow has been read.
+        unsafe { std::ptr::copy_nonoverlapping(slot_addr as *const u32, w.as_mut_ptr(), 4) };
         if let Some(range) = vsharp_buffer_range(&w) {
             out[n] = range;
             n += 1;
         }
     }
-    n
+    (n, count == (max_slots as usize).min(MAX_TABLE_SCAN_SLOTS))
 }
 
 #[cfg(all(test, feature = "t-d3d12x-misc"))]
@@ -546,3 +606,6 @@ mod word_gate_tests {
         note_resource(&dst, 0);
     }
 }
+
+#[cfg(all(test, feature = "t-d3d12x-misc"))]
+mod batch_tests;

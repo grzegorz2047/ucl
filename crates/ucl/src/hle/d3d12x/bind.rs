@@ -1830,8 +1830,25 @@ fn table_scan_slots_for_bind(s: &mut State, gfx: bool, i: u32, handle: u64) -> u
     if s.recent_table_reads[idx] == key {
         return 0;
     }
-    s.recent_table_reads[idx] = key;
+    // A missing heap or a partly unreadable table must not suppress the next bind.
+    // Evict the previous colliding key, but publish only after recording the ranges.
+    s.recent_table_reads[idx] = 0;
     slots
+}
+
+#[inline]
+fn finish_table_scan(s: &mut State, handle: u64, slots: u16, ranges: &[(usize, usize)], complete: bool) {
+    for &(at, len) in ranges {
+        if !super::title_textures::sparse_reads_cover_range(&s.sparse_reads, at, len) {
+            super::title_textures::coalesce_sparse_read_into(&mut s.sparse_reads, at, len);
+        }
+    }
+    // Registered heaps must fit in window zero. The low word identifies their
+    // table for both console offsets and absolute addresses accepted by inspect.
+    if complete && !ranges.is_empty() {
+        let idx = ((handle as usize) >> 5) & 31;
+        s.recent_table_reads[idx] = ((handle as u32) as u64) | ((slots as u64) << 32);
+    }
 }
 
 /// Inspect a bound descriptor table outside `bind`'s lock and coalesce the table slice plus any
@@ -1841,17 +1858,10 @@ fn record_table_sparse_reads(this: *mut c_void, handle: u64, scan_slots: u16) {
         return;
     }
     let mut ranges = [(0usize, 0usize); super::console_heap::MAX_TABLE_SCAN_SLOTS + 1];
-    let n = super::console_heap::table_buffer_ranges(handle, scan_slots, &mut ranges);
-    if n == 0 {
-        return;
+    let (n, complete) = super::console_heap::table_buffer_ranges(handle, scan_slots, &mut ranges);
+    if n != 0 {
+        with(this, |s| finish_table_scan(s, handle, scan_slots, &ranges[..n], complete));
     }
-    with(this, |s| {
-        for &(at, len) in &ranges[..n] {
-            if !super::title_textures::sparse_reads_cover_range(&s.sparse_reads, at, len) {
-                super::title_textures::coalesce_sparse_read_into(&mut s.sparse_reads, at, len);
-            }
-        }
-    });
 }
 
 /// #36 SetGraphicsRootDescriptorTable (PC #32)

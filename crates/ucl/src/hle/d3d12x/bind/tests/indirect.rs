@@ -346,6 +346,7 @@ fn table_scan_slots_deduplicates_and_skips_sampler_tables() {
     if crate::hle::d3d12x::title_textures::hot_looks_enabled() {
         // First bind of view table 0 scans 4 slots; immediate rebind deduplicates to 0.
         assert_eq!(table_scan_slots_for_bind(&mut s, true, 0, h0), 4);
+        finish_table_scan(&mut s, h0, 4, &[(h0 as usize, 128)], true);
         assert_eq!(table_scan_slots_for_bind(&mut s, true, 0, h0), 0);
         // Different handle scans again.
         assert_eq!(table_scan_slots_for_bind(&mut s, true, 0, h1), 4);
@@ -356,4 +357,31 @@ fn table_scan_slots_deduplicates_and_skips_sampler_tables() {
         // Null handle is always skipped.
         assert_eq!(table_scan_slots_for_bind(&mut s, true, 2, 0), 0);
     }
+}
+
+#[test]
+fn table_scan_slots_retry_missing_partial_and_changed_layout() {
+    if !crate::hle::d3d12x::title_textures::hot_looks_enabled() {
+        return;
+    }
+    let mut s = State::default();
+    s.layout_table_slots_gfx = Some(Arc::new(vec![4, 0, 8]));
+    s.layout_table_slots = Some(Arc::new(vec![4]));
+    let h = 0x4_0002_0020u64;
+    let first = [(h as usize, 128), (0x4_0400_0000, 64)];
+    // The heap lookup missed. No finish callback.
+    assert_eq!(table_scan_slots_for_bind(&mut s, true, 0, h), 4);
+    assert_eq!(table_scan_slots_for_bind(&mut s, true, 0, h), 4);
+    finish_table_scan(&mut s, h, 4, &first, false);
+    assert!(crate::hle::d3d12x::title_textures::sparse_reads_cover_range(&s.sparse_reads, first[1].0, 64));
+    // Failed after a valid prefix. The following compute bind may see the full table.
+    assert_eq!(table_scan_slots_for_bind(&mut s, false, 0, h), 4);
+    let last = (0x4_0800_0000, 4096);
+    finish_table_scan(&mut s, h, 4, &[first[0], first[1], last], true);
+    assert!(crate::hle::d3d12x::title_textures::sparse_reads_cover_range(&s.sparse_reads, last.0, last.1));
+    assert_eq!(table_scan_slots_for_bind(&mut s, true, 0, h), 0);
+    assert_eq!(table_scan_slots_for_bind(&mut s, true, 2, h), 8);
+    finish_table_scan(&mut s, h, 8, &[], true);
+    assert_eq!(table_scan_slots_for_bind(&mut s, true, 2, h), 8);
+    println!("TABLE21_RETRY_OK");
 }
