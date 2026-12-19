@@ -97,7 +97,7 @@ pub(crate) fn prepare_for_launch(root: &Path, progress: &LaunchPreparation) -> R
         let began = std::time::Instant::now();
         let mut timing = history_manifest::HistoryTiming::new(began, options.budget);
         history_manifest::prepare_launch(&inputs, selected.compute, &options, windows, &progress.adapter, progress, began, &mut timing)?;
-        prepare_history_graphics(&inputs, selected.graphics, windows, &progress.adapter, progress, began, options.budget, &mut timing)?;
+        prepare_history_graphics(inputs, selected.graphics, windows, &progress.adapter, progress, began, options.budget, &mut timing)?;
         timing.finish();
         return Ok(());
     }
