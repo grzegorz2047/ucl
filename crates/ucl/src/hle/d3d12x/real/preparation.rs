@@ -40,6 +40,11 @@ pub(crate) struct PreparedDevice {
 }
 
 impl PreparedDevice {
+    #[cfg(all(test, feature = "t-core-host"))]
+    pub(crate) fn preparing_for_test() -> bool {
+        PREPARING.load(Ordering::Acquire)
+    }
+
     pub(crate) fn new(device: ID3D12Device) -> Self {
         probe_preparation_device_caps(&device);
         let prev_preparing = PREPARING.swap(true, Ordering::AcqRel);
@@ -1464,5 +1469,37 @@ mod recipe_replay_tests {
             driver_cache::graphics_file_hash_for_scope((0x1234, 64), scope, w4),
             "distinct mem_windows must not alias driver cache hashes"
         );
+    }
+}
+
+// Run alone in a fresh process. PREPARING, capability flags and ABI roots are
+// process-wide, and the WARP device must not be shared with another test.
+#[cfg(all(test, feature = "t-core-host"))]
+#[test]
+#[ignore = "isolated D3D12 WARP device"]
+fn history_graphics_scope_restores_host() {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory6};
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::core::Interface;
+    let factory: IDXGIFactory6 = unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }.unwrap();
+    let warp: IDXGIAdapter = unsafe { factory.EnumWarpAdapter() }.unwrap();
+    let dev = crate::gpu::agility::create_device(&warp, D3D_FEATURE_LEVEL_11_0).unwrap();
+    let methods = |d: &ID3D12Device| (d.vtable().CreateCommandQueue as *const (), d.vtable().GetAdapterLuid as *const ());
+    let before = methods(&dev);
+    let id = unsafe { dev.GetAdapterLuid() };
+    let run = |fail: bool| -> Result<(), ()> {
+        let prepared = PreparedDevice::new(dev.clone());
+        assert_eq!(prepared.raw(), dev.as_raw() as usize);
+        assert!(PREPARING.load(Ordering::Acquire));
+        if fail { return Err(()) }
+        Ok(())
+    };
+    assert!(!PREPARING.load(Ordering::Acquire));
+    for fail in [true, false] {
+        assert_eq!(run(fail).is_err(), fail);
+        assert!(!PREPARING.load(Ordering::Acquire));
+        assert_eq!(before, methods(&dev));
+        let after = unsafe { dev.GetAdapterLuid() };
+        assert_eq!((after.HighPart, after.LowPart), (id.HighPart, id.LowPart));
     }
 }

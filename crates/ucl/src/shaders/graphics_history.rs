@@ -75,8 +75,11 @@ pub(super) fn prepare_history_graphics(
     recomp::pso::set_title_windows(windows);
     recomp::dxc::set_memory_reserve(2);
     let cache_before = crate::hle::d3d12x::real::driver_cache_stats();
-    let pipelines = Pipelines::for_adapter(adapter)?;
-    let device = crate::hle::d3d12x::real::prepare_device(pipelines.dev.clone());
+    // This code runs in the title process. Only graphics_worker is allowed
+    // to retain its raw device and preparation cache policy until exit.
+    let dev = Pipelines::for_adapter(adapter)?.dev;
+    let prepared = crate::hle::d3d12x::real::PreparedDevice::new(dev);
+    let device = prepared.raw();
     let mut confirmed = 0usize;
     for (recipe_id, record) in recipe_ids.iter().copied().zip(&records) {
         if progress.cancel.load(Ordering::Relaxed) { return Err("Pipeline preparation cancelled".into()) }
@@ -109,6 +112,9 @@ pub(super) fn prepare_history_graphics(
         cache_after.0.saturating_sub(cache_before.0), cache_after.1.saturating_sub(cache_before.1),
         cache_after.2.saturating_sub(cache_before.2)
     );
+    let release = std::time::Instant::now();
+    drop(prepared);
+    crate::xlog_info!("History preparation: graphics device cleanup took {} ms", release.elapsed().as_millis());
     Ok(())
 }
 
@@ -323,4 +329,35 @@ pub(super) fn graphics_in_workers(inputs: &[Input], windows: u32, workers: usize
         t0.elapsed().as_secs_f64(), sum[0], sum[1], sum[2], sum[3]
     );
     Ok(PhaseSummary { compiled, reused, skipped: missing, failed: 0, first_error: None })
+}
+
+// Run alone with UCL_ADAPTER=warp and a new, empty UCL_DXIL_CACHE.
+// Cancel inside the real graphics loop before submitting any shader.
+#[cfg(all(test, feature = "t-core-host"))]
+#[test]
+#[ignore = "isolated D3D12 WARP device and empty shader cache"]
+fn history_graphics_scope_cancel() {
+    use crate::hle::d3d12x::real;
+    use std::time::{Duration, Instant};
+    assert_eq!(std::env::var("UCL_ADAPTER").as_deref(), Ok("warp"));
+    let dir = std::path::PathBuf::from(std::env::var_os("UCL_DXIL_CACHE").unwrap());
+    assert!(dir.is_absolute() && std::fs::read_dir(&dir).unwrap().next().is_none());
+    let path = gfx_records::path();
+    assert_eq!(path, gfx_records::shared_history_path());
+    assert_eq!(path.parent(), Some(dir.as_path()));
+    let key = real::shader_set_key(std::iter::empty::<&[u8]>());
+    let payload = unsafe { gfx_records::encode(key, [0; 5], &Default::default()) };
+    gfx_records::Writer::open(&path, u64::MAX).unwrap().add(&payload).unwrap();
+    let progress = LaunchPreparation::default();
+    progress.cancel.store(true, Ordering::Relaxed);
+    let began = Instant::now();
+    let mut timing = history_manifest::HistoryTiming::new(began, Duration::MAX);
+    assert!(!real::PreparedDevice::preparing_for_test());
+    let result = prepare_history_graphics(
+        vec![], vec![gfx_records::payload_key(&payload)], 4, "warp",
+        &progress, began, Duration::MAX, &mut timing,
+    );
+    assert_eq!(result.unwrap_err(), "Pipeline preparation cancelled");
+    assert!(!real::PreparedDevice::preparing_for_test());
+    assert_eq!(progress.done.load(Ordering::Relaxed), 0);
 }

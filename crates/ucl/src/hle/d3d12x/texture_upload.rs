@@ -1686,27 +1686,44 @@ fn should_run_hard_trim(
     last.is_none_or(|t| now.saturating_duration_since(t) >= cooldown)
 }
 
-static LAST_HARD_TRIM: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+// The governor can escalate faster than the periodic sampler. During the cooldown,
+// allow another trim only when active direct-memory pressure lowers the actual cap.
+fn admit_idle_trim(
+    last: &mut Option<(std::time::Instant, u64)>,
+    now: std::time::Instant,
+    cap: u64,
+    dmem: super::governor::Level,
+) -> bool {
+    if let Some((at, previous_cap)) = *last {
+        let tighter = dmem != super::governor::Level::Green && cap < previous_cap;
+        if !tighter && !should_run_hard_trim(now, Some(at), HARD_TRIM_COOLDOWN) {
+            return false;
+        }
+    }
+    *last = Some((now, cap));
+    true
+}
+
+static LAST_HARD_TRIM: Mutex<Option<(std::time::Instant, u64)>> = Mutex::new(None);
 
 /// Proactively trim cached idle UPLOAD staging buffers when combined OS residency pressure, low
 /// non-local headroom (`< 512 MiB`), or low available host physical RAM (`< 384 MiB`) is active,
-/// subject to `HARD_TRIM_COOLDOWN`. Local-only VRAM pressure with healthy non-local and host RAM
-/// keeps staging warm. Safe to call from any thread (drops COM handles strictly outside `FREE`).
+/// or when the direct-memory governor requests a tighter idle cap. Repeated trims at the same
+/// cap respect `HARD_TRIM_COOLDOWN`. COM handles are released outside both locks.
 pub(crate) fn trim_free_under_hard_pressure() -> u64 {
     let hard = upload_pool_pressure_active();
     let dmem = super::governor::level();
     if !hard && dmem == super::governor::Level::Green {
         return 0;
     }
-    let now = std::time::Instant::now();
+    let cap = idle_cap(resolved_steady_free_bytes(), hard, dmem);
     {
         let mut last = LAST_HARD_TRIM.lock().unwrap_or_else(|e| e.into_inner());
-        if !should_run_hard_trim(now, *last, HARD_TRIM_COOLDOWN) {
+        if !admit_idle_trim(&mut last, std::time::Instant::now(), cap, dmem) {
             return 0;
         }
-        *last = Some(now);
     }
-    let freed = trim_free_to(idle_cap(resolved_steady_free_bytes(), hard, dmem));
+    let freed = trim_free_to(cap);
     if freed > 0 {
         super::vram::record_hard_reclaim(false, 0, 0, 0, 0, freed);
     }
