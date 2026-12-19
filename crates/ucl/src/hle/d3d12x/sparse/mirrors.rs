@@ -428,6 +428,8 @@ pub fn cpu_of(va: usize) -> usize {
 
 /// Pure trigger deciding whether a sparse mirror tile should allocate directly from the
 /// dedicated `L0` pool quota (under pressure/over-budget OR proactively from `>= 2 GiB` local VRAM).
+/// Evaluates `host_headroom_ok` lazily so host-RAM queries and locks are skipped whenever any
+/// cheaper condition already disqualifies Direct-L0.
 #[inline]
 pub(super) fn should_try_direct_l0_mirror(
     wait: bool,
@@ -436,7 +438,7 @@ pub(super) fn should_try_direct_l0_mirror(
     local_pressure_or_over: bool,
     local_usage_bytes: Option<u64>,
     gpu_written_or_pinned: bool,
-    host_headroom_ok: bool,
+    host_headroom_ok: impl FnOnce() -> bool,
 ) -> bool {
     !wait
         && l0_migrate_enabled
@@ -444,7 +446,7 @@ pub(super) fn should_try_direct_l0_mirror(
         && (local_pressure_or_over
             || local_usage_bytes.is_some_and(|u| u >= SPARSE_DIRECT_L0_PROACTIVE_LOCAL_BYTES))
         && !gpu_written_or_pinned
-        && host_headroom_ok
+        && host_headroom_ok()
 }
 
 impl State {
@@ -675,7 +677,7 @@ impl State {
                 || super::super::vram::local_over_budget_active(),
             super::super::vram::cached_local_usage_bytes(),
             self.free.mirror_gpu_writes.is_gpu_written_or_pinned(w),
-            self.l0_host_headroom_ok(),
+            || self.l0_host_headroom_ok(),
         );
         let got = if wait {
             None

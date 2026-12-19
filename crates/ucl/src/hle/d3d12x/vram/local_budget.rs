@@ -1051,7 +1051,7 @@ pub(super) fn should_allow_sparse_l0_heap(
     sparse_live_l0_bytes: u64,
     alloc_bytes: u64,
     sparse_cap_bytes: Option<u64>,
-    total_fits: bool,
+    total_fits: Option<bool>,
     host_mem: Option<HostMemoryAvail>,
     host_floor_bytes: Option<u64>,
     commit_floor_bytes: Option<u64>,
@@ -1061,7 +1061,7 @@ pub(super) fn should_allow_sparse_l0_heap(
     };
     l0_enabled
         && !is_uma
-        && total_fits
+        && total_fits == Some(true)
         && soft_l0_cap_allows(sparse_live_l0_bytes, alloc_bytes, Some(cap))
         && host_memory_withhold_reason(host_mem, alloc_bytes, host_floor_bytes, commit_floor_bytes)
             .is_none()
@@ -1283,6 +1283,7 @@ static HARD_STAGING_BYTES: AtomicU64 = AtomicU64::new(0);
 static LIVE_L0_BYTES: AtomicU64 = AtomicU64::new(0);
 static SMALL_TEX_LIVE_L0_BYTES: AtomicU64 = AtomicU64::new(0);
 static SPARSE_LIVE_L0_BYTES: AtomicU64 = AtomicU64::new(0);
+static SPARSE_PEAK_L0_BYTES: AtomicU64 = AtomicU64::new(0);
 static LAST_LOCAL_USAGE_BYTES: AtomicU64 = AtomicU64::new(0);
 static LAST_REPORT_L0_SPILL_BYTES: AtomicU64 = AtomicU64::new(0);
 static OS_TRIM_BACKOFF_RESET_EPOCH: AtomicU64 = AtomicU64::new(0);
@@ -1692,6 +1693,7 @@ pub(in crate::hle::d3d12x) fn reset_global_tracker_for_test() {
     LIVE_L0_BYTES.store(0, Ordering::Release);
     SMALL_TEX_LIVE_L0_BYTES.store(0, Ordering::Release);
     SPARSE_LIVE_L0_BYTES.store(0, Ordering::Release);
+    SPARSE_PEAK_L0_BYTES.store(0, Ordering::Release);
     LAST_LOCAL_USAGE_BYTES.store(0, Ordering::Release);
     LAST_REPORT_L0_SPILL_BYTES.store(0, Ordering::Release);
     crate::ram_telemetry::reset_l0_spill_bytes_for_test();
@@ -3030,17 +3032,16 @@ pub(in crate::hle::d3d12x) unsafe fn sparse_l0_heap_properties(
         }
     };
     let (total_fits, sparse_live_l0) = match cached_state {
-        Some(pair) => pair,
+        Some((fits, l0)) => (Some(fits), l0),
         None => match query_memory_sample(dev) {
             Some(sample) => {
                 let tracker = TRACKER.lock().unwrap();
                 let fits = total_residency_fits(sample, tracker.in_flight_bytes, alloc_bytes, config);
-                (fits, tracker.sparse_live_l0_bytes)
+                (Some(fits), tracker.sparse_live_l0_bytes)
             }
-            None => {
-                let l0 = TRACKER.lock().unwrap().sparse_live_l0_bytes;
-                (true, l0)
-            }
+            // Fail closed when neither cached nor refreshed DXGI sample is available:
+            // defer allocating a proactive sparse L0 heap and fall back to the standard path.
+            None => return None,
         },
     };
     let phys_floor = soft_l0_host_floor_bytes();
@@ -5915,6 +5916,7 @@ pub(in crate::hle::d3d12x) fn track_sparse_l0_resource(raw: usize, bytes: u64) {
     let mut tracker = TRACKER.lock().unwrap();
     tracker.note_sparse_l0(raw, bytes);
     SPARSE_LIVE_L0_BYTES.store(tracker.sparse_live_l0_bytes, Ordering::Release);
+    SPARSE_PEAK_L0_BYTES.fetch_max(tracker.sparse_live_l0_bytes, Ordering::AcqRel);
 }
 
 /// Untrack a dedicated sparse `CUSTOM(L0)` mirror heap on retirement or pool drop.
@@ -5933,6 +5935,13 @@ pub(in crate::hle::d3d12x) fn untrack_sparse_l0_resource(raw: usize) {
 #[cfg_attr(not(test), allow(dead_code))]
 pub(in crate::hle::d3d12x) fn sparse_live_l0_bytes() -> u64 {
     SPARSE_LIVE_L0_BYTES.load(Ordering::Acquire)
+}
+
+/// Peak live bytes reached by dedicated sparse `CUSTOM(L0)` mirror heaps.
+#[inline]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(in crate::hle::d3d12x) fn sparse_peak_l0_bytes() -> u64 {
+    SPARSE_PEAK_L0_BYTES.load(Ordering::Acquire)
 }
 
 /// Account for a non-failing internal `DEFAULT` allocation (e.g. split scratch, indirect command
@@ -7225,13 +7234,27 @@ mod over_budget_policy_tests {
         note_live_l0(0xD001, 512 * MB);
         track_small_tex_l0_resource(0xA001, 384 * MB);
         assert_eq!(sparse_live_l0_bytes(), 0);
+        assert_eq!(sparse_peak_l0_bytes(), 0);
         assert!(should_allow_sparse_l0_heap(
             true,
             false,
             sparse_live_l0_bytes(),
             4 * MB,
             Some(512 * MB),
+            Some(true),
+            healthy_host,
+            Some(256 * MB),
+            Some(4096 * MB),
+        ));
+
+        // Missing DXGI sample (`None`) must fail closed and defer proactive sparse L0 heap creation.
+        assert!(!should_allow_sparse_l0_heap(
             true,
+            false,
+            sparse_live_l0_bytes(),
+            4 * MB,
+            Some(512 * MB),
+            None,
             healthy_host,
             Some(256 * MB),
             Some(4096 * MB),
@@ -7240,6 +7263,7 @@ mod over_budget_policy_tests {
         // Full sparse quota blocks further sparse L0 heaps without touching deferred or small_tex.
         track_sparse_l0_resource(0xB001, 512 * MB);
         assert_eq!(sparse_live_l0_bytes(), 512 * MB);
+        assert_eq!(sparse_peak_l0_bytes(), 512 * MB);
         assert_eq!(live_l0_bytes(), 512 * MB);
         assert_eq!(small_tex_live_l0_bytes(), 384 * MB);
         assert!(!should_allow_sparse_l0_heap(
@@ -7248,24 +7272,25 @@ mod over_budget_policy_tests {
             sparse_live_l0_bytes(),
             4 * MB,
             Some(512 * MB),
-            true,
+            Some(true),
             healthy_host,
             Some(256 * MB),
             Some(4096 * MB),
         ));
         untrack_sparse_l0_resource(0xB001);
         assert_eq!(sparse_live_l0_bytes(), 0);
+        assert_eq!(sparse_peak_l0_bytes(), 512 * MB, "peak sparse L0 must persist after untrack");
         assert!(!should_allow_sparse_l0_heap(
-            true, true, 0, 4 * MB, Some(512 * MB), true, healthy_host, Some(256 * MB), Some(4096 * MB),
+            true, true, 0, 4 * MB, Some(512 * MB), Some(true), healthy_host, Some(256 * MB), Some(4096 * MB),
         ));
         assert!(!should_allow_sparse_l0_heap(
-            true, false, 0, 4 * MB, None, true, healthy_host, Some(256 * MB), Some(4096 * MB),
+            true, false, 0, 4 * MB, None, Some(true), healthy_host, Some(256 * MB), Some(4096 * MB),
         ));
         assert!(!should_allow_sparse_l0_heap(
-            true, false, 0, 4 * MB, Some(512 * MB), false, healthy_host, Some(256 * MB), Some(4096 * MB),
+            true, false, 0, 4 * MB, Some(512 * MB), Some(false), healthy_host, Some(256 * MB), Some(4096 * MB),
         ));
         assert!(!should_allow_sparse_l0_heap(
-            true, false, 0, 4 * MB, Some(512 * MB), true, low_phys, Some(256 * MB), Some(4096 * MB),
+            true, false, 0, 4 * MB, Some(512 * MB), Some(true), low_phys, Some(256 * MB), Some(4096 * MB),
         ));
 
         // Cached local VRAM usage updates from `update_hard_pressure` and resets cleanly.
