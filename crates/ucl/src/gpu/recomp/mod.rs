@@ -3476,7 +3476,12 @@ mod constant_samplers_tests {
                 &[("VDST", 0), ("SRC0", 256 + 1), ("SRC1", 256 + 2), ("CLAMP", clamp)],
                 None,
             );
-            code.extend(enc("EXP", "ENC_EXP", &[("TARGET", 0), ("EN", 0x3), ("COMPR", 1), ("VSRC0", 0), ("DONE", 1)], None));
+            code.extend(enc(
+                "EXP",
+                "ENC_EXP",
+                &[("TGT", 0), ("EN", 0x3), ("COMPR", 1), ("DONE", 1), ("VM", 1), ("VSRC0", 0), ("VSRC1", 0), ("VSRC2", 0), ("VSRC3", 0)],
+                None,
+            ));
             code.extend(enc("S_ENDPGM", "ENC_SOPP", &[], None));
             decode_all(&code).0
         };
