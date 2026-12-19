@@ -6,7 +6,7 @@
 //! u2 `mem` = flat memory for scalar/buffer loads.
 
 use std::mem::{transmute_copy, ManuallyDrop};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex, MutexGuard};
 
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D::*;
@@ -70,7 +70,74 @@ struct Gpu {
 // D3D12 objects are free-threaded; access is serialised by the mutex.
 unsafe impl Send for Gpu {}
 
-static GPU: Mutex<Option<Result<Gpu, String>>> = Mutex::new(None);
+struct Runner {
+    luid: windows::Win32::Foundation::LUID,
+    gpu: Mutex<Option<Gpu>>,
+}
+
+// Cache the initial capability probe (including "no GPU"). A device lost later
+// must not turn every subsequent test into a failure or a hardware skip.
+static GPU: LazyLock<Result<Runner, String>> = LazyLock::new(|| {
+    let gpu = init()?;
+    Ok(Runner { luid: unsafe { gpu.dev.GetAdapterLuid() }, gpu: Mutex::new(Some(gpu)) })
+});
+
+fn ensure_device<T>(slot: &mut Option<T>, removed: impl FnOnce(&T) -> bool, create: impl FnOnce() -> Result<T, String>) -> Result<(), String> {
+    if slot.as_ref().is_some_and(removed) {
+        // D3D12 can return the existing device for this adapter. Release the
+        // runner's queue, fence, root signature and device before creating one.
+        *slot = None;
+    }
+    if slot.is_none() {
+        *slot = Some(create()?);
+    }
+    Ok(())
+}
+
+// Check on the next acquisition, never replay the dispatch that failed.
+fn lock_gpu() -> Result<MutexGuard<'static, Option<Gpu>>, String> {
+    let runner = GPU.as_ref().map_err(Clone::clone)?;
+    let mut slot = runner.gpu.lock().unwrap();
+    let result = ensure_device(&mut *slot, |gpu| unsafe { gpu.dev.GetDeviceRemovedReason().is_err() }, || {
+        let fresh = init()?;
+        if unsafe { fresh.dev.GetAdapterLuid() } != runner.luid {
+            return Err(format!("adapter changed to {}", fresh.adapter));
+        }
+        unsafe { fresh.dev.GetDeviceRemovedReason() }.map_err(e)?;
+        Ok(fresh)
+    });
+    if let Err(reason) = result {
+        drop(slot);
+        // Tests treat errors from device() and capability probes as skips.
+        // A failed recovery on a previously usable adapter is a real error.
+        #[cfg(test)]
+        panic!("D3D12 device recovery failed: {reason}");
+        #[cfg(not(test))]
+        return Err(format!("D3D12 device recovery failed: {reason}"));
+    }
+    Ok(slot)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ensure_device;
+    use std::rc::Rc;
+
+    #[test]
+    fn removed_device_is_released_before_recreation_and_recovery_can_retry() {
+        let mut slot = Some(Rc::new(1));
+        let old = Rc::downgrade(slot.as_ref().unwrap());
+        ensure_device(&mut slot, |_| false, || panic!("healthy device replaced")).unwrap();
+        let result = ensure_device(&mut slot, |_| true, || {
+            assert!(old.upgrade().is_none());
+            Err("device still busy".into())
+        });
+        assert_eq!(result, Err("device still busy".into()));
+        assert!(slot.is_none());
+        ensure_device(&mut slot, |_| panic!("lost device reused"), || Ok(Rc::new(2))).unwrap();
+        assert_eq!(slot.as_deref(), Some(&2));
+    }
+}
 
 fn e(x: windows::core::Error) -> String {
     format!("{x}")
@@ -566,28 +633,20 @@ fn transition(r: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D3D12_RE
 /// The tests' device (with the Agility SDK when there is one): a test that makes its own device
 /// first leaves the SDK unappliable for the process (0x887E0003), and the GPU tests after it skip.
 pub fn device() -> Result<ID3D12Device, String> {
-    let mut g = GPU.lock().unwrap();
-    let gpu = g.get_or_insert_with(init);
-    gpu.as_ref().map(|x| x.dev.clone()).map_err(|x| x.clone())
+    Ok(lock_gpu()?.as_ref().unwrap().dev.clone())
 }
 
 pub fn adapter() -> Result<String, String> {
-    let mut g = GPU.lock().unwrap();
-    let gpu = g.get_or_insert_with(init);
-    gpu.as_ref().map(|x| x.adapter.clone()).map_err(|x| x.clone())
+    Ok(lock_gpu()?.as_ref().unwrap().adapter.clone())
 }
 
 pub fn wave64_supported() -> Result<bool, String> {
-    let mut g = GPU.lock().unwrap();
-    let gpu = g.get_or_insert_with(init);
-    gpu.as_ref().map(|x| x.wave64).map_err(|x| x.clone())
+    Ok(lock_gpu()?.as_ref().unwrap().wave64)
 }
 
 /// Whether the adapter runs 32-lane waves (`[WaveSize(32)]`).
 pub fn wave32_supported() -> Result<bool, String> {
-    let mut g = GPU.lock().unwrap();
-    let gpu = g.get_or_insert_with(init);
-    gpu.as_ref().map(|x| x.wave32).map_err(|x| x.clone())
+    Ok(lock_gpu()?.as_ref().unwrap().wave32)
 }
 
 /// Whether wave64 programs need the split form here (`Options::split_wave64`): the
@@ -598,9 +657,9 @@ pub fn split_wave64() -> bool {
 
 /// Whether wave64 programs run on this adapter at all: natively (64-lane waves) or split (32).
 pub fn wave64_programs_supported() -> Result<bool, String> {
-    let mut g = GPU.lock().unwrap();
-    let gpu = g.get_or_insert_with(init);
-    gpu.as_ref().map(|x| x.wave64 || x.wave32).map_err(|x| x.clone())
+    let g = lock_gpu()?;
+    let gpu = g.as_ref().unwrap();
+    Ok(gpu.wave64 || gpu.wave32)
 }
 
 /// Whether a wave64 VS / PS may run in 32-lane waves here (`pso::graphics_wave32`): the
@@ -609,8 +668,7 @@ pub fn graphics_wave32() -> bool {
     if split_wave64() {
         return true;
     }
-    let mut g = GPU.lock().unwrap();
-    g.get_or_insert_with(init).as_ref().is_ok_and(|x| x.wave32)
+    lock_gpu().is_ok_and(|g| g.as_ref().unwrap().wave32)
 }
 
 /// The split flag for a program of `mode` on this adapter: `graphics_wave32` for a VS / PS,
@@ -646,9 +704,7 @@ fn split_halves_agree(raw: &[u32]) -> Result<(), String> {
 /// Whether the adapter runs mesh shaders (`mesh_draw`); an integrated RDNA2 GPU, for one,
 /// reports wave64 but no mesh shader tier.
 pub fn mesh_shaders_supported() -> Result<bool, String> {
-    let mut g = GPU.lock().unwrap();
-    let gpu = g.get_or_insert_with(init);
-    gpu.as_ref().map(|x| x.mesh).map_err(|x| x.clone())
+    Ok(lock_gpu()?.as_ref().unwrap().mesh)
 }
 
 /// A GPU test (or a part of one) that cannot run here, `reason` one of "no GPU", "no DXC",
@@ -763,8 +819,8 @@ pub fn run_with_statics(
     samplers: &[TestSampler],
     statics: &[super::pso::StaticSampler],
 ) -> Result<KernelResult, String> {
-    let mut g = GPU.lock().unwrap();
-    let gpu = g.get_or_insert_with(init).as_mut().map_err(|x| x.clone())?;
+    let mut g = lock_gpu()?;
+    let gpu = g.as_mut().unwrap();
     let rs: ID3D12RootSignature = if statics.is_empty() { gpu.rs.clone() } else { super::pso::abi_root_signature_with(&gpu.dev, false, statics)? };
     let mut io: Vec<u32> = state.sgpr.clone();
     io.resize(KERNEL_SGPRS, 0);
@@ -1034,8 +1090,8 @@ fn draw_gs_views(
     size: u32,
     clear: [f32; 4],
 ) -> Result<Vec<[f32; 4]>, String> {
-    let mut g = GPU.lock().unwrap();
-    let gpu = g.get_or_insert_with(init).as_mut().map_err(|x| x.clone())?;
+    let mut g = lock_gpu()?;
+    let gpu = g.as_mut().unwrap();
     unsafe {
         let dev = &gpu.dev;
         let rs = root_signature(dev, true)?;
@@ -1445,8 +1501,8 @@ pub fn records_draw(
     size: u32,
     clear: [f32; 4],
 ) -> Result<(Vec<[f32; 4]>, Vec<u32>), String> {
-    let mut g = GPU.lock().unwrap();
-    let gpu = g.get_or_insert_with(init).as_mut().map_err(|x| x.clone())?;
+    let mut g = lock_gpu()?;
+    let gpu = g.as_mut().unwrap();
     unsafe {
         let dev = &gpu.dev;
         let cpso: ID3D12PipelineState = dev
@@ -1667,8 +1723,8 @@ pub fn direct_mesh_draw_grid_opts(
     size: u32,
     clear: [f32; 4],
 ) -> Result<Vec<[f32; 4]>, String> {
-    let mut g = GPU.lock().unwrap();
-    let gpu = g.get_or_insert_with(init).as_mut().map_err(|x| x.clone())?;
+    let mut g = lock_gpu()?;
+    let gpu = g.as_mut().unwrap();
     if !gpu.mesh {
         return Err("no mesh shaders".into());
     }
@@ -1855,8 +1911,8 @@ pub fn run_in_arena(dxil: &[u8], state: &KernelState, arena: &crate::gpu::uma::U
 }
 
 fn run_in_region(dxil: &[u8], state: &KernelState, arena: &Arena) -> Result<KernelResult, String> {
-    let mut g = GPU.lock().unwrap();
-    let gpu = g.get_or_insert_with(init).as_mut().map_err(|x| x.clone())?;
+    let mut g = lock_gpu()?;
+    let gpu = g.as_mut().unwrap();
     let mut io: Vec<u32> = state.sgpr.clone();
     io.resize(KERNEL_SGPRS, 0);
     io[KERNEL_SCC_SLOT] = state.scc;
@@ -2023,8 +2079,8 @@ pub fn raw_window_uav(bytes: u64) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
 
 /// Create a committed resource from a description (validation of decoded descriptors).
 pub fn try_create_texture(desc: &D3D12_RESOURCE_DESC) -> Result<(), String> {
-    let mut g = GPU.lock().unwrap();
-    let gpu = g.get_or_insert_with(init).as_mut().map_err(|x| x.clone())?;
+    let mut g = lock_gpu()?;
+    let gpu = g.as_mut().unwrap();
     let mut r: Option<ID3D12Resource> = None;
     unsafe {
         gpu.dev
@@ -2049,8 +2105,8 @@ pub(crate) fn dispatch_with_textures(
     mem: &[u32],
     textures: &[TestTexture],
 ) -> Result<Vec<u32>, String> {
-    let mut g = GPU.lock().unwrap();
-    let gpu = g.get_or_insert_with(init).as_mut().map_err(|x| x.clone())?;
+    let mut g = lock_gpu()?;
+    let gpu = g.as_mut().unwrap();
     let pso: ID3D12PipelineState = unsafe {
         gpu.dev.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
             pRootSignature: transmute_copy(&gpu.rs),
@@ -2067,8 +2123,8 @@ pub fn dispatch_remapped(dxil: &[u8], mut groups: [u32; 3], remap: Option<(u32, 
         let count = groups.get_mut(dim as usize).ok_or("invalid remap dimension")?;
         *count = count.checked_mul(ratio).ok_or("remapped dispatch overflows")?;
     }
-    let mut g = GPU.lock().unwrap();
-    let gpu = g.get_or_insert_with(init).as_mut().map_err(|x| x.clone())?;
+    let mut g = lock_gpu()?;
+    let gpu = g.as_mut().unwrap();
     let pso: ID3D12PipelineState = unsafe {
         gpu.dev.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
             pRootSignature: transmute_copy(&gpu.rs),
@@ -2087,8 +2143,8 @@ pub(crate) fn checked_whole_ei(
     dxil: &[u8], groups: [u32; 3], mem: &[u32],
     split: Option<(&crate::gpu::dxil::kernel::DispatchChain, u64, u32)>,
 ) -> Result<Vec<u32>, String> {
-    let mut guard = GPU.lock().unwrap();
-    let gpu = guard.get_or_insert_with(init).as_mut().map_err(|x| x.clone())?;
+    let mut guard = lock_gpu()?;
+    let gpu = guard.as_mut().unwrap();
     let rs = if split.is_some() {
         super::pso::dispatch_chain_root_signature(&gpu.dev, &[])?
     } else {
@@ -2164,8 +2220,8 @@ fn dispatch_split_forms(
     chain: &crate::gpu::dxil::kernel::DispatchChain, groups: [u32; 3], sgprs: &[u32], mem: &[u32],
     most: u64, reps: usize, timed: bool, indirect_rounds: Option<u32>,
 ) -> Result<(Vec<u32>, Vec<f64>), String> {
-    let mut g = GPU.lock().unwrap();
-    let gpu = g.get_or_insert_with(init).as_mut().map_err(|e| e.clone())?;
+    let mut g = lock_gpu()?;
+    let gpu = g.as_mut().unwrap();
     let rs = super::pso::dispatch_chain_root_signature(&gpu.dev, &[])?;
     let pieces: Vec<ID3D12PipelineState> = chain.pieces.iter().map(|dxil| unsafe {
         gpu.dev.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
@@ -2182,8 +2238,8 @@ fn dispatch_split_forms(
 /// reset), each between two GPU timestamps: GPU milliseconds per dispatch – no pipeline,
 /// buffer, upload, submission or CPU wait time in them. For benchmarks.
 pub fn dispatch_timed(dxil: &[u8], groups: [u32; 3], sgprs: &[u32], mem: &[u32], reps: usize) -> Result<Vec<f64>, String> {
-    let mut g = GPU.lock().unwrap();
-    let gpu = g.get_or_insert_with(init).as_mut().map_err(|x| x.clone())?;
+    let mut g = lock_gpu()?;
+    let gpu = g.as_mut().unwrap();
     let pso: ID3D12PipelineState = unsafe {
         gpu.dev.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
             pRootSignature: transmute_copy(&gpu.rs),
@@ -2200,8 +2256,8 @@ pub(crate) fn profile_buffer_forms(
     whole: &[u8], chains: [&crate::gpu::dxil::kernel::DispatchChain; 2], groups: [u32; 3],
     sgprs: &[u32], mem: &[u32], expected: &[u32], budget: u64,
 ) -> Result<(), String> {
-    let mut g = GPU.lock().unwrap();
-    let gpu = g.get_or_insert_with(init).as_mut().map_err(|e| e.clone())?;
+    let mut g = lock_gpu()?;
+    let gpu = g.as_mut().unwrap();
     let rs = super::pso::dispatch_chain_root_signature(&gpu.dev, &[])?;
     let blob = std::env::var_os("UCL_SAMPLE_REPLAY_WHOLE_PSO").map(std::fs::read).transpose().map_err(|err| err.to_string())?;
     let build = |code: &[u8], signature: &ID3D12RootSignature, cache: Option<&[u8]>| unsafe {
