@@ -888,6 +888,13 @@ pub fn shown_gen() -> u64 {
     SHOWN_GEN.load(Ordering::Acquire)
 }
 
+/// Serialize an opportunistic mirror-plan hit with the same writers as a fresh range lookup.
+/// A writer updates its indexes before publishing SHOWN_GEN, so an atomic-only check is insufficient.
+pub(crate) fn watch_generation_matches(expected: u64) -> bool {
+    let _pages = read_pages();
+    shown_gen() == expected
+}
+
 #[cfg(test)]
 pub(crate) fn set_for_watch_test(g: usize, page: usize, at: usize) {
     write_pages().set(g, page, at, false, 1);
