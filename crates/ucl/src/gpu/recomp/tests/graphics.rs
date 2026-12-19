@@ -522,14 +522,19 @@ fn gpu_ps_compare_mip_bias() {
         return;
     }
     let mut failures = Vec::new();
-    // At the final slope column zero supplies bias 0.25, its neighbor 0.75.
+    // Both slopes yield LOD 0.25 in column zero and 0.75 in its neighbor.
     for (op, scale, bias, min_lod, mip, slope) in [
         ("IMAGE_SAMPLE_C_B", 0.125f32, 0.0f32, 0.0f32, 0, 0.0f32),
         ("IMAGE_SAMPLE_C_B", 0.125, 1.0, 0.0, 1, 0.0),
+        // A magnified footprint has LOD -1 before bias. Apply the instruction's
+        // lower bound only after adding the bias to that unclamped value.
+        ("IMAGE_SAMPLE_C_B", 0.0625, 1.25, 0.0, 0, 0.0),
+        ("IMAGE_SAMPLE_C_B_CL", 0.0625, 1.25, 1.0, 1, 0.0),
         ("IMAGE_SAMPLE_C_B_CL", 0.25, -1.0, 0.0, 0, 0.0),
         ("IMAGE_SAMPLE_C_B_O", 0.125, 1.0, 0.0, 1, 0.0),
         ("IMAGE_SAMPLE_C_B_CL_O", 0.25, -1.0, 1.0, 1, 0.0),
         ("IMAGE_SAMPLE_C_B", 0.125, 0.0, 0.0, 0, 0.5),
+        ("IMAGE_SAMPLE_C_B", 0.25, -1.0, 0.0, 0, 0.5),
     ] {
         let ps = prog(&[
             // Screen derivatives need coordinates from uncovered neighbors in a partial quad.
