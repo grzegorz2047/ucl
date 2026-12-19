@@ -564,6 +564,19 @@ fn select_idle_aside_to_trim(
     excess.into_iter().map(|c| (c.owner, c.raw)).collect()
 }
 
+/// Lock-free throttle gate for routine (non-pressure) global idle-aside trims.
+///
+/// `last_ms` stores `elapsed_ms + 1` from a monotonic epoch (`0` = never trimmed).
+fn try_claim_normal_trim_slot(last_ms: &AtomicU64, now_ms: u64, interval_ms: u64) -> bool {
+    let prev = last_ms.load(Ordering::Relaxed);
+    if prev != 0 && now_ms.saturating_sub(prev) < interval_ms {
+        return false;
+    }
+    last_ms
+        .compare_exchange(prev, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+        .is_ok()
+}
+
 /// Release GPU-completed, idle, pool-created (`raw != owner`) put-aside `ID3D12CommandAllocator`s
 /// so NVIDIA frees their high-water per-allocator GPU pushbuffer (LOCAL) and CPU template
 /// (NON-LOCAL) memory that `ID3D12CommandAllocator::Reset` never shrinks.
@@ -575,12 +588,14 @@ pub(super) unsafe fn trim_idle_aside(hard: bool) -> usize {
     }
     let now = std::time::Instant::now();
     if !hard {
-        static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-        let mut last = LAST.lock().unwrap();
-        if last.is_some_and(|t| now.saturating_duration_since(t) < NORMAL_TRIM_INTERVAL) {
+        static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+        static LAST_MS: AtomicU64 = AtomicU64::new(0);
+        let epoch = *EPOCH.get_or_init(|| now);
+        let now_ms = now.saturating_duration_since(epoch).as_millis() as u64 + 1;
+        let interval_ms = NORMAL_TRIM_INTERVAL.as_millis() as u64;
+        if !try_claim_normal_trim_slot(&LAST_MS, now_ms, interval_ms) {
             return 0;
         }
-        *last = Some(now);
     }
     let (keep_per_type, min_idle, max_release) = aside_trim_policy(hard, keep_idle_per_type(), idle_secs());
     let freed = trim_idle_aside_with(
@@ -3388,5 +3403,45 @@ mod title_reset_fastpath_tests {
         };
         assert_eq!(res_busy, Some(crate::util::E_FAIL));
         assert!(!called_when_resetting);
+    }
+
+    #[test]
+    fn try_claim_normal_trim_slot_throttles_until_interval_and_allows_single_winner() {
+        let last_ms = AtomicU64::new(0);
+        let interval = 1500;
+
+        // First claim succeeds from sentinel 0.
+        assert!(try_claim_normal_trim_slot(&last_ms, 1, interval));
+        assert_eq!(last_ms.load(Ordering::Relaxed), 1);
+
+        // Claims before `interval` elapsed are rejected without advancing `last_ms`.
+        assert!(!try_claim_normal_trim_slot(&last_ms, 1 + 1499, interval));
+        assert_eq!(last_ms.load(Ordering::Relaxed), 1);
+
+        // Claim at exactly `interval` succeeds.
+        assert!(try_claim_normal_trim_slot(&last_ms, 1 + interval, interval));
+        assert_eq!(last_ms.load(Ordering::Relaxed), 1 + interval);
+
+        // Multi-thread contention at the same eligible `now_ms`: strictly one winner.
+        let gate = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let wins = std::sync::Arc::new(AtomicUsize::new(0));
+        let slot = std::sync::Arc::new(AtomicU64::new(100));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let gate = std::sync::Arc::clone(&gate);
+            let wins = std::sync::Arc::clone(&wins);
+            let slot = std::sync::Arc::clone(&slot);
+            handles.push(std::thread::spawn(move || {
+                gate.wait();
+                if try_claim_normal_trim_slot(&slot, 100 + interval, interval) {
+                    wins.fetch_add(1, Ordering::Relaxed);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(wins.load(Ordering::Relaxed), 1);
+        assert_eq!(slot.load(Ordering::Relaxed), 100 + interval);
     }
 }
