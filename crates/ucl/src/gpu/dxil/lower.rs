@@ -690,8 +690,12 @@ impl Lw {
     }
 
     pub fn rd(&mut self, var: u32) -> Value {
-        self.init.touched.insert(var);
         let b = self.cur();
+        self.rd_at(b, var)
+    }
+
+    pub fn rd_at(&mut self, b: super::module::Block, var: u32) -> Value {
+        self.init.touched.insert(var);
         let Lw { s, ssa, init, .. } = self;
         ssa.read(s, b, var, &mut |s, v| init.load(s, v))
     }
@@ -2056,7 +2060,21 @@ impl Lw {
                 let c = self.scc_bit();
                 (self.sel(c, a, b), Scc::No)
             }
-            "s_wqm_b32" => (self.wqm(a), Scc::Nz),
+            "s_wqm_b32" => {
+                let w = self.wqm(a);
+                let z = self.c(0);
+                // `s_wqm` only sets bits: when the source mask already has this lane's own bit
+                // provably constant `true` (e.g. entry `EXEC`), every live lane — and in a pixel
+                // shader every helper lane (each sharing a 2x2 quad with >=1 live lane) — has
+                // bit `lane == 1` in the result.
+                if !self.wave64
+                    && self.own_bit(a, z, 8).and_then(|p| self.s.m.const_u64(p)) == Some(1)
+                {
+                    let t = self.b(true);
+                    self.note_own_bit(w, z, t);
+                }
+                (w, Scc::Nz)
+            }
             "s_bitset0_b32" | "s_bitset1_b32" => {
                 let cur = match &dst {
                     Dst::S(n) => self.sreg(*n),
@@ -2216,7 +2234,17 @@ impl Lw {
                 let c = self.scc_bit();
                 (self.sel(c, al, bl), self.sel(c, ah, bh))
             }
-            "s_wqm_b64" => (self.wqm(al), self.wqm(ah)),
+            "s_wqm_b64" => {
+                let (wl, wh) = (self.wqm(al), self.wqm(ah));
+                // `s_wqm` is monotone: if the source mask's own bit is provably constant `true`
+                // (e.g. entry `EXEC`), every live lane — and in a pixel shader every helper lane
+                // (whose 2x2 quad always has >=1 live lane) — has bit `lane == 1` in the result.
+                if self.own_bit(al, ah, 8).and_then(|p| self.s.m.const_u64(p)) == Some(1) {
+                    let t = self.b(true);
+                    self.note_own_bit(wl, wh, t);
+                }
+                (wl, wh)
+            }
             "s_brev_b64" => {
                 nz = false;
                 (self.reversebits(ah), self.reversebits(al))

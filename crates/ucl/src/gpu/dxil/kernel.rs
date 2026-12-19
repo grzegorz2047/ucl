@@ -523,8 +523,8 @@ fn pixel_keeps_nonuniform_handles_and_marks_sgprs_divergent_on_any_ps_mask() {
     assert!(lw.has_ps_local_masks, "non-empty ps_masks must set has_ps_local_masks");
     assert!(!lw.sgprs_uniform(), "sgprs_uniform() must fail closed when !ps_masks.is_empty()");
 
-    // 2. Pixel shader with zero compares/waterfalls/readlanes MUST still keep
-    //    `nonUniformIndex = true` on heap handles even when `UCL_UNIFORM_MEM_HANDLES=1`.
+    // 2. Pixel shader with zero compares/waterfalls/readlanes promotes uniform `u0`
+    //    descriptor handles to `nonUniformIndex = false` under default PS uniform refinement.
     let mut img_code = Vec::new();
     img_code.extend(enc("V_MOV_B32", "ENC_VOP1", &[("VDST", 2), ("SRC0", 240)]));
     img_code.extend(enc("V_MOV_B32", "ENC_VOP1", &[("VDST", 3), ("SRC0", 240)]));
@@ -544,8 +544,8 @@ fn pixel_keeps_nonuniform_handles_and_marks_sgprs_divergent_on_any_ps_mask() {
         .filter(|l| l.contains("@dx.op.createHandleFromHeap(") && l.contains(", i1 false)"))
         .count();
     assert!(
-        nonunif >= 2 && unif == 0,
-        "Pixel shader must keep nonUniformIndex=true on all heap handles under UCL_UNIFORM_MEM_HANDLES=1 (nonunif={nonunif}, unif={unif}):\n{dis}"
+        unif >= 2 && nonunif == 0,
+        "Pixel shader must promote uniform u0 heap handles by default (nonunif={nonunif}, unif={unif}):\n{dis}"
     );
 }
 
@@ -762,7 +762,18 @@ fn translate_on_this_thread(
         Entry::Pixel(ps) => {
             let map = crate::gpu::recomp::ps_mrt_target_map(ps, &cfg.insts);
             crate::gpu::recomp::log_ps_mrt_compact_map(code, &map);
-            crate::gpu::recomp::patch_ps_32bit_exports(&mut cfg.insts, ps_rt32_mask, &map);
+            let mut rt_export_mask = ps_rt32_mask;
+            if super::prelude::ps_direct_mrt_export_enabled() {
+                for e in &ps.outputs {
+                    if e.name.eq_ignore_ascii_case("SV_Target")
+                        && e.index < 8
+                        && matches!(e.component_type, 3 | 6)
+                    {
+                        rt_export_mask |= 1u8 << e.index;
+                    }
+                }
+            }
+            crate::gpu::recomp::patch_ps_32bit_exports(&mut cfg.insts, rt_export_mask, &map);
             map
         }
         _ => [None; 8],
@@ -1331,9 +1342,40 @@ fn translate_on_this_thread(
     } else if let Some(items) = &dm_linear {
         emit_direct_mesh_linearized(&mut lw, &cfg, items, entry, h0, exit, linear_tid, dm_loop_any, passes.as_ref())?;
     }
+    let exec_inv_headers = if plan.is_none() && dm_linear.is_none() && !two_phase {
+        Lw::invariant_loop_sgprs(&cfg)
+    } else {
+        BTreeMap::new()
+    };
     for &b in cfg.rpo.iter().filter(|_| plan.is_none() && dm_linear.is_none()) {
         let h = head(&mut lw, b);
         lw.s.m.set_block(h);
+        if let Some(&(expected_entry_preds, written_mask)) = exec_inv_headers.get(&b) {
+            if !lw.ssa.is_sealed(h) {
+                let preds = lw.ssa.preds(h);
+                if !preds.is_empty() && preds.len() == expected_entry_preds {
+                    let mut cands: Vec<u32> = lw
+                        .init
+                        .touched
+                        .iter()
+                        .copied()
+                        .filter(|&v| (v <= 105 || v == 126 || v == 127) && (written_mask >> v) & 1 == 0)
+                        .collect();
+                    if (written_mask >> 126) & 1 == 0 && !cands.contains(&126) {
+                        cands.push(126);
+                    }
+                    if lw.wave64 && (written_mask >> 127) & 1 == 0 && !cands.contains(&127) {
+                        cands.push(127);
+                    }
+                    for v in cands {
+                        let v0 = lw.rd_at(preds[0], v);
+                        if preds[1..].iter().all(|&p| lw.rd_at(p, v) == v0) {
+                            lw.ssa.write(h, v, v0);
+                        }
+                    }
+                }
+            }
+        }
         let es_block = two_phase && !in_gs(b);
         if two_phase {
             if in_gs(b) {
@@ -2463,6 +2505,114 @@ impl Lw {
         (lw, uses_lds, if split { slot } else { 1 }, has_s_barrier, mesh_spin)
     }
 
+    /// Conservative bitmask of SGPRs (`0..=127`) that instruction `d` may write.
+    fn inst_written_sgpr_mask(d: &Decoded) -> u128 {
+        let n = d.inst.name;
+        if n.starts_with("S_MOVRELD") || n.starts_with("S_CALL") || n.starts_with("S_SETPC") || n.starts_with("S_SWAPPC") {
+            return u128::MAX;
+        }
+        let mut mask = 0u128;
+        let (_, sw) = crate::gpu::rdna2::sgpr_uses(d);
+        for r in sw {
+            if r <= 127 {
+                mask |= 1u128 << r;
+            }
+        }
+        if d.ienc.operands.iter().any(|o| o.output && o.ty.contains("EXEC"))
+            || n.starts_with("V_CMPX_")
+            || n.contains("SAVEEXEC")
+        {
+            mask |= (1u128 << 126) | (1u128 << 127);
+        }
+        mask
+    }
+
+    /// Reducible loop headers mapped to `(entry_pred_count, written_sgpr_mask)` over their natural
+    /// loop body. Seeding loop-invariant SGPRs (`0..=105`, `126..=127`) from the already-lowered
+    /// entry predecessors avoids creating spurious incomplete loop-header phis, preserving
+    /// `Lw::own_bits` (and eliminating dead `WaveActiveBallot` / `select` chains) across the loop
+    /// body and post-loop epilogue.
+    fn invariant_loop_sgprs(cfg: &Cfg) -> BTreeMap<usize, (usize, u128)> {
+        let mut out = BTreeMap::new();
+        if cfg.headers.is_empty() || cfg.rpo.is_empty() {
+            return out;
+        }
+        let mut rpo_pos = vec![usize::MAX; cfg.blocks.len()];
+        for (pos, &b) in cfg.rpo.iter().enumerate() {
+            rpo_pos[b] = pos;
+        }
+        let entry_block = cfg.rpo[0];
+        for &header in &cfg.headers {
+            let hpos = rpo_pos[header];
+            if hpos == usize::MAX {
+                continue;
+            }
+            let mut back_preds = Vec::new();
+            for &p in &cfg.blocks[header].preds {
+                if rpo_pos[p] != usize::MAX && rpo_pos[p] >= hpos {
+                    back_preds.push(p);
+                }
+            }
+            if back_preds.is_empty() {
+                continue;
+            }
+            let mut loop_body = BTreeSet::new();
+            loop_body.insert(header);
+            let mut stack = Vec::new();
+            for p in back_preds {
+                if loop_body.insert(p) {
+                    stack.push(p);
+                }
+            }
+            let mut reducible = true;
+            while let Some(u) = stack.pop() {
+                for &p in &cfg.blocks[u].preds {
+                    if rpo_pos[p] == usize::MAX {
+                        continue;
+                    }
+                    if rpo_pos[p] < hpos {
+                        // Entry edge into a non-header loop node -> irreducible loop, fail closed.
+                        reducible = false;
+                        break;
+                    }
+                    if loop_body.insert(p) {
+                        stack.push(p);
+                    }
+                }
+                if !reducible {
+                    break;
+                }
+            }
+            if !reducible {
+                continue;
+            }
+            let mut written = 0u128;
+            for &u in &loop_body {
+                for &i in &cfg.blocks[u].insts {
+                    written |= Self::inst_written_sgpr_mask(&cfg.insts[i]);
+                }
+                if let Term::Cond(i, _, _) = cfg.blocks[u].term {
+                    written |= Self::inst_written_sgpr_mask(&cfg.insts[i]);
+                }
+            }
+            if written == u128::MAX {
+                continue;
+            }
+            let mut entry_preds = cfg.blocks[header]
+                .preds
+                .iter()
+                .filter(|&&p| rpo_pos[p] != usize::MAX && !loop_body.contains(&p))
+                .count();
+            if header == entry_block {
+                entry_preds += 1;
+            }
+            if entry_preds > 0 {
+                out.insert(header, (entry_preds, written));
+            }
+        }
+        out
+    }
+
     /// The finished container and the static samplers the program bound, once every block
     /// is closed: `numthreads` and the hardware wave size `hw` for a compute-like entry, the
     /// stage's I/O for a VS / PS.
@@ -2474,8 +2624,13 @@ impl Lw {
         if let Some(e) = self.exchange_error.take() {
             return Err(e);
         }
+        let ps_uniform_refine = self.s.stage == Stage::Pixel
+            && super::prelude::ps_uniform_handles_enabled()
+            && self.gfx_half.is_none()
+            && !self.is_kernel_entry;
         let refine_uniform_handles =
-            self.uniform_mem_handles && self.gfx_half.is_none() && !self.has_ps_local_masks && !self.is_kernel_entry;
+            (self.uniform_mem_handles && self.gfx_half.is_none() && !self.has_ps_local_masks && !self.is_kernel_entry)
+                || ps_uniform_refine;
         let stage = self.s.stage;
         let stage_tag = match stage {
             Stage::Vertex => "VS",
@@ -2519,7 +2674,8 @@ impl Lw {
             if track_sampler_telemetry {
                 record_sampler_telemetry(stage_tag, &self.s.m, static_resolved);
             }
-            self.s.try_finish_graphics_with_refine(g_io, info, refine_uniform_handles)
+            let auto_early_z = stage == Stage::Pixel && super::prelude::ps_early_z_enabled();
+            self.s.try_finish_graphics_with_refine(g_io, info, refine_uniform_handles, true, auto_early_z)
         } else if limit > 0 && (numthreads == [32, 1, 1] || split_tid.is_some()) && hw == 32 {
             self.s.m.optimize();
             if track_sampler_telemetry {
@@ -3839,8 +3995,7 @@ fn per_sgpr_divergence_taint_isolates_tainted_descriptors_from_uniform_smem() {
     if crate::gpu::recomp::dxc::location().is_ok() {
         let k_ps = translate_pixel(&clean_load_ps, opts_gfx, &ps).expect("translate ps");
         let (unif_ps, nonunif_ps) = count_handles(&k_ps.dxil);
-        assert_eq!(unif_ps, 0, "Pixel stage must stay unconditionally nonUniform=true (nonunif={nonunif_ps})");
-        assert!(nonunif_ps >= 1);
+        assert!(unif_ps >= 1, "Pixel stage with untainted SMEM promotes uniform handles (nonunif={nonunif_ps})");
 
         let k_vs = translate_vertex(&clean_load_vs, opts_gfx, &vs).expect("translate vs");
         let (unif_vs, nonunif_vs) = count_handles(&k_vs.dxil);

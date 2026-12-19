@@ -474,7 +474,7 @@ impl Lw {
     /// word: a ballot ([`Lw::own_bits`]), a constant, or an `and` / `or` / `xor` / `select` of
     /// masks word by word (in wave64 the same in both words) whose bits are all known that way.
     /// A lane's bit of such a mask is the same operation on its bits of the operands.
-    fn own_bit(&mut self, lo: Value, hi: Value, depth: u32) -> Option<Value> {
+    pub(super) fn own_bit(&mut self, lo: Value, hi: Value, depth: u32) -> Option<Value> {
         let z = self.c(0);
         let hi = if self.wave64 { hi } else { z };
         if let Some(&v) = self.own_bits.get(&(lo, hi)) {
@@ -4854,9 +4854,57 @@ mod ps_ballot_tests {
         assert!(!ldis.contains("dx.op.quadOp.i32"), "unused PS carry ballot quadOp should be eliminated by DCE:\n{ldis}");
         assert_eq!(
             ldis.matches("call %dx.types.fouri32 @dx.op.waveActiveBallot(").count(),
-            1,
-            "only entry EXEC ballot call should remain when carry mask is local-only:\n{ldis}"
+            0,
+            "entry EXEC ballot and carry ballot should both be eliminated when s_wqm and carry mask are local-only:\n{ldis}"
         );
+        assert!(
+            !ldis.contains("dx.op.discard"),
+            "s_wqm on entry EXEC must not leave a phantom discard:\n{ldis}"
+        );
+    }
+
+    /// A counted loop whose body never modifies `EXEC` must seed `EXEC` from its preheader
+    /// rather than creating an incomplete loop-header phi, preserving `Lw::own_bits` through
+    /// `s_wqm` + loop body + post-loop `s_and` and eliminating dead `waveActiveBallot` /
+    /// `waveGetLaneIndex` calls.
+    #[test]
+    fn direct_ps_exec_invariant_loop_preserves_wqm_own_bits() {
+        let psi = ps_interface();
+        for wave64 in [false, true] {
+            let (mov, wqm, and) = if wave64 {
+                ("S_MOV_B64", "S_WQM_B64", "S_AND_B64")
+            } else {
+                ("S_MOV_B32", "S_WQM_B32", "S_AND_B32")
+            };
+            let mut head = Vec::new();
+            head.extend(encode(mov, "ENC_SOP1", &[("SDST", 20), ("SSRC0", 126)], None).unwrap());
+            head.extend(encode(wqm, "ENC_SOP1", &[("SDST", 126), ("SSRC0", 126)], None).unwrap());
+            head.extend(encode("S_MOV_B32", "ENC_SOP1", &[("SDST", 8), ("SSRC0", 128)], None).unwrap());
+            head.extend(encode("V_MOV_B32", "ENC_VOP1", &[("VDST", 4), ("SRC0", 128)], None).unwrap());
+            let mut body = Vec::new();
+            body.extend(encode("V_ADD_F32", "ENC_VOP2", &[("VDST", 4), ("SRC0", V + 4), ("VSRC1", 2)], None).unwrap());
+            body.extend(encode("S_ADD_U32", "ENC_SOP2", &[("SDST", 8), ("SSRC0", 8), ("SSRC1", 129)], None).unwrap());
+            body.extend(encode("S_CMP_LT_U32", "ENC_SOPC", &[("SSRC0", 8), ("SSRC1", 136)], None).unwrap());
+            let back = (-((body.len() as i64 + 4) / 4)) as u16 as u64;
+            let mut code = head;
+            code.extend(&body);
+            code.extend(encode("S_CBRANCH_SCC1", "ENC_SOPP", &[("SIMM16", back)], None).unwrap());
+            code.extend(encode(and, "ENC_SOP2", &[("SDST", 126), ("SSRC0", 126), ("SSRC1", 20)], None).unwrap());
+            code.extend(encode("EXP", "ENC_EXP", &[("TGT", 0), ("EN", 0xF), ("VSRC0", 4), ("VSRC1", 2), ("VSRC2", 3), ("VSRC3", 2), ("DONE", 1), ("VM", 1)], None).unwrap());
+            code.extend(encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap());
+
+            let k = kernel::translate_pixel(&code, KernelOptions { wave64, split: false, mem_windows: 1, sampler_base: 0 }, &psi).expect("translate exec-invariant loop PS");
+            validate::validate(&k.dxil).expect("validate exec-invariant loop PS");
+            let dis = validate::disassemble(&k.dxil).expect("disassemble exec-invariant loop PS");
+            assert!(
+                !dis.contains("dx.op.waveActiveBallot"),
+                "wave64={wave64}: exec-invariant loop must eliminate dead waveActiveBallot:\n{dis}"
+            );
+            assert!(
+                !dis.contains("dx.op.waveGetLaneIndex"),
+                "wave64={wave64}: exec-invariant loop must eliminate dead waveGetLaneIndex:\n{dis}"
+            );
+        }
     }
 
     /// This lane's bit of a mask made from its own predicate is that predicate (`Lw::own_bits`),

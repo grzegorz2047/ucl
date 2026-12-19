@@ -619,6 +619,7 @@ impl Module {
                 Some(iw) if iw < 32 => !((1u32 << iw) - 1),
                 _ => 0,
             },
+            Op::Call(f, _) if self.funcs[*f as usize].name == "dx.op.legacyF32ToF16" => 0xFFFF_0000,
             _ => 0,
         }
     }
@@ -1048,6 +1049,16 @@ impl Module {
                     }
                     BinOp::And => {
                         if let Some((v, m)) = cb.map(|m| (a, m)).or_else(|| ca.map(|m| (b, m))) {
+                            if w == 32 {
+                                let m32 = m as u32;
+                                let kz = self.known_zero_bits_i32(v, 4);
+                                if (kz | m32) == u32::MAX {
+                                    return Some(v);
+                                }
+                                if (kz & m32) == m32 {
+                                    return Some(self.const_int(ty, 0));
+                                }
+                            }
                             if let Value::Inst(j) = v {
                                 match self.insts[j as usize].op {
                                     Op::Bin(BinOp::LShr, _, sh, 0) => {
@@ -1082,8 +1093,55 @@ impl Module {
                                             }
                                         }
                                     }
+                                    Op::Bin(BinOp::Or, x, y, 0) if w == 32 => {
+                                        let m32 = m as u32;
+                                        let kzx = self.known_zero_bits_i32(x, 4);
+                                        let kzy = self.known_zero_bits_i32(y, 4);
+                                        if (kzy & m32) == m32 && (kzx | m32) == u32::MAX {
+                                            return Some(x);
+                                        }
+                                        if (kzx & m32) == m32 && (kzy | m32) == u32::MAX {
+                                            return Some(y);
+                                        }
+                                    }
                                     Op::Cast(CastOp::ZExt, inner, _) if self.int_width(self.value_ty(inner)) == Some(1) => {
                                         return Some(if m & 1 != 0 { v } else { self.const_int(ty, 0) });
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    BinOp::LShr if w == 32 => {
+                        if let Some(s) = cb.filter(|&s| (1..32).contains(&s)) {
+                            let s32 = s as u32;
+                            let hi_mask = !0u32 << (32 - s32);
+                            let kept_mask = !0u32 << s32;
+                            if (self.known_zero_bits_i32(a, 4) & kept_mask) == kept_mask {
+                                return Some(self.const_int(ty, 0));
+                            }
+                            if let Value::Inst(j) = a {
+                                match self.insts[j as usize].op {
+                                    Op::Bin(BinOp::Shl, y, sh2, 0)
+                                        if self.const_u64(sh2) == Some(s)
+                                            && (self.known_zero_bits_i32(y, 4) & hi_mask) == hi_mask =>
+                                    {
+                                        return Some(y);
+                                    }
+                                    Op::Bin(BinOp::Or, x, y, 0) => {
+                                        for (low_side, high_side) in [(x, y), (y, x)] {
+                                            if (self.known_zero_bits_i32(low_side, 4) & kept_mask) == kept_mask {
+                                                if let Value::Inst(k) = high_side {
+                                                    if let Op::Bin(BinOp::Shl, z, sh2, 0) = self.insts[k as usize].op {
+                                                        if self.const_u64(sh2) == Some(s)
+                                                            && (self.known_zero_bits_i32(z, 4) & hi_mask) == hi_mask
+                                                        {
+                                                            return Some(z);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                     _ => {}
                                 }
@@ -2059,22 +2117,35 @@ impl Module {
                         }
                     }
                     // `dx.op.legacyF16ToF32` ignores upper 16 bits; strip redundant `(x & m)`
-                    // when `(m & 0xFFFF) == 0xFFFF` (preserves sign-bit masks like `& 0x7FFF`).
+                    // when `(m & 0xFFFF) == 0xFFFF` (preserves sign-bit masks like `& 0x7FFF`),
+                    // and peel `(x | y)` when one side has known-zero lower 16 bits (e.g. `hi << 16`).
                     if let Op::Call(f, ref mut args) = op {
                         if args.len() == 2 && self.funcs[f as usize].name == "dx.op.legacyF16ToF32" {
                             if let Value::Inst(j) = args[1] {
-                                if let Op::Bin(BinOp::And, x, y, 0) = self.insts[j as usize].op {
-                                    let stripped = if self.const_u64(y).is_some_and(|m| (m & 0xFFFF) == 0xFFFF) {
-                                        Some(x)
-                                    } else if self.const_u64(x).is_some_and(|m| (m & 0xFFFF) == 0xFFFF) {
-                                        Some(y)
-                                    } else {
-                                        None
-                                    };
-                                    if let Some(src) = stripped {
-                                        args[1] = resolve(&mut repl, src);
-                                        cse_replaced = true;
+                                let stripped = match self.insts[j as usize].op {
+                                    Op::Bin(BinOp::And, x, y, 0) => {
+                                        if self.const_u64(y).is_some_and(|m| (m & 0xFFFF) == 0xFFFF) {
+                                            Some(x)
+                                        } else if self.const_u64(x).is_some_and(|m| (m & 0xFFFF) == 0xFFFF) {
+                                            Some(y)
+                                        } else {
+                                            None
+                                        }
                                     }
+                                    Op::Bin(BinOp::Or, x, y, 0) => {
+                                        if (self.known_zero_bits_i32(y, 4) & 0xFFFF) == 0xFFFF {
+                                            Some(x)
+                                        } else if (self.known_zero_bits_i32(x, 4) & 0xFFFF) == 0xFFFF {
+                                            Some(y)
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                    _ => None,
+                                };
+                                if let Some(src) = stripped {
+                                    args[1] = resolve(&mut repl, src);
+                                    cse_replaced = true;
                                 }
                             }
                         }
@@ -3509,10 +3580,10 @@ impl Module {
     ///   `threadId*`, `waveGetLaneIndex`, `waveReadLaneAt`, `waveReadLaneFirst`,
     ///   `quadReadLaneAt`, `loadInput`, divergent `CondBr`/`Switch` phi predecessors, and all
     ///   unrecognized calls are treated as non-uniform.
-    pub(in crate::gpu::dxil) fn refine_uniform_heap_handles(&mut self) {
+    pub(in crate::gpu::dxil) fn refine_uniform_heap_handles(&mut self) -> (usize, usize) {
         let order: Vec<u32> = self.block_layout().0.into_iter().map(|b| b as u32).collect();
         if order.is_empty() || !self.uses_well_formed(&order) {
-            return;
+            return (0, 0);
         }
 
         let mut candidates: Vec<(u32, Value)> = Vec::new();
@@ -3529,9 +3600,10 @@ impl Module {
                 }
             }
         }
+        let total_candidates = candidates.len();
         if candidates.is_empty() {
             self.cse_block_local_heap_handles(&order);
-            return;
+            return (0, 0);
         }
 
         fn peel_annotate(m: &Module, mut v: Value) -> Value {
@@ -3571,17 +3643,23 @@ impl Module {
             ))
         }
 
-        // Collect static `u0, space0` raw UAV handles (`io` buffer) and verify zero writes to `u0`.
+        // Collect static `u0, space0` raw UAV handles (`io` buffer) and static `u2..=u5, space0`
+        // memory-window handles; verify zero writes before treating them as read-only uniform sources.
         let mut u0_handles: Vec<Value> = Vec::new();
+        let mut static_mem_handles: Vec<Value> = Vec::new();
         for &b in &order {
             for &i in &self.blocks[b as usize] {
-                if binding_info(self, i) == Some((1, 0, 0, 0, Some(0))) {
-                    u0_handles.push(Value::Inst(i));
+                match binding_info(self, i) {
+                    Some((1, 0, 0, 0, Some(0))) => u0_handles.push(Value::Inst(i)),
+                    Some((1, 0, lo, hi, Some(idx))) if (2..=5).contains(&lo) && hi == lo && idx == lo => {
+                        static_mem_handles.push(Value::Inst(i));
+                    }
+                    _ => {}
                 }
             }
         }
-        if !u0_handles.is_empty() {
-            'check_u0_writes: for &b in &order {
+        if !u0_handles.is_empty() || !static_mem_handles.is_empty() {
+            for &b in &order {
                 for &i in &self.blocks[b as usize] {
                     let Op::Call(f, args) = &self.insts[i as usize].op else { continue };
                     let name = self.funcs[*f as usize].name.as_str();
@@ -3593,9 +3671,17 @@ impl Module {
                     if !is_write {
                         continue;
                     }
+                    // Any buffer/atomic store anywhere conservatively clears `static_mem_handles`
+                    // (since `u2..=u5` windows may alias each other or heap windows).
+                    if !name.starts_with("dx.op.textureStore.") {
+                        static_mem_handles.clear();
+                    }
+                    if u0_handles.is_empty() {
+                        continue;
+                    }
                     let Some(&h_arg) = args.get(1) else {
                         u0_handles.clear();
-                        break 'check_u0_writes;
+                        continue;
                     };
                     let base = peel_annotate(self, h_arg);
                     let may_alias_u0 = if u0_handles.contains(&base) {
@@ -3617,7 +3703,6 @@ impl Module {
                     };
                     if may_alias_u0 {
                         u0_handles.clear();
-                        break 'check_u0_writes;
                     }
                 }
             }
@@ -3778,6 +3863,7 @@ impl Module {
             block_heap_writes: &'a [Vec<(usize, u64)>],
             block_in_write_mask: &'a [u64],
             u0_handles: &'a [Value],
+            static_mem_handles: &'a [Value],
             /// 0 = Unvisited, 1 = Visiting/Tentative in current query, 2 = Proven Uniform, 3 = NonUniform
             state: Vec<u8>,
             tentative: Vec<u32>,
@@ -4027,6 +4113,9 @@ impl Module {
                     if self.u0_handles.contains(&base_h) {
                         return true;
                     }
+                    if self.static_mem_handles.contains(&base_h) {
+                        return !handle_is_coherent_or_rov(m, handle);
+                    }
                     if let Value::Inst(hi) = base_h {
                         if let Op::Call(hf, hargs) = &m.insts[hi as usize].op {
                             if m.funcs[*hf as usize].name == "dx.op.createHandleFromHeap"
@@ -4084,6 +4173,7 @@ impl Module {
                 block_heap_writes: &block_heap_writes,
                 block_in_write_mask: &block_in_write_mask,
                 u0_handles: &u0_handles,
+                static_mem_handles: &static_mem_handles,
                 state: vec![0u8; self.insts.len()],
                 tentative: Vec::new(),
                 block_stamp: vec![0u32; nblocks],
@@ -4095,6 +4185,7 @@ impl Module {
                 .collect()
         };
 
+        let promoted = to_flip.len();
         if !to_flip.is_empty() {
             let i1_false = self.i1c(false);
             for inst_idx in to_flip {
@@ -4108,6 +4199,7 @@ impl Module {
         // Block-local CSE of identical `(index, is_sampler, nonUniform)` `createHandleFromHeap`
         // and `(handle, props)` `annotateHandle` calls (preserving RDNA4 block-locality).
         self.cse_block_local_heap_handles(&order);
+        (promoted, total_candidates)
     }
 
     fn cse_block_local_heap_handles(&mut self, order: &[u32]) {
@@ -7755,6 +7847,61 @@ mod int_minmax_tests {
         check_pair(3, 15, 1, "store coherent(3) -> load view(15)");
         // Disjoint sparse windows (slot 0 -> slot 2) remain slot-precise (unpoisoned).
         check_pair(0, 2, 0, "store sparse(0) -> load sparse(2)");
+    }
+
+    #[test]
+    fn bitpack_16bit_known_zero_folds_eliminate_pack_unpack_and_legacy_f16_or() {
+        use crate::gpu::dxil::container::Stage;
+        use crate::gpu::dxil::shader::Shader;
+        use crate::gpu::dxil::validate;
+
+        let mut s = Shader::new(Stage::Compute, (6, 6));
+        let u0 = s.raw_uav(0, 0);
+        let out = s.raw_uav(1, 0);
+        let z0 = s.m.i32c(0);
+        let c4 = s.m.i32c(4);
+        let c8 = s.m.i32c(8);
+        let c12 = s.m.i32c(12);
+        let c16 = s.m.i32c(16);
+        let m_ffff = s.m.i32c(0xFFFF);
+
+        let raw = s.raw_load(u0, z0, 0x3);
+        let f32t = s.m.f32();
+        let i32t = s.m.i32();
+        let f0 = s.m.cast(CastOp::BitCast, raw[0], f32t);
+        let f1 = s.m.cast(CastOp::BitCast, raw[1], f32t);
+
+        let h0 = s.f32_to_f16(f0);
+        let h1 = s.f32_to_f16(f1);
+        assert_eq!(s.m.known_zero_bits_i32(h0, 4), 0xFFFF_0000);
+
+        // Pack `(h0 & 0xFFFF) | ((h1 & 0xFFFF) << 16)`, then unpack both halves.
+        let lo_m = s.m.bin(BinOp::And, h0, m_ffff);
+        let hi_m = s.m.bin(BinOp::And, h1, m_ffff);
+        let hi_sh = s.m.bin(BinOp::Shl, hi_m, c16);
+        let packed = s.m.bin(BinOp::Or, lo_m, hi_sh);
+
+        let unp_lo = s.m.bin(BinOp::And, packed, m_ffff);
+        let unp_hi = s.m.bin(BinOp::LShr, packed, c16);
+        // Also feed `packed` directly into `legacyF16ToF32` (ignores upper 16 bits).
+        let back_lo = s.f16_to_f32(packed);
+        let back_hi = s.f16_to_f32(unp_hi);
+        let back_lo_i = s.m.cast(CastOp::BitCast, back_lo, i32t);
+        let back_hi_i = s.m.cast(CastOp::BitCast, back_hi, i32t);
+
+        s.raw_store(out, z0, &[unp_lo]);
+        s.raw_store(out, c4, &[unp_hi]);
+        s.raw_store(out, c8, &[back_lo_i]);
+        s.raw_store(out, c12, &[back_hi_i]);
+        s.m.ret();
+
+        let dxil = s.try_finish([32, 1, 1], None).expect("finish bitpack fold shader");
+        validate::validate(&dxil).expect("validate bitpack fold shader");
+        let dis = validate::disassemble(&dxil).expect("disassemble bitpack fold shader");
+        assert!(!dis.contains(" shl i32 "), "dead shl must be folded and eliminated:\n{dis}");
+        assert!(!dis.contains(" or i32 "), "dead pack or must be folded and eliminated:\n{dis}");
+        assert!(!dis.contains(" lshr i32 "), "dead unpack lshr must be folded and eliminated:\n{dis}");
+        assert!(!dis.contains("65535"), "redundant & 0xFFFF masks must be eliminated:\n{dis}");
     }
 
 }
