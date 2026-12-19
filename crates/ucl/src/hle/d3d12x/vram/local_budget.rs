@@ -26,7 +26,7 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_FEATURE_DATA_ARCHITECTURE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_CUSTOM,
     D3D12_HEAP_TYPE_DEFAULT, D3D12_MEMORY_POOL_L0, D3D12_RESOURCE_FLAGS,
     D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
 };
 
 use super::super::memory_report::Segment;
@@ -126,6 +126,13 @@ pub(super) const DEFAULT_SOFT_L0_COMMIT_FLOOR_BYTES: u64 = DEFAULT_SOFT_L0_COMMI
 /// once (`UCL_LOCAL_SOFT_L0_CAP_MB`, default 512 MB; `0` disables).
 pub(super) const DEFAULT_SOFT_L0_CAP_MB: u64 = 512;
 pub(super) const DEFAULT_SOFT_L0_CAP_BYTES: u64 = DEFAULT_SOFT_L0_CAP_MB << 20;
+
+/// Maximum live bytes of dedicated `small_tex` `CUSTOM(L0)` heaps allowed at once
+/// (`UCL_SMALL_TEX_L0_CAP_MB`, default 384 MB; `0` disables). Tracked separately from
+/// `DEFAULT_SOFT_L0_CAP_MB` so small read-only texture packing never cannibalizes deferred
+/// cold-texture soft-L0 headroom.
+pub(super) const DEFAULT_SMALL_TEX_L0_CAP_MB: u64 = 384;
+pub(super) const DEFAULT_SMALL_TEX_L0_CAP_BYTES: u64 = DEFAULT_SMALL_TEX_L0_CAP_MB << 20;
 
 /// Default dynamic burst added above `UCL_LOCAL_SOFT_L0_CAP_MB` (`0` = opt-in disabled by
 /// default; set `UCL_LOCAL_SOFT_L0_BURST_MB=256` to opt into dynamic bursting when local VRAM
@@ -507,6 +514,19 @@ pub(super) fn parse_soft_l0_cap(raw: Option<&str>) -> Option<u64> {
         Ok(0) => None,
         Ok(mb) => mb.checked_mul(1u64 << 20).or(Some(DEFAULT_SOFT_L0_CAP_BYTES)),
         Err(_) => Some(DEFAULT_SOFT_L0_CAP_BYTES),
+    }
+}
+
+/// Parse `UCL_SMALL_TEX_L0_CAP_MB=<MB>`: unset/empty/invalid uses `DEFAULT_SMALL_TEX_L0_CAP_BYTES`
+/// (384 MB), `"0"` disables dedicated `small_tex` L0 heaps.
+pub(super) fn parse_small_tex_l0_cap_mb(raw: Option<&str>) -> Option<u64> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Some(DEFAULT_SMALL_TEX_L0_CAP_BYTES);
+    };
+    match s.parse::<u64>() {
+        Ok(0) => None,
+        Ok(mb) => Some(mb.saturating_mul(1u64 << 20)),
+        Err(_) => Some(DEFAULT_SMALL_TEX_L0_CAP_BYTES),
     }
 }
 
@@ -974,6 +994,74 @@ pub(super) fn should_soft_spill_to_l0_with_burst(
     projected_local > soft_ceiling && total_residency_fits(sample, in_flight, alloc_bytes, config)
 }
 
+/// Pure policy deciding whether a `small_tex` `CUSTOM(L0)` heap allocation fits within its
+/// dedicated `UCL_SMALL_TEX_L0_CAP_MB` quota (independent of `deferred`'s `live_l0_bytes`) while
+/// respecting UMA exclusion, cold-RO flags, combined OS residency, and host RAM/commit floors.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn should_allow_small_tex_l0_heap(
+    l0_enabled: bool,
+    is_uma: bool,
+    flags: D3D12_RESOURCE_FLAGS,
+    small_tex_live_l0_bytes: u64,
+    alloc_bytes: u64,
+    small_tex_cap_bytes: Option<u64>,
+    total_fits: bool,
+    host_mem: Option<HostMemoryAvail>,
+    host_floor_bytes: Option<u64>,
+    commit_floor_bytes: Option<u64>,
+) -> bool {
+    let Some(cap) = small_tex_cap_bytes.filter(|&c| c > 0) else {
+        return false;
+    };
+    l0_enabled
+        && !is_uma
+        && is_cold_l0_eligible(false, flags)
+        && total_fits
+        && soft_l0_cap_allows(small_tex_live_l0_bytes, alloc_bytes, Some(cap))
+        && host_memory_withhold_reason(host_mem, alloc_bytes, host_floor_bytes, commit_floor_bytes)
+            .is_none()
+}
+
+/// Pure policy deciding whether an always-proactive `prefer_committed` cold sampled texture may
+/// spill directly to `CUSTOM(L0)` from startup (bypassing the `soft_ceiling` wait) while strictly
+/// enforcing UMA exclusion, cold-RO flags, combined OS residency, `effective_soft_l0_cap_bytes`,
+/// host RAM/commit floors, and the strict `1024 MiB / 92%` host spill headroom gate.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn should_soft_spill_to_l0_proactive_always(
+    sample: MemorySample,
+    in_flight: u64,
+    alloc_bytes: u64,
+    config: BudgetConfig,
+    l0_enabled: bool,
+    is_uma: bool,
+    is_buffer: bool,
+    flags: D3D12_RESOURCE_FLAGS,
+    live_l0_bytes: u64,
+    soft_cap_bytes: Option<u64>,
+    burst_bytes: u64,
+    host_mem: Option<HostMemoryAvail>,
+    host_floor_bytes: Option<u64>,
+    commit_floor_bytes: Option<u64>,
+    host_spill_headroom_ok: bool,
+) -> bool {
+    if !l0_enabled || is_uma || !host_spill_headroom_ok || !is_cold_l0_eligible(is_buffer, flags) {
+        return false;
+    }
+    let effective_cap = effective_soft_l0_cap_bytes_with_burst(
+        sample,
+        alloc_bytes,
+        soft_cap_bytes,
+        burst_bytes,
+        host_mem,
+        host_floor_bytes,
+        commit_floor_bytes,
+        host_spill_headroom_ok,
+    );
+    soft_l0_cap_allows(live_l0_bytes, alloc_bytes, effective_cap)
+        && host_memory_allows_l0(host_mem, alloc_bytes, host_floor_bytes, commit_floor_bytes)
+        && total_residency_fits(sample, in_flight, alloc_bytes, config)
+}
+
 /// Pure policy deciding whether a newly materialized cold sampled texture should proactively
 /// spill into `CUSTOM(L0)` non-local RAM using `DEFAULT_SOFT_L0_BURST_BYTES` (`0` by default).
 #[cfg_attr(not(test), allow(dead_code))]
@@ -1148,6 +1236,7 @@ static HARD_VIEW_AT_BYTES: AtomicU64 = AtomicU64::new(0);
 static HARD_SPARSE_BYTES: AtomicU64 = AtomicU64::new(0);
 static HARD_STAGING_BYTES: AtomicU64 = AtomicU64::new(0);
 static LIVE_L0_BYTES: AtomicU64 = AtomicU64::new(0);
+static SMALL_TEX_LIVE_L0_BYTES: AtomicU64 = AtomicU64::new(0);
 static LAST_REPORT_L0_SPILL_BYTES: AtomicU64 = AtomicU64::new(0);
 static OS_TRIM_BACKOFF_RESET_EPOCH: AtomicU64 = AtomicU64::new(0);
 
@@ -1281,6 +1370,8 @@ thread_local! {
     static TEST_SOFT_L0_MARGIN_OVERRIDE: std::cell::Cell<Option<Option<u64>>> = const { std::cell::Cell::new(None) };
     /// Per-thread override for `soft_l0_cap_bytes()` (`UCL_LOCAL_SOFT_L0_CAP_MB`).
     static TEST_SOFT_L0_CAP_OVERRIDE: std::cell::Cell<Option<Option<u64>>> = const { std::cell::Cell::new(None) };
+    /// Per-thread override for `small_tex_l0_cap_bytes()` (`UCL_SMALL_TEX_L0_CAP_MB`).
+    static TEST_SMALL_TEX_L0_CAP_OVERRIDE: std::cell::Cell<Option<Option<u64>>> = const { std::cell::Cell::new(None) };
     /// Per-thread override for `soft_l0_burst_bytes()` (`UCL_LOCAL_SOFT_L0_BURST_MB`).
     static TEST_SOFT_L0_BURST_OVERRIDE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     /// Per-thread override for `cached_host_memory_avail()` during unit tests.
@@ -1550,6 +1641,7 @@ pub(in crate::hle::d3d12x) fn reset_global_tracker_for_test() {
     HARD_SPARSE_BYTES.store(0, Ordering::Release);
     HARD_STAGING_BYTES.store(0, Ordering::Release);
     LIVE_L0_BYTES.store(0, Ordering::Release);
+    SMALL_TEX_LIVE_L0_BYTES.store(0, Ordering::Release);
     LAST_REPORT_L0_SPILL_BYTES.store(0, Ordering::Release);
     crate::ram_telemetry::reset_l0_spill_bytes_for_test();
     OS_TRIM_BACKOFF_RESET_EPOCH.store(0, Ordering::Release);
@@ -2731,6 +2823,103 @@ pub(super) fn set_test_soft_l0_cap_bytes(cap: Option<u64>) -> TestSoftL0CapGuard
     TestSoftL0CapGuard { prev }
 }
 
+/// Maximum live bytes of dedicated `small_tex` `CUSTOM(L0)` heaps (`UCL_SMALL_TEX_L0_CAP_MB`,
+/// default 384 MB; `0` disables).
+pub(super) fn small_tex_l0_cap_bytes() -> Option<u64> {
+    #[cfg(test)]
+    if let Some(ov) = TEST_SMALL_TEX_L0_CAP_OVERRIDE.with(|c| c.get()) {
+        return ov;
+    }
+    static CAP: OnceLock<Option<u64>> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let raw = std::env::var("UCL_SMALL_TEX_L0_CAP_MB").ok();
+        parse_small_tex_l0_cap_mb(raw.as_deref())
+    })
+}
+
+#[cfg(test)]
+pub(super) struct TestSmallTexL0CapGuard {
+    prev: Option<Option<u64>>,
+}
+
+#[cfg(test)]
+impl Drop for TestSmallTexL0CapGuard {
+    fn drop(&mut self) {
+        TEST_SMALL_TEX_L0_CAP_OVERRIDE.with(|c| c.set(self.prev));
+    }
+}
+
+#[cfg(test)]
+pub(super) fn set_test_small_tex_l0_cap_bytes(cap: Option<u64>) -> TestSmallTexL0CapGuard {
+    let prev = TEST_SMALL_TEX_L0_CAP_OVERRIDE.with(|c| c.replace(Some(cap)));
+    TestSmallTexL0CapGuard { prev }
+}
+
+/// Return `CUSTOM(L0)` heap properties for a dedicated `small_tex` heap if its separate
+/// `UCL_SMALL_TEX_L0_CAP_MB` quota, combined OS residency, UMA exclusion, and host RAM/commit
+/// floors all permit allocation.
+pub(in crate::hle::d3d12x) unsafe fn small_tex_l0_heap_properties(
+    dev: &ID3D12Device,
+    flags: D3D12_RESOURCE_FLAGS,
+    alloc_bytes: u64,
+) -> Option<D3D12_HEAP_PROPERTIES> {
+    remember_device(dev);
+    let l0_on = l0_fallback_enabled();
+    let cap = small_tex_l0_cap_bytes()?;
+    if !l0_on || device_is_uma(dev) || !is_cold_l0_eligible(false, flags) {
+        return None;
+    }
+    let config = configured_config();
+    let now = Instant::now();
+    let cached_state = {
+        let tracker = TRACKER.lock().unwrap();
+        match tracker.cached {
+            Some(c) if now.saturating_duration_since(c.at) < CACHE_TTL => Some((
+                total_residency_fits(c.sample, tracker.in_flight_bytes, alloc_bytes, config),
+                tracker.small_tex_live_l0_bytes,
+            )),
+            _ => None,
+        }
+    };
+    let (total_fits, small_live_l0) = match cached_state {
+        Some(pair) => pair,
+        None => match query_memory_sample(dev) {
+            Some(sample) => {
+                let tracker = TRACKER.lock().unwrap();
+                let fits = total_residency_fits(sample, tracker.in_flight_bytes, alloc_bytes, config);
+                (fits, tracker.small_tex_live_l0_bytes)
+            }
+            None => {
+                let l0 = TRACKER.lock().unwrap().small_tex_live_l0_bytes;
+                (true, l0)
+            }
+        },
+    };
+    let phys_floor = soft_l0_host_floor_bytes();
+    let commit_floor = soft_l0_commit_floor_bytes();
+    let host_mem = if phys_floor.is_some() || commit_floor.is_some() {
+        cached_host_memory_avail(now)
+    } else {
+        None
+    };
+    if should_allow_small_tex_l0_heap(
+        l0_on,
+        false,
+        flags,
+        small_live_l0,
+        alloc_bytes,
+        Some(cap),
+        total_fits,
+        host_mem,
+        phys_floor,
+        commit_floor,
+    ) {
+        Some(l0_heap_properties())
+    } else {
+        None
+    }
+}
+
 /// Dynamic burst ceiling above `soft_l0_cap_bytes()` under active local VRAM overflow
 /// (`UCL_LOCAL_SOFT_L0_BURST_MB`, default `0`, opt-in e.g. `256` MiB).
 pub(super) fn soft_l0_burst_bytes() -> u64 {
@@ -2811,16 +3000,17 @@ pub(in crate::hle::d3d12x) fn set_test_host_memory_avail(mem: Option<HostMemoryA
 
 /// Whether a newly materialized cold sampled texture should proactively spill to `CUSTOM(L0)`
 /// non-local RAM before local VRAM hits the hard ceiling and causes pool refusals.
-pub(in crate::hle::d3d12x) unsafe fn prefer_soft_l0_for_cold_texture(
+pub(in crate::hle::d3d12x) unsafe fn prefer_soft_l0_for_cold_texture_with_proactive(
     dev: &ID3D12Device,
     flags: D3D12_RESOURCE_FLAGS,
     alloc_bytes: u64,
+    force_proactive: bool,
 ) -> bool {
     let config = configured_config();
     if !config.is_active() || !l0_fallback_enabled() || !is_cold_l0_eligible(false, flags) {
         return false;
     }
-    if configured_soft_l0_margin_override() == Some(None) {
+    if !force_proactive && configured_soft_l0_margin_override() == Some(None) {
         #[cfg(not(test))]
         return false;
         #[cfg(test)]
@@ -2853,6 +3043,56 @@ pub(in crate::hle::d3d12x) unsafe fn prefer_soft_l0_for_cold_texture(
             None => return false,
         },
     };
+    let soft_cap = soft_l0_cap_bytes();
+    let soft_burst = soft_l0_burst_bytes();
+    let host_floor = soft_l0_host_floor_bytes();
+    let commit_floor = soft_l0_commit_floor_bytes();
+    let host_mem = if host_floor.is_some() || commit_floor.is_some() {
+        cached_host_memory_avail(now)
+    } else {
+        None
+    };
+    if force_proactive {
+        let host_spill_ok = l0_spill_host_headroom_ok();
+        if !host_spill_ok || !total_residency_fits(sample, in_flight, alloc_bytes, config) {
+            return false;
+        }
+        let effective_cap = effective_soft_l0_cap_bytes_with_burst(
+            sample,
+            alloc_bytes,
+            soft_cap,
+            soft_burst,
+            host_mem,
+            host_floor,
+            commit_floor,
+            host_spill_ok,
+        );
+        if !soft_l0_cap_allows(live_l0, alloc_bytes, effective_cap) {
+            note_l0_withheld(L0WithholdReason::Cap);
+            return false;
+        }
+        if let Some(reason) = host_memory_withhold_reason(host_mem, alloc_bytes, host_floor, commit_floor) {
+            note_l0_withheld(reason);
+            return false;
+        }
+        return should_soft_spill_to_l0_proactive_always(
+            sample,
+            in_flight,
+            alloc_bytes,
+            config,
+            true,
+            false,
+            false,
+            flags,
+            live_l0,
+            soft_cap,
+            soft_burst,
+            host_mem,
+            host_floor,
+            commit_floor,
+            host_spill_ok,
+        );
+    }
     let Some(soft_margin) = soft_l0_margin_bytes_for(sample.local_os_budget) else {
         return false;
     };
@@ -2872,15 +3112,6 @@ pub(in crate::hle::d3d12x) unsafe fn prefer_soft_l0_for_cold_texture(
     if projected_local <= soft_ceiling || !total_residency_fits(sample, in_flight, alloc_bytes, config) {
         return false;
     }
-    let soft_cap = soft_l0_cap_bytes();
-    let soft_burst = soft_l0_burst_bytes();
-    let host_floor = soft_l0_host_floor_bytes();
-    let commit_floor = soft_l0_commit_floor_bytes();
-    let host_mem = if host_floor.is_some() || commit_floor.is_some() {
-        cached_host_memory_avail(now)
-    } else {
-        None
-    };
     let host_spill_ok = soft_burst > 0 && l0_spill_host_headroom_ok();
     let effective_cap = effective_soft_l0_cap_bytes_with_burst(
         sample,
@@ -2918,6 +3149,15 @@ pub(in crate::hle::d3d12x) unsafe fn prefer_soft_l0_for_cold_texture(
         commit_floor,
         host_spill_ok,
     )
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(in crate::hle::d3d12x) unsafe fn prefer_soft_l0_for_cold_texture(
+    dev: &ID3D12Device,
+    flags: D3D12_RESOURCE_FLAGS,
+    alloc_bytes: u64,
+) -> bool {
+    prefer_soft_l0_for_cold_texture_with_proactive(dev, flags, alloc_bytes, false)
 }
 
 /// Effective OS-budget safety margin in bytes for `local_os_budget` under `config`:
@@ -3103,6 +3343,8 @@ pub(super) struct LocalBudgetTracker {
     fallback_l0_bytes: u64,
     live_l0_bytes: u64,
     live_l0_resources: Option<std::collections::HashMap<usize, u64>>,
+    small_tex_live_l0_bytes: u64,
+    small_tex_live_l0_resources: Option<std::collections::HashMap<usize, u64>>,
     cached_host_mem: Option<(Instant, HostMemoryAvail)>,
     remap_refused_targets: u64,
     remap_refused_attempts: u64,
@@ -3139,6 +3381,8 @@ impl LocalBudgetTracker {
             fallback_l0_bytes: 0,
             live_l0_bytes: 0,
             live_l0_resources: None,
+            small_tex_live_l0_bytes: 0,
+            small_tex_live_l0_resources: None,
             cached_host_mem: None,
             remap_refused_targets: 0,
             remap_refused_attempts: 0,
@@ -3631,6 +3875,30 @@ impl LocalBudgetTracker {
     #[cfg(test)]
     pub(super) const fn live_l0_bytes(&self) -> u64 {
         self.live_l0_bytes
+    }
+
+    /// Track a dedicated `small_tex` `CUSTOM(L0)` heap separately from `live_l0_bytes`.
+    pub(super) fn note_small_tex_l0(&mut self, key: usize, bytes: u64) {
+        if key == 0 || bytes == 0 {
+            return;
+        }
+        let map = self.small_tex_live_l0_resources.get_or_insert_with(std::collections::HashMap::new);
+        if let Some(prev) = map.insert(key, bytes) {
+            self.small_tex_live_l0_bytes = self.small_tex_live_l0_bytes.saturating_sub(prev);
+        }
+        self.small_tex_live_l0_bytes = self.small_tex_live_l0_bytes.saturating_add(bytes);
+    }
+
+    /// Release a tracked dedicated `small_tex` `CUSTOM(L0)` heap when reclaimed.
+    pub(super) fn release_small_tex_l0(&mut self, key: usize) -> u64 {
+        if key == 0 {
+            return 0;
+        }
+        let Some(prev) = self.small_tex_live_l0_resources.as_mut().and_then(|m| m.remove(&key)) else {
+            return 0;
+        };
+        self.small_tex_live_l0_bytes = self.small_tex_live_l0_bytes.saturating_sub(prev);
+        prev
     }
 
     /// Account for a non-failing internal `DEFAULT` allocation and return `(before, reason)` if
@@ -5427,6 +5695,35 @@ pub(in crate::hle::d3d12x) fn live_l0_bytes() -> u64 {
     LIVE_L0_BYTES.load(Ordering::Acquire)
 }
 
+/// Track a dedicated `small_tex` `CUSTOM(L0)` heap against `UCL_SMALL_TEX_L0_CAP_MB` without
+/// consuming `deferred`'s `UCL_LOCAL_SOFT_L0_CAP_MB` budget.
+pub(in crate::hle::d3d12x) fn track_small_tex_l0_resource(raw: usize, bytes: u64) {
+    if raw == 0 || bytes == 0 {
+        return;
+    }
+    let mut tracker = TRACKER.lock().unwrap();
+    tracker.note_small_tex_l0(raw, bytes);
+    SMALL_TEX_LIVE_L0_BYTES.store(tracker.small_tex_live_l0_bytes, Ordering::Release);
+}
+
+/// Untrack a dedicated `small_tex` `CUSTOM(L0)` heap on empty-heap retirement.
+pub(in crate::hle::d3d12x) fn untrack_small_tex_l0_resource(raw: usize) {
+    if raw == 0 || SMALL_TEX_LIVE_L0_BYTES.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut tracker = TRACKER.lock().unwrap();
+    if tracker.release_small_tex_l0(raw) > 0 {
+        SMALL_TEX_LIVE_L0_BYTES.store(tracker.small_tex_live_l0_bytes, Ordering::Release);
+    }
+}
+
+/// Total bytes currently held by dedicated `small_tex` `CUSTOM(L0)` heaps.
+#[inline]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(in crate::hle::d3d12x) fn small_tex_live_l0_bytes() -> u64 {
+    SMALL_TEX_LIVE_L0_BYTES.load(Ordering::Acquire)
+}
+
 /// Account for a non-failing internal `DEFAULT` allocation (e.g. split scratch, indirect command
 /// storage, two-pass UAV buffers) in `local_budget`'s optimistic local-usage cache and wake
 /// `ucl-local-reclaim` asynchronously if cached usage is now over ceiling.
@@ -6563,6 +6860,124 @@ mod over_budget_policy_tests {
         assert_eq!(l0_spill_bytes_total(), 84 * MB);
         let line3 = status_line(seg, None).expect("status line 3");
         assert!(line3.contains("l0_moved=84 MB (+20 MB)"), "got: {line3}");
+
+        reset_global_tracker_for_test();
+    }
+
+    #[test]
+    fn small_tex_l0_quota_is_independent_and_always_proactive_respects_guards() {
+        const MB: u64 = 1 << 20;
+        let _g = test_global_lock();
+        reset_global_tracker_for_test();
+        let _budget = set_test_budget(Some(5000 * MB), None);
+
+        assert_eq!(DEFAULT_SMALL_TEX_L0_CAP_MB, 384);
+        assert_eq!(parse_small_tex_l0_cap_mb(None), Some(384 * MB));
+        assert_eq!(parse_small_tex_l0_cap_mb(Some("")), Some(384 * MB));
+        assert_eq!(parse_small_tex_l0_cap_mb(Some("0")), None);
+        assert_eq!(parse_small_tex_l0_cap_mb(Some("256")), Some(256 * MB));
+        assert_eq!(parse_small_tex_l0_cap_mb(Some("bad")), Some(384 * MB));
+
+        {
+            let _cap = set_test_small_tex_l0_cap_bytes(Some(256 * MB));
+            assert_eq!(small_tex_l0_cap_bytes(), Some(256 * MB));
+        }
+
+        let healthy_host = Some(HostMemoryAvail {
+            avail_phys: 2048 * MB,
+            avail_commit: 8192 * MB,
+        });
+        let low_phys = Some(HostMemoryAvail {
+            avail_phys: 128 * MB,
+            avail_commit: 8192 * MB,
+        });
+
+        // Deferred soft-L0 cap being full (512 MiB) does NOT block dedicated small_tex L0 quota.
+        note_live_l0(0xD001, 512 * MB);
+        assert_eq!(live_l0_bytes(), 512 * MB);
+        assert_eq!(small_tex_live_l0_bytes(), 0);
+        assert!(should_allow_small_tex_l0_heap(
+            true,
+            false,
+            D3D12_RESOURCE_FLAG_NONE,
+            small_tex_live_l0_bytes(),
+            2 * MB,
+            Some(384 * MB),
+            true,
+            healthy_host,
+            Some(256 * MB),
+            Some(4096 * MB),
+        ));
+
+        // Dedicated 384 MiB cap rejects once full, and host/UMA/flag/residency guards all hold.
+        track_small_tex_l0_resource(0xA001, 384 * MB);
+        assert_eq!(small_tex_live_l0_bytes(), 384 * MB);
+        assert_eq!(live_l0_bytes(), 512 * MB);
+        assert!(!should_allow_small_tex_l0_heap(
+            true,
+            false,
+            D3D12_RESOURCE_FLAG_NONE,
+            small_tex_live_l0_bytes(),
+            2 * MB,
+            Some(384 * MB),
+            true,
+            healthy_host,
+            Some(256 * MB),
+            Some(4096 * MB),
+        ));
+        untrack_small_tex_l0_resource(0xA001);
+        assert_eq!(small_tex_live_l0_bytes(), 0);
+        assert!(!should_allow_small_tex_l0_heap(
+            true, false, D3D12_RESOURCE_FLAG_NONE, 0, 2 * MB, None, true, healthy_host, Some(256 * MB), Some(4096 * MB),
+        ));
+        assert!(!should_allow_small_tex_l0_heap(
+            true, true, D3D12_RESOURCE_FLAG_NONE, 0, 2 * MB, Some(384 * MB), true, healthy_host, Some(256 * MB), Some(4096 * MB),
+        ));
+        assert!(!should_allow_small_tex_l0_heap(
+            true, false, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, 0, 2 * MB, Some(384 * MB), true, healthy_host, Some(256 * MB), Some(4096 * MB),
+        ));
+        assert!(!should_allow_small_tex_l0_heap(
+            true, false, D3D12_RESOURCE_FLAG_NONE, 0, 2 * MB, Some(384 * MB), false, healthy_host, Some(256 * MB), Some(4096 * MB),
+        ));
+        assert!(!should_allow_small_tex_l0_heap(
+            true, false, D3D12_RESOURCE_FLAG_NONE, 0, 2 * MB, Some(384 * MB), true, low_phys, Some(256 * MB), Some(4096 * MB),
+        ));
+
+        // Always-proactive prefer_committed spills below soft_ceiling ONLY when all safety guards pass.
+        let low_usage = MemorySample {
+            local_usage: 2000 * MB,
+            local_os_budget: 5226 * MB,
+            non_local_usage: 512 * MB,
+            non_local_os_budget: 8192 * MB,
+        };
+        let cfg = BudgetConfig {
+            local_bytes: Some(4970 * MB),
+            ..BudgetConfig::default()
+        };
+        assert!(should_soft_spill_to_l0_proactive_always(
+            low_usage, 0, 16 * MB, cfg, true, false, false, D3D12_RESOURCE_FLAG_NONE,
+            0, Some(512 * MB), 0, healthy_host, Some(256 * MB), Some(4096 * MB), true,
+        ));
+        assert!(!should_soft_spill_to_l0_proactive_always(
+            low_usage, 0, 16 * MB, cfg, true, false, false, D3D12_RESOURCE_FLAG_NONE,
+            0, Some(512 * MB), 0, healthy_host, Some(256 * MB), Some(4096 * MB), false,
+        ), "strict host spill headroom gate must block always-proactive spill");
+        assert!(!should_soft_spill_to_l0_proactive_always(
+            low_usage, 0, 16 * MB, cfg, true, false, true, D3D12_RESOURCE_FLAG_NONE,
+            0, Some(512 * MB), 0, healthy_host, Some(256 * MB), Some(4096 * MB), true,
+        ), "buffers must never spill");
+        assert!(!should_soft_spill_to_l0_proactive_always(
+            low_usage, 0, 16 * MB, cfg, true, false, false, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            0, Some(512 * MB), 0, healthy_host, Some(256 * MB), Some(4096 * MB), true,
+        ), "UAV textures must never spill");
+        assert!(!should_soft_spill_to_l0_proactive_always(
+            low_usage, 0, 16 * MB, cfg, true, true, false, D3D12_RESOURCE_FLAG_NONE,
+            0, Some(512 * MB), 0, healthy_host, Some(256 * MB), Some(4096 * MB), true,
+        ), "UMA devices must never spill");
+        assert!(!should_soft_spill_to_l0_proactive_always(
+            low_usage, 0, 16 * MB, cfg, true, false, false, D3D12_RESOURCE_FLAG_NONE,
+            500 * MB, Some(512 * MB), 0, healthy_host, Some(256 * MB), Some(4096 * MB), true,
+        ), "soft-L0 cap must remain enforced");
 
         reset_global_tracker_for_test();
     }

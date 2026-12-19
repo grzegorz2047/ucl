@@ -1277,10 +1277,17 @@ pub(in crate::hle::d3d12x) unsafe fn materialize_deferred(placeholder_raw: usize
     let mut materialized_ranges: Option<Vec<(usize, usize)>> = None;
     let mut budget_refused_bind = false;
     let est = deferred_bytes.max(64 << 10);
+    let force_proactive_small_l0 =
+        prefer_committed && super::super::small_tex::is_always_proactive_l0_spill();
     let soft_l0_spill = !aliases_existing
         && local_budget::all_default_enabled()
         && local_budget::any_active()
-        && local_budget::prefer_soft_l0_for_cold_texture(dev, desc.Flags, est);
+        && local_budget::prefer_soft_l0_for_cold_texture_with_proactive(
+            dev,
+            desc.Flags,
+            est,
+            force_proactive_small_l0,
+        );
     if soft_l0_spill && local_budget::local_pressure_active() {
         local_budget::request_async_reclaim(dev, est, false);
     }

@@ -122,7 +122,7 @@ fn pool_stays_available_while_a_heap_is_being_created() {
         assert_eq!(units.take(UNITS), Some(0));
         *POOL.lock().unwrap() = Some(Pool {
             dev: DEVICE,
-            heaps: vec![Some(PoolHeap { heap: existing, units, is_l0: false })],
+            heaps: vec![Some(PoolHeap { heap: existing, units, bytes: HEAP_BYTES, is_l0: false })],
             free_slots: Vec::new(),
             live: HashMap::from([(RESOURCE, (0, 0, 1))]),
             units_live: 1,
@@ -246,9 +246,9 @@ fn pool_packs_fullest_partial_heap_first_and_reclaims_empty_heaps() {
     let mut pool = Pool {
         dev: 1,
         heaps: vec![
-            Some(PoolHeap { heap: dummy_heap(), units: u0, is_l0: false }),
-            Some(PoolHeap { heap: dummy_heap(), units: u1, is_l0: false }),
-            Some(PoolHeap { heap: dummy_heap(), units: u2, is_l0: false }),
+            Some(PoolHeap { heap: dummy_heap(), units: u0, bytes: HEAP_BYTES, is_l0: false }),
+            Some(PoolHeap { heap: dummy_heap(), units: u1, bytes: HEAP_BYTES, is_l0: false }),
+            Some(PoolHeap { heap: dummy_heap(), units: u2, bytes: HEAP_BYTES, is_l0: false }),
         ],
         free_slots: Vec::new(),
         live: HashMap::new(),
@@ -279,7 +279,7 @@ fn pool_packs_fullest_partial_heap_first_and_reclaims_empty_heaps() {
     assert_eq!(detached.len(), 1);
     assert_eq!(pool.heaps.iter().filter(|h| h.is_some()).count(), 2);
     // Slot 2 was freed and is reused on next push_heap without growing `heaps.len()`.
-    let reused_slot = pool.push_heap(detached.pop().unwrap(), Units::new(), false);
+    let reused_slot = pool.push_heap(detached.pop().unwrap(), Units::new(), HEAP_BYTES, false);
     assert_eq!(reused_slot, 2);
     assert_eq!(pool.heaps.len(), 3);
     // Drop dummy heap boxes cleanly via leaked pointers avoided only when real D3D12 COM objects are used.
@@ -398,7 +398,7 @@ fn small_tex_l0_pool_tier_separation_accounting_and_reclaim_untrack() {
 
     *POOL.lock().unwrap() = Some(Pool {
         dev: DEV,
-        heaps: vec![Some(PoolHeap { heap: l1_h, units: l1_u, is_l0: false })],
+        heaps: vec![Some(PoolHeap { heap: l1_h, units: l1_u, bytes: HEAP_BYTES, is_l0: false })],
         free_slots: Vec::new(),
         live: HashMap::new(),
         units_live: 4,
@@ -422,10 +422,11 @@ fn small_tex_l0_pool_tier_separation_accounting_and_reclaim_untrack() {
     assert_eq!((l0_idx, l0_first), (1, 0));
     assert_eq!(installed_l0, Some(l0_raw));
     assert_ne!(l0_raw, l1_raw);
-    super::super::vram::track_live_l0_resource(l0_raw, HEAP_BYTES);
+    super::super::vram::track_small_tex_l0_resource(l0_raw, HEAP_BYTES);
     assert_eq!(heap_bytes_for(DEV), HEAP_BYTES, "L0 heap must not inflate L1 Video heap bytes");
     assert_eq!(l0_heap_bytes_for(DEV), HEAP_BYTES);
-    assert_eq!(super::super::vram::live_l0_bytes(), HEAP_BYTES);
+    assert_eq!(super::super::vram::small_tex_live_l0_bytes(), HEAP_BYTES);
+    assert_eq!(super::super::vram::live_l0_bytes(), 0, "small_tex L0 heap must not consume deferred soft-L0 quota");
 
     // Subsequent pressure placement packs into the existing L0 heap (0 new heap allocs).
     let (reused_raw, reused_idx, reused_first, newly_made) = take_units_with_tier(
@@ -483,14 +484,38 @@ fn small_tex_l0_pool_tier_separation_accounting_and_reclaim_untrack() {
     assert_eq!(detached[0].bytes, 0, "L0 heap detachment must report 0 local VRAM bytes");
     assert_eq!(heap_bytes_for(DEV), HEAP_BYTES, "1 spare L1 heap kept");
     assert_eq!(l0_heap_bytes_for(DEV), 0);
-    assert_eq!(super::super::vram::live_l0_bytes(), 0, "detached L0 heap must untrack live_l0_bytes");
+    assert_eq!(super::super::vram::small_tex_live_l0_bytes(), 0, "detached L0 heap must untrack small_tex L0 quota");
+    assert_eq!(super::super::vram::live_l0_bytes(), 0);
 
-    // Restoring detached L0 heap on failed retirement re-tracks live_l0_bytes cleanly.
+    // Restoring detached L0 heap on failed retirement re-tracks small_tex L0 quota cleanly.
     restore_heaps(DEV, detached);
     assert_eq!(l0_heap_bytes_for(DEV), HEAP_BYTES);
-    assert_eq!(super::super::vram::live_l0_bytes(), HEAP_BYTES);
+    assert_eq!(super::super::vram::small_tex_live_l0_bytes(), HEAP_BYTES);
+    assert_eq!(super::super::vram::live_l0_bytes(), 0);
 
     let pool = POOL.lock().unwrap().take();
     std::mem::forget(pool);
     super::super::vram::reset_global_local_budget_for_test();
+}
+
+#[test]
+fn tight_vram_uses_2mib_small_tex_heaps_and_parses_always_proactive_mode() {
+    const GIB: u64 = 1 << 30;
+    assert_eq!(heap_bytes_for_vram(Some(5 * GIB)), TIGHT_VRAM_HEAP_BYTES);
+    assert_eq!(heap_bytes_for_vram(Some(6 * GIB)), TIGHT_VRAM_HEAP_BYTES);
+    assert_eq!(heap_bytes_for_vram(Some(8 * GIB)), HEAP_BYTES);
+    assert_eq!(heap_bytes_for_vram(None), HEAP_BYTES);
+    assert_eq!(heap_bytes_for_vram(Some(0)), HEAP_BYTES);
+
+    let mut tight = Units::new_with_bytes(TIGHT_VRAM_HEAP_BYTES);
+    assert_eq!(tight.used.len(), 512);
+    assert_eq!(tight.take(513), None);
+    assert_eq!(tight.take(512), Some(0));
+    assert_eq!(tight.take(1), None);
+
+    assert_eq!(parse_l0_spill_mode(Some("2")), SmallTexL0SpillMode::AlwaysProactive);
+    assert_eq!(parse_l0_spill_mode(Some("proactive")), SmallTexL0SpillMode::AlwaysProactive);
+    assert_eq!(parse_l0_spill_mode(Some("always")), SmallTexL0SpillMode::AlwaysProactive);
+    assert_eq!(parse_l0_spill_mode(Some("1")), SmallTexL0SpillMode::PressureOrProactive);
+    assert_eq!(parse_l0_spill_mode(Some("0")), SmallTexL0SpillMode::Off);
 }

@@ -89,10 +89,13 @@ pub(in crate::hle::d3d12x) use local_budget::{
     reclaim_open_epoch as local_budget_reclaim_open_epoch,
     record_hard_reclaim,
     reserve as reserve_local_budget,
+    small_tex_l0_heap_properties,
     sparse_reclaim_open_epoch as local_budget_sparse_reclaim_open_epoch,
     take_budget_refused_place,
     track_live_l0_resource,
+    track_small_tex_l0_resource,
     untrack_live_l0_resource,
+    untrack_small_tex_l0_resource,
 };
 #[cfg(test)]
 pub(in crate::hle::d3d12x) use local_budget::{
@@ -113,6 +116,7 @@ pub(in crate::hle::d3d12x) use local_budget::{
     set_test_local_pressure,
     set_test_vram_compact_enabled,
     set_test_poll_usage as set_test_local_poll_usage,
+    small_tex_live_l0_bytes,
     set_test_reclaim_hook as set_test_local_reclaim_hook,
     set_test_residency_budget,
     set_test_residency_poll_usage,
