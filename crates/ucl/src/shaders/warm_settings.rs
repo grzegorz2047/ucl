@@ -192,6 +192,7 @@ fn legacy_warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, std:
             "UCL_HUGE_PSO_CONCURRENCY" | "UCL_PSO_AHEAD" | "UCL_PSO_PRELOAD" |
             "UCL_SPARSE_SCAN_MASK" |
             "UCL_PREPARE_HISTORY_PRESENT" | "UCL_PREPARE_HISTORY_SECONDS" |
+            "UCL_PREPARE_HISTORY_SUBMIT_ORDER" |
             "UCL_PREPARE_GRAPHICS" | "UCL_PREPARE_ALL_LIVE" | "UCL_RUN_SECONDS" | "UCL_PRESS_AT" |
             "UCL_PRESS_AFTER_POLL" | "UCL_ACTIVITY" | "UCL_SKIP_BINK" | "UCL_FRAME_DUMP" |
             "UCL_FRAME_DUMP_FULL" | "UCL_PRESENT_ALLOW_TEARING" | "UCL_KEEP_DISPLAY_AWAKE" | "UCL_GPU_CULPRIT" | "UCL_DSTORAGE_LATE_PAGE_MS" | "UCL_DISPATCH_TILE_AXIS" |
@@ -652,6 +653,22 @@ fn history_tail_compact_preserves_warm_settings_and_migration() {
     for mode in ["0", "1"] {
         let mut vars = base.clone();
         vars.push(("UCL_COMPACT_HISTORY_PACK".into(), mode.into()));
+        assert_eq!(warm_settings(base.clone()), warm_settings(vars.clone()));
+        assert_eq!(legacy_warm_settings(base.clone()), legacy_warm_settings(vars));
+    }
+    let mut changed = base.clone();
+    changed[0].1 = "0".into();
+    assert_ne!(warm_settings(base.clone()), warm_settings(changed.clone()));
+    assert_ne!(legacy_warm_settings(base), legacy_warm_settings(changed));
+}
+
+#[cfg(all(test, feature = "t-core-host"))]
+#[test]
+fn submit_first_preserves_warm_settings_and_migration() {
+    let base = vec![(std::ffi::OsString::from("UCL_DIRECT_DXIL"), std::ffi::OsString::from("1"))];
+    for mode in ["", "0000000000000001", "0000000000000004,0000000000000002"] {
+        let mut vars = base.clone();
+        vars.push(("UCL_PREPARE_HISTORY_SUBMIT_ORDER".into(), mode.into()));
         assert_eq!(warm_settings(base.clone()), warm_settings(vars.clone()));
         assert_eq!(legacy_warm_settings(base.clone()), legacy_warm_settings(vars));
     }
