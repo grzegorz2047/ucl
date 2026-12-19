@@ -65,9 +65,9 @@ pub(super) const TIGHT_VRAM_EVICT_IDLE_SECS: u64 = 20;
 pub(super) const TIGHT_VRAM_EVICT_NEVER_USED_SECS: u64 = 30;
 pub(super) const TIGHT_VRAM_MIN_UNUSED_FRAMES: u64 = 120;
 pub(super) const TIGHT_VRAM_MIN_RESIDENT_SECS: u64 = 20;
-/// Local VRAM utilization ratio (`90%`) at or above which `UCL_PSO_TIGHT_VRAM_EVICT=1` bypasses
+/// Local VRAM utilization ratio (`75%`) at or above which `UCL_PSO_TIGHT_VRAM_EVICT=1` bypasses
 /// `min_never_used_secs` so preloaded unused pipelines can reclaim shader heap memory promptly.
-pub(super) const TIGHT_VRAM_NEVER_USED_BYPASS_BP: u16 = 9_000;
+pub(super) const TIGHT_VRAM_NEVER_USED_BYPASS_BP: u16 = 7_500;
 /// Number of advancing presents required after a stalled period before wall-clock eviction may
 /// resume (outside a critical host-memory emergency or tight-VRAM over-budget stall override).
 pub(super) const STALL_RECOVERY_GRACE_FRAMES: u64 = DEFAULT_WALL_CLOCK_MIN_IDLE_FRAMES;
@@ -117,7 +117,7 @@ pub(super) fn tight_vram_evict_enabled() -> bool {
 }
 
 /// True when `tight_vram_evict` is enabled and adapter-local VRAM is under pressure
-/// (`sample.usage >= 90%` of `sample.budget` OR `hard_reclaim_active`), bypassing
+/// (`sample.usage >= 75%` of `sample.budget` OR `hard_reclaim_active`), bypassing
 /// `min_never_used_secs` so idle preloaded pipelines can be evicted early.
 pub(super) fn is_tight_vram_never_used_bypass(
     tight_vram_evict: bool,
@@ -1270,9 +1270,10 @@ mod tight_vram_tests {
 
     #[test]
     fn tight_vram_evict_opt_in_bypasses_never_used_grace_and_enables_stall_wall_clock_eviction() {
-        // 1. Threshold checks for local >= 90% / hard_reclaim and local > local_budget.
-        assert!(!is_tight_vram_never_used_bypass(true, Some(vram_sample(1, 89, 100)), false));
-        assert!(is_tight_vram_never_used_bypass(true, Some(vram_sample(1, 90, 100)), false));
+        // 1. Threshold checks for local >= 75% / hard_reclaim and local > local_budget.
+        assert_eq!(TIGHT_VRAM_NEVER_USED_BYPASS_BP, 7_500);
+        assert!(!is_tight_vram_never_used_bypass(true, Some(vram_sample(1, 74, 100)), false));
+        assert!(is_tight_vram_never_used_bypass(true, Some(vram_sample(1, 75, 100)), false));
         assert!(is_tight_vram_never_used_bypass(true, Some(vram_sample(1, 70, 100)), true));
         assert!(!is_tight_vram_stall_evict_emergency(true, Some(vram_sample(1, 100, 100)), false));
         assert!(is_tight_vram_stall_evict_emergency(true, Some(vram_sample(1, 101, 100)), false));
@@ -1444,7 +1445,7 @@ mod tight_vram_tests {
             );
             assert_eq!(obs.mode, PressureMode::Evicting);
             if tight_on {
-                assert_eq!(obs.evicted, 1, "local >= 90% must bypass min_never_used_secs when tight_vram_evict=1");
+                assert_eq!(obs.evicted, 1, "local >= 75% must bypass min_never_used_secs when tight_vram_evict=1");
                 assert_eq!(det.len(), 1);
             } else {
                 assert_eq!(obs.evicted, 0, "default-OFF must keep min_never_used_secs intact at local 90%");
@@ -1465,5 +1466,48 @@ mod tight_vram_tests {
             drop(recipe);
             assert_eq!(native.refs.load(Ordering::Relaxed), 0);
         }
+    }
+
+    #[test]
+    fn restored_once_applies_sticky_retention_except_during_stalled_emergency() {
+        let base_limits = EvictionSelectionLimits {
+            max_scan: 16,
+            max_select: 4,
+            min_unused_frames: TIGHT_VRAM_MIN_UNUSED_FRAMES,
+            min_resident_frames: 60,
+        };
+        let base_clock = EvictionClockPolicy {
+            min_unused_secs: TIGHT_VRAM_EVICT_IDLE_SECS,
+            min_unused_floor_frames: DEFAULT_WALL_CLOCK_MIN_IDLE_FRAMES,
+            min_resident_secs: TIGHT_VRAM_MIN_RESIDENT_SECS,
+            skip_pinned: true,
+            min_never_used_secs: TIGHT_VRAM_EVICT_NEVER_USED_SECS,
+            bypass_never_used_grace: true,
+            allow_stalled_wall_clock_emergency: false,
+            stall_exclusions: StallExclusionWindow::default(),
+        };
+        let (unchanged_limits, unchanged_clock) =
+            effective_limits_and_clock_for_restored(false, base_limits, base_clock);
+        assert_eq!(unchanged_limits.min_unused_frames, TIGHT_VRAM_MIN_UNUSED_FRAMES);
+        assert_eq!(unchanged_clock.min_unused_secs, TIGHT_VRAM_EVICT_IDLE_SECS);
+
+        let (sticky_limits, sticky_clock) =
+            effective_limits_and_clock_for_restored(true, base_limits, base_clock);
+        assert_eq!(sticky_limits.min_unused_frames, RESTORED_STICKY_UNUSED_FRAMES);
+        assert_eq!(sticky_clock.min_unused_secs, RESTORED_STICKY_UNUSED_SECS);
+        // Age below sticky window is deferred; at/above sticky window is eligible.
+        assert!(!candidate_is_old_enough(
+            1_000, 1_000, 500, 100, 900, 100, false, sticky_limits, sticky_clock
+        ));
+        assert!(candidate_is_old_enough(
+            1_000, 1_000, 400, 100, 880, 100, false, sticky_limits, sticky_clock
+        ));
+
+        let mut emergency_clock = base_clock;
+        emergency_clock.allow_stalled_wall_clock_emergency = true;
+        let (em_limits, em_clock) =
+            effective_limits_and_clock_for_restored(true, base_limits, emergency_clock);
+        assert_eq!(em_limits.min_unused_frames, TIGHT_VRAM_MIN_UNUSED_FRAMES);
+        assert_eq!(em_clock.min_unused_secs, TIGHT_VRAM_EVICT_IDLE_SECS);
     }
 }

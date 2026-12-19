@@ -405,6 +405,9 @@ struct Build {
     completed_secs: AtomicU64,
     /// Monotonic uptime seconds when the current eviction detached `real` (0 = not evicted).
     evicted_at_secs: AtomicU64,
+    /// True after a previously evicted pipeline published a rebuild, keeping a sticky retention
+    /// window so alternating scenes do not repeatedly evict and rehydrate it.
+    restored_once: AtomicBool,
     /// True once a `PipelineKind::Graphics` build completed as an ordinary translated non-two-pass
     /// graphics pipeline whose draws always rebind via `bind_abi_resolved`.
     evictable_graphics: AtomicBool,
@@ -1229,6 +1232,7 @@ impl Build {
             last_use_secs: AtomicU64::new(pressure_clock_secs()),
             completed_secs: AtomicU64::new(0),
             evicted_at_secs: AtomicU64::new(0),
+            restored_once: AtomicBool::new(false),
             evictable_graphics: AtomicBool::new(false),
             eviction_timestamp_access: AtomicUsize::new(0),
             candidate_queued: AtomicBool::new(false),
@@ -2092,6 +2096,9 @@ fn rebuild_reserved_pinned(
             build.last_use_frame.fetch_max(now_frame, Ordering::Relaxed);
             build.last_use_secs.fetch_max(now_secs, Ordering::Relaxed);
             build.evicted_at_secs.store(0, Ordering::Relaxed);
+            if published.is_some() {
+                build.restored_once.store(true, Ordering::Release);
+            }
             RebuildResult::Published { generation: generation.id() }
         }
     };

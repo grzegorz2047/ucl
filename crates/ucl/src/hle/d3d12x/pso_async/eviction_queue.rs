@@ -475,6 +475,25 @@ pub(super) fn partition_eviction_candidates(
     )
 }
 
+/// Sticky retention floor applied once a previously evicted pipeline has been restored,
+/// preventing repeated evict -> rehydrate compile thrashing in alternating scenes.
+pub(super) const RESTORED_STICKY_UNUSED_FRAMES: u64 = 600;
+pub(super) const RESTORED_STICKY_UNUSED_SECS: u64 = 120;
+
+pub(super) fn effective_limits_and_clock_for_restored(
+    restored_once: bool,
+    mut limits: EvictionSelectionLimits,
+    mut clock: EvictionClockPolicy,
+) -> (EvictionSelectionLimits, EvictionClockPolicy) {
+    if restored_once && !clock.allow_stalled_wall_clock_emergency {
+        limits.min_unused_frames = limits.min_unused_frames.max(RESTORED_STICKY_UNUSED_FRAMES);
+        if clock.min_unused_secs > 0 {
+            clock.min_unused_secs = clock.min_unused_secs.max(RESTORED_STICKY_UNUSED_SECS);
+        }
+    }
+    (limits, clock)
+}
+
 pub(super) fn partition_eviction_candidates_with_clock(
     candidates: Vec<EvictionCandidate>,
     now: u64,
@@ -509,8 +528,13 @@ pub(super) fn partition_eviction_candidates_with_clock(
                 clock.stall_exclusions.active_age_secs(now_secs, completed_s),
             )
         };
+        let (eff_limits, eff_clock) = effective_limits_and_clock_for_restored(
+            candidate.build.restored_once.load(Ordering::Acquire),
+            limits,
+            clock,
+        );
         if candidate_is_old_enough(
-            now, now_secs, last_use, completed, last_use_s, completed_s, never_used, limits, clock,
+            now, now_secs, last_use, completed, last_use_s, completed_s, never_used, eff_limits, eff_clock,
         ) {
             ranked.push((
                 never_used,

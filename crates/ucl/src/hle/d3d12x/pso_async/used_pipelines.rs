@@ -290,7 +290,7 @@ pub(super) fn log_preload_memory_snapshot(stage: &str, built: usize) {
 pub(super) const WINDOWS_PRELOAD_CAP: usize = 2048;
 /// Scaled Windows preload cap on `<= 6 GiB` GPUs when `UCL_PSO_TIGHT_VRAM_EVICT=1` (opt-in default
 /// OFF) and `UCL_PSO_PRELOAD_CAP` is not explicitly configured.
-pub(super) const TIGHT_VRAM_WINDOWS_PRELOAD_CAP: usize = 768;
+pub(super) const TIGHT_VRAM_WINDOWS_PRELOAD_CAP: usize = 256;
 /// Dedicated/local VRAM threshold (`<= 6 GiB`) at or below which tight-VRAM preload scaling applies.
 pub(super) const TIGHT_VRAM_PRELOAD_BYTES: u64 = 6 << 30;
 
@@ -877,15 +877,16 @@ mod tests {
     }
 
     #[test]
-    fn tight_vram_evict_scales_windows_preload_cap_to_768_on_6gib_gpus_without_overriding_explicit_cap() {
+    fn tight_vram_evict_scales_windows_preload_cap_to_256_on_6gib_gpus_without_overriding_explicit_cap() {
         const GIB: u64 = 1 << 30;
         const MIB: u64 = 1 << 20;
 
+        assert_eq!(TIGHT_VRAM_WINDOWS_PRELOAD_CAP, 256);
         // Default OFF (`tight_vram_evict = false`): always preserves 2048 even on <= 6 GiB GPUs.
         assert_eq!(preload_cap_for_vram(None, false, false, Some(6 * GIB)), WINDOWS_PRELOAD_CAP);
         assert_eq!(preload_cap_for_vram(None, false, false, Some(5_226 * MIB)), WINDOWS_PRELOAD_CAP);
 
-        // Opt-in ON (`tight_vram_evict = true`): scales to 768 on <= 6 GiB GPUs, keeps 2048 on > 6 GiB.
+        // Opt-in ON (`tight_vram_evict = true`): scales to 256 on <= 6 GiB GPUs, keeps 2048 on > 6 GiB.
         assert_eq!(
             preload_cap_for_vram(None, false, true, Some(6 * GIB)),
             TIGHT_VRAM_WINDOWS_PRELOAD_CAP
