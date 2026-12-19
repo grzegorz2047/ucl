@@ -4,6 +4,62 @@ use super::*;
 const K64: usize = 0x1_0000;
 const MIB: usize = 1 << 20;
 
+#[test]
+fn note_use_epoch_survives_pending_to_superseded_without_a_gap() {
+    let mut r = Registry::default();
+    let now = Instant::now();
+    let args = Backing::Pages(3);
+    r.place(1, K64, (K64, 3 * K64), args, Kind::Target, Desc::default(), now, false, true);
+    assert!(r.mark_remap_pending(1, 7));
+    let old_count = r.superseded_count;
+    let before = first_note_use_epoch(old_count, r.min_pending_epoch());
+    assert_eq!(before, 8);
+    r.place(2, 2 * K64, (2 * K64, 4 * K64), args, Kind::Target, Desc::default(), now, false, true);
+    // The old two-load gate could read old_count then the new pending count.
+    assert_eq!((old_count, r.pending_by_epoch.len()), (0, 0));
+    let after = first_note_use_epoch(r.superseded_count, r.min_pending_epoch());
+    assert_eq!(after, 0);
+    assert!(r.unmapped_keys.contains(&1));
+    assert!(r.use_again_checked(1, 8).is_some());
+    assert_eq!(first_note_use_epoch(0, u64::MAX), u64::MAX);
+}
+
+#[test]
+fn overflow_filter_coverage_publication_and_bounds() {
+    let f = UnmappedFilter::new();
+    let seq = AtomicU64::new(2);
+    let len = AtomicUsize::new(0);
+    for n in [UNMAPPED_SNAP_CAP + 1, 512, 2048, FILTER_LIMIT] {
+        let mut keys: HashSet<_> = (0..n).map(|k| k * K64).collect();
+        keys.insert(usize::MAX);
+        keys.remove(&0);
+        len.store(n, Ordering::Relaxed);
+        f.publish(&keys);
+        let absent = |key, start| f.absent(key, start, &seq, &len);
+        for &key in &keys {
+            assert!(!absent(key, 2));
+        }
+        let miss = (1..K64).find(|&k| absent(k, 2)).unwrap();
+        assert!(!absent(miss, 1));
+        assert!(!absent(miss, 0));
+        seq.store(3, Ordering::Release);
+        assert!(!absent(miss, 2));
+        keys.remove(&usize::MAX);
+        keys.insert(miss);
+        f.publish(&keys);
+        seq.store(4, Ordering::Release);
+        for &key in &keys {
+            assert!(!absent(key, 4));
+        }
+        let other = (1..K64).find(|&k| absent(k, 4)).unwrap();
+        for unsupported in [0, UNMAPPED_SNAP_CAP, FILTER_LIMIT + 1] {
+            len.store(unsupported, Ordering::Relaxed);
+            assert!(!absent(other, 4));
+        }
+        seq.store(2, Ordering::Release);
+    }
+}
+
 /// A placement looked at, not retiring: (its sequence number, its cases).
 fn place(r: &mut Registry, res: usize, va: usize, pages: (usize, usize), kind: Kind) -> (u64, Vec<Case>) {
     on(r, res, va, pages, Backing::Pages(1), kind)
@@ -732,4 +788,126 @@ fn map_again_and_settle_drop_returned_resources_after_unlocking_registry() {
     assert!(!is_live(cancelled_res));
     assert!(!is_live(deferred_real_res));
     assert!(!is_live(target));
+}
+
+#[test]
+fn unmapped_snapshot_fast_rejects_non_superseded_without_lock_and_fails_closed_on_overflow() {
+    let _vram_guard = crate::hle::d3d12x::vram::VRAM_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
+    let mut keys = Vec::new();
+    let victim = 0x5EED_0003_0001usize;
+    let pending = 0x5EED_0003_0003usize;
+    let unrelated = 0x5EED_0003_0005usize;
+    let cover = 0x5EED_0003_0007usize;
+    keys.extend([victim, pending, unrelated, cover]);
+
+    let va = 0x7F_0000_0000usize;
+    let backing = Backing::Pages(0x5EED_0003);
+    let _cleanup = RegistryCleanup(keys.clone());
+    let epoch_before = crate::hle::d3d12x::vram::local_budget_reclaim_open_epoch();
+
+    {
+        let mut g = REGISTRY.lock().unwrap();
+        let r = g.get_or_insert_with(Registry::default);
+        let now = Instant::now();
+        r.place(victim, va, (va, va + 2 * MIB), backing, Kind::Target, Desc::default(), now, false, true);
+        let out = r.place(
+            cover,
+            va + MIB,
+            (va + MIB, va + 3 * MIB),
+            backing,
+            Kind::Target,
+            Desc::default(),
+            now,
+            false,
+            true,
+        );
+        assert_eq!(out.victims, vec![victim]);
+        r.place(
+            pending,
+            va + 8 * MIB,
+            (va + 8 * MIB, va + 9 * MIB),
+            backing,
+            Kind::Target,
+            Desc::default(),
+            now,
+            false,
+            true,
+        );
+        assert!(r.mark_remap_pending(pending, epoch_before));
+        r.place(
+            unrelated,
+            va + 16 * MIB,
+            (va + 16 * MIB, va + 17 * MIB),
+            backing,
+            Kind::Target,
+            Desc::default(),
+            now,
+            false,
+            true,
+        );
+        publish_counts(r, false);
+
+        // Hold `REGISTRY` on this thread while calling `note_use(unrelated)`: if the fast-reject
+        // did NOT bypass `REGISTRY.lock()`, this call would immediately self-deadlock.
+        let (fast_0, locks_0, _, _) = note_use_stats_snapshot();
+        note_use(unrelated);
+        let (fast_1, locks_1, _, _) = note_use_stats_snapshot();
+        assert_eq!(fast_1, fast_0 + 1, "unrelated resource must fast-reject");
+        assert_eq!(locks_1, locks_0, "fast-reject must not acquire REGISTRY.lock()");
+
+        // Both superseded and pending-remap targets MUST remain visible (not fast-rejected).
+        assert!(!unmapped_snap_definitely_absent(victim));
+        assert!(!unmapped_snap_definitely_absent(pending));
+        assert!(unmapped_snap_definitely_absent(unrelated));
+
+        // Simulate `local_reclaim` advancing epoch + remapping `victim` and `pending`.
+        let next_ep = epoch_before.saturating_add(1);
+        assert!(r.use_again_checked(victim, next_ep).is_some());
+        assert!(r.use_again_checked(pending, next_ep).is_some());
+        publish_counts(r, false);
+        assert!(unmapped_snap_definitely_absent(victim));
+        assert!(unmapped_snap_definitely_absent(pending));
+    }
+
+    // The exact snapshot alone fails closed for ALL overflow keys. The overflow
+    // filter may skip only unrelated keys, so key #65 still remaps via use_again_checked.
+    let mut overflow_keys = Vec::with_capacity(65);
+    let mut covers = Vec::with_capacity(65);
+    {
+        let mut g = REGISTRY.lock().unwrap();
+        let r = g.get_or_insert_with(Registry::default);
+        let now = Instant::now();
+        for i in 0..65usize {
+            let k = 0x5EED_0004_0000usize + i * 4 + 1;
+            let c = 0x5EED_0004_0000usize + i * 4 + 3;
+            let base = va + ((32 + i * 4) * MIB);
+            r.place(k, base, (base, base + 2 * MIB), backing, Kind::Target, Desc::default(), now, false, true);
+            let out = r.place(c, base + MIB, (base + MIB, base + 3 * MIB), backing, Kind::Target, Desc::default(), now, false, true);
+            assert!(out.victims.contains(&k));
+            overflow_keys.push(k);
+            covers.push(c);
+        }
+        publish_counts(r, false);
+        assert!(overflow_keys.iter().all(|&key| !overflow_definitely_absent(key)));
+        assert!((1..K64).any(overflow_definitely_absent));
+        let (_, _, _, ovf_before) = note_use_stats_snapshot();
+        assert!(!unmapped_snap_definitely_absent(unrelated), "overflow > 64 must fail closed to REGISTRY.lock()");
+        let (_, _, _, ovf_after) = note_use_stats_snapshot();
+        assert!(ovf_after > ovf_before, "overflow check must increment NOTE_USE_OVERFLOWS");
+        assert!(!unmapped_snap_definitely_absent(overflow_keys[64]), "key #65 must not be fast-rejected");
+        assert!(r.use_again_checked(overflow_keys[64], u64::MAX).is_some(), "key #65 must still remap cleanly");
+
+        // Drain back down to <= 64 unmapped keys restores lock-free fast-reject.
+        for (&k, &c) in overflow_keys.iter().zip(covers.iter()) {
+            let _ = r.release(k);
+            let _ = r.remove(k);
+            let _ = r.release(c);
+            let _ = r.remove(c);
+        }
+        publish_counts(r, false);
+        assert!(unmapped_snap_definitely_absent(unrelated), "fast-reject resumes once unmapped <= 64");
+    }
 }
