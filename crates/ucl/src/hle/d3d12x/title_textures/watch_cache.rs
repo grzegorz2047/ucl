@@ -1,6 +1,10 @@
 //! The write-watched ranges of the textures, kept between submits.
 use super::*;
 
+mod reuse;
+#[cfg(all(test, feature = "t-d3d12x-sparse"))]
+mod reuse_tests;
+
 /// What the watched ranges are made of, as independent generations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct WatchKey {
@@ -47,6 +51,8 @@ pub(super) struct WatchCache {
     ranges: Option<(WatchKey, Arc<Vec<(usize, usize)>>, Arc<Vec<(usize, usize)>>, bool)>,
     tex: Option<(u64, Arc<TexWatchPart>)>,
     mirror: Option<((u64, u64), Arc<MirrorWatchPart>)>,
+    // Published with mirror, not with the independently advanced tex slot.
+    mirror_source: Option<Arc<TexWatchPart>>,
     sparse: Option<(u64, Arc<SparseWatchPart>)>,
     res: Option<(u64, Arc<Vec<(usize, usize)>>)>,
 }
@@ -55,6 +61,7 @@ struct WatchCacheLookup {
     hit: Option<(Arc<Vec<(usize, usize)>>, Arc<Vec<(usize, usize)>>)>,
     tex: Option<Arc<TexWatchPart>>,
     mirror: Option<Arc<MirrorWatchPart>>,
+    candidate: Option<reuse::Candidate>,
     sparse: Option<Arc<SparseWatchPart>>,
     res: Option<Arc<Vec<(usize, usize)>>>,
 }
@@ -65,18 +72,20 @@ impl WatchCache {
             ranges: None,
             tex: None,
             mirror: None,
+            mirror_source: None,
             sparse: None,
             res: None,
         }
     }
 
-    fn lookup(&self, key: WatchKey, exact_diag: bool) -> WatchCacheLookup {
+    fn lookup(&self, key: WatchKey, exact_diag: bool, active: bool) -> WatchCacheLookup {
         if let Some((k, ref ranges, ref call_ranges, exact_measured)) = self.ranges {
             if k == key && (!exact_diag || exact_measured) {
                 return WatchCacheLookup {
                     hit: Some((Arc::clone(ranges), Arc::clone(call_ranges))),
                     tex: None,
                     mirror: None,
+                    candidate: None,
                     sparse: None,
                     res: None,
                 };
@@ -90,6 +99,14 @@ impl WatchCache {
                 .as_ref()
                 .filter(|(g, _)| *g == (key.tex_gen, key.mirror_gen))
                 .map(|(_, p)| Arc::clone(p)),
+            candidate: match (&self.mirror, &self.mirror_source) {
+                (Some(((tg, mg), old)), Some(source))
+                    if active && *tg < key.tex_gen && *mg == key.mirror_gen =>
+                {
+                    Some((Arc::clone(source), Arc::clone(old)))
+                }
+                _ => None,
+            },
             sparse: self.sparse.as_ref().filter(|(g, _)| *g == key.sparse_gen).map(|(_, p)| Arc::clone(p)),
             res: self.res.as_ref().filter(|(g, _)| *g == key.res_gen).map(|(_, p)| Arc::clone(p)),
         }
@@ -106,12 +123,17 @@ impl WatchCache {
         computed: Vec<(usize, usize)>,
         coalesced: Vec<(usize, usize)>,
         exact_measured: bool,
+        active: bool,
     ) -> (Arc<Vec<(usize, usize)>>, Arc<Vec<(usize, usize)>>, bool) {
+        let publish_mirror = self.mirror.as_ref().is_none_or(|(g, _)| {
+            *g < (key.tex_gen, key.mirror_gen) && (!active || g.1 <= key.mirror_gen)
+        });
+        if publish_mirror {
+            self.mirror_source = active.then(|| Arc::clone(&tex));
+            self.mirror = Some(((key.tex_gen, key.mirror_gen), mirror));
+        }
         if self.tex.as_ref().is_none_or(|(g, _)| *g < key.tex_gen) {
             self.tex = Some((key.tex_gen, tex));
-        }
-        if self.mirror.as_ref().is_none_or(|(g, _)| *g < (key.tex_gen, key.mirror_gen)) {
-            self.mirror = Some(((key.tex_gen, key.mirror_gen), mirror));
         }
         if self.sparse.as_ref().is_none_or(|(g, _)| *g < key.sparse_gen) {
             self.sparse = Some((key.sparse_gen, sparse));
@@ -266,8 +288,9 @@ const _: () = assert!(SRC_COARSE_SHIFT == crate::hle::kernelx::mirrors::WATCH_BL
 /// `(exact_gap_ranges, call_ranges, Some(plan_update))` when the cache stores the rebuild, or
 /// `(exact_gap_ranges, call_ranges, None)` on hit or stale rebuild.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn resolve_watch_ranges_with_coalesce(
+fn resolve_watch_ranges_with_coalesce(
     cache: &Mutex<WatchCache>,
+    reuse_policy: reuse::Policy<'_>,
     key: WatchKey,
     exact_diag: bool,
     coalesce_gap: usize,
@@ -277,15 +300,15 @@ pub(super) fn resolve_watch_ranges_with_coalesce(
     fetch_mirror: impl FnOnce(&[usize], usize) -> MirrorWatchPart,
     fetch_sparse: impl FnOnce() -> SparseWatchPart,
 ) -> (Arc<Vec<(usize, usize)>>, Arc<Vec<(usize, usize)>>, Option<WatchPlanUpdate>) {
-    let cached = cache.lock().unwrap().lookup(key, exact_diag);
+    let begin = reuse_policy.meter.map(|_| std::time::Instant::now());
+    let cached = cache.lock().unwrap().lookup(key, exact_diag, reuse_policy.active());
     if let Some((ranges, call_ranges)) = cached.hit {
+        reuse_policy.finish(begin, true);
         return (ranges, call_ranges, None);
     }
     let res = cached.res.unwrap_or_else(|| Arc::new(fetch_res()));
     let tex = cached.tex.unwrap_or_else(|| Arc::new(fetch_tex()));
-    let mirror = cached
-        .mirror
-        .unwrap_or_else(|| Arc::new(fetch_mirror(&tex.mirror_gpu_blocks, tex.view_block_count)));
+    let mirror = reuse_policy.resolve(key, &tex, cached.mirror, cached.candidate, fetch_mirror);
     let sparse = cached.sparse.unwrap_or_else(|| Arc::new(fetch_sparse()));
 
     let mut regions = uma_regions();
@@ -315,7 +338,10 @@ pub(super) fn resolve_watch_ranges_with_coalesce(
         mirror_bytes: mirror.bytes,
         mirror_all_bytes: mirror.all_bytes,
     };
-    let (arc, call_arc, stored) = cache.lock().unwrap().store(key, tex, mirror, sparse, res, computed, coalesced, exact_diag);
+    let (arc, call_arc, stored) = cache.lock().unwrap().store(
+        key, tex, mirror, sparse, res, computed, coalesced, exact_diag, reuse_policy.active(),
+    );
+    reuse_policy.finish(begin, false);
     (arc, call_arc, stored.then_some(plan))
 }
 
@@ -335,6 +361,7 @@ pub(super) fn resolve_watch_ranges(
 ) -> (Arc<Vec<(usize, usize)>>, Option<WatchPlanUpdate>) {
     let (ranges, _, plan) = resolve_watch_ranges_with_coalesce(
         cache,
+        reuse::Policy::off(),
         key,
         exact_diag,
         0,
@@ -365,6 +392,7 @@ pub(super) fn cached_watch_ranges(u: &crate::gpu::uma::Uma, measure: bool) -> (A
     let exact_diag = measure && next_watch_trace_logs();
     let (ranges, call_ranges, plan) = resolve_watch_ranges_with_coalesce(
         &WATCH_CACHE,
+        reuse::configured(),
         key,
         exact_diag,
         watch_coalesce_gap(),
