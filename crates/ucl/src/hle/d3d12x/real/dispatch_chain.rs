@@ -274,7 +274,9 @@ pub(crate) fn log_counts() {
     log_indirect_stats();
 }
 
-const INDIRECT_STATS_WORDS: usize = 24;
+mod axes;
+// Keep all original counters at their old offsets. The real UAV remains 256 bytes.
+const INDIRECT_STATS_WORDS: usize = 32;
 const INDIRECT_STATS_BUFFER_BYTES: u64 = 256;
 const _: () = assert!(INDIRECT_STATS_WORDS * 4 <= INDIRECT_STATS_BUFFER_BYTES as usize);
 
@@ -473,6 +475,7 @@ fn log_indirect_stats() {
         return;
     }
     crate::xlog_info!("{}", stats.format_line(indirect_rounds()));
+    crate::xlog_info!("{}", axes::format(&raw));
 }
 
 /// The scratch a dispatch uses at once, `UCL_SPLIT_SCRATCH_MB` (256): more groups than fit run in

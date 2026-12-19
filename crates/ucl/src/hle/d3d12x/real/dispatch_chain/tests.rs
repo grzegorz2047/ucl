@@ -3484,7 +3484,7 @@ fn r1_whole_tail_matches_unsplit_whole_on_gpu() {
     let out2 = read_u32s(&rb2, input2.len());
     let out3 = read_u32s(&rb3, input3.len());
     let stats_vec = read_u32s(&stats_rb, INDIRECT_STATS_WORDS);
-    let stats_raw: [u32; INDIRECT_STATS_WORDS] = stats_vec.try_into().expect("24 stats words");
+    let stats_raw: [u32; INDIRECT_STATS_WORDS] = stats_vec.try_into().expect("32 stats words");
     let cmds_tail = read_u32s(&cmds_rb, 6);
 
     drop(fence_guard);
@@ -3497,6 +3497,7 @@ fn r1_whole_tail_matches_unsplit_whole_on_gpu() {
     let stats = IndirectStats::decode(&stats_raw);
     assert_eq!(stats.calls, 3, "3 stats-enabled count-buffer slicer dispatches");
     assert_eq!(stats.zero_grid, 1, "active=0 must increment zero_grid");
+    assert_eq!(&stats_raw[24..], &[2, 1, 0, 0, 0, 0, 0, 0], "normal and overflow grids both have no zero axes");
     assert_eq!(stats.overflow_whole, 1, "active=3 must route to overflow_whole");
     assert_eq!(stats.overflow_dropped, 0, "ready whole must never drop overflow");
     assert_eq!(stats.max_needed, 3, "48 groups / 16 per round = 3 rounds needed");

@@ -115,6 +115,37 @@ fn slabs_cover_a_dispatch_once_within_their_size() {
 }
 
 #[test]
+fn split_axes_preserve_single_input_load_and_commands_in_both_slicers() {
+    for (plain, stats) in [
+        (super::INDIRECT_SLICER, super::INDIRECT_SLICER_STATS),
+        (
+            super::INDIRECT_SLICER_COUNT,
+            super::INDIRECT_SLICER_COUNT_STATS,
+        ),
+    ] {
+        for src in [plain, stats] {
+            assert_eq!(src.matches("args.Load").count(), 1);
+            assert!(src.contains("uint3 g = min(args.Load3(0), 65535);"));
+        }
+        let writes = |src: &str| {
+            src.lines()
+                .filter(|l| l.contains("cmds.Store"))
+                .collect::<String>()
+        };
+        assert_eq!(writes(plain), writes(stats));
+        assert!(!plain.contains("zero_mask"));
+        assert!(!plain.contains("stats."));
+        let probe = "stats.InterlockedAdd(96u + zero_mask * 4u, 1u, prev);";
+        assert_eq!(stats.matches(probe).count(), 1);
+        assert!(stats.find(probe).unwrap() > stats.rfind("cmds.Store").unwrap());
+        for (axis, bit) in [('x', 1), ('y', 2), ('z', 4)] {
+            let selector = format!("(g.{axis} == 0u ? {bit}u : 0u)");
+            assert!(stats.contains(selector.as_str()));
+        }
+    }
+}
+
+#[test]
 fn indirect_slicer_stats_hlsl_compiles_to_valid_dxil() {
     for src in [
         super::INDIRECT_SLICER,
