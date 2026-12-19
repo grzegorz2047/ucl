@@ -181,6 +181,10 @@ fn legacy_warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, std:
         if matches!(name.as_str(),
             "UCL_HOST" | "UCL_DATA_ROOT" | "UCL_ADAPTER" | "UCL_DXIL_CACHE" | "UCL_UMA_MB" |
             "UCL_PRECOMPILE_PARENT" | "UCL_PREPARATION_PARENT" | "UCL_PREPARATION_MENU" |
+            "UCL_BUFFER_UAV_DELTA" | "UCL_BUFFER_UAV_TRACE" |
+            "UCL_BUFFER_TITLE_WIDTH" | "UCL_BUFFER_TITLE_TRACE" |
+            "UCL_BUFFER_SRV_DELTA" | "UCL_BUFFER_NATIVE_TRACE" |
+            "UCL_WATCH_MIRROR_REUSE" | "UCL_WATCH_MIRROR_TRACE" |
             "UCL_PRECOMPILE_SLICE" | "UCL_PRECOMPILE_COVERAGE_MAP" | "UCL_PRECOMPILE_COVERAGE_DIR" |
             "UCL_DXC_THREADS" | "UCL_PIPELINE_THREADS" | "UCL_PREPARE_WORKERS" | "UCL_PREPARE_OUTER_WORKERS" | "UCL_PIPELINE_LIBRARY_OUT" | "UCL_PREPARE" |
             "UCL_LOCAL_PIPELINE_LIBRARY" | "UCL_LOCAL_PIPELINE_LIBRARY_MB" |
@@ -208,6 +212,29 @@ fn legacy_warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, std:
     }
     settings.sort();
     warm_blobs::digest(&settings)
+}
+
+#[cfg(all(test, any(feature = "t-d3d12x-real", feature = "t-core-host")))]
+#[test]
+fn buffer_rebase_and_mirror_policy_is_cache_neutral() {
+    let base = vec![(std::ffi::OsString::from("UCL_DIRECT_DXIL"), std::ffi::OsString::from("1"))];
+    for key in [
+        "UCL_BUFFER_UAV_DELTA", "UCL_BUFFER_UAV_TRACE",
+        "UCL_BUFFER_TITLE_WIDTH", "UCL_BUFFER_TITLE_TRACE",
+        "UCL_BUFFER_SRV_DELTA", "UCL_BUFFER_NATIVE_TRACE",
+        "UCL_WATCH_MIRROR_REUSE", "UCL_WATCH_MIRROR_TRACE",
+    ] {
+        for val in ["0", "1"] {
+            let mut vars = base.clone();
+            vars.push((key.into(), val.into()));
+            assert_eq!(warm_settings(base.clone()), warm_settings(vars.clone()), "{key}");
+            assert_eq!(legacy_warm_settings(base.clone()), legacy_warm_settings(vars), "{key}");
+        }
+    }
+    let mut changed = base.clone();
+    changed[0].1 = "0".into();
+    assert_ne!(warm_settings(base.clone()), warm_settings(changed.clone()));
+    assert_ne!(legacy_warm_settings(base), legacy_warm_settings(changed));
 }
 
 #[cfg(all(test, any(feature = "t-d3d12x-real", feature = "t-core-host")))]
