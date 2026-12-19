@@ -4330,6 +4330,13 @@ fn suppresses_pc_ei_note(kind: &str) -> bool {
     kind == "dispatch chain"
 }
 
+/// The slicer emits compute commands only. Avoid taking the shared signature
+/// table lock for every piece of every round in an internal dispatch chain.
+#[inline]
+fn pc_indirect_is_compute(chain: bool, arg_types: impl FnOnce() -> u16) -> bool {
+    chain || (arg_types() & (1 << (D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH.0 as u16))) != 0
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe extern "system" fn cl_execute_indirect(
     this: *mut c_void,
@@ -4341,10 +4348,9 @@ unsafe extern "system" fn cl_execute_indirect(
     cnt_off: u64,
 ) {
     let kind = EI_NOTE_KIND.with(|k| k.get());
-    let sig_info = super::bind::indirect_signature(sig as usize);
-    let is_compute = suppresses_pc_ei_note(kind)
-        || (sig_info.arg_types() & (1 << (D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH.0 as u16))) != 0;
-    if suppresses_pc_ei_note(kind) {
+    let chain = suppresses_pc_ei_note(kind);
+    let is_compute = pc_indirect_is_compute(chain, || super::bind::indirect_signature(sig as usize).arg_types());
+    if chain {
         super::bind::mark_uav_dirty(this);
     } else {
         super::bind::mark_rt_ds_dirty(this);
@@ -4355,7 +4361,7 @@ unsafe extern "system" fn cl_execute_indirect(
     if super::submit_markers::on() && kind == "title PC call" {
         super::submit_markers::note_op(this, super::submit_markers::OpKind::ExecuteIndirect);
     }
-    if super::dred::dred_ei() && !suppresses_pc_ei_note(kind) {
+    if super::dred::dred_ei() && !chain {
         if super::submit_markers::on() && kind == "title PC call" {
             let args_va = super::bind::buf_ref_of(arg_buf as usize, arg_off).va;
             let _ = super::submit_markers::stamp_compute_ei(

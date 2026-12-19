@@ -295,10 +295,12 @@ pub(super) fn resolve_watch_ranges_with_coalesce(
     wanted.extend_from_slice(&sparse.wanted);
     wanted.extend_from_slice(&mirror.wanted);
 
-    // Only clone `wanted` and run the exact zero-gap planner on rare power-of-two diagnostic log
-    // ticks; hot cache misses run `watch_ranges` once with zero extra clone/sort.
-    let exact = exact_diag.then(|| plan_watch_ranges(&regions, wanted.clone(), usize::MAX));
-    let computed = watch_ranges(&regions, wanted);
+    let (computed, exact) = if exact_diag {
+        let (ranges, exact) = watch_ranges_pair(&regions, wanted);
+        (ranges, Some(exact))
+    } else {
+        (watch_ranges(&regions, wanted), None)
+    };
     let coalesced = coalesce_ranges_in_allocs(&computed, &regions, coalesce_gap);
     let scanned_bytes = coalesced.iter().fold(0usize, |bytes, &(_, n)| bytes.saturating_add(n));
     let exact_split = exact.as_ref().map(|exact| {

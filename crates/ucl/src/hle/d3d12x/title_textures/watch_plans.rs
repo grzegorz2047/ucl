@@ -165,6 +165,35 @@ pub(super) fn watch_ranges_with_gap(
             _ => merged.push((a, b)),
         }
     }
+    clip_watch_spans(regions, &merged)
+}
+
+fn merge_sorted_watch_spans(spans: &mut Vec<(usize, usize)>, gap: usize) {
+    spans.dedup_by(|next, prev| {
+        if next.0 > prev.1.saturating_add(gap) {
+            return false;
+        }
+        prev.1 = prev.1.max(next.1);
+        true
+    });
+}
+
+/// Reuse the same sorted input for exact diagnostics and the wider submit plan.
+/// Bridge BEFORE clipping. A gap can contain a whole allocation that the exact plan misses.
+#[allow(clippy::type_complexity)]
+pub(super) fn watch_ranges_pair(
+    regions: &[(usize, usize)],
+    mut wanted: Vec<(usize, usize)>,
+) -> (Vec<(usize, usize)>, Vec<(usize, usize)>) {
+    wanted.retain(|&(a, b)| a < b);
+    wanted.sort_unstable();
+    merge_sorted_watch_spans(&mut wanted, 0);
+    let exact = clip_watch_spans(regions, &wanted);
+    merge_sorted_watch_spans(&mut wanted, WATCH_GAP);
+    (clip_watch_spans(regions, &wanted), exact)
+}
+
+fn clip_watch_spans(regions: &[(usize, usize)], merged: &[(usize, usize)]) -> Vec<(usize, usize)> {
     // each region against the merged ranges it meets (sorted and disjoint: a binary search, not
     // a pass over all of them – both lists run to thousands while a game streams)
     let mut out = Vec::new();
@@ -279,6 +308,39 @@ pub(super) fn coalesce_ranges_in_allocs(
 mod watch_gap_tests {
     #![cfg(feature = "t-d3d12x-sparse")]
     use super::*;
+
+    #[test]
+    fn watch_ranges_pair_keeps_bridge_across_empty_allocation_out_of_exact_walk() {
+        let m = 1 << 20;
+        let regions = [(8*m, 8*m), (4*m, 4*m), (0, 4*m), (usize::MAX - 3, 10), (16*m, 0)];
+        let wanted = vec![(3*m, 3*m), (10*m, 11*m), (4*m, m), (2*m, 3*m), (m, 2*m)];
+        let (ranges, exact) = watch_ranges_pair(&regions, wanted);
+        assert_eq!(ranges, [(m, 3*m), (4*m, 4*m), (8*m, 3*m)]);
+        assert_eq!(exact, [(m, 2*m), (10*m, m)]);
+    }
+
+    #[test]
+    fn watch_ranges_pair_matches_independent_submit_and_walk_plans() {
+        let m = 1usize << 20;
+        let regions = [(80*m, 15*m), (m, 52*m), (53*m, 26*m), (usize::MAX - m, m), (usize::MAX, m)];
+        let mut seed = 41u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 32) as usize
+        };
+        for n in 0..128 {
+            let mut wanted: Vec<_> = (0..n).map(|_| {
+                let base = next() % (100*m);
+                (base, base + next() % (2*m))
+            }).collect();
+            if n > 0 {
+                wanted.extend([(3*m, m), (m, m), (usize::MAX - 99, usize::MAX)]);
+            }
+            let (ranges, exact) = watch_ranges_pair(&regions, wanted.clone());
+            assert_eq!(ranges, watch_ranges(&regions, wanted.clone()));
+            assert_eq!(exact, plan_watch_ranges(&regions, wanted, usize::MAX));
+        }
+    }
 
     #[test]
     fn watch_ranges_with_gap_ignores_empty_and_overflow_spans_and_clips_to_regions() {

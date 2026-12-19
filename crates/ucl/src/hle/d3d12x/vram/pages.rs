@@ -630,6 +630,118 @@ impl Drop for TilePool {
     }
 }
 
+/// One immutable snapshot of the free space in a single pool class. A source
+/// can use dense destinations and just those peers strictly before it in
+/// (free tiles, heap index) order. This never grants a reservation.
+#[derive(Default)]
+struct CompactionRoom {
+    dense: usize,
+    peers: Vec<(usize, usize, usize)>,
+}
+
+impl CompactionRoom {
+    fn index(pool: &TilePool, pool_pages: u32, policy: CompactionThresholdPolicy) -> [Self; 2] {
+        let mut rooms: [Self; 2] = Default::default();
+        for (h, tiles) in pool.free_by_heap.iter().enumerate() {
+            if tiles.is_empty() || !pool.live.get(h).copied().unwrap_or(false)
+                || pool.heap_draining_locked.get(h).copied().unwrap_or(false)
+            {
+                continue;
+            }
+            let room = &mut rooms[pool.heap_evictable.get(h).copied().unwrap_or(false) as usize];
+            let n = tiles.len();
+            let cap = pool.heap_cap(h, pool_pages);
+            // None excludes peers. A maximal source key admits every eligible peer.
+            if policy.dest_accepts_heap(h, n, cap, usize::MAX, None) {
+                room.dense += n;
+            } else if policy.dest_accepts_heap(h, n, cap, usize::MAX, Some(usize::MAX)) {
+                room.peers.push((n, h, 0));
+            }
+        }
+        for room in &mut rooms {
+            room.peers.sort_unstable();
+            let mut sum = room.dense;
+            for (n, _, prefix) in &mut room.peers {
+                sum += *n;
+                *prefix = sum;
+            }
+        }
+        rooms
+    }
+
+    /// The caller has already checked that the source meets the draining
+    /// threshold. It cannot be dense. Strict comparison excludes itself as a peer.
+    fn available(&self, src_free: usize, src: usize) -> usize {
+        let end = self.peers.partition_point(|&(n, h, _)| (n, h) < (src_free, src));
+        if end == 0 { self.dense } else { self.peers[end - 1].2 }
+    }
+}
+
+#[cfg(all(test, feature = "t-d3d12x-vram"))]
+mod compaction_room_tests {
+    use super::*;
+
+    pub(super) fn fixture(n: usize, layout: usize) -> TilePool {
+        let mut pool = TilePool::with_coarse_reserve(0);
+        let mut seed = 0x126a_e24du32;
+        for h in 0..n {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let cap = if layout == 0 { [1, 3, 5, 15, 16, 31, 64, 128, 512][h % 9] } else { 64 };
+            let free = match layout {
+                1 => 0,
+                2 => if h % 5 == 0 { 24 } else { 2 },
+                3 => 32,
+                4 => if h == 0 { 56 } else { 1 },
+                _ => seed as usize % (cap + 1),
+            };
+            let class = h % 3 != 0;
+            pool.add_heap_at(h as u32, cap as u32, class);
+            pool.free_by_heap[h].truncate(free);
+            pool.free_total -= cap - free;
+            if layout == 0 && free < cap {
+                let t = (h as u32, 0);
+                match h % 13 {
+                    2 => pool.lock_draining_heap(h as u32),
+                    4 => pool.quarantine_tile(t),
+                    6 => pool.push_cooling(t, std::time::Instant::now()),
+                    8 => pool.coarse_reserve[class as usize].push(t),
+                    9 => pool.live[h] = false,
+                    _ => {}
+                }
+            }
+        }
+        pool
+    }
+
+    #[test]
+    fn exact_room_matches_original_scan_for_every_draining_source() {
+        for layout in 0..=4 {
+            let pool = fixture(415, layout);
+            for policy in [CompactionThresholdPolicy::DEFAULT, CompactionThresholdPolicy::SLACK_OVER_CAP] {
+                let rooms = CompactionRoom::index(&pool, 64, policy);
+                for (h, tiles) in pool.free_by_heap.iter().enumerate() {
+                    let free = tiles.len();
+                    let cap = pool.heap_cap(h, 64);
+                    if cap < policy.free_den || free >= cap || free * policy.free_den < cap * policy.free_num {
+                        continue;
+                    }
+                    let class = pool.heap_evictable[h];
+                    let expected = pool.denser_free_tiles_for_class_with_policy(class, h, Some(free), 64, policy);
+                    assert_eq!(rooms[class as usize].available(free, h), expected, "layout={layout} heap={h}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn equal_free_peers_use_strict_heap_tie_break_and_same_class() {
+        let pool = fixture(7, 3);
+        let peers = pool.draining_compaction_candidates_with_policy(64, CompactionThresholdPolicy::SLACK_OVER_CAP);
+        assert_eq!(peers.iter().map(|c| c.heap).collect::<Vec<_>>(), [2, 3, 4, 5, 6]);
+        assert!(pool.draining_compaction_candidates_with_policy(64, CompactionThresholdPolicy::DEFAULT).is_empty());
+    }
+}
+
 impl TilePool {
     #[cfg(test)]
     pub(super) fn new() -> Self {
@@ -1151,6 +1263,10 @@ impl TilePool {
         policy: CompactionThresholdPolicy,
     ) -> Vec<DrainingHeapCandidate> {
         let mut out = Vec::new();
+        // Small pools and single-source snapshots are cheaper to scan directly.
+        // For larger pools amortize indexing from the second query onwards.
+        let mut checked_one = false;
+        let mut rooms = None;
         for (h, tiles) in self.free_by_heap.iter().enumerate() {
             if !self.live.get(h).copied().unwrap_or(false)
                 || self.heap_draining_locked.get(h).copied().unwrap_or(false)
@@ -1180,14 +1296,14 @@ impl TilePool {
             if self.coarse_reserve[evictable as usize].iter().any(|&(rh, _)| rh == h_u32) {
                 continue;
             }
-            if self.denser_free_tiles_for_class_with_policy(
-                evictable,
-                h,
-                Some(free_tiles),
-                pool_pages,
-                policy,
-            ) < live_tiles
-            {
+            let room = if checked_one && self.free_by_heap.len() > 16 {
+                let by_class = rooms.get_or_insert_with(|| CompactionRoom::index(self, pool_pages, policy));
+                by_class[evictable as usize].available(free_tiles, h)
+            } else {
+                checked_one = true;
+                self.denser_free_tiles_for_class_with_policy(evictable, h, Some(free_tiles), pool_pages, policy)
+            };
+            if room < live_tiles {
                 continue;
             }
             out.push(DrainingHeapCandidate {
