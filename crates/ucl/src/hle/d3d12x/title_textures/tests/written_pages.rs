@@ -691,6 +691,60 @@ fn watch_parallel_env_eligibility_and_byte_partitioning() {
 }
 
 #[test]
+fn watch_lpt_rejects_bad_partitions_before_any_page_reset() {
+    // All nonempty groups are large enough for parallel execution. No OS calls.
+    let m = 1usize << 20;
+    let runs = [(16 * m, 16 * m), (32 * m, 16 * m), (48 * m, 16 * m), (64 * m, 16 * m)];
+    let groups = [0..2, 2..4];
+    let mut buckets: [Vec<std::ops::Range<usize>>; MAX_WATCH_THREADS] = std::array::from_fn(|_| Vec::new());
+    assert_eq!(assign_alloc_groups_lpt(&runs, &groups, 3, &mut buckets), 2);
+    assert_eq!(buckets[0], vec![0..2]);
+    assert_eq!(buckets[1], vec![2..4]);
+
+    let mut reject = |r: &[(usize, usize)], g: &[std::ops::Range<usize>]| {
+        // A rejected plan must never leave a previous assignment for a worker.
+        for bucket in &mut buckets {
+            bucket.push(0..1);
+        }
+        assert_eq!(assign_alloc_groups_lpt(r, g, 3, &mut buckets), 0);
+        assert!(buckets.iter().all(Vec::is_empty));
+    };
+    reject(&runs, &[0..2, 1..3]); // duplicate index 1 and missing 3, lengths still sum to 4
+    reject(&runs, &[0..1, 2..4, 3..4]); // hole and duplicate tail
+    reject(&runs, &[2..4, 0..2]); // out of order
+    reject(&runs, &[0..2, 2..3]); // missing tail
+    reject(&runs, &[0..2, 2..2, 2..4]);
+    reject(&runs, &[0..2, 2..5]);
+
+    let mut bad = runs;
+    bad[1].0 -= 1; // overlapping bytes inside one group
+    reject(&bad, &groups);
+    bad = runs;
+    bad[2].0 -= 1; // overlapping groups
+    reject(&bad, &groups);
+    bad = runs;
+    bad[1].1 -= 4;
+    bad[2].0 -= 2; // no overlapping bytes, but one 4 KiB page shared between workers
+    reject(&bad, &groups);
+    bad = runs;
+    bad[1].1 = 0;
+    reject(&bad, &groups);
+    bad = runs;
+    bad[3] = (usize::MAX - 4095, 4096);
+    reject(&bad, &groups);
+
+    // Non-page-aligned endpoints are legal when the next group starts on a new page.
+    let mut valid = runs;
+    valid[1].1 -= 4;
+    valid[2].0 += 2;
+    valid[2].1 -= 2;
+    assert_eq!(assign_alloc_groups_lpt(&valid, &groups, 3, &mut buckets), 2);
+    let mut assigned = buckets.iter().flatten().cloned().collect::<Vec<_>>();
+    assigned.sort_by_key(|r| r.start);
+    assert_eq!(assigned.as_slice(), &groups[..]);
+}
+
+#[test]
 fn walk_step_and_idle_pacing_avoid_blind_windows() {
     use std::time::Duration;
     assert_eq!(WALK_STEP, 8 << 20);

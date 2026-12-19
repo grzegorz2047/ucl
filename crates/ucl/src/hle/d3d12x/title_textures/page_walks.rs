@@ -206,15 +206,25 @@ pub(super) fn assign_alloc_groups_lpt(
         return 0;
     }
     let mut covered_runs = 0usize;
+    let mut prev_end = 0usize;
     let mut group_order: Vec<(usize, usize)> = Vec::with_capacity(alloc_groups.len());
     for (idx, g) in alloc_groups.iter().enumerate() {
-        if g.start >= g.end || g.end > runs.len() {
+        // A matching sum of lengths alone can hide a hole and a duplicate reset.
+        if g.start != covered_runs || g.start >= g.end || g.end > runs.len() {
             return 0;
         }
-        covered_runs += g.len();
-        let bytes = runs[g.clone()]
-            .iter()
-            .fold(0usize, |acc, &(_, s)| acc.saturating_add(s));
+        // Even disjoint bytes on different workers must not share a reset page.
+        if (runs[g.start].0 & !0xfff) < prev_end {
+            return 0;
+        }
+        covered_runs = g.end;
+        let mut bytes = 0usize;
+        for &(base, size) in &runs[g.clone()] {
+            if size == 0 || base < prev_end { return 0; }
+            let Some(end) = base.checked_add(size) else { return 0 };
+            prev_end = end;
+            bytes = bytes.saturating_add(size);
+        }
         group_order.push((bytes, idx));
     }
     if covered_runs != runs.len() {
