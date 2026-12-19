@@ -24,6 +24,210 @@ unsafe fn test_feedback_buf(
 }
 
 #[test]
+fn gpu_split_slicer_reads_gpu_written_grids_legacy() {
+    check_split_slicer_grids(false);
+}
+
+#[test]
+fn gpu_split_slicer_reads_gpu_written_grids_enhanced() {
+    check_split_slicer_grids(true);
+}
+
+/// Use the real slicer, 16 count-buffer rounds and one small compute piece. Check a
+/// single resource with an explicit transition first, then two views over one heap
+/// as in execute_indirect_reads_the_arguments_written_before_it. A CPU upload of
+/// dispatch arguments would miss stale GPU writes. No readback until after the EIs.
+fn check_split_slicer_grids(enhanced: bool) {
+    use crate::gpu::{fence, recomp::{dxc, pso, runner}};
+    use crate::hle::d3d12x::list_x::enhanced_barriers as barriers;
+
+    const ROUNDS: u32 = 16;
+    const DELTA: u64 = 0xe600;
+    const OFFSET: u32 = 0x500;
+    // Every mask 0..7, including X nonzero with Y or Z zero. Nonempty grids remain 1D.
+    const GRIDS: [[u32; 3]; 9] = [
+        [7, 1, 1], [0, 1, 1], [3, 1, 1], [0, 0, 0], [5, 0, 1],
+        [0, 0, 7], [5, 1, 0], [0, 7, 0], [5, 0, 0],
+    ];
+    const GUARD: u32 = 0xa57e_cafe;
+    // One PSO for both writer and consumer. Only the writer supplies a nonzero
+    // byte offset in n.w. The slicer writes n.w=0, origin.x and dispatch groups.
+    const SHADER: &str = r#"
+#define RS "UAV(u0), UAV(u1), UAV(u2), UAV(u3), UAV(u4), UAV(u5), UAV(u6), RootConstants(num32BitConstants=8, b0)"
+cbuffer C : register(b0) { uint4 n; uint4 origin; };
+RWByteAddressBuffer buf : register(u6);
+[RootSignature(RS)]
+[numthreads(1,1,1)]
+void main(uint3 group : SV_GroupID) {
+    if (n.w != 0u) {
+        buf.Store3(0, uint3(11, 1, 1)); // decoy if the suballocation offset gets dropped
+        buf.Store4(n.w, uint4(n.xyz, 0xabcdef01u));
+    } else {
+        buf.InterlockedAdd(128, 1u);
+        buf.InterlockedOr(132, 1u << (origin.x + group.x));
+    }
+}
+"#;
+    let _guard = lock_warp_tests();
+    if dxc::location().is_err() {
+        runner::skip_test("no DXC");
+        return;
+    }
+    let dev = match runner::device() {
+        Ok(dev) => dev,
+        Err(reason) => { runner::skip_test(&reason); return; }
+    };
+    let _mode = barriers::set_enhanced_barriers_for_test(Some(enhanced));
+    let _legacy_transitions = barriers::set_enhanced_tp_buf_barrier_for_test(Some(false));
+    unsafe {
+        if enhanced {
+            let mut opts = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+            if dev.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS12, &mut opts as *mut _ as _, std::mem::size_of_val(&opts) as u32,
+            ).is_err() || !opts.EnhancedBarriersSupported.as_bool() {
+                runner::skip_test("no Enhanced Barriers");
+                return;
+            }
+        }
+        println!("split slicer adapter={} enhanced={enhanced}", runner::adapter().unwrap());
+        let dxil = dxc::compile(SHADER, "main", "cs_6_0", &[]).unwrap();
+        let rs: ID3D12RootSignature = dev.CreateRootSignature(0, &dxil).unwrap();
+        let piece: ID3D12PipelineState = dev.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(&rs),
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: dxil.as_ptr().cast(), BytecodeLength: dxil.len() },
+            ..Default::default()
+        }).unwrap();
+        let sig = pso::chain_command_signature(&dev, &rs).unwrap();
+        let command_bytes = pso::chain_commands_bytes(ROUNDS, true);
+        let upload = test_feedback_buf(&dev, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_FLAG_NONE, 256);
+        let readback = test_feedback_buf(&dev, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_FLAG_NONE, 256 + command_bytes);
+        let mut ptr = std::ptr::null_mut();
+        upload.Map(0, None, Some(&mut ptr)).unwrap();
+        std::ptr::write_bytes(ptr.cast::<u8>(), 0, 256);
+        // Bytes 0..128 hold counters. The consumer owns 128..136.
+        for i in [34usize, 35] { ptr.cast::<u32>().add(i).write(GUARD); }
+        upload.Unmap(0, None);
+
+        for ty in [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COMPUTE] {
+            let queue: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: ty, ..Default::default() }).unwrap();
+            let done: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let mut serial = 0u64;
+            for alias in [false, true] {
+                let mut heap: Option<ID3D12Heap> = None;
+                dev.CreateHeap(&D3D12_HEAP_DESC {
+                    SizeInBytes: 65536,
+                    Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+                    ..Default::default()
+                }, &mut heap).unwrap();
+                let heap = heap.unwrap();
+                let placed = || {
+                    let mut r: Option<ID3D12Resource> = None;
+                    dev.CreatePlacedResource(&heap, 0, &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 65536, Height: 1,
+                        DepthOrArraySize: 1, MipLevels: 1, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                        ..Default::default()
+                    }, D3D12_RESOURCE_STATE_COMMON, None, &mut r).unwrap();
+                    r.unwrap()
+                };
+                let written = placed();
+                let args = if alias { placed() } else { written.clone() };
+                // Reuse the same input location across submissions so stale data
+                // would alternate active and inactive work in both directions.
+                for (count, stats) in [(false, true), (true, true), (false, false), (true, false)] {
+                    for [x, y, z] in GRIDS {
+                        let label = format!("queue={ty:?} enhanced={enhanced} alias={alias} stats={stats} count={count} grid={x},{y},{z}");
+                        let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(ty).unwrap();
+                        let list: ID3D12GraphicsCommandList = dev.CreateCommandList(0, ty, &alloc, &piece).unwrap();
+                        if enhanced {
+                            list.cast::<ID3D12GraphicsCommandList7>().expect("no list7 despite OPTIONS12 support");
+                        }
+                        let make = |state, bytes| test_feedback_buf(&dev, D3D12_HEAP_TYPE_DEFAULT, state, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, bytes);
+                        let observed = make(D3D12_RESOURCE_STATE_COPY_DEST, 256);
+                        let commands = make(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, command_bytes);
+                        list.CopyBufferRegion(&observed, 0, &upload, 0, 256);
+                        emit_transition(&list, &observed, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                        list.SetComputeRootSignature(&rs);
+                        list.SetComputeRootUnorderedAccessView(6, written.GetGPUVirtualAddress() + DELTA);
+                        list.SetComputeRoot32BitConstants(7, 8, [x, y, z, OFFSET, 0, 0, 0, 0].as_ptr().cast(), 0);
+                        list.Dispatch(1, 1, 1);
+                        if !alias {
+                            emit_transition(&list, &written, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                        }
+                        let at = DELTA + u64::from(OFFSET);
+                        let stats_va = stats.then_some((observed.GetGPUVirtualAddress(), false));
+                        let address = args.GetGPUVirtualAddress() + at;
+                        if count {
+                            pso::record_indirect_slicer_count_with(&list, address, ROUNDS, 4, &commands,
+                                stats_va, |p| list.SetPipelineState(p)).unwrap();
+                        } else {
+                            pso::record_indirect_slicer_with(&list, address, ROUNDS, 4, &commands,
+                                stats_va, |p| list.SetPipelineState(p)).unwrap();
+                        }
+                        list.SetComputeRootSignature(&rs);
+                        pso::record_dispatch_chain_indirect(&list, &sig, &commands, ROUNDS, &observed, [&piece], |p| list.SetPipelineState(p));
+                        emit_transition(&list, &commands, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT | D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                        emit_transition(&list, &observed, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                        emit_transition(&list, &args, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                        list.CopyBufferRegion(&readback, 0, &observed, 0, 144);
+                        list.CopyBufferRegion(&readback, 144, &args, at, 16);
+                        list.CopyBufferRegion(&readback, 256, &commands, 0, command_bytes);
+                        list.Close().unwrap();
+                        queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+                        serial += 1;
+                        queue.Signal(&done, serial).unwrap();
+                        fence::wait(&done, serial, &dev, None, 10_000).unwrap();
+                        let mut p = std::ptr::null_mut();
+                        readback.Map(0, None, Some(&mut p)).unwrap();
+                        // Only read initialized words. The 256-byte command records contain padding.
+                        let word = |i: usize| p.cast::<u32>().add(i).read();
+                        let words: [u32; 36] = std::array::from_fn(word);
+                        let input: [u32; 4] = std::array::from_fn(|i| word(36 + i));
+                        let records: [[u32; 4]; ROUNDS as usize] = std::array::from_fn(|round| {
+                            let base = 64 + round * pso::CHAIN_COMMAND_BYTES as usize / 4;
+                            [word(base + 8), word(base + 9), word(base + 10), word(base + 12)]
+                        });
+                        let tail = 64 + ROUNDS as usize * pso::CHAIN_COMMAND_BYTES as usize / 4;
+                        let whole: [u32; 3] = std::array::from_fn(|i| word(tail + i));
+                        // Only the count variant writes these two words. Never inspect padding.
+                        let counts = count.then(|| [word(tail + 4), word(tail + 5)]);
+                        readback.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
+                        assert_eq!(input, [x, y, z, 0xabcdef01], "producer {label}");
+                        let mask = usize::from(x == 0) | (usize::from(y == 0) << 1) | (usize::from(z == 0) << 2);
+                        let groups = if mask == 0 { x } else { 0 };
+                        assert_eq!(&words[34..36], &[GUARD; 2], "guard {label}");
+                        if let Some(counts) = counts {
+                            assert_eq!(counts, [u32::from(groups != 0), 0], "tail counts {label}");
+                        }
+                        let mut expected = [0u32; 32];
+                        if stats {
+                            let used = groups.div_ceil(4);
+                            expected[0] = 1;
+                            expected[1] = u32::from(mask != 0);
+                            expected[24 + mask] = 1;
+                            expected[4] = used;
+                            expected[5 + used as usize] = 1;
+                        }
+                        assert_eq!(&words[..32], &expected, "slicer counters {label}");
+                        assert_eq!(whole, [0; 3], "unexpected whole-tail work {label}");
+                        for (round, cmd) in records.iter().enumerate() {
+                            let n = groups.saturating_sub(4 * round as u32).min(4);
+                            let active = u32::from(n != 0);
+                            assert_eq!(cmd, &[n, active, active, active], "round {round} grid and count {label}");
+                        }
+                        assert_eq!(&words[32..34], &[groups, (1u32 << groups) - 1], "executed count and group mask {label}");
+                    }
+                }
+            }
+        }
+    }
+
+    println!("split-axes-ok enhanced={enhanced} masks=8 queues=2 alias_modes=2 slicers=4 grids=9 checked=144");
+}
+
+#[test]
 fn gpu_scale_args_reports_uncapped_group_count_feedback() {
     let _warp_guard = lock_warp_tests();
     let Ok(dev) = crate::gpu::recomp::runner::device() else {

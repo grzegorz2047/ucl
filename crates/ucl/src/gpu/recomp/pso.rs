@@ -3083,7 +3083,7 @@ void main() {
 "#;
 
 /// Opt-in stats variant of `INDIRECT_SLICER` (`UCL_SPLIT_INDIRECT_STATS=1`): adds root constant
-/// `has_whole` (`b0`, 3 dwords) and root UAV `stats` (`u1`, 24 `u32` words = 96 bytes).
+/// `has_whole` (`b0`, 3 dwords) and root UAV `stats` (`u1`, 32 `u32` words = 128 bytes).
 const INDIRECT_SLICER_STATS: &str = r#"
 #define RS "RootConstants(num32BitConstants=3, b0), SRV(t0), UAV(u0), UAV(u1)"
 cbuffer C : register(b0) { uint rounds; uint most; uint has_whole; };
@@ -3124,6 +3124,9 @@ void main() {
     cmds.Store3(at, partial ? g : 0);
     uint prev;
     stats.InterlockedAdd(0u, 1u, prev);
+    // Slots 24..31 classify the already loaded grid. The upper clamp preserves every zero bit.
+    uint zero_mask = (g.x == 0u ? 1u : 0u) | (g.y == 0u ? 2u : 0u) | (g.z == 0u ? 4u : 0u);
+    stats.InterlockedAdd(96u + zero_mask * 4u, 1u, prev);
     if (any(g == 0)) {
         stats.InterlockedAdd(4u, 1u, prev);
         stats.InterlockedAdd(20u, 1u, prev);
@@ -3235,6 +3238,9 @@ void main() {
     cmds.Store(at + 20, partial ? 1u : 0u);
     uint prev;
     stats.InterlockedAdd(0u, 1u, prev);
+    // Slots 24..31 classify the already loaded grid. The upper clamp preserves every zero bit.
+    uint zero_mask = (g.x == 0u ? 1u : 0u) | (g.y == 0u ? 2u : 0u) | (g.z == 0u ? 4u : 0u);
+    stats.InterlockedAdd(96u + zero_mask * 4u, 1u, prev);
     if (any(g == 0)) {
         stats.InterlockedAdd(4u, 1u, prev);
         stats.InterlockedAdd(20u, 1u, prev);
@@ -3395,7 +3401,7 @@ pub(crate) unsafe fn record_indirect_slicer(
 
 /// Record the indirect slicer; when `stats` is `None`, runs the untouched `INDIRECT_SLICER`
 /// with zero extra root parameters, UAVs, or GPU atomics. When `Some((stats_va, has_whole))`,
-/// runs `INDIRECT_SLICER_STATS` writing its 24-word histogram to `u1`.
+/// runs `INDIRECT_SLICER_STATS` writing its 32-word histogram to `u1`.
 pub(crate) unsafe fn record_indirect_slicer_with(
     list: &ID3D12GraphicsCommandList, args: u64, rounds: u32, most: u64, out: &ID3D12Resource,
     stats: Option<(u64, bool)>,
@@ -3414,7 +3420,7 @@ pub(crate) unsafe fn record_indirect_slicer_with(
 
 /// Record the count-buffer indirect slicer (`UCL_SPLIT_INDIRECT_R1_WHOLE_TAIL=1`): writes
 /// `r0_active` (`tail_offset + 16`) and `whole_tail_active` (`tail_offset + 20`) into `out` so
-/// piece and whole-tail `ExecuteIndirect`s skip inactive work on the GPU. Preserves exact 24-word
+/// piece and whole-tail `ExecuteIndirect`s skip inactive work on the GPU. Preserves exact 32-word
 /// histogram accounting in `u1` when `stats` is `Some((stats_va, has_whole))`.
 pub(crate) unsafe fn record_indirect_slicer_count_with(
     list: &ID3D12GraphicsCommandList, args: u64, rounds: u32, most: u64, out: &ID3D12Resource,
