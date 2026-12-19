@@ -141,3 +141,64 @@ fn raytracing_tier_parsing() {
     assert_eq!(parse_raytracing_tier("1.1"), Some(11));
     assert_eq!(parse_raytracing_tier("11"), Some(11));
 }
+
+#[test]
+fn config_env_table_roundtrips_and_omits_when_empty() {
+    let default_toml = toml::to_string_pretty(&Config::default()).unwrap();
+    assert!(!default_toml.contains("[env]"), "empty [env] should be omitted:\n{default_toml}");
+
+    let parsed: Config = toml::from_str(
+        "[env]\nUCL_SPARSE_COMPACT = \"1\"\nUCL_VRAM_POOL_COMPACT = \"1\"\n",
+    )
+    .unwrap();
+    assert_eq!(parsed.env.len(), 2);
+    assert_eq!(parsed.env.get("UCL_SPARSE_COMPACT").map(String::as_str), Some("1"));
+    assert_eq!(parsed.env.get("UCL_VRAM_POOL_COMPACT").map(String::as_str), Some("1"));
+}
+
+#[test]
+fn config_env_allowlist_and_host_precedence() {
+    for ok in [
+        "UCL_SPARSE_COMPACT",
+        "UCL_PSO_PRELOAD_CAP",
+        "UCL_DMEM_IDLE_TRIM",
+        "UCL_X64_COMPACT_LDS",
+    ] {
+        assert!(is_allowed_config_env_key(ok), "expected allowed: {ok}");
+    }
+    for bad in [
+        "",
+        "UCL_",
+        "PATH",
+        "VKD3D_DEBUG",
+        "PW_LOG",
+        "ucl_sparse_compact",
+        "UCL_BAD-KEY",
+        "UCL_BAD KEY",
+    ] {
+        assert!(!is_allowed_config_env_key(bad), "expected rejected: {bad}");
+    }
+
+    let mut entries = BTreeMap::new();
+    entries.insert("UCL_ALREADY_SET".into(), "0".into());
+    entries.insert("UCL_SPARSE_COMPACT".into(), " 1 ".into());
+    entries.insert("UCL_PSO_PRELOAD_CAP".into(), "256".into());
+    entries.insert("PATH".into(), "bad".into());
+    entries.insert("VKD3D_DEBUG".into(), "trace".into());
+
+    let mut calls = Vec::new();
+    let (applied, rejected) = apply_config_env_entries(
+        &entries,
+        |k| k == "UCL_ALREADY_SET",
+        |k, v| calls.push((k.to_string(), v.to_string())),
+    );
+    assert_eq!(applied, vec!["UCL_PSO_PRELOAD_CAP", "UCL_SPARSE_COMPACT"]);
+    assert_eq!(rejected, vec!["PATH", "VKD3D_DEBUG"]);
+    assert_eq!(
+        calls,
+        vec![
+            ("UCL_PSO_PRELOAD_CAP".to_string(), "256".to_string()),
+            ("UCL_SPARSE_COMPACT".to_string(), "1".to_string()),
+        ]
+    );
+}

@@ -102,6 +102,10 @@ pub struct Config {
     pub sw_probes: Vec<String>,
     /// Flush `ucl.log` on every INFO line (useful for live FTP tailing on PS5).
     pub live_flush: bool,
+    /// Optional `UCL_*` environment variable overrides applied at startup when unset in the host
+    /// environment. Useful under runtimes that restrict custom environment variables.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
 }
 
 impl Config {
@@ -229,6 +233,7 @@ impl Default for Config {
             trace_vfs: String::new(),
             sw_probes: Vec::new(),
             live_flush: false,
+            env: BTreeMap::new(),
         }
     }
 }
@@ -317,6 +322,40 @@ pub fn parse_raytracing_tier(mode: &str) -> Option<u32> {
     } else {
         None
     }
+}
+
+/// Whether a `[env]` key in `ucl.toml` is permitted to be applied at host startup.
+/// Restricts config-driven overrides strictly to uppercase ASCII `UCL_*` keys so a title
+/// configuration file can never overwrite arbitrary OS or driver variables.
+pub fn is_allowed_config_env_key(key: &str) -> bool {
+    key.starts_with("UCL_")
+        && key.len() > 4
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// Apply allowed `UCL_*` entries from `ucl.toml`'s `[env]` table when unset in the host
+/// environment. Returns `(applied_keys, rejected_keys)` in deterministic `BTreeMap` order.
+pub fn apply_config_env_entries<'a>(
+    entries: &'a BTreeMap<String, String>,
+    mut is_set: impl FnMut(&str) -> bool,
+    mut set_var: impl FnMut(&str, &str),
+) -> (Vec<&'a str>, Vec<&'a str>) {
+    let mut applied = Vec::new();
+    let mut rejected = Vec::new();
+    for (key, val) in entries {
+        if !is_allowed_config_env_key(key) {
+            rejected.push(key.as_str());
+            continue;
+        }
+        if is_set(key) {
+            continue;
+        }
+        set_var(key, val.trim());
+        applied.push(key.as_str());
+    }
+    (applied, rejected)
 }
 
 /// Everything the host process needs; written by the launcher as JSON.

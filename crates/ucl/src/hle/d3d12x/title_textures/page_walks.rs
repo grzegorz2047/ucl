@@ -198,6 +198,19 @@ pub(super) fn assign_alloc_groups_lpt(
     max_buckets: usize,
     out_buckets: &mut [Vec<std::ops::Range<usize>>; MAX_WATCH_THREADS],
 ) -> usize {
+    assign_alloc_groups_for_pool(runs, alloc_groups, max_buckets, out_buckets, None)
+}
+
+fn assign_alloc_groups_for_pool(
+    runs: &[(usize, usize)],
+    alloc_groups: &[std::ops::Range<usize>],
+    max_buckets: usize,
+    out_buckets: &mut [Vec<std::ops::Range<usize>>; MAX_WATCH_THREADS],
+    mut queue: Option<&mut VadQueue>,
+) -> usize {
+    if let Some(q) = queue.as_deref_mut() {
+        q.active = false;
+    }
     for b in out_buckets.iter_mut() {
         b.clear();
     }
@@ -207,7 +220,15 @@ pub(super) fn assign_alloc_groups_lpt(
     }
     let mut covered_runs = 0usize;
     let mut prev_end = 0usize;
-    let mut group_order: Vec<(usize, usize)> = Vec::with_capacity(alloc_groups.len());
+    let mut queue = queue.filter(|_| num_buckets == 3 && alloc_groups.len() >= 12);
+    let mut group_order = if let Some(q) = queue.as_deref_mut() {
+        let mut order = std::mem::take(&mut q.order);
+        order.clear();
+        order.reserve(alloc_groups.len());
+        order
+    } else {
+        Vec::with_capacity(alloc_groups.len())
+    };
     for (idx, g) in alloc_groups.iter().enumerate() {
         // A matching sum of lengths alone can hide a hole and a duplicate reset.
         if g.start != covered_runs || g.start >= g.end || g.end > runs.len() {
@@ -233,6 +254,12 @@ pub(super) fn assign_alloc_groups_lpt(
     // Descending by byte weight, ascending by group index on ties (deterministic).
     group_order.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
+    if let Some(q) = queue.as_deref_mut() {
+        // Rebuild every range and every completion slot, even after a panic,
+        // a remap at the same address, or a batch of exactly the same shape.
+        q.slots.clear();
+        q.slots.resize_with(alloc_groups.len(), VadSlot::default);
+    }
     let mut bucket_bytes = [0usize; MAX_WATCH_THREADS];
     for &(bytes, g_idx) in &group_order {
         let mut best_b = 0usize;
@@ -242,6 +269,10 @@ pub(super) fn assign_alloc_groups_lpt(
             }
         }
         out_buckets[best_b].push(alloc_groups[g_idx].clone());
+        if let Some(q) = queue.as_deref_mut() {
+            q.slots[g_idx].runs = alloc_groups[g_idx].clone();
+            q.slots[g_idx].bucket = best_b;
+        }
         bucket_bytes[best_b] = bucket_bytes[best_b].saturating_add(bytes);
     }
 
@@ -253,6 +284,18 @@ pub(super) fn assign_alloc_groups_lpt(
             b.clear();
         }
         return 0;
+    }
+    if let Some(q) = queue {
+        let bytes = bucket_bytes[0].saturating_add(worker_bytes);
+        let largest = group_order[0].0;
+        q.order = group_order;
+        if bytes >= PARALLEL_MIN_BYTES && largest < bytes - largest {
+            // All buckets are populated (positive weights, at least 12 groups).
+            // Merge walks slots in VA order, so no per-bucket sort is needed.
+            q.next.store(0, std::sync::atomic::Ordering::Relaxed);
+            q.active = true;
+            return num_buckets;
+        }
     }
     // Keep each thread's assigned allocations sorted in ascending virtual-address order.
     let mut used = 0usize;
@@ -273,8 +316,245 @@ struct WatchWorkerOutput {
     page: u32,
 }
 
+fn vad_queue_requested(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+fn vad_queue_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        vad_queue_requested(std::env::var("UCL_WATCH_VAD_QUEUE").ok().as_deref())
+            && !crate::util::under_wine()
+    })
+}
+
+// One result descriptor per allocation. The vectors themselves belong to the
+// caller and persistent workers, and survive the batch. No borrowed pointers.
+#[derive(Default)]
+struct VadSpan {
+    owner: usize,
+    dirty: std::ops::Range<usize>,
+    deep: std::ops::Range<usize>,
+    page: u32,
+}
+
+#[derive(Default)]
+struct VadSlot {
+    runs: std::ops::Range<usize>,
+    bucket: usize,
+    result: std::sync::OnceLock<VadSpan>,
+}
+
+#[derive(Default)]
+struct VadQueue {
+    next: std::sync::atomic::AtomicUsize,
+    order: Vec<(usize, usize)>,
+    slots: Vec<VadSlot>,
+    active: bool,
+}
+
+impl VadQueue {
+    fn drain(&self, mut scan: impl FnMut(std::ops::Range<usize>) -> VadSpan) {
+        // The atomic only allocates unique job IDs. OnceLock publishes offsets.
+        // Never retry a claimed reset, even after a worker panic.
+        while let Some(&(_, idx)) =
+            self.order.get(self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+        {
+            let slot = &self.slots[idx];
+            assert!(slot.result.set(scan(slot.runs.clone())).is_ok());
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn scan(
+        &self,
+        owner: usize,
+        runs: &[(usize, usize)],
+        ranges: &[(usize, usize)],
+        buf: &mut [*mut c_void],
+        dirty: &mut Vec<usize>,
+        log: &mut Vec<(std::time::Duration, usize, usize)>,
+        mut measurement: Option<&mut WatchMeasurement>,
+        deep: bool,
+    ) {
+        dirty.clear();
+        log.clear();
+        self.drain(|slice| {
+            let first = dirty.len();
+            let start = log.len();
+            let mut page = 0;
+            for &(base, size) in &runs[slice] {
+                unsafe {
+                    take_written_with_fallback_recorded(
+                        base, size, ranges, buf, dirty, &mut page, measurement.as_deref_mut(),
+                        deep.then_some(&mut *log),
+                    );
+                }
+            }
+            VadSpan { owner, dirty: first..dirty.len(), deep: start..log.len(), page }
+        });
+    }
+
+    fn merge(
+        &self,
+        caller: &WatchWorkerOutput,
+        workers: &[WatchWorkerOutput],
+        dirty: &mut Vec<usize>,
+        page: &mut u32,
+        mut report: impl FnMut(std::time::Duration, usize, usize),
+    ) {
+        // Exactly three LPT buckets. Slots already follow increasing VA.
+        for bucket in 0..=workers.len() {
+            for slot in &self.slots {
+                if slot.bucket != bucket {
+                    continue;
+                }
+                let span = slot.result.get().expect("missing VAD result");
+                let out = if span.owner == 0 { caller } else { &workers[span.owner - 1] };
+                dirty.extend_from_slice(&out.dirty[span.dirty.clone()]);
+                if span.page != 0 {
+                    *page = span.page;
+                }
+                for &(took, bytes, pages) in &out.deep_calls[span.deep.clone()] {
+                    report(took, bytes, pages);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod vad_queue_tests {
+    use super::*;
+
+    fn plan(sizes_mib: &[usize], threads: usize, enabled: bool) -> Option<VadQueue> {
+        let runs: Vec<_> = sizes_mib.iter().enumerate()
+            .map(|(i, &size)| (i * (128 << 20), size << 20)).collect();
+        let groups: Vec<_> = (0..runs.len()).map(|i| i..i + 1).collect();
+        let mut buckets = std::array::from_fn(|_| Vec::new());
+        let mut q = VadQueue::default();
+        let used = assign_alloc_groups_for_pool(
+            &runs, &groups, threads, &mut buckets, enabled.then_some(&mut q),
+        );
+        (used == 3 && q.active).then_some(q)
+    }
+
+    #[test]
+    fn exact_opt_in_and_dispatch_boundaries() {
+        for v in [None, Some(""), Some("0"), Some("true"), Some(" 1"), Some("2")] {
+            assert!(!vad_queue_requested(v));
+        }
+        assert!(vad_queue_requested(Some("1")));
+        assert!(plan(&[8; 12], 3, false).is_none());
+        assert!(plan(&[], 3, true).is_none());
+        assert!(plan(&[0; 12], 3, true).is_none());
+        assert!(plan(&[8; 11], 3, true).is_none());
+        let mut sizes = [5; 12];
+        sizes[0] = 8; // 63 MiB
+        assert!(plan(&sizes, 3, true).is_none());
+        sizes[0] = 9;
+        assert!(plan(&sizes, 3, true).is_some());
+        sizes[0] = 55; // exactly half
+        assert!(plan(&sizes, 3, true).is_none());
+        sizes[0] = 90;
+        assert!(plan(&sizes, 3, true).is_none());
+        for actual_threads in [0, 1, 2, 4] {
+            assert!(plan(&[8; 12], actual_threads, true).is_none());
+        }
+    }
+
+    #[test]
+    fn whole_groups_once_and_reports_in_lpt_order() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let runs: Vec<_> = (0..24).map(|i| (i * (4 << 20), 4 << 20)).collect();
+        let groups: Vec<_> = (0..12).map(|i| 2 * i..2 * i + 2).collect();
+        let mut buckets = std::array::from_fn(|_| Vec::new());
+        let active = assign_alloc_groups_lpt(&runs, &groups, 3, &mut buckets);
+        assert_eq!(active, 3);
+        let expected: Vec<_> = buckets.iter().flatten().cloned().flatten().collect();
+        assert_ne!(expected, (0..24).collect::<Vec<_>>());
+
+        let mut q = VadQueue::default();
+        assert_eq!(assign_alloc_groups_for_pool(&runs, &groups, 3, &mut buckets, Some(&mut q)), 3);
+        assert!(q.active);
+        let seen: Vec<_> = (0..24).map(|_| AtomicUsize::new(0)).collect();
+        let work = |owner: usize| {
+            q.drain(|slice| {
+                assert_eq!(slice.len(), 2);
+                assert_eq!(slice.start % 2, 0);
+                for i in slice.clone() {
+                    seen[i].fetch_add(1, Ordering::Relaxed);
+                }
+                VadSpan {
+                    owner,
+                    dirty: slice.clone(),
+                    deep: slice.clone(),
+                    page: slice.end as u32,
+                }
+            });
+        };
+        std::thread::scope(|s| {
+            s.spawn(|| work(1));
+            s.spawn(|| work(2));
+            work(0);
+        });
+        work(0);
+        assert!(seen.iter().all(|n| n.load(Ordering::Relaxed) == 1));
+        let fixture = || WatchWorkerOutput {
+            dirty: (100..124).collect(),
+            deep_calls: (0..24).map(|i| (std::time::Duration::ZERO, i, 1)).collect(),
+            ..Default::default()
+        };
+        let mut dirty = vec![42];
+        let mut page = 0;
+        let mut deep = Vec::new();
+        q.merge(&fixture(), &[fixture(), fixture()], &mut dirty, &mut page, |_, i, n| deep.push((i, n)));
+        assert_eq!(dirty[0], 42);
+        assert_eq!(dirty[1..], expected.iter().map(|&i| i + 100).collect::<Vec<_>>());
+        assert_eq!(deep, expected.iter().map(|&i| (i, 1)).collect::<Vec<_>>());
+        assert_eq!(page, *expected.last().unwrap() as u32 + 1);
+    }
+
+    #[test]
+    fn panic_does_not_repeat_a_claim_or_poison_the_next_plan() {
+        let mut q = plan(&[8; 12], 3, true).unwrap();
+        let failed = std::panic::catch_unwind(|| q.drain(|_| panic!("synthetic worker panic")));
+        assert!(failed.is_err());
+        let mut left = 0;
+        q.drain(|_| {
+            left += 1;
+            VadSpan::default()
+        });
+        assert_eq!(left, 11);
+        assert_eq!(q.slots.iter().filter(|s| s.result.get().is_none()).count(), 1);
+        let previous = (q.slots.as_ptr(), q.order.as_ptr());
+        let runs: Vec<_> = (0..12).map(|i| (i * (16 << 20), (i + 1) << 20)).collect();
+        let groups: Vec<_> = (0..12).map(|i| i..i + 1).collect();
+        let mut buckets = std::array::from_fn(|_| Vec::new());
+        assert_eq!(assign_alloc_groups_for_pool(&runs, &groups, 3, &mut buckets, Some(&mut q)), 3);
+        assert!(q.active);
+        assert_eq!(previous, (q.slots.as_ptr(), q.order.as_ptr()));
+        assert!(q.slots.iter().all(|s| s.result.get().is_none()));
+        let mut order = Vec::new();
+        q.drain(|slice| {
+            order.push(slice.start);
+            VadSpan::default()
+        });
+        assert_eq!(order, (0..12).rev().collect::<Vec<_>>());
+
+        // Reusing the same allocation count must not revive a stale active flag.
+        let mut dominated = runs.clone();
+        dominated[11].1 = 128 << 20;
+        assert_eq!(assign_alloc_groups_for_pool(&dominated, &groups, 3, &mut buckets, Some(&mut q)), 3);
+        assert!(!q.active);
+        assert_eq!(assign_alloc_groups_for_pool(&[], &[], 3, &mut buckets, Some(&mut q)), 0);
+        assert!(!q.active);
+    }
+}
+
 #[derive(Clone, Copy)]
 struct WatchBatch {
+    queued: bool,
     runs_ptr: *const (usize, usize),
     runs_len: usize,
     ranges_ptr: *const (usize, usize),
@@ -293,6 +573,8 @@ struct WatchPoolState {
     panicked: bool,
     shutdown: bool,
     batch: Option<WatchBatch>,
+    cached_queue: Option<Arc<VadQueue>>,
+    queued_output: WatchWorkerOutput,
     buckets: [Vec<std::ops::Range<usize>>; MAX_WATCH_THREADS],
     worker_active: [bool; MAX_WATCH_WORKERS],
     outputs: [WatchWorkerOutput; MAX_WATCH_WORKERS],
@@ -334,6 +616,8 @@ impl WatchPool {
                 panicked: false,
                 shutdown: false,
                 batch: None,
+                cached_queue: None,
+                queued_output: WatchWorkerOutput::default(),
                 buckets: std::array::from_fn(|_| Vec::new()),
                 worker_active: [false; MAX_WATCH_WORKERS],
                 outputs: std::array::from_fn(|_| WatchWorkerOutput::default()),
@@ -390,17 +674,36 @@ impl WatchPool {
         let measure = measurement.is_some();
         let deep = super::super::write_watch_stats::deep();
         let batch_t0 = measure.then(std::time::Instant::now);
-        let (active_workers, caller_slices) = {
+        let (active_workers, caller_slices, queue, mut queued_output) = {
             let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            let num_buckets =
-                assign_alloc_groups_lpt(runs, alloc_groups, total_threads, &mut st.buckets);
+            let WatchPoolState { cached_queue, buckets, .. } = &mut *st;
+            // Keep the original static branch if the cache cannot be borrowed
+            // exclusively. No mutation of an Arc still held by another thread.
+            let scratch = if total_threads == 3 && alloc_groups.len() >= 12 && vad_queue_enabled() {
+                Arc::get_mut(cached_queue.get_or_insert_with(|| Arc::new(VadQueue::default())))
+            } else {
+                None
+            };
+            let (num_buckets, queued) = if let Some(q) = scratch {
+                let n = assign_alloc_groups_for_pool(runs, alloc_groups, total_threads, buckets, Some(&mut *q));
+                (n, q.active)
+            } else {
+                (assign_alloc_groups_lpt(runs, alloc_groups, total_threads, buckets), false)
+            };
+            let queue = if queued { cached_queue.clone() } else { None };
             if num_buckets < 2 {
                 return false;
             }
             let active_workers = num_buckets - 1;
+            let queued_output = if queued {
+                std::mem::take(&mut st.queued_output)
+            } else {
+                WatchWorkerOutput::default()
+            };
             let caller_slices = std::mem::take(&mut st.buckets[0]);
             st.panicked = false;
             st.batch = Some(WatchBatch {
+                queued,
                 runs_ptr: runs.as_ptr(),
                 runs_len: runs.len(),
                 ranges_ptr: ranges.as_ptr(),
@@ -413,13 +716,22 @@ impl WatchPool {
                 st.worker_active[w] = w < active_workers;
             }
             st.gen = st.gen.wrapping_add(1);
-            (active_workers, caller_slices)
+            (active_workers, caller_slices, queue, queued_output)
         };
         self.shared.start.notify_all();
 
-        // Caller thread scans bucket 0 (the heaviest OS allocation) directly with zero wakeup cost.
+        // Static path scans bucket 0. Queue participants claim whole allocations.
         let mut caller_m = measure.then(WatchMeasurement::default);
         let caller_ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if let Some(q) = &queue {
+                unsafe {
+                    q.scan(
+                        0, runs, ranges, buf, &mut queued_output.dirty, &mut queued_output.deep_calls,
+                        caller_m.as_mut(), deep,
+                    );
+                }
+                return;
+            }
             for slice in &caller_slices {
                 for &(base, size) in &runs[slice.clone()] {
                     take_written_with_fallback(
@@ -445,23 +757,34 @@ impl WatchPool {
             }
             st.buckets[0] = caller_slices;
             st.batch = None;
+            if queue.is_some() {
+                st.queued_output = queued_output;
+            }
             worker_panicked = st.panicked;
             if caller_ran.is_ok() && !worker_panicked {
-                for w in 0..active_workers {
-                    let out = &mut st.outputs[w];
-                    dirty.extend_from_slice(&out.dirty);
-                    out.dirty.clear();
-                    if out.page != 0 {
-                        *page = out.page;
-                    }
-                    total_calls += out.calls;
-                    out.calls = 0;
-                    if deep {
-                        for (took, bytes, pages) in out.deep_calls.drain(..) {
-                            super::super::write_watch_stats::watch_call(took, bytes, pages);
+                if let Some(q) = &queue {
+                    let workers = &st.outputs[..active_workers];
+                    total_calls += workers.iter().map(|out| out.calls).sum::<u64>();
+                    q.merge(
+                        &st.queued_output, workers, dirty, page, super::super::write_watch_stats::watch_call,
+                    );
+                } else {
+                    for w in 0..active_workers {
+                        let out = &mut st.outputs[w];
+                        dirty.extend_from_slice(&out.dirty);
+                        out.dirty.clear();
+                        if out.page != 0 {
+                            *page = out.page;
                         }
-                    } else {
-                        out.deep_calls.clear();
+                        total_calls += out.calls;
+                        out.calls = 0;
+                        if deep {
+                            for (took, bytes, pages) in out.deep_calls.drain(..) {
+                                super::super::write_watch_stats::watch_call(took, bytes, pages);
+                            }
+                        } else {
+                            out.deep_calls.clear();
+                        }
                     }
                 }
             }
@@ -502,7 +825,7 @@ fn watch_worker_loop(worker_idx: usize, thread_name: &'static str, shared: Arc<W
     let mut buf: Vec<*mut c_void> = vec![std::ptr::null_mut(); WATCH_BUF_LEN];
     let mut seen = 0u64;
     loop {
-        let (my_slices, batch, mut local_dirty, mut local_deep) = {
+        let (my_slices, batch, mut local_dirty, mut local_deep, queue) = {
             let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 if st.shutdown {
@@ -516,7 +839,8 @@ fn watch_worker_loop(worker_idx: usize, thread_name: &'static str, shared: Arc<W
                         let slices = std::mem::take(&mut st.buckets[worker_idx + 1]);
                         let dirty = std::mem::take(&mut st.outputs[worker_idx].dirty);
                         let deep = std::mem::take(&mut st.outputs[worker_idx].deep_calls);
-                        break (slices, batch, dirty, deep);
+                        let queue = if batch.queued { st.cached_queue.clone() } else { None };
+                        break (slices, batch, dirty, deep, queue);
                     }
                 }
                 st = shared.start.wait(st).unwrap_or_else(|e| e.into_inner());
@@ -529,6 +853,13 @@ fn watch_worker_loop(worker_idx: usize, thread_name: &'static str, shared: Arc<W
         let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
             let runs = std::slice::from_raw_parts(batch.runs_ptr, batch.runs_len);
             let ranges = std::slice::from_raw_parts(batch.ranges_ptr, batch.ranges_len);
+            if let Some(q) = &queue {
+                q.scan(
+                    worker_idx + 1, runs, ranges, &mut buf, &mut local_dirty, &mut local_deep,
+                    local_m.as_mut(), batch.deep,
+                );
+                return;
+            }
             for slice in &my_slices {
                 for &(base, size) in &runs[slice.clone()] {
                     take_written_with_fallback_recorded(
@@ -544,6 +875,8 @@ fn watch_worker_loop(worker_idx: usize, thread_name: &'static str, shared: Arc<W
                 }
             }
         }));
+        // Relinquish this generation before the last completion releases the caller.
+        drop(queue);
         let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
         if ran.is_err() {
             st.panicked = true;

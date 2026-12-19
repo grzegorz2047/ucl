@@ -181,6 +181,23 @@ pub fn host_main(boot_path: &Path) -> i32 {
     if std::env::var_os("UCL_ACTIVITY").is_none() && boot.config.activity {
         std::env::set_var("UCL_ACTIVITY", "1");
     }
+    if !boot.config.env.is_empty() {
+        let (applied, rejected) = crate::config::apply_config_env_entries(
+            &boot.config.env,
+            |k| std::env::var_os(k).is_some(),
+            |k, v| std::env::set_var(k, v),
+        );
+        if !applied.is_empty() {
+            crate::xlog_info!("config [env]: applied {} UCL_* override(s): {}", applied.len(), applied.join(", "));
+        }
+        if !rejected.is_empty() {
+            crate::xlog_warn!(
+                "config [env]: ignored {} non-UCL_* key(s): {}",
+                rejected.len(),
+                rejected.join(", ")
+            );
+        }
+    }
     if boot.config.tile_telemetry && std::env::var("UCL_TILE_TELEMETRY").map_or(true, |v| v.trim() != "0") {
         crate::hle::d3d12x::memory_report::set_tile_telemetry(true);
     }
