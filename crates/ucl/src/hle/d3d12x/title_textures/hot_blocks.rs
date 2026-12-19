@@ -388,16 +388,32 @@ fn touch_hot(h: &mut HotBlocks, b: usize, now: std::time::Instant, frame: u64) {
         }
         None => (frame, if promoted_from_evicted { 2 } else { 1 }),
     };
+    // Never shrink an existing forward grace timestamp (e.g., a bounded `mark_hot` TLS grace
+    // window) backwards when a consumed write lands earlier in that same window.
+    let next_t = prev_t.map_or(now, |old_t| old_t.max(now));
     // Refreshing an already-hot block forward only extends its lifetime without changing hot-block
-    // membership or coalesced runs; bump `version` only when membership grows or time moves back.
-    if prev_t.is_none_or(|old_t| now < old_t) {
+    // membership or coalesced runs; bump `version` only when membership grows.
+    if prev_t.is_none() {
         h.version = h.version.wrapping_add(1);
     }
-    h.hot.insert(b, now);
-    h.hot_frames.insert(b, HotFrameMeta { instant: now, last_frame, write_frames });
+    h.hot.insert(b, next_t);
+    h.hot_frames.insert(b, HotFrameMeta { instant: next_t, last_frame, write_frames });
 }
 
 pub(super) static HOT: Mutex<Option<HotBlocks>> = Mutex::new(None);
+/// Global monotonic epoch bumped under `HOT.lock()` whenever any block is evicted or cleared from
+/// `HOT`, so per-thread `mark_hot` fast-reject caches invalidate immediately across all threads.
+static HOT_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+pub(super) fn hot_epoch() -> u64 {
+    HOT_EPOCH.load(Ordering::Acquire)
+}
+
+#[inline]
+pub(super) fn bump_hot_epoch() {
+    HOT_EPOCH.fetch_add(1, Ordering::Release);
+}
 /// the ranges of the last look, for the walk
 pub(super) static WALK_RANGES: Mutex<Option<Arc<Vec<(usize, usize)>>>> = Mutex::new(None);
 /// a look is at its write-watch calls: the walk stays out of the way (the kernel does one such
@@ -533,6 +549,7 @@ fn hot_runs_in_allocs_framed_tracked(
     });
     if h.hot.len() != hot_before {
         h.version = h.version.wrapping_add(1);
+        bump_hot_epoch();
     }
     if evicted_one_shot {
         prune_recent_evicted(&mut h.recent_evicted_one_shot, now);

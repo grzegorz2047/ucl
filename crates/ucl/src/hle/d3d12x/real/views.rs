@@ -847,11 +847,16 @@ pub(super) unsafe extern "system" fn dev_create_cbv_x(this: *mut c_void, desc: *
     };
     let (va, size) = desc.as_ref().map_or((0, 0), |d| (d.BufferLocation, d.SizeInBytes));
     check_desc_window(super::super::va_checks::Site::DescCbv, va, size as u64);
-    let words = cbv_at(crate::gpu::uma::get(), va, size).unwrap_or_else(|| {
-        note_buffer_view();
-        crate::gpu::desc::cbv_words(0, 0)
-    });
-    mark_descriptor_buffer_hot(va, size as u64);
+    let words = match cbv_at(crate::gpu::uma::get(), va, size) {
+        Some(words) => {
+            mark_descriptor_buffer_hot(va, size as u64);
+            words
+        }
+        None => {
+            note_buffer_view();
+            crate::gpu::desc::cbv_words(0, 0)
+        }
+    };
     super::super::gpu_view_demand::want(super::super::gpu_view_demand::Path::Cbv, va, size as u64);
     let _slot_guard = begin_untracked_slot_overwrite(&slot);
     super::super::console_heap::write(&slot, &words);
