@@ -519,3 +519,13 @@ fn tight_vram_uses_2mib_small_tex_heaps_and_parses_always_proactive_mode() {
     assert_eq!(parse_l0_spill_mode(Some("1")), SmallTexL0SpillMode::PressureOrProactive);
     assert_eq!(parse_l0_spill_mode(Some("0")), SmallTexL0SpillMode::Off);
 }
+
+#[test]
+fn wine_uses_2mib_small_tex_heaps_regardless_of_reported_vram() {
+    const GIB: u64 = 1 << 30;
+    assert_eq!(heap_bytes_for_host(Some(8 * GIB), true), TIGHT_VRAM_HEAP_BYTES);
+    assert_eq!(heap_bytes_for_host(Some(16 * GIB), true), TIGHT_VRAM_HEAP_BYTES);
+    assert_eq!(heap_bytes_for_host(None, true), TIGHT_VRAM_HEAP_BYTES);
+    assert_eq!(heap_bytes_for_host(Some(8 * GIB), false), HEAP_BYTES);
+    assert_eq!(heap_bytes_for_host(Some(6 * GIB), false), TIGHT_VRAM_HEAP_BYTES);
+}

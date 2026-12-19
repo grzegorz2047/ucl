@@ -59,10 +59,26 @@ pub(super) fn keep_from(env: Option<&str>) -> u64 {
 // any pool lock and never call the memory tracker from an allocation hot path.
 static SCRATCH_PRESSURE: AtomicU64 = AtomicU64::new(0);
 
+/// Parse `UCL_ADAPTIVE_SCRATCH`: explicit `"0"`/`"false"`/`"off"` disables, explicit
+/// `"1"`/`"true"`/`"on"` enables, and unset defaults ON under unified-memory Wine hosts
+/// (keeping native Windows strictly default OFF).
+pub(super) fn parse_adaptive_scratch(env: Option<&str>, under_wine: bool) -> bool {
+    match env.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") => false,
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on") => true,
+        _ => under_wine,
+    }
+}
+
 pub(in crate::hle::d3d12x) fn sample_scratch_pressure() {
     use super::super::{governor, vram};
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var("UCL_ADAPTIVE_SCRATCH").is_ok_and(|s| s.trim() == "1")) {
+    if !*ON.get_or_init(|| {
+        parse_adaptive_scratch(
+            std::env::var("UCL_ADAPTIVE_SCRATCH").ok().as_deref(),
+            crate::util::under_wine(),
+        )
+    }) {
         return;
     }
     let level = governor::level();

@@ -822,3 +822,15 @@ fn records_for_falls_back_to_whole_before_shrinking_halves() {
         assert_eq!(TWO_PASS[TP_SHRUNK].load(Ordering::Relaxed), shrunk_before);
     }
 }
+
+#[test]
+fn adaptive_scratch_defaults_on_under_wine_and_respects_overrides() {
+    assert!(!parse_adaptive_scratch(None, false));
+    assert!(parse_adaptive_scratch(None, true));
+    assert!(!parse_adaptive_scratch(Some("0"), true));
+    assert!(!parse_adaptive_scratch(Some("off"), true));
+    assert!(parse_adaptive_scratch(Some("1"), false));
+    assert!(parse_adaptive_scratch(Some("true"), false));
+    assert!(parse_adaptive_scratch(Some("bad"), true));
+    assert!(!parse_adaptive_scratch(Some("bad"), false));
+}
