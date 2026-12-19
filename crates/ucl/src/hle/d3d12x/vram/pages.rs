@@ -154,13 +154,13 @@ pub(super) const COARSE_EMERGENCY_HEAP_PAGES: u32 = COARSE_RESERVE_TILES as u32;
 pub(super) const DRAINING_POOL_FREE_NUM: usize = 3;
 pub(super) const DRAINING_POOL_FREE_DEN: usize = 4;
 /// Slack-over-cap (`target_slack_over_cap()`, `> 128 MiB`) draining-pool compaction free-ratio
-/// numerator/denominator (`>= 50%` free), active only under opt-in `UCL_VRAM_POOL_COMPACT=1`.
+/// numerator/denominator (`>= 25%` free), active only under opt-in `UCL_VRAM_POOL_COMPACT=1`.
 pub(super) const DRAINING_POOL_SLACK_FREE_NUM: usize = 1;
-pub(super) const DRAINING_POOL_SLACK_FREE_DEN: usize = 2;
+pub(super) const DRAINING_POOL_SLACK_FREE_DEN: usize = 4;
 /// Maximum live tiles migrated out of a single draining pool heap in one compaction step (4 MiB).
 pub(super) const COMPACT_MAX_LIVE_TILES_PER_HEAP: usize = 64;
-/// Maximum live tiles migrated per heap during 50%-free slack-over-cap compaction (2 MiB).
-pub(super) const COMPACT_SLACK_MAX_LIVE_TILES_PER_HEAP: usize = 32;
+/// Maximum live tiles migrated per heap during 25%-free slack-over-cap compaction (3 MiB).
+pub(super) const COMPACT_SLACK_MAX_LIVE_TILES_PER_HEAP: usize = 48;
 /// Maximum draining pool heaps compacted per pressure reclaim pass.
 pub(super) const COMPACT_MAX_HEAPS_PER_PASS: usize = 1;
 /// Maximum draining pool heaps compacted per pass when `target_slack_over_cap()` under
@@ -231,10 +231,10 @@ impl CompactionThresholdPolicy {
     /// Whether destination heap `dst_h` (with `dst_len` free of `dst_cap`) may receive tiles
     /// migrated out of `src_h` (with optional `src_free` free tiles):
     /// - Always accepts truly denser non-empty pools (`0 < dst_len < drain_threshold`).
-    /// - Under `SLACK_OVER_CAP`, also permits strictly monotonic consolidation among `50%..75%`
+    /// - Under `SLACK_OVER_CAP`, also permits strictly monotonic consolidation among `25%..75%`
     ///   free peer heaps (`dst_len < hard_drain` and `(dst_len, dst_h) < (src_free, src_h)`),
-    ///   turning pairs of half-full pools into full + empty sealable pools with zero oscillation
-    ///   and without contaminating `>= 75%` draining or empty pools.
+    ///   turning pairs of partially-drained pools into full + empty sealable pools with zero
+    ///   oscillation and without contaminating `>= 75%` draining or empty pools.
     #[inline]
     pub(super) const fn dest_accepts_heap(
         self,
@@ -4675,6 +4675,28 @@ pub(super) unsafe fn compact_draining_pools_with_deadline(
     outcome
 }
 
+/// Pure Step-2 shadow-resource eligibility check for draining-pool compaction: only single-sample,
+/// single-slice 2D textures with a valid mip range can be copied via temporary shadow resources.
+#[inline]
+pub(super) fn is_compaction_shadow_desc_eligible(rdesc: &D3D12_RESOURCE_DESC, levels_end: u32) -> bool {
+    rdesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && rdesc.DepthOrArraySize == 1
+        && rdesc.SampleDesc.Count == 1
+        && rdesc.MipLevels > 0
+        && levels_end <= rdesc.MipLevels as u32
+}
+
+/// Return the next draining-pool compaction candidate whose heap has not been rejected in Step 2,
+/// along with the remaining tail slice so callers advance without head-of-line starvation.
+#[inline]
+pub(super) fn select_next_unskipped_compaction_candidate<'a>(
+    candidates: &'a [DrainingHeapCandidate],
+    skipped_heaps: &std::collections::HashSet<u32>,
+) -> Option<(&'a DrainingHeapCandidate, &'a [DrainingHeapCandidate])> {
+    let idx = candidates.iter().position(|c| !skipped_heaps.contains(&c.heap))?;
+    Some((&candidates[idx], &candidates[idx + 1..]))
+}
+
 unsafe fn compact_one_draining_heap(
     dev: &ID3D12Device,
     dev_key: usize,
@@ -4721,130 +4743,145 @@ unsafe fn compact_one_draining_heap(
         return CompactOneResult::HandoffBusy;
     };
 
-    // Step 1: Under `PAGES`, pick the cheapest draining candidate heap whose EVERY live page
-    // belongs exclusively to a cold, single-owner, read-only, pure-single-heap mapped `Levels` group.
-    let step1 = {
-        let mut g = lock_pages();
-        let Some(Some(pages)) = g.get_mut(&dev_key) else {
-            return CompactOneResult::NoWork;
-        };
-        if pages.pool.is_compaction_sync_unordered() {
+    // Retry Step 1 -> Step 2 across draining candidates while skipping any heap whose Step-2
+    // lease/desc/shadow setup was rejected, avoiding head-of-line starvation of compactable heaps
+    // behind a cubemap/array texture or transient reserved-resource failure.
+    let mut skipped_heaps: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let step12_deadline = deadline.min(std::time::Instant::now() + COMPACT_MAX_WALL_DEFAULT);
+    let (candidate, plans, unadopted_leased, shadows, pages_queue_raw) = loop {
+        if std::time::Instant::now() >= deadline || dev.GetDeviceRemovedReason().is_err() {
             return CompactOneResult::NoWork;
         }
-        if !COMPACTION_HANDOFF_GATE.is_still_clean(handoff_snap) {
-            return CompactOneResult::HandoffBusy;
-        }
-        let pages_q_raw = pages.queue.as_raw() as usize;
-        let candidates = pages
-            .pool
-            .draining_compaction_candidates_with_policy(pages.pool_pages, policy);
-        let plan_deadline = deadline.min(std::time::Instant::now() + COMPACT_MAX_WALL_DEFAULT);
-        let mut chosen = None;
-        for cand in candidates {
-            if std::time::Instant::now() >= plan_deadline {
-                break;
+        // Step 1: Under `PAGES`, pick the cheapest draining candidate heap whose EVERY live page
+        // belongs exclusively to a cold, single-owner, read-only, pure-single-heap mapped `Levels` group.
+        let step1 = {
+            let mut g = lock_pages();
+            let Some(Some(pages)) = g.get_mut(&dev_key) else {
+                return CompactOneResult::NoWork;
+            };
+            if pages.pool.is_compaction_sync_unordered() {
+                return CompactOneResult::NoWork;
             }
             if !COMPACTION_HANDOFF_GATE.is_still_clean(handoff_snap) {
                 return CompactOneResult::HandoffBusy;
             }
-            let Some(plans) = plan_draining_heap_compaction(
-                cand,
-                &pages.pages,
-                &pages.extra_pages,
-                &pages.gpu_pages,
-                &pages.targets,
-                &pages.mapped_dirty,
-                |key, va| pages.target_meta(key, va).adopted,
-                now_ms,
-            ) else {
-                continue;
-            };
-            let mut unadopted: HashMap<usize, ID3D12Resource> = HashMap::new();
-            let mut adopted: Vec<usize> = Vec::new();
-            let mut lease_ok = true;
-            for p in &plans {
-                if !p.adopted {
-                    if !unadopted.contains_key(&p.key) {
-                        let raw = p.key as *mut c_void;
-                        if let Some(res) = ID3D12Resource::from_raw_borrowed(&raw).cloned() {
-                            unadopted.insert(p.key, res);
-                        } else {
-                            lease_ok = false;
-                            break;
+            let pages_q_raw = pages.queue.as_raw() as usize;
+            let candidates = pages
+                .pool
+                .draining_compaction_candidates_with_policy(pages.pool_pages, policy);
+            let mut chosen = None;
+            let mut remaining = candidates.as_slice();
+            while let Some((&cand, rest)) =
+                select_next_unskipped_compaction_candidate(remaining, &skipped_heaps)
+            {
+                remaining = rest;
+                if std::time::Instant::now() >= step12_deadline {
+                    break;
+                }
+                if !COMPACTION_HANDOFF_GATE.is_still_clean(handoff_snap) {
+                    return CompactOneResult::HandoffBusy;
+                }
+                let Some(plans) = plan_draining_heap_compaction(
+                    cand,
+                    &pages.pages,
+                    &pages.extra_pages,
+                    &pages.gpu_pages,
+                    &pages.targets,
+                    &pages.mapped_dirty,
+                    |key, va| pages.target_meta(key, va).adopted,
+                    now_ms,
+                ) else {
+                    continue;
+                };
+                let mut unadopted: HashMap<usize, ID3D12Resource> = HashMap::new();
+                let mut adopted: Vec<usize> = Vec::new();
+                let mut lease_ok = true;
+                for p in &plans {
+                    if !p.adopted {
+                        if !unadopted.contains_key(&p.key) {
+                            let raw = p.key as *mut c_void;
+                            if let Some(res) = ID3D12Resource::from_raw_borrowed(&raw).cloned() {
+                                unadopted.insert(p.key, res);
+                            } else {
+                                lease_ok = false;
+                                break;
+                            }
                         }
+                    } else if !adopted.contains(&p.key) {
+                        adopted.push(p.key);
                     }
-                } else if !adopted.contains(&p.key) {
-                    adopted.push(p.key);
+                }
+                if lease_ok {
+                    chosen = Some((cand, plans, unadopted, adopted, pages_q_raw));
+                    break;
                 }
             }
-            if lease_ok {
-                chosen = Some((cand, plans, unadopted, adopted, pages_q_raw));
-                break;
-            }
+            chosen
+        };
+        let Some((candidate, plans, mut unadopted_leased, adopted_keys, pages_queue_raw)) = step1 else {
+            return CompactOneResult::NoWork;
+        };
+
+        // Step 2: Strictly outside `PAGES`, lease adopted COM targets, create shadow `COMMON`-state
+        // reserved resources + direct command allocator/list, and record + close the shadow copy list
+        // before draining queues or holding queue turns.
+        if !COMPACTION_HANDOFF_GATE.is_still_clean(handoff_snap) {
+            drop(unadopted_leased);
+            return CompactOneResult::HandoffBusy;
         }
-        chosen
-    };
-    let Some((candidate, plans, mut unadopted_leased, adopted_keys, pages_queue_raw)) = step1 else {
-        return CompactOneResult::NoWork;
-    };
-
-    // Step 2: Strictly outside `PAGES`, lease adopted COM targets, create shadow `COMMON`-state
-    // reserved resources + direct command allocator/list, and record + close the shadow copy list
-    // before draining queues or holding queue turns.
-    if !COMPACTION_HANDOFF_GATE.is_still_clean(handoff_snap) {
-        drop(unadopted_leased);
-        return CompactOneResult::HandoffBusy;
-    }
-    for (k, res) in lease_adopted_page_targets(&adopted_keys) {
-        unadopted_leased.insert(k, res);
-    }
-    if plans.iter().any(|p| !unadopted_leased.contains_key(&p.key))
-        || dev.GetDeviceRemovedReason().is_err()
-        || std::time::Instant::now() >= deadline
-    {
-        drop(unadopted_leased);
-        return CompactOneResult::NoWork;
-    }
-
-    let mut shadows: HashMap<usize, (ID3D12Resource, ID3D12Resource)> = HashMap::new();
-    for p in &plans {
-        let res = &unadopted_leased[&p.key];
-        let mut rdesc = res.GetDesc();
-        if rdesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
-            || rdesc.DepthOrArraySize != 1
-            || rdesc.SampleDesc.Count != 1
-            || rdesc.MipLevels == 0
-            || p.levels_range.end > rdesc.MipLevels as u32
-        {
-            drop(shadows);
+        for (k, res) in lease_adopted_page_targets(&adopted_keys) {
+            unadopted_leased.insert(k, res);
+        }
+        if dev.GetDeviceRemovedReason().is_err() || std::time::Instant::now() >= deadline {
             drop(unadopted_leased);
             return CompactOneResult::NoWork;
         }
-        if shadows.contains_key(&p.key) {
+        if plans.iter().any(|p| !unadopted_leased.contains_key(&p.key)) {
+            drop(unadopted_leased);
+            skipped_heaps.insert(candidate.heap);
             continue;
         }
-        rdesc.Layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE;
-        rdesc.Flags = D3D12_RESOURCE_FLAG_NONE;
-        let Ok(tmp_src) = super::super::real::native_create_reserved_resource(
-            dev,
-            &rdesc,
-            D3D12_RESOURCE_STATE_COMMON.0 as u32,
-        ) else {
+
+        let mut shadows: HashMap<usize, (ID3D12Resource, ID3D12Resource)> = HashMap::new();
+        let mut step2_rejected = false;
+        for p in &plans {
+            let res = &unadopted_leased[&p.key];
+            let mut rdesc = res.GetDesc();
+            if !is_compaction_shadow_desc_eligible(&rdesc, p.levels_range.end) {
+                step2_rejected = true;
+                break;
+            }
+            if shadows.contains_key(&p.key) {
+                continue;
+            }
+            rdesc.Layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE;
+            rdesc.Flags = D3D12_RESOURCE_FLAG_NONE;
+            let Ok(tmp_src) = super::super::real::native_create_reserved_resource(
+                dev,
+                &rdesc,
+                D3D12_RESOURCE_STATE_COMMON.0 as u32,
+            ) else {
+                step2_rejected = true;
+                break;
+            };
+            let Ok(tmp_dst) = super::super::real::native_create_reserved_resource(
+                dev,
+                &rdesc,
+                D3D12_RESOURCE_STATE_COMMON.0 as u32,
+            ) else {
+                step2_rejected = true;
+                break;
+            };
+            shadows.insert(p.key, (tmp_src, tmp_dst));
+        }
+        if step2_rejected {
             drop(shadows);
             drop(unadopted_leased);
-            return CompactOneResult::NoWork;
-        };
-        let Ok(tmp_dst) = super::super::real::native_create_reserved_resource(
-            dev,
-            &rdesc,
-            D3D12_RESOURCE_STATE_COMMON.0 as u32,
-        ) else {
-            drop(shadows);
-            drop(unadopted_leased);
-            return CompactOneResult::NoWork;
-        };
-        shadows.insert(p.key, (tmp_src, tmp_dst));
-    }
+            skipped_heaps.insert(candidate.heap);
+            continue;
+        }
+        break (candidate, plans, unadopted_leased, shadows, pages_queue_raw);
+    };
 
     let alloc: ID3D12CommandAllocator = match super::super::title_textures::own_work(|| {
         dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
