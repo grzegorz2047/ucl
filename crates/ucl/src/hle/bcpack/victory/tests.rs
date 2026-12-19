@@ -168,3 +168,50 @@ fn all_bc_fixtures_and_packers_match_baseline() {
         assert_eq!(block[0].trailing_zeros() as usize, mode, "BC7 mode {mode} header bit");
     }
 }
+
+#[test]
+fn streaming_decode_caps_scratch_at_8kib_and_matches_full_records_bit_for_bit() {
+    let tables = Tables::builtin();
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/data/bcpack");
+    let max_scratch = STREAM_BLOCKS * 32;
+    assert_eq!(max_scratch, 8192);
+
+    let mut scratch = Vec::new();
+    // 1) BC1: 8192 blocks = 32 streaming chunks (exercises HISTORY=256 wrap-around).
+    let bc1_src = std::fs::read(dir.join("bc1-8192-3.bin")).unwrap();
+    let mut bc1_stream = vec![0u8; 8192 * 8];
+    decode_with_scratch(1, &bc1_src, &mut bc1_stream, tables, &mut scratch).unwrap();
+    assert!(scratch.capacity() > 0 && scratch.capacity() <= max_scratch);
+    let (bc1_recs, bc1_lanes, bc1_per) = records(1, &bc1_src, 8192).unwrap();
+    let mut bc1_ref = vec![0u8; 8192 * 8];
+    plain(
+        bc1_recs.chunks_exact(bc1_lanes * bc1_per),
+        bc1_ref.chunks_exact_mut(8),
+        tables.bc1,
+        &BC1,
+        |s| bc1_residual(tables, s),
+        bc1_pack,
+    )
+    .unwrap();
+    assert_eq!(bc1_stream, bc1_ref);
+
+    // 2) BC7: 4096 blocks = 16 streaming chunks (32-byte records = exact 8 KiB scratch cap).
+    let bc7_src = std::fs::read(dir.join("bc7-8192-3.bin")).unwrap();
+    let mut bc7_stream = vec![0u8; 8192 * 8];
+    decode_with_scratch(7, &bc7_src, &mut bc7_stream, tables, &mut scratch).unwrap();
+    assert!(scratch.capacity() > 0 && scratch.capacity() <= max_scratch);
+    let cap_ptr = scratch.as_ptr();
+    let cap_len = scratch.capacity();
+
+    let (bc7_recs, bc7_lanes, bc7_per) = records(7, &bc7_src, 4096).unwrap();
+    let mut bc7_ref = vec![0u8; 8192 * 8];
+    bc7(bc7_recs.chunks_exact(bc7_lanes * bc7_per), bc7_ref.chunks_exact_mut(16), tables).unwrap();
+    assert_eq!(bc7_stream, bc7_ref);
+
+    // Re-decoding reuses the exact 8 KiB allocation with zero reallocation.
+    bc7_stream.fill(0);
+    decode_with_scratch(7, &bc7_src, &mut bc7_stream, tables, &mut scratch).unwrap();
+    assert_eq!(bc7_stream, bc7_ref);
+    assert_eq!(scratch.as_ptr(), cap_ptr);
+    assert_eq!(scratch.capacity(), cap_len);
+}
