@@ -3063,6 +3063,9 @@ void main() {
     s.x = min(g.x, max(most, 1));
     s.y = s.x == g.x ? min(g.y, max(most / max(g.x, 1), 1)) : 1;
     s.z = s.x == g.x && s.y == g.y ? min(g.z, max(most / max(g.x, 1) / max(g.y, 1), 1)) : 1;
+    // Empty axes can have zero slab size. Round counts must be well-defined
+    // even for a no-op, before the grid test suppresses all stores of work.
+    s = max(s, 1u);
     uint3 c = (g + s - 1) / s;
     bool partial = any(g == 0) ? false : c.x > rounds || c.y > rounds / max(c.x, 1) || c.z > rounds / max(c.x * c.y, 1);
     uint r = 0;
@@ -3102,6 +3105,9 @@ void main() {
     s.x = min(g.x, max(most, 1));
     s.y = s.x == g.x ? min(g.y, max(most / max(g.x, 1), 1)) : 1;
     s.z = s.x == g.x && s.y == g.y ? min(g.z, max(most / max(g.x, 1) / max(g.y, 1), 1)) : 1;
+    // Empty axes can have zero slab size. Round counts must be well-defined
+    // even for a no-op, before the grid test suppresses all stores of work.
+    s = max(s, 1u);
     uint3 c = (g + s - 1) / s;
     bool partial = any(g == 0) ? false : c.x > rounds || c.y > rounds / max(c.x, 1) || c.z > rounds / max(c.x * c.y, 1);
     uint r = 0;
@@ -3162,6 +3168,9 @@ void main() {
     s.x = min(g.x, max(most, 1));
     s.y = s.x == g.x ? min(g.y, max(most / max(g.x, 1), 1)) : 1;
     s.z = s.x == g.x && s.y == g.y ? min(g.z, max(most / max(g.x, 1) / max(g.y, 1), 1)) : 1;
+    // Empty axes can have zero slab size. Round counts must be well-defined
+    // even for a no-op, before the grid test suppresses all stores of work.
+    s = max(s, 1u);
     uint3 c = (g + s - 1) / s;
     bool partial = any(g == 0) ? false : c.x > rounds || c.y > rounds / max(c.x, 1) || c.z > rounds / max(c.x * c.y, 1);
     uint r = 0;
@@ -3205,6 +3214,9 @@ void main() {
     s.x = min(g.x, max(most, 1));
     s.y = s.x == g.x ? min(g.y, max(most / max(g.x, 1), 1)) : 1;
     s.z = s.x == g.x && s.y == g.y ? min(g.z, max(most / max(g.x, 1) / max(g.y, 1), 1)) : 1;
+    // Empty axes can have zero slab size. Round counts must be well-defined
+    // even for a no-op, before the grid test suppresses all stores of work.
+    s = max(s, 1u);
     uint3 c = (g + s - 1) / s;
     bool partial = any(g == 0) ? false : c.x > rounds || c.y > rounds / max(c.x, 1) || c.z > rounds / max(c.x * c.y, 1);
     uint r = 0;
