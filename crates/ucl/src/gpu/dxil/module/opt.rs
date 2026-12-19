@@ -2150,6 +2150,109 @@ impl Module {
                             }
                         }
                     }
+                    // In-place bit-exact folds on `select(c, const, const)` and `icmp(zext(i1), 0|1)`:
+                    // 1. `bin(k, select(c, ct, cf))` -> `select(c, bin(k, ct), bin(k, cf))` (i32)
+                    // 2. `uitofp/sitofp(select(c, ct, cf) to f32)` -> `select(c, f32(ct), f32(cf))`
+                    // 3. `icmp eq/ne (zext i1 x), 0|1` -> `x` or `xor(x, true)` (branch-foldable)
+                    if let Op::Bin(bop, a, b, 0) = op {
+                        if self.int_width(self.insts[i].ty) == Some(32)
+                            && matches!(bop, BinOp::Xor | BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or)
+                        {
+                            let eval32 = |x: u32, y: u32| -> u32 {
+                                match bop {
+                                    BinOp::Xor => x ^ y,
+                                    BinOp::Add => x.wrapping_add(y),
+                                    BinOp::Sub => x.wrapping_sub(y),
+                                    BinOp::And => x & y,
+                                    BinOp::Or => x | y,
+                                    _ => unreachable!(),
+                                }
+                            };
+                            let sel_folded = if let (Some(k), Value::Inst(j)) = (self.const_u64(a), b) {
+                                if let Op::Select(c, t, f) = self.insts[j as usize].op {
+                                    if let (Some(ct), Some(cf)) = (self.const_u64(t), self.const_u64(f)) {
+                                        Some((c, eval32(k as u32, ct as u32), eval32(k as u32, cf as u32)))
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else if let (Value::Inst(j), Some(k)) = (a, self.const_u64(b)) {
+                                if let Op::Select(c, t, f) = self.insts[j as usize].op {
+                                    if let (Some(ct), Some(cf)) = (self.const_u64(t), self.const_u64(f)) {
+                                        Some((c, eval32(ct as u32, k as u32), eval32(cf as u32, k as u32)))
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+                            if let Some((c, nt, nf)) = sel_folded {
+                                let c = resolve(&mut repl, c);
+                                let vt = self.i32c(nt);
+                                let vf = self.i32c(nf);
+                                op = Op::Select(c, vt, vf);
+                                cse_replaced = true;
+                            }
+                        }
+                    } else if let Op::Cast(cop @ (CastOp::UIToFP | CastOp::SIToFP), v, dst_ty) = op {
+                        if matches!(self.types[dst_ty.0 as usize], super::TypeDef::Float) {
+                            if let Value::Inst(j) = v {
+                                if self.int_width(self.insts[j as usize].ty) == Some(32) {
+                                    if let Op::Select(c, t, f) = self.insts[j as usize].op {
+                                        if let (Some(ct), Some(cf)) = (self.const_u64(t), self.const_u64(f)) {
+                                            let c = resolve(&mut repl, c);
+                                            let (bt, bf) = match cop {
+                                                CastOp::UIToFP => ((ct as u32 as f32).to_bits(), (cf as u32 as f32).to_bits()),
+                                                CastOp::SIToFP => ((ct as i32 as f32).to_bits(), (cf as i32 as f32).to_bits()),
+                                                _ => unreachable!(),
+                                            };
+                                            let vt = self.f32c(bt);
+                                            let vf = self.f32c(bf);
+                                            op = Op::Select(c, vt, vf);
+                                            cse_replaced = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if let Op::Cmp(pred @ (Pred::Eq | Pred::Ne), a, b) = op {
+                        let unwrap_zext_i1 = |m: &Module, v: Value| -> Option<Value> {
+                            let Value::Inst(j) = v else { return None };
+                            if let Op::Cast(CastOp::ZExt, src, _) = m.insts[j as usize].op {
+                                if m.int_width(m.value_ty(src)) == Some(1) {
+                                    return Some(src);
+                                }
+                            }
+                            None
+                        };
+                        let zext_cmp = if let (Some(x), Some(k)) = (unwrap_zext_i1(self, a), self.const_u64(b)) {
+                            Some((x, k))
+                        } else if let (Some(k), Some(x)) = (self.const_u64(a), unwrap_zext_i1(self, b)) {
+                            Some((x, k))
+                        } else {
+                            None
+                        };
+                        if let Some((x, k)) = zext_cmp {
+                            let x = resolve(&mut repl, x);
+                            match (pred, k) {
+                                (Pred::Ne, 0) | (Pred::Eq, 1) => {
+                                    repl[i] = Some(x);
+                                    cse_replaced = true;
+                                }
+                                (Pred::Eq, 0) | (Pred::Ne, 1) => {
+                                    let one = self.i1c(true);
+                                    op = Op::Bin(BinOp::Xor, x, one, 0);
+                                    cse_replaced = true;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
                     if repl[i].is_none() {
                         if let Some(s) = self.simplify_op(&op, self.insts[i].ty) {
                             repl[i] = Some(s);
@@ -2426,6 +2529,10 @@ impl Module {
                     v2_structural_change = true;
                 }
                 if !skip("licm") && self.licm(&order_v2) {
+                    iter_changed = true;
+                    v2_structural_change = true;
+                }
+                if !skip("licm") && !skip("cfg") && self.elide_bounded_loop_watchdogs(&order_v2) {
                     iter_changed = true;
                     v2_structural_change = true;
                 }
@@ -2918,7 +3025,7 @@ impl Module {
 
     /// Whether `op` is strictly pure, side-effect-free, non-trapping, non-subgroup, and
     /// non-memory-volatile for natural-loop LICM hoisting.
-    fn licm_hoistable(&self, op: &Op, ty: Ty, always_executes: bool) -> bool {
+    fn licm_hoistable(&self, op: &Op, ty: Ty, always_executes: bool, hoist_uniform_handles: bool) -> bool {
         match op {
             Op::Bin(bop, _, rhs, flags) => {
                 if self.is_float(ty) {
@@ -2973,6 +3080,17 @@ impl Module {
                     return false;
                 }
                 let name = d.name.as_str();
+                if hoist_uniform_handles {
+                    if name == "dx.op.createHandleFromHeap"
+                        && args.len() == 4
+                        && self.const_u64(args[3]) == Some(0)
+                    {
+                        return true;
+                    }
+                    if name == "dx.op.annotateHandle" && args.len() == 3 {
+                        return true;
+                    }
+                }
                 if name.starts_with("dx.op.unary.") {
                     // Explicitly exclude quad derivatives (`83..=86`).
                     return args.first().and_then(|&a| self.const_u64(a)).is_some_and(|id| matches!(id, 6..=30));
@@ -3027,6 +3145,17 @@ impl Module {
     /// and hoists strictly pure, non-trapping, lane-independent instructions whose operands
     /// all dominate the loop's unique preheader. Processes nested loops innermost-first.
     fn licm(&mut self, order: &[u32]) -> bool {
+        self.licm_with_handles(order, false)
+    }
+
+    /// Post-refinement LICM pass hoisting loop-invariant provably wave-uniform
+    /// `createHandleFromHeap(..., false)` and `annotateHandle` calls into natural-loop preheaders.
+    pub(in crate::gpu::dxil) fn hoist_uniform_loop_handles(&mut self) -> bool {
+        let order: Vec<u32> = self.block_layout().0.into_iter().map(|b| b as u32).collect();
+        self.licm_with_handles(&order, true)
+    }
+
+    fn licm_with_handles(&mut self, order: &[u32], hoist_uniform_handles: bool) -> bool {
         let n_blocks = self.blocks.len();
         if order.len() < 2 {
             return false;
@@ -3143,7 +3272,7 @@ impl Module {
                             let d = &self.insts[inst as usize];
                             !pinned[inst as usize]
                                 && !self.is_void(d.ty)
-                                && self.licm_hoistable(&d.op, d.ty, always_executes)
+                                && self.licm_hoistable(&d.op, d.ty, always_executes, hoist_uniform_handles)
                                 && self.operands_dominate_preheader(&d.op, lp.pre, &lp.in_loop, &inst_block, &idom)
                         };
                         if can_hoist {
@@ -3168,6 +3297,318 @@ impl Module {
             }
         }
         ever_hoisted
+    }
+
+    /// Eliminates synthetic constant-capped loop watchdog checks (`cap = phi [C_cap, pre],
+    /// [cap - 1, latch]; icmp eq cap, 0 -> exit`) on single-entry, single-latch natural loops
+    /// whose own constant-step induction variable provably terminates the loop in `<= C_cap`
+    /// iterations (verified by bounded exact 32-bit simulation). Removes dead watchdog exit edges
+    /// and any phantom `dx.op.discard` caused by un-exported watchdog exits, exposing exact trip
+    /// counts to downstream GPU shader compilers.
+    fn elide_bounded_loop_watchdogs(&mut self, order: &[u32]) -> bool {
+        let n_blocks = self.blocks.len();
+        if order.len() < 2 {
+            return false;
+        }
+        let idom = self.idoms(order);
+        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n_blocks];
+        let mut header_latches: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
+        let mut headers: Vec<usize> = Vec::new();
+        for &b_u32 in order {
+            let b = b_u32 as usize;
+            for s in self.successors(b) {
+                let s = s.0 as usize;
+                if !preds[s].contains(&b) {
+                    preds[s].push(b);
+                }
+                if s != 0 && dominates(&idom, s, b) {
+                    let entry = header_latches.entry(s).or_insert_with(|| {
+                        headers.push(s);
+                        Vec::new()
+                    });
+                    if !entry.contains(&b) {
+                        entry.push(b);
+                    }
+                }
+            }
+        }
+        if headers.is_empty() {
+            return false;
+        }
+
+        fn eval_icmp32(pred: Pred, a: u32, b: u32) -> Option<bool> {
+            Some(match pred {
+                Pred::Eq => a == b,
+                Pred::Ne => a != b,
+                Pred::ULt => a < b,
+                Pred::ULe => a <= b,
+                Pred::UGt => a > b,
+                Pred::UGe => a >= b,
+                Pred::SLt => (a as i32) < (b as i32),
+                Pred::SLe => (a as i32) <= (b as i32),
+                Pred::SGt => (a as i32) > (b as i32),
+                Pred::SGe => (a as i32) >= (b as i32),
+                _ => return None,
+            })
+        }
+        fn invert_icmp(pred: Pred) -> Option<Pred> {
+            Some(match pred {
+                Pred::Eq => Pred::Ne,
+                Pred::Ne => Pred::Eq,
+                Pred::ULt => Pred::UGe,
+                Pred::ULe => Pred::UGt,
+                Pred::UGt => Pred::ULe,
+                Pred::UGe => Pred::ULt,
+                Pred::SLt => Pred::SGe,
+                Pred::SLe => Pred::SGt,
+                Pred::SGt => Pred::SLe,
+                Pred::SGe => Pred::SLt,
+                _ => return None,
+            })
+        }
+        fn swap_icmp(pred: Pred) -> Option<Pred> {
+            Some(match pred {
+                Pred::Eq => Pred::Eq,
+                Pred::Ne => Pred::Ne,
+                Pred::ULt => Pred::UGt,
+                Pred::ULe => Pred::UGe,
+                Pred::UGt => Pred::ULt,
+                Pred::UGe => Pred::ULe,
+                Pred::SLt => Pred::SGt,
+                Pred::SLe => Pred::SGe,
+                Pred::SGt => Pred::SLt,
+                Pred::SGe => Pred::SLe,
+                _ => return None,
+            })
+        }
+
+        let mut changed = false;
+        for h in headers {
+            // Require a single back-edge latch for exact trip-count proof.
+            let [latch] = header_latches[&h].as_slice() else {
+                continue;
+            };
+            let latch = *latch;
+            let mut in_loop = vec![false; n_blocks];
+            in_loop[h] = true;
+            let mut work = Vec::new();
+            if !in_loop[latch] {
+                in_loop[latch] = true;
+                work.push(latch);
+            }
+            while let Some(x) = work.pop() {
+                for &p in &preds[x] {
+                    if !in_loop[p] {
+                        in_loop[p] = true;
+                        work.push(p);
+                    }
+                }
+            }
+            let loop_blocks: Vec<usize> = order.iter().map(|&b| b as usize).filter(|&b| in_loop[b]).collect();
+            if loop_blocks.iter().any(|&b| b != h && preds[b].iter().any(|&p| !in_loop[p])) {
+                continue;
+            }
+            let outside_preds: Vec<usize> = preds[h].iter().copied().filter(|&p| !in_loop[p]).collect();
+            let [pre] = outside_preds.as_slice() else {
+                continue;
+            };
+            let pre = *pre;
+            if idom[h] != Some(pre) {
+                continue;
+            }
+
+            // 1. Identify header watchdog `CondBr(wd_cmp, wd_exit, body)` where `cap_phi` starts at
+            //    constant `c_cap > 0` from `pre` and decrements by 1 from `latch`.
+            let Some(&h_term_i) = self.blocks[h].last() else { continue };
+            let Op::CondBr(wd_cond, ht, hf) = self.insts[h_term_i as usize].op else { continue };
+            let (wd_exit, body, exit_when_true) = if !in_loop[ht.0 as usize] && in_loop[hf.0 as usize] {
+                (ht.0 as usize, hf, true)
+            } else if in_loop[ht.0 as usize] && !in_loop[hf.0 as usize] {
+                (hf.0 as usize, ht, false)
+            } else {
+                continue;
+            };
+            let Value::Inst(wd_cmp_i) = wd_cond else { continue };
+            let Op::Cmp(wd_pred, wd_a, wd_b) = self.insts[wd_cmp_i as usize].op else { continue };
+            let want_pred = if exit_when_true { Pred::Eq } else { Pred::Ne };
+            if wd_pred != want_pred {
+                continue;
+            }
+            let cap_val = if self.const_u64(wd_b) == Some(0) {
+                wd_a
+            } else if self.const_u64(wd_a) == Some(0) {
+                wd_b
+            } else {
+                continue;
+            };
+            let Value::Inst(cap_phi_i) = cap_val else { continue };
+            if self.def_block[cap_phi_i as usize].0 as usize != h
+                || self.int_width(self.insts[cap_phi_i as usize].ty) != Some(32)
+            {
+                continue;
+            }
+            let Op::Phi(cap_inc) = &self.insts[cap_phi_i as usize].op else { continue };
+            if cap_inc.len() != 2 {
+                continue;
+            }
+            let Some(cap_init_v) = cap_inc.iter().find(|&&(_, b)| b.0 as usize == pre).map(|&(v, _)| v) else {
+                continue;
+            };
+            let Some(cap_back_v) = cap_inc.iter().find(|&&(_, b)| b.0 as usize == latch).map(|&(v, _)| v) else {
+                continue;
+            };
+            let Some(c_cap) = self.const_u64(cap_init_v).filter(|&c| c > 0) else {
+                continue;
+            };
+            let Value::Inst(cap_back_i) = cap_back_v else { continue };
+            let cap_dec_ok = match self.insts[cap_back_i as usize].op {
+                Op::Bin(BinOp::Sub, x, y, 0) => x == cap_val && self.const_u64(y) == Some(1),
+                Op::Bin(BinOp::Add, x, y, 0) => {
+                    (x == cap_val && self.const_u64(y).map(|k| k as u32) == Some(u32::MAX))
+                        || (y == cap_val && self.const_u64(x).map(|k| k as u32) == Some(u32::MAX))
+                }
+                _ => false,
+            };
+            if !cap_dec_ok {
+                continue;
+            }
+
+            // 2. Inspect latch terminator `CondBr(l_cond, lt, lf)` where one edge jumps back to `h`
+            //    and the other exits the loop.
+            let Some(&l_term_i) = self.blocks[latch].last() else { continue };
+            let Op::CondBr(mut l_cond, lt, lf) = self.insts[l_term_i as usize].op else { continue };
+            let mut cont_when_true = if lt.0 as usize == h && !in_loop[lf.0 as usize] {
+                true
+            } else if lf.0 as usize == h && !in_loop[lt.0 as usize] {
+                false
+            } else {
+                continue;
+            };
+            // Unwrap simple boolean inversions / `icmp eq/ne (zext i1), 0|1` wrappers.
+            for _ in 0..3 {
+                let Value::Inst(ci) = l_cond else { break };
+                match self.insts[ci as usize].op {
+                    Op::Bin(BinOp::Xor, a, b, 0) if self.int_width(self.insts[ci as usize].ty) == Some(1) => {
+                        if self.const_u64(b) == Some(1) {
+                            l_cond = a;
+                            cont_when_true = !cont_when_true;
+                        } else if self.const_u64(a) == Some(1) {
+                            l_cond = b;
+                            cont_when_true = !cont_when_true;
+                        } else {
+                            break;
+                        }
+                    }
+                    Op::Cmp(p @ (Pred::Eq | Pred::Ne), a, b) => {
+                        let zsrc = |v: Value| -> Option<Value> {
+                            let Value::Inst(zi) = v else { return None };
+                            if let Op::Cast(CastOp::ZExt, src, _) = self.insts[zi as usize].op {
+                                if self.int_width(self.value_ty(src)) == Some(1) {
+                                    return Some(src);
+                                }
+                            }
+                            None
+                        };
+                        if let Some((src, k)) = zsrc(a).zip(self.const_u64(b)).or_else(|| zsrc(b).zip(self.const_u64(a))) {
+                            match (p, k) {
+                                (Pred::Ne, 0) | (Pred::Eq, 1) => l_cond = src,
+                                (Pred::Eq, 0) | (Pred::Ne, 1) => {
+                                    l_cond = src;
+                                    cont_when_true = !cont_when_true;
+                                }
+                                _ => break,
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            let Value::Inst(l_cmp_i) = l_cond else { continue };
+            let Op::Cmp(raw_pred, la, lb) = self.insts[l_cmp_i as usize].op else { continue };
+            let Some(mut cont_pred) = (if cont_when_true { Some(raw_pred) } else { invert_icmp(raw_pred) }) else {
+                continue;
+            };
+            let (tested_v, c_lim) = if let Some(k) = self.const_u64(lb) {
+                (la, k as u32)
+            } else if let Some(k) = self.const_u64(la) {
+                let Some(sp) = swap_icmp(cont_pred) else { continue };
+                cont_pred = sp;
+                (lb, k as u32)
+            } else {
+                continue;
+            };
+
+            // 3. Match `tested_v` to a constant-step 32-bit induction variable phi in header `h`.
+            let mut matched_iv: Option<(u32, u32, bool)> = None;
+            for &pi in &self.blocks[h] {
+                let Op::Phi(inc) = &self.insts[pi as usize].op else { break };
+                if pi == cap_phi_i || inc.len() != 2 || self.int_width(self.insts[pi as usize].ty) != Some(32) {
+                    continue;
+                }
+                let Some(init_v) = inc.iter().find(|&&(_, b)| b.0 as usize == pre).map(|&(v, _)| v) else {
+                    continue;
+                };
+                let Some(back_v) = inc.iter().find(|&&(_, b)| b.0 as usize == latch).map(|&(v, _)| v) else {
+                    continue;
+                };
+                let Some(c0) = self.const_u64(init_v) else { continue };
+                let phi_v = Value::Inst(pi);
+                let Value::Inst(back_i) = back_v else { continue };
+                let step: Option<u32> = match self.insts[back_i as usize].op {
+                    Op::Bin(BinOp::Add, x, y, 0) => {
+                        if x == phi_v {
+                            self.const_u64(y).map(|k| k as u32)
+                        } else if y == phi_v {
+                            self.const_u64(x).map(|k| k as u32)
+                        } else {
+                            None
+                        }
+                    }
+                    Op::Bin(BinOp::Sub, x, y, 0) if x == phi_v => {
+                        self.const_u64(y).map(|k| (0u32).wrapping_sub(k as u32))
+                    }
+                    _ => None,
+                };
+                let Some(step) = step.filter(|&s| s != 0) else { continue };
+                if tested_v == back_v {
+                    matched_iv = Some((c0 as u32, step, true));
+                    break;
+                } else if tested_v == phi_v {
+                    matched_iv = Some((c0 as u32, step, false));
+                    break;
+                }
+            }
+            let Some((c0, step, uses_next)) = matched_iv else { continue };
+
+            // 4. Bounded exact 32-bit simulation: if the loop exits on or before iteration
+            //    `min(c_cap, 4096)`, `cap_phi` can never reach 0 at `h`.
+            let max_sim = c_cap.min(4096);
+            let mut v = c0;
+            let mut trips = 0u64;
+            let mut bounded = false;
+            while trips < max_sim {
+                trips += 1;
+                let v_next = v.wrapping_add(step);
+                let tested = if uses_next { v_next } else { v };
+                let Some(cont) = eval_icmp32(cont_pred, tested, c_lim) else { break };
+                if !cont {
+                    bounded = true;
+                    break;
+                }
+                v = v_next;
+            }
+            if !bounded {
+                continue;
+            }
+
+            // Fold header terminator to unconditional jump to `body` and drop the dead edge's phis.
+            self.insts[h_term_i as usize].op = Op::Br(body);
+            self.drop_phi_edges(wd_exit, Block(h as u32), 1);
+            changed = true;
+        }
+        changed
     }
 
     /// Whether `op` computes each lane from only that lane's operands. Operations whose
@@ -7902,6 +8343,73 @@ mod int_minmax_tests {
         assert!(!dis.contains(" or i32 "), "dead pack or must be folded and eliminated:\n{dis}");
         assert!(!dis.contains(" lshr i32 "), "dead unpack lshr must be folded and eliminated:\n{dis}");
         assert!(!dis.contains("65535"), "redundant & 0xFFFF masks must be eliminated:\n{dis}");
+    }
+
+    #[test]
+    fn select_xor_uitofp_and_zext_branch_fold_and_uniform_loop_handle_hoists() {
+        use crate::gpu::dxil::container::Stage;
+        use crate::gpu::dxil::shader::Shader;
+        use crate::gpu::dxil::validate;
+
+        let mut s = Shader::new(Stage::Compute, (6, 6));
+        let u0 = s.raw_uav(0, 0);
+        let out = s.raw_uav(1, 0);
+        let z0 = s.m.i32c(0);
+        let c1 = s.m.i32c(1);
+        let c4 = s.m.i32c(4);
+        let c127 = s.m.i32c(127);
+        let f32t = s.m.f32();
+        let i32t = s.m.i32();
+
+        let idx = s.raw_load(u0, z0, 0x1)[0];
+        let pre = s.m.entry_block();
+        let hdr = s.m.new_block();
+        let exit = s.m.new_block();
+        s.m.br(hdr);
+
+        s.m.set_block(hdr);
+        let iv = s.m.phi(i32t);
+        let acc = s.m.phi(f32t);
+        // Loop-invariant uniform heap handle inside loop: must hoist when `hoist_uniform_loop_handles` runs.
+        let h_raw = s.handle_from_heap(idx, false, false);
+        let h_ann = s.annotate(h_raw, 11 | 0x1000, 0);
+        let loaded = s.raw_load(crate::gpu::dxil::shader::RawUav { handle: h_ann, binding: None }, z0, 0x1)[0];
+        let cmp = s.m.cmp(Pred::UGt, loaded, iv);
+        // select(cmp, 1, 0) -> xor 1 -> uitofp f32 must fold to select(cmp, 0.0, 1.0).
+        let sel_i = s.m.select(cmp, c1, z0);
+        let inv_i = s.m.bin(BinOp::Xor, c1, sel_i);
+        let w_f = s.m.cast(CastOp::UIToFP, inv_i, f32t);
+        let acc_next = s.m.bin(BinOp::Add, acc, w_f);
+        let iv_next = s.m.bin(BinOp::Add, iv, c1);
+        // zext(icmp eq iv_next, 127) -> icmp eq 0 must fold directly onto CondBr.
+        let done = s.m.cmp(Pred::Eq, iv_next, c127);
+        let done_i = s.m.cast(CastOp::ZExt, done, i32t);
+        let cont = s.m.cmp(Pred::Eq, done_i, z0);
+        s.m.add_incoming(iv, z0, pre);
+        s.m.add_incoming(iv, iv_next, hdr);
+        let fz = s.m.f32c(0);
+        s.m.add_incoming(acc, fz, pre);
+        s.m.add_incoming(acc, acc_next, hdr);
+        s.m.cond_br(cont, hdr, exit);
+
+        s.m.set_block(exit);
+        let bits = s.m.cast(CastOp::BitCast, acc_next, i32t);
+        s.raw_store(out, c4, &[bits]);
+        s.m.ret();
+
+        s.m.optimize();
+        assert!(s.m.hoist_uniform_loop_handles(), "uniform loop-invariant heap handle must hoist to preheader");
+        let dxil = s.try_finish([32, 1, 1], None).expect("finish loop fold shader");
+        validate::validate(&dxil).expect("validate loop fold shader");
+        let dis = validate::disassemble(&dxil).expect("disassemble loop fold shader");
+        assert!(!dis.contains("uitofp"), "select+xor+uitofp must collapse to float select:\n{dis}");
+        assert!(!dis.contains("zext i1"), "zext i1 on loop latch must collapse:\n{dis}");
+        // Verify `createHandleFromHeap` sits before the loop header label (in `%0`).
+        let before_loop = dis.split("; <label>:").next().unwrap_or("");
+        assert!(
+            before_loop.contains("@dx.op.createHandleFromHeap(") && before_loop.contains("@dx.op.annotateHandle("),
+            "uniform heap handle + annotate must hoist into preheader:\n{dis}"
+        );
     }
 
 }

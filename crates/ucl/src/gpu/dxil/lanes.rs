@@ -4904,6 +4904,14 @@ mod ps_ballot_tests {
                 !dis.contains("dx.op.waveGetLaneIndex"),
                 "wave64={wave64}: exec-invariant loop must eliminate dead waveGetLaneIndex:\n{dis}"
             );
+            assert!(
+                !dis.contains("65536"),
+                "wave64={wave64}: constant-bounded 8-trip loop must elide 65536 watchdog:\n{dis}"
+            );
+            assert!(
+                !dis.contains("dx.op.discard"),
+                "wave64={wave64}: elided watchdog must remove phantom discard:\n{dis}"
+            );
         }
     }
 

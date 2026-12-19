@@ -252,8 +252,9 @@ pub(crate) fn translate_geometry_unrefused(code: &[u8], o: KernelOptions, g: &Gs
 /// Compute and two-pass Mesh (`cs_6_6`) entries allow flat reads; Vertex, Pixel, and Geometry
 /// stages retain the guarded form.
 fn reads_heap_flat(entry: &Entry, heap: bool, mem_windows: u32) -> bool {
-    heap && matches!(entry, Entry::Kernel | Entry::Compute(_) | Entry::Mesh(_))
-        && mem_windows & crate::gpu::recomp::HEAP_FLAT != 0
+    let stage_ok = matches!(entry, Entry::Kernel | Entry::Compute(_) | Entry::Mesh(_))
+        || (matches!(entry, Entry::Pixel(_)) && super::prelude::ps_heap_flat_enabled());
+    heap && stage_ok && mem_windows & crate::gpu::recomp::HEAP_FLAT != 0
 }
 
 #[cfg(test)]
@@ -2675,7 +2676,8 @@ impl Lw {
                 record_sampler_telemetry(stage_tag, &self.s.m, static_resolved);
             }
             let auto_early_z = stage == Stage::Pixel && super::prelude::ps_early_z_enabled();
-            self.s.try_finish_graphics_with_refine(g_io, info, refine_uniform_handles, true, auto_early_z)
+            let hoist_loop_handles = stage == Stage::Pixel && super::prelude::ps_hoist_loop_handles_enabled();
+            self.s.try_finish_graphics_with_refine(g_io, info, refine_uniform_handles, true, auto_early_z, hoist_loop_handles)
         } else if limit > 0 && (numthreads == [32, 1, 1] || split_tid.is_some()) && hw == 32 {
             self.s.m.optimize();
             if track_sampler_telemetry {

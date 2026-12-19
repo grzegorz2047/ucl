@@ -42,7 +42,8 @@ pub mod ops_core;
 mod prelude;
 pub(crate) use prelude::{
     ps_direct_mrt_export_enabled, ps_early_z_enabled, ps_fast_f16_rtz_enabled,
-    ps_fast_mul_legacy_enabled, ps_uniform_handles_enabled,
+    ps_fast_mul_legacy_enabled, ps_heap_flat_enabled, ps_hoist_loop_handles_enabled,
+    ps_uniform_handles_enabled,
 };
 mod pure_lane;
 pub(crate) use pure_lane::code_is_pure_lane_split_eligible;

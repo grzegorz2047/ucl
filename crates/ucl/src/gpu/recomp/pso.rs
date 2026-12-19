@@ -329,10 +329,19 @@ fn windows_for_mode(n: u32, heap: bool) -> u32 {
     }
 }
 
-/// `HEAP_FLAT` applies to Compute and two-pass Mesh (`cs_6_6`) translations; Vertex, Pixel, and
-/// Geometry stages keep their existing cache identity without `HEAP_FLAT`.
+/// `HEAP_FLAT` applies to Compute and two-pass Mesh (`cs_6_6`) translations, and opt-in to Pixel
+/// shaders when `UCL_PS_HEAP_FLAT=1` with heap windows; Vertex and Geometry keep the guarded form.
 fn windows_for_stage(windows: u32, stage: Stage) -> u32 {
-    if matches!(stage, Stage::Compute | Stage::Mesh) { windows } else { windows & !super::HEAP_FLAT }
+    if matches!(stage, Stage::Compute | Stage::Mesh) {
+        windows
+    } else if stage == Stage::Pixel
+        && (windows & super::HEAP_WINDOWS != 0)
+        && crate::gpu::dxil::ps_heap_flat_enabled()
+    {
+        windows | super::HEAP_FLAT
+    } else {
+        windows & !super::HEAP_FLAT
+    }
 }
 
 thread_local! {
@@ -1373,6 +1382,9 @@ mod translated {
             }
             if !crate::gpu::dxil::ps_fast_mul_legacy_enabled() {
                 out = identity_for(&out.to_string(), "ucl-ps-fast-mul-legacy-off-1");
+            }
+            if crate::gpu::dxil::ps_hoist_loop_handles_enabled() {
+                out = identity_for(&out.to_string(), "ucl-ps-hoist-loop-handles-1");
             }
         }
         out
