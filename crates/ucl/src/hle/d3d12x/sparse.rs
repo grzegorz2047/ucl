@@ -68,6 +68,27 @@ pub(super) const fn effective_cool(local_pressure: bool) -> std::time::Duration 
 }
 /// bytes of the ring-buffered upload staging buffer
 const STAGING: usize = 64 << 20;
+/// Default sparse upload staging ring size under Wine (`32 MiB`, saving 32 MiB of persistently
+/// mapped unified/non-local memory from frame 1; override via `UCL_SPARSE_STAGING_MB`).
+const WINE_STAGING: usize = 32 << 20;
+const MIN_STAGING_MB: usize = 16;
+const MAX_STAGING_MB: usize = STAGING >> 20;
+
+pub(super) fn parse_staging_bytes_for(env: Option<&str>, under_wine: bool) -> usize {
+    let default = if under_wine { WINE_STAGING } else { STAGING };
+    let Some(mb) = env.and_then(|s| s.trim().parse::<usize>().ok()) else {
+        return default;
+    };
+    mb.clamp(MIN_STAGING_MB, MAX_STAGING_MB) << 20
+}
+
+pub(super) fn staging_bytes() -> usize {
+    static BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        let env = std::env::var("UCL_SPARSE_STAGING_MB").ok();
+        parse_staging_bytes_for(env.as_deref(), crate::util::under_wine())
+    })
+}
 /// alignment of sub-allocations inside the upload staging ring (write-combined cacheline)
 const RING_ALIGN: usize = 64;
 /// number of in-flight upload command allocators / lists

@@ -2025,7 +2025,7 @@ pub(in crate::hle::d3d12x) fn memory_bytes_for(device: usize) -> (usize, usize, 
         .saturating_mul(POOL_TILES as usize)
         .saturating_mul(TILE);
     if s.staging.is_some() {
-        non_local = non_local.saturating_add(STAGING);
+        non_local = non_local.saturating_add(staging_bytes());
     }
     if s.zero_buf.is_some() {
         non_local = non_local.saturating_add(ZERO_BUF);

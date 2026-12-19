@@ -1923,7 +1923,7 @@ impl State {
             let r = create_internal_committed_buffer(
                 &self.dev,
                 D3D12_HEAP_TYPE_UPLOAD,
-                STAGING as u64,
+                staging_bytes() as u64,
                 D3D12_RESOURCE_STATE_GENERIC_READ,
             )
             .ok()?;
@@ -2574,7 +2574,7 @@ impl State {
                 } else {
                     self.cpu_span_cached(cur, want, &mut last_cpu_tile).1
                 };
-                let copy = prepare_dirty_copy(cur, len, b, win_len, self.ring_write, STAGING);
+                let copy = prepare_dirty_copy(cur, len, b, win_len, self.ring_write, staging_bytes());
                 self.ring_room(copy.ring_start + copy.bytes as u64, p, &mut batch, jobs, copy_hash, captured, cap_outs)?;
                 let slot_idx = match batch {
                     Some(open) => open.slot,
@@ -2668,18 +2668,19 @@ impl State {
         captured: Option<&ScanCapture>,
         cap_outs: &[ScanCapture],
     ) -> Result<(), UploadStep> {
-        if end.saturating_sub(self.ring_free) <= STAGING as u64 {
+        let cap = staging_bytes() as u64;
+        if end.saturating_sub(self.ring_free) <= cap {
             return Ok(());
         }
         self.reclaim_ring();
-        if end.saturating_sub(self.ring_free) <= STAGING as u64 {
+        if end.saturating_sub(self.ring_free) <= cap {
             return Ok(());
         }
         if let Some(ready) = batch.take() {
             if let Err(outcome) = self.submit_upload(ready, jobs, copy_hash, p, true, captured, cap_outs) {
                 return Err(UploadStep::Done(outcome));
             }
-            if end.saturating_sub(self.ring_free) <= STAGING as u64 {
+            if end.saturating_sub(self.ring_free) <= cap {
                 return Ok(());
             }
         }
@@ -2872,12 +2873,13 @@ impl State {
             jobs.reserve(small.len());
         }
         let mut bound = None;
+        let staging_cap = staging_bytes();
         let ring = super::super::sparse_submit_ring::on();
         for piece in pieces.iter() {
             // the table of the piece and its chunks in one part of the ring
             let bytes = super::super::scatter_upload::Scatter::bytes(piece.chunks);
             let mut at = self.ring_write.next_multiple_of(RING_ALIGN as u64);
-            let to_end = STAGING - at as usize % STAGING;
+            let to_end = staging_cap - at as usize % staging_cap;
             if bytes > to_end {
                 at += to_end as u64;
             }
@@ -2912,7 +2914,7 @@ impl State {
                 bound = Some((slot_idx, slot.fence_val));
                 pass.bind(&slot.list);
             }
-            let off = at as usize % STAGING;
+            let off = at as usize % staging_cap;
             if ring {
                 slot.tally.dispatch();
             }
@@ -4379,6 +4381,12 @@ mod upload_hash_tests {
         assert!(SCATTER_CHUNKS <= super::super::super::scatter_upload::MAX_CHUNKS);
         assert!(SCATTER_RUN / CHUNK <= SCATTER_CHUNKS);
         assert!(super::super::super::scatter_upload::Scatter::bytes(SCATTER_CHUNKS) <= STAGING);
+        assert_eq!(parse_staging_bytes_for(None, false), 64 << 20);
+        assert_eq!(parse_staging_bytes_for(None, true), 32 << 20);
+        assert_eq!(parse_staging_bytes_for(Some("24"), false), 24 << 20);
+        assert_eq!(parse_staging_bytes_for(Some("1"), true), 16 << 20);
+        assert_eq!(parse_staging_bytes_for(Some("256"), false), 64 << 20);
+        assert!(super::super::super::scatter_upload::Scatter::bytes(SCATTER_CHUNKS) <= (MIN_STAGING_MB << 20));
 
         let w0 = 0x3_0000_0000usize;
         let windows = [(w0, crate::gpu::uma::WINDOW)];
