@@ -1,9 +1,9 @@
 {
   "schema_version": 1,
   "repo": "grzegorz2047/ucl",
-  "generated_at": "2026-12-19T11:00:01Z",
+  "generated_at": "2026-12-19T11:10:00Z",
   "counts": {
-    "total_open_scanned": 0,
+    "total_open_scanned": 2,
     "gate_passing_candidates": 0,
     "needing_tests": 0,
     "ready_to_merge": 0,
