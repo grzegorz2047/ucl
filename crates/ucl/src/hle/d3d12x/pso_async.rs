@@ -100,6 +100,12 @@ pub(super) enum BuildStage {
     DriverCompiling = 4,
     StoringBlob = 5,
     Done = 6,
+    PreDriver = 7,
+    RootLookup = 8,
+    RootSignature = 9,
+    LibraryLookup = 10,
+    BlobLookup = 11,
+    MemoryProbe = 12,
 }
 
 impl BuildStage {
@@ -111,6 +117,12 @@ impl BuildStage {
             4 => Self::DriverCompiling,
             5 => Self::StoringBlob,
             6 => Self::Done,
+            7 => Self::PreDriver,
+            8 => Self::RootLookup,
+            9 => Self::RootSignature,
+            10 => Self::LibraryLookup,
+            11 => Self::BlobLookup,
+            12 => Self::MemoryProbe,
             _ => Self::Unscheduled,
         }
     }
@@ -124,6 +136,12 @@ impl BuildStage {
             Self::DriverCompiling => "driver_compiling",
             Self::StoringBlob => "storing_blob",
             Self::Done => "done",
+            Self::PreDriver => "pre_driver",
+            Self::RootLookup => "root_lookup",
+            Self::RootSignature => "root_signature",
+            Self::LibraryLookup => "library_lookup",
+            Self::BlobLookup => "blob_lookup",
+            Self::MemoryProbe => "memory_probe",
         }
     }
 }
@@ -223,6 +241,13 @@ impl BuildTimeline {
     #[inline]
     pub(super) fn note_translate_end_at(&self, t: u64) {
         self.translate_end_us.store(t, Ordering::Relaxed);
+        self.leave_if_current(BuildStage::Translating, BuildStage::PreDriver);
+    }
+
+    fn leave_if_current(&self, current: BuildStage, next: BuildStage) {
+        let _ = self.live_stage.compare_exchange(
+            current as u8, next as u8, Ordering::AcqRel, Ordering::Acquire,
+        );
     }
 
     #[inline]
@@ -655,6 +680,89 @@ pub(super) fn enter_translate() -> TranslateGuard {
         b.timeline.note_translate_start_at(timeline_now_us());
     }
     TranslateGuard(build)
+}
+
+// These markers cover the otherwise invisible gap after translation and
+// before driver admission. A later slot or completion must win over Drop.
+pub(super) struct SetupGuard(Option<(Arc<Build>, BuildStage, BuildStage)>);
+
+impl Drop for SetupGuard {
+    fn drop(&mut self) {
+        if let Some((build, stage, restore)) = self.0.take() {
+            build.timeline.leave_if_current(stage, restore);
+        }
+    }
+}
+
+fn enter_setup(stage: BuildStage) -> SetupGuard {
+    let build = BUILDING.with(|b| b.borrow().clone());
+    SetupGuard(build.and_then(|build| {
+        let old = build.timeline.live_stage();
+        if matches!(old, BuildStage::Done | BuildStage::DriverCompiling | BuildStage::DriverSlotWait) {
+            return None;
+        }
+        build.timeline.live_stage.compare_exchange(
+            old as u8, stage as u8, Ordering::AcqRel, Ordering::Acquire,
+        ).ok().map(|_| (build, stage, old))
+    }))
+}
+
+pub(super) fn enter_root_lookup() -> SetupGuard {
+    enter_setup(BuildStage::RootLookup)
+}
+
+pub(super) fn enter_root_signature() -> SetupGuard {
+    enter_setup(BuildStage::RootSignature)
+}
+
+pub(super) fn enter_library_lookup() -> SetupGuard {
+    enter_setup(BuildStage::LibraryLookup)
+}
+
+pub(super) fn enter_blob_lookup() -> SetupGuard {
+    enter_setup(BuildStage::BlobLookup)
+}
+
+pub(super) fn enter_memory_probe() -> SetupGuard {
+    enter_setup(BuildStage::MemoryProbe)
+}
+
+#[cfg(all(test, feature = "t-d3d12x-real"))]
+#[test]
+fn post_translate_markers_restore_parent_and_preserve_driver_progress() {
+    let build = Arc::new(Build::new_keyed_kind(Box::new(|| 0), false, None, None, PipelineKind::Graphics));
+    let before = BUILDING.with(|b| b.replace(Some(build.clone())));
+    let _reset = RestoreBuilding(before);
+    for _ in 0..2 {
+        let tr = enter_translate();
+        assert_eq!(build.live_stage(), BuildStage::Translating);
+        drop(tr);
+        assert_eq!(build.live_stage().as_str(), "pre_driver");
+    }
+    {
+        let _lookup = enter_root_lookup();
+        assert_eq!(build.live_stage().as_str(), "root_lookup");
+        {
+            let _create = enter_root_signature();
+            assert_eq!(build.live_stage().as_str(), "root_signature");
+        }
+        assert_eq!(build.live_stage(), BuildStage::RootLookup);
+    }
+    assert_eq!(build.live_stage(), BuildStage::PreDriver);
+    for (marker, name) in [(enter_library_lookup as fn() -> SetupGuard, "library_lookup"),
+                           (enter_blob_lookup, "blob_lookup"), (enter_memory_probe, "memory_probe")] {
+        let _step = marker();
+        assert_eq!(build.live_stage().as_str(), name);
+    }
+    let tr = enter_translate();
+    let blob = enter_blob_lookup();
+    note_driver_slot_enter();
+    drop(blob);
+    drop(tr);
+    assert_eq!(build.live_stage(), BuildStage::DriverSlotWait);
+    build.timeline.set_stage(BuildStage::Done);
+    drop(enter_root_signature());
+    assert_eq!(build.live_stage(), BuildStage::Done);
 }
 
 /// Mark the current worker's `Build` as waiting on a driver compile slot/gate.

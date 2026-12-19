@@ -450,11 +450,13 @@ unsafe fn try_direct_mesh_stream(
     };
     let ms_samplers = samplers.len();
     samplers.extend(ps_samplers);
+    let _probe_root_lookup = super::super::pso_async::enter_root_lookup();
     let Some(rs) = abi_rs_for_mesh_stages(this, &samplers, ms_samplers) else {
         record_direct_mesh_fallback(DirectMeshRejectReason::DriverPsoFailed);
         return None;
     };
 
+    drop(_probe_root_lookup);
     let mut base_out = two_pass_mesh_stream(rs, TwoPassDraw::Mesh, &ms_dxil, ps_dxil.as_deref());
     copy_mesh_stream_state_subobjects(&mut base_out, subs, TwoPassDraw::Vertices, rt_count, rt_formats);
     let static_bias = stream_static_depth_bias(subs);
@@ -497,6 +499,7 @@ unsafe fn try_direct_mesh_stream(
     });
     let gkey = disk_key.map(|(hash, bytes)| (hash, bytes, rs as usize));
     let gdisk = disk_key.and_then(|(hash, bytes)| driver_cache::graphics_path_with_scope_digest(hash, bytes, scope));
+    let _probe_blob_lookup = super::super::pso_async::enter_blob_lookup();
     let mut gcached = gkey.and_then(graphics_blob);
     let gfrom_disk = gcached.is_none();
     let mut gloaded = None;
@@ -504,6 +507,7 @@ unsafe fn try_direct_mesh_stream(
         gloaded = gdisk.as_deref().and_then(|p| driver_cache::load_scoped(p, scope));
         gcached = gloaded.as_ref().map(driver_cache::LoadedBlob::shared);
     }
+    drop(_probe_blob_lookup);
     let rejected_generation = gcached.clone();
 
     let fs: PsoFn = std::mem::transmute(orig_fn(this, slot_of(this, "CreatePipelineState")));
@@ -524,7 +528,9 @@ unsafe fn try_direct_mesh_stream(
         };
         let d = [stream.0.len(), stream.0.as_ptr() as usize];
         let mut raw = std::ptr::null_mut();
+        let _probe_memory_probe = super::super::pso_async::enter_memory_probe();
         let mem_start = blob.is_some().then(memory_avail_mb).flatten();
+        drop(_probe_memory_probe);
         let (hr, took) = driver_compile_identified_hr(label, shader_bytes, blob.is_none(), None, blob.is_some(), || {
             finish_pso(this, fs, d.as_ptr().cast(), riid, &mut raw)
         });
