@@ -798,6 +798,21 @@ pub(super) fn merge_scanned_runs(scanned: &mut Vec<(usize, usize)>, extra: &[(us
     scanned.truncate(write);
 }
 
+/// Return `(alloc_groups, total_bytes)` when `cold_runs` should fan out across `WatchPool`.
+pub(super) fn should_parallelize_cold_consumer_runs(
+    cold_runs: &[(usize, usize)],
+    alloc_regions: &[(usize, usize)],
+    threads: usize,
+) -> Option<(Vec<std::ops::Range<usize>>, usize)> {
+    if threads < 2 || cold_runs.len() < 2 {
+        return None;
+    }
+    let covered: usize = cold_runs.iter().map(|r| r.1).sum();
+    let alloc_groups = group_runs_by_alloc(cold_runs, alloc_regions);
+    should_parallelize_runs(cold_runs, &alloc_groups, covered, threads)
+        .then_some((alloc_groups, covered))
+}
+
 /// Scan any cold (uncovered by `take_hot`) sub-spans of submitted GPU consumer reads via
 /// `GetWriteWatch` strictly before `sparse::before_execute_with_writes` runs.
 ///
@@ -811,29 +826,58 @@ pub(super) unsafe fn scan_cold_consumer_reads(
     buf: &mut [*mut c_void],
     dirty: &mut Vec<usize>,
     page: &mut u32,
-    measurement: Option<&mut WatchMeasurement>,
+    mut measurement: Option<&mut WatchMeasurement>,
     scanned_runs: &mut Vec<(usize, usize)>,
 ) -> (usize, usize) {
     if reads.is_empty() {
         return (0, 0);
     }
     let expanded = expand_view_reads(u, reads);
-    let cold_runs = cold_consumer_runs(&expanded, ranges.as_slice(), scanned_runs);
+    let mut cold_runs = cold_consumer_runs(&expanded, ranges.as_slice(), scanned_runs);
     if cold_runs.is_empty() {
         return (0, 0);
     }
+    if cold_runs.len() >= 2 {
+        cold_runs.sort_unstable_by_key(|&(b, _)| b);
+    }
+    let covered: usize = cold_runs.iter().map(|r| r.1).sum();
+    let count = cold_runs.len();
     let first = dirty.len();
     {
         let _looking = LookingGuard::enter();
-        take_runs_sequential(&cold_runs, ranges.as_slice(), buf, dirty, page, measurement);
+        let threads = watch_parallel_threads();
+        let ran_parallel = if threads >= 2 && count >= 2 {
+            let alloc_regions = alloc_regions_snapshot();
+            if let Some((alloc_groups, _)) =
+                should_parallelize_cold_consumer_runs(&cold_runs, &alloc_regions, threads)
+            {
+                global_watch_pool(threads).is_some_and(|pool| {
+                    pool.execute(
+                        &cold_runs,
+                        &alloc_groups,
+                        ranges.as_slice(),
+                        buf,
+                        dirty,
+                        page,
+                        measurement.as_deref_mut(),
+                        threads,
+                    )
+                })
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !ran_parallel {
+            take_runs_sequential(&cold_runs, ranges.as_slice(), buf, dirty, page, measurement);
+        }
     }
     if dirty.len() > first {
         let now = std::time::Instant::now();
         let frame = super::super::present::frames();
         keep_hot_at(&dirty[first..], now, frame);
     }
-    let covered: usize = cold_runs.iter().map(|r| r.1).sum();
-    let count = cold_runs.len();
     merge_scanned_runs(scanned_runs, &cold_runs);
     (covered, count)
 }
