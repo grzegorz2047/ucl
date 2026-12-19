@@ -220,6 +220,10 @@ pub(in crate::hle::d3d12x) struct Slots {
     mode: SlotsMode,
     /// active speculative (`ahead`) holders currently inside this lane (mutated only under `n`)
     ahead_active: AtomicUsize,
+    // Both are read and written only while holding n. Count large cached mesh loads
+    // even outside pressure, so a falling budget never admits another over the cap.
+    mesh_active: AtomicUsize,
+    mesh_limited: AtomicBool,
     /// compiles that are not built ahead of their first use or late-replacement waiting for a slot
     urgent: AtomicUsize,
     /// builds actively wanted by a title thread/submit waiting at the gate (`big_compile_turn`):
@@ -242,6 +246,8 @@ impl Slots {
             wanted_most,
             mode: if most == 0 && wanted_most == 0 { SlotsMode::Big } else { SlotsMode::Fixed },
             ahead_active: AtomicUsize::new(0),
+            mesh_active: AtomicUsize::new(0),
+            mesh_limited: AtomicBool::new(false),
             urgent: AtomicUsize::new(0),
             wanted_waiting: AtomicUsize::new(0),
             blocked_waiting: AtomicUsize::new(0),
@@ -257,6 +263,8 @@ impl Slots {
             wanted_most: 2,
             mode: SlotsMode::CachedBlob,
             ahead_active: AtomicUsize::new(0),
+            mesh_active: AtomicUsize::new(0),
+            mesh_limited: AtomicBool::new(false),
             urgent: AtomicUsize::new(0),
             wanted_waiting: AtomicUsize::new(0),
             blocked_waiting: AtomicUsize::new(0),
@@ -272,6 +280,8 @@ impl Slots {
             wanted_most,
             mode: SlotsMode::CachedBlobFixed,
             ahead_active: AtomicUsize::new(0),
+            mesh_active: AtomicUsize::new(0),
+            mesh_limited: AtomicBool::new(false),
             urgent: AtomicUsize::new(0),
             wanted_waiting: AtomicUsize::new(0),
             blocked_waiting: AtomicUsize::new(0),
@@ -288,6 +298,8 @@ impl Slots {
             wanted_most,
             mode: SlotsMode::Fixed,
             ahead_active: AtomicUsize::new(0),
+            mesh_active: AtomicUsize::new(0),
+            mesh_limited: AtomicBool::new(false),
             urgent: AtomicUsize::new(0),
             wanted_waiting: AtomicUsize::new(0),
             blocked_waiting: AtomicUsize::new(0),
@@ -773,6 +785,7 @@ pub(in crate::hle::d3d12x) fn active_driver_compiles_summary() -> String {
 pub(in crate::hle::d3d12x) struct SlotGuard {
     slots: &'static Slots,
     counted_ahead: bool,
+    counted_mesh: bool,
     admission: SlotAdmission,
 }
 
@@ -786,6 +799,9 @@ impl Drop for SlotGuard {
     fn drop(&mut self) {
         let mut n = self.slots.n.lock().unwrap();
         *n -= 1;
+        if self.counted_mesh {
+            self.slots.mesh_active.fetch_sub(1, Ordering::Relaxed);
+        }
         if self.counted_ahead {
             self.slots.ahead_active.fetch_sub(1, Ordering::AcqRel);
         }
@@ -1174,6 +1190,30 @@ fn cached_blob_compiles_state() -> (usize, usize, bool) {
     (most, wanted_most, throttled)
 }
 
+/// A successful cached create can still compile a large mesh program. Its shader
+/// length identifies the workload, not an estimate of resident bytes. Keep explicit
+/// fixed concurrency, cold compiles, and small or non-mesh hits on the old path.
+fn cached_mesh_candidate(mode: SlotsMode, kind: &str, bytes: usize) -> bool {
+    mode == SlotsMode::CachedBlob && kind == "direct mesh" && bytes >= 64 << 10
+}
+
+/// Return the entry floor while only one heavy cached mesh load may run.
+/// Less than 24 GiB of installed RAM gets an earlier physical-memory guard.
+/// Reopen only after both physical RAM and commit recover. An unavailable
+/// sample is conservative but still permits one demand build to make progress.
+fn cached_mesh_limit(limited: bool, memory: Option<(u64, u64, u64)>) -> Option<u64> {
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    let Some((total, phys, commit)) = memory else { return Some(2 * GIB) };
+    let (enter, exit) = if total < 24 * GIB {
+        (2 * GIB, 2560 * MIB)
+    } else {
+        (768 * MIB, GIB)
+    };
+    (phys < enter || commit < 4 * GIB || (limited && (phys < exit || commit < 5 * GIB)))
+        .then_some(enter)
+}
+
 fn cached_pso_gate_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| cached_pso_concurrency(std::env::var("UCL_CACHED_PSO_CONCURRENCY").ok().as_deref()).0 > 0)
@@ -1327,14 +1367,28 @@ fn driver_compile_identified_inner<R>(
     let _slot = if gated {
         let _waiting = (!cached_gated).then(|| DRIVER_BUILDS.waiting());
         if cached_gated {
-            let guard = big_compile_turn_with_priority(
-                &CACHED_BLOB_COMPILES,
-                || true,
-                super::super::pso_async::build_is_blocked,
-                super::super::pso_async::build_is_wanted,
-                super::super::pso_async::build_is_ahead,
-                super::super::pso_async::build_yields_to_urgent,
-            );
+            let lane = &*CACHED_BLOB_COMPILES;
+            let guard = if cached_mesh_candidate(lane.mode, kind, bytes) && compile_slots_ram_cap_enabled() {
+                try_compile_turn_inner(
+                    lane,
+                    || true,
+                    super::super::pso_async::build_is_blocked,
+                    super::super::pso_async::build_is_wanted,
+                    super::super::pso_async::build_is_ahead,
+                    super::super::pso_async::build_yields_to_urgent,
+                    || false,
+                    Some(cached_memory_status),
+                ).expect("unconditional cached mesh slot")
+            } else {
+                big_compile_turn_with_priority(
+                    lane,
+                    || true,
+                    super::super::pso_async::build_is_blocked,
+                    super::super::pso_async::build_is_wanted,
+                    super::super::pso_async::build_is_ahead,
+                    super::super::pso_async::build_yields_to_urgent,
+                )
+            };
             CACHED_BLOB_THROTTLE.record_admission();
             Some(guard)
         } else if medium {
@@ -1538,6 +1592,22 @@ pub(super) fn try_big_compile_turn_with_priority(
     late: impl Fn() -> bool,
     bail: impl Fn() -> bool,
 ) -> Option<SlotGuard> {
+    try_compile_turn_inner(slots, commit_free, blocked, wanted, ahead, late, bail, None)
+}
+
+// Same semaphore and priority queue for cheap and heavy loads. Waiters hold
+// neither a general slot nor a second permit while waiting for mesh capacity.
+#[allow(clippy::too_many_arguments)]
+fn try_compile_turn_inner(
+    slots: &'static Slots,
+    commit_free: impl Fn() -> bool,
+    blocked: impl Fn() -> bool,
+    wanted: impl Fn() -> bool,
+    ahead: impl Fn() -> bool,
+    late: impl Fn() -> bool,
+    bail: impl Fn() -> bool,
+    mesh_sample: Option<fn() -> Option<(u64, u64, u64)>>,
+) -> Option<SlotGuard> {
     struct WaitCounts<'a> {
         slots: &'a Slots,
         urgent: bool,
@@ -1602,8 +1672,17 @@ pub(super) fn try_big_compile_turn_with_priority(
         let blocked_by_blocked = !is_blocked && slots.blocked_waiting.load(Ordering::Acquire) > 0;
         let blocked_by_wanted = !is_wanted && slots.wanted_waiting.load(Ordering::Acquire) > 0;
         let blocked_by_urgent = yields_to_urgent && slots.urgent.load(Ordering::Acquire) > 0;
+        let mesh_limit = mesh_sample.and_then(|sample| {
+            let previous = slots.mesh_limited.load(Ordering::Relaxed);
+            let floor = cached_mesh_limit(previous, sample());
+            slots.mesh_limited.store(floor.is_some(), Ordering::Relaxed);
+            floor
+        });
+        // Even a blocked build may not start a second large allocation under pressure.
+        // The first one always remains eligible under the normal class and lane rules.
         if open
             && *n < cap
+            && (mesh_limit.is_none() || slots.mesh_active.load(Ordering::Relaxed) == 0)
             && (is_wanted || commit_free())
             && !blocked_by_blocked
             && !blocked_by_wanted
@@ -1611,6 +1690,9 @@ pub(super) fn try_big_compile_turn_with_priority(
         {
             *n += 1;
             let occupied = *n;
+            if mesh_sample.is_some() {
+                slots.mesh_active.fetch_add(1, Ordering::Relaxed);
+            }
             let ahead_active = if is_ahead {
                 slots.ahead_active.fetch_add(1, Ordering::AcqRel) + 1
             } else {
@@ -1630,7 +1712,11 @@ pub(super) fn try_big_compile_turn_with_priority(
             let (avail_bytes, floor_bytes, reason) = if slots.mode == SlotsMode::CachedBlob {
                 let (cause, _, _, avail_phys, _) = refresh_cached_blob_throttle_state();
                 let reason = if cause.is_throttled() { cause.as_str() } else { "ok" };
-                (avail_phys, 768u64 << 20, reason)
+                if let Some(floor) = mesh_limit {
+                    (avail_phys, floor, "mesh-pressure")
+                } else {
+                    (avail_phys, 768u64 << 20, reason)
+                }
             } else {
                 let avail_phys = cached_memory_status().map(|(_, p, _)| p);
                 (avail_phys, 0, "ok")
@@ -1656,7 +1742,7 @@ pub(super) fn try_big_compile_turn_with_priority(
             if had_waiter {
                 slots.cv.notify_all();
             }
-            break SlotGuard { slots, counted_ahead: is_ahead, admission };
+            break SlotGuard { slots, counted_ahead: is_ahead, counted_mesh: mesh_sample.is_some(), admission };
         }
         let prev_blocked = counts.blocked;
         let prev_wanted = counts.wanted;
