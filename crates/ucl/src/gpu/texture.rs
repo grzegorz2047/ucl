@@ -234,8 +234,92 @@ pub(crate) fn drain_uploaders() -> u64 {
     bytes
 }
 
+/// Drop oversized idle per-queue `Uploader` staging buffers (outside the lock) under memory
+/// pressure, keeping each uploader's command allocator, list, and fence warm.
+pub(crate) fn trim_uploaders_under_pressure() -> u64 {
+    let hard_total = crate::hle::d3d12x::vram::hard_total_pressure_active();
+    let host_phys_low = crate::hle::d3d12x::vram::host_phys_low();
+    let non_local_low = crate::hle::d3d12x::vram::non_local_headroom_low();
+    let dmem = crate::hle::d3d12x::governor::level();
+    if !should_trim_uploaders(hard_total, host_phys_low, non_local_low, dmem) {
+        return 0;
+    }
+    let cap = uploader_staging_keep_cap();
+    let dropped: Vec<(ID3D12Resource, u64)> = {
+        let mut g = UPLOADERS.lock().unwrap();
+        let Some(map) = g.as_mut() else { return 0 };
+        let mut out = Vec::new();
+        for u in map.values_mut() {
+            if u.staging.as_ref().is_some_and(|&(_, _, c)| c > cap) {
+                if let Some((b, _, c)) = u.staging.take() {
+                    out.push((b, c));
+                }
+            }
+        }
+        out
+    };
+    let mut freed = 0u64;
+    for (b, c) in dropped {
+        unsafe {
+            b.Unmap(0, None);
+        }
+        drop(b);
+        freed = freed.saturating_add(c);
+    }
+    freed
+}
+
 /// the smallest upload buffer made, and the placement alignment of texture data in it
 const STAGING_MIN: u64 = 4 << 20;
+const UPLOADER_KEEP_PRESSURE: u64 = STAGING_MIN;
+const UPLOADER_KEEP_WINE: u64 = 16 << 20;
+const UPLOADER_KEEP_TIGHT_HOST: u64 = 32 << 20;
+const UPLOADER_KEEP_DEFAULT: u64 = 64 << 20;
+const UPLOADER_TIGHT_HOST_RAM: u64 = 17 << 30;
+
+const fn uploader_staging_keep_cap_for(
+    under_wine: bool,
+    total_host_ram: Option<u64>,
+    host_phys_low: bool,
+    dmem: crate::hle::d3d12x::governor::Level,
+) -> u64 {
+    use crate::hle::d3d12x::governor::Level;
+    if host_phys_low || matches!(dmem, Level::Soft | Level::Hard | Level::Critical) {
+        UPLOADER_KEEP_PRESSURE
+    } else if under_wine {
+        UPLOADER_KEEP_WINE
+    } else if let Some(ram) = total_host_ram {
+        if ram > 0 && ram <= UPLOADER_TIGHT_HOST_RAM {
+            UPLOADER_KEEP_TIGHT_HOST
+        } else {
+            UPLOADER_KEEP_DEFAULT
+        }
+    } else {
+        UPLOADER_KEEP_DEFAULT
+    }
+}
+
+fn uploader_staging_keep_cap() -> u64 {
+    uploader_staging_keep_cap_for(
+        crate::util::under_wine(),
+        crate::ram_budget::total_physical(),
+        crate::hle::d3d12x::vram::host_phys_low(),
+        crate::hle::d3d12x::governor::level(),
+    )
+}
+
+const fn should_trim_uploaders(
+    hard_total: bool,
+    host_phys_low: bool,
+    non_local_low: bool,
+    dmem: crate::hle::d3d12x::governor::Level,
+) -> bool {
+    use crate::hle::d3d12x::governor::Level;
+    hard_total
+        || host_phys_low
+        || non_local_low
+        || matches!(dmem, Level::Soft | Level::Hard | Level::Critical)
+}
 const PLACEMENT: u64 = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as u64;
 
 fn staging_capacity(bytes: u64) -> Option<u64> {
@@ -409,7 +493,15 @@ pub(crate) unsafe fn submit_batch_with_zero_mips(
     Ok((failed, Some(InFlight { _alloc: alloc, _list: list, _staging: staging, bytes: zero.end })))
 }
 
-fn put_back(key: usize, up: Uploader) {
+fn put_back(key: usize, mut up: Uploader) {
+    if up.staging.as_ref().is_some_and(|&(_, _, cap)| cap > uploader_staging_keep_cap()) {
+        if let Some((b, _, _)) = up.staging.take() {
+            unsafe {
+                b.Unmap(0, None);
+            }
+            drop(b);
+        }
+    }
     UPLOADERS.lock().unwrap().get_or_insert_with(Default::default).insert(key, up);
 }
 

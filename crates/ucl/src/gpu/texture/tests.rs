@@ -831,3 +831,25 @@ impl Ttpf {
         (data.len() == len).then_some(data)
     }
 }
+
+#[test]
+fn uploader_staging_keep_cap_and_trim_trigger_scale_with_host_and_pressure() {
+    use crate::hle::d3d12x::governor::Level;
+
+    assert_eq!(uploader_staging_keep_cap_for(false, Some(32 << 30), false, Level::Green), 64 << 20);
+    assert_eq!(uploader_staging_keep_cap_for(false, None, false, Level::Green), 64 << 20);
+    assert_eq!(uploader_staging_keep_cap_for(false, Some(16 << 30), false, Level::Green), 32 << 20);
+    assert_eq!(uploader_staging_keep_cap_for(true, Some(32 << 30), false, Level::Green), 16 << 20);
+    assert_eq!(uploader_staging_keep_cap_for(false, Some(32 << 30), true, Level::Green), 4 << 20);
+    assert_eq!(uploader_staging_keep_cap_for(false, Some(32 << 30), false, Level::Soft), 4 << 20);
+    assert_eq!(uploader_staging_keep_cap_for(false, Some(32 << 30), false, Level::Hard), 4 << 20);
+    assert_eq!(uploader_staging_keep_cap_for(true, Some(32 << 30), false, Level::Critical), 4 << 20);
+
+    assert!(!should_trim_uploaders(false, false, false, Level::Green));
+    assert!(should_trim_uploaders(true, false, false, Level::Green));
+    assert!(should_trim_uploaders(false, true, false, Level::Green));
+    assert!(should_trim_uploaders(false, false, true, Level::Green));
+    assert!(should_trim_uploaders(false, false, false, Level::Soft));
+    assert!(should_trim_uploaders(false, false, false, Level::Hard));
+    assert!(should_trim_uploaders(false, false, false, Level::Critical));
+}

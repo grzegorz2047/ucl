@@ -3367,3 +3367,27 @@ fn current_resolves_swaps_without_locking_state_and_reset_list_commits_once() {
         assert_eq!(current(alloc), alloc);
     }
 }
+
+#[test]
+fn wine_defaults_and_pressure_escalation_tighten_alloc_pool_retention() {
+    use super::super::governor::Level;
+
+    assert_eq!(parse_idle_secs_for(None, false), DEFAULT_IDLE_SECS);
+    assert_eq!(parse_idle_secs_for(None, true), WINE_IDLE_SECS);
+    assert_eq!(parse_idle_secs_for(Some("12"), true), 12);
+    assert_eq!(parse_idle_secs_for(Some("0"), true), 1);
+    assert_eq!(parse_idle_secs_for(Some("999"), true), 300);
+
+    assert_eq!(parse_keep_idle_per_type_for(None, false), DEFAULT_KEEP_IDLE_PER_TYPE);
+    assert_eq!(parse_keep_idle_per_type_for(None, true), WINE_KEEP_IDLE_PER_TYPE);
+    assert_eq!(parse_keep_idle_per_type_for(Some("6"), true), 6);
+    assert_eq!(parse_keep_idle_per_type_for(Some("0"), true), 0);
+    assert_eq!(parse_keep_idle_per_type_for(Some("500"), true), 256);
+
+    assert!(!effective_hard_trim(false, false, Level::Green));
+    assert!(effective_hard_trim(true, false, Level::Green));
+    assert!(effective_hard_trim(false, true, Level::Green));
+    assert!(effective_hard_trim(false, false, Level::Soft));
+    assert!(effective_hard_trim(false, false, Level::Hard));
+    assert!(effective_hard_trim(false, false, Level::Critical));
+}

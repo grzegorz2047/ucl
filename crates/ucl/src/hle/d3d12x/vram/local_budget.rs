@@ -2238,7 +2238,7 @@ pub(super) const HOST_PHYS_LOW_BYTES: u64 = 256 << 20;
 /// Lock-free (250 ms cached) check whether available host physical RAM has dropped below
 /// `HOST_PHYS_LOW_BYTES` (256 MiB).
 #[inline]
-pub(in crate::hle::d3d12x) fn host_phys_low() -> bool {
+pub(crate) fn host_phys_low() -> bool {
     cached_host_memory_avail(Instant::now())
         .is_some_and(|m| m.avail_phys < HOST_PHYS_LOW_BYTES)
 }
@@ -2255,7 +2255,7 @@ pub(in crate::hle::d3d12x) fn cached_host_avail_phys() -> Option<u64> {
 /// OR host available commit drops below `HARD_COMMIT_LOW_BYTES`, never merely because local VRAM
 /// exceeded its budget while gigabytes of non-local RAM and commit are free.
 #[inline]
-pub(in crate::hle::d3d12x) fn hard_total_pressure_active() -> bool {
+pub(crate) fn hard_total_pressure_active() -> bool {
     if matches!(
         hard_pressure_level(),
         HardPressureLevel::TotalNearOsBudget | HardPressureLevel::Both
@@ -2270,7 +2270,7 @@ pub(in crate::hle::d3d12x) fn hard_total_pressure_active() -> bool {
 /// Lock-free check whether the DXGI non-local segment headroom has dropped below
 /// `NON_LOCAL_STAGING_KEEP_HEADROOM` (512 MiB) while hard reclaim is enabled.
 #[inline]
-pub(in crate::hle::d3d12x) fn non_local_headroom_low() -> bool {
+pub(crate) fn non_local_headroom_low() -> bool {
     if !hard_reclaim_enabled() {
         return false;
     }
