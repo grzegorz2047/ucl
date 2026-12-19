@@ -2418,3 +2418,80 @@ fn draining_pool_compaction_step2_rejection_skips_heap_without_hol_starvation() 
     skipped.insert(9);
     assert!(select_next_unskipped_compaction_candidate(&candidates, &skipped).is_none());
 }
+
+#[test]
+fn shared_levels_alias_probe_is_redundant_even_on_partial_promotions() {
+    // All three groups can be missing, shared, or still private. The last
+    // group contains the packed mip tail. Retain the real tile keys in the
+    // planner so a budget refusal halfway through promotion is covered.
+    let va = 0x3000_0000usize;
+    for pattern in 0..27 {
+        let mut lv = Levels::new(&[(0, 2), (2, 2)], Some((4, 1)), 5, 4).unwrap();
+        lv.private_cpu_levels = false;
+        let mut state = pattern;
+        for k in 0..3 {
+            let mode = state % 3;
+            state /= 3;
+            if mode == 0 {
+                continue;
+            }
+            lv.groups[k].3 = true;
+            let (_, first, count, _) = lv.groups[k];
+            for i in first..first + count {
+                if mode == 2 {
+                    lv.group_tiles[k].1.push(Pages::private_level_extra_key(va, i as usize));
+                } else if i < 4 {
+                    lv.group_tiles[k].0.push(va + i as usize * PAGE);
+                } else {
+                    lv.group_tiles[k].1.push((va, i as usize));
+                }
+            }
+            if mode == 2 {
+                lv.mark_group_private(k);
+            }
+        }
+        for request in [
+            None,
+            Some(&[][..]),
+            Some(&[0][..]),
+            Some(&[3, 2, 3][..]),
+            Some(&[0, 1, 2, 3][..]),
+        ] {
+            for cutoff in 0..=4 {
+                let without = collect_map_levels_todo(&lv, request, false, cutoff);
+                let with = collect_map_levels_todo(&lv, request, true, cutoff);
+                assert_eq!(without, with, "pattern={pattern}, request={request:?}, cutoff={cutoff}");
+                assert!(!without.0);
+                assert_eq!(
+                    lv.has_pending_private_promotion(false),
+                    lv.has_pending_private_promotion(true)
+                );
+                for k in 0..3 {
+                    if lv.group_needs_private_promotion_when(k, true) {
+                        assert!(without.1.iter().any(|entry| entry.0 == k && entry.5));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn private_levels_alias_probe_still_matters_before_and_after_first_binding() {
+    let mut lv = Levels::new(&[(0, 2), (2, 2)], Some((4, 1)), 5, 4).unwrap();
+    let request = Some(&[3u32][..]);
+    let first = collect_map_levels_todo(&lv, request, false, 0);
+    let alias = collect_map_levels_todo(&lv, request, true, 0);
+    assert!(first.0 && !alias.0);
+    assert_eq!(first.1, alias.1);
+    lv.groups[0].3 = true;
+    lv.group_tiles[0].1.push(Pages::private_level_extra_key(0x3000_0000, 0));
+    lv.group_tiles[0].1.push(Pages::private_level_extra_key(0x3000_0000, 1));
+    lv.mark_group_private(0);
+    let before = collect_map_levels_todo(&lv, request, false, 0);
+    let after = collect_map_levels_todo(&lv, request, true, 0);
+    assert_eq!(before.1.len(), 1);
+    assert_eq!(after.1.len(), 2);
+    assert!(after.1[0].0 == 0 && after.1[0].5);
+    assert!(after.1[1].0 == 2 && !after.1[1].5);
+}

@@ -53,6 +53,13 @@ pub(super) enum Part {
     OtherWait,
     /// the bookkeeping of levels and their tiles under the page lock
     Levels,
+    // Submit detail. Keep contiguous and fold back into Levels.
+    LevelAlias,
+    LevelPool,
+    LevelBudget,
+    LevelSignal,
+    LevelPriority,
+    LevelWait,
     /// idle pages swept before a texture is bound
     Sweep,
     /// where the title's physical pages have their homes
@@ -93,7 +100,7 @@ pub(super) enum Part {
     SendAba,
 }
 
-const PARTS: [(Part, &str); 43] = [
+const PARTS: [(Part, &str); 49] = [
     (Part::Rest, "rest"),
     (Part::TableWait, "table wait"),
     (Part::Table, "table"),
@@ -109,6 +116,12 @@ const PARTS: [(Part, &str); 43] = [
     (Part::PagesWait, "page lock wait"),
     (Part::OtherWait, "other lock waits"),
     (Part::Levels, "levels"),
+    (Part::LevelAlias, "alias"),
+    (Part::LevelPool, "pool"),
+    (Part::LevelBudget, "budget"),
+    (Part::LevelSignal, "signal"),
+    (Part::LevelPriority, "priority"),
+    (Part::LevelWait, "wait"),
     (Part::Sweep, "sweep"),
     (Part::Homes, "page homes"),
     (Part::Tiles, "tile mappings"),
@@ -309,6 +322,52 @@ fn pool_counts(
     ]
 }
 
+// Optional exclusive subparts of Levels on the submitting thread. Ignore
+// unrelated callers, including nested work charged to a different parent.
+fn level_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("UCL_TEXTURE_LEVEL_COST").as_deref() == Ok("1"))
+}
+
+fn level_detail(p: Part) -> bool {
+    (p as usize) > Part::Levels as usize && (p as usize) < Part::Sweep as usize
+}
+
+fn level_if(p: Part, enabled: bool) -> Timer {
+    debug_assert!(level_detail(p));
+    if enabled && matches!(IN.get(), Some((Whole::Submit, parent, _)) if parent == Part::Levels || level_detail(parent))
+    {
+        part(p)
+    } else {
+        Timer::NONE
+    }
+}
+
+pub(super) fn level_part(p: Part) -> Timer {
+    level_if(p, level_enabled())
+}
+
+fn level_ns(now: &Sums, before: &Sums) -> u64 {
+    (Part::Levels as usize..Part::Sweep as usize)
+        .map(|k| now[k][1].saturating_sub(before[k][1]))
+        .sum()
+}
+
+fn level_line(a: &Sums, b: &Sums) -> String {
+    use std::fmt::Write;
+    let delta = |p: Part, k: usize| a[p as usize][k].saturating_sub(b[p as usize][k]);
+    let mut line = format!(
+        "calls={} ns={} other={}",
+        delta(Part::Levels, 0),
+        level_ns(a, b),
+        delta(Part::Levels, 1)
+    );
+    for &(p, name) in &PARTS[Part::Levels as usize + 1..Part::Sweep as usize] {
+        let _ = write!(line, " {name}={}/{}", delta(p, 0), delta(p, 1));
+    }
+    line
+}
+
 fn send_ns(now: &Sums, before: &Sums) -> u64 {
     (Part::Send as usize..PARTS.len())
         .map(|k| now[k][1].saturating_sub(before[k][1]))
@@ -346,9 +405,14 @@ fn sums(w: Whole) -> Sums {
 fn parts_line(now: &Sums, before: &Sums) -> Option<(u64, f64, String)> {
     let mut d: Vec<(&str, u64, f64)> = PARTS[..=Part::Send as usize]
         .iter()
+        .filter(|&&(p, _)| !level_detail(p))
         .map(|&(p, name)| {
             let x = |k: usize| now[p as usize][k].saturating_sub(before[p as usize][k]);
-            let ns = if p == Part::Send { send_ns(now, before) } else { x(1) };
+            let ns = match p {
+                Part::Send => send_ns(now, before),
+                Part::Levels => level_ns(now, before),
+                _ => x(1),
+            };
             (name, x(0), ns as f64 / 1e6)
         })
         .collect();
@@ -379,6 +443,10 @@ pub(super) fn log(now: &Last, before: &Last, submits: u64) {
             if w == Whole::Submit && send_enabled() {
                 let detail = send_line(now, before);
                 crate::xlog_info!("submit cost, texture send v2 of these {submits}: {detail}");
+            }
+            if w == Whole::Submit && level_enabled() {
+                let detail = level_line(&now.0[w as usize], &before.0[w as usize]);
+                crate::xlog_info!("submit cost, texture levels v1 of these {submits}: {detail}");
             }
         }
     }

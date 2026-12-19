@@ -928,6 +928,7 @@ pub(super) fn aliases_gpu_pages_for(
     if count == 0 {
         return false;
     }
+    let _level_alias = super::super::texture_cost::level_part(Part::LevelAlias);
     let keys = crate::hle::kernelx::resolve_title_page_homes_for(raw_first, first, count);
     keys.iter().enumerate().any(|(i, &k)| {
         let a = first.saturating_add(i.saturating_mul(PAGE));
@@ -3394,7 +3395,9 @@ unsafe fn run_pass1_pass2_mip_trim_bounded(
         Some(dl) => queue_wait.min(dl.saturating_duration_since(std::time::Instant::now())),
         None => queue_wait,
     };
+    let _level_wait = super::super::texture_cost::level_part(Part::LevelWait);
     let (barrier_ok, queues_done) = wait_device_queues_idle(dev, dev_key, effective_wait);
+    drop(_level_wait);
     if !(barrier_ok && queues_done) {
         drop(leased);
         return (0, 0);
@@ -3675,16 +3678,17 @@ pub(in crate::hle::d3d12x) unsafe fn map_levels_checked(res: &ID3D12Resource, le
         let mut result: Option<(Vec<u32>, bool, bool, usize, Option<(ID3D12Device, Vec<(ID3D12Heap, super::super::residency_priority::ResidencyTier)>)>, Option<usize>, bool)> = None;
         for (&dev_key, pages) in g.iter_mut() {
             let Some(pages) = pages.as_mut() else { continue };
-            let (va, console_bytes, total) = match pages.targets.get(&key) {
-                Some(t) => (t.va, t.console_bytes, t.total),
-                None => continue,
-            };
+            let Some(target) = pages.targets.get(&key) else { continue };
+            let (va, console_bytes, total) = (target.va, target.console_bytes, target.total);
             let meta = pages.target_meta(key, va);
             let raw_va = meta.raw_va;
             let placement_key = meta.placement_key;
-            let aliases_gpu = aliases_gpu_pages_for(raw_va, va, console_bytes, &pages.pages, &pages.gpu_pages);
-            let free_pool_tiles_evict = pages.pool.free_tiles_for_class(true);
-            let free_pool_tiles_norm = pages.pool.free_tiles_for_class(false);
+            // The probe can block on physical remaps while PAGES is held.
+            // No planner runs for unmapped or non-level targets. In shared
+            // mode it promotes all remaining private groups unconditionally.
+            let aliases_gpu = target.mapped
+                && target.is_private_cpu_levels()
+                && aliases_gpu_pages_for(raw_va, va, console_bytes, &pages.pages, &pages.gpu_pages);
             let Some(t) = pages.targets.get_mut(&key) else { continue };
             let mut refused_changed = false;
             let mut refused_decreased = false;
@@ -3746,7 +3750,7 @@ pub(in crate::hle::d3d12x) unsafe fn map_levels_checked(res: &ID3D12Resource, le
                     // transiently skipped fine mips strictly within already-free `TilePool` tiles
                     // (zero new VRAM heap allocation) so free-tile retry makes forward progress.
                     let evict_now = !gpu_write && !lv.gpu_written && super::super::residency_priority::enabled();
-                    let mut free_avail = if evict_now { free_pool_tiles_evict } else { free_pool_tiles_norm };
+                    let mut free_avail = pages.pool.free_tiles_for_class(evict_now);
                     let mut next_skip = skip_below;
                     for k in (0..lv.groups.len()).rev() {
                         let r = lv.levels_of(k);
@@ -4036,7 +4040,9 @@ pub(in crate::hle::d3d12x) unsafe fn map_levels_checked(res: &ID3D12Resource, le
         result.unwrap_or_else(|| (Vec::new(), false, false, 0, None, None, false))
     };
     if let Some((dev, pending)) = pending_prio {
+        let _level_priority = super::super::texture_cost::level_part(Part::LevelPriority);
         super::super::residency_priority::apply_heaps(&dev, &pending);
+        drop(_level_priority);
     }
     let mut refused_unclamp_key = None;
     if let Some(rewrite_key) = refused_rewrite_key {
