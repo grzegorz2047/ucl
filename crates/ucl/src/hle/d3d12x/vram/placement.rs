@@ -652,6 +652,7 @@ pub(super) unsafe fn bind_overlapping_lazy_sampled(
         };
         let mut unadopted = Vec::new();
         let mut adopted = Vec::new();
+        let mut home_scratch = crate::hle::kernelx::PageHomeScratch::default();
         for (&key, t) in &pages.targets {
             if key == skip_key || !t.mapped || t.levels.is_none() {
                 continue;
@@ -665,10 +666,11 @@ pub(super) unsafe fn bind_overlapping_lazy_sampled(
             } else {
                 owned_pages(meta.raw_va, t.console_bytes, t.total as usize).map_or(tf, |(rf, _)| rf)
             };
-            let t_homes = crate::hle::kernelx::resolve_title_page_homes_for(trf, tf, town);
-            let overlaps = t_homes.iter().enumerate().any(|(i, &k)| {
-                let a = tf.saturating_add(i.saturating_mul(PAGE));
-                target_keys.contains(&k) || (k != a && target_keys.contains(&a))
+            let overlaps = home_scratch.with_homes(trf, tf, town, |keys| {
+                keys.iter().enumerate().any(|(i, &k)| {
+                    let a = tf.saturating_add(i.saturating_mul(PAGE));
+                    target_keys.contains(&k) || (k != a && target_keys.contains(&a))
+                })
             });
             if !overlaps {
                 continue;

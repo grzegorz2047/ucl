@@ -153,16 +153,24 @@ impl Drop for Changing {
 /// mapped, or None when a call is changing one of them: ask again with `AWAY` held (`held`), which
 /// always answers.
 pub(super) fn pages_at(first: usize, count: usize, held: bool) -> Option<Vec<(usize, usize)>> {
+    let mut out = Vec::new();
+    pages_at_into(first, count, held, &mut out)?;
+    Some(out)
+}
+
+pub(super) fn pages_at_into(first: usize, count: usize, held: bool, out: &mut Vec<(usize, usize)>) -> Option<()> {
+    out.clear();
     let end = first.saturating_add(count.saturating_mul(PHYS_PAGE));
     let g = read();
-    let Some(m) = g.as_ref() else { return Some(Vec::new()) };
+    let Some(m) = g.as_ref() else { return Some(()) };
     if !held && m.changing.iter().any(|&(a, b)| a < end && first < b) {
         return None;
     }
     if m.pages.is_empty() {
-        return Some(Vec::new());
+        return Some(());
     }
-    Some((0..count).filter_map(|i| Some((i, *m.pages.get(&first.checked_add(i.checked_mul(PHYS_PAGE)?)?)?))).collect())
+    out.extend((0..count).filter_map(|i| Some((i, *m.pages.get(&first.checked_add(i.checked_mul(PHYS_PAGE)?)?)?))));
+    Some(())
 }
 
 /// Non-blocking check whether `[first, first + count * PHYS_PAGE)` has any `MapTitlePhysicalPages`

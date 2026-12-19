@@ -2306,6 +2306,18 @@ pub(in crate::hle::d3d12x) unsafe fn execute_indirect(
     execute_indirect_with(list, original, pso, allocator, args, || {}, bind)
 }
 
+/// Pair the final Whole selection with its dispatch-only signature before recording.
+/// Piece-only chains use a different signature and never need this cache lookup.
+fn prepare_indirect_tail<P, S>(
+    whole: Option<P>,
+    lookup: impl FnOnce() -> Result<S, String>,
+) -> Result<Option<(P, S)>, String> {
+    match whole {
+        Some(pso) => Ok(Some((pso, lookup()?))),
+        None => Ok(None),
+    }
+}
+
 /// Run one Dispatch-only indirect command through an existing split chain: the pieces a direct
 /// dispatch runs, each round's root constants and groups from the slicer's commands
 /// (`pso::chain_command_signature`), so it waits for no other build. The slicer writes either
@@ -2348,7 +2360,6 @@ pub(in crate::hle::d3d12x) unsafe fn execute_indirect_with(
     let shared_refused = choice.shared_refused;
     let list_type = choice.list_type;
     let signature = pso::chain_command_signature(&chain.builder.device, &chain.builder.signature)?;
-    let tail_signature = pso::dispatch_command_signature(&chain.builder.device)?;
     // for a dispatch whose groups do not fit the slicer's rounds
     let mut whole = match chain.whole.ready() {
         Some(result) => result.ok(),
@@ -2427,7 +2438,10 @@ pub(in crate::hle::d3d12x) unsafe fn execute_indirect_with(
             }
         }
     };
-    if shrunk && whole.is_none() {
+    // The bounded wait above can supply a Whole even when the initial lookup missed.
+    // Keep creation fallible before commands_for, on_record and any list mutation.
+    let whole_tail = prepare_indirect_tail(whole, || pso::dispatch_command_signature(&chain.builder.device))?;
+    if shrunk && whole_tail.is_none() {
         SHRUNK_NO_WHOLE.fetch_add(1, Ordering::Relaxed);
     }
     let capped = !has_whole && rounds < raw_rounds;
@@ -2548,10 +2562,10 @@ pub(in crate::hle::d3d12x) unsafe fn execute_indirect_with(
         super::super::dred::without_pipeline_markers(|| {
             super::with_ei_note_kind("dispatch chain", || {
                 if r1_whole_tail {
-                    if let Some(whole) = &whole {
+                    if let Some((whole, tail_signature)) = &whole_tail {
                         super::bind_pipeline_exact(list.as_raw(), original, whole.as_raw() as usize);
                         list.ExecuteIndirect(
-                            &tail_signature,
+                            tail_signature,
                             1,
                             &commands.buffer,
                             pso::chain_tail_offset(rounds),
@@ -2569,9 +2583,9 @@ pub(in crate::hle::d3d12x) unsafe fn execute_indirect_with(
                         |piece| super::bind_pipeline_exact(list.as_raw(), original, piece.as_raw() as usize),
                     );
                 } else {
-                    if let Some(whole) = &whole {
+                    if let Some((whole, tail_signature)) = &whole_tail {
                         super::bind_pipeline_exact(list.as_raw(), original, whole.as_raw() as usize);
-                        list.ExecuteIndirect(&tail_signature, 1, &commands.buffer,
+                        list.ExecuteIndirect(tail_signature, 1, &commands.buffer,
                             pso::chain_tail_offset(rounds), None::<&ID3D12Resource>, 0);
                     }
                     pso::record_dispatch_chain_indirect(
@@ -2623,6 +2637,49 @@ pub(in crate::hle::d3d12x) mod tests;
 mod tests_hotpath {
     #![cfg(feature = "t-d3d12x-real")]
     use super::*;
+
+    #[test]
+    fn late_signature_piece_only_avoids_even_a_failing_lookup() {
+        let mut calls = 0;
+        let tail = prepare_indirect_tail(None::<u32>, || {
+            calls += 1;
+            Err::<u32, _>("unused signature".to_owned())
+        });
+        assert_eq!(calls, 0);
+        assert_eq!(tail, Ok(None));
+    }
+
+    #[test]
+    fn late_signature_selected_tail_pairs_once_and_keeps_both_objects_alive() {
+        use std::rc::Rc;
+
+        let pso = Rc::new(17);
+        let sig = Rc::new(29);
+        let mut calls = 0;
+        let pair = prepare_indirect_tail(Some(pso.clone()), || {
+            calls += 1;
+            Ok(sig.clone())
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(calls, 1);
+        assert!(Rc::ptr_eq(&pair.0, &pso));
+        assert!(Rc::ptr_eq(&pair.1, &sig));
+        drop(pair);
+        assert_eq!(Rc::strong_count(&pso), 1);
+        assert_eq!(Rc::strong_count(&sig), 1);
+    }
+
+    #[test]
+    fn late_signature_required_lookup_error_never_becomes_a_piece_only_fallback() {
+        let pso = std::rc::Rc::new(17);
+        let error = prepare_indirect_tail(Some(pso.clone()), || {
+            Err::<u32, _>("CreateCommandSignature".to_owned())
+        })
+        .unwrap_err();
+        assert_eq!(error, "CreateCommandSignature");
+        assert_eq!(std::rc::Rc::strong_count(&pso), 1);
+    }
 
     #[test]
     fn tracked_map_keeps_atomic_len_synced_across_insert_remove_and_clear() {

@@ -2036,14 +2036,25 @@ impl FrameRate {
 /// thousands recompile) or the driver builds pipelines, the window's title says so
 /// (`compiling_text`). It stays 2 s after the last compile (compiles in the title's own calls
 /// come one by one), then only the game name and presented frame rate remain.
-/// "<title> | compiling shaders: DXC N running, M done | driver N building[ (W waiting for a
-/// slot)], D done[, Q pipelines queued][, F failed]": `dxc` (running, done), `driver` builds
-/// (running, waiting for a huge-compile slot, done; `real::driver_build_counts`).
-fn compiling_text(title: &str, (running, done): (usize, usize), (building, waiting, built): (usize, usize, usize), queued: usize, failed: usize) -> String {
+/// The active driver count includes cached blobs. The driver's completion counter covers cold builds only.
+fn compiling_text(title: &str, work: &compile_overlay::CompileCounters) -> String {
+    let running = work.dxc_running;
+    let done = work.dxc_done;
+    let active = work.driver_active();
+    let blobs = work.driver_blob_building;
+    let waiting = work.driver_waiting;
+    let built = work.driver_done;
+    let queued = work.queued;
+    let failed = work.async_failed;
     let waiting = if waiting > 0 { format!(" ({waiting} waiting for a slot)") } else { String::new() };
     let queued = if queued > 0 { format!(", {queued} pipelines queued") } else { String::new() };
     let failed = if failed > 0 { format!(", {failed} failed") } else { String::new() };
-    format!("{title} | compiling shaders: DXC {running} running, {done} done | driver {building} building{waiting}, {built} done{queued}{failed}")
+    let driver = if blobs > 0 {
+        format!("{active} running (cached blobs: {blobs}){waiting}, {built} cold builds done")
+    } else {
+        format!("{active} building{waiting}, {built} done")
+    };
+    format!("{title} | compiling shaders: DXC {running} running, {done} done | driver {driver}{queued}{failed}")
 }
 
 unsafe fn show_compiling(hwnd: HWND) {
@@ -2060,10 +2071,8 @@ unsafe fn show_compiling(hwnd: HWND) {
         .unwrap()
         .get_or_insert_with(|| FrameRate::new(now, presented))
         .sample(now, presented);
-    let (_, failed, queued) = super::pso_async::counts();
-    let dxc = crate::gpu::recomp::dxc::compile_counts();
-    let driver = super::real::driver_build_counts();
-    let active = dxc.0 > 0 || driver.0 > 0 || driver.1 > 0 || queued > 0;
+    let work = compile_overlay::work_counts();
+    let active = work.active();
     let recent = {
         let mut last = LAST_ACTIVE.lock().unwrap();
         if active {
@@ -2072,7 +2081,7 @@ unsafe fn show_compiling(hwnd: HWND) {
         last.is_some_and(|t| t.elapsed() < Duration::from_secs(2))
     };
     let title = format!("UCL – {} | {fps:.1} FPS", window_name());
-    let text = if recent { compiling_text(&title, dxc, driver, queued, failed) } else { title };
+    let text = if recent { compiling_text(&title, &work) } else { title };
     let mut shown = SHOWN.lock().unwrap();
     if shown.as_deref() != Some(text.as_str()) {
         let _ = SetWindowTextW(hwnd, &HSTRING::from(text.as_str()));

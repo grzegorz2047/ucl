@@ -69,6 +69,7 @@ pub(super) fn enabled() -> bool {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct CompileCounters {
     pub dxc_running: usize,
+    pub dxc_done: usize,
     pub driver_building: usize,
     pub driver_blob_building: usize,
     pub driver_waiting: usize,
@@ -82,30 +83,46 @@ pub(super) struct CompileCounters {
     pub longest_driver_ms: u64,
 }
 
-/// Sample the existing process-wide compilation and presentation counters.
-pub(super) fn sample_counters() -> CompileCounters {
+impl CompileCounters {
+    /// Cold builds and calls supplied with a cached blob are disjoint.
+    pub(super) fn driver_active(&self) -> usize {
+        self.driver_building.saturating_add(self.driver_blob_building)
+    }
+
+    /// Only actual compile work or pending builds keep either indicator active.
+    pub(super) fn active(&self) -> bool {
+        self.dxc_running > 0 || self.driver_active() > 0 || self.driver_waiting > 0 || self.queued > 0
+    }
+}
+
+/// Both surfaces sample the same counters. The title does not need the overlay's timer scan.
+pub(super) fn work_counts() -> CompileCounters {
     let (async_built, async_failed, queued) = super::super::pso_async::counts();
-    let (dxc_running, _) = crate::gpu::recomp::dxc::compile_counts();
+    let (dxc_running, dxc_done) = crate::gpu::recomp::dxc::compile_counts();
     let (driver_building, driver_waiting, driver_done) = super::super::real::driver_build_counts();
-    let driver_blob_building = super::super::real::driver_blob_building_count();
-    let title_held = super::super::pso_async::title_held();
-    let compile_phase_bulk =
-        super::super::pso_async::compile_phase() == super::super::pso_async::COMPILE_PHASE_BULK_COMPILE;
-    let presents = super::presents();
-    let longest_driver_ms = super::super::real::longest_active_driver_compile_ms();
     CompileCounters {
         dxc_running,
+        dxc_done,
         driver_building,
-        driver_blob_building,
+        driver_blob_building: super::super::real::driver_blob_building_count(),
         driver_waiting,
         driver_done,
         async_built,
         async_failed,
         queued,
-        title_held,
-        compile_phase_bulk,
-        presents,
-        longest_driver_ms,
+        ..Default::default()
+    }
+}
+
+/// Sample the existing process-wide compilation and presentation counters.
+pub(super) fn sample_counters() -> CompileCounters {
+    let work = work_counts();
+    CompileCounters {
+        title_held: super::super::pso_async::title_held(),
+        compile_phase_bulk: super::super::pso_async::compile_phase() == super::super::pso_async::COMPILE_PHASE_BULK_COMPILE,
+        presents: super::presents(),
+        longest_driver_ms: super::super::real::longest_active_driver_compile_ms(),
+        ..work
     }
 }
 
@@ -222,14 +239,8 @@ impl OverlayState {
             .last_present_advance
             .is_some_and(|t| now.saturating_duration_since(t) >= STALL_THRESHOLD);
 
-        // Only treat the overlay as active when real shader translation or driver/async compile
-        // (including slow cached-blob driver loads) work is in flight or queued. Slow title loading
-        // / slow gameplay with `title_held` alone and zero pending compiles stays hidden.
-        let driver_active = counters.driver_building.saturating_add(counters.driver_blob_building);
-        let active = counters.dxc_running > 0
-            || driver_active > 0
-            || counters.driver_waiting > 0
-            || counters.queued > 0;
+        let driver_active = counters.driver_active();
+        let active = counters.active();
 
         let async_done = counters.async_built.saturating_add(counters.async_failed);
 
@@ -274,7 +285,7 @@ impl OverlayState {
 
         let done = done_in_burst;
         // `pso_async::counts().2` (`queued`) counts all background builds not yet completed
-        // (both waiting and actively building on workers), while `driver_building + driver_waiting`
+        // (both waiting and actively building on workers), while `driver_active + driver_waiting`
         // also includes synchronous title-thread builds. Taking the max avoids double-counting
         // active worker builds so bursts cleanly reach 100% on completion.
         let _ = presents_in_2s;

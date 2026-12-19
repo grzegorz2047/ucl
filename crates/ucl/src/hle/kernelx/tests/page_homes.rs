@@ -900,3 +900,68 @@ fn sparse_alias_published_before_new_home_is_visible() {
         lazy::set_sparse_cpu_for_tests(None);
     }
 }
+
+#[test]
+fn home_scratch_shrinking_and_empty_queries_leave_no_locations_behind() {
+    let mut scratch = PageHomeScratch::default();
+    let a = 0x9000_1800_0000usize;
+    let b = a + 0x1000_0000;
+    for n in [16, 3, 7, 0, 1, 16, 4097, 0, 2] {
+        let first = a + n * PHYS_PAGE;
+        let expected: Vec<_> = (0..n).map(|i| first + i * PHYS_PAGE).collect();
+        scratch.with_homes(b, first, n, |keys| assert_eq!(keys, expected.as_slice()));
+        scratch.with_homes(first, first, n, |keys| assert_eq!(keys, expected.as_slice()));
+    }
+    scratch.with_homes(usize::MAX, usize::MAX, 2, |keys| {
+        assert_eq!(keys, &[usize::MAX, usize::MAX])
+    });
+}
+
+#[test]
+fn home_scratch_rechecks_explicit_unmap_and_released_view() {
+    let cpu = 0x9000_1a00_0000usize;
+    let gpu = 0x9000_1b00_0000usize;
+    let mut scratch = PageHomeScratch::default();
+    scratch.with_homes(gpu, cpu, 2, |keys| assert_eq!(keys, &[cpu, cpu + PHYS_PAGE]));
+    mirrors::set_for_watch_test(gpu + PHYS_PAGE, 0, 0);
+    let observed = scratch.with_homes(gpu, cpu, 2, |keys| keys.to_vec());
+    mirrors::unset_for_watch_test(gpu + PHYS_PAGE);
+    assert_eq!(observed, &[cpu, gpu + PHYS_PAGE]);
+    scratch.with_homes(gpu, cpu, 2, |keys| assert_eq!(keys, &[cpu, cpu + PHYS_PAGE]));
+}
+
+#[test]
+fn home_scratch_gpu_replaces_cpu_hits_including_on_empty_ranges() {
+    let gpu = 0x9000_1d00_0000usize;
+    let mut pairs = vec![(3, 32), (5, 64)];
+    mirrors::shown_pages_at_into(gpu, 2, &mut pairs);
+    assert!(pairs.is_empty());
+    pairs.push((0, 32));
+    mirrors::set_for_watch_test(gpu + PHYS_PAGE, 0, 0);
+    mirrors::shown_pages_at_into(gpu, 2, &mut pairs);
+    mirrors::unset_for_watch_test(gpu + PHYS_PAGE);
+    assert_eq!(pairs, &[(1, 0)]);
+    mirrors::shown_pages_at_into(gpu, 0, &mut pairs);
+    assert!(pairs.is_empty());
+}
+
+#[test]
+fn home_scratch_conflicting_cpu_lookup_clears_previous_result() {
+    let first = 0x9000_1c00_0000usize;
+    let _guard = AWAY.lock().unwrap();
+    let mut table = title_pages::TitlePages::default();
+    table.insert(first, 32);
+    let mut pairs = Vec::new();
+    assert_eq!(title_pages::pages_at_into(first, 1, false, &mut pairs), Some(()));
+    assert_eq!(pairs, &[(0, 32)]);
+    {
+        let _changing = table.changing([(first, first + PHYS_PAGE)]);
+        assert_eq!(title_pages::pages_at_into(first, 1, false, &mut pairs), None);
+        assert!(pairs.is_empty());
+        assert_eq!(title_pages::pages_at_into(first, 1, true, &mut pairs), Some(()));
+        assert_eq!(pairs, &[(0, 32)]);
+    }
+    table.remove(first);
+    assert_eq!(title_pages::pages_at_into(first, 1, false, &mut pairs), Some(()));
+    assert!(pairs.is_empty());
+}

@@ -2913,12 +2913,13 @@ unsafe fn uav_null_barrier(list: &ID3D12GraphicsCommandList) {
     }]);
 }
 
+use crate::hle::d3d12x::list_x::enhanced_barriers::SplitChainBarriers;
+
 #[inline]
-unsafe fn split_chain_inter_piece_barrier(list: &ID3D12GraphicsCommandList) {
-    if crate::hle::d3d12x::list_x::enhanced_barriers::emit_split_chain_inter_piece(list) {
-        return;
+unsafe fn split_chain_inter_piece_barrier(list: &ID3D12GraphicsCommandList, barriers: &mut SplitChainBarriers<'_>) {
+    if !barriers.emit() {
+        uav_null_barrier(list);
     }
-    uav_null_barrier(list);
 }
 
 #[inline]
@@ -2956,12 +2957,13 @@ pub(crate) unsafe fn record_dispatch_chain_slabs<'a>(
     mut bind_pipeline: impl FnMut(&ID3D12PipelineState),
 ) {
     list.SetComputeRootUnorderedAccessView(6, scratch.GetGPUVirtualAddress());
+    let mut barriers = SplitChainBarriers::new(list);
     let mut emitted_slabs = false;
     for (slab, &(origin, size)) in slabs.iter().enumerate() {
         let ([x, y, z], [ox, oy, oz]) = (size, origin);
         for (i, piece) in pieces.clone().into_iter().enumerate() {
             if i != 0 || slab != 0 || used {
-                split_chain_inter_piece_barrier(list);
+                split_chain_inter_piece_barrier(list, &mut barriers);
             }
             let constants = [x, y, z, i as u32, ox, oy, oz, 0];
             list.SetComputeRoot32BitConstants(7, 8, constants.as_ptr().cast(), 0);
@@ -3465,13 +3467,14 @@ pub(crate) unsafe fn record_dispatch_chain_indirect<'a>(
     mut bind_pipeline: impl FnMut(&ID3D12PipelineState),
 ) {
     list.SetComputeRootUnorderedAccessView(6, scratch.GetGPUVirtualAddress());
+    let mut barriers = SplitChainBarriers::new(list);
     let mut emitted_indirect = false;
     for r in 0..rounds {
         let offset = u64::from(r) * u64::from(CHAIN_COMMAND_BYTES);
         let count_offset = offset + CHAIN_ROUND_COUNT_AT;
         for (i, piece) in pieces.clone().into_iter().enumerate() {
             if r != 0 || i != 0 {
-                split_chain_inter_piece_barrier(list);
+                split_chain_inter_piece_barrier(list, &mut barriers);
             }
             bind_pipeline(piece);
             list.ExecuteIndirect(sig, 1, commands, offset, commands, count_offset);
@@ -3498,10 +3501,11 @@ pub(crate) unsafe fn record_dispatch_chain_indirect_r1<'a>(
     mut bind_pipeline: impl FnMut(&ID3D12PipelineState),
 ) {
     list.SetComputeRootUnorderedAccessView(6, scratch.GetGPUVirtualAddress());
+    let mut barriers = SplitChainBarriers::new(list);
     let mut emitted_r1 = false;
     for (i, piece) in pieces.into_iter().enumerate() {
         if i != 0 {
-            split_chain_inter_piece_barrier(list);
+            split_chain_inter_piece_barrier(list, &mut barriers);
         }
         bind_pipeline(piece);
         list.ExecuteIndirect(sig, 1, commands, 0, commands, r0_count_offset);
