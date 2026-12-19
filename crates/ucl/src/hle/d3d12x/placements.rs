@@ -12,7 +12,7 @@
 //! before (`late_release::hold_unmap`), and come back when the title uses it again (a barrier or a
 //! copy of it: `note_use`) or releases the newer ones over it while it still holds it.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -255,6 +255,8 @@ struct Registry {
     seq: u64,
     /// live unmapped placements the title holds (`superseded_count + pending_by_epoch.len()`)
     unmapped: usize,
+    /// exact set of live unmapped placement resource keys (mirrors `unmapped`)
+    unmapped_keys: HashSet<usize>,
     /// live superseded placements (`!mapped && !released && !under.is_empty()`): published to `SUPERSEDED`
     superseded_count: usize,
     /// live placements whose remap was refused by `UCL_LOCAL_BUDGET`, ordered by `(pending_epoch, res)`
@@ -385,6 +387,7 @@ impl Registry {
                 } else {
                     old.mapped = false;
                     self.unmapped += 1;
+                    self.unmapped_keys.insert(o);
                     self.superseded_count += 1;
                     out.victims.push(o);
                 }
@@ -408,6 +411,7 @@ impl Registry {
         if !p.mapped {
             // (its tiles go with it: `vram::forget`)
             self.unmapped -= 1;
+            self.unmapped_keys.remove(&res);
             if p.under.is_empty() {
                 if let Some(ep) = p.pending_epoch.take() {
                     self.pending_by_epoch.remove(&(ep, res));
@@ -445,6 +449,7 @@ impl Registry {
                 if newer.is_empty() {
                     old.mapped = true;
                     self.unmapped -= 1;
+                    self.unmapped_keys.remove(&o);
                     self.superseded_count -= 1;
                     remap.push(o);
                 } else {
@@ -507,6 +512,7 @@ impl Registry {
         p.mapped = true;
         let old_ep = p.pending_epoch.take();
         self.unmapped -= 1;
+        self.unmapped_keys.remove(&res);
         if was_pending {
             if let Some(ep) = old_ep {
                 self.pending_by_epoch.remove(&(ep, res));
@@ -540,6 +546,7 @@ impl Registry {
         p.pending_epoch = Some(epoch);
         p.pending_seq = self.seq;
         self.unmapped += 1;
+        self.unmapped_keys.insert(res);
         self.pending_by_epoch.insert((epoch, res));
         !std::mem::replace(&mut p.refused_remap_counted, true)
     }
@@ -576,6 +583,7 @@ impl Registry {
                     p.mapped = true;
                     p.pending_epoch = None;
                     self.unmapped -= 1;
+                    self.unmapped_keys.remove(&o);
                     remap.push(o);
                 }
             } else {
@@ -640,19 +648,140 @@ pub(super) fn retire() -> bool {
 static SUPERSEDED: AtomicUsize = AtomicUsize::new(0);
 /// live placements whose remap was refused by `UCL_LOCAL_BUDGET` (`Registry::pending_by_epoch.len()`): with none, `retry_pending_remaps` takes no lock
 static PENDING_REMAPS: AtomicUsize = AtomicUsize::new(0);
-/// minimum `RECLAIM_OPEN_EPOCH` among live pending-remap placements (`u64::MAX` when none): lets
-/// `note_use` short-circuit without taking `REGISTRY` while the reclaim epoch has not moved
-static PENDING_MIN_EPOCH: AtomicU64 = AtomicU64::new(u64::MAX);
+/// One publication for the entire early-out predicate. During a pending ->
+/// superseded transition, different loads could otherwise see both counts as zero.
+static NOTE_USE_FROM_EPOCH: AtomicU64 = AtomicU64::new(u64::MAX);
+
+fn first_note_use_epoch(superseded: usize, min_pending: u64) -> u64 {
+    // Superseded always qualifies. A pending remap needs strictly newer reclaim.
+    // Saturation permits an extra lookup at MAX, never a missed remap.
+    if superseded != 0 { 0 } else { min_pending.saturating_add(1) }
+}
+
+const UNMAPPED_SNAP_CAP: usize = 64;
+/// Even = consistent published snapshot, odd = write in progress under `REGISTRY`.
+static UNMAPPED_SNAP_SEQ: AtomicU64 = AtomicU64::new(0);
+/// Published count selects the exact snapshot, overflow filter, or unconditional fallback.
+static UNMAPPED_SNAP_LEN: AtomicUsize = AtomicUsize::new(0);
+static UNMAPPED_SNAP_KEYS: [AtomicUsize; UNMAPPED_SNAP_CAP] = [const { AtomicUsize::new(0) }; UNMAPPED_SNAP_CAP];
+
+// A 4 KiB blocked Bloom filter for overflow only. Both probes share one atomic
+// word. Collisions cost a registry lookup. A miss is useful only in a stable
+// publication, with the length checked INSIDE the same seqlock interval.
+const FILTER_WORDS: usize = 512;
+const FILTER_LIMIT: usize = 8192;
+struct UnmappedFilter([AtomicU64; FILTER_WORDS]);
+static UNMAPPED_FILTER: UnmappedFilter = UnmappedFilter::new();
+
+impl UnmappedFilter {
+    const fn new() -> Self {
+        Self([const { AtomicU64::new(0) }; FILTER_WORDS])
+    }
+
+    fn probes(key: usize) -> (usize, u64) {
+        let h = (key as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        (((h >> 32) as usize) % FILTER_WORDS, (1u64 << (h >> 58)) | (1u64 << ((h >> 52) & 63)))
+    }
+
+    fn publish(&self, keys: &HashSet<usize>) {
+        let mut words = [0u64; FILTER_WORDS];
+        for &key in keys {
+            let (i, mask) = Self::probes(key);
+            words[i] |= mask;
+        }
+        for (dst, &bits) in self.0.iter().zip(&words) {
+            dst.store(bits, Ordering::Relaxed);
+        }
+    }
+
+    fn absent(&self, key: usize, start: u64, seq: &AtomicU64, len: &AtomicUsize) -> bool {
+        if start & 1 != 0 || !(UNMAPPED_SNAP_CAP + 1..=FILTER_LIMIT).contains(&len.load(Ordering::Relaxed)) {
+            return false;
+        }
+        let (i, mask) = Self::probes(key);
+        if self.0[i].load(Ordering::Relaxed) & mask == mask {
+            return false;
+        }
+        std::sync::atomic::fence(Ordering::Acquire);
+        seq.load(Ordering::Acquire) == start
+    }
+}
+
+fn overflow_definitely_absent(key: usize) -> bool {
+    // The first length load only routes the query. A failed probe still runs
+    // the original check, including its unresolved-overflow counter.
+    UNMAPPED_SNAP_LEN.load(Ordering::Relaxed) > UNMAPPED_SNAP_CAP
+        && UNMAPPED_FILTER.absent(key, UNMAPPED_SNAP_SEQ.load(Ordering::Acquire), &UNMAPPED_SNAP_SEQ, &UNMAPPED_SNAP_LEN)
+}
+
+static NOTE_USE_FAST_REJECTS: AtomicU64 = AtomicU64::new(0);
+static NOTE_USE_LOCK_TAKES: AtomicU64 = AtomicU64::new(0);
+static NOTE_USE_LOCK_NS: AtomicU64 = AtomicU64::new(0);
+static NOTE_USE_OVERFLOWS: AtomicU64 = AtomicU64::new(0);
+
+/// Cumulative `placements::note_use` lock-free fast-rejects vs mutex acquisitions, ns spent, and snapshot overflows.
+pub(super) fn note_use_stats_snapshot() -> (u64, u64, u64, u64) {
+    (
+        NOTE_USE_FAST_REJECTS.load(Ordering::Relaxed),
+        NOTE_USE_LOCK_TAKES.load(Ordering::Relaxed),
+        NOTE_USE_LOCK_NS.load(Ordering::Relaxed),
+        NOTE_USE_OVERFLOWS.load(Ordering::Relaxed),
+    )
+}
+
+fn publish_unmapped_snapshot(r: &Registry) {
+    debug_assert_eq!(r.unmapped_keys.len(), r.unmapped);
+    let seq = UNMAPPED_SNAP_SEQ.load(Ordering::Relaxed);
+    debug_assert_eq!(seq & 1, 0);
+    UNMAPPED_SNAP_SEQ.store(seq.wrapping_add(1), Ordering::Release);
+    std::sync::atomic::fence(Ordering::Release);
+    let len = r.unmapped_keys.len();
+    UNMAPPED_SNAP_LEN.store(len, Ordering::Relaxed);
+    if len <= UNMAPPED_SNAP_CAP {
+        for (i, &k) in r.unmapped_keys.iter().enumerate() {
+            UNMAPPED_SNAP_KEYS[i].store(k, Ordering::Relaxed);
+        }
+    } else if len <= FILTER_LIMIT {
+        // Equal lengths may still reflect different superseded/pending targets.
+        UNMAPPED_FILTER.publish(&r.unmapped_keys);
+    }
+    UNMAPPED_SNAP_SEQ.store(seq.wrapping_add(2), Ordering::Release);
+}
+
+/// Returns `true` strictly when the seqlock snapshot confirms `res` is NOT in `Registry::unmapped_keys`
+/// (and snapshot did not overflow). Fails closed (`false`) on concurrent update, overflow, or hit.
+fn unmapped_snap_definitely_absent(res: usize) -> bool {
+    let s1 = UNMAPPED_SNAP_SEQ.load(Ordering::Acquire);
+    if (s1 & 1) != 0 {
+        return false;
+    }
+    let len = UNMAPPED_SNAP_LEN.load(Ordering::Relaxed);
+    if len > UNMAPPED_SNAP_CAP {
+        NOTE_USE_OVERFLOWS.fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    let mut found = false;
+    for slot in &UNMAPPED_SNAP_KEYS[..len] {
+        if slot.load(Ordering::Relaxed) == res {
+            found = true;
+            break;
+        }
+    }
+    std::sync::atomic::fence(Ordering::Acquire);
+    let s2 = UNMAPPED_SNAP_SEQ.load(Ordering::Acquire);
+    s1 == s2 && !found
+}
 
 fn publish_counts(r: &Registry, force_fence: bool) {
     let pending = r.pending_by_epoch.len();
-    let min_ep = r.min_pending_epoch();
+    let first = first_note_use_epoch(r.superseded_count, r.min_pending_epoch());
     debug_assert_eq!(r.unmapped, r.superseded_count + pending);
+    publish_unmapped_snapshot(r);
+    if NOTE_USE_FROM_EPOCH.load(Ordering::Relaxed) != first {
+        NOTE_USE_FROM_EPOCH.store(first, Ordering::Release);
+    }
     if SUPERSEDED.load(Ordering::Relaxed) != r.superseded_count {
         SUPERSEDED.store(r.superseded_count, Ordering::Release);
-    }
-    if PENDING_MIN_EPOCH.load(Ordering::Relaxed) != min_ep {
-        PENDING_MIN_EPOCH.store(min_ep, Ordering::Release);
     }
     if force_fence || PENDING_REMAPS.load(Ordering::Relaxed) != pending {
         PENDING_REMAPS.store(pending, Ordering::SeqCst);
@@ -1013,20 +1142,28 @@ pub(super) fn note_use(res: usize) {
     if res == 0 {
         return;
     }
-    let has_superseded = SUPERSEDED.load(Ordering::Acquire) != 0;
-    let has_pending = PENDING_REMAPS.load(Ordering::Acquire) != 0;
-    if !has_superseded && !has_pending {
-        return;
-    }
+    let first = NOTE_USE_FROM_EPOCH.load(Ordering::Acquire);
     let current_epoch = super::vram::local_budget_reclaim_open_epoch();
-    if !has_superseded && current_epoch <= PENDING_MIN_EPOCH.load(Ordering::Acquire) {
+    if current_epoch < first {
+        NOTE_USE_FAST_REJECTS.fetch_add(1, Ordering::Relaxed);
         return;
     }
+    if overflow_definitely_absent(res) || unmapped_snap_definitely_absent(res) {
+        NOTE_USE_FAST_REJECTS.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let t0 = Instant::now();
     static LOGGED: Mutex<Option<std::collections::HashSet<(u64, u64)>>> = Mutex::new(None);
     let (held, to_drop) = {
         let mut g = REGISTRY.lock().unwrap();
-        let Some(r) = g.as_mut() else { return };
+        let Some(r) = g.as_mut() else {
+            NOTE_USE_LOCK_TAKES.fetch_add(1, Ordering::Relaxed);
+            NOTE_USE_LOCK_NS.fetch_add(t0.elapsed().as_nanos().min(u64::MAX as u128) as u64, Ordering::Relaxed);
+            return;
+        };
         let Some(under) = r.use_again_checked(res, current_epoch) else {
+            NOTE_USE_LOCK_TAKES.fetch_add(1, Ordering::Relaxed);
+            NOTE_USE_LOCK_NS.fetch_add(t0.elapsed().as_nanos().min(u64::MAX as u128) as u64, Ordering::Relaxed);
             return;
         };
         if !under.is_empty() {
@@ -1047,6 +1184,8 @@ pub(super) fn note_use(res: usize) {
         }
         unsafe { map_again(r, &[res]) }
     };
+    NOTE_USE_LOCK_TAKES.fetch_add(1, Ordering::Relaxed);
+    NOTE_USE_LOCK_NS.fetch_add(t0.elapsed().as_nanos().min(u64::MAX as u128) as u64, Ordering::Relaxed);
     for res in &held {
         unsafe { super::vram::bind_overlapping_lazy_sampled_for_resource(res) };
     }
