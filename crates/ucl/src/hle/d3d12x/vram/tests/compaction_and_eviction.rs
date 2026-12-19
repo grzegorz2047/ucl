@@ -2167,16 +2167,16 @@ fn target_pool_50pct_slack_compaction_and_single_heap_fit_preference() {
 
     let slack_pol = CompactionThresholdPolicy::for_slack_over_cap(true);
     assert_eq!(slack_pol.free_num, 1);
-    assert_eq!(slack_pol.free_den, 2);
-    assert_eq!(slack_pol.max_live_tiles_per_heap, 32);
+    assert_eq!(slack_pol.free_den, 4);
+    assert_eq!(slack_pol.max_live_tiles_per_heap, 48);
     assert_eq!(slack_pol.max_heaps_per_pass, 4);
     assert_eq!(slack_pol.min_interval, Duration::from_millis(200));
 
-    // 2. 64-tile (4 MiB) heaps: 50%..74% free heaps are skipped under DEFAULT (75%) and selected
-    //    under SLACK_OVER_CAP (50%, <= 32 live tiles/heap).
+    // 2. 64-tile (4 MiB) heaps: 25%..74% free heaps are skipped under DEFAULT (75%) and selected
+    //    under SLACK_OVER_CAP (25%, <= 48 live tiles/heap).
     let pool_pages = 64u32;
     let mut pool = TilePool::with_coarse_reserve(0);
-    for h in 0..4u32 {
+    for h in 0..6u32 {
         pool.add_heap_at(h, pool_pages, true);
     }
     let take_n = |pool: &mut TilePool, h: usize, n: usize| {
@@ -2185,31 +2185,33 @@ fn target_pool_50pct_slack_compaction_and_single_heap_fit_preference() {
             pool.free_total -= 1;
         }
     };
-    take_n(&mut pool, 0, 44); // Heap 0: 20 free / 44 live (31.25% free -> denser destination)
-    take_n(&mut pool, 1, 32); // Heap 1: 32 free / 32 live (50.0% free -> eligible under 50% slack policy)
-    take_n(&mut pool, 2, 33); // Heap 2: 31 free / 33 live (48.4% free -> denser destination, not draining)
-    take_n(&mut pool, 3, 24); // Heap 3: 40 free / 24 live (62.5% free -> eligible under 50% slack policy)
+    take_n(&mut pool, 0, 50); // Heap 0: 14 free / 50 live (21.875% free -> denser destination)
+    take_n(&mut pool, 1, 48); // Heap 1: 16 free / 48 live (25.0% free -> eligible at exact 25%/48 boundary)
+    take_n(&mut pool, 2, 49); // Heap 2: 15 free / 49 live (23.4% free -> denser destination, not draining)
+    take_n(&mut pool, 3, 24); // Heap 3: 40 free / 24 live (62.5% free -> eligible first, fewest live tiles)
+    take_n(&mut pool, 4, 49); // Heap 4: 15 free / 49 live (23.4% free -> denser destination)
+    take_n(&mut pool, 5, 49); // Heap 5: 15 free / 49 live (23.4% free -> denser destination; total denser free = 59 >= 48)
 
     assert!(
         pool.draining_compaction_candidates_with_policy(pool_pages, base_pol).is_empty(),
         "no heap reaches >= 75% free under default compaction policy"
     );
     let slack_cands = pool.draining_compaction_candidates_with_policy(pool_pages, slack_pol);
-    assert_eq!(slack_cands.len(), 2, "heaps 3 (24 live) and 1 (32 live) must qualify at >= 50% free");
+    assert_eq!(slack_cands.len(), 2, "heaps 3 (24 live) and 1 (48 live) must qualify at >= 25% free");
     assert_eq!(slack_cands[0].heap, 3);
     assert_eq!(slack_cands[0].live_tiles, 24);
     assert_eq!(slack_cands[1].heap, 1);
-    assert_eq!(slack_cands[1].live_tiles, 32);
+    assert_eq!(slack_cands[1].live_tiles, 48);
 
-    // 128-tile heap at 50% free has 64 live tiles (> 32 slack cap) -> excluded by 32-tile cap.
+    // 128-tile heap at 50% free has 64 live tiles (> 48 slack cap) -> excluded by 48-tile cap.
     let mut large_pool = TilePool::with_coarse_reserve(0);
     large_pool.add_heap_at(0, 128, true);
     large_pool.add_heap_at(1, 128, true);
     take_n(&mut large_pool, 0, 70); // 58 free (45% free -> denser)
-    take_n(&mut large_pool, 1, 64); // 64 free / 64 live (50% free, exceeds 32 live-tile cap)
+    take_n(&mut large_pool, 1, 64); // 64 free / 64 live (50% free, exceeds 48 live-tile cap)
     assert!(
         large_pool.draining_compaction_candidates_with_policy(128, slack_pol).is_empty(),
-        "50%-free heap with 64 live tiles must be rejected by the 32 live-tile slack cap"
+        "50%-free heap with 64 live tiles must be rejected by the 48 live-tile slack cap"
     );
 
     // Monotonic peer consolidation: two 50%-free 64-tile heaps consolidate Heap 1 -> Heap 0
@@ -2345,4 +2347,74 @@ fn live_mip_evict_max_per_pass_scales_over_os_budget_and_keeps_guards_intact() {
         let _off = set_test_live_mip_evict_enabled(false);
         run_present_drain_live_mip_evict();
     }
+}
+
+#[test]
+fn draining_pool_compaction_step2_rejection_skips_heap_without_hol_starvation() {
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+
+    let base_2d = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Alignment: 0,
+        Width: 512,
+        Height: 512,
+        DepthOrArraySize: 1,
+        MipLevels: 10,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE,
+        Flags: D3D12_RESOURCE_FLAG_NONE,
+    };
+    assert!(is_compaction_shadow_desc_eligible(&base_2d, 10));
+    assert!(is_compaction_shadow_desc_eligible(&base_2d, 6));
+
+    // Cubemap/array textures, MSAA, zero mips, out-of-range mip ends, and 3D textures reject.
+    let mut array_tex = base_2d;
+    array_tex.DepthOrArraySize = 6;
+    assert!(!is_compaction_shadow_desc_eligible(&array_tex, 6));
+
+    let mut msaa = base_2d;
+    msaa.SampleDesc.Count = 4;
+    assert!(!is_compaction_shadow_desc_eligible(&msaa, 6));
+
+    let mut zero_mips = base_2d;
+    zero_mips.MipLevels = 0;
+    assert!(!is_compaction_shadow_desc_eligible(&zero_mips, 1));
+
+    assert!(!is_compaction_shadow_desc_eligible(&base_2d, 11));
+
+    let mut tex3d = base_2d;
+    tex3d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    assert!(!is_compaction_shadow_desc_eligible(&tex3d, 6));
+
+    // Candidate selection skips rejected heaps instead of halting the pass (no HOL starvation).
+    let candidates = [
+        DrainingHeapCandidate { heap: 7, evictable: true, capacity: 64, free_tiles: 48, live_tiles: 16 },
+        DrainingHeapCandidate { heap: 3, evictable: true, capacity: 64, free_tiles: 40, live_tiles: 24 },
+        DrainingHeapCandidate { heap: 9, evictable: true, capacity: 64, free_tiles: 24, live_tiles: 40 },
+    ];
+    let mut skipped = std::collections::HashSet::new();
+
+    let (first, tail1) = select_next_unskipped_compaction_candidate(&candidates, &skipped)
+        .expect("first candidate must be selected");
+    assert_eq!(first.heap, 7);
+    assert_eq!(tail1.len(), 2);
+
+    // Reject heap 7 in Step 2 -> next lookup from full list advances to heap 3.
+    skipped.insert(7);
+    let (second, tail2) = select_next_unskipped_compaction_candidate(&candidates, &skipped)
+        .expect("must skip rejected heap 7 and advance to heap 3");
+    assert_eq!(second.heap, 3);
+    assert_eq!(tail2.len(), 1);
+
+    // Reject heap 3 as well -> advances to heap 9.
+    skipped.insert(3);
+    let (third, tail3) = select_next_unskipped_compaction_candidate(&candidates, &skipped)
+        .expect("must skip rejected heaps 7 and 3 and advance to heap 9");
+    assert_eq!(third.heap, 9);
+    assert!(tail3.is_empty());
+
+    // Reject all -> cleanly returns None.
+    skipped.insert(9);
+    assert!(select_next_unskipped_compaction_candidate(&candidates, &skipped).is_none());
 }
