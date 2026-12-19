@@ -1134,24 +1134,52 @@ pub(super) fn any_superseded() -> bool {
     SUPERSEDED.load(Ordering::Acquire) != 0
 }
 
+// Count only the diagnostic rejections locally. Every resource, including a
+// repeated name, still consults the current epoch and snapshot in slot order.
+#[derive(Default)]
+pub(super) struct TableUses(u64);
+
+impl TableUses {
+    #[inline]
+    pub(super) fn note(&mut self, res: usize) {
+        self.0 += note_use_rejected(res) as u64;
+    }
+}
+
+impl Drop for TableUses {
+    #[inline]
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            NOTE_USE_FAST_REJECTS.fetch_add(self.0, Ordering::Relaxed);
+        }
+    }
+}
+
 /// The title uses `res` (a barrier, a copy, or a descriptor table): a superseded or pending-remap
 /// target goes back on the shared pages – on the console the title may use both over one memory
 /// when it knows they share it. Logged once for each pair (the first 64). The work recorded now
 /// waits for the mapping (`vram::before_execute` at its submit).
 pub(super) fn note_use(res: usize) {
+    if note_use_rejected(res) {
+        NOTE_USE_FAST_REJECTS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+fn note_use_rejected(res: usize) -> bool {
     if res == 0 {
-        return;
+        return false;
     }
     let first = NOTE_USE_FROM_EPOCH.load(Ordering::Acquire);
     let current_epoch = super::vram::local_budget_reclaim_open_epoch();
-    if current_epoch < first {
-        NOTE_USE_FAST_REJECTS.fetch_add(1, Ordering::Relaxed);
-        return;
+    if current_epoch < first || overflow_definitely_absent(res) || unmapped_snap_definitely_absent(res) {
+        return true;
     }
-    if overflow_definitely_absent(res) || unmapped_snap_definitely_absent(res) {
-        NOTE_USE_FAST_REJECTS.fetch_add(1, Ordering::Relaxed);
-        return;
-    }
+    note_use_registered(res, current_epoch);
+    false
+}
+
+fn note_use_registered(res: usize, current_epoch: u64) {
     let t0 = Instant::now();
     static LOGGED: Mutex<Option<std::collections::HashSet<(u64, u64)>>> = Mutex::new(None);
     let (held, to_drop) = {

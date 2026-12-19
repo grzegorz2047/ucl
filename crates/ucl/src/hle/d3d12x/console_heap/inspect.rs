@@ -5,9 +5,23 @@ use super::*;
 /// view slot address → the resource its view names (`UCL_TRACE_FRAME`, `UCL_DUMP_TARGETS`)
 static RES: Mutex<Option<std::collections::HashMap<usize, usize>>> = Mutex::new(None);
 
+#[inline]
+fn observed_resource_slot(s: &Slot) -> bool {
+    !s.sampler && (super::super::present::trace_frame() || super::super::targets::enabled() || super::super::capture::enabled())
+}
+
+// Keep the gate after write/mark_hot. Capture may finish while reading RES,
+// so note_resource still checks it before updating the destination.
+#[inline]
+fn copy_resource_if_observed(dst: &Slot, read: impl FnOnce() -> usize) {
+    if observed_resource_slot(dst) {
+        note_resource(dst, read());
+    }
+}
+
 /// The view in slot `s` names `res` (0: none).
 pub fn note_resource(s: &Slot, res: usize) {
-    if s.sampler || !(super::super::present::trace_frame() || super::super::targets::enabled() || super::super::capture::enabled()) {
+    if !observed_resource_slot(s) {
         return;
     }
     let mut g = RES.lock().unwrap();
@@ -56,7 +70,7 @@ pub fn copy_words(src: &Slot, dst: &Slot) {
     }
     write(dst, &w[..n]);
     if !src.sampler {
-        note_resource(dst, resource_at(src.at).unwrap_or(0));
+        copy_resource_if_observed(dst, || resource_at(src.at).unwrap_or(0));
     }
 }
 
@@ -69,7 +83,7 @@ pub fn copy_words_captured(src: &Slot, dst: &Slot) -> ([u32; 8], [u32; 8]) {
         destination[0] = dst.index;
     }
     write(dst, &destination);
-    note_resource(dst, resource_at(src.at).unwrap_or(0));
+    copy_resource_if_observed(dst, || resource_at(src.at).unwrap_or(0));
     (source, destination)
 }
 
@@ -409,4 +423,126 @@ pub(in crate::hle::d3d12x) fn table_buffer_ranges(
         }
     }
     n
+}
+
+#[cfg(all(test, feature = "t-d3d12x-misc"))]
+mod word_gate_tests {
+    use super::*;
+    use std::{hint::black_box, time::Instant};
+
+    fn slot(at: usize, index: u32, sampler: bool) -> Slot {
+        Slot { generation: 1, at, index, pc_srv: 0, pc_uav: 0, pc_gpu_uav: 0, sampler, shared_srv: 0, k: 0, remaining: 1 }
+    }
+
+    fn eager_copy_words(src: &Slot, dst: &Slot) {
+        let n = if src.sampler { 4 } else { 8 };
+        let mut w = [0u32; 8];
+        unsafe { std::ptr::copy_nonoverlapping(src.at as *const u32, w.as_mut_ptr(), n) };
+        if src.sampler {
+            w[3] = (w[3] & !0xFFF) | (dst.index & 0x3FF);
+        } else if w[3] >> 28 >= 8 {
+            w[0] = dst.index;
+        }
+        write(dst, &w[..n]);
+        if !src.sampler {
+            note_resource(dst, resource_at(src.at).unwrap_or(0));
+        }
+    }
+
+    fn eager_copy_words_captured(src: &Slot, dst: &Slot) -> ([u32; 8], [u32; 8]) {
+        let mut source = [0u32; 8];
+        unsafe { std::ptr::copy_nonoverlapping(src.at as *const u32, source.as_mut_ptr(), 8) };
+        let mut destination = source;
+        if destination[3] >> 28 >= 8 {
+            destination[0] = dst.index;
+        }
+        write(dst, &destination);
+        note_resource(dst, resource_at(src.at).unwrap_or(0));
+        (source, destination)
+    }
+
+    #[test]
+    fn slot_copy_gate_preserves_words_and_diagnostics() {
+        // Run in a new test process for each environment. No process-global
+        // mutations of the OnceLock-backed switches.
+        let enabled = crate::hle::d3d12x::present::trace_frame()
+            || crate::hle::d3d12x::targets::enabled()
+            || crate::hle::d3d12x::capture::enabled();
+        for (sampler, kind) in [(true, 0x8123_abcd), (false, 0x7000_0004), (false, 0x8000_0004)] {
+            let source = [0x231u32, 2, 3, kind, 5, 6, 7, 8];
+            let mut dest = [0x5555_5555u32; 10];
+            let src = slot(source.as_ptr() as usize, 0x231, sampler);
+            let dst = slot(dest.as_mut_ptr().wrapping_add(1) as usize, 0x567, sampler);
+            let mut reads = 0usize;
+            copy_resource_if_observed(&dst, || {
+                reads += 1;
+                0
+            });
+            let tracking = !sampler && enabled;
+            assert_eq!(reads, tracking as usize);
+            let mut want = source;
+            if sampler {
+                want[3] = 0x8123_a167;
+                want[4..].fill(0x5555_5555);
+            } else if kind >> 28 >= 8 {
+                want[0] = dst.index;
+            }
+            note_resource(&src, 0x789);
+            note_resource(&dst, 0xabc);
+            copy_words(&src, &dst);
+            assert_eq!(&dest[1..9], &want);
+            assert_eq!(resource_at(dst.at), tracking.then_some(0x789));
+            note_resource(&src, 0);
+            if !sampler {
+                let (old, new) = copy_words_captured(&src, &dst);
+                assert_eq!((old, new), (source, want));
+                assert_eq!(resource_at(dst.at), None);
+                note_resource(&src, 0xdef);
+                assert_eq!(copy_words_captured(&src, &dst), (source, want));
+                assert_eq!(resource_at(dst.at), tracking.then_some(0xdef));
+            }
+            assert_eq!((dest[0], dest[9]), (0x5555_5555, 0x5555_5555));
+            note_resource(&src, 0);
+            note_resource(&dst, 0);
+        }
+        eprintln!("slot_copy_gate diagnostics={enabled}");
+    }
+
+    #[test]
+    #[ignore = "CPU microbenchmark; run serially and compare the same profile"]
+    fn slot_copy_gate_abba_words() {
+        let source = [1u32, 2, 3, 0x8000_0000, 5, 6, 7, 8];
+        let mut dest = [0u32; 8];
+        let src = slot(source.as_ptr() as usize, 1, false);
+        let dst = slot(dest.as_mut_ptr() as usize, 72, false);
+        note_resource(&src, 0x456);
+        let tracking = observed_resource_slot(&dst);
+        for captured in [false, true] {
+            // Warm both copies, then measure A B B A. The generated A bodies
+            // are verbatim from the base revision, including write/mark_hot.
+            for (step, opt) in [false, true, false, true, true, false].into_iter().enumerate() {
+                let n = if step < 2 { 1024 } else { 100_000 };
+                let start = Instant::now();
+                for _ in 0..n {
+                    let (s, d) = black_box((&src, &dst));
+                    if captured {
+                        black_box(if opt { copy_words_captured(s, d) } else { eager_copy_words_captured(s, d) });
+                    } else if opt {
+                        copy_words(s, d);
+                    } else {
+                        eager_copy_words(s, d);
+                    }
+                    black_box(&dest);
+                }
+                let ns = start.elapsed().as_nanos();
+                assert_eq!(dest, [72, 2, 3, 0x8000_0000, 5, 6, 7, 8]);
+                assert_eq!(resource_at(dst.at), tracking.then_some(0x456));
+                if step >= 2 {
+                    eprintln!("slot_words step={step} tracking={tracking} captured={captured} opt={opt} count={n} ns={ns}");
+                }
+            }
+        }
+        note_resource(&src, 0);
+        note_resource(&dst, 0);
+    }
 }

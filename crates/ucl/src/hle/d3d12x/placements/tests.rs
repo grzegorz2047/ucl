@@ -911,3 +911,56 @@ fn unmapped_snapshot_fast_rejects_non_superseded_without_lock_and_fails_closed_o
         assert!(unmapped_snap_definitely_absent(unrelated), "fast-reject resumes once unmapped <= 64");
     }
 }
+
+#[test]
+fn fast_reject_table_rechecks_publication_between_duplicate_slots() {
+    let _guard = crate::hle::d3d12x::vram::VRAM_TEST_LOCK
+        .lock().unwrap_or_else(|e| e.into_inner());
+    let pending = 0x5EED_0011_0001usize;
+    let victim = 0x5EED_0011_0002usize;
+    let cover = 0x5EED_0011_0003usize;
+    let va = 0x7F_2100_0000usize;
+    let _cleanup = RegistryCleanup(vec![pending, victim, cover]);
+    let mut batch = TableUses::default();
+    batch.note(0);
+    assert_eq!(batch.0, 0);
+    batch.note(pending);
+    batch.note(pending);
+    assert_eq!(batch.0, 2);
+    {
+        let mut guard = REGISTRY.lock().unwrap();
+        let r = guard.get_or_insert_with(Registry::default);
+        r.place(pending, va, (va, va + MIB), Backing::Pages(0x5EED_0011), Kind::Target,
+            Desc::default(), Instant::now(), false, true);
+        assert!(r.mark_remap_pending(pending, u64::MAX));
+        // A separate superseded key forces the epoch gate open. The pending
+        // key must reach use_again_checked but cannot remap for any current epoch.
+        r.place(victim, va + 2 * MIB, (va + 2 * MIB, va + 4 * MIB), Backing::Pages(0x5EED_0011),
+            Kind::Target, Desc::default(), Instant::now(), false, true);
+        let newer = r.place(cover, va + 3 * MIB, (va + 3 * MIB, va + 5 * MIB), Backing::Pages(0x5EED_0011),
+            Kind::Target, Desc::default(), Instant::now(), false, true);
+        assert!(newer.victims.contains(&victim));
+        publish_counts(r, false);
+    }
+    let before = note_use_stats_snapshot();
+    batch.note(pending);
+    let after = note_use_stats_snapshot();
+    assert_eq!(batch.0, 2, "same key now takes the registry path");
+    assert!(after.1 > before.1);
+    assert!(is_remap_pending(pending));
+    drop(batch);
+    assert!(note_use_stats_snapshot().0 >= after.0 + 2);
+}
+
+#[test]
+fn fast_reject_table_flushes_during_unwind() {
+    let _guard = crate::hle::d3d12x::vram::VRAM_TEST_LOCK
+        .lock().unwrap_or_else(|e| e.into_inner());
+    let before = note_use_stats_snapshot().0;
+    let status = std::panic::catch_unwind(|| {
+        let _counts = TableUses(46);
+        panic!("simulated interruption after 46 rejections");
+    });
+    assert!(status.is_err());
+    assert!(note_use_stats_snapshot().0 >= before + 46);
+}
