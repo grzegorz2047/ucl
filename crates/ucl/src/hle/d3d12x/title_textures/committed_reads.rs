@@ -239,6 +239,47 @@ thread_local! {
 /// A `TITLE_BYTES` buffer grown past this is let go after its read (a thread does not keep the
 /// size of the largest texture it ever read)
 pub(super) const TITLE_BYTES_KEPT: usize = 64 << 20;
+const TITLE_BYTES_KEPT_PRESSURE: usize = 4 << 20;
+const TITLE_BYTES_KEPT_WINE: usize = 8 << 20;
+const TITLE_BYTES_KEPT_TIGHT_HOST: usize = 16 << 20;
+const TITLE_BYTES_TIGHT_HOST_RAM: u64 = 17 << 30;
+
+pub(super) const fn title_bytes_kept_cap_for(
+    under_wine: bool,
+    total_host_ram: Option<u64>,
+    host_phys_low: bool,
+    dmem: super::super::governor::Level,
+) -> usize {
+    if host_phys_low
+        || matches!(
+            dmem,
+            super::super::governor::Level::Soft
+                | super::super::governor::Level::Hard
+                | super::super::governor::Level::Critical
+        )
+    {
+        TITLE_BYTES_KEPT_PRESSURE
+    } else if under_wine {
+        TITLE_BYTES_KEPT_WINE
+    } else if let Some(ram) = total_host_ram {
+        if ram > 0 && ram <= TITLE_BYTES_TIGHT_HOST_RAM {
+            TITLE_BYTES_KEPT_TIGHT_HOST
+        } else {
+            TITLE_BYTES_KEPT
+        }
+    } else {
+        TITLE_BYTES_KEPT
+    }
+}
+
+pub(in crate::hle::d3d12x) fn title_bytes_kept_cap() -> usize {
+    title_bytes_kept_cap_for(
+        crate::util::under_wine(),
+        crate::ram_budget::total_physical(),
+        super::super::vram::host_phys_low(),
+        super::super::governor::level(),
+    )
+}
 
 /// `f` of the title's `len` bytes at `at`: where they are in the coherent window (committed as a
 /// whole, never decommitted), by the GPU's copy in a GPU_UPLOAD segment of a mixed driver window
@@ -261,7 +302,7 @@ pub(in crate::hle::d3d12x) unsafe fn with_title_bytes<R>(at: usize, len: usize, 
             // through a hole)
             read_committed_into(at, &mut buf[..len]);
             let r = f(&buf[..len]);
-            if buf.capacity() > TITLE_BYTES_KEPT {
+            if buf.capacity() > title_bytes_kept_cap() {
                 *buf = Vec::new();
             }
             r

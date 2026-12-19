@@ -473,7 +473,7 @@ use watch_plans::*;
 
 mod committed_reads;
 use committed_reads::*;
-pub(super) use committed_reads::{copy_or_zeros, read_committed_into, reads_as_zeros, region_scope, with_title_bytes};
+pub(super) use committed_reads::{copy_or_zeros, read_committed_into, reads_as_zeros, region_scope, title_bytes_kept_cap, with_title_bytes};
 #[cfg(test)]
 pub(super) use committed_reads::{reads_for_test, subresources};
 
