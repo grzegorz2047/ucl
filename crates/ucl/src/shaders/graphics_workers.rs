@@ -187,7 +187,7 @@ pub(super) fn graphics_worker(job: &Path, windows: u32, requested: Option<usize>
                 }
             }
             let cache = recomp::dxc::cache_dir();
-            let book = warm_replay::native_key(&p.dev).and_then(|key| {
+            let book = warm_replay::graphics_native_key(&p.dev).and_then(|key| {
                 let known = warm_replay::driver_files(&cache.join("driver")).unwrap_or_default();
                 warm_replay::Index::open(&cache, &known, key, windows)
             });

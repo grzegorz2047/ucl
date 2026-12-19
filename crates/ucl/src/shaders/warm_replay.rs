@@ -266,5 +266,21 @@ pub(super) fn native_key(dev: &windows::Win32::Graphics::Direct3D12::ID3D12Devic
     Some(super::warm_blobs::digest(&(env!("UCL_NATIVE_PREPARATION_ID"), gpu, translation, cache, super::warm_settings_key())))
 }
 
+// The same guest recipe may need either a compact one-pass link or two passes.
+// Neither direct-mesh mode can trust a receipt written before this distinction.
+fn graphics_scope(native: u64, direct: bool, compact: bool) -> u64 {
+    if !direct { return native; }
+    super::warm_blobs::digest(&("mesh-link-v1", native, compact))
+}
+
+pub(super) fn graphics_native_key(dev: &windows::Win32::Graphics::Direct3D12::ID3D12Device) -> Option<u64> {
+    let native = native_key(dev)?;
+    Some(graphics_scope(
+        native,
+        crate::gpu::recomp::direct_mesh_wanted(),
+        crate::gpu::dxil::lower_direct_mesh::direct_mesh_compact_link_wanted(),
+    ))
+}
+
 #[cfg(test)]
 mod tests;

@@ -2,6 +2,62 @@
 use super::*;
 
 #[test]
+fn graphics_scope_keeps_the_native_key_without_direct_mesh() {
+    for native in [0, 7, u64::MAX] {
+        assert_eq!(graphics_scope(native, false, false), native);
+        assert_eq!(graphics_scope(native, false, true), native);
+    }
+}
+
+#[test]
+fn graphics_scope_isolates_both_link_modes_from_unversioned_receipts() {
+    let native = 7;
+    let plain = graphics_scope(native, true, false);
+    let compact = graphics_scope(native, true, true);
+    assert_ne!(plain, native);
+    assert_ne!(compact, native);
+    assert_ne!(plain, compact);
+    for link in [false, true] {
+        assert_ne!(graphics_scope(native, true, link), graphics_scope(native + 1, true, link));
+    }
+}
+
+#[test]
+fn graphics_scope_prevents_cross_mode_deferral_of_a_two_pass_recipe() {
+    let dir = std::env::temp_dir().join(format!("ucl-graphics-scope-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let graphics = dir.join("tp-ms-test.pso");
+    let compute = dir.join("tp-cs-test.pso");
+    std::fs::write(&graphics, b"graphics").unwrap();
+    std::fs::write(&compute, b"compute").unwrap();
+    let known = driver_files(&dir).unwrap();
+    let open = |key| Index::open(&dir, &known, key, 4).unwrap();
+    let store = |key, recipe| {
+        let (_, files) = capture(|| {
+            accepted(Some(&graphics), b"graphics");
+            accepted(Some(&compute), b"compute");
+            true
+        });
+        let book = open(key);
+        book.add(recipe, files, true);
+        book.save();
+    };
+    let native = 7;
+    let plain = graphics_scope(native, true, false);
+    let compact = graphics_scope(native, true, true);
+    store(native, 1);
+    store(plain, 2);
+    store(compact, 3);
+    for (scope, expected) in [(native, 1), (plain, 2), (compact, 3)] {
+        let book = open(scope);
+        for recipe in 1..=3 {
+            assert_eq!(book.can_defer(recipe), recipe == expected);
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn verified_mesh_needs_both_unchanged_driver_files() {
     let dir = std::env::temp_dir().join(format!("ucl-warm-mesh-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
