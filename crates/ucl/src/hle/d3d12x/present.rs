@@ -3161,6 +3161,7 @@ struct Presenter {
     copy_sources: Vec<ID3D12Resource>,
     compositor: Option<Compositor>,
     compile_overlay: Option<compile_overlay::CompileOverlay>,
+    fps_hud: Option<compile_overlay::FpsHud>,
     dumps: Vec<FrameDump>,
     disabled: bool,
     allow_tearing: bool,
@@ -3227,6 +3228,7 @@ unsafe fn new_presenter(queue: usize) -> Option<Presenter> {
         list, fence,
         copy_sources: Vec::new(), compositor: None, compile_overlay: None, dumps: Vec::new(), disabled: false, allow_tearing: false, value: 0, event,
         last: Instant::now() - Duration::from_secs(1),
+        fps_hud: compile_overlay::FpsHud::configured(),
         last_overlay_refresh: None,
         last_frame_copy: None,
     })
@@ -3641,7 +3643,10 @@ unsafe fn present_now(
     let overlay_enabled = compile_overlay::enabled();
     let overlay_snap = overlay_enabled.then(compile_overlay::poll_snapshot);
     let overlay_visible = overlay_snap.as_ref().is_some_and(|s| s.visible);
-    if overlay_visible {
+    let fps = p.fps_hud.as_mut().and_then(|hud| hud.sample(Instant::now(), presents()));
+    let game_overlay = compile_overlay::game_overlay(overlay_snap.as_ref(), fps);
+    // FPS alone must not trigger the full-frame copy used for compile repaints.
+    if game_overlay.is_some() {
         if p.compositor.is_none() {
             p.compositor = Compositor::new(&p.dev);
         }
@@ -3708,9 +3713,7 @@ unsafe fn present_now(
             None
         }
     };
-    let overlay_draw = overlay_snap
-        .as_ref()
-        .filter(|s| s.visible)
+    let overlay_draw = game_overlay
         .and_then(|snap| p.compile_overlay.as_mut().map(|ov| ov.prepare(&p.list, snap, p.ring.cur)));
 
     let mut composited = false;

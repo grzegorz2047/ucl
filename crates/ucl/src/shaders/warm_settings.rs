@@ -196,7 +196,7 @@ fn legacy_warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, std:
             "UCL_PREPARE_HISTORY_PRESENT" | "UCL_PREPARE_HISTORY_SECONDS" |
             "UCL_PREPARE_HISTORY_SUBMIT_ORDER" |
             "UCL_PREPARE_GRAPHICS" | "UCL_PREPARE_ALL_LIVE" | "UCL_RUN_SECONDS" | "UCL_PRESS_AT" |
-            "UCL_PRESS_AFTER_POLL" | "UCL_ACTIVITY" | "UCL_SKIP_BINK" | "UCL_FRAME_DUMP" |
+            "UCL_PRESS_AFTER_POLL" | "UCL_ACTIVITY" | "UCL_SKIP_BINK" | "UCL_FRAME_DUMP" | "UCL_SHOW_FPS" |
             "UCL_FRAME_DUMP_FULL" | "UCL_PRESENT_ALLOW_TEARING" | "UCL_KEEP_DISPLAY_AWAKE" | "UCL_GPU_CULPRIT" | "UCL_DSTORAGE_LATE_PAGE_MS" | "UCL_DISPATCH_TILE_AXIS" |
             // how long binds wait and how many huge builds run at once, which builds keep a file,
             // the sync watchdogs, dumps, DRED, the network, thread dumps, placement retirement
@@ -636,7 +636,7 @@ fn scan_mask_preserves_both_warm_keys() {
 #[test]
 fn disk_watermark_and_dump_preserve_warm_library_migration() {
     let base = vec![(std::ffi::OsString::from("UCL_DIRECT_DXIL"), std::ffi::OsString::from("1"))];
-    for (name, value) in [("UCL_DRIVER_BLOBS_DISK_MB", "16"), ("UCL_FRAME_DUMP_PACKED", "1")] {
+    for (name, value) in [("UCL_DRIVER_BLOBS_DISK_MB", "16"), ("UCL_FRAME_DUMP_PACKED", "1"), ("UCL_SHOW_FPS", "1")] {
         let mut settings = base.clone();
         settings.push((name.into(), value.into()));
         assert_eq!(warm_settings(base.clone()), warm_settings(settings.clone()));
