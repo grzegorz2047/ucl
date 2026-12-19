@@ -59,6 +59,7 @@ pub(crate) struct ComputePolicyKey {
     pub direct_piece_limit: usize,
     pub per_lane: bool,
     pub disabled_dxil_optimizations: u8,
+    pub intel_workarounds: bool,
     pub exact_rcp: bool,
 }
 
@@ -270,6 +271,7 @@ pub(crate) fn compute_policy_key() -> ComputePolicyKey {
             .iter()
             .enumerate()
             .fold(0, |bits, (i, name)| bits | ((skip(name) as u8) << i)),
+        intel_workarounds: crate::gpu::dxil::kernel::intel_workarounds_enabled(),
         exact_rcp: crate::gpu::dxil::kernel::exact_rcp_enabled(),
     }
 }
@@ -571,6 +573,7 @@ fn console_to_dxil_in_cache(
         rt32_mask,
         quad_sample_mask,
         nv_user_zero,
+        intel_workarounds: crate::gpu::dxil::kernel::intel_workarounds_enabled(),
         exact_rcp,
         compact_lds,
         execz_middle,
@@ -1021,6 +1024,15 @@ mod translated {
         }
     }
 
+    /// Intel-specific lowering affects all stages, including HLSL and rerouted direct DXIL.
+    pub(super) fn intel_ident(ident: u64, enabled: bool) -> u64 {
+        if ident != 0 && enabled {
+            identity_for(&format!("{ident:016x}"), "ucl-intel-workarounds-1")
+        } else {
+            ident
+        }
+    }
+
     /// Partitions translated disk cache identities when FP64 `exact_rcp` is disabled
     /// (e.g. non-NVIDIA adapters without `UCL_EXACT_RCP=1`) so non-FP64 and FP64 DXIL
     /// entries never cross-pollute across adapters sharing a `translated/v2` cache.
@@ -1070,8 +1082,9 @@ mod translated {
         let nv_user_zero = matches!(stage, Stage::Vertex | Stage::Pixel)
             && crate::gpu::dxil::kernel::nv_user_zero_enabled();
         let exact_rcp = crate::gpu::dxil::kernel::exact_rcp_enabled();
+        let base = intel_ident(identity(), crate::gpu::dxil::kernel::intel_workarounds_enabled());
         let ident = quad_mask_ident(
-            exact_rcp_ident(graphics_ident(identity(), stage, nv_user_zero), exact_rcp),
+            exact_rcp_ident(graphics_ident(base, stage, nv_user_zero), exact_rcp),
             stage,
             quad_sample_mask,
         );
@@ -1785,6 +1798,7 @@ struct ShaderKey {
     rt32_mask: u8,
     quad_sample_mask: bool,
     nv_user_zero: bool,
+    intel_workarounds: bool,
     exact_rcp: bool,
     compact_lds: bool,
     execz_middle: bool,
@@ -2495,6 +2509,7 @@ fn console_mesh_cs_with(
             rt32_mask: 0,
             quad_sample_mask: false,
             nv_user_zero: false,
+            intel_workarounds: crate::gpu::dxil::kernel::intel_workarounds_enabled(),
             exact_rcp: crate::gpu::dxil::kernel::exact_rcp_enabled(),
             compact_lds: false,
             execz_middle: false,
@@ -2580,6 +2595,7 @@ pub(crate) fn direct_mesh_key_blob(
     b.push(split_wave64 as u8);
     b.push(crate::gpu::recomp::emit::safe_barrier_wanted() as u8);
     b.push(crate::gpu::dxil::kernel::nv_user_zero_enabled() as u8);
+    b.push(crate::gpu::dxil::kernel::intel_workarounds_enabled() as u8);
     b.push(crate::gpu::dxil::kernel::exact_rcp_enabled() as u8);
     b.push(crate::gpu::recomp::emit::native_16bit_store_wanted() as u8);
     b.push(crate::gpu::recomp::emit::coherent_images_mode() as u8);
@@ -2675,6 +2691,7 @@ pub fn console_direct_mesh(
             rt32_mask: 0,
             quad_sample_mask: false,
             nv_user_zero: crate::gpu::dxil::kernel::nv_user_zero_enabled(),
+            intel_workarounds: crate::gpu::dxil::kernel::intel_workarounds_enabled(),
             exact_rcp: crate::gpu::dxil::kernel::exact_rcp_enabled(),
             compact_lds: false,
             execz_middle: false,
@@ -2842,6 +2859,7 @@ fn console_geometry_cs_with(
             rt32_mask: 0,
             quad_sample_mask: false,
             nv_user_zero: false,
+            intel_workarounds: crate::gpu::dxil::kernel::intel_workarounds_enabled(),
             exact_rcp: crate::gpu::dxil::kernel::exact_rcp_enabled(),
             compact_lds: false,
             execz_middle: false,

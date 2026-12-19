@@ -438,7 +438,7 @@ impl Em {
                         let dx = format!("(ddx({unmoved}) * exp2({b}))");
                         let dy = format!("(ddy({unmoved}) * exp2({b}))");
                         let scaled = self.sample_cmp_grad(&t, ty, &coord, &dx, &dy, &tail(format!("{t}_p, {z}")));
-                        if dim == 1 && !has_o && matches!(crate::gpu::dxil::kernel::target_vendor(), 0 | 0x8086) {
+                        if dim == 1 && !has_o && crate::gpu::dxil::kernel::intel_workarounds_enabled() {
                             let words = match self.static_ss.get(&d.pc) {
                                 Some(w) => w.map(|v| format!("{v}u")),
                                 None => std::array::from_fn(|i| self.sreg(ssamp + i as u64)),
@@ -479,7 +479,7 @@ impl Em {
                             None => (self.sreg(ssamp), self.sreg(ssamp + 2)),
                         };
                         // the level a clamp past the last mip asks for is the last mip ({t}_n: the view's levels)
-                        let lod = if dim == 1 && matches!(crate::gpu::dxil::kernel::target_vendor(), 0 | 0x8086) {
+                        let lod = if dim == 1 && crate::gpu::dxil::kernel::intel_workarounds_enabled() {
                             let w1 = match self.static_ss.get(&d.pc) {
                                 Some(w) => format!("{}u", w[1]),
                                 None => self.sreg(ssamp + 1),

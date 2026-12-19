@@ -273,7 +273,7 @@ impl Lw {
         let one = self.dc(1.0);
         let qd = self.fdiv(one, xd);
         let native = self.s.m.cast(super::module::CastOp::FPTrunc, qd, f32t);
-        if !matches!(super::kernel::target_vendor(), 0 | 0x8086) {
+        if !super::kernel::intel_workarounds_enabled() {
             return native;
         }
         // Intel can fold the whole extend/divide/truncate sequence to a native
@@ -1502,7 +1502,7 @@ impl Lw {
     fn f16_compare_bits(&mut self, h: Value) -> Value {
         let value = self.s.f16_to_f32(h);
         let bits = self.bits(value);
-        if !matches!(super::kernel::target_vendor(), 0 | 0x8086) {
+        if !super::kernel::intel_workarounds_enabled() {
             return bits;
         }
         // Intel can flush half subnormals in a widened comparison. For an

@@ -645,7 +645,7 @@ impl Module {
         // Only variable divisors need this lowering. In particular keep
         // division by -1 signed so LICM still sees the INT_MIN overflow.
         if matches!(op, BinOp::SDiv | BinOp::SRem) && self.const_u64(b).is_none()
-            && matches!(super::kernel::target_vendor(), 0 | 0x8086)
+            && super::kernel::intel_workarounds_enabled()
         {
             if let Some(width @ (32 | 64)) = self.int_width(t) {
                 let shift = self.const_int(t, u64::from(width - 1));

@@ -923,7 +923,7 @@ impl Lw {
             && self.mems.len() > 1
             && !self.cur_win_uniform
             && self.cur_win_bounded_fast.is_none()
-            && matches!(super::kernel::target_vendor(), 0 | 0x8086)
+            && super::kernel::intel_workarounds_enabled()
         {
             let w = self.rd(super::lower::VAR_WIN);
             if self.s.m.const_u64(w).is_none() {
@@ -1910,7 +1910,7 @@ impl Lw {
         // matches exact IEEE-754 `scaled / (2^k - 1)` to 0 ULP for every code in
         // `[-2^k, 2^k - 1]` and `k ∈ 1..=16` under both fused and unfused `FMad`,
         // yielding exact +0.0 at 0 and exact ±1.0 at ±(2^k - 1); clamp SNORM `-2^k`.
-        let hi = if matches!(super::kernel::target_vendor(), 0 | 0x8086) {
+        let hi = if super::kernel::intel_workarounds_enabled() {
             // Intel can factor the two products into scaled * (hi + lo),
             // rounding the reciprocal before the multiply. Scale by 2^-k
             // in the exponent instead. Nonzero integer codes stay normal

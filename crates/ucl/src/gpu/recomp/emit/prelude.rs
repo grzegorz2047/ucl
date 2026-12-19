@@ -129,7 +129,7 @@ pub(super) fn rewrite_coherent_mem_calls(slice: &str) -> String {
 /// descriptors. Give each window its own atomic with a constant descriptor.
 fn heap_atomic_body(windows: u32, coherent: &str, name: &str, args: &str, def: &str) -> String {
     let outside = def.replace("break;", "return;");
-    if matches!(crate::gpu::dxil::kernel::target_vendor(), 0 | 0x8086) {
+    if crate::gpu::dxil::kernel::intel_workarounds_enabled() {
         let mut body = String::new();
         for w in 0..windows {
             let slot = super::super::MEM_HEAP_BASE + w;

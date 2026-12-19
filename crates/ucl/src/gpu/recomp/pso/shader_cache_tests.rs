@@ -289,6 +289,7 @@ fn key(hash: u64) -> ShaderKey {
         rt32_mask: 0,
         quad_sample_mask: false,
         nv_user_zero: false,
+        intel_workarounds: false,
         exact_rcp: false,
         compact_lds: false,
         execz_middle: false,
@@ -1204,6 +1205,35 @@ fn x64_global_waitcnt_order_defaults_off_in_policy_and_identity() {
 }
 
 #[test]
+fn intel_lowering_partitions_all_shader_stages_and_rerouted_entries() {
+    use crate::gpu::dxil::kernel::intel_workarounds_for;
+    use translated::{intel_ident, rerouted_identity};
+    assert!(intel_workarounds_for(0));
+    assert!(intel_workarounds_for(0x8086));
+    assert!(!intel_workarounds_for(0x1002));
+    assert!(!intel_workarounds_for(0x10de));
+    assert_eq!(intel_ident(0, true), 0);
+
+    let base = 0x1234;
+    let intel = intel_ident(base, true);
+    assert_eq!(intel_ident(base, false), base);
+    assert_ne!(intel, 0);
+    assert_ne!(intel, base);
+    assert_ne!(rerouted_identity(intel, 7), rerouted_identity(base, 7));
+    let cache = Mutex::new(ShaderCache::new(1 << 20));
+    for stage in [Stage::Compute, Stage::Vertex, Stage::Pixel, Stage::Mesh, Stage::Geometry] {
+        let plain = ShaderKey { stage, ..key(42) };
+        let special = ShaderKey { intel_workarounds: true, ..plain.clone() };
+        assert_ne!(plain, special);
+        let a = cached_shader(&cache, plain.clone(), b"console", || Ok(compiled(1))).unwrap();
+        let b = cached_shader(&cache, special, b"console", || Ok(compiled(2))).unwrap();
+        assert_ne!(a.dxil, b.dxil, "{stage:?}");
+        let again = cached_shader(&cache, plain, b"console", || panic!("original entry lost")).unwrap();
+        assert_eq!(again.dxil, a.dxil);
+    }
+}
+
+#[test]
 fn nv_user_zero_partitions_only_graphics_cache_identities_and_keys() {
     let base = 0x1234_5678_9abc_def0u64;
     // Disk translated identity: partitioned for Vertex / Pixel when nv_user_zero is active,
@@ -1230,6 +1260,7 @@ fn nv_user_zero_partitions_only_graphics_cache_identities_and_keys() {
         rt32_mask: 0,
         quad_sample_mask: false,
         nv_user_zero: false,
+        intel_workarounds: false,
         exact_rcp: false,
         compact_lds: false,
         execz_middle: false,
