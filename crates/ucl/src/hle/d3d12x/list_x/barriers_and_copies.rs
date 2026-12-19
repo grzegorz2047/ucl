@@ -6004,8 +6004,21 @@ mod tests {
         }
     }
 
+    // texture_alias_scope deliberately returns MayAliasBuffer on contention in any
+    // of several independent registries. VRAM_TEST_LOCK alone cannot guarantee
+    // uncontended access for a fixture asserting an exact alias classification.
+    fn isolated_alias_fixture() -> bool {
+        const CHILD: &str = "UCL_TEST_ISOLATED_ALIAS_FIXTURE";
+        if std::env::var_os(CHILD).is_some() { return false; }
+        let current = std::thread::current();
+        let name = current.name().expect("libtest worker name");
+        crate::gpu::recomp::runner::run_child_test(name, CHILD, "scoped texture alias fixture");
+        true
+    }
+
     #[test]
     fn castable_primary_unaliased_scopes_transition_and_skip_uav_barriers() {
+        if isolated_alias_fixture() { return; }
         use std::sync::Arc;
         use crate::hle::d3d12x::{barrier_stats, bind, vram};
 
@@ -6540,6 +6553,7 @@ mod tests {
 
     #[test]
     fn uav_barrier_x_pre_discard_invalidates_clean_elision() {
+        if isolated_alias_fixture() { return; }
         #[repr(C)]
         struct FakeDirectList {
             vt: *const usize,
@@ -6706,6 +6720,7 @@ mod tests {
 
     #[test]
     fn slot146_double_uav_null_counts_only_when_enhanced_global_and_uav_transition_coemit() {
+        if isolated_alias_fixture() { return; }
         #[repr(C)]
         struct FakeDirectList {
             vt: *const usize,
@@ -7346,6 +7361,7 @@ mod tests {
     /// overlapping console buffer (`MayAliasBuffer`) fails closed to a full UMA global barrier.
     #[test]
     fn scoped_texture_only_alias_emits_narrow_texture_global_and_fails_closed_on_buffer_overlap() {
+        if isolated_alias_fixture() { return; }
         use std::sync::{Arc, Mutex};
         use crate::hle::d3d12x::{barrier_stats, bind, vram};
         use super::enhanced_barriers;
@@ -7561,6 +7577,7 @@ mod tests {
     /// after which subsequent `TextureOnlyAlias` barriers emit the narrow texture-only global.
     #[test]
     fn fresh_reset_and_split_direct_list_fails_closed_rt_ds_dirty_across_cl_boundaries() {
+        if isolated_alias_fixture() { return; }
         use std::sync::{Arc, Mutex};
         use crate::hle::d3d12x::{barrier_stats, bind, vram};
         use super::enhanced_barriers;
@@ -7810,6 +7827,7 @@ mod tests {
 
     #[test]
     fn scoped_alias_barriers_castable_emit_and_skip_scope_unaliased_and_tex_alias_while_preserving_rt_ds_hazards() {
+        if isolated_alias_fixture() { return; }
         #[repr(C)]
         struct FakeDirectList {
             _vt: *const usize,
@@ -8077,6 +8095,7 @@ mod tests {
 
     #[test]
     fn scoped_alias_barriers_dedups_consecutive_redundant_alias_flushes_and_preserves_intervening_write_hazard() {
+        if isolated_alias_fixture() { return; }
         #[repr(C)]
         struct FakeDirectList {
             _vt: *const usize,
@@ -8291,6 +8310,7 @@ mod tests {
 
     #[test]
     fn scoped_alias_barriers_unknown_resource_fails_closed_and_unaliased_non_uav_tex_scopes() {
+        if isolated_alias_fixture() { return; }
         #[repr(C)]
         struct FakeDirectList {
             _vt: *const usize,
