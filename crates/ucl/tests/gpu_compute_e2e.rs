@@ -169,6 +169,21 @@ fn split_compute_prefers_the_offline_whole_pipeline() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+/// A whole CS without static samplers or node flags writes one generation-1
+/// blob. Only its 64-bit driver scope varies with the host adapter and runtime.
+fn whole_compute_blob(driver: &std::path::Path, dxil: &[u8]) -> std::path::PathBuf {
+    let files: Vec<_> = std::fs::read_dir(driver).unwrap().map(|e| e.unwrap()).collect();
+    assert_eq!(files.len(), 1, "expected exactly one whole compute blob: {files:?}");
+    let file = &files[0];
+    assert!(file.file_type().unwrap().is_file() && file.metadata().unwrap().len() > 0);
+    let name = file.file_name().into_string().unwrap();
+    let prefix = format!("g1-{:016x}-{:x}-0-s", ucl::gpu::shader::fnv64(dxil), dxil.len());
+    let scope = name.strip_prefix(&prefix).and_then(|s| s.strip_suffix(".pso")).and_then(|s| u64::from_str_radix(s, 16).ok());
+    let scope = scope.unwrap_or_else(|| panic!("expected {prefix}<driver scope>.pso, got {name}"));
+    assert_eq!(name, format!("{prefix}{scope:016x}.pso"));
+    file.path()
+}
+
 #[test]
 fn offline_compute_pipeline_is_reused_by_a_second_process() {
     use std::{fs, process::Command};
@@ -204,9 +219,7 @@ fn offline_compute_pipeline_is_reused_by_a_second_process() {
     let dxil_file = fs::read_dir(dxil_dir).unwrap().map(|e| e.unwrap().path())
         .find(|p| p.extension().is_some_and(|ext| ext == "dxil")).expect("compiled fixture DXIL");
     let dxil = fs::read(dxil_file).unwrap();
-    let name = format!("{:016x}-{:x}-0.pso", ucl::gpu::shader::fnv64(&dxil), dxil.len());
-    let driver_file = cache.join("driver").join(name);
-    assert!(driver_file.metadata().unwrap().len() > 0);
+    let driver_file = whole_compute_blob(&cache.join("driver"), &dxil);
     let warm = run(true);
     // A blob from an earlier driver can be refused. The normal build must still succeed.
     fs::write(&driver_file, b"invalid cached pipeline").unwrap();
@@ -313,7 +326,6 @@ fn offline_split_compute_pipeline_is_reused_by_a_second_process() {
 #[test]
 fn a_preparation_worker_keeps_a_split_programs_abi_whole() {
     use std::{fs, process::Command};
-    use std::collections::BTreeSet;
     use ucl::gpu::recomp::pso::{console_to_dxil_in, Stage};
     const TEST: &str = "a_preparation_worker_keeps_a_split_programs_abi_whole";
     const SPLIT_LIMIT: &str = "16";
@@ -327,13 +339,7 @@ fn a_preparation_worker_keeps_a_split_programs_abi_whole() {
         assert!(c.samplers.is_empty());
         let chain = c.dispatch_chain.unwrap();
         assert!(chain.pieces.len() >= 2);
-        let expected = format!("{:016x}-{:x}-0.pso", ucl::gpu::shader::fnv64(&c.dxil), c.dxil.len());
-        let actual: BTreeSet<_> = fs::read_dir(driver).unwrap().map(|entry| {
-            let entry = entry.unwrap();
-            assert!(entry.file_type().unwrap().is_file() && entry.metadata().unwrap().len() > 0);
-            entry.file_name().into_string().unwrap()
-        }).collect();
-        assert_eq!(actual, BTreeSet::from([expected]));
+        whole_compute_blob(std::path::Path::new(&driver), &c.dxil);
         return;
     }
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());

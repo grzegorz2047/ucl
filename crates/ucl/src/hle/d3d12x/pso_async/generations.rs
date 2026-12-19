@@ -266,7 +266,7 @@ pub(in crate::hle::d3d12x) fn poison_native_generations<'a>(pins: impl Iterator<
     drop(duplicates);
 }
 
-#[cfg(test)]
-pub(in crate::hle::d3d12x) fn sweep_native_generations_for_test() {
+/// Poll completed submission receipts in tests that have no subsequent submission.
+pub fn sweep_native_generations_for_test() {
     sweep_native_generations();
 }

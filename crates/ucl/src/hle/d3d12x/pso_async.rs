@@ -2157,8 +2157,8 @@ pub type Job = Box<dyn FnOnce() -> usize + Send>;
 mod generations;
 use generations::*;
 pub(super) use generations::{NativeGeneration, poison_native_generations, retire_native_generations};
-#[cfg(test)]
-pub(super) use generations::sweep_native_generations_for_test;
+#[doc(hidden)]
+pub use generations::sweep_native_generations_for_test;
 
 struct RecipeInner {
     build: Box<dyn Fn() -> usize + Send + Sync>,
