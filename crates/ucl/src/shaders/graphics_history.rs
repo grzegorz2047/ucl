@@ -26,8 +26,35 @@ pub(super) fn exact_graphics_records(
     Ok(recipe_ids.iter().map(|id| found.remove(id).unwrap()).collect())
 }
 
+// Only the selected bytecode and the decoded descriptors are needed during
+// driver work. Finish the scoped readers and drop the archive before then.
+fn resolve_history_shaders(
+    inputs: Vec<Input>, shader_keys: HashSet<u64>, progress: &LaunchPreparation,
+) -> HashMap<u64, Vec<u8>> {
+    shaders_by_key(&inputs, shader_keys, progress)
+}
+
+#[cfg(all(test, feature = "t-core-host"))]
+#[test]
+fn history_tail_owned_graphics_sources_keep_only_selected_bytes() {
+    let raw = b"selected graphics source";
+    let key = crate::hle::d3d12x::real::shader_key(raw);
+    let input = || {
+        let data = miniz_oxide::deflate::compress_to_vec(raw, 1);
+        let rec = pack::Record {
+            name: "test".into(), offset: 0, flag: 0, data: 0, csize: data.len(), usize: raw.len(),
+        };
+        Input::Pack { data, records: vec![rec] }
+    };
+    let progress = LaunchPreparation::default();
+    let load = || resolve_history_shaders(vec![input()], HashSet::from([key, key ^ 1]), &progress);
+    assert_eq!(load(), HashMap::from([(key, raw.to_vec())]));
+    progress.cancel.store(true, Ordering::Relaxed);
+    assert!(load().is_empty());
+}
+
 pub(super) fn prepare_history_graphics(
-    inputs: &[Input], recipe_ids: Vec<u64>, windows: u32, adapter: &str,
+    inputs: Vec<Input>, recipe_ids: Vec<u64>, windows: u32, adapter: &str,
     progress: &LaunchPreparation, began: std::time::Instant, budget: std::time::Duration,
     timing: &mut history_manifest::HistoryTiming,
 ) -> Result<(), String> {
@@ -40,7 +67,7 @@ pub(super) fn prepare_history_graphics(
     let records = exact_graphics_records(&recipe_ids, payloads)?;
     let shader_keys: HashSet<_> = records.iter().flat_map(|record| record.identity().1.iter().copied())
         .filter(|key| *key != 0).collect();
-    let shaders = shaders_by_key(inputs, shader_keys, progress);
+    let shaders = resolve_history_shaders(inputs, shader_keys, progress);
     let (ready, missing) = buildable(records.iter(), &shaders);
     if missing != 0 || ready.len() != records.len() {
         return Err(format!("{missing} exact graphics history recipes have missing or mismatched shaders"));
