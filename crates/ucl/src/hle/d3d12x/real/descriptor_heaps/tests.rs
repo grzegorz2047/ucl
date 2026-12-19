@@ -18,7 +18,19 @@ fn warp_device() -> Option<ID3D12Device> {
 /// shared `GLOBAL_SAMPLER` heap: `[0..1024)` std, `[1024..2048)` cmp). On WARP.
 #[test]
 fn a_shader_visible_sampler_heap_has_the_zero_sampler_at_every_index() {
-    let Some(dev) = warp_device() else { return crate::gpu::recomp::runner::skip_test("no WARP device") };
+    use crate::gpu::recomp::runner;
+
+    // GLOBAL_SAMPLER belongs to the first device that creates it in this process.
+    // Both heaps must belong to WARP before comparing descriptor bytes at WARP's stride.
+    const CHILD: &str = "UCL_TEST_WARP_ZERO_SAMPLER_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        return runner::run_child_test(
+            "hle::d3d12x::real::descriptor_heaps::tests::a_shader_visible_sampler_heap_has_the_zero_sampler_at_every_index",
+            CHILD,
+            "WARP zero sampler initialization",
+        );
+    }
+    let Some(dev) = warp_device() else { runner::child_skip("no WARP device") };
     let title = [D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER.0 as u32, 128, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE.0 as u32, 0];
     let riid = &ID3D12DescriptorHeap::IID as *const windows::core::GUID as *const GUID;
     unsafe {

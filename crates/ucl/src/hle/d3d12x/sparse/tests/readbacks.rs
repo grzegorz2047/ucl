@@ -172,7 +172,7 @@ fn readback_after_execute_records_outside_state_lock_and_drops_excess_outside_lo
         {
             let g = iso.state.lock().unwrap();
             let s = g.as_ref().unwrap();
-            title.Wait(&s.fence, s.value).expect("wait mapping");
+            super::super::super::real::native_queue_wait(&title, &s.fence, s.value).expect("wait mapping");
             record_ran_behind(title.as_raw() as usize, s.generation, s.value, s.link_epoch);
         }
         struct ClearRanBehind(usize);
@@ -182,7 +182,9 @@ fn readback_after_execute_records_outside_state_lock_and_drops_excess_outside_lo
             }
         }
         let _clear_ran_behind = ClearRanBehind(title.as_raw() as usize);
-        title.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>().unwrap())]);
+        // Avoid re-entering the global sparse submit hook on an adopted queue.
+        // The worker needs the isolated generation we just recorded.
+        pc_execute(&title, &list);
 
         // Hold `rb_submit` before spawning `readback_after_execute_with`: the worker must finish
         // its `STATE` snapshot (which takes the submitting token, `SubmittingGuard`), release
