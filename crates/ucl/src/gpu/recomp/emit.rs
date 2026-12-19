@@ -1362,15 +1362,20 @@ mod tests {
             float4 main(float4 p : SV_Position) : SV_Target {{\n\
                 lane_id = WaveGetLaneIndex();\n\
                 uint v = ((uint)p.x + 1u) + (((uint)p.y + 1u) << 8);\n\
-                uint live0 = WaveActiveBallot(true).x;\n\
-                uint first_q = firstbitlow(wqm(live0));\n\
-                uint first_live = firstbitlow(live0);\n\
-                uint last_live = 31u - firstbithigh(live0);\n\
+                uint4 live = WaveActiveBallot(true);\n\
+                uint first_word = live.x != 0u ? 0u : live.y != 0u ? 1u : live.z != 0u ? 2u : 3u;\n\
+                uint last_word = live.w != 0u ? 3u : live.z != 0u ? 2u : live.y != 0u ? 1u : 0u;\n\
+                uint first_q = 32u * first_word + firstbitlow(wqm(live[first_word]));\n\
+                uint first_live = 32u * first_word + firstbitlow(live[first_word]);\n\
+                uint last_live = 32u * last_word + firstbithigh(live[last_word]);\n\
+                // WaveReadLaneAt in rla_ref is undefined for a completely inactive quad.\n\
+                uint empty_q = firstbitlow(~wqm(live.x));\n\
+                bool ok_empty = empty_q == 0xFFFFFFFFu || rla(v, empty_q & 31u) == 0u;\n\
                 uint qx = rla(v, lane_id ^ 1u);\n\
                 uint qy = rla(v, lane_id ^ 2u);\n\
                 bool ok_q = qx == rla_ref(v, lane_id ^ 1u) && qy == rla_ref(v, lane_id ^ 2u) && rla(v, lane_id ^ 3u) == rla_ref(v, lane_id ^ 3u);\n\
                 bool ok_x = rla(v, first_q) == rla_ref(v, first_q) && rla(v, first_live) == rla_ref(v, first_live) && rla(v, last_live) == rla_ref(v, last_live);\n\
-                return float4((float)qx, (float)qy, ok_q ? 1.0 : 0.0, ok_x ? 1.0 : 0.0);\n\
+                return float4((float)qx, (float)qy, ok_q ? 1.0 : 0.0, (ok_x && ok_empty) ? 1.0 : 0.0);\n\
             }}\n"
         );
         let ps = dxc::compile(&src, "main", "ps_6_6", &[]).unwrap();
