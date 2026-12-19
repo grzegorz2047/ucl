@@ -32,7 +32,7 @@ pub(super) fn build_graphics_in_process(
         let pipelines = pipelines?;
         let recipe_keys: Vec<u64> = buildable.iter().map(|&idx| shader::fnv64(&records[idx].0)).collect();
         let cache = recomp::dxc::cache_dir();
-        let book = warm_replay::native_key(&pipelines.dev).and_then(|key| {
+        let book = warm_replay::graphics_native_key(&pipelines.dev).and_then(|key| {
             let known = warm_replay::driver_files(&cache.join("driver")).unwrap_or_default();
             warm_replay::Index::open(&cache, &known, key, gfx_windows)
         });
@@ -166,7 +166,7 @@ pub(in crate) fn run_graphics_job_in_process(
     let pipelines = Pipelines::for_adapter(&progress.adapter)?;
     let library_path = job.with_file_name("graphics.plib.pending");
     let cache = recomp::dxc::cache_dir();
-    let book = warm_replay::native_key(&pipelines.dev).and_then(|key| {
+    let book = warm_replay::graphics_native_key(&pipelines.dev).and_then(|key| {
         let known = warm_replay::driver_files(&cache.join("driver")).unwrap_or_default();
         warm_replay::Index::open(&cache, &known, key, windows)
     });
