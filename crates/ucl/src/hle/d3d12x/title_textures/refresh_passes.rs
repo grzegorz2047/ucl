@@ -1,6 +1,8 @@
 //! One refresh: the dirty regions, and the textures they make stale.
 use super::*;
 
+mod watch_phases;
+
 /// Cached per-domain sorted, disjoint half-open `[start, end)` spans keyed independently by
 /// `COARSE_GEN` and `mirrors::shown_gen()`.
 #[derive(Default)]
@@ -218,6 +220,8 @@ unsafe fn refresh_parts(
     let mut measurement = sample.is_some().then(WatchMeasurement::default);
     let mut scanned_bytes = 0usize;
     let mut scanned_ranges = 0usize;
+    let trace_watch = look && measurement.is_some() && watch_phases::enabled();
+    let mut phases = None;
     let dirty_len = DIRTY_BUF.with(|dcell| {
         let mut dirty = dcell.borrow_mut();
         dirty.clear();
@@ -253,6 +257,7 @@ unsafe fn refresh_parts(
                 let mut scanned = scell.borrow_mut();
                 if hot_looks() {
                     start_look_ahead();
+                    let hot_start = trace_watch.then(|| (std::time::Instant::now(), dirty.len()));
                     (scanned_bytes, scanned_ranges) = take_hot(
                         &ranges,
                         &mut buf,
@@ -261,6 +266,13 @@ unsafe fn refresh_parts(
                         measurement.as_mut(),
                         &mut scanned,
                     );
+                    let boundary = hot_start.map(|(t, before)| {
+                        let hot = watch_phases::Lane::sample(
+                            t.elapsed(), measurement.as_ref().unwrap(), scanned_ranges, scanned_bytes,
+                            dirty.len() - before, watch_phases::Lane::default(),
+                        );
+                        (hot, std::time::Instant::now(), dirty.len())
+                    });
                     let (cold_bytes, cold_runs) = scan_cold_consumer_reads(
                         u,
                         tracked_reads,
@@ -271,6 +283,13 @@ unsafe fn refresh_parts(
                         measurement.as_mut(),
                         &mut scanned,
                     );
+                    if let Some((hot, t, before)) = boundary {
+                        let cold = watch_phases::Lane::sample(
+                            t.elapsed(), measurement.as_ref().unwrap(), cold_runs, cold_bytes,
+                            dirty.len() - before, hot,
+                        );
+                        phases = Some((hot, cold));
+                    }
                     scanned_bytes = scanned_bytes.saturating_add(cold_bytes);
                     scanned_ranges = scanned_ranges.saturating_add(cold_runs);
                 } else {
@@ -316,6 +335,9 @@ unsafe fn refresh_parts(
             scanned_bytes,
             scanned_ranges,
         );
+    }
+    if let Some((hot, cold)) = phases {
+        watch_phases::record(frame, watch_t0.elapsed(), tracked_reads.len(), hot, cold);
     }
     if super::super::present::trace_frame() {
         // every 600th look: what the CPU's view of a few textures holds now (does the title's

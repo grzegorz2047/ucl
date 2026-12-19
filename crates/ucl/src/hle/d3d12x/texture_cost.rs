@@ -71,9 +71,29 @@ pub(super) enum Part {
     Layout,
     /// the copies to the GPU, recorded and sent
     Send,
+    // Submit-only detail. Keep these last to fold them back into copies sent.
+    SendTitle,
+    SendOwn,
+    SendSync,
+    SendPlan,
+    SendSlot,
+    SendCheck,
+    SendTake,
+    SendCreate,
+    SendFill,
+    SendReset,
+    SendRecord,
+    SendClose,
+    SendTurn,
+    SendValidate,
+    SendExecute,
+    SendSignal,
+    SendRetire,
+    SendCap,
+    SendAba,
 }
 
-const PARTS: [(Part, &str); 24] = [
+const PARTS: [(Part, &str); 43] = [
     (Part::Rest, "rest"),
     (Part::TableWait, "table wait"),
     (Part::Table, "table"),
@@ -98,6 +118,25 @@ const PARTS: [(Part, &str); 24] = [
     (Part::Sparse, "sparse tiles"),
     (Part::Layout, "layout"),
     (Part::Send, "copies sent"),
+    (Part::SendTitle, "title"),
+    (Part::SendOwn, "own"),
+    (Part::SendSync, "sync"),
+    (Part::SendPlan, "plan"),
+    (Part::SendSlot, "slot"),
+    (Part::SendCheck, "check"),
+    (Part::SendTake, "take"),
+    (Part::SendCreate, "create"),
+    (Part::SendFill, "fill"),
+    (Part::SendReset, "reset"),
+    (Part::SendRecord, "record"),
+    (Part::SendClose, "close"),
+    (Part::SendTurn, "turn"),
+    (Part::SendValidate, "validate"),
+    (Part::SendExecute, "execute"),
+    (Part::SendSignal, "signal"),
+    (Part::SendRetire, "retire"),
+    (Part::SendCap, "cap"),
+    (Part::SendAba, "aba"),
 ];
 
 /// [how often, nanoseconds] of each part
@@ -177,6 +216,127 @@ impl Drop for Timer {
     }
 }
 
+// An opt-in breakdown of the submitting thread's wall time, using the existing
+// exclusive timer. No work-item timers, driver queries, or extra synchronisation.
+fn send_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("UCL_TEXTURE_SEND_COST").as_deref() == Ok("1"))
+}
+
+fn inside_send() -> bool {
+    matches!(IN.get(), Some((Whole::Submit, p, _)) if p as usize >= Part::Send as usize)
+}
+
+fn send_if(p: Part, enabled: bool) -> Timer {
+    debug_assert!((p as usize) > Part::Send as usize);
+    if enabled && inside_send() {
+        part(p)
+    } else {
+        Timer::NONE
+    }
+}
+
+pub(super) fn send_part(p: Part) -> Timer {
+    send_if(p, send_enabled())
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum SendCount {
+    FillBytes,
+    FillPieces,
+    FillTasks,
+    Shared,
+    Barriers,
+    IssuedBytes,
+    IssuedPieces,
+    Aborted,
+    PoolTasks,
+    CallerTasks,
+    WorkerTasks,
+    WorkerBatches,
+    TimedBatches,
+    FirstNs,
+}
+
+const COUNT_NAMES: [&str; 14] = [
+    "fillbytes",
+    "fillpieces",
+    "filltasks",
+    "shared",
+    "barriers",
+    "issuedbytes",
+    "issuedpieces",
+    "aborted",
+    "pooltasks",
+    "callertasks",
+    "workertasks",
+    "workerbatches",
+    "timedbatches",
+    "firstns",
+];
+type Counts = [u64; COUNT_NAMES.len()];
+static COUNTS: [AtomicU64; COUNT_NAMES.len()] = [const { AtomicU64::new(0) }; COUNT_NAMES.len()];
+
+pub(super) fn send_note<const N: usize>(values: [(SendCount, u64); N]) {
+    if send_enabled() && inside_send() {
+        for (c, x) in values {
+            COUNTS[c as usize].fetch_add(x, Ordering::Relaxed);
+        }
+    }
+}
+
+// Counts from the result that worker_pool::run already computes. No per-task
+// instrumentation. A pool request can legitimately run entirely on the caller.
+pub(super) fn send_pool(tasks: usize, caller: usize, workers: usize, first: Option<Duration>) {
+    if send_enabled() && inside_send() {
+        send_note(pool_counts(tasks, caller, workers, first));
+    }
+}
+
+fn pool_counts(
+    tasks: usize,
+    caller: usize,
+    workers: usize,
+    first: Option<Duration>,
+) -> [(SendCount, u64); 6] {
+    [
+        (SendCount::PoolTasks, tasks as u64),
+        (SendCount::CallerTasks, caller as u64),
+        (SendCount::WorkerTasks, workers as u64),
+        (SendCount::WorkerBatches, (workers > 0) as u64),
+        (SendCount::TimedBatches, first.is_some() as u64),
+        (SendCount::FirstNs, first.map_or(0, |d| d.as_nanos() as u64)),
+    ]
+}
+
+fn send_ns(now: &Sums, before: &Sums) -> u64 {
+    (Part::Send as usize..PARTS.len())
+        .map(|k| now[k][1].saturating_sub(before[k][1]))
+        .sum()
+}
+
+fn send_line(now: &Last, before: &Last) -> String {
+    use std::fmt::Write;
+    let (a, b) = (
+        &now.0[Whole::Submit as usize],
+        &before.0[Whole::Submit as usize],
+    );
+    let delta = |p: Part, k: usize| a[p as usize][k].saturating_sub(b[p as usize][k]);
+    let mut line = format!(
+        "calls={} ns={} other={}",
+        delta(Part::Send, 0),
+        send_ns(a, b),
+        delta(Part::Send, 1)
+    );
+    for &(p, name) in &PARTS[Part::Send as usize + 1..] {
+        let _ = write!(line, " {name}={}/{}", delta(p, 0), delta(p, 1));
+    }
+    for (i, name) in COUNT_NAMES.iter().enumerate() {
+        let _ = write!(line, " {name}={}", now.1[i].saturating_sub(before.1[i]));
+    }
+    line
+}
+
 fn sums(w: Whole) -> Sums {
     std::array::from_fn(|p| std::array::from_fn(|k| SUM[w as usize][p][k].load(Ordering::Relaxed)))
 }
@@ -184,11 +344,12 @@ fn sums(w: Whole) -> Sums {
 /// What came to `before` until `now`: how often the whole began, its ms, and the parts with the
 /// dearest first. None if nothing did.
 fn parts_line(now: &Sums, before: &Sums) -> Option<(u64, f64, String)> {
-    let mut d: Vec<(&str, u64, f64)> = PARTS
+    let mut d: Vec<(&str, u64, f64)> = PARTS[..=Part::Send as usize]
         .iter()
         .map(|&(p, name)| {
             let x = |k: usize| now[p as usize][k].saturating_sub(before[p as usize][k]);
-            (name, x(0), x(1) as f64 / 1e6)
+            let ns = if p == Part::Send { send_ns(now, before) } else { x(1) };
+            (name, x(0), ns as f64 / 1e6)
         })
         .collect();
     let (times, ms) = (d[0].1, d.iter().map(|x| x.2).sum::<f64>());
@@ -203,10 +364,11 @@ fn parts_line(now: &Sums, before: &Sums) -> Option<(u64, f64, String)> {
 
 /// The sums `log` was called with last.
 #[derive(Clone, Copy)]
-pub(super) struct Last([Sums; 2]);
+pub(super) struct Last([Sums; 2], Counts);
 
 pub(super) fn totals() -> Last {
-    Last([sums(Whole::Submit), sums(Whole::Place)])
+    let counts = std::array::from_fn(|i| COUNTS[i].load(Ordering::Relaxed));
+    Last([sums(Whole::Submit), sums(Whole::Place)], counts)
 }
 
 /// The lines for what came since `before`, over `submits` submits.
@@ -214,6 +376,10 @@ pub(super) fn log(now: &Last, before: &Last, submits: u64) {
     for (w, what) in [(Whole::Submit, format!("texture stage of these {submits}, ms (times)")), (Whole::Place, "textures placed meanwhile by all threads, ms (times)".to_string())] {
         if let Some((times, ms, line)) = parts_line(&now.0[w as usize], &before.0[w as usize]) {
             crate::xlog_info!("submit cost, {what}: {times} in {ms:.1} ms = {line}");
+            if w == Whole::Submit && send_enabled() {
+                let detail = send_line(now, before);
+                crate::xlog_info!("submit cost, texture send v2 of these {submits}: {detail}");
+            }
         }
     }
 }

@@ -69,3 +69,119 @@ fn the_line_has_the_dearest_part_first_and_leaves_out_what_did_not_happen() {
     assert_eq!((times, ms), (3, 10.5));
     assert_eq!(line, "zero scan 8.0 (40), rest 2.5 (3), tile mappings 0.0 (1)");
 }
+
+#[test]
+fn send_scopes_restore_the_parent_on_abort_and_exclude_other_parts() {
+    fn abort() -> Result<(), ()> {
+        let _turn = send_if(Part::SendTurn, true);
+        let _validate = send_if(Part::SendValidate, true);
+        Err(())
+    }
+    let before = MINE.get()[Whole::Submit as usize];
+    let begin = Instant::now();
+    {
+        let _whole = whole(Whole::Submit);
+        let _send = part(Part::Send);
+        assert!(abort().is_err());
+        assert_eq!(IN.get().unwrap().1, Part::Send);
+        {
+            let _fill = send_if(Part::SendFill, true);
+            ms(1);
+            within(Part::Pages, || {
+                let _unrelated = send_if(Part::SendPlan, true);
+                assert_eq!(IN.get().unwrap().1, Part::Pages);
+                ms(2);
+            });
+            assert_eq!(IN.get().unwrap().1, Part::SendFill);
+        }
+        assert_eq!(IN.get().unwrap().1, Part::Send);
+    }
+    let elapsed = begin.elapsed();
+    let now = MINE.get()[Whole::Submit as usize];
+    let n = |p: Part| now[p as usize][0] - before[p as usize][0];
+    assert_eq!((n(Part::Send), n(Part::SendFill)), (1, 1));
+    assert_eq!((n(Part::SendTurn), n(Part::SendValidate)), (1, 1));
+    assert_eq!((n(Part::SendExecute), n(Part::SendPlan)), (0, 0));
+    let pages = now[Part::Pages as usize][1] - before[Part::Pages as usize][1];
+    let send = send_ns(&now, &before);
+    assert!(pages >= 2_000_000 && send >= 1_000_000);
+    assert!(Duration::from_nanos(pages + send) <= elapsed);
+}
+
+#[test]
+fn send_requires_opt_in_and_the_submit_send_scope() {
+    assert!(send_if(Part::SendTake, true).around.is_none());
+    {
+        let _whole = whole(Whole::Place);
+        let _send = part(Part::Send);
+        assert!(send_if(Part::SendTake, true).around.is_none());
+    }
+    let _whole = whole(Whole::Submit);
+    assert!(send_if(Part::SendTake, true).around.is_none());
+    let _send = part(Part::Send);
+    assert!(send_if(Part::SendTake, false).around.is_none());
+    assert!(send_if(Part::SendTake, true).around.is_some());
+    assert_eq!(IN.get().unwrap().1, Part::Send);
+}
+
+#[test]
+fn send_fold_preserves_the_original_count_time_and_order() {
+    let a: Sums = [[2, 4_000]; PARTS.len()];
+    let mut b = a;
+    b[Part::Rest as usize][0] += 3;
+    b[Part::Send as usize][0] += 2;
+    b[Part::Send as usize][1] += 50_000;
+    b[Part::SendFill as usize][0] += 3;
+    b[Part::SendFill as usize][1] += 500_000;
+    b[Part::SendCap as usize][0] += 1;
+    b[Part::SendCap as usize][1] += 450_000;
+    b[Part::Pages as usize][0] += 2;
+    b[Part::Pages as usize][1] += 750_000;
+    let mut legacy = b;
+    legacy[Part::Send as usize][1] += 950_000;
+    legacy[Part::SendFill as usize] = a[Part::SendFill as usize];
+    legacy[Part::SendCap as usize] = a[Part::SendCap as usize];
+    assert_eq!(parts_line(&b, &a), parts_line(&legacy, &a));
+    let (n, duration, display) = parts_line(&b, &a).unwrap();
+    assert_eq!((n, duration), (3, 1.75));
+    assert!(display.starts_with("copies sent 1.0 (2), pages looked up"));
+    let old = Last([a, a], [20; COUNT_NAMES.len()]);
+    let mut new = Last([b, a], old.1);
+    new.1[SendCount::IssuedBytes as usize] += 9_876;
+    let line = send_line(&new, &old);
+    assert!(line.starts_with("calls=2 ns=1000000 other=50000 "));
+    assert!(line.contains(" fill=3/500000 "));
+    assert!(line.contains(" cap=1/450000 "));
+    assert!(line.contains(" issuedbytes=9876 "));
+    // A snapshot can split a batch. Preserve its time even when it did not begin here.
+    b[Part::Send as usize][0] = a[Part::Send as usize][0];
+    assert!(parts_line(&b, &a)
+        .unwrap()
+        .2
+        .starts_with("copies sent 1.0 (0)"));
+}
+
+#[test]
+fn send_pool_counts_a_zero_delay_separately_from_missing_worker_data() {
+    fn row(caller: usize, workers: usize, first: Option<Duration>) -> [u64; 6] {
+        let pairs = pool_counts(6, caller, workers, first);
+        assert_eq!(
+            pairs.map(|(c, _)| COUNT_NAMES[c as usize]),
+            [
+                "pooltasks",
+                "callertasks",
+                "workertasks",
+                "workerbatches",
+                "timedbatches",
+                "firstns"
+            ]
+        );
+        pairs.map(|(_, n)| n)
+    }
+    assert_eq!(row(6, 0, None), [6, 6, 0, 0, 0, 0]);
+    assert_eq!(row(0, 6, Some(Duration::ZERO)), [6, 0, 6, 1, 1, 0]);
+    assert_eq!(
+        row(1, 5, Some(Duration::from_nanos(700))),
+        [6, 1, 5, 1, 1, 700]
+    );
+}

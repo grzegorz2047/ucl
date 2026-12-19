@@ -474,6 +474,8 @@ impl WatchPool {
         }
         if let (Some(m), Some(t0)) = (measurement, batch_t0) {
             m.calls += total_calls;
+            m.pooled += 1;
+            m.helpers += active_workers as u64;
             m.elapsed_ns = m
                 .elapsed_ns
                 .saturating_add(t0.elapsed().as_nanos().min(u64::MAX as u128) as u64);

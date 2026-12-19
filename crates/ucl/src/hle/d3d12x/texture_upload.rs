@@ -1385,7 +1385,13 @@ unsafe fn fill_hashed(
         }
     };
     if bytes >= SHARE_FROM {
-        super::worker_pool::run(work.len(), &one);
+        let shares = super::worker_pool::run(work.len(), &one);
+        super::texture_cost::send_pool(
+            work.len(),
+            shares.by_caller,
+            shares.by_workers,
+            shares.first,
+        );
     } else {
         (0..work.len()).for_each(one);
     }
@@ -1455,6 +1461,10 @@ unsafe fn record(list: &ID3D12GraphicsCommandList, items: &[Item], pieces: &[Pie
     if !back.is_empty() {
         list.ResourceBarrier(&back);
     }
+    super::texture_cost::send_note([(
+        super::texture_cost::SendCount::Barriers,
+        (there.len() + back.len()) as u64,
+    )]);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1725,6 +1735,7 @@ unsafe fn take(dev: &ID3D12Device, bytes: u64) -> Result<Job, String> {
         }
     }
     let e = |x: windows::core::Error| format!("texture upload: {x}");
+    let _create = super::texture_cost::send_part(super::texture_cost::Part::SendCreate);
     let cap = capacity(bytes).ok_or("texture upload buffer size overflow")?;
     let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).map_err(e)?;
     let list: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).map_err(e)?;
@@ -1825,6 +1836,7 @@ pub(super) unsafe fn prepare_with_fresh<'a>(
     items: &'a [Item],
     hashes_fresh: Vec<bool>,
 ) -> Prepared<'a> {
+    let _plan = super::texture_cost::send_part(super::texture_cost::Part::SendPlan);
     let (mut failed, mut pieces, mut bytes) = (Vec::new(), Vec::with_capacity(items.len()), 0u64);
     let mut slice_ranges = Vec::new();
     let mut part_spans = Vec::new();
@@ -1870,14 +1882,30 @@ pub(super) unsafe fn submit_prepared_validated<A>(
     if pieces.is_empty() {
         return Ok(SubmitPreparedOutcome::Submitted((failed, None, 0)));
     }
+    let take_time = super::texture_cost::send_part(super::texture_cost::Part::SendTake);
     let mut job = take(dev, bytes)?;
+    drop(take_time);
+    let fill_time = super::texture_cost::send_part(super::texture_cost::Part::SendFill);
     fill_with_fresh(items, &pieces, &work, job.ptr, bytes, &hashes_fresh);
+    drop(fill_time);
+    use super::texture_cost::{send_note, SendCount};
+    send_note([
+        (SendCount::FillBytes, bytes),
+        (SendCount::FillPieces, pieces.len() as u64),
+        (SendCount::FillTasks, work.len() as u64),
+        (SendCount::Shared, (bytes >= SHARE_FROM) as u64),
+    ]);
     drop(work);
     let e = |x: windows::core::Error| format!("texture upload: {x}");
     let recorded = (|| {
+        let reset_time = super::texture_cost::send_part(super::texture_cost::Part::SendReset);
         job.alloc.Reset().map_err(e)?;
         super::submit_markers::reset_ucl_list(dev, &job.list, &job.alloc, "tex-upload").map_err(e)?;
+        drop(reset_time);
+        let record_time = super::texture_cost::send_part(super::texture_cost::Part::SendRecord);
         record(&job.list, items, &pieces, &job.buf);
+        drop(record_time);
+        let _close = super::texture_cost::send_part(super::texture_cost::Part::SendClose);
         super::submit_markers::close_ucl_list(&job.list, super::submit_markers::OpKind::Copy).map_err(e)
     })();
     if let Err(e) = recorded {
@@ -1894,14 +1922,26 @@ pub(super) unsafe fn submit_prepared_validated<A>(
     // Hold `queue`'s submit turn across final ownership/generation re-validation and re-entrant
     // `sparse::pc_execute` so no cross-queue GPU write or physical rebind can slip between
     // fill/record and `ExecuteCommandLists`.
+    let turn_time = super::texture_cost::send_part(super::texture_cost::Part::SendTurn);
     let turn = super::queue_submit::with(queue.as_raw() as usize, || {
+        let validate_time = super::texture_cost::send_part(super::texture_cost::Part::SendValidate);
         validate_at_queue_turn()?;
+        drop(validate_time);
+        let _execute = super::texture_cost::send_part(super::texture_cost::Part::SendExecute);
         super::sparse::pc_execute(queue, &job.list);
         Ok(())
     });
+    drop(turn_time);
     match turn {
-        Ok(()) => Ok(SubmitPreparedOutcome::Submitted((failed, Some(job), bytes))),
+        Ok(()) => {
+            send_note([
+                (SendCount::IssuedBytes, bytes),
+                (SendCount::IssuedPieces, pieces.len() as u64),
+            ]);
+            Ok(SubmitPreparedOutcome::Submitted((failed, Some(job), bytes)))
+        }
         Err(abort) => {
+            send_note([(SendCount::Aborted, 1)]);
             // `ExecuteCommandLists` was skipped while `job.list` is closed and unused: release
             // destination references outside `FREE` and return the upload buffer to the pool.
             give_back(job);

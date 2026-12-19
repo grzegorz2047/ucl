@@ -1044,9 +1044,12 @@ unsafe fn submit_prepared_on_queue_validated(
     validate_under_slot: Option<(u64, &[PlannedUploadItem])>,
 ) -> SubmitStep<(Vec<(usize, String)>, u64, Option<texture_upload::Sent>)> {
     let key = queue.as_raw() as usize;
+    let slot_time = super::super::texture_cost::send_part(super::super::texture_cost::Part::SendSlot);
     let state = queue_upload_state(key);
     let mut slot = state.lock().unwrap();
+    drop(slot_time);
     if let Some((expected_gen, planned)) = validate_under_slot {
+        let _check = super::super::texture_cost::send_part(super::super::texture_cost::Part::SendCheck);
         if let Err(abort) = validate_batch_for_queue_turn(expected_gen, planned) {
             return match abort {
                 QueueTurnAbort::RebindAdvanced => SubmitStep::RebindAdvanced,
@@ -1106,7 +1109,9 @@ unsafe fn submit_prepared_on_queue_validated(
         return SubmitStep::Submitted((failed, 0, None));
     };
     // (through the PC queue slot: a title's queue may have the console's layout)
+    let signal_time = super::super::texture_cost::send_part(super::super::texture_cost::Part::SendSignal);
     if let Err(e) = super::super::real::native_queue_signal(queue, &q.fence, q.value + 1) {
+        drop(signal_time);
         drop(slot);
         // the GPU may still run the list and read the buffer: they stay when it does not get there
         match texture::wait(dev, queue) {
@@ -1115,6 +1120,7 @@ unsafe fn submit_prepared_on_queue_validated(
         }
         return SubmitStep::Fatal(e.to_string());
     }
+    drop(signal_time);
     q.value += 1;
     q.bytes += f.bytes;
     q.peak_bytes = q.peak_bytes.max(q.bytes);
@@ -1130,6 +1136,7 @@ unsafe fn submit_prepared_on_queue_validated(
     // Non-blocking reclaim under the per-queue lock (`wait_ms = 0`, zero sleep inside
     // `ON_QUEUE`/`REFRESH`). Both pressure-aware soft-cap and emergency hard-cap waits run
     // strictly AFTER releasing `slot` and returning already-retired buffers via `give_back`.
+    let retire_time = super::super::texture_cost::send_part(super::super::texture_cost::Part::SendRetire);
     let retired = reclaim(q, u64::MAX, 0);
     let wait_target = plan_cap_wait_target(
         q.in_flight.iter().map(|(v, job)| (*v, job.bytes)),
@@ -1144,7 +1151,9 @@ unsafe fn submit_prepared_on_queue_validated(
     // Return already-completed staging buffers to `FREE` BEFORE any unlocked fence wait so
     // concurrent submitters can reuse them immediately.
     retired.into_iter().for_each(texture_upload::give_back);
+    drop(retire_time);
     let wait_occurred = if let Some((fence, tier, target_val, bytes_before_wait)) = wait_target {
+        let cap_time = super::super::texture_cost::send_part(super::super::texture_cost::Part::SendCap);
         let host_avail = matches!(tier, BackpressureTier::Soft)
             .then(super::super::vram::cached_host_avail_phys)
             .flatten();
@@ -1170,6 +1179,8 @@ unsafe fn submit_prepared_on_queue_validated(
                 }
             }
         }
+        drop(cap_time);
+        let _post_retire = super::super::texture_cost::send_part(super::super::texture_cost::Part::SendRetire);
         let post_retired = {
             let mut slot = state.lock().unwrap();
             if let Some(q) = slot.as_mut() {
@@ -1224,6 +1235,7 @@ pub(super) unsafe fn submit_on_planned(
             // skip re-locking `PAGES` when no new mappings or physical remaps happened since this
             // queue last synced. Propagates `false` so unordered VRAM sync or failed covering Wait
             // blocks native upload copies fail-closed and preserves retry work.
+            let _sync = super::super::texture_cost::send_part(super::super::texture_cost::Part::SendSync);
             super::super::vram::before_execute_for_upload(queue)
         },
         super::super::vram::current_rebind_gen,
