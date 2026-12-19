@@ -185,3 +185,67 @@ fn send_pool_counts_a_zero_delay_separately_from_missing_worker_data() {
         [6, 1, 5, 1, 1, 700]
     );
 }
+
+#[test]
+fn levels_cost_buckets_fold_into_original_without_affecting_send() {
+    let a: Sums = [[4, 3_000]; PARTS.len()];
+    let mut b = a;
+    b[Part::Rest as usize][0] += 3;
+    b[Part::Levels as usize][0] += 2;
+    b[Part::Levels as usize][1] += 300_000;
+    b[Part::Send as usize][0] += 4;
+    b[Part::SendFill as usize][1] += 500_000;
+    let mut old = b;
+    for (i, p) in [
+        Part::LevelAlias,
+        Part::LevelPool,
+        Part::LevelBudget,
+        Part::LevelSignal,
+        Part::LevelPriority,
+        Part::LevelWait,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let n = (i + 1) as u64;
+        b[p as usize][0] += n;
+        b[p as usize][1] += n * 100_000;
+        old[Part::Levels as usize][1] += n * 100_000;
+    }
+    assert_eq!(parts_line(&b, &a), parts_line(&old, &a));
+    assert_eq!(level_line(&b,&a), "calls=2 ns=2400000 other=300000 alias=1/100000 pool=2/200000 budget=3/300000 signal=4/400000 priority=5/500000 wait=6/600000");
+    assert_eq!(send_ns(&b, &a), 500_000);
+    // A snapshot may split a region. A zero count cannot discard duration.
+    b[Part::Levels as usize][0] = a[Part::Levels as usize][0];
+    assert!(level_line(&b, &a).starts_with("calls=0 ns=2400000 "));
+}
+
+#[test]
+fn levels_cost_filters_restore_parent_and_separate_nested_buckets() {
+    let _absent = level_if(Part::LevelPool, true);
+    assert!(IN.get().is_none());
+    {
+        let _w = whole(Whole::Place);
+        let _levels = part(Part::Levels);
+        let _off = level_if(Part::LevelPool, true);
+        assert_eq!(IN.get().unwrap().1, Part::Levels);
+    }
+    let _w = whole(Whole::Submit);
+    let _unrelated = level_if(Part::LevelWait, true);
+    assert_eq!(IN.get().unwrap().1, Part::Rest);
+    let _levels = part(Part::Levels);
+    let _disabled = level_if(Part::LevelAlias, false);
+    assert_eq!(IN.get().unwrap().1, Part::Levels);
+    {
+        let _pool = level_if(Part::LevelPool, true);
+        {
+            let _budget = level_if(Part::LevelBudget, true);
+            assert_eq!(IN.get().unwrap().1, Part::LevelBudget);
+            let _driver = part(Part::Driver);
+            let _off = level_if(Part::LevelWait, true);
+            assert_eq!(IN.get().unwrap().1, Part::Driver);
+        }
+        assert_eq!(IN.get().unwrap().1, Part::LevelPool);
+    }
+    assert_eq!(IN.get().unwrap().1, Part::Levels);
+}

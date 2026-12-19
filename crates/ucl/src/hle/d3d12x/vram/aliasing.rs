@@ -1202,7 +1202,10 @@ impl Pages {
             )
         };
         let meta = self.target_meta(key, va);
-        let aliases_gpu = aliases_gpu_pages_for(meta.raw_va, va, console_bytes, &self.pages, &self.gpu_pages);
+        // Shared targets already promote any pending private groups.
+        // Keep the authoritative resolve of all owned keys below.
+        let aliases_gpu = is_private_cpu
+            && aliases_gpu_pages_for(meta.raw_va, va, console_bytes, &self.pages, &self.gpu_pages);
         if is_private_cpu && !aliases_gpu {
             self.mapped_dirty.remove(&key);
             if let Some(m) = self.alias_meta.get_mut(&key) {

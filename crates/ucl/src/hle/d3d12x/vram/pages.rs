@@ -1925,10 +1925,12 @@ unsafe fn alloc_pool_heap_policy_sized(
         return PolicyHeapAlloc::RefusedBudget;
     }
     let alloc_bytes = pool_pages as u64 * PAGE as u64;
+    let _level_budget = super::super::texture_cost::level_part(Part::LevelBudget);
     let reserve_res = match policy {
         PoolBudgetPolicy::CoarseTailEmergency => local_budget::reserve_coarse_tail(dev, alloc_bytes),
         PoolBudgetPolicy::Normal | PoolBudgetPolicy::Bypass => local_budget::reserve(dev, alloc_bytes),
     };
+    drop(_level_budget);
     let mut heap_pages = pool_pages;
     let mut heap_bytes = alloc_bytes;
     let mut emergency_claimed = false;
@@ -2868,6 +2870,7 @@ impl Pages {
         self.map_no_signal(res, sub, tiles);
         self.value += 1;
         bump_submit_work_gen();
+        let _level_signal = super::super::texture_cost::level_part(Part::LevelSignal);
         let _ = super::super::real::native_queue_signal(&self.queue, &self.fence, self.value);
     }
 
@@ -3348,6 +3351,7 @@ impl Pages {
             TilePool::STEADY_PACK_HEAPS
         };
         let protect_coarse_reserve = evictable == track_priority;
+        let _level_pool = super::super::texture_cost::level_part(Part::LevelPool);
         let Some(fresh) = pool.take_batch_with_policy(
             missing,
             preferred,
@@ -3378,6 +3382,7 @@ impl Pages {
         ) else {
             return alloc_fail;
         };
+        drop(_level_pool);
         let mut fresh_iter = fresh.into_iter();
 
         let mut tiles = Vec::with_capacity(range.len());

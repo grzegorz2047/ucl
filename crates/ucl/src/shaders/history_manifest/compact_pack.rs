@@ -8,6 +8,8 @@ use std::collections::HashSet;
 use std::io::Read;
 use std::path::PathBuf;
 
+mod parallel;
+
 const MIB: usize = 1 << 20;
 const MAX_COPY: usize = 96 * MIB;
 const MAX_META: usize = 8 * MIB;
@@ -43,13 +45,16 @@ pub(super) fn tail_records(
         || graphics.is_empty()
         || !matches!(inputs, [Input::Pack{data, records}] if data.len()>=192*MIB && records.len()<=MAX_RECORDS)
         || !std::env::var("UCL_COMPACT_HISTORY_PACK").is_ok_and(|v| v.trim() == "1")
-        || stop()
+    {
+        return parallel::pick(inputs, keys, None, &stop);
+    }
+    if stop()
         || !headroom(win32::query_host_memory_status())
         || index.try_reserve_exact(inputs[0].len()).is_err()
     {
         return super::available_records(inputs, keys);
     }
-    let (mut selected, missing) = super::scan_records(inputs, keys, Some(&mut index));
+    let (mut selected, missing) = parallel::pick(inputs, keys, Some(&mut index), &stop);
     // Early success or even one failed inflate means this isn't a complete index.
     if selected.is_empty() || index.len() != inputs[0].len() || stop() {
         return (selected, missing);
