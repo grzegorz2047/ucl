@@ -300,6 +300,30 @@ pub(super) const fn pool_budget_policy_for_level_group(
 pub(super) const LIVE_MIP_EVICT_MIN_COLD_MS: u64 = 1_000;
 /// Maximum live tiled textures queued for Phase-1 live fine-mip eviction per pressure pass.
 pub(super) const LIVE_MIP_EVICT_MAX_PER_PASS: usize = 8;
+pub(super) const LIVE_MIP_EVICT_SRV_CHECK_BATCH: usize = 64;
+
+pub(super) fn select_live_evict_eligible<T, F>(
+    candidates: Vec<T>,
+    max_per_pass: usize,
+    mut is_eligible: F,
+) -> Vec<T>
+where
+    F: FnMut(&T) -> bool,
+{
+    if max_per_pass == 0 || candidates.is_empty() {
+        return Vec::new();
+    }
+    let mut eligible = Vec::with_capacity(max_per_pass.min(candidates.len()));
+    for c in candidates {
+        if is_eligible(&c) {
+            eligible.push(c);
+            if eligible.len() >= max_per_pass {
+                break;
+            }
+        }
+    }
+    eligible
+}
 /// Escalated Phase-1 live fine-mip eviction cap per pass while adapter local VRAM strictly
 /// exceeds OS `local.Budget` (`UCL_LIVE_MIP_EVICT=1`, opt-in default OFF).
 pub(super) const LIVE_MIP_EVICT_OVER_OS_MAX_PER_PASS: usize = 32;
@@ -2850,35 +2874,49 @@ unsafe fn begin_live_fine_mip_eviction_inner(
     }
     candidates.sort_unstable_by_key(|c| (c.last_activity_ms, std::cmp::Reverse(c.mapped_fine_tiles)));
     let max_per_pass = live_mip_evict_max_per_pass_for(live_mip_evict_local_over_os_budget());
-    candidates.truncate(max_per_pass);
 
-    // Step 2: Strictly outside `PAGES`, verify every candidate has >= 1 tracked SRV in
-    // `TRACKED_SRVS` and every tracked SRV is clampable to `target_cutoff`. Fail closed if a
-    // viewed texture has zero tracked SRVs (e.g. escaped or evicted from `TRACKED_SRVS`).
-    let mut eligible: Vec<LiveEvictCandidate> = Vec::with_capacity(candidates.len());
-    {
+    // Step 2: Strictly outside `PAGES`, verify candidates in bounded chunks until `max_per_pass`
+    // eligible textures are gathered (avoiding head-of-line starvation when the oldest entries are
+    // unclampable or untracked). Fail closed if a viewed texture has zero tracked SRVs.
+    let mut eligible: Vec<LiveEvictCandidate> = Vec::with_capacity(max_per_pass.min(candidates.len()));
+    let mut cand_iter = candidates.into_iter();
+    let mut chunk: Vec<LiveEvictCandidate> = Vec::with_capacity(LIVE_MIP_EVICT_SRV_CHECK_BATCH);
+    while eligible.len() < max_per_pass {
+        if deadline.is_some_and(|dl| std::time::Instant::now() >= dl) {
+            break;
+        }
+        chunk.clear();
+        for _ in 0..LIVE_MIP_EVICT_SRV_CHECK_BATCH {
+            let Some(c) = cand_iter.next() else { break };
+            chunk.push(c);
+        }
+        if chunk.is_empty() {
+            break;
+        }
         let tracked_guard = TRACKED_SRVS.lock().unwrap();
         let Some(tracked) = tracked_guard.as_ref() else { return 0 };
-        for c in candidates {
+        let remaining = max_per_pass - eligible.len();
+        let picked = select_live_evict_eligible(std::mem::take(&mut chunk), remaining, |c| {
             if is_untracked_srv_resource(c.key) || is_untracked_srv_resource(c.placement_key) {
                 LIVE_MIP_EVICT_STATS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                continue;
+                return false;
             }
             let entries = tracked.collect_entries_for_resource(c.placement_key);
             if entries.is_empty() {
                 mark_untracked_srv(c.placement_key);
                 LIVE_MIP_EVICT_STATS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                continue;
+                return false;
             }
             if entries
                 .iter()
                 .any(|(_, e)| !srv_can_clamp_to(c.mips, e.desc.as_ref(), c.target_cutoff))
             {
                 LIVE_MIP_EVICT_STATS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                continue;
+                return false;
             }
-            eligible.push(c);
-        }
+            true
+        });
+        eligible.extend(picked);
     }
     if eligible.is_empty() {
         return 0;
@@ -4681,5 +4719,31 @@ mod level_retry_clamp_tests {
         forget_adopted_page_target(tex_raw);
         LEVEL_STATS[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(tex_obj.refs.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn live_evict_selection_skips_head_of_line_unclampable_candidates_until_max_per_pass() {
+        // 64 unclampable oldest entries followed by 40 clampable entries: selecting 32 must
+        // skip all 64 HOL entries, return the first 32 clampable (ids 64..96), and stop at 96.
+        let candidates: Vec<usize> = (0..104).collect();
+        let mut checked = 0usize;
+        let picked = select_live_evict_eligible(candidates, 32, |&id| {
+            checked += 1;
+            id >= 64
+        });
+        assert_eq!(picked, (64..96).collect::<Vec<_>>());
+        assert_eq!(checked, 96, "must stop immediately once max_per_pass eligible items are found");
+    }
+
+    #[test]
+    fn live_evict_selection_handles_zero_cap_and_all_rejected() {
+        let mut checked = 0usize;
+        assert!(select_live_evict_eligible(vec![1, 2, 3], 0, |_| {
+            checked += 1;
+            true
+        })
+        .is_empty());
+        assert_eq!(checked, 0);
+        assert!(select_live_evict_eligible(vec![1, 2, 3], 4, |_| false).is_empty());
     }
 }
