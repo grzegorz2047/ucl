@@ -921,11 +921,19 @@ pub(super) fn page_home(page: usize) -> Option<usize> {
 /// same key so `vram::Pages` shares their VRAM tiles instead of duplicating video memory.
 /// Waits for `AWAY` only when a page call is changing one of these addresses (`title_pages`).
 pub fn resolve_title_page_homes(first: usize, count: usize) -> Vec<usize> {
-    let mut out: Vec<usize> = (0..count).map(|i| first.saturating_add(i.saturating_mul(PHYS_PAGE))).collect();
+    let mut out = Vec::new();
+    resolve_cpu_homes_into(first, count, &mut out, &mut Vec::new());
+    out
+}
+
+fn resolve_cpu_homes_into(first: usize, count: usize, out: &mut Vec<usize>, hits: &mut Vec<(usize, usize)>) {
+    out.clear();
+    out.extend((0..count).map(|i| first.saturating_add(i.saturating_mul(PHYS_PAGE))));
     if count == 0 {
-        return out;
+        hits.clear();
+        return;
     }
-    let hits = title_pages::pages_at(first, count, false).unwrap_or_else(|| {
+    if title_pages::pages_at_into(first, count, false, hits).is_none() {
         let t0 = std::time::Instant::now();
         let _away = match AWAY.try_lock() {
             Ok(g) => g,
@@ -947,19 +955,18 @@ pub fn resolve_title_page_homes(first: usize, count: usize) -> Vec<usize> {
                 waited_ns as f64 / 1e6,
             );
         }
-        title_pages::pages_at(first, count, true).unwrap_or_default()
-    });
-    if hits.is_empty() {
-        return out;
+        title_pages::pages_at_into(first, count, true, hits).expect("AWAY held");
     }
-    let Ok(blocks) = PHYS_BLOCKS.lock() else { return out };
+    if hits.is_empty() {
+        return;
+    }
+    let Ok(blocks) = PHYS_BLOCKS.lock() else { return };
     let mut last_block = None;
-    for (i, p) in hits {
+    for &(i, p) in hits.iter() {
         if let Some(home) = page_home_cached(&blocks, &mut last_block, p) {
             out[i] = home;
         }
     }
-    out
 }
 
 /// Like `resolve_title_page_homes`, also honoring explicit GPU-view page mappings recorded by
@@ -968,21 +975,61 @@ pub fn resolve_title_page_homes(first: usize, count: usize) -> Vec<usize> {
 /// resolves to its physical page's immutable home; an explicitly unmapped GPU-view page stays
 /// unaliased at its GPU-view address rather than aliasing the CPU view.
 pub fn resolve_title_page_homes_for(raw_first: usize, first: usize, count: usize) -> Vec<usize> {
-    let mut out = resolve_title_page_homes(first, count);
-    if count == 0 || raw_first == first || !mirrors::any_mapped() {
-        return out;
-    }
-    let shown = mirrors::shown_pages_at(raw_first, count);
-    if shown.is_empty() {
-        return out;
-    }
-    let Ok(blocks) = PHYS_BLOCKS.lock() else { return out };
-    let mut last_block = None;
-    for (i, p) in shown {
-        let raw_addr = raw_first.saturating_add(i.saturating_mul(PHYS_PAGE));
-        out[i] = if p != 0 { page_home_cached(&blocks, &mut last_block, p).unwrap_or(raw_addr) } else { raw_addr };
-    }
+    let mut out = Vec::new();
+    resolve_homes_into(raw_first, first, count, &mut out, &mut Vec::new());
     out
+}
+
+/// Reuse storage within one scan, never a mapping. The resolver resets both
+/// vectors for each query. A very large texture must not pin its space for the
+/// remainder of the scan, including while later textures wait on page changes.
+#[derive(Default)]
+pub(crate) struct PageHomeScratch {
+    keys: Vec<usize>,
+    pairs: Vec<(usize, usize)>,
+}
+
+impl PageHomeScratch {
+    pub(crate) fn with_homes<T>(
+        &mut self,
+        raw_first: usize,
+        first: usize,
+        count: usize,
+        use_keys: impl FnOnce(&[usize]) -> T,
+    ) -> T {
+        if count > 4096 {
+            return use_keys(&resolve_title_page_homes_for(raw_first, first, count));
+        }
+        resolve_homes_into(raw_first, first, count, &mut self.keys, &mut self.pairs);
+        use_keys(&self.keys)
+    }
+}
+
+fn resolve_homes_into(
+    raw_first: usize,
+    first: usize,
+    count: usize,
+    out: &mut Vec<usize>,
+    pairs: &mut Vec<(usize, usize)>,
+) {
+    resolve_cpu_homes_into(first, count, out, pairs);
+    if count == 0 || raw_first == first || !mirrors::any_mapped() {
+        return;
+    }
+    mirrors::shown_pages_at_into(raw_first, count, pairs);
+    if pairs.is_empty() {
+        return;
+    }
+    let Ok(blocks) = PHYS_BLOCKS.lock() else { return };
+    let mut last_block = None;
+    for &(i, p) in pairs.iter() {
+        let raw_addr = raw_first.saturating_add(i.saturating_mul(PHYS_PAGE));
+        out[i] = if p != 0 {
+            page_home_cached(&blocks, &mut last_block, p).unwrap_or(raw_addr)
+        } else {
+            raw_addr
+        };
+    }
 }
 
 /// Non-blocking variant of [`resolve_title_page_homes_for`]: returns `None` on lock contention

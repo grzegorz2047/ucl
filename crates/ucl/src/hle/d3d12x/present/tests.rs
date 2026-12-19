@@ -896,11 +896,58 @@ fn drop_later_releases_queues_on_worker_even_while_waiting_for_marks() {
 
 #[test]
 fn the_title_counts_dxc_compiles_and_driver_builds() {
+    use compile_overlay::CompileCounters;
+    let work = CompileCounters {
+        dxc_done: 12, driver_building: 2, driver_waiting: 1, driver_done: 40, queued: 5, ..Default::default()
+    };
     assert_eq!(
-        compiling_text("UCL – t | 30.0 FPS", (0, 12), (2, 1, 40), 5, 0),
+        compiling_text("UCL – t | 30.0 FPS", &work),
         "UCL – t | 30.0 FPS | compiling shaders: DXC 0 running, 12 done | driver 2 building (1 waiting for a slot), 40 done, 5 pipelines queued"
     );
-    assert_eq!(compiling_text("t", (3, 4), (0, 0, 0), 0, 1), "t | compiling shaders: DXC 3 running, 4 done | driver 0 building, 0 done, 1 failed");
+    let failed = CompileCounters { dxc_running: 3, dxc_done: 4, async_failed: 1, ..Default::default() };
+    assert_eq!(compiling_text("t", &failed), "t | compiling shaders: DXC 3 running, 4 done | driver 0 building, 0 done, 1 failed");
+}
+
+#[test]
+fn compile_status_blob_only_and_mixed_match_overlay() {
+    use compile_overlay::{CompileCounters, OverlayState};
+    let now = std::time::Instant::now();
+    let cached = CompileCounters { driver_blob_building: 1, presents: 30, ..Default::default() };
+    assert!(cached.active());
+    assert_eq!(cached.driver_active(), 1);
+    let snap = OverlayState::new().update(now, cached);
+    assert!(snap.visible && !snap.bulk);
+    assert_eq!(snap.line1, "Compiling shaders: 0 / 1 (driver: 1 running)");
+    assert!(compiling_text("t", &cached).contains("driver 1 running (cached blobs: 1)"));
+
+    let mixed = CompileCounters { driver_building: 2, driver_done: 7, driver_waiting: 1, queued: 4, ..cached };
+    let snap = OverlayState::new().update(now, mixed);
+    assert_eq!(mixed.driver_active(), 3);
+    assert_eq!(snap.total - snap.done, 4);
+    assert!(snap.line1.contains("driver: 3 running"));
+    assert!(compiling_text("t", &mixed).contains("driver 3 running (cached blobs: 1) (1 waiting for a slot), 7 cold builds done"));
+}
+
+#[test]
+fn compile_status_active_domain_excludes_history_and_held_title() {
+    use compile_overlay::CompileCounters;
+    let idle = CompileCounters {
+        dxc_done: 9, driver_done: 10, async_built: 90, async_failed: 1, title_held: true,
+        compile_phase_bulk: true, longest_driver_ms: 60_000, ..Default::default()
+    };
+    assert!(!idle.active());
+    assert_eq!(idle.driver_active(), 0);
+    for work in [
+        CompileCounters { dxc_running: 1, ..idle },
+        CompileCounters { driver_building: 1, ..idle },
+        CompileCounters { driver_blob_building: 1, ..idle },
+        CompileCounters { driver_waiting: 1, ..idle },
+        CompileCounters { queued: 1, ..idle },
+    ] {
+        assert!(work.active());
+    }
+    let full = CompileCounters { driver_building: usize::MAX, driver_blob_building: 1, ..idle };
+    assert_eq!(full.driver_active(), usize::MAX);
 }
 
 #[test]

@@ -613,10 +613,24 @@ pub fn try_shown_pages_at(first: usize, count: usize) -> Option<Vec<(usize, usiz
 }
 
 fn shown_pages_at_in(p: &Pages, first: usize, count: usize) -> Vec<(usize, usize)> {
-    if p.shown.is_empty() {
-        return Vec::new();
-    }
     let mut out = Vec::new();
+    collect_shown_pages(p, first, count, &mut out);
+    out
+}
+
+pub(super) fn shown_pages_at_into(first: usize, count: usize, out: &mut Vec<(usize, usize)>) {
+    out.clear();
+    if count == 0 || !any_mapped() {
+        return;
+    }
+    let p = read_pages();
+    collect_shown_pages(&p, first, count, out);
+}
+
+fn collect_shown_pages(p: &Pages, first: usize, count: usize, out: &mut Vec<(usize, usize)>) {
+    if p.shown.is_empty() {
+        return;
+    }
     match count.checked_mul(PAGE).and_then(|bytes| first.checked_add(bytes)) {
         Some(end) => {
             for (&addr, e) in p.shown.range(first..end) {
@@ -639,7 +653,6 @@ fn shown_pages_at_in(p: &Pages, first: usize, count: usize) -> Vec<(usize, usize
             }
         }
     }
-    out
 }
 
 /// The calls of the page-mapping method recorded so far.

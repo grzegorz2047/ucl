@@ -184,6 +184,12 @@ unsafe fn native_barrier_slot(list: *mut c_void) -> usize {
 /// is null, `groups` is empty, or `list` does not expose `ID3D12GraphicsCommandList7` (callers
 /// then fall back cleanly to legacy `ResourceBarrier`).
 pub(crate) unsafe fn emit_barrier_groups(list: *mut c_void, groups: &[D3D12_BARRIER_GROUP]) -> bool {
+    emit_groups_inner(list, groups, None)
+}
+
+unsafe fn emit_groups_inner(
+    list: *mut c_void, groups: &[D3D12_BARRIER_GROUP], mut chain: Option<&mut SplitChainBarriers<'_>>,
+) -> bool {
     if list.is_null() || groups.is_empty() || !enabled() {
         return false;
     }
@@ -197,6 +203,22 @@ pub(crate) unsafe fn emit_barrier_groups(list: *mut c_void, groups: &[D3D12_BARR
     }
     type BarrierFn = unsafe extern "system" fn(*mut c_void, u32, *const D3D12_BARRIER_GROUP);
     let key = list as usize;
+    // A chain never crosses a list lifetime or an API recording boundary. Keep
+    // the enable check and the spy above even on hits. A vtable swap takes the
+    // normal tracked path, including any native slot refresh or QI fallback.
+    if let Some(local) = chain.as_deref_mut() {
+        debug_assert_eq!(list, local.list.as_raw());
+        if let Some((vtable, barrier_fn)) = local.direct {
+            if *(list as *const usize) == vtable {
+                let f: BarrierFn = std::mem::transmute(barrier_fn);
+                f(list, groups.len() as u32, groups.as_ptr());
+                return true;
+            }
+            local.direct = None;
+        }
+        #[cfg(test)]
+        { local.lookups += 1; }
+    }
     let tracked = LISTS.with_if_present(key, |s| s.native_barrier_cache);
     if let Some(cached) = tracked {
         match cached {
@@ -217,6 +239,9 @@ pub(crate) unsafe fn emit_barrier_groups(list: *mut c_void, groups: &[D3D12_BARR
                     refreshed
                 };
                 if fn_ptr != 0 {
+                    if let Some(local) = chain {
+                        local.direct = Some((cur_vt, fn_ptr));
+                    }
                     let f: BarrierFn = std::mem::transmute(fn_ptr);
                     f(list, groups.len() as u32, groups.as_ptr());
                     return true;
@@ -269,7 +294,10 @@ pub(crate) unsafe fn emit_barrier_groups(list: *mut c_void, groups: &[D3D12_BARR
         NativeBarrierCache::Tearoff
     };
     match next_cache {
-        NativeBarrierCache::DirectSlot { barrier_fn, .. } => {
+        NativeBarrierCache::DirectSlot { vtable, barrier_fn } => {
+            if let Some(local) = chain {
+                local.direct = Some((vtable, barrier_fn));
+            }
             let f: BarrierFn = std::mem::transmute(barrier_fn);
             f(list, groups.len() as u32, groups.as_ptr());
         }
@@ -526,12 +554,18 @@ pub(in crate::hle::d3d12x) fn flushes_uma_buffer_scopes(
 /// Emit a single `D3D12_GLOBAL_BARRIER` via `ID3D12GraphicsCommandList7::Barrier` and record
 /// `enhanced_global` telemetry.
 pub(crate) unsafe fn emit_global_barrier(list: *mut c_void, barrier: D3D12_GLOBAL_BARRIER) -> bool {
+    emit_global_inner(list, barrier, None)
+}
+
+unsafe fn emit_global_inner(
+    list: *mut c_void, barrier: D3D12_GLOBAL_BARRIER, chain: Option<&mut SplitChainBarriers<'_>>,
+) -> bool {
     let group = D3D12_BARRIER_GROUP {
         Type: D3D12_BARRIER_TYPE_GLOBAL,
         NumBarriers: 1,
         Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &barrier },
     };
-    if emit_barrier_groups(list, std::slice::from_ref(&group)) {
+    if emit_groups_inner(list, std::slice::from_ref(&group), chain) {
         super::super::barrier_stats::note_enhanced_global(1);
         true
     } else {
@@ -1400,6 +1434,34 @@ pub(crate) fn slot146_global_for_plan(
     }
 }
 
+/// Per-recording fast path. Only an already validated same-identity CL7 slot is
+/// reusable. Never retain a list in TLS, across recordings or through Reset.
+pub(crate) struct SplitChainBarriers<'a> {
+    list: &'a ID3D12GraphicsCommandList,
+    direct: Option<(usize, usize)>,
+    #[cfg(test)]
+    lookups: usize,
+}
+
+impl<'a> SplitChainBarriers<'a> {
+    #[inline]
+    pub(crate) fn new(list: &'a ID3D12GraphicsCommandList) -> Self {
+        Self {
+            list,
+            direct: None,
+            #[cfg(test)]
+            lookups: 0,
+        }
+    }
+
+    /// The caller records a single uninterrupted split chain on this list.
+    #[inline]
+    pub(crate) unsafe fn emit(&mut self) -> bool {
+        emit_global_inner(self.list.as_raw(), split_chain_inter_piece_barrier(), Some(self))
+    }
+}
+
+#[cfg(all(test, feature = "t-d3d12x-real"))]
 /// Emit split-chain inter-piece `D3D12_GLOBAL_BARRIER`; returns `false` to fall back to `UAV(NULL)`.
 #[inline]
 pub(crate) unsafe fn emit_split_chain_inter_piece(list: &ID3D12GraphicsCommandList) -> bool {

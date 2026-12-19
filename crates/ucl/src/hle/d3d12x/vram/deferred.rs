@@ -1189,6 +1189,7 @@ pub(super) fn overlapping_deferred_placeholders(dev_key: usize, target_keys: &Ha
         }
     };
     let mut hits = Vec::new();
+    let mut home_scratch = crate::hle::kernelx::PageHomeScratch::default();
     for (key, va, console_bytes) in candidates {
         let raw_va = deferred_raw_va(key).unwrap_or(va);
         let first = va & !(PAGE - 1);
@@ -1202,10 +1203,11 @@ pub(super) fn overlapping_deferred_placeholders(dev_key: usize, target_keys: &Ha
         if count == 0 {
             continue;
         }
-        let keys = crate::hle::kernelx::resolve_title_page_homes_for(raw_first, first, count);
-        let overlaps = keys.iter().enumerate().any(|(i, &k)| {
-            let a = first.saturating_add(i.saturating_mul(PAGE));
-            target_keys.contains(&k) || (k != a && target_keys.contains(&a))
+        let overlaps = home_scratch.with_homes(raw_first, first, count, |keys| {
+            keys.iter().enumerate().any(|(i, &k)| {
+                let a = first.saturating_add(i.saturating_mul(PAGE));
+                target_keys.contains(&k) || (k != a && target_keys.contains(&a))
+            })
         });
         if overlaps {
             hits.push(key);

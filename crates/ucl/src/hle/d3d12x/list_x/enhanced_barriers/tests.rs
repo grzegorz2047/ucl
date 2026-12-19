@@ -653,6 +653,37 @@ fn native_barrier_cache_probes_qi_once_follows_vtable_swap_and_handles_tearoff_a
         assert_eq!(direct.qi_calls.load(Ordering::Relaxed), 1);
     }
     assert_eq!(*direct.calls.lock().unwrap(), vec![(1, 1), (1, 1), (2, 1)]);
+    // The primed list now uses v2. Re-enter through the recording-local
+    // wrapper; a test override or a live vtable change must not be hidden.
+    direct.calls.lock().unwrap().clear();
+    unsafe {
+        let cl = ID3D12GraphicsCommandList::from_raw_borrowed(&direct_ptr).unwrap();
+        let mut chain = SplitChainBarriers::new(cl);
+        assert_eq!(chain.lookups, 0);
+        for _ in 0..127 { assert!(chain.emit()); }
+        assert_eq!(chain.lookups, 1);
+        {
+            let _off = set_enhanced_barriers_for_test(Some(false));
+            assert!(!chain.emit());
+        }
+        {
+            let _spy = set_barrier_spy_for_test(|_, _| false);
+            assert!(!chain.emit());
+        }
+        assert_eq!(chain.lookups, 1);
+        direct.vt.store(vt1.as_ptr() as usize, Ordering::Release);
+        assert!(chain.emit());
+        assert!(chain.emit());
+        assert_eq!(chain.lookups, 2);
+        let mut next = SplitChainBarriers::new(cl);
+        assert!(next.emit());
+        assert_eq!(next.lookups, 1);
+    }
+    let mut want = vec![(2, 1); 127];
+    want.extend([(1, 1); 3]);
+    assert_eq!(*direct.calls.lock().unwrap(), want);
+    assert_eq!(direct.qi_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(direct.release_calls.load(Ordering::Relaxed), 1);
     on_release(direct_ptr as usize);
 
     // 2. Unsupported: 1 QI, cached.
@@ -660,6 +691,19 @@ fn native_barrier_cache_probes_qi_once_follows_vtable_swap_and_handles_tearoff_a
     vt_unsup[0] = fake_qi_unsupported as usize;
     vt_unsup[1] = fake_addref as usize;
     vt_unsup[2] = fake_release_direct as usize;
+    // A different list may reuse the same address after final Release.
+    // Its unsupported interface must not inherit the previous direct slot.
+    direct.vt.store(vt_unsup.as_ptr() as usize, Ordering::Release);
+    unsafe {
+        on_create(direct_ptr, 0xE704, 0, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        let cl = ID3D12GraphicsCommandList::from_raw_borrowed(&direct_ptr).unwrap();
+        let mut next = SplitChainBarriers::new(cl);
+        assert!(!next.emit());
+        assert!(next.direct.is_none());
+    }
+    assert_eq!(direct.qi_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(*direct.calls.lock().unwrap(), want);
+    on_release(direct_ptr as usize);
     let unsup = Box::new(FakeCl7 {
         vt: AtomicUsize::new(vt_unsup.as_ptr() as usize),
         qi_calls: AtomicUsize::new(0),
@@ -670,8 +714,12 @@ fn native_barrier_cache_probes_qi_once_follows_vtable_swap_and_handles_tearoff_a
     let unsup_ptr = &*unsup as *const FakeCl7 as *mut c_void;
     unsafe {
         on_create(unsup_ptr, 0xE702, 0, D3D12_COMMAND_LIST_TYPE_DIRECT);
-        assert!(!emit_global_barrier(unsup_ptr, split_chain_inter_piece_barrier()));
-        assert!(!emit_global_barrier(unsup_ptr, split_chain_inter_piece_barrier()));
+        let cl = ID3D12GraphicsCommandList::from_raw_borrowed(&unsup_ptr).unwrap();
+        let mut chain = SplitChainBarriers::new(cl);
+        assert!(!chain.emit());
+        assert!(!chain.emit());
+        assert_eq!(chain.lookups, 2);
+        assert!(chain.direct.is_none());
     }
     assert_eq!(unsup.qi_calls.load(Ordering::Relaxed), 1);
     assert_eq!(
@@ -704,8 +752,12 @@ fn native_barrier_cache_probes_qi_once_follows_vtable_swap_and_handles_tearoff_a
     let tear_ptr = &*tear_parent as *const FakeCl7 as *mut c_void;
     unsafe {
         on_create(tear_ptr, 0xE703, 0, D3D12_COMMAND_LIST_TYPE_DIRECT);
-        assert!(emit_global_barrier(tear_ptr, split_chain_inter_piece_barrier()));
-        assert!(emit_global_barrier(tear_ptr, split_chain_inter_piece_barrier()));
+        let cl = ID3D12GraphicsCommandList::from_raw_borrowed(&tear_ptr).unwrap();
+        let mut chain = SplitChainBarriers::new(cl);
+        assert!(chain.emit());
+        assert!(chain.emit());
+        assert_eq!(chain.lookups, 2);
+        assert!(chain.direct.is_none());
     }
     assert_eq!(
         LISTS.with_if_present(tear_ptr as usize, |s| s.native_barrier_cache),
