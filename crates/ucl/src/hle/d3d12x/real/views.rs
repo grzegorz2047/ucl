@@ -2,6 +2,8 @@
 use super::*;
 
 pub(super) mod view_at;
+mod uav_delta;
+pub(in crate::hle::d3d12x) use uav_delta::trace_buffer_uav_clear;
 
 const TRACKED_SLOT_CAP: usize = super::super::console_heap::GLOBAL_MAX as usize / 2;
 const TRACKED_WORD_COUNT: usize = (TRACKED_SLOT_CAP + 63) / 64;
@@ -2818,7 +2820,15 @@ unsafe fn dev_create_uav_with_resolved(
             }
             f(this, std::ptr::null_mut(), std::ptr::null_mut(), &null_desc, at)
         } else {
-            f(this, pc_res, counter, desc, at)
+            // Offset only the native copy. Console V# below still takes the title's FirstElement.
+            let native = desc.as_ref().and_then(|v| {
+                if pc_res != res || res.is_null() || v.ViewDimension != D3D12_UAV_DIMENSION_BUFFER {
+                    return None;
+                }
+                let rd = rd_opt.as_ref().filter(|rd| rd.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)?;
+                uav_delta::native(v, res as usize, rd.Width, counter as usize, at)
+            });
+            f(this, pc_res, counter, native.as_ref().map_or(desc, |p| p as *const _), at)
         }
     };
     let Some(slot) = super::super::console_heap::slot(cpu) else { return pc_uav(cpu) };
