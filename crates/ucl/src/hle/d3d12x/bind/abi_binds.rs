@@ -304,6 +304,57 @@ pub(super) unsafe fn write_abi_io(io: &[u32], dst: *mut u8) {
     }
 }
 
+// A snapshot can outlive the lock that protected its arguments. Ownership of the
+// bytes passes through the return value; no borrow of State or TLS survives a call.
+thread_local! {
+    static ABI_SPARE: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+}
+const ABI_SPARE_LIMIT: usize = 1024;
+
+pub(super) struct AbiBytes(Vec<u8>);
+impl AbiBytes {
+    #[inline]
+    fn copy(src: &[u8]) -> Self {
+        if src.is_empty() || src.len() > ABI_SPARE_LIMIT {
+            return Self(src.to_vec());
+        }
+        let mut v = ABI_SPARE.try_with(|s| s.take()).unwrap_or_default();
+        v.clear();
+        v.extend_from_slice(src);
+        Self(v)
+    }
+}
+impl std::ops::Deref for AbiBytes {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+impl Drop for AbiBytes {
+    #[inline]
+    fn drop(&mut self) {
+        if self.0.capacity() != 0 && self.0.capacity() <= ABI_SPARE_LIMIT {
+            let _ = ABI_SPARE.try_with(|s| {
+                let mut old = s.take();
+                if self.0.capacity() > old.capacity() {
+                    std::mem::swap(&mut self.0, &mut old);
+                }
+                s.set(old);
+            });
+        }
+    }
+}
+
+#[inline]
+fn take_abi_args(state: &State, gfx: bool) -> (Option<Arc<Layout>>, AbiBytes) {
+    if gfx {
+        (state.layout_gfx.clone(), AbiBytes::copy(&state.args_gfx))
+    } else {
+        (state.layout.clone(), AbiBytes::copy(&state.args))
+    }
+}
+
 /// Result of preparing one ABI bind while holding `BindEntry::state`.
 pub(super) struct LockedAbiPrep {
     pub(super) io_at: usize,
@@ -312,7 +363,7 @@ pub(super) struct LockedAbiPrep {
     pub(super) note_shared_view_use: bool,
     pub(super) bind_pso: bool,
     pub(super) root_plan: AbiRootBindPlan,
-    pub(super) diag: Option<(Option<Arc<Layout>>, Vec<u8>)>,
+    pub(super) diag: Option<(Option<Arc<Layout>>, AbiBytes)>,
     pub(super) wanted_uavs: SmallRootViews<8>,
 }
 
@@ -589,13 +640,7 @@ pub(super) unsafe fn prepare_abi_bind_mode_locked(
         out_views,
         &mut wanted_uavs,
     );
-    let diag = (check_va || any_superseded).then(|| {
-        if gfx {
-            (s.layout_gfx.clone(), s.args_gfx.clone())
-        } else {
-            (s.layout.clone(), s.args.clone())
-        }
-    });
+    let diag = (check_va || any_superseded).then(|| take_abi_args(s, gfx));
     let cache = if gfx { &mut s.pc_root_gfx } else { &mut s.pc_root_compute };
     let root_plan = AbiRootBindPlan::plan_and_update(cache, rs_raw, win_vas);
     let note_shared_view_use = shared_view_bound
@@ -803,7 +848,7 @@ pub(super) unsafe fn prepare_direct_mesh_stage(
         io_at: usize,
         res_at: usize,
         note_shared_view_use: bool,
-        diag: Option<(Option<Arc<Layout>>, Vec<u8>)>,
+        diag: Option<(Option<Arc<Layout>>, AbiBytes)>,
         wanted_uavs: SmallRootViews<8>,
     }
 
@@ -864,7 +909,7 @@ pub(super) unsafe fn prepare_direct_mesh_stage(
             out_views,
             &mut wanted_uavs,
         );
-        let diag = (check_va || any_superseded).then(|| (s.layout_gfx.clone(), s.args_gfx.clone()));
+        let diag = (check_va || any_superseded).then(|| take_abi_args(s, true));
         let note_shared_view_use = shared_view_bound
             && !s.shared_view_noted
             && super::super::vram::srv_tracking_enabled();
@@ -1705,3 +1750,6 @@ mod abi_io_tests {
         }
     }
 }
+
+#[cfg(all(test, feature = "t-d3d12x-bind-pso"))]
+mod measure_abi;
