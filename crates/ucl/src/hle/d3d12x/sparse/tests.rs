@@ -912,3 +912,41 @@ fn ready_snapshot_for(queues: Vec<ID3D12CommandQueue>) -> TestSnapshotFn {
         retiring: Vec::new(),
     })))
 }
+
+#[test]
+fn sparse_w10_v1_proactive_direct_l0_and_pressure_drain_floor() {
+    assert_eq!(SPARSE_DRAIN_FREE_PCT_DEFAULT, 75);
+    assert_eq!(SPARSE_DRAIN_FREE_PCT_PRESSURE, 40);
+    assert_eq!(effective_sparse_drain_free_pct(None, false), 75);
+    assert_eq!(effective_sparse_drain_free_pct(None, true), 40);
+    assert_eq!(effective_sparse_drain_free_pct(Some(60), true), 60);
+    assert_eq!(effective_sparse_drain_free_pct(Some(60), false), 60);
+    assert_eq!(parse_sparse_drain_free_pct_override(None), None);
+    assert_eq!(parse_sparse_drain_free_pct_override(Some("0")), None);
+    assert_eq!(parse_sparse_drain_free_pct_override(Some("bad")), None);
+    assert_eq!(parse_sparse_drain_free_pct_override(Some("55")), Some(55));
+    assert_eq!(parse_sparse_drain_free_pct_override(Some("120")), Some(99));
+
+    const TWO_GIB: u64 = 2 << 30;
+    let mut headroom_calls = 0usize;
+    let mut check = |wait, on, asked, pressure, usage, pinned, allow| {
+        let before = headroom_calls;
+        let got = should_try_direct_l0_mirror(wait, on, asked, pressure, usage, pinned, || {
+            headroom_calls += 1;
+            allow
+        });
+        (got, headroom_calls - before)
+    };
+
+    // Every cheap rejection must short-circuit without calling `host_headroom_ok`.
+    assert_eq!(check(false, true, true, false, Some(TWO_GIB - 1), false, true), (false, 0));
+    assert_eq!(check(true, true, true, true, Some(TWO_GIB), false, true), (false, 0));
+    assert_eq!(check(false, false, true, true, Some(TWO_GIB), false, true), (false, 0));
+    assert_eq!(check(false, true, false, true, Some(TWO_GIB), false, true), (false, 0));
+    assert_eq!(check(false, true, true, true, Some(TWO_GIB), true, true), (false, 0));
+
+    // Only eligible candidates invoke `host_headroom_ok` exactly once.
+    assert_eq!(check(false, true, true, false, Some(TWO_GIB), false, true), (true, 1));
+    assert_eq!(check(false, true, true, true, None, false, true), (true, 1));
+    assert_eq!(check(false, true, true, true, Some(TWO_GIB), false, false), (false, 1));
+}
