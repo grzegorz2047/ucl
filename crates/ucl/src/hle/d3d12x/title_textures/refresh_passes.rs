@@ -91,6 +91,11 @@ thread_local! {
     static NAMES_BUF: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+#[inline]
+pub(super) const fn should_note_dirty_regions(deep_stats: bool) -> bool {
+    deep_stats
+}
+
 /// Diagnostic: where the written pages of the looks are, in 64 MiB pieces. The 12 with the most
 /// pages are logged every 4096 looks, each with its UMA window and that window's kind.
 fn note_dirty_regions(u: &crate::gpu::uma::Uma) {
@@ -287,7 +292,9 @@ unsafe fn refresh_parts(
     });
     if look {
         super::super::sparse::note_watch(watch_t0.elapsed(), dirty_len);
-        note_dirty_regions(u);
+        if should_note_dirty_regions(super::super::write_watch_stats::deep()) {
+            note_dirty_regions(u);
+        }
         if dirty_len > 0 {
             if let Some(k) = (0..u.shader_windows()).find(|&k| u.is_committed_window(k)) {
                 let (base, size) = u.window(k);

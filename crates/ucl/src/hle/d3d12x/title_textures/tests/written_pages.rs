@@ -1365,3 +1365,9 @@ fn cold_consumer_scan_catches_expired_pages_without_walk_and_leaves_clean_blocks
         VirtualFree(raw_base as *mut c_void, 0, MEM_RELEASE);
     }
 }
+
+#[test]
+fn dirty_regions_diagnostic_is_gated_behind_deep_stats() {
+    assert!(!should_note_dirty_regions(false));
+    assert!(should_note_dirty_regions(true));
+}
