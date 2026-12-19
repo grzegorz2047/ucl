@@ -3096,6 +3096,7 @@ struct Presenter {
     compile_overlay: Option<compile_overlay::CompileOverlay>,
     dumps: Vec<FrameDump>,
     disabled: bool,
+    allow_tearing: bool,
     value: u64,
     event: HANDLE,
     last: Instant,
@@ -3157,11 +3158,70 @@ unsafe fn new_presenter(queue: usize) -> Option<Presenter> {
         alloc, spare_alloc, ring: PresentRing::new(actual_slots),
         slot_sources: vec![Vec::new(); actual_slots], slot_dumps: (0..actual_slots).map(|_| Vec::new()).collect(),
         list, fence,
-        copy_sources: Vec::new(), compositor: None, compile_overlay: None, dumps: Vec::new(), disabled: false, value: 0, event,
+        copy_sources: Vec::new(), compositor: None, compile_overlay: None, dumps: Vec::new(), disabled: false, allow_tearing: false, value: 0, event,
         last: Instant::now() - Duration::from_secs(1),
         last_overlay_refresh: None,
         last_frame_copy: None,
     })
+}
+
+fn parse_present_allow_tearing(val: Option<&str>) -> bool {
+    let Some(v) = val else { return true; };
+    let trimmed = v.trim();
+    !(trimmed == "0" || trimmed.eq_ignore_ascii_case("false") || trimmed.eq_ignore_ascii_case("off"))
+}
+
+fn present_allow_tearing_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        parse_present_allow_tearing(std::env::var("UCL_PRESENT_ALLOW_TEARING").ok().as_deref())
+    })
+}
+
+fn swapchain_flags_for(allow_tearing: bool) -> DXGI_SWAP_CHAIN_FLAG {
+    if allow_tearing {
+        DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
+    } else {
+        DXGI_SWAP_CHAIN_FLAG(0)
+    }
+}
+
+fn present_flags_for(allow_tearing: bool) -> DXGI_PRESENT {
+    if allow_tearing {
+        DXGI_PRESENT_ALLOW_TEARING
+    } else {
+        DXGI_PRESENT(0)
+    }
+}
+
+unsafe fn query_factory_allow_tearing(factory: &IDXGIFactory2) -> bool {
+    if !present_allow_tearing_enabled() {
+        return false;
+    }
+    let Ok(f5) = factory.cast::<IDXGIFactory5>() else {
+        return false;
+    };
+    let mut supported: u32 = 0;
+    f5.CheckFeatureSupport(
+        DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+        (&mut supported as *mut u32).cast::<c_void>(),
+        std::mem::size_of::<u32>() as u32,
+    )
+    .is_ok()
+        && supported != 0
+}
+
+pub(super) unsafe fn swapchain_allows_tearing(sc: &IDXGISwapChain3) -> bool {
+    sc.GetDesc1()
+        .is_ok_and(|d| (d.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32) != 0)
+}
+
+pub(super) unsafe fn present_swapchain(sc: &IDXGISwapChain3, allow_tearing: bool) -> windows::core::Result<()> {
+    let hr = sc.Present(0, present_flags_for(allow_tearing));
+    if allow_tearing && hr == DXGI_ERROR_INVALID_CALL {
+        return sc.Present(0, DXGI_PRESENT(0)).ok();
+    }
+    hr.ok()
 }
 
 unsafe fn ensure_swapchain(p: &mut Presenter, hwnd: HWND, w: u32, h: u32, fmt: DXGI_FORMAT) -> bool {
@@ -3178,12 +3238,12 @@ unsafe fn ensure_swapchain(p: &mut Presenter, hwnd: HWND, w: u32, h: u32, fmt: D
             }
             mark_pipe_drained(p);
         }
-        if super::title_textures::own_work(|| sc.ResizeBuffers(SWAP_BUFFERS, w, h, fmt, DXGI_SWAP_CHAIN_FLAG(0))).is_ok() {
+        if super::title_textures::own_work(|| sc.ResizeBuffers(SWAP_BUFFERS, w, h, fmt, swapchain_flags_for(p.allow_tearing))).is_ok() {
             p.w = w;
             p.h = h;
             p.fmt = fmt;
             p.last_frame_copy = None;
-            crate::xlog_info!("present: swap chain {w}x{h} {:?}", fmt);
+            crate::xlog_info!("present: swap chain {w}x{h} {:?} (allow_tearing={})", fmt, p.allow_tearing);
             return true;
         }
         return false;
@@ -3191,7 +3251,8 @@ unsafe fn ensure_swapchain(p: &mut Presenter, hwnd: HWND, w: u32, h: u32, fmt: D
     let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory2>(DXGI_CREATE_FACTORY_FLAGS(0)) else { return false };
     let qraw = p.queue as *mut c_void;
     let Some(queue) = ID3D12CommandQueue::from_raw_borrowed(&qraw) else { return false };
-    let desc = DXGI_SWAP_CHAIN_DESC1 {
+    let mut allow_tearing = query_factory_allow_tearing(&factory);
+    let mut desc = DXGI_SWAP_CHAIN_DESC1 {
         Width: w,
         Height: h,
         Format: fmt,
@@ -3201,20 +3262,35 @@ unsafe fn ensure_swapchain(p: &mut Presenter, hwnd: HWND, w: u32, h: u32, fmt: D
         Scaling: DXGI_SCALING_STRETCH,
         SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
         AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+        Flags: swapchain_flags_for(allow_tearing).0 as u32,
         ..Default::default()
     };
     SWAPCHAIN_ACTIVE.store(true, Ordering::Release);
-    match super::title_textures::own_work(|| factory.CreateSwapChainForHwnd(queue, hwnd, &desc, None, None)) {
+    let created = match super::title_textures::own_work(|| factory.CreateSwapChainForHwnd(queue, hwnd, &desc, None, None)) {
+        Ok(sc1) => Ok(sc1),
+        Err(first_err) if allow_tearing => {
+            desc.Flags = 0;
+            allow_tearing = false;
+            let retry = super::title_textures::own_work(|| factory.CreateSwapChainForHwnd(queue, hwnd, &desc, None, None));
+            if retry.is_ok() {
+                crate::xlog_warn!("present: CreateSwapChainForHwnd with ALLOW_TEARING failed ({first_err}); falling back to Flags=0");
+            }
+            retry
+        }
+        Err(e) => Err(e),
+    };
+    match created {
         Ok(sc1) => {
             let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
             p.sc = sc1.cast::<IDXGISwapChain3>().ok();
             if p.sc.is_none() {
                 SWAPCHAIN_ACTIVE.store(false, Ordering::Release);
             }
+            p.allow_tearing = allow_tearing;
             p.w = w;
             p.h = h;
             p.fmt = fmt;
-            crate::xlog_info!("present: swap chain {w}x{h} {:?} – the game image will appear in the UCL window", fmt);
+            crate::xlog_info!("present: swap chain {w}x{h} {:?} (allow_tearing={allow_tearing}) – the game image will appear in the UCL window", fmt);
             crate::xlog_info!("present: swap chain window {:#x}", hwnd.0 as usize);
             p.sc.is_some()
         }
@@ -3793,6 +3869,7 @@ unsafe fn present_now(
         super::targets::submitted();
     }
     let dev = p.dev.clone();
+    let allow_tearing = p.allow_tearing;
     let dump_wait = (!p.dumps.is_empty()).then(|| (p.fence.clone(), p.value, p.event));
     // Capture the signaled `(fence, value)` BEFORE releasing `PRESENTER` so `Presented` always
     // carries the exact fence submitted for this frame (never attaching an unsignalled fence on
@@ -3817,7 +3894,7 @@ unsafe fn present_now(
         // Run DXGI `Present` under `own_work` so internal `queue->ExecuteCommandLists` calls made
         // by `dxgi.dll` take the native fast-path instead of re-entering the title submission
         // pipeline (`present_reentry` / dirty-page refresh / resubmit waits).
-        super::title_textures::own_work(|| sc.Present(0, DXGI_PRESENT(0)).ok())
+        super::title_textures::own_work(|| present_swapchain(&sc, allow_tearing))
     };
     // Immediate `sc.Present` has returned (or was handed off to `DeferredOp::Present`, making this
     // drop a no-op): drop `present_in_flight` now so any late-attached tokens flip immediately
@@ -4063,8 +4140,9 @@ unsafe fn present_overlay_refresh() {
         ov.commit_upload();
     }
     let dev = p.dev.clone();
+    let allow_tearing = p.allow_tearing;
     drop(guard);
-    if let Err(e) = super::title_textures::own_work(|| sc.Present(0, DXGI_PRESENT(0)).ok()) {
+    if let Err(e) = super::title_textures::own_work(|| present_swapchain(&sc, allow_tearing)) {
         let e = fence::api_error(&dev, "Present", e);
         if matches!(&e, FenceError::Removed(_)) {
             if let Some(p) = PRESENTER.lock().unwrap().as_mut() {
@@ -4518,6 +4596,24 @@ mod fastpath_tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
     use std::sync::Arc;
+
+    #[test]
+    fn parse_present_allow_tearing_defaults_on_and_accepts_opt_out() {
+        for on in [None, Some(""), Some("1"), Some(" 1 "), Some("true"), Some("on")] {
+            assert!(parse_present_allow_tearing(on), "expected tearing enabled for {on:?}");
+        }
+        for off in [Some("0"), Some(" 0 "), Some("false"), Some("FALSE"), Some("off"), Some("OFF")] {
+            assert!(!parse_present_allow_tearing(off), "expected tearing disabled for {off:?}");
+        }
+    }
+
+    #[test]
+    fn swapchain_and_present_flags_match_allow_tearing() {
+        assert_eq!(swapchain_flags_for(false), DXGI_SWAP_CHAIN_FLAG(0));
+        assert_eq!(swapchain_flags_for(true), DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING);
+        assert_eq!(present_flags_for(false), DXGI_PRESENT(0));
+        assert_eq!(present_flags_for(true), DXGI_PRESENT_ALLOW_TEARING);
+    }
 
     #[test]
     fn last_frame_copy_policy_skips_idle_and_captures_active_overlay_or_stall() {

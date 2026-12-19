@@ -188,7 +188,7 @@ fn legacy_warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, std:
             "UCL_PREPARE_HISTORY_PRESENT" | "UCL_PREPARE_HISTORY_SECONDS" |
             "UCL_PREPARE_GRAPHICS" | "UCL_PREPARE_ALL_LIVE" | "UCL_RUN_SECONDS" | "UCL_PRESS_AT" |
             "UCL_PRESS_AFTER_POLL" | "UCL_ACTIVITY" | "UCL_SKIP_BINK" | "UCL_FRAME_DUMP" |
-            "UCL_FRAME_DUMP_FULL" | "UCL_GPU_CULPRIT" | "UCL_DSTORAGE_LATE_PAGE_MS" | "UCL_DISPATCH_TILE_AXIS" |
+            "UCL_FRAME_DUMP_FULL" | "UCL_PRESENT_ALLOW_TEARING" | "UCL_GPU_CULPRIT" | "UCL_DSTORAGE_LATE_PAGE_MS" | "UCL_DISPATCH_TILE_AXIS" |
             // how long binds wait and how many huge builds run at once, which builds keep a file,
             // the sync watchdogs, dumps, DRED, the network, thread dumps, placement retirement
             // and its log
@@ -215,6 +215,22 @@ fn driver_blob_reclaim_is_cache_neutral() {
         let mut settings = vec![(std::ffi::OsString::from("UCL_DIRECT_DXIL"), std::ffi::OsString::from("1"))];
         if let Some(value) = v {
             settings.push(("UCL_DRIVER_BLOBS_RECLAIM".into(), value.into()));
+        }
+        settings
+    };
+    for mode in ["0", "1"] {
+        assert_eq!(warm_settings(vars(None)), warm_settings(vars(Some(mode))));
+        assert_eq!(legacy_warm_settings(vars(None)), legacy_warm_settings(vars(Some(mode))));
+    }
+}
+
+#[cfg(all(test, any(feature = "t-d3d12x-misc", feature = "t-core-host")))]
+#[test]
+fn present_allow_tearing_is_cache_neutral() {
+    let vars = |v: Option<&str>| {
+        let mut settings = vec![(std::ffi::OsString::from("UCL_DIRECT_DXIL"), std::ffi::OsString::from("1"))];
+        if let Some(value) = v {
+            settings.push(("UCL_PRESENT_ALLOW_TEARING".into(), value.into()));
         }
         settings
     };
