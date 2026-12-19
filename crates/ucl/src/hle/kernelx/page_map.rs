@@ -1792,6 +1792,19 @@ unsafe fn find_scatter_pending_conflict(
 }
 
 pub unsafe extern "system" fn MapTitlePhysicalPages(va: *mut c_void, n: usize, _t: u32, _p: u32, arr: *mut usize) -> *mut c_void {
+    // Cleanup, tracing and dropping the page vectors can change the thread's
+    // last error. Publish the mapping failure only after all of them have run.
+    page_map_ptr(map_title_pages(va, n, arr))
+}
+
+unsafe fn page_map_ptr(result: Result<*mut c_void, u32>) -> *mut c_void {
+    result.unwrap_or_else(|error| {
+        fnd::SetLastError(error);
+        std::ptr::null_mut()
+    })
+}
+
+unsafe fn map_title_pages(va: *mut c_void, n: usize, arr: *mut usize) -> Result<*mut c_void, u32> {
     let _cost = super::super::api_cost::time(super::super::api_cost::Call::PhysicalPages);
     let _phys_span = crate::hle::d3d12x::barrier_stats::title_other_span(
         crate::hle::d3d12x::barrier_stats::TitleOtherPart::Phys,
@@ -1842,7 +1855,7 @@ pub unsafe extern "system" fn MapTitlePhysicalPages(va: *mut c_void, n: usize, _
     if n > 512 {
         let error = fnd::GetLastError();
         home_trace::observe(
-            false, arr.is_null(), n, defer.os_decommit.len(), defer.sparse.len(), early, tail, !r.is_null(),
+            false, arr.is_null(), n, defer.os_decommit.len(), defer.sparse.len(), early, tail, r.is_ok(),
             t1.duration_since(t0).as_micros(), t2.duration_since(t1).as_micros(),
         );
         fnd::SetLastError(error);
@@ -1865,7 +1878,7 @@ unsafe fn map_pages_with(
     external_no_defer: Option<&std::collections::HashSet<usize>>,
     external_move_old_blocked: Option<&std::collections::HashSet<usize>>,
     pre_single_state: Option<(usize, bool, bool)>,
-) -> *mut c_void {
+) -> Result<*mut c_void, u32> {
     let mut local_sparse = DeferredSparseOps::default();
     let has_outer_sparse = deferred_sparse.is_some();
     let ops: &mut DeferredSparseOps = match deferred_sparse {
@@ -1874,8 +1887,7 @@ unsafe fn map_pages_with(
     };
     note_mapping_range(va as usize, n.saturating_mul(PHYS_PAGE));
     if crate::gpu::uma::get().is_none() || n == 0 || (va.is_null() && arr.is_null()) {
-        fnd::SetLastError(fnd::ERROR_INVALID_PARAMETER);
-        return std::ptr::null_mut();
+        return Err(fnd::ERROR_INVALID_PARAMETER);
     }
     // pages in a GPU view (a view window) are plain pages there, as before the views had windows
     // (`contains` and `is_sparse` are false there: no sparse commit), which the GPU does not see
@@ -1897,8 +1909,7 @@ unsafe fn map_pages_with(
                 out.push(None);
             } else {
                 let Some(h) = blocks.as_deref().and_then(|b| page_home_cached(b, &mut last_block, p)) else {
-                    fnd::SetLastError(fnd::ERROR_INVALID_PARAMETER);
-                    return std::ptr::null_mut();
+                    return Err(fnd::ERROR_INVALID_PARAMETER);
                 };
                 out.push(Some(h));
             }
@@ -1914,8 +1925,7 @@ unsafe fn map_pages_with(
             crate::xlog_warn!(
                 "MapTitlePhysicalPages(NULL, {n}): pages do not form one contiguous home range – returning ERROR_NOT_SUPPORTED"
             );
-            fnd::SetLastError(fnd::ERROR_NOT_SUPPORTED); // scattered or non-contiguous homes need an address
-            return std::ptr::null_mut();
+            return Err(fnd::ERROR_NOT_SUPPORTED); // scattered or non-contiguous homes need an address
         };
         // Evict any foreign page currently recorded in `away.at` inside `[home, home + n * PHYS_PAGE)`
         // before computing aliases/copy-backs and committing homes, so its bytes return to its own
@@ -1969,8 +1979,7 @@ unsafe fn map_pages_with(
             if !has_outer_sparse {
                 ops.flush();
             }
-            fnd::SetLastError(fnd::ERROR_NOT_ENOUGH_MEMORY);
-            return std::ptr::null_mut();
+            return Err(fnd::ERROR_NOT_ENOUGH_MEMORY);
         }
         if in_sparse_home {
             away.add_own_home_tiles(home, home_end);
@@ -1999,12 +2008,11 @@ unsafe fn map_pages_with(
         if !has_outer_sparse {
             ops.flush();
         }
-        return home as *mut c_void;
+        return Ok(home as *mut c_void);
     }
     let base = va as usize;
     if !base.is_multiple_of(PHYS_PAGE) {
-        fnd::SetLastError(fnd::ERROR_INVALID_PARAMETER);
-        return std::ptr::null_mut();
+        return Err(fnd::ERROR_INVALID_PARAMETER);
     }
     let in_uma = |a: usize| crate::gpu::uma::get().is_some_and(|u| u.is_committed(a));
     // For multi-page mappings, pre-commit contiguous runs of homes for pages about to be unmapped
@@ -2205,8 +2213,7 @@ unsafe fn map_pages_with(
                     if used_homes_ahead {
                         away.gone.extend(away.ready.drain());
                     }
-                    fnd::SetLastError(fnd::ERROR_INVALID_ADDRESS);
-                    return std::ptr::null_mut();
+                    return Err(fnd::ERROR_INVALID_ADDRESS);
                 }
             }
         }
@@ -2271,8 +2278,7 @@ unsafe fn map_pages_with(
                     if used_homes_ahead {
                         away.gone.extend(away.ready.drain());
                     }
-                    fnd::SetLastError(fnd::ERROR_INVALID_ADDRESS);
-                    return std::ptr::null_mut();
+                    return Err(fnd::ERROR_INVALID_ADDRESS);
                 }
             }
             lazy::unmark_sparse(at, PHYS_PAGE);
@@ -2348,7 +2354,7 @@ unsafe fn map_pages_with(
     if used_homes_ahead {
         away.gone.extend(away.ready.drain());
     }
-    va
+    Ok(va)
 }
 
 /// Reusable thread-local scratch buffers for `XMemMapPhysicalPagesScatter` (`n > 1`), avoiding 9
@@ -2467,7 +2473,7 @@ pub unsafe extern "system" fn XMemMapPhysicalPagesScatter(addresses: *const *mut
                 let mut none = 0usize;
                 let page = if pages.is_null() { &mut none as *mut usize } else { pages.add(i) as *mut usize };
                 let step_defer = if away.reclaim.rounds == 0 { Some(&mut defer) } else { None };
-                !map_pages_with(&mut away, *addresses.add(i), 1, page, step_defer, Some(&mut sparse_ops), None, None, None).is_null()
+                !page_map_ptr(map_pages_with(&mut away, *addresses.add(i), 1, page, step_defer, Some(&mut sparse_ops), None, None, None)).is_null()
             });
         } else {
             ok = with_scatter_scratch(n, !pages.is_null(), |s| {
@@ -2549,7 +2555,7 @@ pub unsafe extern "system" fn XMemMapPhysicalPagesScatter(addresses: *const *mut
                     };
                     let prev_gone_len = away.gone.len();
                     let step_defer = if away.reclaim.rounds == 0 { Some(&mut defer) } else { None };
-                    if map_pages_with(
+                    if page_map_ptr(map_pages_with(
                         &mut away,
                         raw_at,
                         1,
@@ -2559,7 +2565,7 @@ pub unsafe extern "system" fn XMemMapPhysicalPagesScatter(addresses: *const *mut
                         Some(&s.no_defer),
                         Some(&s.move_old_blocked),
                         pre_state,
-                    )
+                    ))
                     .is_null()
                     {
                         all_ok = false;
@@ -2668,7 +2674,7 @@ pub(crate) unsafe fn test_scatter_with_hook(
         let changing = changing_pages(&away, (0..addrs.len()).map(|i| (addrs[i] as usize, 1, pages[i] as usize)));
         ok = (0..addrs.len()).all(|i| {
             let mut p = pages[i] as usize;
-            let ok = !map_pages_with(&mut away, addrs[i], 1, &mut p, None, None, None, None, None).is_null();
+            let ok = !page_map_ptr(map_pages_with(&mut away, addrs[i], 1, &mut p, None, None, None, None, None)).is_null();
             after_each(i);
             ok
         });
