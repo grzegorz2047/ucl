@@ -2176,7 +2176,7 @@ fn target_pool_50pct_slack_compaction_and_single_heap_fit_preference() {
     //    under SLACK_OVER_CAP (25%, <= 48 live tiles/heap).
     let pool_pages = 64u32;
     let mut pool = TilePool::with_coarse_reserve(0);
-    for h in 0..4u32 {
+    for h in 0..6u32 {
         pool.add_heap_at(h, pool_pages, true);
     }
     let take_n = |pool: &mut TilePool, h: usize, n: usize| {
@@ -2189,6 +2189,8 @@ fn target_pool_50pct_slack_compaction_and_single_heap_fit_preference() {
     take_n(&mut pool, 1, 48); // Heap 1: 16 free / 48 live (25.0% free -> eligible at exact 25%/48 boundary)
     take_n(&mut pool, 2, 49); // Heap 2: 15 free / 49 live (23.4% free -> denser destination, not draining)
     take_n(&mut pool, 3, 24); // Heap 3: 40 free / 24 live (62.5% free -> eligible first, fewest live tiles)
+    take_n(&mut pool, 4, 49); // Heap 4: 15 free / 49 live (23.4% free -> denser destination)
+    take_n(&mut pool, 5, 49); // Heap 5: 15 free / 49 live (23.4% free -> denser destination; total denser free = 59 >= 48)
 
     assert!(
         pool.draining_compaction_candidates_with_policy(pool_pages, base_pol).is_empty(),
