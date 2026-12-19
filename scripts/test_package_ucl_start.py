@@ -32,7 +32,7 @@ class PackageUclStartTests(unittest.TestCase):
             )
             self.assertTrue(zip_path.is_file())
             self.assertTrue(sha_path.is_file())
-            self.assertEqual(pkg.read_crate_version(pkg.REPO_ROOT), "0.1.0")
+            self.assertEqual(pkg.read_crate_version(pkg.REPO_ROOT), "0.2.0")
 
             # Extract gpu-list.exe and confirm it executes cleanly on Windows (even without hardware GPU, rc 0 or 2).
             if os.name == "nt":

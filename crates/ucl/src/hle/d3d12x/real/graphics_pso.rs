@@ -382,8 +382,11 @@ fn unwrap_embedded_dxil_stages(stages: [Option<&[u8]>; 5]) -> Option<[Option<Vec
     any_unwrapped.then_some(unwrapped)
 }
 
-/// If every console shader stage in `desc` carries embedded real DXIL bitcode (Xbox One XDAT),
-/// unwrap them into clean PC DXIL containers and build the graphics PSO natively on PC D3D12.
+/// If running an Xbox One (`d3d12_x.dll`) title and every console shader stage in `desc` carries
+/// embedded real DXIL bitcode (Xbox One XDAT), unwrap them into clean PC DXIL containers and build
+/// the graphics PSO natively on PC D3D12. Strictly bypassed for Xbox Series X|S (`d3d12_xs.dll`)
+/// titles, which must always run on the RDNA2 translation path even if their containers carry
+/// embedded DXIL alongside RDNA2 FSSM.
 unsafe fn try_embedded_dxil_graphics_pso(
     this: *mut c_void,
     f: PsoFn,
@@ -391,6 +394,9 @@ unsafe fn try_embedded_dxil_graphics_pso(
     riid: *const GUID,
     ppv: *mut *mut c_void,
 ) -> Option<HRESULT> {
+    if !crate::hle::xg::is_xbox_one_mode() {
+        return None;
+    }
     if desc.is_null() || !crate::gpu::shader::readable(desc as usize, std::mem::size_of::<D3D12_GRAPHICS_PIPELINE_STATE_DESC>()) {
         return None;
     }
@@ -507,5 +513,27 @@ mod embedded_dxil_pso_tests {
         assert!(!crate::gpu::xbox::is_xbox(out[0].as_ref().unwrap()));
         assert!(!crate::gpu::xbox::is_xbox(out[1].as_ref().unwrap()));
         assert!(!embedded_dxil_active());
+
+        // When Xbox One mode is off (XSX d3d12_xs.dll), try_embedded_dxil_graphics_pso must
+        // immediately bypass even before inspecting the PSO desc.
+        assert!(!crate::hle::xg::is_xbox_one_mode());
+        let noop_fn: PsoFn = {
+            unsafe extern "system" fn dummy(_: *mut c_void, _: *const c_void, _: *const GUID, _: *mut *mut c_void) -> HRESULT {
+                unreachable!("must not be called when Xbox One mode is inactive")
+            }
+            dummy
+        };
+        unsafe {
+            assert!(
+                try_embedded_dxil_graphics_pso(
+                    std::ptr::null_mut(),
+                    noop_fn,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                )
+                .is_none()
+            );
+        }
     }
 }
