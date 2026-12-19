@@ -185,6 +185,7 @@ fn legacy_warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, std:
             "UCL_DXC_THREADS" | "UCL_PIPELINE_THREADS" | "UCL_PREPARE_WORKERS" | "UCL_PREPARE_OUTER_WORKERS" | "UCL_PIPELINE_LIBRARY_OUT" | "UCL_PREPARE" |
             "UCL_LOCAL_PIPELINE_LIBRARY" | "UCL_LOCAL_PIPELINE_LIBRARY_MB" |
             "UCL_HUGE_PSO_CONCURRENCY" | "UCL_PSO_AHEAD" | "UCL_PSO_PRELOAD" |
+            "UCL_SPARSE_SCAN_MASK" |
             "UCL_PREPARE_HISTORY_PRESENT" | "UCL_PREPARE_HISTORY_SECONDS" |
             "UCL_PREPARE_GRAPHICS" | "UCL_PREPARE_ALL_LIVE" | "UCL_RUN_SECONDS" | "UCL_PRESS_AT" |
             "UCL_PRESS_AFTER_POLL" | "UCL_ACTIVITY" | "UCL_SKIP_BINK" | "UCL_FRAME_DUMP" |
@@ -194,6 +195,7 @@ fn legacy_warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, std:
             // and its log
             "UCL_PSO_WAIT_MS" | "UCL_GFX_PSO_WAIT_MS" | "UCL_DRIVER_BLOBS_RECLAIM" |
             "UCL_DRIVER_BLOBS_DISK_MB" | "UCL_FRAME_DUMP_PACKED" |
+            "UCL_STAGE_SLICES_KIB" |
             "UCL_HUGE_PSO_WANTED_CONCURRENCY" | "UCL_PSO_DISK_CACHE_MIN_MS" | "UCL_PSO_DISK_CACHE_COMPUTE_MIN_MS" | "UCL_PREPARE_CACHE_ONLY" |
             "UCL_PREPARE_STRICT" | "UCL_PREPARE_GFX_CHUNK" | "UCL_PREPARE_COMPUTE_CHUNKS" |
             "UCL_GPU_WAIT_TIMEOUT_MS" | "UCL_WAIT_TIMEOUT_MS" | "UCL_DUMP_TARGETS" | "UCL_DUMP_AFTER_S" |
@@ -221,6 +223,24 @@ fn driver_blob_reclaim_is_cache_neutral() {
     for mode in ["0", "1"] {
         assert_eq!(warm_settings(vars(None)), warm_settings(vars(Some(mode))));
         assert_eq!(legacy_warm_settings(vars(None)), legacy_warm_settings(vars(Some(mode))));
+    }
+}
+
+#[cfg(all(test, any(feature = "t-d3d12x-sparse", feature = "t-core-host")))]
+#[test]
+fn stage_slices_preserves_both_warm_keys() {
+    let base = vec![(
+        std::ffi::OsString::from("UCL_DIRECT_DXIL"),
+        std::ffi::OsString::from("1"),
+    )];
+    for value in ["0", "512", "1024", "2048"] {
+        let mut settings = base.clone();
+        settings.push(("UCL_STAGE_SLICES_KIB".into(), value.into()));
+        assert_eq!(warm_settings(base.clone()), warm_settings(settings.clone()));
+        assert_eq!(
+            legacy_warm_settings(base.clone()),
+            legacy_warm_settings(settings)
+        );
     }
 }
 
@@ -559,6 +579,24 @@ mod tests {
         assert_eq!(on_1_ws, on_1, "UCL_STREAM_DYNAMIC_DEPTH_BIAS=\" 1 \" must normalize to =1");
         assert_eq!(on_true, on_1, "UCL_STREAM_DYNAMIC_DEPTH_BIAS=true must normalize to =1");
         assert_eq!(on_upper, on_1, "UCL_STREAM_DYNAMIC_DEPTH_BIAS=TRUE must normalize to =1");
+    }
+}
+
+#[cfg(all(test, any(feature = "t-d3d12x-sparse", feature = "t-core-host")))]
+#[test]
+fn scan_mask_preserves_both_warm_keys() {
+    let base = vec![(
+        std::ffi::OsString::from("UCL_DIRECT_DXIL"),
+        std::ffi::OsString::from("1"),
+    )];
+    for value in ["0", "1"] {
+        let mut settings = base.clone();
+        settings.push(("UCL_SPARSE_SCAN_MASK".into(), value.into()));
+        assert_eq!(warm_settings(base.clone()), warm_settings(settings.clone()));
+        assert_eq!(
+            legacy_warm_settings(base.clone()),
+            legacy_warm_settings(settings)
+        );
     }
 }
 

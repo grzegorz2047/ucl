@@ -872,6 +872,22 @@ unsafe fn scan_page_chunks_avx2_with<E: ChunkEmit>(
     chunk_hi: usize,
     out: &mut E,
 ) {
+    let hc = Avx2HashConsts::new();
+    scan_page_chunks_avx2_with_consts(&hc, page, pg, slot, chunk_lo, chunk_hi, out);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn scan_page_chunks_avx2_with_consts<E: ChunkEmit>(
+    hc: &Avx2HashConsts,
+    page: &[u8],
+    pg: usize,
+    slot: &Option<Box<[u64; CHUNKS]>>,
+    chunk_lo: usize,
+    chunk_hi: usize,
+    out: &mut E,
+) {
     use std::arch::x86_64::*;
     let hi = chunk_hi.min(page.len() / CHUNK).min(CHUNKS);
     let lo = chunk_lo.min(hi);
@@ -879,7 +895,6 @@ unsafe fn scan_page_chunks_avx2_with<E: ChunkEmit>(
         return;
     }
     let base = page.as_ptr();
-    let hc = Avx2HashConsts::new();
     if let Some(sent) = slot.as_deref() {
         for k in lo..hi {
             let p = base.add(k * CHUNK);
@@ -3235,10 +3250,6 @@ unsafe fn scan_pages_impl<S: ScanSink>(
     out: &mut S,
     scratch: &mut Vec<S>,
 ) -> Option<super::super::worker_pool::Shares> {
-    /// Minimum page count to engage the parallel worker pool (32 pages = 128 KiB).
-    /// Adaptive slice sizing: 16 pages for 32..127-page submits, 32 pages for 128..383-page
-    /// submits, and 64 pages for >= 384-page submits (keeping <= 32 pieces at 2048 pages).
-    const SHARE_FROM: usize = 32;
     #[cfg(target_arch = "x86_64")]
     let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
     let scan_slice = |slice: &[PageSlot], dst: &mut S| {
@@ -3254,6 +3265,21 @@ unsafe fn scan_pages_impl<S: ScanSink>(
             scan_page_chunks_scalar_with(bytes, p.win, slot, 0, CHUNKS, dst);
         }
     };
+    scan_pages_by(pages, out, scratch, scan_slice)
+}
+
+// Both capture policies share the existing split, worker pool, and ordered join.
+#[inline]
+unsafe fn scan_pages_by<S: ScanSink>(
+    pages: &[PageSlot],
+    out: &mut S,
+    scratch: &mut Vec<S>,
+    scan_slice: impl Fn(&[PageSlot], &mut S) + Sync,
+) -> Option<super::super::worker_pool::Shares> {
+    /// Minimum page count to engage the parallel worker pool (32 pages = 128 KiB).
+    /// Adaptive slice sizing: 16 pages for 32..127-page submits, 32 pages for 128..383-page
+    /// submits, and 64 pages for >= 384-page submits (keeping <= 32 pieces at 2048 pages).
+    const SHARE_FROM: usize = 32;
     if pages.len() < SHARE_FROM {
         scan_slice(pages, out);
         out.finish_serial();
@@ -3297,6 +3323,8 @@ pub(super) unsafe fn scan_pages_with_scratch(
     scan_pages_impl(pages, out, scratch)
 }
 
+mod scan_mask;
+
 /// Single-pass volatile scan of `pages` into `ScanCapture`, producing sorted runs plus exact
 /// 64-byte snapshot bytes and precomputed chunk hashes without a second title-memory read.
 pub(super) unsafe fn scan_pages_captured_with_scratch(
@@ -3304,6 +3332,9 @@ pub(super) unsafe fn scan_pages_captured_with_scratch(
     out: &mut ScanCapture,
     scratch: &mut Vec<ScanCapture>,
 ) -> Option<super::super::worker_pool::Shares> {
+    if scan_mask::enabled() {
+        return scan_mask::scan(pages, out, scratch);
+    }
     scan_pages_impl(pages, out, scratch)
 }
 
@@ -3924,8 +3955,15 @@ unsafe fn run_captured_copies(
     stage_capture_plan(staging, scratch);
 }
 
+mod stage_slices;
+
 /// Stage from owned capture buffers only after ring space is secured.
 unsafe fn stage_capture_plan(staging: *mut u8, scratch: &mut CopyHashScratch) {
+    if let Some(bytes) = stage_slices::threshold() {
+        // The same lifetime and disjointness rules apply as for the original copy plan below.
+        stage_slices::stage_capture_spans(staging, &scratch.cap_copy_spans, bytes);
+        return;
+    }
     const SHARE_FROM_BYTES: usize = 512 << 10;
     let total = scratch.cap_copy_spans.iter().map(|sp| sp.len).sum::<usize>();
     if total < SHARE_FROM_BYTES
