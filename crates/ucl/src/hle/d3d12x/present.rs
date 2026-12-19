@@ -2080,6 +2080,63 @@ unsafe fn show_compiling(hwnd: HWND) {
     }
 }
 
+const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+const ES_DISPLAY_REQUIRED: u32 = 0x0000_0002;
+const ES_CONTINUOUS: u32 = 0x8000_0000;
+
+extern "system" {
+    fn SetThreadExecutionState(es_flags: u32) -> u32;
+}
+
+fn parse_keep_display_awake(val: Option<&str>) -> bool {
+    let Some(v) = val else { return true; };
+    let trimmed = v.trim();
+    !(trimmed == "0" || trimmed.eq_ignore_ascii_case("false") || trimmed.eq_ignore_ascii_case("off"))
+}
+
+fn display_awake_flags(keep_awake: bool) -> u32 {
+    if keep_awake {
+        ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
+    } else {
+        ES_CONTINUOUS
+    }
+}
+
+/// Holds `ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED` on the UCL window thread
+/// while the window is open so Windows display idle power-off requests cannot fire mid-session
+/// (e.g., gamepad-only play or unattended runs) and wedge `win32k` power request queues
+/// (`WIN32K_POWER_WATCHDOG_TIMEOUT` 0x19C). Restores `ES_CONTINUOUS` on drop.
+struct DisplayAwakeGuard {
+    active: bool,
+}
+
+impl DisplayAwakeGuard {
+    fn acquire() -> Self {
+        let enabled = parse_keep_display_awake(
+            std::env::var("UCL_KEEP_DISPLAY_AWAKE").ok().as_deref(),
+        );
+        if !enabled {
+            return Self { active: false };
+        }
+        let prev = unsafe { SetThreadExecutionState(display_awake_flags(true)) };
+        let active = prev != 0;
+        if active {
+            crate::xlog_info!("present: keeping display/system awake while UCL window is open");
+        }
+        Self { active }
+    }
+}
+
+impl Drop for DisplayAwakeGuard {
+    fn drop(&mut self) {
+        if self.active {
+            unsafe {
+                SetThreadExecutionState(ES_CONTINUOUS);
+            }
+        }
+    }
+}
+
 fn window_thread() {
     crate::hle::thread_priority::boost_xcl_frame_thread("ucl-window");
     unsafe {
@@ -2118,6 +2175,7 @@ fn window_thread() {
             return;
         };
         crate::xlog_info!("UCL window created ({}x{})", cfg.window_width, cfg.window_height);
+        let _display_awake = DisplayAwakeGuard::acquire();
         if !preparation::active() { crate::hle::kbm::attach(hwnd.0); }
         SetTimer(Some(hwnd), COMPILE_TIMER, 500, None);
         HWND_RAW.store(hwnd.0 as isize, Ordering::Release);
@@ -4596,6 +4654,38 @@ mod fastpath_tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
     use std::sync::Arc;
+
+    #[test]
+    fn parse_keep_display_awake_defaults_on_and_accepts_opt_out() {
+        for on in [None, Some(""), Some("1"), Some(" 1 "), Some("true"), Some("on")] {
+            assert!(parse_keep_display_awake(on), "expected display awake enabled for {on:?}");
+        }
+        for off in [Some("0"), Some(" 0 "), Some("false"), Some("FALSE"), Some("off"), Some("OFF")] {
+            assert!(!parse_keep_display_awake(off), "expected display awake disabled for {off:?}");
+        }
+    }
+
+    #[test]
+    fn display_awake_flags_sets_continuous_system_and_display_when_enabled() {
+        assert_eq!(display_awake_flags(false), ES_CONTINUOUS);
+        assert_eq!(
+            display_awake_flags(true),
+            ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
+        );
+    }
+
+    #[test]
+    fn display_awake_guard_acquires_and_restores_on_drop() {
+        let active = std::thread::spawn(|| {
+            let guard = DisplayAwakeGuard::acquire();
+            let active = guard.active;
+            drop(guard);
+            active
+        })
+        .join()
+        .expect("display awake guard thread panicked");
+        assert!(active, "SetThreadExecutionState should succeed on Windows");
+    }
 
     #[test]
     fn parse_present_allow_tearing_defaults_on_and_accepts_opt_out() {
