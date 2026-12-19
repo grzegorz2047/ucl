@@ -23,8 +23,88 @@ pub fn abi_root_signature() -> Option<ID3D12RootSignature> {
     unsafe { ID3D12RootSignature::from_raw_borrowed(&raw).cloned() }
 }
 
-/// ABI root signatures with static samplers, by device and sampler set (owned here, never released).
-pub(super) static ABI_RS_SAMPLERS: Mutex<Option<HashMap<(usize, Vec<u32>), usize>>> = Mutex::new(None);
+type SamplerKey = (usize, Vec<u32>);
+type SamplerRoots = Mutex<Option<HashMap<SamplerKey, usize>>>;
+
+/// The cache owns one COM reference per key. A temporary preparation device
+/// joins its workers before release_prepared_device drains these entries.
+pub(super) static ABI_RS_SAMPLERS: SamplerRoots = Mutex::new(None);
+static SAMPLER_BUILDS: SamplerBuilds = SamplerBuilds::new();
+
+// Only misses touch this list. Its length is bounded by the number of active
+// creators, not the number of shaders or devices. No COM reference lives here.
+struct SamplerBuilds {
+    active: Mutex<Vec<(SamplerKey, std::thread::ThreadId)>>,
+    changed: std::sync::Condvar,
+}
+
+struct SamplerBuild<'a> {
+    builds: &'a SamplerBuilds,
+    key: &'a SamplerKey,
+}
+
+impl SamplerBuilds {
+    const fn new() -> Self {
+        Self { active: Mutex::new(Vec::new()), changed: std::sync::Condvar::new() }
+    }
+
+    fn reserve<'a>(&'a self, key: &'a SamplerKey) -> Option<SamplerBuild<'a>> {
+        let me = std::thread::current().id();
+        let mut active = self.active.lock().unwrap();
+        while let Some((_, owner)) = active.iter().find(|(k, _)| k == key) {
+            // A reentrant request on the creating thread cannot wait on itself.
+            if *owner == me {
+                return None;
+            }
+            active = self.changed.wait(active).unwrap();
+        }
+        active.push((key.clone(), me));
+        Some(SamplerBuild { builds: self, key })
+    }
+}
+
+impl Drop for SamplerBuild<'_> {
+    fn drop(&mut self) {
+        {
+            let mut active = self.builds.active.lock().unwrap();
+            active.retain(|(k, _)| k != self.key);
+        }
+        self.builds.changed.notify_all();
+    }
+}
+
+fn sampler_root<T>(
+    roots: &SamplerRoots, builds: &SamplerBuilds, key: SamplerKey,
+    create: impl FnOnce() -> Option<T>, into_raw: impl FnOnce(T) -> usize,
+) -> Option<usize> {
+    let lookup = || roots.lock().unwrap().as_ref()?.get(&key).copied();
+    if let Some(raw) = lookup() {
+        return Some(raw);
+    }
+    let ticket = builds.reserve(&key)?;
+    // A previous creator might have finished after the first lookup.
+    if let Some(raw) = lookup() {
+        return Some(raw);
+    }
+
+    // Neither mutex spans root serialization, CreateRootSignature, vtable
+    // adoption, error reporting or COM Release. A failed build (even unwind)
+    // drops its ticket, allowing a retry. The device outlives all its builds.
+    let mut created = Some({
+        let _phase = super::super::pso_async::enter_root_signature();
+        create()?
+    });
+    let raw = {
+        let mut guard = roots.lock().unwrap();
+        let map = guard.get_or_insert_with(HashMap::new);
+        // into_raw only moves the existing reference. If a root was already
+        // published, leave ours owned so it drops outside both locks.
+        *map.entry(key.clone()).or_insert_with(|| into_raw(created.take().unwrap()))
+    };
+    drop(ticket);
+    drop(created);
+    Some(raw)
+}
 
 /// The UCL ABI root signature with a pipeline's static samplers (the plain one without).
 pub(super) unsafe fn abi_rs_for(this: *mut c_void, samplers: &[crate::gpu::recomp::pso::StaticSampler]) -> Option<*mut c_void> {
@@ -43,23 +123,16 @@ pub(super) unsafe fn abi_rs_for_stages(this: *mut c_void, samplers: &[crate::gpu
     if vs > 0 {
         key.1.push(vs as u32);
     }
-    let mut g = ABI_RS_SAMPLERS.lock().unwrap();
-    let map = g.get_or_insert_with(HashMap::new);
-    if let Some(&rs) = map.get(&key) {
-        return Some(rs as *mut c_void);
-    }
-    let dev = ID3D12Device::from_raw_borrowed(&this)?;
-    match crate::gpu::recomp::pso::abi_graphics_root_signature_with(dev, samplers, vs) {
-        Ok(rs) => {
-            let raw = rs.into_raw();
-            map.insert(key, raw as usize);
-            Some(raw)
+    sampler_root(&ABI_RS_SAMPLERS, &SAMPLER_BUILDS, key, || {
+        let dev = ID3D12Device::from_raw_borrowed(&this)?;
+        match crate::gpu::recomp::pso::abi_graphics_root_signature_with(dev, samplers, vs) {
+            Ok(rs) => Some(rs),
+            Err(e) => {
+                note_translation_error(format!("UCL ABI root signature with static samplers: {e}"));
+                None
+            }
         }
-        Err(e) => {
-            note_translation_error(format!("UCL ABI root signature with static samplers: {e}"));
-            None
-        }
-    }
+    }, |rs| rs.into_raw() as usize).map(|p| p as *mut c_void)
 }
 
 /// `abi_rs_for` of a direct 1-pass MS + PS pipeline: `samplers` are the MS's first `ms`, then
@@ -85,23 +158,16 @@ pub(super) unsafe fn abi_rs_for_mesh_stages(
     );
     key.1.push(0x4D53_5053); // "MSPS": distinct from VS+PS split keys
     key.1.push(ms as u32);
-    let mut g = ABI_RS_SAMPLERS.lock().unwrap();
-    let map = g.get_or_insert_with(HashMap::new);
-    if let Some(&rs) = map.get(&key) {
-        return Some(rs as *mut c_void);
-    }
-    let dev = ID3D12Device::from_raw_borrowed(&this)?;
-    match crate::gpu::recomp::pso::abi_mesh_graphics_root_signature_with(dev, samplers, ms) {
-        Ok(rs) => {
-            let raw = rs.into_raw();
-            map.insert(key, raw as usize);
-            Some(raw)
+    sampler_root(&ABI_RS_SAMPLERS, &SAMPLER_BUILDS, key, || {
+        let dev = ID3D12Device::from_raw_borrowed(&this)?;
+        match crate::gpu::recomp::pso::abi_mesh_graphics_root_signature_with(dev, samplers, ms) {
+            Ok(rs) => Some(rs),
+            Err(e) => {
+                note_translation_error(format!("UCL ABI direct-mesh root signature with static samplers: {e}"));
+                None
+            }
         }
-        Err(e) => {
-            note_translation_error(format!("UCL ABI direct-mesh root signature with static samplers: {e}"));
-            None
-        }
-    }
+    }, |rs| rs.into_raw() as usize).map(|p| p as *mut c_void)
 }
 
 /// Build a canonical RDNA2 `S#` + comparison pair for deterministic static-sampler pre-priming.
@@ -235,5 +301,84 @@ mod tests {
     #[test]
     fn preprime_abi_roots_ignores_null_device() {
         assert_eq!(unsafe { preprime_abi_roots(std::ptr::null_mut()) }, 0);
+    }
+
+    #[test]
+    fn sampler_cache_builds_once_per_key_and_rebuilds_after_teardown() {
+        let roots = SamplerRoots::new(None);
+        let builds = SamplerBuilds::new();
+        let calls = AtomicUsize::new(0);
+        let start = std::sync::Barrier::new(8);
+        let key = (13, vec![1, 2]);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    start.wait();
+                    let raw = sampler_root(&roots, &builds, key.clone(), || {
+                        calls.fetch_add(1, Ordering::Relaxed);
+                        Some(91)
+                    }, |x| x);
+                    assert_eq!(raw, Some(91));
+                });
+            }
+        });
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert!(builds.active.lock().unwrap().is_empty());
+        assert_eq!(roots.lock().unwrap().as_mut().unwrap().remove(&key), Some(91));
+        assert_eq!(sampler_root(&roots, &builds, key, || Some(92), |x| x), Some(92));
+    }
+
+    #[test]
+    fn sampler_cache_allows_unrelated_creation_while_driver_is_busy() {
+        let roots = SamplerRoots::new(None);
+        let builds = SamplerBuilds::new();
+        let key = (11, vec![1, 2]);
+        let raw = sampler_root(&roots, &builds, key.clone(), || {
+            assert!(roots.try_lock().is_ok());
+            assert!(builds.active.try_lock().is_ok());
+            let get = |k| sampler_root(&roots, &builds, k, || Some(42), |x| x);
+            assert_eq!(get((11, vec![1, 2, 0x4D53_5053, 1])), Some(42));
+            assert_eq!(get((12, vec![1, 2])), Some(42));
+            assert_eq!(get(key.clone()), None, "recursive creation must not wait on itself");
+            Some(41)
+        }, |x| x);
+        assert_eq!(raw, Some(41));
+        assert_eq!(roots.lock().unwrap().as_ref().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn sampler_cache_retries_after_error_and_unwind() {
+        let roots = SamplerRoots::new(None);
+        let builds = SamplerBuilds::new();
+        let key = (5, vec![0]);
+        assert_eq!(sampler_root(&roots, &builds, key.clone(), || None, |x| x), None);
+        let bad = std::panic::catch_unwind(|| {
+            sampler_root::<usize>(&roots, &builds, key.clone(), || panic!("build aborted"), |x| x)
+        });
+        assert!(bad.is_err());
+        assert!(builds.active.lock().unwrap().is_empty());
+        assert_eq!(sampler_root(&roots, &builds, key, || Some(96), |x| x), Some(96));
+    }
+
+    #[test]
+    fn sampler_cache_drops_loser_without_lock_or_ticket() {
+        struct Loser<'a>(&'a SamplerRoots, &'a SamplerBuilds, &'a AtomicBool);
+        impl Drop for Loser<'_> {
+            fn drop(&mut self) {
+                assert!(self.0.try_lock().is_ok());
+                assert!(self.1.active.try_lock().unwrap().is_empty());
+                self.2.store(true, Ordering::Relaxed);
+            }
+        }
+        let roots = SamplerRoots::new(None);
+        let builds = SamplerBuilds::new();
+        let key = (4, vec![2]);
+        let dropped = AtomicBool::new(false);
+        let raw = sampler_root(&roots, &builds, key.clone(), || {
+            roots.lock().unwrap().get_or_insert_with(HashMap::new).insert(key.clone(), 17);
+            Some(Loser(&roots, &builds, &dropped))
+        }, |_| panic!("cannot replace a published value"));
+        assert_eq!(raw, Some(17));
+        assert!(dropped.load(Ordering::Relaxed));
     }
 }

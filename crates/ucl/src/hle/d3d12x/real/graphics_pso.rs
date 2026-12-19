@@ -120,7 +120,9 @@ pub(super) unsafe fn translated_graphics_pso_once_with(this: *mut c_void, f: Pso
         None => None,
     };
     let ps_took = ps_started.elapsed();
+    let _probe_root_lookup = super::super::pso_async::enter_root_lookup();
     let rs = abi_rs_for_stages(this, &samplers, vs_samplers)?;
+    drop(_probe_root_lookup);
     let mut copy: D3D12_GRAPHICS_PIPELINE_STATE_DESC = std::ptr::read(d);
     copy.pRootSignature = std::mem::transmute::<*mut c_void, std::mem::ManuallyDrop<Option<ID3D12RootSignature>>>(rs);
     copy.VS = bytecode(&vs_dxil);
@@ -153,6 +155,7 @@ pub(super) unsafe fn translated_graphics_pso_once_with(this: *mut c_void, f: Pso
     let gkey = (disk_key.0, disk_key.1, rs as usize);
     let cacheable = graphics_blob_cacheable(cacheable, &copy, final_gs.is_some());
     let library_name = driver_cache::graphics_name(disk_key.0, disk_key.1);
+    let _probe_library_lookup = super::super::pso_async::enter_library_lookup();
     let library_pso = if !cacheable || ppv.is_null() {
         None
     } else if depth_bounds {
@@ -162,7 +165,9 @@ pub(super) unsafe fn translated_graphics_pso_once_with(this: *mut c_void, f: Pso
     } else {
         crate::shaders::pipeline_library::load_graphics(&library_name, &copy)
     };
+    drop(_probe_library_lookup);
     let origin = driver_cache::current_blob_origin();
+    let _probe_blob_lookup = super::super::pso_async::enter_blob_lookup();
     let scope = driver_cache_scope(this);
     let mut cached = (cacheable && library_pso.is_none()).then(|| graphics_blob(gkey)).flatten();
     // (no file without a known host/runtime/adapter/driver scope; the root signature's memory
@@ -179,10 +184,13 @@ pub(super) unsafe fn translated_graphics_pso_once_with(this: *mut c_void, f: Pso
     if from_disk && cached.is_none() {
         driver_cache::note_cold_miss(origin);
     }
+    drop(_probe_blob_lookup);
     let rejected_generation = cached.clone();
     // (for the driver compile log of this pipeline only)
     GRAPHICS_STAGES.with(|s| s.set(Some((vs_took, ps_took))));
+    let _probe_memory_probe = super::super::pso_async::enter_memory_probe();
     let mem_start = cached.is_some().then(memory_avail_mb).flatten();
+    drop(_probe_memory_probe);
     let blob_kind = if depth_bounds { "graphics-stream-db" } else { "graphics" };
     let build = if let Some(pso) = library_pso {
         *ppv = adopt_library_pso(pso);
