@@ -344,14 +344,16 @@ fn doubles_match_cpu() {
 
 // ----------------------------------------------------------------- memory
 
+fn groupshared_inputs() -> Vec<u32> {
+    (0..32).map(|l| 0x9000_0000u32.wrapping_add(l * 0x0100_0001)).collect()
+}
+
 #[test]
 fn groupshared_barrier_and_atomics_run() {
     let mut k = kernel();
     let i32 = k.s.m.i32();
-    let i64 = k.s.m.i64();
     let gs = k.s.groupshared("gs", i32, 32);
     let acc = k.s.groupshared("acc", i32, 2);
-    let acc64 = k.s.groupshared("acc64", i64, 1);
     let v = k.input(0);
     let zero = k.s.m.i32c(0);
     let one = k.s.m.i32c(1);
@@ -363,8 +365,6 @@ fn groupshared_barrier_and_atomics_run() {
     k.s.m.set_block(init);
     k.s.gs_store(acc, zero, zero);
     k.s.gs_store(acc, one, zero);
-    let z64 = k.s.m.const_int(i64, 0);
-    k.s.gs_store(acc64, zero, z64);
     k.s.m.br(join);
     k.s.m.set_block(join);
     k.s.gs_store(gs, k.lane, v);
@@ -374,8 +374,6 @@ fn groupshared_barrier_and_atomics_run() {
     let other = k.s.gs_load(gs, rev);
     k.s.gs_atomic(RmwOp::Add, acc, zero, v);
     k.s.gs_atomic(RmwOp::UMax, acc, one, v);
-    let v64 = k.s.m.cast(CastOp::ZExt, v, i64);
-    k.s.gs_atomic(RmwOp::Add, acc64, zero, v64);
     // cmpxchg: only the lane that sees 0 in gs[0] after barrier... use a
     // deterministic one: every lane tries gs[lane] == v → v + 1.
     let vp1 = k.s.m.bin(BinOp::Add, v, one);
@@ -383,25 +381,73 @@ fn groupshared_barrier_and_atomics_run() {
     k.s.barrier(barrier::GROUP_SYNC);
     let sum = k.s.gs_load(acc, zero);
     let max = k.s.gs_load(acc, one);
-    let s64 = k.s.gs_load(acc64, zero);
-    let s64hi = { let c = k.s.m.const_int(i64, 32); k.s.m.bin(BinOp::LShr, s64, c) };
-    let s64hi = k.s.m.cast(CastOp::Trunc, s64hi, i32);
     let after = k.s.gs_load(gs, k.lane);
-    for (i, x) in [other, sum, max, s64hi, old, after].into_iter().enumerate() {
+    for (i, x) in [other, sum, max, old, after].into_iter().enumerate() {
         k.out(i as u32, x);
     }
     let c = k.finish([32, 1, 1]);
-    let vals: Vec<u32> = (0..32).map(|l| 0x9000_0000u32.wrapping_add(l * 0x0100_0001)).collect();
+    let vals = groupshared_inputs();
     let Some(r) = gpu(&c, &mem_of(&[vals.clone()]), &[], &[]) else { return };
     let sum: u32 = vals.iter().fold(0u32, |a, &b| a.wrapping_add(b));
-    let s64: u64 = vals.iter().map(|&v| v as u64).sum();
     for l in 0..32 {
         assert_eq!(outv(&r, 0)[l], vals[31 - l]);
         assert_eq!(outv(&r, 1)[l], sum);
         assert_eq!(outv(&r, 2)[l], *vals.iter().max().unwrap());
-        assert_eq!(outv(&r, 3)[l], (s64 >> 32) as u32);
-        assert_eq!(outv(&r, 4)[l], vals[l]);
-        assert_eq!(outv(&r, 5)[l], vals[l] + 1);
+        assert_eq!(outv(&r, 3)[l], vals[l]);
+        assert_eq!(outv(&r, 4)[l], vals[l] + 1);
+    }
+}
+
+#[test]
+fn groupshared_atomic_add64_run() {
+    use windows::Win32::Graphics::Direct3D12::{D3D12_FEATURE_D3D12_OPTIONS9, D3D12_FEATURE_DATA_D3D12_OPTIONS9};
+
+    let mut k = kernel();
+    let i32 = k.s.m.i32();
+    let i64 = k.s.m.i64();
+    let acc64 = k.s.groupshared("acc64", i64, 1);
+    let v = k.input(0);
+    let zero = k.s.m.i32c(0);
+    let is0 = k.s.m.cmp(Pred::Eq, k.lane, zero);
+    let init = k.s.m.new_block();
+    let join = k.s.m.new_block();
+    k.s.m.cond_br(is0, init, join);
+    k.s.m.set_block(init);
+    let z64 = k.s.m.const_int(i64, 0);
+    k.s.gs_store(acc64, zero, z64);
+    k.s.m.br(join);
+    k.s.m.set_block(join);
+    k.s.barrier(barrier::GROUP_SYNC);
+    let v64 = k.s.m.cast(CastOp::ZExt, v, i64);
+    k.s.gs_atomic(RmwOp::Add, acc64, zero, v64);
+    k.s.barrier(barrier::GROUP_SYNC);
+    let s64 = k.s.gs_load(acc64, zero);
+    let s64lo = k.s.m.cast(CastOp::Trunc, s64, i32);
+    let s64hi = { let c = k.s.m.const_int(i64, 32); k.s.m.bin(BinOp::LShr, s64, c) };
+    let s64hi = k.s.m.cast(CastOp::Trunc, s64hi, i32);
+    k.out(0, s64lo);
+    k.out(1, s64hi);
+    let c = k.finish([32, 1, 1]);
+
+    // Validate the module everywhere. Only execution needs this optional SM 6.6 feature.
+    let dev = match runner::device() {
+        Ok(dev) => dev,
+        Err(e) => return runner::skip_test(&e),
+    };
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS9::default();
+    unsafe {
+        dev.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS9, &mut options as *mut _ as _, std::mem::size_of_val(&options) as u32)
+            .expect("D3D12_OPTIONS9");
+    }
+    if !options.AtomicInt64OnGroupSharedSupported.as_bool() {
+        return runner::skip_test("no 64-bit groupshared atomics");
+    }
+    let vals = groupshared_inputs();
+    let sum: u64 = vals.iter().map(|&v| v as u64).sum();
+    let Some(r) = gpu(&c, &mem_of(&[vals]), &[], &[]) else { return };
+    for l in 0..32 {
+        assert_eq!(outv(&r, 0)[l], sum as u32);
+        assert_eq!(outv(&r, 1)[l], (sum >> 32) as u32);
     }
 }
 
