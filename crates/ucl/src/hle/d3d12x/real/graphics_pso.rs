@@ -359,10 +359,88 @@ pub(super) unsafe fn note_pipeline_for_dump(this: *mut c_void, desc: *const c_vo
     super::super::capture::note_graphics(*ppv as usize, d, &stages, graphics_wave32(this));
 }
 
+/// Set once an Xbox One embedded-DXIL graphics PSO (`XDAT` entry `0x07` with real `BC\xC0\xDE`
+/// bitcode) is built natively on PC D3D12. Stays `false` for all Xbox Series X|S RDNA2 (`NOBC`)
+/// titles so their CBV and descriptor-heap hot paths remain 100% untouched.
+static EMBEDDED_DXIL_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(in crate::hle::d3d12x) fn embedded_dxil_active() -> bool {
+    EMBEDDED_DXIL_ACTIVE.load(Ordering::Acquire)
+}
+
+fn unwrap_embedded_dxil_stages(stages: [Option<&[u8]>; 5]) -> Option<[Option<Vec<u8>>; 5]> {
+    let mut unwrapped: [Option<Vec<u8>>; 5] = [None, None, None, None, None];
+    let mut any_unwrapped = false;
+    for (i, st) in stages.iter().enumerate() {
+        let Some(bytes) = *st else { continue };
+        if crate::gpu::recomp::pso::is_console(bytes) {
+            let pc_dxil = crate::gpu::xbox::extract_embedded_dxil(bytes)?;
+            unwrapped[i] = Some(pc_dxil);
+            any_unwrapped = true;
+        }
+    }
+    any_unwrapped.then_some(unwrapped)
+}
+
+/// If running an Xbox One (`d3d12_x.dll`) title and every console shader stage in `desc` carries
+/// embedded real DXIL bitcode (Xbox One XDAT), unwrap them into clean PC DXIL containers and build
+/// the graphics PSO natively on PC D3D12. Strictly bypassed for Xbox Series X|S (`d3d12_xs.dll`)
+/// titles, which must always run on the RDNA2 translation path even if their containers carry
+/// embedded DXIL alongside RDNA2 FSSM.
+unsafe fn try_embedded_dxil_graphics_pso(
+    this: *mut c_void,
+    f: PsoFn,
+    desc: *const c_void,
+    riid: *const GUID,
+    ppv: *mut *mut c_void,
+) -> Option<HRESULT> {
+    if !crate::hle::xg::is_xbox_one_mode() {
+        return None;
+    }
+    if desc.is_null() || !crate::gpu::shader::readable(desc as usize, std::mem::size_of::<D3D12_GRAPHICS_PIPELINE_STATE_DESC>()) {
+        return None;
+    }
+    let orig = &*(desc as *const D3D12_GRAPHICS_PIPELINE_STATE_DESC);
+    let stages = [
+        shader_bytes(&orig.VS),
+        shader_bytes(&orig.PS),
+        shader_bytes(&orig.DS),
+        shader_bytes(&orig.HS),
+        shader_bytes(&orig.GS),
+    ];
+    let unwrapped = unwrap_embedded_dxil_stages(stages)?;
+
+    let mut copy: D3D12_GRAPHICS_PIPELINE_STATE_DESC = std::ptr::read(orig);
+    if let Some(b) = &unwrapped[0] { copy.VS = bytecode(b); }
+    if let Some(b) = &unwrapped[1] { copy.PS = bytecode(b); }
+    if let Some(b) = &unwrapped[2] { copy.DS = bytecode(b); }
+    if let Some(b) = &unwrapped[3] { copy.HS = bytecode(b); }
+    if let Some(b) = &unwrapped[4] { copy.GS = bytecode(b); }
+    copy.CachedPSO = D3D12_CACHED_PIPELINE_STATE::default();
+    pc_topology_type(&mut copy);
+
+    let hr = finish_pso(this, f, &copy as *const _ as *const c_void, riid, ppv);
+    static LOGGED: AtomicU64 = AtomicU64::new(0);
+    let n = LOGGED.fetch_add(1, Ordering::Relaxed);
+    if n < 8 {
+        crate::xlog_info!("D3D12.X: embedded Xbox One DXIL graphics PSO #{n} -> hr={hr:#x}");
+    }
+    if hr >= 0 && !ppv.is_null() && !(*ppv).is_null() {
+        EMBEDDED_DXIL_ACTIVE.store(true, Ordering::Release);
+        let total: usize = unwrapped.iter().flatten().map(Vec::len).sum();
+        note_live_pso(*ppv as usize, NativePsoKind::Other, total);
+        return Some(hr);
+    }
+    None
+}
+
 /// `dev_create_graphics_pso`; `stream`: the desc is a pipeline stream's (`stream_pipeline`).
 pub(super) unsafe fn graphics_pso(this: *mut c_void, desc: *const c_void, riid: *const GUID, ppv: *mut *mut c_void, stream: bool, cacheable: bool) -> HRESULT {
     super::super::null::capture_graphics_desc(desc as *const u8);
     let f: PsoFn = std::mem::transmute(orig_fn(this, slot_of(this, "CreateGraphicsPipelineState")));
+    if let Some(hr) = try_embedded_dxil_graphics_pso(this, f, desc, riid, ppv) {
+        return hr;
+    }
     let (translated, missed) = if super::super::pso_async::enabled() { attempt(|| translated_graphics_pso(this, f, desc, riid, ppv, cacheable)) } else { (translated_graphics_pso(this, f, desc, riid, ppv, cacheable), false) };
     if missed {
         let build = if cacheable { build_graphics } else { build_graphics_uncacheable };
@@ -403,5 +481,59 @@ pub(super) unsafe fn graphics_pso(this: *mut c_void, desc: *const c_void, riid: 
         hr2
     } else {
         hr
+    }
+}
+
+#[cfg(test)]
+mod embedded_dxil_pso_tests {
+    use super::*;
+    use crate::gpu::xbox::tests::{container, embedded_dxil_sample, fssm, sample, CODE};
+
+    #[test]
+    fn embedded_dxil_pso_unwraps_console_stages_and_skips_xsx_nobc() {
+        let vs_emb = embedded_dxil_sample(1);
+        let ps_emb = embedded_dxil_sample(0);
+        let ps_nobc = sample(0, &[fssm(&CODE, &[(5, 1)])]);
+        let pc_only = container(&[(b"OSGN", &[0u8; 8])]);
+
+        // Pure PC shaders do not engage embedded DXIL unwrapping.
+        assert!(unwrap_embedded_dxil_stages([Some(&pc_only), None, None, None, None]).is_none());
+
+        // XSX RDNA2 NOBC shaders must stay on the RDNA2 translation path.
+        assert!(unwrap_embedded_dxil_stages([Some(&ps_nobc), None, None, None, None]).is_none());
+
+        // Mixed embedded-DXIL + NOBC stages must bail out atomically.
+        assert!(unwrap_embedded_dxil_stages([Some(&vs_emb), Some(&ps_nobc), None, None, None]).is_none());
+
+        // All console stages carrying real embedded DXIL unwrap cleanly to PC DXIL containers.
+        let out = unwrap_embedded_dxil_stages([Some(&vs_emb), Some(&ps_emb), None, None, None])
+            .expect("embedded DXIL stages must unwrap");
+        assert!(out[0].is_some() && out[1].is_some());
+        assert!(out[2].is_none() && out[3].is_none() && out[4].is_none());
+        assert!(!crate::gpu::xbox::is_xbox(out[0].as_ref().unwrap()));
+        assert!(!crate::gpu::xbox::is_xbox(out[1].as_ref().unwrap()));
+        assert!(!embedded_dxil_active());
+
+        // When Xbox One mode is off (XSX d3d12_xs.dll), try_embedded_dxil_graphics_pso must
+        // immediately bypass even before inspecting the PSO desc.
+        assert!(!crate::hle::xg::is_xbox_one_mode());
+        let noop_fn: PsoFn = {
+            unsafe extern "system" fn dummy(_: *mut c_void, _: *const c_void, _: *const GUID, _: *mut *mut c_void) -> HRESULT {
+                unreachable!("must not be called when Xbox One mode is inactive")
+            }
+            dummy
+        };
+        unsafe {
+            assert!(
+                try_embedded_dxil_graphics_pso(
+                    std::ptr::null_mut(),
+                    noop_fn,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                )
+                .is_none()
+            );
+        }
     }
 }

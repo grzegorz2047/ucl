@@ -756,3 +756,11 @@ fn decode_fallback_uses_shared_or_bounded_owned_silence() {
     assert_eq!({ nb.audio_data }, pcm.as_ptr() as *const u8);
     assert!(pcm.iter().all(|&sample| sample == 0));
 }
+
+#[test]
+fn xaudio2_exports_include_era_create_object_entry() {
+    let names: Vec<&str> = exports().into_iter().map(|(name, _)| name).collect();
+    assert!(names.contains(&"XAudio2Create"));
+    assert!(names.contains(&"XAudio2CreateWithVersionInfo"));
+    assert!(names.contains(&"CreateXAudio2Object"));
+}

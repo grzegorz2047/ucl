@@ -100,3 +100,48 @@ fn console_floats_are_32_bits() {
         assert_eq!((t.size(), t.alignment()), (rgb10a2.size(), rgb10a2.alignment()));
     }
 }
+
+#[test]
+fn xbox_one_xg_exports_compute_optimal_modes_and_texture2d_computer() {
+    unsafe {
+        // 1D/linear -> 8, depth bind flag (0x40) -> 0, standard 2D color -> 13
+        assert_eq!(XGComputeOptimalTileMode(2, 28, 256, 1, 1, 1, 0, 0), 8);
+        assert_eq!(XGComputeOptimalTileMode(3, 45, 1920, 1080, 1, 1, 0x40, 0), 0);
+        assert_eq!(XGComputeOptimalTileMode(3, 28, 1920, 1080, 1, 1, 0x28, 0), 13);
+
+        let mut d_mode = 99u32;
+        let mut s_mode = 99u32;
+        assert_eq!(
+            XGComputeOptimalDepthStencilTileModes(45, 1920, 1080, 1, 1, 0, &mut d_mode, &mut s_mode),
+            crate::util::S_OK
+        );
+        assert_eq!((d_mode, s_mode), (0, 0));
+
+        // Null pointer validation
+        let mut out: *mut std::ffi::c_void = std::ptr::null_mut();
+        assert_eq!(XGCreateTexture2DComputer(std::ptr::null(), &mut out), crate::util::E_POINTER);
+        assert_eq!(XGCreateTexture2DComputer([0u8; 0x3C].as_ptr(), std::ptr::null_mut()), crate::util::E_POINTER);
+
+        // Valid XG_TEXTURE2D_DESC: 256x256, 1 mip, 1 array, DXGI_FORMAT_R8G8B8A8_UNORM (28), 1 sample
+        let mut raw = [0u8; 0x3C];
+        raw[0x00..0x04].copy_from_slice(&256u32.to_le_bytes());
+        raw[0x04..0x08].copy_from_slice(&256u32.to_le_bytes());
+        raw[0x08..0x0C].copy_from_slice(&1u32.to_le_bytes());
+        raw[0x0C..0x10].copy_from_slice(&1u32.to_le_bytes());
+        raw[0x10..0x14].copy_from_slice(&28u32.to_le_bytes());
+        raw[0x14..0x18].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(XGCreateTexture2DComputer(raw.as_ptr(), &mut out), crate::util::S_OK);
+        assert!(!out.is_null());
+
+        let vtbl = *(out as *const *const usize);
+        let get_layout: unsafe extern "system" fn(*mut std::ffi::c_void, *mut u8) -> crate::util::HRESULT =
+            std::mem::transmute(*vtbl.add(2));
+        let release: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32 =
+            std::mem::transmute(*vtbl.add(1));
+        let mut layout = [0u8; 0xD40];
+        assert_eq!(get_layout(out, layout.as_mut_ptr()), crate::util::S_OK);
+        let size = u64::from_le_bytes(layout[0..8].try_into().unwrap());
+        assert!(size >= 256 * 256 * 4, "unexpected layout size {size}");
+        assert_eq!(release(out), 0);
+    }
+}

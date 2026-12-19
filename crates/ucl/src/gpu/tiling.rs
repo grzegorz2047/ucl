@@ -25,9 +25,15 @@ impl PipeConfig {
     }
 }
 
+/// Xbox One AMD GCN (GFX7 / Sea Islands) `XG_TILE_MODE_1D_THIN` (`ADDR_TM_1D_TILED_THIN1` with
+/// `ADDR_SURF_MICRO_TILING_NON_DISPLAY`): 8×8 element micro-tiles in Morton Z-order (`x0, y0, x1,
+/// y1, x2, y2`), laid out row-major. Kept outside the GFX10 `0..32` swizzle-mode range so Xbox
+/// Series X|S RDNA2 layouts are completely unaffected.
+pub const MODE_GCN_1D_THIN: u32 = 0x1001;
+
 /// GFX10 SW_MODE values with an XOR (pipe / bank) component
 fn is_xor(mode: u32) -> bool {
-    mode >= 16
+    (16..32).contains(&mode)
 }
 
 fn block_log2(mode: u32) -> Option<u32> {
@@ -112,6 +118,20 @@ impl Layout {
                 let bw = 256 >> elem_log2;
                 let ox: &'static [u32] = (0..bw as u32).map(|x| x << elem_log2).collect::<Vec<_>>().leak();
                 return Some(Layout { mode, elem_log2, block_w: bw, block_h: 1, block_d: 1, block_bytes: 256, base_xor: 0, run_elems: bw, ox, oy: &[0], oz: &[0], hx: &[0], hy: &[0], hz: &[0] });
+            }
+            if mode == MODE_GCN_1D_THIN {
+                // AMD GCN 1D_THIN (non-displayable): 8×8 element micro-tile, Morton Z-order
+                // (pixel bits: x0, y0, x1, y1, x2, y2).
+                let blk = 6 + elem_log2;
+                let mut bits = [0u64; 20];
+                let e = elem_log2 as usize;
+                bits[e] = 0x1;         // x0
+                bits[e + 1] = 0x10000; // y0
+                bits[e + 2] = 0x2;     // x1
+                bits[e + 3] = 0x20000; // y1
+                bits[e + 4] = 0x4;     // x2
+                bits[e + 5] = 0x40000; // y2
+                return Some(Self::from_bits(mode, elem_log2, blk, &bits, (3, 3, 0)));
             }
             let blk = block_log2(mode)?;
             let bits = pattern_bits(PATTERNS, mode, elem_log2, cfg)?;
@@ -583,10 +603,14 @@ impl Chain {
             }
         };
         let eff = if thick { blk - (blk - 8) / 3 } else { blk };
-        let max_tail = match eff {
-            0..=8 => 0, // 256 B blocks: no tail
-            9..=11 => 1 + (1 << (eff - 9)),
-            _ => eff - 4,
+        let max_tail = if layout.mode == MODE_GCN_1D_THIN {
+            0
+        } else {
+            match eff {
+                0..=8 => 0, // 256 B blocks: no tail
+                9..=11 => 1 + (1 << (eff - 9)),
+                _ => eff - 4,
+            }
         };
         let first_tail = if mips > 1 && max_tail > 0 {
             (0..mips)
@@ -600,11 +624,38 @@ impl Chain {
         };
         let mut levels = vec![MipLevel::default(); mips];
         let mut offset = if first_tail < mips { layout.block_bytes } else { 0 };
-        for i in (0..first_tail).rev() {
-            let (w, h) = size(i);
-            let (pw, ph) = padded(i);
-            levels[i] = MipLevel { width: w, height: h, depth: depth_of(i), offset, pitch: pw.div_ceil(bw) * bw, origin: (0, 0), tail: None };
-            offset += layout.size(pw, ph);
+        if layout.mode == MODE_GCN_1D_THIN {
+            // AMD GCN 1D_THIN (Sea Islands / Xbox One): mip levels are laid out in ascending
+            // order (mip 0 first), each mip offset aligned to 256 B, and pitch is padded so the
+            // level's byte size (`tiles_x * tiles_y * block_bytes`) is a multiple of 256 B
+            // (matches `xg.dll!XGCreateTextureComputer` for all BPEs and odd/even heights).
+            let mip_align = layout.block_bytes.max(0x100);
+            let need_tiles = (0x100usize / layout.block_bytes).max(1);
+            for i in 0..mips {
+                let (w, h) = size(i);
+                let (pw, ph) = padded(i);
+                let tiles_y = ph.div_ceil(bh);
+                let mut a = need_tiles;
+                let mut b = tiles_y;
+                while b != 0 {
+                    let t = a % b;
+                    a = b;
+                    b = t;
+                }
+                let pitch_align = bw * (need_tiles / a);
+                let pitch = pw.next_multiple_of(pitch_align);
+                offset = offset.next_multiple_of(mip_align);
+                levels[i] = MipLevel { width: w, height: h, depth: depth_of(i), offset, pitch, origin: (0, 0), tail: None };
+                offset += layout.size(pitch, ph);
+            }
+            offset = offset.next_multiple_of(mip_align);
+        } else {
+            for i in (0..first_tail).rev() {
+                let (w, h) = size(i);
+                let (pw, ph) = padded(i);
+                levels[i] = MipLevel { width: w, height: h, depth: depth_of(i), offset, pitch: pw.div_ceil(bw) * bw, origin: (0, 0), tail: None };
+                offset += layout.size(pw, ph);
+            }
         }
         // a level in the tail: its offset there (256-byte units, largest level first) gives its
         // origin, x from the odd and y from the even address bits above 256 B, in 256 B
@@ -762,6 +813,10 @@ impl Chain {
     pub fn level_bytes(&self, i: usize) -> std::ops::Range<usize> {
         if self.levels[i].tail.is_some() {
             return 0..self.layout.block_bytes;
+        }
+        if self.layout.mode == MODE_GCN_1D_THIN {
+            let end = if i + 1 < self.levels.len() { self.levels[i + 1].offset } else { self.slice_bytes };
+            return self.levels[i].offset..end;
         }
         // (from the smallest level to mip 0, see `new_3d`)
         self.levels[i].offset..if i == 0 { self.slice_bytes } else { self.levels[i - 1].offset }

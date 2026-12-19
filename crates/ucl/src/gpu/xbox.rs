@@ -201,6 +201,73 @@ pub fn is_xbox(blob: &[u8]) -> bool {
     find_xdat(blob).is_some()
 }
 
+/// Xbox One (`d3d12_x.dll`) shader containers often embed real LLVM/DXIL bitcode (`BC\xC0\xDE`)
+/// inside XDAT entry `0x07` (`XDAT_NESTED_HEADER`) instead of `"NOBC"`.
+/// When present, rebuild a clean PC-compatible DXBC/DXIL container with the XDAT wrapper stripped
+/// and a freshly computed retail DXBC digest so PC Direct3D 12 can run the shader natively.
+pub fn extract_embedded_dxil(blob: &[u8]) -> Option<Vec<u8>> {
+    let parts = container_parts(blob)?;
+    let (dxil_part, x) = find_xdat(blob)?;
+    let d = &blob[dxil_part.offset..dxil_part.offset + dxil_part.size];
+    let entries = xdat_entries(d, x)?;
+    let &(_, offset, size) = entries.iter().find(|&&(id, _, _)| id == XDAT_NESTED_HEADER)?;
+    let nested_bytes = d.get(offset..offset + size)?;
+    // Verify nested DxilProgramHeader contains real LLVM bitcode ("BC\xC0\xDE"), not "NOBC".
+    if nested_bytes.len() < 0x20 || &nested_bytes[8..12] != b"DXIL" {
+        return None;
+    }
+    let bc_off = rd32(nested_bytes, 0x10)? as usize;
+    let bc_abs = 8usize.checked_add(bc_off)?;
+    if nested_bytes.get(bc_abs..bc_abs + 4) != Some(b"BC\xc0\xde") {
+        return None;
+    }
+
+    // Rebuild DXBC container replacing the DXIL part with `nested_bytes`.
+    let mut new_parts: Vec<(&[u8], &[u8])> = Vec::with_capacity(parts.len());
+    for p in &parts {
+        let fcc = p.fourcc.as_bytes();
+        if fcc.len() != 4 {
+            continue;
+        }
+        if p.fourcc == "DXIL" {
+            new_parts.push((b"DXIL", nested_bytes));
+        } else {
+            new_parts.push((fcc, &blob[p.offset..p.offset + p.size]));
+        }
+    }
+
+    let header_size = 32 + new_parts.len() * 4;
+    let mut total_size = header_size;
+    for &(_, data) in &new_parts {
+        total_size += 8 + ((data.len() + 3) & !3);
+    }
+
+    let mut out = Vec::with_capacity(total_size);
+    out.extend_from_slice(b"DXBC");
+    out.extend_from_slice(&[0u8; 16]); // digest placeholder
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&(total_size as u32).to_le_bytes());
+    out.extend_from_slice(&(new_parts.len() as u32).to_le_bytes());
+
+    let mut cur = header_size;
+    for &(_, data) in &new_parts {
+        out.extend_from_slice(&(cur as u32).to_le_bytes());
+        cur += 8 + ((data.len() + 3) & !3);
+    }
+    for &(fcc, data) in &new_parts {
+        out.extend_from_slice(fcc);
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(data);
+        while out.len() % 4 != 0 {
+            out.push(0);
+        }
+    }
+
+    let digest = super::dxil::container::hash(&out[20..]);
+    out[4..20].copy_from_slice(&digest);
+    Some(out)
+}
+
 /// Parse a console shader container. `None` when the blob is not one (no DXBC container,
 /// no DXIL part or no XDAT inside it) – PC shaders included.
 pub fn parse(blob: &[u8]) -> Option<XboxShader> {
@@ -894,6 +961,68 @@ pub(crate) mod tests {
         // VS feeding a GS: two XBCH entries (ES + VS)
         let vs = parse(&sample(1, &[fssm(&CODE, &[(2, 0)]), fssm(&CODE, &[(4, 0)])])).unwrap();
         assert_eq!(vs.fssm.iter().map(|f| f.stage_label()).collect::<Vec<_>>(), vec!["ES", "VS"]);
+    }
+
+    pub(crate) fn embedded_dxil_sample(kind: u32) -> Vec<u8> {
+        // Build an XDAT DXIL part whose nested header (entry 0x07) carries real LLVM bitcode
+        // ("BC\xC0\xDE") and is >= 0x20 bytes, matching an Xbox One embedded-DXIL container.
+        let mut nested = program_header(kind, 9, 0x10);
+        nested.extend_from_slice(b"BC\xc0\xde\x01\x02\x03\x04\x05\x06\x07\x08");
+        let blobs: Vec<(u32, Vec<u8>)> = vec![
+            (0x12, (0u8..16).collect()),
+            (XDAT_NESTED_HEADER, nested),
+        ];
+        let table = 0x18 + 12;
+        let mut data_at = table + blobs.len() * 12;
+        let mut xdat = b"XDAT".to_vec();
+        le32(&mut xdat, blobs.len() as u32);
+        le32(&mut xdat, table as u32);
+        for (id, b) in &blobs {
+            le32(&mut xdat, *id);
+            le32(&mut xdat, data_at as u32);
+            le32(&mut xdat, b.len() as u32);
+            data_at += b.len();
+        }
+        for (_, b) in &blobs {
+            xdat.extend_from_slice(b);
+        }
+        let mut outer = program_header(kind, 0x8000_0007, (0x10 + xdat.len()) as u32);
+        outer.extend_from_slice(&xdat);
+        outer.extend_from_slice(b"NOBC");
+        container(&[(b"SFI0", &[0; 8]), (b"OSGN", &[0xAA; 12]), (b"DXIL", &outer)])
+    }
+
+    #[test]
+    fn extract_embedded_dxil_unwraps_real_bitcode_and_rehashes_container() {
+        let blob = embedded_dxil_sample(0);
+        assert!(is_xbox(&blob));
+        let pc = extract_embedded_dxil(&blob).expect("must unwrap embedded BC\\xC0\\xDE DXIL");
+        assert!(!is_xbox(&pc), "unwrapped container must not retain XDAT wrapper");
+        assert_eq!(&pc[0..4], b"DXBC");
+        assert_eq!(&pc[4..20], &crate::gpu::dxil::container::hash(&pc[20..]));
+        let parts = container_parts(&pc).expect("valid rebuilt DXBC container");
+        let fourccs: Vec<&str> = parts.iter().map(|p| p.fourcc.as_str()).collect();
+        assert_eq!(fourccs, vec!["SFI0", "OSGN", "DXIL"]);
+        let osgn = parts.iter().find(|p| p.fourcc == "OSGN").unwrap();
+        assert_eq!(&pc[osgn.offset..osgn.offset + osgn.size], &[0xAA; 12]);
+        let dxil = parts.iter().find(|p| p.fourcc == "DXIL").unwrap();
+        let dxil_bytes = &pc[dxil.offset..dxil.offset + dxil.size];
+        assert_eq!(&dxil_bytes[8..12], b"DXIL");
+        let bc_off = u32::from_le_bytes(dxil_bytes[0x10..0x14].try_into().unwrap()) as usize;
+        assert_eq!(&dxil_bytes[8 + bc_off..8 + bc_off + 4], b"BC\xc0\xde");
+    }
+
+    #[test]
+    fn extract_embedded_dxil_rejects_nobc_and_pc_containers() {
+        let nobc = sample(0, &[fssm(&CODE, &[(5, 1)])]);
+        assert!(is_xbox(&nobc));
+        assert!(extract_embedded_dxil(&nobc).is_none());
+
+        let mut pc_dxil = program_header(0, 7, 0x10);
+        pc_dxil.extend_from_slice(b"BC\xc0\xde");
+        let pc = container(&[(b"DXIL", &pc_dxil)]);
+        assert!(!is_xbox(&pc));
+        assert!(extract_embedded_dxil(&pc).is_none());
     }
 
     #[test]

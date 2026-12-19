@@ -1,0 +1,6337 @@
+//! Xbox One ERA `d3d11_x.dll` HLE module (isolated from `d3d12_x.dll` / `d3d12_xs.dll`).
+//!
+//! Supports both Xbox One ERA D3D11X ABI generations (auto-selected via `pParameters->Version`):
+//! - **ABI v1** (`6.2.11064..6.2.11294`, `version < 0x20000`, e.g. `0x10009`):
+//!   - `IDXGIObject` has `SetPrivateDataInterfaceGraphics` at slot 5 (+1 shift on DXGI interfaces).
+//!   - `ID3D11DeviceChild` has 8 slots (0..7); `ID3D11DeviceContextX` embeds `m_Function` at `+0x1A8`.
+//! - **ABI v2+** (`>= 6.2.13004 / 6.2.13346`, `version >= 0x20000`, e.g. `0x20011` / `0x20012`):
+//!   - `IDXGIObject` removes `SetPrivateDataInterfaceGraphics` (0 shift — matches PC DXGI slots).
+//!   - `ID3D11DeviceChild` adds `SetName` at slot 8 (9 slots: 0..8).
+//!   - `ID3D11DeviceContextX` embeds `D3D11XShaderUserDataManagerDraw` (`0x228` B), moves
+//!     `m_OutOfLineFlags` to `+0x390` and `m_Function` to `+0x3D0`, inlines `IASetPrimitiveTopology`
+//!     into `m_Topology` (`+0x170`), and adds `PIXBeginEventEx` / `PIXSetMarkerEx` in ContextX.
+
+#![allow(non_snake_case, non_camel_case_types, dead_code)]
+
+use std::ffi::c_void;
+use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Direct3D::{
+    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_11_0,
+    D3D_FEATURE_LEVEL_11_1,
+};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, D3D11_BUFFER_DESC,
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_DEBUG, D3D11_CREATE_DEVICE_FLAG,
+    D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS, D3D11_SDK_VERSION,
+    D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE1D_DESC, D3D11_TEXTURE2D_DESC, D3D11_TEXTURE3D_DESC,
+    D3D11_USAGE_DEFAULT, D3D11_USAGE_IMMUTABLE,
+};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory2, IDXGIDevice, IDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS,
+    DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_DISCARD,
+    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_SWAP_EFFECT_SEQUENTIAL,
+};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT, DXGI_SAMPLE_DESC};
+use windows_core::Interface;
+
+use crate::hle::era_winrt::{Guid, IID_IUNKNOWN};
+use crate::util::{HRESULT, S_OK};
+
+const E_INVALIDARG: HRESULT = 0x8007_0057_u32 as i32;
+const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
+const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;
+const E_POINTER: HRESULT = 0x8000_4003_u32 as i32;
+
+const D3D11X_MISC_FLAGS_MASK: u32 = 0x0C3E_0000;
+const D3D11_PC_MISC_FLAGS_MASK: u32 = 0x0003_FFFF;
+
+// D3D11 / DXGI / Xbox One D3D11X IIDs
+const IID_IGRAPHICS_UNKNOWN: Guid = Guid::new(0xACEEEA63, 0xE0A9, 0x4A1C, [0xBB, 0xEC, 0x71, 0xB2, 0xF4, 0x85, 0xF7, 0x58]);
+const IID_ID3D11_DEVICE: Guid = Guid::new(0xDB6F6DDB, 0xAC77, 0x4E88, [0x82, 0x53, 0x81, 0x9D, 0xF9, 0xBB, 0xF1, 0x40]);
+const IID_ID3D11_DEVICE1: Guid = Guid::new(0xA04BFB29, 0x08EF, 0x43D6, [0xA4, 0x9C, 0xA9, 0xBD, 0xBD, 0xCB, 0xE6, 0x86]);
+const IID_ID3D11_DEVICE2: Guid = Guid::new(0x9D06DFFA, 0xD1E5, 0x4D07, [0x83, 0xA8, 0x1B, 0xB1, 0x23, 0xF2, 0xF8, 0x41]);
+const IID_ID3D11_DEVICEX: Guid = Guid::new(0x177700F9, 0x876A, 0x4436, [0xB3, 0x68, 0x36, 0xA6, 0x04, 0xF8, 0x2C, 0xEF]);
+const IID_ID3D11_PERF_DEVICEX: Guid = Guid::new(0x88671610, 0x712E, 0x4F1E, [0x84, 0xAB, 0x01, 0xB5, 0x94, 0x8B, 0xD3, 0x73]);
+const IID_ID3D11_CONTEXT: Guid = Guid::new(0xC0BFA96C, 0xE089, 0x44FB, [0x8E, 0xAF, 0x26, 0xF8, 0x79, 0x61, 0x90, 0xDA]);
+const IID_ID3D11_CONTEXT1: Guid = Guid::new(0xBB2C6FAA, 0xB5FB, 0x4082, [0x8E, 0x6B, 0x38, 0x8B, 0x8C, 0xFA, 0x90, 0xE1]);
+const IID_ID3D11_CONTEXT2: Guid = Guid::new(0x420D5B32, 0xB90C, 0x4DA4, [0xBE, 0xF0, 0x35, 0x9F, 0x6A, 0x24, 0xA8, 0x3A]);
+const IID_ID3D11_CONTEXTX: Guid = Guid::new(0x48800095, 0x7134, 0x4BE7, [0x91, 0x86, 0xB8, 0x6B, 0xEC, 0xB2, 0x40, 0x4D]);
+const IID_ID3D11_CONTEXTX_EARLY: Guid = Guid::new(0x9458FE06, 0xC78D, 0x47F7, [0x96, 0xA0, 0xEC, 0x7B, 0x72, 0x7B, 0xE1, 0xE9]);
+
+/// Xbox One XDK `ID3D11DeviceContextX` IIDs share the prefix
+/// `48800095-7134-4BE7-9186-B86BECB2xxxx` with the last two bytes encoding the XDK revision
+/// (e.g. `404D`, `6477`), alongside the early ERA IID `9458FE06-C78D-47F7-96A0-EC7B727BE1E9`.
+#[inline]
+fn is_context_x_iid(g: Guid) -> bool {
+    (g.data1 == IID_ID3D11_CONTEXTX.data1
+        && g.data2 == IID_ID3D11_CONTEXTX.data2
+        && g.data3 == IID_ID3D11_CONTEXTX.data3
+        && g.data4[..6] == IID_ID3D11_CONTEXTX.data4[..6])
+        || g == IID_ID3D11_CONTEXTX_EARLY
+}
+const IID_ID3D11_DEVICE_CHILD: Guid = Guid::new(0x1841E5C8, 0x16B0, 0x489B, [0xBC, 0xC8, 0x44, 0xCF, 0xB0, 0xD5, 0xDE, 0xAE]);
+const IID_IDXGI_OBJECT: Guid = Guid::new(0xAEC22FB8, 0x76F3, 0x4639, [0x9B, 0xE0, 0x28, 0xEB, 0x43, 0xA6, 0x7A, 0x2E]);
+const IID_IDXGI_DEVICE: Guid = Guid::new(0x54EC77FA, 0x1377, 0x44E6, [0x8C, 0x32, 0x88, 0xFD, 0x5F, 0x44, 0xC8, 0x4C]);
+const IID_IDXGI_DEVICE1: Guid = Guid::new(0x77DB970F, 0x6276, 0x48BA, [0xBA, 0x28, 0x07, 0x01, 0x43, 0xB4, 0x39, 0x2C]);
+const IID_IDXGI_DEVICE2: Guid = Guid::new(0x05008617, 0xFBFD, 0x4051, [0xA7, 0x90, 0x14, 0x48, 0x84, 0xB4, 0xF6, 0xA9]);
+const IID_IDXGI_ADAPTER: Guid = Guid::new(0x2411E7E1, 0x12AC, 0x4CCF, [0xBD, 0x14, 0x97, 0x98, 0xE8, 0x53, 0x4D, 0xC0]);
+const IID_IDXGI_ADAPTER1: Guid = Guid::new(0x29038F61, 0x3839, 0x4626, [0x91, 0xFD, 0x08, 0x68, 0x79, 0x01, 0x1A, 0x05]);
+const IID_IDXGI_FACTORY: Guid = Guid::new(0x7B7166EC, 0x21C7, 0x44AE, [0xB2, 0x1A, 0xC9, 0xAE, 0x32, 0x1A, 0xE3, 0x69]);
+const IID_IDXGI_FACTORY1: Guid = Guid::new(0x770AAE78, 0xF26F, 0x4DBA, [0xA8, 0x29, 0x25, 0x3C, 0x83, 0xD1, 0xB3, 0x87]);
+const IID_IDXGI_FACTORY2: Guid = Guid::new(0x50C83A1C, 0xE072, 0x4C48, [0x87, 0xB0, 0x36, 0x30, 0xFA, 0x36, 0xA6, 0xD0]);
+const IID_IDXGI_SWAP_CHAIN: Guid = Guid::new(0x310D36A0, 0xD2E7, 0x4C0A, [0xAA, 0x04, 0x6A, 0x9D, 0x23, 0xB8, 0x88, 0x6A]);
+const IID_IDXGI_SWAP_CHAIN1: Guid = Guid::new(0x790A45F7, 0x0D42, 0x4876, [0x98, 0x3A, 0x0A, 0x55, 0xCF, 0xE6, 0xF4, 0xAA]);
+const IID_ID3D11_TEXTURE2D: Guid = Guid::new(0x6F15AAF2, 0xD208, 0x4E89, [0x9A, 0xB4, 0x48, 0x95, 0x35, 0xD3, 0x4F, 0x9C]);
+const IID_ID3D11_MULTITHREAD: Guid = Guid::new(0x9B7E4E00, 0x342C, 0x4106, [0xA1, 0x9F, 0x4F, 0x27, 0x04, 0xF6, 0x89, 0xF0]);
+
+#[repr(C)]
+pub struct D3D11X_CREATE_DEVICE_PARAMETERS {
+    pub Version: u32,
+    pub Flags: u32,
+    pub pOffchipTessellationBuffer: *mut c_void,
+    pub pTessellationFactorsBuffer: *mut c_void,
+    pub DeferredDeletionThreadAffinityMask: u32,
+    pub ImmediateContextDeRingSizeBytes: u32,
+    pub ImmediateContextCeRingSizeBytes: u32,
+    pub ImmediateContextDeSegmentSizeBytes: u32,
+    pub ImmediateContextCeSegmentSizeBytes: u32,
+}
+
+fn convert_misc_flags(misc: u32) -> u32 {
+    (misc & !D3D11X_MISC_FLAGS_MASK) & D3D11_PC_MISC_FLAGS_MASK
+}
+
+#[inline(always)]
+unsafe fn pc_slot(obj: *mut c_void, slot: usize) -> usize {
+    let vtbl = *(obj as *const *const usize);
+    *vtbl.add(slot)
+}
+
+static FENCE_COUNTER: AtomicU64 = AtomicU64::new(1);
+static LAST_DEV_WRAPPER: AtomicUsize = AtomicUsize::new(0);
+/// `true` when `D3D11XCreateDeviceX` was called with `Version >= 0x20000` (`ABI >= 6.2.13004.0`).
+static D3D11X_ABI_V2: AtomicBool = AtomicBool::new(false);
+/// `true` when early Xbox One ERA title (`kernelx.dll` + `d3d11.dll`) routes `d3d11.dll` here.
+static INTERCEPT_D3D11_DLL: AtomicBool = AtomicBool::new(false);
+/// `true` when `D3D11CreateDevice` (standard 0-shift PC D3D11/DXGI ABI) was used instead of `D3D11XCreateDeviceX`.
+static D3D11_STD_ABI: AtomicBool = AtomicBool::new(false);
+
+pub fn set_intercept_d3d11_dll(v: bool) {
+    INTERCEPT_D3D11_DLL.store(v, Ordering::Release);
+}
+
+pub fn intercept_d3d11_dll() -> bool {
+    INTERCEPT_D3D11_DLL.load(Ordering::Acquire)
+}
+
+#[inline(always)]
+fn is_abi_v2() -> bool {
+    D3D11X_ABI_V2.load(Ordering::Acquire)
+}
+
+#[inline(always)]
+fn is_std_d3d11() -> bool {
+    D3D11_STD_ABI.load(Ordering::Acquire)
+}
+
+#[inline(always)]
+fn is_dxgi_zero_shift() -> bool {
+    is_abi_v2() || is_std_d3d11()
+}
+
+static STAT_DRAW: AtomicU64 = AtomicU64::new(0);
+static STAT_DRAW_IDX: AtomicU64 = AtomicU64::new(0);
+static STAT_DRAW_IDX_INST: AtomicU64 = AtomicU64::new(0);
+static STAT_FAST_CB: AtomicU64 = AtomicU64::new(0);
+static STAT_FAST_VB: AtomicU64 = AtomicU64::new(0);
+static STAT_VS: AtomicU64 = AtomicU64::new(0);
+static STAT_PS: AtomicU64 = AtomicU64::new(0);
+static STAT_IL: AtomicU64 = AtomicU64::new(0);
+static STAT_GPU_FLUSH: AtomicU64 = AtomicU64::new(0);
+static STAT_OM_RT: AtomicU64 = AtomicU64::new(0);
+static STAT_CLEAR_RTV: AtomicU64 = AtomicU64::new(0);
+static STAT_MAP_OK: AtomicU64 = AtomicU64::new(0);
+static STAT_MAP_ERR: AtomicU64 = AtomicU64::new(0);
+static STAT_UNMAP: AtomicU64 = AtomicU64::new(0);
+static STAT_SYNC_BYTES: AtomicU64 = AtomicU64::new(0);
+static STAT_SYNC_CALLS: AtomicU64 = AtomicU64::new(0);
+static STAT_FINISH_CL: AtomicU64 = AtomicU64::new(0);
+static STAT_EXEC_CL: AtomicU64 = AtomicU64::new(0);
+static STAT_CREATE_BUF: AtomicU64 = AtomicU64::new(0);
+static STAT_CREATE_TEX2D: AtomicU64 = AtomicU64::new(0);
+static STAT_CREATE_SHD: AtomicU64 = AtomicU64::new(0);
+static STAT_BATCH: AtomicU64 = AtomicU64::new(0);
+
+unsafe fn drain_info_queue(pc_dev: *mut c_void, max_new: usize) {
+    if pc_dev.is_null() {
+        return;
+    }
+    const IID_INFO_QUEUE: Guid = Guid::new(0x6543DBB6, 0x1B48, 0x42F5, [0xAB, 0x82, 0xE9, 0x7E, 0xC7, 0x43, 0x26, 0xF6]);
+    let qi: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> HRESULT =
+        std::mem::transmute(pc_slot(pc_dev, 0));
+    let mut iq: *mut c_void = ptr::null_mut();
+    if qi(pc_dev, &IID_INFO_QUEUE, &mut iq) >= 0 && !iq.is_null() {
+        // ID3D11InfoQueue: 4=ClearStoredMessages, 5=GetMessage, 8=GetNumStoredMessages
+        let clear: unsafe extern "system" fn(*mut c_void) =
+            std::mem::transmute(pc_slot(iq, 4));
+        let get_msg: unsafe extern "system" fn(*mut c_void, u64, *mut u8, *mut usize) -> HRESULT =
+            std::mem::transmute(pc_slot(iq, 5));
+        let get_num: unsafe extern "system" fn(*mut c_void) -> u64 =
+            std::mem::transmute(pc_slot(iq, 8));
+        let total = get_num(iq);
+        if total > 0 {
+            static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<(u32, u32)>>> =
+                std::sync::OnceLock::new();
+            let seen = SEEN.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+            let mut printed = 0usize;
+            for idx in 0..total.min(256) {
+                let mut sz: usize = 0;
+                let _ = get_msg(iq, idx, ptr::null_mut(), &mut sz);
+                if sz >= 32 && sz <= 65536 {
+                    let mut buf = vec![0u8; sz];
+                    if get_msg(iq, idx, buf.as_mut_ptr(), &mut sz) >= 0 {
+                        let sev = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
+                        let id = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
+                        // Only log Corruption(0), Error(1), Warning(2)
+                        if sev <= 2 && seen.lock().unwrap().insert((sev, id)) {
+                            let p_desc = ptr::read_unaligned(buf.as_ptr().add(16) as *const *const u8);
+                            let desc_len = ptr::read_unaligned(buf.as_ptr().add(24) as *const usize);
+                            if !p_desc.is_null() && desc_len > 0 && desc_len < sz {
+                                let s = String::from_utf8_lossy(std::slice::from_raw_parts(p_desc, desc_len.saturating_sub(1)));
+                                crate::xlog_warn!("d3d11x: [D3D11DBG sev={sev} id={id}] {s}");
+                                printed += 1;
+                                if printed >= max_new {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            clear(iq);
+        }
+        let rel: unsafe extern "system" fn(*mut c_void) -> u32 =
+            std::mem::transmute(pc_slot(iq, 2));
+        rel(iq);
+    }
+}
+
+unsafe fn log_device_removed_reason(pc_dev: *mut c_void, site: &str) {
+    if pc_dev.is_null() {
+        return;
+    }
+    static LOGGED: AtomicU32 = AtomicU32::new(0);
+    if LOGGED.fetch_add(1, Ordering::Relaxed) >= 3 {
+        return;
+    }
+    let get_reason: unsafe extern "system" fn(*mut c_void) -> HRESULT =
+        std::mem::transmute(pc_slot(pc_dev, 39));
+    let reason = get_reason(pc_dev);
+    crate::xlog_error!(
+        "d3d11x: DEVICE REMOVED at {site}! GetDeviceRemovedReason() = {:#x}",
+        reason as u32
+    );
+    drain_info_queue(pc_dev, 30);
+}
+
+// ---------------------------------------------------------------------------------------
+// D3D11ChildWrapper (Xbox One ABI 6.2.11064..6.2.11294):
+// - ID3D11DeviceChild has SetPrivateDataInterfaceGraphics @ slot 7 (+1 shift)
+// - ID3D11Resource adds GetDescriptor @ slot 11 (+2 shift on Buffer/Texture::GetDesc @ slot 12!)
+// - ID3D11View: GetResource @ slot 8 (PC 7), GetDesc @ slot 9 (PC 8)
+// - States/Shaders/InputLayout: GetDesc @ slot 8 (PC 7)
+// ---------------------------------------------------------------------------------------
+
+#[repr(u32)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChildKind {
+    Resource = 0,
+    View = 1,
+    State = 2,
+}
+
+const DESC_RES_MAGIC: u64 = 0x5543_4C44_5245_5331; // "UCLDRES1"
+const DESC_SRV_MAGIC: u64 = 0x5543_4C44_5352_5631; // "UCLDSRV1"
+const DESC_SMP_MAGIC: u64 = 0x5543_4C44_534D_5031; // "UCLDSMP1"
+
+#[repr(C, align(16))]
+struct D3D11ChildObj {
+    vtbl: *const [usize; 16], // 0x00
+    refs: AtomicU32,          // 0x08
+    kind: u32,                // 0x0C (ChildKind)
+    dev_wrapper: *mut c_void, // 0x10 (ID3D11DeviceChildData::m_pDevice)
+    inner: *mut c_void,       // 0x18 (real PC ID3D11DeviceChild*)
+    /// Zeroed padding covering Xbox One inline fields (`m_Descriptor` @ 0x20..0x40,
+    /// `m_pAllocationStart` @ 0x30 / 0x40 / 0x50, `DescriptorSize`, `CeRamType`) so
+    /// inline XDK helpers that read `[obj + 0x30]` or `[obj + 0x50]` read 0 instead of heap garbage.
+    /// `D3D11ChildObj` is 16-byte aligned because inline sampler batching executes `movdqa [pSampler + 0x20]`.
+    xbox_data: [u64; 12],     // 0x20..0x80
+    placement_va: *mut c_void,// 0x80: CPU VA passed to CreatePlacementBuffer
+    placement_size: u32,      // 0x88: ByteWidth of placement buffer
+    placement_bind: u32,      // 0x8C: BindFlags of placement buffer
+    sc_owner: *mut c_void,    // 0x90: owning DxgiSwapChain1Obj if created by GetBuffer
+    default_pc_srv: AtomicUsize, // 0x98: lazily cached PC ID3D11ShaderResourceView for ComposeShaderResourceView(NULL)
+    view_w: u32,              // 0xA0: effective mip width for RTV/DSV compatibility checks
+    view_h: u32,              // 0xA4: effective mip height for RTV/DSV compatibility checks
+    view_ms: u32,             // 0xA8: sample count for RTV/DSV compatibility checks
+    has_cb_sizes: u8,         // 0xAC: 1 if DXBC RDEF/SHEX CB sizes were parsed for this shader
+    _pad_cb: [u8; 3],
+    cb_sizes: [u32; 14],      // 0xB0: declared byte size per CB slot 0..13 (0 = unused)
+}
+
+/// Parses exact declared constant-buffer byte widths per slot `0..13` from a DXBC blob
+/// (`RDEF` reflection chunk, with `SHEX`/`SHDR` `dcl_constantbuffer` fallback).
+unsafe fn parse_dxbc_cb_sizes(bc: *const c_void, len: usize) -> Option<[u32; 14]> {
+    if bc.is_null() || len < 36 {
+        return None;
+    }
+    let blob = std::slice::from_raw_parts(bc as *const u8, len);
+    if &blob[0..4] != b"DXBC" {
+        return None;
+    }
+    let rd_u32 = |off: usize| -> Option<u32> {
+        let end = off.checked_add(4)?;
+        if end > blob.len() { return None; }
+        Some(u32::from_le_bytes([blob[off], blob[off + 1], blob[off + 2], blob[off + 3]]))
+    };
+    let chunk_count = rd_u32(28)? as usize;
+    if chunk_count == 0 || chunk_count > 64 || 32 + chunk_count * 4 > blob.len() {
+        return None;
+    }
+    let mut shex_chunk: Option<(usize, usize)> = None;
+    for i in 0..chunk_count {
+        let co = rd_u32(32 + i * 4)? as usize;
+        if co + 8 > blob.len() { continue; }
+        let tag = &blob[co..co + 4];
+        let csz = rd_u32(co + 4)? as usize;
+        let pay = co + 8;
+        if pay.saturating_add(csz) > blob.len() { continue; }
+        if tag == b"RDEF" && csz >= 28 {
+            let cb_count = rd_u32(pay)? as usize;
+            let cb_off = rd_u32(pay + 4)? as usize;
+            let rb_count = rd_u32(pay + 8)? as usize;
+            let rb_off = rd_u32(pay + 12)? as usize;
+            let read_cstr = |rel: usize| -> &[u8] {
+                let start = pay.saturating_add(rel);
+                if start >= pay + csz { return &[]; }
+                let rem = &blob[start..(pay + csz)];
+                let end = rem.iter().position(|&b| b == 0).unwrap_or(rem.len());
+                &rem[..end]
+            };
+            let mut cb_defs: Vec<(&[u8], u32)> = Vec::with_capacity(cb_count.min(32));
+            for ci in 0..cb_count.min(64) {
+                let base = pay.saturating_add(cb_off).saturating_add(ci * 24);
+                if base + 24 > pay + csz { break; }
+                // RDEF CB struct (24 B): +0 name_off, +4 var_count, +8 var_off, +12 size, +16 flags, +20 type
+                let name_rel = rd_u32(base).unwrap_or(0) as usize;
+                let size = rd_u32(base + 12).unwrap_or(0);
+                cb_defs.push((read_cstr(name_rel), size));
+            }
+            let mut sizes = [0u32; 14];
+            for ri in 0..rb_count.min(128) {
+                let base = pay.saturating_add(rb_off).saturating_add(ri * 32);
+                if base + 32 > pay + csz { break; }
+                let input_type = rd_u32(base + 4).unwrap_or(u32::MAX);
+                if input_type != 0 { continue; } // D3D_SIT_CBUFFER == 0
+                let name_rel = rd_u32(base).unwrap_or(0) as usize;
+                let bind_point = rd_u32(base + 20).unwrap_or(u32::MAX) as usize;
+                let bind_count = rd_u32(base + 24).unwrap_or(1).max(1) as usize;
+                let name = read_cstr(name_rel);
+                let sz = cb_defs
+                    .iter()
+                    .find(|(n, _)| *n == name)
+                    .map(|(_, s)| *s)
+                    .filter(|&s| s > 0)
+                    .unwrap_or(65536);
+                let aligned = ((sz.max(16) + 15) & !15).min(65536);
+                for b in 0..bind_count {
+                    let s = bind_point + b;
+                    if s < 14 {
+                        sizes[s] = sizes[s].max(aligned);
+                    }
+                }
+            }
+            return Some(sizes);
+        } else if tag == b"SHEX" || tag == b"SHDR" {
+            shex_chunk = Some((pay, csz));
+        }
+    }
+    if let Some((pay, csz)) = shex_chunk {
+        if csz >= 12 {
+            let mut sizes = [0u32; 14];
+            let mut pos = pay + 8;
+            let end = pay + csz;
+            let mut found = false;
+            while pos + 4 <= end {
+                let tok = rd_u32(pos).unwrap_or(0);
+                let op = tok & 0x7FF;
+                let inst_len = ((tok >> 24) & 0x7F) as usize;
+                if inst_len == 0 || pos + inst_len * 4 > end {
+                    break;
+                }
+                // D3D10_SB_OPCODE_DCL_CONSTANT_BUFFER == 0x59
+                if op == 0x59 && inst_len >= 4 {
+                    let slot = rd_u32(pos + 8).unwrap_or(u32::MAX) as usize;
+                    let vec4s = rd_u32(pos + 12).unwrap_or(0);
+                    if slot < 14 && vec4s > 0 {
+                        let bytes = vec4s.saturating_mul(16).clamp(16, 65536);
+                        sizes[slot] = sizes[slot].max(bytes);
+                        found = true;
+                    }
+                }
+                pos += inst_len * 4;
+            }
+            if found {
+                return Some(sizes);
+            }
+        }
+    }
+    None
+}
+
+const _: () = assert!(std::mem::align_of::<D3D11ChildObj>() == 16);
+const _: () = assert!(std::mem::offset_of!(D3D11ChildObj, xbox_data) == 0x20);
+
+#[repr(C)]
+struct D3D11BoxRaw {
+    left: u32,
+    top: u32,
+    front: u32,
+    right: u32,
+    bottom: u32,
+    back: u32,
+}
+
+#[repr(C)]
+struct D3D11MappedSubresourceRaw {
+    p_data: *mut u8,
+    row_pitch: u32,
+    depth_pitch: u32,
+}
+
+#[inline(always)]
+unsafe fn child_kind_of(p: *mut c_void) -> Option<ChildKind> {
+    if p.is_null() {
+        return None;
+    }
+    let v = *(p as *const usize);
+    if v == child_res_vtbl() as *const _ as usize || v == child_res_vtbl_v2() as *const _ as usize {
+        Some(ChildKind::Resource)
+    } else if v == child_view_vtbl() as *const _ as usize || v == child_view_vtbl_v2() as *const _ as usize {
+        Some(ChildKind::View)
+    } else if v == child_state_vtbl() as *const _ as usize || v == child_state_vtbl_v2() as *const _ as usize {
+        Some(ChildKind::State)
+    } else {
+        None
+    }
+}
+
+unsafe fn readable_cpu_bytes(p: *const c_void) -> usize {
+    let addr = p as usize;
+    if addr < 0x10000 || addr >= 0x0000_7FFF_FFFF_0000 {
+        return 0;
+    }
+    use windows_sys::Win32::System::Memory::{
+        VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_EXECUTE_READ,
+        PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY,
+        PAGE_READWRITE, PAGE_WRITECOPY,
+    };
+    let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+    if VirtualQuery(p, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) == 0 {
+        return 0;
+    }
+    if mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0 {
+        return 0;
+    }
+    let prot = mbi.Protect & 0xFF;
+    let ok_prot = matches!(
+        prot,
+        PAGE_READONLY
+            | PAGE_READWRITE
+            | PAGE_WRITECOPY
+            | PAGE_EXECUTE_READ
+            | PAGE_EXECUTE_READWRITE
+            | PAGE_EXECUTE_WRITECOPY
+    );
+    if !ok_prot {
+        return 0;
+    }
+    (mbi.BaseAddress as usize + mbi.RegionSize).saturating_sub(addr)
+}
+
+/// Syncs CPU bytes `[src_va .. src_va + max_len)` into PC D3D11 buffer `pc_res` at `dst_offset`.
+/// Returns the PC buffer's `ByteWidth` (or 0 if `pc_res` is not a valid D3D11 Buffer).
+unsafe fn sync_pc_buffer_range(
+    inner: *mut c_void,
+    pc_res: *mut c_void,
+    src_va: *const c_void,
+    dst_offset: usize,
+    max_len: usize,
+) -> u32 {
+    if pc_res.is_null() {
+        return 0;
+    }
+    let mut dim: u32 = 0;
+    let get_type: unsafe extern "system" fn(*mut c_void, *mut u32) =
+        std::mem::transmute(pc_slot(pc_res, 7));
+    get_type(pc_res, &mut dim);
+    if dim != 1 {
+        return 0; // Not a D3D11 Buffer
+    }
+    let mut desc: D3D11_BUFFER_DESC = std::mem::zeroed();
+    let get_desc: unsafe extern "system" fn(*mut c_void, *mut D3D11_BUFFER_DESC) =
+        std::mem::transmute(pc_slot(pc_res, 10));
+    get_desc(pc_res, &mut desc);
+    let bw = desc.ByteWidth as usize;
+    if bw == 0 || dst_offset >= bw {
+        return desc.ByteWidth;
+    }
+    let avail = readable_cpu_bytes(src_va);
+    if avail == 0 {
+        return desc.ByteWidth;
+    }
+    let is_cb = (desc.BindFlags & 4) != 0; // D3D11_BIND_CONSTANT_BUFFER
+    if is_cb && dst_offset != 0 {
+        return desc.ByteWidth;
+    }
+    let copy_len = if is_cb {
+        bw.min(avail)
+    } else {
+        (bw - dst_offset).min(avail).min(max_len)
+    };
+    if copy_len == 0 {
+        return desc.ByteWidth;
+    }
+    if desc.Usage == D3D11_USAGE_DEFAULT {
+        STAT_SYNC_CALLS.fetch_add(1, Ordering::Relaxed);
+        let upd: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *const D3D11BoxRaw, *const c_void, u32, u32) =
+            std::mem::transmute(pc_slot(inner, 48));
+        if is_cb {
+            STAT_SYNC_BYTES.fetch_add(bw as u64, Ordering::Relaxed);
+            if avail >= bw {
+                upd(inner, pc_res, 0, ptr::null(), src_va, 0, 0);
+            } else if bw <= 65536 {
+                let mut padded = [0u8; 65536];
+                ptr::copy_nonoverlapping(src_va as *const u8, padded.as_mut_ptr(), copy_len);
+                upd(inner, pc_res, 0, ptr::null(), padded.as_ptr() as *const c_void, 0, 0);
+            }
+        } else if dst_offset == 0 && copy_len == bw {
+            STAT_SYNC_BYTES.fetch_add(bw as u64, Ordering::Relaxed);
+            upd(inner, pc_res, 0, ptr::null(), src_va, 0, 0);
+        } else {
+            STAT_SYNC_BYTES.fetch_add(copy_len as u64, Ordering::Relaxed);
+            let dst_box = D3D11BoxRaw {
+                left: dst_offset as u32,
+                top: 0,
+                front: 0,
+                right: (dst_offset + copy_len) as u32,
+                bottom: 1,
+                back: 1,
+            };
+            upd(inner, pc_res, 0, &dst_box, src_va, 0, 0);
+        }
+    } else if desc.Usage.0 == 2 && dst_offset == 0 {
+        // D3D11_USAGE_DYNAMIC: Map(WRITE_DISCARD = 4) -> memcpy -> Unmap
+        let map_fn: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32, u32, *mut D3D11MappedSubresourceRaw) -> HRESULT =
+            std::mem::transmute(pc_slot(inner, 14));
+        let mut mapped = D3D11MappedSubresourceRaw { p_data: ptr::null_mut(), row_pitch: 0, depth_pitch: 0 };
+        if map_fn(inner, pc_res, 0, 4, 0, &mut mapped) >= 0 && !mapped.p_data.is_null() {
+            ptr::copy_nonoverlapping(src_va as *const u8, mapped.p_data, copy_len);
+            let unmap_fn: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) =
+                std::mem::transmute(pc_slot(inner, 15));
+            unmap_fn(inner, pc_res, 0);
+        }
+    }
+    desc.ByteWidth
+}
+
+/// Syncs CPU memory (`va_override` or `child.placement_va`) into a PC D3D11 buffer.
+/// Safe for both `DEFAULT` (via `UpdateSubresource`) and `DYNAMIC` (via `Map(WRITE_DISCARD)`).
+unsafe fn sync_placement_buffer(
+    inner: *mut c_void,
+    child_ptr: *mut c_void,
+    va_override: *const c_void,
+    max_slice: usize,
+) -> u32 {
+    if child_kind_of(child_ptr) != Some(ChildKind::Resource) {
+        return 0;
+    }
+    let child = &*(child_ptr as *const D3D11ChildObj);
+    let va = if !va_override.is_null() {
+        va_override
+    } else {
+        child.placement_va as *const c_void
+    };
+    sync_pc_buffer_range(inner, child.inner, va, 0, max_slice)
+}
+
+/// Syncs CPU memory `va` into the underlying PC buffer of a placement SRV/UAV view.
+unsafe fn sync_placement_view_buffer(inner: *mut c_void, view_ptr: *mut c_void, va: *const c_void) {
+    if child_kind_of(view_ptr) != Some(ChildKind::View) || va.is_null() {
+        return;
+    }
+    let pc_view = (*(view_ptr as *const D3D11ChildObj)).inner;
+    if pc_view.is_null() {
+        return;
+    }
+    let get_res: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) =
+        std::mem::transmute(pc_slot(pc_view, 7));
+    let mut pc_res: *mut c_void = ptr::null_mut();
+    get_res(pc_view, &mut pc_res);
+    if !pc_res.is_null() {
+        let _ = sync_pc_buffer_range(inner, pc_res, va, 0, usize::MAX);
+        let rel: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(pc_slot(pc_res, 2));
+        rel(pc_res);
+    }
+}
+
+unsafe fn wrap_child(inner: *mut c_void, kind: ChildKind, dev_wrapper: *mut c_void) -> *mut c_void {
+    if inner.is_null() {
+        return ptr::null_mut();
+    }
+    if is_std_d3d11() {
+        return inner;
+    }
+    let v2 = is_abi_v2();
+    let vtbl = match (kind, v2) {
+        (ChildKind::Resource, false) => child_res_vtbl(),
+        (ChildKind::View, false) => child_view_vtbl(),
+        (ChildKind::State, false) => child_state_vtbl(),
+        (ChildKind::Resource, true) => child_res_vtbl_v2(),
+        (ChildKind::View, true) => child_view_vtbl_v2(),
+        (ChildKind::State, true) => child_state_vtbl_v2(),
+    };
+    let dev = if dev_wrapper.is_null() {
+        LAST_DEV_WRAPPER.load(Ordering::Acquire) as *mut c_void
+    } else {
+        dev_wrapper
+    };
+    Box::into_raw(Box::new(D3D11ChildObj {
+        vtbl,
+        refs: AtomicU32::new(1),
+        kind: kind as u32,
+        dev_wrapper: dev,
+        inner,
+        xbox_data: [0u64; 12],
+        placement_va: ptr::null_mut(),
+        placement_size: 0,
+        placement_bind: 0,
+        sc_owner: ptr::null_mut(),
+        default_pc_srv: AtomicUsize::new(0),
+        view_w: 0,
+        view_h: 0,
+        view_ms: 0,
+        has_cb_sizes: 0,
+        _pad_cb: [0; 3],
+        cb_sizes: [0; 14],
+    })) as *mut c_void
+}
+
+#[inline(always)]
+unsafe fn unwrap_pc_child(p: *mut c_void) -> *mut c_void {
+    if p.is_null() {
+        return ptr::null_mut();
+    }
+    let v = *(p as *const usize);
+    if v == child_res_vtbl() as *const _ as usize
+        || v == child_view_vtbl() as *const _ as usize
+        || v == child_state_vtbl() as *const _ as usize
+        || v == child_res_vtbl_v2() as *const _ as usize
+        || v == child_view_vtbl_v2() as *const _ as usize
+        || v == child_state_vtbl_v2() as *const _ as usize
+    {
+        (*(p as *const D3D11ChildObj)).inner
+    } else {
+        p
+    }
+}
+
+#[inline(always)]
+unsafe fn unwrap_pc_array<'a>(
+    arr: *const *mut c_void,
+    count: usize,
+    scratch: &'a mut [*mut c_void; 128],
+) -> *const *mut c_void {
+    if arr.is_null() || count == 0 {
+        return arr;
+    }
+    let n = count.min(scratch.len());
+    for i in 0..n {
+        scratch[i] = unwrap_pc_child(*arr.add(i));
+    }
+    scratch.as_ptr()
+}
+
+unsafe extern "system" fn child_qi(this: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    let obj = &*(this as *mut D3D11ChildObj);
+    let g = *riid;
+    if g == IID_IUNKNOWN || g == IID_IGRAPHICS_UNKNOWN {
+        child_add_ref(this);
+        *ppv = this;
+        return S_OK;
+    }
+    let qi: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> HRESULT =
+        std::mem::transmute(pc_slot(obj.inner, 0));
+    let mut pc_out: *mut c_void = ptr::null_mut();
+    let hr = qi(obj.inner, riid, &mut pc_out);
+    if hr >= 0 && !pc_out.is_null() {
+        if pc_out == obj.inner {
+            let rel: unsafe extern "system" fn(*mut c_void) -> u32 =
+                std::mem::transmute(pc_slot(pc_out, 2));
+            rel(pc_out);
+            child_add_ref(this);
+            *ppv = this;
+        } else {
+            let kind = match obj.kind {
+                0 => ChildKind::Resource,
+                1 => ChildKind::View,
+                _ => ChildKind::State,
+            };
+            *ppv = wrap_child(pc_out, kind, obj.dev_wrapper);
+        }
+    } else {
+        *ppv = ptr::null_mut();
+    }
+    hr
+}
+
+unsafe extern "system" fn child_add_ref(this: *mut c_void) -> u32 {
+    (*(this as *mut D3D11ChildObj)).refs.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+unsafe extern "system" fn child_release(this: *mut c_void) -> u32 {
+    let obj = this as *mut D3D11ChildObj;
+    let prev = (*obj).refs.fetch_sub(1, Ordering::AcqRel);
+    if prev == 1 {
+        if !(*obj).sc_owner.is_null() {
+            let sc = &*((*obj).sc_owner as *const DxgiSwapChain1Obj);
+            if sc.magic == SWAPCHAIN_WRAPPER_MAGIC {
+                if let Ok(mut list) = sc.buf_wrappers.lock() {
+                    list.retain(|&p| p != this as usize);
+                }
+            }
+            (*obj).sc_owner = ptr::null_mut();
+        }
+        let srv = (*obj).default_pc_srv.swap(0, Ordering::AcqRel) as *mut c_void;
+        if !srv.is_null() {
+            let rel_srv: unsafe extern "system" fn(*mut c_void) -> u32 =
+                std::mem::transmute(pc_slot(srv, 2));
+            rel_srv(srv);
+        }
+        let rel: unsafe extern "system" fn(*mut c_void) -> u32 =
+            std::mem::transmute(pc_slot((*obj).inner, 2));
+        rel((*obj).inner);
+        drop(Box::from_raw(obj));
+        0
+    } else {
+        prev - 1
+    }
+}
+
+unsafe extern "system" fn child_get_device(this: *mut c_void, out: *mut *mut c_void) {
+    if !out.is_null() {
+        let obj = &*(this as *mut D3D11ChildObj);
+        if !obj.dev_wrapper.is_null() {
+            dev_add_ref(obj.dev_wrapper);
+        }
+        *out = obj.dev_wrapper;
+    }
+}
+
+unsafe extern "system" fn child_get_private_data(this: *mut c_void, g: *const Guid, sz: *mut u32, data: *mut c_void) -> HRESULT {
+    let obj = &*(this as *mut D3D11ChildObj);
+    let f: unsafe extern "system" fn(*mut c_void, *const Guid, *mut u32, *mut c_void) -> HRESULT =
+        std::mem::transmute(pc_slot(obj.inner, 4));
+    f(obj.inner, g, sz, data)
+}
+
+unsafe extern "system" fn child_set_private_data(this: *mut c_void, g: *const Guid, sz: u32, data: *const c_void) -> HRESULT {
+    let obj = &*(this as *mut D3D11ChildObj);
+    let f: unsafe extern "system" fn(*mut c_void, *const Guid, u32, *const c_void) -> HRESULT =
+        std::mem::transmute(pc_slot(obj.inner, 5));
+    f(obj.inner, g, sz, data)
+}
+
+unsafe extern "system" fn child_set_private_data_iface(this: *mut c_void, g: *const Guid, data: *const c_void) -> HRESULT {
+    let obj = &*(this as *mut D3D11ChildObj);
+    let f: unsafe extern "system" fn(*mut c_void, *const Guid, *const c_void) -> HRESULT =
+        std::mem::transmute(pc_slot(obj.inner, 6));
+    f(obj.inner, g, data)
+}
+
+unsafe extern "system" fn child_noop(_: *mut c_void, _: usize, _: usize, _: usize) -> HRESULT { S_OK }
+
+// Resource-specific slots (Xbox 8..12 -> PC 7..10, skipping Xbox slot 11 GetDescriptor)
+unsafe extern "system" fn res_get_type(this: *mut c_void, dim: *mut u32) {
+    let obj = &*(this as *mut D3D11ChildObj);
+    let f: unsafe extern "system" fn(*mut c_void, *mut u32) = std::mem::transmute(pc_slot(obj.inner, 7));
+    f(obj.inner, dim);
+}
+unsafe extern "system" fn res_set_evict(this: *mut c_void, prio: u32) {
+    let obj = &*(this as *mut D3D11ChildObj);
+    let f: unsafe extern "system" fn(*mut c_void, u32) = std::mem::transmute(pc_slot(obj.inner, 8));
+    f(obj.inner, prio);
+}
+unsafe extern "system" fn res_get_evict(this: *mut c_void) -> u32 {
+    let obj = &*(this as *mut D3D11ChildObj);
+    let f: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(pc_slot(obj.inner, 9));
+    f(obj.inner)
+}
+unsafe extern "system" fn res_get_descriptor(this: *mut c_void, out: *mut u8) {
+    if !out.is_null() {
+        ptr::write_unaligned(out as *mut u64, DESC_RES_MAGIC);
+        ptr::write_unaligned(out.add(8) as *mut u64, this as usize as u64);
+        ptr::write_unaligned(out.add(16) as *mut u64, 0);
+        ptr::write_unaligned(out.add(24) as *mut u64, 0);
+    }
+}
+unsafe extern "system" fn res_get_desc(this: *mut c_void, desc: *mut c_void) {
+    let obj = &*(this as *mut D3D11ChildObj);
+    let f: unsafe extern "system" fn(*mut c_void, *mut c_void) = std::mem::transmute(pc_slot(obj.inner, 10));
+    f(obj.inner, desc);
+}
+
+// View-specific slots (Xbox 8 = GetResource -> PC 7, Xbox 9 = GetDesc -> PC 8)
+unsafe extern "system" fn view_get_resource(this: *mut c_void, out: *mut *mut c_void) {
+    if out.is_null() {
+        return;
+    }
+    let obj = &*(this as *mut D3D11ChildObj);
+    let f: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) =
+        std::mem::transmute(pc_slot(obj.inner, 7));
+    let mut pc_res: *mut c_void = ptr::null_mut();
+    f(obj.inner, &mut pc_res);
+    *out = wrap_child(pc_res, ChildKind::Resource, obj.dev_wrapper);
+}
+unsafe extern "system" fn view_get_desc(this: *mut c_void, desc: *mut c_void) {
+    let obj = &*(this as *mut D3D11ChildObj);
+    let f: unsafe extern "system" fn(*mut c_void, *mut c_void) = std::mem::transmute(pc_slot(obj.inner, 8));
+    f(obj.inner, desc);
+}
+
+// State-specific slot (Xbox 8 = GetDesc -> PC 7)
+unsafe extern "system" fn state_get_desc(this: *mut c_void, desc: *mut c_void) {
+    let obj = &*(this as *mut D3D11ChildObj);
+    let f: unsafe extern "system" fn(*mut c_void, *mut c_void) = std::mem::transmute(pc_slot(obj.inner, 7));
+    f(obj.inner, desc);
+}
+
+fn child_res_vtbl() -> &'static [usize; 16] {
+    static V: std::sync::OnceLock<[usize; 16]> = std::sync::OnceLock::new();
+    V.get_or_init(|| {
+        let mut s = [child_noop as usize; 16];
+        s[0] = child_qi as usize;
+        s[1] = child_add_ref as usize;
+        s[2] = child_release as usize;
+        s[3] = child_get_device as usize;
+        s[4] = child_get_private_data as usize;
+        s[5] = child_set_private_data as usize;
+        s[6] = child_set_private_data_iface as usize;
+        s[7] = child_noop as usize; // SetPrivateDataInterfaceGraphics
+        s[8] = res_get_type as usize;
+        s[9] = res_set_evict as usize;
+        s[10] = res_get_evict as usize;
+        s[11] = res_get_descriptor as usize;
+        s[12] = res_get_desc as usize;
+        s
+    })
+}
+
+fn child_view_vtbl() -> &'static [usize; 16] {
+    static V: std::sync::OnceLock<[usize; 16]> = std::sync::OnceLock::new();
+    V.get_or_init(|| {
+        let mut s = [child_noop as usize; 16];
+        s[0] = child_qi as usize;
+        s[1] = child_add_ref as usize;
+        s[2] = child_release as usize;
+        s[3] = child_get_device as usize;
+        s[4] = child_get_private_data as usize;
+        s[5] = child_set_private_data as usize;
+        s[6] = child_set_private_data_iface as usize;
+        s[7] = child_noop as usize; // SetPrivateDataInterfaceGraphics
+        s[8] = view_get_resource as usize;
+        s[9] = view_get_desc as usize;
+        s
+    })
+}
+
+fn child_state_vtbl() -> &'static [usize; 16] {
+    static V: std::sync::OnceLock<[usize; 16]> = std::sync::OnceLock::new();
+    V.get_or_init(|| {
+        let mut s = [child_noop as usize; 16];
+        s[0] = child_qi as usize;
+        s[1] = child_add_ref as usize;
+        s[2] = child_release as usize;
+        s[3] = child_get_device as usize;
+        s[4] = child_get_private_data as usize;
+        s[5] = child_set_private_data as usize;
+        s[6] = child_set_private_data_iface as usize;
+        s[7] = child_noop as usize; // SetPrivateDataInterfaceGraphics
+        s[8] = state_get_desc as usize;
+        s
+    })
+}
+
+// ABI v2+ (6.2.13004+): ID3D11DeviceChild adds SetName(LPCWSTR) at slot 8 (+1 shift vs v1)
+fn child_res_vtbl_v2() -> &'static [usize; 16] {
+    static V: std::sync::OnceLock<[usize; 16]> = std::sync::OnceLock::new();
+    V.get_or_init(|| {
+        let mut s = [child_noop as usize; 16];
+        s[0] = child_qi as usize;
+        s[1] = child_add_ref as usize;
+        s[2] = child_release as usize;
+        s[3] = child_get_device as usize;
+        s[4] = child_get_private_data as usize;
+        s[5] = child_set_private_data as usize;
+        s[6] = child_set_private_data_iface as usize;
+        s[7] = child_noop as usize; // SetPrivateDataInterfaceGraphics
+        s[8] = child_noop as usize; // SetName
+        s[9] = res_get_type as usize;
+        s[10] = res_set_evict as usize;
+        s[11] = res_get_evict as usize;
+        s[12] = res_get_descriptor as usize;
+        s[13] = res_get_desc as usize;
+        s
+    })
+}
+
+fn child_view_vtbl_v2() -> &'static [usize; 16] {
+    static V: std::sync::OnceLock<[usize; 16]> = std::sync::OnceLock::new();
+    V.get_or_init(|| {
+        let mut s = [child_noop as usize; 16];
+        s[0] = child_qi as usize;
+        s[1] = child_add_ref as usize;
+        s[2] = child_release as usize;
+        s[3] = child_get_device as usize;
+        s[4] = child_get_private_data as usize;
+        s[5] = child_set_private_data as usize;
+        s[6] = child_set_private_data_iface as usize;
+        s[7] = child_noop as usize; // SetPrivateDataInterfaceGraphics
+        s[8] = child_noop as usize; // SetName
+        s[9] = view_get_resource as usize;
+        s[10] = view_get_desc as usize;
+        s
+    })
+}
+
+fn child_state_vtbl_v2() -> &'static [usize; 16] {
+    static V: std::sync::OnceLock<[usize; 16]> = std::sync::OnceLock::new();
+    V.get_or_init(|| {
+        let mut s = [child_noop as usize; 16];
+        s[0] = child_qi as usize;
+        s[1] = child_add_ref as usize;
+        s[2] = child_release as usize;
+        s[3] = child_get_device as usize;
+        s[4] = child_get_private_data as usize;
+        s[5] = child_set_private_data as usize;
+        s[6] = child_set_private_data_iface as usize;
+        s[7] = child_noop as usize; // SetPrivateDataInterfaceGraphics
+        s[8] = child_noop as usize; // SetName
+        s[9] = state_get_desc as usize;
+        s
+    })
+}
+
+// ---------------------------------------------------------------------------------------
+// DXGISwapChain1Wrapper (Xbox One IDXGIObject +1 shift: Present @ 9, GetBuffer @ 10, ...)
+// ---------------------------------------------------------------------------------------
+
+const SWAPCHAIN_WRAPPER_MAGIC: u64 = 0x5543_4C53_4331_3158; // "UCLSC11X"
+
+#[repr(C)]
+struct DxgiSwapChain1Obj {
+    vtbl: *const [usize; 32],
+    refs: AtomicU32,
+    _pad: u32,
+    magic: u64,
+    inner: *mut c_void,       // real PC IDXGISwapChain1
+    dev_wrapper: *mut c_void, // owning D3D11DeviceXObj
+    proxy_tex: AtomicUsize,   // proxy PC ID3D11Texture2D handed out by GetBuffer
+    buf_wrappers: std::sync::Mutex<Vec<usize>>, // live D3D11ChildObj* pointing to proxy_tex
+}
+
+unsafe fn sc_make_proxy_tex(dev_wrapper: *mut c_void, w: u32, h: u32, fmt: u32) -> *mut c_void {
+    if dev_wrapper.is_null() {
+        return ptr::null_mut();
+    }
+    let pc_dev = unwrap_pc_device(dev_wrapper);
+    if pc_dev.is_null() {
+        return ptr::null_mut();
+    }
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: w.max(1),
+        Height: h.max(1),
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT(fmt as i32),
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: 0x20 | 0x08, // D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let f: unsafe extern "system" fn(*mut c_void, *const D3D11_TEXTURE2D_DESC, *const c_void, *mut *mut c_void) -> HRESULT =
+        std::mem::transmute(pc_slot(pc_dev, 5));
+    let mut tex: *mut c_void = ptr::null_mut();
+    let hr = f(pc_dev, &desc, ptr::null(), &mut tex);
+    if hr < 0 {
+        crate::xlog_warn!("d3d11x: sc_make_proxy_tex({w}x{h}, fmt={fmt}) failed hr={:#x}", hr as u32);
+        ptr::null_mut()
+    } else {
+        tex
+    }
+}
+
+unsafe fn sc_blit_proxy_to_backbuffer(sc_wrapper: *mut c_void) {
+    if sc_wrapper.is_null() {
+        return;
+    }
+    let obj = &*(sc_wrapper as *const DxgiSwapChain1Obj);
+    if obj.magic != SWAPCHAIN_WRAPPER_MAGIC {
+        return;
+    }
+    let proxy = obj.proxy_tex.load(Ordering::Acquire) as *mut c_void;
+    if proxy.is_null() || obj.dev_wrapper.is_null() {
+        return;
+    }
+    let dev = &*(obj.dev_wrapper as *const D3D11DeviceXObj);
+    if dev.ctx_wrapper.is_null() {
+        return;
+    }
+    let imm_ctx = ctx_inner(dev.ctx_wrapper);
+    let get_buf: unsafe extern "system" fn(*mut c_void, u32, *const Guid, *mut *mut c_void) -> HRESULT =
+        std::mem::transmute(pc_slot(obj.inner, 9));
+    let mut pc_bb: *mut c_void = ptr::null_mut();
+    let hr = get_buf(obj.inner, 0, &IID_ID3D11_TEXTURE2D, &mut pc_bb);
+    if hr >= 0 && !pc_bb.is_null() {
+        let copy: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) =
+            std::mem::transmute(pc_slot(imm_ctx, 47));
+        copy(imm_ctx, pc_bb, proxy);
+        let rel: unsafe extern "system" fn(*mut c_void) -> u32 =
+            std::mem::transmute(pc_slot(pc_bb, 2));
+        rel(pc_bb);
+    }
+}
+
+unsafe fn wrap_dxgi_swapchain1(inner: *mut c_void, dev_wrapper: *mut c_void, w: u32, h: u32, fmt: u32) -> *mut c_void {
+    let dev = if dev_wrapper.is_null() {
+        LAST_DEV_WRAPPER.load(Ordering::Acquire) as *mut c_void
+    } else {
+        dev_wrapper
+    };
+    if !dev.is_null() {
+        dev_add_ref(dev);
+    }
+    let proxy = sc_make_proxy_tex(dev, w, h, fmt);
+    Box::into_raw(Box::new(DxgiSwapChain1Obj {
+        vtbl: if is_dxgi_zero_shift() { dxgi_swapchain1_vtbl_v2() } else { dxgi_swapchain1_vtbl() },
+        refs: AtomicU32::new(1),
+        _pad: 0,
+        magic: SWAPCHAIN_WRAPPER_MAGIC,
+        inner,
+        dev_wrapper: dev,
+        proxy_tex: AtomicUsize::new(proxy as usize),
+        buf_wrappers: std::sync::Mutex::new(Vec::new()),
+    })) as *mut c_void
+}
+
+unsafe fn unwrap_pc_swapchain(p: *mut c_void) -> *mut c_void {
+    if p.is_null() {
+        return ptr::null_mut();
+    }
+    let obj = p as *const DxgiSwapChain1Obj;
+    if (*obj).magic == SWAPCHAIN_WRAPPER_MAGIC {
+        (*obj).inner
+    } else {
+        p
+    }
+}
+
+unsafe extern "system" fn sc_qi(this: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+    if ppv.is_null() { return E_POINTER; }
+    let g = *riid;
+    if g == IID_IUNKNOWN || g == IID_IGRAPHICS_UNKNOWN || g == IID_IDXGI_OBJECT || g == IID_IDXGI_SWAP_CHAIN || g == IID_IDXGI_SWAP_CHAIN1 {
+        sc_add_ref(this);
+        *ppv = this;
+        return S_OK;
+    }
+    crate::xlog_info!("d3d11x: DXGISwapChain1::QI unknown {g}");
+    *ppv = ptr::null_mut();
+    E_NOINTERFACE
+}
+unsafe extern "system" fn sc_add_ref(this: *mut c_void) -> u32 {
+    (*(this as *mut DxgiSwapChain1Obj)).refs.fetch_add(1, Ordering::Relaxed) + 1
+}
+unsafe extern "system" fn sc_release(this: *mut c_void) -> u32 {
+    let obj = this as *mut DxgiSwapChain1Obj;
+    let prev = (*obj).refs.fetch_sub(1, Ordering::AcqRel);
+    if prev == 1 {
+        if let Ok(mut list) = (*obj).buf_wrappers.lock() {
+            for w_addr in list.drain(..) {
+                let w = w_addr as *mut D3D11ChildObj;
+                (*w).sc_owner = ptr::null_mut();
+            }
+        }
+        let proxy = (*obj).proxy_tex.swap(0, Ordering::AcqRel) as *mut c_void;
+        if !proxy.is_null() {
+            let rel: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(pc_slot(proxy, 2));
+            rel(proxy);
+        }
+        let rel: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(pc_slot((*obj).inner, 2));
+        rel((*obj).inner);
+        if !(*obj).dev_wrapper.is_null() {
+            dev_release((*obj).dev_wrapper);
+        }
+        drop(Box::from_raw(obj));
+        0
+    } else {
+        prev - 1
+    }
+}
+unsafe extern "system" fn sc_noop(_: *mut c_void, _: usize, _: usize, _: usize, _: usize, _: usize) -> HRESULT { S_OK }
+unsafe fn maybe_dump_proxy_bmp(sc_wrapper: *mut c_void, frame_idx: u32) {
+    if !matches!(frame_idx, 30 | 180 | 600 | 1200) {
+        return;
+    }
+    let Ok(base) = std::env::var("UCL_D3D11_DUMP_PATH") else {
+        return;
+    };
+    if base.is_empty() || sc_wrapper.is_null() {
+        return;
+    }
+    let obj = &*(sc_wrapper as *const DxgiSwapChain1Obj);
+    if obj.magic != SWAPCHAIN_WRAPPER_MAGIC || obj.dev_wrapper.is_null() {
+        return;
+    }
+    let proxy = obj.proxy_tex.load(Ordering::Acquire) as *mut c_void;
+    let pc_dev = unwrap_pc_device(obj.dev_wrapper);
+    let dev = &*(obj.dev_wrapper as *const D3D11DeviceXObj);
+    if proxy.is_null() || pc_dev.is_null() || dev.ctx_wrapper.is_null() {
+        return;
+    }
+    let imm_ctx = ctx_inner(dev.ctx_wrapper);
+    let mut desc: D3D11_TEXTURE2D_DESC = std::mem::zeroed();
+    let get_desc: unsafe extern "system" fn(*mut c_void, *mut D3D11_TEXTURE2D_DESC) =
+        std::mem::transmute(pc_slot(proxy, 10));
+    get_desc(proxy, &mut desc);
+    if desc.Width == 0 || desc.Height == 0 {
+        return;
+    }
+    let mut stg_desc = desc;
+    stg_desc.Usage = windows::Win32::Graphics::Direct3D11::D3D11_USAGE_STAGING;
+    stg_desc.BindFlags = 0;
+    stg_desc.CPUAccessFlags = 0x20000; // D3D11_CPU_ACCESS_READ
+    stg_desc.MiscFlags = 0;
+    let create_t2d: unsafe extern "system" fn(*mut c_void, *const D3D11_TEXTURE2D_DESC, *const c_void, *mut *mut c_void) -> HRESULT =
+        std::mem::transmute(pc_slot(pc_dev, 5));
+    let mut stg: *mut c_void = ptr::null_mut();
+    if create_t2d(pc_dev, &stg_desc, ptr::null(), &mut stg) < 0 || stg.is_null() {
+        return;
+    }
+    let copy: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) =
+        std::mem::transmute(pc_slot(imm_ctx, 47));
+    copy(imm_ctx, stg, proxy);
+    let mut mapped = D3D11MappedSubresourceRaw { p_data: ptr::null_mut(), row_pitch: 0, depth_pitch: 0 };
+    let map_fn: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32, u32, *mut D3D11MappedSubresourceRaw) -> HRESULT =
+        std::mem::transmute(pc_slot(imm_ctx, 14));
+    if map_fn(imm_ctx, stg, 0, 1 /* D3D11_MAP_READ */, 0, &mut mapped) >= 0 && !mapped.p_data.is_null() {
+        let w = desc.Width as usize;
+        let h = desc.Height as usize;
+        let is_rgba = matches!(desc.Format.0, 28 | 29);
+        let row_bytes = w * 3;
+        let pad = (4 - (row_bytes % 4)) % 4;
+        let stride = row_bytes + pad;
+        let img_bytes = stride * h;
+        let file_sz = 54 + img_bytes;
+        let mut bmp = Vec::with_capacity(file_sz);
+        bmp.extend_from_slice(b"BM");
+        bmp.extend_from_slice(&(file_sz as u32).to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(&54u32.to_le_bytes());
+        bmp.extend_from_slice(&40u32.to_le_bytes());
+        bmp.extend_from_slice(&(w as i32).to_le_bytes());
+        bmp.extend_from_slice(&(h as i32).to_le_bytes());
+        bmp.extend_from_slice(&1u16.to_le_bytes());
+        bmp.extend_from_slice(&24u16.to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(&(img_bytes as u32).to_le_bytes());
+        bmp.extend_from_slice(&[0u8; 16]);
+        let mut non_black: u64 = 0;
+        for y in (0..h).rev() {
+            let row = mapped.p_data.add(y * mapped.row_pitch as usize);
+            for x in 0..w {
+                let p = row.add(x * 4);
+                let (b, g, r) = if is_rgba { (*p.add(2), *p.add(1), *p) } else { (*p, *p.add(1), *p.add(2)) };
+                if (r | g | b) > 4 {
+                    non_black += 1;
+                }
+                bmp.push(b);
+                bmp.push(g);
+                bmp.push(r);
+            }
+            for _ in 0..pad {
+                bmp.push(0);
+            }
+        }
+        let unmap_fn: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) =
+            std::mem::transmute(pc_slot(imm_ctx, 15));
+        unmap_fn(imm_ctx, stg, 0);
+        let path = format!("{base}_{frame_idx}.bmp");
+        if std::fs::write(&path, &bmp).is_ok() {
+            crate::xlog_info!("d3d11x: dumped frame #{frame_idx} ({w}x{h}, non_black={non_black}) -> {path}");
+        }
+    }
+    let rel: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(pc_slot(stg, 2));
+    rel(stg);
+}
+
+unsafe extern "system" fn sc_present(this: *mut c_void, sync: u32, flags: u32) -> HRESULT {
+    crate::hle::era_winrt::pump_era_messages();
+    let obj = &*(this as *mut DxgiSwapChain1Obj);
+    static N: AtomicU32 = AtomicU32::new(0);
+    let c = N.fetch_add(1, Ordering::Relaxed);
+    if c < 5 {
+        crate::xlog_info!("d3d11x: IDXGISwapChain::Present(#{c}, sync={sync}, flags={flags:#x}) ENTER");
+    }
+    maybe_dump_proxy_bmp(this, c);
+    sc_blit_proxy_to_backbuffer(this);
+    let f: unsafe extern "system" fn(*mut c_void, u32, u32) -> HRESULT = std::mem::transmute(pc_slot(obj.inner, 8));
+    let hr = f(obj.inner, sync.min(1), 0);
+    if c < 5 || c % 300 == 0 {
+        crate::xlog_info!("d3d11x: IDXGISwapChain::Present(#{c}, sync={sync}, flags={flags:#x}) -> {hr:#x}");
+    }
+    hr
+}
+unsafe extern "system" fn sc_get_buffer(this: *mut c_void, buf: u32, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+    let obj = &*(this as *mut DxgiSwapChain1Obj);
+    let proxy = obj.proxy_tex.load(Ordering::Acquire) as *mut c_void;
+    if !proxy.is_null() {
+        let qi: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> HRESULT =
+            std::mem::transmute(pc_slot(proxy, 0));
+        let mut pc_buf: *mut c_void = ptr::null_mut();
+        let hr = qi(proxy, riid, &mut pc_buf);
+        if !ppv.is_null() {
+            if hr >= 0 && !pc_buf.is_null() {
+                let wrap = wrap_child(pc_buf, ChildKind::Resource, obj.dev_wrapper);
+                if pc_buf == proxy && !is_std_d3d11() {
+                    (*(wrap as *mut D3D11ChildObj)).sc_owner = this;
+                    if let Ok(mut list) = obj.buf_wrappers.lock() {
+                        list.push(wrap as usize);
+                    }
+                }
+                *ppv = wrap;
+            } else {
+                *ppv = ptr::null_mut();
+            }
+        }
+        crate::xlog_info!("d3d11x: IDXGISwapChain::GetBuffer(buf={buf} -> proxy) -> hr={hr:#x}");
+        return hr;
+    }
+    let f: unsafe extern "system" fn(*mut c_void, u32, *const Guid, *mut *mut c_void) -> HRESULT =
+        std::mem::transmute(pc_slot(obj.inner, 9));
+    let pc_idx = 0u32;
+    let mut pc_buf: *mut c_void = ptr::null_mut();
+    let hr = f(obj.inner, pc_idx, riid, &mut pc_buf);
+    if !ppv.is_null() {
+        *ppv = if hr >= 0 && !pc_buf.is_null() {
+            wrap_child(pc_buf, ChildKind::Resource, obj.dev_wrapper)
+        } else {
+            ptr::null_mut()
+        };
+    }
+    crate::xlog_info!("d3d11x: IDXGISwapChain::GetBuffer(buf={buf} -> pc={pc_idx}) -> hr={hr:#x}");
+    hr
+}
+unsafe extern "system" fn sc_get_desc(this: *mut c_void, desc: *mut c_void) -> HRESULT {
+    let obj = &*(this as *mut DxgiSwapChain1Obj);
+    let f: unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT = std::mem::transmute(pc_slot(obj.inner, 12));
+    f(obj.inner, desc)
+}
+unsafe extern "system" fn sc_resize_buffers(this: *mut c_void, count: u32, w: u32, h: u32, fmt: u32, flags: u32) -> HRESULT {
+    let obj = &*(this as *mut DxgiSwapChain1Obj);
+    // Flip-model PC swapchains require BufferCount >= 2 (0 preserves existing count) and non-SRGB format.
+    let pc_count = if count < 2 { 0 } else { count };
+    let pc_fmt = match fmt {
+        29 => 28, // R8G8B8A8_UNORM_SRGB -> R8G8B8A8_UNORM
+        91 => 87, // B8G8R8A8_UNORM_SRGB -> B8G8R8A8_UNORM
+        93 => 88, // B8G8R8X8_UNORM_SRGB -> B8G8R8X8_UNORM
+        other => other,
+    };
+    let f: unsafe extern "system" fn(*mut c_void, u32, u32, u32, u32, u32) -> HRESULT =
+        std::mem::transmute(pc_slot(obj.inner, 13));
+    let hr = f(obj.inner, pc_count, w, h, pc_fmt, 0);
+    if hr >= 0 {
+        let mut sc_desc: DXGI_SWAP_CHAIN_DESC1 = std::mem::zeroed();
+        let gd1: unsafe extern "system" fn(*mut c_void, *mut DXGI_SWAP_CHAIN_DESC1) -> HRESULT =
+            std::mem::transmute(pc_slot(obj.inner, 18));
+        let (new_w, new_h, new_fmt) = if gd1(obj.inner, &mut sc_desc) >= 0 {
+            (sc_desc.Width, sc_desc.Height, sc_desc.Format.0 as u32)
+        } else {
+            (w.max(1), h.max(1), if pc_fmt == 0 { 28 } else { pc_fmt })
+        };
+        let new_proxy = sc_make_proxy_tex(obj.dev_wrapper, new_w, new_h, new_fmt);
+        if !new_proxy.is_null() {
+            let old_proxy = obj.proxy_tex.swap(new_proxy as usize, Ordering::AcqRel) as *mut c_void;
+            if let Ok(list) = obj.buf_wrappers.lock() {
+                let add_ref: unsafe extern "system" fn(*mut c_void) -> u32 =
+                    std::mem::transmute(pc_slot(new_proxy, 1));
+                for &w_addr in list.iter() {
+                    let wrapper = &mut *(w_addr as *mut D3D11ChildObj);
+                    add_ref(new_proxy);
+                    let prev_inner = wrapper.inner;
+                    wrapper.inner = new_proxy;
+                    if !prev_inner.is_null() {
+                        let rel: unsafe extern "system" fn(*mut c_void) -> u32 =
+                            std::mem::transmute(pc_slot(prev_inner, 2));
+                        rel(prev_inner);
+                    }
+                }
+            }
+            if !old_proxy.is_null() {
+                let rel: unsafe extern "system" fn(*mut c_void) -> u32 =
+                    std::mem::transmute(pc_slot(old_proxy, 2));
+                rel(old_proxy);
+            }
+        }
+    }
+    crate::xlog_info!(
+        "d3d11x: IDXGISwapChain::ResizeBuffers(count={count}->{pc_count}, {w}x{h}, fmt={fmt}->{pc_fmt}, flags={flags:#x}) -> hr={:#x}",
+        hr as u32
+    );
+    hr
+}
+unsafe extern "system" fn sc_get_desc1(this: *mut c_void, desc: *mut c_void) -> HRESULT {
+    let obj = &*(this as *mut DxgiSwapChain1Obj);
+    let f: unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT = std::mem::transmute(pc_slot(obj.inner, 18));
+    f(obj.inner, desc)
+}
+unsafe extern "system" fn sc_present1(this: *mut c_void, sync: u32, flags: u32, params: *const c_void) -> HRESULT {
+    crate::hle::era_winrt::pump_era_messages();
+    static N: AtomicU32 = AtomicU32::new(0);
+    let c = N.fetch_add(1, Ordering::Relaxed);
+    if c < 5 {
+        crate::xlog_info!("d3d11x: IDXGISwapChain1::Present1(#{c}, sync={sync}, flags={flags:#x}) ENTER");
+    }
+    maybe_dump_proxy_bmp(this, c);
+    sc_blit_proxy_to_backbuffer(this);
+    let obj = &*(this as *mut DxgiSwapChain1Obj);
+    let f: unsafe extern "system" fn(*mut c_void, u32, u32, *const c_void) -> HRESULT =
+        std::mem::transmute(pc_slot(obj.inner, 22));
+    let hr = f(obj.inner, sync.min(1), 0, params);
+    if c < 5 || c % 300 == 0 {
+        crate::xlog_info!("d3d11x: IDXGISwapChain1::Present1(#{c}, sync={sync}, flags={flags:#x}) -> {hr:#x}");
+    }
+    hr
+}
+
+unsafe extern "system" fn sc_get_device(this: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    let obj = &*(this as *mut DxgiSwapChain1Obj);
+    let dev = if !obj.dev_wrapper.is_null() {
+        obj.dev_wrapper
+    } else {
+        LAST_DEV_WRAPPER.load(Ordering::Acquire) as *mut c_void
+    };
+    if dev.is_null() {
+        *ppv = ptr::null_mut();
+        return E_NOINTERFACE;
+    }
+    dev_qi(dev, riid, ppv)
+}
+
+fn dxgi_swapchain1_vtbl() -> &'static [usize; 32] {
+    static V: std::sync::OnceLock<[usize; 32]> = std::sync::OnceLock::new();
+    V.get_or_init(|| {
+        let mut s = [sc_noop as usize; 32];
+        s[0] = sc_qi as usize;
+        s[1] = sc_add_ref as usize;
+        s[2] = sc_release as usize;
+        // Xbox One ABI v1 IDXGIObject (+1 shift):
+        // 8 = IDXGIDeviceSubObject::GetDevice
+        // 9 = Present, 10 = GetBuffer, 13 = GetDesc, 14 = ResizeBuffers, 19 = GetDesc1, 23 = Present1
+        s[8] = sc_get_device as usize;
+        s[9] = sc_present as usize;
+        s[10] = sc_get_buffer as usize;
+        s[13] = sc_get_desc as usize;
+        s[14] = sc_resize_buffers as usize;
+        s[19] = sc_get_desc1 as usize;
+        s[23] = sc_present1 as usize;
+        s
+    })
+}
+
+fn dxgi_swapchain1_vtbl_v2() -> &'static [usize; 32] {
+    static V: std::sync::OnceLock<[usize; 32]> = std::sync::OnceLock::new();
+    V.get_or_init(|| {
+        let mut s = [sc_noop as usize; 32];
+        s[0] = sc_qi as usize;
+        s[1] = sc_add_ref as usize;
+        s[2] = sc_release as usize;
+        // Xbox One ABI v2+ IDXGIObject (0 shift — matches PC DXGI):
+        // 7 = IDXGIDeviceSubObject::GetDevice
+        // 8 = Present, 9 = GetBuffer, 12 = GetDesc, 13 = ResizeBuffers, 18 = GetDesc1, 22 = Present1
+        s[7] = sc_get_device as usize;
+        s[8] = sc_present as usize;
+        s[9] = sc_get_buffer as usize;
+        s[12] = sc_get_desc as usize;
+        s[13] = sc_resize_buffers as usize;
+        s[18] = sc_get_desc1 as usize;
+        s[22] = sc_present1 as usize;
+        s
+    })
+}
+
+// ---------------------------------------------------------------------------------------
+// DXGIFactory2Wrapper (Xbox One IDXGIObject +1 shift: CreateSwapChainForHwnd @ 16, CoreWindow @ 17)
+// ---------------------------------------------------------------------------------------
+
+#[repr(C)]
+struct DxgiFactory2Obj {
+    vtbl: *const [usize; 28],
+    refs: AtomicU32,
+    inner: *mut c_void,
+}
+
+unsafe fn wrap_dxgi_factory2(inner: IDXGIFactory2) -> *mut c_void {
+    Box::into_raw(Box::new(DxgiFactory2Obj {
+        vtbl: if is_dxgi_zero_shift() { dxgi_factory2_vtbl_v2() } else { dxgi_factory2_vtbl() },
+        refs: AtomicU32::new(1),
+        inner: inner.into_raw(),
+    })) as *mut c_void
+}
+
+unsafe extern "system" fn fac_qi(this: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+    if ppv.is_null() { return E_POINTER; }
+    let g = *riid;
+    if g == IID_IUNKNOWN || g == IID_IGRAPHICS_UNKNOWN || g == IID_IDXGI_OBJECT || g == IID_IDXGI_FACTORY || g == IID_IDXGI_FACTORY1 || g == IID_IDXGI_FACTORY2 {
+        fac_add_ref(this);
+        *ppv = this;
+        return S_OK;
+    }
+    crate::xlog_info!("d3d11x: DXGIFactory2::QI unknown {g}");
+    *ppv = ptr::null_mut();
+    E_NOINTERFACE
+}
+unsafe extern "system" fn fac_add_ref(this: *mut c_void) -> u32 {
+    (*(this as *mut DxgiFactory2Obj)).refs.fetch_add(1, Ordering::Relaxed) + 1
+}
+unsafe extern "system" fn fac_release(this: *mut c_void) -> u32 {
+    let obj = this as *mut DxgiFactory2Obj;
+    let prev = (*obj).refs.fetch_sub(1, Ordering::AcqRel);
+    if prev == 1 {
+        let rel: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(pc_slot((*obj).inner, 2));
+        rel((*obj).inner);
+        drop(Box::from_raw(obj));
+        0
+    } else {
+        prev - 1
+    }
+}
+unsafe extern "system" fn fac_create_sc_core_window(
+    this: *mut c_void,
+    p_device: *mut c_void,
+    _p_window: *mut c_void,
+    p_desc: *const DXGI_SWAP_CHAIN_DESC1,
+    _p_restrict: *mut c_void,
+    pp_swap_chain: *mut *mut c_void,
+) -> HRESULT {
+    if p_desc.is_null() || pp_swap_chain.is_null() {
+        return E_POINTER;
+    }
+    let obj = &*(this as *mut DxgiFactory2Obj);
+    let pc_dev = unwrap_pc_device(p_device);
+    let hwnd = crate::hle::era_winrt::ensure_era_window();
+    let mut desc = *p_desc;
+    // PC DXGI flip-model swapchains forbid _SRGB formats directly (RTVs can still use _SRGB).
+    match desc.Format.0 {
+        29 => desc.Format.0 = 28, // R8G8B8A8_UNORM_SRGB -> R8G8B8A8_UNORM
+        91 => desc.Format.0 = 87, // B8G8R8A8_UNORM_SRGB -> B8G8R8A8_UNORM
+        93 => desc.Format.0 = 88, // B8G8R8X8_UNORM_SRGB -> B8G8R8X8_UNORM
+        _ => {}
+    }
+    desc.SampleDesc.Count = 1;
+    desc.SampleDesc.Quality = 0;
+    desc.Scaling = DXGI_SCALING_STRETCH;
+    desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+    let orig_effect = desc.SwapEffect;
+    if desc.SwapEffect == DXGI_SWAP_EFFECT_DISCARD || desc.SwapEffect == DXGI_SWAP_EFFECT_SEQUENTIAL {
+        desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    } else if desc.SwapEffect != DXGI_SWAP_EFFECT_FLIP_DISCARD && desc.SwapEffect != DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL {
+        desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    }
+    if desc.BufferCount < 2 {
+        desc.BufferCount = 2;
+    }
+    desc.Flags = 0; // strip Xbox-only swapchain flags
+    let orig_usage = desc.BufferUsage.0;
+    desc.BufferUsage.0 &= 0x0000_01F0; // strip Xbox-only usage flags (e.g. 0x400)
+    if desc.BufferUsage.0 == 0 {
+        desc.BufferUsage.0 = 0x20; // DXGI_USAGE_RENDER_TARGET_OUTPUT
+    }
+    crate::xlog_info!(
+        "d3d11x: CreateSwapChainForCoreWindow -> CreateSwapChainForHwnd({}x{}, fmt={:?}, bufs={}, effect={:?}->{:?}, usage={:#x}->{:#x}, hwnd={:#x})",
+        desc.Width, desc.Height, desc.Format, desc.BufferCount, orig_effect, desc.SwapEffect, orig_usage, desc.BufferUsage.0, hwnd as usize
+    );
+    let f: unsafe extern "system" fn(
+        *mut c_void,
+        *mut c_void,
+        HWND,
+        *const DXGI_SWAP_CHAIN_DESC1,
+        *const c_void,
+        *mut c_void,
+        *mut *mut c_void,
+    ) -> HRESULT = std::mem::transmute(pc_slot(obj.inner, 15));
+    let mut sc: *mut c_void = ptr::null_mut();
+    let hr = f(obj.inner, pc_dev, HWND(hwnd as _), &desc, ptr::null(), ptr::null_mut(), &mut sc);
+    crate::xlog_info!("d3d11x: CreateSwapChainForHwnd -> hr={:#x} sc={:#x}", hr as u32, sc as usize);
+    let dev_wrap = if p_device.is_null() {
+        ptr::null_mut()
+    } else if (*(p_device as *const D3D11DeviceXObj)).magic == DEVICE_WRAPPER_MAGIC {
+        p_device
+    } else if (*(p_device as *const DxgiDeviceObj)).magic == DXGI_DEVICE_WRAPPER_MAGIC {
+        (*(p_device as *const DxgiDeviceObj)).dev_wrapper
+    } else {
+        ptr::null_mut()
+    };
+    *pp_swap_chain = if hr >= 0 && !sc.is_null() {
+        wrap_dxgi_swapchain1(sc, dev_wrap, desc.Width, desc.Height, desc.Format.0 as u32)
+    } else {
+        ptr::null_mut()
+    };
+    hr
+}
+unsafe extern "system" fn fac_create_sc_hwnd(
+    this: *mut c_void,
+    p_device: *mut c_void,
+    _hwnd: HWND,
+    p_desc: *const DXGI_SWAP_CHAIN_DESC1,
+    _fs_desc: *const c_void,
+    p_restrict: *mut c_void,
+    pp_swap_chain: *mut *mut c_void,
+) -> HRESULT {
+    fac_create_sc_core_window(this, p_device, ptr::null_mut(), p_desc, p_restrict, pp_swap_chain)
+}
+unsafe extern "system" fn fac_fwd_4(_: *mut c_void, _: usize, _: usize, _: usize, _: usize) -> HRESULT { S_OK }
+
+fn dxgi_factory2_vtbl() -> &'static [usize; 28] {
+    static V: std::sync::OnceLock<[usize; 28]> = std::sync::OnceLock::new();
+    V.get_or_init(|| {
+        let mut s = [fac_fwd_4 as usize; 28];
+        s[0] = fac_qi as usize;
+        s[1] = fac_add_ref as usize;
+        s[2] = fac_release as usize;
+        // Xbox One ABI v1 IDXGIObject +1 shift: 16 = CreateSwapChainForHwnd, 17 = CreateSwapChainForCoreWindow
+        s[16] = fac_create_sc_hwnd as usize;
+        s[17] = fac_create_sc_core_window as usize;
+        s
+    })
+}
+
+fn dxgi_factory2_vtbl_v2() -> &'static [usize; 28] {
+    static V: std::sync::OnceLock<[usize; 28]> = std::sync::OnceLock::new();
+    V.get_or_init(|| {
+        let mut s = [fac_fwd_4 as usize; 28];
+        s[0] = fac_qi as usize;
+        s[1] = fac_add_ref as usize;
+        s[2] = fac_release as usize;
+        // Xbox One ABI v2+ IDXGIObject 0 shift: 15 = CreateSwapChainForHwnd, 16 = CreateSwapChainForCoreWindow
+        s[15] = fac_create_sc_hwnd as usize;
+        s[16] = fac_create_sc_core_window as usize;
+        s
+    })
+}
+
+// ---------------------------------------------------------------------------------------
+// DXGIAdapterWrapper (Xbox One IDXGIObject +1 shift: GetParent @ 7, GetDesc @ 9, GetDesc1 @ 11)
+// ---------------------------------------------------------------------------------------
+
+#[repr(C)]
+struct DxgiAdapterObj {
+    vtbl: *const [usize; 14],
+    refs: AtomicU32,
+    inner: *mut c_void,
+}
+
+unsafe fn wrap_dxgi_adapter(inner: *mut c_void) -> *mut c_void {
+    Box::into_raw(Box::new(DxgiAdapterObj {
+        vtbl: if is_dxgi_zero_shift() { dxgi_adapter_vtbl_v2() } else { dxgi_adapter_vtbl() },
+        refs: AtomicU32::new(1),
+        inner,
+    })) as *mut c_void
+}
+
+unsafe extern "system" fn adp_qi(this: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+    if ppv.is_null() { return E_POINTER; }
+    let g = *riid;
+    if g == IID_IUNKNOWN || g == IID_IGRAPHICS_UNKNOWN || g == IID_IDXGI_OBJECT || g == IID_IDXGI_ADAPTER || g == IID_IDXGI_ADAPTER1 {
+        adp_add_ref(this);
+        *ppv = this;
+        return S_OK;
+    }
+    *ppv = ptr::null_mut();
+    E_NOINTERFACE
+}
+unsafe extern "system" fn adp_add_ref(this: *mut c_void) -> u32 {
+    (*(this as *mut DxgiAdapterObj)).refs.fetch_add(1, Ordering::Relaxed) + 1
+}
+unsafe extern "system" fn adp_release(this: *mut c_void) -> u32 {
+    let obj = this as *mut DxgiAdapterObj;
+    let prev = (*obj).refs.fetch_sub(1, Ordering::AcqRel);
+    if prev == 1 {
+        if !(*obj).inner.is_null() {
+            let rel: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(pc_slot((*obj).inner, 2));
+            rel((*obj).inner);
+        }
+        drop(Box::from_raw(obj));
+        0
+    } else {
+        prev - 1
+    }
+}
+unsafe extern "system" fn adp_get_parent(this: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+    if ppv.is_null() { return E_POINTER; }
+    let g = *riid;
+    if g == IID_IDXGI_FACTORY || g == IID_IDXGI_FACTORY1 || g == IID_IDXGI_FACTORY2 || g == IID_IUNKNOWN {
+        // Prefer the real parent IDXGIFactory2 from this adapter so factory/device always match.
+        let obj = &*(this as *mut DxgiAdapterObj);
+        if !obj.inner.is_null() {
+            let f: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> HRESULT =
+                std::mem::transmute(pc_slot(obj.inner, 6));
+            let mut raw_fac: *mut c_void = ptr::null_mut();
+            let hr = f(obj.inner, &IID_IDXGI_FACTORY2, &mut raw_fac);
+            if hr >= 0 && !raw_fac.is_null() {
+                *ppv = Box::into_raw(Box::new(DxgiFactory2Obj {
+                    vtbl: if is_dxgi_zero_shift() { dxgi_factory2_vtbl_v2() } else { dxgi_factory2_vtbl() },
+                    refs: AtomicU32::new(1),
+                    inner: raw_fac,
+                })) as *mut c_void;
+                return S_OK;
+            }
+        }
+        match CreateDXGIFactory2::<IDXGIFactory2>(DXGI_CREATE_FACTORY_FLAGS(0)) {
+            Ok(fac) => {
+                *ppv = wrap_dxgi_factory2(fac);
+                return S_OK;
+            }
+            Err(e) => return e.code().0,
+        }
+    }
+    crate::xlog_info!("d3d11x: DXGIAdapter::GetParent unknown {g}");
+    *ppv = ptr::null_mut();
+    E_NOINTERFACE
+}
+unsafe extern "system" fn adp_get_desc(this: *mut c_void, desc: *mut c_void) -> HRESULT {
+    let obj = &*(this as *mut DxgiAdapterObj);
+    let f: unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT = std::mem::transmute(pc_slot(obj.inner, 8));
+    f(obj.inner, desc)
+}
+unsafe extern "system" fn adp_get_desc1(this: *mut c_void, desc: *mut c_void) -> HRESULT {
+    let obj = &*(this as *mut DxgiAdapterObj);
+    let f: unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT = std::mem::transmute(pc_slot(obj.inner, 10));
+    f(obj.inner, desc)
+}
+
+fn dxgi_adapter_vtbl() -> &'static [usize; 14] {
+    static V: std::sync::OnceLock<[usize; 14]> = std::sync::OnceLock::new();
+    V.get_or_init(|| {
+        let mut s = [fac_fwd_4 as usize; 14];
+        s[0] = adp_qi as usize;
+        s[1] = adp_add_ref as usize;
+        s[2] = adp_release as usize;
+        // Xbox One ABI v1 IDXGIObject +1 shift: 7 = GetParent, 9 = GetDesc, 11 = GetDesc1
+        s[7] = adp_get_parent as usize;
+        s[9] = adp_get_desc as usize;
+        s[11] = adp_get_desc1 as usize;
+        s
+    })
+}
+
+fn dxgi_adapter_vtbl_v2() -> &'static [usize; 14] {
+    static V: std::sync::OnceLock<[usize; 14]> = std::sync::OnceLock::new();
+    V.get_or_init(|| {
+        let mut s = [fac_fwd_4 as usize; 14];
+        s[0] = adp_qi as usize;
+        s[1] = adp_add_ref as usize;
+        s[2] = adp_release as usize;
+        // Xbox One ABI v2+ IDXGIObject 0 shift: 6 = GetParent, 8 = GetDesc, 10 = GetDesc1
+        s[6] = adp_get_parent as usize;
+        s[8] = adp_get_desc as usize;
+        s[10] = adp_get_desc1 as usize;
+        s
+    })
+}
+
+// ---------------------------------------------------------------------------------------
+// DXGIDeviceWrapper (Xbox One IDXGIObject +1 shift: GetParent @ 7, GetAdapter @ 8)
+// ---------------------------------------------------------------------------------------
+
+const DXGI_DEVICE_WRAPPER_MAGIC: u64 = 0x5543_4C44_5847_4944; // "UCLDXGID"
+
+#[repr(C)]
+struct DxgiDeviceObj {
+    vtbl: *const [usize; 20],
+    refs: AtomicU32,
+    _pad: u32,
+    magic: u64,
+    inner: *mut c_void,
+    dev_wrapper: *mut c_void,
+}
+
+unsafe fn wrap_dxgi_device(inner: IDXGIDevice, dev_wrapper: *mut c_void) -> *mut c_void {
+    if !dev_wrapper.is_null() {
+        dev_add_ref(dev_wrapper);
+    }
+    Box::into_raw(Box::new(DxgiDeviceObj {
+        vtbl: if is_dxgi_zero_shift() { dxgi_device_vtbl_v2() } else { dxgi_device_vtbl() },
+        refs: AtomicU32::new(1),
+        _pad: 0,
+        magic: DXGI_DEVICE_WRAPPER_MAGIC,
+        inner: inner.into_raw(),
+        dev_wrapper,
+    })) as *mut c_void
+}
+
+unsafe extern "system" fn ddev_qi(this: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+    if ppv.is_null() { return E_POINTER; }
+    let g = *riid;
+    if g == IID_IUNKNOWN || g == IID_IGRAPHICS_UNKNOWN || g == IID_IDXGI_OBJECT || g == IID_IDXGI_DEVICE || g == IID_IDXGI_DEVICE1 || g == IID_IDXGI_DEVICE2 {
+        ddev_add_ref(this);
+        *ppv = this;
+        return S_OK;
+    }
+    *ppv = ptr::null_mut();
+    E_NOINTERFACE
+}
+unsafe extern "system" fn ddev_add_ref(this: *mut c_void) -> u32 {
+    (*(this as *mut DxgiDeviceObj)).refs.fetch_add(1, Ordering::Relaxed) + 1
+}
+unsafe extern "system" fn ddev_release(this: *mut c_void) -> u32 {
+    let obj = this as *mut DxgiDeviceObj;
+    let prev = (*obj).refs.fetch_sub(1, Ordering::AcqRel);
+    if prev == 1 {
+        let rel: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(pc_slot((*obj).inner, 2));
+        rel((*obj).inner);
+        if !(*obj).dev_wrapper.is_null() {
+            dev_release((*obj).dev_wrapper);
+        }
+        drop(Box::from_raw(obj));
+        0
+    } else {
+        prev - 1
+    }
+}
+unsafe extern "system" fn ddev_get_adapter(this: *mut c_void, out: *mut *mut c_void) -> HRESULT {
+    if out.is_null() { return E_POINTER; }
+    let obj = &*(this as *mut DxgiDeviceObj);
+    let f: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT =
+        std::mem::transmute(pc_slot(obj.inner, 7));
+    let mut adp: *mut c_void = ptr::null_mut();
+    let hr = f(obj.inner, &mut adp);
+    if hr >= 0 && !adp.is_null() {
+        *out = wrap_dxgi_adapter(adp);
+    } else {
+        *out = ptr::null_mut();
+    }
+    hr
+}
+unsafe extern "system" fn ddev_get_parent(this: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+    let mut adp: *mut c_void = ptr::null_mut();
+    let hr = ddev_get_adapter(this, &mut adp);
+    if hr < 0 { return hr; }
+    if *riid == IID_IDXGI_ADAPTER || *riid == IID_IDXGI_ADAPTER1 {
+        *ppv = adp;
+        return S_OK;
+    }
+    let hr2 = adp_get_parent(adp, riid, ppv);
+    adp_release(adp);
+    hr2
+}
+
+fn dxgi_device_vtbl() -> &'static [usize; 20] {
+    static V: std::sync::OnceLock<[usize; 20]> = std::sync::OnceLock::new();
+    V.get_or_init(|| {
+        let mut s = [fac_fwd_4 as usize; 20];
+        s[0] = ddev_qi as usize;
+        s[1] = ddev_add_ref as usize;
+        s[2] = ddev_release as usize;
+        // Xbox One ABI v1 IDXGIObject +1 shift: 7 = GetParent, 8 = GetAdapter
+        s[7] = ddev_get_parent as usize;
+        s[8] = ddev_get_adapter as usize;
+        s
+    })
+}
+
+fn dxgi_device_vtbl_v2() -> &'static [usize; 20] {
+    static V: std::sync::OnceLock<[usize; 20]> = std::sync::OnceLock::new();
+    V.get_or_init(|| {
+        let mut s = [fac_fwd_4 as usize; 20];
+        s[0] = ddev_qi as usize;
+        s[1] = ddev_add_ref as usize;
+        s[2] = ddev_release as usize;
+        // Xbox One ABI v2+ IDXGIObject 0 shift: 6 = GetParent, 7 = GetAdapter
+        s[6] = ddev_get_parent as usize;
+        s[7] = ddev_get_adapter as usize;
+        s
+    })
+}
+
+// ---------------------------------------------------------------------------------------
+// D3D11ContextXWrapper — exact Xbox One layout with embedded inline `m_Function` @ 0x1A8!
+// ---------------------------------------------------------------------------------------
+
+const CTX_VTBL_LEN: usize = 300;
+
+#[repr(C)]
+struct D3D11ContextXObj {
+    vtbl: *const [usize; CTX_VTBL_LEN],    // 0x000
+    refs: AtomicU32,                       // 0x008
+    abi_v2: u32,                           // 0x00C (0 = ABI v1)
+    dev_wrapper: *mut c_void,              // 0x010 (ID3D11DeviceChildData::m_pDevice)
+    private_data: *mut c_void,             // 0x018 (ID3D11DeviceChildData::m_pPrivateData)
+    tiny_device: [u8; 0x148],              // 0x020..0x168 (D3D11XTinyDevice)
+    out_of_line_flags: [u8; 0x40],         // 0x168..0x1A8 (byte 0 = 1 -> out-of-line calls!)
+    m_function: [usize; CTX_VTBL_LEN],     // 0x1A8.. (inline copy of vtbl!)
+    inner: *mut c_void,                    // real PC ID3D11DeviceContext
+    batch_start: usize,
+    batch_capacity: u32,
+}
+
+#[derive(Clone, Copy)]
+struct BoundPlacementBuf {
+    child: *mut c_void, // AddRef'd D3D11ChildObj
+    base_va: usize,
+    byte_width: u32,
+    stride: u32,         // vertex stride (VB) or index size 2/4 (IB)
+    pending_sync: bool,  // true for va==NULL placeholder VB/IB synced right before Draw*
+    synced_len: usize,   // bytes already uploaded for current bind
+    dirty_lo: usize,     // usize::MAX when clean
+    dirty_hi: usize,     // 0 when clean
+}
+
+impl BoundPlacementBuf {
+    const EMPTY: Self = Self {
+        child: ptr::null_mut(),
+        base_va: 0,
+        byte_width: 0,
+        stride: 0,
+        pending_sync: false,
+        synced_len: 0,
+        dirty_lo: usize::MAX,
+        dirty_hi: 0,
+    };
+}
+
+#[derive(Clone, Copy)]
+struct PendingPlaceCb {
+    base_va: usize,
+    dirty: bool,
+    uploaded_bytes: u32,
+}
+
+impl PendingPlaceCb {
+    const EMPTY: Self = Self {
+        base_va: 0,
+        dirty: false,
+        uploaded_bytes: 0,
+    };
+}
+
+const CB_BUCKET_SIZES: [u32; 4] = [1024, 4096, 16384, 65536];
+
+#[repr(C)]
+struct D3D11ContextXV2Obj {
+    vtbl: *const [usize; CTX_VTBL_LEN],    // 0x000
+    refs: AtomicU32,                       // 0x008
+    abi_v2: u32,                           // 0x00C (1 = ABI v2+)
+    dev_wrapper: *mut c_void,              // 0x010 (ID3D11DeviceChildData::m_pDevice)
+    private_data: *mut c_void,             // 0x018 (ID3D11DeviceChildData::m_pPrivateData)
+    tiny_device: [u8; 0x148],              // 0x020..0x168 (D3D11XTinyDevice)
+    // D3D11XShaderUserDataManagerDraw (0x228 B = 0x168..0x390):
+    udm_dirty_flags: u32,                  // 0x168
+    udm_reserved1: u32,                    // 0x16C
+    udm_topology: u64,                     // 0x170 (inline IASetPrimitiveTopology writes here)
+    udm_input_layout: *mut c_void,         // 0x178
+    udm_vs: *mut c_void,                   // 0x180
+    udm_ps: *mut c_void,                   // 0x188
+    udm_reserved2: [u32; 128],             // 0x190..0x390
+    out_of_line_flags: [u8; 0x40],         // 0x390..0x3D0 (byte 0 = 0xFF -> all out-of-line!)
+    m_function: [usize; CTX_VTBL_LEN],     // 0x3D0.. (inline copy of vtbl!)
+    inner: *mut c_void,                    // real PC ID3D11DeviceContext
+    last_topology: u64,                    // cached udm_topology for change detection
+    bound_vbs: [BoundPlacementBuf; 16],    // tracked placement VBs + deferred dirty ranges
+    bound_ib: BoundPlacementBuf,           // tracked placement IB + deferred dirty range
+    batch_start: usize,                    // active BeginResourceBatch buffer start
+    batch_capacity: u32,                   // active BeginResourceBatch buffer capacity
+    // Per-context DXBC-sized deferred FastCB optimization (stages: 0=VS,1=HS,2=DS,3=GS,4=PS,5=CS)
+    shader_cb_known: [bool; 6],
+    shader_cb_sizes: [[u32; 14]; 6],
+    pending_cbs: [[PendingPlaceCb; 14]; 6],
+    cb_buckets: [[[*mut c_void; 4]; 14]; 6], // lazily created DYNAMIC CBs (1K/4K/16K/64K)
+    cached_va_base: usize,                 // cached VirtualQuery readable region start
+    cached_va_end: usize,                  // cached VirtualQuery readable region end
+}
+
+// Compile-time verification of Xbox One inline context struct layouts!
+const _: () = assert!(std::mem::offset_of!(D3D11ContextXObj, tiny_device) == 0x20);
+const _: () = assert!(std::mem::offset_of!(D3D11ContextXV2Obj, tiny_device) == 0x20);
+const _: () = assert!(std::mem::offset_of!(D3D11ContextXObj, out_of_line_flags) == 0x168);
+const _: () = assert!(std::mem::offset_of!(D3D11ContextXObj, m_function) == 0x1A8);
+const _: () = assert!(std::mem::offset_of!(D3D11ContextXV2Obj, udm_dirty_flags) == 0x168);
+const _: () = assert!(std::mem::offset_of!(D3D11ContextXV2Obj, udm_topology) == 0x170);
+const _: () = assert!(std::mem::offset_of!(D3D11ContextXV2Obj, out_of_line_flags) == 0x390);
+const _: () = assert!(std::mem::offset_of!(D3D11ContextXV2Obj, m_function) == 0x3D0);
+
+const CTX_STD_VTBL_LEN: usize = 160;
+
+#[repr(C)]
+struct D3D11ContextStdObj {
+    vtbl: *const [usize; CTX_STD_VTBL_LEN], // 0x000
+    refs: AtomicU32,                        // 0x008
+    abi_v2: u32,                            // 0x00C (2 = standard PC 0-shift D3D11)
+    dev_wrapper: *mut c_void,               // 0x010
+    inner: *mut c_void,                     // 0x018 (real PC ID3D11DeviceContext[1/2])
+}
+
+#[inline(always)]
+unsafe fn ctx_inner(this: *mut c_void) -> *mut c_void {
+    let hdr = &*(this as *const D3D11ContextXObj);
+    match hdr.abi_v2 {
+        1 => (*(this as *const D3D11ContextXV2Obj)).inner,
+        2 => (*(this as *const D3D11ContextStdObj)).inner,
+        _ => hdr.inner,
+    }
+}
+
+fn decode_xbox_v2_topology(raw: u64) -> Option<u32> {
+    if raw == 0 {
+        return None;
+    }
+    if raw <= 64 {
+        return Some(raw as u32);
+    }
+    let pt = ((raw >> 41) & 0x3F) as u32;
+    let d3d = match pt {
+        1 => 1,   // POINTLIST
+        2 => 2,   // LINELIST
+        3 => 3,   // LINESTRIP
+        4 => 4,   // TRIANGLELIST
+        5 => 5,   // TRIANGLESTRIP
+        6 => 5,   // DI_PT_TRISTRIP -> TRIANGLESTRIP
+        9 => {
+            // DI_PT_PATCH: control-point count is encoded in bits 52..63
+            let cp = ((raw >> 52) & 0xFF) as u32;
+            if (1..=32).contains(&cp) { 32 + cp } else { 33 }
+        }
+        10 => 10, // LINELIST_ADJ
+        11 => 11, // LINESTRIP_ADJ
+        12 => 12, // TRIANGLELIST_ADJ
+        13 => 13, // TRIANGLESTRIP_ADJ
+        17 => 4,  // DI_PT_RECTLIST -> TRIANGLELIST (fullscreen 3-vert tri)
+        other if (33..=64).contains(&other) => other,
+        _ => 4,
+    };
+    Some(d3d)
+}
+
+#[inline(always)]
+unsafe fn ctx_sync_v2_topology(this: *mut c_void) {
+    let hdr = &*(this as *const D3D11ContextXObj);
+    if hdr.abi_v2 == 0 {
+        return;
+    }
+    let obj = &mut *(this as *mut D3D11ContextXV2Obj);
+    let d3d_topo = decode_xbox_v2_topology(obj.udm_topology).unwrap_or(4);
+    if obj.udm_topology != obj.last_topology {
+        obj.last_topology = obj.udm_topology;
+        static N: AtomicU32 = AtomicU32::new(0);
+        if N.fetch_add(1, Ordering::Relaxed) < 6 {
+            crate::xlog_info!("d3d11x: v2 m_Topology={:#018x} -> D3D_PRIMITIVE_TOPOLOGY={d3d_topo}", obj.udm_topology);
+        }
+    }
+    // Always sync PC topology before draw: ClearState() resets PC D3D11's topology to
+    // D3D_PRIMITIVE_TOPOLOGY_UNDEFINED (0) without changing Xbox's inline `udm_topology`.
+    let f: unsafe extern "system" fn(*mut c_void, u32) =
+        std::mem::transmute(pc_slot(obj.inner, 24));
+    f(obj.inner, d3d_topo);
+}
+
+unsafe fn wrap_context_x(inner: *mut c_void, dev_wrapper: *mut c_void) -> *mut c_void {
+    let mut flags = [0u8; 0x40];
+    if is_abi_v2() {
+        // Bit 0 (0x01) forces FastResources/CE-RAM out-of-line; Bit 1 (0x02) forces
+        // IASetInputLayout, VSSetShader, and PSSetShader out-of-line through m_Function.
+        flags[0] = 0xFF;
+        let vtbl = context_x_vtbl_v2();
+        Box::into_raw(Box::new(D3D11ContextXV2Obj {
+            vtbl,
+            refs: AtomicU32::new(1),
+            abi_v2: 1,
+            dev_wrapper,
+            private_data: ptr::null_mut(),
+            tiny_device: [0u8; 0x148],
+            udm_dirty_flags: 0,
+            udm_reserved1: 0,
+            udm_topology: 0,
+            udm_input_layout: ptr::null_mut(),
+            udm_vs: ptr::null_mut(),
+            udm_ps: ptr::null_mut(),
+            udm_reserved2: [0u32; 128],
+            out_of_line_flags: flags,
+            m_function: *vtbl,
+            inner,
+            last_topology: 0,
+            bound_vbs: [BoundPlacementBuf::EMPTY; 16],
+            bound_ib: BoundPlacementBuf::EMPTY,
+            batch_start: 0,
+            batch_capacity: 0,
+            shader_cb_known: [false; 6],
+            shader_cb_sizes: [[0; 14]; 6],
+            pending_cbs: [[PendingPlaceCb::EMPTY; 14]; 6],
+            cb_buckets: [[[ptr::null_mut(); 4]; 14]; 6],
+            cached_va_base: 0,
+            cached_va_end: 0,
+        })) as *mut c_void
+    } else {
+        flags[0] = 1; // ABI v1 m_OutOfLineFlags = 1
+        let vtbl = context_x_vtbl();
+        Box::into_raw(Box::new(D3D11ContextXObj {
+            vtbl,
+            refs: AtomicU32::new(1),
+            abi_v2: 0,
+            dev_wrapper,
+            private_data: ptr::null_mut(),
+            tiny_device: [0u8; 0x148],
+            out_of_line_flags: flags,
+            m_function: *vtbl,
+            inner,
+            batch_start: 0,
+            batch_capacity: 0,
+        })) as *mut c_void
+    }
+}
+
+unsafe extern "system" fn ctx_qi(this: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+    if ppv.is_null() { return E_POINTER; }
+    let g = *riid;
+    if g == IID_IUNKNOWN
+        || g == IID_IGRAPHICS_UNKNOWN
+        || g == IID_ID3D11_DEVICE_CHILD
+        || g == IID_ID3D11_CONTEXT
+        || g == IID_ID3D11_CONTEXT1
+        || g == IID_ID3D11_CONTEXT2
+        || is_context_x_iid(g)
+    {
+        ctx_add_ref(this);
+        *ppv = this;
+        return S_OK;
+    }
+    crate::xlog_info!("d3d11x: ID3D11DeviceContextX::QI unknown {g}");
+    *ppv = ptr::null_mut();
+    E_NOINTERFACE
+}
+unsafe extern "system" fn ctx_add_ref(this: *mut c_void) -> u32 {
+    (*(this as *mut D3D11ContextXObj)).refs.fetch_add(1, Ordering::Relaxed) + 1
+}
+unsafe extern "system" fn ctx_release(this: *mut c_void) -> u32 {
+    let obj = this as *mut D3D11ContextXObj;
+    let prev = (*obj).refs.fetch_sub(1, Ordering::AcqRel);
+    if prev == 1 {
+        let inner = ctx_inner(this);
+        let rel: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(pc_slot(inner, 2));
+        rel(inner);
+        if (*obj).abi_v2 == 2 {
+            drop(Box::from_raw(this as *mut D3D11ContextStdObj));
+        } else if (*obj).abi_v2 != 0 {
+            let v2 = this as *mut D3D11ContextXV2Obj;
+            for entry in &mut (*v2).bound_vbs {
+                if !entry.child.is_null() {
+                    child_release(entry.child);
+                    entry.child = ptr::null_mut();
+                }
+            }
+            if !(*v2).bound_ib.child.is_null() {
+                child_release((*v2).bound_ib.child);
+                (*v2).bound_ib.child = ptr::null_mut();
+            }
+            for st in &mut (*v2).cb_buckets {
+                for sl in st {
+                    for b in sl {
+                        if !b.is_null() {
+                            let rel_b: unsafe extern "system" fn(*mut c_void) -> u32 =
+                                std::mem::transmute(pc_slot(*b, 2));
+                            rel_b(*b);
+                            *b = ptr::null_mut();
+                        }
+                    }
+                }
+            }
+            drop(Box::from_raw(v2));
+        } else {
+            drop(Box::from_raw(obj));
+        }
+        0
+    } else {
+        prev - 1
+    }
+}
+unsafe extern "system" fn ctx_get_device(this: *mut c_void, out: *mut *mut c_void) {
+    if !out.is_null() {
+        let obj = &*(this as *mut D3D11ContextXObj);
+        if !obj.dev_wrapper.is_null() {
+            dev_add_ref(obj.dev_wrapper);
+        }
+        *out = obj.dev_wrapper;
+    }
+}
+unsafe extern "system" fn ctx_noop(_: *mut c_void, _: usize, _: usize, _: usize, _: usize) -> HRESULT { S_OK }
+unsafe extern "system" fn ctx_insert_fence(_: *mut c_void, _: u32) -> u64 {
+    FENCE_COUNTER.fetch_add(1, Ordering::Relaxed)
+}
+
+unsafe fn bind_single_slot(inner: *mut c_void, pc_slot_idx: usize, slot: u32, obj: *mut c_void) {
+    let pc_obj = unwrap_pc_child(obj);
+    let f: unsafe extern "system" fn(*mut c_void, u32, u32, *const *mut c_void) =
+        std::mem::transmute(pc_slot(inner, pc_slot_idx));
+    f(inner, slot, 1, &pc_obj);
+}
+
+macro_rules! ctx_fast_bind {
+    ($name:ident, $pc_slot:expr) => {
+        unsafe extern "system" fn $name(this: *mut c_void, slot: u32, res: *mut c_void) {
+            bind_single_slot(ctx_inner(this), $pc_slot, slot, res);
+        }
+    };
+}
+macro_rules! ctx_place_bind {
+    ($name:ident, $pc_slot:expr) => {
+        unsafe extern "system" fn $name(this: *mut c_void, slot: u32, res: *mut c_void, va: *mut c_void) {
+            let inner = ctx_inner(this);
+            if !va.is_null() {
+                sync_placement_buffer(inner, res, va, usize::MAX);
+            }
+            bind_single_slot(inner, $pc_slot, slot, res);
+        }
+    };
+}
+
+ctx_fast_bind!(ctx_ps_fast_cb, 16);  ctx_fast_bind!(ctx_ps_fast_srv, 8);   ctx_fast_bind!(ctx_ps_fast_smp, 10);
+ctx_fast_bind!(ctx_vs_fast_cb, 7);   ctx_fast_bind!(ctx_vs_fast_srv, 25);  ctx_fast_bind!(ctx_vs_fast_smp, 26);
+ctx_fast_bind!(ctx_gs_fast_cb, 22);  ctx_fast_bind!(ctx_gs_fast_srv, 31);  ctx_fast_bind!(ctx_gs_fast_smp, 32);
+ctx_fast_bind!(ctx_cs_fast_cb, 71);  ctx_fast_bind!(ctx_cs_fast_srv, 67);  ctx_fast_bind!(ctx_cs_fast_smp, 70);
+ctx_fast_bind!(ctx_hs_fast_cb, 62);  ctx_fast_bind!(ctx_hs_fast_srv, 59);  ctx_fast_bind!(ctx_hs_fast_smp, 61);
+ctx_fast_bind!(ctx_ds_fast_cb, 66);  ctx_fast_bind!(ctx_ds_fast_srv, 63);  ctx_fast_bind!(ctx_ds_fast_smp, 65);
+
+ctx_place_bind!(ctx_ps_place_cb, 16); ctx_place_bind!(ctx_ps_place_srv, 8);
+ctx_place_bind!(ctx_vs_place_cb, 7);  ctx_place_bind!(ctx_vs_place_srv, 25);
+ctx_place_bind!(ctx_gs_place_cb, 22); ctx_place_bind!(ctx_gs_place_srv, 31);
+ctx_place_bind!(ctx_cs_place_cb, 71); ctx_place_bind!(ctx_cs_place_srv, 67);
+ctx_place_bind!(ctx_hs_place_cb, 62); ctx_place_bind!(ctx_hs_place_srv, 59);
+ctx_place_bind!(ctx_ds_place_cb, 66); ctx_place_bind!(ctx_ds_place_srv, 63);
+
+unsafe extern "system" fn ctx_ia_fast_vb(this: *mut c_void, slot: u32, vb: *mut c_void, stride: u32) {
+    let inner = ctx_inner(this);
+    let pc_vb = unwrap_pc_child(vb);
+    let offset = 0u32;
+    let f: unsafe extern "system" fn(*mut c_void, u32, u32, *const *mut c_void, *const u32, *const u32) =
+        std::mem::transmute(pc_slot(inner, 18));
+    f(inner, slot, 1, &pc_vb, &stride, &offset);
+}
+#[inline(always)]
+unsafe fn is_placeholder_alias(child_ptr: *mut c_void) -> bool {
+    if child_kind_of(child_ptr) != Some(ChildKind::Resource) {
+        return false;
+    }
+    let child = &*(child_ptr as *const D3D11ChildObj);
+    child.placement_va.is_null() && child.placement_size > 4 * 1024 * 1024
+}
+
+#[inline(always)]
+unsafe fn is_placeholder_cb(child_ptr: *mut c_void) -> bool {
+    if child_kind_of(child_ptr) != Some(ChildKind::Resource) {
+        return false;
+    }
+    let child = &*(child_ptr as *const D3D11ChildObj);
+    child.placement_va.is_null() && (child.placement_bind & 4) != 0 && child.placement_size == 65536
+}
+
+#[inline(always)]
+unsafe fn v2_readable_bytes_cached(v2: &mut D3D11ContextXV2Obj, va: usize) -> usize {
+    if va >= v2.cached_va_base && va < v2.cached_va_end {
+        return v2.cached_va_end - va;
+    }
+    let avail = readable_cpu_bytes(va as *const c_void);
+    if avail >= 65536 {
+        v2.cached_va_base = va;
+        v2.cached_va_end = va.saturating_add(avail);
+    }
+    avail
+}
+
+#[inline(always)]
+unsafe fn v2_record_shader_cb_sizes(this: *mut c_void, stage: usize, shd: *mut c_void) {
+    if (*(this as *const D3D11ContextXObj)).abi_v2 == 0 || stage >= 6 {
+        return;
+    }
+    let v2 = &mut *(this as *mut D3D11ContextXV2Obj);
+    if !shd.is_null() && child_kind_of(shd) == Some(ChildKind::State) {
+        let child = &*(shd as *const D3D11ChildObj);
+        v2.shader_cb_known[stage] = child.has_cb_sizes != 0;
+        v2.shader_cb_sizes[stage] = child.cb_sizes;
+    } else {
+        v2.shader_cb_known[stage] = false;
+        v2.shader_cb_sizes[stage] = [0; 14];
+    }
+}
+
+unsafe fn v2_flush_pending_cbs(this: *mut c_void) {
+    if (*(this as *const D3D11ContextXObj)).abi_v2 == 0 {
+        return;
+    }
+    let v2 = &mut *(this as *mut D3D11ContextXV2Obj);
+    let inner = v2.inner;
+    let pc_dev = unwrap_pc_device(v2.dev_wrapper);
+    if pc_dev.is_null() {
+        return;
+    }
+    const STAGE_PC_CB_SLOT: [usize; 6] = [7, 62, 66, 22, 16, 71]; // VS, HS, DS, GS, PS, CS
+    let map_fn: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32, u32, *mut D3D11MappedSubresourceRaw) -> HRESULT =
+        std::mem::transmute(pc_slot(inner, 14));
+    let unmap_fn: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) =
+        std::mem::transmute(pc_slot(inner, 15));
+
+    for stage in 0..6usize {
+        let known = v2.shader_cb_known[stage];
+        for slot in 0..14usize {
+            let entry = v2.pending_cbs[stage][slot];
+            if entry.base_va == 0 {
+                continue;
+            }
+            let need = if known {
+                let sz = v2.shader_cb_sizes[stage][slot];
+                if sz == 0 {
+                    continue; // Active shader does not declare this CB slot
+                }
+                sz
+            } else {
+                65536
+            };
+            if !entry.dirty && entry.uploaded_bytes >= need {
+                continue;
+            }
+            let tier = if need <= CB_BUCKET_SIZES[0] {
+                0
+            } else if need <= CB_BUCKET_SIZES[1] {
+                1
+            } else if need <= CB_BUCKET_SIZES[2] {
+                2
+            } else {
+                3
+            };
+            let bucket_bytes = CB_BUCKET_SIZES[tier];
+            let mut pc_cb = v2.cb_buckets[stage][slot][tier];
+            if pc_cb.is_null() {
+                let desc = D3D11_BUFFER_DESC {
+                    ByteWidth: bucket_bytes,
+                    Usage: windows::Win32::Graphics::Direct3D11::D3D11_USAGE(2), // DYNAMIC
+                    BindFlags: 4,                                               // CONSTANT_BUFFER
+                    CPUAccessFlags: 0x10000,                                    // WRITE
+                    MiscFlags: 0,
+                    StructureByteStride: 0,
+                };
+                let create_buf: unsafe extern "system" fn(*mut c_void, *const D3D11_BUFFER_DESC, *const c_void, *mut *mut c_void) -> HRESULT =
+                    std::mem::transmute(pc_slot(pc_dev, 3));
+                let mut created: *mut c_void = ptr::null_mut();
+                if create_buf(pc_dev, &desc, ptr::null(), &mut created) >= 0 && !created.is_null() {
+                    v2.cb_buckets[stage][slot][tier] = created;
+                    pc_cb = created;
+                } else {
+                    continue;
+                }
+            }
+            let avail = v2_readable_bytes_cached(v2, entry.base_va);
+            if avail == 0 {
+                continue;
+            }
+            let copy_len = (need as usize).min(avail);
+            let mut mapped = D3D11MappedSubresourceRaw { p_data: ptr::null_mut(), row_pitch: 0, depth_pitch: 0 };
+            if map_fn(inner, pc_cb, 0, 4, 0, &mut mapped) >= 0 && !mapped.p_data.is_null() {
+                ptr::copy_nonoverlapping(entry.base_va as *const u8, mapped.p_data, copy_len);
+                if copy_len < need as usize {
+                    ptr::write_bytes(mapped.p_data.add(copy_len), 0, (need as usize) - copy_len);
+                }
+                unmap_fn(inner, pc_cb, 0);
+                STAT_SYNC_CALLS.fetch_add(1, Ordering::Relaxed);
+                STAT_SYNC_BYTES.fetch_add(need as u64, Ordering::Relaxed);
+                bind_raw_pc_slot(inner, STAGE_PC_CB_SLOT[stage], slot as u32, pc_cb);
+                v2.pending_cbs[stage][slot].dirty = false;
+                v2.pending_cbs[stage][slot].uploaded_bytes = need;
+            }
+        }
+    }
+}
+
+unsafe fn track_bound_vb(
+    this: *mut c_void,
+    slot: u32,
+    child_ptr: *mut c_void,
+    va: *const c_void,
+    bw: u32,
+    stride: u32,
+    pending_sync: bool,
+) {
+    if (*(this as *const D3D11ContextXObj)).abi_v2 == 0 || slot as usize >= 16 {
+        return;
+    }
+    let valid_child = if child_kind_of(child_ptr) == Some(ChildKind::Resource) { child_ptr } else { ptr::null_mut() };
+    let v2 = &mut *(this as *mut D3D11ContextXV2Obj);
+    let old = v2.bound_vbs[slot as usize].child;
+    if old != valid_child {
+        if !valid_child.is_null() {
+            child_add_ref(valid_child);
+        }
+        if !old.is_null() {
+            child_release(old);
+        }
+    }
+    v2.bound_vbs[slot as usize] = BoundPlacementBuf {
+        child: valid_child,
+        base_va: va as usize,
+        byte_width: bw,
+        stride,
+        pending_sync,
+        synced_len: 0,
+        dirty_lo: usize::MAX,
+        dirty_hi: 0,
+    };
+}
+
+unsafe fn track_bound_ib(
+    this: *mut c_void,
+    child_ptr: *mut c_void,
+    va: *const c_void,
+    bw: u32,
+    idx_bytes: u32,
+    pending_sync: bool,
+) {
+    if (*(this as *const D3D11ContextXObj)).abi_v2 == 0 {
+        return;
+    }
+    let valid_child = if child_kind_of(child_ptr) == Some(ChildKind::Resource) { child_ptr } else { ptr::null_mut() };
+    let v2 = &mut *(this as *mut D3D11ContextXV2Obj);
+    let old = v2.bound_ib.child;
+    if old != valid_child {
+        if !valid_child.is_null() {
+            child_add_ref(valid_child);
+        }
+        if !old.is_null() {
+            child_release(old);
+        }
+    }
+    v2.bound_ib = BoundPlacementBuf {
+        child: valid_child,
+        base_va: va as usize,
+        byte_width: bw,
+        stride: idx_bytes,
+        pending_sync,
+        synced_len: 0,
+        dirty_lo: usize::MAX,
+        dirty_hi: 0,
+    };
+}
+
+unsafe fn ctx_reset_v2_tracked_state(this: *mut c_void) {
+    if (*(this as *const D3D11ContextXObj)).abi_v2 == 0 {
+        return;
+    }
+    let v2 = &mut *(this as *mut D3D11ContextXV2Obj);
+    v2.last_topology = 0;
+    for entry in &mut v2.bound_vbs {
+        if !entry.child.is_null() {
+            child_release(entry.child);
+        }
+        *entry = BoundPlacementBuf::EMPTY;
+    }
+    if !v2.bound_ib.child.is_null() {
+        child_release(v2.bound_ib.child);
+    }
+    v2.bound_ib = BoundPlacementBuf::EMPTY;
+    v2.shader_cb_known = [false; 6];
+    v2.shader_cb_sizes = [[0; 14]; 6];
+    v2.pending_cbs = [[PendingPlaceCb::EMPTY; 14]; 6];
+}
+
+#[inline(always)]
+unsafe fn sync_pending_entry(inner: *mut c_void, entry: &mut BoundPlacementBuf, needed: usize) {
+    if entry.child.is_null() || entry.base_va == 0 || entry.byte_width == 0 {
+        return;
+    }
+    if !entry.pending_sync && needed <= entry.synced_len {
+        return;
+    }
+    let clamped = needed.clamp(1, entry.byte_width as usize);
+    let pc_res = (*(entry.child as *const D3D11ChildObj)).inner;
+    let _ = sync_pc_buffer_range(inner, pc_res, entry.base_va as *const c_void, 0, clamped);
+    entry.pending_sync = false;
+    entry.synced_len = clamped;
+}
+
+unsafe fn ctx_sync_pending_non_indexed(this: *mut c_void, vertex_count: u32, start_vertex: u32, min_inst_verts: u32) {
+    if (*(this as *const D3D11ContextXObj)).abi_v2 == 0 {
+        return;
+    }
+    let v2 = &mut *(this as *mut D3D11ContextXV2Obj);
+    let inner = v2.inner;
+    let vtx_end = (start_vertex as usize).saturating_add(vertex_count as usize).max(min_inst_verts as usize);
+    for entry in &mut v2.bound_vbs {
+        if entry.pending_sync || (entry.synced_len > 0 && vtx_end.saturating_mul(entry.stride.max(1) as usize) > entry.synced_len) {
+            let stride = entry.stride.max(1) as usize;
+            let needed = vtx_end.saturating_mul(stride).max(stride);
+            sync_pending_entry(inner, entry, needed);
+        }
+    }
+}
+
+unsafe fn ctx_sync_pending_indexed(
+    this: *mut c_void,
+    index_count: u32,
+    start_index: u32,
+    base_vertex: i32,
+    min_inst_verts: u32,
+) {
+    if (*(this as *const D3D11ContextXObj)).abi_v2 == 0 {
+        return;
+    }
+    let v2 = &mut *(this as *mut D3D11ContextXV2Obj);
+    let inner = v2.inner;
+    let idx_stride = v2.bound_ib.stride.clamp(2, 4) as usize;
+    let ib_needed = (start_index as usize)
+        .saturating_add(index_count as usize)
+        .saturating_mul(idx_stride)
+        .max(idx_stride);
+    if v2.bound_ib.pending_sync || (v2.bound_ib.synced_len > 0 && ib_needed > v2.bound_ib.synced_len) {
+        sync_pending_entry(inner, &mut v2.bound_ib, ib_needed);
+    }
+
+    let any_vb_pending = v2.bound_vbs.iter().any(|e| e.pending_sync || e.synced_len > 0);
+    if !any_vb_pending {
+        return;
+    }
+    // Determine exact max vertex index from CPU IB when readable so we upload exact mesh bytes
+    // (avoiding both 256 KiB waste on small meshes and 256 KiB truncation on large 3D meshes).
+    let mut max_vtx_end: Option<usize> = None;
+    if v2.bound_ib.base_va != 0 && index_count > 0 && index_count <= 2_000_000 {
+        let total_ib_bytes = (start_index as usize)
+            .saturating_add(index_count as usize)
+            .saturating_mul(idx_stride);
+        if readable_cpu_bytes(v2.bound_ib.base_va as *const c_void) >= total_ib_bytes {
+            let mut max_idx: u32 = 0;
+            if idx_stride == 2 {
+                let p = (v2.bound_ib.base_va as *const u16).add(start_index as usize);
+                for i in 0..index_count as usize {
+                    let v = *p.add(i);
+                    if v != 0xFFFF && (v as u32) > max_idx {
+                        max_idx = v as u32;
+                    }
+                }
+            } else {
+                let p = (v2.bound_ib.base_va as *const u32).add(start_index as usize);
+                for i in 0..index_count as usize {
+                    let v = *p.add(i);
+                    if v != 0xFFFF_FFFF && v > max_idx {
+                        max_idx = v;
+                    }
+                }
+            }
+            let end = (base_vertex.max(0) as usize)
+                .saturating_add(max_idx as usize)
+                .saturating_add(1)
+                .max(min_inst_verts as usize);
+            max_vtx_end = Some(end);
+        }
+    }
+    for entry in &mut v2.bound_vbs {
+        if !entry.pending_sync && entry.synced_len == 0 {
+            continue;
+        }
+        let stride = entry.stride.max(1) as usize;
+        let needed = match max_vtx_end {
+            Some(end) => end.saturating_mul(stride).max(stride),
+            None => 256 * 1024,
+        };
+        if entry.pending_sync || needed > entry.synced_len {
+            sync_pending_entry(inner, entry, needed);
+        }
+    }
+}
+
+unsafe fn ctx_sync_pending_indirect(this: *mut c_void) {
+    if (*(this as *const D3D11ContextXObj)).abi_v2 == 0 {
+        return;
+    }
+    let v2 = &mut *(this as *mut D3D11ContextXV2Obj);
+    let inner = v2.inner;
+    if v2.bound_ib.pending_sync {
+        sync_pending_entry(inner, &mut v2.bound_ib, 256 * 1024);
+    }
+    for entry in &mut v2.bound_vbs {
+        if entry.pending_sync {
+            sync_pending_entry(inner, entry, 256 * 1024);
+        }
+    }
+}
+
+/// Xbox One calls `FlushGpuCacheRange(flags, va + offset, size)` BEFORE CPU `memcpy`
+/// into `NO_OVERWRITE` ring buffers. Record the dirty byte range here and perform the
+/// actual PC `UpdateSubresource` upload right before `Draw*` (after `memcpy` completes!).
+unsafe extern "system" fn ctx_flush_gpu_cache_range(
+    this: *mut c_void,
+    _flags: u32,
+    p_base: *const c_void,
+    size_bytes: usize,
+) {
+    STAT_GPU_FLUSH.fetch_add(1, Ordering::Relaxed);
+    if (*(this as *const D3D11ContextXObj)).abi_v2 == 0 {
+        return;
+    }
+    let v2 = &mut *(this as *mut D3D11ContextXV2Obj);
+    let mark_dirty = |entry: &mut BoundPlacementBuf| {
+        if entry.child.is_null() || entry.base_va == 0 || entry.byte_width == 0 {
+            return;
+        }
+        let bw = entry.byte_width as usize;
+        if p_base.is_null() || size_bytes == 0 {
+            entry.dirty_lo = 0;
+            entry.dirty_hi = bw;
+        } else {
+            let flush_lo = p_base as usize;
+            let flush_hi = flush_lo.saturating_add(size_bytes);
+            let buf_end = entry.base_va.saturating_add(bw);
+            let lo = flush_lo.max(entry.base_va);
+            let hi = flush_hi.min(buf_end);
+            if lo < hi {
+                entry.dirty_lo = entry.dirty_lo.min(lo - entry.base_va);
+                entry.dirty_hi = entry.dirty_hi.max(hi - entry.base_va);
+            }
+        }
+    };
+    for entry in &mut v2.bound_vbs {
+        mark_dirty(entry);
+    }
+    mark_dirty(&mut v2.bound_ib);
+}
+
+#[inline(always)]
+unsafe fn ctx_flush_dirty_placement_buffers(this: *mut c_void) {
+    if (*(this as *const D3D11ContextXObj)).abi_v2 == 0 {
+        return;
+    }
+    let v2 = &mut *(this as *mut D3D11ContextXV2Obj);
+    let inner = v2.inner;
+    let flush_one = |entry: &mut BoundPlacementBuf, tag: &str| {
+        if !entry.child.is_null() && entry.base_va != 0 && entry.dirty_lo < entry.dirty_hi {
+            let off = entry.dirty_lo;
+            let len = entry.dirty_hi - entry.dirty_lo;
+            let pc_res = (*(entry.child as *const D3D11ChildObj)).inner;
+            let _ = sync_pc_buffer_range(inner, pc_res, (entry.base_va + off) as *const c_void, off, len);
+            entry.dirty_lo = usize::MAX;
+            entry.dirty_hi = 0;
+            static N: AtomicU32 = AtomicU32::new(0);
+            if N.fetch_add(1, Ordering::Relaxed) < 6 {
+                crate::xlog_info!("d3d11x: DirtySync({tag}, off={off}, len={len}, bw={})", entry.byte_width);
+            }
+        }
+    };
+    for entry in &mut v2.bound_vbs {
+        flush_one(entry, "VB");
+    }
+    flush_one(&mut v2.bound_ib, "IB");
+}
+
+unsafe extern "system" fn ctx_v2_s248(_this: *mut c_void, a1: usize, a2: usize, a3: usize, a4: usize) {
+    static N: AtomicU32 = AtomicU32::new(0);
+    if N.fetch_add(1, Ordering::Relaxed) < 4 {
+        crate::xlog_info!("d3d11x: v2 m_Function[248](a1={a1:#x}, a2={a2:#x}, a3={a3:#x}, a4={a4:#x})");
+    }
+}
+
+unsafe extern "system" fn ctx_ia_place_vb(this: *mut c_void, slot: u32, vb: *mut c_void, va: *mut c_void, stride: u32) {
+    let inner = ctx_inner(this);
+    let (bw, pending) = if !va.is_null() && is_placeholder_alias(vb) && (*(this as *const D3D11ContextXObj)).abi_v2 != 0 {
+        ((*(vb as *const D3D11ChildObj)).placement_size, true)
+    } else if !va.is_null() {
+        let cap = if is_placeholder_alias(vb) { 256 * 1024 } else { usize::MAX };
+        (sync_placement_buffer(inner, vb, va, cap), false)
+    } else {
+        (0, false)
+    };
+    track_bound_vb(this, slot, vb, va, bw, stride, pending);
+    ctx_ia_fast_vb(this, slot, vb, stride);
+}
+unsafe extern "system" fn ctx_ia_fast_ib(this: *mut c_void, hw_fmt: u32, ib: *mut c_void) {
+    ctx_ia_set_index_buffer(this, ib, hw_fmt, 0);
+}
+unsafe extern "system" fn ctx_ia_place_ib(this: *mut c_void, hw_fmt: u32, ib: *mut c_void, va: *mut c_void) {
+    let inner = ctx_inner(this);
+    let idx_bytes = if hw_fmt == 1 || hw_fmt == 42 { 4 } else { 2 };
+    let (bw, pending) = if !va.is_null() && is_placeholder_alias(ib) && (*(this as *const D3D11ContextXObj)).abi_v2 != 0 {
+        ((*(ib as *const D3D11ChildObj)).placement_size, true)
+    } else if !va.is_null() {
+        let cap = if is_placeholder_alias(ib) { 256 * 1024 } else { usize::MAX };
+        (sync_placement_buffer(inner, ib, va, cap), false)
+    } else {
+        (0, false)
+    };
+    static N: AtomicU32 = AtomicU32::new(0);
+    let k = N.fetch_add(1, Ordering::Relaxed);
+    if k < 5 {
+        crate::xlog_info!("d3d11x: IAPlaceIB(#{k}, fmt={hw_fmt}, va={:#x}, ib={:#x}, bw={bw}, deferred={pending})", va as usize, ib as usize);
+    }
+    track_bound_ib(this, ib, va, bw, idx_bytes, pending);
+    bind_index_buffer_inner(inner, ib, hw_fmt, 0);
+}
+unsafe extern "system" fn ctx_om_set_dss_x(this: *mut c_void, dss: *mut c_void) {
+    let inner = ctx_inner(this);
+    let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) =
+        std::mem::transmute(pc_slot(inner, 36));
+    f(inner, unwrap_pc_child(dss), 0);
+}
+unsafe extern "system" fn ctx_make_ce_space(_this: *mut c_void) -> *mut u32 {
+    static mut CE_SCRATCH: [u32; 1024] = [0u32; 1024];
+    ptr::addr_of_mut!(CE_SCRATCH) as *mut u32
+}
+/// Xbox One D3D11X inline out-of-line fast resource table (`SetFastResources_Debug`).
+/// Entries are 20 bytes: `[u32 header (tag_stage_slot_kind), u64 pObject, u64 pBaseAddress]`.
+/// - ABI v1 stage map: `0=VS, 1=PS, 2=GS, 3=HS, 4=DS, 5|6=CS`.
+/// - ABI v2 (`D3D11_STAGE`) map: `0=VS, 1=HS, 2=DS, 3=GS, 4=PS, 5=CS, 6=IA`.
+unsafe extern "system" fn ctx_set_fast_resources_debug(
+    this: *mut c_void,
+    p_start: *const u32,
+    p_end: *const u32,
+) {
+    if p_start.is_null() || p_end.is_null() || p_end <= p_start {
+        return;
+    }
+    let inner = ctx_inner(this);
+    let v2 = (*(this as *const D3D11ContextXObj)).abi_v2 != 0;
+    let mut cur = p_start as *const u8;
+    let end = p_end as *const u8;
+    while (end as usize).saturating_sub(cur as usize) >= 20 {
+        let hdr = ptr::read_unaligned(cur as *const u32);
+        let res = ptr::read_unaligned(cur.add(4) as *const *mut c_void);
+        let base_addr = ptr::read_unaligned(cur.add(12) as *const *mut c_void);
+        let tag = hdr >> 24;
+        let stage_raw = (hdr >> 16) & 0xFF;
+        let stage = stage_raw & 0x0F;
+        let slot = (hdr >> 8) & 0xFF;
+        let count = hdr & 0xFF;
+        let obj_kind = child_kind_of(res);
+
+        // Handle IA Placement/Fast Vertex Buffer (v2: tag 0x90/0x91, stage 6):
+        // Upper 16 bits of `base_addr` hold Stride; lower 48 bits hold pBaseAddress.
+        if v2 && count == 1 && matches!(tag, 0x90 | 0x91) && stage == 6 {
+            let raw = base_addr as u64;
+            let stride = (raw >> 48) as u32;
+            let va = (raw & 0x0000_FFFF_FFFF_FFFF) as *const c_void;
+            let (bw, pending) = if !va.is_null() && is_placeholder_alias(res) {
+                ((*(res as *const D3D11ChildObj)).placement_size, true)
+            } else if !res.is_null() {
+                (sync_placement_buffer(inner, res, va, usize::MAX), false)
+            } else {
+                (0, false)
+            };
+            track_bound_vb(this, slot, res, va, bw, stride, pending);
+            let pc_vb = unwrap_pc_child(res);
+            let offset = 0u32;
+            let n = STAT_FAST_VB.fetch_add(1, Ordering::Relaxed);
+            if n < 6 {
+                crate::xlog_info!(
+                    "d3d11x: FastVB(#{n}, slot={slot}, stride={stride}, va={:#x}, vb={:#x}, bw={bw}, deferred={pending})",
+                    va as usize, res as usize
+                );
+            }
+            let f: unsafe extern "system" fn(*mut c_void, u32, u32, *const *mut c_void, *const u32, *const u32) =
+                std::mem::transmute(pc_slot(inner, 18));
+            f(inner, slot, 1, &pc_vb, &stride, &offset);
+            cur = cur.add(20);
+            continue;
+        }
+
+        // Sync placement SRV/UAV backing buffers (0x81 = placement SRV, 0x89 = placement UAV).
+        if matches!(tag, 0x81 | 0x89) && obj_kind == Some(ChildKind::View) && !base_addr.is_null() {
+            sync_placement_view_buffer(inner, res, base_addr);
+        }
+
+        // Sync placement CB CPU bytes when `res` is a shader CB Resource (`stage < 6` on v2).
+        let is_cb_tag = (matches!(tag, 0x90 | 0x91) && (!v2 || stage < 6))
+            || (tag == 0xA0 && obj_kind == Some(ChildKind::Resource));
+        if is_cb_tag && obj_kind == Some(ChildKind::Resource) && !base_addr.is_null() {
+            if v2 && count == 1 && (stage as usize) < 6 && (slot as usize) < 14 && is_placeholder_cb(res) {
+                let v2_obj = &mut *(this as *mut D3D11ContextXV2Obj);
+                v2_obj.pending_cbs[stage as usize][slot as usize] = PendingPlaceCb {
+                    base_va: base_addr as usize,
+                    dirty: true,
+                    uploaded_bytes: 0,
+                };
+                STAT_FAST_CB.fetch_add(1, Ordering::Relaxed);
+                cur = cur.add(20);
+                continue;
+            }
+            let _ = sync_placement_buffer(inner, res, base_addr, usize::MAX);
+        }
+
+        if count == 1 {
+            match tag {
+                // 0x00: Non-batch Descriptor SRV / Sampler fallback (`SetFastResources_Debug`)
+                0x00 => {
+                    if !res.is_null() && readable_cpu_bytes(res) >= 16 {
+                        let magic = ptr::read_unaligned(res as *const u64);
+                        let raw_pc = ptr::read_unaligned((res as *const u8).add(8) as *const u64) as *mut c_void;
+                        if magic == DESC_SRV_MAGIC {
+                            let pc_srv_slot = if v2 {
+                                match stage {
+                                    0 => Some(25), 1 => Some(59), 2 => Some(63),
+                                    3 => Some(31), 4 => Some(8),  5 => Some(67),
+                                    _ => None,
+                                }
+                            } else {
+                                match stage {
+                                    0 => Some(25), 1 => Some(8),  2 => Some(31),
+                                    3 => Some(59), 4 => Some(63), 5 | 6 => Some(67),
+                                    _ => None,
+                                }
+                            };
+                            if let Some(s) = pc_srv_slot {
+                                bind_raw_pc_slot(inner, s, slot, raw_pc);
+                            }
+                        } else if magic == DESC_SMP_MAGIC {
+                            let pc_smp_slot = if v2 {
+                                match stage {
+                                    0 => Some(26), 1 => Some(61), 2 => Some(65),
+                                    3 => Some(32), 4 => Some(10), 5 => Some(70),
+                                    _ => None,
+                                }
+                            } else {
+                                match stage {
+                                    0 => Some(26), 1 => Some(10), 2 => Some(32),
+                                    3 => Some(61), 4 => Some(65), 5 | 6 => Some(70),
+                                    _ => None,
+                                }
+                            };
+                            if let Some(s) = pc_smp_slot {
+                                bind_raw_pc_slot(inner, s, slot, raw_pc);
+                            }
+                        }
+                    }
+                }
+                // SRV fast / placement bind (0x80 / 0x81)
+                0x80 | 0x81 if obj_kind != Some(ChildKind::State) => {
+                    let pc_srv_slot = if v2 {
+                        match stage {
+                            0 => Some(25), // VS
+                            1 => Some(59), // HS
+                            2 => Some(63), // DS
+                            3 => Some(31), // GS
+                            4 => Some(8),  // PS
+                            5 => Some(67), // CS
+                            _ => None,
+                        }
+                    } else {
+                        match stage {
+                            0 => Some(25), // VS
+                            1 => Some(8),  // PS
+                            2 => Some(31), // GS
+                            3 => Some(59), // HS
+                            4 => Some(63), // DS
+                            5 | 6 => Some(67), // CS
+                            _ => None,
+                        }
+                    };
+                    if let Some(s) = pc_srv_slot {
+                        bind_single_slot(inner, s, slot, res);
+                    }
+                }
+                // CB fast / placement bind (0x90 / 0x91; stage 6 on v2 is IA placement VB, skip CB bind)
+                0x90 | 0x91 => {
+                    let pc_cb_slot = if v2 {
+                        match stage {
+                            0 => Some(7),  // VS
+                            1 => Some(62), // HS
+                            2 => Some(66), // DS
+                            3 => Some(22), // GS
+                            4 => Some(16), // PS
+                            5 => Some(71), // CS
+                            _ => None,     // stage 6 = IA VB
+                        }
+                    } else {
+                        match stage {
+                            0 => Some(7),  // VS
+                            1 => Some(16), // PS
+                            2 => Some(22), // GS
+                            3 => Some(62), // HS
+                            4 => Some(66), // DS
+                            5 | 6 => Some(71), // CS
+                            _ => None,
+                        }
+                    };
+                    if let Some(s) = pc_cb_slot {
+                        if v2 && (stage as usize) < 6 && (slot as usize) < 14 {
+                            (*(this as *mut D3D11ContextXV2Obj)).pending_cbs[stage as usize][slot as usize] =
+                                PendingPlaceCb::EMPTY;
+                        }
+                        STAT_FAST_CB.fetch_add(1, Ordering::Relaxed);
+                        bind_single_slot(inner, s, slot, res);
+                    }
+                }
+                // 0xA0: Sampler (ChildKind::State) on v2, or CB (ChildKind::Resource) on v1
+                0xA0 => {
+                    if obj_kind == Some(ChildKind::State) {
+                        let pc_smp_slot = if v2 {
+                            match stage {
+                                0 => Some(26), // VS
+                                1 => Some(61), // HS
+                                2 => Some(65), // DS
+                                3 => Some(32), // GS
+                                4 => Some(10), // PS
+                                5 => Some(70), // CS
+                                _ => None,
+                            }
+                        } else {
+                            match stage {
+                                0 => Some(26), // VS
+                                1 => Some(10), // PS
+                                2 => Some(32), // GS
+                                3 => Some(61), // HS
+                                4 => Some(65), // DS
+                                5 | 6 => Some(70), // CS
+                                _ => None,
+                            }
+                        };
+                        if let Some(s) = pc_smp_slot {
+                            bind_single_slot(inner, s, slot, res);
+                        }
+                    } else {
+                        let pc_cb_slot = if v2 {
+                            match stage {
+                                0 => Some(7),  // VS
+                                1 => Some(62), // HS
+                                2 => Some(66), // DS
+                                3 => Some(22), // GS
+                                4 => Some(16), // PS
+                                5 => Some(71), // CS
+                                _ => None,
+                            }
+                        } else {
+                            match stage {
+                                0 => Some(7),  // VS
+                                1 => Some(16), // PS
+                                2 => Some(22), // GS
+                                3 => Some(62), // HS
+                                4 => Some(66), // DS
+                                5 | 6 => Some(71), // CS
+                                _ => None,
+                            }
+                        };
+                        if let Some(s) = pc_cb_slot {
+                            STAT_FAST_CB.fetch_add(1, Ordering::Relaxed);
+                            bind_single_slot(inner, s, slot, res);
+                        }
+                    }
+                }
+                // 0x88 / 0x89: CS UAV bind
+                0x88 | 0x89 if stage == 5 => {
+                    let pc_uav = unwrap_pc_child(res);
+                    let init_cnt = u32::MAX;
+                    let f: unsafe extern "system" fn(*mut c_void, u32, u32, *const *mut c_void, *const u32) =
+                        std::mem::transmute(pc_slot(inner, 68));
+                    f(inner, slot, 1, &pc_uav, &init_cnt);
+                }
+                _ => {
+                    static N: AtomicU32 = AtomicU32::new(0);
+                    if N.fetch_add(1, Ordering::Relaxed) < 8 {
+                        crate::xlog_info!("d3d11x: SetFastResources_Debug unknown hdr={hdr:#x} res={:#x}", res as usize);
+                    }
+                }
+            }
+        }
+        cur = cur.add(20);
+    }
+}
+
+#[inline(always)]
+unsafe fn bind_raw_pc_slot(inner: *mut c_void, pc_slot_idx: usize, slot: u32, pc_obj: *mut c_void) {
+    let f: unsafe extern "system" fn(*mut c_void, u32, u32, *const *mut c_void) =
+        std::mem::transmute(pc_slot(inner, pc_slot_idx));
+    f(inner, slot, 1, &pc_obj);
+}
+
+unsafe extern "system" fn ctx_begin_resource_batch(
+    this: *mut c_void,
+    p_buf: *mut c_void,
+    buf_size: u32,
+) {
+    let start = p_buf as usize;
+    let limit = start.saturating_add(buf_size as usize);
+    // m_TinyDevice.m_pBatchCurrent @ ctx+0x40, m_pBatchLimit @ ctx+0x48
+    ptr::write((this as *mut u8).add(0x40) as *mut usize, start);
+    ptr::write((this as *mut u8).add(0x48) as *mut usize, limit);
+    let hdr = &mut *(this as *mut D3D11ContextXObj);
+    if hdr.abi_v2 != 0 {
+        let v2 = &mut *(this as *mut D3D11ContextXV2Obj);
+        v2.batch_start = start;
+        v2.batch_capacity = buf_size;
+    } else {
+        hdr.batch_start = start;
+        hdr.batch_capacity = buf_size;
+    }
+}
+
+unsafe extern "system" fn ctx_end_resource_batch(
+    this: *mut c_void,
+    p_size_needed: *mut u32,
+) -> u32 {
+    let cur = ptr::read((this as *const u8).add(0x40) as *const usize);
+    ptr::write((this as *mut u8).add(0x40) as *mut usize, 0);
+    ptr::write((this as *mut u8).add(0x48) as *mut usize, 0);
+    let hdr = &mut *(this as *mut D3D11ContextXObj);
+    let (start, cap) = if hdr.abi_v2 != 0 {
+        let v2 = &mut *(this as *mut D3D11ContextXV2Obj);
+        let s = v2.batch_start;
+        let c = v2.batch_capacity;
+        v2.batch_start = 0;
+        v2.batch_capacity = 0;
+        (s, c)
+    } else {
+        let s = hdr.batch_start;
+        let c = hdr.batch_capacity;
+        hdr.batch_start = 0;
+        hdr.batch_capacity = 0;
+        (s, c)
+    };
+    let mut used = if start != 0 && cur >= start {
+        (cur - start) as u32
+    } else {
+        0
+    };
+    if cap > 0 && used > cap {
+        used = cap;
+    }
+    if !p_size_needed.is_null() {
+        *p_size_needed = used;
+    }
+    used
+}
+
+/// Replays Xbox One CE-RAM resource batches populated between `BeginResourceBatch` and
+/// `EndResourceBatch` (`SetFastResourcesFromBatch_Debug`).
+unsafe extern "system" fn ctx_set_fast_resources_from_batch_debug(
+    this: *mut c_void,
+    p_batch: *const u8,
+    size: u32,
+) {
+    if p_batch.is_null() || size < 4 {
+        return;
+    }
+    let inner = ctx_inner(this);
+    let total = size as usize;
+    let mut off = 0usize;
+    let mut srv_binds = 0u32;
+    let mut smp_binds = 0u32;
+    while off + 4 <= total {
+        let hdr = ptr::read_unaligned(p_batch.add(off) as *const u32);
+        let ce_off = hdr & 0xFFFF;
+        let dwords = ((hdr >> 16) & 0x0FFF) + 1;
+        let payload_bytes = (dwords as usize) * 4;
+        if off + 4 + payload_bytes > total {
+            break;
+        }
+        let payload = p_batch.add(off + 4);
+        // Verified Xbox One CE-RAM stage base table (stride 0x1370):
+        // CS=0x0000, VS=0x1C40, HS=0x2FB0, DS=0x4320, GS=0x5690, PS=0x6A00, IA=0x7D70
+        let (stage, base) = if ce_off < 0x1C40 {
+            (5u32, 0x0000u32) // CS
+        } else if ce_off < 0x2FB0 {
+            (0u32, 0x1C40u32) // VS
+        } else if ce_off < 0x4320 {
+            (1u32, 0x2FB0u32) // HS
+        } else if ce_off < 0x5690 {
+            (2u32, 0x4320u32) // DS
+        } else if ce_off < 0x6A00 {
+            (3u32, 0x5690u32) // GS
+        } else if ce_off < 0x7D70 {
+            (4u32, 0x6A00u32) // PS
+        } else {
+            (6u32, 0x7D70u32) // IA
+        };
+        if stage <= 5 {
+            let rel = ce_off - base;
+            if (0x0140..0x1140).contains(&rel) && payload_bytes >= 16 {
+                let base_slot = (rel - 0x0140) / 0x20;
+                let pc_srv_slot = match stage {
+                    0 => 25, // VS
+                    1 => 59, // HS
+                    2 => 63, // DS
+                    3 => 31, // GS
+                    4 => 8,  // PS
+                    _ => 67, // CS
+                };
+                let n_desc = (payload_bytes / 32).max(1);
+                for di in 0..n_desc {
+                    let p_desc = payload.add(di * 32);
+                    let magic = ptr::read_unaligned(p_desc as *const u64);
+                    let slot = base_slot + di as u32;
+                    if magic == DESC_SRV_MAGIC {
+                        let pc_srv = ptr::read_unaligned(p_desc.add(8) as *const u64) as *mut c_void;
+                        bind_raw_pc_slot(inner, pc_srv_slot, slot, pc_srv);
+                        srv_binds += 1;
+                    } else if magic == 0 {
+                        bind_raw_pc_slot(inner, pc_srv_slot, slot, ptr::null_mut());
+                        srv_binds += 1;
+                    }
+                }
+            } else if (0x1140..0x1240).contains(&rel) && payload_bytes >= 16 {
+                let base_slot = (rel - 0x1140) / 0x10;
+                let pc_smp_slot = match stage {
+                    0 => 26, // VS
+                    1 => 61, // HS
+                    2 => 65, // DS
+                    3 => 32, // GS
+                    4 => 10, // PS
+                    _ => 70, // CS
+                };
+                let n_desc = (payload_bytes / 16).max(1);
+                for di in 0..n_desc {
+                    let p_desc = payload.add(di * 16);
+                    let magic = ptr::read_unaligned(p_desc as *const u64);
+                    let slot = base_slot + di as u32;
+                    if magic == DESC_SMP_MAGIC {
+                        let pc_smp = ptr::read_unaligned(p_desc.add(8) as *const u64) as *mut c_void;
+                        bind_raw_pc_slot(inner, pc_smp_slot, slot, pc_smp);
+                        smp_binds += 1;
+                    } else if magic == 0 {
+                        bind_raw_pc_slot(inner, pc_smp_slot, slot, ptr::null_mut());
+                        smp_binds += 1;
+                    }
+                }
+            } else {
+                static UNK_N: AtomicU32 = AtomicU32::new(0);
+                if UNK_N.fetch_add(1, Ordering::Relaxed) < 8 {
+                    crate::xlog_info!(
+                        "d3d11x: ResourceBatch unhandled stage={stage} ce_off={ce_off:#x} rel={rel:#x} bytes={payload_bytes}"
+                    );
+                }
+            }
+        }
+        off += 4 + payload_bytes;
+    }
+    STAT_BATCH.fetch_add(1, Ordering::Relaxed);
+    static BATCH_N: AtomicU32 = AtomicU32::new(0);
+    let bn = BATCH_N.fetch_add(1, Ordering::Relaxed);
+    if bn < 6 {
+        crate::xlog_info!(
+            "d3d11x: SetFastResourcesFromBatch_Debug(#{bn}, size={size} -> srvs={srv_binds}, smps={smp_binds})"
+        );
+    }
+}
+unsafe extern "system" fn ctx_write_value_eop(_this: *mut c_void, dst: *mut u32, val: u32, _flags: u32) {
+    if !dst.is_null() {
+        ptr::write_volatile(dst, val);
+    }
+}
+unsafe extern "system" fn ctx_write_value_eop64(_this: *mut c_void, dst: *mut u64, val: u64, _flags: u32) {
+    if !dst.is_null() {
+        ptr::write_volatile(dst, val);
+    }
+}
+unsafe extern "system" fn ctx_copy_mem_to_mem(_this: *mut c_void, dst: *mut u8, src: *const u8, sz: usize) {
+    if !dst.is_null() && !src.is_null() && sz > 0 {
+        ptr::copy(src, dst, sz);
+    }
+}
+unsafe extern "system" fn ctx_fill_mem_u32(_this: *mut c_void, dst: *mut u32, sz: usize, val: u32) {
+    if !dst.is_null() && sz >= 4 {
+        for i in 0..(sz / 4) {
+            ptr::write(dst.add(i), val);
+        }
+    }
+}
+unsafe extern "system" fn ctx_clear_rtv_x(this: *mut c_void, rtv: *mut c_void, _flags: u32, rgba: *const f32) {
+    let inner = ctx_inner(this);
+    let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *const f32) =
+        std::mem::transmute(pc_slot(inner, 50));
+    f(inner, unwrap_pc_child(rtv), rgba);
+}
+
+// Xbox One shader/draw adaptations (shared between ABI v1 and ABI v2):
+unsafe extern "system" fn ctx_ps_set_shader(this: *mut c_void, ps: *mut c_void) {
+    let inner = ctx_inner(this);
+    v2_record_shader_cb_sizes(this, 4, ps);
+    if !ps.is_null() {
+        STAT_PS.fetch_add(1, Ordering::Relaxed);
+    }
+    let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *const *mut c_void, u32) =
+        std::mem::transmute(pc_slot(inner, 9));
+    f(inner, unwrap_pc_child(ps), ptr::null(), 0);
+}
+unsafe extern "system" fn ctx_vs_set_shader(this: *mut c_void, vs: *mut c_void) {
+    let inner = ctx_inner(this);
+    v2_record_shader_cb_sizes(this, 0, vs);
+    if !vs.is_null() {
+        STAT_VS.fetch_add(1, Ordering::Relaxed);
+    }
+    let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *const *mut c_void, u32) =
+        std::mem::transmute(pc_slot(inner, 11));
+    f(inner, unwrap_pc_child(vs), ptr::null(), 0);
+}
+unsafe extern "system" fn ctx_ia_set_input_layout(this: *mut c_void, il: *mut c_void) {
+    let inner = ctx_inner(this);
+    if !il.is_null() {
+        STAT_IL.fetch_add(1, Ordering::Relaxed);
+    }
+    let f: unsafe extern "system" fn(*mut c_void, *mut c_void) =
+        std::mem::transmute(pc_slot(inner, 17));
+    f(inner, unwrap_pc_child(il));
+}
+unsafe extern "system" fn ctx_gs_set_shader(this: *mut c_void, gs: *mut c_void) {
+    let inner = ctx_inner(this);
+    v2_record_shader_cb_sizes(this, 3, gs);
+    let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *const *mut c_void, u32) =
+        std::mem::transmute(pc_slot(inner, 23));
+    f(inner, unwrap_pc_child(gs), ptr::null(), 0);
+}
+unsafe extern "system" fn ctx_hs_set_shader(this: *mut c_void, hs: *mut c_void) {
+    let inner = ctx_inner(this);
+    v2_record_shader_cb_sizes(this, 1, hs);
+    let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *const *mut c_void, u32) =
+        std::mem::transmute(pc_slot(inner, 60));
+    f(inner, unwrap_pc_child(hs), ptr::null(), 0);
+}
+unsafe extern "system" fn ctx_ds_set_shader(this: *mut c_void, ds: *mut c_void) {
+    let inner = ctx_inner(this);
+    v2_record_shader_cb_sizes(this, 2, ds);
+    let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *const *mut c_void, u32) =
+        std::mem::transmute(pc_slot(inner, 64));
+    f(inner, unwrap_pc_child(ds), ptr::null(), 0);
+}
+unsafe extern "system" fn ctx_cs_set_shader(this: *mut c_void, cs: *mut c_void) {
+    let inner = ctx_inner(this);
+    v2_record_shader_cb_sizes(this, 5, cs);
+    let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *const *mut c_void, u32) =
+        std::mem::transmute(pc_slot(inner, 69));
+    f(inner, unwrap_pc_child(cs), ptr::null(), 0);
+}
+fn d3d11_dump_enabled() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("UCL_D3D11_DUMP").is_some())
+}
+
+unsafe fn dump_pc_draw_state(this: *mut c_void, draw_n: u64, count: u32, start: u32, base_vertex: i32) {
+    let inner = ctx_inner(this);
+    let rel = |p: *mut c_void| {
+        if !p.is_null() {
+            let f: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(pc_slot(p, 2));
+            f(p);
+        }
+    };
+    let mut vs: *mut c_void = ptr::null_mut();
+    let mut ps: *mut c_void = ptr::null_mut();
+    let mut il: *mut c_void = ptr::null_mut();
+    let mut topo: u32 = 0;
+    let mut n_cls: u32 = 0;
+    let get_ps: unsafe extern "system" fn(*mut c_void, *mut *mut c_void, *mut *mut c_void, *mut u32) =
+        std::mem::transmute(pc_slot(inner, 74));
+    let get_vs: unsafe extern "system" fn(*mut c_void, *mut *mut c_void, *mut *mut c_void, *mut u32) =
+        std::mem::transmute(pc_slot(inner, 76));
+    let get_il: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) =
+        std::mem::transmute(pc_slot(inner, 78));
+    let get_topo: unsafe extern "system" fn(*mut c_void, *mut u32) =
+        std::mem::transmute(pc_slot(inner, 83));
+    get_ps(inner, &mut ps, ptr::null_mut(), &mut n_cls);
+    get_vs(inner, &mut vs, ptr::null_mut(), &mut n_cls);
+    get_il(inner, &mut il);
+    get_topo(inner, &mut topo);
+
+    let mut vb0: *mut c_void = ptr::null_mut();
+    let mut stride0: u32 = 0;
+    let mut off0: u32 = 0;
+    let get_vb: unsafe extern "system" fn(*mut c_void, u32, u32, *mut *mut c_void, *mut u32, *mut u32) =
+        std::mem::transmute(pc_slot(inner, 79));
+    get_vb(inner, 0, 1, &mut vb0, &mut stride0, &mut off0);
+
+    let mut ib: *mut c_void = ptr::null_mut();
+    let mut ib_fmt: u32 = 0;
+    let mut ib_off: u32 = 0;
+    let get_ib: unsafe extern "system" fn(*mut c_void, *mut *mut c_void, *mut u32, *mut u32) =
+        std::mem::transmute(pc_slot(inner, 80));
+    get_ib(inner, &mut ib, &mut ib_fmt, &mut ib_off);
+
+    let mut vscb = [ptr::null_mut(); 4];
+    let mut pscb = [ptr::null_mut(); 4];
+    let mut pssrv = [ptr::null_mut(); 4];
+    let mut pssmp = [ptr::null_mut(); 2];
+    let get_vscb: unsafe extern "system" fn(*mut c_void, u32, u32, *mut *mut c_void) =
+        std::mem::transmute(pc_slot(inner, 72));
+    let get_pssrv: unsafe extern "system" fn(*mut c_void, u32, u32, *mut *mut c_void) =
+        std::mem::transmute(pc_slot(inner, 73));
+    let get_pssmp: unsafe extern "system" fn(*mut c_void, u32, u32, *mut *mut c_void) =
+        std::mem::transmute(pc_slot(inner, 75));
+    let get_pscb: unsafe extern "system" fn(*mut c_void, u32, u32, *mut *mut c_void) =
+        std::mem::transmute(pc_slot(inner, 77));
+    get_vscb(inner, 0, 4, vscb.as_mut_ptr());
+    get_pscb(inner, 0, 4, pscb.as_mut_ptr());
+    get_pssrv(inner, 0, 4, pssrv.as_mut_ptr());
+    get_pssmp(inner, 0, 2, pssmp.as_mut_ptr());
+
+    let mut rtvs = [ptr::null_mut(); 2];
+    let mut dsv: *mut c_void = ptr::null_mut();
+    let get_om: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void, *mut *mut c_void) =
+        std::mem::transmute(pc_slot(inner, 89));
+    get_om(inner, 2, rtvs.as_mut_ptr(), &mut dsv);
+
+    let mut rtv_wh = (0u32, 0u32, 0i32);
+    if !rtvs[0].is_null() {
+        let mut rres: *mut c_void = ptr::null_mut();
+        let gr: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) = std::mem::transmute(pc_slot(rtvs[0], 7));
+        gr(rtvs[0], &mut rres);
+        if !rres.is_null() {
+            let mut dim = 0u32;
+            let gt: unsafe extern "system" fn(*mut c_void, *mut u32) = std::mem::transmute(pc_slot(rres, 7));
+            gt(rres, &mut dim);
+            if dim == 3 {
+                let mut td: D3D11_TEXTURE2D_DESC = std::mem::zeroed();
+                let gd: unsafe extern "system" fn(*mut c_void, *mut D3D11_TEXTURE2D_DESC) = std::mem::transmute(pc_slot(rres, 10));
+                gd(rres, &mut td);
+                rtv_wh = (td.Width, td.Height, td.Format.0);
+            }
+            rel(rres);
+        }
+    }
+
+    let mut n_vp: u32 = 1;
+    let mut vp = [0.0f32; 6];
+    let get_vp: unsafe extern "system" fn(*mut c_void, *mut u32, *mut f32) =
+        std::mem::transmute(pc_slot(inner, 95));
+    get_vp(inner, &mut n_vp, vp.as_mut_ptr());
+
+    let mut n_sc: u32 = 1;
+    let mut sc = [0i32; 4];
+    let get_sc: unsafe extern "system" fn(*mut c_void, *mut u32, *mut i32) =
+        std::mem::transmute(pc_slot(inner, 96));
+    get_sc(inner, &mut n_sc, sc.as_mut_ptr());
+
+    let mut rs: *mut c_void = ptr::null_mut();
+    let get_rs: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) =
+        std::mem::transmute(pc_slot(inner, 94));
+    get_rs(inner, &mut rs);
+    let mut rs_words = [0u32; 10];
+    if !rs.is_null() {
+        let gd: unsafe extern "system" fn(*mut c_void, *mut u32) = std::mem::transmute(pc_slot(rs, 7));
+        gd(rs, rs_words.as_mut_ptr());
+    }
+
+    let mut bs: *mut c_void = ptr::null_mut();
+    let mut bf = [0.0f32; 4];
+    let mut smask: u32 = 0;
+    let get_bs: unsafe extern "system" fn(*mut c_void, *mut *mut c_void, *mut f32, *mut u32) =
+        std::mem::transmute(pc_slot(inner, 91));
+    get_bs(inner, &mut bs, bf.as_mut_ptr(), &mut smask);
+    let mut bs_bytes = [0u8; 264];
+    if !bs.is_null() {
+        let gd: unsafe extern "system" fn(*mut c_void, *mut u8) = std::mem::transmute(pc_slot(bs, 7));
+        gd(bs, bs_bytes.as_mut_ptr());
+    }
+    let rt0_blend_en = u32::from_le_bytes([bs_bytes[8], bs_bytes[9], bs_bytes[10], bs_bytes[11]]);
+    let rt0_wmask = bs_bytes[36];
+
+    let mut dss: *mut c_void = ptr::null_mut();
+    let mut sref: u32 = 0;
+    let get_dss: unsafe extern "system" fn(*mut c_void, *mut *mut c_void, *mut u32) =
+        std::mem::transmute(pc_slot(inner, 92));
+    get_dss(inner, &mut dss, &mut sref);
+    let mut dss_words = [0u32; 4];
+    if !dss.is_null() {
+        let gd: unsafe extern "system" fn(*mut c_void, *mut u32) = std::mem::transmute(pc_slot(dss, 7));
+        gd(dss, dss_words.as_mut_ptr());
+    }
+
+    crate::xlog_info!(
+        "d3d11x: DUMP DrawIdx(#{draw_n}, cnt={count}, start={start}, base={base_vertex}) vs={:#x} ps={:#x} il={:#x} topo={topo} vb0={:#x}(s={stride0},o={off0}) ib={:#x}(fmt={ib_fmt},o={ib_off}) rtv0={:#x}({}x{},fmt={}) dsv={:#x} vp({n_vp})=[{:.1},{:.1},{:.1},{:.1},{:.2},{:.2}] sc({n_sc})={sc:?} rs=(fill={},cull={},ccw={},clip={},scis={}) bs=(en={rt0_blend_en},wmask={rt0_wmask:#x},smask={smask:#x}) dss=(den={},dwm={},dfunc={}) vscb=[{},{},{},{}] pscb=[{},{},{},{}] pssrv=[{},{},{},{}] pssmp=[{},{}]",
+        vs as usize, ps as usize, il as usize,
+        vb0 as usize, ib as usize,
+        rtvs[0] as usize, rtv_wh.0, rtv_wh.1, rtv_wh.2, dsv as usize,
+        vp[0], vp[1], vp[2], vp[3], vp[4], vp[5],
+        rs_words[0], rs_words[1], rs_words[2], rs_words[6], rs_words[7],
+        dss_words[0], dss_words[1], dss_words[2],
+        (!vscb[0].is_null()) as u8, (!vscb[1].is_null()) as u8, (!vscb[2].is_null()) as u8, (!vscb[3].is_null()) as u8,
+        (!pscb[0].is_null()) as u8, (!pscb[1].is_null()) as u8, (!pscb[2].is_null()) as u8, (!pscb[3].is_null()) as u8,
+        (!pssrv[0].is_null()) as u8, (!pssrv[1].is_null()) as u8, (!pssrv[2].is_null()) as u8, (!pssrv[3].is_null()) as u8,
+        (!pssmp[0].is_null()) as u8, (!pssmp[1].is_null()) as u8,
+    );
+
+    if (*(this as *const D3D11ContextXObj)).abi_v2 != 0 {
+        let v2 = &*(this as *const D3D11ContextXV2Obj);
+        if v2.bound_ib.base_va != 0 && readable_cpu_bytes(v2.bound_ib.base_va as *const c_void) >= (start as usize + 6) * 2 {
+            let p = (v2.bound_ib.base_va as *const u16).add(start as usize);
+            let idx = [*p, *p.add(1), *p.add(2), *p.add(3), *p.add(4), *p.add(5)];
+            crate::xlog_info!("d3d11x: DUMP IB[start={start}]={idx:?}");
+        }
+        if v2.bound_vbs[0].base_va != 0 && stride0 >= 12 {
+            let byte_off = (base_vertex.max(0) as usize) * (stride0 as usize);
+            let p_va = (v2.bound_vbs[0].base_va + byte_off) as *const c_void;
+            if readable_cpu_bytes(p_va) >= (stride0 as usize) * 4 {
+                let mut verts = String::new();
+                for vi in 0..4usize {
+                    let fp = (v2.bound_vbs[0].base_va + byte_off + vi * stride0 as usize) as *const f32;
+                    verts.push_str(&format!("v{vi}=({:.3},{:.3},{:.3}) ", *fp, *fp.add(1), *fp.add(2)));
+                }
+                crate::xlog_info!("d3d11x: DUMP VB0[base={base_vertex}] {verts}");
+            }
+        }
+    }
+
+    rel(vs); rel(ps); rel(il); rel(vb0); rel(ib); rel(rs); rel(bs); rel(dss); rel(dsv);
+    for p in vscb { rel(p); }
+    for p in pscb { rel(p); }
+    for p in pssrv { rel(p); }
+    for p in pssmp { rel(p); }
+    for p in rtvs { rel(p); }
+}
+
+unsafe extern "system" fn ctx_draw_indexed(this: *mut c_void, start_and_count: u64, base_vertex: i32) {
+    // Xbox One packs (IndexCount << 32) | StartIndexLocation in both v1 and v2.
+    let start = (start_and_count & 0xFFFF_FFFF) as u32;
+    let count = (start_and_count >> 32) as u32;
+    ctx_sync_v2_topology(this);
+    v2_flush_pending_cbs(this);
+    ctx_sync_pending_indexed(this, count, start, base_vertex, 0);
+    ctx_flush_dirty_placement_buffers(this);
+    let inner = ctx_inner(this);
+    let n = STAT_DRAW_IDX.fetch_add(1, Ordering::Relaxed);
+    if n < 5 {
+        crate::xlog_info!("d3d11x: DrawIndexed(#{n}, count={count}, start={start}, base={base_vertex})");
+    }
+    if d3d11_dump_enabled() && matches!(n, 0 | 1 | 3 | 10 | 100 | 500) {
+        dump_pc_draw_state(this, n, count, start, base_vertex);
+    }
+    let f: unsafe extern "system" fn(*mut c_void, u32, u32, i32) = std::mem::transmute(pc_slot(inner, 12));
+    f(inner, count, start, base_vertex);
+}
+unsafe extern "system" fn ctx_draw(this: *mut c_void, vertex_count: u32, start_vertex: u32) {
+    ctx_sync_v2_topology(this);
+    v2_flush_pending_cbs(this);
+    ctx_sync_pending_non_indexed(this, vertex_count, start_vertex, 0);
+    ctx_flush_dirty_placement_buffers(this);
+    let inner = ctx_inner(this);
+    let n = STAT_DRAW.fetch_add(1, Ordering::Relaxed);
+    if n < 5 {
+        crate::xlog_info!("d3d11x: Draw(#{n}, verts={vertex_count}, start={start_vertex})");
+    }
+    let f: unsafe extern "system" fn(*mut c_void, u32, u32) = std::mem::transmute(pc_slot(inner, 13));
+    f(inner, vertex_count, start_vertex);
+}
+unsafe extern "system" fn ctx_map(
+    this: *mut c_void,
+    res: *mut c_void,
+    subresource: u32,
+    map_type: u32,
+    map_flags: u32,
+    mapped: *mut c_void,
+) -> HRESULT {
+    let pc_res = unwrap_pc_child(res);
+    if pc_res.is_null() {
+        STAT_MAP_ERR.fetch_add(1, Ordering::Relaxed);
+        static NULL_N: AtomicU32 = AtomicU32::new(0);
+        if NULL_N.fetch_add(1, Ordering::Relaxed) < 8 {
+            crate::xlog_warn!("d3d11x: Map(res=NULL, sub={subresource}, type={map_type}) -> E_INVALIDARG");
+        }
+        return E_INVALIDARG;
+    }
+    let inner = ctx_inner(this);
+    let pc_flags = map_flags & 0x0010_0000; // only D3D11_MAP_FLAG_DO_NOT_WAIT is valid on PC
+    let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32, u32, *mut c_void) -> HRESULT =
+        std::mem::transmute(pc_slot(inner, 14));
+    let hr = f(inner, pc_res, subresource, map_type, pc_flags, mapped);
+    if hr >= 0 {
+        STAT_MAP_OK.fetch_add(1, Ordering::Relaxed);
+    } else {
+        STAT_MAP_ERR.fetch_add(1, Ordering::Relaxed);
+        static N: AtomicU32 = AtomicU32::new(0);
+        if N.fetch_add(1, Ordering::Relaxed) < 8 {
+            crate::xlog_warn!("d3d11x: Map(sub={subresource}, type={map_type}, flags={map_flags:#x}->{pc_flags:#x}) -> hr={:#x}", hr as u32);
+        }
+    }
+    hr
+}
+unsafe extern "system" fn ctx_unmap(this: *mut c_void, res: *mut c_void, subresource: u32) {
+    let pc_res = unwrap_pc_child(res);
+    if pc_res.is_null() {
+        return;
+    }
+    let inner = ctx_inner(this);
+    STAT_UNMAP.fetch_add(1, Ordering::Relaxed);
+    let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) =
+        std::mem::transmute(pc_slot(inner, 15));
+    f(inner, pc_res, subresource);
+}
+unsafe extern "system" fn ctx_draw_indexed_instanced_v1(
+    this: *mut c_void,
+    index_count: u32,
+    instance_count: u32,
+    start_index: u32,
+    base_vertex: i32,
+    start_instance: u32,
+) {
+    let inner = ctx_inner(this);
+    let n = STAT_DRAW_IDX_INST.fetch_add(1, Ordering::Relaxed);
+    if n < 5 {
+        crate::xlog_info!(
+            "d3d11x: DrawIndexedInstanced_v1(#{n}, idx={index_count}, inst={instance_count}, startIdx={start_index}, baseVtx={base_vertex}, startInst={start_instance})"
+        );
+    }
+    let f: unsafe extern "system" fn(*mut c_void, u32, u32, u32, i32, u32) =
+        std::mem::transmute(pc_slot(inner, 20));
+    f(inner, index_count, instance_count, start_index, base_vertex, start_instance);
+}
+unsafe extern "system" fn ctx_draw_indexed_instanced_v2(
+    this: *mut c_void,
+    start_and_count: u64,
+    base_and_start_inst: u64,
+    instance_count: u32,
+) {
+    // Xbox One ABI v2+ (>= 6.2.13004):
+    //   rdx = (IndexCountPerInstance << 32) | StartIndexLocation
+    //   r8  = (StartInstanceLocation << 32) | (u32)(i32)BaseVertexLocation
+    //   r9  = InstanceCount
+    let start_index = (start_and_count & 0xFFFF_FFFF) as u32;
+    let index_count = (start_and_count >> 32) as u32;
+    let base_vertex = (base_and_start_inst & 0xFFFF_FFFF) as u32 as i32;
+    let start_instance = (base_and_start_inst >> 32) as u32;
+    ctx_sync_v2_topology(this);
+    v2_flush_pending_cbs(this);
+    ctx_sync_pending_indexed(this, index_count, start_index, base_vertex, instance_count.saturating_add(start_instance));
+    ctx_flush_dirty_placement_buffers(this);
+    let inner = ctx_inner(this);
+    let n = STAT_DRAW_IDX_INST.fetch_add(1, Ordering::Relaxed);
+    if n < 5 {
+        crate::xlog_info!(
+            "d3d11x: DrawIndexedInstanced(#{n}, idx={index_count}, inst={instance_count}, startIdx={start_index}, baseVtx={base_vertex}, startInst={start_instance})"
+        );
+    }
+    let f: unsafe extern "system" fn(*mut c_void, u32, u32, u32, i32, u32) =
+        std::mem::transmute(pc_slot(inner, 20));
+    f(inner, index_count, instance_count, start_index, base_vertex, start_instance);
+}
+unsafe extern "system" fn ctx_draw_instanced(this: *mut c_void, v_count: u32, start_v_and_i: u64, inst_count: u32) {
+    let start_v = (start_v_and_i & 0xFFFF_FFFF) as u32;
+    let start_i = (start_v_and_i >> 32) as u32;
+    ctx_sync_v2_topology(this);
+    v2_flush_pending_cbs(this);
+    ctx_sync_pending_non_indexed(this, v_count, start_v, inst_count.saturating_add(start_i));
+    ctx_flush_dirty_placement_buffers(this);
+    let inner = ctx_inner(this);
+    let f: unsafe extern "system" fn(*mut c_void, u32, u32, u32, u32) =
+        std::mem::transmute(pc_slot(inner, 21));
+    f(inner, v_count, inst_count, start_v, start_i);
+}
+unsafe extern "system" fn ctx_draw_auto(this: *mut c_void) {
+    ctx_sync_v2_topology(this);
+    v2_flush_pending_cbs(this);
+    ctx_sync_pending_indirect(this);
+    ctx_flush_dirty_placement_buffers(this);
+    let inner = ctx_inner(this);
+    let f: unsafe extern "system" fn(*mut c_void) = std::mem::transmute(pc_slot(inner, 38));
+    f(inner);
+}
+unsafe extern "system" fn ctx_draw_indexed_instanced_indirect(this: *mut c_void, buf: *mut c_void, aligned_off: u32) {
+    ctx_sync_v2_topology(this);
+    v2_flush_pending_cbs(this);
+    ctx_sync_pending_indirect(this);
+    ctx_flush_dirty_placement_buffers(this);
+    let inner = ctx_inner(this);
+    let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) = std::mem::transmute(pc_slot(inner, 39));
+    f(inner, unwrap_pc_child(buf), aligned_off);
+}
+unsafe extern "system" fn ctx_draw_instanced_indirect(this: *mut c_void, buf: *mut c_void, aligned_off: u32) {
+    ctx_sync_v2_topology(this);
+    v2_flush_pending_cbs(this);
+    ctx_sync_pending_indirect(this);
+    ctx_flush_dirty_placement_buffers(this);
+    let inner = ctx_inner(this);
+    let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) = std::mem::transmute(pc_slot(inner, 40));
+    f(inner, unwrap_pc_child(buf), aligned_off);
+}
+unsafe extern "system" fn ctx_dispatch(this: *mut c_void, x: u32, y: u32, z: u32) {
+    v2_flush_pending_cbs(this);
+    let inner = ctx_inner(this);
+    let f: unsafe extern "system" fn(*mut c_void, u32, u32, u32) = std::mem::transmute(pc_slot(inner, 41));
+    f(inner, x, y, z);
+}
+unsafe extern "system" fn ctx_dispatch_indirect(this: *mut c_void, buf: *mut c_void, aligned_off: u32) {
+    v2_flush_pending_cbs(this);
+    let inner = ctx_inner(this);
+    let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) = std::mem::transmute(pc_slot(inner, 42));
+    f(inner, unwrap_pc_child(buf), aligned_off);
+}
+unsafe extern "system" fn ctx_ia_set_vertex_buffers(
+    this: *mut c_void,
+    start: u32,
+    num: u32,
+    pp_vbs: *const *mut c_void,
+    strides: *const u32,
+    offsets: *const u32,
+) {
+    let inner = ctx_inner(this);
+    if (*(this as *const D3D11ContextXObj)).abi_v2 != 0 && !pp_vbs.is_null() {
+        for i in 0..(num as usize).min(16) {
+            let slot = start.saturating_add(i as u32);
+            if slot < 16 {
+                let vb = *pp_vbs.add(i);
+                let stride = if !strides.is_null() { *strides.add(i) } else { 0 };
+                let (va, bw) = if child_kind_of(vb) == Some(ChildKind::Resource) {
+                    let c = &*(vb as *const D3D11ChildObj);
+                    (c.placement_va as *const c_void, c.placement_size)
+                } else {
+                    (ptr::null(), 0)
+                };
+                track_bound_vb(this, slot, vb, va, bw, stride, false);
+            }
+        }
+    }
+    let mut buf = [ptr::null_mut(); 128];
+    let pc_arr = unwrap_pc_array(pp_vbs, num as usize, &mut buf);
+    let f: unsafe extern "system" fn(*mut c_void, u32, u32, *const *mut c_void, *const u32, *const u32) =
+        std::mem::transmute(pc_slot(inner, 18));
+    f(inner, start, num, pc_arr, strides, offsets);
+}
+unsafe fn bind_index_buffer_inner(inner: *mut c_void, buf: *mut c_void, fmt: u32, offset: u32) {
+    let pc_fmt = match fmt {
+        0 => 57, // DXGI_FORMAT_R16_UINT
+        1 => 42, // DXGI_FORMAT_R32_UINT
+        other => other,
+    };
+    static N: AtomicU32 = AtomicU32::new(0);
+    if N.fetch_add(1, Ordering::Relaxed) < 3 {
+        crate::xlog_info!("d3d11x: IASetIndexBuffer(fmt={fmt} -> pc_fmt={pc_fmt}, off={offset})");
+    }
+    let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32) =
+        std::mem::transmute(pc_slot(inner, 19));
+    f(inner, unwrap_pc_child(buf), pc_fmt, offset);
+}
+unsafe extern "system" fn ctx_ia_set_index_buffer(this: *mut c_void, buf: *mut c_void, fmt: u32, offset: u32) {
+    let inner = ctx_inner(this);
+    let (va, bw) = if !buf.is_null() {
+        let va = if child_kind_of(buf) == Some(ChildKind::Resource) {
+            (*(buf as *const D3D11ChildObj)).placement_va as *const c_void
+        } else {
+            ptr::null()
+        };
+        let bw = sync_placement_buffer(inner, buf, ptr::null(), usize::MAX);
+        (va, bw)
+    } else {
+        (ptr::null(), 0)
+    };
+    let idx_bytes = if fmt == 1 || fmt == 42 { 4 } else { 2 };
+    track_bound_ib(this, buf, va, bw, idx_bytes, false);
+    bind_index_buffer_inner(inner, buf, fmt, offset);
+}
+unsafe extern "system" fn ctx_ia_set_index_buffer_v2(this: *mut c_void, arg1: usize, arg2: usize, offset: u32) {
+    // ABI v2+ (6.2.13348): IASetIndexBuffer(HardwareIndexFormat, pIndexBuffer, Offset)
+    // Guard against both (NULL, fmt) and (pBuf, fmt) by checking which arg looks like a pointer.
+    let (buf, fmt) = if arg1 <= 0x1000 && (arg2 == 0 || arg2 > 0x1000) {
+        (arg2 as *mut c_void, arg1 as u32)
+    } else {
+        (arg1 as *mut c_void, arg2 as u32)
+    };
+    ctx_ia_set_index_buffer(this, buf, fmt, offset);
+}
+unsafe extern "system" fn ctx_clear_state(this: *mut c_void) {
+    let inner = ctx_inner(this);
+    ctx_reset_v2_tracked_state(this);
+    let f: unsafe extern "system" fn(*mut c_void) = std::mem::transmute(pc_slot(inner, 110));
+    f(inner);
+}
+
+unsafe extern "system" fn ctx_finish_command_list(
+    this: *mut c_void,
+    restore_state: i32,
+    pp_cmd_list: *mut *mut c_void,
+) -> HRESULT {
+    STAT_FINISH_CL.fetch_add(1, Ordering::Relaxed);
+    let inner = ctx_inner(this);
+    let dev = (*(this as *const D3D11ContextXObj)).dev_wrapper;
+    let f: unsafe extern "system" fn(*mut c_void, i32, *mut *mut c_void) -> HRESULT =
+        std::mem::transmute(pc_slot(inner, 114));
+    let mut pc_cl: *mut c_void = ptr::null_mut();
+    let hr = f(inner, restore_state, if pp_cmd_list.is_null() { ptr::null_mut() } else { &mut pc_cl });
+    if restore_state == 0 {
+        ctx_reset_v2_tracked_state(this);
+    }
+    if !pp_cmd_list.is_null() {
+        *pp_cmd_list = if hr >= 0 && !pc_cl.is_null() {
+            wrap_child(pc_cl, ChildKind::State, dev)
+        } else {
+            ptr::null_mut()
+        };
+    }
+    hr
+}
+unsafe fn resolve_om_dsv(num: u32, pp_rtvs: *const *mut c_void, dsv: *mut c_void) -> *mut c_void {
+    let pc_dsv = unwrap_pc_child(dsv);
+    if pc_dsv.is_null() || pp_rtvs.is_null() || num == 0 {
+        return pc_dsv;
+    }
+    if child_kind_of(dsv) != Some(ChildKind::View) {
+        return pc_dsv;
+    }
+    let d = &*(dsv as *const D3D11ChildObj);
+    if d.view_w == 0 || d.view_h == 0 {
+        return pc_dsv;
+    }
+    for i in 0..(num as usize).min(8) {
+        let rtv = *pp_rtvs.add(i);
+        if !rtv.is_null() && child_kind_of(rtv) == Some(ChildKind::View) {
+            let r = &*(rtv as *const D3D11ChildObj);
+            if r.view_w > 0 && r.view_h > 0 && (r.view_w != d.view_w || r.view_h != d.view_h || r.view_ms != d.view_ms) {
+                // Xbox One D3D11.X permits binding an RTV and DSV with different dimensions
+                // (e.g. a 1920x1920 tactical map RT with a 1920x1080 DSV). PC D3D11 rejects
+                // the entire OMSetRenderTargets call when dimensions differ, dropping all draws.
+                static N: AtomicU32 = AtomicU32::new(0);
+                if N.fetch_add(1, Ordering::Relaxed) < 8 {
+                    crate::xlog_info!(
+                        "d3d11x: OMSetRenderTargets RTV({}x{}, ms={}) != DSV({}x{}, ms={}) -> unbinding mismatched DSV",
+                        r.view_w, r.view_h, r.view_ms, d.view_w, d.view_h, d.view_ms
+                    );
+                }
+                return ptr::null_mut();
+            }
+            break;
+        }
+    }
+    pc_dsv
+}
+
+unsafe extern "system" fn ctx_om_set_render_targets(
+    this: *mut c_void,
+    num: u32,
+    pp_rtvs: *const *mut c_void,
+    dsv: *mut c_void,
+) {
+    let inner = ctx_inner(this);
+    STAT_OM_RT.fetch_add(1, Ordering::Relaxed);
+    let mut buf = [ptr::null_mut(); 128];
+    let pc_rtvs = unwrap_pc_array(pp_rtvs, num as usize, &mut buf);
+    let pc_dsv = resolve_om_dsv(num, pp_rtvs, dsv);
+    let f: unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void, *mut c_void) =
+        std::mem::transmute(pc_slot(inner, 33));
+    f(inner, num, pc_rtvs, pc_dsv);
+}
+unsafe extern "system" fn ctx_om_get_render_targets(
+    this: *mut c_void,
+    num: u32,
+    pp_rtvs: *mut *mut c_void,
+    pp_dsv: *mut *mut c_void,
+) {
+    let inner = ctx_inner(this);
+    let dev = (*(this as *const D3D11ContextXObj)).dev_wrapper;
+    let f: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void, *mut *mut c_void) =
+        std::mem::transmute(pc_slot(inner, 89));
+    f(inner, num, pp_rtvs, pp_dsv);
+    if !pp_rtvs.is_null() {
+        for i in 0..(num as usize).min(8) {
+            let p = *pp_rtvs.add(i);
+            if !p.is_null() {
+                *pp_rtvs.add(i) = wrap_child(p, ChildKind::View, dev);
+            }
+        }
+    }
+    if !pp_dsv.is_null() {
+        let p = *pp_dsv;
+        if !p.is_null() {
+            *pp_dsv = wrap_child(p, ChildKind::View, dev);
+        }
+    }
+}
+unsafe extern "system" fn ctx_clear_rtv(this: *mut c_void, rtv: *mut c_void, rgba: *const f32) {
+    let inner = ctx_inner(this);
+    let n = STAT_CLEAR_RTV.fetch_add(1, Ordering::Relaxed);
+    if d3d11_dump_enabled() && n < 10 && !rgba.is_null() {
+        let c = [*rgba, *rgba.add(1), *rgba.add(2), *rgba.add(3)];
+        crate::xlog_info!("d3d11x: DUMP ClearRTV(#{n}, rtv={:#x}, rgba={c:?})", rtv as usize);
+    }
+    let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *const f32) =
+        std::mem::transmute(pc_slot(inner, 50));
+    f(inner, unwrap_pc_child(rtv), rgba);
+}
+unsafe extern "system" fn ctx_om_set_rt_uav(
+    this: *mut c_void,
+    num_rtvs: u32,
+    pp_rtvs: *const *mut c_void,
+    dsv: *mut c_void,
+    uav_start: u32,
+    num_uavs: u32,
+    pp_uavs: *const *mut c_void,
+    init_counts: *const u32,
+) {
+    let inner = ctx_inner(this);
+    let mut b1 = [ptr::null_mut(); 128];
+    let mut b2 = [ptr::null_mut(); 128];
+    let pc_rtvs = unwrap_pc_array(pp_rtvs, num_rtvs as usize, &mut b1);
+    let pc_uavs = unwrap_pc_array(pp_uavs, num_uavs as usize, &mut b2);
+    let pc_dsv = resolve_om_dsv(num_rtvs, pp_rtvs, dsv);
+    let f: unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void, *mut c_void, u32, u32, *const *mut c_void, *const u32) =
+        std::mem::transmute(pc_slot(inner, 34));
+    f(inner, num_rtvs, pc_rtvs, pc_dsv, uav_start, num_uavs, pc_uavs, init_counts);
+}
+unsafe extern "system" fn ctx_so_set_targets(
+    this: *mut c_void,
+    num: u32,
+    pp_bufs: *const *mut c_void,
+    offsets: *const u32,
+) {
+    let inner = ctx_inner(this);
+    let mut buf = [ptr::null_mut(); 128];
+    let pc_bufs = unwrap_pc_array(pp_bufs, num as usize, &mut buf);
+    let f: unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void, *const u32) =
+        std::mem::transmute(pc_slot(inner, 37));
+    f(inner, num, pc_bufs, offsets);
+}
+unsafe extern "system" fn ctx_copy_subresource_region(
+    this: *mut c_void,
+    dst: *mut c_void,
+    dst_sub: u32,
+    dx: u32,
+    dy: u32,
+    dz: u32,
+    src: *mut c_void,
+    src_sub: u32,
+    src_box: *const c_void,
+) {
+    let inner = ctx_inner(this);
+    let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32, u32, u32, *mut c_void, u32, *const c_void) =
+        std::mem::transmute(pc_slot(inner, 46));
+    f(inner, unwrap_pc_child(dst), dst_sub, dx, dy, dz, unwrap_pc_child(src), src_sub, src_box);
+}
+unsafe extern "system" fn ctx_copy_resource(this: *mut c_void, dst: *mut c_void, src: *mut c_void) {
+    let inner = ctx_inner(this);
+    let pc_dst = unwrap_pc_child(dst);
+    let pc_src = unwrap_pc_child(src);
+    if !pc_dst.is_null() && !pc_src.is_null() {
+        static MISMATCH_N: AtomicU32 = AtomicU32::new(0);
+        let mut d1: u32 = 0;
+        let mut d2: u32 = 0;
+        let gt1: unsafe extern "system" fn(*mut c_void, *mut u32) = std::mem::transmute(pc_slot(pc_dst, 7));
+        let gt2: unsafe extern "system" fn(*mut c_void, *mut u32) = std::mem::transmute(pc_slot(pc_src, 7));
+        gt1(pc_dst, &mut d1);
+        gt2(pc_src, &mut d2);
+        if d1 == 3 && d2 == 3 {
+            let mut desc1: D3D11_TEXTURE2D_DESC = std::mem::zeroed();
+            let mut desc2: D3D11_TEXTURE2D_DESC = std::mem::zeroed();
+            let gd1: unsafe extern "system" fn(*mut c_void, *mut D3D11_TEXTURE2D_DESC) = std::mem::transmute(pc_slot(pc_dst, 10));
+            let gd2: unsafe extern "system" fn(*mut c_void, *mut D3D11_TEXTURE2D_DESC) = std::mem::transmute(pc_slot(pc_src, 10));
+            gd1(pc_dst, &mut desc1);
+            gd2(pc_src, &mut desc2);
+            if desc1.Width != desc2.Width || desc1.Height != desc2.Height || desc1.SampleDesc.Count != desc2.SampleDesc.Count {
+                if MISMATCH_N.fetch_add(1, Ordering::Relaxed) < 8 {
+                    crate::xlog_warn!(
+                        "d3d11x: CopyResource Tex2D mismatch dst={}x{} (fmt={:?}, ms={}) vs src={}x{} (fmt={:?}, ms={})",
+                        desc1.Width, desc1.Height, desc1.Format, desc1.SampleDesc.Count,
+                        desc2.Width, desc2.Height, desc2.Format, desc2.SampleDesc.Count
+                    );
+                }
+            }
+        }
+    }
+    let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) =
+        std::mem::transmute(pc_slot(inner, 47));
+    f(inner, pc_dst, pc_src);
+}
+unsafe extern "system" fn ctx_copy_structure_count(this: *mut c_void, dst: *mut c_void, off: u32, src_uav: *mut c_void) {
+    let inner = ctx_inner(this);
+    let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *mut c_void) =
+        std::mem::transmute(pc_slot(inner, 49));
+    f(inner, unwrap_pc_child(dst), off, unwrap_pc_child(src_uav));
+}
+unsafe extern "system" fn ctx_clear_dsv(this: *mut c_void, dsv: *mut c_void, flags: u32, depth: f32, stencil: u8) {
+    let inner = ctx_inner(this);
+    let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, f32, u8) =
+        std::mem::transmute(pc_slot(inner, 53));
+    f(inner, unwrap_pc_child(dsv), flags, depth, stencil);
+}
+unsafe extern "system" fn ctx_set_min_lod(this: *mut c_void, res: *mut c_void, lod: f32) {
+    let inner = ctx_inner(this);
+    let f: unsafe extern "system" fn(*mut c_void, *mut c_void, f32) =
+        std::mem::transmute(pc_slot(inner, 55));
+    f(inner, unwrap_pc_child(res), lod);
+}
+unsafe extern "system" fn ctx_get_min_lod(this: *mut c_void, res: *mut c_void) -> f32 {
+    let inner = ctx_inner(this);
+    let f: unsafe extern "system" fn(*mut c_void, *mut c_void) -> f32 =
+        std::mem::transmute(pc_slot(inner, 56));
+    f(inner, unwrap_pc_child(res))
+}
+unsafe extern "system" fn ctx_resolve_subresource(
+    this: *mut c_void,
+    dst: *mut c_void,
+    dst_sub: u32,
+    src: *mut c_void,
+    src_sub: u32,
+    fmt: u32,
+) {
+    let inner = ctx_inner(this);
+    let pc_dst = unwrap_pc_child(dst);
+    let pc_src = unwrap_pc_child(src);
+    let mut pc_fmt = fmt;
+    if !pc_dst.is_null() && matches!(fmt, 29 | 91 | 93) {
+        let mut dim: u32 = 0;
+        let get_type: unsafe extern "system" fn(*mut c_void, *mut u32) =
+            std::mem::transmute(pc_slot(pc_dst, 7));
+        get_type(pc_dst, &mut dim);
+        if dim == 3 {
+            let mut desc: D3D11_TEXTURE2D_DESC = std::mem::zeroed();
+            let get_desc: unsafe extern "system" fn(*mut c_void, *mut D3D11_TEXTURE2D_DESC) =
+                std::mem::transmute(pc_slot(pc_dst, 10));
+            get_desc(pc_dst, &mut desc);
+            if matches!(desc.Format.0, 28 | 87 | 88) {
+                pc_fmt = desc.Format.0 as u32;
+            }
+        }
+    }
+    let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *mut c_void, u32, u32) =
+        std::mem::transmute(pc_slot(inner, 57));
+    f(inner, pc_dst, dst_sub, pc_src, src_sub, pc_fmt);
+}
+
+macro_rules! ctx_fwd {
+    ($name:ident, $pc_slot:expr) => {
+        unsafe extern "system" fn $name(
+            this: *mut c_void,
+            a1: usize,
+            a2: usize,
+            a3: usize,
+            a4: usize,
+            a5: usize,
+            a6: usize,
+            a7: usize,
+            a8: usize,
+            a9: usize,
+        ) -> usize {
+            let inner = ctx_inner(this);
+            let f: unsafe extern "system" fn(*mut c_void, usize, usize, usize, usize, usize, usize, usize, usize, usize) -> usize =
+                std::mem::transmute(pc_slot(inner, $pc_slot));
+            f(inner, a1, a2, a3, a4, a5, a6, a7, a8, a9)
+        }
+    };
+}
+
+macro_rules! ctx_u1 {
+    ($name:ident, $pc_slot:expr) => {
+        unsafe extern "system" fn $name(
+            this: *mut c_void,
+            a1: *mut c_void,
+            a2: usize,
+            a3: usize,
+            a4: usize,
+            a5: usize,
+            a6: usize,
+        ) -> usize {
+            let inner = ctx_inner(this);
+            let f: unsafe extern "system" fn(*mut c_void, *mut c_void, usize, usize, usize, usize, usize) -> usize =
+                std::mem::transmute(pc_slot(inner, $pc_slot));
+            f(inner, unwrap_pc_child(a1), a2, a3, a4, a5, a6)
+        }
+    };
+}
+
+macro_rules! ctx_arr23 {
+    ($name:ident, $pc_slot:expr) => {
+        unsafe extern "system" fn $name(
+            this: *mut c_void,
+            start: u32,
+            num: u32,
+            arr: *const *mut c_void,
+            a4: usize,
+            a5: usize,
+        ) {
+            let inner = ctx_inner(this);
+            let mut buf = [ptr::null_mut(); 128];
+            let pc_arr = unwrap_pc_array(arr, num as usize, &mut buf);
+            let f: unsafe extern "system" fn(*mut c_void, u32, u32, *const *mut c_void, usize, usize) =
+                std::mem::transmute(pc_slot(inner, $pc_slot));
+            f(inner, start, num, pc_arr, a4, a5);
+        }
+    };
+}
+
+macro_rules! ctx_srv_v2 {
+    ($name:ident, $pc_slot:expr) => {
+        unsafe extern "system" fn $name(
+            this: *mut c_void,
+            a1: usize,
+            a2: usize,
+            a3: usize,
+        ) {
+            let inner = ctx_inner(this);
+            // Xbox One ABI v2+ (6.2.13348): XXSetShaderResources(ppSRVs, StartSlot, ((NumViews*8 - 1) << 16) | CeRamOffset)
+            // Fall back to standard (StartSlot, NumViews, ppSRVs) if a1 <= 128 and a3 looks like a pointer.
+            let (start, num, arr) = if a1 > 0x1000 {
+                let dwords_m1 = (a3 >> 16) as u32;
+                let count = ((dwords_m1.saturating_add(1)) / 8).clamp(1, 128);
+                (a2 as u32, count, a1 as *const *mut c_void)
+            } else if a3 > 0x1000 {
+                (a1 as u32, (a2 as u32).min(128), a3 as *const *mut c_void)
+            } else {
+                return;
+            };
+            let mut buf = [ptr::null_mut(); 128];
+            let pc_arr = unwrap_pc_array(arr, num as usize, &mut buf);
+            let f: unsafe extern "system" fn(*mut c_void, u32, u32, *const *mut c_void) =
+                std::mem::transmute(pc_slot(inner, $pc_slot));
+            f(inner, start, num, pc_arr);
+        }
+    };
+}
+
+ctx_srv_v2!(ctx_ps_srv_v2, 8);
+ctx_srv_v2!(ctx_vs_srv_v2, 25);
+ctx_srv_v2!(ctx_gs_srv_v2, 31);
+ctx_srv_v2!(ctx_hs_srv_v2, 59);
+ctx_srv_v2!(ctx_ds_srv_v2, 63);
+ctx_srv_v2!(ctx_cs_srv_v2, 67);
+
+// Direct 1:1 forwards & unwrappers (Xbox slot N -> PC slot N-1, because of SetPrivateDataInterfaceGraphics @ slot 7)
+ctx_fwd!(ctx_p04, 4); ctx_fwd!(ctx_p05, 5); ctx_fwd!(ctx_p06, 6);
+ctx_arr23!(ctx_p07, 7); ctx_arr23!(ctx_p08, 8); ctx_arr23!(ctx_p10, 10);
+ctx_fwd!(ctx_p13, 13); ctx_u1!(ctx_p14, 14); ctx_u1!(ctx_p15, 15);
+ctx_arr23!(ctx_p16, 16); ctx_u1!(ctx_p17, 17); ctx_arr23!(ctx_p18, 18);
+ctx_arr23!(ctx_p22, 22); ctx_fwd!(ctx_p24, 24); ctx_arr23!(ctx_p25, 25);
+ctx_arr23!(ctx_p26, 26); ctx_u1!(ctx_p27, 27); ctx_u1!(ctx_p28, 28);
+ctx_u1!(ctx_p29, 29); ctx_u1!(ctx_p30, 30); ctx_arr23!(ctx_p31, 31);
+ctx_arr23!(ctx_p32, 32);
+ctx_u1!(ctx_p35, 35); ctx_u1!(ctx_p36, 36);
+ctx_fwd!(ctx_p38, 38); ctx_u1!(ctx_p39, 39); ctx_u1!(ctx_p40, 40);
+ctx_fwd!(ctx_p41, 41); ctx_u1!(ctx_p42, 42); ctx_u1!(ctx_p43, 43);
+ctx_fwd!(ctx_p44, 44); ctx_fwd!(ctx_p45, 45);
+ctx_u1!(ctx_p48, 48);
+ctx_u1!(ctx_p50, 50); ctx_u1!(ctx_p51, 51); ctx_u1!(ctx_p52, 52);
+unsafe extern "system" fn ctx_exec_command_list(this: *mut c_void, cmd_list: *mut c_void, restore: i32) {
+    STAT_EXEC_CL.fetch_add(1, Ordering::Relaxed);
+    let inner = ctx_inner(this);
+    let f: unsafe extern "system" fn(*mut c_void, *mut c_void, i32) =
+        std::mem::transmute(pc_slot(inner, 58));
+    f(inner, unwrap_pc_child(cmd_list), restore);
+}
+ctx_u1!(ctx_p54, 54); ctx_arr23!(ctx_p59, 59);
+ctx_arr23!(ctx_p61, 61); ctx_arr23!(ctx_p62, 62); ctx_arr23!(ctx_p63, 63);
+ctx_arr23!(ctx_p65, 65); ctx_arr23!(ctx_p66, 66); ctx_arr23!(ctx_p67, 67);
+ctx_arr23!(ctx_p68, 68); ctx_arr23!(ctx_p70, 70); ctx_arr23!(ctx_p71, 71);
+ctx_fwd!(ctx_p72, 72); ctx_fwd!(ctx_p73, 73);
+ctx_fwd!(ctx_p74, 74); ctx_fwd!(ctx_p75, 75); ctx_fwd!(ctx_p76, 76);
+ctx_fwd!(ctx_p77, 77); ctx_fwd!(ctx_p78, 78); ctx_fwd!(ctx_p79, 79);
+ctx_fwd!(ctx_p80, 80); ctx_fwd!(ctx_p81, 81); ctx_fwd!(ctx_p82, 82);
+ctx_fwd!(ctx_p83, 83); ctx_fwd!(ctx_p84, 84); ctx_fwd!(ctx_p85, 85);
+ctx_fwd!(ctx_p86, 86); ctx_fwd!(ctx_p87, 87); ctx_fwd!(ctx_p88, 88);
+ctx_fwd!(ctx_p89, 89); ctx_fwd!(ctx_p90, 90); ctx_fwd!(ctx_p91, 91);
+ctx_fwd!(ctx_p92, 92); ctx_fwd!(ctx_p93, 93); ctx_fwd!(ctx_p94, 94);
+ctx_fwd!(ctx_p95, 95); ctx_fwd!(ctx_p96, 96); ctx_fwd!(ctx_p97, 97);
+ctx_fwd!(ctx_p98, 98); ctx_fwd!(ctx_p99, 99); ctx_fwd!(ctx_p100, 100);
+ctx_fwd!(ctx_p101, 101); ctx_fwd!(ctx_p102, 102); ctx_fwd!(ctx_p103, 103);
+ctx_fwd!(ctx_p104, 104); ctx_fwd!(ctx_p105, 105); ctx_fwd!(ctx_p106, 106);
+ctx_fwd!(ctx_p107, 107); ctx_fwd!(ctx_p108, 108); ctx_fwd!(ctx_p109, 109);
+ctx_fwd!(ctx_p110, 110); ctx_fwd!(ctx_p111, 111); ctx_fwd!(ctx_p112, 112);
+ctx_fwd!(ctx_p113, 113); ctx_fwd!(ctx_p114, 114);
+
+fn context_x_vtbl() -> &'static [usize; CTX_VTBL_LEN] {
+    static V: std::sync::OnceLock<[usize; CTX_VTBL_LEN]> = std::sync::OnceLock::new();
+    V.get_or_init(|| {
+        let mut s = [ctx_noop as usize; CTX_VTBL_LEN];
+        s[0] = ctx_qi as usize;
+        s[1] = ctx_add_ref as usize;
+        s[2] = ctx_release as usize;
+        s[3] = ctx_get_device as usize;
+        s[4] = ctx_p04 as usize;
+        s[5] = ctx_p05 as usize;
+        s[6] = ctx_p06 as usize;
+        s[7] = ctx_noop as usize; // SetPrivateDataInterfaceGraphics
+        // Xbox One ID3D11DeviceContext (ABI 6.2.11064..11294): slot k -> PC slot k-1
+        s[8] = ctx_p07 as usize;  // VSSetConstantBuffers
+        s[9] = ctx_p08 as usize;  // PSSetShaderResources
+        s[10] = ctx_ps_set_shader as usize; // PSSetShader (1 arg)
+        s[11] = ctx_p10 as usize; // PSSetSamplers
+        s[12] = ctx_vs_set_shader as usize; // VSSetShader (1 arg)
+        s[13] = ctx_draw_indexed as usize;  // DrawIndexed (packed u64: high=count, low=start)
+        s[14] = ctx_draw as usize; // Draw
+        s[15] = ctx_map as usize; // Map
+        s[16] = ctx_unmap as usize; // Unmap
+        s[17] = ctx_p16 as usize; // PSSetConstantBuffers
+        s[18] = ctx_ia_set_input_layout as usize; // IASetInputLayout
+        s[19] = ctx_ia_set_vertex_buffers as usize; // IASetVertexBuffers
+        s[20] = ctx_ia_set_index_buffer as usize; // IASetIndexBuffer
+        s[21] = ctx_draw_indexed_instanced_v1 as usize;
+        s[22] = ctx_draw_instanced as usize;
+        s[23] = ctx_p22 as usize; // GSSetConstantBuffers
+        s[24] = ctx_gs_set_shader as usize; // GSSetShader
+        s[25] = ctx_p24 as usize; // IASetPrimitiveTopology
+        s[26] = ctx_p25 as usize; // VSSetShaderResources
+        s[27] = ctx_p26 as usize; // VSSetSamplers
+        s[28] = ctx_p27 as usize; // Begin
+        s[29] = ctx_p28 as usize; // End
+        s[30] = ctx_p29 as usize; // GetData
+        s[31] = ctx_p30 as usize; // SetPredication
+        s[32] = ctx_p31 as usize; // GSSetShaderResources
+        s[33] = ctx_p32 as usize; // GSSetSamplers
+        s[34] = ctx_om_set_render_targets as usize; // OMSetRenderTargets (ctx + 0x2B8!)
+        s[35] = ctx_om_set_rt_uav as usize; s[36] = ctx_p35 as usize; s[37] = ctx_p36 as usize;
+        s[38] = ctx_so_set_targets as usize; s[39] = ctx_draw_auto as usize; s[40] = ctx_draw_indexed_instanced_indirect as usize;
+        s[41] = ctx_draw_instanced_indirect as usize; s[42] = ctx_dispatch as usize; s[43] = ctx_dispatch_indirect as usize;
+        s[44] = ctx_p43 as usize; s[45] = ctx_p44 as usize; s[46] = ctx_p45 as usize;
+        s[47] = ctx_copy_subresource_region as usize; s[48] = ctx_copy_resource as usize; s[49] = ctx_p48 as usize;
+        s[50] = ctx_copy_structure_count as usize;
+        s[51] = ctx_clear_rtv as usize; // ClearRenderTargetView (ctx + 0x340!)
+        s[52] = ctx_p51 as usize; s[53] = ctx_p52 as usize; s[54] = ctx_clear_dsv as usize;
+        s[55] = ctx_p54 as usize; s[56] = ctx_set_min_lod as usize; s[57] = ctx_get_min_lod as usize;
+        s[58] = ctx_resolve_subresource as usize; s[59] = ctx_exec_command_list as usize; s[60] = ctx_p59 as usize;
+        s[61] = ctx_hs_set_shader as usize;
+        s[62] = ctx_p61 as usize; s[63] = ctx_p62 as usize; s[64] = ctx_p63 as usize;
+        s[65] = ctx_ds_set_shader as usize;
+        s[66] = ctx_p65 as usize; s[67] = ctx_p66 as usize; s[68] = ctx_p67 as usize;
+        s[69] = ctx_p68 as usize;
+        s[70] = ctx_cs_set_shader as usize;
+        s[71] = ctx_p70 as usize; s[72] = ctx_p71 as usize; s[73] = ctx_p72 as usize;
+        s[74] = ctx_p73 as usize; s[75] = ctx_p74 as usize; s[76] = ctx_p75 as usize;
+        s[77] = ctx_p76 as usize; s[78] = ctx_p77 as usize; s[79] = ctx_p78 as usize;
+        s[80] = ctx_p79 as usize; s[81] = ctx_p80 as usize; s[82] = ctx_p81 as usize;
+        s[83] = ctx_p82 as usize; s[84] = ctx_p83 as usize; s[85] = ctx_p84 as usize;
+        s[86] = ctx_p85 as usize; s[87] = ctx_p86 as usize; s[88] = ctx_p87 as usize;
+        s[89] = ctx_p88 as usize; s[90] = ctx_om_get_render_targets as usize; s[91] = ctx_p90 as usize;
+        s[92] = ctx_p91 as usize; s[93] = ctx_p92 as usize; s[94] = ctx_p93 as usize;
+        s[95] = ctx_p94 as usize; s[96] = ctx_p95 as usize; s[97] = ctx_p96 as usize;
+        s[98] = ctx_p97 as usize; s[99] = ctx_p98 as usize; s[100] = ctx_p99 as usize;
+        s[101] = ctx_p100 as usize; s[102] = ctx_p101 as usize; s[103] = ctx_p102 as usize;
+        s[104] = ctx_p103 as usize; s[105] = ctx_p104 as usize; s[106] = ctx_p105 as usize;
+        s[107] = ctx_p106 as usize; s[108] = ctx_p107 as usize; s[109] = ctx_p108 as usize;
+        s[110] = ctx_p109 as usize; s[111] = ctx_clear_state as usize; s[112] = ctx_p111 as usize;
+        s[113] = ctx_p112 as usize; s[114] = ctx_p113 as usize; s[115] = ctx_finish_command_list as usize;
+        // ID3D11DeviceContextX (ABI 6.2.11064..6.2.11294, starting at slot 141 = PIXBeginEvent):
+        s[155] = ctx_insert_fence as usize;
+        s[161] = ctx_ps_fast_cb as usize;
+        s[162] = ctx_ps_fast_srv as usize;
+        s[163] = ctx_ps_fast_smp as usize;
+        s[164] = ctx_vs_fast_cb as usize;
+        s[165] = ctx_vs_fast_srv as usize;
+        s[166] = ctx_vs_fast_smp as usize;
+        s[167] = ctx_gs_fast_cb as usize;
+        s[168] = ctx_gs_fast_srv as usize;
+        s[169] = ctx_gs_fast_smp as usize;
+        s[170] = ctx_cs_fast_cb as usize;
+        s[171] = ctx_cs_fast_srv as usize;
+        s[172] = ctx_cs_fast_smp as usize;
+        s[173] = ctx_hs_fast_cb as usize;
+        s[174] = ctx_hs_fast_srv as usize;
+        s[175] = ctx_hs_fast_smp as usize;
+        s[176] = ctx_ds_fast_cb as usize;
+        s[177] = ctx_ds_fast_srv as usize;
+        s[178] = ctx_ds_fast_smp as usize;
+        s[179] = ctx_ia_fast_vb as usize;
+        s[180] = ctx_ia_fast_ib as usize;
+        s[181] = ctx_ps_place_cb as usize;
+        s[182] = ctx_ps_place_srv as usize;
+        s[183] = ctx_vs_place_cb as usize;
+        s[184] = ctx_vs_place_srv as usize;
+        s[185] = ctx_gs_place_cb as usize;
+        s[186] = ctx_gs_place_srv as usize;
+        s[187] = ctx_cs_place_cb as usize;
+        s[188] = ctx_cs_place_srv as usize;
+        s[189] = ctx_hs_place_cb as usize;
+        s[190] = ctx_hs_place_srv as usize;
+        s[191] = ctx_ds_place_cb as usize;
+        s[192] = ctx_ds_place_srv as usize;
+        s[193] = ctx_ia_place_vb as usize;
+        s[194] = ctx_ia_place_ib as usize;
+        s[207] = ctx_om_set_dss_x as usize;
+        s[209] = ctx_make_ce_space as usize;
+        s[210] = ctx_set_fast_resources_debug as usize;
+        s[211] = ctx_begin_resource_batch as usize;
+        s[212] = ctx_end_resource_batch as usize;
+        s[213] = ctx_set_fast_resources_from_batch_debug as usize;
+        s[215] = ctx_write_value_eop as usize;
+        s[216] = ctx_copy_mem_to_mem as usize;
+        s[217] = ctx_fill_mem_u32 as usize;
+        s[226] = ctx_clear_rtv_x as usize;
+        s[264] = ctx_write_value_eop64 as usize;
+        s
+    })
+}
+
+/// Xbox One ABI v2+ (`>= 6.2.13346`, `version >= 0x20000`):
+/// - `ID3D11DeviceChild` adds `SetName` at slot 8 (+1 shift on slots 9..25 vs v1).
+/// - `IASetPrimitiveTopology` is inlined into `D3D11XShaderUserDataManagerDraw::m_Topology` (+0x170)
+///   and removed from the vtable, so slots 26..115 (`VSSetShaderResources`..`FinishCommandList`)
+///   re-align with v1!
+/// - `ID3D11DeviceContextX` adds `PIXBeginEventEx` (142) and `PIXSetMarkerEx` (145), shifting
+///   ContextX methods by +2 (`InsertFence` @ 157, `MakeCeSpace` @ 211, `SetFastResources_Debug` @ 212).
+fn context_x_vtbl_v2() -> &'static [usize; CTX_VTBL_LEN] {
+    static V: std::sync::OnceLock<[usize; CTX_VTBL_LEN]> = std::sync::OnceLock::new();
+    V.get_or_init(|| {
+        let v1 = context_x_vtbl();
+        let mut s = [ctx_noop as usize; CTX_VTBL_LEN];
+        // ID3D11DeviceChild (0..8)
+        s[0..8].copy_from_slice(&v1[0..8]);
+        s[8] = ctx_noop as usize; // SetName(LPCWSTR)
+        // ID3D11DeviceContext BEFORE inline IASetPrimitiveTopology (9..25 = v1 8..24)
+        s[9] = ctx_p07 as usize;                  // VSSetConstantBuffers
+        s[10] = ctx_ps_srv_v2 as usize;           // PSSetShaderResources (v2 packed CE-RAM signature)
+        s[11] = ctx_ps_set_shader as usize;       // PSSetShader
+        s[12] = ctx_p10 as usize;                 // PSSetSamplers
+        s[13] = ctx_vs_set_shader as usize;       // VSSetShader
+        s[14] = ctx_draw_indexed as usize;        // DrawIndexed (packed u64)
+        s[15] = ctx_draw as usize;                // Draw
+        s[16] = ctx_map as usize;                 // Map
+        s[17] = ctx_unmap as usize;               // Unmap
+        s[18] = ctx_p16 as usize;                 // PSSetConstantBuffers
+        s[19] = ctx_ia_set_input_layout as usize; // IASetInputLayout
+        s[20] = ctx_ia_set_vertex_buffers as usize; // IASetVertexBuffers
+        s[21] = ctx_ia_set_index_buffer_v2 as usize; // IASetIndexBuffer(hw_fmt, buf, off)
+        s[22] = ctx_draw_indexed_instanced_v2 as usize;
+        s[23] = ctx_draw_instanced as usize;
+        s[24] = ctx_p22 as usize;                 // GSSetConstantBuffers
+        s[25] = ctx_gs_set_shader as usize;       // GSSetShader
+        // ID3D11DeviceContext AFTER removed inline IASetPrimitiveTopology (26..115 == v1 26..115!)
+        s[26..=115].copy_from_slice(&v1[26..=115]);
+        // Override remaining *SetShaderResources slots for ABI v2 packed CE-RAM signature
+        s[26] = ctx_vs_srv_v2 as usize;           // VSSetShaderResources
+        s[32] = ctx_gs_srv_v2 as usize;           // GSSetShaderResources
+        s[60] = ctx_hs_srv_v2 as usize;           // HSSetShaderResources
+        s[64] = ctx_ds_srv_v2 as usize;           // DSSetShaderResources
+        s[68] = ctx_cs_srv_v2 as usize;           // CSSetShaderResources
+        // ID3D11DeviceContextX (ABI >= 6.2.13346: +2 vs v1 for PIXBeginEventEx & PIXSetMarkerEx):
+        s[155] = ctx_flush_gpu_cache_range as usize;
+        s[157] = ctx_insert_fence as usize;
+        s[163] = ctx_ps_fast_cb as usize;
+        s[164] = ctx_ps_fast_srv as usize;
+        s[165] = ctx_ps_fast_smp as usize;
+        s[166] = ctx_vs_fast_cb as usize;
+        s[167] = ctx_vs_fast_srv as usize;
+        s[168] = ctx_vs_fast_smp as usize;
+        s[169] = ctx_gs_fast_cb as usize;
+        s[170] = ctx_gs_fast_srv as usize;
+        s[171] = ctx_gs_fast_smp as usize;
+        s[172] = ctx_cs_fast_cb as usize;
+        s[173] = ctx_cs_fast_srv as usize;
+        s[174] = ctx_cs_fast_smp as usize;
+        s[175] = ctx_hs_fast_cb as usize;
+        s[176] = ctx_hs_fast_srv as usize;
+        s[177] = ctx_hs_fast_smp as usize;
+        s[178] = ctx_ds_fast_cb as usize;
+        s[179] = ctx_ds_fast_srv as usize;
+        s[180] = ctx_ds_fast_smp as usize;
+        s[181] = ctx_ia_fast_vb as usize;
+        s[182] = ctx_ia_fast_ib as usize;
+        s[183] = ctx_ps_place_cb as usize;
+        s[184] = ctx_ps_place_srv as usize;
+        s[185] = ctx_vs_place_cb as usize;
+        s[186] = ctx_vs_place_srv as usize;
+        s[187] = ctx_gs_place_cb as usize;
+        s[188] = ctx_gs_place_srv as usize;
+        s[189] = ctx_cs_place_cb as usize;
+        s[190] = ctx_cs_place_srv as usize;
+        s[191] = ctx_hs_place_cb as usize;
+        s[192] = ctx_hs_place_srv as usize;
+        s[193] = ctx_ds_place_cb as usize;
+        s[194] = ctx_ds_place_srv as usize;
+        s[195] = ctx_ia_place_vb as usize;
+        s[196] = ctx_ia_place_ib as usize;
+        s[209] = ctx_om_set_dss_x as usize;
+        s[211] = ctx_make_ce_space as usize;
+        s[212] = ctx_set_fast_resources_debug as usize;
+        s[213] = ctx_begin_resource_batch as usize;
+        s[214] = ctx_end_resource_batch as usize;
+        s[215] = ctx_set_fast_resources_from_batch_debug as usize;
+        s[217] = ctx_write_value_eop as usize;
+        s[218] = ctx_copy_mem_to_mem as usize;
+        s[219] = ctx_fill_mem_u32 as usize;
+        s[228] = ctx_clear_rtv_x as usize;
+        s[248] = ctx_v2_s248 as usize;
+        s[266] = ctx_write_value_eop64 as usize;
+        s
+    })
+}
+
+// ---------------------------------------------------------------------------------------
+// D3D11DeviceXWrapper (Xbox One ID3D11DeviceX vtable: extra slot 37 SetPrivateDataInterfaceGraphics)
+// ---------------------------------------------------------------------------------------
+
+const DEVICE_WRAPPER_MAGIC: u64 = 0x5543_4C44_3131_5844; // "UCLD11XD"
+
+#[repr(C)]
+struct D3D11DeviceXObj {
+    vtbl: *const [usize; 90],
+    refs: AtomicU32,
+    _pad: u32,
+    magic: u64,
+    inner: *mut c_void,       // real PC ID3D11Device
+    ctx_wrapper: *mut c_void, // wrapped D3D11ContextXObj
+}
+
+unsafe fn unwrap_pc_device(p: *mut c_void) -> *mut c_void {
+    if p.is_null() {
+        return ptr::null_mut();
+    }
+    let obj = p as *const D3D11DeviceXObj;
+    if (*obj).magic == DEVICE_WRAPPER_MAGIC {
+        (*obj).inner
+    } else if (*(p as *const DxgiDeviceObj)).magic == DXGI_DEVICE_WRAPPER_MAGIC {
+        (*(p as *const DxgiDeviceObj)).inner
+    } else {
+        p
+    }
+}
+
+unsafe extern "system" fn dev_qi(this: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+    if ppv.is_null() { return E_POINTER; }
+    let obj = &*(this as *mut D3D11DeviceXObj);
+    let g = *riid;
+    if is_std_d3d11() && g == IID_ID3D11_PERF_DEVICEX {
+        dev_add_ref(this);
+        *ppv = Box::into_raw(Box::new(D3D11DeviceXEarlyObj {
+            vtbl: device_x_early_vtbl(),
+            refs: AtomicU32::new(1),
+            _pad: 0,
+            dev_wrapper: this,
+        })) as *mut c_void;
+        return S_OK;
+    }
+    if g == IID_IUNKNOWN
+        || g == IID_IGRAPHICS_UNKNOWN
+        || g == IID_ID3D11_DEVICE
+        || g == IID_ID3D11_DEVICE1
+        || g == IID_ID3D11_DEVICE2
+        || g == IID_ID3D11_DEVICEX
+        || g == IID_ID3D11_PERF_DEVICEX
+    {
+        dev_add_ref(this);
+        *ppv = this;
+        return S_OK;
+    }
+    if g == IID_IDXGI_DEVICE || g == IID_IDXGI_DEVICE1 || g == IID_IDXGI_DEVICE2 {
+        let pc_dev: ID3D11Device = ID3D11Device::from_raw_borrowed(&obj.inner).unwrap().clone();
+        match pc_dev.cast::<IDXGIDevice>() {
+            Ok(dxgi_dev) => {
+                *ppv = wrap_dxgi_device(dxgi_dev, this);
+                return S_OK;
+            }
+            Err(e) => return e.code().0,
+        }
+    }
+    if g == IID_ID3D11_MULTITHREAD || is_std_d3d11() {
+        let qi: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> HRESULT =
+            std::mem::transmute(pc_slot(obj.inner, 0));
+        let hr = qi(obj.inner, riid, ppv);
+        if hr >= 0 {
+            return hr;
+        }
+    }
+    crate::xlog_info!("d3d11x: ID3D11DeviceX::QI unknown {g}");
+    *ppv = ptr::null_mut();
+    E_NOINTERFACE
+}
+
+unsafe extern "system" fn dev_add_ref(this: *mut c_void) -> u32 {
+    (*(this as *mut D3D11DeviceXObj)).refs.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+unsafe extern "system" fn dev_release(this: *mut c_void) -> u32 {
+    let obj = this as *mut D3D11DeviceXObj;
+    let prev = (*obj).refs.fetch_sub(1, Ordering::AcqRel);
+    if prev == 1 {
+        let rel: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(pc_slot((*obj).inner, 2));
+        rel((*obj).inner);
+        drop(Box::from_raw(obj));
+        0
+    } else {
+        prev - 1
+    }
+}
+
+unsafe extern "system" fn dev_create_buffer(
+    this: *mut c_void,
+    desc: *const D3D11_BUFFER_DESC,
+    data: *const c_void,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    let obj = &*(this as *mut D3D11DeviceXObj);
+    let mut d = *desc;
+    d.MiscFlags = convert_misc_flags(d.MiscFlags);
+    if d.Usage == D3D11_USAGE_IMMUTABLE && data.is_null() {
+        d.Usage = D3D11_USAGE_DEFAULT;
+    }
+    STAT_CREATE_BUF.fetch_add(1, Ordering::Relaxed);
+    let f: unsafe extern "system" fn(*mut c_void, *const D3D11_BUFFER_DESC, *const c_void, *mut *mut c_void) -> HRESULT =
+        std::mem::transmute(pc_slot(obj.inner, 3));
+    let mut pc_out: *mut c_void = ptr::null_mut();
+    let hr = f(obj.inner, &d, data, if out.is_null() { ptr::null_mut() } else { &mut pc_out });
+    if !out.is_null() {
+        *out = if hr >= 0 && !pc_out.is_null() { wrap_child(pc_out, ChildKind::Resource, this) } else { ptr::null_mut() };
+    }
+    if hr < 0 {
+        if hr as u32 == 0x887A_0005 {
+            log_device_removed_reason(obj.inner, "CreateBuffer");
+        }
+        static N: AtomicU32 = AtomicU32::new(0);
+        if N.fetch_add(1, Ordering::Relaxed) < 12 {
+            crate::xlog_warn!(
+                "d3d11x: CreateBuffer failed hr={:#x} (bytes={}, usage={:?}, bind={:#x}, cpu={:#x}, misc={:#x}->{:#x})",
+                hr as u32, d.ByteWidth, d.Usage, d.BindFlags, d.CPUAccessFlags, (*desc).MiscFlags, d.MiscFlags
+            );
+        }
+    }
+    hr
+}
+
+unsafe extern "system" fn dev_create_tex1d(
+    this: *mut c_void,
+    desc: *const D3D11_TEXTURE1D_DESC,
+    data: *const c_void,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    let obj = &*(this as *mut D3D11DeviceXObj);
+    let mut d = *desc;
+    d.MiscFlags = convert_misc_flags(d.MiscFlags);
+    if d.Usage == D3D11_USAGE_IMMUTABLE && data.is_null() {
+        d.Usage = D3D11_USAGE_DEFAULT;
+    }
+    let f: unsafe extern "system" fn(*mut c_void, *const D3D11_TEXTURE1D_DESC, *const c_void, *mut *mut c_void) -> HRESULT =
+        std::mem::transmute(pc_slot(obj.inner, 4));
+    let mut pc_out: *mut c_void = ptr::null_mut();
+    let hr = f(obj.inner, &d, data, if out.is_null() { ptr::null_mut() } else { &mut pc_out });
+    if !out.is_null() {
+        *out = if hr >= 0 && !pc_out.is_null() { wrap_child(pc_out, ChildKind::Resource, this) } else { ptr::null_mut() };
+    }
+    hr
+}
+
+unsafe extern "system" fn dev_create_tex2d(
+    this: *mut c_void,
+    desc: *const D3D11_TEXTURE2D_DESC,
+    data: *const c_void,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    let obj = &*(this as *mut D3D11DeviceXObj);
+    let mut d = *desc;
+    d.MiscFlags = convert_misc_flags(d.MiscFlags);
+    if d.Usage == D3D11_USAGE_IMMUTABLE && data.is_null() {
+        d.Usage = D3D11_USAGE_DEFAULT;
+    }
+    STAT_CREATE_TEX2D.fetch_add(1, Ordering::Relaxed);
+    let f: unsafe extern "system" fn(*mut c_void, *const D3D11_TEXTURE2D_DESC, *const c_void, *mut *mut c_void) -> HRESULT =
+        std::mem::transmute(pc_slot(obj.inner, 5));
+    let mut pc_out: *mut c_void = ptr::null_mut();
+    let hr = f(obj.inner, &d, data, if out.is_null() { ptr::null_mut() } else { &mut pc_out });
+    if !out.is_null() {
+        *out = if hr >= 0 && !pc_out.is_null() { wrap_child(pc_out, ChildKind::Resource, this) } else { ptr::null_mut() };
+    }
+    if hr < 0 {
+        if hr as u32 == 0x887A_0005 {
+            log_device_removed_reason(obj.inner, "CreateTexture2D");
+        }
+        static N: AtomicU32 = AtomicU32::new(0);
+        if N.fetch_add(1, Ordering::Relaxed) < 12 {
+            crate::xlog_warn!(
+                "d3d11x: CreateTexture2D failed hr={:#x} ({}x{}, mips={}, arr={}, fmt={:?}, samples={}, bind={:#x}, misc={:#x}->{:#x})",
+                hr as u32, d.Width, d.Height, d.MipLevels, d.ArraySize, d.Format, d.SampleDesc.Count, d.BindFlags, (*desc).MiscFlags, d.MiscFlags
+            );
+        }
+    }
+    hr
+}
+
+unsafe extern "system" fn dev_create_tex3d(
+    this: *mut c_void,
+    desc: *const D3D11_TEXTURE3D_DESC,
+    data: *const c_void,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    let obj = &*(this as *mut D3D11DeviceXObj);
+    let mut d = *desc;
+    d.MiscFlags = convert_misc_flags(d.MiscFlags);
+    if d.Usage == D3D11_USAGE_IMMUTABLE && data.is_null() {
+        d.Usage = D3D11_USAGE_DEFAULT;
+    }
+    let f: unsafe extern "system" fn(*mut c_void, *const D3D11_TEXTURE3D_DESC, *const c_void, *mut *mut c_void) -> HRESULT =
+        std::mem::transmute(pc_slot(obj.inner, 6));
+    let mut pc_out: *mut c_void = ptr::null_mut();
+    let hr = f(obj.inner, &d, data, if out.is_null() { ptr::null_mut() } else { &mut pc_out });
+    if !out.is_null() {
+        *out = if hr >= 0 && !pc_out.is_null() { wrap_child(pc_out, ChildKind::Resource, this) } else { ptr::null_mut() };
+    }
+    hr
+}
+
+unsafe fn record_view_dims(view_wrap: *mut c_void, pc_res: *mut c_void, desc: *const c_void, is_dsv: bool) {
+    if view_wrap.is_null() || pc_res.is_null() {
+        return;
+    }
+    let mut dim: u32 = 0;
+    let get_type: unsafe extern "system" fn(*mut c_void, *mut u32) =
+        std::mem::transmute(pc_slot(pc_res, 7));
+    get_type(pc_res, &mut dim);
+    if dim != 3 {
+        return;
+    }
+    let mut td: D3D11_TEXTURE2D_DESC = std::mem::zeroed();
+    let get_desc: unsafe extern "system" fn(*mut c_void, *mut D3D11_TEXTURE2D_DESC) =
+        std::mem::transmute(pc_slot(pc_res, 10));
+    get_desc(pc_res, &mut td);
+    let mut mip: u32 = 0;
+    if !desc.is_null() {
+        let view_dim = ptr::read_unaligned((desc as *const u8).add(4) as *const u32);
+        if is_dsv {
+            // D3D11_DSV_DIMENSION_TEXTURE2D(3), TEXTURE2DARRAY(4): MipSlice @ +12 (after Flags @ +8)
+            if view_dim == 3 || view_dim == 4 {
+                mip = ptr::read_unaligned((desc as *const u8).add(12) as *const u32);
+            }
+        } else {
+            // D3D11_RTV_DIMENSION_TEXTURE2D(4), TEXTURE2DARRAY(5): MipSlice @ +8
+            if view_dim == 4 || view_dim == 5 {
+                mip = ptr::read_unaligned((desc as *const u8).add(8) as *const u32);
+            }
+        }
+    }
+    let shift = mip.min(15);
+    let child = &mut *(view_wrap as *mut D3D11ChildObj);
+    child.view_w = (td.Width >> shift).max(1);
+    child.view_h = (td.Height >> shift).max(1);
+    child.view_ms = td.SampleDesc.Count.max(1);
+}
+
+macro_rules! dev_create_view {
+    ($name:ident, $pc_slot:expr) => {
+        unsafe extern "system" fn $name(
+            this: *mut c_void,
+            res: *mut c_void,
+            desc: *const c_void,
+            out: *mut *mut c_void,
+        ) -> HRESULT {
+            let obj = &*(this as *mut D3D11DeviceXObj);
+            let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *const c_void, *mut *mut c_void) -> HRESULT =
+                std::mem::transmute(pc_slot(obj.inner, $pc_slot));
+            let pc_res = unwrap_pc_child(res);
+            let mut pc_out: *mut c_void = ptr::null_mut();
+            let hr = f(obj.inner, pc_res, desc, if out.is_null() { ptr::null_mut() } else { &mut pc_out });
+            if !out.is_null() {
+                let w = if hr >= 0 && !pc_out.is_null() { wrap_child(pc_out, ChildKind::View, this) } else { ptr::null_mut() };
+                if !w.is_null() && !is_std_d3d11() && ($pc_slot == 9 || $pc_slot == 10) {
+                    record_view_dims(w, pc_res, desc, $pc_slot == 10);
+                }
+                *out = w;
+            }
+            if hr < 0 {
+                static N: AtomicU32 = AtomicU32::new(0);
+                if N.fetch_add(1, Ordering::Relaxed) < 8 {
+                    crate::xlog_warn!("d3d11x: {} failed hr={:#x}", stringify!($name), hr as u32);
+                }
+            }
+            hr
+        }
+    };
+}
+
+dev_create_view!(dev_create_srv, 7);
+dev_create_view!(dev_create_uav, 8);
+dev_create_view!(dev_create_rtv, 9);
+dev_create_view!(dev_create_dsv, 10);
+
+unsafe extern "system" fn dev_create_input_layout(
+    this: *mut c_void,
+    elems: *const c_void,
+    num: u32,
+    bc: *const c_void,
+    len: usize,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    let obj = &*(this as *mut D3D11DeviceXObj);
+    let f: unsafe extern "system" fn(*mut c_void, *const c_void, u32, *const c_void, usize, *mut *mut c_void) -> HRESULT =
+        std::mem::transmute(pc_slot(obj.inner, 11));
+    let mut pc_out: *mut c_void = ptr::null_mut();
+    let hr = f(obj.inner, elems, num, bc, len, if out.is_null() { ptr::null_mut() } else { &mut pc_out });
+    if !out.is_null() {
+        *out = if hr >= 0 && !pc_out.is_null() { wrap_child(pc_out, ChildKind::State, this) } else { ptr::null_mut() };
+    }
+    if hr < 0 {
+        static N: AtomicU32 = AtomicU32::new(0);
+        if N.fetch_add(1, Ordering::Relaxed) < 8 {
+            crate::xlog_warn!("d3d11x: CreateInputLayout(num={num}, len={len}) failed hr={:#x}", hr as u32);
+        }
+    }
+    hr
+}
+
+unsafe extern "system" fn dev_create_vs(
+    this: *mut c_void,
+    bc: *const c_void,
+    len: usize,
+    cl: *mut c_void,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    let obj = &*(this as *mut D3D11DeviceXObj);
+    STAT_CREATE_SHD.fetch_add(1, Ordering::Relaxed);
+    let f: unsafe extern "system" fn(*mut c_void, *const c_void, usize, *mut c_void, *mut *mut c_void) -> HRESULT =
+        std::mem::transmute(pc_slot(obj.inner, 12));
+    let mut pc_out: *mut c_void = ptr::null_mut();
+    let hr = f(obj.inner, bc, len, cl, if out.is_null() { ptr::null_mut() } else { &mut pc_out });
+    if !out.is_null() {
+        *out = if hr >= 0 && !pc_out.is_null() {
+            let w = wrap_child(pc_out, ChildKind::State, this);
+            if !is_std_d3d11() {
+                if let Some(sizes) = parse_dxbc_cb_sizes(bc, len) {
+                    let c = &mut *(w as *mut D3D11ChildObj);
+                    c.has_cb_sizes = 1;
+                    c.cb_sizes = sizes;
+                }
+            }
+            w
+        } else {
+            ptr::null_mut()
+        };
+    }
+    static OK_N: AtomicU32 = AtomicU32::new(0);
+    static ERR_N: AtomicU32 = AtomicU32::new(0);
+    if hr >= 0 {
+        if OK_N.fetch_add(1, Ordering::Relaxed) < 3 {
+            crate::xlog_info!("d3d11x: CreateVertexShader(len={len}) -> S_OK");
+        }
+    } else if ERR_N.fetch_add(1, Ordering::Relaxed) < 10 {
+        let tag = if !bc.is_null() && len >= 4 {
+            std::slice::from_raw_parts(bc as *const u8, 4)
+        } else {
+            &[]
+        };
+        crate::xlog_warn!("d3d11x: CreateVertexShader(len={len}, tag={tag:02x?}) -> hr={:#x}", hr as u32);
+    }
+    hr
+}
+
+unsafe extern "system" fn dev_create_ps(
+    this: *mut c_void,
+    bc: *const c_void,
+    len: usize,
+    cl: *mut c_void,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    let obj = &*(this as *mut D3D11DeviceXObj);
+    STAT_CREATE_SHD.fetch_add(1, Ordering::Relaxed);
+    let f: unsafe extern "system" fn(*mut c_void, *const c_void, usize, *mut c_void, *mut *mut c_void) -> HRESULT =
+        std::mem::transmute(pc_slot(obj.inner, 15));
+    let mut pc_out: *mut c_void = ptr::null_mut();
+    let hr = f(obj.inner, bc, len, cl, if out.is_null() { ptr::null_mut() } else { &mut pc_out });
+    if !out.is_null() {
+        *out = if hr >= 0 && !pc_out.is_null() {
+            let w = wrap_child(pc_out, ChildKind::State, this);
+            if !is_std_d3d11() {
+                if let Some(sizes) = parse_dxbc_cb_sizes(bc, len) {
+                    let c = &mut *(w as *mut D3D11ChildObj);
+                    c.has_cb_sizes = 1;
+                    c.cb_sizes = sizes;
+                }
+            }
+            w
+        } else {
+            ptr::null_mut()
+        };
+    }
+    static OK_N: AtomicU32 = AtomicU32::new(0);
+    static ERR_N: AtomicU32 = AtomicU32::new(0);
+    if hr >= 0 {
+        if OK_N.fetch_add(1, Ordering::Relaxed) < 3 {
+            crate::xlog_info!("d3d11x: CreatePixelShader(len={len}) -> S_OK");
+        }
+    } else if ERR_N.fetch_add(1, Ordering::Relaxed) < 10 {
+        let tag = if !bc.is_null() && len >= 4 {
+            std::slice::from_raw_parts(bc as *const u8, 4)
+        } else {
+            &[]
+        };
+        crate::xlog_warn!("d3d11x: CreatePixelShader(len={len}, tag={tag:02x?}) -> hr={:#x}", hr as u32);
+    }
+    hr
+}
+
+macro_rules! dev_create_shader_wrap {
+    ($name:ident, $pc_slot:expr) => {
+        unsafe extern "system" fn $name(
+            this: *mut c_void,
+            bc: *const c_void,
+            len: usize,
+            cl: *mut c_void,
+            out: *mut *mut c_void,
+        ) -> HRESULT {
+            let obj = &*(this as *mut D3D11DeviceXObj);
+            let f: unsafe extern "system" fn(*mut c_void, *const c_void, usize, *mut c_void, *mut *mut c_void) -> HRESULT =
+                std::mem::transmute(pc_slot(obj.inner, $pc_slot));
+            let mut pc_out: *mut c_void = ptr::null_mut();
+            let hr = f(obj.inner, bc, len, cl, if out.is_null() { ptr::null_mut() } else { &mut pc_out });
+            if !out.is_null() {
+                *out = if hr >= 0 && !pc_out.is_null() {
+                    let w = wrap_child(pc_out, ChildKind::State, this);
+                    if !is_std_d3d11() {
+                        if let Some(sizes) = parse_dxbc_cb_sizes(bc, len) {
+                            let c = &mut *(w as *mut D3D11ChildObj);
+                            c.has_cb_sizes = 1;
+                            c.cb_sizes = sizes;
+                        }
+                    }
+                    w
+                } else {
+                    ptr::null_mut()
+                };
+            }
+            if hr < 0 {
+                static N: AtomicU32 = AtomicU32::new(0);
+                if N.fetch_add(1, Ordering::Relaxed) < 8 {
+                    crate::xlog_warn!("d3d11x: {} failed hr={:#x}", stringify!($name), hr as u32);
+                }
+            }
+            hr
+        }
+    };
+}
+
+dev_create_shader_wrap!(dev_create_gs, 13);
+dev_create_shader_wrap!(dev_create_hs, 16);
+dev_create_shader_wrap!(dev_create_ds, 17);
+dev_create_shader_wrap!(dev_create_cs, 18);
+
+macro_rules! dev_create_state_wrap {
+    ($name:ident, $pc_slot:expr) => {
+        unsafe extern "system" fn $name(
+            this: *mut c_void,
+            desc: *const c_void,
+            out: *mut *mut c_void,
+        ) -> HRESULT {
+            let obj = &*(this as *mut D3D11DeviceXObj);
+            let f: unsafe extern "system" fn(*mut c_void, *const c_void, *mut *mut c_void) -> HRESULT =
+                std::mem::transmute(pc_slot(obj.inner, $pc_slot));
+            let mut pc_out: *mut c_void = ptr::null_mut();
+            let hr = f(obj.inner, desc, if out.is_null() { ptr::null_mut() } else { &mut pc_out });
+            if !out.is_null() {
+                *out = if hr >= 0 && !pc_out.is_null() { wrap_child(pc_out, ChildKind::State, this) } else { ptr::null_mut() };
+            }
+            if hr < 0 {
+                static N: AtomicU32 = AtomicU32::new(0);
+                if N.fetch_add(1, Ordering::Relaxed) < 8 {
+                    crate::xlog_warn!("d3d11x: {} failed hr={:#x}", stringify!($name), hr as u32);
+                }
+            }
+            hr
+        }
+    };
+}
+
+dev_create_state_wrap!(dev_create_blend, 20);
+dev_create_state_wrap!(dev_create_dss, 21);
+dev_create_state_wrap!(dev_create_rs, 22);
+dev_create_state_wrap!(dev_create_query, 24);
+dev_create_state_wrap!(dev_create_predicate, 25);
+dev_create_state_wrap!(dev_create_counter, 26);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct D3D11SamplerDescRaw {
+    filter: u32,
+    addr_u: u32,
+    addr_v: u32,
+    addr_w: u32,
+    mip_lod_bias: f32,
+    max_aniso: u32,
+    cmp_func: u32,
+    border_color: [f32; 4],
+    min_lod: f32,
+    max_lod: f32,
+}
+
+unsafe extern "system" fn dev_create_sampler(
+    this: *mut c_void,
+    desc: *const c_void,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    let obj = &*(this as *mut D3D11DeviceXObj);
+    let f: unsafe extern "system" fn(*mut c_void, *const c_void, *mut *mut c_void) -> HRESULT =
+        std::mem::transmute(pc_slot(obj.inner, 23));
+    let mut pc_out: *mut c_void = ptr::null_mut();
+    let mut hr = f(obj.inner, desc, if out.is_null() { ptr::null_mut() } else { &mut pc_out });
+    if hr < 0 && !desc.is_null() {
+        let orig = *(desc as *const D3D11SamplerDescRaw);
+        let mut s = orig;
+        let fix_addr = |a: u32| -> u32 {
+            match a {
+                1..=5 => a,
+                0 => 1, // WRAP
+                _ => 3, // CLAMP (e.g. Xbox MIRROR_ONCE_BORDER = 6)
+            }
+        };
+        s.addr_u = fix_addr(s.addr_u);
+        s.addr_v = fix_addr(s.addr_v);
+        s.addr_w = fix_addr(s.addr_w);
+        s.max_aniso = s.max_aniso.clamp(1, 16);
+        if s.cmp_func == 0 || s.cmp_func > 8 {
+            s.cmp_func = 1; // D3D11_COMPARISON_NEVER
+        }
+        // Strip Xbox-only high bits from Filter; if still invalid, retry with MIN_MAG_MIP_LINEAR (0x15)
+        s.filter &= 0x1FF;
+        pc_out = ptr::null_mut();
+        hr = f(obj.inner, &s as *const _ as *const c_void, if out.is_null() { ptr::null_mut() } else { &mut pc_out });
+        if hr < 0 {
+            s.filter = 0x15; // D3D11_FILTER_MIN_MAG_MIP_LINEAR
+            pc_out = ptr::null_mut();
+            hr = f(obj.inner, &s as *const _ as *const c_void, if out.is_null() { ptr::null_mut() } else { &mut pc_out });
+        }
+        static N: AtomicU32 = AtomicU32::new(0);
+        if N.fetch_add(1, Ordering::Relaxed) < 8 {
+            crate::xlog_info!(
+                "d3d11x: CreateSamplerState sanitized (orig filter={:#x} addr=({},{},{}) aniso={} cmp={}) -> hr={:#x}",
+                orig.filter, orig.addr_u, orig.addr_v, orig.addr_w, orig.max_aniso, orig.cmp_func, hr as u32
+            );
+        }
+    }
+    if !out.is_null() {
+        *out = if hr >= 0 && !pc_out.is_null() {
+            let wrapped = wrap_child(pc_out, ChildKind::State, this);
+            if !is_std_d3d11() {
+                let child = &mut *(wrapped as *mut D3D11ChildObj);
+                child.xbox_data[0] = DESC_SMP_MAGIC;
+                child.xbox_data[1] = pc_out as usize as u64;
+            }
+            wrapped
+        } else {
+            ptr::null_mut()
+        };
+    }
+    hr
+}
+
+unsafe extern "system" fn dev_create_deferred_ctx(
+    this: *mut c_void,
+    _flags: u32,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    let obj = &*(this as *mut D3D11DeviceXObj);
+    let f: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> HRESULT =
+        std::mem::transmute(pc_slot(obj.inner, 27));
+    let mut pc_ctx: *mut c_void = ptr::null_mut();
+    let hr = f(obj.inner, 0, if out.is_null() { ptr::null_mut() } else { &mut pc_ctx });
+    if !out.is_null() {
+        *out = if hr >= 0 && !pc_ctx.is_null() { wrap_context_x(pc_ctx, this) } else { ptr::null_mut() };
+    }
+    crate::xlog_info!("d3d11x: CreateDeferredContext(X) -> hr={:#x} ctx={:#x}", hr as u32, if out.is_null() { 0 } else { *out as usize });
+    hr
+}
+
+unsafe extern "system" fn dev_get_immediate_ctx(this: *mut c_void, out: *mut *mut c_void) {
+    if !out.is_null() {
+        let obj = &*(this as *mut D3D11DeviceXObj);
+        ctx_add_ref(obj.ctx_wrapper);
+        *out = obj.ctx_wrapper;
+    }
+}
+
+unsafe extern "system" fn dev_set_private_data_gfx(_: *mut c_void, _: *const Guid, _: *const c_void) -> HRESULT {
+    S_OK
+}
+unsafe extern "system" fn dev_is_fence_pending(_: *mut c_void, _: u64) -> i32 { 0 }
+unsafe extern "system" fn dev_is_res_pending(_: *mut c_void, _: *mut c_void) -> i32 { 0 }
+
+unsafe extern "system" fn dev_create_placement_buffer(
+    this: *mut c_void,
+    desc: *const D3D11_BUFFER_DESC,
+    va: *mut c_void,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    let mut d = *desc;
+    let orig_bytes = d.ByteWidth;
+    // Placement buffers are CPU-written directly via unified memory on Xbox One; use DEFAULT
+    // usage on PC so `UpdateSubresource` can sync them cleanly on bind.
+    d.Usage = D3D11_USAGE_DEFAULT;
+    d.CPUAccessFlags = 0;
+    // On Xbox One, titles may create zero-cost placeholder placement
+    // buffers with `va = NULL` and `ByteWidth = entire GPU heap` (e.g. 384 MiB) for CB/VB/IB.
+    // Cap CBs to D3D11's 64 KiB HLSL maximum and `va = NULL` VB/IB placeholders to 16 MiB so
+    // PC VRAM is not exhausted by multi-GB placeholder allocations.
+    if (d.BindFlags & 4) != 0 && d.ByteWidth > 65536 {
+        d.ByteWidth = 65536;
+    } else if va.is_null() && d.ByteWidth > 16 * 1024 * 1024 {
+        d.ByteWidth = 16 * 1024 * 1024;
+    }
+    let init = D3D11_SUBRESOURCE_DATA { pSysMem: va, SysMemPitch: 0, SysMemSlicePitch: 0 };
+    let has_readable = !va.is_null() && readable_cpu_bytes(va) >= d.ByteWidth as usize;
+    let init_ptr = if has_readable { &init as *const _ as *const c_void } else { ptr::null() };
+    let hr = dev_create_buffer(this, &d, init_ptr, out);
+    if hr >= 0 && !out.is_null() && !(*out).is_null() && !is_std_d3d11() {
+        let child = &mut *(*out as *mut D3D11ChildObj);
+        child.placement_va = va;
+        child.placement_size = d.ByteWidth;
+        child.placement_bind = d.BindFlags;
+    }
+    static N: AtomicU32 = AtomicU32::new(0);
+    if N.fetch_add(1, Ordering::Relaxed) < 8 {
+        crate::xlog_info!(
+            "d3d11x: CreatePlacementBuffer(bytes={}->{}, bind={:#x}, va={:#x}, readable={has_readable}) -> hr={:#x}",
+            orig_bytes, d.ByteWidth, d.BindFlags, va as usize, hr as u32
+        );
+    }
+    hr
+}
+
+unsafe extern "system" fn dev_create_placement_tex2d(
+    this: *mut c_void,
+    desc: *const D3D11_TEXTURE2D_DESC,
+    _tile_mode: u32,
+    _pitch: u32,
+    _va: *mut c_void,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    dev_create_tex2d(this, desc, ptr::null(), out)
+}
+
+unsafe extern "system" fn dev_create_placement_rt_tex2d(
+    this: *mut c_void,
+    desc: *const D3D11_TEXTURE2D_DESC,
+    _tile_mode: u32,
+    _pitch: u32,
+    _addrs: *const c_void,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    dev_create_tex2d(this, desc, ptr::null(), out)
+}
+
+unsafe extern "system" fn dev_create_dsv_state_x(
+    this: *mut c_void,
+    desc: *const c_void,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    dev_create_dss(this, desc, out)
+}
+
+unsafe extern "system" fn dev_create_sampler_x(
+    this: *mut c_void,
+    desc: *const c_void,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    dev_create_sampler(this, desc, out)
+}
+
+macro_rules! dev_fwd {
+    ($name:ident, $pc_slot:expr) => {
+        unsafe extern "system" fn $name(
+            this: *mut c_void,
+            a1: usize,
+            a2: usize,
+            a3: usize,
+            a4: usize,
+            a5: usize,
+            a6: usize,
+            a7: usize,
+            a8: usize,
+            a9: usize,
+        ) -> usize {
+            let obj = &*(this as *mut D3D11DeviceXObj);
+            let f: unsafe extern "system" fn(*mut c_void, usize, usize, usize, usize, usize, usize, usize, usize, usize) -> usize =
+                std::mem::transmute(pc_slot(obj.inner, $pc_slot));
+            f(obj.inner, a1, a2, a3, a4, a5, a6, a7, a8, a9)
+        }
+    };
+}
+
+dev_fwd!(dev_s04, 4); dev_fwd!(dev_s06, 6); dev_fwd!(dev_s07, 7); dev_fwd!(dev_s08, 8);
+dev_fwd!(dev_s09, 9); dev_fwd!(dev_s10, 10); dev_fwd!(dev_s11, 11); dev_fwd!(dev_s12, 12);
+dev_fwd!(dev_s13, 13); dev_fwd!(dev_s14, 14); dev_fwd!(dev_s15, 15); dev_fwd!(dev_s16, 16);
+dev_fwd!(dev_s17, 17); dev_fwd!(dev_s18, 18); dev_fwd!(dev_s19, 19); dev_fwd!(dev_s20, 20);
+dev_fwd!(dev_s21, 21); dev_fwd!(dev_s22, 22); dev_fwd!(dev_s23, 23); dev_fwd!(dev_s24, 24);
+dev_fwd!(dev_s25, 25); dev_fwd!(dev_s26, 26); dev_fwd!(dev_s27, 27); dev_fwd!(dev_s28, 28);
+dev_fwd!(dev_s29, 29); dev_fwd!(dev_s30, 30); dev_fwd!(dev_s31, 31); dev_fwd!(dev_s32, 32);
+dev_fwd!(dev_s33, 33); dev_fwd!(dev_s34, 34); dev_fwd!(dev_s35, 35); dev_fwd!(dev_s36, 36);
+dev_fwd!(dev_s38, 37); dev_fwd!(dev_s39, 38); dev_fwd!(dev_s40, 39);
+dev_fwd!(dev_s42, 41); dev_fwd!(dev_s43, 42);
+
+macro_rules! dev_x_log {
+    ($name:ident, $slot:expr) => {
+        unsafe extern "system" fn $name(_this: *mut c_void, a1: usize, a2: usize, a3: usize) -> HRESULT {
+            crate::xlog_warn!("d3d11x: ID3D11DeviceX::vtable[{}]({:#x}, {:#x}, {:#x}) stubbed -> S_OK", $slot, a1, a2, a3);
+            S_OK
+        }
+    };
+}
+
+#[repr(C)]
+struct DmaEngineContextObj {
+    vtbl: *const [usize; 64],
+    refs: AtomicU32,
+    _pad: u32,
+    dev_wrapper: *mut c_void,
+}
+
+unsafe extern "system" fn dma_qi(this: *mut c_void, _: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+    if ppv.is_null() { return E_POINTER; }
+    dma_add_ref(this);
+    *ppv = this;
+    S_OK
+}
+unsafe extern "system" fn dma_add_ref(this: *mut c_void) -> u32 {
+    (*(this as *mut DmaEngineContextObj)).refs.fetch_add(1, Ordering::Relaxed) + 1
+}
+unsafe extern "system" fn dma_release(this: *mut c_void) -> u32 {
+    let obj = this as *mut DmaEngineContextObj;
+    let prev = (*obj).refs.fetch_sub(1, Ordering::AcqRel);
+    if prev == 1 {
+        if !(*obj).dev_wrapper.is_null() {
+            dev_release((*obj).dev_wrapper);
+        }
+        drop(Box::from_raw(obj));
+        0
+    } else {
+        prev - 1
+    }
+}
+unsafe extern "system" fn dma_get_device(this: *mut c_void, out: *mut *mut c_void) {
+    if !out.is_null() {
+        let dev = (*(this as *const DmaEngineContextObj)).dev_wrapper;
+        if !dev.is_null() {
+            dev_add_ref(dev);
+        }
+        *out = dev;
+    }
+}
+unsafe extern "system" fn dev_compose_srv(
+    this: *mut c_void,
+    p_desc_res: *const u8,
+    p_view_desc: *const c_void,
+    p_desc_srv: *mut u8,
+) -> HRESULT {
+    // Guard in case another ABI invokes GetDescriptorSize(enum) at slot 74
+    if (p_desc_res as usize) < 0x1000 && p_desc_srv.is_null() {
+        return 32;
+    }
+    if p_desc_res.is_null() || p_desc_srv.is_null() {
+        return E_POINTER;
+    }
+    let magic = ptr::read_unaligned(p_desc_res as *const u64);
+    if magic != DESC_RES_MAGIC {
+        ptr::write_bytes(p_desc_srv, 0, 32);
+        return S_OK;
+    }
+    let res_ptr = ptr::read_unaligned(p_desc_res.add(8) as *const u64) as *mut c_void;
+    if child_kind_of(res_ptr) != Some(ChildKind::Resource) {
+        ptr::write_bytes(p_desc_srv, 0, 32);
+        return S_OK;
+    }
+    let res_child = &*(res_ptr as *const D3D11ChildObj);
+    let dev = &*(this as *const D3D11DeviceXObj);
+    let pc_srv = if p_view_desc.is_null() {
+        let mut cached = res_child.default_pc_srv.load(Ordering::Acquire) as *mut c_void;
+        if cached.is_null() {
+            let create_srv: unsafe extern "system" fn(*mut c_void, *mut c_void, *const c_void, *mut *mut c_void) -> HRESULT =
+                std::mem::transmute(pc_slot(dev.inner, 7));
+            let mut created: *mut c_void = ptr::null_mut();
+            let hr = create_srv(dev.inner, res_child.inner, ptr::null(), &mut created);
+            if hr >= 0 && !created.is_null() {
+                match res_child.default_pc_srv.compare_exchange(
+                    0,
+                    created as usize,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => cached = created,
+                    Err(existing) => {
+                        let rel: unsafe extern "system" fn(*mut c_void) -> u32 =
+                            std::mem::transmute(pc_slot(created, 2));
+                        rel(created);
+                        cached = existing as *mut c_void;
+                    }
+                }
+            } else {
+                static ERR_N: AtomicU32 = AtomicU32::new(0);
+                if ERR_N.fetch_add(1, Ordering::Relaxed) < 8 {
+                    crate::xlog_warn!(
+                        "d3d11x: ComposeShaderResourceView(NULL desc, res={:#x}) -> hr={:#x}",
+                        res_ptr as usize, hr as u32
+                    );
+                }
+            }
+        }
+        cached
+    } else {
+        // Custom D3D11_SHADER_RESOURCE_VIEW_DESC (24 bytes): create & deduplicate in cache
+        let mut desc_bytes = [0u8; 24];
+        ptr::copy_nonoverlapping(p_view_desc as *const u8, desc_bytes.as_mut_ptr(), 24);
+        static CUSTOM_SRVS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<(usize, [u8; 24]), usize>>> =
+            std::sync::OnceLock::new();
+        let map = CUSTOM_SRVS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+        let key = (res_child.inner as usize, desc_bytes);
+        if let Some(&existing) = map.lock().unwrap().get(&key) {
+            existing as *mut c_void
+        } else {
+            let create_srv: unsafe extern "system" fn(*mut c_void, *mut c_void, *const c_void, *mut *mut c_void) -> HRESULT =
+                std::mem::transmute(pc_slot(dev.inner, 7));
+            let mut created: *mut c_void = ptr::null_mut();
+            let hr = create_srv(dev.inner, res_child.inner, p_view_desc, &mut created);
+            if hr >= 0 && !created.is_null() {
+                map.lock().unwrap().insert(key, created as usize);
+                created
+            } else {
+                static ERR_C: AtomicU32 = AtomicU32::new(0);
+                if ERR_C.fetch_add(1, Ordering::Relaxed) < 8 {
+                    crate::xlog_warn!(
+                        "d3d11x: ComposeShaderResourceView(custom desc, res={:#x}) -> hr={:#x}",
+                        res_ptr as usize, hr as u32
+                    );
+                }
+                ptr::null_mut()
+            }
+        }
+    };
+    ptr::write_unaligned(p_desc_srv as *mut u64, DESC_SRV_MAGIC);
+    ptr::write_unaligned(p_desc_srv.add(8) as *mut u64, pc_srv as usize as u64);
+    ptr::write_unaligned(p_desc_srv.add(16) as *mut u64, res_ptr as usize as u64);
+    ptr::write_unaligned(p_desc_srv.add(24) as *mut u64, 0);
+    static N: AtomicU32 = AtomicU32::new(0);
+    let k = N.fetch_add(1, Ordering::Relaxed);
+    if k < 6 {
+        crate::xlog_info!(
+            "d3d11x: ComposeShaderResourceView(#{k}, res={:#x}, view_desc={:#x}) -> pc_srv={:#x}",
+            res_ptr as usize, p_view_desc as usize, pc_srv as usize
+        );
+    }
+    S_OK
+}
+
+unsafe fn dma_imm_pc_ctx(this: *mut c_void) -> *mut c_void {
+    let dma = &*(this as *const DmaEngineContextObj);
+    if dma.dev_wrapper.is_null() {
+        return ptr::null_mut();
+    }
+    let dev = &*(dma.dev_wrapper as *const D3D11DeviceXObj);
+    if dev.ctx_wrapper.is_null() {
+        return ptr::null_mut();
+    }
+    ctx_inner(dev.ctx_wrapper)
+}
+
+unsafe extern "system" fn dma_copy_resource(
+    this: *mut c_void,
+    dst: *mut c_void,
+    src: *mut c_void,
+    _flags: u32,
+) {
+    let pc_ctx = dma_imm_pc_ctx(this);
+    let pc_dst = unwrap_pc_child(dst);
+    let pc_src = unwrap_pc_child(src);
+    if !pc_ctx.is_null() && !pc_dst.is_null() && !pc_src.is_null() {
+        let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) =
+            std::mem::transmute(pc_slot(pc_ctx, 47));
+        f(pc_ctx, pc_dst, pc_src);
+        static N: AtomicU32 = AtomicU32::new(0);
+        if N.fetch_add(1, Ordering::Relaxed) < 6 {
+            crate::xlog_info!("d3d11x: DMA::CopyResource(dst={:#x}, src={:#x})", dst as usize, src as usize);
+        }
+    }
+}
+
+unsafe extern "system" fn dma_copy_subresource_region(
+    this: *mut c_void,
+    dst: *mut c_void,
+    dst_sub: u32,
+    dx: u32,
+    dy: u32,
+    dz: u32,
+    src: *mut c_void,
+    src_sub: u32,
+    src_box: *const c_void,
+    _flags: u32,
+) {
+    let pc_ctx = dma_imm_pc_ctx(this);
+    let pc_dst = unwrap_pc_child(dst);
+    let pc_src = unwrap_pc_child(src);
+    if !pc_ctx.is_null() && !pc_dst.is_null() && !pc_src.is_null() {
+        let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32, u32, u32, *mut c_void, u32, *const c_void) =
+            std::mem::transmute(pc_slot(pc_ctx, 46));
+        f(pc_ctx, pc_dst, dst_sub, dx, dy, dz, pc_src, src_sub, src_box);
+    }
+}
+
+unsafe extern "system" fn dma_noop(_: *mut c_void, _: usize, _: usize, _: usize, _: usize) -> HRESULT { S_OK }
+unsafe extern "system" fn dma_insert_fence(_: *mut c_void, _: u32) -> u64 {
+    FENCE_COUNTER.fetch_add(1, Ordering::Relaxed)
+}
+
+fn dma_engine_ctx_vtbl_v1() -> &'static [usize; 64] {
+    static V: std::sync::OnceLock<[usize; 64]> = std::sync::OnceLock::new();
+    V.get_or_init(|| {
+        let mut s = [dma_noop as usize; 64];
+        s[0] = dma_qi as usize;
+        s[1] = dma_add_ref as usize;
+        s[2] = dma_release as usize;
+        s[3] = dma_get_device as usize;
+        s[9] = dma_copy_resource as usize;
+        s[10] = dma_copy_subresource_region as usize;
+        s[16] = dma_insert_fence as usize;
+        s[21] = ctx_copy_mem_to_mem as usize;
+        s[22] = ctx_fill_mem_u32 as usize;
+        s
+    })
+}
+
+fn dma_engine_ctx_vtbl_v2() -> &'static [usize; 64] {
+    static V: std::sync::OnceLock<[usize; 64]> = std::sync::OnceLock::new();
+    V.get_or_init(|| {
+        let mut s = [dma_noop as usize; 64];
+        s[0] = dma_qi as usize;
+        s[1] = dma_add_ref as usize;
+        s[2] = dma_release as usize;
+        s[3] = dma_get_device as usize;
+        // ABI v2 adds SetName @ slot 8 (+1 shift on DMA engine methods)
+        s[10] = dma_copy_resource as usize;
+        s[11] = dma_copy_subresource_region as usize;
+        s[17] = dma_insert_fence as usize;
+        s[22] = ctx_copy_mem_to_mem as usize;
+        s[23] = ctx_fill_mem_u32 as usize;
+        s
+    })
+}
+
+unsafe extern "system" fn dev_create_dma_engine_ctx(
+    this: *mut c_void,
+    _desc: *const c_void,
+    pp_out: *mut *mut c_void,
+) -> HRESULT {
+    if !pp_out.is_null() {
+        dev_add_ref(this);
+        let dma = Box::into_raw(Box::new(DmaEngineContextObj {
+            vtbl: if is_abi_v2() { dma_engine_ctx_vtbl_v2() } else { dma_engine_ctx_vtbl_v1() },
+            refs: AtomicU32::new(1),
+            _pad: 0,
+            dev_wrapper: this,
+        })) as *mut c_void;
+        *pp_out = dma;
+        crate::xlog_info!("d3d11x: CreateDmaEngineContext -> S_OK dma={:#x}", dma as usize);
+    }
+    S_OK
+}
+
+dev_x_log!(dev_x45, 45); dev_x_log!(dev_x46, 46); dev_x_log!(dev_x47, 47); dev_x_log!(dev_x48, 48);
+dev_x_log!(dev_x49, 49); dev_x_log!(dev_x50, 50); dev_x_log!(dev_x52, 52); dev_x_log!(dev_x53, 53);
+dev_x_log!(dev_x54, 54); dev_x_log!(dev_x56, 56); dev_x_log!(dev_x57, 57); dev_x_log!(dev_x58, 58);
+dev_x_log!(dev_x63, 63); dev_x_log!(dev_x65, 65); dev_x_log!(dev_x66, 66);
+dev_x_log!(dev_x68, 68); dev_x_log!(dev_x69, 69); dev_x_log!(dev_x72, 72);
+dev_x_log!(dev_x73, 73); dev_x_log!(dev_x75, 75); dev_x_log!(dev_x76, 76);
+dev_x_log!(dev_x77, 77); dev_x_log!(dev_x78, 78); dev_x_log!(dev_x79, 79);
+dev_x_log!(dev_x80, 80); dev_x_log!(dev_x81, 81); dev_x_log!(dev_x82, 82);
+
+fn device_x_vtbl() -> &'static [usize; 90] {
+    static V: std::sync::OnceLock<[usize; 90]> = std::sync::OnceLock::new();
+    V.get_or_init(|| {
+        let mut s = [dev_x82 as usize; 90];
+        s[0] = dev_qi as usize;
+        s[1] = dev_add_ref as usize;
+        s[2] = dev_release as usize;
+        s[3] = dev_create_buffer as usize;
+        s[4] = dev_create_tex1d as usize;
+        s[5] = dev_create_tex2d as usize;
+        s[6] = dev_create_tex3d as usize; s[7] = dev_create_srv as usize; s[8] = dev_create_uav as usize; s[9] = dev_create_rtv as usize;
+        s[10] = dev_create_dsv as usize; s[11] = dev_create_input_layout as usize; s[12] = dev_create_vs as usize; s[13] = dev_create_gs as usize;
+        s[14] = dev_s14 as usize; s[15] = dev_create_ps as usize; s[16] = dev_create_hs as usize; s[17] = dev_create_ds as usize;
+        s[18] = dev_create_cs as usize; s[19] = dev_s19 as usize; s[20] = dev_create_blend as usize; s[21] = dev_create_dss as usize;
+        s[22] = dev_create_rs as usize; s[23] = dev_create_sampler as usize; s[24] = dev_create_query as usize; s[25] = dev_create_predicate as usize;
+        s[26] = dev_create_counter as usize; s[27] = dev_create_deferred_ctx as usize; s[28] = dev_s28 as usize; s[29] = dev_s29 as usize;
+        s[30] = dev_s30 as usize; s[31] = dev_s31 as usize; s[32] = dev_s32 as usize; s[33] = dev_s33 as usize;
+        s[34] = dev_s34 as usize; s[35] = dev_s35 as usize; s[36] = dev_s36 as usize;
+        s[37] = dev_set_private_data_gfx as usize;
+        s[38] = dev_s38 as usize; s[39] = dev_s39 as usize; s[40] = dev_s40 as usize;
+        s[41] = dev_get_immediate_ctx as usize;
+        s[42] = dev_s42 as usize; s[43] = dev_s43 as usize;
+        // ID3D11Device1 (44..50)
+        s[44] = dev_get_immediate_ctx as usize;
+        s[45] = dev_create_deferred_ctx as usize; s[46] = dev_x46 as usize; s[47] = dev_x47 as usize;
+        s[48] = dev_x48 as usize; s[49] = dev_x49 as usize; s[50] = dev_x50 as usize;
+        // ID3D11Device2 (51..54)
+        s[51] = dev_get_immediate_ctx as usize;
+        s[52] = dev_create_deferred_ctx as usize; s[53] = dev_x53 as usize; s[54] = dev_x54 as usize;
+        // ID3D11DeviceX (55+, ABI 6.2.11064+)
+        s[55] = dev_get_immediate_ctx as usize; // GetImmediateContextX
+        s[56] = dev_x56 as usize; s[57] = dev_x57 as usize; s[58] = dev_x58 as usize; s[59] = dev_create_dma_engine_ctx as usize;
+        s[60] = dev_is_fence_pending as usize;
+        s[61] = dev_is_res_pending as usize;
+        s[62] = dev_create_placement_buffer as usize;
+        s[63] = dev_x63 as usize;
+        s[64] = dev_create_placement_tex2d as usize;
+        s[65] = dev_x65 as usize;
+        s[66] = dev_x66 as usize;
+        s[67] = dev_create_sampler_x as usize;
+        s[68] = dev_create_deferred_ctx as usize; // CreateDeferredContextX
+        s[69] = dev_x69 as usize;
+        s[70] = dev_create_dsv_state_x as usize;
+        s[71] = dev_create_placement_rt_tex2d as usize;
+        s[72] = dev_x72 as usize;
+        s[73] = dev_x73 as usize;
+        s[74] = dev_compose_srv as usize; // ComposeShaderResourceView
+        s[75] = dev_x75 as usize;
+        s[76] = dev_x76 as usize;
+        s[77] = dev_x77 as usize;
+        s[78] = dev_x78 as usize;
+        s[79] = dev_x79 as usize;
+        s[80] = dev_x80 as usize;
+        s[81] = dev_x81 as usize;
+        s
+    })
+}
+
+unsafe fn create_pc_d3d11_device(
+    out_feature_level: *mut D3D_FEATURE_LEVEL,
+) -> Result<(ID3D11Device, ID3D11DeviceContext), HRESULT> {
+    let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
+    let mut dev: Option<ID3D11Device> = None;
+    let mut ctx: Option<ID3D11DeviceContext> = None;
+    let mut fl = D3D_FEATURE_LEVEL_11_0;
+    let use_warp = std::env::var("UCL_D3D11_WARP").ok().as_deref() == Some("1");
+    let use_debug = std::env::var("UCL_D3D11_DEBUG").ok().as_deref() == Some("1");
+    // Disable Intel/IHV internal UMD worker-thread batching by default (avoids Present deadlock
+    // on Intel Arc igd10umt64xe.DLL with multi-device / cross-thread D3D11X titles).
+    let no_threading = std::env::var("UCL_D3D11_NO_THREADING").ok().as_deref() != Some("0");
+    let mut flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+    if no_threading {
+        flags |= D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS;
+    }
+    if use_debug {
+        flags |= D3D11_CREATE_DEVICE_DEBUG;
+    }
+    let driver = if use_warp { D3D_DRIVER_TYPE_WARP } else { D3D_DRIVER_TYPE_HARDWARE };
+    let try_create = |drv, flg: D3D11_CREATE_DEVICE_FLAG, d: &mut Option<ID3D11Device>, f: &mut D3D_FEATURE_LEVEL, c: &mut Option<ID3D11DeviceContext>| {
+        D3D11CreateDevice(
+            None,
+            drv,
+            windows::Win32::Foundation::HMODULE::default(),
+            flg,
+            Some(&levels),
+            D3D11_SDK_VERSION,
+            Some(d),
+            Some(f),
+            Some(c),
+        )
+    };
+    let mut res = try_create(driver, flags, &mut dev, &mut fl, &mut ctx);
+    if res.is_err() && use_debug {
+        flags &= !D3D11_CREATE_DEVICE_DEBUG;
+        res = try_create(driver, flags, &mut dev, &mut fl, &mut ctx);
+    }
+    let (dev, ctx) = match res {
+        Ok(()) => (dev.unwrap(), ctx.unwrap()),
+        Err(_) => {
+            try_create(D3D_DRIVER_TYPE_WARP, flags, &mut dev, &mut fl, &mut ctx)
+                .map_err(|e| e.code().0)?;
+            (dev.unwrap(), ctx.unwrap())
+        }
+    };
+    crate::xlog_info!(
+        "d3d11x: PC D3D11CreateDevice ok (driver={}, flags={:#x}, fl={:#x})",
+        if use_warp { "WARP" } else { "HARDWARE" }, flags.0, fl.0
+    );
+    if !out_feature_level.is_null() {
+        *out_feature_level = fl;
+    }
+    if let Ok(mt) = dev.cast::<ID3D11Multithread>() {
+        let _ = mt.SetMultithreadProtected(true);
+    }
+    Ok((dev, ctx))
+}
+
+unsafe fn make_wrapped_device_and_context(
+    dev: ID3D11Device,
+    ctx: ID3D11DeviceContext,
+) -> (*mut c_void, *mut c_void) {
+    let raw_dev = dev.into_raw();
+    let raw_ctx = ctx.into_raw();
+    let dev_box = Box::into_raw(Box::new(D3D11DeviceXObj {
+        vtbl: device_x_vtbl(),
+        refs: AtomicU32::new(2), // 1 for caller, 1 pinned for ctx/children safety
+        _pad: 0,
+        magic: DEVICE_WRAPPER_MAGIC,
+        inner: raw_dev,
+        ctx_wrapper: ptr::null_mut(),
+    }));
+    let ctx_wrap = wrap_context_x(raw_ctx, dev_box as *mut c_void);
+    ctx_add_ref(ctx_wrap); // 1 held by dev_box.ctx_wrapper, 1 returned to caller
+    (*dev_box).ctx_wrapper = ctx_wrap;
+    let _ = LAST_DEV_WRAPPER.compare_exchange(0, dev_box as usize, Ordering::AcqRel, Ordering::Acquire);
+    (dev_box as *mut c_void, ctx_wrap)
+}
+
+unsafe extern "system" fn ctx_std_qi(this: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    let g = *riid;
+    if g == IID_IUNKNOWN
+        || g == IID_IGRAPHICS_UNKNOWN
+        || g == IID_ID3D11_DEVICE_CHILD
+        || g == IID_ID3D11_CONTEXT
+        || g == IID_ID3D11_CONTEXT1
+        || g == IID_ID3D11_CONTEXT2
+        || is_context_x_iid(g)
+    {
+        ctx_add_ref(this);
+        *ppv = this;
+        return S_OK;
+    }
+    let inner = (*(this as *const D3D11ContextStdObj)).inner;
+    let qi: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> HRESULT =
+        std::mem::transmute(pc_slot(inner, 0));
+    let hr = qi(inner, riid, ppv);
+    if hr < 0 {
+        crate::xlog_info!("d3d11x: std ID3D11DeviceContext::QI unknown {g} -> {hr:#x}");
+    }
+    hr
+}
+
+macro_rules! ctx_std_fwd {
+    ($name:ident, $slot:expr) => {
+        unsafe extern "system" fn $name(
+            this: *mut c_void,
+            a1: usize,
+            a2: usize,
+            a3: usize,
+            a4: usize,
+            a5: usize,
+            a6: usize,
+            a7: usize,
+            a8: usize,
+            a9: usize,
+        ) -> usize {
+            let inner = (*(this as *const D3D11ContextStdObj)).inner;
+            let f: unsafe extern "system" fn(*mut c_void, usize, usize, usize, usize, usize, usize, usize, usize, usize) -> usize =
+                std::mem::transmute(pc_slot(inner, $slot));
+            f(inner, a1, a2, a3, a4, a5, a6, a7, a8, a9)
+        }
+    };
+}
+
+macro_rules! ctx_std_x_stub {
+    ($name:ident, $slot:expr) => {
+        unsafe extern "system" fn $name(_this: *mut c_void, a1: usize, a2: usize, a3: usize) -> HRESULT {
+            static N: AtomicU32 = AtomicU32::new(0);
+            if N.fetch_add(1, Ordering::Relaxed) < 4 {
+                crate::xlog_warn!("d3d11x: std ID3D11DeviceContextX::slot[{}]({:#x}, {:#x}, {:#x}) stubbed", $slot, a1, a2, a3);
+            }
+            S_OK
+        }
+    };
+}
+
+ctx_std_fwd!(cs_004, 4); ctx_std_fwd!(cs_005, 5); ctx_std_fwd!(cs_006, 6); ctx_std_fwd!(cs_007, 7);
+ctx_std_fwd!(cs_008, 8); ctx_std_fwd!(cs_009, 9); ctx_std_fwd!(cs_010, 10); ctx_std_fwd!(cs_011, 11);
+ctx_std_fwd!(cs_012, 12); ctx_std_fwd!(cs_013, 13); ctx_std_fwd!(cs_014, 14); ctx_std_fwd!(cs_015, 15);
+ctx_std_fwd!(cs_016, 16); ctx_std_fwd!(cs_017, 17); ctx_std_fwd!(cs_018, 18); ctx_std_fwd!(cs_019, 19);
+ctx_std_fwd!(cs_020, 20); ctx_std_fwd!(cs_021, 21); ctx_std_fwd!(cs_022, 22); ctx_std_fwd!(cs_023, 23);
+ctx_std_fwd!(cs_024, 24); ctx_std_fwd!(cs_025, 25); ctx_std_fwd!(cs_026, 26); ctx_std_fwd!(cs_027, 27);
+ctx_std_fwd!(cs_028, 28); ctx_std_fwd!(cs_029, 29); ctx_std_fwd!(cs_030, 30); ctx_std_fwd!(cs_031, 31);
+ctx_std_fwd!(cs_032, 32); ctx_std_fwd!(cs_033, 33); ctx_std_fwd!(cs_034, 34); ctx_std_fwd!(cs_035, 35);
+ctx_std_fwd!(cs_036, 36); ctx_std_fwd!(cs_037, 37); ctx_std_fwd!(cs_038, 38); ctx_std_fwd!(cs_039, 39);
+ctx_std_fwd!(cs_040, 40); ctx_std_fwd!(cs_041, 41); ctx_std_fwd!(cs_042, 42); ctx_std_fwd!(cs_043, 43);
+ctx_std_fwd!(cs_044, 44); ctx_std_fwd!(cs_045, 45); ctx_std_fwd!(cs_046, 46); ctx_std_fwd!(cs_047, 47);
+ctx_std_fwd!(cs_048, 48); ctx_std_fwd!(cs_049, 49); ctx_std_fwd!(cs_050, 50); ctx_std_fwd!(cs_051, 51);
+ctx_std_fwd!(cs_052, 52); ctx_std_fwd!(cs_054, 54); ctx_std_fwd!(cs_057, 57); ctx_std_fwd!(cs_058, 58);
+ctx_std_fwd!(cs_059, 59); ctx_std_fwd!(cs_060, 60); ctx_std_fwd!(cs_061, 61); ctx_std_fwd!(cs_062, 62);
+ctx_std_fwd!(cs_063, 63); ctx_std_fwd!(cs_064, 64); ctx_std_fwd!(cs_065, 65); ctx_std_fwd!(cs_066, 66);
+ctx_std_fwd!(cs_067, 67); ctx_std_fwd!(cs_068, 68); ctx_std_fwd!(cs_069, 69); ctx_std_fwd!(cs_070, 70);
+ctx_std_fwd!(cs_071, 71); ctx_std_fwd!(cs_072, 72); ctx_std_fwd!(cs_073, 73); ctx_std_fwd!(cs_074, 74);
+ctx_std_fwd!(cs_075, 75); ctx_std_fwd!(cs_076, 76); ctx_std_fwd!(cs_077, 77); ctx_std_fwd!(cs_078, 78);
+ctx_std_fwd!(cs_079, 79); ctx_std_fwd!(cs_080, 80); ctx_std_fwd!(cs_081, 81); ctx_std_fwd!(cs_082, 82);
+ctx_std_fwd!(cs_083, 83); ctx_std_fwd!(cs_084, 84); ctx_std_fwd!(cs_085, 85); ctx_std_fwd!(cs_086, 86);
+ctx_std_fwd!(cs_087, 87); ctx_std_fwd!(cs_088, 88); ctx_std_fwd!(cs_089, 89); ctx_std_fwd!(cs_090, 90);
+ctx_std_fwd!(cs_091, 91); ctx_std_fwd!(cs_092, 92); ctx_std_fwd!(cs_093, 93); ctx_std_fwd!(cs_094, 94);
+ctx_std_fwd!(cs_095, 95); ctx_std_fwd!(cs_096, 96); ctx_std_fwd!(cs_097, 97); ctx_std_fwd!(cs_098, 98);
+ctx_std_fwd!(cs_099, 99); ctx_std_fwd!(cs_100, 100); ctx_std_fwd!(cs_101, 101); ctx_std_fwd!(cs_102, 102);
+ctx_std_fwd!(cs_103, 103); ctx_std_fwd!(cs_104, 104); ctx_std_fwd!(cs_105, 105); ctx_std_fwd!(cs_106, 106);
+ctx_std_fwd!(cs_107, 107); ctx_std_fwd!(cs_108, 108); ctx_std_fwd!(cs_109, 109); ctx_std_fwd!(cs_110, 110);
+ctx_std_fwd!(cs_111, 111); ctx_std_fwd!(cs_112, 112); ctx_std_fwd!(cs_113, 113); ctx_std_fwd!(cs_114, 114);
+ctx_std_fwd!(cs_115, 115); ctx_std_fwd!(cs_116, 116); ctx_std_fwd!(cs_117, 117); ctx_std_fwd!(cs_118, 118);
+ctx_std_fwd!(cs_119, 119); ctx_std_fwd!(cs_120, 120); ctx_std_fwd!(cs_121, 121); ctx_std_fwd!(cs_122, 122);
+ctx_std_fwd!(cs_123, 123); ctx_std_fwd!(cs_124, 124); ctx_std_fwd!(cs_125, 125); ctx_std_fwd!(cs_126, 126);
+ctx_std_fwd!(cs_127, 127); ctx_std_fwd!(cs_128, 128); ctx_std_fwd!(cs_129, 129); ctx_std_fwd!(cs_130, 130);
+ctx_std_fwd!(cs_131, 131); ctx_std_fwd!(cs_132, 132); ctx_std_fwd!(cs_133, 133);
+
+ctx_std_x_stub!(cs_x134, 134); ctx_std_x_stub!(cs_x135, 135); ctx_std_x_stub!(cs_x136, 136);
+ctx_std_x_stub!(cs_x137, 137); ctx_std_x_stub!(cs_x138, 138); ctx_std_x_stub!(cs_x139, 139);
+ctx_std_x_stub!(cs_x140, 140); ctx_std_x_stub!(cs_x141, 141); ctx_std_x_stub!(cs_x142, 142);
+ctx_std_x_stub!(cs_x143, 143); ctx_std_x_stub!(cs_x144, 144); ctx_std_x_stub!(cs_x145, 145);
+ctx_std_x_stub!(cs_x146, 146); ctx_std_x_stub!(cs_x147, 147); ctx_std_x_stub!(cs_x148, 148);
+ctx_std_x_stub!(cs_x149, 149); ctx_std_x_stub!(cs_x150, 150);
+
+fn context_std_vtbl() -> &'static [usize; CTX_STD_VTBL_LEN] {
+    static V: std::sync::OnceLock<[usize; CTX_STD_VTBL_LEN]> = std::sync::OnceLock::new();
+    V.get_or_init(|| {
+        let mut s = [cs_x150 as usize; CTX_STD_VTBL_LEN];
+        s[0] = ctx_std_qi as usize;
+        s[1] = ctx_add_ref as usize;
+        s[2] = ctx_release as usize;
+        s[3] = ctx_get_device as usize;
+        s[4] = cs_004 as usize; s[5] = cs_005 as usize; s[6] = cs_006 as usize; s[7] = cs_007 as usize;
+        s[8] = cs_008 as usize; s[9] = cs_009 as usize; s[10] = cs_010 as usize; s[11] = cs_011 as usize;
+        s[12] = cs_012 as usize; s[13] = cs_013 as usize; s[14] = cs_014 as usize; s[15] = cs_015 as usize;
+        s[16] = cs_016 as usize; s[17] = cs_017 as usize; s[18] = cs_018 as usize; s[19] = cs_019 as usize;
+        s[20] = cs_020 as usize; s[21] = cs_021 as usize; s[22] = cs_022 as usize; s[23] = cs_023 as usize;
+        s[24] = cs_024 as usize; s[25] = cs_025 as usize; s[26] = cs_026 as usize; s[27] = cs_027 as usize;
+        s[28] = cs_028 as usize; s[29] = cs_029 as usize; s[30] = cs_030 as usize; s[31] = cs_031 as usize;
+        s[32] = cs_032 as usize; s[33] = cs_033 as usize; s[34] = cs_034 as usize; s[35] = cs_035 as usize;
+        s[36] = cs_036 as usize; s[37] = cs_037 as usize; s[38] = cs_038 as usize; s[39] = cs_039 as usize;
+        s[40] = cs_040 as usize; s[41] = cs_041 as usize; s[42] = cs_042 as usize; s[43] = cs_043 as usize;
+        s[44] = cs_044 as usize; s[45] = cs_045 as usize; s[46] = cs_046 as usize; s[47] = cs_047 as usize;
+        s[48] = cs_048 as usize; s[49] = cs_049 as usize; s[50] = cs_050 as usize; s[51] = cs_051 as usize;
+        s[52] = cs_052 as usize;
+        s[53] = ctx_clear_dsv as usize;    // float depth in XMM3!
+        s[54] = cs_054 as usize;
+        s[55] = ctx_set_min_lod as usize;  // float min_lod in XMM2!
+        s[56] = ctx_get_min_lod as usize;  // float return in XMM0!
+        s[57] = cs_057 as usize; s[58] = cs_058 as usize; s[59] = cs_059 as usize; s[60] = cs_060 as usize;
+        s[61] = cs_061 as usize; s[62] = cs_062 as usize; s[63] = cs_063 as usize; s[64] = cs_064 as usize;
+        s[65] = cs_065 as usize; s[66] = cs_066 as usize; s[67] = cs_067 as usize; s[68] = cs_068 as usize;
+        s[69] = cs_069 as usize; s[70] = cs_070 as usize; s[71] = cs_071 as usize; s[72] = cs_072 as usize;
+        s[73] = cs_073 as usize; s[74] = cs_074 as usize; s[75] = cs_075 as usize; s[76] = cs_076 as usize;
+        s[77] = cs_077 as usize; s[78] = cs_078 as usize; s[79] = cs_079 as usize; s[80] = cs_080 as usize;
+        s[81] = cs_081 as usize; s[82] = cs_082 as usize; s[83] = cs_083 as usize; s[84] = cs_084 as usize;
+        s[85] = cs_085 as usize; s[86] = cs_086 as usize; s[87] = cs_087 as usize; s[88] = cs_088 as usize;
+        s[89] = cs_089 as usize; s[90] = cs_090 as usize; s[91] = cs_091 as usize; s[92] = cs_092 as usize;
+        s[93] = cs_093 as usize; s[94] = cs_094 as usize; s[95] = cs_095 as usize; s[96] = cs_096 as usize;
+        s[97] = cs_097 as usize; s[98] = cs_098 as usize; s[99] = cs_099 as usize; s[100] = cs_100 as usize;
+        s[101] = cs_101 as usize; s[102] = cs_102 as usize; s[103] = cs_103 as usize; s[104] = cs_104 as usize;
+        s[105] = cs_105 as usize; s[106] = cs_106 as usize; s[107] = cs_107 as usize; s[108] = cs_108 as usize;
+        s[109] = cs_109 as usize; s[110] = cs_110 as usize; s[111] = cs_111 as usize; s[112] = cs_112 as usize;
+        s[113] = cs_113 as usize; s[114] = cs_114 as usize;
+        s[115] = cs_115 as usize; s[116] = cs_116 as usize; s[117] = cs_117 as usize; s[118] = cs_118 as usize;
+        s[119] = cs_119 as usize; s[120] = cs_120 as usize; s[121] = cs_121 as usize; s[122] = cs_122 as usize;
+        s[123] = cs_123 as usize; s[124] = cs_124 as usize; s[125] = cs_125 as usize; s[126] = cs_126 as usize;
+        s[127] = cs_127 as usize; s[128] = cs_128 as usize; s[129] = cs_129 as usize; s[130] = cs_130 as usize;
+        s[131] = cs_131 as usize; s[132] = cs_132 as usize; s[133] = cs_133 as usize;
+        s[134] = cs_x134 as usize; s[135] = cs_x135 as usize; s[136] = cs_x136 as usize;
+        s[137] = cs_x137 as usize; s[138] = cs_x138 as usize; s[139] = cs_x139 as usize;
+        s[140] = cs_x140 as usize; s[141] = cs_x141 as usize; s[142] = cs_x142 as usize;
+        s[143] = cs_x143 as usize; s[144] = cs_x144 as usize; s[145] = cs_x145 as usize;
+        s[146] = cs_x146 as usize; s[147] = cs_x147 as usize; s[148] = cs_x148 as usize;
+        s[149] = cs_x149 as usize;
+        s
+    })
+}
+
+unsafe fn wrap_context_std(raw_ctx: *mut c_void, dev_wrapper: *mut c_void) -> *mut c_void {
+    // Upgrade to ID3D11DeviceContext1 so slots 115..133 are valid on the underlying PC vtable.
+    let qi: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> HRESULT =
+        std::mem::transmute(pc_slot(raw_ctx, 0));
+    let mut ctx1: *mut c_void = ptr::null_mut();
+    let inner = if qi(raw_ctx, &IID_ID3D11_CONTEXT1, &mut ctx1) >= 0 && !ctx1.is_null() {
+        let rel: unsafe extern "system" fn(*mut c_void) -> u32 =
+            std::mem::transmute(pc_slot(raw_ctx, 2));
+        rel(raw_ctx);
+        ctx1
+    } else {
+        raw_ctx
+    };
+    Box::into_raw(Box::new(D3D11ContextStdObj {
+        vtbl: context_std_vtbl(),
+        refs: AtomicU32::new(1),
+        abi_v2: 2,
+        dev_wrapper,
+        inner,
+    })) as *mut c_void
+}
+
+unsafe extern "system" fn dev_create_deferred_ctx_std(
+    this: *mut c_void,
+    _flags: u32,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    let obj = &*(this as *mut D3D11DeviceXObj);
+    let f: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> HRESULT =
+        std::mem::transmute(pc_slot(obj.inner, 27));
+    let mut pc_ctx: *mut c_void = ptr::null_mut();
+    let hr = f(obj.inner, 0, if out.is_null() { ptr::null_mut() } else { &mut pc_ctx });
+    if !out.is_null() {
+        *out = if hr >= 0 && !pc_ctx.is_null() { wrap_context_std(pc_ctx, this) } else { ptr::null_mut() };
+    }
+    hr
+}
+
+// ---------------------------------------------------------------------------------------
+// Early Xbox One ERA `d3d11.dll` `ID3D11DeviceX` (88671610-712e-4f1e-84ab-01b5948bd373):
+// inherits directly from `IUnknown`, with `CreatePlacementTexture2D` at slot 11 (`+0x58`).
+// ---------------------------------------------------------------------------------------
+
+#[repr(C)]
+struct D3D11DeviceXEarlyObj {
+    vtbl: *const [usize; 32],
+    refs: AtomicU32,
+    _pad: u32,
+    dev_wrapper: *mut c_void,
+}
+
+unsafe extern "system" fn devx_early_qi(this: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    let g = *riid;
+    if g == IID_IUNKNOWN || g == IID_IGRAPHICS_UNKNOWN || g == IID_ID3D11_PERF_DEVICEX {
+        devx_early_add_ref(this);
+        *ppv = this;
+        return S_OK;
+    }
+    let obj = &*(this as *const D3D11DeviceXEarlyObj);
+    dev_qi(obj.dev_wrapper, riid, ppv)
+}
+
+unsafe extern "system" fn devx_early_add_ref(this: *mut c_void) -> u32 {
+    (*(this as *mut D3D11DeviceXEarlyObj)).refs.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+unsafe extern "system" fn devx_early_release(this: *mut c_void) -> u32 {
+    let obj = this as *mut D3D11DeviceXEarlyObj;
+    let prev = (*obj).refs.fetch_sub(1, Ordering::AcqRel);
+    if prev == 1 {
+        dev_release((*obj).dev_wrapper);
+        drop(Box::from_raw(obj));
+        0
+    } else {
+        prev - 1
+    }
+}
+
+unsafe extern "system" fn devx_early_get_imm_ctx(this: *mut c_void, out: *mut *mut c_void) {
+    let obj = &*(this as *const D3D11DeviceXEarlyObj);
+    dev_get_immediate_ctx(obj.dev_wrapper, out);
+}
+
+unsafe extern "system" fn devx_early_create_def_ctx(this: *mut c_void, flags: u32, out: *mut *mut c_void) -> HRESULT {
+    let obj = &*(this as *const D3D11DeviceXEarlyObj);
+    dev_create_deferred_ctx_std(obj.dev_wrapper, flags, out)
+}
+
+unsafe extern "system" fn devx_early_create_placement_buf(
+    this: *mut c_void,
+    desc: *const D3D11_BUFFER_DESC,
+    va: *mut c_void,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    let obj = &*(this as *const D3D11DeviceXEarlyObj);
+    dev_create_placement_buffer(obj.dev_wrapper, desc, va, out)
+}
+
+#[derive(Clone, Copy)]
+struct Gcn2dParams {
+    num_pipes: usize,
+    pipe_bits: usize,
+    banks: usize,
+    bank_bits: usize,
+    bank_w: usize,
+    bank_h: usize,
+    macro_w: usize,
+    macro_h: usize,
+}
+
+#[inline(always)]
+fn gcn_2d_params(bpe: usize) -> Gcn2dParams {
+    // Xbox One (AMD Sea Islands / GFX7) 4-pipe P4_16x16, 8-bank macro-tile configuration.
+    let (bank_w, bank_h, aspect): (usize, usize, usize) = match bpe {
+        1 => (1, 4, 4),
+        2 => (1, 2, 4),
+        _ => (1, 1, 2),
+    };
+    let num_pipes = 4usize;
+    let pipe_bits = 2usize;
+    let banks = 8usize;
+    let bank_bits = 3usize;
+    let macro_w = (8 * bank_w * num_pipes) * aspect;
+    let macro_h = (8 * bank_h * banks) / aspect;
+    Gcn2dParams {
+        num_pipes,
+        pipe_bits,
+        banks,
+        bank_bits,
+        bank_w,
+        bank_h,
+        macro_w,
+        macro_h,
+    }
+}
+
+/// Exact AMD CIK (Sea Islands / GFX7) `EgBasedLib::ComputeSurfaceAddrFromCoordMacroTiled`
+/// for `XG_TILE_MODE_2D_THIN_1` (14, non-displayable 8×8 Morton micro-tile, `P4_16x16`, 8 banks).
+#[inline(always)]
+fn gcn_2d_thin1_offset(x: usize, y: usize, pitch_elems: usize, bpe: usize, p: &Gcn2dParams) -> usize {
+    // Non-displayable 8×8 micro-tile Morton index (x0, y0, x1, y1, x2, y2)
+    let elem_idx = (x & 1)
+        | ((y & 1) << 1)
+        | (((x >> 1) & 1) << 2)
+        | (((y >> 1) & 1) << 3)
+        | (((x >> 2) & 1) << 4)
+        | (((y >> 2) & 1) << 5);
+    let elem_off = elem_idx * bpe;
+    let micro_bytes = 64 * bpe;
+
+    // ADDR_PIPECFG_P4_16x16
+    let p0 = ((x >> 3) ^ (y >> 3) ^ (x >> 4)) & 1;
+    let p1 = ((x >> 4) ^ (y >> 4)) & 1;
+    let pipe = p0 | (p1 << 1);
+
+    let tx = (x >> 3) / (p.bank_w * p.num_pipes);
+    let ty = (y >> 3) / p.bank_h;
+    let b0 = (tx & 1) ^ ((ty >> 2) & 1);
+    let b1 = ((tx >> 1) & 1) ^ ((ty >> 1) & 1) ^ ((ty >> 2) & 1);
+    let b2 = ((tx >> 2) & 1) ^ (ty & 1);
+    let bank = b0 | (b1 << 1) | (b2 << 2);
+
+    let macro_tile_bytes = (micro_bytes * (p.macro_w >> 3) * (p.macro_h >> 3)) / (p.num_pipes * p.banks);
+    let macros_per_row = pitch_elems / p.macro_w;
+    let mx = x / p.macro_w;
+    let my = y / p.macro_h;
+    let macro_tile_off = (my * macros_per_row + mx) * macro_tile_bytes;
+
+    let tile_row = (y >> 3) % p.bank_h;
+    let tile_col = ((x >> 3) / p.num_pipes) % p.bank_w;
+    let tile_off = (tile_row * p.bank_w + tile_col) * micro_bytes;
+
+    let total_off = macro_tile_off + elem_off + tile_off;
+    let pi_off = total_off & 0xFF;
+    let hi_off = total_off >> 8;
+    pi_off | (pipe << 8) | (bank << (8 + p.pipe_bits)) | (hi_off << (8 + p.pipe_bits + p.bank_bits))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Gcn2dMipLayout {
+    offset: usize,
+    pitch_elems: usize,
+    height_elems: usize,
+    is_2d: bool,
+}
+
+/// Computes per-mip offsets, element pitches, element heights, and 2D/1D tiling mode for an
+/// Xbox One GCN `XG_TILE_MODE_2D_THIN_1` (14) texture surface.
+///
+/// On AMD Sea Islands (GFX7 / CIK), mip 0 is always 2D-macro-tiled with its width padded to a
+/// multiple of `macro_w` (`pitch0`). Smaller mip levels (`m >= 1`) transition to `1D_THIN` once
+/// `mw < macro_w || mh < macro_h`, and their element pitch inherits `pitch0 >> m` (clamped to
+/// `max(mw, 8)` and aligned to 8 elements) rather than shrinking directly to `align8(mw)`.
+fn gcn_2d_thin1_mip_chain(
+    width: u32,
+    height: u32,
+    mips: usize,
+    array_sz: usize,
+    blk_dim: usize,
+    bpe: usize,
+    p2d: &Gcn2dParams,
+) -> (Vec<Gcn2dMipLayout>, usize) {
+    let bw0 = (width.max(1) as usize + blk_dim - 1) / blk_dim;
+    let pitch0 = (bw0 + p2d.macro_w - 1) & !(p2d.macro_w - 1);
+    let macro_align = (p2d.macro_w * p2d.macro_h * bpe).max(256);
+    let mut out = Vec::with_capacity(mips);
+    let mut cur = 0usize;
+    for m in 0..mips {
+        let mw = ((width >> m).max(1) as usize + blk_dim - 1) / blk_dim;
+        let mh = ((height >> m).max(1) as usize + blk_dim - 1) / blk_dim;
+        let is_2d = m == 0 || (mw >= p2d.macro_w && mh >= p2d.macro_h);
+        let align = if is_2d { macro_align } else { 256 };
+        cur = (cur + align - 1) & !(align - 1);
+        let offset = cur;
+        let (pw, ph) = if is_2d {
+            (
+                (mw + p2d.macro_w - 1) & !(p2d.macro_w - 1),
+                (mh + p2d.macro_h - 1) & !(p2d.macro_h - 1),
+            )
+        } else {
+            let pw_base = (pitch0 >> m).max(mw);
+            (((pw_base + 7) & !7).max(8), ((mh + 7) & !7).max(8))
+        };
+        out.push(Gcn2dMipLayout {
+            offset,
+            pitch_elems: pw,
+            height_elems: ph,
+            is_2d,
+        });
+        cur += pw * ph * bpe * array_sz;
+    }
+    (out, cur)
+}
+
+/// Detiles an Xbox One GCN placement 2D texture (LINEAR=8, 1D_THIN=13, 2D_THIN_1=14) into
+/// linear `D3D11_SUBRESOURCE_DATA` buffers for PC `ID3D11Device::CreateTexture2D`.
+unsafe fn build_detiled_subresources(
+    d: &D3D11_TEXTURE2D_DESC,
+    tile_mode: u32,
+    va: *const c_void,
+) -> Option<(Vec<Vec<u8>>, Vec<D3D11_SUBRESOURCE_DATA>)> {
+    if va.is_null() {
+        return None;
+    }
+    let avail = readable_cpu_bytes(va);
+    if avail == 0 {
+        return None;
+    }
+    let (elem_log2, blk_dim) = crate::hle::xg::element(d.Format.0 as u32)?;
+    let bpe = 1usize << elem_log2;
+    let blk_dim = blk_dim as usize;
+    let array_sz = d.ArraySize.max(1) as usize;
+    let max_mips = ((d.Width.max(d.Height).max(1) as f64).log2().floor() as u32) + 1;
+    let mips = if d.MipLevels == 0 { max_mips } else { d.MipLevels.min(max_mips) } as usize;
+    let src = std::slice::from_raw_parts(va as *const u8, avail);
+
+    let mut bufs: Vec<Vec<u8>> = Vec::with_capacity(array_sz * mips);
+    let mut subs: Vec<D3D11_SUBRESOURCE_DATA> = Vec::with_capacity(array_sz * mips);
+
+    // Pre-build xg::Texture for 1D_THIN (tile_mode == 13) or other non-linear/non-2D_THIN_1 modes.
+    let xg_tex = if tile_mode != 8 && tile_mode != 14 {
+        let mut d12 = [0u8; 0x38];
+        d12[0x00..0x04].copy_from_slice(&3u32.to_le_bytes()); // TEXTURE2D
+        d12[0x10..0x18].copy_from_slice(&(d.Width.max(1) as u64).to_le_bytes());
+        d12[0x18..0x1C].copy_from_slice(&d.Height.max(1).to_le_bytes());
+        d12[0x1C..0x1E].copy_from_slice(&(array_sz as u16).to_le_bytes());
+        d12[0x1E..0x20].copy_from_slice(&(mips as u16).to_le_bytes());
+        d12[0x20..0x24].copy_from_slice(&(d.Format.0 as u32).to_le_bytes());
+        d12[0x24..0x28].copy_from_slice(&1u32.to_le_bytes());
+        if tile_mode == 13 {
+            d12[0x2C..0x30].copy_from_slice(&0x10Du32.to_le_bytes());
+        }
+        crate::hle::xg::Texture::new(&d12).ok()
+    } else {
+        None
+    };
+
+    let p2d = gcn_2d_params(bpe);
+    let mips_2d = if tile_mode == 14 {
+        gcn_2d_thin1_mip_chain(d.Width, d.Height, mips, array_sz, blk_dim, bpe, &p2d).0
+    } else {
+        Vec::new()
+    };
+
+    let mut linear_off = 0usize;
+    for slice in 0..array_sz {
+        for m in 0..mips {
+            let w_px = (d.Width >> m).max(1) as usize;
+            let h_px = (d.Height >> m).max(1) as usize;
+            let bw = (w_px + blk_dim - 1) / blk_dim;
+            let bh = (h_px + blk_dim - 1) / blk_dim;
+            let row_pitch = bw * bpe;
+            let slice_bytes = row_pitch * bh;
+            let mut out_buf = vec![0u8; slice_bytes];
+
+            if tile_mode == 8 {
+                let src_pitch = (row_pitch + 255) & !255;
+                for y in 0..bh {
+                    let s_off = linear_off + y * src_pitch;
+                    if s_off + row_pitch <= src.len() {
+                        out_buf[y * row_pitch..(y + 1) * row_pitch]
+                            .copy_from_slice(&src[s_off..s_off + row_pitch]);
+                    }
+                }
+                linear_off += src_pitch * bh;
+            } else if tile_mode == 14 {
+                let mip = mips_2d[m];
+                let slice_base = mip.offset + slice * mip.pitch_elems * mip.height_elems * bpe;
+                if mip.is_2d {
+                    for y in 0..bh {
+                        for x in 0..bw {
+                            let s_off =
+                                slice_base + gcn_2d_thin1_offset(x, y, mip.pitch_elems, bpe, &p2d);
+                            if s_off + bpe <= src.len() {
+                                let d_off = y * row_pitch + x * bpe;
+                                out_buf[d_off..d_off + bpe]
+                                    .copy_from_slice(&src[s_off..s_off + bpe]);
+                            }
+                        }
+                    }
+                } else {
+                    let tiles_per_row = mip.pitch_elems >> 3;
+                    for y in 0..bh {
+                        for x in 0..bw {
+                            let micro_idx = (x & 1)
+                                | ((y & 1) << 1)
+                                | (((x >> 1) & 1) << 2)
+                                | (((y >> 1) & 1) << 3)
+                                | (((x >> 2) & 1) << 4)
+                                | (((y >> 2) & 1) << 5);
+                            let tile_idx = (y >> 3) * tiles_per_row + (x >> 3);
+                            let s_off = slice_base + (tile_idx * 64 + micro_idx) * bpe;
+                            if s_off + bpe <= src.len() {
+                                let d_off = y * row_pitch + x * bpe;
+                                out_buf[d_off..d_off + bpe]
+                                    .copy_from_slice(&src[s_off..s_off + bpe]);
+                            }
+                        }
+                    }
+                }
+            } else if let Some(ref tex) = xg_tex {
+                for y in 0..bh {
+                    for x in 0..bw {
+                        let s_off = tex.element_offset(m, x, y, slice) as usize;
+                        if s_off + bpe <= src.len() {
+                            let d_off = y * row_pitch + x * bpe;
+                            out_buf[d_off..d_off + bpe].copy_from_slice(&src[s_off..s_off + bpe]);
+                        }
+                    }
+                }
+            }
+
+            subs.push(D3D11_SUBRESOURCE_DATA {
+                pSysMem: out_buf.as_ptr() as *const c_void,
+                SysMemPitch: row_pitch as u32,
+                SysMemSlicePitch: slice_bytes as u32,
+            });
+            bufs.push(out_buf);
+        }
+    }
+    Some((bufs, subs))
+}
+
+unsafe extern "system" fn devx_early_create_placement_tex2d(
+    this: *mut c_void,
+    desc: *const D3D11_TEXTURE2D_DESC,
+    tile_mode: u32,
+    pitch: u32,
+    va: *mut c_void,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    let obj = &*(this as *const D3D11DeviceXEarlyObj);
+    let mut d = *desc;
+    d.Usage = D3D11_USAGE_DEFAULT;
+    d.CPUAccessFlags = 0;
+    let detiled = build_detiled_subresources(&d, tile_mode, va);
+    let init_ptr = detiled
+        .as_ref()
+        .map(|(_, s)| s.as_ptr() as *const c_void)
+        .unwrap_or(ptr::null());
+    let mut hr = dev_create_tex2d(obj.dev_wrapper, &d, init_ptr, out);
+    if hr < 0 && !init_ptr.is_null() {
+        hr = dev_create_tex2d(obj.dev_wrapper, &d, ptr::null(), out);
+    }
+    static N: AtomicU32 = AtomicU32::new(0);
+    if N.fetch_add(1, Ordering::Relaxed) < 8 {
+        crate::xlog_info!(
+            "d3d11x: EarlyDeviceX::CreatePlacementTexture2D({}x{}, mips={}, arr={}, fmt={:?}, tile={tile_mode}, pitch={pitch}, va={:#x}, detiled={}) -> hr={:#x}",
+            d.Width, d.Height, d.MipLevels, d.ArraySize, d.Format, va as usize, detiled.is_some(), hr as u32
+        );
+    }
+    hr
+}
+
+unsafe extern "system" fn devx_early_create_placement_tex1d(
+    this: *mut c_void,
+    desc: *const D3D11_TEXTURE1D_DESC,
+    _tile_mode: u32,
+    _pitch: u32,
+    _va: *mut c_void,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    let obj = &*(this as *const D3D11DeviceXEarlyObj);
+    dev_create_tex1d(obj.dev_wrapper, desc, ptr::null(), out)
+}
+
+unsafe extern "system" fn devx_early_create_placement_tex3d(
+    this: *mut c_void,
+    desc: *const D3D11_TEXTURE3D_DESC,
+    _tile_mode: u32,
+    _pitch: u32,
+    _va: *mut c_void,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    let obj = &*(this as *const D3D11DeviceXEarlyObj);
+    dev_create_tex3d(obj.dev_wrapper, desc, ptr::null(), out)
+}
+
+macro_rules! devx_early_stub {
+    ($name:ident, $slot:expr) => {
+        unsafe extern "system" fn $name(_this: *mut c_void, a1: usize, a2: usize, a3: usize) -> HRESULT {
+            static N: AtomicU32 = AtomicU32::new(0);
+            if N.fetch_add(1, Ordering::Relaxed) < 4 {
+                crate::xlog_warn!("d3d11x: EarlyDeviceX::slot[{}]({:#x}, {:#x}, {:#x}) stubbed", $slot, a1, a2, a3);
+            }
+            S_OK
+        }
+    };
+}
+
+devx_early_stub!(de_s05, 5); devx_early_stub!(de_s06, 6); devx_early_stub!(de_s07, 7); devx_early_stub!(de_s08, 8);
+devx_early_stub!(de_s13, 13); devx_early_stub!(de_s14, 14); devx_early_stub!(de_s15, 15); devx_early_stub!(de_s16, 16);
+devx_early_stub!(de_s17, 17); devx_early_stub!(de_s18, 18); devx_early_stub!(de_s19, 19); devx_early_stub!(de_s20, 20);
+
+fn device_x_early_vtbl() -> &'static [usize; 32] {
+    static V: std::sync::OnceLock<[usize; 32]> = std::sync::OnceLock::new();
+    V.get_or_init(|| {
+        let mut s = [de_s20 as usize; 32];
+        s[0] = devx_early_qi as usize;
+        s[1] = devx_early_add_ref as usize;
+        s[2] = devx_early_release as usize;
+        s[3] = devx_early_get_imm_ctx as usize;
+        s[4] = devx_early_create_def_ctx as usize;
+        s[5] = de_s05 as usize; s[6] = de_s06 as usize; s[7] = de_s07 as usize; s[8] = de_s08 as usize;
+        s[9] = devx_early_create_placement_buf as usize;
+        s[10] = devx_early_create_placement_tex1d as usize;
+        s[11] = devx_early_create_placement_tex2d as usize;
+        s[12] = devx_early_create_placement_tex3d as usize;
+        s[13] = de_s13 as usize; s[14] = de_s14 as usize; s[15] = de_s15 as usize; s[16] = de_s16 as usize;
+        s[17] = de_s17 as usize; s[18] = de_s18 as usize; s[19] = de_s19 as usize;
+        s
+    })
+}
+
+fn device_std_vtbl() -> &'static [usize; 90] {
+    static V: std::sync::OnceLock<[usize; 90]> = std::sync::OnceLock::new();
+    V.get_or_init(|| {
+        let mut s = [dev_x82 as usize; 90];
+        s[0] = dev_qi as usize;
+        s[1] = dev_add_ref as usize;
+        s[2] = dev_release as usize;
+        s[3] = dev_create_buffer as usize;
+        s[4] = dev_create_tex1d as usize;
+        s[5] = dev_create_tex2d as usize;
+        s[6] = dev_create_tex3d as usize;
+        s[7] = dev_create_srv as usize;
+        s[8] = dev_create_uav as usize;
+        s[9] = dev_create_rtv as usize;
+        s[10] = dev_create_dsv as usize;
+        s[11] = dev_create_input_layout as usize;
+        s[12] = dev_create_vs as usize;
+        s[13] = dev_create_gs as usize;
+        s[14] = dev_s14 as usize;
+        s[15] = dev_create_ps as usize;
+        s[16] = dev_create_hs as usize;
+        s[17] = dev_create_ds as usize;
+        s[18] = dev_create_cs as usize;
+        s[19] = dev_s19 as usize;
+        s[20] = dev_create_blend as usize;
+        s[21] = dev_create_dss as usize;
+        s[22] = dev_create_rs as usize;
+        s[23] = dev_create_sampler as usize;
+        s[24] = dev_create_query as usize;
+        s[25] = dev_create_predicate as usize;
+        s[26] = dev_create_counter as usize;
+        s[27] = dev_create_deferred_ctx_std as usize;
+        s[28] = dev_s28 as usize; s[29] = dev_s29 as usize; s[30] = dev_s30 as usize;
+        s[31] = dev_s31 as usize; s[32] = dev_s32 as usize; s[33] = dev_s33 as usize;
+        s[34] = dev_s34 as usize; s[35] = dev_s35 as usize; s[36] = dev_s36 as usize;
+        // Standard PC ID3D11Device (no SetPrivateDataInterfaceGraphics):
+        // 37=GetFeatureLevel, 38=GetCreationFlags, 39=GetDeviceRemovedReason,
+        // 40=GetImmediateContext, 41=SetExceptionMode, 42=GetExceptionMode
+        s[37] = dev_s38 as usize;
+        s[38] = dev_s39 as usize;
+        s[39] = dev_s40 as usize;
+        s[40] = dev_get_immediate_ctx as usize;
+        s[41] = dev_s42 as usize;
+        s[42] = dev_s43 as usize;
+        // ID3D11Device1 (43..49)
+        s[43] = dev_get_immediate_ctx as usize;
+        s[44] = dev_create_deferred_ctx_std as usize;
+        s[45] = dev_x46 as usize;
+        s[46] = dev_x47 as usize;
+        s[47] = dev_x48 as usize;
+        s[48] = dev_x49 as usize;
+        s[49] = dev_x50 as usize;
+        s
+    })
+}
+
+unsafe fn make_wrapped_std_device_and_context(
+    dev: ID3D11Device,
+    ctx: ID3D11DeviceContext,
+) -> (*mut c_void, *mut c_void) {
+    let raw_dev = dev.into_raw();
+    let raw_ctx = ctx.into_raw();
+    let dev_box = Box::into_raw(Box::new(D3D11DeviceXObj {
+        vtbl: device_std_vtbl(),
+        refs: AtomicU32::new(2),
+        _pad: 0,
+        magic: DEVICE_WRAPPER_MAGIC,
+        inner: raw_dev,
+        ctx_wrapper: ptr::null_mut(),
+    }));
+    let ctx_wrap = wrap_context_std(raw_ctx, dev_box as *mut c_void);
+    ctx_add_ref(ctx_wrap);
+    (*dev_box).ctx_wrapper = ctx_wrap;
+    let _ = LAST_DEV_WRAPPER.compare_exchange(0, dev_box as usize, Ordering::AcqRel, Ordering::Acquire);
+    (dev_box as *mut c_void, ctx_wrap)
+}
+
+pub unsafe extern "system" fn D3D11XCreateDeviceX(
+    pParameters: *const D3D11X_CREATE_DEVICE_PARAMETERS,
+    ppDevice: *mut *mut c_void,
+    ppImmediateContext: *mut *mut c_void,
+) -> HRESULT {
+    let ver = if pParameters.is_null() { 0 } else { (*pParameters).Version };
+    let flags = if pParameters.is_null() { 0 } else { (*pParameters).Flags };
+    let v2 = ver >= 0x20000;
+    D3D11_STD_ABI.store(false, Ordering::Release);
+    D3D11X_ABI_V2.store(v2, Ordering::Release);
+    crate::xlog_info!(
+        "d3d11x: D3D11XCreateDeviceX(version={ver:#x}, flags={flags:#x}) -> ABI {}",
+        if v2 { "v2+ (6.2.13346+, m_Function @ +0x3D0)" } else { "v1 (6.2.11064..11294, m_Function @ +0x1A8)" }
+    );
+    let _ = crate::hle::era_winrt::ensure_era_window();
+    match create_pc_d3d11_device(ptr::null_mut()) {
+        Ok((dev, ctx)) => {
+            let (dev_wrap, ctx_wrap) = make_wrapped_device_and_context(dev, ctx);
+            if !ppDevice.is_null() {
+                *ppDevice = dev_wrap;
+            }
+            if !ppImmediateContext.is_null() {
+                *ppImmediateContext = ctx_wrap;
+            }
+            crate::xlog_info!(
+                "d3d11x: created ID3D11DeviceX={:#x}, ID3D11DeviceContextX={:#x} (m_Function @ +{})",
+                dev_wrap as usize, ctx_wrap as usize,
+                if v2 { "0x3D0" } else { "0x1A8" }
+            );
+            S_OK
+        }
+        Err(hr) => {
+            crate::xlog_error!("d3d11x: D3D11CreateDevice failed: {hr:#x}");
+            hr
+        }
+    }
+}
+
+pub unsafe extern "system" fn D3D11CreateDevice_era(
+    _adapter: *mut c_void,
+    _driver_type: u32,
+    _software: *mut c_void,
+    flags: u32,
+    _levels: *const u32,
+    _num_levels: u32,
+    sdk_version: u32,
+    ppDevice: *mut *mut c_void,
+    pFeatureLevel: *mut D3D_FEATURE_LEVEL,
+    ppImmediateContext: *mut *mut c_void,
+) -> HRESULT {
+    // Xbox One XDK `d3d11_x.h` defines `D3D11_SDK_VERSION` as `0x1xxxx` (ABI v1) or `0x2xxxx`
+    // (ABI v2+, `m_Function` @ `+0x3D0`), whereas standard PC / early-ERA `d3d11.h` passes `7`.
+    if sdk_version >= 0x10000 {
+        let v2 = sdk_version >= 0x20000;
+        D3D11_STD_ABI.store(false, Ordering::Release);
+        D3D11X_ABI_V2.store(v2, Ordering::Release);
+        crate::xlog_info!(
+            "d3d11x: D3D11CreateDevice(flags={flags:#x}, sdk={sdk_version:#x}) -> XDK ABI {}",
+            if v2 { "v2+ (m_Function @ +0x3D0)" } else { "v1 (m_Function @ +0x1A8)" }
+        );
+        let _ = crate::hle::era_winrt::ensure_era_window();
+        return match create_pc_d3d11_device(pFeatureLevel) {
+            Ok((dev, ctx)) => {
+                let (dev_wrap, ctx_wrap) = make_wrapped_device_and_context(dev, ctx);
+                if !ppDevice.is_null() {
+                    *ppDevice = dev_wrap;
+                }
+                if !ppImmediateContext.is_null() {
+                    *ppImmediateContext = ctx_wrap;
+                }
+                crate::xlog_info!(
+                    "d3d11x: created ID3D11DeviceX={:#x}, ID3D11DeviceContextX={:#x} (m_Function @ +{})",
+                    dev_wrap as usize,
+                    ctx_wrap as usize,
+                    if v2 { "0x3D0" } else { "0x1A8" }
+                );
+                S_OK
+            }
+            Err(hr) => hr,
+        };
+    }
+    D3D11_STD_ABI.store(true, Ordering::Release);
+    D3D11X_ABI_V2.store(false, Ordering::Release);
+    crate::xlog_info!("d3d11x: D3D11CreateDevice(flags={flags:#x}, sdk={sdk_version}) -> std 0-shift PC D3D11/DXGI ABI");
+    let _ = crate::hle::era_winrt::ensure_era_window();
+    match create_pc_d3d11_device(pFeatureLevel) {
+        Ok((dev, ctx)) => {
+            let (dev_wrap, ctx_wrap) = make_wrapped_std_device_and_context(dev, ctx);
+            if !ppDevice.is_null() {
+                *ppDevice = dev_wrap;
+            }
+            if !ppImmediateContext.is_null() {
+                *ppImmediateContext = ctx_wrap;
+            }
+            crate::xlog_info!(
+                "d3d11x: created std ID3D11Device={:#x}, ID3D11DeviceContext={:#x}",
+                dev_wrap as usize, ctx_wrap as usize
+            );
+            S_OK
+        }
+        Err(hr) => hr,
+    }
+}
+
+pub unsafe extern "system" fn DXGIXPresentArray(
+    sync_interval: u32,
+    _present_immediate_threshold: u32,
+    flags: u32,
+    num_swap_chains: u32,
+    pp_swap_chains: *const *mut c_void,
+    _p_present_params: *const c_void,
+) -> HRESULT {
+    crate::hle::era_winrt::pump_era_messages();
+    if pp_swap_chains.is_null() || num_swap_chains == 0 {
+        return S_OK;
+    }
+    static N: AtomicU32 = AtomicU32::new(0);
+    let c = N.fetch_add(1, Ordering::Relaxed);
+    if c < 5 {
+        crate::xlog_info!(
+            "d3d11x: DXGIXPresentArray(#{c}, n={num_swap_chains}, sync={sync_interval}, flags={flags:#x}) ENTER [draw={}, drawIdx={}, drawIdxInst={}, fastCB={}, omRT={}, clearRTV={}, map={}/{}, unmap={}]",
+            STAT_DRAW.load(Ordering::Relaxed),
+            STAT_DRAW_IDX.load(Ordering::Relaxed),
+            STAT_DRAW_IDX_INST.load(Ordering::Relaxed),
+            STAT_FAST_CB.load(Ordering::Relaxed),
+            STAT_OM_RT.load(Ordering::Relaxed),
+            STAT_CLEAR_RTV.load(Ordering::Relaxed),
+            STAT_MAP_OK.load(Ordering::Relaxed),
+            STAT_MAP_ERR.load(Ordering::Relaxed),
+            STAT_UNMAP.load(Ordering::Relaxed),
+        );
+    }
+    for i in 0..num_swap_chains as usize {
+        let sc_wrap = *pp_swap_chains.add(i);
+        sc_blit_proxy_to_backbuffer(sc_wrap);
+        let sc = unwrap_pc_swapchain(sc_wrap);
+        if !sc.is_null() {
+            let present: unsafe extern "system" fn(*mut c_void, u32, u32) -> HRESULT =
+                std::mem::transmute(pc_slot(sc, 8));
+            // Never pass Xbox-only DXGIX_PRESENTARRAY flags or out-of-range sync intervals to PC DXGI.
+            let hr = present(sc, sync_interval.min(1), 0);
+            if hr as u32 == 0x887A_0005 {
+                let dev_wrap = LAST_DEV_WRAPPER.load(Ordering::Acquire) as *mut c_void;
+                log_device_removed_reason(unwrap_pc_device(dev_wrap), "DXGIXPresentArray");
+            }
+            static LAST_LOG_MS: AtomicU64 = AtomicU64::new(0);
+            static ORIGIN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+            let now_ms = ORIGIN.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
+            let prev_ms = LAST_LOG_MS.load(Ordering::Relaxed);
+            let time_due = now_ms.saturating_sub(prev_ms) >= 5000;
+            if c < 5 || c == 60 || c % 300 == 0 || time_due {
+                LAST_LOG_MS.store(now_ms, Ordering::Relaxed);
+                let dev_wrap = LAST_DEV_WRAPPER.load(Ordering::Acquire) as *mut c_void;
+                drain_info_queue(unwrap_pc_device(dev_wrap), 10);
+                crate::xlog_info!(
+                    "d3d11x: DXGIXPresentArray(#{c}, n={num_swap_chains}, sync={sync_interval}) -> {hr:#x} [draw={}, drawIdx={}, drawIdxInst={}, fastCB={}, fastVB={}, sync={}({}MB), batch={}, cl={}/{}, buf={}, tex={}, shd={}, map={}/{}]",
+                    STAT_DRAW.load(Ordering::Relaxed),
+                    STAT_DRAW_IDX.load(Ordering::Relaxed),
+                    STAT_DRAW_IDX_INST.load(Ordering::Relaxed),
+                    STAT_FAST_CB.load(Ordering::Relaxed),
+                    STAT_FAST_VB.load(Ordering::Relaxed),
+                    STAT_SYNC_CALLS.load(Ordering::Relaxed),
+                    STAT_SYNC_BYTES.load(Ordering::Relaxed) >> 20,
+                    STAT_BATCH.load(Ordering::Relaxed),
+                    STAT_FINISH_CL.load(Ordering::Relaxed),
+                    STAT_EXEC_CL.load(Ordering::Relaxed),
+                    STAT_CREATE_BUF.load(Ordering::Relaxed),
+                    STAT_CREATE_TEX2D.load(Ordering::Relaxed),
+                    STAT_CREATE_SHD.load(Ordering::Relaxed),
+                    STAT_MAP_OK.load(Ordering::Relaxed),
+                    STAT_MAP_ERR.load(Ordering::Relaxed),
+                );
+            }
+        }
+    }
+    S_OK
+}
+
+pub unsafe extern "system" fn DXGIXGetFrameStatistics(
+    _num_frames: u32,
+    p_stats: *mut u8,
+) -> HRESULT {
+    if !p_stats.is_null() {
+        ptr::write_bytes(p_stats, 0, 112);
+    }
+    S_OK
+}
+
+pub unsafe extern "system" fn DXGIXSetVLineNotification(
+    _counter: u32,
+    _line: u32,
+    _event: *mut c_void,
+) -> HRESULT {
+    S_OK
+}
+
+pub unsafe extern "system" fn D3DAllocateGraphicsMemory(
+    size_in_bytes: usize,
+    _alignment_bytes: u64,
+    desired_gpu_va: u64,
+    _flags: u32,
+    pp_address: *mut *mut c_void,
+) -> HRESULT {
+    if pp_address.is_null() || size_in_bytes == 0 {
+        return E_INVALIDARG;
+    }
+    use windows_sys::Win32::System::Memory::{VirtualAlloc, MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE};
+    let p = VirtualAlloc(
+        desired_gpu_va as *const c_void,
+        size_in_bytes,
+        MEM_COMMIT | MEM_RESERVE,
+        PAGE_READWRITE,
+    );
+    if p.is_null() {
+        return E_OUTOFMEMORY;
+    }
+    *pp_address = p;
+    S_OK
+}
+
+pub unsafe extern "system" fn D3DFreeGraphicsMemory(p_address: *mut c_void) -> HRESULT {
+    if !p_address.is_null() {
+        use windows_sys::Win32::System::Memory::{VirtualFree, MEM_RELEASE};
+        let _ = VirtualFree(p_address, 0, MEM_RELEASE);
+    }
+    S_OK
+}
+
+pub unsafe extern "system" fn D3DMapEsramMemory(
+    _flags: u32,
+    _p_va: *mut c_void,
+    _num_pages: u32,
+    _p_page_list: *const u32,
+) -> HRESULT {
+    S_OK
+}
+
+pub fn exports() -> Vec<(&'static str, usize)> {
+    vec![
+        ("D3D11XCreateDeviceX", D3D11XCreateDeviceX as usize),
+        ("D3D11CreateDevice", D3D11CreateDevice_era as usize),
+        ("DXGIXPresentArray", DXGIXPresentArray as usize),
+        ("DXGIXGetFrameStatistics", DXGIXGetFrameStatistics as usize),
+        ("DXGIXSetVLineNotification", DXGIXSetVLineNotification as usize),
+        ("D3DAllocateGraphicsMemory", D3DAllocateGraphicsMemory as usize),
+        ("D3DFreeGraphicsMemory", D3DFreeGraphicsMemory as usize),
+        ("D3DMapEsramMemory", D3DMapEsramMemory as usize),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gcn_2d_thin1_mip_chain_matches_console_surface_sizes() {
+        // (width, height, mips, blk_dim, bpe, expected_total_bytes)
+        let cases: &[(u32, u32, usize, usize, usize, usize)] = &[
+            // BC1 (bpe=8, blk=4)
+            (64, 64, 7, 4, 8, 21504),
+            (64, 256, 9, 4, 8, 46080),
+            (128, 32, 8, 4, 8, 22016),
+            (128, 64, 8, 4, 8, 22016),
+            (128, 128, 8, 4, 8, 24064),
+            (128, 256, 9, 4, 8, 46080),
+            (512, 128, 10, 4, 8, 47104),
+            (512, 512, 10, 4, 8, 177152),
+            // BC2/BC3 (bpe=16, blk=4)
+            (64, 32, 7, 4, 16, 43008),
+            (64, 64, 7, 4, 16, 43008),
+            (64, 128, 8, 4, 16, 48128),
+            (64, 256, 9, 4, 16, 92160),
+            (64, 512, 10, 4, 16, 180224),
+            (128, 32, 8, 4, 16, 44032),
+            (128, 64, 8, 4, 16, 44032),
+            (128, 128, 8, 4, 16, 48128),
+            (128, 256, 9, 4, 16, 92160),
+            (128, 512, 10, 4, 16, 180224),
+            (128, 1024, 11, 4, 16, 356352),
+            (256, 256, 9, 4, 16, 92160),
+            // B8G8R8A8 (bpe=4, blk=1)
+            (256, 256, 1, 1, 4, 262144),
+            (256, 256, 9, 1, 4, 350208),
+            (512, 256, 10, 1, 4, 699904),
+            (512, 512, 10, 1, 4, 1398784),
+            (1024, 1024, 11, 1, 4, 5593088),
+            (2048, 2048, 12, 1, 4, 22370304),
+        ];
+
+        for &(w, h, mips, blk, bpe, expected) in cases {
+            let p2d = gcn_2d_params(bpe);
+            let (_, total) = gcn_2d_thin1_mip_chain(w, h, mips, 1, blk, bpe, &p2d);
+            assert_eq!(
+                total, expected,
+                "size mismatch for {w}x{h} mips={mips} blk={blk} bpe={bpe}"
+            );
+        }
+
+        // Verify 128x128 BC2/BC3 mip 1 inherits pitch0 >> 1 = 32 elements (not 16)
+        // so mip 2 starts at offset 40960 (32768 + 32*16*16), not 36864.
+        let p2d = gcn_2d_params(16);
+        let (levels, _) = gcn_2d_thin1_mip_chain(128, 128, 8, 1, 4, 16, &p2d);
+        assert_eq!(levels[0], Gcn2dMipLayout { offset: 0, pitch_elems: 64, height_elems: 32, is_2d: true });
+        assert_eq!(levels[1], Gcn2dMipLayout { offset: 32768, pitch_elems: 32, height_elems: 16, is_2d: false });
+        assert_eq!(levels[2], Gcn2dMipLayout { offset: 40960, pitch_elems: 16, height_elems: 8, is_2d: false });
+        assert_eq!(levels[3], Gcn2dMipLayout { offset: 43008, pitch_elems: 8, height_elems: 8, is_2d: false });
+    }
+
+    #[test]
+    fn gcn_2d_thin1_offset_is_bijective_within_macro_surface() {
+        // Every (x, y) element in a 128x128 surface must map to a unique element slot inside
+        // the tiled surface footprint (no collisions or out-of-bounds writes).
+        for bpe in [4usize, 8, 16] {
+            let p2d = gcn_2d_params(bpe);
+            let (levels, total) = gcn_2d_thin1_mip_chain(128, 128, 1, 1, 1, bpe, &p2d);
+            let lv = levels[0];
+            assert!(lv.is_2d);
+            let pitch = lv.pitch_elems;
+            let mut seen = vec![false; total / bpe];
+            for y in 0..128 {
+                for x in 0..128 {
+                    let byte_off = gcn_2d_thin1_offset(x, y, pitch, bpe, &p2d);
+                    assert_eq!(byte_off % bpe, 0);
+                    let slot = byte_off / bpe;
+                    assert!(slot < seen.len(), "OOB slot {slot} >= {} for bpe={bpe} ({x},{y})", seen.len());
+                    assert!(!seen[slot], "collision at slot {slot} for bpe={bpe} ({x},{y})");
+                    seen[slot] = true;
+                }
+            }
+            assert_eq!(seen.iter().filter(|&&v| v).count(), 128 * 128);
+        }
+    }
+
+    #[test]
+    fn d3d11x_abi_v1_vs_v2_layouts_iids_and_topology() {
+        // Inline context struct ABI offsets
+        assert_eq!(std::mem::offset_of!(D3D11ContextXObj, out_of_line_flags), 0x168);
+        assert_eq!(std::mem::offset_of!(D3D11ContextXObj, m_function), 0x1A8);
+        assert_eq!(std::mem::offset_of!(D3D11ContextXV2Obj, udm_topology), 0x170);
+        assert_eq!(std::mem::offset_of!(D3D11ContextXV2Obj, out_of_line_flags), 0x390);
+        assert_eq!(std::mem::offset_of!(D3D11ContextXV2Obj, m_function), 0x3D0);
+
+        // Vtable slot alignment between ABI v1 (8 DeviceChild slots) and ABI v2+ (9 DeviceChild slots + inlined topology)
+        let v1 = context_x_vtbl();
+        let v2 = context_x_vtbl_v2();
+        assert_eq!(v1[0], v2[0]); // QueryInterface
+        assert_eq!(v1[8], v2[9]); // pre-topology +1 shift: VSSetConstantBuffers
+        assert_eq!(v1[13], v2[14]); // pre-topology +1 shift: DrawIndexed
+        assert_eq!(v1[34], v2[34]); // post-topology 0 shift: OMSetRenderTargets (+0x3D0 + 34*8 = +0x4E0)
+        assert_eq!(v1[54], v2[54]); // post-topology 0 shift: ClearDepthStencilView (+0x3D0 + 54*8 = +0x580)
+        assert_eq!(v1[155], v2[157]); // ContextX +2 shift: InsertFence
+        assert_eq!(v1[161], v2[163]); // ContextX +2 shift: PSSetFastConstantBuffer
+        assert_ne!(v1[10], v2[10]); // v2 uses packed CE-RAM PSSetShaderResources at slot 10
+
+        // ContextX IID matching across XDK revisions + early ERA IID
+        assert!(is_context_x_iid(IID_ID3D11_CONTEXTX));
+        assert!(is_context_x_iid(IID_ID3D11_CONTEXTX_EARLY));
+        assert!(is_context_x_iid(Guid::new(
+            0x48800095,
+            0x7134,
+            0x4BE7,
+            [0x91, 0x86, 0xB8, 0x6B, 0xEC, 0xB2, 0x64, 0x77],
+        )));
+        assert!(!is_context_x_iid(IID_ID3D11_DEVICE));
+        assert!(!is_context_x_iid(IID_ID3D11_CONTEXT));
+
+        // Topology register decoding & console misc flag scrubbing
+        assert_eq!(decode_xbox_v2_topology(0), None);
+        assert_eq!(decode_xbox_v2_topology(4), Some(4)); // direct TRIANGLELIST
+        assert_eq!(decode_xbox_v2_topology(4u64 << 41), Some(4)); // DI_PT_TRILIST
+        assert_eq!(decode_xbox_v2_topology(6u64 << 41), Some(5)); // DI_PT_TRISTRIP -> TRIANGLESTRIP
+        assert_eq!(decode_xbox_v2_topology(17u64 << 41), Some(4)); // DI_PT_RECTLIST -> TRIANGLELIST
+        assert_eq!(decode_xbox_v2_topology((9u64 << 41) | (3u64 << 52)), Some(35)); // 3-cp patchlist
+        assert_eq!(convert_misc_flags(D3D11X_MISC_FLAGS_MASK | 0x4), 0x4);
+    }
+}

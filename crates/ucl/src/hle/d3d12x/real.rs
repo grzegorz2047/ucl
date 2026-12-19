@@ -3691,7 +3691,7 @@ pub(super) use driver_blobs::graphics_blob_key;
 
 mod graphics_pso;
 use graphics_pso::*;
-pub(super) use graphics_pso::dev_create_graphics_pso;
+pub(super) use graphics_pso::{dev_create_graphics_pso, embedded_dxil_active};
 
 mod gfx_export_audit;
 

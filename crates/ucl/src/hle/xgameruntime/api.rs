@@ -574,19 +574,22 @@ fn classes() -> Vec<Class> {
             Class { name: "XGameEvent", clsid: XGAMEEVENT, impls: vec![("XGameEventWrite", ok as usize)], forward: &[] },
             Class { name: "XNetworking", clsid: XNETWORKING, impls: xnetworking(), forward: &[] },
             Class { name: "XError", clsid: XERROR, impls: xerror(), forward: &[] },
-            // dialogs and text entry without a user handle go to the PC runtime
+            // Modal dialogs and text entry are handled natively in UCL (Win32) so they work
+            // offline without triggering Xbox App / Gaming Services sign-in prompts; handle-based
+            // in-game text entry (`XGameUiTextEntry*`) stays forwarded to the PC runtime.
             Class {
                 name: "XGameUi",
                 clsid: XGAMEUI,
-                impls: Vec::new(),
+                impls: named![
+                    XGameUiShowMessageDialogAsync,
+                    XGameUiShowMessageDialogResult,
+                    XGameUiShowErrorDialogAsync,
+                    XGameUiShowErrorDialogResult,
+                    XGameUiShowTextEntryAsync,
+                    XGameUiShowTextEntryResultSize,
+                    XGameUiShowTextEntryResult
+                ],
                 forward: &[
-                    "XGameUiShowMessageDialogAsync",
-                    "XGameUiShowMessageDialogResult",
-                    "XGameUiShowErrorDialogAsync",
-                    "XGameUiShowErrorDialogResult",
-                    "XGameUiShowTextEntryAsync",
-                    "XGameUiShowTextEntryResultSize",
-                    "XGameUiShowTextEntryResult",
                     // the in-game text entry: options and text in, a PC handle out and back
                     "XGameUiTextEntryOpen",
                     "XGameUiTextEntryClose",

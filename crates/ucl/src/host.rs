@@ -188,17 +188,37 @@ pub fn host_main(boot_path: &Path) -> i32 {
     let console_imports = crate::inspect::console_imports(&boot.exe_path);
     let has_console_imports = console_imports.as_ref().is_some_and(|imports| !imports.is_empty());
     let is_non_console_pe = console_imports.as_ref().is_some_and(|imports| imports.is_empty());
-    if is_non_console_pe {
-        // Standalone Win64 / native Vulkan executables (e.g. Godot) do not import d3d12_xs.dll.
-        // Skip D3D12.X / vkd3d-proton / 1024 MiB coherent UMA initialization and the PresentX
-        // stall watchdog (which would falsely fire at 30s and SuspendThread active Vulkan threads).
+    // Xbox One ERA D3D11X titles (`d3d11_x.dll`) and early ERA D3D11 titles (`kernelx.dll` +
+    // `d3d11.dll`) use pure PC D3D11 via `hle::d3d11x` — even when a binary statically references
+    // optional `d3d12_x.dll`. Disable unused D3D12.X / coherent UMA / sparse VRAM tiles so
+    // `VirtualAlloc(MEM_GRAPHICS)` does not exhaust gigabytes of GPU VRAM while running D3D11(X)
+    // (escape hatch: `UCL_FORCE_D3D12X=1`). XSX (`d3d12_xs.dll`) and Xbox One GDK (`d3d12_x.dll`)
+    // titles are never affected.
+    let is_early_era_d3d11 = crate::inspect::has_era_d3d11_import(&boot.exe_path);
+    if is_early_era_d3d11 {
+        crate::hle::d3d11x::set_intercept_d3d11_dll(true);
+        crate::hle::xg::set_xbox_one_mode(true);
+        crate::hle::era_winrt::set_era_mode(true);
+    }
+    let is_era_d3d11x = (is_early_era_d3d11
+        || console_imports
+            .as_ref()
+            .is_some_and(|imports| imports.iter().any(|d| d == crate::hle::D3D11X || d == "d3d11x.dll")))
+        && std::env::var_os("UCL_FORCE_D3D12X").is_none();
+    if is_non_console_pe || is_era_d3d11x {
         if let Some(graphics) = non_console_graphics(&boot.config.graphics) {
             boot.config.graphics = graphics.into();
         }
         if std::env::var_os("UCL_NO_UMA").is_none() {
             std::env::set_var("UCL_NO_UMA", "1");
         }
-        crate::xlog_info!("non-console Win64 PE detected: disabling unused D3D12.X, UMA and PresentX stall watchdog");
+        if is_early_era_d3d11 {
+            crate::xlog_info!("early Xbox One ERA d3d11.dll PE detected: routing d3d11.dll to HLE D3D11X (std ABI) and disabling unused D3D12.X/UMA");
+        } else if is_era_d3d11x {
+            crate::xlog_info!("Xbox One ERA D3D11X PE detected: disabling unused D3D12.X, UMA and PresentX stall watchdog");
+        } else {
+            crate::xlog_info!("non-console Win64 PE detected: disabling unused D3D12.X, UMA and PresentX stall watchdog");
+        }
     }
     crate::debug_tools::init(&boot.config);
     crate::hle::offline_network::install_getnameinfo_guard();
@@ -615,7 +635,7 @@ pub fn host_main(boot_path: &Path) -> i32 {
     // Automatic 0-FPS loading / rendering stall watchdog (disable with UCL_NO_STALL_WATCH=1).
     // Captures GPU/DirectStorage/VRAM counters + thread dump once per stall so black-screen
     // bug reports always contain actionable diagnostics.
-    if has_console_imports && std::env::var_os("UCL_NO_STALL_WATCH").is_none() {
+    if has_console_imports && !is_era_d3d11x && std::env::var_os("UCL_NO_STALL_WATCH").is_none() {
         let _ = std::thread::Builder::new().name("ucl-stall-watch".into()).spawn(|| {
             const INITIAL_STALL_SECS: u64 = 30;
             const RUNTIME_STALL_SECS: u64 = 15;

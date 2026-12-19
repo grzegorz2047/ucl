@@ -655,3 +655,49 @@ fn volume_has_nonzero_matches_detile_volume() {
         }
     }
 }
+
+/// Xbox One AMD GCN `1D_THIN`: 8×8 Morton Z-order micro-tiles, 256-byte slice-aligned pitch,
+/// ascending mip offsets, and non-panicking `level_bytes` / `parts_with_scratch`.
+#[test]
+fn gcn_1d_thin_pitch_alignment_and_mip_chain_roundtrip() {
+    let cfg = PipeConfig { pipes_log2: 0, pkrs_log2: 0 };
+    // Pitch alignment must pad `tiles_x * tiles_y * block_bytes` to a multiple of 256 B.
+    let cases = [
+        // (elem_log2, w, h, expected_pitch)
+        (0u32, 488u32, 120u32, 512usize), // 8bpp, ty=15 (odd) -> pitch align 32
+        (0, 496, 120, 512),
+        (0, 504, 140, 512),               // 8bpp, ty=18 (2 mod 4) -> pitch align 16
+        (0, 496, 140, 496),
+        (0, 488, 128, 488),               // 8bpp, ty=16 (0 mod 4) -> pitch align 8
+        (1, 488, 120, 496),               // 16bpp, ty=15 (odd) -> pitch align 16
+        (1, 488, 140, 488),               // 16bpp, ty=18 (even) -> pitch align 8
+        (2, 500, 140, 504),               // 32bpp -> pitch align 8
+    ];
+    for (e, w, h, want_pitch) in cases {
+        let lay = Layout::new(MODE_GCN_1D_THIN, e, cfg).unwrap();
+        assert_eq!((lay.block_w, lay.block_h, lay.block_bytes), (8, 8, 64 << e));
+        let chain = Chain::new(lay, w, h, 1, 1);
+        assert_eq!(chain.levels[0].pitch, want_pitch, "e={e} {w}x{h}");
+        assert_eq!(chain.slice_bytes % 256, 0, "e={e} {w}x{h} slice_bytes must be 256 B aligned");
+    }
+
+    // Multi-mip roundtrip + `level_bytes` + `parts_with_scratch` must not overlap or panic.
+    let lay = Layout::new(MODE_GCN_1D_THIN, 0, cfg).unwrap();
+    let chain = Chain::new(lay, 128, 128, 1, 8);
+    let mut slice = vec![0u8; chain.slice_bytes];
+    let mut expected = Vec::new();
+    for (i, l) in chain.levels.iter().enumerate() {
+        let r = chain.level_bytes(i);
+        assert!(r.start < r.end && r.end <= chain.slice_bytes, "level {i} range {r:?}");
+        let lin: Vec<u8> = (0..l.width * l.height).map(|k| ((k * 31 + i * 13) % 251) as u8 | 1).collect();
+        chain.tile_level(&mut slice, i, 0, &lin);
+        expected.push(lin);
+    }
+    for (i, lin) in expected.iter().enumerate() {
+        assert_eq!(&chain.detile_level(&slice, i, 0), lin, "GCN 1D_THIN mip {i} mismatch");
+    }
+    let mut spans = Vec::new();
+    let mut rects = Vec::new();
+    chain.parts_with_scratch(&[(0, chain.slice_bytes)], &mut spans, &mut rects);
+    assert_eq!(rects.len(), 8);
+}

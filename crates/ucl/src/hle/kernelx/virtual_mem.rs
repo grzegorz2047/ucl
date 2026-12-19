@@ -348,7 +348,7 @@ pub unsafe extern "system" fn VirtualAlloc(addr: *const c_void, size: usize, t: 
             return q as *mut c_void;
         }
     }
-    if addr.is_null() && t & MEM_GRAPHICS != 0 && t & 0x2000 != 0 && !mirrors::is_gpu_view_reservation(t, p) {
+    if addr.is_null() && t & MEM_GRAPHICS != 0 && t & 0x2000 != 0 && t & 0x1000 == 0 && !mirrors::is_gpu_view_reservation(t, p) {
         // on the console all graphics memory is GPU-visible, reserved address space too (titles
         // reserve a range, then commit or map pages and place resources in it): prefer the
         // sparse VRAM windows first so reservations consume zero system RAM until committed
@@ -1239,6 +1239,22 @@ unsafe fn show_lazy_sparse(mbi: *mut mem::MEMORY_BASIC_INFORMATION, n: usize) {
     m.RegionSize = end - base;
 }
 
+/// Manually mapped title/game PE images are backed by `VirtualAlloc` (`MEM_PRIVATE`), whereas
+/// OS-loaded images report `MEM_IMAGE`. Report `MEM_IMAGE` for committed regions inside a
+/// mapped PE image so runtimes and collectors scanning `MEM_IMAGE` data segments discover
+/// static roots in the title executable and its DLLs.
+unsafe fn show_mapped_image(mbi: *mut mem::MEMORY_BASIC_INFORMATION, n: usize) {
+    if mbi.is_null() || n < std::mem::size_of::<mem::MEMORY_BASIC_INFORMATION>() {
+        return;
+    }
+    let m = &mut *mbi;
+    if m.State == mem::MEM_COMMIT
+        && crate::modules::image_base_for_addr(m.BaseAddress as usize).is_some()
+    {
+        m.Type = mem::MEM_IMAGE;
+    }
+}
+
 pub unsafe extern "system" fn VirtualQuery(address: *const c_void, mbi: *mut mem::MEMORY_BASIC_INFORMATION, len: usize) -> usize {
     if !address.is_null() {
         wait_pending_vm_range(address as usize, 0x1000);
@@ -1248,6 +1264,7 @@ pub unsafe extern "system" fn VirtualQuery(address: *const c_void, mbi: *mut mem
     }
     let n = mem::VirtualQuery(address, mbi, len);
     show_lazy_sparse(mbi, n);
+    show_mapped_image(mbi, n);
     n
 }
 
@@ -1261,6 +1278,7 @@ pub unsafe extern "system" fn VirtualQueryEx(process: HANDLE, address: *const c_
         }
         let n = mem::VirtualQueryEx(process, address, mbi, len);
         show_lazy_sparse(mbi, n);
+        show_mapped_image(mbi, n);
         return n;
     }
     mem::VirtualQueryEx(process, address, mbi, len)
@@ -1307,6 +1325,7 @@ pub unsafe extern "system" fn XMemVirtualQuery(process: HANDLE, address: *const 
     }
     if is_current_process(process) {
         show_lazy_sparse(mbi, n);
+        show_mapped_image(mbi, n);
     }
     const READABLE: u32 = mem::PAGE_READONLY
         | mem::PAGE_READWRITE
@@ -1319,4 +1338,31 @@ pub unsafe extern "system" fn XMemVirtualQuery(process: HANDLE, address: *const 
     let gpu = xmem_gpu_visible(address);
     write_xmem_flags(info, (cpu as u32) | ((gpu as u32) << 1));
     1
+}
+
+#[cfg(test)]
+mod mapped_image_tests {
+    use super::*;
+
+    #[test]
+    fn show_mapped_image_guards_null_short_and_non_image_private_allocs() {
+        unsafe {
+            // Null / undersized output must be a safe no-op.
+            show_mapped_image(std::ptr::null_mut(), 0);
+            let mut mbi: mem::MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+            mbi.State = mem::MEM_COMMIT;
+            mbi.Type = mem::MEM_PRIVATE;
+            show_mapped_image(&mut mbi, 4);
+            assert_eq!(mbi.Type, mem::MEM_PRIVATE);
+
+            // An ordinary private allocation outside UCL's manually-mapped PE registry stays MEM_PRIVATE.
+            let p = mem::VirtualAlloc(std::ptr::null(), 0x1000, mem::MEM_COMMIT | mem::MEM_RESERVE, mem::PAGE_READWRITE);
+            assert!(!p.is_null());
+            let n = VirtualQuery(p, &mut mbi, std::mem::size_of::<mem::MEMORY_BASIC_INFORMATION>());
+            assert_eq!(n, std::mem::size_of::<mem::MEMORY_BASIC_INFORMATION>());
+            assert_eq!(mbi.State, mem::MEM_COMMIT);
+            assert_eq!(mbi.Type, mem::MEM_PRIVATE);
+            let _ = mem::VirtualFree(p, 0, mem::MEM_RELEASE);
+        }
+    }
 }

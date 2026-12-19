@@ -14,13 +14,17 @@ pub mod api_cost;
 pub mod acphal;
 pub mod bcpack;
 pub mod bink;
+pub mod d3d11x;
 pub mod d3d12_layout;
 pub mod d3d12x;
 pub mod dstorage;
 pub mod dxcompiler;
+pub mod era_winrt;
+pub mod era_xbox;
 pub mod gameinput;
 pub mod kbm;
 pub mod kernelx;
+pub mod kinect;
 pub mod mfplat;
 pub mod offline_network;
 pub mod opus;
@@ -86,11 +90,22 @@ static REG: OnceLock<Registry> = OnceLock::new();
 pub const KERNELX: &str = "kernelx.dll";
 pub const XGAMERUNTIME: &str = "xgameruntime.dll";
 pub const D3D12X: &str = "d3d12_xs.dll";
+/// Xbox One ERA Direct3D 11.X (`d3d11_x.dll`)
+pub const D3D11X: &str = "d3d11_x.dll";
+/// Xbox One ERA WinRT / C++/CX hooks
+pub const VCCORLIB110: &str = "vccorlib110.dll";
+pub const VCCORLIB120: &str = "vccorlib120.dll";
+pub const VCCORLIB140: &str = "vccorlib140.dll";
+pub const COMBASE: &str = "combase.dll";
+pub const ETWPLUS: &str = "etwplus.dll";
+pub const D3DCOMPILER46: &str = "d3dcompiler_46.dll";
 pub const XAUDIO2: &str = "xaudio2_9.dll";
 pub const MFPLAT: &str = "mfplat.dll";
 pub const DXCOMPILER: &str = "dxcompiler_xs.dll";
 /// the console's texture layout library (`xg`)
 pub const XG: &str = "xg_xs.dll";
+/// Xbox One texture layout library (`xg_x.dll`, 0x1740-byte XG_RESOURCE_LAYOUT)
+pub const XG_X: &str = "xg_x.dll";
 /// the console's DirectStorage (`dstorage`)
 pub const XCRDAPI: &str = "xcrdapi.dll";
 /// the console's user32 subset (windows, the message loop): the PC user32
@@ -106,12 +121,20 @@ fn build(config: &Config) -> Registry {
         HleModule::new(KERNELX, kernelx::exports(), &[SELF, "kernelbase.dll", "kernel32.dll", "advapi32.dll", "sechost.dll"]),
         HleModule::new(XGAMERUNTIME, xgameruntime::exports(), &[]),
         HleModule::new(D3D12X, d3d12x::exports(), &[]),
+        HleModule::new(D3D11X, d3d11x::exports(), &[]),
+        HleModule::new(VCCORLIB110, era_winrt::vccorlib110_exports(), &["vccorlib110.dll"]),
+        HleModule::new(VCCORLIB120, era_winrt::vccorlib120_exports(), &["vccorlib120.dll"]),
+        HleModule::new(VCCORLIB140, era_winrt::vccorlib140_exports(), &["vccorlib140.dll"]),
+        HleModule::new(COMBASE, era_winrt::combase_exports(), &["combase.dll"]),
+        HleModule::new(ETWPLUS, era_winrt::etwplus_exports(), &[]),
+        HleModule::new(D3DCOMPILER46, vec![], &["d3dcompiler_47.dll"]),
         HleModule::new(XAUDIO2, xaudio2::exports(), &["xaudio2_9.dll"]),
         HleModule::new(MFPLAT, mfplat::exports(), &["mfplat.dll"]),
         HleModule::new(DXCOMPILER, dxcompiler::exports(), &[]),
         HleModule::new(MINUSERX, user::exports(), &["user32.dll"]),
         HleModule::new(XCRDAPI, dstorage::exports(), &[]),
         HleModule::new(XG, xg::exports(), &[]),
+        HleModule::new(XG_X, xg::exports_xb1(), &[]),
         HleModule::new(ACPHAL, acphal::exports(), &[]),
         HleModule::new(GAMEINPUT, gameinput::exports(), &[]),
     ];
@@ -166,8 +189,18 @@ fn build(config: &Config) -> Registry {
     for p in ["d3d12_xs.dll", "d3d12_x.dll", "d3d12x.dll"] {
         routes.push((p.into(), Route::Hle(d)));
     }
+    let d11 = idx(D3D11X);
+    for p in ["d3d11_x.dll", "d3d11x.dll"] {
+        routes.push((p.into(), Route::Hle(d11)));
+    }
+    routes.push(("vccorlib110.dll".into(), Route::Hle(idx(VCCORLIB110))));
+    routes.push(("vccorlib120.dll".into(), Route::Hle(idx(VCCORLIB120))));
+    routes.push(("vccorlib140.dll".into(), Route::Hle(idx(VCCORLIB140))));
+    routes.push(("combase.dll".into(), Route::Hle(idx(COMBASE))));
+    routes.push(("etwplus.dll".into(), Route::Hle(idx(ETWPLUS))));
+    routes.push(("d3dcompiler_46.dll".into(), Route::Hle(idx(D3DCOMPILER46))));
     let a = idx(XAUDIO2);
-    for p in ["xaudio2_9.dll", "xaudio2_9redist.dll"] {
+    for p in ["xaudio2_9.dll", "xaudio2_9d.dll", "xaudio2_9redist.dll"] {
         routes.push((p.into(), Route::Hle(a)));
     }
     let mf = idx(MFPLAT);
@@ -182,7 +215,11 @@ fn build(config: &Config) -> Registry {
     let s = idx(XCRDAPI);
     routes.push((XCRDAPI.into(), Route::Hle(s)));
     let g = idx(XG);
-    routes.push((XG.into(), Route::Hle(g)));
+    routes.push(("xg_xs.dll".into(), Route::Hle(g)));
+    let gx = idx(XG_X);
+    for p in ["xg_x.dll", "xg.dll"] {
+        routes.push((p.into(), Route::Hle(gx)));
+    }
     let ap = idx(ACPHAL);
     for p in ["acphal.dll", "xapu.dll", "chad.dll"] {
         routes.push((p.into(), Route::Hle(ap)));
