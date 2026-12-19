@@ -96,9 +96,11 @@ pub use inspect::{
     write,
 };
 pub(super) use inspect::{
-    HeapPeekResult, HeapTablePeek, exact_view_slot_words, peek_at_console_addr,
-    peek_heap_identities, view_slot_words,
+    HeapPeekResult, HeapTablePeek, MAX_TABLE_SCAN_SLOTS, exact_view_slot_words,
+    peek_at_console_addr, peek_heap_identities, table_buffer_ranges, view_slot_words,
 };
+#[cfg(test)]
+pub(super) use inspect::{MAX_TABLE_BUFFER_READ_BYTES, vsharp_buffer_range};
 
 mod shared_sampler;
 use shared_sampler::*;

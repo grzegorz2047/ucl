@@ -254,3 +254,51 @@ fn sharded_layouts_preserve_concurrent_and_reused_root_signatures() {
     let la2 = layout_of(rs_a).expect("reused rs_a layout");
     assert!(!same_layout(&Some(la), &Some(la2)));
 }
+
+#[test]
+fn rts0_table_view_slots_parse_v1_and_v2_ranges() {
+    let build_rts0_with_tables = |version: u32, tables: &[&[(u32, u32, u32)]]| -> Vec<u8> {
+        let n = tables.len() as u32;
+        let param_off = 24u32;
+        let pay_base = param_off + 12 * n;
+        let ranges_base = pay_base + 8 * n;
+        let stride = if version == 1 { 20u32 } else { 24u32 };
+        let mut r = vec![version, n, param_off, 0, 0, 0];
+        for k in 0..n {
+            r.extend([0u32, 0, pay_base + 8 * k]);
+        }
+        let mut cur_range_off = ranges_base;
+        for ranges in tables {
+            r.extend([ranges.len() as u32, cur_range_off]);
+            cur_range_off += ranges.len() as u32 * stride;
+        }
+        for ranges in tables {
+            for &(range_type, num_desc, offset) in *ranges {
+                if version == 1 {
+                    r.extend([range_type, num_desc, 0, 0, offset]);
+                } else {
+                    r.extend([range_type, num_desc, 0, 0, 0, offset]);
+                }
+            }
+        }
+        r.iter().flat_map(|w| w.to_le_bytes()).collect()
+    };
+
+    // Table 0: CBV(3) + SRV(4) with OFFSET_APPEND -> 7 slots
+    // Table 1: Sampler(8) -> 0 slots (samplers skipped)
+    // Table 2: SRV(2) at explicit offset 10 -> 12 slots
+    // Table 3: Unbounded SRV(u32::MAX) at 0 -> UNBOUNDED_TABLE_SCAN_SLOTS (8)
+    // Table 4: Huge CBV/SRV(128) -> clamped to MAX_TABLE_SCAN_SLOTS (32)
+    let tables: &[&[(u32, u32, u32)]] = &[
+        &[(2, 3, u32::MAX), (0, 4, u32::MAX)],
+        &[(3, 8, u32::MAX)],
+        &[(0, 2, 10)],
+        &[(0, u32::MAX, 0)],
+        &[(0, 128, 0)],
+    ];
+    for version in [1u32, 2u32] {
+        let blob = build_rts0_with_tables(version, tables);
+        let (_, _, slots) = layout_metadata_from_blob(&blob).expect("table metadata");
+        assert_eq!(slots, vec![7, 0, 12, 8, 32], "version {version}");
+    }
+}

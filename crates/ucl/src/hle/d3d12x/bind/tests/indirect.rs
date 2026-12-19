@@ -300,3 +300,60 @@ fn overlapping_root_sparse_reads_extend_uncovered_tail() {
     record_root_sparse_read_with(&mut reads, other as u64, |_| Some(64 << 10));
     assert_eq!(reads, vec![(base, 1 << 20), (other, 64 << 10)]);
 }
+
+#[test]
+fn vsharp_buffer_range_decodes_buffers_and_ignores_images_and_sentinels() {
+    use crate::hle::d3d12x::console_heap::{MAX_TABLE_BUFFER_READ_BYTES, vsharp_buffer_range};
+    use crate::gpu::desc;
+
+    // CBV (stride 16, size rounded up to 16-byte rows)
+    let cbv = desc::cbv_words(0x4_2000_1000, 4096);
+    assert_eq!(vsharp_buffer_range(&cbv), Some((0x4_2000_1000, 4096)));
+
+    // Raw buffer (stride 0, num_records in bytes)
+    let raw = desc::buffer_words(0x4_2400_0000, 0, 65536, 22);
+    assert_eq!(vsharp_buffer_range(&raw), Some((0x4_2400_0000, 65536)));
+
+    // Structured buffer (stride 64, 512 elements)
+    let structured = desc::buffer_words(0x4_2500_0000, 64, 512, 0);
+    assert_eq!(vsharp_buffer_range(&structured), Some((0x4_2500_0000, 32768)));
+
+    // Image T# (type >= 8) must be ignored
+    let img = desc::ucl_image_for_view(42, 56, desc::ImageType::D2, 256, 256, 1, 1);
+    assert_eq!(vsharp_buffer_range(&[img[0], img[1], img[2], img[3]]), None);
+
+    // Null / empty / low address / BVH / oversized must be ignored
+    assert_eq!(vsharp_buffer_range(&[0; 4]), None);
+    assert_eq!(vsharp_buffer_range(&desc::cbv_words(0, 256)), None);
+    assert_eq!(vsharp_buffer_range(&desc::cbv_words(0x4_2000_1000, 0)), None);
+    assert_eq!(vsharp_buffer_range(&desc::bvh_words(0x4_2000_0000, false)), None);
+    let oversized = desc::buffer_words(
+        0x4_2000_0000,
+        0,
+        (MAX_TABLE_BUFFER_READ_BYTES + 4096) as u32,
+        22,
+    );
+    assert_eq!(vsharp_buffer_range(&oversized), None);
+}
+
+#[test]
+fn table_scan_slots_deduplicates_and_skips_sampler_tables() {
+    let mut s = State::default();
+    s.layout_table_slots_gfx = Some(Arc::new(vec![4, 0, 8]));
+    let h0 = 0x4_0002_0020u64;
+    let h1 = 0x4_0002_0040u64;
+
+    if crate::hle::d3d12x::title_textures::hot_looks_enabled() {
+        // First bind of view table 0 scans 4 slots; immediate rebind deduplicates to 0.
+        assert_eq!(table_scan_slots_for_bind(&mut s, true, 0, h0), 4);
+        assert_eq!(table_scan_slots_for_bind(&mut s, true, 0, h0), 0);
+        // Different handle scans again.
+        assert_eq!(table_scan_slots_for_bind(&mut s, true, 0, h1), 4);
+        // Sampler table (slot count 0) is always skipped.
+        assert_eq!(table_scan_slots_for_bind(&mut s, true, 1, h0), 0);
+        // Unknown root parameter index falls back to 1 slot.
+        assert_eq!(table_scan_slots_for_bind(&mut s, true, 9, h1), 1);
+        // Null handle is always skipped.
+        assert_eq!(table_scan_slots_for_bind(&mut s, true, 2, 0), 0);
+    }
+}
