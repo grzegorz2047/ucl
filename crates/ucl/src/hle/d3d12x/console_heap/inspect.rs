@@ -77,7 +77,7 @@ pub fn copy_words_captured(src: &Slot, dst: &Slot) -> ([u32; 8], [u32; 8]) {
 /// PC index is the slot's own (made or copied through the device) or another (copied by the
 /// title itself, as memory), buffers, empty.
 pub fn census() {
-    let heaps = HEAPS.lock().unwrap();
+    let heaps = HEAPS.read().unwrap();
     // samplers: S# word 3 [11:0] is the PC index in the sampler heap the slot belongs to
     for h in heaps.iter().filter(|h| h.sampler) {
         let (mut empty, mut own, mut other) = (0u32, 0u32, 0u32);
@@ -164,7 +164,7 @@ pub(in crate::hle::d3d12x) enum HeapPeekResult {
 }
 
 /// Non-blocking, read-only identity `(heap_obj, generation)` lookup for a slice of 32-bit console
-/// descriptor addresses under one `HEAPS.try_lock()` (`UCL_DRED_EI=1` record-time snapshot only).
+/// descriptor addresses under one `HEAPS.try_read()` (`UCL_DRED_EI=1` record-time snapshot only).
 pub(in crate::hle::d3d12x) fn peek_heap_identities(addrs: &[u32]) -> Vec<Option<(usize, u64)>> {
     let mut out = vec![None; addrs.len()];
     if addrs.iter().all(|&a| a == 0) {
@@ -173,7 +173,7 @@ pub(in crate::hle::d3d12x) fn peek_heap_identities(addrs: &[u32]) -> Vec<Option<
     let Some(u) = crate::gpu::uma::get() else {
         return out;
     };
-    let Ok(heaps) = HEAPS.try_lock() else {
+    let Ok(heaps) = HEAPS.try_read() else {
         return out;
     };
     for (slot, &addr32) in out.iter_mut().zip(addrs) {
@@ -203,7 +203,7 @@ pub(in crate::hle::d3d12x) fn peek_at_console_addr(addr32: u32, max_slots: usize
     if addr32 == 0 {
         return HeapPeekResult::NotInHeap;
     }
-    let heaps = match HEAPS.try_lock() {
+    let heaps = match HEAPS.try_read() {
         Ok(g) => g,
         Err(std::sync::TryLockError::WouldBlock) => return HeapPeekResult::Locked,
         Err(std::sync::TryLockError::Poisoned(_)) => return HeapPeekResult::Poisoned,
@@ -264,7 +264,7 @@ pub(in crate::hle::d3d12x) fn peek_at_console_addr(addr32: u32, max_slots: usize
 pub fn words_at(addr32: u32) -> Option<[u32; 8]> {
     let u = crate::gpu::uma::get()?;
     let cpu = u.base().checked_add(addr32 as usize)? as u64;
-    let heaps = HEAPS.lock().unwrap();
+    let heaps = HEAPS.read().unwrap();
     let h = heaps.iter().find(|h| {
         let start = h.shadow as u64;
         let bytes = (h.n as u64).saturating_mul(h.slot_bytes() as u64);
@@ -285,7 +285,7 @@ pub fn words_at(addr32: u32) -> Option<[u32; 8]> {
 /// Build the generation index once so validating S tracked slots across H heaps is O(S + H), and
 /// keep `HEAPS` held while reading so the backing storage cannot be freed underneath us.
 pub(in crate::hle::d3d12x) fn view_slot_words(slots: &[(u64, u32)]) -> Vec<Option<[u32; 8]>> {
-    let heaps = HEAPS.lock().unwrap();
+    let heaps = HEAPS.read().unwrap();
     let by_generation: std::collections::HashMap<_, _> = heaps
         .iter()
         .filter(|heap| !heap.sampler)
@@ -306,7 +306,7 @@ pub(in crate::hle::d3d12x) fn view_slot_words(slots: &[(u64, u32)]) -> Vec<Optio
 /// caller keeps the native object and its backing allocation alive; `HEAPS` still verifies that
 /// the allocation has not been detached before the point-in-time read.
 pub(in crate::hle::d3d12x) fn exact_view_slot_words(generation: u64, k: u32) -> Option<[u32; 8]> {
-    let heaps = HEAPS.lock().unwrap();
+    let heaps = HEAPS.read().unwrap();
     let h = heaps.iter().find(|heap| heap.generation == generation && !heap.sampler && k < heap.n)?;
     let mut words = [0u32; 8];
     unsafe { std::ptr::copy_nonoverlapping((h.shadow + (k * SLOT) as usize) as *const u32, words.as_mut_ptr(), 8) };
@@ -367,7 +367,7 @@ pub(in crate::hle::d3d12x) fn table_buffer_ranges(
     } else {
         handle as usize
     };
-    let heaps = HEAPS.lock().unwrap();
+    let heaps = HEAPS.read().unwrap();
     let Some(h) = heaps.iter().find(|h| {
         if h.sampler {
             return false;

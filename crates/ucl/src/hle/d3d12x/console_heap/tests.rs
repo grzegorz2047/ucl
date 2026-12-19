@@ -108,7 +108,7 @@ fn exact_view_slot_lease_survives_detach_and_rejects_address_reuse() {
             nulls: None,
             retired: VecDeque::new(),
         });
-        HEAPS.lock().unwrap().push(Heap {
+        HEAPS.write().unwrap().push(Heap {
             generation: 70, obj: &mut source_heap as *mut Object as usize, shadow: 0x5000,
             n: 4, pc_cpu: 0x30_0000, pc_gpu: 0, inc: 32, sampler: false,
             pages: vec![64], own: Vec::new(), visible: true, memory: Memory::Uma,
@@ -121,17 +121,17 @@ fn exact_view_slot_lease_survives_detach_and_rejects_address_reuse() {
         let lifetime = lock_lifetime();
         let Taken(old) = take_after_release(&mut source_heap as *mut Object as usize, Some(70), lifetime.as_ref()).unwrap();
         drop(lifetime);
-        HEAPS.lock().unwrap().push(Heap { generation: 71, pc_cpu: 0x40_0000, pages: vec![80], ..old });
+        HEAPS.write().unwrap().push(Heap { generation: 71, pc_cpu: 0x40_0000, pages: vec![80], ..old });
         assert!(lease_view_slot(70, 2, 0x30_0080, 0x10_0880, 68).is_none(), "old generation at reused object address");
         let lifetime = lock_lifetime();
         assert!(take_after_release(&mut source_heap as *mut Object as usize, Some(70), lifetime.as_ref()).is_none());
         drop(lifetime);
-        assert!(HEAPS.lock().unwrap().iter().any(|heap| heap.generation == 71), "late cleanup must keep the replacement");
+        assert!(HEAPS.read().unwrap().iter().any(|heap| heap.generation == 71), "late cleanup must keep the replacement");
         assert_eq!((lease.pc_srv, lease.shared_srv, lease.index), (0x30_0080, 0x10_0880, 68));
         drop(lease);
         assert_eq!((source_heap.refs.load(Ordering::Relaxed), global_heap.refs.load(Ordering::Relaxed), device.refs.load(Ordering::Relaxed)), (1, 1, 1));
-        HEAPS.lock().unwrap().clear();
-        HEAPS.lock().unwrap().push(Heap {
+        HEAPS.write().unwrap().clear();
+        HEAPS.write().unwrap().push(Heap {
             generation: 72, obj: &mut source_heap as *mut Object as usize, shadow: 0x6000,
             n: 1, pc_cpu: 0x50_0000, pc_gpu: 0, inc: 32, sampler: false,
             pages: Vec::new(), own: Vec::new(), visible: true, memory: Memory::Uma,
@@ -139,7 +139,7 @@ fn exact_view_slot_lease_survives_detach_and_rejects_address_reuse() {
         RELEASE_REENTERED.store(false, Ordering::Relaxed);
         assert!(lease_view_slot(72, 0, 0x50_0000, 0, 0).is_none(), "GetDevice fails");
         assert!(RELEASE_REENTERED.load(Ordering::Relaxed), "failed lease must drop its owner outside the lifetime gate");
-        HEAPS.lock().unwrap().clear();
+        HEAPS.write().unwrap().clear();
         *GLOBAL.lock().unwrap() = None;
     }
 }
@@ -376,7 +376,7 @@ fn unhosted_visible_sampler_heap_over_1024_never_overlaps_or_goes_oob() {
     let gen_src = 9101u64;
     let gen_dst = 9102u64;
     {
-        let mut heaps = HEAPS.lock().unwrap();
+        let mut heaps = HEAPS.write().unwrap();
         heaps.push(Heap {
             generation: gen_src,
             obj: 0xBEEF_1,
@@ -441,7 +441,7 @@ fn unhosted_visible_sampler_heap_over_1024_never_overlaps_or_goes_oob() {
         "copy into n=1536 unhosted visible heap must only copy non-overlapping in-bounds mirrors [512..1024)"
     );
     // Cleanup synthetic entries.
-    HEAPS.lock().unwrap().retain(|h| h.generation != gen_src && h.generation != gen_dst);
+    HEAPS.write().unwrap().retain(|h| h.generation != gen_src && h.generation != gen_dst);
 }
 
 #[test]
@@ -906,13 +906,13 @@ fn in_global_excludes_shared_sampler_heaps() {
             unregister(0xC111);
             assert_eq!(GLOBAL_SAMPLER.lock().unwrap().as_ref().unwrap().free, vec![(1, 8)]);
         } else {
-            let mut heaps = HEAPS.lock().unwrap();
+            let mut heaps = HEAPS.write().unwrap();
             heaps.push(Heap { generation: 1, obj: 0xC100, shadow: 0, n: 16, pc_cpu: 0, pc_gpu: 0, inc: 16, sampler: true, pages: vec![UNMAPPED; 2], own: Vec::new(), visible: true, memory: Memory::Uma });
             heaps.push(Heap { generation: 2, obj: 0xC101, shadow: 0, n: 16, pc_cpu: 0, pc_gpu: 0, inc: 32, sampler: false, pages: vec![UNMAPPED], own: Vec::new(), visible: true, memory: Memory::Uma });
             drop(heaps);
             assert!(!in_global(0xC100) && in_global_sampler(0xC100));
             assert!(in_global(0xC101) && !in_global_sampler(0xC101));
-            HEAPS.lock().unwrap().clear();
+            HEAPS.write().unwrap().clear();
         }
         *GLOBAL_SAMPLER.lock().unwrap() = None;
         *GLOBAL.lock().unwrap() = None;
@@ -1159,7 +1159,7 @@ fn slot_waits_for_in_flight_drain_before_returning_unmapped() {
             leases: PublishLeases::default(),
         });
         GLOBAL_RETIRED.store(true, Release);
-        HEAPS.lock().unwrap().push(Heap {
+        HEAPS.write().unwrap().push(Heap {
             obj: 0xE100,
             shadow: 0x50_0000,
             n: PAGE_SLOTS,
@@ -1204,7 +1204,7 @@ fn slot_waits_for_in_flight_drain_before_returning_unmapped() {
         gs.retired.push_back(RetiredRange { first: base, count: range, marks: Some(Vec::new()) });
         GLOBAL_RETIRED.store(true, Release);
     }
-    HEAPS.lock().unwrap()[0].pages[0] = UNMAPPED;
+    HEAPS.write().unwrap()[0].pages[0] = UNMAPPED;
     let (entered2_tx, entered2_rx) = std::sync::mpsc::channel();
     let before_seq2 = GLOBAL_DRAIN_SEQ.load(Acquire);
     let drainer2 = std::thread::spawn(move || {
@@ -1224,7 +1224,7 @@ fn slot_waits_for_in_flight_drain_before_returning_unmapped() {
     // Another heap takes the address while `slot` waits for the drain, with the shared heap full.
     let heap = |shadow, n, generation| Heap { obj: 0xE200, shadow, n, pc_cpu: 0x60_0000, pc_gpu: 0, inc: 32, sampler: false, pages: vec![UNMAPPED], own: Vec::new(), visible: true, memory: Memory::Uma, generation };
     let cpu = 0x50_0000 + 200 * SLOT as u64;
-    let mut heaps = HEAPS.lock().unwrap();
+    let mut heaps = HEAPS.write().unwrap();
     *heaps = vec![heap(0x50_0000, PAGE_SLOTS, 901)];
     let looker = std::thread::spawn(move || slot(cpu).map(|s| (s.generation, s.k, s.remaining)));
     std::thread::sleep(std::time::Duration::from_millis(80)); // (it is past its first drain, at HEAPS)
@@ -1232,11 +1232,11 @@ fn slot_waits_for_in_flight_drain_before_returning_unmapped() {
     GLOBAL_RETIRED.store(true, Release);
     drop(heaps);
     std::thread::sleep(std::time::Duration::from_millis(80)); // (it found no place and waits for the drain)
-    *HEAPS.lock().unwrap() = vec![heap(cpu as usize - 2 * SLOT as usize, 4, 902)];
+    *HEAPS.write().unwrap() = vec![heap(cpu as usize - 2 * SLOT as usize, 4, 902)];
     drop(drain);
     assert_eq!(looker.join().unwrap(), Some((902, 2, 2)), "the slot of the heap that is there now");
 
-    HEAPS.lock().unwrap().clear();
+    HEAPS.write().unwrap().clear();
     *GLOBAL.lock().unwrap() = None;
 }
 
@@ -1268,7 +1268,7 @@ fn publish_range_stops_at_small_and_tail_heap_bounds() {
         ty: D3D12_DESCRIPTOR_HEAP_TYPE,
     ) {
         LOCKS_FREE.fetch_and(
-            GLOBAL.try_lock().is_ok() && GLOBAL_SAMPLER.try_lock().is_ok() && HEAPS.try_lock().is_ok(),
+            GLOBAL.try_lock().is_ok() && GLOBAL_SAMPLER.try_lock().is_ok() && HEAPS.try_write().is_ok(),
             Ordering::Relaxed,
         );
         CALLS.lock().unwrap().push((n, dst.ptr as u64, src.ptr as u64, ty.0));
@@ -1310,7 +1310,7 @@ fn publish_range_stops_at_small_and_tail_heap_bounds() {
             leases: PublishLeases::default(), retired: VecDeque::new(),
         });
         {
-            let mut heaps = HEAPS.lock().unwrap();
+            let mut heaps = HEAPS.write().unwrap();
             heaps.push(Heap { generation: 1, obj: &mut source4 as *mut Object as usize, shadow: view4.as_ptr() as usize, n: 4, pc_cpu: 0x30_0000, pc_gpu: 0, inc: 32, sampler: false, pages: vec![UNMAPPED], own: Vec::new(), visible: true, memory: Memory::Uma });
             heaps.push(Heap { generation: 2, obj: &mut source3 as *mut Object as usize, shadow: sampler3.as_ptr() as usize, n: 3, pc_cpu: 0x40_0000, pc_gpu: 0, inc: 16, sampler: true, pages: vec![UNMAPPED], own: Vec::new(), visible: true, memory: Memory::Uma });
             heaps.push(Heap { generation: 3, obj: &mut source260 as *mut Object as usize, shadow: view260.as_ptr() as usize, n: 260, pc_cpu: 0x50_0000, pc_gpu: 0, inc: 32, sampler: false, pages: vec![UNMAPPED; 2], own: Vec::new(), visible: true, memory: Memory::Uma });
@@ -1321,7 +1321,7 @@ fn publish_range_stops_at_small_and_tail_heap_bounds() {
         publish_range(&s1, 10, &CopySources::empty());
         let v250 = slot(view260.as_ptr() as u64 + (250 * SLOT) as u64).unwrap();
         publish_range(&v250, 20, &CopySources::empty());
-        HEAPS.lock().unwrap().clear();
+        HEAPS.write().unwrap().clear();
         *GLOBAL_SAMPLER.lock().unwrap() = None;
         *GLOBAL.lock().unwrap() = None;
     }
@@ -1410,7 +1410,7 @@ fn publish_calls_run_unlocked_and_hold_generation_and_ranges() {
         (*this.cast::<Object>()).refs.fetch_sub(1, Ordering::Relaxed) - 1
     }
     unsafe extern "system" fn copy_simple(_this: *mut c_void, n: u32, dst: D3D12_CPU_DESCRIPTOR_HANDLE, src: D3D12_CPU_DESCRIPTOR_HANDLE, ty: D3D12_DESCRIPTOR_HEAP_TYPE) {
-        LOCKS_FREE.store(GLOBAL.try_lock().is_ok() && GLOBAL_SAMPLER.try_lock().is_ok() && HEAPS.try_lock().is_ok(), Ordering::Relaxed);
+        LOCKS_FREE.store(GLOBAL.try_lock().is_ok() && GLOBAL_SAMPLER.try_lock().is_ok() && HEAPS.try_write().is_ok(), Ordering::Relaxed);
         let src_obj = SOURCE_HEAP_PTR.load(Ordering::Relaxed) as *const Object;
         if !src_obj.is_null() && (*src_obj).refs.load(Ordering::Relaxed) == 2 {
             SOURCE_HELD_IN_COPY.store(true, Ordering::Relaxed);
@@ -1493,7 +1493,7 @@ fn publish_calls_run_unlocked_and_hold_generation_and_ranges() {
             free: Vec::new(), leases: PublishLeases::default(), retired: VecDeque::new(),
             nulls: None,
         });
-        HEAPS.lock().unwrap().push(Heap {
+        HEAPS.write().unwrap().push(Heap {
             generation: 77, obj: &mut source_heap as *mut Object as usize, shadow: shadow.as_ptr() as usize,
             n: 4, pc_cpu: 0x30_0000, pc_gpu: 0, inc: 32, sampler: false, pages: vec![64], own: Vec::new(), visible: true, memory: Memory::Uma,
         });
@@ -1521,7 +1521,7 @@ fn publish_calls_run_unlocked_and_hold_generation_and_ranges() {
         let releaser_done1 = done_rx.recv_timeout(Duration::from_secs(2));
         let events_parked1 = EVENTS.lock().unwrap().clone();
         let reserve_parked1 = reserve_global(8);
-        HEAPS.lock().unwrap().push(Heap { generation: 78, pages: vec![80], ..old });
+        HEAPS.write().unwrap().push(Heap { generation: 78, pages: vec![80], ..old });
         gate1.release();
         worker.join().unwrap();
         releaser.join().unwrap();
@@ -1582,7 +1582,7 @@ fn publish_calls_run_unlocked_and_hold_generation_and_ranges() {
         let releaser_done2 = done_rx.recv_timeout(Duration::from_secs(2));
         let events_parked2 = EVENTS.lock().unwrap().clone();
         let reserve_parked2 = reserve_global(8);
-        HEAPS.lock().unwrap().push(Heap { generation: 79, pages: vec![96], ..old });
+        HEAPS.write().unwrap().push(Heap { generation: 79, pages: vec![96], ..old });
         gate2.release();
         worker.join().unwrap();
         releaser.join().unwrap();
@@ -1712,7 +1712,7 @@ fn publish_calls_run_unlocked_and_hold_generation_and_ranges() {
         }
         assert_eq!(reserve_global(8), Some(96), "drained leased range must enter free once nulled");
 
-        HEAPS.lock().unwrap().clear();
+        HEAPS.write().unwrap().clear();
         *GLOBAL.lock().unwrap() = None;
     }
     assert_eq!((device.refs.load(Ordering::Relaxed), global_heap.refs.load(Ordering::Relaxed), source_heap.refs.load(Ordering::Relaxed)), (0, 0, 1));
@@ -2020,7 +2020,7 @@ fn publish_range_paused_after_capture_writes_null_after_source_clear_and_zero_sw
             retired: VecDeque::new(),
             nulls: Some((ID3D12DescriptorHeap::from_raw((&mut null_heap as *mut Object).cast()), NULLS_CPU)),
         });
-        HEAPS.lock().unwrap().push(Heap {
+        HEAPS.write().unwrap().push(Heap {
             generation: 101,
             obj: &mut source_heap as *mut Object as usize,
             shadow: shadow.as_ptr() as usize,
@@ -2130,7 +2130,7 @@ fn publish_range_paused_after_capture_writes_null_after_source_clear_and_zero_sw
             "live range copy must take the fast contiguous path: {calls3:x?}",
         );
 
-        HEAPS.lock().unwrap().clear();
+        HEAPS.write().unwrap().clear();
         *GLOBAL.lock().unwrap() = None;
     }
 }
@@ -2209,7 +2209,7 @@ fn resource_gone_serializes_zero_sweep_with_single_slot_publication() {
             retired: VecDeque::new(),
             nulls: Some((ID3D12DescriptorHeap::from_raw((&mut null_heap as *mut Object).cast()), NULLS_CPU)),
         });
-        HEAPS.lock().unwrap().push(Heap {
+        HEAPS.write().unwrap().push(Heap {
             generation: 102,
             obj: &mut source_heap as *mut Object as usize,
             shadow: shadow.as_ptr() as usize,
@@ -2276,7 +2276,7 @@ fn resource_gone_serializes_zero_sweep_with_single_slot_publication() {
             "paused UAV publish must write null UAV directly: {calls:x?}",
         );
 
-        HEAPS.lock().unwrap().clear();
+        HEAPS.write().unwrap().clear();
         *GLOBAL.lock().unwrap() = None;
     }
 }
@@ -2339,7 +2339,7 @@ fn publish_range_overlapping_ranges_resolve_sources_before_writing_destinations(
             retired: VecDeque::new(),
             nulls: Some((ID3D12DescriptorHeap::from_raw((&mut null_heap as *mut Object).cast()), NULLS_CPU)),
         });
-        HEAPS.lock().unwrap().push(Heap {
+        HEAPS.write().unwrap().push(Heap {
             generation: 103,
             obj: &mut source_heap as *mut Object as usize,
             shadow: shadow.as_ptr() as usize,
@@ -2400,7 +2400,7 @@ fn publish_range_overlapping_ranges_resolve_sources_before_writing_destinations(
             "backward overlap must resolve all source names before writing destinations",
         );
 
-        HEAPS.lock().unwrap().clear();
+        HEAPS.write().unwrap().clear();
         *GLOBAL.lock().unwrap() = None;
     }
 }
@@ -2464,7 +2464,7 @@ fn republish_copied_srv_preserves_null_after_retire_between_publish_range_and_di
             retired: VecDeque::new(),
             nulls: Some((ID3D12DescriptorHeap::from_raw((&mut null_heap as *mut Object).cast()), NULLS_CPU)),
         });
-        HEAPS.lock().unwrap().push(Heap {
+        HEAPS.write().unwrap().push(Heap {
             generation: 104,
             obj: &mut source_heap as *mut Object as usize,
             shadow: shadow.as_ptr() as usize,
@@ -2545,7 +2545,7 @@ fn republish_copied_srv_preserves_null_after_retire_between_publish_range_and_di
         assert_eq!(named_by_index(d3.index), other_res);
         assert!(CALLS.lock().unwrap().is_empty(), "overwritten slot must not be clobbered by stale republish");
 
-        HEAPS.lock().unwrap().clear();
+        HEAPS.write().unwrap().clear();
         *GLOBAL.lock().unwrap() = None;
     }
 }
@@ -3340,7 +3340,7 @@ fn shared_heap_without_null_block_writes_direct_nulls_on_retire_and_publish() {
             base
         };
         let generation = NEXT_HEAP_GENERATION.fetch_add(1, Ordering::Relaxed);
-        HEAPS.lock().unwrap().push(Heap {
+        HEAPS.write().unwrap().push(Heap {
             generation,
             obj: &mut title_heap_obj as *mut FakeHeap as usize,
             shadow: shadow.as_ptr() as usize,
@@ -3506,7 +3506,7 @@ fn shared_heap_without_null_block_writes_direct_nulls_on_retire_and_publish() {
         }
         assert_eq!(reserve_global(4), Some(drain_start), "drained range must return to free");
 
-        HEAPS.lock().unwrap().clear();
+        HEAPS.write().unwrap().clear();
         *GLOBAL.lock().unwrap() = None;
     }
     super::super::real::unregister_test_ext_vtable(ext_ptr as usize);
@@ -3761,7 +3761,7 @@ fn shared_heap_fallback_without_own_pages_fills_full_cpu_heap_with_nulls() {
         assert!(seen_b.iter().all(|&ok| ok), "all 2*N descriptors must be nulled via direct writes when nulls is None");
         assert!(COPIES.lock().unwrap().is_empty());
 
-        HEAPS.lock().unwrap().clear();
+        HEAPS.write().unwrap().clear();
         cpu_pages::reset_for_test();
         *GLOBAL.lock().unwrap() = None;
     }
@@ -3772,7 +3772,7 @@ fn shared_heap_fallback_without_own_pages_fills_full_cpu_heap_with_nulls() {
 #[test]
 fn peek_at_console_addr_returns_locked_when_heaps_mutex_is_held() {
     assert_eq!(peek_at_console_addr(0, 1), HeapPeekResult::NotInHeap);
-    let _guard = HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = HEAPS.write().unwrap_or_else(|e| e.into_inner());
     assert_eq!(peek_at_console_addr(0x1000, 1), HeapPeekResult::Locked);
     assert_eq!(peek_heap_identities(&[0x1000]), vec![None]);
 }
@@ -4050,4 +4050,64 @@ fn names_claim_after_take_deduplicates_and_preserves_overwritten_slots() {
     assert_eq!(n.name(4), GONE);
     assert_eq!(n.live_count(0xAAA0), 0);
     assert_eq!(n.live_count(0xBBB0), 1);
+}
+
+#[test]
+fn heaps_rwlock_allows_concurrent_readers_and_slot_fast_path_while_writer_excludes() {
+    const CHILD: &str = "UCL_TEST_HEAPS_RWLOCK_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "hle::d3d12x::console_heap::tests::heaps_rwlock_allows_concurrent_readers_and_slot_fast_path_while_writer_excludes", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        return;
+    }
+    const OBJ: usize = 0xDEAD_7700;
+    const SHADOW: usize = 0x7700_0000;
+    const GEN: u64 = 77_001;
+    {
+        let mut heaps = HEAPS.write().unwrap();
+        heaps.push(Heap {
+            generation: GEN,
+            obj: OBJ,
+            shadow: SHADOW,
+            n: 4,
+            pc_cpu: 0x8800_0000,
+            pc_gpu: 0,
+            inc: 32,
+            sampler: false,
+            pages: Vec::new(),
+            own: Vec::new(),
+            visible: false,
+            memory: Memory::Uma,
+        });
+    }
+    struct Cleanup(usize);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            HEAPS.write().unwrap_or_else(|e| e.into_inner()).retain(|h| h.obj != self.0);
+        }
+    }
+    let _cleanup = Cleanup(OBJ);
+
+    // Hold a reader guard while a second thread acquires `HEAPS.read()` and runs `slot()`
+    // read-fast-path concurrently; `try_write()` must fail until both readers release.
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let b2 = std::sync::Arc::clone(&barrier);
+    let r1 = HEAPS.read().unwrap();
+    assert!(HEAPS.try_write().is_err(), "writer must be excluded while a reader holds HEAPS");
+    let handle = std::thread::spawn(move || {
+        let r2 = HEAPS.read().unwrap();
+        assert_eq!(r2.iter().find(|h| h.obj == OBJ).map(|h| h.generation), Some(GEN));
+        drop(r2);
+        let s = slot(SHADOW as u64 + SLOT as u64).expect("mapped non-shared slot fast path");
+        assert_eq!((s.generation, s.k, s.remaining, s.shared_srv), (GEN, 1, 3, 0));
+        b2.wait();
+    });
+    barrier.wait();
+    drop(r1);
+    handle.join().unwrap();
+    assert!(HEAPS.try_write().is_ok(), "writer must succeed once all readers drop");
 }

@@ -10,7 +10,7 @@ struct FakeHeap(usize);
 
 impl FakeHeap {
     fn push(obj: usize, shadow: usize, n: u32, pc_gpu: u64, inc: u32, sampler: bool, pages: Vec<u32>) -> Self {
-        HEAPS.lock().unwrap().push(Heap {
+        HEAPS.write().unwrap().push(Heap {
             generation: 0,
             obj,
             shadow,
@@ -29,7 +29,7 @@ impl FakeHeap {
 
 impl Drop for FakeHeap {
     fn drop(&mut self) {
-        HEAPS.lock().unwrap_or_else(|e| e.into_inner()).retain(|h| h.obj != self.0);
+        HEAPS.write().unwrap_or_else(|e| e.into_inner()).retain(|h| h.obj != self.0);
     }
 }
 
@@ -284,7 +284,7 @@ fn publish_range_drains_retired_descriptors_and_retries_on_page_of_exhaustion() 
         ty: D3D12_DESCRIPTOR_HEAP_TYPE,
     ) {
         LOCKS_FREE.fetch_and(
-            GLOBAL.try_lock().is_ok() && GLOBAL_SAMPLER.try_lock().is_ok() && HEAPS.try_lock().is_ok(),
+            GLOBAL.try_lock().is_ok() && GLOBAL_SAMPLER.try_lock().is_ok() && HEAPS.try_write().is_ok(),
             Relaxed,
         );
         CALLS.lock().unwrap().push((n, dst.ptr as u64, src.ptr as u64, ty.0));
@@ -323,7 +323,7 @@ fn publish_range_drains_retired_descriptors_and_retries_on_page_of_exhaustion() 
             nulls: Some((ID3D12DescriptorHeap::from_raw(&mut null_heap as *mut _ as *mut c_void), NULLS_CPU)),
             leases: PublishLeases::default(),
         });
-        HEAPS.lock().unwrap().push(Heap {
+        HEAPS.write().unwrap().push(Heap {
             generation: 1,
             obj: &mut source260 as *mut Object as usize,
             shadow: view260.as_ptr() as usize,
@@ -356,7 +356,7 @@ fn publish_range_drains_retired_descriptors_and_retries_on_page_of_exhaustion() 
             GLOBAL_RETIRED.store(true, Release);
         }
         publish_range(&v250, 10, &CopySources::empty());
-        assert_eq!(HEAPS.lock().unwrap()[0].pages, vec![PAGE0_BASE, PAGE1_BASE]);
+        assert_eq!(HEAPS.read().unwrap()[0].pages, vec![PAGE0_BASE, PAGE1_BASE]);
         assert!(!GLOBAL_RETIRED.load(Acquire));
         assert!(LOCKS_FREE.load(Relaxed), "null fill and descriptor copies must run without allocator locks");
         assert_eq!(
@@ -372,7 +372,7 @@ fn publish_range_drains_retired_descriptors_and_retries_on_page_of_exhaustion() 
         // 2. Concurrent in-flight drain holding `GLOBAL_DRAIN` during `on_nulls`: `publish_range`
         //    must drop `HEAPS`, wait on `drain_global_retired_since`, retry, and publish both runs.
         CALLS.lock().unwrap().clear();
-        HEAPS.lock().unwrap()[0].pages[1] = UNMAPPED;
+        HEAPS.write().unwrap()[0].pages[1] = UNMAPPED;
         {
             let mut g = GLOBAL.lock().unwrap();
             let gs = g.as_mut().unwrap();
@@ -395,7 +395,7 @@ fn publish_range_drains_retired_descriptors_and_retries_on_page_of_exhaustion() 
         entered_rx.recv().unwrap();
         publish_range(&v250, 10, &CopySources::empty());
         assert!(drainer.join().unwrap());
-        assert_eq!(HEAPS.lock().unwrap()[0].pages, vec![PAGE0_BASE, PAGE1_BASE]);
+        assert_eq!(HEAPS.read().unwrap()[0].pages, vec![PAGE0_BASE, PAGE1_BASE]);
         assert!(!GLOBAL_RETIRED.load(Acquire));
         assert!(LOCKS_FREE.load(Relaxed));
         assert_eq!(
@@ -407,7 +407,7 @@ fn publish_range_drains_retired_descriptors_and_retries_on_page_of_exhaustion() 
             "publish_range must wait for in-flight drain and publish both page runs on retry"
         );
 
-        HEAPS.lock().unwrap().clear();
+        HEAPS.write().unwrap().clear();
         *GLOBAL.lock().unwrap() = None;
     }
 }

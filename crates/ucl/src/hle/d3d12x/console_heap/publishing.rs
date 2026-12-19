@@ -23,7 +23,7 @@ unsafe fn snapshot_single_slot(
     u64,
     D3D12_DESCRIPTOR_HEAP_TYPE,
 )> {
-    let heaps = HEAPS.lock().unwrap();
+    let heaps = HEAPS.read().unwrap();
     let h = heaps.iter().find(|h| {
         h.generation == s.generation
             && h.sampler == s.sampler
@@ -245,7 +245,7 @@ unsafe fn publish_range_slots(
             let mut need_drain = None;
             let result = {
                 let mut own_pages = Vec::new();
-                let mut heaps = HEAPS.lock().unwrap();
+                let mut heaps = HEAPS.write().unwrap();
                 let h = heaps.iter_mut().find(|h| {
                     h.generation == first.generation
                         && h.sampler == first.sampler
@@ -501,7 +501,7 @@ pub(in crate::hle::d3d12x) unsafe fn install_test_copy_heaps(
         retired: VecDeque::new(),
         nulls: Some((ID3D12DescriptorHeap::from_raw(null_heap_raw), 0x40_0000)),
     });
-    let mut heaps = HEAPS.lock().unwrap();
+    let mut heaps = HEAPS.write().unwrap();
     heaps.clear();
     heaps.push(Heap {
         generation: 201,
@@ -535,6 +535,6 @@ pub(in crate::hle::d3d12x) unsafe fn install_test_copy_heaps(
 
 #[cfg(test)]
 pub(in crate::hle::d3d12x) fn clear_test_copy_heaps() {
-    HEAPS.lock().unwrap().clear();
+    HEAPS.write().unwrap().clear();
     *GLOBAL.lock().unwrap() = None;
 }
