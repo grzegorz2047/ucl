@@ -4153,6 +4153,7 @@ pub(in crate::hle::d3d12x) fn uav_clear_target(
     values: Option<[u32; 4]>,
     is_float: bool,
 ) -> UavClearTarget {
+    real::trace_buffer_uav_clear(list, res, gpu, values, is_float);
     if !super::super::depth_uav::any() {
         return UavClearTarget::Resource(res);
     }
