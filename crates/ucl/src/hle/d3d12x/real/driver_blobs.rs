@@ -55,10 +55,33 @@ impl<K: Copy + Eq + std::hash::Hash> DriverBlobs<K> {
         !persisted.contains_key(&key) && active.insert(key)
     }
 
+    /// Only successful disk hits pass here. A fresh capture (including failed
+    /// disk writes) still goes through reserve/finish regardless of the policy.
+    pub(super) fn admit_disk_hit(&self, key: K, blob: &std::sync::Arc<Vec<u8>>, limit: usize) -> bool {
+        if driver_blob_reclaim_enabled()
+            && skip_disk_admission(crate::util::under_wine(), driver_blob_host_bytes(), driver_blob_pressure())
+        {
+            return false;
+        }
+        self.admit(key, blob.clone(), limit)
+    }
+
     /// Admit the exact disk generation accepted by the driver without copying it. Holding both
     /// locks excludes a builder reservation between the presence check and insertion.
     pub(super) fn admit(&self, key: K, blob: std::sync::Arc<Vec<u8>>, limit: usize) -> bool {
-        let limit = resolved_driver_blob_ram_limit(limit);
+        static CEILING: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let ceiling = *CEILING.get_or_init(|| {
+            driver_disk_ceiling(std::env::var("UCL_DRIVER_BLOBS_DISK_MB").ok().as_deref())
+        });
+        self.admit_with_ceiling(key, blob, resolved_driver_blob_ram_limit(limit), ceiling)
+    }
+
+    /// The disk-hit watermark counts all current entries. Fresh captures in
+    /// finish still have their full budget, including after a failed write.
+    fn admit_with_ceiling(
+        &self, key: K, blob: std::sync::Arc<Vec<u8>>, limit: usize, ceiling: usize,
+    ) -> bool {
+        let limit = limit.min(ceiling);
         let mut blobs = self.blobs.lock().unwrap();
         let mut keeping = self.keeping.lock().unwrap();
         let (active, persisted) = keeping.get_or_insert_with(|| (HashSet::new(), HashMap::new()));
@@ -79,9 +102,11 @@ impl<K: Copy + Eq + std::hash::Hash> DriverBlobs<K> {
     fn finish(&self, key: K, blob: Option<std::sync::Arc<Vec<u8>>>, limit: usize, persisted: bool) {
         let limit = resolved_driver_blob_ram_limit(limit);
         let mut generation = None;
+        // Publish the entry and its matching Weak in the same critical section.
+        // A rejection between the two would otherwise leave a stale marker.
+        let mut blobs = self.blobs.lock().unwrap();
         if let Some(blob) = blob {
-            let mut guard = self.blobs.lock().unwrap();
-            let (map, total) = guard.get_or_insert_with(|| (HashMap::new(), 0));
+            let (map, total) = blobs.get_or_insert_with(|| (HashMap::new(), 0));
             if !map.contains_key(&key) && blob.len() <= limit.saturating_sub(*total) {
                 *total += blob.len();
                 map.insert(key, blob);
@@ -95,6 +120,39 @@ impl<K: Copy + Eq + std::hash::Hash> DriverBlobs<K> {
         if persisted {
             stored.insert(key, generation.unwrap_or_default());
         }
+    }
+
+    /// Drop only exact disk generations with no other strong owners. Retire the
+    /// matching Weak atomically so a later disk miss or rejection can recapture.
+    /// Leave disk-only markers, outstanding calls and RAM-only blobs alone.
+    fn reclaim_persisted(&self, now_ms: u64, pressure: bool) -> usize {
+        let mut retired = Vec::new();
+        let released = {
+            let Ok(mut blobs) = self.blobs.try_lock() else { return 0 };
+            let Some((map, total)) = blobs.as_mut() else { return 0 };
+            let last = self.last_touch_ms.load(Ordering::Relaxed);
+            if map.is_empty() || (!pressure && (last == 0 || now_ms.saturating_sub(last - 1) < DRIVER_BLOB_IDLE_MS)) {
+                return 0;
+            }
+            let Ok(mut keeping) = self.keeping.try_lock() else { return 0 };
+            let Some((active, stored)) = keeping.as_mut() else { return 0 };
+            let before = *total;
+            map.retain(|key, blob| {
+                if active.contains(key) || std::sync::Arc::strong_count(blob) != 1
+                    || !stored.get(key).is_some_and(|weak| weak.as_ptr() == std::sync::Arc::as_ptr(blob))
+                {
+                    return true;
+                }
+                stored.remove(key);
+                *total -= blob.len();
+                retired.push(blob.clone());
+                false
+            });
+            before - *total
+        };
+        // Never free large byte buffers under either cache lock.
+        drop(retired);
+        released
     }
 
     /// Remove only the generation that a rejected lookup actually used. A builder may have
@@ -173,12 +231,52 @@ pub(super) fn driver_blob_ram_limit_for(
     limit
 }
 
+/// Per-cache admission watermark, in MiB. Never raises the existing hard limit.
+/// Unset, invalid and zero keep the original admission policy.
+fn driver_disk_ceiling(env_mb: Option<&str>) -> usize {
+    env_mb.and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&mb| mb > 0)
+        .and_then(|mb| mb.checked_mul(1 << 20))
+        .unwrap_or(usize::MAX)
+}
+
+fn driver_blob_host_bytes() -> Option<u64> {
+    static TOTAL_PHYS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *TOTAL_PHYS.get_or_init(crate::ram_budget::total_physical)
+}
+
 fn resolved_driver_blob_ram_limit(limit: usize) -> usize {
     static ENV_MB: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    static TOTAL_PHYS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     let env_mb = ENV_MB.get_or_init(|| std::env::var("UCL_DRIVER_BLOBS_MAX_MB").ok()).as_deref();
-    let total_phys = *TOTAL_PHYS.get_or_init(crate::ram_budget::total_physical);
-    driver_blob_ram_limit_for(limit, crate::util::under_wine(), total_phys, env_mb)
+    driver_blob_ram_limit_for(limit, crate::util::under_wine(), driver_blob_host_bytes(), env_mb)
+}
+
+const DRIVER_BLOB_IDLE_MS: u64 = 30_000;
+
+fn driver_blob_reclaim_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("UCL_DRIVER_BLOBS_RECLAIM").as_deref() == Ok("1"))
+}
+
+fn driver_blob_pressure() -> bool {
+    crate::ram_telemetry::cached_avail_phys_mb()
+        .is_some_and(|mb| mb < crate::ram_telemetry::l0_spill_host_floor_mb())
+}
+
+fn skip_disk_admission(wine: bool, total: Option<u64>, pressure: bool) -> bool {
+    pressure || wine || total.is_some_and(|bytes| bytes > 0 && bytes <= DRIVER_BLOBS_LOW_RAM_BYTES)
+}
+
+/// Poll from the existing two-second PSO worker, never from a draw or a RAM report.
+pub(in crate::hle::d3d12x) fn reclaim_idle_driver_blobs() {
+    if !driver_blob_reclaim_enabled() { return; }
+    let pressure = driver_blob_pressure();
+    let now = crate::ram_telemetry::now_ms();
+    let compute = COMPUTE_BLOBS.reclaim_persisted(now, pressure);
+    let graphics = GRAPHICS_BLOBS.reclaim_persisted(now, pressure);
+    if compute != 0 || graphics != 0 {
+        crate::xlog_info!("D3D12.X: driver blob reclaim pressure={pressure} compute_bytes={compute} graphics_bytes={graphics}");
+    }
 }
 
 #[cfg(test)]

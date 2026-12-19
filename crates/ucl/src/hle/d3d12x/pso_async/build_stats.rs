@@ -1263,6 +1263,7 @@ pub(super) fn start_stats() {
             let mut zero_present_ticks = 0u32;
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(2));
+                super::super::real::reclaim_idle_driver_blobs();
                 let now = stats();
                 if let Some(line) = stats_line(&now, &last, super::super::real::huge_pso_bytes() >> 10) {
                     crate::xlog_info!("{line}");

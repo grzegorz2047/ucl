@@ -3684,6 +3684,7 @@ pub(crate) mod driver_cache;
 
 mod driver_blobs;
 use driver_blobs::*;
+pub(super) use driver_blobs::reclaim_idle_driver_blobs;
 pub(crate) use driver_blobs::ram_telemetry_stats as driver_blobs_ram_telemetry_stats;
 pub(crate) use super::pso_standin::ram_telemetry_stats as standin_ram_telemetry_stats;
 #[cfg(test)]

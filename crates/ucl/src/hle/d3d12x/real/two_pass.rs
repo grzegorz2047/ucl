@@ -483,7 +483,7 @@ pub(super) unsafe fn create_two_pass_mesh_pso(
                 crate::shaders::warm_replay::accepted(gdisk.as_deref(), blob);
             }
             if let Some(blob) = gcached.as_ref().filter(|_| gfrom_disk) {
-                GRAPHICS_BLOBS.admit(key, blob.clone(), GRAPHICS_BLOBS_MAX);
+                GRAPHICS_BLOBS.admit_disk_hit(key, blob, GRAPHICS_BLOBS_MAX);
                 driver_cache::note_result(hr, gloaded.take(), origin, "two-pass-mesh", ghash, scope);
             }
         } else {
@@ -638,7 +638,7 @@ pub(super) unsafe fn finish_two_pass(this: *mut c_void, stream: &StreamOut, tp: 
             crate::shaders::warm_replay::accepted(Some(p), &b);
         }
     } else if creused && cfrom_disk {
-        COMPUTE_BLOBS.admit(ckey, ccached.as_ref().unwrap().clone(), COMPUTE_BLOBS_MAX);
+        COMPUTE_BLOBS.admit_disk_hit(ckey, ccached.as_ref().unwrap(), COMPUTE_BLOBS_MAX);
         driver_cache::note_result(hc, cloaded.take(), origin, "two-pass-compute", ckey.0, scope);
     }
     drop(slot);

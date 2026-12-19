@@ -590,7 +590,7 @@ unsafe fn try_direct_mesh_stream(
                 crate::shaders::warm_replay::accepted(gdisk.as_deref(), blob);
             }
             if let Some(blob) = gcached.as_ref().filter(|_| gfrom_disk) {
-                GRAPHICS_BLOBS.admit(key, blob.clone(), GRAPHICS_BLOBS_MAX);
+                GRAPHICS_BLOBS.admit_disk_hit(key, blob, GRAPHICS_BLOBS_MAX);
                 driver_cache::note_result(hr, gloaded.take(), origin, "direct-mesh", ghash, scope);
             }
         } else if !injected_dynamic || used_dynamic {

@@ -299,7 +299,7 @@ pub(super) unsafe fn translated_graphics_stream_once_with(this: *mut c_void, des
             crate::shaders::warm_replay::accepted(Some(p), &b);
         }
     } else if build.reused && from_disk {
-        GRAPHICS_BLOBS.admit(key.unwrap(), cached.as_ref().unwrap().clone(), GRAPHICS_BLOBS_MAX);
+        GRAPHICS_BLOBS.admit_disk_hit(key.unwrap(), cached.as_ref().unwrap(), GRAPHICS_BLOBS_MAX);
         driver_cache::note_result(hr, loaded.take(), origin, "graphics-stream", blob_key_hash, scope);
     } else if !build.reused && from_disk && loaded.is_some() {
         driver_cache::note_refusal_only(hr, origin, "graphics-stream", blob_key_hash, scope);
