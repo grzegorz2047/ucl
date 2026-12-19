@@ -271,10 +271,10 @@ pub(super) struct HotBlocks {
     /// blocks so slow multi-frame ring buffers written every 2–5 s promote cleanly to Tier 2 on
     /// their second real consumed write while remaining evicted (zero scan cost) while cold.
     recent_evicted_one_shot: std::collections::HashMap<usize, (std::time::Instant, u64)>,
-    /// the ranges `known` was made for
+    /// ranges whose block count is cached below
     ranges: Option<Arc<Vec<(usize, usize)>>>,
-    /// sorted, deduplicated `HOT_BLOCK` (256 KiB) block bases of `ranges` (a block new to `ranges` starts hot)
-    known: Vec<usize>,
+    /// Number of distinct 256 KiB blocks meeting the ranges, used only for density.
+    known_blocks: usize,
     /// sorted, disjoint underlying `VirtualAlloc` allocations (`uma.watch_regions() + graphics_reservations()`)
     /// so `hot_runs` can coalesce hot blocks up to `hot_gap()` across `WATCH_GAP`-split `ranges`
     /// entries inside the same OS allocation without ever crossing an allocation boundary
@@ -470,17 +470,18 @@ fn hot_runs_in_allocs_framed_tracked(
         let old = sorted_watch_ranges(previous.as_deref().map_or(&[], Vec::as_slice));
         let mut i = 0;
         let mut covered = 0;
-        h.known.clear();
+        h.known_blocks = 0;
         for &(base, size) in sorted_ranges.iter() {
             let end = base.saturating_add(size);
             let mut at = base.max(covered);
             if at >= end {
                 continue;
             }
+            // Sorted ranges can share the previous final block even across a byte gap.
+            // Count it once. Keep the byte cursor below intact so new slices still seed.
+            let first = (at / HOT_BLOCK).max(covered.div_ceil(HOT_BLOCK));
+            h.known_blocks += end.div_ceil(HOT_BLOCK) - first;
             covered = end;
-            let block = at & !(HOT_BLOCK - 1);
-            let first = if h.known.last() == Some(&block) { block.saturating_add(HOT_BLOCK) } else { block };
-            h.known.extend((first..end).step_by(HOT_BLOCK));
             while at < end {
                 let Some(&(lo, len)) = old.get(i) else {
                     seed_hot_range_in_at(h, at, end - at, now, frame);
@@ -884,7 +885,7 @@ fn cached_hot_runs_with_groups_in(
         }
     }
     let allocs = std::mem::take(&mut h.alloc_regions);
-    let gap = density_gap(params.gap_cap, h.hot.len(), h.known.len(), params.adaptive);
+    let gap = density_gap(params.gap_cap, h.hot.len(), h.known_blocks, params.adaptive);
     let (runs, hot_now, earliest_wall_expire, earliest_frame_expire) =
         hot_runs_in_allocs_framed_tracked(
             h,
@@ -1467,7 +1468,7 @@ mod hot_alloc_coalesce_tests {
         let snapshot = h.hot.keys().copied().collect::<Vec<_>>();
         let mut volumes = Vec::new();
         for enabled in [false, true] {
-            let gap = density_gap(cap, h.hot.len(), h.known.len(), enabled);
+            let gap = density_gap(cap, h.hot.len(), h.known_blocks, enabled);
             let start = Instant::now();
             let mut size = 0;
             let mut calls = 0;
@@ -1557,6 +1558,38 @@ mod hot_alloc_coalesce_tests {
     }
 
     #[test]
+    fn known_count_matches_distinct_blocks_after_replacements() {
+        let b = HOT_BLOCK;
+        let mut h = HotBlocks::default();
+        let now = std::time::Instant::now();
+        let keep = std::time::Duration::from_secs(2);
+        // Discontinuous slices of a single block count once, but introducing a
+        // new slice must still go through the existing byte-level seeding path.
+        for regions in [
+            vec![(3 * b, 0), (b + 7, b), (1, 1), (2, 1), (b - 3, 5)],
+            vec![(b + 2, 7), (b - 2, 5), (b - 2, 5), (b + 1, 1), (9 * b, b)],
+            vec![(usize::MAX - b, b + 1), (usize::MAX, 17), (1, b - 1)],
+            vec![],
+        ] {
+            let mut reference = std::collections::BTreeSet::new();
+            for &(a, len) in &regions {
+                let end = a.saturating_add(len);
+                if a < end {
+                    reference.extend(a / b..=(end - 1) / b);
+                }
+            }
+            let ranges = Arc::new(regions);
+            for _ in 0..2 {
+                let _ = hot_runs_in_allocs(&mut h, &ranges, &[], now, keep, 0);
+                assert_eq!(h.known_blocks, reference.len());
+                for &block in &reference {
+                    assert!(h.hot.contains_key(&(block * b)));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn known_block_diff_marks_only_new_blocks_hot_without_missing_unsorted_ranges() {
         let m = 1usize << 20;
         let per_2m = (2 * m) / HOT_BLOCK;
@@ -1592,7 +1625,7 @@ mod hot_alloc_coalesce_tests {
             .chain((106 * m..108 * m).step_by(HOT_BLOCK))
             .chain((110 * m..112 * m).step_by(HOT_BLOCK))
             .collect();
-        assert_eq!(hb.known, expected_known);
+        assert_eq!(hb.known_blocks, expected_known.len());
     }
 
     #[test]
