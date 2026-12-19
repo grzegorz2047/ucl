@@ -1602,15 +1602,27 @@ unsafe fn note_superseded_in_tables(u: &crate::gpu::uma::Uma, layout: Option<&La
             table.fill(0);
             super::title_textures::read_committed_into(addr, &mut table);
         }
-        for slot in table.chunks_exact(32) {
-            let index = u32::from_le_bytes(slot[..4].try_into().unwrap());
-            if slot[15] >> 4 < 8 || index == 0 {
-                continue;
-            }
-            let res = super::console_heap::named_by_index(index);
-            if res != 0 && res != super::console_heap::GONE {
-                super::placements::note_use(res);
-            }
+        note_superseded_slots(&table);
+    }
+}
+
+// Keep lookups interleaved with note_use: a real use can republish the snapshot.
+#[inline]
+fn note_superseded_slots(table: &[u8]) {
+    let mut uses = super::placements::TableUses::default();
+    visit_superseded_slots(table, |res| uses.note(res));
+}
+
+#[inline]
+fn visit_superseded_slots(table: &[u8], mut visit: impl FnMut(usize)) {
+    for slot in table.chunks_exact(32) {
+        let index = u32::from_le_bytes(slot[..4].try_into().unwrap());
+        if slot[15] >> 4 < 8 || index == 0 {
+            continue;
+        }
+        let res = super::console_heap::named_by_index(index);
+        if res != 0 && res != super::console_heap::GONE {
+            visit(res);
         }
     }
 }
