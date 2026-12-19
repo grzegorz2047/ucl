@@ -5384,7 +5384,7 @@ mod upload_hash_tests {
         let chunks: Vec<[u8; CHUNK]> = (0..16u8)
             .map(|k| std::array::from_fn(|i| (i as u8).wrapping_mul(37).wrapping_add(k.wrapping_mul(19))))
             .collect();
-        let expected: Vec<u64> = chunks.iter().map(chunk_hash).collect();
+        let expected: Vec<u64> = chunks.iter().map(|c| chunk_hash(c)).collect();
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
             let got = unsafe { hash_chunks_hoisted_avx2_for_test(&chunks) };
