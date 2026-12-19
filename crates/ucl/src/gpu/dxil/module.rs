@@ -639,6 +639,31 @@ impl Module {
     pub fn bin(&mut self, op: BinOp, a: Value, b: Value) -> Value {
         let t = self.type_of(a);
         debug_assert_eq!(t, self.type_of(b), "binop operand types differ");
+        // Intel can coalesce a signed and an unsigned remainder on the
+        // same two values into a single signed result. Keep the division
+        // unsigned, including the magnitude of the most negative integer.
+        // Only variable divisors need this lowering. In particular keep
+        // division by -1 signed so LICM still sees the INT_MIN overflow.
+        if matches!(op, BinOp::SDiv | BinOp::SRem) && self.const_u64(b).is_none()
+            && matches!(super::kernel::target_vendor(), 0 | 0x8086)
+        {
+            if let Some(width @ (32 | 64)) = self.int_width(t) {
+                let shift = self.const_int(t, u64::from(width - 1));
+                let sa = self.bin(BinOp::AShr, a, shift);
+                let sb = self.bin(BinOp::AShr, b, shift);
+                let ax = self.bin(BinOp::Xor, a, sa);
+                let bx = self.bin(BinOp::Xor, b, sb);
+                let ua = self.bin(BinOp::Sub, ax, sa);
+                let ub = self.bin(BinOp::Sub, bx, sb);
+                let (v, sign) = if matches!(op, BinOp::SRem) {
+                    (self.bin(BinOp::URem, ua, ub), sa)
+                } else {
+                    (self.bin(BinOp::UDiv, ua, ub), self.bin(BinOp::Xor, sa, sb))
+                };
+                let x = self.bin(BinOp::Xor, v, sign);
+                return self.bin(BinOp::Sub, x, sign);
+            }
+        }
         self.push(Op::Bin(op, a, b, 0), t)
     }
     /// Floating-point binop (`Add` = fadd, `Sub` = fsub, `Mul` = fmul,

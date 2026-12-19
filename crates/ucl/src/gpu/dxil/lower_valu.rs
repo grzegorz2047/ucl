@@ -272,7 +272,30 @@ impl Lw {
         let xd = self.s.m.cast(super::module::CastOp::FPExt, x, f64t);
         let one = self.dc(1.0);
         let qd = self.fdiv(one, xd);
-        self.s.m.cast(super::module::CastOp::FPTrunc, qd, f32t)
+        let native = self.s.m.cast(super::module::CastOp::FPTrunc, qd, f32t);
+        if !matches!(super::kernel::target_vendor(), 0 | 0x8086) {
+            return native;
+        }
+        // Intel can fold the whole extend/divide/truncate sequence to a native
+        // f32 reciprocal and independently simplify x * rcp(x). Expose the
+        // double quotient's bits and round normal results explicitly. A binary32
+        // reciprocal is exact or has an odd denominator below 2^24, so its
+        // double approximation cannot be halfway between adjacent floats.
+        let (lo, hi) = self.s.split_double(qd);
+        let mag = self.andc(hi, 0x7fff_ffff);
+        let biased = self.addc(mag, 0u32.wrapping_sub((1023 - 127) << 20));
+        let high = self.shlc(biased, 3);
+        let low = self.lshrc(lo, 29);
+        let bits = self.or(high, low);
+        let guard = self.lshrc(lo, 28);
+        let up = self.andc(guard, 1);
+        let rounded = self.add(bits, up);
+        let sign = self.andc(hi, 0x8000_0000);
+        let signed = self.or(rounded, sign);
+        let exact = self.f(signed);
+        let in_range = self.addc(biased, 0u32.wrapping_sub(1 << 20));
+        let normal = self.cmpc(Pred::ULt, in_range, 254 << 20);
+        self.sel(normal, exact, native)
     }
 
     /// Float result with output modifiers, as dword bits.
@@ -1476,6 +1499,26 @@ impl Lw {
         }))
     }
 
+    fn f16_compare_bits(&mut self, h: Value) -> Value {
+        let value = self.s.f16_to_f32(h);
+        let bits = self.bits(value);
+        if !matches!(super::kernel::target_vendor(), 0 | 0x8086) {
+            return bits;
+        }
+        // Intel can flush half subnormals in a widened comparison. For an
+        // exponent of zero, the value is exactly the signed fraction * 2^-24.
+        let magnitude = self.andc(h, 0x7fff);
+        let small = self.cmpc(Pred::ULt, magnitude, 0x400);
+        let fraction = self.uitof(magnitude);
+        let scale = self.fc(1.0 / 16_777_216.0);
+        let exact = self.fmul(fraction, scale);
+        let exact = self.bits(exact);
+        let sign = self.andc(h, 0x8000);
+        let sign = self.shlc(sign, 16);
+        let signed = self.or(exact, sign);
+        self.sel(small, signed, bits)
+    }
+
     pub fn vopc(&mut self, d: &Decoded, rest: &str, cmpx: bool, ins: &[&Operand], outs: &[&Operand], u: &[Src], m: &Mods) -> LResult<()> {
         let (opn, ty) = rest.rsplit_once('_').ok_or_else(|| format!("{}: VOPC", rdna2::format(d)))?;
         if u.len() < 2 {
@@ -1501,11 +1544,9 @@ impl Lw {
                     return self.vopc_write(d, cmpx, outs, cond);
                 }
                 let ha = half(self, 0, ua);
-                let fa = self.s.f16_to_f32(ha);
-                ua = self.bits(fa);
+                ua = self.f16_compare_bits(ha);
                 let hb = half(self, 1, ub);
-                let fb = self.s.f16_to_f32(hb);
-                ub = self.bits(fb);
+                ub = self.f16_compare_bits(hb);
                 "f32"
             }
             "u16" => {
