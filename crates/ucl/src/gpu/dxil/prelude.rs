@@ -52,6 +52,21 @@ pub(crate) fn ps_fast_mul_legacy_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("UCL_PS_FAST_MUL_LEGACY").map_or(true, |v| v.trim() != "0"))
 }
 
+/// Enable branchless `HEAP_FLAT` memory-window reads (`scalar_flat_read` / flat heap loads) on
+/// Pixel shaders when `UCL_HEAP_WINDOWS=1` is active (`UCL_PS_HEAP_FLAT=1`, opt-in).
+pub(crate) fn ps_heap_flat_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("UCL_PS_HEAP_FLAT").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Hoist loop-invariant provably wave-uniform `createHandleFromHeap(..., false)` and
+/// `annotateHandle` calls out of natural loops on Pixel shaders (`UCL_PS_HOIST_LOOP_HANDLES=1`,
+/// opt-in; kept off by default because AMD RDNA4 `amdxc64` requires block-local heap handles).
+pub(crate) fn ps_hoist_loop_handles_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("UCL_PS_HOIST_LOOP_HANDLES").is_ok_and(|v| v.trim() == "1"))
+}
+
 impl Lw {
     /// `cvt_u32`: NaN / ≤ 0 → 0, ≥ 2^32 → 0xFFFFFFFF.
     pub fn cvt_u32(&mut self, f: Value) -> Value {

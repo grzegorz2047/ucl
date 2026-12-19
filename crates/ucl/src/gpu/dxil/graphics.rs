@@ -978,7 +978,7 @@ impl Shader {
 
     /// [`Shader::finish_graphics`], or the first builder error.
     pub fn try_finish_graphics(self, io: GraphicsIo, info: StageInfo) -> Result<Vec<u8>, String> {
-        self.try_finish_graphics_with_refine(io, info, false, false, false)
+        self.try_finish_graphics_with_refine(io, info, false, false, false, false)
     }
 
     pub(super) fn try_finish_graphics_with_refine(
@@ -988,6 +988,7 @@ impl Shader {
         refine_uniform_handles: bool,
         prune_unused: bool,
         auto_early_z_opt: bool,
+        hoist_loop_handles: bool,
     ) -> Result<Vec<u8>, String> {
         if self.stage != io.stage {
             return Err(format!("{:?} shader with {:?} I/O", self.stage, io.stage));
@@ -1002,6 +1003,9 @@ impl Shader {
         self.m.optimize();
         if refine_uniform_handles {
             self.m.refine_uniform_heap_handles();
+            if hoist_loop_handles {
+                self.m.hoist_uniform_loop_handles();
+            }
         }
         if prune_unused {
             self.prune_unused_bindings();
