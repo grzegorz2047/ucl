@@ -706,35 +706,148 @@ pub(super) unsafe fn take_hot(
 /// underlying CPU mirror backing pages (`list_x::cpu_at`), while passing non-view UMA ranges
 /// through untouched.
 pub(super) fn expand_view_reads(u: &crate::gpu::uma::Uma, reads: &[(usize, usize)]) -> Vec<(usize, usize)> {
-    const VIEW_TILE: usize = 0x1_0000;
+    let (start, bytes) = super::super::bind::view_span_of(u);
+    expand_reads_in(reads, start as usize, bytes as usize, |tile| {
+        super::super::list_x::cpu_at(tile as u64) as usize
+    })
+}
+
+// A coalesced interval can cover a CPU range followed by a GPU alias.
+// Only the part intersecting the alias uses the 64 KiB mirror granularity.
+fn expand_reads_in(
+    reads: &[(usize, usize)],
+    view: usize,
+    bytes: usize,
+    mut cpu_at: impl FnMut(usize) -> usize,
+) -> Vec<(usize, usize)> {
+    const TILE: usize = 0x1_0000;
+    debug_assert_eq!((view | bytes) % TILE, 0);
+    let limit = view.saturating_add(bytes);
     let mut out = Vec::with_capacity(reads.len());
     for &(at, len) in reads {
         if at == 0 || len == 0 {
             continue;
         }
-        if u.is_view(at) {
-            let end = at.saturating_add(len);
-            let mut tile = at & !(VIEW_TILE - 1);
-            while tile < end {
-                let cpu = super::super::list_x::cpu_at(tile as u64) as usize;
-                if cpu != 0 {
-                    coalesce_sparse_read_into(&mut out, cpu, VIEW_TILE);
-                }
-                match tile.checked_add(VIEW_TILE) {
-                    Some(next) => tile = next,
-                    None => break,
-                }
-            }
-        } else {
+        let end = at.saturating_add(len);
+        let lo = at.max(view);
+        let hi = end.min(limit);
+        if lo >= hi {
             coalesce_sparse_read_into(&mut out, at, len);
+            continue;
+        }
+        if at < lo {
+            coalesce_sparse_read_into(&mut out, at, lo - at);
+        }
+        let mut tile = lo & !(TILE - 1);
+        while tile < hi {
+            let cpu = cpu_at(tile);
+            if cpu != 0 {
+                coalesce_sparse_read_into(&mut out, cpu, TILE);
+            }
+            let Some(next) = tile.checked_add(TILE) else { break };
+            tile = next;
+        }
+        if hi < end {
+            coalesce_sparse_read_into(&mut out, hi, end - hi);
         }
     }
     out
 }
 
+#[cfg(test)]
+mod consumer_edges {
+    use super::*;
+    const T: usize = 0x1_0000;
+    const P: usize = 0x1000;
+    const G: usize = 0x1400_0000;
+    const C: usize = 0x0400_0000;
+    #[test]
+    fn coalesced_root_reads_keep_the_cpu_mirror_after_the_boundary() {
+        let mut submitted = Vec::new();
+        coalesce_sparse_read_into(&mut submitted, G - 1, 1);
+        coalesce_sparse_read_into(&mut submitted, G, 1);
+        assert_eq!(submitted, [(G - P, 2 * P)]);
+        let expanded = expand_reads_in(&submitted, G, T, |g| {
+            assert_eq!(g, G);
+            C
+        });
+        assert_eq!(expanded, [(C, T), (G - P, P)]);
+        let watch = [(C, T), (G - P, P)];
+        assert_eq!(cold_consumer_runs(&expanded, &watch, &[(G - P, P)]), [(C, T)]);
+    }
+    #[test]
+    fn cold_matches_recoalescing_for_holes_aliases_and_adjacent_allocations() {
+        let ranges = [(C, 3 * P), (C + 3 * P, T - 3 * P), (C + 2 * T, 2 * T), (G - T, T)];
+        let scanned = [(C + P, P), (C + 2 * T, 5 * P)];
+        let reads = [(G + 2 * T, P), (G + P, T), (G - 1, P), (G + 5, 1)];
+        let out = expand_reads_in(&reads, G, 4 * T, |g| [C, C, C + 2 * T, C][(g - G) / T]);
+        let got = cold_runs_from_sorted(&out, &ranges, &scanned);
+        assert_eq!(got, cold_consumer_runs(&out, &ranges, &scanned));
+        assert_eq!(got, [(C, P), (C + 2 * P, P), (C + 3 * P, T - 3 * P),
+                         (C + 2 * T + 5 * P, T - 5 * P), (G - P, P)]);
+    }
+
+    #[test]
+    fn cold_spans_match_page_mask_exhaustive() {
+        // Adjacent independent allocations. No individual run may cross their boundary.
+        for saved in 0u32..256 {
+            let scanned: Vec<_> = (0..8).filter(|i| saved & (1 << i) != 0)
+                .map(|i| (C + i * P, P)).collect();
+            for a in 0..8 {
+                for b in a + 1..=8 {
+                    let mut expected = Vec::new();
+                    for (mut lo, hi) in [(a, b.min(3)), (a.max(3), b)] {
+                        while lo < hi {
+                            if saved & (1 << lo) != 0 {
+                                lo += 1;
+                                continue;
+                            }
+                            let at = lo;
+                            while lo < hi && saved & (1 << lo) == 0 {
+                                lo += 1;
+                            }
+                            expected.push((C + at * P, (lo - at) * P));
+                        }
+                    }
+                    let got = cold_runs_from_sorted(&[(C + a * P, (b - a) * P)],
+                        &[(C, 3 * P), (C + 3 * P, 5 * P)], &scanned);
+                    assert_eq!(got, expected, "saved={saved} a={a} b={b}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn suffix_retains_page_resolution_and_ordinary_reads_never_resolve_tiles() {
+        let edge = G + T;
+        let seen = expand_reads_in(&[(edge - P, 2 * P)], G, T, |tile| {
+            assert_eq!(tile, G);
+            C
+        });
+        assert_eq!(seen, [(C, T), (edge, P)]);
+        let src = [(G - P, P), (edge, P)];
+        assert_eq!(expand_reads_in(&src, G, T, |_| unreachable!()), src);
+        assert_eq!(expand_reads_in(&src, 0, 0, |_| unreachable!()), src);
+        assert!(expand_reads_in(&[(G, 0), (0, G + 1)], G, T, |_| unreachable!()).is_empty());
+    }
+    #[test]
+    fn both_edges_remapped_duplicates_holes_and_saturating_end() {
+        let aliases = [C + 2 * T, 0, C, C];
+        let f = |tile| aliases[(tile - G) / T];
+        let all = [(G - 1, 4 * T + 2)];
+        let expected = [(C, T), (C + 2 * T, T), (G - P, P), (G + 4 * T, P)];
+        assert_eq!(expand_reads_in(&all, G, 4 * T, f), expected);
+        let overflow = expand_reads_in(&[(G, usize::MAX)], G, 4 * T, f);
+        assert_eq!(&overflow[..2], &expected[..2]);
+        assert_eq!(overflow[2].0, G + 4 * T);
+        assert_eq!(overflow[2].0 + overflow[2].1, usize::MAX & !(P - 1));
+    }
+}
+
 /// Compute the sorted, disjoint `(base, bytes)` cold consumer runs strictly inside single entries
 /// of `ranges` (each within one OS `VirtualAlloc` allocation) that are NOT yet covered by
 /// `scanned`. Returns empty when all consumer reads were already scanned by `take_hot`.
+#[cfg(test)]
 pub(super) fn cold_consumer_runs(
     reads: &[(usize, usize)],
     ranges: &[(usize, usize)],
@@ -747,8 +860,24 @@ pub(super) fn cold_consumer_runs(
     for &(at, len) in reads {
         coalesce_sparse_read_into(&mut coalesced, at, len);
     }
+    cold_runs_from_sorted(&coalesced, ranges, scanned)
+}
+
+// expand_view_reads already returns page-aligned disjoint intervals in order.
+// Keep allocation boundaries even for adjacent ranges in separate VADs.
+fn cold_runs_from_sorted(
+    coalesced: &[(usize, usize)],
+    ranges: &[(usize, usize)],
+    scanned: &[(usize, usize)],
+) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
-    for &(rbase, rlen) in &coalesced {
+    if ranges.is_empty() {
+        return out;
+    }
+    for &(rbase, rlen) in coalesced {
+        if rbase == 0 || rlen == 0 {
+            continue;
+        }
         let rlo = rbase;
         let rhi = rbase.saturating_add(rlen);
         let idx = ranges.partition_point(|&(b, n)| b.saturating_add(n) <= rlo);
@@ -761,11 +890,11 @@ pub(super) fn cold_consumer_runs(
             if lo >= hi {
                 continue;
             }
-            for (glo, ghi) in uncovered_cold_spans(lo, hi, scanned) {
+            visit_uncovered_spans(lo, hi, scanned, |glo, ghi| {
                 if ghi > glo {
                     out.push((glo, ghi - glo));
                 }
-            }
+            });
         }
     }
     out
@@ -835,7 +964,7 @@ pub(super) unsafe fn scan_cold_consumer_reads(
         return (0, 0);
     }
     let expanded = expand_view_reads(u, reads);
-    let mut cold_runs = cold_consumer_runs(&expanded, ranges.as_slice(), scanned_runs);
+    let mut cold_runs = cold_runs_from_sorted(&expanded, ranges.as_slice(), scanned_runs);
     if cold_runs.is_empty() {
         return (0, 0);
     }

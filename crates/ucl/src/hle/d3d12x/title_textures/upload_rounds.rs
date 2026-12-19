@@ -339,26 +339,38 @@ pub(super) fn aba_watch_span(
 /// runs so `upload_all_with_scanned` never queries `written_pages` for spans just scanned & reset
 /// atomically in this look pass. Returns empty with zero heap allocation when fully covered.
 pub(super) fn uncovered_cold_spans(start: usize, end: usize, scanned: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut gaps = Vec::new();
+    visit_uncovered_spans(start, end, scanned, |lo, hi| gaps.push((lo, hi)));
+    gaps
+}
+
+#[inline]
+pub(super) fn visit_uncovered_spans(
+    start: usize,
+    end: usize,
+    scanned: &[(usize, usize)],
+    mut emit: impl FnMut(usize, usize),
+) {
     if start >= end {
-        return Vec::new();
+        return;
     }
     if scanned.is_empty() {
-        return vec![(start, end)];
+        emit(start, end);
+        return;
     }
     let idx = scanned.partition_point(|&(b, s)| b.saturating_add(s) <= start);
     if let Some(&(b, s)) = scanned.get(idx) {
         if b <= start && end <= b.saturating_add(s) {
-            return Vec::new();
+            return;
         }
     }
-    let mut gaps = Vec::new();
     let mut cur = start;
     for &(b, s) in &scanned[idx..] {
         if b >= end {
             break;
         }
         if b > cur {
-            gaps.push((cur, b));
+            emit(cur, b);
         }
         cur = cur.max(b.saturating_add(s)).min(end);
         if cur >= end {
@@ -366,9 +378,8 @@ pub(super) fn uncovered_cold_spans(start: usize, end: usize, scanned: &[(usize, 
         }
     }
     if cur < end {
-        gaps.push((cur, end));
+        emit(cur, end);
     }
-    gaps
 }
 
 /// Deferred SRV unclamps whose `Levels::refused_min_mip` was already lowered by
