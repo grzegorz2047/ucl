@@ -612,20 +612,24 @@ impl ScanCapture {
         }
     }
 
-    /// Push all captured spans into `out`, synthesizing serial spans from `runs` if a direct
-    /// caller populated `runs`/`bytes`/`hashes` without going through `scan_pages_captured_with_scratch`.
+    /// Borrow the filtered or original span list for the entire upload. Only direct
+    /// callers with no span metadata need to construct a serial list from runs.
     #[inline]
-    fn push_spans_into(&self, out: &mut Vec<CapturedSpan>) {
-        if !self.spans.is_empty() {
-            out.extend_from_slice(&self.spans);
-            return;
+    fn upload_spans<'a>(&'a self, filtered: Option<&'a [CapturedSpan]>) -> std::borrow::Cow<'a, [CapturedSpan]> {
+        use std::borrow::Cow;
+        if let Some(spans) = filtered {
+            return Cow::Borrowed(spans);
         }
-        out.reserve(self.runs.len());
+        if !self.spans.is_empty() {
+            return Cow::Borrowed(&self.spans);
+        }
+        let mut out = Vec::with_capacity(self.runs.len());
         let mut chunk = 0u32;
         for &(at, len) in &self.runs {
             out.push(CapturedSpan { at, len, piece: CAPTURE_SERIAL_PIECE, chunk });
             chunk += (len / CHUNK) as u32;
         }
+        Cow::Owned(out)
     }
 }
 
@@ -2473,20 +2477,14 @@ impl State {
         let mut last_cpu_tile: Option<(usize, usize)> = None;
         scratch.jobs.clear();
         scratch.uavs.clear();
-        scratch.cap_runs.clear();
-        if let Some(cap) = captured {
-            if let Some(filtered) = filtered_cap {
-                scratch.cap_runs.extend_from_slice(filtered);
-            } else {
-                cap.push_spans_into(&mut scratch.cap_runs);
-            }
-        }
+        let spans = captured.map(|cap| cap.upload_spans(filtered_cap));
+        let cap_runs = spans.as_deref().unwrap_or_default();
         let ring = super::super::sparse_submit_ring::on();
-        let scattered = match self.scatter_small(runs, captured, p, &mut batch, scratch) {
+        let scattered = match self.scatter_small(runs, captured, cap_runs, p, &mut batch, scratch) {
             Ok(scattered) => scattered,
             Err(step) => return step,
         };
-        let UploadScratch { single, cap_runs, cap_single, jobs, uavs, scan_cap_outs, copy_hash, .. } = scratch;
+        let UploadScratch { single, cap_single, jobs, uavs, scan_cap_outs, copy_hash, .. } = scratch;
         let cap_outs: &[ScanCapture] = match captured {
             Some(cap) => &scan_cap_outs[..cap.active_pieces],
             None => &[],
@@ -2582,7 +2580,7 @@ impl State {
             Ok(())
         };
         if captured.is_some() {
-            let rem_cap: &[CapturedSpan] = if scattered { &cap_single[..] } else { &cap_runs[..] };
+            let rem_cap: &[CapturedSpan] = if scattered { &cap_single[..] } else { cap_runs };
             for sp in adjacent_captured_runs(rem_cap, merge) {
                 let cs = if sp.chunk == u32::MAX { usize::MAX } else { sp.chunk as usize };
                 if let Err(step) = plan_and_queue(sp.at, sp.len, sp.piece, cs) {
@@ -2659,11 +2657,18 @@ impl State {
         cap_outs: &[ScanCapture],
     ) -> Result<(), PreparationOutcome> {
         if let Some(cap) = captured.filter(|_| jobs.iter().all(|j| j.cap_chunk != usize::MAX)) {
-            run_captured_copies(jobs, p, copy_hash);
+            if copy_hash.cap_hash_runs.is_empty() {
+                run_captured_copies(jobs, p, copy_hash);
+            } else {
+                // Every run was scatter-eligible and already planned in this slot.
+                debug_assert!(jobs.is_empty());
+                stage_capture_plan(p, copy_hash);
+            }
             let res = self.submit_dirty_batch_with(batch, reclaim, |mapped| {
                 publish_piece_hash_runs(mapped, &copy_hash.cap_hash_runs, cap, cap_outs);
             });
             copy_hash.cap_hash_runs.clear();
+            copy_hash.cap_copy_spans.clear();
             copy_hash.pieces.clear();
             return res;
         }
@@ -2709,7 +2714,7 @@ impl State {
         (s0 + (a - t0), end - a)
     }
 
-    /// Record the small ones of `runs` (or `scratch.cap_runs` when `captured.is_some()`) as
+    /// Record the small ones of `runs` (or `cap_runs` when `captured.is_some()`) as
     /// dispatches (`scatter`) that put many of them in their places at once, in the open upload
     /// (`batch`, opened here if none is). Returns `Ok(true)` if small runs were scattered (leaving
     /// remaining runs in `scratch.single` or `scratch.cap_single`) or `Ok(false)` when all runs
@@ -2718,11 +2723,12 @@ impl State {
         &mut self,
         runs: &[(usize, usize)],
         captured: Option<&ScanCapture>,
+        cap_runs: &[CapturedSpan],
         p: *mut u8,
         batch: &mut Option<OpenDirtyBatch>,
         scratch: &mut UploadScratch,
     ) -> Result<bool, UploadStep> {
-        let len = if captured.is_some() { scratch.cap_runs.len() } else { runs.len() };
+        let len = if captured.is_some() { cap_runs.len() } else { runs.len() };
         if len < SCATTER_FROM || !super::super::scatter_upload::on() {
             return Ok(false);
         }
@@ -2735,7 +2741,6 @@ impl State {
             small,
             small_cap_chunks,
             single,
-            cap_runs,
             cap_single,
             pieces,
             jobs,
@@ -2807,7 +2812,14 @@ impl State {
         super::super::scatter_upload::pieces_into(small, SCATTER_CHUNKS, pieces, |r| {
             Some((r.window, r.win_base, r.at, r.len))
         });
-        jobs.reserve(small.len());
+        // The partition checked every chunk and piece. A mixed batch can still
+        // require the copy+hash fallback, so retain its complete job list.
+        let direct_plan = cap_mode && cap_single.is_empty();
+        if direct_plan {
+            copy_hash.cap_hash_runs.reserve(small.len());
+        } else {
+            jobs.reserve(small.len());
+        }
         let mut bound = None;
         let ring = super::super::sparse_submit_ring::on();
         for piece in pieces.iter() {
@@ -2873,7 +2885,12 @@ impl State {
                 } else {
                     (CAPTURE_SERIAL_PIECE, usize::MAX)
                 };
-                jobs.push(UploadCopyJob { at: r.at, src: r.cpu_src, off: data, n: r.len, cap_piece, cap_chunk });
+                let job = UploadCopyJob { at: r.at, src: r.cpu_src, off: data, n: r.len, cap_piece, cap_chunk };
+                if direct_plan {
+                    plan_capture_job(job, copy_hash);
+                } else {
+                    jobs.push(job);
+                }
                 if ring {
                     slot.tally.write(r.win_base, r.at, r.len);
                 }
@@ -3319,7 +3336,6 @@ pub(super) struct UploadScratch {
     small: Vec<SmallRun>,
     small_cap_chunks: Vec<(u16, usize)>,
     single: Vec<(usize, usize)>,
-    cap_runs: Vec<CapturedSpan>,
     cap_single: Vec<CapturedSpan>,
     pieces: Vec<super::super::scatter_upload::Piece>,
     jobs: Vec<UploadCopyJob>,
@@ -3375,7 +3391,6 @@ impl UploadScratch {
         self.small.clear();
         self.small_cap_chunks.clear();
         self.single.clear();
-        self.cap_runs.clear();
         self.cap_single.clear();
         self.pieces.clear();
         self.jobs.clear();
@@ -3763,6 +3778,7 @@ fn partition_job_pieces(jobs: &[UploadCopyJob], total: usize, pieces: &mut Vec<(
 /// memory (`places` still writes each run's exact GPU address), because GPU shaders can write
 /// neighboring 64-byte chunks within the same 4 KiB page. Requiring matching `cap_piece` ensures
 /// coalesced spans never cross between distinct worker heap allocations.
+#[cfg(test)]
 fn coalesce_captured_copy_spans(jobs: &[UploadCopyJob], out: &mut Vec<CapturedCopySpan>) {
     out.clear();
     let mut last_piece = 0u16;
@@ -3834,52 +3850,54 @@ fn partition_captured_spans(
     pieces.len()
 }
 
-/// Stage captured single-pass bytes directly from serial `cap.bytes` or parallel worker piece
-/// buffers (`sp.src_ptr`) into write-combined `staging` (after coalescing contiguous bursts) and
-/// emit merged `PieceHashRun` spans into `scratch.cap_hash_runs` (zero merge copies, zero re-reads
-/// from title memory, and zero second hash pass).
+/// Fold a captured job into both plans in one pass. Staging can be packed
+/// across clean GPU gaps. Published hashes must never bridge those gaps.
+#[inline]
+fn plan_capture_job(job: UploadCopyJob, scratch: &mut CopyHashScratch) {
+    debug_assert!(job.cap_chunk != usize::MAX && job.at % CHUNK == 0 && job.n % CHUNK == 0);
+    let src_ptr = job.src as *const u8;
+    let same_piece = scratch.cap_hash_runs.last().is_some_and(|last| last.piece == job.cap_piece);
+    match scratch.cap_copy_spans.last_mut() {
+        Some(last) if same_piece
+            && last.src_ptr.wrapping_add(last.len) == src_ptr
+            && last.dst_off + last.len == job.off => last.len += job.n,
+        _ => scratch.cap_copy_spans.push(CapturedCopySpan { src_ptr, dst_off: job.off, len: job.n }),
+    }
+    let start = job.cap_chunk;
+    let count = job.n / CHUNK;
+    match scratch.cap_hash_runs.last_mut() {
+        Some(last) if same_piece
+            && last.at + last.count * CHUNK == job.at
+            && last.start + last.count == start => last.count += count,
+        _ => scratch.cap_hash_runs.push(PieceHashRun { piece: job.cap_piece, at: job.at, start, count }),
+    }
+}
+
 unsafe fn run_captured_copies(
     jobs: &mut Vec<UploadCopyJob>,
     staging: *mut u8,
     scratch: &mut CopyHashScratch,
 ) {
-    const SHARE_FROM_BYTES: usize = 512 << 10;
     scratch.cap_hash_runs.clear();
     scratch.cap_copy_spans.clear();
-    if jobs.is_empty() {
-        return;
-    }
     scratch.cap_hash_runs.reserve(jobs.len());
-    let mut total = 0usize;
     for &job in jobs.iter() {
-        total += job.n;
-        debug_assert!(job.cap_chunk != usize::MAX && job.at % CHUNK == 0 && job.n % CHUNK == 0);
-        let start = job.cap_chunk;
-        let count = job.n / CHUNK;
-        if let Some(last) = scratch.cap_hash_runs.last_mut() {
-            if last.piece == job.cap_piece
-                && last.at + last.count * CHUNK == job.at
-                && last.start + last.count == start
-            {
-                last.count += count;
-                continue;
-            }
-        }
-        scratch.cap_hash_runs.push(PieceHashRun {
-            piece: job.cap_piece,
-            at: job.at,
-            start,
-            count,
-        });
+        plan_capture_job(job, scratch);
     }
-    coalesce_captured_copy_spans(jobs, &mut scratch.cap_copy_spans);
+    jobs.clear();
+    stage_capture_plan(staging, scratch);
+}
+
+/// Stage from owned capture buffers only after ring space is secured.
+unsafe fn stage_capture_plan(staging: *mut u8, scratch: &mut CopyHashScratch) {
+    const SHARE_FROM_BYTES: usize = 512 << 10;
+    let total = scratch.cap_copy_spans.iter().map(|sp| sp.len).sum::<usize>();
     if total < SHARE_FROM_BYTES
         || partition_captured_spans(&mut scratch.cap_copy_spans, total, &mut scratch.pieces) <= 1
     {
         for &sp in scratch.cap_copy_spans.iter() {
             std::ptr::copy_nonoverlapping(sp.src_ptr, staging.add(sp.dst_off), sp.len);
         }
-        jobs.clear();
         return;
     }
     struct CopyWork<'a>(&'a [CapturedCopySpan], *mut u8);
@@ -3896,7 +3914,6 @@ unsafe fn run_captured_copies(
             std::ptr::copy_nonoverlapping(sp.src_ptr, work.1.add(sp.dst_off), sp.len);
         }
     });
-    jobs.clear();
 }
 
 /// Hash aligned chunks and copy them from the title's memory into the staging ring in one
@@ -5173,6 +5190,56 @@ mod upload_hash_tests {
     /// Item 4.1: Coalescing contiguous captured staging copies merges hundreds of tiny scatter
     /// payloads into bulk linear copies while keeping disjoint staging ranges separate and NEVER
     /// bridging clean 64-byte gaps in GPU destination addresses.
+    #[test]
+    fn captured_plan_borrows_original_or_filtered_spans_and_rebuilds_serial_offsets() {
+        let mut cap = ScanCapture::default();
+        cap.runs = vec![(PAGE, 2 * CHUNK), (2 * PAGE, CHUNK)];
+        let serial = cap.upload_spans(None).into_owned();
+        assert_eq!(serial[0].piece, CAPTURE_SERIAL_PIECE);
+        assert_eq!(serial[1].chunk, 2);
+        cap.spans = serial;
+        assert_eq!(cap.upload_spans(None).as_ptr(), cap.spans.as_ptr());
+        let kept = &cap.spans[1..];
+        assert_eq!(cap.upload_spans(Some(kept)).as_ptr(), kept.as_ptr());
+        assert!(cap.upload_spans(Some(&[])).is_empty());
+    }
+
+    #[test]
+    fn captured_plan_scatter_skips_job_storage_preserves_gpu_gaps_and_drops_aborted_work() {
+        // The payload is dense in staging. Every other chunk is owned by the GPU.
+        // A piece change must still split staging copies even for adjacent sources.
+        let bytes: Vec<u8> = (0..32 * CHUNK).map(|i| (i / CHUNK) as u8).collect();
+        let mut scratch = UploadScratch::default();
+        let mut reference = Vec::new();
+        for i in 0..32 {
+            let job = UploadCopyJob {
+                at: TILE + 2 * i * CHUNK, src: bytes[i * CHUNK..].as_ptr() as usize,
+                off: (i + 1) * CHUNK, n: CHUNK, cap_piece: (i / 16) as u16, cap_chunk: i % 16,
+            };
+            plan_capture_job(job, &mut scratch.copy_hash);
+            reference.push(job);
+        }
+        let mut expected = Vec::new();
+        coalesce_captured_copy_spans(&reference, &mut expected);
+        assert_eq!(expected.len(), 2);
+        assert_eq!(scratch.copy_hash.cap_copy_spans, expected);
+        assert_eq!(scratch.jobs.capacity(), 0);
+        assert_eq!(scratch.copy_hash.cap_hash_runs.len(), 32);
+        for (i, run) in scratch.copy_hash.cap_hash_runs.iter().enumerate() {
+            assert_eq!((run.at, run.count), (TILE + 2 * i * CHUNK, 1));
+            assert_eq!((run.piece, run.start), ((i / 16) as u16, i % 16));
+        }
+        let mut staging = vec![0xA5; 34 * CHUNK];
+        unsafe { stage_capture_plan(staging.as_mut_ptr(), &mut scratch.copy_hash) };
+        assert_eq!(&staging[CHUNK..33 * CHUNK], bytes.as_slice());
+        assert!(staging[..CHUNK].iter().chain(&staging[33 * CHUNK..]).all(|&b| b == 0xA5));
+        scratch.clear();
+        plan_capture_job(reference[0], &mut scratch.copy_hash);
+        scratch.clear(); // early return before the slot could be submitted
+        assert!(scratch.copy_hash.cap_hash_runs.is_empty());
+        assert!(scratch.copy_hash.cap_copy_spans.is_empty());
+    }
+
     #[test]
     fn captured_staging_copy_coalescing_merges_contiguous_payloads_without_bridging_gpu_gaps() {
         let mut cap = ScanCapture::default();

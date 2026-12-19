@@ -1326,6 +1326,39 @@ fn plan_reports_shrink() {
 
 #[cfg(feature = "t-d3d12x-real")]
 #[test]
+fn inner_dispatch_chain_skips_signature_table_only_for_compute_pieces() {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH,
+        D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED,
+    };
+    let reads = std::cell::Cell::new(0);
+    let classify = |mask: u16| {
+        let kind = super::super::EI_NOTE_KIND.with(|k| k.get());
+        super::super::pc_indirect_is_compute(super::super::suppresses_pc_ei_note(kind), || {
+            reads.set(reads.get() + 1);
+            mask
+        })
+    };
+    let compute = 1u16 << D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH.0;
+    let mesh = 1u16 << D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH.0;
+    let indexed = 1u16 << D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED.0;
+    super::super::with_ei_note_kind("dispatch chain", || {
+        for _ in 0..16 {
+            assert!(classify(0));
+            assert!(classify(compute));
+        }
+    });
+    assert_eq!(reads.get(), 0);
+    assert!(!classify(0));
+    assert!(!classify(mesh));
+    assert!(!classify(indexed));
+    assert!(classify(compute));
+    assert!(classify(compute | indexed));
+    assert_eq!(reads.get(), 5);
+}
+
+#[cfg(feature = "t-d3d12x-real")]
+#[test]
 fn inner_dispatch_chain_suppresses_pc_ei_notes_and_restores_kind_on_unwind() {
     assert!(super::super::suppresses_pc_ei_note("dispatch chain"));
     assert!(!super::super::suppresses_pc_ei_note("title PC call"));
