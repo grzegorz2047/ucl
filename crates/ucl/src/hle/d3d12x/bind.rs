@@ -2076,7 +2076,6 @@ pub(super) use root_view_demand::{
 };
 #[cfg(test)]
 pub(super) use indirect_executes::classify_slicer_console_va;
-#[cfg(test)]
 pub(super) use root_view_demand::view_span_of;
 
 mod command_signatures;
