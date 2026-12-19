@@ -530,15 +530,21 @@ struct State {
     root_uavs: u64,
     indirect_inputs: Vec<(u64, u8)>,
     /// Coalesced page-aligned `(va, bytes)` console ranges bound via root CBV/SRV/UAV descriptors
-    /// on this recording so cooled write-watch blocks are rechecked at submit time.
+    /// and root descriptor tables on this recording so cooled write-watch blocks are rechecked at
+    /// submit time.
     sparse_reads: Vec<(usize, usize)>,
+    /// Per-recording direct-mapped dedup cache of `(handle_u32 | (slots << 32))` descriptor tables
+    /// already inspected for buffer V# backing ranges.
+    recent_table_reads: [u64; 32],
     layout: Option<Arc<Layout>>,
     layout_kinds: Option<Arc<Vec<RootViewKind>>>,
+    layout_table_slots: Option<Arc<Vec<u16>>>,
     slot_kinds: RootSlotKinds,
     args: Vec<u8>,
     /// the graphics root signature's layout and arguments
     layout_gfx: Option<Arc<Layout>>,
     layout_kinds_gfx: Option<Arc<Vec<RootViewKind>>>,
+    layout_table_slots_gfx: Option<Arc<Vec<u16>>>,
     slot_kinds_gfx: RootSlotKinds,
     args_gfx: Vec<u8>,
     /// the title's graphics root signature (a PC object), bound before a draw with an
@@ -697,6 +703,7 @@ fn install_reset(
         s.reads_indirect = false;
         s.indirect_inputs.clear();
         s.sparse_reads.clear();
+        s.recent_table_reads.fill(0);
         s.root_uavs = 0;
         s.arena = Default::default();
         s.invalidate_root_caches();
@@ -705,10 +712,12 @@ fn install_reset(
         let old_resolution = std::mem::replace(&mut s.resolution, resolution);
         s.layout = None;
         s.layout_kinds = None;
+        s.layout_table_slots = None;
         s.slot_kinds.clear();
         s.args.clear();
         s.layout_gfx = None;
         s.layout_kinds_gfx = None;
+        s.layout_table_slots_gfx = None;
         s.slot_kinds_gfx.clear();
         s.args_gfx.clear();
         s.rs_gfx = 0;
@@ -1002,10 +1011,12 @@ fn install_clear_state(
         let old_resolution = std::mem::replace(&mut s.resolution, resolution);
         s.layout = None;
         s.layout_kinds = None;
+        s.layout_table_slots = None;
         s.slot_kinds.clear();
         s.args.clear();
         s.layout_gfx = None;
         s.layout_kinds_gfx = None;
+        s.layout_table_slots_gfx = None;
         s.slot_kinds_gfx.clear();
         s.args_gfx.clear();
         s.rs_gfx = 0;
@@ -1026,10 +1037,12 @@ pub(super) struct PreparedSplit {
     allocator: usize,
     layout: Option<Arc<Layout>>,
     layout_kinds: Option<Arc<Vec<RootViewKind>>>,
+    layout_table_slots: Option<Arc<Vec<u16>>>,
     slot_kinds: RootSlotKinds,
     args: Vec<u8>,
     layout_gfx: Option<Arc<Layout>>,
     layout_kinds_gfx: Option<Arc<Vec<RootViewKind>>>,
+    layout_table_slots_gfx: Option<Arc<Vec<u16>>>,
     slot_kinds_gfx: RootSlotKinds,
     args_gfx: Vec<u8>,
     rs_gfx: usize,
@@ -1075,10 +1088,12 @@ pub(super) fn prepare_split(from: *mut c_void, to: *mut c_void, allocator: usize
     let (
         layout,
         layout_kinds,
+        layout_table_slots,
         slot_kinds,
         args,
         layout_gfx,
         layout_kinds_gfx,
+        layout_table_slots_gfx,
         slot_kinds_gfx,
         args_gfx,
         rs_gfx,
@@ -1093,10 +1108,12 @@ pub(super) fn prepare_split(from: *mut c_void, to: *mut c_void, allocator: usize
         (
             s.layout.clone(),
             s.layout_kinds.clone(),
+            s.layout_table_slots.clone(),
             s.slot_kinds.clone(),
             s.args.clone(),
             s.layout_gfx.clone(),
             s.layout_kinds_gfx.clone(),
+            s.layout_table_slots_gfx.clone(),
             s.slot_kinds_gfx.clone(),
             s.args_gfx.clone(),
             s.rs_gfx,
@@ -1116,6 +1133,7 @@ pub(super) fn prepare_split(from: *mut c_void, to: *mut c_void, allocator: usize
         s.reads_indirect = false;
         s.indirect_inputs.clear();
         s.sparse_reads.clear();
+        s.recent_table_reads.fill(0);
         s.root_uavs = 0;
         s.arena = Default::default();
         s.invalidate_root_caches();
@@ -1149,10 +1167,12 @@ pub(super) fn prepare_split(from: *mut c_void, to: *mut c_void, allocator: usize
         allocator: backing,
         layout,
         layout_kinds,
+        layout_table_slots,
         slot_kinds,
         args,
         layout_gfx,
         layout_kinds_gfx,
+        layout_table_slots_gfx,
         slot_kinds_gfx,
         args_gfx,
         rs_gfx,
@@ -1173,10 +1193,12 @@ pub(super) fn install_prepared_split(prepared: PreparedSplit) {
         allocator,
         layout,
         layout_kinds,
+        layout_table_slots,
         slot_kinds,
         args,
         layout_gfx,
         layout_kinds_gfx,
+        layout_table_slots_gfx,
         slot_kinds_gfx,
         args_gfx,
         rs_gfx,
@@ -1197,10 +1219,12 @@ pub(super) fn install_prepared_split(prepared: PreparedSplit) {
         s.root_uavs = root_uavs;
         s.layout = layout;
         s.layout_kinds = layout_kinds;
+        s.layout_table_slots = layout_table_slots;
         s.slot_kinds = slot_kinds;
         s.args = args;
         s.layout_gfx = layout_gfx;
         s.layout_kinds_gfx = layout_kinds_gfx;
+        s.layout_table_slots_gfx = layout_table_slots_gfx;
         s.slot_kinds_gfx = slot_kinds_gfx;
         s.args_gfx = args_gfx;
         s.rs_gfx = rs_gfx;
@@ -1209,6 +1233,7 @@ pub(super) fn install_prepared_split(prepared: PreparedSplit) {
         s.heaps = heaps;
         s.quad_sample_mask_inv = quad_sample_mask_inv;
         s.sparse_reads = sparse_reads;
+        s.recent_table_reads.fill(0);
         s.invalidate_root_caches();
         std::mem::replace(&mut s.resolution, resolution)
     };
@@ -1756,6 +1781,7 @@ pub(super) unsafe extern "system" fn set_graphics_root_signature(this: *mut c_vo
     let _c = super::capture::op(this, || Some(super::capture::Op::RootSig { gfx: true, rs: rs as usize }));
     let layout = console_list::layout_of(rs as usize);
     let kinds = console_list::descriptor_kinds_of(rs as usize);
+    let table_slots = console_list::table_view_slots_of(rs as usize);
     with(this, |s| {
         // the same root signature again keeps the bound arguments (D3D12: only a different
         // one invalidates them)
@@ -1768,8 +1794,51 @@ pub(super) unsafe extern "system" fn set_graphics_root_signature(this: *mut c_vo
         }
         s.layout_gfx = layout;
         s.layout_kinds_gfx = kinds;
+        s.layout_table_slots_gfx = table_slots;
         s.rs_gfx = rs as usize;
         s.pc_gfx_ops.clear();
+    });
+}
+
+/// Resolve how many descriptor slots should be scanned for `sparse_reads` on a root table bind,
+/// deduplicating repeated `(handle, slots)` binds within the same recording.
+#[inline]
+fn table_scan_slots_for_bind(s: &mut State, gfx: bool, i: u32, handle: u64) -> u16 {
+    if handle == 0 || !super::title_textures::hot_looks_enabled() {
+        return 0;
+    }
+    let table_slots = if gfx { &s.layout_table_slots_gfx } else { &s.layout_table_slots };
+    let slots = match table_slots.as_ref().and_then(|v| v.get(i as usize).copied()) {
+        Some(0) => return 0,
+        Some(n) => n,
+        None => 1,
+    };
+    let key = ((handle as u32) as u64) | ((slots as u64) << 32);
+    let idx = ((handle as usize) >> 5) & 31;
+    if s.recent_table_reads[idx] == key {
+        return 0;
+    }
+    s.recent_table_reads[idx] = key;
+    slots
+}
+
+/// Inspect a bound descriptor table outside `bind`'s lock and coalesce the table slice plus any
+/// buffer V# backing ranges into `s.sparse_reads` so cooled blocks are rechecked at submit time.
+fn record_table_sparse_reads(this: *mut c_void, handle: u64, scan_slots: u16) {
+    if scan_slots == 0 {
+        return;
+    }
+    let mut ranges = [(0usize, 0usize); super::console_heap::MAX_TABLE_SCAN_SLOTS + 1];
+    let n = super::console_heap::table_buffer_ranges(handle, scan_slots, &mut ranges);
+    if n == 0 {
+        return;
+    }
+    with(this, |s| {
+        for &(at, len) in &ranges[..n] {
+            if !super::title_textures::sparse_reads_cover_range(&s.sparse_reads, at, len) {
+                super::title_textures::coalesce_sparse_read_into(&mut s.sparse_reads, at, len);
+            }
+        }
     });
 }
 
@@ -1778,10 +1847,12 @@ pub(super) unsafe extern "system" fn set_graphics_root_table(this: *mut c_void, 
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailBind);
     let _t = crate::hle::api_cost::time_if(super::write_watch_stats::deep(), crate::hle::api_cost::Call::BindState);
     let bytes = (handle as u32).to_le_bytes();
-    with(this, |s| {
+    let scan_slots = with(this, |s| {
         s.put_arg_bytes(true, i, 0, &bytes);
         s.pc_gfx_ops.set_table(i, handle);
+        table_scan_slots_for_bind(s, true, i, handle)
     });
+    record_table_sparse_reads(this, handle, scan_slots);
 }
 
 /// #38 SetGraphicsRoot32BitConstant (PC #34)
@@ -2655,6 +2726,7 @@ pub(super) unsafe extern "system" fn set_compute_root_signature(this: *mut c_voi
     let _c = super::capture::op(this, || Some(super::capture::Op::RootSig { gfx: false, rs: rs as usize }));
     let layout = console_list::layout_of(rs as usize);
     let kinds = console_list::descriptor_kinds_of(rs as usize);
+    let table_slots = console_list::table_view_slots_of(rs as usize);
     with(this, |s| {
         if !console_list::same_layout(&s.layout, &layout) {
             s.root_uavs = 0;
@@ -2666,6 +2738,7 @@ pub(super) unsafe extern "system" fn set_compute_root_signature(this: *mut c_voi
         }
         s.layout = layout;
         s.layout_kinds = kinds;
+        s.layout_table_slots = table_slots;
     });
 }
 
@@ -2673,7 +2746,12 @@ pub(super) unsafe extern "system" fn set_compute_root_signature(this: *mut c_voi
 pub(super) unsafe extern "system" fn set_compute_root_table(this: *mut c_void, i: u32, handle: u64) {
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailBind);
     let _t = crate::hle::api_cost::time_if(super::write_watch_stats::deep(), crate::hle::api_cost::Call::BindState);
-    put(this, i, 0, &(handle as u32).to_le_bytes());
+    let bytes = (handle as u32).to_le_bytes();
+    let scan_slots = with(this, |s| {
+        s.put_arg_bytes(false, i, 0, &bytes);
+        table_scan_slots_for_bind(s, false, i, handle)
+    });
+    record_table_sparse_reads(this, handle, scan_slots);
 }
 
 /// #37 SetComputeRoot32BitConstant (PC #33)

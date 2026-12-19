@@ -312,3 +312,101 @@ pub(in crate::hle::d3d12x) fn exact_view_slot_words(generation: u64, k: u32) -> 
     unsafe { std::ptr::copy_nonoverlapping((h.shadow + (k * SLOT) as usize) as *const u32, words.as_mut_ptr(), 8) };
     Some(words)
 }
+
+/// Maximum number of view descriptor slots inspected per bound root descriptor table.
+pub(in crate::hle::d3d12x) const MAX_TABLE_SCAN_SLOTS: usize = 32;
+
+/// Upper bound on a single buffer V# byte extent recorded into `sparse_reads` from a bound
+/// descriptor table (matches root CBV/SRV/UAV `MAX_LEN`, skipping sentinel/unbounded ranges).
+pub(in crate::hle::d3d12x) const MAX_TABLE_BUFFER_READ_BYTES: u64 = 256 << 20;
+
+/// Decode a GFX10 buffer descriptor (V#, 4 dwords) into its backing `(va, byte_len)` range for
+/// cold-block write-watch rechecking. Returns `None` for image T# descriptors (`word[3] >> 28 >= 8`),
+/// empty/null descriptors, BVH/unbounded sentinel descriptors (`num_records == u32::MAX`), or
+/// extents exceeding [`MAX_TABLE_BUFFER_READ_BYTES`].
+pub(in crate::hle::d3d12x) fn vsharp_buffer_range(w: &[u32; 4]) -> Option<(usize, usize)> {
+    if w[3] >> 28 >= 8 {
+        return None;
+    }
+    let b = crate::gpu::desc::buffer(w);
+    if b.address < 0x10000 || b.num_records == 0 || b.num_records == u32::MAX {
+        return None;
+    }
+    let byte_len = if b.stride == 0 {
+        b.num_records as u64
+    } else {
+        (b.num_records as u64).checked_mul(b.stride as u64)?
+    };
+    if byte_len == 0 || byte_len > MAX_TABLE_BUFFER_READ_BYTES {
+        return None;
+    }
+    Some((usize::try_from(b.address).ok()?, usize::try_from(byte_len).ok()?))
+}
+
+/// Collect the descriptor table's own slice plus all valid buffer V# backing `(va, byte_len)`
+/// ranges from up to `max_slots` contiguous slots starting at console GPU handle `handle`.
+///
+/// Uses direct reads for UCL-owned `Memory::Sparse`/`Memory::Uma` heaps while holding `HEAPS`,
+/// and `dstorage::read_own` for `Memory::Title` heaps. Must be called without holding `bind` locks.
+pub(in crate::hle::d3d12x) fn table_buffer_ranges(
+    handle: u64,
+    max_slots: u16,
+    out: &mut [(usize, usize); MAX_TABLE_SCAN_SLOTS + 1],
+) -> usize {
+    if handle == 0 || max_slots == 0 {
+        return 0;
+    }
+    let Some(u) = crate::gpu::uma::get() else {
+        return 0;
+    };
+    let cpu = if handle < (1u64 << 32) {
+        let Some(addr) = u.base().checked_add(handle as usize) else {
+            return 0;
+        };
+        addr
+    } else {
+        handle as usize
+    };
+    let heaps = HEAPS.lock().unwrap();
+    let Some(h) = heaps.iter().find(|h| {
+        if h.sampler {
+            return false;
+        }
+        let start = h.shadow;
+        let bytes = (h.n as usize).saturating_mul(SLOT as usize);
+        cpu >= start && cpu < start.saturating_add(bytes)
+    }) else {
+        return 0;
+    };
+    let start_slot = (cpu - h.shadow) / (SLOT as usize);
+    let count = (max_slots as usize)
+        .min((h.n as usize).saturating_sub(start_slot))
+        .min(MAX_TABLE_SCAN_SLOTS);
+    if count == 0 {
+        return 0;
+    }
+    let table_addr = h.shadow + start_slot * (SLOT as usize);
+    let mut n = 0usize;
+    out[n] = (table_addr, count * (SLOT as usize));
+    n += 1;
+    let title_mem = h.memory == Memory::Title;
+    for off in 0..count {
+        let slot_addr = table_addr + off * (SLOT as usize);
+        let mut w = [0u32; 4];
+        if title_mem {
+            let ok = unsafe { crate::hle::dstorage::read_own(slot_addr, w.as_mut_ptr().cast::<u8>(), 16) };
+            if !ok {
+                break;
+            }
+        } else {
+            // SAFETY: `HEAPS` is held and UCL-owned `Sparse`/`Uma` shadow memory stays committed
+            // until the heap is removed from `HEAPS` and freed.
+            unsafe { std::ptr::copy_nonoverlapping(slot_addr as *const u32, w.as_mut_ptr(), 4) };
+        }
+        if let Some(range) = vsharp_buffer_range(&w) {
+            out[n] = range;
+            n += 1;
+        }
+    }
+    n
+}

@@ -149,10 +149,59 @@ const FIRST_SGPR_MS: usize = 16;
 /// is not known, so 16 times that. A malformed blob (a count of 0x3FFF_FFFF constants) gets no
 /// layout instead of one of gigabytes, which every Set*RootSignature allocates.
 const MAX_ARGS: u32 = 4096;
+/// Maximum number of descriptor slots inspected per root descriptor table for `sparse_reads`.
+const MAX_TABLE_SCAN_SLOTS: u32 = 32;
+/// Prefix slots scanned when a view descriptor table contains an unbounded (`u32::MAX`) range.
+const UNBOUNDED_TABLE_SCAN_SLOTS: u32 = 8;
 
-/// Layout and per-parameter descriptor kinds from a serialized root signature: a DXBC container
-/// with `RTS0` or a bare `RTS0`.
-pub fn layout_and_kinds_from_blob(blob: &[u8]) -> Option<(Layout, Vec<RootViewKind>)> {
+/// Number of view-heap slots to inspect for buffer V# backing ranges on a root descriptor table
+/// parameter (`0` for sampler tables; `1..=MAX_TABLE_SCAN_SLOTS` for CBV/SRV/UAV view tables).
+fn table_view_slots_from_rts0(rts0: &[u8], version: u32, pay: usize) -> u16 {
+    let r = |o: usize| rts0.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+    let Some(num_ranges) = r(pay) else {
+        return 1;
+    };
+    let Some(ranges_off) = r(pay + 4).map(|v| v as usize) else {
+        return 1;
+    };
+    if num_ranges == 0 {
+        return 1;
+    }
+    let (range_stride, offset_field) = if version == 1 { (20usize, 16usize) } else { (24usize, 20usize) };
+    let mut cursor = 0u32;
+    let mut max_end = 0u32;
+    let mut saw_view = false;
+    for j in 0..(num_ranges as usize).min(64) {
+        let Some(base) = ranges_off.checked_add(j * range_stride) else {
+            break;
+        };
+        let (Some(range_type), Some(num_desc), Some(off)) = (r(base), r(base + 4), r(base + offset_field)) else {
+            break;
+        };
+        // D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER = 3; sampler tables cannot mix with CBV/SRV/UAV views.
+        if range_type == 3 {
+            return 0;
+        }
+        saw_view = true;
+        let start = if off == u32::MAX { cursor } else { off };
+        let (end, next_cursor) = if num_desc == u32::MAX {
+            (start.saturating_add(UNBOUNDED_TABLE_SCAN_SLOTS), start.saturating_add(1))
+        } else {
+            let e = start.saturating_add(num_desc);
+            (e, e)
+        };
+        max_end = max_end.max(end);
+        cursor = next_cursor;
+    }
+    if !saw_view {
+        return 1;
+    }
+    max_end.min(MAX_TABLE_SCAN_SLOTS) as u16
+}
+
+/// Layout, per-parameter descriptor kinds, and per-parameter view-table scan slot counts from a
+/// serialized root signature: a DXBC container with `RTS0` or a bare `RTS0`.
+pub fn layout_metadata_from_blob(blob: &[u8]) -> Option<(Layout, Vec<RootViewKind>, Vec<u16>)> {
     let rts0 = match crate::gpu::shader::container_parts(blob) {
         Some(parts) => {
             let p = parts.into_iter().find(|p| p.fourcc == "RTS0")?;
@@ -161,10 +210,12 @@ pub fn layout_and_kinds_from_blob(blob: &[u8]) -> Option<(Layout, Vec<RootViewKi
         None => blob.to_vec(),
     };
     let r = |o: usize| rts0.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+    let version = r(0)?;
     let (n, poff) = (r(4)? as usize, r(8)? as usize);
     let flags = r(20).unwrap_or(0);
     let mut l = Layout { heaps: [CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED, SAMPLER_HEAP_DIRECTLY_INDEXED].map(|f| flags & f != 0), ..Default::default() };
     let mut kinds = Vec::with_capacity(n);
+    let mut table_slots = Vec::with_capacity(n);
     // the parameters go into user SGPRs in order while each fits whole; from the first one
     // that does not, the rest go to the table (packed from its start) – as the console's
     // compiler expects them (HANDOFF: root argument binding). Under FORCE_MEMORY_BASED_ABI every
@@ -173,12 +224,12 @@ pub fn layout_and_kinds_from_blob(blob: &[u8]) -> Option<(Layout, Vec<RootViewKi
     let (mut spilled, mut spilled_gfx, mut spilled_ms) = (force_mem, force_mem, force_mem);
     for k in 0..n {
         let (ty, pay) = (r(poff + 12 * k)?, r(poff + 12 * k + 8)? as usize);
-        let (p, kind) = match ty {
-            1 => (Param::Constants { at: l.size, count: r(pay + 8)? }, RootViewKind::Unknown),
-            2 => (Param::Descriptor { at: l.size }, RootViewKind::Cbv),
-            3 => (Param::Descriptor { at: l.size }, RootViewKind::Srv),
-            4 => (Param::Descriptor { at: l.size }, RootViewKind::Uav),
-            _ => (Param::Table { at: l.size }, RootViewKind::Unknown),
+        let (p, kind, slots) = match ty {
+            1 => (Param::Constants { at: l.size, count: r(pay + 8)? }, RootViewKind::Unknown, 0),
+            2 => (Param::Descriptor { at: l.size }, RootViewKind::Cbv, 0),
+            3 => (Param::Descriptor { at: l.size }, RootViewKind::Srv, 0),
+            4 => (Param::Descriptor { at: l.size }, RootViewKind::Uav, 0),
+            _ => (Param::Table { at: l.size }, RootViewKind::Unknown, table_view_slots_from_rts0(&rts0, version, pay)),
         };
         let bytes = match p {
             Param::Constants { count, .. } => count.checked_mul(4)?,
@@ -202,8 +253,15 @@ pub fn layout_and_kinds_from_blob(blob: &[u8]) -> Option<(Layout, Vec<RootViewKi
         l.size = size;
         l.params.push(p);
         kinds.push(kind);
+        table_slots.push(slots);
     }
-    Some((l, kinds))
+    Some((l, kinds, table_slots))
+}
+
+/// Layout and per-parameter descriptor kinds from a serialized root signature: a DXBC container
+/// with `RTS0` or a bare `RTS0`.
+pub fn layout_and_kinds_from_blob(blob: &[u8]) -> Option<(Layout, Vec<RootViewKind>)> {
+    layout_metadata_from_blob(blob).map(|(l, kinds, _)| (l, kinds))
 }
 
 /// Layout from a serialized root signature: a DXBC container with RTS0 or a bare RTS0.
@@ -384,12 +442,15 @@ fn append_heaps(out: &mut [u32], mut idx: usize, l: &Layout, user_sgprs: Option<
 
 static LAYOUTS: super::sharded::Sharded<Arc<Layout>> = super::sharded::Sharded::new();
 static LAYOUT_KINDS: super::sharded::Sharded<Arc<Vec<RootViewKind>>> = super::sharded::Sharded::new();
+static TABLE_VIEW_SLOTS: super::sharded::Sharded<Arc<Vec<u16>>> = super::sharded::Sharded::new();
 
-/// A root signature was created from `blob`: remember its argument layout and descriptor kinds.
+/// A root signature was created from `blob`: remember its argument layout, descriptor kinds,
+/// and per-table view slot counts.
 pub fn note_root_signature(rs: usize, blob: &[u8]) {
-    if let Some((l, kinds)) = layout_and_kinds_from_blob(blob) {
+    if let Some((l, kinds, table_slots)) = layout_metadata_from_blob(blob) {
         LAYOUTS.insert(rs, Arc::new(l));
         LAYOUT_KINDS.insert(rs, Arc::new(kinds));
+        TABLE_VIEW_SLOTS.insert(rs, Arc::new(table_slots));
     }
 }
 
@@ -399,6 +460,10 @@ pub(super) fn layout_of(rs: usize) -> Option<Arc<Layout>> {
 
 pub(super) fn descriptor_kinds_of(rs: usize) -> Option<Arc<Vec<RootViewKind>>> {
     LAYOUT_KINDS.get(rs)
+}
+
+pub(super) fn table_view_slots_of(rs: usize) -> Option<Arc<Vec<u16>>> {
+    TABLE_VIEW_SLOTS.get(rs)
 }
 
 /// Both are the layout of the same root signature object (not merely of one at the same
