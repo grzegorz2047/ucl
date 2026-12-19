@@ -1357,7 +1357,25 @@ mod translated {
         let out = salt_x64_partner_present_verified(out, stage, direct, partner_present_verified);
         let out = salt_x64_compute_linearize(out, stage, direct, compute_linearize);
         let out = salt_two_pass_mesh_preclear_nan(out, stage, direct, two_pass_mesh_preclear_nan);
-        salt_compute_follow_samplers(out, stage, compute_follow_samplers)
+        let mut out = salt_compute_follow_samplers(out, stage, compute_follow_samplers);
+        if out != 0 && stage == Stage::Pixel && direct {
+            if !crate::gpu::dxil::ps_uniform_handles_enabled() {
+                out = identity_for(&out.to_string(), "ucl-ps-uniform-handles-off-1");
+            }
+            if !crate::gpu::dxil::ps_early_z_enabled() {
+                out = identity_for(&out.to_string(), "ucl-ps-early-z-off-1");
+            }
+            if !crate::gpu::dxil::ps_fast_f16_rtz_enabled() {
+                out = identity_for(&out.to_string(), "ucl-ps-fast-f16-rtz-off-1");
+            }
+            if !crate::gpu::dxil::ps_direct_mrt_export_enabled() {
+                out = identity_for(&out.to_string(), "ucl-ps-direct-mrt-export-off-1");
+            }
+            if !crate::gpu::dxil::ps_fast_mul_legacy_enabled() {
+                out = identity_for(&out.to_string(), "ucl-ps-fast-mul-legacy-off-1");
+            }
+        }
+        out
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -978,7 +978,7 @@ impl Shader {
 
     /// [`Shader::finish_graphics`], or the first builder error.
     pub fn try_finish_graphics(self, io: GraphicsIo, info: StageInfo) -> Result<Vec<u8>, String> {
-        self.try_finish_graphics_with_refine(io, info, false)
+        self.try_finish_graphics_with_refine(io, info, false, false, false)
     }
 
     pub(super) fn try_finish_graphics_with_refine(
@@ -986,6 +986,8 @@ impl Shader {
         io: GraphicsIo,
         info: StageInfo,
         refine_uniform_handles: bool,
+        prune_unused: bool,
+        auto_early_z_opt: bool,
     ) -> Result<Vec<u8>, String> {
         if self.stage != io.stage {
             return Err(format!("{:?} shader with {:?} I/O", self.stage, io.stage));
@@ -1000,6 +1002,9 @@ impl Shader {
         self.m.optimize();
         if refine_uniform_handles {
             self.m.refine_uniform_heap_handles();
+        }
+        if prune_unused {
+            self.prune_unused_bindings();
         }
         self.infer_type_features();
         let ins = io.place(Dir::In);
@@ -1066,7 +1071,40 @@ impl Shader {
                 flags |= 1 << 11;
                 sfi0 |= 0x200;
             }
-            if let StageInfo::Pixel { early_depth_stencil: true } = info {
+            let auto_early_z = auto_early_z_opt
+                && !outs.iter().any(|e| {
+                    matches!(
+                        e.e.kind,
+                        SemKind::Depth
+                            | SemKind::DepthGreaterEqual
+                            | SemKind::DepthLessEqual
+                            | SemKind::StencilRef
+                            | SemKind::Coverage
+                    )
+                })
+                && !self.rov
+                && {
+                    let mut disqual = false;
+                    'scan_ez: for b in 0..self.m.block_count() {
+                        for &inst in self.m.block_insts(Block(b as u32)) {
+                            let InstInfo::Call(name, args) = self.m.inst_info(inst) else { continue };
+                            let op = args.first().and_then(|&v| self.m.const_u64(v));
+                            if (name == "dx.op.discard" && op == Some(82))
+                                || name.starts_with("dx.op.rawBufferStore.")
+                                || name.starts_with("dx.op.bufferStore.")
+                                || name.starts_with("dx.op.textureStore.")
+                                || name.starts_with("dx.op.atomicBinOp.")
+                                || name.starts_with("dx.op.atomicCompareExchange.")
+                                || (name.starts_with("dx.op.innerCoverage.") && op == Some(92))
+                            {
+                                disqual = true;
+                                break 'scan_ez;
+                            }
+                        }
+                    }
+                    !disqual
+                };
+            if matches!(info, StageInfo::Pixel { early_depth_stencil: true }) || auto_early_z {
                 flags |= 1 << 3;
             }
         }

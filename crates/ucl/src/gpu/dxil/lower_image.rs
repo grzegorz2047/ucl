@@ -2340,6 +2340,103 @@ mod heap_bounds_tests {
         assert!(hlsl.hlsl.contains("select(") && hlsl.hlsl.contains(&format!("{}u", super::VIEW_HEAP_MAX_SRV)), "expected convergent clamp in PS HLSL");
     }
 
+    /// Read-only Pixel shader with `s_wqm`, `v_cmp` (`has_ps_local_masks`), uniform SMEM T#/S#
+    /// loads, `v_mul_legacy_f32`, and `v_cvt_pkrtz_f16_f32` + `exp mrt0 compr`:
+    /// promotes both heap handles to `nonUniform=false`, drops dead WQM ballot/discard, sets
+    /// Early-Z, prunes unused static memory-window UAVs, exports f32 directly, and lowers
+    /// `mul_legacy` to IEEE `fmul`.
+    #[test]
+    fn ps_with_vcmp_promotes_uniform_handles_prunes_uavs_and_sets_early_z() {
+        const V: u64 = 256;
+        let enc = |n: &str, e: &str, f: &[(&str, u64)]| {
+            rdna2::encode(n, e, f, None).unwrap_or_else(|err| panic!("encode {n}: {err}"))
+        };
+        let mut code = Vec::new();
+        // Save entry EXEC and enter WQM.
+        code.extend(enc("S_MOV_B64", "ENC_SOP1", &[("SDST", 20), ("SSRC0", 126)]));
+        code.extend(enc("S_WQM_B64", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 126)]));
+        // Load T# (s8..s15) and S# (s16..s19) from uniform user-data pointers in s0:s1 / s2:s3.
+        code.extend(enc("S_LOAD_DWORDX8", "ENC_SMEM", &[("SDATA", 8), ("SBASE", 0), ("OFFSET", 0), ("SOFFSET", 125)]));
+        code.extend(enc("S_LOAD_DWORDX4", "ENC_SMEM", &[("SDATA", 16), ("SBASE", 1), ("OFFSET", 0), ("SOFFSET", 125)]));
+        // Sample texture with implicit LOD using SV_Position.xy (v0, v1).
+        code.extend(enc("IMAGE_SAMPLE", "ENC_MIMG", &[("VDATA", 4), ("VADDR", 0), ("SRSRC", 2), ("SSAMP", 4), ("DMASK", 0xF), ("DIM", 1)]));
+        // Trigger `has_ps_local_masks` via `v_cmp_lt_f32` + `v_cndmask_b32`.
+        code.extend(enc("V_CMP_LT_F32", "ENC_VOPC", &[("SRC0", 128), ("VSRC1", 4)]));
+        code.extend(enc("V_CNDMASK_B32", "ENC_VOP2", &[("VDST", 4), ("SRC0", 128), ("VSRC1", 4)]));
+        // Multiply by sampled channel via `v_mul_legacy_f32`.
+        code.extend(enc("V_MUL_LEGACY_F32", "ENC_VOP2", &[("VDST", 4), ("SRC0", V + 4), ("VSRC1", 5)]));
+        // Pack and export compressed MRT0.
+        code.extend(enc("V_CVT_PKRTZ_F16_F32", "ENC_VOP2", &[("VDST", 8), ("SRC0", V + 4), ("VSRC1", 5)]));
+        code.extend(enc("V_CVT_PKRTZ_F16_F32", "ENC_VOP2", &[("VDST", 9), ("SRC0", V + 6), ("VSRC1", 7)]));
+        code.extend(enc("S_AND_B64", "ENC_SOP2", &[("SDST", 126), ("SSRC0", 126), ("SSRC1", 20)]));
+        code.extend(enc("EXP", "ENC_EXP", &[("TGT", 0), ("EN", 0xF), ("COMPR", 1), ("VSRC0", 8), ("VSRC1", 9), ("DONE", 1), ("VM", 1)]));
+        code.extend(enc("S_ENDPGM", "ENC_SOPP", &[]));
+
+        let ps = recomp::PsInterface {
+            inputs: vec![crate::gpu::dxbc::SigElement {
+                name: "SV_Position".into(),
+                index: 0,
+                system_value: 1,
+                component_type: 3,
+                register: 0,
+                mask: 0xF,
+                rw_mask: 0xF,
+                stream: 0,
+            }],
+            outputs: vec![crate::gpu::dxbc::SigElement {
+                name: "SV_Target".into(),
+                index: 0,
+                system_value: 64,
+                component_type: 3,
+                register: 0,
+                mask: 0xF,
+                rw_mask: 0xF,
+                stream: 0,
+            }],
+            input_ena: 0x300,
+            attrs: None,
+        };
+        let k = kernel::translate_pixel(
+            &code,
+            kernel::KernelOptions { wave64: true, split: false, mem_windows: 4, sampler_base: 0 },
+            &ps,
+        )
+        .expect("translate PS with v_cmp");
+        validate::validate(&k.dxil).expect("validate PS with v_cmp");
+        let dis = validate::disassemble(&k.dxil).expect("disassemble PS with v_cmp");
+
+        // Both Texture2D and SamplerState heap handles must be promoted to uniform (`i1 false`).
+        assert!(
+            !dis.contains(", i1 true)  ; CreateHandleFromHeap"),
+            "uniform T#/S# handles must be promoted even with v_cmp present:\n{dis}"
+        );
+        assert_eq!(
+            dis.matches(", i1 false)  ; CreateHandleFromHeap").count(),
+            2,
+            "expected 2 uniform createHandleFromHeap calls:\n{dis}"
+        );
+        // WQM own_bit must eliminate wave ops and phantom discard, enabling Early-Z (shader flag bit 3 = 8).
+        assert!(!dis.contains("dx.op.waveActiveBallot"), "dead waveActiveBallot must be eliminated:\n{dis}");
+        assert!(!dis.contains("dx.op.discard"), "phantom discard must be eliminated:\n{dis}");
+        let shader_flags = dis
+            .lines()
+            .find_map(|l| {
+                let (_, rest) = l.split_once("!{i32 0, i64 ")?;
+                let (num, _) = rest.split_once('}')?;
+                num.trim().parse::<u64>().ok()
+            })
+            .unwrap_or_else(|| panic!("missing shader flags metadata:\n{dis}"));
+        assert!(
+            shader_flags & (1 << 3) != 0,
+            "read-only PS must set Early depth-stencil shader flag (got flags={shader_flags:#x}):\n{dis}"
+        );
+        // Direct float MRT export bypasses f16_rtz pack/unpack.
+        assert!(!dis.contains("dx.op.legacyF32ToF16"), "direct float MRT export must bypass f16_rtz:\n{dis}");
+        assert!(!dis.contains("dx.op.legacyF16ToF32"), "direct float MRT export must bypass f16 unpack:\n{dis}");
+        // Fast IEEE mul_legacy in PS avoids `fcmp oeq 0.0` guard.
+        assert!(!dis.contains("fcmp oeq float"), "PS mul_legacy should lower directly to IEEE fmul:\n{dis}");
+    }
+
     /// Standard dynamic `mimg_sampler` (`has_c == false`) masks S# word 3 with `0x3FF` (`0..1023`)
     /// without setting bit 10, while comparison `mimg_sampler` (`has_c == true`) masks with `0x3FF`
     /// and ORs `0x400` (`1024..2047`) in both direct DXIL and HLSL.
@@ -2798,26 +2895,34 @@ mod heap_bounds_tests {
                 );
             }
 
-            // 1b. Vertex and Pixel stages (both Wave64 and Wave32) MUST always keep
-            //     `nonUniformIndex = true` even when `UCL_UNIFORM_MEM_HANDLES=1`.
+            // 1b. Vertex stages and Wave32 `gfx_half` Pixel shaders keep `nonUniformIndex = true`,
+            //     while full-wave Pixel shaders promote provably wave-uniform heap handles to
+            //     `nonUniformIndex = false` by default.
             for (label, dxil) in [
                 ("Vertex-w64", kernel::translate_vertex(&sample_prog(&[], &exp_pos), opts_w64, &vs).unwrap().dxil),
-                ("Pixel-w64", kernel::translate_pixel(&sample_prog(&[], &exp_mrt), opts_w64, &ps).unwrap().dxil),
                 ("Vertex-w32-gfx_half", kernel::translate_vertex(&sample_prog(&[], &exp_pos), opts_w32, &vs).unwrap().dxil),
                 ("Pixel-w32-gfx_half", kernel::translate_pixel(&sample_prog(&[], &exp_mrt), opts_w32, &ps).unwrap().dxil),
             ] {
                 let (unif_res, nonunif_res, unif_smp, nonunif_smp) = count_handles(&dxil);
                 assert!(
                     nonunif_res >= 1 && unif_res == 0 && nonunif_smp >= 1 && unif_smp == 0,
-                    "{label}: graphics stages must keep nonUniformIndex=true (res={unif_res}/{nonunif_res}, smp={unif_smp}/{nonunif_smp})"
+                    "{label}: vertex and gfx_half stages must keep nonUniformIndex=true (res={unif_res}/{nonunif_res}, smp={unif_smp}/{nonunif_smp})"
+                );
+            }
+            {
+                let dxil = kernel::translate_pixel(&sample_prog(&[], &exp_mrt), opts_w64, &ps).unwrap().dxil;
+                let (unif_res, nonunif_res, unif_smp, nonunif_smp) = count_handles(&dxil);
+                assert!(
+                    unif_res >= 1 && nonunif_res == 0 && unif_smp >= 1 && nonunif_smp == 0,
+                    "Pixel-w64: pixel stage must promote uniform handles (res={unif_res}/{nonunif_res}, smp={unif_smp}/{nonunif_smp})"
                 );
             }
 
-            // 2. Compute / Mesh with V_READFIRSTLANE_B32 or V_READLANE_B32 writing `s8`:
+            // 2. Compute / Mesh / Pixel with V_READFIRSTLANE_B32 or V_READLANE_B32 writing `s8`:
             //    per-handle SSA uniformity keeps the tainted texture handle (`s8` ->
             //    `ResourceDescriptorHeap`) `nonUniform=true` while promoting the independent
             //    uniform sampler handle (`s19` from read-only `u0`) to `nonUniform=false`.
-            //    Vertex / Pixel keep both handles `nonUniform=true`.
+            //    Vertex keeps both handles `nonUniform=true`.
             for (label, rfl) in [
                 ("V_READFIRSTLANE_B32", ("V_READFIRSTLANE_B32", "ENC_VOP1", &[("VDST", 8), ("SRC0", 256)][..])),
                 ("V_READLANE_B32", ("V_READLANE_B32", "ENC_VOP3", &[("VDST", 8), ("SRC0", 256), ("SRC1", 128)][..])),
@@ -2825,6 +2930,7 @@ mod heap_bounds_tests {
                 for (stage, dxil) in [
                     ("Compute", kernel::translate_compute(&sample_prog(&[rfl], &cs_store), opts_w32, &cs).expect(label).dxil),
                     ("Mesh", kernel::translate_mesh(&sample_prog(&[rfl], &exp_pos), opts_w32, &ms).expect(label).dxil),
+                    ("Pixel-w64", kernel::translate_pixel(&sample_prog(&[rfl], &exp_mrt), opts_w64, &ps).expect(label).dxil),
                 ] {
                     let (unif_res, nonunif_res, unif_smp, nonunif_smp) = count_handles(&dxil);
                     assert!(
@@ -2832,19 +2938,16 @@ mod heap_bounds_tests {
                         "{stage}+{label}: tainted texture handle must stay nonUniform=true while uniform sampler promotes to false (res={unif_res}/{nonunif_res}, smp={unif_smp}/{nonunif_smp})"
                     );
                 }
-                for (stage, dxil) in [
-                    ("Vertex-w64", kernel::translate_vertex(&sample_prog(&[rfl], &exp_pos), opts_w64, &vs).expect(label).dxil),
-                    ("Pixel-w64", kernel::translate_pixel(&sample_prog(&[rfl], &exp_mrt), opts_w64, &ps).expect(label).dxil),
-                ] {
-                    let (unif_res, nonunif_res, unif_smp, nonunif_smp) = count_handles(&dxil);
-                    assert!(
-                        nonunif_res >= 1 && unif_res == 0 && nonunif_smp >= 1 && unif_smp == 0,
-                        "{stage}+{label}: graphics stages must keep all handles nonUniform=true (res={unif_res}/{nonunif_res}, smp={unif_smp}/{nonunif_smp})"
-                    );
-                }
+                let vs_dxil = kernel::translate_vertex(&sample_prog(&[rfl], &exp_pos), opts_w64, &vs).expect(label).dxil;
+                let (unif_res, nonunif_res, unif_smp, nonunif_smp) = count_handles(&vs_dxil);
+                assert!(
+                    nonunif_res >= 1 && unif_res == 0 && nonunif_smp >= 1 && unif_smp == 0,
+                    "Vertex-w64+{label}: vertex stage must keep all handles nonUniform=true (res={unif_res}/{nonunif_res}, smp={unif_smp}/{nonunif_smp})"
+                );
             }
 
-            // 2b. Wave64 Pixel shader with `ps_masks` `Form::Local` MUST fail closed.
+            // 2b. Wave64 Pixel shader with `ps_masks` `Form::Local` still promotes wave-uniform
+            //     `u0` descriptor handles via per-handle SSA uniformity.
             let mut ps_local = Vec::new();
             ps_local.extend(enc("S_WQM_B64", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 126)]));
             ps_local.extend(enc("V_CMP_EQ_U32", "ENC_VOPC", &[("SRC0", 128), ("VSRC1", 2)]));
@@ -2863,8 +2966,8 @@ mod heap_bounds_tests {
             let ps_local_dxil = kernel::translate_pixel(&ps_local, opts_w64, &ps).expect("translate ps Form::Local").dxil;
             let (unif_res, nonunif_res, unif_smp, nonunif_smp) = count_handles(&ps_local_dxil);
             assert!(
-                nonunif_res >= 1 && unif_res == 0 && nonunif_smp >= 1 && unif_smp == 0,
-                "Pixel with ps_masks Form::Local must fail closed (res={unif_res}/{nonunif_res}, smp={unif_smp}/{nonunif_smp})"
+                unif_res >= 1 && nonunif_res == 0 && unif_smp >= 1 && nonunif_smp == 0,
+                "Pixel with ps_masks Form::Local must promote uniform u0 handles (res={unif_res}/{nonunif_res}, smp={unif_smp}/{nonunif_smp})"
             );
 
             // 3. Collapsed bindless waterfall loop (`waterfall_seeds` non-empty) seeding `s8`:

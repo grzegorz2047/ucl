@@ -548,6 +548,13 @@ impl Shader {
         if !live.wave_ops {
             self.features.remove(&Feature::WaveOps);
         }
+        if !self
+            .bindings
+            .iter()
+            .any(|b| matches!(b.kind, kind::RAW_BUFFER | kind::STRUCTURED_BUFFER))
+        {
+            self.features.remove(&Feature::RawAndStructuredBuffers);
+        }
         if self.stage == Stage::Compute && self.features.contains(&Feature::NativeLowPrecision) {
             let (i16, f16) = self.m.existing_i16_f16();
             let has_16 = i16.is_some_and(|t| self.m.insts_use_type(t)) || f16.is_some_and(|t| self.m.insts_use_type(t));

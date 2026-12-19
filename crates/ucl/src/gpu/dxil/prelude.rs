@@ -14,6 +14,44 @@ pub fn rdna_float_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("UCL_RDNA_FLOAT").map_or(true, |v| v.trim() != "0"))
 }
 
+/// Post-opt SSA uniformity refinement on Pixel shaders (`UCL_PS_UNIFORM_HANDLES`, default on,
+/// `=0` disables): promotes provably draw-uniform heap handles to `nonUniformIndex = false`.
+pub(crate) fn ps_uniform_handles_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("UCL_PS_UNIFORM_HANDLES").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Auto `[earlydepthstencil]` on read-only, no-discard, no-depth/stencil/coverage-output,
+/// non-ROV Pixel shaders (`UCL_PS_EARLY_Z`, default on, `=0` disables) so bound read-only UAVs
+/// do not inhibit hardware Early-Z / HiZ.
+pub(crate) fn ps_early_z_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("UCL_PS_EARLY_Z").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Lower `f16_rtz` in Pixel shaders directly to hardware `dx.op.legacyF32ToF16` (`UCL_PS_FAST_F16_RTZ`,
+/// default on, `=0` disables) without the 14-instruction software RTZ correction sequence.
+pub(crate) fn ps_fast_f16_rtz_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("UCL_PS_FAST_F16_RTZ").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Bypass dead `v_cvt_pkrtz_f16_f32` + `exp mrtK compr` roundtrips for float `SV_Target` outputs
+/// (`UCL_PS_DIRECT_MRT_EXPORT`, default on, `=0` disables), exporting the source `f32` channels
+/// directly to `dx.op.storeOutput.f32`.
+pub(crate) fn ps_direct_mrt_export_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("UCL_PS_DIRECT_MRT_EXPORT").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Lower `v_mul_legacy_f32` / `v_mad_legacy_f32` in Pixel shaders directly to standard IEEE
+/// `fmul` / `fmad` (`UCL_PS_FAST_MUL_LEGACY`, default on, `=0` disables), matching native PC
+/// D3D12 HLSL semantics while preserving full NaN/Inf zero-guards on Compute/Vertex/Mesh stages.
+pub(crate) fn ps_fast_mul_legacy_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("UCL_PS_FAST_MUL_LEGACY").map_or(true, |v| v.trim() != "0"))
+}
+
 impl Lw {
     /// `cvt_u32`: NaN / ≤ 0 → 0, ≥ 2^32 → 0xFFFFFFFF.
     pub fn cvt_u32(&mut self, f: Value) -> Value {
@@ -64,6 +102,9 @@ impl Lw {
     pub fn f16_rtz(&mut self, f: Value) -> Value {
         let h = self.s.f32_to_f16(f);
         let h = self.andc(h, 0xFFFF);
+        if ps_fast_f16_rtz_enabled() && self.s.stage == super::container::Stage::Pixel {
+            return h;
+        }
         let n = self.isnan(f);
         let nn = self.lnot(n);
         let mag = self.andc(h, 0x7FFF);
@@ -220,6 +261,9 @@ impl Lw {
     }
     /// `mul_legacy`: 0 · anything = 0.
     pub fn mul_legacy(&mut self, a: Value, b: Value) -> Value {
+        if ps_fast_mul_legacy_enabled() && self.s.stage == super::container::Stage::Pixel {
+            return self.fmul(a, b);
+        }
         if rdna_float_enabled() {
             let ca = self.s.m.const_f32(a);
             let cb = self.s.m.const_f32(b);
@@ -253,6 +297,9 @@ impl Lw {
     }
     /// `fma_legacy`: (a == 0 || b == 0) ? c : mad(a, b, c).
     pub fn fma_legacy(&mut self, a: Value, b: Value, c: Value) -> Value {
+        if ps_fast_mul_legacy_enabled() && self.s.stage == super::container::Stage::Pixel {
+            return self.fmad(a, b, c);
+        }
         if rdna_float_enabled() {
             let ca = self.s.m.const_f32(a);
             let cb = self.s.m.const_f32(b);
