@@ -1535,6 +1535,17 @@ pub(in crate::hle::d3d12x) unsafe fn reclaim_under_pressure_deadline(
     reclaim_under_pressure_deadline_in(&STATE, cutoff, hard, deadline)
 }
 
+/// Pure predicate controlling when the idle synchronous `State::readback` staging buffer
+/// (`READBACK_STAGING` = 16 MiB) may be unmapped and dropped under memory pressure.
+pub(super) const fn can_reclaim_sync_readback(
+    has_readback: bool,
+    pressure: bool,
+    done_fence: u64,
+    rb_last_fence: u64,
+) -> bool {
+    has_readback && pressure && done_fence >= rb_last_fence
+}
+
 pub(super) unsafe fn reclaim_under_pressure_deadline_in(
     state_lock: &Mutex<Option<State>>,
     cutoff: Option<std::time::Instant>,
@@ -1583,15 +1594,22 @@ pub(super) unsafe fn reclaim_under_pressure_deadline_in(
     };
 
     let mut stats = SparseReclaimStats::default();
-    if is_global && (hard || super::super::vram::host_phys_low()) {
+    let rb_pressure = super::readbacks::should_trim_rb_pool(
+        hard,
+        super::super::vram::host_phys_low(),
+        super::super::vram::non_local_headroom_low(),
+        super::super::governor::level(),
+    );
+    if is_global && rb_pressure {
         stats.readback_pool_freed_bytes = drain_rb_pool();
     }
     if !hard {
-        let (dropped, dropped_l0, dropped_l0_raws, dropped_copy_bufs): (
+        let (dropped, dropped_l0, dropped_l0_raws, dropped_copy_bufs, dropped_rb): (
             Vec<ID3D12Heap>,
             Vec<ID3D12Heap>,
             Vec<usize>,
             Vec<ID3D12Resource>,
+            Option<ID3D12Resource>,
         ) = {
             let Ok(mut g) = state_lock.try_lock() else {
                 stats.lock_missed = true;
@@ -1622,12 +1640,25 @@ pub(super) unsafe fn reclaim_under_pressure_deadline_in(
             let (l0_gone, l0_raws) =
                 s.free.drain_completed_retired_l0(done, std::time::Duration::ZERO, now);
             let copy_bufs = s.free.reap_copy_bufs(done);
-            (gone, l0_gone, l0_raws, copy_bufs)
+            let rb = can_reclaim_sync_readback(
+                s.readback.is_some() && s.uploads_ordered,
+                rb_pressure,
+                done,
+                s.rb_last_fence,
+            )
+            .then(|| s.readback.take().map(|(r, _)| r))
+            .flatten();
+            (gone, l0_gone, l0_raws, copy_bufs, rb)
         };
         stats.pools_freed_bytes = dropped.len() * POOL_TILES as usize * TILE;
         drop(dropped_copy_bufs);
         drop(dropped);
         drop_retired_l0_heaps(dropped_l0, dropped_l0_raws);
+        if let Some(rb) = dropped_rb {
+            rb.Unmap(0, None);
+            drop(rb);
+            stats.readback_pool_freed_bytes += READBACK_STAGING;
+        }
         return stats;
     }
 
@@ -1636,6 +1667,7 @@ pub(super) unsafe fn reclaim_under_pressure_deadline_in(
         dropped1_l0,
         dropped1_l0_raws,
         dropped1_copy_bufs,
+        dropped1_rb,
         wait_info,
         mig_marks,
         mig_gate_snap,
@@ -1651,6 +1683,7 @@ pub(super) unsafe fn reclaim_under_pressure_deadline_in(
         Vec<ID3D12Heap>,
         Vec<usize>,
         Vec<ID3D12Resource>,
+        Option<ID3D12Resource>,
         Option<(ID3D12Fence, u64)>,
         Vec<(ID3D12Fence, u64)>,
         Option<(std::sync::Arc<super::super::real::CompactionHandoffGate>, u64)>,
@@ -1783,6 +1816,14 @@ pub(super) unsafe fn reclaim_under_pressure_deadline_in(
         let (l0_gone, l0_raws) =
             s.free.drain_completed_retired_l0(done, std::time::Duration::ZERO, now);
         let copy_bufs = s.free.reap_copy_bufs(done);
+        let rb = can_reclaim_sync_readback(
+            s.readback.is_some() && s.uploads_ordered,
+            true,
+            done,
+            s.rb_last_fence,
+        )
+        .then(|| s.readback.take().map(|(r, _)| r))
+        .flatten();
         let (mig_marks, mig_gate_snap, mig_needs_advance) = if allow_compaction && has_pending_mig {
             let gate = s.handoff_gate();
             s.free.pending_migration_wait_info(gate)
@@ -1797,6 +1838,7 @@ pub(super) unsafe fn reclaim_under_pressure_deadline_in(
             l0_gone,
             l0_raws,
             copy_bufs,
+            rb,
             wait,
             mig_marks,
             mig_gate_snap,
@@ -1823,6 +1865,11 @@ pub(super) unsafe fn reclaim_under_pressure_deadline_in(
     drop(dropped1_copy_bufs);
     drop(dropped1);
     drop_retired_l0_heaps(dropped1_l0, dropped1_l0_raws);
+    if let Some(rb) = dropped1_rb {
+        rb.Unmap(0, None);
+        drop(rb);
+        stats.readback_pool_freed_bytes += READBACK_STAGING;
+    }
 
     let waited_sparse = if let Some((wait_fence, wait_target)) = wait_info {
         let fence_wait = rem_capped(FENCE_WAIT);
@@ -1849,11 +1896,12 @@ pub(super) unsafe fn reclaim_under_pressure_deadline_in(
     };
 
     if waited_sparse || mig_ready || mig_needs_advance {
-        let (dropped2, dropped2_l0, dropped2_l0_raws, dropped2_copy_bufs, disarm_token2): (
+        let (dropped2, dropped2_l0, dropped2_l0_raws, dropped2_copy_bufs, dropped2_rb, disarm_token2): (
             Vec<ID3D12Heap>,
             Vec<ID3D12Heap>,
             Vec<usize>,
             Vec<ID3D12Resource>,
+            Option<ID3D12Resource>,
             Option<(u64, u64)>,
         ) = {
             let Some(mut g) = acquire_state(LOCK_WAIT) else {
@@ -1897,12 +1945,20 @@ pub(super) unsafe fn reclaim_under_pressure_deadline_in(
             let (l0_gone, l0_raws) =
                 s.free.drain_completed_retired_l0(done, std::time::Duration::ZERO, now);
             let copy_bufs = s.free.reap_copy_bufs(done);
+            let rb = can_reclaim_sync_readback(
+                s.readback.is_some() && s.uploads_ordered,
+                true,
+                done,
+                s.rb_last_fence,
+            )
+            .then(|| s.readback.take().map(|(r, _)| r))
+            .flatten();
             let disarm2 = (is_global
                 && compaction_ran
                 && !s.free.has_deferred_submit_compact_due()
                 && !s.free.has_pending_migration())
             .then_some((s.generation, s.free.deferred_submit_compact_epoch));
-            (gone, l0_gone, l0_raws, copy_bufs, disarm2)
+            (gone, l0_gone, l0_raws, copy_bufs, rb, disarm2)
         };
         if let Some((gen, ep)) = disarm_token2 {
             let _ = submit::disarm_post_handoff_maintenance_wake_if_epoch(gen, ep);
@@ -1911,6 +1967,11 @@ pub(super) unsafe fn reclaim_under_pressure_deadline_in(
         drop(dropped2_copy_bufs);
         drop(dropped2);
         drop_retired_l0_heaps(dropped2_l0, dropped2_l0_raws);
+        if let Some(rb) = dropped2_rb {
+            rb.Unmap(0, None);
+            drop(rb);
+            stats.readback_pool_freed_bytes += READBACK_STAGING;
+        }
     }
 
     stats

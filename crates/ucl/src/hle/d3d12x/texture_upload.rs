@@ -726,7 +726,6 @@ pub(super) unsafe fn read_with_status<R>(
     if crate::gpu::uma::get().is_some_and(|u| u.in_committed_window(at, len)) {
         return f(std::slice::from_raw_parts(at as *const u8, len), true);
     }
-    const READ_STATUS_KEPT: usize = 64 << 20;
     READ_STATUS_BUF.with(|b| match b.try_borrow_mut() {
         Ok(mut buf) => {
             if buf.len() < len {
@@ -734,7 +733,7 @@ pub(super) unsafe fn read_with_status<R>(
             }
             let ok = super::title_textures::read_committed_into(at, &mut buf[..len]);
             let r = f(&buf[..len], ok);
-            if buf.capacity() > READ_STATUS_KEPT {
+            if buf.capacity() > super::title_textures::title_bytes_kept_cap() {
                 *buf = Vec::new();
             }
             r

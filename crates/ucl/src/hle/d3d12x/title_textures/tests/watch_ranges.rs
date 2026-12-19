@@ -1172,3 +1172,28 @@ fn console_heap_write_seeds_hot_block() {
         }
     }
 }
+
+#[test]
+fn title_bytes_kept_cap_scales_with_host_wine_and_pressure() {
+    use crate::hle::d3d12x::governor::Level;
+    let healthy_win = title_bytes_kept_cap_for(false, Some(32 << 30), false, Level::Green);
+    let tight_win = title_bytes_kept_cap_for(false, Some(16 << 30), false, Level::Green);
+    let unknown_win = title_bytes_kept_cap_for(false, None, false, Level::Green);
+    let wine = title_bytes_kept_cap_for(true, Some(32 << 30), false, Level::Green);
+    let low_phys = title_bytes_kept_cap_for(false, Some(32 << 30), true, Level::Green);
+    let soft = title_bytes_kept_cap_for(false, Some(32 << 30), false, Level::Soft);
+    let hard = title_bytes_kept_cap_for(false, Some(32 << 30), false, Level::Hard);
+    let critical = title_bytes_kept_cap_for(true, Some(32 << 30), false, Level::Critical);
+
+    assert_eq!(healthy_win, TITLE_BYTES_KEPT);
+    assert_eq!(unknown_win, TITLE_BYTES_KEPT);
+    assert_eq!(tight_win, 16 << 20);
+    assert_eq!(wine, 8 << 20);
+    assert_eq!(low_phys, 4 << 20);
+    assert_eq!(soft, 4 << 20);
+    assert_eq!(hard, 4 << 20);
+    assert_eq!(critical, 4 << 20);
+    for cap in [healthy_win, tight_win, unknown_win, wine, low_phys, soft, hard, critical] {
+        assert!(cap <= TITLE_BYTES_KEPT);
+    }
+}

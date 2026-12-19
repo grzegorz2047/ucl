@@ -1963,6 +1963,18 @@ pub(super) unsafe fn reclaim_under_pressure_scoped_with_cause(
     )
 }
 
+/// Pure policy controlling whether Step 6 drains idle two-pass scratch resources.
+/// On unified-memory Wine hosts, `scope.host_ram` shares the same physical pool as local VRAM,
+/// so draining idle two-pass scratch during `host_ram`-only passes reclaims real memory.
+pub(super) const fn should_drain_two_pass_scratch(
+    scope_local: bool,
+    scope_host_ram: bool,
+    under_wine: bool,
+    is_soft_budget: bool,
+) -> bool {
+    !is_soft_budget && (scope_local || (scope_host_ram && under_wine))
+}
+
 unsafe fn reclaim_under_pressure_scoped_with_cause_from(
     dev: &ID3D12Device,
     dev_key: usize,
@@ -2320,10 +2332,15 @@ unsafe fn reclaim_under_pressure_scoped_with_cause_from(
                 (0, 0, 0)
             };
             let (two_pass_freed, split_scratch_freed) = if (scope.local || scope.host_ram) && !soft_check_expired() {
-                let two_pass = if !scope.local || cause == ReclaimCause::SoftBudget {
-                    0
-                } else {
+                let two_pass = if should_drain_two_pass_scratch(
+                    scope.local,
+                    scope.host_ram,
+                    crate::util::under_wine(),
+                    cause == ReclaimCause::SoftBudget,
+                ) {
                     super::super::bind::drain_free_res()
+                } else {
+                    0
                 };
                 (
                     two_pass,
@@ -3365,5 +3382,15 @@ mod reclaim_policy_tests {
         let epoch_before = WAIT_GATES_EPOCH.load(std::sync::atomic::Ordering::Acquire);
         assert!(remove_wait_gate(&gates, 0x4242).is_some());
         assert!(WAIT_GATES_EPOCH.load(std::sync::atomic::Ordering::Acquire) > epoch_before);
+    }
+
+    #[test]
+    fn two_pass_scratch_drain_includes_unified_memory_host_ram_passes() {
+        assert!(!should_drain_two_pass_scratch(true, true, true, true));
+        assert!(!should_drain_two_pass_scratch(true, false, false, true));
+        assert!(!should_drain_two_pass_scratch(false, true, false, false));
+        assert!(should_drain_two_pass_scratch(false, true, true, false));
+        assert!(should_drain_two_pass_scratch(true, false, false, false));
+        assert!(should_drain_two_pass_scratch(true, true, false, false));
     }
 }

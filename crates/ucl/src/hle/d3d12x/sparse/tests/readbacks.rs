@@ -1199,3 +1199,13 @@ fn rb_pool_trim_responds_to_non_local_and_dmem_pressure() {
     assert!(should_trim_rb_pool(false, false, false, Level::Hard));
     assert!(should_trim_rb_pool(false, false, false, Level::Critical));
 }
+
+#[test]
+fn sync_readback_reclaim_requires_buffer_pressure_and_completed_fence() {
+    assert!(!can_reclaim_sync_readback(false, true, 10, 5));
+    assert!(!can_reclaim_sync_readback(true, false, 10, 5));
+    assert!(!can_reclaim_sync_readback(true, true, 4, 5));
+    assert!(can_reclaim_sync_readback(true, true, 5, 5));
+    assert!(can_reclaim_sync_readback(true, true, 10, 5));
+    assert!(can_reclaim_sync_readback(true, true, 0, 0));
+}
