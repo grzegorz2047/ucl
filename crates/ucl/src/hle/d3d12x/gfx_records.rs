@@ -841,6 +841,13 @@ fn payloads(file: &[u8]) -> Option<(Vec<&[u8]>, usize)> {
     Some((list, at))
 }
 
+/// Only prune a shader pack on a complete, checksum-valid history snapshot.
+/// The ordinary graphics reader below still accepts an unfinished final append.
+pub(crate) fn complete_history_frames(bytes: &[u8]) -> Option<Vec<&[u8]>> {
+    let (frames, end) = payloads(bytes)?;
+    (end == bytes.len()).then_some(frames)
+}
+
 /// The entries of the file at `path` (none: no file, or one of another version).
 pub(crate) fn read(path: &Path) -> Vec<Vec<u8>> {
     let file = std::fs::read(path).unwrap_or_default();

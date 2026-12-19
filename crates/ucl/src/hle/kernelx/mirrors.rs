@@ -842,6 +842,8 @@ pub fn shown_blocks_for_gpu_blocks(gpu_blocks: &[usize]) -> (Vec<(usize, usize)>
     (ranges, all_bytes)
 }
 
+mod watch_runs;
+
 /// Exact 64 KiB place spans (`(start, end)`, merged when contiguous) backing mapped GPU-view
 /// pages whose GPU-view address lies inside one of `gpu_blocks` (2 MiB block indices
 /// `va >> WATCH_BLOCK_SHIFT`), plus the total byte span of all unfiltered 2 MiB mirror place
@@ -851,33 +853,16 @@ pub fn shown_ranges_for_gpu_blocks(gpu_blocks: &[usize]) -> (Vec<(usize, usize)>
     if MAPPED.load(Ordering::Acquire) == 0 {
         return (Vec::new(), 0);
     }
+    let mode = watch_runs::mode();
     let p = read_pages();
     let all_bytes = p.blocks.len() << WATCH_BLOCK_SHIFT;
     if gpu_blocks.is_empty() || p.shown.is_empty() {
         return (Vec::new(), all_bytes);
     }
-    let mut pages = Vec::new();
-    for &gb in gpu_blocks {
-        let Some(lo) = gb.checked_shl(WATCH_BLOCK_SHIFT as u32) else { continue };
-        let hi = lo.saturating_add(WATCH_BLOCK);
-        for (_, e) in p.shown.range(lo..hi) {
-            if e.at != 0 {
-                pages.push(e.at);
-            }
-        }
-    }
-    if pages.is_empty() {
-        return (Vec::new(), all_bytes);
-    }
-    pages.sort_unstable();
-    pages.dedup();
-    let mut ranges: Vec<(usize, usize)> = Vec::new();
-    for at in pages {
-        let end = at.saturating_add(PAGE);
-        match ranges.last_mut() {
-            Some(last) if at <= last.1 => last.1 = last.1.max(end),
-            _ => ranges.push((at, end)),
-        }
+    let (ranges, used, differs) = watch_runs::build(&p.shown, gpu_blocks, mode);
+    drop(p);
+    if mode == 2 {
+        watch_runs::note_verify(used, differs);
     }
     (ranges, all_bytes)
 }

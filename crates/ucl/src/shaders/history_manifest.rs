@@ -191,7 +191,15 @@ fn record_indices(input: &Input, keys: &[u64]) -> Result<Vec<usize>, String> {
     Ok(record_locations(std::slice::from_ref(input), keys)?.into_iter().map(|(_, index)| index).collect())
 }
 
+mod compact_pack;
+
 fn available_records(inputs: &[Input], keys: &[u64]) -> (Vec<(u64, usize, usize)>, Vec<u64>) {
+    scan_records(inputs, keys, None)
+}
+
+fn scan_records(
+    inputs: &[Input], keys: &[u64], mut index_keys: Option<&mut Vec<u64>>,
+) -> (Vec<(u64, usize, usize)>, Vec<u64>) {
     let mut wanted: HashSet<_> = keys.iter().copied().collect();
     let mut found = HashMap::new();
     for (input_index, input) in inputs.iter().enumerate() {
@@ -199,6 +207,7 @@ fn available_records(inputs: &[Input], keys: &[u64]) -> (Vec<(u64, usize, usize)
             if wanted.is_empty() { break }
             let (_, Some(blob)) = input.get(index) else { continue };
             let key = shaders_key(std::slice::from_ref(&blob));
+            if let Some(index_keys) = &mut index_keys { index_keys.push(key); }
             if wanted.contains(&key) && is_compute_container(&blob) {
                 found.insert(key, (input_index, index));
                 wanted.remove(&key);
@@ -226,11 +235,13 @@ fn selected_records(inputs: &[Input], keys: Vec<u64>) -> Result<Vec<(u64, usize,
 }
 
 pub(super) fn prepare_launch(
-    inputs: &[Input], keys: Vec<u64>, options: &LaunchOptions, windows: u32,
+    inputs: &mut [Input], keys: Vec<u64>, graphics: &[u64], options: &LaunchOptions, windows: u32,
     adapter: &str, progress: &super::LaunchPreparation, began: Instant, timing: &mut HistoryTiming,
 ) -> Result<(), String> {
     let (selected, missing) = if options.cutoff == HistoryCutoff::Tail {
-        available_records(inputs, &keys)
+        compact_pack::tail_records(inputs, &keys, graphics, || {
+            progress.cancel.load(Ordering::Relaxed) || began.elapsed() >= options.budget
+        })
     } else {
         (selected_records(inputs, keys)?, Vec::new())
     };

@@ -960,12 +960,16 @@ pub(super) unsafe fn upload_all_with_scanned(
         let done = own_work(|| match resolved_title_q {
             Some(q) => {
                 // what went up on UCL's own queue first: these may be newer bytes of the same texture
+                let title_time = super::super::texture_cost::send_part(super::super::texture_cost::Part::SendTitle);
                 wait_for_own_uploads(q);
+                drop(title_time);
                 submit_on_planned(dev, q, &mut items, &mut planned, &mut hashes_fresh, batch_rebind_gen)
             }
             // not from a compute or copy queue: on UCL's own, which the title's queues wait for
             None => {
+                let own_time = super::super::texture_cost::send_part(super::super::texture_cost::Part::SendOwn);
                 let queue = upload_queue(dev, device)?;
+                drop(own_time);
                 let r = submit_on_planned(dev, &queue, &mut items, &mut planned, &mut hashes_fresh, batch_rebind_gen)?;
                 if let Some(s) = &r.2 {
                     *OWN_UPLOADS.lock().unwrap() = Some((s.fence.clone(), s.value));
@@ -983,6 +987,7 @@ pub(super) unsafe fn upload_all_with_scanned(
                 // (skipping untouched mips/blocks/slices outside the copied span) so any page
                 // concurrently dirtied during `changed() -> fill()` is invalidated in `known`
                 // (and fail closed if `GetWriteWatch(0)` fails).
+                let aba_time = super::super::texture_cost::send_part(super::super::texture_cost::Part::SendAba);
                 let mut aba_items = Vec::new();
                 for (k, it) in items.iter().enumerate() {
                     if hashes_fresh[k]
@@ -1044,6 +1049,7 @@ pub(super) unsafe fn upload_all_with_scanned(
                         },
                     );
                 }
+                drop(aba_time);
                 if !failed.is_empty() {
                     let at = std::time::Instant::now() + RETRY_AFTER;
                     let mut retry_items = Vec::with_capacity(failed.len());

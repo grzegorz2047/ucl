@@ -60,6 +60,8 @@ pub(super) const WATCH_BUF_LEN: usize = 65536;
 pub(super) struct WatchMeasurement {
     pub(super) calls: u64,
     pub(super) elapsed_ns: u64,
+    pub(super) pooled: u64,
+    pub(super) helpers: u64,
 }
 
 pub(super) fn split_reset_write_watch_for(env: Option<&str>, under_wine: bool) -> bool {

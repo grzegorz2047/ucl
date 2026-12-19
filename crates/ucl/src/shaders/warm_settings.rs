@@ -185,6 +185,7 @@ fn legacy_warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, std:
             "UCL_BUFFER_TITLE_WIDTH" | "UCL_BUFFER_TITLE_TRACE" |
             "UCL_BUFFER_SRV_DELTA" | "UCL_BUFFER_NATIVE_TRACE" |
             "UCL_WATCH_MIRROR_REUSE" | "UCL_WATCH_MIRROR_TRACE" |
+            "UCL_WATCH_MIRROR_RUNS" | "UCL_WATCH_PHASES" | "UCL_TEXTURE_SEND_COST" |
             "UCL_PRECOMPILE_SLICE" | "UCL_PRECOMPILE_COVERAGE_MAP" | "UCL_PRECOMPILE_COVERAGE_DIR" |
             "UCL_DXC_THREADS" | "UCL_PIPELINE_THREADS" | "UCL_PREPARE_WORKERS" | "UCL_PREPARE_OUTER_WORKERS" | "UCL_PIPELINE_LIBRARY_OUT" | "UCL_PREPARE" |
             "UCL_LOCAL_PIPELINE_LIBRARY" | "UCL_LOCAL_PIPELINE_LIBRARY_MB" |
@@ -199,7 +200,7 @@ fn legacy_warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, std:
             // and its log
             "UCL_PSO_WAIT_MS" | "UCL_GFX_PSO_WAIT_MS" | "UCL_DRIVER_BLOBS_RECLAIM" |
             "UCL_DRIVER_BLOBS_DISK_MB" | "UCL_FRAME_DUMP_PACKED" |
-            "UCL_STAGE_SLICES_KIB" |
+            "UCL_STAGE_SLICES_KIB" | "UCL_COMPACT_HISTORY_PACK" |
             "UCL_HUGE_PSO_WANTED_CONCURRENCY" | "UCL_PSO_DISK_CACHE_MIN_MS" | "UCL_PSO_DISK_CACHE_COMPUTE_MIN_MS" | "UCL_PREPARE_CACHE_ONLY" |
             "UCL_PREPARE_STRICT" | "UCL_PREPARE_GFX_CHUNK" | "UCL_PREPARE_COMPUTE_CHUNKS" |
             "UCL_GPU_WAIT_TIMEOUT_MS" | "UCL_WAIT_TIMEOUT_MS" | "UCL_DUMP_TARGETS" | "UCL_DUMP_AFTER_S" |
@@ -223,8 +224,9 @@ fn buffer_rebase_and_mirror_policy_is_cache_neutral() {
         "UCL_BUFFER_TITLE_WIDTH", "UCL_BUFFER_TITLE_TRACE",
         "UCL_BUFFER_SRV_DELTA", "UCL_BUFFER_NATIVE_TRACE",
         "UCL_WATCH_MIRROR_REUSE", "UCL_WATCH_MIRROR_TRACE",
+        "UCL_WATCH_MIRROR_RUNS", "UCL_WATCH_PHASES", "UCL_TEXTURE_SEND_COST",
     ] {
-        for val in ["0", "1"] {
+        for val in ["0", "1", "verify"] {
             let mut vars = base.clone();
             vars.push((key.into(), val.into()));
             assert_eq!(warm_settings(base.clone()), warm_settings(vars.clone()), "{key}");
@@ -640,5 +642,21 @@ fn disk_watermark_and_dump_preserve_warm_library_migration() {
     // A semantic change must remain visible to the migration check.
     let mut changed = base.clone();
     changed[0].1 = "0".into();
+    assert_ne!(legacy_warm_settings(base), legacy_warm_settings(changed));
+}
+
+#[cfg(all(test, feature = "t-core-host"))]
+#[test]
+fn history_tail_compact_preserves_warm_settings_and_migration() {
+    let base = vec![(std::ffi::OsString::from("UCL_DIRECT_DXIL"), std::ffi::OsString::from("1"))];
+    for mode in ["0", "1"] {
+        let mut vars = base.clone();
+        vars.push(("UCL_COMPACT_HISTORY_PACK".into(), mode.into()));
+        assert_eq!(warm_settings(base.clone()), warm_settings(vars.clone()));
+        assert_eq!(legacy_warm_settings(base.clone()), legacy_warm_settings(vars));
+    }
+    let mut changed = base.clone();
+    changed[0].1 = "0".into();
+    assert_ne!(warm_settings(base.clone()), warm_settings(changed.clone()));
     assert_ne!(legacy_warm_settings(base), legacy_warm_settings(changed));
 }

@@ -85,7 +85,7 @@ pub(crate) fn prepare_for_launch(root: &Path, progress: &LaunchPreparation) -> R
     let cutoff = std::env::var("UCL_PREPARE_HISTORY_PRESENT").ok();
     let seconds = std::env::var("UCL_PREPARE_HISTORY_SECONDS").ok();
     if let Some(options) = history_manifest::launch_options(cutoff.as_deref(), seconds.as_deref())? {
-        let inputs = title_inputs(root)?;
+        let mut inputs = title_inputs(root)?;
         if inputs.is_empty() { return Err("No shader records are available for history preparation".into()) }
         let _ = open_preparation_device(&progress.adapter);
         let windows = recomp::pso::windows_for(crate::gpu::uma::configured_runtime_windows() as u32);
@@ -96,7 +96,8 @@ pub(crate) fn prepare_for_launch(root: &Path, progress: &LaunchPreparation) -> R
         progress.workers.store(1, Ordering::Relaxed);
         let began = std::time::Instant::now();
         let mut timing = history_manifest::HistoryTiming::new(began, options.budget);
-        history_manifest::prepare_launch(&inputs, selected.compute, &options, windows, &progress.adapter, progress, began, &mut timing)?;
+        history_manifest::prepare_launch(&mut inputs, selected.compute, &selected.graphics, &options,
+            windows, &progress.adapter, progress, began, &mut timing)?;
         prepare_history_graphics(inputs, selected.graphics, windows, &progress.adapter, progress, began, options.budget, &mut timing)?;
         timing.finish();
         return Ok(());
