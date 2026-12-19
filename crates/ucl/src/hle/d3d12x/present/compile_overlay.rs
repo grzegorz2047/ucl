@@ -6,7 +6,9 @@
 //! hiding immediately once a non-bulk gameplay micro-batch finishes).
 //!
 //! Controlled by `UCL_COMPILE_OVERLAY` (default ON; `0`/`false`/`off` disables it).
-//! When hidden (idle gameplay), allocates no GPU resources and issues zero extra GPU work.
+//! In idle gameplay the same drawing path can show the PS5 FPS counter. UCL_SHOW_FPS=0/1
+//! overrides its setting, with the direct desktop launch defaulting to off.
+//! With both overlays hidden there is no extra GPU work.
 
 use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
@@ -155,6 +157,76 @@ impl Default for OverlaySnapshot {
             pill_h: PILL_H_FULL,
             stalled: false,
         }
+    }
+}
+
+// The corner counter uses the same upload/descriptor slot as compile progress.
+// It never requests an extra present or a retained copy of the game image.
+const FPS_HEIGHT: u32 = 16;
+const FPS_WIDTH: u32 = 72; // up to ten glyphs and two margins
+
+fn fps_enabled(setting: bool, value: Option<&str>, framegen: Option<&str>, native_hud: Option<&str>) -> bool {
+    if matches!(framegen.map(str::trim), Some("2" | "3" | "4")) || native_hud.is_some_and(|s| s.starts_with('1')) {
+        return false;
+    }
+    match value.map(str::trim) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => setting,
+    }
+}
+
+pub(super) struct FpsHud {
+    rate: Option<super::FrameRate>,
+    label: OverlaySnapshot,
+}
+
+impl FpsHud {
+    /// Called once per presenter, including automatic benchmark launches.
+    pub(super) fn configured() -> Option<Self> {
+        let ps5 = crate::util::under_wine() && super::super::vram::adapter_is_ps5(&super::super::real::adapter_name());
+        let setting = ps5 && crate::library::read_show_fps_setting(&crate::library::runtime_profile_file());
+        fps_enabled(
+            setting,
+            std::env::var("UCL_SHOW_FPS").ok().as_deref(),
+            std::env::var("PW_FRAMEGEN").ok().as_deref(),
+            std::env::var("PW_FRAMEGEN_HUD").ok().as_deref(),
+        ).then(Self::new)
+    }
+
+    fn new() -> Self {
+        Self {
+            rate: None,
+            label: OverlaySnapshot { pill_w: FPS_WIDTH, pill_h: FPS_HEIGHT, ..OverlaySnapshot::default() },
+        }
+    }
+
+    /// The present counter excludes compile timer repaints. Do not invent a
+    /// value on the first frame or allocate new text on every draw.
+    pub(super) fn sample(&mut self, now: Instant, presented: u64) -> Option<&OverlaySnapshot> {
+        let rate = self.rate.get_or_insert_with(|| super::FrameRate::new(now, presented));
+        let before = rate.sampled_at;
+        let fps = rate.sample(now, presented);
+        if rate.sampled_at != before {
+            self.label.line1 = format!("{fps:.1} FPS");
+            self.label.visible = true;
+        }
+        self.label.visible.then_some(&self.label)
+    }
+}
+
+/// Compile progress always has priority. The upload key already includes
+/// both the text and the logical dimensions, so changing modes redraws it.
+pub(super) fn game_overlay<'a>(
+    compile: Option<&'a OverlaySnapshot>,
+    fps: Option<&'a OverlaySnapshot>,
+) -> Option<&'a OverlaySnapshot> {
+    compile.filter(|s| s.visible).or(fps)
+}
+
+impl OverlaySnapshot {
+    fn draw_width(&self) -> u32 {
+        if self.pill_h == FPS_HEIGHT { FPS_WIDTH } else { self.pill_w.clamp(MIN_PILL_W, OVERLAY_W) }
     }
 }
 
@@ -602,7 +674,7 @@ impl CompileOverlay {
                 self.pending_key = Some(key);
             }
         }
-        let pill_w = snap.pill_w.clamp(MIN_PILL_W, OVERLAY_W);
+        let pill_w = snap.draw_width();
         let pill_h = snap.pill_h.clamp(1, OVERLAY_H);
         OverlayDraw {
             tex: &self.tex,
@@ -688,7 +760,7 @@ pub(super) fn rasterize(snap: &OverlaySnapshot, out: &mut [u8]) {
         return;
     }
 
-    let w = (snap.pill_w as usize).clamp(MIN_PILL_W as usize, OVERLAY_W as usize);
+    let w = snap.draw_width() as usize;
     let h = (snap.pill_h as usize).clamp(16, OVERLAY_H as usize);
 
     // Dark opaque pill background with 1-texel trimmed corners and crisp 1-texel border.
@@ -702,6 +774,10 @@ pub(super) fn rasterize(snap: &OverlaySnapshot, out: &mut [u8]) {
 
     // Text line 1 (y = 4..11).
     draw_text(out, PAD_X, 4, &snap.line1, COLOR_TEXT_PRIMARY, w - PAD_X);
+
+    if snap.pill_h == FPS_HEIGHT {
+        return;
+    }
 
     // Optional text line 2 (y = 14..21) + progress bar geometry.
     let (bar_y0, bar_y1) = if let Some(ref line2) = snap.line2 {
@@ -841,6 +917,67 @@ fn glyph_5x7(ch: char) -> [u8; FONT_H] {
 mod tests {
     #![cfg(feature = "t-d3d12x-misc")]
     use super::*;
+
+    #[test]
+    fn fps_counter_respects_runtime_settings_and_native_hud() {
+        assert!(!fps_enabled(false, None, None, None));
+        assert!(fps_enabled(true, None, None, None));
+        assert!(fps_enabled(false, Some(" 1 "), None, None));
+        assert!(!fps_enabled(true, Some("0"), None, None));
+        assert!(fps_enabled(true, Some("invalid"), Some("0"), Some("0")));
+        assert!(!fps_enabled(false, Some("invalid"), None, None));
+        for factor in ["2", "3", "4"] {
+            assert!(!fps_enabled(true, Some("1"), Some(factor), None));
+        }
+        assert!(!fps_enabled(true, Some("1"), None, Some("1")));
+    }
+
+    #[test]
+    fn fps_counter_uses_elapsed_time_and_successful_game_presents() {
+        let mut hud = FpsHud::new();
+        let start = Instant::now();
+        assert!(hud.sample(start, 15).is_none());
+        assert!(hud.sample(start + Duration::from_millis(980), 74).is_none());
+        assert_eq!(hud.sample(start + Duration::from_secs(1), 75).unwrap().line1, "60.0 FPS");
+        assert_eq!(hud.sample(start + Duration::from_millis(1420), 83).unwrap().line1, "60.0 FPS");
+        assert_eq!(hud.sample(start + Duration::from_secs(3), 110).unwrap().line1, "17.5 FPS");
+    }
+
+    #[test]
+    fn fps_counter_yields_to_compiles_and_works_without_compile_overlay() {
+        let mut hud = FpsHud::new();
+        let t = Instant::now();
+        hud.sample(t, 200);
+        let fps = hud.sample(t + Duration::from_secs(1), 260);
+        let mut compile = OverlaySnapshot::default();
+        assert_eq!(game_overlay(Some(&compile), None), None);
+        assert_eq!(game_overlay(None, fps), fps);
+        assert_eq!(game_overlay(Some(&compile), fps), fps);
+        compile.visible = true;
+        assert_eq!(game_overlay(Some(&compile), fps), Some(&compile));
+        assert_eq!(game_overlay(Some(&compile), None), Some(&compile));
+        assert_ne!(RenderKey::from_snapshot(&compile), RenderKey::from_snapshot(fps.unwrap()));
+    }
+
+    #[test]
+    fn fps_counter_raster_has_digits_without_a_progress_bar() {
+        let mut hud = FpsHud::new();
+        let t = Instant::now();
+        hud.sample(t, 0);
+        let fps = hud.sample(t + Duration::from_secs(1), 60).unwrap();
+        assert_eq!(fps.draw_width(), FPS_WIDTH);
+        let mut pixels = vec![255; (OVERLAY_W * OVERLAY_H * 4) as usize];
+        rasterize(fps, &mut pixels);
+        let mut glyphs = 0;
+        for (i, rgba) in pixels.chunks_exact(4).enumerate() {
+            if i % OVERLAY_W as usize >= FPS_WIDTH as usize || i / OVERLAY_W as usize >= FPS_HEIGHT as usize {
+                assert_eq!(rgba, [0; 4]);
+            }
+            assert_ne!(rgba, COLOR_BAR_TRACK);
+            glyphs += usize::from(rgba == COLOR_TEXT_PRIMARY);
+        }
+        assert!(glyphs > 40);
+    }
 
     #[test]
     fn enabled_from_defaults_on_and_disables_zero_false_off() {
