@@ -785,6 +785,62 @@ fn staging_cap_keeps_buffers_on_local_only_pressure_and_frees_on_non_local_press
 }
 
 #[test]
+fn dmem_idle_trim_admits_each_tighter_limit_and_restarts_cooldown() {
+    use super::super::governor::Level::*;
+    use std::time::{Duration, Instant};
+    let t = Instant::now();
+    let mut last = None;
+    for (ms, level, mib) in [(0, Soft, 48u64), (500, Hard, 32), (1000, Critical, 16)] {
+        let now = t + Duration::from_millis(ms);
+        let cap = idle_cap(WINE_FREE_BYTES, false, level);
+        assert_eq!(cap, mib << 20);
+        assert!(admit_idle_trim(&mut last, now, cap, level));
+        assert!(!admit_idle_trim(&mut last, now, cap, level));
+        assert_eq!(last, Some((now, cap)));
+    }
+    let cap = idle_cap(WINE_FREE_BYTES, false, Critical);
+    assert!(!admit_idle_trim(&mut last, t + HARD_TRIM_COOLDOWN, cap, Critical));
+    assert!(admit_idle_trim(&mut last, t + HARD_TRIM_COOLDOWN + Duration::from_secs(1), cap, Critical));
+}
+
+#[test]
+fn dmem_idle_trim_preserves_explicit_caps_and_ignores_relaxation() {
+    use super::super::governor::Level::*;
+    use std::time::{Duration, Instant};
+    let t = Instant::now();
+    for steady in [0u64, 8 << 20, 16 << 20, 24 << 20] {
+        let mut last = None;
+        let initial = idle_cap(steady, false, Soft);
+        assert!(admit_idle_trim(&mut last, t, initial, Soft));
+        let next = t + Duration::from_secs(1);
+        let smaller = idle_cap(steady, false, Critical);
+        let expected = steady > (16 << 20);
+        assert_eq!(admit_idle_trim(&mut last, next, smaller, Critical), expected);
+        let saved = last;
+        assert!(!admit_idle_trim(&mut last, next, initial, Soft));
+        assert_eq!(last, saved);
+    }
+}
+
+#[test]
+fn dmem_idle_trim_keeps_host_only_cooldown_and_handles_overlap() {
+    use super::super::governor::Level::*;
+    use std::time::{Duration, Instant};
+    let t = Instant::now();
+    let mut last = None;
+    let host = idle_cap(FREE_BYTES, true, Green);
+    assert!(admit_idle_trim(&mut last, t, host, Green));
+    let next = t + Duration::from_secs(2);
+    assert!(!admit_idle_trim(&mut last, next, host, Green));
+    assert!(!admit_idle_trim(&mut last, next, host / 2, Green));
+    assert_eq!(last, Some((t, host)));
+    let critical = idle_cap(FREE_BYTES, true, Critical);
+    assert!(admit_idle_trim(&mut last, next, critical, Critical));
+    assert!(!admit_idle_trim(&mut last, next, host, Green));
+    assert_eq!(last, Some((next, critical)));
+}
+
+#[test]
 fn upload_free_bytes_cap_adapts_to_tight_vram_and_host_ram_and_honors_env() {
     const GIB: u64 = 1 << 30;
     const MIB: u64 = 1 << 20;
