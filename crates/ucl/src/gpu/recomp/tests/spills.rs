@@ -267,6 +267,25 @@ fn gpu_wave64_ps_whole_wave_reductions() {
     }
 }
 
+#[test]
+fn gpu_wave64_ps_permlanex16_reads_zero_from_an_unlaunched_row() {
+    if !gpu_ready() {
+        return;
+    }
+    // One covered pixel. The saved mask seeds its lane with 1.0 and every
+    // other lane with 0.0, including the opposite row selected by permlanex16.
+    let code = program_of(&[
+        ins("S_OR_SAVEEXEC_B64", "ENC_SOP1", &[("SDST", 30), ("SSRC0", 193)], None),
+        ins("V_CNDMASK_B32", "ENC_VOP3", &[("VDST", 6), ("SRC0", 128), ("SRC1", 242), ("SRC2", 30)], None),
+        ins("V_PERMLANEX16_B32", "ENC_VOP3", &[("VDST", 7), ("SRC0", V + 6), ("SRC1", 128), ("SRC2", 128)], None),
+        ins("S_MOV_B64", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 30)], None),
+        ins("EXP", "ENC_EXP", &[("TGT", 0), ("EN", 0xf), ("VSRC0", 6), ("VSRC1", 7), ("VSRC2", 6), ("VSRC3", 6), ("DONE", 1), ("VM", 1)], None),
+    ]);
+    let px = draw_console(None, Some(&code), &[[0.0, 0.0], [1.5, 0.0], [0.0, 1.5]]);
+    assert_eq!(px[0], [1.0, 0.0, 1.0, 1.0]);
+    assert!(px[1..].iter().all(|p| *p == [-1.0; 4]));
+}
+
 /// SGPR spill slots in lanes 0..47 of a VGPR (`spill_slots`) in a wave64 PS: slots ≥ 32 do
 /// not exist in a 32-lane wave, and a slot in a lane that was not launched is lost in a
 /// partial wave (a primitive's edge). Drawn over the whole target and as a 6-pixel triangle.

@@ -125,6 +125,22 @@ pub(super) fn rewrite_coherent_mem_calls(slice: &str) -> String {
     replace_call(&out, "ucl_gload4(", "ucl_gload4_c(")
 }
 
+/// Intel can combine atomics at equal byte offsets across different nonuniform
+/// descriptors. Give each window its own atomic with a constant descriptor.
+fn heap_atomic_body(windows: u32, coherent: &str, name: &str, args: &str, def: &str) -> String {
+    let outside = def.replace("break;", "return;");
+    if matches!(crate::gpu::dxil::kernel::target_vendor(), 0 | 0x8086) {
+        let mut body = String::new();
+        for w in 0..windows {
+            let slot = super::super::MEM_HEAP_BASE + w;
+            let _ = write!(body, "[branch] if (ucl_w == {w}u) {{ {coherent}RWByteAddressBuffer m = ResourceDescriptorHeap[{slot}u]; m.{name}({args}); return; }} ");
+        }
+        body.push_str(&outside);
+        return body;
+    }
+    format!("[branch] if (ucl_w >= {windows}u) {{ {outside} }} UCL_MW; m.{name}({args});")
+}
+
 /// Heap-window memory accessors for `UCL_PER_ACCESS_COHERENT=1`: plain (L1-cached) `ucl_mLoad*` /
 /// `ucl_mStore*` / `ucl_loadx4` alongside `globallycoherent` `ucl_mcLoad*` / `ucl_mcStore*` /
 /// `ucl_cloadx4` / `ld_raw_c`. All atomics (both `ucl_mInterlocked*` used by `st_part` and
@@ -149,10 +165,9 @@ pub(super) fn mem_accessors_per_access(windows: u32) -> String {
             let _ = writeln!(s, "{ret} ucl_m{name}({params}) {}{}}}", buf("", nul), call);
             let _ = writeln!(s, "{ret} ucl_mc{name}({params}) {}{}}}", buf("globallycoherent ", nul), call);
         } else {
-            let r = if ret == "void" { "" } else { "return " };
-            let outside = def.replace("break;", "return;");
-            let _ = writeln!(s, "{ret} ucl_m{name}({params}) {{ [branch] if (ucl_w >= {windows}u) {{ {outside} }} UCL_MW; {r}m.{name}({args}); }}");
-            let _ = writeln!(s, "{ret} ucl_mc{name}({params}) {{ [branch] if (ucl_w >= {windows}u) {{ {outside} }} UCL_MW; {r}m.{name}({args}); }}");
+            let body = heap_atomic_body(windows, "globallycoherent ", &name, args, def);
+            let _ = writeln!(s, "{ret} ucl_m{name}({params}) {{ {body} }}");
+            let _ = writeln!(s, "{ret} ucl_mc{name}({params}) {{ {body} }}");
         }
     }
     s.push_str("uint4 ld_raw_c(uint a) { uint b = a & ~3u; uint s = (a & 3u) * 8u; uint4 w = ucl_mcLoad4(b); uint w4 = ucl_mcLoad(b + 16u); uint4 n = uint4(w.yzw, w4); return select((s == 0u).xxxx, w, (w >> s) | (n << ((32u - s) & 31u))); }\n");
@@ -245,9 +260,8 @@ pub(super) fn mem_accessors(windows: u32, heap: Option<&str>) -> String {
                 };
                 let _ = writeln!(s, "{ret} ucl_m{name}({params}) {}{}}}", buf(nul), call);
             } else {
-                let r = if ret == "void" { "" } else { "return " };
-                let outside = def.replace("break;", "return;");
-                let _ = writeln!(s, "{ret} ucl_m{name}({params}) {{ [branch] if (ucl_w >= {windows}u) {{ {outside} }} UCL_MW; {r}m.{name}({args}); }}");
+                let body = heap_atomic_body(windows, coherent, &name, args, def);
+                let _ = writeln!(s, "{ret} ucl_m{name}({params}) {{ {body} }}");
             }
         }
         return s;
@@ -1562,7 +1576,6 @@ uint2 ballot(bool b) {
     return uint2(select(and(ucl_w32, ucl_half != 0u), m.y, m.x), select(ucl_w32, 0u, m.y));
 }
 uint rla(uint v, uint l) {
-    uint w = WaveReadLaneAt(v, l + 32u * ucl_half);
 #ifdef UCL_PIXEL
     // A lane of the reader's own quad through a quad read: those see helper lanes (wave reads
     // do not before SM 6.7), and the console's derivatives (DPP quad_perm, ds_swizzle) read the
@@ -1579,13 +1592,19 @@ uint rla(uint v, uint l) {
     uint hw = h >> 5;
     uint lv_w = select(hw < 2u, select(hw == 0u, ucl_lv.x, ucl_lv.y), select(hw == 2u, ucl_lv.z, ucl_lv.w));
     uint nib = (lv_w >> (h & 28u)) & 15u;
-    uint src = (h & ~3u) + firstbitlow(nib);
+    // A whole-wave operation can request an unlaunched quad, e.g. the other
+    // row of a 16-lane wave. Keep the wave reads in range and supply zero
+    // instead of propagating an undefined lane into the reduction.
+    uint src = select(nib != 0u, (h & ~3u) + (uint)firstbitlow(nib), WaveGetLaneIndex());
+    bool live = ((nib >> (h & 3u)) & 1u) != 0u;
+    uint w = WaveReadLaneAt(v, select(live, h, src));
     uint r0 = WaveReadLaneAt(q0, src), r1 = WaveReadLaneAt(q1, src), r2 = WaveReadLaneAt(q2, src), r3 = WaveReadLaneAt(q3, src);
     uint r = select((l & 2u) != 0u, select((l & 1u) != 0u, r3, r2), select((l & 1u) != 0u, r1, r0));
-    w = select(and(nib != 0u, ((nib >> (h & 3u)) & 1u) == 0u), r, w);
-    w = select((l >> 2) == (lane_id >> 2), q, w);
+    w = select(nib != 0u, select(live, w, r), 0u);
+    return select((l >> 2) == (lane_id >> 2), q, w);
+#else
+    return WaveReadLaneAt(v, l + 32u * ucl_half);
 #endif
-    return w;
 }
 bool lanebit_at(uint lo, uint hi, uint l) { return ((select(l < 32u, lo, hi) >> (l & 31u)) & 1u) != 0u; }
 uint sdwa_sel(uint x, uint sel, bool sext) {

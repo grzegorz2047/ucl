@@ -82,19 +82,25 @@ fn gpu_raw_window_view_reaches_its_top() {
     }
     let top = (4 * GIB) - TILE; // the window's last tile
     let src = r#"
-#define RS "RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED), UAV(u0)"
+#define RS "RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED), UAV(u0), RootConstants(num32BitConstants=2, b0)"
+cbuffer Addresses : register(b0) { uint tileBase; uint tailBase; };
 RWByteAddressBuffer outb : register(u0);
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void main(uint l : SV_GroupThreadID) {
     RWByteAddressBuffer w = ResourceDescriptorHeap[NonUniformResourceIndex(0u)];
-    w.Store(0xFFFF0000u + 4u * l, 0x5A000000u | l);
+    w.Store(tileBase + 4u * l, 0x5A000000u | l);
     w.Store(4u * l, 0xA5000000u | l);
-    if (l < 56u) w.Store(0xFFFFFF00u + 4u * l, 0x3C000000u | l);
+    if (l < 56u) w.Store(tailBase + 4u * l, 0x3C000000u | l);
     DeviceMemoryBarrier();
-    outb.Store(8u * l, w.Load(0xFFFF0000u + 4u * l));
+    outb.Store(8u * l, w.Load(tileBase + 4u * l));
     outb.Store(8u * l + 4u, w.Load(4u * l));
-    outb.Store(512u + 4u * l, l < 56u ? w.Load(0xFFFFFF00u + 4u * l) : 0u);
+    outb.Store(512u + 4u * l, l < 56u ? w.Load(tailBase + 4u * l) : 0u);
+    if (l == 0u) {
+        uint bytes;
+        w.GetDimensions(bytes);
+        outb.Store(768u, bytes);
+    }
 }
 "#;
     unsafe {
@@ -120,7 +126,7 @@ void main(uint l : SV_GroupThreadID) {
             ..Default::default()
         };
         let mut win: Option<ID3D12Resource> = None;
-        if let Err(e) = dev.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, None, &mut win) {
+        if let Err(e) = dev.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut win) {
             // a software adapter (the CI's) makes no 4 GiB reserved buffer
             println!("{name}: no 4 GiB reserved buffer ({e})");
             super::runner::skip_test("no GPU");
@@ -138,13 +144,29 @@ void main(uint l : SV_GroupThreadID) {
             .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 1, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0 })
             .unwrap();
         dev.CreateUnorderedAccessView(&win, None::<&ID3D12Resource>, Some(&super::runner::raw_window_uav(4 * GIB)), dh.GetCPUDescriptorHandleForHeapStart());
-        let out = buf(&dev, 768, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true);
-        let rb = buf(&dev, 768 + 256, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, false);
+        let out = buf(&dev, 772, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true);
+        let rb = buf(&dev, 768 + 256 + 8, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, false);
+        const MARKER: u32 = 0xBEEF_0123;
+        let upload = buf(&dev, 4, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, false);
+        let mut data = std::ptr::null_mut();
+        upload.Map(0, None, Some(&mut data)).unwrap();
+        data.cast::<u32>().write(MARKER);
+        upload.Unmap(0, None);
         let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
         let list: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, &pso).unwrap();
+        // Check the physical tile mapping independently of the raw view. A
+        // dropped shader store will leave the marker in the final readback.
+        list.CopyBufferRegion(&win, top, &upload, 0, 4);
+        list.ResourceBarrier(&[transition(&win, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+        list.CopyBufferRegion(&rb, 1024, &win, top, 4);
+        list.ResourceBarrier(&[transition(&win, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
         list.SetDescriptorHeaps(&[Some(dh.clone())]);
         list.SetComputeRootSignature(&rs);
         list.SetComputeRootUnorderedAccessView(0, out.GetGPUVirtualAddress());
+        // Like SGPR addresses in translated shaders, the high offsets are
+        // runtime values, not constants the compiler can fold into a displacement.
+        let addresses = [top as u32, (4 * GIB - 256) as u32];
+        list.SetComputeRoot32BitConstants(1, 2, addresses.as_ptr().cast(), 0);
         list.Dispatch(1, 1, 1);
         list.ResourceBarrier(&[
             transition(&win, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
@@ -152,6 +174,7 @@ void main(uint l : SV_GroupThreadID) {
         ]);
         list.CopyBufferRegion(&rb, 0, &out, 0, 768);
         list.CopyBufferRegion(&rb, 768, &win, top, 256);
+        list.CopyBufferRegion(&rb, 1028, &out, 768, 4);
         list.Close().unwrap();
         queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
         let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
@@ -159,10 +182,15 @@ void main(uint l : SV_GroupThreadID) {
         crate::gpu::fence::wait(&fence, 1, &dev, None, 20_000).map_err(|e| format!("{e}")).unwrap();
         let mut q = std::ptr::null_mut();
         rb.Map(0, None, Some(&mut q)).unwrap();
-        let w = std::slice::from_raw_parts(q as *const u32, 256).to_vec();
+        let w = std::slice::from_raw_parts(q as *const u32, 258).to_vec();
         rb.Unmap(0, None);
+        assert_eq!(w[256], MARKER, "{name}: top tile via CopyBufferRegion before dispatch");
         for l in 0..64usize {
-            assert_eq!(w[2 * l], 0x5A00_0000 | l as u32, "{name}: lane {l}, the window's top tile through the heap view");
+            assert_eq!(
+                w[2 * l], 0x5A00_0000 | l as u32,
+                "{name}: lane {l}, the window's top tile through the heap view (memory {:#010x}, first tile {:#010x}, last dwords {:#010x}, view bytes {:#010x})",
+                w[192 + l], w[2 * l + 1], w[128 + l], w[257]
+            );
             assert_eq!(w[2 * l + 1], 0xA500_0000 | l as u32, "{name}: lane {l}, the window's first tile");
             assert_eq!(w[192 + l], 0x5A00_0000 | l as u32, "{name}: lane {l}, the top tile in memory");
             if l < 56 {
