@@ -1493,7 +1493,10 @@ fn execute_deferred_op(q_raw: usize, queue: &ID3D12CommandQueue, op: DeferredOp)
             // `RunningPresentGuard` notifies `DONE_CV` (swap-chain resize/replacement observes
             // the dropped COM ref immediately).
             let sc = sc;
-            let res = unsafe { run_deferred_present(|| sc.0.Present(0, DXGI_PRESENT(0)).ok()) };
+            let allow_tearing = unsafe { super::present::swapchain_allows_tearing(&sc.0) };
+            let res = unsafe {
+                run_deferred_present(|| super::present::present_swapchain(&sc.0, allow_tearing))
+            };
             if let Err(e) = res {
                 static ERR_COUNT: AtomicU64 = AtomicU64::new(0);
                 let n = ERR_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
