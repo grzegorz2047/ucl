@@ -199,7 +199,7 @@ pub fn global_sampler_heap() -> Option<ID3D12DescriptorHeap> {
 
 /// Whether `obj` (a title's sampler heap) has its descriptors in the shared sampler heap.
 pub fn in_global_sampler(obj: usize) -> bool {
-    HEAPS.lock().unwrap().iter().any(|h| h.obj == obj && h.sampler && !h.pages.is_empty())
+    HEAPS.read().unwrap().iter().any(|h| h.obj == obj && h.sampler && !h.pages.is_empty())
 }
 
 /// The zero sampler: what an S# of zeros is on the console (point filtering, wrap, mip 0 only),

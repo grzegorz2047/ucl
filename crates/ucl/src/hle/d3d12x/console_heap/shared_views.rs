@@ -736,5 +736,5 @@ pub fn global_heap() -> Option<ID3D12DescriptorHeap> {
 
 /// Whether `obj` (a title's view heap) has its descriptors in the shared heap.
 pub fn in_global(obj: usize) -> bool {
-    HEAPS.lock().unwrap().iter().any(|h| h.obj == obj && !h.sampler && !h.pages.is_empty())
+    HEAPS.read().unwrap().iter().any(|h| h.obj == obj && !h.sampler && !h.pages.is_empty())
 }

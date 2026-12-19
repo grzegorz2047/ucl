@@ -99,7 +99,7 @@ impl Heap {
     }
 }
 
-pub(super) static HEAPS: Mutex<Vec<Heap>> = Mutex::new(Vec::new());
+pub(super) static HEAPS: RwLock<Vec<Heap>> = RwLock::new(Vec::new());
 pub(super) static NEXT_HEAP_GENERATION: AtomicU64 = AtomicU64::new(0);
 pub(super) static HEAP_LIFETIMES: Mutex<()> = Mutex::new(());
 
@@ -208,7 +208,7 @@ pub fn sampler_cmp_remaining(s: &Slot) -> u32 {
     if s.shared_srv != 0 {
         return s.remaining;
     }
-    let heaps = HEAPS.lock().unwrap();
+    let heaps = HEAPS.read().unwrap();
     heaps
         .iter()
         .find(|h| h.generation == s.generation && h.sampler)
@@ -235,7 +235,7 @@ pub fn sampler_cmp_copy_span(d: &Slot, s: &Slot, run: u32) -> Option<(u32, u64, 
         let n = run.min(d.remaining).min(s.remaining);
         return (n > 0).then_some((n, d.pc_uav, s.pc_uav));
     }
-    let heaps = HEAPS.lock().unwrap();
+    let heaps = HEAPS.read().unwrap();
     let span_of = |slot: &Slot| -> Option<(u32, u32, u64, u32, u32)> {
         let h = heaps.iter().find(|h| h.generation == slot.generation && h.sampler)?;
         if h.pc_cpu == 0 {
@@ -306,7 +306,7 @@ pub fn register(obj: usize, n: u32, pc_cpu: u64, pc_gpu: u64, inc: u32, sampler:
     };
     let own = if pc_cpu == 0 && !sampler { vec![None; pages.len()] } else { Vec::new() };
     let generation = NEXT_HEAP_GENERATION.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-    HEAPS.lock().unwrap().push(Heap { generation, obj, shadow: p as usize, n, pc_cpu, pc_gpu, inc, sampler, pages, own, visible, memory });
+    HEAPS.write().unwrap().push(Heap { generation, obj, shadow: p as usize, n, pc_cpu, pc_gpu, inc, sampler, pages, own, visible, memory });
     true
 }
 
@@ -349,19 +349,19 @@ pub fn take(obj: usize) -> Option<Taken> {
 }
 
 fn detach(obj: usize) -> Option<Heap> {
-    let mut heaps = HEAPS.lock().unwrap();
+    let mut heaps = HEAPS.write().unwrap();
     heaps.iter().position(|h| h.obj == obj).map(|i| heaps.swap_remove(i))
 }
 
 pub(in crate::hle::d3d12x) fn generation(obj: usize) -> Option<u64> {
-    HEAPS.lock().unwrap().iter().find(|heap| heap.obj == obj).map(|heap| heap.generation)
+    HEAPS.read().unwrap().iter().find(|heap| heap.obj == obj).map(|heap| heap.generation)
 }
 
 /// Detach bookkeeping before the native object can die. The caller holds `HEAP_LIFETIMES`, so
 /// cleanup must not wait for the descriptor-write gate (a reentrant temporary Release may hold
 /// that gate while waiting here).
 pub(in crate::hle::d3d12x) fn take_after_release(obj: usize, generation: Option<u64>, lifetime: Option<&HeapLifetimeGuard>) -> Option<Taken> {
-    let mut heaps = HEAPS.lock().unwrap();
+    let mut heaps = HEAPS.write().unwrap();
     let heap = heaps.iter().position(|h| h.obj == obj && Some(h.generation) == generation).map(|i| heaps.swap_remove(i))?;
     drop(heaps);
     super::super::vram::forget_srv_heap_after_release(heap.generation, lifetime);
@@ -393,12 +393,12 @@ pub fn free(Taken(h): Taken) {
 
 /// Whether heap `obj` holds samplers, and the 32-bit console address of its slots.
 pub fn base(obj: usize) -> Option<(bool, u32)> {
-    HEAPS.lock().unwrap().iter().find(|h| h.obj == obj).map(|h| (h.sampler, h.shadow as u32))
+    HEAPS.read().unwrap().iter().find(|h| h.obj == obj).map(|h| (h.sampler, h.shadow as u32))
 }
 
 /// Start of the console slots of heap `obj` (CPU handle = GPU handle on the console).
 pub fn start(obj: usize) -> Option<u64> {
-    HEAPS.lock().unwrap().iter().find(|h| h.obj == obj).map(|h| h.shadow as u64)
+    HEAPS.read().unwrap().iter().find(|h| h.obj == obj).map(|h| h.shadow as u64)
 }
 
 /// Shader-visible PC GPU descriptor handle for the SRV (or sampler) at a console descriptor handle.
@@ -413,7 +413,7 @@ pub fn pc_gpu_handle(handle: u64) -> Option<u64> {
     };
     let s = slot(full)?;
     if s.sampler {
-        let heaps = HEAPS.lock().unwrap();
+        let heaps = HEAPS.read().unwrap();
         let h = heaps.iter().find(|h| full >= h.shadow as u64 && full < (h.shadow + (h.n * h.slot_bytes()) as usize) as u64)?;
         return (h.pc_gpu != 0).then(|| h.pc_gpu + (s.k * h.inc) as u64);
     }
@@ -422,7 +422,7 @@ pub fn pc_gpu_handle(handle: u64) -> Option<u64> {
         let g = g.as_ref()?;
         return Some(g.gpu + s.index as u64 * g.inc as u64);
     }
-    let heaps = HEAPS.lock().unwrap();
+    let heaps = HEAPS.read().unwrap();
     let h = heaps.iter().find(|h| full >= h.shadow as u64 && full < (h.shadow + (h.n * h.slot_bytes()) as usize) as u64)?;
     (h.pc_gpu != 0).then(|| h.pc_gpu + (2 * s.k * h.inc) as u64)
 }
@@ -494,7 +494,7 @@ pub unsafe fn pc_gpu_table_handle(handle: u64) -> Option<u64> {
                 return Some(base_gpu + s.index as u64 * g.inc as u64);
             }
         }
-        let heaps = HEAPS.lock().unwrap();
+        let heaps = HEAPS.read().unwrap();
         let h = heaps.iter().find(|h| full >= h.shadow as u64 && full < (h.shadow + (h.n * h.slot_bytes()) as usize) as u64)?;
         return (h.pc_gpu != 0).then(|| h.pc_gpu + (s.k * h.inc) as u64);
     }
@@ -502,7 +502,7 @@ pub unsafe fn pc_gpu_table_handle(handle: u64) -> Option<u64> {
     // Collect up to PC_TABLE_MAX contiguous source CPU handles (`pc_srv`) from the console heap.
     let mut owner_pages = Vec::new();
     let (srcs, count) = {
-        let heaps = HEAPS.lock().unwrap();
+        let heaps = HEAPS.read().unwrap();
         let h = heaps.iter().find(|h| full >= h.shadow as u64 && full < (h.shadow + (h.n * h.slot_bytes()) as usize) as u64)?;
         pc_table_collect_srcs(s.k, h.n, |slot_idx| {
             let cpu = h.own_cpu(slot_idx);
@@ -596,7 +596,7 @@ impl ViewSlotLease {
 pub(in crate::hle::d3d12x) fn lease_view_slot(generation: u64, k: u32, pc_srv: u64, shared_srv: u64, index: u32) -> Option<ViewSlotLease> {
     let _lifetime = lock_lifetime()?;
     let (source_raw, source_page, shared_index) = {
-        let heaps = HEAPS.lock().unwrap();
+        let heaps = HEAPS.read().unwrap();
         let h = heaps.iter().find(|h| h.generation == generation && !h.sampler && k < h.n)?;
         let local_index = k.checked_mul(2)?;
         if h.own_cpu(k) != pc_srv {
@@ -673,8 +673,67 @@ pub fn slot(cpu: u64) -> Option<Slot> {
     } else {
         drain_global_retired();
     }
-    let mut heaps = HEAPS.lock().unwrap();
     let find = |heaps: &[Heap]| heaps.iter().position(|h| cpu >= h.shadow as u64 && cpu < (h.shadow + (h.n * h.slot_bytes()) as usize) as u64);
+    // Read-only fast path: common lookups on already-mapped pages take only a shared reader lock
+    // and never contend with other descriptor lookups across worker threads.
+    {
+        let heaps = HEAPS.read().unwrap();
+        let idx = find(&heaps)?;
+        let h = &heaps[idx];
+        let k = ((cpu - h.shadow as u64) / h.slot_bytes() as u64) as u32;
+        if !h.sampler {
+            let page_idx = (k / PAGE_SLOTS) as usize;
+            let own_ready = h.own.is_empty() || h.own.get(page_idx).is_some_and(Option::is_some);
+            if own_ready {
+                if h.pages.is_empty() {
+                    return Some(finish_view_slot(h, k, None));
+                }
+                if let Some(&first) = h.pages.get(page_idx) {
+                    if first != UNMAPPED {
+                        return Some(finish_view_slot(h, k, Some((first, (k / PAGE_SLOTS) * PAGE_SLOTS))));
+                    }
+                }
+            }
+        } else if h.pages.is_empty() {
+            return Some(Slot {
+                generation: h.generation,
+                at: h.shadow + (k * SAMPLER_SLOT) as usize,
+                index: sampler_unmapped_index(false, k),
+                pc_srv: h.pc_cpu + (k as u64) * (h.inc as u64),
+                pc_uav: h.own_cmp_cpu(k),
+                pc_gpu_uav: 0,
+                sampler: true,
+                shared_srv: 0,
+                k,
+                remaining: h.n - k,
+            });
+        } else if let Some(&first) = h.pages.get((k / SAMPLER_PAGE_SLOTS) as usize) {
+            if first != UNMAPPED {
+                let k0 = (k / SAMPLER_PAGE_SLOTS) * SAMPLER_PAGE_SLOTS;
+                let shared = {
+                    let g = GLOBAL_SAMPLER.lock().unwrap();
+                    g.as_ref().map(|g| {
+                        let i = first + (k - k0);
+                        (i, g.cpu + i as u64 * g.inc as u64)
+                    })
+                };
+                let (index, shared_srv) = shared.unwrap_or_else(|| (sampler_unmapped_index(true, k), 0));
+                return Some(Slot {
+                    generation: h.generation,
+                    at: h.shadow + (k * SAMPLER_SLOT) as usize,
+                    index,
+                    pc_srv: h.pc_cpu + (k as u64) * (h.inc as u64),
+                    pc_uav: h.own_cmp_cpu(k),
+                    pc_gpu_uav: 0,
+                    sampler: true,
+                    shared_srv,
+                    k,
+                    remaining: h.n - k,
+                });
+            }
+        }
+    }
+    let mut heaps = HEAPS.write().unwrap();
     let mut idx = find(&heaps)?;
     // (pages are made with no lock held; another thread may take them all before this one is back)
     loop {
@@ -684,7 +743,7 @@ pub fn slot(cpu: u64) -> Option<Slot> {
         }
         drop(heaps);
         cpu_pages::refill();
-        heaps = HEAPS.lock().unwrap();
+        heaps = HEAPS.write().unwrap();
         idx = find(&heaps)?;
     }
     let k = ((cpu - heaps[idx].shadow as u64) / heaps[idx].slot_bytes() as u64) as u32;
@@ -723,7 +782,7 @@ pub fn slot(cpu: u64) -> Option<Slot> {
             let generation = heaps[idx].generation;
             drop(heaps);
             let drained = drain_global_retired_since(drain_seq);
-            heaps = HEAPS.lock().unwrap();
+            heaps = HEAPS.write().unwrap();
             let i = find(&heaps)?;
             // (another heap is there now: `k` is not its slot, and it may be a sampler heap)
             if heaps[i].generation != generation {
