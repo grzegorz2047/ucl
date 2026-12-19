@@ -37,6 +37,7 @@ struct State {
 
 struct Shared {
     state: Mutex<State>,
+    published_gen: AtomicU64,
     start: Condvar,
     done: Condvar,
     next: AtomicUsize,
@@ -55,10 +56,40 @@ struct Pool {
 // The shared workers help one caller at a time.
 static ONE: Mutex<()> = Mutex::new(());
 
+const MAX_COPY_POOL_SPIN_US: u64 = 2_000;
+
+fn parse_copy_pool_spin_us(raw: Option<&str>) -> u64 {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return 0;
+    };
+    match s.parse::<u64>() {
+        Ok(us) => us.min(MAX_COPY_POOL_SPIN_US),
+        Err(_) => 0,
+    }
+}
+
+fn copy_pool_spin_duration() -> Duration {
+    static DUR: OnceLock<Duration> = OnceLock::new();
+    *DUR.get_or_init(|| {
+        let raw = std::env::var("UCL_COPY_POOL_SPIN_US").ok();
+        Duration::from_micros(parse_copy_pool_spin_us(raw.as_deref()))
+    })
+}
+
 fn worker(s: Arc<Shared>) {
     crate::hle::thread_priority::boost_xcl_frame_thread("ucl-copy");
+    let spin_dur = copy_pool_spin_duration();
     let mut seen = 0u64;
     loop {
+        if !spin_dur.is_zero() && seen > 0 && s.published_gen.load(Ordering::Acquire) == seen {
+            let spin_start = Instant::now();
+            while s.published_gen.load(Ordering::Acquire) == seen {
+                if spin_start.elapsed() >= spin_dur {
+                    break;
+                }
+                std::hint::spin_loop();
+            }
+        }
         let (f, items, start) = {
             let mut st = s.state.lock().unwrap_or_else(|e| e.into_inner());
             while st.gen == seen || st.job.is_none() {
@@ -123,6 +154,7 @@ fn pool() -> Option<&'static Pool> {
         }
         let shared = Arc::new(Shared {
             state: Mutex::new(State { gen: 0, job: None, running: 0 }),
+            published_gen: AtomicU64::new(0),
             start: Condvar::new(),
             done: Condvar::new(),
             next: AtomicUsize::new(0),
@@ -168,6 +200,7 @@ pub(super) fn run(items: usize, f: &(dyn Fn(usize) + Sync)) -> Shares {
         p.shared.panicked.store(false, Ordering::Relaxed);
         st.gen += 1;
         st.job = Some(Job { f: erased, items, start: Instant::now() });
+        p.shared.published_gen.store(st.gen, Ordering::Release);
     }
     p.shared.start.notify_all();
     let mut by_caller = 0;

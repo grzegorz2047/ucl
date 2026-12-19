@@ -92,3 +92,13 @@ fn default_copy_threads_scales_safely_with_core_count() {
     assert_eq!(default_copy_threads_for(false, 16), 6);
     assert_eq!(default_copy_threads_for(false, 32), 6);
 }
+
+#[test]
+fn parse_copy_pool_spin_us_defaults_zero_and_clamps() {
+    assert_eq!(parse_copy_pool_spin_us(None), 0);
+    assert_eq!(parse_copy_pool_spin_us(Some("")), 0);
+    assert_eq!(parse_copy_pool_spin_us(Some("0")), 0);
+    assert_eq!(parse_copy_pool_spin_us(Some("bad")), 0);
+    assert_eq!(parse_copy_pool_spin_us(Some("250")), 250);
+    assert_eq!(parse_copy_pool_spin_us(Some("99999")), MAX_COPY_POOL_SPIN_US);
+}
