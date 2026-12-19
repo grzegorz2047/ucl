@@ -253,9 +253,22 @@ fn resolved_driver_blob_ram_limit(limit: usize) -> usize {
 
 const DRIVER_BLOB_IDLE_MS: u64 = 30_000;
 
+pub(super) fn parse_driver_blob_reclaim(env: Option<&str>, under_wine: bool) -> bool {
+    match env.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") => false,
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on") => true,
+        _ => under_wine,
+    }
+}
+
 fn driver_blob_reclaim_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("UCL_DRIVER_BLOBS_RECLAIM").as_deref() == Ok("1"))
+    *ON.get_or_init(|| {
+        parse_driver_blob_reclaim(
+            std::env::var("UCL_DRIVER_BLOBS_RECLAIM").ok().as_deref(),
+            crate::util::under_wine(),
+        )
+    })
 }
 
 fn driver_blob_pressure() -> bool {

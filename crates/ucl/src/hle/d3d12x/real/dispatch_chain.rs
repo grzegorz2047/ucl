@@ -2032,12 +2032,44 @@ pub(in crate::hle::d3d12x) fn list_follows(from: usize, to: usize) {
     }
 }
 
-/// The scratch of all recordings alive together, `UCL_SPLIT_SCRATCH_TOTAL_MB` (384). A recording
-/// keeps its scratch until its allocator is reset, and a title that records ahead of the GPU has
-/// many: with a bound on one dispatch alone a retail title's world took 1.2 GB and went on growing.
+const SCRATCH_TOTAL_DEFAULT_BYTES: u64 = 384 << 20;
+/// Tighter default total split-scratch ceiling on <= 16 GiB native Windows hosts
+/// (covers 15.73-16 GiB systems, keeping room for 2 shared 64 MiB scratch buffers + headroom).
+const SCRATCH_TOTAL_TIGHT_RAM_BYTES: u64 = 192 << 20;
+const SCRATCH_TOTAL_TIGHT_RAM_THRESHOLD: u64 = 17 << 30;
+/// Tighter default total split-scratch ceiling on unified-memory Wine hosts.
+const SCRATCH_TOTAL_WINE_BYTES: u64 = 128 << 20;
+
+pub(super) fn resolve_scratch_total_bytes(
+    env: Option<&str>,
+    under_wine: bool,
+    total_phys: Option<u64>,
+) -> u64 {
+    if let Some(mb) = env.and_then(|v| v.trim().parse::<u64>().ok()).filter(|&m| m > 0) {
+        return mb.min(4096) << 20;
+    }
+    if under_wine {
+        return SCRATCH_TOTAL_WINE_BYTES;
+    }
+    if total_phys.is_some_and(|ram| ram > 0 && ram <= SCRATCH_TOTAL_TIGHT_RAM_THRESHOLD) {
+        return SCRATCH_TOTAL_TIGHT_RAM_BYTES;
+    }
+    SCRATCH_TOTAL_DEFAULT_BYTES
+}
+
+/// The scratch of all recordings alive together, `UCL_SPLIT_SCRATCH_TOTAL_MB` (384 MiB on >16 GiB
+/// Windows, 192 MiB on <=16 GiB Windows, 128 MiB under Wine). A recording keeps its scratch until
+/// its allocator is reset, and a title that records ahead of the GPU has many: with a bound on one
+/// dispatch alone a retail title's world took 1.2 GB and went on growing.
 fn scratch_total() -> u64 {
     static B: OnceLock<u64> = OnceLock::new();
-    *B.get_or_init(|| std::env::var("UCL_SPLIT_SCRATCH_TOTAL_MB").ok().and_then(|v| v.trim().parse().ok()).filter(|&m| m > 0).unwrap_or(384u64) << 20)
+    *B.get_or_init(|| {
+        resolve_scratch_total_bytes(
+            std::env::var("UCL_SPLIT_SCRATCH_TOTAL_MB").ok().as_deref(),
+            crate::util::under_wine(),
+            crate::ram_budget::total_physical(),
+        )
+    })
 }
 
 /// A recording gets at least this much (or one group's worth) however much the others hold.

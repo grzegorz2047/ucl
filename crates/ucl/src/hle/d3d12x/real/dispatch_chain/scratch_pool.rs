@@ -72,6 +72,22 @@ fn effective_free_idle_age(hard_pressure: bool) -> Duration {
     }
 }
 
+pub(super) fn scratch_pool_pressured(
+    hard_reclaim: bool,
+    host_phys_low: bool,
+    dmem: crate::hle::d3d12x::governor::Level,
+) -> bool {
+    hard_reclaim || host_phys_low || dmem >= crate::hle::d3d12x::governor::Level::Soft
+}
+
+fn scratch_pool_pressure_active() -> bool {
+    scratch_pool_pressured(
+        vram::hard_reclaim_active(),
+        vram::host_phys_low(),
+        crate::hle::d3d12x::governor::level(),
+    )
+}
+
 /// List types eligible for Tier 1 shared scratch (`DIRECT` and `COMPUTE` are tracked separately).
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) enum ShareListType {
@@ -1344,7 +1360,7 @@ fn recycle_arcs_into_pools(
     dedup_arcs(&mut scratches);
     dedup_arcs(&mut commands);
     let now = Instant::now();
-    let idle_age = effective_free_idle_age(vram::hard_reclaim_active());
+    let idle_age = effective_free_idle_age(scratch_pool_pressure_active());
     let mut gone_scratch = Vec::new();
     let mut keep_scratch_arcs = Vec::new();
     if !scratches.is_empty() {
@@ -1424,7 +1440,7 @@ pub(super) fn reclaim_fenced() -> usize {
 }
 
 fn take_free_scratch(dev: usize, min: u64, max: u64) -> Option<Scratch> {
-    let idle_age = effective_free_idle_age(vram::hard_reclaim_active());
+    let idle_age = effective_free_idle_age(scratch_pool_pressure_active());
     let (gone, picked) = {
         let mut free = FREE_SCRATCH.lock().unwrap();
         let gone = free.take_idle(Instant::now(), idle_age);
@@ -1436,7 +1452,7 @@ fn take_free_scratch(dev: usize, min: u64, max: u64) -> Option<Scratch> {
 }
 
 fn take_largest_free_scratch(dev: usize, min: u64) -> Option<Scratch> {
-    let idle_age = effective_free_idle_age(vram::hard_reclaim_active());
+    let idle_age = effective_free_idle_age(scratch_pool_pressure_active());
     let (gone, picked) = {
         let mut free = FREE_SCRATCH.lock().unwrap();
         let gone = free.take_idle(Instant::now(), idle_age);
@@ -1464,7 +1480,7 @@ fn evict_free_scratch_room(need_bytes: u64) {
 }
 
 fn take_free_commands(dev: usize, min: u64) -> Option<CommandStorage> {
-    let idle_age = effective_free_idle_age(vram::hard_reclaim_active());
+    let idle_age = effective_free_idle_age(scratch_pool_pressure_active());
     let (gone, picked) = {
         let mut free = FREE_COMMANDS.lock().unwrap();
         let gone = free.take_idle(Instant::now(), idle_age);

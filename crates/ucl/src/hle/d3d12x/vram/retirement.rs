@@ -2319,8 +2319,8 @@ unsafe fn reclaim_under_pressure_scoped_with_cause_from(
             } else {
                 (0, 0, 0)
             };
-            let (two_pass_freed, split_scratch_freed) = if scope.local && !soft_check_expired() {
-                let two_pass = if cause == ReclaimCause::SoftBudget {
+            let (two_pass_freed, split_scratch_freed) = if (scope.local || scope.host_ram) && !soft_check_expired() {
+                let two_pass = if !scope.local || cause == ReclaimCause::SoftBudget {
                     0
                 } else {
                     super::super::bind::drain_free_res()
