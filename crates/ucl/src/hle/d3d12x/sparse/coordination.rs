@@ -1637,7 +1637,7 @@ impl SparseCoordination {
         Some(Self {
             batches: SparseBatches::with_fence(state_generation, fence_allocation)?,
             waits: ForegroundWaits::new(state_generation, fence_allocation)?,
-            reservations: UploadReservations::new(state_generation, UPLOAD_SLOTS, STAGING, RING_ALIGN),
+            reservations: UploadReservations::new(state_generation, UPLOAD_SLOTS, staging_bytes(), RING_ALIGN),
         })
     }
 

@@ -2293,6 +2293,11 @@ pub(in crate::hle::d3d12x) fn note_same_batch_uav_srv_conflict(primary_raw: usiz
 /// Maximum idle `(ID3D12CommandAllocator, ID3D12GraphicsCommandList)` pairs kept per
 /// `(device, queue_type)` bucket in [`FIXUP_POOL`].
 const FIXUP_POOL_CAP_PER_BUCKET: usize = 8;
+const WINE_FIXUP_POOL_CAP_PER_BUCKET: usize = 2;
+
+const fn fixup_pool_cap_for(under_wine: bool) -> usize {
+    if under_wine { WINE_FIXUP_POOL_CAP_PER_BUCKET } else { FIXUP_POOL_CAP_PER_BUCKET }
+}
 
 struct PooledFixup {
     dev_raw: usize,
@@ -2331,7 +2336,7 @@ impl FixupPoolState {
                     .iter()
                     .filter(|f| f.dev_raw == done.dev_raw && f.queue_type == done.queue_type)
                     .count();
-                if bucket_count < FIXUP_POOL_CAP_PER_BUCKET {
+                if bucket_count < fixup_pool_cap_for(crate::util::under_wine()) {
                     self.free.push(PooledFixup {
                         dev_raw: done.dev_raw,
                         queue_type: done.queue_type,
@@ -4049,5 +4054,13 @@ mod tests {
             drop(tr_b);
         }
         assert_eq!(h4.refs(), 1);
+    }
+
+    #[test]
+    fn fixup_pool_cap_tightens_under_wine() {
+        assert_eq!(fixup_pool_cap_for(false), FIXUP_POOL_CAP_PER_BUCKET);
+        assert_eq!(fixup_pool_cap_for(false), 8);
+        assert_eq!(fixup_pool_cap_for(true), WINE_FIXUP_POOL_CAP_PER_BUCKET);
+        assert_eq!(fixup_pool_cap_for(true), 2);
     }
 }
