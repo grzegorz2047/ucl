@@ -3,6 +3,7 @@ use super::*;
 
 pub(super) mod view_at;
 mod uav_delta;
+mod native_srv;
 pub(in crate::hle::d3d12x) use uav_delta::trace_buffer_uav_clear;
 
 const TRACKED_SLOT_CAP: usize = super::super::console_heap::GLOBAL_MAX as usize / 2;
@@ -822,6 +823,7 @@ pub(super) unsafe extern "system" fn dev_create_cbv_x(this: *mut c_void, desc: *
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailViewDescriptor);
     let _t = crate::hle::api_cost::time_if(super::super::write_watch_stats::deep(), crate::hle::api_cost::Call::ViewDescriptor);
     let Some(slot) = super::super::console_heap::slot(cpu).filter(|s| !s.sampler) else {
+        native_srv::note_cbv(desc.as_ref());
         if super::super::va_checks::on() {
             if let Some(d) = desc.as_ref() {
                 if d.BufferLocation != 0
@@ -1920,7 +1922,10 @@ unsafe fn dev_create_srv_inner(
             None
         };
         let desc = mip_clamped.as_ref().map_or(desc, |v| v as *const _);
-        return f(this, pc_res, desc, cpu);
+        // A guest may receive native handles when its heap cannot be registered in UMA.
+        // Adjust only that path. The ordinary console-slot V# must stay title-relative.
+        let pc = native_srv::native(desc.as_ref(), rdesc_init.as_ref(), res as usize, pc_res as usize, cpu);
+        return f(this, pc_res, pc.as_ref().map_or(desc, |p| p as *const _), cpu);
     };
     // Non-shared console slots cannot be tracked/rewritten via `GLOBAL`; pin view-at resources
     // and materialize deferred textures upfront.

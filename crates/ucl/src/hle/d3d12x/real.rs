@@ -1719,6 +1719,9 @@ unsafe fn class_for_info(obj: *mut c_void, orig: usize, kind: Kind) -> ResolvedC
             v[1 + newer] = super::guard::make_layout_split(super::guard::LayoutTargets { older: v[1 + newer], newer: f, pc, newer_layout: &QUEUE_SHIFTED });
         }
     }
+    if kind == Kind::Resource {
+        title_width::install(iface, &mut v);
+    }
     // UCL_D3D12_TRACE: every public method called from console code is logged
     if std::env::var_os("UCL_D3D12_TRACE").is_some() {
         for i in 0..public {
@@ -2022,6 +2025,7 @@ pub(super) use placement::place_at_title_address;
 pub(super) use placement::{insert_uma_buffer, set_test_buffer_delta, set_test_console_buffer};
 
 mod resource_calls;
+mod title_width;
 use resource_calls::*;
 pub(super) use resource_calls::{CommittedOwner, claim_committed_default, committed_default_bytes_for, committed_default_bytes_of, live_pc_buffer_room, live_pc_buffer_room_in_mirror, live_pc_buffer_room_in_uma, note_mirror_va_range, note_title_address, resource_ending, title_address};
 #[cfg(test)]
