@@ -234,11 +234,82 @@ fn selected_records(inputs: &[Input], keys: Vec<u64>) -> Result<Vec<(u64, usize,
     Ok(keys.into_iter().zip(locations).map(|(key, (input, index))| (key, input, index)).collect())
 }
 
+// An optional hint for the existing tail only. The caller has already checked
+// the manifest, selected concrete source records and handled missing shaders.
+// Never admit a new program, change a record location or alter the graphics list.
+fn prioritize_submits(rows: &mut [(u64, usize, usize)], hint: Option<&str>) -> usize {
+    const CAP: usize = 8;
+    let Some(value) = hint else { return 0 };
+    if value.is_empty() || value.len() > CAP * 17 - 1 {
+        return 0;
+    }
+    let mut keys = [0u64; CAP];
+    for (n, field) in value.split(',').enumerate() {
+        if n == CAP || field.len() != 16 || !field.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return 0;
+        }
+        let Ok(key) = u64::from_str_radix(field, 16) else { return 0 };
+        if key == 0 || keys[..n].contains(&key) {
+            return 0;
+        }
+        keys[n] = key;
+    }
+    // Rotate only the affected prefix. Up to eight scans, no auxiliary work list.
+    let mut count = 0;
+    for key in keys.into_iter().take_while(|&key| key != 0) {
+        if let Some(i) = rows[count..].iter().position(|row| row.0 == key) {
+            rows[count..=count + i].rotate_right(1);
+            count += 1;
+        }
+    }
+    count
+}
+
+#[cfg(all(test, feature = "t-core-host"))]
+mod submit_first {
+    use super::*;
+    #[test]
+    fn stable_with_gaps_and_missing_sources() {
+        let mut rows = [(1, 2, 4), (2, 3, 0), (3, 1, 1), (4, 0, 9), (5, 6, 8)];
+        let order = Some("0000000000000004,000000000000000A,0000000000000002");
+        assert_eq!(prioritize_submits(&mut rows, order), 2);
+        let expected = [(4, 0, 9), (2, 3, 0), (1, 2, 4), (3, 1, 1), (5, 6, 8)];
+        assert_eq!(rows, expected);
+        assert_eq!(prioritize_submits(&mut rows, order), 2);
+        assert_eq!(rows, expected);
+        assert_eq!(prioritize_submits(&mut [], order), 0);
+    }
+    #[test]
+    fn invalid_order_is_atomic() {
+        let first = "0000000000000002";
+        for bad in ["", "2", "0000000000000000", first, "000000000000000X", " 000000000000001"] {
+            let mut rows = [(1, 0, 0), (2, 0, 1)];
+            assert_eq!(prioritize_submits(&mut rows, Some(&format!("{first},{bad}"))), 0);
+            assert_eq!(rows, [(1, 0, 0), (2, 0, 1)]);
+        }
+        let mut rows = [(1, 0, 0), (2, 0, 1)];
+        assert_eq!(prioritize_submits(&mut rows, None), 0);
+        let long = (1..=9).rev().map(|n| format!("{n:016x}")).collect::<Vec<_>>().join(",");
+        assert_eq!(prioritize_submits(&mut rows, Some(&long)), 0);
+        assert_eq!(rows, [(1, 0, 0), (2, 0, 1)]);
+    }
+    #[test]
+    fn full_window_and_maximum_number_of_hints() {
+        let mut rows: Vec<_> = (1..=4096).map(|k| (k as u64, k % 7, k)).collect();
+        let mut expected = rows.clone();
+        let order = (4089..=4096).rev().map(|n| format!("{n:016x}")).collect::<Vec<_>>().join(",");
+        expected[4088..].reverse();
+        expected.rotate_right(8);
+        assert_eq!(prioritize_submits(&mut rows, Some(&order)), 8);
+        assert_eq!(rows, expected);
+    }
+}
+
 pub(super) fn prepare_launch(
     inputs: &mut [Input], keys: Vec<u64>, graphics: &[u64], options: &LaunchOptions, windows: u32,
     adapter: &str, progress: &super::LaunchPreparation, began: Instant, timing: &mut HistoryTiming,
 ) -> Result<(), String> {
-    let (selected, missing) = if options.cutoff == HistoryCutoff::Tail {
+    let (mut selected, missing) = if options.cutoff == HistoryCutoff::Tail {
         compact_pack::tail_records(inputs, &keys, graphics, || {
             progress.cancel.load(Ordering::Relaxed) || began.elapsed() >= options.budget
         })
@@ -253,12 +324,26 @@ pub(super) fn prepare_launch(
         );
     }
     if selected.is_empty() { return Ok(()) }
+    let mut priorities = 0;
+    if options.cutoff == HistoryCutoff::Tail {
+        if let Ok(order) = std::env::var("UCL_PREPARE_HISTORY_SUBMIT_ORDER") {
+            priorities = prioritize_submits(&mut selected, Some(&order));
+            crate::xlog_info!("History preparation: prioritized {priorities} of {} compute records from submit waits", selected.len());
+        }
+    }
     let mut pipelines = Pipelines::for_adapter(adapter)?;
     pipelines.warm_blobs = super::warm_blobs::Verified::for_device(&pipelines.dev);
     let indirect = crate::hle::d3d12x::real::earlier_indirect_split_records();
-    for (key, input, index) in selected.iter().copied() {
+    let counters = |p: &Pipelines| [
+        p.verified.load(Ordering::Relaxed), p.reused.load(Ordering::Relaxed),
+        p.created.load(Ordering::Relaxed), p.capped.load(Ordering::Relaxed),
+    ];
+    for (ordinal, (key, input, index)) in selected.iter().copied().enumerate() {
         if progress.cancel.load(Ordering::Relaxed) { return Err("Pipeline preparation cancelled".into()) }
         if began.elapsed() >= options.budget {
+            if ordinal < priorities {
+                crate::xlog_info!("History preparation: budget ended before submit priority {key:016x}, {ordinal}/{priorities} processed");
+            }
             crate::xlog_info!(
                 "History preparation: time budget ended after {} of {} compute pipelines",
                 progress.done.load(Ordering::Relaxed), selected.len()
@@ -270,10 +355,20 @@ pub(super) fn prepare_launch(
         if shaders_key(std::slice::from_ref(&blob)) != key {
             return Err(format!("record for {key:016x} changed during preparation"));
         }
+        let before = (ordinal < priorities).then(|| counters(&pipelines));
         let started = Instant::now();
         let prewarm_indirect = super::used_indirect_split(&blob, &indirect);
         pipelines.prepare_compute(&blob, windows, prewarm_indirect).map_err(|e| format!("compute {key:016x}: {e}"))?;
-        timing.record("compute", key, started.elapsed());
+        let took = started.elapsed();
+        timing.record("compute", key, took);
+        if let Some(first) = before {
+            let last = counters(&pipelines);
+            crate::xlog_info!(
+                "History preparation: submit priority {}/{priorities} key={key:016x} elapsed_ms={} verified={} reused={} created={} capped={}",
+                ordinal + 1, took.as_millis(), last[0] - first[0], last[1] - first[1],
+                last[2] - first[2], last[3] - first[3]
+            );
+        }
         progress.done.fetch_add(1, Ordering::Relaxed);
     }
     if let Some(book) = &pipelines.warm_blobs { book.save(); }
