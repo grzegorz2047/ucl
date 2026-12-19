@@ -2547,12 +2547,30 @@ const RB_POOL_TRIM_COOLDOWN: std::time::Duration = std::time::Duration::from_sec
 
 static LAST_RB_POOL_TRIM: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 
+pub(super) fn should_trim_rb_pool(
+    hard_total: bool,
+    host_phys_low: bool,
+    non_local_low: bool,
+    dmem: super::super::governor::Level,
+) -> bool {
+    hard_total
+        || host_phys_low
+        || non_local_low
+        || dmem >= super::super::governor::Level::Soft
+}
+
 /// Proactively drain idle `ReadbackQueue::rb_pool` staging buffers when combined OS residency is
-/// under hard pressure OR host available physical RAM drops below `HOST_PHYS_LOW_BYTES`, subject
-/// to `RB_POOL_TRIM_COOLDOWN`. Safe to call from any thread: never acquires `STATE` and drops COM
+/// under hard pressure, host available physical RAM drops below `HOST_PHYS_LOW_BYTES`, non-local
+/// headroom is low, or the direct-memory governor reaches `Soft` or higher, subject to
+/// `RB_POOL_TRIM_COOLDOWN`. Safe to call from any thread: never acquires `STATE` and drops COM
 /// handles strictly outside `ReadbackQueue`.
 pub(crate) fn trim_readback_pool_under_pressure() -> u64 {
-    if !super::super::vram::hard_total_pressure_active() && !super::super::vram::host_phys_low() {
+    if !should_trim_rb_pool(
+        super::super::vram::hard_total_pressure_active(),
+        super::super::vram::host_phys_low(),
+        super::super::vram::non_local_headroom_low(),
+        super::super::governor::level(),
+    ) {
         return 0;
     }
     let now = std::time::Instant::now();

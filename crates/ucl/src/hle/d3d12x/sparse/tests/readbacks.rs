@@ -1186,3 +1186,16 @@ fn readback_now_preserves_gpu_written_clean_gap_and_skips_unchanged_rewrites() {
         assert_eq!(count2, 0, "unchanged readback must NOT dirty MEM_WRITE_WATCH page");
     }
 }
+
+#[test]
+fn rb_pool_trim_responds_to_non_local_and_dmem_pressure() {
+    use crate::hle::d3d12x::governor::Level;
+    use crate::hle::d3d12x::sparse::readbacks::should_trim_rb_pool;
+    assert!(!should_trim_rb_pool(false, false, false, Level::Green));
+    assert!(should_trim_rb_pool(true, false, false, Level::Green));
+    assert!(should_trim_rb_pool(false, true, false, Level::Green));
+    assert!(should_trim_rb_pool(false, false, true, Level::Green));
+    assert!(should_trim_rb_pool(false, false, false, Level::Soft));
+    assert!(should_trim_rb_pool(false, false, false, Level::Hard));
+    assert!(should_trim_rb_pool(false, false, false, Level::Critical));
+}

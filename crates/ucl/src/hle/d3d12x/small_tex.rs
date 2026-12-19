@@ -30,13 +30,25 @@ const HEAP_BYTES: u64 = 4 << 20;
 pub(in crate::hle::d3d12x) const TIGHT_VRAM_HEAP_BYTES: u64 = 2 << 20;
 const UNITS: usize = (HEAP_BYTES / UNIT) as usize;
 
-/// Choose `small_tex` heap granularity: 2 MiB (512 x 4 KiB units) on `<= 6 GiB` GPUs to reduce
-/// fragmentation and idle slack, and 4 MiB (1024 units) otherwise.
-pub(in crate::hle::d3d12x) const fn heap_bytes_for_vram(adapter_vram_bytes: Option<u64>) -> u64 {
+/// Choose `small_tex` heap granularity: 2 MiB (512 x 4 KiB units) on unified-memory Wine hosts
+/// or `<= 6 GiB` GPUs to cut fragmentation and idle slack in half, and 4 MiB (1024 units)
+/// otherwise.
+pub(in crate::hle::d3d12x) const fn heap_bytes_for_host(
+    adapter_vram_bytes: Option<u64>,
+    under_wine: bool,
+) -> u64 {
+    if under_wine {
+        return TIGHT_VRAM_HEAP_BYTES;
+    }
     match adapter_vram_bytes {
         Some(b) if b > 0 && b <= SMALL_TEX_TIGHT_VRAM_BYTES => TIGHT_VRAM_HEAP_BYTES,
         _ => HEAP_BYTES,
     }
+}
+
+/// Choose `small_tex` heap granularity for native Windows by dedicated VRAM size.
+pub(in crate::hle::d3d12x) const fn heap_bytes_for_vram(adapter_vram_bytes: Option<u64>) -> u64 {
+    heap_bytes_for_host(adapter_vram_bytes, false)
 }
 
 /// DXGI local budget / VRAM threshold below which 4 KiB small-texture packing defaults on (9 GiB).
@@ -590,7 +602,7 @@ pub(super) unsafe fn place(this: *mut c_void, desc: &D3D12_RESOURCE_DESC, state:
     let mut small = *desc;
     small.Alignment = UNIT;
     let adapter_vram = cached_adapter_vram_bytes(dev);
-    let heap_bytes = heap_bytes_for_vram(adapter_vram);
+    let heap_bytes = heap_bytes_for_host(adapter_vram, crate::util::under_wine());
     let l1_hd = D3D12_HEAP_DESC {
         SizeInBytes: heap_bytes,
         Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
