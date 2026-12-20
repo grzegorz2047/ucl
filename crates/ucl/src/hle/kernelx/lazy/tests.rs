@@ -887,3 +887,17 @@ fn error_reclaim_loop_enforces_wall_cap_after_large_state_wait_credit() {
     std::thread::sleep(Duration::from_millis(450));
     assert!(loop_lim.remaining().is_none(), "loop must expire once 400 ms wall cap elapses");
 }
+
+#[test]
+fn large_lazy_sample_is_bounded_and_checks_switch_only_after_threshold() {
+    let count = AtomicU64::new(0);
+    assert_eq!(LARGE_PAGES, 128);
+    assert!(!take_large_sample(&count, LARGE_PAGES - 1, || panic!("consulted switch")));
+    assert!(!take_large_sample(&count, LARGE_PAGES, || false));
+    assert_eq!(count.load(Ordering::Relaxed), 0);
+    for _ in 0..LARGE_LOG_LIMIT {
+        assert!(take_large_sample(&count, LARGE_PAGES, || true));
+    }
+    assert!(!take_large_sample(&count, 4136, || true));
+    assert_eq!(count.load(Ordering::Relaxed), LARGE_LOG_LIMIT);
+}

@@ -1064,10 +1064,42 @@ unsafe fn commit_run(start: usize, len: usize) -> Option<usize> {
     commit_run_marking(start, len, |_| {}).err().map(|(page, _)| page)
 }
 
+// A coalescing milestone sums unrelated calls. Record each large successful
+// request separately after all LAZY locks and retries, without recording VAs.
+const LARGE_PAGES: u64 = (8 << 20) / PAGE as u64;
+const LARGE_LOG_LIMIT: u64 = 64;
+
+fn take_large_sample(counter: &AtomicU64, pages: u64, enabled: impl FnOnce() -> bool) -> bool {
+    pages >= LARGE_PAGES
+        && enabled()
+        && counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+            (v < LARGE_LOG_LIMIT).then(|| v + 1)
+        }).is_ok()
+}
+
+#[cold]
+#[track_caller]
+fn note_large_commit(len: usize, phys_too: bool, pages: u64, sparse: u64, runs: u64) {
+    static EMITTED: AtomicU64 = AtomicU64::new(0);
+    if !take_large_sample(&EMITTED, pages, crate::ram_telemetry::enabled) {
+        return;
+    }
+    let caller = std::panic::Location::caller();
+    let file = caller.file().rsplit(['/', '\\']).next().unwrap_or("?");
+    let line = caller.line();
+    let op = if phys_too { "ensure" } else { "ensure_sparse" };
+    let committed = pages * PAGE as u64;
+    let phys = pages - sparse;
+    crate::xlog_info!(
+        "kernelx::lazy: large_commit caller={file}:{line} op={op} requested_bytes={len} committed_bytes={committed} sparse_pages={sparse} phys_pages={phys} runs={runs}"
+    );
+}
+
 /// The lazy pages of `[p, p + len)` committed – memory a kernel call or UCL writes.
 /// Contiguous lazy pages are committed in one `VirtualAlloc(MEM_COMMIT)` per run rather than
 /// one per 64 KiB page to avoid fragmenting host VM/direct-memory map entries during streaming.
 /// A page that cannot be committed ends the process (see the module's notes).
+#[track_caller]
 pub fn ensure(p: usize, len: usize) {
     ensure_in(p, len, true);
 }
@@ -1075,6 +1107,7 @@ pub fn ensure(p: usize, len: usize) {
 /// `ensure` for the sparse pages only: for the writes and the title's commits and protections
 /// that only memory of `alloc_lazy` has to be committed for (the physical pages are left as they
 /// always were there).
+#[track_caller]
 pub(crate) fn ensure_sparse(p: usize, len: usize) {
     if SPARSE_USED.load(Ordering::Acquire) {
         ensure_in(p, len, false);
@@ -1089,6 +1122,7 @@ unsafe fn commit_range_locked(
     end: usize,
     phys_too: bool,
     pages_count: &mut u64,
+    sparse_count: &mut u64,
     runs_count: &mut u64,
     ballast_pages: &mut usize,
     count_for_ballast: bool,
@@ -1153,6 +1187,7 @@ unsafe fn commit_range_locked(
         }
     }
     if sparse_done > 0 {
+        *sparse_count += sparse_done;
         SPARSE_ENSURED.fetch_add(sparse_done, Ordering::Relaxed);
     }
     match err_out {
@@ -1161,6 +1196,7 @@ unsafe fn commit_range_locked(
     }
 }
 
+#[track_caller]
 fn ensure_in(p: usize, len: usize, phys_too: bool) {
     if len == 0 {
         return;
@@ -1176,6 +1212,7 @@ fn ensure_in(p: usize, len: usize, phys_too: bool) {
         }
     }
     let mut pages_count = 0u64;
+    let mut sparse_count = 0u64;
     let mut runs_count = 0u64;
     let mut ballast_pages = 0usize;
     let mut deadline: Option<Instant> = None;
@@ -1191,6 +1228,7 @@ fn ensure_in(p: usize, len: usize, phys_too: bool) {
                     end,
                     phys_too,
                     &mut pages_count,
+                    &mut sparse_count,
                     &mut runs_count,
                     &mut ballast_pages,
                     false,
@@ -1220,6 +1258,7 @@ fn ensure_in(p: usize, len: usize, phys_too: bool) {
                     end,
                     phys_too,
                     &mut pages_count,
+                    &mut sparse_count,
                     &mut runs_count,
                     &mut ballast_pages,
                     count_for_ballast,
@@ -1237,6 +1276,9 @@ fn ensure_in(p: usize, len: usize, phys_too: bool) {
         }
     }
 
+    if pages_count >= LARGE_PAGES {
+        note_large_commit(len, phys_too, pages_count, sparse_count, runs_count);
+    }
     if pages_count > runs_count {
         static PAGES_TOTAL: AtomicU64 = AtomicU64::new(0);
         static RUNS_TOTAL: AtomicU64 = AtomicU64::new(0);
