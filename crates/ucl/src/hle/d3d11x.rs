@@ -503,6 +503,34 @@ unsafe fn writable_cpu_bytes(p: *const c_void) -> usize {
     (mbi.BaseAddress as usize + mbi.RegionSize).saturating_sub(addr)
 }
 
+// VirtualQuery may walk a large uniform allocation even for a small update.
+// Only use a fresh working-set result for a single resident read/write page.
+// Crossing a page can cross an allocation boundary and truncate the copy.
+unsafe fn resident_rw_page(p: *const c_void, len: usize) -> bool {
+    use windows_sys::Win32::System::Memory::PAGE_READWRITE;
+    use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    const PAGE: usize = 4096;
+    let addr = p as usize;
+    if !(0x10000..0x0000_7FFF_FFFF_0000).contains(&addr)
+        || len == 0 || len > PAGE - addr % PAGE || crate::util::under_wine()
+    {
+        return false;
+    }
+    let mut entry = PSAPI_WORKING_SET_EX_INFORMATION { VirtualAddress: p.cast_mut(), ..Default::default() };
+    let size = std::mem::size_of_val(&entry) as u32;
+    if K32QueryWorkingSetEx(GetCurrentProcess(), ptr::addr_of_mut!(entry).cast(), size) == 0 {
+        return false;
+    }
+    let state = crate::ram_telemetry::win32::parse_ws_ex_flags(entry.VirtualAttributes.Flags);
+    state.valid && state.win32_protection == PAGE_READWRITE
+}
+
+enum UpdateSource<'a> {
+    Immediate(*const c_void),
+    Recorded(&'a [u8]),
+}
+
 /// Mirrors a buffer `UpdateSubresource` write back into a placement buffer's backing CPU VA.
 /// On unified memory, `UpdateSubresource` updates the placement VA in place; mirroring keeps
 /// subsequent placement bind syncs coherent instead of overwriting the GPU buffer with stale data.
@@ -510,10 +538,13 @@ unsafe fn mirror_update_into_placement_buf(
     dst_wrap: *mut c_void,
     dst_sub: u32,
     dst_box: Option<(u32, u32)>,
-    src_data: *const c_void,
-    src_len: usize,
+    source: UpdateSource<'_>,
 ) {
-    if dst_sub != 0 || src_data.is_null() || child_kind_of(dst_wrap) != Some(ChildKind::Resource) {
+    let (src_data, src_len) = match source {
+        UpdateSource::Immediate(p) => (p, usize::MAX),
+        UpdateSource::Recorded(data) => (data.as_ptr().cast(), data.len()),
+    };
+    if dst_sub != 0 || src_data.is_null() || src_len == 0 || child_kind_of(dst_wrap) != Some(ChildKind::Resource) {
         return;
     }
     let child = &*(dst_wrap as *const D3D11ChildObj);
@@ -532,11 +563,16 @@ unsafe fn mirror_update_into_placement_buf(
     if dst_ptr as *const c_void == src_data {
         return;
     }
-    let max_dst = (bw - off).min(writable_cpu_bytes(dst_ptr as *const c_void));
-    let max_src = src_len.min(readable_cpu_bytes(src_data));
-    let copy_len = req_len.min(max_dst).min(max_src);
-    if copy_len > 0 {
-        ptr::copy(src_data as *const u8, dst_ptr, copy_len);
+    let mut len = req_len.min(bw - off).min(src_len);
+    if !resident_rw_page(dst_ptr.cast(), len) {
+        len = len.min(writable_cpu_bytes(dst_ptr.cast()));
+    }
+    // A recorded update owns all of its source bytes for the duration of replay.
+    if len != 0 && matches!(source, UpdateSource::Immediate(_)) && !resident_rw_page(src_data, len) {
+        len = len.min(readable_cpu_bytes(src_data));
+    }
+    if len != 0 {
+        ptr::copy(src_data.cast::<u8>(), dst_ptr, len);
     }
 }
 
@@ -2513,13 +2549,7 @@ unsafe fn replay_recorded_cmds(imm_ctx: *mut c_void, cmds: &[RecCmd], depth: u32
             }
             RecCmd::UpdateSubresource { wrap, dst, dst_sub, has_box, dst_box, data, row_pitch, depth_pitch } => {
                 let box_range = if *has_box { Some((dst_box[0], dst_box[3])) } else { None };
-                mirror_update_into_placement_buf(
-                    wrap.as_ptr(),
-                    *dst_sub,
-                    box_range,
-                    data.as_ptr() as *const c_void,
-                    data.len(),
-                );
+                mirror_update_into_placement_buf(wrap.as_ptr(), *dst_sub, box_range, UpdateSource::Recorded(data));
                 let b_ptr = if *has_box { dst_box.as_ptr() as *const D3D11BoxRaw } else { ptr::null() };
                 let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *const D3D11BoxRaw, *const c_void, u32, u32) =
                     std::mem::transmute(pc_slot(inner, 48));
@@ -5894,7 +5924,7 @@ unsafe extern "system" fn ctx_update_subresource(
     } else {
         None
     };
-    mirror_update_into_placement_buf(dst, dst_sub, box_range, src_data, usize::MAX);
+    mirror_update_into_placement_buf(dst, dst_sub, box_range, UpdateSource::Immediate(src_data));
     let inner = ctx_inner(this);
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *const D3D11BoxRaw, *const c_void, u32, u32) =
         std::mem::transmute(pc_slot(inner, 48));
@@ -9945,6 +9975,62 @@ mod tests {
             assert_eq!(*UPLOADS.lock().unwrap(), [(0, 17, 1024), (1, 42, 512)]);
             child_release(a);
             child_release(b);
+        }
+    }
+
+    #[test]
+    fn placement_update_respects_source_length_and_page_protection() {
+        use windows_sys::Win32::System::Memory::{
+            VirtualAlloc, VirtualFree, VirtualProtect, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE,
+            PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
+        };
+        struct Pages(*mut c_void);
+        impl Drop for Pages {
+            fn drop(&mut self) {
+                unsafe { VirtualFree(self.0, 0, MEM_RELEASE); }
+            }
+        }
+
+        unsafe {
+            let pages = Pages(VirtualAlloc(ptr::null(), 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+            assert!(!pages.0.is_null());
+            let second = pages.0.cast::<u8>().add(4096);
+            let dst = second.sub(4);
+            ptr::write_bytes(dst, 0x11, 8);
+            let mut obj: D3D11ChildObj = std::mem::zeroed();
+            obj.vtbl = child_res_vtbl_v2();
+            obj.kind = ChildKind::Resource as u32;
+            obj.placement_va = dst.cast();
+            obj.placement_size = 8;
+            let wrap = ptr::addr_of_mut!(obj).cast();
+            assert!(!resident_rw_page(dst.cast(), 5));
+
+            mirror_update_into_placement_buf(wrap, 0, Some((1, 4)), UpdateSource::Recorded(&[2, 3]));
+            assert_eq!(ptr::read_unaligned(dst.cast::<[u8; 4]>()), [0x11, 2, 3, 0x11]);
+            mirror_update_into_placement_buf(wrap, 0, Some((1, 4)), UpdateSource::Immediate(dst.cast()));
+            assert_eq!(ptr::read_unaligned(dst.cast::<[u8; 4]>()), [0x11, 0x11, 2, 3]);
+
+            let mut old = 0;
+            for protect in [PAGE_READONLY, PAGE_NOACCESS, PAGE_READWRITE | PAGE_GUARD] {
+                assert_ne!(VirtualProtect(second.cast(), 4096, protect, &mut old), 0);
+                assert!(!resident_rw_page(second.cast(), 1));
+                mirror_update_into_placement_buf(wrap, 0, None, UpdateSource::Recorded(&[9; 8]));
+                mirror_update_into_placement_buf(wrap, 0, Some((4, 8)), UpdateSource::Recorded(&[5; 4]));
+                assert_eq!(ptr::read_unaligned(dst.cast::<[u8; 4]>()), [9; 4]);
+                if protect == PAGE_READONLY {
+                    mirror_update_into_placement_buf(wrap, 0, Some((0, 4)), UpdateSource::Immediate(second.cast()));
+                    assert_eq!(ptr::read_unaligned(dst.cast::<[u8; 4]>()), [0x11; 4]);
+                }
+                // The raw source crosses into the next region. Only its first two bytes are in range.
+                ptr::write_unaligned(dst.cast::<[u8; 4]>(), [1, 2, 3, 4]);
+                mirror_update_into_placement_buf(wrap, 0, Some((0, 4)), UpdateSource::Immediate(dst.add(2).cast()));
+                assert_eq!(ptr::read_unaligned(dst.cast::<[u8; 4]>()), [3, 4, 3, 4]);
+                assert_ne!(VirtualProtect(second.cast(), 4096, PAGE_READWRITE, &mut old), 0);
+                assert_eq!(old, protect);
+                assert_eq!(ptr::read_unaligned(second.cast::<[u8; 4]>()), [0x11; 4]);
+            }
+            mirror_update_into_placement_buf(wrap, 0, None, UpdateSource::Recorded(&[7; 8]));
+            assert_eq!(ptr::read_unaligned(dst.cast::<[u8; 8]>()), [7; 8]);
         }
     }
 
