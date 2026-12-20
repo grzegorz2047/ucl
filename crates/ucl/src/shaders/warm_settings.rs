@@ -21,7 +21,7 @@ fn semantic_pipeline_setting(name: &str) -> bool {
         "UCL_TWO_PASS_FINITE_POS" | "UCL_TWO_PASS_NO_VIEW_INSTANCING" |
         "UCL_TWO_PASS_MESH_PRECLEAR_NAN" | "UCL_TWO_PASS_TRIVIAL_PS" | "UCL_UNIFORM_MEM_HANDLES" | "UCL_WAVE64_SPIN" |
         "UCL_WAVE_UNIFORM_HANDLES" | "UCL_WT" |
-        "UCL_X64_ALL_MASKS" | "UCL_X64_COMPUTE_LINEARIZE" | "UCL_X64_GLOBAL_WAITCNT_ORDER" | "UCL_X64_LDS_MASK_DEMAND" |
+        "UCL_X64_ALL_MASKS" | "UCL_X64_COMPUTE_LINEARIZE" | "UCL_X64_EXECZ_MIDDLE" | "UCL_X64_GLOBAL_WAITCNT_ORDER" | "UCL_X64_LDS_MASK_DEMAND" |
         "UCL_X64_PARTNER_PRESENT_VERIFIED" | "UCL_X64_PURE_LANE_W32" | "UCL_X64_UNIFORM_BARRIER_SYNC" |
         "UCL_XC" | "UCL_XS" | "UCL_XW" | "UCL_X_FAIL" | "UCL_X_LDS_ORDER" |
         "UCL_X_LDS_TOP" | "UCL_X_SLOT" | "UCL_X_SPIN" | "UCL_X_THREADS" | "UCL_X_WAVES")
@@ -54,6 +54,12 @@ pub(super) fn warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, 
         }
         let value = value.to_string_lossy().into_owned();
         if name == "UCL_DXIL_SINGLE_WINDOW_PATH" && value != "1" { continue; }
+        if name == "UCL_X64_EXECZ_MIDDLE" {
+            if recomp::pso::parse_x64_execz_middle(Some(&value)) {
+                settings.push((name, "1".into()));
+            }
+            continue;
+        }
         // `UCL_COHERENT_IMAGES=sync` and `=0` share the base warm pack (`local-*.plib` and
         // `translated/v2/`): selected shaders carry their own translated DXIL & pipeline-library
         // entry name, while ~90-95% of pipelines remain warm hits. Only global `=1`/`all`
@@ -180,6 +186,12 @@ fn legacy_warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, std:
         let name = name.to_string_lossy().to_ascii_uppercase();
         if !name.starts_with("UCL_") { continue; }
         if name == "UCL_DXIL_SINGLE_WINDOW_PATH" && value.to_string_lossy() != "1" { continue; }
+        if name == "UCL_X64_EXECZ_MIDDLE" {
+            if recomp::pso::parse_x64_execz_middle(value.to_str()) {
+                settings.push((name, "1".into()));
+            }
+            continue;
+        }
         if matches!(name.as_str(),
             "UCL_HOST" | "UCL_DATA_ROOT" | "UCL_ADAPTER" | "UCL_DXIL_CACHE" | "UCL_UMA_MB" |
             "UCL_PRECOMPILE_PARENT" | "UCL_PREPARATION_PARENT" | "UCL_PREPARATION_MENU" |
@@ -707,4 +719,25 @@ fn single_window_warm_keys() {
     }
     assert_ne!(warm_settings(vars("1")), warm_settings(Vec::new()));
     assert_ne!(legacy_warm_settings(vars("1")), legacy_warm_settings(Vec::new()));
+}
+
+#[cfg(test)]
+#[test]
+fn x64_execz_middle_warm_keys_only_split_for_one() {
+    assert!(semantic_pipeline_setting("UCL_X64_EXECZ_MIDDLE"));
+    let keys = |raw: Option<&str>| {
+        let mut vars = vec![(std::ffi::OsString::from("UCL_DIRECT_DXIL"), std::ffi::OsString::from("1"))];
+        if let Some(value) = raw {
+            vars.push(("UCL_X64_EXECZ_MIDDLE".into(), value.into()));
+        }
+        (warm_settings(vars.clone()), legacy_warm_settings(vars))
+    };
+    let off = keys(None);
+    for value in ["0", "", "off", "true", "on", "01", "2"] {
+        assert_eq!(keys(Some(value)), off);
+    }
+    let on = keys(Some("1"));
+    assert_eq!(keys(Some(" 1 ")), on);
+    assert_ne!(off.0, on.0);
+    assert_ne!(off.1, on.1);
 }

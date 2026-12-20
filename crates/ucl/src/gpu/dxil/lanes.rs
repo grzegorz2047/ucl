@@ -12,6 +12,8 @@
 //! Lane reads the ISA keeps inside a 32-lane half (DPP, `ds_swizzle`,
 //! permlane) need no exchange.
 
+pub(super) mod execz_middle;
+
 use super::cfg::{Cfg, Term};
 use super::lower::{Lw, Partner, VAR_BAR_ALIVE, VAR_XLW};
 use super::module::{BinOp, Pred, RmwOp, Value};
