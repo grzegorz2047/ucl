@@ -572,6 +572,7 @@ mod root_uav_extent_tests {
             inline_gfx: 16,
             heaps: [false; 2],
             inline_ms: 16,
+            remap_tables: None,
         });
         let kinds = Arc::new(vec![RootViewKind::Srv, RootViewKind::Uav]);
         let mut s = State {

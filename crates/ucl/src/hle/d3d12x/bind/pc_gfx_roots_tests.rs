@@ -363,6 +363,7 @@ fn root_words_stays_inline_up_to_16_and_spills_to_heap_preserving_single_lock_op
         inline_gfx: 32,
         heaps: [false; 2],
         inline_ms: 32,
+        remap_tables: None,
     };
     let table_list = TestList::new();
     with(table_list.ptr(), |s| {
@@ -373,6 +374,7 @@ fn root_words_stays_inline_up_to_16_and_spills_to_heap_preserving_single_lock_op
             inline_gfx: 4,
             heaps: [false; 2],
             inline_ms: 4,
+            remap_tables: None,
         }));
         s.args_gfx = vec![0u8; 4];
     });

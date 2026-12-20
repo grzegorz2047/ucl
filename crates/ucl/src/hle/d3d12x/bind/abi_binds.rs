@@ -1651,6 +1651,7 @@ mod abi_io_tests {
             inline: 16,
             inline_gfx: 16,
             inline_ms: 24,
+            remap_tables: None,
             heaps: [true, true],
         });
         let mut args_gfx = Vec::with_capacity(32);
