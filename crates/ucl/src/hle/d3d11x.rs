@@ -18,6 +18,7 @@ mod placement_cache;
 
 use std::ffi::c_void;
 use std::ptr;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use windows::Win32::Foundation::HWND;
@@ -36,14 +37,17 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, IDXGIDevice, IDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS,
     DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_DISCARD,
-    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_SWAP_EFFECT_SEQUENTIAL,
+    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_UNSPECIFIED, DXGI_FORMAT, DXGI_SAMPLE_DESC,
+};
 use windows_core::Interface;
 
 use crate::hle::era_winrt::{Guid, IID_IUNKNOWN};
 use crate::util::{HRESULT, S_OK};
 
+const E_ACCESSDENIED: HRESULT = 0x8007_0005_u32 as i32;
 const E_INVALIDARG: HRESULT = 0x8007_0057_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
 const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;
@@ -1086,13 +1090,64 @@ fn child_state_vtbl_v2() -> &'static [usize; 16] {
 
 const SWAPCHAIN_WRAPPER_MAGIC: u64 = 0x5543_4C53_4331_3158; // "UCLSC11X"
 
+// All live CoreWindow wrappers for one HWND must agree before the first native
+// swap chain is created. Keep no strong references after the last wrapper drops.
+struct SwapWindow {
+    hwnd: usize,
+    blt: OnceLock<bool>,
+}
+
+impl SwapWindow {
+    fn use_blt(&self) -> bool {
+        *self.blt.get_or_init(|| false)
+    }
+}
+
+fn register_swap_window(
+    windows: &Mutex<Vec<Weak<SwapWindow>>>, hwnd: usize, forced: Option<bool>,
+) -> Option<Arc<SwapWindow>> {
+    let mut windows = windows.lock().unwrap();
+    windows.retain(|w| w.strong_count() != 0);
+    if let Some(window) = windows.iter().filter_map(Weak::upgrade).find(|w| w.hwnd == hwnd) {
+        // First native use can race this request. Never compete for its flip slot
+        // or let a stereo request claim the slot of a pending chain.
+        if forced == Some(false) || !*window.blt.get_or_init(|| true) {
+            return None;
+        }
+        return Some(window);
+    }
+    let window = Arc::new(SwapWindow { hwnd, blt: OnceLock::new() });
+    if let Some(blt) = forced {
+        let _ = window.blt.set(blt);
+    }
+    windows.push(Arc::downgrade(&window));
+    Some(window)
+}
+
+struct HostSwapChain {
+    native: OnceLock<Result<RetainedPc, HRESULT>>,
+    factory: RetainedPc,
+    device: RetainedPc,
+    window: Arc<SwapWindow>,
+    guest: DXGI_SWAP_CHAIN_DESC1,
+}
+
+impl HostSwapChain {
+    unsafe fn get(&self) -> Result<*mut c_void, HRESULT> {
+        match self.native.get_or_init(|| create_host_swap_chain(self)) {
+            Ok(chain) => Ok(chain.as_ptr()),
+            Err(hr) => Err(*hr),
+        }
+    }
+}
+
 #[repr(C)]
 struct DxgiSwapChain1Obj {
     vtbl: *const [usize; 32],
     refs: AtomicU32,
     _pad: u32,
     magic: u64,
-    inner: *mut c_void,       // real PC IDXGISwapChain1
+    host: HostSwapChain,
     dev_wrapper: *mut c_void, // owning D3D11DeviceXObj
     proxy_tex: AtomicUsize,   // proxy PC ID3D11Texture2D handed out by GetBuffer
     buf_wrappers: std::sync::Mutex<Vec<usize>>, // live D3D11ChildObj* pointing to proxy_tex
@@ -1130,14 +1185,7 @@ unsafe fn sc_make_proxy_tex(dev_wrapper: *mut c_void, w: u32, h: u32, fmt: u32) 
     }
 }
 
-unsafe fn sc_blit_proxy_to_backbuffer(sc_wrapper: *mut c_void) {
-    if sc_wrapper.is_null() {
-        return;
-    }
-    let obj = &*(sc_wrapper as *const DxgiSwapChain1Obj);
-    if obj.magic != SWAPCHAIN_WRAPPER_MAGIC {
-        return;
-    }
+unsafe fn sc_blit_proxy_to_backbuffer(obj: &DxgiSwapChain1Obj, inner: *mut c_void) {
     let proxy = obj.proxy_tex.load(Ordering::Acquire) as *mut c_void;
     if proxy.is_null() || obj.dev_wrapper.is_null() {
         return;
@@ -1148,9 +1196,9 @@ unsafe fn sc_blit_proxy_to_backbuffer(sc_wrapper: *mut c_void) {
     }
     let imm_ctx = ctx_inner(dev.ctx_wrapper);
     let get_buf: unsafe extern "system" fn(*mut c_void, u32, *const Guid, *mut *mut c_void) -> HRESULT =
-        std::mem::transmute(pc_slot(obj.inner, 9));
+        std::mem::transmute(pc_slot(inner, 9));
     let mut pc_bb: *mut c_void = ptr::null_mut();
-    let hr = get_buf(obj.inner, 0, &IID_ID3D11_TEXTURE2D, &mut pc_bb);
+    let hr = get_buf(inner, 0, &IID_ID3D11_TEXTURE2D, &mut pc_bb);
     if hr >= 0 && !pc_bb.is_null() {
         let copy: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) =
             std::mem::transmute(pc_slot(imm_ctx, 47));
@@ -1161,7 +1209,7 @@ unsafe fn sc_blit_proxy_to_backbuffer(sc_wrapper: *mut c_void) {
     }
 }
 
-unsafe fn wrap_dxgi_swapchain1(inner: *mut c_void, dev_wrapper: *mut c_void, w: u32, h: u32, fmt: u32) -> *mut c_void {
+unsafe fn wrap_dxgi_swapchain1(host: HostSwapChain, dev_wrapper: *mut c_void, w: u32, h: u32, fmt: u32) -> *mut c_void {
     let dev = if dev_wrapper.is_null() {
         LAST_DEV_WRAPPER.load(Ordering::Acquire) as *mut c_void
     } else {
@@ -1176,23 +1224,22 @@ unsafe fn wrap_dxgi_swapchain1(inner: *mut c_void, dev_wrapper: *mut c_void, w: 
         refs: AtomicU32::new(1),
         _pad: 0,
         magic: SWAPCHAIN_WRAPPER_MAGIC,
-        inner,
+        host,
         dev_wrapper: dev,
         proxy_tex: AtomicUsize::new(proxy as usize),
         buf_wrappers: std::sync::Mutex::new(Vec::new()),
     })) as *mut c_void
 }
 
-unsafe fn unwrap_pc_swapchain(p: *mut c_void) -> *mut c_void {
+unsafe fn swap_chain_wrapper<'a>(p: *mut c_void) -> Option<&'a DxgiSwapChain1Obj> {
     if p.is_null() {
-        return ptr::null_mut();
+        return None;
     }
-    let obj = p as *const DxgiSwapChain1Obj;
-    if (*obj).magic == SWAPCHAIN_WRAPPER_MAGIC {
-        (*obj).inner
-    } else {
-        p
+    let vt = *(p as *const *const [usize; 32]);
+    if !ptr::eq(vt, dxgi_swapchain1_vtbl()) && !ptr::eq(vt, dxgi_swapchain1_vtbl_v2()) {
+        return None;
     }
+    Some(&*p.cast::<DxgiSwapChain1Obj>())
 }
 
 unsafe extern "system" fn sc_qi(this: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
@@ -1225,8 +1272,6 @@ unsafe extern "system" fn sc_release(this: *mut c_void) -> u32 {
             let rel: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(pc_slot(proxy, 2));
             rel(proxy);
         }
-        let rel: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(pc_slot((*obj).inner, 2));
-        rel((*obj).inner);
         if !(*obj).dev_wrapper.is_null() {
             dev_release((*obj).dev_wrapper);
         }
@@ -1249,8 +1294,8 @@ unsafe fn maybe_dump_proxy_bmp(sc_wrapper: *mut c_void, frame_idx: u32) {
     if base.is_empty() || sc_wrapper.is_null() {
         return;
     }
-    let obj = &*(sc_wrapper as *const DxgiSwapChain1Obj);
-    if obj.magic != SWAPCHAIN_WRAPPER_MAGIC || obj.dev_wrapper.is_null() {
+    let Some(obj) = swap_chain_wrapper(sc_wrapper) else { return };
+    if obj.dev_wrapper.is_null() {
         return;
     }
     let proxy = obj.proxy_tex.load(Ordering::Acquire) as *mut c_void;
@@ -1374,9 +1419,10 @@ unsafe extern "system" fn sc_present(this: *mut c_void, sync: u32, flags: u32) -
             DIAG_TRACE_ACTIVE.store(true, Ordering::Relaxed);
         }
     }
-    sc_blit_proxy_to_backbuffer(this);
-    let f: unsafe extern "system" fn(*mut c_void, u32, u32) -> HRESULT = std::mem::transmute(pc_slot(obj.inner, 8));
-    let hr = f(obj.inner, sync.min(1), 0);
+    let inner = match obj.host.get() { Ok(inner) => inner, Err(hr) => return hr };
+    sc_blit_proxy_to_backbuffer(obj, inner);
+    let f: unsafe extern "system" fn(*mut c_void, u32, u32) -> HRESULT = std::mem::transmute(pc_slot(inner, 8));
+    let hr = f(inner, sync.min(1), 0);
     if c < 5 || c % 300 == 0 {
         crate::xlog_info!("d3d11x: IDXGISwapChain::Present(#{c}, sync={sync}, flags={flags:#x}) -> {hr:#x}");
     }
@@ -1407,11 +1453,12 @@ unsafe extern "system" fn sc_get_buffer(this: *mut c_void, buf: u32, riid: *cons
         crate::xlog_info!("d3d11x: IDXGISwapChain::GetBuffer(buf={buf} -> proxy) -> hr={hr:#x}");
         return hr;
     }
+    let inner = match obj.host.get() { Ok(inner) => inner, Err(hr) => return hr };
     let f: unsafe extern "system" fn(*mut c_void, u32, *const Guid, *mut *mut c_void) -> HRESULT =
-        std::mem::transmute(pc_slot(obj.inner, 9));
+        std::mem::transmute(pc_slot(inner, 9));
     let pc_idx = 0u32;
     let mut pc_buf: *mut c_void = ptr::null_mut();
-    let hr = f(obj.inner, pc_idx, riid, &mut pc_buf);
+    let hr = f(inner, pc_idx, riid, &mut pc_buf);
     if !ppv.is_null() {
         *ppv = if hr >= 0 && !pc_buf.is_null() {
             wrap_child(pc_buf, ChildKind::Resource, obj.dev_wrapper)
@@ -1424,13 +1471,15 @@ unsafe extern "system" fn sc_get_buffer(this: *mut c_void, buf: u32, riid: *cons
 }
 unsafe extern "system" fn sc_get_desc(this: *mut c_void, desc: *mut c_void) -> HRESULT {
     let obj = &*(this as *mut DxgiSwapChain1Obj);
-    let f: unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT = std::mem::transmute(pc_slot(obj.inner, 12));
-    f(obj.inner, desc)
+    let inner = match obj.host.get() { Ok(inner) => inner, Err(hr) => return hr };
+    let f: unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT = std::mem::transmute(pc_slot(inner, 12));
+    f(inner, desc)
 }
 unsafe extern "system" fn sc_resize_buffers(this: *mut c_void, count: u32, w: u32, h: u32, fmt: u32, flags: u32) -> HRESULT {
     let obj = &*(this as *mut DxgiSwapChain1Obj);
-    // Flip-model PC swapchains require BufferCount >= 2 (0 preserves existing count) and non-SRGB format.
-    let pc_count = if count < 2 { 0 } else { count };
+    let inner = match obj.host.get() { Ok(inner) => inner, Err(hr) => return hr };
+    // Zero preserves one buffer for blt or the existing flip count (at least two).
+    let pc_count = if count < 2 || obj.host.window.use_blt() { 0 } else { count };
     let pc_fmt = match fmt {
         29 => 28, // R8G8B8A8_UNORM_SRGB -> R8G8B8A8_UNORM
         91 => 87, // B8G8R8A8_UNORM_SRGB -> B8G8R8A8_UNORM
@@ -1438,13 +1487,13 @@ unsafe extern "system" fn sc_resize_buffers(this: *mut c_void, count: u32, w: u3
         other => other,
     };
     let f: unsafe extern "system" fn(*mut c_void, u32, u32, u32, u32, u32) -> HRESULT =
-        std::mem::transmute(pc_slot(obj.inner, 13));
-    let hr = f(obj.inner, pc_count, w, h, pc_fmt, 0);
+        std::mem::transmute(pc_slot(inner, 13));
+    let hr = f(inner, pc_count, w, h, pc_fmt, 0);
     if hr >= 0 {
         let mut sc_desc: DXGI_SWAP_CHAIN_DESC1 = std::mem::zeroed();
         let gd1: unsafe extern "system" fn(*mut c_void, *mut DXGI_SWAP_CHAIN_DESC1) -> HRESULT =
-            std::mem::transmute(pc_slot(obj.inner, 18));
-        let (new_w, new_h, new_fmt) = if gd1(obj.inner, &mut sc_desc) >= 0 {
+            std::mem::transmute(pc_slot(inner, 18));
+        let (new_w, new_h, new_fmt) = if gd1(inner, &mut sc_desc) >= 0 {
             (sc_desc.Width, sc_desc.Height, sc_desc.Format.0 as u32)
         } else {
             (w.max(1), h.max(1), if pc_fmt == 0 { 28 } else { pc_fmt })
@@ -1482,8 +1531,9 @@ unsafe extern "system" fn sc_resize_buffers(this: *mut c_void, count: u32, w: u3
 }
 unsafe extern "system" fn sc_get_desc1(this: *mut c_void, desc: *mut c_void) -> HRESULT {
     let obj = &*(this as *mut DxgiSwapChain1Obj);
-    let f: unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT = std::mem::transmute(pc_slot(obj.inner, 18));
-    f(obj.inner, desc)
+    let inner = match obj.host.get() { Ok(inner) => inner, Err(hr) => return hr };
+    let f: unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT = std::mem::transmute(pc_slot(inner, 18));
+    f(inner, desc)
 }
 unsafe extern "system" fn sc_present1(this: *mut c_void, sync: u32, flags: u32, params: *const c_void) -> HRESULT {
     crate::hle::era_winrt::pump_era_messages();
@@ -1515,11 +1565,12 @@ unsafe extern "system" fn sc_present1(this: *mut c_void, sync: u32, flags: u32, 
             DIAG_TRACE_ACTIVE.store(true, Ordering::Relaxed);
         }
     }
-    sc_blit_proxy_to_backbuffer(this);
     let obj = &*(this as *mut DxgiSwapChain1Obj);
+    let inner = match obj.host.get() { Ok(inner) => inner, Err(hr) => return hr };
+    sc_blit_proxy_to_backbuffer(obj, inner);
     let f: unsafe extern "system" fn(*mut c_void, u32, u32, *const c_void) -> HRESULT =
-        std::mem::transmute(pc_slot(obj.inner, 22));
-    let hr = f(obj.inner, sync.min(1), 0, params);
+        std::mem::transmute(pc_slot(inner, 22));
+    let hr = f(inner, sync.min(1), 0, params);
     if c < 5 || c % 300 == 0 {
         crate::xlog_info!("d3d11x: IDXGISwapChain1::Present1(#{c}, sync={sync}, flags={flags:#x}) -> {hr:#x}");
     }
@@ -1631,21 +1682,8 @@ unsafe extern "system" fn fac_release(this: *mut c_void) -> u32 {
         prev - 1
     }
 }
-unsafe extern "system" fn fac_create_sc_core_window(
-    this: *mut c_void,
-    p_device: *mut c_void,
-    _p_window: *mut c_void,
-    p_desc: *const DXGI_SWAP_CHAIN_DESC1,
-    _p_restrict: *mut c_void,
-    pp_swap_chain: *mut *mut c_void,
-) -> HRESULT {
-    if p_desc.is_null() || pp_swap_chain.is_null() {
-        return E_POINTER;
-    }
-    let obj = &*(this as *mut DxgiFactory2Obj);
-    let pc_dev = unwrap_pc_device(p_device);
-    let hwnd = crate::hle::era_winrt::ensure_era_window();
-    let mut desc = *p_desc;
+
+fn pc_swap_chain_desc(mut desc: DXGI_SWAP_CHAIN_DESC1, blt: bool) -> DXGI_SWAP_CHAIN_DESC1 {
     // PC DXGI flip-model swapchains forbid _SRGB formats directly (RTVs can still use _SRGB).
     match desc.Format.0 {
         29 => desc.Format.0 = 28, // R8G8B8A8_UNORM_SRGB -> R8G8B8A8_UNORM
@@ -1656,25 +1694,38 @@ unsafe extern "system" fn fac_create_sc_core_window(
     desc.SampleDesc.Count = 1;
     desc.SampleDesc.Quality = 0;
     desc.Scaling = DXGI_SCALING_STRETCH;
-    desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
-    let orig_effect = desc.SwapEffect;
-    if desc.SwapEffect == DXGI_SWAP_EFFECT_DISCARD || desc.SwapEffect == DXGI_SWAP_EFFECT_SEQUENTIAL {
-        desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
-    } else if desc.SwapEffect != DXGI_SWAP_EFFECT_FLIP_DISCARD && desc.SwapEffect != DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL {
-        desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
-    }
-    if desc.BufferCount < 2 {
-        desc.BufferCount = 2;
+    // DXGI allows only one flip chain per HWND. Select blt before creating the first
+    // chain when several CoreWindow swap chains share the host window. Stereo needs flip.
+    if blt && !desc.Stereo.as_bool() {
+        desc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+        desc.BufferCount = 1;
+        desc.AlphaMode = DXGI_ALPHA_MODE_UNSPECIFIED;
+    } else {
+        if desc.SwapEffect != DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL {
+            desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+        }
+        desc.BufferCount = desc.BufferCount.max(2);
+        desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
     }
     desc.Flags = 0; // strip Xbox-only swapchain flags
-    let orig_usage = desc.BufferUsage.0;
     desc.BufferUsage.0 &= 0x0000_01F0; // strip Xbox-only usage flags (e.g. 0x400)
     if desc.BufferUsage.0 == 0 {
         desc.BufferUsage.0 = 0x20; // DXGI_USAGE_RENDER_TARGET_OUTPUT
     }
+    desc
+}
+
+unsafe fn create_host_swap_chain(host: &HostSwapChain) -> Result<RetainedPc, HRESULT> {
+    let blt = host.window.use_blt();
+    let hwnd = host.window.hwnd;
+    let factory = host.factory.as_ptr();
+    let pc_dev = host.device.as_ptr();
+    let guest = host.guest;
+    let desc = pc_swap_chain_desc(guest, blt);
     crate::xlog_info!(
         "d3d11x: CreateSwapChainForCoreWindow -> CreateSwapChainForHwnd({}x{}, fmt={:?}, bufs={}, effect={:?}->{:?}, usage={:#x}->{:#x}, hwnd={:#x})",
-        desc.Width, desc.Height, desc.Format, desc.BufferCount, orig_effect, desc.SwapEffect, orig_usage, desc.BufferUsage.0, hwnd as usize
+        desc.Width, desc.Height, desc.Format, desc.BufferCount, guest.SwapEffect, desc.SwapEffect,
+        guest.BufferUsage.0, desc.BufferUsage.0, hwnd
     );
     let f: unsafe extern "system" fn(
         *mut c_void,
@@ -1684,25 +1735,88 @@ unsafe extern "system" fn fac_create_sc_core_window(
         *const c_void,
         *mut c_void,
         *mut *mut c_void,
-    ) -> HRESULT = std::mem::transmute(pc_slot(obj.inner, 15));
+    ) -> HRESULT = std::mem::transmute(pc_slot(factory, 15));
     let mut sc: *mut c_void = ptr::null_mut();
-    let hr = f(obj.inner, pc_dev, HWND(hwnd as _), &desc, ptr::null(), ptr::null_mut(), &mut sc);
+    let hr = f(factory, pc_dev, HWND(hwnd as _), &desc, ptr::null(), ptr::null_mut(), &mut sc);
     crate::xlog_info!("d3d11x: CreateSwapChainForHwnd -> hr={:#x} sc={:#x}", hr as u32, sc as usize);
-    let dev_wrap = if p_device.is_null() {
-        ptr::null_mut()
-    } else if (*(p_device as *const D3D11DeviceXObj)).magic == DEVICE_WRAPPER_MAGIC {
+    if hr < 0 {
+        return Err(hr);
+    }
+    if sc.is_null() {
+        return Err(E_POINTER);
+    }
+    Ok(RetainedPc(sc))
+}
+
+unsafe extern "system" fn fac_create_sc_core_window(
+    this: *mut c_void,
+    p_device: *mut c_void,
+    _p_window: *mut c_void,
+    p_desc: *const DXGI_SWAP_CHAIN_DESC1,
+    _p_restrict: *mut c_void,
+    pp_swap_chain: *mut *mut c_void,
+) -> HRESULT {
+    if pp_swap_chain.is_null() {
+        return E_POINTER;
+    }
+    *pp_swap_chain = ptr::null_mut();
+    if p_desc.is_null() {
+        return E_POINTER;
+    }
+    let pc_dev = unwrap_pc_device(p_device);
+    if pc_dev.is_null() {
+        return E_POINTER;
+    }
+    let obj = &*(this as *mut DxgiFactory2Obj);
+    let hwnd = crate::hle::era_winrt::ensure_era_window();
+    if hwnd.is_null() {
+        return E_INVALIDARG;
+    }
+    let guest = *p_desc;
+    let forced = match std::env::var("UCL_D3D11_BLT").as_deref() {
+        Ok("1") => Some(true),
+        Ok("0") => Some(false),
+        _ => None,
+    };
+    let desc = pc_swap_chain_desc(guest, false);
+    // Only postpone creation when a proxy can stand in for a valid window buffer.
+    let can_defer = guest.Width != 0 && guest.Height != 0 && matches!(desc.Format.0, 10 | 24 | 28 | 87);
+    static WINDOWS: Mutex<Vec<Weak<SwapWindow>>> = Mutex::new(Vec::new());
+    let forced = if guest.Stereo.as_bool() { Some(false) } else { forced };
+    let Some(window) = register_swap_window(&WINDOWS, hwnd as usize, forced) else {
+        if guest.Stereo.as_bool() {
+            return E_INVALIDARG;
+        }
+        use std::io::Write;
+        let tip = "Window already uses flip. Run $env:UCL_D3D11_BLT = '1' in PowerShell and restart the title there.";
+        crate::xlog_warn!("d3d11x: {tip}");
+        let _ = writeln!(std::io::stderr(), "ucl: {tip}");
+        return E_ACCESSDENIED;
+    };
+    let host = HostSwapChain {
+        native: OnceLock::new(),
+        factory: RetainedPc::from_raw(obj.inner),
+        device: RetainedPc::from_raw(pc_dev),
+        window,
+        guest,
+    };
+    let dev_wrap = if (*(p_device as *const D3D11DeviceXObj)).magic == DEVICE_WRAPPER_MAGIC {
         p_device
     } else if (*(p_device as *const DxgiDeviceObj)).magic == DXGI_DEVICE_WRAPPER_MAGIC {
         (*(p_device as *const DxgiDeviceObj)).dev_wrapper
     } else {
         ptr::null_mut()
     };
-    *pp_swap_chain = if hr >= 0 && !sc.is_null() {
-        wrap_dxgi_swapchain1(sc, dev_wrap, desc.Width, desc.Height, desc.Format.0 as u32)
-    } else {
-        ptr::null_mut()
-    };
-    hr
+    let wrapper = wrap_dxgi_swapchain1(host, dev_wrap, desc.Width, desc.Height, desc.Format.0 as u32);
+    let sc = &*(wrapper as *const DxgiSwapChain1Obj);
+    if !can_defer || sc.host.window.blt.get().is_some() || sc.proxy_tex.load(Ordering::Acquire) == 0 {
+        if let Err(hr) = sc.host.get() {
+            sc_release(wrapper);
+            return hr;
+        }
+    }
+    *pp_swap_chain = wrapper;
+    S_OK
 }
 unsafe extern "system" fn fac_create_sc_hwnd(
     this: *mut c_void,
@@ -9743,6 +9857,7 @@ pub unsafe extern "system" fn DXGIXPresentArray(
         );
     }
     let mut presented = false;
+    let mut result = S_OK;
     for i in 0..num_swap_chains as usize {
         let sc_wrap = *pp_swap_chains.add(i);
         if i == 0 && d3d11_diag_enabled() {
@@ -9776,8 +9891,20 @@ pub unsafe extern "system" fn DXGIXPresentArray(
                 DIAG_TRACE_ACTIVE.store(true, Ordering::Relaxed);
             }
         }
-        sc_blit_proxy_to_backbuffer(sc_wrap);
-        let sc = unwrap_pc_swapchain(sc_wrap);
+        let sc = if let Some(obj) = swap_chain_wrapper(sc_wrap) {
+            match obj.host.get() {
+                Ok(sc) => {
+                    sc_blit_proxy_to_backbuffer(obj, sc);
+                    sc
+                }
+                Err(hr) => {
+                    result = hr;
+                    break;
+                }
+            }
+        } else {
+            sc_wrap
+        };
         if !sc.is_null() {
             let present: unsafe extern "system" fn(*mut c_void, u32, u32) -> HRESULT =
                 std::mem::transmute(pc_slot(sc, 8));
@@ -9824,7 +9951,7 @@ pub unsafe extern "system" fn DXGIXPresentArray(
     {
         signal_deferred_vline(c);
     }
-    S_OK
+    result
 }
 
 pub unsafe extern "system" fn DXGIXGetFrameStatistics(
@@ -10066,6 +10193,80 @@ pub fn exports() -> Vec<(&'static str, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlapping_swap_chains_select_blt_until_the_last_wrapper_drops() {
+        let windows = Mutex::new(Vec::new());
+        let first = register_swap_window(&windows, 1, None).unwrap();
+        let other = register_swap_window(&windows, 2, None).unwrap();
+        assert!(first.blt.get().is_none());
+        assert!(register_swap_window(&windows, 1, Some(false)).is_none());
+        let second = register_swap_window(&windows, 1, None).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(first.blt.get(), Some(&true));
+        assert!(other.blt.get().is_none());
+        drop(first);
+        let third = register_swap_window(&windows, 1, None).unwrap();
+        assert!(third.use_blt());
+        drop((second, third));
+        let fresh = register_swap_window(&windows, 1, None).unwrap();
+        assert!(!fresh.use_blt());
+    }
+
+    #[test]
+    fn a_late_swap_chain_cannot_switch_an_active_window_to_blt() {
+        let windows = Mutex::new(Vec::new());
+        let first = register_swap_window(&windows, 1, None).unwrap();
+        assert!(!first.use_blt());
+        assert!(register_swap_window(&windows, 1, None).is_none());
+        assert!(!first.use_blt());
+        let forced = register_swap_window(&windows, 2, Some(true)).unwrap();
+        assert_eq!(forced.blt.get(), Some(&true));
+        assert!(register_swap_window(&windows, 2, Some(false)).is_none());
+    }
+
+    #[test]
+    fn blt_uses_discard_from_the_first_windowed_swap_chain() {
+        for (src, dst) in [(10, 10), (24, 24), (28, 28), (29, 28), (91, 87), (93, 88)] {
+            let mut guest = DXGI_SWAP_CHAIN_DESC1 {
+                Format: DXGI_FORMAT(src),
+                BufferCount: 2,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                Flags: 1,
+                ..Default::default()
+            };
+            guest.BufferUsage.0 = 0x420;
+            let pc = pc_swap_chain_desc(guest, true);
+            assert_eq!(pc.SwapEffect, DXGI_SWAP_EFFECT_DISCARD);
+            assert_eq!(pc.AlphaMode, DXGI_ALPHA_MODE_UNSPECIFIED);
+            assert_eq!(pc.BufferCount, 1);
+            assert_eq!(pc.Format, DXGI_FORMAT(dst));
+            assert_eq!(pc.BufferUsage.0, 0x20);
+            assert_eq!(pc.Flags, 0);
+            assert_eq!(pc.SampleDesc.Count, 1);
+        }
+    }
+
+    #[test]
+    fn default_and_stereo_swap_chains_keep_flip_presentation() {
+        let mut guest = DXGI_SWAP_CHAIN_DESC1 {
+            BufferCount: 1,
+            SwapEffect: DXGI_SWAP_EFFECT_DISCARD,
+            ..Default::default()
+        };
+        let pc = pc_swap_chain_desc(guest, false);
+        assert_eq!(pc.SwapEffect, DXGI_SWAP_EFFECT_FLIP_DISCARD);
+        assert_eq!(pc.BufferCount, 2);
+        assert_eq!(pc.AlphaMode, DXGI_ALPHA_MODE_IGNORE);
+        guest.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+        guest.BufferCount = 3;
+        assert_eq!(pc_swap_chain_desc(guest, false).SwapEffect, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL);
+        guest.Stereo = true.into();
+        let stereo = pc_swap_chain_desc(guest, true);
+        assert_eq!(stereo.SwapEffect, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL);
+        assert_eq!(stereo.BufferCount, 3);
+        assert_eq!(stereo.AlphaMode, DXGI_ALPHA_MODE_IGNORE);
+    }
 
     #[test]
     fn gcn_2d_thin1_mip_chain_matches_console_surface_sizes() {
