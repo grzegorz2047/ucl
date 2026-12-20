@@ -95,6 +95,24 @@ pub(in crate::hle::d3d12x) fn reverse_layout_subresource(
         .checked_mul(level.height)
         .and_then(|n| n.checked_mul(level.depth))
         .ok_or(ReverseLayoutError::Footprint)?;
+    let plane_at = usize::try_from(plane_offset).map_err(|_| ReverseLayoutError::Destination)?;
+    let dst = if let Some(slice) = slice {
+        let at = plane_at
+            .checked_add(slice.checked_mul(surface.chain.slice_bytes).ok_or(ReverseLayoutError::Destination)?)
+            .ok_or(ReverseLayoutError::Destination)?;
+        let end = at.checked_add(surface.chain.slice_bytes).ok_or(ReverseLayoutError::Destination)?;
+        console.get_mut(at..end).ok_or(ReverseLayoutError::Destination)?
+    } else {
+        let bytes = usize::try_from(surface.size()).map_err(|_| ReverseLayoutError::Destination)?;
+        let end = plane_at.checked_add(bytes).ok_or(ReverseLayoutError::Destination)?;
+        console.get_mut(plane_at..end).ok_or(ReverseLayoutError::Destination)?
+    };
+    let src = &readback[footprint.offset..footprint_end];
+    if surface.chain.layout.elem_log2 == elem_log2 && surface.chain.try_tile_readback(dst, mip, slice, src, footprint.row_pitch) {
+        return Ok(());
+    }
+
+    // Preserve the packed path for layouts outside the direct copy's bounds.
     let mut linear = Vec::new();
     linear.try_reserve_exact(linear_size).map_err(|_| ReverseLayoutError::Footprint)?;
     linear.resize(linear_size, 0);
@@ -105,18 +123,9 @@ pub(in crate::hle::d3d12x) fn reverse_layout_subresource(
             linear[to..to + row_bytes].copy_from_slice(&readback[from..from + row_bytes]);
         }
     }
-    let plane_at = usize::try_from(plane_offset).map_err(|_| ReverseLayoutError::Destination)?;
     if let Some(slice) = slice {
-        let at = plane_at
-            .checked_add(slice.checked_mul(surface.chain.slice_bytes).ok_or(ReverseLayoutError::Destination)?)
-            .ok_or(ReverseLayoutError::Destination)?;
-        let end = at.checked_add(surface.chain.slice_bytes).ok_or(ReverseLayoutError::Destination)?;
-        let dst = console.get_mut(at..end).ok_or(ReverseLayoutError::Destination)?;
         surface.chain.tile_level(dst, mip, slice, &linear);
     } else {
-        let bytes = usize::try_from(surface.size()).map_err(|_| ReverseLayoutError::Destination)?;
-        let end = plane_at.checked_add(bytes).ok_or(ReverseLayoutError::Destination)?;
-        let dst = console.get_mut(plane_at..end).ok_or(ReverseLayoutError::Destination)?;
         surface.chain.tile_volume(dst, mip, &linear);
     }
     Ok(())

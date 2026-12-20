@@ -410,6 +410,11 @@ impl Layout {
     /// Block-slab 2D tile with contiguous horizontal run copies (`linear` -> `dst` tiled).
     #[allow(clippy::too_many_arguments)]
     fn tile_2d(&self, dst: &mut [u8], linear: &[u8], base_off: usize, w: usize, h: usize, pitch: usize, origin: (usize, usize), slice: usize) {
+        self.tile_2d_pitched(dst, linear, base_off, w, h, pitch, origin, slice, w << self.elem_log2);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn tile_2d_pitched(&self, dst: &mut [u8], linear: &[u8], base_off: usize, w: usize, h: usize, pitch: usize, origin: (usize, usize), slice: usize, src_pitch: usize) {
         if w == 0 || h == 0 {
             return;
         }
@@ -419,7 +424,7 @@ impl Layout {
             let pitch_blocks = pitch.div_ceil(self.block_w);
             for y in 0..h {
                 let o = base_off + (y / self.block_h) * pitch_blocks * self.block_bytes + self.oy[y % self.block_h] as usize;
-                dst[o..o + row].copy_from_slice(&linear[y * row..][..row]);
+                dst[o..o + row].copy_from_slice(&linear[y * src_pitch..][..row]);
             }
             return;
         }
@@ -452,7 +457,7 @@ impl Layout {
                     let aligned_hi = xi_hi & !(run - 1);
                     for y in y_lo..y_hi {
                         let y_xor = self.oy[y + oy0 - by * self.block_h] ^ b_xor;
-                        let src_row = &linear[y * row_bytes..(y + 1) * row_bytes];
+                        let src_row = &linear[y * src_pitch..][..row_bytes];
                         let mut xi = xi_lo;
                         let mut x = x_lo;
                         let pre = aligned_lo.min(xi_hi);
@@ -478,7 +483,7 @@ impl Layout {
                 } else {
                     for y in y_lo..y_hi {
                         let y_xor = self.oy[y + oy0 - by * self.block_h] ^ b_xor;
-                        let src_row = &linear[y * row_bytes..(y + 1) * row_bytes];
+                        let src_row = &linear[y * src_pitch..][..row_bytes];
                         for (dx, &x_off) in self.ox[xi_lo..xi_hi].iter().enumerate() {
                             let o = (x_off ^ y_xor) as usize;
                             let s = (x_lo + dx) * e;
@@ -760,6 +765,40 @@ impl Chain {
                 let at = layer_at + self.block_at(i, cols.start, by);
                 self.detile_blocks(&mem[at..at + row_bytes], i, z, by, cols.clone(), rect, to, pitch);
             }
+        }
+        true
+    }
+
+    /// Tile a fully validated readback directly from its pitched rows. For an
+    /// array the caller supplies one destination slice and its XOR index. For a
+    /// volume it supplies all layers. Reject short spans before touching dst.
+    pub(crate) fn try_tile_readback(&self, dst: &mut [u8], i: usize, slice: Option<usize>, src: &[u8], pitch: usize) -> bool {
+        let Some(l) = self.levels.get(i) else { return false };
+        let t = &self.layout;
+        let elem = 1usize << t.elem_log2;
+        if l.width == 0 || l.height == 0 || l.depth == 0 || (slice.is_some() && l.depth != 1)
+            || t.base_xor >= t.block_bytes || t.base_xor & (elem - 1) != 0
+        {
+            return false;
+        }
+        let Some(row) = l.width.checked_mul(elem) else { return false };
+        let Some(rows) = l.height.checked_mul(l.depth) else { return false };
+        // A placed footprint can end immediately after the final texel.
+        if pitch < row || src.len() < row || rows - 1 > (src.len() - row) / pitch {
+            return false;
+        }
+        let Some(x1) = l.origin.0.checked_add(l.width) else { return false };
+        let Some(y1) = l.origin.1.checked_add(l.height) else { return false };
+        let Some(end) = l.pitch.div_ceil(t.block_w).checked_mul(y1.div_ceil(t.block_h))
+            .and_then(|n| n.checked_mul(t.block_bytes))
+            .and_then(|n| l.offset.checked_add(n)) else { return false };
+        if x1 > l.pitch || end > self.slice_bytes || self.slice_bytes > dst.len() / l.depth.div_ceil(t.block_d) {
+            return false;
+        }
+        for z in 0..l.depth {
+            let at = (z / t.block_d) * self.slice_bytes + l.offset;
+            let linear = &src[z * l.height * pitch..];
+            t.tile_2d_pitched(dst, linear, at, l.width, l.height, l.pitch, l.origin, slice.unwrap_or(z), pitch);
         }
         true
     }
