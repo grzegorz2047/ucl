@@ -351,3 +351,49 @@ fn a_texture_over_mapped_pages_is_read_where_they_are_kept() {
         drop_paged_views(cpu, gpu, pages);
     }
 }
+
+#[test]
+fn canonical_va_scope_reuses_lookup_and_clears_on_drop() {
+    use crate::hle::kernelx::mirrors::PAGE;
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    unsafe {
+        let Some(_) = crate::gpu::uma::get() else { return crate::gpu::recomp::runner::skip_test("no unified memory") };
+        let (cpu, gpu, pages, _home) = paged_views(191 * PAGE, 2);
+        let queries = || QUERIES.with(|n| n.get());
+        let va = gpu + 5 * PAGE;
+        let expected = cpu + 5 * PAGE;
+        let other = gpu + 6 * PAGE;
+        let other_expected = cpu + 6 * PAGE;
+
+        // 1. Inside one scope, canonical_va caches for subsequent mirror_source and canonical_va calls.
+        let q = queries();
+        {
+            let _outer = super::super::super::vram::CanonicalVaScope::new(va);
+            assert_eq!(super::super::super::vram::canonical_va(va), expected);
+            assert_eq!(mirror_source(va), expected);
+            assert_eq!(super::super::super::vram::canonical_va(va), expected);
+            assert_eq!(queries(), q, "mirror_source reuses canonical_va result without VirtualQuery");
+
+            // 2. A different VA inside the scope is not served from va's slot.
+            assert_eq!(mirror_source(other), other_expected);
+            assert_eq!(queries(), q + 1, "unrelated VA must still query");
+
+            // 3. A nested scope isolates its own VA and restores the outer scope on drop.
+            {
+                let _inner = super::super::super::vram::CanonicalVaScope::new(other);
+                assert_eq!(mirror_source(other), other_expected);
+                assert_eq!(queries(), q + 2, "inner scope starts empty");
+                assert_eq!(mirror_source(other), other_expected);
+                assert_eq!(queries(), q + 2, "inner scope caches its own VA");
+            }
+            assert_eq!(mirror_source(va), expected);
+            assert_eq!(queries(), q + 2, "outer scope restored after inner drop");
+        }
+
+        // 4. After outer drop, calls re-query (no stale state left on the thread).
+        assert_eq!(mirror_source(va), expected);
+        assert_eq!(queries(), q + 3, "after drop mirror_source re-queries");
+
+        drop_paged_views(cpu, gpu, pages);
+    }
+}

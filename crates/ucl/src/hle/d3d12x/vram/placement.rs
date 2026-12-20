@@ -70,22 +70,77 @@ pub(super) unsafe fn reservable(dev: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) 
     can_reserve(f.Support2.0, samples, m.NumQualityLevels)
 }
 
+thread_local! {
+    /// Single-entry cache for the active `create_placed_resource_x` call on this thread:
+    /// `Some((raw_va, Some(resolved)))`. Avoids repeating identical `mirrors::source` +
+    /// `physical_page_at` + `VirtualQuery` lookups across alias checks, placement, and
+    /// registration without retaining stale state across calls.
+    static CANON_VA_SCOPE: std::cell::Cell<Option<(usize, Option<usize>)>> = const { std::cell::Cell::new(None) };
+}
+
+/// RAII scope caching the canonical-VA resolution for one `va` during a single
+/// `create_placed_resource_x` call on the current thread.
+pub(in crate::hle::d3d12x) struct CanonicalVaScope(Option<(usize, Option<usize>)>);
+
+impl CanonicalVaScope {
+    pub(in crate::hle::d3d12x) fn new(va: usize) -> Self {
+        let prev = CANON_VA_SCOPE.with(|slot| slot.replace(Some((va, None))));
+        Self(prev)
+    }
+}
+
+impl Drop for CanonicalVaScope {
+    fn drop(&mut self) {
+        CANON_VA_SCOPE.with(|slot| slot.set(self.0));
+    }
+}
+
+/// Look up a cached canonical-VA result for `va` within the active [`CanonicalVaScope`].
+#[inline]
+pub(in crate::hle::d3d12x) fn lookup_scoped_canonical_va(va: usize) -> Option<usize> {
+    CANON_VA_SCOPE.with(|slot| match slot.get() {
+        Some((scoped, Some(resolved))) if scoped == va => Some(resolved),
+        _ => None,
+    })
+}
+
+/// Record the resolved canonical-VA result for `va` if it matches the active [`CanonicalVaScope`].
+#[inline]
+pub(in crate::hle::d3d12x) fn store_scoped_canonical_va(va: usize, resolved: usize) {
+    CANON_VA_SCOPE.with(|slot| {
+        if let Some((scoped, None)) = slot.get() {
+            if scoped == va {
+                slot.set(Some((scoped, Some(resolved))));
+            }
+        }
+    });
+}
+
 /// Canonical physical-backing address for `va`: when `va` lies inside an unmapped GPU mirror view
 /// of title CPU memory (`kernelx::mirrors::source`), map both views to the same backing address so
 /// shared 64 KiB VRAM pages and arenas alias instead of duplicating video memory. If distinct
 /// physical or committed pages are mapped directly at `va`, keep `va` unaliased (matching
 /// `title_textures::mirror_source`).
 pub(in crate::hle::d3d12x) fn canonical_va(va: usize) -> usize {
+    if let Some(cached) = lookup_scoped_canonical_va(va) {
+        return cached;
+    }
     let _pages = part(Part::Pages);
     use super::super::barrier_stats::page_gap::{timed, Op};
-    let Some(src) = timed(Op::Mirror, || crate::hle::kernelx::mirrors::source(va)) else { return va };
+    let Some(src) = timed(Op::Mirror, || crate::hle::kernelx::mirrors::source(va)) else {
+        store_scoped_canonical_va(va, va);
+        return va;
+    };
     if timed(Op::Physical, || crate::hle::kernelx::physical_page_at(va)) {
+        store_scoped_canonical_va(va, va);
         return va;
     }
     use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT};
     let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     let mapped = timed(Op::Region, || unsafe { VirtualQuery(va as *const c_void, &mut m, std::mem::size_of_val(&m)) }) != 0 && m.State == MEM_COMMIT;
-    if mapped { va } else { src }
+    let resolved = if mapped { va } else { src };
+    store_scoped_canonical_va(va, resolved);
+    resolved
 }
 
 /// Log the first 20 sampled-texture fallbacks per fallback subreason under `UCL_ACTIVITY=1`.

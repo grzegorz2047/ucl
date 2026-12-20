@@ -1524,6 +1524,7 @@ pub(super) unsafe extern "system" fn create_placed_resource_x(this: *mut c_void,
     }
     // (the buffers' time is in `api_cost` alone)
     let _whole = (!buffer).then(|| texture_cost::whole(texture_cost::Whole::Place));
+    let _canon_scope = (!buffer).then(|| super::vram::CanonicalVaScope::new(va as usize));
     note_alias(va as usize, &x);
     let mut clear_buf = [0u8; 24];
     let pc_format = u32::from_le_bytes(d[0x20..0x24].try_into().unwrap());
