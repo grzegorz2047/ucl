@@ -156,6 +156,8 @@ fn before_execute_timing_is_one_thread_local_activity_sample() {
 
 #[test]
 fn before_execute_queue_sync_gen_tracks_work_gen_and_resets_on_remove() {
+    // An unordered compaction in another test would force both generation reads to zero.
+    let _vram = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let gates = Mutex::new(HashMap::<usize, Arc<BeforeExecuteQueue<u32>>>::new());
     let gate = gates.lock().unwrap().entry(11).or_default().clone();
     let gen0 = current_submit_work_gen();

@@ -733,6 +733,8 @@ fn compaction_aborts_cleanly_when_second_queue_blocker_fence_is_unsignaled() {
 
 #[test]
 fn compaction_quarantines_tiles_on_failed_completion_fence_never_wall_clock_cooling() {
+    // The failed signal arms the global unordered counter until pool2 is dropped.
+    let _vram = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
     let pool_pages = 4u32;
 
