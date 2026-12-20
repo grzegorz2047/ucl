@@ -40,7 +40,7 @@ pub(super) unsafe fn translated_compute_pso_once(this: *mut c_void, f: PsoFn, de
     // `UCL_SKIP_CS_KB=<n>` (a diagnostic): a program with n KiB of DXIL or more gets no pipeline
     // and its dispatches are skipped. The biggest programs are most of the driver code a retail
     // title's world has in use at once, and an NVIDIA driver removes the device when that passes
-    // 512 MiB (grzegorz2047/ucl#2403): without them a run lives long enough to look at the rest.
+    // 512 MiB: without them a run lives long enough to look at the rest.
     if skip_cs_bytes().is_some_and(|n| dxil.len() >= n) {
         static N: AtomicU64 = AtomicU64::new(0);
         let n = N.fetch_add(1, Ordering::Relaxed) + 1;

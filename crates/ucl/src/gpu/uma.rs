@@ -1276,7 +1276,7 @@ fn coherent_file(route: &str) -> std::path::PathBuf {
 /// per-setting sizes read and write in the same data folder (a text they cannot parse gave them
 /// a 512 MB window, too small for a retail title's heaps), and `uma_coherent_<setting>.txt`
 /// (`:` as `_`) for the other settings, which those builds never read.
-/// The Series S profile has files of its own (`_lockhart` before `.txt`, as grzegorz2047/ucl#1110):
+/// The Series S profile has files of its own (`_lockhart` before `.txt`):
 /// a title makes smaller heaps there (a retail game 2.9 GB for 4.5), and the Series X size kept
 /// in the same data folder committed a window it never filled.
 fn coherent_file_name(route: &str, series_s: bool) -> String {
