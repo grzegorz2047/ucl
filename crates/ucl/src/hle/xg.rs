@@ -72,7 +72,12 @@ pub fn exports_xb1() -> Vec<(&'static str, usize)> {
         ("XGCreateTextureComputer", XGCreateTextureComputerXb1 as usize),
         ("XGComputeOptimalTileMode", XGComputeOptimalTileMode as usize),
         ("XGComputeOptimalDepthStencilTileModes", XGComputeOptimalDepthStencilTileModes as usize),
+        ("XGCreateTexture1DComputer", XGCreateTexture1DComputer as usize),
+        ("XGComputeTexture1DLayout", XGComputeTexture1DLayout as usize),
         ("XGCreateTexture2DComputer", XGCreateTexture2DComputer as usize),
+        ("XGComputeTexture2DLayout", XGComputeTexture2DLayout as usize),
+        ("XGCreateTexture3DComputer", XGCreateTexture3DComputer as usize),
+        ("XGComputeTexture3DLayout", XGComputeTexture3DLayout as usize),
     ]
 }
 
@@ -599,11 +604,7 @@ fn vtbl_era() -> &'static [usize] {
 const ERA_LAYOUT_BYTES: usize = 0xD40;
 const ERA_PLANE_BYTES: usize = 0x348;
 
-unsafe extern "system" fn get_resource_layout_era(p: *mut c_void, out: *mut u8) -> HRESULT {
-    if out.is_null() {
-        return E_POINTER;
-    }
-    let t = tex(p);
+unsafe fn write_era_layout(t: &Texture, out: *mut u8) {
     let b = std::slice::from_raw_parts_mut(out, ERA_LAYOUT_BYTES);
     b.fill(0);
     let w32 = |buf: &mut [u8], o: usize, v: u32| buf[o..o + 4].copy_from_slice(&v.to_le_bytes());
@@ -631,6 +632,13 @@ unsafe extern "system" fn get_resource_layout_era(p: *mut c_void, out: *mut u8) 
         }
     }
     w32(b, ERA_LAYOUT_BYTES - 8, t.dimension);
+}
+
+unsafe extern "system" fn get_resource_layout_era(p: *mut c_void, out: *mut u8) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    write_era_layout(tex(p), out);
     S_OK
 }
 
@@ -820,14 +828,7 @@ pub unsafe extern "system" fn XGComputeOptimalDepthStencilTileModes(
     S_OK
 }
 
-/// Xbox One (`xg_x.dll`): `HRESULT XGCreateTexture2DComputer(const XG_TEXTURE2D_DESC*, XGTextureAddressComputer**)`.
-/// Translates `XG_TEXTURE2D_DESC` to a `D3D12_RESOURCE_DESC` and reuses `Texture::new` with the
-/// 0xD40-byte ERA `XG_RESOURCE_LAYOUT` vtable (`vtbl_era`).
-pub unsafe extern "system" fn XGCreateTexture2DComputer(desc: *const u8, out: *mut *mut c_void) -> HRESULT {
-    if desc.is_null() || out.is_null() {
-        return E_POINTER;
-    }
-    *out = std::ptr::null_mut();
+unsafe fn texture_from_xg_tex2d_desc(desc: *const u8) -> Result<Texture, HRESULT> {
     let raw = std::slice::from_raw_parts(desc, 0x3C);
     let u = |o: usize| u32::from_le_bytes(raw[o..o + 4].try_into().unwrap());
     let width = u(0x00).max(1) as u64;
@@ -864,20 +865,175 @@ pub unsafe extern "system" fn XGCreateTexture2DComputer(desc: *const u8, out: *m
     }
     d12[0x30..0x34].copy_from_slice(&flags.to_le_bytes());
 
-    match Texture::new(&d12) {
+    Texture::new(&d12).map_err(|hr| {
+        static N: AtomicU32 = AtomicU32::new(0);
+        if N.fetch_add(1, Ordering::Relaxed) < 8 {
+            crate::xlog_warn!(
+                "XG Texture2D layout {hr:#x}: {width}x{height} mips={mips} array={array} fmt={format} samples={samples} bind={bind_flags:#x} tile={tile_mode}"
+            );
+        }
+        hr
+    })
+}
+
+unsafe fn texture_from_xg_tex1d_desc(desc: *const u8) -> Result<Texture, HRESULT> {
+    let raw = std::slice::from_raw_parts(desc, 0x30);
+    let u = |o: usize| u32::from_le_bytes(raw[o..o + 4].try_into().unwrap());
+    let width = u(0x00).max(1) as u64;
+    let mips = u(0x04) as u16;
+    let array = u(0x08).max(1) as u16;
+    let format = u(0x0C);
+    let bind_flags = u(0x14);
+    let tile_mode = u(0x28);
+
+    let mut d12 = [0u8; 0x38];
+    d12[0x00..0x04].copy_from_slice(&2u32.to_le_bytes()); // TEXTURE1D
+    d12[0x10..0x18].copy_from_slice(&width.to_le_bytes());
+    d12[0x18..0x1C].copy_from_slice(&1u32.to_le_bytes());
+    d12[0x1C..0x1E].copy_from_slice(&array.to_le_bytes());
+    d12[0x1E..0x20].copy_from_slice(&mips.to_le_bytes());
+    d12[0x20..0x24].copy_from_slice(&format.to_le_bytes());
+    d12[0x24..0x28].copy_from_slice(&1u32.to_le_bytes());
+    let layout: u32 = if tile_mode == 8 { 1 } else { 0 };
+    d12[0x2C..0x30].copy_from_slice(&layout.to_le_bytes());
+    // 1D textures in Texture::new only model UAV/SRV (not RT/DS flags).
+    let flags: u32 = if bind_flags & 0x80 != 0 { 4 } else { 0 };
+    d12[0x30..0x34].copy_from_slice(&flags.to_le_bytes());
+
+    Texture::new(&d12).map_err(|hr| {
+        static N: AtomicU32 = AtomicU32::new(0);
+        if N.fetch_add(1, Ordering::Relaxed) < 8 {
+            crate::xlog_warn!(
+                "XG Texture1D layout {hr:#x}: width={width} mips={mips} array={array} fmt={format} bind={bind_flags:#x} tile={tile_mode}"
+            );
+        }
+        hr
+    })
+}
+
+unsafe fn texture_from_xg_tex3d_desc(desc: *const u8) -> Result<Texture, HRESULT> {
+    let raw = std::slice::from_raw_parts(desc, 0x34);
+    let u = |o: usize| u32::from_le_bytes(raw[o..o + 4].try_into().unwrap());
+    let width = u(0x00).max(1) as u64;
+    let height = u(0x04).max(1);
+    let depth = u(0x08).max(1) as u16;
+    let mips = u(0x0C) as u16;
+    let format = u(0x10);
+    let bind_flags = u(0x18);
+    let tile_mode = u(0x2C);
+
+    let mut d12 = [0u8; 0x38];
+    d12[0x00..0x04].copy_from_slice(&4u32.to_le_bytes()); // TEXTURE3D
+    d12[0x10..0x18].copy_from_slice(&width.to_le_bytes());
+    d12[0x18..0x1C].copy_from_slice(&height.to_le_bytes());
+    d12[0x1C..0x1E].copy_from_slice(&depth.to_le_bytes());
+    d12[0x1E..0x20].copy_from_slice(&mips.to_le_bytes());
+    d12[0x20..0x24].copy_from_slice(&format.to_le_bytes());
+    d12[0x24..0x28].copy_from_slice(&1u32.to_le_bytes());
+    let layout: u32 = if tile_mode == 8 { 1 } else { 0 };
+    d12[0x2C..0x30].copy_from_slice(&layout.to_le_bytes());
+    // 3D volumes in Texture::volume only model UAV/SRV (not RT/DS flags).
+    let flags: u32 = if bind_flags & 0x80 != 0 { 4 } else { 0 };
+    d12[0x30..0x34].copy_from_slice(&flags.to_le_bytes());
+
+    Texture::new(&d12).map_err(|hr| {
+        static N: AtomicU32 = AtomicU32::new(0);
+        if N.fetch_add(1, Ordering::Relaxed) < 8 {
+            crate::xlog_warn!(
+                "XG Texture3D layout {hr:#x}: {width}x{height}x{depth} mips={mips} fmt={format} bind={bind_flags:#x} tile={tile_mode}"
+            );
+        }
+        hr
+    })
+}
+
+/// Xbox One (`xg_x.dll`): `HRESULT XGCreateTexture1DComputer(const XG_TEXTURE1D_DESC*, XGTextureAddressComputer**)`.
+pub unsafe extern "system" fn XGCreateTexture1DComputer(desc: *const u8, out: *mut *mut c_void) -> HRESULT {
+    if desc.is_null() || out.is_null() {
+        return E_POINTER;
+    }
+    *out = std::ptr::null_mut();
+    match texture_from_xg_tex1d_desc(desc) {
         Ok(tex) => {
             *out = Box::into_raw(Box::new(Computer { vtbl: vtbl_era().as_ptr(), refs: AtomicU32::new(1), tex })) as *mut c_void;
             S_OK
         }
-        Err(hr) => {
-            static N: AtomicU32 = AtomicU32::new(0);
-            if N.fetch_add(1, Ordering::Relaxed) < 8 {
-                crate::xlog_warn!(
-                    "XGCreateTexture2DComputer {hr:#x}: {width}x{height} mips={mips} array={array} fmt={format} samples={samples} bind={bind_flags:#x} tile={tile_mode}"
-                );
-            }
-            hr
+        Err(hr) => hr,
+    }
+}
+
+/// Xbox One (`xg_x.dll`): `HRESULT XGComputeTexture1DLayout(const XG_TEXTURE1D_DESC*, XG_RESOURCE_LAYOUT*)`.
+pub unsafe extern "system" fn XGComputeTexture1DLayout(desc: *const u8, out: *mut u8) -> HRESULT {
+    if desc.is_null() || out.is_null() {
+        return E_POINTER;
+    }
+    match texture_from_xg_tex1d_desc(desc) {
+        Ok(tex) => {
+            write_era_layout(&tex, out);
+            S_OK
         }
+        Err(hr) => hr,
+    }
+}
+
+/// Xbox One (`xg_x.dll`): `HRESULT XGCreateTexture3DComputer(const XG_TEXTURE3D_DESC*, XGTextureAddressComputer**)`.
+pub unsafe extern "system" fn XGCreateTexture3DComputer(desc: *const u8, out: *mut *mut c_void) -> HRESULT {
+    if desc.is_null() || out.is_null() {
+        return E_POINTER;
+    }
+    *out = std::ptr::null_mut();
+    match texture_from_xg_tex3d_desc(desc) {
+        Ok(tex) => {
+            *out = Box::into_raw(Box::new(Computer { vtbl: vtbl_era().as_ptr(), refs: AtomicU32::new(1), tex })) as *mut c_void;
+            S_OK
+        }
+        Err(hr) => hr,
+    }
+}
+
+/// Xbox One (`xg_x.dll`): `HRESULT XGComputeTexture3DLayout(const XG_TEXTURE3D_DESC*, XG_RESOURCE_LAYOUT*)`.
+pub unsafe extern "system" fn XGComputeTexture3DLayout(desc: *const u8, out: *mut u8) -> HRESULT {
+    if desc.is_null() || out.is_null() {
+        return E_POINTER;
+    }
+    match texture_from_xg_tex3d_desc(desc) {
+        Ok(tex) => {
+            write_era_layout(&tex, out);
+            S_OK
+        }
+        Err(hr) => hr,
+    }
+}
+
+/// Xbox One (`xg_x.dll`): `HRESULT XGCreateTexture2DComputer(const XG_TEXTURE2D_DESC*, XGTextureAddressComputer**)`.
+/// Translates `XG_TEXTURE2D_DESC` to a `D3D12_RESOURCE_DESC` and reuses `Texture::new` with the
+/// 0xD40-byte ERA `XG_RESOURCE_LAYOUT` vtable (`vtbl_era`).
+pub unsafe extern "system" fn XGCreateTexture2DComputer(desc: *const u8, out: *mut *mut c_void) -> HRESULT {
+    if desc.is_null() || out.is_null() {
+        return E_POINTER;
+    }
+    *out = std::ptr::null_mut();
+    match texture_from_xg_tex2d_desc(desc) {
+        Ok(tex) => {
+            *out = Box::into_raw(Box::new(Computer { vtbl: vtbl_era().as_ptr(), refs: AtomicU32::new(1), tex })) as *mut c_void;
+            S_OK
+        }
+        Err(hr) => hr,
+    }
+}
+
+/// Xbox One (`xg_x.dll`): `HRESULT XGComputeTexture2DLayout(const XG_TEXTURE2D_DESC*, XG_RESOURCE_LAYOUT*)`.
+/// Computes the 0xD40-byte ERA `XG_RESOURCE_LAYOUT` directly without allocating a computer object.
+pub unsafe extern "system" fn XGComputeTexture2DLayout(desc: *const u8, out: *mut u8) -> HRESULT {
+    if desc.is_null() || out.is_null() {
+        return E_POINTER;
+    }
+    match texture_from_xg_tex2d_desc(desc) {
+        Ok(tex) => {
+            write_era_layout(&tex, out);
+            S_OK
+        }
+        Err(hr) => hr,
     }
 }
 

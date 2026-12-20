@@ -143,5 +143,55 @@ fn xbox_one_xg_exports_compute_optimal_modes_and_texture2d_computer() {
         let size = u64::from_le_bytes(layout[0..8].try_into().unwrap());
         assert!(size >= 256 * 256 * 4, "unexpected layout size {size}");
         assert_eq!(release(out), 0);
+
+        // Direct XGComputeTexture2DLayout must match GetResourceLayout without overflowing 0xD40 bytes.
+        assert_eq!(XGComputeTexture2DLayout(std::ptr::null(), layout.as_mut_ptr()), crate::util::E_POINTER);
+        assert_eq!(XGComputeTexture2DLayout(raw.as_ptr(), std::ptr::null_mut()), crate::util::E_POINTER);
+        let mut guarded = [0xA5u8; 0xD40 + 16];
+        assert_eq!(XGComputeTexture2DLayout(raw.as_ptr(), guarded.as_mut_ptr()), crate::util::S_OK);
+        assert_eq!(&guarded[..0xD40], &layout[..]);
+        assert_eq!(&guarded[0xD40..], &[0xA5u8; 16], "must not write past ERA_LAYOUT_BYTES (0xD40)");
+        let align = u64::from_le_bytes(guarded[8..16].try_into().unwrap());
+        assert!(align >= 0x1000 && align.is_power_of_two(), "unexpected alignment {align:#x}");
+
+        // Valid XG_TEXTURE1D_DESC: width=256, 1 mip, 1 array, R8G8B8A8_UNORM (28), LINEAR (8)
+        let mut raw1d = [0u8; 0x30];
+        raw1d[0x00..0x04].copy_from_slice(&256u32.to_le_bytes());
+        raw1d[0x04..0x08].copy_from_slice(&1u32.to_le_bytes());
+        raw1d[0x08..0x0C].copy_from_slice(&1u32.to_le_bytes());
+        raw1d[0x0C..0x10].copy_from_slice(&28u32.to_le_bytes());
+        raw1d[0x28..0x2C].copy_from_slice(&8u32.to_le_bytes());
+        let mut l1d = [0u8; 0xD40];
+        assert_eq!(XGComputeTexture1DLayout(raw1d.as_ptr(), l1d.as_mut_ptr()), crate::util::S_OK);
+        let sz1d = u64::from_le_bytes(l1d[0..8].try_into().unwrap());
+        assert!(sz1d >= 256 * 4, "unexpected 1D layout size {sz1d}");
+        let mut c1d: *mut std::ffi::c_void = std::ptr::null_mut();
+        assert_eq!(XGCreateTexture1DComputer(raw1d.as_ptr(), &mut c1d), crate::util::S_OK);
+        assert!(!c1d.is_null());
+        let rel1: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32 =
+            std::mem::transmute(*(*(c1d as *const *const usize)).add(1));
+        assert_eq!(rel1(c1d), 0);
+
+        // Valid XG_TEXTURE3D_DESC: 8x8x16, 1 mip, R16_UNORM (56), LINEAR (8)
+        let mut raw3d = [0u8; 0x34];
+        raw3d[0x00..0x04].copy_from_slice(&8u32.to_le_bytes());
+        raw3d[0x04..0x08].copy_from_slice(&8u32.to_le_bytes());
+        raw3d[0x08..0x0C].copy_from_slice(&16u32.to_le_bytes());
+        raw3d[0x0C..0x10].copy_from_slice(&1u32.to_le_bytes());
+        raw3d[0x10..0x14].copy_from_slice(&56u32.to_le_bytes());
+        raw3d[0x2C..0x30].copy_from_slice(&8u32.to_le_bytes());
+        let mut guarded3d = [0x5Au8; 0xD40 + 16];
+        assert_eq!(XGComputeTexture3DLayout(raw3d.as_ptr(), guarded3d.as_mut_ptr()), crate::util::S_OK);
+        let sz3d = u64::from_le_bytes(guarded3d[0..8].try_into().unwrap());
+        let align3d = u64::from_le_bytes(guarded3d[8..16].try_into().unwrap());
+        assert!(sz3d >= 8 * 8 * 16 * 2, "unexpected 3D layout size {sz3d}");
+        assert!(align3d >= 0x100 && align3d.is_power_of_two(), "unexpected 3D alignment {align3d:#x}");
+        assert_eq!(&guarded3d[0xD40..], &[0x5Au8; 16], "must not write past ERA_LAYOUT_BYTES (0xD40)");
+        let mut c3d: *mut std::ffi::c_void = std::ptr::null_mut();
+        assert_eq!(XGCreateTexture3DComputer(raw3d.as_ptr(), &mut c3d), crate::util::S_OK);
+        assert!(!c3d.is_null());
+        let rel3: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32 =
+            std::mem::transmute(*(*(c3d as *const *const usize)).add(1));
+        assert_eq!(rel3(c3d), 0);
     }
 }
