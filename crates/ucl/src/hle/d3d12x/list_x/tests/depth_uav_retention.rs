@@ -50,6 +50,18 @@ fn make_tracked_resource(
 
 #[test]
 fn resource_barrier_retains_depth_and_stencil_twins_across_early_release_and_submit() {
+    // A concurrent sweep can remove our batch from the global retirement queue before it
+    // drops the COM references outside the lock. Isolate the exact post-sweep refcounts.
+    const CHILD: &str = "UCL_TEST_DEPTH_UAV_RETIREMENT_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        crate::gpu::recomp::runner::run_child_test(
+            "hle::d3d12x::list_x::tests::depth_uav_retention::resource_barrier_retains_depth_and_stencil_twins_across_early_release_and_submit",
+            CHILD,
+            "depth UAV submission retirement",
+        );
+        return;
+    }
+
     #[repr(C)]
     struct FakeList {
         vt: *const usize,
