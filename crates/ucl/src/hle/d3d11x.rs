@@ -3412,7 +3412,7 @@ unsafe fn sync_child_if_placement(inner: *mut c_void, obj: *mut c_void, va_overr
             // auxiliary pointer, while ordinary SRVs retain their view.
             let resource = &*(obj as *const D3D11ChildObj);
             if let Some(pending) = &resource.pending_texture {
-                sync_streamed_texture(inner, resource.inner, pending);
+                sync_streamed_texture(inner, pending, || resource.inner);
                 return;
             }
             let eff_va = if !va_override.is_null() {
@@ -3427,13 +3427,13 @@ unsafe fn sync_child_if_placement(inner: *mut c_void, obj: *mut c_void, va_overr
         Some(ChildKind::View) => {
             let view = &*(obj as *const D3D11ChildObj);
             if let Some(pending) = &view.pending_texture {
-                if pending.first.load(Ordering::Acquire) != 0 {
-                    let mut res = RetainedPc(ptr::null_mut());
+                let mut res = RetainedPc(ptr::null_mut());
+                sync_streamed_texture(inner, pending, || {
                     let get_res: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) =
                         std::mem::transmute(pc_slot(view.inner, 7));
                     get_res(view.inner, &mut res.0);
-                    sync_streamed_texture(inner, res.0, pending);
-                }
+                    res.0
+                });
                 return;
             }
             let eff_va = if !va_override.is_null() {
@@ -8052,9 +8052,22 @@ impl StreamedTexture {
 // A title can reserve placement memory, create the texture and its SRVs, then
 // map the lower-resolution levels before the top mip. Never form a slice
 // across an uncommitted part of the allocation.
-unsafe fn sync_streamed_texture(inner: *mut c_void, res: *mut c_void, pending: &StreamedTexture) {
+unsafe fn sync_streamed_texture(
+    inner: *mut c_void, pending: &StreamedTexture, resource: impl FnOnce() -> *mut c_void,
+) {
     let prev = pending.first.load(Ordering::Acquire) as usize;
-    if res.is_null() || prev == 0 {
+    if prev == 0 {
+        return;
+    }
+    // Probe the next mip before GetResource and GetDesc. A title can commit
+    // it between two binds in the same frame, so retry on every bind.
+    if let Some(mip) = pending.layout.get(prev - 1) {
+        if readable_cpu_bytes((pending.va + mip.offset) as *const c_void) == 0 {
+            return;
+        }
+    }
+    let res = resource();
+    if res.is_null() {
         return;
     }
     let mut d = D3D11_TEXTURE2D_DESC::default();
@@ -8080,7 +8093,7 @@ unsafe fn sync_streamed_texture(inner: *mut c_void, res: *mut c_void, pending: &
     for (m, &mip) in pending.layout[..prev].iter().enumerate().rev() {
         let src = (pending.va + mip.offset) as *const c_void;
         let size = mip.pitch_elems * mip.height_elems * bpe;
-        if readable_cpu_bytes(src) == 0 { break; }
+        if m + 1 < prev && readable_cpu_bytes(src) == 0 { break; }
         // Physical pages can be mapped as separate adjacent regions, or
         // change while streaming. Copy a complete level before detiling.
         use windows_sys::Win32::System::{Diagnostics::Debug::ReadProcessMemory, Threading::GetCurrentProcess};
@@ -10442,6 +10455,7 @@ mod tests {
         struct MockView {
             vtbl: *const usize,
             texture: *mut c_void,
+            queries: u32,
         }
         #[repr(C)]
         struct MockContext {
@@ -10452,7 +10466,9 @@ mod tests {
         }
         unsafe extern "system" fn release(_: *mut c_void) -> u32 { 1 }
         unsafe extern "system" fn resource(this: *mut c_void, out: *mut *mut c_void) {
-            *out = (*this.cast::<MockView>()).texture;
+            let view = &mut *this.cast::<MockView>();
+            view.queries += 1;
+            *out = view.texture;
         }
         unsafe extern "system" fn desc(_: *mut c_void, out: *mut D3D11_TEXTURE2D_DESC) {
             let d = &mut *out;
@@ -10505,7 +10521,7 @@ mod tests {
             let ctx = ptr::addr_of_mut!(pc).cast();
             let mut vt = slots.as_ptr();
             let tex = ptr::addr_of_mut!(vt).cast();
-            let mut srv = MockView { vtbl: slots.as_ptr(), texture: tex };
+            let mut srv = MockView { vtbl: slots.as_ptr(), texture: tex, queries: 0 };
             let res = wrap_child(tex, ChildKind::Resource, ptr::null_mut());
             let view = wrap_child(ptr::addr_of_mut!(srv).cast(), ChildKind::View, ptr::null_mut());
             let mut d = D3D11_TEXTURE2D_DESC::default();
@@ -10520,6 +10536,7 @@ mod tests {
             assert_eq!(pc.queried, tex);
             assert_eq!(pc.clamps, [(tex, 1.0)]);
             sync_child_if_placement(ctx, view, ptr::null());
+            assert_eq!(srv.queries, 0);
             assert_eq!(pc.uploads.len(), 2);
             if let Some(lod) = request {
                 let mut wrapper = D3D11ContextStdObj {
@@ -10543,6 +10560,7 @@ mod tests {
             assert_eq!(pc.clamps.last(), Some(&(tex, request.unwrap_or(0.0))));
             sync_child_if_placement(ctx, res, ptr::null());
             sync_child_if_placement(ctx, view, ptr::null());
+            assert_eq!(srv.queries, 1);
             assert_eq!(pc.uploads, [(tex, 1, 0x22, 1024), (tex, 2, 0x44, 512), (tex, 0, 0x11, 2048)]);
             child_release(view);
             child_release(res);
