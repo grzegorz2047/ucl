@@ -4861,9 +4861,22 @@ mod tests {
 
     #[test]
     fn slot146_and_legacy26_scoped_uma_buffer_barriers_emit_scoped_and_fail_closed() {
-        let Ok(dev) = crate::gpu::recomp::runner::device() else {
-            crate::gpu::recomp::runner::skip_test("no GPU for scoped UMA buffer barrier test");
+        // The resolver must fall back to a global barrier when a shared registry
+        // is busy. Parallel tests can own these locks even under VRAM_TEST_LOCK.
+        // Exercise the uncontended contract, including all negative cases, alone.
+        const CHILD: &str = "UCL_TEST_SCOPED_UMA_BARRIERS_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            crate::gpu::recomp::runner::run_child_test(
+                "hle::d3d12x::list_x::barriers_and_copies::tests::slot146_and_legacy26_scoped_uma_buffer_barriers_emit_scoped_and_fail_closed",
+                CHILD,
+                "scoped UMA buffer barriers",
+            );
             return;
+        }
+        let Ok(dev) = crate::gpu::recomp::runner::device() else {
+            // Start the marker on its own line even with a serial libtest prefix.
+            println!();
+            crate::gpu::recomp::runner::child_skip("no GPU for scoped UMA buffer barrier test");
         };
 
         #[repr(C)]
