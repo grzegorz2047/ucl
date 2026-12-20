@@ -2331,7 +2331,8 @@ unsafe fn replay_with_cb_state(
     let mut local_rs_bound = false;
     let mut ptr_scratch = [ptr::null_mut(); 128];
     let trace = DIAG_TRACE_ACTIVE.load(Ordering::Relaxed);
-    for cmd in cmds {
+    let mut remaining = cmds.iter();
+    while let Some(cmd) = remaining.next() {
         match cmd {
             RecCmd::SetShader { pc_slot: s, obj } => {
                 let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *const *mut c_void, u32) =
@@ -2410,7 +2411,23 @@ unsafe fn replay_with_cb_state(
             RecCmd::BindSrvSingle { pc_slot: s, slot, wrap, pc } => {
                 sync_child_if_placement(inner, wrap.as_ptr(), ptr::null());
                 v2_shadow_srv_one(imm_ctx, *s, *slot, pc.as_ptr());
-                bind_raw_pc_slot(inner, *s, *slot, pc.as_ptr());
+                // Only merge adjacent views in the same shader stage. Samplers
+                // share this command, but have a different slot limit.
+                ptr_scratch[0] = pc.as_ptr();
+                let mut n = 1;
+                if *slot < 127 && pc_srv_slot_to_stage(*s).is_some() {
+                    while let Some(RecCmd::BindSrvSingle { pc_slot, slot: next, wrap, pc }) = remaining.as_slice().first() {
+                        if pc_slot != s || *next != *slot + n as u32 || *next >= 128 {
+                            break;
+                        }
+                        sync_child_if_placement(inner, wrap.as_ptr(), ptr::null());
+                        v2_shadow_srv_one(imm_ctx, *s, *next, pc.as_ptr());
+                        ptr_scratch[n] = pc.as_ptr();
+                        n += 1;
+                        remaining.next();
+                    }
+                }
+                bind_pc_slots(inner, *s, *slot, &ptr_scratch[..n]);
             }
             RecCmd::BindSrvArray { pc_slot: s, start, wraps, pcs } => {
                 let n = pcs.len().min(ptr_scratch.len());
@@ -2429,7 +2446,10 @@ unsafe fn replay_with_cb_state(
                 exec_remap_cb_imm(imm_ctx, *dst_stage as usize, *dst_slot as usize, *src_stage as usize, *src_slot as usize, Some(bound));
             }
             RecCmd::RemapSrv { dst_stage, dst_slot, src_stage, src_slot } => {
-                exec_remap_srv_imm(imm_ctx, *dst_stage as usize, *dst_slot as usize, *src_stage as usize, *src_slot as usize);
+                exec_remap_srv_imm(
+                    imm_ctx, *dst_stage as usize, *dst_slot as usize, *src_stage as usize, *src_slot as usize,
+                    Some((&mut remaining, &mut ptr_scratch)),
+                );
             }
             RecCmd::CSSetUavs { start, uavs, init_counts } => {
                 let n = uavs.len().min(ptr_scratch.len());
@@ -3065,6 +3085,7 @@ unsafe fn exec_remap_srv_imm(
     dst_slot: usize,
     src_stage: usize,
     src_slot: usize,
+    batch: Option<(&mut std::slice::Iter<'_, RecCmd>, &mut [*mut c_void; 128])>,
 ) {
     if dst_stage >= 6 || src_stage >= 6 || dst_slot >= 128 || src_slot >= 128 {
         return;
@@ -3088,9 +3109,26 @@ unsafe fn exec_remap_srv_imm(
                 pc_srv as usize
             );
         }
+    } else if let Some((remaining, views)) = batch {
+        // Remaps only read the original bindings, even when a destination
+        // is the source of the next remap. Leave the shadow untouched.
+        views[0] = pc_srv;
+        let mut n = 1;
+        while let Some(RecCmd::RemapSrv { dst_stage: stage, dst_slot: slot, src_stage: src, src_slot: index }) =
+            remaining.as_slice().first()
+        {
+            if *stage as usize != dst_stage || *slot as usize != dst_slot + n
+                || *slot >= 128 || *src >= 6 || *index >= 128
+            {
+                break;
+            }
+            views[n] = (*v2.srv_shadow)[*src as usize][*index as usize].as_ptr();
+            n += 1;
+            remaining.next();
+        }
+        bind_pc_slots(v2.inner, STAGE_PC_SRV_SLOT[dst_stage], dst_slot as u32, &views[..n]);
+        return;
     }
-    // Bind directly to PC D3D11 without overwriting srv_shadow[dst_stage][dst_slot],
-    // so a subsequent identity remap restores the slot's originally bound SRV.
     bind_raw_pc_slot(v2.inner, STAGE_PC_SRV_SLOT[dst_stage], dst_slot as u32, pc_srv);
 }
 
@@ -3113,7 +3151,7 @@ unsafe extern "system" fn ctx_remap_srv_v2(
         });
         return;
     }
-    exec_remap_srv_imm(this, dst_stage as usize, dst_slot as usize, src_stage as usize, src_slot as usize);
+    exec_remap_srv_imm(this, dst_stage as usize, dst_slot as usize, src_stage as usize, src_slot as usize, None);
 }
 
 // Compile-time verification of Xbox One inline context struct layouts!
@@ -4537,9 +4575,14 @@ unsafe extern "system" fn ctx_set_fast_resources_debug(
 
 #[inline(always)]
 unsafe fn bind_raw_pc_slot(inner: *mut c_void, pc_slot_idx: usize, slot: u32, pc_obj: *mut c_void) {
+    bind_pc_slots(inner, pc_slot_idx, slot, &[pc_obj]);
+}
+
+#[inline(always)]
+unsafe fn bind_pc_slots(inner: *mut c_void, pc_slot_idx: usize, start: u32, objects: &[*mut c_void]) {
     let f: unsafe extern "system" fn(*mut c_void, u32, u32, *const *mut c_void) =
         std::mem::transmute(pc_slot(inner, pc_slot_idx));
-    f(inner, slot, 1, &pc_obj);
+    f(inner, start, objects.len() as u32, objects.as_ptr());
 }
 
 unsafe extern "system" fn ctx_begin_resource_batch(
@@ -10219,6 +10262,120 @@ mod tests {
             assert_eq!((a.adds, a.releases), (3, 3));
             v2_clear_srv_shadow(imm);
             assert_eq!((b.adds, b.releases), (3, 3));
+        }
+    }
+
+    #[test]
+    fn replay_groups_adjacent_srv_slots_and_preserves_remap_sources() {
+        type Ptr = *mut c_void;
+        #[repr(C)]
+        struct View { vtbl: *const usize, refs: u32 }
+        #[repr(C)]
+        struct Context { vtbl: *const usize, calls: Vec<(usize, u32, Vec<Ptr>)> }
+
+        unsafe extern "system" fn add(this: Ptr) -> u32 {
+            let view = &mut *this.cast::<View>();
+            view.refs += 1;
+            view.refs
+        }
+        unsafe extern "system" fn release(this: Ptr) -> u32 {
+            let view = &mut *this.cast::<View>();
+            view.refs -= 1;
+            view.refs
+        }
+        unsafe extern "system" fn set<const S: usize>(this: Ptr, start: u32, n: u32, views: *const Ptr) {
+            let values = std::slice::from_raw_parts(views, n as usize).to_vec();
+            (*this.cast::<Context>()).calls.push((S, start, values));
+        }
+        unsafe extern "system" fn upload(
+            this: Ptr, dst: Ptr, _: u32, _: *const D3D11BoxRaw, src: *const c_void, _: u32, _: u32,
+        ) {
+            (*this.cast::<Context>()).calls.push((48, *src.cast::<u8>() as u32, vec![dst]));
+        }
+
+        unsafe {
+            let vtbl = [0, add as usize, release as usize];
+            let mut first = View { vtbl: vtbl.as_ptr(), refs: 1 };
+            let mut second = View { vtbl: vtbl.as_ptr(), refs: 1 };
+            let a = ptr::addr_of_mut!(first).cast();
+            let b = ptr::addr_of_mut!(second).cast();
+            let nil = ptr::null_mut();
+            let mut slots = [0usize; 68];
+            slots[8] = set::<8> as usize;
+            slots[10] = set::<10> as usize;
+            slots[48] = upload as usize;
+            slots[67] = set::<67> as usize;
+            let mut pc = Context { vtbl: slots.as_ptr(), calls: Vec::new() };
+            let mut shadow = std::array::from_fn(|_| std::array::from_fn(|_| RetainedPc(ptr::null_mut())));
+            let mut ctx: D3D11ContextXV2Obj = std::mem::zeroed();
+            ctx.abi_v2 = 1;
+            ctx.srv_shadow = &mut shadow;
+            ctx.inner = ptr::addr_of_mut!(pc).cast();
+            let imm = ptr::addr_of_mut!(ctx).cast();
+            let play = |cmds: &[RecCmd]| replay_recorded_cmds(imm, cmds, 0, false);
+            let bind = |pc_slot, slot, view, wrap| RecCmd::BindSrvSingle {
+                pc_slot, slot, pc: RetainedPc::from_raw(view), wrap: RetainedChild::from_raw(wrap),
+            };
+
+            // Composed SRVs retain the resource for placement sync, even inside a run.
+            let mut bytes = [11u8, 22];
+            let mut buffers = [0u32; 2];
+            let [ra, rb] = buffers.each_mut().map(|p| ptr::from_mut(p).cast::<c_void>());
+            let mut resources = [ra, rb].map(|inner| {
+                let mut obj: D3D11ChildObj = std::mem::zeroed();
+                obj.vtbl = child_res_vtbl_v2();
+                obj.refs = AtomicU32::new(1);
+                obj.inner = inner;
+                obj.placement_size = 1;
+                obj.placement_fast_ok = 1;
+                obj
+            });
+            for (obj, byte) in resources.iter_mut().zip(&mut bytes) {
+                obj.placement_va = ptr::from_mut(byte).cast();
+            }
+            v2_shadow_srv_one(imm, 8, 126, a);
+            play(&[
+                bind(8, 125, a, ptr::addr_of_mut!(resources[0]).cast()), bind(8, 126, nil, nil),
+                bind(8, 127, b, ptr::addr_of_mut!(resources[1]).cast()), bind(8, 128, nil, nil),
+            ]);
+            assert_eq!(pc.calls, [
+                (48, 11, vec![ra]), (48, 22, vec![rb]), (8, 125, vec![a, nil, b]), (8, 128, vec![nil]),
+            ]);
+            assert!(resources.iter().all(|obj| obj.refs.load(Ordering::Relaxed) == 1));
+            assert_eq!((first.refs, second.refs), (2, 2));
+
+            // Swapping the ends of the run must not change later remap sources.
+            pc.calls.clear();
+            let remap = |dst_stage, dst_slot, src_slot| RecCmd::RemapSrv {
+                dst_stage, dst_slot, src_stage: 4, src_slot,
+            };
+            play(&[
+                remap(4, 125, 127), remap(4, 126, 126), remap(4, 127, 125), remap(4, 128, 125),
+                remap(4, 0, 125), remap(4, 2, 127), remap(5, 3, 125), remap(5, 3, 126), remap(5, 4, 128),
+            ]);
+            let mut expected = if d3d11_diag_enabled() {
+                vec![(8, 125, vec![b]), (8, 126, vec![nil]), (8, 127, vec![a])]
+            } else {
+                vec![(8, 125, vec![b, nil, a])]
+            };
+            expected.extend([(8, 0, vec![a]), (8, 2, vec![b]), (67, 3, vec![a]), (67, 3, vec![nil])]);
+            assert_eq!(pc.calls, expected);
+
+            pc.calls.clear();
+            play(&[
+                bind(8, 2, a, nil), bind(8, 4, b, nil), bind(67, 5, a, nil),
+                bind(10, 0, a, nil), bind(10, 1, b, nil), bind(67, 6, b, nil),
+                RecCmd::ExecuteCommandList {
+                    cmds: std::sync::Arc::new(vec![bind(67, 7, a, nil)]), restore: false,
+                },
+                bind(67, 8, b, nil), remap(5, 9, 125),
+            ]);
+            assert_eq!(pc.calls, [
+                (8, 2, vec![a]), (8, 4, vec![b]), (67, 5, vec![a]), (10, 0, vec![a]),
+                (10, 1, vec![b]), (67, 6, vec![b]), (67, 7, vec![a]), (67, 8, vec![b]), (67, 9, vec![a]),
+            ]);
+            v2_clear_srv_shadow(imm);
+            assert_eq!((first.refs, second.refs), (1, 1));
         }
     }
 
