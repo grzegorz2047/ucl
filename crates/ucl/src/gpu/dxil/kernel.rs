@@ -854,7 +854,20 @@ fn translate_on_this_thread(
         && !all_masks
         && (!has_lds || precise_lds_sopk)
     {
-        super::mask_exchange::plan_with(&cfg, precise_lds_sopk, allow_batch)
+        let mut plan = super::mask_exchange::plan_with(&cfg, precise_lds_sopk, allow_batch);
+        if has_lds && precise_lds_sopk && allow_batch && compute
+            && crate::gpu::recomp::pso::x64_execz_middle_wanted()
+            && compact != Some(true)
+            && !super::compact::large(&cfg) && !super::compact::atomic_candidate(&cfg)
+            && !crate::gpu::recomp::emit::x64_global_waitcnt_order_wanted()
+            && crate::gpu::recomp::emit::x64_partner_present_verified_wanted()
+            && !crate::gpu::recomp::emit::x64_compute_linearize_wanted()
+        {
+            if let Entry::Compute(cs) = &entry {
+                super::lanes::execz_middle::refine(&mut cfg, cs, &waterfall_seeds, &mut plan);
+            }
+        }
+        plan
     } else {
         Default::default()
     };

@@ -291,6 +291,7 @@ fn key(hash: u64) -> ShaderKey {
         nv_user_zero: false,
         exact_rcp: false,
         compact_lds: false,
+        execz_middle: false,
         cache_dir: "cache".into(),
     }
 }
@@ -1231,6 +1232,7 @@ fn nv_user_zero_partitions_only_graphics_cache_identities_and_keys() {
         nv_user_zero: false,
         exact_rcp: false,
         compact_lds: false,
+        execz_middle: false,
         cache_dir: PathBuf::from("cache"),
     };
     let key_on = ShaderKey { nv_user_zero: true, ..key_off.clone() };
@@ -1981,8 +1983,127 @@ fn compact_lds_cache_identity_is_scoped() {
     assert_eq!(actual.len(), 16);
     assert!(actual.bytes().all(|b| b.is_ascii_hexdigit()));
     for stage in [Stage::Vertex,Stage::Pixel,Stage::Mesh,Stage::Geometry] {
-        assert!(!compact_lds_candidate(&[],stage,true));
+        assert!(!split_compute_modes(&[], stage, true).0);
     }
-    assert!(!compact_lds_candidate(&[],Stage::Compute,false));
-    assert!(!compact_lds_candidate(&[],Stage::Compute,true));
+    assert!(!split_compute_modes(&[], Stage::Compute, false).0);
+    assert!(!split_compute_modes(&[], Stage::Compute, true).0);
+}
+
+#[test]
+fn x64_execz_middle_is_opt_in_and_split_compute_only() {
+    assert!(!parse_x64_execz_middle(None));
+    for raw in ["", "0", "true", "01", "1.0", "2"] {
+        assert!(!parse_x64_execz_middle(Some(raw)));
+    }
+    assert!(parse_x64_execz_middle(Some(" 1 ")));
+    let enabled = std::env::var("UCL_X64_EXECZ_MIDDLE").is_ok_and(|s| s.trim() == "1");
+    assert_eq!(x64_execz_middle_wanted(), enabled);
+    assert_eq!(compute_policy_key().x64_execz_middle, enabled);
+    assert!(!compute_policy_key_for_shader(&[]).x64_execz_middle);
+    for stage in [Stage::Pixel, Stage::Vertex, Stage::Geometry, Stage::Mesh, Stage::Compute] {
+        assert!(!split_compute_modes(&[], stage, false).1);
+        assert!(!split_compute_modes(&[], stage, true).1);
+    }
+    let off = ShaderKey { split_wave64: true, ..key(7) };
+    let on = ShaderKey { execz_middle: true, ..off.clone() };
+    let cache = Mutex::new(ShaderCache::new(1 << 20));
+    for (k, marker) in [(off.clone(), 2), (on.clone(), 3)] {
+        let c = cached_shader(&cache, k, b"example", || Ok(compiled(marker))).unwrap();
+        assert_eq!(c.dxil, synthetic_dxil(marker));
+    }
+    for (k, marker) in [(on, 3), (off, 2)] {
+        let c = cached_shader(&cache, k, b"example", || panic!("expected RAM hit")).unwrap();
+        assert_eq!(c.dxil, synthetic_dxil(marker));
+    }
+}
+
+#[test]
+fn x64_execz_middle_separates_whole_and_rerouted_chain_cache() {
+    use translated::{compact_lds_identity, rerouted_identity, x64_execz_middle_identity as salt};
+    assert_eq!(salt(0, true), 0);
+    assert_eq!(salt(42, false), 42);
+    assert_ne!(salt(42, true), compact_lds_identity(42, true));
+    let dir = std::env::temp_dir().join(format!("ucl-execz-middle-{}", std::process::id()));
+    let blob = b"execz-middle";
+    let regular = 42;
+    let direct = 77;
+    let path = |id| translated::file(&dir, id, blob, Stage::Compute, 0, 1, true);
+    for compact in [false, true] {
+        let off = compact_lds_identity(regular, compact);
+        let on = salt(off, true);
+        let a = rerouted_identity(off, direct);
+        let b = rerouted_identity(on, salt(direct, true));
+        for (base, changed) in [(off, on), (a, b)] {
+            assert_ne!(base, changed);
+            assert_ne!(path(base), path(changed));
+            let mut item = compiled(7);
+            item.dispatch_chain = Some(Arc::new(crate::gpu::dxil::kernel::DispatchChain {
+                dwords_per_group: 8,
+                pieces: vec![synthetic_dxil(2), synthetic_dxil(3)],
+            }));
+            translated::store_in(&path(base), base, blob, &item);
+            assert!(translated::load_in(&path(base), changed, blob).is_none());
+            let hit = translated::load_in(&path(base), base, blob).unwrap();
+            assert_eq!(hit.dxil, item.dxil);
+            assert_eq!(hit.dispatch_chain.unwrap().pieces, item.dispatch_chain.unwrap().pieces);
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn x64_execz_middle_real_selector_rejects_opposite_chain() {
+    use crate::gpu::xbox::tests::{fssm, sample, CODE};
+    use translated::{compact_lds_identity, rerouted_identity, x64_execz_middle_identity as salt};
+    let container = |wave64: bool, threads: [u32; 3]| {
+        let mut f = fssm(&CODE, &[(6, 0)]);
+        f[0x138..0x13c].copy_from_slice(&(1u32 << 15).to_le_bytes());
+        for (i, n) in threads.into_iter().enumerate() {
+            f[0x13c + 4*i..0x140 + 4*i].copy_from_slice(&n.to_le_bytes());
+        }
+        f[0xd4..0xd8].copy_from_slice(&(if wave64 { 0u32 } else { 0x20 }).to_le_bytes());
+        sample(5, &[f])
+    };
+    let blob = container(true, [8, 8, 1]);
+    let cs = Stage::Compute;
+    let active = x64_execz_middle_wanted();
+    let (compact, enabled) = split_compute_modes(&blob, cs, true);
+    assert_eq!(enabled, active);
+    assert_eq!(compute_policy_key_for_shader(&blob).x64_execz_middle, active);
+    assert!(!split_compute_modes(&blob, cs, false).1);
+    assert!(!split_compute_modes(&blob, Stage::Mesh, true).1);
+    assert!(!split_compute_modes(&container(false, [8, 8, 1]), cs, true).1);
+    assert!(!split_compute_modes(&container(true, [8, 8, 2]), cs, true).1);
+
+    let regular = compact_lds_identity(translated::effective_identity(42, &blob, cs), compact);
+    let explicit = compact_lds_identity(translated::effective_identity_for(77, &blob, cs, true), compact);
+    let route = |middle, rerouted| {
+        let id = salt(regular, middle);
+        if rerouted { rerouted_identity(id, salt(explicit, middle)) } else { id }
+    };
+    for rerouted in [false, true] {
+        let dir = std::env::temp_dir().join(format!("ucl-execz-selector-{}-{rerouted}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let file = |id| translated::file(&dir, id, &blob, cs, 0, 1, true);
+        let chain = |marker| {
+            let mut item = compiled(marker);
+            item.dispatch_chain = Some(Arc::new(crate::gpu::dxil::kernel::DispatchChain {
+                dwords_per_group: 8,
+                pieces: vec![synthetic_dxil(marker), synthetic_dxil(3)],
+            }));
+            item
+        };
+        let other = route(!active, rerouted);
+        let expected = route(active, rerouted);
+        translated::store_in(&file(other), other, &blob, &chain(2));
+        let built = translated::cached_rerouted(&dir, 42, 77, &blob, cs, 0, 1, true,
+            || Ok((chain(8), rerouted))).unwrap();
+        assert_eq!(built.dxil, synthetic_dxil(8));
+        assert_eq!(translated::load_in(&file(other), other, &blob).unwrap().dxil, synthetic_dxil(2));
+        assert_eq!(translated::load_in(&file(expected), expected, &blob).unwrap().dxil, synthetic_dxil(8));
+        let hit = translated::cached_rerouted(&dir, 42, 77, &blob, cs, 0, 1, true,
+            || panic!("expected translated cache hit")).unwrap();
+        assert_eq!(hit.dispatch_chain.unwrap().pieces[0], synthetic_dxil(8));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

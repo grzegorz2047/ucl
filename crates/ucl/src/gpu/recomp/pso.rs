@@ -51,6 +51,7 @@ pub(crate) struct ComputePolicyKey {
     pub x64_partner_present_verified: bool,
     pub x64_compute_linearize: bool,
     pub x64_compact_lds: bool,
+    pub x64_execz_middle: bool,
     pub two_pass_mesh_preclear_nan: bool,
     pub compute_follow_samplers: bool,
     pub direct_compact: Option<bool>,
@@ -61,27 +62,43 @@ pub(crate) struct ComputePolicyKey {
     pub exact_rcp: bool,
 }
 
-/// Filter the cache namespace before lowering. This conservative subset can still
-/// fall back to the original storage planner if the CFG needs counter synchronization.
-fn compact_lds_candidate(blob: &[u8], stage: Stage, split: bool) -> bool {
+pub(crate) fn parse_x64_execz_middle(raw: Option<&str>) -> bool {
+    raw.is_some_and(|s| s.trim() == "1")
+}
+
+pub(crate) fn x64_execz_middle_wanted() -> bool {
+    parse_x64_execz_middle(std::env::var("UCL_X64_EXECZ_MIDDLE").ok().as_deref())
+}
+
+// Before translation, scope both experiments by the same FSSM and program as direct_compute.
+// The middle-branch pass may still decline a 64-thread program after inspecting its CFG.
+fn split_compute_modes(blob: &[u8], stage: Stage, split: bool) -> (bool, bool) {
     use crate::gpu::dxil::kernel::compact_lds;
-    if !split || stage != Stage::Compute || !compact_lds::enabled() {
-        return false;
+    const OFF: (bool, bool) = (false, false);
+    if !split || stage != Stage::Compute {
+        return OFF;
     }
-    let Some(sh) = xbox::parse(blob) else { return false };
-    let Some(f) = sh.fssm.iter().find(|f| f.stages.first().is_some_and(|s| s.hw == 6)) else { return false };
-    let Some(Mode::Compute(cs)) = interface(blob, &sh, f) else { return false };
-    if !compact_lds::candidate(&cs, true, split) {
-        return false;
+    let compact = compact_lds::enabled();
+    let middle = x64_execz_middle_wanted();
+    if !compact && !middle {
+        return OFF;
     }
-    let Some(p) = f.programs.first() else { return false };
-    let Some(code) = f.data.get(p.offset..p.offset.saturating_add(p.len)) else { return false };
-    super::fssm_wave64(f, code)
+    let Some(sh) = xbox::parse(blob) else { return OFF };
+    let Some(f) = sh.fssm.iter().find(|f| f.stages.first().is_some_and(|s| s.hw == 6)) else { return OFF };
+    let Some(Mode::Compute(cs)) = interface(blob, &sh, f) else { return OFF };
+    let compact = compact && compact_lds::candidate(&cs, true, split);
+    let middle = middle && cs.threads.iter().try_fold(1u32, |n, &d| n.checked_mul(d)) == Some(64);
+    if !compact && !middle {
+        return OFF;
+    }
+    let Some(p) = f.programs.first() else { return OFF };
+    let Some(code) = f.data.get(p.offset..p.offset.saturating_add(p.len)) else { return OFF };
+    if super::fssm_wave64(f, code) { (compact, middle) } else { OFF }
 }
 
 pub(crate) fn compute_policy_key_for_shader(shader: &[u8]) -> ComputePolicyKey {
     let mut k = compute_policy_key();
-    k.x64_compact_lds = k.x64_compact_lds && compact_lds_candidate(shader, Stage::Compute, true);
+    (k.x64_compact_lds, k.x64_execz_middle) = split_compute_modes(shader, Stage::Compute, true);
     if k.native_16bit_store
         && !crate::gpu::dxil::compute_blob_uses_native_16bit_store(shader)
     {
@@ -241,6 +258,7 @@ pub(crate) fn compute_policy_key() -> ComputePolicyKey {
         x64_partner_present_verified: crate::gpu::recomp::emit::x64_partner_present_verified_wanted(),
         x64_compute_linearize: crate::gpu::recomp::emit::x64_compute_linearize_wanted(),
         x64_compact_lds: crate::gpu::dxil::kernel::compact_lds::enabled(),
+        x64_execz_middle: x64_execz_middle_wanted(),
         two_pass_mesh_preclear_nan: crate::gpu::recomp::emit::two_pass_mesh_preclear_nan_wanted(),
         compute_follow_samplers: super::compute_follow_samplers_wanted(),
         // The HLSL path can route enormous compute programs through the direct translator too.
@@ -543,6 +561,7 @@ fn console_to_dxil_in_cache(
     }
     let nv_user_zero = matches!(stage, Stage::Vertex | Stage::Pixel) && crate::gpu::dxil::kernel::nv_user_zero_enabled();
     let exact_rcp = crate::gpu::dxil::kernel::exact_rcp_enabled();
+    let (compact_lds, execz_middle) = split_compute_modes(blob, stage, split_wave64);
     let key = ShaderKey {
         hash: crate::gpu::shader::fnv64(blob),
         stage,
@@ -553,7 +572,8 @@ fn console_to_dxil_in_cache(
         quad_sample_mask,
         nv_user_zero,
         exact_rcp,
-        compact_lds: compact_lds_candidate(blob, stage, split_wave64),
+        compact_lds,
+        execz_middle,
         cache_dir: cache_dir.to_path_buf(),
     };
     // with `UCL_DIRECT_DXIL` the disk entries live under their own identity (backend tag,
@@ -1439,6 +1459,13 @@ mod translated {
         out
     }
 
+    pub(super) fn x64_execz_middle_identity(ident: u64, active: bool) -> u64 {
+        if ident == 0 || !active {
+            return ident;
+        }
+        identity_for(&ident.to_string(), concat!("ucl-x64-execz-middle-v1-", env!("UCL_DIRECT_DXIL_SOURCE_ID")))
+    }
+
     pub(super) fn compact_lds_identity(ident: u64, active: bool) -> u64 {
         if ident == 0 || !active {
             return ident;
@@ -1463,9 +1490,12 @@ mod translated {
         if ident == 0 {
             return translate().map(|(c, _)| c);
         }
-        let compact = super::compact_lds_candidate(blob, stage, split);
+        let (compact, execz_middle) = super::split_compute_modes(blob, stage, split);
         let ident = compact_lds_identity(effective_identity(ident, blob, stage), compact);
         let rerouted_direct = compact_lds_identity(effective_identity_for(direct, blob, stage, true), compact);
+        // Salting both routes also isolates cached failures and complete dispatch-chain records.
+        let ident = x64_execz_middle_identity(ident, execz_middle);
+        let rerouted_direct = x64_execz_middle_identity(rerouted_direct, execz_middle);
         let rerouted = rerouted_identity(ident, rerouted_direct);
         for id in [ident, rerouted] {
             if let Some(c) = load_in(&file_for_ps(dir, id, blob, stage, sampler_base, windows, split, rt32_mask, quad_sample_mask), id, blob) {
@@ -1757,6 +1787,7 @@ struct ShaderKey {
     nv_user_zero: bool,
     exact_rcp: bool,
     compact_lds: bool,
+    execz_middle: bool,
     cache_dir: PathBuf,
 }
 
@@ -2466,6 +2497,7 @@ fn console_mesh_cs_with(
             nv_user_zero: false,
             exact_rcp: crate::gpu::dxil::kernel::exact_rcp_enabled(),
             compact_lds: false,
+            execz_middle: false,
             cache_dir: cache_dir.to_path_buf(),
         };
         let from_disk = || translated::cached_for(cache_dir, blob, Stage::Mesh, 0, windows, split, 0, || compile_one().map(|c| (c, false)));
@@ -2645,6 +2677,7 @@ pub fn console_direct_mesh(
             nv_user_zero: crate::gpu::dxil::kernel::nv_user_zero_enabled(),
             exact_rcp: crate::gpu::dxil::kernel::exact_rcp_enabled(),
             compact_lds: false,
+            execz_middle: false,
             cache_dir: dir.clone(),
         };
         let from_disk = || {
@@ -2811,6 +2844,7 @@ fn console_geometry_cs_with(
             nv_user_zero: false,
             exact_rcp: crate::gpu::dxil::kernel::exact_rcp_enabled(),
             compact_lds: false,
+            execz_middle: false,
             cache_dir: cache_dir.to_path_buf(),
         };
         let from_disk = || translated::cached_for(cache_dir, &blob, Stage::Geometry, 0, windows, split_wave64, 0, || compile_one().map(|c| (c, false)));

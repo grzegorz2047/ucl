@@ -307,7 +307,7 @@ fn succ_of(b: &CfgBlock) -> Succs {
 
 /// Reachable blocks in reverse post-order from the entry (iterative DFS) and the targets of
 /// retreating edges.
-fn order(blocks: &[CfgBlock]) -> (Vec<usize>, BTreeSet<usize>) {
+pub(super) fn order(blocks: &[CfgBlock]) -> (Vec<usize>, BTreeSet<usize>) {
     let n = blocks.len();
     let mut state = vec![0u8; n]; // 0 new, 1 on stack, 2 done
     let mut post = Vec::with_capacity(n);
