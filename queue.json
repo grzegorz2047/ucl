@@ -1,15 +1,41 @@
 {
   "schema_version": 1,
   "repo": "grzegorz2047/ucl",
-  "generated_at": "2026-12-20T14:13:22Z",
+  "generated_at": "2026-12-20T14:14:18Z",
   "counts": {
     "total_open_scanned": 2,
-    "gate_passing_candidates": 0,
-    "needing_tests": 0,
+    "gate_passing_candidates": 1,
+    "needing_tests": 1,
     "ready_to_merge": 0,
     "llm_cached": 0,
     "llm_calls_this_run": 0
   },
-  "items": [],
+  "items": [
+    {
+      "number": 89,
+      "title": "XMA: reuse the bit reservoir when decoding a frame",
+      "url": "https://github.com/grzegorz2047/ucl/pull/89",
+      "author": "grzegorz2047",
+      "base": "main",
+      "head_sha": "19082f795c9408c9d725cb22ae4d3d79a11b0c81",
+      "updated_at": "2026-12-20T13:53:10Z",
+      "goal": false,
+      "gpu_targets": [],
+      "needs_nvidia": false,
+      "needs_amd": false,
+      "test_tier": 1,
+      "areas": [
+        "area:hle",
+        "area:tests"
+      ],
+      "safe_checks": 0,
+      "not_yet_checks": 0,
+      "checked_by": [],
+      "disagrees": false,
+      "testing_hint": "Tier 1: clean merge + full cargo test suite + diff review [hle, tests; any GPU]",
+      "red_flags": [],
+      "triaged_by": "deterministic"
+    }
+  ],
   "ready_to_merge": []
 }
