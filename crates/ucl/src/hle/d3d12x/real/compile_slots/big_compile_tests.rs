@@ -471,25 +471,45 @@ fn advance_cpu_progress_requires_min_step_and_rejects_flat_cpu() {
 #[test]
 fn active_driver_compile_guard_tracks_live_cpu_progress_and_summary() {
     let started = Instant::now();
-    let _guard = ActiveDriverCompileGuard::enter(started, Some(0x062468c09af883b9), 945_064, false);
-    let summary = active_driver_compiles_summary();
-    assert!(summary.contains("rec=062468c09af883b9"), "summary missing record: {summary}");
-    assert!(summary.contains("945064B"), "summary missing DXIL size: {summary}");
-
+    let guard = ActiveDriverCompileGuard::enter(started, Some(0x062468c09af883b9), 945_064, false);
     let before = sample_active_driver_cpu_progress();
-    // Burn >= 25 ms of user-mode CPU so GetThreadTimes advances past the 10 ms threshold.
+    let cpu_before = {
+        let list = ACTIVE_DRIVER_COMPILES.lock().unwrap();
+        list.iter().find(|e| e.id == guard.id).unwrap().last_cpu_100ns
+    };
+
+    // A busy machine can give this thread less than 10 ms of CPU in 60 ms of wall time.
+    // Another compile can advance the shared token, so check our own entry as well.
     let burn_start = Instant::now();
     let mut acc = 0u64;
-    while burn_start.elapsed() < Duration::from_millis(60) {
+    let (summary, longest) = loop {
         for i in 0..50_000u64 {
             acc = acc.wrapping_mul(6364136223846793005).wrapping_add(i);
         }
         std::hint::black_box(acc);
-    }
+        if burn_start.elapsed() < Duration::from_millis(60) {
+            continue;
+        }
+        sample_active_driver_cpu_progress();
+        let progressed = ACTIVE_DRIVER_COMPILES.try_lock().is_ok_and(|list| {
+            list.iter().any(|e| e.id == guard.id && e.last_cpu_100ns >= cpu_before + CPU_PROGRESS_STEP_100NS)
+        });
+        if progressed {
+            let summary = active_driver_compiles_summary();
+            let longest = longest_active_driver_compile_ms();
+            // Both diagnostics use try_lock and can report contention.
+            if summary != "(locked)" && longest != 0 {
+                break (summary, longest);
+            }
+        }
+        assert!(burn_start.elapsed() < Duration::from_secs(5), "driver CPU sample timed out (progressed={progressed})");
+    };
+    assert!(summary.contains("rec=062468c09af883b9"), "summary missing record: {summary}");
+    assert!(summary.contains("945064B"), "summary missing DXIL size: {summary}");
     let after = sample_active_driver_cpu_progress();
     assert!(after > before, "burning CPU inside ActiveDriverCompileGuard must advance progress token");
-    assert!(longest_active_driver_compile_ms() >= 40);
-    drop(_guard);
+    assert!(longest >= 40);
+    drop(guard);
 }
 
 #[test]
