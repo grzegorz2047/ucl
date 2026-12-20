@@ -39,6 +39,7 @@ pub(super) fn begin(valid: bool) {
 
 #[inline]
 pub(in crate::hle::d3d12x) fn timed<T>(op: Op, f: impl FnOnce() -> T) -> T {
+    let _detail = super::super::texture_cost::page_part(op);
     let Some(mut w) = OPEN.get() else { return f() };
     if w.busy {
         w.overlap = true;
