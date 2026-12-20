@@ -307,9 +307,23 @@ pub(super) fn try_new_wine_maker(has_rbq: bool, view_keep: bool, view_poison: bo
     let env_alias = std::env::var("UCL_VIEW_ALIAS").ok().as_deref() == Some("1");
     let under_wine = crate::util::under_wine();
     if !env_alias || !under_wine || !has_rbq || view_keep || view_poison {
+        if under_wine || env_alias {
+            crate::xlog_info!(
+                "sparse page views: probe skipped (requested={env_alias}, Wine={under_wine}, rbq={has_rbq}, keep={view_keep}, poison={view_poison})"
+            );
+        }
         return None;
     }
-    let query_version = WineViewMaker::query_raw().ok().map(|i| i.version);
+    let query_version = match WineViewMaker::query_raw() {
+        Ok(info) => {
+            crate::xlog_info!("sparse page views: Wine ABI version={} (requires 1)", info.version);
+            Some(info.version)
+        }
+        Err(status) => {
+            crate::xlog_warn!("sparse page views: Wine query failed ({status:#x}), retaining pool copies");
+            None
+        }
+    };
     if !should_enable_page_views(env_alias, under_wine, query_version, has_rbq, view_keep, view_poison) {
         return None;
     }

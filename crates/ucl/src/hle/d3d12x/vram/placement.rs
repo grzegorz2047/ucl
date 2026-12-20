@@ -77,13 +77,14 @@ pub(super) unsafe fn reservable(dev: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) 
 /// `title_textures::mirror_source`).
 pub(in crate::hle::d3d12x) fn canonical_va(va: usize) -> usize {
     let _pages = part(Part::Pages);
-    let Some(src) = crate::hle::kernelx::mirrors::source(va) else { return va };
-    if crate::hle::kernelx::physical_page_at(va) {
+    use super::super::barrier_stats::page_gap::{timed, Op};
+    let Some(src) = timed(Op::Mirror, || crate::hle::kernelx::mirrors::source(va)) else { return va };
+    if timed(Op::Physical, || crate::hle::kernelx::physical_page_at(va)) {
         return va;
     }
     use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT};
     let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-    let mapped = unsafe { VirtualQuery(va as *const c_void, &mut m, std::mem::size_of_val(&m)) } != 0 && m.State == MEM_COMMIT;
+    let mapped = timed(Op::Region, || unsafe { VirtualQuery(va as *const c_void, &mut m, std::mem::size_of_val(&m)) }) != 0 && m.State == MEM_COMMIT;
     if mapped { va } else { src }
 }
 

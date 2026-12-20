@@ -1,6 +1,8 @@
 //! Reading and resetting the write watch, and what is measured of it.
 use super::*;
 
+mod reset_trace;
+
 /// `refresh` before the title's ExecuteCommandLists of `lists` (its own pointers), registering
 /// `tracked_writes` for page-view remap protection before `sparse::before_execute` releases `STATE`
 /// and scanning any cooled `HOT_BLOCK`s overlapped by `tracked_reads` on submit.
@@ -192,20 +194,30 @@ pub(super) unsafe fn take_written_with_options(
     let split = super::super::write_watch_stats::deep();
     let watch_flags = if split_reset { 0 } else { WRITE_WATCH_FLAG_RESET };
     let bounded = bound_watch_pages();
+    let trace_reset = split_reset && reset_trace::enabled();
     while at < end {
         let capacity = if bounded { watch_page_limit(at, end, buf.len()) } else { buf.len() };
         if capacity == 0 { return false; }
         let mut n = capacity;
-        let t = (split || measurement.is_some()).then(std::time::Instant::now);
+        let t = (split || measurement.is_some() || trace_reset).then(std::time::Instant::now);
         let failed = GetWriteWatch(watch_flags, at as *const c_void, end - at, buf.as_mut_ptr(), &mut n, page) != 0;
+        let queried = trace_reset.then(std::time::Instant::now);
+        let mut reset_failed = 0u64;
         if !failed && split_reset && n > 0 {
             let page_bytes = (*page as usize).max(0x1000);
             for_each_coalesced_page_run(&buf[..n], page_bytes, |run_start, run_len| {
-                let _ = ResetWriteWatch(run_start as *const c_void, run_len);
+                let result = ResetWriteWatch(run_start as *const c_void, run_len);
+                reset_failed += u64::from(result != 0);
             });
         }
         if let Some(t) = t {
             let took = t.elapsed();
+            if let Some(queried) = queried {
+                reset_trace::record(
+                    end - at, if failed { &[] } else { &buf[..n] }, *page, failed,
+                    reset_failed, queried.saturating_duration_since(t), took,
+                );
+            }
             if split {
                 let pages = if failed { 0 } else { n };
                 if let Some(log) = deep_log.as_deref_mut() {

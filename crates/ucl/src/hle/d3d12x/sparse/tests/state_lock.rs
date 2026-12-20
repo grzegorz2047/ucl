@@ -1,6 +1,33 @@
 use super::*;
 
 #[test]
+fn mirror_backing_counts_only_private_tiles_and_unions_cpu_pages() {
+    let mut mapped = FxHashMap::default();
+    let mut mirrors = FxHashMap::default();
+    let mut pinned = FxHashMap::default();
+    let mut aliases = FxHashMap::default();
+    let a = 0x100 * TILE;
+    let b = 0x200 * TILE;
+    mirrors.insert(a, vec![1, 2, 3, 4, 5, 6, 7]);
+    mirrors.insert(b, vec![8, 9]);
+    for (w, src, tile, holes) in [
+        (1, a, (0, 0), 0xFFFE), (2, a, (0, 1), 0xFFFC), // two private L1 copies, two CPU pages
+        (3, a, (1, 0), 0xFFFE),                         // L0 over the same source
+        (4, a, LAZY, 0), (5, b, (0, 3), 0), (6, 0, (0, 4), 0), // lazy, stale, own; 7 unmapped
+        (8, b, (0, 2), 0xFFFE), (9, b, (0, 2), 0xFFFE), // shared pool tile
+    ] {
+        mapped.insert(w, TileEntry { src, ..TileEntry::with_holes(tile, holes) });
+    }
+    pinned.insert((0, 0), 1);
+    aliases.insert((0, 2), [8, 9].into_iter().collect());
+    let b = mirror_backing(&mirrors, &mapped, &pinned, &aliases, |h| h == 1);
+    assert_eq!(b, MirrorBacking {
+        private_l1: 2, private_l0: 1, alias_refs: 2, pinned_l1: 1,
+        unpinned_partial_l1: 1, source_pages: 3,
+    });
+}
+
+#[test]
 fn memory_counts_committed_pages_and_separates_devices_and_retired_pools() {
     let holes = [0xFFFE, 0xFFF0].into_iter(); // one committed page, then four
     let (pools, occupied, retired, committed) = memory_byte_counts(7, 7, 1, 60, 1, holes);

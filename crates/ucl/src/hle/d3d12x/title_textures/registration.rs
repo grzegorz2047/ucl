@@ -265,15 +265,16 @@ pub(in crate::hle::d3d12x) unsafe fn register_gpu_owned(
 /// when nothing is mapped at `va` itself, else `va`. A physical page mapped at `va` counts
 /// before its first use too, while it is still reserved memory (`kernelx::physical_page_at`).
 pub(super) fn mirror_source(va: usize) -> usize {
-    let Some(src) = crate::hle::kernelx::mirrors::source(va) else { return va };
-    if crate::hle::kernelx::physical_page_at(va) {
+    use super::super::barrier_stats::page_gap::{timed, Op};
+    let Some(src) = timed(Op::Mirror, || crate::hle::kernelx::mirrors::source(va)) else { return va };
+    if timed(Op::Physical, || crate::hle::kernelx::physical_page_at(va)) {
         return va;
     }
     use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT};
     #[cfg(test)]
     tests::QUERIES.with(|n| n.set(n.get() + 1));
     let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-    let mapped = unsafe { VirtualQuery(va as *const c_void, &mut m, std::mem::size_of_val(&m)) } != 0 && m.State == MEM_COMMIT;
+    let mapped = timed(Op::Region, || unsafe { VirtualQuery(va as *const c_void, &mut m, std::mem::size_of_val(&m)) }) != 0 && m.State == MEM_COMMIT;
     if mapped { va } else { src }
 }
 
@@ -281,7 +282,8 @@ pub(super) fn mirror_source(va: usize) -> usize {
 /// texture over pages of a GPU view the queue's page mappings named is read at `va`, each page
 /// where it is kept (no lock of AWAY, no VirtualQuery); any other as `mirror_source` says.
 pub(super) fn source_of(va: usize, size: usize) -> (usize, bool) {
-    if crate::hle::kernelx::mirrors::touched(va, size) {
+    use super::super::barrier_stats::page_gap::{timed, Op};
+    if timed(Op::Touched, || crate::hle::kernelx::mirrors::touched(va, size)) {
         return (va, true);
     }
     (mirror_source(va), false)

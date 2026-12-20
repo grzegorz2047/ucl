@@ -295,6 +295,8 @@ pub(crate) enum TitleOtherPart {
     DefDraw = 3,
 }
 
+pub(super) mod page_gap;
+
 static PRESENT_TID: AtomicU32 = AtomicU32::new(0);
 static PRESENT_EPOCH: AtomicU64 = AtomicU64::new(0);
 static GAP_WALL_US: AtomicU64 = AtomicU64::new(0);
@@ -663,10 +665,14 @@ impl GapEdge {
 
 fn end_present_thread_gap() {
     let Some(start) = GAP_START.with(Cell::take) else { return };
+    let page_cost = page_gap::take();
     if let Some((wall, cpu)) = GapEdge::sample().and_then(|end| end.since(start)) {
         GAP_WALL_US.fetch_add(wall, Ordering::Relaxed);
         GAP_CPU_100NS.fetch_add(cpu, Ordering::Relaxed);
         GAP_SAMPLES.fetch_add(1, Ordering::Relaxed);
+        if let Some(line) = page_cost.and_then(|w| w.line(wall)) {
+            crate::xlog_info!("D3D12.X: {line}");
+        }
     }
 }
 
@@ -759,7 +765,9 @@ impl CpuPhaseSpan {
             }
         }
         if logging_enabled() && IN_CPU_SPAN_DEPTH.with(|d| d.get() == 0) {
-            GAP_START.with(|s| s.set(GapEdge::sample()));
+            let start = GapEdge::sample();
+            page_gap::begin(start.is_some());
+            GAP_START.with(|s| s.set(start));
         }
         (exclusive_us, in_present)
     }
