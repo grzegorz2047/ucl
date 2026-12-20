@@ -1628,9 +1628,21 @@ impl StreamDecoder {
     /// Decode one WMA/XMA frame from `self.reservoir`.
     /// Returns `(more_frames, got_frame)`.
     fn decode_frame(&mut self, out_frame: &mut [[f32; SAMPLES_PER_FRAME]; MAX_CHANNELS_PER_STREAM]) -> (bool, bool) {
+        // Move the storage out while the bit reader borrows it. Restore it even
+        // when a truncated frame makes the decoder return early.
+        let data = std::mem::take(&mut self.reservoir.buf);
+        let result = self.decode_frame_bits(&data, out_frame);
+        self.reservoir.buf = data;
+        result
+    }
+
+    fn decode_frame_bits(
+        &mut self,
+        data: &[u8],
+        out_frame: &mut [[f32; SAMPLES_PER_FRAME]; MAX_CHANNELS_PER_STREAM],
+    ) -> (bool, bool) {
         let st = static_tables();
-        let data = self.reservoir.buf.clone();
-        let mut br = BitReader::new(&data, self.num_saved_bits);
+        let mut br = BitReader::new(data, self.num_saved_bits);
         br.skip_bits(self.frame_offset);
 
         let len = if self.len_prefix {

@@ -10,6 +10,24 @@ fn quant_gains_match_power_at_and_beyond_both_limits() {
 }
 
 #[test]
+fn truncated_frame_leaves_the_reservoir_ready_for_reuse() {
+    let mut decoder = StreamDecoder::new(Version::Xma2, 1, 48_000);
+    let storage = decoder.reservoir.buf.as_ptr();
+    decoder.packet_loss = false;
+    decoder.reservoir.put_bits(XMA_LOG2_FRAME_SIZE, 100);
+    decoder.num_saved_bits = XMA_LOG2_FRAME_SIZE;
+    let mut output = [[0.0; SAMPLES_PER_FRAME]; MAX_CHANNELS_PER_STREAM];
+    assert_eq!(decoder.decode_frame(&mut output), (false, false));
+    assert!(decoder.packet_loss);
+    assert_eq!(decoder.reservoir.buf.as_ptr(), storage);
+    assert_eq!(decoder.reservoir.bit_pos, XMA_LOG2_FRAME_SIZE);
+
+    decoder.reservoir.reset();
+    decoder.reservoir.put_bits(8, 0xab);
+    assert_eq!(decoder.reservoir.buf[0], 0xab);
+}
+
+#[test]
 fn incomplete_continuation_remains_buffered_for_the_next_packet() {
     let mut decoder = StreamDecoder::new(Version::Xma2, 1, 48_000);
     decoder.packet_loss = false;
