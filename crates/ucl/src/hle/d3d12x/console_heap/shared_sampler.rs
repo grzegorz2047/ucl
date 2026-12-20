@@ -64,6 +64,61 @@ pub(super) struct GlobalSampler {
     pub(super) leases: PublishLeases,
 }
 
+/// Key by descriptor contents. A source slot can be reused while a previously recorded
+/// draw still references the packed table. Preserve exact float bits, including NaNs.
+fn sampler_key(d: &D3D12_SAMPLER_DESC) -> [u32; 13] {
+    let [r, g, b, a] = d.BorderColor.map(f32::to_bits);
+    [
+        d.Filter.0 as u32, d.AddressU.0 as u32, d.AddressV.0 as u32, d.AddressW.0 as u32,
+        d.MipLODBias.to_bits(), d.MaxAnisotropy, d.ComparisonFunc.0 as u32, r, g, b, a,
+        d.MinLOD.to_bits(), d.MaxLOD.to_bits(),
+    ]
+}
+
+struct PackedSamplerTable {
+    first: u32,
+    ready: std::sync::OnceLock<()>,
+}
+
+/// Packed tables own immutable ranges of the standard half for the lifetime of the heap.
+/// The comparison half, including the mirror of slot zero, is never scratch space.
+struct PackedSamplerCache {
+    descs: Box<[D3D12_SAMPLER_DESC]>,
+    packed_tables: std::collections::HashMap<Vec<[u32; 13]>, std::sync::Arc<PackedSamplerTable>>,
+}
+
+impl PackedSamplerCache {
+    fn new() -> Self {
+        Self {
+            descs: vec![zero_sampler(); GLOBAL_SAMPLER_HALF as usize].into_boxed_slice(),
+            packed_tables: std::collections::HashMap::new(),
+        }
+    }
+
+    fn table(
+        &mut self,
+        descs: &[D3D12_SAMPLER_DESC],
+        free: &mut Vec<(u32, u32)>,
+        next: &mut u32,
+        cap: u32,
+    ) -> Option<std::sync::Arc<PackedSamplerTable>> {
+        let mut words = [[0u32; 13]; PC_TABLE_MAX as usize];
+        let key = words.get_mut(..descs.len())?;
+        for (k, d) in key.iter_mut().zip(descs) {
+            *k = sampler_key(d);
+        }
+        if let Some(table) = self.packed_tables.get(&*key) {
+            return Some(table.clone());
+        }
+        let first = take_range(free, next, cap, descs.len() as u32)?;
+        let table = std::sync::Arc::new(PackedSamplerTable { first, ready: std::sync::OnceLock::new() });
+        self.packed_tables.insert(key.to_vec(), table.clone());
+        Some(table)
+    }
+}
+
+static PACKED_SAMPLER_CACHE: Mutex<Option<PackedSamplerCache>> = Mutex::new(None);
+
 unsafe impl Send for GlobalSampler {}
 
 pub(super) static GLOBAL_SAMPLER: Mutex<Option<GlobalSampler>> = Mutex::new(None);
@@ -109,19 +164,21 @@ pub unsafe fn shared_sampler_heap(dev: &ID3D12Device) -> bool {
             dev.CreateSampler(&zero_cmp, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: (cpu + k * inc as u64) as usize });
         }
         crate::xlog_info!("console descriptor heaps: one shader-visible PC sampler heap of {GLOBAL_SAMPLER_MAX} descriptors ({GLOBAL_SAMPLER_HALF} standard + {GLOBAL_SAMPLER_HALF} mirrored comparison) for all sampler heaps");
+        let pack_tables = crate::hle::xg::is_xbox_one_mode();
         *g = Some(GlobalSampler {
             dev: dev.clone(),
             heap,
             cpu,
             inc,
             cap: GLOBAL_SAMPLER_HALF,
-            // Reserve slot 0 as the immutable point-wrap zero sampler for empty/zeroed S# entries
-            // (and slot 1024 as its comparison-filter mirror).
-            next: 1,
+            // An exhausted PC root table needs a whole contiguous zero range. A single
+            // zero followed by another heap's live samplers is unsafe for dynamic indexing.
+            next: if pack_tables { PC_TABLE_MAX } else { 1 },
             free: Vec::new(),
             retired: VecDeque::new(),
             leases: PublishLeases::default(),
         });
+        *PACKED_SAMPLER_CACHE.lock().unwrap() = pack_tables.then(PackedSamplerCache::new);
     }
     true
 }
@@ -197,6 +254,67 @@ pub fn global_sampler_heap() -> Option<ID3D12DescriptorHeap> {
     GLOBAL_SAMPLER.lock().unwrap().as_ref().map(|s| s.heap.clone())
 }
 
+/// Record the D3D12 sampler description written to `GLOBAL_SAMPLER[index]` so native PC DXIL
+/// packed sampler tables can materialize descriptors legally via `CreateSampler`.
+pub fn note_sampler_desc(index: u32, desc: D3D12_SAMPLER_DESC) {
+    let mut guard = PACKED_SAMPLER_CACHE.lock().unwrap();
+    if let Some(slot) = guard.as_mut().and_then(|cache| cache.descs.get_mut(index as usize)) {
+        *slot = desc;
+    }
+}
+
+/// CPU staging copies rename the sampler index before it reaches a visible table.
+pub(super) fn copy_sampler_desc(src: u32, dst: u32) {
+    let mut guard = PACKED_SAMPLER_CACHE.lock().unwrap();
+    let Some(cache) = guard.as_mut() else { return };
+    if let Some(desc) = cache.descs.get(src as usize).copied() {
+        if let Some(slot) = cache.descs.get_mut(dst as usize) {
+            *slot = desc;
+        }
+    }
+}
+
+/// Reserve from the same allocator as ordinary pages. An exhausted heap uses the reserved
+/// zero table rather than recycling an address still referenced by a command list.
+pub(super) unsafe fn resolve_packed_sampler_table(idxs: &[u32]) -> Option<u64> {
+    if idxs.is_empty() || idxs.len() > PC_TABLE_MAX as usize {
+        return None;
+    }
+    let mut descs = [D3D12_SAMPLER_DESC::default(); PC_TABLE_MAX as usize];
+    let descs = &mut descs[..idxs.len()];
+    let (dev, g_cpu, g_gpu, g_inc, table) = {
+        let mut global = GLOBAL_SAMPLER.lock().unwrap();
+        let s = global.as_mut()?;
+        let gpu = s.heap.GetGPUDescriptorHandleForHeapStart().ptr;
+        let mut guard = PACKED_SAMPLER_CACHE.lock().unwrap();
+        let cache = guard.as_mut()?;
+        for (desc, &idx) in descs.iter_mut().zip(idxs) {
+            *desc = *cache.descs.get(idx as usize)?;
+        }
+        let Some(table) = cache.table(descs, &mut s.free, &mut s.next, s.cap) else {
+            return Some(gpu);
+        };
+        (s.dev.clone(), s.cpu, gpu, s.inc, table)
+    };
+    // Another recording thread can find this entry before the descriptors have been written.
+    // Publish once, outside both heap locks, before returning its GPU handle to either caller.
+    table.ready.get_or_init(|| {
+        let raw_dev = dev.as_raw();
+        let adopted = super::super::real::is_adopted(raw_dev);
+        for (j, desc) in descs.iter().enumerate() {
+            let dst = g_cpu + (table.first + j as u32) as u64 * g_inc as u64;
+            if adopted {
+                let f: unsafe extern "system" fn(*mut std::ffi::c_void, *const D3D12_SAMPLER_DESC, u64) =
+                    std::mem::transmute(super::super::real::orig_fn(raw_dev, 22));
+                f(raw_dev, desc, dst);
+            } else {
+                dev.CreateSampler(desc, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: dst as usize });
+            }
+        }
+    });
+    Some(g_gpu + table.first as u64 * g_inc as u64)
+}
+
 /// Whether `obj` (a title's sampler heap) has its descriptors in the shared sampler heap.
 pub fn in_global_sampler(obj: usize) -> bool {
     HEAPS.read().unwrap().iter().any(|h| h.obj == obj && h.sampler && !h.pages.is_empty())
@@ -227,5 +345,40 @@ pub(in crate::hle::d3d12x) fn zero_sampler() -> D3D12_SAMPLER_DESC {
         BorderColor: [0.0; 4],
         MinLOD: 0.0,
         MaxLOD: if linear { 1000.0 } else { 0.0 },
+    }
+}
+
+#[cfg(test)]
+mod packed_tests {
+    use super::*;
+
+    #[test]
+    fn packed_tables_share_the_standard_allocator_without_overwriting_mirrors_or_live_tables() {
+        let mut cache = PackedSamplerCache::new();
+        let mut next = PC_TABLE_MAX;
+        let mut free = Vec::new();
+        let cap = GLOBAL_SAMPLER_HALF;
+        let page = take_range(&mut free, &mut next, cap, SAMPLER_PAGE_SLOTS).unwrap();
+        assert_eq!(page, PC_TABLE_MAX);
+        let a = zero_sampler();
+        let b = D3D12_SAMPLER_DESC { MipLODBias: 1.0, ..a };
+        let packed = cache.table(&[a, b], &mut free, &mut next, cap).unwrap();
+        assert_eq!(packed.first, page + SAMPLER_PAGE_SLOTS);
+        let remaining = cap - next;
+        assert_eq!(take_range(&mut free, &mut next, cap, remaining), Some(packed.first + 2));
+        assert_eq!(next, GLOBAL_SAMPLER_HALF);
+
+        // A changed pair cannot wrap into the zero table, a live range or a comparison mirror.
+        assert!(cache.table(&[b, a], &mut free, &mut next, cap).is_none());
+        assert_eq!(next, cap);
+        let hit = cache.table(&[a, b], &mut free, &mut next, cap).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&packed, &hit));
+
+        // Only a range released by its previous owner may be used for a fresh pair.
+        free.push((page, SAMPLER_PAGE_SLOTS));
+        let fresh = cache.table(&[b, a], &mut free, &mut next, cap).unwrap();
+        assert_eq!(fresh.first, page);
+        assert!(fresh.first + 2 <= packed.first);
+        assert_eq!(cache.packed_tables.len(), 2);
     }
 }

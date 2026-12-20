@@ -2030,12 +2030,16 @@ fn resolve_pc_graphics_ops(ops: &mut PcGfxOps, list: usize, rs: usize) -> Result
     Ok(())
 }
 
-unsafe fn replay_pc_graphics_ops(list: &ID3D12GraphicsCommandList, ops: PcGfxOps) {
+unsafe fn replay_pc_graphics_ops(list: &ID3D12GraphicsCommandList, ops: PcGfxOps, table_slots: Option<&[u16]>) {
     invalidate_pc_root_cache(list.as_raw(), true);
     for op in ops {
         match op {
             PcGfxOp::Table(i, handle) => {
-                if let Some(gpu) = super::console_heap::pc_gpu_table_handle(handle) {
+                let max_slots = table_slots
+                    .and_then(|v| v.get(i as usize).copied())
+                    .filter(|&n| n > 0)
+                    .map(u32::from);
+                if let Some(gpu) = super::console_heap::pc_gpu_table_handle(handle, max_slots) {
                     list.SetGraphicsRootDescriptorTable(i, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu });
                 }
             }

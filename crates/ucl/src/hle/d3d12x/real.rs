@@ -1991,8 +1991,7 @@ use descriptor_heaps::*;
 
 mod views;
 use views::*;
-pub(super) use views::dev_create_sampler_x;
-pub(super) use views::trace_buffer_uav_clear;
+pub(super) use views::{dev_create_sampler_x, stage_aligned_cbv, trace_buffer_uav_clear};
 pub(super) use views::view_at::{
     HARD_PRESSURE_SWEEP_BATCH_LIMIT as VIEW_AT_HARD_SWEEP_BATCH,
     PinFlags as ViewAtPinFlags, active as view_at_release_active,

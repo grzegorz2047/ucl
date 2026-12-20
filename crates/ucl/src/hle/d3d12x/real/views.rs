@@ -737,7 +737,7 @@ unsafe impl Send for AlignedCbvRing {}
 static ALIGNED_CBV_RING: Mutex<Option<AlignedCbvRing>> = Mutex::new(None);
 static ALIGNED_CBV_CUR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-unsafe fn stage_aligned_cbv(this: *mut c_void, console_va: u64, size: u32) -> Option<u64> {
+pub(in crate::hle::d3d12x) unsafe fn stage_aligned_cbv(this: *mut c_void, console_va: u64, size: u32) -> Option<u64> {
     const RING_CAP: usize = 64 << 20; // 64 MiB raw PC upload ring (zero mid-frame wraparound)
     let copy_len = size as usize;
     let aligned_len = (copy_len + 255) & !255;
@@ -779,7 +779,12 @@ unsafe fn stage_aligned_cbv(this: *mut c_void, console_va: u64, size: u32) -> Op
                 *const windows::core::GUID,
                 *mut *mut c_void,
             ) -> HRESULT;
-            let raw_create: RawCreateCommitted = std::mem::transmute(orig_fn(this, 27));
+            let create_ptr = if super::is_adopted(this) {
+                orig_fn(this, 27)
+            } else {
+                *(*(this as *const *const usize)).add(27)
+            };
+            let raw_create: RawCreateCommitted = std::mem::transmute(create_ptr);
             let mut raw_res: *mut c_void = std::ptr::null_mut();
             let iid = <ID3D12Resource as windows::core::Interface>::IID;
             let hr = raw_create(
@@ -864,7 +869,7 @@ pub(super) unsafe extern "system" fn dev_create_cbv_x(this: *mut c_void, desc: *
     super::super::gpu_view_demand::want(super::super::gpu_view_demand::Path::Cbv, va, size as u64);
     let _slot_guard = begin_untracked_slot_overwrite(&slot);
     super::super::console_heap::write(&slot, &words);
-    if slot.pc_srv != 0 && super::graphics_pso::embedded_dxil_active() {
+    if slot.pc_srv != 0 && (crate::hle::xg::is_xbox_one_mode() || super::graphics_pso::embedded_dxil_active()) {
         let raw_pc_va = if va == 0 { 0 } else { super::super::list_x::pc_va_of(va) };
         let pc_va = if va != 0 && (raw_pc_va == 0 || (raw_pc_va & 255) != 0) {
             stage_aligned_cbv(this, va, size).unwrap_or(0)
@@ -905,6 +910,10 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn dev_create_sampler_x(this: 
         f(this, &cmp, slot.pc_uav);
     }
     super::super::console_heap::publish(&slot, false, 0);
+    if slot.shared_srv != 0 && crate::hle::xg::is_xbox_one_mode() {
+        let mirror = desc.as_ref().copied().unwrap_or_else(super::super::console_heap::zero_sampler);
+        super::super::console_heap::note_sampler_desc(slot.index, mirror);
+    }
     let words = if !desc.is_null() {
         crate::gpu::desc::rdna2_sampler_words(&*desc, slot.index)
     } else {
@@ -1105,6 +1114,11 @@ fn walk_descriptor_copy_ranges(
 /// descriptors (2 per view slot) and the slots. False: not two console ranges.
 unsafe fn copy_console_slots(this: *mut c_void, n: u32, dst: u64, src: u64, ty: u32) -> bool {
     use super::super::console_heap::{copy_words, copy_words_captured, slot, SAMPLER_SLOT, SLOT};
+    if crate::hle::xg::is_xbox_one_mode()
+        && super::super::console_heap::copy_sampler_shadow_only(dst, src, n)
+    {
+        return true;
+    }
     let (Some(d0), Some(s0)) = (slot(dst), slot(src)) else { return false };
     if d0.sampler != s0.sampler {
         return false;

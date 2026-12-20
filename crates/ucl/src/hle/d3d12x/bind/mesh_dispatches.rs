@@ -44,7 +44,8 @@ pub(super) unsafe fn bind_title_root_signature(this: *mut c_void, list: &ID3D12G
             ensure_view_heap_cached(this);
         }
         list.SetGraphicsRootSignature(r);
-        replay_pc_graphics_ops(list, ops);
+        let table_slots = super::super::console_list::table_all_slots_of(rs);
+        replay_pc_graphics_ops(list, ops, table_slots.as_deref().map(Vec::as_slice));
         return Ok(());
     }
     if super::super::list_x::tracked_list_type(this) == Some(D3D12_COMMAND_LIST_TYPE_BUNDLE) {

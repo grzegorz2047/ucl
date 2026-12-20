@@ -45,7 +45,15 @@ pub fn named_by_index(i: u32) -> usize {
     NAMES.get().map_or(0, |n| n.name(i))
 }
 
-pub fn write(s: &Slot, words: &[u32]) {
+fn tag_image(s: &Slot, words: &mut [u32; 8]) {
+    if s.pc_srv != 0 && (words[3] >> 28) >= 8 {
+        // Raw CPU copies of a synthetic image descriptor retain its PC SRV token.
+        words[6] = registry::DIRECT_SRV_MAGIC;
+        words[7] = registry::register_direct_srv(s);
+    }
+}
+
+fn write_words(s: &Slot, words: &[u32]) {
     let n = words.len().min(if s.sampler { 4 } else { 8 });
     unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), s.at as *mut u32, n) };
     // Shader-visible console descriptor heaps live in sparse window 0 (write-watched).
@@ -53,6 +61,20 @@ pub fn write(s: &Slot, words: &[u32]) {
     // T#/V#/S# descriptors on the very next submit even after a heap block cooled off.
     if s.at != 0 && n > 0 {
         super::super::title_textures::mark_hot(s.at, n * 4);
+    }
+}
+
+pub fn write(s: &Slot, words: &[u32]) {
+    if !s.sampler && crate::hle::xg::is_xbox_one_mode() {
+        let mut tagged = [0u32; 8];
+        let n = words.len().min(tagged.len());
+        tagged[..n].copy_from_slice(&words[..n]);
+        if n == tagged.len() {
+            tag_image(s, &mut tagged);
+        }
+        write_words(s, &tagged);
+    } else {
+        write_words(s, words);
     }
 }
 
@@ -64,7 +86,13 @@ pub fn copy_words(src: &Slot, dst: &Slot) {
     let mut w = [0u32; 8];
     unsafe { std::ptr::copy_nonoverlapping(src.at as *const u32, w.as_mut_ptr(), n) };
     if src.sampler {
-        w[3] = (w[3] & !0xFFF) | (dst.index & 0x3FF);
+        let shared_source = crate::hle::xg::is_xbox_one_mode() && src.shared_srv != 0;
+        if shared_source && dst.shared_srv != 0 {
+            copy_sampler_desc(src.index, dst.index);
+        }
+        if !shared_source || dst.shared_srv != 0 || dst.index != 0 {
+            w[3] = (w[3] & !0xFFF) | (dst.index & 0x3FF);
+        }
     } else if w[3] >> 28 >= 8 {
         w[0] = dst.index;
     }
@@ -82,7 +110,10 @@ pub fn copy_words_captured(src: &Slot, dst: &Slot) -> ([u32; 8], [u32; 8]) {
     if destination[3] >> 28 >= 8 {
         destination[0] = dst.index;
     }
-    write(dst, &destination);
+    if !dst.sampler && crate::hle::xg::is_xbox_one_mode() {
+        tag_image(dst, &mut destination);
+    }
+    write_words(dst, &destination);
     copy_resource_if_observed(dst, || resource_at(src.at).unwrap_or(0));
     (source, destination)
 }

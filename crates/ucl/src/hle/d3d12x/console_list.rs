@@ -207,6 +207,57 @@ fn table_view_slots_from_rts0(rts0: &[u8], version: u32, pay: usize) -> u16 {
     max_end.min(MAX_TABLE_SCAN_SLOTS) as u16
 }
 
+/// Declared slot span for any descriptor table (views or samplers) from an `RTS0` parameter.
+fn table_all_slots_from_rts0(rts0: &[u8], version: u32, pay: usize) -> u16 {
+    let r = |o: usize| rts0.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+    let (Some(num_ranges), Some(ranges_off)) = (r(pay), r(pay + 4).map(|v| v as usize)) else {
+        return 0;
+    };
+    if num_ranges == 0 {
+        return 0;
+    }
+    let (range_stride, offset_field) = if version == 1 { (20usize, 16usize) } else { (24usize, 20usize) };
+    let mut cursor = 0u32;
+    let mut max_end = 0u32;
+    for j in 0..(num_ranges as usize).min(64) {
+        let Some(base) = ranges_off.checked_add(j * range_stride) else {
+            break;
+        };
+        let (Some(_range_type), Some(num_desc), Some(off)) = (r(base), r(base + 4), r(base + offset_field)) else {
+            break;
+        };
+        let start = if off == u32::MAX { cursor } else { off };
+        let (end, next_cursor) = if num_desc == u32::MAX {
+            (start.saturating_add(UNBOUNDED_TABLE_SCAN_SLOTS), start.saturating_add(1))
+        } else {
+            let e = start.saturating_add(num_desc);
+            (e, e)
+        };
+        max_end = max_end.max(end);
+        cursor = next_cursor;
+    }
+    max_end.min(MAX_TABLE_SCAN_SLOTS) as u16
+}
+
+fn all_table_slots_from_blob(blob: &[u8]) -> Option<Vec<u16>> {
+    let rts0 = match crate::gpu::shader::container_parts(blob) {
+        Some(parts) => {
+            let p = parts.into_iter().find(|p| p.fourcc == "RTS0")?;
+            blob.get(p.offset..p.offset + p.size)?.to_vec()
+        }
+        None => blob.to_vec(),
+    };
+    let r = |o: usize| rts0.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+    let version = r(0)?;
+    let (n, poff) = (r(4)? as usize, r(8)? as usize);
+    let mut slots = Vec::with_capacity(n);
+    for k in 0..n {
+        let (ty, pay) = (r(poff + 12 * k)?, r(poff + 12 * k + 8)? as usize);
+        slots.push(if ty == 0 { table_all_slots_from_rts0(&rts0, version, pay) } else { 0 });
+    }
+    Some(slots)
+}
+
 /// Layout, per-parameter descriptor kinds, and per-parameter view-table scan slot counts from a
 /// serialized root signature: a DXBC container with `RTS0` or a bare `RTS0`.
 pub fn layout_metadata_from_blob(blob: &[u8]) -> Option<(Layout, Vec<RootViewKind>, Vec<u16>)> {
@@ -464,14 +515,18 @@ fn append_heaps(out: &mut [u32], mut idx: usize, l: &Layout, user_sgprs: Option<
 static LAYOUTS: super::sharded::Sharded<Arc<Layout>> = super::sharded::Sharded::new();
 static LAYOUT_KINDS: super::sharded::Sharded<Arc<Vec<RootViewKind>>> = super::sharded::Sharded::new();
 static TABLE_VIEW_SLOTS: super::sharded::Sharded<Arc<Vec<u16>>> = super::sharded::Sharded::new();
+static TABLE_ALL_SLOTS: super::sharded::Sharded<Arc<Vec<u16>>> = super::sharded::Sharded::new();
 
 /// A root signature was created from `blob`: remember its argument layout, descriptor kinds,
-/// and per-table view slot counts.
+/// and per-table slot counts.
 pub fn note_root_signature(rs: usize, blob: &[u8]) {
     if let Some((l, kinds, table_slots)) = layout_metadata_from_blob(blob) {
         LAYOUTS.insert(rs, Arc::new(l));
         LAYOUT_KINDS.insert(rs, Arc::new(kinds));
         TABLE_VIEW_SLOTS.insert(rs, Arc::new(table_slots));
+    }
+    if let Some(all_slots) = all_table_slots_from_blob(blob) {
+        TABLE_ALL_SLOTS.insert(rs, Arc::new(all_slots));
     }
 }
 
@@ -485,6 +540,10 @@ pub(super) fn descriptor_kinds_of(rs: usize) -> Option<Arc<Vec<RootViewKind>>> {
 
 pub(super) fn table_view_slots_of(rs: usize) -> Option<Arc<Vec<u16>>> {
     TABLE_VIEW_SLOTS.get(rs)
+}
+
+pub(super) fn table_all_slots_of(rs: usize) -> Option<Arc<Vec<u16>>> {
+    TABLE_ALL_SLOTS.get(rs)
 }
 
 /// Both are the layout of the same root signature object (not merely of one at the same
