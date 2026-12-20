@@ -680,6 +680,14 @@ unsafe fn sync_placement_buffer(
     } else {
         child.placement_va as *const c_void
     };
+    sync_known_placement_buffer(inner, child, va, max_slice)
+}
+
+// Both callers have already identified the resource and resolved the source address.
+#[inline]
+unsafe fn sync_known_placement_buffer(
+    inner: *mut c_void, child: &D3D11ChildObj, va: *const c_void, max_slice: usize,
+) -> u32 {
     if child.placement_fast_ok != 0
         && va == child.placement_va as *const c_void
         && child.placement_size > 0
@@ -3441,10 +3449,10 @@ unsafe fn sync_child_if_placement(inner: *mut c_void, obj: *mut c_void, va_overr
             let eff_va = if !va_override.is_null() {
                 va_override
             } else {
-                (*(obj as *const D3D11ChildObj)).placement_va as *const c_void
+                resource.placement_va as *const c_void
             };
             if !eff_va.is_null() {
-                let _ = sync_placement_buffer(inner, obj, eff_va, usize::MAX);
+                sync_known_placement_buffer(inner, resource, eff_va, usize::MAX);
             }
         }
         Some(ChildKind::View) => {
@@ -10956,6 +10964,16 @@ mod tests {
             LAST_UPLOAD.lock().unwrap().clear();
             backing[33] ^= 0x80;
             ctx_p07(imm, 2, 1, arr.as_ptr(), 0, 0);
+            assert_eq!(*LAST_UPLOAD.lock().unwrap(), backing);
+
+            // The resource path must use an explicit address for this bind only.
+            let alternate = [0xA5u8; 64];
+            sync_child_if_placement(ctx_inner(imm), w_cb, alternate.as_ptr().cast());
+            assert_eq!(*LAST_UPLOAD.lock().unwrap(), alternate);
+            sync_child_if_placement(ctx_inner(imm), w_cb, ptr::null());
+            assert_eq!(*LAST_UPLOAD.lock().unwrap(), backing);
+            backing[63] ^= 0x40;
+            sync_child_if_placement(ctx_inner(imm), w_cb, ptr::null());
             assert_eq!(*LAST_UPLOAD.lock().unwrap(), backing);
 
             ctx_release(imm);
