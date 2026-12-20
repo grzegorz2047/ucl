@@ -388,6 +388,7 @@ pub fn host_main(boot_path: &Path) -> i32 {
                     "activity (2 s): {} presents, {} submits, {} draws, {} dispatches, {} frame-event waits ({} timed out), {} frame statistics ({} not flipped); DirectStorage {} requests, {} MB, {} failed",
                     d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10]
                 );
+                crate::hle::dstorage::log_destination_trace();
                 let looks = crate::hle::d3d12x::sparse::look_counters();
                 crate::xlog_info!("{}", crate::hle::d3d12x::sparse::look_line(
                     crate::hle::d3d12x::sparse::look_delta(looks, last_looks.unwrap()), 2,
