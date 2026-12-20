@@ -84,6 +84,10 @@ pub(crate) struct OtherBaseEntry {
     pub committed_bytes: u64,
     pub regions: u32,
     pub dominant_protect_hex: String,
+    /// Last simultaneous VA + WS sample for this partition, possibly older
+    /// than the owner-wide WS totals. Absent for legacy or VA-only reports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ws_sample: Option<super::base_ws::BaseSample>,
 }
 
 /// Transparent split of non-UCL-registered private commit (`driver_nocache_heaps_mb` +

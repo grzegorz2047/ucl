@@ -235,6 +235,7 @@ fn query_working_set_ex_bitfield_and_rotating_sampling() {
             &[(base, buf.len())],
             0,
             WS_SAMPLE_STRIDE,
+            None,
         );
         assert!(sample.sampled_pages > 0);
         assert!(sample.valid_pages > 0);
@@ -413,7 +414,7 @@ fn disjoint_alias_once_attribution_and_other_commit_pct() {
     let mut dxcache_bases = HashSet::new();
     dxcache_bases.insert(0x3000_0000);
 
-    let part = partition_va_regions(&regions, &known, &dxcache_bases);
+    let part = partition_va_regions(&regions, &known, &dxcache_bases, None);
     assert_eq!(part.va_commit_private_bytes, 20 << 20);
     assert_eq!(part.va_mapped_bytes, 4 << 20);
     assert_eq!(part.committed_by_owner[OwnerId::UmaCommitted as usize], 6 << 20);
@@ -1008,7 +1009,7 @@ fn driver_nocache_heaps_splits_0x404_and_0x204_from_unclassified_other_and_track
             protect: 0x04,
         },
     ];
-    let part = partition_va_regions(&regions, &KnownOwnerRanges::default(), &HashSet::new());
+    let part = partition_va_regions(&regions, &KnownOwnerRanges::default(), &HashSet::new(), None);
     assert_eq!(part.va_commit_private_bytes, 20 << 20);
     assert_eq!(part.committed_by_owner[OwnerId::DriverNocacheHeaps as usize], 16 << 20);
     assert_eq!(part.committed_by_owner[OwnerId::DriverOrHeapOther as usize], 4 << 20);

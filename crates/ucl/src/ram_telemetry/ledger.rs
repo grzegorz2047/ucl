@@ -121,6 +121,7 @@ pub(crate) struct OtherAllocBase {
     pub committed_bytes: u64,
     pub regions: u32,
     pub dominant_protect: u32,
+    pub ws_sample: Option<super::base_ws::BaseSample>,
 }
 
 /// Sorted, disjoint half-open `[start, end) -> OwnerId` lookup table for O(log N) VA attribution.
@@ -203,6 +204,7 @@ pub(crate) fn partition_va_regions(
     regions: &[VaRegionInput],
     known: &KnownOwnerRanges,
     nv_dxcache_alloc_bases: &HashSet<usize>,
+    mut bases: Option<&mut super::base_ws::Collector>,
 ) -> VaPartition {
     let uma_committed_iv = merge_intervals(&known.uma_committed);
     let sparse_cpu_iv = merge_intervals(&known.sparse_cpu_copy);
@@ -317,6 +319,11 @@ pub(crate) fn partition_va_regions(
                 };
                 let mut unknown_bytes = 0u64;
                 for (s, e) in rem {
+                    if !is_driver_nocache {
+                        if let Some(c) = bases.as_deref_mut() {
+                            c.span(reg.alloc_base, s, e);
+                        }
+                    }
                     owned_spans.push((s, e, fallback_owner));
                     unknown_bytes = unknown_bytes.saturating_add((e - s) as u64);
                 }
@@ -372,6 +379,7 @@ pub(crate) fn partition_va_regions(
             committed_bytes: acc.committed,
             regions: acc.regions,
             dominant_protect: acc.dominant_protect,
+            ws_sample: None,
         })
         .collect();
     top_other.sort_unstable_by(|a, b| {
@@ -380,6 +388,9 @@ pub(crate) fn partition_va_regions(
             .then_with(|| a.alloc_base.cmp(&b.alloc_base))
     });
     top_other.truncate(TOP_OTHER_BASES_LIMIT);
+    if let Some(c) = bases {
+        c.select(&top_other);
+    }
     out.top_other_bases = top_other;
     out.intervals = OwnerIntervalMap::from_unsorted(owned_spans);
     out
