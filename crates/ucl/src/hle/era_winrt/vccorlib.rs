@@ -492,7 +492,8 @@ unsafe extern "C" fn event_source_get_target_array_event(
     if !st.live_arrays.contains(&(arr as usize)) {
         return ptr::null_mut();
     }
-    (*(arr as *const EventTargetArray))
+    let arr_ref = &*(arr as *const EventTargetArray);
+    arr_ref
         .entries
         .get(index as usize)
         .map_or(ptr::null_mut(), |&(_, d)| d as *mut c_void)
