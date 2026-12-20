@@ -2821,6 +2821,18 @@ const fn pc_cb_slot_to_stage(pc_slot_idx: usize) -> Option<usize> {
     }
 }
 
+// Keep the remap source alive independently of placement uploads and PC binds.
+// Different wrappers may refer to the same PC buffer.
+#[inline(always)]
+unsafe fn update_shadow_cb(entry: &mut (RetainedChild, RetainedPc), wrap: *mut c_void, pc: *mut c_void) {
+    match (entry.0.as_ptr() != wrap, entry.1.as_ptr() != pc) {
+        (true, true) => *entry = (RetainedChild::from_raw(wrap), RetainedPc::from_raw(pc)),
+        (true, false) => entry.0 = RetainedChild::from_raw(wrap),
+        (false, true) => entry.1 = RetainedPc::from_raw(pc),
+        (false, false) => {}
+    }
+}
+
 #[inline(always)]
 unsafe fn v2_shadow_cb_one(
     imm_ctx: *mut c_void,
@@ -2835,10 +2847,7 @@ unsafe fn v2_shadow_cb_one(
     }
     let v2 = &*(imm_ctx as *const D3D11ContextXV2Obj);
     if !v2.cb_shadow.is_null() {
-        (*v2.cb_shadow)[stage][slot as usize] = (
-            RetainedChild::from_raw(wrap),
-            RetainedPc::from_raw(pc_cb),
-        );
+        update_shadow_cb(&mut (*v2.cb_shadow)[stage][slot as usize], wrap, pc_cb);
     }
 }
 
@@ -2862,10 +2871,7 @@ unsafe fn v2_shadow_cb_arr(
         let sl = (start as usize).saturating_add(i);
         if sl < 14 {
             let w = if i < wraps.len() { wraps[i] } else { ptr::null_mut() };
-            (*v2.cb_shadow)[stage][sl] = (
-                RetainedChild::from_raw(w),
-                RetainedPc::from_raw(p),
-            );
+            update_shadow_cb(&mut (*v2.cb_shadow)[stage][sl], w, p);
         }
     }
 }
@@ -2960,6 +2966,13 @@ const fn pc_srv_slot_to_stage(pc_slot_idx: usize) -> Option<usize> {
 }
 
 #[inline(always)]
+unsafe fn update_shadow_srv(entry: &mut RetainedPc, pc: *mut c_void) {
+    if entry.as_ptr() != pc {
+        *entry = RetainedPc::from_raw(pc);
+    }
+}
+
+#[inline(always)]
 unsafe fn v2_shadow_srv_one(imm_ctx: *mut c_void, pc_slot_idx: usize, slot: u32, pc_srv: *mut c_void) {
     let Some(stage) = pc_srv_slot_to_stage(pc_slot_idx) else { return };
     if slot >= 128 || (*(imm_ctx as *const D3D11ContextXObj)).abi_v2 != 1 {
@@ -2967,7 +2980,7 @@ unsafe fn v2_shadow_srv_one(imm_ctx: *mut c_void, pc_slot_idx: usize, slot: u32,
     }
     let v2 = &*(imm_ctx as *const D3D11ContextXV2Obj);
     if !v2.srv_shadow.is_null() {
-        (*v2.srv_shadow)[stage][slot as usize] = RetainedPc::from_raw(pc_srv);
+        update_shadow_srv(&mut (*v2.srv_shadow)[stage][slot as usize], pc_srv);
     }
 }
 
@@ -2984,7 +2997,7 @@ unsafe fn v2_shadow_srv_arr(imm_ctx: *mut c_void, pc_slot_idx: usize, start: u32
     for (i, &p) in pcs.iter().enumerate() {
         let sl = (start as usize).saturating_add(i);
         if sl < 128 {
-            (*v2.srv_shadow)[stage][sl] = RetainedPc::from_raw(p);
+            update_shadow_srv(&mut (*v2.srv_shadow)[stage][sl], p);
         }
     }
 }
@@ -10076,6 +10089,80 @@ mod tests {
             drop(Box::from_raw(cb_wrap as *mut D3D11ChildObj));
             drop(Box::from_raw(srv_wrap as *mut D3D11ChildObj));
             drop(Box::from_raw(smp_wrap as *mut D3D11ChildObj));
+        }
+    }
+
+    #[test]
+    fn remap_shadows_retain_only_changed_wrappers_and_pc_objects() {
+        #[repr(C)]
+        struct MockPc {
+            vtbl: *const usize,
+            adds: u32,
+            releases: u32,
+        }
+        unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+            let obj = &mut *this.cast::<MockPc>();
+            obj.adds += 1;
+            1 + obj.adds - obj.releases
+        }
+        unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+            let obj = &mut *this.cast::<MockPc>();
+            obj.releases += 1;
+            1 + obj.adds - obj.releases
+        }
+
+        unsafe {
+            let vtbl = [0, add_ref as usize, release as usize];
+            let mut a = MockPc { vtbl: vtbl.as_ptr(), adds: 0, releases: 0 };
+            let mut b = MockPc { vtbl: vtbl.as_ptr(), adds: 0, releases: 0 };
+            let pa = ptr::addr_of_mut!(a).cast();
+            let pb = ptr::addr_of_mut!(b).cast();
+            // Local fixtures keep their initial references and avoid changing the global ABI.
+            let wrapper = || {
+                let mut obj: D3D11ChildObj = std::mem::zeroed();
+                obj.vtbl = child_res_vtbl_v2();
+                obj.refs = AtomicU32::new(1);
+                obj.inner = pa;
+                obj
+            };
+            let mut first = wrapper();
+            let mut second = wrapper();
+            let w1 = ptr::addr_of_mut!(first).cast();
+            let w2 = ptr::addr_of_mut!(second).cast();
+            let mut cbs = std::array::from_fn(|_| std::array::from_fn(|_| {
+                (RetainedChild(ptr::null_mut()), RetainedPc(ptr::null_mut()))
+            }));
+            let mut srvs = std::array::from_fn(|_| std::array::from_fn(|_| RetainedPc(ptr::null_mut())));
+            let mut ctx: D3D11ContextXV2Obj = std::mem::zeroed();
+            ctx.abi_v2 = 1;
+            ctx.cb_shadow = &mut cbs;
+            ctx.srv_shadow = &mut srvs;
+            let imm = ptr::addr_of_mut!(ctx).cast();
+
+            v2_shadow_cb_one(imm, 16, 3, w1, pa);
+            v2_shadow_cb_one(imm, 16, 3, w1, pa);
+            v2_shadow_cb_arr(imm, 16, 3, &[w1], &[pa]);
+            assert_eq!(first.refs.load(Ordering::Relaxed), 2);
+            v2_shadow_cb_arr(imm, 16, 3, &[w2], &[pa]);
+            assert_eq!(first.refs.load(Ordering::Relaxed), 1);
+            assert_eq!(second.refs.load(Ordering::Relaxed), 2);
+            assert_eq!((a.adds, a.releases), (1, 0));
+            v2_shadow_cb_one(imm, 16, 3, ptr::null_mut(), pb);
+            assert_eq!(second.refs.load(Ordering::Relaxed), 1);
+            v2_shadow_cb_arr(imm, 16, 3, &[], &[pa]);
+            assert_eq!((b.adds, b.releases), (1, 1));
+            v2_clear_cb_shadow(imm);
+            assert_eq!((a.adds, a.releases), (2, 2));
+
+            v2_shadow_srv_one(imm, 8, 1, pa);
+            v2_shadow_srv_arr(imm, 8, 1, &[pa, pb]);
+            v2_shadow_srv_one(imm, 8, 2, pb);
+            assert_eq!((a.adds, a.releases), (3, 2));
+            assert_eq!((b.adds, b.releases), (2, 1));
+            v2_shadow_srv_arr(imm, 8, 1, &[pb, ptr::null_mut()]);
+            assert_eq!((a.adds, a.releases), (3, 3));
+            v2_clear_srv_shadow(imm);
+            assert_eq!((b.adds, b.releases), (3, 3));
         }
     }
 
