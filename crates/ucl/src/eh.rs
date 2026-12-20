@@ -64,6 +64,9 @@ pub fn set_title_filter(f: usize) -> usize {
 }
 
 unsafe extern "system" fn unhandled_filter(info: *const EXCEPTION_POINTERS) -> i32 {
+    // The title's filter and our crash diagnostics may run for longer than the
+    // remaining benchmark interval. Do not let the timer terminate either.
+    UNHANDLED.fetch_add(1, Ordering::AcqRel);
     crate::hle::d3d12x::real::log_device_removed();
     if !info.is_null() && !(*info).ExceptionRecord.is_null() {
         let rec = &*(*info).ExceptionRecord;
@@ -141,20 +144,54 @@ unsafe extern "system" fn unhandled_filter(info: *const EXCEPTION_POINTERS) -> i
             crate::hle::d3d12x::gpu_history::abort_report();
         }
     }
-    match TITLE_FILTER.load(Ordering::Acquire) {
+    let disposition = match TITLE_FILTER.load(Ordering::Acquire) {
         0 => 0, // EXCEPTION_CONTINUE_SEARCH
         f => std::mem::transmute::<usize, unsafe extern "system" fn(*const EXCEPTION_POINTERS) -> i32>(f)(info),
+    };
+    if disposition == -1 { // EXCEPTION_CONTINUE_EXECUTION
+        UNHANDLED.fetch_sub(1, Ordering::AcqRel);
     }
+    disposition
 }
 
 static ORIG_NT_TERMINATE: AtomicUsize = AtomicUsize::new(0);
 static ENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static FAILED_EXIT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+static UNHANDLED: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn crash_in_progress() -> bool {
+    FAILED_EXIT.load(Ordering::Acquire) != 0 || UNHANDLED.load(Ordering::Acquire) != 0
+}
+
+fn remember_failed_exit(slot: &std::sync::atomic::AtomicI32, h: isize, status: i32) {
+    if (h == 0 || h == -1) && status != 0 {
+        let _ = slot.compare_exchange(0, status, Ordering::Release, Ordering::Relaxed);
+    }
+}
+
+#[cfg(all(test, feature = "t-core-host"))]
+#[test]
+fn bench_summary_first_self_failure_survives_other_exits() {
+    let slot = std::sync::atomic::AtomicI32::new(0);
+    remember_failed_exit(&slot, 42, -1);
+    remember_failed_exit(&slot, -1, 0);
+    assert_eq!(slot.load(Ordering::Acquire), 0);
+    remember_failed_exit(&slot, 0, 0xc0000005_u32 as i32);
+    remember_failed_exit(&slot, -1, 3);
+    remember_failed_exit(&slot, 0, 0);
+    assert_eq!(slot.load(Ordering::Acquire) as u32, 0xc0000005);
+    let other = std::sync::atomic::AtomicI32::new(0);
+    remember_failed_exit(&other, -1, 3);
+    assert_eq!(other.load(Ordering::Acquire), 3);
+}
 
 /// ntdll!NtTerminateProcess: the process ending (ExitProcess, abort()'s _exit(3),
 /// TerminateProcess of itself) is logged once – status, the calls that led there and, when the
 /// status is not 0, every other thread – and the log written out. abort() leaves no other
 /// trace: the buffered log lines went with the process.
 unsafe extern "system" fn hk_nt_terminate_process(h: isize, status: i32) -> i32 {
+    // Other threads may keep presenting while diagnostics wait or dump threads.
+    remember_failed_exit(&FAILED_EXIT, h, status);
     if h == 0 || h == -1 {
         // (a title that ends itself because its device is gone)
         crate::hle::d3d12x::gpu_history::wait_for_report();
