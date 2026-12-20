@@ -3228,7 +3228,7 @@ unsafe fn sync_child_if_placement(inner: *mut c_void, obj: *mut c_void, va_overr
             // auxiliary pointer, while ordinary SRVs retain their view.
             let resource = &*(obj as *const D3D11ChildObj);
             if let Some(pending) = &resource.pending_texture {
-                sync_streamed_texture(inner, resource.inner, pending);
+                sync_streamed_texture(inner, pending, || resource.inner);
                 return;
             }
             let eff_va = if !va_override.is_null() {
@@ -3243,13 +3243,13 @@ unsafe fn sync_child_if_placement(inner: *mut c_void, obj: *mut c_void, va_overr
         Some(ChildKind::View) => {
             let view = &*(obj as *const D3D11ChildObj);
             if let Some(pending) = &view.pending_texture {
-                if pending.first.load(Ordering::Acquire) != 0 {
-                    let mut res = RetainedPc(ptr::null_mut());
+                let mut res = RetainedPc(ptr::null_mut());
+                sync_streamed_texture(inner, pending, || {
                     let get_res: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) =
                         std::mem::transmute(pc_slot(view.inner, 7));
                     get_res(view.inner, &mut res.0);
-                    sync_streamed_texture(inner, res.0, pending);
-                }
+                    res.0
+                });
                 return;
             }
             let eff_va = if !va_override.is_null() {
@@ -7556,9 +7556,38 @@ impl StreamedTexture {
 // A title can reserve placement memory, create the texture and its SRVs, then
 // map the lower-resolution levels before the top mip. Never form a slice
 // across an uncommitted part of the allocation.
-unsafe fn sync_streamed_texture(inner: *mut c_void, res: *mut c_void, pending: &StreamedTexture) {
+unsafe fn sync_streamed_texture(
+    inner: *mut c_void, pending: &StreamedTexture, resource: impl FnOnce() -> *mut c_void,
+) {
     let prev = pending.first.load(Ordering::Acquire) as usize;
-    if res.is_null() || prev == 0 {
+    if prev == 0 {
+        return;
+    }
+    // Probe the next mip before GetResource and GetDesc. A title can commit
+    // it between two binds in the same frame, so retry on every bind.
+    if let Some(mip) = pending.layout.get(prev - 1) {
+        // The last page of a large missing level often borders the resident
+        // tail. Querying there avoids walking the entire reserved region.
+        // Only a reserved page rules out the full read. Never cache the result.
+        let head = pending.va + mip.offset;
+        let size = mip.pitch_elems * mip.height_elems * pending.bpe;
+        if prev < pending.layout.len() && size >= 64 * 1024 {
+            use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_RESERVE};
+            let mut end: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+            if let Some(last) = head.checked_add(size - 1) {
+                if VirtualQuery(last as *const c_void, &mut end, std::mem::size_of_val(&end)) != 0
+                    && end.State == MEM_RESERVE
+                {
+                    return;
+                }
+            }
+        }
+        if readable_cpu_bytes(head as *const c_void) == 0 {
+            return;
+        }
+    }
+    let res = resource();
+    if res.is_null() {
         return;
     }
     let mut d = D3D11_TEXTURE2D_DESC::default();
@@ -7584,7 +7613,7 @@ unsafe fn sync_streamed_texture(inner: *mut c_void, res: *mut c_void, pending: &
     for (m, &mip) in pending.layout[..prev].iter().enumerate().rev() {
         let src = (pending.va + mip.offset) as *const c_void;
         let size = mip.pitch_elems * mip.height_elems * bpe;
-        if readable_cpu_bytes(src) == 0 { break; }
+        if m + 1 < prev && readable_cpu_bytes(src) == 0 { break; }
         // Physical pages can be mapped as separate adjacent regions, or
         // change while streaming. Copy a complete level before detiling.
         use windows_sys::Win32::System::{Diagnostics::Debug::ReadProcessMemory, Threading::GetCurrentProcess};
@@ -8555,6 +8584,26 @@ fn gcn_thin_mip_chain(
     (out, cur)
 }
 
+// A 4x4 Morton square occupies at most one 256-byte pipe interleave
+// with 8- or 16-byte elements. Each row has two contiguous pairs.
+// Compute the pipe, bank and face rotation just once per square.
+fn detile_2d_squares<const BPE: usize>(
+    dst: &mut [u8], src: &[u8], pitch: usize, bw: usize, bh: usize, p: &Gcn2dParams, rotation: usize,
+) {
+    for y in (0..bh).step_by(4) {
+        for x in (0..bw).step_by(4) {
+            let offset = gcn_2d_thin1_offset(x, y, pitch, BPE, p) ^ rotation;
+            let block = &src[offset..offset + 16 * BPE];
+            for (row, first) in [0, 2, 8, 10].into_iter().enumerate() {
+                let d = ((y + row) * bw + x) * BPE;
+                let line = &mut dst[d..d + 4 * BPE];
+                line[..2 * BPE].copy_from_slice(&block[first * BPE..(first + 2) * BPE]);
+                line[2 * BPE..].copy_from_slice(&block[(first + 4) * BPE..(first + 6) * BPE]);
+            }
+        }
+    }
+}
+
 fn detile_thin_mip(
     out_buf: &mut [u8], src: &[u8], slice_base: usize, mip: Gcn2dMipLayout,
     bw: usize, bh: usize, bpe: usize, p2d: &Gcn2dParams, face: usize,
@@ -8564,6 +8613,17 @@ fn detile_thin_mip(
         // The bank rotation advances by (numBanks / 2 - 1) per face.
         let bank = (face * (p2d.banks / 2 - 1)) & (p2d.banks - 1);
         let rotation = bank << (8 + p2d.pipe_bits);
+        if bw % 4 == 0 && bh % 4 == 0 && matches!(bpe, 8 | 16) {
+            let size = mip.pitch_elems * mip.height_elems * bpe;
+            if let Some(data) = src.get(slice_base..).and_then(|s| s.get(..size)) {
+                if bpe == 8 {
+                    detile_2d_squares::<8>(out_buf, data, mip.pitch_elems, bw, bh, p2d, rotation);
+                } else {
+                    detile_2d_squares::<16>(out_buf, data, mip.pitch_elems, bw, bh, p2d, rotation);
+                }
+                return;
+            }
+        }
         for y in 0..bh {
             for x in 0..bw {
                 let s_off =
@@ -9331,6 +9391,37 @@ mod tests {
     }
 
     #[test]
+    fn detile_2d_squares_match_scalar_offsets_for_full_and_truncated_slices() {
+        let base = 13;
+        for bpe in [8, 16] {
+            let p = gcn_2d_params(bpe);
+            for (bw, bh) in [(128, 64), (72, 40), (60, 44), (4, 4), (69, 35)] {
+                let (levels, bytes) = gcn_thin_mip_chain((bw * 4) as u32, (bh * 4) as u32, 1, 1, 4, bpe, Some(&p));
+                let mip = levels[0];
+                assert!(mip.is_2d);
+                let src: Vec<_> = (0..base + bytes).map(|i| (i % 251) as u8).collect();
+                for face in 0..6 {
+                    let rotation = ((face * 3) & 7) << 10;
+                    // Cut before the slice, inside the second block of a pair, and mid-surface.
+                    for end in [base - 1, base + rotation + 2 * bpe - 1, base + bytes / 2 - 1, src.len()] {
+                        let mut actual = vec![0xA5; bw * bh * bpe + 8];
+                        let mut expected = actual.clone();
+                        for (i, dst) in expected[..bw * bh * bpe].chunks_exact_mut(bpe).enumerate() {
+                            let off = gcn_2d_thin1_offset(i % bw, i / bw, mip.pitch_elems, bpe, &p);
+                            let s = base + (off ^ rotation);
+                            if s + bpe <= end {
+                                dst.copy_from_slice(&src[s..s + bpe]);
+                            }
+                        }
+                        detile_thin_mip(&mut actual, &src[..end], base, mip, bw, bh, bpe, &p, face);
+                        assert!(actual == expected, "{bw}x{bh} bpe={bpe} face={face} end={end}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn gcn_2d_thin1_offset_is_bijective_within_macro_surface() {
         // Every (x, y) element in a 128x128 surface must map to a unique element slot inside
         // the tiled surface footprint (no collisions or out-of-bounds writes).
@@ -9794,6 +9885,7 @@ mod tests {
         struct MockView {
             vtbl: *const usize,
             texture: *mut c_void,
+            queries: u32,
         }
         #[repr(C)]
         struct MockContext {
@@ -9804,7 +9896,9 @@ mod tests {
         }
         unsafe extern "system" fn release(_: *mut c_void) -> u32 { 1 }
         unsafe extern "system" fn resource(this: *mut c_void, out: *mut *mut c_void) {
-            *out = (*this.cast::<MockView>()).texture;
+            let view = &mut *this.cast::<MockView>();
+            view.queries += 1;
+            *out = view.texture;
         }
         unsafe extern "system" fn desc(_: *mut c_void, out: *mut D3D11_TEXTURE2D_DESC) {
             let d = &mut *out;
@@ -9857,7 +9951,7 @@ mod tests {
             let ctx = ptr::addr_of_mut!(pc).cast();
             let mut vt = slots.as_ptr();
             let tex = ptr::addr_of_mut!(vt).cast();
-            let mut srv = MockView { vtbl: slots.as_ptr(), texture: tex };
+            let mut srv = MockView { vtbl: slots.as_ptr(), texture: tex, queries: 0 };
             let res = wrap_child(tex, ChildKind::Resource, ptr::null_mut());
             let view = wrap_child(ptr::addr_of_mut!(srv).cast(), ChildKind::View, ptr::null_mut());
             let mut d = D3D11_TEXTURE2D_DESC::default();
@@ -9872,6 +9966,7 @@ mod tests {
             assert_eq!(pc.queried, tex);
             assert_eq!(pc.clamps, [(tex, 1.0)]);
             sync_child_if_placement(ctx, view, ptr::null());
+            assert_eq!(srv.queries, 0);
             assert_eq!(pc.uploads.len(), 2);
             if let Some(lod) = request {
                 let mut wrapper = D3D11ContextStdObj {
@@ -9886,6 +9981,14 @@ mod tests {
                 assert_eq!(ctx_get_min_lod(this, res), lod);
             }
 
+            // The first page alone cannot supply the level. Retry through the
+            // same view after committing the rest, without a present in between.
+            assert_eq!(VirtualAlloc(backing.cast(), 4096, MEM_COMMIT, PAGE_READWRITE), backing.cast());
+            *backing = 0x11;
+            sync_child_if_placement(ctx, view, ptr::null());
+            assert_eq!(srv.queries, 0);
+            assert_eq!(pc.uploads.len(), 2);
+
             assert_eq!(VirtualAlloc(backing.cast(), 0x40000, MEM_COMMIT, PAGE_READWRITE), backing.cast());
             ptr::write_bytes(backing, 0x11, 0x40000);
             sync_child_if_placement(ctx, view, ptr::null());
@@ -9895,6 +9998,7 @@ mod tests {
             assert_eq!(pc.clamps.last(), Some(&(tex, request.unwrap_or(0.0))));
             sync_child_if_placement(ctx, res, ptr::null());
             sync_child_if_placement(ctx, view, ptr::null());
+            assert_eq!(srv.queries, 1);
             assert_eq!(pc.uploads, [(tex, 1, 0x22, 1024), (tex, 2, 0x44, 512), (tex, 0, 0x11, 2048)]);
             child_release(view);
             child_release(res);
