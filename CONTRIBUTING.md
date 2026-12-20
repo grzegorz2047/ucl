@@ -17,8 +17,10 @@ checked before anything else:
    (`cargo test --workspace -- --test-threads=4`: N passed, N failed, N ignored, and the SKIPPED tests).
 3. **A PR that changes the runtime** (`crates/ucl/src` outside tests) **has a regression run on a real
    title**: `scripts/smoke.ps1 -Game <your game folder>` built from `main` and built from the PR's head
-   commit, both `ucl-smoke` blocks pasted under **Regression run**, of the same title for the same
-   time. The PR's block must name its head commit with no uncommitted changes (rerun it after every
+   commit. Paste both `ucl-smoke` blocks under **Regression run**. Use the same game and duration.
+   You do not need to name the game. Keep the default `title:` label or use the same neutral
+   `-Title` label for both runs. Use distinct labels for different games.
+   The PR's block must name its head commit with no uncommitted changes (rerun it after every
    push); the other must be made on a commit of `main`. The PR's run must show no device removal and
    no crash (the `main` run may: a PR that fixes a crash shows it there), at least 80 % of `main`'s
    frames and at most 125 % of its peak commit. A run on a title that does not reach the code the PR
@@ -87,7 +89,7 @@ Use this outline:
 - hardware (GPU + driver, CPU), Windows build, Rust version, debug/release
 - commands run and their results, e.g. `cargo test --workspace -- --test-threads=4`: 541 passed, 0 failed, 21 ignored
 - `SKIPPED` GPU tests on your adapter, if any
-- game checked (if any), and what got better, with numbers if you have them
+- scenario tested and observed results, with measurements when available. Game names are optional
 
 **Regression run**
 - for a runtime change: the two `ucl-smoke` blocks (main, this PR's head) – see above
