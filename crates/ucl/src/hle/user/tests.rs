@@ -44,11 +44,21 @@ fn console_window_without_dwm_stays_off_the_screens() {
         windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut client);
         let style = GetWindowLongW(hwnd, -16) as u32;
         DestroyWindow(hwnd);
-        assert_ne!(UnregisterClassW(class.as_ptr(), instance), 0);
         assert_eq!((made[0], made[1]), at, "made at {made:?}");
         assert_eq!((moved[0], moved[1]), at, "moved onto the screen: {moved:?}");
         assert_eq!((client.right, client.bottom), (CONSOLE_W, CONSOLE_H));
         assert_ne!(style & 0x1000_0000, 0, "WS_VISIBLE kept: style {style:#x}");
+
+        // Even when a title omits WS_VISIBLE at creation time, the console screen window starts
+        // visible (cloaked/off-screen) so `ShowWindow(hwnd, SW_SHOWDEFAULT)` returns non-zero.
+        let hwnd2 = make_console_window(Some(at), 0, class.as_ptr(), std::ptr::null(), 0x00CF_0000, 100, 100, 1280, 720, std::ptr::null_mut(), std::ptr::null_mut(), instance as *mut c_void, std::ptr::null());
+        assert!(!hwnd2.is_null(), "error {}", GetLastError());
+        let style2 = GetWindowLongW(hwnd2, -16) as u32;
+        let was_visible = windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(hwnd2, 10);
+        DestroyWindow(hwnd2);
+        assert_ne!(UnregisterClassW(class.as_ptr(), instance), 0);
+        assert_ne!(style2 & 0x1000_0000, 0, "console window must start WS_VISIBLE: style {style2:#x}");
+        assert_ne!(was_visible, 0, "ShowWindow(SW_SHOWDEFAULT) must return non-zero for console window");
     }
 }
 

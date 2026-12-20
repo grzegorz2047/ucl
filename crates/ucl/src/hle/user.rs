@@ -173,14 +173,16 @@ unsafe fn make_console_window(off_screen: Option<(i32, i32)>, ex_style: u32, cla
         return hwnd;
     }
     let cloak: i32 = 1;
-    DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &cloak as *const i32 as *const c_void, 4);
+    let cloaked = DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &cloak as *const i32 as *const c_void, 4) >= 0;
     let old = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, console_wndproc as usize as isize);
     if old != 0 {
         PROCS.lock().unwrap().push((hwnd as usize, old, off_screen));
-        // SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED, SWP_NOMOVE when cloaked
-        // (off the screens again if the title moved it in WM_CREATE)
+        // A console screen already exists when a title first calls ShowWindow.
+        // Set WS_VISIBLE without activating or exposing a second desktop window.
+        let show = if off_screen.is_some() || cloaked { 0x40 /* SWP_SHOWWINDOW */ } else { 0 };
         let no_move = if off_screen.is_some() { 0 } else { SWP_NOMOVE };
-        SetWindowPos(hwnd, std::ptr::null_mut(), x0, y0, 0, 0, no_move | 0x1 | 0x4 | 0x10 | 0x20);
+        // SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED
+        SetWindowPos(hwnd, std::ptr::null_mut(), x0, y0, 0, 0, no_move | 0x1 | 0x4 | 0x10 | 0x20 | show);
     }
     let hidden = if off_screen.is_some() { "off the screens" } else { "cloaked" };
     crate::xlog_info!("user: the title's window {hwnd:p} is the console's screen ({CONSOLE_W}x{CONSOLE_H}, no frame, {hidden})");
