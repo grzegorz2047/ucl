@@ -55,7 +55,7 @@ pub(crate) unsafe fn apply_patches_to_image(
         let matches_target = if target_mod.is_empty() {
             !is_dll
         } else {
-            target_mod.eq_ignore_ascii_case(module_name)
+            crate::util::dll_key(target_mod) == module_name || target_mod.eq_ignore_ascii_case(module_name)
         };
         if !matches_target {
             continue;
@@ -97,9 +97,45 @@ pub(crate) unsafe fn apply_patches_to_image(
             skipped += 1;
             continue;
         }
+        const PAGE: usize = 0x1000;
         let target = (base + rva) as *mut u8;
-        let current = std::slice::from_raw_parts(target as *const u8, len);
-        if current != expect.as_slice() {
+        let first_page = (base + rva) & !(PAGE - 1);
+        let end_page = (base + rva + len).next_multiple_of(PAGE);
+        let mut saved_prots: Vec<(usize, u32)> = Vec::new();
+        let mut prot_ok = true;
+        let mut page = first_page;
+        while page < end_page {
+            let mut old = 0u32;
+            if VirtualProtect(page as *const c_void, PAGE, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+                prot_ok = false;
+                break;
+            }
+            saved_prots.push((page, old));
+            page += PAGE;
+        }
+        if !prot_ok {
+            for (pg, old) in saved_prots {
+                let mut tmp = 0u32;
+                let _ = VirtualProtect(pg as *const c_void, PAGE, old, &mut tmp);
+            }
+            crate::xlog_warn!(
+                "patch: skipped '{}' @ {}+{:#x} (VirtualProtect RWX failed)",
+                p.name,
+                module_name,
+                rva,
+            );
+            skipped += 1;
+            continue;
+        }
+        let matched = std::slice::from_raw_parts(target as *const u8, len) == expect.as_slice();
+        if matched {
+            std::ptr::copy_nonoverlapping(replace.as_ptr(), target, len);
+        }
+        for (pg, old) in saved_prots {
+            let mut tmp = 0u32;
+            let _ = VirtualProtect(pg as *const c_void, PAGE, old, &mut tmp);
+        }
+        if !matched {
             crate::xlog_warn!(
                 "patch: skipped '{}' @ {}+{:#x} (expect mismatch, len={} B)",
                 p.name,
@@ -110,20 +146,6 @@ pub(crate) unsafe fn apply_patches_to_image(
             skipped += 1;
             continue;
         }
-        let mut old = 0u32;
-        if VirtualProtect(target as *const c_void, len, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
-            crate::xlog_warn!(
-                "patch: skipped '{}' @ {}+{:#x} (VirtualProtect RWX failed)",
-                p.name,
-                module_name,
-                rva,
-            );
-            skipped += 1;
-            continue;
-        }
-        std::ptr::copy_nonoverlapping(replace.as_ptr(), target, len);
-        let mut tmp = 0u32;
-        let _ = VirtualProtect(target as *const c_void, len, old, &mut tmp);
         windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache(
             windows_sys::Win32::System::Threading::GetCurrentProcess(),
             target as *const c_void,

@@ -158,7 +158,7 @@ pub fn load_patch_file(path: &Path) -> Result<PatchFile, String> {
 pub fn parse_rva(raw: &str) -> Option<usize> {
     let s: String = raw.trim().chars().filter(|&c| c != '_').collect();
     if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        if hex.is_empty() {
+        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
         usize::from_str_radix(hex, 16).ok()
@@ -187,25 +187,57 @@ pub fn parse_hex_bytes(raw: &str) -> Option<Vec<u8>> {
     (!out.is_empty()).then_some(out)
 }
 
-/// Build a Windows command line starting with quoted `exe_path` followed by non-empty `extra_args`.
-pub fn format_command_line(exe_path: &Path, extra_args: &[String]) -> String {
-    let mut cmd = format!("\"{}\"", exe_path.to_string_lossy());
-    for arg in extra_args {
-        let a = arg.trim();
-        if a.is_empty() {
-            continue;
-        }
-        cmd.push(' ');
-        if a.chars().any(|c| c.is_ascii_whitespace() || c == '"') {
-            let escaped = a.replace('"', "\\\"");
-            cmd.push('"');
-            cmd.push_str(&escaped);
-            cmd.push('"');
+/// Quote a single argument according to MSVC `CommandLineToArgvW` rules.
+pub fn quote_windows_arg(arg: &str) -> String {
+    if arg.is_empty() {
+        return "\"\"".to_string();
+    }
+    if !arg.chars().any(|c| c.is_ascii_whitespace() || c == '"') {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push('\\');
+            }
+            out.push('"');
+            backslashes = 0;
         } else {
-            cmd.push_str(a);
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            backslashes = 0;
+            out.push(ch);
         }
     }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+/// Append quoted `extra_args` onto an existing Windows command line without dropping or trimming user args.
+pub fn append_command_line(base: &str, extra_args: &[String]) -> String {
+    let mut cmd = base.to_string();
+    for arg in extra_args {
+        if !cmd.is_empty() {
+            cmd.push(' ');
+        }
+        cmd.push_str(&quote_windows_arg(arg));
+    }
     cmd
+}
+
+/// Build a Windows command line starting with quoted `exe_path` followed by `extra_args`.
+pub fn format_command_line(exe_path: &Path, extra_args: &[String]) -> String {
+    let base = format!("\"{}\"", exe_path.to_string_lossy());
+    append_command_line(&base, extra_args)
 }
 
 impl Config {
