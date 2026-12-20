@@ -1,43 +1,15 @@
 {
   "schema_version": 1,
   "repo": "grzegorz2047/ucl",
-  "generated_at": "2026-12-20T07:03:14Z",
+  "generated_at": "2026-12-20T07:03:28Z",
   "counts": {
-    "total_open_scanned": 1,
-    "gate_passing_candidates": 1,
-    "needing_tests": 1,
+    "total_open_scanned": 0,
+    "gate_passing_candidates": 0,
+    "needing_tests": 0,
     "ready_to_merge": 0,
     "llm_cached": 0,
     "llm_calls_this_run": 0
   },
-  "items": [
-    {
-      "number": 72,
-      "title": "D3D12.X: preserve pending logical compute binds across a deferred native reset",
-      "url": "https://github.com/grzegorz2047/ucl/pull/72",
-      "author": "grzegorz2047",
-      "base": "main",
-      "head_sha": "bd09e6f6aed93ace26603ad9ad75517f3f999ee1",
-      "updated_at": "2026-12-20T07:02:50Z",
-      "goal": false,
-      "gpu_targets": [
-        "nvidia",
-        "amd"
-      ],
-      "needs_nvidia": true,
-      "needs_amd": true,
-      "test_tier": 2,
-      "areas": [
-        "area:d3d12"
-      ],
-      "safe_checks": 0,
-      "not_yet_checks": 0,
-      "checked_by": [],
-      "disagrees": false,
-      "testing_hint": "Tier 2: full cargo test suite + 60s scripts/smoke.ps1 main-vs-PR [d3d12; NVIDIA/AMD]",
-      "red_flags": [],
-      "triaged_by": "deterministic"
-    }
-  ],
+  "items": [],
   "ready_to_merge": []
 }
