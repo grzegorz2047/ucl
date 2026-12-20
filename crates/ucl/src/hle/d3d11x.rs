@@ -1877,6 +1877,7 @@ struct D3D11ContextXV2Obj {
     cb_buckets: [[[*mut c_void; 4]; 14]; 6], // lazily created DYNAMIC CBs (1K/4K/16K/64K)
     cached_va_base: usize,                 // cached VirtualQuery readable region start
     cached_va_end: usize,                  // cached VirtualQuery readable region end
+    deferred_targets: Option<DeferredTargets>,
 }
 
 // Compile-time verification of Xbox One inline context struct layouts!
@@ -1963,7 +1964,7 @@ unsafe fn ctx_sync_v2_topology(this: *mut c_void) {
     f(obj.inner, d3d_topo);
 }
 
-unsafe fn wrap_context_x(inner: *mut c_void, dev_wrapper: *mut c_void) -> *mut c_void {
+unsafe fn wrap_context_x(inner: *mut c_void, dev_wrapper: *mut c_void, is_deferred: bool) -> *mut c_void {
     let mut flags = [0u8; 0x40];
     if is_abi_v2() {
         // Bit 0 (0x01) forces FastResources/CE-RAM out-of-line; Bit 1 (0x02) forces
@@ -1998,6 +1999,7 @@ unsafe fn wrap_context_x(inner: *mut c_void, dev_wrapper: *mut c_void) -> *mut c
             cb_buckets: [[[ptr::null_mut(); 4]; 14]; 6],
             cached_va_base: 0,
             cached_va_end: 0,
+            deferred_targets: is_deferred.then(DeferredTargets::default),
         })) as *mut c_void
     } else {
         flags[0] = 1; // ABI v1 m_OutOfLineFlags = 1
@@ -2353,6 +2355,9 @@ unsafe fn ctx_reset_v2_tracked_state(this: *mut c_void) {
     }
     let v2 = &mut *(this as *mut D3D11ContextXV2Obj);
     v2.last_topology = 0;
+    if let Some(targets) = &mut v2.deferred_targets {
+        *targets = DeferredTargets::default();
+    }
     for entry in &mut v2.bound_vbs {
         if !entry.child.is_null() {
             child_release(entry.child);
@@ -3617,6 +3622,33 @@ unsafe fn resolve_om_dsv(num: u32, pp_rtvs: *const *mut c_void, dsv: *mut c_void
     pc_dsv
 }
 
+// Overlay passes save and restore the guest views while recording. The PC
+// context can only report its own bindings and cannot return the original
+// wrappers. Keep the guest references until the next bind or state reset.
+#[derive(Default)]
+struct DeferredTargets {
+    rtvs: [Option<windows_core::IUnknown>; 8],
+    dsv: Option<windows_core::IUnknown>,
+}
+
+unsafe fn record_deferred_targets(
+    this: *mut c_void, num: u32, rtvs: *const *mut c_void, dsv: *mut c_void,
+) {
+    // Includes D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL for the UAV setter.
+    if num > 8 || (*(this as *const D3D11ContextXObj)).abi_v2 != 1 {
+        return;
+    }
+    let Some(targets) = &mut (*(this as *mut D3D11ContextXV2Obj)).deferred_targets else { return };
+    for (i, slot) in targets.rtvs.iter_mut().enumerate() {
+        *slot = if i < num as usize && !rtvs.is_null() {
+            windows_core::IUnknown::from_raw_borrowed(&*rtvs.add(i)).cloned()
+        } else {
+            None
+        };
+    }
+    targets.dsv = windows_core::IUnknown::from_raw_borrowed(&dsv).cloned();
+}
+
 unsafe extern "system" fn ctx_om_set_render_targets(
     this: *mut c_void,
     num: u32,
@@ -3625,6 +3657,7 @@ unsafe extern "system" fn ctx_om_set_render_targets(
 ) {
     let inner = ctx_inner(this);
     STAT_OM_RT.fetch_add(1, Ordering::Relaxed);
+    record_deferred_targets(this, num, pp_rtvs, dsv);
     let mut buf = [ptr::null_mut(); 128];
     let pc_rtvs = unwrap_pc_array(pp_rtvs, num as usize, &mut buf);
     let pc_dsv = resolve_om_dsv(num, pp_rtvs, dsv);
@@ -3638,6 +3671,20 @@ unsafe extern "system" fn ctx_om_get_render_targets(
     pp_rtvs: *mut *mut c_void,
     pp_dsv: *mut *mut c_void,
 ) {
+    if (*(this as *const D3D11ContextXObj)).abi_v2 == 1 {
+        if let Some(targets) = &(*(this as *const D3D11ContextXV2Obj)).deferred_targets {
+            // Each returned interface owns a reference independent of the context.
+            if !pp_rtvs.is_null() {
+                for (i, view) in targets.rtvs.iter().take(num as usize).enumerate() {
+                    *pp_rtvs.add(i) = view.clone().map_or(ptr::null_mut(), Interface::into_raw);
+                }
+            }
+            if !pp_dsv.is_null() {
+                *pp_dsv = targets.dsv.clone().map_or(ptr::null_mut(), Interface::into_raw);
+            }
+            return;
+        }
+    }
     let inner = ctx_inner(this);
     let dev = (*(this as *const D3D11ContextXObj)).dev_wrapper;
     let f: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void, *mut *mut c_void) =
@@ -3679,6 +3726,7 @@ unsafe extern "system" fn ctx_om_set_rt_uav(
     pp_uavs: *const *mut c_void,
     init_counts: *const u32,
 ) {
+    record_deferred_targets(this, num_rtvs, pp_rtvs, dsv);
     let inner = ctx_inner(this);
     let mut b1 = [ptr::null_mut(); 128];
     let mut b2 = [ptr::null_mut(); 128];
@@ -4726,7 +4774,7 @@ unsafe extern "system" fn dev_create_deferred_ctx(
     let mut pc_ctx: *mut c_void = ptr::null_mut();
     let hr = f(obj.inner, 0, if out.is_null() { ptr::null_mut() } else { &mut pc_ctx });
     if !out.is_null() {
-        *out = if hr >= 0 && !pc_ctx.is_null() { wrap_context_x(pc_ctx, this) } else { ptr::null_mut() };
+        *out = if hr >= 0 && !pc_ctx.is_null() { wrap_context_x(pc_ctx, this, true) } else { ptr::null_mut() };
     }
     crate::xlog_info!("d3d11x: CreateDeferredContext(X) -> hr={:#x} ctx={:#x}", hr as u32, if out.is_null() { 0 } else { *out as usize });
     hr
@@ -5262,7 +5310,7 @@ unsafe fn make_wrapped_device_and_context(
         inner: raw_dev,
         ctx_wrapper: ptr::null_mut(),
     }));
-    let ctx_wrap = wrap_context_x(raw_ctx, dev_box as *mut c_void);
+    let ctx_wrap = wrap_context_x(raw_ctx, dev_box as *mut c_void, false);
     ctx_add_ref(ctx_wrap); // 1 held by dev_box.ctx_wrapper, 1 returned to caller
     (*dev_box).ctx_wrapper = ctx_wrap;
     let _ = LAST_DEV_WRAPPER.compare_exchange(0, dev_box as usize, Ordering::AcqRel, Ordering::Acquire);
@@ -6289,6 +6337,91 @@ mod tests {
                 }
             }
             assert_eq!(seen.iter().filter(|&&v| v).count(), 128 * 128);
+        }
+    }
+
+    #[test]
+    fn deferred_om_get_returns_saved_guest_views_until_reset() {
+        #[repr(C)]
+        struct MockView {
+            vtbl: *const usize,
+            refs: AtomicU32,
+        }
+        unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+            (*(this as *mut MockView)).refs.fetch_add(1, Ordering::Relaxed) + 1
+        }
+        unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+            (*(this as *mut MockView)).refs.fetch_sub(1, Ordering::Relaxed) - 1
+        }
+        unsafe extern "system" fn set_rt(_: *mut c_void, _: u32, _: *const *mut c_void, _: *mut c_void) {}
+        unsafe extern "system" fn set_uav(
+            _: *mut c_void, _: u32, _: *const *mut c_void, _: *mut c_void,
+            _: u32, _: u32, _: *const *mut c_void, _: *const u32,
+        ) {}
+        unsafe extern "system" fn get_empty(
+            _: *mut c_void, num: u32, rtvs: *mut *mut c_void, dsv: *mut *mut c_void,
+        ) {
+            if !rtvs.is_null() {
+                ptr::write_bytes(rtvs, 0, num as usize);
+            }
+            if !dsv.is_null() {
+                *dsv = ptr::null_mut();
+            }
+        }
+        unsafe extern "system" fn clear(_: *mut c_void) {}
+        unsafe extern "system" fn finish(_: *mut c_void, _: i32, _: *mut *mut c_void) -> HRESULT { S_OK }
+
+        unsafe {
+            let vtbl = [0, add_ref as usize, release as usize];
+            let mut color = MockView { vtbl: vtbl.as_ptr(), refs: AtomicU32::new(1) };
+            let mut depth = MockView { vtbl: vtbl.as_ptr(), refs: AtomicU32::new(1) };
+            let rtv = ptr::addr_of_mut!(color).cast();
+            let dsv = ptr::addr_of_mut!(depth).cast();
+            let mut slots = [0usize; 115];
+            slots[33] = set_rt as usize;
+            slots[34] = set_uav as usize;
+            slots[89] = get_empty as usize;
+            slots[110] = clear as usize;
+            slots[114] = finish as usize;
+            let mut pc = slots.as_ptr();
+            let mut ctx: D3D11ContextXV2Obj = std::mem::zeroed();
+            ctx.abi_v2 = 1;
+            ctx.inner = ptr::addr_of_mut!(pc).cast();
+            let this = ptr::addr_of_mut!(ctx).cast();
+            let mut saved = [rtv; 2];
+            let mut saved_depth = dsv;
+
+            // Immediate contexts still query the PC context.
+            ctx_om_set_render_targets(this, 1, &rtv, dsv);
+            ctx_om_get_render_targets(this, 2, saved.as_mut_ptr(), &mut saved_depth);
+            assert_eq!(saved, [ptr::null_mut(); 2]);
+            assert!(saved_depth.is_null());
+
+            ctx.deferred_targets = Some(DeferredTargets::default());
+            ctx_om_set_render_targets(this, 1, &rtv, dsv);
+            ctx_om_set_rt_uav(this, u32::MAX, ptr::null(), ptr::null_mut(), 1, 0, ptr::null(), ptr::null());
+            saved[1] = rtv;
+            ctx_om_get_render_targets(this, 2, saved.as_mut_ptr(), &mut saved_depth);
+            assert_eq!(saved, [rtv, ptr::null_mut()]);
+            assert_eq!(saved_depth, dsv);
+            ctx_om_set_render_targets(this, 0, ptr::null(), ptr::null_mut());
+            assert_eq!(color.refs.load(Ordering::Relaxed), 2);
+            assert_eq!(depth.refs.load(Ordering::Relaxed), 2);
+
+            // Restore the saved target, then drop the caller's references.
+            ctx_om_set_rt_uav(this, 1, saved.as_ptr(), saved_depth, 1, 0, ptr::null(), ptr::null());
+            release(saved[0]);
+            release(saved_depth);
+            ctx_finish_command_list(this, 1, ptr::null_mut());
+            assert_eq!(color.refs.load(Ordering::Relaxed), 2);
+            ctx_finish_command_list(this, 0, ptr::null_mut());
+            assert_eq!(color.refs.load(Ordering::Relaxed), 1);
+            assert_eq!(depth.refs.load(Ordering::Relaxed), 1);
+            ctx_om_set_render_targets(this, 1, &rtv, ptr::null_mut());
+            ctx_clear_state(this);
+            ctx_om_get_render_targets(this, 1, saved.as_mut_ptr(), ptr::null_mut());
+            assert!(saved[0].is_null());
+            assert_eq!(color.refs.load(Ordering::Relaxed), 1);
         }
     }
 
