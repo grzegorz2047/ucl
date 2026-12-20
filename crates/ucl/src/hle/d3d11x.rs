@@ -1194,7 +1194,9 @@ unsafe extern "system" fn sc_release(this: *mut c_void) -> u32 {
 }
 unsafe extern "system" fn sc_noop(_: *mut c_void, _: usize, _: usize, _: usize, _: usize, _: usize) -> HRESULT { S_OK }
 unsafe fn maybe_dump_proxy_bmp(sc_wrapper: *mut c_void, frame_idx: u32) {
-    if !matches!(frame_idx, 30 | 180 | 600 | 1200) {
+    if !matches!(frame_idx, 30 | 180 | 600 | 1200)
+        && !(matches!(frame_idx, 1500 | 1800 | 2100 | 2400 | 3000) && d3d11_diag_enabled())
+    {
         return;
     }
     let Ok(base) = std::env::var("UCL_D3D11_DUMP_PATH") else {
@@ -1242,6 +1244,7 @@ unsafe fn maybe_dump_proxy_bmp(sc_wrapper: *mut c_void, frame_idx: u32) {
         let w = desc.Width as usize;
         let h = desc.Height as usize;
         let is_rgba = matches!(desc.Format.0, 28 | 29);
+        let is_rgb10 = desc.Format.0 == 24 && d3d11_diag_enabled();
         let row_bytes = w * 3;
         let pad = (4 - (row_bytes % 4)) % 4;
         let stride = row_bytes + pad;
@@ -1265,7 +1268,14 @@ unsafe fn maybe_dump_proxy_bmp(sc_wrapper: *mut c_void, frame_idx: u32) {
             let row = mapped.p_data.add(y * mapped.row_pitch as usize);
             for x in 0..w {
                 let p = row.add(x * 4);
-                let (b, g, r) = if is_rgba { (*p.add(2), *p.add(1), *p) } else { (*p, *p.add(1), *p.add(2)) };
+                let (b, g, r) = if is_rgb10 {
+                    let v = u32::from_le_bytes([*p, *p.add(1), *p.add(2), *p.add(3)]);
+                    ((((v >> 20) & 0x3FF) >> 2) as u8, (((v >> 10) & 0x3FF) >> 2) as u8, ((v & 0x3FF) >> 2) as u8)
+                } else if is_rgba {
+                    (*p.add(2), *p.add(1), *p)
+                } else {
+                    (*p, *p.add(1), *p.add(2))
+                };
                 if (r | g | b) > 4 {
                     non_black += 1;
                 }
@@ -1298,6 +1308,28 @@ unsafe extern "system" fn sc_present(this: *mut c_void, sync: u32, flags: u32) -
         crate::xlog_info!("d3d11x: IDXGISwapChain::Present(#{c}, sync={sync}, flags={flags:#x}) ENTER");
     }
     maybe_dump_proxy_bmp(this, c);
+    if d3d11_diag_enabled() {
+        if DIAG_TRACE_ACTIVE.swap(false, Ordering::Relaxed) {
+            diag_flush_pass("present");
+            crate::xlog_info!(
+                "d3d11x: DIAG frame#{} END slots: s154={} s156={} s158={} s160={} s199={} s200={}",
+                c,
+                DIAG_S154.load(Ordering::Relaxed),
+                DIAG_S156.load(Ordering::Relaxed),
+                DIAG_S158.load(Ordering::Relaxed),
+                DIAG_S160.load(Ordering::Relaxed),
+                DIAG_S199.load(Ordering::Relaxed),
+                DIAG_S200.load(Ordering::Relaxed),
+            );
+        }
+        if c % 600 == 599 {
+            DIAG_PASS_IDX.store(0, Ordering::Relaxed);
+            DIAG_PASS_DRAWS.store(0, Ordering::Relaxed);
+            DIAG_PASS_DISPATCH.store(0, Ordering::Relaxed);
+            crate::xlog_info!("d3d11x: DIAG frame#{} BEGIN", c + 1);
+            DIAG_TRACE_ACTIVE.store(true, Ordering::Relaxed);
+        }
+    }
     sc_blit_proxy_to_backbuffer(this);
     let f: unsafe extern "system" fn(*mut c_void, u32, u32) -> HRESULT = std::mem::transmute(pc_slot(obj.inner, 8));
     let hr = f(obj.inner, sync.min(1), 0);
@@ -1417,6 +1449,28 @@ unsafe extern "system" fn sc_present1(this: *mut c_void, sync: u32, flags: u32, 
         crate::xlog_info!("d3d11x: IDXGISwapChain1::Present1(#{c}, sync={sync}, flags={flags:#x}) ENTER");
     }
     maybe_dump_proxy_bmp(this, c);
+    if d3d11_diag_enabled() {
+        if DIAG_TRACE_ACTIVE.swap(false, Ordering::Relaxed) {
+            diag_flush_pass("present");
+            crate::xlog_info!(
+                "d3d11x: DIAG frame#{} END slots: s154={} s156={} s158={} s160={} s199={} s200={}",
+                c,
+                DIAG_S154.load(Ordering::Relaxed),
+                DIAG_S156.load(Ordering::Relaxed),
+                DIAG_S158.load(Ordering::Relaxed),
+                DIAG_S160.load(Ordering::Relaxed),
+                DIAG_S199.load(Ordering::Relaxed),
+                DIAG_S200.load(Ordering::Relaxed),
+            );
+        }
+        if c % 600 == 599 {
+            DIAG_PASS_IDX.store(0, Ordering::Relaxed);
+            DIAG_PASS_DRAWS.store(0, Ordering::Relaxed);
+            DIAG_PASS_DISPATCH.store(0, Ordering::Relaxed);
+            crate::xlog_info!("d3d11x: DIAG frame#{} BEGIN", c + 1);
+            DIAG_TRACE_ACTIVE.store(true, Ordering::Relaxed);
+        }
+    }
     sc_blit_proxy_to_backbuffer(this);
     let obj = &*(this as *mut DxgiSwapChain1Obj);
     let f: unsafe extern "system" fn(*mut c_void, u32, u32, *const c_void) -> HRESULT =
@@ -2250,6 +2304,7 @@ unsafe fn replay_recorded_cmds(imm_ctx: *mut c_void, cmds: &[RecCmd], depth: u32
     }
     let mut local_rs_bound = false;
     let mut ptr_scratch = [ptr::null_mut(); 128];
+    let trace = DIAG_TRACE_ACTIVE.load(Ordering::Relaxed);
     for cmd in cmds {
         match cmd {
             RecCmd::SetShader { pc_slot: s, obj } => {
@@ -2386,6 +2441,7 @@ unsafe fn replay_recorded_cmds(imm_ctx: *mut c_void, cmds: &[RecCmd], depth: u32
                     ptr_scratch[i] = rtvs[i].as_ptr();
                 }
                 let rtv_ptr = if n == 0 { ptr::null() } else { ptr_scratch.as_ptr() };
+                diag_log_om(n, rtv_ptr, dsv.as_ptr(), 0);
                 htile::targets(imm_ctx, inner, n, rtv_ptr, dsv.as_ptr());
                 let f: unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void, *mut c_void) =
                     std::mem::transmute(pc_slot(inner, 33));
@@ -2406,6 +2462,7 @@ unsafe fn replay_recorded_cmds(imm_ctx: *mut c_void, cmds: &[RecCmd], depth: u32
                 let num_uavs = if *keep_uavs { D3D11_KEEP_UNORDERED_ACCESS_VIEWS } else { nu as u32 };
                 let pc_rtvs = if nr == 0 { ptr::null() } else { r_arr.as_ptr() };
                 let pc_uavs = if nu == 0 { ptr::null() } else { ptr_scratch.as_ptr() };
+                diag_log_om(nr, pc_rtvs, dsv.as_ptr(), nu);
                 htile::targets(imm_ctx, inner, num_rtvs as usize, pc_rtvs, dsv.as_ptr());
                 let f: unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void, *mut c_void, u32, u32, *const *mut c_void, *const u32) =
                     std::mem::transmute(pc_slot(inner, 34));
@@ -2451,49 +2508,96 @@ unsafe fn replay_recorded_cmds(imm_ctx: *mut c_void, cmds: &[RecCmd], depth: u32
                 f(inner, uav.as_ptr(), vals.as_ptr());
             }
             RecCmd::ClearDsv { dsv, flags, depth, stencil } => {
+                if trace {
+                    crate::xlog_info!(
+                        "d3d11x: DIAG ClearDSV(rec, dsv=[{}], flags={flags:#x}, depth={depth}, stencil={stencil})",
+                        diag_describe_view(dsv.as_ptr())
+                    );
+                }
                 let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, f32, u8) =
                     std::mem::transmute(pc_slot(inner, 53));
                 f(inner, dsv.as_ptr(), *flags, *depth, *stencil);
             }
             RecCmd::DrawIndexed { count, start, base_vertex } => {
+                if trace {
+                    DIAG_PASS_DRAWS.fetch_add(1, Ordering::Relaxed);
+                    if DIAG_1920_OM_ACTIVE.load(Ordering::Relaxed) {
+                        let dn = DIAG_DUMP_COUNT.fetch_add(1, Ordering::Relaxed);
+                        if matches!(dn, 0 | 1 | 2 | 10 | 50 | 200) {
+                            dump_pc_draw_state(imm_ctx, dn as u64, *count, *start, *base_vertex);
+                        }
+                    } else if DIAG_VIDEO_OM_ACTIVE.load(Ordering::Relaxed) {
+                        let vn = DIAG_VIDEO_DUMP_COUNT.fetch_add(1, Ordering::Relaxed);
+                        if vn < 4 {
+                            dump_pc_draw_state(imm_ctx, vn as u64, *count, *start, *base_vertex);
+                        }
+                    }
+                }
                 let f: unsafe extern "system" fn(*mut c_void, u32, u32, i32) =
                     std::mem::transmute(pc_slot(inner, 12));
                 f(inner, *count, *start, *base_vertex);
             }
             RecCmd::Draw { count, start } => {
+                if trace {
+                    DIAG_PASS_DRAWS.fetch_add(1, Ordering::Relaxed);
+                    if DIAG_VIDEO_OM_ACTIVE.load(Ordering::Relaxed) {
+                        let vn = DIAG_VIDEO_DUMP_COUNT.fetch_add(1, Ordering::Relaxed);
+                        if vn < 4 {
+                            dump_pc_draw_state(imm_ctx, vn as u64, *count, *start, 0);
+                        }
+                    }
+                }
                 let f: unsafe extern "system" fn(*mut c_void, u32, u32) =
                     std::mem::transmute(pc_slot(inner, 13));
                 f(inner, *count, *start);
             }
             RecCmd::DrawIndexedInstanced { idx_count, inst_count, start_idx, base_vtx, start_inst } => {
+                if trace {
+                    DIAG_PASS_DRAWS.fetch_add(1, Ordering::Relaxed);
+                    if DIAG_1920_OM_ACTIVE.load(Ordering::Relaxed) {
+                        let dn = DIAG_DUMP_COUNT.fetch_add(1, Ordering::Relaxed);
+                        if matches!(dn, 0 | 1 | 2 | 10 | 50 | 200) {
+                            crate::xlog_info!(
+                                "d3d11x: DIAG DrawIdxInst(dn={dn}, idx={idx_count}, inst={inst_count}, start={start_idx}, base={base_vtx}, sinst={start_inst})"
+                            );
+                            dump_pc_draw_state(imm_ctx, dn as u64, *idx_count, *start_idx, *base_vtx);
+                        }
+                    }
+                }
                 let f: unsafe extern "system" fn(*mut c_void, u32, u32, u32, i32, u32) =
                     std::mem::transmute(pc_slot(inner, 20));
                 f(inner, *idx_count, *inst_count, *start_idx, *base_vtx, *start_inst);
             }
             RecCmd::DrawInstanced { vtx_count, inst_count, start_vtx, start_inst } => {
+                if trace { DIAG_PASS_DRAWS.fetch_add(1, Ordering::Relaxed); }
                 let f: unsafe extern "system" fn(*mut c_void, u32, u32, u32, u32) =
                     std::mem::transmute(pc_slot(inner, 21));
                 f(inner, *vtx_count, *inst_count, *start_vtx, *start_inst);
             }
             RecCmd::DrawAuto => {
+                if trace { DIAG_PASS_DRAWS.fetch_add(1, Ordering::Relaxed); }
                 let f: unsafe extern "system" fn(*mut c_void) = std::mem::transmute(pc_slot(inner, 38));
                 f(inner);
             }
             RecCmd::DrawIndexedInstancedIndirect { buf, offset } => {
+                if trace { DIAG_PASS_DRAWS.fetch_add(1, Ordering::Relaxed); }
                 let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) =
                     std::mem::transmute(pc_slot(inner, 39));
                 f(inner, buf.as_ptr(), *offset);
             }
             RecCmd::DrawInstancedIndirect { buf, offset } => {
+                if trace { DIAG_PASS_DRAWS.fetch_add(1, Ordering::Relaxed); }
                 let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) =
                     std::mem::transmute(pc_slot(inner, 40));
                 f(inner, buf.as_ptr(), *offset);
             }
             RecCmd::Dispatch { x, y, z } => {
+                if trace { DIAG_PASS_DISPATCH.fetch_add(1, Ordering::Relaxed); }
                 htile::dispatch(imm_ctx, inner, *x, *y, *z);
             }
             RecCmd::DispatchIndirect { buf, offset } => {
                 htile::discard_pending(imm_ctx);
+                if trace { DIAG_PASS_DISPATCH.fetch_add(1, Ordering::Relaxed); }
                 let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) =
                     std::mem::transmute(pc_slot(inner, 42));
                 f(inner, buf.as_ptr(), *offset);
@@ -2802,6 +2906,18 @@ unsafe fn exec_remap_cb_imm(
         (entry.0.as_ptr(), entry.1.as_ptr())
     };
     v2.pending_cbs[dst_stage][dst_slot] = PendingPlaceCb::EMPTY;
+    if d3d11_diag_enabled() {
+        let n = DIAG_S159.fetch_add(1, Ordering::Relaxed);
+        if !pc_cb.is_null() {
+            DIAG_S159_NONNULL.fetch_add(1, Ordering::Relaxed);
+        }
+        if n < 16 {
+            crate::xlog_info!(
+                "d3d11x: DIAG RemapCb(#{n}, dst=({dst_stage},{dst_slot}) <= src=({src_stage},{src_slot}) -> pc_cb={:#x})",
+                pc_cb as usize
+            );
+        }
+    }
     sync_child_if_placement(v2.inner, wrap_ptr, ptr::null());
     // Bind directly to PC D3D11 without overwriting cb_shadow[dst_stage][dst_slot],
     // preserving identity-remap restore semantics.
@@ -2905,6 +3021,18 @@ unsafe fn exec_remap_srv_imm(
         return;
     }
     let pc_srv = (*v2.srv_shadow)[src_stage][src_slot].as_ptr();
+    if d3d11_diag_enabled() {
+        let n = DIAG_S160.fetch_add(1, Ordering::Relaxed);
+        if !pc_srv.is_null() {
+            DIAG_S160_NONNULL.fetch_add(1, Ordering::Relaxed);
+        }
+        if n < 16 {
+            crate::xlog_info!(
+                "d3d11x: DIAG RemapSrv(#{n}, dst=({dst_stage},{dst_slot}) <= src=({src_stage},{src_slot}) -> pc_srv={:#x})",
+                pc_srv as usize
+            );
+        }
+    }
     // Bind directly to PC D3D11 without overwriting srv_shadow[dst_stage][dst_slot],
     // so a subsequent identity remap restores the slot's originally bound SRV.
     bind_raw_pc_slot(v2.inner, STAGE_PC_SRV_SLOT[dst_stage], dst_slot as u32, pc_srv);
@@ -4772,6 +4900,119 @@ fn d3d11_dump_enabled() -> bool {
     *V.get_or_init(|| std::env::var_os("UCL_D3D11_DUMP").is_some())
 }
 
+#[inline]
+fn d3d11_diag_enabled() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("UCL_D3D11_DIAG").ok().as_deref() == Some("1"))
+}
+
+static DIAG_TRACE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static DIAG_1920_OM_ACTIVE: AtomicBool = AtomicBool::new(false);
+static DIAG_VIDEO_OM_ACTIVE: AtomicBool = AtomicBool::new(false);
+static DIAG_DUMP_COUNT: AtomicU32 = AtomicU32::new(0);
+static DIAG_VIDEO_DUMP_COUNT: AtomicU32 = AtomicU32::new(0);
+static DIAG_SUPPRESSED_1X1: AtomicU32 = AtomicU32::new(0);
+static DIAG_PASS_DRAWS: AtomicU32 = AtomicU32::new(0);
+static DIAG_PASS_DISPATCH: AtomicU32 = AtomicU32::new(0);
+static DIAG_PASS_IDX: AtomicU32 = AtomicU32::new(0);
+static DIAG_S154: AtomicU32 = AtomicU32::new(0);
+static DIAG_S156: AtomicU32 = AtomicU32::new(0);
+static DIAG_S158: AtomicU32 = AtomicU32::new(0);
+static DIAG_S159: AtomicU32 = AtomicU32::new(0);
+static DIAG_S159_NONNULL: AtomicU32 = AtomicU32::new(0);
+static DIAG_S160: AtomicU32 = AtomicU32::new(0);
+static DIAG_S160_NONNULL: AtomicU32 = AtomicU32::new(0);
+static DIAG_S199: AtomicU32 = AtomicU32::new(0);
+static DIAG_S200: AtomicU32 = AtomicU32::new(0);
+
+unsafe fn diag_describe_view(pc_view: *mut c_void) -> String {
+    if pc_view.is_null() {
+        return "null".to_string();
+    }
+    let mut res: *mut c_void = ptr::null_mut();
+    let get_res: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) =
+        std::mem::transmute(pc_slot(pc_view, 7));
+    get_res(pc_view, &mut res);
+    if res.is_null() {
+        return format!("view({:#x},res=null)", pc_view as usize);
+    }
+    let mut dim: u32 = 0;
+    let get_type: unsafe extern "system" fn(*mut c_void, *mut u32) =
+        std::mem::transmute(pc_slot(res, 7));
+    get_type(res, &mut dim);
+    let out = if dim == 3 {
+        let mut td: D3D11_TEXTURE2D_DESC = std::mem::zeroed();
+        let get_desc: unsafe extern "system" fn(*mut c_void, *mut D3D11_TEXTURE2D_DESC) =
+            std::mem::transmute(pc_slot(res, 10));
+        get_desc(res, &mut td);
+        format!(
+            "{}x{},fmt={},ms={},res={:#x}",
+            td.Width, td.Height, td.Format.0, td.SampleDesc.Count, res as usize
+        )
+    } else {
+        format!("dim={dim},res={:#x}", res as usize)
+    };
+    let rel: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(pc_slot(res, 2));
+    rel(res);
+    out
+}
+
+unsafe fn diag_flush_pass(tag: &str) {
+    let dr = DIAG_PASS_DRAWS.swap(0, Ordering::Relaxed);
+    let dp = DIAG_PASS_DISPATCH.swap(0, Ordering::Relaxed);
+    if dr > 0 || dp > 0 {
+        let p = DIAG_PASS_IDX.load(Ordering::Relaxed);
+        crate::xlog_info!("d3d11x: DIAG pass#{p} end ({tag}): draws={dr} dispatches={dp}");
+    }
+}
+
+unsafe fn diag_log_om(num_rtvs: usize, pc_rtvs: *const *mut c_void, pc_dsv: *mut c_void, num_uavs: usize) {
+    if !DIAG_TRACE_ACTIVE.load(Ordering::Relaxed) {
+        return;
+    }
+    diag_flush_pass("om");
+    let p = DIAG_PASS_IDX.fetch_add(1, Ordering::Relaxed) + 1;
+    let mut rtv_desc = String::new();
+    let n = if pc_rtvs.is_null() { 0 } else { num_rtvs.min(8) };
+    for i in 0..n {
+        let v = *pc_rtvs.add(i);
+        if !v.is_null() {
+            if !rtv_desc.is_empty() {
+                rtv_desc.push_str(", ");
+            }
+            rtv_desc.push_str(&format!("rt{i}=[{}]", diag_describe_view(v)));
+        }
+    }
+    let dsv_desc = diag_describe_view(pc_dsv);
+    let is_main_1920 = rtv_desc.contains("1920x1080,fmt=26");
+    let is_video_or_null = rtv_desc.contains("1920x1080,fmt=28") || (n > 0 && rtv_desc.is_empty());
+    DIAG_1920_OM_ACTIVE.store(is_main_1920, Ordering::Relaxed);
+    DIAG_VIDEO_OM_ACTIVE.store(is_video_or_null, Ordering::Relaxed);
+    crate::xlog_info!(
+        "d3d11x: DIAG pass#{p} OM(n_rt={n}, n_uav={num_uavs}): {rtv_desc} dsv=[{dsv_desc}]"
+    );
+}
+
+macro_rules! ctx_v2_diag_stub {
+    ($name:ident, $slot:expr, $counter:ident) => {
+        unsafe extern "system" fn $name(_: *mut c_void, a1: usize, a2: usize, a3: usize, a4: usize) -> HRESULT {
+            let n = $counter.fetch_add(1, Ordering::Relaxed);
+            if n < 8 {
+                crate::xlog_info!(
+                    "d3d11x: DIAG v2 slot[{}](#{n}, a1={a1:#x}, a2={a2:#x}, a3={a3:#x}, a4={a4:#x})",
+                    $slot
+                );
+            }
+            S_OK
+        }
+    };
+}
+ctx_v2_diag_stub!(ctx_v2_s154, 154, DIAG_S154);
+ctx_v2_diag_stub!(ctx_v2_s156, 156, DIAG_S156);
+ctx_v2_diag_stub!(ctx_v2_s158, 158, DIAG_S158);
+ctx_v2_diag_stub!(ctx_v2_s199, 199, DIAG_S199);
+ctx_v2_diag_stub!(ctx_v2_s200, 200, DIAG_S200);
+
 unsafe fn dump_pc_draw_state(this: *mut c_void, draw_n: u64, count: u32, start: u32, base_vertex: i32) {
     let inner = ctx_inner(this);
     let rel = |p: *mut c_void| {
@@ -4798,12 +5039,16 @@ unsafe fn dump_pc_draw_state(this: *mut c_void, draw_n: u64, count: u32, start: 
     get_il(inner, &mut il);
     get_topo(inner, &mut topo);
 
-    let mut vb0: *mut c_void = ptr::null_mut();
-    let mut stride0: u32 = 0;
-    let mut off0: u32 = 0;
+    let mut vbs = [ptr::null_mut(); 4];
+    let mut strides = [0u32; 4];
+    let mut offs = [0u32; 4];
     let get_vb: unsafe extern "system" fn(*mut c_void, u32, u32, *mut *mut c_void, *mut u32, *mut u32) =
         std::mem::transmute(pc_slot(inner, 79));
-    get_vb(inner, 0, 1, &mut vb0, &mut stride0, &mut off0);
+    let diagnostic = d3d11_diag_enabled();
+    get_vb(inner, 0, if diagnostic { 4 } else { 1 }, vbs.as_mut_ptr(), strides.as_mut_ptr(), offs.as_mut_ptr());
+    let vb0 = vbs[0];
+    let stride0 = strides[0];
+    let off0 = offs[0];
 
     let mut ib: *mut c_void = ptr::null_mut();
     let mut ib_fmt: u32 = 0;
@@ -4901,42 +5146,172 @@ unsafe fn dump_pc_draw_state(this: *mut c_void, draw_n: u64, count: u32, start: 
         gd(dss, dss_words.as_mut_ptr());
     }
 
-    crate::xlog_info!(
-        "d3d11x: DUMP DrawIdx(#{draw_n}, cnt={count}, start={start}, base={base_vertex}) vs={:#x} ps={:#x} il={:#x} topo={topo} vb0={:#x}(s={stride0},o={off0}) ib={:#x}(fmt={ib_fmt},o={ib_off}) rtv0={:#x}({}x{},fmt={}) dsv={:#x} vp({n_vp})=[{:.1},{:.1},{:.1},{:.1},{:.2},{:.2}] sc({n_sc})={sc:?} rs=(fill={},cull={},ccw={},clip={},scis={}) bs=(en={rt0_blend_en},wmask={rt0_wmask:#x},smask={smask:#x}) dss=(den={},dwm={},dfunc={}) vscb=[{},{},{},{}] pscb=[{},{},{},{}] pssrv=[{},{},{},{}] pssmp=[{},{}]",
-        vs as usize, ps as usize, il as usize,
-        vb0 as usize, ib as usize,
-        rtvs[0] as usize, rtv_wh.0, rtv_wh.1, rtv_wh.2, dsv as usize,
-        vp[0], vp[1], vp[2], vp[3], vp[4], vp[5],
-        rs_words[0], rs_words[1], rs_words[2], rs_words[6], rs_words[7],
-        dss_words[0], dss_words[1], dss_words[2],
-        (!vscb[0].is_null()) as u8, (!vscb[1].is_null()) as u8, (!vscb[2].is_null()) as u8, (!vscb[3].is_null()) as u8,
-        (!pscb[0].is_null()) as u8, (!pscb[1].is_null()) as u8, (!pscb[2].is_null()) as u8, (!pscb[3].is_null()) as u8,
-        (!pssrv[0].is_null()) as u8, (!pssrv[1].is_null()) as u8, (!pssrv[2].is_null()) as u8, (!pssrv[3].is_null()) as u8,
-        (!pssmp[0].is_null()) as u8, (!pssmp[1].is_null()) as u8,
-    );
+    if diagnostic {
+        let mut pred: *mut c_void = ptr::null_mut();
+        let mut pred_val: i32 = 0;
+        let get_pred: unsafe extern "system" fn(*mut c_void, *mut *mut c_void, *mut i32) =
+            std::mem::transmute(pc_slot(inner, 86));
+        get_pred(inner, &mut pred, &mut pred_val);
 
-    if (*(this as *const D3D11ContextXObj)).abi_v2 != 0 {
-        let v2 = &*(this as *const D3D11ContextXV2Obj);
-        if v2.bound_ib.base_va != 0 && readable_cpu_bytes(v2.bound_ib.base_va as *const c_void) >= (start as usize + 6) * 2 {
-            let p = (v2.bound_ib.base_va as *const u16).add(start as usize);
-            let idx = [*p, *p.add(1), *p.add(2), *p.add(3), *p.add(4), *p.add(5)];
-            crate::xlog_info!("d3d11x: DUMP IB[start={start}]={idx:?}");
-        }
-        if v2.bound_vbs[0].base_va != 0 && stride0 >= 12 {
-            let byte_off = (base_vertex.max(0) as usize) * (stride0 as usize);
-            let p_va = (v2.bound_vbs[0].base_va + byte_off) as *const c_void;
-            if readable_cpu_bytes(p_va) >= (stride0 as usize) * 4 {
-                let mut verts = String::new();
-                for vi in 0..4usize {
-                    let fp = (v2.bound_vbs[0].base_va + byte_off + vi * stride0 as usize) as *const f32;
-                    verts.push_str(&format!("v{vi}=({:.3},{:.3},{:.3}) ", *fp, *fp.add(1), *fp.add(2)));
+        let sm_r = dss_words[4] & 0xFF;
+        let sm_w = (dss_words[4] >> 8) & 0xFF;
+        let s_ffunc = dss_words[8];
+        let s_bfunc = dss_words[12];
+
+        crate::xlog_info!(
+            "d3d11x: DUMP DrawIdx(#{draw_n}, cnt={count}, start={start}, base={base_vertex}) vs={:#x} ps={:#x} il={:#x} topo={topo} vbs=[{:#x}(s={},o={}),{:#x}(s={},o={}),{:#x}(s={},o={}),{:#x}(s={},o={})] ib={:#x}(fmt={ib_fmt},o={ib_off}) rtv0={:#x}({}x{},fmt={}) dsv={:#x} vp({n_vp})=[{:.1},{:.1},{:.1},{:.1},{:.2},{:.2}] sc({n_sc})={sc:?} rs=(fill={},cull={},ccw={},clip={},scis={}) bs=(en={rt0_blend_en},wmask={rt0_wmask:#x},smask={smask:#x}) dss=(den={},dwm={},dfunc={},sen={},rm={sm_r:#x},wm={sm_w:#x},ff={s_ffunc},bf={s_bfunc},sref={sref}) pred=({:#x},{pred_val}) vscb=[{},{},{},{}] pscb=[{},{},{},{}] pssrv=[{},{},{},{}] pssmp=[{},{}]",
+            vs as usize, ps as usize, il as usize,
+            vbs[0] as usize, strides[0], offs[0],
+            vbs[1] as usize, strides[1], offs[1],
+            vbs[2] as usize, strides[2], offs[2],
+            vbs[3] as usize, strides[3], offs[3],
+            ib as usize,
+            rtvs[0] as usize, rtv_wh.0, rtv_wh.1, rtv_wh.2, dsv as usize,
+            vp[0], vp[1], vp[2], vp[3], vp[4], vp[5],
+            rs_words[0], rs_words[1], rs_words[2], rs_words[6], rs_words[7],
+            dss_words[0], dss_words[1], dss_words[2], dss_words[3] & 0xFF,
+            pred as usize,
+            (!vscb[0].is_null()) as u8, (!vscb[1].is_null()) as u8, (!vscb[2].is_null()) as u8, (!vscb[3].is_null()) as u8,
+            (!pscb[0].is_null()) as u8, (!pscb[1].is_null()) as u8, (!pscb[2].is_null()) as u8, (!pscb[3].is_null()) as u8,
+            (!pssrv[0].is_null()) as u8, (!pssrv[1].is_null()) as u8, (!pssrv[2].is_null()) as u8, (!pssrv[3].is_null()) as u8,
+            (!pssmp[0].is_null()) as u8, (!pssmp[1].is_null()) as u8,
+        );
+        rel(pred);
+    } else {
+        crate::xlog_info!(
+            "d3d11x: DUMP DrawIdx(#{draw_n}, cnt={count}, start={start}, base={base_vertex}) vs={:#x} ps={:#x} il={:#x} topo={topo} vb0={:#x}(s={stride0},o={off0}) ib={:#x}(fmt={ib_fmt},o={ib_off}) rtv0={:#x}({}x{},fmt={}) dsv={:#x} vp({n_vp})=[{:.1},{:.1},{:.1},{:.1},{:.2},{:.2}] sc({n_sc})={sc:?} rs=(fill={},cull={},ccw={},clip={},scis={}) bs=(en={rt0_blend_en},wmask={rt0_wmask:#x},smask={smask:#x}) dss=(den={},dwm={},dfunc={}) vscb=[{},{},{},{}] pscb=[{},{},{},{}] pssrv=[{},{},{},{}] pssmp=[{},{}]",
+            vs as usize, ps as usize, il as usize,
+            vb0 as usize, ib as usize,
+            rtvs[0] as usize, rtv_wh.0, rtv_wh.1, rtv_wh.2, dsv as usize,
+            vp[0], vp[1], vp[2], vp[3], vp[4], vp[5],
+            rs_words[0], rs_words[1], rs_words[2], rs_words[6], rs_words[7],
+            dss_words[0], dss_words[1], dss_words[2],
+            (!vscb[0].is_null()) as u8, (!vscb[1].is_null()) as u8, (!vscb[2].is_null()) as u8, (!vscb[3].is_null()) as u8,
+            (!pscb[0].is_null()) as u8, (!pscb[1].is_null()) as u8, (!pscb[2].is_null()) as u8, (!pscb[3].is_null()) as u8,
+            (!pssrv[0].is_null()) as u8, (!pssrv[1].is_null()) as u8, (!pssrv[2].is_null()) as u8, (!pssrv[3].is_null()) as u8,
+            (!pssmp[0].is_null()) as u8, (!pssmp[1].is_null()) as u8,
+        );
+
+        if (*(this as *const D3D11ContextXObj)).abi_v2 != 0 {
+            let v2 = &*(this as *const D3D11ContextXV2Obj);
+            if v2.bound_ib.base_va != 0 && readable_cpu_bytes(v2.bound_ib.base_va as *const c_void) >= (start as usize + 6) * 2 {
+                let p = (v2.bound_ib.base_va as *const u16).add(start as usize);
+                let idx = [*p, *p.add(1), *p.add(2), *p.add(3), *p.add(4), *p.add(5)];
+                crate::xlog_info!("d3d11x: DUMP IB[start={start}]={idx:?}");
+            }
+            if v2.bound_vbs[0].base_va != 0 && stride0 >= 12 {
+                let byte_off = (base_vertex.max(0) as usize) * (stride0 as usize);
+                let p_va = (v2.bound_vbs[0].base_va + byte_off) as *const c_void;
+                if readable_cpu_bytes(p_va) >= (stride0 as usize) * 4 {
+                    let mut verts = String::new();
+                    for vi in 0..4usize {
+                        let fp = (v2.bound_vbs[0].base_va + byte_off + vi * stride0 as usize) as *const f32;
+                        verts.push_str(&format!("v{vi}=({:.3},{:.3},{:.3}) ", *fp, *fp.add(1), *fp.add(2)));
+                    }
+                    crate::xlog_info!("d3d11x: DUMP VB0[base={base_vertex}] {verts}");
                 }
-                crate::xlog_info!("d3d11x: DUMP VB0[base={base_vertex}] {verts}");
             }
         }
     }
 
-    rel(vs); rel(ps); rel(il); rel(vb0); rel(ib); rel(rs); rel(bs); rel(dss); rel(dsv);
+    // Synchronous GPU readback is reserved for explicit diagnostics.
+    let pc_dev = if diagnostic {
+        unwrap_pc_device((*(this as *const D3D11ContextXObj)).dev_wrapper)
+    } else {
+        ptr::null_mut()
+    };
+    if !pc_dev.is_null() {
+        let read_gpu_buf = |pc_buf: *mut c_void, byte_off: u32, len: u32| -> Option<(u32, Vec<u8>)> {
+            if pc_buf.is_null() || len == 0 {
+                return None;
+            }
+            let mut bd: D3D11_BUFFER_DESC = std::mem::zeroed();
+            let get_desc: unsafe extern "system" fn(*mut c_void, *mut D3D11_BUFFER_DESC) =
+                std::mem::transmute(pc_slot(pc_buf, 10));
+            get_desc(pc_buf, &mut bd);
+            if byte_off >= bd.ByteWidth {
+                return Some((bd.ByteWidth, Vec::new()));
+            }
+            let copy_len = len.min(bd.ByteWidth - byte_off);
+            let mut sd = D3D11_BUFFER_DESC::default();
+            sd.ByteWidth = copy_len.max(16);
+            sd.Usage = windows::Win32::Graphics::Direct3D11::D3D11_USAGE_STAGING;
+            sd.CPUAccessFlags = 0x20000; // D3D11_CPU_ACCESS_READ
+            let create_buf: unsafe extern "system" fn(*mut c_void, *const D3D11_BUFFER_DESC, *const c_void, *mut *mut c_void) -> HRESULT =
+                std::mem::transmute(pc_slot(pc_dev, 3));
+            let mut stg: *mut c_void = ptr::null_mut();
+            if create_buf(pc_dev, &sd, ptr::null(), &mut stg) < 0 || stg.is_null() {
+                return None;
+            }
+            let sbox = D3D11BoxRaw { left: byte_off, top: 0, front: 0, right: byte_off + copy_len, bottom: 1, back: 1 };
+            let copy_sub: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32, u32, u32, *mut c_void, u32, *const D3D11BoxRaw) =
+                std::mem::transmute(pc_slot(inner, 46));
+            copy_sub(inner, stg, 0, 0, 0, 0, pc_buf, 0, &sbox);
+            let mut mapped = D3D11MappedSubresourceRaw { p_data: ptr::null_mut(), row_pitch: 0, depth_pitch: 0 };
+            let map_fn: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32, u32, *mut D3D11MappedSubresourceRaw) -> HRESULT =
+                std::mem::transmute(pc_slot(inner, 14));
+            let unmap_fn: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) =
+                std::mem::transmute(pc_slot(inner, 15));
+            let mut out = Vec::new();
+            if map_fn(inner, stg, 0, 1, 0, &mut mapped) >= 0 && !mapped.p_data.is_null() {
+                out.extend_from_slice(std::slice::from_raw_parts(mapped.p_data, copy_len as usize));
+                unmap_fn(inner, stg, 0);
+            }
+            rel(stg);
+            Some((bd.ByteWidth, out))
+        };
+        for ci in 0..4usize {
+            if let Some((bw, bytes)) = read_gpu_buf(vscb[ci], 0, 64) {
+                let nz = bytes.iter().filter(|&&b| b != 0).count();
+                let mut fs = [0.0f32; 8];
+                for fi in 0..8usize {
+                    if bytes.len() >= (fi + 1) * 4 {
+                        fs[fi] = f32::from_le_bytes([bytes[fi*4], bytes[fi*4+1], bytes[fi*4+2], bytes[fi*4+3]]);
+                    }
+                }
+                crate::xlog_info!("d3d11x: DUMP GPU VSCB[{ci}](bw={bw}, nz={nz}/64): {fs:.3?}");
+            }
+        }
+        let idx_sz = if ib_fmt == 42 { 4u32 } else { 2u32 };
+        let ib_byte_off = ib_off.saturating_add(start.saturating_mul(idx_sz));
+        if let Some((bw, bytes)) = read_gpu_buf(ib, ib_byte_off, 6 * idx_sz) {
+            let mut idxs = [0u32; 6];
+            for ii in 0..6usize {
+                if idx_sz == 4 && bytes.len() >= (ii + 1) * 4 {
+                    idxs[ii] = u32::from_le_bytes([bytes[ii*4], bytes[ii*4+1], bytes[ii*4+2], bytes[ii*4+3]]);
+                } else if idx_sz == 2 && bytes.len() >= (ii + 1) * 2 {
+                    idxs[ii] = u16::from_le_bytes([bytes[ii*2], bytes[ii*2+1]]) as u32;
+                }
+            }
+            crate::xlog_info!("d3d11x: DUMP GPU IB(bw={bw}, byte_off={ib_byte_off}): {idxs:?}");
+        }
+        if let Some((bw, bytes)) = read_gpu_buf(vb0, off0, 32) {
+            let nz = bytes.iter().filter(|&&b| b != 0).count();
+            crate::xlog_info!("d3d11x: DUMP GPU VB0(bw={bw}, off={off0}, nz={nz}/32): {:02x?}", &bytes[..bytes.len().min(16)]);
+        }
+        if DIAG_VIDEO_OM_ACTIVE.load(Ordering::Relaxed) {
+            for si in 0..4usize {
+                if !pssrv[si].is_null() {
+                    crate::xlog_info!("d3d11x: DUMP GPU PSSRV[{si}]=[{}]", diag_describe_view(pssrv[si]));
+                }
+            }
+            for ci in 0..2usize {
+                if let Some((bw, bytes)) = read_gpu_buf(pscb[ci], 0, 64) {
+                    let nz = bytes.iter().filter(|&&b| b != 0).count();
+                    let mut fs = [0.0f32; 8];
+                    for fi in 0..8usize {
+                        if bytes.len() >= (fi + 1) * 4 {
+                            fs[fi] = f32::from_le_bytes([bytes[fi*4], bytes[fi*4+1], bytes[fi*4+2], bytes[fi*4+3]]);
+                        }
+                    }
+                    crate::xlog_info!("d3d11x: DUMP GPU PSCB[{ci}](bw={bw}, nz={nz}/64): {fs:.3?}");
+                }
+            }
+        }
+    }
+
+    rel(vs); rel(ps); rel(il); rel(ib); rel(rs); rel(bs); rel(dss); rel(dsv);
+    for p in vbs { rel(p); }
     for p in vscb { rel(p); }
     for p in pscb { rel(p); }
     for p in pssrv { rel(p); }
@@ -4961,6 +5336,15 @@ unsafe extern "system" fn ctx_draw_indexed(this: *mut c_void, start_and_count: u
         return;
     }
     let inner = ctx_inner(this);
+    if DIAG_TRACE_ACTIVE.load(Ordering::Relaxed) {
+        DIAG_PASS_DRAWS.fetch_add(1, Ordering::Relaxed);
+        if DIAG_VIDEO_OM_ACTIVE.load(Ordering::Relaxed) {
+            let vn = DIAG_VIDEO_DUMP_COUNT.fetch_add(1, Ordering::Relaxed);
+            if vn < 4 {
+                dump_pc_draw_state(this, n, count, start, base_vertex);
+            }
+        }
+    }
     if d3d11_dump_enabled() && matches!(n, 0 | 1 | 3 | 10 | 100 | 500) {
         dump_pc_draw_state(this, n, count, start, base_vertex);
     }
@@ -4981,6 +5365,18 @@ unsafe extern "system" fn ctx_draw(this: *mut c_void, vertex_count: u32, start_v
         return;
     }
     let inner = ctx_inner(this);
+    if DIAG_TRACE_ACTIVE.load(Ordering::Relaxed) {
+        DIAG_PASS_DRAWS.fetch_add(1, Ordering::Relaxed);
+        if DIAG_VIDEO_OM_ACTIVE.load(Ordering::Relaxed) {
+            let vn = DIAG_VIDEO_DUMP_COUNT.fetch_add(1, Ordering::Relaxed);
+            if vn < 4 {
+                dump_pc_draw_state(this, n, vertex_count, start_vertex, 0);
+            }
+        }
+    }
+    if matches!(n, 0 | 1 | 2 | 5 | 50) && d3d11_diag_enabled() && d3d11_dump_enabled() {
+        dump_pc_draw_state(this, n, vertex_count, start_vertex, 0);
+    }
     let f: unsafe extern "system" fn(*mut c_void, u32, u32) = std::mem::transmute(pc_slot(inner, 13));
     f(inner, vertex_count, start_vertex);
 }
@@ -5551,6 +5947,9 @@ unsafe extern "system" fn ctx_om_set_render_targets(
     if let Some(rec) = ctx_recorder(this) {
         if is_deferred_placeholder_om(num, pp_rtvs, dsv) {
             rec.suppressed_dummy_om = true;
+            if d3d11_diag_enabled() {
+                DIAG_SUPPRESSED_1X1.fetch_add(1, Ordering::Relaxed);
+            }
             return;
         }
         rec.suppressed_dummy_om = false;
@@ -5570,6 +5969,7 @@ unsafe extern "system" fn ctx_om_set_render_targets(
     let inner = ctx_inner(this);
     let mut buf = [ptr::null_mut(); 128];
     let pc_rtvs = unwrap_pc_array(pp_rtvs, num as usize, &mut buf);
+    diag_log_om(num as usize, pc_rtvs, pc_dsv, 0);
     htile::targets(this, inner, num as usize, pc_rtvs, pc_dsv);
     let f: unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void, *mut c_void) =
         std::mem::transmute(pc_slot(inner, 33));
@@ -5660,6 +6060,9 @@ unsafe extern "system" fn ctx_om_set_rt_uav(
         if !keep_rtvs {
             rec.suppressed_dummy_om = nu == 0 && is_deferred_placeholder_om(num_rtvs, pp_rtvs, dsv);
             if rec.suppressed_dummy_om {
+                if d3d11_diag_enabled() {
+                    DIAG_SUPPRESSED_1X1.fetch_add(1, Ordering::Relaxed);
+                }
                 return;
             }
         }
@@ -5693,6 +6096,12 @@ unsafe extern "system" fn ctx_om_set_rt_uav(
     let pc_rtvs = unwrap_pc_array(pp_rtvs, num_rtvs as usize, &mut b1);
     let pc_uavs = unwrap_pc_array(pp_uavs, num_uavs as usize, &mut b2);
     htile::targets(this, inner, num_rtvs as usize, pc_rtvs, pc_dsv);
+    diag_log_om(
+        if num_rtvs == u32::MAX { 0 } else { num_rtvs as usize },
+        pc_rtvs,
+        pc_dsv,
+        if num_uavs == u32::MAX { 0 } else { num_uavs as usize },
+    );
     let f: unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void, *mut c_void, u32, u32, *const *mut c_void, *const u32) =
         std::mem::transmute(pc_slot(inner, 34));
     f(inner, num_rtvs, pc_rtvs, pc_dsv, uav_start, num_uavs, pc_uavs, init_counts);
@@ -5927,6 +6336,12 @@ unsafe extern "system" fn ctx_clear_dsv(this: *mut c_void, dsv: *mut c_void, fla
         return;
     }
     let inner = ctx_inner(this);
+    if DIAG_TRACE_ACTIVE.load(Ordering::Relaxed) {
+        crate::xlog_info!(
+            "d3d11x: DIAG ClearDSV(imm, dsv=[{}], flags={flags:#x}, depth={depth}, stencil={stencil})",
+            diag_describe_view(unwrap_pc_child(dsv))
+        );
+    }
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, f32, u8) =
         std::mem::transmute(pc_slot(inner, 53));
     f(inner, unwrap_pc_child(dsv), flags, depth, stencil);
@@ -6645,6 +7060,13 @@ fn context_x_vtbl_v2() -> &'static [usize; CTX_VTBL_LEN] {
         s[64] = ctx_ds_srv_v2 as usize;           // DSSetShaderResources
         s[68] = ctx_cs_srv_v2 as usize;           // CSSetShaderResources
         // ID3D11DeviceContextX (ABI >= 6.2.13346: +2 vs v1 for PIXBeginEventEx & PIXSetMarkerEx):
+        if d3d11_diag_enabled() {
+            s[154] = ctx_v2_s154 as usize;
+            s[156] = ctx_v2_s156 as usize;
+            s[158] = ctx_v2_s158 as usize;
+            s[199] = ctx_v2_s199 as usize;
+            s[200] = ctx_v2_s200 as usize;
+        }
         s[155] = ctx_flush_gpu_cache_range as usize;
         s[157] = ctx_insert_fence as usize;
         s[159] = ctx_remap_cb_v2 as usize;
@@ -6907,6 +7329,24 @@ unsafe extern "system" fn dev_create_tex2d(
         } else {
             ptr::null_mut()
         };
+    }
+    if hr >= 0 && d3d11_diag_enabled() && d.Width == 1 && d.Height == 1 {
+        static D1: AtomicU32 = AtomicU32::new(0);
+        if D1.fetch_add(1, Ordering::Relaxed) < 32 {
+            crate::xlog_info!(
+                "d3d11x: DIAG Create1x1Tex(fmt={}, ms={}, bind={:#x}) -> pc={:#x}",
+                d.Format.0, d.SampleDesc.Count, d.BindFlags, pc_out as usize
+            );
+        }
+    }
+    if hr >= 0 && d3d11_diag_enabled() && (d.SampleDesc.Count > 1 || (d.BindFlags & 0x60) != 0) {
+        static DN: AtomicU32 = AtomicU32::new(0);
+        if DN.fetch_add(1, Ordering::Relaxed) < 40 {
+            crate::xlog_info!(
+                "d3d11x: DIAG CreateTex2D({}x{}, mips={}, arr={}, fmt={}, ms={}, bind={:#x}) -> pc={:#x}",
+                d.Width, d.Height, d.MipLevels, d.ArraySize, d.Format.0, d.SampleDesc.Count, d.BindFlags, pc_out as usize
+            );
+        }
     }
     if hr < 0 {
         if hr as u32 == 0x887A_0005 {
@@ -7681,12 +8121,30 @@ unsafe extern "system" fn dev_create_placement_tex3d(
 unsafe extern "system" fn dev_create_placement_rt_tex2d(
     this: *mut c_void,
     desc: *const D3D11_TEXTURE2D_DESC,
-    _tile_mode: u32,
-    _pitch: u32,
-    _addrs: *const c_void,
+    tile_mode: u32,
+    pitch: u32,
+    addrs: *const c_void,
     out: *mut *mut c_void,
 ) -> HRESULT {
-    dev_create_tex2d(this, desc, ptr::null(), out)
+    let hr = dev_create_tex2d(this, desc, ptr::null(), out);
+    if hr >= 0 && d3d11_diag_enabled() && !desc.is_null() {
+        static DN: AtomicU32 = AtomicU32::new(0);
+        let n = DN.fetch_add(1, Ordering::Relaxed);
+        if n < 40 {
+            let d = &*desc;
+            let a = if readable_cpu_bytes(addrs) >= std::mem::size_of::<[u64; 4]>() {
+                ptr::read_unaligned(addrs.cast::<[u64; 4]>())
+            } else {
+                [0; 4]
+            };
+            let pc = if !out.is_null() { unwrap_pc_child(*out) as usize } else { 0 };
+            crate::xlog_info!(
+                "d3d11x: DIAG CreatePlacementRT2D(#{n}, {}x{}, fmt={}, ms={}, bind={:#x}, tile={tile_mode}, pitch={pitch}, addrs=[{:#x},{:#x},{:#x},{:#x}]) -> pc={pc:#x} hr={:#x}",
+                d.Width, d.Height, d.Format.0, d.SampleDesc.Count, d.BindFlags, a[0], a[1], a[2], a[3], hr as u32
+            );
+        }
+    }
+    hr
 }
 
 unsafe extern "system" fn dev_create_dsv_state_x(
@@ -9004,6 +9462,37 @@ pub unsafe extern "system" fn DXGIXPresentArray(
     }
     for i in 0..num_swap_chains as usize {
         let sc_wrap = *pp_swap_chains.add(i);
+        if i == 0 && d3d11_diag_enabled() {
+            maybe_dump_proxy_bmp(sc_wrap, c);
+            if DIAG_TRACE_ACTIVE.swap(false, Ordering::Relaxed) {
+                diag_flush_pass("present");
+                crate::xlog_info!(
+                    "d3d11x: DIAG frame#{} END slots: s154={} s156={} s158={} s159={}/{} s160={}/{} s199={} s200={} sup1x1={}",
+                    c,
+                    DIAG_S154.load(Ordering::Relaxed),
+                    DIAG_S156.load(Ordering::Relaxed),
+                    DIAG_S158.load(Ordering::Relaxed),
+                    DIAG_S159.load(Ordering::Relaxed),
+                    DIAG_S159_NONNULL.load(Ordering::Relaxed),
+                    DIAG_S160.load(Ordering::Relaxed),
+                    DIAG_S160_NONNULL.load(Ordering::Relaxed),
+                    DIAG_S199.load(Ordering::Relaxed),
+                    DIAG_S200.load(Ordering::Relaxed),
+                    DIAG_SUPPRESSED_1X1.load(Ordering::Relaxed),
+                );
+            }
+            if c % 600 == 599 {
+                DIAG_PASS_IDX.store(0, Ordering::Relaxed);
+                DIAG_PASS_DRAWS.store(0, Ordering::Relaxed);
+                DIAG_PASS_DISPATCH.store(0, Ordering::Relaxed);
+                DIAG_DUMP_COUNT.store(0, Ordering::Relaxed);
+                DIAG_VIDEO_DUMP_COUNT.store(0, Ordering::Relaxed);
+                DIAG_1920_OM_ACTIVE.store(false, Ordering::Relaxed);
+                DIAG_VIDEO_OM_ACTIVE.store(false, Ordering::Relaxed);
+                crate::xlog_info!("d3d11x: DIAG frame#{} BEGIN", c + 1);
+                DIAG_TRACE_ACTIVE.store(true, Ordering::Relaxed);
+            }
+        }
         sc_blit_proxy_to_backbuffer(sc_wrap);
         let sc = unwrap_pc_swapchain(sc_wrap);
         if !sc.is_null() {
