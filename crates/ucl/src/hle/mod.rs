@@ -100,6 +100,7 @@ pub const COMBASE: &str = "combase.dll";
 pub const ETWPLUS: &str = "etwplus.dll";
 pub const D3DCOMPILER46: &str = "d3dcompiler_46.dll";
 pub const XAUDIO2: &str = "xaudio2_9.dll";
+pub const MMDEVAPI: &str = "mmdevapi.dll";
 pub const MFPLAT: &str = "mfplat.dll";
 pub const DXCOMPILER: &str = "dxcompiler_xs.dll";
 /// the console's texture layout library (`xg`)
@@ -129,6 +130,7 @@ fn build(config: &Config) -> Registry {
         HleModule::new(ETWPLUS, era_winrt::etwplus_exports(), &[]),
         HleModule::new(D3DCOMPILER46, vec![], &["d3dcompiler_47.dll"]),
         HleModule::new(XAUDIO2, xaudio2::exports(), &["xaudio2_9.dll"]),
+        HleModule::new(MMDEVAPI, wasapi::exports(), &[MMDEVAPI]),
         HleModule::new(MFPLAT, mfplat::exports(), &["mfplat.dll"]),
         HleModule::new(DXCOMPILER, dxcompiler::exports(), &[]),
         HleModule::new(MINUSERX, user::exports(), &["user32.dll"]),
@@ -203,6 +205,7 @@ fn build(config: &Config) -> Registry {
     for p in ["xaudio2_9.dll", "xaudio2_9d.dll", "xaudio2_9redist.dll"] {
         routes.push((p.into(), Route::Hle(a)));
     }
+    routes.push((MMDEVAPI.into(), Route::Hle(idx(MMDEVAPI))));
     let mf = idx(MFPLAT);
     routes.push((MFPLAT.into(), Route::Hle(mf)));
     let u = idx(MINUSERX);

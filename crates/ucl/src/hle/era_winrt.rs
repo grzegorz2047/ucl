@@ -1882,7 +1882,7 @@ static PACKAGE_STATICS_VTBL: PackageStaticsVtbl = PackageStaticsVtbl {
     get_current: pkg_get_current,
 };
 static PACKAGE_VTBL: PackageVtbl = PackageVtbl {
-    qi: pkg_qi,
+    qi: super::era_xbox::static_object_qi,
     add_ref: ca_add_ref,
     release: ca_release,
     get_iids: ca_get_iids,
@@ -1894,7 +1894,7 @@ static PACKAGE_VTBL: PackageVtbl = PackageVtbl {
     get_dependencies: pkg_get_dependencies,
 };
 static PACKAGE_ID_VTBL: PackageIdVtbl = PackageIdVtbl {
-    qi: pkg_id_qi,
+    qi: super::era_xbox::static_object_qi,
     add_ref: ca_add_ref,
     release: ca_release,
     get_iids: ca_get_iids,
@@ -1910,7 +1910,7 @@ static PACKAGE_ID_VTBL: PackageIdVtbl = PackageIdVtbl {
     get_family_name: pid_family_name,
 };
 static INSTALLED_FOLDER_VTBL: StorageItemVtbl = StorageItemVtbl {
-    qi: folder_qi,
+    qi: super::era_xbox::static_object_qi,
     add_ref: ca_add_ref,
     release: ca_release,
     get_iids: ca_get_iids,
@@ -1942,21 +1942,6 @@ unsafe extern "system" fn pkg_statics_qi(this: *mut c_void, riid: *const Guid, p
     }
     *ppv = ptr::null_mut();
     E_NOINTERFACE
-}
-unsafe extern "system" fn pkg_qi(this: *mut c_void, _riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
-    if ppv.is_null() { return E_POINTER; }
-    *ppv = this;
-    S_OK
-}
-unsafe extern "system" fn pkg_id_qi(this: *mut c_void, _riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
-    if ppv.is_null() { return E_POINTER; }
-    *ppv = this;
-    S_OK
-}
-unsafe extern "system" fn folder_qi(this: *mut c_void, _riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
-    if ppv.is_null() { return E_POINTER; }
-    *ppv = this;
-    S_OK
 }
 unsafe extern "system" fn pkg_class_name(_: *mut c_void, s: *mut HString) -> HRESULT {
     if !s.is_null() { *s = make_hstring("Windows.ApplicationModel.Package"); }

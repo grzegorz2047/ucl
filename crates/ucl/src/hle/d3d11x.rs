@@ -13,6 +13,9 @@
 
 #![allow(non_snake_case, non_camel_case_types, dead_code)]
 
+mod htile;
+mod placement_cache;
+
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -26,6 +29,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, D3D11_BUFFER_DESC,
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_DEBUG, D3D11_CREATE_DEVICE_FLAG,
     D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS, D3D11_SDK_VERSION,
+    D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL, D3D11_KEEP_UNORDERED_ACCESS_VIEWS,
     D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE1D_DESC, D3D11_TEXTURE2D_DESC, D3D11_TEXTURE3D_DESC,
     D3D11_USAGE_DEFAULT, D3D11_USAGE_IMMUTABLE,
 };
@@ -86,6 +90,7 @@ const IID_IDXGI_SWAP_CHAIN: Guid = Guid::new(0x310D36A0, 0xD2E7, 0x4C0A, [0xAA, 
 const IID_IDXGI_SWAP_CHAIN1: Guid = Guid::new(0x790A45F7, 0x0D42, 0x4876, [0x98, 0x3A, 0x0A, 0x55, 0xCF, 0xE6, 0xF4, 0xAA]);
 const IID_ID3D11_TEXTURE2D: Guid = Guid::new(0x6F15AAF2, 0xD208, 0x4E89, [0x9A, 0xB4, 0x48, 0x95, 0x35, 0xD3, 0x4F, 0x9C]);
 const IID_ID3D11_MULTITHREAD: Guid = Guid::new(0x9B7E4E00, 0x342C, 0x4106, [0xA1, 0x9F, 0x4F, 0x27, 0x04, 0xF6, 0x89, 0xF0]);
+const IID_ID3D11_COMMAND_LIST: Guid = Guid::new(0xA24BC4D1, 0x769E, 0x43F7, [0x80, 0x13, 0x98, 0xFF, 0x56, 0x6C, 0x18, 0xE2]);
 
 #[repr(C)]
 pub struct D3D11X_CREATE_DEVICE_PARAMETERS {
@@ -256,6 +261,8 @@ enum ChildKind {
 const DESC_RES_MAGIC: u64 = 0x5543_4C44_5245_5331; // "UCLDRES1"
 const DESC_SRV_MAGIC: u64 = 0x5543_4C44_5352_5631; // "UCLDSRV1"
 const DESC_SMP_MAGIC: u64 = 0x5543_4C44_534D_5031; // "UCLDSMP1"
+const DESC_CB_MAGIC: u64 = 0x5543_4C44_4342_3031;  // "UCLDCB01"
+const DESC_UAV_MAGIC: u64 = 0x5543_4C44_5541_5631; // "UCLDUAV1"
 
 #[repr(C, align(16))]
 struct D3D11ChildObj {
@@ -278,8 +285,14 @@ struct D3D11ChildObj {
     view_h: u32,              // 0xA4: effective mip height for RTV/DSV compatibility checks
     view_ms: u32,             // 0xA8: sample count for RTV/DSV compatibility checks
     has_cb_sizes: u8,         // 0xAC: 1 if DXBC RDEF/SHEX CB sizes were parsed for this shader
-    _pad_cb: [u8; 3],
+    placement_fast_ok: u8,    // 0xAD: 1 if DEFAULT CreatePlacementBuffer VA verified readable for full ByteWidth
+    _pad_cb: [u8; 2],
     cb_sizes: [u32; 14],      // 0xB0: declared byte size per CB slot 0..13 (0 = unused)
+    view_bind: u32,           // 0xE8: underlying texture BindFlags for RTV/DSV classification
+    // All views share the set of resident mip levels with the resource.
+    pending_texture: Option<std::sync::Arc<StreamedTexture>>,
+    // Identity only. Never dereference a context borrowed from the parent device.
+    placement_context: *mut c_void,
 }
 
 /// Parses exact declared constant-buffer byte widths per slot `0..13` from a DXBC blob
@@ -462,6 +475,71 @@ unsafe fn readable_cpu_bytes(p: *const c_void) -> usize {
     (mbi.BaseAddress as usize + mbi.RegionSize).saturating_sub(addr)
 }
 
+unsafe fn writable_cpu_bytes(p: *const c_void) -> usize {
+    let addr = p as usize;
+    if addr < 0x10000 {
+        return 0;
+    }
+    use windows_sys::Win32::System::Memory::{
+        VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT,
+        PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS,
+        PAGE_READWRITE, PAGE_WRITECOPY,
+    };
+    let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+    if VirtualQuery(p, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) == 0 {
+        return 0;
+    }
+    if mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0 {
+        return 0;
+    }
+    let prot = mbi.Protect & 0xFF;
+    let ok_prot = matches!(
+        prot,
+        PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY
+    );
+    if !ok_prot {
+        return 0;
+    }
+    (mbi.BaseAddress as usize + mbi.RegionSize).saturating_sub(addr)
+}
+
+/// Mirrors a buffer `UpdateSubresource` write back into a placement buffer's backing CPU VA.
+/// On unified memory, `UpdateSubresource` updates the placement VA in place; mirroring keeps
+/// subsequent placement bind syncs coherent instead of overwriting the GPU buffer with stale data.
+unsafe fn mirror_update_into_placement_buf(
+    dst_wrap: *mut c_void,
+    dst_sub: u32,
+    dst_box: Option<(u32, u32)>,
+    src_data: *const c_void,
+    src_len: usize,
+) {
+    if dst_sub != 0 || src_data.is_null() || child_kind_of(dst_wrap) != Some(ChildKind::Resource) {
+        return;
+    }
+    let child = &*(dst_wrap as *const D3D11ChildObj);
+    if child.placement_va.is_null() || child.placement_size == 0 {
+        return;
+    }
+    let bw = child.placement_size as usize;
+    let (off, req_len) = match dst_box {
+        Some((left, right)) => (left as usize, right.saturating_sub(left) as usize),
+        None => (0, bw),
+    };
+    if off >= bw || req_len == 0 {
+        return;
+    }
+    let dst_ptr = (child.placement_va as *mut u8).add(off);
+    if dst_ptr as *const c_void == src_data {
+        return;
+    }
+    let max_dst = (bw - off).min(writable_cpu_bytes(dst_ptr as *const c_void));
+    let max_src = src_len.min(readable_cpu_bytes(src_data));
+    let copy_len = req_len.min(max_dst).min(max_src);
+    if copy_len > 0 {
+        ptr::copy(src_data as *const u8, dst_ptr, copy_len);
+    }
+}
+
 /// Syncs CPU bytes `[src_va .. src_va + max_len)` into PC D3D11 buffer `pc_res` at `dst_offset`.
 /// Returns the PC buffer's `ByteWidth` (or 0 if `pc_res` is not a valid D3D11 Buffer).
 unsafe fn sync_pc_buffer_range(
@@ -506,6 +584,7 @@ unsafe fn sync_pc_buffer_range(
         return desc.ByteWidth;
     }
     if desc.Usage == D3D11_USAGE_DEFAULT {
+        if is_cb { placement_cache::invalidate(pc_res); }
         STAT_SYNC_CALLS.fetch_add(1, Ordering::Relaxed);
         let upd: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *const D3D11BoxRaw, *const c_void, u32, u32) =
             std::mem::transmute(pc_slot(inner, 48));
@@ -565,6 +644,21 @@ unsafe fn sync_placement_buffer(
     } else {
         child.placement_va as *const c_void
     };
+    if child.placement_fast_ok != 0
+        && va == child.placement_va as *const c_void
+        && child.placement_size > 0
+        && max_slice >= child.placement_size as usize
+    {
+        if placement_cache::unchanged(inner, child, va) {
+            return child.placement_size;
+        }
+        STAT_SYNC_CALLS.fetch_add(1, Ordering::Relaxed);
+        STAT_SYNC_BYTES.fetch_add(child.placement_size as u64, Ordering::Relaxed);
+        let upd: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *const D3D11BoxRaw, *const c_void, u32, u32) =
+            std::mem::transmute(pc_slot(inner, 48));
+        upd(inner, child.inner, 0, ptr::null(), va, 0, 0);
+        return child.placement_size;
+    }
     sync_pc_buffer_range(inner, child.inner, va, 0, max_slice)
 }
 
@@ -625,8 +719,12 @@ unsafe fn wrap_child(inner: *mut c_void, kind: ChildKind, dev_wrapper: *mut c_vo
         view_h: 0,
         view_ms: 0,
         has_cb_sizes: 0,
-        _pad_cb: [0; 3],
+        placement_fast_ok: 0,
+        _pad_cb: [0; 2],
         cb_sizes: [0; 14],
+        view_bind: 0,
+        pending_texture: None,
+        placement_context: ptr::null_mut(),
     })) as *mut c_void
 }
 
@@ -1784,6 +1882,724 @@ fn dxgi_device_vtbl_v2() -> &'static [usize; 20] {
 }
 
 // ---------------------------------------------------------------------------------------
+// Inheriting Software Deferred Command Lists (Xbox One D3D11.X command lists inherit the
+// caller context's render targets, viewports, states, and shader bindings, and support
+// nested ExecuteCommandList inside deferred contexts — unlike PC D3D11's state-isolated CLs).
+// ---------------------------------------------------------------------------------------
+
+const CMDLIST_WRAPPER_MAGIC: u64 = 0x5543_4C43_4D44_4C53; // "UCLCMDLS"
+
+struct RetainedPc(*mut c_void);
+unsafe impl Send for RetainedPc {}
+unsafe impl Sync for RetainedPc {}
+
+impl RetainedPc {
+    #[inline(always)]
+    unsafe fn from_raw(p: *mut c_void) -> Self {
+        if !p.is_null() {
+            let add_ref: unsafe extern "system" fn(*mut c_void) -> u32 =
+                std::mem::transmute(pc_slot(p, 1));
+            add_ref(p);
+        }
+        Self(p)
+    }
+    #[inline(always)]
+    fn as_ptr(&self) -> *mut c_void {
+        self.0
+    }
+}
+
+impl Drop for RetainedPc {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let rel: unsafe extern "system" fn(*mut c_void) -> u32 =
+                    std::mem::transmute(pc_slot(self.0, 2));
+                rel(self.0);
+            }
+        }
+    }
+}
+
+struct RetainedChild(*mut c_void);
+unsafe impl Send for RetainedChild {}
+unsafe impl Sync for RetainedChild {}
+
+impl RetainedChild {
+    #[inline(always)]
+    unsafe fn from_raw(p: *mut c_void) -> Self {
+        if child_kind_of(p).is_some() {
+            child_add_ref(p);
+            Self(p)
+        } else {
+            Self(ptr::null_mut())
+        }
+    }
+    #[inline(always)]
+    fn as_ptr(&self) -> *mut c_void {
+        self.0
+    }
+}
+
+impl Drop for RetainedChild {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                child_release(self.0);
+            }
+        }
+    }
+}
+
+enum RecCmd {
+    SetShader { pc_slot: usize, obj: RetainedPc },
+    IASetInputLayout(RetainedPc),
+    IASetPrimitiveTopology(u32),
+    BindRawSingle { pc_slot: usize, slot: u32, obj: RetainedPc },
+    BindSlotArray { pc_slot: usize, start: u32, objs: Vec<RetainedPc> },
+    BindCbSingle { pc_slot: usize, stage: u8, slot: u32, wrap: RetainedChild, pc: RetainedPc },
+    BindCbArray { pc_slot: usize, stage: u8, start: u32, wraps: Vec<RetainedChild>, pcs: Vec<RetainedPc> },
+    BindSrvSingle { pc_slot: usize, slot: u32, wrap: RetainedChild, pc: RetainedPc },
+    BindSrvArray { pc_slot: usize, start: u32, wraps: Vec<RetainedChild>, pcs: Vec<RetainedPc> },
+    RemapCb { dst_stage: u8, dst_slot: u8, src_stage: u8, src_slot: u8 },
+    RemapSrv { dst_stage: u8, dst_slot: u8, src_stage: u8, src_slot: u8 },
+    CSSetUavs { start: u32, uavs: Vec<RetainedPc>, init_counts: Vec<u32> },
+    UploadAndBindDynamicCb { stage: u8, slot: u32, data: Vec<u8> },
+    IASetVertexBuffers {
+        start: u32,
+        wraps: Vec<RetainedChild>,
+        pcs: Vec<RetainedPc>,
+        strides: Vec<u32>,
+        offsets: Vec<u32>,
+    },
+    IASetIndexBuffer { wrap: RetainedChild, pc_buf: RetainedPc, pc_fmt: u32, offset: u32 },
+    SOSetTargets { bufs: Vec<RetainedPc>, offsets: Vec<u32> },
+    OMSetRenderTargets { rtvs: Vec<RetainedPc>, dsv: RetainedPc },
+    OMSetRenderTargetsAndUavs {
+        // An empty array unbinds views. KEEP leaves the caller's bindings intact.
+        keep_rtvs: bool,
+        keep_uavs: bool,
+        rtvs: Vec<RetainedPc>,
+        dsv: RetainedPc,
+        uav_start: u32,
+        uavs: Vec<RetainedPc>,
+        init_counts: Vec<u32>,
+    },
+    OMSetBlendState { state: RetainedPc, factor: [f32; 4], sample_mask: u32 },
+    OMSetDepthStencilState { state: RetainedPc, stencil_ref: u32 },
+    RSSetState(RetainedPc),
+    RSSetViewports(Vec<[f32; 6]>),
+    RSSetScissorRects(Vec<[i32; 4]>),
+    ClearRtv { rtv: RetainedPc, rgba: [f32; 4] },
+    ClearUavUint { uav: RetainedPc, vals: [u32; 4] },
+    ClearUavFloat { uav: RetainedPc, vals: [f32; 4] },
+    ClearDsv { dsv: RetainedPc, flags: u32, depth: f32, stencil: u8 },
+    DrawIndexed { count: u32, start: u32, base_vertex: i32 },
+    Draw { count: u32, start: u32 },
+    DrawIndexedInstanced {
+        idx_count: u32,
+        inst_count: u32,
+        start_idx: u32,
+        base_vtx: i32,
+        start_inst: u32,
+    },
+    DrawInstanced { vtx_count: u32, inst_count: u32, start_vtx: u32, start_inst: u32 },
+    DrawAuto,
+    DrawIndexedInstancedIndirect { buf: RetainedPc, offset: u32 },
+    DrawInstancedIndirect { buf: RetainedPc, offset: u32 },
+    Dispatch { x: u32, y: u32, z: u32 },
+    DispatchIndirect { buf: RetainedPc, offset: u32 },
+    CopySubresourceRegion {
+        dst: RetainedPc,
+        dst_sub: u32,
+        dx: u32,
+        dy: u32,
+        dz: u32,
+        src: RetainedPc,
+        src_sub: u32,
+        has_box: bool,
+        src_box: [u32; 6],
+    },
+    CopyResource { dst: RetainedPc, src: RetainedPc },
+    UpdateSubresource {
+        wrap: RetainedChild,
+        dst: RetainedPc,
+        dst_sub: u32,
+        has_box: bool,
+        dst_box: [u32; 6],
+        data: Vec<u8>,
+        row_pitch: u32,
+        depth_pitch: u32,
+    },
+    UploadMap {
+        pc_res: RetainedPc,
+        subresource: u32,
+        map_type: u32,
+        data: Vec<u8>,
+        row_pitch: u32,
+        is_tex2d: bool,
+    },
+    CopyStructureCount { dst: RetainedPc, off: u32, src_uav: RetainedPc },
+    GenerateMips(RetainedPc),
+    SetResourceMinLod { res: RetainedPc, lod: f32, pending: Option<std::sync::Arc<StreamedTexture>> },
+    ResolveSubresource { dst: RetainedPc, dst_sub: u32, src: RetainedPc, src_sub: u32, fmt: u32 },
+    Begin(RetainedPc),
+    End(RetainedPc),
+    SetPredication { pred: RetainedPc, value: i32 },
+    ExecuteCommandList { cmds: std::sync::Arc<Vec<RecCmd>>, restore: bool },
+}
+
+struct ActiveDeferredMap {
+    pc_res: *mut c_void,
+    subresource: u32,
+    map_type: u32,
+    row_pitch: u32,
+    is_tex2d: bool,
+    data: Vec<u8>,
+}
+
+struct DeferredRecorder {
+    cmds: Vec<RecCmd>,
+    active_maps: Vec<ActiveDeferredMap>,
+    suppressed_dummy_om: bool,
+}
+
+impl DeferredRecorder {
+    fn new() -> Self {
+        Self {
+            cmds: Vec::with_capacity(64),
+            active_maps: Vec::new(),
+            suppressed_dummy_om: false,
+        }
+    }
+}
+
+#[repr(C)]
+struct D3D11CmdListObj {
+    vtbl: *const [usize; 12],
+    refs: AtomicU32,
+    _pad: u32,
+    magic: u64,
+    dev_wrapper: *mut c_void,
+    cmds: std::sync::Arc<Vec<RecCmd>>,
+}
+
+unsafe extern "system" fn cmdlist_qi(this: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    let g = *riid;
+    if g == IID_IUNKNOWN
+        || g == IID_IGRAPHICS_UNKNOWN
+        || g == IID_ID3D11_DEVICE_CHILD
+        || g == IID_ID3D11_COMMAND_LIST
+    {
+        cmdlist_add_ref(this);
+        *ppv = this;
+        return S_OK;
+    }
+    *ppv = ptr::null_mut();
+    E_NOINTERFACE
+}
+
+unsafe extern "system" fn cmdlist_add_ref(this: *mut c_void) -> u32 {
+    (*(this as *mut D3D11CmdListObj)).refs.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+unsafe extern "system" fn cmdlist_release(this: *mut c_void) -> u32 {
+    let obj = this as *mut D3D11CmdListObj;
+    let prev = (*obj).refs.fetch_sub(1, Ordering::AcqRel);
+    if prev == 1 {
+        if !(*obj).dev_wrapper.is_null() {
+            dev_release((*obj).dev_wrapper);
+        }
+        drop(Box::from_raw(obj));
+        0
+    } else {
+        prev - 1
+    }
+}
+
+unsafe extern "system" fn cmdlist_get_device(this: *mut c_void, out: *mut *mut c_void) {
+    if !out.is_null() {
+        let dev = (*(this as *const D3D11CmdListObj)).dev_wrapper;
+        if !dev.is_null() {
+            dev_add_ref(dev);
+        }
+        *out = dev;
+    }
+}
+
+unsafe extern "system" fn cmdlist_get_context_flags(_this: *mut c_void) -> u32 {
+    0
+}
+
+unsafe extern "system" fn cmdlist_noop(_: *mut c_void, _: usize, _: usize, _: usize) -> HRESULT {
+    S_OK
+}
+
+fn cmdlist_vtbl() -> &'static [usize; 12] {
+    static V: std::sync::OnceLock<[usize; 12]> = std::sync::OnceLock::new();
+    V.get_or_init(|| {
+        let mut s = [cmdlist_noop as usize; 12];
+        s[0] = cmdlist_qi as usize;
+        s[1] = cmdlist_add_ref as usize;
+        s[2] = cmdlist_release as usize;
+        s[3] = cmdlist_get_device as usize;
+        // 4..7 = PrivateData, 8 = GetContextFlags (v1) / SetName (v2), 9 = GetContextFlags (v2)
+        s[8] = cmdlist_get_context_flags as usize;
+        s[9] = cmdlist_get_context_flags as usize;
+        s
+    })
+}
+
+unsafe fn wrap_recorded_cmd_list(cmds: Vec<RecCmd>, dev_wrapper: *mut c_void) -> *mut c_void {
+    if !dev_wrapper.is_null() {
+        dev_add_ref(dev_wrapper);
+    }
+    Box::into_raw(Box::new(D3D11CmdListObj {
+        vtbl: cmdlist_vtbl(),
+        refs: AtomicU32::new(1),
+        _pad: 0,
+        magic: CMDLIST_WRAPPER_MAGIC,
+        dev_wrapper,
+        cmds: std::sync::Arc::new(cmds),
+    })) as *mut c_void
+}
+
+unsafe fn upload_and_bind_dynamic_cb_imm(imm_ctx: *mut c_void, stage: usize, slot: usize, data: &[u8]) {
+    if stage >= 6 || slot >= 14 || data.is_empty() {
+        return;
+    }
+    let hdr = &*(imm_ctx as *const D3D11ContextXObj);
+    if hdr.abi_v2 != 1 {
+        return;
+    }
+    let v2 = &mut *(imm_ctx as *mut D3D11ContextXV2Obj);
+    let inner = v2.inner;
+    let pc_dev = unwrap_pc_device(v2.dev_wrapper);
+    if pc_dev.is_null() {
+        return;
+    }
+    const STAGE_PC_CB_SLOT: [usize; 6] = [7, 62, 66, 22, 16, 71];
+    let need = ((data.len() as u32).max(16) + 15) & !15;
+    let tier = if need <= CB_BUCKET_SIZES[0] {
+        0
+    } else if need <= CB_BUCKET_SIZES[1] {
+        1
+    } else if need <= CB_BUCKET_SIZES[2] {
+        2
+    } else {
+        3
+    };
+    let bucket_bytes = CB_BUCKET_SIZES[tier];
+    let mut pc_cb = v2.cb_buckets[stage][slot][tier];
+    if pc_cb.is_null() {
+        let desc = D3D11_BUFFER_DESC {
+            ByteWidth: bucket_bytes,
+            Usage: windows::Win32::Graphics::Direct3D11::D3D11_USAGE(2), // DYNAMIC
+            BindFlags: 4,                                               // CONSTANT_BUFFER
+            CPUAccessFlags: 0x10000,                                    // WRITE
+            MiscFlags: 0,
+            StructureByteStride: 0,
+        };
+        let create_buf: unsafe extern "system" fn(*mut c_void, *const D3D11_BUFFER_DESC, *const c_void, *mut *mut c_void) -> HRESULT =
+            std::mem::transmute(pc_slot(pc_dev, 3));
+        let mut created: *mut c_void = ptr::null_mut();
+        if create_buf(pc_dev, &desc, ptr::null(), &mut created) >= 0 && !created.is_null() {
+            v2.cb_buckets[stage][slot][tier] = created;
+            pc_cb = created;
+        } else {
+            return;
+        }
+    }
+    let map_fn: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32, u32, *mut D3D11MappedSubresourceRaw) -> HRESULT =
+        std::mem::transmute(pc_slot(inner, 14));
+    let unmap_fn: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) =
+        std::mem::transmute(pc_slot(inner, 15));
+    let mut mapped = D3D11MappedSubresourceRaw { p_data: ptr::null_mut(), row_pitch: 0, depth_pitch: 0 };
+    if map_fn(inner, pc_cb, 0, 4, 0, &mut mapped) >= 0 && !mapped.p_data.is_null() {
+        let copy_len = data.len().min(bucket_bytes as usize);
+        ptr::copy_nonoverlapping(data.as_ptr(), mapped.p_data, copy_len);
+        if copy_len < need as usize && (need as usize) <= bucket_bytes as usize {
+            ptr::write_bytes(mapped.p_data.add(copy_len), 0, (need as usize) - copy_len);
+        }
+        unmap_fn(inner, pc_cb, 0);
+        STAT_SYNC_CALLS.fetch_add(1, Ordering::Relaxed);
+        STAT_SYNC_BYTES.fetch_add(copy_len as u64, Ordering::Relaxed);
+        v2.pending_cbs[stage][slot] = PendingPlaceCb::EMPTY;
+        v2_shadow_cb_one(imm_ctx, STAGE_PC_CB_SLOT[stage], slot as u32, ptr::null_mut(), pc_cb);
+        bind_raw_pc_slot(inner, STAGE_PC_CB_SLOT[stage], slot as u32, pc_cb);
+    }
+}
+
+unsafe fn replay_recorded_cmds(imm_ctx: *mut c_void, cmds: &[RecCmd], depth: u32, restore: bool) {
+    if depth >= 16 || cmds.is_empty() {
+        return;
+    }
+    let inner = ctx_inner(imm_ctx);
+    let is_v2 = (*(imm_ctx as *const D3D11ContextXObj)).abi_v2 == 1;
+    // V2 lists inherit the caller's rasterizer on entry. On exit, restore
+    // it if requested, otherwise reset only a list-local override. Leaving
+    // an overlay's culling mode active changes subsequent geometry lists.
+    let mut caller_rs = RetainedPc(ptr::null_mut());
+    if is_v2 && restore {
+        let get: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) =
+            std::mem::transmute(pc_slot(inner, 94));
+        get(inner, &mut caller_rs.0); // RSGetState supplies the reference.
+    }
+    let mut local_rs_bound = false;
+    let mut ptr_scratch = [ptr::null_mut(); 128];
+    for cmd in cmds {
+        match cmd {
+            RecCmd::SetShader { pc_slot: s, obj } => {
+                let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *const *mut c_void, u32) =
+                    std::mem::transmute(pc_slot(inner, *s));
+                f(inner, obj.as_ptr(), ptr::null(), 0);
+            }
+            RecCmd::IASetInputLayout(obj) => {
+                let f: unsafe extern "system" fn(*mut c_void, *mut c_void) =
+                    std::mem::transmute(pc_slot(inner, 17));
+                f(inner, obj.as_ptr());
+            }
+            RecCmd::IASetPrimitiveTopology(topo) => {
+                let f: unsafe extern "system" fn(*mut c_void, u32) =
+                    std::mem::transmute(pc_slot(inner, 24));
+                f(inner, *topo);
+            }
+            RecCmd::BindRawSingle { pc_slot: s, slot, obj } => {
+                v2_shadow_srv_one(imm_ctx, *s, *slot, obj.as_ptr());
+                v2_shadow_cb_one(imm_ctx, *s, *slot, ptr::null_mut(), obj.as_ptr());
+                bind_raw_pc_slot(inner, *s, *slot, obj.as_ptr());
+            }
+            RecCmd::BindSlotArray { pc_slot: s, start, objs } => {
+                let n = objs.len().min(ptr_scratch.len());
+                for i in 0..n {
+                    ptr_scratch[i] = objs[i].as_ptr();
+                }
+                v2_shadow_srv_arr(imm_ctx, *s, *start, &ptr_scratch[..n]);
+                v2_shadow_cb_arr(imm_ctx, *s, *start, &[], &ptr_scratch[..n]);
+                let f: unsafe extern "system" fn(*mut c_void, u32, u32, *const *mut c_void) =
+                    std::mem::transmute(pc_slot(inner, *s));
+                f(inner, *start, n as u32, ptr_scratch.as_ptr());
+            }
+            RecCmd::BindCbSingle { pc_slot: s, stage, slot, wrap, pc } => {
+                sync_child_if_placement(inner, wrap.as_ptr(), ptr::null());
+                if is_v2 && (*stage as usize) < 6 && (*slot as usize) < 14 {
+                    (*(imm_ctx as *mut D3D11ContextXV2Obj)).pending_cbs[*stage as usize][*slot as usize] =
+                        PendingPlaceCb::EMPTY;
+                }
+                v2_shadow_cb_one(imm_ctx, *s, *slot, wrap.as_ptr(), pc.as_ptr());
+                bind_raw_pc_slot(inner, *s, *slot, pc.as_ptr());
+            }
+            RecCmd::BindCbArray { pc_slot: s, stage, start, wraps, pcs } => {
+                let n = pcs.len().min(ptr_scratch.len());
+                let mut wrap_scratch = [ptr::null_mut(); 128];
+                for i in 0..n {
+                    let w = if i < wraps.len() { wraps[i].as_ptr() } else { ptr::null_mut() };
+                    if !w.is_null() {
+                        sync_child_if_placement(inner, w, ptr::null());
+                    }
+                    if is_v2 && (*stage as usize) < 6 {
+                        let sl = (*start as usize).saturating_add(i);
+                        if sl < 14 {
+                            (*(imm_ctx as *mut D3D11ContextXV2Obj)).pending_cbs[*stage as usize][sl] =
+                                PendingPlaceCb::EMPTY;
+                        }
+                    }
+                    wrap_scratch[i] = w;
+                    ptr_scratch[i] = pcs[i].as_ptr();
+                }
+                v2_shadow_cb_arr(imm_ctx, *s, *start, &wrap_scratch[..n], &ptr_scratch[..n]);
+                let f: unsafe extern "system" fn(*mut c_void, u32, u32, *const *mut c_void) =
+                    std::mem::transmute(pc_slot(inner, *s));
+                f(inner, *start, n as u32, ptr_scratch.as_ptr());
+            }
+            RecCmd::BindSrvSingle { pc_slot: s, slot, wrap, pc } => {
+                sync_child_if_placement(inner, wrap.as_ptr(), ptr::null());
+                v2_shadow_srv_one(imm_ctx, *s, *slot, pc.as_ptr());
+                bind_raw_pc_slot(inner, *s, *slot, pc.as_ptr());
+            }
+            RecCmd::BindSrvArray { pc_slot: s, start, wraps, pcs } => {
+                let n = pcs.len().min(ptr_scratch.len());
+                for i in 0..n {
+                    if i < wraps.len() {
+                        sync_child_if_placement(inner, wraps[i].as_ptr(), ptr::null());
+                    }
+                    ptr_scratch[i] = pcs[i].as_ptr();
+                }
+                v2_shadow_srv_arr(imm_ctx, *s, *start, &ptr_scratch[..n]);
+                let f: unsafe extern "system" fn(*mut c_void, u32, u32, *const *mut c_void) =
+                    std::mem::transmute(pc_slot(inner, *s));
+                f(inner, *start, n as u32, ptr_scratch.as_ptr());
+            }
+            RecCmd::RemapCb { dst_stage, dst_slot, src_stage, src_slot } => {
+                exec_remap_cb_imm(imm_ctx, *dst_stage as usize, *dst_slot as usize, *src_stage as usize, *src_slot as usize);
+            }
+            RecCmd::RemapSrv { dst_stage, dst_slot, src_stage, src_slot } => {
+                exec_remap_srv_imm(imm_ctx, *dst_stage as usize, *dst_slot as usize, *src_stage as usize, *src_slot as usize);
+            }
+            RecCmd::CSSetUavs { start, uavs, init_counts } => {
+                let n = uavs.len().min(ptr_scratch.len());
+                for i in 0..n {
+                    ptr_scratch[i] = uavs[i].as_ptr();
+                }
+                let ic_ptr = if init_counts.is_empty() { ptr::null() } else { init_counts.as_ptr() };
+                let f: unsafe extern "system" fn(*mut c_void, u32, u32, *const *mut c_void, *const u32) =
+                    std::mem::transmute(pc_slot(inner, 68));
+                f(inner, *start, n as u32, ptr_scratch.as_ptr(), ic_ptr);
+            }
+            RecCmd::UploadAndBindDynamicCb { stage, slot, data } => {
+                upload_and_bind_dynamic_cb_imm(imm_ctx, *stage as usize, *slot as usize, data);
+            }
+            RecCmd::IASetVertexBuffers { start, wraps, pcs, strides, offsets } => {
+                let n = pcs.len().min(ptr_scratch.len());
+                for i in 0..n {
+                    if i < wraps.len() {
+                        sync_child_if_placement(inner, wraps[i].as_ptr(), ptr::null());
+                    }
+                    ptr_scratch[i] = pcs[i].as_ptr();
+                }
+                let f: unsafe extern "system" fn(*mut c_void, u32, u32, *const *mut c_void, *const u32, *const u32) =
+                    std::mem::transmute(pc_slot(inner, 18));
+                f(inner, *start, n as u32, ptr_scratch.as_ptr(), strides.as_ptr(), offsets.as_ptr());
+            }
+            RecCmd::IASetIndexBuffer { wrap, pc_buf, pc_fmt, offset } => {
+                sync_child_if_placement(inner, wrap.as_ptr(), ptr::null());
+                let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32) =
+                    std::mem::transmute(pc_slot(inner, 19));
+                f(inner, pc_buf.as_ptr(), *pc_fmt, *offset);
+            }
+            RecCmd::SOSetTargets { bufs, offsets } => {
+                let n = bufs.len().min(ptr_scratch.len());
+                for i in 0..n {
+                    ptr_scratch[i] = bufs[i].as_ptr();
+                }
+                let off_ptr = if offsets.is_empty() { ptr::null() } else { offsets.as_ptr() };
+                let f: unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void, *const u32) =
+                    std::mem::transmute(pc_slot(inner, 37));
+                f(inner, n as u32, ptr_scratch.as_ptr(), off_ptr);
+            }
+            RecCmd::OMSetRenderTargets { rtvs, dsv } => {
+                let n = rtvs.len().min(ptr_scratch.len());
+                for i in 0..n {
+                    ptr_scratch[i] = rtvs[i].as_ptr();
+                }
+                let rtv_ptr = if n == 0 { ptr::null() } else { ptr_scratch.as_ptr() };
+                htile::targets(imm_ctx, inner, n, rtv_ptr, dsv.as_ptr());
+                let f: unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void, *mut c_void) =
+                    std::mem::transmute(pc_slot(inner, 33));
+                f(inner, n as u32, rtv_ptr, dsv.as_ptr());
+            }
+            RecCmd::OMSetRenderTargetsAndUavs { keep_rtvs, keep_uavs, rtvs, dsv, uav_start, uavs, init_counts } => {
+                let nr = rtvs.len().min(8);
+                let mut r_arr = [ptr::null_mut(); 8];
+                for i in 0..nr {
+                    r_arr[i] = rtvs[i].as_ptr();
+                }
+                let nu = uavs.len().min(ptr_scratch.len());
+                for i in 0..nu {
+                    ptr_scratch[i] = uavs[i].as_ptr();
+                }
+                let ic_ptr = if init_counts.is_empty() { ptr::null() } else { init_counts.as_ptr() };
+                let num_rtvs = if *keep_rtvs { D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL } else { nr as u32 };
+                let num_uavs = if *keep_uavs { D3D11_KEEP_UNORDERED_ACCESS_VIEWS } else { nu as u32 };
+                let pc_rtvs = if nr == 0 { ptr::null() } else { r_arr.as_ptr() };
+                let pc_uavs = if nu == 0 { ptr::null() } else { ptr_scratch.as_ptr() };
+                htile::targets(imm_ctx, inner, num_rtvs as usize, pc_rtvs, dsv.as_ptr());
+                let f: unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void, *mut c_void, u32, u32, *const *mut c_void, *const u32) =
+                    std::mem::transmute(pc_slot(inner, 34));
+                f(inner, num_rtvs, pc_rtvs, dsv.as_ptr(), *uav_start, num_uavs, pc_uavs, ic_ptr);
+            }
+            RecCmd::OMSetBlendState { state, factor, sample_mask } => {
+                let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *const f32, u32) =
+                    std::mem::transmute(pc_slot(inner, 35));
+                f(inner, state.as_ptr(), factor.as_ptr(), *sample_mask);
+            }
+            RecCmd::OMSetDepthStencilState { state, stencil_ref } => {
+                let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) =
+                    std::mem::transmute(pc_slot(inner, 36));
+                f(inner, state.as_ptr(), *stencil_ref);
+            }
+            RecCmd::RSSetState(state) => {
+                set_pc_rasterizer(inner, state.as_ptr());
+                local_rs_bound = !state.as_ptr().is_null();
+            }
+            RecCmd::RSSetViewports(vps) => {
+                let f: unsafe extern "system" fn(*mut c_void, u32, *const [f32; 6]) =
+                    std::mem::transmute(pc_slot(inner, 44));
+                f(inner, vps.len() as u32, if vps.is_empty() { ptr::null() } else { vps.as_ptr() });
+            }
+            RecCmd::RSSetScissorRects(rects) => {
+                let f: unsafe extern "system" fn(*mut c_void, u32, *const [i32; 4]) =
+                    std::mem::transmute(pc_slot(inner, 45));
+                f(inner, rects.len() as u32, if rects.is_empty() { ptr::null() } else { rects.as_ptr() });
+            }
+            RecCmd::ClearRtv { rtv, rgba } => {
+                let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *const f32) =
+                    std::mem::transmute(pc_slot(inner, 50));
+                f(inner, rtv.as_ptr(), rgba.as_ptr());
+            }
+            RecCmd::ClearUavUint { uav, vals } => {
+                let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *const u32) =
+                    std::mem::transmute(pc_slot(inner, 51));
+                f(inner, uav.as_ptr(), vals.as_ptr());
+            }
+            RecCmd::ClearUavFloat { uav, vals } => {
+                let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *const f32) =
+                    std::mem::transmute(pc_slot(inner, 52));
+                f(inner, uav.as_ptr(), vals.as_ptr());
+            }
+            RecCmd::ClearDsv { dsv, flags, depth, stencil } => {
+                let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, f32, u8) =
+                    std::mem::transmute(pc_slot(inner, 53));
+                f(inner, dsv.as_ptr(), *flags, *depth, *stencil);
+            }
+            RecCmd::DrawIndexed { count, start, base_vertex } => {
+                let f: unsafe extern "system" fn(*mut c_void, u32, u32, i32) =
+                    std::mem::transmute(pc_slot(inner, 12));
+                f(inner, *count, *start, *base_vertex);
+            }
+            RecCmd::Draw { count, start } => {
+                let f: unsafe extern "system" fn(*mut c_void, u32, u32) =
+                    std::mem::transmute(pc_slot(inner, 13));
+                f(inner, *count, *start);
+            }
+            RecCmd::DrawIndexedInstanced { idx_count, inst_count, start_idx, base_vtx, start_inst } => {
+                let f: unsafe extern "system" fn(*mut c_void, u32, u32, u32, i32, u32) =
+                    std::mem::transmute(pc_slot(inner, 20));
+                f(inner, *idx_count, *inst_count, *start_idx, *base_vtx, *start_inst);
+            }
+            RecCmd::DrawInstanced { vtx_count, inst_count, start_vtx, start_inst } => {
+                let f: unsafe extern "system" fn(*mut c_void, u32, u32, u32, u32) =
+                    std::mem::transmute(pc_slot(inner, 21));
+                f(inner, *vtx_count, *inst_count, *start_vtx, *start_inst);
+            }
+            RecCmd::DrawAuto => {
+                let f: unsafe extern "system" fn(*mut c_void) = std::mem::transmute(pc_slot(inner, 38));
+                f(inner);
+            }
+            RecCmd::DrawIndexedInstancedIndirect { buf, offset } => {
+                let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) =
+                    std::mem::transmute(pc_slot(inner, 39));
+                f(inner, buf.as_ptr(), *offset);
+            }
+            RecCmd::DrawInstancedIndirect { buf, offset } => {
+                let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) =
+                    std::mem::transmute(pc_slot(inner, 40));
+                f(inner, buf.as_ptr(), *offset);
+            }
+            RecCmd::Dispatch { x, y, z } => {
+                htile::dispatch(imm_ctx, inner, *x, *y, *z);
+            }
+            RecCmd::DispatchIndirect { buf, offset } => {
+                htile::discard_pending(imm_ctx);
+                let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) =
+                    std::mem::transmute(pc_slot(inner, 42));
+                f(inner, buf.as_ptr(), *offset);
+            }
+            RecCmd::CopySubresourceRegion { dst, dst_sub, dx, dy, dz, src, src_sub, has_box, src_box } => {
+                let b_ptr = if *has_box { src_box.as_ptr() as *const c_void } else { ptr::null() };
+                let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32, u32, u32, *mut c_void, u32, *const c_void) =
+                    std::mem::transmute(pc_slot(inner, 46));
+                placement_cache::invalidate(dst.as_ptr());
+                f(inner, dst.as_ptr(), *dst_sub, *dx, *dy, *dz, src.as_ptr(), *src_sub, b_ptr);
+            }
+            RecCmd::CopyResource { dst, src } => {
+                let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) =
+                    std::mem::transmute(pc_slot(inner, 47));
+                placement_cache::invalidate(dst.as_ptr());
+                f(inner, dst.as_ptr(), src.as_ptr());
+            }
+            RecCmd::UpdateSubresource { wrap, dst, dst_sub, has_box, dst_box, data, row_pitch, depth_pitch } => {
+                let box_range = if *has_box { Some((dst_box[0], dst_box[3])) } else { None };
+                mirror_update_into_placement_buf(
+                    wrap.as_ptr(),
+                    *dst_sub,
+                    box_range,
+                    data.as_ptr() as *const c_void,
+                    data.len(),
+                );
+                let b_ptr = if *has_box { dst_box.as_ptr() as *const D3D11BoxRaw } else { ptr::null() };
+                let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *const D3D11BoxRaw, *const c_void, u32, u32) =
+                    std::mem::transmute(pc_slot(inner, 48));
+                placement_cache::invalidate(dst.as_ptr());
+                f(inner, dst.as_ptr(), *dst_sub, b_ptr, data.as_ptr() as *const c_void, *row_pitch, *depth_pitch);
+            }
+            RecCmd::UploadMap { pc_res, subresource, map_type, data, row_pitch, is_tex2d } => {
+                let map_fn: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32, u32, *mut D3D11MappedSubresourceRaw) -> HRESULT =
+                    std::mem::transmute(pc_slot(inner, 14));
+                let unmap_fn: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) =
+                    std::mem::transmute(pc_slot(inner, 15));
+                let mut mapped = D3D11MappedSubresourceRaw { p_data: ptr::null_mut(), row_pitch: 0, depth_pitch: 0 };
+                placement_cache::invalidate(pc_res.as_ptr());
+                let mut hr = map_fn(inner, pc_res.as_ptr(), *subresource, *map_type, 0, &mut mapped);
+                if hr < 0 && *map_type != 4 {
+                    hr = map_fn(inner, pc_res.as_ptr(), *subresource, 4, 0, &mut mapped);
+                }
+                if hr >= 0 && !mapped.p_data.is_null() {
+                    if *is_tex2d && *row_pitch > 0 && mapped.row_pitch > 0 {
+                        let rp = *row_pitch as usize;
+                        let rows = data.len() / rp;
+                        let copy_w = rp.min(mapped.row_pitch as usize);
+                        for r in 0..rows {
+                            ptr::copy_nonoverlapping(
+                                data.as_ptr().add(r * rp),
+                                mapped.p_data.add(r * mapped.row_pitch as usize),
+                                copy_w,
+                            );
+                        }
+                    } else if !data.is_empty() {
+                        ptr::copy_nonoverlapping(data.as_ptr(), mapped.p_data, data.len());
+                    }
+                    unmap_fn(inner, pc_res.as_ptr(), *subresource);
+                }
+            }
+            RecCmd::CopyStructureCount { dst, off, src_uav } => {
+                let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *mut c_void) =
+                    std::mem::transmute(pc_slot(inner, 49));
+                placement_cache::invalidate(dst.as_ptr());
+                f(inner, dst.as_ptr(), *off, src_uav.as_ptr());
+            }
+            RecCmd::GenerateMips(srv) => {
+                let f: unsafe extern "system" fn(*mut c_void, *mut c_void) =
+                    std::mem::transmute(pc_slot(inner, 54));
+                f(inner, srv.as_ptr());
+            }
+            RecCmd::SetResourceMinLod { res, lod, pending } => {
+                set_pc_min_lod(inner, res.as_ptr(), *lod, pending.as_deref());
+            }
+            RecCmd::ResolveSubresource { dst, dst_sub, src, src_sub, fmt } => {
+                let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *mut c_void, u32, u32) =
+                    std::mem::transmute(pc_slot(inner, 57));
+                f(inner, dst.as_ptr(), *dst_sub, src.as_ptr(), *src_sub, *fmt);
+            }
+            RecCmd::Begin(q) => {
+                let f: unsafe extern "system" fn(*mut c_void, *mut c_void) =
+                    std::mem::transmute(pc_slot(inner, 27));
+                f(inner, q.as_ptr());
+            }
+            RecCmd::End(q) => {
+                let f: unsafe extern "system" fn(*mut c_void, *mut c_void) =
+                    std::mem::transmute(pc_slot(inner, 28));
+                f(inner, q.as_ptr());
+            }
+            RecCmd::SetPredication { pred, value } => {
+                let f: unsafe extern "system" fn(*mut c_void, *mut c_void, i32) =
+                    std::mem::transmute(pc_slot(inner, 30));
+                f(inner, pred.as_ptr(), *value);
+            }
+            RecCmd::ExecuteCommandList { cmds, restore } => {
+                replay_recorded_cmds(imm_ctx, cmds, depth + 1, *restore);
+            }
+        }
+    }
+    if is_v2 && (restore || local_rs_bound) {
+        set_pc_rasterizer(inner, caller_rs.as_ptr());
+    }
+}
+
+// ---------------------------------------------------------------------------------------
 // D3D11ContextXWrapper — exact Xbox One layout with embedded inline `m_Function` @ 0x1A8!
 // ---------------------------------------------------------------------------------------
 
@@ -1802,6 +2618,7 @@ struct D3D11ContextXObj {
     inner: *mut c_void,                    // real PC ID3D11DeviceContext
     batch_start: usize,
     batch_capacity: u32,
+    recorder: *mut DeferredRecorder,       // non-null on deferred contexts (inheriting SW CL)
 }
 
 #[derive(Clone, Copy)]
@@ -1878,6 +2695,241 @@ struct D3D11ContextXV2Obj {
     cached_va_base: usize,                 // cached VirtualQuery readable region start
     cached_va_end: usize,                  // cached VirtualQuery readable region end
     deferred_targets: Option<DeferredTargets>,
+    htile: htile::State,
+    recorder: *mut DeferredRecorder,       // non-null on deferred contexts (inheriting SW CL)
+    srv_shadow: *mut [[RetainedPc; 128]; 6], // immediate-context bound SRVs per stage (for slot 160 remap)
+    cb_shadow: *mut [[(RetainedChild, RetainedPc); 14]; 6], // immediate-context bound CBs per stage (for slot 159 remap)
+}
+
+const STAGE_PC_CB_SLOT: [usize; 6] = [7, 62, 66, 22, 16, 71];
+const STAGE_PC_SRV_SLOT: [usize; 6] = [25, 59, 63, 31, 8, 67];
+
+#[inline(always)]
+const fn pc_cb_slot_to_stage(pc_slot_idx: usize) -> Option<usize> {
+    match pc_slot_idx {
+        7  => Some(0), // VS
+        62 => Some(1), // HS
+        66 => Some(2), // DS
+        22 => Some(3), // GS
+        16 => Some(4), // PS
+        71 => Some(5), // CS
+        _  => None,
+    }
+}
+
+#[inline(always)]
+unsafe fn v2_shadow_cb_one(
+    imm_ctx: *mut c_void,
+    pc_slot_idx: usize,
+    slot: u32,
+    wrap: *mut c_void,
+    pc_cb: *mut c_void,
+) {
+    let Some(stage) = pc_cb_slot_to_stage(pc_slot_idx) else { return };
+    if slot >= 14 || (*(imm_ctx as *const D3D11ContextXObj)).abi_v2 != 1 {
+        return;
+    }
+    let v2 = &*(imm_ctx as *const D3D11ContextXV2Obj);
+    if !v2.cb_shadow.is_null() {
+        (*v2.cb_shadow)[stage][slot as usize] = (
+            RetainedChild::from_raw(wrap),
+            RetainedPc::from_raw(pc_cb),
+        );
+    }
+}
+
+#[inline(always)]
+unsafe fn v2_shadow_cb_arr(
+    imm_ctx: *mut c_void,
+    pc_slot_idx: usize,
+    start: u32,
+    wraps: &[*mut c_void],
+    pcs: &[*mut c_void],
+) {
+    let Some(stage) = pc_cb_slot_to_stage(pc_slot_idx) else { return };
+    if (*(imm_ctx as *const D3D11ContextXObj)).abi_v2 != 1 {
+        return;
+    }
+    let v2 = &*(imm_ctx as *const D3D11ContextXV2Obj);
+    if v2.cb_shadow.is_null() {
+        return;
+    }
+    for (i, &p) in pcs.iter().enumerate() {
+        let sl = (start as usize).saturating_add(i);
+        if sl < 14 {
+            let w = if i < wraps.len() { wraps[i] } else { ptr::null_mut() };
+            (*v2.cb_shadow)[stage][sl] = (
+                RetainedChild::from_raw(w),
+                RetainedPc::from_raw(p),
+            );
+        }
+    }
+}
+
+unsafe fn v2_clear_cb_shadow(imm_ctx: *mut c_void) {
+    if (*(imm_ctx as *const D3D11ContextXObj)).abi_v2 != 1 {
+        return;
+    }
+    let v2 = &*(imm_ctx as *const D3D11ContextXV2Obj);
+    if !v2.cb_shadow.is_null() {
+        for st in &mut *v2.cb_shadow {
+            for sl in st.iter_mut() {
+                *sl = (RetainedChild(ptr::null_mut()), RetainedPc(ptr::null_mut()));
+            }
+        }
+    }
+}
+
+unsafe fn exec_remap_cb_imm(
+    imm_ctx: *mut c_void,
+    dst_stage: usize,
+    dst_slot: usize,
+    src_stage: usize,
+    src_slot: usize,
+) {
+    if dst_stage >= 6 || src_stage >= 6 || dst_slot >= 14 || src_slot >= 14 {
+        return;
+    }
+    if (*(imm_ctx as *const D3D11ContextXObj)).abi_v2 != 1 {
+        return;
+    }
+    let v2 = &mut *(imm_ctx as *mut D3D11ContextXV2Obj);
+    if v2.cb_shadow.is_null() {
+        return;
+    }
+    let (wrap_ptr, pc_cb) = {
+        let entry = &(*v2.cb_shadow)[src_stage][src_slot];
+        (entry.0.as_ptr(), entry.1.as_ptr())
+    };
+    v2.pending_cbs[dst_stage][dst_slot] = PendingPlaceCb::EMPTY;
+    sync_child_if_placement(v2.inner, wrap_ptr, ptr::null());
+    // Bind directly to PC D3D11 without overwriting cb_shadow[dst_stage][dst_slot],
+    // preserving identity-remap restore semantics.
+    bind_raw_pc_slot(v2.inner, STAGE_PC_CB_SLOT[dst_stage], dst_slot as u32, pc_cb);
+}
+
+unsafe extern "system" fn ctx_remap_cb_v2(
+    this: *mut c_void,
+    dst_stage: u32,
+    dst_slot: u32,
+    src_stage: u32,
+    src_slot: u32,
+) {
+    if dst_stage >= 6 || src_stage >= 6 || dst_slot >= 14 || src_slot >= 14 {
+        return;
+    }
+    if let Some(rec) = ctx_recorder(this) {
+        rec.cmds.push(RecCmd::RemapCb {
+            dst_stage: dst_stage as u8,
+            dst_slot: dst_slot as u8,
+            src_stage: src_stage as u8,
+            src_slot: src_slot as u8,
+        });
+        return;
+    }
+    exec_remap_cb_imm(this, dst_stage as usize, dst_slot as usize, src_stage as usize, src_slot as usize);
+}
+
+#[inline(always)]
+const fn pc_srv_slot_to_stage(pc_slot_idx: usize) -> Option<usize> {
+    match pc_slot_idx {
+        25 => Some(0), // VS
+        59 => Some(1), // HS
+        63 => Some(2), // DS
+        31 => Some(3), // GS
+        8  => Some(4), // PS
+        67 => Some(5), // CS
+        _  => None,
+    }
+}
+
+#[inline(always)]
+unsafe fn v2_shadow_srv_one(imm_ctx: *mut c_void, pc_slot_idx: usize, slot: u32, pc_srv: *mut c_void) {
+    let Some(stage) = pc_srv_slot_to_stage(pc_slot_idx) else { return };
+    if slot >= 128 || (*(imm_ctx as *const D3D11ContextXObj)).abi_v2 != 1 {
+        return;
+    }
+    let v2 = &*(imm_ctx as *const D3D11ContextXV2Obj);
+    if !v2.srv_shadow.is_null() {
+        (*v2.srv_shadow)[stage][slot as usize] = RetainedPc::from_raw(pc_srv);
+    }
+}
+
+#[inline(always)]
+unsafe fn v2_shadow_srv_arr(imm_ctx: *mut c_void, pc_slot_idx: usize, start: u32, pcs: &[*mut c_void]) {
+    let Some(stage) = pc_srv_slot_to_stage(pc_slot_idx) else { return };
+    if (*(imm_ctx as *const D3D11ContextXObj)).abi_v2 != 1 {
+        return;
+    }
+    let v2 = &*(imm_ctx as *const D3D11ContextXV2Obj);
+    if v2.srv_shadow.is_null() {
+        return;
+    }
+    for (i, &p) in pcs.iter().enumerate() {
+        let sl = (start as usize).saturating_add(i);
+        if sl < 128 {
+            (*v2.srv_shadow)[stage][sl] = RetainedPc::from_raw(p);
+        }
+    }
+}
+
+unsafe fn v2_clear_srv_shadow(imm_ctx: *mut c_void) {
+    if (*(imm_ctx as *const D3D11ContextXObj)).abi_v2 != 1 {
+        return;
+    }
+    let v2 = &*(imm_ctx as *const D3D11ContextXV2Obj);
+    if !v2.srv_shadow.is_null() {
+        for st in &mut *v2.srv_shadow {
+            for sl in st.iter_mut() {
+                *sl = RetainedPc(ptr::null_mut());
+            }
+        }
+    }
+}
+
+unsafe fn exec_remap_srv_imm(
+    imm_ctx: *mut c_void,
+    dst_stage: usize,
+    dst_slot: usize,
+    src_stage: usize,
+    src_slot: usize,
+) {
+    if dst_stage >= 6 || src_stage >= 6 || dst_slot >= 128 || src_slot >= 128 {
+        return;
+    }
+    if (*(imm_ctx as *const D3D11ContextXObj)).abi_v2 != 1 {
+        return;
+    }
+    let v2 = &*(imm_ctx as *const D3D11ContextXV2Obj);
+    if v2.srv_shadow.is_null() {
+        return;
+    }
+    let pc_srv = (*v2.srv_shadow)[src_stage][src_slot].as_ptr();
+    // Bind directly to PC D3D11 without overwriting srv_shadow[dst_stage][dst_slot],
+    // so a subsequent identity remap restores the slot's originally bound SRV.
+    bind_raw_pc_slot(v2.inner, STAGE_PC_SRV_SLOT[dst_stage], dst_slot as u32, pc_srv);
+}
+
+unsafe extern "system" fn ctx_remap_srv_v2(
+    this: *mut c_void,
+    dst_stage: u32,
+    dst_slot: u32,
+    src_stage: u32,
+    src_slot: u32,
+) {
+    if dst_stage >= 6 || src_stage >= 6 || dst_slot >= 128 || src_slot >= 128 {
+        return;
+    }
+    if let Some(rec) = ctx_recorder(this) {
+        rec.cmds.push(RecCmd::RemapSrv {
+            dst_stage: dst_stage as u8,
+            dst_slot: dst_slot as u8,
+            src_stage: src_stage as u8,
+            src_slot: src_slot as u8,
+        });
+        return;
+    }
+    exec_remap_srv_imm(this, dst_stage as usize, dst_slot as usize, src_stage as usize, src_slot as usize);
 }
 
 // Compile-time verification of Xbox One inline context struct layouts!
@@ -1903,11 +2955,25 @@ struct D3D11ContextStdObj {
 
 #[inline(always)]
 unsafe fn ctx_inner(this: *mut c_void) -> *mut c_void {
-    let hdr = &*(this as *const D3D11ContextXObj);
-    match hdr.abi_v2 {
+    // Only the header is common. A standard context ends at offset 0x20.
+    match (*this.cast::<D3D11ContextXObj>()).abi_v2 {
         1 => (*(this as *const D3D11ContextXV2Obj)).inner,
         2 => (*(this as *const D3D11ContextStdObj)).inner,
-        _ => hdr.inner,
+        _ => (*this.cast::<D3D11ContextXObj>()).inner,
+    }
+}
+
+#[inline(always)]
+unsafe fn ctx_recorder(this: *mut c_void) -> Option<&'static mut DeferredRecorder> {
+    let p = match (*this.cast::<D3D11ContextXObj>()).abi_v2 {
+        1 => (*(this as *const D3D11ContextXV2Obj)).recorder,
+        0 => (*this.cast::<D3D11ContextXObj>()).recorder,
+        _ => ptr::null_mut(),
+    };
+    if p.is_null() {
+        None
+    } else {
+        Some(&mut *p)
     }
 }
 
@@ -1959,12 +3025,25 @@ unsafe fn ctx_sync_v2_topology(this: *mut c_void) {
     }
     // Always sync PC topology before draw: ClearState() resets PC D3D11's topology to
     // D3D_PRIMITIVE_TOPOLOGY_UNDEFINED (0) without changing Xbox's inline `udm_topology`.
+    if let Some(rec) = ctx_recorder(this) {
+        rec.cmds.push(RecCmd::IASetPrimitiveTopology(d3d_topo));
+        return;
+    }
     let f: unsafe extern "system" fn(*mut c_void, u32) =
         std::mem::transmute(pc_slot(obj.inner, 24));
     f(obj.inner, d3d_topo);
 }
 
-unsafe fn wrap_context_x(inner: *mut c_void, dev_wrapper: *mut c_void, is_deferred: bool) -> *mut c_void {
+unsafe fn wrap_context_x(inner: *mut c_void, dev_wrapper: *mut c_void) -> *mut c_void {
+    wrap_context_x_mode(inner, dev_wrapper, false)
+}
+
+unsafe fn wrap_context_x_mode(inner: *mut c_void, dev_wrapper: *mut c_void, is_deferred: bool) -> *mut c_void {
+    let recorder = if is_deferred {
+        Box::into_raw(Box::new(DeferredRecorder::new()))
+    } else {
+        ptr::null_mut()
+    };
     let mut flags = [0u8; 0x40];
     if is_abi_v2() {
         // Bit 0 (0x01) forces FastResources/CE-RAM out-of-line; Bit 1 (0x02) forces
@@ -2000,6 +3079,22 @@ unsafe fn wrap_context_x(inner: *mut c_void, dev_wrapper: *mut c_void, is_deferr
             cached_va_base: 0,
             cached_va_end: 0,
             deferred_targets: is_deferred.then(DeferredTargets::default),
+            htile: htile::State::default(),
+            recorder,
+            srv_shadow: if is_deferred {
+                ptr::null_mut()
+            } else {
+                Box::into_raw(Box::new(std::array::from_fn(|_| {
+                    std::array::from_fn(|_| RetainedPc(ptr::null_mut()))
+                })))
+            },
+            cb_shadow: if is_deferred {
+                ptr::null_mut()
+            } else {
+                Box::into_raw(Box::new(std::array::from_fn(|_| {
+                    std::array::from_fn(|_| (RetainedChild(ptr::null_mut()), RetainedPc(ptr::null_mut())))
+                })))
+            },
         })) as *mut c_void
     } else {
         flags[0] = 1; // ABI v1 m_OutOfLineFlags = 1
@@ -2016,6 +3111,7 @@ unsafe fn wrap_context_x(inner: *mut c_void, dev_wrapper: *mut c_void, is_deferr
             inner,
             batch_start: 0,
             batch_capacity: 0,
+            recorder,
         })) as *mut c_void
     }
 }
@@ -2075,8 +3171,24 @@ unsafe extern "system" fn ctx_release(this: *mut c_void) -> u32 {
                     }
                 }
             }
+            if !(*v2).recorder.is_null() {
+                drop(Box::from_raw((*v2).recorder));
+                (*v2).recorder = ptr::null_mut();
+            }
+            if !(*v2).srv_shadow.is_null() {
+                drop(Box::from_raw((*v2).srv_shadow));
+                (*v2).srv_shadow = ptr::null_mut();
+            }
+            if !(*v2).cb_shadow.is_null() {
+                drop(Box::from_raw((*v2).cb_shadow));
+                (*v2).cb_shadow = ptr::null_mut();
+            }
             drop(Box::from_raw(v2));
         } else {
+            if !(*obj).recorder.is_null() {
+                drop(Box::from_raw((*obj).recorder));
+                (*obj).recorder = ptr::null_mut();
+            }
             drop(Box::from_raw(obj));
         }
         0
@@ -2105,41 +3217,289 @@ unsafe fn bind_single_slot(inner: *mut c_void, pc_slot_idx: usize, slot: u32, ob
     f(inner, slot, 1, &pc_obj);
 }
 
+#[inline(always)]
+unsafe fn sync_child_if_placement(inner: *mut c_void, obj: *mut c_void, va_override: *const c_void) {
+    if obj.is_null() {
+        return;
+    }
+    match child_kind_of(obj) {
+        Some(ChildKind::Resource) => {
+            // ComposeShaderResourceView retains the resource itself as the
+            // auxiliary pointer, while ordinary SRVs retain their view.
+            let resource = &*(obj as *const D3D11ChildObj);
+            if let Some(pending) = &resource.pending_texture {
+                sync_streamed_texture(inner, resource.inner, pending);
+                return;
+            }
+            let eff_va = if !va_override.is_null() {
+                va_override
+            } else {
+                (*(obj as *const D3D11ChildObj)).placement_va as *const c_void
+            };
+            if !eff_va.is_null() {
+                let _ = sync_placement_buffer(inner, obj, eff_va, usize::MAX);
+            }
+        }
+        Some(ChildKind::View) => {
+            let view = &*(obj as *const D3D11ChildObj);
+            if let Some(pending) = &view.pending_texture {
+                if pending.first.load(Ordering::Acquire) != 0 {
+                    let mut res = RetainedPc(ptr::null_mut());
+                    let get_res: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) =
+                        std::mem::transmute(pc_slot(view.inner, 7));
+                    get_res(view.inner, &mut res.0);
+                    sync_streamed_texture(inner, res.0, pending);
+                }
+                return;
+            }
+            let eff_va = if !va_override.is_null() {
+                va_override
+            } else {
+                view.placement_va as *const c_void
+            };
+            if !eff_va.is_null() {
+                sync_placement_view_buffer(inner, obj, eff_va);
+            }
+        }
+        _ => {}
+    }
+}
+
+unsafe fn ctx_record_sync_buf_range(
+    rec: &mut DeferredRecorder,
+    pc_res: *mut c_void,
+    src_va: *const c_void,
+    dst_offset: usize,
+    max_len: usize,
+) -> u32 {
+    if pc_res.is_null() {
+        return 0;
+    }
+    let mut dim: u32 = 0;
+    let get_type: unsafe extern "system" fn(*mut c_void, *mut u32) =
+        std::mem::transmute(pc_slot(pc_res, 7));
+    get_type(pc_res, &mut dim);
+    if dim != 1 {
+        return 0;
+    }
+    let mut desc: D3D11_BUFFER_DESC = std::mem::zeroed();
+    let get_desc: unsafe extern "system" fn(*mut c_void, *mut D3D11_BUFFER_DESC) =
+        std::mem::transmute(pc_slot(pc_res, 10));
+    get_desc(pc_res, &mut desc);
+    let bw = desc.ByteWidth as usize;
+    if bw == 0 || dst_offset >= bw {
+        return desc.ByteWidth;
+    }
+    let avail = readable_cpu_bytes(src_va);
+    if avail == 0 {
+        return desc.ByteWidth;
+    }
+    let is_cb = (desc.BindFlags & 4) != 0;
+    if is_cb && dst_offset != 0 {
+        return desc.ByteWidth;
+    }
+    let copy_len = if is_cb {
+        bw.min(avail)
+    } else {
+        (bw - dst_offset).min(avail).min(max_len)
+    };
+    if copy_len == 0 {
+        return desc.ByteWidth;
+    }
+    let mut data = vec![0u8; if is_cb { bw } else { copy_len }];
+    ptr::copy_nonoverlapping(src_va as *const u8, data.as_mut_ptr(), copy_len);
+    if desc.Usage == D3D11_USAGE_DEFAULT {
+        let full = is_cb || (dst_offset == 0 && copy_len == bw);
+        rec.cmds.push(RecCmd::UpdateSubresource {
+            wrap: RetainedChild(ptr::null_mut()),
+            dst: RetainedPc::from_raw(pc_res),
+            dst_sub: 0,
+            has_box: !full,
+            dst_box: [dst_offset as u32, 0, 0, (dst_offset + copy_len) as u32, 1, 1],
+            data,
+            row_pitch: 0,
+            depth_pitch: 0,
+        });
+    } else if desc.Usage.0 == 2 && dst_offset == 0 {
+        rec.cmds.push(RecCmd::UploadMap {
+            pc_res: RetainedPc::from_raw(pc_res),
+            subresource: 0,
+            map_type: 4,
+            row_pitch: copy_len as u32,
+            is_tex2d: false,
+            data,
+        });
+    }
+    desc.ByteWidth
+}
+
+unsafe fn ctx_record_sync_placement_buf(
+    rec: &mut DeferredRecorder,
+    child_ptr: *mut c_void,
+    va_override: *const c_void,
+    max_slice: usize,
+) -> u32 {
+    if child_kind_of(child_ptr) != Some(ChildKind::Resource) {
+        return 0;
+    }
+    let child = &*(child_ptr as *const D3D11ChildObj);
+    let va = if !va_override.is_null() {
+        va_override
+    } else {
+        child.placement_va as *const c_void
+    };
+    ctx_record_sync_buf_range(rec, child.inner, va, 0, max_slice)
+}
+
+unsafe fn ctx_record_sync_placement_view(rec: &mut DeferredRecorder, view_ptr: *mut c_void, va: *const c_void) {
+    if child_kind_of(view_ptr) != Some(ChildKind::View) || va.is_null() {
+        return;
+    }
+    let pc_view = (*(view_ptr as *const D3D11ChildObj)).inner;
+    if pc_view.is_null() {
+        return;
+    }
+    let get_res: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) =
+        std::mem::transmute(pc_slot(pc_view, 7));
+    let mut pc_res: *mut c_void = ptr::null_mut();
+    get_res(pc_view, &mut pc_res);
+    if !pc_res.is_null() {
+        let _ = ctx_record_sync_buf_range(rec, pc_res, va, 0, usize::MAX);
+        let rel: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(pc_slot(pc_res, 2));
+        rel(pc_res);
+    }
+}
+
 macro_rules! ctx_fast_bind {
     ($name:ident, $pc_slot:expr) => {
         unsafe extern "system" fn $name(this: *mut c_void, slot: u32, res: *mut c_void) {
-            bind_single_slot(ctx_inner(this), $pc_slot, slot, res);
+            if let Some(rec) = ctx_recorder(this) {
+                rec.cmds.push(RecCmd::BindSrvSingle {
+                    pc_slot: $pc_slot,
+                    slot,
+                    wrap: RetainedChild::from_raw(res),
+                    pc: RetainedPc::from_raw(unwrap_pc_child(res)),
+                });
+                return;
+            }
+            let inner = ctx_inner(this);
+            sync_child_if_placement(inner, res, ptr::null());
+            v2_shadow_srv_one(this, $pc_slot, slot, unwrap_pc_child(res));
+            bind_single_slot(inner, $pc_slot, slot, res);
+        }
+    };
+}
+macro_rules! ctx_fast_cb_bind {
+    ($name:ident, $pc_slot:expr, $stage:expr) => {
+        unsafe extern "system" fn $name(this: *mut c_void, slot: u32, res: *mut c_void) {
+            if (*(this as *const D3D11ContextXObj)).abi_v2 != 0 && (slot as usize) < 14 {
+                (*(this as *mut D3D11ContextXV2Obj)).pending_cbs[$stage][slot as usize] = PendingPlaceCb::EMPTY;
+            }
+            STAT_FAST_CB.fetch_add(1, Ordering::Relaxed);
+            if let Some(rec) = ctx_recorder(this) {
+                rec.cmds.push(RecCmd::BindCbSingle {
+                    pc_slot: $pc_slot,
+                    stage: $stage as u8,
+                    slot,
+                    wrap: RetainedChild::from_raw(res),
+                    pc: RetainedPc::from_raw(unwrap_pc_child(res)),
+                });
+                return;
+            }
+            let inner = ctx_inner(this);
+            sync_child_if_placement(inner, res, ptr::null());
+            v2_shadow_cb_one(this, $pc_slot, slot, res, unwrap_pc_child(res));
+            bind_single_slot(inner, $pc_slot, slot, res);
         }
     };
 }
 macro_rules! ctx_place_bind {
     ($name:ident, $pc_slot:expr) => {
         unsafe extern "system" fn $name(this: *mut c_void, slot: u32, res: *mut c_void, va: *mut c_void) {
-            let inner = ctx_inner(this);
-            if !va.is_null() {
-                sync_placement_buffer(inner, res, va, usize::MAX);
+            if let Some(rec) = ctx_recorder(this) {
+                if !va.is_null() {
+                    if child_kind_of(res) == Some(ChildKind::View) {
+                        ctx_record_sync_placement_view(rec, res, va);
+                    } else {
+                        let _ = ctx_record_sync_placement_buf(rec, res, va, usize::MAX);
+                    }
+                }
+                rec.cmds.push(RecCmd::BindSrvSingle {
+                    pc_slot: $pc_slot,
+                    slot,
+                    wrap: RetainedChild::from_raw(res),
+                    pc: RetainedPc::from_raw(unwrap_pc_child(res)),
+                });
+                return;
             }
+            let inner = ctx_inner(this);
+            sync_child_if_placement(inner, res, va);
+            v2_shadow_srv_one(this, $pc_slot, slot, unwrap_pc_child(res));
+            bind_single_slot(inner, $pc_slot, slot, res);
+        }
+    };
+}
+macro_rules! ctx_place_cb_bind {
+    ($name:ident, $pc_slot:expr, $stage:expr) => {
+        unsafe extern "system" fn $name(this: *mut c_void, slot: u32, res: *mut c_void, va: *mut c_void) {
+            if (*(this as *const D3D11ContextXObj)).abi_v2 != 0 && (slot as usize) < 14 {
+                (*(this as *mut D3D11ContextXV2Obj)).pending_cbs[$stage][slot as usize] = PendingPlaceCb::EMPTY;
+            }
+            STAT_FAST_CB.fetch_add(1, Ordering::Relaxed);
+            if let Some(rec) = ctx_recorder(this) {
+                if !va.is_null() {
+                    let _ = ctx_record_sync_placement_buf(rec, res, va, usize::MAX);
+                }
+                rec.cmds.push(RecCmd::BindCbSingle {
+                    pc_slot: $pc_slot,
+                    stage: $stage as u8,
+                    slot,
+                    wrap: RetainedChild::from_raw(res),
+                    pc: RetainedPc::from_raw(unwrap_pc_child(res)),
+                });
+                return;
+            }
+            let inner = ctx_inner(this);
+            sync_child_if_placement(inner, res, va);
+            v2_shadow_cb_one(
+                this,
+                $pc_slot,
+                slot,
+                if va.is_null() { res } else { ptr::null_mut() },
+                unwrap_pc_child(res),
+            );
             bind_single_slot(inner, $pc_slot, slot, res);
         }
     };
 }
 
-ctx_fast_bind!(ctx_ps_fast_cb, 16);  ctx_fast_bind!(ctx_ps_fast_srv, 8);   ctx_fast_bind!(ctx_ps_fast_smp, 10);
-ctx_fast_bind!(ctx_vs_fast_cb, 7);   ctx_fast_bind!(ctx_vs_fast_srv, 25);  ctx_fast_bind!(ctx_vs_fast_smp, 26);
-ctx_fast_bind!(ctx_gs_fast_cb, 22);  ctx_fast_bind!(ctx_gs_fast_srv, 31);  ctx_fast_bind!(ctx_gs_fast_smp, 32);
-ctx_fast_bind!(ctx_cs_fast_cb, 71);  ctx_fast_bind!(ctx_cs_fast_srv, 67);  ctx_fast_bind!(ctx_cs_fast_smp, 70);
-ctx_fast_bind!(ctx_hs_fast_cb, 62);  ctx_fast_bind!(ctx_hs_fast_srv, 59);  ctx_fast_bind!(ctx_hs_fast_smp, 61);
-ctx_fast_bind!(ctx_ds_fast_cb, 66);  ctx_fast_bind!(ctx_ds_fast_srv, 63);  ctx_fast_bind!(ctx_ds_fast_smp, 65);
+ctx_fast_cb_bind!(ctx_ps_fast_cb, 16, 4); ctx_fast_bind!(ctx_ps_fast_srv, 8);  ctx_fast_bind!(ctx_ps_fast_smp, 10);
+ctx_fast_cb_bind!(ctx_vs_fast_cb, 7, 0);  ctx_fast_bind!(ctx_vs_fast_srv, 25); ctx_fast_bind!(ctx_vs_fast_smp, 26);
+ctx_fast_cb_bind!(ctx_gs_fast_cb, 22, 3); ctx_fast_bind!(ctx_gs_fast_srv, 31); ctx_fast_bind!(ctx_gs_fast_smp, 32);
+ctx_fast_cb_bind!(ctx_cs_fast_cb, 71, 5); ctx_fast_bind!(ctx_cs_fast_srv, 67); ctx_fast_bind!(ctx_cs_fast_smp, 70);
+ctx_fast_cb_bind!(ctx_hs_fast_cb, 62, 1); ctx_fast_bind!(ctx_hs_fast_srv, 59); ctx_fast_bind!(ctx_hs_fast_smp, 61);
+ctx_fast_cb_bind!(ctx_ds_fast_cb, 66, 2); ctx_fast_bind!(ctx_ds_fast_srv, 63); ctx_fast_bind!(ctx_ds_fast_smp, 65);
 
-ctx_place_bind!(ctx_ps_place_cb, 16); ctx_place_bind!(ctx_ps_place_srv, 8);
-ctx_place_bind!(ctx_vs_place_cb, 7);  ctx_place_bind!(ctx_vs_place_srv, 25);
-ctx_place_bind!(ctx_gs_place_cb, 22); ctx_place_bind!(ctx_gs_place_srv, 31);
-ctx_place_bind!(ctx_cs_place_cb, 71); ctx_place_bind!(ctx_cs_place_srv, 67);
-ctx_place_bind!(ctx_hs_place_cb, 62); ctx_place_bind!(ctx_hs_place_srv, 59);
-ctx_place_bind!(ctx_ds_place_cb, 66); ctx_place_bind!(ctx_ds_place_srv, 63);
+ctx_place_cb_bind!(ctx_ps_place_cb, 16, 4); ctx_place_bind!(ctx_ps_place_srv, 8);
+ctx_place_cb_bind!(ctx_vs_place_cb, 7, 0);  ctx_place_bind!(ctx_vs_place_srv, 25);
+ctx_place_cb_bind!(ctx_gs_place_cb, 22, 3); ctx_place_bind!(ctx_gs_place_srv, 31);
+ctx_place_cb_bind!(ctx_cs_place_cb, 71, 5); ctx_place_bind!(ctx_cs_place_srv, 67);
+ctx_place_cb_bind!(ctx_hs_place_cb, 62, 1); ctx_place_bind!(ctx_hs_place_srv, 59);
+ctx_place_cb_bind!(ctx_ds_place_cb, 66, 2); ctx_place_bind!(ctx_ds_place_srv, 63);
 
 unsafe extern "system" fn ctx_ia_fast_vb(this: *mut c_void, slot: u32, vb: *mut c_void, stride: u32) {
+    if let Some(rec) = ctx_recorder(this) {
+        rec.cmds.push(RecCmd::IASetVertexBuffers {
+            start: slot,
+            wraps: vec![RetainedChild::from_raw(vb)],
+            pcs: vec![RetainedPc::from_raw(unwrap_pc_child(vb))],
+            strides: vec![stride],
+            offsets: vec![0],
+        });
+        return;
+    }
     let inner = ctx_inner(this);
+    sync_child_if_placement(inner, vb, ptr::null());
     let pc_vb = unwrap_pc_child(vb);
     let offset = 0u32;
     let f: unsafe extern "system" fn(*mut c_void, u32, u32, *const *mut c_void, *const u32, *const u32) =
@@ -2198,6 +3558,45 @@ unsafe fn v2_flush_pending_cbs(this: *mut c_void) {
         return;
     }
     let v2 = &mut *(this as *mut D3D11ContextXV2Obj);
+    if !v2.recorder.is_null() {
+        let rec = &mut *v2.recorder;
+        for stage in 0..6usize {
+            let known = v2.shader_cb_known[stage];
+            for slot in 0..14usize {
+                let entry = v2.pending_cbs[stage][slot];
+                if entry.base_va == 0 {
+                    continue;
+                }
+                let need = if known {
+                    let sz = v2.shader_cb_sizes[stage][slot];
+                    if sz == 0 {
+                        continue;
+                    }
+                    sz
+                } else {
+                    65536
+                };
+                if !entry.dirty && entry.uploaded_bytes >= need {
+                    continue;
+                }
+                let avail = v2_readable_bytes_cached(v2, entry.base_va);
+                if avail == 0 {
+                    continue;
+                }
+                let copy_len = (need as usize).min(avail);
+                let mut data = vec![0u8; need as usize];
+                ptr::copy_nonoverlapping(entry.base_va as *const u8, data.as_mut_ptr(), copy_len);
+                rec.cmds.push(RecCmd::UploadAndBindDynamicCb {
+                    stage: stage as u8,
+                    slot: slot as u32,
+                    data,
+                });
+                v2.pending_cbs[stage][slot].dirty = false;
+                v2.pending_cbs[stage][slot].uploaded_bytes = need;
+            }
+        }
+        return;
+    }
     let inner = v2.inner;
     let pc_dev = unwrap_pc_device(v2.dev_wrapper);
     if pc_dev.is_null() {
@@ -2272,6 +3671,7 @@ unsafe fn v2_flush_pending_cbs(this: *mut c_void) {
                 unmap_fn(inner, pc_cb, 0);
                 STAT_SYNC_CALLS.fetch_add(1, Ordering::Relaxed);
                 STAT_SYNC_BYTES.fetch_add(need as u64, Ordering::Relaxed);
+                v2_shadow_cb_one(this, STAGE_PC_CB_SLOT[stage], slot as u32, ptr::null_mut(), pc_cb);
                 bind_raw_pc_slot(inner, STAGE_PC_CB_SLOT[stage], slot as u32, pc_cb);
                 v2.pending_cbs[stage][slot].dirty = false;
                 v2.pending_cbs[stage][slot].uploaded_bytes = need;
@@ -2374,7 +3774,7 @@ unsafe fn ctx_reset_v2_tracked_state(this: *mut c_void) {
 }
 
 #[inline(always)]
-unsafe fn sync_pending_entry(inner: *mut c_void, entry: &mut BoundPlacementBuf, needed: usize) {
+unsafe fn sync_pending_entry(inner: *mut c_void, recorder: *mut DeferredRecorder, entry: &mut BoundPlacementBuf, needed: usize) {
     if entry.child.is_null() || entry.base_va == 0 || entry.byte_width == 0 {
         return;
     }
@@ -2383,7 +3783,11 @@ unsafe fn sync_pending_entry(inner: *mut c_void, entry: &mut BoundPlacementBuf, 
     }
     let clamped = needed.clamp(1, entry.byte_width as usize);
     let pc_res = (*(entry.child as *const D3D11ChildObj)).inner;
-    let _ = sync_pc_buffer_range(inner, pc_res, entry.base_va as *const c_void, 0, clamped);
+    if !recorder.is_null() {
+        let _ = ctx_record_sync_buf_range(&mut *recorder, pc_res, entry.base_va as *const c_void, 0, clamped);
+    } else {
+        let _ = sync_pc_buffer_range(inner, pc_res, entry.base_va as *const c_void, 0, clamped);
+    }
     entry.pending_sync = false;
     entry.synced_len = clamped;
 }
@@ -2394,12 +3798,13 @@ unsafe fn ctx_sync_pending_non_indexed(this: *mut c_void, vertex_count: u32, sta
     }
     let v2 = &mut *(this as *mut D3D11ContextXV2Obj);
     let inner = v2.inner;
+    let rec = v2.recorder;
     let vtx_end = (start_vertex as usize).saturating_add(vertex_count as usize).max(min_inst_verts as usize);
     for entry in &mut v2.bound_vbs {
         if entry.pending_sync || (entry.synced_len > 0 && vtx_end.saturating_mul(entry.stride.max(1) as usize) > entry.synced_len) {
             let stride = entry.stride.max(1) as usize;
             let needed = vtx_end.saturating_mul(stride).max(stride);
-            sync_pending_entry(inner, entry, needed);
+            sync_pending_entry(inner, rec, entry, needed);
         }
     }
 }
@@ -2416,13 +3821,14 @@ unsafe fn ctx_sync_pending_indexed(
     }
     let v2 = &mut *(this as *mut D3D11ContextXV2Obj);
     let inner = v2.inner;
+    let rec = v2.recorder;
     let idx_stride = v2.bound_ib.stride.clamp(2, 4) as usize;
     let ib_needed = (start_index as usize)
         .saturating_add(index_count as usize)
         .saturating_mul(idx_stride)
         .max(idx_stride);
     if v2.bound_ib.pending_sync || (v2.bound_ib.synced_len > 0 && ib_needed > v2.bound_ib.synced_len) {
-        sync_pending_entry(inner, &mut v2.bound_ib, ib_needed);
+        sync_pending_entry(inner, rec, &mut v2.bound_ib, ib_needed);
     }
 
     let any_vb_pending = v2.bound_vbs.iter().any(|e| e.pending_sync || e.synced_len > 0);
@@ -2472,7 +3878,7 @@ unsafe fn ctx_sync_pending_indexed(
             None => 256 * 1024,
         };
         if entry.pending_sync || needed > entry.synced_len {
-            sync_pending_entry(inner, entry, needed);
+            sync_pending_entry(inner, rec, entry, needed);
         }
     }
 }
@@ -2483,12 +3889,13 @@ unsafe fn ctx_sync_pending_indirect(this: *mut c_void) {
     }
     let v2 = &mut *(this as *mut D3D11ContextXV2Obj);
     let inner = v2.inner;
+    let rec = v2.recorder;
     if v2.bound_ib.pending_sync {
-        sync_pending_entry(inner, &mut v2.bound_ib, 256 * 1024);
+        sync_pending_entry(inner, rec, &mut v2.bound_ib, 256 * 1024);
     }
     for entry in &mut v2.bound_vbs {
         if entry.pending_sync {
-            sync_pending_entry(inner, entry, 256 * 1024);
+            sync_pending_entry(inner, rec, entry, 256 * 1024);
         }
     }
 }
@@ -2540,12 +3947,17 @@ unsafe fn ctx_flush_dirty_placement_buffers(this: *mut c_void) {
     }
     let v2 = &mut *(this as *mut D3D11ContextXV2Obj);
     let inner = v2.inner;
+    let rec = v2.recorder;
     let flush_one = |entry: &mut BoundPlacementBuf, tag: &str| {
         if !entry.child.is_null() && entry.base_va != 0 && entry.dirty_lo < entry.dirty_hi {
             let off = entry.dirty_lo;
             let len = entry.dirty_hi - entry.dirty_lo;
             let pc_res = (*(entry.child as *const D3D11ChildObj)).inner;
-            let _ = sync_pc_buffer_range(inner, pc_res, (entry.base_va + off) as *const c_void, off, len);
+            if !rec.is_null() {
+                let _ = ctx_record_sync_buf_range(&mut *rec, pc_res, (entry.base_va + off) as *const c_void, off, len);
+            } else {
+                let _ = sync_pc_buffer_range(inner, pc_res, (entry.base_va + off) as *const c_void, off, len);
+            }
             entry.dirty_lo = usize::MAX;
             entry.dirty_hi = 0;
             static N: AtomicU32 = AtomicU32::new(0);
@@ -2569,11 +3981,16 @@ unsafe extern "system" fn ctx_v2_s248(_this: *mut c_void, a1: usize, a2: usize, 
 
 unsafe extern "system" fn ctx_ia_place_vb(this: *mut c_void, slot: u32, vb: *mut c_void, va: *mut c_void, stride: u32) {
     let inner = ctx_inner(this);
+    let rec = ctx_recorder(this);
     let (bw, pending) = if !va.is_null() && is_placeholder_alias(vb) && (*(this as *const D3D11ContextXObj)).abi_v2 != 0 {
         ((*(vb as *const D3D11ChildObj)).placement_size, true)
     } else if !va.is_null() {
         let cap = if is_placeholder_alias(vb) { 256 * 1024 } else { usize::MAX };
-        (sync_placement_buffer(inner, vb, va, cap), false)
+        if let Some(r) = rec {
+            (ctx_record_sync_placement_buf(r, vb, va, cap), false)
+        } else {
+            (sync_placement_buffer(inner, vb, va, cap), false)
+        }
     } else {
         (0, false)
     };
@@ -2590,7 +4007,11 @@ unsafe extern "system" fn ctx_ia_place_ib(this: *mut c_void, hw_fmt: u32, ib: *m
         ((*(ib as *const D3D11ChildObj)).placement_size, true)
     } else if !va.is_null() {
         let cap = if is_placeholder_alias(ib) { 256 * 1024 } else { usize::MAX };
-        (sync_placement_buffer(inner, ib, va, cap), false)
+        if let Some(r) = ctx_recorder(this) {
+            (ctx_record_sync_placement_buf(r, ib, va, cap), false)
+        } else {
+            (sync_placement_buffer(inner, ib, va, cap), false)
+        }
     } else {
         (0, false)
     };
@@ -2600,17 +4021,29 @@ unsafe extern "system" fn ctx_ia_place_ib(this: *mut c_void, hw_fmt: u32, ib: *m
         crate::xlog_info!("d3d11x: IAPlaceIB(#{k}, fmt={hw_fmt}, va={:#x}, ib={:#x}, bw={bw}, deferred={pending})", va as usize, ib as usize);
     }
     track_bound_ib(this, ib, va, bw, idx_bytes, pending);
-    bind_index_buffer_inner(inner, ib, hw_fmt, 0);
+    bind_index_buffer_inner(this, ib, hw_fmt, 0);
 }
 unsafe extern "system" fn ctx_om_set_dss_x(this: *mut c_void, dss: *mut c_void) {
+    if let Some(rec) = ctx_recorder(this) {
+        rec.cmds.push(RecCmd::OMSetDepthStencilState {
+            state: RetainedPc::from_raw(unwrap_pc_child(dss)),
+            stencil_ref: 0,
+        });
+        return;
+    }
     let inner = ctx_inner(this);
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) =
         std::mem::transmute(pc_slot(inner, 36));
     f(inner, unwrap_pc_child(dss), 0);
 }
 unsafe extern "system" fn ctx_make_ce_space(_this: *mut c_void) -> *mut u32 {
-    static mut CE_SCRATCH: [u32; 1024] = [0u32; 1024];
-    ptr::addr_of_mut!(CE_SCRATCH) as *mut u32
+    // Thread-local scratch buffer: multiple worker threads record deferred contexts in parallel
+    // and call MakeCeSpace -> write fast resource descriptors -> SetFastResources_Debug.
+    thread_local! {
+        static CE_SCRATCH: std::cell::UnsafeCell<[u32; 1024]> =
+            const { std::cell::UnsafeCell::new([0u32; 1024]) };
+    }
+    CE_SCRATCH.with(|c| c.get() as *mut u32)
 }
 /// Xbox One D3D11X inline out-of-line fast resource table (`SetFastResources_Debug`).
 /// Entries are 20 bytes: `[u32 header (tag_stage_slot_kind), u64 pObject, u64 pBaseAddress]`.
@@ -2645,10 +4078,19 @@ unsafe extern "system" fn ctx_set_fast_resources_debug(
             let raw = base_addr as u64;
             let stride = (raw >> 48) as u32;
             let va = (raw & 0x0000_FFFF_FFFF_FFFF) as *const c_void;
+            let is_def = ctx_recorder(this).is_some();
             let (bw, pending) = if !va.is_null() && is_placeholder_alias(res) {
                 ((*(res as *const D3D11ChildObj)).placement_size, true)
             } else if !res.is_null() {
-                (sync_placement_buffer(inner, res, va, usize::MAX), false)
+                if let Some(rec) = ctx_recorder(this) {
+                    if !va.is_null() {
+                        (ctx_record_sync_placement_buf(rec, res, va, usize::MAX), false)
+                    } else {
+                        ((*(res as *const D3D11ChildObj)).placement_size, false)
+                    }
+                } else {
+                    (sync_placement_buffer(inner, res, va, usize::MAX), false)
+                }
             } else {
                 (0, false)
             };
@@ -2662,37 +4104,82 @@ unsafe extern "system" fn ctx_set_fast_resources_debug(
                     va as usize, res as usize
                 );
             }
-            let f: unsafe extern "system" fn(*mut c_void, u32, u32, *const *mut c_void, *const u32, *const u32) =
-                std::mem::transmute(pc_slot(inner, 18));
-            f(inner, slot, 1, &pc_vb, &stride, &offset);
+            if is_def {
+                if let Some(rec) = ctx_recorder(this) {
+                    rec.cmds.push(RecCmd::IASetVertexBuffers {
+                        start: slot,
+                        wraps: vec![if va.is_null() { RetainedChild::from_raw(res) } else { RetainedChild(ptr::null_mut()) }],
+                        pcs: vec![RetainedPc::from_raw(pc_vb)],
+                        strides: vec![stride],
+                        offsets: vec![offset],
+                    });
+                }
+            } else {
+                let f: unsafe extern "system" fn(*mut c_void, u32, u32, *const *mut c_void, *const u32, *const u32) =
+                    std::mem::transmute(pc_slot(inner, 18));
+                f(inner, slot, 1, &pc_vb, &stride, &offset);
+            }
             cur = cur.add(20);
             continue;
         }
 
-        // Sync placement SRV/UAV backing buffers (0x81 = placement SRV, 0x89 = placement UAV).
-        if matches!(tag, 0x81 | 0x89) && obj_kind == Some(ChildKind::View) && !base_addr.is_null() {
-            sync_placement_view_buffer(inner, res, base_addr);
+        // Sync placement SRV/UAV backing buffers (both explicit placement 0x81/0x89 and
+        // fast binds 0x80/0x88 referencing a CreatePlacementBuffer-backed view).
+        if matches!(tag, 0x80 | 0x81 | 0x88 | 0x89) && obj_kind == Some(ChildKind::View) {
+            if let Some(rec) = ctx_recorder(this) {
+                if !base_addr.is_null() {
+                    ctx_record_sync_placement_view(rec, res, base_addr);
+                }
+            } else {
+                sync_child_if_placement(inner, res, base_addr);
+            }
         }
 
         // Sync placement CB CPU bytes when `res` is a shader CB Resource (`stage < 6` on v2).
+        // Fall back to `child.placement_va` when `base_addr` is NULL (e.g. FastCB on a placement CB).
         let is_cb_tag = (matches!(tag, 0x90 | 0x91) && (!v2 || stage < 6))
             || (tag == 0xA0 && obj_kind == Some(ChildKind::Resource));
-        if is_cb_tag && obj_kind == Some(ChildKind::Resource) && !base_addr.is_null() {
-            if v2 && count == 1 && (stage as usize) < 6 && (slot as usize) < 14 && is_placeholder_cb(res) {
-                let v2_obj = &mut *(this as *mut D3D11ContextXV2Obj);
-                v2_obj.pending_cbs[stage as usize][slot as usize] = PendingPlaceCb {
-                    base_va: base_addr as usize,
-                    dirty: true,
-                    uploaded_bytes: 0,
-                };
-                STAT_FAST_CB.fetch_add(1, Ordering::Relaxed);
-                cur = cur.add(20);
-                continue;
+        if is_cb_tag && obj_kind == Some(ChildKind::Resource) {
+            let eff_va = if !base_addr.is_null() {
+                base_addr as *const c_void
+            } else {
+                (*(res as *const D3D11ChildObj)).placement_va as *const c_void
+            };
+            if !eff_va.is_null() {
+                if v2 && count == 1 && (stage as usize) < 6 && (slot as usize) < 14 && is_placeholder_cb(res) {
+                    let v2_obj = &mut *(this as *mut D3D11ContextXV2Obj);
+                    v2_obj.pending_cbs[stage as usize][slot as usize] = PendingPlaceCb {
+                        base_va: eff_va as usize,
+                        dirty: true,
+                        uploaded_bytes: 0,
+                    };
+                    STAT_FAST_CB.fetch_add(1, Ordering::Relaxed);
+                    cur = cur.add(20);
+                    continue;
+                }
+                if let Some(rec) = ctx_recorder(this) {
+                    if !base_addr.is_null() {
+                        let _ = ctx_record_sync_placement_buf(rec, res, base_addr, usize::MAX);
+                    }
+                } else {
+                    let _ = sync_placement_buffer(inner, res, eff_va, usize::MAX);
+                }
             }
-            let _ = sync_placement_buffer(inner, res, base_addr, usize::MAX);
         }
 
         if count == 1 {
+            let norm_stage = if v2 {
+                stage
+            } else {
+                match stage {
+                    0 => 0,
+                    1 => 4,
+                    2 => 3,
+                    3 => 1,
+                    4 => 2,
+                    _ => 5,
+                }
+            };
             match tag {
                 // 0x00: Non-batch Descriptor SRV / Sampler fallback (`SetFastResources_Debug`)
                 0x00 => {
@@ -2700,153 +4187,139 @@ unsafe extern "system" fn ctx_set_fast_resources_debug(
                         let magic = ptr::read_unaligned(res as *const u64);
                         let raw_pc = ptr::read_unaligned((res as *const u8).add(8) as *const u64) as *mut c_void;
                         if magic == DESC_SRV_MAGIC {
-                            let pc_srv_slot = if v2 {
-                                match stage {
-                                    0 => Some(25), 1 => Some(59), 2 => Some(63),
-                                    3 => Some(31), 4 => Some(8),  5 => Some(67),
-                                    _ => None,
-                                }
-                            } else {
-                                match stage {
-                                    0 => Some(25), 1 => Some(8),  2 => Some(31),
-                                    3 => Some(59), 4 => Some(63), 5 | 6 => Some(67),
-                                    _ => None,
-                                }
+                            let pc_srv_slot = match norm_stage {
+                                0 => Some(25), 1 => Some(59), 2 => Some(63),
+                                3 => Some(31), 4 => Some(8),  5 => Some(67),
+                                _ => None,
                             };
                             if let Some(s) = pc_srv_slot {
-                                bind_raw_pc_slot(inner, s, slot, raw_pc);
+                                if let Some(rec) = ctx_recorder(this) {
+                                    rec.cmds.push(RecCmd::BindRawSingle { pc_slot: s, slot, obj: RetainedPc::from_raw(raw_pc) });
+                                } else {
+                                    v2_shadow_srv_one(this, s, slot, raw_pc);
+                                    bind_raw_pc_slot(inner, s, slot, raw_pc);
+                                }
                             }
                         } else if magic == DESC_SMP_MAGIC {
-                            let pc_smp_slot = if v2 {
-                                match stage {
-                                    0 => Some(26), 1 => Some(61), 2 => Some(65),
-                                    3 => Some(32), 4 => Some(10), 5 => Some(70),
-                                    _ => None,
-                                }
-                            } else {
-                                match stage {
-                                    0 => Some(26), 1 => Some(10), 2 => Some(32),
-                                    3 => Some(61), 4 => Some(65), 5 | 6 => Some(70),
-                                    _ => None,
-                                }
+                            let pc_smp_slot = match norm_stage {
+                                0 => Some(26), 1 => Some(61), 2 => Some(65),
+                                3 => Some(32), 4 => Some(10), 5 => Some(70),
+                                _ => None,
                             };
                             if let Some(s) = pc_smp_slot {
-                                bind_raw_pc_slot(inner, s, slot, raw_pc);
+                                if let Some(rec) = ctx_recorder(this) {
+                                    rec.cmds.push(RecCmd::BindRawSingle { pc_slot: s, slot, obj: RetainedPc::from_raw(raw_pc) });
+                                } else {
+                                    v2_shadow_srv_one(this, s, slot, raw_pc);
+                                    bind_raw_pc_slot(inner, s, slot, raw_pc);
+                                }
                             }
                         }
                     }
                 }
                 // SRV fast / placement bind (0x80 / 0x81)
                 0x80 | 0x81 if obj_kind != Some(ChildKind::State) => {
-                    let pc_srv_slot = if v2 {
-                        match stage {
-                            0 => Some(25), // VS
-                            1 => Some(59), // HS
-                            2 => Some(63), // DS
-                            3 => Some(31), // GS
-                            4 => Some(8),  // PS
-                            5 => Some(67), // CS
-                            _ => None,
-                        }
-                    } else {
-                        match stage {
-                            0 => Some(25), // VS
-                            1 => Some(8),  // PS
-                            2 => Some(31), // GS
-                            3 => Some(59), // HS
-                            4 => Some(63), // DS
-                            5 | 6 => Some(67), // CS
-                            _ => None,
-                        }
+                    let pc_srv_slot = match norm_stage {
+                        0 => Some(25), 1 => Some(59), 2 => Some(63),
+                        3 => Some(31), 4 => Some(8),  5 => Some(67),
+                        _ => None,
                     };
                     if let Some(s) = pc_srv_slot {
-                        bind_single_slot(inner, s, slot, res);
+                        if let Some(rec) = ctx_recorder(this) {
+                            rec.cmds.push(RecCmd::BindSrvSingle {
+                                pc_slot: s,
+                                slot,
+                                wrap: if base_addr.is_null() { RetainedChild::from_raw(res) } else { RetainedChild(ptr::null_mut()) },
+                                pc: RetainedPc::from_raw(unwrap_pc_child(res)),
+                            });
+                        } else {
+                            v2_shadow_srv_one(this, s, slot, unwrap_pc_child(res));
+                            bind_single_slot(inner, s, slot, res);
+                        }
                     }
                 }
                 // CB fast / placement bind (0x90 / 0x91; stage 6 on v2 is IA placement VB, skip CB bind)
                 0x90 | 0x91 => {
-                    let pc_cb_slot = if v2 {
-                        match stage {
-                            0 => Some(7),  // VS
-                            1 => Some(62), // HS
-                            2 => Some(66), // DS
-                            3 => Some(22), // GS
-                            4 => Some(16), // PS
-                            5 => Some(71), // CS
-                            _ => None,     // stage 6 = IA VB
-                        }
+                    let pc_cb_slot = if v2 && stage >= 6 {
+                        None
                     } else {
-                        match stage {
-                            0 => Some(7),  // VS
-                            1 => Some(16), // PS
-                            2 => Some(22), // GS
-                            3 => Some(62), // HS
-                            4 => Some(66), // DS
-                            5 | 6 => Some(71), // CS
+                        match norm_stage {
+                            0 => Some(7),  1 => Some(62), 2 => Some(66),
+                            3 => Some(22), 4 => Some(16), 5 => Some(71),
                             _ => None,
                         }
                     };
                     if let Some(s) = pc_cb_slot {
-                        if v2 && (stage as usize) < 6 && (slot as usize) < 14 {
-                            (*(this as *mut D3D11ContextXV2Obj)).pending_cbs[stage as usize][slot as usize] =
+                        if v2 && (norm_stage as usize) < 6 && (slot as usize) < 14 {
+                            (*(this as *mut D3D11ContextXV2Obj)).pending_cbs[norm_stage as usize][slot as usize] =
                                 PendingPlaceCb::EMPTY;
                         }
                         STAT_FAST_CB.fetch_add(1, Ordering::Relaxed);
-                        bind_single_slot(inner, s, slot, res);
+                        if let Some(rec) = ctx_recorder(this) {
+                            rec.cmds.push(RecCmd::BindCbSingle {
+                                pc_slot: s,
+                                stage: norm_stage as u8,
+                                slot,
+                                wrap: if base_addr.is_null() { RetainedChild::from_raw(res) } else { RetainedChild(ptr::null_mut()) },
+                                pc: RetainedPc::from_raw(unwrap_pc_child(res)),
+                            });
+                        } else {
+                            v2_shadow_cb_one(
+                                this,
+                                s,
+                                slot,
+                                if base_addr.is_null() { res } else { ptr::null_mut() },
+                                unwrap_pc_child(res),
+                            );
+                            bind_single_slot(inner, s, slot, res);
+                        }
                     }
                 }
                 // 0xA0: Sampler (ChildKind::State) on v2, or CB (ChildKind::Resource) on v1
                 0xA0 => {
                     if obj_kind == Some(ChildKind::State) {
-                        let pc_smp_slot = if v2 {
-                            match stage {
-                                0 => Some(26), // VS
-                                1 => Some(61), // HS
-                                2 => Some(65), // DS
-                                3 => Some(32), // GS
-                                4 => Some(10), // PS
-                                5 => Some(70), // CS
-                                _ => None,
-                            }
-                        } else {
-                            match stage {
-                                0 => Some(26), // VS
-                                1 => Some(10), // PS
-                                2 => Some(32), // GS
-                                3 => Some(61), // HS
-                                4 => Some(65), // DS
-                                5 | 6 => Some(70), // CS
-                                _ => None,
-                            }
+                        let pc_smp_slot = match norm_stage {
+                            0 => Some(26), 1 => Some(61), 2 => Some(65),
+                            3 => Some(32), 4 => Some(10), 5 => Some(70),
+                            _ => None,
                         };
                         if let Some(s) = pc_smp_slot {
-                            bind_single_slot(inner, s, slot, res);
+                            if let Some(rec) = ctx_recorder(this) {
+                                rec.cmds.push(RecCmd::BindRawSingle {
+                                    pc_slot: s,
+                                    slot,
+                                    obj: RetainedPc::from_raw(unwrap_pc_child(res)),
+                                });
+                            } else {
+                                bind_single_slot(inner, s, slot, res);
+                            }
                         }
                     } else {
-                        let pc_cb_slot = if v2 {
-                            match stage {
-                                0 => Some(7),  // VS
-                                1 => Some(62), // HS
-                                2 => Some(66), // DS
-                                3 => Some(22), // GS
-                                4 => Some(16), // PS
-                                5 => Some(71), // CS
-                                _ => None,
-                            }
-                        } else {
-                            match stage {
-                                0 => Some(7),  // VS
-                                1 => Some(16), // PS
-                                2 => Some(22), // GS
-                                3 => Some(62), // HS
-                                4 => Some(66), // DS
-                                5 | 6 => Some(71), // CS
-                                _ => None,
-                            }
+                        let pc_cb_slot = match norm_stage {
+                            0 => Some(7),  1 => Some(62), 2 => Some(66),
+                            3 => Some(22), 4 => Some(16), 5 => Some(71),
+                            _ => None,
                         };
                         if let Some(s) = pc_cb_slot {
                             STAT_FAST_CB.fetch_add(1, Ordering::Relaxed);
-                            bind_single_slot(inner, s, slot, res);
+                            if let Some(rec) = ctx_recorder(this) {
+                                rec.cmds.push(RecCmd::BindCbSingle {
+                                    pc_slot: s,
+                                    stage: norm_stage as u8,
+                                    slot,
+                                    wrap: if base_addr.is_null() { RetainedChild::from_raw(res) } else { RetainedChild(ptr::null_mut()) },
+                                    pc: RetainedPc::from_raw(unwrap_pc_child(res)),
+                                });
+                            } else {
+                                v2_shadow_cb_one(
+                                    this,
+                                    s,
+                                    slot,
+                                    if base_addr.is_null() { res } else { ptr::null_mut() },
+                                    unwrap_pc_child(res),
+                                );
+                                bind_single_slot(inner, s, slot, res);
+                            }
                         }
                     }
                 }
@@ -2854,9 +4327,17 @@ unsafe extern "system" fn ctx_set_fast_resources_debug(
                 0x88 | 0x89 if stage == 5 => {
                     let pc_uav = unwrap_pc_child(res);
                     let init_cnt = u32::MAX;
-                    let f: unsafe extern "system" fn(*mut c_void, u32, u32, *const *mut c_void, *const u32) =
-                        std::mem::transmute(pc_slot(inner, 68));
-                    f(inner, slot, 1, &pc_uav, &init_cnt);
+                    if let Some(rec) = ctx_recorder(this) {
+                        rec.cmds.push(RecCmd::CSSetUavs {
+                            start: slot,
+                            uavs: vec![RetainedPc::from_raw(pc_uav)],
+                            init_counts: vec![init_cnt],
+                        });
+                    } else {
+                        let f: unsafe extern "system" fn(*mut c_void, u32, u32, *const *mut c_void, *const u32) =
+                            std::mem::transmute(pc_slot(inner, 68));
+                        f(inner, slot, 1, &pc_uav, &init_cnt);
+                    }
                 }
                 _ => {
                     static N: AtomicU32 = AtomicU32::new(0);
@@ -2945,12 +4426,17 @@ unsafe extern "system" fn ctx_set_fast_resources_from_batch_debug(
         return;
     }
     let inner = ctx_inner(this);
+    let v2 = (*(this as *const D3D11ContextXObj)).abi_v2 != 0;
     let total = size as usize;
     let mut off = 0usize;
+    let mut cb_binds = 0u32;
     let mut srv_binds = 0u32;
     let mut smp_binds = 0u32;
     while off + 4 <= total {
         let hdr = ptr::read_unaligned(p_batch.add(off) as *const u32);
+        if hdr == 0 {
+            break;
+        }
         let ce_off = hdr & 0xFFFF;
         let dwords = ((hdr >> 16) & 0x0FFF) + 1;
         let payload_bytes = (dwords as usize) * 4;
@@ -2977,7 +4463,64 @@ unsafe extern "system" fn ctx_set_fast_resources_from_batch_debug(
         };
         if stage <= 5 {
             let rel = ce_off - base;
-            if (0x0140..0x1140).contains(&rel) && payload_bytes >= 16 {
+            if rel < 0x0140 && payload_bytes >= 16 {
+                let base_slot = rel / 0x10;
+                let pc_cb_slot = match stage {
+                    0 => 7,  // VS
+                    1 => 62, // HS
+                    2 => 66, // DS
+                    3 => 22, // GS
+                    4 => 16, // PS
+                    _ => 71, // CS
+                };
+                let n_desc = (payload_bytes / 16).max(1);
+                for di in 0..n_desc {
+                    let p_desc = payload.add(di * 16);
+                    let magic = ptr::read_unaligned(p_desc as *const u64);
+                    let slot = base_slot + di as u32;
+                    if magic == DESC_CB_MAGIC {
+                        let cb_wrap = ptr::read_unaligned(p_desc.add(8) as *const u64) as *mut c_void;
+                        if v2 && (slot as usize) < 14 {
+                            (*(this as *mut D3D11ContextXV2Obj)).pending_cbs[stage as usize][slot as usize] =
+                                PendingPlaceCb::EMPTY;
+                        }
+                        if child_kind_of(cb_wrap) == Some(ChildKind::Resource) {
+                            let pc_cb = (*(cb_wrap as *const D3D11ChildObj)).inner;
+                            if let Some(rec) = ctx_recorder(this) {
+                                rec.cmds.push(RecCmd::BindCbSingle {
+                                    pc_slot: pc_cb_slot,
+                                    stage: stage as u8,
+                                    slot,
+                                    wrap: RetainedChild::from_raw(cb_wrap),
+                                    pc: RetainedPc::from_raw(pc_cb),
+                                });
+                            } else {
+                                sync_child_if_placement(inner, cb_wrap, ptr::null());
+                                v2_shadow_cb_one(this, pc_cb_slot, slot, cb_wrap, pc_cb);
+                                bind_raw_pc_slot(inner, pc_cb_slot, slot, pc_cb);
+                            }
+                            STAT_FAST_CB.fetch_add(1, Ordering::Relaxed);
+                            cb_binds += 1;
+                        }
+                    } else if magic == 0 {
+                        if v2 && (slot as usize) < 14 {
+                            (*(this as *mut D3D11ContextXV2Obj)).pending_cbs[stage as usize][slot as usize] =
+                                PendingPlaceCb::EMPTY;
+                        }
+                        if let Some(rec) = ctx_recorder(this) {
+                            rec.cmds.push(RecCmd::BindRawSingle {
+                                pc_slot: pc_cb_slot,
+                                slot,
+                                obj: RetainedPc(ptr::null_mut()),
+                            });
+                        } else {
+                            v2_shadow_cb_one(this, pc_cb_slot, slot, ptr::null_mut(), ptr::null_mut());
+                            bind_raw_pc_slot(inner, pc_cb_slot, slot, ptr::null_mut());
+                        }
+                        cb_binds += 1;
+                    }
+                }
+            } else if (0x0140..0x1140).contains(&rel) && payload_bytes >= 16 {
                 let base_slot = (rel - 0x0140) / 0x20;
                 let pc_srv_slot = match stage {
                     0 => 25, // VS
@@ -2994,10 +4537,37 @@ unsafe extern "system" fn ctx_set_fast_resources_from_batch_debug(
                     let slot = base_slot + di as u32;
                     if magic == DESC_SRV_MAGIC {
                         let pc_srv = ptr::read_unaligned(p_desc.add(8) as *const u64) as *mut c_void;
-                        bind_raw_pc_slot(inner, pc_srv_slot, slot, pc_srv);
+                        let aux_ptr = if payload_bytes >= di * 32 + 24 {
+                            ptr::read_unaligned(p_desc.add(16) as *const u64) as *mut c_void
+                        } else {
+                            ptr::null_mut()
+                        };
+                        if let Some(rec) = ctx_recorder(this) {
+                            rec.cmds.push(RecCmd::BindSrvSingle {
+                                pc_slot: pc_srv_slot,
+                                slot,
+                                wrap: RetainedChild::from_raw(aux_ptr),
+                                pc: RetainedPc::from_raw(pc_srv),
+                            });
+                        } else {
+                            if !aux_ptr.is_null() {
+                                sync_child_if_placement(inner, aux_ptr, ptr::null());
+                            }
+                            v2_shadow_srv_one(this, pc_srv_slot, slot, pc_srv);
+                            bind_raw_pc_slot(inner, pc_srv_slot, slot, pc_srv);
+                        }
                         srv_binds += 1;
                     } else if magic == 0 {
-                        bind_raw_pc_slot(inner, pc_srv_slot, slot, ptr::null_mut());
+                        if let Some(rec) = ctx_recorder(this) {
+                            rec.cmds.push(RecCmd::BindRawSingle {
+                                pc_slot: pc_srv_slot,
+                                slot,
+                                obj: RetainedPc(ptr::null_mut()),
+                            });
+                        } else {
+                            v2_shadow_srv_one(this, pc_srv_slot, slot, ptr::null_mut());
+                            bind_raw_pc_slot(inner, pc_srv_slot, slot, ptr::null_mut());
+                        }
                         srv_binds += 1;
                     }
                 }
@@ -3018,13 +4588,31 @@ unsafe extern "system" fn ctx_set_fast_resources_from_batch_debug(
                     let slot = base_slot + di as u32;
                     if magic == DESC_SMP_MAGIC {
                         let pc_smp = ptr::read_unaligned(p_desc.add(8) as *const u64) as *mut c_void;
-                        bind_raw_pc_slot(inner, pc_smp_slot, slot, pc_smp);
+                        if let Some(rec) = ctx_recorder(this) {
+                            rec.cmds.push(RecCmd::BindRawSingle {
+                                pc_slot: pc_smp_slot,
+                                slot,
+                                obj: RetainedPc::from_raw(pc_smp),
+                            });
+                        } else {
+                            bind_raw_pc_slot(inner, pc_smp_slot, slot, pc_smp);
+                        }
                         smp_binds += 1;
                     } else if magic == 0 {
-                        bind_raw_pc_slot(inner, pc_smp_slot, slot, ptr::null_mut());
+                        if let Some(rec) = ctx_recorder(this) {
+                            rec.cmds.push(RecCmd::BindRawSingle {
+                                pc_slot: pc_smp_slot,
+                                slot,
+                                obj: RetainedPc(ptr::null_mut()),
+                            });
+                        } else {
+                            bind_raw_pc_slot(inner, pc_smp_slot, slot, ptr::null_mut());
+                        }
                         smp_binds += 1;
                     }
                 }
+            } else if payload_bytes <= 4 {
+                // Benign 1-dword CE NOP / padding packet.
             } else {
                 static UNK_N: AtomicU32 = AtomicU32::new(0);
                 if UNK_N.fetch_add(1, Ordering::Relaxed) < 8 {
@@ -3032,6 +4620,13 @@ unsafe extern "system" fn ctx_set_fast_resources_from_batch_debug(
                         "d3d11x: ResourceBatch unhandled stage={stage} ce_off={ce_off:#x} rel={rel:#x} bytes={payload_bytes}"
                     );
                 }
+            }
+        } else {
+            static IA_UNK_N: AtomicU32 = AtomicU32::new(0);
+            if IA_UNK_N.fetch_add(1, Ordering::Relaxed) < 8 {
+                crate::xlog_info!(
+                    "d3d11x: ResourceBatch unhandled stage={stage} ce_off={ce_off:#x} bytes={payload_bytes}"
+                );
             }
         }
         off += 4 + payload_bytes;
@@ -3041,7 +4636,7 @@ unsafe extern "system" fn ctx_set_fast_resources_from_batch_debug(
     let bn = BATCH_N.fetch_add(1, Ordering::Relaxed);
     if bn < 6 {
         crate::xlog_info!(
-            "d3d11x: SetFastResourcesFromBatch_Debug(#{bn}, size={size} -> srvs={srv_binds}, smps={smp_binds})"
+            "d3d11x: SetFastResourcesFromBatch_Debug(#{bn}, size={size} -> cbs={cb_binds}, srvs={srv_binds}, smps={smp_binds})"
         );
     }
 }
@@ -3068,6 +4663,18 @@ unsafe extern "system" fn ctx_fill_mem_u32(_this: *mut c_void, dst: *mut u32, sz
     }
 }
 unsafe extern "system" fn ctx_clear_rtv_x(this: *mut c_void, rtv: *mut c_void, _flags: u32, rgba: *const f32) {
+    if let Some(rec) = ctx_recorder(this) {
+        let c = if !rgba.is_null() {
+            [*rgba, *rgba.add(1), *rgba.add(2), *rgba.add(3)]
+        } else {
+            [0.0; 4]
+        };
+        rec.cmds.push(RecCmd::ClearRtv {
+            rtv: RetainedPc::from_raw(unwrap_pc_child(rtv)),
+            rgba: c,
+        });
+        return;
+    }
     let inner = ctx_inner(this);
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *const f32) =
         std::mem::transmute(pc_slot(inner, 50));
@@ -3076,58 +4683,86 @@ unsafe extern "system" fn ctx_clear_rtv_x(this: *mut c_void, rtv: *mut c_void, _
 
 // Xbox One shader/draw adaptations (shared between ABI v1 and ABI v2):
 unsafe extern "system" fn ctx_ps_set_shader(this: *mut c_void, ps: *mut c_void) {
-    let inner = ctx_inner(this);
     v2_record_shader_cb_sizes(this, 4, ps);
     if !ps.is_null() {
         STAT_PS.fetch_add(1, Ordering::Relaxed);
     }
+    if let Some(rec) = ctx_recorder(this) {
+        rec.cmds.push(RecCmd::SetShader { pc_slot: 9, obj: RetainedPc::from_raw(unwrap_pc_child(ps)) });
+        return;
+    }
+    let inner = ctx_inner(this);
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *const *mut c_void, u32) =
         std::mem::transmute(pc_slot(inner, 9));
     f(inner, unwrap_pc_child(ps), ptr::null(), 0);
 }
 unsafe extern "system" fn ctx_vs_set_shader(this: *mut c_void, vs: *mut c_void) {
-    let inner = ctx_inner(this);
     v2_record_shader_cb_sizes(this, 0, vs);
     if !vs.is_null() {
         STAT_VS.fetch_add(1, Ordering::Relaxed);
     }
+    if let Some(rec) = ctx_recorder(this) {
+        rec.cmds.push(RecCmd::SetShader { pc_slot: 11, obj: RetainedPc::from_raw(unwrap_pc_child(vs)) });
+        return;
+    }
+    let inner = ctx_inner(this);
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *const *mut c_void, u32) =
         std::mem::transmute(pc_slot(inner, 11));
     f(inner, unwrap_pc_child(vs), ptr::null(), 0);
 }
 unsafe extern "system" fn ctx_ia_set_input_layout(this: *mut c_void, il: *mut c_void) {
-    let inner = ctx_inner(this);
     if !il.is_null() {
         STAT_IL.fetch_add(1, Ordering::Relaxed);
     }
+    if let Some(rec) = ctx_recorder(this) {
+        rec.cmds.push(RecCmd::IASetInputLayout(RetainedPc::from_raw(unwrap_pc_child(il))));
+        return;
+    }
+    let inner = ctx_inner(this);
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void) =
         std::mem::transmute(pc_slot(inner, 17));
     f(inner, unwrap_pc_child(il));
 }
 unsafe extern "system" fn ctx_gs_set_shader(this: *mut c_void, gs: *mut c_void) {
-    let inner = ctx_inner(this);
     v2_record_shader_cb_sizes(this, 3, gs);
+    if let Some(rec) = ctx_recorder(this) {
+        rec.cmds.push(RecCmd::SetShader { pc_slot: 23, obj: RetainedPc::from_raw(unwrap_pc_child(gs)) });
+        return;
+    }
+    let inner = ctx_inner(this);
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *const *mut c_void, u32) =
         std::mem::transmute(pc_slot(inner, 23));
     f(inner, unwrap_pc_child(gs), ptr::null(), 0);
 }
 unsafe extern "system" fn ctx_hs_set_shader(this: *mut c_void, hs: *mut c_void) {
-    let inner = ctx_inner(this);
     v2_record_shader_cb_sizes(this, 1, hs);
+    if let Some(rec) = ctx_recorder(this) {
+        rec.cmds.push(RecCmd::SetShader { pc_slot: 60, obj: RetainedPc::from_raw(unwrap_pc_child(hs)) });
+        return;
+    }
+    let inner = ctx_inner(this);
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *const *mut c_void, u32) =
         std::mem::transmute(pc_slot(inner, 60));
     f(inner, unwrap_pc_child(hs), ptr::null(), 0);
 }
 unsafe extern "system" fn ctx_ds_set_shader(this: *mut c_void, ds: *mut c_void) {
-    let inner = ctx_inner(this);
     v2_record_shader_cb_sizes(this, 2, ds);
+    if let Some(rec) = ctx_recorder(this) {
+        rec.cmds.push(RecCmd::SetShader { pc_slot: 64, obj: RetainedPc::from_raw(unwrap_pc_child(ds)) });
+        return;
+    }
+    let inner = ctx_inner(this);
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *const *mut c_void, u32) =
         std::mem::transmute(pc_slot(inner, 64));
     f(inner, unwrap_pc_child(ds), ptr::null(), 0);
 }
 unsafe extern "system" fn ctx_cs_set_shader(this: *mut c_void, cs: *mut c_void) {
-    let inner = ctx_inner(this);
     v2_record_shader_cb_sizes(this, 5, cs);
+    if let Some(rec) = ctx_recorder(this) {
+        rec.cmds.push(RecCmd::SetShader { pc_slot: 69, obj: RetainedPc::from_raw(unwrap_pc_child(cs)) });
+        return;
+    }
+    let inner = ctx_inner(this);
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *const *mut c_void, u32) =
         std::mem::transmute(pc_slot(inner, 69));
     f(inner, unwrap_pc_child(cs), ptr::null(), 0);
@@ -3260,7 +4895,7 @@ unsafe fn dump_pc_draw_state(this: *mut c_void, draw_n: u64, count: u32, start: 
     let get_dss: unsafe extern "system" fn(*mut c_void, *mut *mut c_void, *mut u32) =
         std::mem::transmute(pc_slot(inner, 92));
     get_dss(inner, &mut dss, &mut sref);
-    let mut dss_words = [0u32; 4];
+    let mut dss_words = [0u32; 16];
     if !dss.is_null() {
         let gd: unsafe extern "system" fn(*mut c_void, *mut u32) = std::mem::transmute(pc_slot(dss, 7));
         gd(dss, dss_words.as_mut_ptr());
@@ -3317,11 +4952,15 @@ unsafe extern "system" fn ctx_draw_indexed(this: *mut c_void, start_and_count: u
     v2_flush_pending_cbs(this);
     ctx_sync_pending_indexed(this, count, start, base_vertex, 0);
     ctx_flush_dirty_placement_buffers(this);
-    let inner = ctx_inner(this);
     let n = STAT_DRAW_IDX.fetch_add(1, Ordering::Relaxed);
     if n < 5 {
         crate::xlog_info!("d3d11x: DrawIndexed(#{n}, count={count}, start={start}, base={base_vertex})");
     }
+    if let Some(rec) = ctx_recorder(this) {
+        rec.cmds.push(RecCmd::DrawIndexed { count, start, base_vertex });
+        return;
+    }
+    let inner = ctx_inner(this);
     if d3d11_dump_enabled() && matches!(n, 0 | 1 | 3 | 10 | 100 | 500) {
         dump_pc_draw_state(this, n, count, start, base_vertex);
     }
@@ -3333,11 +4972,15 @@ unsafe extern "system" fn ctx_draw(this: *mut c_void, vertex_count: u32, start_v
     v2_flush_pending_cbs(this);
     ctx_sync_pending_non_indexed(this, vertex_count, start_vertex, 0);
     ctx_flush_dirty_placement_buffers(this);
-    let inner = ctx_inner(this);
     let n = STAT_DRAW.fetch_add(1, Ordering::Relaxed);
     if n < 5 {
         crate::xlog_info!("d3d11x: Draw(#{n}, verts={vertex_count}, start={start_vertex})");
     }
+    if let Some(rec) = ctx_recorder(this) {
+        rec.cmds.push(RecCmd::Draw { count: vertex_count, start: start_vertex });
+        return;
+    }
+    let inner = ctx_inner(this);
     let f: unsafe extern "system" fn(*mut c_void, u32, u32) = std::mem::transmute(pc_slot(inner, 13));
     f(inner, vertex_count, start_vertex);
 }
@@ -3357,6 +5000,56 @@ unsafe extern "system" fn ctx_map(
             crate::xlog_warn!("d3d11x: Map(res=NULL, sub={subresource}, type={map_type}) -> E_INVALIDARG");
         }
         return E_INVALIDARG;
+    }
+    if let Some(rec) = ctx_recorder(this) {
+        if mapped.is_null() {
+            return E_POINTER;
+        }
+        let mut dim: u32 = 0;
+        let get_type: unsafe extern "system" fn(*mut c_void, *mut u32) =
+            std::mem::transmute(pc_slot(pc_res, 7));
+        get_type(pc_res, &mut dim);
+        let (size, row_pitch, depth_pitch, is_tex2d) = if dim == 1 {
+            let mut desc: D3D11_BUFFER_DESC = std::mem::zeroed();
+            let get_desc: unsafe extern "system" fn(*mut c_void, *mut D3D11_BUFFER_DESC) =
+                std::mem::transmute(pc_slot(pc_res, 10));
+            get_desc(pc_res, &mut desc);
+            let sz = (desc.ByteWidth as usize).max(16);
+            (sz, desc.ByteWidth, desc.ByteWidth, false)
+        } else if dim == 3 {
+            let mut desc: D3D11_TEXTURE2D_DESC = std::mem::zeroed();
+            let get_desc: unsafe extern "system" fn(*mut c_void, *mut D3D11_TEXTURE2D_DESC) =
+                std::mem::transmute(pc_slot(pc_res, 10));
+            get_desc(pc_res, &mut desc);
+            let mips = desc.MipLevels.max(1);
+            let mip = subresource % mips;
+            let mw = (desc.Width >> mip).max(1) as usize;
+            let mh = (desc.Height >> mip).max(1) as usize;
+            let (elem_log2, blk) = crate::hle::xg::element(desc.Format.0 as u32).unwrap_or((2, 1));
+            let bpe = 1usize << elem_log2;
+            let blk = (blk as usize).max(1);
+            let rp = ((mw + blk - 1) / blk) * bpe;
+            let rows = (mh + blk - 1) / blk;
+            let sz = (rp * rows).max(16);
+            (sz, rp as u32, sz as u32, true)
+        } else {
+            (65536, 65536, 65536, false)
+        };
+        let mut data = vec![0u8; size];
+        let out = &mut *(mapped as *mut D3D11MappedSubresourceRaw);
+        out.p_data = data.as_mut_ptr();
+        out.row_pitch = row_pitch;
+        out.depth_pitch = depth_pitch;
+        rec.active_maps.push(ActiveDeferredMap {
+            pc_res,
+            subresource,
+            map_type,
+            row_pitch,
+            is_tex2d,
+            data,
+        });
+        STAT_MAP_OK.fetch_add(1, Ordering::Relaxed);
+        return S_OK;
     }
     let inner = ctx_inner(this);
     let pc_flags = map_flags & 0x0010_0000; // only D3D11_MAP_FLAG_DO_NOT_WAIT is valid on PC
@@ -3379,10 +5072,29 @@ unsafe extern "system" fn ctx_unmap(this: *mut c_void, res: *mut c_void, subreso
     if pc_res.is_null() {
         return;
     }
-    let inner = ctx_inner(this);
     STAT_UNMAP.fetch_add(1, Ordering::Relaxed);
+    if let Some(rec) = ctx_recorder(this) {
+        if let Some(pos) = rec
+            .active_maps
+            .iter()
+            .rposition(|m| m.pc_res == pc_res && m.subresource == subresource)
+        {
+            let m = rec.active_maps.swap_remove(pos);
+            rec.cmds.push(RecCmd::UploadMap {
+                pc_res: RetainedPc::from_raw(m.pc_res),
+                subresource: m.subresource,
+                map_type: m.map_type,
+                data: m.data,
+                row_pitch: m.row_pitch,
+                is_tex2d: m.is_tex2d,
+            });
+        }
+        return;
+    }
+    let inner = ctx_inner(this);
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) =
         std::mem::transmute(pc_slot(inner, 15));
+    placement_cache::invalidate(pc_res);
     f(inner, pc_res, subresource);
 }
 unsafe extern "system" fn ctx_draw_indexed_instanced_v1(
@@ -3393,13 +5105,23 @@ unsafe extern "system" fn ctx_draw_indexed_instanced_v1(
     base_vertex: i32,
     start_instance: u32,
 ) {
-    let inner = ctx_inner(this);
     let n = STAT_DRAW_IDX_INST.fetch_add(1, Ordering::Relaxed);
     if n < 5 {
         crate::xlog_info!(
             "d3d11x: DrawIndexedInstanced_v1(#{n}, idx={index_count}, inst={instance_count}, startIdx={start_index}, baseVtx={base_vertex}, startInst={start_instance})"
         );
     }
+    if let Some(rec) = ctx_recorder(this) {
+        rec.cmds.push(RecCmd::DrawIndexedInstanced {
+            idx_count: index_count,
+            inst_count: instance_count,
+            start_idx: start_index,
+            base_vtx: base_vertex,
+            start_inst: start_instance,
+        });
+        return;
+    }
+    let inner = ctx_inner(this);
     let f: unsafe extern "system" fn(*mut c_void, u32, u32, u32, i32, u32) =
         std::mem::transmute(pc_slot(inner, 20));
     f(inner, index_count, instance_count, start_index, base_vertex, start_instance);
@@ -3422,13 +5144,23 @@ unsafe extern "system" fn ctx_draw_indexed_instanced_v2(
     v2_flush_pending_cbs(this);
     ctx_sync_pending_indexed(this, index_count, start_index, base_vertex, instance_count.saturating_add(start_instance));
     ctx_flush_dirty_placement_buffers(this);
-    let inner = ctx_inner(this);
     let n = STAT_DRAW_IDX_INST.fetch_add(1, Ordering::Relaxed);
     if n < 5 {
         crate::xlog_info!(
             "d3d11x: DrawIndexedInstanced(#{n}, idx={index_count}, inst={instance_count}, startIdx={start_index}, baseVtx={base_vertex}, startInst={start_instance})"
         );
     }
+    if let Some(rec) = ctx_recorder(this) {
+        rec.cmds.push(RecCmd::DrawIndexedInstanced {
+            idx_count: index_count,
+            inst_count: instance_count,
+            start_idx: start_index,
+            base_vtx: base_vertex,
+            start_inst: start_instance,
+        });
+        return;
+    }
+    let inner = ctx_inner(this);
     let f: unsafe extern "system" fn(*mut c_void, u32, u32, u32, i32, u32) =
         std::mem::transmute(pc_slot(inner, 20));
     f(inner, index_count, instance_count, start_index, base_vertex, start_instance);
@@ -3440,6 +5172,15 @@ unsafe extern "system" fn ctx_draw_instanced(this: *mut c_void, v_count: u32, st
     v2_flush_pending_cbs(this);
     ctx_sync_pending_non_indexed(this, v_count, start_v, inst_count.saturating_add(start_i));
     ctx_flush_dirty_placement_buffers(this);
+    if let Some(rec) = ctx_recorder(this) {
+        rec.cmds.push(RecCmd::DrawInstanced {
+            vtx_count: v_count,
+            inst_count,
+            start_vtx: start_v,
+            start_inst: start_i,
+        });
+        return;
+    }
     let inner = ctx_inner(this);
     let f: unsafe extern "system" fn(*mut c_void, u32, u32, u32, u32) =
         std::mem::transmute(pc_slot(inner, 21));
@@ -3450,6 +5191,10 @@ unsafe extern "system" fn ctx_draw_auto(this: *mut c_void) {
     v2_flush_pending_cbs(this);
     ctx_sync_pending_indirect(this);
     ctx_flush_dirty_placement_buffers(this);
+    if let Some(rec) = ctx_recorder(this) {
+        rec.cmds.push(RecCmd::DrawAuto);
+        return;
+    }
     let inner = ctx_inner(this);
     let f: unsafe extern "system" fn(*mut c_void) = std::mem::transmute(pc_slot(inner, 38));
     f(inner);
@@ -3459,6 +5204,13 @@ unsafe extern "system" fn ctx_draw_indexed_instanced_indirect(this: *mut c_void,
     v2_flush_pending_cbs(this);
     ctx_sync_pending_indirect(this);
     ctx_flush_dirty_placement_buffers(this);
+    if let Some(rec) = ctx_recorder(this) {
+        rec.cmds.push(RecCmd::DrawIndexedInstancedIndirect {
+            buf: RetainedPc::from_raw(unwrap_pc_child(buf)),
+            offset: aligned_off,
+        });
+        return;
+    }
     let inner = ctx_inner(this);
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) = std::mem::transmute(pc_slot(inner, 39));
     f(inner, unwrap_pc_child(buf), aligned_off);
@@ -3468,19 +5220,37 @@ unsafe extern "system" fn ctx_draw_instanced_indirect(this: *mut c_void, buf: *m
     v2_flush_pending_cbs(this);
     ctx_sync_pending_indirect(this);
     ctx_flush_dirty_placement_buffers(this);
+    if let Some(rec) = ctx_recorder(this) {
+        rec.cmds.push(RecCmd::DrawInstancedIndirect {
+            buf: RetainedPc::from_raw(unwrap_pc_child(buf)),
+            offset: aligned_off,
+        });
+        return;
+    }
     let inner = ctx_inner(this);
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) = std::mem::transmute(pc_slot(inner, 40));
     f(inner, unwrap_pc_child(buf), aligned_off);
 }
 unsafe extern "system" fn ctx_dispatch(this: *mut c_void, x: u32, y: u32, z: u32) {
     v2_flush_pending_cbs(this);
+    if let Some(rec) = ctx_recorder(this) {
+        rec.cmds.push(RecCmd::Dispatch { x, y, z });
+        return;
+    }
     let inner = ctx_inner(this);
-    let f: unsafe extern "system" fn(*mut c_void, u32, u32, u32) = std::mem::transmute(pc_slot(inner, 41));
-    f(inner, x, y, z);
+    htile::dispatch(this, inner, x, y, z);
 }
 unsafe extern "system" fn ctx_dispatch_indirect(this: *mut c_void, buf: *mut c_void, aligned_off: u32) {
     v2_flush_pending_cbs(this);
+    if let Some(rec) = ctx_recorder(this) {
+        rec.cmds.push(RecCmd::DispatchIndirect {
+            buf: RetainedPc::from_raw(unwrap_pc_child(buf)),
+            offset: aligned_off,
+        });
+        return;
+    }
     let inner = ctx_inner(this);
+    htile::discard_pending(this);
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) = std::mem::transmute(pc_slot(inner, 42));
     f(inner, unwrap_pc_child(buf), aligned_off);
 }
@@ -3493,21 +5263,50 @@ unsafe extern "system" fn ctx_ia_set_vertex_buffers(
     offsets: *const u32,
 ) {
     let inner = ctx_inner(this);
-    if (*(this as *const D3D11ContextXObj)).abi_v2 != 0 && !pp_vbs.is_null() {
+    let is_def = ctx_recorder(this).is_some();
+    if !pp_vbs.is_null() {
+        let is_v2 = (*(this as *const D3D11ContextXObj)).abi_v2 != 0;
         for i in 0..(num as usize).min(16) {
-            let slot = start.saturating_add(i as u32);
-            if slot < 16 {
-                let vb = *pp_vbs.add(i);
-                let stride = if !strides.is_null() { *strides.add(i) } else { 0 };
-                let (va, bw) = if child_kind_of(vb) == Some(ChildKind::Resource) {
-                    let c = &*(vb as *const D3D11ChildObj);
-                    (c.placement_va as *const c_void, c.placement_size)
-                } else {
-                    (ptr::null(), 0)
-                };
-                track_bound_vb(this, slot, vb, va, bw, stride, false);
+            let vb = *pp_vbs.add(i);
+            if !is_def {
+                sync_child_if_placement(inner, vb, ptr::null());
+            }
+            if is_v2 {
+                let slot = start.saturating_add(i as u32);
+                if slot < 16 {
+                    let stride = if !strides.is_null() { *strides.add(i) } else { 0 };
+                    let (va, bw) = if child_kind_of(vb) == Some(ChildKind::Resource) {
+                        let c = &*(vb as *const D3D11ChildObj);
+                        (c.placement_va as *const c_void, c.placement_size)
+                    } else {
+                        (ptr::null(), 0)
+                    };
+                    track_bound_vb(this, slot, vb, va, bw, stride, false);
+                }
             }
         }
+    }
+    if let Some(rec) = ctx_recorder(this) {
+        let n = (num as usize).min(16);
+        let mut wraps = Vec::with_capacity(n);
+        let mut pcs = Vec::with_capacity(n);
+        let mut st = Vec::with_capacity(n);
+        let mut off = Vec::with_capacity(n);
+        for i in 0..n {
+            let vb = if !pp_vbs.is_null() { *pp_vbs.add(i) } else { ptr::null_mut() };
+            wraps.push(RetainedChild::from_raw(vb));
+            pcs.push(RetainedPc::from_raw(unwrap_pc_child(vb)));
+            st.push(if !strides.is_null() { *strides.add(i) } else { 0 });
+            off.push(if !offsets.is_null() { *offsets.add(i) } else { 0 });
+        }
+        rec.cmds.push(RecCmd::IASetVertexBuffers {
+            start,
+            wraps,
+            pcs,
+            strides: st,
+            offsets: off,
+        });
+        return;
     }
     let mut buf = [ptr::null_mut(); 128];
     let pc_arr = unwrap_pc_array(pp_vbs, num as usize, &mut buf);
@@ -3515,7 +5314,7 @@ unsafe extern "system" fn ctx_ia_set_vertex_buffers(
         std::mem::transmute(pc_slot(inner, 18));
     f(inner, start, num, pc_arr, strides, offsets);
 }
-unsafe fn bind_index_buffer_inner(inner: *mut c_void, buf: *mut c_void, fmt: u32, offset: u32) {
+unsafe fn bind_index_buffer_inner(this: *mut c_void, buf: *mut c_void, fmt: u32, offset: u32) {
     let pc_fmt = match fmt {
         0 => 57, // DXGI_FORMAT_R16_UINT
         1 => 42, // DXGI_FORMAT_R32_UINT
@@ -3525,26 +5324,45 @@ unsafe fn bind_index_buffer_inner(inner: *mut c_void, buf: *mut c_void, fmt: u32
     if N.fetch_add(1, Ordering::Relaxed) < 3 {
         crate::xlog_info!("d3d11x: IASetIndexBuffer(fmt={fmt} -> pc_fmt={pc_fmt}, off={offset})");
     }
+    if let Some(rec) = ctx_recorder(this) {
+        rec.cmds.push(RecCmd::IASetIndexBuffer {
+            wrap: RetainedChild::from_raw(buf),
+            pc_buf: RetainedPc::from_raw(unwrap_pc_child(buf)),
+            pc_fmt,
+            offset,
+        });
+        return;
+    }
+    let inner = ctx_inner(this);
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32) =
         std::mem::transmute(pc_slot(inner, 19));
     f(inner, unwrap_pc_child(buf), pc_fmt, offset);
 }
 unsafe extern "system" fn ctx_ia_set_index_buffer(this: *mut c_void, buf: *mut c_void, fmt: u32, offset: u32) {
     let inner = ctx_inner(this);
+    let is_def = ctx_recorder(this).is_some();
     let (va, bw) = if !buf.is_null() {
         let va = if child_kind_of(buf) == Some(ChildKind::Resource) {
             (*(buf as *const D3D11ChildObj)).placement_va as *const c_void
         } else {
             ptr::null()
         };
-        let bw = sync_placement_buffer(inner, buf, ptr::null(), usize::MAX);
+        let bw = if is_def {
+            if child_kind_of(buf) == Some(ChildKind::Resource) {
+                (*(buf as *const D3D11ChildObj)).placement_size
+            } else {
+                0
+            }
+        } else {
+            sync_placement_buffer(inner, buf, ptr::null(), usize::MAX)
+        };
         (va, bw)
     } else {
         (ptr::null(), 0)
     };
     let idx_bytes = if fmt == 1 || fmt == 42 { 4 } else { 2 };
     track_bound_ib(this, buf, va, bw, idx_bytes, false);
-    bind_index_buffer_inner(inner, buf, fmt, offset);
+    bind_index_buffer_inner(this, buf, fmt, offset);
 }
 unsafe extern "system" fn ctx_ia_set_index_buffer_v2(this: *mut c_void, arg1: usize, arg2: usize, offset: u32) {
     // ABI v2+ (6.2.13348): IASetIndexBuffer(HardwareIndexFormat, pIndexBuffer, Offset)
@@ -3557,8 +5375,19 @@ unsafe extern "system" fn ctx_ia_set_index_buffer_v2(this: *mut c_void, arg1: us
     ctx_ia_set_index_buffer(this, buf, fmt, offset);
 }
 unsafe extern "system" fn ctx_clear_state(this: *mut c_void) {
-    let inner = ctx_inner(this);
     ctx_reset_v2_tracked_state(this);
+    if let Some(rec) = ctx_recorder(this) {
+        rec.suppressed_dummy_om = false;
+        // On Xbox One D3D11.X, ClearState on a deferred context resets its local tracking
+        // without emitting a ClearState that would wipe the immediate context on ExecuteCommandList.
+        return;
+    }
+    let inner = ctx_inner(this);
+    if (*(this as *const D3D11ContextXObj)).abi_v2 == 1 {
+        (*(this as *mut D3D11ContextXV2Obj)).htile = htile::State::default();
+    }
+    v2_clear_srv_shadow(this);
+    v2_clear_cb_shadow(this);
     let f: unsafe extern "system" fn(*mut c_void) = std::mem::transmute(pc_slot(inner, 110));
     f(inner);
 }
@@ -3569,8 +5398,20 @@ unsafe extern "system" fn ctx_finish_command_list(
     pp_cmd_list: *mut *mut c_void,
 ) -> HRESULT {
     STAT_FINISH_CL.fetch_add(1, Ordering::Relaxed);
-    let inner = ctx_inner(this);
     let dev = (*(this as *const D3D11ContextXObj)).dev_wrapper;
+    if let Some(rec) = ctx_recorder(this) {
+        let cmds = std::mem::take(&mut rec.cmds);
+        rec.active_maps.clear();
+        if restore_state == 0 {
+            rec.suppressed_dummy_om = false;
+            ctx_reset_v2_tracked_state(this);
+        }
+        if !pp_cmd_list.is_null() {
+            *pp_cmd_list = wrap_recorded_cmd_list(cmds, dev);
+        }
+        return S_OK;
+    }
+    let inner = ctx_inner(this);
     let f: unsafe extern "system" fn(*mut c_void, i32, *mut *mut c_void) -> HRESULT =
         std::mem::transmute(pc_slot(inner, 114));
     let mut pc_cl: *mut c_void = ptr::null_mut();
@@ -3622,6 +5463,55 @@ unsafe fn resolve_om_dsv(num: u32, pp_rtvs: *const *mut c_void, dsv: *mut c_void
     pc_dsv
 }
 
+/// Detects Xbox One D3D11.X deferred-context `1x1` format-placeholder render target bindings.
+///
+/// On Xbox One D3D11.X, command lists intended to inherit the immediate context's active render
+/// targets often bind `1x1` dummy RTV/DSV views solely to inform the Xbox runtime of output-merger
+/// pixel/depth formats during deferred recording (relying on Xbox-specific state inheritance flags
+/// on `ExecuteCommandList` so the placeholder never overwrites the immediate context's real target).
+///
+/// Unlike genuine `1x1` GPU reduction targets (e.g., HDR luminance/auto-exposure targets which have
+/// `dsv == NULL` and shader-readable bind flags `SRV (0x8)` / `UAV (0x80)`), format placeholders
+/// either include a `1x1` DSV or bind write-only `1x1` RTVs (`(BindFlags & 0x88) == 0`).
+unsafe fn is_deferred_placeholder_om(num: u32, pp_rtvs: *const *mut c_void, dsv: *mut c_void) -> bool {
+    let n = if num == u32::MAX || pp_rtvs.is_null() { 0 } else { (num as usize).min(8) };
+    let mut rtv_count = 0usize;
+    let mut all_rtvs_write_only = true;
+    for i in 0..n {
+        let rtv = *pp_rtvs.add(i);
+        if rtv.is_null() {
+            continue;
+        }
+        if child_kind_of(rtv) != Some(ChildKind::View) {
+            return false;
+        }
+        let r = &*(rtv as *const D3D11ChildObj);
+        if r.view_w != 1 || r.view_h != 1 {
+            return false;
+        }
+        if (r.view_bind & 0x88) != 0 {
+            all_rtvs_write_only = false;
+        }
+        rtv_count += 1;
+    }
+    let has_dsv = if !dsv.is_null() {
+        if child_kind_of(dsv) != Some(ChildKind::View) {
+            return false;
+        }
+        let d = &*(dsv as *const D3D11ChildObj);
+        if d.view_w != 1 || d.view_h != 1 {
+            return false;
+        }
+        true
+    } else {
+        false
+    };
+    if rtv_count == 0 && !has_dsv {
+        return false;
+    }
+    has_dsv || all_rtvs_write_only
+}
+
 // Overlay passes save and restore the guest views while recording. The PC
 // context can only report its own bindings and cannot return the original
 // wrappers. Keep the guest references until the next bind or state reset.
@@ -3655,12 +5545,32 @@ unsafe extern "system" fn ctx_om_set_render_targets(
     pp_rtvs: *const *mut c_void,
     dsv: *mut c_void,
 ) {
-    let inner = ctx_inner(this);
     STAT_OM_RT.fetch_add(1, Ordering::Relaxed);
     record_deferred_targets(this, num, pp_rtvs, dsv);
+    let pc_dsv = resolve_om_dsv(num, pp_rtvs, dsv);
+    if let Some(rec) = ctx_recorder(this) {
+        if is_deferred_placeholder_om(num, pp_rtvs, dsv) {
+            rec.suppressed_dummy_om = true;
+            return;
+        }
+        rec.suppressed_dummy_om = false;
+        let n = (num as usize).min(8);
+        let mut rtvs = Vec::with_capacity(n);
+        if !pp_rtvs.is_null() {
+            for i in 0..n {
+                rtvs.push(RetainedPc::from_raw(unwrap_pc_child(*pp_rtvs.add(i))));
+            }
+        }
+        rec.cmds.push(RecCmd::OMSetRenderTargets {
+            rtvs,
+            dsv: RetainedPc::from_raw(pc_dsv),
+        });
+        return;
+    }
+    let inner = ctx_inner(this);
     let mut buf = [ptr::null_mut(); 128];
     let pc_rtvs = unwrap_pc_array(pp_rtvs, num as usize, &mut buf);
-    let pc_dsv = resolve_om_dsv(num, pp_rtvs, dsv);
+    htile::targets(this, inner, num as usize, pc_rtvs, pc_dsv);
     let f: unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void, *mut c_void) =
         std::mem::transmute(pc_slot(inner, 33));
     f(inner, num, pc_rtvs, pc_dsv);
@@ -3706,12 +5616,24 @@ unsafe extern "system" fn ctx_om_get_render_targets(
     }
 }
 unsafe extern "system" fn ctx_clear_rtv(this: *mut c_void, rtv: *mut c_void, rgba: *const f32) {
-    let inner = ctx_inner(this);
     let n = STAT_CLEAR_RTV.fetch_add(1, Ordering::Relaxed);
     if d3d11_dump_enabled() && n < 10 && !rgba.is_null() {
         let c = [*rgba, *rgba.add(1), *rgba.add(2), *rgba.add(3)];
         crate::xlog_info!("d3d11x: DUMP ClearRTV(#{n}, rtv={:#x}, rgba={c:?})", rtv as usize);
     }
+    if let Some(rec) = ctx_recorder(this) {
+        let c = if !rgba.is_null() {
+            [*rgba, *rgba.add(1), *rgba.add(2), *rgba.add(3)]
+        } else {
+            [0.0; 4]
+        };
+        rec.cmds.push(RecCmd::ClearRtv {
+            rtv: RetainedPc::from_raw(unwrap_pc_child(rtv)),
+            rgba: c,
+        });
+        return;
+    }
+    let inner = ctx_inner(this);
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *const f32) =
         std::mem::transmute(pc_slot(inner, 50));
     f(inner, unwrap_pc_child(rtv), rgba);
@@ -3726,13 +5648,51 @@ unsafe extern "system" fn ctx_om_set_rt_uav(
     pp_uavs: *const *mut c_void,
     init_counts: *const u32,
 ) {
+    let keep_rtvs = num_rtvs == D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL;
+    let keep_uavs = num_uavs == D3D11_KEEP_UNORDERED_ACCESS_VIEWS;
+    // Ignore the corresponding arguments before unwrapping or retaining any views.
+    let (pp_rtvs, dsv) = if keep_rtvs { (ptr::null(), ptr::null_mut()) } else { (pp_rtvs, dsv) };
+    let (pp_uavs, init_counts) = if keep_uavs { (ptr::null(), ptr::null()) } else { (pp_uavs, init_counts) };
     record_deferred_targets(this, num_rtvs, pp_rtvs, dsv);
+    let pc_dsv = resolve_om_dsv(num_rtvs, pp_rtvs, dsv);
+    if let Some(rec) = ctx_recorder(this) {
+        let nu = if pp_uavs.is_null() { 0 } else { (num_uavs as usize).min(8) };
+        if !keep_rtvs {
+            rec.suppressed_dummy_om = nu == 0 && is_deferred_placeholder_om(num_rtvs, pp_rtvs, dsv);
+            if rec.suppressed_dummy_om {
+                return;
+            }
+        }
+        let nr = if pp_rtvs.is_null() { 0 } else { (num_rtvs as usize).min(8) };
+        let mut rtvs = Vec::with_capacity(nr);
+        for i in 0..nr {
+            rtvs.push(RetainedPc::from_raw(unwrap_pc_child(*pp_rtvs.add(i))));
+        }
+        let mut uavs = Vec::with_capacity(nu);
+        let mut ics = Vec::new();
+        for i in 0..nu {
+            uavs.push(RetainedPc::from_raw(unwrap_pc_child(*pp_uavs.add(i))));
+        }
+        if !init_counts.is_null() && nu > 0 {
+            ics.extend_from_slice(std::slice::from_raw_parts(init_counts, nu));
+        }
+        rec.cmds.push(RecCmd::OMSetRenderTargetsAndUavs {
+            keep_rtvs,
+            keep_uavs,
+            rtvs,
+            dsv: RetainedPc::from_raw(pc_dsv),
+            uav_start,
+            uavs,
+            init_counts: ics,
+        });
+        return;
+    }
     let inner = ctx_inner(this);
     let mut b1 = [ptr::null_mut(); 128];
     let mut b2 = [ptr::null_mut(); 128];
     let pc_rtvs = unwrap_pc_array(pp_rtvs, num_rtvs as usize, &mut b1);
     let pc_uavs = unwrap_pc_array(pp_uavs, num_uavs as usize, &mut b2);
-    let pc_dsv = resolve_om_dsv(num_rtvs, pp_rtvs, dsv);
+    htile::targets(this, inner, num_rtvs as usize, pc_rtvs, pc_dsv);
     let f: unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void, *mut c_void, u32, u32, *const *mut c_void, *const u32) =
         std::mem::transmute(pc_slot(inner, 34));
     f(inner, num_rtvs, pc_rtvs, pc_dsv, uav_start, num_uavs, pc_uavs, init_counts);
@@ -3743,6 +5703,20 @@ unsafe extern "system" fn ctx_so_set_targets(
     pp_bufs: *const *mut c_void,
     offsets: *const u32,
 ) {
+    if let Some(rec) = ctx_recorder(this) {
+        let n = if pp_bufs.is_null() { 0 } else { (num as usize).min(4) };
+        let mut bufs = Vec::with_capacity(n);
+        for i in 0..n {
+            bufs.push(RetainedPc::from_raw(unwrap_pc_child(*pp_bufs.add(i))));
+        }
+        let offs = if !offsets.is_null() && n > 0 {
+            std::slice::from_raw_parts(offsets, n).to_vec()
+        } else {
+            Vec::new()
+        };
+        rec.cmds.push(RecCmd::SOSetTargets { bufs, offsets: offs });
+        return;
+    }
     let inner = ctx_inner(this);
     let mut buf = [ptr::null_mut(); 128];
     let pc_bufs = unwrap_pc_array(pp_bufs, num as usize, &mut buf);
@@ -3761,15 +5735,43 @@ unsafe extern "system" fn ctx_copy_subresource_region(
     src_sub: u32,
     src_box: *const c_void,
 ) {
+    if let Some(rec) = ctx_recorder(this) {
+        let (has_box, b) = if !src_box.is_null() {
+            let p = src_box as *const u32;
+            (true, [*p, *p.add(1), *p.add(2), *p.add(3), *p.add(4), *p.add(5)])
+        } else {
+            (false, [0; 6])
+        };
+        rec.cmds.push(RecCmd::CopySubresourceRegion {
+            dst: RetainedPc::from_raw(unwrap_pc_child(dst)),
+            dst_sub,
+            dx,
+            dy,
+            dz,
+            src: RetainedPc::from_raw(unwrap_pc_child(src)),
+            src_sub,
+            has_box,
+            src_box: b,
+        });
+        return;
+    }
     let inner = ctx_inner(this);
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32, u32, u32, *mut c_void, u32, *const c_void) =
         std::mem::transmute(pc_slot(inner, 46));
+    placement_cache::invalidate(unwrap_pc_child(dst));
     f(inner, unwrap_pc_child(dst), dst_sub, dx, dy, dz, unwrap_pc_child(src), src_sub, src_box);
 }
 unsafe extern "system" fn ctx_copy_resource(this: *mut c_void, dst: *mut c_void, src: *mut c_void) {
-    let inner = ctx_inner(this);
     let pc_dst = unwrap_pc_child(dst);
     let pc_src = unwrap_pc_child(src);
+    if let Some(rec) = ctx_recorder(this) {
+        rec.cmds.push(RecCmd::CopyResource {
+            dst: RetainedPc::from_raw(pc_dst),
+            src: RetainedPc::from_raw(pc_src),
+        });
+        return;
+    }
+    let inner = ctx_inner(this);
     if !pc_dst.is_null() && !pc_src.is_null() {
         static MISMATCH_N: AtomicU32 = AtomicU32::new(0);
         let mut d1: u32 = 0;
@@ -3798,27 +5800,181 @@ unsafe extern "system" fn ctx_copy_resource(this: *mut c_void, dst: *mut c_void,
     }
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) =
         std::mem::transmute(pc_slot(inner, 47));
+    placement_cache::invalidate(pc_dst);
     f(inner, pc_dst, pc_src);
 }
+unsafe extern "system" fn ctx_update_subresource(
+    this: *mut c_void,
+    dst: *mut c_void,
+    dst_sub: u32,
+    dst_box: *const D3D11BoxRaw,
+    src_data: *const c_void,
+    row_pitch: u32,
+    depth_pitch: u32,
+) {
+    let pc_dst = unwrap_pc_child(dst);
+    if let Some(rec) = ctx_recorder(this) {
+        if pc_dst.is_null() || src_data.is_null() {
+            return;
+        }
+        let mut dim: u32 = 0;
+        let get_type: unsafe extern "system" fn(*mut c_void, *mut u32) =
+            std::mem::transmute(pc_slot(pc_dst, 7));
+        get_type(pc_dst, &mut dim);
+        let (has_box, b) = if !dst_box.is_null() {
+            let bx = &*dst_box;
+            (true, [bx.left, bx.top, bx.front, bx.right, bx.bottom, bx.back])
+        } else {
+            (false, [0; 6])
+        };
+        let byte_len = match dim {
+            1 => {
+                if has_box {
+                    b[3].saturating_sub(b[0]) as usize
+                } else {
+                    let mut desc: D3D11_BUFFER_DESC = std::mem::zeroed();
+                    let gd: unsafe extern "system" fn(*mut c_void, *mut D3D11_BUFFER_DESC) =
+                        std::mem::transmute(pc_slot(pc_dst, 10));
+                    gd(pc_dst, &mut desc);
+                    desc.ByteWidth as usize
+                }
+            }
+            3 => {
+                let mut desc: D3D11_TEXTURE2D_DESC = std::mem::zeroed();
+                let gd: unsafe extern "system" fn(*mut c_void, *mut D3D11_TEXTURE2D_DESC) =
+                    std::mem::transmute(pc_slot(pc_dst, 10));
+                gd(pc_dst, &mut desc);
+                let mip = dst_sub % desc.MipLevels.max(1);
+                let h = if has_box {
+                    b[4].saturating_sub(b[1]).max(1) as usize
+                } else {
+                    (desc.Height >> mip).max(1) as usize
+                };
+                let (_, blk) = crate::hle::xg::element(desc.Format.0 as u32).unwrap_or((2, 1));
+                let blk = (blk as usize).max(1);
+                let rows = (h + blk - 1) / blk;
+                let from_rp = (row_pitch as usize).saturating_mul(rows);
+                from_rp.max(depth_pitch as usize)
+            }
+            4 => {
+                let mut desc: D3D11_TEXTURE3D_DESC = std::mem::zeroed();
+                let gd: unsafe extern "system" fn(*mut c_void, *mut D3D11_TEXTURE3D_DESC) =
+                    std::mem::transmute(pc_slot(pc_dst, 10));
+                gd(pc_dst, &mut desc);
+                let mip = dst_sub % desc.MipLevels.max(1);
+                let d = if has_box {
+                    b[5].saturating_sub(b[2]).max(1) as usize
+                } else {
+                    (desc.Depth >> mip).max(1) as usize
+                };
+                (depth_pitch as usize).saturating_mul(d)
+            }
+            _ => row_pitch as usize,
+        };
+        let avail = readable_cpu_bytes(src_data);
+        let copy_len = byte_len.min(avail);
+        if copy_len > 0 {
+            let mut data = vec![0u8; copy_len];
+            ptr::copy_nonoverlapping(src_data as *const u8, data.as_mut_ptr(), copy_len);
+            rec.cmds.push(RecCmd::UpdateSubresource {
+                wrap: RetainedChild::from_raw(dst),
+                dst: RetainedPc::from_raw(pc_dst),
+                dst_sub,
+                has_box,
+                dst_box: b,
+                data,
+                row_pitch,
+                depth_pitch,
+            });
+        }
+        return;
+    }
+    let box_range = if !dst_box.is_null() {
+        Some(((*dst_box).left, (*dst_box).right))
+    } else {
+        None
+    };
+    mirror_update_into_placement_buf(dst, dst_sub, box_range, src_data, usize::MAX);
+    let inner = ctx_inner(this);
+    let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *const D3D11BoxRaw, *const c_void, u32, u32) =
+        std::mem::transmute(pc_slot(inner, 48));
+    placement_cache::invalidate(pc_dst);
+    f(inner, pc_dst, dst_sub, dst_box, src_data, row_pitch, depth_pitch);
+}
 unsafe extern "system" fn ctx_copy_structure_count(this: *mut c_void, dst: *mut c_void, off: u32, src_uav: *mut c_void) {
+    if let Some(rec) = ctx_recorder(this) {
+        rec.cmds.push(RecCmd::CopyStructureCount {
+            dst: RetainedPc::from_raw(unwrap_pc_child(dst)),
+            off,
+            src_uav: RetainedPc::from_raw(unwrap_pc_child(src_uav)),
+        });
+        return;
+    }
     let inner = ctx_inner(this);
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *mut c_void) =
         std::mem::transmute(pc_slot(inner, 49));
+    placement_cache::invalidate(unwrap_pc_child(dst));
     f(inner, unwrap_pc_child(dst), off, unwrap_pc_child(src_uav));
 }
 unsafe extern "system" fn ctx_clear_dsv(this: *mut c_void, dsv: *mut c_void, flags: u32, depth: f32, stencil: u8) {
+    if let Some(rec) = ctx_recorder(this) {
+        rec.cmds.push(RecCmd::ClearDsv {
+            dsv: RetainedPc::from_raw(unwrap_pc_child(dsv)),
+            flags,
+            depth,
+            stencil,
+        });
+        return;
+    }
     let inner = ctx_inner(this);
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, f32, u8) =
         std::mem::transmute(pc_slot(inner, 53));
     f(inner, unwrap_pc_child(dsv), flags, depth, stencil);
 }
-unsafe extern "system" fn ctx_set_min_lod(this: *mut c_void, res: *mut c_void, lod: f32) {
-    let inner = ctx_inner(this);
+// A partial mip chain needs a host clamp until the next level arrives.
+// Keep the guest's request even if it equals our current temporary clamp.
+unsafe fn set_pc_min_lod(
+    inner: *mut c_void, pc_res: *mut c_void, lod: f32, pending: Option<&StreamedTexture>,
+) {
+    let mut effective = lod;
+    if let Some(texture) = pending {
+        let first = texture.first.load(Ordering::Acquire);
+        if first > 0 && (first as usize) < texture.layout.len() {
+            effective = lod.max(first as f32);
+            let restore = if effective > lod { lod.to_bits() } else { u32::MAX };
+            texture.saved_lod.store(restore, Ordering::Relaxed);
+        }
+    }
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, f32) =
         std::mem::transmute(pc_slot(inner, 55));
-    f(inner, unwrap_pc_child(res), lod);
+    f(inner, pc_res, effective);
 }
+
+unsafe extern "system" fn ctx_set_min_lod(this: *mut c_void, res: *mut c_void, lod: f32) {
+    let pending = if child_kind_of(res) == Some(ChildKind::Resource) {
+        (*res.cast::<D3D11ChildObj>()).pending_texture.as_ref()
+    } else {
+        None
+    };
+    let pc = unwrap_pc_child(res);
+    if let Some(rec) = ctx_recorder(this) {
+        rec.cmds.push(RecCmd::SetResourceMinLod {
+            res: RetainedPc::from_raw(pc), lod, pending: pending.cloned(),
+        });
+        return;
+    }
+    set_pc_min_lod(ctx_inner(this), pc, lod, pending.map(|p| p.as_ref()));
+}
+
 unsafe extern "system" fn ctx_get_min_lod(this: *mut c_void, res: *mut c_void) -> f32 {
+    if child_kind_of(res) == Some(ChildKind::Resource) {
+        if let Some(texture) = &(*res.cast::<D3D11ChildObj>()).pending_texture {
+            let saved = texture.saved_lod.load(Ordering::Relaxed);
+            if saved != u32::MAX {
+                return f32::from_bits(saved);
+            }
+        }
+    }
     let inner = ctx_inner(this);
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void) -> f32 =
         std::mem::transmute(pc_slot(inner, 56));
@@ -3832,7 +5988,6 @@ unsafe extern "system" fn ctx_resolve_subresource(
     src_sub: u32,
     fmt: u32,
 ) {
-    let inner = ctx_inner(this);
     let pc_dst = unwrap_pc_child(dst);
     let pc_src = unwrap_pc_child(src);
     let mut pc_fmt = fmt;
@@ -3851,9 +6006,213 @@ unsafe extern "system" fn ctx_resolve_subresource(
             }
         }
     }
+    if let Some(rec) = ctx_recorder(this) {
+        rec.cmds.push(RecCmd::ResolveSubresource {
+            dst: RetainedPc::from_raw(pc_dst),
+            dst_sub,
+            src: RetainedPc::from_raw(pc_src),
+            src_sub,
+            fmt: pc_fmt,
+        });
+        return;
+    }
+    let inner = ctx_inner(this);
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *mut c_void, u32, u32) =
         std::mem::transmute(pc_slot(inner, 57));
     f(inner, pc_dst, dst_sub, pc_src, src_sub, pc_fmt);
+}
+unsafe extern "system" fn ctx_ia_set_topology(this: *mut c_void, topo: u32) {
+    if let Some(rec) = ctx_recorder(this) {
+        rec.cmds.push(RecCmd::IASetPrimitiveTopology(topo));
+        return;
+    }
+    let inner = ctx_inner(this);
+    let f: unsafe extern "system" fn(*mut c_void, u32) = std::mem::transmute(pc_slot(inner, 24));
+    f(inner, topo);
+}
+unsafe extern "system" fn ctx_begin(this: *mut c_void, q: *mut c_void) {
+    if let Some(rec) = ctx_recorder(this) {
+        rec.cmds.push(RecCmd::Begin(RetainedPc::from_raw(unwrap_pc_child(q))));
+        return;
+    }
+    let inner = ctx_inner(this);
+    let f: unsafe extern "system" fn(*mut c_void, *mut c_void) = std::mem::transmute(pc_slot(inner, 27));
+    f(inner, unwrap_pc_child(q));
+}
+unsafe extern "system" fn ctx_end(this: *mut c_void, q: *mut c_void) {
+    if let Some(rec) = ctx_recorder(this) {
+        rec.cmds.push(RecCmd::End(RetainedPc::from_raw(unwrap_pc_child(q))));
+        return;
+    }
+    let inner = ctx_inner(this);
+    let f: unsafe extern "system" fn(*mut c_void, *mut c_void) = std::mem::transmute(pc_slot(inner, 28));
+    f(inner, unwrap_pc_child(q));
+}
+unsafe extern "system" fn ctx_set_predication(this: *mut c_void, pred: *mut c_void, val: i32) {
+    if let Some(rec) = ctx_recorder(this) {
+        rec.cmds.push(RecCmd::SetPredication {
+            pred: RetainedPc::from_raw(unwrap_pc_child(pred)),
+            value: val,
+        });
+        return;
+    }
+    let inner = ctx_inner(this);
+    let f: unsafe extern "system" fn(*mut c_void, *mut c_void, i32) = std::mem::transmute(pc_slot(inner, 30));
+    f(inner, unwrap_pc_child(pred), val);
+}
+unsafe extern "system" fn ctx_om_set_blend_state(
+    this: *mut c_void,
+    state: *mut c_void,
+    factor: *const f32,
+    sample_mask: u32,
+) {
+    if let Some(rec) = ctx_recorder(this) {
+        let bf = if !factor.is_null() {
+            [*factor, *factor.add(1), *factor.add(2), *factor.add(3)]
+        } else {
+            [1.0, 1.0, 1.0, 1.0]
+        };
+        rec.cmds.push(RecCmd::OMSetBlendState {
+            state: RetainedPc::from_raw(unwrap_pc_child(state)),
+            factor: bf,
+            sample_mask,
+        });
+        return;
+    }
+    let inner = ctx_inner(this);
+    let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *const f32, u32) =
+        std::mem::transmute(pc_slot(inner, 35));
+    f(inner, unwrap_pc_child(state), factor, sample_mask);
+}
+unsafe extern "system" fn ctx_om_set_dss(this: *mut c_void, state: *mut c_void, stencil_ref: u32) {
+    if let Some(rec) = ctx_recorder(this) {
+        rec.cmds.push(RecCmd::OMSetDepthStencilState {
+            state: RetainedPc::from_raw(unwrap_pc_child(state)),
+            stencil_ref,
+        });
+        return;
+    }
+    let inner = ctx_inner(this);
+    let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) =
+        std::mem::transmute(pc_slot(inner, 36));
+    f(inner, unwrap_pc_child(state), stencil_ref);
+}
+unsafe fn set_pc_rasterizer(inner: *mut c_void, state: *mut c_void) {
+    let f: unsafe extern "system" fn(*mut c_void, *mut c_void) = std::mem::transmute(pc_slot(inner, 43));
+    f(inner, state);
+}
+unsafe extern "system" fn ctx_rs_set_state(this: *mut c_void, state: *mut c_void) {
+    if let Some(rec) = ctx_recorder(this) {
+        rec.cmds.push(RecCmd::RSSetState(RetainedPc::from_raw(unwrap_pc_child(state))));
+        return;
+    }
+    set_pc_rasterizer(ctx_inner(this), unwrap_pc_child(state));
+}
+unsafe extern "system" fn ctx_rs_set_viewports(this: *mut c_void, num: u32, vps: *const [f32; 6]) {
+    if let Some(rec) = ctx_recorder(this) {
+        let n = if vps.is_null() { 0 } else { (num as usize).min(16) };
+        let v = if n > 0 { std::slice::from_raw_parts(vps, n).to_vec() } else { Vec::new() };
+        if rec.suppressed_dummy_om && !v.is_empty() && v.iter().all(|vp| vp[2] <= 1.0 && vp[3] <= 1.0) {
+            return;
+        }
+        rec.cmds.push(RecCmd::RSSetViewports(v));
+        return;
+    }
+    let inner = ctx_inner(this);
+    let f: unsafe extern "system" fn(*mut c_void, u32, *const [f32; 6]) =
+        std::mem::transmute(pc_slot(inner, 44));
+    f(inner, num, vps);
+}
+unsafe extern "system" fn ctx_rs_set_scissor_rects(this: *mut c_void, num: u32, rects: *const [i32; 4]) {
+    if let Some(rec) = ctx_recorder(this) {
+        let n = if rects.is_null() { 0 } else { (num as usize).min(16) };
+        let r = if n > 0 { std::slice::from_raw_parts(rects, n).to_vec() } else { Vec::new() };
+        if rec.suppressed_dummy_om
+            && !r.is_empty()
+            && r.iter().all(|rc| rc[2].saturating_sub(rc[0]) <= 1 && rc[3].saturating_sub(rc[1]) <= 1)
+        {
+            return;
+        }
+        rec.cmds.push(RecCmd::RSSetScissorRects(r));
+        return;
+    }
+    let inner = ctx_inner(this);
+    let f: unsafe extern "system" fn(*mut c_void, u32, *const [i32; 4]) =
+        std::mem::transmute(pc_slot(inner, 45));
+    f(inner, num, rects);
+}
+unsafe extern "system" fn ctx_clear_uav_uint(this: *mut c_void, uav: *mut c_void, vals: *const u32) {
+    if let Some(rec) = ctx_recorder(this) {
+        let v = if !vals.is_null() {
+            [*vals, *vals.add(1), *vals.add(2), *vals.add(3)]
+        } else {
+            [0; 4]
+        };
+        rec.cmds.push(RecCmd::ClearUavUint {
+            uav: RetainedPc::from_raw(unwrap_pc_child(uav)),
+            vals: v,
+        });
+        return;
+    }
+    let inner = ctx_inner(this);
+    let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *const u32) =
+        std::mem::transmute(pc_slot(inner, 51));
+    f(inner, unwrap_pc_child(uav), vals);
+}
+unsafe extern "system" fn ctx_clear_uav_float(this: *mut c_void, uav: *mut c_void, vals: *const f32) {
+    if let Some(rec) = ctx_recorder(this) {
+        let v = if !vals.is_null() {
+            [*vals, *vals.add(1), *vals.add(2), *vals.add(3)]
+        } else {
+            [0.0; 4]
+        };
+        rec.cmds.push(RecCmd::ClearUavFloat {
+            uav: RetainedPc::from_raw(unwrap_pc_child(uav)),
+            vals: v,
+        });
+        return;
+    }
+    let inner = ctx_inner(this);
+    let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *const f32) =
+        std::mem::transmute(pc_slot(inner, 52));
+    f(inner, unwrap_pc_child(uav), vals);
+}
+unsafe extern "system" fn ctx_generate_mips(this: *mut c_void, srv: *mut c_void) {
+    if let Some(rec) = ctx_recorder(this) {
+        rec.cmds.push(RecCmd::GenerateMips(RetainedPc::from_raw(unwrap_pc_child(srv))));
+        return;
+    }
+    let inner = ctx_inner(this);
+    let f: unsafe extern "system" fn(*mut c_void, *mut c_void) = std::mem::transmute(pc_slot(inner, 54));
+    f(inner, unwrap_pc_child(srv));
+}
+unsafe extern "system" fn ctx_cs_set_uavs(
+    this: *mut c_void,
+    start: u32,
+    num: u32,
+    arr: *const *mut c_void,
+    init_counts: *const u32,
+) {
+    if let Some(rec) = ctx_recorder(this) {
+        let n = if arr.is_null() { 0 } else { (num as usize).min(8) };
+        let mut uavs = Vec::with_capacity(n);
+        for i in 0..n {
+            uavs.push(RetainedPc::from_raw(unwrap_pc_child(*arr.add(i))));
+        }
+        let ics = if !init_counts.is_null() && n > 0 {
+            std::slice::from_raw_parts(init_counts, n).to_vec()
+        } else {
+            Vec::new()
+        };
+        rec.cmds.push(RecCmd::CSSetUavs { start, uavs, init_counts: ics });
+        return;
+    }
+    let inner = ctx_inner(this);
+    let mut buf = [ptr::null_mut(); 128];
+    let pc_arr = unwrap_pc_array(arr, num as usize, &mut buf);
+    let f: unsafe extern "system" fn(*mut c_void, u32, u32, *const *mut c_void, *const u32) =
+        std::mem::transmute(pc_slot(inner, 68));
+    f(inner, start, num, pc_arr, init_counts);
 }
 
 macro_rules! ctx_fwd {
@@ -3907,9 +6266,85 @@ macro_rules! ctx_arr23 {
             a4: usize,
             a5: usize,
         ) {
+            if let Some(rec) = ctx_recorder(this) {
+                let n = if arr.is_null() { 0 } else { (num as usize).min(128) };
+                let mut objs = Vec::with_capacity(n);
+                for i in 0..n {
+                    objs.push(RetainedPc::from_raw(unwrap_pc_child(*arr.add(i))));
+                }
+                rec.cmds.push(RecCmd::BindSlotArray { pc_slot: $pc_slot, start, objs });
+                return;
+            }
             let inner = ctx_inner(this);
             let mut buf = [ptr::null_mut(); 128];
             let pc_arr = unwrap_pc_array(arr, num as usize, &mut buf);
+            let f: unsafe extern "system" fn(*mut c_void, u32, u32, *const *mut c_void, usize, usize) =
+                std::mem::transmute(pc_slot(inner, $pc_slot));
+            f(inner, start, num, pc_arr, a4, a5);
+        }
+    };
+}
+
+macro_rules! ctx_cb_arr {
+    ($name:ident, $pc_slot:expr, $stage:expr) => {
+        unsafe extern "system" fn $name(
+            this: *mut c_void,
+            start: u32,
+            num: u32,
+            arr: *const *mut c_void,
+            a4: usize,
+            a5: usize,
+        ) {
+            let is_v2 = (*(this as *const D3D11ContextXObj)).abi_v2 != 0;
+            if let Some(rec) = ctx_recorder(this) {
+                let n = if arr.is_null() { 0 } else { (num as usize).min(128) };
+                let mut wraps = Vec::with_capacity(n);
+                let mut pcs = Vec::with_capacity(n);
+                for i in 0..n {
+                    let cb = *arr.add(i);
+                    if is_v2 {
+                        let slot = (start as usize).saturating_add(i);
+                        if slot < 14 {
+                            (*(this as *mut D3D11ContextXV2Obj)).pending_cbs[$stage][slot] = PendingPlaceCb::EMPTY;
+                        }
+                    }
+                    wraps.push(RetainedChild::from_raw(cb));
+                    pcs.push(RetainedPc::from_raw(unwrap_pc_child(cb)));
+                }
+                rec.cmds.push(RecCmd::BindCbArray {
+                    pc_slot: $pc_slot,
+                    stage: $stage as u8,
+                    start,
+                    wraps,
+                    pcs,
+                });
+                return;
+            }
+            let inner = ctx_inner(this);
+            if !arr.is_null() {
+                for i in 0..(num as usize).min(128) {
+                    let cb = *arr.add(i);
+                    sync_child_if_placement(inner, cb, ptr::null());
+                    if is_v2 {
+                        let slot = (start as usize).saturating_add(i);
+                        if slot < 14 {
+                            (*(this as *mut D3D11ContextXV2Obj)).pending_cbs[$stage][slot] = PendingPlaceCb::EMPTY;
+                        }
+                    }
+                }
+            }
+            let mut buf = [ptr::null_mut(); 128];
+            let pc_arr = unwrap_pc_array(arr, num as usize, &mut buf);
+            let n_sh = (num as usize).min(128);
+            if !arr.is_null() && !pc_arr.is_null() {
+                v2_shadow_cb_arr(
+                    this,
+                    $pc_slot,
+                    start,
+                    std::slice::from_raw_parts(arr, n_sh),
+                    &buf[..n_sh],
+                );
+            }
             let f: unsafe extern "system" fn(*mut c_void, u32, u32, *const *mut c_void, usize, usize) =
                 std::mem::transmute(pc_slot(inner, $pc_slot));
             f(inner, start, num, pc_arr, a4, a5);
@@ -3925,7 +6360,6 @@ macro_rules! ctx_srv_v2 {
             a2: usize,
             a3: usize,
         ) {
-            let inner = ctx_inner(this);
             // Xbox One ABI v2+ (6.2.13348): XXSetShaderResources(ppSRVs, StartSlot, ((NumViews*8 - 1) << 16) | CeRamOffset)
             // Fall back to standard (StartSlot, NumViews, ppSRVs) if a1 <= 128 and a3 looks like a pointer.
             let (start, num, arr) = if a1 > 0x1000 {
@@ -3937,8 +6371,35 @@ macro_rules! ctx_srv_v2 {
             } else {
                 return;
             };
+            if let Some(rec) = ctx_recorder(this) {
+                let n = if arr.is_null() { 0 } else { (num as usize).min(128) };
+                let mut wraps = Vec::with_capacity(n);
+                let mut pcs = Vec::with_capacity(n);
+                for i in 0..n {
+                    let s = *arr.add(i);
+                    wraps.push(RetainedChild::from_raw(s));
+                    pcs.push(RetainedPc::from_raw(unwrap_pc_child(s)));
+                }
+                rec.cmds.push(RecCmd::BindSrvArray {
+                    pc_slot: $pc_slot,
+                    start,
+                    wraps,
+                    pcs,
+                });
+                return;
+            }
+            let inner = ctx_inner(this);
+            if !arr.is_null() {
+                for i in 0..(num as usize).min(128) {
+                    sync_child_if_placement(inner, *arr.add(i), ptr::null());
+                }
+            }
             let mut buf = [ptr::null_mut(); 128];
             let pc_arr = unwrap_pc_array(arr, num as usize, &mut buf);
+            let n_sh = (num as usize).min(128);
+            if !pc_arr.is_null() {
+                v2_shadow_srv_arr(this, $pc_slot, start, &buf[..n_sh]);
+            }
             let f: unsafe extern "system" fn(*mut c_void, u32, u32, *const *mut c_void) =
                 std::mem::transmute(pc_slot(inner, $pc_slot));
             f(inner, start, num, pc_arr);
@@ -3955,10 +6416,10 @@ ctx_srv_v2!(ctx_cs_srv_v2, 67);
 
 // Direct 1:1 forwards & unwrappers (Xbox slot N -> PC slot N-1, because of SetPrivateDataInterfaceGraphics @ slot 7)
 ctx_fwd!(ctx_p04, 4); ctx_fwd!(ctx_p05, 5); ctx_fwd!(ctx_p06, 6);
-ctx_arr23!(ctx_p07, 7); ctx_arr23!(ctx_p08, 8); ctx_arr23!(ctx_p10, 10);
+ctx_cb_arr!(ctx_p07, 7, 0); ctx_arr23!(ctx_p08, 8); ctx_arr23!(ctx_p10, 10);
 ctx_fwd!(ctx_p13, 13); ctx_u1!(ctx_p14, 14); ctx_u1!(ctx_p15, 15);
-ctx_arr23!(ctx_p16, 16); ctx_u1!(ctx_p17, 17); ctx_arr23!(ctx_p18, 18);
-ctx_arr23!(ctx_p22, 22); ctx_fwd!(ctx_p24, 24); ctx_arr23!(ctx_p25, 25);
+ctx_cb_arr!(ctx_p16, 16, 4); ctx_u1!(ctx_p17, 17); ctx_arr23!(ctx_p18, 18);
+ctx_cb_arr!(ctx_p22, 22, 3); ctx_fwd!(ctx_p24, 24); ctx_arr23!(ctx_p25, 25);
 ctx_arr23!(ctx_p26, 26); ctx_u1!(ctx_p27, 27); ctx_u1!(ctx_p28, 28);
 ctx_u1!(ctx_p29, 29); ctx_u1!(ctx_p30, 30); ctx_arr23!(ctx_p31, 31);
 ctx_arr23!(ctx_p32, 32);
@@ -3969,16 +6430,41 @@ ctx_fwd!(ctx_p44, 44); ctx_fwd!(ctx_p45, 45);
 ctx_u1!(ctx_p48, 48);
 ctx_u1!(ctx_p50, 50); ctx_u1!(ctx_p51, 51); ctx_u1!(ctx_p52, 52);
 unsafe extern "system" fn ctx_exec_command_list(this: *mut c_void, cmd_list: *mut c_void, restore: i32) {
-    STAT_EXEC_CL.fetch_add(1, Ordering::Relaxed);
+    let n = STAT_EXEC_CL.fetch_add(1, Ordering::Relaxed);
+    if !cmd_list.is_null() && (*(cmd_list as *const D3D11CmdListObj)).magic == CMDLIST_WRAPPER_MAGIC {
+        let cl = &*(cmd_list as *const D3D11CmdListObj);
+        let is_nested = ctx_recorder(this).is_some();
+        if n < 6 {
+            crate::xlog_info!(
+                "d3d11x: ExecuteCommandList(#{n}, cmds={}, nested={is_nested}, restore={restore})",
+                cl.cmds.len()
+            );
+        }
+        if let Some(rec) = ctx_recorder(this) {
+            rec.cmds.push(RecCmd::ExecuteCommandList {
+                cmds: std::sync::Arc::clone(&cl.cmds),
+                restore: restore != 0,
+            });
+        } else {
+            v2_flush_pending_cbs(this);
+            ctx_flush_dirty_placement_buffers(this);
+            if !cl.cmds.is_empty() {
+                VLINE_SUBMISSIONS.fetch_add(1, Ordering::Relaxed);
+            }
+            replay_recorded_cmds(this, &cl.cmds, 0, restore != 0);
+        }
+        return;
+    }
     let inner = ctx_inner(this);
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, i32) =
         std::mem::transmute(pc_slot(inner, 58));
+    placement_cache::invalidate_all();
     f(inner, unwrap_pc_child(cmd_list), restore);
 }
 ctx_u1!(ctx_p54, 54); ctx_arr23!(ctx_p59, 59);
-ctx_arr23!(ctx_p61, 61); ctx_arr23!(ctx_p62, 62); ctx_arr23!(ctx_p63, 63);
-ctx_arr23!(ctx_p65, 65); ctx_arr23!(ctx_p66, 66); ctx_arr23!(ctx_p67, 67);
-ctx_arr23!(ctx_p68, 68); ctx_arr23!(ctx_p70, 70); ctx_arr23!(ctx_p71, 71);
+ctx_arr23!(ctx_p61, 61); ctx_cb_arr!(ctx_p62, 62, 1); ctx_arr23!(ctx_p63, 63);
+ctx_arr23!(ctx_p65, 65); ctx_cb_arr!(ctx_p66, 66, 2); ctx_arr23!(ctx_p67, 67);
+ctx_arr23!(ctx_p68, 68); ctx_arr23!(ctx_p70, 70); ctx_cb_arr!(ctx_p71, 71, 5);
 ctx_fwd!(ctx_p72, 72); ctx_fwd!(ctx_p73, 73);
 ctx_fwd!(ctx_p74, 74); ctx_fwd!(ctx_p75, 75); ctx_fwd!(ctx_p76, 76);
 ctx_fwd!(ctx_p77, 77); ctx_fwd!(ctx_p78, 78); ctx_fwd!(ctx_p79, 79);
@@ -4025,31 +6511,31 @@ fn context_x_vtbl() -> &'static [usize; CTX_VTBL_LEN] {
         s[22] = ctx_draw_instanced as usize;
         s[23] = ctx_p22 as usize; // GSSetConstantBuffers
         s[24] = ctx_gs_set_shader as usize; // GSSetShader
-        s[25] = ctx_p24 as usize; // IASetPrimitiveTopology
+        s[25] = ctx_ia_set_topology as usize; // IASetPrimitiveTopology
         s[26] = ctx_p25 as usize; // VSSetShaderResources
         s[27] = ctx_p26 as usize; // VSSetSamplers
-        s[28] = ctx_p27 as usize; // Begin
-        s[29] = ctx_p28 as usize; // End
+        s[28] = ctx_begin as usize; // Begin
+        s[29] = ctx_end as usize; // End
         s[30] = ctx_p29 as usize; // GetData
-        s[31] = ctx_p30 as usize; // SetPredication
+        s[31] = ctx_set_predication as usize; // SetPredication
         s[32] = ctx_p31 as usize; // GSSetShaderResources
         s[33] = ctx_p32 as usize; // GSSetSamplers
         s[34] = ctx_om_set_render_targets as usize; // OMSetRenderTargets (ctx + 0x2B8!)
-        s[35] = ctx_om_set_rt_uav as usize; s[36] = ctx_p35 as usize; s[37] = ctx_p36 as usize;
+        s[35] = ctx_om_set_rt_uav as usize; s[36] = ctx_om_set_blend_state as usize; s[37] = ctx_om_set_dss as usize;
         s[38] = ctx_so_set_targets as usize; s[39] = ctx_draw_auto as usize; s[40] = ctx_draw_indexed_instanced_indirect as usize;
         s[41] = ctx_draw_instanced_indirect as usize; s[42] = ctx_dispatch as usize; s[43] = ctx_dispatch_indirect as usize;
-        s[44] = ctx_p43 as usize; s[45] = ctx_p44 as usize; s[46] = ctx_p45 as usize;
-        s[47] = ctx_copy_subresource_region as usize; s[48] = ctx_copy_resource as usize; s[49] = ctx_p48 as usize;
+        s[44] = ctx_rs_set_state as usize; s[45] = ctx_rs_set_viewports as usize; s[46] = ctx_rs_set_scissor_rects as usize;
+        s[47] = ctx_copy_subresource_region as usize; s[48] = ctx_copy_resource as usize; s[49] = ctx_update_subresource as usize;
         s[50] = ctx_copy_structure_count as usize;
         s[51] = ctx_clear_rtv as usize; // ClearRenderTargetView (ctx + 0x340!)
-        s[52] = ctx_p51 as usize; s[53] = ctx_p52 as usize; s[54] = ctx_clear_dsv as usize;
-        s[55] = ctx_p54 as usize; s[56] = ctx_set_min_lod as usize; s[57] = ctx_get_min_lod as usize;
+        s[52] = ctx_clear_uav_uint as usize; s[53] = ctx_clear_uav_float as usize; s[54] = ctx_clear_dsv as usize;
+        s[55] = ctx_generate_mips as usize; s[56] = ctx_set_min_lod as usize; s[57] = ctx_get_min_lod as usize;
         s[58] = ctx_resolve_subresource as usize; s[59] = ctx_exec_command_list as usize; s[60] = ctx_p59 as usize;
         s[61] = ctx_hs_set_shader as usize;
         s[62] = ctx_p61 as usize; s[63] = ctx_p62 as usize; s[64] = ctx_p63 as usize;
         s[65] = ctx_ds_set_shader as usize;
         s[66] = ctx_p65 as usize; s[67] = ctx_p66 as usize; s[68] = ctx_p67 as usize;
-        s[69] = ctx_p68 as usize;
+        s[69] = ctx_cs_set_uavs as usize;
         s[70] = ctx_cs_set_shader as usize;
         s[71] = ctx_p70 as usize; s[72] = ctx_p71 as usize; s[73] = ctx_p72 as usize;
         s[74] = ctx_p73 as usize; s[75] = ctx_p74 as usize; s[76] = ctx_p75 as usize;
@@ -4161,6 +6647,8 @@ fn context_x_vtbl_v2() -> &'static [usize; CTX_VTBL_LEN] {
         // ID3D11DeviceContextX (ABI >= 6.2.13346: +2 vs v1 for PIXBeginEventEx & PIXSetMarkerEx):
         s[155] = ctx_flush_gpu_cache_range as usize;
         s[157] = ctx_insert_fence as usize;
+        s[159] = ctx_remap_cb_v2 as usize;
+        s[160] = ctx_remap_srv_v2 as usize;
         s[163] = ctx_ps_fast_cb as usize;
         s[164] = ctx_ps_fast_srv as usize;
         s[165] = ctx_ps_fast_smp as usize;
@@ -4325,7 +6813,18 @@ unsafe extern "system" fn dev_create_buffer(
     let mut pc_out: *mut c_void = ptr::null_mut();
     let hr = f(obj.inner, &d, data, if out.is_null() { ptr::null_mut() } else { &mut pc_out });
     if !out.is_null() {
-        *out = if hr >= 0 && !pc_out.is_null() { wrap_child(pc_out, ChildKind::Resource, this) } else { ptr::null_mut() };
+        *out = if hr >= 0 && !pc_out.is_null() {
+            let w = wrap_child(pc_out, ChildKind::Resource, this);
+            if !is_std_d3d11() {
+                let child = &mut *(w as *mut D3D11ChildObj);
+                // Inline 16-byte buffer descriptor @ +0x20 read by CE-RAM resource batch builders.
+                child.xbox_data[0] = DESC_CB_MAGIC;
+                child.xbox_data[1] = w as usize as u64;
+            }
+            w
+        } else {
+            ptr::null_mut()
+        };
     }
     if hr < 0 {
         if hr as u32 == 0x887A_0005 {
@@ -4359,7 +6858,18 @@ unsafe extern "system" fn dev_create_tex1d(
     let mut pc_out: *mut c_void = ptr::null_mut();
     let hr = f(obj.inner, &d, data, if out.is_null() { ptr::null_mut() } else { &mut pc_out });
     if !out.is_null() {
-        *out = if hr >= 0 && !pc_out.is_null() { wrap_child(pc_out, ChildKind::Resource, this) } else { ptr::null_mut() };
+        *out = if hr >= 0 && !pc_out.is_null() {
+            let w = wrap_child(pc_out, ChildKind::Resource, this);
+            if !is_std_d3d11() {
+                let child = &mut *(w as *mut D3D11ChildObj);
+                // Inline 16-byte buffer descriptor @ +0x20 read by CE-RAM resource batch builders.
+                child.xbox_data[0] = DESC_CB_MAGIC;
+                child.xbox_data[1] = w as usize as u64;
+            }
+            w
+        } else {
+            ptr::null_mut()
+        };
     }
     hr
 }
@@ -4373,6 +6883,9 @@ unsafe extern "system" fn dev_create_tex2d(
     let obj = &*(this as *mut D3D11DeviceXObj);
     let mut d = *desc;
     d.MiscFlags = convert_misc_flags(d.MiscFlags);
+    if d.SampleDesc.Quality != 0 && d.SampleDesc.Quality < 0xFFFF_FFFE {
+        d.SampleDesc.Quality = 0;
+    }
     if d.Usage == D3D11_USAGE_IMMUTABLE && data.is_null() {
         d.Usage = D3D11_USAGE_DEFAULT;
     }
@@ -4382,7 +6895,18 @@ unsafe extern "system" fn dev_create_tex2d(
     let mut pc_out: *mut c_void = ptr::null_mut();
     let hr = f(obj.inner, &d, data, if out.is_null() { ptr::null_mut() } else { &mut pc_out });
     if !out.is_null() {
-        *out = if hr >= 0 && !pc_out.is_null() { wrap_child(pc_out, ChildKind::Resource, this) } else { ptr::null_mut() };
+        *out = if hr >= 0 && !pc_out.is_null() {
+            let w = wrap_child(pc_out, ChildKind::Resource, this);
+            if !is_std_d3d11() {
+                let child = &mut *(w as *mut D3D11ChildObj);
+                // Inline 16-byte buffer descriptor @ +0x20 read by CE-RAM resource batch builders.
+                child.xbox_data[0] = DESC_CB_MAGIC;
+                child.xbox_data[1] = w as usize as u64;
+            }
+            w
+        } else {
+            ptr::null_mut()
+        };
     }
     if hr < 0 {
         if hr as u32 == 0x887A_0005 {
@@ -4416,7 +6940,18 @@ unsafe extern "system" fn dev_create_tex3d(
     let mut pc_out: *mut c_void = ptr::null_mut();
     let hr = f(obj.inner, &d, data, if out.is_null() { ptr::null_mut() } else { &mut pc_out });
     if !out.is_null() {
-        *out = if hr >= 0 && !pc_out.is_null() { wrap_child(pc_out, ChildKind::Resource, this) } else { ptr::null_mut() };
+        *out = if hr >= 0 && !pc_out.is_null() {
+            let w = wrap_child(pc_out, ChildKind::Resource, this);
+            if !is_std_d3d11() {
+                let child = &mut *(w as *mut D3D11ChildObj);
+                // Inline 16-byte buffer descriptor @ +0x20 read by CE-RAM resource batch builders.
+                child.xbox_data[0] = DESC_CB_MAGIC;
+                child.xbox_data[1] = w as usize as u64;
+            }
+            w
+        } else {
+            ptr::null_mut()
+        };
     }
     hr
 }
@@ -4456,6 +6991,7 @@ unsafe fn record_view_dims(view_wrap: *mut c_void, pc_res: *mut c_void, desc: *c
     child.view_w = (td.Width >> shift).max(1);
     child.view_h = (td.Height >> shift).max(1);
     child.view_ms = td.SampleDesc.Count.max(1);
+    child.view_bind = td.BindFlags;
 }
 
 macro_rules! dev_create_view {
@@ -4471,18 +7007,61 @@ macro_rules! dev_create_view {
                 std::mem::transmute(pc_slot(obj.inner, $pc_slot));
             let pc_res = unwrap_pc_child(res);
             let mut pc_out: *mut c_void = ptr::null_mut();
-            let hr = f(obj.inner, pc_res, desc, if out.is_null() { ptr::null_mut() } else { &mut pc_out });
+            let mut hr = f(obj.inner, pc_res, desc, if out.is_null() { ptr::null_mut() } else { &mut pc_out });
+            // Xbox One D3D11.X exposes GCN MSAA FMASK metadata by creating an R8_UINT (62)
+            // Texture2D (dim=4) SRV directly on an MSAA color texture. PC D3D11 rejects cross-format
+            // non-MSAA views on MSAA targets; synthesize a matching identity FMASK R8_UINT texture
+            // where every sample maps directly to its own uncompressed fragment index.
+            if $pc_slot == 7 && hr < 0 && !is_std_d3d11() && !desc.is_null() && !pc_res.is_null() && !out.is_null() {
+                let vfmt = ptr::read_unaligned(desc as *const u32);
+                let vdim = ptr::read_unaligned((desc as *const u8).add(4) as *const u32);
+                if vfmt == 62 && vdim == 4 {
+                    if let Some(synth) = try_synthesize_fmask_srv(obj.inner, pc_res, desc) {
+                        pc_out = synth;
+                        hr = S_OK;
+                    }
+                }
+            }
             if !out.is_null() {
                 let w = if hr >= 0 && !pc_out.is_null() { wrap_child(pc_out, ChildKind::View, this) } else { ptr::null_mut() };
-                if !w.is_null() && !is_std_d3d11() && ($pc_slot == 9 || $pc_slot == 10) {
-                    record_view_dims(w, pc_res, desc, $pc_slot == 10);
+                if !w.is_null() && !is_std_d3d11() {
+                    if $pc_slot == 7 || $pc_slot == 8 {
+                        // Inline 32-byte view descriptor @ +0x30 (after m_pResource padding @ +0x20)
+                        // copied by CE-RAM resource batch builders.
+                        let child = &mut *(w as *mut D3D11ChildObj);
+                        child.xbox_data[2] = if $pc_slot == 7 { DESC_SRV_MAGIC } else { DESC_UAV_MAGIC };
+                        child.xbox_data[3] = pc_out as usize as u64;
+                        child.xbox_data[4] = w as usize as u64;
+                        child.xbox_data[5] = 0;
+                        if child_kind_of(res) == Some(ChildKind::Resource) {
+                            let src = &*(res as *const D3D11ChildObj);
+                            child.pending_texture = src.pending_texture.clone();
+                            if !src.placement_va.is_null() && src.placement_size > 0 {
+                                child.placement_va = src.placement_va;
+                                child.placement_size = src.placement_size;
+                            }
+                        }
+                    } else if $pc_slot == 9 || $pc_slot == 10 {
+                        record_view_dims(w, pc_res, desc, $pc_slot == 10);
+                    }
                 }
                 *out = w;
             }
             if hr < 0 {
                 static N: AtomicU32 = AtomicU32::new(0);
                 if N.fetch_add(1, Ordering::Relaxed) < 8 {
-                    crate::xlog_warn!("d3d11x: {} failed hr={:#x}", stringify!($name), hr as u32);
+                    let (vfmt, vdim) = if !desc.is_null() {
+                        (
+                            ptr::read_unaligned(desc as *const u32),
+                            ptr::read_unaligned((desc as *const u8).add(4) as *const u32),
+                        )
+                    } else {
+                        (0, 0)
+                    };
+                    crate::xlog_warn!(
+                        "d3d11x: {} failed hr={:#x} (pc_res={:#x}, view_fmt={vfmt}, view_dim={vdim})",
+                        stringify!($name), hr as u32, pc_res as usize
+                    );
                 }
             }
             hr
@@ -4491,6 +7070,88 @@ macro_rules! dev_create_view {
 }
 
 dev_create_view!(dev_create_srv, 7);
+
+/// Synthesize a non-MSAA `R8_UINT` identity FMASK SRV for an MSAA `Texture2D`.
+/// On PC D3D11, samples in a `Texture2DMS` are already uncompressed at index `0..N-1`, so the
+/// identity GCN FMASK byte maps sample `s` to fragment `s` (`0x10` for 2x MSAA, `0xE4` for 4x).
+unsafe fn try_synthesize_fmask_srv(
+    pc_dev: *mut c_void,
+    pc_res: *mut c_void,
+    desc: *const c_void,
+) -> Option<*mut c_void> {
+    let mut dim: u32 = 0;
+    let get_type: unsafe extern "system" fn(*mut c_void, *mut u32) =
+        std::mem::transmute(pc_slot(pc_res, 7));
+    get_type(pc_res, &mut dim);
+    if dim != 3 {
+        return None;
+    }
+    let mut td: D3D11_TEXTURE2D_DESC = std::mem::zeroed();
+    let get_desc: unsafe extern "system" fn(*mut c_void, *mut D3D11_TEXTURE2D_DESC) =
+        std::mem::transmute(pc_slot(pc_res, 10));
+    get_desc(pc_res, &mut td);
+    if td.SampleDesc.Count <= 1 || td.Width == 0 || td.Height == 0 {
+        return None;
+    }
+    // Universal single-fragment GCN FMASK (0x00): valid across all bit-widths (1/2/3/4-bit lanes),
+    // always directing sample lookups to fragment 0 without risking out-of-bounds sample indices.
+    let fmask_val: u8 = 0x00;
+    let mut fdesc = D3D11_TEXTURE2D_DESC::default();
+    fdesc.Width = td.Width;
+    fdesc.Height = td.Height;
+    fdesc.MipLevels = 1;
+    fdesc.ArraySize = 1;
+    fdesc.Format = DXGI_FORMAT(62); // DXGI_FORMAT_R8_UINT
+    fdesc.SampleDesc = DXGI_SAMPLE_DESC { Count: 1, Quality: 0 };
+    fdesc.Usage = D3D11_USAGE_IMMUTABLE;
+    fdesc.BindFlags = 0x8; // D3D11_BIND_SHADER_RESOURCE
+    let data = vec![fmask_val; (td.Width as usize) * (td.Height as usize)];
+    #[repr(C)]
+    struct SubresData {
+        p_sys_mem: *const c_void,
+        sys_mem_pitch: u32,
+        sys_mem_slice_pitch: u32,
+    }
+    let init = SubresData {
+        p_sys_mem: data.as_ptr() as *const c_void,
+        sys_mem_pitch: td.Width,
+        sys_mem_slice_pitch: td.Width * td.Height,
+    };
+    let create_tex: unsafe extern "system" fn(
+        *mut c_void,
+        *const D3D11_TEXTURE2D_DESC,
+        *const SubresData,
+        *mut *mut c_void,
+    ) -> HRESULT = std::mem::transmute(pc_slot(pc_dev, 5));
+    let mut pc_fmask_tex: *mut c_void = ptr::null_mut();
+    let hr_t = create_tex(pc_dev, &fdesc, &init, &mut pc_fmask_tex);
+    if hr_t < 0 || pc_fmask_tex.is_null() {
+        return None;
+    }
+    let create_srv: unsafe extern "system" fn(
+        *mut c_void,
+        *mut c_void,
+        *const c_void,
+        *mut *mut c_void,
+    ) -> HRESULT = std::mem::transmute(pc_slot(pc_dev, 7));
+    let mut pc_srv: *mut c_void = ptr::null_mut();
+    let hr_s = create_srv(pc_dev, pc_fmask_tex, desc, &mut pc_srv);
+    let rel: unsafe extern "system" fn(*mut c_void) -> u32 =
+        std::mem::transmute(pc_slot(pc_fmask_tex, 2));
+    rel(pc_fmask_tex);
+    if hr_s >= 0 && !pc_srv.is_null() {
+        static N: AtomicU32 = AtomicU32::new(0);
+        if N.fetch_add(1, Ordering::Relaxed) < 8 {
+            crate::xlog_info!(
+                "d3d11x: synthesized identity FMASK R8_UINT SRV ({}x{}, ms={}, val={:#04x})",
+                td.Width, td.Height, td.SampleDesc.Count, fmask_val
+            );
+        }
+        Some(pc_srv)
+    } else {
+        None
+    }
+}
 dev_create_view!(dev_create_uav, 8);
 dev_create_view!(dev_create_rtv, 9);
 dev_create_view!(dev_create_dsv, 10);
@@ -4774,7 +7435,11 @@ unsafe extern "system" fn dev_create_deferred_ctx(
     let mut pc_ctx: *mut c_void = ptr::null_mut();
     let hr = f(obj.inner, 0, if out.is_null() { ptr::null_mut() } else { &mut pc_ctx });
     if !out.is_null() {
-        *out = if hr >= 0 && !pc_ctx.is_null() { wrap_context_x(pc_ctx, this, true) } else { ptr::null_mut() };
+        *out = if hr >= 0 && !pc_ctx.is_null() {
+            wrap_context_x_mode(pc_ctx, this, true)
+        } else {
+            ptr::null_mut()
+        };
     }
     crate::xlog_info!("d3d11x: CreateDeferredContext(X) -> hr={:#x} ctx={:#x}", hr as u32, if out.is_null() { 0 } else { *out as usize });
     hr
@@ -4824,6 +7489,13 @@ unsafe extern "system" fn dev_create_placement_buffer(
         child.placement_va = va;
         child.placement_size = d.ByteWidth;
         child.placement_bind = d.BindFlags;
+        child.placement_fast_ok = u8::from(has_readable);
+        // A newly created COM resource may reuse a previous buffer's address.
+        if d.BindFlags == 4 && is_abi_v2() {
+            placement_cache::invalidate(child.inner);
+            let ctx = (*this.cast::<D3D11DeviceXObj>()).ctx_wrapper;
+            if !ctx.is_null() { child.placement_context = ctx_inner(ctx); }
+        }
     }
     static N: AtomicU32 = AtomicU32::new(0);
     if N.fetch_add(1, Ordering::Relaxed) < 8 {
@@ -4835,15 +7507,175 @@ unsafe extern "system" fn dev_create_placement_buffer(
     hr
 }
 
+unsafe extern "system" fn dev_create_placement_tex1d(
+    this: *mut c_void,
+    desc: *const D3D11_TEXTURE1D_DESC,
+    tile_mode: u32,
+    pitch: u32,
+    va: *mut c_void,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    let mut d = *desc;
+    d.Usage = D3D11_USAGE_DEFAULT;
+    d.CPUAccessFlags = 0;
+    let hr = dev_create_tex1d(this, &d, ptr::null(), out);
+    static N: AtomicU32 = AtomicU32::new(0);
+    if N.fetch_add(1, Ordering::Relaxed) < 8 {
+        crate::xlog_info!(
+            "d3d11x: CreatePlacementTexture1D({}, mips={}, arr={}, fmt={:?}, bind={:#x}, tile={tile_mode}, pitch={pitch}, va={:#x}) -> hr={:#x}",
+            d.Width, d.MipLevels, d.ArraySize, d.Format, d.BindFlags, va as usize, hr as u32
+        );
+    }
+    hr
+}
+
+struct StreamedTexture {
+    va: usize,
+    // Smallest mip index uploaded so far. Zero means the chain is complete.
+    first: AtomicU32,
+    layout: Vec<Gcn2dMipLayout>,
+    bpe: usize,
+    // Preserve a title-supplied minimum when temporarily raising the clamp.
+    saved_lod: AtomicU32,
+}
+
+impl StreamedTexture {
+    fn new(d: &D3D11_TEXTURE2D_DESC, va: usize) -> Self {
+        let mips = if d.MipLevels == 0 { d.Width.max(d.Height).ilog2() + 1 } else { d.MipLevels };
+        let bpe = 1 << crate::hle::xg::element(d.Format.0 as u32).unwrap().0;
+        // RESOURCE_CLAMP permits streaming only a suffix of the mip chain.
+        let layout = if d.MiscFlags & 0x80 != 0 && d.ArraySize == 1 && mips > 1 {
+            gcn_thin_mip_chain(d.Width, d.Height, mips as usize, 1, 4, bpe, Some(&gcn_2d_params(bpe))).0
+        } else {
+            Vec::new()
+        };
+        Self { va, first: AtomicU32::new(mips), layout, bpe, saved_lod: AtomicU32::new(u32::MAX) }
+    }
+}
+
+// A title can reserve placement memory, create the texture and its SRVs, then
+// map the lower-resolution levels before the top mip. Never form a slice
+// across an uncommitted part of the allocation.
+unsafe fn sync_streamed_texture(inner: *mut c_void, res: *mut c_void, pending: &StreamedTexture) {
+    let prev = pending.first.load(Ordering::Acquire) as usize;
+    if res.is_null() || prev == 0 {
+        return;
+    }
+    let mut d = D3D11_TEXTURE2D_DESC::default();
+    let get_desc: unsafe extern "system" fn(*mut c_void, *mut D3D11_TEXTURE2D_DESC) =
+        std::mem::transmute(pc_slot(res, 10));
+    get_desc(res, &mut d);
+    let update: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *const D3D11BoxRaw, *const c_void, u32, u32) =
+        std::mem::transmute(pc_slot(inner, 48));
+    if pending.layout.is_empty() {
+        let Some((bufs, subs)) = build_detiled_subresources(&d, 14, pending.va as *const c_void) else { return };
+        if bufs[0].iter().all(|&x| x == 0) {
+            return;
+        }
+        for (i, sub) in subs.iter().enumerate() {
+            update(inner, res, i as u32, ptr::null(), sub.pSysMem, sub.SysMemPitch, sub.SysMemSlicePitch);
+        }
+        pending.first.store(0, Ordering::Release);
+        return;
+    }
+
+    let bpe = pending.bpe;
+    let mut first = prev;
+    for (m, &mip) in pending.layout[..prev].iter().enumerate().rev() {
+        let src = (pending.va + mip.offset) as *const c_void;
+        let size = mip.pitch_elems * mip.height_elems * bpe;
+        if readable_cpu_bytes(src) == 0 { break; }
+        // Physical pages can be mapped as separate adjacent regions, or
+        // change while streaming. Copy a complete level before detiling.
+        use windows_sys::Win32::System::{Diagnostics::Debug::ReadProcessMemory, Threading::GetCurrentProcess};
+        let mut bytes = vec![0u8; size];
+        let mut read = 0;
+        if ReadProcessMemory(GetCurrentProcess(), src, bytes.as_mut_ptr().cast(), size, &mut read) == 0 || read != size {
+            break;
+        }
+        if bytes.iter().all(|&b| b == 0) { break; }
+        let bw = ((d.Width >> m) as usize).div_ceil(4).max(1);
+        let bh = ((d.Height >> m) as usize).div_ceil(4).max(1);
+        let mut linear = vec![0; bw * bh * bpe];
+        detile_thin_mip(&mut linear, &bytes, 0, mip, bw, bh, bpe, &gcn_2d_params(bpe), 0);
+        if linear.iter().all(|&b| b == 0) { break; }
+        update(inner, res, m as u32, ptr::null(), linear.as_ptr().cast(), (bw * bpe) as u32, linear.len() as u32);
+        first = m;
+    }
+    if first < prev {
+        let get: unsafe extern "system" fn(*mut c_void, *mut c_void) -> f32 = std::mem::transmute(pc_slot(inner, 56));
+        let set: unsafe extern "system" fn(*mut c_void, *mut c_void, f32) = std::mem::transmute(pc_slot(inner, 55));
+        let lod = get(inner, res);
+        let saved = pending.saved_lod.load(Ordering::Relaxed);
+        let requested = if saved != u32::MAX && lod == prev as f32 { f32::from_bits(saved) } else { lod };
+        let clamped = requested.max(first as f32);
+        if clamped != lod {
+            set(inner, res, clamped);
+        }
+        let restore = if clamped > requested { requested.to_bits() } else { u32::MAX };
+        pending.saved_lod.store(restore, Ordering::Relaxed);
+        pending.first.store(first as u32, Ordering::Release);
+    }
+}
+
 unsafe extern "system" fn dev_create_placement_tex2d(
     this: *mut c_void,
     desc: *const D3D11_TEXTURE2D_DESC,
-    _tile_mode: u32,
-    _pitch: u32,
-    _va: *mut c_void,
+    tile_mode: u32,
+    pitch: u32,
+    va: *mut c_void,
     out: *mut *mut c_void,
 ) -> HRESULT {
-    dev_create_tex2d(this, desc, ptr::null(), out)
+    let mut d = *desc;
+    d.Usage = D3D11_USAGE_DEFAULT;
+    d.CPUAccessFlags = 0;
+    let try_detile = d.SampleDesc.Count <= 1 && (d.BindFlags & (0x20 | 0x40)) == 0 && !va.is_null();
+    let detiled = if try_detile { build_detiled_subresources(&d, tile_mode, va) } else { None };
+    let init_ptr = detiled
+        .as_ref()
+        .map(|(_, s)| s.as_ptr() as *const c_void)
+        .unwrap_or(ptr::null());
+    let mut hr = dev_create_tex2d(this, &d, init_ptr, out);
+    if hr < 0 && !init_ptr.is_null() {
+        hr = dev_create_tex2d(this, &d, ptr::null(), out);
+    }
+    if hr >= 0 && !out.is_null() && !(*out).is_null() && try_detile && tile_mode == 14 && d.BindFlags == 0x8
+        && matches!(crate::hle::xg::element(d.Format.0 as u32), Some((_, 4)))
+        && detiled.as_ref().is_none_or(|(bufs, _)| bufs[0].iter().all(|&x| x == 0))
+    {
+        let child = &mut *(*out as *mut D3D11ChildObj);
+        child.pending_texture = Some(std::sync::Arc::new(StreamedTexture::new(&d, va as usize)));
+    }
+    static N: AtomicU32 = AtomicU32::new(0);
+    if N.fetch_add(1, Ordering::Relaxed) < 8 {
+        crate::xlog_info!(
+            "d3d11x: CreatePlacementTexture2D({}x{}, mips={}, arr={}, fmt={:?}, ms={}, bind={:#x}, tile={tile_mode}, pitch={pitch}, va={:#x}, detiled={}) -> hr={:#x}",
+            d.Width, d.Height, d.MipLevels, d.ArraySize, d.Format, d.SampleDesc.Count, d.BindFlags, va as usize, detiled.is_some(), hr as u32
+        );
+    }
+    hr
+}
+
+unsafe extern "system" fn dev_create_placement_tex3d(
+    this: *mut c_void,
+    desc: *const D3D11_TEXTURE3D_DESC,
+    tile_mode: u32,
+    pitch: u32,
+    va: *mut c_void,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    let mut d = *desc;
+    d.Usage = D3D11_USAGE_DEFAULT;
+    d.CPUAccessFlags = 0;
+    let hr = dev_create_tex3d(this, &d, ptr::null(), out);
+    static N: AtomicU32 = AtomicU32::new(0);
+    if N.fetch_add(1, Ordering::Relaxed) < 8 {
+        crate::xlog_info!(
+            "d3d11x: CreatePlacementTexture3D({}x{}x{}, mips={}, fmt={:?}, bind={:#x}, tile={tile_mode}, pitch={pitch}, va={:#x}) -> hr={:#x}",
+            d.Width, d.Height, d.Depth, d.MipLevels, d.Format, d.BindFlags, va as usize, hr as u32
+        );
+    }
+    hr
 }
 
 unsafe extern "system" fn dev_create_placement_rt_tex2d(
@@ -4909,7 +7741,10 @@ dev_fwd!(dev_s42, 41); dev_fwd!(dev_s43, 42);
 macro_rules! dev_x_log {
     ($name:ident, $slot:expr) => {
         unsafe extern "system" fn $name(_this: *mut c_void, a1: usize, a2: usize, a3: usize) -> HRESULT {
-            crate::xlog_warn!("d3d11x: ID3D11DeviceX::vtable[{}]({:#x}, {:#x}, {:#x}) stubbed -> S_OK", $slot, a1, a2, a3);
+            static N: AtomicU32 = AtomicU32::new(0);
+            if N.fetch_add(1, Ordering::Relaxed) < 8 {
+                crate::xlog_warn!("d3d11x: ID3D11DeviceX::vtable[{}]({:#x}, {:#x}, {:#x}) stubbed -> S_OK", $slot, a1, a2, a3);
+            }
             S_OK
         }
     };
@@ -5081,7 +7916,11 @@ unsafe extern "system" fn dma_copy_resource(
     if !pc_ctx.is_null() && !pc_dst.is_null() && !pc_src.is_null() {
         let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) =
             std::mem::transmute(pc_slot(pc_ctx, 47));
+        // A draw can repopulate the shadow between invalidation and
+        // the driver's serialized DMA copy. Discard that snapshot too.
+        placement_cache::invalidate(pc_dst);
         f(pc_ctx, pc_dst, pc_src);
+        placement_cache::invalidate(pc_dst);
         static N: AtomicU32 = AtomicU32::new(0);
         if N.fetch_add(1, Ordering::Relaxed) < 6 {
             crate::xlog_info!("d3d11x: DMA::CopyResource(dst={:#x}, src={:#x})", dst as usize, src as usize);
@@ -5107,7 +7946,11 @@ unsafe extern "system" fn dma_copy_subresource_region(
     if !pc_ctx.is_null() && !pc_dst.is_null() && !pc_src.is_null() {
         let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32, u32, u32, *mut c_void, u32, *const c_void) =
             std::mem::transmute(pc_slot(pc_ctx, 46));
+        // A draw can repopulate the shadow between invalidation and
+        // the driver's serialized DMA copy. Discard that snapshot too.
+        placement_cache::invalidate(pc_dst);
         f(pc_ctx, pc_dst, dst_sub, dx, dy, dz, pc_src, src_sub, src_box);
+        placement_cache::invalidate(pc_dst);
     }
 }
 
@@ -5173,7 +8016,7 @@ unsafe extern "system" fn dev_create_dma_engine_ctx(
 dev_x_log!(dev_x45, 45); dev_x_log!(dev_x46, 46); dev_x_log!(dev_x47, 47); dev_x_log!(dev_x48, 48);
 dev_x_log!(dev_x49, 49); dev_x_log!(dev_x50, 50); dev_x_log!(dev_x52, 52); dev_x_log!(dev_x53, 53);
 dev_x_log!(dev_x54, 54); dev_x_log!(dev_x56, 56); dev_x_log!(dev_x57, 57); dev_x_log!(dev_x58, 58);
-dev_x_log!(dev_x63, 63); dev_x_log!(dev_x65, 65); dev_x_log!(dev_x66, 66);
+dev_x_log!(dev_x66, 66);
 dev_x_log!(dev_x68, 68); dev_x_log!(dev_x69, 69); dev_x_log!(dev_x72, 72);
 dev_x_log!(dev_x73, 73); dev_x_log!(dev_x75, 75); dev_x_log!(dev_x76, 76);
 dev_x_log!(dev_x77, 77); dev_x_log!(dev_x78, 78); dev_x_log!(dev_x79, 79);
@@ -5214,9 +8057,9 @@ fn device_x_vtbl() -> &'static [usize; 90] {
         s[60] = dev_is_fence_pending as usize;
         s[61] = dev_is_res_pending as usize;
         s[62] = dev_create_placement_buffer as usize;
-        s[63] = dev_x63 as usize;
+        s[63] = dev_create_placement_tex1d as usize;
         s[64] = dev_create_placement_tex2d as usize;
-        s[65] = dev_x65 as usize;
+        s[65] = dev_create_placement_tex3d as usize;
         s[66] = dev_x66 as usize;
         s[67] = dev_create_sampler_x as usize;
         s[68] = dev_create_deferred_ctx as usize; // CreateDeferredContextX
@@ -5310,7 +8153,7 @@ unsafe fn make_wrapped_device_and_context(
         inner: raw_dev,
         ctx_wrapper: ptr::null_mut(),
     }));
-    let ctx_wrap = wrap_context_x(raw_ctx, dev_box as *mut c_void, false);
+    let ctx_wrap = wrap_context_x(raw_ctx, dev_box as *mut c_void);
     ctx_add_ref(ctx_wrap); // 1 held by dev_box.ctx_wrapper, 1 returned to caller
     (*dev_box).ctx_wrapper = ctx_wrap;
     let _ = LAST_DEV_WRAPPER.compare_exchange(0, dev_box as usize, Ordering::AcqRel, Ordering::Acquire);
@@ -5663,37 +8506,39 @@ struct Gcn2dMipLayout {
 }
 
 /// Computes per-mip offsets, element pitches, element heights, and 2D/1D tiling mode for an
-/// Xbox One GCN `XG_TILE_MODE_2D_THIN_1` (14) texture surface.
+/// Xbox One GCN thin texture surface. Pass no macro-tile parameters for a chain
+/// that starts in 1D mode.
 ///
 /// On AMD Sea Islands (GFX7 / CIK), mip 0 is always 2D-macro-tiled with its width padded to a
 /// multiple of `macro_w` (`pitch0`). Smaller mip levels (`m >= 1`) transition to `1D_THIN` once
 /// `mw < macro_w || mh < macro_h`, and their element pitch inherits `pitch0 >> m` (clamped to
 /// `max(mw, 8)` and aligned to 8 elements) rather than shrinking directly to `align8(mw)`.
-fn gcn_2d_thin1_mip_chain(
+fn gcn_thin_mip_chain(
     width: u32,
     height: u32,
     mips: usize,
     array_sz: usize,
     blk_dim: usize,
     bpe: usize,
-    p2d: &Gcn2dParams,
+    p2d: Option<&Gcn2dParams>,
 ) -> (Vec<Gcn2dMipLayout>, usize) {
+    let (macro_w, macro_h) = p2d.map_or((8, 8), |p| (p.macro_w, p.macro_h));
     let bw0 = (width.max(1) as usize + blk_dim - 1) / blk_dim;
-    let pitch0 = (bw0 + p2d.macro_w - 1) & !(p2d.macro_w - 1);
-    let macro_align = (p2d.macro_w * p2d.macro_h * bpe).max(256);
+    let pitch0 = (bw0 + macro_w - 1) & !(macro_w - 1);
+    let macro_align = (macro_w * macro_h * bpe).max(256);
     let mut out = Vec::with_capacity(mips);
     let mut cur = 0usize;
     for m in 0..mips {
         let mw = ((width >> m).max(1) as usize + blk_dim - 1) / blk_dim;
         let mh = ((height >> m).max(1) as usize + blk_dim - 1) / blk_dim;
-        let is_2d = m == 0 || (mw >= p2d.macro_w && mh >= p2d.macro_h);
+        let is_2d = p2d.is_some() && (m == 0 || (mw >= macro_w && mh >= macro_h));
         let align = if is_2d { macro_align } else { 256 };
         cur = (cur + align - 1) & !(align - 1);
         let offset = cur;
         let (pw, ph) = if is_2d {
             (
-                (mw + p2d.macro_w - 1) & !(p2d.macro_w - 1),
-                (mh + p2d.macro_h - 1) & !(p2d.macro_h - 1),
+                (mw + macro_w - 1) & !(macro_w - 1),
+                (mh + macro_h - 1) & !(macro_h - 1),
             )
         } else {
             let pw_base = (pitch0 >> m).max(mw);
@@ -5708,6 +8553,48 @@ fn gcn_2d_thin1_mip_chain(
         cur += pw * ph * bpe * array_sz;
     }
     (out, cur)
+}
+
+fn detile_thin_mip(
+    out_buf: &mut [u8], src: &[u8], slice_base: usize, mip: Gcn2dMipLayout,
+    bw: usize, bh: usize, bpe: usize, p2d: &Gcn2dParams, face: usize,
+) {
+    let row_pitch = bw * bpe;
+    if mip.is_2d {
+        // The bank rotation advances by (numBanks / 2 - 1) per face.
+        let bank = (face * (p2d.banks / 2 - 1)) & (p2d.banks - 1);
+        let rotation = bank << (8 + p2d.pipe_bits);
+        for y in 0..bh {
+            for x in 0..bw {
+                let s_off =
+                    slice_base + (gcn_2d_thin1_offset(x, y, mip.pitch_elems, bpe, p2d) ^ rotation);
+                if s_off + bpe <= src.len() {
+                    let d_off = y * row_pitch + x * bpe;
+                    out_buf[d_off..d_off + bpe]
+                        .copy_from_slice(&src[s_off..s_off + bpe]);
+                }
+            }
+        }
+    } else {
+        let tiles_per_row = mip.pitch_elems >> 3;
+        for y in 0..bh {
+            for x in 0..bw {
+                let micro_idx = (x & 1)
+                    | ((y & 1) << 1)
+                    | (((x >> 1) & 1) << 2)
+                    | (((y >> 1) & 1) << 3)
+                    | (((x >> 2) & 1) << 4)
+                    | (((y >> 2) & 1) << 5);
+                let tile_idx = (y >> 3) * tiles_per_row + (x >> 3);
+                let s_off = slice_base + (tile_idx * 64 + micro_idx) * bpe;
+                if s_off + bpe <= src.len() {
+                    let d_off = y * row_pitch + x * bpe;
+                    out_buf[d_off..d_off + bpe]
+                        .copy_from_slice(&src[s_off..s_off + bpe]);
+                }
+            }
+        }
+    }
 }
 
 /// Detiles an Xbox One GCN placement 2D texture (LINEAR=8, 1D_THIN=13, 2D_THIN_1=14) into
@@ -5735,8 +8622,11 @@ unsafe fn build_detiled_subresources(
     let mut bufs: Vec<Vec<u8>> = Vec::with_capacity(array_sz * mips);
     let mut subs: Vec<D3D11_SUBRESOURCE_DATA> = Vec::with_capacity(array_sz * mips);
 
-    // Pre-build xg::Texture for 1D_THIN (tile_mode == 13) or other non-linear/non-2D_THIN_1 modes.
-    let xg_tex = if tile_mode != 8 && tile_mode != 14 {
+    // GCN stores a compressed cube mip-major, with two padding slices after
+    // the six faces. Only the six actual faces are D3D11 subresources.
+    let cube = d.MiscFlags & 0x4 != 0 && array_sz == 6 && blk_dim == 4;
+    let thin = tile_mode == 14 || (tile_mode == 13 && cube);
+    let xg_tex = if tile_mode != 8 && !thin {
         let mut d12 = [0u8; 0x38];
         d12[0x00..0x04].copy_from_slice(&3u32.to_le_bytes()); // TEXTURE2D
         d12[0x10..0x18].copy_from_slice(&(d.Width.max(1) as u64).to_le_bytes());
@@ -5754,8 +8644,9 @@ unsafe fn build_detiled_subresources(
     };
 
     let p2d = gcn_2d_params(bpe);
-    let mips_2d = if tile_mode == 14 {
-        gcn_2d_thin1_mip_chain(d.Width, d.Height, mips, array_sz, blk_dim, bpe, &p2d).0
+    let thin_mips = if thin {
+        let slices = if cube { 8 } else { array_sz };
+        gcn_thin_mip_chain(d.Width, d.Height, mips, slices, blk_dim, bpe, (tile_mode == 14).then_some(&p2d)).0
     } else {
         Vec::new()
     };
@@ -5781,41 +8672,11 @@ unsafe fn build_detiled_subresources(
                     }
                 }
                 linear_off += src_pitch * bh;
-            } else if tile_mode == 14 {
-                let mip = mips_2d[m];
+            } else if thin {
+                let mip = thin_mips[m];
                 let slice_base = mip.offset + slice * mip.pitch_elems * mip.height_elems * bpe;
-                if mip.is_2d {
-                    for y in 0..bh {
-                        for x in 0..bw {
-                            let s_off =
-                                slice_base + gcn_2d_thin1_offset(x, y, mip.pitch_elems, bpe, &p2d);
-                            if s_off + bpe <= src.len() {
-                                let d_off = y * row_pitch + x * bpe;
-                                out_buf[d_off..d_off + bpe]
-                                    .copy_from_slice(&src[s_off..s_off + bpe]);
-                            }
-                        }
-                    }
-                } else {
-                    let tiles_per_row = mip.pitch_elems >> 3;
-                    for y in 0..bh {
-                        for x in 0..bw {
-                            let micro_idx = (x & 1)
-                                | ((y & 1) << 1)
-                                | (((x >> 1) & 1) << 2)
-                                | (((y >> 1) & 1) << 3)
-                                | (((x >> 2) & 1) << 4)
-                                | (((y >> 2) & 1) << 5);
-                            let tile_idx = (y >> 3) * tiles_per_row + (x >> 3);
-                            let s_off = slice_base + (tile_idx * 64 + micro_idx) * bpe;
-                            if s_off + bpe <= src.len() {
-                                let d_off = y * row_pitch + x * bpe;
-                                out_buf[d_off..d_off + bpe]
-                                    .copy_from_slice(&src[s_off..s_off + bpe]);
-                            }
-                        }
-                    }
-                }
+                let face = if cube { slice } else { 0 };
+                detile_thin_mip(&mut out_buf, src, slice_base, mip, bw, bh, bpe, &p2d, face);
             } else if let Some(ref tex) = xg_tex {
                 for y in 0..bh {
                     for x in 0..bw {
@@ -6123,8 +8984,10 @@ pub unsafe extern "system" fn DXGIXPresentArray(
     if pp_swap_chains.is_null() || num_swap_chains == 0 {
         return S_OK;
     }
-    static N: AtomicU32 = AtomicU32::new(0);
-    let c = N.fetch_add(1, Ordering::Relaxed);
+    // A blocked blit or Present still owns this frame, even when no more
+    // software lists arrive. Count concurrent callers across swap chains.
+    PRESENTS_IN_FLIGHT.fetch_add(1, Ordering::Relaxed);
+    let c = PRESENT_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     if c < 5 {
         crate::xlog_info!(
             "d3d11x: DXGIXPresentArray(#{c}, n={num_swap_chains}, sync={sync_interval}, flags={flags:#x}) ENTER [draw={}, drawIdx={}, drawIdxInst={}, fastCB={}, omRT={}, clearRTV={}, map={}/{}, unmap={}]",
@@ -6182,6 +9045,7 @@ pub unsafe extern "system" fn DXGIXPresentArray(
             }
         }
     }
+    PRESENTS_IN_FLIGHT.fetch_sub(1, Ordering::Relaxed);
     S_OK
 }
 
@@ -6195,11 +9059,111 @@ pub unsafe extern "system" fn DXGIXGetFrameStatistics(
     S_OK
 }
 
+static PRESENTS_IN_FLIGHT: AtomicU32 = AtomicU32::new(0);
+static VLINE_SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
+static PRESENT_SEQUENCE: AtomicU32 = AtomicU32::new(0);
+static VLINE_EVENTS: std::sync::Mutex<Vec<VLineEvent>> = std::sync::Mutex::new(Vec::new());
+static VLINE_THREAD_STARTED: AtomicBool = AtomicBool::new(false);
+
+#[derive(Default)]
+struct VLineClock {
+    frame: Option<u32>,
+    work: u64,
+    idle: u8,
+    skipped: u8,
+}
+
+impl VLineClock {
+    // At the primary frame boundary a second wake during the same software
+    // submission can advance the producer past an unfinished particle list.
+    // Coalesce during submission and presentation. If the title waits for
+    // an event before presenting, two quiet refreshes restore the idle clock.
+    fn due(&mut self, frame: u32, work: u64, presenting: bool) -> bool {
+        let new_frame = self.frame != Some(frame);
+        self.frame = Some(frame);
+        self.idle = if new_frame {
+            2
+        } else if presenting || self.work != work {
+            0
+        } else {
+            self.idle.saturating_add(1)
+        };
+        self.work = work;
+        // A producer can also keep submitting work while another thread
+        // waits for a refresh. Always let a waiter through within eight ticks.
+        if frame == 0 || new_frame || self.idle >= 2 || self.skipped >= 7 {
+            self.skipped = 0;
+            return true;
+        }
+        self.skipped += 1;
+        false
+    }
+}
+
+struct VLineEvent {
+    counter: u32,
+    line: u32,
+    handle: usize,
+    clock: VLineClock,
+}
+
+fn ensure_vline_ticker_started() {
+    if VLINE_THREAD_STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let started = std::thread::Builder::new()
+        .name("ucl-d3d11x-vline".into())
+        .spawn(|| {
+            use windows_sys::Win32::Foundation::{GetLastError, ERROR_INVALID_HANDLE};
+            use windows_sys::Win32::System::Threading::SetEvent;
+            use std::time::{Duration, Instant};
+            let period = Duration::from_nanos(16_666_667);
+            let mut next = Instant::now() + period;
+            loop {
+                std::thread::sleep(next.saturating_duration_since(Instant::now()));
+                next += period;
+                let now = Instant::now();
+                if next <= now { next = now + period; }
+
+                let frame = PRESENT_SEQUENCE.load(Ordering::Relaxed);
+                let work = VLINE_SUBMISSIONS.load(Ordering::Relaxed);
+                let presenting = PRESENTS_IN_FLIGHT.load(Ordering::Relaxed) != 0;
+                // Keep unregister and SetEvent ordered even if Windows reuses a handle.
+                VLINE_EVENTS.lock().unwrap().retain_mut(|e| {
+                    if is_abi_v2() && e.counter == 0 && e.line == 0
+                        && !e.clock.due(frame, work, presenting)
+                    {
+                        return true;
+                    }
+                    unsafe { SetEvent(e.handle as *mut c_void) != 0 || GetLastError() != ERROR_INVALID_HANDLE }
+                });
+            }
+        });
+    if started.is_err() { VLINE_THREAD_STARTED.store(false, Ordering::Release); }
+}
+
 pub unsafe extern "system" fn DXGIXSetVLineNotification(
-    _counter: u32,
-    _line: u32,
-    _event: *mut c_void,
+    counter: u32,
+    line: u32,
+    event: *mut c_void,
 ) -> HRESULT {
+    let ev = event as usize;
+    {
+        let mut g = VLINE_EVENTS.lock().unwrap();
+        g.retain(|e| e.counter != counter);
+        if ev != 0 {
+            g.push(VLineEvent { counter, line, handle: ev, clock: VLineClock::default() });
+        }
+    }
+    if ev != 0 {
+        ensure_vline_ticker_started();
+    }
+    static N: AtomicU32 = AtomicU32::new(0);
+    if N.fetch_add(1, Ordering::Relaxed) < 8 {
+        crate::xlog_info!(
+            "d3d11x: DXGIXSetVLineNotification(counter={counter}, line={line}, event={ev:#x}) -> S_OK"
+        );
+    }
     S_OK
 }
 
@@ -6298,7 +9262,7 @@ mod tests {
 
         for &(w, h, mips, blk, bpe, expected) in cases {
             let p2d = gcn_2d_params(bpe);
-            let (_, total) = gcn_2d_thin1_mip_chain(w, h, mips, 1, blk, bpe, &p2d);
+            let (_, total) = gcn_thin_mip_chain(w, h, mips, 1, blk, bpe, Some(&p2d));
             assert_eq!(
                 total, expected,
                 "size mismatch for {w}x{h} mips={mips} blk={blk} bpe={bpe}"
@@ -6308,11 +9272,62 @@ mod tests {
         // Verify 128x128 BC2/BC3 mip 1 inherits pitch0 >> 1 = 32 elements (not 16)
         // so mip 2 starts at offset 40960 (32768 + 32*16*16), not 36864.
         let p2d = gcn_2d_params(16);
-        let (levels, _) = gcn_2d_thin1_mip_chain(128, 128, 8, 1, 4, 16, &p2d);
+        let (levels, _) = gcn_thin_mip_chain(128, 128, 8, 1, 4, 16, Some(&p2d));
         assert_eq!(levels[0], Gcn2dMipLayout { offset: 0, pitch_elems: 64, height_elems: 32, is_2d: true });
         assert_eq!(levels[1], Gcn2dMipLayout { offset: 32768, pitch_elems: 32, height_elems: 16, is_2d: false });
         assert_eq!(levels[2], Gcn2dMipLayout { offset: 40960, pitch_elems: 16, height_elems: 8, is_2d: false });
         assert_eq!(levels[3], Gcn2dMipLayout { offset: 43008, pitch_elems: 8, height_elems: 8, is_2d: false });
+    }
+
+    #[test]
+    fn gcn_cube_mips_skip_padding_without_exposing_extra_faces() {
+        let mut d = D3D11_TEXTURE2D_DESC::default();
+        d.Width = 512;
+        d.Height = 512;
+        d.MipLevels = 10;
+        d.ArraySize = 6;
+        d.Format = DXGI_FORMAT(95); // BC6H_UF16
+        d.MiscFlags = 0x4; // D3D11_RESOURCE_MISC_TEXTURECUBE
+        // The two unused slices after each level stay zero. Mark the first
+        // block of every face on both sides of the 2D-to-1D transition.
+        let mut src = vec![0u8; 2_834_432];
+        for (face, bank) in [0, 3, 6, 1, 4, 7].into_iter().enumerate() {
+            src[face * 262_144 + bank * 1024] = 10 + face as u8;
+            src[2_097_152 + face * 65_536 + bank * 1024] = 20 + face as u8;
+            src[2_621_440 + face * 16_384] = 30 + face as u8;
+        }
+        let (bytes, subs) = unsafe { build_detiled_subresources(&d, 14, src.as_ptr().cast()) }.unwrap();
+        assert_eq!(subs.len(), 60);
+        for face in 0..6 {
+            for mip in 0..3 {
+                assert_eq!(bytes[face * 10 + mip][0], ((mip + 1) * 10 + face) as u8);
+            }
+        }
+    }
+
+    #[test]
+    fn gcn_1d_cube_stores_faces_together_within_each_mip() {
+        let mut d = D3D11_TEXTURE2D_DESC::default();
+        d.Width = 32;
+        d.Height = 32;
+        d.MipLevels = 6;
+        d.ArraySize = 6;
+        d.Format = DXGI_FORMAT(95);
+        d.MiscFlags = 0x4;
+        // Even the last BC6H level occupies one 8x8 microtile per face.
+        let mut src = vec![0u8; 49_152];
+        for mip in 0..6 {
+            for face in 0..6 {
+                src[mip * 8192 + face * 1024] = (mip * 8 + face + 1) as u8;
+            }
+        }
+        let (bytes, subs) = unsafe { build_detiled_subresources(&d, 13, src.as_ptr().cast()) }.unwrap();
+        assert_eq!(subs.len(), 36);
+        for face in 0..6 {
+            for mip in 0..6 {
+                assert_eq!(bytes[face * 6 + mip][0], (mip * 8 + face + 1) as u8);
+            }
+        }
     }
 
     #[test]
@@ -6321,7 +9336,7 @@ mod tests {
         // the tiled surface footprint (no collisions or out-of-bounds writes).
         for bpe in [4usize, 8, 16] {
             let p2d = gcn_2d_params(bpe);
-            let (levels, total) = gcn_2d_thin1_mip_chain(128, 128, 1, 1, 1, bpe, &p2d);
+            let (levels, total) = gcn_thin_mip_chain(128, 128, 1, 1, 1, bpe, Some(&p2d));
             let lv = levels[0];
             assert!(lv.is_2d);
             let pitch = lv.pitch_elems;
@@ -6466,5 +9481,931 @@ mod tests {
         assert_eq!(decode_xbox_v2_topology(17u64 << 41), Some(4)); // DI_PT_RECTLIST -> TRIANGLELIST
         assert_eq!(decode_xbox_v2_topology((9u64 << 41) | (3u64 << 52)), Some(35)); // 3-cp patchlist
         assert_eq!(convert_misc_flags(D3D11X_MISC_FLAGS_MASK | 0x4), 0x4);
+    }
+
+    #[test]
+    fn resource_batch_replays_cb_srv_and_sampler_inline_descriptors() {
+        use std::sync::Mutex;
+        static CALLS: Mutex<Vec<(usize, u32, usize)>> = Mutex::new(Vec::new());
+
+        macro_rules! rec_fn {
+            ($name:ident, $slot_id:expr) => {
+                unsafe extern "system" fn $name(_this: *mut c_void, start: u32, num: u32, arr: *const *mut c_void) {
+                    if num == 1 && !arr.is_null() {
+                        CALLS.lock().unwrap().push(($slot_id, start, (*arr) as usize));
+                    }
+                }
+            };
+        }
+        rec_fn!(rec_ps_srv, 8);
+        rec_fn!(rec_vs_smp, 26);
+        rec_fn!(rec_cs_cb, 71);
+
+        unsafe {
+            assert_eq!(std::mem::align_of::<D3D11ChildObj>(), 16);
+            assert_eq!(std::mem::offset_of!(D3D11ChildObj, xbox_data), 0x20);
+            assert_eq!(std::mem::offset_of!(D3D11ChildObj, xbox_data) + 16, 0x30);
+
+            // Mock PC context vtable
+            let mut pc_vtbl = [0usize; 80];
+            pc_vtbl[8] = rec_ps_srv as usize;
+            pc_vtbl[26] = rec_vs_smp as usize;
+            pc_vtbl[71] = rec_cs_cb as usize;
+            #[repr(C)]
+            struct MockPcCtx {
+                vtbl: *const usize,
+            }
+            let mut mock_pc = MockPcCtx { vtbl: pc_vtbl.as_ptr() };
+
+            D3D11_STD_ABI.store(false, Ordering::Release);
+            D3D11X_ABI_V2.store(true, Ordering::Release);
+            let ctx = wrap_context_x(&mut mock_pc as *mut _ as *mut c_void, ptr::null_mut());
+
+            // Build fake wrapped CB, SRV, and Sampler matching dev_create_* inline layouts
+            unsafe extern "system" fn mock_add_ref(_: *mut c_void) -> u32 { 2 }
+            unsafe extern "system" fn mock_release(_: *mut c_void) -> u32 { 1 }
+            #[repr(C)]
+            struct MockObj { vtbl: *const usize }
+            let mut obj_vtbl = [0usize; 8];
+            obj_vtbl[1] = mock_add_ref as usize;
+            obj_vtbl[2] = mock_release as usize;
+            let mut mock_cb = MockObj { vtbl: obj_vtbl.as_ptr() };
+            let mut mock_srv = MockObj { vtbl: obj_vtbl.as_ptr() };
+            let mut mock_smp = MockObj { vtbl: obj_vtbl.as_ptr() };
+            let pc_cb_sentinel = &mut mock_cb as *mut MockObj as *mut c_void;
+            let pc_srv_sentinel = &mut mock_srv as *mut MockObj as *mut c_void;
+            let pc_smp_sentinel = &mut mock_smp as *mut MockObj as *mut c_void;
+
+            let cb_wrap = wrap_child(pc_cb_sentinel, ChildKind::Resource, ptr::null_mut());
+            (*(cb_wrap as *mut D3D11ChildObj)).xbox_data[0] = DESC_CB_MAGIC;
+            (*(cb_wrap as *mut D3D11ChildObj)).xbox_data[1] = cb_wrap as usize as u64;
+
+            let srv_wrap = wrap_child(pc_srv_sentinel, ChildKind::View, ptr::null_mut());
+            (*(srv_wrap as *mut D3D11ChildObj)).xbox_data[2] = DESC_SRV_MAGIC;
+            (*(srv_wrap as *mut D3D11ChildObj)).xbox_data[3] = pc_srv_sentinel as usize as u64;
+            (*(srv_wrap as *mut D3D11ChildObj)).xbox_data[4] = srv_wrap as usize as u64;
+
+            let smp_wrap = wrap_child(pc_smp_sentinel, ChildKind::State, ptr::null_mut());
+            (*(smp_wrap as *mut D3D11ChildObj)).xbox_data[0] = DESC_SMP_MAGIC;
+            (*(smp_wrap as *mut D3D11ChildObj)).xbox_data[1] = pc_smp_sentinel as usize as u64;
+
+            // Construct a CE-RAM resource batch copying directly from the console inline offsets:
+            // 1) CS CB slot 2 (ce_off = 0x0020, 4 dwords) from [cb_wrap + 0x20]
+            // 2) PS SRV slot 1 (ce_off = 0x6A00 + 0x0140 + 0x20 = 0x6B60, 8 dwords) from [srv_wrap + 0x30]
+            // 3) VS Sampler slot 1 (ce_off = 0x1C40 + 0x1140 + 0x10 = 0x2D90, 4 dwords) from [smp_wrap + 0x20]
+            let mut batch: Vec<u8> = Vec::new();
+            batch.extend_from_slice(&(0x0003_0020u32).to_le_bytes());
+            batch.extend_from_slice(std::slice::from_raw_parts((cb_wrap as *const u8).add(0x20), 16));
+            batch.extend_from_slice(&(0x0007_6B60u32).to_le_bytes());
+            batch.extend_from_slice(std::slice::from_raw_parts((srv_wrap as *const u8).add(0x30), 32));
+            batch.extend_from_slice(&(0x0003_2D90u32).to_le_bytes());
+            batch.extend_from_slice(std::slice::from_raw_parts((smp_wrap as *const u8).add(0x20), 16));
+
+            CALLS.lock().unwrap().clear();
+            ctx_set_fast_resources_from_batch_debug(ctx, batch.as_ptr(), batch.len() as u32);
+            let got = CALLS.lock().unwrap().clone();
+            assert_eq!(
+                got,
+                vec![
+                    (71, 2, pc_cb_sentinel as usize),
+                    (8, 1, pc_srv_sentinel as usize),
+                    (26, 1, pc_smp_sentinel as usize),
+                ]
+            );
+
+            // Clean up context shadows first (releasing RetainedChild refs) before dropping mock wrappers.
+            let v2 = ctx as *mut D3D11ContextXV2Obj;
+            if !(*v2).srv_shadow.is_null() {
+                drop(Box::from_raw((*v2).srv_shadow));
+                (*v2).srv_shadow = ptr::null_mut();
+            }
+            if !(*v2).cb_shadow.is_null() {
+                drop(Box::from_raw((*v2).cb_shadow));
+                (*v2).cb_shadow = ptr::null_mut();
+            }
+            drop(Box::from_raw(v2));
+            drop(Box::from_raw(cb_wrap as *mut D3D11ChildObj));
+            drop(Box::from_raw(srv_wrap as *mut D3D11ChildObj));
+            drop(Box::from_raw(smp_wrap as *mut D3D11ChildObj));
+        }
+    }
+
+    #[test]
+    fn srv_remap_binds_cross_stage_and_restores_original_slot() {
+        use std::sync::Mutex;
+        static CALLS: Mutex<Vec<(usize, u32, usize)>> = Mutex::new(Vec::new());
+
+        unsafe extern "system" fn mock_add_ref(_: *mut c_void) -> u32 { 2 }
+        unsafe extern "system" fn mock_release(_: *mut c_void) -> u32 { 1 }
+        unsafe extern "system" fn mock_ps_srv(_: *mut c_void, start: u32, num: u32, pp: *const *mut c_void) {
+            if num == 1 && !pp.is_null() {
+                CALLS.lock().unwrap().push((8, start, (*pp) as usize));
+            }
+        }
+        unsafe extern "system" fn mock_cs_srv(_: *mut c_void, start: u32, num: u32, pp: *const *mut c_void) {
+            if num == 1 && !pp.is_null() {
+                CALLS.lock().unwrap().push((67, start, (*pp) as usize));
+            }
+        }
+
+        #[repr(C)]
+        struct MockCom {
+            vtbl: *const usize,
+        }
+
+        unsafe {
+            let mut ctx_vtbl = [0usize; 120];
+            ctx_vtbl[1] = mock_add_ref as usize;
+            ctx_vtbl[2] = mock_release as usize;
+            ctx_vtbl[8] = mock_ps_srv as usize;
+            ctx_vtbl[67] = mock_cs_srv as usize;
+
+            let mut obj_vtbl = [0usize; 8];
+            obj_vtbl[1] = mock_add_ref as usize;
+            obj_vtbl[2] = mock_release as usize;
+
+            let mut pc_imm = MockCom { vtbl: ctx_vtbl.as_ptr() };
+            let mut pc_def = MockCom { vtbl: ctx_vtbl.as_ptr() };
+            let mut srv_a = MockCom { vtbl: obj_vtbl.as_ptr() };
+            let mut srv_b = MockCom { vtbl: obj_vtbl.as_ptr() };
+            let mut srv_c = MockCom { vtbl: obj_vtbl.as_ptr() };
+
+            let p_a = &mut srv_a as *mut MockCom as *mut c_void;
+            let p_b = &mut srv_b as *mut MockCom as *mut c_void;
+            let p_c = &mut srv_c as *mut MockCom as *mut c_void;
+
+            let w_a = wrap_child(p_a, ChildKind::View, ptr::null_mut());
+            let w_b = wrap_child(p_b, ChildKind::View, ptr::null_mut());
+            let w_c = wrap_child(p_c, ChildKind::View, ptr::null_mut());
+
+            D3D11_STD_ABI.store(false, Ordering::Release);
+            D3D11X_ABI_V2.store(true, Ordering::Release);
+            let imm = wrap_context_x(&mut pc_imm as *mut MockCom as *mut c_void, ptr::null_mut());
+            let def = wrap_context_x_mode(&mut pc_def as *mut MockCom as *mut c_void, ptr::null_mut(), true);
+
+            CALLS.lock().unwrap().clear();
+            // Bind CS[5] = A, PS[76] = B, PS[80] = C on immediate context.
+            ctx_cs_fast_srv(imm, 5, w_a);
+            ctx_ps_fast_srv(imm, 76, w_b);
+            ctx_ps_fast_srv(imm, 80, w_c);
+            CALLS.lock().unwrap().clear();
+
+            // Record cross-stage remap + override + identity restore on a deferred context.
+            ctx_remap_srv_v2(def, 4, 16, 5, 5);   // PS[16] <= CS[5] (A)
+            ctx_remap_srv_v2(def, 4, 76, 4, 80);  // PS[76] <= PS[80] (C)
+            ctx_remap_srv_v2(def, 4, 76, 4, 76);  // PS[76] <= PS[76] (restore original B!)
+
+            let mut cl: *mut c_void = ptr::null_mut();
+            assert_eq!(ctx_finish_command_list(def, 0, &mut cl), S_OK);
+            ctx_exec_command_list(imm, cl, 0);
+
+            let got = CALLS.lock().unwrap().clone();
+            assert_eq!(
+                got,
+                vec![
+                    (8, 16, p_a as usize),
+                    (8, 76, p_c as usize),
+                    (8, 76, p_b as usize),
+                ]
+            );
+
+            cmdlist_release(cl);
+            drop(Box::from_raw(w_a as *mut D3D11ChildObj));
+            drop(Box::from_raw(w_b as *mut D3D11ChildObj));
+            drop(Box::from_raw(w_c as *mut D3D11ChildObj));
+            ctx_release(def);
+            ctx_release(imm);
+        }
+    }
+
+    #[test]
+    fn cb_remap_binds_cross_stage_and_restores_original_slot() {
+        use std::sync::Mutex;
+        static CALLS: Mutex<Vec<(usize, u32, usize)>> = Mutex::new(Vec::new());
+
+        unsafe extern "system" fn mock_add_ref(_: *mut c_void) -> u32 { 2 }
+        unsafe extern "system" fn mock_release(_: *mut c_void) -> u32 { 1 }
+        unsafe extern "system" fn mock_vs_cb(_: *mut c_void, start: u32, num: u32, arr: *const *mut c_void) {
+            for i in 0..num as usize {
+                CALLS.lock().unwrap().push((7, start + i as u32, *arr.add(i) as usize));
+            }
+        }
+        unsafe extern "system" fn mock_ps_cb(_: *mut c_void, start: u32, num: u32, arr: *const *mut c_void) {
+            for i in 0..num as usize {
+                CALLS.lock().unwrap().push((16, start + i as u32, *arr.add(i) as usize));
+            }
+        }
+        unsafe extern "system" fn mock_cs_cb(_: *mut c_void, start: u32, num: u32, arr: *const *mut c_void) {
+            for i in 0..num as usize {
+                CALLS.lock().unwrap().push((71, start + i as u32, *arr.add(i) as usize));
+            }
+        }
+
+        #[repr(C)]
+        struct MockCom {
+            vtbl: *const usize,
+        }
+
+        unsafe {
+            let mut ctx_vtbl = [0usize; 120];
+            ctx_vtbl[1] = mock_add_ref as usize;
+            ctx_vtbl[2] = mock_release as usize;
+            ctx_vtbl[7] = mock_vs_cb as usize;
+            ctx_vtbl[16] = mock_ps_cb as usize;
+            ctx_vtbl[71] = mock_cs_cb as usize;
+
+            let mut obj_vtbl = [0usize; 8];
+            obj_vtbl[1] = mock_add_ref as usize;
+            obj_vtbl[2] = mock_release as usize;
+
+            let mut pc_imm = MockCom { vtbl: ctx_vtbl.as_ptr() };
+            let mut pc_def = MockCom { vtbl: ctx_vtbl.as_ptr() };
+            let mut cb_a = MockCom { vtbl: obj_vtbl.as_ptr() };
+            let mut cb_b = MockCom { vtbl: obj_vtbl.as_ptr() };
+            let mut cb_c = MockCom { vtbl: obj_vtbl.as_ptr() };
+
+            let p_a = &mut cb_a as *mut MockCom as *mut c_void;
+            let p_b = &mut cb_b as *mut MockCom as *mut c_void;
+            let p_c = &mut cb_c as *mut MockCom as *mut c_void;
+
+            let w_a = wrap_child(p_a, ChildKind::Resource, ptr::null_mut());
+            let w_b = wrap_child(p_b, ChildKind::Resource, ptr::null_mut());
+            let w_c = wrap_child(p_c, ChildKind::Resource, ptr::null_mut());
+
+            D3D11_STD_ABI.store(false, Ordering::Release);
+            D3D11X_ABI_V2.store(true, Ordering::Release);
+            let imm = wrap_context_x(&mut pc_imm as *mut MockCom as *mut c_void, ptr::null_mut());
+            let def = wrap_context_x_mode(&mut pc_def as *mut MockCom as *mut c_void, ptr::null_mut(), true);
+
+            CALLS.lock().unwrap().clear();
+            // Stage CBs on CS[1]=A, PS[0]=B, CS[4]=C on immediate context.
+            ctx_cs_fast_cb(imm, 1, w_a);
+            ctx_ps_fast_cb(imm, 0, w_b);
+            ctx_cs_fast_cb(imm, 4, w_c);
+            CALLS.lock().unwrap().clear();
+
+            // Record cross-stage remap + override + identity restore on a deferred context.
+            ctx_remap_cb_v2(def, 0, 5, 5, 1); // VS[5] <= CS[1] (A)
+            ctx_remap_cb_v2(def, 4, 0, 5, 4); // PS[0] <= CS[4] (C)
+            ctx_remap_cb_v2(def, 4, 0, 4, 0); // PS[0] <= PS[0] (restore original B!)
+
+            let mut cl: *mut c_void = ptr::null_mut();
+            assert_eq!(ctx_finish_command_list(def, 0, &mut cl), S_OK);
+            ctx_exec_command_list(imm, cl, 0);
+
+            let got = CALLS.lock().unwrap().clone();
+            assert_eq!(
+                got,
+                vec![
+                    (7, 5, p_a as usize),
+                    (16, 0, p_c as usize),
+                    (16, 0, p_b as usize),
+                ]
+            );
+
+            cmdlist_release(cl);
+            ctx_release(def);
+            ctx_release(imm);
+            child_release(w_a);
+            child_release(w_b);
+            child_release(w_c);
+        }
+    }
+
+    #[test]
+    fn streamed_texture_uploads_resident_mip_tail_before_the_base() {
+        check_streamed_texture_lod(None);
+        check_streamed_texture_lod(Some(0.25));
+        check_streamed_texture_lod(Some(1.0));
+    }
+
+    fn check_streamed_texture_lod(request: Option<f32>) {
+        use windows_sys::Win32::System::Memory::{
+            VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
+        };
+        struct Reservation(*mut c_void);
+        impl Drop for Reservation {
+            fn drop(&mut self) {
+                unsafe { VirtualFree(self.0, 0, MEM_RELEASE); }
+            }
+        }
+
+        #[repr(C)]
+        struct MockView {
+            vtbl: *const usize,
+            texture: *mut c_void,
+        }
+        #[repr(C)]
+        struct MockContext {
+            vtbl: *const usize,
+            uploads: Vec<(*mut c_void, u32, u8, u32)>,
+            queried: *mut c_void,
+            clamps: Vec<(*mut c_void, f32)>,
+        }
+        unsafe extern "system" fn release(_: *mut c_void) -> u32 { 1 }
+        unsafe extern "system" fn resource(this: *mut c_void, out: *mut *mut c_void) {
+            *out = (*this.cast::<MockView>()).texture;
+        }
+        unsafe extern "system" fn desc(_: *mut c_void, out: *mut D3D11_TEXTURE2D_DESC) {
+            let d = &mut *out;
+            d.Width = 512;
+            d.Height = 512;
+            d.MipLevels = 3;
+            d.ArraySize = 1;
+            d.Format = DXGI_FORMAT(99); // BC7_UNORM_SRGB
+            d.SampleDesc.Count = 1;
+            d.BindFlags = 8;
+            d.MiscFlags = 128; // D3D11_RESOURCE_MISC_RESOURCE_CLAMP
+        }
+        unsafe extern "system" fn update(
+            this: *mut c_void, tex: *mut c_void, sub: u32, _: *const D3D11BoxRaw,
+            src: *const c_void, pitch: u32, _: u32,
+        ) {
+            (*this.cast::<MockContext>()).uploads.push((tex, sub, *src.cast::<u8>(), pitch));
+        }
+        unsafe extern "system" fn get_lod(this: *mut c_void, tex: *mut c_void) -> f32 {
+            let pc = &mut *this.cast::<MockContext>();
+            pc.queried = tex;
+            pc.clamps.last().map_or(0.0, |&(_, lod)| lod)
+        }
+        unsafe extern "system" fn set_lod(this: *mut c_void, tex: *mut c_void, lod: f32) {
+            (*this.cast::<MockContext>()).clamps.push((tex, lod));
+        }
+
+        unsafe {
+            // Mips 0, 1, 2 occupy 256, 64, 16 KiB respectively. VirtualQuery at
+            // the start must fail the readability check even with a resident tail.
+            let reservation = Reservation(VirtualAlloc(ptr::null(), 0x54000, MEM_RESERVE, PAGE_READWRITE));
+            let backing = reservation.0.cast::<u8>();
+            assert!(!backing.is_null());
+            let tail = backing.add(0x40000);
+            assert_eq!(VirtualAlloc(tail.cast(), 0x14000, MEM_COMMIT, PAGE_READWRITE), tail.cast());
+            ptr::write_bytes(tail, 0x22, 0x10000);
+            ptr::write_bytes(backing.add(0x50000), 0x44, 0x4000);
+            assert_eq!(readable_cpu_bytes(backing.cast()), 0);
+
+            let mut slots = [0usize; 57];
+            slots[2] = release as usize;
+            slots[7] = resource as usize;
+            slots[10] = desc as usize;
+            slots[48] = update as usize;
+            slots[55] = set_lod as usize;
+            slots[56] = get_lod as usize;
+            let mut pc = MockContext {
+                vtbl: slots.as_ptr(), uploads: Vec::new(), queried: ptr::null_mut(), clamps: Vec::new(),
+            };
+            let ctx = ptr::addr_of_mut!(pc).cast();
+            let mut vt = slots.as_ptr();
+            let tex = ptr::addr_of_mut!(vt).cast();
+            let mut srv = MockView { vtbl: slots.as_ptr(), texture: tex };
+            let res = wrap_child(tex, ChildKind::Resource, ptr::null_mut());
+            let view = wrap_child(ptr::addr_of_mut!(srv).cast(), ChildKind::View, ptr::null_mut());
+            let mut d = D3D11_TEXTURE2D_DESC::default();
+            desc(tex, &mut d);
+            let pending = std::sync::Arc::new(StreamedTexture::new(&d, backing as usize));
+            (*res.cast::<D3D11ChildObj>()).pending_texture = Some(pending.clone());
+            (*view.cast::<D3D11ChildObj>()).pending_texture = Some(pending);
+
+            sync_child_if_placement(ctx, res, ptr::null());
+            pc.uploads.sort_unstable_by_key(|u| u.1);
+            assert_eq!(pc.uploads, [(tex, 1, 0x22, 1024), (tex, 2, 0x44, 512)]);
+            assert_eq!(pc.queried, tex);
+            assert_eq!(pc.clamps, [(tex, 1.0)]);
+            sync_child_if_placement(ctx, view, ptr::null());
+            assert_eq!(pc.uploads.len(), 2);
+            if let Some(lod) = request {
+                let mut wrapper = D3D11ContextStdObj {
+                    vtbl: ptr::null(), refs: AtomicU32::new(1), abi_v2: 2,
+                    dev_wrapper: ptr::null_mut(), inner: ctx,
+                };
+                let this = ptr::addr_of_mut!(wrapper).cast();
+                assert!(ctx_recorder(this).is_none());
+                assert_eq!(ctx_inner(this), ctx);
+                ctx_set_min_lod(this, res, lod);
+                assert_eq!(pc.clamps.last(), Some(&(tex, 1.0)));
+                assert_eq!(ctx_get_min_lod(this, res), lod);
+            }
+
+            assert_eq!(VirtualAlloc(backing.cast(), 0x40000, MEM_COMMIT, PAGE_READWRITE), backing.cast());
+            ptr::write_bytes(backing, 0x11, 0x40000);
+            sync_child_if_placement(ctx, view, ptr::null());
+            if request.is_none() {
+                assert_eq!(pc.clamps, [(tex, 1.0), (tex, 0.0)]);
+            }
+            assert_eq!(pc.clamps.last(), Some(&(tex, request.unwrap_or(0.0))));
+            sync_child_if_placement(ctx, res, ptr::null());
+            sync_child_if_placement(ctx, view, ptr::null());
+            assert_eq!(pc.uploads, [(tex, 1, 0x22, 1024), (tex, 2, 0x44, 512), (tex, 0, 0x11, 2048)]);
+            child_release(view);
+            child_release(res);
+        }
+    }
+
+    #[test]
+    fn streamed_texture_retries_empty_memory_and_uploads_once_across_views() {
+        static UPLOADS: std::sync::Mutex<Vec<(u32, u8, u32)>> = std::sync::Mutex::new(Vec::new());
+        unsafe extern "system" fn release(_: *mut c_void) -> u32 { 1 }
+        unsafe extern "system" fn resource(this: *mut c_void, out: *mut *mut c_void) { *out = this; }
+        unsafe extern "system" fn desc(_: *mut c_void, out: *mut D3D11_TEXTURE2D_DESC) {
+            (*out).Width = 256;
+            (*out).Height = 128;
+            (*out).MipLevels = 2;
+            (*out).ArraySize = 1;
+            (*out).Format = DXGI_FORMAT(99); // BC7_UNORM_SRGB
+        }
+        unsafe extern "system" fn update(
+            _: *mut c_void, _: *mut c_void, sub: u32, _: *const D3D11BoxRaw,
+            src: *const c_void, pitch: u32, _: u32,
+        ) {
+            UPLOADS.lock().unwrap().push((sub, *src.cast::<u8>(), pitch));
+        }
+
+        unsafe {
+            let mut table = [0usize; 49];
+            table[2] = release as usize;
+            table[7] = resource as usize;
+            table[10] = desc as usize;
+            table[48] = update as usize;
+            let mut vt = table.as_ptr();
+            let pc = ptr::addr_of_mut!(vt).cast::<c_void>();
+            let mut backing = vec![0u8; 32_768 + 8192];
+            let mut d = D3D11_TEXTURE2D_DESC::default();
+            desc(pc, &mut d);
+            let pending = std::sync::Arc::new(StreamedTexture::new(&d, backing.as_ptr() as usize));
+            let a = wrap_child(pc, ChildKind::View, ptr::null_mut());
+            let b = wrap_child(pc, ChildKind::View, ptr::null_mut());
+            (*a.cast::<D3D11ChildObj>()).pending_texture = Some(pending.clone());
+            (*b.cast::<D3D11ChildObj>()).pending_texture = Some(pending);
+            sync_child_if_placement(pc, a, ptr::null());
+            assert!(UPLOADS.lock().unwrap().is_empty());
+            backing[0] = 17;
+            backing[32_768] = 42;
+            sync_child_if_placement(pc, b, ptr::null());
+            sync_child_if_placement(pc, a, ptr::null());
+            assert_eq!(*UPLOADS.lock().unwrap(), [(0, 17, 1024), (1, 42, 512)]);
+            child_release(a);
+            child_release(b);
+        }
+    }
+
+    #[test]
+    fn update_subresource_mirrors_into_placement_buffer_va() {
+        use std::sync::Mutex;
+        static LAST_UPLOAD: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+
+        unsafe extern "system" fn mock_add_ref(_: *mut c_void) -> u32 { 2 }
+        unsafe extern "system" fn mock_release(_: *mut c_void) -> u32 { 1 }
+        unsafe extern "system" fn mock_get_type(_: *mut c_void, out: *mut u32) { *out = 1; }
+        unsafe extern "system" fn mock_get_desc(_: *mut c_void, out: *mut D3D11_BUFFER_DESC) {
+            *out = D3D11_BUFFER_DESC {
+                ByteWidth: 64,
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: 4,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+                StructureByteStride: 0,
+            };
+        }
+        unsafe extern "system" fn mock_update_sub(
+            _: *mut c_void,
+            _: *mut c_void,
+            _: u32,
+            _: *const D3D11BoxRaw,
+            src: *const c_void,
+            _: u32,
+            _: u32,
+        ) {
+            let bytes = std::slice::from_raw_parts(src as *const u8, 64).to_vec();
+            *LAST_UPLOAD.lock().unwrap() = bytes;
+        }
+        unsafe extern "system" fn mock_vs_cb(_: *mut c_void, _: u32, _: u32, _: *const *mut c_void) {}
+
+        #[repr(C)]
+        struct MockCom {
+            vtbl: *const usize,
+        }
+
+        unsafe {
+            let mut ctx_vtbl = [0usize; 120];
+            ctx_vtbl[1] = mock_add_ref as usize;
+            ctx_vtbl[2] = mock_release as usize;
+            ctx_vtbl[7] = mock_vs_cb as usize;
+            ctx_vtbl[48] = mock_update_sub as usize;
+
+            let mut buf_vtbl = [0usize; 12];
+            buf_vtbl[1] = mock_add_ref as usize;
+            buf_vtbl[2] = mock_release as usize;
+            buf_vtbl[7] = mock_get_type as usize;
+            buf_vtbl[10] = mock_get_desc as usize;
+
+            let mut pc_imm = MockCom { vtbl: ctx_vtbl.as_ptr() };
+            let mut pc_cb = MockCom { vtbl: buf_vtbl.as_ptr() };
+
+            let mut backing = vec![0u8; 64];
+            let w_cb = wrap_child(&mut pc_cb as *mut _ as *mut c_void, ChildKind::Resource, ptr::null_mut());
+            {
+                let child = &mut *(w_cb as *mut D3D11ChildObj);
+                child.placement_va = backing.as_mut_ptr() as *mut c_void;
+                child.placement_size = 64;
+                child.placement_bind = 4;
+                child.placement_fast_ok = 1;
+                child.placement_context = (&mut pc_imm as *mut MockCom).cast();
+            }
+
+            D3D11_STD_ABI.store(false, Ordering::Release);
+            D3D11X_ABI_V2.store(true, Ordering::Release);
+            let imm = wrap_context_x(&mut pc_imm as *mut _ as *mut c_void, ptr::null_mut());
+
+            let fresh = vec![0x5Au8; 64];
+            ctx_update_subresource(imm, w_cb, 0, ptr::null(), fresh.as_ptr() as *const c_void, 0, 0);
+            assert_eq!(backing, fresh, "UpdateSubresource must mirror bytes into placement_va");
+
+            // Subsequent bind triggers sync_placement_buffer: must upload the fresh bytes, not zeros!
+            LAST_UPLOAD.lock().unwrap().clear();
+            let arr = [w_cb];
+            ctx_p07(imm, 2, 1, arr.as_ptr(), 0, 0);
+            assert_eq!(*LAST_UPLOAD.lock().unwrap(), fresh);
+
+            // A second bind with identical bytes can reuse the previous upload.
+            LAST_UPLOAD.lock().unwrap().clear();
+            ctx_p07(imm, 2, 1, arr.as_ptr(), 0, 0);
+            assert!(LAST_UPLOAD.lock().unwrap().is_empty());
+            backing[33] ^= 0x80;
+            ctx_p07(imm, 2, 1, arr.as_ptr(), 0, 0);
+            assert_eq!(*LAST_UPLOAD.lock().unwrap(), backing);
+
+            // An intervening write to the PC destination invalidates its shadow.
+            ctx_update_subresource(imm, w_cb, 0, ptr::null(), fresh.as_ptr().cast(), 0, 0);
+            LAST_UPLOAD.lock().unwrap().clear();
+            backing[33] ^= 0x80;
+            ctx_p07(imm, 2, 1, arr.as_ptr(), 0, 0);
+            assert_eq!(*LAST_UPLOAD.lock().unwrap(), backing);
+
+            ctx_release(imm);
+            child_release(w_cb);
+        }
+    }
+
+    #[test]
+    fn deferred_rasterizer_state_does_not_leak_between_lists() {
+        #[repr(C)]
+        struct MockContext {
+            vtbl: *const usize,
+            rs: *mut c_void,
+            draws: Vec<*mut c_void>,
+        }
+        #[repr(C)]
+        struct MockState {
+            vtbl: *const usize,
+            refs: u32,
+        }
+        unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+            let state = &mut *(this as *mut MockState);
+            state.refs += 1;
+            state.refs
+        }
+        unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+            let state = &mut *(this as *mut MockState);
+            state.refs -= 1;
+            state.refs
+        }
+        unsafe extern "system" fn set_rs(this: *mut c_void, state: *mut c_void) {
+            (*(this as *mut MockContext)).rs = state;
+        }
+        unsafe extern "system" fn get_rs(this: *mut c_void, out: *mut *mut c_void) {
+            *out = (*(this as *mut MockContext)).rs;
+            if !(*out).is_null() {
+                add_ref(*out);
+            }
+        }
+        unsafe extern "system" fn topology(_: *mut c_void, _: u32) {}
+        unsafe extern "system" fn draw(this: *mut c_void, _: u32, _: u32) {
+            let pc = &mut *(this as *mut MockContext);
+            pc.draws.push(pc.rs);
+        }
+
+        unsafe {
+            let state_vtbl = [0, add_ref as usize, release as usize];
+            let mut initial = MockState { vtbl: state_vtbl.as_ptr(), refs: 1 };
+            let mut overlay = MockState { vtbl: state_vtbl.as_ptr(), refs: 1 };
+            let caller_rs = ptr::addr_of_mut!(initial).cast();
+            let overlay_rs = ptr::addr_of_mut!(overlay).cast();
+            let mut slots = [0usize; 95];
+            slots[13] = draw as usize;
+            slots[24] = topology as usize;
+            slots[43] = set_rs as usize;
+            slots[94] = get_rs as usize;
+            let mut pc = MockContext { vtbl: slots.as_ptr(), rs: caller_rs, draws: Vec::new() };
+            let mut imm: D3D11ContextXV2Obj = std::mem::zeroed();
+            imm.abi_v2 = 1;
+            imm.inner = ptr::addr_of_mut!(pc).cast();
+            let this = ptr::addr_of_mut!(imm).cast();
+            let mut def: D3D11ContextXV2Obj = std::mem::zeroed();
+            let mut rec = DeferredRecorder::new();
+            def.abi_v2 = 1;
+            def.recorder = ptr::addr_of_mut!(rec);
+            let deferred = ptr::addr_of_mut!(def).cast();
+
+            let mut overlay_cl = ptr::null_mut();
+            ctx_rs_set_state(deferred, overlay_rs);
+            ctx_draw(deferred, 3, 0);
+            assert_eq!(ctx_finish_command_list(deferred, 0, &mut overlay_cl), S_OK);
+            let mut world_cl = ptr::null_mut();
+            ctx_draw(deferred, 3, 0);
+            assert_eq!(ctx_finish_command_list(deferred, 0, &mut world_cl), S_OK);
+
+            // A list without its own RS inherits the caller's binding.
+            // A separate overlay must not change the following nested draw.
+            ctx_exec_command_list(deferred, world_cl, 0);
+            let mut scene = ptr::null_mut();
+            assert_eq!(ctx_finish_command_list(deferred, 0, &mut scene), S_OK);
+            ctx_exec_command_list(this, world_cl, 0);
+            ctx_exec_command_list(this, overlay_cl, 0);
+            ctx_exec_command_list(this, scene, 0);
+            assert_eq!(pc.draws, [caller_rs, overlay_rs, ptr::null_mut()]);
+
+            // A nested list with restore enabled returns to the parent's RS.
+            pc.draws.clear();
+            ctx_rs_set_state(deferred, caller_rs);
+            ctx_exec_command_list(deferred, overlay_cl, 1);
+            ctx_exec_command_list(deferred, world_cl, 0);
+            let mut outer = ptr::null_mut();
+            assert_eq!(ctx_finish_command_list(deferred, 0, &mut outer), S_OK);
+            ctx_exec_command_list(this, outer, 1);
+            assert_eq!(pc.draws, [overlay_rs, caller_rs]);
+            assert!(pc.rs.is_null());
+
+            cmdlist_release(outer);
+            cmdlist_release(scene);
+            cmdlist_release(world_cl);
+            cmdlist_release(overlay_cl);
+            assert_eq!(initial.refs, 1);
+            assert_eq!(overlay.refs, 1);
+        }
+    }
+
+    #[test]
+    fn deferred_command_lists_inherit_immediate_state_and_support_nesting() {
+        use std::sync::Mutex;
+        static LOG: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+
+        unsafe extern "system" fn mock_add_ref(_: *mut c_void) -> u32 { 2 }
+        unsafe extern "system" fn mock_release(_: *mut c_void) -> u32 { 1 }
+        unsafe extern "system" fn mock_vs(_: *mut c_void, _: *mut c_void, _: *const *mut c_void, _: u32) {
+            LOG.lock().unwrap().push("VSSetShader");
+        }
+        unsafe extern "system" fn mock_draw_idx(_: *mut c_void, count: u32, _: u32, _: i32) {
+            if count == 36 {
+                LOG.lock().unwrap().push("DrawIndexed(36)");
+            }
+        }
+        unsafe extern "system" fn mock_topo(_: *mut c_void, topo: u32) {
+            if topo == 4 {
+                LOG.lock().unwrap().push("Topo(4)");
+            }
+        }
+        unsafe extern "system" fn mock_om_rt(_: *mut c_void, _: u32, _: *const *mut c_void, _: *mut c_void) {
+            LOG.lock().unwrap().push("OMSetRenderTargets");
+        }
+        unsafe extern "system" fn mock_clear_state(_: *mut c_void) {
+            LOG.lock().unwrap().push("ClearState");
+        }
+
+        #[repr(C)]
+        struct MockCom {
+            vtbl: *const usize,
+        }
+
+        unsafe {
+            let mut ctx_vtbl = [0usize; 120];
+            ctx_vtbl[1] = mock_add_ref as usize;
+            ctx_vtbl[2] = mock_release as usize;
+            ctx_vtbl[11] = mock_vs as usize;
+            ctx_vtbl[12] = mock_draw_idx as usize;
+            ctx_vtbl[24] = mock_topo as usize;
+            ctx_vtbl[33] = mock_om_rt as usize;
+            ctx_vtbl[110] = mock_clear_state as usize;
+
+            let mut obj_vtbl = [0usize; 16];
+            obj_vtbl[1] = mock_add_ref as usize;
+            obj_vtbl[2] = mock_release as usize;
+
+            let mut pc_imm = MockCom { vtbl: ctx_vtbl.as_ptr() };
+            let mut pc_def1 = MockCom { vtbl: ctx_vtbl.as_ptr() };
+            let mut pc_def2 = MockCom { vtbl: ctx_vtbl.as_ptr() };
+            let mut pc_vs = MockCom { vtbl: obj_vtbl.as_ptr() };
+            let mut pc_rtv = MockCom { vtbl: obj_vtbl.as_ptr() };
+
+            D3D11_STD_ABI.store(false, Ordering::Release);
+            D3D11X_ABI_V2.store(true, Ordering::Release);
+
+            let imm = wrap_context_x_mode(&mut pc_imm as *mut _ as *mut c_void, ptr::null_mut(), false);
+            let def1 = wrap_context_x_mode(&mut pc_def1 as *mut _ as *mut c_void, ptr::null_mut(), true);
+            let def2 = wrap_context_x_mode(&mut pc_def2 as *mut _ as *mut c_void, ptr::null_mut(), true);
+
+            // Inner deferred CL records ClearState (must NOT clear immediate state!), VSSetShader, DrawIndexed
+            LOG.lock().unwrap().clear();
+            ctx_clear_state(def1);
+            (*(def1 as *mut D3D11ContextXV2Obj)).udm_topology = 4;
+            ctx_vs_set_shader(def1, &mut pc_vs as *mut _ as *mut c_void);
+            ctx_draw_indexed(def1, 36u64 << 32, 0);
+            let mut inner_cl: *mut c_void = ptr::null_mut();
+            assert_eq!(ctx_finish_command_list(def1, 0, &mut inner_cl), S_OK);
+            assert!(!inner_cl.is_null());
+
+            // Outer deferred CL nests ExecuteCommandList(inner_cl, FALSE)
+            ctx_exec_command_list(def2, inner_cl, 0);
+            let mut outer_cl: *mut c_void = ptr::null_mut();
+            assert_eq!(ctx_finish_command_list(def2, 0, &mut outer_cl), S_OK);
+            assert!(!outer_cl.is_null());
+
+            // Nothing should have executed on PC context yet during recording!
+            assert!(LOG.lock().unwrap().is_empty());
+
+            // Immediate context binds RT, then executes outer_cl — RT must stay intact (no ClearState!)
+            let rtv_ptr = &mut pc_rtv as *mut _ as *mut c_void;
+            ctx_om_set_render_targets(imm, 1, &rtv_ptr, ptr::null_mut());
+            ctx_exec_command_list(imm, outer_cl, 0);
+
+            let got = LOG.lock().unwrap().clone();
+            assert_eq!(got, vec!["OMSetRenderTargets", "VSSetShader", "Topo(4)", "DrawIndexed(36)"]);
+
+            cmdlist_release(outer_cl);
+            cmdlist_release(inner_cl);
+            ctx_release(def2);
+            ctx_release(def1);
+            ctx_release(imm);
+        }
+    }
+
+    #[test]
+    fn deferred_1x1_placeholder_suppressed_while_readable_1x1_preserved() {
+        use std::sync::Mutex;
+        static LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+        unsafe extern "system" fn mock_add_ref(_: *mut c_void) -> u32 { 2 }
+        unsafe extern "system" fn mock_release(_: *mut c_void) -> u32 { 1 }
+        unsafe extern "system" fn mock_om_set_rt(
+            _: *mut c_void,
+            num: u32,
+            pp_rtvs: *const *mut c_void,
+            dsv: *mut c_void,
+        ) {
+            let r0 = if num > 0 && !pp_rtvs.is_null() { *pp_rtvs as usize } else { 0 };
+            LOG.lock().unwrap().push(format!("OM(n={num},r0={r0:#x},dsv={:#x})", dsv as usize));
+        }
+        unsafe extern "system" fn mock_rs_vp(_: *mut c_void, num: u32, vps: *const [f32; 6]) {
+            let wh = if num > 0 && !vps.is_null() { ((*vps)[2] as u32, (*vps)[3] as u32) } else { (0, 0) };
+            LOG.lock().unwrap().push(format!("VP({}x{})", wh.0, wh.1));
+        }
+        unsafe extern "system" fn mock_rs_sc(_: *mut c_void, num: u32, rects: *const [i32; 4]) {
+            let wh = if num > 0 && !rects.is_null() { ((*rects)[2] - (*rects)[0], (*rects)[3] - (*rects)[1]) } else { (0, 0) };
+            LOG.lock().unwrap().push(format!("SC({}x{})", wh.0, wh.1));
+        }
+
+        #[repr(C)]
+        struct MockObj { vtbl: *const [usize; 120] }
+
+        let mut ctx_vtbl = [0usize; 120];
+        ctx_vtbl[1] = mock_add_ref as usize;
+        ctx_vtbl[2] = mock_release as usize;
+        ctx_vtbl[33] = mock_om_set_rt as usize;
+        ctx_vtbl[44] = mock_rs_vp as usize;
+        ctx_vtbl[45] = mock_rs_sc as usize;
+
+        let mut obj_vtbl = [0usize; 120];
+        obj_vtbl[1] = mock_add_ref as usize;
+        obj_vtbl[2] = mock_release as usize;
+
+        let mut pc_imm = MockObj { vtbl: &ctx_vtbl };
+        let mut pc_def = MockObj { vtbl: &ctx_vtbl };
+        let mut pc_ph_rtv = MockObj { vtbl: &obj_vtbl };
+        let mut pc_ph_dsv = MockObj { vtbl: &obj_vtbl };
+        let mut pc_wo_rtv = MockObj { vtbl: &obj_vtbl };
+        let mut pc_hdr_rtv = MockObj { vtbl: &obj_vtbl };
+        let mut pc_real_rtv = MockObj { vtbl: &obj_vtbl };
+
+        unsafe {
+            D3D11_STD_ABI.store(false, Ordering::Release);
+            D3D11X_ABI_V2.store(true, Ordering::Release);
+
+            let imm = wrap_context_x_mode(&mut pc_imm as *mut _ as *mut c_void, ptr::null_mut(), false);
+            let def = wrap_context_x_mode(&mut pc_def as *mut _ as *mut c_void, ptr::null_mut(), true);
+
+            let make_view = |pc: *mut MockObj, w: u32, h: u32, bind: u32| -> *mut c_void {
+                let v = wrap_child(pc as *mut c_void, ChildKind::View, ptr::null_mut());
+                let c = &mut *(v as *mut D3D11ChildObj);
+                c.view_w = w;
+                c.view_h = h;
+                c.view_ms = 1;
+                c.view_bind = bind;
+                v
+            };
+
+            // 1) 1x1 RTV + 1x1 DSV placeholder (even with SRV bit set) -> must be suppressed
+            let ph_rtv = make_view(&mut pc_ph_rtv, 1, 1, 0x28);
+            let ph_dsv = make_view(&mut pc_ph_dsv, 1, 1, 0x40);
+            // 2) 1x1 write-only RTV (bind=0x20, RTV only, no SRV/UAV) -> must be suppressed
+            let wo_rtv = make_view(&mut pc_wo_rtv, 1, 1, 0x20);
+            // 3) 1x1 shader-readable HDR luminance target (bind=0xA8 = SRV|RTV|UAV, dsv=NULL) -> must be PRESERVED
+            let hdr_rtv = make_view(&mut pc_hdr_rtv, 1, 1, 0xA8);
+            // 4) Real 1920x1080 RTV -> must be PRESERVED
+            let real_rtv = make_view(&mut pc_real_rtv, 1920, 1080, 0x28);
+
+            let vp_1x1 = [0.0f32, 0.0, 1.0, 1.0, 0.0, 1.0];
+            let sc_1x1 = [0i32, 0, 1, 1];
+            let vp_full = [0.0f32, 0.0, 1920.0, 1080.0, 0.0, 1.0];
+            let sc_full = [0i32, 0, 1920, 1080];
+
+            LOG.lock().unwrap().clear();
+
+            // Record placeholder RTV+DSV + 1x1 VP/SC (suppressed) + real 1920x1080 VP (preserved)
+            ctx_om_set_render_targets(def, 1, &ph_rtv, ph_dsv);
+            ctx_rs_set_viewports(def, 1, &vp_1x1);
+            ctx_rs_set_scissor_rects(def, 1, &sc_1x1);
+            ctx_rs_set_viewports(def, 1, &vp_full);
+
+            // Record write-only 1x1 RTV + 1x1 VP (suppressed)
+            ctx_om_set_render_targets(def, 1, &wo_rtv, ptr::null_mut());
+            ctx_rs_set_viewports(def, 1, &vp_1x1);
+
+            // Record genuine shader-readable 1x1 HDR target + 1x1 VP/SC (preserved!)
+            ctx_om_set_render_targets(def, 1, &hdr_rtv, ptr::null_mut());
+            ctx_rs_set_viewports(def, 1, &vp_1x1);
+            ctx_rs_set_scissor_rects(def, 1, &sc_1x1);
+
+            // Record real 1920x1080 target + scissor (preserved!)
+            ctx_om_set_render_targets(def, 1, &real_rtv, ptr::null_mut());
+            ctx_rs_set_scissor_rects(def, 1, &sc_full);
+
+            let mut cl: *mut c_void = ptr::null_mut();
+            assert_eq!(ctx_finish_command_list(def, 0, &mut cl), S_OK);
+            ctx_exec_command_list(imm, cl, 0);
+
+            let got = LOG.lock().unwrap().clone();
+            let hdr_pc = &mut pc_hdr_rtv as *mut MockObj as usize;
+            let real_pc = &mut pc_real_rtv as *mut MockObj as usize;
+            assert_eq!(
+                got,
+                vec![
+                    "VP(1920x1080)".to_string(),
+                    format!("OM(n=1,r0={hdr_pc:#x},dsv=0x0)"),
+                    "VP(1x1)".to_string(),
+                    "SC(1x1)".to_string(),
+                    format!("OM(n=1,r0={real_pc:#x},dsv=0x0)"),
+                    "SC(1920x1080)".to_string(),
+                ]
+            );
+
+            cmdlist_release(cl);
+            ctx_release(def);
+            ctx_release(imm);
+            child_release(ph_rtv);
+            child_release(ph_dsv);
+            child_release(wo_rtv);
+            child_release(hdr_rtv);
+            child_release(real_rtv);
+        }
+    }
+
+    #[test]
+    fn primary_vline_coalesces_busy_frames_but_releases_idle_waiters() {
+        let mut clock = VLineClock::default();
+        assert!(clock.due(0, 0, false));
+        assert!(clock.due(0, 0, false));
+        assert!(clock.due(1, 0, false));
+        for n in 1..=7 { assert!(!clock.due(1, n, false)); }
+        assert!(clock.due(1, 8, false)); // no starvation, even with continuous work
+        assert!(clock.due(2, 9, false));
+        assert!(clock.due(2, 9, false)); // no lists submitted since present
+        assert!(!clock.due(2, 10, false));
+        assert!(!clock.due(2, 10, false));
+        assert!(clock.due(2, 10, false));
+        assert!(clock.due(3, 11, false));
+    }
+
+    #[test]
+    fn primary_vline_bounds_wakes_while_present_blocks_without_submissions() {
+        let mut clock = VLineClock::default();
+        for tick in 0..15 {
+            assert_eq!(clock.due(1, 0, true), tick == 0 || tick == 8);
+        }
+        assert!(clock.due(2, 0, true));
+        assert!(clock.due(2, 0, false)); // idle clock resumes without new work
+    }
+
+    #[test]
+    fn dxgix_set_vline_notification_signals_and_unregisters_event() {
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+        unsafe {
+            let ev = CreateEventW(ptr::null(), 0, 0, ptr::null());
+            assert!(!ev.is_null());
+            assert_eq!(DXGIXSetVLineNotification(99, 0, ev), S_OK);
+            let w = WaitForSingleObject(ev, 250);
+            assert_eq!(w, WAIT_OBJECT_0, "VLine ticker must signal registered event within 250 ms");
+            assert_eq!(DXGIXSetVLineNotification(99, 0, ptr::null_mut()), S_OK);
+            CloseHandle(ev);
+        }
     }
 }

@@ -31,6 +31,20 @@ fn apu_memory_maps_both_ways() {
 }
 
 #[test]
+fn era_maps_decoder_addresses_without_overwriting_the_buffer() {
+    unsafe {
+        let (mut va, mut apu) = (std::ptr::null_mut(), 0u32);
+        assert_eq!(ApuAlloc(&mut va, &mut apu, 4096, 2048, 1), S_OK);
+        let sample = va.cast::<u32>().add(512);
+        sample.write(0x1234_5678);
+        assert_eq!(map_virtual_address_era(sample.cast()), apu + 2048);
+        assert_eq!(sample.read(), 0x1234_5678);
+        assert_eq!(map_virtual_address_era(std::ptr::null()), 0);
+        assert_eq!(ApuFree(va), S_OK);
+    }
+}
+
+#[test]
 fn channel_acknowledges_and_ticks() {
     let t0 = Instant::now();
     let mut c = Channel::default();
@@ -45,6 +59,34 @@ fn channel_acknowledges_and_ticks() {
     assert_eq!(c.pop(later).map(|m| m.kind), Some(MSG_AUDIO_FRAME));
     c.disconnect();
     assert_eq!(c.pop(later).map(|m| m.kind), Some(MSG_DISCONNECTED));
+}
+
+#[test]
+fn completed_shape_frames_release_the_batch_without_waiting_for_audio_playback() {
+    let start = Instant::now();
+    let mut channel = Channel::default();
+    channel.connect(start);
+    let done = start + FRAME / 2;
+    for _ in 0..4 {
+        assert!(channel.submit(0));
+        channel.shape_frame_done(done);
+    }
+    assert_eq!(channel.count(done), 4);
+    for _ in 0..4 {
+        assert_eq!(channel.pop(done), Some(Message { kind: MSG_AUDIO_FRAME, ..Default::default() }));
+    }
+    assert_eq!(channel.pop(start + FRAME), None, "the old idle tick was superseded");
+    assert_eq!(channel.pop(done + FRAME).unwrap().kind, MSG_AUDIO_FRAME);
+    assert_eq!(channel.pop(done + FRAME), None);
+}
+
+#[test]
+fn shape_control_commands_and_bad_graphs_do_not_signal_an_audio_frame() {
+    let mut engine = shape::Engine::default();
+    let args = [1u32, 0];
+    assert!(!engine.submit(7, args.as_ptr().cast()));
+    assert!(!engine.submit(1, args.as_ptr().cast()));
+    assert!(!engine.submit(1, std::ptr::null()));
 }
 
 #[test]
@@ -161,14 +203,19 @@ fn shape_contexts_overflow_and_partial_failure_roll_back() {
         assert_eq!(ApuMapVirtualAddress(&mut old_apu, old_va, 128), S_OK);
 
         let mut failed_replace = ShapeContexts { counts: [4, 0, 0, 0, 0], reserved: 0, contexts: [std::ptr::null_mut(); 5] };
+        let generation = SHAPE.lock().unwrap().generation;
         assert_eq!(allocate_shape_contexts_with(&mut failed_replace, |_, _| Err(E_OUTOFMEMORY)), E_OUTOFMEMORY);
+        assert_eq!(SHAPE.lock().unwrap().generation, generation, "failed replacement must preserve voices");
         assert_eq!(ApuMapApuAddress(old_apu), old_va, "failed replacement must preserve prior live allocation");
 
         let mut c4 = ShapeContexts { counts: [3, 0, 0, 0, 0], reserved: 0, contexts: [std::ptr::null_mut(); 5] };
         assert_eq!(AcpHalAllocateShapeContexts(&mut c4), S_OK);
+        let next = SHAPE.lock().unwrap().generation;
+        assert_ne!(next, generation);
         assert!(!c4.contexts[0].is_null());
         assert!(ApuMapApuAddress(old_apu).is_null(), "prior SHAPE context allocation must be freed on replace");
         assert_eq!(AcpHalReleaseShapeContexts(), S_OK);
+        assert_ne!(SHAPE.lock().unwrap().generation, next);
     }
 }
 

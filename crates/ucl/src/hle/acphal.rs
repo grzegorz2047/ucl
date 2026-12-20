@@ -4,7 +4,8 @@
 //! The processor answers as hardware with little to do: commands are acknowledged, audio frames
 //! tick (one every 128 samples at 48 kHz), SHAPE context arrays exist. A title's audio engine then
 //! starts and runs (game C: `ApuCreateHeap` failing made it drop its whole audio setup), and
-//! nothing waits forever on the processor. The SHAPE mixer is not run.
+//! nothing waits forever on the processor. ERA SHAPE graphs can route XMA2 through a sample rate
+//! converter into the title's DMA buffers (see `shape`). General mixing graphs are not run.
 //!
 //! What runs is the decoder (xapu): Opus packets a title sends are decoded (`hle::opus`: Windows'
 //! Media Foundation decoder, or libopus where Windows has none – without either the decoder answers
@@ -12,7 +13,7 @@
 //! from here: the title reads that output back itself, mixes it and plays its own mix through a
 //! system audio endpoint (Windows Spatial Audio), as a listening test showed – with the decoder's
 //! PCM played on a voice of UCL's own as well, the sound came out twice. So UCL only has to decode
-//! into the buffer. The SHAPE mixer is not run. `UCL_TRACE_APU=1` logs what a title sends (acphal
+//! into the buffer. `UCL_TRACE_APU=1` logs what a title sends (acphal
 //! commands, xapu commands with their structures and the start of the Opus input, the caller in the
 //! title, the rate per kind of command).
 //!
@@ -66,13 +67,15 @@ use std::time::{Duration, Instant};
 use crate::hle::{opus, xaudio2};
 use crate::util::{HRESULT, S_OK};
 
+mod shape;
+
 const E_INVALIDARG: HRESULT = 0x8007_0057_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
 const E_UNEXPECTED: HRESULT = 0x8000_FFFF_u32 as i32;
 /// XApuDequeueResult: no result waiting
 const XAPU_NO_RESULTS: HRESULT = 0x8AC8_1001_u32 as i32;
 
-/// one audio frame: 128 samples at 48 kHz
+/// Idle audio clock. A completed ERA graph supplies its own frame notification.
 const FRAME: Duration = Duration::from_micros(2667);
 
 // ---------------------------------------------------------------------------------------
@@ -188,6 +191,8 @@ struct Region {
     apu: u32,
     /// allocated here (ApuAlloc), released by ApuFree
     owned: bool,
+    /// Alignment requested by ApuAlloc. SHAPE distinguishes the packet, graph and DMA pools.
+    alignment: u32,
 }
 
 struct Apu {
@@ -256,7 +261,14 @@ impl Apu {
         let apu = self.find_free_range(step)?;
         let next = (apu as u64) + step;
         self.next = if next < APU_LIMIT { next as u32 } else { APU_BASE as u32 };
-        self.regions.push(Region { va, size, apu, owned });
+        self.regions.push(Region { va, size, apu, owned, alignment: 0 });
+        Some(apu)
+    }
+
+    fn allocate(&mut self, va: usize, size: u32, alignment: u32) -> Option<u32> {
+        let apu = self.address(va, size, true)?;
+        // An owned range always appends a region, even if a mapping already exists.
+        self.regions.last_mut()?.alignment = alignment;
         Some(apu)
     }
 }
@@ -306,7 +318,7 @@ pub unsafe extern "system" fn ApuAlloc(va: *mut *mut c_void, apu: *mut u32, size
         *va = std::ptr::null_mut();
         return E_OUTOFMEMORY;
     };
-    let Some(a) = APU.lock().unwrap().address(p, size, true) else {
+    let Some(a) = APU.lock().unwrap().allocate(p, size, alignment) else {
         VirtualFree(p as *mut c_void, 0, MEM_RELEASE);
         *va = std::ptr::null_mut();
         return E_OUTOFMEMORY;
@@ -342,8 +354,25 @@ pub unsafe extern "system" fn ApuFree(va: *mut c_void) -> HRESULT {
     S_OK
 }
 
-/// ApuMapVirtualAddress(&apu, va, size): an APU address for the title's own memory
+// ERA's ApuMapVirtualAddress(va) returns the APU address directly. The caller
+// can pass a null buffer when clearing a decoder slot. It supplies no length,
+// so look up a single address and preserve the offset within an ApuAlloc.
+fn map_virtual_address_era(va: *const c_void) -> u32 {
+    if va.is_null() {
+        return 0;
+    }
+    let a = APU.lock().unwrap().address(va as usize, 1, false).unwrap_or(0);
+    if trace_command("ApuMapVirtualAddress", 0) {
+        crate::xlog_info!("apu-trace: ApuMapVirtualAddress({va:p}) -> apu {a:#x}");
+    }
+    a
+}
+
+/// GDK takes an output pointer, unlike ERA where the first argument is the buffer itself.
 pub unsafe extern "system" fn ApuMapVirtualAddress(apu: *mut u32, va: *mut c_void, size: u32) -> HRESULT {
+    if super::era_winrt::is_era_mode() {
+        return map_virtual_address_era(apu.cast()) as i32;
+    }
     if apu.is_null() || va.is_null() {
         return E_INVALIDARG;
     }
@@ -398,7 +427,20 @@ pub struct ShapeContexts {
 
 /// bytes of a context entry (the largest seen)
 const CONTEXT_BYTES: u32 = 64;
-static SHAPE: Mutex<[usize; 5]> = Mutex::new([0; 5]);
+struct ShapeTables {
+    arrays: [usize; 5],
+    generation: u64,
+}
+
+impl ShapeTables {
+    fn replace(&mut self, arrays: [usize; 5]) -> [usize; 5] {
+        // A release and reallocation can reuse every address while a channel stays connected.
+        self.generation = self.generation.wrapping_add(1);
+        std::mem::replace(&mut self.arrays, arrays)
+    }
+}
+
+static SHAPE: Mutex<ShapeTables> = Mutex::new(ShapeTables { arrays: [0; 5], generation: 0 });
 
 unsafe fn allocate_shape_contexts_with<F>(c: *mut ShapeContexts, mut alloc_fn: F) -> HRESULT
 where
@@ -441,19 +483,19 @@ where
         }
     }
     let old_arrays = {
-        let mut arrays = SHAPE.lock().unwrap();
-        let old = std::mem::replace(&mut *arrays, new_arrays);
+        let mut tables = SHAPE.lock().unwrap();
+        let old = tables.replace(new_arrays);
         c.contexts = new_ptrs;
         old
     };
     for a in old_arrays.into_iter().filter(|&a| a != 0) {
         ApuFree(a as *mut c_void);
     }
-    crate::xlog_info!("acphal: SHAPE contexts {:?} (they do not run: no audio from the console's mixer)", c.counts);
+    crate::xlog_info!("acphal: SHAPE contexts {:?}", c.counts);
     S_OK
 }
 
-/// AcpHalAllocateShapeContexts(&contexts): an array of each kind in APU memory (none run)
+/// AcpHalAllocateShapeContexts(&contexts): an array of each kind in APU memory
 pub unsafe extern "system" fn AcpHalAllocateShapeContexts(c: *mut ShapeContexts) -> HRESULT {
     allocate_shape_contexts_with(c, |_, bytes| {
         let mut va = std::ptr::null_mut();
@@ -464,7 +506,7 @@ pub unsafe extern "system" fn AcpHalAllocateShapeContexts(c: *mut ShapeContexts)
 
 /// AcpHalReleaseShapeContexts()
 pub unsafe extern "system" fn AcpHalReleaseShapeContexts() -> HRESULT {
-    let arrays = std::mem::take(&mut *SHAPE.lock().unwrap());
+    let arrays = SHAPE.lock().unwrap().replace([0; 5]);
     for a in arrays.into_iter().filter(|&a| a != 0) {
         ApuFree(a as *mut c_void);
     }
@@ -494,10 +536,12 @@ pub struct Channel {
     messages: VecDeque<Message>,
     connected: bool,
     next_frame: Option<Instant>,
+    shape: shape::Engine,
 }
 
 impl Channel {
     pub fn connect(&mut self, now: Instant) {
+        self.shape = shape::Engine::default();
         self.connected = true;
         // A reconnect starts a fresh channel: messages queued for the old one
         // (a MSG_DISCONNECT nobody popped, stale command acks) must not surface.
@@ -506,6 +550,7 @@ impl Channel {
     }
 
     pub fn disconnect(&mut self) {
+        self.shape = shape::Engine::default();
         self.connected = false;
         self.messages.push_back(Message { kind: MSG_DISCONNECTED, ..Default::default() });
     }
@@ -519,6 +564,17 @@ impl Channel {
             self.messages.push_back(Message { kind: MSG_COMMAND_DONE, id, ..Default::default() });
         }
         true
+    }
+
+    /// Return one processing slot for a completed 128-sample graph. The producer
+    /// can need several graphs per output period, for example when seeking or
+    /// starting a voice. Waiting for the next wall-clock tick for each graph can
+    /// starve the title's mix ring while WASAPI continues consuming it. The DMA
+    /// read cursor and SRC pitch still belong to the title. Restart the idle
+    /// clock so it does not report the same frame a second time.
+    fn shape_frame_done(&mut self, now: Instant) {
+        self.messages.push_back(Message { kind: MSG_AUDIO_FRAME, ..Default::default() });
+        self.next_frame = Some(now + FRAME);
     }
 
     fn frame_due(&self, now: Instant) -> bool {
@@ -555,7 +611,7 @@ struct Hal {
 
 unsafe extern "system" fn hal_connect(h: *mut Hal, commands: u32, messages: u32) -> HRESULT {
     (*h).channel.lock().unwrap().connect(Instant::now());
-    crate::xlog_info!("acphal: audio processor connected ({commands} commands, {messages} messages) – commands are acknowledged, nothing runs");
+    crate::xlog_info!("acphal: audio processor connected ({commands} commands, {messages} messages)");
     S_OK
 }
 
@@ -577,7 +633,14 @@ unsafe extern "system" fn hal_submit(h: *mut Hal, kind: u32, id: u64, frame: u32
             crate::xlog_info!("acphal: audio processor command {kind:#x} first seen");
         }
     }
-    if (*h).channel.lock().unwrap().submit(id) {
+    let mut channel = (*h).channel.lock().unwrap();
+    if channel.submit(id) {
+        // Publish the completion only after a synchronous graph has filled its DMA buffers.
+        if frame == u32::MAX && size == 0 && super::era_winrt::is_era_mode() {
+            if channel.shape.submit(kind, data) {
+                channel.shape_frame_done(Instant::now());
+            }
+        }
         S_OK
     } else {
         E_UNEXPECTED
