@@ -30,6 +30,10 @@ pub(super) enum Part {
     Table,
     /// where the pages of a texture are kept: page tables of GPU views, mirrors
     Pages,
+    PageMirror,
+    PagePhysical,
+    PageRegion,
+    PageTouched,
     /// regions asked of the system before title memory is read (a query walks the whole region)
     Regions,
     /// the write watch asked again for textures only partly looked at
@@ -100,11 +104,15 @@ pub(super) enum Part {
     SendAba,
 }
 
-const PARTS: [(Part, &str); 49] = [
+const PARTS: [(Part, &str); 53] = [
     (Part::Rest, "rest"),
     (Part::TableWait, "table wait"),
     (Part::Table, "table"),
     (Part::Pages, "pages looked up"),
+    (Part::PageMirror, "mirror"),
+    (Part::PagePhysical, "physical"),
+    (Part::PageRegion, "region"),
+    (Part::PageTouched, "touched"),
     (Part::Regions, "regions asked"),
     (Part::Watch, "write watch"),
     (Part::Moved, "memory moved"),
@@ -396,6 +404,47 @@ fn send_line(now: &Last, before: &Last) -> String {
     line
 }
 
+fn page_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("UCL_TEXTURE_PAGE_COST").as_deref() == Ok("1"))
+}
+
+fn page_if(op: super::barrier_stats::page_gap::Op, enabled: bool) -> Timer {
+    use super::barrier_stats::page_gap::Op;
+    if !enabled || !matches!(IN.get(), Some((_, Part::Pages, _))) {
+        return Timer::NONE;
+    }
+    part(match op {
+        Op::Mirror => Part::PageMirror,
+        Op::Physical => Part::PagePhysical,
+        Op::Region => Part::PageRegion,
+        Op::Touched => Part::PageTouched,
+    })
+}
+
+/// Count the same region of work as Pages, split on the thread doing the
+/// placement. Nested work must not inflate the existing parent measurement.
+#[inline]
+pub(super) fn page_part(op: super::barrier_stats::page_gap::Op) -> Timer {
+    page_if(op, page_enabled())
+}
+
+fn page_ns(now: &Sums, before: &Sums) -> u64 {
+    (Part::Pages as usize..Part::Regions as usize)
+        .map(|k| now[k][1].saturating_sub(before[k][1]))
+        .sum()
+}
+
+fn page_line(now: &Sums, before: &Sums) -> String {
+    use std::fmt::Write;
+    let d = |p: Part, k: usize| now[p as usize][k].saturating_sub(before[p as usize][k]);
+    let mut line = format!("calls={} ns={} other={}", d(Part::Pages, 0), page_ns(now, before), d(Part::Pages, 1));
+    for &(p, name) in &PARTS[Part::PageMirror as usize..Part::Regions as usize] {
+        let _ = write!(line, " {name}={}/{}", d(p, 0), d(p, 1));
+    }
+    line
+}
+
 fn sums(w: Whole) -> Sums {
     std::array::from_fn(|p| std::array::from_fn(|k| SUM[w as usize][p][k].load(Ordering::Relaxed)))
 }
@@ -405,11 +454,12 @@ fn sums(w: Whole) -> Sums {
 fn parts_line(now: &Sums, before: &Sums) -> Option<(u64, f64, String)> {
     let mut d: Vec<(&str, u64, f64)> = PARTS[..=Part::Send as usize]
         .iter()
-        .filter(|&&(p, _)| !level_detail(p))
+        .filter(|&&(p, _)| !level_detail(p) && !(Part::PageMirror as usize..Part::Regions as usize).contains(&(p as usize)))
         .map(|&(p, name)| {
             let x = |k: usize| now[p as usize][k].saturating_sub(before[p as usize][k]);
             let ns = match p {
                 Part::Send => send_ns(now, before),
+                Part::Pages => page_ns(now, before),
                 Part::Levels => level_ns(now, before),
                 _ => x(1),
             };
@@ -440,6 +490,10 @@ pub(super) fn log(now: &Last, before: &Last, submits: u64) {
     for (w, what) in [(Whole::Submit, format!("texture stage of these {submits}, ms (times)")), (Whole::Place, "textures placed meanwhile by all threads, ms (times)".to_string())] {
         if let Some((times, ms, line)) = parts_line(&now.0[w as usize], &before.0[w as usize]) {
             crate::xlog_info!("submit cost, {what}: {times} in {ms:.1} ms = {line}");
+            if page_enabled() {
+                let detail = page_line(&now.0[w as usize], &before.0[w as usize]);
+                crate::xlog_info!("submit cost, texture page operations {w:?} over {submits} submits: {detail}");
+            }
             if w == Whole::Submit && send_enabled() {
                 let detail = send_line(now, before);
                 crate::xlog_info!("submit cost, texture send v2 of these {submits}: {detail}");
