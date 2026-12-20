@@ -1,7 +1,11 @@
 from pathlib import Path
+import base64
+import json
+import subprocess
 import unittest
+from unittest.mock import patch
 
-from pr_check import check, smoke_blocks
+from pr_check import MAX_BINARY, check, renamed_text, smoke_blocks
 
 
 HEAD = "1234567890abcdef"
@@ -10,6 +14,30 @@ BODY = "**Tested**\nSynthetic fixtures\n**Not tested**\nRetail titles\n**AI use*
 
 def changed(path, binary=False):
     return (path, "modified", binary, lambda: 10)
+
+
+class RenamedTextTests(unittest.TestCase):
+    sha = "a" * 40
+
+    @patch("pr_check.subprocess.run")
+    def test_local_rename_requires_small_utf8_text(self, run):
+        for data, want in [(b"", True), ("// café\r\n\t".encode(), True), (b"a\0b", False),
+                           (b"\xff", False), (b"x" * (MAX_BINARY + 1), False)]:
+            run.return_value = subprocess.CompletedProcess([], 0, stdout=data)
+            self.assertEqual(renamed_text(self.sha, "", True), want)
+        run.return_value = subprocess.CompletedProcess([], 1)
+        self.assertFalse(renamed_text(self.sha, "", True))
+
+    @patch("pr_check.subprocess.run")
+    def test_remote_rename_requires_complete_matching_blob(self, run):
+        data = b"#[test]\nfn example() {}\n"
+        blob = {"encoding": "base64", "size": len(data), "sha": self.sha,
+                "content": base64.encodebytes(data).decode()}
+        for updates, want in [({}, True), ({"sha": "b" * 40}, False), ({"size": 0}, False),
+                              ({"content": "!"}, False), ({"encoding": "none"}, False),
+                              ({"content": "YQBi", "size": 3}, False)]:
+            run.return_value = subprocess.CompletedProcess([], 0, stdout=json.dumps({**blob, **updates}).encode())
+            self.assertEqual(renamed_text(self.sha, "org/project", False), want)
 
 
 class TestOnlyApprovalTests(unittest.TestCase):

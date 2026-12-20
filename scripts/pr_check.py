@@ -8,7 +8,7 @@ files.tsv: one line per file of the PR – path, status, binary (true/false), bl
 asks git instead of the GitHub API (whether a commit is on main, a blob's size).
 --test-only skips only the smoke check. GitHub Actions passes it after a test-only label approval.
 """
-import argparse, os, re, subprocess, sys
+import argparse, base64, json, os, re, subprocess, sys
 
 SECTIONS = ("Tested", "Not tested", "AI use")
 HEADINGS = ("What is in it", "Tested", "Regression run", "Not tested", "AI use")
@@ -163,6 +163,30 @@ def check(body, head, files, is_main_ancestor, *, test_only=False):
     return problems
 
 
+def renamed_text(sha, repo, local):
+    """A pure rename has no patch and zero changed lines, just like a binary."""
+    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+        return False
+    if local:
+        result = subprocess.run(["git", "cat-file", "blob", sha], capture_output=True)
+    else:
+        result = subprocess.run(["gh", "api", f"repos/{repo}/git/blobs/{sha}"], capture_output=True)
+    if result.returncode:
+        return False
+    try:
+        data = result.stdout
+        if not local:
+            blob = json.loads(data)
+            if blob["encoding"] != "base64" or blob["sha"] != sha:
+                return False
+            data = base64.b64decode("".join(blob["content"].splitlines()), validate=True)
+            if len(data) != blob["size"]:
+                return False
+        return len(data) <= MAX_BINARY and all(c.isprintable() or c in "\r\n\t" for c in data.decode("utf-8-sig"))
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return False
+
+
 def main():
     a = argparse.ArgumentParser()
     a.add_argument("--body", required=True)
@@ -185,7 +209,10 @@ def main():
         parts = line.rstrip("\r\n").split("\t")
         if len(parts) >= 4:
             sha = parts[3]
-            files.append((parts[0], parts[1], parts[2] == "true", lambda sha=sha: blob_size(sha)))
+            binary = parts[2] == "true"
+            if binary and parts[1] == "renamed" and not parts[0].startswith(TEST_DATA):
+                binary = not renamed_text(sha, o.repo, o.local)
+            files.append((parts[0], parts[1], binary, lambda sha=sha: blob_size(sha)))
 
     def is_main_ancestor(sha):
         if o.local:
