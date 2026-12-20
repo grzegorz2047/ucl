@@ -228,7 +228,7 @@ fn buffer_format_table_matches_llvm() {
 }
 
 /// A V# with ADD_TID_ENABLE (word 3 bit 23) and no IDXEN takes the lane as the index: lane l
-/// reads base + l * stride (AnyPS5#21970 / #24781, gfx1036). Stride 4, no offsets.
+/// reads base + l * stride (gfx1036). Stride 4, no offsets.
 #[test]
 fn gpu_buffer_add_tid_indexes_by_lane() {
     if !gpu_ready() {
@@ -364,7 +364,7 @@ fn gpu_typed_buffer_loads_and_stores() {
 
 #[test]
 fn gpu_buffer_d16_loads_of_32_bit_floats_truncate() {
-    // RDNA2 packs a D16 load of a 32-bit float toward zero (boykopovar/AnyPS5#22750). The host's
+    // RDNA2 packs a D16 load of a 32-bit float toward zero. The host's
     // legacyF32ToF16 truncates on some drivers and rounds to nearest on others (vkd3d-proton), so
     // these values tell the two apart: 1 + 1.5 / 1.75 ulp, overflow, a denormal half-way.
     if !gpu_ready() {
@@ -395,7 +395,7 @@ fn gpu_buffer_d16_loads_of_32_bit_floats_truncate() {
 }
 
 /// D16 format loads of 16_UNORM / 16_SNORM: RDNA2 rounds the normalised value to f16 once, to
-/// nearest even (UCL-BT-020, gfx1031; AnyPS5#22750 over 256 16-bit codes, gfx1036). 64 lanes each
+/// nearest even (UCL-BT-020 on gfx1031 and 256 16-bit codes on gfx1036). 64 lanes each
 /// load their own code; the expected halves are the exact value rounded once.
 #[test]
 fn gpu_buffer_d16_loads_of_16_bit_norms_round_once() {
@@ -622,7 +622,7 @@ fn gpu_fmt_encode_direct_dxil_int_sat_and_f16_rtz() {
 }
 
 /// The 2-bit component of a 2_10_10_10_SNORM format store is ±1 from a magnitude of 0.5 up and 0
-/// below; RDNA2 does not round it to nearest even (AnyPS5#25877, a store sweep of 75 formats on
+/// below; RDNA2 does not round it to nearest even (a store sweep of 75 formats on
 /// gfx1036: only this component differs). 12 lanes store x = 0.5, y = 0.25, z = -0.75 and their own w;
 /// the f32 neighbours just below ±0.5 (0x3effffff, 0xbeffffff) store 0, which `floor(|x| + 0.5)`
 /// misses: 0.49999997 + 0.5 rounds to 1.0 in f32.

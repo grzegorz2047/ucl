@@ -593,7 +593,7 @@ fn gpu_signed_bfe_arithmetic_shift() {
 }
 
 /// VOP3 abs / neg on v_lshl_add_u32 and v_add_lshl_u32 act on the source's sign bit, as on a
-/// float (AnyPS5#25964: 196/196 words on gfx1036 and gfx1201). neg on src2 of a lshl_add, abs on
+/// float (196/196 words on gfx1036 and gfx1201). neg on src2 of a lshl_add, abs on
 /// src0 of an add_lshl with a zero shift.
 #[test]
 fn gpu_shift_add_abs_neg_act_on_the_sign_bit() {
@@ -616,7 +616,7 @@ fn gpu_shift_add_abs_neg_act_on_the_sign_bit() {
 }
 
 /// VOP3 abs / neg on src1 of v_alignbit_b32 and v_alignbyte_b32 act on its bit 31, which a shift
-/// brings into the result (AnyPS5#25799, gfx1036). neg on src1 = 1, shifted by 31 (bits) and by 3
+/// brings into the result (gfx1036). neg on src1 = 1, shifted by 31 (bits) and by 3
 /// (bytes) out of {0, src1}.
 #[test]
 fn gpu_align_abs_neg_act_on_the_sign_bit() {

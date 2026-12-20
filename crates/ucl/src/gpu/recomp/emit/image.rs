@@ -571,7 +571,7 @@ impl Em {
             let query = format!("{{ {ty}<float4> {t}_T = ResourceDescriptorHeap[NonUniformResourceIndex({tw0})]; uint {t}_w, {t}_h, {t}_d, {t}_n; {call} if ({mipv} >= {t}_n) {{ {t}_w = 0u; {t}_h = 0u; {t}_d = 0u; }} {t}_r = uint4({t}_w, {t}_h, {t}_d, {t}_n); }}");
             let query = if matches!(dim, 0 | 1) {
                 // DIM 1D / 2D on a 2D MSAA (TYPE 14) or MSAA-array (TYPE 15) T#: RDNA2 gives
-                // (width, height, 0, 1) (AnyPS5 docs/dev/debt/shader.md, gfx1036). The host view is
+                // (width, height, 0, 1) (gfx1036). The host view is
                 // multisampled, so it is queried as one: a Texture1D / Texture2D handle on it leaves
                 // the level count to the host (RADV: log2(samples) + 1).
                 let ms = |ty: &str, extra: &str| {

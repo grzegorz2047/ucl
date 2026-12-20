@@ -2,11 +2,10 @@
 //! A stream has no header; 12 or 16 rANS lanes share one byte stream and rebuild into blocks.
 //! Decodes BC1, BC3, BC4, BC5, BC6H and BC7 from the format's constant tables (`tables.rs`);
 //! BC2 has no lane layout.
-//! Port of VIctory's `victory-formats/src/bcpack.rs`; tables generated from its
-//! `bcpack-tables.bin` by `scripts/gen_bcpack_victory_tables.py`.
+//! Run `scripts/gen_bcpack_tables.py` to generate the tables from `bcpack-tables.bin`.
 
+mod decoder;
 mod tables;
-mod victory;
 
 /// Why a stream does not unpack.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,8 +64,8 @@ pub fn decode_into(mode: u8, src: &[u8], dst: &mut [u8], scratch: &mut Vec<u8>) 
     if dst.is_empty() || !dst.len().is_multiple_of(block) {
         return Err(Error::OutputSize);
     }
-    victory::decode_with_scratch(mode, src, dst, victory::Tables::builtin(), scratch)
-        .map_err(|e| if e == victory::NO_MEMORY { Error::OutOfMemory } else { Error::Decode(e.0) })
+    decoder::decode_with_scratch(mode, src, dst, decoder::Tables::builtin(), scratch)
+        .map_err(|e| if e == decoder::NO_MEMORY { Error::OutOfMemory } else { Error::Decode(e.0) })
 }
 
 /// Unpack a stream of `mode` to its `out_len` bytes of BCn blocks.

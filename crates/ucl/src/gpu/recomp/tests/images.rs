@@ -585,7 +585,7 @@ fn gpu_images_a16_d16() {
 }
 
 /// image_get_resinfo with DIM 1D or 2D on a 2D MSAA T# (TYPE 14) or a 2D MSAA-array T# (TYPE 15)
-/// gives (width, height, 0, 1) on RDNA2 (AnyPS5#25723, gfx1036). A 4x2 texture of 4 samples, and
+/// gives (width, height, 0, 1) on RDNA2 (gfx1036). A 4x2 texture of 4 samples, and
 /// a 4x2 array of 3 slices of 4 samples. The level count is 1 on every host: queried through a
 /// Texture2D handle, the multisampled view reported log2(samples) + 1 = 3 on RADV.
 #[test]
@@ -621,8 +621,8 @@ fn gpu_image_get_resinfo_dim_2d_of_an_msaa_tsharp() {
 }
 
 /// image_get_resinfo at a mip past the T#'s last level: RDNA2 gives 0 for width, height and
-/// depth or layers and the level count as usual (AnyPS5#22724, gfx1036; D3D12 GetDimensions
-/// zeroes them past the view's levels, so only channels the translators fill in can differ).
+/// depth or layers and the level count as usual (gfx1036). D3D12 GetDimensions
+/// zeroes them past the view's levels, so only channels the translators fill in can differ.
 /// Single-level 2D, 2D array, 3D and cube T#s queried at mips 0, 1, 2, 15 and 0xffffffff.
 #[test]
 fn gpu_image_get_resinfo_past_last_level() {
