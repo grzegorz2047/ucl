@@ -68,10 +68,12 @@ fn max_coherent_bytes(windows: usize) -> usize {
 }
 
 /// Split `total_coh` coherent bytes across `1..=max_coherent_windows(windows)` committed windows.
+/// Honors `coherent` directly (clamped to `[GRAIN, max_coh * MAX_SIZE]`) so explicit sub-512 MiB
+/// `UCL_COHERENT_MB` caps and the tighter Wine base headroom are never raised back to 512 MiB.
 fn coherent_window_sizes(size: usize, coherent: usize, windows: usize) -> Vec<usize> {
     let max_coh = max_coherent_windows(windows);
     let total_coh = size
-        .min(coherent.max(RUNTIME_COMMITTED_CAP))
+        .min(coherent)
         .clamp(GRAIN, max_coh * MAX_SIZE);
     let coh_wins = total_coh.div_ceil(MAX_SIZE).clamp(1, max_coh);
     let mut coh_sizes = Vec::with_capacity(coh_wins);
@@ -1354,6 +1356,10 @@ fn total_physical() -> Option<u64> {
 /// keep margin while reclaiming 256 MiB of idle committed memory compared to `RUNTIME_COMMITTED_CAP`.
 const WINE_COHERENT_HEADROOM: usize = 256 << 20;
 
+const fn coherent_headroom_for(under_wine: bool) -> usize {
+    if under_wine { WINE_COHERENT_HEADROOM } else { RUNTIME_COMMITTED_CAP }
+}
+
 fn resolve_coherent_hint_for(
     cap: usize,
     title: usize,
@@ -1362,11 +1368,11 @@ fn resolve_coherent_hint_for(
     commit_need: usize,
     under_wine: bool,
 ) -> (usize, bool) {
-    let floor = RUNTIME_COMMITTED_CAP.max(min_floor);
+    let headroom = coherent_headroom_for(under_wine);
+    let floor = headroom.max(min_floor);
     if title > 0 && free_commit < commit_need {
         return (floor.min(cap), true);
     }
-    let headroom = if under_wine && title > 0 { WINE_COHERENT_HEADROOM } else { RUNTIME_COMMITTED_CAP };
     ((title + headroom).max(floor).min(cap), false)
 }
 
@@ -1479,7 +1485,8 @@ pub fn note_coherent_need(bytes: usize) {
         }
         let _ = std::fs::write(&f, bytes.to_string());
         let cap = max_coherent_bytes(configured_runtime_windows());
-        crate::xlog_info!("UMA: the title's graphics memory for the coherent window: {} MB (up to {} MB from the next run)", bytes >> 20, (bytes + RUNTIME_COMMITTED_CAP).min(cap) >> 20);
+        let headroom = coherent_headroom_for(crate::util::under_wine());
+        crate::xlog_info!("UMA: the title's graphics memory for the coherent window: {} MB (up to {} MB from the next run)", bytes >> 20, (bytes + headroom).min(cap) >> 20);
     }
 }
 
@@ -1497,7 +1504,7 @@ fn settle_coherent_need() {
             "UMA: this run put {} MB of the title's graphics memory in the coherent window, {} MB were stored for '{route}' (UCL_COHERENT_HEAPS): the next run makes it {} MB",
             run >> 20,
             before >> 20,
-            (next + RUNTIME_COMMITTED_CAP).min(max_coherent_bytes(configured_runtime_windows())) >> 20
+            (next + coherent_headroom_for(crate::util::under_wine())).min(max_coherent_bytes(configured_runtime_windows())) >> 20
         );
     }
 }

@@ -125,3 +125,55 @@ fn capped_sparse_and_view_windows_stay_disjoint_and_keep_contiguous_views() {
     assert_eq!(u.sparse_release(a1), Some(GRAIN));
     assert_eq!(u.sparse_release(a0), Some(fill_w0));
 }
+
+#[test]
+fn wine_coherent_base_floor_and_low_commit_fallback_use_256m_headroom() {
+    let cap = MAX_SIZE;
+    let small_need = 105usize << 20;
+    let ok_commit = 12usize << 30;
+    let commit_need = small_need + (2usize << 30);
+
+    // Native Windows keeps the 512 MiB headroom and floor.
+    assert_eq!(
+        resolve_coherent_hint_for(cap, 0, 0, ok_commit, commit_need, false),
+        (RUNTIME_COMMITTED_CAP, false),
+    );
+    assert_eq!(
+        resolve_coherent_hint_for(cap, small_need, 0, ok_commit, commit_need, false),
+        (small_need + RUNTIME_COMMITTED_CAP, false),
+    );
+    assert_eq!(
+        resolve_coherent_hint_for(cap, small_need, 0, 1usize << 30, commit_need, false),
+        (RUNTIME_COMMITTED_CAP, true),
+    );
+
+    // Wine uses the tighter 256 MiB headroom for empty, recorded, and low-commit paths,
+    // while still honoring an explicit larger `min_floor`.
+    assert_eq!(
+        resolve_coherent_hint_for(cap, 0, 0, ok_commit, commit_need, true),
+        (WINE_COHERENT_HEADROOM, false),
+    );
+    assert_eq!(
+        resolve_coherent_hint_for(cap, small_need, 0, ok_commit, commit_need, true),
+        (small_need + WINE_COHERENT_HEADROOM, false),
+    );
+    assert_eq!(
+        resolve_coherent_hint_for(cap, small_need, 0, 1usize << 30, commit_need, true),
+        (WINE_COHERENT_HEADROOM, true),
+    );
+    assert_eq!(
+        resolve_coherent_hint_for(cap, 0, 1024usize << 20, ok_commit, commit_need, true),
+        (1024usize << 20, false),
+    );
+}
+
+#[test]
+fn coherent_window_sizes_and_runtime_honor_explicit_sub_512m_cap() {
+    assert_eq!(coherent_window_sizes(2048 << 20, 256 << 20, MAX_WINDOWS), vec![256 << 20]);
+    assert_eq!(coherent_window_sizes(2048 << 20, 128 << 20, MAX_HEAP_WINDOWS), vec![128 << 20]);
+    assert_eq!(coherent_window_sizes(2048 << 20, 0, MAX_WINDOWS), vec![GRAIN]);
+
+    let u = Uma::for_runtime_with(64 << 20, 16 << 20).expect("16 MiB coherent runtime layout");
+    assert_eq!(u.size(), 16 << 20);
+    assert_eq!(u.committed_state().3, (16 << 20) / 4 / ARENA_BLOCK);
+}
