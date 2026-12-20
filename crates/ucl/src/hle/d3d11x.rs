@@ -14,6 +14,7 @@
 #![allow(non_snake_case, non_camel_case_types, dead_code)]
 
 mod htile;
+mod placement_cache;
 
 use std::ffi::c_void;
 use std::ptr;
@@ -290,6 +291,8 @@ struct D3D11ChildObj {
     view_bind: u32,           // 0xE8: underlying texture BindFlags for RTV/DSV classification
     // All views share the set of resident mip levels with the resource.
     pending_texture: Option<std::sync::Arc<StreamedTexture>>,
+    // Identity only. Never dereference a context borrowed from the parent device.
+    placement_context: *mut c_void,
 }
 
 /// Parses exact declared constant-buffer byte widths per slot `0..13` from a DXBC blob
@@ -581,6 +584,7 @@ unsafe fn sync_pc_buffer_range(
         return desc.ByteWidth;
     }
     if desc.Usage == D3D11_USAGE_DEFAULT {
+        if is_cb { placement_cache::invalidate(pc_res); }
         STAT_SYNC_CALLS.fetch_add(1, Ordering::Relaxed);
         let upd: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *const D3D11BoxRaw, *const c_void, u32, u32) =
             std::mem::transmute(pc_slot(inner, 48));
@@ -645,6 +649,9 @@ unsafe fn sync_placement_buffer(
         && child.placement_size > 0
         && max_slice >= child.placement_size as usize
     {
+        if placement_cache::unchanged(inner, child, va) {
+            return child.placement_size;
+        }
         STAT_SYNC_CALLS.fetch_add(1, Ordering::Relaxed);
         STAT_SYNC_BYTES.fetch_add(child.placement_size as u64, Ordering::Relaxed);
         let upd: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *const D3D11BoxRaw, *const c_void, u32, u32) =
@@ -717,6 +724,7 @@ unsafe fn wrap_child(inner: *mut c_void, kind: ChildKind, dev_wrapper: *mut c_vo
         cb_sizes: [0; 14],
         view_bind: 0,
         pending_texture: None,
+        placement_context: ptr::null_mut(),
     })) as *mut c_void
 }
 
@@ -2494,11 +2502,13 @@ unsafe fn replay_recorded_cmds(imm_ctx: *mut c_void, cmds: &[RecCmd], depth: u32
                 let b_ptr = if *has_box { src_box.as_ptr() as *const c_void } else { ptr::null() };
                 let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32, u32, u32, *mut c_void, u32, *const c_void) =
                     std::mem::transmute(pc_slot(inner, 46));
+                placement_cache::invalidate(dst.as_ptr());
                 f(inner, dst.as_ptr(), *dst_sub, *dx, *dy, *dz, src.as_ptr(), *src_sub, b_ptr);
             }
             RecCmd::CopyResource { dst, src } => {
                 let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) =
                     std::mem::transmute(pc_slot(inner, 47));
+                placement_cache::invalidate(dst.as_ptr());
                 f(inner, dst.as_ptr(), src.as_ptr());
             }
             RecCmd::UpdateSubresource { wrap, dst, dst_sub, has_box, dst_box, data, row_pitch, depth_pitch } => {
@@ -2513,6 +2523,7 @@ unsafe fn replay_recorded_cmds(imm_ctx: *mut c_void, cmds: &[RecCmd], depth: u32
                 let b_ptr = if *has_box { dst_box.as_ptr() as *const D3D11BoxRaw } else { ptr::null() };
                 let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *const D3D11BoxRaw, *const c_void, u32, u32) =
                     std::mem::transmute(pc_slot(inner, 48));
+                placement_cache::invalidate(dst.as_ptr());
                 f(inner, dst.as_ptr(), *dst_sub, b_ptr, data.as_ptr() as *const c_void, *row_pitch, *depth_pitch);
             }
             RecCmd::UploadMap { pc_res, subresource, map_type, data, row_pitch, is_tex2d } => {
@@ -2521,6 +2532,7 @@ unsafe fn replay_recorded_cmds(imm_ctx: *mut c_void, cmds: &[RecCmd], depth: u32
                 let unmap_fn: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) =
                     std::mem::transmute(pc_slot(inner, 15));
                 let mut mapped = D3D11MappedSubresourceRaw { p_data: ptr::null_mut(), row_pitch: 0, depth_pitch: 0 };
+                placement_cache::invalidate(pc_res.as_ptr());
                 let mut hr = map_fn(inner, pc_res.as_ptr(), *subresource, *map_type, 0, &mut mapped);
                 if hr < 0 && *map_type != 4 {
                     hr = map_fn(inner, pc_res.as_ptr(), *subresource, 4, 0, &mut mapped);
@@ -2546,6 +2558,7 @@ unsafe fn replay_recorded_cmds(imm_ctx: *mut c_void, cmds: &[RecCmd], depth: u32
             RecCmd::CopyStructureCount { dst, off, src_uav } => {
                 let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *mut c_void) =
                     std::mem::transmute(pc_slot(inner, 49));
+                placement_cache::invalidate(dst.as_ptr());
                 f(inner, dst.as_ptr(), *off, src_uav.as_ptr());
             }
             RecCmd::GenerateMips(srv) => {
@@ -5081,6 +5094,7 @@ unsafe extern "system" fn ctx_unmap(this: *mut c_void, res: *mut c_void, subreso
     let inner = ctx_inner(this);
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) =
         std::mem::transmute(pc_slot(inner, 15));
+    placement_cache::invalidate(pc_res);
     f(inner, pc_res, subresource);
 }
 unsafe extern "system" fn ctx_draw_indexed_instanced_v1(
@@ -5744,6 +5758,7 @@ unsafe extern "system" fn ctx_copy_subresource_region(
     let inner = ctx_inner(this);
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32, u32, u32, *mut c_void, u32, *const c_void) =
         std::mem::transmute(pc_slot(inner, 46));
+    placement_cache::invalidate(unwrap_pc_child(dst));
     f(inner, unwrap_pc_child(dst), dst_sub, dx, dy, dz, unwrap_pc_child(src), src_sub, src_box);
 }
 unsafe extern "system" fn ctx_copy_resource(this: *mut c_void, dst: *mut c_void, src: *mut c_void) {
@@ -5785,6 +5800,7 @@ unsafe extern "system" fn ctx_copy_resource(this: *mut c_void, dst: *mut c_void,
     }
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) =
         std::mem::transmute(pc_slot(inner, 47));
+    placement_cache::invalidate(pc_dst);
     f(inner, pc_dst, pc_src);
 }
 unsafe extern "system" fn ctx_update_subresource(
@@ -5882,6 +5898,7 @@ unsafe extern "system" fn ctx_update_subresource(
     let inner = ctx_inner(this);
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *const D3D11BoxRaw, *const c_void, u32, u32) =
         std::mem::transmute(pc_slot(inner, 48));
+    placement_cache::invalidate(pc_dst);
     f(inner, pc_dst, dst_sub, dst_box, src_data, row_pitch, depth_pitch);
 }
 unsafe extern "system" fn ctx_copy_structure_count(this: *mut c_void, dst: *mut c_void, off: u32, src_uav: *mut c_void) {
@@ -5896,6 +5913,7 @@ unsafe extern "system" fn ctx_copy_structure_count(this: *mut c_void, dst: *mut 
     let inner = ctx_inner(this);
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *mut c_void) =
         std::mem::transmute(pc_slot(inner, 49));
+    placement_cache::invalidate(unwrap_pc_child(dst));
     f(inner, unwrap_pc_child(dst), off, unwrap_pc_child(src_uav));
 }
 unsafe extern "system" fn ctx_clear_dsv(this: *mut c_void, dsv: *mut c_void, flags: u32, depth: f32, stencil: u8) {
@@ -6437,6 +6455,7 @@ unsafe extern "system" fn ctx_exec_command_list(this: *mut c_void, cmd_list: *mu
     let inner = ctx_inner(this);
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, i32) =
         std::mem::transmute(pc_slot(inner, 58));
+    placement_cache::invalidate_all();
     f(inner, unwrap_pc_child(cmd_list), restore);
 }
 ctx_u1!(ctx_p54, 54); ctx_arr23!(ctx_p59, 59);
@@ -7468,6 +7487,12 @@ unsafe extern "system" fn dev_create_placement_buffer(
         child.placement_size = d.ByteWidth;
         child.placement_bind = d.BindFlags;
         child.placement_fast_ok = u8::from(has_readable);
+        // A newly created COM resource may reuse a previous buffer's address.
+        if d.BindFlags == 4 && is_abi_v2() {
+            placement_cache::invalidate(child.inner);
+            let ctx = (*this.cast::<D3D11DeviceXObj>()).ctx_wrapper;
+            if !ctx.is_null() { child.placement_context = ctx_inner(ctx); }
+        }
     }
     static N: AtomicU32 = AtomicU32::new(0);
     if N.fetch_add(1, Ordering::Relaxed) < 8 {
@@ -7565,6 +7590,7 @@ unsafe fn sync_streamed_texture(inner: *mut c_void, res: *mut c_void, pending: &
         if ReadProcessMemory(GetCurrentProcess(), src, bytes.as_mut_ptr().cast(), size, &mut read) == 0 || read != size {
             break;
         }
+        if bytes.iter().all(|&b| b == 0) { break; }
         let bw = ((d.Width >> m) as usize).div_ceil(4).max(1);
         let bh = ((d.Height >> m) as usize).div_ceil(4).max(1);
         let mut linear = vec![0; bw * bh * bpe];
@@ -7887,7 +7913,11 @@ unsafe extern "system" fn dma_copy_resource(
     if !pc_ctx.is_null() && !pc_dst.is_null() && !pc_src.is_null() {
         let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) =
             std::mem::transmute(pc_slot(pc_ctx, 47));
+        // A draw can repopulate the shadow between invalidation and
+        // the driver's serialized DMA copy. Discard that snapshot too.
+        placement_cache::invalidate(pc_dst);
         f(pc_ctx, pc_dst, pc_src);
+        placement_cache::invalidate(pc_dst);
         static N: AtomicU32 = AtomicU32::new(0);
         if N.fetch_add(1, Ordering::Relaxed) < 6 {
             crate::xlog_info!("d3d11x: DMA::CopyResource(dst={:#x}, src={:#x})", dst as usize, src as usize);
@@ -7913,7 +7943,11 @@ unsafe extern "system" fn dma_copy_subresource_region(
     if !pc_ctx.is_null() && !pc_dst.is_null() && !pc_src.is_null() {
         let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32, u32, u32, *mut c_void, u32, *const c_void) =
             std::mem::transmute(pc_slot(pc_ctx, 46));
+        // A draw can repopulate the shadow between invalidation and
+        // the driver's serialized DMA copy. Discard that snapshot too.
+        placement_cache::invalidate(pc_dst);
         f(pc_ctx, pc_dst, dst_sub, dx, dy, dz, pc_src, src_sub, src_box);
+        placement_cache::invalidate(pc_dst);
     }
 }
 
@@ -9934,6 +9968,7 @@ mod tests {
                 child.placement_size = 64;
                 child.placement_bind = 4;
                 child.placement_fast_ok = 1;
+                child.placement_context = (&mut pc_imm as *mut MockCom).cast();
             }
 
             D3D11_STD_ABI.store(false, Ordering::Release);
@@ -9949,6 +9984,21 @@ mod tests {
             let arr = [w_cb];
             ctx_p07(imm, 2, 1, arr.as_ptr(), 0, 0);
             assert_eq!(*LAST_UPLOAD.lock().unwrap(), fresh);
+
+            // A second bind with identical bytes can reuse the previous upload.
+            LAST_UPLOAD.lock().unwrap().clear();
+            ctx_p07(imm, 2, 1, arr.as_ptr(), 0, 0);
+            assert!(LAST_UPLOAD.lock().unwrap().is_empty());
+            backing[33] ^= 0x80;
+            ctx_p07(imm, 2, 1, arr.as_ptr(), 0, 0);
+            assert_eq!(*LAST_UPLOAD.lock().unwrap(), backing);
+
+            // An intervening write to the PC destination invalidates its shadow.
+            ctx_update_subresource(imm, w_cb, 0, ptr::null(), fresh.as_ptr().cast(), 0, 0);
+            LAST_UPLOAD.lock().unwrap().clear();
+            backing[33] ^= 0x80;
+            ctx_p07(imm, 2, 1, arr.as_ptr(), 0, 0);
+            assert_eq!(*LAST_UPLOAD.lock().unwrap(), backing);
 
             ctx_release(imm);
             child_release(w_cb);
