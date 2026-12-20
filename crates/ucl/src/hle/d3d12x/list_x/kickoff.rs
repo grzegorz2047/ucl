@@ -340,6 +340,29 @@ fn indirect_reads_protect_only_the_preceding_deferred_segments() {
     assert_eq!(ProducerPrefix::default().before_read, 0);
 }
 
+// vkd3d's original Reset calls the *virtual* SetPipelineState(NULL) on this same
+// list. The segment already owns the title bind (including the pending generation).
+// Only that native callback must leave it alone. Explicit title resets stay unguarded.
+thread_local! {
+    static DEFERRED_NATIVE_RESET: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(in crate::hle::d3d12x) fn in_deferred_native_reset(list: *mut c_void) -> bool {
+    !list.is_null() && DEFERRED_NATIVE_RESET.with(|active| active.get() == list as usize)
+}
+
+pub(in crate::hle::d3d12x) unsafe fn reset_deferred_segment(seg: *mut c_void, pc_alloc: usize) -> i32 {
+    struct Restore(usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            DEFERRED_NATIVE_RESET.with(|active| active.set(self.0));
+        }
+    }
+    let reset = pc::<unsafe extern "system" fn(*mut c_void, usize, usize) -> i32>(seg, PC_RESET);
+    let _restore = Restore(DEFERRED_NATIVE_RESET.with(|active| active.replace(seg as usize)));
+    reset(seg, pc_alloc, 0)
+}
+
 /// Records the deferred dispatches of `wrapper`'s recording, waiting for their pipelines as a bind did.
 pub(in crate::hle::d3d12x) unsafe fn record_deferred(wrapper: *mut c_void) {
     let mut segs = Vec::new();
@@ -393,7 +416,9 @@ pub(in crate::hle::d3d12x) unsafe fn record_deferred(wrapper: *mut c_void) {
             None => super::super::alloc_pool::title_reset(own).unwrap_or_else(|| real::reset_pc_allocator(own)),
         };
         if hr >= 0 {
-            hr = super::super::alloc_pool::reset_list(seg as usize, own as usize, ty.0, |pc_alloc| pc::<unsafe extern "system" fn(*mut c_void, usize, usize) -> i32>(seg, PC_RESET)(seg, pc_alloc, 0));
+            hr = super::super::alloc_pool::reset_list(seg as usize, own as usize, ty.0, |pc_alloc| {
+                reset_deferred_segment(seg, pc_alloc)
+            });
         }
         real::preserve_vtable(seg, ext);
         if hr < 0 {
