@@ -7,6 +7,18 @@ use std::sync::{Mutex, Once};
 
 use crate::util::{E_INVALIDARG, HRESULT};
 
+pub fn exports() -> Vec<(&'static str, usize)> {
+    vec![("SetWasapiThreadAffinityMask", set_wasapi_thread_affinity_mask as usize)]
+}
+
+// Console FMOD passes a pointer-sized affinity hint and checks the full return
+// register for zero. Zero aborts output setup before SetEventHandle and Start.
+// Windows owns the WASAPI worker. Accept the hint without pinning the caller,
+// which is the thread configuring the stream.
+extern "system" fn set_wasapi_thread_affinity_mask(_mask: usize) -> usize {
+    1
+}
+
 const INITIALIZE: usize = 3;
 const CONSOLE_STREAM_FLAG: u32 = 0x0100_0000;
 type Initialize = unsafe extern "system" fn(*mut c_void, u32, u32, i64, i64, *const c_void, *const c_void) -> HRESULT;

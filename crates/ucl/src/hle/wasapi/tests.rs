@@ -2,6 +2,17 @@
 use super::*;
 use crate::util::S_OK;
 
+#[test]
+fn console_feeder_affinity_succeeds_and_activation_stays_native() {
+    let registry = crate::hle::build(&crate::config::Config::default());
+    let module = registry.hle_for("mmdevapi.dll").expect("console audio imports");
+    let set: extern "system" fn(usize) -> usize = set_wasapi_thread_affinity_mask;
+    assert_eq!(module.exports.get("SetWasapiThreadAffinityMask"), Some(&(set as usize)));
+    assert_ne!(set(1 << 4), 0);
+    assert!(!module.exports.contains_key("ActivateAudioInterfaceAsync"));
+    assert_eq!(module.fallback, &["mmdevapi.dll"]);
+}
+
 #[repr(C)]
 struct Client {
     vtable: *mut usize,
