@@ -4052,6 +4052,7 @@ unsafe fn present_now(
     }
     bench_frame();
     if n == 0 {
+        crate::hle::gameinput::note_first_game_frame();
         crate::xlog_info!("present: first game frame shown ({w}x{h})");
     }
     outcome

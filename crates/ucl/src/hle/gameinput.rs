@@ -13,6 +13,7 @@
 //! Methods not listed log their slot once and fail.
 //!
 //! `UCL_PRESS_A_AT=s1,s2…`: press A for 200 ms at those seconds after start (tests).
+//! UCL_PRESS_A_AFTER_PRESENT=s: one A pulse s seconds after the first game frame, when no absolute script is set.
 
 #![allow(non_snake_case)]
 
@@ -254,6 +255,27 @@ fn parse_presses(script: &str, a_only: &str) -> Vec<(f64, u32)> {
     v
 }
 
+static FIRST_GAME_FRAME: OnceLock<f64> = OnceLock::new();
+
+/// Same monotonic reference as UCL_PRESS_A_AT, anchored to the first game image.
+/// Loading/compilation UI repaints and subsequent frames never move the origin.
+pub(crate) fn note_first_game_frame() {
+    FIRST_GAME_FRAME.get_or_init(crate::log::uptime);
+}
+
+fn after_present_setting(raw: &str, has_absolute_script: bool) -> Option<f64> {
+    if has_absolute_script {
+        return None;
+    }
+    raw.trim().parse::<f64>().ok().filter(|s| s.is_finite() && *s >= 0.0)
+}
+
+fn after_present_a(t: f64, first: Option<f64>, delay: Option<f64>) -> u32 {
+    let (Some(first), Some(delay)) = (first, delay) else { return 0 };
+    let start = first + delay;
+    if t >= start && t < start + 0.2 { A } else { 0 }
+}
+
 fn scripted() -> u32 {
     static AT: OnceLock<Vec<(f64, u32)>> = OnceLock::new();
     let at = AT.get_or_init(|| {
@@ -262,7 +284,16 @@ fn scripted() -> u32 {
     });
     // seconds since the host started, as the log's times (not since the title first polled)
     let t = crate::log::uptime();
-    at.iter().filter(|&&(s, _)| t >= s && t < s + 0.2).fold(0, |b, &(_, g)| b | g)
+    static DELAY: OnceLock<Option<f64>> = OnceLock::new();
+    let delay = *DELAY.get_or_init(|| {
+        let raw = std::env::var("UCL_PRESS_A_AFTER_PRESENT").unwrap_or_default();
+        after_present_setting(&raw, !at.is_empty())
+    });
+    let relative = match delay {
+        None => 0,
+        Some(_) => after_present_a(t, FIRST_GAME_FRAME.get().copied(), delay),
+    };
+    at.iter().filter(|&&(s, _)| t >= s && t < s + 0.2).fold(relative, |b, &(_, g)| b | g)
 }
 
 #[link(name = "user32")]

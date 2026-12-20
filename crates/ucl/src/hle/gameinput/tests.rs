@@ -589,3 +589,28 @@ fn unregister_async_device_callback_waits_for_enum_thread() {
     assert!(gate.finished.load(Ordering::Acquire));
     releaser.join().unwrap();
 }
+
+#[test]
+fn after_present_button_excludes_preparation_and_preserves_old_scripts() {
+    let delay = after_present_setting(" 60.58 ", false);
+    assert_eq!(delay, Some(60.58));
+    for first in [83.006, 154.421, 410.0] {
+        let start = first + delay.unwrap();
+        assert_eq!(after_present_a(start, None, delay), 0);
+        assert_eq!(after_present_a(start - 0.001, Some(first), delay), 0);
+        assert_eq!(after_present_a(start, Some(first), delay), A);
+        assert_eq!(after_present_a(start + 0.199, Some(first), delay), A);
+        assert_eq!(after_present_a(start + 0.2, Some(first), delay), 0);
+        assert_eq!(after_present_a(start + 1.0, Some(first), delay), 0);
+    }
+    assert_eq!(after_present_setting("1", true), None);
+    assert_eq!(after_present_a(1.0, Some(1.0), None), 0);
+}
+
+#[test]
+fn after_present_button_rejects_bad_offsets_and_multiple_taps() {
+    for s in ["", "-1", "inf", "NaN", "1,3", "0:A", "bad"] {
+        assert_eq!(after_present_setting(s, false), None);
+    }
+    assert_eq!(after_present_setting("0", false), Some(0.0));
+}
