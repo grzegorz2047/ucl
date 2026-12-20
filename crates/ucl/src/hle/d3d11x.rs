@@ -2358,16 +2358,37 @@ impl ReplayCbs<'_> {
     }
 }
 
+// A top-level list keeps every recorded view alive, including in its nested
+// lists. Some(&RetainedPc(NULL)) is an explicit unbind, None inherits the
+// context's source. This tracks logical remaps only, never driver bindings.
+type ReplaySrvStage<'a> = [Option<&'a RetainedPc>; 128];
+
+#[inline(always)]
+fn borrow_replay_srvs<'a>(
+    srvs: &mut [ReplaySrvStage<'a>], pc_slot_idx: usize, start: u32, views: &'a [RetainedPc],
+) {
+    let Some(stage) = pc_srv_slot_to_stage(pc_slot_idx) else { return };
+    let Some(slots) = srvs.get_mut(stage) else { return };
+    for (slot, view) in slots.iter_mut().skip(start as usize).zip(views) {
+        *slot = Some(view);
+    }
+}
+
 unsafe fn replay_recorded_cmds(imm_ctx: *mut c_void, cmds: &[RecCmd], depth: u32, restore: bool) {
-    let borrowed = if depth < 16 && !cmds.is_empty() && (*imm_ctx.cast::<D3D11ContextXObj>()).abi_v2 == 1
-        && !(*imm_ctx.cast::<D3D11ContextXV2Obj>()).cb_shadow.is_null()
-    {
+    let v2 = depth < 16 && !cmds.is_empty() && (*imm_ctx.cast::<D3D11ContextXObj>()).abi_v2 == 1;
+    let borrowed = if v2 && !(*imm_ctx.cast::<D3D11ContextXV2Obj>()).cb_shadow.is_null() {
         Some([[None; 14]; 6])
     } else {
         None
     };
     let mut bound = ReplayCbs { physical: [[ReplayCbs::UNKNOWN; 14]; 6], borrowed };
-    replay_with_cb_state(imm_ctx, cmds, depth, restore, &mut bound);
+    // Keep the 768 optional references off the stack and share them across nested calls.
+    let mut srvs = if v2 && !(*imm_ctx.cast::<D3D11ContextXV2Obj>()).srv_shadow.is_null() {
+        vec![[None; 128]; 6]
+    } else {
+        Vec::new()
+    };
+    replay_with_bindings(imm_ctx, cmds, depth, restore, &mut bound, &mut srvs);
     // Retain the final sources before the caller can release the list.
     if let Some(entries) = &bound.borrowed {
         for (stage, slots) in entries.iter().enumerate() {
@@ -2378,10 +2399,18 @@ unsafe fn replay_recorded_cmds(imm_ctx: *mut c_void, cmds: &[RecCmd], depth: u32
             }
         }
     }
+    for (stage, slots) in srvs.iter().enumerate() {
+        for (slot, entry) in slots.iter().enumerate() {
+            if let Some(view) = entry {
+                v2_shadow_srv_one(imm_ctx, STAGE_PC_SRV_SLOT[stage], slot as u32, view.as_ptr());
+            }
+        }
+    }
 }
 
-unsafe fn replay_with_cb_state<'a>(
+unsafe fn replay_with_bindings<'a>(
     imm_ctx: *mut c_void, cmds: &'a [RecCmd], depth: u32, restore: bool, bound: &mut ReplayCbs<'a>,
+    srvs: &mut [ReplaySrvStage<'a>],
 ) {
     if depth >= 16 || cmds.is_empty() {
         return;
@@ -2419,7 +2448,7 @@ unsafe fn replay_with_cb_state<'a>(
                 f(inner, *topo);
             }
             RecCmd::BindRawSingle { pc_slot: s, slot, obj } => {
-                v2_shadow_srv_one(imm_ctx, *s, *slot, obj.as_ptr());
+                borrow_replay_srvs(srvs, *s, *slot, std::slice::from_ref(obj));
                 v2_shadow_cb_one(imm_ctx, *s, *slot, ptr::null_mut(), obj.as_ptr());
                 if !pc_cb_slot_to_stage(*s).is_some_and(|st| {
                     bound.forget(st, *slot, 1);
@@ -2433,7 +2462,7 @@ unsafe fn replay_with_cb_state<'a>(
                 for i in 0..n {
                     ptr_scratch[i] = objs[i].as_ptr();
                 }
-                v2_shadow_srv_arr(imm_ctx, *s, *start, &ptr_scratch[..n]);
+                borrow_replay_srvs(srvs, *s, *start, &objs[..n]);
                 v2_shadow_cb_arr(imm_ctx, *s, *start, &[], &ptr_scratch[..n]);
                 if let Some(st) = pc_cb_slot_to_stage(*s) {
                     bound.forget(st, *start, n);
@@ -2490,7 +2519,7 @@ unsafe fn replay_with_cb_state<'a>(
             }
             RecCmd::BindSrvSingle { pc_slot: s, slot, wrap, pc } => {
                 sync_child_if_placement(inner, wrap.as_ptr(), ptr::null());
-                v2_shadow_srv_one(imm_ctx, *s, *slot, pc.as_ptr());
+                borrow_replay_srvs(srvs, *s, *slot, std::slice::from_ref(pc));
                 // Only merge adjacent views in the same shader stage. Samplers
                 // share this command, but have a different slot limit.
                 ptr_scratch[0] = pc.as_ptr();
@@ -2501,7 +2530,7 @@ unsafe fn replay_with_cb_state<'a>(
                             break;
                         }
                         sync_child_if_placement(inner, wrap.as_ptr(), ptr::null());
-                        v2_shadow_srv_one(imm_ctx, *s, *next, pc.as_ptr());
+                        borrow_replay_srvs(srvs, *s, *next, std::slice::from_ref(pc));
                         ptr_scratch[n] = pc.as_ptr();
                         n += 1;
                         remaining.next();
@@ -2517,7 +2546,7 @@ unsafe fn replay_with_cb_state<'a>(
                     }
                     ptr_scratch[i] = pcs[i].as_ptr();
                 }
-                v2_shadow_srv_arr(imm_ctx, *s, *start, &ptr_scratch[..n]);
+                borrow_replay_srvs(srvs, *s, *start, &pcs[..n]);
                 let f: unsafe extern "system" fn(*mut c_void, u32, u32, *const *mut c_void) =
                     std::mem::transmute(pc_slot(inner, *s));
                 f(inner, *start, n as u32, ptr_scratch.as_ptr());
@@ -2528,7 +2557,7 @@ unsafe fn replay_with_cb_state<'a>(
             RecCmd::RemapSrv { dst_stage, dst_slot, src_stage, src_slot } => {
                 exec_remap_srv_imm(
                     imm_ctx, *dst_stage as usize, *dst_slot as usize, *src_stage as usize, *src_slot as usize,
-                    Some((&mut remaining, &mut ptr_scratch)),
+                    Some((&mut remaining, &mut ptr_scratch)), srvs,
                 );
             }
             RecCmd::CSSetUavs { start, uavs, init_counts } => {
@@ -2828,7 +2857,7 @@ unsafe fn replay_with_cb_state<'a>(
                 f(inner, pred.as_ptr(), *value);
             }
             RecCmd::ExecuteCommandList { cmds, restore } => {
-                replay_with_cb_state(imm_ctx, cmds, depth + 1, *restore, bound);
+                replay_with_bindings(imm_ctx, cmds, depth + 1, *restore, bound, srvs);
             }
         }
     }
@@ -3164,6 +3193,7 @@ unsafe fn exec_remap_srv_imm(
     src_stage: usize,
     src_slot: usize,
     batch: Option<(&mut std::slice::Iter<'_, RecCmd>, &mut [*mut c_void; 128])>,
+    srvs: &[ReplaySrvStage<'_>],
 ) {
     if dst_stage >= 6 || src_stage >= 6 || dst_slot >= 128 || src_slot >= 128 {
         return;
@@ -3175,7 +3205,11 @@ unsafe fn exec_remap_srv_imm(
     if v2.srv_shadow.is_null() {
         return;
     }
-    let pc_srv = (*v2.srv_shadow)[src_stage][src_slot].as_ptr();
+    let source = |stage: usize, slot: usize| {
+        srvs.get(stage).and_then(|slots| slots[slot])
+            .unwrap_or_else(|| &(*v2.srv_shadow)[stage][slot]).as_ptr()
+    };
+    let pc_srv = source(src_stage, src_slot);
     if d3d11_diag_enabled() {
         let n = DIAG_S160.fetch_add(1, Ordering::Relaxed);
         if !pc_srv.is_null() {
@@ -3200,7 +3234,7 @@ unsafe fn exec_remap_srv_imm(
             {
                 break;
             }
-            views[n] = (*v2.srv_shadow)[*src as usize][*index as usize].as_ptr();
+            views[n] = source(*src as usize, *index as usize);
             n += 1;
             remaining.next();
         }
@@ -3229,7 +3263,7 @@ unsafe extern "system" fn ctx_remap_srv_v2(
         });
         return;
     }
-    exec_remap_srv_imm(this, dst_stage as usize, dst_slot as usize, src_stage as usize, src_slot as usize, None);
+    exec_remap_srv_imm(this, dst_stage as usize, dst_slot as usize, src_stage as usize, src_slot as usize, None, &[]);
 }
 
 // Compile-time verification of Xbox One inline context struct layouts!
@@ -10694,6 +10728,123 @@ mod tests {
             drop(Box::from_raw(w_c as *mut D3D11ChildObj));
             ctx_release(def);
             ctx_release(imm);
+        }
+    }
+
+    mod srv_replay {
+        use super::*;
+        type Ptr = *mut c_void;
+
+        #[repr(C)]
+        struct View { vtbl: *const usize, adds: u32, releases: u32 }
+        #[repr(C)]
+        struct Context { vtbl: *const usize, calls: Vec<(usize, u32, Ptr)> }
+
+        unsafe extern "system" fn add(this: Ptr) -> u32 {
+            let v = &mut *this.cast::<View>();
+            v.adds += 1;
+            1 + v.adds - v.releases
+        }
+        unsafe extern "system" fn release(this: Ptr) -> u32 {
+            let v = &mut *this.cast::<View>();
+            v.releases += 1;
+            1 + v.adds - v.releases
+        }
+        unsafe extern "system" fn bind<const S: usize>(this: Ptr, start: u32, n: u32, views: *const Ptr) {
+            for i in 0..n {
+                (*this.cast::<Context>()).calls.push((S, start + i, *views.add(i as usize)));
+            }
+        }
+
+        fn with_context(check: impl FnOnce(Ptr, *mut Context, [Ptr; 3])) {
+            unsafe {
+                let vtbl = [0, add as usize, release as usize];
+                let mut views = [(); 3].map(|_| View { vtbl: vtbl.as_ptr(), adds: 0, releases: 0 });
+                let mut slots = [0usize; 68];
+                slots[8] = bind::<8> as usize;
+                slots[67] = bind::<67> as usize;
+                let mut pc = Context { vtbl: slots.as_ptr(), calls: Vec::new() };
+                let mut shadow = std::array::from_fn(|_| std::array::from_fn(|_| RetainedPc(ptr::null_mut())));
+                let mut ctx: D3D11ContextXV2Obj = std::mem::zeroed();
+                ctx.abi_v2 = 1;
+                ctx.srv_shadow = &mut shadow;
+                ctx.inner = ptr::addr_of_mut!(pc).cast();
+                let imm = ptr::addr_of_mut!(ctx).cast();
+                check(imm, ptr::addr_of_mut!(pc), views.each_mut().map(|view| ptr::from_mut(view).cast()));
+                v2_clear_srv_shadow(imm);
+                assert!(views.iter().all(|v| v.adds == v.releases));
+            }
+        }
+
+        unsafe fn ps(slot: u32, view: Ptr) -> RecCmd {
+            RecCmd::BindSrvSingle {
+                pc_slot: 8, slot, wrap: RetainedChild(ptr::null_mut()), pc: RetainedPc::from_raw(view),
+            }
+        }
+
+        fn remap(dst_slot: u8, src_slot: u8) -> RecCmd {
+            RecCmd::RemapSrv { dst_stage: 5, dst_slot, src_stage: 4, src_slot }
+        }
+
+        #[test]
+        fn nested_lists_share_sources_and_only_retain_final_changes() {
+            with_context(|imm, pc, [a, b, c]| unsafe {
+                let nil = ptr::null_mut();
+                v2_shadow_srv_one(imm, 8, 125, a);
+                v2_shadow_srv_one(imm, 8, 127, c);
+                let cmds = [
+                    ps(125, b), ps(126, a),
+                    RecCmd::ExecuteCommandList {
+                        cmds: std::sync::Arc::new(vec![
+                            remap(0, 125), remap(1, 126), remap(2, 127),
+                            RecCmd::RemapSrv { dst_stage: 4, dst_slot: 125, src_stage: 4, src_slot: 126 },
+                            RecCmd::RemapSrv { dst_stage: 4, dst_slot: 125, src_stage: 4, src_slot: 125 },
+                            ps(125, nil), ps(127, b),
+                        ]),
+                        restore: false,
+                    },
+                    remap(2, 125), remap(3, 127), ps(125, a), ps(126, nil),
+                ];
+                let counts = |p: Ptr| ((*p.cast::<View>()).adds, (*p.cast::<View>()).releases);
+                let (old_a, old_b, old_c) = (counts(a), counts(b), counts(c));
+                replay_recorded_cmds(imm, &cmds, 0, false);
+                // Only PS127 changes permanently, replacing C with B from the nested list.
+                assert_eq!(counts(a), old_a);
+                assert_eq!(counts(b), (old_b.0 + 1, old_b.1));
+                assert_eq!(counts(c), (old_c.0, old_c.1 + 1));
+                drop(cmds);
+                let held = |p| { let (adds, releases) = counts(p); adds - releases };
+                assert_eq!([a, b, c].map(held), [1, 1, 0]);
+                replay_recorded_cmds(imm, &[remap(4, 125), remap(5, 126), remap(6, 127)], 0, false);
+                assert_eq!((*pc).calls, [
+                    (8, 125, b), (8, 126, a), (67, 0, b), (67, 1, a), (67, 2, c), (8, 125, a), (8, 125, b),
+                    (8, 125, nil), (8, 127, b), (67, 2, nil), (67, 3, b), (8, 125, a), (8, 126, nil),
+                    (67, 4, a), (67, 5, nil), (67, 6, b),
+                ]);
+            });
+        }
+
+        #[test]
+        fn array_and_raw_binds_replace_only_their_source_slots() {
+            with_context(|imm, pc, [a, b, c]| unsafe {
+                let nil = ptr::null_mut();
+                v2_shadow_srv_one(imm, 8, 3, a);
+                let read = || [remap(0, 1), remap(1, 2), remap(2, 3), remap(3, 4), remap(4, 5)];
+                let mut cmds = vec![
+                    ps(1, a), ps(2, b), ps(3, c), ps(4, b), ps(5, c),
+                    RecCmd::BindSrvArray {
+                        pc_slot: 8, start: 2, wraps: vec![], pcs: vec![RetainedPc::from_raw(c), RetainedPc(nil)],
+                    },
+                    RecCmd::BindRawSingle { pc_slot: 8, slot: 4, obj: RetainedPc(nil) },
+                    RecCmd::BindSlotArray { pc_slot: 8, start: 5, objs: vec![RetainedPc::from_raw(a)] },
+                ];
+                cmds.extend(read());
+                replay_recorded_cmds(imm, &cmds, 0, false);
+                drop(cmds);
+                replay_recorded_cmds(imm, &read(), 0, false);
+                let cs: Vec<_> = (&*pc).calls.iter().filter(|v| v.0 == 67).map(|v| v.2).collect();
+                assert_eq!(cs, [a, c, nil, nil, a, a, c, nil, nil, a]);
+            });
         }
     }
 
