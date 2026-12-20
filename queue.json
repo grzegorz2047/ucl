@@ -1,40 +1,15 @@
 {
   "schema_version": 1,
   "repo": "grzegorz2047/ucl",
-  "generated_at": "2026-12-20T18:22:25Z",
+  "generated_at": "2026-12-20T18:22:59Z",
   "counts": {
     "total_open_scanned": 1,
-    "gate_passing_candidates": 1,
-    "needing_tests": 1,
+    "gate_passing_candidates": 0,
+    "needing_tests": 0,
     "ready_to_merge": 0,
     "llm_cached": 0,
     "llm_calls_this_run": 0
   },
-  "items": [
-    {
-      "number": 92,
-      "title": "D3D11.X: reuse the checked resource when syncing placement buffers",
-      "url": "https://github.com/grzegorz2047/ucl/pull/92",
-      "author": "grzegorz2047",
-      "base": "main",
-      "head_sha": "07b8707bbb9d0094f335d104c1ed4bc8fa20a03c",
-      "updated_at": "2026-12-20T18:02:23Z",
-      "goal": false,
-      "gpu_targets": [],
-      "needs_nvidia": false,
-      "needs_amd": false,
-      "test_tier": 1,
-      "areas": [
-        "area:hle"
-      ],
-      "safe_checks": 0,
-      "not_yet_checks": 0,
-      "checked_by": [],
-      "disagrees": false,
-      "testing_hint": "Tier 1: clean merge + full cargo test suite + diff review [hle; any GPU]",
-      "red_flags": [],
-      "triaged_by": "deterministic"
-    }
-  ],
+  "items": [],
   "ready_to_merge": []
 }
