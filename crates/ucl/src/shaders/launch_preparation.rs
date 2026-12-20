@@ -227,17 +227,41 @@ pub(super) fn run_prepared_phases(
     Ok(summary)
 }
 
+const fn should_open_preparation_device_eagerly(
+    has_inputs: bool,
+    strict: bool,
+    has_corpus: bool,
+    in_process_only: bool,
+    library_enabled: bool,
+) -> bool {
+    has_inputs || strict || has_corpus || !in_process_only || library_enabled
+}
+
 fn prepare_title_inputs(root: &Path, progress: &LaunchPreparation, corpus: Option<&pso_corpus::Corpus>, strict: bool) -> Result<(), String> {
     let inputs = title_inputs(root)?;
     let pack = root.join("shaders.rpf");
     progress.total.store(inputs.iter().map(Input::len).sum(), Ordering::Relaxed);
-    let _ = open_preparation_device(&progress.adapter);
-    let windows = recomp::pso::windows_for(crate::gpu::uma::configured_runtime_windows() as u32);
+    // Empty inputs can still have buildable graphics history with embedded shaders.
+    // Probe before any real work, but avoid creating a throwaway device just to defer recipes.
+    let pending_windows = std::cell::LazyCell::new(|| {
+        let _ = open_preparation_device(&progress.adapter);
+        recomp::pso::windows_for(crate::gpu::uma::configured_runtime_windows() as u32)
+    });
+    if should_open_preparation_device_eagerly(
+        !inputs.is_empty(),
+        strict,
+        corpus.is_some(),
+        in_process_only(),
+        local_pipeline_library::enabled(),
+    ) {
+        std::cell::LazyCell::force(&pending_windows);
+    }
     let workers = prepare_workers();
     let summary = run_prepared_phases(
         strict,
         |summary| {
             for input in &inputs {
+                let windows = *pending_windows;
                 let coverage = corpus.filter(|c| c.compute_directory().is_some())
                     .map(|corpus| ComputeCoverage::Published(corpus, Mutex::default(), AtomicUsize::new(0)));
                 if progress.cancel.load(Ordering::Relaxed) { return Err("Shader preparation cancelled".into()); }
@@ -284,7 +308,7 @@ fn prepare_title_inputs(root: &Path, progress: &LaunchPreparation, corpus: Optio
             if std::env::var("UCL_PREPARE_GRAPHICS").is_ok_and(|v| v.trim() == "0") {
                 return Ok(PhaseSummary::default());
             }
-            graphics_in_workers(&inputs, windows, workers, progress, corpus.and_then(|c| c.graphics_path()))
+            graphics_in_workers(&inputs, || *pending_windows, workers, progress, corpus.and_then(|c| c.graphics_path()))
         },
     )?;
     summary.log();
@@ -300,4 +324,19 @@ fn prepare_title_inputs(root: &Path, progress: &LaunchPreparation, corpus: Optio
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod defer_empty_tests {
+    use super::should_open_preparation_device_eagerly;
+
+    #[test]
+    fn empty_in_process_best_effort_preparation_defers_device_probe() {
+        assert!(!should_open_preparation_device_eagerly(false, false, false, true, false));
+        assert!(should_open_preparation_device_eagerly(true, false, false, true, false));
+        assert!(should_open_preparation_device_eagerly(false, true, false, true, false));
+        assert!(should_open_preparation_device_eagerly(false, false, true, true, false));
+        assert!(should_open_preparation_device_eagerly(false, false, false, false, false));
+        assert!(should_open_preparation_device_eagerly(false, false, false, true, true));
+    }
 }

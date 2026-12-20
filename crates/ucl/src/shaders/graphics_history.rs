@@ -199,7 +199,7 @@ pub(super) fn graphics_worker_command(
     c
 }
 
-pub(super) fn graphics_in_workers(inputs: &[Input], windows: u32, workers: usize, progress: &LaunchPreparation, staged_graphics: Option<&Path>) -> Result<PhaseSummary, String> {
+pub(super) fn graphics_in_workers(inputs: &[Input], prepare_windows: impl FnOnce() -> u32, workers: usize, progress: &LaunchPreparation, staged_graphics: Option<&Path>) -> Result<PhaseSummary, String> {
     let t0 = std::time::Instant::now();
     let path = gfx_records::path();
     let local = if path.try_exists().map_err(|e| e.to_string())? { gfx_records::read_history_payloads(&path)? } else { Vec::new() };
@@ -251,6 +251,7 @@ pub(super) fn graphics_in_workers(inputs: &[Input], windows: u32, workers: usize
     if buildable.is_empty() {
         return Ok(PhaseSummary { skipped: missing, ..Default::default() });
     }
+    let windows = prepare_windows();
     let ordered = graphics_lpt_order(&buildable, &records, &shaders);
     if in_process_only() {
         let mut summary = build_graphics_in_process(&records, &ordered, &shaders, windows, progress, t0)?;
