@@ -350,18 +350,45 @@ fn legacy_console_iids_map_to_their_own_slots() {
     // XPackage main: XPackageGetIdentifier at slot 27.
     bound(pm, 27, "XPackageGetIdentifier");
 
-    // XSystem v3 (6fd71f09): XSystemGetAppSpecificDeviceId is at slot 4 (not SandboxId).
-    let s3 = own(&XSYSTEM, &XSYSTEM_V3_IID).expect("XSystem v3");
-    assert!(!s3.iface.main);
+    // The console XSystem interfaces inherit the same ID getters.
     let sm = own(&XSYSTEM, &XSYSTEM).expect("XSystem main");
-    bound(sm, 4, "XSystemGetXboxLiveSandboxId");
-    assert_eq!(bound(s3, 4, "XSystemGetAppSpecificDeviceId"), bound(sm, 5, "XSystemGetAppSpecificDeviceId"));
+    for iid in [XSYSTEM_67CE4BFC_IID, XSYSTEM_DADC2895_IID, XSYSTEM_6FD71F09_IID] {
+        let sys = own(&XSYSTEM, &iid).expect("XSystem");
+        assert!(sys.iface.main && sys.iface.iids.contains(&iid));
+        for (k, name) in [(3, "XSystemGetConsoleId"), (4, "XSystemGetXboxLiveSandboxId"), (5, "XSystemGetAppSpecificDeviceId")] {
+            assert_eq!(bound(sys, k, name), bound(sm, k, name));
+        }
+    }
 
     // Compatible alias IIDs resolve cleanly to their main vtables.
     assert!(own(&XUSER, &XUSER_V2_IID).unwrap().iface.iids.contains(&XUSER_V2_IID));
-    assert!(own(&XSYSTEM, &XSYSTEM_V2_IID).unwrap().iface.iids.contains(&XSYSTEM_V2_IID));
     assert!(own(&XGAME, &XGAME_V1_IID).unwrap().iface.iids.contains(&XGAME_V1_IID));
     assert!(own(&XPLS, &XPLS_V1_IID).unwrap().iface.iids.contains(&XPLS_V1_IID));
+}
+
+#[test]
+fn xsystem_6fd71f09_returns_the_sandbox_in_slot_four() {
+    unsafe {
+        let (hr, sys) = query(XSYSTEM, XSYSTEM_6FD71F09_IID);
+        assert_eq!(hr, S_OK);
+        assert!(!sys.is_null());
+        // A 16-byte buffer fits the sandbox ID. UCL's app-specific device ID needs
+        // another byte for the terminator, so a swapped slot would fail here.
+        let get_id = |k: usize, buf: &mut [u8], used: *mut usize| {
+            let f = slot::<Fwd>(sys, k);
+            f(sys.cast(), buf.len(), buf.as_mut_ptr() as usize, used as usize, 0, 0, 0, 0, 0, 0) as u32 as HRESULT
+        };
+        let mut buf = [0xffu8; 16];
+        let mut used = 0usize;
+        assert_eq!(get_id(4, &mut buf, &mut used), S_OK);
+        let expected = crate::state::config().sandbox_id.as_bytes();
+        assert_eq!(used, expected.len() + 1);
+        assert_eq!(&buf[..used - 1], expected);
+        assert_eq!(buf[used - 1], 0);
+
+        assert_eq!(get_id(5, &mut buf, &mut used), crate::util::E_NOT_SUFFICIENT_BUFFER);
+        assert_eq!(used, 17);
+    }
 }
 
 /// A device association callback hears once that the gamepad belongs to the signed-in
