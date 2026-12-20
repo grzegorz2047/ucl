@@ -2595,7 +2595,9 @@ pub(crate) fn direct_mesh_key_blob(
     b.push(split_wave64 as u8);
     b.push(crate::gpu::recomp::emit::safe_barrier_wanted() as u8);
     b.push(crate::gpu::dxil::kernel::nv_user_zero_enabled() as u8);
-    b.push(crate::gpu::dxil::kernel::intel_workarounds_enabled() as u8);
+    if crate::gpu::dxil::kernel::intel_workarounds_enabled() {
+        b.extend_from_slice(b"intel-workarounds-1");
+    }
     b.push(crate::gpu::dxil::kernel::exact_rcp_enabled() as u8);
     b.push(crate::gpu::recomp::emit::native_16bit_store_wanted() as u8);
     b.push(crate::gpu::recomp::emit::coherent_images_mode() as u8);
