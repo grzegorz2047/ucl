@@ -120,42 +120,6 @@ pub(super) fn for_each_coalesced_page_run(
     }
 }
 
-/// Reset coalesced dirty page runs via `reset_fn(addr, bytes) -> ok`. If a multi-page run fails,
-/// retry each page individually so sibling valid pages are still re-armed without dropping them.
-/// Returns `(failed_pages, rescued_sibling_pages)`.
-pub(super) fn reset_dirty_runs_with<F>(pages: &[*mut c_void], page_bytes: usize, mut reset_fn: F) -> (u64, u64)
-where
-    F: FnMut(usize, usize) -> bool,
-{
-    if pages.is_empty() || page_bytes == 0 {
-        return (0, 0);
-    }
-    let mut failed = 0u64;
-    let mut rescued = 0u64;
-    for_each_coalesced_page_run(pages, page_bytes, |run_start, run_len| {
-        if reset_fn(run_start, run_len) {
-            return;
-        }
-        if run_len > page_bytes {
-            let run_end = run_start.saturating_add(run_len);
-            let mut p = run_start;
-            while p < run_end {
-                let step = page_bytes.min(run_end - p);
-                if reset_fn(p, step) {
-                    rescued += 1;
-                } else {
-                    failed += 1;
-                }
-                let Some(next) = p.checked_add(step) else { break };
-                p = next;
-            }
-        } else {
-            failed += 1;
-        }
-    });
-    (failed, rescued)
-}
-
 /// Coalesce reported dirty page addresses into minimal contiguous `(start, bytes)` runs for
 /// `ResetWriteWatch`.
 #[cfg(test)]
@@ -242,22 +206,10 @@ pub(super) unsafe fn take_written_with_options(
         let mut reset_failed = 0u64;
         if !failed && split_reset && n > 0 {
             let page_bytes = (*page as usize).max(0x1000);
-            let (failed_pages, rescued_pages) = reset_dirty_runs_with(&buf[..n], page_bytes, |at, len| {
-                ResetWriteWatch(at as *const c_void, len) == 0
+            for_each_coalesced_page_run(&buf[..n], page_bytes, |run_start, run_len| {
+                let result = ResetWriteWatch(run_start as *const c_void, run_len);
+                reset_failed += u64::from(result != 0);
             });
-            reset_failed = failed_pages;
-            if failed_pages > 0 {
-                static RESET_FAIL_EVENTS: AtomicU64 = AtomicU64::new(0);
-                let ev = RESET_FAIL_EVENTS.fetch_add(1, Ordering::Relaxed).saturating_add(1);
-                if ev.is_power_of_two() {
-                    crate::xlog_warn!(
-                        "D3D12.X: ResetWriteWatch failed on {} page(s) (rescued {} sibling page(s) via per-page fallback; event #{}; failed pages remain dirty in OS if still mapped)",
-                        failed_pages,
-                        rescued_pages,
-                        ev,
-                    );
-                }
-            }
         }
         if let Some(t) = t {
             let took = t.elapsed();
@@ -465,49 +417,6 @@ mod coalesce_page_run_tests {
             p(0x26000),
         ];
         assert_eq!(coalesce_page_runs(&pages, 0x1000), vec![(0x20000, 0x3000), (0x25000, 0x2000)]);
-    }
-
-    #[test]
-    fn reset_dirty_runs_falls_back_per_page_and_rescues_siblings() {
-        let p = |addr: usize| addr as *mut c_void;
-        let pages = [p(0x20000), p(0x21000), p(0x22000), p(0x30000)];
-
-        // (a) Happy path: single call per coalesced run.
-        let mut ok_calls = Vec::new();
-        let (failed, rescued) = reset_dirty_runs_with(&pages, 0x1000, |at, len| {
-            ok_calls.push((at, len));
-            true
-        });
-        assert_eq!((failed, rescued), (0, 0));
-        assert_eq!(ok_calls, vec![(0x20000, 0x3000), (0x30000, 0x1000)]);
-
-        // (b) Bad middle page in coalesced run: siblings rescued via per-page fallback.
-        let mut calls = Vec::new();
-        let (failed, rescued) = reset_dirty_runs_with(&pages, 0x1000, |at, len| {
-            calls.push((at, len));
-            let end = at + len;
-            !(at <= 0x21000 && 0x21000 < end)
-        });
-        assert_eq!((failed, rescued), (1, 2));
-        assert_eq!(
-            calls,
-            vec![
-                (0x20000, 0x3000),
-                (0x20000, 0x1000),
-                (0x21000, 0x1000),
-                (0x22000, 0x1000),
-                (0x30000, 0x1000),
-            ]
-        );
-
-        // (c) Single-page failure must NOT double-call the same page.
-        let mut single_calls = Vec::new();
-        let (failed, rescued) = reset_dirty_runs_with(&[p(0x40000)], 0x1000, |at, len| {
-            single_calls.push((at, len));
-            false
-        });
-        assert_eq!((failed, rescued), (1, 0));
-        assert_eq!(single_calls, vec![(0x40000, 0x1000)]);
     }
 
     #[test]
