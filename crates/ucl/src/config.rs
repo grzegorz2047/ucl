@@ -171,25 +171,20 @@ pub fn parse_rva(raw: &str) -> Option<usize> {
 
 /// Parse a non-empty hex byte string (whitespace/commas/underscores and optional `0x` prefixes allowed).
 pub fn parse_hex_bytes(raw: &str) -> Option<Vec<u8>> {
-    let mut hex = String::with_capacity(raw.len());
+    let mut out = Vec::new();
     for tok in raw.split(|c: char| c.is_ascii_whitespace() || c == ',' || c == '_') {
         if tok.is_empty() {
             continue;
         }
         let t = tok.strip_prefix("0x").or_else(|| tok.strip_prefix("0X")).unwrap_or(tok);
-        if t.is_empty() || !t.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if t.is_empty() || t.len() % 2 != 0 || !t.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
-        hex.push_str(t);
+        for i in (0..t.len()).step_by(2) {
+            out.push(u8::from_str_radix(&t[i..i + 2], 16).ok()?);
+        }
     }
-    if hex.is_empty() || hex.len() % 2 != 0 {
-        return None;
-    }
-    let mut out = Vec::with_capacity(hex.len() / 2);
-    for i in (0..hex.len()).step_by(2) {
-        out.push(u8::from_str_radix(&hex[i..i + 2], 16).ok()?);
-    }
-    Some(out)
+    (!out.is_empty()).then_some(out)
 }
 
 /// Build a Windows command line starting with quoted `exe_path` followed by non-empty `extra_args`.
