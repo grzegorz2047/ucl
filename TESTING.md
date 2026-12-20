@@ -29,6 +29,14 @@ Do **not** run a long shader precompile or full world-load session for every PR.
 | **Tier 2** | `D3D12.X` runtime, memory/VRAM/sparse heaps, command lists, sync/barriers | Everything in **Tier 1** + a 60 s `scripts/smoke.ps1 -Game <folder>` comparison on the base commit vs. the merged PR tree (if you own a retail title). If you cannot run a retail title, say so explicitly under `review:` / `performance:` and note what remains untested. |
 | **Tier 3** | Shader prep/caching/PSO libraries, mesh/graphics rendering, world-load blockers | Everything in **Tier 2** + targeted verification of the changed path (e.g., world-load / FPS / peak commit / visual check on the target GPU: wave32 NVIDIA or wave64 AMD). |
 
+D3D11.X automatically selects blt when several non-stereo swap chains share a window
+before the first native chain is needed. A single chain uses flip. Compare the HWND,
+buffer count and swap effect in the `CreateSwapChainForHwnd` log entries. A request
+after the first native use can still fail with `0x80070005`. In PowerShell, set
+`$env:UCL_D3D11_BLT = '1'` before launch to force blt from the start for non-stereo
+chains, or `'0'` for immediate flip creation. Use `Remove-Item Env:UCL_D3D11_BLT`
+to restore automatic selection.
+
 ## 4. Run the merge-check locally
 
 Never modify `main` or test against a stale base:
