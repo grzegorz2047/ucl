@@ -65,6 +65,44 @@ impl Em {
 impl Em {
     // ---------------------------------------------------------------- images (MIMG)
 
+    /// Isotropic 2D LOD before clamping. CalculateLevelOfDetail is quantized on
+    /// Intel. Apply the sampler's signed 5.8 bias before the instruction's clamp.
+    fn lod_2d(&mut self, t: &str, coord: &str, w2: &str) {
+        self.line(&format!("uint {t}_bw, {t}_bh, {t}_bn; {t}_T.GetDimensions(0u, {t}_bw, {t}_bh, {t}_bn);"));
+        self.line(&format!("float2 {t}_size = float2({t}_bw, {t}_bh);"));
+        self.line(&format!("float2 {t}_dx = ddx({coord}) * {t}_size, {t}_dy = ddy({coord}) * {t}_size;"));
+        self.line(&format!("float {t}_lambda = 0.5f * log2(max(dot({t}_dx, {t}_dx), dot({t}_dy, {t}_dy)));"));
+        self.line(&format!("float {t}_bias_s = (int(({w2}) << 18) >> 18) / 256.0f;"));
+    }
+
+    /// SampleCmp can share a fractional minimum LOD across the quad on Intel.
+    /// A point comparison needs just one texel. Select its mip per invocation,
+    /// with the same S#/T# limits and addressing as direct DXIL's mimg_gather4_lod.
+    fn point_cmp_2d(&mut self, t: &str, coord: &str, z: &str, lod: &str, tw1: &str, words: &[String; 4]) {
+        let [w0, w1, w2, w3] = words;
+        self.line(&format!("float {t}_min_lod = ((({tw1}) >> 8) & 4095u) / 256.0f;"));
+        self.line(&format!("float {t}_clamped = clamp({lod}, (({w1}) & 4095u) / 256.0f, ((({w1}) >> 12) & 4095u) / 256.0f);"));
+        self.line(&format!("uint {t}_mip_filter = (({w2}) >> 26) & 3u;"));
+        self.line(&format!("bool {t}_point = (({w2}) & 0x00500000u) == 0u && {t}_mip_filter != 2u;"));
+        self.line(&format!("uint {t}_level = (uint)({t}_mip_filter == 0u ? {t}_min_lod : max({t}_clamped, {t}_min_lod) + 0.501953125f);"));
+        self.line(&format!("{t}_level = min({t}_level, max({t}_bn, 1u) - 1u);"));
+        self.line(&format!("uint2 {t}_extent = max(uint2({t}_bw, {t}_bh) >> {t}_level, 1u);"));
+        self.line(&format!("int2 {t}_i = int2(floor({coord} * float2({t}_extent)));"));
+        self.line(&format!("uint2 {t}_mode = uint2({w0}, ({w0}) >> 3) & 7u;"));
+        // Reflect -1 onto 0 before unsigned modulo. Wrapping a negative index
+        // reflects the remainder back, mirroring reflects every other tile.
+        self.line(&format!("uint2 {t}_abs_i = uint2(max({t}_i, ~{t}_i));"));
+        self.line(&format!("uint2 {t}_last = {t}_extent - 1u, {t}_rem = {t}_abs_i % {t}_extent;"));
+        self.line(&format!("bool2 {t}_flip = select({t}_mode == 0u, {t}_i < 0, (({t}_abs_i / {t}_extent) & 1u) != 0u);"));
+        self.line(&format!("uint2 {t}_tile = select({t}_flip, {t}_last - {t}_rem, {t}_rem);"));
+        self.line(&format!("uint2 {t}_edge = min({t}_last, select(({t}_mode & 1u) != 0u, {t}_abs_i, uint2(max({t}_i, 0))));"));
+        self.line(&format!("uint2 {t}_texel = select({t}_mode < 2u, {t}_tile, {t}_edge);"));
+        self.line(&format!("bool {t}_border = any(and({t}_mode >= 6u, select({t}_mode == 7u, {t}_abs_i, uint2({t}_i)) >= {t}_extent));"));
+        self.line(&format!("float {t}_depth = {t}_border ? float((({w3}) >> 30) == 2u) : {t}_T.Load(int3({t}_texel, {t}_level)).x;"));
+        self.line(&format!("uint {t}_func = (({w0}) >> 12) & 7u;"));
+        self.line(&format!("float {t}_cmp = float({t}_func == 7u || ({t}_func == 1u && {z} < {t}_depth) || ({t}_func == 2u && {z} == {t}_depth) || ({t}_func == 3u && {z} <= {t}_depth) || ({t}_func == 4u && {z} > {t}_depth) || ({t}_func == 5u && {z} != {t}_depth) || ({t}_func == 6u && {z} >= {t}_depth));"));
+    }
+
     /// SM 6.6 has no comparison sample with gradients. For each pixel in a quad, build a
     /// footprint centered at its coordinate and let SampleCmp do its usual filtering.
     /// Evaluate all four samples before selecting so the texture derivatives see the whole quad.
@@ -399,7 +437,19 @@ impl Em {
                         let ty = ["float", "float2", "float3", "float4", "float2", "float3"][dim as usize];
                         let dx = format!("(ddx({unmoved}) * exp2({b}))");
                         let dy = format!("(ddy({unmoved}) * exp2({b}))");
-                        self.sample_cmp_grad(&t, ty, &coord, &dx, &dy, &tail(format!("{t}_p, {z}")))
+                        let scaled = self.sample_cmp_grad(&t, ty, &coord, &dx, &dy, &tail(format!("{t}_p, {z}")));
+                        if dim == 1 && !has_o && crate::gpu::dxil::kernel::intel_workarounds_enabled() {
+                            let words = match self.static_ss.get(&d.pc) {
+                                Some(w) => w.map(|v| format!("{v}u")),
+                                None => std::array::from_fn(|i| self.sreg(ssamp + i as u64)),
+                            };
+                            self.lod_2d(&t, &coord0, &words[2]);
+                            let limit = floor(format!("{t}_lambda + {t}_bias_s + {b}"));
+                            self.point_cmp_2d(&t, &coord0, z, &limit, &tw1, &words);
+                            format!("select({t}_point, {t}_cmp, ({scaled}).x).xxxx")
+                        } else {
+                            scaled
+                        }
                     }
                     (Some(z), _, _, _) => format!("float4({t}_T.SampleCmp({t}_S, {}).xxxx)", tail(format!("{coord}, {z}"))),
                     // cube maps: RDNA takes face-space 2D gradients, HLSL wants direction-space 3D
@@ -429,7 +479,16 @@ impl Em {
                             None => (self.sreg(ssamp), self.sreg(ssamp + 2)),
                         };
                         // the level a clamp past the last mip asks for is the last mip ({t}_n: the view's levels)
-                        let lod = floor(format!("{t}_T.CalculateLevelOfDetail({t}_S, {coord0})"));
+                        let lod = if dim == 1 && crate::gpu::dxil::kernel::intel_workarounds_enabled() {
+                            let w1 = match self.static_ss.get(&d.pc) {
+                                Some(w) => format!("{}u", w[1]),
+                                None => self.sreg(ssamp + 1),
+                            };
+                            self.lod_2d(&t, &coord0, &w2);
+                            floor(format!("clamp({t}_lambda + {t}_bias_s, (({w1}) & 4095u) / 256.0f, ((({w1}) >> 12) & 4095u) / 256.0f)"))
+                        } else {
+                            floor(format!("{t}_T.CalculateLevelOfDetail({t}_S, {coord0})"))
+                        };
                         self.line(&format!("float {t}_L = min({lod}, (float)(max({t}_n, 1u) - 1u)); float {t}_l0 = floor({t}_L);"));
                         let l1 = format!("min((uint){t}_l0 + 1u, max({t}_n, 1u) - 1u)");
                         self.texel_offset(&t, dim, &o, &format!("(uint){t}_l0"), "a");

@@ -817,6 +817,9 @@ float4 main(V v) : SV_Target0 { return v.p0; }
     assert_eq!(draw_two_pass_and_read(&dev, &gs, 1, true), [0.0, 1.0, 0.0, 1.0]);
     assert_eq!(real::two_pass_count(), before + 3);
     drop((ms1, ms2, gs));
+    // Each draw waited for its queue fence. No next submission will sweep
+    // the native generation pinned by the final draw's receipt.
+    pso_async::sweep_native_generations_for_test();
     // the compute passes go once the queues are past them (late release since eb49926b;
     // `UCL_LATE_RELEASE=0`: in the call)
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);

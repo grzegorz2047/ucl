@@ -309,11 +309,21 @@ fn gpu_an_upload_still_running_is_kept_when_its_wait_times_out() {
 fn gpu_in_flight_upload_job_retains_target_until_fence_and_drops_outside_locks() {
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8_UNORM, DXGI_SAMPLE_DESC};
 
+    // Reclaim drains every queue. A completed job left by a previous test would
+    // change the global IN_FLIGHT_JOBS baseline even with TEST_LOCK held.
+    const CHILD: &str = "UCL_TEST_UPLOAD_TARGET_LIFETIME_CHILD";
+    if std::env::var(CHILD).is_err() {
+        return crate::gpu::recomp::runner::run_child_test(
+            "hle::d3d12x::title_textures::tests::title_queue_uploads::gpu_in_flight_upload_job_retains_target_until_fence_and_drops_outside_locks",
+            CHILD,
+            "in-flight upload target lifetime",
+        );
+    }
+
     let _vram_guard = super::super::super::vram::VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if super::super::super::backend() != super::super::super::Backend::Real {
-        crate::gpu::recomp::runner::skip_test("no GPU");
-        return;
+        crate::gpu::recomp::runner::child_skip("no GPU");
     }
     unsafe {
         let raw_device = super::super::super::real::device_raw();
@@ -364,8 +374,7 @@ fn gpu_in_flight_upload_job_retains_target_until_fence_and_drops_outside_locks()
         let Some(probe) = DestroyProbe::attach(&texture, Some(slot_arc.clone()), Some(sent.fence.clone())) else {
             gate_guard.signal_now();
             let _ = crate::gpu::fence::wait(&sent.fence, sent.value, dev, None, 5_000);
-            crate::gpu::recomp::runner::skip_test("ID3DDestructionNotifier unavailable");
-            return;
+            crate::gpu::recomp::runner::child_skip("ID3DDestructionNotifier unavailable");
         };
 
         // Drop the caller's last handle while `queue` is still blocked behind `gate`.
@@ -411,11 +420,21 @@ fn gpu_in_flight_upload_job_retains_target_until_fence_and_drops_outside_locks()
 fn gpu_reclaim_completed_to_free_unblocks_forget_and_forget_queue_tracks_in_flight() {
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8_UNORM, DXGI_SAMPLE_DESC};
 
+    // refresh() also reclaims completed jobs on unrelated queues. Isolate
+    // the global job count checked across both refresh() and forget_queue().
+    const CHILD: &str = "UCL_TEST_UPLOAD_RECLAIM_CHILD";
+    if std::env::var(CHILD).is_err() {
+        return crate::gpu::recomp::runner::run_child_test(
+            "hle::d3d12x::title_textures::tests::title_queue_uploads::gpu_reclaim_completed_to_free_unblocks_forget_and_forget_queue_tracks_in_flight",
+            CHILD,
+            "texture upload reclamation and queue release",
+        );
+    }
+
     let _vram_guard = super::super::super::vram::VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if super::super::super::backend() != super::super::super::Backend::Real {
-        crate::gpu::recomp::runner::skip_test("no GPU");
-        return;
+        crate::gpu::recomp::runner::child_skip("no GPU");
     }
     unsafe {
         let raw_device = super::super::super::real::device_raw();

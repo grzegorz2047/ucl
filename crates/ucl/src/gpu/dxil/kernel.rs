@@ -135,6 +135,16 @@ pub fn target_vendor() -> u32 {
     TARGET_VENDOR.load(std::sync::atomic::Ordering::Acquire)
 }
 
+/// An unknown target (including translation before adapter selection) uses
+/// the same conservative lowerings as Intel. Cache by that choice, not PCI ID.
+pub(crate) fn intel_workarounds_for(vendor: u32) -> bool {
+    matches!(vendor, 0 | 0x8086)
+}
+
+pub(crate) fn intel_workarounds_enabled() -> bool {
+    intel_workarounds_for(target_vendor())
+}
+
 /// Pure policy check for the NVIDIA graphics `IO_USER_ZERO` constant-offset workaround:
 /// - `UCL_NV_USER_ZERO_WORKAROUND=0` disables it even on NVIDIA.
 /// - `UCL_NV_USER_ZERO_WORKAROUND=1` forces it on (diagnostics / testing).

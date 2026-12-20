@@ -35,6 +35,7 @@ fn policy() -> ComputePolicyKey {
         direct_piece_limit: 0,
         per_lane: false,
         disabled_dxil_optimizations: 0,
+        intel_workarounds: false,
         exact_rcp: false,
     }
 }
@@ -93,6 +94,7 @@ fn every_compute_build_input_splits_the_key() {
     mutate_policy(|p| p.direct_piece_limit = 1);
     mutate_policy(|p| p.per_lane = true);
     mutate_policy(|p| p.disabled_dxil_optimizations = 1);
+    mutate_policy(|p| p.intel_workarounds = true);
     mutate_policy(|p| p.exact_rcp = true);
 
     let other = ComputeBuildKey::from_parts(1, 2, 3, [4, 6].into(), 6, false, policy());

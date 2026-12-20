@@ -665,7 +665,8 @@ pub fn raytracing_surface() -> Result<(), String> {
         };
         dev.CreateShaderResourceView(None, Some(&srv), cpu);
         let words = std::slice::from_raw_parts(cpu.ptr as *const u32, 4);
-        let expected = [(tlas_va >> 8) as u32, (((tlas_va >> 40) as u32) & 0xFF) | (1 << 31), u32::MAX, 1 << 24];
+        const BVH_BOX_GROW_VALUE: u32 = 6;
+        let expected = [(tlas_va >> 8) as u32, (((tlas_va >> 40) as u32) & 0xFF) | (BVH_BOX_GROW_VALUE << 23) | (1 << 31), u32::MAX, 1 << 24];
         ensure!(words == expected, "AS SRV slot {words:x?} != expected {expected:x?}");
         crate::XMemFree(tlas, graphics);
 
@@ -1283,10 +1284,10 @@ pub fn mfplat_reset_dxgi_device_manager() -> Result<(), String> {
 /// buffer cleared to 0.5 with `DepthFunc = LESS`, exercising native `ID3D12GraphicsCommandList9`
 /// dynamic depth bias (when supported by the adapter) or the patched-PSO fallback:
 /// 1. Top-left: no bias → rejected (blue).
-/// 2. Top-right: fractional `RSSetDepthBiasX(-1000.5, 0, 0)` → passes (green).
-/// 3. `KickoffX` (#93) while `-1000.5` is active, then bottom-right without re-calling
+/// 2. Top-right passes (green) with `RSSetDepthBiasX(-1000, 0, 0, 1)`.
+/// 3. `KickoffX` (#93) while `-1000` is active, then bottom-right without re-calling
 ///    `RSSetDepthBiasX` → still passes (green).
-/// 4. Bottom-left right half: `RSSetDepthBiasX(0, 0, 0)` resets bias to 0 → rejected (blue).
+/// 4. `RSSetDepthBiasX(0, 0, 0, 1)` resets the bias and the right half of the bottom-left stays blue.
 /// 5. Bottom-left left half: PSO with baked static `RasterizerState.DepthBias = -1000` (no
 ///    `RSSetDepthBiasX` override) → passes (green).
 /// 6. Top-left corner: switch back to zero-bias PSO → previous PSO's static bias does not leak (blue).
@@ -1416,7 +1417,7 @@ pub fn dynamic_depth_bias() -> Result<(), String> {
 
         let vp = |x: u32, y: u32, vw: u32, vh: u32| D3D12_VIEWPORT { TopLeftX: x as f32, TopLeftY: y as f32, Width: vw as f32, Height: vh as f32, MinDepth: 0.0, MaxDepth: 1.0 };
         type KickoffX = unsafe extern "system" fn(*mut c_void);
-        type SetDepthBiasX = unsafe extern "system" fn(*mut c_void, f32, f32, f32);
+        type SetDepthBiasX = unsafe extern "system" fn(*mut c_void, i32, f32, f32, i32);
         let kickoff = xslot::<KickoffX>(&list, 93);
         let set_bias = xslot::<SetDepthBiasX>(&list, 94);
 
@@ -1424,8 +1425,8 @@ pub fn dynamic_depth_bias() -> Result<(), String> {
         list.RSSetViewports(&[vp(0, 0, w / 2, h / 2)]);
         list.DrawInstanced(3, 1, 0, 0);
 
-        // 2. Top-right: fractional negative depth bias pushes z < 0.5 -> passes -> green
-        set_bias(list.as_raw(), -1000.5, 0.0, 0.0);
+        // 2. Negative depth bias pushes z below 0.5 and keeps depth clipping enabled.
+        set_bias(list.as_raw(), -1000, 0.0, 0.0, 1);
         list.RSSetViewports(&[vp(w / 2, 0, w / 2, h / 2)]);
         list.DrawInstanced(3, 1, 0, 0);
 
@@ -1436,7 +1437,7 @@ pub fn dynamic_depth_bias() -> Result<(), String> {
         list.DrawInstanced(3, 1, 0, 0);
 
         // 4. Bottom-left right half: reset depth bias to 0 -> rejected -> blue
-        set_bias(list.as_raw(), 0.0, 0.0, 0.0);
+        set_bias(list.as_raw(), 0, 0.0, 0.0, 1);
         list.RSSetViewports(&[vp(w / 4, h / 2, w / 4, h / 2)]);
         list.DrawInstanced(3, 1, 0, 0);
 
@@ -1489,7 +1490,7 @@ pub fn dynamic_depth_bias() -> Result<(), String> {
         let (tl, tr, br, bl_reset, bl_static, tl_after) = (px(20, 20), px(48, 16), px(48, 48), px(24, 48), px(8, 48), px(8, 8));
         rb.Unmap(0, None);
         ensure!(tl == [0, 0, 255, 255], "top-left {tl:?} (expected blue: no depth bias, 0.5 < 0.5 fails)");
-        ensure!(tr == [0, 255, 0, 255], "top-right {tr:?} (expected green: RSSetDepthBiasX(-1000.5) passes depth test)");
+        ensure!(tr == [0, 255, 0, 255], "top-right {tr:?} (expected green when RSSetDepthBiasX(-1000) passes depth test)");
         ensure!(br == [0, 255, 0, 255], "bottom-right {br:?} (expected green: depth bias persists across KickoffX)");
         ensure!(bl_reset == [0, 0, 255, 255], "bottom-left reset {bl_reset:?} (expected blue: RSSetDepthBiasX(0) restores zero bias)");
         ensure!(bl_static == [0, 255, 0, 255], "bottom-left static {bl_static:?} (expected green: baked static DepthBias = -1000 preserved)");

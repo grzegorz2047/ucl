@@ -307,7 +307,20 @@ impl Lw {
     /// `mad_nf`: separately rounded multiply and add (`precise`).
     pub fn mad_nf(&mut self, a: Value, b: Value, c: Value) -> Value {
         self.s.require(super::shader::Feature::DisableMathRefactoring);
-        let p = self.fmul(a, b);
+        let p = if super::kernel::intel_workarounds_enabled() {
+            // A shader with FMad cannot set DisableMathRefactoring. Keep the
+            // separately rounded product distinct from an FMad on the same
+            // operands on Intel. Round-to-nearest is symmetric about zero.
+            let magnitude = self.fabs(a);
+            let product = self.fmul(magnitude, b);
+            let bits = self.bits(product);
+            let a_bits = self.bits(a);
+            let sign = self.andc(a_bits, 0x8000_0000);
+            let signed = self.xor(bits, sign);
+            self.f(signed)
+        } else {
+            self.fmul(a, b)
+        };
         self.fadd(p, c)
     }
     /// `fma_legacy`: (a == 0 || b == 0) ? c : mad(a, b, c).

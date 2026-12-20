@@ -204,7 +204,7 @@ fn clone_two_pass(tp: &crate::gpu::recomp::pso::TwoPass) -> crate::gpu::recomp::
     }
 }
 
-type CompactDmCacheKey = (u64, u64, bool, bool, u32, bool, u8, bool, bool, bool);
+type CompactDmCacheKey = (u64, u64, bool, bool, u32, bool, u8, bool, bool, bool, bool);
 
 #[derive(Clone)]
 struct CompactDmPair {
@@ -252,6 +252,7 @@ fn compile_direct_mesh_compact_pair(
         rt32_mask,
         quad_sample_mask,
         crate::gpu::dxil::kernel::nv_user_zero_enabled(),
+        crate::gpu::dxil::kernel::intel_workarounds_enabled(),
         crate::gpu::dxil::kernel::exact_rcp_enabled(),
     );
     if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned() {

@@ -295,11 +295,18 @@ fn main() {
     });
 
     check("xmem: working-set statistics, physical pages mapped and freed", || unsafe {
+        // Guest memory accounting can legitimately report zero after the previous frees.
+        // Keep a known heap allocation live for the query.
+        const BYTES: usize = 0x1_0000;
+        let live = XMemAlloc(BYTES, 0);
+        ensure!(!live.is_null(), "XMemAlloc for working-set query");
         let mut ws = [u64::MAX; 15];
-        ensure!(XMemGetWorkingSetStatistics(0x1000_0001, ws.as_mut_ptr()) != 0, "XMemGetWorkingSetStatistics");
+        let ok = XMemGetWorkingSetStatistics(0x1000_0001, ws.as_mut_ptr());
+        XMemFree(live, 0);
+        ensure!(ok != 0, "XMemGetWorkingSetStatistics");
         // only the limit and the use are written: the structure's size differs between GDK
         // versions (an older one has less room than this buffer)
-        ensure!(ws[0] >= 8 << 30 && ws[1] > 0 && ws[1] <= ws[0] && ws[2..].iter().all(|&x| x == u64::MAX), "limit / used {:#x} / {:#x}", ws[0], ws[1]);
+        ensure!(ws[0] >= 8 << 30 && ws[1] >= BYTES as u64 && ws[1] <= ws[0] && ws[2..].iter().all(|&x| x == u64::MAX), "limit / used {:#x} / {:#x}", ws[0], ws[1]);
         let (mut n, mut pages) = (4usize, [0u64; 4]);
         ensure!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()) != 0 && n == 4, "XMemAllocatePhysicalPages");
         let p = XMemMapPhysicalPages(std::ptr::null_mut(), 4, pages.as_mut_ptr()) as *mut u32;

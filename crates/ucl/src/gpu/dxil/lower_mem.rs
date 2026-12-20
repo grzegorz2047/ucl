@@ -567,11 +567,19 @@ impl Lw {
             }
             return out;
         }
-        // Multi-window dispatch via a single LLVM `switch` (default -> `join` for out-of-range
-        // or inactive lane, matching `#1693` window semantics).
+        self.with_mem_switch(guard, out_tys, f)
+    }
+
+    /// Multi-window dispatch via a single LLVM `switch` (default -> `join` for out-of-range
+    /// or inactive lanes). Each arm uses a fixed root UAV or a constant heap descriptor.
+    fn with_mem_switch(
+        &mut self,
+        guard: Option<Value>,
+        out_tys: &[super::module::Ty],
+        f: &mut dyn FnMut(&mut Lw, RawUav) -> Vec<Value>,
+    ) -> Vec<Value> {
         let w = self.rd(super::lower::VAR_WIN);
-        let mems = self.mems.clone();
-        let n = mems.len();
+        let n = self.mems.len();
         let from = self.cur();
         let arms: Vec<super::module::Block> = (0..n).map(|_| self.block(None)).collect();
         let join = self.block(None);
@@ -589,8 +597,14 @@ impl Lw {
         }
         let mut arm_vals: Vec<Vec<Value>> = Vec::with_capacity(n);
         let mut arm_ends: Vec<super::module::Block> = Vec::with_capacity(n);
-        for (k, &m) in mems.iter().enumerate() {
-            self.s.m.set_block(arms[k]);
+        for (k, &arm) in arms.iter().enumerate() {
+            self.s.m.set_block(arm);
+            let m = if let Some(coherent) = self.heap_mem_coherent() {
+                let i = self.c(crate::gpu::recomp::MEM_HEAP_BASE + k as u32);
+                self.s.heap_raw_buffer_uav_with_uniform(i, coherent, false)
+            } else {
+                self.mems[k]
+            };
             #[cfg(debug_assertions)]
             self.ssa.begin_log();
             let vals = f(self, m);
@@ -897,11 +911,33 @@ impl Lw {
             Vec::new()
         });
     }
+    /// Intel can combine atomics at the same byte offset across divergent heap
+    /// descriptors. Use a constant descriptor per arm for arbitrary lane addresses.
+    /// Leave the specialized uniform-base and bounded-window paths intact.
+    fn with_atomic_mem(
+        &mut self,
+        ty: super::module::Ty,
+        f: &mut dyn FnMut(&mut Lw, RawUav) -> Vec<Value>,
+    ) -> Value {
+        if self.heap_mem.is_some()
+            && self.mems.len() > 1
+            && !self.cur_win_uniform
+            && self.cur_win_bounded_fast.is_none()
+            && super::kernel::intel_workarounds_enabled()
+        {
+            let w = self.rd(super::lower::VAR_WIN);
+            if self.s.m.const_u64(w).is_none() {
+                return self.with_mem_switch(None, &[ty], f)[0];
+            }
+        }
+        self.with_mem_many_tys(None, &[ty], f)[0]
+    }
+
     fn mraw_atomic(&mut self, op: AtomicOp, a: Value, v: Value) -> Value {
         let prev = self.cur_mem_coherent;
         self.cur_mem_coherent = true;
         let ty = self.s.m.type_of(v);
-        let out = self.with_mem_many_tys(None, &[ty], &mut |lw, m| vec![lw.s.raw_atomic(m, op, a, v)])[0];
+        let out = self.with_atomic_mem(ty, &mut |lw, m| vec![lw.s.raw_atomic(m, op, a, v)]);
         self.cur_mem_coherent = prev;
         out
     }
@@ -916,7 +952,7 @@ impl Lw {
         let prev = self.cur_mem_coherent;
         self.cur_mem_coherent = true;
         let ty = self.s.m.type_of(c);
-        let out = self.with_mem_many_tys(None, &[ty], &mut |lw, m| vec![lw.s.raw_cmpxchg(m, a, c, n)])[0];
+        let out = self.with_atomic_mem(ty, &mut |lw, m| vec![lw.s.raw_cmpxchg(m, a, c, n)]);
         self.cur_mem_coherent = prev;
         out
     }
@@ -1874,7 +1910,22 @@ impl Lw {
         // matches exact IEEE-754 `scaled / (2^k - 1)` to 0 ULP for every code in
         // `[-2^k, 2^k - 1]` and `k ∈ 1..=16` under both fused and unfused `FMad`,
         // yielding exact +0.0 at 0 and exact ±1.0 at ±(2^k - 1); clamp SNORM `-2^k`.
-        let hi = self.fmul(scaled, norm_hi);
+        let hi = if super::kernel::intel_workarounds_enabled() {
+            // Intel can factor the two products into scaled * (hi + lo),
+            // rounding the reciprocal before the multiply. Scale by 2^-k
+            // in the exponent instead. Nonzero integer codes stay normal
+            // for k <= 16. Use this path for unknown targets as well.
+            let one = self.c(0x3f80_0000);
+            let scale = self.bits(norm_hi);
+            let bias = self.sub(one, scale);
+            let bits = self.bits(scaled);
+            let adjusted = self.sub(bits, bias);
+            let zero = self.cmpc(Pred::Eq, x, 0);
+            let bits = self.selc(zero, 0, adjusted);
+            self.f(bits)
+        } else {
+            self.fmul(scaled, norm_hi)
+        };
         let q = self.fmad(scaled, norm_lo, hi);
         let m1 = self.fc(-1.0);
         let norm = self.fmax(q, m1);
@@ -3189,7 +3240,7 @@ impl Lw {
         let ty = self.s.m.type_of(v);
         let prev = self.cur_mem_coherent;
         self.cur_mem_coherent = true;
-        let out = self.with_mem_many_tys(None, &[ty], &mut |lw, m| {
+        let out = self.with_atomic_mem(ty, &mut |lw, m| {
             let val = match lw.s.m.const_u64(pp) {
                 Some(1) => lw.s.raw_atomic(m, pos, a, v),
                 Some(0) => lw.s.raw_atomic(m, neg, a, v),
@@ -3218,7 +3269,7 @@ impl Lw {
                 }
             };
             vec![val]
-        })[0];
+        });
         self.cur_mem_coherent = prev;
         out
     }

@@ -299,7 +299,9 @@ fn readback_accepts_tile_whose_peer_wait_preceded_execute_on_same_queue() {
 
         // A executes its fill and runs its after-execute stage in the same lease hold on Q.
         super::super::super::queue_submit::with(q_raw, || {
-            q.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>().unwrap())]);
+            // An adopted queue's hook would replace the isolated RAN_BEHIND entry with
+            // the global sparse state's generation before our explicit after-execute.
+            pc_execute(&q, &list);
             readback_after_execute_with(&iv.state, &q, &[(w, 256)], &[]);
         });
 
@@ -553,7 +555,7 @@ fn failed_readback_list_close_clears_copies_and_lands_no_stale_bytes() {
         list.CopyBufferRegion(&wr, (iso.base - wb) as u64, &up, 0, 256);
         list.Close().expect("close");
         super::super::super::queue_submit::with(q_raw, || {
-            title.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>().unwrap())]);
+            pc_execute(&title, &list);
             readback_after_execute_with(&iso.state, &title, &[(iso.base, 256)], &[]);
         });
         let t0 = std::time::Instant::now();
