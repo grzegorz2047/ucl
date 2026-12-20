@@ -230,3 +230,34 @@ fn reverse_layout_rejects_metadata_malformed_footprints_and_truncation() {
     let mut rt_console = vec![0u8; rt.size() as usize];
     assert_eq!(reverse_layout_subresource(&rt, 28, 0, fp, &readback, &mut rt_console), Err(ReverseLayoutError::UnsupportedLayout));
 }
+
+#[test]
+fn reverse_layout_matches_packed_reference_for_all_mips_and_neighbors() {
+    for (dim, w, h, count, mips, format) in [(3, 64, 16, 2, 3, 28), (3, 17, 9, 2, 3, 28), (3, 10, 9, 1, 1, 71), (4, 32, 16, 8, 4, 28)] {
+        let tex = xg::Texture::new(&console_desc(dim, w, h, count, mips, format, 0x105)).unwrap();
+        let (s, offset) = tex.plane_surface(0).unwrap();
+        let base = offset as usize;
+        let c = &s.chain;
+        for sub in 0..c.levels.len() * if dim == 4 { 1 } else { s.array as usize } {
+            let (fp, src, packed) = readback_for(&tex, format, sub as u32);
+            let mip = sub % c.levels.len();
+            let end = fp.offset + fp.size;
+            let mut actual = vec![0xCD; tex.size() as usize + 37];
+            let mut expected = actual.clone();
+            assert_eq!(
+                reverse_layout_subresource(&tex, format, sub as u32, fp, &src[..end - 1], &mut actual),
+                Err(ReverseLayoutError::Footprint)
+            );
+            assert!(actual == expected);
+            if dim == 4 {
+                c.tile_volume(&mut expected[base..base + s.size() as usize], mip, &packed);
+            } else {
+                let slice = sub / c.levels.len();
+                let start = base + slice * c.slice_bytes;
+                c.tile_level(&mut expected[start..start + c.slice_bytes], mip, slice, &packed);
+            }
+            reverse_layout_subresource(&tex, format, sub as u32, fp, &src[..end], &mut actual).unwrap();
+            assert!(actual == expected, "dim {dim} width {w} subresource {sub}");
+        }
+    }
+}

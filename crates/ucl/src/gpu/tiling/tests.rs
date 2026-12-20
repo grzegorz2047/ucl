@@ -829,3 +829,68 @@ fn pitched_volume_upload_rejects_short_last_block_before_writing() {
     }
     assert!(out.iter().all(|&b| b == 0xFF));
 }
+
+#[test]
+fn pitched_readback_matches_scalar_offsets_including_mip_tails_and_xor() {
+    for slice in [None, Some(13)] {
+        for mode in [0, 5, 9, 17, 21, 24, 25, 26, 27, MODE_GCN_1D_THIN] {
+            for e in 0..=4 {
+                for cfg in [configs()[0], configs()[9]] {
+                    let layout = if slice.is_some() { Layout::new(mode, e, cfg) } else { Layout::new_3d(mode, e, cfg) };
+                    let Some(mut t) = layout else { continue };
+                    if cfg.pipes_log2 != 0 {
+                        t.base_xor = (t.block_bytes / 2) | (1 << e);
+                    }
+                    let depth = if slice.is_none() { t.block_d as u32 * 2 + 1 } else { 1 };
+                    let side = if slice.is_some() && e >= 3 { 4 } else { 1 };
+                    let c = Chain::new_3d(t, 73, 55, depth, side, 5);
+                    let elem = 1usize << e;
+                    for (i, l) in c.levels.iter().enumerate() {
+                        let row = l.width * elem;
+                        for pitch in [row, row.next_multiple_of(256) + 256] {
+                            let len = (l.depth * l.height - 1) * pitch + row;
+                            let src: Vec<_> = (0..len).map(|j| ((j * 17 ^ (j >> 7) ^ (j >> 13)) % 251) as u8).collect();
+                            let mut dst = vec![0xFD; c.slice_bytes * c.layers() + 41];
+                            let mut want = dst.clone();
+                            for z in 0..l.depth {
+                                for y in 0..l.height {
+                                    for x in 0..l.width {
+                                        let off = match slice {
+                                            Some(s) => c.element_at(l, x, y, s),
+                                            None => c.element_at_z(l, x, y, z),
+                                        };
+                                        let from = (z * l.height + y) * pitch + x * elem;
+                                        want[17 + off..17 + off + elem].copy_from_slice(&src[from..from + elem]);
+                                    }
+                                }
+                            }
+                            let out = &mut dst[17..17 + c.layers() * c.slice_bytes];
+                            assert!(c.try_tile_readback(out, i, slice, &src, pitch), "mode {mode} e{e} mip {i} {slice:?}");
+                            assert!(dst == want, "mode {mode} e{e} mip {i} {slice:?} pitch {pitch} {cfg:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn pitched_readback_rejects_bad_spans_without_writes() {
+    let t = Layout::new_3d(21, 2, configs()[6]).unwrap();
+    let mut c = Chain::new_3d(t, 97, 45, 17, 1, 5);
+    let pitch = 512;
+    let len = (45 * 17 - 1) * pitch + 97 * 4;
+    let size = c.layers() * c.slice_bytes;
+    let src = vec![0x54; len];
+    let mut dst = vec![0xFF; size];
+    assert!(!c.try_tile_readback(&mut dst, 0, None, &src[..len - 1], pitch));
+    assert!(!c.try_tile_readback(&mut dst[..size - 1], 0, None, &src, pitch));
+    assert!(!c.try_tile_readback(&mut dst, 0, None, &src, 97 * 4 - 1));
+    assert!(!c.try_tile_readback(&mut dst, 0, None, &src, usize::MAX));
+    assert!(!c.try_tile_readback(&mut dst, 5, None, &src, pitch));
+    assert!(!c.try_tile_readback(&mut dst, 0, Some(1), &src, pitch));
+    c.layout.base_xor = 1;
+    assert!(!c.try_tile_readback(&mut dst, 0, None, &src, pitch));
+    assert!(dst.iter().all(|&b| b == 0xFF));
+}
