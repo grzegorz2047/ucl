@@ -669,6 +669,8 @@ struct Reg {
 static REG: LazyLock<Mutex<Reg>> = LazyLock::new(Default::default);
 /// whether `Reg::watch` has a tile
 static WATCHING: AtomicBool = AtomicBool::new(false);
+/// monotonic generation bumped when BVH watched tiles or tile spans change
+static WATCH_GEN: AtomicU64 = AtomicU64::new(0);
 /// whether any top-level acceleration structure has been registered (`view_made`)
 static HAS_TOPS: AtomicBool = AtomicBool::new(false);
 /// number of global `walk()` calls currently in flight so `written()` tracks new tiles too
@@ -1272,6 +1274,7 @@ fn extend_bvh_tile_spans(r: &mut Reg) {
     }
     spans.truncate(write + 1);
     r.bvh_tile_spans = spans;
+    WATCH_GEN.fetch_add(1, Ordering::Release);
 }
 
 #[inline]
@@ -1515,6 +1518,52 @@ fn due_at(r: &mut Reg, target_frame: u64, gen: (u64, u64)) -> Vec<u64> {
     due_at_with_retry(r, target_frame, gen, false)
 }
 
+/// Monotonic generation bumped when BVH watched tiles or tile spans change.
+pub fn watched_gen() -> u64 {
+    WATCH_GEN.load(Ordering::Acquire)
+}
+
+/// Sorted, disjoint half-open `[start, end)` byte spans of all currently watched BVH tiles
+/// and padded BVH tile spans (empty without locking when no BVH demand is active).
+pub fn watched_ranges() -> Vec<(usize, usize)> {
+    if !WATCHING.load(Ordering::Acquire) && ACTIVE_WALKS.load(Ordering::Acquire) == 0 {
+        return Vec::new();
+    }
+    with(|r| {
+        let mut spans: Vec<(usize, usize)> =
+            Vec::with_capacity(r.watch.len() + r.bvh_tile_spans.len());
+        for &t in r.watch.keys() {
+            if let (Ok(lo), Ok(hi)) = (
+                usize::try_from(t.saturating_mul(TILE)),
+                usize::try_from(t.saturating_add(1).saturating_mul(TILE)),
+            ) {
+                if lo < hi {
+                    spans.push((lo, hi));
+                }
+            }
+        }
+        for &(s, e) in &r.bvh_tile_spans {
+            if let (Ok(lo), Ok(hi)) = (
+                usize::try_from(s.saturating_mul(TILE)),
+                usize::try_from(e.saturating_mul(TILE)),
+            ) {
+                if lo < hi {
+                    spans.push((lo, hi));
+                }
+            }
+        }
+        spans.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+        for (a, b) in spans {
+            match merged.last_mut() {
+                Some(last) if a <= last.1 => last.1 = last.1.max(b),
+                _ => merged.push((a, b)),
+            }
+        }
+        merged
+    })
+}
+
 /// Before a submit, the CPU pages written (`page` bytes each): the structures walked there are
 /// walked again (`frame`).
 pub fn written(dirty: &[usize], page: usize) {
@@ -1683,6 +1732,7 @@ fn end_active_walk(r: &mut Reg) {
         r.in_flight_tops.clear();
         r.in_flight_bottoms.clear();
         r.bvh_tile_spans.clear();
+        WATCH_GEN.fetch_add(1, Ordering::Release);
         r.walk_start_state.clear();
     } else {
         extend_bvh_tile_spans(r);
@@ -1880,6 +1930,7 @@ fn finish_walk_checked(
             tiles.clear();
             end_active_walk(r);
             WATCHING.store(!r.watch.is_empty(), Ordering::Relaxed);
+            WATCH_GEN.fetch_add(1, Ordering::Release);
             return (prior_nodes, prior_bottom_bytes, true, telemetry);
         }
         GenChange::AsksForgotten => {
@@ -1957,6 +2008,7 @@ fn finish_walk_checked(
             }
             end_active_walk(r);
             WATCHING.store(!r.watch.is_empty(), Ordering::Relaxed);
+            WATCH_GEN.fetch_add(1, Ordering::Release);
             return (prior_nodes, prior_bottom_bytes, true, telemetry);
         }
         GenChange::None => {}
@@ -2481,6 +2533,7 @@ fn finish_walk_checked(
     };
     end_active_walk(r);
     WATCHING.store(!r.watch.is_empty(), Ordering::Relaxed);
+    WATCH_GEN.fetch_add(1, Ordering::Release);
     result
 }
 

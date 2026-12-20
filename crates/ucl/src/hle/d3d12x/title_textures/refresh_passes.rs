@@ -314,6 +314,9 @@ unsafe fn refresh_parts(
         if should_note_dirty_regions(super::super::write_watch_stats::deep()) {
             note_dirty_regions(u);
         }
+        if write_watch::claim_trace::enabled() {
+            DIRTY_BUF.with(|d| write_watch::claim_trace::record(u, &d.borrow(), page as usize, frame));
+        }
         if dirty_len > 0 {
             if let Some(k) = (0..u.shader_windows()).find(|&k| u.is_committed_window(k)) {
                 let (base, size) = u.window(k);

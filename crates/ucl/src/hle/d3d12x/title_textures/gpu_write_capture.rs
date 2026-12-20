@@ -79,6 +79,7 @@ pub(in crate::hle::d3d12x) fn publish_submission_effects(queue: Option<WriterQue
                 }
                 if !e.gpu_written {
                     e.gpu_written = true;
+                    EXACT_TEX_GEN.fetch_add(1, Ordering::Release);
                     GPU_WRITTEN.fetch_add(1, Ordering::Relaxed);
                     texture_upload::gpu_writes(&e.known);
                     newly_written.push(write.res);

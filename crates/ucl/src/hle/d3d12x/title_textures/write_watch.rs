@@ -2,6 +2,7 @@
 use super::*;
 
 mod reset_trace;
+pub(super) mod claim_trace;
 
 /// `refresh` before the title's ExecuteCommandLists of `lists` (its own pointers), registering
 /// `tracked_writes` for page-view remap protection before `sparse::before_execute` releases `STATE`
