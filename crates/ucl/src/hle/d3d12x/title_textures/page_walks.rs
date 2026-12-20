@@ -1045,6 +1045,50 @@ pub(super) fn expand_view_reads(u: &crate::gpu::uma::Uma, reads: &[(usize, usize
     })
 }
 
+// CPU backing tiles can be scattered in a different order than their GPU aliases.
+// Keep ordered reads streaming. On disorder, stop shifting the tail of a large
+// vector on every insert. Compact in place when the pending batch doubles the
+// number of runs, so repeated aliases cannot build up one entry per lookup.
+#[inline]
+fn append_expanded_read(
+    runs: &mut Vec<(usize, usize)>,
+    compact_at: &mut usize,
+    at: usize,
+    len: usize,
+) {
+    let Some((lo, hi)) = sparse_read_bounds(at, len) else {
+        return;
+    };
+    let single = runs.len() == 1;
+    if let Some((base, size)) = runs.last_mut() {
+        if lo >= *base {
+            if lo <= *base + *size {
+                *size = (*size).max(hi - *base);
+                return;
+            }
+        } else if single && hi >= *base {
+            *size = (*base + *size).max(hi) - lo;
+            *base = lo;
+            return;
+        } else if *compact_at == 0 {
+            // Still sorted. The original insertion path is cheap for short lists.
+            if runs.len() < 96 {
+                coalesce_sparse_read_into(runs, at, len);
+                return;
+            }
+            if sparse_reads_cover_range(runs, at, len) {
+                return;
+            }
+            *compact_at = runs.len() * 2;
+        }
+    }
+    runs.push((lo, hi - lo));
+    if runs.len() == *compact_at {
+        sort_and_merge_runs(runs);
+        *compact_at = 0;
+    }
+}
+
 // A coalesced interval can cover a CPU range followed by a GPU alias.
 // Only the part intersecting the alias uses the 64 KiB mirror granularity.
 fn expand_reads_in(
@@ -1057,6 +1101,7 @@ fn expand_reads_in(
     debug_assert_eq!((view | bytes) % TILE, 0);
     let limit = view.saturating_add(bytes);
     let mut out = Vec::with_capacity(reads.len());
+    let mut compact_at = 0;
     for &(at, len) in reads {
         if at == 0 || len == 0 {
             continue;
@@ -1065,24 +1110,27 @@ fn expand_reads_in(
         let lo = at.max(view);
         let hi = end.min(limit);
         if lo >= hi {
-            coalesce_sparse_read_into(&mut out, at, len);
+            append_expanded_read(&mut out, &mut compact_at, at, len);
             continue;
         }
         if at < lo {
-            coalesce_sparse_read_into(&mut out, at, lo - at);
+            append_expanded_read(&mut out, &mut compact_at, at, lo - at);
         }
         let mut tile = lo & !(TILE - 1);
         while tile < hi {
             let cpu = cpu_at(tile);
             if cpu != 0 {
-                coalesce_sparse_read_into(&mut out, cpu, TILE);
+                append_expanded_read(&mut out, &mut compact_at, cpu, TILE);
             }
             let Some(next) = tile.checked_add(TILE) else { break };
             tile = next;
         }
         if hi < end {
-            coalesce_sparse_read_into(&mut out, hi, end - hi);
+            append_expanded_read(&mut out, &mut compact_at, hi, end - hi);
         }
+    }
+    if compact_at != 0 {
+        sort_and_merge_runs(&mut out);
     }
     out
 }
@@ -1148,6 +1196,66 @@ mod consumer_edges {
                 }
             }
         }
+    }
+
+    #[test]
+    fn fragmented_backings_match_online_coalescing_and_cold_ranges() {
+        const N: usize = 515;
+        let aliases: Vec<_> = (0..N)
+            .map(|i| match i {
+                200..=220 => 0,
+                221..=350 => C + T,
+                351..=430 => C + (i * 13 % 47) * T + 37,
+                _ => C + (N - i) * 2 * T,
+            })
+            .collect();
+        let edge = G + N * T;
+        let reads = [(G - 1, N * T + 2), (G, N * T), (C + T, P), (edge - 1, 1)];
+        let mut calls = Vec::new();
+        let got = expand_reads_in(&reads, G, N * T, |tile| {
+            calls.push(tile);
+            aliases[(tile - G) / T]
+        });
+        let tiles = (G..edge).step_by(T);
+        assert!(calls.into_iter().eq(tiles.clone().chain(tiles).chain([edge - T])));
+        let mut expected = Vec::new();
+        coalesce_sparse_read_into(&mut expected, G - 1, 1);
+        for &cpu in &aliases {
+            coalesce_sparse_read_into(&mut expected, cpu, T);
+        }
+        coalesce_sparse_read_into(&mut expected, edge, 1);
+        assert_eq!(got, expected);
+        let watch = [(C, 3 * P), (C + 3 * P, 2 * N * T - 3 * P), (G - P, P), (edge, P)];
+        let scanned = [(C + T, P), (C + 4 * T, 3 * P), (G - P, P)];
+        assert_eq!(
+            cold_runs_from_sorted(&got, &watch, &scanned),
+            cold_consumer_runs(&expected, &watch, &scanned)
+        );
+    }
+
+    #[test]
+    fn deferred_reads_preserve_rounding_and_bound_alias_growth() {
+        let mut runs = Vec::new();
+        let mut compact_at = 0;
+        let mut expected = Vec::new();
+        let mut push = |at, len| {
+            append_expanded_read(&mut runs, &mut compact_at, at, len);
+            coalesce_sparse_read_into(&mut expected, at, len);
+            assert!(runs.len() <= 2 * 133);
+        };
+        for i in 0..8192 {
+            push(C + (130 - i % 131) * 2 * T + 1, T);
+        }
+        push(1, 1);
+        push(0, T);
+        push(C, 0);
+        push(usize::MAX - P, T);
+        push(usize::MAX - 1, T);
+        push(C - 1, 8 * T);
+        if compact_at != 0 {
+            sort_and_merge_runs(&mut runs);
+        }
+        assert_eq!(runs, expected);
     }
 
     #[test]
@@ -1240,6 +1348,10 @@ pub(super) fn merge_scanned_runs(scanned: &mut Vec<(usize, usize)>, extra: &[(us
         return;
     }
     scanned.extend_from_slice(extra);
+    sort_and_merge_runs(scanned);
+}
+
+fn sort_and_merge_runs(scanned: &mut Vec<(usize, usize)>) {
     scanned.sort_unstable_by_key(|&(b, _)| b);
     let mut write = 0usize;
     for read in 0..scanned.len() {
