@@ -761,6 +761,26 @@ pub fn host_main(boot_path: &Path) -> i32 {
     crate::hle::kernelx::fine_timer();
     crate::hle::wasapi::install();
     crate::loader::set_cache_dir(boot.cache_dir());
+    let patch_file = match crate::config::load_patch_file(&boot.data_dir.join("patches.toml")) {
+        Ok(pf) => pf,
+        Err(e) => {
+            crate::xlog_warn!("patches.toml: {e}");
+            crate::config::PatchFile::default()
+        }
+    };
+    let mut all_patches = boot.config.patches.clone();
+    all_patches.extend(patch_file.patches);
+    if !all_patches.is_empty() {
+        crate::xlog_info!("patches: loaded {} configured byte patch(es)", all_patches.len());
+        crate::loader::set_patches(all_patches);
+    }
+    let mut all_args = boot.config.args.clone();
+    all_args.extend(patch_file.args);
+    if !all_args.is_empty() {
+        let cmd = crate::config::format_command_line(&boot.exe_path, &all_args);
+        crate::xlog_info!("command line overrides: {} arg(s)", all_args.len());
+        crate::hle::kernelx::set_command_line(&cmd);
+    }
     let mut dirs = vec![boot.game_root.clone()];
     if let Some(p) = boot.exe_path.parent() {
         if p != boot.game_root {

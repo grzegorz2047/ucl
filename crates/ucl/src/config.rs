@@ -106,6 +106,106 @@ pub struct Config {
     /// environment. Useful under runtimes that restrict custom environment variables.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+    /// Optional extra command-line arguments passed to the title executable (merged before
+    /// `patches.toml`'s `args`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    /// Optional RVA-verified runtime byte patches applied at PE load time (merged before
+    /// `patches.toml`'s `[[patches]]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub patches: Vec<BytePatch>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// One RVA-anchored, `expect`-verified runtime byte patch applied when a PE module loads.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BytePatch {
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Target module basename (empty = main title executable).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub module: String,
+    /// Hex ("0x...") or decimal RVA relative to the loaded module base.
+    pub rva: String,
+    /// Expected original bytes as hex (spaces/commas/underscores allowed). Skipped on mismatch.
+    pub expect: String,
+    /// Replacement bytes as hex (must match `expect` length).
+    pub replace: String,
+}
+
+/// Optional per-title patch file (`%LOCALAPPDATA%\UCL\<title>\patches.toml`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct PatchFile {
+    pub args: Vec<String>,
+    pub patches: Vec<BytePatch>,
+}
+
+/// Load an optional `patches.toml` file. Returns an empty `PatchFile` if missing.
+pub fn load_patch_file(path: &Path) -> Result<PatchFile, String> {
+    match std::fs::read_to_string(path) {
+        Ok(s) => toml::from_str::<PatchFile>(&s).map_err(|e| format!("{}: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(PatchFile::default()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+/// Parse a hex (`0x...`/`0X...`) or decimal RVA (underscores allowed).
+pub fn parse_rva(raw: &str) -> Option<usize> {
+    let s: String = raw.trim().chars().filter(|&c| c != '_').collect();
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        if hex.is_empty() {
+            return None;
+        }
+        usize::from_str_radix(hex, 16).ok()
+    } else if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
+        s.parse::<usize>().ok()
+    } else {
+        None
+    }
+}
+
+/// Parse a non-empty hex byte string (whitespace/commas/underscores and optional `0x` prefixes allowed).
+pub fn parse_hex_bytes(raw: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    for tok in raw.split(|c: char| c.is_ascii_whitespace() || c == ',' || c == '_') {
+        if tok.is_empty() {
+            continue;
+        }
+        let t = tok.strip_prefix("0x").or_else(|| tok.strip_prefix("0X")).unwrap_or(tok);
+        if t.is_empty() || t.len() % 2 != 0 || !t.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        for i in (0..t.len()).step_by(2) {
+            out.push(u8::from_str_radix(&t[i..i + 2], 16).ok()?);
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Build a Windows command line starting with quoted `exe_path` followed by non-empty `extra_args`.
+pub fn format_command_line(exe_path: &Path, extra_args: &[String]) -> String {
+    let mut cmd = format!("\"{}\"", exe_path.to_string_lossy());
+    for arg in extra_args {
+        let a = arg.trim();
+        if a.is_empty() {
+            continue;
+        }
+        cmd.push(' ');
+        if a.chars().any(|c| c.is_ascii_whitespace() || c == '"') {
+            let escaped = a.replace('"', "\\\"");
+            cmd.push('"');
+            cmd.push_str(&escaped);
+            cmd.push('"');
+        } else {
+            cmd.push_str(a);
+        }
+    }
+    cmd
 }
 
 impl Config {
@@ -234,6 +334,8 @@ impl Default for Config {
             sw_probes: Vec::new(),
             live_flush: false,
             env: BTreeMap::new(),
+            args: Vec::new(),
+            patches: Vec::new(),
         }
     }
 }
