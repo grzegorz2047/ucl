@@ -122,19 +122,80 @@ impl OwnedDesc {
 
 const SHADER_BLOB_SHARDS: usize = 32;
 type ShaderBlobBucket = Vec<std::sync::Weak<[u8]>>;
-static SHADER_BLOBS: [Mutex<Option<HashMap<(u64, usize), ShaderBlobBucket>>>; SHADER_BLOB_SHARDS] =
+static SHADER_BLOBS: [Mutex<Option<ShaderBlobMap>>; SHADER_BLOB_SHARDS] =
     [const { Mutex::new(None) }; SHADER_BLOB_SHARDS];
+
+// An Arc<[u8]> stores its bytes inline. A Weak that cannot upgrade any more still
+// pins this entire allocation until the last Weak is dropped. A power-of-two sweep
+// during insertion misses quiet shards after the last group of PSOs was retired.
+type ShaderBlobMap = HashMap<(u64, usize), ShaderBlobBucket>;
+
+fn take_expired(
+    shard: &Mutex<Option<ShaderBlobMap>>,
+    retired: &mut ShaderBlobBucket,
+) -> (usize, usize) {
+    // All removed handles are released AFTER leaving the lock. Never wait for an
+    // interning thread or grow a scratch vector while memory is tight.
+    debug_assert!(retired.is_empty());
+    let Ok(mut guard) = shard.try_lock() else { return (0, 0) };
+    let Some(map) = guard.as_mut() else { return (0, 0) };
+    let mut bytes = 0usize;
+    map.retain(|&(_, len), bucket| {
+        let mut i = 0;
+        while i < bucket.len() && retired.len() < retired.capacity() {
+            if bucket[i].strong_count() == 0 {
+                retired.push(bucket.swap_remove(i));
+                bytes = bytes.saturating_add(len);
+            } else {
+                i += 1;
+            }
+        }
+        !bucket.is_empty()
+    });
+    (retired.len(), bytes)
+}
+
+pub(super) fn reclaim_expired_shader_blobs() {
+    // Reuse a bounded buffer across shards. There is no call on submit or draw.
+    let mut retired = ShaderBlobBucket::new();
+    if retired.try_reserve_exact(256).is_err() {
+        return;
+    }
+    let mut entries = 0;
+    let mut bytes = 0usize;
+    for shard in &SHADER_BLOBS {
+        let (n, size) = take_expired(shard, &mut retired);
+        entries += n;
+        bytes = bytes.saturating_add(size);
+        retired.clear();
+    }
+    if entries != 0 {
+        // Other Weak holders and the host allocator can still retain these bytes.
+        crate::xlog_info!(
+            "D3D12.X: expired shader references removed={} payload_KiB={}",
+            entries, bytes >> 10,
+        );
+    }
+}
 
 /// Deduplicate immutable shader blobs across lazy `OwnedDesc` instances using weak references.
 /// Titles that register tens of thousands of pipeline state variants reuse the same shader code
 /// across many descriptors; sharing one `Arc<[u8]>` per unique blob saves over 1 GiB of heap RAM
-/// while releasing blobs automatically once no descriptor references them.
+/// while keeping live shader lifetime independent from the weak lookup table.
 pub(super) fn intern_shader_blob(bytes: &[u8]) -> Arc<[u8]> {
     let hash = crate::gpu::shader::fnv64(bytes);
     let key = (hash, bytes.len());
     let shard = &SHADER_BLOBS[(hash as usize) & (SHADER_BLOB_SHARDS - 1)];
     let mut g = shard.lock().unwrap();
-    let map = g.get_or_insert_with(HashMap::new);
+    intern_shader_in(g.get_or_insert_with(HashMap::new), key, bytes)
+}
+
+#[inline]
+fn intern_shader_in(
+    map: &mut HashMap<(u64, usize), ShaderBlobBucket>,
+    key: (u64, usize),
+    bytes: &[u8],
+) -> Arc<[u8]> {
     if let Some(bucket) = map.get_mut(&key) {
         let mut found = None;
         bucket.retain(|w| match w.upgrade() {
