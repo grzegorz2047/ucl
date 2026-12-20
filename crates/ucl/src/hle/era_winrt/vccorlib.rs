@@ -12,7 +12,6 @@ use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows_sys::Win32::System::Com::{CoTaskMemAlloc, CoTaskMemFree};
-use windows_sys::Win32::System::Environment::GetCommandLineW;
 use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapAlloc, HeapFree, HEAP_ZERO_MEMORY};
 
 use super::{
@@ -36,6 +35,8 @@ const IID_IWEAK_REFERENCE: Guid =
     Guid::new(0x00000037, 0x0000, 0x0000, [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46]);
 const IID_IWEAK_REFERENCE_SOURCE: Guid =
     Guid::new(0x00000038, 0x0000, 0x0000, [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46]);
+const IID_IPROPERTY_VALUE: Guid =
+    Guid::new(0x4bd682dd, 0x7554, 0x40e9, [0x9a, 0x9b, 0x82, 0x65, 0x4e, 0xde, 0x7e, 0x62]);
 
 // ---------------------------------------------------------------------------------------
 // Minimal COM helpers
@@ -216,7 +217,7 @@ struct CachedCmdArgs {
 unsafe extern "C" fn get_cmd_arguments(argc: *mut i32) -> *mut *mut u16 {
     static ARGS: OnceLock<CachedCmdArgs> = OnceLock::new();
     let cached = ARGS.get_or_init(|| {
-        let raw = GetCommandLineW();
+        let raw = crate::hle::kernelx::GetCommandLineW();
         let slice = if raw.is_null() {
             &[][..]
         } else {
@@ -362,14 +363,17 @@ unsafe extern "C" fn event_source_uninitialize(targets: *mut *mut c_void) {
     if targets.is_null() {
         return;
     }
-    let old = {
-        let _guard = event_state().lock().unwrap_or_else(|e| e.into_inner());
+    let (old, old_is_ours) = {
+        let st = event_state().lock().unwrap_or_else(|e| e.into_inner());
         let old = *targets;
         *targets = ptr::null_mut();
-        old
+        let is_ours = !old.is_null() && st.live_arrays.contains(&(old as usize));
+        (old, is_ours)
     };
-    if !old.is_null() {
+    if old_is_ours {
         eta_release(old);
+    } else if !old.is_null() {
+        com_release(old);
     }
 }
 
@@ -383,10 +387,11 @@ unsafe extern "C" fn event_source_add(
     }
     com_add_ref(delegate);
     let token = NEXT_EVENT_TOKEN.fetch_add(1, Ordering::Relaxed);
-    let old = {
+    let (old, old_is_ours) = {
         let mut st = event_state().lock().unwrap_or_else(|e| e.into_inner());
         let old = *targets;
-        let mut entries = if !old.is_null() && st.live_arrays.contains(&(old as usize)) {
+        let is_ours = !old.is_null() && st.live_arrays.contains(&(old as usize));
+        let mut entries = if is_ours {
             (*(old as *const EventTargetArray)).entries.clone()
         } else {
             Vec::new()
@@ -404,10 +409,12 @@ unsafe extern "C" fn event_source_add(
         }));
         st.live_arrays.insert(arr as usize);
         *targets = arr as *mut c_void;
-        old
+        (old, is_ours)
     };
-    if !old.is_null() {
+    if old_is_ours {
         eta_release(old);
+    } else if !old.is_null() {
+        com_release(old);
     }
     token
 }
@@ -466,7 +473,14 @@ unsafe extern "C" fn event_source_get_target_array(
     if !st.live_arrays.contains(&(targets_val as usize)) {
         return ptr::null_mut();
     }
-    eta_add_ref(targets_val);
+    let arr = &*(targets_val as *const EventTargetArray);
+    if arr
+        .refs
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| (c > 0).then_some(c + 1))
+        .is_err()
+    {
+        return ptr::null_mut();
+    }
     targets_val
 }
 
@@ -766,6 +780,7 @@ struct IBoxVtbl {
 struct HleBoxedValue {
     vtbl: *const IBoxVtbl,
     refs: AtomicU32,
+    size: usize,
     data: [u8; 16],
 }
 
@@ -788,7 +803,7 @@ unsafe extern "system" fn box_qi(
         return E_POINTER;
     }
     let g = *riid;
-    if g == IID_IUNKNOWN || g == IID_IINSPECTABLE || g == IID_IAGILE_OBJECT {
+    if g == IID_IUNKNOWN || g == IID_IINSPECTABLE || g == IID_IAGILE_OBJECT || g == IID_IPROPERTY_VALUE {
         box_add_ref(this);
         *ppv = this;
         return S_OK;
@@ -815,7 +830,8 @@ unsafe extern "system" fn box_get_value(this: *mut c_void, out: *mut u8) -> HRES
         return E_POINTER;
     }
     let b = &*(this as *const HleBoxedValue);
-    ptr::copy_nonoverlapping(b.data.as_ptr(), out, 8);
+    let n = b.size.min(b.data.len());
+    ptr::copy_nonoverlapping(b.data.as_ptr(), out, n);
     S_OK
 }
 
@@ -828,13 +844,15 @@ unsafe extern "C" fn get_ibox_array_vtable(_ptr: *mut c_void) -> *mut c_void {
 }
 
 unsafe extern "C" fn create_value(_ty: *mut c_void, val: *const c_void) -> *mut c_void {
+    let size = 8usize;
     let mut data = [0u8; 16];
     if !val.is_null() {
-        ptr::copy_nonoverlapping(val as *const u8, data.as_mut_ptr(), data.len());
+        ptr::copy_nonoverlapping(val as *const u8, data.as_mut_ptr(), size);
     }
     Box::into_raw(Box::new(HleBoxedValue {
         vtbl: &IBOX_VTBL,
         refs: AtomicU32::new(1),
+        size,
         data,
     })) as *mut c_void
 }
@@ -935,18 +953,60 @@ fn exception_table() -> &'static Mutex<HashMap<usize, ExceptionMeta>> {
 }
 
 #[repr(C)]
-struct HleException {
-    vtbl: *const IInspectableVtbl,
+struct ExceptionVtbl {
+    qi: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> HRESULT,
+    add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+    release: unsafe extern "system" fn(*mut c_void) -> u32,
+    get_iids: unsafe extern "system" fn(*mut c_void, *mut u32, *mut *mut Guid) -> HRESULT,
+    get_runtime_class_name: unsafe extern "system" fn(*mut c_void, *mut HString) -> HRESULT,
+    get_trust_level: unsafe extern "system" fn(*mut c_void, *mut i32) -> HRESULT,
+    get_hresult: unsafe extern "system" fn(*mut c_void, *mut HRESULT) -> HRESULT,
+    get_message: unsafe extern "system" fn(*mut c_void, *mut HString) -> HRESULT,
+    reserved8: unsafe extern "system" fn(*mut c_void) -> HRESULT,
+    reserved9: unsafe extern "system" fn(*mut c_void) -> HRESULT,
+    reserved10: unsafe extern "system" fn(*mut c_void) -> HRESULT,
+    reserved11: unsafe extern "system" fn(*mut c_void) -> HRESULT,
 }
 
-static EXCEPTION_VTBL: IInspectableVtbl = IInspectableVtbl {
+#[repr(C)]
+struct HleException {
+    vtbl: *const ExceptionVtbl,
+}
+
+static EXCEPTION_VTBL: ExceptionVtbl = ExceptionVtbl {
     qi: exc_qi,
     add_ref: exc_add_ref,
     release: exc_release,
     get_iids: noop_get_iids,
     get_runtime_class_name: exc_class_name,
     get_trust_level: noop_get_trust_level,
+    get_hresult: exc_get_hresult,
+    get_message: exc_get_message_prop,
+    reserved8: exc_not_impl,
+    reserved9: exc_not_impl,
+    reserved10: exc_not_impl,
+    reserved11: exc_not_impl,
 };
+
+unsafe extern "system" fn exc_get_hresult(this: *mut c_void, out: *mut HRESULT) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    *out = recreate_from_exception(this);
+    S_OK
+}
+
+unsafe extern "system" fn exc_get_message_prop(this: *mut c_void, out: *mut HString) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    *out = exception_get_message(this);
+    S_OK
+}
+
+unsafe extern "system" fn exc_not_impl(_this: *mut c_void) -> HRESULT {
+    E_NOTIMPL
+}
 
 unsafe extern "system" fn exc_class_name(_: *mut c_void, out: *mut HString) -> HRESULT {
     if out.is_null() {
@@ -1011,7 +1071,7 @@ unsafe fn init_exception_in_place(this: *mut c_void, hr: HRESULT) -> *mut c_void
     if this.is_null() {
         return ptr::null_mut();
     }
-    *(this as *mut *const IInspectableVtbl) = &EXCEPTION_VTBL;
+    *(this as *mut *const ExceptionVtbl) = &EXCEPTION_VTBL;
     exception_table().lock().unwrap_or_else(|e| e.into_inner()).insert(
         this as usize,
         ExceptionMeta { refs: 1, hr, owned: false },
@@ -1086,29 +1146,42 @@ fn log_raise(name: &str, hr: HRESULT) {
     static COUNT: AtomicU64 = AtomicU64::new(0);
     let n = COUNT.fetch_add(1, Ordering::Relaxed).saturating_add(1);
     if n.is_power_of_two() {
-        crate::xlog_warn!(
-            "era/vccorlib: {name} (hr={:#010x}, event #{n}; returning without C++/CX throw)",
+        crate::xlog_error!(
+            "era/vccorlib: {name} (hr={:#010x}, event #{n}; raising non-continuable exception)",
             hr as u32
         );
     }
 }
 
-unsafe extern "C" fn raise_invalid_arg() { log_raise("InvalidArgumentException", E_INVALIDARG); }
-unsafe extern "C" fn raise_failure() { log_raise("FailureException", E_FAIL); }
-unsafe extern "C" fn raise_changed_state() { log_raise("ChangedStateException", E_CHANGED_STATE); }
-unsafe extern "C" fn raise_op_canceled() { log_raise("OperationCanceledException", E_ABORT); }
-unsafe extern "C" fn raise_invalid_cast() { log_raise("InvalidCastException", E_NOINTERFACE); }
-unsafe extern "C" fn raise_obj_disposed() { log_raise("ObjectDisposedException", RO_E_CLOSED); }
-unsafe extern "C" fn raise_access_denied() { log_raise("AccessDeniedException", E_ACCESSDENIED); }
-unsafe extern "C" fn raise_oom() { log_raise("OutOfMemoryException", E_OUTOFMEMORY); }
-unsafe extern "C" fn raise_com(hr: HRESULT) { log_raise("COMException", hr); }
-unsafe extern "C" fn raise_null_ref() { log_raise("NullReferenceException", E_POINTER); }
-unsafe extern "C" fn raise_wrong_thread() { log_raise("WrongThreadException", RPC_E_WRONG_THREAD); }
-unsafe extern "C" fn raise_out_of_bounds() { log_raise("OutOfBoundsException", E_BOUNDS); }
-unsafe extern "C" fn raise_disconnected() { log_raise("DisconnectedException", RPC_E_DISCONNECTED); }
-unsafe extern "C" fn raise_not_impl() { log_raise("NotImplementedException", E_NOTIMPL); }
-unsafe extern "C" fn raise_class_not_reg() { log_raise("ClassNotRegisteredException", REGDB_E_CLASSNOTREG); }
-unsafe extern "C" fn abi_fail_fast() { log_raise("__abi_FailFast", E_FAIL); }
+unsafe fn raise_noreturn(name: &str, hr: HRESULT) -> ! {
+    log_raise(name, hr);
+    const EXCEPTION_NONCONTINUABLE: u32 = 1;
+    const CXX_EXCEPTION_CODE: u32 = 0xE06D_7363;
+    windows_sys::Win32::System::Diagnostics::Debug::RaiseException(
+        CXX_EXCEPTION_CODE,
+        EXCEPTION_NONCONTINUABLE,
+        0,
+        ptr::null(),
+    );
+    std::process::abort();
+}
+
+unsafe extern "C" fn raise_invalid_arg() -> ! { raise_noreturn("InvalidArgumentException", E_INVALIDARG); }
+unsafe extern "C" fn raise_failure() -> ! { raise_noreturn("FailureException", E_FAIL); }
+unsafe extern "C" fn raise_changed_state() -> ! { raise_noreturn("ChangedStateException", E_CHANGED_STATE); }
+unsafe extern "C" fn raise_op_canceled() -> ! { raise_noreturn("OperationCanceledException", E_ABORT); }
+unsafe extern "C" fn raise_invalid_cast() -> ! { raise_noreturn("InvalidCastException", E_NOINTERFACE); }
+unsafe extern "C" fn raise_obj_disposed() -> ! { raise_noreturn("ObjectDisposedException", RO_E_CLOSED); }
+unsafe extern "C" fn raise_access_denied() -> ! { raise_noreturn("AccessDeniedException", E_ACCESSDENIED); }
+unsafe extern "C" fn raise_oom() -> ! { raise_noreturn("OutOfMemoryException", E_OUTOFMEMORY); }
+unsafe extern "C" fn raise_com(hr: HRESULT) -> ! { raise_noreturn("COMException", hr); }
+unsafe extern "C" fn raise_null_ref() -> ! { raise_noreturn("NullReferenceException", E_POINTER); }
+unsafe extern "C" fn raise_wrong_thread() -> ! { raise_noreturn("WrongThreadException", RPC_E_WRONG_THREAD); }
+unsafe extern "C" fn raise_out_of_bounds() -> ! { raise_noreturn("OutOfBoundsException", E_BOUNDS); }
+unsafe extern "C" fn raise_disconnected() -> ! { raise_noreturn("DisconnectedException", RPC_E_DISCONNECTED); }
+unsafe extern "C" fn raise_not_impl() -> ! { raise_noreturn("NotImplementedException", E_NOTIMPL); }
+unsafe extern "C" fn raise_class_not_reg() -> ! { raise_noreturn("ClassNotRegisteredException", REGDB_E_CLASSNOTREG); }
+unsafe extern "C" fn abi_fail_fast() -> ! { raise_noreturn("__abi_FailFast", E_FAIL); }
 
 // ---------------------------------------------------------------------------------------
 // Export table (fallback_exports — only used when system vccorlib*.dll is absent)
@@ -1427,6 +1500,32 @@ mod tests {
             let ty = abi_make_type_id(ptr::null());
             assert!(!ty.is_null());
             assert_eq!(com_release(ty), 0);
+        }
+    }
+
+    #[test]
+    fn zero_ref_event_array_is_not_resurrected_and_exception_vtbl_slots_work() {
+        unsafe {
+            let arr = Box::into_raw(Box::new(EventTargetArray {
+                vtbl: &EVENT_TARGET_ARRAY_VTBL,
+                refs: AtomicU32::new(0),
+                entries: Vec::new(),
+            }));
+            event_state().lock().unwrap().live_arrays.insert(arr as usize);
+            assert!(event_source_get_target_array(arr as *mut c_void, ptr::null_mut()).is_null());
+            event_state().lock().unwrap().live_arrays.remove(&(arr as usize));
+            drop(Box::from_raw(arr));
+
+            let exc = create_exception(E_OUTOFMEMORY);
+            let vtbl = *(exc as *const *const ExceptionVtbl);
+            let mut hr = 0;
+            assert_eq!(((*vtbl).get_hresult)(exc, &mut hr), S_OK);
+            assert_eq!(hr, E_OUTOFMEMORY);
+            let mut msg: HString = ptr::null_mut();
+            assert_eq!(((*vtbl).get_message)(exc, &mut msg), S_OK);
+            assert_eq!(hstring_to_string(msg), "0x8007000e");
+            delete_hstring(msg);
+            assert_eq!(com_release(exc), 0);
         }
     }
 }

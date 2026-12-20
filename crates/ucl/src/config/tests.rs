@@ -209,6 +209,7 @@ fn patch_helpers_parse_rva_hex_bytes_toml_and_command_line() {
     assert_eq!(parse_rva(" 0X1_0000 "), Some(0x1_0000));
     assert_eq!(parse_rva("4096"), Some(4096));
     assert_eq!(parse_rva("0x"), None);
+    assert_eq!(parse_rva("0x+10"), None);
     assert_eq!(parse_rva("nope"), None);
 
     assert_eq!(parse_hex_bytes("90 90 0xC3"), Some(vec![0x90, 0x90, 0xC3]));
@@ -237,9 +238,19 @@ fn patch_helpers_parse_rva_hex_bytes_toml_and_command_line() {
 
     let cmd = format_command_line(
         Path::new(r"G:\app.exe"),
-        &["-flag".into(), " ".into(), "two words".into(), "a\"b".into()],
+        &[
+            "-flag".into(),
+            "".into(),
+            "two words".into(),
+            "a\"b".into(),
+            r"C:\dir with space\".into(),
+        ],
     );
-    assert_eq!(cmd, r#""G:\app.exe" -flag "two words" "a\"b""#);
+    assert_eq!(cmd, r#""G:\app.exe" -flag "" "two words" "a\"b" "C:\dir with space\\""#);
+    assert_eq!(
+        append_command_line(r#""G:\app.exe" -orig"#, &["-extra".into()]),
+        r#""G:\app.exe" -orig -extra"#
+    );
 
     let missing = std::env::temp_dir().join(format!("ucl_missing_patches_{}.toml", std::process::id()));
     let _ = std::fs::remove_file(&missing);
