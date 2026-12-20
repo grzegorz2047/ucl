@@ -1990,6 +1990,53 @@ pub(super) unsafe fn apply_pending_priorities(pending: Option<(ID3D12Device, Vec
     }
 }
 
+/// Only linked CPU sources with a pool-backed GPU mirror. Exclude alias holders
+/// from private tile counts. Source pages are a logical union, not additional RSS:
+/// the CPU can still be lazy or shared with the sparse window's own backing.
+#[derive(Default, Debug, PartialEq, Eq)]
+pub(super) struct MirrorBacking {
+    pub(super) private_l1: usize,
+    pub(super) private_l0: usize,
+    pub(super) alias_refs: usize,
+    pub(super) pinned_l1: usize,
+    pub(super) unpinned_partial_l1: usize,
+    pub(super) source_pages: usize,
+}
+
+pub(super) fn mirror_backing(
+    mirrors: &FxHashMap<usize, Vec<usize>>,
+    mapped: &FxHashMap<usize, TileEntry>,
+    pinned: &FxHashMap<(u32, u32), u32>,
+    aliases: &FxHashMap<(u32, u32), FxHashSet<usize>>,
+    is_l0: impl Fn(usize) -> bool,
+) -> MirrorBacking {
+    let mut b = MirrorBacking::default();
+    for (&source, windows) in mirrors {
+        let mut pages = 0u16;
+        for w in windows {
+            let Some(e) = mapped.get(w) else { continue };
+            if e.src != source || e.src == 0 || e.pool == LAZY {
+                continue;
+            }
+            pages |= !e.holes;
+            if aliases.contains_key(&e.pool) {
+                b.alias_refs += 1;
+            } else if is_l0(e.pool.0 as usize) {
+                b.private_l0 += 1;
+            } else {
+                b.private_l1 += 1;
+                if pinned.contains_key(&e.pool) {
+                    b.pinned_l1 += 1;
+                } else if e.holes != 0 {
+                    b.unpinned_partial_l1 += 1;
+                }
+            }
+        }
+        b.source_pages += pages.count_ones() as usize;
+    }
+    b
+}
+
 /// Active pool bytes, occupied tile bytes, retired pool bytes, committed CPU page bytes, and
 /// non-local staging/readback buffer bytes, plus whole free heap bytes for `device`, from one state lock so a pool moving to
 /// the retired list cannot be counted twice.
@@ -2045,6 +2092,21 @@ pub(in crate::hle::d3d12x) fn memory_bytes_for(device: usize) -> (usize, usize, 
         .enumerate()
         .filter(|&(h, pool)| pool.is_some() && s.free.is_l1(h) && s.free.heap_len(h) == POOL_TILES as usize)
         .count();
+    // Reuse the activity sampler's lock. No page reads, queries, or scratch allocations.
+    // Log after unlocking. Unpinned/full does not prove that a page is safe to alias.
+    let views = (super::super::memory_report::enabled() && (s.mirrored != 0 || s.page_views.is_some())).then(|| {
+        let b = mirror_backing(&s.mirrors, &s.mapped, &s.pinned, &s.aliased_tiles, |h| s.free.is_l0(h));
+        (b, s.mirrored, s.page_views.as_ref().map(|p| p.live.len()))
+    });
+    drop(_held);
+    drop(g);
+    if let Some((b, mirrored, direct)) = views {
+        crate::xlog_info!(
+            "sparse mirrors: pooled_refs={mirrored} direct_live={direct:?} linked_alias_refs={} linked_private_KiB(L1={} L0={}) L1_subsets_KiB(pinned={} unpinned_partial={}) logical_source_KiB={}",
+            b.alias_refs, b.private_l1 * TILE / 1024, b.private_l0 * TILE / 1024,
+            b.pinned_l1 * TILE / 1024, b.unpinned_partial_l1 * TILE / 1024, b.source_pages * PAGE / 1024,
+        );
+    }
     (pools, occupied, retired, committed, non_local, empty.saturating_mul(POOL_TILES as usize).saturating_mul(TILE))
 }
 
