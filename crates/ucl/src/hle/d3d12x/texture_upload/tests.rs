@@ -1261,3 +1261,40 @@ fn committed_neighbor_aba_when_hashes_fresh_false_still_reuploads_restored_neigh
         VirtualFree(src as *mut c_void, 0, MEM_RELEASE);
     }
 }
+
+#[test]
+fn volume_upload_preserves_gaps_and_unmapped_mips() {
+    unsafe {
+        let Some(dev) = test_device() else { return };
+        let m = make(&dev, (4, 68, 40, 32, 4, 28, 0x105));
+        let mem = random_bytes(m.tex.size() as usize, 397);
+        let want = super::super::title_textures::subresources(mem.as_ptr() as usize, &m.tex);
+        let items = [Item {
+            res: m.res.clone(), src: mem.as_ptr() as usize, tex: Arc::clone(&m.tex),
+            states: vec![D3D12_RESOURCE_STATE_COMMON], changed: None, known: None,
+            pages: None, mapped_levels: Some(0b1101),
+        }];
+        let (mut pieces, mut bytes) = (Vec::new(), 137u64);
+        plan_item(&dev, 0, &items[0], &mut bytes, &mut pieces).unwrap();
+        assert_eq!(pieces.iter().map(|p| p.sub).collect::<Vec<_>>(), [0, 2, 3]);
+        assert_eq!(pieces[0].at, 512);
+        let work = work_of(&items, &pieces);
+        assert!(matches!(work.as_slice(), [Work::Volume { .. }]));
+        let mut expected = vec![0xA5; bytes as usize + 59];
+        for p in &pieces {
+            let w = &want[p.sub as usize];
+            let pitch = p.footprint.RowPitch as usize;
+            assert_eq!(pitch, w.row_bytes.next_multiple_of(256));
+            assert_eq!(w.data.len(), w.row_bytes * p.footprint.Height as usize * p.footprint.Depth as usize);
+            for (i, row) in w.data.chunks_exact(w.row_bytes).enumerate() {
+                let at = p.at as usize + i * pitch;
+                expected[at..at + w.row_bytes].copy_from_slice(row);
+            }
+        }
+        for share in [0, u64::MAX] {
+            let mut buf = vec![0xA5; expected.len()];
+            fill(&items, &pieces, &work, buf.as_mut_ptr(), share);
+            assert!(buf == expected, "volume row, alignment gap or padding mismatch");
+        }
+    }
+}

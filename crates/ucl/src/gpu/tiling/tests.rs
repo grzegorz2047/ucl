@@ -701,3 +701,131 @@ fn gcn_1d_thin_pitch_alignment_and_mip_chain_roundtrip() {
     chain.parts_with_scratch(&[(0, chain.slice_bytes)], &mut spans, &mut rects);
     assert_eq!(rects.len(), 8);
 }
+
+#[test]
+fn upload_run_matches_table_scan_for_aligned_swizzles() {
+    for cfg in configs() {
+        for e in 0..=4 {
+            let thin = MODES.into_iter().chain([0, MODE_GCN_1D_THIN]).map(|m| Layout::new(m, e, cfg));
+            let volume = [0, 5, 9, 17, 21, 24, 25, 26, 27].map(|m| Layout::new_3d(m, e, cfg));
+            for mut t in thin.chain(volume).map(Option::unwrap) {
+                for high in [0, t.block_bytes / 2] {
+                    for low in (0..16).step_by(1 << e) {
+                        t.base_xor = high | low;
+                        let run = t.upload_run();
+                        assert!(run.is_power_of_two() && run << e <= 16);
+                        assert_eq!(run, t.run(), "mode {} e{e} depth {} {cfg:?} xor {:#x}", t.mode, t.block_d, t.base_xor);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn split_upload_blocks_preserve_clipped_rows_and_guards() {
+    let cfg = PipeConfig { pipes_log2: 3, pkrs_log2: 2 };
+    for mut t in [
+        Layout::new(0, 0, cfg).unwrap(),
+        Layout::new(MODE_GCN_1D_THIN, 1, cfg).unwrap(),
+        Layout::new(5, 2, cfg).unwrap(),
+        Layout::new(25, 0, cfg).unwrap(),
+        Layout::new(26, 3, cfg).unwrap(),
+        Layout::new(27, 4, cfg).unwrap(),
+        Layout::new_3d(21, 2, cfg).unwrap(),
+        Layout::new_3d(26, 1, cfg).unwrap(),
+    ] {
+        let es = 1usize << t.elem_log2;
+        let (w, h) = (4 * t.block_w - 1, 2 * t.block_h + 3);
+        for xor in [0, es, t.block_bytes / 2] {
+            t.base_xor = xor;
+            let c = Chain::new_3d(t, w as u32, h as u32, t.block_d as u32, 1, 5);
+            let mem: Vec<u8> = (0..c.slice_bytes).map(|k| (k * 131 % 251) as u8).collect();
+            for (i, l) in c.levels.iter().enumerate() {
+                let slice = if t.block_d == 1 { 3 } else { l.depth - 1 };
+                let r = if i == 0 {
+                    Rect { x0: t.block_w + 1, y0: 1, x1: w - 1, y1: h - 1 }
+                } else {
+                    Rect { x0: 0, y0: 0, x1: l.width, y1: l.height }
+                };
+                let pitch = ((r.x1 - r.x0) * es).next_multiple_of(16) + 16;
+                let mut out = vec![0xff; pitch * (r.y1 - r.y0) + 64];
+                let mut want = out.clone();
+                let start = 17 + (out.as_ptr() as usize & 1); // every row starts on an odd address
+                let (rows, cols) = c.blocks_of(i, r);
+                let mid = cols.start + 1;
+                for by in rows {
+                    for bx in [mid..cols.end, cols.start..mid] {
+                        if bx.is_empty() {
+                            continue;
+                        }
+                        let from = c.block_at(i, bx.start, by);
+                        let bytes = from..from + bx.len() * t.block_bytes;
+                        // Only the elements in this call's source interval may change.
+                        for y in r.y0..r.y1 {
+                            for x in r.x0..r.x1 {
+                                let at = c.element_at(l, x, y, slice);
+                                if bytes.contains(&at) {
+                                    let dst = start + (y - r.y0) * pitch + (x - r.x0) * es;
+                                    want[dst..dst + es].copy_from_slice(&mem[at..at + es]);
+                                }
+                            }
+                        }
+                        // SAFETY: complete source blocks and space for every pitched row plus guards.
+                        unsafe { c.detile_blocks(&mem[bytes], i, slice, by, bx, r, out.as_mut_ptr().add(start), pitch) };
+                        assert!(out == want, "mode {} xor {xor:#x} mip {i} slice {slice} row {by} block offset {from}", t.mode);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn pitched_volume_upload_matches_each_element_and_leaves_padding_alone() {
+    for mode in [0, 5, 9, 17, 21, 24, 25, 26, 27] {
+        for e in 0..=4 {
+            for cfg in [configs()[0], configs()[6], configs()[9]] {
+                let mut t = Layout::new_3d(mode, e, cfg).unwrap();
+                t.base_xor = if cfg.pipes_log2 == 0 { 0 } else { t.block_bytes / 2 | (1 << e) };
+                let depth = t.block_d as u32 * 2 + 1;
+                let c = Chain::new_3d(t, 35, 21, depth, 1, 6);
+                let mem: Vec<u8> = (0..c.layers() * c.slice_bytes)
+                    .map(|j| ((j * 73 ^ (j >> 9) ^ (j >> 15)) % 251) as u8).collect();
+                for (i, l) in c.levels.iter().enumerate() {
+                    let old = c.detile_volume(&mem, i);
+                    let row = l.width << e;
+                    let pitch = row.next_multiple_of(256) + 32;
+                    let mut out = vec![0xFD; 19 + pitch * l.height * l.depth + 11];
+                    let mut expected = out.clone();
+                    for (n, src) in old.chunks_exact(row).enumerate() {
+                        let j = 19 + n * pitch;
+                        expected[j..j + row].copy_from_slice(src);
+                    }
+                    // SAFETY: disjoint storage for all rows, with canaries on both sides.
+                    assert!(unsafe { c.try_upload_volume(&mem, i, out.as_mut_ptr().add(19), pitch) });
+                    assert!(out == expected, "mode {mode} e{e} mip {i} {cfg:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn pitched_volume_upload_rejects_short_last_block_before_writing() {
+    let t = Layout::new_3d(21, 2, configs()[6]).unwrap();
+    let mut c = Chain::new_3d(t, 97, 45, 17, 1, 5);
+    let l = c.levels[0];
+    let (rows, cols) = c.blocks_of(0, Rect { x0: 0, y0: 0, x1: l.width, y1: l.height });
+    let end = (c.layers() - 1) * c.slice_bytes + c.block_at(0, cols.end - 1, rows.end - 1) + t.block_bytes;
+    let mem = vec![0x54; end];
+    let pitch = (l.width << 2) + 8;
+    let mut out = vec![0xFF; pitch * l.height * l.depth];
+    unsafe {
+        assert!(!c.try_upload_volume(&mem[..end - 1], 0, out.as_mut_ptr(), pitch));
+        assert!(!c.try_upload_volume(&mem, 0, out.as_mut_ptr(), (l.width << 2) - 1));
+        c.layout.base_xor = 1;
+        assert!(!c.try_upload_volume(&mem, 0, out.as_mut_ptr(), pitch));
+    }
+    assert!(out.iter().all(|&b| b == 0xFF));
+}

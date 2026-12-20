@@ -1373,6 +1373,16 @@ unsafe fn fill_hashed(
                         note(first.item, it.src, b, ok);
                         for p in &pieces[range.clone()] {
                             let (l, row) = (&s.chain.levels[p.level], p.rect.x1 * s.bpe as usize);
+                            let pitch = p.footprint.RowPitch as usize;
+                            // The planner allocates full volume levels. Keep the scalar
+                            // path for an incomplete source or unexpected dimensions.
+                            if p.rect.x0 == 0 && p.rect.y0 == 0 && p.rect.x1 == l.width && p.rect.y1 == l.height
+                                && s.bpe as usize == 1usize << s.chain.layout.elem_log2
+                                && p.footprint.Depth as usize == l.depth
+                                && s.chain.try_upload_volume(b, p.level, to.0.add(p.at as usize), pitch)
+                            {
+                                continue;
+                            }
                             let data = s.chain.detile_volume(b, p.level);
                             for (n, r) in data.chunks_exact(row).enumerate().take(l.height * l.depth) {
                                 std::ptr::copy_nonoverlapping(r.as_ptr(), to.0.add(p.at as usize + n * p.footprint.RowPitch as usize), row);
