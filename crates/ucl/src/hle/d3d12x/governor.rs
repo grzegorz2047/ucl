@@ -28,7 +28,7 @@ pub enum Level {
 impl Level {
     const ALL: [Level; 4] = [Level::Green, Level::Soft, Level::Hard, Level::Critical];
 
-    fn name(self) -> &'static str {
+    pub(super) fn name(self) -> &'static str {
         ["green", "soft", "hard", "critical"][self as usize]
     }
 
@@ -293,6 +293,9 @@ fn run(luid: windows::Win32::Foundation::LUID, thresholds: [u32; 3]) {
                 local.usage >> 20, local.budget >> 20, non_local.usage >> 20, non_local.budget >> 20
             );
             if to > was { crate::xlog_warn!("{line}") } else { crate::xlog_info!("{line}") }
+        }
+        if tracker.level != Level::Green {
+            super::memory_report::va_sweep::maybe_run_pressure_sweep(tracker.level, free);
         }
         if i == 0 {
             // (the first sample starts the minute's trend; the first line comes 5 s later)
