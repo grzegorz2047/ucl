@@ -58,6 +58,8 @@ impl Drop for Shared {
     }
 }
 
+mod join;
+
 static SHARED: Mutex<Option<HashMap<Key, Weak<Shared>>>> = Mutex::new(None);
 static LIVE_SHELLS: AtomicUsize = AtomicUsize::new(0);
 static PRIVATE_DATA_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -125,6 +127,11 @@ unsafe fn unref(obj: usize) {
 /// `key.root_signature` is 0 or a live object; `make` returns a live pipeline or an error.
 pub unsafe fn shell(key: Key, make: impl FnOnce() -> Result<usize, HRESULT>) -> Result<(*mut c_void, usize), HRESULT> {
     let found = SHARED.lock().unwrap().as_ref().and_then(|m| m.get(&key)).and_then(Weak::upgrade);
+    let (found, ticket) = if found.is_none() && join::enabled() {
+        join::probe(&key, join::LIMIT)
+    } else {
+        (found, None)
+    };
     let shared = match found {
         Some(s) => s,
         None => {
@@ -151,6 +158,9 @@ pub unsafe fn shell(key: Key, make: impl FnOnce() -> Result<usize, HRESULT>) -> 
             }
         }
     };
+    if let Some(ticket) = ticket {
+        ticket.publish(&shared);
+    }
     let pipeline = shared.pipeline;
     let p = Box::into_raw(Box::new(Shell { vtable: vtable() as *const usize, refs: AtomicU32::new(1), shared, data: Mutex::new(Vec::new()) }));
     if crate::ram_telemetry::enabled() {

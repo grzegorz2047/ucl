@@ -269,3 +269,126 @@ fn set_private_data_validation_and_per_shell_set_name() {
         release(s1); release(s2);
     }
 }
+
+fn wait_for_standin_waiters(k: &Key, waiters: usize) {
+    // Owner ticket and table each hold one reference.
+    let stop = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while join::users(k) < 2 + waiters {
+        assert!(std::time::Instant::now() < stop, "no waiting caller");
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn shared_misses_publish_the_same_pipeline_and_keep_it_alive_only_for_waiters() {
+    let (rs, pipe) = (counted(), counted());
+    let k = key(rs, 110);
+    let_go_taken();
+    let join::Claim::Owner(ticket) = join::claim(&k, join::LIMIT) else { panic!() };
+    let threads: Vec<_> = (0..5).map(|_| {
+        let k = k.clone();
+        std::thread::spawn(move || {
+            let (result, ticket) = join::probe(&k, std::time::Duration::from_secs(10));
+            assert!(ticket.is_none());
+            result.unwrap()
+        })
+    }).collect();
+    wait_for_standin_waiters(&k, threads.len());
+    let item = Arc::new(Shared { pipeline: at(pipe), root_signature: 0 });
+    let weak = Arc::downgrade(&item);
+    ticket.publish(&item);
+    drop(item);
+    assert_eq!(join::users(&k), 0);
+    let shares: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+    assert!(shares.iter().all(|s| Weak::ptr_eq(&weak, &Arc::downgrade(s))));
+    assert_eq!(weak.strong_count(), shares.len());
+    drop(shares);
+    assert!(weak.upgrade().is_none());
+    assert_eq!(let_go_taken(), vec![at(pipe)]);
+    unsafe { unref(at(pipe)) };
+    LET_GO.with(|l| l.borrow_mut().take());
+}
+
+#[test]
+fn shared_misses_do_not_wait_for_callbacks_or_mix_keys() {
+    let k = key(counted(), 111);
+    let join::Claim::Owner(first) = join::claim(&k, join::LIMIT) else { panic!() };
+    assert!(matches!(join::claim(&k, join::LIMIT), join::Claim::Independent));
+    let thread_key = k.clone();
+    std::thread::spawn(move || {
+        let k = thread_key;
+        for other in [
+            Key { kind: 1, ..k.clone() },
+            Key { device: 2, ..k.clone() },
+            Key { root_signature: 0, ..k.clone() },
+            Key { state: vec![111, 0], ..k.clone() },
+        ] {
+            assert!(matches!(join::claim(&other, join::LIMIT), join::Claim::Owner(_)));
+        }
+        assert!(matches!(join::claim(&k, std::time::Duration::ZERO), join::Claim::Independent));
+    }).join().unwrap();
+    assert_eq!(join::users(&k), 2);
+    drop(first);
+    assert_eq!(join::users(&k), 0);
+}
+
+#[test]
+fn failed_shared_maker_releases_all_waiters_and_allows_retry() {
+    let k = key(counted(), 112);
+    let join::Claim::Owner(first) = join::claim(&k, join::LIMIT) else { panic!() };
+    let other = k.clone();
+    let t = std::thread::spawn(move || {
+        matches!(join::claim(&other, std::time::Duration::from_secs(10)), join::Claim::Independent)
+    });
+    wait_for_standin_waiters(&k, 1);
+    drop(first);
+    assert!(t.join().unwrap());
+    assert!(matches!(join::claim(&k, join::LIMIT), join::Claim::Owner(_)));
+    assert_eq!(join::users(&k), 0);
+}
+
+#[test]
+fn shared_miss_rechecks_normal_cache_after_claim() {
+    let (rs, pipe) = (counted(), counted());
+    let k = key(rs, 113);
+    let_go_taken();
+    unsafe {
+        let (s, d) = shell(k.clone(), || Ok(at(pipe))).unwrap();
+        let (r, claim) = join::probe(&k, join::LIMIT);
+        let object = r.unwrap();
+        assert_eq!(object.pipeline, d);
+        claim.unwrap().publish(&object);
+        assert_eq!(release(s), 0);
+        assert_eq!(refs(rs), 2);
+        drop(object);
+        assert_eq!(refs(rs), 1);
+        assert_eq!(let_go_taken(), vec![d]);
+        unref(d);
+    }
+    LET_GO.with(|l| l.borrow_mut().take());
+}
+
+#[test]
+fn shared_maker_may_reenter_the_same_shell_and_lose_the_race() {
+    let (rs, first, second) = (counted(), counted(), counted());
+    let k = key(rs, 114);
+    let_go_taken();
+    unsafe {
+        let mut inner = None;
+        let (outer, d) = shell(k.clone(), || {
+            inner = Some(shell(k.clone(), || Ok(at(second)))?);
+            Ok(at(first))
+        }).unwrap();
+        let (other, second_d) = inner.unwrap();
+        assert_ne!(other, outer);
+        assert_eq!((second_d, d), (at(second), at(second)));
+        assert_eq!(join::users(&k), 0);
+        assert_eq!((refs(first), refs(second), refs(rs)), (0, 1, 2));
+        release(outer);
+        release(other);
+        assert_eq!(let_go_taken(), vec![d]);
+        unref(d);
+        assert_eq!(refs(rs), 1);
+    }
+    LET_GO.with(|l| l.borrow_mut().take());
+}
