@@ -23,6 +23,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::util::{HRESULT, S_OK};
 
+mod vccorlib;
+pub use vccorlib::vccorlib_fallback_exports;
+
+const E_INVALIDARG: HRESULT = 0x8007_0057_u32 as i32;
+const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
 const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;
 const E_POINTER: HRESULT = 0x8000_4003_u32 as i32;
 const E_NOTIMPL: HRESULT = 0x8000_4001_u32 as i32;
@@ -127,7 +132,7 @@ type RoGetActivationFactoryFn = unsafe extern "system" fn(
 type RoActivateInstanceFn =
     unsafe extern "system" fn(activatable_class_id: HString, instance: *mut *mut c_void) -> HRESULT;
 
-unsafe fn combase_proc(name: &str) -> Option<usize> {
+pub(super) unsafe fn combase_proc(name: &str) -> Option<usize> {
     let m = crate::resolver::system_module("combase.dll")?;
     let sym = crate::pe::ImportName::Name { hint: 0, name: name.into() };
     crate::resolver::system_proc_in(m, &sym)

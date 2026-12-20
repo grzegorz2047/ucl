@@ -49,6 +49,9 @@ pub struct HleModule {
     /// Canonical DLL name, e.g. "kernelx.dll".
     pub name: &'static str,
     pub exports: HashMap<&'static str, usize>,
+    /// Optional HLE fallbacks tried only after `fallback` system DLL lookup fails
+    /// (never searched via `Registry::find_any`).
+    pub fallback_exports: HashMap<&'static str, usize>,
     pub ordinals: HashMap<u16, &'static str>,
     /// For names we do not implement: real Windows DLLs to try, in order. `"@self"` is
     /// the DLL name the title imported (when it is not our canonical name).
@@ -60,7 +63,18 @@ pub const SELF: &str = "@self";
 
 impl HleModule {
     fn new(name: &'static str, list: Vec<(&'static str, usize)>, fallback: &'static [&'static str]) -> Self {
-        HleModule { name, exports: list.into_iter().collect(), ordinals: HashMap::new(), fallback }
+        HleModule {
+            name,
+            exports: list.into_iter().collect(),
+            fallback_exports: HashMap::new(),
+            ordinals: HashMap::new(),
+            fallback,
+        }
+    }
+
+    fn with_fallback_exports(mut self, list: Vec<(&'static str, usize)>) -> Self {
+        self.fallback_exports = list.into_iter().collect();
+        self
     }
 
     /// Kernel family: the names routed here (kernel32.dll, api-ms-win-core-*) are real
@@ -123,9 +137,12 @@ fn build(config: &Config) -> Registry {
         HleModule::new(XGAMERUNTIME, xgameruntime::exports(), &[]),
         HleModule::new(D3D12X, d3d12x::exports(), &[]),
         HleModule::new(D3D11X, d3d11x::exports(), &[]),
-        HleModule::new(VCCORLIB110, era_winrt::vccorlib110_exports(), &["vccorlib110.dll"]),
-        HleModule::new(VCCORLIB120, era_winrt::vccorlib120_exports(), &["vccorlib120.dll"]),
-        HleModule::new(VCCORLIB140, era_winrt::vccorlib140_exports(), &["vccorlib140.dll"]),
+        HleModule::new(VCCORLIB110, era_winrt::vccorlib110_exports(), &["vccorlib110.dll"])
+            .with_fallback_exports(era_winrt::vccorlib_fallback_exports()),
+        HleModule::new(VCCORLIB120, era_winrt::vccorlib120_exports(), &["vccorlib120.dll"])
+            .with_fallback_exports(era_winrt::vccorlib_fallback_exports()),
+        HleModule::new(VCCORLIB140, era_winrt::vccorlib140_exports(), &["vccorlib140.dll"])
+            .with_fallback_exports(era_winrt::vccorlib_fallback_exports()),
         HleModule::new(COMBASE, era_winrt::combase_exports(), &["combase.dll"]),
         HleModule::new(ETWPLUS, era_winrt::etwplus_exports(), &[]),
         HleModule::new(D3DCOMPILER46, vec![], &["d3dcompiler_47.dll"]),
