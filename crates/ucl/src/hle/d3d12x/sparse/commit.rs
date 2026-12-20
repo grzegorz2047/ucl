@@ -1152,7 +1152,7 @@ pub(in crate::hle::d3d12x) unsafe fn demote_texture_tiles(va: usize, bytes: usiz
     if !may_demote(bytes) {
         return 0;
     }
-    if !crate::gpu::uma::get().is_some_and(|u| u.is_sparse(va)) {
+    if !super::may_demote_at(va) {
         return 0;
     }
     let mut g = lock_in_turn(&STATE, &SUBMITS_WAITING);

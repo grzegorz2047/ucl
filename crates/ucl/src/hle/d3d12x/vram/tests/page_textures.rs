@@ -1,6 +1,50 @@
 use super::*;
 
 #[test]
+fn demote_lookup_matches_full_resolution_and_counts_queries() {
+    const VA: usize = 0x10000;
+    const SRC: usize = 0x30000;
+    for (direct, source) in [(false, false), (true, false), (false, true), (true, true)] {
+        for mirror in [None, Some(SRC)] {
+            for (physical, committed) in [(false, false), (false, true), (true, false), (true, true)] {
+                let eligible = |address| if address == VA { direct } else { source };
+                let (mut mirrors, mut pages, mut regions) = (0, 0, 0);
+                let result = resolve_placement_va(
+                    VA,
+                    eligible,
+                    || { mirrors += 1; mirror },
+                    || { pages += 1; physical },
+                    || { regions += 1; committed },
+                );
+                // Original canonical address, then the unchanged sparse guard. An
+                // unmapped view also covers VirtualQuery returning zero.
+                let canonical = if physical || committed { VA } else { mirror.unwrap_or(VA) };
+                assert_eq!(result, eligible(canonical).then_some(canonical));
+                let resolve = mirror.is_some() && (direct || source);
+                assert_eq!((mirrors, pages, regions), (1, resolve as i32, (resolve && !physical) as i32));
+            }
+        }
+    }
+}
+
+#[test]
+fn demote_lookup_rechecks_override_and_mirror_on_every_call() {
+    // Both prior decisions and a prior no-op must be forgotten at the next placement.
+    let va = 0x10000;
+    let sparse = 0x30000;
+    let plain = 0x50000;
+    let lookup = |src, physical, committed| {
+        resolve_placement_va(va, |a| a == sparse, || src, || physical, || committed)
+    };
+    assert_eq!(lookup(Some(plain), false, false), None);
+    assert_eq!(lookup(Some(sparse), false, false), Some(sparse));
+    assert_eq!(lookup(Some(sparse), true, false), None);
+    assert_eq!(lookup(Some(sparse), false, true), None);
+    assert_eq!(lookup(Some(sparse), false, false), Some(sparse));
+    assert_eq!(lookup(None, false, false), None);
+}
+
+#[test]
 fn canonical_va_aliases_unmapped_gpu_view_but_preserves_committed_override() {
     use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
     const PAGES_64K: u32 = 0x2040_0000;
