@@ -411,11 +411,6 @@ impl Base {
     }
 }
 
-struct ShaderPool {
-    map: HashMap<(u64, usize), std::sync::Weak<[u8]>>,
-    next_sweep: usize,
-}
-
 /// Lock order when nested: `DEPTH_BIAS_PSOS` -> `BASES` (`BASES` shard lock must NEVER wrap
 /// `DEPTH_BIAS_PSOS`).
 static BASES: super::sharded::Sharded<Arc<Base>> = super::sharded::Sharded::new();
@@ -428,8 +423,6 @@ static DYNAMIC_BIAS_PSOS: super::sharded::Sharded<DepthBias> = super::sharded::S
 static STREAM_NONZERO_STATIC_BIAS: AtomicBool = AtomicBool::new(false);
 /// Diagnostic counter of native `RSSetDepthBias` emissions targeting a stream/mesh PSO.
 static STREAM_DYN_BIAS_APPLIED: AtomicU64 = AtomicU64::new(0);
-/// Deduplicated shader bytecode pool shared across tracked `Base` graphics PSOs.
-static BASE_SHADERS: Mutex<Option<ShaderPool>> = Mutex::new(None);
 /// Cached derived PSOs for `RSSetDepthBiasX`: (base PSO, override) → owned derived PSO.
 /// Released when the base PSO is released in `forget_base`.
 /// Lock order: acquire `DEPTH_BIAS_PSOS` before checking `BASES` (never vice-versa).
@@ -443,34 +436,6 @@ fn rd64(d: &[u8], o: usize) -> u64 {
     u64::from_le_bytes(d[o..o + 8].try_into().unwrap())
 }
 
-/// Intern `bytes` into `BASE_SHADERS` by `(fnv64, len)`, avoiding duplicate copies across PSOs.
-fn intern_shader_blob(bytes: &[u8]) -> Arc<[u8]> {
-    let key = (crate::gpu::shader::fnv64(bytes), bytes.len());
-    let candidate = {
-        let g = BASE_SHADERS.lock().unwrap();
-        g.as_ref().and_then(|p| p.map.get(&key)).and_then(std::sync::Weak::upgrade)
-    };
-    if let Some(existing) = candidate {
-        if &*existing == bytes {
-            return existing;
-        }
-    }
-    let arc: Arc<[u8]> = Arc::from(bytes);
-    let mut g = BASE_SHADERS.lock().unwrap();
-    let pool = g.get_or_insert_with(|| ShaderPool { map: HashMap::new(), next_sweep: 8192 });
-    if let Some(existing) = pool.map.get(&key).and_then(std::sync::Weak::upgrade) {
-        if &*existing == bytes {
-            return existing;
-        }
-    }
-    if pool.map.len() >= pool.next_sweep {
-        pool.map.retain(|_, w| w.strong_count() > 0);
-        pool.next_sweep = (pool.map.len().saturating_mul(2)).max(8192);
-    }
-    pool.map.insert(key, Arc::downgrade(&arc));
-    arc
-}
-
 /// Intern each non-empty stage's shader bytecode; None when one is not readable.
 unsafe fn stage_blobs(d: &[u8; GFX_DESC]) -> Option<[Option<Arc<[u8]>>; 5]> {
     let mut blobs: [Option<Arc<[u8]>>; 5] = Default::default();
@@ -480,7 +445,7 @@ unsafe fn stage_blobs(d: &[u8; GFX_DESC]) -> Option<[Option<Arc<[u8]>>; 5]> {
             if !crate::gpu::shader::readable(p, n) {
                 return None;
             }
-            blobs[k] = Some(intern_shader_blob(std::slice::from_raw_parts(p as *const u8, n)));
+            blobs[k] = Some(real::shader_blob_for_base(std::slice::from_raw_parts(p as *const u8, n)));
         }
     }
     Some(blobs)

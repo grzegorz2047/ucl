@@ -45,6 +45,49 @@ fn shader_blob_interner_deduplicates_identical_blobs_and_releases_when_dropped()
 }
 
 #[test]
+fn expired_shader_reclaim_keeps_live_collisions_and_is_idempotent() {
+    let a: Arc<[u8]> = Arc::from([1u8; 8]);
+    let b: Arc<[u8]> = Arc::from([2u8; 8]);
+    let c: Arc<[u8]> = Arc::from([3u8; 4]);
+    let mut map = ShaderBlobMap::new();
+    map.insert((1, 8), vec![Arc::downgrade(&a), Arc::downgrade(&b)]);
+    map.insert((2, 4), vec![Arc::downgrade(&c)]);
+    let shard = Mutex::new(Some(map));
+    drop(a);
+    drop(c);
+    let mut retired = ShaderBlobBucket::with_capacity(2);
+    assert_eq!(take_expired(&shard, &mut retired), (2, 12));
+    assert!(retired.iter().all(|w| w.upgrade().is_none()));
+    retired.clear();
+    assert_eq!(take_expired(&shard, &mut retired), (0, 0));
+    let g = shard.lock().unwrap();
+    let map = g.as_ref().unwrap();
+    assert_eq!(map.len(), 1);
+    let bucket = &map[&(1, 8)];
+    assert_eq!(bucket.len(), 1);
+    assert!(Arc::ptr_eq(&bucket[0].upgrade().unwrap(), &b));
+}
+
+#[test]
+fn expired_shader_reclaim_skips_busy_shards_and_bounds_retirement() {
+    let mut retired = ShaderBlobBucket::with_capacity(1);
+    let limit = retired.capacity();
+    let mut map = ShaderBlobMap::new();
+    for k in 0..=limit {
+        let arc: Arc<[u8]> = Arc::from([0u8; 64]);
+        map.insert((k as u64, 64), vec![Arc::downgrade(&arc)]);
+    }
+    let shard = Mutex::new(Some(map));
+    let guard = shard.lock().unwrap();
+    assert_eq!(take_expired(&shard, &mut retired), (0, 0));
+    drop(guard);
+    assert_eq!(take_expired(&shard, &mut retired), (limit, limit * 64));
+    retired.clear();
+    assert_eq!(take_expired(&shard, &mut retired), (1, 64));
+    assert!(shard.lock().unwrap().as_ref().unwrap().is_empty());
+}
+
+#[test]
 fn semantic_name_interner_shares_static_cstr() {
     let a = std::ffi::CString::new("TEXCOORD").unwrap();
     let b = std::ffi::CString::new("TEXCOORD").unwrap();
@@ -308,4 +351,80 @@ fn own_stream_rejects_null_nonzero_shader_and_unaligned_tail() {
     sample_desc[4..8].copy_from_slice(&1u32.to_le_bytes());
     assert!(try_raw(&sample_desc[..12]).is_none());
     assert!(try_raw(&sample_desc[..16]).is_some());
+}
+
+#[test]
+fn shared_shader_blob_worker_retains_graphics_after_base_release() {
+    let mut guest = b"DXBC/worker-retains-graphics/\x00\xfe".to_vec();
+    let expected = guest.clone();
+    let base = super::super::shader_blob_for_base(&expected);
+    let weak = Arc::downgrade(&base);
+    let mut d = D3D12_GRAPHICS_PIPELINE_STATE_DESC::default();
+    d.VS = bytecode(&guest);
+    let owned = unsafe { own_graphics(std::ptr::addr_of!(d).cast()).unwrap() };
+    assert_eq!(owned.shader_blobs().len(), 1);
+    assert!(Arc::ptr_eq(&owned.shader_blobs()[0], &base));
+    drop(base);
+    guest.fill(0);
+    drop(guest);
+    let OwnedDesc::Graphics(desc, ..) = &owned else { unreachable!() };
+    assert_eq!(desc.VS.pShaderBytecode, owned.shader_blobs()[0].as_ptr().cast());
+    assert_eq!(unsafe { shader_bytes(&desc.VS) }, Some(expected.as_slice()));
+    drop(owned);
+    assert!(weak.upgrade().is_none());
+    let next = super::super::shader_blob_for_base(&expected);
+    assert!(!std::sync::Weak::ptr_eq(&weak, &Arc::downgrade(&next)));
+    assert_eq!(&*next, expected.as_slice());
+}
+
+#[test]
+fn shared_shader_blob_collision_and_sweep_preserve_live_bytes() {
+    // Exercise the real per-shard operation without mutating unrelated test threads' entries.
+    let mut map = HashMap::new();
+    let key = (17, 7);
+    let a = intern_shader_in(&mut map, key, b"abc\0def");
+    let b = intern_shader_in(&mut map, key, b"abc\0deg");
+    assert!(!Arc::ptr_eq(&a, &b));
+    assert!(Arc::ptr_eq(&a, &intern_shader_in(&mut map, key, b"abc\0def")));
+    assert!(Arc::ptr_eq(&b, &intern_shader_in(&mut map, key, b"abc\0deg")));
+    let gone = Arc::downgrade(&a);
+    drop(a);
+    assert!(gone.upgrade().is_none());
+    // Simulate churn within one shard, ending at the existing sweep threshold.
+    for i in 1..128 {
+        let k = (key.0 + i * SHADER_BLOB_SHARDS as u64, key.1);
+        drop(intern_shader_in(&mut map, k, b"expired"));
+    }
+    assert_eq!(map.len(), 128);
+    let other = intern_shader_in(&mut map, (key.0, 3), b"abc");
+    assert_eq!(map.len(), 2);
+    assert_eq!(map[&key].len(), 1);
+    assert!(Arc::ptr_eq(&b, &map[&key][0].upgrade().unwrap()));
+    assert_eq!(&*other, b"abc");
+    let replacement = intern_shader_in(&mut map, key, b"abc\0def");
+    assert_eq!(&*replacement, b"abc\0def");
+    assert_eq!(&*b, b"abc\0deg");
+    assert_eq!(map[&key].len(), 2);
+}
+
+#[test]
+fn shared_shader_blob_concurrent_base_and_worker_share_one_allocation() {
+    let gate = std::sync::Barrier::new(8);
+    let copies = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..8).map(|i| {
+            let gate = &gate;
+            scope.spawn(move || {
+                let input = vec![0x75u8; 65539];
+                gate.wait();
+                if i % 2 == 0 { super::super::shader_blob_for_base(&input) } else { intern_shader_blob(&input) }
+            })
+        }).collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect::<Vec<_>>()
+    });
+    let weak = Arc::downgrade(&copies[0]);
+    assert!(copies.iter().all(|b| Arc::ptr_eq(b, &copies[0])));
+    assert_eq!(copies[0].len(), 65539);
+    assert!(copies[0].iter().all(|&b| b == 0x75));
+    drop(copies);
+    assert!(weak.upgrade().is_none());
 }

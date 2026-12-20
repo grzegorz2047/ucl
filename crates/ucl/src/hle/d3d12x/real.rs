@@ -3711,6 +3711,13 @@ mod owned_desc;
 use owned_desc::*;
 pub(crate) use owned_desc::{shader_key, shader_key_of_hash, shader_set_key, shaders_key};
 
+/// A tracked graphics base and its asynchronous build can own the same stage
+/// independently. The shared lookup stores only weak references. Its sweep
+/// can release dead inline allocations after the final strong owner goes away.
+pub(super) fn shader_blob_for_base(bytes: &[u8]) -> Arc<[u8]> {
+    owned_desc::intern_shader_blob(bytes)
+}
+
 mod background_builds;
 use background_builds::*;
 

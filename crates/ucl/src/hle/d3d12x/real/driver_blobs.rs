@@ -282,8 +282,15 @@ fn skip_disk_admission(wine: bool, total: Option<u64>, pressure: bool) -> bool {
 
 /// Poll from the existing two-second PSO worker, never from a draw or a RAM report.
 pub(in crate::hle::d3d12x) fn reclaim_idle_driver_blobs() {
-    if !driver_blob_reclaim_enabled() { return; }
+    static EXPIRED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let sweep = *EXPIRED.get_or_init(|| std::env::var("UCL_RECLAIM_EXPIRED_SHADERS").as_deref() == Ok("1"));
+    let reclaim = driver_blob_reclaim_enabled();
+    if !sweep && !reclaim { return; }
     let pressure = driver_blob_pressure();
+    if sweep && pressure {
+        super::owned_desc::reclaim_expired_shader_blobs();
+    }
+    if !reclaim { return; }
     let now = crate::ram_telemetry::now_ms();
     let compute = COMPUTE_BLOBS.reclaim_persisted(now, pressure);
     let graphics = GRAPHICS_BLOBS.reclaim_persisted(now, pressure);

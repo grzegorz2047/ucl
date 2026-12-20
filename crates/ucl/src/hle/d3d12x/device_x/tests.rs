@@ -1002,3 +1002,41 @@ fn commit_depth_bias_pso_rejects_forgotten_base_without_leaking_entry() {
         );
     }
 }
+
+#[test]
+fn shared_shader_blob_base_owns_bytes_after_title_and_worker_release() {
+    // Capture the same stage from two independent source buffers.
+    let mut guest = b"DXBC/base-and-worker/\x00\x01\xff".to_vec();
+    let worker_input = guest.clone();
+    let worker = real::shader_blob_for_base(&worker_input);
+    let weak = Arc::downgrade(&worker);
+    let mut raw = GfxDesc([0u8; GFX_DESC]);
+    for o in [STAGES[0], STAGES[1]] {
+        raw.0[o..o + 8].copy_from_slice(&(guest.as_ptr() as u64).to_le_bytes());
+        raw.0[o + 8..o + 16].copy_from_slice(&(guest.len() as u64).to_le_bytes());
+    }
+    let mut tag = 0u8;
+    let handle = std::ptr::addr_of_mut!(tag).cast::<c_void>();
+    unsafe { note_base(handle, raw.0.as_ptr().cast(), false) };
+    let base = BASES.get(handle as usize).expect("tracked base");
+    forget_base(handle as usize);
+    assert!(!BASES.contains(handle as usize));
+    for blob in &base.shader_blobs[..2] {
+        assert!(Arc::ptr_eq(blob.as_ref().unwrap(), &worker));
+    }
+    assert!(base.shader_blobs[2..].iter().all(Option::is_none));
+    guest.fill(0x33);
+    drop(guest);
+    drop(worker);
+    assert!(weak.upgrade().is_some());
+    let derived = base.desc_with_owned_shaders();
+    for o in [STAGES[0], STAGES[1]] {
+        let p = rd64(&derived.0, o) as *const u8;
+        let n = rd64(&derived.0, o + 8) as usize;
+        assert_eq!(p, weak.as_ptr() as *const u8);
+        assert_eq!(n, worker_input.len());
+        assert_eq!(unsafe { std::slice::from_raw_parts(p, n) }, worker_input.as_slice());
+    }
+    drop(base);
+    assert!(weak.upgrade().is_none());
+}
