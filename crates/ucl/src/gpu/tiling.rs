@@ -227,6 +227,7 @@ impl Layout {
 
     /// How many elements of a row lie together in memory, at any multiple of that many: up to 16
     /// bytes of them.
+    #[cfg(test)]
     fn run(&self) -> usize {
         let e = 1u32 << self.elem_log2;
         let mut run = 16 / e as usize;
@@ -243,6 +244,13 @@ impl Layout {
             run /= 2;
         }
         run
+    }
+
+    /// The layout already checked the address tables. Apply this image's
+    /// swizzle and the 16-byte maximum of copy_runs at upload time.
+    #[inline]
+    fn upload_run(&self) -> usize {
+        self.effective_run().min(16usize >> self.elem_log2)
     }
 
     /// surface `w` × `h` elements: (blocks per row, blocks per column)
@@ -713,6 +721,49 @@ impl Chain {
         out
     }
 
+    /// Detile a complete volume level straight into a pitched upload footprint.
+    /// A short source or invalid layout falls back to the zero-filling scalar path
+    /// without touching the destination.
+    ///
+    /// # Safety
+    /// For a chain from new_3d, dst must have l.depth * l.height rows of pitch
+    /// bytes, disjoint from mem. Only the texels of each row are written.
+    pub(crate) unsafe fn try_upload_volume(&self, mem: &[u8], i: usize, dst: *mut u8, pitch: usize) -> bool {
+        let t = &self.layout;
+        let l = &self.levels[i];
+        let elem = 1usize << t.elem_log2;
+        if l.width == 0 || l.height == 0 || l.depth == 0 || l.width > pitch / elem
+            || t.base_xor >= t.block_bytes || t.base_xor & (elem - 1) != 0
+        {
+            return false;
+        }
+        let rect = Rect { x0: 0, y0: 0, x1: l.width, y1: l.height };
+        let (rows, cols) = self.blocks_of(i, rect);
+        let Some(row_bytes) = cols.len().checked_mul(t.block_bytes) else { return false };
+        let Some(slice_pitch) = pitch.checked_mul(l.height) else { return false };
+        let Some(total) = slice_pitch.checked_mul(l.depth) else { return false };
+        if total > isize::MAX as usize || rows.is_empty() || cols.is_empty() {
+            return false;
+        }
+        let last = self.block_at(i, cols.start, rows.end - 1);
+        let Some(end) = last.checked_add(row_bytes) else { return false };
+        let Some(layer) = ((l.depth - 1) / t.block_d).checked_mul(self.slice_bytes) else { return false };
+        if end > self.slice_bytes || layer > mem.len() || end > mem.len() - layer {
+            return false;
+        }
+        for z in 0..l.depth {
+            // The layer chooses the memory slice. The full z still selects the
+            // within-block and high-coordinate XORs, including in the mip tail.
+            let layer_at = (z / t.block_d) * self.slice_bytes;
+            let to = dst.add(z * slice_pitch);
+            for by in rows.clone() {
+                let at = layer_at + self.block_at(i, cols.start, by);
+                self.detile_blocks(&mem[at..at + row_bytes], i, z, by, cols.clone(), rect, to, pitch);
+            }
+        }
+        true
+    }
+
     /// depth slices of linear rows of level `i` → their places in a 3D texture (`dst`)
     pub fn tile_volume(&self, dst: &mut [u8], i: usize, linear: &[u8]) {
         let l = self.levels[i];
@@ -924,7 +975,7 @@ impl Chain {
         let e = t.elem_log2;
         let hi = |tab: &[u32], c: usize| tab[c % tab.len()];
         let z = t.oz[slice % t.block_d] ^ hi(&t.hz, slice / t.block_d);
-        let run = t.run();
+        let run = t.upload_run();
         for (n, bx) in blocks.enumerate() {
             let (from, to) = (x0.max(bx * t.block_w), x1.min((bx + 1) * t.block_w));
             if from >= to {
@@ -936,6 +987,29 @@ impl Chain {
             let (a, b) = (from - bx * t.block_w, to - bx * t.block_w);
             let (ra, rb) = (a.next_multiple_of(run), b / run * run);
             let columns = &t.ox[..t.block_w];
+            // Complete horizontal runs are the common case for whole blocks.
+            // Select a copy width once per block and reuse the column walk.
+            if a == ra && b == rb && y0 < y1 {
+                let ys = &t.oy[y0 - by * t.block_h..y1 - by * t.block_h];
+                let to = dst.add((y0 - l.origin.1 - r.y0) * pitch + ((from - x0) << e));
+                let groups = columns[a..b].chunks_exact(run);
+                macro_rules! rows {
+                    ($bytes:literal) => {
+                        for (dy, &y) in ys.iter().enumerate() {
+                            let runs = groups.clone().map(|g| &g[0]);
+                            copy_runs::<$bytes>(block, runs, y ^ fixed, to.add(dy * pitch));
+                        }
+                    };
+                }
+                match run << e {
+                    16 => rows!(16),
+                    8 => rows!(8),
+                    4 => rows!(4),
+                    2 => rows!(2),
+                    _ => rows!(1),
+                }
+                continue;
+            }
             for y in y0..y1 {
                 let at = t.oy[y - by * t.block_h] ^ fixed;
                 let row = dst.add((y - l.origin.1 - r.y0) * pitch + ((from - x0) << e));
