@@ -16,6 +16,7 @@ use crate::pe::{self, Layout, OwnedExports, Pe};
 use crate::resolver;
 
 static CACHE_DIR: OnceLock<PathBuf> = OnceLock::new();
+static PATCHES: OnceLock<Vec<crate::config::BytePatch>> = OnceLock::new();
 /// Serialises loads so that two threads calling LoadLibrary on the same game DLL do not
 /// map it twice. Re-entrant loads (import resolution mapping dependencies) happen on the
 /// same thread, so a re-entrant flag is used instead of holding the mutex across them.
@@ -28,6 +29,110 @@ static READY: AtomicBool = AtomicBool::new(false);
 
 pub fn set_cache_dir(p: PathBuf) {
     let _ = CACHE_DIR.set(p);
+}
+
+/// Register per-title `[[patches]]` to verify and apply as PE modules are mapped.
+pub fn set_patches(patches: Vec<crate::config::BytePatch>) {
+    let _ = PATCHES.set(patches);
+}
+
+/// Verify `expect` and apply matching `BytePatch` entries onto an already-mapped PE image,
+/// preserving section memory protection and flushing the instruction cache.
+/// Returns `(applied, skipped)`.
+pub(crate) unsafe fn apply_patches_to_image(
+    base: usize,
+    size: usize,
+    module_name: &str,
+    is_dll: bool,
+    patches: &[crate::config::BytePatch],
+) -> (usize, usize) {
+    let (mut applied, mut skipped) = (0usize, 0usize);
+    for p in patches {
+        if !p.enabled {
+            continue;
+        }
+        let target_mod = p.module.trim();
+        let matches_target = if target_mod.is_empty() {
+            !is_dll
+        } else {
+            target_mod.eq_ignore_ascii_case(module_name)
+        };
+        if !matches_target {
+            continue;
+        }
+        let Some(rva) = crate::config::parse_rva(&p.rva) else {
+            crate::xlog_warn!("patch: skipped '{}' @ {} (invalid rva '{}')", p.name, module_name, p.rva);
+            skipped += 1;
+            continue;
+        };
+        let (Some(expect), Some(replace)) =
+            (crate::config::parse_hex_bytes(&p.expect), crate::config::parse_hex_bytes(&p.replace))
+        else {
+            crate::xlog_warn!("patch: skipped '{}' @ {}+{:#x} (invalid hex bytes)", p.name, module_name, rva);
+            skipped += 1;
+            continue;
+        };
+        if expect.len() != replace.len() {
+            crate::xlog_warn!(
+                "patch: skipped '{}' @ {}+{:#x} (length mismatch: expect {} B vs replace {} B)",
+                p.name,
+                module_name,
+                rva,
+                expect.len(),
+                replace.len(),
+            );
+            skipped += 1;
+            continue;
+        }
+        let len = expect.len();
+        if rva.checked_add(len).is_none_or(|end| end > size) {
+            crate::xlog_warn!(
+                "patch: skipped '{}' @ {}+{:#x} (out of image bounds, len={} B, image={:#x})",
+                p.name,
+                module_name,
+                rva,
+                len,
+                size,
+            );
+            skipped += 1;
+            continue;
+        }
+        let target = (base + rva) as *mut u8;
+        let current = std::slice::from_raw_parts(target as *const u8, len);
+        if current != expect.as_slice() {
+            crate::xlog_warn!(
+                "patch: skipped '{}' @ {}+{:#x} (expect mismatch, len={} B)",
+                p.name,
+                module_name,
+                rva,
+                len,
+            );
+            skipped += 1;
+            continue;
+        }
+        let mut old = 0u32;
+        if VirtualProtect(target as *const c_void, len, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+            crate::xlog_warn!(
+                "patch: skipped '{}' @ {}+{:#x} (VirtualProtect RWX failed)",
+                p.name,
+                module_name,
+                rva,
+            );
+            skipped += 1;
+            continue;
+        }
+        std::ptr::copy_nonoverlapping(replace.as_ptr(), target, len);
+        let mut tmp = 0u32;
+        let _ = VirtualProtect(target as *const c_void, len, old, &mut tmp);
+        windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache(
+            windows_sys::Win32::System::Threading::GetCurrentProcess(),
+            target as *const c_void,
+            len,
+        );
+        crate::xlog_info!("patch: applied '{}' @ {}+{:#x} ({} B)", p.name, module_name, rva, len);
+        applied += 1;
+    }
+    (applied, skipped)
 }
 
 fn cache_dir() -> PathBuf {
@@ -302,6 +407,10 @@ fn map_image_ex(path: &Path, is_main: bool) -> Result<Arc<MappedModule>, String>
         if !crate::eh::cpu_has_clzero() {
             unsafe { crate::eh::patch_clzero_loops(base + s.va as usize, len, &name) };
         }
+    }
+    // 10. optional user/config byte patches (verified against `expect` before writing)
+    if let Some(patches) = PATCHES.get() {
+        unsafe { apply_patches_to_image(base, size, &name, module.is_dll, patches) };
     }
     Ok(module)
 }

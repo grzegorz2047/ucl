@@ -202,3 +202,46 @@ fn config_env_allowlist_and_host_precedence() {
         ]
     );
 }
+
+#[test]
+fn patch_helpers_parse_rva_hex_bytes_toml_and_command_line() {
+    assert_eq!(parse_rva("0x1234"), Some(0x1234));
+    assert_eq!(parse_rva(" 0X1_0000 "), Some(0x1_0000));
+    assert_eq!(parse_rva("4096"), Some(4096));
+    assert_eq!(parse_rva("0x"), None);
+    assert_eq!(parse_rva("nope"), None);
+
+    assert_eq!(parse_hex_bytes("90 90 0xC3"), Some(vec![0x90, 0x90, 0xC3]));
+    assert_eq!(parse_hex_bytes("AABB_CCDD"), Some(vec![0xAA, 0xBB, 0xCC, 0xDD]));
+    assert_eq!(parse_hex_bytes("0x1, 0x2"), None); // odd nibble length
+    assert_eq!(parse_hex_bytes("   "), None);
+    assert_eq!(parse_hex_bytes("ZZ"), None);
+
+    let default_toml = toml::to_string_pretty(&Config::default()).unwrap();
+    assert!(!default_toml.contains("patches"), "empty patches should be omitted:\n{default_toml}");
+    assert!(!default_toml.contains("args ="), "empty args should be omitted:\n{default_toml}");
+
+    let pf: PatchFile = toml::from_str(
+        "args = [\"-lowmem\", \"--preset=perf\"]\n\
+         [[patches]]\n\
+         name = \"Sample patch\"\n\
+         rva = \"0x1000\"\n\
+         expect = \"AA BB\"\n\
+         replace = \"CC DD\"\n",
+    )
+    .unwrap();
+    assert_eq!(pf.args, vec!["-lowmem", "--preset=perf"]);
+    assert_eq!(pf.patches.len(), 1);
+    assert!(pf.patches[0].enabled);
+    assert!(pf.patches[0].module.is_empty());
+
+    let cmd = format_command_line(
+        Path::new(r"G:\app.exe"),
+        &["-flag".into(), " ".into(), "two words".into(), "a\"b".into()],
+    );
+    assert_eq!(cmd, r#""G:\app.exe" -flag "two words" "a\"b""#);
+
+    let missing = std::env::temp_dir().join(format!("ucl_missing_patches_{}.toml", std::process::id()));
+    let _ = std::fs::remove_file(&missing);
+    assert_eq!(load_patch_file(&missing).unwrap(), PatchFile::default());
+}
