@@ -9556,7 +9556,10 @@ pub unsafe extern "system" fn DXGIXPresentArray(
     }
     // A blocked blit or Present still owns this frame, even when no more
     // software lists arrive. Count concurrent callers across swap chains.
-    PRESENTS_IN_FLIGHT.fetch_add(1, Ordering::Relaxed);
+    // If another caller acquires a sequence number as we enter, leave
+    // notification delivery to the ticker.
+    let prior = PRESENT_SEQUENCE.load(Ordering::Relaxed);
+    let first = PRESENTS_IN_FLIGHT.fetch_add(1, Ordering::Relaxed) == 0;
     let c = PRESENT_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     if c < 5 {
         crate::xlog_info!(
@@ -9572,6 +9575,7 @@ pub unsafe extern "system" fn DXGIXPresentArray(
             STAT_UNMAP.load(Ordering::Relaxed),
         );
     }
+    let mut presented = false;
     for i in 0..num_swap_chains as usize {
         let sc_wrap = *pp_swap_chains.add(i);
         if i == 0 && d3d11_diag_enabled() {
@@ -9612,6 +9616,7 @@ pub unsafe extern "system" fn DXGIXPresentArray(
                 std::mem::transmute(pc_slot(sc, 8));
             // Never pass Xbox-only DXGIX_PRESENTARRAY flags or out-of-range sync intervals to PC DXGI.
             let hr = present(sc, sync_interval.min(1), 0);
+            presented = hr == S_OK;
             if hr as u32 == 0x887A_0005 {
                 let dev_wrap = LAST_DEV_WRAPPER.load(Ordering::Acquire) as *mut c_void;
                 log_device_removed_reason(unwrap_pc_device(dev_wrap), "DXGIXPresentArray");
@@ -9646,7 +9651,12 @@ pub unsafe extern "system" fn DXGIXPresentArray(
             }
         }
     }
-    PRESENTS_IN_FLIGHT.fetch_sub(1, Ordering::Relaxed);
+    let last = PRESENTS_IN_FLIGHT.fetch_sub(1, Ordering::Relaxed) == 1;
+    if first && last && presented && prior == c && num_swap_chains == 1 && sync_interval == 1 && is_abi_v2()
+        && VLINE_THREAD_STARTED.load(Ordering::Acquire)
+    {
+        signal_deferred_vline(c);
+    }
     S_OK
 }
 
@@ -9666,15 +9676,51 @@ static PRESENT_SEQUENCE: AtomicU32 = AtomicU32::new(0);
 static VLINE_EVENTS: std::sync::Mutex<Vec<VLineEvent>> = std::sync::Mutex::new(Vec::new());
 static VLINE_THREAD_STARTED: AtomicBool = AtomicBool::new(false);
 
-#[derive(Default)]
+const VLINE_PERIOD: std::time::Duration = std::time::Duration::from_nanos(16_666_667);
+
+#[derive(Clone, Copy, Default)]
 struct VLineClock {
     frame: Option<u32>,
     work: u64,
     idle: u8,
     skipped: u8,
+    last_signal: Option<std::time::Instant>,
+    signalled_on_present: bool,
 }
 
 impl VLineClock {
+    fn tick(&mut self, frame: u32, work: u64, presenting: bool, now: std::time::Instant) -> bool {
+        // A delayed wake can be close to the next tick. Still account for
+        // new work on the same frame, but don't consume a new frame's wake.
+        let early = self.signalled_on_present
+            && self.last_signal.is_some_and(|last| now.duration_since(last) < VLINE_PERIOD);
+        if early && self.frame != Some(frame) {
+            return false;
+        }
+        if !self.due(frame, work, presenting) || early {
+            return false;
+        }
+        self.signalled_on_present = false;
+        self.last_signal = Some(now);
+        true
+    }
+
+    fn complete(&mut self, previous: u32, work: u64, now: std::time::Instant) -> bool {
+        // Only release a tick withheld during the just-finished frame.
+        // Waiting for the next periodic tick adds up to a refresh of latency.
+        if self.skipped == 0 || self.frame != Some(previous)
+            || !self.last_signal.is_some_and(|last| now.duration_since(last) >= VLINE_PERIOD)
+        {
+            return false;
+        }
+        if !self.due(previous.wrapping_add(1), work, false) {
+            return false;
+        }
+        self.signalled_on_present = true;
+        self.last_signal = Some(now);
+        true
+    }
+
     // At the primary frame boundary a second wake during the same software
     // submission can advance the producer past an unfinished particle list.
     // Coalesce during submission and presentation. If the title waits for
@@ -9708,6 +9754,38 @@ struct VLineEvent {
     clock: VLineClock,
 }
 
+impl VLineEvent {
+    fn signal_if(&mut self, due: impl FnOnce(&mut VLineClock) -> bool) -> bool {
+        use windows_sys::Win32::Foundation::{GetLastError, ERROR_INVALID_HANDLE};
+        use windows_sys::Win32::System::Threading::SetEvent;
+        let before = self.clock;
+        if !due(&mut self.clock) {
+            return true;
+        }
+        // An unsuccessful SetEvent must not consume a pending notification.
+        if unsafe { SetEvent(self.handle as *mut c_void) } == 0 {
+            self.clock = before;
+            return unsafe { GetLastError() != ERROR_INVALID_HANDLE };
+        }
+        self.clock.last_signal = Some(std::time::Instant::now());
+        true
+    }
+}
+
+fn signal_deferred_vline(previous: u32) {
+    let mut events = VLINE_EVENTS.lock().unwrap();
+    if PRESENTS_IN_FLIGHT.load(Ordering::Relaxed) != 0
+        || PRESENT_SEQUENCE.load(Ordering::Relaxed) != previous.wrapping_add(1)
+    {
+        return;
+    }
+    let work = VLINE_SUBMISSIONS.load(Ordering::Relaxed);
+    events.retain_mut(|e| {
+        e.counter != 0 || e.line != 0
+            || e.signal_if(|clock| clock.complete(previous, work, std::time::Instant::now()))
+    });
+}
+
 fn ensure_vline_ticker_started() {
     if VLINE_THREAD_STARTED.swap(true, Ordering::AcqRel) {
         return;
@@ -9715,10 +9793,8 @@ fn ensure_vline_ticker_started() {
     let started = std::thread::Builder::new()
         .name("ucl-d3d11x-vline".into())
         .spawn(|| {
-            use windows_sys::Win32::Foundation::{GetLastError, ERROR_INVALID_HANDLE};
-            use windows_sys::Win32::System::Threading::SetEvent;
-            use std::time::{Duration, Instant};
-            let period = Duration::from_nanos(16_666_667);
+            use std::time::Instant;
+            let period = VLINE_PERIOD;
             let mut next = Instant::now() + period;
             loop {
                 std::thread::sleep(next.saturating_duration_since(Instant::now()));
@@ -9726,17 +9802,15 @@ fn ensure_vline_ticker_started() {
                 let now = Instant::now();
                 if next <= now { next = now + period; }
 
+                // Read the sequence under the same lock as completion and
+                // unregister so a late tick cannot replay an older frame.
+                let mut events = VLINE_EVENTS.lock().unwrap();
                 let frame = PRESENT_SEQUENCE.load(Ordering::Relaxed);
                 let work = VLINE_SUBMISSIONS.load(Ordering::Relaxed);
                 let presenting = PRESENTS_IN_FLIGHT.load(Ordering::Relaxed) != 0;
-                // Keep unregister and SetEvent ordered even if Windows reuses a handle.
-                VLINE_EVENTS.lock().unwrap().retain_mut(|e| {
-                    if is_abi_v2() && e.counter == 0 && e.line == 0
-                        && !e.clock.due(frame, work, presenting)
-                    {
-                        return true;
-                    }
-                    unsafe { SetEvent(e.handle as *mut c_void) != 0 || GetLastError() != ERROR_INVALID_HANDLE }
+                events.retain_mut(|e| {
+                    let primary = is_abi_v2() && e.counter == 0 && e.line == 0;
+                    e.signal_if(|clock| !primary || clock.tick(frame, work, presenting, Instant::now()))
                 });
             }
         });
@@ -11189,6 +11263,45 @@ mod tests {
             child_release(hdr_rtv);
             child_release(real_rtv);
         }
+    }
+
+    #[test]
+    fn primary_vline_completes_only_a_withheld_tick_once_per_refresh() {
+        let start = std::time::Instant::now();
+        let boundary = start + VLINE_PERIOD;
+        let early = boundary - std::time::Duration::from_nanos(1);
+        let mut clock = VLineClock::default();
+        assert!(clock.tick(9, 0, false, start));
+        assert!(!clock.complete(9, 0, boundary)); // nothing was withheld
+        assert!(!clock.tick(9, 1, false, early));
+        assert!(!clock.complete(9, 1, early));
+        assert!(!clock.complete(10, 1, boundary)); // not the frame that missed the tick
+        assert!(clock.complete(9, 1, boundary));
+        assert!(!clock.complete(9, 1, boundary));
+        assert!(!clock.tick(10, 1, false, boundary));
+        assert!(!clock.tick(11, 1, false, boundary + VLINE_PERIOD / 2));
+        assert!(clock.tick(11, 1, false, boundary + VLINE_PERIOD));
+    }
+
+    #[test]
+    fn primary_vline_tick_during_present_supersedes_completion() {
+        let mut clock = VLineClock::default();
+        let start = std::time::Instant::now();
+        assert!(clock.tick(7, 0, false, start));
+        assert!(!clock.tick(7, 1, false, start + VLINE_PERIOD));
+        assert!(clock.tick(8, 1, true, start + VLINE_PERIOD * 2));
+        assert!(!clock.complete(7, 1, start + VLINE_PERIOD * 3));
+        assert!(!clock.tick(8, 2, false, start + VLINE_PERIOD * 3));
+        assert!(clock.complete(8, 2, start + VLINE_PERIOD * 3));
+        // Work after the delayed wake can itself miss the next tick.
+        assert!(!clock.tick(9, 3, false, start + VLINE_PERIOD * 3 + VLINE_PERIOD / 2));
+        assert!(clock.complete(9, 3, start + VLINE_PERIOD * 4));
+        for n in 1..=7 {
+            assert!(!clock.tick(10, 3, true, start + VLINE_PERIOD * (4 + n)));
+        }
+        assert!(clock.tick(10, 3, true, start + VLINE_PERIOD * 12));
+        assert!(!clock.tick(10, 3, false, start + VLINE_PERIOD * 13));
+        assert!(clock.tick(10, 3, false, start + VLINE_PERIOD * 14));
     }
 
     #[test]
