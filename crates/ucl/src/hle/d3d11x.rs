@@ -2287,7 +2287,33 @@ unsafe fn upload_and_bind_dynamic_cb_imm(imm_ctx: *mut c_void, stage: usize, slo
     }
 }
 
+// cb_shadow keeps the logical source for remaps. Track the physical PC
+// bindings separately and only within one top-level software command list.
+// A bound CB cannot also be a render target or UAV. SRVs can be implicitly
+// unbound, so the same shortcut would be unsafe for shader resources.
+struct ReplayCbs([[usize; 14]; 6]);
+
+impl ReplayCbs {
+    const UNKNOWN: usize = usize::MAX; // distinct from a known NULL binding
+
+    #[inline]
+    fn repeat(&mut self, stage: usize, slot: usize, pc: *mut c_void) -> bool {
+        if stage >= 6 || slot >= 14 {
+            return false;
+        }
+        let current = &mut self.0[stage][slot];
+        std::mem::replace(current, pc as usize) == pc as usize
+    }
+}
+
 unsafe fn replay_recorded_cmds(imm_ctx: *mut c_void, cmds: &[RecCmd], depth: u32, restore: bool) {
+    let mut bound = ReplayCbs([[ReplayCbs::UNKNOWN; 14]; 6]);
+    replay_with_cb_state(imm_ctx, cmds, depth, restore, &mut bound);
+}
+
+unsafe fn replay_with_cb_state(
+    imm_ctx: *mut c_void, cmds: &[RecCmd], depth: u32, restore: bool, bound: &mut ReplayCbs,
+) {
     if depth >= 16 || cmds.is_empty() {
         return;
     }
@@ -2325,7 +2351,9 @@ unsafe fn replay_recorded_cmds(imm_ctx: *mut c_void, cmds: &[RecCmd], depth: u32
             RecCmd::BindRawSingle { pc_slot: s, slot, obj } => {
                 v2_shadow_srv_one(imm_ctx, *s, *slot, obj.as_ptr());
                 v2_shadow_cb_one(imm_ctx, *s, *slot, ptr::null_mut(), obj.as_ptr());
-                bind_raw_pc_slot(inner, *s, *slot, obj.as_ptr());
+                if !pc_cb_slot_to_stage(*s).is_some_and(|st| bound.repeat(st, *slot as usize, obj.as_ptr())) {
+                    bind_raw_pc_slot(inner, *s, *slot, obj.as_ptr());
+                }
             }
             RecCmd::BindSlotArray { pc_slot: s, start, objs } => {
                 let n = objs.len().min(ptr_scratch.len());
@@ -2334,6 +2362,9 @@ unsafe fn replay_recorded_cmds(imm_ctx: *mut c_void, cmds: &[RecCmd], depth: u32
                 }
                 v2_shadow_srv_arr(imm_ctx, *s, *start, &ptr_scratch[..n]);
                 v2_shadow_cb_arr(imm_ctx, *s, *start, &[], &ptr_scratch[..n]);
+                if let Some(st) = pc_cb_slot_to_stage(*s) {
+                    bound.0[st].fill(ReplayCbs::UNKNOWN);
+                }
                 let f: unsafe extern "system" fn(*mut c_void, u32, u32, *const *mut c_void) =
                     std::mem::transmute(pc_slot(inner, *s));
                 f(inner, *start, n as u32, ptr_scratch.as_ptr());
@@ -2345,7 +2376,10 @@ unsafe fn replay_recorded_cmds(imm_ctx: *mut c_void, cmds: &[RecCmd], depth: u32
                         PendingPlaceCb::EMPTY;
                 }
                 v2_shadow_cb_one(imm_ctx, *s, *slot, wrap.as_ptr(), pc.as_ptr());
-                bind_raw_pc_slot(inner, *s, *slot, pc.as_ptr());
+                // Placement memory can change even when the binding does not.
+                if !bound.repeat(*stage as usize, *slot as usize, pc.as_ptr()) {
+                    bind_raw_pc_slot(inner, *s, *slot, pc.as_ptr());
+                }
             }
             RecCmd::BindCbArray { pc_slot: s, stage, start, wraps, pcs } => {
                 let n = pcs.len().min(ptr_scratch.len());
@@ -2366,6 +2400,9 @@ unsafe fn replay_recorded_cmds(imm_ctx: *mut c_void, cmds: &[RecCmd], depth: u32
                     ptr_scratch[i] = pcs[i].as_ptr();
                 }
                 v2_shadow_cb_arr(imm_ctx, *s, *start, &wrap_scratch[..n], &ptr_scratch[..n]);
+                if let Some(st) = pc_cb_slot_to_stage(*s) {
+                    bound.0[st].fill(ReplayCbs::UNKNOWN);
+                }
                 let f: unsafe extern "system" fn(*mut c_void, u32, u32, *const *mut c_void) =
                     std::mem::transmute(pc_slot(inner, *s));
                 f(inner, *start, n as u32, ptr_scratch.as_ptr());
@@ -2389,7 +2426,7 @@ unsafe fn replay_recorded_cmds(imm_ctx: *mut c_void, cmds: &[RecCmd], depth: u32
                 f(inner, *start, n as u32, ptr_scratch.as_ptr());
             }
             RecCmd::RemapCb { dst_stage, dst_slot, src_stage, src_slot } => {
-                exec_remap_cb_imm(imm_ctx, *dst_stage as usize, *dst_slot as usize, *src_stage as usize, *src_slot as usize);
+                exec_remap_cb_imm(imm_ctx, *dst_stage as usize, *dst_slot as usize, *src_stage as usize, *src_slot as usize, Some(bound));
             }
             RecCmd::RemapSrv { dst_stage, dst_slot, src_stage, src_slot } => {
                 exec_remap_srv_imm(imm_ctx, *dst_stage as usize, *dst_slot as usize, *src_stage as usize, *src_slot as usize);
@@ -2405,6 +2442,9 @@ unsafe fn replay_recorded_cmds(imm_ctx: *mut c_void, cmds: &[RecCmd], depth: u32
                 f(inner, *start, n as u32, ptr_scratch.as_ptr(), ic_ptr);
             }
             RecCmd::UploadAndBindDynamicCb { stage, slot, data } => {
+                if let Some(bindings) = bound.0.get_mut(*stage as usize) {
+                    bindings.fill(ReplayCbs::UNKNOWN);
+                }
                 upload_and_bind_dynamic_cb_imm(imm_ctx, *stage as usize, *slot as usize, data);
             }
             RecCmd::IASetVertexBuffers { start, wraps, pcs, strides, offsets } => {
@@ -2694,7 +2734,7 @@ unsafe fn replay_recorded_cmds(imm_ctx: *mut c_void, cmds: &[RecCmd], depth: u32
                 f(inner, pred.as_ptr(), *value);
             }
             RecCmd::ExecuteCommandList { cmds, restore } => {
-                replay_recorded_cmds(imm_ctx, cmds, depth + 1, *restore);
+                replay_with_cb_state(imm_ctx, cmds, depth + 1, *restore, bound);
             }
         }
     }
@@ -2896,6 +2936,7 @@ unsafe fn exec_remap_cb_imm(
     dst_slot: usize,
     src_stage: usize,
     src_slot: usize,
+    bound: Option<&mut ReplayCbs>,
 ) {
     if dst_stage >= 6 || src_stage >= 6 || dst_slot >= 14 || src_slot >= 14 {
         return;
@@ -2927,7 +2968,9 @@ unsafe fn exec_remap_cb_imm(
     sync_child_if_placement(v2.inner, wrap_ptr, ptr::null());
     // Bind directly to PC D3D11 without overwriting cb_shadow[dst_stage][dst_slot],
     // preserving identity-remap restore semantics.
-    bind_raw_pc_slot(v2.inner, STAGE_PC_CB_SLOT[dst_stage], dst_slot as u32, pc_cb);
+    if !bound.is_some_and(|b| b.repeat(dst_stage, dst_slot, pc_cb)) {
+        bind_raw_pc_slot(v2.inner, STAGE_PC_CB_SLOT[dst_stage], dst_slot as u32, pc_cb);
+    }
 }
 
 unsafe extern "system" fn ctx_remap_cb_v2(
@@ -2949,7 +2992,7 @@ unsafe extern "system" fn ctx_remap_cb_v2(
         });
         return;
     }
-    exec_remap_cb_imm(this, dst_stage as usize, dst_slot as usize, src_stage as usize, src_slot as usize);
+    exec_remap_cb_imm(this, dst_stage as usize, dst_slot as usize, src_stage as usize, src_slot as usize, None);
 }
 
 #[inline(always)]
@@ -10339,6 +10382,35 @@ mod tests {
                 ]
             );
 
+            // The first bind is unknown at each top-level entry. A nested
+            // remap may overwrite it without changing the source shadow.
+            CALLS.lock().unwrap().clear();
+            ctx_ps_fast_cb(def, 0, w_b);
+            ctx_ps_fast_cb(def, 0, w_b);
+            // Enter with C bound. The nested list restores B, so the second
+            // remap to C must reach the driver even though the source is unchanged.
+            ctx_remap_cb_v2(def, 4, 0, 5, 4);
+            ctx_exec_command_list(def, cl, 0);
+            ctx_remap_cb_v2(def, 4, 0, 5, 4);
+            ctx_ps_fast_cb(def, 0, w_b);
+            ctx_ps_fast_cb(def, 0, ptr::null_mut());
+            ctx_ps_fast_cb(def, 0, ptr::null_mut());
+            let mut outer = ptr::null_mut();
+            assert_eq!(ctx_finish_command_list(def, 0, &mut outer), S_OK);
+            ctx_exec_command_list(imm, outer, 0);
+            assert_eq!(
+                *CALLS.lock().unwrap(),
+                vec![
+                    (16, 0, p_b as usize),
+                    (16, 0, p_c as usize),
+                    (7, 5, p_a as usize),
+                    (16, 0, p_b as usize),
+                    (16, 0, p_c as usize),
+                    (16, 0, p_b as usize),
+                    (16, 0, 0),
+                ]
+            );
+            cmdlist_release(outer);
             cmdlist_release(cl);
             ctx_release(def);
             ctx_release(imm);
