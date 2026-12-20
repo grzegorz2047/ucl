@@ -255,35 +255,35 @@ fn sharded_layouts_preserve_concurrent_and_reused_root_signatures() {
     assert!(!same_layout(&Some(la), &Some(la2)));
 }
 
-#[test]
-fn rts0_table_view_slots_parse_v1_and_v2_ranges() {
-    let build_rts0_with_tables = |version: u32, tables: &[&[(u32, u32, u32)]]| -> Vec<u8> {
-        let n = tables.len() as u32;
-        let param_off = 24u32;
-        let pay_base = param_off + 12 * n;
-        let ranges_base = pay_base + 8 * n;
-        let stride = if version == 1 { 20u32 } else { 24u32 };
-        let mut r = vec![version, n, param_off, 0, 0, 0];
-        for k in 0..n {
-            r.extend([0u32, 0, pay_base + 8 * k]);
-        }
-        let mut cur_range_off = ranges_base;
-        for ranges in tables {
-            r.extend([ranges.len() as u32, cur_range_off]);
-            cur_range_off += ranges.len() as u32 * stride;
-        }
-        for ranges in tables {
-            for &(range_type, num_desc, offset) in *ranges {
-                if version == 1 {
-                    r.extend([range_type, num_desc, 0, 0, offset]);
-                } else {
-                    r.extend([range_type, num_desc, 0, 0, 0, offset]);
-                }
+fn build_rts0_with_tables(version: u32, tables: &[&[(u32, u32, u32)]]) -> Vec<u8> {
+    let n = tables.len() as u32;
+    let param_off = 24u32;
+    let pay_base = param_off + 12 * n;
+    let ranges_base = pay_base + 8 * n;
+    let stride = if version == 1 { 20u32 } else { 24u32 };
+    let mut r = vec![version, n, param_off, 0, 0, 0];
+    for k in 0..n {
+        r.extend([0u32, 0, pay_base + 8 * k]);
+    }
+    let mut cur_range_off = ranges_base;
+    for ranges in tables {
+        r.extend([ranges.len() as u32, cur_range_off]);
+        cur_range_off += ranges.len() as u32 * stride;
+    }
+    for ranges in tables {
+        for &(range_type, num_desc, offset) in *ranges {
+            if version == 1 {
+                r.extend([range_type, num_desc, 0, 0, offset]);
+            } else {
+                r.extend([range_type, num_desc, 0, 0, 0, offset]);
             }
         }
-        r.iter().flat_map(|w| w.to_le_bytes()).collect()
-    };
+    }
+    r.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
 
+#[test]
+fn rts0_table_view_slots_parse_v1_and_v2_ranges() {
     // Table 0: CBV(3) + SRV(4) with OFFSET_APPEND -> 7 slots
     // Table 1: Sampler(8) -> 0 slots (samplers skipped)
     // Table 2: SRV(2) at explicit offset 10 -> 12 slots
@@ -301,4 +301,103 @@ fn rts0_table_view_slots_parse_v1_and_v2_ranges() {
         let (_, _, slots) = layout_metadata_from_blob(&blob).expect("table metadata");
         assert_eq!(slots, vec![7, 0, 12, 8, 32], "version {version}");
     }
+}
+
+fn remap_trace(layout: &Layout, args: &[u8]) -> (Vec<(usize, usize)>, Vec<usize>) {
+    let mut reads = Vec::new();
+    let mut visits = Vec::new();
+    layout.scan_remap_tables(
+        args,
+        |start, dst| {
+            assert_eq!(dst.len() % 32, 0);
+            reads.push((start, dst.len()));
+            for (i, slot) in dst.chunks_exact_mut(32).enumerate() {
+                slot[..8].copy_from_slice(&((start + i * 32) as u64).to_le_bytes());
+            }
+        },
+        |src| {
+            for slot in src.chunks_exact(32) {
+                visits.push(u64::from_le_bytes(slot[..8].try_into().unwrap()) as usize);
+            }
+        },
+    );
+    (reads, visits)
+}
+
+#[test]
+fn remap_tables_use_complete_view_ranges_only() {
+    for version in [1, 2] {
+        let blob = build_rts0_with_tables(version, &[
+            &[(3, 4, 0), (3, 1, u32::MAX)],
+            &[(2, 1, 15), (0, 3, 4), (1, 2, u32::MAX), (0, 6, 6), (0, 2, 14)],
+            &[(0, 128, 0)],
+            &[(1, 1, 255)],
+        ]);
+        let (layout, _, slots) = layout_metadata_from_blob(&blob).unwrap();
+        assert_eq!(slots, [0, 16, 32, 32], "sparse hints are independent");
+        let args: Vec<_> = [8u32, 4096, 8192, 16384].into_iter().flat_map(u32::to_le_bytes).collect();
+        let (reads, visits) = remap_trace(&layout, &args);
+        assert_eq!(reads, [(4096 + 4 * 32, 12 * 32), (8192, 128 * 32), (16384 + 255 * 32, 32)]);
+        let mut want: Vec<_> = (4..12).chain(14..16).map(|i| 4096 + 32 * i).collect();
+        want.extend((0..128).map(|i| 8192 + 32 * i));
+        want.push(16384 + 255 * 32);
+        assert_eq!(visits, want);
+        assert!(remap_trace(&layout, &args[..7]).0.is_empty());
+        assert!(remap_trace(&layout, &[0; 16]).0.is_empty());
+    }
+}
+
+#[test]
+fn remap_tables_conservative_for_incomplete_or_unbounded_ranges() {
+    let full = |l: &Layout| {
+        assert!(l.remap_tables.is_none());
+        let (reads, visits) = remap_trace(l, &64u32.to_le_bytes());
+        assert_eq!(reads, [(64, 8192)]);
+        assert_eq!(visits, (0..256).map(|i| 64 + i * 32).collect::<Vec<_>>());
+    };
+    full(&Layout { params: vec![Param::Table { at: 0 }], ..Default::default() });
+    full(&layout_from_blob(&build_rts0_with_tables(2, &[&[(0, 256, 0)]])).unwrap());
+    let mut alias = build_rts0_with_tables(1, &[&[(3, 1, 0)]]);
+    alias[28..32].copy_from_slice(&1u32.to_le_bytes());
+    alias[40..44].copy_from_slice(&24u32.to_le_bytes());
+    full(&layout_from_blob(&alias[..44]).unwrap());
+    alias[40..44].copy_from_slice(&36u32.to_le_bytes());
+    full(&layout_from_blob(&alias).unwrap());
+    for version in [1, 2] {
+        let mut direct = build_rts0_with_tables(version, &[&[(0, 3, 0)]]);
+        direct[20..24].copy_from_slice(&0x400u32.to_le_bytes());
+        full(&layout_from_blob(&direct).unwrap());
+        for ranges in [
+            vec![], vec![(3, 1, 0), (0, 1, 0)], vec![(0, u32::MAX, 0)], vec![(0, 0, 0)],
+            vec![(0, 2, 255)], vec![(0, 4, u32::MAX - 2)], vec![(4, 8, 0)], vec![(3, 1, 0); 65],
+        ] {
+            let b = build_rts0_with_tables(version, &[&ranges]);
+            full(&layout_from_blob(&b).unwrap());
+        }
+        let blob = build_rts0_with_tables(version, &[&[(3, 1, 0), (3, 2, 1)]]);
+        for end in 36..blob.len() {
+            full(&layout_from_blob(&blob[..end]).unwrap());
+        }
+        for (off, value) in [(0, 7u32), (24, 19), (32, u32::MAX), (40, u32::MAX), (40, 4)] {
+            let mut malformed = blob.clone();
+            malformed[off..off + 4].copy_from_slice(&value.to_le_bytes());
+            full(&layout_from_blob(&malformed).unwrap());
+        }
+    }
+}
+
+#[test]
+fn remap_tables_keep_distinct_bindings_and_fresh_reads() {
+    let mut blob = build_rts0_with_tables(2, &[&[(0, 2, 0)], &[(1, 3, 0)]]);
+    let args = [64u32.to_le_bytes(), 64u32.to_le_bytes()].concat();
+    let layout = layout_from_blob(&blob).unwrap();
+    let mut id = 0u8;
+    let mut visits = vec![];
+    layout.scan_remap_tables(&args, |_, data| { id += 1; data.fill(id); }, |v| visits.push((v[0], v.len())));
+    assert_eq!(visits, [(1, 64), (2, 96)]);
+    // First parameter is a root descriptor. The second table now begins at byte 8.
+    blob[24..28].copy_from_slice(&2u32.to_le_bytes());
+    let layout = layout_from_blob(&blob).unwrap();
+    let args = [0u32, 8, 128].into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+    assert_eq!(remap_trace(&layout, &args).0, [(128, 96)]);
 }

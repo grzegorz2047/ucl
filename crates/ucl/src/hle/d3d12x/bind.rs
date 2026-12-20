@@ -1581,29 +1581,22 @@ pub(super) fn reads_indirect(this: *mut c_void) -> bool {
     with_if_present(this, |s| s.reads_indirect).unwrap_or(false)
 }
 
-/// Remap any superseded targets named in the first 256 slots of each descriptor table in `layout`
-/// / `args`. Only called when `placements::any_superseded()` is true.
+/// Remap superseded targets named by the declared views within the first
+/// 256 slots. Only called when placements::any_superseded() is true.
 unsafe fn note_superseded_in_tables(u: &crate::gpu::uma::Uma, layout: Option<&Layout>, args: &[u8]) {
     let Some(layout) = layout else { return };
-    const TABLE_SLOTS: usize = 256;
-    let mut table = [0u8; TABLE_SLOTS * 32];
-    for p in &layout.params {
-        let Param::Table { at } = *p else { continue };
-        let at = at as usize;
-        let Some(word) = args.get(at..at + 4) else { continue };
-        let offset = u32::from_le_bytes(word.try_into().unwrap()) as usize;
-        if offset == 0 {
-            continue;
-        }
-        let addr = u.base() + offset;
-        if !(u.in_committed_window(addr, table.len())
-            && crate::hle::dstorage::read_own(addr, table.as_mut_ptr(), table.len()))
-        {
-            table.fill(0);
-            super::title_textures::read_committed_into(addr, &mut table);
-        }
-        note_superseded_slots(&table);
-    }
+    layout.scan_remap_tables(
+        args,
+        |offset, table| {
+            let addr = u.base() + offset;
+            if !(u.in_committed_window(addr, table.len())
+                && crate::hle::dstorage::read_own(addr, table.as_mut_ptr(), table.len()))
+            {
+                super::title_textures::read_committed_into(addr, table);
+            }
+        },
+        note_superseded_slots,
+    );
 }
 
 // Keep lookups interleaved with note_use: a real use can republish the snapshot.

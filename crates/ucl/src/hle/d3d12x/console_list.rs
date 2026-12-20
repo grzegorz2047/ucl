@@ -24,6 +24,10 @@ use windows_sys::core::GUID;
 
 use crate::util::{HRESULT, S_OK};
 
+mod remap;
+#[doc(hidden)]
+pub use remap::Table as RemapTable;
+
 const DLL: &str = "d3d12_xs.dll";
 /// stream markers of our own (bits 31:30 = 10: neither a parameter header nor a dispatch)
 const PIPE_MARKER: u32 = 0x8C0F_E002;
@@ -90,6 +94,10 @@ pub struct Layout {
     /// address of each from a user SGPR after the arguments, the view heap's first
     pub heaps: [bool; 2],
     pub inline_ms: u32,
+    /// Exact descriptor ranges for superseded placements, owned by this root signature.
+    /// None retains the full scan for layouts that cannot be narrowed.
+    #[doc(hidden)]
+    pub remap_tables: Option<Box<[RemapTable]>>,
 }
 
 const CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED: u32 = 0x400;
@@ -216,6 +224,7 @@ pub fn layout_metadata_from_blob(blob: &[u8]) -> Option<(Layout, Vec<RootViewKin
     let mut l = Layout { heaps: [CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED, SAMPLER_HEAP_DIRECTLY_INDEXED].map(|f| flags & f != 0), ..Default::default() };
     let mut kinds = Vec::with_capacity(n);
     let mut table_slots = Vec::with_capacity(n);
+    let mut remaps = Vec::new();
     // the parameters go into user SGPRs in order while each fits whole; from the first one
     // that does not, the rest go to the table (packed from its start) – as the console's
     // compiler expects them (HANDOFF: root argument binding). Under FORCE_MEMORY_BASED_ABI every
@@ -250,10 +259,22 @@ pub fn layout_metadata_from_blob(blob: &[u8]) -> Option<(Layout, Vec<RootViewKin
         if !spilled_ms {
             l.inline_ms += bytes;
         }
+        if let Param::Table { at } = p {
+            if let Some(table) = remap::Table::plan(at, ty, &rts0, version, pay) {
+                remaps.push(table);
+            }
+        }
         l.size = size;
         l.params.push(p);
         kinds.push(kind);
         table_slots.push(slots);
+    }
+    // Directly indexed view heaps may be read outside the declared tables.
+    if !l.heaps[0] && poff >= 24 && poff % 4 == 0
+        && (remaps.iter().any(|t| !t.full_span())
+            || remaps.len() != l.params.iter().filter(|p| matches!(p, Param::Table { .. })).count())
+    {
+        l.remap_tables = Some(remaps.into_boxed_slice());
     }
     Some((l, kinds, table_slots))
 }
