@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "repo": "grzegorz2047/ucl",
-  "generated_at": "2026-12-20T14:09:55Z",
+  "generated_at": "2026-12-20T14:13:07Z",
   "counts": {
     "total_open_scanned": 3,
     "gate_passing_candidates": 1,
@@ -18,7 +18,7 @@
       "author": "grzegorz2047",
       "base": "main",
       "head_sha": "c8fb989266c025569123f44e26438fbde479a841",
-      "updated_at": "2026-12-20T13:51:48Z",
+      "updated_at": "2026-12-20T14:12:40Z",
       "goal": false,
       "gpu_targets": [],
       "needs_nvidia": false,
