@@ -260,6 +260,7 @@ pub struct Shown {
 /// The record of the page-mapping method: the GPU-view pages it named, and what leads to them.
 #[derive(Default)]
 struct Pages {
+    watch_delta: watch_delta::Tracker,
     /// GPU-view page → what it shows
     shown: BTreeMap<usize, Shown>,
     /// physical page → the GPU-view pages that show it
@@ -337,6 +338,7 @@ impl Pages {
             return false;
         }
         self.by_at.insert((at, g));
+        self.watch_delta.note(g, at, true);
         let at_blk = at >> WATCH_BLOCK_SHIFT;
         let n = self.blocks.entry(at_blk).or_insert(0);
         *n += 1;
@@ -357,6 +359,7 @@ impl Pages {
             return false;
         }
         self.by_at.remove(&(at, g));
+        self.watch_delta.note(g, at, false);
         let at_blk = at >> WATCH_BLOCK_SHIFT;
         let mut changed = false;
         if let Some(n) = self.blocks.get_mut(&at_blk) {
@@ -856,6 +859,7 @@ pub fn shown_blocks_for_gpu_blocks(gpu_blocks: &[usize]) -> (Vec<(usize, usize)>
 }
 
 mod watch_runs;
+mod watch_delta;
 
 /// Exact 64 KiB place spans (`(start, end)`, merged when contiguous) backing mapped GPU-view
 /// pages whose GPU-view address lies inside one of `gpu_blocks` (2 MiB block indices
@@ -872,8 +876,23 @@ pub fn shown_ranges_for_gpu_blocks(gpu_blocks: &[usize]) -> (Vec<(usize, usize)>
     if gpu_blocks.is_empty() || p.shown.is_empty() {
         return (Vec::new(), all_bytes);
     }
-    let (ranges, used, differs) = watch_runs::build(&p.shown, gpu_blocks, mode);
+    let delta = watch_delta::mode();
+    let candidate = if delta != 0 && mode != 2 && gpu_blocks.len() >= 128 && p.shown.len() >= 4096 {
+        p.watch_delta.update(&p.shown, gpu_blocks)
+    } else {
+        None
+    };
+    if delta == 1 {
+        if let Some(result) = candidate { return (result, all_bytes); }
+    }
+    let (ranges, used, differs) = watch_runs::build(&p.shown, gpu_blocks, if delta == 2 && mode != 2 { 0 } else { mode });
+    let checked = delta == 2 && candidate.is_some();
+    let mismatch = checked && candidate.as_ref() != Some(&ranges);
+    if mismatch { p.watch_delta.disable(); }
     drop(p);
+    if delta == 2 {
+        watch_delta::report(checked, mismatch);
+    }
     if mode == 2 {
         watch_runs::note_verify(used, differs);
     }
