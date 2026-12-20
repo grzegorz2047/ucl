@@ -1321,6 +1321,20 @@ pub(super) fn any_consumer_read_cold(reads: &[(usize, usize)]) -> bool {
     any_range_cold_in_at(h, check_slice, now, frame, keep, keep_frames, max_keep)
 }
 
+#[inline]
+pub(super) fn sparse_read_bounds(at: usize, len: usize) -> Option<(usize, usize)> {
+    if at == 0 || len == 0 {
+        return None;
+    }
+    const PAGE: usize = 0x1000;
+    let lo = at & !(PAGE - 1);
+    let hi = at.saturating_add(len).saturating_add(PAGE - 1) & !(PAGE - 1);
+    if hi <= lo {
+        return None;
+    }
+    Some((lo, hi))
+}
+
 /// Coalesce a 4 KiB-page-aligned consumer read `(at, len)` into a sorted, disjoint `(start, len)`
 /// list. Fast-paths exact/contained repeat bindings in O(log N) with zero heap allocation.
 pub(in crate::hle::d3d12x) fn coalesce_sparse_read_into(
@@ -1328,15 +1342,9 @@ pub(in crate::hle::d3d12x) fn coalesce_sparse_read_into(
     at: usize,
     len: usize,
 ) {
-    if at == 0 || len == 0 {
+    let Some((lo, hi)) = sparse_read_bounds(at, len) else {
         return;
-    }
-    const PAGE: usize = 0x1000;
-    let lo = at & !(PAGE - 1);
-    let hi = at.saturating_add(len).saturating_add(PAGE - 1) & !(PAGE - 1);
-    if hi <= lo {
-        return;
-    }
+    };
     // Fast path: already covered by or adjacent to the last entry.
     if let Some(&mut (ref mut lb, ref mut ln)) = dst.last_mut() {
         let le = lb.saturating_add(*ln);
@@ -1385,15 +1393,9 @@ pub(in crate::hle::d3d12x) fn sparse_reads_cover_range(
     at: usize,
     len: usize,
 ) -> bool {
-    if reads.is_empty() || at == 0 || len == 0 {
+    let Some((lo, hi)) = sparse_read_bounds(at, len) else {
         return false;
-    }
-    const PAGE: usize = 0x1000;
-    let lo = at & !(PAGE - 1);
-    let hi = at.saturating_add(len).saturating_add(PAGE - 1) & !(PAGE - 1);
-    if hi <= lo {
-        return false;
-    }
+    };
     let pos = reads.partition_point(|&(b, n)| b.saturating_add(n) <= lo);
     reads
         .get(pos)
