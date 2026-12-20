@@ -46,6 +46,13 @@ const IID_IGAMEPAD_STATICS: Guid = Guid::new(0x8C4C1BCD, 0xFDAB, 0x4BF8, [0xBD, 
 const IID_IGAMEPAD: Guid = Guid::new(0x082E402C, 0x07DF, 0x45E1, [0xA5, 0xAB, 0xA3, 0x12, 0x7A, 0xF1, 0x97, 0xB5]);
 const IID_IINPUT_MANAGER_STATICS: Guid = Guid::new(0xCD686B5A, 0x4147, 0x47A1, [0x83, 0xA3, 0x69, 0x3B, 0xDC, 0x24, 0x63, 0xD4]);
 const IID_INOMARSHAL: Guid = Guid::new(0xECC8691B, 0xC1DB, 0x4DC0, [0x85, 0x5E, 0x65, 0xF6, 0xC5, 0x51, 0xAF, 0x49]);
+const IID_IEQUATABLE: Guid = Guid::new(0xDE0CBAEC, 0xE077, 0x4E92, [0x84, 0xBE, 0xC6, 0xD4, 0x8D, 0xCA, 0x30, 0x06]);
+const IID_IPRINTABLE: Guid = Guid::new(0xDE0CBAEB, 0x8065, 0x4A45, [0x96, 0xB1, 0xC9, 0xD4, 0x43, 0xF9, 0xBA, 0xB3]);
+const IID_IPROPERTY_VALUE: Guid = Guid::new(0x4BD682DD, 0x7554, 0x40E9, [0x9A, 0x9B, 0x82, 0x65, 0x4E, 0xDE, 0x7E, 0x62]);
+const IID_ISTRINGABLE: Guid = Guid::new(0x96369F54, 0x8EB6, 0x48F0, [0xAB, 0xCE, 0xC1, 0xB2, 0x11, 0xE6, 0x27, 0xC3]);
+const IID_IWEAK_REFERENCE_SOURCE: Guid = Guid::new(0x00000038, 0x0000, 0x0000, [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46]);
+const IID_IWEAK_REFERENCE: Guid = Guid::new(0x00000037, 0x0000, 0x0000, [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46]);
+
 const IID_IMARSHAL: Guid = Guid::new(0x00000003, 0x0000, 0x0000, [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46]);
 const IID_IMARSHAL2: Guid = Guid::new(0x000001CF, 0x0000, 0x0000, [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46]);
 const IID_ICONNECTED_STORAGE_SPACE2: Guid = Guid::new(0xBC5B91A7, 0x2AFC, 0x46FD, [0x81, 0xD4, 0x74, 0xB8, 0x18, 0x8D, 0x74, 0x8A]);
@@ -235,7 +242,7 @@ unsafe extern "system" fn async_qi(this: *mut c_void, riid: *const Guid, ppv: *m
     if ppv.is_null() { return E_POINTER; }
     let obj = this as *mut AsyncObj;
     let g = *riid;
-    if g == IID_INOMARSHAL {
+    if is_unimplemented_probe_iid(g) {
         *ppv = ptr::null_mut();
         return E_NOINTERFACE;
     }
@@ -509,7 +516,7 @@ unsafe fn new_vector_iterator(items: &[usize]) -> *mut c_void {
 unsafe extern "system" fn viter_qi(this: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
     if ppv.is_null() { return E_POINTER; }
     let g = *riid;
-    if g == IID_INOMARSHAL {
+    if is_unimplemented_probe_iid(g) {
         *ppv = ptr::null_mut();
         return E_NOINTERFACE;
     }
@@ -603,7 +610,7 @@ unsafe extern "system" fn vv_qi(this: *mut c_void, riid: *const Guid, ppv: *mut 
     if ppv.is_null() { return E_POINTER; }
     let obj = this as *mut VectorViewObj;
     let g = *riid;
-    if g == IID_INOMARSHAL {
+    if is_unimplemented_probe_iid(g) {
         *ppv = ptr::null_mut();
         return E_NOINTERFACE;
     }
@@ -719,6 +726,89 @@ unsafe extern "system" fn vv_get_many(
 // ---------------------------------------------------------------------------------------
 // Shared helpers
 // ---------------------------------------------------------------------------------------
+
+// C++/CX probes optional interfaces before invoking their methods. Returning IUser
+// for IEquatable, for example, calls get_Id with an object instead of a u32 output.
+fn is_unimplemented_probe_iid(g: Guid) -> bool {
+    g == IID_INOMARSHAL || g == IID_IEQUATABLE || g == IID_IPRINTABLE
+        || g == IID_IPROPERTY_VALUE || g == IID_ISTRINGABLE
+        || g == IID_IWEAK_REFERENCE || g == IID_IWEAK_REFERENCE_SOURCE
+}
+
+// Only process-lifetime objects use this QI. Their weak references can safely
+// resolve through the original object after the source interface is released.
+pub(super) unsafe extern "system" fn static_object_qi(
+    this: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void,
+) -> HRESULT {
+    if ppv.is_null() { return E_POINTER; }
+    let g = *riid;
+    if g == IID_IWEAK_REFERENCE_SOURCE {
+        *ppv = new_static_weak(this, true);
+    } else if is_unimplemented_probe_iid(g) || g == IID_IMARSHAL || g == IID_IMARSHAL2 {
+        *ppv = ptr::null_mut();
+        return E_NOINTERFACE;
+    } else {
+        *ppv = this;
+    }
+    S_OK
+}
+
+#[repr(C)]
+struct StaticWeak {
+    vtbl: &'static [usize; 4],
+    refs: AtomicU32,
+    target: *mut c_void,
+}
+
+fn new_static_weak(target: *mut c_void, source: bool) -> *mut c_void {
+    static SOURCE: OnceLock<[usize; 4]> = OnceLock::new();
+    static WEAK: OnceLock<[usize; 4]> = OnceLock::new();
+    let vtbl = if source {
+        SOURCE.get_or_init(|| [weak_source_qi as usize, weak_add_ref as usize, weak_release as usize, weak_get as usize])
+    } else {
+        WEAK.get_or_init(|| [weak_qi as usize, weak_add_ref as usize, weak_release as usize, weak_resolve as usize])
+    };
+    Box::into_raw(Box::new(StaticWeak { vtbl, refs: AtomicU32::new(1), target })).cast()
+}
+
+unsafe extern "system" fn weak_add_ref(this: *mut c_void) -> u32 {
+    (*this.cast::<StaticWeak>()).refs.fetch_add(1, Ordering::Relaxed) + 1
+}
+unsafe extern "system" fn weak_release(this: *mut c_void) -> u32 {
+    let obj = this.cast::<StaticWeak>();
+    let prev = (*obj).refs.fetch_sub(1, Ordering::AcqRel);
+    if prev == 1 { drop(Box::from_raw(obj)); }
+    prev - 1
+}
+unsafe extern "system" fn weak_source_qi(this: *mut c_void, iid: *const Guid, out: *mut *mut c_void) -> HRESULT {
+    if out.is_null() { return E_POINTER; }
+    if *iid != IID_IWEAK_REFERENCE_SOURCE { return weak_resolve(this, iid, out); }
+    weak_add_ref(this);
+    *out = this;
+    S_OK
+}
+unsafe extern "system" fn weak_get(this: *mut c_void, out: *mut *mut c_void) -> HRESULT {
+    if out.is_null() { return E_POINTER; }
+    *out = new_static_weak((*this.cast::<StaticWeak>()).target, false);
+    S_OK
+}
+unsafe extern "system" fn weak_qi(this: *mut c_void, iid: *const Guid, out: *mut *mut c_void) -> HRESULT {
+    if out.is_null() { return E_POINTER; }
+    if *iid != IID_IUNKNOWN && *iid != IID_IWEAK_REFERENCE && *iid != IID_IAGILE_OBJECT {
+        *out = ptr::null_mut();
+        return E_NOINTERFACE;
+    }
+    weak_add_ref(this);
+    *out = this;
+    S_OK
+}
+unsafe extern "system" fn weak_resolve(this: *mut c_void, iid: *const Guid, out: *mut *mut c_void) -> HRESULT {
+    if out.is_null() { return E_POINTER; }
+    let target = (*this.cast::<StaticWeak>()).target;
+    let qi: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> HRESULT =
+        std::mem::transmute(**target.cast::<*const usize>());
+    qi(target, iid, out)
+}
 
 unsafe extern "system" fn static_add_ref(_: *mut c_void) -> u32 { 2 }
 unsafe extern "system" fn static_release(_: *mut c_void) -> u32 { 1 }
@@ -851,7 +941,7 @@ static USER_DISPLAY_INFO: UserDisplayInfoObj = UserDisplayInfoObj { vtbl: &USER_
 unsafe extern "system" fn udi_qi(this: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
     if ppv.is_null() { return E_POINTER; }
     let g = *riid;
-    if g == IID_INOMARSHAL || g == IID_IMARSHAL || g == IID_IMARSHAL2 {
+    if is_unimplemented_probe_iid(g) || g == IID_IMARSHAL || g == IID_IMARSHAL2 {
         *ppv = ptr::null_mut();
         return E_NOINTERFACE;
     }
@@ -883,7 +973,7 @@ unsafe extern "system" fn udi_privileges(_: *mut c_void, out: *mut *mut c_void) 
     S_OK
 }
 unsafe extern "system" fn udi_pic_async(_: *mut c_void, _: i32, _: *mut c_void, out: *mut *mut c_void) -> HRESULT {
-    if !out.is_null() { *out = new_completed_async_op_ptr(ptr::null_mut()); }
+    if !out.is_null() { *out = new_failed_async_op(0x8000_4005_u32 as i32); }
     S_OK
 }
 
@@ -942,21 +1032,11 @@ static LOCAL_USER: UserObj = UserObj { vtbl: &USER_VTBL };
 
 unsafe extern "system" fn user_qi(this: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
     if ppv.is_null() { return E_POINTER; }
-    let g = *riid;
-    if g == IID_INOMARSHAL {
-        *ppv = ptr::null_mut();
-        return E_NOINTERFACE;
+    if this == (&LOCAL_USER as *const _ as *mut c_void) && (*riid == IID_IMARSHAL || *riid == IID_IMARSHAL2) {
+        static USER_FTM: AtomicUsize = AtomicUsize::new(0);
+        return ftm_qi(this, &USER_FTM, riid, ppv);
     }
-    if g == IID_IMARSHAL || g == IID_IMARSHAL2 {
-        if this == (&LOCAL_USER as *const _ as *mut c_void) {
-            static USER_FTM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-            return ftm_qi(this, &USER_FTM, riid, ppv);
-        }
-        *ppv = ptr::null_mut();
-        return E_NOINTERFACE;
-    }
-    *ppv = this;
-    S_OK
+    static_object_qi(this, riid, ppv)
 }
 unsafe extern "system" fn user_class_name(_: *mut c_void, s: *mut HString) -> HRESULT {
     if !s.is_null() { *s = make_hstring("Windows.Xbox.System.User"); }
@@ -1005,15 +1085,15 @@ unsafe extern "system" fn user_xuid(_: *mut c_void, s: *mut HString) -> HRESULT 
     S_OK
 }
 unsafe extern "system" fn user_token_1(_: *mut c_void, _: HString, _: HString, _: HString, out: *mut *mut c_void) -> HRESULT {
-    if !out.is_null() { *out = new_completed_async_op_ptr(ptr::null_mut()); }
+    if !out.is_null() { *out = new_failed_async_op(0x8000_4005_u32 as i32); }
     S_OK
 }
 unsafe extern "system" fn user_token_2(_: *mut c_void, _: HString, _: HString, _: HString, _: u32, _: *const u8, out: *mut *mut c_void) -> HRESULT {
-    if !out.is_null() { *out = new_completed_async_op_ptr(ptr::null_mut()); }
+    if !out.is_null() { *out = new_failed_async_op(0x8000_4005_u32 as i32); }
     S_OK
 }
 unsafe extern "system" fn user_token_3(_: *mut c_void, _: HString, _: HString, _: HString, _: HString, out: *mut *mut c_void) -> HRESULT {
-    if !out.is_null() { *out = new_completed_async_op_ptr(ptr::null_mut()); }
+    if !out.is_null() { *out = new_failed_async_op(0x8000_4005_u32 as i32); }
     S_OK
 }
 
@@ -1036,7 +1116,7 @@ struct UserStaticsVtbl {
     remove_user_removed: unsafe extern "system" fn(*mut c_void, i64) -> HRESULT,
     get_user_by_id: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> HRESULT,
     get_tok_1: unsafe extern "system" fn(*mut c_void, HString, HString, HString, *mut *mut c_void) -> HRESULT,
-    get_tok_2: unsafe extern "system" fn(*mut c_void, HString, HString, HString, *mut c_void, *mut *mut c_void) -> HRESULT,
+    get_tok_2: unsafe extern "system" fn(*mut c_void, HString, HString, HString, u32, *const u8, *mut *mut c_void) -> HRESULT,
     get_tok_3: unsafe extern "system" fn(*mut c_void, HString, HString, HString, HString, *mut *mut c_void) -> HRESULT,
     add_audio_added: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut i64) -> HRESULT,
     remove_audio_added: unsafe extern "system" fn(*mut c_void, i64) -> HRESULT,
@@ -1078,7 +1158,7 @@ static USER_STATICS_VTBL: UserStaticsVtbl = UserStaticsVtbl {
     remove_user_removed: stub_remove_event,
     get_user_by_id: us_get_user_by_id,
     get_tok_1: user_token_1,
-    get_tok_2: us_tok_2,
+    get_tok_2: user_token_2,
     get_tok_3: user_token_3,
     add_audio_added: stub_add_event,
     remove_audio_added: stub_remove_event,
@@ -1113,10 +1193,6 @@ unsafe extern "system" fn us_get_user_by_id(_: *mut c_void, _: u32, out: *mut *m
     if !out.is_null() {
         *out = &LOCAL_USER as *const _ as *mut c_void;
     }
-    S_OK
-}
-unsafe extern "system" fn us_tok_2(_: *mut c_void, _: HString, _: HString, _: HString, _: *mut c_void, out: *mut *mut c_void) -> HRESULT {
-    if !out.is_null() { *out = new_completed_async_op_ptr(ptr::null_mut()); }
     S_OK
 }
 unsafe extern "system" fn us_net_cache_id(_: *mut c_void, _: *mut c_void, out: *mut Guid) -> HRESULT {
@@ -1197,12 +1273,16 @@ unsafe extern "system" fn gx_qi(this: *mut c_void, riid: *const Guid, ppv: *mut 
     if ppv.is_null() { return E_POINTER; }
     let obj = &*(this as *mut GenericXboxObj);
     let g = *riid;
-    if g == IID_INOMARSHAL || g == IID_IMARSHAL || g == IID_IMARSHAL2 {
+    if is_unimplemented_probe_iid(g) || g == IID_IMARSHAL || g == IID_IMARSHAL2 {
         *ppv = ptr::null_mut();
         return E_NOINTERFACE;
     }
     if g == IID_IACTIVATION_FACTORY {
-        *ppv = new_generic_xbox_factory(obj.name);
+        *ppv = if obj.name == "Microsoft.Xbox.GameChat.ChatManager" {
+            new_chat_manager_factory()
+        } else {
+            new_generic_xbox_factory(obj.name)
+        };
         return S_OK;
     }
     if g != IID_IUNKNOWN && g != IID_IINSPECTABLE && g != IID_IAGILE_OBJECT {
@@ -1320,6 +1400,88 @@ fn new_generic_xbox_factory(name: &'static str) -> *mut c_void {
         refs: AtomicU32::new(1),
         name,
     })) as *mut c_void
+}
+
+// Offline GameChat has no users or microphone. Its performance getters still
+// return objects since callers read the counters before any channel is joined.
+fn chat_object(name: &'static str, vtbl: &'static GenericXboxVtbl) -> *mut c_void {
+    Box::into_raw(Box::new(GenericXboxObj { vtbl, refs: AtomicU32::new(1), name })).cast()
+}
+
+unsafe extern "system" fn chat_get_zero(_: *mut c_void, out: *mut f64) -> HRESULT {
+    if out.is_null() { return E_POINTER; }
+    *out = 0.0;
+    S_OK
+}
+
+unsafe extern "system" fn chat_get_time(_: *mut c_void, out: *mut *mut c_void) -> HRESULT {
+    if out.is_null() { return E_POINTER; }
+    static TIME: OnceLock<GenericXboxVtbl> = OnceLock::new();
+    *out = chat_object("Microsoft.Xbox.GameChat.ChatPerformanceTime", TIME.get_or_init(|| {
+        let mut v = *generic_vtbl();
+        v.slots[6..=8].fill(chat_get_zero as usize); // minimum, average and maximum
+        v
+    }));
+    S_OK
+}
+
+unsafe extern "system" fn chat_get_counters(_: *mut c_void, out: *mut *mut c_void) -> HRESULT {
+    if out.is_null() { return E_POINTER; }
+    static COUNTERS: OnceLock<GenericXboxVtbl> = OnceLock::new();
+    *out = chat_object("Microsoft.Xbox.GameChat.ChatPerformanceCounters", COUNTERS.get_or_init(|| {
+        let mut v = *generic_vtbl();
+        v.slots[6..=10].fill(chat_get_time as usize); // capture, send, render, audio thread, period
+        v.slots[11..=12].fill(chat_get_zero as usize); // incoming and outgoing bandwidth
+        v
+    }));
+    S_OK
+}
+
+unsafe extern "system" fn chat_get_settings(_: *mut c_void, out: *mut *mut c_void) -> HRESULT {
+    if out.is_null() { return E_POINTER; }
+    *out = new_generic_xbox("Microsoft.Xbox.GameChat.ChatManagerSettings");
+    S_OK
+}
+
+unsafe extern "system" fn chat_local_user(this: *mut c_void, _: u8, _: *mut c_void, out: *mut *mut c_void) -> HRESULT {
+    stub_async_action_0(this, out)
+}
+
+unsafe extern "system" fn chat_remove_console(this: *mut c_void, _: *mut c_void, out: *mut *mut c_void) -> HRESULT {
+    stub_async_action_0(this, out)
+}
+
+unsafe extern "system" fn chat_has_mic_focus(_: *mut c_void, out: *mut u8) -> HRESULT {
+    if out.is_null() { return E_POINTER; }
+    *out = 0;
+    S_OK
+}
+
+unsafe extern "system" fn chat_activate(_: *mut c_void, out: *mut *mut c_void) -> HRESULT {
+    if out.is_null() { return E_POINTER; }
+    static MANAGER: OnceLock<GenericXboxVtbl> = OnceLock::new();
+    *out = chat_object("Microsoft.Xbox.GameChat.ChatManager", MANAGER.get_or_init(|| {
+        let mut v = *generic_vtbl();
+        v.slots[6] = chat_get_settings as usize;
+        v.slots[26] = chat_local_user as usize; // AddLocalUserToChatChannelAsync
+        v.slots[27] = chat_local_user as usize; // RemoveLocalUserFromChatChannelAsync
+        v.slots[29] = chat_remove_console as usize;
+        v.slots[30] = user_empty_vec as usize; // GetChatUsers
+        v.slots[31] = user_empty_vec as usize; // GetChatChannels
+        v.slots[32] = chat_get_counters as usize;
+        v.slots[33] = chat_has_mic_focus as usize;
+        v
+    }));
+    S_OK
+}
+
+fn new_chat_manager_factory() -> *mut c_void {
+    static FACTORY: OnceLock<GenericXboxVtbl> = OnceLock::new();
+    chat_object("Microsoft.Xbox.GameChat.ChatManager", FACTORY.get_or_init(|| {
+        let mut v = *generic_factory_vtbl();
+        v.slots[6] = chat_activate as usize;
+        v
+    }))
 }
 
 // ---------------------------------------------------------------------------------------
@@ -2485,7 +2647,7 @@ unsafe extern "system" fn buf_qi(this: *mut c_void, riid: *const Guid, ppv: *mut
     if ppv.is_null() { return E_POINTER; }
     let obj = this as *mut BufferObj;
     let g = *riid;
-    if g == IID_INOMARSHAL {
+    if is_unimplemented_probe_iid(g) {
         *ppv = ptr::null_mut();
         return E_NOINTERFACE;
     }
@@ -2600,7 +2762,7 @@ unsafe fn new_kvp_obj(key: String, data: Vec<u8>) -> *mut c_void {
 unsafe extern "system" fn kvp_qi(this: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
     if ppv.is_null() { return E_POINTER; }
     let g = *riid;
-    if g == IID_INOMARSHAL { *ppv = ptr::null_mut(); return E_NOINTERFACE; }
+    if is_unimplemented_probe_iid(g) { *ppv = ptr::null_mut(); return E_NOINTERFACE; }
     if g == IID_IMARSHAL || g == IID_IMARSHAL2 {
         return ftm_qi(this, &(*(this as *const KeyValuePairObj)).ftm, riid, ppv);
     }
@@ -2659,7 +2821,7 @@ unsafe fn new_map_iterator(entries: Vec<(String, Vec<u8>)>) -> *mut c_void {
 unsafe extern "system" fn miter_qi(this: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
     if ppv.is_null() { return E_POINTER; }
     let g = *riid;
-    if g == IID_INOMARSHAL { *ppv = ptr::null_mut(); return E_NOINTERFACE; }
+    if is_unimplemented_probe_iid(g) { *ppv = ptr::null_mut(); return E_NOINTERFACE; }
     if g == IID_IMARSHAL || g == IID_IMARSHAL2 {
         return ftm_qi(this, &(*(this as *const MapIteratorObj)).ftm, riid, ppv);
     }
@@ -2763,7 +2925,7 @@ unsafe extern "system" fn mv_qi(this: *mut c_void, riid: *const Guid, ppv: *mut 
     if ppv.is_null() { return E_POINTER; }
     let obj = this as *mut MapViewObj;
     let g = *riid;
-    if g == IID_INOMARSHAL { *ppv = ptr::null_mut(); return E_NOINTERFACE; }
+    if is_unimplemented_probe_iid(g) { *ppv = ptr::null_mut(); return E_NOINTERFACE; }
     if g == IID_IMARSHAL || g == IID_IMARSHAL2 {
         return ftm_qi(this, &(*obj).ftm, riid, ppv);
     }
@@ -2910,7 +3072,7 @@ unsafe fn new_container_info_iterator(
 unsafe extern "system" fn citer_qi(this: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
     if ppv.is_null() { return E_POINTER; }
     let g = *riid;
-    if g == IID_INOMARSHAL { *ppv = ptr::null_mut(); return E_NOINTERFACE; }
+    if is_unimplemented_probe_iid(g) { *ppv = ptr::null_mut(); return E_NOINTERFACE; }
     if g == IID_IMARSHAL || g == IID_IMARSHAL2 {
         return ftm_qi(this, &(*(this as *const ContainerInfoIteratorObj)).ftm, riid, ppv);
     }
@@ -3067,7 +3229,7 @@ unsafe extern "system" fn civ_qi(this: *mut c_void, riid: *const Guid, ppv: *mut
     if ppv.is_null() { return E_POINTER; }
     let obj = this as *mut ContainerInfoViewObj;
     let g = *riid;
-    if g == IID_INOMARSHAL { *ppv = ptr::null_mut(); return E_NOINTERFACE; }
+    if is_unimplemented_probe_iid(g) { *ppv = ptr::null_mut(); return E_NOINTERFACE; }
     if g == IID_IMARSHAL || g == IID_IMARSHAL2 {
         return ftm_qi(this, &(*obj).ftm, riid, ppv);
     }
@@ -3255,7 +3417,7 @@ unsafe fn new_blob_info_iterator(items: Vec<(String, u32)>) -> *mut c_void {
 unsafe extern "system" fn biter_qi(this: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
     if ppv.is_null() { return E_POINTER; }
     let g = *riid;
-    if g == IID_INOMARSHAL { *ppv = ptr::null_mut(); return E_NOINTERFACE; }
+    if is_unimplemented_probe_iid(g) { *ppv = ptr::null_mut(); return E_NOINTERFACE; }
     if g == IID_IMARSHAL || g == IID_IMARSHAL2 {
         return ftm_qi(this, &(*(this as *const BlobInfoIteratorObj)).ftm, riid, ppv);
     }
@@ -3356,7 +3518,7 @@ unsafe extern "system" fn biv_qi(this: *mut c_void, riid: *const Guid, ppv: *mut
     if ppv.is_null() { return E_POINTER; }
     let obj = this as *mut BlobInfoViewObj;
     let g = *riid;
-    if g == IID_INOMARSHAL { *ppv = ptr::null_mut(); return E_NOINTERFACE; }
+    if is_unimplemented_probe_iid(g) { *ppv = ptr::null_mut(); return E_NOINTERFACE; }
     if g == IID_IMARSHAL || g == IID_IMARSHAL2 {
         return ftm_qi(this, &(*obj).ftm, riid, ppv);
     }
@@ -3782,7 +3944,7 @@ unsafe extern "system" fn css_qi(this: *mut c_void, riid: *const Guid, ppv: *mut
     if ppv.is_null() { return E_POINTER; }
     let obj = this as *mut ConnectedStorageSpaceObj;
     let g = *riid;
-    if g == IID_INOMARSHAL {
+    if is_unimplemented_probe_iid(g) {
         *ppv = ptr::null_mut();
         return E_NOINTERFACE;
     }
@@ -3811,7 +3973,7 @@ unsafe extern "system" fn csc_qi(this: *mut c_void, riid: *const Guid, ppv: *mut
     if ppv.is_null() { return E_POINTER; }
     let obj = this as *mut ConnectedStorageContainerObj;
     let g = *riid;
-    if g == IID_INOMARSHAL {
+    if is_unimplemented_probe_iid(g) {
         *ppv = ptr::null_mut();
         return E_NOINTERFACE;
     }
@@ -3922,7 +4084,7 @@ unsafe extern "system" fn sqr_qi(this: *mut c_void, riid: *const Guid, ppv: *mut
     if ppv.is_null() { return E_POINTER; }
     let obj = this as *mut StorageQueryResultObj;
     let g = *riid;
-    if g == IID_INOMARSHAL {
+    if is_unimplemented_probe_iid(g) {
         *ppv = ptr::null_mut();
         return E_NOINTERFACE;
     }
@@ -4267,7 +4429,7 @@ unsafe fn new_account_picker_result() -> *mut c_void {
 unsafe extern "system" fn apr_qi(this: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
     if ppv.is_null() { return E_POINTER; }
     let g = *riid;
-    if g == IID_INOMARSHAL { *ppv = ptr::null_mut(); return E_NOINTERFACE; }
+    if is_unimplemented_probe_iid(g) { *ppv = ptr::null_mut(); return E_NOINTERFACE; }
     if g == IID_IMARSHAL || g == IID_IMARSHAL2 {
         return ftm_qi(this, &(*(this as *const AccountPickerResultObj)).ftm, riid, ppv);
     }
@@ -4454,7 +4616,7 @@ unsafe extern "system" fn pending_hs_qi(
     }
     let obj = this as *mut PendingAsyncHStringObj;
     let g = *riid;
-    if g == IID_INOMARSHAL {
+    if is_unimplemented_probe_iid(g) {
         *ppv = ptr::null_mut();
         return E_NOINTERFACE;
     }
@@ -5130,7 +5292,7 @@ unsafe fn new_verify_string_result() -> *mut c_void {
 unsafe extern "system" fn vsr_qi(this: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
     if ppv.is_null() { return E_POINTER; }
     let g = *riid;
-    if g == IID_INOMARSHAL { *ppv = ptr::null_mut(); return E_NOINTERFACE; }
+    if is_unimplemented_probe_iid(g) { *ppv = ptr::null_mut(); return E_NOINTERFACE; }
     if g == IID_IMARSHAL || g == IID_IMARSHAL2 {
         return ftm_qi(this, &(*(this as *const VerifyStringResultObj)).ftm, riid, ppv);
     }
@@ -5257,12 +5419,13 @@ unsafe extern "system" fn xlc_svc_async_stub(
     a8: usize,
     a9: usize,
     a10: usize,
+    a11: usize,
 ) -> HRESULT {
     let sp_anchor: usize = 0;
     let sp = &sp_anchor as *const usize as usize;
     // Check common 1..6-argument out-slots first so stale stack values beyond the real
-    // argument count cannot shadow the true out-parameter, then fall back to 7..10-arg calls.
-    let candidates = [a6, a5, a4, a3, a2, a1, a7, a8, a9, a10];
+    // argument count cannot shadow the true out-parameter, then fall back to 7..11-arg calls.
+    let candidates = [a6, a5, a4, a3, a2, a1, a7, a8, a9, a10, a11];
     let mut filled = false;
     for &c in &candidates {
         // Caller's WinRT ComPtr<IAsyncOperation<T>> out-slot lives on the stack right above
@@ -5590,17 +5753,19 @@ fn sdat_instance_vtbl() -> &'static [usize; 40] {
         let mut s = [sr_noop as usize; 40];
         s[0] = user_qi as usize; s[1] = static_add_ref as usize; s[2] = static_release as usize;
         s[3] = stub_get_iids as usize; s[4] = sr_info_desc as usize; s[5] = stub_get_trust as usize;
-        s[6] = xlc_svc_async_stub as usize;  // CreateAssociationAsync
-        s[7] = xlc_svc_async_stub as usize;  // CreateAssociationForMultiplayerSessionAsync
-        s[8] = xlc_svc_async_stub as usize;  // CreateAssociationNamedSocketAsync
-        s[9] = xlc_svc_async_stub as usize;  // CreateCertificateRequestAsync
-        s[10] = xlc_svc_async_stub as usize; // InstallCertificateAsync
-        s[13] = sdat_get_name as usize;      // get_Name
-        s[14] = sdat_get_sock_desc as usize; // get_InitiatorSocketDescription
-        s[15] = sdat_get_sock_desc as usize; // get_AcceptorSocketDescription
-        s[16] = sdat_get_u32_zero as usize;  // get_AllowedUsages
-        s[17] = sdat_get_templates as usize; // get_Associations -> IVectorView
-        s[18] = sdat_get_u32_zero as usize;  // get_MultiplayerSessionRequirement
+        // ISecureDeviceAssociationTemplate (Windows.Xbox.Networking) vtable layout:
+        s[6] = stub_add_event as usize;      // add_AssociationIncoming
+        s[7] = stub_remove_event as usize;   // remove_AssociationIncoming
+        s[8] = xlc_svc_async_stub as usize;  // CreateAssociationAsync
+        s[9] = xlc_svc_async_stub as usize;  // CreateAssociationForCreateUsingPeerIdAsync / NamedSocketAsync
+        s[10] = xlc_svc_async_stub as usize; // CreateCertificateRequestAsync
+        s[11] = xlc_svc_async_stub as usize; // InstallCertificateAsync
+        s[12] = sdat_get_name as usize;      // get_Name
+        s[13] = sdat_get_sock_desc as usize; // get_InitiatorSocketDescription
+        s[14] = sdat_get_sock_desc as usize; // get_AcceptorSocketDescription
+        s[15] = sdat_get_u32_zero as usize;  // get_AllowedUsages
+        s[16] = sdat_get_templates as usize; // get_Associations -> IVectorView
+        s[17] = sdat_get_u32_zero as usize;  // get_MultiplayerSessionRequirement
         s
     })
 }
@@ -5742,6 +5907,10 @@ pub unsafe fn get_activation_factory(
             *ppv = p as *mut c_void;
             S_OK
         }
+        "Microsoft.Xbox.GameChat.ChatManager" => {
+            *ppv = new_chat_manager_factory();
+            S_OK
+        }
         _ => {
             let leaked: &'static str = Box::leak(class_name.to_string().into_boxed_str());
             crate::xlog_info!("era_xbox: providing generic WinRT factory for '{leaked}' ({riid})");
@@ -5832,6 +6001,121 @@ mod tests {
             com_release(biter);
             com_release(biter_iface);
             com_release(bview);
+        }
+    }
+
+    unsafe fn getter(obj: *mut c_void, slot: usize) -> *mut c_void {
+        assert!(!obj.is_null());
+        let vtbl = *(obj as *const *const usize);
+        let get: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT =
+            std::mem::transmute(*vtbl.add(slot));
+        let mut out = ptr::null_mut();
+        assert_eq!(get(obj, &mut out), S_OK);
+        assert!(!out.is_null());
+        out
+    }
+
+    #[test]
+    fn user_rejects_unimplemented_probes_and_resolves_after_source_release() {
+        unsafe {
+            let user = &LOCAL_USER as *const _ as *mut c_void;
+            for iid in [IID_INOMARSHAL, IID_IEQUATABLE, IID_IPRINTABLE, IID_IPROPERTY_VALUE, IID_ISTRINGABLE] {
+                let mut out = user;
+                assert_eq!(user_qi(user, &iid, &mut out), E_NOINTERFACE);
+                assert!(out.is_null());
+            }
+            let source = com_qi(user, &IID_IWEAK_REFERENCE_SOURCE);
+            assert!(!source.is_null());
+            assert_ne!(source, user);
+            assert_eq!(com_qi(source, &IID_IUNKNOWN), user);
+            let weak = getter(source, 3);
+            com_release(source);
+            let vtbl = *(weak as *const *const usize);
+            let resolve: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> HRESULT =
+                std::mem::transmute(*vtbl.add(3));
+            let mut out = ptr::null_mut();
+            assert_eq!(resolve(weak, &IID_IUSER, &mut out), S_OK);
+            assert_eq!(out, user);
+            assert_eq!(resolve(weak, &IID_IEQUATABLE, &mut out), E_NOINTERFACE);
+            assert!(out.is_null());
+            com_release(weak);
+        }
+    }
+
+    #[test]
+    fn offline_token_and_picture_operations_return_errors() {
+        unsafe {
+            let null = ptr::null_mut();
+            let mut ops = [ptr::null_mut(); 4];
+            assert_eq!(user_token_1(null, null, null, null, &mut ops[0]), S_OK);
+            assert_eq!((USER_STATICS_VTBL.get_tok_2)(null, null, null, null, 0, ptr::null(), &mut ops[1]), S_OK);
+            assert_eq!(user_token_3(null, null, null, null, null, &mut ops[2]), S_OK);
+            assert_eq!(udi_pic_async(null, 0, null, &mut ops[3]), S_OK);
+            for op in ops {
+                assert!(!op.is_null());
+                let info = com_qi(op, &IID_IASYNC_INFO);
+                assert!(!info.is_null());
+                let mut status = -1;
+                assert_eq!(async_get_status(info, &mut status), S_OK);
+                assert_eq!(status, 3);
+                let mut out = op;
+                assert_eq!(async_get_results(op, &mut out), 0x8000_4005_u32 as i32);
+                assert!(out.is_null());
+                com_release(info);
+                com_release(op);
+            }
+        }
+    }
+
+    #[test]
+    fn association_template_exposes_name_and_initiator_socket() {
+        unsafe {
+            let mut template = ptr::null_mut();
+            assert_eq!(sdat_get_by_name(ptr::null_mut(), ptr::null_mut(), &mut template), S_OK);
+            let name = getter(template, 12);
+            assert_eq!(hstring_to_string(name), "Default");
+            delete_hstring(name);
+            let socket = getter(template, 13);
+            let vtbl = *(socket as *const *const usize);
+            let lower: unsafe extern "system" fn(*mut c_void, *mut u16) -> HRESULT =
+                std::mem::transmute(*vtbl.add(8));
+            let mut port = 0;
+            assert_eq!(lower(socket, &mut port), S_OK);
+            assert_eq!(port, 1000);
+        }
+    }
+
+    #[test]
+    fn offline_chat_exposes_performance_times_and_empty_users() {
+        unsafe {
+            let mut factory = ptr::null_mut();
+            assert_eq!(get_activation_factory("Microsoft.Xbox.GameChat.ChatManager",
+                &IID_IACTIVATION_FACTORY, &mut factory), S_OK);
+            let manager = getter(factory, 6);
+            let counters = getter(manager, 32);
+            let time = getter(counters, 9);
+            let vtbl = *(time as *const *const usize);
+            let get_avg: unsafe extern "system" fn(*mut c_void, *mut f64) -> HRESULT =
+                std::mem::transmute(*vtbl.add(7));
+            let mut avg = 1.0;
+            assert_eq!(get_avg(time, &mut avg), S_OK);
+            assert_eq!(avg, 0.0);
+            let users = getter(manager, 30);
+            let mut size = 1;
+            assert_eq!(vv_get_size(users, &mut size), S_OK);
+            assert_eq!(size, 0);
+            for obj in [users, time, counters, manager, factory] { com_release(obj); }
+        }
+    }
+
+    #[test]
+    fn offline_service_sets_the_eleventh_out_argument() {
+        unsafe {
+            let mut op: *mut c_void = ptr::null_mut();
+            let out = &mut op as *mut *mut c_void as usize;
+            assert_eq!(xlc_svc_async_stub(ptr::null_mut(), 1, 2, 3, 0, 1, 0, 1, 1, 1, 0x40, out), S_OK);
+            assert!(!op.is_null());
+            com_release(op);
         }
     }
 }
