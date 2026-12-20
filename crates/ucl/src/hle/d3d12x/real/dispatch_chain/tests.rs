@@ -4202,10 +4202,8 @@ fn execute_indirect_room_zero_without_whole_scales_rounds_and_writes_every_group
     impl Drop for ChainCleanup {
         fn drop(&mut self) {
             forget(self.key);
-            scratch_pool::remove_shared_slot_for_test(
-                self.dev_raw,
-                scratch_pool::ShareListType::Compute,
-            );
+            // The shrunk private buffer is recycled on allocator reset.
+            scratch_pool::remove_device_for_test(self.dev_raw);
             LEDGER.charged.fetch_sub(self.fill_bytes, Ordering::AcqRel);
         }
     }
