@@ -2,13 +2,17 @@
 
 use super::*;
 
-/// One update per mid-call drain, never per page. The scope is reset by
+/// Updated per drain or speculative batch, never per page. The scope is reset by
 /// AwayReclaimScope at the beginning and end of an individual mapping.
 #[derive(Default, Clone, Copy)]
 pub(super) struct HomeDrains {
     sum: usize,
     high: usize,
     drains: usize,
+    // Frozen for the whole call so the sparse flush and drain always use the same threshold.
+    tight: bool,
+    skipped_dest_pages: usize,
+    skipped_home_batches: usize,
 }
 
 impl HomeDrains {
@@ -17,6 +21,39 @@ impl HomeDrains {
         self.high = self.high.max(pages);
         self.drains = self.drains.saturating_add(1);
     }
+
+    fn skip_dest_run(&mut self, pages: usize) -> bool {
+        if self.tight {
+            self.skipped_dest_pages = self.skipped_dest_pages.saturating_add(pages);
+        }
+        self.tight
+    }
+
+    fn skip_home_batch(&mut self) -> bool {
+        if self.tight {
+            self.skipped_home_batches = self.skipped_home_batches.saturating_add(1);
+        }
+        self.tight
+    }
+}
+
+// UCL_MOVE_PRESSURE=1: avoid allocating the remaining destinations/backup homes before
+// the first page moves. Small calls retain the fast path. The limit covers pending home
+// returns only, never the separate deferred OS decommits or a mandatory at-home mapping.
+const TIGHT_GIVE_BACK_PAGES: usize = 128; // 8 MiB
+
+fn limit_moves_for(enabled: bool, n: usize, level: crate::hle::d3d12x::governor::Level) -> bool {
+    enabled && n > TIGHT_GIVE_BACK_PAGES && level >= crate::hle::d3d12x::governor::Level::Hard
+}
+
+fn limit_moves(n: usize) -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if n <= TIGHT_GIVE_BACK_PAGES {
+        return false;
+    }
+    let enabled = *ENABLED.get_or_init(|| std::env::var("UCL_MOVE_PRESSURE").as_deref() == Ok("1"));
+    // level() is Green when the governor is disabled, not yet sampled or observing only.
+    limit_moves_for(enabled, n, crate::hle::d3d12x::governor::level())
 }
 
 mod home_trace {
@@ -61,6 +98,22 @@ mod home_trace {
         scatter: bool, null: bool, n: usize, os: usize, sparse: usize, early: HomeDrains,
         tail: usize, ok: bool, map_us: u128, tail_us: u128,
     ) {
+        // Count eligible precommit attempts skipped, not pages saved. A home batch
+        // might have found no homes to commit and the eventual copies still run.
+        if early.tight {
+            static TIGHT_CALLS: AtomicU64 = AtomicU64::new(0);
+            static DEST_PAGES: AtomicU64 = AtomicU64::new(0);
+            static HOME_BATCHES: AtomicU64 = AtomicU64::new(0);
+            let dest = DEST_PAGES.fetch_add(early.skipped_dest_pages as u64, Relaxed) + early.skipped_dest_pages as u64;
+            let homes = HOME_BATCHES.fetch_add(early.skipped_home_batches as u64, Relaxed) + early.skipped_home_batches as u64;
+            let calls = TIGHT_CALLS.fetch_add(1, Relaxed).wrapping_add(1);
+            if calls.is_power_of_two() || !ok {
+                crate::xlog_info!(
+                    "kernelx: move pressure calls={calls} skip_dest_precommit_pages={dest} skip_home_ahead_batches={homes} last_scatter={} n={n} early={} drains={} largest={} tail={tail} ok={} map_us={map_us} tail_us={tail_us}",
+                    scatter as u8, early.sum, early.drains, early.high, ok as u8
+                );
+            }
+        }
         static ACTIVE: OnceLock<bool> = OnceLock::new();
         if n <= 512 || !*ACTIVE.get_or_init(|| std::env::var("UCL_TRACE_HOME_RETURNS").as_deref() == Ok("1")) {
             return;
@@ -259,12 +312,12 @@ thread_local! {
     pub(super) static GIVE_BACK_PAGES_OVERRIDE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
-fn give_back_pages() -> usize {
+fn give_back_pages(away: &Away) -> usize {
     #[cfg(test)]
     if let Some(n) = GIVE_BACK_PAGES_OVERRIDE.with(|v| v.get()) {
         return n;
     }
-    GIVE_BACK_PAGES
+    if away.reclaim.home_drains.tight { TIGHT_GIVE_BACK_PAGES } else { GIVE_BACK_PAGES }
 }
 
 /// Pages `map_pages` mapped in a sparse window, told to `sparse::committed` once per run of
@@ -484,14 +537,14 @@ impl DeferredSparseOps {
 }
 
 /// A page's data went from `home` to another address: a home in a sparse window is
-/// decommitted at the end of the call or every 256 MB (`give_back_homes`; its GPU tiles go too: the GPU does
+/// decommitted at the end of the call or at the home limit (`give_back_homes`; its GPU tiles go too: the GPU does
 /// not see the page while it is away). True if homes were given back now.
 unsafe fn move_home_away(away: &mut Away, home: usize) -> bool {
     if lazy_home(home) {
         away.gone.insert(home);
-        // (256 MB at a time: a call that maps gigabytes would otherwise hold them twice until
+        // (256 MiB or 8 MiB at a time: a call that maps gigabytes would otherwise hold them twice until
         // it ends)
-        if away.gone.len() >= give_back_pages() {
+        if away.gone.len() >= give_back_pages(away) {
             give_back_homes(away);
             return true;
         }
@@ -1031,6 +1084,10 @@ pub(super) const HOMES_AHEAD: usize = 1024;
 /// of VRAM for unmapped backup homes). A home committed already (another page may be mapped at
 /// that address, given up in this call), or that cannot be, is left to `home_again`.
 pub(super) unsafe fn commit_homes_ahead(away: &mut Away, ats: impl Iterator<Item = usize>) {
+    // home_again handles each required copy just in time, as for an unsuccessful speculative commit.
+    if away.reclaim.home_drains.skip_home_batch() {
+        return;
+    }
     let mut homes: Vec<usize> = ats
         .filter_map(|at| away.at.get(&at).filter(|_| !lazy::is_marked(at)).and_then(|&p| page_home(p)))
         .filter(|&h| lazy_home(h) && !away.gone.contains(&h))
@@ -1794,7 +1851,7 @@ unsafe fn find_scatter_pending_conflict(
 pub unsafe extern "system" fn MapTitlePhysicalPages(va: *mut c_void, n: usize, _t: u32, _p: u32, arr: *mut usize) -> *mut c_void {
     // Cleanup, tracing and dropping the page vectors can change the thread's
     // last error. Publish the mapping failure only after all of them have run.
-    page_map_ptr(map_title_pages(va, n, arr))
+    page_map_ptr(map_title_pages(va, n, arr, limit_moves(n)))
 }
 
 unsafe fn page_map_ptr(result: Result<*mut c_void, u32>) -> *mut c_void {
@@ -1804,7 +1861,7 @@ unsafe fn page_map_ptr(result: Result<*mut c_void, u32>) -> *mut c_void {
     })
 }
 
-unsafe fn map_title_pages(va: *mut c_void, n: usize, arr: *mut usize) -> Result<*mut c_void, u32> {
+unsafe fn map_title_pages(va: *mut c_void, n: usize, arr: *mut usize, tight: bool) -> Result<*mut c_void, u32> {
     let _cost = super::super::api_cost::time(super::super::api_cost::Call::PhysicalPages);
     let _phys_span = crate::hle::d3d12x::barrier_stats::title_other_span(
         crate::hle::d3d12x::barrier_stats::TitleOtherPart::Phys,
@@ -1820,6 +1877,7 @@ unsafe fn map_title_pages(va: *mut c_void, n: usize, arr: *mut usize) -> Result<
     let pending_guard;
     {
         let mut away = AwayReclaimScope::begin(g.get_or_insert_with(Away::default));
+        away.reclaim.home_drains.tight = tight;
         let changing = changing_pages(&away, [(va as usize, n, if arr.is_null() || n == 0 { 0 } else { *arr })]);
         t0 = std::time::Instant::now();
         r = map_pages_with(&mut away, va, n, arr, Some(&mut defer), Some(&mut sparse_ops), None, None, None);
@@ -1852,7 +1910,7 @@ unsafe fn map_title_pages(va: *mut c_void, n: usize, arr: *mut usize) -> Result<
         t1.duration_since(t0).as_nanos().min(u64::MAX as u128) as u64,
         t2.duration_since(t1).as_nanos().min(u64::MAX as u128) as u64,
     );
-    if n > 512 {
+    if n > 512 || early.tight {
         let error = fnd::GetLastError();
         home_trace::observe(
             false, arr.is_null(), n, defer.os_decommit.len(), defer.sparse.len(), early, tail, r.is_ok(),
@@ -2070,8 +2128,10 @@ unsafe fn map_pages_with(
         let home_comms = query_committed_pages(&home_addrs);
         cached_states.reserve(n);
         let mut run_start: Option<usize> = None;
-        let flush_pre_run = |start: usize, end: usize, pre_committed: &mut [bool]| {
-            if end - start < 2 {
+        let drains = &mut away.reclaim.home_drains;
+        let mut flush_pre_run = |start: usize, end: usize, pre_committed: &mut [bool]| {
+            // Leave pre_committed false so the existing per-page commit/recovery path runs.
+            if end - start < 2 || drains.skip_dest_run(end - start) {
                 return;
             }
             let run_base = base + start * PHYS_PAGE;
@@ -2252,7 +2312,7 @@ unsafe fn map_pages_with(
             away.page.insert(p, at);
             away.title.insert(at, p);
             if home_was_lazy_sparse {
-                if away.gone.len() + 1 >= give_back_pages() {
+                if away.gone.len() + 1 >= give_back_pages(away) {
                     ops.flush();
                 }
                 if move_home_away(away, home) {
@@ -2309,7 +2369,7 @@ unsafe fn map_pages_with(
                 page_placed(p, at, false, true);
             }
             if home != at {
-                if away.gone.len() + 1 >= give_back_pages() {
+                if away.gone.len() + 1 >= give_back_pages(away) {
                     ops.flush();
                 }
                 if move_home_away(away, home) {
@@ -2338,7 +2398,7 @@ unsafe fn map_pages_with(
             away.title.insert(at, p);
             page_placed(p, at, false, true);
             if home_was_lazy_sparse {
-                if away.gone.len() + 1 >= give_back_pages() {
+                if away.gone.len() + 1 >= give_back_pages(away) {
                     ops.flush();
                 }
                 if move_home_away(away, home) {
@@ -2453,6 +2513,7 @@ pub unsafe extern "system" fn XMemMapPhysicalPagesScatter(addresses: *const *mut
         fnd::SetLastError(fnd::ERROR_INVALID_PARAMETER);
         return 0;
     }
+    let tight = limit_moves(n);
     let mut g = lock_away_waiting_pending(|away| find_scatter_pending_conflict(away, addresses, n, pages));
     let t0;
     let t1;
@@ -2464,6 +2525,7 @@ pub unsafe extern "system" fn XMemMapPhysicalPagesScatter(addresses: *const *mut
     let pending_guard;
     {
         let mut away = AwayReclaimScope::begin(g.get_or_insert_with(Away::default));
+        away.reclaim.home_drains.tight = tight;
         let first_page = |i: usize| if pages.is_null() { 0 } else { *pages.add(i) as usize };
         let changing = changing_pages(&away, (0..n).map(|i| (*addresses.add(i) as usize, 1, first_page(i))));
         t0 = std::time::Instant::now();
@@ -2628,7 +2690,7 @@ pub unsafe extern "system" fn XMemMapPhysicalPagesScatter(addresses: *const *mut
         t1.duration_since(t0).as_nanos().min(u64::MAX as u128) as u64,
         t2.duration_since(t1).as_nanos().min(u64::MAX as u128) as u64,
     );
-    if n > 512 {
+    if n > 512 || early.tight {
         let error = fnd::GetLastError();
         home_trace::observe(
             true, pages.is_null(), n, defer.os_decommit.len(), defer.sparse.len(), early, tail, ok,
@@ -2694,6 +2756,93 @@ pub(crate) unsafe fn test_scatter_with_hook(
 mod batch_coalesce_tests {
     #![cfg(feature = "t-core-host")]
     use super::*;
+
+    #[test]
+    fn move_pressure_disabled_green_soft_and_small_calls_keep_batches() {
+        use crate::hle::d3d12x::governor::Level::*;
+        for (on, n, level) in [
+            (false, 4096, Critical),
+            (false, 4096, Hard),
+            (true, 4096, Green),
+            (true, 4096, Soft),
+            (true, 128, Critical),
+        ] {
+            let mut away = Away::default();
+            away.reclaim.home_drains.tight = limit_moves_for(on, n, level);
+            assert_eq!(give_back_pages(&away), 4096);
+            let d = &mut away.reclaim.home_drains;
+            assert!(!d.skip_home_batch());
+            assert!(!d.skip_dest_run(n));
+            assert_eq!((d.skipped_dest_pages, d.skipped_home_batches), (0, 0));
+        }
+    }
+
+    #[test]
+    fn move_pressure_hard_and_critical_limit_is_scoped_to_one_map() {
+        use crate::hle::d3d12x::governor::Level::*;
+        let mut state = Away::default();
+        for level in [Hard, Critical] {
+            {
+                let mut away = AwayReclaimScope::begin(&mut state);
+                away.reclaim.home_drains.tight = limit_moves_for(true, 129, level);
+                assert_eq!(give_back_pages(&away) * PHYS_PAGE, 8 << 20);
+                let d = &mut away.reclaim.home_drains;
+                assert!(d.skip_dest_run(65));
+                assert!(d.skip_dest_run(64));
+                // The home lookahead must stop before reading even one address.
+                unsafe { commit_homes_ahead(&mut away, std::iter::once_with(|| panic!("unexpected lookahead"))) };
+                let d = away.reclaim.home_drains;
+                assert_eq!((d.skipped_dest_pages, d.skipped_home_batches), (129, 1));
+            }
+            assert_eq!(give_back_pages(&state), 4096);
+            let d = state.reclaim.home_drains;
+            assert_eq!((d.skipped_dest_pages, d.skipped_home_batches), (0, 0));
+        }
+    }
+
+    /// A real contiguous map followed by a null-array unmap. Observe commit sizes and
+    /// the first home at the 129th copy without injecting a failure or changing global policy.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "native Windows VM, run alone with --test-threads=1"]
+    fn move_pressure_roundtrip_returns_old_homes_early_and_preserves_every_byte() {
+        use crate::hle::d3d12x::governor::Level;
+        const N: usize = TIGHT_GIVE_BACK_PAGES + 1;
+        const BYTES: usize = N * PHYS_PAGE;
+        unsafe {
+            assert!(crate::gpu::uma::get().is_some());
+            let home = mem::VirtualAlloc(std::ptr::null(), BYTES, mem::MEM_RESERVE | mem::MEM_COMMIT, mem::PAGE_READWRITE) as usize;
+            let dst = mem::VirtualAlloc(std::ptr::null(), BYTES, mem::MEM_RESERVE, mem::PAGE_READWRITE);
+            assert!(home != 0 && !dst.is_null());
+            let first = NEXT_PAGE_INDEX.fetch_add(N, Ordering::Relaxed);
+            let mut pages: Vec<_> = (first..first + N).map(page_number).collect();
+            assert!(PHYS_BLOCKS.lock().unwrap().insert(first, PhysBlock::new(N, home)).is_none());
+            let bytes: Vec<u8> = (0..BYTES).map(|i| (i * 13 + i / PHYS_PAGE) as u8).collect();
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), home as *mut u8, BYTES);
+            let observed = std::rc::Rc::new(std::cell::Cell::new((0usize, 0usize, false)));
+            let samples = observed.clone();
+            let dest = dst as usize;
+            let hook = lazy::set_commit_fail_hook(move |start, len| {
+                let (to_dest, to_home, early) = samples.get();
+                if (dest..dest + BYTES).contains(&start) {
+                    let last = start == dest + BYTES - PHYS_PAGE;
+                    samples.set((to_dest.max(len), to_home, early || (last && !committed_page(home))));
+                } else if (home..home + BYTES).contains(&start) {
+                    samples.set((to_dest, to_home.max(len), early));
+                }
+                false
+            });
+            let tight = limit_moves_for(true, N, Level::Hard);
+            assert_eq!(map_title_pages(dst, N, pages.as_mut_ptr(), tight), Ok(dst));
+            assert_eq!(std::slice::from_raw_parts(dst.cast::<u8>(), BYTES), bytes.as_slice());
+            assert_eq!(map_title_pages(dst, N, std::ptr::null_mut(), tight), Ok(dst));
+            drop(hook);
+            assert_eq!(observed.get(), (PHYS_PAGE, PHYS_PAGE, true));
+            assert_eq!(std::slice::from_raw_parts(home as *const u8, BYTES), bytes.as_slice());
+            assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), N, pages.as_mut_ptr()), 1);
+            assert_ne!(mem::VirtualFree(dst, 0, mem::MEM_RELEASE), 0);
+        }
+    }
 
     /// Model two AllocateTitlePhysicalPages plain fallbacks without exhausting UMA.
     /// Real Windows VM, real map/copy-back and release. No GPU submits.
