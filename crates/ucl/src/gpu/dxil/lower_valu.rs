@@ -1035,7 +1035,7 @@ impl Lw {
             "v_lshlrev_b32" => self.shl(b, a),
             "v_lshrrev_b32" => self.lshr(b, a),
             "v_ashrrev_i32" => self.ashr(b, a),
-            // VOP3 abs / neg act on the sources' sign bit, as on a float (RDNA2, AnyPS5#25964)
+            // VOP3 abs / neg act on the sources' sign bit, as on a float (RDNA2)
             "v_lshl_add_u32" | "v_add_lshl_u32" => {
                 let (a, b, c) = (self.bsrc(&m, 0, a), self.bsrc(&m, 1, b), self.bsrc(&m, 2, c));
                 if name == "v_lshl_add_u32" {
@@ -1084,7 +1084,7 @@ impl Lw {
                 self.add(n, b)
             }
             "v_perm_b32" => self.perm_b32(a, b, c),
-            // abs / neg on the sources' sign bit (RDNA2, AnyPS5#25799: on src1 it reaches the result)
+            // On RDNA2, abs / neg on the sign bit of src1 affect the result.
             "v_alignbit_b32" | "v_alignbyte_b32" => {
                 let (a, b, c) = (self.bsrc(&m, 0, a), self.bsrc(&m, 1, b), self.bsrc(&m, 2, c));
                 if name == "v_alignbit_b32" {

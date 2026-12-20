@@ -20,9 +20,8 @@
 //! On unless `UCL_DEPTH_UAV_TWIN=0`; with the switch off nothing is registered, a UAV of a depth
 //! buffer stays a null view and every hook stops at one atomic load.
 //!
-//! (After the depth+UAV twins of grzegorz2047/ucl#1989 by raylitebull: registering at creation, DSVs,
-//! forgetting at the last release, the UAV on a twin and its formats; and #1063 by IvyNotFound:
-//! the PC state a buffer was created in.)
+//! The depth+UAV twins follow raylitebull's work on registration, DSVs, final release,
+//! UAVs and their formats. IvyNotFound tracked the PC state at buffer creation.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;

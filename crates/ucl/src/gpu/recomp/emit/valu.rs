@@ -1128,7 +1128,7 @@ impl Em {
             "v_lshlrev_b32" => format!("{b} << ({a} & 31u)"),
             "v_lshrrev_b32" => format!("{b} >> ({a} & 31u)"),
             "v_ashrrev_i32" => format!("(uint)((int){b} >> ({a} & 31u))"),
-            // VOP3 abs / neg act on the sources' sign bit, as on a float (RDNA2, AnyPS5#25964)
+            // VOP3 abs / neg act on the sources' sign bit, as on a float (RDNA2)
             "v_lshl_add_u32" | "v_add_lshl_u32" => {
                 let sb = |i: usize, x: &str| -> String {
                     let mut x = x.to_string();
@@ -1160,7 +1160,7 @@ impl Em {
             "v_bfm_b32" => format!("select(({a} & 31u) == 0u, 0u, 0xFFFFFFFFu >> (32u - ({a} & 31u))) << ({b} & 31u)"),
             "v_bcnt_u32_b32" => format!("countbits({a}) + {b}"),
             "v_perm_b32" => format!("perm_b32({a}, {b}, {c})"),
-            // abs / neg on the sources' sign bit (RDNA2, AnyPS5#25799: on src1 it reaches the result)
+            // On RDNA2, abs / neg on the sign bit of src1 affect the result.
             "v_alignbit_b32" | "v_alignbyte_b32" => {
                 let sb = |i: usize, x: &str| -> String {
                     let mut x = x.to_string();
