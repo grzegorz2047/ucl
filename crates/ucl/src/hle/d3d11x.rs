@@ -6448,6 +6448,9 @@ unsafe extern "system" fn ctx_exec_command_list(this: *mut c_void, cmd_list: *mu
         } else {
             v2_flush_pending_cbs(this);
             ctx_flush_dirty_placement_buffers(this);
+            if !cl.cmds.is_empty() {
+                VLINE_SUBMISSIONS.fetch_add(1, Ordering::Relaxed);
+            }
             replay_recorded_cmds(this, &cl.cmds, 0, restore != 0);
         }
         return;
@@ -8981,8 +8984,10 @@ pub unsafe extern "system" fn DXGIXPresentArray(
     if pp_swap_chains.is_null() || num_swap_chains == 0 {
         return S_OK;
     }
-    static N: AtomicU32 = AtomicU32::new(0);
-    let c = N.fetch_add(1, Ordering::Relaxed);
+    // A blocked blit or Present still owns this frame, even when no more
+    // software lists arrive. Count concurrent callers across swap chains.
+    PRESENTS_IN_FLIGHT.fetch_add(1, Ordering::Relaxed);
+    let c = PRESENT_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     if c < 5 {
         crate::xlog_info!(
             "d3d11x: DXGIXPresentArray(#{c}, n={num_swap_chains}, sync={sync_interval}, flags={flags:#x}) ENTER [draw={}, drawIdx={}, drawIdxInst={}, fastCB={}, omRT={}, clearRTV={}, map={}/{}, unmap={}]",
@@ -9040,6 +9045,7 @@ pub unsafe extern "system" fn DXGIXPresentArray(
             }
         }
     }
+    PRESENTS_IN_FLIGHT.fetch_sub(1, Ordering::Relaxed);
     S_OK
 }
 
@@ -9053,52 +9059,87 @@ pub unsafe extern "system" fn DXGIXGetFrameStatistics(
     S_OK
 }
 
-static VLINE_EVENTS: std::sync::Mutex<Vec<(u32, usize)>> = std::sync::Mutex::new(Vec::new());
-static VLINE_THREAD_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PRESENTS_IN_FLIGHT: AtomicU32 = AtomicU32::new(0);
+static VLINE_SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
+static PRESENT_SEQUENCE: AtomicU32 = AtomicU32::new(0);
+static VLINE_EVENTS: std::sync::Mutex<Vec<VLineEvent>> = std::sync::Mutex::new(Vec::new());
+static VLINE_THREAD_STARTED: AtomicBool = AtomicBool::new(false);
+
+#[derive(Default)]
+struct VLineClock {
+    frame: Option<u32>,
+    work: u64,
+    idle: u8,
+    skipped: u8,
+}
+
+impl VLineClock {
+    // At the primary frame boundary a second wake during the same software
+    // submission can advance the producer past an unfinished particle list.
+    // Coalesce during submission and presentation. If the title waits for
+    // an event before presenting, two quiet refreshes restore the idle clock.
+    fn due(&mut self, frame: u32, work: u64, presenting: bool) -> bool {
+        let new_frame = self.frame != Some(frame);
+        self.frame = Some(frame);
+        self.idle = if new_frame {
+            2
+        } else if presenting || self.work != work {
+            0
+        } else {
+            self.idle.saturating_add(1)
+        };
+        self.work = work;
+        // A producer can also keep submitting work while another thread
+        // waits for a refresh. Always let a waiter through within eight ticks.
+        if frame == 0 || new_frame || self.idle >= 2 || self.skipped >= 7 {
+            self.skipped = 0;
+            return true;
+        }
+        self.skipped += 1;
+        false
+    }
+}
+
+struct VLineEvent {
+    counter: u32,
+    line: u32,
+    handle: usize,
+    clock: VLineClock,
+}
 
 fn ensure_vline_ticker_started() {
     if VLINE_THREAD_STARTED.swap(true, Ordering::AcqRel) {
         return;
     }
-    let _ = std::thread::Builder::new()
+    let started = std::thread::Builder::new()
         .name("ucl-d3d11x-vline".into())
         .spawn(|| {
             use windows_sys::Win32::Foundation::{GetLastError, ERROR_INVALID_HANDLE};
             use windows_sys::Win32::System::Threading::SetEvent;
-            let period = std::time::Duration::from_nanos(16_666_667);
-            let mut next = std::time::Instant::now() + period;
+            use std::time::{Duration, Instant};
+            let period = Duration::from_nanos(16_666_667);
+            let mut next = Instant::now() + period;
             loop {
-                let now = std::time::Instant::now();
-                if next > now {
-                    std::thread::sleep(next - now);
-                }
+                std::thread::sleep(next.saturating_duration_since(Instant::now()));
                 next += period;
-                if next + period < std::time::Instant::now() {
-                    next = std::time::Instant::now() + period;
-                }
-                let snapshot: Vec<(u32, usize)> = {
-                    let g = VLINE_EVENTS.lock().unwrap();
-                    if g.is_empty() {
-                        continue;
+                let now = Instant::now();
+                if next <= now { next = now + period; }
+
+                let frame = PRESENT_SEQUENCE.load(Ordering::Relaxed);
+                let work = VLINE_SUBMISSIONS.load(Ordering::Relaxed);
+                let presenting = PRESENTS_IN_FLIGHT.load(Ordering::Relaxed) != 0;
+                // Keep unregister and SetEvent ordered even if Windows reuses a handle.
+                VLINE_EVENTS.lock().unwrap().retain_mut(|e| {
+                    if is_abi_v2() && e.counter == 0 && e.line == 0
+                        && !e.clock.due(frame, work, presenting)
+                    {
+                        return true;
                     }
-                    g.clone()
-                };
-                let mut dead: Vec<usize> = Vec::new();
-                for &(_, ev) in &snapshot {
-                    if ev == 0 {
-                        continue;
-                    }
-                    let ok = unsafe { SetEvent(ev as *mut c_void) };
-                    if ok == 0 && unsafe { GetLastError() } == ERROR_INVALID_HANDLE {
-                        dead.push(ev);
-                    }
-                }
-                if !dead.is_empty() {
-                    let mut g = VLINE_EVENTS.lock().unwrap();
-                    g.retain(|&(_, ev)| !dead.contains(&ev));
-                }
+                    unsafe { SetEvent(e.handle as *mut c_void) != 0 || GetLastError() != ERROR_INVALID_HANDLE }
+                });
             }
         });
+    if started.is_err() { VLINE_THREAD_STARTED.store(false, Ordering::Release); }
 }
 
 pub unsafe extern "system" fn DXGIXSetVLineNotification(
@@ -9109,9 +9150,9 @@ pub unsafe extern "system" fn DXGIXSetVLineNotification(
     let ev = event as usize;
     {
         let mut g = VLINE_EVENTS.lock().unwrap();
-        g.retain(|&(c, _)| c != counter);
+        g.retain(|e| e.counter != counter);
         if ev != 0 {
-            g.push((counter, ev));
+            g.push(VLineEvent { counter, line, handle: ev, clock: VLineClock::default() });
         }
     }
     if ev != 0 {
@@ -10325,6 +10366,32 @@ mod tests {
             child_release(hdr_rtv);
             child_release(real_rtv);
         }
+    }
+
+    #[test]
+    fn primary_vline_coalesces_busy_frames_but_releases_idle_waiters() {
+        let mut clock = VLineClock::default();
+        assert!(clock.due(0, 0, false));
+        assert!(clock.due(0, 0, false));
+        assert!(clock.due(1, 0, false));
+        for n in 1..=7 { assert!(!clock.due(1, n, false)); }
+        assert!(clock.due(1, 8, false)); // no starvation, even with continuous work
+        assert!(clock.due(2, 9, false));
+        assert!(clock.due(2, 9, false)); // no lists submitted since present
+        assert!(!clock.due(2, 10, false));
+        assert!(!clock.due(2, 10, false));
+        assert!(clock.due(2, 10, false));
+        assert!(clock.due(3, 11, false));
+    }
+
+    #[test]
+    fn primary_vline_bounds_wakes_while_present_blocks_without_submissions() {
+        let mut clock = VLineClock::default();
+        for tick in 0..15 {
+            assert_eq!(clock.due(1, 0, true), tick == 0 || tick == 8);
+        }
+        assert!(clock.due(2, 0, true));
+        assert!(clock.due(2, 0, false)); // idle clock resumes without new work
     }
 
     #[test]
