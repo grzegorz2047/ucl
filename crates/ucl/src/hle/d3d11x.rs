@@ -8183,7 +8183,23 @@ unsafe fn sync_streamed_texture(
     // Probe the next mip before GetResource and GetDesc. A title can commit
     // it between two binds in the same frame, so retry on every bind.
     if let Some(mip) = pending.layout.get(prev - 1) {
-        if readable_cpu_bytes((pending.va + mip.offset) as *const c_void) == 0 {
+        // The last page of a large missing level often borders the resident
+        // tail. Querying there avoids walking the entire reserved region.
+        // Only a reserved page rules out the full read. Never cache the result.
+        let head = pending.va + mip.offset;
+        let size = mip.pitch_elems * mip.height_elems * pending.bpe;
+        if prev < pending.layout.len() && size >= 64 * 1024 {
+            use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_RESERVE};
+            let mut end: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+            if let Some(last) = head.checked_add(size - 1) {
+                if VirtualQuery(last as *const c_void, &mut end, std::mem::size_of_val(&end)) != 0
+                    && end.State == MEM_RESERVE
+                {
+                    return;
+                }
+            }
+        }
+        if readable_cpu_bytes(head as *const c_void) == 0 {
             return;
         }
     }
@@ -11062,6 +11078,14 @@ mod tests {
                 assert_eq!(pc.clamps.last(), Some(&(tex, 1.0)));
                 assert_eq!(ctx_get_min_lod(this, res), lod);
             }
+
+            // The first page alone cannot supply the level. Retry through the
+            // same view after committing the rest, without a present in between.
+            assert_eq!(VirtualAlloc(backing.cast(), 4096, MEM_COMMIT, PAGE_READWRITE), backing.cast());
+            *backing = 0x11;
+            sync_child_if_placement(ctx, view, ptr::null());
+            assert_eq!(srv.queries, 0);
+            assert_eq!(pc.uploads.len(), 2);
 
             assert_eq!(VirtualAlloc(backing.cast(), 0x40000, MEM_COMMIT, PAGE_READWRITE), backing.cast());
             ptr::write_bytes(backing, 0x11, 0x40000);
