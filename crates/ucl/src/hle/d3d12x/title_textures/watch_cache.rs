@@ -209,7 +209,6 @@ pub(super) fn last_watch_ranges() -> Option<(Arc<Vec<(usize, usize)>>, bool)> {
     g.ranges.as_ref().map(|(k, ranges, _, _)| (Arc::clone(ranges), *k == watch_key()))
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn watched_texture_span(src: usize, bytes: u64) -> Option<(usize, usize)> {
     let bytes = usize::try_from(bytes).ok()?;
     if bytes == 0 {
