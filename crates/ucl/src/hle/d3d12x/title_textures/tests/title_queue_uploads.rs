@@ -136,19 +136,35 @@ fn gpu_every_queue_waits_once_for_the_uploads_on_the_own_queue() {
 #[test]
 fn gpu_uploads_of_a_texture_on_two_queues_keep_their_order() {
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8_UNORM, DXGI_SAMPLE_DESC};
+
+    // An unrelated parallel test's `ExecuteCommandLists` enters `refresh_for_with_writes` ->
+    // `refresh_parts` without holding `TEST_LOCK`, which can drain `KNOWN` between
+    // `note_known_write` and `refresh(direct)` or `std::mem::take(&mut *AGAIN)` right before the
+    // `AGAIN.contains(&key)` check. Run in an isolated child process like the sibling tests below.
+    const CHILD: &str = "UCL_TEST_TWO_QUEUE_UPLOAD_ORDER_CHILD";
+    if std::env::var(CHILD).is_err() {
+        return crate::gpu::recomp::runner::run_child_test(
+            "hle::d3d12x::title_textures::tests::title_queue_uploads::gpu_uploads_of_a_texture_on_two_queues_keep_their_order",
+            CHILD,
+            "two-queue texture upload order",
+        );
+    }
+
     let _vram_guard = super::super::super::vram::VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if super::super::super::backend() != super::super::super::Backend::Real {
-        crate::gpu::recomp::runner::skip_test("no GPU");
-        return;
+        crate::gpu::recomp::runner::child_skip("no GPU");
     }
     unsafe {
         let raw_device = super::super::super::real::device_raw();
         let dev = ID3D12Device::from_raw_borrowed(&raw_device).unwrap();
-        let Some(mem) = crate::gpu::uma::get().and_then(|u| u.alloc(0x1_0000, 0x1_0000)) else { return };
+        let Some(mem) = crate::gpu::uma::get().and_then(|u| u.alloc(0x1_0000, 0x1_0000)) else {
+            crate::gpu::recomp::runner::child_skip("no unified memory");
+        };
         let direct: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
         let compute: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COMPUTE, ..Default::default() }).unwrap();
         let own = upload_queue(dev, raw_device as usize).unwrap();
+        let _queue_uploads = DirectQueueUploads::new(&direct);
         let mut texture = None;
         dev.CreateCommittedResource(
             &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE,
@@ -165,6 +181,7 @@ fn gpu_uploads_of_a_texture_on_two_queues_keep_their_order() {
             refresh(q.as_raw());
         };
         let gate: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        let mut gate_guard = GateGuard::new(gate.clone(), 2);
         write(0x11, &direct);
         assert_eq!(read_r8(dev, &direct, &texture), vec![0x11; 64 * 64]);
 
@@ -190,7 +207,7 @@ fn gpu_uploads_of_a_texture_on_two_queues_keep_their_order() {
         assert!(AGAIN.lock().unwrap().contains(&key), "not behind the older one yet");
         refresh(direct.as_raw());
         assert!(!AGAIN.lock().unwrap().contains(&key), "went up again on the direct queue");
-        gate.Signal(2).unwrap();
+        gate_guard.signal_now();
         assert_eq!(read_r8(dev, &direct, &texture), vec![0x55; 64 * 64], "the newer upload is the one that stays");
         // with nothing pending nothing goes up again
         write(0x66, &compute);
