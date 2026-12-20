@@ -815,6 +815,7 @@ mod imp {
         ranges: &[(usize, usize)],
         phase: usize,
         stride: usize,
+        mut bases: Option<&mut super::super::base_ws::Collector>,
     ) -> WorkingSetSampleResult {
         use std::collections::BTreeMap;
 
@@ -865,6 +866,11 @@ mod imp {
                     K32QueryWorkingSetEx(proc, batch.as_mut_ptr().cast(), cb) != 0
                 };
                 if !ok {
+                    if let Some(c) = bases.as_deref_mut() {
+                        for &va in chunk {
+                            c.observe(start, range_end, va, weight_bytes, None);
+                        }
+                    }
                     continue;
                 }
                 out.sampled_pages = out.sampled_pages.saturating_add(chunk.len() as u64);
@@ -872,6 +878,9 @@ mod imp {
                     // SAFETY: `Flags` is the raw usize view of the `PSAPI_WORKING_SET_EX_BLOCK` union.
                     let flags = unsafe { item.VirtualAttributes.Flags };
                     let state = parse_ws_ex_flags(flags);
+                    if let Some(c) = bases.as_deref_mut() {
+                        c.observe(start, range_end, va, weight_bytes, Some(state.valid));
+                    }
                     if state.valid {
                         out.valid_pages = out.valid_pages.saturating_add(1);
                         out.valid_page_vas.push(va);
@@ -1090,6 +1099,7 @@ mod imp {
         _ranges: &[(usize, usize)],
         _phase: usize,
         _stride: usize,
+        _bases: Option<&mut super::super::base_ws::Collector>,
     ) -> WorkingSetSampleResult {
         WorkingSetSampleResult::default()
     }

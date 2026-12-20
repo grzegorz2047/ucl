@@ -18,6 +18,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+mod base_ws;
 pub(crate) mod idle_dup;
 pub(crate) mod ledger;
 pub(crate) mod report;
@@ -866,6 +867,7 @@ impl SamplerState {
                         committed_bytes: b.committed_bytes,
                         regions: b.regions,
                         dominant_protect_hex: format!("{:#x}", b.dominant_protect),
+                        ws_sample: b.ws_sample,
                     })
                     .collect(),
             }
@@ -1195,6 +1197,10 @@ fn run_tick(state_lock: &Mutex<SamplerState>, tick: u64) {
     // 1. Optional VA walk + DXCache classification (outside lock).
     // When `va_walk` and `dxcache` are both OFF, build owner intervals solely from registered
     // ranges without calling `VirtualQuery`.
+    // Keep the address map local to this VA + WS pair. Never apply the
+    // intervening five-second rotation to stale allocation identities.
+    let mut bases = (do_va && do_resident && switches.va_walk)
+        .then(base_ws::Collector::default);
     let va_update = if do_va {
         let known = snapshot_known_owner_ranges();
         if switches.va_walk || switches.dxcache {
@@ -1210,7 +1216,7 @@ fn run_tick(state_lock: &Mutex<SamplerState>, tick: u64) {
                 win32::DxcacheMappedMatch::default()
             };
             let partition =
-                ledger::partition_va_regions(&regions, &known, &dxcache_match.alloc_bases);
+                ledger::partition_va_regions(&regions, &known, &dxcache_match.alloc_bases, bases.as_mut());
             Some((partition, dxcache_match, true))
         } else {
             let mut raw_known = Vec::new();
@@ -1236,7 +1242,7 @@ fn run_tick(state_lock: &Mutex<SamplerState>, tick: u64) {
                 })
                 .collect();
             let partition =
-                ledger::partition_va_regions(&synthetic, &known, &std::collections::HashSet::new());
+                ledger::partition_va_regions(&synthetic, &known, &std::collections::HashSet::new(), None);
             Some((partition, win32::DxcacheMappedMatch::default(), false))
         }
     } else {
@@ -1298,9 +1304,11 @@ fn run_tick(state_lock: &Mutex<SamplerState>, tick: u64) {
             let mut results: Vec<(OwnerId, win32::WorkingSetSampleResult)> =
                 Vec::with_capacity(OwnerId::COUNT);
             for (owner, ranges) in owner_ranges {
-                let sample = win32::query_working_set_ex_ranges(&ranges, phase, WS_SAMPLE_STRIDE);
+                let detail = if owner == OwnerId::DriverOrHeapOther { bases.as_mut() } else { None };
+                let sample = win32::query_working_set_ex_ranges(&ranges, phase, WS_SAMPLE_STRIDE, detail);
                 results.push((owner, sample));
             }
+            let by_base = bases.map(|c| c.finish(tick));
             let idle_inputs = if switches.idle_dup {
                 let writes = idle_dup::snapshot_last_writes();
                 let gpu_dup = idle_dup::collect_gpu_duplicated_intervals();
@@ -1315,6 +1323,14 @@ fn run_tick(state_lock: &Mutex<SamplerState>, tick: u64) {
             }
             g.sync_memory_changes();
             let uptime_ms = u64::try_from(g.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+            if let Some(by_base) = by_base {
+                for b in &mut g.ledger.last_partition.top_other_bases {
+                    b.ws_sample = by_base.get(&b.alloc_base).copied().map(|mut row| {
+                        row.uptime_ms = uptime_ms;
+                        row
+                    });
+                }
+            }
             for (owner, sample) in results {
                 if !sample.valid_page_vas.is_empty() {
                     g.known_resident.note_resident_pages(&sample.valid_page_vas);
