@@ -477,11 +477,24 @@ pub unsafe extern "system" fn RegCloseKey(key: usize) -> u32 {
 
 pub(super) const LOAD_AS_DATA: u32 = 0x2 | 0x20 | 0x40; // DATAFILE | IMAGE_RESOURCE | DATAFILE_EXCLUSIVE
 
+fn blocked_by_offline_network(name: &str, offline: bool) -> bool {
+    if !offline {
+        return false;
+    }
+    let base = name.rsplit(['\\', '/']).next().unwrap_or(name);
+    base.eq_ignore_ascii_case("nsisvc.dll")
+}
+
 fn load_library_impl(name: Option<String>) -> usize {
     let Some(name) = name else {
         unsafe { fnd::SetLastError(fnd::ERROR_INVALID_PARAMETER) };
         return 0;
     };
+    if blocked_by_offline_network(&name, crate::hle::offline_network::enabled()) {
+        crate::xlog_info!("UCL_NETWORK=0: LoadLibrary({name}) → NULL (offline)");
+        unsafe { fnd::SetLastError(fnd::ERROR_MOD_NOT_FOUND) };
+        return 0;
+    }
     match resolver::load_library(&name) {
         Some(h) => {
             crate::xlog_debug!("LoadLibrary({name}) → {h:#x}");
@@ -1005,5 +1018,17 @@ mod tests {
         assert_eq!(d.record("alpha"), (None, false));
         assert_eq!(d.record("beta"), (Some(2), true));
         assert_eq!(d.record("gamma"), (None, true));
+    }
+
+    #[test]
+    fn offline_network_blocks_only_nsisvc_dll_case_insensitively() {
+        assert!(blocked_by_offline_network("nsisvc.dll", true));
+        assert!(blocked_by_offline_network("NSISVC.DLL", true));
+        assert!(blocked_by_offline_network(r"C:\Windows\System32\NsiSvc.dll", true));
+        assert!(blocked_by_offline_network("sys/nsisvc.dll", true));
+        assert!(!blocked_by_offline_network("nsisvc.dll", false));
+        assert!(!blocked_by_offline_network("nsisvc.dll.bak", true));
+        assert!(!blocked_by_offline_network("winnsi.dll", true));
+        assert!(!blocked_by_offline_network("kernelbase.dll", true));
     }
 }

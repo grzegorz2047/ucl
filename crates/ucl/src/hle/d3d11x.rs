@@ -10484,6 +10484,26 @@ macro_rules! dev_create_view {
                         pc_out = synth;
                         hr = S_OK;
                     }
+                } else if matches!(vfmt, 20 | 22 | 40 | 41 | 45 | 47 | 55) {
+                    let mut rdim = 0u32;
+                    let get_type: unsafe extern "system" fn(*mut c_void, *mut u32) =
+                        std::mem::transmute(pc_slot(pc_res, 7));
+                    get_type(pc_res, &mut rdim);
+                    if rdim == 3 {
+                        let mut td: D3D11_TEXTURE2D_DESC = std::mem::zeroed();
+                        let get_desc: unsafe extern "system" fn(*mut c_void, *mut D3D11_TEXTURE2D_DESC) =
+                            std::mem::transmute(pc_slot(pc_res, 10));
+                        get_desc(pc_res, &mut td);
+                        if let Some(mapped_fmt) = remap_depth_srv_format(td.Format.0 as u32, vfmt) {
+                            let mut patched = [0u8; 24];
+                            ptr::copy_nonoverlapping(desc as *const u8, patched.as_mut_ptr(), patched.len());
+                            ptr::write_unaligned(patched.as_mut_ptr() as *mut u32, mapped_fmt);
+                            let retry_hr = f(obj.inner, pc_res, patched.as_ptr().cast(), &mut pc_out);
+                            if retry_hr >= 0 && !pc_out.is_null() {
+                                hr = retry_hr;
+                            }
+                        }
+                    }
                 }
             }
             if !out.is_null() {
@@ -10534,6 +10554,20 @@ macro_rules! dev_create_view {
             hr
         }
     };
+}
+
+/// Maps console depth/stencil SRV format requests to the PC-compatible format for a
+/// typeless depth texture (`R24G8_TYPELESS`, `R32_TYPELESS`, `R16_TYPELESS`, `R32G8X24_TYPELESS`).
+fn remap_depth_srv_format(res_fmt: u32, view_fmt: u32) -> Option<u32> {
+    match (res_fmt, view_fmt) {
+        (44, 20 | 40 | 41 | 45 | 55) => Some(46), // R24G8_TYPELESS -> R24_UNORM_X8_TYPELESS
+        (44, 22) => Some(47),                     // R24G8_TYPELESS -> X24_TYPELESS_G8_UINT
+        (39, 20 | 40 | 45 | 55) => Some(41),      // R32_TYPELESS -> R32_FLOAT
+        (53, 20 | 40 | 45 | 55) => Some(56),      // R16_TYPELESS -> R16_UNORM
+        (19, 20 | 40 | 45 | 55) => Some(21),      // R32G8X24_TYPELESS -> R32_FLOAT_X8X24_TYPELESS
+        (19, 47) => Some(22),                     // R32G8X24_TYPELESS -> X32_TYPELESS_G8X24_UINT
+        _ => None,
+    }
 }
 
 dev_create_view!(dev_create_srv, 7);
@@ -16106,6 +16140,19 @@ mod tests {
             child_release(used);
             assert_eq!(RELS.load(Ordering::Relaxed), 1);
         }
+    }
+
+    #[test]
+    fn depth_srv_format_remap_matches_typeless_depth_resources() {
+        assert_eq!(remap_depth_srv_format(44, 40), Some(46));
+        assert_eq!(remap_depth_srv_format(44, 45), Some(46));
+        assert_eq!(remap_depth_srv_format(44, 22), Some(47));
+        assert_eq!(remap_depth_srv_format(39, 40), Some(41));
+        assert_eq!(remap_depth_srv_format(53, 55), Some(56));
+        assert_eq!(remap_depth_srv_format(19, 20), Some(21));
+        assert_eq!(remap_depth_srv_format(19, 47), Some(22));
+        assert_eq!(remap_depth_srv_format(28, 40), None);
+        assert_eq!(remap_depth_srv_format(44, 28), None);
     }
 
     #[test]
