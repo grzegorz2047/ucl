@@ -117,6 +117,7 @@ fn xbox_one_xg_exports_compute_optimal_modes_and_texture2d_computer() {
         assert_eq!((d_mode, s_mode), (0, 0));
 
         // 10-arg ABI form with two extra u32 flags (and stale upper dword garbage) before outputs.
+        let prev_xb1_layout = XG_XB1_LAYOUT.load(Ordering::Acquire);
         let mut d_mode10 = 99u32;
         let mut s_mode10 = 99u32;
         assert_eq!(
@@ -135,6 +136,8 @@ fn xbox_one_xg_exports_compute_optimal_modes_and_texture2d_computer() {
             crate::util::S_OK
         );
         assert_eq!((d_mode10, s_mode10), (0, 0));
+        assert!(XG_XB1_LAYOUT.load(Ordering::Acquire));
+        XG_XB1_LAYOUT.store(prev_xb1_layout, Ordering::Release);
 
         // Null pointer validation
         let mut out: *mut std::ffi::c_void = std::ptr::null_mut();
@@ -271,4 +274,27 @@ fn xbox_one_xg_exports_compute_optimal_modes_and_texture2d_computer() {
         assert!(msaa_offset(1) > msaa_offset(0));
         assert!(msaa_offset(2) > msaa_offset(1));
     }
+}
+
+#[test]
+fn xb1_4k_depth_stencil_layout_uses_htile_7_depth_4_stencil_8() {
+    let mut d12 = desc(3840, 2880, 1, 1, 45, 0);
+    d12[0x30..0x34].copy_from_slice(&2u32.to_le_bytes()); // ALLOW_DEPTH_STENCIL
+    let tex = Texture::with_pipes_and_mode(&d12, crate::gpu::texture::console_pipes(), true).unwrap();
+    let mut out = [0xEEu8; XB1_LAYOUT_BYTES + 16];
+    unsafe { write_xb1_layout(&tex, out.as_mut_ptr()) };
+    assert_eq!(&out[XB1_LAYOUT_BYTES..], &[0xEEu8; 16], "must not write past XB1_LAYOUT_BYTES");
+    let u32_at = |o: usize| u32::from_le_bytes(out[o..o + 4].try_into().unwrap());
+    let u64_at = |o: usize| u64::from_le_bytes(out[o..o + 8].try_into().unwrap());
+    assert!(u64_at(0x00) > 0, "total SizeBytes must be non-zero");
+    assert_eq!(u32_at(0x14), 3);
+    let po = |i: usize| XB1_PLANE_OFFSET + i * XB1_PLANE_BYTES;
+    assert_eq!([u32_at(po(0)), u32_at(po(1)), u32_at(po(2))], [7, 4, 8]);
+    assert!(u64_at(po(0) + 0x08) > 0);
+    assert!(u64_at(po(1) + 0x08) > 0);
+    assert!(u64_at(po(2) + 0x08) > 0);
+    assert!(u64_at(po(1) + 0x10) > u64_at(po(0) + 0x10));
+    assert!(u64_at(po(2) + 0x10) > u64_at(po(1) + 0x10));
+    assert!(u32_at(po(0) + 0x4C) >= 3840);
+    assert!(u32_at(po(0) + 0x50) >= 2880);
 }

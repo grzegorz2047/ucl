@@ -176,6 +176,12 @@ impl Texture {
 
     /// `new` for a given pipe / packer configuration (only the XOR modes depend on it).
     pub fn with_pipes(d: &[u8; 0x38], pipes: crate::gpu::tiling::PipeConfig) -> Result<Texture, HRESULT> {
+        Self::with_pipes_and_mode(d, pipes, is_xbox_one_mode())
+    }
+
+    fn with_pipes_and_mode(
+        d: &[u8; 0x38], pipes: crate::gpu::tiling::PipeConfig, xb1: bool,
+    ) -> Result<Texture, HRESULT> {
         let u = |o: usize| u32::from_le_bytes(d[o..o + 4].try_into().unwrap());
         let w16 = |o: usize| u16::from_le_bytes(d[o..o + 2].try_into().unwrap()) as u32;
         let (dim, width, height, array, mips, format, samples, layout, flags) =
@@ -202,7 +208,6 @@ impl Texture {
         let d16s8 = matches!(format, 118 | 120) || (format == 119 && flags & 3 == 2 && mips == 1);
         let planar = matches!(format, 19..=22 | 44..=47) || d16s8;
         let (e, side) = if d16s8 || format == 119 { (1, 1) } else if planar { (2, 1) } else { element(format).ok_or(E_INVALIDARG)? };
-        let xb1 = is_xbox_one_mode();
         let mode = match layout {
             1 => 0,
             0 if line => 0, // a 1D texture is linear
@@ -246,9 +251,16 @@ impl Texture {
         // padded to 1024 × 1024
         let meta = |div: u64| (width.div_ceil(1024) * 1024) * (height.div_ceil(1024) * 1024) as u64 / div * array as u64;
         let mut planes: Vec<(u32, PlaneKind)> = Vec::new();
-        let (main_usage, stencil_usage) = if ds { (7, 8) } else if planar { (5, 6) } else { (1, 0) };
+        // Xbox One xg_x.dll swaps depth/HTILE usages vs XSX xg_xs.dll (ERA/XB1: 7=HTILE, 4=DEPTH, 8=STENCIL).
+        let (main_usage, stencil_usage) = if ds {
+            if xb1 { (4, 8) } else { (7, 8) }
+        } else if planar {
+            (5, 6)
+        } else {
+            (1, 0)
+        };
         if depth_buffer {
-            planes.push((4, PlaneKind::Meta { bytes: meta(16), align: 0x1_0000 }));
+            planes.push((if xb1 { 7 } else { 4 }, PlaneKind::Meta { bytes: meta(16), align: 0x1_0000 }));
         }
         let main_at = planes.len();
         planes.push((if ds && !planar && !depth_buffer { 1 } else { main_usage }, main));
@@ -609,6 +621,18 @@ const ERA_PLANE_BYTES: usize = 0x460;
 const ERA_MIP_OFFSET: usize = 0x28;
 const ERA_MIP_BYTES: usize = 0x48;
 
+/// Set when a 10-arg `XGComputeOptimalDepthStencilTileModes` call identifies the newer
+/// Xbox One `xg_x.dll` layout (`0x1740` bytes, plane stride `0x5C8`).
+static XG_XB1_LAYOUT: AtomicBool = AtomicBool::new(false);
+
+unsafe fn write_xg_x_layout(t: &Texture, out: *mut u8) {
+    if XG_XB1_LAYOUT.load(Ordering::Acquire) {
+        write_xb1_layout(t, out);
+    } else {
+        write_era_layout(t, out);
+    }
+}
+
 unsafe fn write_era_layout(t: &Texture, out: *mut u8) {
     let b = std::slice::from_raw_parts_mut(out, ERA_LAYOUT_BYTES);
     b.fill(0);
@@ -653,6 +677,13 @@ unsafe fn write_era_layout(t: &Texture, out: *mut u8) {
             PlaneKind::Meta { bytes, align } => {
                 w64(b, po + 0x08, *bytes);
                 w64(b, po + 0x18, *align);
+                if pl.usage == 7 {
+                    if let Some(s) = t.texels() {
+                        let (pw, ph) = s.padded(0);
+                        w32(b, po + 0x4C, pw as u32);
+                        w32(b, po + 0x50, ph as u32);
+                    }
+                }
             }
             PlaneKind::Blank => {}
         }
@@ -664,7 +695,7 @@ unsafe extern "system" fn get_resource_layout_era(p: *mut c_void, out: *mut u8) 
     if out.is_null() {
         return E_POINTER;
     }
-    write_era_layout(tex(p), out);
+    write_xg_x_layout(tex(p), out);
     S_OK
 }
 
@@ -677,11 +708,7 @@ const XB1_PLANE_BYTES: usize = 0x5C8;
 const XB1_MIP_OFFSET: usize = 0x28;
 const XB1_MIP_BYTES: usize = 0x60;
 
-unsafe extern "system" fn get_resource_layout_xb1(p: *mut c_void, out: *mut u8) -> HRESULT {
-    if out.is_null() {
-        return E_POINTER;
-    }
-    let t = tex(p);
+unsafe fn write_xb1_layout(t: &Texture, out: *mut u8) {
     let b = std::slice::from_raw_parts_mut(out, XB1_LAYOUT_BYTES);
     b.fill(0);
     let w32 = |buf: &mut [u8], o: usize, v: u32| buf[o..o + 4].copy_from_slice(&v.to_le_bytes());
@@ -726,11 +753,25 @@ unsafe extern "system" fn get_resource_layout_xb1(p: *mut c_void, out: *mut u8) 
             PlaneKind::Meta { bytes, align } => {
                 w64(b, po + 0x08, *bytes);
                 w64(b, po + 0x18, *align);
+                if pl.usage == 7 {
+                    if let Some(s) = t.texels() {
+                        let (pw, ph) = s.padded(0);
+                        w32(b, po + 0x4C, pw as u32);
+                        w32(b, po + 0x50, ph as u32);
+                    }
+                }
             }
             PlaneKind::Blank => {}
         }
     }
     w32(b, XB1_LAYOUT_BYTES - 8, t.dimension);
+}
+
+unsafe extern "system" fn get_resource_layout_xb1(p: *mut c_void, out: *mut u8) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    write_xb1_layout(tex(p), out);
     S_OK
 }
 
@@ -880,6 +921,7 @@ pub unsafe extern "system" fn XGComputeOptimalDepthStencilTileModes(
     let (p_depth, p_stencil) = if let Some(p) = pair(arg7, arg8) {
         p
     } else if let Some(p) = pair(arg9, arg10) {
+        XG_XB1_LAYOUT.store(true, Ordering::Release);
         p
     } else {
         (0, 0)
@@ -1052,7 +1094,7 @@ pub unsafe extern "system" fn XGComputeTexture1DLayout(desc: *const u8, out: *mu
     }
     match texture_from_xg_tex1d_desc(desc) {
         Ok(tex) => {
-            write_era_layout(&tex, out);
+            write_xg_x_layout(&tex, out);
             S_OK
         }
         Err(hr) => hr,
@@ -1081,7 +1123,7 @@ pub unsafe extern "system" fn XGComputeTexture3DLayout(desc: *const u8, out: *mu
     }
     match texture_from_xg_tex3d_desc(desc) {
         Ok(tex) => {
-            write_era_layout(&tex, out);
+            write_xg_x_layout(&tex, out);
             S_OK
         }
         Err(hr) => hr,
@@ -1113,7 +1155,7 @@ pub unsafe extern "system" fn XGComputeTexture2DLayout(desc: *const u8, out: *mu
     }
     match texture_from_xg_tex2d_desc(desc) {
         Ok(tex) => {
-            write_era_layout(&tex, out);
+            write_xg_x_layout(&tex, out);
             S_OK
         }
         Err(hr) => hr,
