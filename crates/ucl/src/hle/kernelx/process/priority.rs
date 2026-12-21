@@ -74,6 +74,14 @@ fn restore_priority(target: &AtomicI32) -> i32 {
     if p > 0 { variable_priority(p) } else { PARKED }
 }
 
+fn clear_table_boost_priority(boosted: &AtomicU32, cur_tid: u32, restore: Option<i32>) -> Option<i32> {
+    if boosted.compare_exchange(cur_tid, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+        restore
+    } else {
+        None
+    }
+}
+
 struct Active<'a> {
     count: &'a AtomicU32,
     boosted: Option<&'a AtomicBool>,
@@ -561,12 +569,18 @@ unsafe fn lookup(thread: HANDLE, create: bool) -> Option<(u32, Arc<GuestPriority
         return None;
     }
     let stamp = ((created.dwHighDateTime as u64) << 32) | created.dwLowDateTime as u64;
-    let state = {
+    let (state, cur_restore) = {
         let mut guard = TABLE.lock(cur_tid);
-        guard.get_or_init().entry(tid, stamp, create)
+        let table = guard.get_or_init();
+        let st = table.entry(tid, stamp, create);
+        let restore = if tid == cur_tid {
+            st.as_ref().map(|s| restore_priority(&s.target_native))
+        } else {
+            table.0.get(&cur_tid).map(|(_, s)| restore_priority(&s.target_native))
+        };
+        (st, restore)
     };
-    if TABLE_BOOSTED_TID.compare_exchange(cur_tid, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
-        let p = PARKED;
+    if let Some(p) = clear_table_boost_priority(&TABLE_BOOSTED_TID, cur_tid, cur_restore) {
         let _ = native_set(thr::GetCurrentThread(), ACTUAL_BASE_PRIORITY, (&p as *const i32).cast(), 4);
     }
     let state = state?;
@@ -1166,6 +1180,22 @@ mod tests {
         assert_eq!(waker.join().unwrap(), 0);
         assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), (0, Some(RUNNABLE)));
         parker.join().unwrap();
+    }
+
+    #[test]
+    fn clearing_table_boost_restores_target_native_instead_of_clobbering_to_parked() {
+        let boosted = AtomicU32::new(777);
+        assert_eq!(clear_table_boost_priority(&boosted, 888, Some(RUNNABLE)), None);
+        assert_eq!(boosted.load(Ordering::SeqCst), 777);
+        assert_eq!(
+            clear_table_boost_priority(&boosted, 777, Some(variable_priority(31))),
+            Some(variable_priority(31))
+        );
+        assert_eq!(boosted.load(Ordering::SeqCst), 0);
+        assert_eq!(clear_table_boost_priority(&boosted, 777, Some(PARKED)), None);
+        boosted.store(777, Ordering::SeqCst);
+        assert_eq!(clear_table_boost_priority(&boosted, 777, None), None);
+        assert_eq!(boosted.load(Ordering::SeqCst), 0);
     }
 
     #[test]
