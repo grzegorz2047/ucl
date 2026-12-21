@@ -181,7 +181,10 @@ def verify_archive(
     full_sha: str,
     expected_ucl_sha: str,
     expected_probe_sha: str,
+    include_third_party: bool | None = None,
 ) -> None:
+    if include_third_party is None:
+        include_third_party = (REPO_ROOT / "THIRD_PARTY.md").is_file()
     actual_zip_sha = sha256_file(zip_path)
     sha_line = sha_path.read_text(encoding="utf-8").strip()
     expected_sha_line = f"{actual_zip_sha}  {zip_path.name}"
@@ -201,10 +204,11 @@ def verify_archive(
             "UCL-Start/runtime/gpu-list.c",
             "UCL-Start/runtime/gpu-list.exe",
             "UCL-Start/runtime/LICENSE",
-            "UCL-Start/runtime/THIRD_PARTY.md",
             f"UCL-Start/runtime/ucl-source-{short_sha}.zip",
             "UCL-Start/runtime/ucl.exe",
         }
+        if include_third_party:
+            expected_files.add("UCL-Start/runtime/THIRD_PARTY.md")
         if set(infos.keys()) != expected_files:
             missing = sorted(expected_files - set(infos.keys()))
             extra = sorted(set(infos.keys()) - expected_files)
@@ -333,6 +337,8 @@ def build_package(
         make_source_archive(repo, full_sha, short_sha, source_zip_path)
         source_zip_bytes = source_zip_path.read_bytes()
 
+        third_party_path = repo / "THIRD_PARTY.md"
+        has_third_party = third_party_path.is_file()
         files: list[tuple[str, bytes, int]] = [
             ("linux.py", render_text(TEMPLATE_DIR / "linux.py", all_tokens, crlf=False), 0o100644),
             ("README.md", render_text(TEMPLATE_DIR / "README.md", all_tokens, crlf=False), 0o100644),
@@ -340,13 +346,14 @@ def build_package(
             ("runtime/gpu-list.c", gpu_list_c_bytes, 0o100644),
             ("runtime/gpu-list.exe", probe_bytes, 0o100644),
             ("runtime/LICENSE", (repo / "LICENSE").read_bytes(), 0o100644),
-            ("runtime/THIRD_PARTY.md", (repo / "THIRD_PARTY.md").read_bytes(), 0o100644),
             (f"runtime/ucl-source-{short_sha}.zip", source_zip_bytes, 0o100644),
             ("runtime/ucl.exe", ucl_bytes, 0o100644),
             ("Start-UCL.cmd", render_text(TEMPLATE_DIR / "Start-UCL.cmd", all_tokens, crlf=True), 0o100644),
             ("Start-UCL.ps1", render_text(TEMPLATE_DIR / "Start-UCL.ps1", all_tokens, crlf=True, bom=True), 0o100644),
             ("start-ucl.sh", render_text(TEMPLATE_DIR / "start-ucl.sh", all_tokens, crlf=False), 0o100755),
         ]
+        if has_third_party:
+            files.insert(6, ("runtime/THIRD_PARTY.md", third_party_path.read_bytes(), 0o100644))
 
         sums_lines = [f"{sha256_bytes(data)}  {rel}" for rel, data, _ in files]
         sums_bytes = ("\n".join(sums_lines) + "\n").encode("utf-8")
@@ -368,6 +375,7 @@ def build_package(
             full_sha=full_sha,
             expected_ucl_sha=ucl_sha,
             expected_probe_sha=probe_sha,
+            include_third_party=has_third_party,
         )
         print(
             f"Packaged {zip_path} ({zip_path.stat().st_size} B, sha256={zip_sha})\n"
