@@ -500,6 +500,8 @@ impl PressureObservation {
 pub(super) enum EvictionPreflight { Prepared, Recent, Changed, Busy, Released, LedgerFull }
 
 pub(super) struct PressureObserver {
+    pace_host: bool,
+    paced_deferred: usize,
     pub(super) admission: PressureAdmission,
     pub(super) limits: EvictionSelectionLimits,
     pub(super) clock: EvictionClockPolicy,
@@ -522,6 +524,25 @@ enum PressureAttempt {
     Detached(DetachedExactEviction),
 }
 
+/// Pace only early host pressure. The original turn allowance is authoritative
+/// for hard reclaim, missing telemetry, local GPU pressure and diagnostics.
+fn paced_budget(
+    enabled: bool, turn: u64, remaining: usize, already_detached: usize,
+    local: Option<PressureSample>, host: Option<HostRamSample>, reclaim: bool,
+) -> usize {
+    if !enabled || reclaim || remaining == 0 { return remaining; }
+    let Some(s) = local.filter(|s| s.observed_turn == turn && s.segment.budget != 0) else {
+        return remaining;
+    };
+    let Some(h) = host.filter(|h| h.commit_limit != 0) else { return remaining; };
+    // Honor the same absolute headroom as vram::local_budget::HARD_COMMIT_LOW_BYTES.
+    if h.commit_limit.saturating_sub(h.commit_used) < 2048 << 20 { return remaining; }
+    if is_never_used_grace_bypassed(Some(h)) || is_tight_vram_never_used_bypass(true, Some(s), false) {
+        return remaining;
+    }
+    remaining.min(1usize.saturating_sub(already_detached))
+}
+
 impl PressureObserver {
     pub(super) fn new(config: PressureAdmissionConfig, limits: EvictionSelectionLimits) -> Option<Self> {
         PressureAdmission::new(config).map(|admission| Self {
@@ -529,6 +550,8 @@ impl PressureObserver {
             held: Vec::with_capacity(limits.max_scan),
             limits,
             clock: EvictionClockPolicy::default(),
+            pace_host: false,
+            paced_deferred: 0,
             tight_vram_evict: false,
             last_quick_misses: 0,
             last_policy_frame: None,
@@ -741,6 +764,7 @@ impl PressureObserver {
         policy: PressurePolicyMode,
         mut attempt: impl FnMut(SelectedEvictionCandidate, EvictionClockPolicy) -> PressureAttempt,
     ) -> (PressureObservation, Vec<DetachedExactEviction>) {
+        self.paced_deferred = 0;
         let decision = self.admission.decide_with_host_ram(turn, sample, host_ram);
         let mut observation = PressureObservation {
             policy, mode: self.admission.mode, ..Default::default()
@@ -810,13 +834,20 @@ impl PressureObserver {
             local_over_budget,
             hard_reclaim,
         );
+        let max_detach = paced_budget(
+            self.pace_host && self.tight_vram_evict && policy == PressurePolicyMode::Active,
+            turn, decision.max_evictions, self.admission.evictions_succeeded, sample, host_ram,
+            local_over_budget || hard_reclaim ||
+                (self.pace_host && super::super::governor::level() >= super::super::governor::Level::Hard),
+        );
         let (selected, deferred) =
             partition_eviction_candidates_with_clock(drained, frame, now_secs, limits, effective_clock);
         observation.eligible = selected.len();
         observation.deferred = deferred.len() + nonactionable.len();
         let mut actionable = Vec::with_capacity(selected.len() + deferred.len());
         for selected in selected {
-            if policy == PressurePolicyMode::Active && detached.len() >= decision.max_evictions {
+            if policy == PressurePolicyMode::Active && detached.len() >= max_detach {
+                if max_detach < decision.max_evictions { self.paced_deferred += 1; }
                 actionable.push(selected.candidate);
                 continue;
             }
@@ -1072,7 +1103,13 @@ fn pressure_observer() -> Option<&'static Mutex<PressureObserver>> {
                 "D3D12.X: UCL_PSO_PRESSURE_EVICT=1 - evicting old rebuildable {gfx_label} pipelines (up to {per_turn}/turn, idle>={idle_secs}s/{min_unused_frames}f, never_used>={never_used_secs}s{tight_label}, avail_phys<{avail_enter_mb} MB or commit>=85% or local>=90%)"
             ),
         }
-        PressureObserver::new(config, limits).map(|o| {
+        PressureObserver::new(config, limits).map(|mut o| {
+            // Wine needs fresh physical and page-table readings before reducing reclaim.
+            o.pace_host = tight_vram && policy == PressurePolicyMode::Active && !crate::util::under_wine() &&
+                pressure_gate_value(std::env::var("UCL_PSO_PACE_HOST").ok().as_deref());
+            if o.pace_host {
+                crate::xlog_info!("D3D12.X: UCL_PSO_PACE_HOST=1 - one eviction per turn under moderate host-only pressure");
+            }
             Mutex::new(
                 o.with_clock_policy(clock)
                     .with_host_ram(host_ram)
@@ -1096,7 +1133,7 @@ pub(crate) fn observe_pressure_turn(
     let now_secs = pressure_clock_secs();
     let counters = pressure_counters();
     let quick_misses = counters.rehydrate_quick_misses.load(Ordering::Relaxed);
-    let (observation, detached, backed_off) = {
+    let (observation, detached, backed_off, paced) = {
         let mut observer = observer.lock().unwrap();
         let backed_off = observer.note_quick_rehydrate_misses(quick_misses).then(|| {
             (observer.clock.min_unused_secs, observer.limits.min_unused_frames)
@@ -1113,8 +1150,11 @@ pub(crate) fn observe_pressure_turn(
             ),
         };
         update_pressure_evicting_flag(&PRESSURE_EVICTING_ACTIVE, Some(policy), observation.mode);
-        (observation, detached, backed_off)
+        (observation, detached, backed_off, observer.paced_deferred)
     };
+    if paced != 0 {
+        crate::xlog_info!("D3D12.X: host pacing turn={turn} detached={} deferred_candidates={paced}", observation.evicted);
+    }
     if let Some((new_secs, new_frames)) = backed_off {
         crate::xlog_info!(
             "D3D12.X: [PSO-EVICT] quick rehydrate misses ({quick_misses}) -> backing off idle threshold to {new_secs}s / {new_frames} frames"
@@ -1168,6 +1208,106 @@ mod tight_vram_tests {
         let job = build.job.lock().unwrap().take().unwrap();
         complete(&build, job());
         build
+    }
+
+    #[test]
+    fn paced_host_requeues_remaining_work_until_emergency() {
+        let vtable = [0usize, fake_tight_add_ref as usize, fake_tight_release as usize];
+        let mut native = std::array::from_fn::<_, 3, _>(|_| FakeTightPso {
+            vtable: vtable.as_ptr(), refs: AtomicUsize::new(1),
+        });
+        let mut builds = Vec::new();
+        let queue = CandidateQueue::<Build, 8>::new();
+        for value in &mut native {
+            let raw = value as *mut FakeTightPso as usize;
+            let build = build_completed(&Recipe::new(move || raw));
+            build.used.store(true, Ordering::Release);
+            build.completed_frame.store(1, Ordering::Relaxed);
+            build.last_use_frame.store(1, Ordering::Relaxed);
+            build.completed_secs.store(1, Ordering::Relaxed);
+            build.last_use_secs.store(1, Ordering::Relaxed);
+            note_eviction_candidate_identity_on(&build, &queue);
+            builds.push(build);
+        }
+        let config = PressureAdmissionConfig {
+            enabled: true, max_sample_age_turns: 0, max_evictions_per_turn: 3, ..Default::default()
+        };
+        let limits = EvictionSelectionLimits {
+            max_scan: 8, max_select: 8, min_unused_frames: 120, min_resident_frames: 60,
+        };
+        let mut observer = PressureObserver::new(config, limits).unwrap()
+            .with_host_ram(HostRamPressureConfig {
+                enabled: true, avail_phys_enter_bytes: 2048 << 20, avail_phys_exit_bytes: 3072 << 20,
+                sys_commit_enter_bp: 8_500, sys_commit_exit_bp: 7_500,
+            }).with_tight_vram_evict(true);
+        observer.pace_host = true;
+        let coordinator = RestorationCoordinator::<8, 8>::new(1).unwrap();
+        let host = HostRamSample { avail_phys: 1500 << 20, commit_used: 8 << 30, commit_limit: 16 << 30 };
+        let (first, owners) = observer.evict_exact_batch_on(
+            &queue, 1, 200, 150, Some(vram_sample(1, 50, 100)), Some(host), &coordinator,
+        );
+        assert_eq!((first.evicted, owners.len(), observer.paced_deferred), (1, 1, 2));
+        for owner in owners { owner.retire(); }
+        let (second, owners) = observer.evict_exact_batch_on(
+            &queue, 2, 201, 152, Some(vram_sample(2, 50, 100)),
+            Some(HostRamSample { avail_phys: 100 << 20, ..host }), &coordinator,
+        );
+        assert_eq!((second.evicted, owners.len(), observer.paced_deferred), (2, 2, 0));
+        for owner in owners { owner.retire(); }
+        for build in &builds {
+            let token = build.eviction_token().unwrap();
+            assert!(build.clear_eviction_token(&token));
+            assert!(coordinator.evicted.finish(&token, EvictedBuildState::Poisoned));
+            assert!(coordinator.evicted.retire(&token));
+            build.candidate_queued.store(false, Ordering::Release);
+            assert_eq!(build.real.load(Ordering::Acquire), 0);
+        }
+        drop(builds);
+        assert!(native.iter().all(|n| n.refs.load(Ordering::Relaxed) == 0));
+    }
+
+    #[test]
+    fn paced_host_limits_only_moderate_pressure() {
+        let local = Some(vram_sample(1, 74, 100));
+        let host = HostRamSample { avail_phys: 1500 << 20, commit_used: 60 << 30, commit_limit: 100 << 30 };
+        let cap = |enabled, already, remaining| paced_budget(enabled, 1, remaining, already, local, Some(host), false);
+        assert_eq!(cap(false, 0, 32), 32);
+        assert_eq!(cap(true, 0, 32), 1);
+        assert_eq!(cap(true, 0, 0), 0);
+        assert_eq!(cap(true, 1, 31), 0);
+        assert_eq!(cap(true, 7, 25), 0);
+    }
+
+    #[test]
+    fn paced_host_preserves_emergency_reclaim() {
+        let host = HostRamSample { avail_phys: 1500 << 20, commit_used: 60 << 30, commit_limit: 100 << 30 };
+        let local = Some(vram_sample(2, 45, 100));
+        let cap = |s, h, emergency| paced_budget(true, 2, 31, 1, s, h, emergency);
+        assert_eq!(cap(local, Some(host), true), 31);
+        for usage in [75, 90, 101] {
+            assert_eq!(cap(Some(vram_sample(2, usage, 100)), Some(host), false), 31);
+        }
+        let small = HostRamSample { commit_limit: 16 << 30, commit_used: 14 << 30, ..host };
+        assert_eq!(cap(local, Some(small), false), 0);
+        assert_eq!(cap(local, Some(HostRamSample { commit_used: (14 << 30) + 1, ..small }), false), 31);
+        for low in [0, 255, 1023] {
+            assert_eq!(cap(local, Some(HostRamSample { avail_phys: low << 20, ..host }), false), 31);
+        }
+        for high in [92u64, 95, 100] {
+            assert_eq!(cap(local, Some(HostRamSample { commit_used: high << 30, ..host }), false), 31);
+        }
+    }
+
+    #[test]
+    fn paced_host_falls_back_on_stale_or_missing_telemetry() {
+        let h = HostRamSample { avail_phys: 1500 << 20, commit_used: 60 << 30, commit_limit: 100 << 30 };
+        let cap = |local, host| paced_budget(true, 8, 12, 0, local, host, false);
+        let sample = Some(vram_sample(8, 25, 100));
+        assert_eq!(cap(None, Some(h)), 12);
+        assert_eq!(cap(sample, None), 12);
+        assert_eq!(cap(sample, Some(HostRamSample { commit_limit: 0, ..h })), 12);
+        assert_eq!(cap(Some(vram_sample(8, 0, 0)), Some(h)), 12);
+        assert_eq!(cap(Some(vram_sample(7, 25, 100)), Some(h)), 12);
     }
 
     #[test]

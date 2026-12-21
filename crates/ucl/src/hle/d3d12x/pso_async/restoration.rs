@@ -380,7 +380,51 @@ pub(super) fn preflight_exact_eviction_with_clock_on<const E: usize, const R: us
     prepared.abort_after_revalidation()
 }
 
+// An evicted Build's timeline describes its original compilation. Record each
+// restoration separately and keep the waiter boundaries local to each ticket.
+fn measure_restore() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("UCL_MEASURE_PSO_RESTORE").is_ok_and(|s| s.trim() == "1"))
+}
+
+#[derive(Default)]
+struct RestoreTimeline {
+    submit: AtomicU64,
+    start: AtomicU64,
+    rebuild_start: AtomicU64,
+    rebuild_end: AtomicU64,
+    exit: AtomicU64,
+}
+
+struct RestoreExit<'a>(&'a AtomicU64);
+impl Drop for RestoreExit<'_> {
+    fn drop(&mut self) {
+        self.0.store(timeline_now_us(), Ordering::Release);
+    }
+}
+
+impl RestoreTimeline {
+    fn fields(&self, wait: u64, returned: u64) -> String {
+        let load = |t: &AtomicU64| t.load(Ordering::Acquire);
+        let start = load(&self.start);
+        let exit = load(&self.exit);
+        // Saturation is intentional for late joiners. An absent boundary is
+        // never a measured zero, even when max(wait, exit) would hide it.
+        let us = |a: u64, b: u64| {
+            if a == 0 || b == 0 { "-".to_owned() } else { b.saturating_sub(a).to_string() }
+        };
+        let wake = if wait == 0 || exit == 0 { 0 } else { wait.max(exit) };
+        format!(
+            "submit_to_start_us={} wait_to_start_us={} rebuild_us={} wake_us={} wait_us={}",
+            us(load(&self.submit), start), us(wait, start),
+            us(load(&self.rebuild_start), load(&self.rebuild_end)),
+            us(wake, returned), us(wait, returned),
+        )
+    }
+}
+
 pub(super) struct RestorationAttempt {
+    timing: RestoreTimeline,
     pub(super) token: RehydrateAttemptToken,
     pub(super) job: Mutex<Option<JobHandle>>,
     promoted_ticket: Mutex<Option<RequiredBuildTicket>>,
@@ -436,6 +480,7 @@ impl RestorationAttempt {
             token,
             job: Mutex::new(None),
             promoted_ticket: Mutex::new(None),
+            timing: RestoreTimeline::default(),
             worker_exited: AtomicBool::new(false),
             submitted: Condvar::new(),
             required: AtomicBool::new(true),
@@ -810,6 +855,7 @@ impl<const E: usize, const R: usize> RestorationCoordinator<E, R> {
             token: token.clone(),
             job: Mutex::new(None),
             promoted_ticket: Mutex::new(None),
+            timing: RestoreTimeline::default(),
             worker_exited: AtomicBool::new(false),
             submitted: Condvar::new(),
             required: AtomicBool::new(admitted_foreground),
@@ -861,7 +907,14 @@ impl<const E: usize, const R: usize> RestorationCoordinator<E, R> {
             attempt.submitted.notify_all();
             return Some(RestorationTicket { receipts: self.receipts.clone(), attempt });
         }
-        let job = q.submit(queue_priority, Box::new(move || {
+        let timed = measure_restore();
+        let work = Box::new(move || {
+            // Declared first to include cleanup and early returns. The queue
+            // publishes completion only after this closure has returned.
+            let _exit = timed.then(|| {
+                worker_attempt.timing.start.store(timeline_now_us(), Ordering::Release);
+                RestoreExit(&worker_attempt.timing.exit)
+            });
             let _exec_ticket = initial_ticket.take().unwrap_or_else(acquire_exec_ticket);
             struct ClearRestorePromoted<'a>(&'a RestorationAttempt);
             impl Drop for ClearRestorePromoted<'_> {
@@ -883,7 +936,10 @@ impl<const E: usize, const R: usize> RestorationCoordinator<E, R> {
                 #[cfg(test)]
                 if let Some(before_rebuild) = before_rebuild { before_rebuild() }
                 let recipe = reservation.recipe.clone();
-                rebuild_reserved_pinned(&queued_build, &recipe, Some(&token))
+                if timed { worker_attempt.timing.rebuild_start.store(timeline_now_us(), Ordering::Release); }
+                let rebuilt = rebuild_reserved_pinned(&queued_build, &recipe, Some(&token));
+                if timed { worker_attempt.timing.rebuild_end.store(timeline_now_us(), Ordering::Release); }
+                rebuilt
             });
             let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
             if let Some(stats) = &worker_attempt.pressure_stats {
@@ -909,7 +965,9 @@ impl<const E: usize, const R: usize> RestorationCoordinator<E, R> {
                 let _ = receipts.publish(&token, *completion);
             }
             worker_attempt.finish(outcome);
-        }));
+        });
+        if timed { attempt.timing.submit.store(timeline_now_us(), Ordering::Release); }
+        let job = q.submit(queue_priority, work);
         match job {
             Some(job) => {
                 let mut job_slot = attempt.job.lock().unwrap();
@@ -1040,12 +1098,15 @@ impl<const R: usize> RestorationTicket<R> {
         }
         let queued = job.clone();
         drop(job);
+        let mut returned_us = 0;
         let status = queued.map(|job| {
             // (one of the title's threads: ahead of what a submit will wait for)
             if self.attempt.is_required() || !is_warm_cutoff() {
                 let _ = job.promote(Priority::Blocking);
             }
-            job.wait()
+            let status = job.wait();
+            if waiting && measure_restore() { returned_us = timeline_now_us(); }
+            status
         });
         let outcome = self.attempt.outcome.lock().unwrap();
         let result = match outcome.as_ref() {
@@ -1120,6 +1181,12 @@ impl<const R: usize> RestorationTicket<R> {
                         trace.as_ref(),
                     );
                 }
+                if measure_restore() {
+                    let fields = self.attempt.timing.fields(wait_enter_us, returned_us);
+                    crate::xlog_info!(
+                        "D3D12.X: restoration timing wait_id={wait_id} kind={kind} gen={report_gen} at_submit={at_submit} record={record:016x} key={key:016x} recipe={recipe:016x} {fields}"
+                    );
+                }
             }
         }
         result
@@ -1135,4 +1202,34 @@ impl<const E: usize, const R: usize> RestorationQueued<'_, E, R> {
     fn promote(&self) -> bool { self.coordinator.receipts.promote(&self.receipt.token) }
     pub(super) fn complete(self, completion: RehydrateCompletion) -> bool { self.receipt.complete(completion) }
     pub(super) fn complete_success(self, proof: rehydrate_success::Proof) -> bool { self.receipt.complete_success(proof) }
+}
+
+#[cfg(test)]
+mod restore_timing_tests {
+    use super::*;
+
+    #[test]
+    fn one_attempt_has_independent_waiter_intervals() {
+        let t = RestoreTimeline {
+            submit: 10.into(), start: 200.into(), rebuild_start: 210.into(),
+            rebuild_end: 230.into(), exit: 250.into(),
+        };
+        assert_eq!(t.fields(50, 285),
+            "submit_to_start_us=190 wait_to_start_us=150 rebuild_us=20 wake_us=35 wait_us=235");
+        assert_eq!(t.fields(220, 260),
+            "submit_to_start_us=190 wait_to_start_us=0 rebuild_us=20 wake_us=10 wait_us=40");
+        assert_eq!(t.fields(258, 260),
+            "submit_to_start_us=190 wait_to_start_us=0 rebuild_us=20 wake_us=2 wait_us=2");
+    }
+
+    #[test]
+    fn cancelled_and_incomplete_restores_never_invent_zeroes() {
+        let t = RestoreTimeline::default();
+        assert_eq!(t.fields(1, 21),
+            "submit_to_start_us=- wait_to_start_us=- rebuild_us=- wake_us=- wait_us=20");
+        t.start.store(5, Ordering::Relaxed);
+        t.rebuild_start.store(6, Ordering::Relaxed);
+        assert_eq!(t.fields(1, 0),
+            "submit_to_start_us=- wait_to_start_us=4 rebuild_us=- wake_us=- wait_us=-");
+    }
 }

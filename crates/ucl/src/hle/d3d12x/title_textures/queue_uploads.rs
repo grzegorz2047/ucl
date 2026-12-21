@@ -410,7 +410,13 @@ pub(super) unsafe fn reclaim(q: &mut QueueUploads, cap: u64, wait_ms: u64) -> Ve
     let mut reclaimed_bytes = 0u64;
     let start = std::time::Instant::now();
     while let Some(&(v, _)) = q.in_flight.front() {
-        if super::super::real::fence_completed(&q.fence) < v {
+        let completed = super::super::real::fence_completed(&q.fence);
+        // As in gpu::fence::completed_value, UINT64_MAX reports device removal.
+        // Leave unconfirmed jobs with the queue for teardown, never in FREE.
+        if completed == u64::MAX {
+            break;
+        }
+        if completed < v {
             if q.bytes <= cap || start.elapsed().as_millis() as u64 >= wait_ms {
                 break;
             }
@@ -1342,6 +1348,38 @@ pub(super) unsafe fn submit_on(dev: &ID3D12Device, queue: &ID3D12CommandQueue, i
         SubmitStep::VramUnordered => Err("texture upload: VRAM tile mapping sync is unordered or covering queue Wait failed in queue turn".to_string()),
         SubmitStep::Fatal(e) => Err(e),
         SubmitStep::RebindAdvanced | SubmitStep::NewlyGpuWritten => unreachable!(),
+    }
+}
+
+#[test]
+fn gpu_device_removed_value_never_recycles_uploads() {
+    // Reproduce the removal sentinel on an independent fence, without removing
+    // the device or submitting work. The queue owns the live byte counters.
+    if super::super::backend() != super::super::Backend::Real {
+        crate::gpu::recomp::runner::skip_test("no GPU");
+        return;
+    }
+    unsafe {
+        let raw_device = super::super::real::device_raw();
+        let dev = ID3D12Device::from_raw_borrowed(&raw_device).unwrap();
+        let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        let job = texture_upload::take_for_test(dev, 1 << 20).unwrap();
+        let bytes = job.bytes;
+        let in_flight = std::collections::VecDeque::from([(1, job)]);
+        IN_FLIGHT_JOBS.fetch_add(1, Ordering::Release);
+        IN_FLIGHT_BYTES_LIVE.fetch_add(bytes, Ordering::Release);
+        let mut q = QueueUploads { fence, value: 1, in_flight, bytes, peak_bytes: bytes };
+        assert!(reclaim(&mut q, u64::MAX, 0).is_empty());
+        q.fence.Signal(u64::MAX).unwrap();
+        assert_eq!(super::super::real::fence_completed(&q.fence), u64::MAX);
+        assert!(reclaim(&mut q, u64::MAX, 0).is_empty(), "device removal cannot retire an upload");
+        assert_eq!(q.in_flight.len(), 1);
+        assert_eq!(q.bytes, bytes);
+        q.fence.Signal(1).unwrap();
+        let retired = reclaim(&mut q, u64::MAX, 0);
+        assert_eq!(retired.len(), 1);
+        assert!(q.in_flight.is_empty());
+        assert_eq!(q.bytes, 0);
     }
 }
 

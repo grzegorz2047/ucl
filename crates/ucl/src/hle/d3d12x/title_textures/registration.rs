@@ -270,11 +270,10 @@ pub(super) fn mirror_source(va: usize) -> usize {
     if timed(Op::Physical, || crate::hle::kernelx::physical_page_at(va)) {
         return va;
     }
-    use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT};
     #[cfg(test)]
     tests::QUERIES.with(|n| n.set(n.get() + 1));
-    let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-    let mapped = timed(Op::Region, || unsafe { VirtualQuery(va as *const c_void, &mut m, std::mem::size_of_val(&m)) }) != 0 && m.State == MEM_COMMIT;
+    let (ok, committed) = timed(Op::Region, || super::super::page_commit::query(va));
+    let mapped = ok && committed;
     if mapped { va } else { src }
 }
 
