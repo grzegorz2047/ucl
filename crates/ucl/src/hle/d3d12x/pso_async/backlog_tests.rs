@@ -955,3 +955,21 @@ fn preload_headroom_allows_large_menu_private_when_commit_healthy_and_enforces_c
     assert!(used_pipelines::ahead_headroom_ok_for(None, 28 * GB, 48 * GB));
     assert!(!used_pipelines::ahead_headroom_ok_with_hysteresis(true, None, 28 * GB, 48 * GB));
 }
+
+#[test]
+fn dmem_governor_throttles_speculative_pso_and_normal_workers() {
+    use super::super::governor::Level;
+
+    assert!(used_pipelines::dmem_allows_speculative_pso(Level::Green));
+    assert!(!used_pipelines::dmem_allows_speculative_pso(Level::Soft));
+    assert!(!used_pipelines::dmem_allows_speculative_pso(Level::Hard));
+    assert!(!used_pipelines::dmem_allows_speculative_pso(Level::Critical));
+
+    assert_eq!(workers::dmem_throttled_normal_target(6, Level::Green, false), 6);
+    assert_eq!(workers::dmem_throttled_normal_target(6, Level::Soft, false), 6);
+    assert_eq!(workers::dmem_throttled_normal_target(6, Level::Hard, false), 1);
+    assert_eq!(workers::dmem_throttled_normal_target(6, Level::Hard, true), 2);
+    assert_eq!(workers::dmem_throttled_normal_target(1, Level::Hard, true), 1);
+    assert_eq!(workers::dmem_throttled_normal_target(6, Level::Critical, true), 1);
+    assert_eq!(workers::dmem_throttled_normal_target(0, Level::Critical, true), 0);
+}

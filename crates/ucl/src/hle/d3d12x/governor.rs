@@ -198,6 +198,11 @@ pub fn level() -> Level {
     Level::ALL[LEVEL.load(Ordering::Relaxed) as usize & 3]
 }
 
+/// Whether the direct-memory governor is actively enforcing pressure levels (false when off or observe-only).
+pub(in crate::hle::d3d12x) fn is_acting() -> bool {
+    ACTING.load(Ordering::Relaxed)
+}
+
 /// Whether the level watched is soft or above, acted on or not: for work that only measures
 /// and can wait (it is not when nothing watches).
 pub fn short_of_memory() -> bool {
