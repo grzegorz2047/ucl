@@ -193,6 +193,7 @@ struct Assignment {
     changing: bool,
     handoff_held: bool,
     handoff_holder: u32,
+    deferred_resume: bool,
 }
 
 #[derive(Default)]
@@ -202,25 +203,75 @@ struct GuestPriority {
     changed: Condvar,
     deferred_wake: Mutex<Vec<Arc<GuestPriority>>>,
     has_deferred: AtomicBool,
+    entered_voluntary_swap: AtomicBool,
     in_priority_rs: AtomicU32,
     boosted_for_park: AtomicBool,
     target_native: AtomicI32,
 }
 
+unsafe fn resume_thread_by_tid(tid: u32) -> bool {
+    const THREAD_SUSPEND_RESUME: u32 = 0x0002;
+    let h = thr::OpenThread(THREAD_SUSPEND_RESUME, 0, tid);
+    if h.is_null() {
+        return false;
+    }
+    let ok = thr::ResumeThread(h) != u32::MAX;
+    fnd::CloseHandle(h);
+    ok
+}
+
 impl GuestPriority {
     fn release_deferred_wakes(&self) {
+        self.release_deferred_wakes_with(|tid| unsafe { resume_thread_by_tid(tid) });
+    }
+
+    fn release_deferred_wakes_with(&self, mut resume_tid: impl FnMut(u32) -> bool) {
         if !self.has_deferred.swap(false, Ordering::SeqCst) {
             return;
         }
         let wakes = std::mem::take(&mut *self.deferred_wake.lock().unwrap());
         for target in wakes {
-            let mut a = target.assignment.lock().unwrap();
-            if a.handoff_held && a.handoff_holder == self.tid {
+            let need_resume = {
+                let mut a = target.assignment.lock().unwrap();
+                if !(a.handoff_held && a.handoff_holder == self.tid) {
+                    continue;
+                }
                 a.handoff_held = false;
                 a.handoff_holder = 0;
-                drop(a);
-                target.changed.notify_all();
+                if a.deferred_resume {
+                    a.deferred_resume = false;
+                    if a.suspended_by_ucl && !a.park_requested && !a.changing {
+                        a.changing = true;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            };
+            if need_resume {
+                let ok = resume_tid(target.tid);
+                let mut a = target.assignment.lock().unwrap();
+                trace_event(
+                    4,
+                    self.tid,
+                    target.tid,
+                    0,
+                    ok as i32,
+                    0x20 | (a.park_requested as u32) | ((a.suspended_by_ucl as u32) << 1),
+                );
+                if ok {
+                    a.suspended_by_ucl = false;
+                } else {
+                    crate::xlog_warn!(
+                        "ERA: deferred resume(tid={}) failed",
+                        target.tid
+                    );
+                }
+                a.changing = false;
             }
+            target.changed.notify_all();
         }
     }
 
@@ -274,6 +325,7 @@ impl GuestPriority {
                         a.applied = a.issued;
                         a.priority = Some(value);
                         self.target_native.store(value, Ordering::SeqCst);
+                        self.entered_voluntary_swap.store(false, Ordering::SeqCst);
                         trace_event(1, caller.tid, self.tid, prev, value, 0x10);
                         let _ = self.wait_parked(active, a, None);
                         trace_event(2, caller.tid, self.tid, value, self.assignment.lock().unwrap().priority.unwrap_or(-1), 0x10);
@@ -285,6 +337,7 @@ impl GuestPriority {
                     a.applied = a.issued;
                     a.priority = Some(value);
                     self.target_native.store(value, Ordering::SeqCst);
+                    self.entered_voluntary_swap.store(false, Ordering::SeqCst);
                     trace_event(1, caller.tid, self.tid, prev, value, 0x10);
                     let _ = self.wait_parked(active, a, None);
                     trace_event(2, caller.tid, self.tid, value, self.assignment.lock().unwrap().priority.unwrap_or(-1), 0x10);
@@ -327,21 +380,21 @@ impl GuestPriority {
                 return status;
             }
             let mut defer_handoff = false;
+            let mut defer_resume = false;
             if value >= RUNNABLE {
                 a.startup_park = false;
                 a.park_requested = false;
                 let caller_is_swapping = external
                     && same_single_core
                     && value == RUNNABLE
-                    && a.condvar_parked
-                    && !a.suspended_by_ucl
                     && !a.handoff_held
                     && target_arc.is_some()
                     && caller.tid != 0
                     && self.tid != 0
                     && caller.tid != self.tid
+                    && caller.entered_voluntary_swap.load(Ordering::SeqCst)
                     && caller.target_native.load(Ordering::SeqCst) == RUNNABLE + 1;
-                if caller_is_swapping {
+                if caller_is_swapping && a.condvar_parked && !a.suspended_by_ucl {
                     // Voluntary same-core swap raises the target to RUNNABLE (6) while
                     // the caller is at priority 7, then raises itself to 31, clears the
                     // swap-active flag, and finally parks itself at 2. Defer waking the
@@ -353,10 +406,19 @@ impl GuestPriority {
                     // enters the bounded HANDOFF_HOLD_MAX wait inside wait_parked
                     // without returning to guest code.
                     self.changed.notify_all();
+                } else if caller_is_swapping && !a.condvar_parked && a.suspended_by_ucl && !a.changing {
+                    // Peer was previously preempted via SuspendThread: defer ResumeThread
+                    // until the caller finishes clearing swap-active and yields at 2.
+                    a.handoff_held = true;
+                    a.handoff_holder = caller.tid;
+                    a.deferred_resume = true;
+                    defer_handoff = true;
+                    defer_resume = true;
                 } else {
                     if a.handoff_held && a.handoff_holder != caller.tid {
                         a.handoff_held = false;
                         a.handoff_holder = 0;
+                        a.deferred_resume = false;
                     }
                     if !a.handoff_held {
                         self.changed.notify_all();
@@ -365,6 +427,7 @@ impl GuestPriority {
             } else if value <= PARKED {
                 a.handoff_held = false;
                 a.handoff_holder = 0;
+                a.deferred_resume = false;
                 if external {
                     // A new worker may still be waiting for its creator's event.
                     // A single prior assignment alone does not prove that the
@@ -380,6 +443,11 @@ impl GuestPriority {
                     }
                 }
             }
+            if !external && prev == RUNNABLE && value == RUNNABLE + 1 {
+                self.entered_voluntary_swap.store(true, Ordering::SeqCst);
+            } else if (!external && value != RUNNABLE + 1 && value != 31) || value <= PARKED {
+                self.entered_voluntary_swap.store(false, Ordering::SeqCst);
+            }
             a.applied = serial;
             a.priority = Some(value);
             self.target_native.store(value, Ordering::SeqCst);
@@ -391,10 +459,12 @@ impl GuestPriority {
                 | ((a.startup_park as u32) << 2)
                 | ((a.park_requested as u32) << 3)
                 | ((a.suspended_by_ucl as u32) << 4)
-                | ((defer_handoff as u32) << 5);
+                | ((defer_handoff as u32) << 5)
+                | ((defer_resume as u32) << 6);
             trace_event(3, caller.tid, self.tid, prev, value, flags);
             let should_release_self_deferred = (!external && value != RUNNABLE + 1 && value != 31) || value <= PARKED;
-            let skip_transition = (a.park_requested && !external)
+            let skip_transition = defer_resume
+                || (a.park_requested && !external)
                 || a.changing
                 || a.park_requested == a.suspended_by_ucl;
             let next_stop = if skip_transition { None } else { a.changing = true; Some(a.park_requested) };
@@ -597,7 +667,7 @@ impl GuestPriority {
                 return a.priority;
             }
         }
-        const HANDOFF_HOLD_MAX: Duration = Duration::from_millis(2);
+        const HANDOFF_HOLD_MAX: Duration = Duration::from_millis(25);
         let parked = |a: &mut Assignment| !a.handoff_held && a.priority.is_some_and(|p| p < RUNNABLE);
         loop {
             if a.handoff_held {
@@ -1353,6 +1423,7 @@ mod tests {
     fn voluntary_same_core_swap_defers_target_wake_until_caller_parks() {
         let old = Arc::new(GuestPriority { tid: 10, ..GuestPriority::default() });
         let new = Arc::new(GuestPriority { tid: 20, ..GuestPriority::default() });
+        old.set(RUNNABLE, false, || 0);
         old.set(RUNNABLE + 1, false, || 0);
         new.set(RUNNABLE, false, || 0);
 
@@ -1403,6 +1474,7 @@ mod tests {
     fn handoff_hold_expires_after_bounded_deadline_if_caller_never_parks() {
         let holder = Arc::new(GuestPriority { tid: 30, ..GuestPriority::default() });
         let peer = Arc::new(GuestPriority { tid: 40, ..GuestPriority::default() });
+        holder.set(RUNNABLE, false, || 0);
         holder.set(RUNNABLE + 1, false, || 0);
         peer.set(RUNNABLE, false, || 0);
 
@@ -1419,12 +1491,66 @@ mod tests {
         }
 
         // Holder raises peer on the same single core and never parks itself:
-        // the bounded 2 ms handoff window must expire and let peer proceed.
+        // the bounded 25 ms handoff window must expire and let peer proceed.
         peer.assign_with_handoff(&holder, RUNNABLE, true, true, true, Some(&peer), || 0, |_| {}, |_| panic!("no suspend"));
         assert!(peer.assignment.lock().unwrap().handoff_held);
         assert_eq!(woke_rx.recv_timeout(Duration::from_millis(200)).unwrap(), Some(RUNNABLE));
         assert!(!peer.assignment.lock().unwrap().handoff_held);
         waiter.join().unwrap();
+    }
+
+    #[test]
+    fn voluntary_same_core_swap_defers_suspended_peer_resume_until_caller_parks() {
+        let old = Arc::new(GuestPriority { tid: 50, ..GuestPriority::default() });
+        let new = Arc::new(GuestPriority { tid: 60, ..GuestPriority::default() });
+        old.set(RUNNABLE, false, || 0);
+        old.set(RUNNABLE + 1, false, || 0);
+        assert!(old.entered_voluntary_swap.load(Ordering::SeqCst));
+
+        // Preempt peer externally so it is suspended_by_ucl (not condvar_parked).
+        assert_eq!(new.assign(RUNNABLE, true, || 0, |_| true), 0);
+        assert_eq!(new.assign(PARKED, true, || 0, |stop| stop), 0);
+        assert!(new.assignment.lock().unwrap().suspended_by_ucl);
+
+        // Voluntary 6 -> 7 caller waking suspended same-core peer to 6 must defer ResumeThread.
+        let mut immediate_transitions = 0u32;
+        assert_eq!(
+            new.assign_with_handoff(
+                &old,
+                RUNNABLE,
+                true,
+                true,
+                true,
+                Some(&new),
+                || 0,
+                |_| {},
+                |_| { immediate_transitions += 1; true },
+            ),
+            0
+        );
+        assert_eq!(immediate_transitions, 0);
+        {
+            let a = new.assignment.lock().unwrap();
+            assert!(a.handoff_held);
+            assert!(a.deferred_resume);
+            assert!(a.suspended_by_ucl);
+        }
+
+        // Raising self from 7 -> 31 must keep the suspended peer deferred.
+        old.set(31, false, || 0);
+        assert!(new.assignment.lock().unwrap().suspended_by_ucl);
+
+        // Releasing deferred wakes (as park_self does) resumes the peer exactly once.
+        let mut resumed = Vec::new();
+        old.release_deferred_wakes_with(|tid| { resumed.push(tid); true });
+        assert_eq!(resumed, [60]);
+        {
+            let a = new.assignment.lock().unwrap();
+            assert!(!a.handoff_held);
+            assert!(!a.deferred_resume);
+            assert!(!a.suspended_by_ucl);
+            assert!(!a.changing);
+        }
     }
 
     #[test]
