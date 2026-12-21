@@ -49,6 +49,7 @@ mod lut3d;
 pub mod memory_report;
 pub(crate) mod memory_trace;
 pub mod null;
+mod page_commit;
 mod page_view;
 mod placements;
 pub mod present;

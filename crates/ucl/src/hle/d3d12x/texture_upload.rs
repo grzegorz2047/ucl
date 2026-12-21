@@ -1721,7 +1721,7 @@ static LAST_HARD_TRIM: Mutex<Option<(std::time::Instant, u64)>> = Mutex::new(Non
 /// cap respect `HARD_TRIM_COOLDOWN`. COM handles are released outside both locks.
 pub(crate) fn trim_free_under_hard_pressure() -> u64 {
     let hard = upload_pool_pressure_active();
-    let dmem = super::governor::level();
+    let dmem = super::governor::upload_level();
     if !hard && dmem == super::governor::Level::Green {
         return 0;
     }
@@ -1815,7 +1815,7 @@ pub(super) fn give_back(mut job: Job) {
     drop(targets);
     let hard = upload_pool_pressure_active();
     let steady = resolved_steady_free_bytes();
-    let dmem = super::governor::level();
+    let dmem = super::governor::upload_level();
     let cap = idle_cap(steady, hard, dmem);
     let mut dropped = Vec::new();
     {

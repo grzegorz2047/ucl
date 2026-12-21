@@ -89,16 +89,14 @@ pub(in crate::hle::d3d12x) fn canonical_va_for_demote(va: usize) -> Option<usize
 fn canonical_va_if(va: usize, eligible: impl Fn(usize) -> bool) -> Option<usize> {
     let _pages = part(Part::Pages);
     use super::super::barrier_stats::page_gap::{timed, Op};
-    use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT};
     resolve_placement_va(
         va,
         eligible,
         || timed(Op::Mirror, || crate::hle::kernelx::mirrors::source(va)),
         || timed(Op::Physical, || crate::hle::kernelx::physical_page_at(va)),
         || {
-            let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-            timed(Op::Region, || unsafe { VirtualQuery(va as *const c_void, &mut m, std::mem::size_of_val(&m)) }) != 0
-                && m.State == MEM_COMMIT
+            let (ok, committed) = timed(Op::Region, || super::super::page_commit::query(va));
+            ok && committed
         },
     )
 }
