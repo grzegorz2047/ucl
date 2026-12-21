@@ -365,7 +365,7 @@ impl GuestPriority {
             return status;
         }
         let mut stop = {
-            let _active = Active::enter(caller);
+            let active = Active::enter(caller);
             let mut a = self.assignment.lock().unwrap();
             let prev = a.priority.unwrap_or(-1);
             if serial <= a.applied {
@@ -463,6 +463,12 @@ impl GuestPriority {
                 | ((defer_resume as u32) << 6);
             trace_event(3, caller.tid, self.tid, prev, value, flags);
             let should_release_self_deferred = (!external && value != RUNNABLE + 1 && value != 31) || value <= PARKED;
+            let must_wait_for_stop = external
+                && value <= PARKED
+                && a.changing
+                && a.park_requested
+                && !a.suspended_by_ucl
+                && !a.condvar_parked;
             let skip_transition = defer_resume
                 || (a.park_requested && !external)
                 || a.changing
@@ -478,7 +484,30 @@ impl GuestPriority {
             if should_release_self_deferred {
                 self.release_deferred_wakes();
             }
-            let Some(s) = next_stop else { return status; };
+            let final_stop = if must_wait_for_stop {
+                // Do not return to an external preemptor (e.g. an interrupt dispatcher)
+                // while another caller is still mid-transition and the target may still
+                // be executing guest code. If the prior owner finishes without stopping
+                // the target (e.g. deferred resume completed), take ownership and stop it.
+                active.release_for_wait();
+                let mut a = self.assignment.lock().unwrap();
+                a = self
+                    .changed
+                    .wait_timeout_while(a, Duration::from_millis(50), |a| {
+                        a.changing && a.park_requested && !a.suspended_by_ucl && !a.condvar_parked
+                    })
+                    .unwrap()
+                    .0;
+                if !a.changing && a.park_requested && !a.suspended_by_ucl && !a.condvar_parked {
+                    a.changing = true;
+                    Some(true)
+                } else {
+                    None
+                }
+            } else {
+                next_stop
+            };
+            let Some(s) = final_stop else { return status; };
             s
         };
 
@@ -491,6 +520,7 @@ impl GuestPriority {
             trace_event(4, caller.tid, self.tid, stop as i32, ok as i32, (a.park_requested as u32) | ((a.suspended_by_ucl as u32) << 1));
             if !ok {
                 a.changing = false;
+                self.changed.notify_all();
                 let tid = self.tid;
                 drop(a);
                 crate::xlog_warn!("ERA: priority transition(tid={tid}, stop={stop}) failed");
@@ -499,6 +529,7 @@ impl GuestPriority {
             a.suspended_by_ucl = stop;
             if a.park_requested == stop {
                 a.changing = false;
+                self.changed.notify_all();
                 return status;
             }
             stop = a.park_requested;
@@ -1551,6 +1582,54 @@ mod tests {
             assert!(!a.suspended_by_ucl);
             assert!(!a.changing);
         }
+    }
+
+    #[test]
+    fn external_demotion_waits_for_in_flight_transition_before_returning() {
+        let target = Arc::new(GuestPriority { tid: 70, ..GuestPriority::default() });
+        let caller_a = Arc::new(GuestPriority { tid: 71, ..GuestPriority::default() });
+        let caller_b = Arc::new(GuestPriority { tid: 72, ..GuestPriority::default() });
+        target.set(RUNNABLE, true, || 0);
+
+        let (in_tx, in_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel();
+
+        // Thread A starts an external demotion (SuspendThread in flight).
+        let t_a = Arc::clone(&target);
+        let c_a = Arc::clone(&caller_a);
+        let a_handle = std::thread::spawn(move || {
+            t_a.assign_from(
+                &c_a,
+                PARKED,
+                true,
+                true,
+                || 0,
+                |_| {},
+                |stop| {
+                    assert!(stop);
+                    in_tx.send(()).unwrap();
+                    go_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                    true
+                },
+            )
+        });
+        in_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // Thread B issues an external demotion while A is mid-transition:
+        // B must NOT return until A finishes and marks suspended_by_ucl = true.
+        let (b_done_tx, b_done_rx) = std::sync::mpsc::channel();
+        let t_b = Arc::clone(&target);
+        let c_b = Arc::clone(&caller_b);
+        let b_handle = std::thread::spawn(move || {
+            let st = t_b.assign_from(&c_b, PARKED, true, true, || 0, |_| {}, |_| true);
+            b_done_tx.send((st, t_b.assignment.lock().unwrap().suspended_by_ucl)).unwrap();
+        });
+        assert!(b_done_rx.recv_timeout(Duration::from_millis(10)).is_err());
+
+        go_tx.send(()).unwrap();
+        assert_eq!(a_handle.join().unwrap(), 0);
+        assert_eq!(b_done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), (0, true));
+        b_handle.join().unwrap();
     }
 
     #[test]
