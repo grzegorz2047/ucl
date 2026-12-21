@@ -306,7 +306,8 @@ struct D3D11ChildObj {
     view_ms: u32,             // 0xA8: sample count for RTV/DSV compatibility checks
     has_cb_sizes: u8,         // 0xAC: 1 if DXBC RDEF/SHEX CB sizes were parsed for this shader
     placement_fast_ok: u8,    // 0xAD: 1 if DEFAULT CreatePlacementBuffer VA verified readable for full ByteWidth
-    _pad_cb: [u8; 2],
+    view_owns_res_ref: u8,    // 0xAE: 1 if xbox_data[0] holds an AddRef'd ChildKind::Resource wrapper
+    _pad_cb: u8,
     cb_sizes: [u32; 14],      // 0xB0: declared byte size per CB slot 0..13 (0 = unused)
     view_bind: u32,           // 0xE8: underlying texture BindFlags for RTV/DSV classification
     // All views share the set of resident mip levels with the resource.
@@ -973,7 +974,8 @@ unsafe fn new_child(
         view_ms: 0,
         has_cb_sizes: 0,
         placement_fast_ok: 0,
-        _pad_cb: [0; 2],
+        view_owns_res_ref: 0,
+        _pad_cb: 0,
         cb_sizes: [0; 14],
         view_bind: 0,
         pending_texture: None,
@@ -1088,12 +1090,18 @@ unsafe extern "system" fn child_release(this: *mut c_void) -> u32 {
         }
         // A deferred shader that was never used has no host object to release.
         let inner = child_inner_slot(obj).load(Ordering::Acquire);
-        if (*obj).xbox_data[2] == DESC_SRV_MAGIC {
+        if (*obj).xbox_data[2] == DESC_SRV_MAGIC || (*obj).xbox_data[2] == DESC_UAV_MAGIC {
             defer_release_pc_srv(inner);
         } else if !inner.is_null() {
             let rel: unsafe extern "system" fn(*mut c_void) -> u32 =
                 std::mem::transmute(pc_slot(inner, 2));
             rel(inner);
+        }
+        if (*obj).view_owns_res_ref != 0 {
+            let res_wrap = (*obj).xbox_data[0] as usize as *mut c_void;
+            if !res_wrap.is_null() {
+                child_release(res_wrap);
+            }
         }
         drop(Box::from_raw(obj));
         0
@@ -7208,6 +7216,25 @@ unsafe fn replay_ce_packets(
                             bind_raw_pc_slot(inner, pc_srv_slot, slot, bind_srv);
                         }
                         srv_binds += 1;
+                    } else if magic == DESC_UAV_MAGIC {
+                        let uav_srv = create_srv_from_pc_uav(this, pc_srv);
+                        if !uav_srv.is_null() {
+                            if let Some(rec) = ctx_recorder(this) {
+                                rec.cmds.push(RecCmd::BindSrvSingle {
+                                    pc_slot: pc_srv_slot,
+                                    slot,
+                                    wrap: RetainedChild(ptr::null_mut()),
+                                    pc: RetainedPc::from_raw(uav_srv),
+                                });
+                            } else {
+                                v2_shadow_srv_one(this, pc_srv_slot, slot, uav_srv);
+                                bind_raw_pc_slot(inner, pc_srv_slot, slot, uav_srv);
+                            }
+                            let rel: unsafe extern "system" fn(*mut c_void) -> u32 =
+                                std::mem::transmute(pc_slot(uav_srv, 2));
+                            rel(uav_srv);
+                            srv_binds += 1;
+                        }
                     } else if magic == 0 {
                         if let Some(rec) = ctx_recorder(this) {
                             rec.cmds.push(RecCmd::BindRawSingle {
@@ -7338,6 +7365,9 @@ unsafe fn replay_ce_packets(
                     let q1 = ptr::read_unaligned(payload.add(8) as *const u64);
                     if q0 == DESC_UAV_MAGIC {
                         let pc_uav = q1 as usize as *mut c_void;
+                        if !is_live_pc_srv(pc_uav) {
+                            continue;
+                        }
                         if v2 {
                             (*(this as *mut D3D11ContextXV2Obj)).ce_inline_uavs[slot as usize].active = false;
                         }
@@ -10420,6 +10450,81 @@ unsafe extern "system" fn dev_create_tex3d(
     hr
 }
 
+/// Converts a `D3D11_UNORDERED_ACCESS_VIEW_DESC` (20 bytes) for a buffer UAV
+/// (`D3D11_UAV_DIMENSION_BUFFER == 1`) into a matching `D3D11_SHADER_RESOURCE_VIEW_DESC`
+/// (24 bytes). Console GPU descriptors allow reading a buffer UAV descriptor directly in
+/// a shader resource slot; PC D3D11 requires an `ID3D11ShaderResourceView`.
+fn uav_buffer_desc_to_srv_desc(uav_desc: [u8; 20]) -> Option<[u8; 24]> {
+    let fmt = u32::from_le_bytes(uav_desc[0..4].try_into().ok()?);
+    let dim = u32::from_le_bytes(uav_desc[4..8].try_into().ok()?);
+    let first = u32::from_le_bytes(uav_desc[8..12].try_into().ok()?);
+    let count = u32::from_le_bytes(uav_desc[12..16].try_into().ok()?);
+    let flags = u32::from_le_bytes(uav_desc[16..20].try_into().ok()?);
+    if dim != 1 || count == 0 {
+        return None;
+    }
+    let mut srv = [0u8; 24];
+    srv[0..4].copy_from_slice(&fmt.to_le_bytes());
+    if (flags & 1) != 0 {
+        // D3D11_BUFFER_UAV_FLAG_RAW -> D3D11_SRV_DIMENSION_BUFFEREX (11) + RAW (1).
+        srv[4..8].copy_from_slice(&11u32.to_le_bytes());
+        srv[8..12].copy_from_slice(&first.to_le_bytes());
+        srv[12..16].copy_from_slice(&count.to_le_bytes());
+        srv[16..20].copy_from_slice(&1u32.to_le_bytes());
+    } else {
+        // Typed buffer UAV -> D3D11_SRV_DIMENSION_BUFFER (1).
+        srv[4..8].copy_from_slice(&1u32.to_le_bytes());
+        srv[8..12].copy_from_slice(&first.to_le_bytes());
+        srv[12..16].copy_from_slice(&count.to_le_bytes());
+    }
+    Some(srv)
+}
+
+unsafe fn create_srv_from_pc_uav(ctx_wrap: *mut c_void, pc_uav: *mut c_void) -> *mut c_void {
+    if ctx_wrap.is_null() || pc_uav.is_null() || !is_live_pc_srv(pc_uav) {
+        return ptr::null_mut();
+    }
+    let pc_dev = unwrap_pc_device((*(ctx_wrap as *const D3D11ContextXObj)).dev_wrapper);
+    if pc_dev.is_null() {
+        return ptr::null_mut();
+    }
+    let mut uav_desc = [0u8; 20];
+    let get_desc: unsafe extern "system" fn(*mut c_void, *mut u8) =
+        std::mem::transmute(pc_slot(pc_uav, 8));
+    get_desc(pc_uav, uav_desc.as_mut_ptr());
+    let Some(srv_desc) = uav_buffer_desc_to_srv_desc(uav_desc) else {
+        return ptr::null_mut();
+    };
+    let mut pc_res: *mut c_void = ptr::null_mut();
+    let get_res: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) =
+        std::mem::transmute(pc_slot(pc_uav, 7));
+    get_res(pc_uav, &mut pc_res);
+    if pc_res.is_null() {
+        return ptr::null_mut();
+    }
+    let mut pc_srv: *mut c_void = ptr::null_mut();
+    let create_srv: unsafe extern "system" fn(*mut c_void, *mut c_void, *const u8, *mut *mut c_void) -> HRESULT =
+        std::mem::transmute(pc_slot(pc_dev, 7));
+    let hr = create_srv(pc_dev, pc_res, srv_desc.as_ptr(), &mut pc_srv);
+    let rel: unsafe extern "system" fn(*mut c_void) -> u32 =
+        std::mem::transmute(pc_slot(pc_res, 2));
+    rel(pc_res);
+    if hr >= 0 && !pc_srv.is_null() {
+        pc_srv
+    } else {
+        ptr::null_mut()
+    }
+}
+
+unsafe fn populate_view_resource_field(view_wrap: *mut c_void, res: *mut c_void) {
+    if !view_wrap.is_null() && child_kind_of(res) == Some(ChildKind::Resource) {
+        let child = &mut *(view_wrap as *mut D3D11ChildObj);
+        child_add_ref(res);
+        child.xbox_data[0] = res as usize as u64;
+        child.view_owns_res_ref = 1;
+    }
+}
+
 unsafe fn record_view_dims(view_wrap: *mut c_void, pc_res: *mut c_void, desc: *const c_void, is_dsv: bool) {
     if view_wrap.is_null() || pc_res.is_null() {
         return;
@@ -10509,11 +10614,11 @@ macro_rules! dev_create_view {
             if !out.is_null() {
                 let w = if hr >= 0 && !pc_out.is_null() { wrap_child(pc_out, ChildKind::View, this) } else { ptr::null_mut() };
                 if !w.is_null() && !is_std_d3d11() {
+                    // Console ID3D11View stores m_pResource at +0x20 (xbox_data[0]).
+                    populate_view_resource_field(w, res);
                     if $pc_slot == 7 || $pc_slot == 8 {
-                        if $pc_slot == 7 {
-                            register_pc_srv(pc_out);
-                        }
-                        // Inline 32-byte view descriptor @ +0x30 (after m_pResource padding @ +0x20)
+                        register_pc_srv(pc_out);
+                        // Inline 32-byte view descriptor @ +0x30 (after m_pResource @ +0x20)
                         // copied by CE-RAM resource batch builders.
                         let child = &mut *(w as *mut D3D11ChildObj);
                         child.xbox_data[2] = if $pc_slot == 7 { DESC_SRV_MAGIC } else { DESC_UAV_MAGIC };
@@ -16207,6 +16312,56 @@ mod tests {
         assert_eq!(normalize_placement_buffer_bind_flags(0x08, 0x02, false), 0x08);
         assert_eq!(normalize_placement_buffer_bind_flags(0x01, 0, false), 0x01);
         assert_eq!(normalize_placement_buffer_bind_flags(0x02, 0, false), 0x02);
+    }
+
+    #[test]
+    fn uav_buffer_desc_converts_typed_and_raw_descriptors_for_srv_slots() {
+        let make = |fmt: u32, dim: u32, first: u32, count: u32, flags: u32| {
+            let mut d = [0u8; 20];
+            d[0..4].copy_from_slice(&fmt.to_le_bytes());
+            d[4..8].copy_from_slice(&dim.to_le_bytes());
+            d[8..12].copy_from_slice(&first.to_le_bytes());
+            d[12..16].copy_from_slice(&count.to_le_bytes());
+            d[16..20].copy_from_slice(&flags.to_le_bytes());
+            d
+        };
+        let typed = uav_buffer_desc_to_srv_desc(make(62, 1, 0, 256, 0)).unwrap();
+        assert_eq!(u32::from_le_bytes(typed[0..4].try_into().unwrap()), 62);
+        assert_eq!(u32::from_le_bytes(typed[4..8].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(typed[8..12].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(typed[12..16].try_into().unwrap()), 256);
+        assert_eq!(u32::from_le_bytes(typed[16..20].try_into().unwrap()), 0);
+
+        let raw = uav_buffer_desc_to_srv_desc(make(39, 1, 4, 64, 1)).unwrap();
+        assert_eq!(u32::from_le_bytes(raw[0..4].try_into().unwrap()), 39);
+        assert_eq!(u32::from_le_bytes(raw[4..8].try_into().unwrap()), 11);
+        assert_eq!(u32::from_le_bytes(raw[8..12].try_into().unwrap()), 4);
+        assert_eq!(u32::from_le_bytes(raw[12..16].try_into().unwrap()), 64);
+        assert_eq!(u32::from_le_bytes(raw[16..20].try_into().unwrap()), 1);
+
+        assert_eq!(uav_buffer_desc_to_srv_desc(make(62, 4, 0, 1, 0)), None);
+        assert_eq!(uav_buffer_desc_to_srv_desc(make(62, 1, 0, 0, 0)), None);
+    }
+
+    #[test]
+    fn view_resource_field_populates_and_releases_parent_resource_ref() {
+        unsafe {
+            let res_ptr = new_child(ptr::null_mut(), ChildKind::Resource, ptr::null_mut(), None);
+            assert_eq!(child_add_ref(res_ptr), 2);
+
+            let view_ptr = new_child(ptr::null_mut(), ChildKind::View, ptr::null_mut(), None);
+            populate_view_resource_field(view_ptr, res_ptr);
+            let view = &*(view_ptr as *const D3D11ChildObj);
+            assert_eq!(view.xbox_data[0], res_ptr as usize as u64);
+            assert_eq!(view.view_owns_res_ref, 1);
+            let res = &*(res_ptr as *const D3D11ChildObj);
+            assert_eq!(res.refs.load(Ordering::Acquire), 3);
+
+            assert_eq!(child_release(view_ptr), 0);
+            assert_eq!(res.refs.load(Ordering::Acquire), 2);
+            assert_eq!(child_release(res_ptr), 1);
+            assert_eq!(child_release(res_ptr), 0);
+        }
     }
 
     #[test]
