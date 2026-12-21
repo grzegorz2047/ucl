@@ -92,3 +92,17 @@ fn the_systems_wsasendmsg_refuses() {
         assert_ne!(send(&to), WSAENETUNREACH);
     }
 }
+
+#[test]
+fn get_adapters_addresses_reports_no_data() {
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    install_system_hooks();
+    unsafe {
+        let f = GetProcAddress(LoadLibraryW(crate::util::wide("iphlpapi.dll").as_ptr()), b"GetAdaptersAddresses\0".as_ptr()).expect("export") as usize;
+        type Fn = unsafe extern "system" fn(u32, u32, *mut c_void, *mut c_void, *mut u32) -> u32;
+        let gaa: Fn = std::mem::transmute(f);
+        let mut size = 1234u32;
+        assert_eq!(gaa(0, 0, std::ptr::null_mut(), std::ptr::null_mut(), &mut size), ERROR_NO_DATA);
+        assert_eq!(size, 0);
+    }
+}

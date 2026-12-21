@@ -212,18 +212,42 @@ impl GuestPriority {
             let active = Active::enter(self);
             let mut a = self.assignment.lock().unwrap();
             if !(a.changing && a.park_requested) {
-                let prev = a.priority.unwrap_or(-1);
-                a.issued += 1;
-                a.applied = a.issued;
-                a.priority = Some(value);
-                self.target_native.store(value, Ordering::SeqCst);
-                trace_event(1, caller.tid, self.tid, prev, value, 0x10);
-                let _ = self.wait_parked(active, a, None);
-                trace_event(2, caller.tid, self.tid, value, self.assignment.lock().unwrap().priority.unwrap_or(-1), 0x10);
-                return fnd::STATUS_SUCCESS;
+                if a.issued != a.applied {
+                    // Wait for an in-flight assignment (e.g. a concurrent external wake)
+                    // to commit instead of overtaking its serial and losing its notify.
+                    active.release_for_wait();
+                    a = self
+                        .changed
+                        .wait_timeout_while(a, Duration::from_millis(5), |a| a.issued != a.applied)
+                        .unwrap()
+                        .0;
+                    if a.priority.is_some_and(|p| p >= RUNNABLE) && a.issued == a.applied {
+                        return fnd::STATUS_SUCCESS;
+                    }
+                    let active = Active::enter(self);
+                    if !(a.changing && a.park_requested) && a.issued == a.applied {
+                        let prev = a.priority.unwrap_or(-1);
+                        a.issued += 1;
+                        a.applied = a.issued;
+                        a.priority = Some(value);
+                        self.target_native.store(value, Ordering::SeqCst);
+                        trace_event(1, caller.tid, self.tid, prev, value, 0x10);
+                        let _ = self.wait_parked(active, a, None);
+                        trace_event(2, caller.tid, self.tid, value, self.assignment.lock().unwrap().priority.unwrap_or(-1), 0x10);
+                        return fnd::STATUS_SUCCESS;
+                    }
+                } else {
+                    let prev = a.priority.unwrap_or(-1);
+                    a.issued += 1;
+                    a.applied = a.issued;
+                    a.priority = Some(value);
+                    self.target_native.store(value, Ordering::SeqCst);
+                    trace_event(1, caller.tid, self.tid, prev, value, 0x10);
+                    let _ = self.wait_parked(active, a, None);
+                    trace_event(2, caller.tid, self.tid, value, self.assignment.lock().unwrap().priority.unwrap_or(-1), 0x10);
+                    return fnd::STATUS_SUCCESS;
+                }
             }
-            drop(a);
-            drop(active);
         }
         let serial = {
             let _active = Active::enter(caller);
@@ -235,7 +259,15 @@ impl GuestPriority {
         // No priority lock is held there. A peer can still preempt us, and
         // a later successful wake takes precedence over this return.
         let status = apply();
-        if status < 0 { return status; }
+        if status < 0 {
+            let _active = Active::enter(caller);
+            let mut a = self.assignment.lock().unwrap();
+            if serial > a.applied {
+                a.applied = serial;
+                self.changed.notify_all();
+            }
+            return status;
+        }
         let mut stop = {
             let _active = Active::enter(caller);
             let mut a = self.assignment.lock().unwrap();
@@ -248,6 +280,7 @@ impl GuestPriority {
                         restore(winning);
                     }
                 }
+                self.changed.notify_all();
                 return status;
             }
             if value >= RUNNABLE {
@@ -271,6 +304,9 @@ impl GuestPriority {
             a.applied = serial;
             a.priority = Some(value);
             self.target_native.store(value, Ordering::SeqCst);
+            if a.issued == a.applied {
+                self.changed.notify_all();
+            }
             let flags = (external as u32)
                 | ((a.condvar_parked as u32) << 1)
                 | ((a.startup_park as u32) << 2)
@@ -1083,6 +1119,53 @@ mod tests {
         // A later wake to priority 31 maps to variable band 15 when restoring from a boost.
         assert_eq!(state.set(31, true, || 0), 0);
         assert_eq!(restore_priority(&state.target_native), variable_priority(31));
+    }
+
+    #[test]
+    fn park_self_does_not_lose_concurrent_in_flight_wake() {
+        let state = Arc::<GuestPriority>::default();
+        let caller = Arc::<GuestPriority>::default();
+        let (in_apply_tx, in_apply_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        let target = Arc::clone(&state);
+        let waker = std::thread::spawn(move || {
+            target.assign_from(
+                &caller,
+                RUNNABLE,
+                true,
+                false,
+                || {
+                    in_apply_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                    0
+                },
+                |_| {},
+                |_| panic!("wake must not suspend"),
+            )
+        });
+
+        in_apply_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let self_state = Arc::clone(&state);
+        let parker = std::thread::spawn(move || {
+            let st = self_state.assign_from(
+                &self_state,
+                PARKED,
+                false,
+                true,
+                || 0,
+                |_| {},
+                |_| panic!("park_self must not suspend self"),
+            );
+            done_tx.send((st, self_state.query(false, Duration::ZERO))).unwrap();
+        });
+
+        std::thread::sleep(Duration::from_millis(1));
+        release_tx.send(()).unwrap();
+        assert_eq!(waker.join().unwrap(), 0);
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), (0, Some(RUNNABLE)));
+        parker.join().unwrap();
     }
 
     #[test]
