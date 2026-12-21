@@ -358,6 +358,18 @@ pub(super) const fn live_mip_evict_max_per_pass_for(over_os_budget: bool) -> usi
 }
 
 #[inline]
+pub(super) const fn live_mip_evict_escalated_for(
+    over_os_budget: bool,
+    dmem_level: super::super::governor::Level,
+) -> bool {
+    over_os_budget
+        || matches!(
+            dmem_level,
+            super::super::governor::Level::Hard | super::super::governor::Level::Critical
+        )
+}
+
+#[inline]
 pub(super) fn live_mip_evict_local_over_os_budget() -> bool {
     matches!(
         local_budget::hard_pressure_level(),
@@ -2934,7 +2946,10 @@ unsafe fn begin_live_fine_mip_eviction_inner(
         return 0;
     }
     candidates.sort_unstable_by_key(|c| (c.last_activity_ms, std::cmp::Reverse(c.mapped_fine_tiles)));
-    let max_per_pass = live_mip_evict_max_per_pass_for(live_mip_evict_local_over_os_budget());
+    let max_per_pass = live_mip_evict_max_per_pass_for(live_mip_evict_escalated_for(
+        live_mip_evict_local_over_os_budget(),
+        super::super::governor::level(),
+    ));
 
     // Step 2: Strictly outside `PAGES`, verify candidates in bounded chunks until `max_per_pass`
     // eligible textures are gathered (avoiding head-of-line starvation when the oldest entries are
@@ -4839,5 +4854,19 @@ mod level_retry_clamp_tests {
         assert!(should_track_lazy_srv_for_live_evict(LiveMipEvictMode::Auto, true));
         assert!(should_track_lazy_srv_for_live_evict(LiveMipEvictMode::ExplicitOn, false));
         assert!(!should_track_lazy_srv_for_live_evict(LiveMipEvictMode::ExplicitOff, true));
+
+        assert!(!live_mip_evict_escalated_for(false, Level::Green));
+        assert!(!live_mip_evict_escalated_for(false, Level::Soft));
+        assert!(live_mip_evict_escalated_for(false, Level::Hard));
+        assert!(live_mip_evict_escalated_for(false, Level::Critical));
+        assert!(live_mip_evict_escalated_for(true, Level::Green));
+        assert_eq!(
+            live_mip_evict_max_per_pass_for(live_mip_evict_escalated_for(false, Level::Hard)),
+            LIVE_MIP_EVICT_OVER_OS_MAX_PER_PASS
+        );
+        assert_eq!(
+            live_mip_evict_max_per_pass_for(live_mip_evict_escalated_for(false, Level::Soft)),
+            LIVE_MIP_EVICT_MAX_PER_PASS
+        );
     }
 }
