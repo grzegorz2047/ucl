@@ -191,6 +191,8 @@ struct Assignment {
     park_requested: bool,
     suspended_by_ucl: bool,
     changing: bool,
+    handoff_held: bool,
+    handoff_holder: u32,
 }
 
 #[derive(Default)]
@@ -198,14 +200,45 @@ struct GuestPriority {
     tid: u32,
     assignment: Mutex<Assignment>,
     changed: Condvar,
+    deferred_wake: Mutex<Vec<Arc<GuestPriority>>>,
+    has_deferred: AtomicBool,
     in_priority_rs: AtomicU32,
     boosted_for_park: AtomicBool,
     target_native: AtomicI32,
 }
 
 impl GuestPriority {
+    fn release_deferred_wakes(&self) {
+        if !self.has_deferred.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        let wakes = std::mem::take(&mut *self.deferred_wake.lock().unwrap());
+        for target in wakes {
+            let mut a = target.assignment.lock().unwrap();
+            if a.handoff_held && a.handoff_holder == self.tid {
+                a.handoff_held = false;
+                a.handoff_holder = 0;
+                drop(a);
+                target.changed.notify_all();
+            }
+        }
+    }
+
+    #[cfg(all(test, feature = "t-core-host"))]
+    #[allow(clippy::too_many_arguments)]
     fn assign_from(
         &self, caller: &Self, value: i32, external: bool, park_self: bool,
+        apply: impl FnOnce() -> i32,
+        restore: impl FnOnce(i32),
+        transition: impl FnMut(bool) -> bool,
+    ) -> i32 {
+        self.assign_with_handoff(caller, value, external, park_self, false, None, apply, restore, transition)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn assign_with_handoff(
+        &self, caller: &Self, value: i32, external: bool, park_self: bool,
+        same_single_core: bool, target_arc: Option<&Arc<GuestPriority>>,
         apply: impl FnOnce() -> i32,
         restore: impl FnOnce(i32),
         mut transition: impl FnMut(bool) -> bool,
@@ -230,6 +263,8 @@ impl GuestPriority {
                         .unwrap()
                         .0;
                     if a.priority.is_some_and(|p| p >= RUNNABLE) && a.issued == a.applied {
+                        drop(a);
+                        self.release_deferred_wakes();
                         return fnd::STATUS_SUCCESS;
                     }
                     let active = Active::enter(self);
@@ -291,40 +326,90 @@ impl GuestPriority {
                 self.changed.notify_all();
                 return status;
             }
+            let mut defer_handoff = false;
             if value >= RUNNABLE {
                 a.startup_park = false;
                 a.park_requested = false;
-                self.changed.notify_all();
-            } else if external && value <= PARKED {
-                // A new worker may still be waiting for its creator's event.
-                // A single prior assignment alone does not prove that the
-                // worker is still at startup. It may already be executing.
-                if a.condvar_parked {
-                    // A context inspection can temporarily raise a waiting
-                    // worker and restore its priority before it can run.
-                    a.park_requested = false;
-                } else if a.startup_wait && a.applied == 1 && a.priority.is_some_and(|p| p >= RUNNABLE) {
-                    a.startup_park = true;
-                } else if !a.startup_park {
-                    a.park_requested = true;
+                let caller_is_swapping = external
+                    && same_single_core
+                    && value == RUNNABLE
+                    && a.condvar_parked
+                    && !a.suspended_by_ucl
+                    && !a.handoff_held
+                    && target_arc.is_some()
+                    && caller.tid != 0
+                    && self.tid != 0
+                    && caller.tid != self.tid
+                    && caller.target_native.load(Ordering::SeqCst) == RUNNABLE + 1;
+                if caller_is_swapping {
+                    // Voluntary same-core swap raises the target to RUNNABLE (6) while
+                    // the caller is at priority 7, then raises itself to 31, clears the
+                    // swap-active flag, and finally parks itself at 2. Defer waking the
+                    // condvar-parked target until the caller actually yields the core.
+                    a.handoff_held = true;
+                    a.handoff_holder = caller.tid;
+                    defer_handoff = true;
+                    // Wake the condvar waiter out of its unbounded idle wait so it
+                    // enters the bounded HANDOFF_HOLD_MAX wait inside wait_parked
+                    // without returning to guest code.
+                    self.changed.notify_all();
+                } else {
+                    if a.handoff_held && a.handoff_holder != caller.tid {
+                        a.handoff_held = false;
+                        a.handoff_holder = 0;
+                    }
+                    if !a.handoff_held {
+                        self.changed.notify_all();
+                    }
+                }
+            } else if value <= PARKED {
+                a.handoff_held = false;
+                a.handoff_holder = 0;
+                if external {
+                    // A new worker may still be waiting for its creator's event.
+                    // A single prior assignment alone does not prove that the
+                    // worker is still at startup. It may already be executing.
+                    if a.condvar_parked {
+                        // A context inspection can temporarily raise a waiting
+                        // worker and restore its priority before it can run.
+                        a.park_requested = false;
+                    } else if a.startup_wait && a.applied == 1 && a.priority.is_some_and(|p| p >= RUNNABLE) {
+                        a.startup_park = true;
+                    } else if !a.startup_park {
+                        a.park_requested = true;
+                    }
                 }
             }
             a.applied = serial;
             a.priority = Some(value);
             self.target_native.store(value, Ordering::SeqCst);
-            if a.issued == a.applied {
+            if a.issued == a.applied && !a.handoff_held {
                 self.changed.notify_all();
             }
             let flags = (external as u32)
                 | ((a.condvar_parked as u32) << 1)
                 | ((a.startup_park as u32) << 2)
                 | ((a.park_requested as u32) << 3)
-                | ((a.suspended_by_ucl as u32) << 4);
+                | ((a.suspended_by_ucl as u32) << 4)
+                | ((defer_handoff as u32) << 5);
             trace_event(3, caller.tid, self.tid, prev, value, flags);
-            if a.park_requested && !external { return status; }
-            if a.changing || a.park_requested == a.suspended_by_ucl { return status; }
-            a.changing = true;
-            a.park_requested
+            let should_release_self_deferred = (!external && value != RUNNABLE + 1 && value != 31) || value <= PARKED;
+            let skip_transition = (a.park_requested && !external)
+                || a.changing
+                || a.park_requested == a.suspended_by_ucl;
+            let next_stop = if skip_transition { None } else { a.changing = true; Some(a.park_requested) };
+            drop(a);
+            if defer_handoff {
+                if let Some(t) = target_arc {
+                    caller.deferred_wake.lock().unwrap().push(Arc::clone(t));
+                    caller.has_deferred.store(true, Ordering::SeqCst);
+                }
+            }
+            if should_release_self_deferred {
+                self.release_deferred_wakes();
+            }
+            let Some(s) = next_stop else { return status; };
+            s
         };
 
         // One caller owns the transition, never the mutex. A concurrent
@@ -497,17 +582,51 @@ impl GuestPriority {
         self.wait_parked(active, a, effective_limit)
     }
 
-    fn wait_parked(&self, active: Active<'_>, mut a: MutexGuard<'_, Assignment>, limit: Option<Duration>) -> Option<i32> {
+    fn wait_parked<'a>(&'a self, active: Active<'_>, mut a: MutexGuard<'a, Assignment>, limit: Option<Duration>) -> Option<i32> {
         // Publish the cooperative park under the same mutex used by a
         // demotion. No peer can decide to suspend the worker in the gap
         // between dropping the counter and releasing the mutex in wait.
         a.condvar_parked = true;
         active.release_for_wait();
-        let parked = |a: &mut Assignment| a.priority.is_some_and(|p| p < RUNNABLE);
-        let mut a = match limit {
-            Some(timeout) => self.changed.wait_timeout_while(a, timeout, parked).unwrap().0,
-            None => self.changed.wait_while(a, parked).unwrap(),
-        };
+        if self.has_deferred.load(Ordering::SeqCst) {
+            drop(a);
+            self.release_deferred_wakes();
+            a = self.assignment.lock().unwrap();
+            if !a.handoff_held && a.priority.is_some_and(|p| p >= RUNNABLE) {
+                a.condvar_parked = false;
+                return a.priority;
+            }
+        }
+        const HANDOFF_HOLD_MAX: Duration = Duration::from_millis(2);
+        let parked = |a: &mut Assignment| !a.handoff_held && a.priority.is_some_and(|p| p < RUNNABLE);
+        loop {
+            if a.handoff_held {
+                let (guard, timeout) = self.changed.wait_timeout_while(a, HANDOFF_HOLD_MAX, |a| a.handoff_held).unwrap();
+                a = guard;
+                if timeout.timed_out() && a.handoff_held {
+                    a.handoff_held = false;
+                    a.handoff_holder = 0;
+                    trace_event(6, self.tid, self.tid, a.priority.unwrap_or(-1), a.priority.unwrap_or(-1), 0x20);
+                }
+                if a.priority.is_some_and(|p| p >= RUNNABLE) {
+                    break;
+                }
+                continue;
+            }
+            if !a.priority.is_some_and(|p| p < RUNNABLE) {
+                break;
+            }
+            a = match limit {
+                Some(timeout) => self.changed.wait_timeout_while(a, timeout, parked).unwrap().0,
+                None => self.changed.wait_while(a, parked).unwrap(),
+            };
+            if a.handoff_held {
+                continue;
+            }
+            if limit.is_some() || a.priority.is_some_and(|p| p >= RUNNABLE) {
+                break;
+            }
+        }
         let _active = Active::enter(self);
         a.condvar_parked = false;
         let value = a.priority;
@@ -659,6 +778,30 @@ fn variable_priority(value: i32) -> i32 {
     }
 }
 
+unsafe fn thread_affinity(thread: HANDLE) -> usize {
+    #[repr(C)]
+    struct BasicAffinity {
+        exit_status: i32,
+        teb: *mut c_void,
+        client_id: [usize; 2],
+        affinity: usize,
+        priority: i32,
+        base_priority: i32,
+    }
+    let mut info = MaybeUninit::<BasicAffinity>::zeroed();
+    if native_query(
+        thread,
+        0,
+        info.as_mut_ptr().cast(),
+        size_of::<BasicAffinity>() as u32,
+        std::ptr::null_mut(),
+    ) >= 0 {
+        info.assume_init().affinity
+    } else {
+        0
+    }
+}
+
 unsafe extern "system" fn set_thread(thread: HANDLE, class: u32, data: *const c_void, len: u32) -> i32 {
     let era32 = super::super::era32::active();
     if class != ACTUAL_BASE_PRIORITY || len != 4 || !virtualized(era32, super::is_child()) {
@@ -681,7 +824,15 @@ unsafe extern "system" fn set_thread(thread: HANDLE, class: u32, data: *const c_
         };
         caller
     } else { Arc::clone(&state) };
-    state.assign_from(&current, value, external, era32,
+    let same_single_core = external
+        && era32
+        && value == RUNNABLE
+        && {
+            let ca = thread_affinity(thr::GetCurrentThread());
+            let ta = thread_affinity(thread);
+            ca != 0 && ca.is_power_of_two() && ca == ta
+        };
+    state.assign_with_handoff(&current, value, external, era32, same_single_core, Some(&state),
         || native_set(thread, class, (&mapped as *const i32).cast(), 4),
         |winning| {
             let m = variable_priority(winning);
@@ -1196,6 +1347,84 @@ mod tests {
         boosted.store(777, Ordering::SeqCst);
         assert_eq!(clear_table_boost_priority(&boosted, 777, None), None);
         assert_eq!(boosted.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn voluntary_same_core_swap_defers_target_wake_until_caller_parks() {
+        let old = Arc::new(GuestPriority { tid: 10, ..GuestPriority::default() });
+        let new = Arc::new(GuestPriority { tid: 20, ..GuestPriority::default() });
+        old.set(RUNNABLE + 1, false, || 0);
+        new.set(RUNNABLE, false, || 0);
+
+        let (woke_tx, woke_rx) = std::sync::mpsc::channel();
+        let new_worker = Arc::clone(&new);
+        let waiter = std::thread::spawn(move || {
+            new_worker.assign_from(&new_worker, PARKED, false, true, || 0, |_| {}, |_| panic!("no self suspend"));
+            woke_tx.send(new_worker.query(false, Duration::ZERO)).unwrap();
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !new.assignment.lock().unwrap().condvar_parked {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+
+        // Pre-spawn parker so thread creation cannot push us past the 2 ms handoff bound.
+        let (go_park_tx, go_park_rx) = std::sync::mpsc::channel();
+        let old_worker = Arc::clone(&old);
+        let parker = std::thread::spawn(move || {
+            go_park_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            old_worker.assign_from(&old_worker, PARKED, false, true, || 0, |_| {}, |_| panic!("no self suspend"));
+        });
+
+        // Caller at priority 7 raises condvar-parked peer on the same single core to 6:
+        // peer must remain held until caller actually yields in park_self.
+        new.assign_with_handoff(&old, RUNNABLE, true, true, true, Some(&new), || 0, |_| {}, |_| panic!("no suspend"));
+        assert!(new.assignment.lock().unwrap().handoff_held);
+        assert_eq!(new.query(false, Duration::ZERO), Some(RUNNABLE));
+        old.set(31, false, || 0);
+        assert!(woke_rx.try_recv().is_err());
+
+        // Once caller parks itself, the deferred wake fires immediately.
+        go_park_tx.send(()).unwrap();
+        assert_eq!(woke_rx.recv_timeout(Duration::from_secs(2)).unwrap(), Some(RUNNABLE));
+        assert!(!new.assignment.lock().unwrap().handoff_held);
+        waiter.join().unwrap();
+
+        let park_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !old.assignment.lock().unwrap().condvar_parked {
+            assert!(std::time::Instant::now() < park_deadline);
+            std::thread::yield_now();
+        }
+        old.set(RUNNABLE, true, || 0);
+        parker.join().unwrap();
+    }
+
+    #[test]
+    fn handoff_hold_expires_after_bounded_deadline_if_caller_never_parks() {
+        let holder = Arc::new(GuestPriority { tid: 30, ..GuestPriority::default() });
+        let peer = Arc::new(GuestPriority { tid: 40, ..GuestPriority::default() });
+        holder.set(RUNNABLE + 1, false, || 0);
+        peer.set(RUNNABLE, false, || 0);
+
+        let (woke_tx, woke_rx) = std::sync::mpsc::channel();
+        let peer_worker = Arc::clone(&peer);
+        let waiter = std::thread::spawn(move || {
+            peer_worker.assign_from(&peer_worker, PARKED, false, true, || 0, |_| {}, |_| panic!("no self suspend"));
+            woke_tx.send(peer_worker.query(false, Duration::ZERO)).unwrap();
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !peer.assignment.lock().unwrap().condvar_parked {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+
+        // Holder raises peer on the same single core and never parks itself:
+        // the bounded 2 ms handoff window must expire and let peer proceed.
+        peer.assign_with_handoff(&holder, RUNNABLE, true, true, true, Some(&peer), || 0, |_| {}, |_| panic!("no suspend"));
+        assert!(peer.assignment.lock().unwrap().handoff_held);
+        assert_eq!(woke_rx.recv_timeout(Duration::from_millis(200)).unwrap(), Some(RUNNABLE));
+        assert!(!peer.assignment.lock().unwrap().handoff_held);
+        waiter.join().unwrap();
     }
 
     #[test]
