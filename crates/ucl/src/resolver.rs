@@ -110,8 +110,26 @@ fn hle_name_for<'a>(m: &'a HleModule, dll: &str, what: &'a ImportName) -> Option
 
 /// HLE lookup with cross-module search and (kernel family) system fallback.
 fn resolve_hle(m: &HleModule, key: &str, what: &ImportName) -> Option<(usize, Source)> {
+    resolve_hle_for_mode(m, key, what, crate::hle::era_winrt::is_era_mode())
+}
+
+// The registry is built before ERA detection. Keep ERA-only exports out
+// of the shared export table and the cross-module name search.
+fn guest_export(m: &HleModule, key: &str, name: &str, era: bool) -> Option<usize> {
+    if era && m.name == key {
+        match (key, name) {
+            (crate::hle::KERNELX, "WaitForSingleObject") => return Some(crate::hle::kernelx::process::WaitForSingleObject as usize),
+            (crate::hle::MMDEVAPI, "RefreshWasapiDeviceList") => return Some(crate::hle::wasapi::refresh_wasapi_device_list as usize),
+            (crate::hle::MFPLAT, "MFCreateNV12ToRGB32ConverterX") => return Some(crate::hle::mfplat::MFCreateNV12ToRGB32ConverterX as usize),
+            _ => {}
+        }
+    }
+    m.exports.get(name).copied()
+}
+
+fn resolve_hle_for_mode(m: &HleModule, key: &str, what: &ImportName, era: bool) -> Option<(usize, Source)> {
     let fallback_what = if let Some(name) = hle_name_for(m, key, what) {
-        if let Some(&a) = m.exports.get(name) {
+        if let Some(a) = guest_export(m, key, name, era) {
             return Some((a, Source::Hle(m.name.to_string())));
         }
         if let Some((other, a)) = registry().find_any(name) {
@@ -214,7 +232,27 @@ fn resolve_inner(key: &str, what: &ImportName, depth: u32) -> (usize, Source) {
     resolve_inner_opt(key, what, depth, true).expect("allow_stub=true always resolves")
 }
 
+// ERA's memory and scheduler ABIs differ from desktop ntdll. Keep these
+// overrides local to guest lookups, including delay imports and GetProcAddress.
+fn era_ntdll_export(key: &str, what: &ImportName, era: bool) -> Option<usize> {
+    if !era || key != "ntdll.dll" {
+        return None;
+    }
+    let ImportName::Name { name, .. } = what else { return None };
+    match name.as_str() {
+        "NtEnable32BitProcess" => Some(crate::hle::kernelx::era32::NtEnable32BitProcess as usize),
+        "NtMapUserPhysicalPages" => Some(crate::hle::kernelx::era32::NtMapUserPhysicalPages as usize),
+        "NtSetInformationProcess" => Some(crate::hle::kernelx::process::NtSetInformationProcess as usize),
+        "NtSetInformationThread" => Some(crate::hle::kernelx::process::NtSetInformationThread as usize),
+        "NtQueryInformationThread" => Some(crate::hle::kernelx::process::NtQueryInformationThread as usize),
+        _ => None,
+    }
+}
+
 fn resolve_inner_opt(key: &str, what: &ImportName, depth: u32, allow_stub: bool) -> Option<(usize, Source)> {
+    if let Some(addr) = era_ntdll_export(key, what, crate::hle::era_winrt::is_era_mode()) {
+        return Some((addr, Source::HleOther(crate::hle::KERNELX.into())));
+    }
     let reg = registry();
     if key == "d3d11.dll" && crate::hle::d3d11x::intercept_d3d11_dll() {
         if let Some(m) = reg.module_by_name(crate::hle::D3D11X) {
@@ -380,6 +418,9 @@ pub fn resolve_import(dll: &str, what: &ImportName, importer: &str, delay: bool)
 /// Dry-run classification used by `ucl inspect` (does not map game DLLs).
 pub fn classify(dll: &str, what: &ImportName) -> Source {
     let key = dll_key(dll);
+    if era_ntdll_export(&key, what, crate::hle::era_winrt::is_era_mode()).is_some() {
+        return Source::HleOther(crate::hle::KERNELX.into());
+    }
     let reg = registry();
     if key == "d3d11.dll" && crate::hle::d3d11x::intercept_d3d11_dll() {
         if let Some(m) = reg.module_by_name(crate::hle::D3D11X) {
@@ -478,7 +519,7 @@ pub fn load_library(name: &str) -> Option<usize> {
 /// GetProcAddress as seen by the game. Missing functions return None (no stub) so
 /// that optional-API probing works.
 pub fn get_proc_address(h: usize, what: &ImportName) -> Option<usize> {
-    let mut res = get_proc_address_inner(h, what);
+    let mut res = get_proc_address_inner(h, what, crate::hle::era_winrt::is_era_mode());
     if let ImportName::Name { name: sym, .. } = what {
         if is_memory_status_import(sym) {
             if let Some(addr) = res {
@@ -534,11 +575,11 @@ fn log_memory_status_get_proc_address(h: usize, sym: &str, found: bool) {
     );
 }
 
-fn get_proc_address_inner(h: usize, what: &ImportName) -> Option<usize> {
+fn get_proc_address_inner(h: usize, what: &ImportName, era: bool) -> Option<usize> {
     let reg = registry();
     if let Some(name) = modules::hle_name_by_handle(h) {
         let r = match reg.module_by_name(&name).or_else(|| reg.hle_for(&name)) {
-            Some(m) => resolve_hle(m, &name, what).map(|x| x.0),
+            Some(m) => resolve_hle_for_mode(m, &name, what, era).map(|x| x.0),
             None => None,
         };
         if r.is_none() {
@@ -560,9 +601,12 @@ fn get_proc_address_inner(h: usize, what: &ImportName) -> Option<usize> {
     if n > 0 {
         let full = String::from_utf16_lossy(&buf[..n as usize]);
         let key = dll_key(&full);
+        if let Some(addr) = era_ntdll_export(&key, what, era) {
+            return Some(addr);
+        }
         if let Some(m) = reg.hle_for(&key) {
             if let ImportName::Name { name, .. } = what {
-                if let Some(&a) = m.exports.get(name.as_str()) {
+                if let Some(a) = guest_export(m, &key, name, era) {
                     return Some(a);
                 }
             }
@@ -576,6 +620,79 @@ fn get_proc_address_inner(h: usize, what: &ImportName) -> Option<usize> {
         }
     }
     system_proc_in(h, what)
+}
+
+#[cfg(all(test, feature = "t-core-host"))]
+#[test]
+fn era_video_factory_does_not_override_desktop_or_other_modules() {
+    let key = crate::hle::MFPLAT;
+    let module = registry().hle_for(key).unwrap();
+    let name = "MFCreateNV12ToRGB32ConverterX";
+    let entry = ImportName::Name { hint: 0, name: name.into() };
+    let addr = crate::hle::mfplat::MFCreateNV12ToRGB32ConverterX as usize;
+    assert_eq!(resolve_hle_for_mode(module, key, &entry, true), Some((addr, Source::Hle(key.into()))));
+    assert_eq!(guest_export(module, key, name, false), None);
+    assert_eq!(guest_export(module, "other.dll", name, true), None);
+    assert!(registry().find_any(name).is_none());
+}
+
+#[cfg(all(test, feature = "t-core-host"))]
+#[test]
+fn era_endpoint_refresh_only_resolves_on_guest_mmdevapi() {
+    let key = crate::hle::MMDEVAPI;
+    let module = registry().hle_for(key).unwrap();
+    let name = "RefreshWasapiDeviceList";
+    let entry = ImportName::Name { hint: 0, name: name.into() };
+    let refresh: extern "system" fn() = crate::hle::wasapi::refresh_wasapi_device_list;
+    assert_eq!(resolve_hle_for_mode(module, key, &entry, true), Some((refresh as usize, Source::Hle(key.into()))));
+    assert_eq!(guest_export(module, key, name, false), None);
+    assert_eq!(guest_export(module, "other.dll", name, true), None);
+    assert_eq!(guest_export(module, key, &name.to_ascii_lowercase(), true), None);
+    assert!(registry().find_any(name).is_none());
+    let guest = modules::hle_handle(key);
+    assert_eq!(get_proc_address_inner(guest, &entry, true), Some(refresh as usize));
+    assert_eq!(get_proc_address_inner(guest, &entry, false), system_proc(key, &entry));
+}
+
+#[cfg(all(test, feature = "t-core-host"))]
+#[test]
+fn era_ntdll_overrides_are_scoped_to_named_guest_exports() {
+    let ntdll = system_module("ntdll.dll").unwrap();
+    let kernel = system_module("kernel32.dll").unwrap();
+    let name = |s: &str| ImportName::Name { hint: 0, name: s.into() };
+    for (symbol, addr) in [
+        ("NtEnable32BitProcess", crate::hle::kernelx::era32::NtEnable32BitProcess as usize),
+        ("NtMapUserPhysicalPages", crate::hle::kernelx::era32::NtMapUserPhysicalPages as usize),
+        ("NtSetInformationProcess", crate::hle::kernelx::process::NtSetInformationProcess as usize),
+        ("NtSetInformationThread", crate::hle::kernelx::process::NtSetInformationThread as usize),
+        ("NtQueryInformationThread", crate::hle::kernelx::process::NtQueryInformationThread as usize),
+    ] {
+        let entry = name(symbol);
+        assert_eq!(era_ntdll_export("ntdll.dll", &entry, true), Some(addr));
+        assert_eq!(get_proc_address_inner(ntdll, &entry, true), Some(addr));
+        assert_eq!(get_proc_address_inner(ntdll, &entry, false), system_proc_in(ntdll, &entry));
+        assert_eq!(get_proc_address_inner(kernel, &entry, true), system_proc_in(kernel, &entry));
+        let lower = name(&symbol.to_ascii_lowercase());
+        assert_eq!(get_proc_address_inner(ntdll, &lower, true), system_proc_in(ntdll, &lower));
+    }
+    for other in [name("NtQuerySystemTime"), ImportName::Ordinal(1)] {
+        assert_eq!(get_proc_address_inner(ntdll, &other, true), system_proc_in(ntdll, &other));
+    }
+}
+
+
+#[cfg(all(test, feature = "t-core-host"))]
+#[test]
+fn era_single_wait_is_isolated_from_native_and_other_modules() {
+    let key = crate::hle::KERNELX;
+    let module = registry().hle_for(key).unwrap();
+    let name = "WaitForSingleObject";
+    let entry = ImportName::Name { hint: 0, name: name.into() };
+    let addr = crate::hle::kernelx::process::WaitForSingleObject as usize;
+    assert_eq!(resolve_hle_for_mode(module, key, &entry, true), Some((addr, Source::Hle(key.into()))));
+    assert_eq!(get_proc_address_inner(modules::hle_handle(key), &entry, true), Some(addr));
+    assert_ne!(guest_export(module, key, name, false), Some(addr));
+    assert_ne!(guest_export(module, "other.dll", name, true), Some(addr));
 }
 
 #[cfg(test)]

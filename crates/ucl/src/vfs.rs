@@ -73,16 +73,27 @@ pub struct Vfs {
     data_root_lc: String,
     pls_root: PathBuf,
     pls_root_lc: String,
+    era_pls: OnceLock<String>,
     /// Other folders UCL itself reads and writes (`own_folder`), absolute and lower-case.
     own_roots_lc: Vec<String>,
     overlay: String,
     mounts: Vec<(String, String)>,
+    shared_storage: OnceLock<SharedMount>,
     whiteouts: Mutex<HashSet<String>>,
     whiteout_file: PathBuf,
     existing_drives: u32,
     unmapped: Mutex<BTreeSet<String>>,
     writes: Mutex<BTreeSet<String>>,
 }
+
+struct SharedMount {
+    root: String,
+    root_lc: String,
+    active: std::sync::atomic::AtomicBool,
+}
+
+pub(crate) const SHARED_PATH: &str = r"T:\SharedStorage";
+const ERA_PLS_PATH: &str = r"t:\persistentlocalstorage";
 
 static VFS: OnceLock<Vfs> = OnceLock::new();
 
@@ -201,10 +212,12 @@ impl Vfs {
             data_root_lc: trim_sep(&norm(&data_root)).to_lowercase(),
             pls_root,
             pls_root_lc,
+            era_pls: OnceLock::new(),
             own_roots_lc: Vec::new(),
             game_root,
             overlay: trim_sep(&norm(&overlay_dir.to_string_lossy())),
             mounts,
+            shared_storage: OnceLock::new(),
             whiteouts: Mutex::new(whiteouts),
             whiteout_file,
             existing_drives: logical_drives(),
@@ -240,9 +253,59 @@ impl Vfs {
             .map(|_| self.pls_root.as_path())
     }
 
-    fn apply_mounts(&self, p: &str) -> Option<String> {
+    pub(crate) fn mount_shared_storage(&self, dir: &Path) -> std::io::Result<()> {
+        let mount = self.shared_storage.get_or_init(|| {
+            // An explicit directory mount wins over the package default.
+            let root = self.mounts.iter().find(|(p, _)| p.eq_ignore_ascii_case(SHARED_PATH))
+                .map(|(_, t)| t.clone()).unwrap_or_else(|| dir.to_string_lossy().into_owned());
+            let root = strip_verbatim(&norm(&full_path(&root).unwrap_or(root)));
+            SharedMount { root_lc: root.to_lowercase(), root, active: std::sync::atomic::AtomicBool::new(false) }
+        });
+        if self.is_game_path(Path::new(&mount.root)) {
+            return Err(std::io::Error::from_raw_os_error(ERROR_ACCESS_DENIED as i32));
+        }
+        std::fs::create_dir_all(&mount.root)?;
+        mount.active.store(true, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+
+    pub(crate) fn unmount_shared_storage(&self) {
+        if let Some(mount) = self.shared_storage.get() {
+            mount.active.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    // ERA also exposes the title's persistent drive as a directory on T:.
+    // Create only the mount root: CreateDirectory on the first child is
+    // non-recursive and the title must still be able to create that child.
+    fn era_pls_root(&self) -> &str {
+        self.era_pls.get_or_init(|| {
+            let root = self.mounts.iter().find(|(p, _)| p == ERA_PLS_PATH)
+                .map(|(_, t)| t.clone()).unwrap_or_else(|| self.pls_root.to_string_lossy().into_owned());
+            let root = strip_verbatim(&norm(&full_path(&root).unwrap_or(root)));
+            // An explicit mount into the package still follows overlay rules.
+            if !root.to_lowercase().strip_prefix(&self.game_root_lc).is_some_and(|s| s.is_empty() || s.starts_with('\\')) {
+                if let Err(e) = std::fs::create_dir_all(&root) {
+                    crate::xlog_warn!("VFS: cannot create persistent storage root: {e}");
+                }
+            }
+            root
+        })
+    }
+
+    fn apply_mounts(&self, p: &str, era: bool) -> Option<String> {
         // to_ascii_lowercase keeps byte offsets, so slicing `p` with prefix.len() is safe
         let l = p.to_ascii_lowercase();
+        if era && l.strip_prefix(ERA_PLS_PATH).is_some_and(|rest| rest.is_empty() || rest.starts_with('\\')) {
+            return Some(below_mount(self.era_pls_root(), &p[ERA_PLS_PATH.len()..]));
+        }
+        if let Some(mount) = self.shared_storage.get() {
+            if let Some(rest) = l.strip_prefix(r"t:\sharedstorage") {
+                if (rest.is_empty() || rest.starts_with('\\')) && mount.active.load(std::sync::atomic::Ordering::Acquire) {
+                    return Some(below_mount(&mount.root, &p[SHARED_PATH.len()..]));
+                }
+            }
+        }
         // Embedded "...\GAME:\rest": some runtimes treat "GAME:\x" as a relative path and
         // prepend the current directory. A component ending in ':' is never a valid file
         // name, so it can only be a console mount – checked first, so that a drive mount
@@ -267,6 +330,11 @@ impl Vfs {
             if !l.starts_with(prefix.as_str()) {
                 continue;
             }
+            // Once managed, the directory follows the shared mount's lifetime
+            // even if its backing folder came from an explicit mount.
+            if self.shared_storage.get().is_some() && prefix.eq_ignore_ascii_case(SHARED_PATH) {
+                continue;
+            }
             let rest = &p[prefix.len()..];
             // "G:" / "GAME:" accept anything after the colon ("G:foo" == "G:\foo");
             // directory-style prefixes need a separator boundary.
@@ -280,6 +348,10 @@ impl Vfs {
 
     /// Classify a path using `full` to absolutise (injected for unit tests).
     pub fn classify_with(&self, path: &str, full: impl Fn(&str) -> Option<String>) -> Target {
+        self.classify_with_mode(path, full, crate::hle::era_winrt::is_era_mode())
+    }
+
+    fn classify_with_mode(&self, path: &str, full: impl Fn(&str) -> Option<String>, era: bool) -> Target {
         if path.is_empty() {
             return Target::Pass;
         }
@@ -291,7 +363,7 @@ impl Vfs {
         if p.starts_with("\\\\") {
             return Target::Pass; // UNC
         }
-        let (p, translated) = match self.apply_mounts(&p) {
+        let (p, translated) = match self.apply_mounts(&p, era) {
             Some(t) if !self.in_own_folders(&p, &full) => (t, true),
             _ => (p, false),
         };
@@ -337,13 +409,31 @@ impl Vfs {
         }
         let Some(abs) = full(p) else { return false };
         let lc = trim_sep(&strip_verbatim(&norm(&abs))).to_lowercase();
-        [&self.game_root_lc, &self.data_root_lc].into_iter().chain(&self.own_roots_lc).any(|root| {
+        let shared = self.shared_storage.get().map(|m| &m.root_lc);
+        [&self.game_root_lc, &self.data_root_lc].into_iter().chain(&self.own_roots_lc).chain(shared).any(|root| {
             lc.strip_prefix(root.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('\\'))
         })
     }
 
+    pub(crate) fn at_package_root(&self) -> bool {
+        let is_root = |path| matches!(self.classify_with(path, full_path), Target::Game { rel } if rel.is_empty());
+        is_root(".") && is_root(r"G:\")
+    }
+
+    // A single leading separator is relative to the current drive. When
+    // GetCurrentDirectoryW reports the package drive, the same rule must
+    // hold for file opens, without changing the process working directory.
+    fn classify_current_drive(&self, path: &str, era: bool) -> Target {
+        if era && path.starts_with(['/', '\\']) && !path[1..].starts_with(['/', '\\'])
+            && !path.starts_with(r"\??\") && self.at_package_root()
+        {
+            return self.classify_with(&format!("G:{path}"), full_path);
+        }
+        self.classify_with_mode(path, full_path, era)
+    }
+
     pub fn classify(&self, path: &str) -> Target {
-        self.classify_with(path, full_path)
+        self.classify_current_drive(path, crate::hle::era_winrt::is_era_mode())
     }
 
     pub fn is_game_path(&self, p: &Path) -> bool {

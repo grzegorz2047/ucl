@@ -15,12 +15,14 @@ pub mod acphal;
 pub mod bcpack;
 pub mod bink;
 pub mod d3d11x;
+mod d3d11x_dxbc;
 pub mod d3d12_layout;
 pub mod d3d12x;
 pub mod dstorage;
 pub mod dxcompiler;
 pub mod era_winrt;
 pub mod era_xbox;
+mod frame_rate;
 pub mod gameinput;
 pub mod kbm;
 pub mod kernelx;
@@ -29,6 +31,7 @@ pub mod mfplat;
 pub mod offline_network;
 pub mod opus;
 pub mod playstation;
+pub(crate) mod shared_storage;
 pub mod thread_priority;
 pub mod user;
 pub mod wasapi;
@@ -109,6 +112,7 @@ pub const XG: &str = "xg_xs.dll";
 pub const XG_X: &str = "xg_x.dll";
 /// the console's DirectStorage (`dstorage`)
 pub const XCRDAPI: &str = "xcrdapi.dll";
+pub const SHARED_STORAGE: &str = "sharedstoragehelper.dll";
 /// the console's user32 subset (windows, the message loop): the PC user32
 pub const MINUSERX: &str = "minuserx.dll";
 /// the console's audio processor (APU memory, its channel, SHAPE contexts), decoder (xapu) and
@@ -128,13 +132,14 @@ fn build(config: &Config) -> Registry {
         HleModule::new(VCCORLIB140, era_winrt::vccorlib140_exports(), &["vccorlib140.dll"]),
         HleModule::new(COMBASE, era_winrt::combase_exports(), &["combase.dll"]),
         HleModule::new(ETWPLUS, era_winrt::etwplus_exports(), &[]),
-        HleModule::new(D3DCOMPILER46, vec![], &["d3dcompiler_47.dll"]),
+        HleModule::new(D3DCOMPILER46, d3d11x_dxbc::d3dcompiler_exports(), &["d3dcompiler_47.dll"]),
         HleModule::new(XAUDIO2, xaudio2::exports(), &["xaudio2_9.dll"]),
         HleModule::new(MMDEVAPI, wasapi::exports(), &[MMDEVAPI]),
         HleModule::new(MFPLAT, mfplat::exports(), &["mfplat.dll"]),
         HleModule::new(DXCOMPILER, dxcompiler::exports(), &[]),
         HleModule::new(MINUSERX, user::exports(), &["user32.dll"]),
         HleModule::new(XCRDAPI, dstorage::exports(), &[]),
+        HleModule::new(SHARED_STORAGE, shared_storage::exports(), &[]),
         HleModule::new(XG, xg::exports(), &[]),
         HleModule::new(XG_X, xg::exports_xb1(), &[]),
         HleModule::new(ACPHAL, acphal::exports(), &[]),
@@ -200,7 +205,9 @@ fn build(config: &Config) -> Registry {
     routes.push(("vccorlib140.dll".into(), Route::Hle(idx(VCCORLIB140))));
     routes.push(("combase.dll".into(), Route::Hle(idx(COMBASE))));
     routes.push(("etwplus.dll".into(), Route::Hle(idx(ETWPLUS))));
-    routes.push(("d3dcompiler_46.dll".into(), Route::Hle(idx(D3DCOMPILER46))));
+    let d3dc = idx(D3DCOMPILER46);
+    routes.push(("d3dcompiler_46.dll".into(), Route::Hle(d3dc)));
+    routes.push(("d3dcompiler_47.dll".into(), Route::Hle(d3dc)));
     let a = idx(XAUDIO2);
     for p in ["xaudio2_9.dll", "xaudio2_9d.dll", "xaudio2_9redist.dll"] {
         routes.push((p.into(), Route::Hle(a)));
@@ -217,6 +224,7 @@ fn build(config: &Config) -> Registry {
     routes.push(("ext-ms-win-rtcore-ntuser-window-l1-*".into(), Route::Hle(u)));
     let s = idx(XCRDAPI);
     routes.push((XCRDAPI.into(), Route::Hle(s)));
+    routes.push((SHARED_STORAGE.into(), Route::Hle(idx(SHARED_STORAGE))));
     let g = idx(XG);
     routes.push(("xg_xs.dll".into(), Route::Hle(g)));
     let gx = idx(XG_X);

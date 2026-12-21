@@ -24,6 +24,7 @@ use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFact
 use windows::Win32::Media::MediaFoundation::IMFDXGIDeviceManager;
 
 use crate::util::{E_POINTER, HRESULT};
+pub(crate) use super::d3d11x::nv12::MFCreateNV12ToRGB32ConverterX;
 
 const D3D_DRIVER_TYPE_UNKNOWN: i32 = 0;
 const D3D_DRIVER_TYPE_HARDWARE: i32 = 1;

@@ -23,6 +23,9 @@ use crate::util::{dll_key, from_ansi_ptr, from_wide_ptr, write_ansi_out, write_w
 type HANDLE = *mut c_void;
 type BOOL = i32;
 
+pub(crate) mod era32;
+pub(crate) mod process;
+pub use process::CreateProcessW;
 mod placeholders;
 mod title_pages;
 pub mod memory_changes;
@@ -92,8 +95,8 @@ mod system;
 #[cfg(test)]
 use system::*;
 pub use system::{
-    DisableThreadLibraryCalls, FreeLibrary, FreeLibraryWhenCallbackReturns, GetCommandLineA,
-    GetCommandLineW, GetConsoleType, GetModuleFileNameA, GetModuleFileNameW, GetModuleHandleA,
+    CloseHandle, DisableThreadLibraryCalls, FreeLibrary, FreeLibraryWhenCallbackReturns, GetCommandLineA,
+    GetCommandLineW, GetConsoleType, GetCurrentDirectoryW, GetModuleFileNameA, GetModuleFileNameW, GetModuleHandleA,
     GetModuleHandleExA, GetModuleHandleExW, GetModuleHandleW, GetProcAddress,
     GetSystemOSVersion, GetThreadName, LoadLibraryA, LoadLibraryExA, LoadLibraryExW,
     LoadLibraryW, LoadPackagedLibrary, OutputDebugStringA, OutputDebugStringW,
@@ -148,6 +151,8 @@ pub fn exports() -> Vec<(&'static str, usize)> {
         RegisterAppConstrainedChangeNotification,
         UnregisterAppConstrainedChangeNotification,
         // threads / system
+        CloseHandle,
+        CreateProcessW,
         SetUnhandledExceptionFilter,
         Sleep,
         SetThreadName,
@@ -174,6 +179,7 @@ pub fn exports() -> Vec<(&'static str, usize)> {
         GetModuleHandleExA,
         GetModuleFileNameW,
         GetModuleFileNameA,
+        GetCurrentDirectoryW,
         // the title's command line, also when the host runs in the launcher's process
         GetCommandLineW,
         GetCommandLineA,

@@ -159,14 +159,22 @@ fn keep_targets_preserves_depth_until_indirect_dispatch_on_both_paths() {
         let view = if uavs.is_null() { ptr::null_mut() } else { *uavs };
         (*this.cast::<MockContext>()).binds.push((nr, start, nu, view, counts.as_ref().copied()));
     }
+    unsafe extern "system" fn set_rt_noop(
+        _: *mut c_void, _: u32, _: *const *mut c_void, _: *mut c_void,
+    ) {}
+    unsafe extern "system" fn cs_srvs_noop(
+        _: *mut c_void, _: u32, _: u32, _: *const *mut c_void,
+    ) {}
     unsafe extern "system" fn dispatch(this: *mut c_void, args: *mut c_void, offset: u32) {
         (*this.cast::<MockContext>()).dispatches.push((args, offset));
     }
 
     unsafe {
         let mut slots = [0usize; 90];
+        slots[33] = set_rt_noop as usize;
         slots[34] = set_targets as usize;
         slots[42] = dispatch as usize;
+        slots[67] = cs_srvs_noop as usize;
         slots[89] = get_targets as usize;
         let vtbl = [0, add_ref as usize, release as usize];
         let mut depth = vtbl.as_ptr();
@@ -179,12 +187,12 @@ fn keep_targets_preserves_depth_until_indirect_dispatch_on_both_paths() {
                 vtbl: slots.as_ptr(), depth: ptr::addr_of_mut!(depth).cast(), captures: 0,
                 binds: Vec::new(), dispatches: Vec::new(),
             };
-            let mut imm: D3D11ContextXV2Obj = std::mem::zeroed();
+            let mut imm = D3D11ContextXV2Obj::test_context();
             imm.abi_v2 = 1;
             imm.inner = ptr::addr_of_mut!(pc).cast();
             let immediate = ptr::addr_of_mut!(imm).cast();
             let mut rec = DeferredRecorder::new();
-            let mut def: D3D11ContextXV2Obj = std::mem::zeroed();
+            let mut def = D3D11ContextXV2Obj::test_context();
             def.abi_v2 = 1;
             def.recorder = ptr::addr_of_mut!(rec);
             let caller = if deferred { ptr::addr_of_mut!(def).cast() } else { immediate };

@@ -8,7 +8,8 @@
 
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
+use std::time::Instant;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{GetStockObject, UpdateWindow};
@@ -16,11 +17,12 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     GetClientRect, LoadCursorW, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW,
-    ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, IDC_ARROW, MSG,
+    SetTimer, SetWindowTextW, ShowWindow, TranslateMessage, WM_TIMER, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, IDC_ARROW, MSG,
     PM_REMOVE, SW_SHOW, WM_CLOSE, WM_DESTROY, WM_QUIT, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
     WS_VISIBLE,
 };
 
+use super::frame_rate::FrameRate;
 use crate::util::{HRESULT, S_OK};
 
 const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;
@@ -108,6 +110,9 @@ pub const IID_IPACKAGE: Guid = Guid::new(0x163C792F, 0xCB75, 0x413C, [0xBF, 0x23
 pub const IID_IPACKAGE_ID: Guid = Guid::new(0x1ADB665E, 0x37C7, 0x4790, [0x99, 0x80, 0xDD, 0x7A, 0xE7, 0x4E, 0x8B, 0xB2]);
 pub const IID_ISTORAGE_ITEM: Guid = Guid::new(0x4207A996, 0xCA2F, 0x42F7, [0xBD, 0xE8, 0x8B, 0x10, 0x45, 0x7A, 0x7F, 0x30]);
 pub const IID_ISTORAGE_FOLDER: Guid = Guid::new(0x72D1CB78, 0xB3EF, 0x4F75, [0xA8, 0x0B, 0x6F, 0xD9, 0xDA, 0xE2, 0x94, 0x4B]);
+const IID_IAPPLICATION_DATA_STATICS: Guid = Guid::new(0x5612147B, 0xE843, 0x45E3, [0x94, 0xD8, 0x06, 0x16, 0x9E, 0x3C, 0x8E, 0x17]);
+const IID_IAPPLICATION_DATA: Guid = Guid::new(0xC3DA6FB7, 0xB744, 0x4B45, [0xB0, 0xB8, 0x22, 0x3A, 0x09, 0x38, 0xD0, 0xDC]);
+pub const IID_INETWORK_INFORMATION_STATICS: Guid = Guid::new(0x5074F851, 0x950D, 0x4165, [0x9C, 0x15, 0x36, 0x56, 0x19, 0x48, 0x1E, 0xEA]);
 pub const IID_ICORE_WINDOW_EVENT_ARGS: Guid = Guid::new(0x272B1EF3, 0xC633, 0x4DA5, [0xA2, 0x6C, 0xC6, 0xD0, 0xF5, 0x6B, 0x29, 0xDA]);
 pub const IID_IVISIBILITY_CHANGED_EVENT_ARGS: Guid = Guid::new(0xBF9918EA, 0xD801, 0x4564, [0xA4, 0x95, 0xB1, 0xE8, 0x4F, 0x8A, 0xD0, 0x85]);
 pub const IID_IWINDOW_ACTIVATED_EVENT_ARGS: Guid = Guid::new(0x179D65E7, 0x4658, 0x4CB6, [0xAA, 0x13, 0x41, 0xD0, 0x94, 0xEA, 0x25, 0x5E]);
@@ -257,6 +262,19 @@ pub fn pump_era_messages() {
     }
 }
 
+const ERA_TITLE: &str = "UCL (Xbox One ERA)";
+const FPS_TIMER: usize = 0x5C1;
+static PRESENTED: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn note_present() {
+    PRESENTED.fetch_add(1, Ordering::Relaxed);
+}
+
+fn era_caption(rate: &mut FrameRate, now: Instant, presented: u64) -> String {
+    let fps = rate.sample(now, presented);
+    format!("{ERA_TITLE} | {fps:.1} FPS")
+}
+
 pub fn ensure_era_window() -> HWND {
     let existing = ERA_HWND.load(Ordering::Acquire);
     if existing != 0 {
@@ -301,7 +319,7 @@ pub fn ensure_era_window() -> HWND {
             let style = WS_OVERLAPPEDWINDOW | WS_VISIBLE;
             AdjustWindowRectEx(&mut rc, style, 0, 0);
 
-            let title: Vec<u16> = "UCL (Xbox One ERA)\0".encode_utf16().collect();
+            let title: Vec<u16> = ERA_TITLE.encode_utf16().chain([0]).collect();
             let hwnd = CreateWindowExW(
                 0,
                 cls.as_ptr(),
@@ -323,10 +341,27 @@ pub fn ensure_era_window() -> HWND {
                 crate::hle::kbm::attach(hwnd as *mut c_void);
                 crate::xlog_info!("era: created CoreWindow HWND={:#x} (1280x720, dedicated UI thread)", hwnd as usize);
             }
+            // Only the owner thread changes the caption. Under Wine, GDI updates can
+            // paint a stale window surface over the swap chain.
+            let mut rate = FrameRate::new(Instant::now(), PRESENTED.load(Ordering::Relaxed));
+            let mut shown = String::new();
+            if !hwnd.is_null() && !crate::util::under_wine() {
+                SetTimer(hwnd, FPS_TIMER, 500, None);
+            }
             let _ = tx.send(hwnd as isize);
 
             let mut msg: MSG = std::mem::zeroed();
             while windows_sys::Win32::UI::WindowsAndMessaging::GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
+                if msg.hwnd == hwnd && msg.message == WM_TIMER && msg.wParam == FPS_TIMER {
+                    let text = era_caption(&mut rate, Instant::now(), PRESENTED.load(Ordering::Relaxed));
+                    if text != shown {
+                        let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
+                        if SetWindowTextW(hwnd, wide.as_ptr()) != 0 {
+                            shown = text;
+                        }
+                    }
+                    continue;
+                }
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
@@ -1910,7 +1945,7 @@ static PACKAGE_ID_VTBL: PackageIdVtbl = PackageIdVtbl {
     get_family_name: pid_family_name,
 };
 static INSTALLED_FOLDER_VTBL: StorageItemVtbl = StorageItemVtbl {
-    qi: super::era_xbox::static_object_qi,
+    qi: folder_qi,
     add_ref: ca_add_ref,
     release: ca_release,
     get_iids: ca_get_iids,
@@ -1932,6 +1967,68 @@ static PACKAGE_STATICS: PackageStaticsObj = PackageStaticsObj { vtbl: &PACKAGE_S
 static PACKAGE_SINGLETON: PackageObj = PackageObj { vtbl: &PACKAGE_VTBL };
 static PACKAGE_ID_SINGLETON: PackageIdObj = PackageIdObj { vtbl: &PACKAGE_ID_VTBL };
 static INSTALLED_FOLDER_SINGLETON: InstalledFolderObj = InstalledFolderObj { vtbl: &INSTALLED_FOLDER_VTBL };
+static LOCAL_FOLDER: InstalledFolderObj = InstalledFolderObj { vtbl: &INSTALLED_FOLDER_VTBL };
+
+// ERA ApplicationDataStatics.Current and ApplicationData.LocalFolder both use slot 6
+// for an object getter, the same ABI as PackageStatics.Current.
+static APP_DATA_STATICS_VTBL: PackageStaticsVtbl = PackageStaticsVtbl {
+    qi: app_data_qi,
+    add_ref: ca_add_ref,
+    release: ca_release,
+    get_iids: ca_get_iids,
+    get_runtime_class_name: app_data_class_name,
+    get_trust_level: ca_get_trust,
+    get_current: app_data_current,
+};
+static APP_DATA_VTBL: PackageStaticsVtbl = PackageStaticsVtbl {
+    get_current: app_data_local_folder,
+    ..APP_DATA_STATICS_VTBL
+};
+static APP_DATA_STATICS: PackageStaticsObj = PackageStaticsObj { vtbl: &APP_DATA_STATICS_VTBL };
+static APP_DATA: PackageStaticsObj = PackageStaticsObj { vtbl: &APP_DATA_VTBL };
+
+unsafe extern "system" fn app_data_qi(this: *mut c_void, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
+    if out.is_null() { return E_POINTER; }
+    *out = ptr::null_mut();
+    if riid.is_null() { return E_POINTER; }
+    let g = *riid;
+    let statics = this == &APP_DATA_STATICS as *const _ as *mut c_void;
+    if g == IID_IUNKNOWN || g == IID_IINSPECTABLE || g == IID_IAGILE_OBJECT
+        || (statics && g == IID_IAPPLICATION_DATA_STATICS) || (!statics && g == IID_IAPPLICATION_DATA) {
+        *out = this;
+        return S_OK;
+    }
+    E_NOINTERFACE
+}
+unsafe extern "system" fn app_data_class_name(_: *mut c_void, out: *mut HString) -> HRESULT {
+    if out.is_null() { return E_POINTER; }
+    *out = make_hstring("Windows.Storage.ApplicationData");
+    S_OK
+}
+unsafe extern "system" fn app_data_current(_: *mut c_void, out: *mut *mut c_void) -> HRESULT {
+    if out.is_null() { return E_POINTER; }
+    *out = &APP_DATA as *const _ as *mut c_void;
+    S_OK
+}
+unsafe extern "system" fn app_data_local_folder(_: *mut c_void, out: *mut *mut c_void) -> HRESULT {
+    if out.is_null() { return E_POINTER; }
+    *out = ptr::null_mut();
+    if std::fs::create_dir_all(crate::state::data_dir().join("pls")).is_err() { return E_FAIL; }
+    *out = &LOCAL_FOLDER as *const _ as *mut c_void;
+    S_OK
+}
+unsafe extern "system" fn folder_qi(this: *mut c_void, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
+    if riid.is_null() || out.is_null() { return E_POINTER; }
+    if this == &LOCAL_FOLDER as *const _ as *mut c_void {
+        let iid = *riid;
+        if iid != IID_IUNKNOWN && iid != IID_IINSPECTABLE && iid != IID_IAGILE_OBJECT
+            && iid != IID_ISTORAGE_ITEM && iid != IID_ISTORAGE_FOLDER && iid != super::era_xbox::IID_IWEAK_REFERENCE_SOURCE {
+            *out = ptr::null_mut();
+            return E_NOINTERFACE;
+        }
+    }
+    super::era_xbox::static_object_qi(this, riid, out)
+}
 
 unsafe extern "system" fn pkg_statics_qi(this: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
     if ppv.is_null() { return E_POINTER; }
@@ -2019,12 +2116,22 @@ unsafe extern "system" fn folder_stub_3(_: *mut c_void, _: HString, _: i32, out:
     if !out.is_null() { *out = crate::hle::era_xbox::new_completed_async_action(); }
     S_OK
 }
-unsafe extern "system" fn folder_get_name(_: *mut c_void, s: *mut HString) -> HRESULT {
-    if !s.is_null() { *s = make_hstring("Mount"); }
+unsafe extern "system" fn folder_get_name(this: *mut c_void, s: *mut HString) -> HRESULT {
+    if this == &LOCAL_FOLDER as *const _ as *mut c_void {
+        if s.is_null() { return E_POINTER; }
+        *s = make_hstring("pls");
+    } else if !s.is_null() {
+        *s = make_hstring("Mount");
+    }
     S_OK
 }
-unsafe extern "system" fn folder_get_path(_: *mut c_void, s: *mut HString) -> HRESULT {
-    if !s.is_null() {
+unsafe extern "system" fn folder_get_path(this: *mut c_void, s: *mut HString) -> HRESULT {
+    if this == &LOCAL_FOLDER as *const _ as *mut c_void {
+        if s.is_null() { return E_POINTER; }
+        let path = crate::state::config().pls_drive()
+            .unwrap_or_else(|| crate::state::data_dir().join("pls").to_string_lossy().into_owned());
+        *s = make_hstring(&path);
+    } else if !s.is_null() {
         let dir = std::env::current_dir()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|_| ".".to_string());
@@ -2199,6 +2306,105 @@ fn gesture_recognizer_factory() -> *mut c_void {
 }
 
 // ---------------------------------------------------------------------------------------
+// Offline Windows.Networking.Connectivity.NetworkInformation statics
+// ---------------------------------------------------------------------------------------
+
+#[repr(C)]
+struct NetworkInfoStaticsVtbl {
+    qi: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> HRESULT,
+    add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+    release: unsafe extern "system" fn(*mut c_void) -> u32,
+    get_iids: unsafe extern "system" fn(*mut c_void, *mut u32, *mut *mut Guid) -> HRESULT,
+    get_runtime_class_name: unsafe extern "system" fn(*mut c_void, *mut HString) -> HRESULT,
+    get_trust_level: unsafe extern "system" fn(*mut c_void, *mut i32) -> HRESULT,
+    get_connection_profiles: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
+    get_internet_connection_profile: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
+    get_lan_identifiers: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
+    get_host_names: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
+    get_proxy_uri_async: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> HRESULT,
+    get_sorted_endpoint_pairs: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *mut *mut c_void) -> HRESULT,
+    add_network_status_changed: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut i64) -> HRESULT,
+    remove_network_status_changed: unsafe extern "system" fn(*mut c_void, i64) -> HRESULT,
+}
+
+#[repr(C)]
+struct NetworkInfoStaticsObj {
+    vtbl: *const NetworkInfoStaticsVtbl,
+}
+
+unsafe impl Sync for NetworkInfoStaticsObj {}
+
+static NETWORK_STATUS_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+static NETWORK_INFO_STATICS_VTBL: NetworkInfoStaticsVtbl = NetworkInfoStaticsVtbl {
+    qi: ni_qi,
+    add_ref: ca_add_ref,
+    release: ca_release,
+    get_iids: ca_get_iids,
+    get_runtime_class_name: ni_class_name,
+    get_trust_level: ca_get_trust,
+    get_connection_profiles: ni_empty_vector_view,
+    get_internet_connection_profile: ni_get_internet_connection_profile,
+    get_lan_identifiers: ni_empty_vector_view,
+    get_host_names: ni_empty_vector_view,
+    get_proxy_uri_async: ni_get_proxy_uri_async,
+    get_sorted_endpoint_pairs: ni_get_sorted_endpoint_pairs,
+    add_network_status_changed: ni_add_network_status_changed,
+    remove_network_status_changed: ni_remove_network_status_changed,
+};
+
+static NETWORK_INFO_STATICS: NetworkInfoStaticsObj = NetworkInfoStaticsObj {
+    vtbl: &NETWORK_INFO_STATICS_VTBL,
+};
+
+unsafe extern "system" fn ni_qi(this: *mut c_void, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
+    if out.is_null() { return E_POINTER; }
+    *out = ptr::null_mut();
+    if riid.is_null() { return E_POINTER; }
+    let g = *riid;
+    if g == IID_IUNKNOWN || g == IID_IINSPECTABLE || g == IID_IAGILE_OBJECT || g == IID_INETWORK_INFORMATION_STATICS {
+        *out = this;
+        return S_OK;
+    }
+    E_NOINTERFACE
+}
+unsafe extern "system" fn ni_class_name(_: *mut c_void, out: *mut HString) -> HRESULT {
+    if out.is_null() { return E_POINTER; }
+    *out = make_hstring("Windows.Networking.Connectivity.NetworkInformation");
+    S_OK
+}
+unsafe extern "system" fn ni_empty_vector_view(_: *mut c_void, out: *mut *mut c_void) -> HRESULT {
+    if out.is_null() { return E_POINTER; }
+    *out = crate::hle::era_xbox::new_empty_vector_view();
+    S_OK
+}
+unsafe extern "system" fn ni_get_internet_connection_profile(_: *mut c_void, out: *mut *mut c_void) -> HRESULT {
+    if out.is_null() { return E_POINTER; }
+    *out = ptr::null_mut();
+    S_OK
+}
+unsafe extern "system" fn ni_get_proxy_uri_async(_: *mut c_void, _: *mut c_void, out: *mut *mut c_void) -> HRESULT {
+    if !out.is_null() { *out = ptr::null_mut(); }
+    E_NOTIMPL
+}
+unsafe extern "system" fn ni_get_sorted_endpoint_pairs(_: *mut c_void, _: *mut c_void, _: u32, out: *mut *mut c_void) -> HRESULT {
+    if !out.is_null() { *out = ptr::null_mut(); }
+    E_NOTIMPL
+}
+unsafe extern "system" fn ni_add_network_status_changed(_: *mut c_void, _: *mut c_void, token: *mut i64) -> HRESULT {
+    if token.is_null() { return E_POINTER; }
+    *token = NETWORK_STATUS_TOKEN.fetch_add(1, Ordering::Relaxed) as i64;
+    S_OK
+}
+unsafe extern "system" fn ni_remove_network_status_changed(_: *mut c_void, _: i64) -> HRESULT {
+    S_OK
+}
+
+unsafe fn query_offline_network_info(riid: &Guid, ppv: *mut *mut c_void) -> HRESULT {
+    ni_qi(&NETWORK_INFO_STATICS as *const _ as *mut c_void, riid, ppv)
+}
+
+// ---------------------------------------------------------------------------------------
 // Central activation dispatcher
 // ---------------------------------------------------------------------------------------
 
@@ -2232,6 +2438,12 @@ unsafe fn try_era_activation_factory(
         }
         "Windows.ApplicationModel.Package" => {
             Some(pkg_statics_qi(&PACKAGE_STATICS as *const _ as *mut c_void, riid, ppv))
+        }
+        "Windows.Storage.ApplicationData" => {
+            Some(app_data_qi(&APP_DATA_STATICS as *const _ as *mut c_void, riid, ppv))
+        }
+        "Windows.Networking.Connectivity.NetworkInformation" if crate::hle::offline_network::enabled() => {
+            Some(query_offline_network_info(riid, ppv))
         }
         "Windows.ApplicationModel.Store.CurrentApp" => {
             Some(crate::hle::era_xbox::get_activation_factory(class_name, riid, ppv))
@@ -2359,6 +2571,7 @@ pub fn vccorlib140_exports() -> Vec<(&'static str, usize)> {
 
 pub fn combase_exports() -> Vec<(&'static str, usize)> {
     vec![
+        ("CoCreateInstance", super::wasapi::enumerator::create as usize),
         ("RoGetActivationFactory", hook_RoGetActivationFactory as usize),
         ("RoActivateInstance", hook_RoActivateInstance as usize),
     ]
@@ -2390,6 +2603,48 @@ pub fn etwplus_exports() -> Vec<(&'static str, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn era_application_data_returns_the_title_pls_folder() {
+        unsafe {
+            let mut factory = ptr::null_mut();
+            let class = "Windows.Storage.ApplicationData";
+            assert_eq!(try_era_activation_factory(class, &IID_IAPPLICATION_DATA_STATICS, &mut factory), Some(S_OK));
+            let mut current = ptr::null_mut();
+            let mut folder = ptr::null_mut();
+            let mut item = ptr::null_mut();
+            let statics = &**(factory as *const *const PackageStaticsVtbl);
+            assert_eq!((statics.get_current)(factory, &mut current), S_OK);
+            let data = &**(current as *const *const PackageStaticsVtbl);
+            assert_eq!((data.get_current)(current, ptr::null_mut()), E_POINTER);
+            assert_eq!((data.get_current)(current, &mut folder), S_OK);
+            assert!(crate::state::data_dir().join("pls").is_dir());
+            assert_ne!(folder, &INSTALLED_FOLDER_SINGLETON as *const _ as *mut c_void);
+            let vt = &**(folder as *const *const StorageItemVtbl);
+            assert_eq!((vt.qi)(folder, &IID_IPACKAGE_STATICS, &mut item), E_NOINTERFACE);
+            assert!(item.is_null());
+            assert_eq!((vt.qi)(folder, &IID_ISTORAGE_ITEM, &mut item), S_OK);
+            assert_eq!(item, folder);
+            let mut path = ptr::null_mut();
+            assert_eq!((vt.era_get_path)(item, &mut path), S_OK);
+            assert_eq!(hstring_to_string(path), r"S:\");
+            delete_hstring(path);
+            let mut name = ptr::null_mut();
+            assert_eq!((vt.era_get_name)(item, &mut name), S_OK);
+            assert_eq!(hstring_to_string(name), "pls");
+            delete_hstring(name);
+        }
+    }
+
+    #[test]
+    fn era_caption_uses_elapsed_time_and_clears_a_stale_rate() {
+        use std::time::Duration;
+        let start = Instant::now();
+        let mut rate = FrameRate::new(start, 5);
+        let sample = start + Duration::from_millis(1250);
+        assert_eq!(era_caption(&mut rate, sample, 80), "UCL (Xbox One ERA) | 60.0 FPS");
+        assert_eq!(era_caption(&mut rate, sample + Duration::from_secs(1), 80), "UCL (Xbox One ERA) | 0.0 FPS");
+    }
 
     #[repr(C)]
     struct MockDispatchedHandler {
@@ -2469,6 +2724,42 @@ mod tests {
             let mut ver = [0u16; 4];
             assert_eq!(pid_version(ptr::null_mut(), &mut ver), S_OK);
             assert_eq!(ver, [1, 0, 0, 0]);
+        }
+    }
+
+    #[test]
+    fn offline_network_information_reports_no_profile_without_throwing() {
+        unsafe {
+            let mut factory: *mut c_void = ptr::null_mut();
+            assert_eq!(query_offline_network_info(&IID_IPACKAGE_STATICS, &mut factory), E_NOINTERFACE);
+            assert!(factory.is_null());
+
+            assert_eq!(query_offline_network_info(&IID_INETWORK_INFORMATION_STATICS, &mut factory), S_OK);
+            assert!(!factory.is_null());
+            let vt = &**(factory as *const *const NetworkInfoStaticsVtbl);
+
+            let mut profile: *mut c_void = 0x1234 as *mut c_void;
+            assert_eq!((vt.get_internet_connection_profile)(factory, ptr::null_mut()), E_POINTER);
+            assert_eq!((vt.get_internet_connection_profile)(factory, &mut profile), S_OK);
+            assert!(profile.is_null());
+
+            let mut profiles: *mut c_void = ptr::null_mut();
+            assert_eq!((vt.get_connection_profiles)(factory, ptr::null_mut()), E_POINTER);
+            assert_eq!((vt.get_connection_profiles)(factory, &mut profiles), S_OK);
+            assert!(!profiles.is_null());
+            let vv = *(profiles as *const *const usize);
+            let get_size: unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT = std::mem::transmute(*vv.add(7));
+            let rel: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(*vv.add(2));
+            let mut size = u32::MAX;
+            assert_eq!(get_size(profiles, &mut size), S_OK);
+            assert_eq!(size, 0);
+            rel(profiles);
+
+            let mut token: i64 = 0;
+            assert_eq!((vt.add_network_status_changed)(factory, ptr::null_mut(), ptr::null_mut()), E_POINTER);
+            assert_eq!((vt.add_network_status_changed)(factory, ptr::null_mut(), &mut token), S_OK);
+            assert!(token > 0);
+            assert_eq!((vt.remove_network_status_changed)(factory, token), S_OK);
         }
     }
 }

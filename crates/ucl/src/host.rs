@@ -127,19 +127,22 @@ fn non_console_graphics(graphics: &str) -> Option<&'static str> {
 }
 
 pub fn host_main(boot_path: &Path) -> i32 {
-    let boot: Boot = match std::fs::read_to_string(boot_path).map_err(|e| e.to_string()).and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string())) {
+    let mut boot: Boot = match std::fs::read_to_string(boot_path).map_err(|e| e.to_string()).and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string())) {
         Ok(b) => b,
         Err(e) => {
             eprintln!("ucl host: cannot read {}: {e}", boot_path.display());
             return 0x7C1_0001;
         }
     };
+    crate::hle::kernelx::process::init_child(&mut boot);
     crate::log::init(
         Some(&boot.logs_dir().join("ucl.log")),
         crate::log::Level::parse(&boot.config.log_level),
         boot.config.log_to_stderr,
     );
-    bench::start(&boot.title, &boot.logs_dir());
+    if !crate::hle::kernelx::process::is_child() {
+        bench::start(&boot.title, &boot.logs_dir());
+    }
     crate::log::log_panics();
     crate::xlog_info!("UCL {} – host for '{}'", env!("CARGO_PKG_VERSION"), boot.title);
     crate::xlog_info!("game: {} (read-only folder: {})", boot.exe_path.display(), boot.game_root.display());
@@ -201,7 +204,6 @@ pub fn host_main(boot_path: &Path) -> i32 {
     if boot.config.tile_telemetry && std::env::var("UCL_TILE_TELEMETRY").map_or(true, |v| v.trim() != "0") {
         crate::hle::d3d12x::memory_report::set_tile_telemetry(true);
     }
-    let mut boot = boot;
     let console_imports = crate::inspect::console_imports(&boot.exe_path);
     let has_console_imports = console_imports.as_ref().is_some_and(|imports| !imports.is_empty());
     let is_non_console_pe = console_imports.as_ref().is_some_and(|imports| imports.is_empty());
@@ -222,17 +224,26 @@ pub fn host_main(boot_path: &Path) -> i32 {
             .as_ref()
             .is_some_and(|imports| imports.iter().any(|d| d == crate::hle::D3D11X || d == "d3d11x.dll")))
         && std::env::var_os("UCL_FORCE_D3D12X").is_none();
-    if is_non_console_pe || is_era_d3d11x {
+    let kernel_worker = crate::hle::kernelx::process::is_child()
+        && console_imports.as_ref().is_some_and(|imports| imports.iter().all(|d| d == crate::hle::KERNELX));
+    if is_non_console_pe || is_era_d3d11x || kernel_worker {
         if let Some(graphics) = non_console_graphics(&boot.config.graphics) {
             boot.config.graphics = graphics.into();
         }
         if std::env::var_os("UCL_NO_UMA").is_none() {
             std::env::set_var("UCL_NO_UMA", "1");
         }
+        // D3D11.X never consumes the coherent window. Avoid rewriting the
+        // next-run sizing hint on every graphics allocation in this mode.
+        if is_era_d3d11x && std::env::var_os("UCL_COHERENT_HEAPS").is_none() {
+            std::env::set_var("UCL_COHERENT_HEAPS", "0");
+        }
         if is_early_era_d3d11 {
             crate::xlog_info!("early Xbox One ERA d3d11.dll PE detected: routing d3d11.dll to HLE D3D11X (std ABI) and disabling unused D3D12.X/UMA");
         } else if is_era_d3d11x {
             crate::xlog_info!("Xbox One ERA D3D11X PE detected: disabling unused D3D12.X, UMA and PresentX stall watchdog");
+        } else if kernel_worker {
+            crate::xlog_info!("ERA package worker: disabling unused D3D12.X and UMA");
         } else {
             crate::xlog_info!("non-console Win64 PE detected: disabling unused D3D12.X, UMA and PresentX stall watchdog");
         }
@@ -243,10 +254,12 @@ pub fn host_main(boot_path: &Path) -> i32 {
     crate::ram_budget::start();
     crate::dxcache_trim::start();
     crate::ram_telemetry::start(&boot.logs_dir());
-    if let Err(e) = crate::hle::d3d12x::present::preparation::before_guest(&boot) {
-        crate::xlog_error!("Shader preparation: {e}");
-        eprintln!("ucl: {e}");
-        return 2;
+    if !kernel_worker {
+        if let Err(e) = crate::hle::d3d12x::present::preparation::before_guest(&boot) {
+            crate::xlog_error!("Shader preparation: {e}");
+            eprintln!("ucl: {e}");
+            return 2;
+        }
     }
     let _ = std::thread::Builder::new().name("ucl-split-counts".into()).spawn(|| loop {
         std::thread::sleep(std::time::Duration::from_secs(10));
@@ -653,7 +666,7 @@ pub fn host_main(boot_path: &Path) -> i32 {
     // Automatic 0-FPS loading / rendering stall watchdog (disable with UCL_NO_STALL_WATCH=1).
     // Captures GPU/DirectStorage/VRAM counters + thread dump once per stall so black-screen
     // bug reports always contain actionable diagnostics.
-    if has_console_imports && !is_era_d3d11x && std::env::var_os("UCL_NO_STALL_WATCH").is_none() {
+    if has_console_imports && !is_era_d3d11x && !kernel_worker && std::env::var_os("UCL_NO_STALL_WATCH").is_none() {
         let _ = std::thread::Builder::new().name("ucl-stall-watch".into()).spawn(|| {
             const INITIAL_STALL_SECS: u64 = 30;
             const RUNTIME_STALL_SECS: u64 = 15;

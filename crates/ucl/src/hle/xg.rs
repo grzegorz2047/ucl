@@ -598,11 +598,16 @@ fn vtbl_era() -> &'static [usize] {
     })
 }
 
-/// Xbox One 2014 ERA (`xg_x.dll` `XGCreateTexture2DComputer`) `XG_RESOURCE_LAYOUT`:
-/// 0xD40 bytes (0x18 header + 4 planes * 0x348 + 8). Smaller than GDK XB1 (0x1740) and XSX (0x1B40),
-/// so writing `0x1740` or `0x1B40` overflows the caller's stack frame.
+/// Xbox One 2014 ERA (`xg_x.dll` `XGCreateTexture2DComputer` / `XGComputeTexture2DLayout`)
+/// `XG_RESOURCE_LAYOUT`:
+/// 0x18 header + 3 planes * 0x460 (0x28 plane header + 15 mips * 0x48) + 8 = 0xD40 bytes.
+/// Smaller than GDK XB1 (0x1740) and XSX (0x1B40), so writing `0x1740` or `0x1B40` overflows
+/// the caller's stack frame.
 const ERA_LAYOUT_BYTES: usize = 0xD40;
-const ERA_PLANE_BYTES: usize = 0x348;
+const ERA_MAX_PLANES: usize = 3;
+const ERA_PLANE_BYTES: usize = 0x460;
+const ERA_MIP_OFFSET: usize = 0x28;
+const ERA_MIP_BYTES: usize = 0x48;
 
 unsafe fn write_era_layout(t: &Texture, out: *mut u8) {
     let b = std::slice::from_raw_parts_mut(out, ERA_LAYOUT_BYTES);
@@ -613,8 +618,8 @@ unsafe fn write_era_layout(t: &Texture, out: *mut u8) {
     w64(b, 0x00, t.size());
     w64(b, 0x08, t.alignment());
     w32(b, 0x10, t.mips);
-    w32(b, 0x14, t.planes.len().min(4) as u32);
-    for (pi, pl) in t.planes.iter().take(4).enumerate() {
+    w32(b, 0x14, t.planes.len().min(ERA_MAX_PLANES) as u32);
+    for (pi, pl) in t.planes.iter().take(ERA_MAX_PLANES).enumerate() {
         let po = XB1_PLANE_OFFSET + pi * ERA_PLANE_BYTES;
         w32(b, po, pl.usage);
         w64(b, po + 0x10, pl.offset);
@@ -623,6 +628,27 @@ unsafe fn write_era_layout(t: &Texture, out: *mut u8) {
                 w64(b, po + 0x08, s.size());
                 w64(b, po + 0x18, s.alignment());
                 w32(b, po + 0x20, s.bpe);
+                for (mi, lvl) in s.chain.levels.iter().take(MAX_MIPS).enumerate() {
+                    let mo = po + ERA_MIP_OFFSET + mi * ERA_MIP_BYTES;
+                    let (pw, ph) = s.padded(mi);
+                    let slice_bytes = (pw * ph) as u64 * s.bpe as u64;
+                    let mip_size = slice_bytes * (s.array.max(1) as u64);
+                    let mip_off = pl.offset + s.mip_offset(mi);
+                    w64(b, mo + 0x00, mip_size);
+                    w64(b, mo + 0x08, mip_off);
+                    w64(b, mo + 0x10, slice_bytes);
+                    w32(b, mo + 0x18, pw as u32 * s.side);
+                    w32(b, mo + 0x1C, pw as u32 * s.bpe);
+                    w32(b, mo + 0x20, s.alignment().min(u32::MAX as u64) as u32);
+                    w32(b, mo + 0x24, pw as u32);
+                    w32(b, mo + 0x28, ph as u32);
+                    w32(b, mo + 0x2C, s.array.max(1));
+                    w32(b, mo + 0x30, lvl.width as u32);
+                    w32(b, mo + 0x34, lvl.height as u32);
+                    w32(b, mo + 0x38, s.array.max(1));
+                    w32(b, mo + 0x3C, 1);
+                    w32(b, mo + 0x40, s.mode);
+                }
             }
             PlaneKind::Meta { bytes, align } => {
                 w64(b, po + 0x08, *bytes);
@@ -807,8 +833,33 @@ pub unsafe extern "system" fn XGComputeOptimalTileMode(
     }
 }
 
-/// Xbox One (`xg_x.dll`): 8-arg signature
-/// `HRESULT XGComputeOptimalDepthStencilTileModes(format, w, h, array, samples_or_esram, flags, out_depth, out_stencil)`.
+fn is_writable_tile_mode_ptr(addr: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_EXECUTE_READWRITE,
+        PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_READWRITE, PAGE_WRITECOPY,
+    };
+    if addr < 0x10000 || (addr & 3) != 0 {
+        return false;
+    }
+    let mut mbi = std::mem::MaybeUninit::<MEMORY_BASIC_INFORMATION>::uninit();
+    let got = unsafe {
+        VirtualQuery(addr as *const c_void, mbi.as_mut_ptr(), std::mem::size_of::<MEMORY_BASIC_INFORMATION>())
+    };
+    if got == 0 {
+        return false;
+    }
+    let mbi = unsafe { mbi.assume_init() };
+    let writable = matches!(
+        mbi.Protect & 0xFF,
+        PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY
+    );
+    let end = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
+    mbi.State == MEM_COMMIT && (mbi.Protect & PAGE_GUARD) == 0 && writable && addr.saturating_add(4) <= end
+}
+
+/// Xbox One (`xg_x.dll`): supports both the 8-arg signature
+/// `(format, w, h, array, samples, flags, out_depth, out_stencil)` and the newer 10-arg
+/// signature with two extra `u32` arguments before `(out_depth, out_stencil)`.
 pub unsafe extern "system" fn XGComputeOptimalDepthStencilTileModes(
     _format: u32,
     _width: u32,
@@ -816,14 +867,28 @@ pub unsafe extern "system" fn XGComputeOptimalDepthStencilTileModes(
     _array_size: u32,
     _sample_count: u32,
     _flags: u32,
-    p_depth_tile_mode: *mut u32,
-    p_stencil_tile_mode: *mut u32,
+    arg7: usize,
+    arg8: usize,
+    arg9: usize,
+    arg10: usize,
 ) -> HRESULT {
-    if !p_depth_tile_mode.is_null() {
-        *p_depth_tile_mode = 0; // XG_TILE_MODE_2D_THIN_DEPTH
+    let pair = |a: usize, b: usize| -> Option<(usize, usize)> {
+        let a_ok = is_writable_tile_mode_ptr(a);
+        let b_ok = is_writable_tile_mode_ptr(b);
+        ((a_ok || a == 0) && (b_ok || b == 0) && (a_ok || b_ok)).then_some((a, b))
+    };
+    let (p_depth, p_stencil) = if let Some(p) = pair(arg7, arg8) {
+        p
+    } else if let Some(p) = pair(arg9, arg10) {
+        p
+    } else {
+        (0, 0)
+    };
+    if is_writable_tile_mode_ptr(p_depth) {
+        *(p_depth as *mut u32) = 0; // XG_TILE_MODE_2D_THIN_DEPTH
     }
-    if !p_stencil_tile_mode.is_null() {
-        *p_stencil_tile_mode = 0;
+    if is_writable_tile_mode_ptr(p_stencil) {
+        *(p_stencil as *mut u32) = 0;
     }
     S_OK
 }
@@ -865,7 +930,7 @@ unsafe fn texture_from_xg_tex2d_desc(desc: *const u8) -> Result<Texture, HRESULT
     }
     d12[0x30..0x34].copy_from_slice(&flags.to_le_bytes());
 
-    Texture::new(&d12).map_err(|hr| {
+    let mut tex = Texture::new(&d12).map_err(|hr| {
         static N: AtomicU32 = AtomicU32::new(0);
         if N.fetch_add(1, Ordering::Relaxed) < 8 {
             crate::xlog_warn!(
@@ -873,7 +938,25 @@ unsafe fn texture_from_xg_tex2d_desc(desc: *const u8) -> Result<Texture, HRESULT
             );
         }
         hr
-    })
+    })?;
+    // MSAA color render targets also carry an FMASK plane (usage 3) after CMASK (usage 2).
+    if samples > 1 && (bind_flags & 0x20) != 0 && (bind_flags & 0x40) == 0 && !tex.planes.iter().any(|p| p.usage == 3) {
+        let fmask_bpe: u64 = if samples > 4 { 4 } else { 1 };
+        let fmask_align: u64 = 0x2000;
+        let fmask_bytes = (width.div_ceil(64) * 64)
+            * (height.div_ceil(64) as u64 * 64)
+            * fmask_bpe
+            * (array as u64);
+        let fmask_bytes = fmask_bytes.max(0x1000);
+        let end = tex.planes.iter().map(|p| p.offset + p.bytes()).max().unwrap_or(0);
+        let offset = end.div_ceil(fmask_align) * fmask_align;
+        tex.planes.push(Plane {
+            usage: 3,
+            offset,
+            kind: PlaneKind::Meta { bytes: fmask_bytes, align: fmask_align },
+        });
+    }
+    Ok(tex)
 }
 
 unsafe fn texture_from_xg_tex1d_desc(desc: *const u8) -> Result<Texture, HRESULT> {

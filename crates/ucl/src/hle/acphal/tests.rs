@@ -45,6 +45,66 @@ fn era_maps_decoder_addresses_without_overwriting_the_buffer() {
 }
 
 #[test]
+fn hal_vtable_keeps_xma_registers_private_to_each_connection() {
+    use std::{mem::transmute, ptr};
+
+    unsafe {
+        let mut a = ptr::null_mut();
+        let mut b = ptr::null_mut();
+        assert_eq!(AcpHalCreate(&mut a), S_OK);
+        assert_eq!(AcpHalCreate(&mut b), S_OK);
+        assert!(!a.is_null() && !b.is_null());
+        let (a, b) = (a.cast::<Hal>(), b.cast::<Hal>());
+        let vt = *a.cast::<*const usize>();
+        let connect: unsafe extern "system" fn(*mut Hal, u32, u32) -> HRESULT = transmute(*vt);
+        let disconnect: unsafe extern "system" fn(*mut Hal) -> HRESULT = transmute(*vt.add(1));
+        let submit: unsafe extern "system" fn(*mut Hal, u32, u64, u32, *const c_void, u32) -> HRESULT =
+            transmute(*vt.add(2));
+        let pop: unsafe extern "system" fn(*mut Hal, *mut Message) -> bool = transmute(*vt.add(3));
+        let count: unsafe extern "system" fn(*mut Hal) -> u32 = transmute(*vt.add(4));
+        let release: unsafe extern "system" fn(*mut Hal) = transmute(*vt.add(5));
+        let registers: unsafe extern "system" fn(*mut Hal, *mut *mut u32) -> HRESULT = transmute(*vt.add(10));
+
+        let mut sentinel = 0u32;
+        let mut base = ptr::addr_of_mut!(sentinel);
+        assert_eq!(registers(a, &mut base), E_UNEXPECTED);
+        assert!(base.is_null());
+        assert_eq!(registers(ptr::null_mut(), &mut base), E_INVALIDARG);
+        assert_eq!(connect(a, 16, 16), S_OK);
+        assert_eq!(registers(a, ptr::null_mut()), E_INVALIDARG);
+        assert_eq!(registers(a, &mut base), S_OK);
+        assert!(!base.is_null());
+        assert_eq!(base as usize % 4096, 0);
+        assert_eq!(base.add(0x18 / 4).read_volatile(), 0);
+        base.add(0x20 / 4).write_volatile(0x1234);
+        base.add(0x2a4 / 4).write_volatile(1 << 31);
+        let mut again = ptr::null_mut();
+        assert_eq!(registers(a, &mut again), S_OK);
+        assert_eq!(again, base);
+        assert_eq!(again.add(0x20 / 4).read_volatile(), 0x1234);
+        assert_eq!(again.add(0x2a4 / 4).read_volatile(), 1 << 31);
+
+        assert_eq!(connect(b, 16, 16), S_OK);
+        let mut other = ptr::null_mut();
+        assert_eq!(registers(b, &mut other), S_OK);
+        assert!(!other.is_null() && other != base);
+        assert_eq!(other.add(0x20 / 4).read_volatile(), 0);
+        assert_eq!(disconnect(b), S_OK);
+        release(b);
+
+        assert_eq!(submit(a, 7, 42, 0, ptr::null(), 0), S_OK);
+        assert_eq!(disconnect(a), S_OK);
+        assert_eq!(count(a), 2);
+        let mut msg = Message::default();
+        assert!(pop(a, &mut msg));
+        assert_eq!((msg.kind, msg.id), (MSG_COMMAND_DONE, 42));
+        assert!(pop(a, &mut msg));
+        assert_eq!(msg.kind, MSG_DISCONNECTED);
+        release(a);
+    }
+}
+
+#[test]
 fn channel_acknowledges_and_ticks() {
     let t0 = Instant::now();
     let mut c = Channel::default();

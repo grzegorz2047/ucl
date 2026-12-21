@@ -1,6 +1,45 @@
 #![cfg(feature = "t-core-host")]
 use super::*;
 
+#[test]
+fn era32_reserves_before_static_or_dynamic_guest_lookups_only() {
+    let import = |dll: &str, name: &str| pe::ImportDll {
+        dll: dll.into(), delay: false, module_handle_rva: 0,
+        entries: vec![pe::ImportEntry {
+            iat_rva: 0, what: pe::ImportName::Name { hint: 0, name: name.into() },
+        }],
+    };
+    let dynamic = [import("kernelx.dll", "GetProcAddress")];
+    let literal = b"\0NtEnable32BitProcess\0";
+    assert!(needs_era32(true, true, &dynamic, literal));
+    assert!(!needs_era32(false, true, &dynamic, literal));
+    assert!(!needs_era32(true, false, &dynamic, literal));
+    assert!(!needs_era32(true, true, &[], literal));
+    assert!(!needs_era32(true, true, &dynamic, b"NtEnable32BitProcessEx\0"));
+    for symbol in ["NtEnable32BitProcess", "NtMapUserPhysicalPages"] {
+        let direct = [import("NTDLL.dll", symbol)];
+        assert!(needs_era32(true, true, &direct, &[]));
+        assert!(!needs_era32(false, true, &direct, &[]));
+    }
+}
+
+#[test]
+fn hlsl_fallback_augments_query_string_launch_arguments_only() {
+    assert_eq!(
+        augment_launch_args_for_hlsl_fallback("?mediaId=abc&titleId=12345678\r\n").as_deref(),
+        Some("?mediaId=abc&titleId=12345678&shaderCompilerNoJIT")
+    );
+    assert_eq!(
+        augment_launch_args_for_hlsl_fallback("?titleId=12345678&shaderCompilerNoJIT"),
+        None
+    );
+    assert_eq!(
+        augment_launch_args_for_hlsl_fallback("?titleId=12345678&shaderCompilerUseJIT"),
+        None
+    );
+    assert_eq!(augment_launch_args_for_hlsl_fallback("plain text"), None);
+}
+
 /// The test title's layout (release build): headers, .text, .rdata, .data, .pdata, .reloc
 /// as `map_image` passes them (lengths rounded up to 4 KiB).
 const TITLE: [(usize, usize, u8); 6] = [

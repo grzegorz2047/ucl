@@ -6,7 +6,7 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use super::{trace_command, Apu, Region, ShapeTables, APU, CONTEXT_BYTES, SHAPE};
+use super::{trace_command, Apu, Region, ShapeTables, XmaRegisters, APU, CONTEXT_BYTES, SHAPE};
 use crate::hle::xma2::{Decoder, StreamConfig};
 
 const SAMPLES: usize = 128;
@@ -15,11 +15,23 @@ const UNITY: usize = 1 << 18;
 const FULL: u32 = 1 << 16;
 const VALID_A: u32 = 1 << 20;
 const VALID_B: u32 = 1 << 21;
+const STATUS: usize = 0x18 / 4;
+const BUSY: u32 = 1 << 9;
+const KICK: usize = 0x140 / 4;
+const LOCK: usize = 0x240 / 4;
+const CLEAR: usize = 0x280 / 4;
+const MASK_WORDS: usize = 10;
+
+fn replace_bits(word: &AtomicU32, mask: u32, bits: u32) {
+    let _ = word.try_update(Ordering::AcqRel, Ordering::Acquire, |v| Some((v & !mask) | bits));
+}
 
 #[derive(Default)]
 pub(super) struct Engine {
     generation: u64,
     voices: HashMap<usize, Voice>,
+    // A client may query the register page and run SHAPE without issuing a kick.
+    locked: [u32; MASK_WORDS],
 }
 
 struct Voice {
@@ -72,6 +84,16 @@ impl<'a> Block<'a> {
             unsafe { AtomicU32::from_ptr((self.address() as *mut u32).add(index)).store(word, Ordering::Release) };
         }
     }
+
+    fn clear_xma(&self) {
+        // Keep the buffer descriptors and format, resetting only validity and cursors.
+        if self.bytes != 64 { return; }
+        let words = unsafe { &*(self.address() as *const [AtomicU32; 16]) };
+        replace_bits(&words[0], VALID_A | VALID_B | (31 << 27), 0);
+        replace_bits(&words[1], 1 << 31, 0);
+        replace_bits(&words[2], (1 << 26) - 1, 32);
+        replace_bits(&words[9], 31, 0);
+    }
 }
 
 struct Memory<'a> {
@@ -101,28 +123,53 @@ impl Engine {
     /// True only when a recognized graph finished a frame. Control commands
     /// and malformed submissions never advance the producer's frame count.
     pub(super) fn submit(&mut self, kind: u32, data: *const c_void) -> bool {
+        self.submit_with_registers(kind, data, None)
+    }
+
+    pub(super) fn submit_with_registers(&mut self, kind: u32, data: *const c_void, regs: Option<&XmaRegisters>) -> bool {
         let mut args = [0; 2];
         let count = match kind { 7 => 1, 1 | 0x10 | 0x13 => 2, _ => return false };
         if data.is_null() || copy_words(data as usize, &mut args[..count]).is_none() { return false; }
         let tables = SHAPE.lock().unwrap();
         let apu = APU.lock().unwrap();
         let mem = Memory { apu: &apu, tables: &tables };
-        let accepted = self.command(&mem, kind, args).is_some();
+        let accepted = self.command(&mem, kind, args, regs).is_some();
         if !accepted && trace_command("shape-unsupported", kind) {
             crate::xlog_info!("apu-trace: unsupported SHAPE command {kind:#x}, args {args:x?}");
         }
         accepted && kind == 1
     }
 
-    fn command(&mut self, mem: &Memory, kind: u32, [a, b]: [u32; 2]) -> Option<()> {
+    fn sample_registers(&mut self, mem: &Memory, regs: &XmaRegisters) {
+        for i in 0..MASK_WORDS {
+            // A lock, reset and restart can all arrive between two graphs.
+            self.locked[i] |= regs.0[LOCK + i].swap(0, Ordering::AcqRel);
+            let mut clear = regs.0[CLEAR + i].swap(0, Ordering::AcqRel);
+            while clear != 0 {
+                let slot = i * 32 + clear.trailing_zeros() as usize;
+                clear &= clear - 1;
+                self.voices.remove(&slot);
+                if let Some(context) = mem.context(4, slot) {
+                    context.clear_xma();
+                }
+            }
+            self.locked[i] &= !regs.0[KICK + i].swap(0, Ordering::AcqRel);
+        }
+    }
+
+    fn command(&mut self, mem: &Memory, kind: u32, [a, b]: [u32; 2], regs: Option<&XmaRegisters>) -> Option<()> {
         // Slot numbers and decoder state are valid only for the tables that created them.
         if self.generation != mem.tables.generation {
             self.voices.clear();
+            self.locked.fill(0);
             self.generation = mem.tables.generation;
         }
         let index = a as usize;
         match kind {
             1 if (3..=1536).contains(&index) => {
+                if let Some(regs) = regs {
+                    self.sample_registers(mem, regs);
+                }
                 let graph = mem.pool(b, 4, index * 8)?;
                 let mut words = vec![0; index * 2];
                 copy_words(graph.address(), &mut words)?;
@@ -136,7 +183,7 @@ impl Engine {
                 }
                 let mut rendered = false;
                 for chain in chains {
-                    if self.run(mem, &chain).is_some() {
+                    if self.run_voice(mem, &chain, regs).is_some() {
                         rendered = true;
                     } else if trace_command("shape-voice-skip", kind) {
                         crate::xlog_info!("apu-trace: skipped SHAPE voice {} DMA {:?}", chain.slot, chain.dma);
@@ -161,6 +208,18 @@ impl Engine {
             _ => return None,
         }
         Some(())
+    }
+
+    fn run_voice(&mut self, mem: &Memory, chain: &Chain, regs: Option<&XmaRegisters>) -> Option<()> {
+        let Some(regs) = regs else { return self.run(mem, chain) };
+        if self.locked.get(chain.slot / 32)? & (1 << (chain.slot % 32)) != 0 {
+            return None;
+        }
+        let status = &regs.0[STATUS];
+        replace_bits(status, 0x3ff, BUSY | chain.slot as u32);
+        let result = self.run(mem, chain);
+        status.fetch_and(!BUSY, Ordering::Release);
+        result
     }
 
     fn run(&mut self, mem: &Memory, chain: &Chain) -> Option<()> {

@@ -1792,6 +1792,9 @@ unsafe fn find_scatter_pending_conflict(
 }
 
 pub unsafe extern "system" fn MapTitlePhysicalPages(va: *mut c_void, n: usize, _t: u32, _p: u32, arr: *mut usize) -> *mut c_void {
+    if super::era32::active() {
+        return page_map_ptr(super::era32::map_title(va as usize, n, sanitize_protect(_p), arr));
+    }
     // Cleanup, tracing and dropping the page vectors can change the thread's
     // last error. Publish the mapping failure only after all of them have run.
     page_map_ptr(map_title_pages(va, n, arr))

@@ -1,6 +1,61 @@
 #![cfg(feature = "t-core-host")]
 use super::*;
 
+#[test]
+fn era_data_faults_reach_the_title_once_before_crash_reporting() {
+    use windows_sys::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION;
+    use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, EXCEPTION_RECORD};
+    use windows_sys::Win32::System::Memory::{
+        VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
+    };
+    use windows_sys::Win32::System::SystemServices::EXCEPTION_NONCONTINUABLE;
+
+    unsafe extern "system" fn title(info: *const EXCEPTION_POINTERS) -> i32 {
+        let ctx = &mut *(*info).ContextRecord;
+        ctx.Rax += 1;
+        ctx.Rcx as i32
+    }
+
+    unsafe {
+        // Use private pages and a local filter slot: no process-wide handler or
+        // fixed guest address is needed to exercise the two dispatch stages.
+        let run = |protect, op, flags, guest: bool, result: i32| {
+            let page = VirtualAlloc(std::ptr::null(), 4096, MEM_RESERVE | MEM_COMMIT, protect);
+            assert!(!page.is_null());
+            let mut rec: EXCEPTION_RECORD = std::mem::zeroed();
+            rec.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
+            rec.ExceptionFlags = flags;
+            rec.NumberParameters = 2;
+            rec.ExceptionInformation[0] = op;
+            rec.ExceptionInformation[1] = page as usize;
+            let mut ctx: CONTEXT = std::mem::zeroed();
+            ctx.Rcx = result as u64;
+            let mut info = EXCEPTION_POINTERS { ExceptionRecord: &mut rec, ContextRecord: &mut ctx };
+            assert_eq!(cpp_exception_logger(&mut info), 0);
+            let mut calls_at_report = None;
+            let filter = AtomicUsize::new(title as usize);
+            let returned = dispatch_unhandled(&info, &filter,
+                |at, len| guest && at == page as usize && len == 1,
+                || calls_at_report = Some((*info.ContextRecord).Rax));
+            assert_ne!(VirtualFree(page, 0, MEM_RELEASE), 0);
+            assert_eq!(returned, result);
+            assert_eq!(ctx.Rax, 1);
+            calls_at_report
+        };
+        assert_eq!(run(PAGE_NOACCESS, 0, 0, true, -1), None);
+        assert_eq!(run(PAGE_READONLY, 1, 0, true, -1), None);
+        assert_eq!(run(PAGE_NOACCESS, 1, 0, true, 0), Some(1));
+        assert_eq!(run(PAGE_READONLY, 1, 0, true, 1), Some(1));
+        // Native addresses, execute faults and unrelated exceptions retain
+        // UCL's normal report-first order.
+        assert_eq!(run(PAGE_NOACCESS, 0, 0, false, 0), Some(0));
+        assert_eq!(run(PAGE_NOACCESS, 8, 0, true, 0), Some(0));
+        assert_eq!(run(PAGE_NOACCESS, 0, EXCEPTION_NONCONTINUABLE, true, 0), Some(0));
+        assert_eq!(run(PAGE_READONLY, 0, 0, true, 0), Some(0));
+        assert_eq!(run(PAGE_READWRITE, 1, 0, true, 0), Some(0));
+    }
+}
+
 /// recursion whose frames hold return addresses and saved registers that change as it runs
 #[inline(never)]
 fn churn_stack(depth: u32, seed: u64) -> u64 {

@@ -55,14 +55,14 @@ fn stereo_graph_publishes_four_frames_then_waits_for_the_consumer() {
     let pcm = [0.25, -0.5].repeat(512).into();
     engine.voices.insert(0, Voice { decoder: Decoder::new(cfg).unwrap(), input: [input, input + 4096], first_bit: 32, packet: 0, pcm, phase: 0 });
     for state in [0x100, 0x200, 0x300, FULL] {
-        engine.command(&mem, 1, [5, list]).unwrap();
+        engine.command(&mem, 1, [5, list], None).unwrap();
         assert_eq!([dma[1], dma[5]], [state, state]);
     }
-    assert!(engine.command(&mem, 1, [5, list]).is_none(), "full rings cannot consume another frame");
+    assert!(engine.command(&mem, 1, [5, list], None).is_none(), "full rings cannot consume another frame");
     assert_eq!(rings[..512], [0.25; 512]);
     assert_eq!(rings[512..], [-0.5; 512]);
     for index in 0..2 {
-        engine.command(&mem, 0x10, [index, 4]).unwrap();
+        engine.command(&mem, 0x10, [index, 4], None).unwrap();
     }
     assert_eq!([dma[1], dma[5]], [0, 0]);
 
@@ -72,12 +72,58 @@ fn stereo_graph_publishes_four_frames_then_waits_for_the_consumer() {
     let released = tables.replace([0; 5]);
     tables.replace(released);
     let mem = Memory { apu: &apu, tables: &tables };
-    engine.command(&mem, 1, [5, list]).unwrap();
+    engine.command(&mem, 1, [5, list], None).unwrap();
     assert_eq!(rings[..128], [0.0; 128], "old left channel leaked into the new context");
     assert_eq!(rings[512..640], [0.0; 128], "old right channel leaked into the new context");
     assert_eq!(xma[0] & (VALID_A | VALID_B), 0);
-    engine.command(&mem, 0x13, [0, 1]).unwrap();
+    engine.command(&mem, 0x13, [0, 1], None).unwrap();
     assert_eq!(xma[0] & (VALID_A | VALID_B), VALID_B);
-    engine.command(&mem, 7, [0, 0]).unwrap();
+    engine.command(&mem, 7, [0, 0], None).unwrap();
     assert!(engine.voices.is_empty());
+
+    let regs = XmaRegisters([const { AtomicU32::new(0) }; 1024]);
+    engine.command(&mem, 1, [5, list], Some(&regs)).unwrap();
+    regs.0[0x240 / 4].store(1, Ordering::Release);
+    for _ in 0..2 {
+        assert!(engine.command(&mem, 1, [5, list], Some(&regs)).is_none());
+        assert_eq!([dma[1], dma[5]], [0x200; 2]);
+    }
+    regs.0[0x140 / 4].store(1, Ordering::Release);
+    engine.command(&mem, 1, [5, list], Some(&regs)).unwrap();
+    assert_eq!([dma[1], dma[5]], [0x300; 2]);
+    assert_eq!(regs.0[0x18 / 4].load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn last_xma_slot_clears_only_its_cursors_and_valid_bits_and_releases_busy_on_error() {
+    let mut apu = Apu { regions: Vec::new(), next: 0x1000_0000 };
+    let mut contexts = vec![[u32::MAX; 16]; 320];
+    let base = contexts.as_mut_ptr() as usize;
+    apu.allocate(base, 320 * 64, 256).unwrap();
+    let tables = ShapeTables { arrays: [0, 0, 0, 0, base], generation: 0 };
+    let mut graph = [0x802001u64, 2 | 319 << 13, 0x10];
+    let list = apu.allocate(graph.as_mut_ptr() as usize, 24, 4).unwrap();
+    let mem = Memory { apu: &apu, tables: &tables };
+    let mut engine = Engine::default();
+    let cfg = StreamConfig::from_xma2_wfx(1, 48000, &[]).unwrap();
+    engine.voices.insert(319, Voice { decoder: Decoder::new(cfg).unwrap(), input: [0; 2], first_bit: 32,
+        packet: 0, pcm: VecDeque::new(), phase: 0 });
+    let regs = XmaRegisters([const { AtomicU32::new(0) }; 1024]);
+    let masks = [0x264 / 4, 0x2a4 / 4, 0x164 / 4];
+    for i in masks {
+        regs.0[i].store(1 << 31, Ordering::Release);
+    }
+    regs.0[0x18 / 4].store(1 << 31, Ordering::Release);
+    // The restart reaches slot 319, but the missing SRC table prevents playback.
+    assert!(engine.command(&mem, 1, [3, list], Some(&regs)).is_none());
+    assert_eq!(regs.0[0x18 / 4].load(Ordering::Acquire), (1 << 31) | 319);
+    assert!(masks.iter().all(|&i| regs.0[i].load(Ordering::Acquire) == 0));
+    assert!(!engine.voices.contains_key(&319));
+    assert_eq!(contexts[318], [u32::MAX; 16]);
+    let mut expected = [u32::MAX; 16];
+    expected[0] = 0x07cf_ffff;
+    expected[1] = 0x7fff_ffff;
+    expected[2] = 0xfc00_0020;
+    expected[9] = 0xffff_ffe0;
+    assert_eq!(contexts[319], expected);
 }

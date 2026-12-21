@@ -109,13 +109,32 @@ fn xbox_one_xg_exports_compute_optimal_modes_and_texture2d_computer() {
         assert_eq!(XGComputeOptimalTileMode(3, 45, 1920, 1080, 1, 1, 0x40, 0), 0);
         assert_eq!(XGComputeOptimalTileMode(3, 28, 1920, 1080, 1, 1, 0x28, 0), 13);
 
+        type Depth8 = unsafe extern "system" fn(u32, u32, u32, u32, u32, u32, *mut u32, *mut u32) -> HRESULT;
+        let depth8: Depth8 = std::mem::transmute(XGComputeOptimalDepthStencilTileModes as usize);
         let mut d_mode = 99u32;
         let mut s_mode = 99u32;
+        assert_eq!(depth8(45, 1920, 1080, 1, 1, 0, &mut d_mode, &mut s_mode), crate::util::S_OK);
+        assert_eq!((d_mode, s_mode), (0, 0));
+
+        // 10-arg ABI form with two extra u32 flags (and stale upper dword garbage) before outputs.
+        let mut d_mode10 = 99u32;
+        let mut s_mode10 = 99u32;
         assert_eq!(
-            XGComputeOptimalDepthStencilTileModes(45, 1920, 1080, 1, 1, 0, &mut d_mode, &mut s_mode),
+            XGComputeOptimalDepthStencilTileModes(
+                45,
+                3840,
+                2880,
+                1,
+                1,
+                1,
+                0x3f00_f694_0000_0000,
+                0,
+                &mut d_mode10 as *mut u32 as usize,
+                &mut s_mode10 as *mut u32 as usize,
+            ),
             crate::util::S_OK
         );
-        assert_eq!((d_mode, s_mode), (0, 0));
+        assert_eq!((d_mode10, s_mode10), (0, 0));
 
         // Null pointer validation
         let mut out: *mut std::ffi::c_void = std::ptr::null_mut();
@@ -193,5 +212,63 @@ fn xbox_one_xg_exports_compute_optimal_modes_and_texture2d_computer() {
         let rel3: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32 =
             std::mem::transmute(*(*(c3d as *const *const usize)).add(1));
         assert_eq!(rel3(c3d), 0);
+
+        // Depth-stencil texture (D24_UNORM_S8_UINT = 45, D3D11_BIND_DEPTH_STENCIL = 0x40):
+        // ERA XG_RESOURCE_LAYOUT places up to 3 planes at 0x460-byte stride (0x18, 0x478, 0x8D8).
+        let mut raw_ds = [0u8; 0x3C];
+        raw_ds[0x00..0x04].copy_from_slice(&1280u32.to_le_bytes());
+        raw_ds[0x04..0x08].copy_from_slice(&720u32.to_le_bytes());
+        raw_ds[0x08..0x0C].copy_from_slice(&1u32.to_le_bytes());
+        raw_ds[0x0C..0x10].copy_from_slice(&1u32.to_le_bytes());
+        raw_ds[0x10..0x14].copy_from_slice(&45u32.to_le_bytes());
+        raw_ds[0x14..0x18].copy_from_slice(&1u32.to_le_bytes());
+        raw_ds[0x20..0x24].copy_from_slice(&0x40u32.to_le_bytes());
+        let mut ds_layout = [0xCCu8; 0xD40 + 16];
+        assert_eq!(XGComputeTexture2DLayout(raw_ds.as_ptr(), ds_layout.as_mut_ptr()), crate::util::S_OK);
+        assert_eq!(&ds_layout[0xD40..], &[0xCCu8; 16], "must not write past ERA_LAYOUT_BYTES (0xD40)");
+        let planes = u32::from_le_bytes(ds_layout[0x14..0x18].try_into().unwrap());
+        assert_eq!(planes, 3);
+        let plane_usage = |idx: usize| -> u32 {
+            let off = 0x18 + idx * 0x460;
+            u32::from_le_bytes(ds_layout[off..off + 4].try_into().unwrap())
+        };
+        let plane_offset = |idx: usize| -> u64 {
+            let off = 0x18 + idx * 0x460 + 0x10;
+            u64::from_le_bytes(ds_layout[off..off + 8].try_into().unwrap())
+        };
+        let usages = [plane_usage(0), plane_usage(1), plane_usage(2)];
+        assert!(usages.contains(&4), "missing HTILE plane (4): {usages:?}");
+        assert!(usages.contains(&7), "missing DEPTH plane (7): {usages:?}");
+        assert!(usages.contains(&8), "missing STENCIL plane (8): {usages:?}");
+        assert!(plane_offset(1) > plane_offset(0));
+        assert!(plane_offset(2) > plane_offset(1));
+
+        // MSAA color render target (R8G8B8A8_UNORM = 28, samples = 4, D3D11_BIND_RENDER_TARGET = 0x20):
+        // ERA XG_RESOURCE_LAYOUT exposes DEFAULT (1), CMASK (2), and FMASK (3) planes.
+        let mut raw_msaa = [0u8; 0x3C];
+        raw_msaa[0x00..0x04].copy_from_slice(&640u32.to_le_bytes());
+        raw_msaa[0x04..0x08].copy_from_slice(&720u32.to_le_bytes());
+        raw_msaa[0x08..0x0C].copy_from_slice(&1u32.to_le_bytes());
+        raw_msaa[0x0C..0x10].copy_from_slice(&1u32.to_le_bytes());
+        raw_msaa[0x10..0x14].copy_from_slice(&28u32.to_le_bytes());
+        raw_msaa[0x14..0x18].copy_from_slice(&4u32.to_le_bytes());
+        raw_msaa[0x20..0x24].copy_from_slice(&0x20u32.to_le_bytes());
+        let mut msaa_layout = [0xDDu8; 0xD40 + 16];
+        assert_eq!(XGComputeTexture2DLayout(raw_msaa.as_ptr(), msaa_layout.as_mut_ptr()), crate::util::S_OK);
+        assert_eq!(&msaa_layout[0xD40..], &[0xDDu8; 16], "must not write past ERA_LAYOUT_BYTES (0xD40)");
+        let msaa_planes = u32::from_le_bytes(msaa_layout[0x14..0x18].try_into().unwrap());
+        assert_eq!(msaa_planes, 3);
+        let msaa_usage = |idx: usize| -> u32 {
+            let off = 0x18 + idx * 0x460;
+            u32::from_le_bytes(msaa_layout[off..off + 4].try_into().unwrap())
+        };
+        let msaa_offset = |idx: usize| -> u64 {
+            let off = 0x18 + idx * 0x460 + 0x10;
+            u64::from_le_bytes(msaa_layout[off..off + 8].try_into().unwrap())
+        };
+        let msaa_usages = [msaa_usage(0), msaa_usage(1), msaa_usage(2)];
+        assert_eq!(msaa_usages, [1, 2, 3]);
+        assert!(msaa_offset(1) > msaa_offset(0));
+        assert!(msaa_offset(2) > msaa_offset(1));
     }
 }

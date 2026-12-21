@@ -50,7 +50,7 @@
 //! `ApuMapVirtualAddress(&apu, va, size)`, `ApuMapApuAddress(apu) -> va`,
 //! `AcpHalCreate(&hal)` – an object whose vtable is Connect(commands, messages), Disconnect,
 //! SubmitCommand(type, id, frame, data, size), PopMessage(&message) -> bool,
-//! GetNumMessages, Release; messages {u32 type, u32, u64 value, u64 id}: 2 audio frame,
+//! GetNumMessages, Release, …, GetXMARegisterBase (slot 10); messages {u32 type, u32, u64 value, u64 id}: 2 audio frame,
 //! 0x10 command done (id), 0x80 disconnected. `chad.dll` (XDsp, the processor's DSP) connects
 //! and takes commands that do nothing: a retail game stops at a breakpoint when it cannot connect
 //! (game C took E_NOTIMPL, the stub database's answer before).
@@ -61,7 +61,8 @@
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::hle::{opus, xaudio2};
@@ -607,6 +608,39 @@ impl Channel {
 struct Hal {
     vtable: *const usize,
     channel: Mutex<Channel>,
+    xma: OnceLock<Box<XmaRegisters>>,
+}
+
+// Guest code writes the register page directly, including the ten 32-bit
+// masks for each of the 320-context kick, lock and clear banks. The page
+// belongs to the HAL, not to the replaceable SHAPE context allocation.
+#[repr(C, align(4096))]
+struct XmaRegisters([AtomicU32; 1024]);
+
+unsafe extern "system" fn hal_get_xma_register_base(h: *mut Hal, out: *mut *mut u32) -> HRESULT {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    *out = std::ptr::null_mut();
+    let Some(hal) = h.as_ref() else { return E_INVALIDARG };
+    let channel = hal.channel.lock().unwrap();
+    if !channel.connected {
+        return E_UNEXPECTED;
+    }
+    let regs = hal.xma.get_or_init(|| {
+        crate::xlog_info!("acphal: XMA register page available");
+        Box::new(XmaRegisters([const { AtomicU32::new(0) }; 1024]))
+    });
+    let tables = SHAPE.lock().unwrap();
+    let apu = APU.lock().unwrap();
+    let base = apu.regions.iter().find(|r| r.owned && r.va == tables.arrays[4]).map_or(0, |r| r.apu);
+    regs.0[0].store(base, Ordering::Release);
+    *out = regs.0.as_ptr().cast_mut().cast();
+    S_OK
+}
+
+unsafe extern "system" fn hal_unsupported(_: *mut Hal) -> HRESULT {
+    crate::util::E_NOTIMPL
 }
 
 unsafe extern "system" fn hal_connect(h: *mut Hal, commands: u32, messages: u32) -> HRESULT {
@@ -637,7 +671,11 @@ unsafe extern "system" fn hal_submit(h: *mut Hal, kind: u32, id: u64, frame: u32
     if channel.submit(id) {
         // Publish the completion only after a synchronous graph has filled its DMA buffers.
         if frame == u32::MAX && size == 0 && super::era_winrt::is_era_mode() {
-            if channel.shape.submit(kind, data) {
+            let finished = match (*h).xma.get() {
+                Some(regs) => channel.shape.submit_with_registers(kind, data, Some(regs)),
+                None => channel.shape.submit(kind, data),
+            };
+            if finished {
                 channel.shape_frame_done(Instant::now());
             }
         }
@@ -678,11 +716,13 @@ unsafe extern "system" fn hal_release(h: *mut Hal) {
 
 /// the channel object's vtable (made once; function addresses are not constants)
 fn hal_vtable() -> *const usize {
-    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *V.get_or_init(|| {
-        let v: Box<[usize; 6]> = Box::new([hal_connect as usize, hal_disconnect as usize, hal_submit as usize, hal_pop as usize, hal_count as usize, hal_release as usize]);
-        Box::leak(v).as_ptr() as usize
-    }) as *const usize
+    static V: OnceLock<[usize; 11]> = OnceLock::new();
+    V.get_or_init(|| [
+        hal_connect as usize, hal_disconnect as usize, hal_submit as usize,
+        hal_pop as usize, hal_count as usize, hal_release as usize,
+        hal_unsupported as usize, hal_unsupported as usize, hal_unsupported as usize, hal_unsupported as usize,
+        hal_get_xma_register_base as usize,
+    ]).as_ptr()
 }
 
 /// AcpHalCreate(&hal)
@@ -690,7 +730,7 @@ pub unsafe extern "system" fn AcpHalCreate(out: *mut *mut c_void) -> HRESULT {
     if out.is_null() {
         return E_INVALIDARG;
     }
-    let h = Box::new(Hal { vtable: hal_vtable(), channel: Mutex::new(Channel::default()) });
+    let h = Box::new(Hal { vtable: hal_vtable(), channel: Mutex::new(Channel::default()), xma: OnceLock::new() });
     *out = Box::into_raw(h) as *mut c_void;
     S_OK
 }

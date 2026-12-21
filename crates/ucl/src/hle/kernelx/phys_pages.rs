@@ -1368,6 +1368,9 @@ pub unsafe extern "system" fn AllocateTitlePhysicalPages(_p: HANDLE, _t: u32, nu
         return 0;
     }
     let n = *num;
+    if super::era32::active() {
+        return super::era32::allocate(n, arr);
+    }
     let Some(bytes) = n.checked_mul(PHYS_PAGE) else {
         fnd::SetLastError(fnd::ERROR_NOT_ENOUGH_MEMORY);
         return 0;
@@ -1574,6 +1577,9 @@ unsafe fn find_free_pending_conflict(away: Option<&Away>, n: usize, arr: *mut us
 }
 
 pub unsafe extern "system" fn FreeTitlePhysicalPages(_p: HANDLE, n: usize, arr: *mut usize) -> BOOL {
+    if super::era32::active() {
+        return super::era32::free(n, arr);
+    }
     let Some(u) = crate::gpu::uma::get() else { return 0 };
     if arr.is_null() {
         fnd::SetLastError(fnd::ERROR_INVALID_PARAMETER);
