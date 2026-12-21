@@ -401,11 +401,30 @@ fn preload_target() -> usize {
     (crate::gpu::recomp::dxc::compile_threads() / 4).clamp(2, 4)
 }
 
+/// Cap `NORMAL_BAND` worker target under direct-memory pressure so fewer concurrent driver
+/// compiles (and 64 MiB worker stacks) stay live at `Hard`/`Critical` while keeping blocking
+/// builds moving.
+pub(super) fn dmem_throttled_normal_target(
+    base: usize,
+    level: super::super::governor::Level,
+    has_blocking: bool,
+) -> usize {
+    match level {
+        super::super::governor::Level::Green | super::super::governor::Level::Soft => base,
+        super::super::governor::Level::Hard => base.min(if has_blocking { 2 } else { 1 }),
+        super::super::governor::Level::Critical => 1.min(base),
+    }
+}
+
 /// Respawn retired worker threads on demand whenever work is submitted, promoted, or lowered.
 pub(super) fn on_queue_wake(priority: Priority, pending: [usize; Priority::COUNT]) {
     let q = queue();
     let timeout = worker_idle_timeout();
+    let dmem = super::super::governor::level();
     if priority <= Priority::Preload {
+        if dmem >= super::super::governor::Level::Soft {
+            return;
+        }
         let want = pending[Priority::Speculative.index()] + pending[Priority::Preload.index()];
         if want > 0 {
             let _ = PRELOAD_BAND.ensure(q, want, preload_target(), timeout);
@@ -422,7 +441,12 @@ pub(super) fn on_queue_wake(priority: Priority, pending: [usize; Priority::COUNT
         + pending[Priority::Foreground.index()]
         + pending[Priority::Blocking.index()];
     if normal_want > 0 {
-        let _ = NORMAL_BAND.ensure(q, normal_want, normal_target(), timeout);
+        let target = dmem_throttled_normal_target(
+            normal_target(),
+            dmem,
+            pending[Priority::Blocking.index()] > 0,
+        );
+        let _ = NORMAL_BAND.ensure(q, normal_want, target, timeout);
     }
 }
 

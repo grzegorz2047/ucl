@@ -428,10 +428,48 @@ pub(super) fn live_evict_clock_ms() -> u64 {
     u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX).saturating_add(1)
 }
 
-pub(super) fn parse_live_mip_evict(val: Option<&str>) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LiveMipEvictMode {
+    ExplicitOff,
+    Auto,
+    ExplicitOn,
+}
+
+pub(super) fn parse_live_mip_evict_mode(val: Option<&str>) -> LiveMipEvictMode {
     match val.map(str::trim) {
-        Some(v) if v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on") => true,
-        _ => false,
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on") => {
+            LiveMipEvictMode::ExplicitOn
+        }
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") => {
+            LiveMipEvictMode::ExplicitOff
+        }
+        _ => LiveMipEvictMode::Auto,
+    }
+}
+
+pub(super) fn parse_live_mip_evict(val: Option<&str>) -> bool {
+    matches!(parse_live_mip_evict_mode(val), LiveMipEvictMode::ExplicitOn)
+}
+
+pub(super) fn live_mip_evict_active_for(
+    mode: LiveMipEvictMode,
+    level: super::super::governor::Level,
+) -> bool {
+    match mode {
+        LiveMipEvictMode::ExplicitOn => true,
+        LiveMipEvictMode::ExplicitOff => false,
+        LiveMipEvictMode::Auto => level >= super::super::governor::Level::Hard,
+    }
+}
+
+pub(super) fn should_track_lazy_srv_for_live_evict(
+    mode: LiveMipEvictMode,
+    governor_acting: bool,
+) -> bool {
+    match mode {
+        LiveMipEvictMode::ExplicitOn => true,
+        LiveMipEvictMode::ExplicitOff => false,
+        LiveMipEvictMode::Auto => governor_acting,
     }
 }
 
@@ -455,21 +493,43 @@ pub(super) fn set_test_live_mip_evict_enabled(enabled: bool) -> TestLiveMipEvict
     TestLiveMipEvictGuard(TEST_LIVE_MIP_EVICT_ENABLED.with(|c| c.replace(Some(enabled))))
 }
 
-/// Opt-in gate for Layer 4B 2-phase live fine-mip eviction under local VRAM pressure
-/// (`UCL_LIVE_MIP_EVICT`, default OFF; `=1`/`true`/`on` enables).
+fn live_mip_evict_mode() -> LiveMipEvictMode {
+    static MODE: OnceLock<LiveMipEvictMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = parse_live_mip_evict_mode(std::env::var("UCL_LIVE_MIP_EVICT").ok().as_deref());
+        match mode {
+            LiveMipEvictMode::ExplicitOn => {
+                crate::xlog_info!("D3D12.X: UCL_LIVE_MIP_EVICT=1 - 2-phase live fine-mip eviction enabled");
+            }
+            LiveMipEvictMode::ExplicitOff => {
+                crate::xlog_info!("D3D12.X: UCL_LIVE_MIP_EVICT=0 - 2-phase live fine-mip eviction disabled");
+            }
+            LiveMipEvictMode::Auto => {}
+        }
+        mode
+    })
+}
+
+/// Gate for Layer 4B 2-phase live fine-mip eviction under VRAM/direct-memory pressure
+/// (`UCL_LIVE_MIP_EVICT`: `1`/`true`/`on` forces ON, `0`/`false`/`off` forces OFF, unset/`auto`
+/// engages automatically when `dmem_governor` reaches `Hard` or `Critical`).
 pub(super) fn live_mip_evict_enabled() -> bool {
     #[cfg(test)]
     if let Some(v) = TEST_LIVE_MIP_EVICT_ENABLED.with(|c| c.get()) {
         return v;
     }
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = parse_live_mip_evict(std::env::var("UCL_LIVE_MIP_EVICT").ok().as_deref());
-        if on {
-            crate::xlog_info!("D3D12.X: UCL_LIVE_MIP_EVICT=1 - 2-phase live fine-mip eviction enabled");
-        }
-        on
-    })
+    live_mip_evict_active_for(live_mip_evict_mode(), super::super::governor::level())
+}
+
+fn live_mip_evict_srv_tracking_active() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_LIVE_MIP_EVICT_ENABLED.with(|c| c.get()) {
+        return v;
+    }
+    should_track_lazy_srv_for_live_evict(
+        live_mip_evict_mode(),
+        super::super::governor::is_acting(),
+    )
 }
 
 /// Lock-free per-interval delta tracker for `ZERO_MAPPED_REFUSALS` (Codex #2288).
@@ -4310,13 +4370,13 @@ pub(in crate::hle::d3d12x) fn has_lazy_levels(resource: usize) -> bool {
 
 /// Whether SRVs of `resource` should remain registered in `TRACKED_SRVS` while
 /// `UCL_REFUSED_MIP_CLAMP` and either a residency budget, an active refused clamp, or Layer 4B
-/// live fine-mip eviction (`UCL_LIVE_MIP_EVICT=1`) are enabled, so later clamp/unclamp rewrites
-/// can always find and update every tracked SRV.
+/// live fine-mip eviction (`UCL_LIVE_MIP_EVICT=1`, or `auto` with an acting `dmem_governor`) are
+/// enabled, so later clamp/unclamp rewrites can always find and update every tracked SRV.
 pub(in crate::hle::d3d12x) fn should_track_lazy_srv_for_refused_clamp(resource: usize) -> bool {
     refused_mip_clamp_enabled()
         && (local_budget::any_active()
             || has_any_refused_mip_clamp()
-            || (live_mip_evict_enabled() && srv_tracking_enabled()))
+            || (live_mip_evict_srv_tracking_active() && srv_tracking_enabled()))
         && has_lazy_levels(resource)
 }
 
@@ -4751,5 +4811,33 @@ mod level_retry_clamp_tests {
         .is_empty());
         assert_eq!(checked, 0);
         assert!(select_live_evict_eligible(vec![1, 2, 3], 4, |_| false).is_empty());
+    }
+
+    #[test]
+    fn live_mip_evict_mode_activates_auto_under_hard_dmem_pressure() {
+        use super::super::super::governor::Level;
+
+        assert_eq!(parse_live_mip_evict_mode(None), LiveMipEvictMode::Auto);
+        assert_eq!(parse_live_mip_evict_mode(Some("")), LiveMipEvictMode::Auto);
+        assert_eq!(parse_live_mip_evict_mode(Some("auto")), LiveMipEvictMode::Auto);
+        assert_eq!(parse_live_mip_evict_mode(Some("1")), LiveMipEvictMode::ExplicitOn);
+        assert_eq!(parse_live_mip_evict_mode(Some("TRUE")), LiveMipEvictMode::ExplicitOn);
+        assert_eq!(parse_live_mip_evict_mode(Some("on")), LiveMipEvictMode::ExplicitOn);
+        assert_eq!(parse_live_mip_evict_mode(Some("0")), LiveMipEvictMode::ExplicitOff);
+        assert_eq!(parse_live_mip_evict_mode(Some("false")), LiveMipEvictMode::ExplicitOff);
+        assert_eq!(parse_live_mip_evict_mode(Some("OFF")), LiveMipEvictMode::ExplicitOff);
+
+        assert!(!live_mip_evict_active_for(LiveMipEvictMode::Auto, Level::Green));
+        assert!(!live_mip_evict_active_for(LiveMipEvictMode::Auto, Level::Soft));
+        assert!(live_mip_evict_active_for(LiveMipEvictMode::Auto, Level::Hard));
+        assert!(live_mip_evict_active_for(LiveMipEvictMode::Auto, Level::Critical));
+
+        assert!(live_mip_evict_active_for(LiveMipEvictMode::ExplicitOn, Level::Green));
+        assert!(!live_mip_evict_active_for(LiveMipEvictMode::ExplicitOff, Level::Critical));
+
+        assert!(!should_track_lazy_srv_for_live_evict(LiveMipEvictMode::Auto, false));
+        assert!(should_track_lazy_srv_for_live_evict(LiveMipEvictMode::Auto, true));
+        assert!(should_track_lazy_srv_for_live_evict(LiveMipEvictMode::ExplicitOn, false));
+        assert!(!should_track_lazy_srv_for_live_evict(LiveMipEvictMode::ExplicitOff, true));
     }
 }
