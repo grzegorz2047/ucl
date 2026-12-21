@@ -220,6 +220,27 @@ unsafe fn resume_thread_by_tid(tid: u32) -> bool {
     ok
 }
 
+const BUSY_STOP_BUDGET: Duration = Duration::from_millis(100);
+
+fn wait_for_unbusy_step(attempt: u32, started: std::time::Instant, budget: Duration, sleep_ms: impl FnOnce(u32), yield_now: impl FnOnce()) -> bool {
+    if attempt < 512 {
+        std::hint::spin_loop();
+        true
+    } else if attempt < 2048 {
+        if attempt & 63 == 63 {
+            yield_now();
+        } else {
+            std::hint::spin_loop();
+        }
+        true
+    } else if started.elapsed() < budget {
+        sleep_ms(1);
+        true
+    } else {
+        false
+    }
+}
+
 impl GuestPriority {
     fn release_deferred_wakes(&self) {
         self.release_deferred_wakes_with(|tid| unsafe { resume_thread_by_tid(tid) });
@@ -578,7 +599,9 @@ impl GuestPriority {
             }
             ok
         };
-        for attempt in 0..4096 {
+        let started = std::time::Instant::now();
+        let mut attempt = 0u32;
+        loop {
             if !self.busy() {
                 let previous = thr::SuspendThread(thread);
                 if previous == u32::MAX { return finish(false, boosted); }
@@ -628,13 +651,19 @@ impl GuestPriority {
                     let _ = native_set(thread, ACTUAL_BASE_PRIORITY, (&p as *const i32).cast(), 4);
                 }
             }
-            if attempt >= 2048 && (attempt & 63 == 63) {
-                thr::SwitchToThread();
-            } else {
-                std::hint::spin_loop();
+            if !wait_for_unbusy_step(attempt, started, BUSY_STOP_BUDGET, |ms| thr::Sleep(ms), || { thr::SwitchToThread(); }) {
+                crate::xlog_warn!(
+                    "ERA: priority transition(tid={}) busy timeout after {}ms (attempts={}, in_priority_rs={}, table_held={})",
+                    self.tid,
+                    started.elapsed().as_millis(),
+                    attempt,
+                    self.in_priority_rs.load(Ordering::SeqCst),
+                    TABLE.held_by(self.tid)
+                );
+                return finish(false, boosted);
             }
+            attempt = attempt.saturating_add(1);
         }
-        finish(false, boosted)
     }
 
     fn begin_startup_wait(&self, event: impl FnOnce() -> bool) -> bool {
@@ -1630,6 +1659,45 @@ mod tests {
         assert_eq!(a_handle.join().unwrap(), 0);
         assert_eq!(b_done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), (0, true));
         b_handle.join().unwrap();
+    }
+
+    #[test]
+    fn transition_busy_backoff_waits_past_multi_ms_busy_window_before_giving_up() {
+        let state = Arc::new(GuestPriority { tid: 80, ..GuestPriority::default() });
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker_state = Arc::clone(&state);
+        let holder = std::thread::spawn(move || {
+            let _active = Active::enter(&worker_state);
+            std::thread::sleep(Duration::from_millis(8));
+        });
+        let checker = Arc::clone(&state);
+        let waiter = std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let mut attempt = 0u32;
+            let mut slept = 0u32;
+            let mut yielded = 0u32;
+            let ok = loop {
+                if !checker.busy() {
+                    break true;
+                }
+                if !wait_for_unbusy_step(
+                    attempt,
+                    started,
+                    Duration::from_millis(100),
+                    |ms| { slept += 1; std::thread::sleep(Duration::from_millis(ms as u64)); },
+                    || { yielded += 1; std::thread::yield_now(); },
+                ) {
+                    break false;
+                }
+                attempt = attempt.saturating_add(1);
+            };
+            done_tx.send((ok, slept, yielded, attempt)).unwrap();
+        });
+        let (ok, slept, _yielded, _attempt) = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(ok, "busy backoff should wait for an 8 ms critical section instead of giving up");
+        assert!(slept >= 1, "expected Sleep(1) backoff after spin/yield phase");
+        holder.join().unwrap();
+        waiter.join().unwrap();
     }
 
     #[test]

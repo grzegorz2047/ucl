@@ -11110,6 +11110,36 @@ unsafe extern "system" fn dev_set_private_data_gfx(_: *mut c_void, _: *const Gui
 unsafe extern "system" fn dev_is_fence_pending(_: *mut c_void, _: u64) -> i32 { 0 }
 unsafe extern "system" fn dev_is_res_pending(_: *mut c_void, _: *mut c_void) -> i32 { 0 }
 
+/// On console D3D11.X unified memory, a `DEFAULT` placement buffer created with
+/// `D3D11_BIND_SHADER_RESOURCE` (`0x8`) may also be bound through a UAV (for example,
+/// a typed `R8_UINT` buffer UAV). PC D3D11 rejects `CreateUnorderedAccessView` with
+/// `E_INVALIDARG` unless `D3D11_BIND_UNORDERED_ACCESS` (`0x80`) is present at buffer
+/// creation time.
+fn normalize_placement_buffer_bind_flags(bind_flags: u32, pc_misc_flags: u32, is_std: bool) -> u32 {
+    const D3D11_BIND_CONSTANT_BUFFER: u32 = 0x04;
+    const D3D11_BIND_SHADER_RESOURCE: u32 = 0x08;
+    const D3D11_BIND_STREAM_OUTPUT: u32 = 0x10;
+    const D3D11_BIND_RENDER_TARGET: u32 = 0x20;
+    const D3D11_BIND_DEPTH_STENCIL: u32 = 0x40;
+    const D3D11_BIND_UNORDERED_ACCESS: u32 = 0x80;
+    const SAFE_UAV_MISC_MASK: u32 = 0x10 | 0x20 | 0x40; // DRAWINDIRECT_ARGS | ALLOW_RAW_VIEWS | STRUCTURED
+
+    if !is_std
+        && (bind_flags & D3D11_BIND_SHADER_RESOURCE) != 0
+        && (bind_flags
+            & (D3D11_BIND_CONSTANT_BUFFER
+                | D3D11_BIND_STREAM_OUTPUT
+                | D3D11_BIND_RENDER_TARGET
+                | D3D11_BIND_DEPTH_STENCIL))
+            == 0
+        && (pc_misc_flags & !SAFE_UAV_MISC_MASK) == 0
+    {
+        bind_flags | D3D11_BIND_UNORDERED_ACCESS
+    } else {
+        bind_flags
+    }
+}
+
 unsafe extern "system" fn dev_create_placement_buffer(
     this: *mut c_void,
     desc: *const D3D11_BUFFER_DESC,
@@ -11118,10 +11148,16 @@ unsafe extern "system" fn dev_create_placement_buffer(
 ) -> HRESULT {
     let mut d = *desc;
     let orig_bytes = d.ByteWidth;
+    let orig_bind = d.BindFlags;
     // Placement buffers are CPU-written directly via unified memory on Xbox One; use DEFAULT
     // usage on PC so `UpdateSubresource` can sync them cleanly on bind.
     d.Usage = D3D11_USAGE_DEFAULT;
     d.CPUAccessFlags = 0;
+    d.BindFlags = normalize_placement_buffer_bind_flags(
+        orig_bind,
+        convert_misc_flags(d.MiscFlags),
+        is_std_d3d11(),
+    );
     // On Xbox One, titles may create zero-cost placeholder placement
     // buffers with `va = NULL` and `ByteWidth = entire GPU heap` (e.g. 384 MiB) for CB/VB/IB.
     // Cap CBs to D3D11's 64 KiB HLSL maximum and `va = NULL` VB/IB placeholders to 16 MiB so
@@ -11139,7 +11175,7 @@ unsafe extern "system" fn dev_create_placement_buffer(
         let child = &mut *(*out as *mut D3D11ChildObj);
         child.placement_va = va;
         child.placement_size = d.ByteWidth;
-        child.placement_bind = d.BindFlags;
+        child.placement_bind = orig_bind;
         child.placement_fast_ok = u8::from(has_readable);
         if d.BindFlags == 1 && va.is_null() && (256 * 1024..=4 * 1024 * 1024).contains(&d.ByteWidth) {
             child.vertex_upload = Some(Box::default());
@@ -16153,6 +16189,24 @@ mod tests {
         assert_eq!(remap_depth_srv_format(19, 47), Some(22));
         assert_eq!(remap_depth_srv_format(28, 40), None);
         assert_eq!(remap_depth_srv_format(44, 28), None);
+    }
+
+    #[test]
+    fn placement_buffer_bind_flags_enable_uav_for_console_srv_buffers() {
+        // Console SRV-only placement buffers allow UAV views; PC D3D11 requires UAV (0x80).
+        assert_eq!(normalize_placement_buffer_bind_flags(0x08, 0, false), 0x88);
+        assert_eq!(normalize_placement_buffer_bind_flags(0x08, 0x20, false), 0x88);
+        assert_eq!(normalize_placement_buffer_bind_flags(0x08, 0x40, false), 0x88);
+        assert_eq!(normalize_placement_buffer_bind_flags(0x09, 0, false), 0x89);
+        assert_eq!(normalize_placement_buffer_bind_flags(0x88, 0, false), 0x88);
+        // Standard D3D11, constant/RT/DS/SO buffers, and incompatible misc flags stay unchanged.
+        assert_eq!(normalize_placement_buffer_bind_flags(0x08, 0, true), 0x08);
+        assert_eq!(normalize_placement_buffer_bind_flags(0x04, 0, false), 0x04);
+        assert_eq!(normalize_placement_buffer_bind_flags(0x0C, 0, false), 0x0C);
+        assert_eq!(normalize_placement_buffer_bind_flags(0x28, 0, false), 0x28);
+        assert_eq!(normalize_placement_buffer_bind_flags(0x08, 0x02, false), 0x08);
+        assert_eq!(normalize_placement_buffer_bind_flags(0x01, 0, false), 0x01);
+        assert_eq!(normalize_placement_buffer_bind_flags(0x02, 0, false), 0x02);
     }
 
     #[test]
