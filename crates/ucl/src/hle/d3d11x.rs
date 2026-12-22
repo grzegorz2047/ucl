@@ -13,9 +13,11 @@
 
 #![allow(non_snake_case, non_camel_case_types, dead_code)]
 
+mod constant_ring;
 mod esram;
 mod gpu_fill;
 mod htile;
+mod memexport;
 pub(super) mod nv12;
 mod placement_cache;
 mod queries;
@@ -307,7 +309,7 @@ struct D3D11ChildObj {
     has_cb_sizes: u8,         // 0xAC: 1 if DXBC RDEF/SHEX CB sizes were parsed for this shader
     placement_fast_ok: u8,    // 0xAD: 1 if DEFAULT CreatePlacementBuffer VA verified readable for full ByteWidth
     view_owns_res_ref: u8,    // 0xAE: 1 if xbox_data[0] holds an AddRef'd ChildKind::Resource wrapper
-    _pad_cb: u8,
+    mem_export: u8,           // 0xAF: 1 if the shader declares the memory export views
     cb_sizes: [u32; 14],      // 0xB0: declared byte size per CB slot 0..13 (0 = unused)
     view_bind: u32,           // 0xE8: underlying texture BindFlags for RTV/DSV classification
     // All views share the set of resident mip levels with the resource.
@@ -628,6 +630,87 @@ unsafe fn resident_rw_page(p: *const c_void, len: usize) -> bool {
     state.valid && state.win32_protection == PAGE_READWRITE
 }
 
+/// True if every page of the range is resident with one of the protections in `allowed`.
+/// False only means that `VirtualQuery` has to decide.
+unsafe fn resident_pages(p: *const c_void, len: usize, allowed: u32) -> bool {
+    use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    const PAGE: usize = 4096;
+    let addr = p as usize;
+    let Some(end) = addr.checked_add(len) else { return false };
+    if addr < 0x10000 || end > 0x0000_7FFF_FFFF_0000 || len == 0 || crate::util::under_wine() {
+        return false;
+    }
+    let mut page = addr & !(PAGE - 1);
+    let mut entries = [PSAPI_WORKING_SET_EX_INFORMATION::default(); 256];
+    while page < end {
+        let n = (end - page).div_ceil(PAGE).min(entries.len());
+        for (i, e) in entries[..n].iter_mut().enumerate() {
+            e.VirtualAddress = (page + i * PAGE) as *mut c_void;
+        }
+        let size = std::mem::size_of_val(&entries[..n]) as u32;
+        if K32QueryWorkingSetEx(GetCurrentProcess(), entries.as_mut_ptr().cast(), size) == 0 {
+            return false;
+        }
+        for e in &entries[..n] {
+            let state = crate::ram_telemetry::win32::parse_ws_ex_flags(e.VirtualAttributes.Flags);
+            if !state.valid || !state.win32_protection.is_power_of_two() || state.win32_protection & allowed == 0 {
+                return false;
+            }
+        }
+        page += n * PAGE;
+    }
+    true
+}
+
+/// Readable bytes at `p` for a caller that uses at most `need` of them. `VirtualQuery` walks
+/// all pages up to the end of a uniform region, which takes milliseconds in the 512 MB of
+/// guest memory of an emulator, so ask it only if the pages themselves don't answer.
+unsafe fn readable_cpu_prefix(p: *const c_void, need: usize) -> usize {
+    // PAGE_READONLY, READWRITE, WRITECOPY and their executable forms.
+    if resident_pages(p, need, 0x02 | 0x04 | 0x08 | 0x20 | 0x40 | 0x80) { need } else { readable_cpu_bytes(p) }
+}
+
+unsafe fn writable_cpu_prefix(p: *const c_void, need: usize) -> usize {
+    if resident_pages(p, need, 0x04 | 0x40) { need } else { writable_cpu_bytes(p) }
+}
+
+/// False for a placement buffer that no shader resource view can read, such as one made
+/// only for UAVs, or for a view of it. Guest memory behind such a buffer says nothing
+/// about what the GPU has written.
+unsafe fn can_back_srv(obj: *mut c_void) -> bool {
+    let kind = child_kind_of(obj);
+    if !matches!(kind, Some(ChildKind::Resource | ChildKind::View)) {
+        return true;
+    }
+    let child = &*(obj as *const D3D11ChildObj);
+    // Without an address there is nothing to upload, so don't ask the host object.
+    if child.placement_va.is_null() || child.inner.is_null() {
+        return true;
+    }
+    let mut owned = RetainedPc(ptr::null_mut());
+    let mut res = child.inner;
+    if kind == Some(ChildKind::View) {
+        let get_res: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) = std::mem::transmute(pc_slot(res, 7));
+        get_res(res, &mut owned.0);
+        res = owned.as_ptr();
+        if res.is_null() {
+            return true;
+        }
+    }
+    let mut dim = 0u32;
+    let get_type: unsafe extern "system" fn(*mut c_void, *mut u32) = std::mem::transmute(pc_slot(res, 7));
+    get_type(res, &mut dim);
+    if dim != 1 {
+        return true;
+    }
+    let mut desc = D3D11_BUFFER_DESC::default();
+    let get_desc: unsafe extern "system" fn(*mut c_void, *mut D3D11_BUFFER_DESC) =
+        std::mem::transmute(pc_slot(res, 10));
+    get_desc(res, &mut desc);
+    desc.BindFlags & 8 != 0 // D3D11_BIND_SHADER_RESOURCE
+}
+
 enum UpdateSource<'a> {
     Immediate(*const c_void),
     Recorded(&'a [u8]),
@@ -705,11 +788,11 @@ unsafe fn sync_pc_buffer_range(
     if bw == 0 || dst_offset >= bw {
         return desc.ByteWidth;
     }
-    let avail = readable_cpu_bytes(src_va);
+    let is_cb = (desc.BindFlags & 4) != 0; // D3D11_BIND_CONSTANT_BUFFER
+    let avail = readable_cpu_prefix(src_va, if is_cb { bw } else { (bw - dst_offset).min(max_len) });
     if avail == 0 {
         return desc.ByteWidth;
     }
-    let is_cb = (desc.BindFlags & 4) != 0; // D3D11_BIND_CONSTANT_BUFFER
     if is_cb && dst_offset != 0 {
         return desc.ByteWidth;
     }
@@ -722,7 +805,7 @@ unsafe fn sync_pc_buffer_range(
         return desc.ByteWidth;
     }
     if desc.Usage == D3D11_USAGE_DEFAULT {
-        if is_cb { placement_cache::invalidate(pc_res); }
+        if is_cb { placement_cache::invalidate(pc_res); } else { memexport::overwritten(pc_res); }
         STAT_SYNC_CALLS.fetch_add(1, Ordering::Relaxed);
         let upd: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *const D3D11BoxRaw, *const c_void, u32, u32) =
             std::mem::transmute(pc_slot(inner, 48));
@@ -802,6 +885,7 @@ unsafe fn sync_known_placement_buffer(
         STAT_SYNC_BYTES.fetch_add(child.placement_size as u64, Ordering::Relaxed);
         let upd: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *const D3D11BoxRaw, *const c_void, u32, u32) =
             std::mem::transmute(pc_slot(inner, 48));
+        memexport::overwritten(child.inner);
         upd(inner, child.inner, 0, ptr::null(), va, 0, 0);
         return child.placement_size;
     }
@@ -869,6 +953,7 @@ const SRV_QUARANTINE_CAP: usize = 4096;
 #[inline]
 fn register_pc_srv(pc_srv: *mut c_void) {
     if !pc_srv.is_null() {
+        memexport::source_changed(pc_srv);
         let pool = SRV_POOL.get_or_init(|| {
             Mutex::new(SrvLifetimePool {
                 quarantine: VecDeque::new(),
@@ -975,7 +1060,7 @@ unsafe fn new_child(
         has_cb_sizes: 0,
         placement_fast_ok: 0,
         view_owns_res_ref: 0,
-        _pad_cb: 0,
+        mem_export: 0,
         cb_sizes: [0; 14],
         view_bind: 0,
         pending_texture: None,
@@ -3763,6 +3848,7 @@ struct D3D11ContextXV2Obj {
     cached_va_end: usize,                  // cached VirtualQuery readable region end
     deferred_targets: Option<DeferredTargets>,
     htile: htile::State,
+    mem_export: memexport::State,
     trident_registers: OnceLock<Box<[AtomicU32; 1024]>>,
     recorder: *mut DeferredRecorder,       // non-null on deferred contexts (inheriting SW CL)
     srv_shadow: *mut [[RetainedPc; 128]; 6], // immediate-context bound SRVs per stage (for slot 160 remap)
@@ -4280,6 +4366,7 @@ unsafe fn wrap_context_x_mode(inner: *mut c_void, dev_wrapper: *mut c_void, is_d
             cached_va_end: 0,
             deferred_targets: is_deferred.then(DeferredTargets::default),
             htile: htile::State::default(),
+            mem_export: memexport::State::default(),
             trident_registers: OnceLock::new(),
             recorder,
             srv_shadow: if is_deferred {
@@ -4787,6 +4874,9 @@ unsafe fn v2_readable_bytes_cached(v2: &mut D3D11ContextXV2Obj, va: usize) -> us
 unsafe fn v2_record_shader_cb_sizes(this: *mut c_void, stage: usize, shd: *mut c_void) {
     if (*(this as *const D3D11ContextXObj)).abi_v2 == 0 || stage >= 6 {
         return;
+    }
+    if stage == 0 {
+        memexport::shader(this, shd);
     }
     let v2 = &mut *(this as *mut D3D11ContextXV2Obj);
     if !shd.is_null() && child_kind_of(shd) == Some(ChildKind::State) {
@@ -5623,7 +5713,7 @@ unsafe extern "system" fn ctx_set_fast_resources_debug(
                         let bound_pc = if is_srv_magic(magic) {
                             Some(raw_pc)
                         } else {
-                            sync_addressed_srv_for_stage(this, inner, magic, raw_pc, norm_stage)
+                            sync_addressed_srv_for_stage(this, inner, magic, raw_pc, norm_stage, slot)
                         };
                         if let Some(eff_pc) = bound_pc {
                             let pc_srv_slot = match norm_stage {
@@ -5976,7 +6066,7 @@ unsafe fn upload_and_bind_ce_inline_vb(
     if slot_idx >= 16 || va < 0x10000 || byte_len == 0 || (*(this as *const D3D11ContextXObj)).abi_v2 != 1 {
         return false;
     }
-    let avail = readable_cpu_bytes(va as *const c_void);
+    let avail = readable_cpu_prefix(va as *const c_void, byte_len.min(16 * 1024 * 1024));
     let len = byte_len.min(avail).min(16 * 1024 * 1024);
     if len == 0 {
         return false;
@@ -6482,7 +6572,11 @@ unsafe fn get_or_create_raw_gcn_srv(
         lazy_readback_gpu_resident_uav(pc_dev as usize, inner, va, bh.saturating_mul(dst_row_pitch));
     }
 
-    let cur_uav_gen = CE_UAV_READBACK_GEN.load(Ordering::Acquire);
+    // Bound of the source in any layout: rows and pitch rounded up to a macro tile.
+    let src_span = bh.next_multiple_of(32)
+        * (pitch_texels.max(width) as usize).div_ceil(block_dim).next_multiple_of(32)
+        * bpe;
+    let cur_uav_gen = memexport::generation(va, src_span);
 
     // Fast-path source validation and hash before copying/detiling so unchanged cached
     // textures avoid per-draw allocations and detiling work.
@@ -6499,7 +6593,7 @@ unsafe fn get_or_create_raw_gcn_srv(
             return ptr::null_mut();
         }
         let h = with_ce_uav_shadow(va, need_bytes, fnv1a_sample_hash).or_else(|| {
-            (readable_cpu_bytes(va as *const c_void) >= need_bytes)
+            (readable_cpu_prefix(va as *const c_void, need_bytes) >= need_bytes)
                 .then(|| fnv1a_sample_hash(std::slice::from_raw_parts(va as *const u8, need_bytes)))
         });
         let Some(h) = h else {
@@ -6523,7 +6617,7 @@ unsafe fn get_or_create_raw_gcn_srv(
             return ptr::null_mut();
         }
         let h = with_ce_uav_shadow(va, need_bytes, fnv1a_sample_hash).or_else(|| {
-            (readable_cpu_bytes(va as *const c_void) >= need_bytes)
+            (readable_cpu_prefix(va as *const c_void, need_bytes) >= need_bytes)
                 .then(|| fnv1a_sample_hash(std::slice::from_raw_parts(va as *const u8, need_bytes)))
         });
         let Some(h) = h else {
@@ -6623,6 +6717,7 @@ unsafe fn get_or_create_raw_gcn_srv(
                     dst_row_pitch as u32,
                     linear_mip0.len() as u32,
                 );
+                memexport::source_changed(pc_srv);
                 return pc_srv;
             }
             return pc_srv;
@@ -6807,7 +6902,7 @@ unsafe fn get_or_create_raw_gcn_buf_srv(
         return ptr::null_mut();
     }
     lazy_readback_gpu_resident_uav(pc_dev as usize, inner, va, byte_len.min(16 * 1024 * 1024));
-    let avail = readable_cpu_bytes(va as *const c_void);
+    let avail = readable_cpu_prefix(va as *const c_void, byte_len.min(16 * 1024 * 1024));
     let shadow_len = with_ce_uav_shadow(va, byte_len.min(16 * 1024 * 1024), |s| s.len()).unwrap_or(0);
     let eff_len = byte_len.min(avail.max(shadow_len)).min(16 * 1024 * 1024);
     let num_elems = (eff_len / (elem_stride.max(1) as usize)) as u32;
@@ -6821,7 +6916,7 @@ unsafe fn get_or_create_raw_gcn_buf_srv(
         None => std::slice::from_raw_parts(va as *const u8, upload_len),
     };
     let hash = fnv1a_sample_hash(raw_slice);
-    let cur_uav_gen = CE_UAV_READBACK_GEN.load(Ordering::Acquire);
+    let cur_uav_gen = memexport::generation(va, upload_len);
     let key = (pc_dev as usize, words);
     let cache = CACHE.get_or_init(|| {
         Mutex::new(RawBufCache {
@@ -6851,6 +6946,7 @@ unsafe fn get_or_create_raw_gcn_buf_srv(
                     *mut c_void, *mut c_void, u32, *const c_void, *const c_void, u32, u32,
                 ) = std::mem::transmute(pc_slot(inner, 48));
                 update(inner, pc_buf, 0, ptr::null(), src_ptr, 0, 0);
+                memexport::source_changed(pc_srv);
                 return pc_srv;
             }
             return pc_srv;
@@ -7981,7 +8077,7 @@ unsafe fn replay_ce_packets(
                     } else if v2 && magic as u32 == DESC_PLACEMENT_CB && slot < 14 {
                         let len = (magic >> 32) as usize;
                         let va = ptr::read_unaligned(p_desc.add(8).cast::<*const u8>());
-                        if !(16..=65536).contains(&len) || len % 16 != 0 || readable_cpu_bytes(va.cast()) < len {
+                        if !(16..=65536).contains(&len) || len % 16 != 0 || readable_cpu_prefix(va.cast(), len) < len {
                             continue;
                         }
                         let data = std::slice::from_raw_parts(va, len);
@@ -8030,7 +8126,7 @@ unsafe fn replay_ce_packets(
                         if va >= 0x10000
                             && raw_len > 0
                             && (16..=65536).contains(&aligned_len)
-                            && readable_cpu_bytes(va as *const c_void) >= raw_len
+                            && readable_cpu_prefix(va as *const c_void, raw_len) >= raw_len
                         {
                             let mut padded;
                             let data: &[u8] = if raw_len == aligned_len && endian_swap == 0 {
@@ -8094,13 +8190,13 @@ unsafe fn replay_ce_packets(
                     } else if let Some((lm, lp, lb, lbound)) = last_addr_srv {
                         if lm == magic && lp == pc_srv && lb == bucket {
                             Some(lbound)
-                        } else if let Some(bound) = sync_addressed_srv_for_stage(this, inner, magic, pc_srv, stage) {
+                        } else if let Some(bound) = sync_addressed_srv_for_stage(this, inner, magic, pc_srv, stage, slot) {
                             last_addr_srv = Some((magic, pc_srv, bucket, bound));
                             Some(bound)
                         } else {
                             None
                         }
-                    } else if let Some(bound) = sync_addressed_srv_for_stage(this, inner, magic, pc_srv, stage) {
+                    } else if let Some(bound) = sync_addressed_srv_for_stage(this, inner, magic, pc_srv, stage, slot) {
                         last_addr_srv = Some((magic, pc_srv, bucket, bound));
                         Some(bound)
                     } else {
@@ -8124,7 +8220,7 @@ unsafe fn replay_ce_packets(
                                 pc: RetainedPc::from_raw(bind_srv),
                             });
                         } else {
-                            if !aux_ptr.is_null() {
+                            if !aux_ptr.is_null() && can_back_srv(aux_ptr) {
                                 sync_child_if_placement(inner, aux_ptr, ptr::null());
                             }
                             v2_shadow_srv_one(this, pc_srv_slot, slot, bind_srv);
@@ -9072,6 +9168,7 @@ unsafe extern "system" fn ctx_draw_indexed(this: *mut c_void, start_and_count: u
         return;
     }
     let inner = ctx_inner(this);
+    constant_ring::refresh(inner);
     if DIAG_TRACE_ACTIVE.load(Ordering::Relaxed) {
         let pass_d = DIAG_PASS_DRAWS.fetch_add(1, Ordering::Relaxed);
         if pass_d < 3 {
@@ -9088,7 +9185,9 @@ unsafe extern "system" fn ctx_draw_indexed(this: *mut c_void, start_and_count: u
         dump_pc_draw_state(this, n, count, start, base_vertex);
     }
     let f: unsafe extern "system" fn(*mut c_void, u32, u32, i32) = std::mem::transmute(pc_slot(inner, 12));
+    let exports = memexport::begin(this, inner);
     f(inner, count, start, base_vertex);
+    memexport::finish(this, inner, exports, [count, 1, start, base_vertex as u32]);
 }
 unsafe extern "system" fn ctx_draw(this: *mut c_void, vertex_count: u32, start_vertex: u32) {
     ctx_sync_v2_topology(this);
@@ -9104,6 +9203,7 @@ unsafe extern "system" fn ctx_draw(this: *mut c_void, vertex_count: u32, start_v
         return;
     }
     let inner = ctx_inner(this);
+    constant_ring::refresh(inner);
     if DIAG_TRACE_ACTIVE.load(Ordering::Relaxed) {
         let pass_d = DIAG_PASS_DRAWS.fetch_add(1, Ordering::Relaxed);
         if pass_d < 3 {
@@ -9145,7 +9245,9 @@ unsafe extern "system" fn ctx_draw(this: *mut c_void, vertex_count: u32, start_v
         }
     }
     let f: unsafe extern "system" fn(*mut c_void, u32, u32) = std::mem::transmute(pc_slot(inner, 13));
+    let exports = memexport::begin(this, inner);
     f(inner, vertex_count, start_vertex);
+    memexport::finish(this, inner, exports, [vertex_count, 1, start_vertex, 0]);
 }
 
 unsafe fn draw_quadlist_indexed(
@@ -9517,9 +9619,12 @@ unsafe extern "system" fn ctx_draw_indexed_instanced_v2(
         return;
     }
     let inner = ctx_inner(this);
+    constant_ring::refresh(inner);
     let f: unsafe extern "system" fn(*mut c_void, u32, u32, u32, i32, u32) =
         std::mem::transmute(pc_slot(inner, 20));
+    let exports = memexport::begin(this, inner);
     f(inner, index_count, instance_count, start_index, base_vertex, start_instance);
+    memexport::finish(this, inner, exports, [index_count, instance_count, start_index, base_vertex as u32]);
 }
 unsafe extern "system" fn ctx_draw_instanced(this: *mut c_void, v_count: u32, start_v_and_i: u64, inst_count: u32) {
     let start_v = (start_v_and_i & 0xFFFF_FFFF) as u32;
@@ -9538,9 +9643,12 @@ unsafe extern "system" fn ctx_draw_instanced(this: *mut c_void, v_count: u32, st
         return;
     }
     let inner = ctx_inner(this);
+    constant_ring::refresh(inner);
     let f: unsafe extern "system" fn(*mut c_void, u32, u32, u32, u32) =
         std::mem::transmute(pc_slot(inner, 21));
+    let exports = memexport::begin(this, inner);
     f(inner, v_count, inst_count, start_v, start_i);
+    memexport::finish(this, inner, exports, [v_count, inst_count, start_v, start_i]);
 }
 unsafe extern "system" fn ctx_draw_auto(this: *mut c_void) {
     ctx_sync_v2_topology(this);
@@ -9552,6 +9660,7 @@ unsafe extern "system" fn ctx_draw_auto(this: *mut c_void) {
         return;
     }
     let inner = ctx_inner(this);
+    constant_ring::refresh(inner);
     let f: unsafe extern "system" fn(*mut c_void) = std::mem::transmute(pc_slot(inner, 38));
     f(inner);
 }
@@ -9568,6 +9677,7 @@ unsafe extern "system" fn ctx_draw_indexed_instanced_indirect(this: *mut c_void,
         return;
     }
     let inner = ctx_inner(this);
+    constant_ring::refresh(inner);
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) = std::mem::transmute(pc_slot(inner, 39));
     f(inner, unwrap_pc_child(buf), aligned_off);
 }
@@ -9584,6 +9694,7 @@ unsafe extern "system" fn ctx_draw_instanced_indirect(this: *mut c_void, buf: *m
         return;
     }
     let inner = ctx_inner(this);
+    constant_ring::refresh(inner);
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) = std::mem::transmute(pc_slot(inner, 40));
     f(inner, unwrap_pc_child(buf), aligned_off);
 }
@@ -9649,6 +9760,7 @@ unsafe extern "system" fn ctx_dispatch(this: *mut c_void, x: u32, y: u32, z: u32
     ctx_drain_ce_ring(this);
     v2_flush_pending_cbs(this);
     htile::dispatch(this, inner, x, y, z);
+    memexport::dispatched(inner);
     ctx_readback_ce_uavs(this, inner);
     restore_om_after_dispatch(inner, &saved_rtvs, saved_dsv, had_om);
 }
@@ -9674,6 +9786,7 @@ unsafe extern "system" fn ctx_dispatch_indirect(this: *mut c_void, buf: *mut c_v
     htile::discard_pending(this);
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) = std::mem::transmute(pc_slot(inner, 42));
     f(inner, unwrap_pc_child(buf), aligned_off);
+    memexport::dispatched(inner);
     ctx_readback_ce_uavs(this, inner);
     restore_om_after_dispatch(inner, &saved_rtvs, saved_dsv, had_om);
 }
@@ -10137,6 +10250,9 @@ unsafe extern "system" fn ctx_om_set_rt_uav(
         return;
     }
     let inner = ctx_inner(this);
+    if !keep_uavs {
+        memexport::bind(this, uav_start, num_uavs, pp_uavs);
+    }
     let mut b1 = [ptr::null_mut(); 128];
     let mut b2 = [ptr::null_mut(); 128];
     let pc_rtvs = unwrap_pc_array(pp_rtvs, num_rtvs as usize, &mut b1);
@@ -10660,6 +10776,7 @@ unsafe extern "system" fn ctx_clear_uav_uint(this: *mut c_void, uav: *mut c_void
     let inner = ctx_inner(this);
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *const u32) =
         std::mem::transmute(pc_slot(inner, 51));
+    memexport::overwritten_view(unwrap_pc_child(uav));
     f(inner, unwrap_pc_child(uav), vals);
 }
 unsafe extern "system" fn ctx_clear_uav_float(this: *mut c_void, uav: *mut c_void, vals: *const f32) {
@@ -10678,6 +10795,7 @@ unsafe extern "system" fn ctx_clear_uav_float(this: *mut c_void, uav: *mut c_voi
     let inner = ctx_inner(this);
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *const f32) =
         std::mem::transmute(pc_slot(inner, 52));
+    memexport::overwritten_view(unwrap_pc_child(uav));
     f(inner, unwrap_pc_child(uav), vals);
 }
 unsafe extern "system" fn ctx_generate_mips(this: *mut c_void, srv: *mut c_void) {
@@ -11906,6 +12024,7 @@ unsafe extern "system" fn dev_create_vs(
         *out = if hr >= 0 && !pc_out.is_null() {
             let w = wrap_child(pc_out, ChildKind::State, this);
             if !is_std_d3d11() {
+                (*(w as *mut D3D11ChildObj)).mem_export = u8::from(memexport::declared_raw(bc, len));
                 if let Some(sizes) = parse_dxbc_cb_sizes(bc, len) {
                     let c = &mut *(w as *mut D3D11ChildObj);
                     c.has_cb_sizes = 1;
@@ -12927,6 +13046,7 @@ unsafe fn sync_addressed_srv_for_stage(
     header: u64,
     pc: *mut c_void,
     stage: u32,
+    slot: u32,
 ) -> Option<*mut c_void> {
     let (template_res, address, elements, desc) =
         CUSTOM_SRVS.get().and_then(|c| addressed_srv_with_desc(c, header, pc))?;
@@ -12936,6 +13056,9 @@ unsafe fn sync_addressed_srv_for_stage(
     } else {
         0
     };
+    if constant_ring::bind(this, target_res, address, elements, endian_swap, stage, slot) {
+        return Some(target_srv);
+    }
     if upload_addressed_srv_with_endian(
         this,
         inner,
@@ -16360,6 +16483,79 @@ mod tests {
             assert_eq!(*UPLOADS.lock().unwrap(), [(0, 17, 1024), (1, 42, 512)]);
             child_release(a);
             child_release(b);
+        }
+    }
+
+    #[test]
+    fn only_buffers_with_srv_access_are_uploaded_for_an_srv() {
+        #[repr(C)]
+        struct MockBuffer { vtbl: *const usize, dim: u32, bind: u32, refs: i32 }
+        #[repr(C)]
+        struct MockView { vtbl: *const usize, buffer: *mut MockBuffer, queries: u32 }
+        unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 { (*this.cast::<MockBuffer>()).refs += 1; 1 }
+        unsafe extern "system" fn release(this: *mut c_void) -> u32 { (*this.cast::<MockBuffer>()).refs -= 1; 1 }
+        unsafe extern "system" fn release_view(_: *mut c_void) -> u32 { 0 }
+        unsafe extern "system" fn get_type(this: *mut c_void, out: *mut u32) { *out = (*this.cast::<MockBuffer>()).dim; }
+        unsafe extern "system" fn get_desc(this: *mut c_void, out: *mut D3D11_BUFFER_DESC) {
+            (*out).BindFlags = (*this.cast::<MockBuffer>()).bind;
+        }
+        unsafe extern "system" fn get_resource(this: *mut c_void, out: *mut *mut c_void) {
+            let v = &mut *this.cast::<MockView>();
+            v.queries += 1;
+            add_ref(v.buffer.cast());
+            *out = v.buffer.cast();
+        }
+        unsafe {
+            let mut buf_vt = [0usize; 11];
+            (buf_vt[1], buf_vt[2], buf_vt[7], buf_vt[10]) =
+                (add_ref as usize, release as usize, get_type as usize, get_desc as usize);
+            let mut view_vt = [0usize; 11];
+            (view_vt[2], view_vt[7]) = (release_view as usize, get_resource as usize);
+            for (dim, bind, expected) in [(1, 0x80, false), (1, 0x88, true), (1, 8, true), (3, 0x80, true)] {
+                let mut buffer = MockBuffer { vtbl: buf_vt.as_ptr(), dim, bind, refs: 1 };
+                let mut host_view = MockView { vtbl: view_vt.as_ptr(), buffer: &mut buffer, queries: 0 };
+                let res = wrap_child(ptr::addr_of_mut!(buffer).cast(), ChildKind::Resource, ptr::null_mut());
+                let view = wrap_child(ptr::addr_of_mut!(host_view).cast(), ChildKind::View, ptr::null_mut());
+                assert!(can_back_srv(res) && can_back_srv(view));
+                assert_eq!(host_view.queries, 0); // no address, nothing to ask
+                for w in [res, view] { (*w.cast::<D3D11ChildObj>()).placement_va = 0x10000 as *mut _; }
+                assert_eq!((can_back_srv(res), can_back_srv(view)), (expected, expected));
+                assert_eq!((host_view.queries, buffer.refs), (1, 1)); // the reference was returned
+                for w in [res, view] { (*w.cast::<D3D11ChildObj>()).placement_va = ptr::null_mut(); }
+                child_release(view);
+                child_release(res);
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_checks_agree_with_the_full_query() {
+        use windows_sys::Win32::System::Memory::{
+            VirtualAlloc, VirtualFree, VirtualProtect, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE,
+            PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
+        };
+        unsafe {
+            let p = VirtualAlloc(ptr::null(), 3 * 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            assert!(!p.is_null());
+            // Pages that nobody touched are not resident, so the full query answers.
+            assert!(readable_cpu_prefix(p, 5000) >= 5000 && writable_cpu_prefix(p, 5000) >= 5000);
+            ptr::write_bytes(p.cast::<u8>(), 1, 3 * 4096);
+            let second = p.cast::<u8>().add(4096).cast::<c_void>();
+            let mut old = 0;
+            for (protect, readable) in [
+                (PAGE_READWRITE, true), (PAGE_READONLY, true), (PAGE_NOACCESS, false), (PAGE_READWRITE | PAGE_GUARD, false),
+            ] {
+                assert_ne!(VirtualProtect(second, 4096, protect, &mut old), 0);
+                assert_eq!(readable_cpu_prefix(second, 4096) >= 4096, readable);
+                assert_eq!(writable_cpu_prefix(second, 4096) >= 4096, protect == PAGE_READWRITE);
+                assert!(readable_cpu_prefix(p, 4096) >= 4096);
+                // A range may cross into the second page only if both checks allow it.
+                if !readable { assert_eq!(readable_cpu_prefix(p, 4097), 4096); }
+                assert_eq!(resident_pages(p, 4097, 0x04), protect == PAGE_READWRITE && !crate::util::under_wine());
+                assert_ne!(VirtualProtect(second, 4096, PAGE_READWRITE, &mut old), 0);
+            }
+            assert_eq!(readable_cpu_prefix(ptr::null(), 16), 0);
+            VirtualFree(p, 0, MEM_RELEASE);
         }
     }
 
