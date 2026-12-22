@@ -9,7 +9,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 
 mod priority;
-pub(crate) use priority::{NtQueryInformationThread, NtSetInformationThread, WaitForSingleObject};
+pub(crate) use priority::{
+    on_thread_exit, NtQueryInformationThread, NtSetInformationThread, WaitForSingleObject,
+};
 
 static CHILD: AtomicBool = AtomicBool::new(false);
 const CHILD_IMAGE: &str = "UCL_ERA_CHILD";

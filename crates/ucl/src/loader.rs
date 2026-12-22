@@ -565,11 +565,13 @@ pub fn on_tls_event(reason: u32) {
             thread_event(&modules::mapped_modules(), 2);
         },
         3 => unsafe {
+            crate::hle::kernelx::process::on_thread_exit();
             crate::tls::on_thread_detach();
             if !READY.load(Ordering::Acquire) {
                 return;
             }
             thread_event(&modules::mapped_modules(), 3);
+            crate::hle::kernelx::process::on_thread_exit();
         },
         0 => {
             // DLL_PROCESS_DETACH (ExitProcess): write the report while everything is alive.
