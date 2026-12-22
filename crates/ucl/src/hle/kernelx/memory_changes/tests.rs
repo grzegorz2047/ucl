@@ -18,3 +18,16 @@ fn changes_are_told_once_they_are_done() {
     note((0..KEPT).map(|k| (a + 1000 + k, a + 1001 + k)));
     assert_eq!(after(then, a, a + 100), None, "dropped: not known");
 }
+
+/// What another thread notes is a change like any other, but not one of this thread's.
+#[test]
+fn changes_of_another_thread_are_told_apart() {
+    let a = 0xA100_0000_0000usize;
+    let then = now();
+    note([(a + 10, a + 20)]);
+    std::thread::spawn(move || note([(a, a + 50)])).join().unwrap();
+    note([(a + 20, a + 30)]);
+    assert_eq!(after_by_this_thread(then, a, a + 100), vec![(a + 10, a + 30)]);
+    assert_eq!(after_by_this_thread(now(), a, a + 100), vec![]);
+    assert!(after(then, a, a + 100).is_none_or(|c| c == vec![(a, a + 50)]));
+}

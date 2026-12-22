@@ -510,8 +510,9 @@ mod tests {
     fn reservations_do_not_replace_an_existing_image() {
         unsafe {
             // Hold the middle granule as a placeholder to stand in for the
-            // main module, then make both surrounding ranges available.
-            let mut r = Region::new(0, 3 * PHYS_PAGE).unwrap();
+            // main module, then make both surrounding ranges available. (At an address
+            // Windows gives nobody who asks for none: other tests allocate meanwhile.)
+            let mut r = Region::new(0x3000_0000_0000, 3 * PHYS_PAGE).unwrap();
             let middle = r.base + PHYS_PAGE;
             r.split(middle).unwrap();
             r.split(middle + PHYS_PAGE).unwrap();
