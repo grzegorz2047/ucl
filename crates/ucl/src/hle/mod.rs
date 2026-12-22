@@ -35,6 +35,7 @@ pub(crate) mod shared_storage;
 pub mod thread_priority;
 pub mod user;
 pub mod wasapi;
+pub mod x360_profile;
 pub mod xaudio2;
 pub mod xma2;
 pub mod xg;
