@@ -246,3 +246,79 @@ fn a_dll_with_a_broken_import_table_is_not_left_registered() {
         assert!(modules::find_mapped_by_name(&key).is_none(), "attempt {attempt}: still registered");
     }
 }
+
+#[test]
+fn apply_patches_verifies_expect_restores_protection_and_skips_invalid() {
+    use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION};
+    unsafe {
+        let size = 0x1000usize;
+        let base = VirtualAlloc(std::ptr::null(), size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as *mut u8;
+        assert!(!base.is_null());
+        std::ptr::copy_nonoverlapping([0x11u8, 0x22, 0x33, 0x44].as_ptr(), base.add(0x100), 4);
+        std::ptr::copy_nonoverlapping([0xAAu8, 0xBB, 0xCC, 0xDD].as_ptr(), base.add(0x200), 4);
+        let mut old = 0u32;
+        assert_ne!(VirtualProtect(base as *const c_void, size, PAGE_READONLY, &mut old), 0);
+
+        let patches = vec![
+            crate::config::BytePatch {
+                name: "valid".into(),
+                enabled: true,
+                module: String::new(),
+                rva: "0x100".into(),
+                expect: "11 22 33 44".into(),
+                replace: "55 66 77 88".into(),
+            },
+            crate::config::BytePatch {
+                name: "mismatch".into(),
+                enabled: true,
+                module: String::new(),
+                rva: "0x200".into(),
+                expect: "00 00 00 00".into(),
+                replace: "FF FF FF FF".into(),
+            },
+            crate::config::BytePatch {
+                name: "disabled".into(),
+                enabled: false,
+                module: String::new(),
+                rva: "0x200".into(),
+                expect: "AA BB CC DD".into(),
+                replace: "01 02 03 04".into(),
+            },
+            crate::config::BytePatch {
+                name: "wrong_module".into(),
+                enabled: true,
+                module: "other.dll".into(),
+                rva: "0x200".into(),
+                expect: "AA BB CC DD".into(),
+                replace: "01 02 03 04".into(),
+            },
+            crate::config::BytePatch {
+                name: "length_mismatch".into(),
+                enabled: true,
+                module: String::new(),
+                rva: "0x200".into(),
+                expect: "AA BB".into(),
+                replace: "01 02 03".into(),
+            },
+            crate::config::BytePatch {
+                name: "oob".into(),
+                enabled: true,
+                module: String::new(),
+                rva: "0xFFE".into(),
+                expect: "00 00 00 00".into(),
+                replace: "11 11 11 11".into(),
+            },
+        ];
+
+        let (applied, skipped) = apply_patches_to_image(base as usize, size, "main.exe", false, &patches);
+        assert_eq!((applied, skipped), (1, 3));
+        assert_eq!(std::slice::from_raw_parts(base.add(0x100), 4), &[0x55, 0x66, 0x77, 0x88]);
+        assert_eq!(std::slice::from_raw_parts(base.add(0x200), 4), &[0xAA, 0xBB, 0xCC, 0xDD]);
+
+        let mut mbi = MEMORY_BASIC_INFORMATION::default();
+        assert_ne!(VirtualQuery(base as *const c_void, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()), 0);
+        assert_eq!(mbi.Protect, PAGE_READONLY);
+
+        VirtualFree(base as *mut c_void, 0, MEM_RELEASE);
+    }
+}

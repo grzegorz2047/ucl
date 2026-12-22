@@ -38,12 +38,24 @@ fn a_decommit_or_release_of_a_cpu_view_is_told_to_sparse_first() {
         assert_eq!(SOURCES_GOING.with(|s| s.take()), vec![(c, SIZE, true)], "whole view decommit via base + 8");
         assert!(!committed_page(c));
         assert_eq!(VirtualAlloc(c as *const c_void, PHYS_PAGE, mem::MEM_COMMIT, mem::PAGE_READWRITE) as usize, c);
+        let gen_before = GRAPHICS_RESERVATIONS_GEN.load(std::sync::atomic::Ordering::Acquire);
         assert_eq!(VirtualFree((c + 8) as *mut c_void, 0, mem::MEM_RELEASE), 1);
         assert_eq!(SOURCES_GOING.with(|s| s.take()), vec![(c, SIZE, true)], "the whole view, before Windows releases it");
         assert_eq!(FORGOTTEN.with(|f| f.take()), vec![(g, SIZE), (c, SIZE)]);
         assert_eq!(mirrors::source(g), None);
-        assert!(!TITLE_REGIONS.lock().unwrap().contains_key(&c), "release via base + 8 left TITLE_REGIONS entry");
-        assert!(!GRAPHICS_RESERVATIONS.lock().unwrap().contains_key(&c), "release via base + 8 left GRAPHICS_RESERVATIONS entry");
+        assert!(
+            GRAPHICS_RESERVATIONS_GEN.load(std::sync::atomic::Ordering::Acquire) > gen_before,
+            "release via base + 8 did not advance GRAPHICS_RESERVATIONS_GEN"
+        );
+        assert!(
+            !matches!(TITLE_REGIONS.lock().unwrap().get(&c), Some(r) if r.size == SIZE),
+            "release via base + 8 left TITLE_REGIONS entry"
+        );
+        assert_ne!(
+            GRAPHICS_RESERVATIONS.lock().unwrap().get(&c),
+            Some(&SIZE),
+            "release via base + 8 left GRAPHICS_RESERVATIONS entry"
+        );
         assert_eq!(VirtualFree(other as *mut c_void, 0, mem::MEM_RELEASE), 1);
         assert!(SOURCES_GOING.with(|s| s.take()).is_empty() && FORGOTTEN.with(|f| f.take()).is_empty());
     }

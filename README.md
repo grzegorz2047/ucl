@@ -1,6 +1,6 @@
 # UCL
 
-UCL is an experimental compatibility layer for Xbox Series X|S GDK titles. It runs x64 game code on the host CPU and translates console GPU programs for Direct3D 12. Compatibility varies by title.
+UCL is an experimental compatibility layer for Xbox one, Xbox Series X|S GDK titles. It runs x64 game code on the host CPU and translates console GPU programs for Direct3D 11, 12. Compatibility varies by title.
 
 ## Run a title on your PC
 

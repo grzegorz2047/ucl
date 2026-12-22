@@ -108,8 +108,11 @@ unsafe fn call_title_filter(f: usize, info: *const EXCEPTION_POINTERS) -> i32 {
 
 // Keep normal VEH and frame-based SEH precedence. Only here, after both have
 // declined, can a successful title recovery prevent a permanent crash report.
+// `pending` counts the exceptions nobody recovered. A page fault the title handles
+// is part of its normal run, so it must not make a benchmark look crashed.
 unsafe fn dispatch_unhandled(
-    info: *const EXCEPTION_POINTERS, filter: &AtomicUsize, in_guest: impl FnOnce(usize, usize) -> bool, report: impl FnOnce(),
+    info: *const EXCEPTION_POINTERS, filter: &AtomicUsize, in_guest: impl FnOnce(usize, usize) -> bool, pending: &AtomicUsize,
+    report: impl FnOnce(),
 ) -> i32 {
     use windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_CONTINUE_EXECUTION;
     let f = filter.load(Ordering::Acquire);
@@ -125,17 +128,25 @@ unsafe fn dispatch_unhandled(
                 crate::xlog_info!("ERA: title filter returned {result} for {addr:#x}");
             }
             if result != EXCEPTION_CONTINUE_EXECUTION {
+                pending.fetch_add(1, Ordering::AcqRel);
                 report();
             }
             return result;
         }
     }
+    // The title's filter and our crash diagnostics may run for longer than the
+    // remaining benchmark interval. Do not let the timer terminate either.
+    pending.fetch_add(1, Ordering::AcqRel);
     report();
-    call_title_filter(filter.load(Ordering::Acquire), info)
+    let disposition = call_title_filter(filter.load(Ordering::Acquire), info);
+    if disposition == EXCEPTION_CONTINUE_EXECUTION {
+        pending.fetch_sub(1, Ordering::AcqRel);
+    }
+    disposition
 }
 
 unsafe extern "system" fn unhandled_filter(info: *const EXCEPTION_POINTERS) -> i32 {
-    dispatch_unhandled(info, &TITLE_FILTER, crate::hle::kernelx::era32::guest_range, || report_unhandled(info))
+    dispatch_unhandled(info, &TITLE_FILTER, crate::hle::kernelx::era32::guest_range, &UNHANDLED, || report_unhandled(info))
 }
 
 unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
@@ -220,12 +231,42 @@ unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
 
 static ORIG_NT_TERMINATE: AtomicUsize = AtomicUsize::new(0);
 static ENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static FAILED_EXIT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+static UNHANDLED: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn crash_in_progress() -> bool {
+    FAILED_EXIT.load(Ordering::Acquire) != 0 || UNHANDLED.load(Ordering::Acquire) != 0
+}
+
+fn remember_failed_exit(slot: &std::sync::atomic::AtomicI32, h: isize, status: i32) {
+    if (h == 0 || h == -1) && status != 0 {
+        let _ = slot.compare_exchange(0, status, Ordering::Release, Ordering::Relaxed);
+    }
+}
+
+#[cfg(all(test, feature = "t-core-host"))]
+#[test]
+fn bench_summary_first_self_failure_survives_other_exits() {
+    let slot = std::sync::atomic::AtomicI32::new(0);
+    remember_failed_exit(&slot, 42, -1);
+    remember_failed_exit(&slot, -1, 0);
+    assert_eq!(slot.load(Ordering::Acquire), 0);
+    remember_failed_exit(&slot, 0, 0xc0000005_u32 as i32);
+    remember_failed_exit(&slot, -1, 3);
+    remember_failed_exit(&slot, 0, 0);
+    assert_eq!(slot.load(Ordering::Acquire) as u32, 0xc0000005);
+    let other = std::sync::atomic::AtomicI32::new(0);
+    remember_failed_exit(&other, -1, 3);
+    assert_eq!(other.load(Ordering::Acquire), 3);
+}
 
 /// ntdll!NtTerminateProcess: the process ending (ExitProcess, abort()'s _exit(3),
 /// TerminateProcess of itself) is logged once – status, the calls that led there and, when the
 /// status is not 0, every other thread – and the log written out. abort() leaves no other
 /// trace: the buffered log lines went with the process.
 unsafe extern "system" fn hk_nt_terminate_process(h: isize, status: i32) -> i32 {
+    // Other threads may keep presenting while diagnostics wait or dump threads.
+    remember_failed_exit(&FAILED_EXIT, h, status);
     if h == 0 || h == -1 {
         // (a title that ends itself because its device is gone)
         crate::hle::d3d12x::gpu_history::wait_for_report();

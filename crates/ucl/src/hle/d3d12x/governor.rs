@@ -11,6 +11,9 @@
 //! floor (Wine's GlobalMemoryStatusEx stops at 1 GiB). RADV refreshes it once a second and a
 //! refresh walks the whole pool, so it is never asked on a title thread.
 
+mod page_tables;
+pub(super) use page_tables::upload_level;
+
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::OnceLock;
 
@@ -28,7 +31,7 @@ pub enum Level {
 impl Level {
     const ALL: [Level; 4] = [Level::Green, Level::Soft, Level::Hard, Level::Critical];
 
-    fn name(self) -> &'static str {
+    pub(super) fn name(self) -> &'static str {
         ["green", "soft", "hard", "critical"][self as usize]
     }
 
@@ -195,6 +198,11 @@ pub fn level() -> Level {
     Level::ALL[LEVEL.load(Ordering::Relaxed) as usize & 3]
 }
 
+/// Whether the direct-memory governor is actively enforcing pressure levels (false when off or observe-only).
+pub(in crate::hle::d3d12x) fn is_acting() -> bool {
+    ACTING.load(Ordering::Relaxed)
+}
+
 /// Whether the level watched is soft or above, acted on or not: for work that only measures
 /// and can wait (it is not when nothing watches).
 pub fn short_of_memory() -> bool {
@@ -229,13 +237,13 @@ pub(super) fn start(device: &ID3D12Device, adapter: &str) {
             thresholds[0], thresholds[1], thresholds[2],
             if crate::alloc_guard::ballast_held() { ballast_mb } else { 0 }
         );
-        if let Err(e) = std::thread::Builder::new().name("ucl-dmem-governor".into()).spawn(move || run(luid, thresholds)) {
+        if let Err(e) = std::thread::Builder::new().name("ucl-dmem-governor".into()).spawn(move || run(luid, thresholds, ps5, mode)) {
             crate::xlog_warn!("D3D12.X: dmem governor: no thread ({e})");
         }
     });
 }
 
-fn run(luid: windows::Win32::Foundation::LUID, thresholds: [u32; 3]) {
+fn run(luid: windows::Win32::Foundation::LUID, thresholds: [u32; 3], ps5: bool, mode: Mode) {
     use windows::Win32::Graphics::Dxgi::*;
     let adapter = unsafe { CreateDXGIFactory1::<IDXGIFactory4>().and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter3>(luid)) };
     let adapter = match adapter {
@@ -252,6 +260,7 @@ fn run(luid: windows::Win32::Foundation::LUID, thresholds: [u32; 3]) {
         adapter.QueryVideoMemoryInfo(0, group, &mut i).ok().map(|_| Segment { usage: i.CurrentUsage, budget: i.Budget })
     };
     let t0 = std::time::Instant::now();
+    let mut page_tables = page_tables::Probe::new(ps5, mode);
     let mut tracker = Tracker::new(thresholds);
     let mut time_in = [0u64; 4];
     let (mut last_ms, mut line_ms, mut min_free, mut failed) = (0u64, 0u64, u32::MAX, 0u64);
@@ -265,6 +274,7 @@ fn run(luid: windows::Win32::Foundation::LUID, thresholds: [u32; 3]) {
         let now = t0.elapsed().as_millis() as u64;
         time_in[tracker.level as usize] += now - last_ms;
         last_ms = now;
+        page_tables.poll(now);
         let (Some(local), Some(non_local)) = (query(DXGI_MEMORY_SEGMENT_GROUP_LOCAL), query(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL)) else {
             // (no sample: the level stays where it is)
             failed += 1;
@@ -293,6 +303,9 @@ fn run(luid: windows::Win32::Foundation::LUID, thresholds: [u32; 3]) {
                 local.usage >> 20, local.budget >> 20, non_local.usage >> 20, non_local.budget >> 20
             );
             if to > was { crate::xlog_warn!("{line}") } else { crate::xlog_info!("{line}") }
+        }
+        if tracker.level != Level::Green {
+            super::memory_report::va_sweep::maybe_run_pressure_sweep(tracker.level, free);
         }
         if i == 0 {
             // (the first sample starts the minute's trend; the first line comes 5 s later)

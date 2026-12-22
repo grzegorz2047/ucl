@@ -105,8 +105,8 @@ pub use system::{
     RegisterAppStateChangeNotification, SetThreadAffinityMask, SetThreadGroupAffinity,
     SetThreadName, SetThreadPriority, SetThreadpoolAffinityMask, SetUnhandledExceptionFilter, Sleep,
     SystemOsVersionInfo, UnregisterAppConstrainedChangeNotification,
-    UnregisterAppStateChangeNotification, fine_timer, fit_affinity_mask, host_os_version,
-    set_command_line,
+    UnregisterAppStateChangeNotification, append_command_line_args, fine_timer, fit_affinity_mask,
+    host_os_version, set_command_line,
 };
 
 pub fn exports() -> Vec<(&'static str, usize)> {

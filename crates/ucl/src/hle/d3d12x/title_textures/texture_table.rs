@@ -126,6 +126,10 @@ pub(super) const SRC_COARSE_SHIFT: usize = 21;
 /// becomes used or unused
 pub(super) static COARSE_GEN: AtomicU64 = AtomicU64::new(0);
 
+/// goes up whenever the exact CPU-backed, non-GPU-written texture source span set may change
+/// (used by opt-in R4 write-watch claim telemetry).
+pub(super) static EXACT_TEX_GEN: AtomicU64 = AtomicU64::new(0);
+
 /// the piece (1 MiB) of an address, for `Table::src_pieces`
 const SRC_PIECE_SHIFT: usize = 20;
 
@@ -205,6 +209,7 @@ impl Table {
                 COARSE_GEN.fetch_add(1, Ordering::Release);
             }
         }
+        EXACT_TEX_GEN.fetch_add(1, Ordering::Release);
     }
 
     pub(super) fn unlink_src(&mut self, res: usize, src: usize, size: usize, view_window: bool) {
@@ -232,6 +237,20 @@ impl Table {
                 COARSE_GEN.fetch_add(1, Ordering::Release);
             }
         }
+        EXACT_TEX_GEN.fetch_add(1, Ordering::Release);
+    }
+
+    /// Sorted, disjoint 4 KiB-aligned exact `[start, end)` CPU source spans of all active
+    /// non-paged, non-view, CPU-backed, non-GPU-written textures (used by opt-in R4 claim telemetry).
+    pub(super) fn exact_cpu_spans(&self) -> Vec<(usize, usize)> {
+        let mut spans: Vec<(usize, usize)> = self
+            .by_res
+            .values()
+            .filter(|e| e.cpu_backed && !e.gpu_written && !e.paged && !e.in_view)
+            .filter_map(|e| watched_texture_span(e.src, e.tex.size()))
+            .collect();
+        spans.sort_unstable();
+        merge_touching_spans(spans)
     }
 
     /// All 2 MiB GPU-view block indices relying on `mirrors` write-watching (`view_coarse` and
@@ -663,6 +682,7 @@ impl Table {
                 if e.cpu_backed && e.gpu_written {
                     e.gpu_written = false;
                     e.pending = true;
+                    EXACT_TEX_GEN.fetch_add(1, Ordering::Release);
                 }
                 if e.unmapped {
                     e.unmapped = false;

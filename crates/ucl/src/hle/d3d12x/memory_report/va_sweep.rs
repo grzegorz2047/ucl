@@ -851,6 +851,156 @@ pub(in crate::hle::d3d12x) fn maybe_run_growth_sweep(
     true
 }
 
+/// Minimum interval between repeated attribution sweeps at the same (or lower) pressure level.
+pub(crate) const PRESSURE_SWEEP_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(30);
+/// Minimum interval before an upward pressure escalation (`Soft -> Hard -> Critical`) triggers early.
+pub(crate) const PRESSURE_ESCALATION_MIN_GAP: std::time::Duration = std::time::Duration::from_secs(5);
+/// Maximum automatic pressure-triggered attribution sweeps per process lifetime.
+pub(crate) const MAX_PRESSURE_SWEEPS: u32 = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PressureSweepDecision {
+    pub(crate) sweep_index: u32,
+    pub(crate) level: super::super::governor::Level,
+    pub(crate) free_mb: u32,
+}
+
+impl PressureSweepDecision {
+    pub(crate) fn tag(self) -> String {
+        format!("dmem-{}#{} {}MB-free", self.level.name(), self.sweep_index, self.free_mb)
+    }
+}
+
+/// Clock-injectable pressure attribution trigger:
+/// - No-op while at `Level::Green` or once `MAX_PRESSURE_SWEEPS` have fired.
+/// - Fires immediately on the first non-`Green` sample.
+/// - Fires on upward escalation past `highest_swept_level` once `PRESSURE_ESCALATION_MIN_GAP` passed.
+/// - Suppresses flap oscillations (`Hard -> Green -> Hard`) and steady pressure until
+///   `PRESSURE_SWEEP_COOLDOWN` has elapsed.
+#[derive(Debug)]
+pub(crate) struct PressureSweepTrigger {
+    last_sweep_at: Option<std::time::Instant>,
+    highest_swept_level: super::super::governor::Level,
+    sweeps: u32,
+}
+
+impl Default for PressureSweepTrigger {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PressureSweepTrigger {
+    pub(crate) const fn new() -> Self {
+        Self {
+            last_sweep_at: None,
+            highest_swept_level: super::super::governor::Level::Green,
+            sweeps: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn exhausted(&self) -> bool {
+        self.sweeps >= MAX_PRESSURE_SWEEPS
+    }
+
+    pub(crate) fn observe(
+        &mut self,
+        now: std::time::Instant,
+        level: super::super::governor::Level,
+        free_mb: u32,
+    ) -> Option<PressureSweepDecision> {
+        if level == super::super::governor::Level::Green || self.exhausted() {
+            return None;
+        }
+        let escalated = level > self.highest_swept_level;
+        if let Some(prev) = self.last_sweep_at {
+            let elapsed = now.saturating_duration_since(prev);
+            let min_gap = if escalated {
+                PRESSURE_ESCALATION_MIN_GAP
+            } else {
+                PRESSURE_SWEEP_COOLDOWN
+            };
+            if elapsed < min_gap {
+                return None;
+            }
+        }
+        self.sweeps = self.sweeps.saturating_add(1);
+        self.last_sweep_at = Some(now);
+        if level > self.highest_swept_level {
+            self.highest_swept_level = level;
+        }
+        Some(PressureSweepDecision {
+            sweep_index: self.sweeps,
+            level,
+            free_mb,
+        })
+    }
+}
+
+static PRESSURE_SWEEP_EXHAUSTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static PRESSURE_SWEEP_IN_FLIGHT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static PRESSURE_MONITOR: std::sync::Mutex<PressureSweepTrigger> =
+    std::sync::Mutex::new(PressureSweepTrigger::new());
+
+/// Called strictly from the `ucl-dmem-governor` background thread. Zero work when `Green`,
+/// when `UCL_ACTIVITY` or `UCL_OTHER_MEM_SWEEP` is disabled, while another sweep is in flight,
+/// or once `MAX_PRESSURE_SWEEPS` have fired. Captures strictly outside `PRESSURE_MONITOR`.
+pub(in crate::hle::d3d12x) fn maybe_run_pressure_sweep(
+    level: super::super::governor::Level,
+    free_mb: u32,
+) -> bool {
+    if level == super::super::governor::Level::Green
+        || !other_mem_sweep_enabled()
+        || !super::enabled()
+        || PRESSURE_SWEEP_EXHAUSTED.load(std::sync::atomic::Ordering::Acquire)
+    {
+        return false;
+    }
+    if PRESSURE_SWEEP_IN_FLIGHT
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return false;
+    }
+    struct InFlightGuard;
+    impl Drop for InFlightGuard {
+        fn drop(&mut self) {
+            PRESSURE_SWEEP_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+    let _in_flight = InFlightGuard;
+    let now = std::time::Instant::now();
+    let (decision, exhausted) = match PRESSURE_MONITOR.try_lock() {
+        Ok(mut m) => (m.observe(now, level, free_mb), m.exhausted()),
+        Err(std::sync::TryLockError::Poisoned(e)) => {
+            let mut m = e.into_inner();
+            (m.observe(now, level, free_mb), m.exhausted())
+        }
+        Err(std::sync::TryLockError::WouldBlock) => return false,
+    };
+    if exhausted {
+        PRESSURE_SWEEP_EXHAUSTED.store(true, std::sync::atomic::Ordering::Release);
+    }
+    let Some(decision) = decision else {
+        return false;
+    };
+    let sweep = capture();
+    let tag = decision.tag();
+    crate::hle::kernelx::log_physical_frees();
+    for line in sweep.format_lines(&tag) {
+        crate::xlog_info!("{line}");
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     #![cfg(feature = "t-d3d12x-vram")]
@@ -1036,5 +1186,75 @@ mod tests {
             "{}",
             lines[0]
         );
+    }
+
+    #[test]
+    fn pressure_sweep_noop_when_green_or_disabled() {
+        use super::super::super::governor::Level;
+        let mut trig = PressureSweepTrigger::new();
+        let t0 = Instant::now();
+        assert_eq!(trig.observe(t0, Level::Green, 4096), None);
+        assert_eq!(trig.observe(t0 + Duration::from_secs(60), Level::Green, 1200), None);
+        assert!(!trig.exhausted());
+
+        assert!(!maybe_run_pressure_sweep(Level::Green, 4096));
+        let _off = set_other_mem_sweep_enabled_for_test(false);
+        assert!(!maybe_run_pressure_sweep(Level::Hard, 500));
+        drop(_off);
+        if !super::super::enabled() {
+            assert!(!maybe_run_pressure_sweep(Level::Critical, 200));
+        }
+    }
+
+    #[test]
+    fn pressure_sweep_hysteresis_cooldown_escalation_and_cap() {
+        use super::super::super::governor::Level;
+        let mut trig = PressureSweepTrigger::new();
+        let t0 = Instant::now();
+
+        // First non-Green fires immediately.
+        let d1 = trig.observe(t0, Level::Soft, 888).expect("initial Soft sweep");
+        assert_eq!(d1.sweep_index, 1);
+        assert_eq!(d1.level, Level::Soft);
+        assert_eq!(d1.free_mb, 888);
+
+        // Rapid escalation within 5 s is suppressed.
+        assert_eq!(trig.observe(t0 + Duration::from_secs(4), Level::Hard, 590), None);
+        // Same level within 30 s is suppressed.
+        assert_eq!(trig.observe(t0 + Duration::from_secs(10), Level::Soft, 850), None);
+
+        // Escalation after >= 5 s fires sweep #2.
+        let d2 = trig.observe(t0 + Duration::from_secs(5), Level::Hard, 590).expect("escalated Hard sweep");
+        assert_eq!(d2.sweep_index, 2);
+        assert_eq!(d2.level, Level::Hard);
+
+        // Hard -> Green -> Hard flap within 30 s is suppressed.
+        assert_eq!(trig.observe(t0 + Duration::from_secs(15), Level::Green, 1000), None);
+        assert_eq!(trig.observe(t0 + Duration::from_secs(34), Level::Hard, 580), None);
+
+        // Escalation to Critical after >= 5 s from Hard sweep fires sweep #3.
+        let d3 = trig.observe(t0 + Duration::from_secs(10), Level::Critical, 289).expect("escalated Critical sweep");
+        assert_eq!(d3.sweep_index, 3);
+        assert_eq!(d3.level, Level::Critical);
+
+        // Steady Critical before 30 s cooldown is suppressed, after 30 s fires sweep #4 (cap).
+        assert_eq!(trig.observe(t0 + Duration::from_secs(39), Level::Critical, 200), None);
+        let d4 = trig.observe(t0 + Duration::from_secs(40), Level::Critical, 174).expect("final capped sweep");
+        assert_eq!(d4.sweep_index, 4);
+        assert!(trig.exhausted());
+
+        // Permanently suppressed after MAX_PRESSURE_SWEEPS (4).
+        assert_eq!(trig.observe(t0 + Duration::from_secs(600), Level::Critical, 50), None);
+    }
+
+    #[test]
+    fn pressure_sweep_tag_format() {
+        use super::super::super::governor::Level;
+        let d1 = PressureSweepDecision { sweep_index: 1, level: Level::Soft, free_mb: 888 };
+        let d2 = PressureSweepDecision { sweep_index: 2, level: Level::Hard, free_mb: 590 };
+        let d3 = PressureSweepDecision { sweep_index: 3, level: Level::Critical, free_mb: 289 };
+        assert_eq!(d1.tag(), "dmem-soft#1 888MB-free");
+        assert_eq!(d2.tag(), "dmem-hard#2 590MB-free");
+        assert_eq!(d3.tag(), "dmem-critical#3 289MB-free");
     }
 }

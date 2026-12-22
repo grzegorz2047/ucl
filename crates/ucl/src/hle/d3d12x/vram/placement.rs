@@ -76,16 +76,47 @@ pub(super) unsafe fn reservable(dev: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) 
 /// physical or committed pages are mapped directly at `va`, keep `va` unaliased (matching
 /// `title_textures::mirror_source`).
 pub(in crate::hle::d3d12x) fn canonical_va(va: usize) -> usize {
+    canonical_va_if(va, |_| true).unwrap_or(va)
+}
+
+/// Only used for demoting duplicate tiles. The original address and the mirror
+/// source are the only possible results of canonical_va. If neither is sparse,
+/// demote_texture_tiles would return before taking STATE in either case.
+pub(in crate::hle::d3d12x) fn canonical_va_for_demote(va: usize) -> Option<usize> {
+    canonical_va_if(va, super::super::sparse::may_demote_at)
+}
+
+fn canonical_va_if(va: usize, eligible: impl Fn(usize) -> bool) -> Option<usize> {
     let _pages = part(Part::Pages);
     use super::super::barrier_stats::page_gap::{timed, Op};
-    let Some(src) = timed(Op::Mirror, || crate::hle::kernelx::mirrors::source(va)) else { return va };
-    if timed(Op::Physical, || crate::hle::kernelx::physical_page_at(va)) {
-        return va;
+    resolve_placement_va(
+        va,
+        eligible,
+        || timed(Op::Mirror, || crate::hle::kernelx::mirrors::source(va)),
+        || timed(Op::Physical, || crate::hle::kernelx::physical_page_at(va)),
+        || {
+            let (ok, committed) = timed(Op::Region, || super::super::page_commit::query(va));
+            ok && committed
+        },
+    )
+}
+
+/// Apply eligibility to the winning address. Never substitute an eligible
+/// address for a different one that won the physical/committed override.
+pub(super) fn resolve_placement_va(
+    va: usize,
+    eligible: impl Fn(usize) -> bool,
+    mirror: impl FnOnce() -> Option<usize>,
+    physical: impl FnOnce() -> bool,
+    committed: impl FnOnce() -> bool,
+) -> Option<usize> {
+    let Some(src) = mirror() else { return eligible(va).then_some(va) };
+    let direct = eligible(va);
+    let source = eligible(src);
+    if !direct && !source {
+        return None;
     }
-    use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT};
-    let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-    let mapped = timed(Op::Region, || unsafe { VirtualQuery(va as *const c_void, &mut m, std::mem::size_of_val(&m)) }) != 0 && m.State == MEM_COMMIT;
-    if mapped { va } else { src }
+    if physical() || committed() { direct.then_some(va) } else { source.then_some(src) }
 }
 
 /// Log the first 20 sampled-texture fallbacks per fallback subreason under `UCL_ACTIVITY=1`.
@@ -1204,8 +1235,9 @@ pub(in crate::hle::d3d12x) unsafe fn place_pages_with_reason(
     let res = place_on_pages_reason(dev, this, va, &clean_desc, state, clear, console_bytes, false, lazy, riid, ppv);
     if let (Ok(hr), Some(bytes)) = (res, console_bytes) {
         if hr >= 0 && super::super::sparse::may_demote(bytes as usize) {
-            let va = canonical_va(va);
-            within(Part::Sparse, || super::super::sparse::demote_texture_tiles(va, bytes as usize));
+            if let Some(va) = canonical_va_for_demote(va) {
+                within(Part::Sparse, || super::super::sparse::demote_texture_tiles(va, bytes as usize));
+            }
         }
     }
     res

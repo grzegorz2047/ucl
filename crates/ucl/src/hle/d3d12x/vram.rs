@@ -242,7 +242,7 @@ mod placement;
 use placement::*;
 pub use placement::{place_pages, place};
 pub(super) use placement::{
-    owned_pages, canonical_va, unmap_superseded, unmap_superseded_target, RemapOutcome,
+    owned_pages, canonical_va, canonical_va_for_demote, unmap_superseded, unmap_superseded_target, RemapOutcome,
     remap_if_unmapped, remap_if_unmapped_with_ranges, place_pages_with_reason,
     place_in_existing_arena, bind_overlapping_lazy_sampled_for_resource,
 };

@@ -1,6 +1,52 @@
 #![cfg(feature = "t-d3d12x-sparse")]
 use super::*;
 
+#[test]
+fn texture_page_cost_folds_exclusive_children_into_pages_only_once() {
+    let zero = [[0; 2]; PARTS.len()];
+    let mut now = zero;
+    now[Part::Rest as usize] = [1, 1_000_000];
+    now[Part::Pages as usize] = [3, 2_000_000];
+    now[Part::PageMirror as usize] = [3, 4_000_000];
+    now[Part::PagePhysical as usize] = [2, 8_000_000];
+    now[Part::PageRegion as usize] = [2, 16_000_000];
+    now[Part::PageTouched as usize] = [1, 32_000_000];
+    assert_eq!(page_line(&now, &zero), "calls=3 ns=62000000 other=2000000 mirror=3/4000000 physical=2/8000000 region=2/16000000 touched=1/32000000");
+    let (n, ms, line) = parts_line(&now, &zero).unwrap();
+    assert_eq!((n, ms), (1, 63.0));
+    assert_eq!(line, "pages looked up 62.0 (3), rest 1.0 (1)");
+    assert_eq!(page_ns(&zero, &now), 0);
+}
+
+#[test]
+fn texture_page_cost_distinguishes_workers_nested_disabled_and_unrelated_lookups() {
+    use crate::hle::d3d12x::barrier_stats::page_gap::Op;
+    let run = |w: Whole| {
+        let before = MINE.get();
+        {
+            let _w = whole(w);
+            drop(page_if(Op::Physical, true));
+            let _p = part(Part::Pages);
+            drop(page_if(Op::Region, false));
+            {
+                let _m = page_if(Op::Mirror, true);
+                drop(page_if(Op::Touched, true));
+            }
+            drop(page_if(Op::Touched, true));
+        }
+        let now = MINE.get();
+        for kind in [Whole::Place, Whole::Submit] {
+            let count = |p: Part| now[kind as usize][p as usize][0] - before[kind as usize][p as usize][0];
+            let expected = u64::from(kind == w);
+            assert_eq!([count(Part::Pages), count(Part::PageMirror), count(Part::PageTouched)], [expected; 3]);
+            assert_eq!([count(Part::PagePhysical), count(Part::PageRegion)], [0; 2]);
+        }
+    };
+    let worker = std::thread::spawn(move || run(Whole::Place));
+    run(Whole::Submit);
+    worker.join().unwrap();
+}
+
 fn ms(n: u64) {
     std::thread::sleep(Duration::from_millis(n));
 }

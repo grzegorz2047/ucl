@@ -258,7 +258,9 @@ pub(super) use submission::{
 mod kickoff;
 use kickoff::*;
 pub use kickoff::kickoff_x;
-pub(super) use kickoff::{defer_retained, record_deferred, reset_stand_in, wait32_x, wait64_x};
+pub(super) use kickoff::{defer_retained, in_deferred_native_reset, record_deferred, reset_stand_in, wait32_x, wait64_x};
+#[cfg(all(test, feature = "t-d3d12x-bind-pso"))]
+pub(super) use kickoff::reset_deferred_segment;
 
 mod memory_ops;
 use memory_ops::*;

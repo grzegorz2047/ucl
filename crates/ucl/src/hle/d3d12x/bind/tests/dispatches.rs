@@ -97,6 +97,86 @@ fn a_dispatch_x_with_thread_dimensions_is_captured_with_its_groups() {
 }
 
 #[test]
+fn deferred_reset_virtual_null_keeps_the_split_resolution_only_on_the_resetting_segment() {
+    #[repr(C)]
+    struct List {
+        vt: *const usize,
+        other: *mut c_void,
+        native: AtomicUsize,
+    }
+
+    unsafe extern "system" fn native_set(this: *mut c_void, pso: *mut c_void) {
+        (*(this as *const List)).native.store(pso as usize, Ordering::Relaxed);
+    }
+
+    // Mirror vkd3d: Reset re-enters the adopted SetPipelineState slot, including for NULL.
+    unsafe extern "system" fn native_reset(this: *mut c_void, _: usize, initial: usize) -> i32 {
+        let list = &*(this as *const List);
+        let set: unsafe extern "system" fn(*mut c_void, *mut c_void) = std::mem::transmute(*list.vt.add(25));
+        set(this, initial as *mut c_void);
+        set(list.other, std::ptr::null_mut());
+        0
+    }
+
+    let mut orig = [0usize; 64];
+    orig[10] = native_reset as usize;
+    orig[25] = native_set as usize;
+    let mut ext = [0usize; 65];
+    ext[0] = orig.as_ptr() as usize;
+    ext[1..].copy_from_slice(&orig);
+    ext[1 + 25] = set_pipeline_state as usize;
+    let vt = unsafe { ext.as_ptr().add(1) };
+    let _class = real::test_adopted_command_list_class(orig.as_ptr() as usize, vt as usize);
+    let source = List { vt, other: std::ptr::null_mut(), native: AtomicUsize::new(1) };
+    let src = &source as *const List as *mut c_void;
+    let segment = List { vt, other: src, native: AtomicUsize::new(1) };
+    let seg = &segment as *const List as *mut c_void;
+
+    let standin = 0x7128_6101usize;
+    let pso_vt = [0usize, resolution_add_ref as usize, resolution_release as usize];
+    let mut built = ResolutionPso { vtable: pso_vt.as_ptr(), refs: AtomicUsize::new(1) };
+    let raw = &mut built as *mut ResolutionPso as usize;
+    pso_async::submit_lazy(standin, true, Box::new(move || raw), 0);
+    for list in [src, seg] {
+        unsafe { list_x::on_create(list, 0, standin, D3D12_COMMAND_LIST_TYPE_DIRECT) };
+    }
+    reset(src, 0, standin);
+    seed_reset_state_for_test(src, 0, standin, Vec::new());
+    install_prepared_split(prepare_split(src, seg, 0));
+    let identity = with(seg, |s| s.resolution.as_ref().unwrap().identity_for_test());
+    let saved = reset_state_for_test(seg);
+    set_pc_bound_pso_if_present(seg, raw);
+    let epoch = real::native_pso_bind_epoch(seg);
+    assert_eq!(unsafe { list_x::reset_deferred_segment(seg, 0) }, 0);
+
+    assert_eq!(segment.native.load(Ordering::Relaxed), 0);
+    assert_ne!(real::native_pso_bind_epoch(seg), epoch);
+    assert_eq!(with(seg, |s| s.pc_bound_pso), 0);
+    assert_eq!(reset_state_for_test(seg), saved);
+    assert_eq!(list_x::bound_pipeline_for_test(seg as usize), standin);
+    let resolution = with(seg, |s| s.resolution.clone()).unwrap();
+    assert_eq!(resolution.identity_for_test(), identity);
+    assert_eq!(resolve_pipeline(seg as usize, bound_pso(seg), Some(resolution)), Some(raw));
+    assert_eq!(list_x::native_generation_count_for_test(seg as usize), 1);
+
+    // A different list on the same thread, and an explicit NULL after Reset, both clear.
+    assert_eq!(source.native.load(Ordering::Relaxed), 0);
+    assert_eq!(bound_pso(src), 0);
+    assert!(with(src, |s| s.resolution.is_none()));
+    unsafe { set_pipeline_state(seg, std::ptr::null_mut()) };
+    assert_eq!(bound_pso(seg), 0);
+    assert!(with(seg, |s| s.resolution.is_none()));
+    assert_eq!(list_x::bound_pipeline_for_test(seg as usize), 0);
+
+    for list in [src, seg] {
+        forget(list);
+        list_x::on_release(list as usize);
+    }
+    assert_eq!(pso_async::released(standin), raw);
+    assert_eq!(unsafe { resolution_release(raw as *mut c_void) }, 0);
+}
+
+#[test]
 fn title_pipeline_binds_use_one_retained_identity_and_fail_closed() {
     let _stop_abi = STOP_ABI_TEST.lock().unwrap_or_else(|e| e.into_inner());
     let mut orig_vt = [0usize; 64];

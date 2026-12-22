@@ -3570,8 +3570,11 @@ fn shared_heap_fallback_without_own_pages_fills_full_cpu_heap_with_nulls() {
         out: *mut *mut c_void,
     ) -> windows::core::HRESULT {
         let d = &*desc;
-        // Fail `cpu_pages::make_chunk` so `own_pages()` returns false; succeed for the title's 2*N heap.
-        if d.NumDescriptors == cpu_pages::TEST_CHUNK_DESCRIPTORS {
+        // Fail both full-chunk and 1-page emergency `cpu_pages::make_chunk` attempts so `own_pages()`
+        // returns false; succeed for the title's 2*N heap.
+        if d.NumDescriptors == cpu_pages::TEST_CHUNK_DESCRIPTORS
+            || d.NumDescriptors == cpu_pages::TEST_PAGE_DESCRIPTORS
+        {
             *out = std::ptr::null_mut();
             return windows::Win32::Foundation::E_OUTOFMEMORY;
         }

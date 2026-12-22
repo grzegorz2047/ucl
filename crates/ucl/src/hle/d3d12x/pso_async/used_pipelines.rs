@@ -196,10 +196,20 @@ pub(super) fn set_force_preload_headroom_off(off: bool) {
     FORCE_PRELOAD_HEADROOM_OFF.store(off, Ordering::SeqCst);
 }
 
+/// Whether the direct-memory governor permits speculative PSO preload / build-ahead work.
+/// Pauses speculative compiles at `Soft` and above so driver shader allocations and worker
+/// stacks yield direct memory before reaching `Hard`/`Critical`.
+pub(super) fn dmem_allows_speculative_pso(level: super::super::governor::Level) -> bool {
+    level < super::super::governor::Level::Soft
+}
+
 /// Whether live host RAM and commit headroom allow background ranked PSO preloads to continue.
 pub(super) fn preload_memory_headroom_ok() -> bool {
     #[cfg(test)]
     if FORCE_PRELOAD_HEADROOM_OFF.load(Ordering::SeqCst) {
+        return false;
+    }
+    if !dmem_allows_speculative_pso(super::super::governor::level()) {
         return false;
     }
     let pressure_evicting = super::pressure_evicting_active();
@@ -238,6 +248,9 @@ pub(super) fn preload_memory_headroom_ok() -> bool {
 
 /// Whether live host RAM and system commit headroom allow speculative `UCL_PSO_AHEAD` backlog builds.
 pub(super) fn ahead_phys_headroom_ok() -> bool {
+    if !dmem_allows_speculative_pso(super::super::governor::level()) {
+        return false;
+    }
     let pressure_evicting = super::pressure_evicting_active();
     if pressure_evicting {
         return false;

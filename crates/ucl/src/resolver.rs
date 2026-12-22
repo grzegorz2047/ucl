@@ -158,6 +158,11 @@ fn resolve_hle_for_mode(m: &HleModule, key: &str, what: &ImportName, era: bool) 
             return Some((a, Source::System(c.to_string())));
         }
     }
+    if let Some(name) = hle_name_for(m, key, what) {
+        if let Some(&a) = m.fallback_exports.get(name) {
+            return Some((a, Source::Hle(m.name.to_string())));
+        }
+    }
     None
 }
 

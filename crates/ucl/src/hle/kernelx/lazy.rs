@@ -17,13 +17,15 @@
 //! (and unmarked) as a whole: whoever commits or decommits a part of one commits it first
 //! (`ensure`) or unmarks it (`unmark_sparse`).
 //!
-//! Fail-fast: a lazy page the title or UCL is about to use that cannot be committed (out of
-//! memory – on the PS5 its direct memory), even after freeing UCL's ballast (`alloc_guard`),
+//! Fail-fast: a lazy page the title or UCL is about to use that cannot be committed,
+//! even after the attempt to free UCL's ballast (`alloc_guard`),
 //! ends the process with a log line. The memory it stands for was promised to the title when it
 //! committed it; going on would hand it a page that faults where it expects zeros, or silently
 //! drop a write. On the PS5 going on is worse: Wine's commit fails there only after it has
 //! booked the page as committed, so the page looks writable and every write to it faults again,
 //! forever (a DirectStorage copy spun so, holding `AWAY`, and froze the title).
+
+mod commit_evidence;
 
 use std::collections::BTreeSet;
 use std::ffi::c_void;
@@ -299,15 +301,14 @@ impl ErrorReclaimLoop {
 /// A lazy page could not be committed: log it and end the process (see the module's notes).
 /// Takes no lock: callers release `LAZY` before calling this.
 #[cold]
-pub(crate) fn commit_failed(at: usize, len: usize, err: u32, what: &str) -> ! {
+pub(crate) fn commit_failed(at: usize, len: usize, err: u32, what: impl std::fmt::Display) -> ! {
     // (first from a buffer on the stack: the heap may be out of memory too)
     crate::alloc_guard::say(format_args!(
-        "ucl: kernelx::lazy: committing {len:#x} bytes at {at:#x} ({what}) failed (error {err}): out of memory – ending the process
+        "ucl: kernelx::lazy: committing {len:#x} bytes at {at:#x} ({what}) failed (error {err}): required page unavailable – ending the process
 "
     ));
     crate::xlog_error!(
-        "kernelx::lazy: committing {len:#x} bytes at {at:#x} ({what}) failed (error {err}): out of memory for a page the title \
-         was promised – ending the process ({} lazy sparse pages committed by first use and {} before writes so far)",
+        "kernelx::lazy: committing {len:#x} bytes at {at:#x} ({what}) failed (error {err}): required page unavailable – ending the process ({} lazy sparse pages committed by first use and {} before writes so far)",
         SPARSE_FIRST_USE.load(Ordering::Relaxed),
         SPARSE_ENSURED.load(Ordering::Relaxed)
     );
@@ -708,6 +709,10 @@ pub(crate) fn uncommitted(p: usize) -> bool {
 pub(crate) fn mark_kind(p: usize) -> &'static str {
     let page = p & !(PAGE - 1);
     let g = read();
+    mark_kind_locked(&g, page)
+}
+
+fn mark_kind_locked(g: &Sets, page: usize) -> &'static str {
     if g.phys.contains(&page) {
         "phys"
     } else if g.sparse_phys.contains(&page) {
@@ -1126,7 +1131,7 @@ unsafe fn commit_range_locked(
     runs_count: &mut u64,
     ballast_pages: &mut usize,
     count_for_ballast: bool,
-) -> Result<(), (usize, u32)> {
+) -> Result<(), commit_evidence::Failure> {
     let phys: Vec<usize> = if phys_too { g.phys.range(start..end).copied().collect() } else { Vec::new() };
     let sparse_only: Vec<usize> = g.sparse.range(start..end).copied().collect();
     let sparse_phys: Vec<usize> = g.sparse_phys.range(start..end).copied().collect();
@@ -1139,7 +1144,7 @@ unsafe fn commit_range_locked(
         sparse.sort_unstable();
     }
     let (phys_runs, sparse_runs) = (coalesce_page_runs(&phys), coalesce_page_runs(&sparse));
-    let mut err_out: Option<(usize, u32)> = None;
+    let mut err_out = None;
     let mut sparse_done = 0u64;
 
     // Under `LAZY`: each page's mark is removed only after its own commit succeeded so a
@@ -1159,7 +1164,7 @@ unsafe fn commit_range_locked(
             }
         }
         if let Err(e) = res {
-            err_out = Some(e);
+            err_out = Some(commit_evidence::Failure::locked(g, e, run_len));
             break;
         }
     }
@@ -1181,7 +1186,7 @@ unsafe fn commit_range_locked(
                 }
             }
             if let Err(e) = res {
-                err_out = Some(e);
+                err_out = Some(commit_evidence::Failure::locked(g, e, run_len));
                 break;
             }
         }
@@ -1218,6 +1223,7 @@ fn ensure_in(p: usize, len: usize, phys_too: bool) {
     let mut deadline: Option<Instant> = None;
 
     let mut need_last_pass = false;
+    let mut first = None;
     loop {
         let res = {
             let mut g = write();
@@ -1237,7 +1243,10 @@ fn ensure_in(p: usize, len: usize, phys_too: bool) {
         };
         match res {
             Ok(()) => break,
-            Err(_) => {
+            Err(failure) => {
+                if deadline.is_none() {
+                    first = commit_evidence::capture(failure, start, len, phys_too, false);
+                }
                 let dl = *deadline.get_or_insert_with(|| Instant::now() + reclaim_fatal_limit());
                 let rem = dl.saturating_duration_since(Instant::now());
                 if !rem.is_zero() && reclaim_views_for_commit(rem) {
@@ -1270,8 +1279,9 @@ fn ensure_in(p: usize, len: usize, phys_too: bool) {
                     crate::alloc_guard::note_recovered(ballast_pages * PAGE);
                 }
             }
-            Err((failed_page, err)) => {
-                commit_failed(failed_page, PAGE, err, "before a kernel call or UCL's write");
+            Err(failure) => {
+                let fatal = commit_evidence::capture(failure, start, len, phys_too, true);
+                commit_failed(failure.page, PAGE, failure.err, commit_evidence::Reason { first, fatal });
             }
         }
     }

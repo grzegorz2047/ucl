@@ -5,6 +5,13 @@ use super::*;
 /// (`UCL_TWO_PASS_BATCH=2`: with deferred draws on the list, a two-pass pipeline is bound in the
 /// run, between the mesh passes where it came, `on_pipeline`; another records the run first).
 pub(in crate::hle::d3d12x) unsafe extern "system" fn set_pipeline_state(this: *mut c_void, pso: *mut c_void) {
+    if pso.is_null() && super::super::list_x::in_deferred_native_reset(this) {
+        // The driver still needs its NULL bind and the PC cache must require a rebind.
+        // Leave the title PSO, its resolution, and the segment's logical state untouched.
+        super::super::real::native_set_pipeline_state(this, 0);
+        set_pc_bound_pso_if_present(this, 0);
+        return;
+    }
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailBind);
     let _t = crate::hle::api_cost::time_if(super::super::write_watch_stats::deep(), crate::hle::api_cost::Call::BindState);
     let pso = pso as usize;

@@ -401,6 +401,7 @@ pub fn host_main(boot_path: &Path) -> i32 {
                     "activity (2 s): {} presents, {} submits, {} draws, {} dispatches, {} frame-event waits ({} timed out), {} frame statistics ({} not flipped); DirectStorage {} requests, {} MB, {} failed",
                     d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10]
                 );
+                crate::hle::dstorage::log_destination_trace();
                 let looks = crate::hle::d3d12x::sparse::look_counters();
                 crate::xlog_info!("{}", crate::hle::d3d12x::sparse::look_line(
                     crate::hle::d3d12x::sparse::look_delta(looks, last_looks.unwrap()), 2,
@@ -773,6 +774,25 @@ pub fn host_main(boot_path: &Path) -> i32 {
     crate::hle::kernelx::fine_timer();
     crate::hle::wasapi::install();
     crate::loader::set_cache_dir(boot.cache_dir());
+    let patch_file = match crate::config::load_patch_file(&boot.data_dir.join("patches.toml")) {
+        Ok(pf) => pf,
+        Err(e) => {
+            crate::xlog_error!("patches.toml: {e}");
+            crate::config::PatchFile::default()
+        }
+    };
+    let mut all_patches = boot.config.patches.clone();
+    all_patches.extend(patch_file.patches);
+    if !all_patches.is_empty() {
+        crate::xlog_info!("patches: loaded {} configured byte patch(es)", all_patches.len());
+        crate::loader::set_patches(all_patches);
+    }
+    let mut all_args = boot.config.args.clone();
+    all_args.extend(patch_file.args);
+    if !all_args.is_empty() {
+        crate::xlog_info!("command line overrides: appending {} arg(s)", all_args.len());
+        crate::hle::kernelx::append_command_line_args(&all_args);
+    }
     let mut dirs = vec![boot.game_root.clone()];
     if let Some(p) = boot.exe_path.parent() {
         if p != boot.game_root {
@@ -874,7 +894,7 @@ pub mod bench {
     pub struct Summary {
         pub version: u32,
         pub identity: String,
-        /// "ok" or "no-frames"
+        /// "ok", "no-frames" or "crashed"
         pub status: String,
         pub seconds: f64,
         pub frames: u64,
@@ -956,6 +976,52 @@ pub mod bench {
         }
     }
 
+    // A terminal failure invalidates the whole aggregate, including its FPS.
+    // Leave process exit and diagnostics to the thread reporting the failure.
+    fn invalidate(summary: &mut Summary) {
+        *summary = Summary {
+            version: summary.version,
+            identity: std::mem::take(&mut summary.identity),
+            status: "crashed".into(),
+            ..Summary::default()
+        };
+    }
+
+    // Check both sides of the file write. A failure during final telemetry
+    // is checked again immediately before the normal benchmark exit.
+    pub(super) fn publish_checked(
+        summary: &mut Summary,
+        mut faulted: impl FnMut() -> bool,
+        mut save: impl FnMut(&Summary),
+    ) -> bool {
+        if !faulted() {
+            save(summary);
+            if !faulted() {
+                return true;
+            }
+        }
+        invalidate(summary);
+        save(summary);
+        false
+    }
+
+    fn publish(out: &Path, summary: &mut Summary) -> bool {
+        let valid = publish_checked(summary, crate::eh::crash_in_progress, |s| write(out, s));
+        if !valid {
+            crate::xlog_warn!("bench: result invalidated by crash reporting or failed process exit");
+        }
+        valid
+    }
+
+    fn finish(out: &Path, summary: &mut Summary, code: i32) {
+        if crate::eh::crash_in_progress() {
+            invalidate(summary);
+            write(out, summary);
+            return;
+        }
+        std::process::exit(code);
+    }
+
     fn seconds() -> Option<u64> {
         env_secs("UCL_BENCH_SECONDS").filter(|s| (1..=3600).contains(s))
     }
@@ -977,13 +1043,16 @@ pub mod bench {
             let presents = || crate::hle::d3d12x::present::activity().0;
             while presents() == 0 {
                 if started.elapsed() > FIRST_FRAME_TIMEOUT {
-                    let summary = Summary { version: 1, identity, status: "no-frames".into(), ..Summary::default() };
-                    write(&out, &summary);
+                    let mut summary = Summary { version: 1, identity, status: "no-frames".into(), ..Summary::default() };
+                    if !publish(&out, &mut summary) {
+                        return;
+                    }
                     crate::xlog_warn!("bench: no frame in {} s", FIRST_FRAME_TIMEOUT.as_secs());
                     crate::ram_telemetry::flush_final("bench_no_frames");
                     crate::gpu::recomp::pso::log_final_telemetry();
                     crate::log::flush();
-                    std::process::exit(3);
+                    finish(&out, &mut summary, 3);
+                    return;
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
@@ -997,7 +1066,9 @@ pub mod bench {
             summary.identity = identity;
             summary.first_frame_s = (first_frame_s * 100.0).round() / 100.0;
             summary.peak_commit_mb = peak_commit_mb();
-            write(&out, &summary);
+            if !publish(&out, &mut summary) {
+                return;
+            }
             crate::xlog_info!(
                 "bench: {} frames, {} FPS, p99 {} ms, 1% low {} FPS, {} stalls -> {}",
                 summary.frames,
@@ -1011,7 +1082,7 @@ pub mod bench {
             crate::gpu::recomp::pso::log_final_telemetry();
             crate::hle::d3d12x::bvh_tile_demand::log_summary();
             crate::log::flush();
-            std::process::exit(0);
+            finish(&out, &mut summary, 0);
         });
     }
 }

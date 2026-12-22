@@ -34,7 +34,9 @@
 
 #![allow(non_snake_case)]
 
+mod destination_trace;
 mod parallel;
+pub(crate) use destination_trace::log_totals as log_destination_trace;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -1408,6 +1410,7 @@ unsafe fn execute_with_scratch(
 ) -> Result<(), HRESULT> {
     let n = r.destination_size as usize;
     note_request(r);
+    let trace = destination_trace::Probe::begin(r);
     // (a page list is read where it is: only a destination of bytes can be a GPU view)
     let dest = if r.dest_physical_pages() { r.destination as usize } else { cpu_range(r.destination as usize, n).ok_or(E_ACCESS_VIOLATION)? };
     let sparse_dest = !r.dest_physical_pages() && in_sparse_memory(dest, n);
@@ -1483,9 +1486,15 @@ unsafe fn execute_with_scratch(
         if r.dest_physical_pages() {
             unsafe { deliver_physical_pages(r, dest_pages, dest_on_stack, &payload[..n])? };
         } else if n > 0 {
+            if let Some(t) = &trace {
+                t.before_copy(dest);
+            }
             crate::hle::kernelx::page_log::note("DirectStorage write", dest, 0, n);
             if sparse_dest {
                 if !unsafe { write_title(dest, &payload[..n]) } {
+                    if let Some(t) = &trace {
+                        t.after_copy(dest, false);
+                    }
                     return Err(E_ACCESS_VIOLATION);
                 }
             } else {
@@ -1493,6 +1502,9 @@ unsafe fn execute_with_scratch(
             }
             // (where the bytes are: the CPU view's pages are watched and shown, a GPU view's are not)
             crate::hle::d3d12x::title_textures::note_known_write(dest, n);
+            if let Some(t) = &trace {
+                t.after_copy(dest, true);
+            }
         }
         Ok(())
     })();

@@ -728,22 +728,51 @@ unsafe fn current_directory_w(era_vfs: Option<&crate::vfs::Vfs>, size: u32, buf:
     windows_sys::Win32::System::Environment::GetCurrentDirectoryW(size, buf)
 }
 
-/// The title's command line when the host runs in the launcher's process (`ucl run
-/// --in-process`): NUL-terminated wide and ANSI copies, kept for the process's lifetime.
-static COMMAND_LINE: std::sync::OnceLock<CommandLines> = std::sync::OnceLock::new();
-/// The wide and the ANSI command line, each NUL-terminated.
-type CommandLines = (Box<[u16]>, Box<[u8]>);
+/// The title's command line when overridden by the launcher or config/patches.toml:
+/// NUL-terminated leaked wide and ANSI copies so previously returned pointers stay valid.
+static COMMAND_LINE: std::sync::Mutex<Option<(&'static [u16], &'static [u8])>> = std::sync::Mutex::new(None);
 
-/// `ucl run --in-process`: the command line GetCommandLineW / GetCommandLineA hand the title,
-/// also written to the UCRT's cached copies (`_wcmdln` / `_acmdln`), which a title's CRT
-/// startup builds argv from. Without it (a host process of its own) Windows' line is the title's.
+/// `ucl run --in-process` / runtime args override: the command line GetCommandLineW /
+/// GetCommandLineA hand the title, also written to the UCRT's cached copies (`_wcmdln` / `_acmdln`),
+/// which a title's CRT startup builds argv from. Leaked so older returned pointers remain valid.
 pub fn set_command_line(line: &str) {
-    let w: Box<[u16]> = line.encode_utf16().chain(Some(0)).collect();
+    let w: &'static [u16] = Box::leak(line.encode_utf16().chain(Some(0)).collect::<Box<[u16]>>());
     let mut a = vec![0u8; line.len() * 4 + 1];
     let n = unsafe { write_ansi_out(line, a.as_mut_ptr(), a.len() as u32) } as usize;
     a.truncate(n + 1);
-    let (w, a) = COMMAND_LINE.get_or_init(|| (w, a.into_boxed_slice()));
+    let a: &'static [u8] = Box::leak(a.into_boxed_slice());
+    *COMMAND_LINE.lock().unwrap_or_else(|e| e.into_inner()) = Some((w, a));
     unsafe { set_ucrt_command_line(w.as_ptr(), a.as_ptr()) };
+}
+
+/// Append `extra_args` to the current command line (whether already set by `--in-process` or
+/// coming from the OS process command line) instead of replacing launcher-provided CLI args.
+pub fn append_command_line_args(extra_args: &[String]) {
+    if extra_args.is_empty() {
+        return;
+    }
+    let current = {
+        let guard = COMMAND_LINE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((w, _)) = *guard {
+            let len = w.iter().position(|&c| c == 0).unwrap_or(w.len());
+            String::from_utf16_lossy(&w[..len])
+        } else {
+            unsafe {
+                let raw = windows_sys::Win32::System::Environment::GetCommandLineW();
+                if raw.is_null() {
+                    String::new()
+                } else {
+                    let mut len = 0usize;
+                    while len < 32768 && *raw.add(len) != 0 {
+                        len += 1;
+                    }
+                    String::from_utf16_lossy(std::slice::from_raw_parts(raw, len))
+                }
+            }
+        }
+    };
+    let combined = crate::config::append_command_line(&current, extra_args);
+    set_command_line(&combined);
 }
 
 unsafe fn set_ucrt_command_line(w: *const u16, a: *const u8) {
@@ -764,8 +793,9 @@ unsafe fn set_ucrt_command_line(w: *const u16, a: *const u8) {
 /// # Safety
 /// No preconditions: it is `unsafe` only as the `kernel32` export the title calls.
 pub unsafe extern "system" fn GetCommandLineW() -> *const u16 {
-    match COMMAND_LINE.get() {
-        Some((w, _)) => w.as_ptr(),
+    let ptr = COMMAND_LINE.lock().unwrap_or_else(|e| e.into_inner()).map(|(w, _)| w.as_ptr());
+    match ptr {
+        Some(p) => p,
         None => windows_sys::Win32::System::Environment::GetCommandLineW(),
     }
 }
@@ -773,8 +803,9 @@ pub unsafe extern "system" fn GetCommandLineW() -> *const u16 {
 /// # Safety
 /// No preconditions: it is `unsafe` only as the `kernel32` export the title calls.
 pub unsafe extern "system" fn GetCommandLineA() -> *const u8 {
-    match COMMAND_LINE.get() {
-        Some((_, a)) => a.as_ptr(),
+    let ptr = COMMAND_LINE.lock().unwrap_or_else(|e| e.into_inner()).map(|(_, a)| a.as_ptr());
+    match ptr {
+        Some(p) => p,
         None => windows_sys::Win32::System::Environment::GetCommandLineA(),
     }
 }

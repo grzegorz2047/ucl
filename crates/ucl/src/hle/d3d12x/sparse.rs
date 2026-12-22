@@ -291,6 +291,12 @@ pub(super) fn may_demote(bytes: usize) -> bool {
     )
 }
 
+/// Demotion requires a VA in a sparse UMA window. Window bounds and kinds are
+/// immutable, unlike the physical mapping or commit state at a VA.
+pub(super) fn may_demote_at(va: usize) -> bool {
+    crate::gpu::uma::get().is_some_and(|u| u.is_sparse(va))
+}
+
 pub(super) fn demote_textures_policy() -> DemoteTexturesPolicy {
     static ENV_POLICY: std::sync::OnceLock<Option<DemoteTexturesPolicy>> = std::sync::OnceLock::new();
     if let Some(explicit) = *ENV_POLICY.get_or_init(|| {

@@ -202,6 +202,17 @@ pub fn recovered() -> (u64, u64) {
     (RECOVERED.load(Ordering::Relaxed), RECOVERED_BYTES.load(Ordering::Relaxed))
 }
 
+/// One atomic snapshot for a failed lazy commit, outside its page lock.
+pub(crate) fn ballast_phase() -> &'static str {
+    match BALLAST_STATE.load(Ordering::Acquire) {
+        BALLAST_NONE => "none",
+        BALLAST_HELD => "held",
+        BALLAST_RELEASING => "releasing",
+        BALLAST_RELEASED => "released",
+        _ => "unknown",
+    }
+}
+
 /// Whether the ballast is still held.
 pub fn ballast_held() -> bool {
     BALLAST_STATE.load(Ordering::Acquire) == BALLAST_HELD

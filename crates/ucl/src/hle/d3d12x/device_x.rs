@@ -1775,8 +1775,9 @@ pub(super) unsafe extern "system" fn create_placed_resource_x(this: *mut c_void,
                 }
                 if hr >= 0 && !buffer {
                     if let Some(bytes) = texture_cost::within(Part::Layout, || crate::hle::xg::Texture::new(&x)).ok().map(|t| t.size()).filter(|&s| s != u64::MAX && super::sparse::may_demote(s as usize)) {
-                        let va = super::vram::canonical_va(va as usize);
-                        texture_cost::within(Part::Sparse, || super::sparse::demote_texture_tiles(va, bytes as usize));
+                        if let Some(va) = super::vram::canonical_va_for_demote(va as usize) {
+                            texture_cost::within(Part::Sparse, || super::sparse::demote_texture_tiles(va, bytes as usize));
+                        }
                     }
                 }
                 hr

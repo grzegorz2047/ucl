@@ -34,9 +34,16 @@ fn era_data_faults_reach_the_title_once_before_crash_reporting() {
             assert_eq!(cpp_exception_logger(&mut info), 0);
             let mut calls_at_report = None;
             let filter = AtomicUsize::new(title as usize);
+            let pending = AtomicUsize::new(0);
             let returned = dispatch_unhandled(&info, &filter,
                 |at, len| guest && at == page as usize && len == 1,
-                || calls_at_report = Some((*info.ContextRecord).Rax));
+                &pending,
+                || {
+                    assert_eq!(pending.load(Ordering::Acquire), 1);
+                    calls_at_report = Some((*info.ContextRecord).Rax);
+                });
+            // Only an exception the title did not recover stays counted as a crash.
+            assert_eq!(pending.load(Ordering::Acquire), usize::from(result != -1));
             assert_ne!(VirtualFree(page, 0, MEM_RELEASE), 0);
             assert_eq!(returned, result);
             assert_eq!(ctx.Rax, 1);
@@ -49,6 +56,7 @@ fn era_data_faults_reach_the_title_once_before_crash_reporting() {
         // Native addresses, execute faults and unrelated exceptions retain
         // UCL's normal report-first order.
         assert_eq!(run(PAGE_NOACCESS, 0, 0, false, 0), Some(0));
+        assert_eq!(run(PAGE_NOACCESS, 0, 0, false, -1), Some(0));
         assert_eq!(run(PAGE_NOACCESS, 8, 0, true, 0), Some(0));
         assert_eq!(run(PAGE_NOACCESS, 0, EXCEPTION_NONCONTINUABLE, true, 0), Some(0));
         assert_eq!(run(PAGE_READONLY, 0, 0, true, 0), Some(0));

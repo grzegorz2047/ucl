@@ -29,6 +29,8 @@ struct Pages {
     inc: u32,
     /// never given back to D3D12: the pages of all heaps lie in them
     chunks: Vec<ID3D12DescriptorHeap>,
+    /// total pages provisioned across all chunks (mixed `CHUNK_PAGES` and 1-page emergency chunks)
+    total_pages: usize,
     /// CPU handles of the pages nobody has: initialized with null views (fresh chunk or recycled)
     ready: Vec<u64>,
     /// given back and still holding a released heap's views
@@ -65,15 +67,24 @@ pub(super) fn refill() {
     /// one at a time: a second thread out of pages finds those the ballast's memory was used for
     static ONE: Mutex<()> = Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
-    if prepare() {
+    if prepare_result().is_ok() {
         return;
     }
     real::stop_if_device_removed(); // (a removed device makes no heap either; it has its own report)
+    // Reclaim idle staging upload buffers before spending the one-shot ballast.
+    let freed = crate::hle::d3d12x::texture_upload::trim_free_under_hard_pressure();
+    if freed > 0 && prepare_result().is_ok() {
+        return;
+    }
     // (asked again in any case: what the ballast gave may have gone free on another thread just now)
     crate::alloc_guard::release_ballast();
-    if !prepare() {
-        crate::alloc_guard::say(format_args!("ucl: no memory for a page of a descriptor heap – ending the process\n"));
-        crate::xlog_error!("console descriptor heaps: no PC heap for a page of a heap's own views: out of memory – ending the process");
+    if let Err(hr) = prepare_result() {
+        crate::alloc_guard::say(format_args!(
+            "ucl: no memory for a page of a descriptor heap (HRESULT {hr:#010x}) – ending the process\n"
+        ));
+        crate::xlog_error!(
+            "console descriptor heaps: no PC heap for a page of a heap's own views (HRESULT {hr:#010x}): out of memory – ending the process"
+        );
         crate::log::flush();
         unsafe { crate::eh::end_process_now(NO_PAGE_STATUS) };
     }
@@ -85,15 +96,31 @@ unsafe fn fill_page_nulls(dev: &ID3D12Device, cpu: u64, inc: u32, count: u32) {
     super::fill_null_descriptors(dev, cpu, inc, count);
 }
 
+fn allocate_chunk_with_fallback<T, E>(
+    mut make: impl FnMut(u32) -> Result<T, E>,
+) -> Result<(T, u32, bool), E> {
+    match make(CHUNK_PAGES) {
+        Ok(chunk) => Ok((chunk, CHUNK_PAGES, false)),
+        Err(_) => make(1).map(|chunk| (chunk, 1, true)),
+    }
+}
+
 /// Make some pages ready for `take`. False: there are none and none can be made.
 pub(super) fn prepare() -> bool {
-    let Some((gdev, ginc)) = super::GLOBAL.lock().unwrap().as_ref().map(|g| (g.dev.clone(), g.inc)) else { return false };
+    prepare_result().is_ok()
+}
+
+fn prepare_result() -> Result<(), i32> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let Some((gdev, ginc)) = super::GLOBAL.lock().unwrap().as_ref().map(|g| (g.dev.clone(), g.inc)) else {
+        return Err(windows::Win32::Foundation::E_FAIL.0);
+    };
     loop {
         // (a page given back first; its old views become null views outside the lock)
         let old = {
             let mut g = PAGES.lock().unwrap();
             match g.as_mut() {
-                Some(p) if p.ready.len() >= READY => return true,
+                Some(p) if p.ready.len() >= READY => return Ok(()),
                 Some(p) => p.used.pop().map(|cpu| (p.dev.clone(), p.inc, cpu)),
                 None => None,
             }
@@ -105,30 +132,53 @@ pub(super) fn prepare() -> bool {
             p.ready.push(cpu);
             continue;
         }
-        let Some((heap, start)) = (unsafe { make_chunk(&gdev) }) else {
-            return PAGES.lock().unwrap().as_ref().is_some_and(|p| !p.ready.is_empty());
+        let ((heap, start), pages, emergency) = match allocate_chunk_with_fallback(|pages| unsafe { make_chunk(&gdev, pages) }) {
+            Ok(res) => res,
+            Err(hr) => {
+                if PAGES.lock().unwrap().as_ref().is_some_and(|p| !p.ready.is_empty()) {
+                    return Ok(());
+                }
+                return Err(hr);
+            }
         };
         // D3D12 leaves a fresh CPU descriptor heap undefined; fill every SRV/UAV pair with null
         // views before exposing any page so partial writes (SRV-only or CBV-only) never copy an
         // undefined descriptor half into the shared shader-visible heap.
-        unsafe { fill_page_nulls(&gdev, start, ginc, CHUNK_PAGES * PAGE_DESCRIPTORS) };
+        unsafe { fill_page_nulls(&gdev, start, ginc, pages * PAGE_DESCRIPTORS) };
         let page = |k: u32| start + (k * PAGE_DESCRIPTORS) as u64 * ginc as u64;
         let mut g = PAGES.lock().unwrap();
-        let p = g.get_or_insert_with(|| Pages { dev: gdev.clone(), inc: ginc, chunks: Vec::new(), ready: Vec::new(), used: Vec::new() });
+        let p = g.get_or_insert_with(|| Pages {
+            dev: gdev.clone(),
+            inc: ginc,
+            chunks: Vec::new(),
+            total_pages: 0,
+            ready: Vec::new(),
+            used: Vec::new(),
+        });
         p.chunks.push(heap);
-        p.ready.extend((0..CHUNK_PAGES).rev().map(page));
+        p.total_pages += pages as usize;
+        p.ready.extend((0..pages).rev().map(page));
+        if emergency {
+            static LOGGED: AtomicBool = AtomicBool::new(false);
+            if !LOGGED.swap(true, Ordering::Relaxed) {
+                crate::xlog_warn!(
+                    "console descriptor heaps: {CHUNK_PAGES}-page chunk allocation failed; fell back to 1-page emergency chunk"
+                );
+            }
+            return Ok(());
+        }
         if p.chunks.len().is_power_of_two() {
             crate::xlog_info!("console descriptor heaps: {} chunk(s) of {CHUNK_PAGES} pages for the heaps' own views", p.chunks.len());
         }
     }
 }
 
-/// A CPU-only PC heap of `CHUNK_PAGES` pages and its start, made past UCL's hook of an adopted
+/// A CPU-only PC heap of `pages` pages and its start, made past UCL's hook of an adopted
 /// device (which would take it for a title's heap).
-unsafe fn make_chunk(dev: &ID3D12Device) -> Option<(ID3D12DescriptorHeap, u64)> {
+unsafe fn make_chunk(dev: &ID3D12Device, pages: u32) -> Result<(ID3D12DescriptorHeap, u64), i32> {
     let d = D3D12_DESCRIPTOR_HEAP_DESC {
         Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-        NumDescriptors: CHUNK_PAGES * PAGE_DESCRIPTORS,
+        NumDescriptors: pages * PAGE_DESCRIPTORS,
         Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
         NodeMask: 0,
     };
@@ -137,13 +187,16 @@ unsafe fn make_chunk(dev: &ID3D12Device) -> Option<(ID3D12DescriptorHeap, u64)> 
         type F = unsafe extern "system" fn(*mut std::ffi::c_void, *const D3D12_DESCRIPTOR_HEAP_DESC, *const windows::core::GUID, *mut *mut std::ffi::c_void) -> windows::core::HRESULT;
         let f: F = std::mem::transmute(real::orig_fn(raw, 14));
         let mut p = std::ptr::null_mut();
-        f(raw, &d, &ID3D12DescriptorHeap::IID, &mut p).ok().ok()?;
+        let hr = f(raw, &d, &ID3D12DescriptorHeap::IID, &mut p);
+        if hr.is_err() || p.is_null() {
+            return Err(if hr.is_err() { hr.0 } else { windows::Win32::Foundation::E_OUTOFMEMORY.0 });
+        }
         ID3D12DescriptorHeap::from_raw(p)
     } else {
-        dev.CreateDescriptorHeap(&d).ok()?
+        dev.CreateDescriptorHeap(&d).map_err(|e| e.code().0)?
     };
     let start = heap.GetCPUDescriptorHandleForHeapStart().ptr as u64;
-    Some((heap, start))
+    Ok((heap, start))
 }
 
 /// A page nobody has; None: none is ready (`refill`).
@@ -155,7 +208,7 @@ pub(super) fn take() -> Option<Arc<Page>> {
 /// Tests: pages in use by heaps, and chunks made.
 #[cfg(test)]
 pub(super) fn counts() -> (usize, usize) {
-    PAGES.lock().unwrap().as_ref().map_or((0, 0), |p| (p.chunks.len() * CHUNK_PAGES as usize - p.ready.len() - p.used.len(), p.chunks.len()))
+    PAGES.lock().unwrap().as_ref().map_or((0, 0), |p| (p.total_pages - p.ready.len() - p.used.len(), p.chunks.len()))
 }
 
 #[cfg(test)]
@@ -179,4 +232,50 @@ pub(super) fn ready_contains_for_test(cpu: u64) -> Option<bool> {
 #[cfg(test)]
 pub(super) fn reset_for_test() {
     *PAGES.lock().unwrap() = None;
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn allocate_chunk_uses_full_chunk_on_normal_path() {
+        let mut seen = Vec::new();
+        let res = allocate_chunk_with_fallback::<u32, i32>(|pages| {
+            seen.push(pages);
+            Ok(pages)
+        });
+        assert_eq!(res, Ok((CHUNK_PAGES, CHUNK_PAGES, false)));
+        assert_eq!(seen, vec![CHUNK_PAGES]);
+    }
+
+    #[test]
+    fn allocate_chunk_falls_back_to_single_emergency_page() {
+        let mut seen = Vec::new();
+        let res = allocate_chunk_with_fallback::<u32, i32>(|pages| {
+            seen.push(pages);
+            if pages == CHUNK_PAGES {
+                Err(windows::Win32::Foundation::E_OUTOFMEMORY.0)
+            } else {
+                Ok(pages)
+            }
+        });
+        assert_eq!(res, Ok((1, 1, true)));
+        assert_eq!(seen, vec![CHUNK_PAGES, 1]);
+    }
+
+    #[test]
+    fn allocate_chunk_propagates_final_hresult_when_both_fail() {
+        let mut seen = Vec::new();
+        let res = allocate_chunk_with_fallback::<u32, i32>(|pages| {
+            seen.push(pages);
+            if pages == CHUNK_PAGES {
+                Err(windows::Win32::Foundation::E_OUTOFMEMORY.0)
+            } else {
+                Err(windows::Win32::Foundation::E_FAIL.0)
+            }
+        });
+        assert_eq!(res, Err(windows::Win32::Foundation::E_FAIL.0));
+        assert_eq!(seen, vec![CHUNK_PAGES, 1]);
+    }
 }
