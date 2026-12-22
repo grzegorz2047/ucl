@@ -6,12 +6,68 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use windows::core::{GUID, HRESULT, IUnknown, Interface, OutRef, PCWSTR, Ref, Result};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Media::Audio::*;
 
 const FLOAT_PCM: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
 const SURROUND_7_1: u32 = 0x63f;
+
+/// 60 ms, in units of 100 ns.
+const EMULATOR_BUFFER: i64 = 600_000;
+
+/// Microsoft's Xbox 360 emulator asks for 16 ms and keeps the buffer full. That is enough on a
+/// console, which reserves processors for sound. Here its sound thread waits longer now and
+/// then, and each time the stream runs dry. Other titles get what they ask for.
+fn buffer_duration(emulator: bool, mode: AUDCLNT_SHAREMODE, asked: i64) -> i64 {
+    if emulator && mode == AUDCLNT_SHAREMODE_SHARED { asked.max(EMULATOR_BUFFER) } else { asked }
+}
+
+/// Three quarters of the 5.33 ms that one of the emulator's packets (256 frames) plays for.
+const PACKET_STEP: Duration = Duration::from_millis(4);
+
+/// Spreads out the packets the emulator hands over. The guest keeps four of them in a ring, and
+/// the console's sound hardware takes one every 5.33 ms. After a late wake-up the emulator takes
+/// all four at once to fill the buffer up; the guest has made no new one by then, and the four
+/// old ones play a second time. The step is shorter than a packet, so a late stream still
+/// catches up, at a rate the guest can follow.
+#[derive(Default)]
+struct Pace {
+    next: Duration,
+}
+
+impl Pace {
+    fn ready(&self, now: Duration) -> bool { now >= self.next }
+
+    /// Up to one step of delay is made up for at once.
+    fn taken(&mut self, now: Duration) {
+        self.next = if now > self.next + PACKET_STEP { now } else { self.next } + PACKET_STEP;
+    }
+}
+
+/// The emulator's render client. A packet that comes too early gets the answer of a full buffer,
+/// after which the emulator waits 1 ms and asks again.
+#[windows::core::implement(IAudioRenderClient)]
+struct Paced {
+    client: IAudioRenderClient,
+    start: Instant,
+    pace: Mutex<Pace>,
+}
+
+impl IAudioRenderClient_Impl for Paced_Impl {
+    fn GetBuffer(&self, frames: u32) -> Result<*mut u8> {
+        let mut pace = self.pace.lock().unwrap();
+        let now = self.start.elapsed();
+        if !pace.ready(now) { return Err(AUDCLNT_E_BUFFER_TOO_LARGE.into()); }
+        let data = unsafe { self.client.GetBuffer(frames) }?;
+        pace.taken(now);
+        Ok(data)
+    }
+    fn ReleaseBuffer(&self, frames: u32, flags: u32) -> Result<()> {
+        unsafe { self.client.ReleaseBuffer(frames, flags) }
+    }
+}
 
 fn render_path(path: &str) -> bool {
     path.to_ascii_lowercase().ends_with("{e6327cad-dcec-4949-ae8a-991e976a79d2}")
@@ -106,6 +162,11 @@ struct Render {
     direct: Option<Direct>,
 }
 
+impl Render {
+    /// Whether the title is Microsoft's Xbox 360 emulator.
+    fn emulator(&self) -> bool { self.direct.is_some() && super::super::acphal::has_own_kicks() }
+}
+
 impl IAudioClientEra_Impl for Render_Impl {
     unsafe fn Reserved18(&self) -> HRESULT { HRESULT(crate::util::E_NOTIMPL) }
 
@@ -174,6 +235,11 @@ impl IAudioClient_Impl for Render_Impl {
             if convert {
                 flags |= AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
             }
+            let asked = duration;
+            let duration = buffer_duration(self.emulator(), mode, asked);
+            if duration != asked {
+                crate::xlog_info!("WASAPI: sound buffer of {} ms instead of {} ms", duration / 10_000, asked / 10_000);
+            }
             let result = self.client.Initialize(mode, flags, duration, period, format, Some(session));
             if let Err(e) = &result {
                 if let Some((flags, ext)) = super::era_surround_retry(self.direct.is_some(),
@@ -223,7 +289,15 @@ impl IAudioClient_Impl for Render_Impl {
     fn Reset(&self) -> Result<()> { unsafe { self.client.Reset() } }
     fn SetEventHandle(&self, handle: HANDLE) -> Result<()> { unsafe { self.client.SetEventHandle(handle) } }
     fn GetService(&self, iid: *const GUID, out: *mut *mut c_void) -> Result<()> {
-        unsafe { (self.client.vtable().base__.GetService)(self.client.as_raw(), iid, out).ok() }
+        unsafe {
+            if self.emulator() && !iid.is_null() && !out.is_null() && *iid == IAudioRenderClient::IID {
+                let client: IAudioRenderClient = self.client.GetService()?;
+                let paced: IAudioRenderClient = Paced { client, start: Instant::now(), pace: Mutex::default() }.into();
+                *out = paced.into_raw();
+                return Ok(());
+            }
+            (self.client.vtable().base__.GetService)(self.client.as_raw(), iid, out).ok()
+        }
     }
 }
 
@@ -253,6 +327,49 @@ mod tests {
         assert_eq!(IAudioClientEra::IID, IAudioClient2::IID);
         assert_eq!(std::mem::size_of::<IAudioClient2_Vtbl>(), 18 * std::mem::size_of::<usize>());
         assert_eq!(std::mem::size_of::<IAudioClientEra_Vtbl>(), 21 * std::mem::size_of::<usize>());
+    }
+
+    #[test]
+    fn only_the_emulators_shared_streams_get_the_longer_buffer() {
+        assert_eq!(buffer_duration(true, AUDCLNT_SHAREMODE_SHARED, 160_000), 600_000);
+        assert_eq!(buffer_duration(true, AUDCLNT_SHAREMODE_SHARED, 1_000_000), 1_000_000);
+        assert_eq!(buffer_duration(true, AUDCLNT_SHAREMODE_EXCLUSIVE, 160_000), 160_000);
+        assert_eq!(buffer_duration(false, AUDCLNT_SHAREMODE_SHARED, 160_000), 160_000);
+    }
+
+    /// Asks for room every 0.25 ms from `from` to `to` and returns when a packet was taken.
+    fn packets(pace: &mut Pace, from: u64, to: u64) -> Vec<Duration> {
+        (from * 4..to * 4).map(|t| Duration::from_micros(t * 250)).filter(|&now| {
+            let ready = pace.ready(now);
+            if ready { pace.taken(now); }
+            ready
+        }).collect()
+    }
+
+    #[test]
+    fn a_late_emulator_catches_up_without_taking_the_guests_whole_ring_at_once() {
+        let mut pace = Pace::default();
+        assert!(pace.ready(Duration::ZERO), "the first packet waits for nothing");
+        packets(&mut pace, 0, 100);
+        // 25 ms without a wake-up: almost five packets are owed.
+        let late = packets(&mut pace, 125, 225);
+        assert_eq!(late[0], Duration::from_millis(125));
+        assert!(late[1] - late[0] >= Duration::from_millis(4), "the second packet came at once");
+        for w in late.windows(3) {
+            assert!(w[2] - w[0] >= Duration::from_millis(4), "three packets at once: {w:?}");
+        }
+        // 100 ms play 18.75 packets; with the owed ones 23.4.
+        assert!(late.len() >= 24, "{} packets do not make up for the delay", late.len());
+    }
+
+    #[test]
+    fn packets_at_the_playing_rate_are_never_held_back() {
+        let mut pace = Pace::default();
+        for i in 0..1000u64 {
+            let now = Duration::from_nanos(i * 5_333_333);
+            assert!(pace.ready(now), "packet {i}");
+            pace.taken(now);
+        }
     }
 
     #[test]
