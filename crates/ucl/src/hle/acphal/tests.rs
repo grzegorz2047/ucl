@@ -498,3 +498,60 @@ fn xapu_process_registers_audio_mmcss_only_after_exclusive_streak() {
     assert_eq!(unsafe { XApuDisconnect(h_raw as *mut c_void) }, S_OK);
     assert_eq!(REVERT_CALLS.load(Ordering::Relaxed), 1);
 }
+
+#[test]
+fn a_kick_through_the_register_page_is_decoded_before_the_next_instruction() {
+    use crate::hle::xma2::tests::{pad_packet, MONO_48K_PREFIX};
+    unsafe {
+        let alloc = |bytes: u32, alignment: u32| {
+            let (mut va, mut apu) = (std::ptr::null_mut(), 0u32);
+            assert_eq!(ApuAlloc(&mut va, &mut apu, bytes, alignment, 0), S_OK);
+            (va, apu)
+        };
+        let (contexts, _) = alloc(XMA_CONTEXTS as u32 * CONTEXT_BYTES, 256);
+        let (input, input_apu) = alloc(2048, 2048);
+        let (ring, ring_apu) = alloc(8 * 256 + 512, 64);
+        assert!(kicks_its_own_contexts(&ShapeTables { arrays: [0, 0, 0, 0, contexts as usize], generation: 0 }));
+        assert!(!kicks_its_own_contexts(&ShapeTables { arrays: [1, 0, 0, 1, 1], generation: 0 }));
+        assert!(!kicks_its_own_contexts(&ShapeTables { arrays: [0; 5], generation: 0 }));
+        let voices: Vec<Mutex<xma_voice::Voice>> = (0..XMA_CONTEXTS).map(|_| Default::default()).collect();
+        let table = contexts as usize;
+        // Not through the process's tables, which another test replaces.
+        let page = xma_page::Page::new(Box::new(move |regs, offset, value| {
+            serve_xma_store(table, &voices, regs, offset, value);
+        }))
+        .unwrap();
+        let base = page.registers().title_address() as *mut u32;
+
+        // The last two contexts share a word: both must play although the second kick follows at once.
+        std::ptr::copy_nonoverlapping(pad_packet(MONO_48K_PREFIX).as_ptr(), input.cast(), 2048);
+        let word = |slot: usize, i: usize| contexts.cast::<u32>().add(slot * 16 + i);
+        for slot in [318, 319] {
+            for (i, v) in [(0, 1 | 1 << 20 | 8 << 22), (1, 1 << 31 | 3 << 27 | 4 << 20), (2, 32), (5, input_apu), (7, ring_apu), (8, ring_apu + 2048)] {
+                word(slot, i).write_volatile(v);
+            }
+        }
+        base.add(XMA_BYTE_ORDER / 4).write_volatile(0x60);
+        assert_eq!(base.add(XMA_BYTE_ORDER / 4).read_volatile(), 0x60);
+        for slot in [318, 319] {
+            base.add(XMA_KICK / 4 + 9).write_volatile(1 << (slot - 288));
+            // Two frames of 512 samples fill the eight blocks: a full ring, so no output buffer.
+            assert_eq!(word(slot, 1).read_volatile() >> 31, 0, "context {slot}");
+            assert!(word(slot, 2).read_volatile() > 32);
+        }
+        assert_eq!(word(317, 1).read_volatile(), 0);
+        assert_eq!(base.add(0x18 / 4).read_volatile(), 0, "never busy");
+        let pcm = std::slice::from_raw_parts(ring.cast::<[u8; 2]>(), 1024);
+        assert!(pcm[600..].iter().any(|&s| i16::from_be_bytes(s).abs() > 100));
+        assert!(pcm.iter().all(|&s| i16::from_be_bytes(s).abs() < 3000), "the byte order is the 360's");
+
+        base.add(XMA_LOCK / 4 + 9).write_volatile(1 << 31);
+        base.add(XMA_CLEAR / 4 + 9).write_volatile(1 << 31);
+        assert_eq!((word(319, 0).read_volatile(), word(319, 2).read_volatile()), (1 | 8 << 22, 32));
+        assert_ne!(word(318, 2).read_volatile(), 32);
+        drop(page);
+        for va in [contexts, input, ring] {
+            assert_eq!(ApuFree(va), S_OK);
+        }
+    }
+}
