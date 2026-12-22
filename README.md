@@ -1,6 +1,6 @@
 # UCL
 
-UCL is an experimental compatibility layer for Xbox one, Xbox Series X|S GDK titles. It runs x64 game code on the host CPU and translates console GPU programs for Direct3D 11, 12. Compatibility varies by title.
+UCL is an emulator for Xbox one, Xbox Series X|S GDK titles. It runs x64 game code on the host CPU and translates console GPU programs for Direct3D 11, 12. Tested in multiple titles.
 
 ## Run a title on your PC
 
@@ -10,8 +10,10 @@ Extract the entire ZIP, including the `runtime` folder. UCL-Start includes the [
 
 | Platform | Start the launcher | Check setup without a game |
 | --- | --- | --- |
+| PS5 via TrinityXSX | use homebrew app | paste game folder to xboxseries folder |
 | Windows 10/11 x64 | Double-click `Start-UCL.cmd` | `.\Start-UCL.cmd -Check` in PowerShell |
 | Linux x86_64 via Wine | Run `bash ./start-ucl.sh` as a regular user | `bash ./start-ucl.sh --check` |
+
 
 1. Select the folder containing `MicrosoftGame.config` or its parent if the game is under `Content`.
 2. If several GPUs appear, enter the number beside your preferred card. Press Enter to keep the UCL default.
@@ -19,4 +21,4 @@ Extract the entire ZIP, including the `runtime` folder. UCL-Start includes the [
 
 Use your own unpacked, trusted game files. UCL runs them on your computer. The download contains no games, keys or console SDK files. Linux hardware rendering remains unverified for this preview.
 
-[Contributing](CONTRIBUTING.md) · [Testing](TESTING.md) · [Security](SECURITY.md) · [Third-party notices](THIRD_PARTY.md) · [License](LICENSE)
+[Contributing](CONTRIBUTING.md) · [Testing](TESTING.md) · [Security](SECURITY.md) · [License](LICENSE)
