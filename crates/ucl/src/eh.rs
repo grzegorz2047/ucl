@@ -55,18 +55,101 @@ pub fn install_pc_hook() -> Result<(), String> {
     }
 }
 
-/// The title's unhandled-exception filter (0: none), called after UCL's report.
+/// The title's unhandled-exception filter (0: none).
 static TITLE_FILTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn trace_faults() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("UCL_TRACE_FAULTS").is_some())
+}
 
 /// The title sets its filter: kept behind UCL's; returns the title's previous one.
 pub fn set_title_filter(f: usize) -> usize {
-    TITLE_FILTER.swap(f, Ordering::AcqRel)
+    let prev = TITLE_FILTER.swap(f, Ordering::AcqRel);
+    if crate::hle::era_winrt::is_era_mode() && trace_faults() {
+        static N: AtomicUsize = AtomicUsize::new(0);
+        if N.fetch_add(1, Ordering::Relaxed) < 16 {
+            crate::xlog_info!("ERA: SetUnhandledExceptionFilter({f:#x}), previous={prev:#x}");
+        }
+    }
+    prev
+}
+
+// An ERA runtime can use its last-chance filter for demand paging. Only
+// consider continuable data faults on protected pages in its active window.
+unsafe fn era_page_fault(info: *const EXCEPTION_POINTERS, in_guest: impl FnOnce(usize, usize) -> bool) -> Option<(usize, u32)> {
+    use windows_sys::Win32::Foundation::{GetLastError, SetLastError, EXCEPTION_ACCESS_VIOLATION};
+    use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_NOACCESS, PAGE_READONLY};
+    use windows_sys::Win32::System::SystemServices::EXCEPTION_NONCONTINUABLE;
+    let info = info.as_ref()?;
+    let rec = info.ExceptionRecord.as_ref()?;
+    if info.ContextRecord.is_null() || rec.ExceptionCode != EXCEPTION_ACCESS_VIOLATION || rec.NumberParameters < 2
+        || rec.ExceptionFlags & EXCEPTION_NONCONTINUABLE != 0 {
+        return None;
+    }
+    let (op, addr) = (rec.ExceptionInformation[0], rec.ExceptionInformation[1]);
+    if op > 1 || !in_guest(addr, 1) {
+        return None;
+    }
+    let mut m: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+    let saved = GetLastError();
+    let ok = VirtualQuery(addr as _, &mut m, std::mem::size_of_val(&m));
+    SetLastError(saved);
+    (ok != 0 && m.State == MEM_COMMIT && (m.Protect == PAGE_NOACCESS || (op == 1 && m.Protect == PAGE_READONLY)))
+        .then_some((addr, m.Protect))
+}
+
+unsafe fn call_title_filter(f: usize, info: *const EXCEPTION_POINTERS) -> i32 {
+    match f {
+        0 => 0, // EXCEPTION_CONTINUE_SEARCH
+        f => std::mem::transmute::<usize, unsafe extern "system" fn(*const EXCEPTION_POINTERS) -> i32>(f)(info),
+    }
+}
+
+// Keep normal VEH and frame-based SEH precedence. Only here, after both have
+// declined, can a successful title recovery prevent a permanent crash report.
+// `pending` counts the exceptions nobody recovered. A page fault the title handles
+// is part of its normal run, so it must not make a benchmark look crashed.
+unsafe fn dispatch_unhandled(
+    info: *const EXCEPTION_POINTERS, filter: &AtomicUsize, in_guest: impl FnOnce(usize, usize) -> bool, pending: &AtomicUsize,
+    report: impl FnOnce(),
+) -> i32 {
+    use windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_CONTINUE_EXECUTION;
+    let f = filter.load(Ordering::Acquire);
+    if f != 0 {
+        if let Some((addr, protection)) = era_page_fault(info, in_guest) {
+            static N: AtomicUsize = AtomicUsize::new(0);
+            let trace = trace_faults() && N.fetch_add(1, Ordering::Relaxed) < 32;
+            if trace {
+                crate::xlog_info!("ERA: passing data fault at {addr:#x} (protect={protection:#x}) to title filter {f:#x}");
+            }
+            let result = call_title_filter(f, info);
+            if trace {
+                crate::xlog_info!("ERA: title filter returned {result} for {addr:#x}");
+            }
+            if result != EXCEPTION_CONTINUE_EXECUTION {
+                pending.fetch_add(1, Ordering::AcqRel);
+                report();
+            }
+            return result;
+        }
+    }
+    // The title's filter and our crash diagnostics may run for longer than the
+    // remaining benchmark interval. Do not let the timer terminate either.
+    pending.fetch_add(1, Ordering::AcqRel);
+    report();
+    let disposition = call_title_filter(filter.load(Ordering::Acquire), info);
+    if disposition == EXCEPTION_CONTINUE_EXECUTION {
+        pending.fetch_sub(1, Ordering::AcqRel);
+    }
+    disposition
 }
 
 unsafe extern "system" fn unhandled_filter(info: *const EXCEPTION_POINTERS) -> i32 {
-    // The title's filter and our crash diagnostics may run for longer than the
-    // remaining benchmark interval. Do not let the timer terminate either.
-    UNHANDLED.fetch_add(1, Ordering::AcqRel);
+    dispatch_unhandled(info, &TITLE_FILTER, crate::hle::kernelx::era32::guest_range, &UNHANDLED, || report_unhandled(info))
+}
+
+unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
     crate::hle::d3d12x::real::log_device_removed();
     if !info.is_null() && !(*info).ExceptionRecord.is_null() {
         let rec = &*(*info).ExceptionRecord;
@@ -144,14 +227,6 @@ unsafe extern "system" fn unhandled_filter(info: *const EXCEPTION_POINTERS) -> i
             crate::hle::d3d12x::gpu_history::abort_report();
         }
     }
-    let disposition = match TITLE_FILTER.load(Ordering::Acquire) {
-        0 => 0, // EXCEPTION_CONTINUE_SEARCH
-        f => std::mem::transmute::<usize, unsafe extern "system" fn(*const EXCEPTION_POINTERS) -> i32>(f)(info),
-    };
-    if disposition == -1 { // EXCEPTION_CONTINUE_EXECUTION
-        UNHANDLED.fetch_sub(1, Ordering::AcqRel);
-    }
-    disposition
 }
 
 static ORIG_NT_TERMINATE: AtomicUsize = AtomicUsize::new(0);
@@ -799,9 +874,8 @@ unsafe extern "system" fn cpp_exception_logger(info: *mut EXCEPTION_POINTERS) ->
     // `UCL_TRACE_FAULTS=1`: non-C++ exceptions as they are raised (the first 64), before the
     // title's handlers – a title whose own crash filter ends the process leaves no other trace
     if rec.ExceptionCode != THREAD_NAME && rec.ExceptionCode != CPP {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         static N: AtomicUsize = AtomicUsize::new(0);
-        if *ON.get_or_init(|| std::env::var_os("UCL_TRACE_FAULTS").is_some()) && N.fetch_add(1, Ordering::Relaxed) < 64 {
+        if trace_faults() && N.fetch_add(1, Ordering::Relaxed) < 64 {
             let c = &*(*info).ContextRecord;
             let code = rec.ExceptionCode as u32;
             let detail = if code == 0xC000_0005 && rec.NumberParameters >= 2 {

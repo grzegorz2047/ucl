@@ -759,6 +759,53 @@ fn get_copyable_footprints_x_strips_device_unsupported_uav_on_retry() {
     };
 }
 
+#[test]
+fn realign_xbox_one_footprints_uses_1024_byte_row_pitch() {
+    let mut layouts = [
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: 0,
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(28),
+                Width: 96,
+                Height: 96,
+                Depth: 1,
+                RowPitch: 512,
+            },
+        },
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: 49_152,
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(28),
+                Width: 48,
+                Height: 48,
+                Depth: 1,
+                RowPitch: 256,
+            },
+        },
+    ];
+    let rows = [96u32, 48u32];
+    let row_sizes = [384u64, 192u64];
+    let total = realign_xbox_one_footprints(0, &mut layouts, &rows, &row_sizes);
+    assert_eq!(layouts[0].Offset, 0);
+    assert_eq!(layouts[0].Footprint.RowPitch, 1024);
+    assert_eq!(layouts[1].Offset, 96 * 1024);
+    assert_eq!(layouts[1].Footprint.RowPitch, 1024);
+    assert_eq!(total, 96 * 1024 + 47 * 1024 + 192);
+}
+
+#[test]
+fn xbox_one_footprints_exclude_base_offset_and_pad_intermediate_slices() {
+    let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+    fp.Footprint.RowPitch = 1280;
+    fp.Footprint.Depth = 2;
+    let mut layouts = [fp];
+    let size = realign_xbox_one_footprints(4096, &mut layouts, &[3], &[1100]);
+    assert_eq!(layouts[0].Offset, 4096);
+    assert_eq!(layouts[0].Footprint.RowPitch, 2048);
+    assert_eq!(size, 5 * 2048 + 1100);
+    assert_eq!(realign_xbox_one_footprints(u64::MAX - 512, &mut layouts, &[3], &[1100]), u64::MAX);
+}
+
 fn placed_desc(dim: u32, width: u64, height: u32, format: u32, flags: u32) -> [u8; 0x38] {
     let mut x = [0u8; 0x38];
     x[0..4].copy_from_slice(&dim.to_le_bytes());

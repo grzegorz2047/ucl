@@ -8,17 +8,68 @@ pub unsafe extern "system" fn SetUnhandledExceptionFilter(f: usize) -> usize {
     crate::eh::set_title_filter(f)
 }
 
+/// Suppresses identical consecutive `OutputDebugString` bursts so a tight guest retry loop
+/// cannot saturate the global logger lock or fill the log file with millions of copies.
+const DEBUG_OUTPUT_BURST_LIMIT: u64 = 3;
+
+#[derive(Default)]
+struct DebugOutputDedup {
+    last: String,
+    repeats: u64,
+}
+
+impl DebugOutputDedup {
+    fn record(&mut self, msg: &str) -> (Option<u64>, bool) {
+        if self.repeats > 0 && self.last == msg {
+            self.repeats += 1;
+            return (None, self.repeats <= DEBUG_OUTPUT_BURST_LIMIT);
+        }
+        let suppressed = self.repeats.saturating_sub(DEBUG_OUTPUT_BURST_LIMIT);
+        self.last.clear();
+        self.last.push_str(msg);
+        self.repeats = 1;
+        ((suppressed > 0).then_some(suppressed), true)
+    }
+}
+
+fn log_debug_output(msg: &str) {
+    static DEDUP: std::sync::Mutex<DebugOutputDedup> = std::sync::Mutex::new(DebugOutputDedup {
+        last: String::new(),
+        repeats: 0,
+    });
+    let (suppressed, emit) = {
+        let mut g = DEDUP.lock().unwrap_or_else(|e| e.into_inner());
+        g.record(msg)
+    };
+    if let Some(n) = suppressed {
+        crate::xlog_info!("[debug] (suppressed {n} identical messages)");
+    }
+    if emit {
+        crate::xlog_info!("[debug] {msg}");
+    }
+}
+
 /// The title's debug output (console builds print a lot there) goes to UCL's log as well.
 pub unsafe extern "system" fn OutputDebugStringA(s: *const u8) {
     if let Some(m) = from_ansi_ptr(s) {
-        crate::xlog_info!("[debug] {}", m.trim_end());
+        log_debug_output(m.trim_end());
     }
 }
 
 pub unsafe extern "system" fn OutputDebugStringW(s: *const u16) {
     if let Some(m) = from_wide_ptr(s) {
-        crate::xlog_info!("[debug] {}", m.trim_end());
+        log_debug_output(m.trim_end());
     }
+}
+
+/// Close a handle; if it is a find handle tracked by the VFS hooks (some console callers pass
+/// a `FindFirstFileW` handle to `CloseHandle`), close it through `FindClose` semantics so it
+/// does not raise `STATUS_INVALID_HANDLE` under a debugger or leak a merged find state.
+pub unsafe extern "system" fn CloseHandle(h: HANDLE) -> BOOL {
+    if let Some(ok) = crate::vfs_hooks::close_if_find_handle(h) {
+        return ok;
+    }
+    fnd::CloseHandle(h)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -426,11 +477,24 @@ pub unsafe extern "system" fn RegCloseKey(key: usize) -> u32 {
 
 pub(super) const LOAD_AS_DATA: u32 = 0x2 | 0x20 | 0x40; // DATAFILE | IMAGE_RESOURCE | DATAFILE_EXCLUSIVE
 
+fn blocked_by_offline_network(name: &str, offline: bool) -> bool {
+    if !offline {
+        return false;
+    }
+    let base = name.rsplit(['\\', '/']).next().unwrap_or(name);
+    base.eq_ignore_ascii_case("nsisvc.dll")
+}
+
 fn load_library_impl(name: Option<String>) -> usize {
     let Some(name) = name else {
         unsafe { fnd::SetLastError(fnd::ERROR_INVALID_PARAMETER) };
         return 0;
     };
+    if blocked_by_offline_network(&name, crate::hle::offline_network::enabled()) {
+        crate::xlog_info!("UCL_NETWORK=0: LoadLibrary({name}) → NULL (offline)");
+        unsafe { fnd::SetLastError(fnd::ERROR_MOD_NOT_FOUND) };
+        return 0;
+    }
     match resolver::load_library(&name) {
         Some(h) => {
             crate::xlog_debug!("LoadLibrary({name}) → {h:#x}");
@@ -643,6 +707,27 @@ pub unsafe extern "system" fn GetModuleFileNameA(h: usize, buf: *mut u8, size: u
     }
 }
 
+/// ERA runtimes form relative URIs from the current directory and G:\ paths.
+/// Expose the package drive only while both names refer to the same game root.
+/// The host keeps its real working directory for relative file opens.
+pub unsafe extern "system" fn GetCurrentDirectoryW(size: u32, buf: *mut u16) -> u32 {
+    let vfs = if crate::hle::era_winrt::is_era_mode() { crate::vfs::get() } else { None };
+    current_directory_w(vfs, size, buf)
+}
+
+unsafe fn current_directory_w(era_vfs: Option<&crate::vfs::Vfs>, size: u32, buf: *mut u16) -> u32 {
+    if era_vfs.is_some_and(crate::vfs::Vfs::at_package_root) {
+        const ROOT: [u16; 4] = [b'G' as u16, b':' as u16, b'\\' as u16, 0];
+        // Only the required size includes the terminator.
+        if size < ROOT.len() as u32 || buf.is_null() {
+            return ROOT.len() as u32;
+        }
+        std::ptr::copy_nonoverlapping(ROOT.as_ptr(), buf, ROOT.len());
+        return ROOT.len() as u32 - 1;
+    }
+    windows_sys::Win32::System::Environment::GetCurrentDirectoryW(size, buf)
+}
+
 /// The title's command line when overridden by the launcher or config/patches.toml:
 /// NUL-terminated leaked wide and ANSI copies so previously returned pointers stay valid.
 static COMMAND_LINE: std::sync::Mutex<Option<(&'static [u16], &'static [u8])>> = std::sync::Mutex::new(None);
@@ -761,6 +846,41 @@ mod tests {
 
     fn real_sleep(ms: u32) {
         std::thread::sleep(Duration::from_millis(ms as u64));
+    }
+
+    #[test]
+    fn era_current_directory_reports_the_mounted_package_root() {
+        let import = ImportName::Name { hint: 0, name: "GetCurrentDirectoryW".into() };
+        assert_eq!(resolver::classify("kernelx.dll", &import), resolver::Source::Hle(crate::hle::KERNELX.into()));
+
+        let cwd = std::env::current_dir().unwrap();
+        let mounts = vec![("G:".into(), cwd.to_string_lossy().into_owned())];
+        let vfs = crate::vfs::Vfs::new(&cwd, &std::env::temp_dir(), mounts);
+        unsafe {
+            let mut out = [0xaaaa; 5];
+            assert_eq!(current_directory_w(Some(&vfs), 0, std::ptr::null_mut()), 4);
+            assert_eq!(current_directory_w(Some(&vfs), 3, out.as_mut_ptr()), 4);
+            assert_eq!(out, [0xaaaa; 5]);
+            assert_eq!(current_directory_w(Some(&vfs), 4, out.as_mut_ptr()), 3);
+            assert_eq!(&out[..4], &crate::util::wide(r"G:\")[..]);
+            assert_eq!(out[4], 0xaaaa);
+        }
+    }
+
+    #[test]
+    fn current_directory_keeps_the_host_path_outside_the_era_package_root() {
+        let cwd = std::env::current_dir().unwrap();
+        let other = cwd.join("other-package");
+        let mounts = vec![("G:".into(), other.to_string_lossy().into_owned())];
+        let remapped = crate::vfs::Vfs::new(&cwd, &std::env::temp_dir(), mounts.clone());
+        let elsewhere = crate::vfs::Vfs::new(&other, &std::env::temp_dir(), mounts);
+        let expected = crate::util::wide(&cwd.to_string_lossy());
+        for vfs in [None, Some(&remapped), Some(&elsewhere)] {
+            let mut out = vec![0u16; expected.len()];
+            let n = unsafe { current_directory_w(vfs, out.len() as u32, out.as_mut_ptr()) };
+            assert_eq!(n as usize, expected.len() - 1);
+            assert_eq!(out, expected);
+        }
     }
 
     #[test]
@@ -917,5 +1037,29 @@ mod tests {
             took < Duration::from_secs(2),
             "returned after {took:?}: non-PSO PcCall bypassed bounded stall_cap"
         );
+    }
+
+    #[test]
+    fn debug_output_dedup_suppresses_consecutive_bursts_and_reports_count() {
+        let mut d = DebugOutputDedup::default();
+        assert_eq!(d.record("alpha"), (None, true));
+        assert_eq!(d.record("alpha"), (None, true));
+        assert_eq!(d.record("alpha"), (None, true));
+        assert_eq!(d.record("alpha"), (None, false));
+        assert_eq!(d.record("alpha"), (None, false));
+        assert_eq!(d.record("beta"), (Some(2), true));
+        assert_eq!(d.record("gamma"), (None, true));
+    }
+
+    #[test]
+    fn offline_network_blocks_only_nsisvc_dll_case_insensitively() {
+        assert!(blocked_by_offline_network("nsisvc.dll", true));
+        assert!(blocked_by_offline_network("NSISVC.DLL", true));
+        assert!(blocked_by_offline_network(r"C:\Windows\System32\NsiSvc.dll", true));
+        assert!(blocked_by_offline_network("sys/nsisvc.dll", true));
+        assert!(!blocked_by_offline_network("nsisvc.dll", false));
+        assert!(!blocked_by_offline_network("nsisvc.dll.bak", true));
+        assert!(!blocked_by_offline_network("winnsi.dll", true));
+        assert!(!blocked_by_offline_network("kernelbase.dll", true));
     }
 }

@@ -22,6 +22,7 @@ use windows_sys::Win32::Foundation::SetLastError;
 pub const NETOFF: &str = "ucl-netoff.dll";
 
 const ERROR_WINHTTP_NAME_NOT_RESOLVED: u32 = 12007;
+const ERROR_NO_DATA: u32 = 232;
 const WSAENETUNREACH: i32 = 10051;
 const WSAHOST_NOT_FOUND: i32 = 11001;
 
@@ -236,7 +237,7 @@ pub fn install_system_hooks() {
     ONCE.call_once(|| unsafe {
         let mut unused = O_UNUSED.iter();
         let mut spare = || unused.next().expect("enough spare trampolines");
-        let hooks: [(&str, &str, usize, &AtomicUsize); 19] = [
+        let hooks: [(&str, &str, usize, &AtomicUsize); 20] = [
             ("winhttp.dll", "WinHttpSendRequest", send_request as usize, spare()),
             ("winhttp.dll", "WinHttpConnect", null_handle_winhttp as usize, spare()),
             ("wininet.dll", "InternetConnectA", null_handle_inet8 as usize, spare()),
@@ -247,6 +248,7 @@ pub fn install_system_hooks() {
             ("wininet.dll", "HttpSendRequestW", false_inet5 as usize, spare()),
             ("wininet.dll", "HttpSendRequestExA", false_inet5 as usize, spare()),
             ("wininet.dll", "HttpSendRequestExW", false_inet5 as usize, spare()),
+            ("iphlpapi.dll", "GetAdaptersAddresses", get_adapters_addresses as usize, spare()),
             ("ws2_32.dll", "connect", connect as usize, &O_CONNECT),
             ("ws2_32.dll", "WSAConnect", wsa_connect as usize, spare()),
             ("ws2_32.dll", "sendto", sendto as usize, &O_SENDTO),
@@ -297,6 +299,20 @@ unsafe extern "system" fn false_inet5(_req: *mut c_void, _a: *const c_void, _b: 
     note("HttpSendRequest");
     SetLastError(ERROR_WINHTTP_NAME_NOT_RESOLVED);
     0
+}
+
+unsafe extern "system" fn get_adapters_addresses(
+    _family: u32,
+    _flags: u32,
+    _reserved: *mut c_void,
+    _addrs: *mut c_void,
+    size: *mut u32,
+) -> u32 {
+    note("GetAdaptersAddresses");
+    if !size.is_null() {
+        *size = 0;
+    }
+    ERROR_NO_DATA
 }
 
 unsafe extern "system" fn send_request(_req: *mut c_void, _headers: *const u16, _hlen: u32, _opt: *const c_void, _olen: u32, _total: u32, _ctx: usize) -> i32 {

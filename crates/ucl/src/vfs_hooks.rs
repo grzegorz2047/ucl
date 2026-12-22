@@ -1074,9 +1074,73 @@ struct MergedFind {
 }
 
 static MERGED: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
+static OS_FINDS: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
+static FIND_HANDLE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 fn is_merged(h: HANDLE) -> bool {
+    if FIND_HANDLE_COUNT.load(Ordering::Acquire) == 0 {
+        return false;
+    }
     MERGED.lock().ok().and_then(|g| g.as_ref().map(|s| s.contains(&(h as usize)))).unwrap_or(false)
+}
+
+fn track_merged_find(h: HANDLE) {
+    if h.is_null() || h == INVALID_HANDLE_VALUE {
+        return;
+    }
+    if MERGED.lock().unwrap().get_or_insert_with(HashSet::new).insert(h as usize) {
+        FIND_HANDLE_COUNT.fetch_add(1, Ordering::Release);
+    }
+}
+
+pub(crate) fn track_os_find(h: HANDLE) {
+    if h.is_null() || h == INVALID_HANDLE_VALUE {
+        return;
+    }
+    if OS_FINDS.lock().unwrap().get_or_insert_with(HashSet::new).insert(h as usize) {
+        FIND_HANDLE_COUNT.fetch_add(1, Ordering::Release);
+    }
+}
+
+/// Remove `h` from the tracked find-handle sets. Returns `Some(true)` for a merged VFS find
+/// handle, `Some(false)` for a real OS find handle, or `None` if `h` is not tracked.
+fn untrack_find_handle(h: HANDLE) -> Option<bool> {
+    if h.is_null() || h == INVALID_HANDLE_VALUE || FIND_HANDLE_COUNT.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let key = h as usize;
+    if MERGED.lock().ok().and_then(|mut g| g.as_mut().map(|s| s.remove(&key))).unwrap_or(false) {
+        FIND_HANDLE_COUNT.fetch_sub(1, Ordering::Release);
+        return Some(true);
+    }
+    if OS_FINDS.lock().ok().and_then(|mut g| g.as_mut().map(|s| s.remove(&key))).unwrap_or(false) {
+        FIND_HANDLE_COUNT.fetch_sub(1, Ordering::Release);
+        return Some(false);
+    }
+    None
+}
+
+unsafe fn call_orig_find_close(h: HANDLE) -> i32 {
+    let f = O_FIND_CLOSE.load(Ordering::Acquire);
+    if f != 0 {
+        std::mem::transmute::<usize, FnFindClose>(f)(h)
+    } else {
+        windows_sys::Win32::Storage::FileSystem::FindClose(h)
+    }
+}
+
+/// If `h` is a find handle tracked by the VFS hooks, close it via `FindClose` semantics and
+/// return `Some(result)`. Returns `None` for any other handle (cheap atomic fast-path when empty).
+pub(crate) fn close_if_find_handle(h: HANDLE) -> Option<i32> {
+    let merged = untrack_find_handle(h)?;
+    unsafe {
+        if merged {
+            drop(Box::from_raw(h as *mut MergedFind));
+            Some(1)
+        } else {
+            Some(call_orig_find_close(h))
+        }
+    }
 }
 
 fn name_of(d: &WIN32_FIND_DATAW) -> String {
@@ -1164,7 +1228,12 @@ unsafe fn find_first_vfs(path: &str, out: *mut WIN32_FIND_DATAW) -> Option<Resul
         Target::Translated(p) => {
             let first = orig!(O_FIND_FIRST_EX_W as FnFindFirstExW);
             let h = first(wide(&p).as_ptr(), 0, out as *mut c_void, 0, std::ptr::null(), 0);
-            Some(if h == INVALID_HANDLE_VALUE { Err(windows_sys::Win32::Foundation::GetLastError()) } else { Ok(h) })
+            if h == INVALID_HANDLE_VALUE {
+                Some(Err(windows_sys::Win32::Foundation::GetLastError()))
+            } else {
+                track_os_find(h);
+                Some(Ok(h))
+            }
         }
         Target::Game { rel } => {
             let items = match collect_game_entries(v, &rel, |p| collect(p)) {
@@ -1173,7 +1242,7 @@ unsafe fn find_first_vfs(path: &str, out: *mut WIN32_FIND_DATAW) -> Option<Resul
             };
             *out = items[0];
             let h = Box::into_raw(Box::new(MergedFind { items, pos: 1 })) as HANDLE;
-            MERGED.lock().unwrap().get_or_insert_with(HashSet::new).insert(h as usize);
+            track_merged_find(h);
             Some(Ok(h))
         }
     }
@@ -1185,12 +1254,22 @@ unsafe extern "system" fn hk_find_first_ex_w(n: *const u16, lvl: i32, data: *mut
     // advisory – a file system without directory filtering ignores it and lists everything –
     // so it is listed like a name match.
     if lvl > 1 || op > 1 {
-        return orig(n, lvl, data, op, filt, fl);
+        let h = orig(n, lvl, data, op, filt, fl);
+        track_os_find(h);
+        return h;
     }
     let Some(_g) = Guard::enter() else { return orig(n, lvl, data, op, filt, fl) };
-    let Some(path) = from_wide_ptr(n) else { return orig(n, lvl, data, op, filt, fl) };
+    let Some(path) = from_wide_ptr(n) else {
+        let h = orig(n, lvl, data, op, filt, fl);
+        track_os_find(h);
+        return h;
+    };
     match find_first_vfs(&path, data as *mut WIN32_FIND_DATAW) {
-        None => orig(n, lvl, data, op, filt, fl),
+        None => {
+            let h = orig(n, lvl, data, op, filt, fl);
+            track_os_find(h);
+            h
+        }
         Some(Ok(h)) => h,
         Some(Err(e)) => {
             SetLastError(e);
@@ -1202,9 +1281,17 @@ unsafe extern "system" fn hk_find_first_ex_w(n: *const u16, lvl: i32, data: *mut
 unsafe extern "system" fn hk_find_first_w(n: *const u16, data: *mut WIN32_FIND_DATAW) -> HANDLE {
     let orig = orig!(O_FIND_FIRST_W as FnFindFirstW);
     let Some(_g) = Guard::enter() else { return orig(n, data) };
-    let Some(path) = from_wide_ptr(n) else { return orig(n, data) };
+    let Some(path) = from_wide_ptr(n) else {
+        let h = orig(n, data);
+        track_os_find(h);
+        return h;
+    };
     match find_first_vfs(&path, data) {
-        None => orig(n, data),
+        None => {
+            let h = orig(n, data);
+            track_os_find(h);
+            h
+        }
         Some(Ok(h)) => h,
         Some(Err(e)) => {
             SetLastError(e);
@@ -1233,10 +1320,18 @@ unsafe fn w_to_a(w: &WIN32_FIND_DATAW, a: *mut WIN32_FIND_DATAA) {
 unsafe extern "system" fn hk_find_first_a(n: *const u8, data: *mut WIN32_FIND_DATAA) -> HANDLE {
     let orig = orig!(O_FIND_FIRST_A as FnFindFirstA);
     let Some(_g) = Guard::enter() else { return orig(n, data) };
-    let Some(path) = from_ansi_ptr(n) else { return orig(n, data) };
+    let Some(path) = from_ansi_ptr(n) else {
+        let h = orig(n, data);
+        track_os_find(h);
+        return h;
+    };
     let mut w: WIN32_FIND_DATAW = std::mem::zeroed();
     match find_first_vfs(&path, &mut w) {
-        None => orig(n, data),
+        None => {
+            let h = orig(n, data);
+            track_os_find(h);
+            h
+        }
         Some(Ok(h)) => {
             w_to_a(&w, data);
             h
@@ -1288,16 +1383,11 @@ unsafe extern "system" fn hk_find_next_a(h: HANDLE, data: *mut WIN32_FIND_DATAA)
 }
 
 unsafe extern "system" fn hk_find_close(h: HANDLE) -> i32 {
-    let was = MERGED
-        .lock()
-        .ok()
-        .and_then(|mut g| g.as_mut().map(|s| s.remove(&(h as usize))))
-        .unwrap_or(false);
-    if was {
+    if let Some(true) = untrack_find_handle(h) {
         drop(Box::from_raw(h as *mut MergedFind));
         return 1;
     }
-    orig!(O_FIND_CLOSE as FnFindClose)(h)
+    call_orig_find_close(h)
 }
 
 // ---------------------------------------------------------------------------------------

@@ -1,6 +1,20 @@
 #![cfg(feature = "t-core-host")]
 use super::*;
 
+#[test]
+fn era_root_relative_opens_use_the_package_drive() {
+    let cwd = std::env::current_dir().unwrap();
+    let mounts = vec![("G:".into(), cwd.to_string_lossy().into_owned())];
+    let vfs = Vfs::new(&cwd, &std::env::temp_dir(), mounts);
+    for path in [r"\data\sound.bank", "/data/sound.bank", r"\..\data\sound.bank"] {
+        assert_eq!(vfs.classify_current_drive(path, true), Target::Game { rel: r"data\sound.bank".into() });
+        assert_eq!(vfs.classify_current_drive(path, false), vfs.classify_with(path, full_path));
+    }
+    for path in [r"\\server\share", r"\\?\Volume{xyz}\data", r"\??\USB#device", r"\\.\pipe\test"] {
+        assert_eq!(vfs.classify_current_drive(path, true), Target::Pass);
+    }
+}
+
 struct Fixture {
     dir: PathBuf,
     vfs: Vfs,
@@ -32,6 +46,55 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+#[test]
+fn era_persistent_directory_and_drive_share_one_partition() {
+    let f = Fixture::new("era_pls");
+    let data = f.dir.join("ucldata");
+    let pls = data.join("pls");
+    let temp = data.join("temp");
+    let v = Vfs::new(&f.game(), &data, vec![
+        ("T:".into(), temp.to_string_lossy().into_owned()),
+        ("S:".into(), pls.to_string_lossy().into_owned()),
+    ]);
+    let translated = |path, era| match v.classify_current_drive(path, era) {
+        Target::Translated(p) => PathBuf::from(p),
+        other => panic!("unexpected target {other:?}"),
+    };
+    let partition = r"T:\PersistentLocalStorage\Partition0";
+    assert_eq!(translated(partition, false), temp.join(r"PersistentLocalStorage\Partition0"));
+    assert!(!pls.exists());
+    // A single CreateDirectory must work, without creating its parent first.
+    let dir = translated(partition, true);
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("RawPartition"), b"keep").unwrap();
+    let file = translated(r"S:\Partition0\RawPartition", true);
+    assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+    assert_eq!(v.pls_root_for(&file.to_string_lossy()), Some(pls.as_path()));
+    assert_eq!(translated("t:/PERSISTENTlocalStorage/", true), pls);
+    assert_eq!(translated(r"T:\PersistentLocalStorage\..\..\Partition0", true), dir);
+    assert_eq!(translated(r"T:\PersistentLocalStorage2\save", true), temp.join(r"PersistentLocalStorage2\save"));
+    assert_eq!(translated(r"T:\other", true), temp.join("other"));
+    assert_eq!(translated(partition, false), temp.join(r"PersistentLocalStorage\Partition0"));
+}
+
+#[test]
+fn explicit_persistent_directory_mount_wins_and_respects_the_package() {
+    let f = Fixture::new("era_pls_override");
+    let data = f.dir.join("ucldata");
+    let custom = f.dir.join("custom");
+    let mounted = |dir: &Path| Vfs::new(&f.game(), &data, vec![
+        ("T:".into(), data.join("temp").to_string_lossy().into_owned()),
+        (r"t:\PERSISTENTLocalStorage\".into(), dir.to_string_lossy().into_owned()),
+    ]);
+    let path = r"T:\PersistentLocalStorage\..\file";
+    assert_eq!(mounted(&custom).classify_current_drive(path, true),
+        Target::Translated(custom.join("file").to_string_lossy().into_owned()));
+    assert!(custom.is_dir());
+    let protected = f.game().join("readonly");
+    assert_eq!(mounted(&protected).classify_current_drive(path, true), Target::Game { rel: r"readonly\file".into() });
+    assert!(!protected.exists());
 }
 
 #[test]

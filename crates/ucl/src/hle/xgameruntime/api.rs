@@ -79,9 +79,9 @@ const XPLS_V1_IID: Guid = g(0xd29411df_0794_4553_8b27_95fc02d0f75d);
 pub const XGAME: Guid = g(0x973a344e_24bf_4d0f_8457_56c534892b29);
 const XGAME_V1_IID: Guid = g(0x50849859_0ad8_4f81_80e4_5bc78626f852);
 pub const XSYSTEM: Guid = g(0xe349bd1a_fc20_4e40_b99c_4178cc6b409f);
-const XSYSTEM_V2_IID: Guid = g(0x67ce4bfc_b1d1_4ac7_bc3a_cb9219a97a85);
-/// console GDK XSystem v3 IID: XSystemGetAppSpecificDeviceId is at slot 4 (not slot 5)
-const XSYSTEM_V3_IID: Guid = g(0x6fd71f09_7513_49f0_89bc_bfaf5df6f852);
+const XSYSTEM_67CE4BFC_IID: Guid = g(0x67ce4bfc_b1d1_4ac7_bc3a_cb9219a97a85);
+const XSYSTEM_DADC2895_IID: Guid = g(0xdadc2895_34b0_4ef5_a83e_45114d629b80);
+const XSYSTEM_6FD71F09_IID: Guid = g(0x6fd71f09_7513_49f0_89bc_bfaf5df6f852);
 const XANALYTICS: Guid = g(0xb884675d_b738_4a9c_815d_9a9a1e0c6c9b);
 const XFEATURE: Guid = g(0x8836fe87_edb9_4fe3_8dad_05f0d2cd5b40);
 const XDISPLAY: Guid = g(0x1b339674_328d_4283_a200_3171f18d3639);
@@ -628,7 +628,6 @@ fn legacy_iface(
 /// from the PC GDK 261000 table.
 fn legacy_ifaces() -> Vec<Iface> {
     let pkg = xpackage();
-    let sys = xsystem();
     let pkg_v1 = [
         (3, "XPackageGetCurrentProcessPackageIdentifier"),
         (4, "XPackageIsPackagedProcess"),
@@ -666,11 +665,9 @@ fn legacy_ifaces() -> Vec<Iface> {
         (35, "XPackageEnumeratePackages"),
         (36, "XPackageRegisterPackageInstalled"),
     ];
-    let sys_v3 = [(4, "XSystemGetAppSpecificDeviceId")];
     vec![
         legacy_iface("XPackage", XPACKAGE, XPACKAGE_V1_IID, &pkg_v1, &pkg),
         legacy_iface("XPackage", XPACKAGE, XPACKAGE_V2_IID, &pkg_v2, &pkg),
-        legacy_iface("XSystem", XSYSTEM, XSYSTEM_V3_IID, &sys_v3, &sys),
     ]
 }
 
@@ -723,7 +720,7 @@ fn objects() -> &'static [&'static Obj] {
             }
             match f.clsid {
                 c if c == XUSER => f.iids.push(XUSER_V2_IID),
-                c if c == XSYSTEM => f.iids.push(XSYSTEM_V2_IID),
+                c if c == XSYSTEM => f.iids.extend([XSYSTEM_67CE4BFC_IID, XSYSTEM_DADC2895_IID, XSYSTEM_6FD71F09_IID]),
                 c if c == XGAME => f.iids.push(XGAME_V1_IID),
                 c if c == XPLS => f.iids.push(XPLS_V1_IID),
                 c if c == XNETWORKING => f.iids.push(XNETWORKING),

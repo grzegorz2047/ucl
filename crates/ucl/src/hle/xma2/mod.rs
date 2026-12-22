@@ -1832,6 +1832,39 @@ impl StreamDecoder {
     }
 }
 
+/// One stream decoded frame by frame, for a caller that walks the packets itself.
+pub(crate) struct FrameDecoder(Box<StreamDecoder>);
+
+impl FrameDecoder {
+    pub(crate) fn new(channels: usize, sample_rate: u32) -> Self {
+        let _ = static_tables();
+        Self(Box::new(StreamDecoder::new(Version::Xma2, channels, sample_rate)))
+    }
+
+    /// Decode the frame in the `bits` bits at bit `start` of `data`, its length field included.
+    /// Returns whether another frame follows it, or `None` for a damaged one. No frame is held
+    /// back: a decoder context puts out the first one of a stream as well.
+    pub(crate) fn decode(
+        &mut self,
+        data: &[u8],
+        start: usize,
+        bits: usize,
+        out: &mut [[f32; SAMPLES_PER_FRAME]; MAX_CHANNELS_PER_STREAM],
+    ) -> Option<bool> {
+        let s = &mut *self.0;
+        let mut reader = BitReader::new(data, start + bits);
+        reader.skip_bits(start);
+        s.packet_loss = false;
+        s.save_bits(&mut reader, bits, false);
+        if s.packet_loss {
+            return None;
+        }
+        s.skip_frame = false;
+        let (more, _) = s.decode_frame(out);
+        (!s.packet_loss).then_some(more)
+    }
+}
+
 // ---------------------------------------------------------------------------------------
 // Multi-stream XMA1 / XMA2 Decoder
 // ---------------------------------------------------------------------------------------

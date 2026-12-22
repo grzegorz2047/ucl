@@ -37,6 +37,11 @@ after the first native use can still fail with `0x80070005`. In PowerShell, set
 chains, or `'0'` for immediate flip creation. Use `Remove-Item Env:UCL_D3D11_BLT`
 to restore automatic selection.
 
+On Windows the Xbox One ERA title bar shows FPS over intervals of at least one
+second. Check that the rate drops to zero when presentation stops. A successful
+present array counts as one frame even when it updates several swap chains.
+Wine skips caption updates to avoid painting over the live image.
+
 ## 4. Run the merge-check locally
 
 Never modify `main` or test against a stale base:

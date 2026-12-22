@@ -203,8 +203,11 @@ pub fn is_xbox(blob: &[u8]) -> bool {
 
 /// Xbox One (`d3d12_x.dll`) shader containers often embed real LLVM/DXIL bitcode (`BC\xC0\xDE`)
 /// inside XDAT entry `0x07` (`XDAT_NESTED_HEADER`) instead of `"NOBC"`.
-/// When present, rebuild a clean PC-compatible DXBC/DXIL container with the XDAT wrapper stripped
-/// and a freshly computed retail DXBC digest so PC Direct3D 12 can run the shader natively.
+/// When present, rebuild a clean PC-compatible DXBC/DXIL container with the XDAT wrapper stripped,
+/// Xbox-specific LLVM bitcode metadata sanitized (`dxil-ms-xb*` -> `dxil-ms-dx`, `xbox.*` named
+/// metadata dropped), optional `STAT` reflection omitted, exact contiguous part packing (no
+/// inter-part padding), and a freshly computed retail DXBC digest so PC Direct3D 12 can run the
+/// shader natively.
 pub fn extract_embedded_dxil(blob: &[u8]) -> Option<Vec<u8>> {
     let parts = container_parts(blob)?;
     let (dxil_part, x) = find_xdat(blob)?;
@@ -217,20 +220,38 @@ pub fn extract_embedded_dxil(blob: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let bc_off = rd32(nested_bytes, 0x10)? as usize;
+    let bc_size = rd32(nested_bytes, 0x14)? as usize;
     let bc_abs = 8usize.checked_add(bc_off)?;
     if nested_bytes.get(bc_abs..bc_abs + 4) != Some(b"BC\xc0\xde") {
         return None;
     }
 
-    // Rebuild DXBC container replacing the DXIL part with `nested_bytes`.
+    let sanitized_nested: Option<Vec<u8>> = nested_bytes
+        .get(bc_abs..bc_abs.checked_add(bc_size)?)
+        .and_then(sanitize_xbox_dxil_bitcode)
+        .map(|new_bc| {
+            let mut rebuilt = Vec::with_capacity(bc_abs + new_bc.len());
+            rebuilt.extend_from_slice(&nested_bytes[..bc_abs]);
+            let total_dwords = ((bc_abs + new_bc.len()) / 4) as u32;
+            rebuilt[4..8].copy_from_slice(&total_dwords.to_le_bytes());
+            rebuilt[0x14..0x18].copy_from_slice(&(new_bc.len() as u32).to_le_bytes());
+            rebuilt.extend_from_slice(&new_bc);
+            rebuilt
+        });
+    let dxil_payload: &[u8] = sanitized_nested.as_deref().unwrap_or(nested_bytes);
+
+    // Rebuild DXBC container replacing the DXIL part with `dxil_payload` and dropping optional
+    // `STAT` reflection (which mirrors the Xbox target triple and is unused by D3D12 runtime).
+    // DXBC parts must be packed contiguously with no inter-part padding: odd-sized signature parts
+    // (such as `ISG1`/`OSG1`) fail container validation if padded.
     let mut new_parts: Vec<(&[u8], &[u8])> = Vec::with_capacity(parts.len());
     for p in &parts {
         let fcc = p.fourcc.as_bytes();
-        if fcc.len() != 4 {
+        if fcc.len() != 4 || p.fourcc == "STAT" {
             continue;
         }
         if p.fourcc == "DXIL" {
-            new_parts.push((b"DXIL", nested_bytes));
+            new_parts.push((b"DXIL", dxil_payload));
         } else {
             new_parts.push((fcc, &blob[p.offset..p.offset + p.size]));
         }
@@ -239,7 +260,7 @@ pub fn extract_embedded_dxil(blob: &[u8]) -> Option<Vec<u8>> {
     let header_size = 32 + new_parts.len() * 4;
     let mut total_size = header_size;
     for &(_, data) in &new_parts {
-        total_size += 8 + ((data.len() + 3) & !3);
+        total_size += 8 + data.len();
     }
 
     let mut out = Vec::with_capacity(total_size);
@@ -252,20 +273,407 @@ pub fn extract_embedded_dxil(blob: &[u8]) -> Option<Vec<u8>> {
     let mut cur = header_size;
     for &(_, data) in &new_parts {
         out.extend_from_slice(&(cur as u32).to_le_bytes());
-        cur += 8 + ((data.len() + 3) & !3);
+        cur += 8 + data.len();
     }
     for &(fcc, data) in &new_parts {
         out.extend_from_slice(fcc);
         out.extend_from_slice(&(data.len() as u32).to_le_bytes());
         out.extend_from_slice(data);
-        while out.len() % 4 != 0 {
-            out.push(0);
-        }
     }
 
     let digest = super::dxil::container::hash(&out[20..]);
     out[4..20].copy_from_slice(&digest);
     Some(out)
+}
+
+/// Rewrite Xbox-specific LLVM 3.7 bitcode markers inside an embedded DXIL payload so PC DXIL
+/// validation and D3D12 accept it cleanly:
+/// - `MODULE_CODE_TRIPLE` (`"dxil-ms-xb*"` -> `"dxil-ms-dx"`),
+/// - `METADATA_NAME` starting with `"xbox."` (e.g. `xbox.compiler.options`) and its paired
+///   `METADATA_NAMED_NODE` are omitted.
+///
+/// All other subblocks (`TYPE`, `CONSTANTS`, `FUNCTION`, `VALUE_SYMTAB`, `BLOCKINFO`, etc.) are
+/// copied verbatim at word granularity. Returns `None` if the input is not a full LLVM bitstream
+/// or contains no Xbox-specific records.
+fn sanitize_xbox_dxil_bitcode(bc: &[u8]) -> Option<Vec<u8>> {
+    const BLOCKINFO_BLOCK_ID: u32 = 0;
+    const MODULE_BLOCK_ID: u32 = 8;
+    const METADATA_BLOCK_ID: u32 = 15;
+    const MODULE_CODE_TRIPLE: u32 = 2;
+    const METADATA_NAME: u32 = 4;
+    const METADATA_NAMED_NODE: u32 = 10;
+
+    #[derive(Clone, Copy)]
+    enum Op {
+        Lit(u64),
+        Fixed(u32),
+        Vbr(u32),
+        Char6,
+        ArrFixed(u32),
+        ArrVbr(u32),
+        ArrChar6,
+    }
+
+    struct Reader<'a> {
+        data: &'a [u8],
+        pos: usize,
+    }
+    impl<'a> Reader<'a> {
+        fn read(&mut self, w: u32) -> Option<u64> {
+            if w > 64 || self.pos.checked_add(w as usize)? > self.data.len() * 8 {
+                return None;
+            }
+            let mut v = 0u64;
+            for i in 0..w {
+                let bit = (self.data[self.pos >> 3] >> (self.pos & 7)) & 1;
+                v |= u64::from(bit) << i;
+                self.pos += 1;
+            }
+            Some(v)
+        }
+        fn vbr(&mut self, w: u32) -> Option<u64> {
+            if w < 2 || w > 32 {
+                return None;
+            }
+            let hi = 1u64 << (w - 1);
+            let mut v = 0u64;
+            let mut shift = 0u32;
+            loop {
+                let c = self.read(w)?;
+                if shift < 64 {
+                    v |= (c & (hi - 1)).wrapping_shl(shift);
+                }
+                shift = shift.saturating_add(w - 1);
+                if c & hi == 0 {
+                    return Some(v);
+                }
+                if shift > 70 {
+                    return None;
+                }
+            }
+        }
+        fn align32(&mut self) -> Option<()> {
+            let rem = self.pos & 31;
+            if rem != 0 {
+                self.pos = self.pos.checked_add(32 - rem)?;
+            }
+            (self.pos <= self.data.len() * 8).then_some(())
+        }
+        fn read_u32_aligned(&mut self) -> Option<u32> {
+            self.align32()?;
+            let off = self.pos >> 3;
+            let w = rd32(self.data, off)?;
+            self.pos += 32;
+            Some(w)
+        }
+        fn decode_char6(v: u64) -> u64 {
+            match v {
+                0..=25 => (b'a' as u64) + v,
+                26..=51 => (b'A' as u64) + (v - 26),
+                52..=61 => (b'0' as u64) + (v - 52),
+                62 => b'.' as u64,
+                _ => b'_' as u64,
+            }
+        }
+        fn read_abbrev_def(&mut self) -> Option<Vec<Op>> {
+            let n = self.vbr(5)? as usize;
+            let mut ops = Vec::with_capacity(n);
+            let mut i = 0;
+            while i < n {
+                if self.read(1)? != 0 {
+                    ops.push(Op::Lit(self.vbr(8)?));
+                } else {
+                    match self.read(3)? {
+                        1 => ops.push(Op::Fixed(self.vbr(5)? as u32)),
+                        2 => ops.push(Op::Vbr(self.vbr(5)? as u32)),
+                        3 => {
+                            i += 1;
+                            if i >= n || self.read(1)? != 0 {
+                                return None;
+                            }
+                            match self.read(3)? {
+                                1 => ops.push(Op::ArrFixed(self.vbr(5)? as u32)),
+                                2 => ops.push(Op::ArrVbr(self.vbr(5)? as u32)),
+                                4 => ops.push(Op::ArrChar6),
+                                _ => return None,
+                            }
+                        }
+                        4 => ops.push(Op::Char6),
+                        _ => return None,
+                    }
+                }
+                i += 1;
+            }
+            Some(ops)
+        }
+        fn read_abbrev_rec(&mut self, ops: &[Op]) -> Option<(u32, Vec<u64>)> {
+            let mut vals = Vec::with_capacity(ops.len());
+            for &op in ops {
+                match op {
+                    Op::Lit(v) => vals.push(v),
+                    Op::Fixed(w) => vals.push(self.read(w)?),
+                    Op::Vbr(w) => vals.push(self.vbr(w)?),
+                    Op::Char6 => vals.push(Self::decode_char6(self.read(6)?)),
+                    Op::ArrFixed(w) => {
+                        let cnt = self.vbr(6)? as usize;
+                        for _ in 0..cnt {
+                            vals.push(self.read(w)?);
+                        }
+                    }
+                    Op::ArrVbr(w) => {
+                        let cnt = self.vbr(6)? as usize;
+                        for _ in 0..cnt {
+                            vals.push(self.vbr(w)?);
+                        }
+                    }
+                    Op::ArrChar6 => {
+                        let cnt = self.vbr(6)? as usize;
+                        for _ in 0..cnt {
+                            vals.push(Self::decode_char6(self.read(6)?));
+                        }
+                    }
+                }
+            }
+            let (&code, rest) = vals.split_first()?;
+            Some((code as u32, rest.to_vec()))
+        }
+    }
+
+    struct Writer {
+        out: Vec<u8>,
+        acc: u64,
+        nbits: u32,
+        blocks: Vec<(usize, u32)>,
+        width: u32,
+    }
+    impl Writer {
+        fn new(cap: usize) -> Self {
+            let mut out = Vec::with_capacity(cap);
+            out.extend_from_slice(b"BC\xc0\xde");
+            Self { out, acc: 0, nbits: 0, blocks: Vec::new(), width: 2 }
+        }
+        fn emit(&mut self, value: u64, width: u32) {
+            self.acc |= value << self.nbits;
+            self.nbits += width;
+            while self.nbits >= 8 {
+                self.out.push(self.acc as u8);
+                self.acc >>= 8;
+                self.nbits -= 8;
+            }
+        }
+        fn vbr(&mut self, mut value: u64, width: u32) {
+            let hi = 1u64 << (width - 1);
+            while value >= hi {
+                self.emit((value & (hi - 1)) | hi, width);
+                value >>= width - 1;
+            }
+            self.emit(value, width);
+        }
+        fn align32(&mut self) {
+            if self.nbits > 0 {
+                self.emit(0, 8 - self.nbits);
+            }
+            while self.out.len() % 4 != 0 {
+                self.out.push(0);
+            }
+        }
+        fn enter_block(&mut self, bid: u32, aw: u32) {
+            self.emit(1, self.width);
+            self.vbr(u64::from(bid), 8);
+            self.vbr(u64::from(aw), 4);
+            self.align32();
+            let at = self.out.len();
+            self.out.extend_from_slice(&[0; 4]);
+            self.blocks.push((at, self.width));
+            self.width = aw;
+        }
+        fn end_block(&mut self) {
+            self.emit(0, self.width);
+            self.align32();
+            let (at, outer) = self.blocks.pop().unwrap();
+            let words = ((self.out.len() - at - 4) / 4) as u32;
+            self.out[at..at + 4].copy_from_slice(&words.to_le_bytes());
+            self.width = outer;
+        }
+        fn record(&mut self, code: u32, ops: &[u64]) {
+            self.emit(3, self.width);
+            self.vbr(u64::from(code), 6);
+            self.vbr(ops.len() as u64, 6);
+            for &op in ops {
+                self.vbr(op, 6);
+            }
+        }
+        fn raw_block(&mut self, bid: u32, aw: u32, raw_bytes: &[u8]) {
+            self.emit(1, self.width);
+            self.vbr(u64::from(bid), 8);
+            self.vbr(u64::from(aw), 4);
+            self.align32();
+            let words = (raw_bytes.len() / 4) as u32;
+            self.out.extend_from_slice(&words.to_le_bytes());
+            self.out.extend_from_slice(raw_bytes);
+        }
+    }
+
+    fn ops_as_bytes(ops: &[u64]) -> Option<Vec<u8>> {
+        let mut out = Vec::with_capacity(ops.len());
+        for &v in ops {
+            if v > 0xFF {
+                return None;
+            }
+            out.push(v as u8);
+        }
+        Some(out)
+    }
+
+    fn parse_blockinfo(
+        r: &mut Reader<'_>,
+        end_bit: usize,
+        aw: u32,
+        blockinfo: &mut std::collections::HashMap<u32, Vec<Vec<Op>>>,
+    ) -> Option<()> {
+        let mut cur_bid: Option<u32> = None;
+        while r.pos < end_bit {
+            match r.read(aw)? {
+                0 => {
+                    r.align32()?;
+                    break;
+                }
+                2 => {
+                    let ab = r.read_abbrev_def()?;
+                    if let Some(bid) = cur_bid {
+                        blockinfo.entry(bid).or_default().push(ab);
+                    }
+                }
+                3 => {
+                    let code = r.vbr(6)? as u32;
+                    let n = r.vbr(6)? as usize;
+                    let mut ops = Vec::with_capacity(n);
+                    for _ in 0..n {
+                        ops.push(r.vbr(6)?);
+                    }
+                    if code == 1 {
+                        cur_bid = ops.first().map(|&v| v as u32);
+                    }
+                }
+                _ => return None,
+            }
+        }
+        Some(())
+    }
+
+    fn rewrite_block(
+        bc: &[u8],
+        r: &mut Reader<'_>,
+        w: &mut Writer,
+        bid: u32,
+        end_bit: usize,
+        aw: u32,
+        blockinfo: &mut std::collections::HashMap<u32, Vec<Vec<Op>>>,
+        changed: &mut bool,
+    ) -> Option<()> {
+        let mut abbrevs: Vec<Vec<Op>> = blockinfo.get(&bid).cloned().unwrap_or_default();
+        w.enter_block(bid, 3);
+        let mut skip_next_named_node = false;
+        while r.pos < end_bit {
+            let eid = r.read(aw)?;
+            match eid {
+                0 => {
+                    r.align32()?;
+                    break;
+                }
+                1 => {
+                    let sub_id = r.vbr(8)? as u32;
+                    let sub_aw = r.vbr(4)? as u32;
+                    let sub_words = r.read_u32_aligned()? as usize;
+                    let start_byte = r.pos >> 3;
+                    let end_byte = start_byte.checked_add(sub_words.checked_mul(4)?)?;
+                    let sub_slice = bc.get(start_byte..end_byte)?;
+                    let sub_end_bit = end_byte.checked_mul(8)?;
+                    if sub_id == BLOCKINFO_BLOCK_ID {
+                        parse_blockinfo(r, sub_end_bit, sub_aw, blockinfo)?;
+                        w.raw_block(sub_id, sub_aw, sub_slice);
+                    } else if sub_id == METADATA_BLOCK_ID {
+                        rewrite_block(bc, r, w, sub_id, sub_end_bit, sub_aw, blockinfo, changed)?;
+                    } else {
+                        w.raw_block(sub_id, sub_aw, sub_slice);
+                    }
+                    r.pos = sub_end_bit;
+                }
+                2 => {
+                    abbrevs.push(r.read_abbrev_def()?);
+                }
+                _ => {
+                    let (code, mut ops) = if eid == 3 {
+                        let code = r.vbr(6)? as u32;
+                        let n = r.vbr(6)? as usize;
+                        let mut ops = Vec::with_capacity(n);
+                        for _ in 0..n {
+                            ops.push(r.vbr(6)?);
+                        }
+                        (code, ops)
+                    } else {
+                        let idx = (eid as usize).checked_sub(4)?;
+                        let ab = abbrevs.get(idx)?;
+                        r.read_abbrev_rec(ab)?
+                    };
+
+                    if bid == MODULE_BLOCK_ID && code == MODULE_CODE_TRIPLE {
+                        if let Some(bytes) = ops_as_bytes(&ops) {
+                            if bytes.starts_with(b"dxil-ms-xb") {
+                                ops = b"dxil-ms-dx".iter().map(|&b| u64::from(b)).collect();
+                                *changed = true;
+                            }
+                        }
+                    }
+                    if bid == METADATA_BLOCK_ID && code == METADATA_NAME {
+                        if let Some(bytes) = ops_as_bytes(&ops) {
+                            if bytes.starts_with(b"xbox.") {
+                                skip_next_named_node = true;
+                                *changed = true;
+                                continue;
+                            }
+                        }
+                    }
+                    if bid == METADATA_BLOCK_ID && code == METADATA_NAMED_NODE && skip_next_named_node {
+                        skip_next_named_node = false;
+                        continue;
+                    }
+                    skip_next_named_node = false;
+                    w.record(code, &ops);
+                }
+            }
+        }
+        w.end_block();
+        Some(())
+    }
+
+    if bc.len() < 8 || bc.len() % 4 != 0 || &bc[..4] != b"BC\xc0\xde" {
+        return None;
+    }
+    let mut r = Reader { data: bc, pos: 32 };
+    let mut w = Writer::new(bc.len());
+    let mut blockinfo = std::collections::HashMap::new();
+    let mut changed = false;
+    while r.pos < bc.len() * 8 {
+        if r.read(2)? != 1 {
+            return None;
+        }
+        let bid = r.vbr(8)? as u32;
+        let aw = r.vbr(4)? as u32;
+        let words = r.read_u32_aligned()? as usize;
+        let start_byte = r.pos >> 3;
+        let end_byte = start_byte.checked_add(words.checked_mul(4)?)?;
+        let slice = bc.get(start_byte..end_byte)?;
+        let end_bit = end_byte.checked_mul(8)?;
+        if bid == MODULE_BLOCK_ID {
+            rewrite_block(bc, &mut r, &mut w, bid, end_bit, aw, &mut blockinfo, &mut changed)?;
+        } else {
+            w.raw_block(bid, aw, slice);
+        }
+        r.pos = end_bit;
+    }
+    w.align32();
+    changed.then_some(w.out)
 }
 
 /// Parse a console shader container. `None` when the blob is not one (no DXBC container,
@@ -1023,6 +1431,70 @@ pub(crate) mod tests {
         let pc = container(&[(b"DXIL", &pc_dxil)]);
         assert!(!is_xbox(&pc));
         assert!(extract_embedded_dxil(&pc).is_none());
+    }
+
+    #[test]
+    fn extract_embedded_dxil_packs_odd_parts_and_sanitizes_xbox_bitcode() {
+        use crate::gpu::dxil::bitstream::BitWriter;
+
+        // Build a minimal valid LLVM 3.7 bitstream with target triple "dxil-ms-xb1",
+        // an Xbox named metadata node "xbox.compiler.options", and a standard "dx.version" node.
+        let mut bw = BitWriter::new();
+        for b in [b'B', b'C', 0xC0, 0xDE] {
+            bw.emit(u64::from(b), 8);
+        }
+        bw.enter_block(8); // MODULE_BLOCK
+        bw.record_str(2, &[], "dxil-ms-xb1"); // MODULE_CODE_TRIPLE
+        bw.enter_block(15); // METADATA_BLOCK
+        bw.record(2, &[1, 0]); // dummy metadata node #0
+        bw.record_str(4, &[], "xbox.compiler.options"); // METADATA_NAME
+        bw.record(10, &[0]); // METADATA_NAMED_NODE (dropped with xbox.compiler.options)
+        bw.record_str(4, &[], "dx.version"); // METADATA_NAME (kept)
+        bw.record(10, &[0]); // METADATA_NAMED_NODE (kept)
+        bw.end_block();
+        bw.end_block();
+        let bc = bw.finish();
+
+        let mut nested = program_header(1, ((24 + bc.len()) / 4) as u32, 0x10);
+        nested[0x14..0x18].copy_from_slice(&(bc.len() as u32).to_le_bytes());
+        nested.extend_from_slice(&bc);
+
+        let table = 0x18 + 12;
+        let data_at = table + 12;
+        let mut xdat = b"XDAT".to_vec();
+        le32(&mut xdat, 1);
+        le32(&mut xdat, table as u32);
+        le32(&mut xdat, XDAT_NESTED_HEADER);
+        le32(&mut xdat, data_at as u32);
+        le32(&mut xdat, nested.len() as u32);
+        xdat.extend_from_slice(&nested);
+
+        let mut outer = program_header(1, 0x8000_0007, (0x10 + xdat.len()) as u32);
+        outer.extend_from_slice(&xdat);
+        outer.extend_from_slice(b"NOBC");
+
+        // Include an odd-sized OSG1 part (131 bytes) and a STAT part to verify contiguous packing
+        // and STAT removal.
+        let odd_osg1 = vec![0x5Au8; 131];
+        let blob = container(&[(b"SFI0", &[0; 8]), (b"OSG1", &odd_osg1), (b"STAT", &[0xCC; 16]), (b"DXIL", &outer)]);
+        let pc = extract_embedded_dxil(&blob).expect("must unwrap and sanitize embedded DXIL");
+
+        assert_eq!(&pc[4..20], &crate::gpu::dxil::container::hash(&pc[20..]));
+        let parts = container_parts(&pc).expect("valid rebuilt container");
+        let fourccs: Vec<&str> = parts.iter().map(|p| p.fourcc.as_str()).collect();
+        assert_eq!(fourccs, vec!["SFI0", "OSG1", "DXIL"], "STAT should be omitted");
+        // Verify zero inter-part padding between odd-sized OSG1 and DXIL.
+        let osg1 = parts.iter().find(|p| p.fourcc == "OSG1").unwrap();
+        let dxil = parts.iter().find(|p| p.fourcc == "DXIL").unwrap();
+        assert_eq!(osg1.size, 131);
+        assert_eq!(dxil.offset - 8, osg1.offset + osg1.size, "DXBC parts must be packed without padding");
+
+        // Re-running sanitize on the rewritten bitcode must report no remaining Xbox markers.
+        let dxil_bytes = &pc[dxil.offset..dxil.offset + dxil.size];
+        let bc_len = rd32(dxil_bytes, 0x14).unwrap() as usize;
+        let rewritten_bc = &dxil_bytes[24..24 + bc_len];
+        assert_eq!((24 + bc_len) / 4, rd32(dxil_bytes, 4).unwrap() as usize);
+        assert!(sanitize_xbox_dxil_bitcode(rewritten_bc).is_none(), "rewritten bitcode must be free of xbox markers");
     }
 
     #[test]

@@ -1873,6 +1873,33 @@ pub(super) fn layout_state(layout: u32) -> u32 {
     }
 }
 
+/// In Xbox One mode the caller advances texture rows in multiples of 1024 bytes.
+/// Recompute every offset, including for size-only queries. The last row has no trailing padding.
+fn realign_xbox_one_footprints(
+    base: u64,
+    layouts: &mut [D3D12_PLACED_SUBRESOURCE_FOOTPRINT],
+    rows: &[u32],
+    row_sizes: &[u64],
+) -> u64 {
+    let mut offset = 0u64;
+    let mut total = 0;
+    for (i, fp) in layouts.iter_mut().enumerate() {
+        let Some(pitch) = fp.Footprint.RowPitch.checked_next_multiple_of(1024) else { return u64::MAX };
+        let Some(start) = base.checked_add(offset) else { return u64::MAX };
+        fp.Offset = start;
+        fp.Footprint.RowPitch = pitch;
+        let count = u64::from(rows[i]) * u64::from(fp.Footprint.Depth.max(1));
+        if count == 0 { continue; }
+        let Some(len) = count.checked_mul(u64::from(pitch)) else { return u64::MAX };
+        let Some(end) = offset.checked_add(len) else { return u64::MAX };
+        // Full pitches are already aligned to the 512-byte subresource boundary.
+        offset = end;
+        total = (end - u64::from(pitch)).saturating_add(row_sizes[i]);
+        if base.checked_add(total).is_none() { return u64::MAX; }
+    }
+    total
+}
+
 /// device #38 GetCopyableFootprints: a console resource desc the PC rejects (total stays
 /// UINT64_MAX) is asked again as the PC desc UCL creates for it
 #[allow(clippy::too_many_arguments)]
@@ -1893,20 +1920,61 @@ pub(super) unsafe extern "system" fn get_copyable_footprints_x(
         return f(this, desc, first, num, base, layouts, rows, row_sizes, total);
     }
     let x: [u8; 0x38] = (desc as *const [u8; 0x38]).read_unaligned();
+    let dim = u32::from_le_bytes(x[0..4].try_into().unwrap());
+    let xb1_tex = crate::hle::xg::is_xbox_one_mode() && matches!(dim, 2..=4) && num > 0 && num <= 4096;
+    let mut tmp_layouts: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> = if xb1_tex {
+        vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); num as usize]
+    } else {
+        Vec::new()
+    };
+    let mut tmp_rows: Vec<u32> = if xb1_tex { vec![0; num as usize] } else { Vec::new() };
+    let mut tmp_row_sizes: Vec<u64> = if xb1_tex { vec![0; num as usize] } else { Vec::new() };
+    let (out_layouts, out_rows, out_row_sizes) = if xb1_tex {
+        (
+            tmp_layouts.as_mut_ptr() as *mut c_void,
+            tmp_rows.as_mut_ptr(),
+            tmp_row_sizes.as_mut_ptr(),
+        )
+    } else {
+        (layouts, rows, row_sizes)
+    };
     let mut probe = u64::MAX;
-    let t = if total.is_null() { &mut probe as *mut u64 } else { total };
+    let t = if xb1_tex || total.is_null() { &mut probe as *mut u64 } else { total };
     *t = u64::MAX;
-    f(this, x.as_ptr(), first, num, base, layouts, rows, row_sizes, t);
+    f(this, x.as_ptr(), first, num, base, out_layouts, out_rows, out_row_sizes, t);
     if *t == u64::MAX {
         let mut d = pc_resource_desc_for_device(this, &x);
         *t = u64::MAX;
-        f(this, d.as_ptr(), first, num, base, layouts, rows, row_sizes, t);
+        f(this, d.as_ptr(), first, num, base, out_layouts, out_rows, out_row_sizes, t);
         if *t == u64::MAX {
             let bits = u32::from_le_bytes(d[0x30..0x34].try_into().unwrap());
             if (bits & 6) == 6 {
                 d[0x30..0x34].copy_from_slice(&(bits & !4).to_le_bytes());
-                f(this, d.as_ptr(), first, num, base, layouts, rows, row_sizes, total);
+                f(this, d.as_ptr(), first, num, base, out_layouts, out_rows, out_row_sizes, t);
             }
+        }
+    }
+    if xb1_tex {
+        let new_total = if *t != u64::MAX {
+            realign_xbox_one_footprints(base, &mut tmp_layouts, &tmp_rows, &tmp_row_sizes)
+        } else {
+            u64::MAX
+        };
+        if !layouts.is_null() {
+            std::ptr::copy_nonoverlapping(
+                tmp_layouts.as_ptr(),
+                layouts as *mut D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+                num as usize,
+            );
+        }
+        if !rows.is_null() {
+            std::ptr::copy_nonoverlapping(tmp_rows.as_ptr(), rows, num as usize);
+        }
+        if !row_sizes.is_null() {
+            std::ptr::copy_nonoverlapping(tmp_row_sizes.as_ptr(), row_sizes, num as usize);
+        }
+        if !total.is_null() {
+            *total = new_total;
         }
     }
 }

@@ -22,6 +22,13 @@ impl XAllocAttrs {
             memory_type: ((a >> 29) & 0xF) as u32,
         }
     }
+
+    /// Returns true for CPU heap allocations (`dwMemoryType` 0 or 3).
+    /// Console runtime libraries pass `0x6400_0000` / `0x6000_0000` (`memory_type == 3`)
+    /// for general C++ heap and vector allocations, while `1`/`2` denote graphics pools.
+    pub fn is_heap(self) -> bool {
+        matches!(self.memory_type, 0 | 3)
+    }
 }
 
 static XMEM_HEAP_LIVE_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -120,7 +127,7 @@ pub(super) fn xmem_graphics_layout(size: usize, a: XAllocAttrs) -> Option<(usize
 
 pub unsafe extern "system" fn XMemAllocDefault(size: usize, attrs: u64) -> *mut c_void {
     let a = XAllocAttrs::decode(attrs);
-    if a.memory_type == 0 {
+    if a.is_heap() {
         let q = aligned_heap_alloc(size, 1usize << a.alignment.clamp(4, usize::BITS - 2));
         trace_mem("XMemAlloc", 0, size, attrs, 0, q as usize);
         return q;
@@ -150,7 +157,7 @@ pub unsafe extern "system" fn XMemFreeDefault(p: *mut c_void, attrs: u64) {
     if p.is_null() {
         return;
     }
-    if XAllocAttrs::decode(attrs).memory_type == 0 {
+    if XAllocAttrs::decode(attrs).is_heap() {
         return aligned_heap_free(p);
     }
     let n = reserved_from(p as usize);
@@ -255,8 +262,8 @@ pub unsafe fn runtime_free(p: usize, attrs: u64) {
 /// GPU-visible memory (as MEM_GRAPHICS: sparse VRAM pool).
 pub unsafe extern "system" fn XMemVirtualAlloc(addr: *const c_void, size: usize, t: u32, attrs: u64, p: u32) -> *mut c_void {
     let a = XAllocAttrs::decode(attrs);
-    let mut t = if a.memory_type != 0 { t | MEM_GRAPHICS } else { t };
-    if a.memory_type != 0 && a.page_size == 2 {
+    let mut t = if !a.is_heap() { t | MEM_GRAPHICS } else { t };
+    if !a.is_heap() && a.page_size == 2 {
         t |= 0x8000_0000;
     }
     VirtualAlloc(addr, size, t, p)
@@ -809,4 +816,27 @@ pub unsafe extern "system" fn ToolingMemoryStatus(buf: *mut u32) -> BOOL {
 /// Returns FALSE (0) in retail title execution.
 pub unsafe extern "system" fn XMemIsToolsMemAvailable() -> BOOL {
     0
+}
+
+#[cfg(test)]
+mod xmem_tests {
+    use super::*;
+
+    #[test]
+    fn xmem_heap_memory_type_3_uses_cpu_heap() {
+        assert!(XAllocAttrs::decode(0).is_heap());
+        assert!(XAllocAttrs::decode(0x6400_0000).is_heap());
+        assert!(XAllocAttrs::decode(0x6000_0000).is_heap());
+        assert!(!XAllocAttrs::decode(0x2000_0000).is_heap());
+        assert!(!XAllocAttrs::decode(0x4000_0000).is_heap());
+        unsafe {
+            let p = XMemAllocDefault(0xc0, 0x6400_0000);
+            assert!(!p.is_null());
+            assert_eq!(p as usize % 16, 0);
+            let mut mbi = std::mem::zeroed::<mem::MEMORY_BASIC_INFORMATION>();
+            assert_ne!(mem::VirtualQuery(p, &mut mbi, std::mem::size_of_val(&mbi)), 0);
+            assert_ne!(mbi.AllocationBase, p, "small memory_type=3 alloc must come from CPU heap, not VirtualAlloc");
+            XMemFreeDefault(p, 0x6000_0000);
+        }
+    }
 }

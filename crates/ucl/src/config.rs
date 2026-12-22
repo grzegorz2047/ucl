@@ -504,7 +504,12 @@ pub struct Boot {
 
 impl Boot {
     pub fn logs_dir(&self) -> PathBuf {
-        self.data_dir.join("logs")
+        let logs = self.data_dir.join("logs");
+        if crate::hle::kernelx::process::is_child() {
+            logs.join(format!("child-{}", std::process::id()))
+        } else {
+            logs
+        }
     }
     pub fn cache_dir(&self) -> PathBuf {
         self.data_dir.join("cache")

@@ -50,7 +50,7 @@ const IID_IEQUATABLE: Guid = Guid::new(0xDE0CBAEC, 0xE077, 0x4E92, [0x84, 0xBE, 
 const IID_IPRINTABLE: Guid = Guid::new(0xDE0CBAEB, 0x8065, 0x4A45, [0x96, 0xB1, 0xC9, 0xD4, 0x43, 0xF9, 0xBA, 0xB3]);
 const IID_IPROPERTY_VALUE: Guid = Guid::new(0x4BD682DD, 0x7554, 0x40E9, [0x9A, 0x9B, 0x82, 0x65, 0x4E, 0xDE, 0x7E, 0x62]);
 const IID_ISTRINGABLE: Guid = Guid::new(0x96369F54, 0x8EB6, 0x48F0, [0xAB, 0xCE, 0xC1, 0xB2, 0x11, 0xE6, 0x27, 0xC3]);
-const IID_IWEAK_REFERENCE_SOURCE: Guid = Guid::new(0x00000038, 0x0000, 0x0000, [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46]);
+pub(super) const IID_IWEAK_REFERENCE_SOURCE: Guid = Guid::new(0x00000038, 0x0000, 0x0000, [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46]);
 const IID_IWEAK_REFERENCE: Guid = Guid::new(0x00000037, 0x0000, 0x0000, [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46]);
 
 const IID_IMARSHAL: Guid = Guid::new(0x00000003, 0x0000, 0x0000, [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46]);
@@ -1178,6 +1178,49 @@ static USER_STATICS_VTBL: UserStaticsVtbl = UserStaticsVtbl {
 };
 
 static USER_STATICS: UserStaticsObj = UserStaticsObj { vtbl: &USER_STATICS_VTBL };
+
+// Windows.Xbox.System.Internal.UserManager (`5b418c5b-52b0-4fe0-8703-c4340daf19c8`)
+// Internal system statics used to bind input controllers to users and request
+// MSA/RPS tickets. In offline mode, controller rebinding succeeds and RPS ticket
+// requests fail cleanly instead of returning S_OK with a null async operation.
+unsafe extern "system" fn user_manager_rebind_controller(
+    _: *mut c_void,
+    controller_id: u64,
+    user_id: u32,
+) -> HRESULT {
+    crate::xlog_info!(
+        "era_xbox: UserManager::RebindControllerToUser(controller={controller_id:#x}, user={user_id}) -> S_OK"
+    );
+    S_OK
+}
+
+unsafe extern "system" fn user_manager_get_rps_ticket_async(
+    _: *mut c_void,
+    _user_id: HString,
+    _target: HString,
+    _policy: HString,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    if !out.is_null() {
+        *out = ptr::null_mut();
+    }
+    0x8000_4005_u32 as i32 // E_FAIL (offline)
+}
+
+fn new_user_manager_statics() -> *mut c_void {
+    static VTBL: OnceLock<GenericXboxVtbl> = OnceLock::new();
+    let vtbl = VTBL.get_or_init(|| {
+        let mut v = *generic_vtbl();
+        v.slots[6] = user_manager_rebind_controller as usize;
+        v.slots[8] = user_manager_get_rps_ticket_async as usize;
+        v
+    });
+    Box::into_raw(Box::new(GenericXboxObj {
+        vtbl,
+        refs: AtomicU32::new(1),
+        name: "Windows.Xbox.System.Internal.UserManager",
+    })) as *mut c_void
+}
 
 unsafe extern "system" fn us_online_state(_: *mut c_void, out: *mut i32) -> HRESULT {
     if !out.is_null() { *out = 1; } // Offline
@@ -5420,12 +5463,15 @@ unsafe extern "system" fn xlc_svc_async_stub(
     a9: usize,
     a10: usize,
     a11: usize,
+    a12: usize,
+    a13: usize,
+    a14: usize,
 ) -> HRESULT {
     let sp_anchor: usize = 0;
     let sp = &sp_anchor as *const usize as usize;
     // Check common 1..6-argument out-slots first so stale stack values beyond the real
-    // argument count cannot shadow the true out-parameter, then fall back to 7..11-arg calls.
-    let candidates = [a6, a5, a4, a3, a2, a1, a7, a8, a9, a10, a11];
+    // argument count cannot shadow the true out-parameter, then fall back to 7..14-arg calls.
+    let candidates = [a6, a5, a4, a3, a2, a1, a7, a8, a9, a10, a11, a12, a13, a14];
     let mut filled = false;
     for &c in &candidates {
         // Caller's WinRT ComPtr<IAsyncOperation<T>> out-slot lives on the stack right above
@@ -5907,6 +5953,10 @@ pub unsafe fn get_activation_factory(
             *ppv = p as *mut c_void;
             S_OK
         }
+        "Windows.Xbox.System.Internal.UserManager" => {
+            *ppv = new_user_manager_statics();
+            S_OK
+        }
         "Microsoft.Xbox.GameChat.ChatManager" => {
             *ppv = new_chat_manager_factory();
             S_OK
@@ -6055,11 +6105,22 @@ mod tests {
                 assert!(!op.is_null());
                 let info = com_qi(op, &IID_IASYNC_INFO);
                 assert!(!info.is_null());
+                let info_vtbl = *(info as *const *const usize);
+                let get_status: unsafe extern "system" fn(*mut c_void, *mut i32) -> HRESULT =
+                    std::mem::transmute(*info_vtbl.add(7));
+                let get_error: unsafe extern "system" fn(*mut c_void, *mut HRESULT) -> HRESULT =
+                    std::mem::transmute(*info_vtbl.add(8));
                 let mut status = -1;
-                assert_eq!(async_get_status(info, &mut status), S_OK);
+                assert_eq!(get_status(info, &mut status), S_OK);
                 assert_eq!(status, 3);
+                let mut error = S_OK;
+                assert_eq!(get_error(info, &mut error), S_OK);
+                assert_eq!(error, 0x8000_4005_u32 as i32);
+                let op_vtbl = *(op as *const *const usize);
+                let get_results: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT =
+                    std::mem::transmute(*op_vtbl.add(8));
                 let mut out = op;
-                assert_eq!(async_get_results(op, &mut out), 0x8000_4005_u32 as i32);
+                assert_eq!(get_results(op, &mut out), error);
                 assert!(out.is_null());
                 com_release(info);
                 com_release(op);
@@ -6068,10 +6129,46 @@ mod tests {
     }
 
     #[test]
+    fn internal_user_manager_rebinds_and_fails_rps_ticket_offline() {
+        unsafe {
+            let mgr = new_user_manager_statics();
+            assert!(!mgr.is_null());
+            let vtbl = *(mgr as *const *const usize);
+            let rebind: unsafe extern "system" fn(*mut c_void, u64, u32) -> HRESULT =
+                std::mem::transmute(*vtbl.add(6));
+            assert_eq!(rebind(mgr, 0x1234, 1), S_OK);
+
+            let get_rps: unsafe extern "system" fn(
+                *mut c_void,
+                HString,
+                HString,
+                HString,
+                *mut *mut c_void,
+            ) -> HRESULT = std::mem::transmute(*vtbl.add(8));
+            let mut op: *mut c_void = mgr;
+            assert_eq!(
+                get_rps(mgr, ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), &mut op),
+                0x8000_4005_u32 as i32
+            );
+            assert!(op.is_null());
+            com_release(mgr);
+        }
+    }
+
+    #[test]
     fn association_template_exposes_name_and_initiator_socket() {
         unsafe {
+            let mut factory = ptr::null_mut();
+            assert_eq!(get_activation_factory("Windows.Xbox.Networking.SecureDeviceAssociationTemplate",
+                &IID_IINSPECTABLE, &mut factory), S_OK);
+            assert!(!factory.is_null());
+            let factory_vtbl = *(factory as *const *const usize);
+            let get_by_name: unsafe extern "system" fn(*mut c_void, HString, *mut *mut c_void) -> HRESULT =
+                std::mem::transmute(*factory_vtbl.add(6));
+            let requested = make_hstring("Default");
             let mut template = ptr::null_mut();
-            assert_eq!(sdat_get_by_name(ptr::null_mut(), ptr::null_mut(), &mut template), S_OK);
+            assert_eq!(get_by_name(factory, requested, &mut template), S_OK);
+            delete_hstring(requested);
             let name = getter(template, 12);
             assert_eq!(hstring_to_string(name), "Default");
             delete_hstring(name);
@@ -6082,6 +6179,7 @@ mod tests {
             let mut port = 0;
             assert_eq!(lower(socket, &mut port), S_OK);
             assert_eq!(port, 1000);
+            for obj in [socket, template, factory] { com_release(obj); }
         }
     }
 
@@ -6101,21 +6199,30 @@ mod tests {
             assert_eq!(get_avg(time, &mut avg), S_OK);
             assert_eq!(avg, 0.0);
             let users = getter(manager, 30);
+            let users_vtbl = *(users as *const *const usize);
+            let get_size: unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT =
+                std::mem::transmute(*users_vtbl.add(7));
             let mut size = 1;
-            assert_eq!(vv_get_size(users, &mut size), S_OK);
+            assert_eq!(get_size(users, &mut size), S_OK);
             assert_eq!(size, 0);
             for obj in [users, time, counters, manager, factory] { com_release(obj); }
         }
     }
 
     #[test]
-    fn offline_service_sets_the_eleventh_out_argument() {
+    fn offline_service_checks_the_eleventh_out_argument_before_the_fourteenth() {
         unsafe {
             let mut op: *mut c_void = ptr::null_mut();
             let out = &mut op as *mut *mut c_void as usize;
-            assert_eq!(xlc_svc_async_stub(ptr::null_mut(), 1, 2, 3, 0, 1, 0, 1, 1, 1, 0x40, out), S_OK);
+            let mut last: *mut c_void = ptr::null_mut();
+            let fallback = &mut last as *mut *mut c_void as usize;
+            assert_eq!(xlc_svc_async_stub(ptr::null_mut(), 1, 2, 3, 0, 1, 0, 1, 1, 1, 0x40, out, 0, 0, fallback), S_OK);
             assert!(!op.is_null());
+            assert!(last.is_null());
             com_release(op);
+            assert_eq!(xlc_svc_async_stub(ptr::null_mut(), 1, 2, 3, 0, 1, 0, 1, 1, 1, 0x40, 0, 0, 0, fallback), S_OK);
+            assert!(!last.is_null());
+            com_release(last);
         }
     }
 }

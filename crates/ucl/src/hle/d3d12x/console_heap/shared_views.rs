@@ -247,7 +247,7 @@ pub(super) unsafe fn null_views(dev: &ID3D12Device, cpu: u64, inc: u32) {
 /// Write null views directly over descriptors `from..to` of the heap at `cpu` (even index ->
 /// null SRV, odd index -> null UAV). When `dev` is adopted, calls `orig_fn` (#18/#19) directly so
 /// UCL's descriptor hooks (`slot()`, `api_cost`, `SLOT_WRITES`) are never re-entered.
-unsafe fn write_null_views(dev: &ID3D12Device, cpu: u64, inc: u32, from: u32, to: u32) {
+pub(super) unsafe fn write_null_views(dev: &ID3D12Device, cpu: u64, inc: u32, from: u32, to: u32) {
     let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
         ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,

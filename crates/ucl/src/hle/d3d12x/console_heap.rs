@@ -38,8 +38,8 @@ mod cpu_pages;
 mod registry;
 use registry::*;
 pub use registry::{
-    SAMPLER_SLOT, SLOT, Slot, Taken, base, free, own_pages, own_run, pc_gpu_handle,
-    pc_gpu_table_handle, pc_samplers,
+    SAMPLER_SLOT, SLOT, Slot, Taken, base, copy_sampler_shadow_only, free, own_pages, own_run,
+    pc_gpu_handle, pc_gpu_table_handle, pc_samplers,
     register, sampler_cmp_copy_span, sampler_cmp_range, sampler_cmp_remaining, sampler_cmp_stride,
     sampler_zero_split, slot, start, take, unregister,
 };
@@ -104,7 +104,10 @@ pub(super) use inspect::{MAX_TABLE_BUFFER_READ_BYTES, vsharp_buffer_range};
 
 mod shared_sampler;
 use shared_sampler::*;
-pub use shared_sampler::{GLOBAL_SAMPLER_HALF, global_sampler_heap, in_global_sampler, shared_sampler_heap};
+pub use shared_sampler::{
+    GLOBAL_SAMPLER_HALF, global_sampler_heap, in_global_sampler, note_sampler_desc,
+    shared_sampler_heap,
+};
 pub(crate) use shared_sampler::comparison_sampler_desc;
 pub(super) use shared_sampler::zero_sampler;
 

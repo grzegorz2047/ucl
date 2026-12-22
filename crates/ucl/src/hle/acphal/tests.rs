@@ -45,6 +45,66 @@ fn era_maps_decoder_addresses_without_overwriting_the_buffer() {
 }
 
 #[test]
+fn hal_vtable_keeps_xma_registers_private_to_each_connection() {
+    use std::{mem::transmute, ptr};
+
+    unsafe {
+        let mut a = ptr::null_mut();
+        let mut b = ptr::null_mut();
+        assert_eq!(AcpHalCreate(&mut a), S_OK);
+        assert_eq!(AcpHalCreate(&mut b), S_OK);
+        assert!(!a.is_null() && !b.is_null());
+        let (a, b) = (a.cast::<Hal>(), b.cast::<Hal>());
+        let vt = *a.cast::<*const usize>();
+        let connect: unsafe extern "system" fn(*mut Hal, u32, u32) -> HRESULT = transmute(*vt);
+        let disconnect: unsafe extern "system" fn(*mut Hal) -> HRESULT = transmute(*vt.add(1));
+        let submit: unsafe extern "system" fn(*mut Hal, u32, u64, u32, *const c_void, u32) -> HRESULT =
+            transmute(*vt.add(2));
+        let pop: unsafe extern "system" fn(*mut Hal, *mut Message) -> bool = transmute(*vt.add(3));
+        let count: unsafe extern "system" fn(*mut Hal) -> u32 = transmute(*vt.add(4));
+        let release: unsafe extern "system" fn(*mut Hal) = transmute(*vt.add(5));
+        let registers: unsafe extern "system" fn(*mut Hal, *mut *mut u32) -> HRESULT = transmute(*vt.add(10));
+
+        let mut sentinel = 0u32;
+        let mut base = ptr::addr_of_mut!(sentinel);
+        assert_eq!(registers(a, &mut base), E_UNEXPECTED);
+        assert!(base.is_null());
+        assert_eq!(registers(ptr::null_mut(), &mut base), E_INVALIDARG);
+        assert_eq!(connect(a, 16, 16), S_OK);
+        assert_eq!(registers(a, ptr::null_mut()), E_INVALIDARG);
+        assert_eq!(registers(a, &mut base), S_OK);
+        assert!(!base.is_null());
+        assert_eq!(base as usize % 4096, 0);
+        assert_eq!(base.add(0x18 / 4).read_volatile(), 0);
+        base.add(0x20 / 4).write_volatile(0x1234);
+        base.add(0x2a4 / 4).write_volatile(1 << 31);
+        let mut again = ptr::null_mut();
+        assert_eq!(registers(a, &mut again), S_OK);
+        assert_eq!(again, base);
+        assert_eq!(again.add(0x20 / 4).read_volatile(), 0x1234);
+        assert_eq!(again.add(0x2a4 / 4).read_volatile(), 1 << 31);
+
+        assert_eq!(connect(b, 16, 16), S_OK);
+        let mut other = ptr::null_mut();
+        assert_eq!(registers(b, &mut other), S_OK);
+        assert!(!other.is_null() && other != base);
+        assert_eq!(other.add(0x20 / 4).read_volatile(), 0);
+        assert_eq!(disconnect(b), S_OK);
+        release(b);
+
+        assert_eq!(submit(a, 7, 42, 0, ptr::null(), 0), S_OK);
+        assert_eq!(disconnect(a), S_OK);
+        assert_eq!(count(a), 2);
+        let mut msg = Message::default();
+        assert!(pop(a, &mut msg));
+        assert_eq!((msg.kind, msg.id), (MSG_COMMAND_DONE, 42));
+        assert!(pop(a, &mut msg));
+        assert_eq!(msg.kind, MSG_DISCONNECTED);
+        release(a);
+    }
+}
+
+#[test]
 fn channel_acknowledges_and_ticks() {
     let t0 = Instant::now();
     let mut c = Channel::default();
@@ -437,4 +497,61 @@ fn xapu_process_registers_audio_mmcss_only_after_exclusive_streak() {
     t2.join().unwrap();
     assert_eq!(unsafe { XApuDisconnect(h_raw as *mut c_void) }, S_OK);
     assert_eq!(REVERT_CALLS.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn a_kick_through_the_register_page_is_decoded_before_the_next_instruction() {
+    use crate::hle::xma2::tests::{pad_packet, MONO_48K_PREFIX};
+    unsafe {
+        let alloc = |bytes: u32, alignment: u32| {
+            let (mut va, mut apu) = (std::ptr::null_mut(), 0u32);
+            assert_eq!(ApuAlloc(&mut va, &mut apu, bytes, alignment, 0), S_OK);
+            (va, apu)
+        };
+        let (contexts, _) = alloc(XMA_CONTEXTS as u32 * CONTEXT_BYTES, 256);
+        let (input, input_apu) = alloc(2048, 2048);
+        let (ring, ring_apu) = alloc(8 * 256 + 512, 64);
+        assert!(kicks_its_own_contexts(&ShapeTables { arrays: [0, 0, 0, 0, contexts as usize], generation: 0 }));
+        assert!(!kicks_its_own_contexts(&ShapeTables { arrays: [1, 0, 0, 1, 1], generation: 0 }));
+        assert!(!kicks_its_own_contexts(&ShapeTables { arrays: [0; 5], generation: 0 }));
+        let voices: Vec<Mutex<xma_voice::Voice>> = (0..XMA_CONTEXTS).map(|_| Default::default()).collect();
+        let table = contexts as usize;
+        // Not through the process's tables, which another test replaces.
+        let page = xma_page::Page::new(Box::new(move |regs, offset, value| {
+            serve_xma_store(table, &voices, regs, offset, value);
+        }))
+        .unwrap();
+        let base = page.registers().title_address() as *mut u32;
+
+        // The last two contexts share a word: both must play although the second kick follows at once.
+        std::ptr::copy_nonoverlapping(pad_packet(MONO_48K_PREFIX).as_ptr(), input.cast(), 2048);
+        let word = |slot: usize, i: usize| contexts.cast::<u32>().add(slot * 16 + i);
+        for slot in [318, 319] {
+            for (i, v) in [(0, 1 | 1 << 20 | 8 << 22), (1, 1 << 31 | 3 << 27 | 4 << 20), (2, 32), (5, input_apu), (7, ring_apu), (8, ring_apu + 2048)] {
+                word(slot, i).write_volatile(v);
+            }
+        }
+        base.add(XMA_BYTE_ORDER / 4).write_volatile(0x60);
+        assert_eq!(base.add(XMA_BYTE_ORDER / 4).read_volatile(), 0x60);
+        for slot in [318, 319] {
+            base.add(XMA_KICK / 4 + 9).write_volatile(1 << (slot - 288));
+            // Two frames of 512 samples fill the eight blocks: a full ring, so no output buffer.
+            assert_eq!(word(slot, 1).read_volatile() >> 31, 0, "context {slot}");
+            assert!(word(slot, 2).read_volatile() > 32);
+        }
+        assert_eq!(word(317, 1).read_volatile(), 0);
+        assert_eq!(base.add(0x18 / 4).read_volatile(), 0, "never busy");
+        let pcm = std::slice::from_raw_parts(ring.cast::<[u8; 2]>(), 1024);
+        assert!(pcm[600..].iter().any(|&s| i16::from_be_bytes(s).abs() > 100));
+        assert!(pcm.iter().all(|&s| i16::from_be_bytes(s).abs() < 3000), "the byte order is the 360's");
+
+        base.add(XMA_LOCK / 4 + 9).write_volatile(1 << 31);
+        base.add(XMA_CLEAR / 4 + 9).write_volatile(1 << 31);
+        assert_eq!((word(319, 0).read_volatile(), word(319, 2).read_volatile()), (1 | 8 << 22, 32));
+        assert_ne!(word(318, 2).read_volatile(), 32);
+        drop(page);
+        for va in [contexts, input, ring] {
+            assert_eq!(ApuFree(va), S_OK);
+        }
+    }
 }

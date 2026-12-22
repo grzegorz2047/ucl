@@ -1,15 +1,26 @@
 //! WASAPI compatibility for console clients. FMOD's GameCore backend passes bit 0x01000000
 //! to IAudioClient::Initialize; Wine rejects it before creating a stream. Only retry that
-//! rejected request without the extra bit; preserve accepted requests and all other flags.
+//! rejected request without the extra bit. ERA can also request 7.1 float audio
+//! without a channel mask. Leave all accepted requests alone.
 
 use std::ffi::c_void;
 use std::sync::{Mutex, Once};
 
 use crate::util::{E_INVALIDARG, HRESULT};
 
+pub(super) mod enumerator;
+mod render;
+
 pub fn exports() -> Vec<(&'static str, usize)> {
-    vec![("SetWasapiThreadAffinityMask", set_wasapi_thread_affinity_mask as usize)]
+    vec![
+        ("SetWasapiThreadAffinityMask", set_wasapi_thread_affinity_mask as usize),
+        ("ActivateAudioInterfaceAsync", render::activate as usize),
+    ]
 }
+
+// ERA notification. Endpoint queries go directly to Windows, so there is
+// no cached device list to invalidate or COM apartment to initialize here.
+pub(crate) extern "system" fn refresh_wasapi_device_list() {}
 
 // Console FMOD passes a pointer-sized affinity hint and checks the full return
 // register for zero. Zero aborts output setup before SetEventHandle and Start.
@@ -23,6 +34,33 @@ const INITIALIZE: usize = 3;
 const CONSOLE_STREAM_FLAG: u32 = 0x0100_0000;
 type Initialize = unsafe extern "system" fn(*mut c_void, u32, u32, i64, i64, *const c_void, *const c_void) -> HRESULT;
 static ORIGINALS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+// Directly activated clients may supply a plain float WAVEFORMATEX for 7.1.
+// Describe the same samples with an explicit speaker layout for the shared mixer.
+unsafe fn era_surround_retry(
+    era: bool, hr: HRESULT, mode: u32, flags: u32, format: *const c_void,
+) -> Option<(u32, windows::Win32::Media::Audio::WAVEFORMATEXTENSIBLE)> {
+    use windows::Win32::Media::Audio::*;
+    if !era || (hr != AUDCLNT_E_UNSUPPORTED_FORMAT.0 && hr != E_INVALIDARG)
+        || mode != AUDCLNT_SHAREMODE_SHARED.0 as u32 || flags != AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+        || format.is_null()
+    {
+        return None;
+    }
+    let f = format.cast::<WAVEFORMATEX>().read_unaligned();
+    if f.wFormatTag != 3 || f.nChannels != 8 || f.nSamplesPerSec != 48_000
+        || f.wBitsPerSample != 32 || f.nBlockAlign != 32 || f.cbSize != 0
+    {
+        return None;
+    }
+    let ext = WAVEFORMATEXTENSIBLE {
+        Format: WAVEFORMATEX { wFormatTag: 0xfffe, nAvgBytesPerSec: 48_000 * 32, cbSize: 22, ..f },
+        Samples: WAVEFORMATEXTENSIBLE_0 { wValidBitsPerSample: 32 },
+        dwChannelMask: 0x63f,
+        SubFormat: windows::core::GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71),
+    };
+    Some((flags | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, ext))
+}
 
 unsafe extern "system" fn initialize(
     this: *mut c_void, mode: u32, flags: u32, duration: i64, period: i64,

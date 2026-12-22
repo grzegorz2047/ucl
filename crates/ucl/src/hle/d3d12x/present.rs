@@ -22,6 +22,8 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{mpsc, Condvar, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 
+use crate::hle::frame_rate::FrameRate;
+
 use windows::core::{Interface, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob};
@@ -2003,32 +2005,6 @@ fn gdi_updates_suppressed() -> bool {
         PRESENTS.load(Ordering::Relaxed),
         crate::util::under_wine(),
     )
-}
-
-struct FrameRate {
-    sampled_at: Instant,
-    presented: u64,
-    fps: f64,
-}
-
-impl FrameRate {
-    fn new(now: Instant, presented: u64) -> Self {
-        Self {
-            sampled_at: now,
-            presented,
-            fps: 0.0,
-        }
-    }
-
-    fn sample(&mut self, now: Instant, presented: u64) -> f64 {
-        let elapsed = now.duration_since(self.sampled_at);
-        if elapsed >= Duration::from_secs(1) {
-            self.fps = presented.saturating_sub(self.presented) as f64 / elapsed.as_secs_f64();
-            self.sampled_at = now;
-            self.presented = presented;
-        }
-        self.fps
-    }
 }
 
 /// While UCL compiles shaders (DXC, programs the disk cache did not have – the title draws

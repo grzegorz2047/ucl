@@ -195,13 +195,13 @@ pub struct TlsImage {
 static IMAGES: RwLock<Vec<Arc<TlsImage>>> = RwLock::new(Vec::new());
 
 #[repr(C)]
-struct ThreadBasicInformation {
+pub(crate) struct ThreadBasicInformation {
     exit_status: i32,
     teb: *mut u8,
     client_id: [usize; 2],
     affinity: usize,
     priority: i32,
-    base_priority: i32,
+    pub(crate) base_priority: i32,
 }
 
 #[link(name = "ntdll", kind = "raw-dylib")]

@@ -610,3 +610,37 @@ fn without_vfs_bypasses_nested_and_restores_guard() {
     assert!(!IN_HOOK.with(Cell::get), "IN_HOOK must clear once outermost without_vfs returns");
     assert!(Guard::enter().is_some(), "VFS hooks must resume after without_vfs");
 }
+
+#[test]
+fn kernelx_close_handle_closes_tracked_find_handles_and_forwards_normal_handles() {
+    use windows_sys::Win32::Foundation::GENERIC_READ;
+    use windows_sys::Win32::Storage::FileSystem::{FindFirstFileW, OPEN_EXISTING};
+
+    let f = HookFixture::new("close_find_handle");
+    let pattern = wide(&format!("{}\\*", f.temp().to_string_lossy()));
+    let file_path = wide(&f.game().join("data").join("hello.txt").to_string_lossy());
+
+    unsafe {
+        // Real OS find handle tracked by the VFS hooks.
+        let mut d: WIN32_FIND_DATAW = std::mem::zeroed();
+        let find_h = FindFirstFileW(pattern.as_ptr(), &mut d);
+        assert_ne!(find_h, INVALID_HANDLE_VALUE);
+        track_os_find(find_h);
+        assert_ne!(crate::hle::kernelx::CloseHandle(find_h), 0);
+        assert!(close_if_find_handle(find_h).is_none(), "find handle must be untracked after CloseHandle");
+
+        // Merged VFS find handle tracked in MERGED (must be freed, not passed to OS CloseHandle).
+        let merged_h = Box::into_raw(Box::new(MergedFind { items: Vec::new(), pos: 0 })) as HANDLE;
+        track_merged_find(merged_h);
+        assert!(is_merged(merged_h));
+        assert_ne!(crate::hle::kernelx::CloseHandle(merged_h), 0);
+        assert!(!is_merged(merged_h));
+        assert!(close_if_find_handle(merged_h).is_none());
+
+        // Normal file handle must bypass find tracking and close cleanly via OS CloseHandle.
+        let file_h = CreateFileW(file_path.as_ptr(), GENERIC_READ, 0, std::ptr::null(), OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, std::ptr::null_mut());
+        assert_ne!(file_h, INVALID_HANDLE_VALUE);
+        assert!(close_if_find_handle(file_h).is_none());
+        assert_ne!(crate::hle::kernelx::CloseHandle(file_h), 0);
+    }
+}

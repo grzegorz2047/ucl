@@ -78,12 +78,14 @@ fn slot(resource: *mut c_void) -> &'static Mutex<Slot> {
 
 pub(super) fn invalidate(resource: *mut c_void) {
     slot(resource).lock().unwrap().invalidate(resource as usize);
+    super::memexport::overwritten(resource);
 }
 
 pub(super) fn invalidate_all() {
     for entry in &CACHE {
         entry.lock().unwrap().clear();
     }
+    super::memexport::overwritten_all();
 }
 
 // Only called on the serialized immediate context. The source must have

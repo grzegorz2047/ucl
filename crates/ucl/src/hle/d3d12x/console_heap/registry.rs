@@ -427,10 +427,111 @@ pub fn pc_gpu_handle(handle: u64) -> Option<u64> {
     (h.pc_gpu != 0).then(|| h.pc_gpu + (2 * s.k * h.inc) as u64)
 }
 
-const PC_TABLE_MAX: u32 = 8;
+pub(super) const PC_TABLE_MAX: u32 = 8;
+
+/// Magic tag placed in unused T# word 6 (`t[6]`) when writing synthetic image descriptors on
+/// Xbox One so direct CPU copies into shader-visible view heaps retain their source PC SRV handle.
+pub(super) const DIRECT_SRV_MAGIC: u32 = 0x5543_4C31;
+
+struct DirectSrvRegistry {
+    by_cpu: std::collections::HashMap<u64, u32>,
+    by_id: Vec<(u64, Option<std::sync::Arc<cpu_pages::Page>>)>,
+}
+
+static DIRECT_SRVS: Mutex<Option<DirectSrvRegistry>> = Mutex::new(None);
+
+/// Register a PC SRV CPU descriptor handle and return a stable non-zero token ID.
+pub(super) fn register_direct_srv(s: &Slot) -> u32 {
+    if s.pc_srv == 0 {
+        return 0;
+    }
+    {
+        let g = DIRECT_SRVS.lock().unwrap();
+        if let Some(reg) = g.as_ref() {
+            if let Some(&id) = reg.by_cpu.get(&s.pc_srv) {
+                return id;
+            }
+        }
+    }
+    let own_page = {
+        let heaps = HEAPS.read().unwrap();
+        heaps
+            .iter()
+            .find(|h| !h.sampler && s.at >= h.shadow && s.at < h.shadow + (h.n * h.slot_bytes()) as usize)
+            .and_then(|h| h.own_page(s.k))
+    };
+    let mut g = DIRECT_SRVS.lock().unwrap();
+    let reg = g.get_or_insert_with(|| DirectSrvRegistry {
+        by_cpu: std::collections::HashMap::new(),
+        by_id: Vec::new(),
+    });
+    if let Some(&id) = reg.by_cpu.get(&s.pc_srv) {
+        return id;
+    }
+    reg.by_id.push((s.pc_srv, own_page));
+    let id = reg.by_id.len() as u32;
+    reg.by_cpu.insert(s.pc_srv, id);
+    id
+}
+
+/// Resolve a `DIRECT_SRV_MAGIC` token ID back to its PC SRV CPU descriptor handle and owning page.
+fn lookup_direct_srv(id: u32) -> Option<(u64, Option<std::sync::Arc<cpu_pages::Page>>)> {
+    if id == 0 {
+        return None;
+    }
+    let g = DIRECT_SRVS.lock().unwrap();
+    let reg = g.as_ref()?;
+    reg.by_id.get((id - 1) as usize).cloned()
+}
+
+/// Decode a raw 4-dword AMD GCN / Xbox One constant-buffer `V#` descriptor written directly into
+/// a shader-visible console view heap by CPU instructions (bypassing `CreateConstantBufferView`).
+/// Note: a 16-byte `V#` written into a recycled 32-byte `T#` slot leaves stale trailing `w[4..8]`
+/// untouched, so classification relies strictly on `w[0..4]` (type bits `[31:30] == 0`).
+fn decode_direct_gcn_cbv(w: &[u32; 8]) -> Option<(u64, u32)> {
+    // Type bits [31:30] == 0 identifies a buffer V# (image T# has [31:28] >= 8).
+    if (w[3] >> 30) != 0 || (w[3] & 0x0007_8000) == 0 {
+        return None;
+    }
+    let num_records = w[2];
+    if num_records == 0 {
+        return None;
+    }
+    let va = (w[0] as u64) | (((w[1] & 0xFFFF) as u64) << 32);
+    if va < 0x1_0000 || (va & 3) != 0 {
+        return None;
+    }
+    let stride = (w[1] >> 16) & 0x3FFF;
+    let size = if stride != 0 {
+        num_records.saturating_mul(stride)
+    } else if w[3] == 0x0002_403c {
+        // Xbox One inline GCN CBV V#: 16-byte float4 records.
+        num_records.saturating_mul(16)
+    } else {
+        let elem_bytes = match (w[3] >> 15) & 0xF {
+            1 => 1,
+            2 => 2,
+            4 => 4,
+            10 => 8,
+            11 => 12,
+            12 | 14 => 16,
+            _ => 16,
+        };
+        num_records.saturating_mul(elem_bytes)
+    };
+    (size > 0).then(|| (va, size.min(65536)))
+}
+
+#[derive(Clone, Copy)]
+enum DirectTableSlot {
+    CopyCpu(u64),
+    Cbv { va: u64, size: u32 },
+    Null,
+}
 
 /// Collect up to `PC_TABLE_MAX` contiguous non-zero source CPU descriptor handles starting at
 /// console slot `start_k` (out of `heap_slots`), stopping at the first unpopulated slot.
+#[cfg(test)]
 fn pc_table_collect_srcs(
     start_k: u32,
     heap_slots: u32,
@@ -461,14 +562,78 @@ fn pc_table_ring_advance(
     ring_base + pos
 }
 
+/// Plan how to bind a contiguous sampler descriptor table from up to `avail` raw `S#` shadow slots.
+/// Returns `(idxs, last_nonzero, contiguous)` where `idxs[j]` is the `GLOBAL_SAMPLER` slot index
+/// embedded in `w[3] & 0x3FF` for non-zero slots (0 otherwise), and `contiguous` is true when all
+/// populated slots already lie consecutively starting at `idxs[0]`.
+fn extract_direct_sampler_indices(
+    words: &[[u32; 4]; PC_TABLE_MAX as usize],
+    avail: u32,
+) -> ([u32; PC_TABLE_MAX as usize], u32, bool) {
+    let mut idxs = [0u32; PC_TABLE_MAX as usize];
+    let mut last_nonzero = 0u32;
+    for j in 0..avail as usize {
+        if words[j] != [0; 4] {
+            idxs[j] = words[j][3] & 0x3FF;
+            last_nonzero = (j as u32) + 1;
+        }
+    }
+    let contiguous = last_nonzero <= 1
+        || (1..last_nonzero as usize).all(|j| idxs[j] == idxs[0].wrapping_add(j as u32));
+    (idxs, last_nonzero, contiguous)
+}
+
+/// Copy `n` console sampler shadow descriptors verbatim between console sampler heaps without
+/// allocating `GLOBAL_SAMPLER` pages for a shader-visible destination ring.
+///
+/// Returns `true` when `dst` and `src` both lie inside console sampler heaps and `dst` is a
+/// hosted shader-visible ring (so its entries are resolved via `S#` shadow word 3 in
+/// `pc_gpu_table_handle` / shaders rather than consuming `GLOBAL_SAMPLER[0..1024]`).
+pub unsafe fn copy_sampler_shadow_only(dst: u64, src: u64, n: u32) -> bool {
+    // Both shadow allocations must stay alive until the copy completes.
+    let heaps = HEAPS.read().unwrap();
+    let (dst_addr, src_addr, count) = {
+        let find = |addr: u64| {
+            heaps.iter().find(|h| {
+                h.sampler
+                    && addr >= h.shadow as u64
+                    && addr < (h.shadow + (h.n * SAMPLER_SLOT) as usize) as u64
+            })
+        };
+        let (Some(dh), Some(sh)) = (find(dst), find(src)) else {
+            return false;
+        };
+        if !dh.visible || dh.pages.is_empty() || sh.pages.is_empty() {
+            return false;
+        }
+        let dk = ((dst - dh.shadow as u64) / SAMPLER_SLOT as u64) as u32;
+        let sk = ((src - sh.shadow as u64) / SAMPLER_SLOT as u64) as u32;
+        let count = n.min(dh.n.saturating_sub(dk)).min(sh.n.saturating_sub(sk));
+        (
+            dh.shadow + (dk * SAMPLER_SLOT) as usize,
+            sh.shadow + (sk * SAMPLER_SLOT) as usize,
+            count,
+        )
+    };
+    if count > 0 {
+        let bytes = (count * SAMPLER_SLOT) as usize;
+        std::ptr::copy(src_addr as *const u8, dst_addr as *mut u8, bytes);
+        drop(heaps);
+        super::super::title_textures::mark_hot(dst_addr, bytes);
+    }
+    true
+}
+
 /// Shader-visible PC GPU descriptor table handle for native PC DXIL pipelines.
 ///
 /// UCL's shared view heap interleaves SRV/UAV at stride 2 (`2*k`, `2*k+1`) for RDNA2-translated
 /// shaders, whereas native PC DXIL descriptor tables (`SetGraphicsRootDescriptorTable`) expect
-/// contiguous stride-1 descriptors (`base + 0, base + 1, ...`). For view tables this compacts up
-/// to `PC_TABLE_MAX` contiguous console slots (`own_cpu(k + j)`) into a dedicated ring inside
-/// `GLOBAL`. For sampler tables it returns the handle in `GLOBAL_SAMPLER` when hosted there.
-pub unsafe fn pc_gpu_table_handle(handle: u64) -> Option<u64> {
+/// contiguous stride-1 descriptors (`base + 0, base + 1, ...`). For view tables this materializes
+/// up to `max_slots` (capped at `PC_TABLE_MAX`) slots into a dedicated ring inside `GLOBAL`,
+/// resolving both API-created views (`own_cpu`) and direct CPU-written Xbox One SRV/CBV descriptors
+/// in the console heap shadow. For sampler tables it reads `GLOBAL_SAMPLER` indices (`w[3] & 0x3FF`)
+/// directly from the console heap shadow. Only scattered sampler tables need a new shared range.
+pub unsafe fn pc_gpu_table_handle(handle: u64, max_slots: Option<u32>) -> Option<u64> {
     const PC_TABLE_RING_SLOTS: u32 = 524_288;
     static PC_RING_BASE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
     static PC_RING_LEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -485,40 +650,102 @@ pub unsafe fn pc_gpu_table_handle(handle: u64) -> Option<u64> {
     } else {
         handle
     };
-    let s = slot(full)?;
-    if s.sampler {
-        if s.shared_srv != 0 {
-            let gs = GLOBAL_SAMPLER.lock().unwrap();
-            if let Some(g) = gs.as_ref() {
-                let base_gpu = g.heap.GetGPUDescriptorHandleForHeapStart().ptr;
-                return Some(base_gpu + s.index as u64 * g.inc as u64);
-            }
-        }
-        let heaps = HEAPS.read().unwrap();
-        let h = heaps.iter().find(|h| full >= h.shadow as u64 && full < (h.shadow + (h.n * h.slot_bytes()) as usize) as u64)?;
-        return (h.pc_gpu != 0).then(|| h.pc_gpu + (s.k * h.inc) as u64);
-    }
+    let table_cap = max_slots.unwrap_or(PC_TABLE_MAX).clamp(1, PC_TABLE_MAX);
 
-    // Collect up to PC_TABLE_MAX contiguous source CPU handles (`pc_srv`) from the console heap.
+    // Read-only lookup in HEAPS (avoiding `slot(full)` so shader-visible heaps populated via
+    // direct CPU memcpy never allocate/exhaust pages in GLOBAL or GLOBAL_SAMPLER).
     let mut owner_pages = Vec::new();
-    let (srcs, count) = {
+    let mut own_cpus = [0u64; PC_TABLE_MAX as usize];
+    let mut shadow_words = [[0u32; 8]; PC_TABLE_MAX as usize];
+    let mut sampler_words = [[0u32; 4]; PC_TABLE_MAX as usize];
+    let (is_sampler, k, avail, hosted, own_sampler_idx0, fallback_gpu, fallback_inc) = {
         let heaps = HEAPS.read().unwrap();
         let h = heaps.iter().find(|h| full >= h.shadow as u64 && full < (h.shadow + (h.n * h.slot_bytes()) as usize) as u64)?;
-        pc_table_collect_srcs(s.k, h.n, |slot_idx| {
-            let cpu = h.own_cpu(slot_idx);
-            if cpu != 0 {
-                if let Some(Some(page)) = h.own.get((slot_idx / PAGE_SLOTS) as usize) {
-                    owner_pages.push(page.clone());
+        let sb = h.slot_bytes();
+        let k = ((full - h.shadow as u64) / sb as u64) as u32;
+        let avail = h.n.saturating_sub(k).min(table_cap);
+        if h.sampler {
+            for j in 0..avail {
+                let addr = h.shadow + ((k + j) * SAMPLER_SLOT) as usize;
+                if crate::gpu::shader::readable(addr, SAMPLER_SLOT as usize) {
+                    std::ptr::copy_nonoverlapping(addr as *const u32, sampler_words[j as usize].as_mut_ptr(), 4);
                 }
             }
-            cpu
-        })
+            (true, k, avail, !h.pages.is_empty(), sampler_own_index(&h.pages, k), h.pc_gpu, h.inc)
+        } else {
+            for j in 0..avail {
+                let slot_idx = k + j;
+                let cpu = h.own_cpu(slot_idx);
+                if cpu != 0 {
+                    own_cpus[j as usize] = cpu;
+                    if let Some(Some(page)) = h.own.get((slot_idx / PAGE_SLOTS) as usize) {
+                        owner_pages.push(page.clone());
+                    }
+                }
+                let addr = h.shadow + (slot_idx * SLOT) as usize;
+                if crate::gpu::shader::readable(addr, SLOT as usize) {
+                    std::ptr::copy_nonoverlapping(addr as *const u32, shadow_words[j as usize].as_mut_ptr(), 8);
+                }
+            }
+            (false, k, avail, !h.pages.is_empty(), 0, h.pc_gpu, h.inc)
+        }
     };
-    if count == 0 {
+
+    if is_sampler {
+        if !hosted {
+            return (fallback_gpu != 0).then(|| fallback_gpu + (k * fallback_inc) as u64);
+        }
+        let (g_gpu, g_inc) = {
+            let gs = GLOBAL_SAMPLER.lock().unwrap();
+            let g = gs.as_ref()?;
+            (g.heap.GetGPUDescriptorHandleForHeapStart().ptr, g.inc)
+        };
+        let (idxs, last_nonzero, contiguous) = extract_direct_sampler_indices(&sampler_words, avail);
+        if last_nonzero == 0 {
+            let first = if avail == 1 { own_sampler_idx0 } else { 0 };
+            return Some(g_gpu + first as u64 * g_inc as u64);
+        }
+        // An empty tail must resolve to zero samplers, not to the unrelated slots
+        // immediately following a contiguous prefix.
+        if contiguous && last_nonzero == avail && idxs[0] + avail <= GLOBAL_SAMPLER_HALF {
+            return Some(g_gpu + idxs[0] as u64 * g_inc as u64);
+        }
+        return resolve_packed_sampler_table(&idxs[..avail as usize]);
+    }
+
+    let mut plan = [DirectTableSlot::Null; PC_TABLE_MAX as usize];
+    let mut any_live = false;
+    for j in 0..avail as usize {
+        let w = &shadow_words[j];
+        // Image T# descriptors always have type nibble `(w[3] >> 28) >= 8`. A 16-byte GCN CBV V#
+        // written into a recycled shader-visible ring slot overwrites only `w[0..4]` (leaving
+        // `w[3] >> 28 < 8`) without zeroing stale `w[6..8]`, so `DIRECT_SRV_MAGIC` is valid only
+        // when `(w[3] >> 28) >= 8`.
+        if (w[3] >> 28) >= 8 && w[6] == DIRECT_SRV_MAGIC && w[7] != 0 {
+            if let Some((src_cpu, page)) = lookup_direct_srv(w[7]) {
+                if let Some(p) = page {
+                    owner_pages.push(p);
+                }
+                plan[j] = DirectTableSlot::CopyCpu(src_cpu);
+                any_live = true;
+                continue;
+            }
+        }
+        if let Some((va, size)) = decode_direct_gcn_cbv(w) {
+            plan[j] = DirectTableSlot::Cbv { va, size };
+            any_live = true;
+            continue;
+        }
+        if own_cpus[j] != 0 {
+            plan[j] = DirectTableSlot::CopyCpu(own_cpus[j]);
+            any_live = true;
+        }
+    }
+    if !any_live {
         return pc_gpu_handle(handle);
     }
 
-    let (dev, g_cpu, g_gpu, g_inc, ring_base, ring_len) = {
+    let (dev, g_cpu, g_gpu, g_inc, null_srv, ring_base, ring_len) = {
         let mut guard = GLOBAL.lock().unwrap();
         let g = guard.as_mut()?;
         let mut base = PC_RING_BASE.load(Ordering::Acquire);
@@ -533,17 +760,52 @@ pub unsafe fn pc_gpu_table_handle(handle: u64) -> Option<u64> {
                 PC_RING_LEN.store(len, Ordering::Release);
                 PC_RING_BASE.store(base, Ordering::Release);
             } else {
-                return Some(g.gpu + s.index as u64 * g.inc as u64);
+                drop(guard);
+                return pc_gpu_handle(handle);
             }
         }
-        (g.dev.clone(), g.cpu, g.gpu, g.inc, base, len)
+        let null_srv = g.nulls.as_ref().map(|(h, at)| (h.clone(), *at));
+        (g.dev.clone(), g.cpu, g.gpu, g.inc, null_srv, base, len)
     };
 
-    let dst_idx = pc_table_ring_advance(ring_base, ring_len, &PC_RING_CUR, count);
-    for j in 0..count {
+    let dst_idx = pc_table_ring_advance(ring_base, ring_len, &PC_RING_CUR, avail);
+    let raw_dev = dev.as_raw();
+    let adopted = super::super::real::is_adopted(raw_dev);
+    for j in 0..avail {
         let dst = g_cpu + (dst_idx + j) as u64 * g_inc as u64;
-        copy_views(&dev, 1, dst, srcs[j as usize]);
+        match plan[j as usize] {
+            DirectTableSlot::CopyCpu(src_cpu) => {
+                copy_views(&dev, 1, dst, src_cpu);
+            }
+            DirectTableSlot::Cbv { va, size } => {
+                let pc_va = super::super::real::stage_aligned_cbv(raw_dev, va, size)
+                    .unwrap_or_else(|| {
+                        let raw = super::super::list_x::pc_va_of(va);
+                        if (raw & 255) == 0 { raw } else { 0 }
+                    });
+                let aligned_size = size.saturating_add(255) & !255;
+                let pc_desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+                    BufferLocation: pc_va,
+                    SizeInBytes: if pc_va == 0 { 0 } else { aligned_size },
+                };
+                if adopted {
+                    let f: unsafe extern "system" fn(*mut std::ffi::c_void, *const D3D12_CONSTANT_BUFFER_VIEW_DESC, u64) =
+                        std::mem::transmute(super::super::real::orig_fn(raw_dev, 17));
+                    f(raw_dev, &pc_desc, dst);
+                } else {
+                    dev.CreateConstantBufferView(Some(&pc_desc), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: dst as usize });
+                }
+            }
+            DirectTableSlot::Null => {
+                if let Some((_, null_cpu)) = null_srv.as_ref() {
+                    copy_views(&dev, 1, dst, *null_cpu);
+                } else {
+                    write_null_views(&dev, dst, g_inc, 0, 1);
+                }
+            }
+        }
     }
+    drop(null_srv);
     drop(owner_pages);
     Some(g_gpu + dst_idx as u64 * g_inc as u64)
 }
@@ -809,8 +1071,8 @@ mod pc_table_handle_tests {
     fn pc_gpu_table_handle_zero_and_xsx_bypass_match_pc_gpu_handle() {
         assert!(!crate::hle::d3d12x::real::embedded_dxil_active());
         unsafe {
-            assert_eq!(pc_gpu_table_handle(0), None);
-            assert_eq!(pc_gpu_table_handle(0x1234_5678_9ABC), pc_gpu_handle(0x1234_5678_9ABC));
+            assert_eq!(pc_gpu_table_handle(0, None), None);
+            assert_eq!(pc_gpu_table_handle(0x1234_5678_9ABC, None), pc_gpu_handle(0x1234_5678_9ABC));
         }
     }
 
@@ -845,5 +1107,80 @@ mod pc_table_handle_tests {
         for idx in [a, b, c, d] {
             assert!(idx >= ring_base && idx + PC_TABLE_MAX <= ring_base + ring_len);
         }
+    }
+
+    #[test]
+    fn decode_direct_gcn_cbv_accepts_inline_and_strided_vsharps_and_rejects_images() {
+        // Inline Xbox One GCN CBV V#: 64-bit VA, num_records = 16 (256 B), word3 = 0x0002_403c.
+        let inline_v = [0x1234_5600, 0x0000_0004, 16, 0x0002_403c, 0, 0, 0, 0];
+        assert_eq!(decode_direct_gcn_cbv(&inline_v), Some((0x0004_1234_5600, 256)));
+
+        // Strided V# (e.g., UCL cbv_words with stride = 16, 4 float4 rows = 64 B).
+        let cbv4 = crate::gpu::desc::cbv_words(0x0000_0002_0001_0000, 64);
+        let strided_v = [cbv4[0], cbv4[1], cbv4[2], cbv4[3], 0, 0, 0, 0];
+        assert_eq!(decode_direct_gcn_cbv(&strided_v), Some((0x0000_0002_0001_0000, 64)));
+
+        // Image T# (type nibble >= 8) must never be decoded as a CBV.
+        let mut tsharp = crate::gpu::desc::ucl_image_for_view(5, 28, crate::gpu::desc::ImageType::D2, 64, 64, 1, 1);
+        tsharp[6] = DIRECT_SRV_MAGIC;
+        tsharp[7] = 42;
+        assert_eq!(decode_direct_gcn_cbv(&tsharp), None);
+
+        // Recycled T# slot overwritten with a 16-byte inline CBV V# (stale trailing T# words
+        // in w[4..8], including DIRECT_SRV_MAGIC, must be ignored because type nibble w[3] >> 28 < 8).
+        let recycled_cbv = [0x1234_5600, 0x0000_0004, 16, 0x0002_403c, 0xDEAD_BEEF, 0x1234_5678, DIRECT_SRV_MAGIC, 42];
+        assert!(
+            (recycled_cbv[3] >> 28) < 8,
+            "CBV V# must never satisfy the T# type-nibble check even with stale DIRECT_SRV_MAGIC"
+        );
+        assert_eq!(decode_direct_gcn_cbv(&recycled_cbv), Some((0x0004_1234_5600, 256)));
+
+        // Zero / uninitialized slot must return None.
+        assert_eq!(decode_direct_gcn_cbv(&[0; 8]), None);
+    }
+
+    #[test]
+    fn direct_srv_registry_deduplicates_handles_and_roundtrips() {
+        let s = Slot {
+            generation: 1,
+            at: 0,
+            index: 0,
+            pc_srv: 0xDEAD_BEEF_1234_0000,
+            pc_uav: 0,
+            pc_gpu_uav: 0,
+            sampler: false,
+            shared_srv: 0,
+            k: 0,
+            remaining: 1,
+        };
+        let id1 = register_direct_srv(&s);
+        let id2 = register_direct_srv(&s);
+        assert_ne!(id1, 0);
+        assert_eq!(id1, id2, "same PC SRV handle must reuse its token ID");
+        assert_eq!(lookup_direct_srv(id1).map(|(cpu, _)| cpu), Some(s.pc_srv));
+        assert!(lookup_direct_srv(0).is_none());
+    }
+
+    #[test]
+    fn extract_direct_sampler_indices_handles_single_contiguous_and_scattered_tables() {
+        // Empty table -> last_nonzero = 0.
+        let empty = [[0u32; 4]; PC_TABLE_MAX as usize];
+        assert_eq!(extract_direct_sampler_indices(&empty, 8), ([0; 8], 0, true));
+
+        // Single sampler at slot 0 with border_type=2 in bits [31:30] and index 7 in [9:0].
+        let mut single = [[0u32; 4]; PC_TABLE_MAX as usize];
+        single[0] = [0x123, 0, 0x0010_0000, (2 << 30) | 7];
+        let (idxs, last, contig) = extract_direct_sampler_indices(&single, 8);
+        assert_eq!((idxs[0], last, contig), (7, 1, true));
+
+        // Contiguous pair (indices 7, 8) stays fast-path.
+        single[1] = [0x123, 0, 0x0010_0000, 8];
+        let (idxs, last, contig) = extract_direct_sampler_indices(&single, 8);
+        assert_eq!((idxs[0], idxs[1], last, contig), (7, 8, 2, true));
+
+        // Non-contiguous pair (indices 7, 3) requires packing into a dedicated range.
+        single[1] = [0x123, 0, 0x0010_0000, 3];
+        let (idxs, last, contig) = extract_direct_sampler_indices(&single, 8);
+        assert_eq!((idxs[0], idxs[1], last, contig), (7, 3, 2, false));
     }
 }

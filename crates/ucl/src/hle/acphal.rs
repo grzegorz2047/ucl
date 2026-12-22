@@ -6,6 +6,8 @@
 //! starts and runs (game C: `ApuCreateHeap` failing made it drop its whole audio setup), and
 //! nothing waits forever on the processor. ERA SHAPE graphs can route XMA2 through a sample rate
 //! converter into the title's DMA buffers (see `shape`). General mixing graphs are not run.
+//! A client with decoder contexts and no SHAPE arrays (Microsoft's Xbox 360 emulator) kicks the
+//! contexts through the XMA register page; each kick is decoded at once (see `xma_page`, `xma_voice`).
 //!
 //! What runs is the decoder (xapu): Opus packets a title sends are decoded (`hle::opus`: Windows'
 //! Media Foundation decoder, or libopus where Windows has none – without either the decoder answers
@@ -50,7 +52,7 @@
 //! `ApuMapVirtualAddress(&apu, va, size)`, `ApuMapApuAddress(apu) -> va`,
 //! `AcpHalCreate(&hal)` – an object whose vtable is Connect(commands, messages), Disconnect,
 //! SubmitCommand(type, id, frame, data, size), PopMessage(&message) -> bool,
-//! GetNumMessages, Release; messages {u32 type, u32, u64 value, u64 id}: 2 audio frame,
+//! GetNumMessages, Release, …, GetXMARegisterBase (slot 10); messages {u32 type, u32, u64 value, u64 id}: 2 audio frame,
 //! 0x10 command done (id), 0x80 disconnected. `chad.dll` (XDsp, the processor's DSP) connects
 //! and takes commands that do nothing: a retail game stops at a breakpoint when it cannot connect
 //! (game C took E_NOTIMPL, the stub database's answer before).
@@ -61,13 +63,16 @@
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::hle::{opus, xaudio2};
 use crate::util::{HRESULT, S_OK};
 
 mod shape;
+mod xma_page;
+mod xma_voice;
 
 const E_INVALIDARG: HRESULT = 0x8007_0057_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
@@ -514,6 +519,97 @@ pub unsafe extern "system" fn AcpHalReleaseShapeContexts() -> HRESULT {
 }
 
 // ---------------------------------------------------------------------------------------
+// decoder contexts a client kicks itself, through the XMA register page
+// ---------------------------------------------------------------------------------------
+
+/// `ApuAlloc`'s memory, by its APU addresses. The lock keeps `ApuFree` away during a copy.
+struct Allocations;
+
+impl Allocations {
+    fn span(apu: u32, bytes: usize, copy: impl FnOnce(usize)) -> bool {
+        let g = APU.lock().unwrap();
+        let found = g.regions.iter().find_map(|r| {
+            let offset = apu.checked_sub(r.apu)? as usize;
+            (r.owned && offset.checked_add(bytes)? <= r.size as usize).then_some(r.va + offset)
+        });
+        found.map(copy).is_some()
+    }
+}
+
+impl xma_voice::Bus for Allocations {
+    fn read(&self, apu: u32, out: &mut [u8]) -> bool {
+        Self::span(apu, out.len(), |va| unsafe { std::ptr::copy_nonoverlapping(va as *const u8, out.as_mut_ptr(), out.len()) })
+    }
+
+    fn write(&self, apu: u32, data: &[u8]) -> bool {
+        Self::span(apu, data.len(), |va| unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), va as *mut u8, data.len()) })
+    }
+}
+
+const XMA_CONTEXTS: usize = 320;
+const XMA_BYTE_ORDER: usize = 0x20;
+const XMA_KICK: usize = 0x140;
+const XMA_LOCK: usize = 0x240;
+const XMA_CLEAR: usize = 0x280;
+/// Ten words, a bit per context.
+const XMA_BANK: usize = XMA_CONTEXTS / 8;
+
+/// Contexts to decode with, but none of the arrays a SHAPE graph needs to get their output anywhere.
+fn kicks_its_own_contexts(tables: &ShapeTables) -> bool {
+    tables.arrays[4] != 0 && tables.arrays[..4] == [0; 4]
+}
+
+/// Whether this process is such a client. It allocates the contexts before it opens its sound stream.
+pub(crate) fn has_own_kicks() -> bool { kicks_its_own_contexts(&SHAPE.lock().unwrap()) }
+
+/// One store into the register page; `table` is the array of decoder contexts. A kick is
+/// complete when this returns, so the title finds no context busy.
+/// A lock per voice, as the title may suspend a thread in here and go on with other contexts.
+fn serve_xma_store(table: usize, voices: &[Mutex<xma_voice::Voice>], regs: &xma_page::Registers, offset: usize, value: u32) {
+    let bank = [XMA_KICK, XMA_LOCK, XMA_CLEAR].into_iter().find(|b| (*b..*b + XMA_BANK).contains(&offset));
+    let Some(bank) = bank else {
+        return regs.word(offset).store(value, Ordering::Release);
+    };
+    let count = APU.lock().unwrap().regions.iter().find(|r| r.owned && r.va == table).map_or(0, |r| r.size / CONTEXT_BYTES) as usize;
+    // 0x60: the 360's byte order, for its PCM as well (it reaches the game through a plain copy).
+    let big_endian = regs.word(XMA_BYTE_ORDER).load(Ordering::Acquire) & 0x60 != 0;
+    let first = (offset - bank) * 8;
+    for slot in (0..32).filter(|bit| value >> bit & 1 != 0).map(|bit| first + bit) {
+        if slot >= count.min(voices.len()) {
+            continue;
+        }
+        // The title's contexts, until it replaces or releases them: not while it uses their registers.
+        let words = unsafe { &*((table + slot * CONTEXT_BYTES as usize) as *const [AtomicU32; 16]) };
+        match bank {
+            XMA_KICK => {
+                let served = voices[slot].lock().unwrap().kick(words, big_endian, &Allocations);
+                static FRAMES: AtomicU64 = AtomicU64::new(0);
+                let frames = FRAMES.fetch_add(served.frames as u64, Ordering::Relaxed) + served.frames as u64;
+                if trace_command("xma-kick", 0) {
+                    crate::xlog_info!("apu-trace: XMA context {slot} kicked: {served:?}, {frames} frames so far");
+                }
+            }
+            XMA_CLEAR => voices[slot].lock().unwrap().clear(words),
+            // A lock waits for a kick another thread may still be in.
+            _ => drop(voices[slot].lock().unwrap()),
+        }
+    }
+}
+
+fn new_xma_page() -> Option<xma_page::Page> {
+    let voices: Vec<Mutex<xma_voice::Voice>> = (0..XMA_CONTEXTS).map(|_| Default::default()).collect();
+    let page = xma_page::Page::new(Box::new(move |regs, offset, value| {
+        let table = SHAPE.lock().unwrap().arrays[4];
+        serve_xma_store(table, &voices, regs, offset, value);
+    }));
+    match page {
+        Some(_) => crate::xlog_info!("acphal: decoder contexts without SHAPE arrays – XMA is decoded on each kick"),
+        None => crate::xlog_warn!("acphal: no memory for a served XMA register page – the title's kicks are not decoded"),
+    }
+    page
+}
+
+// ---------------------------------------------------------------------------------------
 // the processor's command / message channel (AcpHalCreate)
 // ---------------------------------------------------------------------------------------
 
@@ -607,6 +703,47 @@ impl Channel {
 struct Hal {
     vtable: *const usize,
     channel: Mutex<Channel>,
+    xma: OnceLock<Box<XmaRegisters>>,
+    /// Instead of `xma` for a client that kicks its contexts itself.
+    page: OnceLock<Option<xma_page::Page>>,
+}
+
+// Guest code writes the register page directly, including the ten 32-bit
+// masks for each of the 320-context kick, lock and clear banks. The page
+// belongs to the HAL, not to the replaceable SHAPE context allocation.
+#[repr(C, align(4096))]
+struct XmaRegisters([AtomicU32; 1024]);
+
+unsafe extern "system" fn hal_get_xma_register_base(h: *mut Hal, out: *mut *mut u32) -> HRESULT {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    *out = std::ptr::null_mut();
+    let Some(hal) = h.as_ref() else { return E_INVALIDARG };
+    let channel = hal.channel.lock().unwrap();
+    if !channel.connected {
+        return E_UNEXPECTED;
+    }
+    let tables = SHAPE.lock().unwrap();
+    let base = APU.lock().unwrap().regions.iter().find(|r| r.owned && r.va == tables.arrays[4]).map_or(0, |r| r.apu);
+    if kicks_its_own_contexts(&tables) {
+        if let Some(page) = hal.page.get_or_init(new_xma_page) {
+            page.registers().word(0).store(base, Ordering::Release);
+            *out = page.registers().title_address() as *mut u32;
+            return S_OK;
+        }
+    }
+    let regs = hal.xma.get_or_init(|| {
+        crate::xlog_info!("acphal: XMA register page available");
+        Box::new(XmaRegisters([const { AtomicU32::new(0) }; 1024]))
+    });
+    regs.0[0].store(base, Ordering::Release);
+    *out = regs.0.as_ptr().cast_mut().cast();
+    S_OK
+}
+
+unsafe extern "system" fn hal_unsupported(_: *mut Hal) -> HRESULT {
+    crate::util::E_NOTIMPL
 }
 
 unsafe extern "system" fn hal_connect(h: *mut Hal, commands: u32, messages: u32) -> HRESULT {
@@ -637,7 +774,11 @@ unsafe extern "system" fn hal_submit(h: *mut Hal, kind: u32, id: u64, frame: u32
     if channel.submit(id) {
         // Publish the completion only after a synchronous graph has filled its DMA buffers.
         if frame == u32::MAX && size == 0 && super::era_winrt::is_era_mode() {
-            if channel.shape.submit(kind, data) {
+            let finished = match (*h).xma.get() {
+                Some(regs) => channel.shape.submit_with_registers(kind, data, Some(regs)),
+                None => channel.shape.submit(kind, data),
+            };
+            if finished {
                 channel.shape_frame_done(Instant::now());
             }
         }
@@ -678,11 +819,13 @@ unsafe extern "system" fn hal_release(h: *mut Hal) {
 
 /// the channel object's vtable (made once; function addresses are not constants)
 fn hal_vtable() -> *const usize {
-    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *V.get_or_init(|| {
-        let v: Box<[usize; 6]> = Box::new([hal_connect as usize, hal_disconnect as usize, hal_submit as usize, hal_pop as usize, hal_count as usize, hal_release as usize]);
-        Box::leak(v).as_ptr() as usize
-    }) as *const usize
+    static V: OnceLock<[usize; 11]> = OnceLock::new();
+    V.get_or_init(|| [
+        hal_connect as usize, hal_disconnect as usize, hal_submit as usize,
+        hal_pop as usize, hal_count as usize, hal_release as usize,
+        hal_unsupported as usize, hal_unsupported as usize, hal_unsupported as usize, hal_unsupported as usize,
+        hal_get_xma_register_base as usize,
+    ]).as_ptr()
 }
 
 /// AcpHalCreate(&hal)
@@ -690,7 +833,7 @@ pub unsafe extern "system" fn AcpHalCreate(out: *mut *mut c_void) -> HRESULT {
     if out.is_null() {
         return E_INVALIDARG;
     }
-    let h = Box::new(Hal { vtable: hal_vtable(), channel: Mutex::new(Channel::default()) });
+    let h = Box::new(Hal { vtable: hal_vtable(), channel: Mutex::new(Channel::default()), xma: OnceLock::new(), page: OnceLock::new() });
     *out = Box::into_raw(h) as *mut c_void;
     S_OK
 }

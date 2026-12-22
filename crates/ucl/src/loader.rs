@@ -253,11 +253,100 @@ pub fn map_image(path: &Path) -> Result<Arc<MappedModule>, String> {
     map_image_ex(path, false)
 }
 
+// A dependency can take the guest's kernel range before GetProcAddress runs.
+// Check the main image for the NUL-terminated export name while its imports
+// are still unresolved. GetProcAddress alone is common to ordinary ERA titles.
+fn needs_era32(era: bool, main: bool, imports: &[pe::ImportDll], image: &[u8]) -> bool {
+    if !era { return false; }
+    let mut dynamic = false;
+    for dll in imports {
+        for entry in &dll.entries {
+            let pe::ImportName::Name { name, .. } = &entry.what else { continue };
+            if matches!(name.as_str(), "NtMapUserPhysicalPages" | "NtEnable32BitProcess")
+                && dll.dll.eq_ignore_ascii_case("ntdll.dll")
+            {
+                return true;
+            }
+            dynamic |= name == "GetProcAddress";
+        }
+    }
+    const ENABLE: &[u8] = b"NtEnable32BitProcess\0";
+    main && dynamic && image.windows(ENABLE.len()).any(|s| s == ENABLE)
+}
+
+fn augment_launch_args_for_hlsl_fallback(original: &str) -> Option<String> {
+    let trimmed = original.trim().trim_end_matches('\0');
+    if !trimmed.starts_with('?') {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("shadercompilernojit") || lower.contains("shadercompilerusejit") {
+        return None;
+    }
+    Some(format!("{trimmed}&shaderCompilerNoJIT"))
+}
+
+/// For ERA 32-bit virtual-machine hosts whose embedded virtual GPU defaults to
+/// console-only GCN microcode JIT (`shaderCompilerNoJIT` option present in the
+/// executable), stage an overlay `LaunchArguments.txt` requesting HLSL->SM5.0
+/// compilation so PC D3D11 drivers receive standard shader bytecode.
+fn stage_hlsl_shader_compiler_fallback(image: &[u8]) {
+    const OPT: &[u8] = b"shaderCompilerNoJIT";
+    if !image.windows(OPT.len()).any(|w| w == OPT) {
+        return;
+    }
+    let Some(vfs) = crate::vfs::get() else {
+        return;
+    };
+    const REL: &str = "LaunchArguments.txt";
+    // Respect any existing overlay LaunchArguments.txt already customized by the user/caller.
+    if vfs.visible_in_overlay(REL) {
+        return;
+    }
+    let orig_path = vfs.original_path(REL);
+    let Ok(raw) = std::fs::read_to_string(&orig_path) else {
+        return;
+    };
+    let Some(augmented) = augment_launch_args_for_hlsl_fallback(&raw) else {
+        return;
+    };
+    let ov_path = vfs.overlay_path(REL);
+    if let Some(parent) = std::path::Path::new(&ov_path).parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if std::fs::write(&ov_path, augmented.as_bytes()).is_ok() {
+        crate::xlog_info!(
+            "ERA: staged overlay {REL} with shaderCompilerNoJIT for PC HLSL shader compilation"
+        );
+    }
+}
+
 fn map_image_ex(path: &Path, is_main: bool) -> Result<Arc<MappedModule>, String> {
     let file = std::fs::read(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
     let pe = Pe::parse(&file, Layout::File).map_err(|e| format!("{}: {e}", path.display()))?;
     let name = crate::util::dll_key(&path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default());
     let size = pe.size_of_image as usize;
+
+    // Parse imports before mapping so an ERA 32-bit host image reserves the
+    // 0x1_0000_0000..0x2_0000_0000 guest window before its own preferred
+    // ImageBase (typically 0x1_4000_0000) is allocated. Relocating the image
+    // out of the guest window prevents guest memory operations at 0x4000_0000
+    // from colliding with the executable's own code and data sections.
+    let mut all = pe.imports().map_err(|e| format!("{name}: import table: {e}"))?;
+    match pe.delay_imports() {
+        Ok(v) => all.extend(v),
+        Err(e) => crate::xlog_warn!("{name}: delay-imports: {e}"),
+    }
+    // ERA ntdll imports may precede the import that identifies the runtime.
+    if all.iter().any(|d| d.dll.eq_ignore_ascii_case("d3d11_x.dll") || d.dll.eq_ignore_ascii_case("vccorlib110.dll")) {
+        crate::hle::era_winrt::set_era_mode(true);
+    }
+    if needs_era32(crate::hle::era_winrt::is_era_mode(), is_main, &all, &file) {
+        crate::hle::kernelx::era32::prepare();
+        if is_main {
+            stage_hlsl_shader_compiler_fallback(&file);
+        }
+    }
 
     // 1. reserve + commit
     let mut base = unsafe {
@@ -349,21 +438,7 @@ fn map_image_ex(path: &Path, is_main: bool) -> Result<Arc<MappedModule>, String>
         if delta != 0 { ", relocated" } else { "" }
     );
 
-    // 4. imports (normal + delay-load, resolved eagerly). A failure from here on takes the
-    // module out of the registry again: a later load must not find it (its memory freed, or
-    // never initialised) and take it for loaded
-    let mut all = match pe.imports() {
-        Ok(v) => v,
-        Err(e) => {
-            // nothing was resolved against it yet: its memory goes too
-            modules::unregister_mapped(base);
-            return fail(format!("{name}: import table: {e}"));
-        }
-    };
-    match pe.delay_imports() {
-        Ok(v) => all.extend(v),
-        Err(e) => crate::xlog_warn!("{name}: delay-imports: {e}"),
-    }
+    // 4. imports (normal + delay-load, resolved eagerly).
     for dll in &all {
         for e in &dll.entries {
             let addr = resolver::resolve_import(&dll.dll, &e.what, &name, dll.delay);
@@ -621,11 +696,13 @@ pub fn on_tls_event(reason: u32) {
             thread_event(&modules::mapped_modules(), 2);
         },
         3 => unsafe {
+            crate::hle::kernelx::process::on_thread_exit();
             crate::tls::on_thread_detach();
             if !READY.load(Ordering::Acquire) {
                 return;
             }
             thread_event(&modules::mapped_modules(), 3);
+            crate::hle::kernelx::process::on_thread_exit();
         },
         0 => {
             // DLL_PROCESS_DETACH (ExitProcess): write the report while everything is alive.
