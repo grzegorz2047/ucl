@@ -199,6 +199,15 @@ pub(super) unsafe fn refresh(inner: *mut c_void) {
     }
 }
 
+/// Reports whether the constant ring is active and whether VS slots t64 (table) and t65 (ring) are bound.
+pub(super) unsafe fn vs_slots_bound(inner: *mut c_void) -> (bool, bool, bool) {
+    (
+        ACTIVE.load(Ordering::Acquire),
+        bound(inner, PC_STAGES[0], TABLE_SLOT).is_some(),
+        bound(inner, PC_STAGES[0], RING_SLOT).is_some(),
+    )
+}
+
 /// Guest constant registers of the vertex shader after a `refresh`.
 pub(super) unsafe fn vertex_registers(inner: *mut c_void) -> Option<Vec<[u32; 4]>> {
     if !ACTIVE.load(Ordering::Acquire) { return None; }

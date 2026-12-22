@@ -96,7 +96,10 @@ impl Stream {
 /// True if the shader declares one of the export views.
 fn declared(blob: &[u8]) -> bool {
     let rd = |o: usize| blob.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
-    let scan = || -> Option<bool> {
+    let diag = d3d11_diag_enabled();
+    let mut uav_ops: Vec<(u32, u32, u32)> = Vec::new();
+    let mut found = false;
+    let mut scan = || -> Option<()> {
         if rd(0)? != u32::from_le_bytes(*b"DXBC") { return None; }
         for i in 0..rd(28)?.min(64) as usize {
             let c = rd(32 + 4 * i)? as usize;
@@ -109,15 +112,28 @@ fn declared(blob: &[u8]) -> bool {
                 let len = if op & 0x7ff == 0x35 { rd(c + 12 + 4 * at)? } else { (op >> 24) & 0x7f };
                 if len == 0 { return None; }
                 // dcl_uav_typed, _raw, _structured
-                if (0x9c..=0x9e).contains(&(op & 0x7ff)) && matches!(rd(c + 16 + 4 * at)?, BYTE_SLOT | DWORD_SLOT) {
-                    return Some(true);
+                if (0x9c..=0x9e).contains(&(op & 0x7ff)) {
+                    let op_tok1 = rd(c + 12 + 4 * at).unwrap_or(0);
+                    let reg = rd(c + 16 + 4 * at)?;
+                    if diag { uav_ops.push((op & 0x7ff, op_tok1, reg)); }
+                    if matches!(reg, BYTE_SLOT | DWORD_SLOT) {
+                        found = true;
+                        if !diag { return Some(()); }
+                    }
                 }
                 at += len as usize;
             }
         }
-        None
+        Some(())
     };
-    scan().unwrap_or(false)
+    let _ = scan();
+    if diag && !uav_ops.is_empty() {
+        static N: AtomicU32 = AtomicU32::new(0);
+        if N.fetch_add(1, Ordering::Relaxed) < 16 {
+            crate::xlog_info!("d3d11x: DIAG memexport::declared(len={}) hit={found} uav_ops={uav_ops:#x?}", blob.len());
+        }
+    }
+    found
 }
 
 pub(super) unsafe fn declared_raw(bc: *const c_void, len: usize) -> bool {
@@ -346,13 +362,26 @@ impl Range {
         let (len, va) = (self.data.len(), self.va[0]);
         let result = std::slice::from_raw_parts(m.p_data as *const u8, len);
         let mut can_write = None;
+        let mut copied = 0usize;
         // Write only what the shader changed. The guest CPU may own the rest by now.
         let changed = merge(&mut self.data, result, self.dword, |at, new| {
             if *can_write.get_or_insert_with(|| writable(va, len)) {
                 ptr::copy_nonoverlapping(new.as_ptr(), (va + at) as *mut u8, 4);
+                copied += 1;
             }
         });
         unmap(inner, self.staging.as_ptr(), 0);
+        if d3d11_diag_enabled() {
+            static DIAG_TAKE: AtomicU32 = AtomicU32::new(0);
+            if DIAG_TAKE.fetch_add(1, Ordering::Relaxed) < 16 {
+                let p0 = page_protect(self.va[0]);
+                let p1 = page_protect(self.va[1]);
+                crate::xlog_info!(
+                    "d3d11x: DIAG memexport::take va0={:#x}(prot={p0:#x}) va1={:#x}(prot={p1:#x}) len={len:#x} dword={} changed={changed} copied={copied} can_write={can_write:?}",
+                    self.va[0], self.va[1], self.dword
+                );
+            }
+        }
         if changed == 0 {
             if self.stable.len() >= 256 { self.stable.clear(); }
             for s in self.sources.drain(..) { *self.stable.entry(s).or_insert(0) += 1; }
@@ -372,6 +401,94 @@ impl Range {
             crate::xlog_info!("d3d11x: memory export va={va:#x} len={len:#x} changed={changed} dwords");
         }
         true
+    }
+}
+
+unsafe fn page_protect(va: usize) -> u32 {
+    use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION};
+    if va == 0 { return 0; }
+    let mut mbi = std::mem::zeroed::<MEMORY_BASIC_INFORMATION>();
+    if VirtualQuery(va as *const c_void, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) != 0 {
+        mbi.Protect
+    } else {
+        0
+    }
+}
+
+/// Diagnostic inspection of memory-export state at draws when `UCL_D3D11_DIAG=1`.
+pub(super) unsafe fn diag_draw(this: *mut c_void, inner: *mut c_void, kind: &str, args: [u32; 4], pt: u32) {
+    if !d3d11_diag_enabled() || (*(this as *const D3D11ContextXObj)).abi_v2 != 1 { return; }
+    let v2 = &*(this as *const D3D11ContextXV2Obj);
+    let is_export_shd = v2.mem_export.shader;
+    if !is_export_shd && pt != 1 { return; }
+    static N_PT1: AtomicU32 = AtomicU32::new(0);
+    static N_SHD: AtomicU32 = AtomicU32::new(0);
+    let log_it = if pt == 1 {
+        N_PT1.fetch_add(1, Ordering::Relaxed) < 12
+    } else {
+        N_SHD.fetch_add(1, Ordering::Relaxed) < 12
+    };
+    if !log_it { return; }
+
+    let (ring_active, t64_bound, t65_bound) = super::constant_ring::vs_slots_bound(inner);
+    let vregs = vertex_registers(inner);
+    let vreg_count = vregs.as_ref().map(|v| v.len());
+    let ring_streams: Vec<Stream> = vregs
+        .as_ref()
+        .map(|regs| regs.iter().copied().filter_map(Stream::decode).collect())
+        .unwrap_or_default();
+    crate::xlog_info!(
+        "d3d11x: DIAG memexport::draw kind={kind} args={args:?} pt={pt} shd_flag={is_export_shd} shd={:#x} byte=({:#x},{:#x},{:#x}) dword=({:#x},{:#x},{:#x}) ring=(act={ring_active},t64={t64_bound},t65={t65_bound}) vregs={vreg_count:?} ring_streams={ring_streams:x?}",
+        v2.mem_export.shader_id,
+        v2.mem_export.byte.va, v2.mem_export.byte.len, v2.mem_export.byte.buf.as_ptr() as usize,
+        v2.mem_export.dword.va, v2.mem_export.dword.len, v2.mem_export.dword.buf.as_ptr() as usize,
+    );
+
+    let mut vscbs = [ptr::null_mut::<c_void>(); 6];
+    let get_vscb: unsafe extern "system" fn(*mut c_void, u32, u32, *mut *mut c_void) =
+        std::mem::transmute(pc_slot(inner, 72));
+    get_vscb(inner, 0, vscbs.len() as u32, vscbs.as_mut_ptr());
+    let vscbs = vscbs.map(RetainedPc);
+    let copy_sub: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32, u32, u32, *mut c_void, u32, *const D3D11BoxRaw) =
+        std::mem::transmute(pc_slot(inner, 46));
+    let map_fn: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32, u32, *mut D3D11MappedSubresourceRaw) -> HRESULT =
+        std::mem::transmute(pc_slot(inner, 14));
+    let unmap_fn: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) =
+        std::mem::transmute(pc_slot(inner, 15));
+    for (ci, cb) in vscbs.iter().enumerate() {
+        let p = cb.as_ptr();
+        if p.is_null() { continue; }
+        let mut bd = D3D11_BUFFER_DESC::default();
+        let get_desc: unsafe extern "system" fn(*mut c_void, *mut D3D11_BUFFER_DESC) =
+            std::mem::transmute(pc_slot(p, 10));
+        get_desc(p, &mut bd);
+        let len = (bd.ByteWidth as usize).min(4096) & !15;
+        let mut le_streams = Vec::new();
+        let mut be_streams = Vec::new();
+        let mut head = [0u32; 4];
+        if len >= 16 {
+            if let Some(stg) = new_staging(v2, len) {
+                let area = D3D11BoxRaw { left: 0, top: 0, front: 0, right: len as u32, bottom: 1, back: 1 };
+                copy_sub(inner, stg.as_ptr(), 0, 0, 0, 0, p, 0, &area);
+                let mut m = D3D11MappedSubresourceRaw { p_data: ptr::null_mut(), row_pitch: 0, depth_pitch: 0 };
+                if map_fn(inner, stg.as_ptr(), 0, 1, 0, &mut m) >= 0 && !m.p_data.is_null() {
+                    let bytes = std::slice::from_raw_parts(m.p_data as *const u8, len);
+                    for (idx, chunk) in bytes.chunks_exact(16).enumerate() {
+                        let w_le: [u32; 4] = std::array::from_fn(|k| u32::from_le_bytes(chunk[k * 4..k * 4 + 4].try_into().unwrap()));
+                        let w_be: [u32; 4] = w_le.map(u32::swap_bytes);
+                        if idx == 0 { head = w_le; }
+                        if let Some(s) = Stream::decode(w_le) { le_streams.push((idx, s)); }
+                        if let Some(s) = Stream::decode(w_be) { be_streams.push((idx, s)); }
+                    }
+                    unmap_fn(inner, stg.as_ptr(), 0);
+                }
+            }
+        }
+        let pend = v2.pending_cbs[0][ci];
+        crate::xlog_info!(
+            "d3d11x: DIAG memexport::vscb[{ci}] bw={} shd_sz={} pend_va={:#x} head={head:08x?} le_streams={le_streams:x?} be_streams={be_streams:x?}",
+            bd.ByteWidth, v2.shader_cb_sizes[0][ci], pend.base_va
+        );
     }
 }
 

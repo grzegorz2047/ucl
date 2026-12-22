@@ -324,6 +324,8 @@ struct D3D11ChildObj {
     inline_tail: [u8; 0x28],
     // Shader whose host compile waits for its first use. `inner` stays null until then.
     lazy: Option<Box<LazyShader>>,
+    // For compute shaders: `0x100 | bitmask` of declared UAV slots u0..u7 (`0` = unknown).
+    cs_uav_mask: u16,
 }
 
 /// Lowered bytecode of a shader whose host `Create*Shader` call is deferred to first use.
@@ -398,6 +400,62 @@ unsafe fn resolve_lazy_child(this: *mut c_void) -> *mut c_void {
 
 const _: () = assert!(std::mem::offset_of!(D3D11ChildObj, inline_tail) <= 0x16c
     && std::mem::offset_of!(D3D11ChildObj, inline_tail) + 0x28 > 0x16c);
+
+/// Parses the bitmask of declared UAV slots `u0..u7` from an SM5.0 DXBC compute shader.
+/// Returns `Some(0x100 | mask)` when the shader chunk was parsed cleanly, or `None` if unknown.
+fn parse_dxbc_cs_uav_mask(blob: &[u8]) -> Option<u16> {
+    let rd = |o: usize| blob.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+    if rd(0)? != u32::from_le_bytes(*b"DXBC") {
+        return None;
+    }
+    let chunk_count = rd(28)?.min(64) as usize;
+    let mut saw_code = false;
+    let mut mask = 0u8;
+    for i in 0..chunk_count {
+        let c = rd(32 + 4 * i)? as usize;
+        let tag = rd(c)?.to_le_bytes();
+        if &tag != b"SHEX" && &tag != b"SHDR" {
+            continue;
+        }
+        let ver = rd(c + 8)?;
+        if (ver & 0xff) >= 0x51 {
+            // SM5.1 uses range-bound UAV declarations; treat as unknown.
+            return None;
+        }
+        let end = rd(c + 12)? as usize;
+        if end < 2 {
+            return None;
+        }
+        saw_code = true;
+        let mut at = 2usize;
+        while at < end {
+            let op = rd(c + 8 + 4 * at)?;
+            let len = if op & 0x7ff == 0x35 { rd(c + 12 + 4 * at)? } else { (op >> 24) & 0x7f };
+            if len == 0 {
+                return None;
+            }
+            if (0x9c..=0x9e).contains(&(op & 0x7ff)) {
+                let op_tok = rd(c + 12 + 4 * at)?;
+                if (op_tok & 0x8000_0000) != 0 {
+                    return None;
+                }
+                let reg = rd(c + 16 + 4 * at)?;
+                if reg < 8 {
+                    mask |= 1u8 << reg;
+                }
+            }
+            at += len as usize;
+        }
+    }
+    saw_code.then_some(0x100 | mask as u16)
+}
+
+unsafe fn parse_dxbc_cs_uav_mask_raw(bc: *const c_void, len: usize) -> u16 {
+    if bc.is_null() || len < 32 {
+        return 0;
+    }
+    parse_dxbc_cs_uav_mask(std::slice::from_raw_parts(bc as *const u8, len)).unwrap_or(0)
+}
 
 /// Parses exact declared constant-buffer byte widths per slot `0..13` from a DXBC blob
 /// (`RDEF` reflection chunk, with `SHEX`/`SHDR` `dcl_constantbuffer` fallback).
@@ -1070,6 +1128,7 @@ unsafe fn new_child(
         trident_data: Mutex::default(),
         inline_tail: [0; 0x28],
         lazy,
+        cs_uav_mask: 0,
     })) as *mut c_void;
     register_live_child(w);
     w
@@ -3405,6 +3464,16 @@ unsafe fn replay_with_bindings<'a>(
             }
             RecCmd::CSSetUavs { start, uavs, init_counts } => {
                 let n = uavs.len().min(ptr_scratch.len());
+                if (*(imm_ctx as *const D3D11ContextXObj)).abi_v2 == 1 {
+                    let v2 = &mut *(imm_ctx as *mut D3D11ContextXV2Obj);
+                    for i in 0..n {
+                        let sl = (*start as usize).saturating_add(i);
+                        if sl < 8 {
+                            v2.ce_inline_uavs[sl].active = false;
+                            v2.ce_inline_uavs[sl].dispatch_armed = false;
+                        }
+                    }
+                }
                 for i in 0..n {
                     ptr_scratch[i] = uavs[i].as_ptr();
                 }
@@ -3795,6 +3864,8 @@ struct CeInlineUav {
     byte_len: usize,
     active: bool,
     resident: bool,
+    fresh_seed: bool,
+    dispatch_armed: bool,
 }
 
 impl CeInlineUav {
@@ -3809,6 +3880,8 @@ impl CeInlineUav {
         byte_len: 0,
         active: false,
         resident: false,
+        fresh_seed: false,
+        dispatch_armed: false,
     };
 }
 
@@ -3856,6 +3929,8 @@ struct D3D11ContextXV2Obj {
     ce_ring_base: *mut u32,                // owned CE ring buffer base (CE_RING_DWORDS u32s)
     ce_inline_vbs: [(*mut c_void, u32); 16], // dynamic PC VBs for inline raw-VA CE vertex buffers
     ce_inline_uavs: [CeInlineUav; 8],      // structured GPU+staging buffers for inline CS UAVs
+    ce_uav_seeds: [Vec<u8>; 8],            // pre-dispatch baseline bytes for diff-only UAV readback
+    cs_uav_mask: u16,                      // 0x100 | bitmask of currently bound CS u0..u7 (0 = unknown)
 }
 
 const STAGE_PC_CB_SLOT: [usize; 6] = [7, 62, 66, 22, 16, 71];
@@ -4386,6 +4461,8 @@ unsafe fn wrap_context_x_mode(inner: *mut c_void, dev_wrapper: *mut c_void, is_d
             ce_ring_base,
             ce_inline_vbs: [(ptr::null_mut(), 0); 16],
             ce_inline_uavs: [CeInlineUav::EMPTY; 8],
+            ce_uav_seeds: std::array::from_fn(|_| Vec::new()),
+            cs_uav_mask: 0,
         })) as *mut c_void
     } else {
         flags[0] = 1; // ABI v1 m_OutOfLineFlags = 1
@@ -4883,9 +4960,15 @@ unsafe fn v2_record_shader_cb_sizes(this: *mut c_void, stage: usize, shd: *mut c
         let child = &*(shd as *const D3D11ChildObj);
         v2.shader_cb_known[stage] = child.has_cb_sizes != 0;
         v2.shader_cb_sizes[stage] = child.cb_sizes;
+        if stage == 5 {
+            v2.cs_uav_mask = child.cs_uav_mask;
+        }
     } else {
         v2.shader_cb_known[stage] = false;
         v2.shader_cb_sizes[stage] = [0; 14];
+        if stage == 5 {
+            v2.cs_uav_mask = 0;
+        }
     }
 }
 
@@ -5117,6 +5200,12 @@ unsafe fn ctx_reset_v2_tracked_state(this: *mut c_void) {
     v2.shader_cb_known = [false; 6];
     v2.shader_cb_sizes = [[0; 14]; 6];
     v2.pending_cbs = [[PendingPlaceCb::EMPTY; 14]; 6];
+    v2.cs_uav_mask = 0;
+    for uav in &mut v2.ce_inline_uavs {
+        uav.active = false;
+        uav.fresh_seed = false;
+        uav.dispatch_armed = false;
+    }
 }
 
 #[inline(always)]
@@ -7840,8 +7929,11 @@ unsafe fn bind_ce_inline_uav(
         u32,
         u32,
     ) = std::mem::transmute(pc_slot(inner, 48));
+    let seed = &mut v2.ce_uav_seeds[slot_idx];
+    seed.clear();
     let seeded_from_shadow = if writable_bytes < byte_len {
         with_ce_uav_shadow(va, byte_len, |src| {
+            seed.extend_from_slice(src);
             update(inner, uav.gpu_buf, 0, &box_buf, src.as_ptr().cast(), byte_len as u32, 0);
         })
         .is_some()
@@ -7849,6 +7941,8 @@ unsafe fn bind_ce_inline_uav(
         false
     };
     if !seeded_from_shadow && readable_bytes >= byte_len {
+        let guest_slice = std::slice::from_raw_parts(va as *const u8, byte_len);
+        seed.extend_from_slice(guest_slice);
         update(inner, uav.gpu_buf, 0, &box_buf, va as *const c_void, byte_len as u32, 0);
     }
 
@@ -7860,6 +7954,8 @@ unsafe fn bind_ce_inline_uav(
     uav.byte_len = byte_len;
     uav.active = true;
     uav.resident = false;
+    uav.fresh_seed = true;
+    uav.dispatch_armed = false;
 
     static RAW_UAV_N: AtomicU32 = AtomicU32::new(0);
     if RAW_UAV_N.fetch_add(1, Ordering::Relaxed) < 8 {
@@ -7871,6 +7967,100 @@ unsafe fn bind_ce_inline_uav(
     true
 }
 
+/// Diff-writes only bytes that changed between `seed` and `gpu`, updating `seed` in place.
+/// Returns the number of changed 4-byte words (plus 1 if any trailing bytes changed).
+fn merge_ce_uav_diff(seed: &mut [u8], gpu: &[u8], mut write_word: impl FnMut(usize, &[u8])) -> usize {
+    let len = seed.len().min(gpu.len());
+    let mut changed = 0usize;
+    let aligned = len & !3;
+    let mut off = 0usize;
+    while off < aligned {
+        let a = &mut seed[off..off + 4];
+        let b = &gpu[off..off + 4];
+        if a != b {
+            a.copy_from_slice(b);
+            write_word(off, b);
+            changed += 1;
+        }
+        off += 4;
+    }
+    if aligned < len && seed[aligned..len] != gpu[aligned..len] {
+        seed[aligned..len].copy_from_slice(&gpu[aligned..len]);
+        write_word(aligned, &gpu[aligned..len]);
+        changed += 1;
+    }
+    changed
+}
+
+/// Verifies live PC CS UAV bindings and active shader UAV declarations before a compute
+/// dispatch, refreshing any reused inline UAV's baseline snapshot so readback can never
+/// write stale data over guest memory that has since been repurposed by the title.
+unsafe fn ctx_prepare_ce_uavs_for_dispatch(this: *mut c_void, inner: *mut c_void) {
+    if (*(this as *const D3D11ContextXObj)).abi_v2 != 1 || inner.is_null() {
+        return;
+    }
+    let v2 = &mut *(this as *mut D3D11ContextXV2Obj);
+    let get_uavs: unsafe extern "system" fn(*mut c_void, u32, u32, *mut *mut c_void) =
+        std::mem::transmute(pc_slot(inner, 106)); // CSGetUnorderedAccessViews
+    let update: unsafe extern "system" fn(
+        *mut c_void,
+        *mut c_void,
+        u32,
+        *const D3D11BoxRaw,
+        *const c_void,
+        u32,
+        u32,
+    ) = std::mem::transmute(pc_slot(inner, 48));
+    let mask = v2.cs_uav_mask;
+    for slot in 0..8usize {
+        v2.ce_inline_uavs[slot].dispatch_armed = false;
+        let uav = v2.ce_inline_uavs[slot];
+        if !uav.active || uav.gpu_buf.is_null() || uav.byte_len == 0 {
+            continue;
+        }
+        let mut bound_ptr: *mut c_void = ptr::null_mut();
+        get_uavs(inner, slot as u32, 1, &mut bound_ptr);
+        let bound = RetainedPc(bound_ptr);
+        if bound.as_ptr() != uav.pc_uav {
+            v2.ce_inline_uavs[slot].active = false;
+            v2.ce_inline_uavs[slot].fresh_seed = false;
+            continue;
+        }
+        if mask != 0 && (mask & (1u16 << slot)) == 0 {
+            v2.ce_inline_uavs[slot].fresh_seed = false;
+            continue;
+        }
+        v2.ce_inline_uavs[slot].dispatch_armed = true;
+        if uav.resident {
+            continue;
+        }
+        if uav.fresh_seed {
+            v2.ce_inline_uavs[slot].fresh_seed = false;
+            continue;
+        }
+        // Reused inline UAV across multiple dispatches without rebind: refresh from current guest RAM.
+        let readable = readable_cpu_prefix(uav.va as *const c_void, uav.byte_len);
+        let writable = writable_cpu_prefix(uav.va as *const c_void, uav.byte_len);
+        if readable >= uav.byte_len && writable >= uav.byte_len {
+            let guest = std::slice::from_raw_parts(uav.va as *const u8, uav.byte_len);
+            let seed = &mut v2.ce_uav_seeds[slot];
+            if seed.as_slice() != guest {
+                seed.clear();
+                seed.extend_from_slice(guest);
+                let box_buf = D3D11BoxRaw {
+                    left: 0,
+                    top: 0,
+                    front: 0,
+                    right: uav.byte_len as u32,
+                    bottom: 1,
+                    back: 1,
+                };
+                update(inner, uav.gpu_buf, 0, &box_buf, guest.as_ptr().cast(), uav.byte_len as u32, 0);
+            }
+        }
+    }
+}
+
 unsafe fn ctx_readback_ce_uavs(this: *mut c_void, inner: *mut c_void) {
     if (*(this as *const D3D11ContextXObj)).abi_v2 != 1 || inner.is_null() {
         return;
@@ -7879,8 +8069,10 @@ unsafe fn ctx_readback_ce_uavs(this: *mut c_void, inner: *mut c_void) {
     let pc_dev = if v2.dev_wrapper.is_null() { 0 } else { unwrap_pc_device(v2.dev_wrapper) as usize };
     let mut any_written = false;
     for slot in 0..8 {
+        let armed = v2.ce_inline_uavs[slot].dispatch_armed;
+        v2.ce_inline_uavs[slot].dispatch_armed = false;
         let uav = v2.ce_inline_uavs[slot];
-        if !uav.active || uav.gpu_buf.is_null() || uav.byte_len == 0 {
+        if !armed || !uav.active || uav.gpu_buf.is_null() || uav.byte_len == 0 {
             continue;
         }
         if uav.resident {
@@ -7892,7 +8084,7 @@ unsafe fn ctx_readback_ce_uavs(this: *mut c_void, inner: *mut c_void) {
         if uav.staging_buf.is_null() {
             continue;
         }
-        let can_write_guest = writable_cpu_bytes(uav.va as *const c_void) >= uav.byte_len;
+        let can_write_guest = writable_cpu_prefix(uav.va as *const c_void, uav.byte_len) >= uav.byte_len;
         let box_buf = D3D11BoxRaw {
             left: 0,
             top: 0,
@@ -7929,23 +8121,46 @@ unsafe fn ctx_readback_ce_uavs(this: *mut c_void, inner: *mut c_void) {
             && !mapped.pData.is_null()
         {
             let src_slice = std::slice::from_raw_parts(mapped.pData as *const u8, uav.byte_len);
-            if can_write_guest {
-                ptr::copy_nonoverlapping(src_slice.as_ptr(), uav.va as *mut u8, uav.byte_len);
-                ce_uav_shadow_remove(uav.va);
+            let seed = &mut v2.ce_uav_seeds[slot];
+            let changed_words = if can_write_guest {
+                if seed.len() == uav.byte_len {
+                    let changed = merge_ce_uav_diff(seed, src_slice, |off, bytes| {
+                        ptr::copy_nonoverlapping(bytes.as_ptr(), (uav.va + off) as *mut u8, bytes.len());
+                    });
+                    if changed > 0 {
+                        ce_uav_shadow_remove(uav.va);
+                    }
+                    changed
+                } else {
+                    ptr::copy_nonoverlapping(src_slice.as_ptr(), uav.va as *mut u8, uav.byte_len);
+                    seed.clear();
+                    seed.extend_from_slice(src_slice);
+                    ce_uav_shadow_remove(uav.va);
+                    uav.byte_len.div_ceil(4)
+                }
             } else {
                 // Guest backing pages are read-only (e.g. PAGE_READONLY | PAGE_GRAPHICS_READWRITE);
                 // retain GPU output in a host shadow buffer for subsequent raw T#/V# SRVs.
-                ce_uav_shadow_store_write(uav.va, src_slice);
-            }
+                if seed.as_slice() != src_slice {
+                    seed.clear();
+                    seed.extend_from_slice(src_slice);
+                    ce_uav_shadow_store_write(uav.va, src_slice);
+                    1
+                } else {
+                    0
+                }
+            };
             unmap_fn(inner, uav.staging_buf, 0);
-            any_written = true;
+            if changed_words > 0 {
+                any_written = true;
+            }
             static RB_N: AtomicU32 = AtomicU32::new(0);
             let rbn = RB_N.fetch_add(1, Ordering::Relaxed);
             if rbn < 4 || (d3d11_dump_enabled() && matches!(rbn, 10 | 20 | 30 | 35)) {
                 let sample_src = if can_write_guest {
                     std::slice::from_raw_parts(uav.va as *const u8, uav.byte_len)
                 } else {
-                    src_slice
+                    seed.as_slice()
                 };
                 let sample0 = if sample_src.len() >= 4 {
                     u32::from_le_bytes(sample_src[0..4].try_into().unwrap())
@@ -7972,7 +8187,7 @@ unsafe fn ctx_readback_ce_uavs(this: *mut c_void, inner: *mut c_void) {
                     }
                 }
                 crate::xlog_info!(
-                    "d3d11x: CS UAV readback(#{rbn}, slot={slot} va={:#x} bytes={} guest_rw={can_write_guest} px0={sample0:#010x} mid={mid:#010x} nz={nz_cnt} first_nz={first_nz:#010x})",
+                    "d3d11x: CS UAV readback(#{rbn}, slot={slot} va={:#x} bytes={} changed={changed_words} guest_rw={can_write_guest} px0={sample0:#010x} mid={mid:#010x} nz={nz_cnt} first_nz={first_nz:#010x})",
                     uav.va, uav.byte_len
                 );
             }
@@ -8375,12 +8590,15 @@ unsafe fn replay_ce_packets(
                     let q0 = ptr::read_unaligned(payload as *const u64);
                     let q1 = ptr::read_unaligned(payload.add(8) as *const u64);
                     if q0 == DESC_UAV_MAGIC {
+                        if v2 {
+                            let uav = &mut (*(this as *mut D3D11ContextXV2Obj)).ce_inline_uavs[slot as usize];
+                            uav.active = false;
+                            uav.fresh_seed = false;
+                            uav.dispatch_armed = false;
+                        }
                         let pc_uav = q1 as usize as *mut c_void;
                         if !is_live_pc_srv(pc_uav) {
                             continue;
-                        }
-                        if v2 {
-                            (*(this as *mut D3D11ContextXV2Obj)).ce_inline_uavs[slot as usize].active = false;
                         }
                         if let Some(rec) = ctx_recorder(this) {
                             rec.cmds.push(RecCmd::CSSetUavs {
@@ -8397,7 +8615,10 @@ unsafe fn replay_ce_packets(
                         srv_binds += 1;
                     } else if q0 == 0 && q1 == 0 {
                         if v2 {
-                            (*(this as *mut D3D11ContextXV2Obj)).ce_inline_uavs[slot as usize].active = false;
+                            let uav = &mut (*(this as *mut D3D11ContextXV2Obj)).ce_inline_uavs[slot as usize];
+                            uav.active = false;
+                            uav.fresh_seed = false;
+                            uav.dispatch_armed = false;
                         }
                         let null_uav: *mut c_void = ptr::null_mut();
                         let init_cnt = 0xFFFF_FFFFu32;
@@ -8420,6 +8641,12 @@ unsafe fn replay_ce_packets(
                         let w3 = (q1 >> 32) as u32;
                         if (w3 >> 28) >= 8 {
                             // Image descriptor (32B); buffer UAV binding does not apply.
+                            if v2 {
+                                let uav = &mut (*(this as *mut D3D11ContextXV2Obj)).ce_inline_uavs[slot as usize];
+                                uav.active = false;
+                                uav.fresh_seed = false;
+                                uav.dispatch_armed = false;
+                            }
                             static IMG_UAV_N: AtomicU32 = AtomicU32::new(0);
                             if IMG_UAV_N.fetch_add(1, Ordering::Relaxed) < 8 {
                                 crate::xlog_info!(
@@ -8433,6 +8660,12 @@ unsafe fn replay_ce_packets(
                             if bind_ce_inline_uav(this, inner, slot, va, stride, w2) {
                                 srv_binds += 1;
                             } else {
+                                if v2 {
+                                    let uav = &mut (*(this as *mut D3D11ContextXV2Obj)).ce_inline_uavs[slot as usize];
+                                    uav.active = false;
+                                    uav.fresh_seed = false;
+                                    uav.dispatch_armed = false;
+                                }
                                 static UNK_UAV_N: AtomicU32 = AtomicU32::new(0);
                                 if UNK_UAV_N.fetch_add(1, Ordering::Relaxed) < 8 {
                                     crate::xlog_info!(
@@ -9185,6 +9418,13 @@ unsafe extern "system" fn ctx_draw_indexed(this: *mut c_void, start_and_count: u
         dump_pc_draw_state(this, n, count, start, base_vertex);
     }
     let f: unsafe extern "system" fn(*mut c_void, u32, u32, i32) = std::mem::transmute(pc_slot(inner, 12));
+    if d3d11_diag_enabled() {
+        let pt = if (*(this as *const D3D11ContextXObj)).abi_v2 == 1 {
+            let t = (*(this as *const D3D11ContextXV2Obj)).udm_topology;
+            if t <= 64 { t as u32 } else { ((t >> 41) & 0x3F) as u32 }
+        } else { 0 };
+        memexport::diag_draw(this, inner, "DrawIndexed", [count, 1, start, base_vertex as u32], pt);
+    }
     let exports = memexport::begin(this, inner);
     f(inner, count, start, base_vertex);
     memexport::finish(this, inner, exports, [count, 1, start, base_vertex as u32]);
@@ -9245,6 +9485,13 @@ unsafe extern "system" fn ctx_draw(this: *mut c_void, vertex_count: u32, start_v
         }
     }
     let f: unsafe extern "system" fn(*mut c_void, u32, u32) = std::mem::transmute(pc_slot(inner, 13));
+    if d3d11_diag_enabled() {
+        let pt = if (*(this as *const D3D11ContextXObj)).abi_v2 == 1 {
+            let t = (*(this as *const D3D11ContextXV2Obj)).udm_topology;
+            if t <= 64 { t as u32 } else { ((t >> 41) & 0x3F) as u32 }
+        } else { 0 };
+        memexport::diag_draw(this, inner, "Draw", [vertex_count, 1, start_vertex, 0], pt);
+    }
     let exports = memexport::begin(this, inner);
     f(inner, vertex_count, start_vertex);
     memexport::finish(this, inner, exports, [vertex_count, 1, start_vertex, 0]);
@@ -9622,6 +9869,13 @@ unsafe extern "system" fn ctx_draw_indexed_instanced_v2(
     constant_ring::refresh(inner);
     let f: unsafe extern "system" fn(*mut c_void, u32, u32, u32, i32, u32) =
         std::mem::transmute(pc_slot(inner, 20));
+    if d3d11_diag_enabled() {
+        let pt = if (*(this as *const D3D11ContextXObj)).abi_v2 == 1 {
+            let t = (*(this as *const D3D11ContextXV2Obj)).udm_topology;
+            if t <= 64 { t as u32 } else { ((t >> 41) & 0x3F) as u32 }
+        } else { 0 };
+        memexport::diag_draw(this, inner, "DrawIdxInst", [index_count, instance_count, start_index, base_vertex as u32], pt);
+    }
     let exports = memexport::begin(this, inner);
     f(inner, index_count, instance_count, start_index, base_vertex, start_instance);
     memexport::finish(this, inner, exports, [index_count, instance_count, start_index, base_vertex as u32]);
@@ -9646,6 +9900,13 @@ unsafe extern "system" fn ctx_draw_instanced(this: *mut c_void, v_count: u32, st
     constant_ring::refresh(inner);
     let f: unsafe extern "system" fn(*mut c_void, u32, u32, u32, u32) =
         std::mem::transmute(pc_slot(inner, 21));
+    if d3d11_diag_enabled() {
+        let pt = if (*(this as *const D3D11ContextXObj)).abi_v2 == 1 {
+            let t = (*(this as *const D3D11ContextXV2Obj)).udm_topology;
+            if t <= 64 { t as u32 } else { ((t >> 41) & 0x3F) as u32 }
+        } else { 0 };
+        memexport::diag_draw(this, inner, "DrawInst", [v_count, inst_count, start_v, start_i], pt);
+    }
     let exports = memexport::begin(this, inner);
     f(inner, v_count, inst_count, start_v, start_i);
     memexport::finish(this, inner, exports, [v_count, inst_count, start_v, start_i]);
@@ -9661,6 +9922,13 @@ unsafe extern "system" fn ctx_draw_auto(this: *mut c_void) {
     }
     let inner = ctx_inner(this);
     constant_ring::refresh(inner);
+    if d3d11_diag_enabled() {
+        let pt = if (*(this as *const D3D11ContextXObj)).abi_v2 == 1 {
+            let t = (*(this as *const D3D11ContextXV2Obj)).udm_topology;
+            if t <= 64 { t as u32 } else { ((t >> 41) & 0x3F) as u32 }
+        } else { 0 };
+        memexport::diag_draw(this, inner, "DrawAuto", [0; 4], pt);
+    }
     let f: unsafe extern "system" fn(*mut c_void) = std::mem::transmute(pc_slot(inner, 38));
     f(inner);
 }
@@ -9678,6 +9946,13 @@ unsafe extern "system" fn ctx_draw_indexed_instanced_indirect(this: *mut c_void,
     }
     let inner = ctx_inner(this);
     constant_ring::refresh(inner);
+    if d3d11_diag_enabled() {
+        let pt = if (*(this as *const D3D11ContextXObj)).abi_v2 == 1 {
+            let t = (*(this as *const D3D11ContextXV2Obj)).udm_topology;
+            if t <= 64 { t as u32 } else { ((t >> 41) & 0x3F) as u32 }
+        } else { 0 };
+        memexport::diag_draw(this, inner, "DrawIdxInstIndirect", [aligned_off, 0, 0, 0], pt);
+    }
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) = std::mem::transmute(pc_slot(inner, 39));
     f(inner, unwrap_pc_child(buf), aligned_off);
 }
@@ -9695,6 +9970,13 @@ unsafe extern "system" fn ctx_draw_instanced_indirect(this: *mut c_void, buf: *m
     }
     let inner = ctx_inner(this);
     constant_ring::refresh(inner);
+    if d3d11_diag_enabled() {
+        let pt = if (*(this as *const D3D11ContextXObj)).abi_v2 == 1 {
+            let t = (*(this as *const D3D11ContextXV2Obj)).udm_topology;
+            if t <= 64 { t as u32 } else { ((t >> 41) & 0x3F) as u32 }
+        } else { 0 };
+        memexport::diag_draw(this, inner, "DrawInstIndirect", [aligned_off, 0, 0, 0], pt);
+    }
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) = std::mem::transmute(pc_slot(inner, 40));
     f(inner, unwrap_pc_child(buf), aligned_off);
 }
@@ -9759,6 +10041,7 @@ unsafe extern "system" fn ctx_dispatch(this: *mut c_void, x: u32, y: u32, z: u32
     let (saved_rtvs, saved_dsv, had_om) = save_and_unbind_om_for_dispatch(inner);
     ctx_drain_ce_ring(this);
     v2_flush_pending_cbs(this);
+    ctx_prepare_ce_uavs_for_dispatch(this, inner);
     htile::dispatch(this, inner, x, y, z);
     memexport::dispatched(inner);
     ctx_readback_ce_uavs(this, inner);
@@ -9784,6 +10067,7 @@ unsafe extern "system" fn ctx_dispatch_indirect(this: *mut c_void, buf: *mut c_v
     ctx_drain_ce_ring(this);
     v2_flush_pending_cbs(this);
     htile::discard_pending(this);
+    ctx_prepare_ce_uavs_for_dispatch(this, inner);
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) = std::mem::transmute(pc_slot(inner, 42));
     f(inner, unwrap_pc_child(buf), aligned_off);
     memexport::dispatched(inner);
@@ -12081,8 +12365,9 @@ unsafe extern "system" fn dev_create_ps(
         *out = if hr >= 0 && !pc_out.is_null() {
             let w = wrap_child(pc_out, ChildKind::State, this);
             if !is_std_d3d11() {
+                let c = &mut *(w as *mut D3D11ChildObj);
+                c.cs_uav_mask = parse_dxbc_cs_uav_mask_raw(bc, len);
                 if let Some(sizes) = parse_dxbc_cb_sizes(bc, len) {
-                    let c = &mut *(w as *mut D3D11ChildObj);
                     c.has_cb_sizes = 1;
                     c.cb_sizes = sizes;
                 }
@@ -12187,10 +12472,13 @@ unsafe extern "system" fn dev_create_cs(
     if cl.is_null() && !out.is_null() && !is_std_d3d11() && lazy_cs_enabled() && !use_bc.is_null() && use_len > 0 {
         let bytes = std::slice::from_raw_parts(use_bc as *const u8, use_len).to_vec().into_boxed_slice();
         let w = wrap_lazy_shader(obj.inner, 18, bytes, this);
-        if let Some(sizes) = parse_dxbc_cb_sizes(bc, len) {
+        {
             let c = &mut *(w as *mut D3D11ChildObj);
-            c.has_cb_sizes = 1;
-            c.cb_sizes = sizes;
+            c.cs_uav_mask = parse_dxbc_cs_uav_mask_raw(bc, len);
+            if let Some(sizes) = parse_dxbc_cb_sizes(bc, len) {
+                c.has_cb_sizes = 1;
+                c.cb_sizes = sizes;
+            }
         }
         *out = w;
         let n = STAT_LAZY_CS_DEFERRED.fetch_add(1, Ordering::Relaxed) + 1;
@@ -12207,8 +12495,9 @@ unsafe extern "system" fn dev_create_cs(
         *out = if hr >= 0 && !pc_out.is_null() {
             let w = wrap_child(pc_out, ChildKind::State, this);
             if !is_std_d3d11() {
+                let c = &mut *(w as *mut D3D11ChildObj);
+                c.cs_uav_mask = parse_dxbc_cs_uav_mask_raw(bc, len);
                 if let Some(sizes) = parse_dxbc_cb_sizes(bc, len) {
-                    let c = &mut *(w as *mut D3D11ChildObj);
                     c.has_cb_sizes = 1;
                     c.cb_sizes = sizes;
                 }
@@ -17792,5 +18081,83 @@ mod tests {
                 assert_eq!(got, ((y as u32) << 16) | (x as u32));
             }
         }
+    }
+
+    #[test]
+    fn parse_dxbc_cs_uav_mask_decodes_sm50_and_rejects_sm51_or_extended() {
+        let make_dxbc = |ver: u32, tokens: &[u32]| -> Vec<u8> {
+            let chunk_off = 36u32;
+            let mut body = vec![ver, (tokens.len() + 2) as u32];
+            body.extend_from_slice(tokens);
+            let mut blob = Vec::new();
+            blob.extend_from_slice(b"DXBC");
+            blob.extend_from_slice(&[0u8; 16]); // hash
+            blob.extend_from_slice(&1u32.to_le_bytes()); // version
+            let total_size = chunk_off + 8 + (body.len() as u32) * 4;
+            blob.extend_from_slice(&total_size.to_le_bytes());
+            blob.extend_from_slice(&1u32.to_le_bytes()); // chunk count
+            blob.extend_from_slice(&chunk_off.to_le_bytes());
+            blob.extend_from_slice(b"SHEX");
+            blob.extend_from_slice(&((body.len() as u32) * 4).to_le_bytes());
+            for w in body {
+                blob.extend_from_slice(&w.to_le_bytes());
+            }
+            blob
+        };
+
+        // SM5.0 CS with no UAV declarations -> valid empty mask (0x100).
+        let no_uav = make_dxbc(0x0005_0050, &[0x0100_003e]); // ret (len=1)
+        assert_eq!(parse_dxbc_cs_uav_mask(&no_uav), Some(0x100));
+
+        // SM5.0 CS with dcl_uav_raw (0x9d, len=3) on u0 and dcl_uav_structured (0x9e, len=4) on u3.
+        let with_uavs = make_dxbc(
+            0x0005_0050,
+            &[
+                (3u32 << 24) | 0x9d, 0x0010_0000, 0,
+                (4u32 << 24) | 0x9e, 0x0010_0000, 3, 16,
+                (1u32 << 24) | 0x3e,
+            ],
+        );
+        assert_eq!(parse_dxbc_cs_uav_mask(&with_uavs), Some(0x100 | (1 << 0) | (1 << 3)));
+
+        // SM5.1 -> unknown (None).
+        let sm51 = make_dxbc(0x0005_0051, &[(1u32 << 24) | 0x3e]);
+        assert_eq!(parse_dxbc_cs_uav_mask(&sm51), None);
+
+        // Extended operand token bit -> unknown (None).
+        let ext = make_dxbc(0x0005_0050, &[(3u32 << 24) | 0x9d, 0x8010_0000, 0]);
+        assert_eq!(parse_dxbc_cs_uav_mask(&ext), None);
+
+        // Malformed header -> None.
+        assert_eq!(parse_dxbc_cs_uav_mask(b"NOPE"), None);
+    }
+
+    #[test]
+    fn merge_ce_uav_diff_writes_only_changed_dwords_and_updates_seed() {
+        let mut seed = vec![0x11u8; 16];
+        let mut gpu = seed.clone();
+        let mut writes: Vec<(usize, [u8; 4])> = Vec::new();
+        assert_eq!(
+            merge_ce_uav_diff(&mut seed, &gpu, |off, b| writes.push((off, b.try_into().unwrap()))),
+            0
+        );
+        assert!(writes.is_empty());
+
+        gpu[4..8].copy_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD]);
+        gpu[12..16].copy_from_slice(&[0x01, 0x02, 0x03, 0x04]);
+        let changed = merge_ce_uav_diff(&mut seed, &gpu, |off, b| {
+            writes.push((off, b.try_into().unwrap()));
+        });
+        assert_eq!(changed, 2);
+        assert_eq!(writes, vec![(4, [0xAA, 0xBB, 0xCC, 0xDD]), (12, [0x01, 0x02, 0x03, 0x04])]);
+        assert_eq!(seed, gpu);
+
+        // Re-running with identical GPU output writes nothing.
+        writes.clear();
+        assert_eq!(
+            merge_ce_uav_diff(&mut seed, &gpu, |off, b| writes.push((off, b.try_into().unwrap()))),
+            0
+        );
+        assert!(writes.is_empty());
     }
 }
