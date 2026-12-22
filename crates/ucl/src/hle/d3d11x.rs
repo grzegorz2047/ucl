@@ -6405,6 +6405,38 @@ fn detile_legacy_2d_mip0(
     out
 }
 
+/// Computes the PC `ID3D11Texture2D` allocation `(alloc_w, alloc_h, mip_levels, target_mip)`
+/// for a 2D texture of logical size `(width, height)` and compression `block_dim`.
+///
+/// PC D3D11 requires top-level (`mip 0`) dimensions of block-compressed (`block_dim == 4`)
+/// textures to be multiples of 4, while allowing non-multiple-of-4 sub-mips. Allocating a
+/// parent mip chain whose `target_mip` has exact size `(width, height)` preserves normalized
+/// UVs and `GetDimensions` without CPU decompression.
+fn pc_bc_texture_alloc_layout(width: u32, height: u32, block_dim: usize) -> (u32, u32, u32, u32) {
+    if block_dim != 4 || (width % 4 == 0 && height % 4 == 0) {
+        return (width, height, 1, 0);
+    }
+    const MAX_DIM: u32 = 16384; // D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION
+    if width % 2 == 0 && height % 2 == 0 && width <= MAX_DIM / 2 && height <= MAX_DIM / 2 {
+        return (width * 2, height * 2, 2, 1);
+    }
+    if width <= MAX_DIM / 4 && height <= MAX_DIM / 4 {
+        return (width * 4, height * 4, 3, 2);
+    }
+    (width.next_multiple_of(4), height.next_multiple_of(4), 1, 0)
+}
+
+/// Builds a 24-byte `D3D11_SHADER_RESOURCE_VIEW_DESC` (`D3D11_SRV_DIMENSION_TEXTURE2D == 4`)
+/// exposing a single mip level (`MostDetailedMip = most_detailed_mip`, `MipLevels = 1`).
+fn tex2d_mip_srv_desc(dxgi_fmt: u32, most_detailed_mip: u32) -> [u8; 24] {
+    let mut srv = [0u8; 24];
+    srv[0..4].copy_from_slice(&dxgi_fmt.to_le_bytes());
+    srv[4..8].copy_from_slice(&4u32.to_le_bytes());
+    srv[8..12].copy_from_slice(&most_detailed_mip.to_le_bytes());
+    srv[12..16].copy_from_slice(&1u32.to_le_bytes());
+    srv
+}
+
 /// Decodes a raw 32-byte GCN `SQ_IMG_RSRC` (`T#`) 2D texture descriptor from CE RAM into
 /// a cached PC `ID3D11Texture2D` + `ID3D11ShaderResourceView`, refreshing mip 0 when guest
 /// memory changes (e.g., dynamically rasterized font atlases or streamed UI textures).
@@ -6417,6 +6449,7 @@ unsafe fn get_or_create_raw_gcn_srv(
         pc_tex: usize,
         pc_srv: usize,
         pc_uav: usize,
+        mip_level: u32,
         hash: u64,
         uav_gen: u64,
         gpu_uav_gen: u64,
@@ -6606,6 +6639,7 @@ unsafe fn get_or_create_raw_gcn_srv(
                                         pc_tex: pc_tex as usize,
                                         pc_srv: pc_srv as usize,
                                         pc_uav: pc_uav as usize,
+                                        mip_level: 0,
                                         hash: 0,
                                         uav_gen: 0,
                                         gpu_uav_gen: res_uav.write_gen,
@@ -6783,6 +6817,7 @@ unsafe fn get_or_create_raw_gcn_srv(
         if let Some(entry) = g.map.get_mut(&key) {
             let pc_tex = entry.pc_tex as *mut c_void;
             let pc_srv = entry.pc_srv as *mut c_void;
+            let mip_level = entry.mip_level;
             let changed = entry.hash != hash || entry.uav_gen != cur_uav_gen;
             if changed && ctx_recorder(this).is_none() && !inner.is_null() {
                 entry.hash = hash;
@@ -6800,7 +6835,7 @@ unsafe fn get_or_create_raw_gcn_srv(
                 update(
                     inner,
                     pc_tex,
-                    0,
+                    mip_level,
                     ptr::null(),
                     linear_mip0.as_ptr().cast(),
                     dst_row_pitch as u32,
@@ -6813,6 +6848,14 @@ unsafe fn get_or_create_raw_gcn_srv(
         }
     }
 
+    let (alloc_w, alloc_h, mip_levels, target_mip) =
+        pc_bc_texture_alloc_layout(width, height, block_dim);
+    let create_desc = D3D11_TEXTURE2D_DESC {
+        Width: alloc_w,
+        Height: alloc_h,
+        MipLevels: mip_levels,
+        ..tex_desc
+    };
     let init = D3D11_SUBRESOURCE_DATA {
         pSysMem: linear_mip0.as_ptr().cast(),
         SysMemPitch: dst_row_pitch as u32,
@@ -6825,7 +6868,53 @@ unsafe fn get_or_create_raw_gcn_srv(
         *mut *mut c_void,
     ) -> HRESULT = std::mem::transmute(pc_slot(pc_dev, 5));
     let mut pc_tex: *mut c_void = ptr::null_mut();
-    let hr_t = create_tex(pc_dev, &tex_desc, &init, &mut pc_tex);
+    let hr_t = if target_mip == 0 {
+        create_tex(pc_dev, &create_desc, &init, &mut pc_tex)
+    } else if ctx_recorder(this).is_none() && !inner.is_null() {
+        let hr = create_tex(pc_dev, &create_desc, ptr::null(), &mut pc_tex);
+        if hr >= 0 && !pc_tex.is_null() {
+            let update: unsafe extern "system" fn(
+                *mut c_void,
+                *mut c_void,
+                u32,
+                *const c_void,
+                *const c_void,
+                u32,
+                u32,
+            ) = std::mem::transmute(pc_slot(inner, 48));
+            update(
+                inner,
+                pc_tex,
+                target_mip,
+                ptr::null(),
+                linear_mip0.as_ptr().cast(),
+                dst_row_pitch as u32,
+                linear_mip0.len() as u32,
+            );
+        }
+        hr
+    } else {
+        let mut dummy_mips: Vec<Vec<u8>> = Vec::with_capacity(target_mip as usize);
+        let mut inits: Vec<D3D11_SUBRESOURCE_DATA> = Vec::with_capacity(mip_levels as usize);
+        for m in 0..target_mip {
+            let mw = (alloc_w >> m).max(1) as usize;
+            let mh = (alloc_h >> m).max(1) as usize;
+            let mpitch = mw.div_ceil(block_dim) * bpe;
+            let msize = mh.div_ceil(block_dim) * mpitch;
+            dummy_mips.push(vec![0u8; msize]);
+        }
+        for (m, buf) in dummy_mips.iter().enumerate() {
+            let mw = (alloc_w >> m).max(1) as usize;
+            let mpitch = mw.div_ceil(block_dim) * bpe;
+            inits.push(D3D11_SUBRESOURCE_DATA {
+                pSysMem: buf.as_ptr().cast(),
+                SysMemPitch: mpitch as u32,
+                SysMemSlicePitch: buf.len() as u32,
+            });
+        }
+        inits.push(init);
+        create_tex(pc_dev, &create_desc, inits.as_ptr(), &mut pc_tex)
+    };
     if hr_t < 0 || pc_tex.is_null() {
         log_drop("create_tex", va, width, height, img_type, data_fmt, num_fmt, tile_mode, compat_tile_mode);
         return ptr::null_mut();
@@ -6837,7 +6926,13 @@ unsafe fn get_or_create_raw_gcn_srv(
         *mut *mut c_void,
     ) -> HRESULT = std::mem::transmute(pc_slot(pc_dev, 7));
     let mut pc_srv: *mut c_void = ptr::null_mut();
-    let hr_s = create_srv(pc_dev, pc_tex, ptr::null(), &mut pc_srv);
+    let srv_desc_buf = tex2d_mip_srv_desc(dxgi_fmt, target_mip);
+    let srv_desc_ptr = if target_mip == 0 {
+        ptr::null()
+    } else {
+        srv_desc_buf.as_ptr().cast()
+    };
+    let hr_s = create_srv(pc_dev, pc_tex, srv_desc_ptr, &mut pc_srv);
     if hr_s < 0 || pc_srv.is_null() {
         let rel: unsafe extern "system" fn(*mut c_void) -> u32 =
             std::mem::transmute(pc_slot(pc_tex, 2));
@@ -6854,6 +6949,7 @@ unsafe fn get_or_create_raw_gcn_srv(
                 pc_tex: pc_tex as usize,
                 pc_srv: pc_srv as usize,
                 pc_uav: 0,
+                mip_level: target_mip,
                 hash,
                 uav_gen: cur_uav_gen,
                 gpu_uav_gen: 0,
@@ -8474,11 +8570,13 @@ unsafe fn replay_ce_packets(
                         }
                         srv_binds += 1;
                     } else if payload_bytes >= di * 32 + 16 {
+                        // A console T# has bit 31 of its fourth dword set, a V# doesn't.
+                        let is_image = payload_bytes >= di * 32 + 32
+                            && ptr::read_unaligned(p_desc.add(12) as *const u32) >> 31 != 0;
                         let raw_srv = if payload_bytes >= di * 32 + 32 {
                             let words = ptr::read_unaligned(p_desc as *const [u32; 8]);
-                            let t_srv = get_or_create_raw_gcn_srv(this, inner, words);
-                            if !t_srv.is_null() {
-                                t_srv
+                            if is_image {
+                                get_or_create_raw_gcn_srv(this, inner, words)
                             } else {
                                 get_or_create_raw_gcn_buf_srv(
                                     this,
@@ -8504,6 +8602,20 @@ unsafe fn replay_ce_packets(
                             }
                             srv_binds += 1;
                         } else {
+                            // An image that can't be made must not show the slot's previous image.
+                            // Other unknown descriptors still leave the slot as it is.
+                            if is_image {
+                                if let Some(rec) = ctx_recorder(this) {
+                                    rec.cmds.push(RecCmd::BindRawSingle {
+                                        pc_slot: pc_srv_slot,
+                                        slot,
+                                        obj: RetainedPc(ptr::null_mut()),
+                                    });
+                                } else {
+                                    v2_shadow_srv_one(this, pc_srv_slot, slot, ptr::null_mut());
+                                    bind_raw_pc_slot(inner, pc_srv_slot, slot, ptr::null_mut());
+                                }
+                            }
                             static UNK_SRV_N: AtomicU32 = AtomicU32::new(0);
                             if UNK_SRV_N.fetch_add(1, Ordering::Relaxed) < 8 {
                                 let w4 = ptr::read_unaligned(p_desc as *const [u32; 4]);
@@ -15830,6 +15942,12 @@ mod tests {
             ctx_set_fast_resources_from_batch_debug(ctx, packet.as_ptr().cast(), 36);
             assert_eq!(CALLS.lock().unwrap().as_slice(), &[(8, 1, pc_srv_sentinel as usize)]);
 
+            // An image descriptor that can't become a texture (no device here) empties the slot.
+            packet[1..].copy_from_slice(&[0x0039_2bb0, 0x0250_0000, 0x4017_c05e, 0x9080_0fac, 0, 0, 0, 0]);
+            CALLS.lock().unwrap().clear();
+            ctx_set_fast_resources_from_batch_debug(ctx, packet.as_ptr().cast(), 36);
+            assert_eq!(CALLS.lock().unwrap().as_slice(), &[(8, 1, 0)]);
+
             // Clean up context shadows first (releasing RetainedChild refs) before dropping mock wrappers.
             let v2 = ctx as *mut D3D11ContextXV2Obj;
             if !(*v2).srv_shadow.is_null() {
@@ -18081,6 +18199,28 @@ mod tests {
                 assert_eq!(got, ((y as u32) << 16) | (x as u32));
             }
         }
+    }
+
+    #[test]
+    fn pc_bc_texture_alloc_layout_preserves_exact_non_multiple_of_4_sizes() {
+        // Non-BC and already 4x-aligned BC keep mip 0 directly.
+        assert_eq!(pc_bc_texture_alloc_layout(95, 96, 1), (95, 96, 1, 0));
+        assert_eq!(pc_bc_texture_alloc_layout(128, 64, 4), (128, 64, 1, 0));
+        // Even non-4x BC uses 2x parent mip (target mip 1 has exact logical dimensions).
+        assert_eq!(pc_bc_texture_alloc_layout(286, 354, 4), (572, 708, 2, 1));
+        assert_eq!(pc_bc_texture_alloc_layout(692, 158, 4), (1384, 316, 2, 1));
+        // Odd non-4x BC uses 4x parent mip chain (target mip 2 has exact logical dimensions).
+        assert_eq!(pc_bc_texture_alloc_layout(95, 96, 4), (380, 384, 3, 2));
+        assert_eq!(pc_bc_texture_alloc_layout(1, 1, 4), (4, 4, 3, 2));
+        // Oversized non-4x BC falls back to rounding up to a multiple of 4.
+        assert_eq!(pc_bc_texture_alloc_layout(4097, 100, 4), (4100, 100, 1, 0));
+        assert_eq!(pc_bc_texture_alloc_layout(8194, 100, 4), (8196, 100, 1, 0));
+
+        let desc = tex2d_mip_srv_desc(77, 2);
+        assert_eq!(u32::from_le_bytes(desc[0..4].try_into().unwrap()), 77);
+        assert_eq!(u32::from_le_bytes(desc[4..8].try_into().unwrap()), 4);
+        assert_eq!(u32::from_le_bytes(desc[8..12].try_into().unwrap()), 2);
+        assert_eq!(u32::from_le_bytes(desc[12..16].try_into().unwrap()), 1);
     }
 
     #[test]
