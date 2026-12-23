@@ -622,14 +622,14 @@ const ERA_MIP_OFFSET: usize = 0x28;
 const ERA_MIP_BYTES: usize = 0x48;
 
 /// Set when a 10-arg `XGComputeOptimalDepthStencilTileModes` call identifies the newer
-/// Xbox One `xg_x.dll` layout (`0x1740` bytes, plane stride `0x5C8`).
+/// Xbox One `xg_x.dll` layout (`0x1740` bytes, plane stride `0x5C8`). Until then the
+/// plane stride in the calling module's code decides, see `layout_detect`.
 static XG_XB1_LAYOUT: AtomicBool = AtomicBool::new(false);
 
 unsafe fn write_xg_x_layout(t: &Texture, out: *mut u8) {
-    if XG_XB1_LAYOUT.load(Ordering::Acquire) {
-        write_xb1_layout(t, out);
-    } else {
-        write_era_layout(t, out);
+    match layout_detect::layout_for_caller(XG_XB1_LAYOUT.load(Ordering::Acquire)) {
+        layout_detect::XgLayout::Xb1 => write_xb1_layout(t, out),
+        layout_detect::XgLayout::Era => write_era_layout(t, out),
     }
 }
 
@@ -1352,6 +1352,8 @@ unsafe extern "system" fn copy_from(p: *mut c_void, dst: *mut u8, plane: u32, su
     }
     S_OK
 }
+
+mod layout_detect;
 
 #[cfg(test)]
 mod tests;

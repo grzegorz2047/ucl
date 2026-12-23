@@ -58,7 +58,7 @@ pub(crate) fn prepare() {
     }
 }
 
-pub(super) fn active() -> bool {
+pub(crate) fn active() -> bool {
     SPACE.get().is_some()
 }
 
