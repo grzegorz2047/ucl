@@ -20,6 +20,7 @@ mod htile;
 mod memexport;
 pub(super) mod nv12;
 mod placement_cache;
+mod primitives;
 mod queries;
 mod slot_diag;
 mod trident;
@@ -3923,6 +3924,7 @@ struct D3D11ContextXV2Obj {
     htile: htile::State,
     mem_export: memexport::State,
     trident_registers: OnceLock<Box<[AtomicU32; 1024]>>,
+    index_copy: primitives::IndexCopy,     // CPU copy of indices given through the virtual GPU interface
     recorder: *mut DeferredRecorder,       // non-null on deferred contexts (inheriting SW CL)
     srv_shadow: *mut [[RetainedPc; 128]; 6], // immediate-context bound SRVs per stage (for slot 160 remap)
     cb_shadow: *mut [[(RetainedChild, RetainedPc); 14]; 6], // immediate-context bound CBs per stage (for slot 159 remap)
@@ -4443,6 +4445,7 @@ unsafe fn wrap_context_x_mode(inner: *mut c_void, dev_wrapper: *mut c_void, is_d
             htile: htile::State::default(),
             mem_export: memexport::State::default(),
             trident_registers: OnceLock::new(),
+            index_copy: primitives::IndexCopy::default(),
             recorder,
             srv_shadow: if is_deferred {
                 ptr::null_mut()
@@ -5164,6 +5167,7 @@ unsafe fn track_bound_ib(
             child_release(old);
         }
     }
+    v2.index_copy.clear();
     v2.bound_ib = BoundPlacementBuf {
         child: valid_child,
         base_va: va as usize,
@@ -5197,6 +5201,7 @@ unsafe fn ctx_reset_v2_tracked_state(this: *mut c_void) {
         child_release(v2.bound_ib.child);
     }
     v2.bound_ib = BoundPlacementBuf::EMPTY;
+    v2.index_copy.clear();
     v2.shader_cb_known = [false; 6];
     v2.shader_cb_sizes = [[0; 14]; 6];
     v2.pending_cbs = [[PendingPlaceCb::EMPTY; 14]; 6];
@@ -9608,9 +9613,15 @@ unsafe extern "system" fn ctx_draw_indexed(this: *mut c_void, start_and_count: u
         } else { 0 };
         memexport::diag_draw(this, inner, "DrawIndexed", [count, 1, start, base_vertex as u32], pt);
     }
+    // Desktop D3D11 has no quad or fan primitives, so those draw through a triangle list.
+    let expanded = primitives::bind_expanded(this, inner, count, start);
+    let (count, start) = expanded.as_ref().map_or((count, start), |e| (e.count, 0));
     let exports = memexport::begin(this, inner);
     f(inner, count, start, base_vertex);
     memexport::finish(this, inner, exports, [count, 1, start, base_vertex as u32]);
+    if let Some(expanded) = expanded {
+        expanded.restore(inner);
+    }
 }
 unsafe extern "system" fn ctx_draw(this: *mut c_void, vertex_count: u32, start_vertex: u32) {
     ctx_sync_v2_topology(this);
@@ -15320,6 +15331,7 @@ impl D3D11ContextXV2Obj {
         // A byte-zeroed OnceLock can appear initialized with a null Box.
         let mut ctx = std::mem::MaybeUninit::<Self>::zeroed();
         ptr::addr_of_mut!((*ctx.as_mut_ptr()).trident_registers).write(OnceLock::new());
+        ptr::addr_of_mut!((*ctx.as_mut_ptr()).index_copy).write(primitives::IndexCopy::default());
         ctx.assume_init()
     }
 }

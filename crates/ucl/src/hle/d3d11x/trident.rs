@@ -150,6 +150,8 @@ unsafe extern "system" fn indices(this: *mut Extension, format: u32, swap: u32, 
     let hr = dev_create_buffer(dev, &desc, ptr::addr_of!(init).cast(), &mut buf);
     if hr >= 0 && !buf.is_null() {
         ctx_ia_set_index_buffer(ctx, buf, format, 0);
+        (*ctx.cast::<D3D11ContextXV2Obj>()).index_copy
+            .set(std::slice::from_raw_parts(data.cast(), bytes as usize), 2 << format);
         child_release(buf);
     }
     hr
