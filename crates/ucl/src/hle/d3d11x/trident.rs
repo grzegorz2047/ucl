@@ -130,7 +130,7 @@ unsafe extern "system" fn indices(this: *mut Extension, format: u32, swap: u32, 
     let ctx = (*this).owner;
     static FIRST: std::sync::Once = std::sync::Once::new();
     FIRST.call_once(|| crate::xlog_info!("d3d11x: virtual GPU context[4] indices"));
-    if format > 1 || bytes == 0 || !bytes.is_multiple_of(2 << format) || readable_cpu_bytes(src) < bytes as usize {
+    if format > 1 || bytes == 0 || !bytes.is_multiple_of(2 << format) || readable_cpu_prefix(src, bytes as usize) < bytes as usize {
         return E_INVALIDARG;
     }
     let mut copy;
