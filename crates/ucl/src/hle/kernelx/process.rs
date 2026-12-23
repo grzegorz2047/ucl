@@ -10,7 +10,8 @@ use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 
 mod priority;
 pub(crate) use priority::{
-    on_thread_exit, NtQueryInformationThread, NtSetInformationThread, WaitForSingleObject,
+    maybe_lift_helper_thread, on_thread_exit, NtQueryInformationThread, NtSetInformationThread,
+    WaitForSingleObject,
 };
 
 static CHILD: AtomicBool = AtomicBool::new(false);

@@ -10,6 +10,8 @@ use std::time::Duration;
 const ACTUAL_BASE_PRIORITY: u32 = 25;
 const RUNNABLE: i32 = 6;
 const PARKED: i32 = 2;
+const HELPER_PRIORITY: i32 = variable_priority(RUNNABLE) + 1;
+const MAX_HELPER_LOGS: u32 = 32;
 const INHERIT_PRIORITY: i32 = 15;
 
 static TABLE_BOOSTED_TID: AtomicU32 = AtomicU32::new(0);
@@ -1459,7 +1461,7 @@ pub(crate) unsafe extern "system" fn NtSetInformationThread(
 // levels (30, 31) at the desktop ceiling (15). The levels between them keep
 // their order: the thread for software interrupts (8) must neither run beside
 // a hardware interrupt thread (30) nor under a soaker raised for one (29).
-fn variable_priority(value: i32) -> i32 {
+const fn variable_priority(value: i32) -> i32 {
     match value {
         6 => 8,
         7 => 11,
@@ -1468,6 +1470,123 @@ fn variable_priority(value: i32) -> i32 {
         30..=31 => 15,
         _ => value,
     }
+}
+
+unsafe fn actual_base_priority(thread: HANDLE) -> Option<i32> {
+    let mut base = 0i32;
+    let status = native_query(
+        thread,
+        ACTUAL_BASE_PRIORITY,
+        (&mut base as *mut i32).cast(),
+        size_of::<i32>() as u32,
+        std::ptr::null_mut(),
+    );
+    if status >= 0 {
+        return Some(base);
+    }
+    if status == fnd::STATUS_INFO_LENGTH_MISMATCH
+        && (thread == thr::GetCurrentThread()
+            || thr::GetProcessIdOfThread(thread) == thr::GetCurrentProcessId())
+    {
+        return basic_base_priority(thread).ok();
+    }
+    None
+}
+
+fn lift_untracked_in_table(
+    table: &mut Priorities,
+    tid: u32,
+    stamp: u64,
+    guest_base: i32,
+    current_base: impl FnOnce() -> Option<i32>,
+    apply: impl FnOnce() -> bool,
+) -> bool {
+    table.entry(tid, stamp, false).is_none()
+        && current_base() == Some(guest_base)
+        && apply()
+}
+
+// Guest runnable workers are mapped from 6 to Windows normal priority (8),
+// tying the runtime's default-priority multi-core helper threads on the
+// same cores while process priority boosts are disabled. Lift unmodified,
+// untracked multi-core helpers one level above guest workers (9), keeping
+// them below swap entry / soakers (11) and interrupt threads (12..=15).
+// Perform the untracked check and native_set under TABLE so a concurrent
+// guest priority assignment cannot race between lookup and the lift.
+pub(crate) unsafe fn maybe_lift_helper_thread(thread: HANDLE, fitted_mask: usize) -> bool {
+    maybe_lift_helper_thread_with_mode(thread, fitted_mask, super::super::era32::active())
+}
+
+unsafe fn maybe_lift_helper_thread_with_mode(thread: HANDLE, fitted_mask: usize, active: bool) -> bool {
+    if !active || fitted_mask.count_ones() <= 1 || thread.is_null() {
+        return false;
+    }
+    let is_current = thread == thr::GetCurrentThread();
+    if !is_current && thr::GetProcessIdOfThread(thread) != thr::GetCurrentProcessId() {
+        return false;
+    }
+    // The process may run in another priority class than the normal one.
+    let Ok(default_base) = process_base_priority() else {
+        return false;
+    };
+    if default_base >= HELPER_PRIORITY || actual_base_priority(thread) != Some(default_base) {
+        return false;
+    }
+    if is_current && lookup_self_cached().is_some() {
+        return false;
+    }
+    let Some((tid, stamp)) = thread_identity(thread) else {
+        return false;
+    };
+    let cur_tid = thr::GetCurrentThreadId();
+    let own_base = if tid == cur_tid {
+        Some(default_base)
+    } else {
+        actual_base_priority(thr::GetCurrentThread())
+    };
+    let target = HELPER_PRIORITY;
+    let (lifted, cur_restore) = {
+        let mut guard = TABLE.lock(cur_tid);
+        let table = guard.get_or_init();
+        let lifted = lift_untracked_in_table(
+            table,
+            tid,
+            stamp,
+            default_base,
+            || unsafe { actual_base_priority(thread) },
+            || unsafe {
+                native_set(
+                    thread,
+                    ACTUAL_BASE_PRIORITY,
+                    (&target as *const i32).cast(),
+                    size_of::<i32>() as u32,
+                ) >= 0
+            },
+        );
+        let restore = if lifted && tid == cur_tid {
+            Some(target)
+        } else {
+            table
+                .0
+                .get(&cur_tid)
+                .map(|(_, s)| restore_priority(&s.target_native))
+                .or(own_base)
+        };
+        (lifted, restore)
+    };
+    if let Some(p) = clear_table_boost_priority(&TABLE_BOOSTED_TID, cur_tid, cur_restore) {
+        let _ = native_set(thr::GetCurrentThread(), ACTUAL_BASE_PRIORITY, (&p as *const i32).cast(), 4);
+    }
+    if !lifted {
+        return false;
+    }
+    static LOGGED: AtomicU32 = AtomicU32::new(0);
+    if LOGGED.fetch_add(1, Ordering::Relaxed) < MAX_HELPER_LOGS {
+        crate::xlog_info!(
+            "ERA: lifted helper thread tid={tid} mask={fitted_mask:#x} priority {default_base} -> {target}"
+        );
+    }
+    true
 }
 
 unsafe fn thread_affinity(thread: HANDLE) -> usize {
@@ -1495,8 +1614,13 @@ unsafe fn thread_affinity(thread: HANDLE) -> usize {
 }
 
 unsafe extern "system" fn set_thread(thread: HANDLE, class: u32, data: *const c_void, len: u32) -> i32 {
-    let era32 = super::super::era32::active();
-    if class != ACTUAL_BASE_PRIORITY || len != 4 || !virtualized(era32, super::is_child()) {
+    set_thread_with_mode(thread, class, data, len, super::super::era32::active(), super::is_child())
+}
+
+unsafe fn set_thread_with_mode(
+    thread: HANDLE, class: u32, data: *const c_void, len: u32, era32: bool, worker: bool,
+) -> i32 {
+    if class != ACTUAL_BASE_PRIORITY || len != 4 || !virtualized(era32, worker) {
         return native_set(thread, class, data, len);
     }
     let mut value = 0i32;
@@ -1591,23 +1715,35 @@ unsafe fn query_with_mode(
     status
 }
 
-unsafe fn basic_priority(thread: HANDLE, data: *mut c_void, ret: *mut u32) -> i32 {
+unsafe fn basic_base_priority(thread: HANDLE) -> Result<i32, i32> {
     let mut info = MaybeUninit::<ThreadBasicInformation>::zeroed();
     let status = native_query(thread, 0, info.as_mut_ptr().cast(), size_of::<ThreadBasicInformation>() as u32, std::ptr::null_mut());
     if status < 0 {
-        return status;
+        return Err(status);
     }
     // ThreadBasicInformation reports a signed offset, including zero for
     // normal priority. Its other priority field includes temporary boosts.
+    let base = process_base_priority()?;
+    let (low, high) = if base < 16 { (1, 15) } else { (16, 31) };
+    Ok((base + info.assume_init().base_priority).clamp(low, high))
+}
+
+// What a thread of this process has by default: 8 in the normal class.
+unsafe fn process_base_priority() -> Result<i32, i32> {
     let mut process = MaybeUninit::<thr::PROCESS_BASIC_INFORMATION>::zeroed();
     let status = query_process(thr::GetCurrentProcess(), 0, process.as_mut_ptr().cast(),
         size_of::<thr::PROCESS_BASIC_INFORMATION>() as u32, std::ptr::null_mut());
     if status < 0 {
-        return status;
+        return Err(status);
     }
-    let base = process.assume_init().BasePriority;
-    let (low, high) = if base < 16 { (1, 15) } else { (16, 31) };
-    let value = (base + info.assume_init().base_priority).clamp(low, high);
+    Ok(process.assume_init().BasePriority)
+}
+
+unsafe fn basic_priority(thread: HANDLE, data: *mut c_void, ret: *mut u32) -> i32 {
+    let value = match basic_base_priority(thread) {
+        Ok(value) => value,
+        Err(status) => return status,
+    };
     if !crate::util::write_current_process_checked(data as usize, &value.to_ne_bytes())
         || (!ret.is_null() && !crate::util::write_current_process_checked(ret as usize, &4u32.to_ne_bytes()))
     {
@@ -2671,6 +2807,181 @@ mod tests {
                     native_set(thread, class, null_mut(), len));
             }
         }
+    }
+
+    #[test]
+    fn multi_core_helper_is_lifted_above_guests_and_below_swap_and_not_relifted() {
+        let guest = variable_priority(RUNNABLE);
+        let swap = variable_priority(RUNNABLE + 1);
+        assert!(HELPER_PRIORITY > guest && HELPER_PRIORITY < swap);
+        unsafe extern "system" fn noop(_: *mut c_void) -> u32 {
+            0
+        }
+        unsafe {
+            let h = thr::CreateThread(
+                std::ptr::null(),
+                0,
+                Some(noop),
+                std::ptr::null(),
+                thr::CREATE_SUSPENDED,
+                std::ptr::null_mut(),
+            );
+            assert!(!h.is_null());
+            assert_eq!(actual_base_priority(h), process_base_priority().ok());
+            assert!(maybe_lift_helper_thread_with_mode(h, 0x3, true));
+            assert_eq!(actual_base_priority(h), Some(HELPER_PRIORITY));
+            assert!(!maybe_lift_helper_thread_with_mode(h, 0x3, true));
+            assert_eq!(actual_base_priority(h), Some(HELPER_PRIORITY));
+            assert_ne!(thr::ResumeThread(h), u32::MAX);
+            assert_eq!(thr::WaitForSingleObject(h, 5_000), fnd::WAIT_OBJECT_0);
+            fnd::CloseHandle(h);
+        }
+    }
+
+    #[test]
+    fn single_processor_mask_leaves_thread_priority_untouched() {
+        std::thread::spawn(|| unsafe {
+            let me = thr::GetCurrentThread();
+            assert!(!maybe_lift_helper_thread_with_mode(me, 0x1, true));
+            let fitted = crate::hle::kernelx::fit_affinity_mask(0x5f, 0x1);
+            assert_eq!(fitted, 0x1);
+            assert!(!maybe_lift_helper_thread_with_mode(me, fitted, true));
+            assert_eq!(actual_base_priority(me), process_base_priority().ok());
+            assert_eq!(thr::GetThreadPriority(me), thr::THREAD_PRIORITY_NORMAL);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn explicit_priority_and_tracked_guest_threads_stay_untouched() {
+        std::thread::spawn(|| unsafe {
+            let me = thr::GetCurrentThread();
+            assert_ne!(thr::SetThreadPriority(me, thr::THREAD_PRIORITY_BELOW_NORMAL), 0);
+            assert!(!maybe_lift_helper_thread_with_mode(me, 0x3, true));
+            assert_eq!(thr::GetThreadPriority(me), thr::THREAD_PRIORITY_BELOW_NORMAL);
+
+            assert_ne!(thr::SetThreadPriority(me, thr::THREAD_PRIORITY_HIGHEST), 0);
+            assert!(!maybe_lift_helper_thread_with_mode(me, 0x3, true));
+            assert_eq!(thr::GetThreadPriority(me), thr::THREAD_PRIORITY_HIGHEST);
+        })
+        .join()
+        .unwrap();
+
+        // A tracked guest thread mapped to native priority 8 must stay at 8.
+        std::thread::spawn(|| unsafe {
+            let me = thr::GetCurrentThread();
+            let guest = RUNNABLE;
+            assert_eq!(
+                set_thread_with_mode(me, ACTUAL_BASE_PRIORITY, (&guest as *const i32).cast(), 4, true, false),
+                0
+            );
+            assert_eq!(actual_base_priority(me), Some(variable_priority(RUNNABLE)));
+            assert!(!maybe_lift_helper_thread_with_mode(me, 0x3, true));
+            assert_eq!(actual_base_priority(me), Some(variable_priority(RUNNABLE)));
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn lift_under_table_lock_skips_thread_registered_by_concurrent_guest_set() {
+        let mut table = Priorities::default();
+        let guest_base = variable_priority(RUNNABLE);
+        let mut applied = 0;
+        assert!(lift_untracked_in_table(
+            &mut table,
+            701,
+            55,
+            guest_base,
+            || Some(guest_base),
+            || {
+                applied += 1;
+                true
+            },
+        ));
+        assert_eq!(applied, 1);
+
+        // Once another thread registers (tid, stamp) under TABLE before the lift
+        // enters the lock, even if the native base still reads 8, the lift must
+        // not call apply or overwrite the incoming guest priority.
+        assert!(table.entry(701, 55, true).is_some());
+        assert!(!lift_untracked_in_table(
+            &mut table,
+            701,
+            55,
+            guest_base,
+            || Some(guest_base),
+            || {
+                applied += 1;
+                true
+            },
+        ));
+        assert_eq!(applied, 1);
+
+        // A recycled TID with a new creation timestamp is untracked again.
+        assert!(lift_untracked_in_table(
+            &mut table,
+            701,
+            56,
+            guest_base,
+            || Some(guest_base),
+            || {
+                applied += 1;
+                true
+            },
+        ));
+        assert_eq!(applied, 2);
+    }
+
+    #[test]
+    fn lifted_helper_later_assigned_guest_priority_ends_at_guest_priority() {
+        std::thread::spawn(|| unsafe {
+            let me = thr::GetCurrentThread();
+            assert!(maybe_lift_helper_thread_with_mode(me, 0x3, true));
+            assert_eq!(actual_base_priority(me), Some(HELPER_PRIORITY));
+
+            let guest = RUNNABLE;
+            assert_eq!(
+                set_thread_with_mode(me, ACTUAL_BASE_PRIORITY, (&guest as *const i32).cast(), 4, true, false),
+                0
+            );
+            assert_eq!(actual_base_priority(me), Some(variable_priority(RUNNABLE)));
+
+            // Once tracked as a guest thread, another multi-core mask leaves it at 8.
+            assert!(!maybe_lift_helper_thread_with_mode(me, 0x3, true));
+            assert_eq!(actual_base_priority(me), Some(variable_priority(RUNNABLE)));
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn other_titles_leave_multi_core_thread_priority_untouched() {
+        std::thread::spawn(|| unsafe {
+            let me = thr::GetCurrentThread();
+            assert!(!maybe_lift_helper_thread_with_mode(me, 0x3, false));
+            assert_eq!(actual_base_priority(me), process_base_priority().ok());
+            assert_eq!(thr::GetThreadPriority(me), thr::THREAD_PRIORITY_NORMAL);
+
+            let (mut process, mut system) = (0usize, 0usize);
+            if thr::GetProcessAffinityMask(thr::GetCurrentProcess(), &mut process, &mut system) != 0
+                && process.count_ones() >= 2
+            {
+                let first = process & process.wrapping_neg();
+                let rest = process & !first;
+                let second = rest & rest.wrapping_neg();
+                let multi = first | second;
+                fnd::SetLastError(fnd::ERROR_NOT_ENOUGH_MEMORY);
+                let prev = crate::hle::kernelx::SetThreadAffinityMask(me, multi);
+                assert_ne!(prev, 0);
+                assert_eq!(fnd::GetLastError(), fnd::ERROR_NOT_ENOUGH_MEMORY);
+                assert_eq!(actual_base_priority(me), process_base_priority().ok());
+                assert_eq!(thr::GetThreadPriority(me), thr::THREAD_PRIORITY_NORMAL);
+            }
+        })
+        .join()
+        .unwrap();
     }
 }
 
