@@ -1,15 +1,89 @@
 {
   "schema_version": 1,
   "repo": "grzegorz2047/ucl",
-  "generated_at": "2026-12-23T16:07:56Z",
+  "generated_at": "2026-12-23T16:09:46Z",
   "counts": {
     "total_open_scanned": 4,
-    "gate_passing_candidates": 0,
-    "needing_tests": 0,
+    "gate_passing_candidates": 3,
+    "needing_tests": 3,
     "ready_to_merge": 0,
     "llm_cached": 0,
     "llm_calls_this_run": 0
   },
-  "items": [],
+  "items": [
+    {
+      "number": 109,
+      "title": "kernelx: give the Xbox 360 emulator the processor's clock",
+      "url": "https://github.com/grzegorz2047/ucl/pull/109",
+      "author": "grzegorz2047",
+      "base": "main",
+      "head_sha": "7a71ce7b6344ebdf0b6ef7369524328d04f6be87",
+      "updated_at": "2026-12-23T15:50:45Z",
+      "goal": false,
+      "gpu_targets": [],
+      "needs_nvidia": false,
+      "needs_amd": false,
+      "test_tier": 1,
+      "areas": [
+        "area:hle"
+      ],
+      "safe_checks": 0,
+      "not_yet_checks": 0,
+      "checked_by": [],
+      "disagrees": false,
+      "testing_hint": "Tier 1: clean merge + full cargo test suite + diff review [hle; any GPU]",
+      "red_flags": [],
+      "triaged_by": "deterministic"
+    },
+    {
+      "number": 108,
+      "title": "d3d11x: draw indexed quad lists and fans as triangles",
+      "url": "https://github.com/grzegorz2047/ucl/pull/108",
+      "author": "grzegorz2047",
+      "base": "main",
+      "head_sha": "982145eae42a7ba4b6160672e76e349047328743",
+      "updated_at": "2026-12-23T15:50:39Z",
+      "goal": false,
+      "gpu_targets": [],
+      "needs_nvidia": false,
+      "needs_amd": false,
+      "test_tier": 1,
+      "areas": [
+        "area:hle"
+      ],
+      "safe_checks": 0,
+      "not_yet_checks": 0,
+      "checked_by": [],
+      "disagrees": false,
+      "testing_hint": "Tier 1: clean merge + full cargo test suite + diff review [hle; any GPU]",
+      "red_flags": [],
+      "triaged_by": "deterministic"
+    },
+    {
+      "number": 106,
+      "title": "xg: find the caller's resource layout before its first call",
+      "url": "https://github.com/grzegorz2047/ucl/pull/106",
+      "author": "grzegorz2047",
+      "base": "main",
+      "head_sha": "9b0871c26c58557e95a7ee44da53f82ea6b16e5f",
+      "updated_at": "2026-12-23T15:50:27Z",
+      "goal": false,
+      "gpu_targets": [],
+      "needs_nvidia": false,
+      "needs_amd": false,
+      "test_tier": 1,
+      "areas": [
+        "area:hle",
+        "area:tests"
+      ],
+      "safe_checks": 0,
+      "not_yet_checks": 0,
+      "checked_by": [],
+      "disagrees": false,
+      "testing_hint": "Tier 1: clean merge + full cargo test suite + diff review [hle, tests; any GPU]",
+      "red_flags": [],
+      "triaged_by": "deterministic"
+    }
+  ],
   "ready_to_merge": []
 }
