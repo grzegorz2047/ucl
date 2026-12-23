@@ -27,6 +27,12 @@ static LOG: Mutex<Log> = Mutex::new(Log { changes: VecDeque::new(), dropped: 0 }
 /// the number of the newest change
 static NOW: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(all(test, feature = "t-core-host"))]
+thread_local! {
+    /// The changes this thread noted, as in `Log::changes`.
+    static NOTED_HERE: std::cell::RefCell<Vec<(u64, usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// The changes so far, to ask for later ones (`after`).
 pub fn now() -> u64 {
     NOW.load(Ordering::Acquire)
@@ -42,6 +48,8 @@ pub(super) fn note(ranges: impl IntoIterator<Item = (usize, usize)>) {
             g.dropped = g.changes.pop_front().map_or(g.dropped, |c| c.0);
         }
         NOW.store(n, Ordering::Release);
+        #[cfg(all(test, feature = "t-core-host"))]
+        NOTED_HERE.with(|c| c.borrow_mut().push((n, from, to)));
     }
 }
 
@@ -51,14 +59,32 @@ pub fn after(then: u64, from: usize, to: usize) -> Option<Vec<(usize, usize)>> {
     if now() == then {
         return Some(Vec::new());
     }
-    let mut found: Vec<(usize, usize)> = {
+    let found = {
         let g = LOG.lock().unwrap_or_else(|e| e.into_inner());
         if g.dropped > then {
             return None;
         }
         let first = g.changes.partition_point(|c| c.0 <= then);
-        g.changes.range(first..).filter(|c| c.1 < to && from < c.2).map(|c| (c.1.max(from), c.2.min(to))).collect()
+        parts_in(g.changes.range(first..), from, to)
     };
+    Some(joined(found))
+}
+
+/// `after`, but only what the calling thread noted. A test that asks what its own call changed needs
+/// this: a change is noted once it is done, so memory another test released can be this test's by
+/// the time that release is noted.
+#[cfg(all(test, feature = "t-core-host"))]
+pub(super) fn after_by_this_thread(then: u64, from: usize, to: usize) -> Vec<(usize, usize)> {
+    joined(NOTED_HERE.with(|c| parts_in(c.borrow().iter().filter(|c| c.0 > then), from, to)))
+}
+
+/// The parts of `changes` in `[from, to)`.
+fn parts_in<'a>(changes: impl Iterator<Item = &'a (u64, usize, usize)>, from: usize, to: usize) -> Vec<(usize, usize)> {
+    changes.filter(|c| c.1 < to && from < c.2).map(|c| (c.1.max(from), c.2.min(to))).collect()
+}
+
+/// `found` sorted, what touches made one.
+fn joined(mut found: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     found.sort_unstable();
     found.dedup_by(|next, last| {
         let joins = next.0 <= last.1;
@@ -67,7 +93,7 @@ pub fn after(then: u64, from: usize, to: usize) -> Option<Vec<(usize, usize)>> {
         }
         joins
     });
-    Some(found)
+    found
 }
 
 #[cfg(test)]

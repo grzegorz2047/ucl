@@ -135,9 +135,9 @@ fn a_page_whose_move_fails_stays_mapped_where_it_was() {
     unsafe {
         let old = mem::VirtualAlloc(std::ptr::null(), PHYS_PAGE, mem::MEM_RESERVE | mem::MEM_COMMIT, mem::PAGE_READWRITE) as usize;
         *(old as *mut u32) = 7;
-        // an address with nothing reserved: committing there fails
-        let at = mem::VirtualAlloc(std::ptr::null(), PHYS_PAGE, mem::MEM_RESERVE, mem::PAGE_READWRITE) as usize;
-        mem::VirtualFree(at as *mut c_void, 0, mem::MEM_RELEASE);
+        // an address with nothing reserved (Windows gives it nobody who asks for none, so no
+        // parallel test has it): committing there fails
+        let at = 0x3000_1000_0000usize;
         let page = 0x7E57_0000usize;
         let mut away = Away { at: Default::default(), page: Default::default(), gone: Default::default(), ready: Default::default(), ..Default::default() };
         away.at.insert(old, page);
@@ -319,7 +319,7 @@ fn page_calls_say_which_addresses_they_change() {
         let mut two = [pages[0], pages[1]];
         let then = memory_changes::now();
         said(during(vec![to, to + P], &mut || assert_eq!(MapTitlePhysicalPages(to as *mut c_void, 2, 0, 4, two.as_mut_ptr()) as usize, to)), "map");
-        assert_eq!(memory_changes::after(then, to, to + 4 * P), Some(vec![(to, to + 2 * P)]), "and noted as changed");
+        assert_eq!(memory_changes::after_by_this_thread(then, to, to + 4 * P), vec![(to, to + 2 * P)], "and noted as changed");
         let addrs = [(to + 3 * P) as *mut c_void, (to + 2 * P) as *mut c_void];
         let mut scattered = [pages[0] as u64, pages[2] as u64];
         said(during(vec![to + 2 * P, to + 3 * P], &mut || assert_eq!(XMemMapPhysicalPagesScatter(addrs.as_ptr(), 2, scattered.as_mut_ptr()), 1)), "scatter");
@@ -358,12 +358,12 @@ fn freed_memory_is_noted_as_changed() {
             }
             let then = memory_changes::now();
             assert_eq!(VirtualFree((p + 0x1000) as *mut c_void, 0x1800, mem::MEM_DECOMMIT), 1);
-            assert_eq!(memory_changes::after(then, p, p + N), Some(vec![(p + 0x1000, p + 0x3000)]), "{graphics:#x}");
+            assert_eq!(memory_changes::after_by_this_thread(then, p, p + N), vec![(p + 0x1000, p + 0x3000)], "{graphics:#x}");
             let then = memory_changes::now();
             assert_eq!(VirtualFree((p + 0x1001) as *mut c_void, 0, mem::MEM_RELEASE), 0);
-            assert_eq!(memory_changes::after(then, p, p + N), Some(vec![]), "nothing went");
+            assert_eq!(memory_changes::after_by_this_thread(then, p, p + N), vec![], "nothing went");
             assert_eq!(VirtualFree(p as *mut c_void, 0, mem::MEM_RELEASE), 1);
-            assert_eq!(memory_changes::after(then, p, p + N), Some(vec![(p, p + N)]), "{graphics:#x}: all of it");
+            assert_eq!(memory_changes::after_by_this_thread(then, p, p + N), vec![(p, p + N)], "{graphics:#x}: all of it");
         }
         // (the attributes of graphics memory in `xmem_and_physical_page_overflows_fail_cleanly`)
         let attrs = 1u64 << 29;
@@ -371,7 +371,7 @@ fn freed_memory_is_noted_as_changed() {
         if p != 0 && XAllocAttrs::decode(attrs).memory_type != 0 {
             let then = memory_changes::now();
             XMemFreeDefault(p as *mut c_void, attrs);
-            assert_eq!(memory_changes::after(then, p, p + N), Some(vec![(p, p + N)]));
+            assert_eq!(memory_changes::after_by_this_thread(then, p, p + N), vec![(p, p + N)]);
         }
     }
 }
