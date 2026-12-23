@@ -1,6 +1,7 @@
 """Generate Rust constants for the BCPack decoder from bcpack-tables.bin.
 
-See THIRD_PARTY.md for the source of the input tables.
+The input tables come from VIctory (GPL-3.0), victory-formats/bcpack-tables.bin:
+https://github.com/Marvisak/VIctory
 
 Layout is that of the format's constant tables: 128 x 9 u16 model frequencies, the
 rank tables, 512 u16 BC7 control words, then 255 dictionary entries per format.

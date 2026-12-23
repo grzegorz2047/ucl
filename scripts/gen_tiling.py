@@ -3,7 +3,7 @@ GFX10 RB+ (gfx10.3) swizzle pattern info for the 2D colour / depth modes and the
 modes, with the nibble tables reduced to the rows they use.
 
 usage: python scripts/gen_tiling.py <path to gfx10SwizzlePattern.h>
-See THIRD_PARTY.md for the source header."""
+Source header: https://gitlab.freedesktop.org/mesa/mesa/-/raw/main/src/amd/addrlib/src/gfx10/gfx10SwizzlePattern.h"""
 import io, os, re, sys
 
 src = io.open(sys.argv[1], encoding='utf-8').read()
