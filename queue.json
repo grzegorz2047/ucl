@@ -1,15 +1,41 @@
 {
   "schema_version": 1,
   "repo": "grzegorz2047/ucl",
-  "generated_at": "2026-12-23T00:17:44Z",
+  "generated_at": "2026-12-23T00:26:54Z",
   "counts": {
     "total_open_scanned": 2,
-    "gate_passing_candidates": 0,
-    "needing_tests": 0,
+    "gate_passing_candidates": 1,
+    "needing_tests": 1,
     "ready_to_merge": 0,
     "llm_cached": 0,
     "llm_calls_this_run": 0
   },
-  "items": [],
+  "items": [
+    {
+      "number": 103,
+      "title": "Xbox 360 emulator: give titles a local profile",
+      "url": "https://github.com/grzegorz2047/ucl/pull/103",
+      "author": "grzegorz2047",
+      "base": "main",
+      "head_sha": "a88d2191b5b7342e1a8258a125736b645cc0a690",
+      "updated_at": "2026-12-23T00:08:34Z",
+      "goal": false,
+      "gpu_targets": [],
+      "needs_nvidia": false,
+      "needs_amd": false,
+      "test_tier": 1,
+      "areas": [
+        "area:hle",
+        "area:tests"
+      ],
+      "safe_checks": 0,
+      "not_yet_checks": 0,
+      "checked_by": [],
+      "disagrees": false,
+      "testing_hint": "Tier 1: clean merge + full cargo test suite + diff review [hle, tests; any GPU]",
+      "red_flags": [],
+      "triaged_by": "deterministic"
+    }
+  ],
   "ready_to_merge": []
 }
