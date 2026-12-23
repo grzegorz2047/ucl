@@ -255,6 +255,7 @@ struct Assignment {
     handoff_held: bool,
     handoff_holder: u32,
     deferred_resume: bool,
+    woken_in_swap: bool,
 }
 
 #[derive(Default)]
@@ -471,6 +472,7 @@ impl GuestPriority {
                     let _active = Active::enter(self, 1);
                     a.condvar_parked = false;
                     if a.priority.is_some_and(|p| p >= RUNNABLE) && a.issued == a.applied && !a.handoff_held {
+                        a.woken_in_swap = false;
                         drop(a);
                         drop(_active);
                         self.release_deferred_wakes();
@@ -492,31 +494,26 @@ impl GuestPriority {
                     let active = Active::enter(self, 2);
                     a.condvar_parked = false;
                     if a.priority.is_some_and(|p| p >= RUNNABLE) && a.issued == a.applied && !a.handoff_held {
+                        a.woken_in_swap = false;
                         drop(a);
                         drop(active);
                         self.release_deferred_wakes();
                         return fnd::STATUS_SUCCESS;
                     }
-                    if a.changing && a.park_requested {
-                        drop(a);
-                        continue;
-                    }
-                    if a.issued == a.applied {
-                        let prev = a.priority.unwrap_or(-1);
-                        a.issued += 1;
-                        a.applied = a.issued;
-                        a.priority = Some(value);
-                        self.target_native.store(value, Ordering::SeqCst);
-                        self.entered_voluntary_swap.store(false, Ordering::SeqCst);
-                        trace_event(1, caller.tid, self.tid, prev, value, 0x10);
-                        // Do not take the mutex again for the trace: nothing would mark
-                // this thread as its owner while it is preempted there.
-                let woke = self.wait_parked(active, a, None);
-                        trace_event(2, caller.tid, self.tid, value, woke.unwrap_or(-1), 0x10);
-                        return fnd::STATUS_SUCCESS;
-                    }
                     drop(a);
                     continue;
+                }
+                if std::mem::take(&mut a.woken_in_swap) && a.priority.is_some_and(|p| p >= RUNNABLE) {
+                    // This park ends a swap that began before the wake.
+                    self.entered_voluntary_swap.store(false, Ordering::SeqCst);
+                    let raised = a.priority != Some(RUNNABLE);
+                    a.priority = Some(RUNNABLE);
+                    self.target_native.store(RUNNABLE, Ordering::SeqCst);
+                    drop(a);
+                    drop(active);
+                    if raised { restore.take().unwrap()(RUNNABLE); }
+                    self.release_deferred_wakes();
+                    return fnd::STATUS_SUCCESS;
                 }
                 let prev = a.priority.unwrap_or(-1);
                 a.issued += 1;
@@ -710,6 +707,15 @@ impl GuestPriority {
                             a.park_requested = true;
                         }
                     }
+                }
+                // A thread that gives up its processor goes 6 -> 7 -> 31 -> 2. On the
+                // console no interrupt gets in before the 2, so one that picks this
+                // thread again comes after it. Here it can come first: the 2 is then
+                // the older request and must not undo the wake.
+                if !external && value != 31 {
+                    a.woken_in_swap = false;
+                } else if external && value == RUNNABLE && self.entered_voluntary_swap.load(Ordering::SeqCst) {
+                    a.woken_in_swap = true;
                 }
                 if !external && prev == RUNNABLE && value == RUNNABLE + 1 {
                     self.entered_voluntary_swap.store(true, Ordering::SeqCst);
@@ -2254,6 +2260,51 @@ mod tests {
         assert_eq!(waker.join().unwrap(), 0);
         assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), (0, Some(RUNNABLE)));
         parker.join().unwrap();
+    }
+
+    #[test]
+    fn a_wake_inside_the_own_swap_outlives_the_park_that_ends_it() {
+        let state = GuestPriority { tid: 10, ..GuestPriority::default() };
+        let interrupt = GuestPriority { tid: 20, ..GuestPriority::default() };
+        let wake = || state.assign_from(&interrupt, RUNNABLE, true, false, || 0, |_| {}, |_| panic!("no stop"));
+        let park = || state.assign_from(&state, PARKED, false, true, || 0, |_| {}, |_| panic!("no self suspend"));
+        let stop = || state.assign_from(&interrupt, PARKED, true, false, || 0, |_| {}, |_| true);
+        for (early, stopped_again) in [(false, false), (true, false), (false, true)] {
+            state.set(RUNNABLE, false, || 0);
+            state.set(RUNNABLE + 1, false, || 0);
+            if !early { state.set(31, false, || 0); }
+            assert_eq!(state.assign_from(&interrupt, RUNNABLE, true, false, || 0, |_| {}, |_| true), 0);
+            if stopped_again {
+                assert_eq!(stop(), 0);
+                assert_eq!(state.assign_from(&interrupt, RUNNABLE, true, false, || 0, |_| {}, |_| true), 0);
+            }
+            // The swap goes on after the interrupt.
+            if early { state.set(31, false, || 0); }
+            // Would wait here for ever.
+            assert_eq!(park(), 0);
+            assert_eq!(state.query(false, Duration::ZERO), Some(RUNNABLE));
+            assert!(!state.assignment.lock().unwrap().woken_in_swap);
+        }
+
+        // Only that one park is skipped, and a wake outside a swap skips none.
+        for swap in [true, false] {
+            state.set(RUNNABLE, false, || 0);
+            if swap {
+                state.set(RUNNABLE + 1, false, || 0);
+                state.set(31, false, || 0);
+            } else {
+                wake();
+            }
+            std::thread::scope(|s| {
+                let parked = s.spawn(park);
+                let end = std::time::Instant::now() + Duration::from_secs(5);
+                while !state.assignment.lock().unwrap().condvar_parked {
+                    assert!(std::time::Instant::now() < end && !parked.is_finished());
+                    std::thread::yield_now();
+                }
+                wake();
+            });
+        }
     }
 
     #[test]
