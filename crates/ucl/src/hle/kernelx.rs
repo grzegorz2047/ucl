@@ -23,6 +23,8 @@ use crate::util::{dll_key, from_ansi_ptr, from_wide_ptr, write_ansi_out, write_w
 type HANDLE = *mut c_void;
 type BOOL = i32;
 
+mod clock;
+pub use clock::{QueryPerformanceCounter, QueryPerformanceFrequency};
 pub(crate) mod era32;
 pub(crate) mod process;
 pub use process::CreateProcessW;
@@ -162,6 +164,8 @@ pub fn exports() -> Vec<(&'static str, usize)> {
         SetThreadGroupAffinity,
         SetThreadPriority,
         QueryProcessorSchedulingStatistics,
+        QueryPerformanceCounter,
+        QueryPerformanceFrequency,
         GetConsoleType,
         OutputDebugStringA,
         OutputDebugStringW,

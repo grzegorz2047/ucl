@@ -46,6 +46,7 @@ unsafe fn reserve_free_ranges(mut start: usize, end: usize) -> bool {
 // Keep ordinary VirtualAlloc(NULL, ...) reservations from occupying the
 // fixed direct segments between import resolution and the enable call.
 pub(crate) fn prepare() {
+    super::clock::use_processor_clock();
     let mut slot = DIRECT.lock().unwrap();
     if slot.is_none() && !active() {
         *slot = unsafe { Region::new(DIRECT_BASE, 3 * RAM).ok() };

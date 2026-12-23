@@ -24,6 +24,7 @@ pub(crate) fn is_child() -> bool {
 pub(crate) fn init_child(boot: &mut Boot) {
     let Some(image) = std::env::var_os(CHILD_IMAGE) else { return };
     std::env::remove_var(CHILD_IMAGE);
+    super::clock::init_child();
     boot.exe_path = image.into();
     boot.config.exe = boot.exe_path.to_string_lossy().into_owned();
     boot.config.sw_probes.clear();
@@ -124,7 +125,7 @@ pub unsafe extern "system" fn CreateProcessW(
     let host: Vec<_> = host.as_os_str().encode_wide().chain([0]).collect();
     let translated = from_wide_ptr(cwd).and_then(|path| working_dir(vfs, &path));
     let cwd = translated.as_ref().map_or(cwd, |dir| dir.as_ptr());
-    let block = child_environment(std::env::vars_os(), &boot.cache_dir().join("boot.json"), &image);
+    let block = child_environment(std::env::vars_os().chain(super::clock::child_setting()), &boot.cache_dir().join("boot.json"), &image);
     let result = thr::CreateProcessW(
         host.as_ptr(), line.as_mut_ptr(), process_attrs, thread_attrs, inherit, flags | thr::CREATE_UNICODE_ENVIRONMENT,
         block.as_ptr().cast(), cwd, startup, info,
