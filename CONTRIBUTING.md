@@ -157,11 +157,10 @@ and pure renames need no test.
 
 UCL is **GPL-3.0-or-later**.
 
-- Dependencies must be GPL-3.0-compatible (no GPL-2.0-only, no proprietary licences); the list
-  is in `THIRD_PARTY.md`. New dependencies need a
-  reason in the PR description; avoid them for a few lines of code.
-- Code ported or adapted from another project needs a provenance note in the file (project and
-  licence). Keep the source URL in `THIRD_PARTY.md` with the project and licence.
+- Dependencies must be GPL-3.0-compatible (no GPL-2.0-only, no proprietary licences). New
+  dependencies need a reason in the PR description; avoid them for a few lines of code.
+- Code ported or adapted from another project needs a provenance note in the file (project,
+  source URL and licence).
 - WinDurango (LGPL-3.0) is a reference only: no code is ported from it.
 - Nothing from the console SDK: no headers, no binaries, no copied documentation.
 - Generated files (`*_spec.rs`, tables) come with the script in `scripts/` that generates them, and
@@ -170,7 +169,7 @@ UCL is **GPL-3.0-or-later**.
 
 ## Docs
 
-- Keep `AGENTS.md`, `CONTRIBUTING.md`, `TESTING.md`, `THIRD_PARTY.md`, and `SECURITY.md` in sync
+- Keep `AGENTS.md`, `CONTRIBUTING.md`, `TESTING.md`, and `SECURITY.md` in sync
   when changing workflows, dependencies, or user-visible behaviour.
 - Everything in the repository (code, comments, commit messages, docs) is in English.
 

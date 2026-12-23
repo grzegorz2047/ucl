@@ -17,7 +17,6 @@ recompiled to Direct DXIL or HLSL → DXIL. Rust workspace:
 Key repository docs:
 - Contributor & PR rules: [`CONTRIBUTING.md`](CONTRIBUTING.md)
 - PR testing and merge-checking playbook: [`TESTING.md`](TESTING.md)
-- Third-party provenance and license compatibility: [`THIRD_PARTY.md`](THIRD_PARTY.md)
 - Security reporting: [`SECURITY.md`](SECURITY.md)
 - Issues and open PRs: <https://github.com/grzegorz2047/ucl/issues>
 
@@ -62,7 +61,7 @@ test counts by hand.
 - Before starting, check whether an open PR or issue already covers the work
   (`gh pr list -R grzegorz2047/ucl --search "<keywords>"`), and tell the user if one does.
 - Follow the code around you: reuse existing helpers and the module's patterns instead of adding layers.
-- Keep repository docs (`AGENTS.md`, `CONTRIBUTING.md`, `TESTING.md`, `THIRD_PARTY.md`) accurate when
+- Keep repository docs (`AGENTS.md`, `CONTRIBUTING.md`, `TESTING.md`) accurate when
   changing workflows, dependencies, or user-visible behaviour.
 
 ### Splitting the work
