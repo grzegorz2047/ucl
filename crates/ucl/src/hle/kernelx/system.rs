@@ -271,16 +271,25 @@ pub(super) fn process_affinity() -> usize {
 
 fn fitted_affinity(mask: usize, what: &str) -> usize {
     static LOGGED: std::sync::Mutex<std::collections::BTreeSet<usize>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
-    let allowed = process_affinity();
-    let fit = fit_affinity_mask(mask, allowed);
-    if fit != mask && LOGGED.lock().unwrap_or_else(|e| e.into_inner()).insert(mask) {
-        crate::xlog_info!("{what}: mask {mask:#x} names processors outside the process's {allowed:#x} – {fit:#x}");
-    }
-    fit
+    keep_last_error(|| {
+        let allowed = process_affinity();
+        let fit = fit_affinity_mask(mask, allowed);
+        if fit != mask && LOGGED.lock().unwrap_or_else(|e| e.into_inner()).insert(mask) {
+            crate::xlog_info!("{what}: mask {mask:#x} names processors outside the process's {allowed:#x} – {fit:#x}");
+        }
+        fit
+    })
 }
 
 pub unsafe extern "system" fn SetThreadAffinityMask(h: HANDLE, mask: usize) -> usize {
-    thr::SetThreadAffinityMask(h, fitted_affinity(mask, "SetThreadAffinityMask"))
+    let fit = fitted_affinity(mask, "SetThreadAffinityMask");
+    let prev = thr::SetThreadAffinityMask(h, fit);
+    if prev != 0 {
+        keep_last_error(|| unsafe {
+            process::maybe_lift_helper_thread(h, fit);
+        });
+    }
+    prev
 }
 
 /// Title `SetThreadPriority`: transparent passthrough by default; when `UCL_CLAMP_TIME_CRITICAL`
