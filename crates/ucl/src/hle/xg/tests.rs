@@ -298,3 +298,48 @@ fn xb1_4k_depth_stencil_layout_uses_htile_7_depth_4_stencil_8() {
     assert!(u32_at(po(0) + 0x4C) >= 3840);
     assert!(u32_at(po(0) + 0x50) >= 2880);
 }
+
+#[test]
+fn the_plane_distance_in_the_callers_code_decides_its_layout() {
+    use super::layout_detect::{distances, layout_for_caller, layout_in_image, XgLayout};
+    const NEW: [u8; 8] = [0x90, 0x48, 0x69, 0xC2, 0xC8, 0x05, 0, 0]; // imul rax, rdx, 0x5C8
+    const OLD: [u8; 8] = [0x90, 0x48, 0x69, 0xC8, 0x60, 0x04, 0, 0]; // imul rcx, rax, 0x460
+    assert_eq!(distances(&NEW), (false, true));
+    assert_eq!(distances(&OLD), (true, false));
+    for other in [
+        [0x48, 0x81, 0xC1, 0xC8, 0x05, 0, 0, 0xE9], // add rcx, 0x5C8; jmp
+        [0x48, 0x8B, 0x85, 0xC8, 0x05, 0, 0, 0x90], // mov rax, [rbp+0x5C8]
+        [0x90, 0x0F, 0x69, 0xC0, 0xC8, 0x05, 0, 0], // punpckhwd mm0, mm0
+        [0x90, 0x48, 0x69, 0x42, 0xC8, 0x05, 0, 0], // imul rax, [rdx-0x38], imm32
+        [0x90, 0x81, 0x69, 0xC0, 0xC8, 0x05, 0, 0], // sub dword ptr [rcx-0x40], 0x5C8
+    ] {
+        assert_eq!(distances(&other), (false, false), "{other:02X?}");
+    }
+
+    // An image with the old distance in its code and the new one in its data.
+    let mut img = vec![0u8; 0x3000];
+    let put = |img: &mut Vec<u8>, at: usize, v: &[u8]| img[at..at + v.len()].copy_from_slice(v);
+    put(&mut img, 0, b"MZ");
+    put(&mut img, 0x3C, &0x80u32.to_le_bytes());
+    put(&mut img, 0x80, b"PE\0\0\x64\x86\x02\0");
+    put(&mut img, 0x94, &[0xF0, 0, 0x22, 0x20, 0x0B, 0x02]);
+    put(&mut img, 0xD0, &0x3000u32.to_le_bytes());
+    put(&mut img, 0xD4, &0x1000u32.to_le_bytes());
+    put(&mut img, 0x104, &16u32.to_le_bytes());
+    for (at, va, flags) in [(0x188, 0x1000u32, 0x6000_0020u32), (0x1B0, 0x2000, 0x4000_0040)] {
+        for (field, v) in [(8, 0x1000), (12, va), (16, 0x1000), (20, va), (36, flags)] {
+            put(&mut img, at + field, &v.to_le_bytes());
+        }
+    }
+    put(&mut img, 0x1100, &OLD);
+    put(&mut img, 0x2100, &NEW);
+    let shown = |img: &Vec<u8>| layout_in_image(img.as_ptr() as usize, img.len());
+    assert_eq!(shown(&img), Some(XgLayout::Era));
+    put(&mut img, 0x1200, &NEW);
+    assert_eq!(shown(&img), None, "both distances prove nothing");
+    put(&mut img, 0x1100, &[0; 8]);
+    assert_eq!(shown(&img), Some(XgLayout::Xb1));
+
+    assert_eq!(layout_for_caller(false), XgLayout::Era, "no title module on the stack");
+    assert_eq!(layout_for_caller(true), XgLayout::Xb1);
+}
