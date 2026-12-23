@@ -1,16 +1,40 @@
 {
   "schema_version": 1,
   "repo": "grzegorz2047/ucl",
-  "generated_at": "2026-12-23T00:26:54Z",
+  "generated_at": "2026-12-23T00:32:06Z",
   "counts": {
     "total_open_scanned": 2,
-    "gate_passing_candidates": 1,
-    "needing_tests": 1,
+    "gate_passing_candidates": 2,
+    "needing_tests": 2,
     "ready_to_merge": 0,
     "llm_cached": 0,
     "llm_calls_this_run": 0
   },
   "items": [
+    {
+      "number": 104,
+      "title": "Docs: keep source links in the files, not in THIRD_PARTY.md",
+      "url": "https://github.com/grzegorz2047/ucl/pull/104",
+      "author": "grzegorz2047",
+      "base": "main",
+      "head_sha": "f10214afce6fffed09e3fcaad0354330dabc1743",
+      "updated_at": "2026-12-23T00:14:03Z",
+      "goal": false,
+      "gpu_targets": [],
+      "needs_nvidia": false,
+      "needs_amd": false,
+      "test_tier": 0,
+      "areas": [
+        "area:docs-ci"
+      ],
+      "safe_checks": 0,
+      "not_yet_checks": 0,
+      "checked_by": [],
+      "disagrees": false,
+      "testing_hint": "Tier 0: diff review + unit/script tests (no retail game run needed) [docs-ci; any GPU]",
+      "red_flags": [],
+      "triaged_by": "deterministic"
+    },
     {
       "number": 103,
       "title": "Xbox 360 emulator: give titles a local profile",
