@@ -6405,6 +6405,56 @@ fn detile_legacy_2d_mip0(
     out
 }
 
+/// Where a packed 4:2:2 image keeps its samples. Four bytes hold two texels: each has its
+/// own green, both share red and blue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Packed422 {
+    green: [usize; 2],
+    red: usize,
+    blue: usize,
+}
+
+/// The byte order of a GCN packed 4:2:2 data format (32 = GB_GR, 33 = BG_RG).
+fn gcn_packed_422(data_fmt: u32) -> Option<Packed422> {
+    match data_fmt {
+        32 => Some(Packed422 { green: [1, 3], red: 0, blue: 2 }), // R8G8_B8G8
+        33 => Some(Packed422 { green: [0, 2], red: 1, blue: 3 }), // G8R8_G8B8
+        _ => None,
+    }
+}
+
+/// Expands tightly packed 4:2:2 rows to four bytes per texel. D3D11 views cannot reorder
+/// components, so the descriptor's `DST_SEL` is applied here too.
+fn expand_packed_422(
+    src: &[u8],
+    width: usize,
+    height: usize,
+    order: Packed422,
+    dst_sel: (u32, u32, u32, u32),
+) -> Vec<u8> {
+    let mut out = vec![0u8; width * height * 4];
+    let src_pitch = width.div_ceil(2) * 4;
+    if src_pitch == 0 {
+        return out;
+    }
+    let sel = [dst_sel.0, dst_sel.1, dst_sel.2, dst_sel.3];
+    for (row, dst_row) in src.chunks_exact(src_pitch).zip(out.chunks_exact_mut(width * 4)) {
+        for (x, texel) in dst_row.chunks_exact_mut(4).enumerate() {
+            let pair = &row[x / 2 * 4..][..4];
+            for (value, sel) in texel.iter_mut().zip(sel) {
+                *value = match sel {
+                    4 => pair[order.red],
+                    5 => pair[order.green[x % 2]],
+                    6 => pair[order.blue],
+                    1 | 7 => 0xFF, // the format has no alpha
+                    _ => 0,
+                };
+            }
+        }
+    }
+    out
+}
+
 /// Computes the PC `ID3D11Texture2D` allocation `(alloc_w, alloc_h, mip_levels, target_mip)`
 /// for a 2D texture of logical size `(width, height)` and compression `block_dim`.
 ///
@@ -6501,7 +6551,15 @@ unsafe fn get_or_create_raw_gcn_srv(
         log_drop("bounds", va, width, height, img_type, data_fmt, num_fmt, tile_mode, compat_tile_mode);
         return ptr::null_mut();
     }
-    let Some(dxgi_fmt) = decode_gcn_img_dxgi_format(data_fmt, num_fmt, dst_sel) else {
+    let packed_422 = gcn_packed_422(data_fmt);
+    let pc_fmt = match (packed_422, num_fmt) {
+        (None, _) => decode_gcn_img_dxgi_format(data_fmt, num_fmt, dst_sel),
+        // Expanded to R8G8B8A8 below.
+        (Some(_), 0) => Some(28),
+        (Some(_), 9) => Some(29),
+        (Some(_), _) => None,
+    };
+    let Some(dxgi_fmt) = pc_fmt else {
         log_drop("fmt", va, width, height, img_type, data_fmt, num_fmt, tile_mode, compat_tile_mode);
         return ptr::null_mut();
     };
@@ -6511,6 +6569,9 @@ unsafe fn get_or_create_raw_gcn_srv(
     };
     let bpe = 1usize << log2_bpe;
     let block_dim = block_dim_u32 as usize;
+    // Texels across one source element. A packed 4:2:2 element is a pair in four bytes,
+    // the same size as the expanded texel, so `bpe` holds for both.
+    let block_w = if packed_422.is_some() { 2 } else { block_dim };
     let dev_wrapper = (*(this as *const D3D11ContextXObj)).dev_wrapper;
     if dev_wrapper.is_null() {
         return ptr::null_mut();
@@ -6533,7 +6594,7 @@ unsafe fn get_or_create_raw_gcn_srv(
         MiscFlags: 0,
     };
 
-    let bw = (width as usize).div_ceil(block_dim);
+    let bw = (width as usize).div_ceil(block_w);
     let bh = (height as usize).div_ceil(block_dim);
     let dst_row_pitch = bw * bpe;
     let is_legacy_tiled_2d = (tile_mode == 8 || tile_mode == 0) && compat_tile_mode == 4;
@@ -6561,7 +6622,9 @@ unsafe fn get_or_create_raw_gcn_srv(
             pitch_texels,
             res_uav.stride,
             res_uav.byte_len,
-        ) {
+        )
+        .filter(|_| packed_422.is_none())
+        {
             if ctx_recorder(this).is_none() && !inner.is_null() {
                 let existing = {
                     let g = cache.lock().unwrap();
@@ -6697,7 +6760,7 @@ unsafe fn get_or_create_raw_gcn_srv(
 
     // Bound of the source in any layout: rows and pitch rounded up to a macro tile.
     let src_span = bh.next_multiple_of(32)
-        * (pitch_texels.max(width) as usize).div_ceil(block_dim).next_multiple_of(32)
+        * (pitch_texels.max(width) as usize).div_ceil(block_w).next_multiple_of(32)
         * bpe;
     let cur_uav_gen = memexport::generation(va, src_span);
 
@@ -6705,7 +6768,7 @@ unsafe fn get_or_create_raw_gcn_srv(
     // textures avoid per-draw allocations and detiling work.
     let (raw_src_len, raw_hash) = if is_legacy_tiled_2d {
         let pitch_elems = if pitch_texels >= width {
-            (pitch_texels as usize).div_ceil(block_dim)
+            (pitch_texels as usize).div_ceil(block_w)
         } else {
             bw
         };
@@ -6726,7 +6789,7 @@ unsafe fn get_or_create_raw_gcn_srv(
         (need_bytes, h)
     } else if tile_mode == 8 || tile_mode == 0 {
         let pitch_elems = if pitch_texels >= width {
-            (pitch_texels as usize).div_ceil(block_dim)
+            (pitch_texels as usize).div_ceil(block_w)
         } else {
             bw
         };
@@ -6763,7 +6826,7 @@ unsafe fn get_or_create_raw_gcn_srv(
 
     let mut linear_mip0: Vec<u8> = if is_legacy_tiled_2d {
         let pitch_elems = if pitch_texels >= width {
-            (pitch_texels as usize).div_ceil(block_dim)
+            (pitch_texels as usize).div_ceil(block_w)
         } else {
             bw
         };
@@ -6777,7 +6840,7 @@ unsafe fn get_or_create_raw_gcn_srv(
         })
     } else if tile_mode == 8 || tile_mode == 0 {
         let pitch_elems = if pitch_texels >= width {
-            (pitch_texels as usize).div_ceil(block_dim)
+            (pitch_texels as usize).div_ceil(block_w)
         } else {
             bw
         };
@@ -6795,6 +6858,9 @@ unsafe fn get_or_create_raw_gcn_srv(
         };
         with_ce_uav_shadow(va, raw_src_len, |src| copy_rows(src.as_ptr()))
             .unwrap_or_else(|| copy_rows(va as *const u8))
+    } else if packed_422.is_some() {
+        log_drop("tiled_422", va, width, height, img_type, data_fmt, num_fmt, tile_mode, compat_tile_mode);
+        return ptr::null_mut();
     } else if let Some((mut bufs, _)) = build_detiled_subresources(&tex_desc, tile_mode, va as *const c_void) {
         if bufs.is_empty() {
             log_drop("detile_empty", va, width, height, img_type, data_fmt, num_fmt, tile_mode, compat_tile_mode);
@@ -6808,6 +6874,11 @@ unsafe fn get_or_create_raw_gcn_srv(
 
     if eff_endian != 0 {
         apply_gcn_endian_swap(&mut linear_mip0, eff_endian);
+    }
+    let mut dst_row_pitch = dst_row_pitch;
+    if let Some(order) = packed_422 {
+        linear_mip0 = expand_packed_422(&linear_mip0, width as usize, height as usize, order, dst_sel);
+        dst_row_pitch = width as usize * bpe;
     }
 
     let hash = if raw_src_len > 0 { raw_hash } else { fnv1a_sample_hash(&linear_mip0) };
@@ -18145,6 +18216,31 @@ mod tests {
         assert_eq!(decode_gcn_img_dxgi_format(1, 0, (4, 0, 0, 1)), Some(61));  // R8_UNORM
         assert_eq!(decode_gcn_img_dxgi_format(35, 0, (4, 5, 6, 7)), Some(71)); // BC1_UNORM
         assert_eq!(decode_gcn_img_dxgi_format(37, 9, (4, 5, 6, 7)), Some(78)); // BC3_UNORM_SRGB
+    }
+
+    #[test]
+    fn packed_422_images_expand_with_shared_chroma_and_component_selection() {
+        let identity = (4, 5, 6, 7);
+        let bg_rg = gcn_packed_422(33).unwrap();
+        let gb_gr = gcn_packed_422(32).unwrap();
+        assert_eq!(gcn_packed_422(10), None);
+        // G0 R G1 B, and the same two texels as R G0 B G1.
+        let expected = [20, 10, 30, 0xFF, 20, 11, 30, 0xFF];
+        assert_eq!(expand_packed_422(&[10, 20, 11, 30], 2, 1, bg_rg, identity), expected);
+        assert_eq!(expand_packed_422(&[20, 10, 30, 11], 2, 1, gb_gr, identity), expected);
+        // Selectors: green, blue, red, one; and constant zero.
+        assert_eq!(
+            expand_packed_422(&[10, 20, 11, 30], 2, 1, bg_rg, (5, 6, 4, 1)),
+            [10, 30, 20, 0xFF, 11, 30, 20, 0xFF]
+        );
+        assert_eq!(expand_packed_422(&[10, 20, 11, 30], 1, 1, bg_rg, (0, 0, 0, 0)), [0; 4]);
+        // An odd width still takes a whole pair per row.
+        let rows = [1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 13, 14, 15, 16, 17, 18];
+        let out = expand_packed_422(&rows, 3, 2, bg_rg, identity);
+        assert_eq!(out.len(), 3 * 2 * 4);
+        assert_eq!(out[8..12], [6, 5, 8, 0xFF]);
+        assert_eq!(out[12..16], [12, 11, 14, 0xFF]);
+        assert_eq!(out[20..24], [16, 15, 18, 0xFF]);
     }
 
     #[test]
