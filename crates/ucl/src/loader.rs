@@ -509,6 +509,8 @@ fn map_image_ex(path: &Path, is_main: bool) -> Result<Arc<MappedModule>, String>
     if let Some(patches) = PATCHES.get() {
         unsafe { apply_patches_to_image(base, size, &name, module.is_dll, patches) };
     }
+    // 11. the Xbox 360 emulator: a profile for titles that ask for a user
+    unsafe { crate::hle::x360_profile::on_module(&name, base, size) };
     Ok(module)
 }
 
