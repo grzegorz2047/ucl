@@ -1012,7 +1012,6 @@ const SRV_QUARANTINE_CAP: usize = 4096;
 #[inline]
 fn register_pc_srv(pc_srv: *mut c_void) {
     if !pc_srv.is_null() {
-        memexport::source_changed(pc_srv);
         let pool = SRV_POOL.get_or_init(|| {
             Mutex::new(SrvLifetimePool {
                 quarantine: VecDeque::new(),
@@ -6963,7 +6962,6 @@ unsafe fn get_or_create_raw_gcn_srv(
                     dst_row_pitch as u32,
                     linear_mip0.len() as u32,
                 );
-                memexport::source_changed(pc_srv);
                 return pc_srv;
             }
             return pc_srv;
@@ -7258,7 +7256,6 @@ unsafe fn get_or_create_raw_gcn_buf_srv(
                         *mut c_void, *mut c_void, u32, *const c_void, *const c_void, u32, u32,
                     ) = std::mem::transmute(pc_slot(inner, 48));
                     update(inner, pc_buf, 0, ptr::null(), src_ptr, 0, 0);
-                    memexport::source_changed(pc_srv);
                     return pc_srv;
                 }
                 return pc_srv;
