@@ -6347,15 +6347,27 @@ fn decode_gcn_img_dxgi_format(data_fmt: u32, num_fmt: u32, dst_sel: (u32, u32, u
     }
 }
 
+/// Tells whether the guest bytes behind a cached texture or buffer changed. This runs for every
+/// raw descriptor of a draw, so up to 256 KiB is read in 8-byte words; larger data is sampled.
+/// Every step can be undone, so a change inside one word always gives another hash.
 #[inline]
-fn fnv1a_sample_hash(bytes: &[u8]) -> u64 {
+fn guest_bytes_hash(bytes: &[u8]) -> u64 {
+    const BYTE_PRIME: u64 = 0x0000_0100_0000_01B3;
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let step = if bytes.len() <= 262_144 { 1 } else { (bytes.len() / 65_536).max(1) };
-    let mut i = 0usize;
-    while i < bytes.len() {
-        h ^= bytes[i] as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01B3);
-        i += step;
+    if bytes.len() > 262_144 {
+        for &b in bytes.iter().step_by(bytes.len() / 65_536) {
+            h = (h ^ b as u64).wrapping_mul(BYTE_PRIME);
+        }
+        return h;
+    }
+    let mut words = bytes.chunks_exact(8);
+    for w in &mut words {
+        h = (h ^ u64::from_le_bytes(w.try_into().unwrap())).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        // The product only carries upwards. Bring the high half back down for the next word.
+        h ^= h >> 32;
+    }
+    for &b in words.remainder() {
+        h = (h ^ b as u64).wrapping_mul(BYTE_PRIME);
     }
     h
 }
@@ -6812,9 +6824,9 @@ unsafe fn get_or_create_raw_gcn_srv(
         if need_bytes == 0 {
             return ptr::null_mut();
         }
-        let h = with_ce_uav_shadow(va, need_bytes, fnv1a_sample_hash).or_else(|| {
+        let h = with_ce_uav_shadow(va, need_bytes, guest_bytes_hash).or_else(|| {
             (readable_cpu_prefix(va as *const c_void, need_bytes) >= need_bytes)
-                .then(|| fnv1a_sample_hash(std::slice::from_raw_parts(va as *const u8, need_bytes)))
+                .then(|| guest_bytes_hash(std::slice::from_raw_parts(va as *const u8, need_bytes)))
         });
         let Some(h) = h else {
             log_drop("unreadable_legacy", va, width, height, img_type, data_fmt, num_fmt, tile_mode, compat_tile_mode);
@@ -6836,9 +6848,9 @@ unsafe fn get_or_create_raw_gcn_srv(
         if need_bytes == 0 {
             return ptr::null_mut();
         }
-        let h = with_ce_uav_shadow(va, need_bytes, fnv1a_sample_hash).or_else(|| {
+        let h = with_ce_uav_shadow(va, need_bytes, guest_bytes_hash).or_else(|| {
             (readable_cpu_prefix(va as *const c_void, need_bytes) >= need_bytes)
-                .then(|| fnv1a_sample_hash(std::slice::from_raw_parts(va as *const u8, need_bytes)))
+                .then(|| guest_bytes_hash(std::slice::from_raw_parts(va as *const u8, need_bytes)))
         });
         let Some(h) = h else {
             log_drop("unreadable_lin", va, width, height, img_type, data_fmt, num_fmt, tile_mode, compat_tile_mode);
@@ -6915,7 +6927,7 @@ unsafe fn get_or_create_raw_gcn_srv(
         dst_row_pitch = width as usize * bpe;
     }
 
-    let hash = if raw_src_len > 0 { raw_hash } else { fnv1a_sample_hash(&linear_mip0) };
+    let hash = if raw_src_len > 0 { raw_hash } else { guest_bytes_hash(&linear_mip0) };
 
     {
         let mut g = cache.lock().unwrap();
@@ -7206,7 +7218,7 @@ unsafe fn get_or_create_raw_gcn_buf_srv(
         Some(s) => s,
         None => std::slice::from_raw_parts(va as *const u8, upload_len),
     };
-    let hash = fnv1a_sample_hash(raw_slice);
+    let hash = guest_bytes_hash(raw_slice);
     let cur_uav_gen = memexport::generation(va, upload_len);
     let key = (pc_dev as usize, words);
     let cache = CACHE.get_or_init(|| {
@@ -15426,6 +15438,35 @@ mod tests {
             assert_eq!((*guest).released, 0);
             assert!((*cached).released >= SRV_QUARANTINE_CAP - RETIRED_VIEWS_CAP);
         }
+    }
+
+    #[test]
+    fn guest_bytes_hash_sees_every_single_byte_change() {
+        // 8 whole words and a tail of 5 bytes.
+        let mut bytes: Vec<u8> = (0..69u8).collect();
+        let first = guest_bytes_hash(&bytes);
+        assert_eq!(guest_bytes_hash(&bytes), first);
+        let mut seen = std::collections::HashSet::from([first]);
+        for i in 0..bytes.len() {
+            for bit in 0..8 {
+                bytes[i] ^= 1 << bit;
+                assert!(seen.insert(guest_bytes_hash(&bytes)), "byte {i} bit {bit}");
+                bytes[i] ^= 1 << bit;
+            }
+        }
+        assert_ne!(guest_bytes_hash(&bytes[..64]), guest_bytes_hash(&bytes[..63]));
+        assert_ne!(guest_bytes_hash(&[0; 8]), guest_bytes_hash(&[0; 16]));
+    }
+
+    #[test]
+    fn guest_bytes_hash_samples_large_data() {
+        let mut bytes = vec![7u8; 262_144 + 8];
+        let first = guest_bytes_hash(&bytes);
+        bytes[4] ^= 1; // the step is 4 bytes here
+        assert_ne!(guest_bytes_hash(&bytes), first);
+        bytes[4] ^= 1;
+        bytes[5] ^= 1;
+        assert_eq!(guest_bytes_hash(&bytes), first);
     }
 
     #[test]
