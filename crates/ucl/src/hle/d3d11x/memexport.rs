@@ -25,6 +25,10 @@ const BATCH_LIMIT: u32 = 256;
 
 struct Target { va: usize, len: usize, buf: RetainedPc }
 
+/// Global monotonic write generation stamped by `finish()` so distinct contexts
+/// never collide when caching GPU-forwarded spans or raw buffer SRVs.
+static WRITE_GEN: AtomicU64 = AtomicU64::new(1);
+
 /// One exported range. `data` is what guest memory and the host view held last, in guest order.
 struct Range {
     dword: bool,
@@ -37,9 +41,11 @@ struct Range {
     staging: RetainedPc,
     /// Draws have written this range in `buf` since the last copy back.
     dirty: bool,
-    /// `staging` already holds a copy of the latest dirty export draw.
-    fetched: bool,
     used: u64,
+    /// Global write generation stamped by `finish()`.
+    range_gen: u64,
+    /// `range_gen` of the draw whose result `staging` holds.
+    fetched_gen: u64,
 }
 
 struct Inner {
@@ -664,13 +670,30 @@ fn merge(
     .0
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ExportSpan {
+    pub src_buf: *mut c_void,
+    pub src_off: u32,
+    pub dword: bool,
+    pub range_gen: u64,
+}
+
 impl Range {
     fn overlaps(&self, lo: usize, hi: usize) -> bool { self.lo < hi && lo < self.lo + self.data.len() }
 
+    fn overlaps_va(&self, va: usize, len: usize) -> bool {
+        let hi = va.saturating_add(len);
+        self.va
+            .iter()
+            .any(|&v| v != 0 && v < hi && va < v.saturating_add(self.data.len()))
+    }
+
     /// Starts to read back what the host view holds now.
     unsafe fn fetch(&mut self, inner: *mut c_void) {
-        if self.fetched { return; }
-        self.fetched = true;
+        if self.range_gen != 0 && self.fetched_gen == self.range_gen {
+            return;
+        }
+        self.fetched_gen = self.range_gen;
         let copy: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32, u32, u32, *mut c_void, u32, *const D3D11BoxRaw) =
             std::mem::transmute(pc_slot(inner, 46));
         let area = D3D11BoxRaw { left: self.lo as u32, top: 0, front: 0, right: (self.lo + self.data.len()) as u32, bottom: 1, back: 1 };
@@ -948,7 +971,8 @@ pub(super) unsafe fn begin(this: *mut c_void, inner: *mut c_void) -> Vec<usize> 
                     let Some(staging) = new_staging(v2, len) else { continue };
                     g.ranges.push(Range {
                         dword, lo, va: vas, data: vec![0; len], host: None,
-                        buf: RetainedPc::from_raw(buf), staging, dirty: false, fetched: false, used: 0,
+                        buf: RetainedPc::from_raw(buf), staging, dirty: false, used: 0,
+                        range_gen: 0, fetched_gen: 0,
                     });
                     g.ranges.len() - 1
                 }
@@ -991,6 +1015,104 @@ pub(super) unsafe fn begin(this: *mut c_void, inner: *mut c_void) -> Vec<usize> 
     out
 }
 
+/// The only dirty range that overlaps `[va, va + len)`, or `None`.
+fn unique_dirty(g: &Inner, va: usize, len: usize) -> Option<&Range> {
+    if g.detached || g.inner.is_null() || g.dirty == 0 {
+        return None;
+    }
+    let mut hit: Option<&Range> = None;
+    for r in &g.ranges {
+        if !r.dirty || !r.overlaps_va(va, len) {
+            continue;
+        }
+        if hit.is_some() {
+            return None;
+        }
+        hit = Some(r);
+    }
+    hit
+}
+
+/// Returns the host GPU export span if `[va, va + len)` is fully covered by a single dirty
+/// export range whose baseline guest bytes have not been modified by the CPU.
+pub(super) unsafe fn find_gpu_span(this: *mut c_void, va: usize, len: usize) -> Option<ExportSpan> {
+    if this.is_null() || len == 0 || (*(this as *const D3D11ContextXObj)).abi_v2 != 1 {
+        return None;
+    }
+    let v2 = &*(this as *const D3D11ContextXV2Obj);
+    if !v2.recorder.is_null() || v2.inner.is_null() {
+        return None;
+    }
+    let end = va.checked_add(len)?;
+    // Check readability outside `Inner` and without calling `readable_cpu_prefix` (which flushes).
+    if !resident_pages(va as *const c_void, len, 0x02 | 0x04 | 0x08 | 0x20 | 0x40 | 0x80)
+        && readable_cpu_bytes(va as *const c_void) < len
+    {
+        return None;
+    }
+    let arc = state_arc(this, false)?;
+    let match_base = |r: &Range| -> Option<usize> {
+        r.va.iter()
+            .copied()
+            .find(|&b| b != 0 && va >= b && end <= b.saturating_add(r.data.len()))
+    };
+    let build_span = |r: &Range, base: usize| -> Option<ExportSpan> {
+        let rel = va - base;
+        let src_off = r.lo.checked_add(rel)?;
+        let src_end = src_off.checked_add(len)?;
+        if src_end > r.lo.saturating_add(r.data.len()) {
+            return None;
+        }
+        let src_off_u32 = u32::try_from(src_off).ok()?;
+        let _ = u32::try_from(src_end).ok()?;
+        let guest = std::slice::from_raw_parts(va as *const u8, len);
+        if r.data[rel..rel + len] != *guest {
+            return None;
+        }
+        Some(ExportSpan {
+            src_buf: r.buf.as_ptr(),
+            src_off: src_off_u32,
+            dword: r.dword,
+            range_gen: r.range_gen,
+        })
+    };
+    let alias_check = {
+        let _no_suspend = enter_no_suspend();
+        let g = arc.lock().unwrap_or_else(|e| e.into_inner());
+        let r = unique_dirty(&g, va, len)?;
+        let base = match_base(r)?;
+        if r.host != Some(OVERWRITTEN.load(Ordering::Acquire))
+            || r.buf.as_ptr().is_null()
+            || r.range_gen == 0
+        {
+            return None;
+        }
+        if r.va[1] == 0 || r.va[1] == r.va[0] {
+            return build_span(r, base);
+        }
+        (r.va[0], r.va[1], r.data.len(), r.range_gen, base)
+    };
+    let (va0, va1, data_len, gen0, base) = alias_check;
+    // Prove dual-VA aliasing outside `Mutex<Inner>` and `_no_suspend` to preserve lock order.
+    let proven = crate::hle::kernelx::mirrors::same_backing(va0, va1, data_len)
+        || crate::hle::kernelx::era32::same_backing(va0, va1, data_len);
+    if !proven {
+        return None;
+    }
+    let _no_suspend = enter_no_suspend();
+    let g = arc.lock().unwrap_or_else(|e| e.into_inner());
+    let r = unique_dirty(&g, va, len)?;
+    if r.va != [va0, va1]
+        || r.data.len() != data_len
+        || r.range_gen != gen0
+        || r.host != Some(OVERWRITTEN.load(Ordering::Acquire))
+        || r.buf.as_ptr().is_null()
+    {
+        return None;
+    }
+    build_span(r, base)
+}
+
 /// Marks exported ranges dirty after a draw; flushes synchronously at `BATCH_LIMIT`.
 pub(super) unsafe fn finish(this: *mut c_void, _inner: *mut c_void, exports: Vec<usize>, _draw: [u32; 4]) {
     if exports.is_empty() { return; }
@@ -1003,8 +1125,8 @@ pub(super) unsafe fn finish(this: *mut c_void, _inner: *mut c_void, exports: Vec
         g.owner_tid = tid;
         for &i in &exports {
             if let Some(r) = g.ranges.get_mut(i) {
+                r.range_gen = WRITE_GEN.fetch_add(1, Ordering::Relaxed);
                 r.dirty = true;
-                r.fetched = false;
             }
         }
         g.dirty = g.ranges.iter().filter(|r| r.dirty).count();
@@ -1138,7 +1260,7 @@ mod tests {
         Range {
             dword: false, lo: 0, va, data: vec![0; len], host,
             buf: RetainedPc(buf.cast()), staging: RetainedPc(stg.cast()),
-            dirty: false, fetched: false, used: 0,
+            dirty: false, used: 0, range_gen: 0, fetched_gen: 0,
         }
     }
 
@@ -1354,7 +1476,7 @@ mod tests {
                 let mut g = arc.lock().unwrap();
                 g.ranges[0].host = Some(OVERWRITTEN.load(Ordering::Acquire));
                 g.ranges[0].dirty = true;
-                g.ranges[0].fetched = false;
+                g.ranges[0].fetched_gen = 0;
                 g.dirty = 1;
                 g.dirty_fence = 43;
                 sync_dirty_entry(&arc, entry_meta(&g));

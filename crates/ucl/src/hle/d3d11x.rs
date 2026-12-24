@@ -3894,6 +3894,29 @@ const CE_RING_DWORDS: usize = 4096;
 const CE_RING_HEADROOM: usize = 128;
 
 #[derive(Copy, Clone)]
+struct CeGpuVb {
+    buf: *mut c_void,
+    cap: u32,
+    src_buf: *mut c_void,
+    src_off: u32,
+    len: usize,
+    range_gen: u64,
+    net_swap: u32,
+}
+
+impl CeGpuVb {
+    const EMPTY: Self = Self {
+        buf: ptr::null_mut(),
+        cap: 0,
+        src_buf: ptr::null_mut(),
+        src_off: 0,
+        len: 0,
+        range_gen: 0,
+        net_swap: 0,
+    };
+}
+
+#[derive(Copy, Clone)]
 struct CeInlineUav {
     gpu_buf: *mut c_void,
     staging_buf: *mut c_void,
@@ -3970,6 +3993,7 @@ struct D3D11ContextXV2Obj {
     cb_shadow: *mut [[(RetainedChild, RetainedPc); 14]; 6], // immediate-context bound CBs per stage (for slot 159 remap)
     ce_ring_base: *mut u32,                // owned CE ring buffer base (CE_RING_DWORDS u32s)
     ce_inline_vbs: [(*mut c_void, u32); 16], // dynamic PC VBs for inline raw-VA CE vertex buffers
+    ce_gpu_vbs: [CeGpuVb; 16],             // default PC VBs for GPU-forwarded dirty memexport VBs
     ce_inline_uavs: [CeInlineUav; 8],      // structured GPU+staging buffers for inline CS UAVs
     ce_uav_seeds: [Vec<u8>; 8],            // pre-dispatch baseline bytes for diff-only UAV readback
     cs_uav_mask: u16,                      // 0x100 | bitmask of currently bound CS u0..u7 (0 = unknown)
@@ -4504,6 +4528,7 @@ unsafe fn wrap_context_x_mode(inner: *mut c_void, dev_wrapper: *mut c_void, is_d
             },
             ce_ring_base,
             ce_inline_vbs: [(ptr::null_mut(), 0); 16],
+            ce_gpu_vbs: [CeGpuVb::EMPTY; 16],
             ce_inline_uavs: [CeInlineUav::EMPTY; 8],
             ce_uav_seeds: std::array::from_fn(|_| Vec::new()),
             cs_uav_mask: 0,
@@ -4612,6 +4637,14 @@ unsafe extern "system" fn ctx_release(this: *mut c_void) -> u32 {
                     *b = ptr::null_mut();
                     *cap = 0;
                 }
+            }
+            for vb in &mut (*v2).ce_gpu_vbs {
+                if !vb.buf.is_null() {
+                    let rel_b: unsafe extern "system" fn(*mut c_void) -> u32 =
+                        std::mem::transmute(pc_slot(vb.buf, 2));
+                    rel_b(vb.buf);
+                }
+                *vb = CeGpuVb::EMPTY;
             }
             for uav in &mut (*v2).ce_inline_uavs {
                 for p in [uav.pc_uav, uav.staging_buf, uav.gpu_buf] {
@@ -5255,6 +5288,9 @@ unsafe fn ctx_reset_v2_tracked_state(this: *mut c_void) {
     v2.shader_cb_sizes = [[0; 14]; 6];
     v2.pending_cbs = [[PendingPlaceCb::EMPTY; 14]; 6];
     v2.cs_uav_mask = 0;
+    for vb in &mut v2.ce_gpu_vbs {
+        vb.range_gen = 0;
+    }
     for uav in &mut v2.ce_inline_uavs {
         uav.active = false;
         uav.fresh_seed = false;
@@ -6174,6 +6210,135 @@ unsafe fn upload_and_bind_ce_inline_vb_imm(
     true
 }
 
+/// Net byte-swap needed to convert a host `memexport` buffer (`u60` already holds 8-in-32;
+/// `u56` holds raw guest bytes) into the requested GCN `endian_swap` mode (`0..=3`).
+#[inline(always)]
+const fn ce_export_net_swap(dword: bool, endian_swap: u32) -> u32 {
+    let req = endian_swap & 3;
+    if dword { req ^ 2 } else { req }
+}
+
+unsafe fn upload_and_bind_ce_gpu_vb(
+    this: *mut c_void,
+    inner: *mut c_void,
+    slot: u32,
+    span: memexport::ExportSpan,
+    len: usize,
+    stride: u32,
+    endian_swap: u32,
+) -> bool {
+    let slot_idx = slot as usize;
+    let Ok(len_u32) = u32::try_from(len) else {
+        return false;
+    };
+    let Some(src_end) = span.src_off.checked_add(len_u32) else {
+        return false;
+    };
+    if slot_idx >= 16 || len_u32 == 0 || (*(this as *const D3D11ContextXObj)).abi_v2 != 1 {
+        return false;
+    }
+    let net_swap = ce_export_net_swap(span.dword, endian_swap);
+    // Dword exports are swapped by aligned dwords, the CPU path swaps from the start of the range.
+    if net_swap != 0 || (span.dword && (len_u32 | span.src_off) & 3 != 0) {
+        return false;
+    }
+    let v2 = &mut *(this as *mut D3D11ContextXV2Obj);
+    if v2.dev_wrapper.is_null() {
+        return false;
+    }
+    let pc_dev = unwrap_pc_device(v2.dev_wrapper);
+    if pc_dev.is_null() {
+        return false;
+    }
+    let mut gpu_vb = v2.ce_gpu_vbs[slot_idx];
+    let cache_hit = !gpu_vb.buf.is_null()
+        && (gpu_vb.cap as usize) >= len
+        && gpu_vb.src_buf == span.src_buf
+        && gpu_vb.src_off == span.src_off
+        && gpu_vb.len == len
+        && gpu_vb.range_gen == span.range_gen
+        && gpu_vb.range_gen != 0
+        && gpu_vb.net_swap == net_swap;
+    if !cache_hit {
+        if gpu_vb.buf.is_null() || (gpu_vb.cap as usize) < len {
+            let needed = len_u32.next_power_of_two().max(4096);
+            let desc = D3D11_BUFFER_DESC {
+                ByteWidth: needed,
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_VERTEX_BUFFER.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+                StructureByteStride: 0,
+            };
+            let create_buf: unsafe extern "system" fn(
+                *mut c_void,
+                *const D3D11_BUFFER_DESC,
+                *const c_void,
+                *mut *mut c_void,
+            ) -> HRESULT = std::mem::transmute(pc_slot(pc_dev, 3));
+            let mut new_buf: *mut c_void = ptr::null_mut();
+            let hr = create_buf(pc_dev, &desc, ptr::null(), &mut new_buf);
+            if hr < 0 || new_buf.is_null() {
+                return false;
+            }
+            if !gpu_vb.buf.is_null() {
+                let rel: unsafe extern "system" fn(*mut c_void) -> u32 =
+                    std::mem::transmute(pc_slot(gpu_vb.buf, 2));
+                rel(gpu_vb.buf);
+            }
+            gpu_vb = CeGpuVb { buf: new_buf, cap: needed, ..CeGpuVb::EMPTY };
+            v2.ce_gpu_vbs[slot_idx] = gpu_vb;
+        }
+        // Invalidate cached generation before copying so a failed copy never leaves stale metadata.
+        v2.ce_gpu_vbs[slot_idx].range_gen = 0;
+        let area = D3D11BoxRaw {
+            left: span.src_off,
+            top: 0,
+            front: 0,
+            right: src_end,
+            bottom: 1,
+            back: 1,
+        };
+        let copy_sub: unsafe extern "system" fn(
+            *mut c_void,
+            *mut c_void,
+            u32,
+            u32,
+            u32,
+            u32,
+            *mut c_void,
+            u32,
+            *const D3D11BoxRaw,
+        ) = std::mem::transmute(pc_slot(inner, 46));
+        copy_sub(inner, gpu_vb.buf, 0, 0, 0, 0, span.src_buf, 0, &area);
+        gpu_vb.src_buf = span.src_buf;
+        gpu_vb.src_off = span.src_off;
+        gpu_vb.len = len;
+        gpu_vb.range_gen = span.range_gen;
+        gpu_vb.net_swap = net_swap;
+        v2.ce_gpu_vbs[slot_idx] = gpu_vb;
+    }
+    let entry = &mut v2.bound_vbs[slot_idx];
+    if !entry.child.is_null() {
+        cancel_vertex_range(entry);
+        child_release(entry.child);
+        *entry = BoundPlacementBuf::EMPTY;
+    }
+    let pc_buf = gpu_vb.buf;
+    let offset = 0u32;
+    let set_vb: unsafe extern "system" fn(
+        *mut c_void,
+        u32,
+        u32,
+        *const *mut c_void,
+        *const u32,
+        *const u32,
+    ) = std::mem::transmute(pc_slot(inner, 18));
+    set_vb(inner, slot, 1, &pc_buf, &stride, &offset);
+    STAT_FAST_VB.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
 fn apply_gcn_endian_swap(data: &mut [u8], endian_swap: u32) {
     match endian_swap {
         1 => {
@@ -6216,8 +6381,16 @@ unsafe fn upload_and_bind_ce_inline_vb(
     if slot_idx >= 16 || va < 0x10000 || byte_len == 0 || (*(this as *const D3D11ContextXObj)).abi_v2 != 1 {
         return false;
     }
-    let avail = readable_cpu_prefix(va as *const c_void, byte_len.min(16 * 1024 * 1024));
-    let len = byte_len.min(avail).min(16 * 1024 * 1024);
+    let req_len = byte_len.min(16 * 1024 * 1024);
+    if ctx_recorder(this).is_none() && !inner.is_null() {
+        if let Some(span) = memexport::find_gpu_span(this, va, req_len) {
+            if upload_and_bind_ce_gpu_vb(this, inner, slot, span, req_len, stride, endian_swap) {
+                return true;
+            }
+        }
+    }
+    let avail = readable_cpu_prefix(va as *const c_void, req_len);
+    let len = req_len.min(avail);
     if len == 0 {
         return false;
     }
@@ -16454,6 +16627,14 @@ mod tests {
                     *b = ptr::null_mut();
                     *cap = 0;
                 }
+            }
+            for vb in &mut (*v2).ce_gpu_vbs {
+                if !vb.buf.is_null() {
+                    let rel_b: unsafe extern "system" fn(*mut c_void) -> u32 =
+                        std::mem::transmute(pc_slot(vb.buf, 2));
+                    rel_b(vb.buf);
+                }
+                *vb = CeGpuVb::EMPTY;
             }
             for uav in &mut (*v2).ce_inline_uavs {
                 for p in [uav.pc_uav, uav.staging_buf, uav.gpu_buf] {
