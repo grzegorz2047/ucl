@@ -4548,6 +4548,9 @@ unsafe extern "system" fn ctx_release(this: *mut c_void) -> u32 {
     let obj = this as *mut D3D11ContextXObj;
     let prev = (*obj).refs.fetch_sub(1, Ordering::AcqRel);
     if prev == 1 {
+        if (*obj).abi_v2 == 1 {
+            memexport::detach(this);
+        }
         let inner = ctx_inner(this);
         let rel: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(pc_slot(inner, 2));
         rel(inner);
@@ -14134,6 +14137,7 @@ unsafe fn create_pc_d3d11_device(
     }
     if let Ok(mt) = dev.cast::<ID3D11Multithread>() {
         let _ = mt.SetMultithreadProtected(true);
+        memexport::set_multithread_protected(true);
     }
     Ok((dev, ctx))
 }
@@ -15397,8 +15401,11 @@ pub fn exports() -> Vec<(&'static str, usize)> {
 #[cfg(test)]
 impl D3D11ContextXV2Obj {
     unsafe fn test_context() -> Self {
-        // A byte-zeroed OnceLock can appear initialized with a null Box.
+        // A byte-zeroed OnceLock or Vec can violate validity invariants.
         let mut ctx = std::mem::MaybeUninit::<Self>::zeroed();
+        ptr::addr_of_mut!((*ctx.as_mut_ptr()).mem_export).write(memexport::State::default());
+        ptr::addr_of_mut!((*ctx.as_mut_ptr()).ce_uav_seeds)
+            .write(std::array::from_fn(|_| Vec::new()));
         ptr::addr_of_mut!((*ctx.as_mut_ptr()).trident_registers).write(OnceLock::new());
         ptr::addr_of_mut!((*ctx.as_mut_ptr()).index_copy).write(primitives::IndexCopy::default());
         ptr::addr_of_mut!((*ctx.as_mut_ptr()).trident_ib_ring).write(Mutex::new(trident::IbRing::default()));

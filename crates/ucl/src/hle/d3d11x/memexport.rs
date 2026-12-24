@@ -11,6 +11,7 @@
 //! range, guest memory gets it then, and all sources of the range have to wait again.
 use super::constant_ring::vertex_registers;
 use super::*;
+use crate::hle::kernelx::process::enter_no_suspend;
 
 const BYTE_SLOT: u32 = 56;
 /// The console view at this slot swaps the bytes of each dword.
@@ -50,7 +51,11 @@ struct Range {
     used: u64,
 }
 
-pub(super) struct State {
+struct Inner {
+    ctx: usize,
+    inner: *mut c_void,
+    owner_tid: u32,
+    detached: bool,
     shader: bool,
     shader_id: usize,
     byte: Target,
@@ -62,10 +67,121 @@ pub(super) struct State {
     registers: Vec<[u32; 4]>,
 }
 
+// SAFETY: Access to `Inner` (including its raw PC context pointer) is serialized by
+// the per-context `Mutex<Inner>` and either `ID3D11Multithread` or owner-thread checks.
+// `detach()` clears `inner` and `ranges` under the lock before `ctx_release` releases it.
+unsafe impl Send for Inner {}
+
+impl Inner {
+    fn new(ctx: usize, inner: *mut c_void) -> Self {
+        let none = || Target { va: 0, len: 0, buf: RetainedPc(ptr::null_mut()) };
+        Inner {
+            ctx, inner, owner_tid: 0, detached: false, shader: false, shader_id: 0,
+            byte: none(), dword: none(), ranges: Vec::new(), pending: 0, clock: 0,
+            registers: Vec::new(),
+        }
+    }
+}
+
+pub(super) struct State(Option<Arc<Mutex<Inner>>>);
+
 impl Default for State {
     fn default() -> Self {
-        let none = || Target { va: 0, len: 0, buf: RetainedPc(ptr::null_mut()) };
-        State { shader: false, shader_id: 0, byte: none(), dword: none(), ranges: Vec::new(), pending: 0, clock: 0, registers: Vec::new() }
+        State(None)
+    }
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        self.detach_inner();
+    }
+}
+
+struct DirtyEntry {
+    ctx: usize,
+    owner_tid: u32,
+    earliest_fence: u64,
+    state: Arc<Mutex<Inner>>,
+}
+
+// Lock order (strictly acyclic):
+// 1. `kernelx::process::enter_no_suspend()` — entered before `DIRTY`, any `Mutex<Inner>`,
+//    or `WRITTEN`, dropped after all of them so `priority.rs` cannot suspend a lock holder.
+// 2. `DIRTY` registry mutex — snapshot `Arc` entries or update, then DROP before `Inner`.
+// 3. Per-context `Mutex<Inner>` — NEVER hold across `DIRTY`, another `Inner`,
+//    `vertex_registers`, `readable_cpu_prefix`, `overwritten_all`, or re-entrant calls.
+// 4. Leaf locks: `WRITTEN` and `CE_UAV_SHADOWS`.
+static DIRTY: Mutex<Vec<DirtyEntry>> = Mutex::new(Vec::new());
+static DIRTY_COUNT: AtomicUsize = AtomicUsize::new(0);
+static MT_PROTECTED: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn set_multithread_protected(protected: bool) {
+    MT_PROTECTED.store(protected, Ordering::Release);
+}
+
+#[inline]
+fn cur_tid() -> u32 {
+    unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }
+}
+
+fn unregister_arc(arc: &Arc<Mutex<Inner>>) {
+    let mut reg = DIRTY.lock().unwrap_or_else(|e| e.into_inner());
+    reg.retain(|e| !Arc::ptr_eq(&e.state, arc));
+    DIRTY_COUNT.store(reg.len(), Ordering::Release);
+}
+
+impl State {
+    fn get(&self) -> Option<Arc<Mutex<Inner>>> {
+        self.0.as_ref().map(Arc::clone)
+    }
+
+    fn ensure(&mut self, ctx: usize, inner: *mut c_void) -> Arc<Mutex<Inner>> {
+        if let Some(arc) = &self.0 {
+            return Arc::clone(arc);
+        }
+        let arc = Arc::new(Mutex::new(Inner::new(ctx, inner)));
+        self.0 = Some(Arc::clone(&arc));
+        arc
+    }
+
+    fn detach_inner(&mut self) {
+        let Some(arc) = self.0.take() else { return };
+        let _no_suspend = enter_no_suspend();
+        unregister_arc(&arc);
+        let mut g = arc.lock().unwrap_or_else(|e| e.into_inner());
+        for (idx, buf) in [(0usize, g.byte.buf.as_ptr()), (1usize, g.dword.buf.as_ptr())] {
+            if !buf.is_null() {
+                let _ = VIEWS[idx].compare_exchange(
+                    buf as usize, 0, Ordering::Release, Ordering::Relaxed,
+                );
+            }
+        }
+        g.byte = Target { va: 0, len: 0, buf: RetainedPc(ptr::null_mut()) };
+        g.dword = Target { va: 0, len: 0, buf: RetainedPc(ptr::null_mut()) };
+        g.detached = true;
+        g.inner = ptr::null_mut();
+        g.ranges.clear();
+        g.pending = 0;
+    }
+}
+
+/// Detaches export state and nulls PC `inner` before `ctx_release` releases it.
+pub(super) unsafe fn detach(this: *mut c_void) {
+    if this.is_null() || (*(this as *const D3D11ContextXObj)).abi_v2 != 1 {
+        return;
+    }
+    (*(this as *mut D3D11ContextXV2Obj)).mem_export.detach_inner();
+}
+
+unsafe fn state_arc(this: *mut c_void, create: bool) -> Option<Arc<Mutex<Inner>>> {
+    if this.is_null() || (*(this as *const D3D11ContextXObj)).abi_v2 != 1 {
+        return None;
+    }
+    let v2 = &mut *(this as *mut D3D11ContextXV2Obj);
+    if create {
+        Some(v2.mem_export.ensure(this as usize, ctx_inner(this)))
+    } else {
+        v2.mem_export.get()
     }
 }
 
@@ -142,41 +258,62 @@ pub(super) unsafe fn declared_raw(bc: *const c_void, len: usize) -> bool {
 
 /// Follows the vertex shader of an ABI v2 context.
 pub(super) unsafe fn shader(this: *mut c_void, shd: *mut c_void) {
-    let state = &mut (*(this as *mut D3D11ContextXV2Obj)).mem_export;
-    state.shader = child_kind_of(shd) == Some(ChildKind::State) && (*(shd as *const D3D11ChildObj)).mem_export != 0;
-    state.shader_id = shd as usize;
+    let Some(arc) = state_arc(this, true) else { return };
+    let tid = cur_tid();
+    let _no_suspend = enter_no_suspend();
+    let mut g = arc.lock().unwrap_or_else(|e| e.into_inner());
+    if g.detached {
+        return;
+    }
+    g.owner_tid = tid;
+    g.shader = child_kind_of(shd) == Some(ChildKind::State)
+        && (*(shd as *const D3D11ChildObj)).mem_export != 0;
+    g.shader_id = shd as usize;
 }
 
 /// Follows the export views of an immediate context.
 pub(super) unsafe fn bind(this: *mut c_void, start: u32, num: u32, views: *const *mut c_void) {
-    if (*(this as *const D3D11ContextXObj)).abi_v2 != 1 || views.is_null() || num > 64 { return; }
-    let state = &mut (*(this as *mut D3D11ContextXV2Obj)).mem_export;
-    for i in 0..num {
-        let target = match start.wrapping_add(i) {
-            BYTE_SLOT => &mut state.byte,
-            DWORD_SLOT => &mut state.dword,
-            _ => continue,
-        };
-        let view = *views.add(i as usize);
-        let (mut va, mut buf) = (0, ptr::null_mut());
-        if child_kind_of(view) == Some(ChildKind::View) {
-            let child = &*(view as *const D3D11ChildObj);
-            let res = child.xbox_data[0] as usize as *mut c_void;
-            if child_kind_of(res) == Some(ChildKind::Resource) {
-                va = child.placement_va as usize;
-                buf = unwrap_pc_child(res);
+    if views.is_null() || num > 64 { return; }
+    let Some(arc) = state_arc(this, true) else { return };
+    let tid = cur_tid();
+    let mut changed = false;
+    {
+        let _no_suspend = enter_no_suspend();
+        let mut g = arc.lock().unwrap_or_else(|e| e.into_inner());
+        if g.detached {
+            return;
+        }
+        g.owner_tid = tid;
+        for i in 0..num {
+            let slot = start.wrapping_add(i);
+            let is_dword = slot == DWORD_SLOT;
+            if slot != BYTE_SLOT && !is_dword { continue; }
+            let view = *views.add(i as usize);
+            let (mut va, mut buf) = (0, ptr::null_mut());
+            if child_kind_of(view) == Some(ChildKind::View) {
+                let child = &*(view as *const D3D11ChildObj);
+                let res = child.xbox_data[0] as usize as *mut c_void;
+                if child_kind_of(res) == Some(ChildKind::Resource) {
+                    va = child.placement_va as usize;
+                    buf = unwrap_pc_child(res);
+                }
+            }
+            let target = if is_dword { &mut g.dword } else { &mut g.byte };
+            if target.va != va || target.buf.as_ptr() != buf {
+                let mut d = D3D11_BUFFER_DESC::default();
+                if !buf.is_null() {
+                    let get: unsafe extern "system" fn(*mut c_void, *mut D3D11_BUFFER_DESC) =
+                        std::mem::transmute(pc_slot(buf, 10));
+                    get(buf, &mut d);
+                }
+                VIEWS[usize::from(is_dword)].store(buf as usize, Ordering::Release);
+                *target = Target { va, len: d.ByteWidth as usize, buf: RetainedPc::from_raw(buf) };
+                changed = true;
             }
         }
-        if target.va != va || target.buf.as_ptr() != buf {
-            let mut d = D3D11_BUFFER_DESC::default();
-            if !buf.is_null() {
-                let get: unsafe extern "system" fn(*mut c_void, *mut D3D11_BUFFER_DESC) = std::mem::transmute(pc_slot(buf, 10));
-                get(buf, &mut d);
-            }
-            VIEWS[usize::from(start.wrapping_add(i) == DWORD_SLOT)].store(buf as usize, Ordering::Release);
-            *target = Target { va, len: d.ByteWidth as usize, buf: RetainedPc::from_raw(buf) };
-            OVERWRITTEN.fetch_add(1, Ordering::Release);
-        }
+    }
+    if changed {
+        OVERWRITTEN.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -198,7 +335,14 @@ fn note(list: &mut Vec<(usize, usize, u64)>, lo: usize, hi: usize) -> bool {
 /// Generation of the CPU copy of a guest range. It changes when an export writes the range,
 /// and unlike `CE_UAV_READBACK_GEN` it leaves every other cached texture alone.
 pub(super) fn generation(va: usize, len: usize) -> u64 {
-    let last = WRITTEN.lock().unwrap().iter().filter(|e| va < e.1 && e.0 < va.saturating_add(len)).map(|e| e.2).max();
+    let _no_suspend = enter_no_suspend();
+    let last = WRITTEN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|e| va < e.1 && e.0 < va.saturating_add(len))
+        .map(|e| e.2)
+        .max();
     CE_UAV_READBACK_GEN.load(Ordering::Acquire).wrapping_add(last.unwrap_or(0))
 }
 
@@ -259,7 +403,7 @@ fn key(shader: usize, draw: [u32; 4], registers: &[[u32; 4]], views: impl Iterat
     h.finish()
 }
 
-unsafe fn source(inner: *mut c_void, state: &State, draw: [u32; 4]) -> u64 {
+unsafe fn source(inner: *mut c_void, state: &Inner, draw: [u32; 4]) -> u64 {
     let mut views = [ptr::null_mut::<c_void>(); 32];
     let get: unsafe extern "system" fn(*mut c_void, u32, u32, *mut *mut c_void) = std::mem::transmute(pc_slot(inner, 84));
     get(inner, 0, views.len() as u32, views.as_mut_ptr());
@@ -495,8 +639,16 @@ unsafe fn page_protect(va: usize) -> u32 {
 /// Diagnostic inspection of memory-export state at draws when `UCL_D3D11_DIAG=1`.
 pub(super) unsafe fn diag_draw(this: *mut c_void, inner: *mut c_void, kind: &str, args: [u32; 4], pt: u32) {
     if !d3d11_diag_enabled() || (*(this as *const D3D11ContextXObj)).abi_v2 != 1 { return; }
-    let v2 = &*(this as *const D3D11ContextXV2Obj);
-    let is_export_shd = v2.mem_export.shader;
+    let Some(arc) = state_arc(this, false) else { return };
+    let (is_export_shd, shd_id, byte_info, dword_info) = {
+        let _no_suspend = enter_no_suspend();
+        let g = arc.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            g.shader, g.shader_id,
+            (g.byte.va, g.byte.len, g.byte.buf.as_ptr() as usize),
+            (g.dword.va, g.dword.len, g.dword.buf.as_ptr() as usize),
+        )
+    };
     if !is_export_shd && pt != 1 { return; }
     static N_PT1: AtomicU32 = AtomicU32::new(0);
     static N_SHD: AtomicU32 = AtomicU32::new(0);
@@ -516,11 +668,12 @@ pub(super) unsafe fn diag_draw(this: *mut c_void, inner: *mut c_void, kind: &str
         .unwrap_or_default();
     crate::xlog_info!(
         "d3d11x: DIAG memexport::draw kind={kind} args={args:?} pt={pt} shd_flag={is_export_shd} shd={:#x} byte=({:#x},{:#x},{:#x}) dword=({:#x},{:#x},{:#x}) ring=(act={ring_active},t64={t64_bound},t65={t65_bound}) vregs={vreg_count:?} ring_streams={ring_streams:x?}",
-        v2.mem_export.shader_id,
-        v2.mem_export.byte.va, v2.mem_export.byte.len, v2.mem_export.byte.buf.as_ptr() as usize,
-        v2.mem_export.dword.va, v2.mem_export.dword.len, v2.mem_export.dword.buf.as_ptr() as usize,
+        shd_id,
+        byte_info.0, byte_info.1, byte_info.2,
+        dword_info.0, dword_info.1, dword_info.2,
     );
 
+    let v2 = &*(this as *const D3D11ContextXV2Obj);
     let mut vscbs = [ptr::null_mut::<c_void>(); 6];
     let get_vscb: unsafe extern "system" fn(*mut c_void, u32, u32, *mut *mut c_void) =
         std::mem::transmute(pc_slot(inner, 72));
@@ -573,67 +726,88 @@ pub(super) unsafe fn diag_draw(this: *mut c_void, inner: *mut c_void, kind: &str
 /// ranges as indices.
 pub(super) unsafe fn begin(this: *mut c_void, inner: *mut c_void) -> Vec<usize> {
     let mut out = Vec::new();
-    if (*(this as *const D3D11ContextXObj)).abi_v2 != 1 { return out; }
-    let v2 = &mut *(this as *mut D3D11ContextXV2Obj);
-    if v2.mem_export.pending != 0 {
-        for r in v2.mem_export.ranges.iter_mut().filter(|r| r.pending) { r.poll(inner); }
-        v2.mem_export.pending = v2.mem_export.ranges.iter().filter(|r| r.pending).count();
-    }
-    if !v2.mem_export.shader { return out; }
+    let Some(arc) = state_arc(this, false) else { return out };
+    let tid = cur_tid();
+    let v2 = &*(this as *const D3D11ContextXV2Obj);
+    let is_export_shd = {
+        let _no_suspend = enter_no_suspend();
+        let mut g = arc.lock().unwrap_or_else(|e| e.into_inner());
+        if g.detached { return out; }
+        g.owner_tid = tid;
+        if g.pending != 0 {
+            for r in g.ranges.iter_mut().filter(|r| r.pending) { r.poll(inner); }
+            g.pending = g.ranges.iter().filter(|r| r.pending).count();
+        }
+        g.shader
+    };
+    if !is_export_shd { return out; }
     let Some(registers) = vertex_registers(inner) else { return out };
     let streams: Vec<Stream> = registers.iter().copied().filter_map(Stream::decode).collect();
-    v2.mem_export.registers = registers;
+    {
+        let _no_suspend = enter_no_suspend();
+        let mut g = arc.lock().unwrap_or_else(|e| e.into_inner());
+        if g.detached { return out; }
+        g.registers = registers;
+    }
     for s in streams {
         let (lo, hi) = s.range();
         let (dword, len) = (s.size >= 4, hi - lo);
-        let state = &v2.mem_export;
-        if out.iter().map(|&i| &state.ranges[i]).any(|r| r.dword == dword && r.lo <= lo && hi <= r.lo + r.data.len()) { continue; }
-        let (target, other) = if dword { (&state.dword, &state.byte) } else { (&state.byte, &state.dword) };
-        let (va, buf) = (target.va.wrapping_add(lo), target.buf.as_ptr());
-        if buf.is_null() || len > MAX_RANGE || hi > target.len || readable_cpu_prefix(va as *const c_void, len) < len {
+        let (covered, base_va, va, other_va, buf, view_len) = {
+            let _no_suspend = enter_no_suspend();
+            let g = arc.lock().unwrap_or_else(|e| e.into_inner());
+            if g.detached { return out; }
+            let covered = out
+                .iter()
+                .filter_map(|&i| g.ranges.get(i))
+                .any(|r| r.dword == dword && r.lo <= lo && hi <= r.lo + r.data.len());
+            let (target, other) = if dword { (&g.dword, &g.byte) } else { (&g.byte, &g.dword) };
+            let other_va = if other.va != 0 { other.va.checked_add(lo).unwrap_or(0) } else { 0 };
+            (covered, target.va, target.va.wrapping_add(lo), other_va, target.buf.as_ptr(), target.len)
+        };
+        if covered { continue; }
+        if buf.is_null() || len > MAX_RANGE || hi > view_len || readable_cpu_prefix(va as *const c_void, len) < len {
             static N: AtomicU32 = AtomicU32::new(0);
             if N.fetch_add(1, Ordering::Relaxed) < 8 {
-                crate::xlog_warn!("d3d11x: memory export skipped {s:x?} va={va:#x} view={:#x}", target.len);
+                crate::xlog_warn!("d3d11x: memory export skipped {s:x?} va={va:#x} view={view_len:#x}");
             }
             // The draw still writes the host view.
             overwritten_all();
             continue;
         }
-        let other_va = if other.va != 0 {
-            other.va.checked_add(lo).unwrap_or(0)
-        } else {
-            0
-        };
         let vas = [va, other_va];
-        let state = &mut v2.mem_export;
+        let _no_suspend = enter_no_suspend();
+        let mut g = arc.lock().unwrap_or_else(|e| e.into_inner());
+        if g.detached { return out; }
+        let target = if dword { &g.dword } else { &g.byte };
+        if target.va != base_va || target.buf.as_ptr() != buf || target.len != view_len { continue; }
         // An older result must not land on top of this one.
-        for r in state.ranges.iter_mut().filter(|r| r.pending && r.overlaps(lo, hi) && (r.dword, r.lo, r.data.len()) != (dword, lo, len)) {
+        for r in g.ranges.iter_mut().filter(|r| r.pending && r.overlaps(lo, hi) && (r.dword, r.lo, r.data.len()) != (dword, lo, len)) {
             r.settle(inner);
         }
-        let i = match state.ranges.iter().position(|r| (r.dword, r.lo, r.data.len(), r.va, r.buf.as_ptr()) == (dword, lo, len, vas, buf)) {
+        let i = match g.ranges.iter().position(|r| (r.dword, r.lo, r.data.len(), r.va, r.buf.as_ptr()) == (dword, lo, len, vas, buf)) {
             Some(i) => i,
             None => {
                 // Only this draw refers to ranges by index, so drop old ones before it adds any.
                 if out.is_empty() {
-                    while !state.ranges.is_empty() && state.ranges.iter().map(|r| r.data.len()).sum::<usize>() + len > BUDGET {
-                        let old = (0..state.ranges.len()).min_by_key(|&i| state.ranges[i].used).unwrap();
-                        let mut r = state.ranges.swap_remove(old);
+                    while !g.ranges.is_empty() && g.ranges.iter().map(|r| r.data.len()).sum::<usize>() + len > BUDGET {
+                        let old = (0..g.ranges.len()).min_by_key(|&i| g.ranges[i].used).unwrap();
+                        let mut r = g.ranges.swap_remove(old);
                         if r.pending { r.settle(inner); }
                     }
                 }
                 let Some(staging) = new_staging(v2, len) else { continue };
-                v2.mem_export.ranges.push(Range {
+                g.ranges.push(Range {
                     dword, lo, va: vas, data: vec![0; len], host: None, buf: RetainedPc::from_raw(buf), staging,
                     pending: false, newer: false, fetched: 0, sources: Vec::new(), later: Vec::new(),
                     stable: HashMap::new(), used: 0,
                 });
-                v2.mem_export.ranges.len() - 1
+                g.ranges.len() - 1
             }
         };
-        let state = &mut v2.mem_export;
-        state.clock += 1;
-        let r = &mut state.ranges[i];
-        r.used = state.clock;
+        g.clock += 1;
+        let clock = g.clock;
+        let r = &mut g.ranges[i];
+        r.used = clock;
         let guest = std::slice::from_raw_parts(va as *const u8, len);
         // The guest changed the range. An unread result comes before that.
         let mut differs = *r.data != *guest;
@@ -653,7 +827,7 @@ pub(super) unsafe fn begin(this: *mut c_void, inner: *mut c_void) -> Vec<usize> 
             let area = D3D11BoxRaw { left: lo as u32, top: 0, front: 0, right: hi as u32, bottom: 1, back: 1 };
             update(inner, buf, 0, &area, upload.as_ptr().cast(), 0, 0);
         }
-        out.push(i);
+        if !out.contains(&i) { out.push(i); }
     }
     out
 }
@@ -661,19 +835,24 @@ pub(super) unsafe fn begin(this: *mut c_void, inner: *mut c_void) -> Vec<usize> 
 /// Copies what the draw exported back to guest memory. `draw` holds its arguments.
 pub(super) unsafe fn finish(this: *mut c_void, inner: *mut c_void, exports: Vec<usize>, draw: [u32; 4]) {
     if exports.is_empty() { return; }
-    let state = &mut (*(this as *mut D3D11ContextXV2Obj)).mem_export;
-    let source = source(inner, state, draw);
+    let Some(arc) = state_arc(this, false) else { return };
+    let tid = cur_tid();
+    let _no_suspend = enter_no_suspend();
+    let mut g = arc.lock().unwrap_or_else(|e| e.into_inner());
+    if g.detached { return; }
+    g.owner_tid = tid;
+    let source = source(inner, &g, draw);
     for &i in &exports {
-        let r = &mut state.ranges[i];
+        let r = &mut g.ranges[i];
         if !r.later.contains(&source) { r.later.push(source); }
         // A result on its way stays there, or it would never be ready in a fast loop.
         if r.pending { r.newer = true; } else { r.fetch(inner); }
     }
     for &i in &exports {
-        let r = &mut state.ranges[i];
+        let r = &mut g.ranges[i];
         if r.stable.get(&source).is_none_or(|&n| n < STABLE) { r.settle(inner); }
     }
-    state.pending = state.ranges.iter().filter(|r| r.pending).count();
+    g.pending = g.ranges.iter().filter(|r| r.pending).count();
 }
 
 #[cfg(test)]
