@@ -124,6 +124,97 @@ fn swap_indices(bytes: &mut [u8], mode: u32) -> bool {
     true
 }
 
+const IB_RING_CAP: u32 = 8 * 1024 * 1024;
+const IB_RING_ALIGN: u32 = 16;
+const MAP_WRITE_DISCARD: u32 = 4;
+const MAP_WRITE_NO_OVERWRITE: u32 = 5;
+
+/// Per-context dynamic index buffer ring avoiding per-draw immutable buffer creation.
+pub(super) struct IbRing {
+    buf: RetainedPc,
+    cap: u32,
+    pos: u32,
+}
+
+impl Default for IbRing {
+    fn default() -> Self {
+        Self { buf: RetainedPc(ptr::null_mut()), cap: IB_RING_CAP, pos: 0 }
+    }
+}
+
+/// Returns `(offset, discard)` for writing `bytes` into a ring of `cap` bytes, or `None` if it cannot fit.
+fn plan_write(pos: u32, cap: u32, bytes: u32) -> Option<(u32, bool)> {
+    if bytes == 0 || bytes > cap {
+        return None;
+    }
+    let aligned = pos.checked_add(IB_RING_ALIGN - 1).map(|v| v & !(IB_RING_ALIGN - 1));
+    if pos != 0 {
+        if let Some(off) = aligned {
+            if off.checked_add(bytes).is_some_and(|end| end <= cap) {
+                return Some((off, false));
+            }
+        }
+    }
+    Some((0, true))
+}
+
+unsafe fn try_bind_ring_ib(ctx: *mut c_void, format: u32, data: &[u8]) -> bool {
+    if ctx_recorder(ctx).is_some() {
+        return false;
+    }
+    let v2 = &*(ctx as *const D3D11ContextXV2Obj);
+    let inner = v2.inner;
+    let pc_dev = if !v2.dev_wrapper.is_null() { unwrap_pc_device(v2.dev_wrapper) } else { ptr::null_mut() };
+    if inner.is_null() || pc_dev.is_null() {
+        return false;
+    }
+    let Ok(bytes) = u32::try_from(data.len()) else { return false };
+    let (pc_buf, offset) = {
+        let mut ring = v2.trident_ib_ring.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((off, discard)) = plan_write(ring.pos, ring.cap, bytes) else { return false };
+        if ring.buf.as_ptr().is_null() {
+            let desc = D3D11_BUFFER_DESC {
+                ByteWidth: ring.cap,
+                Usage: D3D11_USAGE_DYNAMIC,
+                BindFlags: 2, // D3D11_BIND_INDEX_BUFFER
+                CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+                ..Default::default()
+            };
+            let create: unsafe extern "system" fn(
+                *mut c_void, *const D3D11_BUFFER_DESC, *const c_void, *mut *mut c_void,
+            ) -> HRESULT = std::mem::transmute(pc_slot(pc_dev, 3));
+            let mut made: *mut c_void = ptr::null_mut();
+            if create(pc_dev, &desc, ptr::null(), &mut made) < 0 || made.is_null() {
+                return false;
+            }
+            ring.buf = RetainedPc(made);
+            ring.pos = 0;
+        }
+        let map: unsafe extern "system" fn(
+            *mut c_void, *mut c_void, u32, u32, u32, *mut D3D11_MAPPED_SUBRESOURCE,
+        ) -> HRESULT = std::mem::transmute(pc_slot(inner, 14));
+        let unmap: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) =
+            std::mem::transmute(pc_slot(inner, 15));
+        let map_type = if discard { MAP_WRITE_DISCARD } else { MAP_WRITE_NO_OVERWRITE };
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        if map(inner, ring.buf.as_ptr(), 0, map_type, 0, &mut mapped) < 0 || mapped.pData.is_null() {
+            return false;
+        }
+        ptr::copy_nonoverlapping(data.as_ptr(), mapped.pData.cast::<u8>().add(off as usize), data.len());
+        unmap(inner, ring.buf.as_ptr(), 0);
+        ring.pos = off + bytes;
+        (RetainedPc::from_raw(ring.buf.as_ptr()), off)
+    };
+    let width = 2usize << format;
+    track_bound_ib(ctx, ptr::null_mut(), ptr::null(), 0, width as u32, false);
+    (*ctx.cast::<D3D11ContextXV2Obj>()).index_copy.set(data, width);
+    let pc_fmt = if format == 0 { 57 } else { 42 };
+    let set_ib: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32) =
+        std::mem::transmute(pc_slot(inner, 19));
+    set_ib(inner, pc_buf.as_ptr(), pc_fmt, offset);
+    true
+}
+
 unsafe extern "system" fn indices(this: *mut Extension, format: u32, swap: u32, bytes: u32,
     src: *const c_void) -> HRESULT
 {
@@ -133,25 +224,36 @@ unsafe extern "system" fn indices(this: *mut Extension, format: u32, swap: u32, 
     if format > 1 || bytes == 0 || !bytes.is_multiple_of(2 << format) || readable_cpu_prefix(src, bytes as usize) < bytes as usize {
         return E_INVALIDARG;
     }
-    let mut copy;
-    let data = if swap == 0 {
-        src
+    let len = bytes as usize;
+    let src_bytes = std::slice::from_raw_parts(src.cast::<u8>(), len);
+    let mut stack = [0u8; 4096];
+    let mut heap = Vec::new();
+    let data: &[u8] = if swap == 0 {
+        src_bytes
     } else {
-        copy = std::slice::from_raw_parts(src.cast::<u8>(), bytes as usize).to_vec();
-        if !swap_indices(&mut copy, swap) { return E_INVALIDARG; }
-        copy.as_ptr().cast()
+        let buf = if len <= stack.len() {
+            stack[..len].copy_from_slice(src_bytes);
+            &mut stack[..len]
+        } else {
+            heap.extend_from_slice(src_bytes);
+            &mut heap[..]
+        };
+        if !swap_indices(buf, swap) { return E_INVALIDARG; }
+        buf
     };
+    if try_bind_ring_ib(ctx, format, data) {
+        return S_OK;
+    }
     let desc = D3D11_BUFFER_DESC {
         ByteWidth: bytes, Usage: D3D11_USAGE_IMMUTABLE, BindFlags: 2, ..Default::default()
     };
-    let init = D3D11_SUBRESOURCE_DATA { pSysMem: data, ..Default::default() };
+    let init = D3D11_SUBRESOURCE_DATA { pSysMem: data.as_ptr().cast(), ..Default::default() };
     let dev = (*ctx.cast::<D3D11ContextXV2Obj>()).dev_wrapper;
     let mut buf = ptr::null_mut();
     let hr = dev_create_buffer(dev, &desc, ptr::addr_of!(init).cast(), &mut buf);
     if hr >= 0 && !buf.is_null() {
         ctx_ia_set_index_buffer(ctx, buf, format, 0);
-        (*ctx.cast::<D3D11ContextXV2Obj>()).index_copy
-            .set(std::slice::from_raw_parts(data.cast(), bytes as usize), 2 << format);
+        (*ctx.cast::<D3D11ContextXV2Obj>()).index_copy.set(data, 2 << format);
         child_release(buf);
     }
     hr
@@ -360,6 +462,196 @@ mod tests {
             let mut out = owner;
             assert_eq!(ctx_qi(owner, &CONTEXT, &mut out), E_NOINTERFACE);
             assert!(out.is_null());
+        }
+    }
+
+    #[repr(C)]
+    struct MockBuf {
+        vtbl: *const [usize; 64],
+        refs: AtomicU32,
+        drops: *const AtomicU32,
+        store: Vec<u8>,
+    }
+
+    unsafe extern "system" fn mock_buf_add(this: *mut c_void) -> u32 {
+        (*(this as *mut MockBuf)).refs.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    unsafe extern "system" fn mock_buf_rel(this: *mut c_void) -> u32 {
+        let prev = (*(this as *mut MockBuf)).refs.fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 {
+            (*(*(this as *mut MockBuf)).drops).fetch_add(1, Ordering::Relaxed);
+            drop(Box::from_raw(this as *mut MockBuf));
+        }
+        prev - 1
+    }
+
+    /// Not a buffer, so that binding it does not look for guest memory behind it.
+    unsafe extern "system" fn mock_buf_type(_: *mut c_void, dim: *mut u32) { *dim = 0; }
+
+    #[repr(C)]
+    struct MockDev {
+        vtbl: *const [usize; 64],
+        creates: Vec<(u32, windows::Win32::Graphics::Direct3D11::D3D11_USAGE, bool)>,
+        drops: AtomicU32,
+    }
+
+    unsafe extern "system" fn mock_dev_create_buf(
+        this: *mut c_void, desc: *const D3D11_BUFFER_DESC, init: *const c_void, out: *mut *mut c_void,
+    ) -> HRESULT {
+        static VTBL: OnceLock<[usize; 64]> = OnceLock::new();
+        let vtbl = VTBL.get_or_init(|| {
+            let mut v = [0usize; 64];
+            v[1] = mock_buf_add as usize;
+            v[2] = mock_buf_rel as usize;
+            v[7] = mock_buf_type as usize;
+            v
+        });
+        let dev = &mut *(this as *mut MockDev);
+        let d = &*desc;
+        dev.creates.push((d.ByteWidth, d.Usage, !init.is_null()));
+        let mut store = vec![0u8; d.ByteWidth as usize];
+        if !init.is_null() {
+            let sd = &*(init as *const D3D11_SUBRESOURCE_DATA);
+            if !sd.pSysMem.is_null() {
+                ptr::copy_nonoverlapping(sd.pSysMem.cast::<u8>(), store.as_mut_ptr(), store.len());
+            }
+        }
+        *out = Box::into_raw(Box::new(MockBuf { vtbl, refs: AtomicU32::new(1), drops: &dev.drops, store })).cast();
+        S_OK
+    }
+
+    #[repr(C)]
+    struct MockCtx {
+        vtbl: *const [usize; 64],
+        fail_map: bool,
+        maps: Vec<u32>,
+        binds: Vec<(*mut c_void, u32, u32)>,
+        last_bytes: Vec<u8>,
+    }
+
+    unsafe extern "system" fn mock_ctx_map(
+        this: *mut c_void, res: *mut c_void, _sub: u32, map_type: u32, _flags: u32, out: *mut D3D11_MAPPED_SUBRESOURCE,
+    ) -> HRESULT {
+        let ctx = &mut *(this as *mut MockCtx);
+        ctx.maps.push(map_type);
+        if ctx.fail_map {
+            return crate::util::E_FAIL;
+        }
+        (*out).pData = (*(res as *mut MockBuf)).store.as_mut_ptr().cast();
+        S_OK
+    }
+
+    unsafe extern "system" fn mock_ctx_unmap(_: *mut c_void, _: *mut c_void, _: u32) {}
+
+    unsafe extern "system" fn mock_ctx_set_ib(this: *mut c_void, buf: *mut c_void, fmt: u32, off: u32) {
+        let ctx = &mut *(this as *mut MockCtx);
+        ctx.binds.push((buf, fmt, off));
+        ctx.last_bytes = if buf.is_null() { Vec::new() } else { (*(buf as *mut MockBuf)).store.clone() };
+    }
+
+    unsafe fn make_mock_pair() -> (Box<MockDev>, Box<MockCtx>, D3D11DeviceXObj, D3D11ContextXV2Obj) {
+        static DEV_V: OnceLock<[usize; 64]> = OnceLock::new();
+        static CTX_V: OnceLock<[usize; 64]> = OnceLock::new();
+        let dv = DEV_V.get_or_init(|| { let mut v = [0usize; 64]; v[3] = mock_dev_create_buf as usize; v });
+        let cv = CTX_V.get_or_init(|| {
+            let mut v = [0usize; 64];
+            v[14] = mock_ctx_map as usize;
+            v[15] = mock_ctx_unmap as usize;
+            v[19] = mock_ctx_set_ib as usize;
+            v
+        });
+        let mdev = Box::new(MockDev { vtbl: dv, creates: Vec::new(), drops: AtomicU32::new(0) });
+        let mctx = Box::new(MockCtx { vtbl: cv, fail_map: false, maps: Vec::new(), binds: Vec::new(), last_bytes: Vec::new() });
+        let dev = D3D11DeviceXObj {
+            vtbl: device_x_vtbl(), refs: AtomicU32::new(1), abi_v2: 1,
+            magic: DEVICE_WRAPPER_MAGIC, inner: ptr::null_mut(), ctx_wrapper: ptr::null_mut(),
+        };
+        let mut ctx = D3D11ContextXV2Obj::test_context();
+        ctx.vtbl = context_x_vtbl_v2();
+        ctx.refs = AtomicU32::new(1);
+        ctx.abi_v2 = 1;
+        ctx.trident_ib_ring.lock().unwrap().cap = 64;
+        (mdev, mctx, dev, ctx)
+    }
+
+    #[test]
+    fn ring_plan_aligns_offsets_and_discards_on_first_use_and_wrap() {
+        assert_eq!(plan_write(0, 64, 6), Some((0, true)));
+        assert_eq!(plan_write(6, 64, 16), Some((16, false)));
+        assert_eq!(plan_write(16, 64, 48), Some((16, false)));
+        assert_eq!(plan_write(32, 64, 40), Some((0, true)));
+        assert_eq!(plan_write(0, 64, 0), None);
+        assert_eq!(plan_write(0, 64, 65), None);
+        assert_eq!(plan_write(u32::MAX - 2, u32::MAX, 4), Some((0, true)));
+    }
+
+    #[test]
+    fn ring_indices_reuses_one_dynamic_buffer_swaps_and_wraps() {
+        unsafe {
+            let (mut mdev, mut mctx, mut dev, mut ctx) = make_mock_pair();
+            dev.inner = mdev.as_mut() as *mut MockDev as *mut c_void;
+            ctx.dev_wrapper = ptr::addr_of_mut!(dev).cast();
+            ctx.inner = mctx.as_mut() as *mut MockCtx as *mut c_void;
+            let mut ext = Extension { vtbl: ptr::null(), refs: AtomicU32::new(1), iid: CONTEXT, owner: ptr::addr_of_mut!(ctx).cast() };
+            let i16_in = [1u8, 2, 3, 4, 5, 6];
+            assert_eq!(indices(&mut ext, 0, 1, 6, i16_in.as_ptr().cast()), S_OK);
+            assert_eq!(mdev.creates, vec![(64, D3D11_USAGE_DYNAMIC, false)]);
+            assert_eq!(mctx.maps, vec![MAP_WRITE_DISCARD]);
+            assert_eq!(mctx.binds.last().map(|b| (b.1, b.2)), Some((57, 0)));
+            assert_eq!(&mctx.last_bytes[..6], &[2, 1, 4, 3, 6, 5]);
+            let i32_in: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+            assert_eq!(indices(&mut ext, 1, 2, 16, i32_in.as_ptr().cast()), S_OK);
+            assert_eq!(mdev.creates.len(), 1);
+            assert_eq!(mctx.maps, vec![MAP_WRITE_DISCARD, MAP_WRITE_NO_OVERWRITE]);
+            assert_eq!(mctx.binds.last().map(|b| (b.1, b.2)), Some((42, 16)));
+            assert_eq!(&mctx.last_bytes[16..20], &[4, 3, 2, 1]);
+            let wrap_in = [0xAAu8; 40];
+            assert_eq!(indices(&mut ext, 0, 0, 40, wrap_in.as_ptr().cast()), S_OK);
+            assert_eq!(mdev.creates.len(), 1);
+            assert_eq!(mctx.maps, vec![MAP_WRITE_DISCARD, MAP_WRITE_NO_OVERWRITE, MAP_WRITE_DISCARD]);
+            assert_eq!(mctx.binds.last().map(|b| (b.1, b.2)), Some((57, 0)));
+            assert_eq!(&mctx.last_bytes[..40], &wrap_in[..]);
+            drop(ctx);
+            assert_eq!(mdev.drops.load(Ordering::Acquire), 1);
+        }
+    }
+
+    #[test]
+    fn ring_indices_falls_back_on_map_failure_oversize_and_deferred_and_rejects_bad_swap() {
+        unsafe {
+            let (mut mdev, mut mctx, mut dev, mut ctx) = make_mock_pair();
+            dev.inner = mdev.as_mut() as *mut MockDev as *mut c_void;
+            ctx.dev_wrapper = ptr::addr_of_mut!(dev).cast();
+            ctx.inner = mctx.as_mut() as *mut MockCtx as *mut c_void;
+            let mut ext = Extension { vtbl: ptr::null(), refs: AtomicU32::new(1), iid: CONTEXT, owner: ptr::addr_of_mut!(ctx).cast() };
+            let tiny = [1u8, 2];
+            assert_eq!(indices(&mut ext, 0, 4, 2, tiny.as_ptr().cast()), E_INVALIDARG);
+            assert_eq!(indices(&mut ext, 0, 2, 2, tiny.as_ptr().cast()), E_INVALIDARG);
+            assert!(mdev.creates.is_empty() && mctx.maps.is_empty());
+            let big = [0x33u8; 80];
+            assert_eq!(indices(&mut ext, 0, 0, 80, big.as_ptr().cast()), S_OK);
+            assert_eq!(mdev.creates, vec![(80, D3D11_USAGE_IMMUTABLE, true)]);
+            assert_eq!(ctx.trident_ib_ring.lock().unwrap().pos, 0);
+            mctx.fail_map = true;
+            let small = [1u8, 2, 3, 4];
+            assert_eq!(indices(&mut ext, 0, 0, 4, small.as_ptr().cast()), S_OK);
+            assert_eq!(mdev.creates.last(), Some(&(4, D3D11_USAGE_IMMUTABLE, true)));
+            assert_eq!(ctx.trident_ib_ring.lock().unwrap().pos, 0);
+            mctx.fail_map = false;
+            ctx.recorder = Box::into_raw(Box::new(DeferredRecorder::new()));
+            let before_maps = mctx.maps.len();
+            assert_eq!(indices(&mut ext, 1, 0, 4, small.as_ptr().cast()), S_OK);
+            assert_eq!(mctx.maps.len(), before_maps);
+            assert_eq!(mdev.creates.last(), Some(&(4, D3D11_USAGE_IMMUTABLE, true)));
+            let rec = Box::from_raw(ctx.recorder);
+            ctx.recorder = ptr::null_mut();
+            assert!(matches!(rec.cmds.as_slice(), [RecCmd::IASetIndexBuffer { pc_fmt: 42, offset: 0, .. }]));
+            drop(rec);
+            if !ctx.bound_ib.child.is_null() {
+                child_release(ctx.bound_ib.child);
+                ctx.bound_ib.child = ptr::null_mut();
+            }
         }
     }
 }

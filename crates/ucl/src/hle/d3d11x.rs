@@ -3962,6 +3962,7 @@ struct D3D11ContextXV2Obj {
     ce_inline_uavs: [CeInlineUav; 8],      // structured GPU+staging buffers for inline CS UAVs
     ce_uav_seeds: [Vec<u8>; 8],            // pre-dispatch baseline bytes for diff-only UAV readback
     cs_uav_mask: u16,                      // 0x100 | bitmask of currently bound CS u0..u7 (0 = unknown)
+    trident_ib_ring: Mutex<trident::IbRing>,
 }
 
 const STAGE_PC_CB_SLOT: [usize; 6] = [7, 62, 66, 22, 16, 71];
@@ -4495,6 +4496,7 @@ unsafe fn wrap_context_x_mode(inner: *mut c_void, dev_wrapper: *mut c_void, is_d
             ce_inline_uavs: [CeInlineUav::EMPTY; 8],
             ce_uav_seeds: std::array::from_fn(|_| Vec::new()),
             cs_uav_mask: 0,
+            trident_ib_ring: Mutex::new(trident::IbRing::default()),
         })) as *mut c_void
     } else {
         flags[0] = 1; // ABI v1 m_OutOfLineFlags = 1
@@ -15398,6 +15400,7 @@ impl D3D11ContextXV2Obj {
         let mut ctx = std::mem::MaybeUninit::<Self>::zeroed();
         ptr::addr_of_mut!((*ctx.as_mut_ptr()).trident_registers).write(OnceLock::new());
         ptr::addr_of_mut!((*ctx.as_mut_ptr()).index_copy).write(primitives::IndexCopy::default());
+        ptr::addr_of_mut!((*ctx.as_mut_ptr()).trident_ib_ring).write(Mutex::new(trident::IbRing::default()));
         ctx.assume_init()
     }
 }
