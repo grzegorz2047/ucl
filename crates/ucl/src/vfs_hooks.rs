@@ -592,7 +592,7 @@ unsafe extern "system" fn hk_write_file(h: *mut c_void, buf: *const c_void, n: u
     type F = unsafe extern "system" fn(*mut c_void, *const c_void, u32, *mut u32, *mut c_void) -> i32;
     let orig = orig!(O_WRITE_FILE as F);
     if !buf.is_null() {
-        crate::hle::kernelx::lazy::ensure(buf as usize, n as usize);
+        crate::hle::kernelx::lazy::ensure_read(buf as usize, n as usize);
     }
     orig(h, buf, n, written, ov)
 }
@@ -601,7 +601,7 @@ unsafe extern "system" fn hk_write_file_ex(h: *mut c_void, buf: *const c_void, n
     type F = unsafe extern "system" fn(*mut c_void, *const c_void, u32, *mut c_void, *const c_void) -> i32;
     let orig = orig!(O_WRITE_FILE_EX as F);
     if !buf.is_null() {
-        crate::hle::kernelx::lazy::ensure(buf as usize, n as usize);
+        crate::hle::kernelx::lazy::ensure_read(buf as usize, n as usize);
     }
     orig(h, buf, n, ov, done)
 }
@@ -610,7 +610,7 @@ unsafe extern "system" fn hk_write_file_ex(h: *mut c_void, buf: *const c_void, n
 /// fill (a null one ends the array). Reads each entry through `ReadProcessMemory` so an
 /// invalid or unreadable segment pointer never faults here and is left for the kernel API to
 /// reject with its normal error.
-unsafe fn ensure_segments(segs: *const u64, n: u32) {
+unsafe fn ensure_segments(segs: *const u64, n: u32, is_write: bool) {
     const SYSTEM_PAGE: usize = 0x1000;
     if segs.is_null() || n == 0 {
         return;
@@ -621,7 +621,7 @@ unsafe fn ensure_segments(segs: *const u64, n: u32) {
         let Some(addr) = base.checked_add(i * std::mem::size_of::<u64>()) else {
             return;
         };
-        crate::hle::kernelx::lazy::ensure(addr, std::mem::size_of::<u64>());
+        crate::hle::kernelx::lazy::ensure_read(addr, std::mem::size_of::<u64>());
         let mut entry: u64 = 0;
         let mut read: usize = 0;
         let ok = windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory(
@@ -638,21 +638,25 @@ unsafe fn ensure_segments(segs: *const u64, n: u32) {
         if p == 0 {
             break;
         }
-        crate::hle::kernelx::lazy::ensure(p, SYSTEM_PAGE);
+        if is_write {
+            crate::hle::kernelx::lazy::ensure(p, SYSTEM_PAGE);
+        } else {
+            crate::hle::kernelx::lazy::ensure_read(p, SYSTEM_PAGE);
+        }
     }
 }
 
 unsafe extern "system" fn hk_read_file_scatter(h: *mut c_void, segs: *const u64, n: u32, rsv: *mut u32, ov: *mut c_void) -> i32 {
     type F = unsafe extern "system" fn(*mut c_void, *const u64, u32, *mut u32, *mut c_void) -> i32;
     let orig = orig!(O_READ_FILE_SCATTER as F);
-    ensure_segments(segs, n);
+    ensure_segments(segs, n, true);
     orig(h, segs, n, rsv, ov)
 }
 
 unsafe extern "system" fn hk_write_file_gather(h: *mut c_void, segs: *const u64, n: u32, rsv: *mut u32, ov: *mut c_void) -> i32 {
     type F = unsafe extern "system" fn(*mut c_void, *const u64, u32, *mut u32, *mut c_void) -> i32;
     let orig = orig!(O_WRITE_FILE_GATHER as F);
-    ensure_segments(segs, n);
+    ensure_segments(segs, n, false);
     orig(h, segs, n, rsv, ov)
 }
 

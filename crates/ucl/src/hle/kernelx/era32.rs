@@ -513,10 +513,12 @@ pub(super) unsafe fn map_title(addr: usize, n: usize, p: u32, arr: *mut usize) -
         let len = n * PHYS_PAGE;
         let region = space.region(addr, len).ok_or(INVALID)?;
         MAP_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+        crate::hle::d3d11x::tex_watch::unprotect_all();
         region.unmap(addr, addr + len)?;
         return Ok(addr as _);
     }
     MAP_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+    crate::hle::d3d11x::tex_watch::unprotect_all();
     let result = space.map(addr, std::slice::from_raw_parts(arr, n), PHYS_PAGE, p);
     if let Err(err) = result {
         crate::xlog_warn!("ERA: cannot map {n} title pages at {addr:#x} (Win32 {err})");
@@ -535,6 +537,7 @@ pub(crate) unsafe extern "system" fn NtMapUserPhysicalPages(
     }
     let mut g = space.lock().unwrap();
     MAP_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+    crate::hle::d3d11x::tex_watch::unprotect_all();
     let result = g.map_ex(*addr, std::slice::from_raw_parts(arr, n), SMALL, sanitize_protect(p), true);
     match result {
         Ok(base) => { *addr = base; 0 }
@@ -563,6 +566,7 @@ pub(super) unsafe fn release(addr: usize, size: usize) -> Option<BOOL> {
         return Some(boolean(Err(fnd::ERROR_INVALID_ADDRESS)));
     }
     MAP_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+    crate::hle::d3d11x::tex_watch::unprotect_all();
     space.regions.remove(&addr);
     Some(1)
 }
@@ -571,6 +575,7 @@ pub(super) unsafe fn decommit(addr: usize, len: usize) -> Option<BOOL> {
     let mut space = SPACE.get()?.lock().unwrap();
     let region = space.region(addr, len)?;
     MAP_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+    crate::hle::d3d11x::tex_watch::unprotect_all();
     Some(boolean(region.unmap(addr, addr + len)))
 }
 
@@ -578,6 +583,7 @@ pub(super) unsafe fn protect(addr: usize, len: usize, p: u32, old: *mut u32) -> 
     let mut space = SPACE.get()?.lock().unwrap();
     let region = space.region(addr, len)?;
     MAP_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+    crate::hle::d3d11x::tex_watch::unprotect_all();
     Some(boolean(region.protect(addr, addr + len, p, old)))
 }
 

@@ -1186,6 +1186,7 @@ pub unsafe extern "system" fn VirtualProtectEx(proc_: HANDLE, addr: *const c_voi
     let protection = sanitize_protect(p);
     let own = own_process(proc_);
     if own && !addr.is_null() && size > 0 {
+        crate::hle::d3d11x::tex_watch::before_kernel_write(addr as usize, size);
         wait_pending_vm_range(addr as usize, size);
     }
     if own {
@@ -1289,6 +1290,7 @@ pub unsafe extern "system" fn VirtualQuery(address: *const c_void, mbi: *mut mem
     let n = mem::VirtualQuery(address, mbi, len);
     show_lazy_sparse(mbi, n);
     show_mapped_image(mbi, n);
+    crate::hle::d3d11x::tex_watch::show_watched_protect(address as usize, mbi, n);
     n
 }
 
@@ -1303,6 +1305,7 @@ pub unsafe extern "system" fn VirtualQueryEx(process: HANDLE, address: *const c_
         let n = mem::VirtualQueryEx(process, address, mbi, len);
         show_lazy_sparse(mbi, n);
         show_mapped_image(mbi, n);
+        crate::hle::d3d11x::tex_watch::show_watched_protect(address as usize, mbi, n);
         return n;
     }
     mem::VirtualQueryEx(process, address, mbi, len)
@@ -1350,6 +1353,7 @@ pub unsafe extern "system" fn XMemVirtualQuery(process: HANDLE, address: *const 
     if is_current_process(process) {
         show_lazy_sparse(mbi, n);
         show_mapped_image(mbi, n);
+        crate::hle::d3d11x::tex_watch::show_watched_protect(address as usize, mbi, n);
     }
     const READABLE: u32 = mem::PAGE_READONLY
         | mem::PAGE_READWRITE

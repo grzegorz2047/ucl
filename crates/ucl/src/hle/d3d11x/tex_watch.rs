@@ -1,0 +1,454 @@
+//! Alias-aware `PAGE_READONLY` + VEH write-tracking for raw guest textures and buffers.
+//!
+//! Isolated writes incur no cooldown; repeated writes within `HOT_WINDOW_FRAMES` trigger a
+//! graduated cooldown. Ranges with up to `MAX_HOT_PARTIAL` cooling or pending-IO pages still
+//! watch calm pages and hash the rest. System-call writes record their range for `IO_DEADLINE`
+//! so overlapped reads cannot land undetected; a read slower than `IO_DEADLINE` is not covered.
+//! Set `UCL_TEX_WATCH=0` to disable.
+use crate::hle::kernelx::era32;
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, Once, OnceLock};
+use std::time::{Duration, Instant};
+use windows_sys::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION;
+use windows_sys::Win32::System::Diagnostics::Debug::{AddVectoredExceptionHandler, EXCEPTION_POINTERS};
+use windows_sys::Win32::System::Memory::{
+    VirtualProtect, VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_READONLY, PAGE_READWRITE,
+};
+
+const PAGE: usize = 4096;
+const HOT_WINDOW_FRAMES: u64 = 16;
+const HOT_CAP: usize = 4096;
+const MAX_HOT_PARTIAL: usize = 4;
+const IO_DEADLINE: Duration = Duration::from_secs(2);
+const IO_CAP: usize = 256;
+
+#[derive(Default)]
+struct WatchState {
+    by_va: HashMap<usize, (usize, usize)>,
+    by_bk: HashMap<(usize, usize), Vec<usize>>,
+    gen_map: HashMap<(usize, usize), u64>,
+    write_hist: HashMap<(usize, usize), (u64, u32)>,
+    hot_until: HashMap<(usize, usize), u64>,
+    sys_writes: Vec<(usize, usize, Instant)>,
+    sys_full_until: Option<Instant>,
+}
+
+pub(super) struct WatchToken {
+    map_epoch: u64,
+    watch_epoch: u64,
+    pages: Vec<((usize, usize), u64)>,
+    hot: Vec<(usize, usize, u64)>,
+}
+
+static STATE: Mutex<Option<WatchState>> = Mutex::new(None);
+static WATCHED_COUNT: AtomicUsize = AtomicUsize::new(0);
+static WATCH_EPOCH: AtomicU64 = AtomicU64::new(1);
+static FRAME_TICK: AtomicU64 = AtomicU64::new(0);
+static VEH_ONCE: Once = Once::new();
+
+pub(super) fn enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("UCL_TEX_WATCH").ok().as_deref() != Some("0"))
+}
+
+fn with_state<R>(f: impl FnOnce(&mut WatchState) -> R) -> R {
+    let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    f(g.get_or_insert_with(WatchState::default))
+}
+
+fn restore(aliases: &[usize]) {
+    let mut old = 0u32;
+    for &a in aliases {
+        unsafe { VirtualProtect(a as *const c_void, PAGE, PAGE_READWRITE, &mut old); }
+    }
+}
+
+fn prune_io(st: &mut WatchState, now: Instant) {
+    st.sys_writes.retain(|&(_, _, until)| until > now);
+    if st.sys_full_until.is_some_and(|u| u <= now) { st.sys_full_until = None; }
+}
+
+fn record_write(st: &mut WatchState, bk: (usize, usize)) {
+    let g = st.gen_map.entry(bk).or_insert(0);
+    *g = g.wrapping_add(1);
+    let now = FRAME_TICK.load(Ordering::Relaxed);
+    if st.write_hist.len() >= HOT_CAP {
+        st.write_hist.retain(|_, &mut (last, _)| now.saturating_sub(last) <= HOT_WINDOW_FRAMES);
+        if st.write_hist.len() >= HOT_CAP { st.write_hist.clear(); }
+    }
+    let e = st.write_hist.entry(bk).or_insert((now, 0));
+    e.1 = if now.saturating_sub(e.0) <= HOT_WINDOW_FRAMES { e.1.saturating_add(1) } else { 1 };
+    e.0 = now;
+    if e.1 >= 3 {
+        if st.hot_until.len() >= HOT_CAP {
+            st.hot_until.retain(|_, &mut until| until > now);
+            if st.hot_until.len() >= HOT_CAP { st.hot_until.clear(); }
+        }
+        st.hot_until.insert(bk, now + match e.1 { 3 => 4, 4 => 16, _ => 60 });
+    }
+}
+
+fn unwatch_range_in(st: &mut WatchState, lo: usize, hi: usize) {
+    let mut p = lo;
+    while p < hi {
+        let removed = st.by_va.get(&p).copied().and_then(|bk| {
+            let v = st.by_bk.remove(&bk);
+            if v.is_some() { record_write(st, bk); }
+            v
+        });
+        if let Some(aliases) = removed {
+            restore(&aliases);
+            for a in aliases { st.by_va.remove(&a); }
+        }
+        let Some(n) = p.checked_add(PAGE) else { break };
+        p = n;
+    }
+    WATCHED_COUNT.store(st.by_bk.len(), Ordering::Release);
+}
+
+fn is_writable(page: usize) -> bool {
+    unsafe {
+        let mut m: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+        VirtualQuery(page as *const c_void, &mut m, std::mem::size_of_val(&m)) != 0
+            && m.State == MEM_COMMIT
+            && matches!(m.Protect, 0x04 | 0x40)
+    }
+}
+
+unsafe extern "system" fn veh(info: *mut EXCEPTION_POINTERS) -> i32 {
+    let r = &*(*info).ExceptionRecord;
+    if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION || r.NumberParameters < 2 || r.ExceptionInformation[0] != 1 {
+        return 0;
+    }
+    let fp = (r.ExceptionInformation[1] as usize) & !(PAGE - 1);
+    let found = with_state(|st| {
+        let bk = *st.by_va.get(&fp)?;
+        let aliases = st.by_bk.remove(&bk)?;
+        // Restore while STATE is held to avoid a race where page is neither watched nor RW.
+        restore(&aliases);
+        for a in aliases { st.by_va.remove(&a); }
+        WATCHED_COUNT.store(st.by_bk.len(), Ordering::Release);
+        record_write(st, bk);
+        Some(())
+    });
+    if found.is_none() && !is_writable(fp) { return 0; }
+    -1
+}
+
+fn ensure_veh() {
+    // Priority 0: run after `lazy.rs` (priority 1) so lazy pages commit normally.
+    VEH_ONCE.call_once(|| unsafe { AddVectoredExceptionHandler(0, Some(veh)); });
+}
+
+/// Restores `PAGE_READWRITE` on every watched alias and invalidates all tokens. Always locks `STATE`.
+pub(crate) fn unprotect_all() {
+    with_state(|st| {
+        if st.by_bk.is_empty() { return; }
+        for (_, aliases) in st.by_bk.drain() { restore(&aliases); }
+        st.by_va.clear();
+        WATCHED_COUNT.store(0, Ordering::Release);
+        WATCH_EPOCH.fetch_add(1, Ordering::Release);
+    });
+}
+
+/// Unprotects any watched page intersecting `[addr, addr + len)` before a synchronous host write.
+pub(crate) fn before_kernel_write(addr: usize, len: usize) {
+    if len == 0 || WATCHED_COUNT.load(Ordering::Acquire) == 0 { return; }
+    let Some(end) = addr.checked_add(len) else { unprotect_all(); return; };
+    with_state(|st| unwatch_range_in(st, addr & !(PAGE - 1), end.next_multiple_of(PAGE)));
+}
+
+fn before_syscall_write_at(addr: usize, len: usize, now: Instant) {
+    if len == 0 { return; }
+    let Some(end) = addr.checked_add(len) else { unprotect_all(); return; };
+    let (mut lo, mut hi, mut until) = (addr & !(PAGE - 1), end.next_multiple_of(PAGE), now + IO_DEADLINE);
+    with_state(|st| {
+        prune_io(st, now);
+        unwatch_range_in(st, lo, hi);
+        st.sys_writes.retain(|&(a, b, u)| {
+            if a <= hi && lo <= b {
+                lo = lo.min(a);
+                hi = hi.max(b);
+                until = until.max(u);
+                false
+            } else {
+                true
+            }
+        });
+        if st.sys_writes.len() >= IO_CAP {
+            st.sys_full_until = Some(st.sys_full_until.map_or(until, |f| f.max(until)));
+        } else {
+            st.sys_writes.push((lo, hi, until));
+        }
+    });
+}
+
+/// Records an upcoming system-call write (possibly asynchronous) and unwatches intersecting pages.
+pub(crate) fn before_syscall_write(addr: usize, len: usize) {
+    before_syscall_write_at(addr, len, Instant::now());
+}
+
+/// Reports `PAGE_READWRITE` to guest queries for pages that are `PAGE_READONLY` only because we watch them.
+pub(crate) unsafe fn show_watched_protect(addr: usize, mbi: *mut MEMORY_BASIC_INFORMATION, n: usize) {
+    if WATCHED_COUNT.load(Ordering::Acquire) == 0 || mbi.is_null() || n < std::mem::size_of::<MEMORY_BASIC_INFORMATION>() {
+        return;
+    }
+    let (m, q) = (&mut *mbi, addr & !(PAGE - 1));
+    if m.State == MEM_COMMIT && m.Protect == PAGE_READONLY && with_state(|st| st.by_va.contains_key(&q)) {
+        m.Protect = PAGE_READWRITE;
+    }
+}
+
+fn arm_pages_at(
+    va: usize,
+    len: usize,
+    me: u64,
+    info: Vec<((usize, usize), Vec<usize>)>,
+    hash_fn: fn(&[u8]) -> u64,
+    now: Instant,
+) -> Option<WatchToken> {
+    let end = va.checked_add(len)?;
+    let (p_lo, p_hi) = (va & !(PAGE - 1), end.next_multiple_of(PAGE));
+    ensure_veh();
+    let cur = FRAME_TICK.load(Ordering::Relaxed);
+    with_state(|st| {
+        if era32::map_epoch() != me { return None; }
+        prune_io(st, now);
+        if st.sys_full_until.is_some() { return None; }
+        // Publish non-zero before the first VirtualProtect; always reconcile on every exit path.
+        WATCHED_COUNT.store(st.by_bk.len() + 1, Ordering::Release);
+        let result = (|| {
+            let (mut pages, mut hot) = (Vec::with_capacity(info.len()), Vec::new());
+            for (bk, aliases) in info {
+                let in_io = aliases.iter().any(|&a| st.sys_writes.iter().any(|&(lo, hi, _)| a < hi && lo < a + PAGE));
+                if in_io || st.hot_until.get(&bk).is_some_and(|&until| until > cur) {
+                    if hot.len() >= MAX_HOT_PARTIAL { return None; }
+                    let &pv = aliases.iter().find(|&&a| a >= p_lo && a < p_hi)?;
+                    let (s_lo, s_hi) = (pv.max(va), (pv + PAGE).min(end));
+                    let h = unsafe { hash_fn(std::slice::from_raw_parts(s_lo as *const u8, s_hi - s_lo)) };
+                    hot.push((s_lo, s_hi - s_lo, h));
+                    continue;
+                }
+                if !st.by_bk.contains_key(&bk) {
+                    let (mut changed, mut ok) = (Vec::with_capacity(aliases.len()), true);
+                    for &a in &aliases {
+                        let mut old = 0u32;
+                        if unsafe { VirtualProtect(a as *const c_void, PAGE, PAGE_READONLY, &mut old) } == 0 {
+                            ok = false;
+                            break;
+                        }
+                        if old != PAGE_READWRITE && old != PAGE_READONLY {
+                            let mut ign = 0u32;
+                            unsafe { VirtualProtect(a as *const c_void, PAGE, old, &mut ign); }
+                            ok = false;
+                            break;
+                        }
+                        if old == PAGE_READWRITE { changed.push((a, old)); }
+                    }
+                    if !ok {
+                        let mut ign = 0u32;
+                        for (a, old) in changed { unsafe { VirtualProtect(a as *const c_void, PAGE, old, &mut ign); } }
+                        return None;
+                    }
+                    let rw: Vec<usize> = changed.into_iter().map(|(a, _)| a).collect();
+                    for &a in &rw { st.by_va.insert(a, bk); }
+                    st.by_bk.insert(bk, rw);
+                }
+                pages.push((bk, *st.gen_map.get(&bk).unwrap_or(&0)));
+            }
+            (!pages.is_empty()).then(|| WatchToken {
+                map_epoch: me,
+                watch_epoch: WATCH_EPOCH.load(Ordering::Acquire),
+                pages,
+                hot,
+            })
+        })();
+        WATCHED_COUNT.store(st.by_bk.len(), Ordering::Release);
+        result
+    })
+}
+
+/// Arms `PAGE_READONLY` across every known era32 alias of `[va, va + len)`.
+pub(super) fn arm_range(va: usize, len: usize, hash_fn: fn(&[u8]) -> u64) -> Option<WatchToken> {
+    if !enabled() || len == 0 { return None; }
+    let me = era32::map_epoch();
+    let info = era32::aliases_of_range(va, len)?;
+    if info.is_empty() { return None; }
+    let tok = arm_pages_at(va, len, me, info, hash_fn, Instant::now())?;
+    (era32::map_epoch() == me).then_some(tok)
+}
+
+/// True only if all calm pages stayed armed and unmodified and all cooling/IO slices kept their hash.
+pub(super) fn is_clean(tok: &WatchToken, hash_fn: fn(&[u8]) -> u64) -> bool {
+    if era32::map_epoch() != tok.map_epoch || WATCH_EPOCH.load(Ordering::Acquire) != tok.watch_epoch {
+        return false;
+    }
+    let ok = with_state(|st| {
+        tok.pages.iter().all(|&(bk, g)| st.by_bk.contains_key(&bk) && *st.gen_map.get(&bk).unwrap_or(&0) == g)
+    });
+    ok && tok.hot.iter().all(|&(va, len, exp)| unsafe {
+        hash_fn(std::slice::from_raw_parts(va as *const u8, len)) == exp
+    })
+}
+
+pub(super) fn on_frame() {
+    FRAME_TICK.fetch_add(1, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_RELEASE, MEM_RESERVE};
+
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn th(b: &[u8]) -> u64 {
+        b.iter().fold(0u64, |h, &x| h.wrapping_mul(131).wrapping_add(x as u64))
+    }
+
+    unsafe fn raw_prot(p: usize) -> u32 {
+        let mut m: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+        assert_ne!(VirtualQuery(p as *const c_void, &mut m, std::mem::size_of_val(&m)), 0);
+        m.Protect
+    }
+
+    unsafe fn alloc(n: usize) -> usize {
+        let p = VirtualAlloc(std::ptr::null(), n * PAGE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as usize;
+        assert_ne!(p, 0);
+        p
+    }
+
+    fn reset() {
+        unprotect_all();
+        FRAME_TICK.store(100, Ordering::Relaxed);
+        with_state(|st| {
+            st.write_hist.clear();
+            st.hot_until.clear();
+            st.gen_map.clear();
+            st.sys_writes.clear();
+            st.sys_full_until = None;
+        });
+    }
+
+    #[test]
+    fn write_fault_restores_rw_aliases_and_keeps_readonly_alias() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+        unsafe {
+            let b = alloc(3);
+            let (a0, a1, ro, mut old) = (b, b + PAGE, b + 2 * PAGE, 0u32);
+            assert_ne!(VirtualProtect(ro as *const c_void, PAGE, PAGE_READONLY, &mut old), 0);
+            let tok = arm_pages_at(a0, PAGE, era32::map_epoch(), vec![((900, 0), vec![a0, a1, ro])], th, Instant::now()).unwrap();
+            assert_eq!((raw_prot(a0), raw_prot(a1), raw_prot(ro)), (PAGE_READONLY, PAGE_READONLY, PAGE_READONLY));
+            (a0 as *mut u8).write_volatile(0x42);
+            assert_eq!((a0 as *const u8).read_volatile(), 0x42);
+            assert_eq!((raw_prot(a0), raw_prot(a1), raw_prot(ro)), (PAGE_READWRITE, PAGE_READWRITE, PAGE_READONLY));
+            assert!(!is_clean(&tok, th));
+            assert_ne!(VirtualFree(b as *mut c_void, 0, MEM_RELEASE), 0);
+        }
+    }
+
+    #[test]
+    fn isolated_write_skips_cooldown_and_hot_page_allows_partial_watch() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+        unsafe {
+            let b = alloc(2);
+            let (p0, p1, me, now) = (b, b + PAGE, era32::map_epoch(), Instant::now());
+            for v in [1u8, 2, 3] {
+                let t = arm_pages_at(p0, PAGE, me, vec![((901, 0), vec![p0])], th, now).unwrap();
+                (p0 as *mut u8).write_volatile(v);
+                assert!(!is_clean(&t, th));
+            }
+            assert!(arm_pages_at(p0, PAGE, me, vec![((901, 0), vec![p0])], th, now).is_none());
+            let tp = arm_pages_at(p0, 2 * PAGE, me, vec![((901, 0), vec![p0]), ((901, PAGE), vec![p1])], th, now).unwrap();
+            assert_eq!((raw_prot(p0), raw_prot(p1)), (PAGE_READWRITE, PAGE_READONLY));
+            assert!(is_clean(&tp, th));
+            (p0 as *mut u8).write_volatile(9);
+            assert!(!is_clean(&tp, th));
+            unprotect_all();
+            assert_ne!(VirtualFree(b as *mut c_void, 0, MEM_RELEASE), 0);
+        }
+    }
+
+    #[test]
+    fn virtual_query_and_xmem_query_see_original_protection_on_watched_page() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+        unsafe {
+            let b = alloc(2);
+            let (w, ro, mut old) = (b, b + PAGE, 0u32);
+            assert_ne!(VirtualProtect(ro as *const c_void, PAGE, PAGE_READONLY, &mut old), 0);
+            let _t = arm_pages_at(w, PAGE, era32::map_epoch(), vec![((902, 0), vec![w])], th, Instant::now()).unwrap();
+            assert_eq!((raw_prot(w), raw_prot(ro)), (PAGE_READONLY, PAGE_READONLY));
+            let (mut m, mut xm): (MEMORY_BASIC_INFORMATION, [usize; 8]) = (std::mem::zeroed(), [0; 8]);
+            let sz = std::mem::size_of_val(&m);
+            let me = windows_sys::Win32::System::Threading::GetCurrentProcess();
+            assert_ne!(crate::hle::kernelx::VirtualQuery(w as *const c_void, &mut m, sz), 0);
+            assert_eq!(m.Protect, PAGE_READWRITE);
+            assert_ne!(crate::hle::kernelx::VirtualQueryEx(me, w as *const c_void, &mut m, sz), 0);
+            assert_eq!(m.Protect, PAGE_READWRITE);
+            assert_ne!(crate::hle::kernelx::XMemVirtualQuery(me, w as *const c_void, xm.as_mut_ptr().cast()), 0);
+            assert_eq!((*(xm.as_ptr() as *const MEMORY_BASIC_INFORMATION)).Protect, PAGE_READWRITE);
+            assert_ne!(crate::hle::kernelx::VirtualQuery(ro as *const c_void, &mut m, sz), 0);
+            assert_eq!(m.Protect, PAGE_READONLY);
+            unprotect_all();
+            assert_ne!(VirtualFree(b as *mut c_void, 0, MEM_RELEASE), 0);
+        }
+    }
+
+    #[test]
+    fn read_file_into_watched_page_succeeds_and_invalidates_token() {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::Storage::FileSystem::{CreateFileW, ReadFile, FILE_GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING};
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+        unsafe {
+            let path = std::env::temp_dir().join(format!("ucl_tex_watch_rf_{}.bin", std::process::id()));
+            let payload = b"watched-readfile-ok";
+            std::fs::write(&path, payload).unwrap();
+            let wide: Vec<u16> = path.to_string_lossy().encode_utf16().chain([0]).collect();
+            let h = CreateFileW(wide.as_ptr(), FILE_GENERIC_READ, FILE_SHARE_READ, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut());
+            assert_ne!(h, INVALID_HANDLE_VALUE);
+            let buf = alloc(1);
+            let tok = arm_pages_at(buf, PAGE, era32::map_epoch(), vec![((903, 0), vec![buf])], th, Instant::now()).unwrap();
+            assert_eq!(raw_prot(buf), PAGE_READONLY);
+            crate::hle::kernelx::lazy::ensure(buf, payload.len());
+            let mut got = 0u32;
+            let ok = ReadFile(h, buf as *mut u8, payload.len() as u32, &mut got, std::ptr::null_mut());
+            CloseHandle(h);
+            let _ = std::fs::remove_file(&path);
+            assert_ne!(ok, 0);
+            assert_eq!(got as usize, payload.len());
+            assert_eq!(std::slice::from_raw_parts(buf as *const u8, payload.len()), payload);
+            assert!(!is_clean(&tok, th));
+            assert_ne!(VirtualFree(buf as *mut c_void, 0, MEM_RELEASE), 0);
+        }
+    }
+
+    #[test]
+    fn syscall_write_blocks_arm_via_alias_until_deadline_and_catches_completion() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+        unsafe {
+            let b = alloc(3);
+            let (a0, a1, p1, me, t0) = (b, b + PAGE, b + 2 * PAGE, era32::map_epoch(), Instant::now());
+            // Recorded when WATCHED_COUNT == 0.
+            before_syscall_write_at(a1, 64, t0);
+            assert!(arm_pages_at(a0, PAGE, me, vec![((904, 0), vec![a0, a1])], th, t0).is_none());
+            let tp = arm_pages_at(a1, 2 * PAGE, me, vec![((904, 0), vec![a0, a1]), ((904, PAGE), vec![p1])], th, t0).unwrap();
+            assert_eq!((raw_prot(a0), raw_prot(a1), raw_prot(p1)), (PAGE_READWRITE, PAGE_READWRITE, PAGE_READONLY));
+            assert!(is_clean(&tp, th));
+            (a1 as *mut u8).write_volatile(0x77);
+            assert!(!is_clean(&tp, th));
+            unprotect_all();
+            let ok = arm_pages_at(a0, PAGE, me, vec![((904, 0), vec![a0, a1])], th, t0 + IO_DEADLINE + Duration::from_secs(1)).unwrap();
+            assert_eq!((raw_prot(a0), raw_prot(a1)), (PAGE_READONLY, PAGE_READONLY));
+            assert!(is_clean(&ok, th));
+            unprotect_all();
+            assert_ne!(VirtualFree(b as *mut c_void, 0, MEM_RELEASE), 0);
+        }
+    }
+}

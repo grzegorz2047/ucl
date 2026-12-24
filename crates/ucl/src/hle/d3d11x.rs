@@ -23,6 +23,7 @@ mod placement_cache;
 mod primitives;
 mod queries;
 mod slot_diag;
+pub(crate) mod tex_watch;
 mod trident;
 
 use std::ffi::c_void;
@@ -731,6 +732,7 @@ unsafe fn readable_cpu_prefix(p: *const c_void, need: usize) -> usize {
 }
 
 unsafe fn writable_cpu_prefix(p: *const c_void, need: usize) -> usize {
+    tex_watch::before_kernel_write(p as usize, need);
     if resident_pages(p, need, 0x04 | 0x40) { need } else { writable_cpu_bytes(p) }
 }
 
@@ -1906,6 +1908,7 @@ unsafe fn maybe_dump_proxy_bmp(sc_wrapper: *mut c_void, frame_idx: u32) {
 }
 
 unsafe extern "system" fn sc_present(this: *mut c_void, sync: u32, flags: u32) -> HRESULT {
+    tex_watch::on_frame();
     crate::hle::era_winrt::pump_era_messages();
     let obj = &*(this as *mut DxgiSwapChain1Obj);
     static N: AtomicU32 = AtomicU32::new(0);
@@ -2077,6 +2080,7 @@ unsafe extern "system" fn sc_get_desc1(this: *mut c_void, desc: *mut c_void) -> 
     hr
 }
 unsafe extern "system" fn sc_present1(this: *mut c_void, sync: u32, flags: u32, params: *const c_void) -> HRESULT {
+    tex_watch::on_frame();
     crate::hle::era_winrt::pump_era_messages();
     static N: AtomicU32 = AtomicU32::new(0);
     let c = N.fetch_add(1, Ordering::Relaxed);
@@ -15009,6 +15013,7 @@ pub unsafe extern "system" fn DXGIXPresentArray(
     pp_swap_chains: *const *mut c_void,
     p_present_params: *const c_void,
 ) -> HRESULT {
+    tex_watch::on_frame();
     crate::hle::era_winrt::pump_era_messages();
     if pp_swap_chains.is_null() || num_swap_chains == 0 {
         return S_OK;
