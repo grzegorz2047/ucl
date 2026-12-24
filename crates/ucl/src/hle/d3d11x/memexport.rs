@@ -1762,4 +1762,21 @@ mod tests {
             detach(this);
         }
     }
+
+    #[test]
+    fn gpu_buf_swap_rejects_invalid_and_unaligned_requests() {
+        unsafe {
+            let fake = 0x1000usize as *mut c_void;
+            assert!(!gpu_buf_swap::copy_swapped(fake, fake, fake, 0, fake, 0, 2));
+            assert!(!gpu_buf_swap::copy_swapped(fake, fake, fake, 0, fake, 6, 2));
+            assert!(!gpu_buf_swap::copy_swapped(fake, fake, fake, 2, fake, 8, 2));
+            assert!(!gpu_buf_swap::copy_swapped(fake, fake, fake, 0, fake, 8, 0));
+            assert!(!gpu_buf_swap::copy_swapped(fake, fake, fake, 0, fake, 8, 4));
+            assert!(!gpu_buf_swap::copy_swapped(fake, fake, fake, 0, fake, 67_107_844, 2));
+            assert!(!gpu_buf_swap::copy_swapped(fake, fake, fake, 0, fake, 0x8000_0004, 2));
+            assert!(!gpu_buf_swap::copy_swapped(fake, fake, fake, u32::MAX - 3, fake, 8, 2));
+            assert!(!gpu_buf_swap::copy_swapped(ptr::null_mut(), fake, fake, 0, fake, 8, 2));
+            assert!(!gpu_buf_swap::copy_swapped(fake, ptr::null_mut(), fake, 0, fake, 8, 2));
+        }
+    }
 }
