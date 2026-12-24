@@ -1,16 +1,40 @@
 {
   "schema_version": 1,
   "repo": "grzegorz2047/ucl",
-  "generated_at": "2026-12-24T12:37:05Z",
+  "generated_at": "2026-12-24T12:39:29Z",
   "counts": {
     "total_open_scanned": 2,
-    "gate_passing_candidates": 1,
-    "needing_tests": 1,
+    "gate_passing_candidates": 2,
+    "needing_tests": 2,
     "ready_to_merge": 0,
     "llm_cached": 0,
     "llm_calls_this_run": 0
   },
   "items": [
+    {
+      "number": 117,
+      "title": "d3d11x: read shader constants without system calls",
+      "url": "https://github.com/grzegorz2047/ucl/pull/117",
+      "author": "grzegorz2047",
+      "base": "main",
+      "head_sha": "a0640cf71465affd85b3a539ffbbfab360e34638",
+      "updated_at": "2026-12-24T12:18:23Z",
+      "goal": false,
+      "gpu_targets": [],
+      "needs_nvidia": false,
+      "needs_amd": false,
+      "test_tier": 3,
+      "areas": [
+        "area:hle"
+      ],
+      "safe_checks": 0,
+      "not_yet_checks": 0,
+      "checked_by": [],
+      "disagrees": false,
+      "testing_hint": "Tier 3: full suite + smoke.ps1 + world-load/shader verification [hle; any GPU]",
+      "red_flags": [],
+      "triaged_by": "deterministic"
+    },
     {
       "number": 116,
       "title": "d3d11x: write virtual GPU indices to one dynamic buffer",
