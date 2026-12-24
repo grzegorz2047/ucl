@@ -7113,6 +7113,7 @@ unsafe fn get_or_create_raw_gcn_buf_srv(
     struct CachedRawBuf {
         pc_buf: usize,
         pc_srv: usize,
+        byte_width: u32,
         hash: u64,
         uav_gen: u64,
     }
@@ -7185,33 +7186,46 @@ unsafe fn get_or_create_raw_gcn_buf_srv(
             order: VecDeque::new(),
         })
     });
-    {
+    let stale_entry = {
         let mut g = cache.lock().unwrap();
         if let Some(entry) = g.map.get_mut(&key) {
-            let pc_buf = entry.pc_buf as *mut c_void;
-            let pc_srv = entry.pc_srv as *mut c_void;
-            let changed = entry.hash != hash || entry.uav_gen != cur_uav_gen;
-            if changed && ctx_recorder(this).is_none() && !inner.is_null() {
-                entry.hash = hash;
-                entry.uav_gen = cur_uav_gen;
-                drop(g);
-                let mut tmp;
-                let src_ptr = if endian_swap != 0 {
-                    tmp = raw_slice.to_vec();
-                    apply_gcn_endian_swap(&mut tmp, endian_swap);
-                    tmp.as_ptr().cast()
-                } else {
-                    raw_slice.as_ptr().cast()
-                };
-                let update: unsafe extern "system" fn(
-                    *mut c_void, *mut c_void, u32, *const c_void, *const c_void, u32, u32,
-                ) = std::mem::transmute(pc_slot(inner, 48));
-                update(inner, pc_buf, 0, ptr::null(), src_ptr, 0, 0);
-                memexport::source_changed(pc_srv);
+            if entry.byte_width != upload_len as u32 {
+                g.order.retain(|k| k != &key);
+                g.map.remove(&key)
+            } else {
+                let pc_buf = entry.pc_buf as *mut c_void;
+                let pc_srv = entry.pc_srv as *mut c_void;
+                let changed = entry.hash != hash || entry.uav_gen != cur_uav_gen;
+                if changed && ctx_recorder(this).is_none() && !inner.is_null() {
+                    entry.hash = hash;
+                    entry.uav_gen = cur_uav_gen;
+                    drop(g);
+                    let mut tmp;
+                    let src_ptr = if endian_swap != 0 {
+                        tmp = raw_slice.to_vec();
+                        apply_gcn_endian_swap(&mut tmp, endian_swap);
+                        tmp.as_ptr().cast()
+                    } else {
+                        raw_slice.as_ptr().cast()
+                    };
+                    let update: unsafe extern "system" fn(
+                        *mut c_void, *mut c_void, u32, *const c_void, *const c_void, u32, u32,
+                    ) = std::mem::transmute(pc_slot(inner, 48));
+                    update(inner, pc_buf, 0, ptr::null(), src_ptr, 0, 0);
+                    memexport::source_changed(pc_srv);
+                    return pc_srv;
+                }
                 return pc_srv;
             }
-            return pc_srv;
+        } else {
+            None
         }
+    };
+    if let Some(old) = stale_entry {
+        defer_release_pc_srv(old.pc_srv as *mut c_void);
+        let rel: unsafe extern "system" fn(*mut c_void) -> u32 =
+            std::mem::transmute(pc_slot(old.pc_buf as *mut c_void, 2));
+        rel(old.pc_buf as *mut c_void);
     }
     let mut swapped;
     let init_ptr = if endian_swap != 0 {
@@ -7254,25 +7268,29 @@ unsafe fn get_or_create_raw_gcn_buf_srv(
         return ptr::null_mut();
     }
     register_pc_srv(pc_srv);
-    let evicted = {
+    let (replaced, evicted) = {
         let mut g = cache.lock().unwrap();
-        g.map.insert(
+        let replaced = g.map.insert(
             key,
             CachedRawBuf {
                 pc_buf: pc_buf as usize,
                 pc_srv: pc_srv as usize,
+                byte_width: upload_len as u32,
                 hash,
                 uav_gen: cur_uav_gen,
             },
         );
-        g.order.push_back(key);
-        if g.order.len() > 1024 {
+        if replaced.is_none() {
+            g.order.push_back(key);
+        }
+        let evicted = if g.order.len() > 1024 {
             g.order.pop_front().and_then(|old_k| g.map.remove(&old_k))
         } else {
             None
-        }
+        };
+        (replaced, evicted)
     };
-    if let Some(old) = evicted {
+    for old in [replaced, evicted].into_iter().flatten() {
         defer_release_pc_srv(old.pc_srv as *mut c_void);
         let rel: unsafe extern "system" fn(*mut c_void) -> u32 =
             std::mem::transmute(pc_slot(old.pc_buf as *mut c_void, 2));
