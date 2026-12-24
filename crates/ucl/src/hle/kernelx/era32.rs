@@ -141,6 +141,24 @@ pub(crate) fn aliases_of_range(va: usize, len: usize) -> Option<Vec<((usize, usi
     aliases_of_range_in(&space, &mut index, map_epoch(), va, len)
 }
 
+/// True only when `[a, a + len)` and `[b, b + len)` are mapped to the exact same
+/// backing section bytes across every byte in the range.
+pub(crate) fn same_backing(a: usize, b: usize, len: usize) -> bool {
+    if len == 0 {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
+    let Some(space_lock) = SPACE.get() else {
+        return false;
+    };
+    let (Some(a_end), Some(b_end)) = (a.checked_add(len), b.checked_add(len)) else {
+        return false;
+    };
+    space_lock.lock().unwrap().same_backing_in(a, a_end, b, b_end)
+}
+
 struct Section {
     handle: usize,
     pages: usize,
@@ -390,6 +408,28 @@ impl Space {
         let (&start, &(end, ref mapped)) = r.parts.range(..=addr).next_back()?;
         let run = mapped.as_ref()?;
         (addr < end).then_some((run, start, end))
+    }
+
+    fn same_backing_in(&self, a: usize, a_end: usize, b: usize, b_end: usize) -> bool {
+        let len = a_end - a;
+        if b_end - b != len {
+            return false;
+        }
+        let mut off = 0usize;
+        while off < len {
+            let (Some((ra, sa, ea)), Some((rb, sb, eb))) =
+                (self.run_at(a + off), self.run_at(b + off))
+            else {
+                return false;
+            };
+            if !Arc::ptr_eq(&ra.section, &rb.section)
+                || ra.offset + (a + off - sa) != rb.offset + (b + off - sb)
+            {
+                return false;
+            }
+            off += (ea - (a + off)).min(eb - (b + off));
+        }
+        true
     }
 
     unsafe fn map(&mut self, addr: usize, pages: &[usize], unit: usize, p: u32) -> Result<usize> {
@@ -858,6 +898,22 @@ mod tests {
             s.region(y, PHYS_PAGE).unwrap().unmap(y, y + PHYS_PAGE).unwrap();
             let r3 = aliases_of_range_in(&s, &mut idx, 2, x, SMALL).unwrap();
             assert_eq!((idx.0, r3[0].1.as_slice()), (2, [x].as_slice()));
+        }
+    }
+
+    #[test]
+    fn same_backing_checks_section_and_offset() {
+        unsafe {
+            let mut s = Space::default();
+            let first = s.allocate(2).unwrap();
+            let rw = mem::PAGE_READWRITE;
+            let a = s.map(0, &[first, first + 1], PHYS_PAGE, rw).unwrap();
+            let b = s.map(0, &[first, first + 1], PHYS_PAGE, rw).unwrap();
+            let c = s.map(0, &[first + 1, first], PHYS_PAGE, rw).unwrap();
+            assert!(s.same_backing_in(a, a + 2 * PHYS_PAGE, b, b + 2 * PHYS_PAGE));
+            assert!(s.same_backing_in(a + 0x100, a + PHYS_PAGE, b + 0x100, b + PHYS_PAGE));
+            assert!(!s.same_backing_in(a, a + PHYS_PAGE, c, c + PHYS_PAGE));
+            assert!(s.same_backing_in(a, a + PHYS_PAGE, c + PHYS_PAGE, c + 2 * PHYS_PAGE));
         }
     }
 }
