@@ -302,7 +302,8 @@ unsafe fn flush_dirty_inner(
         g.flush_requested = false;
         return;
     }
-    let host_now = Some(OVERWRITTEN.load(Ordering::Acquire));
+    let host_now = [overwritten_epoch(false), overwritten_epoch(true)];
+    let host_ok = |r: &Range| r.host == Some(host_now[usize::from(r.dword)]);
     let inner = g.inner;
     let wanted = |r: &Range| {
         r.dirty
@@ -314,14 +315,14 @@ unsafe fn flush_dirty_inner(
     if !g.ranges.iter().any(wanted) { return; }
     // Copy every dirty range before the first `Map` so one GPU wait covers all of them.
     if !drop_only {
-        for r in g.ranges.iter_mut().filter(|r| r.dirty && r.host == host_now) {
+        for r in g.ranges.iter_mut().filter(|r| r.dirty && host_ok(r)) {
             r.fetch(inner);
         }
     }
     for r in g.ranges.iter_mut() {
         if !wanted(r) { continue; }
         r.dirty = false;
-        if !drop_only && r.host == host_now { r.take(inner); } else { r.host = None; }
+        if !drop_only && host_ok(r) { r.take(inner); } else { r.host = None; }
     }
     g.dirty = g.ranges.iter().filter(|r| r.dirty).count();
     if g.dirty == 0 {
@@ -356,7 +357,7 @@ pub(super) unsafe fn bind(this: *mut c_void, start: u32, num: u32, views: *const
     if views.is_null() || num > 64 { return; }
     let Some(arc) = state_arc(this, true) else { return };
     let tid = cur_tid();
-    let mut changed = false;
+    let mut changed = [false; 2];
     let _no_suspend = enter_no_suspend();
     let meta = {
         let mut g = arc.lock().unwrap_or_else(|e| e.into_inner());
@@ -396,13 +397,15 @@ pub(super) unsafe fn bind(this: *mut c_void, start: u32, num: u32, views: *const
                 VIEWS[usize::from(is_dword)].store(buf as usize, Ordering::Release);
                 let target = if is_dword { &mut g.dword } else { &mut g.byte };
                 *target = Target { va, len: d.ByteWidth as usize, buf: RetainedPc::from_raw(buf) };
-                changed = true;
+                changed[usize::from(is_dword)] = true;
             }
         }
         entry_meta(&g)
     };
     sync_dirty_entry(&arc, meta);
-    if changed { OVERWRITTEN.fetch_add(1, Ordering::Release); }
+    for (i, &c) in changed.iter().enumerate() {
+        if c { OVERWRITTEN[i].fetch_add(1, Ordering::Release); }
+    }
 }
 
 /// Exported ranges with the number of the last write.
@@ -434,9 +437,20 @@ pub(super) fn generation(va: usize, len: usize) -> u64 {
     CE_UAV_READBACK_GEN.load(Ordering::Acquire).wrapping_add(last.unwrap_or(0))
 }
 
+/// Currently bound host export buffers (`[0]` = byte view `u56`, `[1]` = dword view `u60`).
+/// Assumes a single immediate context binds export views; if a second context ever bound
+/// `u56`/`u60`, `VIEWS` tracks only the most recent binding. `detach_inner` clears matching
+/// entries via `compare_exchange`, keeping overwrite/dispatch checks lock-free.
 static VIEWS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
-/// Counts events after which a host view may differ from the remembered data.
-static OVERWRITTEN: AtomicU64 = AtomicU64::new(0);
+/// Per-view counters (`[0]` = byte view `u56`, `[1]` = dword view `u60`) of events after which
+/// that host view may differ from the remembered data. Keeping one counter per view ensures
+/// rebinding or overwriting one view never invalidates dirty ranges belonging to the other view.
+static OVERWRITTEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+#[inline]
+fn overwritten_epoch(dword: bool) -> u64 {
+    OVERWRITTEN[usize::from(dword)].load(Ordering::Acquire)
+}
 
 fn settle_or_drop_for_overwrite(buf_filter: Option<*mut c_void>) {
     if DIRTY_COUNT.load(Ordering::Acquire) == 0 { return; }
@@ -458,15 +472,23 @@ fn settle_or_drop_for_overwrite(buf_filter: Option<*mut c_void>) {
 /// Call it when anything but an export has written a host buffer.
 #[inline]
 pub(super) fn overwritten(pc_buf: *mut c_void) {
-    if !pc_buf.is_null() && VIEWS.iter().any(|v| v.load(Ordering::Acquire) == pc_buf as usize) {
+    if pc_buf.is_null() { return; }
+    let addr = pc_buf as usize;
+    let hit = [
+        VIEWS[0].load(Ordering::Acquire) == addr,
+        VIEWS[1].load(Ordering::Acquire) == addr,
+    ];
+    if hit[0] || hit[1] {
         settle_or_drop_for_overwrite(Some(pc_buf));
-        OVERWRITTEN.fetch_add(1, Ordering::Release);
+        if hit[0] { OVERWRITTEN[0].fetch_add(1, Ordering::Release); }
+        if hit[1] { OVERWRITTEN[1].fetch_add(1, Ordering::Release); }
     }
 }
 
 pub(super) fn overwritten_all() {
     settle_or_drop_for_overwrite(None);
-    OVERWRITTEN.fetch_add(1, Ordering::Release);
+    OVERWRITTEN[0].fetch_add(1, Ordering::Release);
+    OVERWRITTEN[1].fetch_add(1, Ordering::Release);
 }
 
 pub(super) unsafe fn overwritten_view(pc_view: *mut c_void) {
@@ -704,7 +726,7 @@ impl Range {
     unsafe fn settle(&mut self, inner: *mut c_void) {
         if !self.dirty { return; }
         self.dirty = false;
-        if self.host != Some(OVERWRITTEN.load(Ordering::Acquire)) {
+        if self.host != Some(overwritten_epoch(self.dword)) {
             self.host = None;
             return;
         }
@@ -882,6 +904,21 @@ pub(super) unsafe fn diag_draw(this: *mut c_void, inner: *mut c_void, kind: &str
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_VERTEX_REGS: std::cell::RefCell<Option<Vec<[u32; 4]>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[inline]
+unsafe fn current_vertex_registers(inner: *mut c_void) -> Option<Vec<[u32; 4]>> {
+    #[cfg(test)]
+    if let Some(regs) = TEST_VERTEX_REGS.with(|c| c.borrow().clone()) {
+        return Some(regs);
+    }
+    vertex_registers(inner)
+}
+
 /// Makes the export views match guest memory for the coming draw. Returns the exported
 /// ranges as indices.
 pub(super) unsafe fn begin(this: *mut c_void, inner: *mut c_void) -> Vec<usize> {
@@ -904,7 +941,7 @@ pub(super) unsafe fn begin(this: *mut c_void, inner: *mut c_void) -> Vec<usize> 
         meta.0
     };
     if !is_export_shd { return out; }
-    let Some(registers) = vertex_registers(inner) else { return out };
+    let Some(registers) = current_vertex_registers(inner) else { return out };
     let streams: Vec<Stream> = registers.iter().copied().filter_map(Stream::decode).collect();
     for s in streams {
         let (lo, hi) = s.range();
@@ -935,8 +972,8 @@ pub(super) unsafe fn begin(this: *mut c_void, inner: *mut c_void) -> Vec<usize> 
             if N.fetch_add(1, Ordering::Relaxed) < 8 {
                 crate::xlog_warn!("d3d11x: memory export skipped {s:x?} va={va:#x} view={view_len:#x}");
             }
-            // The draw still writes the host view.
-            overwritten_all();
+            // The draw still writes the host view, but only this one.
+            overwritten(buf);
             continue;
         }
         let vas = [va, other_va];
@@ -949,13 +986,14 @@ pub(super) unsafe fn begin(this: *mut c_void, inner: *mut c_void) -> Vec<usize> 
             if target.va != base_va || target.buf.as_ptr() != buf || target.len != view_len {
                 continue;
             }
-            for r in g.ranges.iter_mut() {
-                let same = (r.dword, r.lo, r.data.len()) == (dword, lo, len);
-                if r.dirty && r.overlaps(lo, hi) && !same { r.settle(inner); }
-            }
-            let pos = g.ranges.iter().position(|r| {
+            // The entry for the same range is another one if the other view has moved since.
+            let same = |r: &Range| {
                 (r.dword, r.lo, r.data.len(), r.va, r.buf.as_ptr()) == (dword, lo, len, vas, buf)
-            });
+            };
+            for r in g.ranges.iter_mut() {
+                if r.dirty && r.overlaps(lo, hi) && !same(r) { r.settle(inner); }
+            }
+            let pos = g.ranges.iter().position(same);
             let i = match pos {
                 Some(i) => i,
                 None => {
@@ -987,7 +1025,7 @@ pub(super) unsafe fn begin(this: *mut c_void, inner: *mut c_void) -> Vec<usize> 
                 r.settle(inner);
                 differs = *r.data != *guest;
             }
-            let now = Some(OVERWRITTEN.load(Ordering::Acquire));
+            let now = Some(overwritten_epoch(dword));
             if differs || r.host != now {
                 r.data.copy_from_slice(guest);
                 r.host = now;
@@ -1081,7 +1119,7 @@ pub(super) unsafe fn find_gpu_span(this: *mut c_void, va: usize, len: usize) -> 
         let g = arc.lock().unwrap_or_else(|e| e.into_inner());
         let r = unique_dirty(&g, va, len)?;
         let base = match_base(r)?;
-        if r.host != Some(OVERWRITTEN.load(Ordering::Acquire))
+        if r.host != Some(overwritten_epoch(r.dword))
             || r.buf.as_ptr().is_null()
             || r.range_gen == 0
         {
@@ -1105,7 +1143,7 @@ pub(super) unsafe fn find_gpu_span(this: *mut c_void, va: usize, len: usize) -> 
     if r.va != [va0, va1]
         || r.data.len() != data_len
         || r.range_gen != gen0
-        || r.host != Some(OVERWRITTEN.load(Ordering::Acquire))
+        || r.host != Some(overwritten_epoch(r.dword))
         || r.buf.as_ptr().is_null()
     {
         return None;
@@ -1127,6 +1165,15 @@ pub(super) unsafe fn finish(this: *mut c_void, _inner: *mut c_void, exports: Vec
             if let Some(r) = g.ranges.get_mut(i) {
                 r.range_gen = WRITE_GEN.fetch_add(1, Ordering::Relaxed);
                 r.dirty = true;
+            }
+        }
+        // The draw wrote these bytes of the host view. Another entry for them (the other view was
+        // elsewhere then) has to upload its data again before it is used.
+        for &i in &exports {
+            let Some(r) = g.ranges.get(i) else { continue };
+            let (buf, lo, hi) = (r.buf.as_ptr(), r.lo, r.lo + r.data.len());
+            for (j, o) in g.ranges.iter_mut().enumerate() {
+                if !o.dirty && o.buf.as_ptr() == buf && o.overlaps(lo, hi) && !exports.contains(&j) { o.host = None; }
             }
         }
         g.dirty = g.ranges.iter().filter(|r| r.dirty).count();
@@ -1289,7 +1336,7 @@ mod tests {
         let inner = (&mut ctx as *mut MockCtx).cast();
         // The title reused the first dword, the second one is untouched.
         guest[0..4].copy_from_slice(&[9; 4]);
-        let mut r = mock_range([va, 0], 8, 0, Some(OVERWRITTEN.load(Ordering::Acquire)));
+        let mut r = mock_range([va, 0], 8, 0, Some(overwritten_epoch(false)));
         unsafe {
             r.fetch(inner);
             r.take(inner);
@@ -1308,7 +1355,7 @@ mod tests {
         let mut fvt = *mock_vtbl();
         fvt[14] = fail_map as usize;
         let mut fctx = MockCtx { vtbl: fvt.as_ptr(), gpu: [vec![0; 8], vec![]], stg: [vec![0; 8], vec![]], ops: Vec::new() };
-        let mut rf = mock_range([va, 0], 8, 0, Some(OVERWRITTEN.load(Ordering::Acquire)));
+        let mut rf = mock_range([va, 0], 8, 0, Some(overwritten_epoch(false)));
         unsafe { rf.take((&mut fctx as *mut MockCtx).cast()); }
         assert_eq!(rf.host, None);
     }
@@ -1338,7 +1385,7 @@ mod tests {
             let mut ctx = make_ctx(&mut mock);
             let this: *mut c_void = (&mut *ctx as *mut D3D11ContextXV2Obj).cast();
             let arc = state_arc(this, true).unwrap();
-            let host = Some(OVERWRITTEN.load(Ordering::Acquire));
+            let host = Some(overwritten_epoch(false));
             arc.lock().unwrap().ranges.push(mock_range([guest.as_mut_ptr() as usize, 0], 8, 0, host));
             finish(this, ctx.inner, vec![0], [0; 4]);
             note_fence(this, 10);
@@ -1362,7 +1409,7 @@ mod tests {
             let mut ctx = make_ctx(&mut mock);
             let this: *mut c_void = (&mut *ctx as *mut D3D11ContextXV2Obj).cast();
             let arc = state_arc(this, true).unwrap();
-            let host = Some(OVERWRITTEN.load(Ordering::Acquire));
+            let host = Some(overwritten_epoch(false));
             {
                 let mut g = arc.lock().unwrap();
                 g.ranges.push(mock_range([g0.as_mut_ptr() as usize, 0], 4, 0, host));
@@ -1393,7 +1440,7 @@ mod tests {
             let mut ctx = make_ctx(&mut mock);
             let this: *mut c_void = (&mut *ctx as *mut D3D11ContextXV2Obj).cast();
             let arc = state_arc(this, true).unwrap();
-            let host = Some(OVERWRITTEN.load(Ordering::Acquire));
+            let host = Some(overwritten_epoch(false));
             {
                 let mut g = arc.lock().unwrap();
                 g.ranges.push(mock_range([g0.as_mut_ptr() as usize, 0], 4, 0, host));
@@ -1425,14 +1472,14 @@ mod tests {
             let mut ctx = make_ctx(&mut mock);
             let this: *mut c_void = (&mut *ctx as *mut D3D11ContextXV2Obj).cast();
             let arc = state_arc(this, true).unwrap();
-            let host = Some(OVERWRITTEN.load(Ordering::Acquire));
+            let host = Some(overwritten_epoch(false));
             {
                 let mut g = arc.lock().unwrap();
                 g.ranges.push(mock_range([guest.as_mut_ptr() as usize, 0], 8, 0, host));
                 g.ranges[0].dirty = true;
                 g.dirty = 1;
             }
-            OVERWRITTEN.fetch_add(1, Ordering::Release);
+            OVERWRITTEN[0].fetch_add(1, Ordering::Release);
             {
                 let mut g = arc.lock().unwrap();
                 flush_dirty_inner(&mut g, None, None, false);
@@ -1454,7 +1501,7 @@ mod tests {
             let mut ctx = make_ctx(&mut mock);
             let this: *mut c_void = (&mut *ctx as *mut D3D11ContextXV2Obj).cast();
             let arc = state_arc(this, true).unwrap();
-            let host = Some(OVERWRITTEN.load(Ordering::Acquire));
+            let host = Some(overwritten_epoch(false));
             {
                 let mut g = arc.lock().unwrap();
                 g.owner_tid = cur_tid().wrapping_add(1);
@@ -1474,7 +1521,7 @@ mod tests {
             assert_eq!(arc.lock().unwrap().ranges[0].host, None);
             {
                 let mut g = arc.lock().unwrap();
-                g.ranges[0].host = Some(OVERWRITTEN.load(Ordering::Acquire));
+                g.ranges[0].host = Some(overwritten_epoch(false));
                 g.ranges[0].dirty = true;
                 g.ranges[0].fetched_gen = 0;
                 g.dirty = 1;
@@ -1497,7 +1544,7 @@ mod tests {
             let mut ctx = make_ctx(&mut mock);
             let this: *mut c_void = (&mut *ctx as *mut D3D11ContextXV2Obj).cast();
             let arc = state_arc(this, true).unwrap();
-            let host = Some(OVERWRITTEN.load(Ordering::Acquire));
+            let host = Some(overwritten_epoch(false));
             {
                 let mut g = arc.lock().unwrap();
                 g.ranges.push(mock_range([guest.as_mut_ptr() as usize, 0], 8, 0, host));
@@ -1531,7 +1578,7 @@ mod tests {
             let mut ctx = make_ctx(&mut mock);
             let this: *mut c_void = (&mut *ctx as *mut D3D11ContextXV2Obj).cast();
             let arc = state_arc(this, true).unwrap();
-            let host = Some(OVERWRITTEN.load(Ordering::Acquire));
+            let host = Some(overwritten_epoch(true));
             let mut r = mock_range([va, 0], 4, 0, host);
             r.dword = true;
             r.lo = 16;
@@ -1711,7 +1758,7 @@ mod tests {
             ctx.inner = ptr::addr_of_mut!(mctx).cast();
             let this: *mut c_void = ptr::addr_of_mut!(ctx).cast();
             let arc = state_arc(this, true).unwrap();
-            let host = Some(OVERWRITTEN.load(Ordering::Acquire));
+            let host = Some(overwritten_epoch(true));
             let mut r = mock_range([va, 0], 64, 0, host);
             r.dword = true;
             r.lo = 64;
@@ -1791,7 +1838,7 @@ mod tests {
             let this: *mut c_void = (&mut *ctx as *mut D3D11ContextXV2Obj).cast();
             let arc = state_arc(this, true).unwrap();
             let va = guest.as_mut_ptr() as usize;
-            let host = Some(OVERWRITTEN.load(Ordering::Acquire));
+            let host = Some(overwritten_epoch(false));
             arc.lock().unwrap().ranges.push(mock_range([va, 0], 4, 0, host));
 
             finish(this, ctx.inner, vec![0], [16, 1, 0, 0]);
@@ -1841,7 +1888,7 @@ mod tests {
             let this: *mut c_void = (&mut *ctx as *mut D3D11ContextXV2Obj).cast();
             let arc = state_arc(this, true).unwrap();
             let va = guest.as_mut_ptr() as usize;
-            let host = Some(OVERWRITTEN.load(Ordering::Acquire));
+            let host = Some(overwritten_epoch(false));
             arc.lock().unwrap().ranges.push(mock_range([va, 0], 4, 0, host));
             finish(this, ctx.inner, vec![0], [16, 1, 0, 0]);
             ctx_flush_gpu_cache_range(this, 0, ptr::null(), 0);
@@ -1994,7 +2041,7 @@ mod tests {
             ctx.inner = ptr::addr_of_mut!(mc).cast();
             let this: *mut c_void = (&mut ctx as *mut D3D11ContextXV2Obj).cast();
             let arc = state_arc(this, true).unwrap();
-            let host = Some(OVERWRITTEN.load(Ordering::Acquire));
+            let host = Some(overwritten_epoch(true));
             let mut r = mock_range([va, 0], 64, 0, host);
             r.dword = true;
             r.lo = 64;
@@ -2031,7 +2078,7 @@ mod tests {
             // shadow.
             *(page as *mut u8).add(16) = 0;
             for (n, end) in [(1, 0), (2, 2)] {
-                arc.lock().unwrap().ranges[0].host = Some(OVERWRITTEN.load(Ordering::Acquire));
+                arc.lock().unwrap().ranges[0].host = Some(overwritten_epoch(true));
                 finish(this, ctx.inner, vec![0], [16, 2 + n, 0, 0]);
                 let unaligned = mk_words(va + 17, end, 1, 8, 1, 4);
                 let srv = get_or_create_raw_gcn_buf_srv_in(this, ctx.inner, unaligned, &cache);
@@ -2040,7 +2087,7 @@ mod tests {
                 assert_eq!((mc.copies.len(), mc.maps), (3 + n as usize, 1 + n as usize));
             }
 
-            arc.lock().unwrap().ranges[0].host = Some(OVERWRITTEN.load(Ordering::Acquire));
+            arc.lock().unwrap().ranges[0].host = Some(overwritten_epoch(true));
             finish(this, ctx.inner, vec![0], [16, 5, 0, 0]);
             let dev_key = ptr::addr_of_mut!(md) as usize;
             cache.lock().unwrap().map.get_mut(&(dev_key, words)).unwrap().byte_width = 16;
@@ -2049,7 +2096,7 @@ mod tests {
             assert_eq!(md.created.last(), Some(&(32, false)));
             assert_eq!(cache.lock().unwrap().map.get(&(dev_key, words)).unwrap().byte_width, 32);
 
-            arc.lock().unwrap().ranges[0].host = Some(OVERWRITTEN.load(Ordering::Acquire));
+            arc.lock().unwrap().ranges[0].host = Some(overwritten_epoch(true));
             finish(this, ctx.inner, vec![0], [16, 6, 0, 0]);
             ce_uav_shadow_store_write(va + 16, &[0x55; 32]);
             assert_eq!(get_or_create_raw_gcn_buf_srv_in(this, ctx.inner, words, &cache), srv2);
@@ -2060,6 +2107,298 @@ mod tests {
             // The queue may still hold these views.
             std::mem::forget(md.objs);
             assert_ne!(VirtualFree(page, 0, MEM_RELEASE), 0);
+        }
+    }
+
+    #[test]
+    fn bind_rebind_one_view_preserves_dirty_range_of_other_view() {
+        #[repr(C)]
+        struct BufObj { vtbl: *const usize, byte_width: u32, id: usize }
+        unsafe extern "system" fn add_rel(_: *mut c_void) -> u32 { 0 }
+        unsafe extern "system" fn get_desc(this: *mut c_void, out: *mut D3D11_BUFFER_DESC) {
+            *out = D3D11_BUFFER_DESC { ByteWidth: (*(this as *const BufObj)).byte_width, ..Default::default() };
+        }
+        unsafe extern "system" fn copy(c: *mut c_void, dst: *mut c_void, _: u32, _: u32, _: u32, _: u32, _: *mut c_void, _: u32, _: *const D3D11BoxRaw) {
+            let m = &mut *(c as *mut MockCtx);
+            let id = (*(dst as *const MockObj)).id;
+            m.stg[id].clear();
+            m.stg[id].extend_from_slice(&m.gpu[id]);
+            m.ops.push((b'C', id));
+        }
+        unsafe extern "system" fn map(c: *mut c_void, dst: *mut c_void, _: u32, _: u32, _: u32, out: *mut D3D11MappedSubresourceRaw) -> HRESULT {
+            let m = &mut *(c as *mut MockCtx);
+            let id = (*(dst as *const MockObj)).id;
+            m.ops.push((b'M', id));
+            (*out).p_data = m.stg[id].as_mut_ptr();
+            S_OK
+        }
+        unsafe extern "system" fn unmap(c: *mut c_void, dst: *mut c_void, _: u32) {
+            let m = &mut *(c as *mut MockCtx);
+            m.ops.push((b'U', (*(dst as *const MockObj)).id));
+        }
+        static BV: OnceLock<[usize; 11]> = OnceLock::new();
+        static CV: OnceLock<[usize; 47]> = OnceLock::new();
+        let bv = BV.get_or_init(|| { let mut v = [0usize; 11]; v[1] = add_rel as usize; v[2] = add_rel as usize; v[10] = get_desc as usize; v });
+        let cv = CV.get_or_init(|| { let mut v = [0usize; 47]; v[1] = add_rel as usize; v[2] = add_rel as usize; v[14] = map as usize; v[15] = unmap as usize; v[46] = copy as usize; v });
+
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            set_multithread_protected(true);
+            let mut guest_byte = [0u8; 4];
+            let mut guest_dword = [0u8; 4];
+            let mut mock = mock_ctx(&[0x11, 0x22, 0x33, 0x44], &[0x44, 0x33, 0x22, 0x11]);
+            mock.vtbl = cv.as_ptr();
+            let mut ctx = make_ctx(&mut mock);
+            let this: *mut c_void = (&mut *ctx as *mut D3D11ContextXV2Obj).cast();
+            let arc = state_arc(this, true).unwrap();
+
+            let mut buf_b1 = BufObj { vtbl: bv.as_ptr(), byte_width: 4, id: 0 };
+            let mut buf_b2 = BufObj { vtbl: bv.as_ptr(), byte_width: 4, id: 0 };
+            let mut buf_d = BufObj { vtbl: bv.as_ptr(), byte_width: 4, id: 1 };
+
+            let mk_res = |inner: *mut c_void| -> Box<D3D11ChildObj> {
+                let mut o = std::mem::MaybeUninit::<D3D11ChildObj>::zeroed();
+                let p = o.as_mut_ptr();
+                ptr::addr_of_mut!((*p).vtbl).write(child_res_vtbl() as *const _);
+                ptr::addr_of_mut!((*p).inner).write(inner);
+                Box::new(o.assume_init())
+            };
+            let mk_view = |res: *mut c_void, va: *mut c_void| -> Box<D3D11ChildObj> {
+                let mut o = std::mem::MaybeUninit::<D3D11ChildObj>::zeroed();
+                let p = o.as_mut_ptr();
+                ptr::addr_of_mut!((*p).vtbl).write(child_view_vtbl() as *const _);
+                ptr::addr_of_mut!((*p).placement_va).write(va);
+                ptr::addr_of_mut!((*p).xbox_data[0]).write(res as usize as u64);
+                Box::new(o.assume_init())
+            };
+            let mut res_b1 = mk_res(ptr::addr_of_mut!(buf_b1).cast());
+            let mut res_b2 = mk_res(ptr::addr_of_mut!(buf_b2).cast());
+            let mut res_d = mk_res(ptr::addr_of_mut!(buf_d).cast());
+            let mut view_b1 = mk_view(res_b1.as_mut() as *mut D3D11ChildObj as *mut c_void, guest_byte.as_mut_ptr().cast());
+            let mut view_b2 = mk_view(res_b2.as_mut() as *mut D3D11ChildObj as *mut c_void, guest_byte.as_mut_ptr().cast());
+            let mut view_d = mk_view(res_d.as_mut() as *mut D3D11ChildObj as *mut c_void, guest_dword.as_mut_ptr().cast());
+
+            let views_init = [view_b1.as_mut() as *mut D3D11ChildObj as *mut c_void];
+            bind(this, BYTE_SLOT, 1, views_init.as_ptr());
+            let views_d = [view_d.as_mut() as *mut D3D11ChildObj as *mut c_void];
+            bind(this, DWORD_SLOT, 1, views_d.as_ptr());
+
+            let byte_epoch = Some(overwritten_epoch(false));
+            let dword_epoch = Some(overwritten_epoch(true));
+            let mut r_byte = mock_range([guest_byte.as_mut_ptr() as usize, 0], 4, 0, byte_epoch);
+            r_byte.buf = RetainedPc(ptr::addr_of_mut!(buf_b1).cast());
+            r_byte.dirty = true;
+            let mut r_dword = mock_range([guest_dword.as_mut_ptr() as usize, 0], 4, 1, dword_epoch);
+            r_dword.dword = true;
+            r_dword.buf = RetainedPc(ptr::addr_of_mut!(buf_d).cast());
+            r_dword.dirty = true;
+            {
+                let mut g = arc.lock().unwrap();
+                g.ranges.push(r_byte);
+                g.ranges.push(r_dword);
+                g.dirty = 2;
+            }
+            sync_dirty_entry(&arc, entry_meta(&arc.lock().unwrap()));
+
+            // Rebinding only u56 (byte view) settles u56 and bumps ONLY OVERWRITTEN[0].
+            let e0_before = overwritten_epoch(false);
+            let e1_before = overwritten_epoch(true);
+            let views_b2 = [view_b2.as_mut() as *mut D3D11ChildObj as *mut c_void];
+            bind(this, BYTE_SLOT, 1, views_b2.as_ptr());
+            assert_eq!(overwritten_epoch(false), e0_before + 1);
+            assert_eq!(overwritten_epoch(true), e1_before);
+            assert_eq!(guest_byte, [0x11, 0x22, 0x33, 0x44]);
+            assert_eq!(guest_dword, [0, 0, 0, 0]);
+            assert_eq!(arc.lock().unwrap().dirty, 1);
+
+            // Flushing afterwards MUST still write back the untouched u60 (dword) range.
+            {
+                let mut g = arc.lock().unwrap();
+                flush_dirty_inner(&mut g, None, None, false);
+                assert_eq!(g.dirty, 0);
+            }
+            assert_eq!(guest_dword, [0x11, 0x22, 0x33, 0x44]);
+
+            // Prevent RetainedPc::drop on stack BufObj inside mock ranges.
+            let mut g = arc.lock().unwrap();
+            for r in &mut g.ranges { r.buf = RetainedPc(ptr::null_mut()); }
+            drop(g);
+            detach(this);
+        }
+    }
+
+    /// Sets the vertex constants that `begin` sees on this thread.
+    struct VertexRegs;
+
+    impl VertexRegs {
+        fn set(regs: &[[u32; 4]]) -> Self {
+            TEST_VERTEX_REGS.with(|c| *c.borrow_mut() = Some(regs.to_vec()));
+            VertexRegs
+        }
+    }
+
+    impl Drop for VertexRegs {
+        fn drop(&mut self) {
+            TEST_VERTEX_REGS.with(|c| *c.borrow_mut() = None);
+        }
+    }
+
+    #[test]
+    fn a_draw_keeps_what_an_earlier_draw_exported_before_the_other_view_moved() {
+        #[repr(C)]
+        struct Buf { vtbl: *const usize, bytes: [u8; 16] }
+        #[repr(C)]
+        struct Dev { vtbl: *const usize, made: Vec<*mut Buf> }
+        #[repr(C)]
+        struct Gpu { vtbl: *const usize, view: [u8; 16] }
+        unsafe extern "system" fn refs(_: *mut c_void) -> u32 { 1 }
+        unsafe extern "system" fn create(
+            this: *mut c_void, _: *const D3D11_BUFFER_DESC, _: *const c_void, out: *mut *mut c_void,
+        ) -> HRESULT {
+            let dev = &mut *this.cast::<Dev>();
+            let buf = Box::into_raw(Box::new(Buf { vtbl: dev.vtbl, bytes: [0; 16] }));
+            dev.made.push(buf);
+            *out = buf.cast();
+            S_OK
+        }
+        unsafe extern "system" fn map(
+            _: *mut c_void, res: *mut c_void, _: u32, _: u32, _: u32, out: *mut D3D11MappedSubresourceRaw,
+        ) -> HRESULT {
+            (*out).p_data = ptr::addr_of_mut!((*res.cast::<Buf>()).bytes).cast();
+            S_OK
+        }
+        unsafe extern "system" fn unmap(_: *mut c_void, _: *mut c_void, _: u32) {}
+        unsafe extern "system" fn copy(
+            this: *mut c_void, dst: *mut c_void, _: u32, _: u32, _: u32, _: u32,
+            _: *mut c_void, _: u32, _: *const D3D11BoxRaw,
+        ) {
+            (*dst.cast::<Buf>()).bytes = (*this.cast::<Gpu>()).view;
+        }
+        unsafe extern "system" fn update(
+            this: *mut c_void, _: *mut c_void, _: u32, _: *const D3D11BoxRaw, data: *const c_void, _: u32, _: u32,
+        ) {
+            (*this.cast::<Gpu>()).view = ptr::read_unaligned(data.cast());
+        }
+        let mut dev_vtbl = [0usize; 11];
+        (dev_vtbl[1], dev_vtbl[2], dev_vtbl[3]) = (refs as usize, refs as usize, create as usize);
+        let mut vtbl = [0usize; 49];
+        (vtbl[14], vtbl[15], vtbl[46], vtbl[48]) = (map as usize, unmap as usize, copy as usize, update as usize);
+
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // 16 bytes of dwords at offset 0, then bytes at offset 0 of a view that isn't bound.
+        let dwords = [1 << 30, 0x4b00_0000, 6 << 8, 0x4b00_0004];
+        let bytes = [1 << 30, 0x4b00_0000, 2 << 8, 0x4b00_0004];
+        for (regs, moved) in [(&[dwords][..], true), (&[dwords, bytes][..], false)] {
+            let _regs = VertexRegs::set(regs);
+            unsafe {
+                set_multithread_protected(true);
+                let mut dev = Dev { vtbl: dev_vtbl.as_ptr(), made: Vec::new() };
+                let mut gpu = Gpu { vtbl: vtbl.as_ptr(), view: [0; 16] };
+                let gpu: *mut Gpu = &mut gpu;
+                let mut view = Buf { vtbl: dev_vtbl.as_ptr(), bytes: [0; 16] };
+                let guest = Box::into_raw(Box::new([0u8; 16]));
+                let mut wrapper = D3D11DeviceXObj {
+                    vtbl: ptr::null(), refs: AtomicU32::new(1), abi_v2: 1, magic: DEVICE_WRAPPER_MAGIC,
+                    inner: ptr::addr_of_mut!(dev).cast(), ctx_wrapper: ptr::null_mut(),
+                };
+                let mut ctx = Box::new(D3D11ContextXV2Obj::test_context());
+                ctx.abi_v2 = 1;
+                ctx.dev_wrapper = ptr::addr_of_mut!(wrapper).cast();
+                ctx.inner = gpu.cast();
+                let this: *mut c_void = (&mut *ctx as *mut D3D11ContextXV2Obj).cast();
+                let arc = state_arc(this, true).unwrap();
+                {
+                    let mut g = arc.lock().unwrap();
+                    g.shader = true;
+                    g.inner = ctx.inner;
+                    let buf = RetainedPc::from_raw(ptr::addr_of_mut!(view).cast());
+                    g.dword = Target { va: guest as usize, len: 16, buf };
+                }
+
+                let exports = begin(this, ctx.inner);
+                assert_eq!(exports, [0]);
+                (&mut (*gpu).view)[..8].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+                finish(this, ctx.inner, exports, [0; 4]);
+
+                // Another byte view with the same offsets, then a draw that writes the rest.
+                let elsewhere = Target { va: 0x10_0000, len: 16, buf: RetainedPc(ptr::null_mut()) };
+                let first = moved.then(|| std::mem::replace(&mut arc.lock().unwrap().byte, elsewhere));
+                let exports = begin(this, ctx.inner);
+                assert_eq!(exports, [usize::from(moved)]);
+                (&mut (*gpu).view)[8..].copy_from_slice(&[9, 10, 11, 12, 13, 14, 15, 16]);
+                finish(this, ctx.inner, exports, [0; 4]);
+
+                flush_dirty_inner(&mut arc.lock().unwrap(), None, None, false);
+                assert_eq!(*guest, [4, 3, 2, 1, 8, 7, 6, 5, 12, 11, 10, 9, 16, 15, 14, 13], "moved: {moved}");
+
+                // The first byte view is back, and guest memory is as the first draw left it. The
+                // host view is not: the second draw wrote the rest.
+                if let Some(first) = first {
+                    arc.lock().unwrap().byte = first;
+                    *guest = [4, 3, 2, 1, 8, 7, 6, 5, 0, 0, 0, 0, 0, 0, 0, 0];
+                    let exports = begin(this, ctx.inner);
+                    assert_eq!(exports, [0]);
+                    assert_eq!((*gpu).view, [1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0, 0, 0, 0, 0]);
+                    finish(this, ctx.inner, exports, [0; 4]);
+                    flush_dirty_inner(&mut arc.lock().unwrap(), None, None, false);
+                    assert_eq!(*guest, [4, 3, 2, 1, 8, 7, 6, 5, 0, 0, 0, 0, 0, 0, 0, 0]);
+                }
+                sync_dirty_entry(&arc, entry_meta(&arc.lock().unwrap()));
+                detach(this);
+                for b in dev.made { drop(Box::from_raw(b)); }
+                drop(Box::from_raw(guest));
+            }
+        }
+    }
+
+    #[test]
+    fn overwritten_one_buffer_preserves_dirty_range_of_other_view() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guest_byte = [0u8; 4];
+        let mut guest_dword = [0u8; 4];
+        let mut mock = mock_ctx(&[0xAA, 0xBB, 0xCC, 0xDD], &[0x04, 0x03, 0x02, 0x01]);
+        unsafe {
+            set_multithread_protected(true);
+            let mut ctx = make_ctx(&mut mock);
+            let this: *mut c_void = (&mut *ctx as *mut D3D11ContextXV2Obj).cast();
+            let arc = state_arc(this, true).unwrap();
+
+            let mut r_byte = mock_range([guest_byte.as_mut_ptr() as usize, 0], 4, 0, Some(overwritten_epoch(false)));
+            let byte_buf = r_byte.buf.as_ptr();
+            r_byte.dirty = true;
+            let mut r_dword = mock_range([guest_dword.as_mut_ptr() as usize, 0], 4, 1, Some(overwritten_epoch(true)));
+            let dword_buf = r_dword.buf.as_ptr();
+            r_dword.dword = true;
+            r_dword.dirty = true;
+            VIEWS[0].store(byte_buf as usize, Ordering::Release);
+            VIEWS[1].store(dword_buf as usize, Ordering::Release);
+            {
+                let mut g = arc.lock().unwrap();
+                g.ranges.push(r_byte);
+                g.ranges.push(r_dword);
+                g.dirty = 2;
+            }
+            sync_dirty_entry(&arc, entry_meta(&arc.lock().unwrap()));
+
+            let e0_before = overwritten_epoch(false);
+            let e1_before = overwritten_epoch(true);
+            overwritten(byte_buf);
+            assert_eq!(overwritten_epoch(false), e0_before + 1);
+            assert_eq!(overwritten_epoch(true), e1_before);
+            assert_eq!(guest_byte, [0xAA, 0xBB, 0xCC, 0xDD]);
+            assert_eq!(guest_dword, [0, 0, 0, 0]);
+            assert_eq!(arc.lock().unwrap().dirty, 1);
+
+            {
+                let mut g = arc.lock().unwrap();
+                flush_dirty_inner(&mut g, None, None, false);
+                assert_eq!(g.dirty, 0);
+            }
+            assert_eq!(guest_dword, [0x01, 0x02, 0x03, 0x04]);
+
+            VIEWS[0].store(0, Ordering::Release);
+            VIEWS[1].store(0, Ordering::Release);
+            detach(this);
         }
     }
 }
