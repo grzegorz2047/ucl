@@ -1779,4 +1779,287 @@ mod tests {
             assert!(!gpu_buf_swap::copy_swapped(fake, ptr::null_mut(), fake, 0, fake, 8, 2));
         }
     }
+
+    #[test]
+    fn global_gpu_cache_flush_preserves_dirty_exports_while_ranged_flush_drains_overlap() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guest = vec![0u8; 4];
+        let mut mock = mock_ctx(&[4, 3, 2, 1], &[]);
+        unsafe {
+            set_multithread_protected(true);
+            let mut ctx = make_ctx(&mut mock);
+            let this: *mut c_void = (&mut *ctx as *mut D3D11ContextXV2Obj).cast();
+            let arc = state_arc(this, true).unwrap();
+            let va = guest.as_mut_ptr() as usize;
+            let host = Some(OVERWRITTEN.load(Ordering::Acquire));
+            arc.lock().unwrap().ranges.push(mock_range([va, 0], 4, 0, host));
+
+            finish(this, ctx.inner, vec![0], [16, 1, 0, 0]);
+            ctx_flush_gpu_cache_range(this, 0, ptr::null(), 0);
+            assert!(mock.ops.is_empty());
+            assert_eq!(arc.lock().unwrap().dirty, 1);
+
+            ctx_flush_gpu_cache_range(this, 0, (va + 0x1000) as *const c_void, 16);
+            assert!(mock.ops.is_empty());
+            assert_eq!(arc.lock().unwrap().dirty, 1);
+
+            ctx_flush_gpu_cache_range(this, 0, va as *const c_void, 4);
+            assert_eq!(mock.ops, [(b'C', 0), (b'M', 0), (b'U', 0)]);
+            assert_eq!(arc.lock().unwrap().dirty, 0);
+            assert_eq!(&guest[..], &[4, 3, 2, 1]);
+            detach(this);
+        }
+    }
+
+    #[test]
+    fn placement_constants_get_an_export_that_a_global_cache_flush_left_dirty() {
+        unsafe extern "system" fn bind(_: *mut c_void, _: u32, _: u32, _: *const *mut c_void) {}
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guest = vec![0u8; 4];
+        let mut mock = mock_ctx(&[4, 3, 2, 1], &[0; 4]);
+        let mut vt = *mock_vtbl();
+        vt[7] = bind as usize;
+        mock.vtbl = vt.as_ptr();
+        mock.stg[1] = vec![0; 4];
+        unsafe {
+            set_multithread_protected(true);
+            let mut ctx = make_ctx(&mut mock);
+            let mut dev = MockObj { vtbl: vt.as_ptr(), id: 0 };
+            let mut wrap = D3D11DeviceXObj {
+                vtbl: ptr::null(),
+                refs: AtomicU32::new(1),
+                abi_v2: 1,
+                magic: DEVICE_WRAPPER_MAGIC,
+                inner: ptr::addr_of_mut!(dev).cast(),
+                ctx_wrapper: ptr::null_mut(),
+            };
+            ctx.dev_wrapper = ptr::addr_of_mut!(wrap).cast();
+            let mut cb = MockObj { vtbl: vt.as_ptr(), id: 1 };
+            ctx.cb_buckets[0][0][0] = ptr::addr_of_mut!(cb).cast();
+            ctx.shader_cb_known[0] = true;
+            ctx.shader_cb_sizes[0][0] = 4;
+            let this: *mut c_void = (&mut *ctx as *mut D3D11ContextXV2Obj).cast();
+            let arc = state_arc(this, true).unwrap();
+            let va = guest.as_mut_ptr() as usize;
+            let host = Some(OVERWRITTEN.load(Ordering::Acquire));
+            arc.lock().unwrap().ranges.push(mock_range([va, 0], 4, 0, host));
+            finish(this, ctx.inner, vec![0], [16, 1, 0, 0]);
+            ctx_flush_gpu_cache_range(this, 0, ptr::null(), 0);
+            assert_eq!(arc.lock().unwrap().dirty, 1);
+
+            ctx.pending_cbs[0][0] = PendingPlaceCb { base_va: va, dirty: true, uploaded_bytes: 0 };
+            v2_flush_pending_cbs(this);
+            assert_eq!(arc.lock().unwrap().dirty, 0);
+            assert_eq!(&guest[..], &[4, 3, 2, 1]);
+            assert_eq!(mock.stg[1], [4, 3, 2, 1]);
+            assert!(!ctx.pending_cbs[0][0].dirty);
+            detach(this);
+        }
+    }
+
+    #[test]
+    fn raw_gcn_buf_srv_copies_dirty_memexport_on_gpu_with_guards() {
+        use windows_sys::Win32::System::Memory::{
+            VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
+        };
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        #[repr(C)]
+        struct RawObj {
+            vtbl: *const usize,
+            id: usize,
+        }
+        #[repr(C)]
+        struct Dev {
+            vtbl: *const usize,
+            created: Vec<(u32, bool)>,
+            objs: Vec<Box<RawObj>>,
+        }
+        #[repr(C)]
+        struct Ctx {
+            vtbl: *const usize,
+            stg: [u8; 64],
+            copies: Vec<(usize, usize, u32, u32)>,
+            maps: usize,
+            updates: usize,
+        }
+        unsafe extern "system" fn rel(_: *mut c_void) -> u32 { 0 }
+        unsafe extern "system" fn mk_b(
+            d: *mut c_void,
+            desc: *const D3D11_BUFFER_DESC,
+            init: *const D3D11_SUBRESOURCE_DATA,
+            out: *mut *mut c_void,
+        ) -> HRESULT {
+            let md = &mut *(d as *mut Dev);
+            md.created.push(((*desc).ByteWidth, init.is_null()));
+            let mut b = Box::new(RawObj { vtbl: md.vtbl, id: md.objs.len() });
+            *out = ptr::addr_of_mut!(*b).cast();
+            md.objs.push(b);
+            S_OK
+        }
+        unsafe extern "system" fn mk_s(
+            d: *mut c_void,
+            _: *mut c_void,
+            _: *const c_void,
+            out: *mut *mut c_void,
+        ) -> HRESULT {
+            let md = &mut *(d as *mut Dev);
+            let mut s = Box::new(RawObj { vtbl: md.vtbl, id: md.objs.len() });
+            *out = ptr::addr_of_mut!(*s).cast();
+            md.objs.push(s);
+            S_OK
+        }
+        unsafe extern "system" fn cp(
+            c: *mut c_void,
+            dst: *mut c_void,
+            _: u32,
+            _: u32,
+            _: u32,
+            _: u32,
+            src: *mut c_void,
+            _: u32,
+            a: *const D3D11BoxRaw,
+        ) {
+            (&mut *(c as *mut Ctx)).copies.push((dst as usize, src as usize, (*a).left, (*a).right));
+        }
+        unsafe extern "system" fn map(
+            c: *mut c_void,
+            _: *mut c_void,
+            _: u32,
+            _: u32,
+            _: u32,
+            out: *mut D3D11MappedSubresourceRaw,
+        ) -> HRESULT {
+            let m = &mut *(c as *mut Ctx);
+            (*out).p_data = m.stg.as_mut_ptr();
+            m.maps += 1;
+            S_OK
+        }
+        unsafe extern "system" fn unmap(_: *mut c_void, _: *mut c_void, _: u32) {}
+        unsafe extern "system" fn upd(
+            c: *mut c_void,
+            _: *mut c_void,
+            _: u32,
+            _: *const c_void,
+            _: *const c_void,
+            _: u32,
+            _: u32,
+        ) {
+            (&mut *(c as *mut Ctx)).updates += 1;
+        }
+        let mk_words = |va: usize, end: u32, st: u32, n: u32, df: u32, nf: u32| {
+            [
+                va as u32,
+                (((va >> 32) as u32) & 0x0FFF) | (end << 14) | (st << 16),
+                n,
+                (df << 15) | (nf << 12),
+            ]
+        };
+        unsafe {
+            set_multithread_protected(true);
+            // A replaced view waits in a global queue, so its vtable must outlive this test.
+            let dvt = Box::leak(Box::new([0usize; 12]));
+            dvt[2] = rel as usize;
+            dvt[3] = mk_b as usize;
+            dvt[7] = mk_s as usize;
+            let mut cvt = [0usize; 49];
+            cvt[2] = rel as usize;
+            cvt[14] = map as usize;
+            cvt[15] = unmap as usize;
+            cvt[46] = cp as usize;
+            cvt[48] = upd as usize;
+
+            let page = VirtualAlloc(ptr::null(), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            assert!(!page.is_null());
+            assert_eq!((page as usize) >> 44, 0);
+            let va = page as usize;
+            let mut md = Dev { vtbl: dvt.as_ptr(), created: Vec::new(), objs: Vec::new() };
+            let mut mc = Ctx {
+                vtbl: cvt.as_ptr(),
+                stg: [0; 64],
+                copies: Vec::new(),
+                maps: 0,
+                updates: 0,
+            };
+            let mut dw = D3D11DeviceXObj {
+                vtbl: ptr::null(),
+                refs: AtomicU32::new(1),
+                abi_v2: 1,
+                magic: DEVICE_WRAPPER_MAGIC,
+                inner: ptr::addr_of_mut!(md).cast(),
+                ctx_wrapper: ptr::null_mut(),
+            };
+            let mut ctx = D3D11ContextXV2Obj::test_context();
+            ctx.abi_v2 = 1;
+            ctx.dev_wrapper = ptr::addr_of_mut!(dw).cast();
+            ctx.inner = ptr::addr_of_mut!(mc).cast();
+            let this: *mut c_void = (&mut ctx as *mut D3D11ContextXV2Obj).cast();
+            let arc = state_arc(this, true).unwrap();
+            let host = Some(OVERWRITTEN.load(Ordering::Acquire));
+            let mut r = mock_range([va, 0], 64, 0, host);
+            r.dword = true;
+            r.lo = 64;
+            let bp = r.buf.as_ptr();
+            arc.lock().unwrap().ranges.push(r);
+            let cache = Mutex::new(RawBufCache::default());
+            let words = mk_words(va + 16, 2, 4, 8, 4, 4);
+
+            // 1) GPU miss/hit/refresh: pSysMem=null + CopySubresourceRegion + zero flush.
+            finish(this, ctx.inner, vec![0], [16, 1, 0, 0]);
+            let srv = get_or_create_raw_gcn_buf_srv_in(this, ctx.inner, words, &cache);
+            assert!(!srv.is_null());
+            assert_eq!(md.created, [(32, true)]);
+            assert_eq!(mc.copies.len(), 1);
+            assert_eq!((mc.copies[0].1, mc.copies[0].2, mc.copies[0].3), (bp as usize, 80, 112));
+            assert_eq!(mc.maps, 0);
+
+            assert_eq!(get_or_create_raw_gcn_buf_srv_in(this, ctx.inner, words, &cache), srv);
+            assert_eq!(mc.copies.len(), 1);
+            assert_eq!(mc.maps, 0);
+
+            finish(this, ctx.inner, vec![0], [16, 2, 0, 0]);
+            assert_eq!(get_or_create_raw_gcn_buf_srv_in(this, ctx.inner, words, &cache), srv);
+            assert_eq!((md.created.len(), mc.copies.len(), mc.maps), (1, 2, 0));
+
+            // 2) CPU fallback after GPU populate flushes, forces UpdateSubresource, then re-caches.
+            *(page as *mut u8).add(16) = 0xAA;
+            assert_eq!(get_or_create_raw_gcn_buf_srv_in(this, ctx.inner, words, &cache), srv);
+            assert_eq!((mc.maps, mc.updates, arc.lock().unwrap().dirty), (1, 1, 0));
+            assert_eq!(get_or_create_raw_gcn_buf_srv_in(this, ctx.inner, words, &cache), srv);
+            assert_eq!(mc.updates, 1);
+
+            // 3) Unaligned with and without a swap, byte_width mismatch (recreates), and CE UAV
+            // shadow.
+            *(page as *mut u8).add(16) = 0;
+            for (n, end) in [(1, 0), (2, 2)] {
+                arc.lock().unwrap().ranges[0].host = Some(OVERWRITTEN.load(Ordering::Acquire));
+                finish(this, ctx.inner, vec![0], [16, 2 + n, 0, 0]);
+                let unaligned = mk_words(va + 17, end, 1, 8, 1, 4);
+                let srv = get_or_create_raw_gcn_buf_srv_in(this, ctx.inner, unaligned, &cache);
+                assert!(!srv.is_null());
+                assert_eq!(md.created.last(), Some(&(8, false)));
+                assert_eq!((mc.copies.len(), mc.maps), (3 + n as usize, 1 + n as usize));
+            }
+
+            arc.lock().unwrap().ranges[0].host = Some(OVERWRITTEN.load(Ordering::Acquire));
+            finish(this, ctx.inner, vec![0], [16, 5, 0, 0]);
+            let dev_key = ptr::addr_of_mut!(md) as usize;
+            cache.lock().unwrap().map.get_mut(&(dev_key, words)).unwrap().byte_width = 16;
+            let srv2 = get_or_create_raw_gcn_buf_srv_in(this, ctx.inner, words, &cache);
+            assert!(!srv2.is_null() && srv2 != srv);
+            assert_eq!(md.created.last(), Some(&(32, false)));
+            assert_eq!(cache.lock().unwrap().map.get(&(dev_key, words)).unwrap().byte_width, 32);
+
+            arc.lock().unwrap().ranges[0].host = Some(OVERWRITTEN.load(Ordering::Acquire));
+            finish(this, ctx.inner, vec![0], [16, 6, 0, 0]);
+            ce_uav_shadow_store_write(va + 16, &[0x55; 32]);
+            assert_eq!(get_or_create_raw_gcn_buf_srv_in(this, ctx.inner, words, &cache), srv2);
+            assert_eq!(mc.updates, 2);
+            ce_uav_shadow_remove(va + 16);
+
+            detach(this);
+            // The queue may still hold these views.
+            std::mem::forget(md.objs);
+            assert_ne!(VirtualFree(page, 0, MEM_RELEASE), 0);
+        }
+    }
 }
