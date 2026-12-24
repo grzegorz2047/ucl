@@ -11831,7 +11831,7 @@ unsafe extern "system" fn ctx_flush(this: *mut c_void) {
     if ctx_recorder(this).is_some() {
         return;
     }
-    memexport::flush_all(this);
+    memexport::flushed(this);
     let inner = ctx_inner(this);
     let f: unsafe extern "system" fn(*mut c_void) = std::mem::transmute(pc_slot(inner, 111));
     f(inner);
