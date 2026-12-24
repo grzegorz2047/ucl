@@ -5083,6 +5083,7 @@ unsafe fn v2_flush_pending_cbs(this: *mut c_void) {
                 if !entry.dirty && entry.uploaded_bytes >= need {
                     continue;
                 }
+                memexport::before_cpu_read(entry.base_va, need as usize);
                 let avail = v2_readable_bytes_cached(v2, entry.base_va);
                 if avail == 0 {
                     continue;
@@ -5161,6 +5162,7 @@ unsafe fn v2_flush_pending_cbs(this: *mut c_void) {
                     continue;
                 }
             }
+            memexport::before_cpu_read(entry.base_va, need as usize);
             let avail = v2_readable_bytes_cached(v2, entry.base_va);
             if avail == 0 {
                 continue;
@@ -5542,9 +5544,8 @@ unsafe extern "system" fn ctx_flush_gpu_cache_range(
     if (*(this as *const D3D11ContextXObj)).abi_v2 == 0 {
         return;
     }
-    if p_base.is_null() || size_bytes == 0 {
-        memexport::flush_all(this);
-    } else {
+    // A GPU barrier. Readers fetch exports themselves; the CPU waits for a fence first.
+    if !p_base.is_null() && size_bytes != 0 {
         memexport::before_cpu_read(p_base as usize, size_bytes);
     }
     let v2 = &mut *(this as *mut D3D11ContextXV2Obj);
@@ -6873,9 +6874,13 @@ unsafe fn get_or_create_raw_gcn_srv(
         })
     });
 
+    // Bound of the source in any layout: rows and pitch rounded up to a macro tile.
+    let src_span = bh.next_multiple_of(32)
+        * (pitch_texels.max(width) as usize).div_ceil(block_w).next_multiple_of(32)
+        * bpe;
+    memexport::before_cpu_read(va, src_span);
     // Fast path: if a persistent GPU-resident CS UAV covers this linear 32bpp texture,
     // copy directly GPU-to-GPU via compute shader with zero CPU staging readback or upload.
-    memexport::before_cpu_read(va, bh.saturating_mul(dst_row_pitch));
     if let Some(res_uav) = lookup_gpu_resident_uav(pc_dev as usize, va, bh.saturating_mul(dst_row_pitch)) {
         if let Some((copy_mode, src_pitch)) = raw_uav_gpu_copy_mode(
             tile_mode,
@@ -7025,10 +7030,6 @@ unsafe fn get_or_create_raw_gcn_srv(
         lazy_readback_gpu_resident_uav(pc_dev as usize, inner, va, bh.saturating_mul(dst_row_pitch));
     }
 
-    // Bound of the source in any layout: rows and pitch rounded up to a macro tile.
-    let src_span = bh.next_multiple_of(32)
-        * (pitch_texels.max(width) as usize).div_ceil(block_w).next_multiple_of(32)
-        * bpe;
     let cur_uav_gen = memexport::generation(va, src_span);
     let fast_need_bytes = if is_legacy_tiled_2d {
         let pe = if pitch_texels >= width { (pitch_texels as usize).div_ceil(block_w) } else { bw };
@@ -7421,6 +7422,203 @@ fn decode_gcn_buf_dxgi_format(data_fmt: u32, num_fmt: u32) -> Option<u32> {
     }
 }
 
+struct CachedRawBuf {
+    pc_buf: usize,
+    pc_srv: usize,
+    byte_width: u32,
+    hash: u64,
+    uav_gen: u64,
+    export_src: (usize, u32, u64, u32),
+    watch_token: Option<tex_watch::WatchToken>,
+    clean_hits: u32,
+}
+
+#[derive(Default)]
+struct RawBufCache {
+    map: HashMap<(usize, [u32; 4]), CachedRawBuf>,
+    order: VecDeque<(usize, [u32; 4])>,
+}
+
+fn has_pending_gpu_resident_uav(pc_dev: usize, va: usize, len: usize) -> bool {
+    if !HAS_GPU_RESIDENT_UAVS.load(Ordering::Acquire) || len == 0 {
+        return false;
+    }
+    let Some(end) = va.checked_add(len) else {
+        return true;
+    };
+    gpu_resident_uav_store().lock().unwrap().entries.iter().any(|e| {
+        e.pc_dev == pc_dev
+            && e.readback_gen < e.write_gen
+            && va < e.va.saturating_add(e.byte_len)
+            && end > e.va
+    })
+}
+
+unsafe fn try_raw_gcn_buf_srv_from_export(
+    pc_dev: *mut c_void,
+    inner: *mut c_void,
+    cache: &Mutex<RawBufCache>,
+    key: (usize, [u32; 4]),
+    span: memexport::ExportSpan,
+    num_elems: u32,
+    upload_len: usize,
+    elem_stride: u32,
+    is_structured: bool,
+    dxgi_fmt: u32,
+    endian_swap: u32,
+) -> Option<*mut c_void> {
+    let len_u32 = u32::try_from(upload_len).ok()?;
+    let net_swap = ce_export_net_swap(span.dword, endian_swap);
+    let src_end = span.src_off.checked_add(len_u32)?;
+    if len_u32 == 0
+        || span.range_gen == 0
+        || ((span.dword || net_swap != 0) && (len_u32 | span.src_off) & 3 != 0)
+    {
+        return None;
+    }
+    let export_src = (span.src_buf as usize, span.src_off, span.range_gen, net_swap);
+    let existing = cache.lock().unwrap().map.get(&key).map(|e| {
+        (e.pc_buf as *mut c_void, e.pc_srv as *mut c_void, e.byte_width, e.export_src)
+    });
+    let (pc_buf, pc_srv, is_new) = if let Some((b, s, bw, cur)) = existing {
+        if bw != len_u32 {
+            return None;
+        }
+        if cur == export_src {
+            return Some(s);
+        }
+        (b, s, false)
+    } else {
+        let bd = D3D11_BUFFER_DESC {
+            ByteWidth: len_u32,
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: 0x8, // D3D11_BIND_SHADER_RESOURCE
+            CPUAccessFlags: 0,
+            MiscFlags: if is_structured { 0x40 } else { 0 },
+            StructureByteStride: if is_structured { elem_stride } else { 0 },
+        };
+        let create_buf: unsafe extern "system" fn(
+            *mut c_void,
+            *const D3D11_BUFFER_DESC,
+            *const D3D11_SUBRESOURCE_DATA,
+            *mut *mut c_void,
+        ) -> HRESULT = std::mem::transmute(pc_slot(pc_dev, 3));
+        let create_srv: unsafe extern "system" fn(
+            *mut c_void,
+            *mut c_void,
+            *const c_void,
+            *mut *mut c_void,
+        ) -> HRESULT = std::mem::transmute(pc_slot(pc_dev, 7));
+        let mut pc_buf: *mut c_void = ptr::null_mut();
+        if create_buf(pc_dev, &bd, ptr::null(), &mut pc_buf) < 0 || pc_buf.is_null() {
+            return None;
+        }
+        let srv_desc: [u32; 6] = [dxgi_fmt, 1 /* BUFFER */, 0, num_elems, 0, 0];
+        let mut pc_srv: *mut c_void = ptr::null_mut();
+        if create_srv(pc_dev, pc_buf, srv_desc.as_ptr().cast(), &mut pc_srv) < 0
+            || pc_srv.is_null()
+        {
+            let rel: unsafe extern "system" fn(*mut c_void) -> u32 =
+                std::mem::transmute(pc_slot(pc_buf, 2));
+            rel(pc_buf);
+            return None;
+        }
+        (pc_buf, pc_srv, true)
+    };
+    let copied = if net_swap == 0 {
+        let area = D3D11BoxRaw {
+            left: span.src_off,
+            top: 0,
+            front: 0,
+            right: src_end,
+            bottom: 1,
+            back: 1,
+        };
+        let copy_sub: unsafe extern "system" fn(
+            *mut c_void,
+            *mut c_void,
+            u32,
+            u32,
+            u32,
+            u32,
+            *mut c_void,
+            u32,
+            *const D3D11BoxRaw,
+        ) = std::mem::transmute(pc_slot(inner, 46));
+        copy_sub(inner, pc_buf, 0, 0, 0, 0, span.src_buf, 0, &area);
+        true
+    } else {
+        gpu_buf_swap::copy_swapped(
+            pc_dev,
+            inner,
+            span.src_buf,
+            span.src_off,
+            pc_buf,
+            len_u32,
+            net_swap,
+        )
+    };
+    if !copied {
+        if is_new {
+            let rel_s: unsafe extern "system" fn(*mut c_void) -> u32 =
+                std::mem::transmute(pc_slot(pc_srv, 2));
+            let rel_b: unsafe extern "system" fn(*mut c_void) -> u32 =
+                std::mem::transmute(pc_slot(pc_buf, 2));
+            rel_s(pc_srv);
+            rel_b(pc_buf);
+        }
+        return None;
+    }
+    if is_new {
+        register_pc_srv(pc_srv);
+        let (replaced, evicted) = {
+            let mut g = cache.lock().unwrap();
+            let replaced = g.map.insert(
+                key,
+                CachedRawBuf {
+                    pc_buf: pc_buf as usize,
+                    pc_srv: pc_srv as usize,
+                    byte_width: len_u32,
+                    hash: 0,
+                    uav_gen: u64::MAX,
+                    export_src,
+                    watch_token: None,
+                    clean_hits: 0,
+                },
+            );
+            if replaced.is_none() {
+                g.order.push_back(key);
+            }
+            let evicted = if g.order.len() > 1024 {
+                g.order.pop_front().and_then(|old_k| g.map.remove(&old_k))
+            } else {
+                None
+            };
+            (replaced, evicted)
+        };
+        for old in [replaced, evicted].into_iter().flatten() {
+            retire_cached_pc_srv(old.pc_srv as *mut c_void);
+            let rel: unsafe extern "system" fn(*mut c_void) -> u32 =
+                std::mem::transmute(pc_slot(old.pc_buf as *mut c_void, 2));
+            rel(old.pc_buf as *mut c_void);
+        }
+    } else {
+        {
+            let mut g = cache.lock().unwrap();
+            if let Some(e) = g.map.get_mut(&key) {
+                if e.pc_buf == pc_buf as usize {
+                    e.hash = 0;
+                    e.uav_gen = u64::MAX;
+                    e.export_src = export_src;
+                    e.watch_token = None;
+                    e.clean_hits = 0;
+                }
+            }
+        }
+    }
+    Some(pc_srv)
+}
+
 /// Decodes a raw 16-byte GCN `SQ_BUF_RSRC` (`V#`) buffer SRV descriptor from CE RAM into
 /// a cached PC `ID3D11Buffer` + `ID3D11ShaderResourceView`, honoring hardware endian-swap bits.
 unsafe fn get_or_create_raw_gcn_buf_srv(
@@ -7428,20 +7626,17 @@ unsafe fn get_or_create_raw_gcn_buf_srv(
     inner: *mut c_void,
     words: [u32; 4],
 ) -> *mut c_void {
-    struct CachedRawBuf {
-        pc_buf: usize,
-        pc_srv: usize,
-        byte_width: u32,
-        hash: u64,
-        uav_gen: u64,
-        watch_token: Option<tex_watch::WatchToken>,
-        clean_hits: u32,
-    }
-    struct RawBufCache {
-        map: HashMap<(usize, [u32; 4]), CachedRawBuf>,
-        order: VecDeque<(usize, [u32; 4])>,
-    }
     static CACHE: OnceLock<Mutex<RawBufCache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(RawBufCache::default()));
+    get_or_create_raw_gcn_buf_srv_in(this, inner, words, cache)
+}
+
+unsafe fn get_or_create_raw_gcn_buf_srv_in(
+    this: *mut c_void,
+    inner: *mut c_void,
+    words: [u32; 4],
+    cache: &Mutex<RawBufCache>,
+) -> *mut c_void {
 
     let va = (words[0] as usize) | (((words[1] & 0x0FFF) as usize) << 32);
     let endian_swap = (words[1] >> 14) & 3;
@@ -7483,9 +7678,38 @@ unsafe fn get_or_create_raw_gcn_buf_srv(
     if pc_dev.is_null() {
         return ptr::null_mut();
     }
-    lazy_readback_gpu_resident_uav(pc_dev as usize, inner, va, byte_len.min(16 * 1024 * 1024));
-    let avail = readable_cpu_prefix(va as *const c_void, byte_len.min(16 * 1024 * 1024));
-    let shadow_len = with_ce_uav_shadow(va, byte_len.min(16 * 1024 * 1024), |s| s.len()).unwrap_or(0);
+    let key = (pc_dev as usize, words);
+    let req_len = byte_len.min(16 * 1024 * 1024);
+    lazy_readback_gpu_resident_uav(pc_dev as usize, inner, va, req_len);
+    let gpu_elems = (req_len / (elem_stride.max(1) as usize)) as u32;
+    let gpu_len = (gpu_elems as usize) * (elem_stride.max(1) as usize);
+    if ctx_recorder(this).is_none()
+        && !inner.is_null()
+        && gpu_elems != 0
+        && gpu_len != 0
+        && !has_pending_gpu_resident_uav(pc_dev as usize, va, gpu_len)
+        && with_ce_uav_shadow(va, gpu_len, |_| ()).is_none()
+    {
+        if let Some(span) = memexport::find_gpu_span(this, va, gpu_len) {
+            if let Some(pc_srv) = try_raw_gcn_buf_srv_from_export(
+                pc_dev,
+                inner,
+                cache,
+                key,
+                span,
+                gpu_elems,
+                gpu_len,
+                elem_stride,
+                is_structured,
+                dxgi_fmt,
+                endian_swap,
+            ) {
+                return pc_srv;
+            }
+        }
+    }
+    let avail = readable_cpu_prefix(va as *const c_void, req_len);
+    let shadow_len = with_ce_uav_shadow(va, req_len, |s| s.len()).unwrap_or(0);
     let eff_len = byte_len.min(avail.max(shadow_len)).min(16 * 1024 * 1024);
     let num_elems = (eff_len / (elem_stride.max(1) as usize)) as u32;
     let upload_len = (num_elems as usize) * (elem_stride.max(1) as usize);
@@ -7494,19 +7718,13 @@ unsafe fn get_or_create_raw_gcn_buf_srv(
     }
     let shadow_copy = with_ce_uav_shadow(va, upload_len, |s| s.to_vec());
     let cur_uav_gen = memexport::generation(va, upload_len);
-    let key = (pc_dev as usize, words);
-    let cache = CACHE.get_or_init(|| {
-        Mutex::new(RawBufCache {
-            map: HashMap::new(),
-            order: VecDeque::new(),
-        })
-    });
     if tex_watch::enabled() && shadow_copy.is_none() {
         let hit = {
             let g = cache.lock().unwrap();
             g.map.get(&key).and_then(|e| {
                 (e.byte_width == upload_len as u32
                     && e.uav_gen == cur_uav_gen
+                    && e.export_src.2 == 0
                     && e.watch_token.as_ref().is_some_and(|t| tex_watch::is_clean(t, guest_bytes_hash)))
                     .then_some(e.pc_srv as *mut c_void)
             })
@@ -7529,12 +7747,15 @@ unsafe fn get_or_create_raw_gcn_buf_srv(
             } else {
                 let pc_buf = entry.pc_buf as *mut c_void;
                 let pc_srv = entry.pc_srv as *mut c_void;
-                let changed = entry.hash != hash || entry.uav_gen != cur_uav_gen;
+                let changed = entry.hash != hash
+                    || entry.uav_gen != cur_uav_gen
+                    || entry.export_src.2 != 0;
                 if changed && ctx_recorder(this).is_none() && !inner.is_null() {
                     entry.hash = hash;
                     entry.uav_gen = cur_uav_gen;
                     entry.watch_token = None;
                     entry.clean_hits = 0;
+                    entry.export_src = (0, 0, 0, 0);
                     drop(g);
                     let mut tmp;
                     let src_ptr = if endian_swap != 0 {
@@ -7638,6 +7859,7 @@ unsafe fn get_or_create_raw_gcn_buf_srv(
                 uav_gen: cur_uav_gen,
                 watch_token: None,
                 clean_hits: 0,
+                export_src: (0, 0, 0, 0),
             },
         );
         if replaced.is_none() {
