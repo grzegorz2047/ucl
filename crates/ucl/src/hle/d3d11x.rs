@@ -6353,6 +6353,10 @@ fn decode_gcn_img_dxgi_format(data_fmt: u32, num_fmt: u32, dst_sel: (u32, u32, u
     }
 }
 
+fn should_arm_watch(clean_hits: u32) -> bool {
+    clean_hits >= 2 && clean_hits.is_power_of_two()
+}
+
 /// Tells whether the guest bytes behind a cached texture or buffer changed. This runs for every
 /// raw descriptor of a draw, so up to 256 KiB is read in 8-byte words; larger data is sampled.
 /// Every step can be undone, so a change inside one word always gives another hash.
@@ -6555,6 +6559,8 @@ unsafe fn get_or_create_raw_gcn_srv(
         hash: u64,
         uav_gen: u64,
         gpu_uav_gen: u64,
+        watch_token: Option<tex_watch::WatchToken>,
+        clean_hits: u32,
     }
     struct RawTexCache {
         map: HashMap<(usize, [u32; 6]), CachedRawTex>,
@@ -6758,6 +6764,8 @@ unsafe fn get_or_create_raw_gcn_srv(
                                         hash: 0,
                                         uav_gen: 0,
                                         gpu_uav_gen: res_uav.write_gen,
+                                        watch_token: None,
+                                        clean_hits: 0,
                                     },
                                 );
                                 if !g.order.contains(&key) {
@@ -6815,6 +6823,32 @@ unsafe fn get_or_create_raw_gcn_srv(
         * (pitch_texels.max(width) as usize).div_ceil(block_w).next_multiple_of(32)
         * bpe;
     let cur_uav_gen = memexport::generation(va, src_span);
+    let fast_need_bytes = if is_legacy_tiled_2d {
+        let pe = if pitch_texels >= width { (pitch_texels as usize).div_ceil(block_w) } else { bw };
+        pe.next_multiple_of(32) * bh.next_multiple_of(32) * bpe
+    } else if tile_mode == 8 || tile_mode == 0 {
+        let pe = if pitch_texels >= width { (pitch_texels as usize).div_ceil(block_w) } else { bw };
+        if bh > 0 { (bh - 1) * (pe * bpe) + dst_row_pitch } else { 0 }
+    } else {
+        0
+    };
+    if tex_watch::enabled()
+        && fast_need_bytes > 0
+        && with_ce_uav_shadow(va, fast_need_bytes, |_| ()).is_none()
+    {
+        let hit = {
+            let g = cache.lock().unwrap();
+            g.map.get(&key).and_then(|e| {
+                (e.uav_gen == cur_uav_gen
+                    && e.gpu_uav_gen == 0
+                    && e.watch_token.as_ref().is_some_and(|t| tex_watch::is_clean(t, guest_bytes_hash)))
+                    .then_some(e.pc_srv as *mut c_void)
+            })
+        };
+        if let Some(srv) = hit {
+            return srv;
+        }
+    }
 
     // Fast-path source validation and hash before copying/detiling so unchanged cached
     // textures avoid per-draw allocations and detiling work.
@@ -6868,11 +6902,38 @@ unsafe fn get_or_create_raw_gcn_srv(
     };
 
     if raw_src_len > 0 {
-        let g = cache.lock().unwrap();
-        if let Some(entry) = g.map.get(&key) {
-            if entry.hash == raw_hash && entry.uav_gen == cur_uav_gen {
-                return entry.pc_srv as *mut c_void;
+        let (hit_srv, try_arm) = {
+            let mut g = cache.lock().unwrap();
+            if let Some(entry) = g.map.get_mut(&key) {
+                if entry.hash == raw_hash && entry.uav_gen == cur_uav_gen {
+                    entry.watch_token = None;
+                    entry.clean_hits = entry.clean_hits.saturating_add(1);
+                    let arm = tex_watch::enabled()
+                        && entry.gpu_uav_gen == 0
+                        && should_arm_watch(entry.clean_hits);
+                    (Some(entry.pc_srv as *mut c_void), arm)
+                } else {
+                    (None, false)
+                }
+            } else {
+                (None, false)
             }
+        };
+        if let Some(srv) = hit_srv {
+            if try_arm && with_ce_uav_shadow(va, raw_src_len, |_| ()).is_none() {
+                if let Some(tok) = tex_watch::arm_range(va, raw_src_len, guest_bytes_hash) {
+                    let rehash = guest_bytes_hash(std::slice::from_raw_parts(va as *const u8, raw_src_len));
+                    if rehash == raw_hash {
+                        let mut g = cache.lock().unwrap();
+                        if let Some(e) = g.map.get_mut(&key) {
+                            if e.hash == raw_hash && e.uav_gen == cur_uav_gen {
+                                e.watch_token = Some(tok);
+                            }
+                        }
+                    }
+                }
+            }
+            return srv;
         }
     }
 
@@ -6945,6 +7006,8 @@ unsafe fn get_or_create_raw_gcn_srv(
             if changed && ctx_recorder(this).is_none() && !inner.is_null() {
                 entry.hash = hash;
                 entry.uav_gen = cur_uav_gen;
+                entry.watch_token = None;
+                entry.clean_hits = 0;
                 drop(g);
                 let update: unsafe extern "system" fn(
                     *mut c_void,
@@ -7076,6 +7139,8 @@ unsafe fn get_or_create_raw_gcn_srv(
                 hash,
                 uav_gen: cur_uav_gen,
                 gpu_uav_gen: 0,
+                watch_token: None,
+                clean_hits: 0,
             },
         );
         g.order.push_back(key);
@@ -7163,6 +7228,8 @@ unsafe fn get_or_create_raw_gcn_buf_srv(
         byte_width: u32,
         hash: u64,
         uav_gen: u64,
+        watch_token: Option<tex_watch::WatchToken>,
+        clean_hits: u32,
     }
     struct RawBufCache {
         map: HashMap<(usize, [u32; 4]), CachedRawBuf>,
@@ -7220,11 +7287,6 @@ unsafe fn get_or_create_raw_gcn_buf_srv(
         return ptr::null_mut();
     }
     let shadow_copy = with_ce_uav_shadow(va, upload_len, |s| s.to_vec());
-    let raw_slice = match shadow_copy.as_deref() {
-        Some(s) => s,
-        None => std::slice::from_raw_parts(va as *const u8, upload_len),
-    };
-    let hash = guest_bytes_hash(raw_slice);
     let cur_uav_gen = memexport::generation(va, upload_len);
     let key = (pc_dev as usize, words);
     let cache = CACHE.get_or_init(|| {
@@ -7233,12 +7295,31 @@ unsafe fn get_or_create_raw_gcn_buf_srv(
             order: VecDeque::new(),
         })
     });
-    let stale_entry = {
+    if tex_watch::enabled() && shadow_copy.is_none() {
+        let hit = {
+            let g = cache.lock().unwrap();
+            g.map.get(&key).and_then(|e| {
+                (e.byte_width == upload_len as u32
+                    && e.uav_gen == cur_uav_gen
+                    && e.watch_token.as_ref().is_some_and(|t| tex_watch::is_clean(t, guest_bytes_hash)))
+                    .then_some(e.pc_srv as *mut c_void)
+            })
+        };
+        if let Some(srv) = hit {
+            return srv;
+        }
+    }
+    let raw_slice = match shadow_copy.as_deref() {
+        Some(s) => s,
+        None => std::slice::from_raw_parts(va as *const u8, upload_len),
+    };
+    let hash = guest_bytes_hash(raw_slice);
+    let (stale_entry, try_arm_srv) = {
         let mut g = cache.lock().unwrap();
         if let Some(entry) = g.map.get_mut(&key) {
             if entry.byte_width != upload_len as u32 {
                 g.order.retain(|k| k != &key);
-                g.map.remove(&key)
+                (g.map.remove(&key), None)
             } else {
                 let pc_buf = entry.pc_buf as *mut c_void;
                 let pc_srv = entry.pc_srv as *mut c_void;
@@ -7246,6 +7327,8 @@ unsafe fn get_or_create_raw_gcn_buf_srv(
                 if changed && ctx_recorder(this).is_none() && !inner.is_null() {
                     entry.hash = hash;
                     entry.uav_gen = cur_uav_gen;
+                    entry.watch_token = None;
+                    entry.clean_hits = 0;
                     drop(g);
                     let mut tmp;
                     let src_ptr = if endian_swap != 0 {
@@ -7262,12 +7345,35 @@ unsafe fn get_or_create_raw_gcn_buf_srv(
                     memexport::source_changed(pc_srv);
                     return pc_srv;
                 }
-                return pc_srv;
+                let arm = if !changed {
+                    entry.watch_token = None;
+                    entry.clean_hits = entry.clean_hits.saturating_add(1);
+                    tex_watch::enabled() && should_arm_watch(entry.clean_hits)
+                } else {
+                    false
+                };
+                (None, Some((pc_srv, arm)))
             }
         } else {
-            None
+            (None, None)
         }
     };
+    if let Some((pc_srv, arm)) = try_arm_srv {
+        if arm && shadow_copy.is_none() {
+            if let Some(tok) = tex_watch::arm_range(va, upload_len, guest_bytes_hash) {
+                let rehash = guest_bytes_hash(std::slice::from_raw_parts(va as *const u8, upload_len));
+                if rehash == hash {
+                    let mut g = cache.lock().unwrap();
+                    if let Some(e) = g.map.get_mut(&key) {
+                        if e.hash == hash && e.uav_gen == cur_uav_gen {
+                            e.watch_token = Some(tok);
+                        }
+                    }
+                }
+            }
+        }
+        return pc_srv;
+    }
     if let Some(old) = stale_entry {
         retire_cached_pc_srv(old.pc_srv as *mut c_void);
         let rel: unsafe extern "system" fn(*mut c_void) -> u32 =
@@ -7325,6 +7431,8 @@ unsafe fn get_or_create_raw_gcn_buf_srv(
                 byte_width: upload_len as u32,
                 hash,
                 uav_gen: cur_uav_gen,
+                watch_token: None,
+                clean_hits: 0,
             },
         );
         if replaced.is_none() {
@@ -15475,6 +15583,13 @@ mod tests {
         bytes[4] ^= 1;
         bytes[5] ^= 1;
         assert_eq!(guest_bytes_hash(&bytes), first);
+    }
+
+    #[test]
+    fn watch_arm_schedule_backs_off_by_powers_of_two() {
+        assert!(!should_arm_watch(0) && !should_arm_watch(1));
+        assert!(should_arm_watch(2) && !should_arm_watch(3));
+        assert!(should_arm_watch(4) && !should_arm_watch(5) && should_arm_watch(8));
     }
 
     #[test]
