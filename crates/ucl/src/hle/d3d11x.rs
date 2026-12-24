@@ -727,6 +727,7 @@ unsafe fn resident_pages(p: *const c_void, len: usize, allowed: u32) -> bool {
 /// all pages up to the end of a uniform region, which takes milliseconds in the 512 MB of
 /// guest memory of an emulator, so ask it only if the pages themselves don't answer.
 unsafe fn readable_cpu_prefix(p: *const c_void, need: usize) -> usize {
+    memexport::before_cpu_read(p as usize, need);
     // PAGE_READONLY, READWRITE, WRITECOPY and their executable forms.
     if resident_pages(p, need, 0x02 | 0x04 | 0x08 | 0x20 | 0x40 | 0x80) { need } else { readable_cpu_bytes(p) }
 }
@@ -939,6 +940,7 @@ unsafe fn sync_known_placement_buffer(
         && child.placement_size > 0
         && max_slice >= child.placement_size as usize
     {
+        memexport::before_cpu_read(va as usize, child.placement_size as usize);
         if placement_cache::unchanged(inner, child, va) {
             return child.placement_size;
         }
@@ -1014,7 +1016,6 @@ const SRV_QUARANTINE_CAP: usize = 4096;
 #[inline]
 fn register_pc_srv(pc_srv: *mut c_void) {
     if !pc_srv.is_null() {
-        memexport::source_changed(pc_srv);
         let pool = SRV_POOL.get_or_init(|| {
             Mutex::new(SrvLifetimePool {
                 quarantine: VecDeque::new(),
@@ -1670,6 +1671,12 @@ unsafe fn sc_blit_proxy_to_backbuffer(
     inner: *mut c_void,
     params: Option<&DxgixPresentArrayParams>,
 ) {
+    if !obj.dev_wrapper.is_null() {
+        let dev = &*(obj.dev_wrapper as *const D3D11DeviceXObj);
+        if !dev.ctx_wrapper.is_null() {
+            memexport::flush_all(dev.ctx_wrapper);
+        }
+    }
     let proxy = obj.proxy_tex.load(Ordering::Acquire) as *mut c_void;
     if proxy.is_null() || obj.dev_wrapper.is_null() {
         return;
@@ -4645,8 +4652,10 @@ unsafe extern "system" fn ctx_get_device(this: *mut c_void, out: *mut *mut c_voi
     }
 }
 unsafe extern "system" fn ctx_noop(_: *mut c_void, _: usize, _: usize, _: usize, _: usize) -> HRESULT { S_OK }
-unsafe extern "system" fn ctx_insert_fence(_: *mut c_void, _: u32) -> u64 {
-    FENCE_COUNTER.fetch_add(1, Ordering::Relaxed)
+unsafe extern "system" fn ctx_insert_fence(this: *mut c_void, _: u32) -> u64 {
+    let fence = FENCE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    memexport::note_fence(this, fence);
+    fence
 }
 
 unsafe fn bind_single_slot(inner: *mut c_void, pc_slot_idx: usize, slot: u32, obj: *mut c_void) {
@@ -4729,11 +4738,13 @@ unsafe fn ctx_record_sync_buf_range(
     if bw == 0 || dst_offset >= bw {
         return desc.ByteWidth;
     }
+    let is_cb = (desc.BindFlags & 4) != 0;
+    let flush_len = if is_cb { bw } else { (bw - dst_offset).min(max_len) };
+    memexport::before_cpu_read(src_va as usize, flush_len);
     let avail = readable_cpu_bytes(src_va);
     if avail == 0 {
         return desc.ByteWidth;
     }
-    let is_cb = (desc.BindFlags & 4) != 0;
     if is_cb && dst_offset != 0 {
         return desc.ByteWidth;
     }
@@ -5337,6 +5348,7 @@ unsafe fn upload_vertex_range(inner: *mut c_void, vb: &mut BoundPlacementBuf, ve
     }
     let Some(address) = vb.base_va.checked_add(off) else { return };
     let src = address as *const c_void;
+    memexport::before_cpu_read(address, end - off);
     let len = (end - off).min(readable_cpu_bytes(src));
     if len == 0 {
         return;
@@ -5416,6 +5428,7 @@ unsafe fn ctx_sync_pending_indexed(
         && matches!(idx_stride, 2 | 4)
         && ib_needed <= v2.bound_ib.byte_width as usize
     {
+        memexport::before_cpu_read(v2.bound_ib.base_va, ib_needed);
         if readable_cpu_bytes(v2.bound_ib.base_va as *const c_void) >= ib_needed {
             let mut max_idx: u32 = 0;
             if idx_stride == 2 {
@@ -5492,6 +5505,11 @@ unsafe extern "system" fn ctx_flush_gpu_cache_range(
     STAT_GPU_FLUSH.fetch_add(1, Ordering::Relaxed);
     if (*(this as *const D3D11ContextXObj)).abi_v2 == 0 {
         return;
+    }
+    if p_base.is_null() || size_bytes == 0 {
+        memexport::flush_all(this);
+    } else {
+        memexport::before_cpu_read(p_base as usize, size_bytes);
     }
     let v2 = &mut *(this as *mut D3D11ContextXV2Obj);
     let mark_dirty = |entry: &mut BoundPlacementBuf| {
@@ -6672,6 +6690,7 @@ unsafe fn get_or_create_raw_gcn_srv(
 
     // Fast path: if a persistent GPU-resident CS UAV covers this linear 32bpp texture,
     // copy directly GPU-to-GPU via compute shader with zero CPU staging readback or upload.
+    memexport::before_cpu_read(va, bh.saturating_mul(dst_row_pitch));
     if let Some(res_uav) = lookup_gpu_resident_uav(pc_dev as usize, va, bh.saturating_mul(dst_row_pitch)) {
         if let Some((copy_mode, src_pitch)) = raw_uav_gpu_copy_mode(
             tile_mode,
@@ -7030,7 +7049,6 @@ unsafe fn get_or_create_raw_gcn_srv(
                     dst_row_pitch as u32,
                     linear_mip0.len() as u32,
                 );
-                memexport::source_changed(pc_srv);
                 return pc_srv;
             }
             return pc_srv;
@@ -7345,7 +7363,6 @@ unsafe fn get_or_create_raw_gcn_buf_srv(
                         *mut c_void, *mut c_void, u32, *const c_void, *const c_void, u32, u32,
                     ) = std::mem::transmute(pc_slot(inner, 48));
                     update(inner, pc_buf, 0, ptr::null(), src_ptr, 0, 0);
-                    memexport::source_changed(pc_srv);
                     return pc_srv;
                 }
                 let arm = if !changed {
@@ -7990,6 +8007,7 @@ unsafe fn bind_ce_inline_uav(
         return false;
     };
     let (va, stride, num_records, byte_len) = (desc.va, desc.stride, desc.num_records, desc.byte_len);
+    memexport::before_cpu_read(va, byte_len);
     let writable_bytes = writable_cpu_bytes(va as *const c_void);
     let readable_bytes = if writable_bytes >= byte_len {
         writable_bytes
@@ -9182,22 +9200,26 @@ unsafe extern "system" fn ctx_set_fast_resources_from_batch_debug(
 ) {
     replay_ce_packets(this, p_batch, size, true);
 }
-unsafe extern "system" fn ctx_write_value_eop(_this: *mut c_void, dst: *mut u32, val: u32, _flags: u32) {
+unsafe extern "system" fn ctx_write_value_eop(this: *mut c_void, dst: *mut u32, val: u32, _flags: u32) {
+    memexport::flush_all(this);
     if !dst.is_null() {
         ptr::write_volatile(dst, val);
     }
 }
-unsafe extern "system" fn ctx_write_value_eop64(_this: *mut c_void, dst: *mut u64, val: u64, _flags: u32) {
+unsafe extern "system" fn ctx_write_value_eop64(this: *mut c_void, dst: *mut u64, val: u64, _flags: u32) {
+    memexport::flush_all(this);
     if !dst.is_null() {
         ptr::write_volatile(dst, val);
     }
 }
 unsafe extern "system" fn ctx_copy_mem_to_mem(_this: *mut c_void, dst: *mut u8, src: *const u8, sz: usize) {
+    memexport::before_cpu_read_all();
     if !dst.is_null() && !src.is_null() && sz > 0 {
         ptr::copy(src, dst, sz);
     }
 }
 unsafe extern "system" fn ctx_fill_mem_u32(_this: *mut c_void, dst: *mut u32, sz: usize, val: u32) {
+    memexport::before_cpu_read_all();
     if !dst.is_null() && sz >= 4 && !gpu_fill::fill(dst, sz, val) {
         static WARNED: AtomicBool = AtomicBool::new(false);
         if !WARNED.swap(true, Ordering::Relaxed) {
@@ -10126,6 +10148,7 @@ unsafe extern "system" fn ctx_map(
         STAT_MAP_OK.fetch_add(1, Ordering::Relaxed);
         return S_OK;
     }
+    memexport::flush_all(this);
     let inner = ctx_inner(this);
     let pc_flags = map_flags & 0x0010_0000; // only D3D11_MAP_FLAG_DO_NOT_WAIT is valid on PC
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32, u32, *mut c_void) -> HRESULT =
@@ -10408,6 +10431,7 @@ unsafe extern "system" fn ctx_dispatch(this: *mut c_void, x: u32, y: u32, z: u32
     if DIAG_TRACE_ACTIVE.load(Ordering::Relaxed) {
         DIAG_PASS_DISPATCH.fetch_add(1, Ordering::Relaxed);
     }
+    memexport::flush_all(this);
     let (saved_rtvs, saved_dsv, had_om) = save_and_unbind_om_for_dispatch(inner);
     ctx_drain_ce_ring(this);
     v2_flush_pending_cbs(this);
@@ -10433,6 +10457,7 @@ unsafe extern "system" fn ctx_dispatch_indirect(this: *mut c_void, buf: *mut c_v
     if DIAG_TRACE_ACTIVE.load(Ordering::Relaxed) {
         DIAG_PASS_DISPATCH.fetch_add(1, Ordering::Relaxed);
     }
+    memexport::flush_all(this);
     let (saved_rtvs, saved_dsv, had_om) = save_and_unbind_om_for_dispatch(inner);
     ctx_drain_ce_ring(this);
     v2_flush_pending_cbs(this);
@@ -10574,6 +10599,7 @@ unsafe extern "system" fn ctx_clear_state(this: *mut c_void) {
         // without emitting a ClearState that would wipe the immediate context on ExecuteCommandList.
         return;
     }
+    memexport::flush_all(this);
     let inner = ctx_inner(this);
     if (*(this as *const D3D11ContextXObj)).abi_v2 == 1 {
         let v2 = &mut *(this as *mut D3D11ContextXV2Obj);
@@ -10590,6 +10616,16 @@ unsafe extern "system" fn ctx_clear_state(this: *mut c_void) {
     v2_clear_srv_shadow(this);
     v2_clear_cb_shadow(this);
     let f: unsafe extern "system" fn(*mut c_void) = std::mem::transmute(pc_slot(inner, 110));
+    f(inner);
+}
+
+unsafe extern "system" fn ctx_flush(this: *mut c_void) {
+    if ctx_recorder(this).is_some() {
+        return;
+    }
+    memexport::flush_all(this);
+    let inner = ctx_inner(this);
+    let f: unsafe extern "system" fn(*mut c_void) = std::mem::transmute(pc_slot(inner, 111));
     f(inner);
 }
 
@@ -11045,6 +11081,9 @@ unsafe extern "system" fn ctx_update_subresource(
     depth_pitch: u32,
 ) {
     finish_vertex_ranges(this, Some(dst));
+    if !src_data.is_null() {
+        memexport::before_cpu_read_all();
+    }
     let pc_dst = unwrap_pc_child(dst);
     if let Some(rec) = ctx_recorder(this) {
         if pc_dst.is_null() || src_data.is_null() {
@@ -11285,9 +11324,24 @@ unsafe extern "system" fn ctx_end(this: *mut c_void, q: *mut c_void) {
         rec.cmds.push(RecCmd::End(RetainedPc::from_raw(unwrap_pc_child(q))));
         return;
     }
+    memexport::flush_all(this);
     let inner = ctx_inner(this);
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void) = std::mem::transmute(pc_slot(inner, 28));
     f(inner, unwrap_pc_child(q));
+}
+
+unsafe extern "system" fn ctx_get_data(
+    this: *mut c_void,
+    q: *mut c_void,
+    data: *mut c_void,
+    sz: u32,
+    flags: u32,
+) -> HRESULT {
+    memexport::flush_all(this);
+    let inner = ctx_inner(this);
+    let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void, u32, u32) -> HRESULT =
+        std::mem::transmute(pc_slot(inner, 29));
+    f(inner, unwrap_pc_child(q), data, sz, flags)
 }
 unsafe extern "system" fn ctx_set_predication(this: *mut c_void, pred: *mut c_void, val: i32) {
     if let Some(rec) = ctx_recorder(this) {
@@ -11708,7 +11762,7 @@ ctx_fwd!(ctx_p13, 13); ctx_u1!(ctx_p14, 14); ctx_u1!(ctx_p15, 15);
 ctx_cb_arr!(ctx_p16, 16, 4); ctx_u1!(ctx_p17, 17); ctx_arr23!(ctx_p18, 18);
 ctx_cb_arr!(ctx_p22, 22, 3); ctx_fwd!(ctx_p24, 24); ctx_arr23!(ctx_p25, 25);
 ctx_arr23!(ctx_p26, 26); ctx_u1!(ctx_p27, 27); ctx_u1!(ctx_p28, 28);
-ctx_u1!(ctx_p29, 29); ctx_u1!(ctx_p30, 30); ctx_arr23!(ctx_p31, 31);
+ctx_u1!(ctx_p30, 30); ctx_arr23!(ctx_p31, 31);
 ctx_arr23!(ctx_p32, 32);
 ctx_u1!(ctx_p35, 35); ctx_u1!(ctx_p36, 36);
 ctx_fwd!(ctx_p38, 38); ctx_u1!(ctx_p39, 39); ctx_u1!(ctx_p40, 40);
@@ -11717,6 +11771,7 @@ ctx_fwd!(ctx_p44, 44); ctx_fwd!(ctx_p45, 45);
 ctx_u1!(ctx_p48, 48);
 ctx_u1!(ctx_p50, 50); ctx_u1!(ctx_p51, 51); ctx_u1!(ctx_p52, 52);
 unsafe extern "system" fn ctx_exec_command_list(this: *mut c_void, cmd_list: *mut c_void, restore: i32) {
+    memexport::before_cpu_read_all();
     finish_vertex_ranges(this, None);
     let n = STAT_EXEC_CL.fetch_add(1, Ordering::Relaxed);
     if !cmd_list.is_null() && (*(cmd_list as *const D3D11CmdListObj)).magic == CMDLIST_WRAPPER_MAGIC {
@@ -11766,7 +11821,7 @@ ctx_fwd!(ctx_p98, 98); ctx_fwd!(ctx_p99, 99); ctx_fwd!(ctx_p100, 100);
 ctx_fwd!(ctx_p101, 101); ctx_fwd!(ctx_p102, 102); ctx_fwd!(ctx_p103, 103);
 ctx_fwd!(ctx_p104, 104); ctx_fwd!(ctx_p105, 105); ctx_fwd!(ctx_p106, 106);
 ctx_fwd!(ctx_p107, 107); ctx_fwd!(ctx_p108, 108); ctx_fwd!(ctx_p109, 109);
-ctx_fwd!(ctx_p110, 110); ctx_fwd!(ctx_p111, 111); ctx_fwd!(ctx_p112, 112);
+ctx_fwd!(ctx_p110, 110); ctx_fwd!(ctx_p112, 112);
 ctx_fwd!(ctx_p113, 113); ctx_fwd!(ctx_p114, 114);
 
 fn context_x_vtbl() -> &'static [usize; CTX_VTBL_LEN] {
@@ -11804,7 +11859,7 @@ fn context_x_vtbl() -> &'static [usize; CTX_VTBL_LEN] {
         s[27] = ctx_p26 as usize; // VSSetSamplers
         s[28] = ctx_begin as usize; // Begin
         s[29] = ctx_end as usize; // End
-        s[30] = ctx_p29 as usize; // GetData
+        s[30] = ctx_get_data as usize; // GetData
         s[31] = ctx_set_predication as usize; // SetPredication
         s[32] = ctx_p31 as usize; // GSSetShaderResources
         s[33] = ctx_p32 as usize; // GSSetSamplers
@@ -11838,7 +11893,7 @@ fn context_x_vtbl() -> &'static [usize; CTX_VTBL_LEN] {
         s[101] = ctx_p100 as usize; s[102] = ctx_p101 as usize; s[103] = ctx_p102 as usize;
         s[104] = ctx_p103 as usize; s[105] = ctx_p104 as usize; s[106] = ctx_p105 as usize;
         s[107] = ctx_p106 as usize; s[108] = ctx_p107 as usize; s[109] = ctx_p108 as usize;
-        s[110] = ctx_p109 as usize; s[111] = ctx_clear_state as usize; s[112] = ctx_p111 as usize;
+        s[110] = ctx_p109 as usize; s[111] = ctx_clear_state as usize; s[112] = ctx_flush as usize;
         s[113] = ctx_p112 as usize; s[114] = ctx_p113 as usize; s[115] = ctx_finish_command_list as usize;
         // ID3D11DeviceContextX (ABI 6.2.11064..6.2.11294, starting at slot 141 = PIXBeginEvent):
         s[155] = ctx_insert_fence as usize;
@@ -12101,6 +12156,64 @@ unsafe extern "system" fn dev_release(this: *mut c_void) -> u32 {
     }
 }
 
+unsafe fn flush_initial_tex_data(
+    dim: u32,
+    width: u32,
+    height: u32,
+    depth: u32,
+    array_sz: u32,
+    mip_levels: u32,
+    fmt: u32,
+    data: *const c_void,
+) {
+    if data.is_null() {
+        return;
+    }
+    let Some((elem_log2, blk_dim)) = crate::hle::xg::element(fmt) else {
+        memexport::before_cpu_read_all();
+        return;
+    };
+    let (bpe, blk) = (1usize << elem_log2, (blk_dim as usize).max(1));
+    let max_dim = width.max(height).max(depth).max(1);
+    let max_mips = (u32::BITS - max_dim.leading_zeros()).max(1);
+    let mips = if mip_levels == 0 { max_mips } else { mip_levels.min(max_mips) } as usize;
+    let slices = array_sz.max(1) as usize;
+    let Some(total) = slices.checked_mul(mips) else {
+        memexport::before_cpu_read_all();
+        return;
+    };
+    let subs = std::slice::from_raw_parts(data.cast::<D3D11_SUBRESOURCE_DATA>(), total);
+    for (idx, sub) in subs.iter().enumerate() {
+        if sub.pSysMem.is_null() {
+            continue;
+        }
+        let m = idx % mips;
+        let w = (width >> m).max(1) as usize;
+        let h = (height >> m).max(1) as usize;
+        let dp = (depth >> m).max(1) as usize;
+        let bytes = match dim {
+            1 => w.div_ceil(blk).checked_mul(bpe),
+            2 => {
+                let row = if sub.SysMemPitch != 0 {
+                    Some(sub.SysMemPitch as usize)
+                } else {
+                    w.div_ceil(blk).checked_mul(bpe)
+                };
+                row.and_then(|rp| rp.checked_mul(h.div_ceil(blk)))
+            }
+            3 if sub.SysMemSlicePitch != 0 => (sub.SysMemSlicePitch as usize).checked_mul(dp),
+            _ => None,
+        };
+        match bytes {
+            Some(len) => memexport::before_cpu_read(sub.pSysMem as usize, len),
+            None => {
+                memexport::before_cpu_read_all();
+                return;
+            }
+        }
+    }
+}
+
 unsafe extern "system" fn dev_create_buffer(
     this: *mut c_void,
     desc: *const D3D11_BUFFER_DESC,
@@ -12112,6 +12225,10 @@ unsafe extern "system" fn dev_create_buffer(
     d.MiscFlags = convert_misc_flags(d.MiscFlags);
     if d.Usage == D3D11_USAGE_IMMUTABLE && data.is_null() {
         d.Usage = D3D11_USAGE_DEFAULT;
+    }
+    if !data.is_null() {
+        let src = (*data.cast::<D3D11_SUBRESOURCE_DATA>()).pSysMem;
+        memexport::before_cpu_read(src as usize, d.ByteWidth as usize);
     }
     STAT_CREATE_BUF.fetch_add(1, Ordering::Relaxed);
     let f: unsafe extern "system" fn(*mut c_void, *const D3D11_BUFFER_DESC, *const c_void, *mut *mut c_void) -> HRESULT =
@@ -12159,6 +12276,7 @@ unsafe extern "system" fn dev_create_tex1d(
     if d.Usage == D3D11_USAGE_IMMUTABLE && data.is_null() {
         d.Usage = D3D11_USAGE_DEFAULT;
     }
+    flush_initial_tex_data(1, d.Width, 1, 1, d.ArraySize, d.MipLevels, d.Format.0 as u32, data);
     let f: unsafe extern "system" fn(*mut c_void, *const D3D11_TEXTURE1D_DESC, *const c_void, *mut *mut c_void) -> HRESULT =
         std::mem::transmute(pc_slot(obj.inner, 4));
     let mut pc_out: *mut c_void = ptr::null_mut();
@@ -12195,6 +12313,9 @@ unsafe extern "system" fn dev_create_tex2d(
     if d.Usage == D3D11_USAGE_IMMUTABLE && data.is_null() {
         d.Usage = D3D11_USAGE_DEFAULT;
     }
+    flush_initial_tex_data(
+        2, d.Width, d.Height, 1, d.ArraySize, d.MipLevels, d.Format.0 as u32, data,
+    );
     STAT_CREATE_TEX2D.fetch_add(1, Ordering::Relaxed);
     let f: unsafe extern "system" fn(*mut c_void, *const D3D11_TEXTURE2D_DESC, *const c_void, *mut *mut c_void) -> HRESULT =
         std::mem::transmute(pc_slot(obj.inner, 5));
@@ -12259,6 +12380,7 @@ unsafe extern "system" fn dev_create_tex3d(
     if d.Usage == D3D11_USAGE_IMMUTABLE && data.is_null() {
         d.Usage = D3D11_USAGE_DEFAULT;
     }
+    flush_initial_tex_data(3, d.Width, d.Height, d.Depth, 1, d.MipLevels, d.Format.0 as u32, data);
     let f: unsafe extern "system" fn(*mut c_void, *const D3D11_TEXTURE3D_DESC, *const c_void, *mut *mut c_void) -> HRESULT =
         std::mem::transmute(pc_slot(obj.inner, 6));
     let mut pc_out: *mut c_void = ptr::null_mut();
@@ -13048,8 +13170,13 @@ unsafe extern "system" fn dev_get_immediate_ctx(this: *mut c_void, out: *mut *mu
 unsafe extern "system" fn dev_set_private_data_gfx(_: *mut c_void, _: *const Guid, _: *const c_void) -> HRESULT {
     S_OK
 }
-unsafe extern "system" fn dev_is_fence_pending(_: *mut c_void, _: u64) -> i32 { 0 }
-unsafe extern "system" fn dev_is_res_pending(_: *mut c_void, _: *mut c_void) -> i32 { 0 }
+unsafe extern "system" fn dev_is_fence_pending(_: *mut c_void, fence: u64) -> i32 {
+    memexport::flush_for_fence(fence)
+}
+unsafe extern "system" fn dev_is_res_pending(_: *mut c_void, _: *mut c_void) -> i32 {
+    memexport::before_cpu_read_all();
+    0
+}
 
 /// On console D3D11.X unified memory, a `DEFAULT` placement buffer created with
 /// `D3D11_BIND_SHADER_RESOURCE` (`0x8`) may also be bound through a UAV (for example,
@@ -13109,6 +13236,9 @@ unsafe extern "system" fn dev_create_placement_buffer(
         d.ByteWidth = 16 * 1024 * 1024;
     }
     let init = D3D11_SUBRESOURCE_DATA { pSysMem: va, SysMemPitch: 0, SysMemSlicePitch: 0 };
+    if !va.is_null() {
+        memexport::before_cpu_read(va as usize, d.ByteWidth as usize);
+    }
     let has_readable = !va.is_null() && readable_cpu_bytes(va) >= d.ByteWidth as usize;
     let init_ptr = if has_readable { &init as *const _ as *const c_void } else { ptr::null() };
     let hr = dev_create_buffer(this, &d, init_ptr, out);
@@ -13244,6 +13374,7 @@ unsafe fn sync_streamed_texture(
     for (m, &mip) in pending.layout[..prev].iter().enumerate().rev() {
         let src = (pending.va + mip.offset) as *const c_void;
         let size = mip.pitch_elems * mip.height_elems * bpe;
+        memexport::before_cpu_read(src as usize, size);
         if m + 1 < prev && readable_cpu_bytes(src) == 0 { break; }
         // Physical pages can be mapped as separate adjacent regions, or
         // change while streaming. Copy a complete level before detiling.
@@ -13762,6 +13893,7 @@ unsafe fn upload_addressed_srv_with_endian(
             return false;
         }
         let bytes = (available / stride).min(elements as usize) * stride;
+        memexport::before_cpu_read(va as usize, bytes);
         if d3d11_dump_enabled() {
             static DUMP_T65_N: AtomicU32 = AtomicU32::new(0);
             let dn = DUMP_T65_N.fetch_add(1, Ordering::Relaxed);
@@ -13808,6 +13940,7 @@ unsafe fn upload_addressed_srv_with_endian(
     if desc.Usage != D3D11_USAGE_DEFAULT || bytes == 0 || available < bytes {
         return false;
     }
+    memexport::before_cpu_read(va as usize, bytes);
     if d3d11_dump_enabled() {
         static DUMP_T64_N: AtomicU32 = AtomicU32::new(0);
         let dn = DUMP_T64_N.fetch_add(1, Ordering::Relaxed);
@@ -14028,7 +14161,9 @@ unsafe extern "system" fn dma_copy_subresource_region(
 
 unsafe extern "system" fn dma_noop(_: *mut c_void, _: usize, _: usize, _: usize, _: usize) -> HRESULT { S_OK }
 unsafe extern "system" fn dma_insert_fence(_: *mut c_void, _: u32) -> u64 {
-    FENCE_COUNTER.fetch_add(1, Ordering::Relaxed)
+    let fence = FENCE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    memexport::note_fence_all(fence);
+    fence
 }
 
 fn dma_engine_ctx_vtbl_v1() -> &'static [usize; 64] {
@@ -14763,14 +14898,24 @@ unsafe fn build_detiled_subresources(
     let array_sz = d.ArraySize.max(1) as usize;
     let max_mips = ((d.Width.max(d.Height).max(1) as f64).log2().floor() as u32) + 1;
     let mips = if d.MipLevels == 0 { max_mips } else { d.MipLevels.min(max_mips) } as usize;
+    // GCN stores a compressed cube mip-major, with two padding slices after
+    // the six faces. Only the six actual faces are D3D11 subresources.
+    let cube = d.MiscFlags & 0x4 != 0 && array_sz == 6 && blk_dim == 4;
+    let row_bytes = (d.Width as usize)
+        .next_multiple_of(32)
+        .saturating_mul(bpe)
+        .next_multiple_of(256);
+    let array_slots = if cube { 8 } else { array_sz };
+    let span = row_bytes
+        .saturating_mul((d.Height as usize).next_multiple_of(32))
+        .saturating_mul(array_slots)
+        .saturating_mul(2);
+    memexport::before_cpu_read(va as usize, span.min(avail));
     let src = std::slice::from_raw_parts(va as *const u8, avail);
 
     let mut bufs: Vec<Vec<u8>> = Vec::with_capacity(array_sz * mips);
     let mut subs: Vec<D3D11_SUBRESOURCE_DATA> = Vec::with_capacity(array_sz * mips);
 
-    // GCN stores a compressed cube mip-major, with two padding slices after
-    // the six faces. Only the six actual faces are D3D11 subresources.
-    let cube = d.MiscFlags & 0x4 != 0 && array_sz == 6 && blk_dim == 4;
     let thin = tile_mode == 14 || (tile_mode == 13 && cube);
     let xg_tex = if tile_mode != 8 && !thin {
         let mut d12 = [0u8; 0x38];

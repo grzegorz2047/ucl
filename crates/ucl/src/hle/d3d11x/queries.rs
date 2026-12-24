@@ -60,6 +60,7 @@ impl Command {
             rec.cmds.push(RecCmd::Query(self));
             S_OK
         } else {
+            super::memexport::before_cpu_read_all();
             self.execute()
         }
     }
