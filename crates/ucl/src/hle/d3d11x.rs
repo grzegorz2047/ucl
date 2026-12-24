@@ -9124,6 +9124,7 @@ fn ce_uav_shadow_store() -> &'static Mutex<CeUavShadowStore> {
 }
 
 fn ce_uav_shadow_store_write(va: usize, src: &[u8]) {
+    let _no_suspend = crate::hle::kernelx::process::enter_no_suspend();
     let mut g = ce_uav_shadow_store().lock().unwrap();
     if let Some(pos) = g.entries.iter().position(|e| e.va == va) {
         let mut entry = g.entries.remove(pos).unwrap();
@@ -9143,6 +9144,7 @@ fn ce_uav_shadow_remove(va: usize) {
     if !HAS_CE_UAV_SHADOWS.load(Ordering::Acquire) {
         return;
     }
+    let _no_suspend = crate::hle::kernelx::process::enter_no_suspend();
     let mut g = ce_uav_shadow_store().lock().unwrap();
     g.entries.retain(|e| e.va != va);
     if g.entries.is_empty() {
@@ -9155,6 +9157,7 @@ fn with_ce_uav_shadow<R>(va: usize, len: usize, f: impl FnOnce(&[u8]) -> R) -> O
         return None;
     }
     let end = va.checked_add(len)?;
+    let _no_suspend = crate::hle::kernelx::process::enter_no_suspend();
     let g = ce_uav_shadow_store().lock().unwrap();
     for entry in g.entries.iter().rev() {
         let e_end = entry.va.saturating_add(entry.data.len());

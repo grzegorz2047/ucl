@@ -111,10 +111,12 @@ struct DirtyEntry {
 // Lock order (strictly acyclic):
 // 1. `kernelx::process::enter_no_suspend()` — entered before `DIRTY`, any `Mutex<Inner>`,
 //    or `WRITTEN`, dropped after all of them so `priority.rs` cannot suspend a lock holder.
-// 2. `DIRTY` registry mutex — snapshot `Arc` entries or update, then DROP before `Inner`.
-// 3. Per-context `Mutex<Inner>` — NEVER hold across `DIRTY`, another `Inner`,
-//    `vertex_registers`, `readable_cpu_prefix`, `overwritten_all`, or re-entrant calls.
-// 4. Leaf locks: `WRITTEN` and `CE_UAV_SHADOWS`.
+// 2. Per-context `Mutex<Inner>` — NEVER hold across another `Inner`, `vertex_registers`,
+//    `readable_cpu_prefix`, `overwritten_all`, or re-entrant calls.
+// 3. `DIRTY` registry mutex — snapshot `Arc` entries or update. May be taken under `Inner`,
+//    NEVER the other way round. A thread other than the render thread has to update it under
+//    `Inner`, or it could remove an entry that a draw has made since.
+// 4. Leaf locks: `WRITTEN`, `CE_UAV_SHADOWS` and the state of `tex_watch`.
 static DIRTY: Mutex<Vec<DirtyEntry>> = Mutex::new(Vec::new());
 static DIRTY_COUNT: AtomicUsize = AtomicUsize::new(0);
 static DIRTY_LO: AtomicUsize = AtomicUsize::new(usize::MAX);
@@ -219,8 +221,8 @@ impl State {
     fn detach_inner(&mut self) {
         let Some(arc) = self.0.take() else { return };
         let _no_suspend = enter_no_suspend();
-        unregister_arc(&arc);
         let mut g = arc.lock().unwrap_or_else(|e| e.into_inner());
+        unregister_arc(&arc);
         for (idx, buf) in [(0usize, g.byte.buf.as_ptr()), (1usize, g.dword.buf.as_ptr())] {
             if !buf.is_null() {
                 let _ = VIEWS[idx].compare_exchange(
@@ -497,15 +499,12 @@ fn settle_or_drop_for_overwrite(buf_filter: Option<*mut c_void>) {
     let tid = cur_tid();
     let _no_suspend = enter_no_suspend();
     for arc in snapshot_dirty(None) {
-        let meta = {
-            let mut g = arc.lock().unwrap_or_else(|e| e.into_inner());
-            if g.dirty != 0 {
-                let drop_only = !can_touch_inner(g.owner_tid, tid);
-                unsafe { flush_dirty_inner(&mut g, None, buf_filter, drop_only); }
-            }
-            entry_meta(&mut g)
-        };
-        sync_dirty_entry(&arc, meta);
+        let mut g = arc.lock().unwrap_or_else(|e| e.into_inner());
+        if g.dirty != 0 {
+            let drop_only = !can_touch_inner(g.owner_tid, tid);
+            unsafe { flush_dirty_inner(&mut g, None, buf_filter, drop_only); }
+        }
+        sync_dirty_entry(&arc, entry_meta(&mut g));
     }
 }
 
@@ -583,20 +582,17 @@ fn flush_registry_matching(range: Option<(usize, usize)>, filter_fence: Option<u
     let mut pending = 0i32;
     let _no_suspend = enter_no_suspend();
     for arc in snapshot_dirty(filter_fence) {
-        let meta = {
-            let mut g = arc.lock().unwrap_or_else(|e| e.into_inner());
-            let fence_ok = filter_fence.is_none_or(|f| g.dirty_fence != 0 && g.dirty_fence <= f);
-            if g.dirty != 0 && fence_ok {
-                if can_touch_inner(g.owner_tid, tid) {
-                    unsafe { flush_dirty_inner(&mut g, range, None, false); }
-                } else {
-                    g.flush_requested = true;
-                    pending = 1;
-                }
+        let mut g = arc.lock().unwrap_or_else(|e| e.into_inner());
+        let fence_ok = filter_fence.is_none_or(|f| g.dirty_fence != 0 && g.dirty_fence <= f);
+        if g.dirty != 0 && fence_ok {
+            if can_touch_inner(g.owner_tid, tid) {
+                unsafe { flush_dirty_inner(&mut g, range, None, false); }
+            } else {
+                g.flush_requested = true;
+                pending = 1;
             }
-            entry_meta(&mut g)
-        };
-        sync_dirty_entry(&arc, meta);
+        }
+        sync_dirty_entry(&arc, entry_meta(&mut g));
     }
     pending
 }
@@ -606,18 +602,15 @@ pub(super) unsafe fn flush_all(this: *mut c_void) {
     let Some(arc) = state_arc(this, false) else { return };
     let tid = cur_tid();
     let _no_suspend = enter_no_suspend();
-    let meta = {
-        let mut g = arc.lock().unwrap_or_else(|e| e.into_inner());
-        if g.dirty != 0 {
-            if can_touch_inner(g.owner_tid, tid) {
-                flush_dirty_inner(&mut g, None, None, false);
-            } else {
-                g.flush_requested = true;
-            }
+    let mut g = arc.lock().unwrap_or_else(|e| e.into_inner());
+    if g.dirty != 0 {
+        if can_touch_inner(g.owner_tid, tid) {
+            flush_dirty_inner(&mut g, None, None, false);
+        } else {
+            g.flush_requested = true;
         }
-        entry_meta(&mut g)
-    };
-    sync_dirty_entry(&arc, meta);
+    }
+    sync_dirty_entry(&arc, entry_meta(&mut g));
 }
 
 /// Associates `fence` with any currently dirty ranges on `this`.
@@ -646,14 +639,11 @@ pub(super) fn note_fence_all(fence: u64) {
     if fence == 0 || DIRTY_COUNT.load(Ordering::Acquire) == 0 { return; }
     let _no_suspend = enter_no_suspend();
     for arc in snapshot_dirty(None) {
-        let meta = {
-            let mut g = arc.lock().unwrap_or_else(|e| e.into_inner());
-            if g.dirty != 0 && (g.dirty_fence == 0 || fence < g.dirty_fence) {
-                g.dirty_fence = fence;
-            }
-            entry_meta(&mut g)
-        };
-        sync_dirty_entry(&arc, meta);
+        let mut g = arc.lock().unwrap_or_else(|e| e.into_inner());
+        if g.dirty != 0 && (g.dirty_fence == 0 || fence < g.dirty_fence) {
+            g.dirty_fence = fence;
+        }
+        sync_dirty_entry(&arc, entry_meta(&mut g));
     }
 }
 
