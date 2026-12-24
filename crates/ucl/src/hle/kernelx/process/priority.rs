@@ -15,6 +15,18 @@ const MAX_HELPER_LOGS: u32 = 32;
 const INHERIT_PRIORITY: i32 = 15;
 
 static TABLE_BOOSTED_TID: AtomicU32 = AtomicU32::new(0);
+static TABLE_GEN: AtomicU64 = AtomicU64::new(0);
+// Tracks guest/host threads holding a short critical lock outside priority.rs
+// before they have a GuestPriority entry in TABLE.
+static UNTRACKED_ACTIVE: [AtomicU32; 32] = [const { AtomicU32::new(0) }; 32];
+
+thread_local! {
+    static LAST_TABLE_GEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn untracked_active_has(tid: u32) -> bool {
+    tid != 0 && UNTRACKED_ACTIVE.iter().any(|s| s.load(Ordering::SeqCst) == tid)
+}
 
 // Only the thread currently holding the table lock cannot be suspended.
 // Acquiring the lock and publishing the owner TID happen in one atomic CAS,
@@ -318,6 +330,7 @@ impl GuestPriority {
     /// woken takes the mutex again before it enters the next guard.
     fn inside(&self) -> bool {
         self.in_priority_rs.load(Ordering::SeqCst) != 0
+            || untracked_active_has(self.tid)
             || self.waiting.load(Ordering::SeqCst) && self.target_native.load(Ordering::SeqCst) > PARKED
     }
 
@@ -909,7 +922,9 @@ impl GuestPriority {
     // The target may be updating a third thread's assignment. Check only the
     // target's own activity and whether this target holds the table lock.
     fn busy(&self) -> bool {
-        self.in_priority_rs.load(Ordering::SeqCst) != 0 || TABLE.held_by(self.tid)
+        self.in_priority_rs.load(Ordering::SeqCst) != 0
+            || TABLE.held_by(self.tid)
+            || untracked_active_has(self.tid)
     }
 
     unsafe fn transition(&self, thread: HANDLE, stop: bool) -> bool {
@@ -1285,6 +1300,7 @@ impl Priorities {
         if !create { return None; }
         let state = Arc::new(GuestPriority { tid, ..GuestPriority::default() });
         self.0.insert(tid, (created, Arc::clone(&state)));
+        TABLE_GEN.fetch_add(1, Ordering::SeqCst);
         Some(state)
     }
 }
@@ -1337,6 +1353,102 @@ unsafe fn self_entry(take: bool) -> Option<Arc<GuestPriority>> {
 
 unsafe fn lookup_self_cached() -> Option<Arc<GuestPriority>> {
     self_entry(false)
+}
+
+/// Prevents `priority.rs` from suspending the current guest thread while it
+/// holds a cross-thread lock outside `priority.rs` (such as `memexport`).
+pub(crate) struct NoSuspendGuard {
+    state: Option<Arc<GuestPriority>>,
+    untracked_slot: Option<usize>,
+    seen_gen: u64,
+}
+
+impl NoSuspendGuard {
+    fn empty() -> Self {
+        Self { state: None, untracked_slot: None, seen_gen: 0 }
+    }
+
+    fn from_state(state: Arc<GuestPriority>, seen_gen: u64) -> Self {
+        state.active_site.store(20, Ordering::SeqCst);
+        state.in_priority_rs.fetch_add(1, Ordering::SeqCst);
+        state.waiting.store(false, Ordering::SeqCst);
+        Self { state: Some(state), untracked_slot: None, seen_gen }
+    }
+}
+
+impl Drop for NoSuspendGuard {
+    fn drop(&mut self) {
+        if let Some(state) = self.state.take() {
+            if state.in_priority_rs.fetch_sub(1, Ordering::SeqCst) == 1 {
+                state.active_site.store(0, Ordering::SeqCst);
+                if state.boosted_for_park.swap(false, Ordering::SeqCst) {
+                    let p = restore_priority(&state.target_native);
+                    unsafe {
+                        native_set(
+                            thr::GetCurrentThread(),
+                            ACTUAL_BASE_PRIORITY,
+                            (&p as *const i32).cast(),
+                            4,
+                        );
+                    }
+                }
+            }
+        } else if let Some(slot) = self.untracked_slot.take() {
+            UNTRACKED_ACTIVE[slot].store(0, Ordering::SeqCst);
+            if TABLE_GEN.load(Ordering::Acquire) != self.seen_gen {
+                if let Some((_, state)) = unsafe { lookup_self(false) } {
+                    if state.boosted_for_park.swap(false, Ordering::SeqCst) {
+                        let p = restore_priority(&state.target_native);
+                        unsafe {
+                            native_set(
+                                thr::GetCurrentThread(),
+                                ACTUAL_BASE_PRIORITY,
+                                (&p as *const i32).cast(),
+                                4,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn enter_no_suspend() -> NoSuspendGuard {
+    if !virtualized(super::super::era32::active(), super::is_child()) {
+        return NoSuspendGuard::empty();
+    }
+    let seen_gen = TABLE_GEN.load(Ordering::Acquire);
+    if let Some(state) = unsafe { lookup_self_cached() } {
+        return NoSuspendGuard::from_state(state, seen_gen);
+    }
+    let looked_up = LAST_TABLE_GEN.with(|cell| {
+        if cell.get() == seen_gen {
+            return None;
+        }
+        let found = unsafe { lookup_self(false) }.map(|(_, s)| s);
+        cell.set(seen_gen);
+        found
+    });
+    if let Some(state) = looked_up {
+        return NoSuspendGuard::from_state(state, seen_gen);
+    }
+    let tid = unsafe { thr::GetCurrentThreadId() };
+    if tid != 0 {
+        for (i, slot) in UNTRACKED_ACTIVE.iter().enumerate() {
+            if slot.compare_exchange(0, tid, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+                return NoSuspendGuard {
+                    state: None,
+                    untracked_slot: Some(i),
+                    seen_gen,
+                };
+            }
+        }
+    }
+    if let Some((_, state)) = unsafe { lookup_self(true) } {
+        return NoSuspendGuard::from_state(state, seen_gen);
+    }
+    NoSuspendGuard::empty()
 }
 
 pub(crate) unsafe fn on_thread_exit() {
@@ -3458,5 +3570,36 @@ mod abort_review {
             let a = peer.assignment.lock().unwrap();
             assert!(!a.suspended_by_ucl && !a.handoff_held && !a.deferred_resume);
         }
+    }
+
+    #[test]
+    fn no_suspend_guard_blocks_busy_and_inside_for_tracked_and_untracked_threads() {
+        let tid = unsafe { thr::GetCurrentThreadId() };
+        let state = Arc::new(GuestPriority { tid, ..Default::default() });
+        assert!(!state.busy() && !state.inside());
+
+        {
+            let _g1 = NoSuspendGuard::from_state(Arc::clone(&state), 0);
+            assert!(state.busy() && state.inside());
+            assert_eq!(state.in_priority_rs.load(Ordering::SeqCst), 1);
+            {
+                let _g2 = NoSuspendGuard::from_state(Arc::clone(&state), 0);
+                assert!(state.busy() && state.inside());
+                assert_eq!(state.in_priority_rs.load(Ordering::SeqCst), 2);
+            }
+            assert!(state.busy() && state.inside());
+            assert_eq!(state.in_priority_rs.load(Ordering::SeqCst), 1);
+        }
+        assert!(!state.busy() && !state.inside());
+        assert_eq!(state.in_priority_rs.load(Ordering::SeqCst), 0);
+
+        let slot = UNTRACKED_ACTIVE
+            .iter()
+            .position(|s| s.compare_exchange(0, tid, Ordering::SeqCst, Ordering::SeqCst).is_ok())
+            .expect("free untracked slot");
+        let g = NoSuspendGuard { state: None, untracked_slot: Some(slot), seen_gen: 0 };
+        assert!(state.busy() && state.inside());
+        drop(g);
+        assert!(!state.busy() && !state.inside());
     }
 }
