@@ -1106,6 +1106,13 @@ fn note_large_commit(len: usize, phys_too: bool, pages: u64, sparse: u64, runs: 
 /// A page that cannot be committed ends the process (see the module's notes).
 #[track_caller]
 pub fn ensure(p: usize, len: usize) {
+    crate::hle::d3d11x::tex_watch::before_syscall_write(p, len);
+    ensure_in(p, len, true);
+}
+
+/// Commits lazy pages for a read-only kernel caller (e.g. `WriteFile`) without unwatching.
+#[track_caller]
+pub fn ensure_read(p: usize, len: usize) {
     ensure_in(p, len, true);
 }
 

@@ -405,6 +405,7 @@ impl Range {
         self.pending = false;
         if hr < 0 || m.p_data.is_null() { return true; }
         let (len, va) = (self.data.len(), self.va[0]);
+        super::tex_watch::before_kernel_write(va, len);
         let result = std::slice::from_raw_parts(m.p_data as *const u8, len);
         let mut last_ok_page: Option<usize> = None;
         // Write only what the shader changed. Check writability per 4 KiB page and
