@@ -108,6 +108,7 @@ unsafe fn guest_triangles(primitive: u32, ib: &BoundPlacementBuf, offset: u32, s
     }
     let va = (ib.base_va + offset as usize) as *const c_void;
     let len = (start as usize + count as usize) * ib.stride as usize;
+    memexport::before_cpu_read(va as usize, len);
     if offset as usize + len > ib.byte_width as usize || readable_cpu_bytes(va) < len {
         return None;
     }

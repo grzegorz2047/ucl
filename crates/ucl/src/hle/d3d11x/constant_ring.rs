@@ -75,6 +75,7 @@ impl Host {
 
     unsafe fn refresh(&mut self, inner: *mut c_void, blocks: impl Iterator<Item = usize>) {
         let va = self.va;
+        memexport::before_cpu_read(va, self.len);
         let runs = self.update(blocks, |at, out| read_guest(va.wrapping_add(at), out));
         if runs.is_empty() { return; }
         let mut bytes = SCRATCH.with(|c| std::mem::take(&mut *c.borrow_mut()));

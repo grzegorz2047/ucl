@@ -889,7 +889,15 @@ pub(super) unsafe fn begin(this: *mut c_void, inner: *mut c_void) -> Vec<usize> 
             (covered, target.va, target.va.wrapping_add(lo), other_va, target.buf.as_ptr(), target.len)
         };
         if covered { continue; }
-        if buf.is_null() || len > MAX_RANGE || hi > view_len || readable_cpu_prefix(va as *const c_void, len) < len {
+        // Not `readable_cpu_prefix`: it flushes, ending any active batch on this range.
+        let readable = if buf.is_null() || len > MAX_RANGE || hi > view_len {
+            0
+        } else if resident_pages(va as *const c_void, len, 0x02 | 0x04 | 0x08 | 0x20 | 0x40 | 0x80) {
+            len
+        } else {
+            readable_cpu_bytes(va as *const c_void)
+        };
+        if buf.is_null() || len > MAX_RANGE || hi > view_len || readable < len {
             static N: AtomicU32 = AtomicU32::new(0);
             if N.fetch_add(1, Ordering::Relaxed) < 8 {
                 crate::xlog_warn!("d3d11x: memory export skipped {s:x?} va={va:#x} view={view_len:#x}");
