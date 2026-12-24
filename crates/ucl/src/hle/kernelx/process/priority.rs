@@ -2255,7 +2255,12 @@ mod tests {
             done_tx.send((st, self_state.query(false, Duration::ZERO))).unwrap();
         });
 
-        std::thread::sleep(Duration::from_millis(1));
+        // Without this a late start would park after the wake, and nothing wakes it again.
+        let limit = std::time::Instant::now() + Duration::from_secs(2);
+        while !state.assignment.lock().unwrap().condvar_parked {
+            assert!(std::time::Instant::now() < limit, "the park did not wait for the wake");
+            std::thread::yield_now();
+        }
         release_tx.send(()).unwrap();
         assert_eq!(waker.join().unwrap(), 0);
         assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), (0, Some(RUNNABLE)));
