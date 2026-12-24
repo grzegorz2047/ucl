@@ -6239,7 +6239,7 @@ unsafe fn upload_and_bind_ce_gpu_vb(
     }
     let net_swap = ce_export_net_swap(span.dword, endian_swap);
     // Dword exports are swapped by aligned dwords, the CPU path swaps from the start of the range.
-    if net_swap != 0 || (span.dword && (len_u32 | span.src_off) & 3 != 0) {
+    if (span.dword || net_swap != 0) && (len_u32 | span.src_off) & 3 != 0 {
         return false;
     }
     let v2 = &mut *(this as *mut D3D11ContextXV2Obj);
@@ -6291,26 +6291,38 @@ unsafe fn upload_and_bind_ce_gpu_vb(
         }
         // Invalidate cached generation before copying so a failed copy never leaves stale metadata.
         v2.ce_gpu_vbs[slot_idx].range_gen = 0;
-        let area = D3D11BoxRaw {
-            left: span.src_off,
-            top: 0,
-            front: 0,
-            right: src_end,
-            bottom: 1,
-            back: 1,
-        };
-        let copy_sub: unsafe extern "system" fn(
-            *mut c_void,
-            *mut c_void,
-            u32,
-            u32,
-            u32,
-            u32,
-            *mut c_void,
-            u32,
-            *const D3D11BoxRaw,
-        ) = std::mem::transmute(pc_slot(inner, 46));
-        copy_sub(inner, gpu_vb.buf, 0, 0, 0, 0, span.src_buf, 0, &area);
+        if net_swap == 0 {
+            let area = D3D11BoxRaw {
+                left: span.src_off,
+                top: 0,
+                front: 0,
+                right: src_end,
+                bottom: 1,
+                back: 1,
+            };
+            let copy_sub: unsafe extern "system" fn(
+                *mut c_void,
+                *mut c_void,
+                u32,
+                u32,
+                u32,
+                u32,
+                *mut c_void,
+                u32,
+                *const D3D11BoxRaw,
+            ) = std::mem::transmute(pc_slot(inner, 46));
+            copy_sub(inner, gpu_vb.buf, 0, 0, 0, 0, span.src_buf, 0, &area);
+        } else if !gpu_buf_swap::copy_swapped(
+            pc_dev,
+            inner,
+            span.src_buf,
+            span.src_off,
+            gpu_vb.buf,
+            len_u32,
+            net_swap,
+        ) {
+            return false;
+        }
         gpu_vb.src_buf = span.src_buf;
         gpu_vb.src_off = span.src_off;
         gpu_vb.len = len;
@@ -8044,6 +8056,304 @@ void main(uint3 id : SV_DispatchThreadID) {
         }
         let Some(list) = list else { return false };
         imm.ExecuteCommandList(&list, true);
+        true
+    }
+}
+
+mod gpu_buf_swap {
+    use super::*;
+    use crate::hle::d3d12x::builtin_shaders::compile_fxc_dynamic;
+    use windows::Win32::Graphics::Direct3D11::{
+        ID3D11Buffer, ID3D11ComputeShader, ID3D11Device, ID3D11DeviceContext,
+        ID3D11ShaderResourceView, ID3D11UnorderedAccessView, D3D11_BIND_CONSTANT_BUFFER,
+        D3D11_BUFFER_DESC as WinBufDesc, D3D11_CPU_ACCESS_WRITE, D3D11_MAP_WRITE_DISCARD,
+        D3D11_MAPPED_SUBRESOURCE as WinMapped, D3D11_USAGE_DYNAMIC,
+    };
+
+    /// Max byte length fitting in 65535 thread groups of 256 dwords (also prevents
+    /// `next_power_of_two` overflow).
+    const MAX_BYTES: u32 = 65_535 * 256 * 4;
+
+    const SWAP_CS: &str = r"
+cbuffer Params : register(b0) { uint dwords; uint mode; uint _p0; uint _p1; };
+StructuredBuffer<uint> src : register(t0);
+RWStructuredBuffer<uint> dst : register(u0);
+[numthreads(256, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= dwords) return;
+    uint v = src[id.x];
+    if (mode == 1u) {
+        v = ((v & 0x00ff00ffu) << 8u) | ((v >> 8u) & 0x00ff00ffu);
+    } else if (mode == 2u) {
+        v = ((v & 0x000000ffu) << 24u) | ((v & 0x0000ff00u) << 8u)
+          | ((v >> 8u) & 0x0000ff00u) | ((v >> 24u) & 0x000000ffu);
+    } else if (mode == 3u) {
+        v = (v << 16u) | (v >> 16u);
+    }
+    dst[id.x] = v;
+}";
+
+    struct Pipeline {
+        pc_dev: usize,
+        cs: ID3D11ComputeShader,
+        cb: ID3D11Buffer,
+        deferred: ID3D11DeviceContext,
+        cap: u32,
+        src_buf: *mut c_void,
+        src_srv: *mut c_void,
+        dst_buf: *mut c_void,
+        dst_uav: *mut c_void,
+    }
+    unsafe impl Send for Pipeline {}
+
+    impl Drop for Pipeline {
+        fn drop(&mut self) {
+            unsafe {
+                for p in [self.src_srv, self.src_buf, self.dst_uav, self.dst_buf] {
+                    release_raw(p);
+                }
+            }
+        }
+    }
+
+    static PIPE: OnceLock<Mutex<Option<Pipeline>>> = OnceLock::new();
+
+    unsafe fn release_raw(obj: *mut c_void) {
+        if !obj.is_null() {
+            let rel: unsafe extern "system" fn(*mut c_void) -> u32 =
+                std::mem::transmute(pc_slot(obj, 2));
+            rel(obj);
+        }
+    }
+
+    unsafe fn ensure_scratch(p: &mut Pipeline, pc_dev: *mut c_void, byte_len: u32) -> bool {
+        if p.cap >= byte_len && !p.src_buf.is_null() {
+            return true;
+        }
+        let needed = byte_len.next_power_of_two().max(4096);
+        let elems = needed / 4;
+        let create_buf: unsafe extern "system" fn(
+            *mut c_void,
+            *const D3D11_BUFFER_DESC,
+            *const c_void,
+            *mut *mut c_void,
+        ) -> HRESULT = std::mem::transmute(pc_slot(pc_dev, 3));
+        let create_srv: unsafe extern "system" fn(
+            *mut c_void,
+            *mut c_void,
+            *const c_void,
+            *mut *mut c_void,
+        ) -> HRESULT = std::mem::transmute(pc_slot(pc_dev, 7));
+        let create_uav: unsafe extern "system" fn(
+            *mut c_void,
+            *mut c_void,
+            *const c_void,
+            *mut *mut c_void,
+        ) -> HRESULT = std::mem::transmute(pc_slot(pc_dev, 8));
+        let src_desc = D3D11_BUFFER_DESC {
+            ByteWidth: needed,
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: 0x08, // D3D11_BIND_SHADER_RESOURCE
+            CPUAccessFlags: 0,
+            MiscFlags: 0x40, // D3D11_RESOURCE_MISC_BUFFER_STRUCTURED
+            StructureByteStride: 4,
+        };
+        let mut src_buf: *mut c_void = ptr::null_mut();
+        if create_buf(pc_dev, &src_desc, ptr::null(), &mut src_buf) < 0 || src_buf.is_null() {
+            return false;
+        }
+        let srv_desc: [u32; 6] = [0, 1 /* BUFFER */, 0, elems, 0, 0];
+        let mut src_srv: *mut c_void = ptr::null_mut();
+        if create_srv(pc_dev, src_buf, srv_desc.as_ptr().cast(), &mut src_srv) < 0
+            || src_srv.is_null()
+        {
+            release_raw(src_buf);
+            return false;
+        }
+        let dst_desc = D3D11_BUFFER_DESC {
+            ByteWidth: needed,
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: 0x80, // D3D11_BIND_UNORDERED_ACCESS
+            CPUAccessFlags: 0,
+            MiscFlags: 0x40, // D3D11_RESOURCE_MISC_BUFFER_STRUCTURED
+            StructureByteStride: 4,
+        };
+        let mut dst_buf: *mut c_void = ptr::null_mut();
+        if create_buf(pc_dev, &dst_desc, ptr::null(), &mut dst_buf) < 0 || dst_buf.is_null() {
+            release_raw(src_srv);
+            release_raw(src_buf);
+            return false;
+        }
+        let uav_desc = D3D11BufferUavDescRaw {
+            format: 0,
+            view_dimension: 1,
+            first_element: 0,
+            num_elements: elems,
+            flags: 0,
+        };
+        let mut dst_uav: *mut c_void = ptr::null_mut();
+        if create_uav(pc_dev, dst_buf, &uav_desc as *const _ as *const c_void, &mut dst_uav) < 0
+            || dst_uav.is_null()
+        {
+            release_raw(dst_buf);
+            release_raw(src_srv);
+            release_raw(src_buf);
+            return false;
+        }
+        for old in [p.src_srv, p.src_buf, p.dst_uav, p.dst_buf] {
+            release_raw(old);
+        }
+        p.cap = needed;
+        p.src_buf = src_buf;
+        p.src_srv = src_srv;
+        p.dst_buf = dst_buf;
+        p.dst_uav = dst_uav;
+        true
+    }
+
+    pub(super) unsafe fn copy_swapped(
+        pc_dev_raw: *mut c_void,
+        immediate_raw: *mut c_void,
+        src_buf_raw: *mut c_void,
+        src_off: u32,
+        dst_buf_raw: *mut c_void,
+        byte_len: u32,
+        mode: u32,
+    ) -> bool {
+        if byte_len == 0
+            || byte_len > MAX_BYTES
+            || (byte_len & 3) != 0
+            || (src_off & 3) != 0
+            || !(1..=3).contains(&mode)
+        {
+            return false;
+        }
+        let Some(src_end) = src_off.checked_add(byte_len) else {
+            return false;
+        };
+        let Some(dev) = ID3D11Device::from_raw_borrowed(&pc_dev_raw) else {
+            return false;
+        };
+        let Some(imm) = ID3D11DeviceContext::from_raw_borrowed(&immediate_raw) else {
+            return false;
+        };
+
+        let slot = PIPE.get_or_init(|| Mutex::new(None));
+        let mut g = slot.lock().unwrap_or_else(|e| e.into_inner());
+        let dev_key = pc_dev_raw as usize;
+        if g.as_ref().is_none_or(|p| p.pc_dev != dev_key) {
+            let Some(cs_bytes) = compile_fxc_dynamic(SWAP_CS, "cs_5_0") else {
+                return false;
+            };
+            let mut cs = None;
+            if dev.CreateComputeShader(&cs_bytes, None, Some(&mut cs)).is_err() {
+                return false;
+            }
+            let cb_desc = WinBufDesc {
+                ByteWidth: 16,
+                Usage: D3D11_USAGE_DYNAMIC,
+                BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+                MiscFlags: 0,
+                StructureByteStride: 0,
+            };
+            let mut cb = None;
+            if dev.CreateBuffer(&cb_desc, None, Some(&mut cb)).is_err() {
+                return false;
+            }
+            let mut deferred = None;
+            if dev.CreateDeferredContext(0, Some(&mut deferred)).is_err() {
+                return false;
+            }
+            let (Some(cs), Some(cb), Some(deferred)) = (cs, cb, deferred) else {
+                return false;
+            };
+            *g = Some(Pipeline {
+                pc_dev: dev_key,
+                cs,
+                cb,
+                deferred,
+                cap: 0,
+                src_buf: ptr::null_mut(),
+                src_srv: ptr::null_mut(),
+                dst_buf: ptr::null_mut(),
+                dst_uav: ptr::null_mut(),
+            });
+        }
+        let p = g.as_mut().unwrap();
+        if !ensure_scratch(p, pc_dev_raw, byte_len) {
+            return false;
+        }
+        let Some(src_srv) = ID3D11ShaderResourceView::from_raw_borrowed(&p.src_srv) else {
+            return false;
+        };
+        let Some(dst_uav) = ID3D11UnorderedAccessView::from_raw_borrowed(&p.dst_uav) else {
+            return false;
+        };
+
+        let copy_sub: unsafe extern "system" fn(
+            *mut c_void,
+            *mut c_void,
+            u32,
+            u32,
+            u32,
+            u32,
+            *mut c_void,
+            u32,
+            *const D3D11BoxRaw,
+        ) = std::mem::transmute(pc_slot(immediate_raw, 46));
+        let src_area = D3D11BoxRaw {
+            left: src_off,
+            top: 0,
+            front: 0,
+            right: src_end,
+            bottom: 1,
+            back: 1,
+        };
+        copy_sub(immediate_raw, p.src_buf, 0, 0, 0, 0, src_buf_raw, 0, &src_area);
+
+        let dwords = byte_len / 4;
+        let mut mapped = WinMapped::default();
+        if p.deferred
+            .Map(&p.cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
+            .is_err()
+        {
+            return false;
+        }
+        if mapped.pData.is_null() {
+            p.deferred.Unmap(&p.cb, 0);
+            return false;
+        }
+        let params: [u32; 4] = [dwords, mode, 0, 0];
+        ptr::copy_nonoverlapping(params.as_ptr().cast::<u8>(), mapped.pData.cast::<u8>(), 16);
+        p.deferred.Unmap(&p.cb, 0);
+        p.deferred.CSSetShader(&p.cs, None);
+        p.deferred.CSSetConstantBuffers(0, Some(&[Some(p.cb.clone())]));
+        p.deferred.CSSetShaderResources(0, Some(&[Some(src_srv.clone())]));
+        p.deferred.CSSetUnorderedAccessViews(0, 1, Some(&Some(dst_uav.clone())), None);
+        p.deferred.Dispatch(dwords.div_ceil(256), 1, 1);
+        p.deferred.CSSetShaderResources(0, Some(&[None]));
+        p.deferred.CSSetUnorderedAccessViews(0, 1, Some(&None), None);
+        let mut list = None;
+        if p.deferred.FinishCommandList(false, Some(&mut list)).is_err() {
+            p.deferred.ClearState();
+            return false;
+        }
+        let Some(list) = list else {
+            p.deferred.ClearState();
+            return false;
+        };
+        imm.ExecuteCommandList(&list, true);
+
+        let dst_area = D3D11BoxRaw {
+            left: 0,
+            top: 0,
+            front: 0,
+            right: byte_len,
+            bottom: 1,
+            back: 1,
+        };
+        copy_sub(immediate_raw, dst_buf_raw, 0, 0, 0, 0, p.dst_buf, 0, &dst_area);
         true
     }
 }
