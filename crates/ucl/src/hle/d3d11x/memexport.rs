@@ -881,19 +881,41 @@ pub(super) fn overwritten_all() {
 
 pub(super) unsafe fn overwritten_view(pc_view: *mut c_void) {
     if pc_view.is_null() || VIEWS.iter().all(|v| v.load(Ordering::Acquire) == 0) { return; }
+    overwritten(resource_of(pc_view).as_ptr());
+}
+
+unsafe fn resource_of(pc_view: *mut c_void) -> RetainedPc {
     let get: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) = std::mem::transmute(pc_slot(pc_view, 7));
     let mut res = RetainedPc(ptr::null_mut());
     get(pc_view, &mut res.0);
-    overwritten(res.as_ptr());
+    res
+}
+
+unsafe fn compute_views(inner: *mut c_void) -> [RetainedPc; 64] {
+    let get: unsafe extern "system" fn(*mut c_void, u32, u32, *mut *mut c_void) = std::mem::transmute(pc_slot(inner, CS_GET_UAVS));
+    let mut views = [ptr::null_mut::<c_void>(); 64];
+    get(inner, 0, views.len() as u32, views.as_mut_ptr());
+    views.map(RetainedPc)
+}
+
+/// Call it before a dispatch. Exports have to land first only if it can write their buffer.
+pub(super) unsafe fn before_dispatch(this: *mut c_void, inner: *mut c_void) {
+    if DIRTY_COUNT.load(Ordering::Acquire) == 0 { return; }
+    let Some(arc) = state_arc(this, false) else { return };
+    let dirty: Vec<*mut c_void> = {
+        let _no_suspend = enter_no_suspend();
+        let g = arc.lock().unwrap_or_else(|e| e.into_inner());
+        g.ranges.iter().filter(|r| r.dirty).map(|r| r.buf.as_ptr()).collect()
+    };
+    if dirty.is_empty() { return; }
+    let hit = |v: &RetainedPc| !v.as_ptr().is_null() && dirty.contains(&resource_of(v.as_ptr()).as_ptr());
+    if compute_views(inner).iter().any(hit) { flush_all(this); }
 }
 
 /// Call it after a dispatch, which can write the same buffers.
 pub(super) unsafe fn dispatched(inner: *mut c_void) {
     if VIEWS.iter().all(|v| v.load(Ordering::Acquire) == 0) { return; }
-    let get: unsafe extern "system" fn(*mut c_void, u32, u32, *mut *mut c_void) = std::mem::transmute(pc_slot(inner, CS_GET_UAVS));
-    let mut views = [ptr::null_mut::<c_void>(); 64];
-    get(inner, 0, views.len() as u32, views.as_mut_ptr());
-    for v in views.map(RetainedPc) { overwritten_view(v.as_ptr()); }
+    for v in compute_views(inner) { overwritten_view(v.as_ptr()); }
 }
 
 /// Returns the aliased address for `other` only when `[lo, hi)` fits inside `other.len`.
@@ -3437,7 +3459,7 @@ mod tests {
         assert!(!overlaps_dirty(base_b, 64));
     }
 
-    /// Device, context and fence in one object, as their slots don't collide.
+    /// Device, context, fence and compute view in one object, as their slots don't collide.
     #[repr(C)]
     struct MockGpu {
         vtbl: *const usize,
@@ -3447,6 +3469,7 @@ mod tests {
         fenced: bool,
         busy: bool,
         done: u64,
+        view_of: *mut c_void,
         lock: MockLock,
         /// The value of the title and what it was each time after exported bytes landed.
         watched: *const u32,
@@ -3495,6 +3518,9 @@ mod tests {
             *out = mock_staging();
             S_OK
         }
+        unsafe extern "system" fn view_resource(g: *mut c_void, out: *mut *mut c_void) {
+            *out = (*(g as *mut MockGpu)).view_of;
+        }
         unsafe extern "system" fn completed(g: *mut c_void) -> u64 { (*(g as *mut MockGpu)).done }
         unsafe extern "system" fn map(
             g: *mut c_void, staging: *mut c_void, _: u32, _: u32, flags: u32, out: *mut D3D11MappedSubresourceRaw,
@@ -3531,6 +3557,10 @@ mod tests {
             *out = g;
             S_OK
         }
+        unsafe extern "system" fn get_uavs(g: *mut c_void, _: u32, n: u32, out: *mut *mut c_void) {
+            for i in 0..n as usize { *out.add(i) = ptr::null_mut(); }
+            *out = g;
+        }
         unsafe extern "system" fn flush(g: *mut c_void) { (*(g as *mut MockGpu)).ops.push(b'F'); }
         unsafe extern "system" fn signal(g: *mut c_void, _: *mut c_void, _: u64) -> HRESULT {
             (*(g as *mut MockGpu)).ops.push(b'S');
@@ -3543,12 +3573,14 @@ mod tests {
             v[1] = refs as usize;
             v[2] = refs as usize;
             v[3] = create_buffer as usize;
+            v[7] = view_resource as usize;
             v[8] = completed as usize;
             v[14] = map as usize;
             v[15] = unmap as usize;
             v[46] = copy as usize;
             v[48] = update as usize;
             v[68] = create_fence as usize;
+            v[CS_GET_UAVS] = get_uavs as usize;
             v[111] = flush as usize;
             v[147] = signal as usize;
             v
@@ -3569,6 +3601,7 @@ mod tests {
             let mut value = Box::new(0u32);
             let mut gpu = Box::new(MockGpu {
                 vtbl: gpu_vtbl().as_ptr(), out: [0; 8], ops: Vec::new(), fenced, busy: false, done: 0,
+                view_of: ptr::null_mut(),
                 lock: MockLock { vtbl: lock_vtbl().as_ptr(), held: false, state: ptr::null(), state_was_free: false },
                 watched: ptr::addr_of_mut!(*value), seen: Vec::new(),
             });
@@ -3955,6 +3988,25 @@ mod tests {
             assert!(find_gpu_span(rig.this(), va, 8).is_none());
             before_cpu_read(va + 4, 4);
             assert_eq!(ptr::read_volatile(&*rig.guest), [5, 5, 5, 5, 7, 0, 0, 0]);
+            detach(rig.this());
+        }
+    }
+
+    #[test]
+    fn dispatch_waits_only_if_it_can_write_an_exported_buffer() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let mut rig = Rig::new(true);
+            let mut other = MockObj { vtbl: mock_vtbl().as_ptr(), id: 0 };
+            rig.gpu.view_of = ptr::addr_of_mut!(other).cast();
+            rig.draw(5);
+            rig.eop(7);
+            before_dispatch(rig.this(), rig.ctx.inner);
+            assert_eq!(rig.title(), (0, 0));
+            let exported = state_arc(rig.this(), false).unwrap().lock().unwrap().ranges[0].buf.as_ptr();
+            rig.gpu.view_of = exported;
+            before_dispatch(rig.this(), rig.ctx.inner);
+            assert_eq!(rig.title(), (5, 7));
             detach(rig.this());
         }
     }
