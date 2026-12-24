@@ -13,9 +13,13 @@ const BLOCK: usize = 64;
 const ENTRIES: usize = 64;
 const PC_STAGES: [usize; 2] = [84, 73]; // VSGetShaderResources, PSGetShaderResources
 
+const PAGE: usize = 4096;
+thread_local! { static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) }; }
+
 /// What a host buffer holds and the guest memory behind it. Contexts can share a buffer.
 struct Host {
     res: RetainedPc,
+    srv: RetainedPc,
     ring: bool,
     /// Written by a software command list, so its content can't be followed here.
     eager: bool,
@@ -45,32 +49,25 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 impl Host {
     /// Takes over changed blocks and returns the byte ranges to upload. `blocks` is sorted.
     fn update(
-        &mut self, blocks: impl Iterator<Item = usize>, read: impl Fn(usize, &mut [u8]) -> bool,
+        &mut self, blocks: impl Iterator<Item = usize>, mut read: impl FnMut(usize, &mut [u8]) -> bool,
     ) -> Vec<(usize, usize)> {
-        let mut spans: Vec<(usize, usize)> = Vec::new();
-        for b in blocks {
-            let (lo, hi) = (b * BLOCK, ((b + 1) * BLOCK).min(self.len));
-            match spans.last_mut() {
-                _ if lo >= hi => {}
-                Some(s) if s.1 == lo => s.1 = hi,
-                _ => spans.push((lo, hi)),
-            }
-        }
         let mut runs: Vec<(usize, usize)> = Vec::new();
-        let mut guest = Vec::new();
-        for (start, end) in spans {
-            guest.resize(end - start, 0);
-            if !read(start, &mut guest) { continue; }
-            for (i, new) in guest.chunks(BLOCK).enumerate() {
-                let (b, lo) = (start / BLOCK + i, start + i * BLOCK);
-                let hi = lo + new.len();
-                if self.known[b] && self.data[lo..hi] == *new { continue; }
-                self.data[lo..hi].copy_from_slice(new);
-                self.known[b] = true;
-                match runs.last_mut() {
-                    Some(r) if r.1 == lo => r.1 = hi,
-                    _ => runs.push((lo, hi)),
-                }
+        let mut tmp = [0u8; BLOCK];
+        let mut last_b = usize::MAX;
+        for b in blocks {
+            if b == last_b { continue; }
+            last_b = b;
+            let lo = b * BLOCK;
+            let hi = (lo + BLOCK).min(self.len);
+            if lo >= hi { continue; }
+            let buf = &mut tmp[..hi - lo];
+            if !read(lo, buf) || (self.known[b] && self.data[lo..hi] == *buf) { continue; }
+            self.data[lo..hi].copy_from_slice(buf);
+            self.known[b] = true;
+            match runs.last_mut() {
+                // An upload may cross a gap only where the host already holds the same bytes.
+                Some(r) if r.1 == lo || (lo - r.1 <= PAGE && self.known[r.1 / BLOCK..lo / BLOCK].iter().all(|&k| k)) => r.1 = hi,
+                _ => runs.push((lo, hi)),
             }
         }
         runs
@@ -78,8 +75,12 @@ impl Host {
 
     unsafe fn refresh(&mut self, inner: *mut c_void, blocks: impl Iterator<Item = usize>) {
         let va = self.va;
-        for (lo, hi) in self.update(blocks, |at, out| read_guest(va + at, out)) {
-            let mut bytes = self.data[lo..hi].to_vec();
+        let runs = self.update(blocks, |at, out| read_guest(va.wrapping_add(at), out));
+        if runs.is_empty() { return; }
+        let mut bytes = SCRATCH.with(|c| std::mem::take(&mut *c.borrow_mut()));
+        for (lo, hi) in runs {
+            bytes.clear();
+            bytes.extend_from_slice(&self.data[lo..hi]);
             if self.endian != 0 { apply_gcn_endian_swap(&mut bytes, self.endian); }
             // A box counts texels in a texture and bytes in a buffer.
             let unit = if self.ring { 1 } else { 2 };
@@ -90,15 +91,124 @@ impl Host {
             STAT_SYNC_CALLS.fetch_add(1, Ordering::Relaxed);
             STAT_SYNC_BYTES.fetch_add(bytes.len() as u64, Ordering::Relaxed);
         }
+        SCRATCH.with(|c| *c.borrow_mut() = bytes);
     }
 }
 
-/// Copies guest memory that can be unmapped by now. `VirtualQuery` would also tell, but it
-/// walks the whole region, which takes long in the emulator's large allocations.
-pub(super) fn read_guest(va: usize, out: &mut [u8]) -> bool {
+fn read_guest_rpm(va: usize, out: &mut [u8]) -> bool {
     use windows_sys::Win32::System::{Diagnostics::Debug::ReadProcessMemory, Threading::GetCurrentProcess};
     let mut n = 0;
     unsafe { ReadProcessMemory(GetCurrentProcess(), va as *const c_void, out.as_mut_ptr().cast(), out.len(), &mut n) != 0 && n == out.len() }
+}
+
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+mod safe_copy {
+    use std::sync::OnceLock;
+    use windows_sys::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION;
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        AddVectoredExceptionHandler, EXCEPTION_POINTERS,
+    };
+
+    // Leaf copy using only volatile Win64 registers so no unwind frame is needed.
+    std::arch::global_asm!(
+        ".globl ucl_ring_safe_copy",
+        "ucl_ring_safe_copy:",
+        "cmp r8, 8",
+        "jb 2f",
+        "ucl_ring_safe_copy_start:",
+        "1:",
+        "mov r9, [rdx]",
+        "mov [rcx], r9",
+        "add rdx, 8",
+        "add rcx, 8",
+        "sub r8, 8",
+        "cmp r8, 8",
+        "jae 1b",
+        "2:",
+        "test r8, r8",
+        "jz 4f",
+        "3:",
+        "mov al, [rdx]",
+        "mov [rcx], al",
+        "inc rdx",
+        "inc rcx",
+        "dec r8",
+        "jnz 3b",
+        "ucl_ring_safe_copy_end:",
+        "4:",
+        "mov eax, 1",
+        "ret",
+        "ucl_ring_safe_copy_fail:",
+        "xor eax, eax",
+        "ret",
+        ".globl ucl_ring_safe_copy_bounds",
+        "ucl_ring_safe_copy_bounds:",
+        "lea rax, [rip + ucl_ring_safe_copy_start]",
+        "mov [rcx], rax",
+        "lea rax, [rip + ucl_ring_safe_copy_end]",
+        "mov [rcx + 8], rax",
+        "lea rax, [rip + ucl_ring_safe_copy_fail]",
+        "mov [rcx + 16], rax",
+        "ret",
+    );
+
+    extern "C" {
+        fn ucl_ring_safe_copy(dst: *mut u8, src: *const u8, len: usize) -> u32;
+        fn ucl_ring_safe_copy_bounds(out: *mut usize);
+    }
+
+    static BOUNDS: OnceLock<Option<[usize; 3]>> = OnceLock::new();
+
+    pub(super) fn bounds() -> Option<[usize; 3]> {
+        *BOUNDS.get_or_init(|| {
+            let mut b = [0usize; 3];
+            unsafe {
+                ucl_ring_safe_copy_bounds(b.as_mut_ptr());
+                // Tail priority (0) runs after lazy-commit handlers (priority 1) and applies to all threads.
+                (!AddVectoredExceptionHandler(0, Some(handler)).is_null()).then_some(b)
+            }
+        })
+    }
+
+    pub(super) unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
+        if info.is_null() || (*info).ExceptionRecord.is_null() || (*info).ContextRecord.is_null() {
+            return 0;
+        }
+        let r = &*(*info).ExceptionRecord;
+        if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION || r.NumberParameters < 1 || r.ExceptionInformation[0] != 0 {
+            return 0;
+        }
+        let Some(&Some([start, end, fail])) = BOUNDS.get() else {
+            return 0;
+        };
+        let c = &mut *(*info).ContextRecord;
+        let rip = c.Rip as usize;
+        if rip >= start && rip < end {
+            c.Rip = fail as u64;
+            return -1;
+        }
+        0
+    }
+
+    pub(super) fn read(va: usize, out: &mut [u8]) -> bool {
+        if out.is_empty() { return true; }
+        if va < 0x10000 || va.checked_add(out.len()).is_none_or(|e| e > 0x0000_7FFF_FFFF_0000) {
+            return false;
+        }
+        if bounds().is_none() {
+            return super::read_guest_rpm(va, out);
+        }
+        unsafe { ucl_ring_safe_copy(out.as_mut_ptr(), va as *const u8, out.len()) != 0 }
+    }
+}
+
+/// Copies guest memory that can be unmapped by now. Uses a read-only VEH-guarded leaf copy on x64
+/// Windows (tail priority so lazy pages still commit) with `ReadProcessMemory` as fallback.
+pub(super) fn read_guest(va: usize, out: &mut [u8]) -> bool {
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    { safe_copy::read(va, out) }
+    #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+    { read_guest_rpm(va, out) }
 }
 
 fn entries(table: &[u8]) -> impl Iterator<Item = usize> + '_ {
@@ -139,7 +249,7 @@ pub(super) unsafe fn bind(
             Some(i) => hosts[i].eager = true,
             None => {
                 add(&mut hosts, Host {
-                    res: RetainedPc::from_raw(res), ring, eager: true, va, len: 0, endian,
+                    res: RetainedPc::from_raw(res), srv: RetainedPc(ptr::null_mut()), ring, eager: true, va, len: 0, endian,
                     data: Vec::new(), known: Vec::new(), used: 0,
                 });
             }
@@ -149,7 +259,7 @@ pub(super) unsafe fn bind(
     let len = readable_cpu_prefix(va as *const c_void, size).min(size);
     if len < if ring { BLOCK } else { size } { return false; }
     let i = found.unwrap_or_else(|| add(&mut hosts, Host {
-        res: RetainedPc::from_raw(res), ring, eager: false, va, len, endian,
+        res: RetainedPc::from_raw(res), srv: RetainedPc(ptr::null_mut()), ring, eager: false, va, len, endian,
         data: vec![0; size], known: vec![false; size.div_ceil(BLOCK)], used: 0,
     }));
     let h = &mut hosts[i];
@@ -173,6 +283,71 @@ unsafe fn bound(inner: *mut c_void, getter: usize, slot: u32) -> Option<usize> {
     Some(RetainedPc(res).as_ptr() as usize)
 }
 
+fn note_srv_in(hosts: &mut [Host], res: *mut c_void, srv: *mut c_void) {
+    if res.is_null() || srv.is_null() { return; }
+    if let Some(h) = hosts.iter_mut().find(|h| h.res.as_ptr() == res) {
+        if h.srv.as_ptr() != srv {
+            h.srv = unsafe { RetainedPc::from_raw(srv) };
+        }
+    }
+}
+
+/// Records the host SRV paired with a ring or table resource to avoid `GetShaderResources`.
+pub(super) unsafe fn note_srv(res: *mut c_void, srv: *mut c_void) {
+    if res.is_null() || srv.is_null() { return; }
+    let mut hosts = HOSTS.lock().unwrap();
+    note_srv_in(&mut hosts, res, srv);
+}
+
+unsafe fn refresh_pair(hosts: &mut [Host], inner: *mut c_void, ring: usize, table: Option<usize>) {
+    let now = hosts.iter().map(|h| h.used).max().unwrap_or(0) + 1;
+    for i in [Some(ring), table].into_iter().flatten() { hosts[i].used = now; }
+    if let Some(t) = table {
+        hosts[t].refresh(inner, 0..(ENTRIES * 2).div_ceil(BLOCK));
+        let mut blocks = [0usize; ENTRIES];
+        let mut n = 0usize;
+        for b in entries(&hosts[t].data) {
+            if n < ENTRIES { blocks[n] = b; n += 1; }
+        }
+        blocks[..n].sort_unstable();
+        hosts[ring].refresh(inner, blocks[..n].iter().copied());
+    } else {
+        let count = hosts[ring].known.len();
+        hosts[ring].refresh(inner, 0..count);
+    }
+}
+
+/// Returns `false` if a stage has a view at the ring's slot that `note_srv` has not seen.
+unsafe fn refresh_from_shadow(hosts: &mut [Host], inner: *mut c_void, shadow: &[[RetainedPc; 128]; 6]) -> bool {
+    let mut all_known = true;
+    for stage in [0usize, 4usize] {
+        let ring_srv = shadow[stage][RING_SLOT as usize].as_ptr();
+        if ring_srv.is_null() { continue; }
+        let Some(ring) = hosts.iter().position(|h| h.srv.as_ptr() == ring_srv && !h.eager) else {
+            all_known = false;
+            continue;
+        };
+        let table_srv = shadow[stage][TABLE_SLOT as usize].as_ptr();
+        let table = (!table_srv.is_null())
+            .then(|| hosts.iter().position(|h| h.srv.as_ptr() == table_srv && !h.eager))
+            .flatten();
+        refresh_pair(hosts, inner, ring, table);
+    }
+    all_known
+}
+
+/// Uploads the constants that the coming draw reads using the immediate-context SRV shadow when present.
+pub(super) unsafe fn refresh_ctx(this: *mut c_void, inner: *mut c_void) {
+    if !ACTIVE.load(Ordering::Acquire) { return; }
+    if !this.is_null() && (*(this as *const D3D11ContextXObj)).abi_v2 == 1 {
+        let v2 = &*(this as *const D3D11ContextXV2Obj);
+        if !v2.srv_shadow.is_null() && v2.recorder.is_null() {
+            if refresh_from_shadow(&mut HOSTS.lock().unwrap(), inner, &*v2.srv_shadow) { return; }
+        }
+    }
+    refresh(inner);
+}
+
 /// Uploads the constants that the coming draw reads. Call it right before every draw.
 pub(super) unsafe fn refresh(inner: *mut c_void) {
     if !ACTIVE.load(Ordering::Acquire) { return; }
@@ -183,19 +358,7 @@ pub(super) unsafe fn refresh(inner: *mut c_void) {
         let find = |hosts: &[Host], res| hosts.iter().position(|h| h.res.as_ptr() as usize == res && !h.eager);
         let Some(ring) = find(&hosts, ring) else { continue };
         let table = table.and_then(|t| find(&hosts, t));
-        let now = hosts.iter().map(|h| h.used).max().unwrap_or(0) + 1;
-        for i in [Some(ring), table].into_iter().flatten() { hosts[i].used = now; }
-        let mut blocks: Vec<usize> = match table {
-            Some(t) => {
-                hosts[t].refresh(inner, 0..(ENTRIES * 2).div_ceil(BLOCK));
-                entries(&hosts[t].data).collect()
-            }
-            // Without a known table any part of the ring can be read.
-            None => (0..hosts[ring].known.len()).collect(),
-        };
-        blocks.sort_unstable();
-        blocks.dedup();
-        hosts[ring].refresh(inner, blocks.into_iter());
+        refresh_pair(&mut hosts, inner, ring, table);
     }
 }
 
@@ -234,7 +397,7 @@ mod tests {
     fn uploads_only_changed_blocks_of_the_table() {
         let mut guest = vec![0u8; 8 * BLOCK];
         let mut h = Host {
-            res: RetainedPc(ptr::null_mut()), ring: true, eager: false, va: 0, len: guest.len(), endian: 0,
+            res: RetainedPc(ptr::null_mut()), srv: RetainedPc(ptr::null_mut()), ring: true, eager: false, va: 0, len: guest.len(), endian: 0,
             data: vec![0; guest.len()], known: vec![false; 8], used: 0,
         };
         let run = |h: &mut Host, guest: &[u8], blocks: &[usize]| h.update(blocks.iter().copied(), |at, out| {
@@ -260,7 +423,7 @@ mod tests {
     #[test]
     fn drops_the_least_recently_used_buffer() {
         let host = |va| Host {
-            res: RetainedPc(ptr::null_mut()), ring: true, eager: false, va, len: 0, endian: 0,
+            res: RetainedPc(ptr::null_mut()), srv: RetainedPc(ptr::null_mut()), ring: true, eager: false, va, len: 0, endian: 0,
             data: Vec::new(), known: Vec::new(), used: 0,
         };
         let mut hosts = Vec::new();
@@ -281,5 +444,132 @@ mod tests {
     #[test]
     fn reads_table_entries() {
         assert_eq!(entries(&[1, 0, 0, 2, 0xff, 0xff]).collect::<Vec<_>>(), [1, 512, 65535]);
+    }
+
+    #[test]
+    fn merges_upload_runs_across_known_gaps_only() {
+        let mut guest = vec![0u8; 200 * BLOCK];
+        let mut h = Host {
+            res: RetainedPc(ptr::null_mut()), srv: RetainedPc(ptr::null_mut()), ring: true, eager: false, va: 0, len: guest.len(), endian: 0,
+            data: vec![0; guest.len()], known: vec![false; 200], used: 0,
+        };
+        let run = |h: &mut Host, guest: &[u8], blocks: &[usize]| h.update(blocks.iter().copied(), |at, out| {
+            out.copy_from_slice(&guest[at..at + out.len()]);
+            true
+        });
+        assert_eq!(run(&mut h, &guest, &[0, 0, 2, 3]), [(0, BLOCK), (2 * BLOCK, 4 * BLOCK)]);
+        guest[0] = 1;
+        guest[2 * BLOCK] = 1;
+        // Block 1 is still unknown, so blocks 0 and 2 must not merge across it.
+        assert_eq!(run(&mut h, &guest, &[0, 2]), [(0, BLOCK), (2 * BLOCK, 3 * BLOCK)]);
+        assert_eq!(run(&mut h, &guest, &[1]), [(BLOCK, 2 * BLOCK)]);
+        guest[0] = 2;
+        guest[2 * BLOCK] = 2;
+        assert_eq!(run(&mut h, &guest, &[0, 2]), [(0, 3 * BLOCK)]);
+        // Gap larger than one page stays split even when intermediate blocks are known.
+        let far = 2 + PAGE / BLOCK + 2;
+        assert_eq!(run(&mut h, &guest, &(3..far).collect::<Vec<_>>()).len(), 1);
+        guest[0] = 3;
+        guest[far * BLOCK] = 3;
+        assert_eq!(run(&mut h, &guest, &[0, far]), [(0, BLOCK), (far * BLOCK, (far + 1) * BLOCK)]);
+    }
+
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    #[test]
+    fn reads_guest_memory_across_threads_and_handler_ignores_other_faults() {
+        use windows_sys::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION;
+        use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, EXCEPTION_POINTERS, EXCEPTION_RECORD};
+        use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, VirtualProtect, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE};
+        unsafe {
+            let base = VirtualAlloc(ptr::null(), 2 * PAGE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as usize;
+            assert!(base != 0);
+            let mut old = 0u32;
+            assert!(VirtualProtect((base + PAGE) as *const c_void, PAGE, PAGE_NOACCESS, &mut old) != 0);
+            ptr::write_bytes(base as *mut u8, 0x5Au8, PAGE);
+            let mut out = [0u8; 64];
+            assert!(read_guest(base + PAGE - 64, &mut out) && out.iter().all(|&b| b == 0x5A));
+            assert!(!read_guest(base + PAGE - 32, &mut out));
+            let ok = std::thread::spawn(move || {
+                let mut t = [0u8; 64];
+                read_guest(base + PAGE - 64, &mut t) && !read_guest(base + PAGE - 32, &mut t) && !read_guest(0x1000, &mut t)
+            }).join().unwrap();
+            assert!(ok);
+            assert!(VirtualFree(base as *mut c_void, 0, MEM_RELEASE) != 0);
+
+            let [start, _end, _fail] = safe_copy::bounds().unwrap();
+            let mut rec: EXCEPTION_RECORD = std::mem::zeroed();
+            let mut ctx: CONTEXT = std::mem::zeroed();
+            let mut info = EXCEPTION_POINTERS { ExceptionRecord: &mut rec, ContextRecord: &mut ctx };
+            rec.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
+            rec.NumberParameters = 2;
+            rec.ExceptionInformation[0] = 0; // read
+            ctx.Rip = start.wrapping_sub(16) as u64;
+            assert_eq!(safe_copy::handler(&mut info), 0);
+            rec.ExceptionInformation[0] = 1; // write
+            ctx.Rip = start as u64;
+            assert_eq!(safe_copy::handler(&mut info), 0);
+            rec.ExceptionCode = 0xC000_0094u32 as i32; // integer divide by zero
+            rec.ExceptionInformation[0] = 0;
+            assert_eq!(safe_copy::handler(&mut info), 0);
+        }
+    }
+
+    #[test]
+    fn refresh_from_shadow_updates_changed_blocks_without_querying_context() {
+        #[repr(C)]
+        struct Dummy { vtbl: *const [usize; 96] }
+        #[repr(C)]
+        struct MockCtx { vtbl: *const [usize; 96], calls: Vec<(usize, u32, u32, Vec<u8>)> }
+        unsafe extern "system" fn noop_add(_: *mut c_void) -> u32 { 2 }
+        unsafe extern "system" fn noop_rel(_: *mut c_void) -> u32 { 1 }
+        unsafe extern "system" fn forbid_get_srv(_: *mut c_void, _: u32, _: u32, _: *mut *mut c_void) {
+            panic!("GetShaderResources must not be called on the shadow fast path");
+        }
+        unsafe extern "system" fn mock_update(
+            this: *mut c_void, res: *mut c_void, _: u32, area: *const D3D11BoxRaw, src: *const c_void, _: u32, _: u32,
+        ) {
+            let a = &*area;
+            let bytes = std::slice::from_raw_parts(src.cast::<u8>(), (a.right - a.left) as usize).to_vec();
+            (*(this as *mut MockCtx)).calls.push((res as usize, a.left, a.right, bytes));
+        }
+        static DV: OnceLock<[usize; 96]> = OnceLock::new();
+        static CV: OnceLock<[usize; 96]> = OnceLock::new();
+        let dv = DV.get_or_init(|| { let mut v = [0usize; 96]; v[1] = noop_add as usize; v[2] = noop_rel as usize; v });
+        let cv = CV.get_or_init(|| {
+            let mut v = [0usize; 96];
+            (v[48], v[73], v[84]) = (mock_update as usize, forbid_get_srv as usize, forbid_get_srv as usize);
+            v
+        });
+        unsafe {
+            let (mut r_res, mut r_srv, mut t_res, mut t_srv) = (Dummy { vtbl: dv }, Dummy { vtbl: dv }, Dummy { vtbl: dv }, Dummy { vtbl: dv });
+            let (mut table_mem, mut ring_mem) = (vec![0u8; ENTRIES * 2], vec![0u8; 4 * BLOCK]);
+            table_mem[0..2].copy_from_slice(&2u16.to_le_bytes());
+            ring_mem[2 * BLOCK] = 0xAB;
+            let mk = |res: *mut Dummy, ring, va, len| Host {
+                res: RetainedPc::from_raw(res.cast()), srv: RetainedPc(ptr::null_mut()), ring, eager: false,
+                va, len, endian: 0, data: vec![0; len], known: vec![false; len.div_ceil(BLOCK)], used: 0,
+            };
+            let mut hosts = vec![
+                mk(&mut r_res, true, ring_mem.as_ptr() as usize, ring_mem.len()),
+                mk(&mut t_res, false, table_mem.as_ptr() as usize, table_mem.len()),
+            ];
+            note_srv_in(&mut hosts, ptr::addr_of_mut!(r_res).cast(), ptr::addr_of_mut!(r_srv).cast());
+            note_srv_in(&mut hosts, ptr::addr_of_mut!(t_res).cast(), ptr::addr_of_mut!(t_srv).cast());
+            let mut shadow: [[RetainedPc; 128]; 6] = std::array::from_fn(|_| std::array::from_fn(|_| RetainedPc(ptr::null_mut())));
+            shadow[0][RING_SLOT as usize] = RetainedPc::from_raw(ptr::addr_of_mut!(r_srv).cast());
+            shadow[0][TABLE_SLOT as usize] = RetainedPc::from_raw(ptr::addr_of_mut!(t_srv).cast());
+            let mut mctx = MockCtx { vtbl: cv, calls: Vec::new() };
+            assert!(refresh_from_shadow(&mut hosts, ptr::addr_of_mut!(mctx).cast(), &shadow));
+            assert!(mctx.calls.len() >= 2);
+            mctx.calls.clear();
+            assert!(refresh_from_shadow(&mut hosts, ptr::addr_of_mut!(mctx).cast(), &shadow));
+            assert!(mctx.calls.is_empty());
+            ring_mem[2 * BLOCK + 4] = 0xCD;
+            assert!(refresh_from_shadow(&mut hosts, ptr::addr_of_mut!(mctx).cast(), &shadow));
+            assert_eq!(mctx.calls.len(), 1);
+            assert_eq!((mctx.calls[0].0, mctx.calls[0].1, mctx.calls[0].2, mctx.calls[0].3[4]), (ptr::addr_of_mut!(r_res) as usize, (2 * BLOCK) as u32, (3 * BLOCK) as u32, 0xCD));
+            hosts[0].srv = RetainedPc(ptr::null_mut());
+            assert!(!refresh_from_shadow(&mut hosts, ptr::addr_of_mut!(mctx).cast(), &shadow));
+        }
     }
 }

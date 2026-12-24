@@ -9648,7 +9648,7 @@ unsafe extern "system" fn ctx_draw_indexed(this: *mut c_void, start_and_count: u
         return;
     }
     let inner = ctx_inner(this);
-    constant_ring::refresh(inner);
+    constant_ring::refresh_ctx(this, inner);
     if DIAG_TRACE_ACTIVE.load(Ordering::Relaxed) {
         let pass_d = DIAG_PASS_DRAWS.fetch_add(1, Ordering::Relaxed);
         if pass_d < 3 {
@@ -9696,7 +9696,7 @@ unsafe extern "system" fn ctx_draw(this: *mut c_void, vertex_count: u32, start_v
         return;
     }
     let inner = ctx_inner(this);
-    constant_ring::refresh(inner);
+    constant_ring::refresh_ctx(this, inner);
     if DIAG_TRACE_ACTIVE.load(Ordering::Relaxed) {
         let pass_d = DIAG_PASS_DRAWS.fetch_add(1, Ordering::Relaxed);
         if pass_d < 3 {
@@ -10119,7 +10119,7 @@ unsafe extern "system" fn ctx_draw_indexed_instanced_v2(
         return;
     }
     let inner = ctx_inner(this);
-    constant_ring::refresh(inner);
+    constant_ring::refresh_ctx(this, inner);
     let f: unsafe extern "system" fn(*mut c_void, u32, u32, u32, i32, u32) =
         std::mem::transmute(pc_slot(inner, 20));
     if d3d11_diag_enabled() {
@@ -10150,7 +10150,7 @@ unsafe extern "system" fn ctx_draw_instanced(this: *mut c_void, v_count: u32, st
         return;
     }
     let inner = ctx_inner(this);
-    constant_ring::refresh(inner);
+    constant_ring::refresh_ctx(this, inner);
     let f: unsafe extern "system" fn(*mut c_void, u32, u32, u32, u32) =
         std::mem::transmute(pc_slot(inner, 21));
     if d3d11_diag_enabled() {
@@ -10174,7 +10174,7 @@ unsafe extern "system" fn ctx_draw_auto(this: *mut c_void) {
         return;
     }
     let inner = ctx_inner(this);
-    constant_ring::refresh(inner);
+    constant_ring::refresh_ctx(this, inner);
     if d3d11_diag_enabled() {
         let pt = if (*(this as *const D3D11ContextXObj)).abi_v2 == 1 {
             let t = (*(this as *const D3D11ContextXV2Obj)).udm_topology;
@@ -10198,7 +10198,7 @@ unsafe extern "system" fn ctx_draw_indexed_instanced_indirect(this: *mut c_void,
         return;
     }
     let inner = ctx_inner(this);
-    constant_ring::refresh(inner);
+    constant_ring::refresh_ctx(this, inner);
     if d3d11_diag_enabled() {
         let pt = if (*(this as *const D3D11ContextXObj)).abi_v2 == 1 {
             let t = (*(this as *const D3D11ContextXV2Obj)).udm_topology;
@@ -10222,7 +10222,7 @@ unsafe extern "system" fn ctx_draw_instanced_indirect(this: *mut c_void, buf: *m
         return;
     }
     let inner = ctx_inner(this);
-    constant_ring::refresh(inner);
+    constant_ring::refresh_ctx(this, inner);
     if d3d11_diag_enabled() {
         let pt = if (*(this as *const D3D11ContextXObj)).abi_v2 == 1 {
             let t = (*(this as *const D3D11ContextXV2Obj)).udm_topology;
@@ -13602,6 +13602,7 @@ unsafe fn sync_addressed_srv_for_stage(
         0
     };
     if constant_ring::bind(this, target_res, address, elements, endian_swap, stage, slot) {
+        constant_ring::note_srv(target_res, target_srv);
         return Some(target_srv);
     }
     if upload_addressed_srv_with_endian(
