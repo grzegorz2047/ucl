@@ -20,6 +20,8 @@ const CS_GET_UAVS: usize = 106;
 const MAX_RANGE: usize = 32 << 20;
 /// Bytes of all remembered ranges together.
 const BUDGET: usize = 64 << 20;
+/// Export draws batched before forcing a synchronous flush.
+const BATCH_LIMIT: u32 = 256;
 
 struct Target { va: usize, len: usize, buf: RetainedPc }
 
@@ -865,10 +867,17 @@ pub(super) unsafe fn begin(this: *mut c_void, inner: *mut c_void) -> Vec<usize> 
     let v2 = &*(this as *const D3D11ContextXV2Obj);
     let is_export_shd = {
         let _no_suspend = enter_no_suspend();
-        let mut g = arc.lock().unwrap_or_else(|e| e.into_inner());
-        if g.detached { return out; }
-        g.owner_tid = tid;
-        g.shader
+        let meta = {
+            let mut g = arc.lock().unwrap_or_else(|e| e.into_inner());
+            if g.detached { return out; }
+            g.owner_tid = tid;
+            if g.flush_requested && g.dirty != 0 {
+                flush_dirty_inner(&mut g, None, None, false);
+            }
+            (g.shader, entry_meta(&g))
+        };
+        sync_dirty_entry(&arc, meta.1);
+        meta.0
     };
     if !is_export_shd { return out; }
     let Some(registers) = vertex_registers(inner) else { return out };
@@ -908,77 +917,103 @@ pub(super) unsafe fn begin(this: *mut c_void, inner: *mut c_void) -> Vec<usize> 
         }
         let vas = [va, other_va];
         let _no_suspend = enter_no_suspend();
-        let mut g = arc.lock().unwrap_or_else(|e| e.into_inner());
-        if g.detached { return out; }
-        let target = if dword { &g.dword } else { &g.byte };
-        if target.va != base_va || target.buf.as_ptr() != buf || target.len != view_len { continue; }
         // An older result must not land on top of this one.
-        for r in g.ranges.iter_mut().filter(|r| r.dirty && r.overlaps(lo, hi) && (r.dword, r.lo, r.data.len()) != (dword, lo, len)) {
-            r.settle(inner);
-        }
-        let i = match g.ranges.iter().position(|r| (r.dword, r.lo, r.data.len(), r.va, r.buf.as_ptr()) == (dword, lo, len, vas, buf)) {
-            Some(i) => i,
-            None => {
-                // Only this draw refers to ranges by index, so drop old ones before it adds any.
-                if out.is_empty() {
-                    while !g.ranges.is_empty() && g.ranges.iter().map(|r| r.data.len()).sum::<usize>() + len > BUDGET {
-                        let old = (0..g.ranges.len()).min_by_key(|&i| g.ranges[i].used).unwrap();
-                        let mut r = g.ranges.swap_remove(old);
-                        if r.dirty { r.settle(inner); }
-                    }
-                }
-                let Some(staging) = new_staging(v2, len) else { continue };
-                g.ranges.push(Range {
-                    dword, lo, va: vas, data: vec![0; len], host: None, buf: RetainedPc::from_raw(buf), staging,
-                    dirty: false, fetched: false, used: 0,
-                });
-                g.ranges.len() - 1
+        let meta = {
+            let mut g = arc.lock().unwrap_or_else(|e| e.into_inner());
+            if g.detached { return out; }
+            let target = if dword { &g.dword } else { &g.byte };
+            if target.va != base_va || target.buf.as_ptr() != buf || target.len != view_len {
+                continue;
             }
+            for r in g.ranges.iter_mut() {
+                let same = (r.dword, r.lo, r.data.len()) == (dword, lo, len);
+                if r.dirty && r.overlaps(lo, hi) && !same { r.settle(inner); }
+            }
+            let pos = g.ranges.iter().position(|r| {
+                (r.dword, r.lo, r.data.len(), r.va, r.buf.as_ptr()) == (dword, lo, len, vas, buf)
+            });
+            let i = match pos {
+                Some(i) => i,
+                None => {
+                    if out.is_empty() {
+                        while !g.ranges.is_empty()
+                            && g.ranges.iter().map(|r| r.data.len()).sum::<usize>() + len > BUDGET
+                        {
+                            let old = (0..g.ranges.len()).min_by_key(|&i| g.ranges[i].used).unwrap();
+                            let mut r = g.ranges.swap_remove(old);
+                            if r.dirty { r.settle(inner); }
+                        }
+                    }
+                    let Some(staging) = new_staging(v2, len) else { continue };
+                    g.ranges.push(Range {
+                        dword, lo, va: vas, data: vec![0; len], host: None,
+                        buf: RetainedPc::from_raw(buf), staging, dirty: false, fetched: false, used: 0,
+                    });
+                    g.ranges.len() - 1
+                }
+            };
+            g.clock += 1;
+            let clock = g.clock;
+            let r = &mut g.ranges[i];
+            r.used = clock;
+            let guest = std::slice::from_raw_parts(va as *const u8, len);
+            let mut differs = *r.data != *guest;
+            if differs && r.dirty {
+                r.settle(inner);
+                differs = *r.data != *guest;
+            }
+            let now = Some(OVERWRITTEN.load(Ordering::Acquire));
+            if differs || r.host != now {
+                r.data.copy_from_slice(guest);
+                r.host = now;
+                let mut upload = r.data.clone();
+                if dword { swap(&mut upload); }
+                let update: unsafe extern "system" fn(
+                    *mut c_void, *mut c_void, u32, *const D3D11BoxRaw, *const c_void, u32, u32,
+                ) = std::mem::transmute(pc_slot(inner, 48));
+                let area = D3D11BoxRaw {
+                    left: lo as u32, top: 0, front: 0, right: hi as u32, bottom: 1, back: 1,
+                };
+                update(inner, buf, 0, &area, upload.as_ptr().cast(), 0, 0);
+            }
+            g.dirty = g.ranges.iter().filter(|r| r.dirty).count();
+            if g.dirty == 0 {
+                g.dirty_draws = 0;
+                g.dirty_fence = 0;
+                g.flush_requested = false;
+            }
+            if !out.contains(&i) { out.push(i); }
+            entry_meta(&g)
         };
-        g.clock += 1;
-        let clock = g.clock;
-        let r = &mut g.ranges[i];
-        r.used = clock;
-        let guest = std::slice::from_raw_parts(va as *const u8, len);
-        // The guest changed the range. An unread result comes before that.
-        let mut differs = *r.data != *guest;
-        if differs && r.dirty {
-            r.settle(inner);
-            differs = *r.data != *guest;
-        }
-        let now = Some(OVERWRITTEN.load(Ordering::Acquire));
-        if differs || r.host != now {
-            r.data.copy_from_slice(guest);
-            r.host = now;
-            let mut upload = r.data.clone();
-            if dword { swap(&mut upload); }
-            let update: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *const D3D11BoxRaw, *const c_void, u32, u32) =
-                std::mem::transmute(pc_slot(inner, 48));
-            let area = D3D11BoxRaw { left: lo as u32, top: 0, front: 0, right: hi as u32, bottom: 1, back: 1 };
-            update(inner, buf, 0, &area, upload.as_ptr().cast(), 0, 0);
-        }
-        if !out.contains(&i) { out.push(i); }
+        sync_dirty_entry(&arc, meta);
     }
     out
 }
 
-/// Copies what the draw exported back to guest memory synchronously.
-pub(super) unsafe fn finish(this: *mut c_void, inner: *mut c_void, exports: Vec<usize>, _draw: [u32; 4]) {
+/// Marks exported ranges dirty after a draw; flushes synchronously at `BATCH_LIMIT`.
+pub(super) unsafe fn finish(this: *mut c_void, _inner: *mut c_void, exports: Vec<usize>, _draw: [u32; 4]) {
     if exports.is_empty() { return; }
     let Some(arc) = state_arc(this, false) else { return };
     let tid = cur_tid();
     let _no_suspend = enter_no_suspend();
-    let mut g = arc.lock().unwrap_or_else(|e| e.into_inner());
-    if g.detached { return; }
-    g.owner_tid = tid;
-    for &i in &exports {
-        if let Some(r) = g.ranges.get_mut(i) {
-            r.dirty = true;
-            r.fetched = false;
-            r.settle(inner);
+    let meta = {
+        let mut g = arc.lock().unwrap_or_else(|e| e.into_inner());
+        if g.detached { return; }
+        g.owner_tid = tid;
+        for &i in &exports {
+            if let Some(r) = g.ranges.get_mut(i) {
+                r.dirty = true;
+                r.fetched = false;
+            }
         }
-    }
-    g.dirty = g.ranges.iter().filter(|r| r.dirty).count();
+        g.dirty = g.ranges.iter().filter(|r| r.dirty).count();
+        g.dirty_draws = g.dirty_draws.saturating_add(1);
+        if g.dirty_draws >= BATCH_LIMIT {
+            flush_dirty_inner(&mut g, None, None, false);
+        }
+        entry_meta(&g)
+    };
+    sync_dirty_entry(&arc, meta);
 }
 
 #[cfg(test)]
