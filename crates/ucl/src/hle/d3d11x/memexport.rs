@@ -10,9 +10,10 @@
 //! frames later, so the CPU doesn't wait for the GPU. If such a result does change the
 //! range, guest memory gets it then, and all sources of the range have to wait again.
 //!
-//! A flush of the context starts to copy the exports back, and the title goes on. The render
-//! thread lands finished copies at its next flush. If it stays away, the helper thread
-//! `ucl-eop-writes` does it.
+//! An end-of-pipe write tells the title that the exports before it are in guest memory. Its
+//! value waits in a queue until the GPU has finished their copies, and the title goes on.
+//! The render thread lands finished copies at its next end-of-pipe write or flush. If it
+//! stays away, the helper thread `ucl-eop-writes` does it.
 use super::constant_ring::vertex_registers;
 use super::*;
 use crate::hle::kernelx::process::enter_no_suspend;
@@ -32,8 +33,9 @@ const BUDGET: usize = 64 << 20;
 /// Export draws batched before forcing a synchronous flush.
 const BATCH_LIMIT: u32 = 256;
 /// Copies of one range that can be on their way. A new one may replace the newest, never the
-/// oldest, so new draws cannot keep all results away from guest memory.
+/// oldest, so a value that waits for the oldest does not starve.
 const MAX_COPIES: usize = 3;
+const MAX_QUEUED: usize = 1024;
 /// How long the render thread has to stay away before the helper uses its context.
 const RENDER_IDLE_US: u64 = 4000;
 const HELPER_STEP: Duration = Duration::from_micros(500);
@@ -53,6 +55,33 @@ struct Readback {
     fence: u64,
     /// `range_gen` of the first draw after the copy, 0 if there is none.
     next_gen: u64,
+}
+
+/// The value of an end-of-pipe write that waits for the exports before it.
+struct QueuedValue {
+    dst: usize,
+    val: u64,
+    is64: bool,
+    /// Draws with a smaller `range_gen` came before the write.
+    before: u64,
+}
+
+impl QueuedValue {
+    fn len(&self) -> usize { if self.is64 { 8 } else { 4 } }
+
+    unsafe fn writable(&self) -> bool {
+        writable_cpu_prefix(self.dst as *const c_void, self.len()) >= self.len()
+    }
+}
+
+unsafe fn write_value(dst: usize, val: u64, is64: bool) {
+    // The exported bytes go first.
+    std::sync::atomic::fence(Ordering::Release);
+    if is64 {
+        ptr::write_volatile(dst as *mut u64, val);
+    } else {
+        ptr::write_volatile(dst as *mut u32, val as u32);
+    }
 }
 
 /// Tells which copies the GPU has finished without a call of `Map` for each of them.
@@ -93,6 +122,8 @@ struct Range {
     used: u64,
     /// Global write generation stamped by `finish()`.
     range_gen: u64,
+    /// `range_gen` of the first draw whose result guest memory doesn't have.
+    first_gen: u64,
 }
 
 struct Inner {
@@ -112,6 +143,8 @@ struct Inner {
     clock: u64,
     /// Counts what this context has published so a late older update is ignored.
     meta_seq: u64,
+    /// Values in the order of the title. Empty if no range is dirty.
+    queued: VecDeque<QueuedValue>,
     fence: Option<Fence>,
     fence_tried: bool,
     /// The helper has flushed the context since the last copy.
@@ -138,7 +171,7 @@ impl Inner {
             byte: none(), dword: none(), ranges: Vec::new(),
             dirty: 0, dirty_draws: 0, dirty_fence: 0, flush_requested: false, clock: 0,
             meta_seq: 0,
-            fence: None, fence_tried: false, submitted: false, used_us: 0,
+            queued: VecDeque::new(), fence: None, fence_tried: false, submitted: false, used_us: 0,
             drawing: None, multithread: None,
         }
     }
@@ -147,6 +180,20 @@ impl Inner {
     /// the range then costs `host`, and with it the result of the draw.
     fn unused(&self, now: u64) -> bool {
         self.drawing.is_none() && now.saturating_sub(self.used_us) >= RENDER_IDLE_US
+    }
+
+    /// True if a queued value belongs into `[lo, hi)`.
+    fn queued_in(&self, lo: usize, hi: usize) -> bool {
+        self.queued.iter().any(|w| w.dst < hi && lo < w.dst + w.len())
+    }
+
+    /// Queues a value behind all exports so far. False if the queue is full or the page is not
+    /// there yet: the write must not fault in the helper.
+    unsafe fn enqueue(&mut self, dst: usize, val: u64, is64: bool) -> bool {
+        let w = QueuedValue { dst, val, is64, before: WRITE_GEN.load(Ordering::Relaxed) };
+        if self.queued.len() >= MAX_QUEUED || !w.writable() { return false; }
+        self.queued.push_back(w);
+        true
     }
 
     /// Gives the new copies the fence value that follows them.
@@ -160,18 +207,25 @@ impl Inner {
         }
     }
 
-    /// Call it after ranges have become clean.
-    fn settled(&mut self) {
+    /// Call it after ranges have become clean. Writes the values that waited only for these.
+    unsafe fn settled(&mut self) {
         self.dirty = self.ranges.iter().filter(|r| r.dirty).count();
         if self.dirty == 0 {
             self.dirty_draws = 0;
             self.dirty_fence = 0;
             self.flush_requested = false;
         }
+        while let Some(w) = self.queued.front() {
+            if self.ranges.iter().any(|r| r.dirty && r.first_gen < w.before) { return; }
+            // The title may have freed the page in the meantime. Ask again before giving up, as
+            // `tex_watch` can protect a page between its release and the check.
+            if (0..3).any(|_| w.writable()) { write_value(w.dst, w.val, w.is64); }
+            self.queued.pop_front();
+        }
     }
 
     fn on_its_way(&self) -> bool {
-        self.ranges.iter().any(|r| !r.copies.is_empty())
+        !self.queued.is_empty() || self.ranges.iter().any(|r| !r.copies.is_empty())
     }
 }
 
@@ -294,6 +348,11 @@ fn entry_meta(g: &mut Inner) -> (usize, u32, u64, bool, bool, usize, usize, u64)
                 hi = hi.max(base.saturating_add(r.data.len()));
             }
         }
+        // A read of a value that still waits has to find this context too.
+        for w in &g.queued {
+            lo = lo.min(w.dst);
+            hi = hi.max(w.dst + w.len());
+        }
     }
     g.meta_seq = g.meta_seq.wrapping_add(1);
     (g.ctx, g.owner_tid, g.dirty_fence, g.dirty != 0, g.detached, lo, hi, g.meta_seq)
@@ -328,7 +387,7 @@ impl State {
         g.byte = Target { va: 0, len: 0, buf: RetainedPc(ptr::null_mut()) };
         g.dword = Target { va: 0, len: 0, buf: RetainedPc(ptr::null_mut()) };
         // The title has flushed these exports and may read them after the release.
-        if g.ranges.iter().any(|r| !r.copies.is_empty()) && can_touch_inner(g.owner_tid, cur_tid()) {
+        if g.on_its_way() && can_touch_inner(g.owner_tid, cur_tid()) {
             unsafe { flush_dirty_inner(&mut g, None, None, false); }
         }
         g.detached = true;
@@ -337,7 +396,7 @@ impl State {
         g.multithread = None;
         g.drawing = None;
         g.ranges.clear();
-        g.settled();
+        unsafe { g.settled(); }
     }
 }
 
@@ -472,8 +531,8 @@ unsafe fn flush_dirty_inner(
     g.settled();
 }
 
-/// Writes the copies that the GPU has finished to guest memory. Never waits for the GPU, unless
-/// the title has changed a range in between.
+/// Writes the copies that the GPU has finished to guest memory, and then the values that waited
+/// only for these. Never waits for the GPU, unless the title has changed a range in between.
 unsafe fn land_ready(g: &mut Inner) {
     if g.inner.is_null() || g.dirty == 0 { return; }
     let inner = g.inner;
@@ -494,6 +553,7 @@ unsafe fn land_ready(g: &mut Inner) {
             let Some(c) = r.copies.pop_front() else { break };
             r.idle.push(c.buf);
             r.dirty = c.next_gen != 0;
+            r.first_gen = c.next_gen;
             if r.dirty && r.host.is_none() {
                 // The title has changed the range since the draw. Land the later draws now, as
                 // a range without `host` loses its results.
@@ -592,7 +652,7 @@ unsafe fn land_idle(now: u64) -> bool {
             }
             g.multithread.clone()
         };
-        // Without it the copies wait for the next flush.
+        // Without it no value is queued, and the copies can wait for the next flush.
         let Some(multithread) = multithread else { continue };
         // This can take long, so no other lock may be held here.
         let _context = ContextLock::enter(multithread);
@@ -609,7 +669,7 @@ unsafe fn land_idle(now: u64) -> bool {
         // The render thread may be back by now.
         if g.unused(now) {
             land_ready(&mut g);
-            // The GPU may not have got the copies yet, if the title only waits for the bytes.
+            // The GPU may not have got the copies yet, if the title only waits for the value.
             if g.on_its_way() && !g.submitted {
                 g.submitted = true;
                 if let Some(ctx) = ID3D11DeviceContext::from_raw_borrowed(&g.inner) { ctx.Flush(); }
@@ -621,10 +681,10 @@ unsafe fn land_idle(now: u64) -> bool {
     waiting
 }
 
-/// Starts to read back the exports so far without waiting for the GPU. False if the caller has
-/// to flush.
-unsafe fn defer(this: *mut c_void) -> bool {
-    if DIRTY_COUNT.load(Ordering::Acquire) == 0 { return true; }
+/// Starts to read back the exports so far and queues `value` behind them, without waiting for
+/// the GPU. False if the caller has to flush and to write the value.
+unsafe fn defer(this: *mut c_void, value: Option<(usize, u64, bool)>) -> bool {
+    if DIRTY_COUNT.load(Ordering::Acquire) == 0 { return value.is_none(); }
     let Some(arc) = state_arc(this, false) else { return false };
     if !MT_PROTECTED.load(Ordering::Acquire) { return false; }
     let Some(helper) = helper() else { return false };
@@ -635,7 +695,11 @@ unsafe fn defer(this: *mut c_void) -> bool {
         g.used_us = now_us();
         g.drawing = None;
         land_ready(&mut g);
-        let deferred = g.dirty == 0 || fetch_dirty(&mut g, v2);
+        let deferred = if g.dirty == 0 {
+            value.is_none()
+        } else {
+            fetch_dirty(&mut g, v2) && value.is_none_or(|(dst, val, is64)| g.enqueue(dst, val, is64))
+        };
         sync_dirty_entry(&arc, entry_meta(&mut g));
         deferred
     };
@@ -643,9 +707,19 @@ unsafe fn defer(this: *mut c_void) -> bool {
     deferred
 }
 
+/// Writes the value of an end-of-pipe event once the exports before it are in guest memory.
+pub(super) unsafe fn write_eop(this: *mut c_void, dst: usize, val: u64, is64: bool) {
+    if defer(this, (dst != 0).then_some((dst, val, is64))) { return; }
+    flush_all(this);
+    if dst == 0 { return; }
+    // Another context may have queued an older value for this address.
+    before_cpu_read(dst, if is64 { 8 } else { 4 });
+    write_value(dst, val, is64);
+}
+
 /// Call it when the title flushes the context. The exports land later.
 pub(super) unsafe fn flushed(this: *mut c_void) {
-    if !defer(this) { flush_all(this); }
+    if !defer(this, None) { flush_all(this); }
 }
 
 /// Follows the vertex shader of an ABI v2 context.
@@ -861,6 +935,8 @@ fn flush_registry_matching(range: Option<(usize, usize)>, filter_fence: Option<u
         let fence_ok = filter_fence.is_none_or(|f| g.dirty_fence != 0 && g.dirty_fence <= f);
         if g.dirty != 0 && fence_ok {
             if can_touch_inner(g.owner_tid, tid) {
+                // A queued value in the range has to land too, after all exports before it.
+                let range = range.filter(|&(lo, hi)| !g.queued_in(lo, hi));
                 unsafe { flush_dirty_inner(&mut g, range, None, false); }
             } else {
                 g.flush_requested = true;
@@ -1283,6 +1359,10 @@ unsafe fn begin_with(
             if g.flush_requested && g.dirty != 0 {
                 flush_dirty_inner(&mut g, None, None, false);
             }
+            // The helper stays away while this thread draws, so look for finished copies here.
+            if g.fence.is_some() && !g.queued.is_empty() {
+                land_ready(&mut g);
+            }
             (g.shader, entry_meta(&mut g))
         };
         sync_dirty_entry(&arc, meta.1);
@@ -1334,6 +1414,10 @@ unsafe fn begin_with(
             if target.va != base_va || target.buf.as_ptr() != buf || target.len != view_len {
                 continue;
             }
+            // The draw comes after the queued values, so their place in the range has to be right.
+            if vas.iter().any(|&v| v != 0 && g.queued_in(v, v.saturating_add(len))) {
+                flush_dirty_inner(&mut g, None, None, false);
+            }
             // The entry for the same range is another one if the other view has moved since.
             let same = |r: &Range| {
                 (r.dword, r.lo, r.data.len(), r.va, r.buf.as_ptr()) == (dword, lo, len, vas, buf)
@@ -1361,7 +1445,7 @@ unsafe fn begin_with(
                     g.ranges.push(Range {
                         dword, lo, va: vas, data: vec![0; len], host: None,
                         buf: RetainedPc::from_raw(buf), idle: vec![staging], copies: VecDeque::new(),
-                        dirty: false, used: 0, range_gen: 0,
+                        dirty: false, used: 0, range_gen: 0, first_gen: 0,
                     });
                     g.ranges.len() - 1
                 }
@@ -1404,9 +1488,9 @@ unsafe fn begin_with(
     out
 }
 
-/// The only dirty range that overlaps `[va, va + len)`, or `None`.
+/// The only dirty range that overlaps `[va, va + len)`, or `None`. Its buffer has no queued value.
 fn unique_dirty(g: &Inner, va: usize, len: usize) -> Option<&Range> {
-    if g.detached || g.inner.is_null() || g.dirty == 0 {
+    if g.detached || g.inner.is_null() || g.dirty == 0 || g.queued_in(va, va.saturating_add(len)) {
         return None;
     }
     let mut hit: Option<&Range> = None;
@@ -1578,6 +1662,7 @@ pub(super) unsafe fn finish(this: *mut c_void, _inner: *mut c_void, exports: Vec
                 // `land` compares each dword with guest memory again.
                 if ready_for.is_some_and(|e| e[view] == host_now) { r.host = Some(host_now); }
                 r.range_gen = WRITE_GEN.fetch_add(1, Ordering::Relaxed);
+                if !r.dirty { r.first_gen = r.range_gen; }
                 if let Some(c) = r.copies.back_mut().filter(|c| c.next_gen == 0) { c.next_gen = r.range_gen; }
                 r.dirty = true;
             }
@@ -1918,7 +2003,7 @@ mod tests {
         Range {
             dword: false, lo: 0, va, data: vec![0; len], host,
             buf: RetainedPc(buf.cast()), idle: vec![RetainedPc(stg.cast())], copies: VecDeque::new(),
-            dirty: false, used: 0, range_gen: 0,
+            dirty: false, used: 0, range_gen: 0, first_gen: 0,
         }
     }
 
@@ -3363,6 +3448,9 @@ mod tests {
         busy: bool,
         done: u64,
         lock: MockLock,
+        /// The value of the title and what it was each time after exported bytes landed.
+        watched: *const u32,
+        seen: Vec<u32>,
     }
 
     /// The lock of the context. If `state` is set, the render thread had it and draws again.
@@ -3420,7 +3508,10 @@ mod tests {
             (*out).p_data = (*(staging as *mut MockStaging)).bytes.as_mut_ptr();
             S_OK
         }
-        unsafe extern "system" fn unmap(_: *mut c_void, _: *mut c_void, _: u32) {}
+        unsafe extern "system" fn unmap(g: *mut c_void, _: *mut c_void, _: u32) {
+            let g = &mut *(g as *mut MockGpu);
+            if !g.watched.is_null() { g.seen.push(ptr::read_volatile(g.watched)); }
+        }
         unsafe extern "system" fn copy(
             g: *mut c_void, staging: *mut c_void, _: u32, _: u32, _: u32, _: u32,
             _: *mut c_void, _: u32, _: *const D3D11BoxRaw,
@@ -3469,14 +3560,17 @@ mod tests {
         _dev: Box<D3D11DeviceXObj>,
         ctx: Box<D3D11ContextXV2Obj>,
         guest: Box<[u8; 8]>,
+        value: Box<u32>,
     }
 
     impl Rig {
         unsafe fn new(fenced: bool) -> Rig {
             set_multithread_protected(true);
+            let mut value = Box::new(0u32);
             let mut gpu = Box::new(MockGpu {
                 vtbl: gpu_vtbl().as_ptr(), out: [0; 8], ops: Vec::new(), fenced, busy: false, done: 0,
                 lock: MockLock { vtbl: lock_vtbl().as_ptr(), held: false, state: ptr::null(), state_was_free: false },
+                watched: ptr::addr_of_mut!(*value), seen: Vec::new(),
             });
             let mut dev = Box::new(D3D11DeviceXObj {
                 vtbl: ptr::null(),
@@ -3490,7 +3584,7 @@ mod tests {
             ctx.abi_v2 = 1;
             ctx.dev_wrapper = ptr::addr_of_mut!(*dev).cast();
             ctx.inner = ptr::addr_of_mut!(*gpu).cast();
-            let mut rig = Rig { gpu, _dev: dev, ctx, guest: Box::new([0; 8]) };
+            let mut rig = Rig { gpu, _dev: dev, ctx, guest: Box::new([0; 8]), value };
             let host = Some(overwritten_epoch(false));
             let mut r = mock_range([rig.guest.as_mut_ptr() as usize, 0], 8, 0, host);
             r.idle = vec![RetainedPc(mock_staging())];
@@ -3524,8 +3618,15 @@ mod tests {
             finish(self.this(), self.ctx.inner, vec![0], [0; 4]);
         }
 
-        /// What the title sees: the first exported byte.
-        unsafe fn title(&self) -> u8 { ptr::read_volatile(self.guest.as_ptr()) }
+        unsafe fn eop(&mut self, val: u32) {
+            let dst = ptr::addr_of_mut!(*self.value) as usize;
+            write_eop(self.this(), dst, val as u64, false);
+        }
+
+        /// What the title sees: the first exported byte and the value.
+        unsafe fn title(&self) -> (u8, u32) {
+            (ptr::read_volatile(self.guest.as_ptr()), ptr::read_volatile(&*self.value))
+        }
 
         unsafe fn copies(&mut self) -> usize {
             state_arc(self.this(), false).unwrap().lock().unwrap().ranges[0].copies.len()
@@ -3533,61 +3634,91 @@ mod tests {
     }
 
     #[test]
-    fn a_flush_starts_the_copies_and_the_fence_tells_when_they_are_ready() {
+    fn end_of_pipe_value_follows_the_exports_without_a_wait() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             let mut rig = Rig::new(true);
             rig.draw(5);
-            flushed(rig.this());
-            assert_eq!((rig.title(), &rig.gpu.ops[..]), (0, &b"CS"[..]));
+            rig.eop(7);
+            assert_eq!((rig.title(), &rig.gpu.ops[..]), ((0, 0), &b"CS"[..]));
             // The fence says that the GPU is not ready, so nobody asks `Map`.
             flushed(rig.this());
-            assert_eq!((rig.title(), &rig.gpu.ops[..]), (0, &b"CS"[..]));
+            assert_eq!((rig.title(), &rig.gpu.ops[..]), ((0, 0), &b"CS"[..]));
             rig.gpu.done = 1;
             flushed(rig.this());
-            assert_eq!((rig.title(), &rig.gpu.ops[..]), (5, &b"CSM"[..]));
+            assert_eq!((rig.title(), &rig.gpu.ops[..]), ((5, 7), &b"CSM"[..]));
+            assert_eq!(rig.gpu.seen, [0]); // the value was not there before the bytes
+            // Nothing is dirty now, so the next value goes straight to memory.
+            rig.eop(8);
+            assert_eq!((rig.title(), &rig.gpu.ops[..]), ((5, 8), &b"CSM"[..]));
             detach(rig.this());
         }
     }
 
     #[test]
-    fn helper_lands_the_copies_after_the_render_thread_has_gone() {
+    fn helper_delivers_the_value_after_the_render_thread_has_gone() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let round = |now: u64| std::thread::spawn(move || unsafe { land_idle(now) }).join().unwrap();
         unsafe {
             let mut rig = Rig::new(true);
             rig.draw(5);
-            flushed(rig.this());
+            rig.eop(7);
             // Not yet: the render thread was here a moment ago.
             assert!(round(0));
             assert_eq!(&rig.gpu.ops[..], b"CS");
-            // The title does not flush again, so the helper has to. Once is enough.
+            // The title never flushes, so the helper has to. Once is enough.
             assert!(round(u64::MAX) && round(u64::MAX));
-            assert_eq!((rig.title(), &rig.gpu.ops[..]), (0, &b"CSF"[..]));
+            assert_eq!((rig.title(), &rig.gpu.ops[..]), ((0, 0), &b"CSF"[..]));
             rig.gpu.done = 1;
             assert!(!round(u64::MAX));
-            assert_eq!(rig.title(), 5);
+            assert_eq!(rig.title(), (5, 7));
             assert!(!round(u64::MAX));
             detach(rig.this());
         }
     }
 
     #[test]
-    fn new_draws_do_not_starve_the_oldest_copy() {
+    fn queued_values_keep_their_order_and_wait_only_for_earlier_draws() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut wide = 0u64;
+        unsafe {
+            let mut rig = Rig::new(true);
+            rig.draw(1);
+            rig.eop(1);
+            rig.draw(2);
+            rig.eop(2); // the same address again
+            write_eop(rig.this(), ptr::addr_of_mut!(wide) as usize, 3 << 32, true);
+            rig.draw(3); // no value waits for this draw
+            assert_eq!(&rig.gpu.ops[..], b"CSCS");
+            rig.gpu.done = 1;
+            assert!(land_idle(u64::MAX));
+            assert_eq!((rig.title(), ptr::read_volatile(&wide)), ((1, 1), 0));
+            rig.gpu.done = 2;
+            assert!(!land_idle(u64::MAX));
+            assert_eq!((rig.title(), ptr::read_volatile(&wide)), ((2, 2), 3 << 32));
+            assert_eq!(rig.gpu.seen, [0, 1]);
+            before_cpu_read_all();
+            assert_eq!(rig.title(), (3, 2));
+            detach(rig.this());
+        }
+    }
+
+    #[test]
+    fn new_draws_do_not_starve_the_oldest_value() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             let mut rig = Rig::new(true);
             for n in 1..=6 {
-                rig.draw(n);
-                flushed(rig.this());
+                rig.draw(n as u8);
+                rig.eop(n);
             }
             assert_eq!(rig.copies(), MAX_COPIES);
             rig.gpu.done = 1;
-            flushed(rig.this());
-            assert_eq!(rig.title(), 1);
+            assert!(land_idle(u64::MAX));
+            assert_eq!(rig.title(), (1, 1));
             rig.gpu.done = 6;
-            flushed(rig.this());
-            assert_eq!(rig.title(), 6);
+            assert!(!land_idle(u64::MAX));
+            assert_eq!(rig.title(), (6, 6));
             detach(rig.this());
         }
     }
@@ -3599,12 +3730,74 @@ mod tests {
             let mut rig = Rig::new(false);
             rig.gpu.busy = true;
             rig.draw(5);
-            flushed(rig.this());
-            flushed(rig.this());
-            assert_eq!((rig.title(), &rig.gpu.ops[..]), (0, &b"CB"[..]));
+            rig.eop(7);
+            assert!(land_idle(u64::MAX));
+            assert_eq!((rig.title(), &rig.gpu.ops[..]), ((0, 0), &b"CBF"[..]));
             rig.gpu.busy = false;
-            flushed(rig.this());
-            assert_eq!((rig.title(), &rig.gpu.ops[..]), (5, &b"CBM"[..]));
+            assert!(!land_idle(u64::MAX));
+            assert_eq!(rig.title(), (5, 7));
+            detach(rig.this());
+        }
+    }
+
+    #[test]
+    fn every_flush_lands_the_queued_values_too() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let flushes: [fn(&mut Rig); 7] = [
+            |r| unsafe { flush_all(r.this()) },
+            |_| before_cpu_read_all(),
+            |r| before_cpu_read(r.guest.as_ptr() as usize, 1),
+            // Only the value itself is in this range.
+            |r| before_cpu_read(ptr::addr_of!(*r.value) as usize, 4),
+            |r| unsafe {
+                note_fence(r.this(), 10);
+                assert_eq!(flush_for_fence(10), 0);
+            },
+            |_| overwritten_all(),
+            |r| unsafe { detach(r.this()) },
+        ];
+        for (i, flush) in flushes.into_iter().enumerate() {
+            unsafe {
+                let mut rig = Rig::new(true);
+                rig.draw(4);
+                rig.eop(6);
+                rig.draw(5);
+                rig.eop(7);
+                assert_eq!(rig.title(), (0, 0), "flush {i}");
+                flush(&mut rig);
+                assert_eq!(rig.title(), (5, 7), "flush {i}");
+                assert!(!land_idle(u64::MAX), "flush {i}");
+                detach(rig.this());
+            }
+        }
+    }
+
+    #[test]
+    fn unprotected_context_and_lost_device_do_not_keep_the_value() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe extern "system" fn removed(
+            _: *mut c_void, _: *mut c_void, _: u32, _: u32, _: u32, _: *mut D3D11MappedSubresourceRaw,
+        ) -> HRESULT { 0x887A_0005_u32 as i32 }
+        unsafe {
+            // The helper must not use such a context, so the write waits as before.
+            let mut rig = Rig::new(true);
+            set_multithread_protected(false);
+            rig.draw(5);
+            rig.eop(7);
+            set_multithread_protected(true);
+            assert_eq!((rig.title(), &rig.gpu.ops[..]), ((5, 7), &b"CM"[..]));
+            detach(rig.this());
+
+            let mut rig = Rig::new(true);
+            rig.draw(5);
+            rig.eop(7);
+            rig.draw(6);
+            let mut lost = *gpu_vtbl();
+            lost[14] = removed as usize;
+            rig.gpu.vtbl = lost.as_ptr();
+            rig.gpu.done = u64::MAX;
+            assert!(!land_idle(u64::MAX));
+            assert_eq!(rig.title(), (0, 7));
             detach(rig.this());
         }
     }
@@ -3613,18 +3806,16 @@ mod tests {
     fn a_dword_the_title_changed_does_not_cost_later_results() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
-            let mut rig = Rig::new(false);
-            rig.gpu.busy = true;
+            let mut rig = Rig::new(true);
             rig.draw(1);
-            flushed(rig.this());
+            rig.eop(1);
             rig.draw(2);
-            flushed(rig.this());
-            assert_eq!(rig.copies(), 2);
+            rig.eop(2);
             ptr::write_volatile(rig.guest.as_mut_ptr().cast::<[u8; 4]>(), [9; 4]);
-            rig.gpu.busy = false;
-            flushed(rig.this());
+            rig.gpu.done = 1;
+            assert!(!land_idle(u64::MAX));
             assert_eq!(ptr::read_volatile(&*rig.guest), [9, 9, 9, 9, 2, 2, 2, 2]);
-            assert_eq!(rig.copies(), 0);
+            assert_eq!(rig.title(), (9, 2));
             detach(rig.this());
         }
     }
@@ -3640,7 +3831,7 @@ mod tests {
         unsafe {
             let mut rig = Rig::new(true);
             rig.draw(1);
-            flushed(rig.this());
+            rig.eop(1);
             let before = now_us();
             let exports = rig.begin(first_bytes(8));
             rig.gpu.done = 1;
@@ -3649,15 +3840,16 @@ mod tests {
             rig.change_dword();
             // However late it is, the helper only looks again.
             assert!(land_idle(u64::MAX));
-            assert_eq!((rig.title(), &rig.gpu.ops[..]), (9, &b"CS"[..]));
+            assert_eq!((rig.title(), &rig.gpu.ops[..]), ((9, 0), &b"CS"[..]));
             rig.gpu.out = [2; 8];
             finish(rig.this(), rig.ctx.inner, exports, [0; 4]);
             assert_eq!(rig.state().lock().unwrap().drawing, None);
             // The draw counts as a use of the context.
             assert!(land_idle(before + RENDER_IDLE_US - 1));
-            assert_eq!(&rig.gpu.ops[..], b"CS");
+            assert_eq!(rig.title(), (9, 0));
             assert!(!land_idle(u64::MAX));
             assert_eq!(ptr::read_volatile(&*rig.guest), [9, 9, 9, 9, 2, 2, 2, 2]);
+            assert_eq!(rig.title(), (9, 1));
             detach(rig.this());
         }
     }
@@ -3685,14 +3877,14 @@ mod tests {
                 assert_eq!(rig.state().lock().unwrap().drawing, None, "{name}");
                 detach(rig.this());
             }
-            // Without `finish`, the next flush of the context closes the draw.
+            // Without `finish`, the next end-of-pipe write closes the draw.
             let mut rig = Rig::new(true);
             rig.draw(5);
             assert_eq!(rig.begin(first_bytes(8)), [0]);
-            flushed(rig.this());
+            rig.eop(7);
             rig.gpu.done = 1;
             assert!(!land_idle(u64::MAX));
-            assert_eq!(rig.title(), 5);
+            assert_eq!(rig.title(), (5, 7));
             detach(rig.this());
         }
     }
@@ -3710,8 +3902,12 @@ mod tests {
             assert_eq!(rig.state().lock().unwrap().ranges[0].host, None);
             rig.gpu.out = [2; 8];
             finish(rig.this(), rig.ctx.inner, exports, [0; 4]);
-            before_cpu_read_all();
+            rig.eop(1);
+            assert_eq!(rig.title(), (9, 0));
+            rig.gpu.done = 1;
+            assert!(!land_idle(u64::MAX));
             assert_eq!(ptr::read_volatile(&*rig.guest), [9, 9, 9, 9, 2, 2, 2, 2]);
+            assert_eq!(rig.title(), (9, 1));
 
             // Something else has written the host view, so its content is not the result.
             let exports = rig.begin(first_bytes(8));
@@ -3729,18 +3925,36 @@ mod tests {
         unsafe {
             let mut rig = Rig::new(true);
             rig.draw(5);
-            flushed(rig.this());
+            rig.eop(7);
             rig.gpu.done = 1;
             let state = rig.state();
             rig.gpu.lock.state = Arc::as_ptr(&state);
             assert!(land_idle(u64::MAX));
             assert!(rig.gpu.lock.state_was_free && !rig.gpu.lock.held);
             // The render thread was faster and draws, so nothing has landed.
-            assert_eq!((rig.title(), &rig.gpu.ops[..]), (0, &b"CS"[..]));
+            assert_eq!((rig.title(), &rig.gpu.ops[..]), ((0, 0), &b"CS"[..]));
             rig.gpu.lock.state = ptr::null();
             state.lock().unwrap().drawing = None;
             assert!(!land_idle(u64::MAX));
-            assert_eq!((rig.title(), rig.gpu.lock.held), (5, false));
+            assert_eq!((rig.title(), rig.gpu.lock.held), ((5, 7), false));
+            detach(rig.this());
+        }
+    }
+
+    #[test]
+    fn a_value_inside_an_exported_range_lands_on_top_of_it() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let mut rig = Rig::new(true);
+            rig.draw(5);
+            let va = rig.guest.as_mut_ptr() as usize;
+            assert!(find_gpu_span(rig.this(), va, 8).is_some());
+            write_eop(rig.this(), va + 4, 7, false);
+            // The host buffer has the exports but not the value.
+            assert!(find_gpu_span(rig.this(), va, 4).is_some());
+            assert!(find_gpu_span(rig.this(), va, 8).is_none());
+            before_cpu_read(va + 4, 4);
+            assert_eq!(ptr::read_volatile(&*rig.guest), [5, 5, 5, 5, 7, 0, 0, 0]);
             detach(rig.this());
         }
     }

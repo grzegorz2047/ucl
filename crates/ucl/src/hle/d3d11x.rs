@@ -10400,16 +10400,10 @@ unsafe extern "system" fn ctx_set_fast_resources_from_batch_debug(
     replay_ce_packets(this, p_batch, size, true);
 }
 unsafe extern "system" fn ctx_write_value_eop(this: *mut c_void, dst: *mut u32, val: u32, _flags: u32) {
-    memexport::flush_all(this);
-    if !dst.is_null() {
-        ptr::write_volatile(dst, val);
-    }
+    memexport::write_eop(this, dst as usize, val as u64, false);
 }
 unsafe extern "system" fn ctx_write_value_eop64(this: *mut c_void, dst: *mut u64, val: u64, _flags: u32) {
-    memexport::flush_all(this);
-    if !dst.is_null() {
-        ptr::write_volatile(dst, val);
-    }
+    memexport::write_eop(this, dst as usize, val, true);
 }
 unsafe extern "system" fn ctx_copy_mem_to_mem(_this: *mut c_void, dst: *mut u8, src: *const u8, sz: usize) {
     memexport::before_cpu_read_all();
