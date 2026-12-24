@@ -1066,6 +1066,35 @@ unsafe fn defer_release_pc_srv(pc_srv: *mut c_void) {
     }
 }
 
+/// Views of the raw descriptor caches that wait for their release. The guest never had their
+/// addresses, so they must not take places in `SRV_POOL` and push out views that guest
+/// descriptors still name.
+struct RetiredViews(VecDeque<usize>);
+
+static RETIRED_VIEWS: Mutex<RetiredViews> = Mutex::new(RetiredViews(VecDeque::new()));
+/// Leaves time for a caller that is about to bind the view it just got.
+const RETIRED_VIEWS_CAP: usize = 256;
+
+impl RetiredViews {
+    /// Adds a view and returns the one to release now.
+    fn push(&mut self, pc_srv: usize) -> Option<usize> {
+        self.0.push_back(pc_srv);
+        if self.0.len() > RETIRED_VIEWS_CAP { self.0.pop_front() } else { None }
+    }
+}
+
+unsafe fn retire_cached_pc_srv(pc_srv: *mut c_void) {
+    if pc_srv.is_null() {
+        return;
+    }
+    let old = RETIRED_VIEWS.lock().unwrap().push(pc_srv as usize);
+    if let Some(old) = old {
+        let old = old as *mut c_void;
+        let rel: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(pc_slot(old, 2));
+        rel(old);
+    }
+}
+
 unsafe fn wrap_child(inner: *mut c_void, kind: ChildKind, dev_wrapper: *mut c_void) -> *mut c_void {
     if inner.is_null() {
         return ptr::null_mut();
@@ -6724,13 +6753,13 @@ unsafe fn get_or_create_raw_gcn_srv(
                             }
                         }
                         if let Some((ot, os, _, _)) = replaced {
-                            defer_release_pc_srv(os as *mut c_void);
+                            retire_cached_pc_srv(os as *mut c_void);
                             let rel: unsafe extern "system" fn(*mut c_void) -> u32 =
                                 std::mem::transmute(pc_slot(ot as *mut c_void, 2));
                             rel(ot as *mut c_void);
                         }
                         if let Some(old) = evicted {
-                            defer_release_pc_srv(old.pc_srv as *mut c_void);
+                            retire_cached_pc_srv(old.pc_srv as *mut c_void);
                             let rel: unsafe extern "system" fn(*mut c_void) -> u32 =
                                 std::mem::transmute(pc_slot(old.pc_tex as *mut c_void, 2));
                             if old.pc_uav != 0 {
@@ -7039,7 +7068,7 @@ unsafe fn get_or_create_raw_gcn_srv(
         }
     };
     if let Some(old) = evicted {
-        defer_release_pc_srv(old.pc_srv as *mut c_void);
+        retire_cached_pc_srv(old.pc_srv as *mut c_void);
         let rel: unsafe extern "system" fn(*mut c_void) -> u32 =
             std::mem::transmute(pc_slot(old.pc_tex as *mut c_void, 2));
         if old.pc_uav != 0 {
@@ -7222,7 +7251,7 @@ unsafe fn get_or_create_raw_gcn_buf_srv(
         }
     };
     if let Some(old) = stale_entry {
-        defer_release_pc_srv(old.pc_srv as *mut c_void);
+        retire_cached_pc_srv(old.pc_srv as *mut c_void);
         let rel: unsafe extern "system" fn(*mut c_void) -> u32 =
             std::mem::transmute(pc_slot(old.pc_buf as *mut c_void, 2));
         rel(old.pc_buf as *mut c_void);
@@ -7291,7 +7320,7 @@ unsafe fn get_or_create_raw_gcn_buf_srv(
         (replaced, evicted)
     };
     for old in [replaced, evicted].into_iter().flatten() {
-        defer_release_pc_srv(old.pc_srv as *mut c_void);
+        retire_cached_pc_srv(old.pc_srv as *mut c_void);
         let rel: unsafe extern "system" fn(*mut c_void) -> u32 =
             std::mem::transmute(pc_slot(old.pc_buf as *mut c_void, 2));
         rel(old.pc_buf as *mut c_void);
@@ -15364,6 +15393,40 @@ impl D3D11ContextXV2Obj {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retired_cache_views_leave_in_order_after_the_cap() {
+        let mut views = RetiredViews(VecDeque::new());
+        for v in 1..=RETIRED_VIEWS_CAP {
+            assert_eq!(views.push(v), None);
+        }
+        assert_eq!(views.push(1000), Some(1));
+        assert_eq!(views.push(1001), Some(2));
+        assert_eq!(views.0.len(), RETIRED_VIEWS_CAP);
+    }
+
+    #[test]
+    fn cached_views_do_not_push_guest_views_out_of_the_quarantine() {
+        #[repr(C)]
+        struct View { vtbl: *const usize, released: usize }
+        unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+            (*(this as *mut View)).released += 1;
+            0
+        }
+        unsafe {
+            // Both pools are global and may release a view after this test, so all of it is leaked.
+            let vtbl = Box::leak(Box::new([0usize, 0, release as usize])).as_ptr();
+            let new = || Box::into_raw(Box::new(View { vtbl, released: 0 }));
+            let (guest, cached) = (new(), new());
+            defer_release_pc_srv(guest.cast());
+            for _ in 0..=SRV_QUARANTINE_CAP {
+                retire_cached_pc_srv(cached.cast());
+            }
+            assert!(is_live_pc_srv(guest.cast()));
+            assert_eq!((*guest).released, 0);
+            assert!((*cached).released >= SRV_QUARANTINE_CAP - RETIRED_VIEWS_CAP);
+        }
+    }
 
     #[test]
     fn srv_header_ignores_only_the_two_mutable_flags() {
