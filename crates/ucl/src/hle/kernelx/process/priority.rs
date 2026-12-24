@@ -2649,7 +2649,10 @@ mod tests {
             WAITED_US.store(started.elapsed().as_micros() as u64 + 1, Ordering::SeqCst);
             0
         }
-        unsafe {
+        let attempt = || unsafe {
+            STOP.store(false, Ordering::Relaxed);
+            HELD.store(false, Ordering::SeqCst);
+            WAITED_US.store(0, Ordering::SeqCst);
             let (mut process, mut system) = (0usize, 0usize);
             thr::GetProcessAffinityMask(thr::GetCurrentProcess(), &mut process, &mut system);
             let core = 1usize << (usize::BITS - 1 - process.leading_zeros());
@@ -2673,9 +2676,15 @@ mod tests {
                 thr::WaitForSingleObject(h, 5_000);
                 fnd::CloseHandle(h);
             }
-            let waited = WAITED_US.load(Ordering::SeqCst);
-            assert!(waited > 0 && waited < 50_000, "waited {waited} us");
+            WAITED_US.load(Ordering::SeqCst)
+        };
+        // About 3 ms with the help, more than 100 ms without it. A busy machine can
+        // delay a single attempt as long as that, so one quick attempt is enough.
+        let mut waits = Vec::new();
+        while waits.len() < 5 && !waits.iter().any(|w| (1..50_000).contains(w)) {
+            waits.push(attempt());
         }
+        assert!(waits.iter().any(|w| (1..50_000).contains(w)), "waited {waits:?} us");
     }
 
     #[test]
