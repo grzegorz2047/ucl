@@ -230,12 +230,22 @@ unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
 }
 
 static ORIG_NT_TERMINATE: AtomicUsize = AtomicUsize::new(0);
+static ORIG_RTL_EXIT: AtomicUsize = AtomicUsize::new(0);
 static ENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static END_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static REPORTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static REPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static OTHER_THREADS_KILLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static FAILED_EXIT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 static UNHANDLED: AtomicUsize = AtomicUsize::new(0);
 
 pub(crate) fn crash_in_progress() -> bool {
     FAILED_EXIT.load(Ordering::Acquire) != 0 || UNHANDLED.load(Ordering::Acquire) != 0
+}
+
+/// ExitProcess has killed the other threads. The locks they held stay locked for good.
+pub(crate) fn other_threads_killed() -> bool {
+    OTHER_THREADS_KILLED.load(Ordering::Acquire)
 }
 
 fn remember_failed_exit(slot: &std::sync::atomic::AtomicI32, h: isize, status: i32) {
@@ -260,18 +270,28 @@ fn bench_summary_first_self_failure_survives_other_exits() {
     assert_eq!(other.load(Ordering::Acquire), 3);
 }
 
-/// ntdll!NtTerminateProcess: the process ending (ExitProcess, abort()'s _exit(3),
-/// TerminateProcess of itself) is logged once – status, the calls that led there and, when the
-/// status is not 0, every other thread – and the log written out. abort() leaves no other
-/// trace: the buffered log lines went with the process.
-unsafe extern "system" fn hk_nt_terminate_process(h: isize, status: i32) -> i32 {
-    // Other threads may keep presenting while diagnostics wait or dump threads.
-    remember_failed_exit(&FAILED_EXIT, h, status);
-    if h == 0 || h == -1 {
-        // (a title that ends itself because its device is gone)
-        crate::hle::d3d12x::gpu_history::wait_for_report();
+/// Runs `f` for the first caller. Another thread that ends the process too waits for it, but
+/// not for ever.
+fn once_for_all(started: &std::sync::atomic::AtomicBool, done: &std::sync::atomic::AtomicBool, f: impl FnOnce()) {
+    if !started.swap(true, Ordering::AcqRel) {
+        f();
+        done.store(true, Ordering::Release);
+        return;
     }
-    if (h == 0 || h == -1) && !ENDING.swap(true, Ordering::AcqRel) {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !done.load(Ordering::Acquire) && std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// The process ending (ExitProcess, abort()'s _exit(3), TerminateProcess of itself) is logged
+/// once – status, the calls that led there and, when the status is not 0, every other thread –
+/// and the log written out. abort() leaves no other trace: the buffered log lines went with
+/// the process.
+unsafe fn log_end(status: i32) {
+    // (a title that ends itself because its device is gone)
+    crate::hle::d3d12x::gpu_history::wait_for_report();
+    once_for_all(&ENDING, &END_LOGGED, || {
         let probe = 0usize;
         let (tid, stack) = (windows_sys::Win32::System::Threading::GetCurrentThreadId(), stack_callers_n(&probe as *const usize as usize, 16));
         if status != 0 {
@@ -288,12 +308,38 @@ unsafe extern "system" fn hk_nt_terminate_process(h: isize, status: i32) -> i32 
         crate::log::flush();
         crate::hle::d3d12x::pso_async::flush_used_bounded(std::time::Duration::from_millis(100));
         crate::hle::d3d12x::real::flush_indirect_split_records(std::time::Duration::from_millis(100));
+    });
+}
+
+/// ntdll!RtlExitUserProcess (ExitProcess): the last moment at which the other threads run and
+/// this one has no lock. It takes the lock of the process heap next, and then a thread that
+/// needs memory never gives back what it holds.
+unsafe extern "system" fn hk_rtl_exit_user_process(status: i32) {
+    remember_failed_exit(&FAILED_EXIT, 0, status);
+    log_end(status);
+    // (also if a thread that does not write a report has logged the end)
+    once_for_all(&REPORTING, &REPORTED, || {
+        crate::report::write_final(None);
+        crate::log::flush();
+    });
+    let orig: unsafe extern "system" fn(i32) = std::mem::transmute(ORIG_RTL_EXIT.load(Ordering::Acquire));
+    orig(status)
+}
+
+/// ntdll!NtTerminateProcess: with the handle 0 it comes from ExitProcess and ends the other threads.
+unsafe extern "system" fn hk_nt_terminate_process(h: isize, status: i32) -> i32 {
+    // Other threads may keep presenting while diagnostics wait or dump threads.
+    remember_failed_exit(&FAILED_EXIT, h, status);
+    if h == 0 && ENDING.load(Ordering::Acquire) {
+        OTHER_THREADS_KILLED.store(true, Ordering::Release);
+    } else if h == 0 || h == -1 {
+        log_end(status);
     }
     let orig: unsafe extern "system" fn(isize, i32) -> i32 = std::mem::transmute(ORIG_NT_TERMINATE.load(Ordering::Acquire));
     orig(h, status)
 }
 
-/// Ends the process past the hook above, which allocates: a suspended thread may hold the heap.
+/// Ends the process past the hooks above, which allocate: a suspended thread may hold the heap.
 pub(crate) unsafe fn end_process_now(status: i32) {
     let orig = ORIG_NT_TERMINATE.load(Ordering::Acquire);
     if orig != 0 {
@@ -306,6 +352,9 @@ pub(crate) unsafe fn end_process_now(status: i32) {
 pub fn install_crash_handler() {
     unsafe {
         if let Err(e) = hooks::hook("ntdll.dll", "NtTerminateProcess", hk_nt_terminate_process as usize, &ORIG_NT_TERMINATE) {
+            crate::xlog_warn!("{e}");
+        }
+        if let Err(e) = hooks::hook("ntdll.dll", "RtlExitUserProcess", hk_rtl_exit_user_process as usize, &ORIG_RTL_EXIT) {
             crate::xlog_warn!("{e}");
         }
         // (before the vectored handler: it only asks whether the switch was read on)

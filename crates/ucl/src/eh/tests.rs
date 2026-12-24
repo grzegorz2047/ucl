@@ -185,6 +185,87 @@ fn the_process_ends_while_another_thread_holds_the_heap() {
 }
 
 #[test]
+fn a_second_thread_that_ends_the_process_waits_for_the_first() {
+    use std::sync::atomic::AtomicBool;
+    let (started, done) = (AtomicBool::new(false), AtomicBool::new(false));
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|s| {
+        s.spawn(|| once_for_all(&started, &done, || {
+            tx.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }));
+        rx.recv().unwrap();
+        once_for_all(&started, &done, || panic!("ran twice"));
+        assert!(done.load(Ordering::Acquire));
+    });
+}
+
+#[test]
+fn the_process_ends_while_other_threads_use_the_log() {
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapLock, HeapUnlock};
+    const CHILD: &str = "UCL_TEST_LOG_HELD";
+    match std::env::var(CHILD).as_deref() {
+        // The holder of the lock also needs the heap, which ExitProcess locks.
+        Ok("alive") => unsafe {
+            install_crash_handler();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let heap = GetProcessHeap();
+                loop {
+                    let log = crate::log::lock_for_test();
+                    let _ = tx.send(());
+                    let start = Instant::now();
+                    while start.elapsed() < Duration::from_millis(30) {
+                        HeapLock(heap);
+                        HeapUnlock(heap);
+                    }
+                    drop(log);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            });
+            rx.recv().unwrap();
+            std::process::exit(7);
+        },
+        // The holder of the lock is gone.
+        Ok("killed") => unsafe {
+            install_crash_handler();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _log = crate::log::lock_for_test();
+                tx.send(()).unwrap();
+                loop { std::thread::park(); }
+            });
+            rx.recv().unwrap();
+            OTHER_THREADS_KILLED.store(true, Ordering::Release);
+            crate::loader::on_tls_event(0);
+            end_process_now(7);
+        },
+        _ => {}
+    }
+    for (case, runs) in [("alive", 2), ("killed", 1)] {
+        for run in 0..runs {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "eh::tests::the_process_ends_while_other_threads_use_the_log", "--nocapture"])
+                .env(CHILD, case)
+                .spawn()
+                .unwrap();
+            let start = Instant::now();
+            let status = loop {
+                if let Some(status) = child.try_wait().unwrap() { break status; }
+                if start.elapsed() > Duration::from_secs(20) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("the process did not end ({case}, run {run})");
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            assert_eq!(status.code(), Some(7), "{case}, run {run}");
+        }
+    }
+}
+
+#[test]
 fn bounded_cstr_stops_at_nul_limit_and_unreadable_memory() {
     unsafe {
         let s = b"hello\0tail";
