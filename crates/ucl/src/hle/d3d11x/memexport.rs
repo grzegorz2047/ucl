@@ -175,7 +175,7 @@ pub(super) unsafe fn bind(this: *mut c_void, start: u32, num: u32, views: *const
             }
             VIEWS[usize::from(start.wrapping_add(i) == DWORD_SLOT)].store(buf as usize, Ordering::Release);
             *target = Target { va, len: d.ByteWidth as usize, buf: RetainedPc::from_raw(buf) };
-            OVERWRITTEN.fetch_add(1, Ordering::Relaxed);
+            OVERWRITTEN.fetch_add(1, Ordering::Release);
         }
     }
 }
@@ -210,12 +210,12 @@ static OVERWRITTEN: AtomicU64 = AtomicU64::new(0);
 #[inline]
 pub(super) fn overwritten(pc_buf: *mut c_void) {
     if !pc_buf.is_null() && VIEWS.iter().any(|v| v.load(Ordering::Acquire) == pc_buf as usize) {
-        OVERWRITTEN.fetch_add(1, Ordering::Relaxed);
+        OVERWRITTEN.fetch_add(1, Ordering::Release);
     }
 }
 
 pub(super) fn overwritten_all() {
-    OVERWRITTEN.fetch_add(1, Ordering::Relaxed);
+    OVERWRITTEN.fetch_add(1, Ordering::Release);
 }
 
 pub(super) unsafe fn overwritten_view(pc_view: *mut c_void) {
@@ -298,27 +298,56 @@ unsafe fn writable(va: usize, len: usize) -> bool {
     true
 }
 
-/// Compares a result with the remembered data in pieces, takes over the difference and
-/// passes each changed dword to `write`.
-fn merge(data: &mut [u8], result: &[u8], dword: bool, mut write: impl FnMut(usize, [u8; 4])) -> usize {
+/// Compares a result with the remembered data in pieces, passing each changed dword
+/// `(offset, old, new)` to `write`. Only commits `new` into `data` when `write` returns `true`.
+/// Returns `(changed, written)`.
+fn merge_checked(
+    data: &mut [u8],
+    result: &[u8],
+    dword: bool,
+    mut write: impl FnMut(usize, [u8; 4], [u8; 4]) -> bool,
+) -> (usize, usize) {
     let mut changed = 0;
+    let mut written = 0;
     let mut piece = [0u8; 4096];
     for (n, (old, new)) in data.chunks_mut(4096).zip(result.chunks(4096)).enumerate() {
         let new = {
             piece[..new.len()].copy_from_slice(new);
-            if dword { swap(&mut piece[..new.len()]); }
+            if dword {
+                swap(&mut piece[..new.len()]);
+            }
             &piece[..new.len()]
         };
-        if *old == *new { continue; }
+        if *old == *new {
+            continue;
+        }
         for (i, (a, b)) in old.chunks_exact_mut(4).zip(new.chunks_exact(4)).enumerate() {
             if a != b {
-                a.copy_from_slice(b);
-                write(n * 4096 + 4 * i, b.try_into().unwrap());
                 changed += 1;
+                let prev: [u8; 4] = a.try_into().unwrap();
+                let next: [u8; 4] = b.try_into().unwrap();
+                if write(n * 4096 + 4 * i, prev, next) {
+                    a.copy_from_slice(&next);
+                    written += 1;
+                }
             }
         }
     }
-    changed
+    (changed, written)
+}
+
+#[cfg(test)]
+fn merge(
+    data: &mut [u8],
+    result: &[u8],
+    dword: bool,
+    mut write: impl FnMut(usize, [u8; 4]),
+) -> usize {
+    merge_checked(data, result, dword, |at, _, new| {
+        write(at, new);
+        true
+    })
+    .0
 }
 
 impl Range {
@@ -337,14 +366,30 @@ impl Range {
 
     /// Takes over what the draws so far have written.
     unsafe fn settle(&mut self, inner: *mut c_void) {
-        if self.newer { self.fetch(inner); }
+        if self.newer && self.host != Some(OVERWRITTEN.load(Ordering::Acquire)) {
+            self.newer = false;
+        }
+        if self.newer {
+            self.fetch(inner);
+        }
         self.take(inner, true);
     }
 
     /// Takes over a result that is old enough, without waiting.
     unsafe fn poll(&mut self, inner: *mut c_void) {
-        if PRESENT_SEQUENCE.load(Ordering::Relaxed).wrapping_sub(self.fetched) < DELAY { return; }
-        if self.take(inner, false) && self.newer { self.fetch(inner); }
+        if PRESENT_SEQUENCE.load(Ordering::Relaxed).wrapping_sub(self.fetched) < DELAY {
+            return;
+        }
+        if self.host != Some(OVERWRITTEN.load(Ordering::Acquire)) {
+            self.newer = false;
+        }
+        if self.take(inner, false) && self.newer {
+            if self.stable.is_empty() {
+                self.settle(inner);
+            } else {
+                self.fetch(inner);
+            }
+        }
     }
 
     /// Takes a result from `staging` over into guest memory. False if it isn't finished.
@@ -361,14 +406,31 @@ impl Range {
         if hr < 0 || m.p_data.is_null() { return true; }
         let (len, va) = (self.data.len(), self.va[0]);
         let result = std::slice::from_raw_parts(m.p_data as *const u8, len);
-        let mut can_write = None;
-        let mut copied = 0usize;
-        // Write only what the shader changed. The guest CPU may own the rest by now.
-        let changed = merge(&mut self.data, result, self.dword, |at, new| {
-            if *can_write.get_or_insert_with(|| writable(va, len)) {
-                ptr::copy_nonoverlapping(new.as_ptr(), (va + at) as *mut u8, 4);
-                copied += 1;
+        let mut last_ok_page: Option<usize> = None;
+        // Write only what the shader changed. Check writability per 4 KiB page and
+        // skip any dword whose live guest value already changed since `self.data`.
+        let (changed, copied) = merge_checked(&mut self.data, result, self.dword, |at, old, new| {
+            let Some(dst_addr) = va.checked_add(at) else {
+                return false;
+            };
+            let page = dst_addr & !0xfff;
+            let same_page = last_ok_page == Some(page);
+            if !same_page || dst_addr + 4 > page + 4096 {
+                if writable_cpu_prefix(dst_addr as *const c_void, 4) < 4 {
+                    return false;
+                }
+                if dst_addr + 4 <= page + 4096 {
+                    last_ok_page = Some(page);
+                }
             }
+            let dst = dst_addr as *mut u8;
+            let mut live = [0u8; 4];
+            ptr::copy_nonoverlapping(dst, live.as_mut_ptr(), 4);
+            if live != old {
+                return false;
+            }
+            ptr::copy_nonoverlapping(new.as_ptr(), dst, 4);
+            true
         });
         unmap(inner, self.staging.as_ptr(), 0);
         if d3d11_diag_enabled() {
@@ -377,7 +439,7 @@ impl Range {
                 let p0 = page_protect(self.va[0]);
                 let p1 = page_protect(self.va[1]);
                 crate::xlog_info!(
-                    "d3d11x: DIAG memexport::take va0={:#x}(prot={p0:#x}) va1={:#x}(prot={p1:#x}) len={len:#x} dword={} changed={changed} copied={copied} can_write={can_write:?}",
+                    "d3d11x: DIAG memexport::take va0={:#x}(prot={p0:#x}) va1={:#x}(prot={p1:#x}) len={len:#x} dword={} changed={changed} copied={copied}",
                     self.va[0], self.va[1], self.dword
                 );
             }
@@ -389,16 +451,31 @@ impl Range {
         }
         self.sources.clear();
         self.stable.clear();
+        if copied < changed {
+            self.host = None;
+            self.newer = false;
+        }
+        if copied == 0 {
+            return true;
+        }
         for va in self.va {
+            if va == 0 {
+                continue;
+            }
+            let Some(hi) = va.checked_add(len) else {
+                continue;
+            };
             ce_uav_shadow_remove(va);
-            if !note(&mut WRITTEN.lock().unwrap(), va, va + len) {
+            if !note(&mut WRITTEN.lock().unwrap(), va, hi) {
                 // The list starts over. Move every generation past the ones it gave out.
                 CE_UAV_READBACK_GEN.fetch_add(1 << 32, Ordering::Release);
             }
         }
         static N: AtomicU32 = AtomicU32::new(0);
         if N.fetch_add(1, Ordering::Relaxed) < 8 {
-            crate::xlog_info!("d3d11x: memory export va={va:#x} len={len:#x} changed={changed} dwords");
+            crate::xlog_info!(
+                "d3d11x: memory export va={va:#x} len={len:#x} changed={changed} copied={copied} dwords"
+            );
         }
         true
     }
@@ -522,7 +599,12 @@ pub(super) unsafe fn begin(this: *mut c_void, inner: *mut c_void) -> Vec<usize> 
             overwritten_all();
             continue;
         }
-        let vas = [va, other.va.wrapping_add(lo)];
+        let other_va = if other.va != 0 {
+            other.va.checked_add(lo).unwrap_or(0)
+        } else {
+            0
+        };
+        let vas = [va, other_va];
         let state = &mut v2.mem_export;
         // An older result must not land on top of this one.
         for r in state.ranges.iter_mut().filter(|r| r.pending && r.overlaps(lo, hi) && (r.dword, r.lo, r.data.len()) != (dword, lo, len)) {
@@ -559,7 +641,7 @@ pub(super) unsafe fn begin(this: *mut c_void, inner: *mut c_void) -> Vec<usize> 
             r.settle(inner);
             differs = *r.data != *guest;
         }
-        let now = Some(OVERWRITTEN.load(Ordering::Relaxed));
+        let now = Some(OVERWRITTEN.load(Ordering::Acquire));
         if differs || r.host != now {
             r.data.copy_from_slice(guest);
             r.host = now;
@@ -662,5 +744,194 @@ mod tests {
         while list.len() < WRITTEN_CAP { let n = list.len() * 16; assert!(note(&mut list, n, n + 16)); }
         assert!(note(&mut list, 0, 16)); // a known range still fits
         assert!(!note(&mut list, 1 << 20, 2 << 20) && list.is_empty());
+    }
+
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[repr(C)]
+    struct MockTakeCtx {
+        vtbl: *const usize,
+        gpu: Vec<u8>,
+        stg: Vec<u8>,
+        fetches: usize,
+        waits: usize,
+    }
+
+    fn mock_take_vtbl() -> &'static [usize; 47] {
+        unsafe extern "system" fn rel(_: *mut c_void) -> u32 {
+            0
+        }
+        unsafe extern "system" fn map(
+            c: *mut c_void,
+            _: *mut c_void,
+            _: u32,
+            _: u32,
+            flags: u32,
+            out: *mut D3D11MappedSubresourceRaw,
+        ) -> HRESULT {
+            let m = &mut *(c as *mut MockTakeCtx);
+            if flags == 0 {
+                m.waits += 1;
+            }
+            (*out).p_data = m.stg.as_mut_ptr();
+            S_OK
+        }
+        unsafe extern "system" fn unmap(_: *mut c_void, _: *mut c_void, _: u32) {}
+        unsafe extern "system" fn copy(
+            c: *mut c_void,
+            _: *mut c_void,
+            _: u32,
+            _: u32,
+            _: u32,
+            _: u32,
+            _: *mut c_void,
+            _: u32,
+            _: *const D3D11BoxRaw,
+        ) {
+            let m = &mut *(c as *mut MockTakeCtx);
+            m.stg.copy_from_slice(&m.gpu);
+            m.fetches += 1;
+        }
+        static V: std::sync::OnceLock<[usize; 47]> = std::sync::OnceLock::new();
+        V.get_or_init(|| {
+            let mut v = [0usize; 47];
+            v[2] = rel as usize;
+            v[14] = map as usize;
+            v[15] = unmap as usize;
+            v[46] = copy as usize;
+            v
+        })
+    }
+
+    fn mock_range(va: [usize; 2], data: Vec<u8>, host: Option<u64>) -> Range {
+        static DUMMY: [usize; 3] = [0; 3];
+        let vtbl = mock_take_vtbl().as_ptr();
+        let obj = Box::into_raw(Box::new([vtbl as usize, DUMMY.as_ptr() as usize]));
+        let obj2 = Box::into_raw(Box::new([vtbl as usize, DUMMY.as_ptr() as usize]));
+        Range {
+            dword: false,
+            lo: 0,
+            va,
+            data,
+            host,
+            buf: RetainedPc(obj.cast()),
+            staging: RetainedPc(obj2.cast()),
+            pending: false,
+            newer: false,
+            fetched: 0,
+            sources: Vec::new(),
+            later: Vec::new(),
+            stable: HashMap::new(),
+            used: 0,
+        }
+    }
+
+    #[test]
+    fn take_skips_freed_unwritable_and_reused_guest_memory() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guest = vec![0u8; 8];
+        let mut ctx = MockTakeCtx {
+            vtbl: mock_take_vtbl().as_ptr(),
+            gpu: vec![1, 2, 3, 4, 5, 6, 7, 8],
+            stg: vec![1, 2, 3, 4, 5, 6, 7, 8],
+            fetches: 0,
+            waits: 0,
+        };
+        let va = guest.as_mut_ptr() as usize;
+        // Simulate reused dword 0; dword 1 remains untouched.
+        guest[0..4].copy_from_slice(&[9, 9, 9, 9]);
+        let mut r = mock_range([va, 0], vec![0u8; 8], Some(OVERWRITTEN.load(Ordering::Acquire)));
+        r.pending = true;
+        unsafe {
+            assert!(r.take((&mut ctx as *mut MockTakeCtx).cast(), true));
+        }
+        assert_eq!(&guest[0..4], &[9, 9, 9, 9]);
+        assert_eq!(&guest[4..8], &[5, 6, 7, 8]);
+        assert_eq!(r.host, None);
+        // Unwritable address must skip without crashing or advancing WRITTEN.
+        let mut r_bad = mock_range([0x1000, 0], vec![0u8; 8], Some(0));
+        r_bad.pending = true;
+        unsafe {
+            assert!(r_bad.take((&mut ctx as *mut MockTakeCtx).cast(), true));
+        }
+        assert_eq!(r_bad.host, None);
+    }
+
+    #[test]
+    fn late_poll_writes_untouched_clears_stable_and_drops_newer_after_overwrite() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guest = vec![0u8; 8];
+        let mut ctx = MockTakeCtx {
+            vtbl: mock_take_vtbl().as_ptr(),
+            gpu: vec![10, 20, 30, 40, 0, 0, 0, 0],
+            stg: vec![1, 2, 3, 4, 0, 0, 0, 0],
+            fetches: 0,
+            waits: 0,
+        };
+        let va = guest.as_mut_ptr() as usize;
+        let gen0 = OVERWRITTEN.load(Ordering::Acquire);
+        let mut r0 = mock_range([va, 0], vec![0u8; 8], Some(gen0));
+        r0.pending = true;
+        r0.stable.insert(5, STABLE);
+        r0.fetched = PRESENT_SEQUENCE.load(Ordering::Relaxed).wrapping_sub(DELAY);
+        ctx.stg.copy_from_slice(&[1, 2, 3, 4, 0, 0, 0, 0]);
+        unsafe {
+            r0.poll((&mut ctx as *mut MockTakeCtx).cast());
+        }
+        assert_eq!(&guest[0..4], &[1, 2, 3, 4]);
+        assert!(r0.stable.is_empty());
+        assert_eq!(ctx.fetches, 0);
+        assert_eq!(ctx.waits, 0);
+
+        guest[0..4].fill(0);
+        let mut r = mock_range([va, 0], vec![0u8; 8], Some(gen0));
+        r.pending = true;
+        r.newer = true;
+        r.stable.insert(7, STABLE);
+        r.fetched = PRESENT_SEQUENCE.load(Ordering::Relaxed).wrapping_sub(DELAY);
+        unsafe {
+            r.poll((&mut ctx as *mut MockTakeCtx).cast());
+        }
+        assert!(r.stable.is_empty());
+        assert_eq!(ctx.fetches, 1);
+        assert_eq!(ctx.waits, 1);
+        assert_eq!(&guest[0..4], &[10, 20, 30, 40]);
+
+        // An overwrite before poll must drop `newer` without refetching foreign bytes.
+        let gen1 = OVERWRITTEN.load(Ordering::Acquire);
+        let mut r2 = mock_range([va, 0], vec![10, 20, 30, 40, 0, 0, 0, 0], Some(gen1));
+        r2.pending = true;
+        r2.newer = true;
+        r2.stable.insert(9, STABLE);
+        r2.fetched = PRESENT_SEQUENCE.load(Ordering::Relaxed).wrapping_sub(DELAY);
+        ctx.stg.copy_from_slice(&[10, 20, 30, 40, 0, 0, 0, 0]);
+        ctx.gpu.copy_from_slice(&[99, 99, 99, 99, 0, 0, 0, 0]);
+        ctx.fetches = 0;
+        overwritten_all();
+        unsafe {
+            r2.poll((&mut ctx as *mut MockTakeCtx).cast());
+        }
+        assert_eq!(ctx.fetches, 0);
+        assert!(!r2.newer);
+    }
+
+    #[test]
+    fn va_overflow_does_not_poison_written() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guest = vec![0u8; 16];
+        let mut ctx = MockTakeCtx {
+            vtbl: mock_take_vtbl().as_ptr(),
+            gpu: vec![3u8; 16],
+            stg: vec![3u8; 16],
+            fetches: 0,
+            waits: 0,
+        };
+        let va = guest.as_mut_ptr() as usize;
+        let mut r = mock_range([va, usize::MAX - 4], vec![0u8; 16], Some(0));
+        r.pending = true;
+        unsafe {
+            assert!(r.take((&mut ctx as *mut MockTakeCtx).cast(), true));
+        }
+        assert!(!WRITTEN.is_poisoned());
     }
 }

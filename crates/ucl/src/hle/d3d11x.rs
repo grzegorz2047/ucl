@@ -10810,6 +10810,7 @@ unsafe extern "system" fn ctx_copy_subresource_region(
     let inner = ctx_inner(this);
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32, u32, u32, *mut c_void, u32, *const c_void) =
         std::mem::transmute(pc_slot(inner, 46));
+    memexport::overwritten(unwrap_pc_child(dst));
     placement_cache::invalidate(unwrap_pc_child(dst));
     f(inner, unwrap_pc_child(dst), dst_sub, dx, dy, dz, unwrap_pc_child(src), src_sub, src_box);
 }
@@ -10854,6 +10855,7 @@ unsafe extern "system" fn ctx_copy_resource(this: *mut c_void, dst: *mut c_void,
     }
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) =
         std::mem::transmute(pc_slot(inner, 47));
+    memexport::overwritten(pc_dst);
     placement_cache::invalidate(pc_dst);
     f(inner, pc_dst, pc_src);
 }
@@ -10949,6 +10951,7 @@ unsafe extern "system" fn ctx_update_subresource(
     } else {
         None
     };
+    memexport::overwritten(pc_dst);
     mirror_update_into_placement_buf(dst, dst_sub, box_range, UpdateSource::Immediate(src_data));
     let inner = ctx_inner(this);
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *const D3D11BoxRaw, *const c_void, u32, u32) =
@@ -13804,8 +13807,10 @@ unsafe extern "system" fn dma_copy_resource(
             std::mem::transmute(pc_slot(pc_ctx, 47));
         // A draw can repopulate the shadow between invalidation and
         // the driver's serialized DMA copy. Discard that snapshot too.
+        memexport::overwritten(pc_dst);
         placement_cache::invalidate(pc_dst);
         f(pc_ctx, pc_dst, pc_src);
+        memexport::overwritten(pc_dst);
         placement_cache::invalidate(pc_dst);
         static N: AtomicU32 = AtomicU32::new(0);
         if N.fetch_add(1, Ordering::Relaxed) < 6 {
@@ -13836,8 +13841,10 @@ unsafe extern "system" fn dma_copy_subresource_region(
             std::mem::transmute(pc_slot(pc_ctx, 46));
         // A draw can repopulate the shadow between invalidation and
         // the driver's serialized DMA copy. Discard that snapshot too.
+        memexport::overwritten(pc_dst);
         placement_cache::invalidate(pc_dst);
         f(pc_ctx, pc_dst, dst_sub, dx, dy, dz, pc_src, src_sub, src_box);
+        memexport::overwritten(pc_dst);
         placement_cache::invalidate(pc_dst);
     }
 }
