@@ -1,11 +1,11 @@
 {
   "schema_version": 1,
   "repo": "grzegorz2047/ucl",
-  "generated_at": "2026-12-24T16:52:40Z",
+  "generated_at": "2026-12-24T16:55:48Z",
   "counts": {
     "total_open_scanned": 4,
-    "gate_passing_candidates": 2,
-    "needing_tests": 2,
+    "gate_passing_candidates": 3,
+    "needing_tests": 3,
     "ready_to_merge": 0,
     "llm_cached": 0,
     "llm_calls_this_run": 0
@@ -19,6 +19,30 @@
       "base": "main",
       "head_sha": "a60e07e0459fd2104a127d2eac3ba7de79fa5762",
       "updated_at": "2026-12-24T16:36:55Z",
+      "goal": false,
+      "gpu_targets": [],
+      "needs_nvidia": false,
+      "needs_amd": false,
+      "test_tier": 1,
+      "areas": [
+        "area:hle"
+      ],
+      "safe_checks": 0,
+      "not_yet_checks": 0,
+      "checked_by": [],
+      "disagrees": false,
+      "testing_hint": "Tier 1: clean merge + full cargo test suite + diff review [hle; any GPU]",
+      "red_flags": [],
+      "triaged_by": "deterministic"
+    },
+    {
+      "number": 121,
+      "title": "d3d11x: write exported data back before guest memory is read",
+      "url": "https://github.com/grzegorz2047/ucl/pull/121",
+      "author": "grzegorz2047",
+      "base": "main",
+      "head_sha": "c58db2881b5bcc59101dcc9604fd216d1a889162",
+      "updated_at": "2026-12-24T16:36:52Z",
       "goal": false,
       "gpu_targets": [],
       "needs_nvidia": false,
