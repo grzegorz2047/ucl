@@ -171,6 +171,66 @@ pub fn source(va: usize) -> Option<usize> {
     (va < gpu + size).then(|| cpu + (va - gpu))
 }
 
+/// True only when `[a, a + len)` and `[b, b + len)` are proven to address the exact
+/// same backing memory via paired GPU/CPU reservations without remapped pages.
+pub fn same_backing(a: usize, b: usize, len: usize) -> bool {
+    if len == 0 {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
+    let (Some(a_end), Some(b_end)) = (a.checked_add(len), b.checked_add(len)) else {
+        return false;
+    };
+    if PAIRS.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let resolve_pair = |s: &State, va: usize, va_end: usize| {
+        let (&base, &(size, cpu)) = s.gpu.range(..=va).next_back()?;
+        let base_end = base.checked_add(size)?;
+        let cpu_end = cpu.checked_add(size)?;
+        let mapped_cpu = cpu.checked_add(va - base)?;
+        let mapped_end = mapped_cpu.checked_add(len)?;
+        (va_end <= base_end && mapped_end <= cpu_end).then_some((mapped_cpu, mapped_end))
+    };
+    let Some((cpu, gpu_views)) = ({
+        let s = STATE.lock().unwrap();
+        match (resolve_pair(&s, a, a_end), resolve_pair(&s, b, b_end)) {
+            (Some((ca, _)), Some((cb, _))) if ca == cb => Some((ca, [Some(a), Some(b)])),
+            (Some((ca, _)), None) if ca == b => Some((b, [Some(a), None])),
+            (None, Some((cb, _))) if cb == a => Some((a, [None, Some(b)])),
+            _ => None,
+        }
+    }) else {
+        return false;
+    };
+    if MAPPED.load(Ordering::Acquire) == 0 {
+        return true;
+    }
+    let cpu_first = cpu & !(PAGE - 1);
+    let p = read_pages();
+    for gpu in gpu_views.into_iter().flatten() {
+        if (gpu & (PAGE - 1)) != (cpu & (PAGE - 1)) {
+            return false;
+        }
+        let (first, last) = span(gpu, len);
+        let mut page = first;
+        loop {
+            if let Some(e) = p.shown.get(&page) {
+                if e.at != cpu_first + (page - first) {
+                    return false;
+                }
+            }
+            if page == last {
+                break;
+            }
+            page += PAGE;
+        }
+    }
+    true
+}
+
 /// All GPU-view addresses paired with `cpu_va` (reverse of `source`).
 pub fn gpu_views_of(cpu_va: usize) -> Vec<usize> {
     let s = STATE.lock().unwrap();
@@ -922,6 +982,30 @@ pub(crate) fn unset_for_watch_test(g: usize) {
     write_pages().unset(g);
 }
 
+#[cfg(test)]
+pub(crate) struct TestPairGuard {
+    gpu: usize,
+}
+
+#[cfg(test)]
+impl Drop for TestPairGuard {
+    fn drop(&mut self) {
+        let mut s = STATE.lock().unwrap();
+        if s.gpu.remove(&self.gpu).is_some() {
+            PAIRS.fetch_sub(1, Ordering::Release);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_pair_guard(gpu: usize, cpu: usize, size: usize) -> TestPairGuard {
+    let mut s = STATE.lock().unwrap();
+    if s.gpu.insert(gpu, (size, cpu)).is_none() {
+        PAIRS.fetch_add(1, Ordering::Release);
+    }
+    TestPairGuard { gpu }
+}
+
 /// The GPU-view pages that followed their physical page to another place so far.
 pub fn moved_pages() -> u64 {
     MOVED.load(Ordering::Relaxed)
@@ -1075,5 +1159,36 @@ mod shown_pages_tests {
                 p.unset(gpu + off);
             }
         }
+    }
+
+    #[test]
+    fn same_backing_proves_pair_and_rejects_remapped_pages() {
+        let cpu = 0x5_E000_0000usize;
+        let gpu = 0x5_F000_0000usize;
+        let gpu2 = 0x6_1000_0000usize;
+        let other = 0x6_0000_0000usize;
+        let size = 4 * PAGE;
+        assert!(same_backing(cpu, cpu, PAGE));
+        assert!(!same_backing(cpu, gpu, PAGE));
+        let _p1 = test_pair_guard(gpu, cpu, size);
+        let _p2 = test_pair_guard(gpu2, cpu, size);
+        assert!(same_backing(gpu + 0x100, cpu + 0x100, 2 * PAGE));
+        assert!(same_backing(cpu + 0x100, gpu + 0x100, 2 * PAGE));
+        assert!(same_backing(gpu + 0x100, gpu2 + 0x100, 2 * PAGE));
+        assert!(!same_backing(gpu, other, PAGE));
+        assert!(!same_backing(gpu, cpu, size + PAGE));
+        {
+            let mut p = write_pages();
+            assert!(p.set(gpu + PAGE, 1, other, false, 1));
+        }
+        assert!(same_backing(gpu, cpu, PAGE));
+        assert!(!same_backing(gpu, cpu, 2 * PAGE));
+        assert!(!same_backing(gpu, gpu2, 2 * PAGE));
+        {
+            let mut p = write_pages();
+            p.unset(gpu + PAGE);
+        }
+        assert!(same_backing(gpu, cpu, 2 * PAGE));
+        assert!(same_backing(gpu, gpu2, 2 * PAGE));
     }
 }
