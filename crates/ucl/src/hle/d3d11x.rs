@@ -9500,16 +9500,12 @@ unsafe fn bind_ce_inline_uav(
     ) = std::mem::transmute(pc_slot(inner, 48));
     let seed = &mut v2.ce_uav_seeds[slot_idx];
     seed.clear();
-    let seeded_from_shadow = if writable_bytes < byte_len {
-        with_ce_uav_shadow(va, byte_len, |src| {
-            seed.extend_from_slice(src);
-            update(inner, uav.gpu_buf, 0, &box_buf, src.as_ptr().cast(), byte_len as u32, 0);
-        })
-        .is_some()
-    } else {
-        false
-    };
-    if !seeded_from_shadow && readable_bytes >= byte_len {
+    let seeded_from_shadow = writable_bytes < byte_len
+        && with_ce_uav_shadow(va, byte_len, |src| seed.extend_from_slice(src)).is_some();
+    if seeded_from_shadow {
+        // Not inside the closure: `memexport` takes the lock of the shadows after that of D3D11.
+        update(inner, uav.gpu_buf, 0, &box_buf, seed.as_ptr().cast(), byte_len as u32, 0);
+    } else if readable_bytes >= byte_len {
         let guest_slice = std::slice::from_raw_parts(va as *const u8, byte_len);
         seed.extend_from_slice(guest_slice);
         update(inner, uav.gpu_buf, 0, &box_buf, va as *const c_void, byte_len as u32, 0);

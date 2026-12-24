@@ -11,10 +11,13 @@
 //! range, guest memory gets it then, and all sources of the range have to wait again.
 //!
 //! A flush of the context starts to copy the exports back, and the title goes on. The render
-//! thread lands finished copies at its next flush.
+//! thread lands finished copies at its next flush. If it stays away, the helper thread
+//! `ucl-eop-writes` does it.
 use super::constant_ring::vertex_registers;
 use super::*;
 use crate::hle::kernelx::process::enter_no_suspend;
+use std::thread::Thread;
+use std::time::Duration;
 use windows::Win32::Graphics::Direct3D11::{
     ID3D11Device5, ID3D11DeviceContext4, ID3D11Fence, D3D11_FENCE_FLAG_NONE,
 };
@@ -31,6 +34,9 @@ const BATCH_LIMIT: u32 = 256;
 /// Copies of one range that can be on their way. A new one may replace the newest, never the
 /// oldest, so new draws cannot keep all results away from guest memory.
 const MAX_COPIES: usize = 3;
+/// How long the render thread has to stay away before the helper uses its context.
+const RENDER_IDLE_US: u64 = 4000;
+const HELPER_STEP: Duration = Duration::from_micros(500);
 const D3D11_MAP_FLAG_DO_NOT_WAIT: u32 = 0x10_0000;
 const DXGI_ERROR_WAS_STILL_DRAWING: HRESULT = 0x887A_000A_u32 as i32;
 
@@ -108,9 +114,15 @@ struct Inner {
     meta_seq: u64,
     fence: Option<Fence>,
     fence_tried: bool,
+    /// The helper has flushed the context since the last copy.
+    submitted: bool,
+    /// When the render thread used the context last.
+    used_us: u64,
     /// Set from `begin` to `finish` if the draw exports: the values of `OVERWRITTEN` for which
     /// the host views were made ready.
     drawing: Option<[u64; 2]>,
+    /// Gives the helper the lock of the D3D11 context.
+    multithread: Option<ID3D11Multithread>,
 }
 
 // SAFETY: Access to `Inner` (including its raw PC context pointer) is serialized by
@@ -126,12 +138,20 @@ impl Inner {
             byte: none(), dword: none(), ranges: Vec::new(),
             dirty: 0, dirty_draws: 0, dirty_fence: 0, flush_requested: false, clock: 0,
             meta_seq: 0,
-            fence: None, fence_tried: false, drawing: None,
+            fence: None, fence_tried: false, submitted: false, used_us: 0,
+            drawing: None, multithread: None,
         }
+    }
+
+    /// True if the helper may use the context. During a draw it must not: a title that changes
+    /// the range then costs `host`, and with it the result of the draw.
+    fn unused(&self, now: u64) -> bool {
+        self.drawing.is_none() && now.saturating_sub(self.used_us) >= RENDER_IDLE_US
     }
 
     /// Gives the new copies the fence value that follows them.
     unsafe fn signal(&mut self) {
+        self.submitted = false;
         let Some(value) = self.fence.as_mut().and_then(|f| f.signal()) else { return };
         for r in &mut self.ranges {
             for c in &mut r.copies {
@@ -148,6 +168,10 @@ impl Inner {
             self.dirty_fence = 0;
             self.flush_requested = false;
         }
+    }
+
+    fn on_its_way(&self) -> bool {
+        self.ranges.iter().any(|r| !r.copies.is_empty())
     }
 }
 
@@ -183,7 +207,11 @@ struct DirtyEntry {
 // 3. `DIRTY` registry mutex — snapshot `Arc` entries or update. May be taken under `Inner`,
 //    NEVER the other way round. A thread other than the render thread has to update it under
 //    `Inner`, or it could remove an entry that a draw has made since.
-// 4. Leaf locks: `WRITTEN`, `CE_UAV_SHADOWS` and the state of `tex_watch`.
+// 4. Leaf locks: `WRITTEN`, `CE_UAV_SHADOWS` and the state of `tex_watch`. NEVER call D3D11 while holding one.
+//
+// D3D11 has a lock of its own per context. Threads take it under `Inner` with every call. The
+// scheduler can suspend the render thread inside such a call, and only the title decides when it
+// goes on. So the helper takes this lock first, while it holds nothing, and then only tries `Inner`.
 static DIRTY: Mutex<Vec<DirtyEntry>> = Mutex::new(Vec::new());
 static DIRTY_COUNT: AtomicUsize = AtomicUsize::new(0);
 static DIRTY_LO: AtomicUsize = AtomicUsize::new(usize::MAX);
@@ -306,6 +334,7 @@ impl State {
         g.detached = true;
         g.inner = ptr::null_mut();
         g.fence = None;
+        g.multithread = None;
         g.drawing = None;
         g.ranges.clear();
         g.settled();
@@ -476,8 +505,13 @@ unsafe fn land_ready(g: &mut Inner) {
     g.settled();
 }
 
-/// Starts to read back all dirty ranges. False if there is no staging buffer for one of them.
+/// Starts to read back all dirty ranges. False if there is no staging buffer for one of them, or
+/// if the helper could not lock the context.
 unsafe fn fetch_dirty(g: &mut Inner, v2: &D3D11ContextXV2Obj) -> bool {
+    if g.multithread.is_none() {
+        g.multithread = ID3D11DeviceContext::from_raw_borrowed(&g.inner).and_then(|c| c.cast().ok());
+        if g.multithread.is_none() { return false; }
+    }
     if !g.fence_tried {
         g.fence_tried = true;
         g.fence = Fence::new(unwrap_pc_device(v2.dev_wrapper), g.inner);
@@ -496,18 +530,116 @@ unsafe fn fetch_dirty(g: &mut Inner, v2: &D3D11ContextXV2Obj) -> bool {
     true
 }
 
+fn now_us() -> u64 {
+    (crate::log::uptime() * 1e6) as u64
+}
+
+/// The thread that lands copies while the render thread sleeps, waits or has ended. The
+/// context is multithread protected then. `None` if the thread could not start.
+fn helper() -> Option<&'static Thread> {
+    static HELPER: OnceLock<Option<Thread>> = OnceLock::new();
+    HELPER
+        .get_or_init(|| {
+            // The tests call `land_idle` themselves.
+            if cfg!(test) { return Some(std::thread::current()); }
+            let started = std::thread::Builder::new().name("ucl-eop-writes".into()).spawn(run_helper);
+            started.ok().map(|h| h.thread().clone())
+        })
+        .as_ref()
+}
+
+fn run_helper() {
+    loop {
+        std::thread::park();
+        loop {
+            std::thread::sleep(HELPER_STEP);
+            if !unsafe { land_idle(now_us()) } { break; }
+        }
+    }
+}
+
+/// Holds the lock that D3D11 takes in every call on a context.
+struct ContextLock(ID3D11Multithread);
+
+impl ContextLock {
+    unsafe fn enter(multithread: ID3D11Multithread) -> ContextLock {
+        multithread.Enter();
+        ContextLock(multithread)
+    }
+}
+
+impl Drop for ContextLock {
+    fn drop(&mut self) {
+        unsafe { self.0.Leave(); }
+    }
+}
+
+/// One round of the helper. False if nothing is on its way.
+unsafe fn land_idle(now: u64) -> bool {
+    let mut waiting = false;
+    let dirty = {
+        let _no_suspend = enter_no_suspend();
+        snapshot_dirty(None)
+    };
+    for arc in dirty {
+        let multithread = {
+            let _no_suspend = enter_no_suspend();
+            let g = arc.lock().unwrap_or_else(|e| e.into_inner());
+            if !g.on_its_way() { continue; }
+            if !g.unused(now) {
+                waiting = true;
+                continue;
+            }
+            g.multithread.clone()
+        };
+        // Without it the copies wait for the next flush.
+        let Some(multithread) = multithread else { continue };
+        // This can take long, so no other lock may be held here.
+        let _context = ContextLock::enter(multithread);
+        let _no_suspend = enter_no_suspend();
+        let mut g = match arc.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            // Its owner may need the context.
+            Err(std::sync::TryLockError::WouldBlock) => {
+                waiting = true;
+                continue;
+            }
+        };
+        // The render thread may be back by now.
+        if g.unused(now) {
+            land_ready(&mut g);
+            // The GPU may not have got the copies yet, if the title only waits for the bytes.
+            if g.on_its_way() && !g.submitted {
+                g.submitted = true;
+                if let Some(ctx) = ID3D11DeviceContext::from_raw_borrowed(&g.inner) { ctx.Flush(); }
+            }
+            sync_dirty_entry(&arc, entry_meta(&mut g));
+        }
+        waiting |= g.on_its_way();
+    }
+    waiting
+}
+
 /// Starts to read back the exports so far without waiting for the GPU. False if the caller has
 /// to flush.
 unsafe fn defer(this: *mut c_void) -> bool {
     if DIRTY_COUNT.load(Ordering::Acquire) == 0 { return true; }
     let Some(arc) = state_arc(this, false) else { return false };
     if !MT_PROTECTED.load(Ordering::Acquire) { return false; }
+    let Some(helper) = helper() else { return false };
     let v2 = &*(this as *const D3D11ContextXV2Obj);
     let _no_suspend = enter_no_suspend();
-    let mut g = arc.lock().unwrap_or_else(|e| e.into_inner());
-    land_ready(&mut g);
-    let deferred = g.dirty == 0 || fetch_dirty(&mut g, v2);
-    sync_dirty_entry(&arc, entry_meta(&mut g));
+    let deferred = {
+        let mut g = arc.lock().unwrap_or_else(|e| e.into_inner());
+        g.used_us = now_us();
+        g.drawing = None;
+        land_ready(&mut g);
+        let deferred = g.dirty == 0 || fetch_dirty(&mut g, v2);
+        sync_dirty_entry(&arc, entry_meta(&mut g));
+        deferred
+    };
+    if deferred { helper.unpark(); }
     deferred
 }
 
@@ -1147,6 +1279,7 @@ unsafe fn begin_with(
             g.drawing = None;
             if g.detached { return out; }
             g.owner_tid = tid;
+            g.used_us = now_us();
             if g.flush_requested && g.dirty != 0 {
                 flush_dirty_inner(&mut g, None, None, false);
             }
@@ -1435,6 +1568,7 @@ pub(super) unsafe fn finish(this: *mut c_void, _inner: *mut c_void, exports: Vec
         let ready_for = g.drawing.take();
         if g.detached { return; }
         g.owner_tid = tid;
+        g.used_us = now_us();
         for &i in &exports {
             if let Some(r) = g.ranges.get_mut(i) {
                 let view = usize::from(r.dword);
@@ -3228,6 +3362,25 @@ mod tests {
         fenced: bool,
         busy: bool,
         done: u64,
+        lock: MockLock,
+    }
+
+    /// The lock of the context. If `state` is set, the render thread had it and draws again.
+    #[repr(C)]
+    struct MockLock { vtbl: *const usize, held: bool, state: *const Mutex<Inner>, state_was_free: bool }
+
+    fn lock_vtbl() -> &'static [usize; 5] {
+        unsafe extern "system" fn refs(_: *mut c_void) -> u32 { 1 }
+        unsafe extern "system" fn enter(l: *mut c_void) {
+            let l = &mut *(l as *mut MockLock);
+            l.held = true;
+            if let Some(state) = l.state.as_ref() {
+                l.state_was_free = state.try_lock().map(|mut g| g.drawing = Some([0; 2])).is_ok();
+            }
+        }
+        unsafe extern "system" fn leave(l: *mut c_void) { (*(l as *mut MockLock)).held = false; }
+        static V: OnceLock<[usize; 5]> = OnceLock::new();
+        V.get_or_init(|| [0, refs as usize, refs as usize, enter as usize, leave as usize])
     }
 
     #[repr(C)]
@@ -3238,7 +3391,11 @@ mod tests {
     }
 
     fn gpu_vtbl() -> &'static [usize; 160] {
-        unsafe extern "system" fn query(g: *mut c_void, _: *const c_void, out: *mut *mut c_void) -> HRESULT {
+        unsafe extern "system" fn query(g: *mut c_void, iid: *const c_void, out: *mut *mut c_void) -> HRESULT {
+            if *iid.cast::<windows_core::GUID>() == ID3D11Multithread::IID {
+                *out = ptr::addr_of_mut!((*(g as *mut MockGpu)).lock).cast();
+                return S_OK;
+            }
             if !(*(g as *mut MockGpu)).fenced { return E_NOINTERFACE; }
             *out = g;
             S_OK
@@ -3283,6 +3440,7 @@ mod tests {
             *out = g;
             S_OK
         }
+        unsafe extern "system" fn flush(g: *mut c_void) { (*(g as *mut MockGpu)).ops.push(b'F'); }
         unsafe extern "system" fn signal(g: *mut c_void, _: *mut c_void, _: u64) -> HRESULT {
             (*(g as *mut MockGpu)).ops.push(b'S');
             S_OK
@@ -3300,6 +3458,7 @@ mod tests {
             v[46] = copy as usize;
             v[48] = update as usize;
             v[68] = create_fence as usize;
+            v[111] = flush as usize;
             v[147] = signal as usize;
             v
         })
@@ -3317,6 +3476,7 @@ mod tests {
             set_multithread_protected(true);
             let mut gpu = Box::new(MockGpu {
                 vtbl: gpu_vtbl().as_ptr(), out: [0; 8], ops: Vec::new(), fenced, busy: false, done: 0,
+                lock: MockLock { vtbl: lock_vtbl().as_ptr(), held: false, state: ptr::null(), state_was_free: false },
             });
             let mut dev = Box::new(D3D11DeviceXObj {
                 vtbl: ptr::null(),
@@ -3391,6 +3551,28 @@ mod tests {
     }
 
     #[test]
+    fn helper_lands_the_copies_after_the_render_thread_has_gone() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let round = |now: u64| std::thread::spawn(move || unsafe { land_idle(now) }).join().unwrap();
+        unsafe {
+            let mut rig = Rig::new(true);
+            rig.draw(5);
+            flushed(rig.this());
+            // Not yet: the render thread was here a moment ago.
+            assert!(round(0));
+            assert_eq!(&rig.gpu.ops[..], b"CS");
+            // The title does not flush again, so the helper has to. Once is enough.
+            assert!(round(u64::MAX) && round(u64::MAX));
+            assert_eq!((rig.title(), &rig.gpu.ops[..]), (0, &b"CSF"[..]));
+            rig.gpu.done = 1;
+            assert!(!round(u64::MAX));
+            assert_eq!(rig.title(), 5);
+            assert!(!round(u64::MAX));
+            detach(rig.this());
+        }
+    }
+
+    #[test]
     fn new_draws_do_not_starve_the_oldest_copy() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
@@ -3453,6 +3635,69 @@ mod tests {
     }
 
     #[test]
+    fn helper_leaves_the_context_alone_during_a_draw() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let mut rig = Rig::new(true);
+            rig.draw(1);
+            flushed(rig.this());
+            let before = now_us();
+            let exports = rig.begin(first_bytes(8));
+            rig.gpu.done = 1;
+            assert_eq!(exports, [0]);
+            assert!(rig.state().lock().unwrap().drawing.is_some());
+            rig.change_dword();
+            // However late it is, the helper only looks again.
+            assert!(land_idle(u64::MAX));
+            assert_eq!((rig.title(), &rig.gpu.ops[..]), (9, &b"CS"[..]));
+            rig.gpu.out = [2; 8];
+            finish(rig.this(), rig.ctx.inner, exports, [0; 4]);
+            assert_eq!(rig.state().lock().unwrap().drawing, None);
+            // The draw counts as a use of the context.
+            assert!(land_idle(before + RENDER_IDLE_US - 1));
+            assert_eq!(&rig.gpu.ops[..], b"CS");
+            assert!(!land_idle(u64::MAX));
+            assert_eq!(ptr::read_volatile(&*rig.guest), [9, 9, 9, 9, 2, 2, 2, 2]);
+            detach(rig.this());
+        }
+    }
+
+    #[test]
+    fn begin_leaves_no_draw_open_when_it_returns_no_exports() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        type Case = (&'static str, fn(&mut Rig), Option<Vec<[u32; 4]>>);
+        let cases: [Case; 6] = [
+            ("detached", |r| unsafe { r.state().lock().unwrap().detached = true }, first_bytes(8)),
+            ("other shader", |r| unsafe { r.state().lock().unwrap().shader = false }, first_bytes(8)),
+            ("no registers", |_| {}, None),
+            ("no stream", |_| {}, Some(vec![[0; 4]])),
+            ("outside of the view", |_| {}, first_bytes(16)),
+            // The range is a new one, and there is no device to make its staging buffer.
+            ("no staging buffer", |r| r.ctx.dev_wrapper = ptr::null_mut(), first_bytes(4)),
+        ];
+        unsafe {
+            for (name, prepare, registers) in cases {
+                let mut rig = Rig::new(true);
+                prepare(&mut rig);
+                // Left over from a draw without `finish`.
+                rig.state().lock().unwrap().drawing = Some([0; 2]);
+                assert!(rig.begin(registers).is_empty(), "{name}");
+                assert_eq!(rig.state().lock().unwrap().drawing, None, "{name}");
+                detach(rig.this());
+            }
+            // Without `finish`, the next flush of the context closes the draw.
+            let mut rig = Rig::new(true);
+            rig.draw(5);
+            assert_eq!(rig.begin(first_bytes(8)), [0]);
+            flushed(rig.this());
+            rig.gpu.done = 1;
+            assert!(!land_idle(u64::MAX));
+            assert_eq!(rig.title(), 5);
+            detach(rig.this());
+        }
+    }
+
+    #[test]
     fn a_flush_during_a_draw_does_not_cost_its_result() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
@@ -3474,6 +3719,28 @@ mod tests {
             finish(rig.this(), rig.ctx.inner, exports, [0; 4]);
             let host = rig.state().lock().unwrap().ranges[0].host;
             assert_ne!(host, Some(overwritten_epoch(false)));
+            detach(rig.this());
+        }
+    }
+
+    #[test]
+    fn helper_waits_for_the_context_without_blocking_other_threads() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let mut rig = Rig::new(true);
+            rig.draw(5);
+            flushed(rig.this());
+            rig.gpu.done = 1;
+            let state = rig.state();
+            rig.gpu.lock.state = Arc::as_ptr(&state);
+            assert!(land_idle(u64::MAX));
+            assert!(rig.gpu.lock.state_was_free && !rig.gpu.lock.held);
+            // The render thread was faster and draws, so nothing has landed.
+            assert_eq!((rig.title(), &rig.gpu.ops[..]), (0, &b"CS"[..]));
+            rig.gpu.lock.state = ptr::null();
+            state.lock().unwrap().drawing = None;
+            assert!(!land_idle(u64::MAX));
+            assert_eq!((rig.title(), rig.gpu.lock.held), (5, false));
             detach(rig.this());
         }
     }
