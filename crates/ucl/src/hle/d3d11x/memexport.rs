@@ -1083,48 +1083,41 @@ mod tests {
     static TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[repr(C)]
-    struct MockTakeCtx {
+    struct MockObj { vtbl: *const usize, id: usize }
+
+    #[repr(C)]
+    struct MockCtx {
         vtbl: *const usize,
-        gpu: Vec<u8>,
-        stg: Vec<u8>,
-        fetches: usize,
-        waits: usize,
+        gpu: [Vec<u8>; 2],
+        stg: [Vec<u8>; 2],
+        ops: Vec<(u8, usize)>,
     }
 
-    fn mock_take_vtbl() -> &'static [usize; 47] {
-        unsafe extern "system" fn rel(_: *mut c_void) -> u32 {
-            0
+    fn mock_vtbl() -> &'static [usize; 47] {
+        unsafe extern "system" fn rel(_: *mut c_void) -> u32 { 0 }
+        unsafe extern "system" fn copy(
+            c: *mut c_void, dst: *mut c_void, _: u32, _: u32, _: u32, _: u32,
+            _: *mut c_void, _: u32, _: *const D3D11BoxRaw,
+        ) {
+            let m = &mut *(c as *mut MockCtx);
+            let id = (*(dst as *const MockObj)).id;
+            m.stg[id].clear();
+            m.stg[id].extend_from_slice(&m.gpu[id]);
+            m.ops.push((b'C', id));
         }
         unsafe extern "system" fn map(
-            c: *mut c_void,
-            _: *mut c_void,
-            _: u32,
-            _: u32,
-            flags: u32,
+            c: *mut c_void, dst: *mut c_void, _: u32, _: u32, _: u32,
             out: *mut D3D11MappedSubresourceRaw,
         ) -> HRESULT {
-            let m = &mut *(c as *mut MockTakeCtx);
-            if flags == 0 {
-                m.waits += 1;
-            }
-            (*out).p_data = m.stg.as_mut_ptr();
+            let m = &mut *(c as *mut MockCtx);
+            let id = (*(dst as *const MockObj)).id;
+            m.ops.push((b'M', id));
+            (*out).p_data = m.stg[id].as_mut_ptr();
             S_OK
         }
-        unsafe extern "system" fn unmap(_: *mut c_void, _: *mut c_void, _: u32) {}
-        unsafe extern "system" fn copy(
-            c: *mut c_void,
-            _: *mut c_void,
-            _: u32,
-            _: u32,
-            _: u32,
-            _: u32,
-            _: *mut c_void,
-            _: u32,
-            _: *const D3D11BoxRaw,
-        ) {
-            let m = &mut *(c as *mut MockTakeCtx);
-            m.stg.copy_from_slice(&m.gpu);
-            m.fetches += 1;
+        unsafe extern "system" fn unmap(c: *mut c_void, dst: *mut c_void, _: u32) {
+            let m = &mut *(c as *mut MockCtx);
+            m.ops.push((b'U', (*(dst as *const MockObj)).id));
         }
         static V: std::sync::OnceLock<[usize; 47]> = std::sync::OnceLock::new();
         V.get_or_init(|| {
@@ -1137,70 +1130,264 @@ mod tests {
         })
     }
 
-    fn mock_range(va: [usize; 2], data: Vec<u8>, host: Option<u64>) -> Range {
-        static DUMMY: [usize; 3] = [0; 3];
-        let vtbl = mock_take_vtbl().as_ptr();
-        let obj = Box::into_raw(Box::new([vtbl as usize, DUMMY.as_ptr() as usize]));
-        let obj2 = Box::into_raw(Box::new([vtbl as usize, DUMMY.as_ptr() as usize]));
+    fn mock_range(va: [usize; 2], len: usize, id: usize, host: Option<u64>) -> Range {
+        let vtbl = mock_vtbl().as_ptr();
+        let buf = Box::into_raw(Box::new(MockObj { vtbl, id }));
+        let stg = Box::into_raw(Box::new(MockObj { vtbl, id }));
         Range {
-            dword: false,
-            lo: 0,
-            va,
-            data,
-            host,
-            buf: RetainedPc(obj.cast()),
-            staging: RetainedPc(obj2.cast()),
-            dirty: false,
-            fetched: false,
-            used: 0,
+            dword: false, lo: 0, va, data: vec![0; len], host,
+            buf: RetainedPc(buf.cast()), staging: RetainedPc(stg.cast()),
+            dirty: false, fetched: false, used: 0,
+        }
+    }
+
+    unsafe fn make_ctx(mock: &mut MockCtx) -> Box<D3D11ContextXV2Obj> {
+        let mut ctx = Box::new(D3D11ContextXV2Obj::test_context());
+        ctx.abi_v2 = 1;
+        ctx.inner = (mock as *mut MockCtx).cast();
+        ctx
+    }
+
+    fn mock_ctx(g0: &[u8], g1: &[u8]) -> MockCtx {
+        MockCtx {
+            vtbl: mock_vtbl().as_ptr(),
+            gpu: [g0.to_vec(), g1.to_vec()],
+            stg: [vec![0; g0.len()], vec![0; g1.len()]],
+            ops: Vec::new(),
         }
     }
 
     #[test]
-    fn take_skips_freed_unwritable_and_reused_guest_memory() {
+    fn take_skips_unwritable_and_reused_guest_memory() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut guest = vec![0u8; 8];
-        let mut ctx = MockTakeCtx {
-            vtbl: mock_take_vtbl().as_ptr(),
-            gpu: vec![1, 2, 3, 4, 5, 6, 7, 8],
-            stg: vec![1, 2, 3, 4, 5, 6, 7, 8],
-            fetches: 0,
-            waits: 0,
-        };
         let va = guest.as_mut_ptr() as usize;
-        // Simulate reused dword 0; dword 1 remains untouched.
-        guest[0..4].copy_from_slice(&[9, 9, 9, 9]);
-        let mut r = mock_range([va, 0], vec![0u8; 8], Some(OVERWRITTEN.load(Ordering::Acquire)));
+        let mut ctx = mock_ctx(&[1, 2, 3, 4, 5, 6, 7, 8], &[]);
+        let inner = (&mut ctx as *mut MockCtx).cast();
+        // The title reused the first dword, the second one is untouched.
+        guest[0..4].copy_from_slice(&[9; 4]);
+        let mut r = mock_range([va, 0], 8, 0, Some(OVERWRITTEN.load(Ordering::Acquire)));
         unsafe {
-            r.take((&mut ctx as *mut MockTakeCtx).cast());
+            r.fetch(inner);
+            r.take(inner);
         }
-        assert_eq!(&guest[0..4], &[9, 9, 9, 9]);
-        assert_eq!(&guest[4..8], &[5, 6, 7, 8]);
+        assert_eq!(&guest[..], &[9, 9, 9, 9, 5, 6, 7, 8]);
         assert_eq!(r.host, None);
-        // Unwritable address must skip without crashing or advancing WRITTEN.
-        let mut r_bad = mock_range([0x1000, 0], vec![0u8; 8], Some(0));
+        let mut r = mock_range([0x1000, 0], 8, 0, Some(0));
         unsafe {
-            r_bad.take((&mut ctx as *mut MockTakeCtx).cast());
+            r.fetch(inner);
+            r.take(inner);
         }
-        assert_eq!(r_bad.host, None);
+        assert_eq!(r.host, None);
+        unsafe extern "system" fn fail_map(
+            _: *mut c_void, _: *mut c_void, _: u32, _: u32, _: u32, _: *mut D3D11MappedSubresourceRaw,
+        ) -> HRESULT { -1 }
+        let mut fvt = *mock_vtbl();
+        fvt[14] = fail_map as usize;
+        let mut fctx = MockCtx { vtbl: fvt.as_ptr(), gpu: [vec![0; 8], vec![]], stg: [vec![0; 8], vec![]], ops: Vec::new() };
+        let mut rf = mock_range([va, 0], 8, 0, Some(OVERWRITTEN.load(Ordering::Acquire)));
+        unsafe { rf.take((&mut fctx as *mut MockCtx).cast()); }
+        assert_eq!(rf.host, None);
     }
 
     #[test]
     fn va_overflow_does_not_poison_written() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut guest = vec![0u8; 16];
-        let mut ctx = MockTakeCtx {
-            vtbl: mock_take_vtbl().as_ptr(),
-            gpu: vec![3u8; 16],
-            stg: vec![3u8; 16],
-            fetches: 0,
-            waits: 0,
-        };
-        let va = guest.as_mut_ptr() as usize;
-        let mut r = mock_range([va, usize::MAX - 4], vec![0u8; 16], Some(0));
+        let mut ctx = mock_ctx(&[3; 16], &[]);
+        let inner = (&mut ctx as *mut MockCtx).cast();
+        let mut r = mock_range([guest.as_mut_ptr() as usize, usize::MAX - 4], 16, 0, Some(0));
         unsafe {
-            r.take((&mut ctx as *mut MockTakeCtx).cast());
+            r.fetch(inner);
+            r.take(inner);
         }
+        assert_eq!(guest, [3; 16]);
         assert!(!WRITTEN.is_poisoned());
+    }
+
+    #[test]
+    fn defers_fence_flushes_until_matching_is_fence_pending() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guest = vec![0u8; 8];
+        let mut mock = mock_ctx(&[1, 2, 3, 4, 0, 0, 0, 0], &[]);
+        unsafe {
+            set_multithread_protected(true);
+            let mut ctx = make_ctx(&mut mock);
+            let this: *mut c_void = (&mut *ctx as *mut D3D11ContextXV2Obj).cast();
+            let arc = state_arc(this, true).unwrap();
+            let host = Some(OVERWRITTEN.load(Ordering::Acquire));
+            arc.lock().unwrap().ranges.push(mock_range([guest.as_mut_ptr() as usize, 0], 8, 0, host));
+            finish(this, ctx.inner, vec![0], [0; 4]);
+            note_fence(this, 10);
+            assert_eq!(flush_for_fence(9), 0);
+            assert!(mock.ops.is_empty());
+            assert_eq!(flush_for_fence(10), 0);
+            assert_eq!(mock.ops, [(b'C', 0), (b'M', 0), (b'U', 0)]);
+            assert_eq!(&guest[0..4], &[1, 2, 3, 4]);
+            detach(this);
+        }
+    }
+
+    #[test]
+    fn flush_copies_all_dirty_ranges_before_first_map() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g0 = vec![0u8; 4];
+        let mut g1 = vec![0u8; 4];
+        let mut mock = mock_ctx(&[1, 2, 3, 4], &[5, 6, 7, 8]);
+        unsafe {
+            set_multithread_protected(true);
+            let mut ctx = make_ctx(&mut mock);
+            let this: *mut c_void = (&mut *ctx as *mut D3D11ContextXV2Obj).cast();
+            let arc = state_arc(this, true).unwrap();
+            let host = Some(OVERWRITTEN.load(Ordering::Acquire));
+            {
+                let mut g = arc.lock().unwrap();
+                g.ranges.push(mock_range([g0.as_mut_ptr() as usize, 0], 4, 0, host));
+                g.ranges.push(mock_range([g1.as_mut_ptr() as usize, 0], 4, 1, host));
+            }
+            finish(this, ctx.inner, vec![0, 1], [0; 4]);
+            // Asking for range 0 copies BOTH ranges before mapping range 0.
+            before_cpu_read(g0.as_ptr() as usize, 4);
+            assert_eq!(mock.ops, [(b'C', 0), (b'C', 1), (b'M', 0), (b'U', 0)]);
+            assert_eq!(&g0[..], &[1, 2, 3, 4]);
+            assert_eq!(&g1[..], &[0, 0, 0, 0]);
+            // Asking for range 1 reuses the already-copied staging buffer without re-copying.
+            before_cpu_read(g1.as_ptr() as usize, 4);
+            assert_eq!(mock.ops, [(b'C', 0), (b'C', 1), (b'M', 0), (b'U', 0), (b'M', 1), (b'U', 1)]);
+            assert_eq!(&g1[..], &[5, 6, 7, 8]);
+            detach(this);
+        }
+    }
+
+    #[test]
+    fn reexport_after_fetch_copies_again() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g0 = vec![0u8; 4];
+        let mut g1 = vec![0u8; 4];
+        let mut mock = mock_ctx(&[1, 2, 3, 4], &[5, 6, 7, 8]);
+        unsafe {
+            set_multithread_protected(true);
+            let mut ctx = make_ctx(&mut mock);
+            let this: *mut c_void = (&mut *ctx as *mut D3D11ContextXV2Obj).cast();
+            let arc = state_arc(this, true).unwrap();
+            let host = Some(OVERWRITTEN.load(Ordering::Acquire));
+            {
+                let mut g = arc.lock().unwrap();
+                g.ranges.push(mock_range([g0.as_mut_ptr() as usize, 0], 4, 0, host));
+                g.ranges.push(mock_range([g1.as_mut_ptr() as usize, 0], 4, 1, host));
+            }
+            finish(this, ctx.inner, vec![0, 1], [0; 4]);
+            before_cpu_read(g0.as_ptr() as usize, 4);
+            assert_eq!(mock.ops, [(b'C', 0), (b'C', 1), (b'M', 0), (b'U', 0)]);
+            // Export range 1 again with new GPU bytes: `fetched` must clear and copy again.
+            mock.gpu[1] = vec![9, 10, 11, 12];
+            finish(this, ctx.inner, vec![1], [0; 4]);
+            before_cpu_read(g1.as_ptr() as usize, 4);
+            assert_eq!(
+                mock.ops,
+                [(b'C', 0), (b'C', 1), (b'M', 0), (b'U', 0), (b'C', 1), (b'M', 1), (b'U', 1)]
+            );
+            assert_eq!(&g1[..], &[9, 10, 11, 12]);
+            detach(this);
+        }
+    }
+
+    #[test]
+    fn dirty_range_dropped_when_overwritten_before_flush() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guest = vec![0u8; 8];
+        let mut mock = mock_ctx(&[99; 8], &[]);
+        unsafe {
+            set_multithread_protected(true);
+            let mut ctx = make_ctx(&mut mock);
+            let this: *mut c_void = (&mut *ctx as *mut D3D11ContextXV2Obj).cast();
+            let arc = state_arc(this, true).unwrap();
+            let host = Some(OVERWRITTEN.load(Ordering::Acquire));
+            {
+                let mut g = arc.lock().unwrap();
+                g.ranges.push(mock_range([guest.as_mut_ptr() as usize, 0], 8, 0, host));
+                g.ranges[0].dirty = true;
+                g.dirty = 1;
+            }
+            OVERWRITTEN.fetch_add(1, Ordering::Release);
+            {
+                let mut g = arc.lock().unwrap();
+                flush_dirty_inner(&mut g, None, None, false);
+                assert_eq!(g.dirty, 0);
+                assert_eq!(g.ranges[0].host, None);
+            }
+            assert!(mock.ops.is_empty());
+            assert_eq!(&guest[0..4], &[0, 0, 0, 0]);
+            detach(this);
+        }
+    }
+
+    #[test]
+    fn cross_thread_flush_and_overwrite_respect_mt_protected() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guest = vec![0u8; 8];
+        let mut mock = mock_ctx(&[7, 8, 9, 10, 0, 0, 0, 0], &[]);
+        unsafe {
+            let mut ctx = make_ctx(&mut mock);
+            let this: *mut c_void = (&mut *ctx as *mut D3D11ContextXV2Obj).cast();
+            let arc = state_arc(this, true).unwrap();
+            let host = Some(OVERWRITTEN.load(Ordering::Acquire));
+            {
+                let mut g = arc.lock().unwrap();
+                g.owner_tid = cur_tid().wrapping_add(1);
+                g.ranges.push(mock_range([guest.as_mut_ptr() as usize, 0], 8, 0, host));
+                g.ranges[0].dirty = true;
+                g.dirty = 1;
+                g.dirty_fence = 42;
+                sync_dirty_entry(&arc, entry_meta(&g));
+            }
+            set_multithread_protected(false);
+            assert_eq!(flush_for_fence(42), 1);
+            assert!(mock.ops.is_empty());
+            assert!(arc.lock().unwrap().flush_requested);
+            settle_or_drop_for_overwrite(None);
+            assert!(mock.ops.is_empty());
+            assert_eq!(arc.lock().unwrap().dirty, 0);
+            assert_eq!(arc.lock().unwrap().ranges[0].host, None);
+            {
+                let mut g = arc.lock().unwrap();
+                g.ranges[0].host = Some(OVERWRITTEN.load(Ordering::Acquire));
+                g.ranges[0].dirty = true;
+                g.ranges[0].fetched = false;
+                g.dirty = 1;
+                g.dirty_fence = 43;
+                sync_dirty_entry(&arc, entry_meta(&g));
+            }
+            set_multithread_protected(true);
+            assert_eq!(flush_for_fence(43), 0);
+            assert_eq!(&guest[0..4], &[7, 8, 9, 10]);
+            detach(this);
+        }
+    }
+
+    #[test]
+    fn detach_unregisters_and_stops_cross_thread_access() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guest = vec![0u8; 8];
+        let mut mock = mock_ctx(&[1; 8], &[]);
+        unsafe {
+            let mut ctx = make_ctx(&mut mock);
+            let this: *mut c_void = (&mut *ctx as *mut D3D11ContextXV2Obj).cast();
+            let arc = state_arc(this, true).unwrap();
+            let host = Some(OVERWRITTEN.load(Ordering::Acquire));
+            {
+                let mut g = arc.lock().unwrap();
+                g.ranges.push(mock_range([guest.as_mut_ptr() as usize, 0], 8, 0, host));
+                g.ranges[0].dirty = true;
+                g.dirty = 1;
+                g.dirty_fence = 5;
+                sync_dirty_entry(&arc, entry_meta(&g));
+            }
+            assert!(DIRTY_COUNT.load(Ordering::Acquire) >= 1);
+            detach(this);
+            assert!(arc.lock().unwrap().detached);
+            assert_eq!(flush_for_fence(5), 0);
+            assert!(mock.ops.is_empty());
+        }
     }
 }
