@@ -1,44 +1,15 @@
 {
   "schema_version": 1,
   "repo": "grzegorz2047/ucl",
-  "generated_at": "2026-12-24T14:14:28Z",
+  "generated_at": "2026-12-24T14:16:43Z",
   "counts": {
-    "total_open_scanned": 1,
-    "gate_passing_candidates": 1,
-    "needing_tests": 1,
+    "total_open_scanned": 0,
+    "gate_passing_candidates": 0,
+    "needing_tests": 0,
     "ready_to_merge": 0,
     "llm_cached": 0,
     "llm_calls_this_run": 0
   },
-  "items": [
-    {
-      "number": 118,
-      "title": "d3d11x: skip the byte check of raw textures on watched pages",
-      "url": "https://github.com/grzegorz2047/ucl/pull/118",
-      "author": "grzegorz2047",
-      "base": "main",
-      "head_sha": "c2110ab888c132e2644267429d1f84ba54589829",
-      "updated_at": "2026-12-24T13:24:32Z",
-      "goal": false,
-      "gpu_targets": [
-        "nvidia",
-        "amd"
-      ],
-      "needs_nvidia": true,
-      "needs_amd": true,
-      "test_tier": 2,
-      "areas": [
-        "area:hle",
-        "area:memory"
-      ],
-      "safe_checks": 0,
-      "not_yet_checks": 0,
-      "checked_by": [],
-      "disagrees": false,
-      "testing_hint": "Tier 2: full cargo test suite + 60s scripts/smoke.ps1 main-vs-PR [hle, memory; NVIDIA/AMD]",
-      "red_flags": [],
-      "triaged_by": "deterministic"
-    }
-  ],
+  "items": [],
   "ready_to_merge": []
 }
