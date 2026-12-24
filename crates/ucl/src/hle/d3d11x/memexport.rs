@@ -1190,6 +1190,199 @@ pub(super) unsafe fn finish(this: *mut c_void, _inner: *mut c_void, exports: Vec
 mod tests {
     use super::*;
 
+    #[test]
+    fn ctx_draw_expanded_fallback_auto_and_indirect_track_memexport() {
+        use windows_sys::Win32::System::Memory::{
+            VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
+        };
+        #[repr(C)]
+        struct DummyBuf { vtbl: *const usize }
+        #[repr(C)]
+        struct MockDev { vtbl: *const usize, bufs: Vec<Box<DummyBuf>> }
+        #[repr(C)]
+        struct MockCtx {
+            vtbl: *const usize,
+            draw_indexed: Vec<(u32, u32, i32)>,
+            draw_non_indexed: u32,
+            draw_auto: u32,
+            draw_idx_ind: Vec<u32>,
+            draw_ind: Vec<u32>,
+            updates: u32,
+        }
+        unsafe extern "system" fn noop(_: *mut c_void) -> u32 { 0 }
+        unsafe extern "system" fn create_buf(
+            this: *mut c_void, _: *const D3D11_BUFFER_DESC, _: *const D3D11_SUBRESOURCE_DATA, out: *mut *mut c_void,
+        ) -> HRESULT {
+            let d = &mut *(this as *mut MockDev);
+            let mut buf = Box::new(DummyBuf { vtbl: d.vtbl });
+            *out = ptr::addr_of_mut!(*buf).cast();
+            d.bufs.push(buf);
+            S_OK
+        }
+        unsafe extern "system" fn draw_indexed(this: *mut c_void, count: u32, start: u32, base: i32) {
+            (&mut *(this as *mut MockCtx)).draw_indexed.push((count, start, base));
+        }
+        unsafe extern "system" fn draw(this: *mut c_void, _: u32, _: u32) {
+            (&mut *(this as *mut MockCtx)).draw_non_indexed += 1;
+        }
+        unsafe extern "system" fn draw_auto(this: *mut c_void) {
+            (&mut *(this as *mut MockCtx)).draw_auto += 1;
+        }
+        unsafe extern "system" fn draw_idx_ind(this: *mut c_void, _: *mut c_void, off: u32) {
+            (&mut *(this as *mut MockCtx)).draw_idx_ind.push(off);
+        }
+        unsafe extern "system" fn draw_ind(this: *mut c_void, _: *mut c_void, off: u32) {
+            (&mut *(this as *mut MockCtx)).draw_ind.push(off);
+        }
+        unsafe extern "system" fn update_sub(
+            this: *mut c_void, _: *mut c_void, _: u32, _: *const D3D11BoxRaw, _: *const c_void, _: u32, _: u32,
+        ) {
+            (&mut *(this as *mut MockCtx)).updates += 1;
+        }
+        unsafe extern "system" fn set_ib(_: *mut c_void, _: *mut c_void, _: u32, _: u32) {}
+        unsafe extern "system" fn set_topo(_: *mut c_void, _: u32) {}
+        unsafe extern "system" fn get_ib(_: *mut c_void, out: *mut *mut c_void, fmt: *mut u32, off: *mut u32) {
+            *out = ptr::null_mut();
+            *fmt = 0;
+            *off = 0;
+        }
+        static DVT: OnceLock<[usize; 4]> = OnceLock::new();
+        static CVT: OnceLock<[usize; 81]> = OnceLock::new();
+        let dvt = DVT.get_or_init(|| {
+            let mut v = [0usize; 4];
+            v[1] = noop as usize;
+            v[2] = noop as usize;
+            v[3] = create_buf as usize;
+            v
+        });
+        let cvt = CVT.get_or_init(|| {
+            let mut v = [0usize; 81];
+            v[1] = noop as usize;
+            v[2] = noop as usize;
+            v[12] = draw_indexed as usize;
+            v[13] = draw as usize;
+            v[19] = set_ib as usize;
+            v[24] = set_topo as usize;
+            v[38] = draw_auto as usize;
+            v[39] = draw_idx_ind as usize;
+            v[40] = draw_ind as usize;
+            v[48] = update_sub as usize;
+            v[80] = get_ib as usize;
+            v
+        });
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Stream { base: 0, start: 0, count: 4, size: 4 } -> range (0, 16), dword = true.
+        let _regs = VertexRegs::set(&[[1 << 30, 0x4b00_0000, 6 << 8, (0x96 << 23) | 4]]);
+        unsafe {
+            set_multithread_protected(true);
+            let page = VirtualAlloc(ptr::null(), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            assert!(!page.is_null());
+            let mut dev = Box::new(MockDev { vtbl: dvt.as_ptr(), bufs: Vec::new() });
+            let mut export_buf = Box::new(DummyBuf { vtbl: dvt.as_ptr() });
+            let mut mctx = Box::new(MockCtx {
+                vtbl: cvt.as_ptr(),
+                draw_indexed: Vec::new(),
+                draw_non_indexed: 0,
+                draw_auto: 0,
+                draw_idx_ind: Vec::new(),
+                draw_ind: Vec::new(),
+                updates: 0,
+            });
+            let mut dw = Box::new(D3D11DeviceXObj {
+                vtbl: ptr::null(),
+                refs: AtomicU32::new(1),
+                abi_v2: 1,
+                magic: DEVICE_WRAPPER_MAGIC,
+                inner: (dev.as_mut() as *mut MockDev).cast(),
+                ctx_wrapper: ptr::null_mut(),
+            });
+            let mut ctx = Box::new(D3D11ContextXV2Obj::test_context());
+            ctx.abi_v2 = 1;
+            ctx.dev_wrapper = (dw.as_mut() as *mut D3D11DeviceXObj).cast();
+            ctx.inner = (mctx.as_mut() as *mut MockCtx).cast();
+            let this: *mut c_void = (ctx.as_mut() as *mut D3D11ContextXV2Obj).cast();
+            let arc = state_arc(this, true).unwrap();
+            {
+                let mut g = arc.lock().unwrap();
+                g.shader = true;
+                g.inner = ctx.inner;
+                g.dword = Target {
+                    va: page as usize,
+                    len: 64,
+                    buf: RetainedPc::from_raw(ptr::addr_of_mut!(*export_buf).cast()),
+                };
+            }
+
+            let clear_dirty = || -> u64 {
+                let mut g = arc.lock().unwrap();
+                let prev = g.ranges[0].range_gen;
+                g.ranges[0].dirty = false;
+                g.dirty = 0;
+                prev
+            };
+            let assert_finished = |prev_gen: u64, label: &str| {
+                let g = arc.lock().unwrap();
+                assert_eq!(g.ranges.len(), 1, "{label}: expected one export range");
+                assert!(g.ranges[0].dirty, "{label}: finish did not mark range dirty");
+                assert!(g.ranges[0].range_gen > prev_gen, "{label}: finish did not bump range_gen");
+            };
+
+            // 1) DI_PT_QUADLIST (19) expanded draw.
+            let qtopo = (19u64 << 41) | 65;
+            ctx.udm_topology = qtopo;
+            ctx.last_topology = qtopo;
+            ctx_draw(this, 4, 2);
+            assert_eq!(mctx.draw_indexed, [(6, 0, 2)]);
+            assert_eq!(mctx.draw_non_indexed, 0);
+            assert_finished(0, "quadlist");
+
+            // 2) DI_PT_TRIFAN (5) expanded draw.
+            let prev = clear_dirty();
+            let ftopo = (5u64 << 41) | 65;
+            ctx.udm_topology = ftopo;
+            ctx.last_topology = ftopo;
+            ctx_draw(this, 4, 3);
+            assert_eq!(mctx.draw_indexed, [(6, 0, 2), (6, 0, 3)]);
+            assert_eq!(mctx.draw_non_indexed, 0);
+            assert_finished(prev, "trifan");
+
+            // 3) Failed expansion (null dev_wrapper) falls back to plain Draw.
+            let prev = clear_dirty();
+            ctx.udm_topology = qtopo;
+            ctx.last_topology = qtopo;
+            let saved_dw = ctx.dev_wrapper;
+            ctx.dev_wrapper = ptr::null_mut();
+            ctx_draw(this, 4, 5);
+            ctx.dev_wrapper = saved_dw;
+            assert_eq!(mctx.draw_non_indexed, 1);
+            assert_finished(prev, "quadlist_fallback");
+
+            // 4) DrawAuto.
+            let prev = clear_dirty();
+            ctx_draw_auto(this);
+            assert_eq!(mctx.draw_auto, 1);
+            assert_finished(prev, "draw_auto");
+
+            // 5) DrawIndexedInstancedIndirect.
+            let prev = clear_dirty();
+            ctx_draw_indexed_instanced_indirect(this, ptr::null_mut(), 16);
+            assert_eq!(mctx.draw_idx_ind, [16]);
+            assert_finished(prev, "draw_indexed_instanced_indirect");
+
+            // 6) DrawInstancedIndirect.
+            let prev = clear_dirty();
+            ctx_draw_instanced_indirect(this, ptr::null_mut(), 32);
+            assert_eq!(mctx.draw_ind, [32]);
+            assert_finished(prev, "draw_instanced_indirect");
+
+            assert!(mctx.updates >= 1, "begin should upload the export range on first draw");
+            detach(this);
+            // QUAD_IBS / FAN_IBS retain raw pointers keyed by `pc_dev as usize`.
+            std::mem::forget(dev.bufs);
+            assert_ne!(VirtualFree(page, 0, MEM_RELEASE), 0);
+        }
+    }
+
     fn shader(op: u32, reg: u32) -> Vec<u8> {
         let code = [0x10050u32, 7, op | (4 << 24), 0x0011_e000, reg, 0x4444, 0x0100_003e];
         let mut b = b"DXBC".to_vec();
