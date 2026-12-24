@@ -6771,6 +6771,183 @@ fn tex2d_mip_srv_desc(dxgi_fmt: u32, most_detailed_mip: u32) -> [u8; 24] {
     srv
 }
 
+struct CachedRawTex {
+    pc_tex: usize,
+    pc_srv: usize,
+    pc_uav: usize,
+    mip_level: u32,
+    hash: u64,
+    uav_gen: u64,
+    gpu_uav_gen: u64,
+    export_src: (usize, u32, u64, u32),
+    watch_token: Option<tex_watch::WatchToken>,
+    clean_hits: u32,
+}
+
+struct RawTexCache {
+    map: HashMap<(usize, [u32; 6]), CachedRawTex>,
+    order: VecDeque<(usize, [u32; 6])>,
+}
+
+unsafe fn release_cached_raw_tex(old: CachedRawTex) {
+    retire_cached_pc_srv(old.pc_srv as *mut c_void);
+    let rel: unsafe extern "system" fn(*mut c_void) -> u32 =
+        std::mem::transmute(pc_slot(old.pc_tex as *mut c_void, 2));
+    if old.pc_uav != 0 {
+        rel(old.pc_uav as *mut c_void);
+    }
+    rel(old.pc_tex as *mut c_void);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BcExportTexPlan {
+    copy_mode: u32,
+    src_pitch: u32,
+    need_bytes: usize,
+    bc_log2_bpe: u32,
+    bw: u32,
+    bh: u32,
+}
+
+/// Plans a GPU compute detile/blit from a dirty `memexport` buffer into a cached BC1-BC5
+/// `TEXTURE2D`, or returns `None` when the existing CPU path must be used.
+fn raw_export_bc_tex_plan(
+    tile_mode: u32,
+    compat_tile_mode: u32,
+    dxgi_fmt: u32,
+    width: u32,
+    height: u32,
+    pitch_texels: u32,
+) -> Option<BcExportTexPlan> {
+    if !(tile_mode == 0 || tile_mode == 8) || width == 0 || height == 0 || width > 8192 || height > 8192 {
+        return None;
+    }
+    let tiled = match compat_tile_mode {
+        4 => true,
+        0 | 2 => false,
+        _ => return None,
+    };
+    let bc_log2_bpe = match dxgi_fmt {
+        71 | 72 | 80 | 81 => 3u32, // BC1, BC4
+        74 | 75 | 77 | 78 | 83 | 84 => 4, // BC2, BC3, BC5
+        _ => return None,
+    };
+    let (bw, bh, bpe) = (width.div_ceil(4), height.div_ceil(4), 1usize << bc_log2_bpe);
+    let pitch_blocks = if pitch_texels >= width { pitch_texels.div_ceil(4) } else { bw };
+    let (copy_mode, src_pitch, need_bytes) = if tiled {
+        let aligned_pitch = (pitch_blocks as usize).checked_add(31)? & !31usize;
+        let aligned_h = (bh as usize).checked_add(31)? & !31usize;
+        (4u32, u32::try_from(aligned_pitch).ok()?, aligned_pitch.checked_mul(aligned_h)?.checked_mul(bpe)?)
+    } else {
+        let elems = (bh as usize - 1).checked_mul(pitch_blocks as usize)?.checked_add(bw as usize)?;
+        (0u32, pitch_blocks, elems.checked_mul(bpe)?)
+    };
+    (need_bytes > 0 && need_bytes <= gpu_uav_blit::MAX_BYTES as usize)
+        .then_some(BcExportTexPlan { copy_mode, src_pitch, need_bytes, bc_log2_bpe, bw, bh })
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn try_raw_gcn_bc_tex_srv_from_export(
+    pc_dev: *mut c_void,
+    inner: *mut c_void,
+    cache: &Mutex<RawTexCache>,
+    key: (usize, [u32; 6]),
+    span: memexport::ExportSpan,
+    plan: BcExportTexPlan,
+    dxgi_fmt: u32,
+    width: u32,
+    height: u32,
+    eff_endian: u32,
+) -> Option<*mut c_void> {
+    let len_u32 = u32::try_from(plan.need_bytes).ok()?;
+    let net_swap = ce_export_net_swap(span.dword, eff_endian);
+    if len_u32 == 0 || span.range_gen == 0 || span.src_buf.is_null() || ((span.src_off | len_u32) & 3) != 0 {
+        return None;
+    }
+    let _src_end = span.src_off.checked_add(len_u32)?;
+    let export_src = (span.src_buf as usize, span.src_off, span.range_gen, net_swap);
+    let (alloc_w, alloc_h, mip_levels, target_mip) = pc_bc_texture_alloc_layout(width, height, 4);
+    let existing = cache.lock().unwrap().map.get(&key).map(|e| (e.pc_tex, e.pc_srv, e.pc_uav, e.mip_level, e.export_src));
+    let (pc_tex, pc_srv, is_new) = match existing {
+        Some((t, s, 0, mip, cur)) if mip == target_mip => {
+            if cur == export_src {
+                return Some(s as *mut c_void);
+            }
+            (t as *mut c_void, s as *mut c_void, false)
+        }
+        _ => {
+            let tex_desc = D3D11_TEXTURE2D_DESC {
+                Width: alloc_w,
+                Height: alloc_h,
+                MipLevels: mip_levels,
+                ArraySize: 1,
+                Format: DXGI_FORMAT(dxgi_fmt as i32),
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: 0x08, // SRV only; BC formats cannot bind as UAV
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let create_tex: unsafe extern "system" fn(*mut c_void, *const D3D11_TEXTURE2D_DESC, *const c_void, *mut *mut c_void) -> HRESULT =
+                std::mem::transmute(pc_slot(pc_dev, 5));
+            let create_srv: unsafe extern "system" fn(*mut c_void, *mut c_void, *const c_void, *mut *mut c_void) -> HRESULT =
+                std::mem::transmute(pc_slot(pc_dev, 7));
+            let mut nt: *mut c_void = ptr::null_mut();
+            if create_tex(pc_dev, &tex_desc, ptr::null(), &mut nt) < 0 || nt.is_null() {
+                return None;
+            }
+            let srv_desc = tex2d_mip_srv_desc(dxgi_fmt, target_mip);
+            let mut ns: *mut c_void = ptr::null_mut();
+            if create_srv(pc_dev, nt, srv_desc.as_ptr().cast(), &mut ns) < 0 || ns.is_null() {
+                let rel: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(pc_slot(nt, 2));
+                rel(nt);
+                return None;
+            }
+            (nt, ns, true)
+        }
+    };
+    let ok = gpu_uav_blit::copy_export_buf_to_bc_tex(
+        pc_dev, inner, span.src_buf, span.src_off, len_u32, pc_tex, target_mip,
+        plan.bw, plan.bh, plan.copy_mode | (net_swap << 3), plan.src_pitch, plan.bc_log2_bpe,
+    );
+    if !ok {
+        if is_new {
+            for obj in [pc_srv, pc_tex] {
+                let rel: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(pc_slot(obj, 2));
+                rel(obj);
+            }
+        }
+        return None;
+    }
+    if is_new {
+        register_pc_srv(pc_srv);
+        let (replaced, evicted) = {
+            let mut g = cache.lock().unwrap();
+            let replaced = g.map.insert(key, CachedRawTex {
+                pc_tex: pc_tex as usize, pc_srv: pc_srv as usize, pc_uav: 0,
+                mip_level: target_mip, hash: 0, uav_gen: u64::MAX, gpu_uav_gen: 0,
+                export_src, watch_token: None, clean_hits: 0,
+            });
+            if replaced.is_none() { g.order.push_back(key); }
+            let evicted = (g.order.len() > 1024).then(|| g.order.pop_front().and_then(|k| g.map.remove(&k))).flatten();
+            (replaced, evicted)
+        };
+        for old in [replaced, evicted].into_iter().flatten() {
+            release_cached_raw_tex(old);
+        }
+    } else if let Some(e) = cache.lock().unwrap().map.get_mut(&key) {
+        if e.pc_tex == pc_tex as usize {
+            e.hash = 0;
+            e.uav_gen = u64::MAX;
+            e.gpu_uav_gen = 0;
+            e.export_src = export_src;
+            e.watch_token = None;
+            e.clean_hits = 0;
+        }
+    }
+    Some(pc_srv)
+}
+
 /// Decodes a raw 32-byte GCN `SQ_IMG_RSRC` (`T#`) 2D texture descriptor from CE RAM into
 /// a cached PC `ID3D11Texture2D` + `ID3D11ShaderResourceView`, refreshing mip 0 when guest
 /// memory changes (e.g., dynamically rasterized font atlases or streamed UI textures).
@@ -6779,21 +6956,6 @@ unsafe fn get_or_create_raw_gcn_srv(
     inner: *mut c_void,
     words: [u32; 8],
 ) -> *mut c_void {
-    struct CachedRawTex {
-        pc_tex: usize,
-        pc_srv: usize,
-        pc_uav: usize,
-        mip_level: u32,
-        hash: u64,
-        uav_gen: u64,
-        gpu_uav_gen: u64,
-        watch_token: Option<tex_watch::WatchToken>,
-        clean_hits: u32,
-    }
-    struct RawTexCache {
-        map: HashMap<(usize, [u32; 6]), CachedRawTex>,
-        order: VecDeque<(usize, [u32; 6])>,
-    }
     static CACHE: OnceLock<Mutex<RawTexCache>> = OnceLock::new();
 
     let log_drop = |reason: &str, va: usize, w: u32, h: u32, img_type: u32, df: u32, nf: u32, tile: u32, ct: u32| {
@@ -6894,6 +7056,24 @@ unsafe fn get_or_create_raw_gcn_srv(
             order: VecDeque::new(),
         })
     });
+
+    // Fast path: detile/blit BC1-BC5 textures straight from a dirty memexport buffer on the GPU
+    // before `before_cpu_read` stalls for a CPU readback.
+    if ctx_recorder(this).is_none() && !inner.is_null() && packed_422.is_none() {
+        if let Some(plan) = raw_export_bc_tex_plan(tile_mode, compat_tile_mode, dxgi_fmt, width, height, pitch_texels) {
+            if !has_pending_gpu_resident_uav(pc_dev as usize, va, plan.need_bytes)
+                && with_ce_uav_shadow(va, plan.need_bytes, |_| ()).is_none()
+            {
+                if let Some(span) = memexport::find_gpu_span(this, va, plan.need_bytes) {
+                    if let Some(srv) = try_raw_gcn_bc_tex_srv_from_export(
+                        pc_dev, inner, cache, key, span, plan, dxgi_fmt, width, height, eff_endian,
+                    ) {
+                        return srv;
+                    }
+                }
+            }
+        }
+    }
 
     // Bound of the source in any layout: rows and pitch rounded up to a macro tile.
     let src_span = bh.next_multiple_of(32)
@@ -6997,6 +7177,7 @@ unsafe fn get_or_create_raw_gcn_srv(
                                         hash: 0,
                                         uav_gen: 0,
                                         gpu_uav_gen: res_uav.write_gen,
+                                        export_src: (0, 0, 0, 0),
                                         watch_token: None,
                                         clean_hits: 0,
                                     },
@@ -7018,13 +7199,7 @@ unsafe fn get_or_create_raw_gcn_srv(
                             rel(ot as *mut c_void);
                         }
                         if let Some(old) = evicted {
-                            retire_cached_pc_srv(old.pc_srv as *mut c_void);
-                            let rel: unsafe extern "system" fn(*mut c_void) -> u32 =
-                                std::mem::transmute(pc_slot(old.pc_tex as *mut c_void, 2));
-                            if old.pc_uav != 0 {
-                                rel(old.pc_uav as *mut c_void);
-                            }
-                            rel(old.pc_tex as *mut c_void);
+                            release_cached_raw_tex(old);
                         }
                         let write_gen = res_uav.write_gen;
                         res_uav.release();
@@ -7235,6 +7410,7 @@ unsafe fn get_or_create_raw_gcn_srv(
             if changed && ctx_recorder(this).is_none() && !inner.is_null() {
                 entry.hash = hash;
                 entry.uav_gen = cur_uav_gen;
+                entry.export_src = (0, 0, 0, 0);
                 entry.watch_token = None;
                 entry.clean_hits = 0;
                 drop(g);
@@ -7367,6 +7543,7 @@ unsafe fn get_or_create_raw_gcn_srv(
                 hash,
                 uav_gen: cur_uav_gen,
                 gpu_uav_gen: 0,
+                export_src: (0, 0, 0, 0),
                 watch_token: None,
                 clean_hits: 0,
             },
@@ -7379,13 +7556,7 @@ unsafe fn get_or_create_raw_gcn_srv(
         }
     };
     if let Some(old) = evicted {
-        retire_cached_pc_srv(old.pc_srv as *mut c_void);
-        let rel: unsafe extern "system" fn(*mut c_void) -> u32 =
-            std::mem::transmute(pc_slot(old.pc_tex as *mut c_void, 2));
-        if old.pc_uav != 0 {
-            rel(old.pc_uav as *mut c_void);
-        }
-        rel(old.pc_tex as *mut c_void);
+        release_cached_raw_tex(old);
     }
 
     static RAW_TEX_N: AtomicU32 = AtomicU32::new(0);
@@ -8178,12 +8349,20 @@ unsafe fn lazy_readback_gpu_resident_uav(pc_dev: usize, inner: *mut c_void, va: 
 mod gpu_uav_blit {
     use super::*;
     use crate::hle::d3d12x::builtin_shaders::compile_fxc_dynamic;
+    use windows::Win32::Graphics::Direct3D::D3D11_SRV_DIMENSION_BUFFER;
     use windows::Win32::Graphics::Direct3D11::{
-        ID3D11Buffer, ID3D11ComputeShader, ID3D11Device, ID3D11DeviceContext,
-        ID3D11ShaderResourceView, ID3D11UnorderedAccessView, D3D11_BIND_CONSTANT_BUFFER,
-        D3D11_BUFFER_DESC as WinBufDesc, D3D11_CPU_ACCESS_WRITE, D3D11_MAP_WRITE_DISCARD,
-        D3D11_MAPPED_SUBRESOURCE as WinMapped, D3D11_USAGE_DYNAMIC,
+        ID3D11Buffer, ID3D11ComputeShader, ID3D11Device, ID3D11DeviceContext, ID3D11Resource,
+        ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11UnorderedAccessView,
+        D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_UNORDERED_ACCESS,
+        D3D11_BOX, D3D11_BUFFER_DESC as WinBufDesc, D3D11_BUFFER_SRV, D3D11_BUFFER_SRV_0,
+        D3D11_BUFFER_SRV_1, D3D11_CPU_ACCESS_WRITE, D3D11_MAP_WRITE_DISCARD,
+        D3D11_MAPPED_SUBRESOURCE as WinMapped, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED,
+        D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_TEX2D_UAV,
+        D3D11_UAV_DIMENSION_TEXTURE2D, D3D11_UNORDERED_ACCESS_VIEW_DESC,
+        D3D11_UNORDERED_ACCESS_VIEW_DESC_0, D3D11_USAGE_DYNAMIC,
     };
+
+    pub(super) const MAX_BYTES: u32 = 32 << 20;
 
     const COPY_CS: &str = r"
 cbuffer Params : register(b0) { uint width; uint height; uint mode; uint src_pitch; };
@@ -8224,14 +8403,157 @@ void main(uint3 id : SV_DispatchThreadID) {
                              : float4(c2, c1, c0, 1.0);
 }";
 
+    const COPY_BC_CS: &str = r"
+cbuffer Params : register(b0) { uint width; uint height; uint mode; uint src_pitch; };
+StructuredBuffer<uint> src : register(t0);
+#if BC_LOG2_BPE == 3
+RWTexture2D<uint2> dst : register(u0);
+#else
+RWTexture2D<uint4> dst : register(u0);
+#endif
+uint legacy_tiled_2d_elem(uint x, uint y, uint aligned_pitch, uint log2_bpe) {
+    uint macro_off = ((x >> 5u) + (y >> 5u) * (aligned_pitch >> 5u)) << (log2_bpe + 7u);
+    uint micro_off = ((x & 7u) + ((y & 6u) << 2u)) << log2_bpe;
+    uint offset = macro_off + ((micro_off & ~0xfu) << 1u) + (micro_off & 0xfu)
+        + ((y & 8u) << (3u + log2_bpe)) + ((y & 1u) << 4u);
+    uint byte_off = ((offset & ~0x1ffu) << 3u) + ((offset & 0x1c0u) << 2u) + (offset & 0x3fu)
+        + ((y & 16u) << 7u) + (((((y & 8u) >> 2u) + (x >> 3u)) & 3u) << 6u);
+    return byte_off >> log2_bpe;
+}
+uint apply_swap(uint v, uint swap_mode) {
+    if (swap_mode == 1u) return ((v & 0x00ff00ffu) << 8u) | ((v >> 8u) & 0x00ff00ffu);
+    if (swap_mode == 2u) return ((v & 0x000000ffu) << 24u) | ((v & 0x0000ff00u) << 8u) | ((v >> 8u) & 0x0000ff00u) | ((v >> 24u) & 0x000000ffu);
+    if (swap_mode == 3u) return (v << 16u) | (v >> 16u);
+    return v;
+}
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= width || id.y >= height) return;
+    uint elem = ((mode & 4u) != 0u) ? legacy_tiled_2d_elem(id.x, id.y, src_pitch, BC_LOG2_BPE) : (id.y * src_pitch + id.x);
+    uint base = elem * BC_DWORDS;
+    uint src_elems = 0u, src_stride = 0u;
+    src.GetDimensions(src_elems, src_stride);
+    if (base + (BC_DWORDS - 1u) >= src_elems) return;
+    uint sw = (mode >> 3u) & 3u;
+#if BC_LOG2_BPE == 3
+    dst[id.xy] = uint2(apply_swap(src[base], sw), apply_swap(src[base + 1u], sw));
+#else
+    dst[id.xy] = uint4(apply_swap(src[base], sw), apply_swap(src[base + 1u], sw), apply_swap(src[base + 2u], sw), apply_swap(src[base + 3u], sw));
+#endif
+}";
+
     struct Pipeline {
         pc_dev: usize,
-        cs: ID3D11ComputeShader,
+        cs: Option<ID3D11ComputeShader>,
+        cs_bc: [Option<ID3D11ComputeShader>; 2],
         cb: ID3D11Buffer,
-        deferred: ID3D11DeviceContext,
+        deferred: Option<ID3D11DeviceContext>,
+        scratch_cap: u32,
+        scratch_buf: Option<ID3D11Buffer>,
+        scratch_srv: Option<ID3D11ShaderResourceView>,
+        bc_temps: Vec<((u32, u32, u32), ID3D11Texture2D, ID3D11UnorderedAccessView)>,
     }
 
     static PIPE: OnceLock<Mutex<Option<Pipeline>>> = OnceLock::new();
+
+    unsafe fn ensure_base_pipeline(slot: &mut Option<Pipeline>, dev: &ID3D11Device, dev_key: usize) -> bool {
+        if slot.as_ref().is_none_or(|p| p.pc_dev != dev_key) {
+            let cb_desc = WinBufDesc {
+                ByteWidth: 16,
+                Usage: D3D11_USAGE_DYNAMIC,
+                BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+                MiscFlags: 0,
+                StructureByteStride: 0,
+            };
+            let mut cb = None;
+            if dev.CreateBuffer(&cb_desc, None, Some(&mut cb)).is_err() {
+                return false;
+            }
+            let Some(cb) = cb else { return false };
+            *slot = Some(Pipeline {
+                pc_dev: dev_key, cs: None, cs_bc: [None, None], cb, deferred: None,
+                scratch_cap: 0, scratch_buf: None, scratch_srv: None, bc_temps: Vec::new(),
+            });
+        }
+        true
+    }
+
+    unsafe fn ensure_scratch(p: &mut Pipeline, dev: &ID3D11Device, byte_len: u32) -> bool {
+        if p.scratch_cap >= byte_len && p.scratch_buf.is_some() && p.scratch_srv.is_some() {
+            return true;
+        }
+        let needed = byte_len.next_power_of_two().max(0x40000);
+        let desc = WinBufDesc {
+            ByteWidth: needed,
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: D3D11_RESOURCE_MISC_BUFFER_STRUCTURED.0 as u32,
+            StructureByteStride: 4,
+        };
+        let mut buf: Option<ID3D11Buffer> = None;
+        if dev.CreateBuffer(&desc, None, Some(&mut buf)).is_err() { return false; }
+        let Some(buf) = buf else { return false };
+        let srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT(0),
+            ViewDimension: D3D11_SRV_DIMENSION_BUFFER,
+            Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D11_BUFFER_SRV {
+                    Anonymous1: D3D11_BUFFER_SRV_0 { FirstElement: 0 },
+                    Anonymous2: D3D11_BUFFER_SRV_1 { NumElements: needed / 4 },
+                },
+            },
+        };
+        let mut srv: Option<ID3D11ShaderResourceView> = None;
+        if dev.CreateShaderResourceView(&*buf, Some(&srv_desc), Some(&mut srv)).is_err() || srv.is_none() {
+            return false;
+        }
+        p.scratch_cap = needed;
+        p.scratch_buf = Some(buf);
+        p.scratch_srv = srv;
+        true
+    }
+
+    unsafe fn ensure_bc_temp(
+        p: &mut Pipeline,
+        dev: &ID3D11Device,
+        bw: u32,
+        bh: u32,
+        uav_fmt: u32,
+    ) -> Option<(ID3D11Texture2D, ID3D11UnorderedAccessView)> {
+        let key = (bw, bh, uav_fmt);
+        if let Some(pos) = p.bc_temps.iter().position(|e| e.0 == key) {
+            let e = p.bc_temps.remove(pos);
+            let out = (e.1.clone(), e.2.clone());
+            p.bc_temps.push(e);
+            return Some(out);
+        }
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: bw, Height: bh, MipLevels: 1, ArraySize: 1,
+            Format: DXGI_FORMAT(uav_fmt as i32),
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_UNORDERED_ACCESS.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut tex: Option<ID3D11Texture2D> = None;
+        if dev.CreateTexture2D(&desc, None, Some(&mut tex)).is_err() { return None; }
+        let tex = tex?;
+        let uav_desc = D3D11_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT(uav_fmt as i32),
+            ViewDimension: D3D11_UAV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_UAV { MipSlice: 0 } },
+        };
+        let mut uav: Option<ID3D11UnorderedAccessView> = None;
+        if dev.CreateUnorderedAccessView(&*tex, Some(&uav_desc), Some(&mut uav)).is_err() { return None; }
+        let uav = uav?;
+        if p.bc_temps.len() >= 16 { p.bc_temps.remove(0); }
+        let out = (tex.clone(), uav.clone());
+        p.bc_temps.push((key, tex, uav));
+        Some(out)
+    }
 
     pub(super) unsafe fn copy_buf_to_tex(
         pc_dev_raw: *mut c_void,
@@ -8250,55 +8572,135 @@ void main(uint3 id : SV_DispatchThreadID) {
 
         let slot = PIPE.get_or_init(|| Mutex::new(None));
         let mut g = slot.lock().unwrap_or_else(|e| e.into_inner());
-        let dev_key = pc_dev_raw as usize;
-        if g.as_ref().is_none_or(|p| p.pc_dev != dev_key) {
+        if !ensure_base_pipeline(&mut g, dev, pc_dev_raw as usize) { return false; }
+        let p = g.as_mut().unwrap();
+        if p.cs.is_none() {
             let Some(cs_bytes) = compile_fxc_dynamic(COPY_CS, "cs_5_0") else { return false };
             let mut cs = None;
-            if dev.CreateComputeShader(&cs_bytes, None, Some(&mut cs)).is_err() {
-                return false;
-            }
-            let cb_desc = WinBufDesc {
-                ByteWidth: 16,
-                Usage: D3D11_USAGE_DYNAMIC,
-                BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
-                CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
-                MiscFlags: 0,
-                StructureByteStride: 0,
-            };
-            let mut cb = None;
-            if dev.CreateBuffer(&cb_desc, None, Some(&mut cb)).is_err() {
-                return false;
-            }
-            let mut deferred = None;
-            if dev.CreateDeferredContext(0, Some(&mut deferred)).is_err() {
-                return false;
-            }
-            let (Some(cs), Some(cb), Some(deferred)) = (cs, cb, deferred) else { return false };
-            *g = Some(Pipeline { pc_dev: dev_key, cs, cb, deferred });
+            if dev.CreateComputeShader(&cs_bytes, None, Some(&mut cs)).is_err() { return false; }
+            p.cs = cs;
         }
-        let p = g.as_ref().unwrap();
+        if p.deferred.is_none() {
+            let mut deferred = None;
+            if dev.CreateDeferredContext(0, Some(&mut deferred)).is_err() { return false; }
+            p.deferred = deferred;
+        }
+        let (Some(cs), Some(deferred)) = (p.cs.as_ref(), p.deferred.as_ref()) else { return false };
         let mut mapped = WinMapped::default();
-        if p.deferred.Map(&p.cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped)).is_err()
+        if deferred.Map(&p.cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped)).is_err()
             || mapped.pData.is_null()
         {
             return false;
         }
         let params: [u32; 4] = [width, height, mode, src_pitch];
         ptr::copy_nonoverlapping(params.as_ptr().cast::<u8>(), mapped.pData.cast::<u8>(), 16);
-        p.deferred.Unmap(&p.cb, 0);
-        p.deferred.CSSetShader(&p.cs, None);
-        p.deferred.CSSetConstantBuffers(0, Some(&[Some(p.cb.clone())]));
-        p.deferred.CSSetShaderResources(0, Some(&[Some(src_srv.clone())]));
-        p.deferred.CSSetUnorderedAccessViews(0, 1, Some(&Some(dst_uav.clone())), None);
-        p.deferred.Dispatch(width.div_ceil(8), height.div_ceil(8), 1);
-        p.deferred.CSSetShaderResources(0, Some(&[None]));
-        p.deferred.CSSetUnorderedAccessViews(0, 1, Some(&None), None);
+        deferred.Unmap(&p.cb, 0);
+        deferred.CSSetShader(cs, None);
+        deferred.CSSetConstantBuffers(0, Some(&[Some(p.cb.clone())]));
+        deferred.CSSetShaderResources(0, Some(&[Some(src_srv.clone())]));
+        deferred.CSSetUnorderedAccessViews(0, 1, Some(&Some(dst_uav.clone())), None);
+        deferred.Dispatch(width.div_ceil(8), height.div_ceil(8), 1);
+        deferred.CSSetShaderResources(0, Some(&[None]));
+        deferred.CSSetUnorderedAccessViews(0, 1, Some(&None), None);
         let mut list = None;
-        if p.deferred.FinishCommandList(false, Some(&mut list)).is_err() {
-            return false;
-        }
+        if deferred.FinishCommandList(false, Some(&mut list)).is_err() { return false; }
         let Some(list) = list else { return false };
         imm.ExecuteCommandList(&list, true);
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn copy_export_buf_to_bc_tex(
+        pc_dev_raw: *mut c_void,
+        immediate_raw: *mut c_void,
+        src_buf_raw: *mut c_void,
+        src_off: u32,
+        byte_len: u32,
+        dst_bc_tex_raw: *mut c_void,
+        dst_subresource: u32,
+        bw: u32,
+        bh: u32,
+        mode: u32,
+        src_pitch: u32,
+        bc_log2_bpe: u32,
+    ) -> bool {
+        let uav_fmt = match bc_log2_bpe {
+            3 => 17u32, // R32G32_UINT (64 bits/block: BC1/BC4)
+            4 => 3u32,  // R32G32B32A32_UINT (128 bits/block: BC2/BC3/BC5)
+            _ => return false,
+        };
+        if bw == 0 || bh == 0 || bw > 2048 || bh > 2048 || byte_len == 0 || byte_len > MAX_BYTES
+            || ((byte_len | src_off) & 3) != 0 || src_buf_raw.is_null() || dst_bc_tex_raw.is_null()
+            || src_pitch < bw || ((mode & 4) != 0 && (src_pitch & 31) != 0) || (mode & !0x1c) != 0
+        {
+            return false;
+        }
+        let Some(src_end) = src_off.checked_add(byte_len) else { return false };
+        let Some(dev) = ID3D11Device::from_raw_borrowed(&pc_dev_raw) else { return false };
+        let Some(imm) = ID3D11DeviceContext::from_raw_borrowed(&immediate_raw) else { return false };
+        let Some(src_res) = ID3D11Resource::from_raw_borrowed(&src_buf_raw) else { return false };
+        let Some(dst_res) = ID3D11Resource::from_raw_borrowed(&dst_bc_tex_raw) else { return false };
+        // The GPU skips copies and dispatches while a predicate says so.
+        let mut predicate = None;
+        imm.GetPredication(Some(&mut predicate), None);
+        if predicate.is_some() { return false; }
+        let slot = PIPE.get_or_init(|| Mutex::new(None));
+        let mut g = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if !ensure_base_pipeline(&mut g, dev, pc_dev_raw as usize) { return false; }
+        let p = g.as_mut().unwrap();
+        let idx = (bc_log2_bpe - 3) as usize;
+        if p.cs_bc[idx].is_none() {
+            let dwords = 1u32 << (bc_log2_bpe - 2);
+            let src = format!("#define BC_LOG2_BPE {bc_log2_bpe}\n#define BC_DWORDS {dwords}\n{COPY_BC_CS}");
+            let Some(bytes) = compile_fxc_dynamic(&src, "cs_5_0") else { return false };
+            let mut cs = None;
+            if dev.CreateComputeShader(&bytes, None, Some(&mut cs)).is_err() { return false; }
+            p.cs_bc[idx] = cs;
+        }
+        let Some(cs) = p.cs_bc[idx].clone() else { return false };
+        if !ensure_scratch(p, dev, byte_len) { return false; }
+        let Some((temp_tex, dst_uav)) = ensure_bc_temp(p, dev, bw, bh, uav_fmt) else { return false };
+        let (Some(scratch_buf), Some(scratch_srv)) = (p.scratch_buf.as_ref(), p.scratch_srv.as_ref()) else {
+            return false;
+        };
+        let src_area = D3D11_BOX { left: src_off, top: 0, front: 0, right: src_end, bottom: 1, back: 1 };
+        imm.CopySubresourceRegion(&**scratch_buf, 0, 0, 0, 0, src_res, 0, Some(&src_area));
+
+        let mut mapped = WinMapped::default();
+        if imm.Map(&p.cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped)).is_err() { return false; }
+        if mapped.pData.is_null() {
+            imm.Unmap(&p.cb, 0);
+            return false;
+        }
+        let params: [u32; 4] = [bw, bh, mode, src_pitch];
+        ptr::copy_nonoverlapping(params.as_ptr().cast::<u8>(), mapped.pData.cast::<u8>(), 16);
+        imm.Unmap(&p.cb, 0);
+
+        let mut saved_cs: Option<ID3D11ComputeShader> = None;
+        imm.CSGetShader(&mut saved_cs, None, None);
+        let mut saved_cb: [Option<ID3D11Buffer>; 1] = [None];
+        imm.CSGetConstantBuffers(0, Some(&mut saved_cb));
+        let mut saved_srv: [Option<ID3D11ShaderResourceView>; 1] = [None];
+        imm.CSGetShaderResources(0, Some(&mut saved_srv));
+        let mut saved_uav: [Option<ID3D11UnorderedAccessView>; 1] = [None];
+        imm.CSGetUnorderedAccessViews(0, Some(&mut saved_uav));
+
+        imm.CSSetShader(&cs, None);
+        imm.CSSetConstantBuffers(0, Some(&[Some(p.cb.clone())]));
+        imm.CSSetShaderResources(0, Some(&[Some(scratch_srv.clone())]));
+        imm.CSSetUnorderedAccessViews(0, 1, Some(&Some(dst_uav)), None);
+        imm.Dispatch(bw.div_ceil(8), bh.div_ceil(8), 1);
+
+        let keep_count: u32 = u32::MAX;
+        imm.CSSetShaderResources(0, Some(&[None]));
+        imm.CSSetUnorderedAccessViews(0, 1, Some(&None), None);
+        imm.CSSetShader(saved_cs.as_ref(), None);
+        imm.CSSetConstantBuffers(0, Some(&saved_cb));
+        imm.CSSetShaderResources(0, Some(&saved_srv));
+        imm.CSSetUnorderedAccessViews(0, 1, Some(saved_uav.as_ptr()), Some(&keep_count));
+
+        let box_blocks = D3D11_BOX { left: 0, top: 0, front: 0, right: bw, bottom: bh, back: 1 };
+        imm.CopySubresourceRegion(dst_res, dst_subresource, 0, 0, 0, &*temp_tex, 0, Some(&box_blocks));
         true
     }
 }
@@ -19626,5 +20028,147 @@ mod tests {
             0
         );
         assert!(writes.is_empty());
+    }
+
+    #[test]
+    fn raw_export_bc_tex_plan_covers_bc1_to_bc5_and_refuses_unsupported() {
+        for fmt in [71u32, 72, 80, 81] {
+            let p = raw_export_bc_tex_plan(8, 4, fmt, 64, 64, 64).unwrap();
+            assert_eq!((p.bc_log2_bpe, p.copy_mode, p.bw, p.bh, p.src_pitch, p.need_bytes), (3, 4, 16, 16, 32, 32 * 32 * 8));
+            let p0 = raw_export_bc_tex_plan(0, 0, fmt, 66, 66, 0).unwrap();
+            assert_eq!((p0.copy_mode, p0.bw, p0.bh, p0.src_pitch, p0.need_bytes), (0, 17, 17, 17, 17 * 17 * 8));
+            let p2 = raw_export_bc_tex_plan(8, 2, fmt, 100, 68, 128).unwrap();
+            assert_eq!((p2.copy_mode, p2.bw, p2.bh, p2.src_pitch, p2.need_bytes), (0, 25, 17, 32, (16 * 32 + 25) * 8));
+        }
+        for fmt in [74u32, 75, 77, 78, 83, 84] {
+            let p = raw_export_bc_tex_plan(8, 4, fmt, 95, 96, 128).unwrap();
+            assert_eq!((p.bc_log2_bpe, p.copy_mode, p.bw, p.bh, p.src_pitch, p.need_bytes), (4, 4, 24, 24, 32, 32 * 32 * 16));
+            let pl = raw_export_bc_tex_plan(0, 2, fmt, 95, 96, 64).unwrap();
+            assert_eq!((pl.copy_mode, pl.src_pitch, pl.need_bytes), (0, 24, 24 * 24 * 16));
+        }
+        for bad in [0u32, 28, 29, 41, 42, 61, 87, 88] {
+            assert_eq!(raw_export_bc_tex_plan(8, 4, bad, 64, 64, 64), None);
+        }
+        for (tm, ct, w, h) in [(8, 4, 0, 64), (8, 4, 64, 0), (8, 4, 8193, 64), (8, 4, 64, 8193), (10, 4, 64, 64), (8, 3, 64, 64), (8, 5, 64, 64)] {
+            assert_eq!(raw_export_bc_tex_plan(tm, ct, 71, w, h, 64), None);
+        }
+    }
+
+    #[test]
+    fn gpu_export_bc_blit_matches_cpu_for_all_formats_tiled_linear_mips_and_refusals() {
+        use windows::Win32::Graphics::Direct3D11::{
+            ID3D11Buffer, ID3D11Texture2D, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_QUERY_DESC, D3D11_QUERY_OCCLUSION_PREDICATE,
+        };
+        const NAME: &str = "gpu_export_bc_blit_matches_cpu_for_all_formats_tiled_linear_mips_and_refusals";
+
+        let (mut dev, mut ctx) = (None, None);
+        if unsafe { D3D11CreateDevice(None, D3D_DRIVER_TYPE_WARP, Default::default(), D3D11_CREATE_DEVICE_FLAG(0), None, D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx)) }.is_err() {
+            println!("SKIPPED {NAME}: no D3D11 WARP device");
+            return;
+        }
+        if crate::hle::d3d12x::builtin_shaders::compile_fxc_dynamic("[numthreads(1,1,1)] void main(){}", "cs_5_0").is_none() {
+            println!("SKIPPED {NAME}: FXC unavailable");
+            return;
+        }
+        let (dev, ctx) = (dev.unwrap(), ctx.unwrap());
+        let (pc_dev, imm) = (dev.as_raw(), ctx.as_raw());
+        let cases = [
+            // (label, compat, dxgi_fmt, width, height, pitch_texels, swap, src_off, exp_mip)
+            ("bc1_unorm_tiled_64_sw0", 4u32, 71u32, 64u32, 64u32, 64u32, 0u32, 0u32, 0u32),
+            ("bc1_srgb_tiled_64_sw1", 4, 72, 64, 64, 64, 1, 0, 0),
+            ("bc4_unorm_tiled_64_sw2", 4, 80, 64, 64, 64, 2, 0, 0),
+            ("bc4_snorm_tiled_64_sw3", 4, 81, 64, 64, 64, 3, 0, 0),
+            ("bc2_unorm_tiled_64_sw0", 4, 74, 64, 64, 64, 0, 0, 0),
+            ("bc2_srgb_tiled_64_sw1", 4, 75, 64, 64, 64, 1, 0, 0),
+            ("bc3_unorm_tiled_64_sw2", 4, 77, 64, 64, 64, 2, 0, 0),
+            ("bc3_srgb_tiled_64_sw3", 4, 78, 64, 64, 64, 3, 0, 0),
+            ("bc5_unorm_tiled_64_sw2", 4, 83, 64, 64, 64, 2, 0, 0),
+            ("bc5_snorm_tiled_64_sw1", 4, 84, 64, 64, 64, 1, 0, 0),
+            ("bc1_macro_260x132_p384_sw2", 4, 71, 260, 132, 384, 2, 0, 0),
+            ("bc3_macro_260x132_p384_sw1", 4, 77, 260, 132, 384, 1, 0, 0),
+            ("bc1_lin_pad_off256_sw2", 2, 71, 100, 68, 128, 2, 256, 0),
+            ("bc3_lin_pad_off256_sw0", 2, 77, 100, 68, 128, 0, 256, 0),
+            ("bc1_mip1_66x66_tiled_sw2", 4, 71, 66, 66, 66, 2, 0, 1),
+            ("bc3_mip2_95x96_tiled_sw0", 4, 77, 95, 96, 128, 0, 0, 2),
+        ];
+        unsafe {
+            for (label, compat, dxgi_fmt, width, height, pitch_texels, swap, src_off, exp_mip) in cases {
+                let plan = raw_export_bc_tex_plan(8, compat, dxgi_fmt, width, height, pitch_texels).unwrap();
+                let (bpe, bw, bh) = (1usize << plan.bc_log2_bpe, plan.bw as usize, plan.bh as usize);
+                let (dst_row_pitch, src_pitch_bytes) = (bw * bpe, plan.src_pitch as usize * bpe);
+                let payload: Vec<u8> = (0..plan.need_bytes)
+                    .map(|i| ((i.wrapping_mul(37)) ^ (i >> 5) ^ (dxgi_fmt as usize) ^ 0x5A) as u8)
+                    .collect();
+                let mut cpu = if compat == 4 {
+                    detile_legacy_2d_mip0(&payload, bw, bh, plan.src_pitch as usize, plan.bc_log2_bpe)
+                } else {
+                    let mut out = vec![0u8; bh * dst_row_pitch];
+                    for r in 0..bh {
+                        out[r * dst_row_pitch..(r + 1) * dst_row_pitch]
+                            .copy_from_slice(&payload[r * src_pitch_bytes..r * src_pitch_bytes + dst_row_pitch]);
+                    }
+                    out
+                };
+                if swap != 0 { apply_gcn_endian_swap(&mut cpu, swap); }
+                let mut full_src = vec![0xCCu8; src_off as usize];
+                full_src.extend_from_slice(&payload);
+                let buf_desc = D3D11_BUFFER_DESC { ByteWidth: full_src.len() as u32, Usage: D3D11_USAGE_DEFAULT, BindFlags: 0x08, CPUAccessFlags: 0, MiscFlags: 0, StructureByteStride: 0 };
+                let init = D3D11_SUBRESOURCE_DATA { pSysMem: full_src.as_ptr().cast(), SysMemPitch: 0, SysMemSlicePitch: 0 };
+                let mut src_buf: Option<ID3D11Buffer> = None;
+                dev.CreateBuffer(&buf_desc, Some(&init), Some(&mut src_buf)).expect(label);
+                let src_buf = src_buf.unwrap();
+
+                let (alloc_w, alloc_h, mip_levels, target_mip) = pc_bc_texture_alloc_layout(width, height, 4);
+                assert_eq!(target_mip, exp_mip, "{label}: target_mip");
+                let tex_desc = D3D11_TEXTURE2D_DESC {
+                    Width: alloc_w, Height: alloc_h, MipLevels: mip_levels, ArraySize: 1,
+                    Format: DXGI_FORMAT(dxgi_fmt as i32), SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Usage: D3D11_USAGE_DEFAULT, BindFlags: 0x08, CPUAccessFlags: 0, MiscFlags: 0,
+                };
+                let stg_desc = D3D11_TEXTURE2D_DESC { Usage: D3D11_USAGE_STAGING, BindFlags: 0, CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32, ..tex_desc };
+                let (mut dst_tex, mut stg_tex): (Option<ID3D11Texture2D>, Option<ID3D11Texture2D>) = (None, None);
+                dev.CreateTexture2D(&tex_desc, None, Some(&mut dst_tex)).expect(label);
+                dev.CreateTexture2D(&stg_desc, None, Some(&mut stg_tex)).expect(label);
+                let (dst_tex, stg_tex) = (dst_tex.unwrap(), stg_tex.unwrap());
+                let (src_raw, dst_raw, len) = (src_buf.as_raw(), dst_tex.as_raw(), payload.len() as u32);
+                assert!(gpu_uav_blit::copy_export_buf_to_bc_tex(
+                    pc_dev, imm, src_raw, src_off, len, dst_raw, target_mip,
+                    plan.bw, plan.bh, plan.copy_mode | (swap << 3), plan.src_pitch, plan.bc_log2_bpe,
+                ), "{label}: copy_export_buf_to_bc_tex failed");
+                ctx.CopySubresourceRegion(&*stg_tex, target_mip, 0, 0, 0, &*dst_tex, target_mip, None);
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                ctx.Map(&*stg_tex, target_mip, D3D11_MAP_READ, 0, Some(&mut mapped)).expect(label);
+                for row in 0..bh {
+                    let got = std::slice::from_raw_parts((mapped.pData as *const u8).add(row * mapped.RowPitch as usize), dst_row_pitch);
+                    assert_eq!(got, &cpu[row * dst_row_pitch..(row + 1) * dst_row_pitch], "{label}: row {row}");
+                }
+                ctx.Unmap(&*stg_tex, target_mip);
+                if label == "bc1_unorm_tiled_64_sw0" {
+                    let bad: [( *mut c_void, u32, u32, *mut c_void, u32, u32, u32, u32, u32 ); 15] = [
+                        (src_raw, 0, len, dst_raw, 16, 16, 4, 32, 2), (src_raw, 0, len, dst_raw, 16, 16, 4, 32, 5),
+                        (src_raw, 0, len, dst_raw, 0, 16, 4, 32, 3),  (src_raw, 0, len, dst_raw, 16, 0, 4, 32, 3),
+                        (src_raw, 0, len, dst_raw, 2049, 16, 4, 2080, 3), (src_raw, 0, 0, dst_raw, 16, 16, 4, 32, 3),
+                        (src_raw, 0, 6, dst_raw, 16, 16, 4, 32, 3),   (src_raw, 2, len, dst_raw, 16, 16, 4, 32, 3),
+                        (src_raw, u32::MAX - 3, len, dst_raw, 16, 16, 4, 32, 3), (src_raw, 0, len, dst_raw, 16, 16, 0, 8, 3),
+                        (src_raw, 0, len, dst_raw, 16, 16, 4, 30, 3), (src_raw, 0, len, dst_raw, 16, 16, 0x20, 32, 3),
+                        (src_raw, 0, len, dst_raw, 16, 16, 0x01, 32, 3), (ptr::null_mut(), 0, len, dst_raw, 16, 16, 4, 32, 3),
+                        (src_raw, 0, len, ptr::null_mut(), 16, 16, 4, 32, 3),
+                    ];
+                    for (sb, off, bl, db, x, y, m, p, l2) in bad {
+                        assert!(!gpu_uav_blit::copy_export_buf_to_bc_tex(pc_dev, imm, sb, off, bl, db, 0, x, y, m, p, l2));
+                    }
+                    // A predicate may skip the copy, so it has to be refused although it is valid.
+                    let mut predicate = None;
+                    let desc = D3D11_QUERY_DESC { Query: D3D11_QUERY_OCCLUSION_PREDICATE, MiscFlags: 0 };
+                    dev.CreatePredicate(&desc, Some(&mut predicate)).expect(label);
+                    ctx.SetPredication(predicate.as_ref(), false);
+                    assert!(!gpu_uav_blit::copy_export_buf_to_bc_tex(
+                        pc_dev, imm, src_raw, src_off, len, dst_raw, target_mip,
+                        plan.bw, plan.bh, plan.copy_mode, plan.src_pitch, plan.bc_log2_bpe,
+                    ));
+                    ctx.SetPredication(None, false);
+                }
+            }
+        }
     }
 }
