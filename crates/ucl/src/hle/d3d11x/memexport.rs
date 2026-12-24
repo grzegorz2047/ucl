@@ -15,6 +15,9 @@
 use super::constant_ring::vertex_registers;
 use super::*;
 use crate::hle::kernelx::process::enter_no_suspend;
+use windows::Win32::Graphics::Direct3D11::{
+    ID3D11Device5, ID3D11DeviceContext4, ID3D11Fence, D3D11_FENCE_FLAG_NONE,
+};
 
 const BYTE_SLOT: u32 = 56;
 /// The console view at this slot swaps the bytes of each dword.
@@ -40,8 +43,30 @@ static WRITE_GEN: AtomicU64 = AtomicU64::new(1);
 /// A copy of a range on its way to guest memory.
 struct Readback {
     buf: RetainedPc,
+    /// Fence value that says when the GPU has finished the copy. 0: only `Map` can tell.
+    fence: u64,
     /// `range_gen` of the first draw after the copy, 0 if there is none.
     next_gen: u64,
+}
+
+/// Tells which copies the GPU has finished without a call of `Map` for each of them.
+struct Fence { ctx: ID3D11DeviceContext4, fence: ID3D11Fence, last: u64 }
+
+impl Fence {
+    /// `None` on a system without `ID3D11Fence`.
+    unsafe fn new(dev: *mut c_void, inner: *mut c_void) -> Option<Fence> {
+        let dev: ID3D11Device5 = ID3D11Device::from_raw_borrowed(&dev)?.cast().ok()?;
+        let ctx: ID3D11DeviceContext4 = ID3D11DeviceContext::from_raw_borrowed(&inner)?.cast().ok()?;
+        let mut fence: Option<ID3D11Fence> = None;
+        dev.CreateFence(0, D3D11_FENCE_FLAG_NONE, &mut fence).ok()?;
+        Some(Fence { ctx, fence: fence?, last: 0 })
+    }
+
+    unsafe fn signal(&mut self) -> Option<u64> {
+        self.ctx.Signal(&self.fence, self.last + 1).ok()?;
+        self.last += 1;
+        Some(self.last)
+    }
 }
 
 /// One exported range. `data` is what guest memory and the host view held last, in guest order.
@@ -81,6 +106,8 @@ struct Inner {
     clock: u64,
     /// Counts what this context has published so a late older update is ignored.
     meta_seq: u64,
+    fence: Option<Fence>,
+    fence_tried: bool,
 }
 
 // SAFETY: Access to `Inner` (including its raw PC context pointer) is serialized by
@@ -96,6 +123,17 @@ impl Inner {
             byte: none(), dword: none(), ranges: Vec::new(),
             dirty: 0, dirty_draws: 0, dirty_fence: 0, flush_requested: false, clock: 0,
             meta_seq: 0,
+            fence: None, fence_tried: false,
+        }
+    }
+
+    /// Gives the new copies the fence value that follows them.
+    unsafe fn signal(&mut self) {
+        let Some(value) = self.fence.as_mut().and_then(|f| f.signal()) else { return };
+        for r in &mut self.ranges {
+            for c in &mut r.copies {
+                if c.fence == 0 { c.fence = value; }
+            }
         }
     }
 
@@ -264,6 +302,7 @@ impl State {
         }
         g.detached = true;
         g.inner = ptr::null_mut();
+        g.fence = None;
         g.ranges.clear();
         g.settled();
     }
@@ -381,9 +420,11 @@ unsafe fn flush_dirty_inner(
     if !g.ranges.iter().any(wanted) { return; }
     // Copy every dirty range before the first `Map` so one GPU wait covers all of them.
     if !drop_only {
+        let mut others = false;
         for r in g.ranges.iter_mut().filter(|r| r.dirty && host_ok(r)) {
-            r.fetch(inner);
+            others |= r.fetch(inner) && !wanted(r);
         }
+        if others { g.signal(); }
     }
     for r in g.ranges.iter_mut() {
         if !wanted(r) { continue; }
@@ -403,6 +444,8 @@ unsafe fn flush_dirty_inner(
 unsafe fn land_ready(g: &mut Inner) {
     if g.inner.is_null() || g.dirty == 0 { return; }
     let inner = g.inner;
+    // `u64::MAX` after the loss of the device. `Map` fails then, and nothing waits any longer.
+    let done = g.fence.as_ref().map_or(0, |f| f.fence.GetCompletedValue());
     for r in g.ranges.iter_mut().filter(|r| r.dirty) {
         let host_now = Some(overwritten_epoch(r.dword));
         if r.host != host_now {
@@ -412,6 +455,7 @@ unsafe fn land_ready(g: &mut Inner) {
             continue;
         }
         while let Some(c) = r.copies.front() {
+            if c.fence > done { break; }
             let staging = c.buf.as_ptr();
             if !r.land(inner, staging, D3D11_MAP_FLAG_DO_NOT_WAIT) { break; }
             let Some(c) = r.copies.pop_front() else { break };
@@ -430,15 +474,21 @@ unsafe fn land_ready(g: &mut Inner) {
 
 /// Starts to read back all dirty ranges. False if there is no staging buffer for one of them.
 unsafe fn fetch_dirty(g: &mut Inner, v2: &D3D11ContextXV2Obj) -> bool {
+    if !g.fence_tried {
+        g.fence_tried = true;
+        g.fence = Fence::new(unwrap_pc_device(v2.dev_wrapper), g.inner);
+    }
     let inner = g.inner;
+    let mut copied = false;
     for r in g.ranges.iter_mut().filter(|r| r.dirty && !r.fetched()) {
         if r.host != Some(overwritten_epoch(r.dword)) { continue; }
         if r.idle.is_empty() && r.copies.len() < MAX_COPIES {
             let Some(staging) = new_staging(v2, r.data.len()) else { return false };
             r.idle.push(staging);
         }
-        r.fetch(inner);
+        copied |= r.fetch(inner);
     }
+    if copied { g.signal(); }
     true
 }
 
@@ -844,16 +894,17 @@ impl Range {
     /// True if the newest copy holds the result of the last draw.
     fn fetched(&self) -> bool { self.copies.back().is_some_and(|c| c.next_gen == 0) }
 
-    /// Starts to read back what the host view holds now, unless that is on its way already.
-    unsafe fn fetch(&mut self, inner: *mut c_void) {
-        if self.fetched() { return; }
+    /// Starts to read back what the host view holds now. False if that is on its way already.
+    unsafe fn fetch(&mut self, inner: *mut c_void) -> bool {
+        if self.fetched() { return false; }
         let idle = self.idle.pop().or_else(|| self.copies.pop_back().map(|c| c.buf));
-        let Some(staging) = idle else { return };
+        let Some(staging) = idle else { return false };
         let copy: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32, u32, u32, *mut c_void, u32, *const D3D11BoxRaw) =
             std::mem::transmute(pc_slot(inner, 46));
         let area = D3D11BoxRaw { left: self.lo as u32, top: 0, front: 0, right: (self.lo + self.data.len()) as u32, bottom: 1, back: 1 };
         copy(inner, staging.as_ptr(), 0, 0, 0, 0, self.buf.as_ptr(), 0, &area);
-        self.copies.push_back(Readback { buf: staging, next_gen: 0 });
+        self.copies.push_back(Readback { buf: staging, fence: 0, next_gen: 0 });
+        true
     }
 
     fn discard(&mut self) {
@@ -3145,14 +3196,16 @@ mod tests {
         assert!(!overlaps_dirty(base_b, 64));
     }
 
-    /// Device and context in one object, as their slots don't collide.
+    /// Device, context and fence in one object, as their slots don't collide.
     #[repr(C)]
     struct MockGpu {
         vtbl: *const usize,
         /// What the draws so far have written.
         out: [u8; 8],
         ops: Vec<u8>,
+        fenced: bool,
         busy: bool,
+        done: u64,
     }
 
     #[repr(C)]
@@ -3163,6 +3216,11 @@ mod tests {
     }
 
     fn gpu_vtbl() -> &'static [usize; 160] {
+        unsafe extern "system" fn query(g: *mut c_void, _: *const c_void, out: *mut *mut c_void) -> HRESULT {
+            if !(*(g as *mut MockGpu)).fenced { return E_NOINTERFACE; }
+            *out = g;
+            S_OK
+        }
         unsafe extern "system" fn refs(_: *mut c_void) -> u32 { 1 }
         unsafe extern "system" fn create_buffer(
             _: *mut c_void, _: *const D3D11_BUFFER_DESC, _: *const c_void, out: *mut *mut c_void,
@@ -3170,6 +3228,7 @@ mod tests {
             *out = mock_staging();
             S_OK
         }
+        unsafe extern "system" fn completed(g: *mut c_void) -> u64 { (*(g as *mut MockGpu)).done }
         unsafe extern "system" fn map(
             g: *mut c_void, staging: *mut c_void, _: u32, _: u32, flags: u32, out: *mut D3D11MappedSubresourceRaw,
         ) -> HRESULT {
@@ -3191,15 +3250,29 @@ mod tests {
             g.ops.push(b'C');
             (*(staging as *mut MockStaging)).bytes = g.out;
         }
+        unsafe extern "system" fn create_fence(
+            g: *mut c_void, _: u64, _: i32, _: *const c_void, out: *mut *mut c_void,
+        ) -> HRESULT {
+            *out = g;
+            S_OK
+        }
+        unsafe extern "system" fn signal(g: *mut c_void, _: *mut c_void, _: u64) -> HRESULT {
+            (*(g as *mut MockGpu)).ops.push(b'S');
+            S_OK
+        }
         static V: OnceLock<[usize; 160]> = OnceLock::new();
         V.get_or_init(|| {
             let mut v = [0usize; 160];
+            v[0] = query as usize;
             v[1] = refs as usize;
             v[2] = refs as usize;
             v[3] = create_buffer as usize;
+            v[8] = completed as usize;
             v[14] = map as usize;
             v[15] = unmap as usize;
             v[46] = copy as usize;
+            v[68] = create_fence as usize;
+            v[147] = signal as usize;
             v
         })
     }
@@ -3212,10 +3285,10 @@ mod tests {
     }
 
     impl Rig {
-        unsafe fn new() -> Rig {
+        unsafe fn new(fenced: bool) -> Rig {
             set_multithread_protected(true);
             let mut gpu = Box::new(MockGpu {
-                vtbl: gpu_vtbl().as_ptr(), out: [0; 8], ops: Vec::new(), busy: false,
+                vtbl: gpu_vtbl().as_ptr(), out: [0; 8], ops: Vec::new(), fenced, busy: false, done: 0,
             });
             let mut dev = Box::new(D3D11DeviceXObj {
                 vtbl: ptr::null(),
@@ -3255,10 +3328,48 @@ mod tests {
     }
 
     #[test]
-    fn map_tells_when_a_copy_is_ready() {
+    fn a_flush_starts_the_copies_and_the_fence_tells_when_they_are_ready() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
-            let mut rig = Rig::new();
+            let mut rig = Rig::new(true);
+            rig.draw(5);
+            flushed(rig.this());
+            assert_eq!((rig.title(), &rig.gpu.ops[..]), (0, &b"CS"[..]));
+            // The fence says that the GPU is not ready, so nobody asks `Map`.
+            flushed(rig.this());
+            assert_eq!((rig.title(), &rig.gpu.ops[..]), (0, &b"CS"[..]));
+            rig.gpu.done = 1;
+            flushed(rig.this());
+            assert_eq!((rig.title(), &rig.gpu.ops[..]), (5, &b"CSM"[..]));
+            detach(rig.this());
+        }
+    }
+
+    #[test]
+    fn new_draws_do_not_starve_the_oldest_copy() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let mut rig = Rig::new(true);
+            for n in 1..=6 {
+                rig.draw(n);
+                flushed(rig.this());
+            }
+            assert_eq!(rig.copies(), MAX_COPIES);
+            rig.gpu.done = 1;
+            flushed(rig.this());
+            assert_eq!(rig.title(), 1);
+            rig.gpu.done = 6;
+            flushed(rig.this());
+            assert_eq!(rig.title(), 6);
+            detach(rig.this());
+        }
+    }
+
+    #[test]
+    fn map_tells_when_a_copy_is_ready_without_a_fence() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let mut rig = Rig::new(false);
             rig.gpu.busy = true;
             rig.draw(5);
             flushed(rig.this());
@@ -3275,7 +3386,7 @@ mod tests {
     fn a_dword_the_title_changed_does_not_cost_later_results() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
-            let mut rig = Rig::new();
+            let mut rig = Rig::new(false);
             rig.gpu.busy = true;
             rig.draw(1);
             flushed(rig.this());
@@ -3295,8 +3406,7 @@ mod tests {
     fn flushed_exports_land_before_the_context_goes() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
-            let mut rig = Rig::new();
-            rig.gpu.busy = true;
+            let mut rig = Rig::new(true);
             rig.draw(5);
             flushed(rig.this());
             assert_eq!(ptr::read_volatile(&*rig.guest), [0; 8]);
