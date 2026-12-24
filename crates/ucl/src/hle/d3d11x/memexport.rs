@@ -21,7 +21,6 @@ const MAX_RANGE: usize = 32 << 20;
 /// Bytes of all remembered ranges together.
 const BUDGET: usize = 64 << 20;
 
-
 struct Target { va: usize, len: usize, buf: RetainedPc }
 
 /// One exported range. `data` is what guest memory and the host view held last, in guest order.
@@ -52,6 +51,9 @@ struct Inner {
     dword: Target,
     ranges: Vec<Range>,
     dirty: usize,
+    dirty_draws: u32,
+    dirty_fence: u64,
+    flush_requested: bool,
     clock: u64,
 }
 
@@ -65,7 +67,8 @@ impl Inner {
         let none = || Target { va: 0, len: 0, buf: RetainedPc(ptr::null_mut()) };
         Inner {
             ctx, inner, owner_tid: 0, detached: false, shader: false, shader_id: 0,
-            byte: none(), dword: none(), ranges: Vec::new(), dirty: 0, clock: 0,
+            byte: none(), dword: none(), ranges: Vec::new(),
+            dirty: 0, dirty_draws: 0, dirty_fence: 0, flush_requested: false, clock: 0,
         }
     }
 }
@@ -111,10 +114,44 @@ fn cur_tid() -> u32 {
     unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }
 }
 
+fn can_touch_inner(owner_tid: u32, tid: u32) -> bool {
+    MT_PROTECTED.load(Ordering::Acquire) || owner_tid == 0 || owner_tid == tid
+}
+
 fn unregister_arc(arc: &Arc<Mutex<Inner>>) {
     let mut reg = DIRTY.lock().unwrap_or_else(|e| e.into_inner());
     reg.retain(|e| !Arc::ptr_eq(&e.state, arc));
     DIRTY_COUNT.store(reg.len(), Ordering::Release);
+}
+
+fn sync_dirty_entry(
+    arc: &Arc<Mutex<Inner>>, meta: (usize, u32, u64, bool, bool),
+) {
+    let (ctx, owner_tid, earliest_fence, has_dirty, detached) = meta;
+    let mut reg = DIRTY.lock().unwrap_or_else(|e| e.into_inner());
+    if !has_dirty || detached {
+        reg.retain(|e| !Arc::ptr_eq(&e.state, arc));
+    } else if let Some(entry) = reg.iter_mut().find(|e| Arc::ptr_eq(&e.state, arc)) {
+        entry.ctx = ctx;
+        entry.owner_tid = owner_tid;
+        entry.earliest_fence = earliest_fence;
+    } else {
+        reg.push(DirtyEntry { ctx, owner_tid, earliest_fence, state: Arc::clone(arc) });
+    }
+    DIRTY_COUNT.store(reg.len(), Ordering::Release);
+}
+
+fn snapshot_dirty(filter_fence: Option<u64>) -> Vec<Arc<Mutex<Inner>>> {
+    if DIRTY_COUNT.load(Ordering::Acquire) == 0 { return Vec::new(); }
+    let reg = DIRTY.lock().unwrap_or_else(|e| e.into_inner());
+    reg.iter()
+        .filter(|e| filter_fence.is_none_or(|f| e.earliest_fence != 0 && e.earliest_fence <= f))
+        .map(|e| Arc::clone(&e.state))
+        .collect()
+}
+
+fn entry_meta(g: &Inner) -> (usize, u32, u64, bool, bool) {
+    (g.ctx, g.owner_tid, g.dirty_fence, g.dirty != 0, g.detached)
 }
 
 impl State {
@@ -149,6 +186,9 @@ impl State {
         g.inner = ptr::null_mut();
         g.ranges.clear();
         g.dirty = 0;
+        g.dirty_draws = 0;
+        g.dirty_fence = 0;
+        g.flush_requested = false;
     }
 }
 
@@ -243,19 +283,64 @@ pub(super) unsafe fn declared_raw(bc: *const c_void, len: usize) -> bool {
     !bc.is_null() && len >= 32 && declared(std::slice::from_raw_parts(bc.cast(), len))
 }
 
+unsafe fn flush_dirty_inner(
+    g: &mut Inner, range: Option<(usize, usize)>, buf_filter: Option<*mut c_void>, drop_only: bool,
+) {
+    if g.inner.is_null() {
+        g.ranges.clear();
+        g.dirty = 0;
+        g.dirty_draws = 0;
+        g.dirty_fence = 0;
+        g.flush_requested = false;
+        return;
+    }
+    let host_now = Some(OVERWRITTEN.load(Ordering::Acquire));
+    let inner = g.inner;
+    let wanted = |r: &Range| {
+        r.dirty
+            && buf_filter.is_none_or(|buf| r.buf.as_ptr() == buf)
+            && range.is_none_or(|(lo, hi)| {
+                r.va.iter().any(|&v| v != 0 && v < hi && lo < v.saturating_add(r.data.len()))
+            })
+    };
+    if !g.ranges.iter().any(wanted) { return; }
+    // Copy every dirty range before the first `Map` so one GPU wait covers all of them.
+    if !drop_only {
+        for r in g.ranges.iter_mut().filter(|r| r.dirty && r.host == host_now) {
+            r.fetch(inner);
+        }
+    }
+    for r in g.ranges.iter_mut() {
+        if !wanted(r) { continue; }
+        r.dirty = false;
+        if !drop_only && r.host == host_now { r.take(inner); } else { r.host = None; }
+    }
+    g.dirty = g.ranges.iter().filter(|r| r.dirty).count();
+    if g.dirty == 0 {
+        g.dirty_draws = 0;
+        g.dirty_fence = 0;
+        g.flush_requested = false;
+    }
+}
+
 /// Follows the vertex shader of an ABI v2 context.
 pub(super) unsafe fn shader(this: *mut c_void, shd: *mut c_void) {
     let Some(arc) = state_arc(this, true) else { return };
     let tid = cur_tid();
     let _no_suspend = enter_no_suspend();
-    let mut g = arc.lock().unwrap_or_else(|e| e.into_inner());
-    if g.detached {
-        return;
-    }
-    g.owner_tid = tid;
-    g.shader = child_kind_of(shd) == Some(ChildKind::State)
-        && (*(shd as *const D3D11ChildObj)).mem_export != 0;
-    g.shader_id = shd as usize;
+    let meta = {
+        let mut g = arc.lock().unwrap_or_else(|e| e.into_inner());
+        if g.detached { return; }
+        g.owner_tid = tid;
+        if g.flush_requested && g.dirty != 0 {
+            flush_dirty_inner(&mut g, None, None, false);
+        }
+        g.shader = child_kind_of(shd) == Some(ChildKind::State)
+            && (*(shd as *const D3D11ChildObj)).mem_export != 0;
+        g.shader_id = shd as usize;
+        entry_meta(&g)
+    };
+    sync_dirty_entry(&arc, meta);
 }
 
 /// Follows the export views of an immediate context.
@@ -264,13 +349,14 @@ pub(super) unsafe fn bind(this: *mut c_void, start: u32, num: u32, views: *const
     let Some(arc) = state_arc(this, true) else { return };
     let tid = cur_tid();
     let mut changed = false;
-    {
-        let _no_suspend = enter_no_suspend();
+    let _no_suspend = enter_no_suspend();
+    let meta = {
         let mut g = arc.lock().unwrap_or_else(|e| e.into_inner());
-        if g.detached {
-            return;
-        }
+        if g.detached { return; }
         g.owner_tid = tid;
+        if g.flush_requested && g.dirty != 0 {
+            flush_dirty_inner(&mut g, None, None, false);
+        }
         for i in 0..num {
             let slot = start.wrapping_add(i);
             let is_dword = slot == DWORD_SLOT;
@@ -285,8 +371,14 @@ pub(super) unsafe fn bind(this: *mut c_void, start: u32, num: u32, views: *const
                     buf = unwrap_pc_child(res);
                 }
             }
-            let target = if is_dword { &mut g.dword } else { &mut g.byte };
-            if target.va != va || target.buf.as_ptr() != buf {
+            let (old_va, old_buf) = {
+                let target = if is_dword { &g.dword } else { &g.byte };
+                (target.va, target.buf.as_ptr())
+            };
+            if old_va != va || old_buf != buf {
+                if g.dirty != 0 && !old_buf.is_null() {
+                    flush_dirty_inner(&mut g, None, Some(old_buf), false);
+                }
                 let mut d = D3D11_BUFFER_DESC::default();
                 if !buf.is_null() {
                     let get: unsafe extern "system" fn(*mut c_void, *mut D3D11_BUFFER_DESC) =
@@ -294,14 +386,15 @@ pub(super) unsafe fn bind(this: *mut c_void, start: u32, num: u32, views: *const
                     get(buf, &mut d);
                 }
                 VIEWS[usize::from(is_dword)].store(buf as usize, Ordering::Release);
+                let target = if is_dword { &mut g.dword } else { &mut g.byte };
                 *target = Target { va, len: d.ByteWidth as usize, buf: RetainedPc::from_raw(buf) };
                 changed = true;
             }
         }
-    }
-    if changed {
-        OVERWRITTEN.fetch_add(1, Ordering::Release);
-    }
+        entry_meta(&g)
+    };
+    sync_dirty_entry(&arc, meta);
+    if changed { OVERWRITTEN.fetch_add(1, Ordering::Release); }
 }
 
 /// Exported ranges with the number of the last write.
@@ -337,15 +430,34 @@ static VIEWS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 /// Counts events after which a host view may differ from the remembered data.
 static OVERWRITTEN: AtomicU64 = AtomicU64::new(0);
 
+fn settle_or_drop_for_overwrite(buf_filter: Option<*mut c_void>) {
+    if DIRTY_COUNT.load(Ordering::Acquire) == 0 { return; }
+    let tid = cur_tid();
+    let _no_suspend = enter_no_suspend();
+    for arc in snapshot_dirty(None) {
+        let meta = {
+            let mut g = arc.lock().unwrap_or_else(|e| e.into_inner());
+            if g.dirty != 0 {
+                let drop_only = !can_touch_inner(g.owner_tid, tid);
+                unsafe { flush_dirty_inner(&mut g, None, buf_filter, drop_only); }
+            }
+            entry_meta(&g)
+        };
+        sync_dirty_entry(&arc, meta);
+    }
+}
+
 /// Call it when anything but an export has written a host buffer.
 #[inline]
 pub(super) fn overwritten(pc_buf: *mut c_void) {
     if !pc_buf.is_null() && VIEWS.iter().any(|v| v.load(Ordering::Acquire) == pc_buf as usize) {
+        settle_or_drop_for_overwrite(Some(pc_buf));
         OVERWRITTEN.fetch_add(1, Ordering::Release);
     }
 }
 
 pub(super) fn overwritten_all() {
+    settle_or_drop_for_overwrite(None);
     OVERWRITTEN.fetch_add(1, Ordering::Release);
 }
 
@@ -369,6 +481,104 @@ pub(super) unsafe fn dispatched(inner: *mut c_void) {
 /// Returns the aliased address for `other` only when `[lo, hi)` fits inside `other.len`.
 fn other_range_va(base: usize, len: usize, lo: usize, hi: usize) -> usize {
     if base != 0 && hi <= len { base.checked_add(lo).unwrap_or(0) } else { 0 }
+}
+
+/// Flushes dirty export ranges overlapping `[va, va + len)` across all contexts.
+pub(super) fn before_cpu_read(va: usize, len: usize) {
+    if len == 0 || DIRTY_COUNT.load(Ordering::Acquire) == 0 { return; }
+    let Some(hi) = va.checked_add(len) else { before_cpu_read_all(); return; };
+    flush_registry_matching(Some((va, hi)), None);
+}
+
+/// Flushes all dirty export ranges across all contexts before an unbounded CPU read.
+pub(super) fn before_cpu_read_all() {
+    if DIRTY_COUNT.load(Ordering::Acquire) == 0 { return; }
+    flush_registry_matching(None, None);
+}
+
+fn flush_registry_matching(range: Option<(usize, usize)>, filter_fence: Option<u64>) -> i32 {
+    let tid = cur_tid();
+    let mut pending = 0i32;
+    let _no_suspend = enter_no_suspend();
+    for arc in snapshot_dirty(filter_fence) {
+        let meta = {
+            let mut g = arc.lock().unwrap_or_else(|e| e.into_inner());
+            let fence_ok = filter_fence.is_none_or(|f| g.dirty_fence != 0 && g.dirty_fence <= f);
+            if g.dirty != 0 && fence_ok {
+                if can_touch_inner(g.owner_tid, tid) {
+                    unsafe { flush_dirty_inner(&mut g, range, None, false); }
+                } else {
+                    g.flush_requested = true;
+                    pending = 1;
+                }
+            }
+            entry_meta(&g)
+        };
+        sync_dirty_entry(&arc, meta);
+    }
+    pending
+}
+
+/// Flushes all dirty export ranges belonging to `this`.
+pub(super) unsafe fn flush_all(this: *mut c_void) {
+    let Some(arc) = state_arc(this, false) else { return };
+    let tid = cur_tid();
+    let _no_suspend = enter_no_suspend();
+    let meta = {
+        let mut g = arc.lock().unwrap_or_else(|e| e.into_inner());
+        if g.dirty != 0 {
+            if can_touch_inner(g.owner_tid, tid) {
+                flush_dirty_inner(&mut g, None, None, false);
+            } else {
+                g.flush_requested = true;
+            }
+        }
+        entry_meta(&g)
+    };
+    sync_dirty_entry(&arc, meta);
+}
+
+/// Associates `fence` with any currently dirty ranges on `this`.
+pub(super) unsafe fn note_fence(this: *mut c_void, fence: u64) {
+    if fence == 0 { return; }
+    let Some(arc) = state_arc(this, false) else { return };
+    let tid = cur_tid();
+    let _no_suspend = enter_no_suspend();
+    let meta = {
+        let mut g = arc.lock().unwrap_or_else(|e| e.into_inner());
+        if g.detached { return; }
+        g.owner_tid = tid;
+        if g.flush_requested && g.dirty != 0 {
+            flush_dirty_inner(&mut g, None, None, false);
+        }
+        if g.dirty != 0 && (g.dirty_fence == 0 || fence < g.dirty_fence) {
+            g.dirty_fence = fence;
+        }
+        entry_meta(&g)
+    };
+    sync_dirty_entry(&arc, meta);
+}
+
+/// Associates `fence` with all currently dirty contexts (used by DMA fences).
+pub(super) fn note_fence_all(fence: u64) {
+    if fence == 0 || DIRTY_COUNT.load(Ordering::Acquire) == 0 { return; }
+    let _no_suspend = enter_no_suspend();
+    for arc in snapshot_dirty(None) {
+        let meta = {
+            let mut g = arc.lock().unwrap_or_else(|e| e.into_inner());
+            if g.dirty != 0 && (g.dirty_fence == 0 || fence < g.dirty_fence) {
+                g.dirty_fence = fence;
+            }
+            entry_meta(&g)
+        };
+        sync_dirty_entry(&arc, meta);
+    }
+}
+
+/// Flushes dirty contexts covered by `fence`; returns `1` if any must wait for its owner.
+pub(super) fn flush_for_fence(fence: u64) -> i32 {
+    if fence == 0 || DIRTY_COUNT.load(Ordering::Acquire) == 0 { return 0; }
+    flush_registry_matching(None, Some(fence))
 }
 
 unsafe fn new_staging(v2: &D3D11ContextXV2Obj, len: usize) -> Option<RetainedPc> {
