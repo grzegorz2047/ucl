@@ -108,6 +108,9 @@ struct Inner {
     meta_seq: u64,
     fence: Option<Fence>,
     fence_tried: bool,
+    /// Set from `begin` to `finish` if the draw exports: the values of `OVERWRITTEN` for which
+    /// the host views were made ready.
+    drawing: Option<[u64; 2]>,
 }
 
 // SAFETY: Access to `Inner` (including its raw PC context pointer) is serialized by
@@ -123,7 +126,7 @@ impl Inner {
             byte: none(), dword: none(), ranges: Vec::new(),
             dirty: 0, dirty_draws: 0, dirty_fence: 0, flush_requested: false, clock: 0,
             meta_seq: 0,
-            fence: None, fence_tried: false,
+            fence: None, fence_tried: false, drawing: None,
         }
     }
 
@@ -303,6 +306,7 @@ impl State {
         g.detached = true;
         g.inner = ptr::null_mut();
         g.fence = None;
+        g.drawing = None;
         g.ranges.clear();
         g.settled();
     }
@@ -1122,8 +1126,16 @@ unsafe fn current_vertex_registers(inner: *mut c_void) -> Option<Vec<[u32; 4]>> 
 }
 
 /// Makes the export views match guest memory for the coming draw. Returns the exported
-/// ranges as indices.
+/// ranges as indices. Call `finish` with them right after the draw.
 pub(super) unsafe fn begin(this: *mut c_void, inner: *mut c_void) -> Vec<usize> {
+    begin_with(this, inner, || current_vertex_registers(inner))
+}
+
+/// `drawing` is set together with the first index in the result, so it stays clear on every
+/// return without exports.
+unsafe fn begin_with(
+    this: *mut c_void, inner: *mut c_void, registers: impl FnOnce() -> Option<Vec<[u32; 4]>>,
+) -> Vec<usize> {
     let mut out = Vec::new();
     let Some(arc) = state_arc(this, false) else { return out };
     let tid = cur_tid();
@@ -1132,6 +1144,7 @@ pub(super) unsafe fn begin(this: *mut c_void, inner: *mut c_void) -> Vec<usize> 
         let _no_suspend = enter_no_suspend();
         let meta = {
             let mut g = arc.lock().unwrap_or_else(|e| e.into_inner());
+            g.drawing = None;
             if g.detached { return out; }
             g.owner_tid = tid;
             if g.flush_requested && g.dirty != 0 {
@@ -1143,7 +1156,7 @@ pub(super) unsafe fn begin(this: *mut c_void, inner: *mut c_void) -> Vec<usize> 
         meta.0
     };
     if !is_export_shd { return out; }
-    let Some(registers) = current_vertex_registers(inner) else { return out };
+    let Some(registers) = registers() else { return out };
     let streams: Vec<Stream> = registers.iter().copied().filter_map(Stream::decode).collect();
     for s in streams {
         let (lo, hi) = s.range();
@@ -1230,7 +1243,8 @@ pub(super) unsafe fn begin(this: *mut c_void, inner: *mut c_void) -> Vec<usize> 
                 r.settle(inner);
                 differs = *r.data != *guest;
             }
-            let now = Some(overwritten_epoch(dword));
+            let epochs = [overwritten_epoch(false), overwritten_epoch(true)];
+            let now = Some(epochs[usize::from(dword)]);
             if differs || r.host != now {
                 r.data.copy_from_slice(guest);
                 r.host = now;
@@ -1249,6 +1263,7 @@ pub(super) unsafe fn begin(this: *mut c_void, inner: *mut c_void) -> Vec<usize> 
             }
             g.settled();
             if !out.contains(&i) { out.push(i); }
+            if g.drawing.is_none() { g.drawing = Some(epochs); }
             entry_meta(&mut g)
         };
         sync_dirty_entry(&arc, meta);
@@ -1417,10 +1432,17 @@ pub(super) unsafe fn finish(this: *mut c_void, _inner: *mut c_void, exports: Vec
     let _no_suspend = enter_no_suspend();
     let meta = {
         let mut g = arc.lock().unwrap_or_else(|e| e.into_inner());
+        let ready_for = g.drawing.take();
         if g.detached { return; }
         g.owner_tid = tid;
         for &i in &exports {
             if let Some(r) = g.ranges.get_mut(i) {
+                let view = usize::from(r.dword);
+                let host_now = overwritten_epoch(r.dword);
+                // A flush since `begin` clears `host` if the title has changed a dword of the
+                // range. Only exports have written the host view, so the result still counts.
+                // `land` compares each dword with guest memory again.
+                if ready_for.is_some_and(|e| e[view] == host_now) { r.host = Some(host_now); }
                 r.range_gen = WRITE_GEN.fetch_add(1, Ordering::Relaxed);
                 if let Some(c) = r.copies.back_mut().filter(|c| c.next_gen == 0) { c.next_gen = r.range_gen; }
                 r.dirty = true;
@@ -3250,6 +3272,11 @@ mod tests {
             g.ops.push(b'C');
             (*(staging as *mut MockStaging)).bytes = g.out;
         }
+        unsafe extern "system" fn update(
+            g: *mut c_void, _: *mut c_void, _: u32, _: *const D3D11BoxRaw, _: *const c_void, _: u32, _: u32,
+        ) {
+            (*(g as *mut MockGpu)).ops.push(b'W');
+        }
         unsafe extern "system" fn create_fence(
             g: *mut c_void, _: u64, _: i32, _: *const c_void, out: *mut *mut c_void,
         ) -> HRESULT {
@@ -3271,6 +3298,7 @@ mod tests {
             v[14] = map as usize;
             v[15] = unmap as usize;
             v[46] = copy as usize;
+            v[48] = update as usize;
             v[68] = create_fence as usize;
             v[147] = signal as usize;
             v
@@ -3307,11 +3335,28 @@ mod tests {
             let mut r = mock_range([rig.guest.as_mut_ptr() as usize, 0], 8, 0, host);
             r.idle = vec![RetainedPc(mock_staging())];
             let state = state_arc(rig.this(), true).unwrap();
-            state.lock().unwrap().ranges.push(r);
+            {
+                let mut g = state.lock().unwrap();
+                g.shader = true;
+                // The mocks don't count references.
+                g.byte = Target { va: r.va[0], len: 8, buf: RetainedPc(r.buf.as_ptr()) };
+                g.ranges.push(r);
+            }
             rig
         }
 
         fn this(&mut self) -> *mut c_void { ptr::addr_of_mut!(*self.ctx).cast() }
+
+        unsafe fn state(&mut self) -> Arc<Mutex<Inner>> { state_arc(self.this(), false).unwrap() }
+
+        unsafe fn begin(&mut self, registers: Option<Vec<[u32; 4]>>) -> Vec<usize> {
+            begin_with(self.this(), self.ctx.inner, || registers)
+        }
+
+        /// The title changes the first dword of the range.
+        unsafe fn change_dword(&mut self) {
+            ptr::write_volatile(self.guest.as_mut_ptr().cast::<[u8; 4]>(), [9; 4]);
+        }
 
         /// A draw that exports `byte` everywhere.
         unsafe fn draw(&mut self, byte: u8) {
@@ -3398,6 +3443,37 @@ mod tests {
             flushed(rig.this());
             assert_eq!(ptr::read_volatile(&*rig.guest), [9, 9, 9, 9, 2, 2, 2, 2]);
             assert_eq!(rig.copies(), 0);
+            detach(rig.this());
+        }
+    }
+
+    /// The stream constant of a shader that exports the first `n` bytes of the byte view.
+    fn first_bytes(n: u32) -> Option<Vec<[u32; 4]>> {
+        Some(vec![[0x4000_0000, 0x4b00_0000, 2 << 8, 0x4b00_0000 | n]])
+    }
+
+    #[test]
+    fn a_flush_during_a_draw_does_not_cost_its_result() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let mut rig = Rig::new(true);
+            rig.draw(1);
+            let exports = rig.begin(first_bytes(8));
+            rig.change_dword();
+            before_cpu_read_all();
+            assert_eq!(ptr::read_volatile(&*rig.guest), [9, 9, 9, 9, 1, 1, 1, 1]);
+            assert_eq!(rig.state().lock().unwrap().ranges[0].host, None);
+            rig.gpu.out = [2; 8];
+            finish(rig.this(), rig.ctx.inner, exports, [0; 4]);
+            before_cpu_read_all();
+            assert_eq!(ptr::read_volatile(&*rig.guest), [9, 9, 9, 9, 2, 2, 2, 2]);
+
+            // Something else has written the host view, so its content is not the result.
+            let exports = rig.begin(first_bytes(8));
+            overwritten_all();
+            finish(rig.this(), rig.ctx.inner, exports, [0; 4]);
+            let host = rig.state().lock().unwrap().ranges[0].host;
+            assert_ne!(host, Some(overwritten_epoch(false)));
             detach(rig.this());
         }
     }
