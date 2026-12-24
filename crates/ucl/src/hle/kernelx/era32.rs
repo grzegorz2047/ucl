@@ -15,6 +15,10 @@ const INVALID: u32 = fnd::ERROR_INVALID_PARAMETER;
 type Result<T> = std::result::Result<T, u32>;
 
 static SPACE: OnceLock<Mutex<Space>> = OnceLock::new();
+static MAP_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static ALIASES: Mutex<(u64, Option<AliasIndex>)> = Mutex::new((0, None));
+/// `(section_handle, 64 KiB chunk) -> (offset_lo, offset_hi, part_start_va)`
+type AliasIndex = std::collections::HashMap<(usize, usize), Vec<(usize, usize, usize)>>;
 static DIRECT: Mutex<Option<Region>> = Mutex::new(None);
 const DIRECT_BASE: usize = BASE * 2 - 3 * RAM;
 const KERNEL_BASE: usize = BASE + 0x8000_0000;
@@ -65,6 +69,76 @@ pub(crate) fn active() -> bool {
 
 pub(crate) fn guest_range(addr: usize, len: usize) -> bool {
     active() && addr >= BASE && addr.checked_add(len).is_some_and(|end| end <= BASE * 2)
+}
+
+pub(crate) fn map_epoch() -> u64 {
+    MAP_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+}
+
+fn aliases_of_range_in(
+    space: &Space,
+    index: &mut (u64, Option<AliasIndex>),
+    epoch: u64,
+    va: usize,
+    len: usize,
+) -> Option<Vec<((usize, usize), Vec<usize>)>> {
+    if len == 0 {
+        return None;
+    }
+    let end = va.checked_add(len)?;
+    let p_lo = va & !(SMALL - 1);
+    let p_hi = end.next_multiple_of(SMALL);
+    let count = (p_hi - p_lo) / SMALL;
+    if count == 0 || count > 1024 {
+        return None;
+    }
+    if index.0 != epoch || index.1.is_none() {
+        let mut map = AliasIndex::new();
+        for region in space.regions.values() {
+            for (&ps, &(_, ref mapped)) in &region.parts {
+                let Some(ref r) = *mapped else { continue };
+                for chunk in r.offset >> 16..(r.offset + r.len).div_ceil(1 << 16) {
+                    map.entry((r.section.handle, chunk))
+                        .or_default()
+                        .push((r.offset, r.offset + r.len, ps));
+                }
+            }
+        }
+        *index = (epoch, Some(map));
+    }
+    let views = index.1.as_ref()?;
+    let mut out = Vec::with_capacity(count);
+    let mut seen = std::collections::HashSet::with_capacity(count);
+    let mut p = p_lo;
+    while p < p_hi {
+        let (run, sa, _) = space.run_at(p)?;
+        let bk = (run.section.handle, run.offset + (p - sa));
+        if seen.insert(bk) {
+            let mut aliases = Vec::with_capacity(4);
+            for &(lo, hi, ps) in views.get(&(bk.0, bk.1 >> 16)).into_iter().flatten() {
+                if lo <= bk.1 && bk.1 < hi {
+                    aliases.push(ps + (bk.1 - lo));
+                }
+            }
+            if aliases.is_empty() {
+                return None;
+            }
+            out.push((bk, aliases));
+        }
+        p += SMALL;
+    }
+    Some(out)
+}
+
+/// Returns `(backing_id, all_mapped_4k_alias_vas)` for every unique 4 KiB page covering
+/// `[va, va + len)`. Returns `None` if unmapped, non-era32, or larger than 4 MiB.
+pub(crate) fn aliases_of_range(va: usize, len: usize) -> Option<Vec<((usize, usize), Vec<usize>)>> {
+    if len == 0 {
+        return None;
+    }
+    let space = SPACE.get()?.lock().unwrap();
+    let mut index = ALIASES.lock().unwrap();
+    aliases_of_range_in(&space, &mut index, map_epoch(), va, len)
 }
 
 struct Section {
@@ -308,6 +382,16 @@ impl Space {
         (len != 0 && end <= r.end).then_some(r)
     }
 
+    fn run_at(&self, addr: usize) -> Option<(&Run, usize, usize)> {
+        let (_, r) = self.regions.range(..=addr).next_back()?;
+        if addr >= r.end {
+            return None;
+        }
+        let (&start, &(end, ref mapped)) = r.parts.range(..=addr).next_back()?;
+        let run = mapped.as_ref()?;
+        (addr < end).then_some((run, start, end))
+    }
+
     unsafe fn map(&mut self, addr: usize, pages: &[usize], unit: usize, p: u32) -> Result<usize> {
         self.map_ex(addr, pages, unit, p, false)
     }
@@ -427,9 +511,12 @@ pub(super) unsafe fn map_title(addr: usize, n: usize, p: u32, arr: *mut usize) -
     let mut space = SPACE.get().unwrap().lock().unwrap();
     if arr.is_null() {
         let len = n * PHYS_PAGE;
-        space.region(addr, len).ok_or(INVALID)?.unmap(addr, addr + len)?;
+        let region = space.region(addr, len).ok_or(INVALID)?;
+        MAP_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+        region.unmap(addr, addr + len)?;
         return Ok(addr as _);
     }
+    MAP_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
     let result = space.map(addr, std::slice::from_raw_parts(arr, n), PHYS_PAGE, p);
     if let Err(err) = result {
         crate::xlog_warn!("ERA: cannot map {n} title pages at {addr:#x} (Win32 {err})");
@@ -446,7 +533,9 @@ pub(crate) unsafe extern "system" fn NtMapUserPhysicalPages(
     if addr.is_null() || arr.is_null() || flags != 0 || small != 1 || n == 0 || n > BASE / SMALL || !(*addr).is_multiple_of(SMALL) {
         return fnd::STATUS_INVALID_PARAMETER;
     }
-    let result = space.lock().unwrap().map_ex(*addr, std::slice::from_raw_parts(arr, n), SMALL, sanitize_protect(p), true);
+    let mut g = space.lock().unwrap();
+    MAP_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+    let result = g.map_ex(*addr, std::slice::from_raw_parts(arr, n), SMALL, sanitize_protect(p), true);
     match result {
         Ok(base) => { *addr = base; 0 }
         Err(err) => {
@@ -473,6 +562,7 @@ pub(super) unsafe fn release(addr: usize, size: usize) -> Option<BOOL> {
     if addr != r.base || size != 0 || addr == DIRECT_BASE {
         return Some(boolean(Err(fnd::ERROR_INVALID_ADDRESS)));
     }
+    MAP_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
     space.regions.remove(&addr);
     Some(1)
 }
@@ -480,12 +570,14 @@ pub(super) unsafe fn release(addr: usize, size: usize) -> Option<BOOL> {
 pub(super) unsafe fn decommit(addr: usize, len: usize) -> Option<BOOL> {
     let mut space = SPACE.get()?.lock().unwrap();
     let region = space.region(addr, len)?;
+    MAP_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
     Some(boolean(region.unmap(addr, addr + len)))
 }
 
 pub(super) unsafe fn protect(addr: usize, len: usize, p: u32, old: *mut u32) -> Option<BOOL> {
     let mut space = SPACE.get()?.lock().unwrap();
     let region = space.region(addr, len)?;
+    MAP_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
     Some(boolean(region.protect(addr, addr + len, p, old)))
 }
 
@@ -718,6 +810,48 @@ mod tests {
             assert!(Region::new(addr, PHYS_PAGE).is_err());
             assert!(s.map(addr, &[first], PHYS_PAGE, rw).is_err());
             assert_eq!((addr as *const u8).read_volatile(), 19);
+        }
+    }
+
+    #[test]
+    fn alias_index_finds_all_views_and_rejects_unmapped_or_oversized() {
+        unsafe {
+            let mut s = Space::default();
+            let a = s.allocate(2).unwrap();
+            let rw = mem::PAGE_READWRITE;
+            let x = s.map(0, &[a, a + 1], PHYS_PAGE, rw).unwrap();
+            let y = s.map(0, &[a, a + 1], PHYS_PAGE, rw).unwrap();
+            let mut idx = (0, None);
+            let res = aliases_of_range_in(&s, &mut idx, 1, x + 16, SMALL + 32).unwrap();
+            assert_eq!(res.len(), 2);
+            for (i, (_, mut aliases)) in res.into_iter().enumerate() {
+                aliases.sort_unstable();
+                let mut exp = [x + i * SMALL, y + i * SMALL];
+                exp.sort_unstable();
+                assert_eq!(aliases, exp);
+            }
+            assert!(aliases_of_range_in(&s, &mut idx, 1, x, 0).is_none());
+            assert!(aliases_of_range_in(&s, &mut idx, 1, 0x1000, SMALL).is_none());
+            assert!(aliases_of_range_in(&s, &mut idx, 1, x, 1025 * SMALL).is_none());
+        }
+    }
+
+    #[test]
+    fn alias_index_reuses_epoch_and_rebuilds_after_unmap() {
+        unsafe {
+            let mut s = Space::default();
+            let a = s.allocate(1).unwrap();
+            let rw = mem::PAGE_READWRITE;
+            let x = s.map(0, &[a], PHYS_PAGE, rw).unwrap();
+            let y = s.map(0, &[a], PHYS_PAGE, rw).unwrap();
+            let mut idx = (0, None);
+            let r1 = aliases_of_range_in(&s, &mut idx, 1, x, SMALL).unwrap();
+            assert_eq!((idx.0, r1[0].1.len()), (1, 2));
+            let r2 = aliases_of_range_in(&s, &mut idx, 1, x, SMALL).unwrap();
+            assert_eq!((idx.0, r2[0].1.len()), (1, 2));
+            s.region(y, PHYS_PAGE).unwrap().unmap(y, y + PHYS_PAGE).unwrap();
+            let r3 = aliases_of_range_in(&s, &mut idx, 2, x, SMALL).unwrap();
+            assert_eq!((idx.0, r3[0].1.as_slice()), (2, [x].as_slice()));
         }
     }
 }
