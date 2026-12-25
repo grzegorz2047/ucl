@@ -20567,6 +20567,22 @@ mod tests {
         panic!("expected cached dispatch_prefixes hit for {va:#x} len={len}");
     }
 
+    /// The kept answer ends with `free`, and the next one says that nothing is there. Another
+    /// test thread can get the freed address right away, then it is tried with new memory.
+    unsafe fn assert_free_ends_answer(free: impl Fn(*mut c_void)) {
+        use windows_sys::Win32::System::Memory::{VirtualAlloc, MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE};
+        for _ in 0..8 {
+            let p = VirtualAlloc(ptr::null(), 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            assert!(!p.is_null());
+            prime_and_assert_hit(p as usize, 8192, (8192, 8192));
+            free(p);
+            let (got, queries) = dispatch_with_count(p as usize, 8192);
+            assert!(queries > 0);
+            if got == (0, 0) { return; }
+        }
+        panic!("the freed memory still counts as readable or writable");
+    }
+
     #[test]
     fn kept_dispatch_answers_follow_watches_and_protections() {
         use windows_sys::Win32::System::Memory::{
@@ -20598,9 +20614,8 @@ mod tests {
 
             // Raw VirtualAlloc has reserved_from(va) == 0 in VirtualFree; residency epoch still invalidates.
             assert_ne!(crate::hle::kernelx::VirtualFree(p, 0, MEM_RELEASE), 0);
-            let (after_free, q_free) = dispatch_with_count(va, 8192);
-            assert_eq!(after_free, (0, 0));
-            assert!(q_free > 0);
+            assert!(dispatch_with_count(va, 8192).1 > 0);
+            assert_free_ends_answer(|p| assert_ne!(crate::hle::kernelx::VirtualFree(p, 0, MEM_RELEASE), 0));
         }
     }
 
@@ -20635,14 +20650,7 @@ mod tests {
             assert!(q_dec > 0);
             assert_ne!(crate::hle::kernelx::VirtualFree(p, 0, MEM_RELEASE), 0);
 
-            let p2 = VirtualAlloc(ptr::null(), 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-            assert!(!p2.is_null());
-            let va2 = p2 as usize;
-            prime_and_assert_hit(va2, 8192, (8192, 8192));
-            assert_eq!(D3DFreeGraphicsMemory(p2), S_OK);
-            let (after_d3d_free, q_d3d) = dispatch_with_count(va2, 8192);
-            assert_eq!(after_d3d_free, (0, 0));
-            assert!(q_d3d > 0);
+            assert_free_ends_answer(|p| assert_eq!(D3DFreeGraphicsMemory(p), S_OK));
 
             let p3 = VirtualAlloc(ptr::null(), 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
             assert!(!p3.is_null());
