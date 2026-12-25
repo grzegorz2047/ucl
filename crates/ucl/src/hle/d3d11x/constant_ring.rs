@@ -996,6 +996,83 @@ pub(super) unsafe fn vs_slots_bound(inner: *mut c_void) -> (bool, bool, bool) {
     )
 }
 
+/// Decodes the vertex stage's guest constant registers directly from guest memory without
+/// updating `Host::data` or uploading to the host. `None` if not followed or not sure.
+pub(super) unsafe fn peek_vertex_registers(this: *mut c_void, inner: *mut c_void) -> Option<(Vec<[u32; 4]>, u64)> {
+    if !active() { return None; }
+    let t = tables(this)?;
+    if (t.remapped | t.ring_remapped) & 1 != 0 { return None; }
+    let shadow = &*(*(this as *const D3D11ContextXV2Obj)).srv_shadow;
+    let _no_suspend = enter_no_suspend();
+    let mut hosts = HOSTS.lock().unwrap();
+    written(|w| w.look(&mut hosts));
+    peek_registers_in(&mut hosts, inner, shadow, t)
+}
+
+unsafe fn peek_registers_in(
+    hosts: &mut [Host], inner: *mut c_void, shadow: &[[RetainedPc; 128]; 6], t: &Tables,
+) -> Option<(Vec<[u32; 4]>, u64)> {
+    let ctx = inner as usize;
+    let (table_srv, ring_srv) = (shadow[0][TABLE_SLOT as usize].as_ptr(), shadow[0][RING_SLOT as usize].as_ptr());
+    if table_srv.is_null() || ring_srv.is_null() { return None; }
+    let ti = hosts.iter().position(|h| h.srv.as_ptr() == table_srv && !h.ring && !h.eager)?;
+    let ri = hosts.iter().position(|h| h.srv.as_ptr() == ring_srv && h.ring && !h.eager)?;
+    let (table, ring) = (&hosts[ti], &hosts[ri]);
+    if (table.buffer.filled_by != 0 && table.buffer.filled_by != ctx)
+        || (ring.buffer.filled_by != 0 && ring.buffer.filled_by != ctx)
+    {
+        return None;
+    }
+    let active = t.geometry | !GEOMETRY;
+    let geom = |slot: u32, srv| (1..4).any(|g| t.geometry & (1 << g) != 0 && shadow[g][slot as usize].as_ptr() == srv);
+    let table_buf = t.remapped & active == 0 && !geom(TABLE_SLOT, table_srv)
+        && !t.stages[0].shader.as_ptr().is_null() && table.endian == 0 && !table.buffer.failed && table.buffer.host.is_some();
+    let ring_buf = (t.remapped | t.ring_remapped) & active == 0
+        && shadow[STAGES[1].0][RING_SLOT as usize].as_ptr() != ring_srv
+        && !geom(RING_SLOT, ring_srv) && !ring.buffer.failed && ring.buffer.host.is_some();
+    let sure = (table_buf || (table.buffer.filled_by == 0 && table.plain && !table.foreign))
+        && (ring_buf || (ring.buffer.filled_by == 0 && ring.plain && !ring.foreign));
+    if !sure || table.endian != 0 || table.len < ENTRIES * 2 { return None; }
+
+    let mut table_bytes = [0u8; ENTRIES * 2];
+    memexport::before_cpu_read(table.va, table.len);
+    if !read_guest(table.va, &mut table_bytes) { return None; }
+    let mut order: [(usize, usize); ENTRIES] = std::array::from_fn(|i| {
+        (u16::from_le_bytes([table_bytes[i * 2], table_bytes[i * 2 + 1]]) as usize, i)
+    });
+    order.sort_unstable_by_key(|&(b, _)| b);
+
+    memexport::before_cpu_read(ring.va, ring.len);
+    let (mut out, mut known) = (vec![[0u32; 4]; ENTRIES * 4], 0u64);
+    let (mut prev_b, mut prev_ok, mut prev_regs) = (usize::MAX, false, [[0u32; 4]; 4]);
+    for (b, i) in order {
+        if b != prev_b {
+            prev_b = b;
+            let mut block = [0u8; BLOCK];
+            prev_ok = if b * BLOCK >= ring.data.len() {
+                true
+            } else if (b + 1) * BLOCK <= ring.len && read_guest(ring.va.wrapping_add(b * BLOCK), &mut block) {
+                apply_gcn_endian_swap(&mut block, ring.endian);
+                true
+            } else {
+                if let Some(s) = ring.data.get(b * BLOCK..(b + 1) * BLOCK) {
+                    block.copy_from_slice(s);
+                    apply_gcn_endian_swap(&mut block, ring.endian);
+                }
+                false
+            };
+            prev_regs = std::array::from_fn(|r| {
+                std::array::from_fn(|w| u32::from_le_bytes(block[r * 16 + w * 4..r * 16 + w * 4 + 4].try_into().unwrap()))
+            });
+        }
+        known |= u64::from(prev_ok) << i;
+        out[i * 4..i * 4 + 4].copy_from_slice(&prev_regs);
+    }
+    let now = hosts.iter().map(|h| h.used).max().unwrap_or(0) + 1;
+    (hosts[ti].used, hosts[ri].used) = (now, now);
+    Some((out, known))
+}
+
 /// Guest constant registers of the vertex shader after a `refresh`, and a bit for each four of
 /// them that says whether the buffers that the draw reads hold the same.
 pub(super) unsafe fn vertex_registers(inner: *mut c_void) -> Option<(Vec<[u32; 4]>, u64)> {
@@ -2368,5 +2445,110 @@ mod tests {
                 assert_eq!(got, [0x1000_0000 | d as u32, 0xCAFE_0007], "draw {d}");
             }
         }
+    }
+
+    fn with_late_rig(f: impl FnOnce(&Rig, *mut c_void, &mut [u8], &mut [u8])) {
+        unsafe { with_host(|h| unsafe {
+            let (mut table, mut guest) = (vec![0u8; ENTRIES * 2], vec![0u8; RING]);
+            table[0] = 1;
+            for b in 0..4 { guest[b * BLOCK] = b as u8 + 1; }
+            let _t = RingInUse::new(h.table(&table));
+            let _r = RingInUse::new(h.ring(&guest));
+            let mut shadow = empty_shadow();
+            (shadow[0][64], shadow[0][65]) = (RetainedPc::from_raw(h.title), RetainedPc::from_raw(h.ring_title));
+            let mut ctx = h.immediate(&mut shadow);
+            let this: *mut c_void = ptr::addr_of_mut!(ctx).cast();
+            set_shader(this, h.inner, 11, h.shader);
+            f(h, this, &mut table, &mut guest);
+        }) }
+    }
+
+    #[test]
+    fn late_constants_skip_maps_and_next_draw_uploads_put_off_blocks() {
+        with_late_rig(|h, this, table, guest| unsafe {
+            refresh_ctx(this, h.inner);
+            h.take_calls();
+            // Left-out draw: new table entry and ring block 2 produce zero host calls.
+            (table[2], guest[2 * BLOCK]) = (2, 3);
+            let (regs, known) = peek_vertex_registers(this, h.inner).unwrap();
+            assert_eq!((known, regs[4][0] as u8, h.take_calls()), (!0, 3, vec![]));
+            assert_eq!((h.in_buffer()[2], h.in_ring_buffer(2)), (0, 0xEE));
+            // Next running draw uploads the put-off table and appends block 2.
+            refresh_ctx(this, h.inner);
+            assert_eq!(h.take_calls(), [(14, h.buffer), (APPEND, h.ring_buffer)]);
+            assert_eq!((h.in_buffer().as_slice(), h.in_ring_buffer(2)), (&table[..], 3));
+            // Modify written block 1; subset draw leaves block 1 untouched, later draw discards.
+            guest[BLOCK] = 9;
+            assert_eq!((peek_vertex_registers(this, h.inner).unwrap().0[0][0] as u8, h.take_calls()), (9, vec![]));
+            (table[0], table[2]) = (0, 0);
+            refresh_ctx(this, h.inner);
+            assert_eq!(h.take_calls(), [(14, h.buffer)]);
+            table[0] = 1;
+            refresh_ctx(this, h.inner);
+            assert_eq!(h.take_calls(), [(14, h.buffer), (14, h.ring_buffer)]);
+            assert_eq!(h.in_ring_buffer(1), 9);
+            // Put-off change followed by a command list reaches the title buffer.
+            guest[0] = 7;
+            assert_eq!((peek_vertex_registers(this, h.inner).unwrap().0[4][0] as u8, h.take_calls()), (7, vec![]));
+            leave_buffers(this, h.inner);
+            assert_eq!(h.in_ring_title(0), 7);
+        });
+    }
+
+    #[test]
+    fn late_constants_handle_shared_ring_short_bind_foreign_write_and_call_order() {
+        with_late_rig(|h, this, _table, guest| unsafe {
+            written(|w| w.follow(&HOSTS.lock().unwrap(), h.ring as usize));
+            refresh_ctx(this, h.inner);
+            h.take_calls();
+            let shadow = (*this.cast::<D3D11ContextXV2Obj>()).srv_shadow;
+            // Shared ring: dynamic -> title on next running draw, then skip while shared.
+            guest[BLOCK] = 6;
+            assert!(peek_vertex_registers(this, h.inner).is_some() && h.take_calls().is_empty());
+            (*shadow)[4][65] = RetainedPc::from_raw(h.ring_title);
+            assert!(peek_vertex_registers(this, h.inner).is_none());
+            refresh_ctx(this, h.inner);
+            let calls = h.take_calls();
+            assert!(calls.contains(&(48, h.ring)) && calls.contains(&(25, h.ring_title)));
+            assert_eq!(h.in_ring_title(1), 6);
+            guest[BLOCK] = 8;
+            assert_eq!((peek_vertex_registers(this, h.inner).unwrap().0[0][0] as u8, h.take_calls()), (8, vec![]));
+            refresh_ctx(this, h.inner);
+            assert_eq!(h.in_ring_title(1), 8);
+            h.take_calls();
+            // Foreign write while shared: peek refuses to skip, next draw uploads.
+            guest[0] = 5;
+            assert!(peek_vertex_registers(this, h.inner).is_some() && h.take_calls().is_empty());
+            overwritten(h.ring as usize);
+            assert!(peek_vertex_registers(this, h.inner).is_none());
+            refresh_ctx(this, h.inner);
+            assert_eq!(h.in_ring_title(0), 5);
+            // Short/resized bind removes host: peek refuses, next draw restores title view.
+            assert!(bind_in(&mut HOSTS.lock().unwrap(), h.ring, true, (RING, true), guest.as_ptr() as usize, 0));
+            (*shadow)[4][65] = RetainedPc(ptr::null_mut());
+            refresh_ctx(this, h.inner);
+            h.take_calls();
+            guest[0] = 4;
+            assert!(peek_vertex_registers(this, h.inner).is_some() && h.take_calls().is_empty());
+            assert!(!bind_in(&mut HOSTS.lock().unwrap(), h.ring, true, (2 * BLOCK, true), guest.as_ptr() as usize, 0));
+            assert!(peek_vertex_registers(this, h.inner).is_none());
+            refresh_ctx(this, h.inner);
+            assert_eq!((h.take_calls(), h.in_ring_title(0)), (vec![(25, h.ring_title)], 5));
+        });
+        // Exact call order for running draws stays identical with or without peek.
+        let run = |with_peek: bool| {
+            let mut log = Vec::new();
+            with_late_rig(|h, this, table, guest| unsafe {
+                for step in 0..3 {
+                    if step == 1 { (table[2], guest[2 * BLOCK]) = (2, 3); }
+                    if step == 2 { guest[0] = 9; }
+                    if with_peek { let _ = peek_vertex_registers(this, h.inner); }
+                    refresh_ctx(this, h.inner);
+                    log.push(h.take_calls().into_iter().map(|(s, _)| s).collect::<Vec<_>>());
+                }
+            });
+            log
+        };
+        assert_eq!(run(true), run(false));
     }
 }

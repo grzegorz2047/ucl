@@ -11247,7 +11247,9 @@ unsafe extern "system" fn ctx_draw(this: *mut c_void, vertex_count: u32, start_v
         return;
     }
     let inner = ctx_inner(this);
-    constant_ring::refresh_ctx(this, inner);
+    let diag = DIAG_TRACE_ACTIVE.load(Ordering::Relaxed) || d3d11_dump_enabled() || d3d11_diag_enabled();
+    let late = !diag && export_skip::may_skip(this, vertex_count);
+    if !late { constant_ring::refresh_ctx(this, inner); }
     if DIAG_TRACE_ACTIVE.load(Ordering::Relaxed) {
         let pass_d = DIAG_PASS_DRAWS.fetch_add(1, Ordering::Relaxed);
         if pass_d < 3 {
@@ -11276,7 +11278,23 @@ unsafe extern "system" fn ctx_draw(this: *mut c_void, vertex_count: u32, start_v
         } else { 0 };
         memexport::diag_draw(this, inner, "Draw", [vertex_count, 1, start_vertex, 0], pt);
     }
-    let Err(registers) = export_skip::repeats(this, inner, vertex_count, start_vertex) else { return };
+    let Err(peeked) = (if late {
+        export_skip::repeats_late(this, inner, vertex_count, start_vertex)
+    } else {
+        export_skip::repeats(this, inner, vertex_count, start_vertex).map_err(|r| r.map(|r| (r, 0)))
+    }) else { return };
+    let registers = if late {
+        #[cfg(test)]
+        memexport::run_after_peek();
+        constant_ring::refresh_ctx(this, inner);
+        let uploaded = memexport::current_vertex_registers(inner);
+        if uploaded.as_ref() != peeked.as_ref() {
+            export_skip::forget_pending(this);
+        }
+        uploaded.map(|(regs, _)| regs)
+    } else {
+        peeked.map(|(regs, _)| regs)
+    };
     let exports = memexport::begin_decoded(this, inner, registers);
     let mut drew_expanded = false;
     if (*(this as *const D3D11ContextXObj)).abi_v2 == 1 {

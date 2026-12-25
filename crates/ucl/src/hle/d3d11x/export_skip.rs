@@ -529,6 +529,17 @@ fn row(bytes: &[u8], row: usize) -> Option<[u32; 4]> {
     Some(std::array::from_fn(|i| u32::from_le_bytes([r[i * 4], r[i * 4 + 1], r[i * 4 + 2], r[i * 4 + 3]])))
 }
 
+/// Cheap pre-check for whether `repeats_late` can defer constant uploads on this draw.
+pub(super) unsafe fn may_skip(this: *mut c_void, count: u32) -> bool {
+    if !active() || count == 0 { return false; }
+    let Some(state) = state(this) else { return false };
+    let v2 = this as *const D3D11ContextXV2Obj;
+    let unfollowed = state.unfollowed();
+    let Some(used) = state.vs.as_ref().and_then(|s| s.inputs.as_ref()) else { return false };
+    unfollowed == 0 && decode_xbox_v2_topology((*v2).udm_topology) == Some(POINT_LIST)
+        && used.cbs >> 14 == 0 && (used.cbs == 0 || (*v2).shader_cb_known[0]) && !counted(&mut state.queries)
+}
+
 /// Call it with everything bound for a plain draw. `Ok` if the draw would change nothing, so it
 /// must not be issued. Else call `ran` after it. The registers of the vertex shader are returned
 /// if they had to be decoded.
@@ -536,13 +547,28 @@ pub(super) unsafe fn repeats(
     this: *mut c_void, inner: *mut c_void, count: u32, start: u32,
 ) -> Result<(), Option<Vec<[u32; 4]>>> {
     let mut registers = None;
-    if active() && look(this, inner, [count, start], &mut registers) == Some(true) { return Ok(()); }
+    if active() && look(this, inner, [count, start], &mut registers, false) == Some(true) { return Ok(()); }
+    Err(registers.map(|(regs, _)| regs))
+}
+
+/// As `repeats`, reading guest constants without uploading them first. Returns the peeked
+/// registers and their known mask so the caller can detect concurrent edits after `refresh_ctx`.
+pub(super) unsafe fn repeats_late(
+    this: *mut c_void, inner: *mut c_void, count: u32, start: u32,
+) -> Result<(), Option<(Vec<[u32; 4]>, u64)>> {
+    let mut registers = None;
+    if active() && look(this, inner, [count, start], &mut registers, true) == Some(true) { return Ok(()); }
     Err(registers)
+}
+
+/// Drops the pending record from `repeats_late` when the uploaded registers differed.
+pub(super) unsafe fn forget_pending(this: *mut c_void) {
+    if let Some(m) = state(this).and_then(|s| s.memory.as_deref_mut()) { m.pending = false; }
 }
 
 /// `None` if the draw does more than export, or if one of its inputs isn't known.
 unsafe fn look(
-    this: *mut c_void, inner: *mut c_void, args: [u32; 2], registers: &mut Option<Vec<[u32; 4]>>,
+    this: *mut c_void, inner: *mut c_void, args: [u32; 2], registers: &mut Option<(Vec<[u32; 4]>, u64)>, late: bool,
 ) -> Option<bool> {
     let state = state(this)?;
     let v2 = this as *const D3D11ContextXV2Obj;
@@ -596,8 +622,12 @@ unsafe fn look(
     // Without its view the note is never taken, so no run would be like the next one.
     if used.noted && bufs[2] == 0 { return None; }
 
-    let (decoded, known) = memexport::current_vertex_registers(inner)?;
-    let regs = &*registers.insert(decoded);
+    let (decoded, known) = if late {
+        memexport::current_vertex_registers_late(this, inner)?
+    } else {
+        memexport::current_vertex_registers(inner)?
+    };
+    let regs = &registers.insert((decoded, known)).0;
     if regs.len() != 256 { return None; }
 
     // The constant buffers: `None` if nothing is bound
