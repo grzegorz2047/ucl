@@ -8,10 +8,17 @@
 //! Shaders that `rewrite_table_to_buffer` could convert read the table from a small dynamic
 //! buffer. The driver renames that at each change, which is cheaper than a texture update.
 //! All other shaders keep the texture. `pick_tables` binds shader and view as a pair.
+//!
+//! The ring has a dynamic buffer too, if only one stage reads it. Blocks that no draw can read
+//! yet are appended to it. A changed block that a draw can still read discards the old content,
+//! and then each draw appends the blocks it needs. Command lists, geometry shaders and remaps
+//! get the title's own buffer, which is brought up to date first.
 use super::*;
-use crate::hle::d3d11x_dxbc::RING_SLOT;
-pub(super) use crate::hle::d3d11x_dxbc::TABLE_SLOT;
+use crate::hle::d3d11x_dxbc::{RING_SLOT, TABLE_SLOT};
 use crate::hle::kernelx::process::enter_no_suspend;
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_FEATURE_D3D11_OPTIONS, D3D11_FEATURE_DATA_D3D11_OPTIONS, D3D11_MAP_WRITE_NO_OVERWRITE,
+};
 
 /// One table entry places four registers of 16 bytes.
 const BLOCK: usize = 64;
@@ -25,41 +32,69 @@ const GEOMETRY: u8 = 0b1110;
 const PAGE: usize = 4096;
 thread_local! { static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) }; }
 
-/// The table's second home, for converted shaders.
+/// The second home of a ring, or of a table for converted shaders.
 #[derive(Default)]
-struct TableBuffer {
+struct DynamicBuffer {
     host: Option<(RetainedPc, RetainedPc)>, // buffer and view
     failed: bool,
     /// Host context that filled the buffer, or 0. If set, `data` and `known` tell what the
-    /// buffer holds, and the texture is out of date.
+    /// buffer holds, and the title's resource is out of date.
     filled_by: usize,
+    /// Blocks of a ring that were written since the last discard, so a draw can read them.
+    /// Empty if the next write has to discard.
+    written: Vec<bool>,
 }
 
-unsafe fn create_table_buffer(texture: *mut c_void) -> Option<(RetainedPc, RetainedPc)> {
-    let get_device: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) = std::mem::transmute(pc_slot(texture, 3));
+/// Whether the driver lets us append to a buffer that shaders read.
+unsafe fn can_append(dev: *mut c_void) -> bool {
+    let Some(dev) = ID3D11Device::from_raw_borrowed(&dev) else { return false };
+    let mut options = D3D11_FEATURE_DATA_D3D11_OPTIONS::default();
+    let size = std::mem::size_of_val(&options) as u32;
+    dev.CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS, ptr::addr_of_mut!(options).cast(), size).is_ok()
+        && options.MapNoOverwriteOnDynamicBufferSRV.as_bool()
+}
+
+/// Creates the dynamic buffer for a ring or table of the title and a view of it.
+unsafe fn create_dynamic_buffer(title: *mut c_void, ring: bool, size: usize) -> Option<(RetainedPc, RetainedPc)> {
+    let get_device: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) = std::mem::transmute(pc_slot(title, 3));
     let mut dev = ptr::null_mut();
-    get_device(texture, &mut dev);
+    get_device(title, &mut dev);
     if dev.is_null() { return None; }
     let dev = RetainedPc(dev);
+    if ring && !can_append(dev.as_ptr()) { return None; }
     let desc = D3D11_BUFFER_DESC {
-        ByteWidth: (ENTRIES * 2) as u32,
+        ByteWidth: size as u32,
         Usage: D3D11_USAGE_DYNAMIC,
         BindFlags: 8, // SHADER_RESOURCE
         CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
-        MiscFlags: 0,
-        StructureByteStride: 0,
+        MiscFlags: if ring { 0x40 /* BUFFER_STRUCTURED */ } else { 0 },
+        StructureByteStride: if ring { 16 } else { 0 },
     };
     let create: unsafe extern "system" fn(*mut c_void, *const D3D11_BUFFER_DESC, *const c_void, *mut *mut c_void) -> HRESULT =
         std::mem::transmute(pc_slot(dev.as_ptr(), 3));
     let mut res = ptr::null_mut();
     if create(dev.as_ptr(), &desc, ptr::null(), &mut res) < 0 || res.is_null() { return None; }
     let res = RetainedPc(res);
-    let desc: [u32; 6] = [57 /* R16_UINT */, 1 /* BUFFER */, 0, ENTRIES as u32, 0, 0];
+    let (format, stride) = if ring { (0, 16) } else { (57 /* R16_UINT */, 2) };
+    let desc: [u32; 6] = [format, 1 /* BUFFER */, 0, (size / stride) as u32, 0, 0];
     let create: unsafe extern "system" fn(*mut c_void, *mut c_void, *const c_void, *mut *mut c_void) -> HRESULT =
         std::mem::transmute(pc_slot(dev.as_ptr(), 7));
     let mut view = ptr::null_mut();
     if create(dev.as_ptr(), res.as_ptr(), desc.as_ptr().cast(), &mut view) < 0 || view.is_null() { return None; }
     Some((res, RetainedPc(view)))
+}
+
+/// Maps a dynamic buffer. Null if the call fails.
+unsafe fn map_buffer(inner: *mut c_void, res: *mut c_void, kind: u32) -> *mut u8 {
+    let map: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32, u32, *mut D3D11MappedSubresourceRaw) -> HRESULT =
+        std::mem::transmute(pc_slot(inner, 14));
+    let mut mapped = D3D11MappedSubresourceRaw { p_data: ptr::null_mut(), row_pitch: 0, depth_pitch: 0 };
+    if map(inner, res, 0, kind, 0, &mut mapped) < 0 { ptr::null_mut() } else { mapped.p_data }
+}
+
+unsafe fn unmap_buffer(inner: *mut c_void, res: *mut c_void) {
+    let unmap: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) = std::mem::transmute(pc_slot(inner, 15));
+    unmap(inner, res, 0);
 }
 
 /// What a host buffer holds and the guest memory behind it. Contexts can share a buffer.
@@ -80,7 +115,7 @@ struct Host {
     foreign: bool,
     /// All writes to `res` are reported: it is no target and not shared.
     plain: bool,
-    buffer: TableBuffer,
+    buffer: DynamicBuffer,
     used: u64,
 }
 
@@ -179,28 +214,96 @@ impl Host {
     }
 
     /// Whether the host buffer `res`, which the context `inner` has bound, holds the `known` blocks.
+    /// Of a ring's dynamic buffer that also takes `written`.
     fn sure(&self, inner: usize, res: usize) -> bool {
         if self.res.as_ptr() as usize == res {
             // While the other buffer is in use, `known` tells nothing about the title's.
             return self.buffer.filled_by == 0 && self.plain && !self.foreign;
         }
-        self.buffer.filled_by == inner // nothing but `fill_buffer` writes it
+        self.buffer.filled_by == inner // nothing but `fill_buffer` and `fill_ring` writes it
     }
 
-    /// Whether the host resource is the original or the table's buffer.
+    /// Whether the host resource is the title's or the dynamic buffer.
     fn owns(&self, res: usize) -> bool {
         self.res.as_ptr() as usize == res || self.buffer.host.as_ref().is_some_and(|(b, _)| b.as_ptr() as usize == res)
+    }
+
+    /// The dynamic buffer and its view, created at the first use. `None` if there can't be one.
+    unsafe fn dynamic(&mut self) -> Option<(*mut c_void, *mut c_void)> {
+        if self.buffer.host.is_none() && !self.buffer.failed {
+            self.buffer.host = create_dynamic_buffer(self.res.as_ptr(), self.ring, self.data.len());
+            self.buffer.failed = self.buffer.host.is_none();
+        }
+        if self.buffer.failed { return None; }
+        self.buffer.host.as_ref().map(|(r, v)| (r.as_ptr(), v.as_ptr()))
+    }
+
+    /// Brings the ring's buffer up to date for one draw. Returns its view, or null if the
+    /// title's buffer has to do.
+    unsafe fn fill_ring(&mut self, inner: *mut c_void, blocks: &[usize]) -> *mut c_void {
+        if !self.ring { return ptr::null_mut(); }
+        let Some((res, view)) = self.dynamic() else { return ptr::null_mut() };
+        if std::mem::replace(&mut self.buffer.filled_by, inner as usize) != inner as usize {
+            self.known.fill(false);
+            self.buffer.written.clear();
+        }
+        let va = self.va;
+        memexport::before_cpu_read(va, self.len);
+        let count = self.known.len();
+        let mut discard = self.buffer.written.is_empty();
+        let mut missing = false;
+        let mut tmp = [0u8; BLOCK];
+        for &b in blocks.iter().filter(|&&b| b < count) {
+            let written = self.buffer.written.get(b) == Some(&true);
+            missing |= !written;
+            let lo = b * BLOCK;
+            let hi = (lo + BLOCK).min(self.len);
+            if lo >= hi { continue; }
+            let buf = &mut tmp[..hi - lo];
+            if !read_guest(va.wrapping_add(lo), buf) || (self.known[b] && self.data[lo..hi] == *buf) { continue; }
+            self.data[lo..hi].copy_from_slice(buf);
+            self.known[b] = true;
+            discard |= written; // an earlier draw needs the old bytes
+        }
+        if !discard && !missing { return view; }
+        let kind = if discard { D3D11_MAP_WRITE_DISCARD } else { D3D11_MAP_WRITE_NO_OVERWRITE };
+        let mapped = map_buffer(inner, res, kind.0 as u32);
+        if mapped.is_null() {
+            self.buffer.failed = true; // `refresh` uploads everything again
+            return ptr::null_mut();
+        }
+        if discard {
+            self.buffer.written.clear();
+            self.buffer.written.resize(count, false);
+        }
+        let mut bytes = 0;
+        for &b in blocks.iter().filter(|&&b| b < count) {
+            if std::mem::replace(&mut self.buffer.written[b], true) { continue; }
+            // Also blocks that can't be read, because a discard leaves garbage in them.
+            let lo = b * BLOCK;
+            let hi = (lo + BLOCK).min(self.data.len());
+            let buf = &mut tmp[..hi - lo];
+            buf.copy_from_slice(&self.data[lo..hi]);
+            apply_gcn_endian_swap(buf, self.endian);
+            ptr::copy_nonoverlapping(buf.as_ptr(), mapped.add(lo), buf.len());
+            bytes += buf.len() as u64;
+        }
+        unmap_buffer(inner, res);
+        STAT_SYNC_CALLS.fetch_add(1, Ordering::Relaxed);
+        STAT_SYNC_BYTES.fetch_add(bytes, Ordering::Relaxed);
+        view
+    }
+
+    /// Goes back to the title's resource and uploads what only the dynamic buffer had.
+    unsafe fn restore(&mut self, inner: *mut c_void) {
+        let blocks: Vec<usize> = (0..self.known.len()).filter(|&b| !self.ring || self.known[b]).collect();
+        self.refresh(inner, blocks.into_iter());
     }
 
     /// Brings the table's buffer up to date. Returns its view, or null if the texture has to do.
     unsafe fn fill_buffer(&mut self, inner: *mut c_void) -> *mut c_void {
         if self.endian != 0 { return ptr::null_mut(); } // only `refresh` swaps bytes
-        if self.buffer.host.is_none() && !self.buffer.failed {
-            self.buffer.host = create_table_buffer(self.res.as_ptr());
-            self.buffer.failed = self.buffer.host.is_none();
-        }
-        if self.buffer.failed { return ptr::null_mut(); }
-        let Some((res, view)) = self.buffer.host.as_ref().map(|(r, v)| (r.as_ptr(), v.as_ptr())) else { return ptr::null_mut() };
+        let Some((res, view)) = self.dynamic() else { return ptr::null_mut() };
         if std::mem::replace(&mut self.buffer.filled_by, inner as usize) != inner as usize { self.known.fill(false); }
         let va = self.va;
         memexport::before_cpu_read(va, self.len);
@@ -208,17 +311,14 @@ impl Host {
         if runs.is_empty() {
             return if self.known.contains(&false) { ptr::null_mut() } else { view };
         }
-        let map: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32, u32, *mut D3D11MappedSubresourceRaw) -> HRESULT =
-            std::mem::transmute(pc_slot(inner, 14));
-        let unmap: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) = std::mem::transmute(pc_slot(inner, 15));
-        let mut mapped = D3D11MappedSubresourceRaw { p_data: ptr::null_mut(), row_pitch: 0, depth_pitch: 0 };
-        if map(inner, res, 0, D3D11_MAP_WRITE_DISCARD.0 as u32, 0, &mut mapped) < 0 || mapped.p_data.is_null() {
+        let mapped = map_buffer(inner, res, D3D11_MAP_WRITE_DISCARD.0 as u32);
+        if mapped.is_null() {
             // The device was removed or has no memory left, so don't try it at every draw.
             self.buffer.failed = true;
             return ptr::null_mut();
         }
-        ptr::copy_nonoverlapping(self.data.as_ptr(), mapped.p_data, self.data.len());
-        unmap(inner, res, 0);
+        ptr::copy_nonoverlapping(self.data.as_ptr(), mapped, self.data.len());
+        unmap_buffer(inner, res);
         STAT_SYNC_CALLS.fetch_add(1, Ordering::Relaxed);
         STAT_SYNC_BYTES.fetch_add(self.data.len() as u64, Ordering::Relaxed);
         view
@@ -256,6 +356,8 @@ struct TableStage {
     /// Buffer view that is bound in place of the title's view, or null. The view shadow keeps
     /// the title's. The host's binding keeps this one alive.
     view: *mut c_void,
+    /// The same for the ring.
+    ring_view: *mut c_void,
 }
 
 /// Table bindings of an immediate ABI v2 context.
@@ -265,12 +367,16 @@ pub(super) struct Tables {
     geometry: u8,
     /// Bits of the stages that a slot remap gave the table, or another view in its place.
     remapped: u8,
+    /// The same for the ring.
+    ring_remapped: u8,
 }
 
 impl Tables {
     pub(super) fn new() -> Self {
-        let stage = |_| TableStage { shader: RetainedChild(ptr::null_mut()), buffer_shader: false, view: ptr::null_mut() };
-        Self { stages: std::array::from_fn(stage), geometry: 0, remapped: 0 }
+        let stage = |_| TableStage {
+            shader: RetainedChild(ptr::null_mut()), buffer_shader: false, view: ptr::null_mut(), ring_view: ptr::null_mut(),
+        };
+        Self { stages: std::array::from_fn(stage), geometry: 0, remapped: 0, ring_remapped: 0 }
     }
 }
 
@@ -312,58 +418,92 @@ pub(super) unsafe fn note_geometry(this: *mut c_void, slot: usize, shader: *mut 
     if shader.is_null() { t.geometry &= !bit } else { t.geometry |= bit }
 }
 
-/// The host gets the title's views at these slots, so a buffer at the table's is gone.
+/// The host gets the title's views at these slots, so a dynamic buffer there is gone.
 pub(super) unsafe fn note_views(this: *mut c_void, stage: usize, start: usize, count: usize) {
-    if !(start..start.saturating_add(count)).contains(&(TABLE_SLOT as usize)) { return; }
+    let range = start..start.saturating_add(count);
+    let table = range.contains(&(TABLE_SLOT as usize));
+    let ring = range.contains(&(RING_SLOT as usize));
+    if !table && !ring { return; }
     let Some(t) = tables(this) else { return };
-    t.remapped &= !(1 << stage);
-    if let Some(i) = STAGES.iter().position(|s| s.0 == stage) { t.stages[i].view = ptr::null_mut(); }
+    let i = STAGES.iter().position(|s| s.0 == stage);
+    if table {
+        t.remapped &= !(1 << stage);
+        if let Some(i) = i { t.stages[i].view = ptr::null_mut(); }
+    }
+    if ring {
+        t.ring_remapped &= !(1 << stage);
+        if let Some(i) = i { t.stages[i].ring_view = ptr::null_mut(); }
+    }
 }
 
-/// Brings the textures up to date whose tables this context has only put into buffers.
-unsafe fn restore_textures(inner: *mut c_void) {
+/// Brings the title's resources up to date that this context has only put into dynamic buffers.
+unsafe fn restore_resources(inner: *mut c_void) {
     let mut hosts = HOSTS.lock().unwrap();
     for h in hosts.iter_mut().filter(|h| h.buffer.filled_by == inner as usize) {
-        h.refresh(inner, 0..(ENTRIES * 2).div_ceil(BLOCK));
+        h.restore(inner);
     }
+}
+
+/// Whether the views of a slot may be replaced by one of a dynamic buffer. Another slot that gets
+/// the title's view of it needs the title's resource.
+pub(super) fn has_buffer(slot: usize) -> bool {
+    [TABLE_SLOT, RING_SLOT].contains(&(slot as u32))
 }
 
 /// A remap changes host slots but not the shadow, so what these stages read is unknown.
 pub(super) unsafe fn note_remap(this: *mut c_void, stage: usize, start: usize, count: usize, from_table: bool) {
     let onto_table = (start..start + count).contains(&(TABLE_SLOT as usize));
-    if !from_table && !onto_table { return; }
-    if onto_table { note_views(this, stage, start, count); }
-    if let Some(t) = tables(this) { t.remapped |= 1 << stage; }
-    // A dispatch can read the texture before the next draw sees the remap.
-    if from_table && stage == 5 && active() { restore_textures((*(this as *const D3D11ContextXV2Obj)).inner); }
+    let onto_ring = (start..start + count).contains(&(RING_SLOT as usize));
+    if !from_table && !onto_table && !onto_ring { return; }
+    note_views(this, stage, start, count);
+    if let Some(t) = tables(this) {
+        if from_table || onto_table { t.remapped |= 1 << stage; }
+        if onto_ring { t.ring_remapped |= 1 << stage; }
+    }
+    // A dispatch can read the resources before the next draw sees the remap.
+    if from_table && stage == 5 && active() { restore_resources((*(this as *const D3D11ContextXV2Obj)).inner); }
 }
 
-/// True if the title binds the view again whose table the host already has as a buffer.
+/// True if the title binds the view again whose table or ring the host already has as a buffer.
 pub(super) unsafe fn keeps_buffer(this: *mut c_void, set_views: usize, slot: u32, view: *mut c_void) -> bool {
-    if slot != TABLE_SLOT { return false; }
     let (Some(t), Some(i)) = (tables(this), STAGES.iter().position(|s| s.2 == set_views)) else { return false };
+    let buffer = match slot {
+        TABLE_SLOT => t.stages[i].view,
+        RING_SLOT => t.stages[i].ring_view,
+        _ => return false,
+    };
     let shadow = &*(*(this as *const D3D11ContextXV2Obj)).srv_shadow;
-    !t.stages[i].view.is_null() && shadow[STAGES[i].0][slot as usize].as_ptr() == view
+    !buffer.is_null() && shadow[STAGES[i].0][slot as usize].as_ptr() == view
 }
 
-/// Goes back to the title's own shaders and views until it sets a shader again. For command
-/// lists, which are recorded without the buffer, and for titles that read the state back.
+/// Goes back to the title's own shaders and views. For command lists, which are recorded
+/// without the buffers, and for titles that read the state back. The table stays in its
+/// texture until the title sets a shader again, the ring only until the next draw.
 pub(super) unsafe fn leave_buffers(this: *mut c_void, inner: *mut c_void) {
     let Some(t) = tables(this) else { return };
     if active() {
-        // Also the textures that no stage has now, such as after ClearState. A list can bind or
+        // Also the resources that no stage has now, such as after ClearState. A list can bind or
         // write them, and a later refresh would replace what it wrote. Other contexts keep
         // theirs, because only the context that filled a buffer can use the resources.
-        restore_textures(inner);
+        restore_resources(inner);
     }
+    let shadow = &*(*(this as *const D3D11ContextXV2Obj)).srv_shadow;
     let mut used = false;
-    for (s, (_, set, _)) in t.stages.iter_mut().zip(STAGES) {
+    for (s, (stage, set, set_views)) in t.stages.iter_mut().zip(STAGES) {
         let shader = std::mem::replace(&mut s.shader, RetainedChild(ptr::null_mut()));
-        used |= !shader.as_ptr().is_null() || !s.view.is_null();
+        used |= !shader.as_ptr().is_null() || !s.view.is_null() || !s.ring_view.is_null();
         if std::mem::take(&mut s.buffer_shader) { set_host_shader(inner, set, unwrap_pc_child(shader.as_ptr())); }
+        if !std::mem::replace(&mut s.view, ptr::null_mut()).is_null() {
+            bind_raw_pc_slot(inner, set_views, TABLE_SLOT, shadow[stage][TABLE_SLOT as usize].as_ptr());
+        }
+        if !std::mem::replace(&mut s.ring_view, ptr::null_mut()).is_null() {
+            bind_raw_pc_slot(inner, set_views, RING_SLOT, shadow[stage][RING_SLOT as usize].as_ptr());
+        }
     }
-    // Binds the texture again.
-    if used { refresh_ctx(this, inner); }
+    if !used || !active() { return; }
+    // A list inherits table and ring, and the title can have changed them since the last draw.
+    let all_known = refresh_from_shadow(&mut HOSTS.lock().unwrap(), inner, shadow, [false; 2], None);
+    if !all_known { refresh(inner); }
 }
 
 /// Decides per stage where the draw reads its table and binds the shader and the view for it.
@@ -372,9 +512,9 @@ unsafe fn pick_tables(hosts: &mut [Host], inner: *mut c_void, shadow: &[[Retaine
     let mut filled = [false; 2];
     let geometry = t.geometry;
     let remapped = t.remapped & (geometry | !GEOMETRY) != 0;
-    // A command list took these textures over. Leave there what their buffers had.
+    // A command list took these resources over. Leave there what their buffers had.
     for h in hosts.iter_mut().filter(|h| h.eager && h.buffer.filled_by == inner as usize) {
-        h.refresh(inner, 0..(ENTRIES * 2).div_ceil(BLOCK));
+        h.restore(inner);
     }
     for (i, (stage, set, set_views)) in STAGES.into_iter().enumerate() {
         let s = &mut t.stages[i];
@@ -572,7 +712,7 @@ pub(super) unsafe fn bind(
             None => {
                 add(&mut hosts, Host {
                     res: RetainedPc::from_raw(res), srv: RetainedPc(ptr::null_mut()), ring, eager: true, va, len: 0, endian,
-                    data: Vec::new(), known: Vec::new(), buffer: TableBuffer::default(), foreign: false, plain, used: 0,
+                    data: Vec::new(), known: Vec::new(), buffer: DynamicBuffer::default(), foreign: false, plain, used: 0,
                 });
             }
         }
@@ -597,7 +737,7 @@ unsafe fn bind_in(
     let short = len < if ring { BLOCK } else { size };
     if let Some(i) = found {
         if hosts[i].eager {
-            hosts[i].buffer.filled_by = 0; // the caller writes the texture
+            hosts[i].buffer.filled_by = 0; // the caller writes the title's resource
             hosts[i].known.fill(false);
             return false;
         }
@@ -610,10 +750,10 @@ unsafe fn bind_in(
     if short { return false; }
     let i = found.unwrap_or_else(|| add(hosts, Host {
         res: RetainedPc::from_raw(res), srv: RetainedPc(ptr::null_mut()), ring, eager: false, va, len, endian,
-        data: vec![0; size], known: vec![false; size.div_ceil(BLOCK)], buffer: TableBuffer::default(), foreign: false, plain, used: 0,
+        data: vec![0; size], known: vec![false; size.div_ceil(BLOCK)], buffer: DynamicBuffer::default(), foreign: false, plain, used: 0,
     }));
     let h = &mut hosts[i];
-    // The table's own buffer was not written, and `refresh` fills the texture anew after its use.
+    // The dynamic buffer was not written, and `refresh` fills the title's resource anew after its use.
     let foreign = std::mem::take(&mut h.foreign) && h.buffer.filled_by == 0;
     if foreign || h.endian != endian { h.known.fill(false); }
     (h.va, h.len, h.endian) = (va, len, endian);
@@ -649,8 +789,11 @@ pub(super) unsafe fn note_srv(res: *mut c_void, srv: *mut c_void) {
     note_srv_in(&mut hosts, res, srv);
 }
 
-/// `filled` tells that the table is in its buffer and up to date.
-unsafe fn refresh_pair(hosts: &mut [Host], inner: *mut c_void, ring: usize, table: Option<usize>, filled: bool) {
+/// `filled` tells that the table is in its buffer and up to date. With `append`, the constants
+/// go to the ring's dynamic buffer if there is one. Returns its view then, else null.
+unsafe fn refresh_pair(
+    hosts: &mut [Host], inner: *mut c_void, ring: usize, table: Option<usize>, filled: bool, append: bool,
+) -> *mut c_void {
     let now = hosts.iter().map(|h| h.used).max().unwrap_or(0) + 1;
     for i in [Some(ring), table].into_iter().flatten() { hosts[i].used = now; }
     if let Some(t) = table {
@@ -661,30 +804,51 @@ unsafe fn refresh_pair(hosts: &mut [Host], inner: *mut c_void, ring: usize, tabl
             if n < ENTRIES { blocks[n] = b; n += 1; }
         }
         blocks[..n].sort_unstable();
+        if append {
+            let view = hosts[ring].fill_ring(inner, &blocks[..n]);
+            if !view.is_null() { return view; }
+        }
         hosts[ring].refresh(inner, blocks[..n].iter().copied());
     } else {
         let count = hosts[ring].known.len();
         hosts[ring].refresh(inner, 0..count);
     }
+    ptr::null_mut()
 }
 
 /// Returns `false` if a stage has a view at the ring's slot that `note_srv` has not seen.
+/// Without `tables`, all constants go to the title's own resources and no view changes.
 unsafe fn refresh_from_shadow(
     hosts: &mut [Host], inner: *mut c_void, shadow: &[[RetainedPc; 128]; 6], filled: [bool; 2],
+    mut tables: Option<&mut Tables>,
 ) -> bool {
     let mut all_known = true;
-    for (stage, filled) in [0usize, 4usize].into_iter().zip(filled) {
+    for (i, (stage, _, set_views)) in STAGES.into_iter().enumerate() {
         let ring_srv = shadow[stage][RING_SLOT as usize].as_ptr();
         if ring_srv.is_null() { continue; }
-        let Some(ring) = hosts.iter().position(|h| h.srv.as_ptr() == ring_srv && !h.eager) else {
+        let mut view = ptr::null_mut();
+        if let Some(ring) = hosts.iter().position(|h| h.srv.as_ptr() == ring_srv && !h.eager) {
+            let table_srv = shadow[stage][TABLE_SLOT as usize].as_ptr();
+            let table = (!table_srv.is_null())
+                .then(|| hosts.iter().position(|h| h.srv.as_ptr() == table_srv && !h.eager))
+                .flatten();
+            // Any other stage that reads this ring has the title's buffer.
+            let append = tables.as_deref().is_some_and(|t| {
+                (t.remapped | t.ring_remapped) & (t.geometry | !GEOMETRY) == 0
+                    && shadow[STAGES[1 - i].0][RING_SLOT as usize].as_ptr() != ring_srv
+                    && !(1..4).any(|g| t.geometry & (1 << g) != 0 && shadow[g][RING_SLOT as usize].as_ptr() == ring_srv)
+            });
+            view = refresh_pair(hosts, inner, ring, table, filled[i], append);
+        } else {
             all_known = false;
-            continue;
-        };
-        let table_srv = shadow[stage][TABLE_SLOT as usize].as_ptr();
-        let table = (!table_srv.is_null())
-            .then(|| hosts.iter().position(|h| h.srv.as_ptr() == table_srv && !h.eager))
-            .flatten();
-        refresh_pair(hosts, inner, ring, table, filled);
+        }
+        if let Some(t) = tables.as_deref_mut() {
+            let s = &mut t.stages[i];
+            if s.ring_view != view {
+                bind_raw_pc_slot(inner, set_views, RING_SLOT, if view.is_null() { ring_srv } else { view });
+                s.ring_view = view;
+            }
+        }
     }
     all_known
 }
@@ -696,7 +860,7 @@ pub(super) unsafe fn refresh_ctx(this: *mut c_void, inner: *mut c_void) {
         let shadow = &*(*(this as *const D3D11ContextXV2Obj)).srv_shadow;
         let mut hosts = HOSTS.lock().unwrap();
         let filled = pick_tables(&mut hosts, inner, shadow, t);
-        if refresh_from_shadow(&mut hosts, inner, shadow, filled) { return; }
+        if refresh_from_shadow(&mut hosts, inner, shadow, filled, Some(t)) { return; }
     }
     refresh(inner);
 }
@@ -705,15 +869,17 @@ pub(super) unsafe fn refresh_ctx(this: *mut c_void, inner: *mut c_void) {
 pub(super) unsafe fn refresh(inner: *mut c_void) {
     if !active() { return; }
     for getter in PC_STAGES {
-        let Some(ring) = bound(inner, getter, RING_SLOT) else { continue };
+        let Some(bound_ring) = bound(inner, getter, RING_SLOT) else { continue };
         let table = bound(inner, getter, TABLE_SLOT);
         let mut hosts = HOSTS.lock().unwrap();
         let find = |hosts: &[Host], res| hosts.iter().position(|h| h.owns(res) && !h.eager);
-        let Some(ring) = find(&hosts, ring) else { continue };
+        let Some(ring) = find(&hosts, bound_ring) else { continue };
+        // `refresh_from_shadow` has filled a buffer that is bound.
+        if hosts[ring].res.as_ptr() as usize != bound_ring { continue; }
         let found = table.and_then(|t| find(&hosts, t));
         // `pick_tables` has filled a buffer that is bound.
         let filled = found.is_some_and(|t| Some(hosts[t].res.as_ptr() as usize) != table);
-        refresh_pair(&mut hosts, inner, ring, found, filled);
+        refresh_pair(&mut hosts, inner, ring, found, filled, false);
     }
 }
 
@@ -748,10 +914,12 @@ fn registers_in(hosts: &[Host], inner: *mut c_void, ring: usize, table: usize) -
 fn registers(ring: &Host, table: &Host, sure: bool) -> (Vec<[u32; 4]>, u64) {
     let mut out = Vec::with_capacity(ENTRIES * 4);
     let table_known = sure && table.endian == 0 && table.known.iter().all(|&k| k);
+    // Blocks that no draw has needed since a discard hold garbage in the ring's dynamic buffer.
+    let there = |b: usize| ring.buffer.filled_by == 0 || ring.buffer.written.get(b) == Some(&true);
     let mut known = 0u64;
     for (i, b) in entries(&table.data).enumerate() {
         // A block behind the end of the buffer reads zeros.
-        let block_known = b * BLOCK >= ring.data.len() || ring.known[b] && (b + 1) * BLOCK <= ring.len;
+        let block_known = b * BLOCK >= ring.data.len() || ring.known[b] && there(b) && (b + 1) * BLOCK <= ring.len;
         known |= u64::from(table_known && block_known) << i;
         let mut block = ring.data.get(b * BLOCK..(b + 1) * BLOCK).map_or([0; BLOCK], |s| s.try_into().unwrap());
         apply_gcn_endian_swap(&mut block, ring.endian);
@@ -773,6 +941,10 @@ mod tests {
 
     type Shadow = [[RetainedPc; 128]; 6];
     type Table = [u8; ENTRIES * 2];
+    /// Bytes of the ring in these tests.
+    const RING: usize = 4 * BLOCK;
+    /// Stands for a `Map` that keeps the content, where 14 is one that discards it.
+    const APPEND: usize = 1014;
 
     /// What is known if the draw has the title's own buffers bound.
     fn registers(ring: &Host, table: &Host) -> (Vec<[u32; 4]>, u64) {
@@ -784,18 +956,33 @@ mod tests {
         std::array::from_fn(|_| std::array::from_fn(|_| RetainedPc(ptr::null_mut())))
     }
 
-    /// Object of the host. Only the device uses `made`: its next buffer and view.
+    /// Object of the host. A view has the resource `res`. Only the device uses the rest: buffer
+    /// and view for the table and for the ring, and whether it can append.
     #[repr(C)]
-    struct HostObj { vtbl: *const [usize; 128], dev: *mut c_void, made: [*mut c_void; 2] }
+    struct HostObj {
+        vtbl: *const [usize; 128], dev: *mut c_void, res: *mut c_void, made: [*mut c_void; 4], appends: bool,
+    }
 
     /// Context of the host. A call is its slot and the object it got.
     #[repr(C)]
     struct HostCtx {
         vtbl: *const [usize; 128], calls: Vec<(usize, *mut c_void)>, buffer: Table, texture: Table, map_hr: HRESULT,
+        /// The title's buffer and view of the ring, the dynamic buffer and its view.
+        ring_objs: [*mut c_void; 4],
+        ring_title: [u8; RING],
+        ring_buffer: [u8; RING],
+        /// View at the ring's slot of the vertex and the pixel stage.
+        ring_bound: [*mut c_void; 2],
     }
 
     unsafe extern "system" fn host_count(_: *mut c_void) -> u32 { 1 }
     unsafe extern "system" fn host_get_device(this: *mut c_void, out: *mut *mut c_void) { *out = (*this.cast::<HostObj>()).dev; }
+    unsafe extern "system" fn host_get_resource(this: *mut c_void, out: *mut *mut c_void) { *out = (*this.cast::<HostObj>()).res; }
+    unsafe extern "system" fn host_feature(this: *mut c_void, _: i32, out: *mut c_void, _: u32) -> HRESULT {
+        let options = &mut *out.cast::<D3D11_FEATURE_DATA_D3D11_OPTIONS>();
+        options.MapNoOverwriteOnDynamicBufferSRV = (*this.cast::<HostObj>()).appends.into();
+        S_OK
+    }
     unsafe extern "system" fn host_texture_desc(_: *mut c_void, out: *mut D3D11_TEXTURE1D_DESC) {
         (*out).Width = ENTRIES as u32;
         (*out).Usage = D3D11_USAGE_DEFAULT;
@@ -803,15 +990,21 @@ mod tests {
     unsafe extern "system" fn host_create_buffer(
         this: *mut c_void, desc: *const D3D11_BUFFER_DESC, _: *const c_void, out: *mut *mut c_void,
     ) -> HRESULT {
-        assert_eq!(((*desc).ByteWidth, (*desc).Usage), (128, D3D11_USAGE_DYNAMIC));
-        *out = (*this.cast::<HostObj>()).made[0];
+        let desc = &*desc;
+        let ring = desc.StructureByteStride != 0;
+        let expected = if ring { (RING as u32, 0x40, 16) } else { (128, 0, 0) };
+        assert_eq!((desc.ByteWidth, desc.MiscFlags, desc.StructureByteStride), expected);
+        assert_eq!(desc.Usage, D3D11_USAGE_DYNAMIC);
+        *out = (*this.cast::<HostObj>()).made[if ring { 2 } else { 0 }];
         S_OK
     }
     unsafe extern "system" fn host_create_view(
-        this: *mut c_void, _: *mut c_void, desc: *const [u32; 6], out: *mut *mut c_void,
+        this: *mut c_void, res: *mut c_void, desc: *const [u32; 6], out: *mut *mut c_void,
     ) -> HRESULT {
-        assert_eq!(*desc, [57, 1, 0, 64, 0, 0]);
-        *out = (*this.cast::<HostObj>()).made[1];
+        let made = (*this.cast::<HostObj>()).made;
+        let ring = res == made[2];
+        assert_eq!(*desc, if ring { [0, 1, 0, 16, 0, 0] } else { [57, 1, 0, 64, 0, 0] });
+        *out = made[if ring { 3 } else { 1 }];
         S_OK
     }
     unsafe extern "system" fn host_set_shader<const SLOT: usize>(
@@ -820,16 +1013,25 @@ mod tests {
         (*this.cast::<HostCtx>()).calls.push((SLOT, pc));
     }
     unsafe extern "system" fn host_set_views<const SLOT: usize>(this: *mut c_void, slot: u32, n: u32, views: *const *mut c_void) {
-        assert_eq!((slot, n), (TABLE_SLOT, 1));
-        (*this.cast::<HostCtx>()).calls.push((SLOT, *views));
+        let ctx = &mut *this.cast::<HostCtx>();
+        let ring = ctx.ring_objs.contains(&*views);
+        assert_eq!((slot, n), (if ring { RING_SLOT } else { TABLE_SLOT }, 1));
+        if ring { ctx.ring_bound[usize::from(SLOT == 8)] = *views; }
+        ctx.calls.push((SLOT, *views));
+    }
+    unsafe extern "system" fn host_get_views<const STAGE: usize>(this: *mut c_void, slot: u32, _: u32, out: *mut *mut c_void) {
+        *out = if slot == RING_SLOT { (*this.cast::<HostCtx>()).ring_bound[STAGE] } else { ptr::null_mut() };
     }
     unsafe extern "system" fn host_map(
         this: *mut c_void, res: *mut c_void, _: u32, kind: u32, _: u32, out: *mut D3D11MappedSubresourceRaw,
     ) -> HRESULT {
-        assert_eq!(kind, D3D11_MAP_WRITE_DISCARD.0 as u32);
         let ctx = &mut *this.cast::<HostCtx>();
-        ctx.calls.push((14, res));
-        (*out).p_data = ctx.buffer.as_mut_ptr();
+        let ring = res == ctx.ring_objs[2];
+        let append = ring && kind == D3D11_MAP_WRITE_NO_OVERWRITE.0 as u32;
+        assert!(append || kind == D3D11_MAP_WRITE_DISCARD.0 as u32);
+        ctx.calls.push((if append { APPEND } else { 14 }, res));
+        if ring && !append { ctx.ring_buffer.fill(0xEE); } // garbage
+        (*out).p_data = if ring { ctx.ring_buffer.as_mut_ptr() } else { ctx.buffer.as_mut_ptr() };
         ctx.map_hr
     }
     unsafe extern "system" fn host_unmap(_: *mut c_void, _: *mut c_void, _: u32) {}
@@ -838,7 +1040,11 @@ mod tests {
     ) {
         let ctx = &mut *this.cast::<HostCtx>();
         let (lo, hi) = area.as_ref().map_or((0, ENTRIES), |a| (a.left as usize, a.right as usize));
-        ctx.texture[lo * 2..hi * 2].copy_from_slice(std::slice::from_raw_parts(src.cast::<u8>(), (hi - lo) * 2));
+        if res == ctx.ring_objs[0] {
+            ctx.ring_title[lo..hi].copy_from_slice(std::slice::from_raw_parts(src.cast::<u8>(), hi - lo));
+        } else {
+            ctx.texture[lo * 2..hi * 2].copy_from_slice(std::slice::from_raw_parts(src.cast::<u8>(), (hi - lo) * 2));
+        }
         ctx.calls.push((48, res));
     }
     unsafe extern "system" fn host_clear_state(this: *mut c_void) {
@@ -847,22 +1053,34 @@ mod tests {
 
     /// A host context, a table texture with the title's view of it, the buffer and view that the
     /// device makes for it, and a converted shader. `own` is a view of the title's own.
+    /// The last four objects are the same for a ring.
     struct Rig {
         texture: *mut c_void, title: *mut c_void, buffer: *mut c_void, view: *mut c_void,
         plain: *mut c_void, converted: *mut c_void, own: *mut c_void,
-        shader: *mut c_void, ctx: *mut HostCtx, inner: *mut c_void,
+        shader: *mut c_void, ctx: *mut HostCtx, inner: *mut c_void, dev: *mut HostObj,
+        ring: *mut c_void, ring_title: *mut c_void, ring_buffer: *mut c_void, ring_view: *mut c_void,
     }
 
     impl Rig {
         unsafe fn take_calls(&self) -> Vec<(usize, *mut c_void)> { std::mem::take(&mut (*self.ctx).calls) }
         unsafe fn in_buffer(&self) -> Table { (*self.ctx).buffer }
         unsafe fn in_texture(&self) -> Table { (*self.ctx).texture }
+        /// First byte of a block in the ring's dynamic buffer and in the title's.
+        unsafe fn in_ring_buffer(&self, block: usize) -> u8 { (*self.ctx).ring_buffer[block * BLOCK] }
+        unsafe fn in_ring_title(&self, block: usize) -> u8 { (*self.ctx).ring_title[block * BLOCK] }
+
+        unsafe fn ring(&self, guest: &[u8]) -> Host {
+            Host {
+                res: RetainedPc::from_raw(self.ring), srv: RetainedPc::from_raw(self.ring_title), ring: true,
+                ..self.table(guest)
+            }
+        }
 
         unsafe fn table(&self, guest: &[u8]) -> Host {
             Host {
                 res: RetainedPc::from_raw(self.texture), srv: RetainedPc::from_raw(self.title), ring: false, eager: false,
                 va: guest.as_ptr() as usize, len: guest.len(), endian: 0, data: vec![0; guest.len()],
-                known: vec![false; guest.len().div_ceil(BLOCK)], buffer: TableBuffer::default(), foreign: false, plain: true, used: 0,
+                known: vec![false; guest.len().div_ceil(BLOCK)], buffer: DynamicBuffer::default(), foreign: false, plain: true, used: 0,
             }
         }
 
@@ -880,23 +1098,35 @@ mod tests {
         let [obj_vtbl, dev_vtbl, ctx_vtbl] = VTBLS.get_or_init(|| {
             let (mut obj, mut dev, mut ctx) = ([0usize; 128], [0usize; 128], [0usize; 128]);
             (obj[1], obj[2]) = (host_count as usize, host_count as usize);
-            (obj[3], obj[10]) = (host_get_device as usize, host_texture_desc as usize);
+            (obj[3], obj[7], obj[10]) = (host_get_device as usize, host_get_resource as usize, host_texture_desc as usize);
             (dev[1], dev[2]) = (host_count as usize, host_count as usize);
-            (dev[3], dev[7]) = (host_create_buffer as usize, host_create_view as usize);
+            (dev[3], dev[7], dev[33]) = (host_create_buffer as usize, host_create_view as usize, host_feature as usize);
             (ctx[11], ctx[25]) = (host_set_shader::<11> as usize, host_set_views::<25> as usize);
             (ctx[9], ctx[8]) = (host_set_shader::<9> as usize, host_set_views::<8> as usize);
             (ctx[14], ctx[15], ctx[48]) = (host_map as usize, host_unmap as usize, host_update as usize);
+            (ctx[84], ctx[73]) = (host_get_views::<0> as usize, host_get_views::<1> as usize);
             ctx[110] = host_clear_state as usize;
             [obj, dev, ctx]
         });
-        let mut objs: [HostObj; 7] =
-            std::array::from_fn(|_| HostObj { vtbl: obj_vtbl, dev: ptr::null_mut(), made: [ptr::null_mut(); 2] });
+        let null = ptr::null_mut();
+        let mut objs: [HostObj; 11] = std::array::from_fn(|_| HostObj {
+            vtbl: obj_vtbl, dev: null, res: null, made: [null; 4], appends: false,
+        });
         let base = objs.as_mut_ptr();
-        let [texture, title, buffer, view, plain, converted, own]: [*mut c_void; 7] = std::array::from_fn(|i| base.add(i).cast());
-        let mut dev = HostObj { vtbl: dev_vtbl, dev: ptr::null_mut(), made: [buffer, view] };
-        (*base).dev = ptr::addr_of_mut!(dev).cast();
+        let [texture, title, buffer, view, plain, converted, own, ring, ring_title, ring_buffer, ring_view]: [*mut c_void; 11] =
+            std::array::from_fn(|i| base.add(i).cast());
+        let mut dev = HostObj {
+            vtbl: dev_vtbl, dev: null, res: null, made: [buffer, view, ring_buffer, ring_view], appends: true,
+        };
+        let dev = ptr::addr_of_mut!(dev);
+        (*base).dev = dev.cast();
+        (*base.add(7)).dev = dev.cast();
+        (*base.add(8)).res = ring;
+        (*base.add(10)).res = ring_buffer;
         let mut ctx = HostCtx {
             vtbl: ctx_vtbl, calls: Vec::new(), buffer: [0; ENTRIES * 2], texture: [0; ENTRIES * 2], map_hr: S_OK,
+            ring_objs: [ring, ring_title, ring_buffer, ring_view], ring_title: [0; RING], ring_buffer: [0; RING],
+            ring_bound: [null; 2],
         };
         let ctx = ptr::addr_of_mut!(ctx);
         let mut wrap: D3D11ChildObj = std::mem::zeroed();
@@ -905,7 +1135,10 @@ mod tests {
         wrap.inner = plain;
         wrap.table_shader = RetainedPc(converted);
         let shader = ptr::addr_of_mut!(wrap).cast();
-        test(&Rig { texture, title, buffer, view, plain, converted, own, shader, ctx, inner: ctx.cast() });
+        test(&Rig {
+            texture, title, buffer, view, plain, converted, own, shader, ctx, inner: ctx.cast(), dev,
+            ring, ring_title, ring_buffer, ring_view,
+        });
     }
 
     /// Puts a host into the global list and the ring into use for this test.
@@ -932,7 +1165,7 @@ mod tests {
         let mut guest = vec![0u8; 8 * BLOCK];
         let mut h = Host {
             res: RetainedPc(ptr::null_mut()), srv: RetainedPc(ptr::null_mut()), ring: true, eager: false, va: 0, len: guest.len(), endian: 0,
-            data: vec![0; guest.len()], known: vec![false; 8], buffer: TableBuffer::default(), foreign: false, plain: true, used: 0,
+            data: vec![0; guest.len()], known: vec![false; 8], buffer: DynamicBuffer::default(), foreign: false, plain: true, used: 0,
         };
         let run = |h: &mut Host, guest: &[u8], blocks: &[usize]| h.update(blocks.iter().copied(), |at, out| {
             out.copy_from_slice(&guest[at..at + out.len()]);
@@ -962,7 +1195,7 @@ mod tests {
     fn drops_the_least_recently_used_buffer() {
         let host = |va| Host {
             res: RetainedPc(ptr::null_mut()), srv: RetainedPc(ptr::null_mut()), ring: true, eager: false, va, len: 0, endian: 0,
-            data: Vec::new(), known: Vec::new(), buffer: TableBuffer::default(), foreign: false, plain: true, used: 0,
+            data: Vec::new(), known: Vec::new(), buffer: DynamicBuffer::default(), foreign: false, plain: true, used: 0,
         };
         let mut hosts = Vec::new();
         for va in 0..MAX_HOSTS { assert_eq!(add(&mut hosts, host(va)), va); }
@@ -988,7 +1221,7 @@ mod tests {
     fn tells_which_registers_the_host_holds() {
         let host = |ring, data: Vec<u8>, known| Host {
             res: RetainedPc(ptr::null_mut()), srv: RetainedPc(ptr::null_mut()), ring, eager: false, va: 0,
-            len: data.len(), endian: 0, data, known, buffer: TableBuffer::default(), foreign: false, plain: true, used: 0,
+            len: data.len(), endian: 0, data, known, buffer: DynamicBuffer::default(), foreign: false, plain: true, used: 0,
         };
         let mut ring = host(true, vec![7; 3 * BLOCK], vec![true, false, true]);
         // Blocks 0, 1, 2, and one behind the end
@@ -1083,7 +1316,7 @@ mod tests {
         let mut guest = vec![0u8; 200 * BLOCK];
         let mut h = Host {
             res: RetainedPc(ptr::null_mut()), srv: RetainedPc(ptr::null_mut()), ring: true, eager: false, va: 0, len: guest.len(), endian: 0,
-            data: vec![0; guest.len()], known: vec![false; 200], buffer: TableBuffer::default(), foreign: false, plain: true, used: 0,
+            data: vec![0; guest.len()], known: vec![false; 200], buffer: DynamicBuffer::default(), foreign: false, plain: true, used: 0,
         };
         let run = |h: &mut Host, guest: &[u8], blocks: &[usize]| h.update(blocks.iter().copied(), |at, out| {
             out.copy_from_slice(&guest[at..at + out.len()]);
@@ -1179,7 +1412,7 @@ mod tests {
             ring_mem[2 * BLOCK] = 0xAB;
             let mk = |res: *mut Dummy, ring, va, len| Host {
                 res: RetainedPc::from_raw(res.cast()), srv: RetainedPc(ptr::null_mut()), ring, eager: false,
-                va, len, endian: 0, data: vec![0; len], known: vec![false; len.div_ceil(BLOCK)], buffer: TableBuffer::default(), foreign: false, plain: true, used: 0,
+                va, len, endian: 0, data: vec![0; len], known: vec![false; len.div_ceil(BLOCK)], buffer: DynamicBuffer::default(), foreign: false, plain: true, used: 0,
             };
             let mut hosts = vec![
                 mk(&mut r_res, true, ring_mem.as_ptr() as usize, ring_mem.len()),
@@ -1191,17 +1424,17 @@ mod tests {
             shadow[0][RING_SLOT as usize] = RetainedPc::from_raw(ptr::addr_of_mut!(r_srv).cast());
             shadow[0][TABLE_SLOT as usize] = RetainedPc::from_raw(ptr::addr_of_mut!(t_srv).cast());
             let mut mctx = MockCtx { vtbl: cv, calls: Vec::new() };
-            assert!(refresh_from_shadow(&mut hosts, ptr::addr_of_mut!(mctx).cast(), &shadow, [false; 2]));
+            assert!(refresh_from_shadow(&mut hosts, ptr::addr_of_mut!(mctx).cast(), &shadow, [false; 2], None));
             assert!(mctx.calls.len() >= 2);
             mctx.calls.clear();
-            assert!(refresh_from_shadow(&mut hosts, ptr::addr_of_mut!(mctx).cast(), &shadow, [false; 2]));
+            assert!(refresh_from_shadow(&mut hosts, ptr::addr_of_mut!(mctx).cast(), &shadow, [false; 2], None));
             assert!(mctx.calls.is_empty());
             ring_mem[2 * BLOCK + 4] = 0xCD;
-            assert!(refresh_from_shadow(&mut hosts, ptr::addr_of_mut!(mctx).cast(), &shadow, [false; 2]));
+            assert!(refresh_from_shadow(&mut hosts, ptr::addr_of_mut!(mctx).cast(), &shadow, [false; 2], None));
             assert_eq!(mctx.calls.len(), 1);
             assert_eq!((mctx.calls[0].0, mctx.calls[0].1, mctx.calls[0].2, mctx.calls[0].3[4]), (ptr::addr_of_mut!(r_res) as usize, (2 * BLOCK) as u32, (3 * BLOCK) as u32, 0xCD));
             hosts[0].srv = RetainedPc(ptr::null_mut());
-            assert!(!refresh_from_shadow(&mut hosts, ptr::addr_of_mut!(mctx).cast(), &shadow, [false; 2]));
+            assert!(!refresh_from_shadow(&mut hosts, ptr::addr_of_mut!(mctx).cast(), &shadow, [false; 2], None));
         }
     }
 
@@ -1331,13 +1564,10 @@ mod tests {
     fn tells_what_the_buffer_of_the_table_holds_whoever_writes_the_texture() {
         unsafe { with_host(|h| {
             let guest = [0u8; ENTRIES * 2];
-            let ring = Host {
-                res: RetainedPc::from_raw(h.own), ring: true, len: BLOCK, data: vec![7; BLOCK], known: vec![true],
-                ..h.table(&guest)
-            };
+            let ring = Host { data: vec![7; BLOCK], known: vec![true], ..h.ring(&guest[..BLOCK]) };
             let mut hosts = vec![ring, h.table(&guest)];
             let known_in = |hosts: &[Host], inner, table: *mut c_void| {
-                registers_in(hosts, inner, h.own as usize, table as usize).unwrap().1
+                registers_in(hosts, inner, h.ring as usize, table as usize).unwrap().1
             };
             let known = |hosts: &[Host], table| known_in(hosts, h.inner, table);
             let mut w = Written::default();
@@ -1560,6 +1790,331 @@ mod tests {
             // Deferred contexts always record the texture.
             ctx.srv_shadow = ptr::null_mut();
             assert!(tables(this).is_none());
+        }
+    }
+
+    #[test]
+    fn appends_new_blocks_of_the_ring_and_discards_for_used_ones() {
+        unsafe { with_host(|h| {
+            let mut guest = vec![0u8; RING];
+            for b in 0..4 { guest[b * BLOCK] = b as u8 + 1; }
+            let mut host = h.ring(&guest);
+            let draw = |host: &mut Host, blocks: &[usize]| {
+                assert_eq!(host.fill_ring(h.inner, blocks), h.ring_view);
+                h.take_calls()
+            };
+            let (append, discard) = ([(APPEND, h.ring_buffer)], [(14, h.ring_buffer)]);
+
+            assert_eq!(draw(&mut host, &[0, 0]), discard);
+            assert_eq!((h.in_ring_buffer(0), h.in_ring_buffer(1)), (1, 0xEE));
+            assert!(draw(&mut host, &[0]).is_empty());
+            assert_eq!(draw(&mut host, &[1, 2]), append);
+            assert_eq!((h.in_ring_buffer(0), h.in_ring_buffer(1), h.in_ring_buffer(2)), (1, 2, 3));
+
+            // An earlier draw reads block 0.
+            guest[0] = 9;
+            assert_eq!(draw(&mut host, &[0, 3]), discard);
+            assert_eq!((h.in_ring_buffer(0), h.in_ring_buffer(1), h.in_ring_buffer(3)), (9, 0xEE, 4));
+            // Block 1 is the same as before, but the discard has lost it.
+            assert_eq!(draw(&mut host, &[1]), append);
+            assert_eq!((h.in_ring_buffer(0), h.in_ring_buffer(1)), (9, 2));
+            guest[3 * BLOCK] = 8;
+            assert_eq!(draw(&mut host, &[3]), discard);
+            assert_eq!(h.in_ring_buffer(3), 8);
+
+            // The title binds the ring with a byte swap.
+            host.endian = 2;
+            host.known.fill(false);
+            assert_eq!(draw(&mut host, &[0]), append);
+            assert_eq!(((*h.ctx).ring_buffer[0], (*h.ctx).ring_buffer[3]), (0, 9));
+            assert_eq!(draw(&mut host, &[3]), discard);
+            assert_eq!((*h.ctx).ring_buffer[3 * BLOCK + 3], 8);
+            host.endian = 0;
+
+            // A block that can't be read keeps its last content. One past the ring is ignored.
+            host.buffer.filled_by = 0;
+            host.len = 2 * BLOCK;
+            assert_eq!(draw(&mut host, &[1, 3, 4000]), discard);
+            assert_eq!((h.in_ring_buffer(1), h.in_ring_buffer(3)), (2, 8));
+
+            // A lost device ends the use of the buffer for good.
+            guest[BLOCK] = 5;
+            (*h.ctx).map_hr = -1;
+            assert!(host.fill_ring(h.inner, &[1]).is_null());
+            assert_eq!(h.take_calls(), discard);
+            host.refresh(h.inner, [1].into_iter());
+            assert_eq!(h.take_calls(), [(48, h.ring)]);
+            assert_eq!(h.in_ring_title(1), 5);
+            assert!(host.fill_ring(h.inner, &[1]).is_null() && h.take_calls().is_empty());
+
+            // So does a driver that can't append.
+            (*h.dev).appends = false;
+            let mut host = h.ring(&guest);
+            assert!(host.fill_ring(h.inner, &[1]).is_null() && host.buffer.failed && h.take_calls().is_empty());
+        }) }
+    }
+
+    #[test]
+    fn tells_which_registers_the_buffer_of_the_ring_holds() {
+        unsafe { with_host(|h| {
+            let (mut table, mut guest) = (vec![0u8; ENTRIES * 2], vec![0u8; RING]);
+            for b in 0..4 { guest[b * BLOCK] = b as u8 + 1; }
+            for (i, b) in [0, 1, 2, 9].into_iter().enumerate() { table[2 * i] = b; } // 9 is behind the end
+            let mut hosts = vec![h.ring(&guest), h.table(&table)];
+            let known_in = |hosts: &[Host], inner, ring: *mut c_void| {
+                registers_in(hosts, inner, ring as usize, h.texture as usize).unwrap().1 & 0xF
+            };
+            let known = |hosts: &[Host], ring| known_in(hosts, h.inner, ring);
+            hosts[1].refresh(h.inner, 0..2);
+            let mut w = Written::default();
+            w.follow(&hosts, h.ring as usize);
+
+            hosts[0].fill_ring(h.inner, &[0]);
+            assert_eq!((known(&hosts, h.ring_buffer), known(&hosts, h.ring)), (0b1001, 0));
+            assert_eq!(known_in(&hosts, h.own, h.ring_buffer), 0); // another context
+            hosts[0].fill_ring(h.inner, &[1, 2]);
+            assert_eq!(known(&hosts, h.ring_buffer), 0b1111);
+            // The discard loses the blocks that this draw doesn't need.
+            guest[0] = 9;
+            hosts[0].fill_ring(h.inner, &[0, 1]);
+            assert_eq!((known(&hosts, h.ring_buffer), h.in_ring_buffer(2)), (0b1011, 0xEE));
+            hosts[0].fill_ring(h.inner, &[2]);
+            assert_eq!((known(&hosts, h.ring_buffer), h.in_ring_buffer(2)), (0b1111, 3));
+            // Of a block that is cut off, the rest comes from nowhere.
+            hosts[0].len = 2 * BLOCK + 16;
+            guest[2 * BLOCK] = 7;
+            hosts[0].fill_ring(h.inner, &[0, 1, 2]);
+            assert_eq!((known(&hosts, h.ring_buffer), h.in_ring_buffer(2)), (0b1011, 7));
+            hosts[0].len = RING;
+
+            // Something else writes the title's buffer. Draws don't read that now.
+            w.note(h.ring as usize);
+            w.look(&mut hosts);
+            hosts[0].fill_ring(h.inner, &[0, 1, 2]);
+            assert_eq!((known(&hosts, h.ring_buffer), known(&hosts, h.ring)), (0b1111, 0));
+            // It gets everything again before they do, but only a bind ends the doubt.
+            h.take_calls();
+            hosts[0].refresh(h.inner, [0, 1, 2].into_iter());
+            assert_eq!(h.take_calls(), [(48, h.ring)]);
+            assert_eq!((h.in_ring_title(0), h.in_ring_title(2)), (9, 7));
+            assert_eq!((known(&hosts, h.ring_buffer), known(&hosts, h.ring)), (0, 0));
+            assert!(bind_in(&mut hosts, h.ring, true, (RING, true), guest.as_ptr() as usize, 0));
+            assert_eq!(known(&hosts, h.ring), 0b1000);
+            hosts[0].refresh(h.inner, [0, 1, 2].into_iter());
+            assert_eq!((h.take_calls(), known(&hosts, h.ring)), (vec![(48, h.ring)], 0b1111));
+        }) }
+    }
+
+    #[test]
+    fn binds_the_buffer_of_the_ring_only_if_one_stage_reads_it() {
+        for (i, (stage, _, set_views)) in STAGES.into_iter().enumerate() {
+            unsafe { with_host(|h| {
+                let (mut table, mut guest) = (vec![0u8; ENTRIES * 2], vec![0u8; RING]);
+                for b in 0..4 { guest[b * BLOCK] = b as u8 + 1; }
+                table[0] = 1; // blocks 1 and 0
+                let _table = RingInUse::new(h.table(&table));
+                let _ring = RingInUse::new(h.ring(&guest));
+                let mut shadow = empty_shadow();
+                shadow[stage][64] = RetainedPc::from_raw(h.title);
+                shadow[stage][65] = RetainedPc::from_raw(h.ring_title);
+                shadow[3][65] = RetainedPc::from_raw(h.ring_title);
+                let mut ctx = h.immediate(&mut shadow);
+                let this: *mut c_void = ptr::addr_of_mut!(ctx).cast();
+                let draw = || {
+                    refresh_ctx(this, h.inner);
+                    h.take_calls()
+                };
+                let enter = [(14, h.ring_buffer), (set_views, h.ring_view)];
+                let leave = [(48, h.ring), (set_views, h.ring_title)];
+
+                assert_eq!(draw(), [(48, h.texture), (14, h.ring_buffer), (set_views, h.ring_view)]);
+                assert_eq!((h.in_ring_buffer(0), h.in_ring_buffer(1), h.in_ring_title(1)), (1, 2, 0));
+                assert!(draw().is_empty());
+                table[2] = 2;
+                assert_eq!(draw(), [(48, h.texture), (APPEND, h.ring_buffer)]);
+                assert!(keeps_buffer(this, set_views, RING_SLOT, h.ring_title));
+                assert!(!keeps_buffer(this, set_views, RING_SLOT, h.own));
+
+                // A geometry shader reads the ring too.
+                tables(this).unwrap().geometry = 1 << 3;
+                assert_eq!(draw(), leave);
+                assert_eq!((h.in_ring_title(0), h.in_ring_title(1), h.in_ring_title(2)), (1, 2, 3));
+                tables(this).unwrap().geometry = 0;
+                assert_eq!(draw(), enter);
+
+                // A remapped view stays until the title binds one.
+                note_remap(this, stage, 65, 1, false);
+                assert_eq!(draw(), [(48, h.ring)]);
+                note_views(this, stage, 65, 1);
+                assert_eq!(draw(), enter);
+
+                // A dispatch gets the title's buffer up to date.
+                guest[BLOCK] = 7;
+                assert_eq!(draw(), [(14, h.ring_buffer)]);
+                note_remap(this, 5, 64, 2, true);
+                assert_eq!(h.take_calls(), [(48, h.ring)]);
+                assert_eq!(h.in_ring_title(1), 7);
+                note_views(this, 5, 64, 2);
+                assert_eq!(draw(), [(14, h.ring_buffer)]);
+
+                // An unknown view in the other stage doesn't upload this ring again.
+                let other = STAGES[1 - i].0;
+                (*ctx.srv_shadow)[other][65] = RetainedPc::from_raw(h.own);
+                guest[0] = 9;
+                assert_eq!(draw(), [(14, h.ring_buffer)]);
+                assert!(draw().is_empty());
+
+                // Both stages read the ring.
+                (*ctx.srv_shadow)[other][65] = RetainedPc::from_raw(h.ring_title);
+                let calls = draw();
+                assert!(calls.contains(&(set_views, h.ring_title)) && calls.iter().all(|c| c.0 != 14 && c.0 != APPEND));
+                assert_eq!(h.in_ring_title(0), 9);
+                (*ctx.srv_shadow)[other][65] = RetainedPc(ptr::null_mut());
+                assert_eq!(draw(), enter);
+
+                // A command list takes the ring over.
+                HOSTS.lock().unwrap().iter_mut().find(|r| r.res.as_ptr() == h.ring).unwrap().eager = true;
+                assert_eq!(draw(), leave);
+            }) }
+        }
+    }
+
+    #[test]
+    fn a_command_list_gets_the_constants_that_no_draw_has_used() {
+        for (stage, set, set_views) in STAGES {
+            unsafe { with_host(|h| {
+                let (mut table, mut guest) = (vec![0u8; ENTRIES * 2], vec![0u8; RING]);
+                for b in 0..4 { guest[b * BLOCK] = b as u8 + 1; }
+                table[0] = 1; // blocks 1 and 0
+                let _table = RingInUse::new(h.table(&table));
+                let _ring = RingInUse::new(h.ring(&guest));
+                let mut shadow = empty_shadow();
+                shadow[stage][64] = RetainedPc::from_raw(h.title);
+                shadow[stage][65] = RetainedPc::from_raw(h.ring_title);
+                let mut ctx = h.immediate(&mut shadow);
+                let this: *mut c_void = ptr::addr_of_mut!(ctx).cast();
+
+                // No draw at all.
+                set_shader(this, h.inner, set, h.shader);
+                leave_buffers(this, h.inner);
+                assert_eq!(h.take_calls(), [(set, h.converted), (set, h.plain), (48, h.texture), (48, h.ring)]);
+                assert_eq!((h.in_ring_title(0), h.in_ring_title(1)), (1, 2));
+
+                refresh_ctx(this, h.inner);
+                assert_eq!(h.take_calls(), [(14, h.ring_buffer), (set_views, h.ring_view)]);
+                // The title changes a used block, and the table names a new one.
+                guest[0] = 9;
+                table[2] = 3;
+                leave_buffers(this, h.inner);
+                assert_eq!(h.take_calls(), [(48, h.ring), (set_views, h.ring_title), (48, h.texture), (48, h.ring)]);
+                assert_eq!((h.in_ring_title(0), h.in_ring_title(1), h.in_ring_title(3)), (9, 2, 4));
+                assert_eq!(table, h.in_texture());
+            }) }
+        }
+    }
+
+    #[test]
+    fn earlier_draws_keep_their_constants_on_warp() {
+        use crate::gpu::recomp::runner::skip_test;
+        use windows::Win32::Graphics::Direct3D::D3D_SRV_DIMENSION_BUFFER;
+        use windows::Win32::Graphics::Direct3D11::{
+            ID3D11Buffer, ID3D11ComputeShader, ID3D11ShaderResourceView, ID3D11UnorderedAccessView,
+            D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_UNORDERED_ACCESS, D3D11_BUFFER_UAV,
+            D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS,
+            D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_UAV_DIMENSION_BUFFER,
+            D3D11_UNORDERED_ACCESS_VIEW_DESC,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_UNKNOWN};
+        const DRAWS: u32 = 28;
+        const SIZE: usize = 8 * BLOCK;
+        // Each dispatch writes a register of its own block and one of block 7.
+        const CS: &str = "cbuffer P : register(b0) { uint i, o, p0, p1; };
+            StructuredBuffer<uint4> r : register(t65);
+            RWByteAddressBuffer u : register(u0);
+            [numthreads(1, 1, 1)] void main() { u.Store(o, r[i].x); u.Store(o + 4, r[28].x); }";
+        unsafe {
+            let (mut dev, mut ctx) = (None::<ID3D11Device>, None::<ID3D11DeviceContext>);
+            if D3D11CreateDevice(
+                None, D3D_DRIVER_TYPE_WARP, Default::default(), D3D11_CREATE_DEVICE_FLAG(0),
+                None, D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx),
+            ).is_err() {
+                return skip_test("D3D11 WARP unavailable");
+            }
+            let (dev, ctx) = (dev.unwrap(), ctx.unwrap());
+            if !can_append(dev.as_raw()) { return skip_test("WARP can't append to a dynamic buffer"); }
+            let Some(code) = crate::hle::d3d12x::builtin_shaders::compile_fxc_dynamic(CS, "cs_5_0") else {
+                return skip_test("FXC unavailable");
+            };
+            let mut shader = None::<ID3D11ComputeShader>;
+            dev.CreateComputeShader(&code, None, Some(&mut shader)).unwrap();
+            let buffer = |desc: D3D11_BUFFER_DESC| {
+                let mut out = None::<ID3D11Buffer>;
+                dev.CreateBuffer(&desc, None, Some(&mut out)).unwrap();
+                out.unwrap()
+            };
+            let ring = buffer(D3D11_BUFFER_DESC {
+                ByteWidth: SIZE as u32,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                MiscFlags: D3D11_RESOURCE_MISC_BUFFER_STRUCTURED.0 as u32,
+                StructureByteStride: 16,
+                ..Default::default()
+            });
+            let params = buffer(D3D11_BUFFER_DESC {
+                ByteWidth: 16, BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32, ..Default::default()
+            });
+            let output = buffer(D3D11_BUFFER_DESC {
+                ByteWidth: DRAWS * 8,
+                BindFlags: D3D11_BIND_UNORDERED_ACCESS.0 as u32,
+                MiscFlags: D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS.0 as u32,
+                ..Default::default()
+            });
+            let staging = buffer(D3D11_BUFFER_DESC {
+                ByteWidth: DRAWS * 8,
+                Usage: D3D11_USAGE_STAGING,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                ..Default::default()
+            });
+            let mut desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_UNKNOWN, ViewDimension: D3D_SRV_DIMENSION_BUFFER, ..Default::default()
+            };
+            desc.Anonymous.Buffer.Anonymous2.NumElements = (SIZE / 16) as u32;
+            let mut title = None::<ID3D11ShaderResourceView>;
+            dev.CreateShaderResourceView(&ring, Some(&desc), Some(&mut title)).unwrap();
+            let mut desc = D3D11_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS, ViewDimension: D3D11_UAV_DIMENSION_BUFFER, ..Default::default()
+            };
+            desc.Anonymous.Buffer = D3D11_BUFFER_UAV { FirstElement: 0, NumElements: DRAWS * 2, Flags: 1 /* RAW */ };
+            let mut uav = None::<ID3D11UnorderedAccessView>;
+            dev.CreateUnorderedAccessView(&output, Some(&desc), Some(&mut uav)).unwrap();
+
+            let mut guest = vec![0u8; SIZE];
+            guest[7 * BLOCK..7 * BLOCK + 4].copy_from_slice(&0xCAFE_0007u32.to_le_bytes());
+            let mut host = Host {
+                res: RetainedPc::from_raw(ring.as_raw()), srv: RetainedPc::from_raw(title.unwrap().as_raw()),
+                ring: true, eager: false, va: guest.as_ptr() as usize, len: SIZE, endian: 0, data: vec![0; SIZE],
+                known: vec![false; 8], buffer: DynamicBuffer::default(), foreign: false, plain: true, used: 0,
+            };
+            ctx.CSSetShader(&shader.unwrap(), None);
+            ctx.CSSetConstantBuffers(0, Some(&[Some(params.clone())]));
+            ctx.CSSetUnorderedAccessViews(0, 1, Some(&uav), None);
+            for d in 0..DRAWS {
+                let b = d as usize % 7;
+                guest[b * BLOCK..b * BLOCK + 4].copy_from_slice(&(0x1000_0000u32 | d).to_le_bytes());
+                let view = host.fill_ring(ctx.as_raw(), &[b, 7]);
+                assert!(!view.is_null());
+                ctx.CSSetShaderResources(65, Some(&[ID3D11ShaderResourceView::from_raw_borrowed(&view).cloned()]));
+                let values = [b as u32 * 4, d * 8, 0, 0];
+                ctx.UpdateSubresource(&params, 0, None, values.as_ptr().cast(), 0, 0);
+                ctx.Dispatch(1, 1, 1);
+            }
+            ctx.CopyResource(&staging, &output);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).unwrap();
+            let got = std::slice::from_raw_parts(mapped.pData as *const [u32; 2], DRAWS as usize).to_vec();
+            ctx.Unmap(&staging, 0);
+            for (d, got) in got.into_iter().enumerate() {
+                assert_eq!(got, [0x1000_0000 | d as u32, 0xCAFE_0007], "draw {d}");
+            }
         }
     }
 }
