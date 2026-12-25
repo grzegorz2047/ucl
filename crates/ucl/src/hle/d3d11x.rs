@@ -7244,6 +7244,34 @@ unsafe fn get_or_create_raw_gcn_srv(
     } else {
         0
     };
+    // A texture made from an export on the GPU stays right when the export lands, as long as
+    // guest memory keeps the same bytes.
+    if fast_need_bytes > 0 && with_ce_uav_shadow(va, fast_need_bytes, |_| ()).is_none() {
+        let made = cache.lock().unwrap().map.get(&key).filter(|e| e.export_src.2 != 0).map(|e| {
+            let watched = e.watch_token.as_ref().is_some_and(|t| tex_watch::is_clean(t, guest_bytes_hash));
+            (e.pc_srv, e.export_src, e.clean_hits, watched)
+        });
+        if let Some((srv, export_src, hits, watched)) =
+            made.filter(|m| memexport::export_current(this, va, fast_need_bytes, m.1))
+        {
+            if watched {
+                return srv as *mut c_void;
+            }
+            // Armed before the comparison, so no write can fall between the two.
+            let token = (hits == 0 || hits.is_power_of_two())
+                .then(|| tex_watch::arm_range(va, fast_need_bytes, guest_bytes_hash))
+                .flatten();
+            // Without a watch each bind compares all bytes. One upload is cheaper than many of these.
+            if (token.is_some() || hits < 4) && memexport::export_landed(this, va, fast_need_bytes, export_src) {
+                let mut g = cache.lock().unwrap();
+                if let Some(e) = g.map.get_mut(&key).filter(|e| e.export_src == export_src) {
+                    e.watch_token = token;
+                    e.clean_hits = hits.saturating_add(1);
+                }
+                return srv as *mut c_void;
+            }
+        }
+    }
     if tex_watch::enabled()
         && fast_need_bytes > 0
         && with_ce_uav_shadow(va, fast_need_bytes, |_| ()).is_none()
