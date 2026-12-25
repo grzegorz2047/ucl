@@ -707,8 +707,10 @@ pub fn on_tls_event(reason: u32) {
             crate::hle::kernelx::process::on_thread_exit();
         },
         0 => {
-            // DLL_PROCESS_DETACH (ExitProcess): write the report while everything is alive.
-            crate::report::write_final(None);
+            // DLL_PROCESS_DETACH: the report is written already if ExitProcess has come here.
+            if !crate::eh::other_threads_killed() {
+                crate::report::write_final(None);
+            }
             crate::log::flush();
         }
         _ => {}

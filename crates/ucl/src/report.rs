@@ -287,7 +287,7 @@ pub fn build() -> Report {
 
 /// `m.try_lock()`, retried for `wait`: never an endless wait – the holder may be this very
 /// thread, crashed inside `build()`.
-fn lock_within<T>(m: &Mutex<T>, wait: Duration) -> Option<MutexGuard<'_, T>> {
+pub(crate) fn lock_within<T>(m: &Mutex<T>, wait: Duration) -> Option<MutexGuard<'_, T>> {
     let end = Instant::now() + wait;
     loop {
         match m.try_lock() {

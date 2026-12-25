@@ -5,8 +5,8 @@ use std::fs::File;
 use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Mutex, OnceLock};
-use std::time::Instant;
+use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 #[repr(u8)]
@@ -208,7 +208,7 @@ pub fn write(level: Level, args: std::fmt::Arguments<'_>) {
     let t = origin().instant.elapsed().as_secs_f64();
     let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
     let line = format!("[{t:9.3}][{tid:5}][{}] {args}\n", level.tag());
-    if let Ok(mut g) = FILE.try_lock().or_else(|_| FILE.lock()) {
+    if let Some(mut g) = lock_file() {
         if let Some(f) = g.as_mut() {
             let _ = f.write_all(line.as_bytes());
             if level <= Level::Warn || (level == Level::Info && crate::debug_tools::live_flush()) {
@@ -216,13 +216,26 @@ pub fn write(level: Level, args: std::fmt::Arguments<'_>) {
             }
         }
     }
-    if ECHO.load(Ordering::Relaxed) && level <= Level::Info {
+    // (stderr has a lock too)
+    if ECHO.load(Ordering::Relaxed) && level <= Level::Info && !crate::eh::other_threads_killed() {
         let _ = std::io::stderr().write_all(format!("ucl: {args}\n").as_bytes());
     }
 }
 
+fn lock_file() -> Option<MutexGuard<'static, Option<File>>> {
+    if crate::eh::other_threads_killed() {
+        return crate::report::lock_within(&FILE, Duration::from_millis(50));
+    }
+    FILE.try_lock().or_else(|_| FILE.lock()).ok()
+}
+
+#[cfg(all(test, feature = "t-core-host"))]
+pub(crate) fn lock_for_test() -> MutexGuard<'static, Option<File>> {
+    FILE.lock().unwrap()
+}
+
 pub fn flush() {
-    if let Ok(mut g) = FILE.lock() {
+    if let Some(mut g) = lock_file() {
         if let Some(f) = g.as_mut() {
             let _ = f.flush();
         }
