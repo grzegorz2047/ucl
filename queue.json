@@ -1,11 +1,11 @@
 {
   "schema_version": 1,
   "repo": "grzegorz2047/ucl",
-  "generated_at": "2026-12-25T08:58:27Z",
+  "generated_at": "2026-12-25T09:00:49Z",
   "counts": {
-    "total_open_scanned": 6,
-    "gate_passing_candidates": 6,
-    "needing_tests": 6,
+    "total_open_scanned": 5,
+    "gate_passing_candidates": 5,
+    "needing_tests": 5,
     "ready_to_merge": 0,
     "llm_cached": 0,
     "llm_calls_this_run": 0
@@ -114,31 +114,7 @@
       "author": "grzegorz2047",
       "base": "main",
       "head_sha": "cb240bbd8c9e9602532c81f899b5062e1542261b",
-      "updated_at": "2026-12-25T08:36:48Z",
-      "goal": false,
-      "gpu_targets": [],
-      "needs_nvidia": false,
-      "needs_amd": false,
-      "test_tier": 1,
-      "areas": [
-        "area:hle"
-      ],
-      "safe_checks": 0,
-      "not_yet_checks": 0,
-      "checked_by": [],
-      "disagrees": false,
-      "testing_hint": "Tier 1: clean merge + full cargo test suite + diff review [hle; any GPU]",
-      "red_flags": [],
-      "triaged_by": "deterministic"
-    },
-    {
-      "number": 140,
-      "title": "d3d11x: keep the page check of dispatch buffers until memory changes",
-      "url": "https://github.com/grzegorz2047/ucl/pull/140",
-      "author": "grzegorz2047",
-      "base": "main",
-      "head_sha": "caffa230eb8ce5c8796b261247d8287adc872578",
-      "updated_at": "2026-12-25T07:18:06Z",
+      "updated_at": "2026-12-25T09:00:46Z",
       "goal": false,
       "gpu_targets": [],
       "needs_nvidia": false,
