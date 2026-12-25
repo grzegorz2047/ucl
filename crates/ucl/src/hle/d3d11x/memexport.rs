@@ -1532,6 +1532,15 @@ pub(super) unsafe fn diag_draw(this: *mut c_void, inner: *mut c_void, kind: &str
 thread_local! {
     static TEST_VERTEX_REGS: std::cell::RefCell<Option<(Vec<[u32; 4]>, u64)>> =
         const { std::cell::RefCell::new(None) };
+    static TEST_AFTER_PEEK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    static TEST_LAST_BEGIN_REGS: std::cell::RefCell<Option<Vec<[u32; 4]>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn run_after_peek() {
+    if let Some(f) = TEST_AFTER_PEEK.with(|c| c.borrow_mut().take()) { f(); }
 }
 
 /// As `vertex_registers`.
@@ -1544,6 +1553,16 @@ pub(super) unsafe fn current_vertex_registers(inner: *mut c_void) -> Option<(Vec
     vertex_registers(inner)
 }
 
+/// As `current_vertex_registers`, reading guest constants directly without uploading.
+#[inline]
+pub(super) unsafe fn current_vertex_registers_late(this: *mut c_void, inner: *mut c_void) -> Option<(Vec<[u32; 4]>, u64)> {
+    #[cfg(test)]
+    if let Some(regs) = TEST_VERTEX_REGS.with(|c| c.borrow().clone()) {
+        return Some(regs);
+    }
+    super::constant_ring::peek_vertex_registers(this, inner)
+}
+
 /// Makes the export views match guest memory for the coming draw. Returns the exported
 /// ranges as indices. Call `finish` with them right after the draw.
 pub(super) unsafe fn begin(this: *mut c_void, inner: *mut c_void) -> Vec<usize> {
@@ -1554,6 +1573,8 @@ pub(super) unsafe fn begin(this: *mut c_void, inner: *mut c_void) -> Vec<usize> 
 pub(super) unsafe fn begin_decoded(
     this: *mut c_void, inner: *mut c_void, registers: Option<Vec<[u32; 4]>>,
 ) -> Vec<usize> {
+    #[cfg(test)]
+    TEST_LAST_BEGIN_REGS.with(|c| *c.borrow_mut() = registers.clone());
     begin_with(this, inner, || registers.or_else(|| Some(current_vertex_registers(inner)?.0)))
 }
 
@@ -3965,6 +3986,28 @@ mod tests {
             r.replay(RecCmd::Draw { count: 3, start: 0 });
             assert!(r.draw(3, 203));
             assert!(!r.draw(3, 203));
+            child_release(r.vs);
+        }
+    }
+
+    #[test]
+    fn a_constant_change_between_peek_and_refresh_uses_uploaded_registers_and_forgets_pending() {
+        unsafe {
+            let Some(mut r) = Repeated::new() else { return };
+            let (imm, ring) = (r.t.imm.clone(), r.ring.clone());
+            let mut raced = r.regs.clone();
+            raced[5][0] = 200;
+            TEST_AFTER_PEEK.with(|c| *c.borrow_mut() = Some(Box::new(move || {
+                unsafe { imm.UpdateSubresource(&ring, 0, None, raced.as_ptr().cast(), 0, 0); }
+                TEST_VERTEX_REGS.with(|v| *v.borrow_mut() = Some((raced, !0)));
+            })));
+            assert!(r.runs());
+            assert_eq!(r.wrong(3, 201), 0);
+            assert_eq!(TEST_LAST_BEGIN_REGS.with(|c| c.borrow().as_ref().unwrap()[5][0]), 200);
+            // The peeked inputs (100) must not have been recorded as having produced this draw.
+            r.register(5, 100);
+            assert!(!r.skips());
+            assert!(r.draw(3, 101));
             child_release(r.vs);
         }
     }
