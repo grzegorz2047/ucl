@@ -41,6 +41,8 @@ const MAX_SEEN: usize = 256;
 const MAX_QUEUED: usize = 1024;
 /// How long the render thread has to stay away before the helper uses its context.
 const RENDER_IDLE_US: u64 = 4000;
+/// Window within which repeated title flushes without an export copy or signal are joined.
+const FLUSH_JOIN_US: u64 = 4000;
 const HELPER_STEP: Duration = Duration::from_micros(500);
 const D3D11_MAP_FLAG_DO_NOT_WAIT: u32 = 0x10_0000;
 const DXGI_ERROR_WAS_STILL_DRAWING: HRESULT = 0x887A_000A_u32 as i32;
@@ -163,6 +165,10 @@ struct Inner {
     fence_tried: bool,
     /// The helper has flushed the context since the last copy.
     submitted: bool,
+    /// Timestamp (`now_us`) of the last host `Flush` on this context.
+    flushed_us: u64,
+    /// A title `Flush` was left out within `FLUSH_JOIN_US` and has not been submitted yet.
+    left_out: bool,
     /// When the render thread used the context last.
     used_us: u64,
     /// Set from `begin` to `finish` if the draw exports: the values of `OVERWRITTEN` for which
@@ -187,7 +193,8 @@ impl Inner {
             byte: none(), dword: none(), note: RetainedPc(ptr::null_mut()), ranges: Vec::new(),
             dirty: 0, dirty_draws: 0, dirty_fence: 0, flush_requested: false, clock: 0,
             meta_seq: 0,
-            queued: VecDeque::new(), fence: None, fence_tried: false, submitted: false, used_us: 0,
+            queued: VecDeque::new(), fence: None, fence_tried: false, submitted: false,
+            flushed_us: 0, left_out: false, used_us: 0,
             drawing: None, missed: false, multithread: None,
         }
     }
@@ -425,8 +432,16 @@ impl State {
         g.dword = Target { va: 0, len: 0, buf: RetainedPc(ptr::null_mut()) };
         g.note = RetainedPc(ptr::null_mut());
         // The title has flushed these exports and may read them after the release.
-        if g.on_its_way() && can_touch_inner(g.owner_tid, cur_tid()) {
-            unsafe { flush_dirty_inner(&mut g, None, None, false); }
+        if can_touch_inner(g.owner_tid, cur_tid()) {
+            if g.on_its_way() {
+                unsafe { flush_dirty_inner(&mut g, None, None, false); }
+            }
+            if g.left_out {
+                unsafe { host_flush(g.inner); }
+                g.submitted = true;
+                g.flushed_us = now_us();
+                g.left_out = false;
+            }
         }
         g.detached = true;
         g.inner = ptr::null_mut();
@@ -550,10 +565,15 @@ unsafe fn flush_dirty_inner(
     if !g.ranges.iter().any(wanted) { return; }
     // Copy every dirty range before the first `Map` so one GPU wait covers all of them.
     if !drop_only {
+        let mut any_copied = false;
         let mut others = false;
         for r in g.ranges.iter_mut().filter(|r| r.dirty && host_ok(r)) {
-            others |= r.fetch(inner) && !wanted(r);
+            if r.fetch(inner) {
+                any_copied = true;
+                others |= !wanted(r);
+            }
         }
+        if any_copied { g.submitted = false; }
         if others { g.signal(); }
     }
     for r in g.ranges.iter_mut() {
@@ -576,6 +596,7 @@ unsafe fn land_ready(g: &mut Inner) {
     let inner = g.inner;
     // `u64::MAX` after the loss of the device. `Map` fails then, and nothing waits any longer.
     let done = g.fence.as_ref().map_or(0, |f| f.fence.GetCompletedValue());
+    let mut settled = false;
     for r in g.ranges.iter_mut().filter(|r| r.dirty) {
         let host_now = Some(overwritten_epoch(r.dword));
         if r.host != host_now {
@@ -597,9 +618,11 @@ unsafe fn land_ready(g: &mut Inner) {
                 // a range without `host` loses its results.
                 r.host = host_now;
                 r.settle(inner);
+                settled = true;
             }
         }
     }
+    if settled { g.submitted = false; }
     g.settled();
 }
 
@@ -619,7 +642,10 @@ unsafe fn fetch_dirty(g: &mut Inner, v2: &D3D11ContextXV2Obj) -> bool {
     for r in g.ranges.iter_mut().filter(|r| r.dirty && !r.fetched()) {
         if r.host != Some(overwritten_epoch(r.dword)) { continue; }
         if r.idle.is_empty() && r.copies.len() < MAX_COPIES {
-            let Some(staging) = new_staging(v2, r.data.len()) else { return false };
+            let Some(staging) = new_staging(v2, r.data.len()) else {
+                if copied { g.submitted = false; }
+                return false;
+            };
             r.idle.push(staging);
         }
         copied |= r.fetch(inner);
@@ -710,6 +736,8 @@ unsafe fn land_idle(now: u64) -> bool {
             // The GPU may not have got the copies yet, if the title only waits for the value.
             if g.on_its_way() && !g.submitted {
                 g.submitted = true;
+                g.flushed_us = now_us();
+                g.left_out = false;
                 if let Some(ctx) = ID3D11DeviceContext::from_raw_borrowed(&g.inner) { ctx.Flush(); }
             }
             sync_dirty_entry(&arc, entry_meta(&mut g));
@@ -773,6 +801,51 @@ pub(super) unsafe fn queued_word(this: *mut c_void, address: usize) -> Option<u3
 /// Call it when the title flushes the context. The exports land later.
 pub(super) unsafe fn flushed(this: *mut c_void) {
     if !defer(this, None) { flush_all(this); }
+}
+
+unsafe fn host_flush(inner: *mut c_void) {
+    if !inner.is_null() {
+        let f: unsafe extern "system" fn(*mut c_void) = std::mem::transmute(pc_slot(inner, 111));
+        f(inner);
+    }
+}
+
+/// Submits host work on `this`. Title flushes (`title == true`) within `FLUSH_JOIN_US` of the
+/// previous host flush are joined when no export copy or fence signal happened since. Non-title
+/// callers (`title == false`) only submit a left-out flush before a nonblocking poll.
+pub(super) unsafe fn submit(this: *mut c_void, title: bool) {
+    if !MT_PROTECTED.load(Ordering::Acquire) {
+        if title { host_flush(ctx_inner(this)); }
+        return;
+    }
+    let Some(arc) = state_arc(this, false) else {
+        if title { host_flush(ctx_inner(this)); }
+        return;
+    };
+    let _no_suspend = enter_no_suspend();
+    let mut g = arc.lock().unwrap_or_else(|e| e.into_inner());
+    if g.detached {
+        drop(g);
+        if title { host_flush(ctx_inner(this)); }
+        return;
+    }
+    let now = now_us();
+    if title {
+        g.used_us = now;
+        if g.submitted && now.saturating_sub(g.flushed_us) < FLUSH_JOIN_US {
+            g.left_out = true;
+            return;
+        }
+        host_flush(g.inner);
+        g.submitted = true;
+        g.flushed_us = now;
+        g.left_out = false;
+    } else if g.left_out {
+        host_flush(g.inner);
+        g.submitted = true;
+        g.flushed_us = now;
+        g.left_out = false;
+    }
 }
 
 /// Follows the vertex shader of an ABI v2 context.
@@ -4353,6 +4426,12 @@ mod tests {
             *out = g;
         }
         unsafe extern "system" fn flush(g: *mut c_void) { (*(g as *mut MockGpu)).ops.push(b'F'); }
+        unsafe extern "system" fn get_data(
+            g: *mut c_void, _: *mut c_void, _: *mut c_void, _: u32, _: u32,
+        ) -> HRESULT {
+            (*(g as *mut MockGpu)).ops.push(b'G');
+            S_OK
+        }
         unsafe extern "system" fn get_targets_and_uavs(
             g: *mut c_void, _: u32, _: *mut *mut c_void, _: *mut *mut c_void, start: u32, n: u32,
             out: *mut *mut c_void,
@@ -4380,6 +4459,7 @@ mod tests {
             v[48] = update as usize;
             v[68] = create_fence as usize;
             v[CS_GET_UAVS] = get_uavs as usize;
+            v[29] = get_data as usize;
             for slot in [13, 41, 51] { v[slot] = nothing as usize; }
             v[OM_GET_TARGETS_AND_UAVS] = get_targets_and_uavs as usize;
             v[111] = flush as usize;
@@ -5179,6 +5259,124 @@ mod tests {
             assert!(!views_followed(rig.this(), &[b, 0, b]));
             detach(rig.this());
             for v in &VIEWS { v.store(0, Ordering::Release); }
+        }
+    }
+
+    #[test]
+    fn joined_flushes_skip_within_window_and_submit_after_window_export_or_signal() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let mut rig = Rig::new(true);
+            ctx_flush(rig.this());
+            ctx_flush(rig.this());
+            assert_eq!(&rig.gpu.ops[..], b"F");
+            assert!(rig.state().lock().unwrap().left_out);
+
+            rig.state().lock().unwrap().flushed_us = now_us().saturating_sub(FLUSH_JOIN_US + 1);
+            ctx_flush(rig.this());
+            assert_eq!(&rig.gpu.ops[..], b"FF");
+            assert!(!rig.state().lock().unwrap().left_out);
+
+            rig.gpu.ops.clear();
+            rig.draw(5);
+            ctx_flush(rig.this());
+            assert_eq!(&rig.gpu.ops[..], b"CSF");
+
+            rig.gpu.ops.clear();
+            rig.state().lock().unwrap().signal();
+            ctx_flush(rig.this());
+            assert_eq!(&rig.gpu.ops[..], b"SF");
+            detach(rig.this());
+        }
+    }
+
+    #[test]
+    fn nonblocking_polls_and_detach_submit_left_out_flush() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let mut rig = Rig::new(true);
+            let staging = mock_staging();
+            let mut mapped = D3D11MappedSubresourceRaw { p_data: ptr::null_mut(), row_pitch: 0, depth_pitch: 0 };
+            let mptr = ptr::addr_of_mut!(mapped).cast();
+
+            let leave_out = |r: &mut Rig| unsafe {
+                r.state().lock().unwrap().submitted = true;
+                r.state().lock().unwrap().flushed_us = now_us();
+                r.gpu.ops.clear();
+                ctx_flush(r.this());
+                assert!(r.gpu.ops.is_empty() && r.state().lock().unwrap().left_out);
+            };
+
+            leave_out(&mut rig);
+            assert_eq!(ctx_map(rig.this(), staging, 0, 1, D3D11_MAP_FLAG_DO_NOT_WAIT, mptr), S_OK);
+            assert_eq!(&rig.gpu.ops[..], b"FM");
+            assert!(!rig.state().lock().unwrap().left_out);
+            rig.gpu.ops.clear();
+            assert_eq!(ctx_map(rig.this(), staging, 0, 1, D3D11_MAP_FLAG_DO_NOT_WAIT, mptr), S_OK);
+            assert_eq!(&rig.gpu.ops[..], b"M");
+
+            leave_out(&mut rig);
+            assert_eq!(ctx_map(rig.this(), staging, 0, 1, 0, mptr), S_OK);
+            assert_eq!(&rig.gpu.ops[..], b"M");
+
+            leave_out(&mut rig);
+            assert_eq!(ctx_get_data(rig.this(), ptr::null_mut(), ptr::null_mut(), 0, 1), S_OK);
+            assert_eq!(&rig.gpu.ops[..], b"FG");
+            assert!(!rig.state().lock().unwrap().left_out);
+
+            leave_out(&mut rig);
+            assert_eq!(ctx_get_data(rig.this(), ptr::null_mut(), ptr::null_mut(), 0, 0), S_OK);
+            assert_eq!(&rig.gpu.ops[..], b"G");
+
+            leave_out(&mut rig);
+            detach(rig.this());
+            assert_eq!(&rig.gpu.ops[..], b"F");
+        }
+    }
+
+    #[test]
+    fn unprotected_stateless_and_land_idle_flush_join_rules() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let mut rig = Rig::new(true);
+            set_multithread_protected(false);
+            ctx_flush(rig.this());
+            ctx_flush(rig.this());
+            submit(rig.this(), false);
+            set_multithread_protected(true);
+            assert_eq!(&rig.gpu.ops[..], b"FF");
+
+            let mut gpu = Box::new(MockGpu {
+                vtbl: gpu_vtbl().as_ptr(), out: [0; 8], ops: Vec::new(), fenced: true, busy: false, done: 0,
+                view_of: ptr::null_mut(),
+                lock: MockLock { vtbl: lock_vtbl().as_ptr(), held: false, state: ptr::null(), state_was_free: false },
+                watched: ptr::null_mut(), seen: Vec::new(),
+            });
+            let mut stateless = Box::new(D3D11ContextXV2Obj::test_context());
+            stateless.abi_v2 = 1;
+            stateless.inner = ptr::addr_of_mut!(*gpu).cast();
+            let sp = ptr::addr_of_mut!(*stateless).cast();
+            ctx_flush(sp);
+            ctx_flush(sp);
+            submit(sp, false);
+            assert_eq!(&gpu.ops[..], b"FF");
+
+            rig.gpu.ops.clear();
+            ctx_flush(rig.this());
+            ctx_flush(rig.this());
+            assert!(rig.state().lock().unwrap().left_out);
+            rig.draw(5);
+            rig.eop(7);
+            rig.gpu.ops.clear();
+            assert!(land_idle(u64::MAX));
+            assert_eq!(&rig.gpu.ops[..], b"F");
+            assert!(!rig.state().lock().unwrap().left_out);
+            assert!(rig.state().lock().unwrap().flushed_us > 0);
+            submit(rig.this(), false);
+            ctx_flush(rig.this());
+            assert_eq!(&rig.gpu.ops[..], b"F");
+            assert!(rig.state().lock().unwrap().left_out);
+            detach(rig.this());
         }
     }
 }
