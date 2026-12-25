@@ -941,7 +941,7 @@ fn other_range_va(base: usize, len: usize, lo: usize, hi: usize) -> usize {
 }
 
 /// Returns `true` if `[va, va + len)` may overlap any dirty export range across contexts.
-fn overlaps_dirty(va: usize, len: usize) -> bool {
+pub(super) fn overlaps_dirty(va: usize, len: usize) -> bool {
     if len == 0 || DIRTY_COUNT.load(Ordering::Acquire) == 0 { return false; }
     let Some(hi) = va.checked_add(len) else { return true; };
     if hi <= DIRTY_LO.load(Ordering::Acquire) || va >= DIRTY_HI.load(Ordering::Acquire) {
@@ -2600,6 +2600,60 @@ mod tests {
             assert!(!upload_and_bind_ce_gpu_vb(this, ctx.inner, 2, span, 8, 8, 2));
             assert_eq!((mctx.copies.len(), mctx.binds.len(), mctx.maps), (2, 3, 0));
             detach(this);
+        }
+    }
+
+    #[test]
+    fn a_kept_vertex_buffer_is_not_used_while_an_export_is_pending() {
+        use crate::hle::d3d11x::tex_watch::tests as watch;
+        use windows_sys::Win32::System::Memory::{
+            VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
+        };
+        unsafe extern "system" fn create(this: *mut c_void, _: usize, _: usize, out: *mut *mut c_void) -> HRESULT {
+            *out = this;
+            S_OK
+        }
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _watch = watch::lock();
+        watch::watch_plain_pages();
+        let mut vt = *mock_vtbl();
+        vt[3] = create as usize;
+        let mut dev = MockObj { vtbl: vt.as_ptr(), id: 0 };
+        let mut mock = mock_ctx(&[0; 64], &[]);
+        unsafe {
+            set_multithread_protected(true);
+            let va = VirtualAlloc(ptr::null(), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize;
+            assert_ne!(va, 0);
+            let guest = || std::slice::from_raw_parts(va as *const u8, 64);
+            let mut ctx = make_ctx(&mut mock);
+            let this: *mut c_void = (&mut *ctx as *mut D3D11ContextXV2Obj).cast();
+            let arc = state_arc(this, true).unwrap();
+            arc.lock().unwrap().ranges.push(mock_range([va, 0], 64, 0, Some(overwritten_epoch(false))));
+            let mut cache = vb_cache::VbCache::default();
+            loop {
+                let epochs = watch::epochs();
+                while cache.get(va, 64, 0).is_none() {
+                    tex_watch::on_frame();
+                    cache.make(ptr::addr_of_mut!(dev).cast(), guest(), 0);
+                }
+                finish(this, ctx.inner, vec![0], [16, 1, 0, 0]);
+                assert!(cache.get(va, 64, 0).is_none());
+                // The export brings the bytes that are there already.
+                before_cpu_read(va, 64);
+                let kept = cache.get(va, 64, 0).is_some();
+                if watch::epochs() == epochs {
+                    assert!(kept);
+                    break;
+                }
+            }
+            mock.gpu[0].fill(1);
+            finish(this, ctx.inner, vec![0], [16, 1, 0, 0]);
+            before_cpu_read(va, 64);
+            assert_eq!(guest(), [1u8; 64]);
+            assert!(cache.get(va, 64, 0).is_none());
+            detach(this);
+            tex_watch::unprotect_all();
+            assert_ne!(VirtualFree(va as *mut c_void, 0, MEM_RELEASE), 0);
         }
     }
 

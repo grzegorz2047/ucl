@@ -47,6 +47,13 @@ pub(super) struct WatchToken {
     hot: Vec<(usize, usize, u64)>,
 }
 
+impl WatchToken {
+    /// False if some pages are only compared by their hash.
+    pub(super) fn fully_watched(&self) -> bool {
+        self.hot.is_empty()
+    }
+}
+
 static STATE: Mutex<Option<WatchState>> = Mutex::new(None);
 static WATCHED_COUNT: AtomicUsize = AtomicUsize::new(0);
 static WATCH_EPOCH: AtomicU64 = AtomicU64::new(1);
@@ -400,6 +407,10 @@ pub(super) fn is_clean(tok: &WatchToken, hash_fn: fn(&[u8]) -> u64) -> bool {
 
 pub(super) fn on_frame() {
     FRAME_TICK.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(super) fn frame() -> u64 {
+    FRAME_TICK.load(Ordering::Relaxed)
 }
 
 #[cfg(test)]
