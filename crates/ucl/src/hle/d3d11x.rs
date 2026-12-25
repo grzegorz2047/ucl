@@ -11515,6 +11515,9 @@ unsafe extern "system" fn ctx_map(
     memexport::flush_all(this);
     let inner = ctx_inner(this);
     let pc_flags = map_flags & 0x0010_0000; // only D3D11_MAP_FLAG_DO_NOT_WAIT is valid on PC
+    if pc_flags & 0x0010_0000 != 0 {
+        memexport::submit(this, false);
+    }
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32, u32, *mut c_void) -> HRESULT =
         std::mem::transmute(pc_slot(inner, 14));
     let hr = f(inner, pc_res, subresource, map_type, pc_flags, mapped);
@@ -11994,9 +11997,7 @@ unsafe extern "system" fn ctx_flush(this: *mut c_void) {
         return;
     }
     memexport::flushed(this);
-    let inner = ctx_inner(this);
-    let f: unsafe extern "system" fn(*mut c_void) = std::mem::transmute(pc_slot(inner, 111));
-    f(inner);
+    memexport::submit(this, true);
 }
 
 unsafe extern "system" fn ctx_finish_command_list(
@@ -12710,6 +12711,9 @@ unsafe extern "system" fn ctx_get_data(
     flags: u32,
 ) -> HRESULT {
     memexport::flush_all(this);
+    if flags & 1 != 0 {
+        memexport::submit(this, false);
+    }
     let inner = ctx_inner(this);
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void, u32, u32) -> HRESULT =
         std::mem::transmute(pc_slot(inner, 29));
