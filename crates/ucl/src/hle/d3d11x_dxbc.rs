@@ -47,8 +47,10 @@ const OP_NOT: u32 = 0x3B;
 const OP_OR: u32 = 0x3C;
 const OP_ULT: u32 = 0x4F;
 const OP_UMUL: u32 = 0x51;
+const OP_DCL_RESOURCE: u32 = 0x58;
 const OP_DCL_TEMPS: u32 = 0x68;
 const OP_BFI: u32 = 0x8C;
+const OP_DCL_RESOURCE_STRUCTURED: u32 = 0xA2;
 const OP_F32TOF16: u32 = 0xD1;
 
 // Xbox One extended SM5.0 opcodes (>= 0xF0)
@@ -613,7 +615,11 @@ pub(super) fn sanitize_xbox_sm5_dxbc(blob: &[u8]) -> SanitizeResult {
     if !has_xbox {
         return SanitizeResult::Unchanged;
     }
+    SanitizeResult::Patched(build_container(kept))
+}
 
+/// Puts chunks into a new DXBC container with a valid digest.
+fn build_container(kept: Vec<([u8; 4], Vec<u8>)>) -> Vec<u8> {
     let header_size = 32 + kept.len() * 4;
     let body_size: usize = kept.iter().map(|(_, p)| 8 + p.len()).sum();
     let new_total = header_size + body_size;
@@ -638,7 +644,111 @@ pub(super) fn sanitize_xbox_sm5_dxbc(blob: &[u8]) -> SanitizeResult {
 
     let digest = dxbc_hash(&out[20..]);
     out[4..20].copy_from_slice(&digest);
-    SanitizeResult::Patched(out)
+    out
+}
+
+/// `None` if the operand is no resource, `Some(None)` if its slot isn't a plain number.
+fn resource_slot(operand: &[u32]) -> Option<Option<u32>> {
+    let w = *operand.first()?;
+    if (w >> 12) & 0xFF != 7 {
+        return None;
+    }
+    let plain = (w >> 20) & 3 == 1 && (w >> 22) & 7 == 0;
+    Some(if plain { operand.last().copied() } else { None })
+}
+
+/// Turns the texture at t64 into a typed buffer. `None` if any use of it has no equal form.
+fn rewrite_table_shex(pay: &[u8]) -> Option<Vec<u8>> {
+    const DIM_BUFFER: u32 = 1;
+    const DIM_TEXTURE1D: u32 = 2;
+    let dwords = rd32(pay, 4)? as usize;
+    if dwords < 2 {
+        return None;
+    }
+    let mut toks = (0..dwords).map(|i| rd32(pay, i * 4)).collect::<Option<Vec<u32>>>()?;
+    let (mut table, mut ring) = (false, false);
+    let mut idx = 2usize;
+    while idx < dwords {
+        let tok = toks[idx];
+        let op = tok & 0x7FF;
+        if op == OP_CUSTOMDATA {
+            let ln = *toks.get(idx + 1)? as usize;
+            if ln < 2 || idx + ln > dwords {
+                return None;
+            }
+            idx += ln;
+            continue;
+        }
+        let ln = ((tok >> 24) & 0x7F).max(1) as usize;
+        let ins = toks.get(idx..idx + ln)?;
+        if op == OP_DCL_RESOURCE || op == OP_DCL_RESOURCE_STRUCTURED {
+            if tok & 0x8000_0000 != 0 {
+                return None;
+            }
+            // The return type or the stride follows the operand.
+            let (operand, _) = parse_operand(ins, 1)?;
+            match (op, resource_slot(operand)??) {
+                (OP_DCL_RESOURCE, TABLE_SLOT) => {
+                    if table || (tok >> 11) & 0x1F != DIM_TEXTURE1D {
+                        return None;
+                    }
+                    table = true;
+                    toks[idx] = (tok & !(0x1F << 11)) | (DIM_BUFFER << 11);
+                }
+                (OP_DCL_RESOURCE_STRUCTURED, RING_SLOT) => ring = ins.last() == Some(&16),
+                _ => {}
+            }
+        } else if !is_dcl_opcode(op) {
+            let mut reads_table = false;
+            for (n, operand) in parse_operands(ins)?.into_iter().enumerate() {
+                match resource_slot(operand) {
+                    Some(Some(TABLE_SLOT)) if op == OP_LD && n == 2 => reads_table = true,
+                    // Another instruction (sample, resinfo) or an index known only at run time.
+                    Some(Some(TABLE_SLOT)) | Some(None) => return None,
+                    _ => {}
+                }
+            }
+            // `ld_indexable` repeats the dimension in an extended token.
+            let mut at = idx;
+            while reads_table && toks[at] & 0x8000_0000 != 0 {
+                at += 1;
+                let ext = toks[at];
+                match (ext & 0x3F, (ext >> 6) & 0x1F) {
+                    (2, DIM_TEXTURE1D) => toks[at] = (ext & !(0x1F << 6)) | (DIM_BUFFER << 6),
+                    (3, _) => {} // return type
+                    _ => return None, // a texel offset, or a dimension unlike the declared one
+                }
+            }
+        }
+        idx += ln;
+    }
+    // Only this pair belongs to the constant ring. Other textures at t64 are the title's.
+    (table && ring).then(|| toks.iter().flat_map(|w| w.to_le_bytes()).collect())
+}
+
+/// Variant of a converted shader that reads the constant ring's table at t64 from a typed
+/// buffer and not from a 1D texture. `None` if there is no such table or it can't change.
+pub(super) fn rewrite_table_to_buffer(blob: &[u8]) -> Option<Vec<u8>> {
+    if blob.get(..4)? != b"DXBC" {
+        return None;
+    }
+    let mut kept = Vec::new();
+    let mut code = false;
+    for i in 0..rd32(blob, 28)?.min(64) as usize {
+        let co = rd32(blob, 32 + i * 4)? as usize;
+        let tag: [u8; 4] = blob.get(co..co + 4)?.try_into().ok()?;
+        let pay = blob.get(co + 8..co + 8 + rd32(blob, co + 4)? as usize)?;
+        match &tag {
+            b"SHDR" | b"SHEX" => {
+                kept.push((tag, rewrite_table_shex(pay)?));
+                code = true;
+            }
+            // Reflection data would still describe a texture. The host doesn't need it.
+            b"RDEF" => {}
+            _ => kept.push((tag, pay.to_vec())),
+        }
+    }
+    code.then(|| build_container(kept))
 }
 
 /// What can change the bytes that a vertex shader writes through its views. Inputs that only
@@ -2243,5 +2353,85 @@ mod tests {
         assert!(export_inputs(&export_vs(&[write(), ins(OP_ENDLOOP, &[])])).is_none());
         assert!(export_inputs(&export_vs(&[ins(OP_LOOP, &[]), write(), ins(OP_ENDLOOP, &[])])).is_none());
         assert!(export_inputs(&export_vs(&[write()])[..60]).is_none());
+    }
+
+    const DCL_TABLE: [u32; 4] = [0x0400_1058, 0x0010_7000, 64, 0x0000_4444];
+    const DCL_RING: [u32; 4] = [0x0400_00A2, 0x0010_7000, 65, 16];
+    // ld_indexable(texture1d)(uint,uint,uint,uint) r0.x, r1.xxxx, t64.xyzw
+    const LD_TABLE: [u32; 9] =
+        [0x8900_002D, 0x8000_0082, 0x0011_1103, 0x0010_0012, 0, 0x0010_0006, 1, 0x0010_7E46, 64];
+
+    fn table_shader(parts: &[&[u32]]) -> Vec<u8> {
+        let mut sw = vec![0x0001_0050, 0]; // vs_5_0
+        sw.extend(parts.iter().flat_map(|p| p.iter()));
+        sw.push(0x0100_003E); // ret
+        sw[1] = sw.len() as u32;
+        build_dxbc(&[(b"RDEF", &[3; 8]), (b"ISGN", &[4; 8]), (b"SHEX", &words_to_bytes(&sw))])
+    }
+
+    #[test]
+    fn table_texture_becomes_a_typed_buffer() {
+        // A read of another texture keeps its dimension.
+        let mut other = LD_TABLE;
+        other[8] = 3;
+        let patched = rewrite_table_to_buffer(&table_shader(&[&DCL_TABLE, &DCL_RING, &LD_TABLE, &other])).unwrap();
+        assert_eq!(&patched[4..20], &dxbc_hash(&patched[20..]));
+        assert_eq!(rd32(&patched, 24), Some(patched.len() as u32));
+        assert_eq!(rd32(&patched, 28), Some(2)); // no RDEF
+        let out = extract_shex_words(&patched);
+        assert_eq!(out[1] as usize, out.len());
+        assert_eq!(out[2..6], [0x0400_0858, 0x0010_7000, 64, 0x0000_4444]);
+        assert_eq!(out[6..10], DCL_RING);
+        assert_eq!(out[10..13], [0x8900_002D, 0x8000_0042, 0x0011_1103]);
+        assert_eq!(out[13..19], LD_TABLE[3..]);
+        assert_eq!(out[19..28], other);
+    }
+
+    #[test]
+    fn table_stays_a_texture_if_anything_does_not_fit() {
+        let rejects = |parts: &[&[u32]]| rewrite_table_to_buffer(&table_shader(parts)).is_none();
+        assert!(!rejects(&[&DCL_TABLE, &DCL_RING, &LD_TABLE]));
+        // sample r0.x, r1.xxxx, t64.xyzw, s0
+        let sample = [0x0900_0045, 0x0010_0012, 0, 0x0010_0006, 1, 0x0010_7E46, 64, 0x0010_6000, 0];
+        // resinfo r0.x, l(0), t64.xyzw
+        let resinfo = [0x0700_003D, 0x0010_0012, 0, 0x0000_4001, 0, 0x0010_7E46, 64];
+        // One such use is enough, even next to a read that could change.
+        assert!(rejects(&[&DCL_TABLE, &DCL_RING, &LD_TABLE, &sample]));
+        assert!(rejects(&[&DCL_TABLE, &DCL_RING, &LD_TABLE, &resinfo]));
+        let mut offset = LD_TABLE;
+        offset[2] = 0x0000_0201; // texel offset in place of the return type
+        assert!(rejects(&[&DCL_TABLE, &DCL_RING, &offset]));
+        let mut texture2d = DCL_TABLE;
+        texture2d[0] = 0x0400_1858;
+        assert!(rejects(&[&texture2d, &DCL_RING]));
+        // Without the ring at t65 the texture is the title's own.
+        assert!(rejects(&[&DCL_TABLE, &LD_TABLE]));
+        assert!(rejects(&[&DCL_RING]));
+        // Broken input.
+        let good = table_shader(&[&DCL_TABLE, &DCL_RING, &LD_TABLE]);
+        assert!((0..good.len()).all(|n| rewrite_table_to_buffer(&good[..n]).is_none()));
+    }
+
+    #[test]
+    fn host_accepts_the_shader_with_the_table_in_a_buffer() {
+        use crate::hle::d3d12x::builtin_shaders::compile_fxc_dynamic;
+        use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0};
+        use windows::Win32::Graphics::Direct3D11::{D3D11CreateDevice, D3D11_SDK_VERSION};
+        let src = "Texture1D<uint> blocks : register(t64); StructuredBuffer<float4> regs : register(t65);
+            float4 main(uint id : SV_VertexID) : SV_Position { return regs[blocks.Load(int2(id & 63, 0)) * 4]; }";
+        let code = compile_fxc_dynamic(src, "vs_5_0").unwrap();
+        let patched = rewrite_table_to_buffer(&code).expect("the compiler's own output must convert");
+        unsafe {
+            let mut device = None;
+            if D3D11CreateDevice(
+                None, D3D_DRIVER_TYPE_WARP, Default::default(), Default::default(),
+                Some(&[D3D_FEATURE_LEVEL_11_0]), D3D11_SDK_VERSION, Some(&mut device), None, None,
+            ).is_err() {
+                return crate::gpu::recomp::runner::skip_test("D3D11 WARP unavailable");
+            }
+            let mut shader = None;
+            device.unwrap().CreateVertexShader(&patched, None, Some(&mut shader)).unwrap();
+            assert!(shader.is_some());
+        }
     }
 }

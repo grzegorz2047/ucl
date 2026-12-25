@@ -332,6 +332,9 @@ struct D3D11ChildObj {
     cs_uav_mask: u16,
     /// For a graphics shader whose code was checked.
     views: Option<Arc<export_skip::Shader>>,
+    // Variant of a converted shader that reads the constant ring's table from a buffer.
+    // It takes the place of `inner` on the host, see `constant_ring::set_shader`.
+    table_shader: RetainedPc,
 }
 
 /// Lowered bytecode of a shader whose host `Create*Shader` call is deferred to first use.
@@ -400,6 +403,8 @@ unsafe fn resolve_lazy_child(this: *mut c_void) -> *mut c_void {
             STAT_LAZY_CS_DEFERRED.load(Ordering::Relaxed)
         );
     }
+    // The code may have a converted shader already, and draws with either one can be left out.
+    if let Some(checked) = &(*obj).views { checked.made(pc); }
     slot.store(pc, Ordering::Release);
     pc
 }
@@ -1210,6 +1215,35 @@ unsafe fn wrap_lazy_shader(
     new_child(ptr::null_mut(), ChildKind::State, dev_wrapper, Some(Box::new(lazy)))
 }
 
+/// Creates the variant of a converted shader for `constant_ring`'s buffer. The shader as it
+/// came is compiled when something needs it, so that the title doesn't wait for both.
+/// Null if there is no such variant.
+unsafe fn create_table_shader(
+    this: *mut c_void, slot: usize, bc: *const c_void, len: usize, class_linkage: *mut c_void,
+) -> *mut c_void {
+    if !is_abi_v2() || is_std_d3d11() || bc.is_null() || !class_linkage.is_null() {
+        return ptr::null_mut();
+    }
+    let bytes = std::slice::from_raw_parts(bc as *const u8, len);
+    let Some(patched) = super::d3d11x_dxbc::rewrite_table_to_buffer(bytes) else { return ptr::null_mut() };
+    let dev = (*(this as *const D3D11DeviceXObj)).inner;
+    let create: unsafe extern "system" fn(*mut c_void, *const c_void, usize, *mut c_void, *mut *mut c_void) -> HRESULT =
+        std::mem::transmute(pc_slot(dev, slot));
+    let mut pc = ptr::null_mut();
+    if create(dev, patched.as_ptr().cast(), patched.len(), ptr::null_mut(), &mut pc) < 0 || pc.is_null() {
+        return ptr::null_mut();
+    }
+    let w = wrap_lazy_shader(dev, slot, bytes.into(), this);
+    (*(w as *mut D3D11ChildObj)).table_shader = RetainedPc(pc);
+    w
+}
+
+/// Host shader of a new wrapper, without a compile of the one that waits for its first use.
+unsafe fn first_host_shader(w: *mut c_void) -> *mut c_void {
+    let child = &*(w as *const D3D11ChildObj);
+    if child.table_shader.as_ptr().is_null() { child.inner } else { child.table_shader.as_ptr() }
+}
+
 unsafe fn new_child(
     inner: *mut c_void, kind: ChildKind, dev_wrapper: *mut c_void, lazy: Option<Box<LazyShader>>,
 ) -> *mut c_void {
@@ -1257,6 +1291,7 @@ unsafe fn new_child(
         lazy,
         cs_uav_mask: 0,
         views: None,
+        table_shader: RetainedPc(ptr::null_mut()),
     })) as *mut c_void;
     register_live_child(w);
     w
@@ -3415,6 +3450,7 @@ fn borrow_replay_srvs<'a>(
 }
 
 unsafe fn replay_recorded_cmds(imm_ctx: *mut c_void, cmds: &[RecCmd], depth: u32, restore: bool) {
+    constant_ring::leave_buffers(imm_ctx, ctx_inner(imm_ctx));
     let v2 = depth < 16 && !cmds.is_empty() && (*imm_ctx.cast::<D3D11ContextXObj>()).abi_v2 == 1;
     let borrowed = if v2 && !(*imm_ctx.cast::<D3D11ContextXV2Obj>()).cb_shadow.is_null() {
         Some([[None; 14]; 6])
@@ -3474,6 +3510,7 @@ unsafe fn replay_with_bindings<'a>(
         memexport::before_recorded(imm_ctx, inner, cmd);
         match cmd {
             RecCmd::SetShader { pc_slot: s, obj, .. } => {
+                constant_ring::note_geometry(imm_ctx, *s, obj.as_ptr());
                 let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *const *mut c_void, u32) =
                     std::mem::transmute(pc_slot(inner, *s));
                 f(inner, obj.as_ptr(), ptr::null(), 0);
@@ -4098,6 +4135,7 @@ struct D3D11ContextXV2Obj {
     cs_uav_mask: u16,                      // 0x100 | bitmask of currently bound CS u0..u7 (0 = unknown)
     trident_ib_ring: Mutex<trident::IbRing>,
     inline_vbs: vb_cache::VbCache,         // buffers of inline vertex data that stays the same
+    tables: constant_ring::Tables,         // where the bound shaders read the constant ring's table
 }
 
 const STAGE_PC_CB_SLOT: [usize; 6] = [7, 62, 66, 22, 16, 71];
@@ -4283,6 +4321,7 @@ unsafe fn v2_shadow_srv_one(imm_ctx: *mut c_void, pc_slot_idx: usize, slot: u32,
     let v2 = &*(imm_ctx as *const D3D11ContextXV2Obj);
     if !v2.srv_shadow.is_null() {
         update_shadow_srv(&mut (*v2.srv_shadow)[stage][slot as usize], pc_srv);
+        constant_ring::note_views(imm_ctx, stage, slot as usize, 1);
     }
 }
 
@@ -4302,13 +4341,15 @@ unsafe fn v2_shadow_srv_arr(imm_ctx: *mut c_void, pc_slot_idx: usize, start: u32
             update_shadow_srv(&mut (*v2.srv_shadow)[stage][sl], p);
         }
     }
+    constant_ring::note_views(imm_ctx, stage, start as usize, pcs.len());
 }
 
 unsafe fn v2_clear_srv_shadow(imm_ctx: *mut c_void) {
     if (*(imm_ctx as *const D3D11ContextXObj)).abi_v2 != 1 {
         return;
     }
-    let v2 = &*(imm_ctx as *const D3D11ContextXV2Obj);
+    let v2 = &mut *(imm_ctx as *mut D3D11ContextXV2Obj);
+    v2.tables = constant_ring::Tables::new();
     if !v2.srv_shadow.is_null() {
         for st in &mut *v2.srv_shadow {
             for sl in st.iter_mut() {
@@ -4342,6 +4383,7 @@ unsafe fn exec_remap_srv_imm(
             .unwrap_or_else(|| &(*v2.srv_shadow)[stage][slot]).as_ptr()
     };
     let pc_srv = source(src_stage, src_slot);
+    let mut from_table = src_slot as u32 == constant_ring::TABLE_SLOT;
     if d3d11_diag_enabled() {
         let n = DIAG_S160.fetch_add(1, Ordering::Relaxed);
         if !pc_srv.is_null() {
@@ -4367,13 +4409,16 @@ unsafe fn exec_remap_srv_imm(
                 break;
             }
             views[n] = source(*src as usize, *index as usize);
+            from_table |= u32::from(*index) == constant_ring::TABLE_SLOT;
             n += 1;
             remaining.next();
         }
         bind_pc_slots(v2.inner, STAGE_PC_SRV_SLOT[dst_stage], dst_slot as u32, &views[..n]);
+        constant_ring::note_remap(imm_ctx, dst_stage, dst_slot, n, from_table);
         return;
     }
     bind_raw_pc_slot(v2.inner, STAGE_PC_SRV_SLOT[dst_stage], dst_slot as u32, pc_srv);
+    constant_ring::note_remap(imm_ctx, dst_stage, dst_slot, 1, from_table);
 }
 
 unsafe extern "system" fn ctx_remap_srv_v2(
@@ -4635,6 +4680,7 @@ unsafe fn wrap_context_x_mode(inner: *mut c_void, dev_wrapper: *mut c_void, is_d
             cs_uav_mask: 0,
             trident_ib_ring: Mutex::new(trident::IbRing::default()),
             inline_vbs: vb_cache::VbCache::default(),
+            tables: constant_ring::Tables::new(),
         })) as *mut c_void
     } else {
         flags[0] = 1; // ABI v1 m_OutOfLineFlags = 1
@@ -6018,7 +6064,7 @@ unsafe extern "system" fn ctx_set_fast_resources_debug(
                             if let Some(s) = pc_srv_slot {
                                 if let Some(rec) = ctx_recorder(this) {
                                     rec.cmds.push(RecCmd::BindRawSingle { pc_slot: s, slot, obj: RetainedPc::from_raw(eff_pc) });
-                                } else {
+                                } else if !constant_ring::keeps_buffer(this, s, slot, eff_pc) {
                                     v2_shadow_srv_one(this, s, slot, eff_pc);
                                     bind_raw_pc_slot(inner, s, slot, eff_pc);
                                 }
@@ -10122,8 +10168,10 @@ unsafe fn replay_ce_packets(
                             if !aux_ptr.is_null() && can_back_srv(aux_ptr) {
                                 sync_child_if_placement(inner, aux_ptr, ptr::null());
                             }
-                            v2_shadow_srv_one(this, pc_srv_slot, slot, bind_srv);
-                            bind_raw_pc_slot(inner, pc_srv_slot, slot, bind_srv);
+                            if !constant_ring::keeps_buffer(this, pc_srv_slot, slot, bind_srv) {
+                                v2_shadow_srv_one(this, pc_srv_slot, slot, bind_srv);
+                                bind_raw_pc_slot(inner, pc_srv_slot, slot, bind_srv);
+                            }
                         }
                         srv_binds += 1;
                     } else if magic == DESC_UAV_MAGIC {
@@ -10576,10 +10624,7 @@ unsafe extern "system" fn ctx_ps_set_shader(this: *mut c_void, ps: *mut c_void) 
         rec.cmds.push(RecCmd::SetShader { pc_slot: 9, obj, views });
         return;
     }
-    let inner = ctx_inner(this);
-    let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *const *mut c_void, u32) =
-        std::mem::transmute(pc_slot(inner, 9));
-    f(inner, unwrap_pc_child(ps), ptr::null(), 0);
+    constant_ring::set_shader(this, ctx_inner(this), 9, ps);
 }
 unsafe extern "system" fn ctx_vs_set_shader(this: *mut c_void, vs: *mut c_void) {
     v2_record_shader_cb_sizes(this, 0, vs);
@@ -10591,10 +10636,7 @@ unsafe extern "system" fn ctx_vs_set_shader(this: *mut c_void, vs: *mut c_void) 
         rec.cmds.push(RecCmd::SetShader { pc_slot: 11, obj, views });
         return;
     }
-    let inner = ctx_inner(this);
-    let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *const *mut c_void, u32) =
-        std::mem::transmute(pc_slot(inner, 11));
-    f(inner, unwrap_pc_child(vs), ptr::null(), 0);
+    constant_ring::set_shader(this, ctx_inner(this), 11, vs);
 }
 unsafe extern "system" fn ctx_ia_set_input_layout(this: *mut c_void, il: *mut c_void) {
     if !il.is_null() {
@@ -10619,6 +10661,7 @@ unsafe extern "system" fn ctx_gs_set_shader(this: *mut c_void, gs: *mut c_void) 
     let inner = ctx_inner(this);
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *const *mut c_void, u32) =
         std::mem::transmute(pc_slot(inner, 23));
+    constant_ring::note_geometry(this, 23, gs);
     f(inner, unwrap_pc_child(gs), ptr::null(), 0);
 }
 unsafe extern "system" fn ctx_hs_set_shader(this: *mut c_void, hs: *mut c_void) {
@@ -10631,6 +10674,7 @@ unsafe extern "system" fn ctx_hs_set_shader(this: *mut c_void, hs: *mut c_void) 
     let inner = ctx_inner(this);
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *const *mut c_void, u32) =
         std::mem::transmute(pc_slot(inner, 60));
+    constant_ring::note_geometry(this, 60, hs);
     f(inner, unwrap_pc_child(hs), ptr::null(), 0);
 }
 unsafe extern "system" fn ctx_ds_set_shader(this: *mut c_void, ds: *mut c_void) {
@@ -10643,6 +10687,7 @@ unsafe extern "system" fn ctx_ds_set_shader(this: *mut c_void, ds: *mut c_void) 
     let inner = ctx_inner(this);
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *const *mut c_void, u32) =
         std::mem::transmute(pc_slot(inner, 64));
+    constant_ring::note_geometry(this, 64, ds);
     f(inner, unwrap_pc_child(ds), ptr::null(), 0);
 }
 unsafe extern "system" fn ctx_cs_set_shader(this: *mut c_void, cs: *mut c_void) {
@@ -12898,6 +12943,10 @@ macro_rules! ctx_fwd {
             a9: usize,
         ) -> usize {
             let inner = ctx_inner(this);
+            // PS/VSGetShaderResources and PS/VSGetShader must return what the title has set.
+            if matches!($pc_slot, 73 | 74 | 76 | 84) {
+                constant_ring::leave_buffers(this, inner);
+            }
             let f: unsafe extern "system" fn(*mut c_void, usize, usize, usize, usize, usize, usize, usize, usize, usize) -> usize =
                 std::mem::transmute(pc_slot(inner, $pc_slot));
             f(inner, a1, a2, a3, a4, a5, a6, a7, a8, a9)
@@ -13129,6 +13178,7 @@ unsafe extern "system" fn ctx_exec_command_list(this: *mut c_void, cmd_list: *mu
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, i32) =
         std::mem::transmute(pc_slot(inner, 58));
     placement_cache::invalidate_all();
+    constant_ring::leave_buffers(this, inner);
     f(inner, unwrap_pc_child(cmd_list), restore);
 }
 ctx_u1!(ctx_p54, 54); ctx_arr23!(ctx_p59, 59);
@@ -14125,13 +14175,19 @@ unsafe extern "system" fn dev_create_vs(
         }
     };
     let mut pc_out: *mut c_void = ptr::null_mut();
-    let hr = f(obj.inner, use_bc, use_len, cl, if out.is_null() { ptr::null_mut() } else { &mut pc_out });
+    let converted = if out.is_null() { ptr::null_mut() } else { create_table_shader(this, 12, use_bc, use_len, cl) };
+    let hr = if converted.is_null() {
+        f(obj.inner, use_bc, use_len, cl, if out.is_null() { ptr::null_mut() } else { &mut pc_out })
+    } else {
+        S_OK
+    };
     if !out.is_null() {
-        *out = if hr >= 0 && !pc_out.is_null() {
-            let w = wrap_child(pc_out, ChildKind::State, this);
+        *out = if hr >= 0 && !(pc_out.is_null() && converted.is_null()) {
+            let w = if converted.is_null() { wrap_child(pc_out, ChildKind::State, this) } else { converted };
             if !is_std_d3d11() {
                 (*(w as *mut D3D11ChildObj)).mem_export = u8::from(memexport::declared_raw(bc, len));
-                (*(w as *mut D3D11ChildObj)).views = export_skip::Shader::new(obj, pc_out, use_bc, use_len, true);
+                (*(w as *mut D3D11ChildObj)).views =
+                    export_skip::Shader::new(obj, first_host_shader(w), use_bc, use_len, true);
                 if let Some(sizes) = parse_dxbc_cb_sizes(bc, len) {
                     let c = &mut *(w as *mut D3D11ChildObj);
                     c.has_cb_sizes = 1;
@@ -14183,14 +14239,20 @@ unsafe extern "system" fn dev_create_ps(
         }
     };
     let mut pc_out: *mut c_void = ptr::null_mut();
-    let hr = f(obj.inner, use_bc, use_len, cl, if out.is_null() { ptr::null_mut() } else { &mut pc_out });
+    let converted = if out.is_null() { ptr::null_mut() } else { create_table_shader(this, 15, use_bc, use_len, cl) };
+    let hr = if converted.is_null() {
+        f(obj.inner, use_bc, use_len, cl, if out.is_null() { ptr::null_mut() } else { &mut pc_out })
+    } else {
+        S_OK
+    };
     if !out.is_null() {
-        *out = if hr >= 0 && !pc_out.is_null() {
-            let w = wrap_child(pc_out, ChildKind::State, this);
+        *out = if hr >= 0 && !(pc_out.is_null() && converted.is_null()) {
+            let w = if converted.is_null() { wrap_child(pc_out, ChildKind::State, this) } else { converted };
             if !is_std_d3d11() {
+                let host = first_host_shader(w);
                 let c = &mut *(w as *mut D3D11ChildObj);
                 c.cs_uav_mask = parse_dxbc_cs_uav_mask_raw(bc, len);
-                c.views = export_skip::Shader::new(obj, pc_out, use_bc, use_len, false);
+                c.views = export_skip::Shader::new(obj, host, use_bc, use_len, false);
                 if let Some(sizes) = parse_dxbc_cb_sizes(bc, len) {
                     c.has_cb_sizes = 1;
                     c.cb_sizes = sizes;

@@ -51,10 +51,14 @@ fn enabled() -> bool {
 /// A graphics shader whose code was checked. It goes away with the wrapper.
 pub(super) struct Shader {
     id: u64,
+    vertex: bool,
     /// A bit for each view that it declares.
     declared: u64,
     /// For a vertex shader that writes nothing but exports and notes.
     inputs: Option<ExportInputs>,
+    /// The host shaders that were made from the code. There can be two, which do the same (see
+    /// `create_table_shader`). They are held, so no other shader can get their addresses.
+    hosts: [OnceLock<RetainedPc>; 2],
 }
 
 /// Private data of host pixel shaders that write no views, so that a bound one can be told.
@@ -67,12 +71,7 @@ impl Shader {
     ) -> Option<Arc<Shader>> {
         if code.is_null() || dev.abi_v2 != 1 || !enabled() { return None; }
         let shader = Shader::check(std::slice::from_raw_parts(code.cast::<u8>(), len), vertex);
-        if !vertex && shader.declared == 0 {
-            // SetPrivateData. Without it the draws with this shader run.
-            let set: unsafe extern "system" fn(*mut c_void, *const [u32; 4], u32, *const u32) -> HRESULT =
-                std::mem::transmute(pc_slot(host, 5));
-            set(host, &WRITES_NO_VIEWS, 4, &1u32);
-        }
+        shader.made(host);
         if shader.usable() && !ACTIVE.swap(true, Ordering::AcqRel) {
             crate::xlog_info!("d3d11x: export draws that would repeat their result are left out");
         }
@@ -82,7 +81,24 @@ impl Shader {
     fn check(code: &[u8], vertex: bool) -> Shader {
         let declared = declared_views(code).unwrap_or(!0);
         let inputs = if vertex && declared & EXPORT_VIEWS != 0 { export_inputs(code) } else { None };
-        Shader { id: next(), declared, inputs }
+        Shader { id: next(), vertex, declared, inputs, hosts: Default::default() }
+    }
+
+    /// Call it for each host shader that is made from the code, before it can be bound.
+    pub(super) unsafe fn made(&self, host: *mut c_void) {
+        if !self.vertex && self.declared == 0 {
+            // SetPrivateData. Without it the draws with this shader run.
+            let set: unsafe extern "system" fn(*mut c_void, *const [u32; 4], u32, *const u32) -> HRESULT =
+                std::mem::transmute(pc_slot(host, 5));
+            set(host, &WRITES_NO_VIEWS, 4, &1u32);
+        }
+        for place in &self.hosts {
+            if place.set(RetainedPc::from_raw(host)).is_ok() { break; }
+        }
+    }
+
+    fn is_host(&self, host: *mut c_void) -> bool {
+        !host.is_null() && self.hosts.iter().any(|h| h.get().is_some_and(|h| h.as_ptr() == host))
     }
 
     fn usable(&self) -> bool { self.inputs.as_ref().is_some_and(|i| !i.unknown) }
@@ -235,8 +251,8 @@ fn forget_fill(srv: *mut c_void) {
 pub(super) struct State {
     /// By stage (VS, HS, DS, GS, PS): views that the bound shader can write unseen.
     unfollowed: [u64; 5],
-    /// The host vertex shader, if its draws can be left out.
-    vs: Option<(RetainedPc, Arc<Shader>)>,
+    /// The vertex shader, if its draws can be left out.
+    vs: Option<Arc<Shader>>,
     /// The last host pixel shader that was seen to write no views.
     ps: Option<RetainedPc>,
     /// Running queries that can count draws, with their wrappers or 0.
@@ -344,8 +360,8 @@ impl State {
             _ => declared,
         };
         if stage == 0 {
-            let usable = checked.filter(|s| s.usable());
-            self.vs = usable.map(|s| (RetainedPc::from_raw(unwrap_pc_child(shader)), Arc::clone(s)));
+            // Not the host shader: which one that is can change until the draw.
+            self.vs = checked.filter(|s| s.usable()).cloned();
         }
     }
 
@@ -533,7 +549,7 @@ unsafe fn look(
     let unfollowed = state.unfollowed();
     let State { vs, ps, queries, memory, .. } = state;
     if let Some(m) = memory.as_deref_mut() { m.pending = false; }
-    let (vs, shader) = vs.as_ref()?;
+    let shader = vs.as_ref()?;
     let used = shader.inputs.as_ref()?;
     // The host always has the topology of the title here.
     if args[0] == 0 || unfollowed != 0 || decode_xbox_v2_topology((*v2).udm_topology) != Some(POINT_LIST) {
@@ -542,7 +558,7 @@ unsafe fn look(
     if used.cbs >> 14 != 0 || used.cbs != 0 && !(*v2).shader_cb_known[0] || counted(queries) { return None; }
 
     // Command lists bind to the host only, so it has the last word. VSGetShader, PSGetShader
-    if bound_shader(inner, 76).as_ptr() != vs.as_ptr() { return None; }
+    if !shader.is_host(bound_shader(inner, 76).as_ptr()) { return None; }
     let pixel = bound_shader(inner, 74);
     let pixel_shader = !pixel.as_ptr().is_null();
     if pixel_shader && !writes_no_views(ps, pixel.as_ptr()) { return None; }
