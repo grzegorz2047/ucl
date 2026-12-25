@@ -1,16 +1,40 @@
 {
   "schema_version": 1,
   "repo": "grzegorz2047/ucl",
-  "generated_at": "2026-12-25T00:59:49Z",
+  "generated_at": "2026-12-25T01:14:38Z",
   "counts": {
     "total_open_scanned": 7,
-    "gate_passing_candidates": 5,
-    "needing_tests": 5,
+    "gate_passing_candidates": 6,
+    "needing_tests": 6,
     "ready_to_merge": 0,
     "llm_cached": 0,
     "llm_calls_this_run": 0
   },
   "items": [
+    {
+      "number": 132,
+      "title": "tests: give the launches of one end-to-end test a time limit",
+      "url": "https://github.com/grzegorz2047/ucl/pull/132",
+      "author": "grzegorz2047",
+      "base": "main",
+      "head_sha": "ebaa936034390fbe7b429a0d73251995c32fc989",
+      "updated_at": "2026-12-25T00:59:26Z",
+      "goal": false,
+      "gpu_targets": [],
+      "needs_nvidia": false,
+      "needs_amd": false,
+      "test_tier": 0,
+      "areas": [
+        "area:tests"
+      ],
+      "safe_checks": 0,
+      "not_yet_checks": 0,
+      "checked_by": [],
+      "disagrees": false,
+      "testing_hint": "Tier 0: diff review + unit/script tests (no retail game run needed) [tests; any GPU]",
+      "red_flags": [],
+      "triaged_by": "deterministic"
+    },
     {
       "number": 130,
       "title": "d3d11x: hash guest memory in eight lanes",
