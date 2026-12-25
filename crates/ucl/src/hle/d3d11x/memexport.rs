@@ -1885,12 +1885,8 @@ pub(super) unsafe fn export_landed(
 
 /// True if guest memory at `va` holds `bytes`.
 fn holds_bytes(va: usize, bytes: &[u8]) -> bool {
-    let mut piece = [0u8; 4096];
-    bytes.chunks(4096).enumerate().all(|(n, want)| {
-        let got = &mut piece[..want.len()];
-        // Another thread can unmap the memory meanwhile, so it isn't read directly.
-        super::constant_ring::read_guest(va + n * 4096, got) && *got == *want
-    })
+    // Another thread can unmap the memory meanwhile, so it isn't read directly.
+    super::constant_ring::equals_guest(va, bytes)
 }
 
 /// The buffers behind the host views at u56, u60 and u61, 0 without a view. `None` if the GPU can

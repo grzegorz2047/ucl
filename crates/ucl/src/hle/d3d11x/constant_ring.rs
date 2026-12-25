@@ -259,8 +259,11 @@ impl Host {
             let lo = b * BLOCK;
             let hi = (lo + BLOCK).min(self.len);
             if lo >= hi { continue; }
+            let at = va.wrapping_add(lo);
+            if self.known[b] && equals_guest(at, &self.data[lo..hi]) { continue; }
+            // The title may write it again, so all later steps use this one copy.
             let buf = &mut tmp[..hi - lo];
-            if !read_guest(va.wrapping_add(lo), buf) || (self.known[b] && self.data[lo..hi] == *buf) { continue; }
+            if !read_guest(at, buf) { continue; }
             self.data[lo..hi].copy_from_slice(buf);
             self.known[b] = true;
             discard |= written; // an earlier draw needs the old bytes
@@ -590,6 +593,54 @@ mod safe_copy {
         "ucl_ring_safe_copy_fail:",
         "xor eax, eax",
         "ret",
+        // Leaf compare: 1 if equal, 0 if not or if a byte can't be read.
+        ".globl ucl_ring_safe_equal",
+        "ucl_ring_safe_equal:",
+        "ucl_ring_safe_equal_start:",
+        "cmp r8, 64",
+        "jb 6f",
+        "5:",
+        "movdqu xmm0, [rcx]",
+        "movdqu xmm1, [rcx + 16]",
+        "movdqu xmm2, [rcx + 32]",
+        "movdqu xmm3, [rcx + 48]",
+        "movdqu xmm4, [rdx]",
+        "movdqu xmm5, [rdx + 16]",
+        "pcmpeqb xmm0, xmm4",
+        "pcmpeqb xmm1, xmm5",
+        "movdqu xmm4, [rdx + 32]",
+        "movdqu xmm5, [rdx + 48]",
+        "pcmpeqb xmm2, xmm4",
+        "pcmpeqb xmm3, xmm5",
+        "pand xmm0, xmm1",
+        "pand xmm2, xmm3",
+        "pand xmm0, xmm2",
+        "pmovmskb eax, xmm0",
+        "cmp eax, 0xffff",
+        "jne ucl_ring_safe_equal_fail",
+        "add rcx, 64",
+        "add rdx, 64",
+        "sub r8, 64",
+        "cmp r8, 64",
+        "jae 5b",
+        "6:",
+        "test r8, r8",
+        "jz 8f",
+        "7:",
+        "mov al, [rcx]",
+        "cmp al, [rdx]",
+        "jne ucl_ring_safe_equal_fail",
+        "inc rcx",
+        "inc rdx",
+        "dec r8",
+        "jnz 7b",
+        "ucl_ring_safe_equal_end:",
+        "8:",
+        "mov eax, 1",
+        "ret",
+        "ucl_ring_safe_equal_fail:",
+        "xor eax, eax",
+        "ret",
         ".globl ucl_ring_safe_copy_bounds",
         "ucl_ring_safe_copy_bounds:",
         "lea rax, [rip + ucl_ring_safe_copy_start]",
@@ -598,21 +649,29 @@ mod safe_copy {
         "mov [rcx + 8], rax",
         "lea rax, [rip + ucl_ring_safe_copy_fail]",
         "mov [rcx + 16], rax",
+        "lea rax, [rip + ucl_ring_safe_equal_start]",
+        "mov [rcx + 24], rax",
+        "lea rax, [rip + ucl_ring_safe_equal_end]",
+        "mov [rcx + 32], rax",
+        "lea rax, [rip + ucl_ring_safe_equal_fail]",
+        "mov [rcx + 40], rax",
         "ret",
     );
 
     extern "C" {
         fn ucl_ring_safe_copy(dst: *mut u8, src: *const u8, len: usize) -> u32;
+        fn ucl_ring_safe_equal(a: *const u8, b: *const u8, len: usize) -> u32;
         fn ucl_ring_safe_copy_bounds(out: *mut usize);
     }
 
-    static BOUNDS: OnceLock<Option<[usize; 3]>> = OnceLock::new();
+    /// Start, end and the place to go on after a fault, for the copy and for the compare.
+    static BOUNDS: OnceLock<Option<[[usize; 3]; 2]>> = OnceLock::new();
 
-    pub(super) fn bounds() -> Option<[usize; 3]> {
+    pub(super) fn bounds() -> Option<[[usize; 3]; 2]> {
         *BOUNDS.get_or_init(|| {
-            let mut b = [0usize; 3];
+            let mut b = [[0usize; 3]; 2];
             unsafe {
-                ucl_ring_safe_copy_bounds(b.as_mut_ptr());
+                ucl_ring_safe_copy_bounds(b.as_mut_ptr().cast());
                 // Tail priority (0) runs after lazy-commit handlers (priority 1) and applies to all threads.
                 (!AddVectoredExceptionHandler(0, Some(handler)).is_null()).then_some(b)
             }
@@ -627,23 +686,37 @@ mod safe_copy {
         if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION || r.NumberParameters < 1 || r.ExceptionInformation[0] != 0 {
             return 0;
         }
-        let Some(&Some([start, end, fail])) = BOUNDS.get() else {
+        let Some(&Some(leaves)) = BOUNDS.get() else {
             return 0;
         };
         let c = &mut *(*info).ContextRecord;
         let rip = c.Rip as usize;
-        if rip >= start && rip < end {
-            c.Rip = fail as u64;
-            return -1;
+        for [start, end, fail] in leaves {
+            if rip >= start && rip < end {
+                c.Rip = fail as u64;
+                return -1;
+            }
         }
         0
     }
 
+    /// Whether the range is in the part of the address space that programs have.
+    fn in_user_space(va: usize, len: usize) -> bool {
+        va >= 0x10000 && va.checked_add(len).is_some_and(|e| e <= 0x0000_7FFF_FFFF_0000)
+    }
+
+    pub(super) fn equals(va: usize, bytes: &[u8]) -> bool {
+        if bytes.is_empty() { return true; }
+        if !in_user_space(va, bytes.len()) { return false; }
+        if bounds().is_none() {
+            return super::equals_by_copy(va, bytes);
+        }
+        unsafe { ucl_ring_safe_equal(va as *const u8, bytes.as_ptr(), bytes.len()) != 0 }
+    }
+
     pub(super) fn read(va: usize, out: &mut [u8]) -> bool {
         if out.is_empty() { return true; }
-        if va < 0x10000 || va.checked_add(out.len()).is_none_or(|e| e > 0x0000_7FFF_FFFF_0000) {
-            return false;
-        }
+        if !in_user_space(va, out.len()) { return false; }
         if bounds().is_none() {
             return super::read_guest_rpm(va, out);
         }
@@ -658,6 +731,24 @@ pub(super) fn read_guest(va: usize, out: &mut [u8]) -> bool {
     { safe_copy::read(va, out) }
     #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
     { read_guest_rpm(va, out) }
+}
+
+/// Whether guest memory that can be unmapped by now holds `bytes`. Guarded as `read_guest` is, but
+/// nothing is copied.
+pub(super) fn equals_guest(va: usize, bytes: &[u8]) -> bool {
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    { safe_copy::equals(va, bytes) }
+    #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+    { equals_by_copy(va, bytes) }
+}
+
+/// `equals_guest` where the compare can't be guarded.
+fn equals_by_copy(va: usize, bytes: &[u8]) -> bool {
+    let mut piece = [0u8; PAGE];
+    bytes.chunks(PAGE).enumerate().all(|(n, want)| {
+        let got = &mut piece[..want.len()];
+        read_guest(va + n * PAGE, got) && *got == *want
+    })
 }
 
 fn entries(table: &[u8]) -> impl Iterator<Item = usize> + '_ {
@@ -1213,6 +1304,66 @@ mod tests {
     }
 
     #[test]
+    fn finds_each_byte_that_differs_from_guest_memory() {
+        let guest: Vec<u8> = (1..=200).collect();
+        let va = guest.as_ptr() as usize;
+        for offset in 0..16 {
+            for len in 0..=guest.len() {
+                let mut other = vec![0u8; offset];
+                other.extend_from_slice(&guest[..len]);
+                assert!(equals_guest(va, &other[offset..]), "{len} {offset}");
+                assert!(equals_guest(other.as_ptr() as usize + offset, &guest[..len]), "{len} {offset}");
+                for at in offset..offset + len {
+                    other[at] ^= 0x80;
+                    assert!(!equals_guest(va, &other[offset..]), "{len} {offset} {at}");
+                    other[at] ^= 0x80;
+                }
+            }
+        }
+        // Longer than a page, by both ways
+        let long = vec![5u8; 2 * PAGE + 77];
+        let mut other = long.clone();
+        assert!(equals_guest(long.as_ptr() as usize, &other) && equals_by_copy(long.as_ptr() as usize, &other));
+        *other.last_mut().unwrap() = 6;
+        assert!(!equals_guest(long.as_ptr() as usize, &other) && !equals_by_copy(long.as_ptr() as usize, &other));
+        assert!(!equals_guest(0x1000, &[0]) && !equals_guest(usize::MAX - 7, &[0; 16]) && equals_guest(0, &[]));
+    }
+
+    #[test]
+    fn compares_guest_memory_up_to_a_page_that_is_gone() {
+        use windows_sys::Win32::System::Memory::{
+            VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
+        };
+        let zeros = [0u8; 2 * PAGE];
+        let ones = [1u8; 2 * PAGE];
+        unsafe {
+            let base = VirtualAlloc(ptr::null(), 2 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize;
+            assert_ne!(base, 0);
+            let second = base + PAGE;
+            // Another thread takes the second page away and gives it back.
+            std::thread::scope(|s| {
+                let other = s.spawn(|| for _ in 0..500 {
+                    assert_ne!(VirtualFree(second as *mut c_void, PAGE, MEM_DECOMMIT), 0);
+                    assert!(!VirtualAlloc(second as *const c_void, PAGE, MEM_COMMIT, PAGE_READWRITE).is_null());
+                });
+                while !other.is_finished() {
+                    equals_guest(base, &zeros);
+                    assert!(equals_guest(base, &zeros[..PAGE]) && !equals_guest(base, &ones));
+                }
+            });
+            assert!(equals_guest(base, &zeros));
+            assert_ne!(VirtualFree(second as *mut c_void, PAGE, MEM_DECOMMIT), 0);
+            for len in 1..200 {
+                assert!(equals_guest(second - len, &zeros[..len]));
+                assert!(!equals_guest(second - len, &zeros[..len + 1]));
+            }
+            let there = std::thread::spawn(move || (equals_guest(base, &[0; PAGE]), equals_guest(second - 8, &[0; 16])));
+            assert_eq!(there.join().unwrap(), (true, false));
+            assert_ne!(VirtualFree(base as *mut c_void, 0, MEM_RELEASE), 0);
+        }
+    }
+
+    #[test]
     fn reads_table_entries() {
         assert_eq!(entries(&[1, 0, 0, 2, 0xff, 0xff]).collect::<Vec<_>>(), [1, 512, 65535]);
     }
@@ -1361,7 +1512,8 @@ mod tests {
             assert!(ok);
             assert!(VirtualFree(base as *mut c_void, 0, MEM_RELEASE) != 0);
 
-            let [start, _end, _fail] = safe_copy::bounds().unwrap();
+            let leaves = safe_copy::bounds().unwrap();
+            let [start, _end, _fail] = leaves[0];
             let mut rec: EXCEPTION_RECORD = std::mem::zeroed();
             let mut ctx: CONTEXT = std::mem::zeroed();
             let mut info = EXCEPTION_POINTERS { ExceptionRecord: &mut rec, ContextRecord: &mut ctx };
@@ -1376,6 +1528,20 @@ mod tests {
             rec.ExceptionCode = 0xC000_0094u32 as i32; // integer divide by zero
             rec.ExceptionInformation[0] = 0;
             assert_eq!(safe_copy::handler(&mut info), 0);
+
+            // Each leaf goes on at its own end.
+            (*info.ExceptionRecord).ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
+            for [start, end, fail] in leaves {
+                assert!(start < end && end < fail);
+                for at in [start, end - 1] {
+                    ctx.Rip = at as u64;
+                    assert_eq!((safe_copy::handler(&mut info), ctx.Rip), (-1, fail as u64));
+                }
+                for at in [start - 1, end, fail] {
+                    ctx.Rip = at as u64;
+                    assert_eq!((safe_copy::handler(&mut info), ctx.Rip), (0, at as u64));
+                }
+            }
         }
     }
 
