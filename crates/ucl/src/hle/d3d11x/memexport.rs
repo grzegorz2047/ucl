@@ -14,9 +14,12 @@
 //! value waits in a queue until the GPU has finished their copies, and the title goes on.
 //! The render thread lands finished copies at its next end-of-pipe write or flush. If it
 //! stays away, the helper thread `ucl-eop-writes` does it.
+//!
+//! Each range also knows which draws did not change its data (`Range::seen`). Such a draw changes
+//! nothing if it runs once more with the same inputs (see `unchanged`).
 use super::constant_ring::vertex_registers;
 use super::*;
-use crate::hle::d3d11x_dxbc::{BYTE_SLOT, DWORD_SLOT};
+use crate::hle::d3d11x_dxbc::{BYTE_SLOT, DWORD_SLOT, NOTE_SLOT};
 use crate::hle::kernelx::process::enter_no_suspend;
 use std::thread::Thread;
 use std::time::Duration;
@@ -34,6 +37,7 @@ const BATCH_LIMIT: u32 = 256;
 /// Copies of one range that can be on their way. A new one may replace the newest, never the
 /// oldest, so a value that waits for the oldest does not starve.
 const MAX_COPIES: usize = 3;
+const MAX_SEEN: usize = 256;
 const MAX_QUEUED: usize = 1024;
 /// How long the render thread has to stay away before the helper uses its context.
 const RENDER_IDLE_US: u64 = 4000;
@@ -54,6 +58,8 @@ struct Readback {
     fence: u64,
     /// `range_gen` of the first draw after the copy, 0 if there is none.
     next_gen: u64,
+    /// `range_gen` of the last draw before the copy, 0 if something else may be in it.
+    last: u64,
 }
 
 /// The value of an end-of-pipe write that waits for the exports before it.
@@ -125,6 +131,11 @@ struct Range {
     range_gen: u64,
     /// `range_gen` of the first draw whose result guest memory doesn't have.
     first_gen: u64,
+    /// Draws (by `range_gen`) that leave `data` as it is if they run again: a copy made right after
+    /// the draw landed completely and became `data`, which has not changed since.
+    seen: VecDeque<u64>,
+    /// A draw into the range is between `begin` and `finish`, so a copy may hold a part of it.
+    open: bool,
 }
 
 struct Inner {
@@ -136,6 +147,8 @@ struct Inner {
     shader_id: usize,
     byte: Target,
     dword: Target,
+    /// The buffer of the view at `NOTE_SLOT`.
+    note: RetainedPc,
     ranges: Vec<Range>,
     dirty: usize,
     dirty_draws: u32,
@@ -155,6 +168,8 @@ struct Inner {
     /// Set from `begin` to `finish` if the draw exports: the values of `OVERWRITTEN` for which
     /// the host views were made ready.
     drawing: Option<[u64; 2]>,
+    /// Set by `begin` if the draw writes a range that isn't among its exports.
+    missed: bool,
     /// Gives the helper the lock of the D3D11 context.
     multithread: Option<ID3D11Multithread>,
 }
@@ -169,12 +184,32 @@ impl Inner {
         let none = || Target { va: 0, len: 0, buf: RetainedPc(ptr::null_mut()) };
         Inner {
             ctx, inner, owner_tid: 0, detached: false, shader: false, shader_id: 0,
-            byte: none(), dword: none(), ranges: Vec::new(),
+            byte: none(), dword: none(), note: RetainedPc(ptr::null_mut()), ranges: Vec::new(),
             dirty: 0, dirty_draws: 0, dirty_fence: 0, flush_requested: false, clock: 0,
             meta_seq: 0,
             queued: VecDeque::new(), fence: None, fence_tried: false, submitted: false, used_us: 0,
-            drawing: None, multithread: None,
+            drawing: None, missed: false, multithread: None,
         }
+    }
+
+    /// Index of the range that the draw `gen` would leave as it is, if guest memory and the host
+    /// view hold its data and nothing on its way to guest memory can change that. `at`: where the
+    /// range was.
+    fn unchanged(&self, (at, gen): (usize, u64)) -> Option<usize> {
+        let has = |r: &Range| r.has_seen(gen);
+        let at = if self.ranges.get(at).is_some_and(has) { at } else { self.ranges.iter().position(has)? };
+        let r = &self.ranges[at];
+        let (lo, len) = (r.lo, r.data.len());
+        let touches = |o: &Range| {
+            o.overlaps(lo, lo + len) || r.va.iter().any(|&v| v != 0 && o.overlaps_va(v, len))
+        };
+        let good = !r.open
+            && r.host == Some(overwritten_epoch(r.dword))
+            && (self.dirty == 0 || !self.ranges.iter().any(|o| o.dirty && touches(o)))
+            && !r.va.iter().any(|&v| v != 0 && self.queued_in(v, v.saturating_add(len)))
+            // Never a page watch: writes by the system don't end one.
+            && holds_bytes(r.va[0], &r.data);
+        good.then_some(at)
     }
 
     /// True if the helper may use the context. During a draw it must not: a title that changes
@@ -378,7 +413,8 @@ impl State {
         let _no_suspend = enter_no_suspend();
         let mut g = arc.lock().unwrap_or_else(|e| e.into_inner());
         unregister_arc(&arc);
-        for (idx, buf) in [(0usize, g.byte.buf.as_ptr()), (1usize, g.dword.buf.as_ptr())] {
+        let bufs = [g.byte.buf.as_ptr(), g.dword.buf.as_ptr(), g.note.as_ptr()];
+        for (idx, buf) in bufs.into_iter().enumerate() {
             if !buf.is_null() {
                 let _ = VIEWS[idx].compare_exchange(
                     buf as usize, 0, Ordering::Release, Ordering::Relaxed,
@@ -387,6 +423,7 @@ impl State {
         }
         g.byte = Target { va: 0, len: 0, buf: RetainedPc(ptr::null_mut()) };
         g.dword = Target { va: 0, len: 0, buf: RetainedPc(ptr::null_mut()) };
+        g.note = RetainedPc(ptr::null_mut());
         // The title has flushed these exports and may read them after the release.
         if g.on_its_way() && can_touch_inner(g.owner_tid, cur_tid()) {
             unsafe { flush_dirty_inner(&mut g, None, None, false); }
@@ -549,8 +586,8 @@ unsafe fn land_ready(g: &mut Inner) {
         }
         while let Some(c) = r.copies.front() {
             if c.fence > done { break; }
-            let staging = c.buf.as_ptr();
-            if !r.land(inner, staging, D3D11_MAP_FLAG_DO_NOT_WAIT) { break; }
+            let (staging, last) = (c.buf.as_ptr(), c.last);
+            if !r.land(inner, staging, D3D11_MAP_FLAG_DO_NOT_WAIT, last) { break; }
             let Some(c) = r.copies.pop_front() else { break };
             r.idle.push(c.buf);
             r.dirty = c.next_gen != 0;
@@ -775,7 +812,7 @@ pub(super) unsafe fn bind(this: *mut c_void, start: u32, num: u32, views: *const
         for i in 0..num {
             let slot = start.wrapping_add(i);
             let is_dword = slot == DWORD_SLOT;
-            if slot != BYTE_SLOT && !is_dword { continue; }
+            if !matches!(slot, BYTE_SLOT | DWORD_SLOT | NOTE_SLOT) { continue; }
             let view = *views.add(i as usize);
             let (mut va, mut buf) = (0, ptr::null_mut());
             if child_kind_of(view) == Some(ChildKind::View) {
@@ -785,6 +822,14 @@ pub(super) unsafe fn bind(this: *mut c_void, start: u32, num: u32, views: *const
                     va = child.placement_va as usize;
                     buf = unwrap_pc_child(res);
                 }
+            }
+            if slot == NOTE_SLOT {
+                if g.note.as_ptr() != buf {
+                    VIEWS[2].store(buf as usize, Ordering::Release);
+                    WRITES.fetch_add(1, Ordering::Release);
+                    g.note = RetainedPc::from_raw(buf);
+                }
+                continue;
             }
             let (old_va, old_buf) = {
                 let target = if is_dword { &g.dword } else { &g.byte };
@@ -843,15 +888,22 @@ pub(super) fn generation(va: usize, len: usize) -> u64 {
     CE_UAV_READBACK_GEN.load(Ordering::Acquire).wrapping_add(last.unwrap_or(0))
 }
 
-/// Currently bound host export buffers (`[0]` = byte view `u56`, `[1]` = dword view `u60`).
+/// Currently bound host export buffers (`[0]` = byte view `u56`, `[1]` = dword view `u60`) and
+/// `[2]` = the one of the notes at `u61`.
 /// Assumes a single immediate context binds export views; if a second context ever bound
 /// `u56`/`u60`, `VIEWS` tracks only the most recent binding. `detach_inner` clears matching
 /// entries via `compare_exchange`, keeping overwrite/dispatch checks lock-free.
-static VIEWS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+static VIEWS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
 /// Per-view counters (`[0]` = byte view `u56`, `[1]` = dword view `u60`) of events after which
 /// that host view may differ from the remembered data. Keeping one counter per view ensures
 /// rebinding or overwriting one view never invalidates dirty ranges belonging to the other view.
 static OVERWRITTEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Counts the writes to the buffers in `VIEWS` that aren't exports.
+static WRITES: AtomicU64 = AtomicU64::new(0);
+
+/// Another number whenever something but an export may have written the buffers of the views. What
+/// a draw did before says nothing about the next one then.
+pub(super) fn other_writes() -> u64 { WRITES.load(Ordering::Acquire) }
 
 #[inline]
 fn overwritten_epoch(dword: bool) -> u64 {
@@ -879,21 +931,30 @@ pub(super) fn overwritten(pc_buf: *mut c_void) { end_results(pc_buf); }
 /// As `overwritten`. For each view with this buffer it returns what `OVERWRITTEN` was before.
 fn end_results(pc_buf: *mut c_void) -> [Option<u64>; 2] {
     let addr = pc_buf as usize;
+    super::constant_ring::overwritten(addr);
     let hit = VIEWS.each_ref().map(|v| addr != 0 && v.load(Ordering::Acquire) == addr);
-    if hit == [false; 2] { return [None; 2]; }
+    if hit == [false; 3] { return [None; 2]; }
     settle_or_drop_for_overwrite(Some(pc_buf));
+    WRITES.fetch_add(1, Ordering::Release);
     [0, 1].map(|i| hit[i].then(|| OVERWRITTEN[i].fetch_add(1, Ordering::Release)))
 }
 
 /// Makes the results in both views void, so all of them have to land first.
 pub(super) fn overwritten_all() {
+    super::constant_ring::overwritten(super::constant_ring::ALL);
     settle_or_drop_for_overwrite(None);
+    WRITES.fetch_add(1, Ordering::Release);
     OVERWRITTEN[0].fetch_add(1, Ordering::Release);
     OVERWRITTEN[1].fetch_add(1, Ordering::Release);
 }
 
+/// True if a write through some view can matter.
+fn views_matter() -> bool {
+    super::constant_ring::writable() || VIEWS.iter().any(|v| v.load(Ordering::Acquire) != 0)
+}
+
 pub(super) unsafe fn overwritten_view(pc_view: *mut c_void) {
-    if pc_view.is_null() || VIEWS.iter().all(|v| v.load(Ordering::Acquire) == 0) { return; }
+    if pc_view.is_null() || !views_matter() { return; }
     overwritten(resource_of(pc_view).as_ptr());
 }
 
@@ -927,14 +988,14 @@ pub(super) unsafe fn before_dispatch(this: *mut c_void, inner: *mut c_void) {
 
 /// Call it after a dispatch, which can write the same buffers.
 pub(super) unsafe fn dispatched(inner: *mut c_void) {
-    if VIEWS.iter().all(|v| v.load(Ordering::Acquire) == 0) { return; }
+    if !views_matter() { return; }
     for v in compute_views(inner) { overwritten_view(v.as_ptr()); }
 }
 
 /// Call it before a draw that can write its views in a way that isn't followed. The exports so
 /// far in the buffers of these views land first.
 unsafe fn before_other_writes(inner: *mut c_void) {
-    if VIEWS.iter().all(|v| v.load(Ordering::Acquire) == 0) { return; }
+    if !views_matter() { return; }
     let get: unsafe extern "system" fn(
         *mut c_void, u32, *mut *mut c_void, *mut *mut c_void, u32, u32, *mut *mut c_void,
     ) = std::mem::transmute(pc_slot(inner, OM_GET_TARGETS_AND_UAVS));
@@ -1163,6 +1224,8 @@ impl Range {
             .any(|&v| v != 0 && v < hi && va < v.saturating_add(self.data.len()))
     }
 
+    fn has_seen(&self, gen: u64) -> bool { self.seen.binary_search(&gen).is_ok() }
+
     /// True if the newest copy holds the result of the last draw.
     fn fetched(&self) -> bool { self.copies.back().is_some_and(|c| c.next_gen == 0) }
 
@@ -1175,7 +1238,8 @@ impl Range {
             std::mem::transmute(pc_slot(inner, 46));
         let area = D3D11BoxRaw { left: self.lo as u32, top: 0, front: 0, right: (self.lo + self.data.len()) as u32, bottom: 1, back: 1 };
         copy(inner, staging.as_ptr(), 0, 0, 0, 0, self.buf.as_ptr(), 0, &area);
-        self.copies.push_back(Readback { buf: staging, fence: 0, next_gen: 0 });
+        let last = if self.open { 0 } else { self.range_gen };
+        self.copies.push_back(Readback { buf: staging, fence: 0, last, next_gen: 0 });
         true
     }
 
@@ -1201,13 +1265,13 @@ impl Range {
         let newest = self.copies.pop_back();
         self.discard();
         let Some(c) = newest else { self.host = None; return };
-        self.land(inner, c.buf.as_ptr(), 0);
+        self.land(inner, c.buf.as_ptr(), 0, c.last);
         self.idle.push(c.buf);
     }
 
     /// Takes a result from `staging` into guest memory. False if the GPU still writes it, which
-    /// only `D3D11_MAP_FLAG_DO_NOT_WAIT` in `flags` can report.
-    unsafe fn land(&mut self, inner: *mut c_void, staging: *mut c_void, flags: u32) -> bool {
+    /// only `D3D11_MAP_FLAG_DO_NOT_WAIT` in `flags` can report. `last` as in `Readback`.
+    unsafe fn land(&mut self, inner: *mut c_void, staging: *mut c_void, flags: u32, last: u64) -> bool {
         let map: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32, u32, *mut D3D11MappedSubresourceRaw) -> HRESULT =
             std::mem::transmute(pc_slot(inner, 14));
         let unmap: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) = std::mem::transmute(pc_slot(inner, 15));
@@ -1248,6 +1312,12 @@ impl Range {
             true
         });
         unmap(inner, staging, 0);
+        if copied != 0 { self.seen.clear(); }
+        // `data` is what the draw left now. The numbers only grow, so the list stays sorted.
+        if copied == changed && last != 0 && self.host.is_some() {
+            if self.seen.len() >= MAX_SEEN { self.seen.pop_front(); }
+            self.seen.push_back(last);
+        }
         if d3d11_diag_enabled() {
             static DIAG_TAKE: AtomicU32 = AtomicU32::new(0);
             if DIAG_TAKE.fetch_add(1, Ordering::Relaxed) < 16 {
@@ -1316,7 +1386,7 @@ pub(super) unsafe fn diag_draw(this: *mut c_void, inner: *mut c_void, kind: &str
     if !log_it { return; }
 
     let (ring_active, t64_bound, t65_bound) = super::constant_ring::vs_slots_bound(inner);
-    let vregs = vertex_registers(inner);
+    let vregs = vertex_registers(inner).map(|v| v.0);
     let vreg_count = vregs.as_ref().map(|v| v.len());
     let ring_streams: Vec<Stream> = vregs
         .as_ref()
@@ -1384,11 +1454,12 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// As `vertex_registers`.
 #[inline]
-unsafe fn current_vertex_registers(inner: *mut c_void) -> Option<Vec<[u32; 4]>> {
+pub(super) unsafe fn current_vertex_registers(inner: *mut c_void) -> Option<(Vec<[u32; 4]>, u64)> {
     #[cfg(test)]
     if let Some(regs) = TEST_VERTEX_REGS.with(|c| c.borrow().clone()) {
-        return Some(regs);
+        return Some((regs, !0));
     }
     vertex_registers(inner)
 }
@@ -1396,7 +1467,14 @@ unsafe fn current_vertex_registers(inner: *mut c_void) -> Option<Vec<[u32; 4]>> 
 /// Makes the export views match guest memory for the coming draw. Returns the exported
 /// ranges as indices. Call `finish` with them right after the draw.
 pub(super) unsafe fn begin(this: *mut c_void, inner: *mut c_void) -> Vec<usize> {
-    begin_with(this, inner, || current_vertex_registers(inner))
+    begin_decoded(this, inner, None)
+}
+
+/// The same if the registers of the vertex shader may be known already.
+pub(super) unsafe fn begin_decoded(
+    this: *mut c_void, inner: *mut c_void, registers: Option<Vec<[u32; 4]>>,
+) -> Vec<usize> {
+    begin_with(this, inner, || registers.or_else(|| Some(current_vertex_registers(inner)?.0)))
 }
 
 /// `drawing` is set together with the first index in the result, so it stays clear on every
@@ -1408,11 +1486,12 @@ unsafe fn begin_with(
     let Some(arc) = state_arc(this, false) else { return out };
     let tid = cur_tid();
     let v2 = &*(this as *const D3D11ContextXV2Obj);
-    let (is_export_shd, bufs) = {
+    let (is_export_shd, bufs, note) = {
         let _no_suspend = enter_no_suspend();
         let meta = {
             let mut g = arc.lock().unwrap_or_else(|e| e.into_inner());
             g.drawing = None;
+            g.missed = false;
             if g.detached { return out; }
             g.owner_tid = tid;
             g.used_us = now_us();
@@ -1423,12 +1502,14 @@ unsafe fn begin_with(
             if g.fence.is_some() && !g.queued.is_empty() {
                 land_ready(&mut g);
             }
-            (g.shader, [g.byte.buf.as_ptr(), g.dword.buf.as_ptr()], entry_meta(&mut g))
+            (g.shader, [g.byte.buf.as_ptr(), g.dword.buf.as_ptr()], g.note.as_ptr(), entry_meta(&mut g))
         };
-        sync_dirty_entry(&arc, meta.2);
-        (meta.0, meta.1)
+        sync_dirty_entry(&arc, meta.3);
+        (meta.0, meta.1, meta.2)
     };
     if !is_export_shd { return out; }
+    // Exports are followed here, but not by the constants.
+    for buf in bufs.into_iter().chain([note]) { super::constant_ring::overwritten(buf as usize); }
     let Some(registers) = registers() else {
         // The draw still writes the host views, and nobody knows where.
         for buf in bufs { overwritten(buf); }
@@ -1514,7 +1595,7 @@ unsafe fn begin_with(
                     g.ranges.push(Range {
                         dword, lo, va: vas, data: vec![0; len], host: None,
                         buf: RetainedPc::from_raw(buf), idle: vec![staging], copies: VecDeque::new(),
-                        dirty: false, used: 0, range_gen: 0, first_gen: 0,
+                        dirty: false, used: 0, range_gen: 0, first_gen: 0, seen: VecDeque::new(), open: false,
                     });
                     g.ranges.len() - 1
                 }
@@ -1531,8 +1612,13 @@ unsafe fn begin_with(
             }
             let epochs = [overwritten_epoch(false), overwritten_epoch(true)];
             let now = Some(epochs[usize::from(dword)]);
+            r.open = true;
             if differs || r.host != now {
-                r.data.copy_from_slice(guest);
+                // Without a difference the bytes stay: the title can be changing them right now.
+                if differs {
+                    r.seen.clear();
+                    r.data.copy_from_slice(guest);
+                }
                 r.host = now;
                 // The view holds guest bytes now and not what the last draw wrote. A draw that
                 // gives the range a new number may not follow.
@@ -1558,6 +1644,7 @@ unsafe fn begin_with(
         let _no_suspend = enter_no_suspend();
         let ended: Vec<_> = unseen.into_iter().map(end_results).collect();
         let mut g = arc.lock().unwrap_or_else(|e| e.into_inner());
+        g.missed = true;
         // The ranges in `out` were made ready before that, and nothing has written them since.
         if let Some(ready_for) = &mut g.drawing {
             for before in ended {
@@ -1711,28 +1798,125 @@ pub(super) unsafe fn export_landed(
     let Some(arc) = state_arc(this, false) else { return false };
     let _no_suspend = enter_no_suspend();
     let g = arc.lock().unwrap_or_else(|e| e.into_inner());
-    let Some((r, rel)) = landed_range(&g, va, len, src) else { return false };
+    landed_range(&g, va, len, src).is_some_and(|(r, rel)| holds_bytes(va, &r.data[rel..rel + len]))
+}
+
+/// True if guest memory at `va` holds `bytes`.
+fn holds_bytes(va: usize, bytes: &[u8]) -> bool {
     let mut piece = [0u8; 4096];
-    for (n, want) in r.data[rel..rel + len].chunks(4096).enumerate() {
+    bytes.chunks(4096).enumerate().all(|(n, want)| {
         let got = &mut piece[..want.len()];
         // Another thread can unmap the memory meanwhile, so it isn't read directly.
-        if !super::constant_ring::read_guest(va + n * 4096, got) || *got != *want {
-            return false;
-        }
+        super::constant_ring::read_guest(va + n * 4096, got) && *got == *want
+    })
+}
+
+/// The buffers behind the host views at u56, u60 and u61, 0 without a view. `None` if the GPU can
+/// also write one as a stream output or a target, which nobody notices.
+pub(super) unsafe fn view_buffers(views: &[RetainedPc; 3]) -> Option<[usize; 3]> {
+    let mut bufs = [0; 3];
+    for (out, view) in bufs.iter_mut().zip(views).filter(|(_, v)| !v.as_ptr().is_null()) {
+        let res = resource_of(view.as_ptr());
+        let get_type: unsafe extern "system" fn(*mut c_void, *mut u32) = std::mem::transmute(pc_slot(res.as_ptr(), 7));
+        let mut dim = 0u32;
+        get_type(res.as_ptr(), &mut dim);
+        if dim != 1 { return None; } // D3D11_RESOURCE_DIMENSION_BUFFER
+        let get_desc: unsafe extern "system" fn(*mut c_void, *mut D3D11_BUFFER_DESC) =
+            std::mem::transmute(pc_slot(res.as_ptr(), 10));
+        let mut d = D3D11_BUFFER_DESC::default();
+        get_desc(res.as_ptr(), &mut d);
+        if d.BindFlags & 0x70 != 0 { return None; }
+        *out = res.as_ptr() as usize;
+    }
+    Some(bufs)
+}
+
+/// True if `bufs` (see `view_buffers`) are the ones that are followed here, and the bound vertex
+/// shader exports. The last one may be missing, but not be the buffer of an export.
+pub(super) unsafe fn views_followed(this: *mut c_void, bufs: &[usize; 3]) -> bool {
+    let Some(arc) = state_arc(this, false) else { return false };
+    let _no_suspend = enter_no_suspend();
+    let g = arc.lock().unwrap_or_else(|e| e.into_inner());
+    let own = [&g.byte.buf, &g.dword.buf, &g.note].map(|b| b.as_ptr() as usize);
+    // Writes from elsewhere are only noticed for `VIEWS`.
+    g.shader
+        && (own[2] == 0 || !own[..2].contains(&own[2]))
+        && bufs[..2] == own[..2]
+        && (bufs[2] == 0 || bufs[2] == own[2])
+        && VIEWS.iter().zip(own).all(|(v, o)| v.load(Ordering::Acquire) == o)
+}
+
+/// True if a draw that left `left` (see `finish`) would change nothing if it ran again with the
+/// same inputs. It is a use of the ranges as well.
+pub(super) unsafe fn unchanged(this: *mut c_void, left: &mut [(usize, u64)]) -> bool {
+    let Some(arc) = state_arc(this, false) else { return false };
+    let _no_suspend = enter_no_suspend();
+    let mut g = arc.lock().unwrap_or_else(|e| e.into_inner());
+    // As in `begin`: the thread is using the context, so the helper stays away from it, and queued
+    // values must not wait longer because draws are left out.
+    g.owner_tid = cur_tid();
+    g.used_us = now_us();
+    if g.fence.is_some() && !g.queued.is_empty() {
+        land_ready(&mut g);
+        sync_dirty_entry(&arc, entry_meta(&mut g));
+    }
+    if left.is_empty() || g.detached || g.flush_requested { return false; }
+    for l in left {
+        let Some(at) = g.unchanged(*l) else { return false };
+        l.0 = at;
+        g.clock += 1;
+        g.ranges[at].used = g.clock;
     }
     true
 }
 
-/// Marks exported ranges dirty after a draw; flushes synchronously at `BATCH_LIMIT`.
-pub(super) unsafe fn finish(this: *mut c_void, _inner: *mut c_void, exports: Vec<usize>, _draw: [u32; 4]) {
-    if exports.is_empty() { return; }
-    let Some(arc) = state_arc(this, false) else { return };
+/// Call it after `finish`, which returned `new`, if an earlier draw with the same inputs left `old`.
+/// True if `old` is still good or can get so when a copy lands. Else `new` has to replace it. As
+/// more draws into the same ranges may follow, `copy` reads back now what this one left.
+pub(super) unsafe fn observe(
+    this: *mut c_void, old: &mut [(usize, u64)], new: &[(usize, u64)], copy: bool,
+) -> bool {
+    let Some(arc) = state_arc(this, false) else { return false };
+    let v2 = &*(this as *const D3D11ContextXV2Obj);
+    let _no_suspend = enter_no_suspend();
+    let mut g = arc.lock().unwrap_or_else(|e| e.into_inner());
+    let good = old.len() == new.len() && old.iter().zip(new).all(|(o, n)| {
+        g.ranges.get(n.0).is_some_and(|r| r.has_seen(o.1) || r.copies.iter().any(|c| c.last == o.1))
+    });
+    if good {
+        for (o, n) in old.iter_mut().zip(new) { o.0 = n.0; }
+        return true;
+    }
+    if !copy || g.inner.is_null() { return false; }
+    let (inner, mut copied) = (g.inner, false);
+    for &(at, gen) in new {
+        let Some(r) = g.ranges.get_mut(at) else { continue };
+        if !r.dirty || r.range_gen != gen || r.host != Some(overwritten_epoch(r.dword)) { continue; }
+        if r.idle.is_empty() {
+            if r.copies.len() >= MAX_COPIES { continue; }
+            let Some(staging) = new_staging(v2, r.data.len()) else { continue };
+            r.idle.push(staging);
+        }
+        copied |= r.fetch(inner);
+    }
+    if copied { g.signal(); }
+    false
+}
+
+/// Marks exported ranges dirty after a draw; flushes synchronously at `BATCH_LIMIT`. Returns what
+/// the draw left: each range with its new `range_gen`. Empty if that isn't all.
+pub(super) unsafe fn finish(
+    this: *mut c_void, _inner: *mut c_void, exports: Vec<usize>, _draw: [u32; 4],
+) -> Vec<(usize, u64)> {
+    let mut left = Vec::with_capacity(exports.len());
+    if exports.is_empty() { return left; }
+    let Some(arc) = state_arc(this, false) else { return left };
     let tid = cur_tid();
     let _no_suspend = enter_no_suspend();
     let meta = {
         let mut g = arc.lock().unwrap_or_else(|e| e.into_inner());
         let ready_for = g.drawing.take();
-        if g.detached { return; }
+        if g.detached { return left; }
         g.owner_tid = tid;
         g.used_us = now_us();
         for &i in &exports {
@@ -1747,8 +1931,11 @@ pub(super) unsafe fn finish(this: *mut c_void, _inner: *mut c_void, exports: Vec
                 if !r.dirty { r.first_gen = r.range_gen; }
                 if let Some(c) = r.copies.back_mut().filter(|c| c.next_gen == 0) { c.next_gen = r.range_gen; }
                 r.dirty = true;
+                r.open = false;
+                left.push((i, r.range_gen));
             }
         }
+        if g.missed || left.len() != exports.len() { left.clear(); }
         // The draw wrote these bytes of the host view. Another entry for them (the other view was
         // elsewhere then) has to upload its data again before it is used.
         for &i in &exports {
@@ -1766,6 +1953,7 @@ pub(super) unsafe fn finish(this: *mut c_void, _inner: *mut c_void, exports: Vec
         entry_meta(&mut g)
     };
     sync_dirty_entry(&arc, meta);
+    left
 }
 
 #[cfg(test)]
@@ -2086,7 +2274,7 @@ mod tests {
         Range {
             dword: false, lo: 0, va, data: vec![0; len], host,
             buf: RetainedPc(buf.cast()), idle: vec![RetainedPc(stg.cast())], copies: VecDeque::new(),
-            dirty: false, used: 0, range_gen: 0, first_gen: 0,
+            dirty: false, used: 0, range_gen: 0, first_gen: 0, seen: VecDeque::new(), open: false,
         }
     }
 
@@ -3115,7 +3303,7 @@ mod tests {
                 let va = VirtualAlloc(ptr::null(), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize;
                 assert_ne!(va, 0);
                 let desc = D3D11_BUFFER_DESC {
-                    ByteWidth: WARP_LEN as u32, Usage: D3D11_USAGE_DEFAULT, BindFlags: 0x08, ..Default::default()
+                    ByteWidth: WARP_LEN as u32, Usage: D3D11_USAGE_DEFAULT, BindFlags: 0x88, ..Default::default()
                 };
                 let mut view = None;
                 dev.CreateBuffer(&desc, None, Some(&mut view)).unwrap();
@@ -4259,6 +4447,171 @@ mod tests {
             assert_eq!(ptr::read_volatile(&*rig.guest), [0; 8]);
             detach(rig.this());
             assert_eq!(ptr::read_volatile(&*rig.guest), [5; 8]);
+        }
+    }
+
+    /// A whole draw that exports `byte` everywhere, and what it leaves.
+    unsafe fn leaves(rig: &mut Rig, byte: u8) -> Vec<(usize, u64)> {
+        rig.gpu.out = [byte; 8];
+        finish(rig.this(), rig.ctx.inner, vec![0], [0; 4])
+    }
+
+    unsafe fn same(rig: &mut Rig, left: &[(usize, u64)]) -> bool { unchanged(rig.this(), &mut left.to_vec()) }
+
+    #[test]
+    fn only_a_complete_copy_of_its_own_shows_what_a_draw_leaves() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let mut rig = Rig::new(true);
+            let a = leaves(&mut rig, 5);
+            assert!(!same(&mut rig, &a));
+            flush_all(rig.this());
+            rig.state().lock().unwrap().used_us = 0;
+            assert!(same(&mut rig, &a));
+            // The helper must know that the render thread is still there.
+            assert!(rig.state().lock().unwrap().used_us != 0);
+            // One copy for two draws tells nothing about the first, and the data stays.
+            let (b, c) = (leaves(&mut rig, 5), leaves(&mut rig, 5));
+            flush_all(rig.this());
+            assert!(same(&mut rig, &a) && !same(&mut rig, &b) && same(&mut rig, &c));
+            // A copy between `begin` and `finish`
+            let d = leaves(&mut rig, 5);
+            rig.state().lock().unwrap().ranges[0].open = true;
+            flush_all(rig.this());
+            assert!(!same(&mut rig, &c));
+            rig.state().lock().unwrap().ranges[0].open = false;
+            assert!(same(&mut rig, &c) && !same(&mut rig, &d));
+            // The title was faster in one dword.
+            leaves(&mut rig, 6);
+            rig.change_dword();
+            flush_all(rig.this());
+            assert!(rig.state().lock().unwrap().ranges[0].seen.is_empty());
+            detach(rig.this());
+        }
+    }
+
+    #[test]
+    fn a_draw_with_an_unfollowed_stream_leaves_nothing_known() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let mut rig = Rig::new(true);
+            for (streams, known) in [(vec![8], 1), (vec![8, 16], 0)] {
+                let registers = streams.into_iter().flat_map(|n| first_bytes(n).unwrap()).collect();
+                let exports = rig.begin(Some(registers));
+                assert_eq!(exports, [0]);
+                assert_eq!(finish(rig.this(), rig.ctx.inner, exports, [0; 4]).len(), known);
+            }
+            detach(rig.this());
+        }
+    }
+
+    #[test]
+    fn a_known_result_has_to_be_in_guest_memory_and_in_the_host_view() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let mut rig = Rig::new(true);
+            let a = leaves(&mut rig, 5);
+            flush_all(rig.this());
+            rig.change_dword();
+            assert!(!same(&mut rig, &a));
+            ptr::write_volatile(rig.guest.as_mut_ptr().cast::<[u8; 4]>(), [5; 4]);
+            assert!(same(&mut rig, &a));
+            // After a rebind the same data goes up again.
+            rig.state().lock().unwrap().ranges[0].host = None;
+            assert!(!same(&mut rig, &a));
+            assert_eq!(rig.begin(first_bytes(8)), [0]);
+            rig.state().lock().unwrap().ranges[0].open = false;
+            assert!(same(&mut rig, &a));
+
+            let buf = rig.follow_view();
+            let writes = other_writes();
+            overwritten(buf);
+            assert!(!same(&mut rig, &a) && other_writes() > writes);
+            // The buffer of the notes has no ranges, but its writes count too.
+            VIEWS[2].store(0x1230, Ordering::Release);
+            let writes = other_writes();
+            overwritten(0x1230 as *mut c_void);
+            assert!(other_writes() > writes);
+            VIEWS[2].store(0, Ordering::Release);
+
+            // Other data goes up.
+            rig.change_dword();
+            assert_eq!(rig.begin(first_bytes(8)), [0]);
+            assert!(rig.state().lock().unwrap().ranges[0].seen.is_empty());
+            detach(rig.this());
+            VIEWS[0].store(0, Ordering::Release);
+        }
+    }
+
+    #[test]
+    fn what_is_on_its_way_into_a_range_makes_a_repeat_run() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut elsewhere = Box::new([0u8; 8]);
+        unsafe {
+            let mut rig = Rig::new(true);
+            let a = leaves(&mut rig, 5);
+            flush_all(rig.this());
+            let mut r = mock_range([elsewhere.as_mut_ptr() as usize, 0], 8, 1, Some(overwritten_epoch(false)));
+            (r.lo, r.idle) = (64, vec![RetainedPc(mock_staging())]);
+            rig.state().lock().unwrap().ranges.push(r);
+            finish(rig.this(), rig.ctx.inner, vec![1], [0; 4]);
+            assert!(same(&mut rig, &a));
+            // A value of the title waits for the other range.
+            let va = rig.guest.as_mut_ptr() as usize;
+            write_eop(rig.this(), va + 4, 0x0505_0505, false);
+            assert!(!same(&mut rig, &a));
+            flush_all(rig.this());
+            assert!(same(&mut rig, &a));
+            // The result of a draw into a part of the range
+            rig.state().lock().unwrap().ranges[1].lo = 4;
+            finish(rig.this(), rig.ctx.inner, vec![1], [0; 4]);
+            assert!(!same(&mut rig, &a));
+            detach(rig.this());
+        }
+    }
+
+    #[test]
+    fn draws_that_share_a_range_get_copies_of_their_own() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let mut rig = Rig::new(true);
+            for copy in [false, true] {
+                let mut a = leaves(&mut rig, 5);
+                let mut old = [(0, u64::MAX)];
+                assert!(!observe(rig.this(), &mut old, &a, copy));
+                assert_eq!(rig.copies(), usize::from(copy));
+                let b = leaves(&mut rig, 5);
+                rig.eop(7);
+                rig.gpu.done = 99;
+                flushed(rig.this());
+                assert_eq!((same(&mut rig, &a), same(&mut rig, &b)), (copy, true));
+                if copy {
+                    // It ran again for some other reason. The first proof is as good as a new one.
+                    let again = leaves(&mut rig, 5);
+                    assert!(observe(rig.this(), &mut a, &again, true) && rig.copies() == 0);
+                }
+            }
+            detach(rig.this());
+        }
+    }
+
+    #[test]
+    fn follows_only_views_with_the_buffers_of_the_exports() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let mut rig = Rig::new(true);
+            let buf = rig.state().lock().unwrap().byte.buf.as_ptr();
+            let b = buf as usize;
+            assert!(!views_followed(rig.this(), &[b, 0, 0]));
+            rig.follow_view();
+            assert!(views_followed(rig.this(), &[b, 0, 0]));
+            for bufs in [[0; 3], [b, b, 0], [b, 0, b]] { assert!(!views_followed(rig.this(), &bufs), "{bufs:x?}"); }
+            // An export could reset the note.
+            rig.state().lock().unwrap().note = RetainedPc(buf);
+            VIEWS[2].store(b, Ordering::Release);
+            assert!(!views_followed(rig.this(), &[b, 0, b]));
+            detach(rig.this());
+            for v in &VIEWS { v.store(0, Ordering::Release); }
         }
     }
 }

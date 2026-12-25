@@ -15159,6 +15159,7 @@ unsafe fn upload_addressed_srv_with_endian(
     } else {
         let update: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *const D3D11BoxRaw, *const c_void, u32, u32) =
             std::mem::transmute(pc_slot(inner, 48));
+        constant_ring::overwritten(resource as usize);
         update(inner, resource, 0, ptr::null(), va, bytes as u32, 0);
     }
     true
