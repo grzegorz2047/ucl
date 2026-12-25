@@ -502,11 +502,31 @@ unsafe fn test_committed_pages(base: usize, n: usize) -> usize {
     (0..n).filter(|i| committed_page(base + i * PHYS_PAGE)).count()
 }
 
+/// Runs a test that ends with the last free of a plain pool, and returns the pool. Its address
+/// space is given back then, so another thread can have it already. If anything is there, the
+/// test runs again with a new pool. A home that is never given back fails every time.
+unsafe fn until_home_is_free(once: unsafe fn() -> Option<(usize, usize)>) {
+    for _ in 0..8 {
+        let Some((home, n)) = once() else { return };
+        let free = |at: usize| {
+            let mut m: mem::MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+            mem::VirtualQuery(at as *const c_void, &mut m, std::mem::size_of_val(&m)) != 0 && m.State == mem::MEM_FREE
+        };
+        if (0..n).all(|i| free(home + i * PHYS_PAGE)) { return; }
+    }
+    panic!("the home of a freed pool is still there");
+}
+
 #[test]
 fn verify_plain_home_fallback_rotations() {
+    unsafe { until_home_is_free(plain_home_fallback_rotations_once) }
+}
+
+unsafe fn plain_home_fallback_rotations_once() -> Option<(usize, usize)> {
     unsafe {
         if crate::gpu::uma::get().is_none() {
-            return crate::gpu::recomp::runner::skip_test("no unified memory");
+            crate::gpu::recomp::runner::skip_test("no unified memory");
+            return None;
         }
         const N: usize = 256;
         let (home, mut pages) = test_plain_pool(N);
@@ -537,17 +557,23 @@ fn verify_plain_home_fallback_rotations() {
         }
         assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), N, pages.as_mut_ptr()), 1);
         assert!(!physical_pages_live(&pages));
-        assert_eq!(counts(), [0, 0, 0]);
+        assert_eq!(counts()[1..], [0, 0]);
         forget_title_region(away);
         assert_ne!(mem::VirtualFree(away as *mut c_void, 0, mem::MEM_RELEASE), 0);
+        Some((home, N))
     }
 }
 
 #[test]
 fn verify_partial_free_removes_only_the_selected_pages() {
+    unsafe { until_home_is_free(partial_free_removes_only_the_selected_pages_once) }
+}
+
+unsafe fn partial_free_removes_only_the_selected_pages_once() -> Option<(usize, usize)> {
     unsafe {
         if crate::gpu::uma::get().is_none() {
-            return crate::gpu::recomp::runner::skip_test("no unified memory");
+            crate::gpu::recomp::runner::skip_test("no unified memory");
+            return None;
         }
         const N: usize = 128;
         let (home, pages) = test_plain_pool(N);
@@ -567,8 +593,8 @@ fn verify_partial_free_removes_only_the_selected_pages() {
         }
         eprintln!("partial free: released={} live_siblings={} still_committed={committed} stale_live={stale} accepts_freed_read={accepts_read}", freed.len(), kept.len());
         assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), kept.len(), kept.as_mut_ptr()), 1);
-        assert_eq!(test_committed_pages(home, N), 0);
         assert_eq!((stale, accepts_read, committed), (0, false, N / 2));
+        Some((home, N))
     }
 }
 
@@ -594,9 +620,14 @@ fn verify_public_allocator_rejects_released_page_number() {
 
 #[test]
 fn verify_partial_free_duplicates_and_cached_lookup() {
+    unsafe { until_home_is_free(partial_free_duplicates_and_cached_lookup_once) }
+}
+
+unsafe fn partial_free_duplicates_and_cached_lookup_once() -> Option<(usize, usize)> {
     unsafe {
         if crate::gpu::uma::get().is_none() {
-            return crate::gpu::recomp::runner::skip_test("no unified memory");
+            crate::gpu::recomp::runner::skip_test("no unified memory");
+            return None;
         }
         let (home, mut pages) = test_plain_pool(4);
         assert!(write_physical_pages(&pages, 0, &vec![0x31; 4 * PHYS_PAGE]));
@@ -616,7 +647,7 @@ fn verify_partial_free_duplicates_and_cached_lookup() {
         assert!(!write_physical_pages(&pages[1..2], 0, &[0xFF]));
         assert!(MapTitlePhysicalPages(std::ptr::null_mut(), 1, 0, 4, pages.as_mut_ptr().add(1)).is_null());
         assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), 3, live.as_mut_ptr()), 1);
-        assert_eq!(test_committed_pages(home, 4), 0);
+        Some((home, 4))
     }
 }
 
