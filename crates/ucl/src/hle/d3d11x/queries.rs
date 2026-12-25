@@ -1,5 +1,5 @@
 //! V2 memory waits and timestamps on the host submission timeline.
-use super::{ctx_recorder, d3d11_diag_enabled, memexport, writable_cpu_bytes, D3D11DeviceXObj, RecCmd};
+use super::{ctx_recorder, d3d11_diag_enabled, memexport, writable_cpu_prefix, D3D11DeviceXObj, RecCmd};
 use crate::util::{HRESULT, S_OK};
 use std::ffi::c_void;
 use std::sync::{Once, OnceLock};
@@ -15,7 +15,7 @@ pub(super) const WAIT_TIMEOUT_HR: HRESULT = 0x8007_05b4u32 as i32;
 /// All timestamps are in the same 99.75 MHz domain. Sampling QPC at submission
 /// approximates their interval, not GPU completion time.
 unsafe fn sample(dst: *mut u64) -> Result<u64, HRESULT> {
-    if !dst.is_aligned() || writable_cpu_bytes(dst.cast()) < 8 {
+    if !dst.is_aligned() || writable_cpu_prefix(dst.cast(), 8) < 8 {
         return Err(E_POINTER);
     }
     static HZ: OnceLock<i64> = OnceLock::new();

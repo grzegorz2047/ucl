@@ -17,7 +17,10 @@ pub(super) unsafe fn fill(dst: *mut u32, bytes: usize, value: u32) -> bool {
     while at < end {
         let p = at as *mut c_void;
         let mut info: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
-        if VirtualQuery(p, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) == 0
+        let found = tex_watch::unwatched(at, end - at, || {
+            VirtualQuery(p, &mut info, size_of::<MEMORY_BASIC_INFORMATION>())
+        });
+        if found == 0
             || info.State != MEM_COMMIT || info.Protect & PAGE_GUARD != 0
         {
             return false;
