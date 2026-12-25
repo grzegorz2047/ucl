@@ -3382,6 +3382,7 @@ unsafe fn replay_with_bindings<'a>(
     let trace = DIAG_TRACE_ACTIVE.load(Ordering::Relaxed);
     let mut remaining = cmds.iter();
     while let Some(cmd) = remaining.next() {
+        memexport::before_recorded(inner, cmd);
         match cmd {
             RecCmd::SetShader { pc_slot: s, obj } => {
                 let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *const *mut c_void, u32) =
@@ -19058,6 +19059,8 @@ mod tests {
             let pc = &mut *(this as *mut MockContext);
             pc.draws.push(pc.rs);
         }
+        // OMGetRenderTargetsAndUnorderedAccessViews, which other tests can make necessary
+        unsafe extern "system" fn no_targets(_: *mut c_void) {}
 
         unsafe {
             let state_vtbl = [0, add_ref as usize, release as usize];
@@ -19069,6 +19072,7 @@ mod tests {
             slots[13] = draw as usize;
             slots[24] = topology as usize;
             slots[43] = set_rs as usize;
+            slots[90] = no_targets as usize;
             slots[94] = get_rs as usize;
             let mut pc = MockContext { vtbl: slots.as_ptr(), rs: caller_rs, draws: Vec::new() };
             let mut imm = D3D11ContextXV2Obj::test_context();
@@ -19145,6 +19149,8 @@ mod tests {
         unsafe extern "system" fn mock_clear_state(_: *mut c_void) {
             LOG.lock().unwrap().push("ClearState");
         }
+        // OMGetRenderTargetsAndUnorderedAccessViews, which other tests can make necessary
+        unsafe extern "system" fn mock_no_targets(_: *mut c_void) {}
 
         #[repr(C)]
         struct MockCom {
@@ -19159,6 +19165,7 @@ mod tests {
             ctx_vtbl[12] = mock_draw_idx as usize;
             ctx_vtbl[24] = mock_topo as usize;
             ctx_vtbl[33] = mock_om_rt as usize;
+            ctx_vtbl[90] = mock_no_targets as usize;
             ctx_vtbl[110] = mock_clear_state as usize;
 
             let mut obj_vtbl = [0usize; 16];

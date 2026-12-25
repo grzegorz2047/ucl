@@ -27,6 +27,7 @@ const BYTE_SLOT: u32 = 56;
 /// The console view at this slot swaps the bytes of each dword.
 const DWORD_SLOT: u32 = 60;
 const CS_GET_UAVS: usize = 106;
+const OM_GET_TARGETS_AND_UAVS: usize = 90;
 const MAX_RANGE: usize = 32 << 20;
 /// Bytes of all remembered ranges together.
 const BUDGET: usize = 64 << 20;
@@ -875,18 +876,15 @@ fn settle_or_drop_for_overwrite(buf_filter: Option<*mut c_void>) {
 
 /// Call it when anything but an export has written a host buffer.
 #[inline]
-pub(super) fn overwritten(pc_buf: *mut c_void) {
-    if pc_buf.is_null() { return; }
+pub(super) fn overwritten(pc_buf: *mut c_void) { end_results(pc_buf); }
+
+/// As `overwritten`. For each view with this buffer it returns what `OVERWRITTEN` was before.
+fn end_results(pc_buf: *mut c_void) -> [Option<u64>; 2] {
     let addr = pc_buf as usize;
-    let hit = [
-        VIEWS[0].load(Ordering::Acquire) == addr,
-        VIEWS[1].load(Ordering::Acquire) == addr,
-    ];
-    if hit[0] || hit[1] {
-        settle_or_drop_for_overwrite(Some(pc_buf));
-        if hit[0] { OVERWRITTEN[0].fetch_add(1, Ordering::Release); }
-        if hit[1] { OVERWRITTEN[1].fetch_add(1, Ordering::Release); }
-    }
+    let hit = VIEWS.each_ref().map(|v| addr != 0 && v.load(Ordering::Acquire) == addr);
+    if hit == [false; 2] { return [None; 2]; }
+    settle_or_drop_for_overwrite(Some(pc_buf));
+    [0, 1].map(|i| hit[i].then(|| OVERWRITTEN[i].fetch_add(1, Ordering::Release)))
 }
 
 /// Makes the results in both views void, so all of them have to land first.
@@ -933,6 +931,31 @@ pub(super) unsafe fn before_dispatch(this: *mut c_void, inner: *mut c_void) {
 pub(super) unsafe fn dispatched(inner: *mut c_void) {
     if VIEWS.iter().all(|v| v.load(Ordering::Acquire) == 0) { return; }
     for v in compute_views(inner) { overwritten_view(v.as_ptr()); }
+}
+
+/// Call it before a draw that can write its views in a way that isn't followed. The exports so
+/// far in the buffers of these views land first.
+unsafe fn before_other_writes(inner: *mut c_void) {
+    if VIEWS.iter().all(|v| v.load(Ordering::Acquire) == 0) { return; }
+    let get: unsafe extern "system" fn(
+        *mut c_void, u32, *mut *mut c_void, *mut *mut c_void, u32, u32, *mut *mut c_void,
+    ) = std::mem::transmute(pc_slot(inner, OM_GET_TARGETS_AND_UAVS));
+    let mut views = [ptr::null_mut::<c_void>(); 64];
+    get(inner, 0, ptr::null_mut(), ptr::null_mut(), 0, views.len() as u32, views.as_mut_ptr());
+    for view in views.map(RetainedPc) { overwritten_view(view.as_ptr()); }
+}
+
+/// Call it before a command of a software command list runs. Copies and updates report the
+/// buffer they write themselves.
+pub(super) unsafe fn before_recorded(inner: *mut c_void, cmd: &RecCmd) {
+    match cmd {
+        RecCmd::Draw { .. } | RecCmd::DrawIndexed { .. } | RecCmd::DrawInstanced { .. }
+        | RecCmd::DrawIndexedInstanced { .. } | RecCmd::DrawAuto | RecCmd::DrawInstancedIndirect { .. }
+        | RecCmd::DrawIndexedInstancedIndirect { .. } => before_other_writes(inner),
+        RecCmd::Dispatch { .. } | RecCmd::DispatchIndirect { .. } => dispatched(inner),
+        RecCmd::ClearUavUint { uav, .. } | RecCmd::ClearUavFloat { uav, .. } => overwritten_view(uav.as_ptr()),
+        _ => {}
+    }
 }
 
 /// Returns the aliased address for `other` only when `[lo, hi)` fits inside `other.len`.
@@ -1387,7 +1410,7 @@ unsafe fn begin_with(
     let Some(arc) = state_arc(this, false) else { return out };
     let tid = cur_tid();
     let v2 = &*(this as *const D3D11ContextXV2Obj);
-    let is_export_shd = {
+    let (is_export_shd, bufs) = {
         let _no_suspend = enter_no_suspend();
         let meta = {
             let mut g = arc.lock().unwrap_or_else(|e| e.into_inner());
@@ -1402,14 +1425,20 @@ unsafe fn begin_with(
             if g.fence.is_some() && !g.queued.is_empty() {
                 land_ready(&mut g);
             }
-            (g.shader, entry_meta(&mut g))
+            (g.shader, [g.byte.buf.as_ptr(), g.dword.buf.as_ptr()], entry_meta(&mut g))
         };
-        sync_dirty_entry(&arc, meta.1);
-        meta.0
+        sync_dirty_entry(&arc, meta.2);
+        (meta.0, meta.1)
     };
     if !is_export_shd { return out; }
-    let Some(registers) = registers() else { return out };
+    let Some(registers) = registers() else {
+        // The draw still writes the host views, and nobody knows where.
+        for buf in bufs { overwritten(buf); }
+        return out;
+    };
     let streams: Vec<Stream> = registers.iter().copied().filter_map(Stream::decode).collect();
+    // Host buffers that the draw writes, but not into its exports.
+    let mut unseen: Vec<*mut c_void> = Vec::new();
     for s in streams {
         let (lo, hi) = s.range();
         let (dword, len) = (s.size >= 4, hi - lo);
@@ -1440,7 +1469,7 @@ unsafe fn begin_with(
                 crate::xlog_warn!("d3d11x: memory export skipped {s:x?} va={va:#x} view={view_len:#x}");
             }
             // The draw still writes the host view, but only this one.
-            overwritten(buf);
+            unseen.push(buf);
             continue;
         }
         let vas = [va, other_va];
@@ -1451,6 +1480,7 @@ unsafe fn begin_with(
             if g.detached { return out; }
             let target = if dword { &g.dword } else { &g.byte };
             if target.va != base_va || target.buf.as_ptr() != buf || target.len != view_len {
+                unseen.extend([buf, target.buf.as_ptr()]);
                 continue;
             }
             // The draw comes after the queued values, so their place in the range has to be right.
@@ -1479,6 +1509,8 @@ unsafe fn begin_with(
                     }
                     let Some(staging) = new_staging(v2, len) else {
                         g.settled();
+                        sync_dirty_entry(&arc, entry_meta(&mut g));
+                        unseen.push(buf);
                         continue;
                     };
                     g.ranges.push(Range {
@@ -1523,6 +1555,19 @@ unsafe fn begin_with(
             entry_meta(&mut g)
         };
         sync_dirty_entry(&arc, meta);
+    }
+    if !unseen.is_empty() {
+        let _no_suspend = enter_no_suspend();
+        let ended: Vec<_> = unseen.into_iter().map(end_results).collect();
+        let mut g = arc.lock().unwrap_or_else(|e| e.into_inner());
+        // The ranges in `out` were made ready before that, and nothing has written them since.
+        if let Some(ready_for) = &mut g.drawing {
+            for before in ended {
+                for (epoch, b) in ready_for.iter_mut().zip(before) {
+                    if b == Some(*epoch) { *epoch += 1; }
+                }
+            }
+        }
     }
     out
 }
@@ -3580,6 +3625,14 @@ mod tests {
             *out = g;
         }
         unsafe extern "system" fn flush(g: *mut c_void) { (*(g as *mut MockGpu)).ops.push(b'F'); }
+        unsafe extern "system" fn get_targets_and_uavs(
+            g: *mut c_void, _: u32, _: *mut *mut c_void, _: *mut *mut c_void, start: u32, n: u32,
+            out: *mut *mut c_void,
+        ) {
+            for i in 0..n { *out.add(i as usize) = if start + i == BYTE_SLOT { g } else { ptr::null_mut() }; }
+        }
+        // For Draw, Dispatch and ClearUnorderedAccessViewUint
+        unsafe extern "system" fn nothing(_: *mut c_void) {}
         unsafe extern "system" fn signal(g: *mut c_void, _: *mut c_void, _: u64) -> HRESULT {
             (*(g as *mut MockGpu)).ops.push(b'S');
             S_OK
@@ -3599,6 +3652,8 @@ mod tests {
             v[48] = update as usize;
             v[68] = create_fence as usize;
             v[CS_GET_UAVS] = get_uavs as usize;
+            for slot in [13, 41, 51] { v[slot] = nothing as usize; }
+            v[OM_GET_TARGETS_AND_UAVS] = get_targets_and_uavs as usize;
             v[111] = flush as usize;
             v[147] = signal as usize;
             v
@@ -3677,6 +3732,13 @@ mod tests {
         /// What the title sees: the first exported byte and the value.
         unsafe fn title(&self) -> (u8, u32) {
             (ptr::read_volatile(self.guest.as_ptr()), ptr::read_volatile(&*self.value))
+        }
+
+        /// Makes the buffer of the byte view count as one that has been bound.
+        unsafe fn follow_view(&mut self) -> *mut c_void {
+            let buf = self.state().lock().unwrap().byte.buf.as_ptr();
+            VIEWS[0].store(buf as usize, Ordering::Release);
+            buf
         }
 
         unsafe fn copies(&mut self) -> usize {
@@ -4117,6 +4179,75 @@ mod tests {
             before_dispatch(rig.this(), rig.ctx.inner);
             assert_eq!(rig.title(), (5, 7));
             detach(rig.this());
+        }
+    }
+
+    #[test]
+    fn exports_land_before_something_unfollowed_writes_their_buffer() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        type Write = fn(&mut Rig);
+        unsafe fn play(rig: &mut Rig, cmd: RecCmd) { replay_recorded_cmds(rig.this(), &[cmd], 0, false); }
+        let writes: [Write; 4] = [
+            |r| unsafe { play(r, RecCmd::Draw { count: 3, start: 0 }) },
+            |r| unsafe { play(r, RecCmd::Dispatch { x: 1, y: 1, z: 1 }) },
+            |r| unsafe {
+                let uav = RetainedPc(r.ctx.inner);
+                play(r, RecCmd::ClearUavUint { uav, vals: [0; 4] })
+            },
+            // An export draw whose constants aren't known
+            |r| unsafe { assert!(r.begin(None).is_empty()) },
+        ];
+        let mut other = MockObj { vtbl: mock_vtbl().as_ptr(), id: 0 };
+        for (i, write) in writes.into_iter().enumerate() {
+            unsafe {
+                let mut rig = Rig::new(true);
+                let exported = rig.follow_view();
+                rig.draw(5);
+                let epoch = overwritten_epoch(false);
+                if i < 3 {
+                    rig.gpu.view_of = ptr::addr_of_mut!(other).cast();
+                    write(&mut rig);
+                    assert_eq!((rig.title().0, overwritten_epoch(false)), (0, epoch), "write {i}");
+                }
+                rig.gpu.view_of = exported;
+                write(&mut rig);
+                assert_eq!((rig.title().0, overwritten_epoch(false)), (5, epoch + 1), "write {i}");
+                detach(rig.this());
+                VIEWS[0].store(0, Ordering::Release);
+            }
+        }
+    }
+
+    #[test]
+    fn a_stream_that_is_not_followed_costs_only_the_results_before_the_draw() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cases: [(&str, fn(&mut Rig)); 2] = [
+            ("longer than the view", |_| {}),
+            ("no staging buffer", |r| unsafe {
+                r.state().lock().unwrap().byte.len = 16;
+                r.ctx.dev_wrapper = ptr::null_mut();
+            }),
+        ];
+        for (name, prepare) in cases {
+            unsafe {
+                let mut rig = Rig::new(true);
+                rig.follow_view();
+                rig.draw(5);
+                prepare(&mut rig);
+                let epoch = overwritten_epoch(false);
+                assert!(rig.begin(first_bytes(16)).is_empty());
+                assert_eq!((rig.title().0, overwritten_epoch(false)), (5, epoch + 1), "{name}");
+
+                let streams = [8, 16].into_iter().flat_map(|n| first_bytes(n).unwrap()).collect();
+                let exports = rig.begin(Some(streams));
+                assert_eq!((&exports[..], overwritten_epoch(false)), (&[0][..], epoch + 2), "{name}");
+                rig.gpu.out = [6; 8];
+                finish(rig.this(), rig.ctx.inner, exports, [0; 4]);
+                flush_all(rig.this());
+                assert_eq!(rig.title().0, 6, "{name}");
+                detach(rig.this());
+                VIEWS[0].store(0, Ordering::Release);
+            }
         }
     }
 
