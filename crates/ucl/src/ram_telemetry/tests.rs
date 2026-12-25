@@ -1382,8 +1382,9 @@ fn paging_state_rejects_out_of_order_commits_and_repeated_final_flush_is_idempot
         super::flush_state(&state, "run_seconds", true, false).expect("first final flush");
     assert_eq!(first_final.reason, "run_seconds");
     let raw1 = std::fs::read_to_string(&report_path).expect("ram-report.json after first final");
-    let parsed1: RamReport = serde_json::from_str(&raw1).expect("parse first final report");
-    assert_eq!(parsed1, first_final);
+    // (the text, not the parsed report: a parsed fraction can differ from the written one in its
+    // last bit)
+    assert_eq!(raw1.trim_end(), serde_json::to_string_pretty(&first_final).unwrap());
 
     // Advance wall clock, then invoke repeated final flush, late snapshot, and late run_tick.
     std::thread::sleep(std::time::Duration::from_millis(15));
