@@ -3062,6 +3062,52 @@ mod tests {
     }
 
     #[test]
+    fn constants_in_pages_seen_before_get_an_export_that_came_since() {
+        unsafe extern "system" fn bind(_: *mut c_void, _: u32, _: u32, _: *const *mut c_void) {}
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guest = vec![0u8; 4];
+        let mut mock = mock_ctx(&[4, 3, 2, 1], &[0; 16]);
+        mock.stg[1].fill(0xEE);
+        let mut vt = *mock_vtbl();
+        vt[7] = bind as usize;
+        mock.vtbl = vt.as_ptr();
+        unsafe {
+            set_multithread_protected(true);
+            let mut ctx = make_ctx(&mut mock);
+            let mut dev = MockObj { vtbl: vt.as_ptr(), id: 0 };
+            let mut wrap = D3D11DeviceXObj {
+                vtbl: ptr::null(),
+                refs: AtomicU32::new(1),
+                abi_v2: 1,
+                magic: DEVICE_WRAPPER_MAGIC,
+                inner: ptr::addr_of_mut!(dev).cast(),
+                ctx_wrapper: ptr::null_mut(),
+            };
+            ctx.dev_wrapper = ptr::addr_of_mut!(wrap).cast();
+            let mut cb = MockObj { vtbl: vt.as_ptr(), id: 1 };
+            ctx.cb_buckets[0][0][0] = ptr::addr_of_mut!(cb).cast();
+            let this: *mut c_void = (&mut *ctx as *mut D3D11ContextXV2Obj).cast();
+            let arc = state_arc(this, true).unwrap();
+            let va = guest.as_mut_ptr() as usize;
+            assert_eq!(va >> 44, 0);
+            // A raw descriptor of 4 bytes for VS CB0
+            let batch = [(3 << 16) | 0x1C40, va as u32, (va >> 32) as u32, 4, 0];
+            ctx_set_fast_resources_from_batch_debug(this, batch.as_ptr().cast(), 20);
+            assert_eq!(mock.stg[1], [0; 16]);
+
+            let host = Some(overwritten_epoch(false));
+            arc.lock().unwrap().ranges.push(mock_range([va, 0], 4, 0, host));
+            finish(this, ctx.inner, vec![0], [16, 1, 0, 0]);
+            assert_eq!(arc.lock().unwrap().dirty, 1);
+            ctx_set_fast_resources_from_batch_debug(this, batch.as_ptr().cast(), 20);
+            assert_eq!(arc.lock().unwrap().dirty, 0);
+            assert_eq!(&guest[..], &[4, 3, 2, 1]);
+            assert_eq!((&mock.stg[1][..4], &mock.stg[1][4..]), (&[4, 3, 2, 1][..], &[0; 12][..]));
+            detach(this);
+        }
+    }
+
+    #[test]
     fn raw_gcn_buf_srv_copies_dirty_memexport_on_gpu_with_guards() {
         use windows_sys::Win32::System::Memory::{
             VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,

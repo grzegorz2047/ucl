@@ -23,6 +23,7 @@ pub(super) mod nv12;
 mod placement_cache;
 mod primitives;
 mod queries;
+mod seen_pages;
 mod slot_diag;
 pub(crate) mod tex_watch;
 mod trident;
@@ -9939,6 +9940,11 @@ unsafe fn replay_ce_packets(
     if p_batch.is_null() || size < 4 {
         return;
     }
+    thread_local! {
+        /// Constants on their way from guest memory to a host buffer.
+        static CB_BYTES: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+    }
+    let mut cb_bytes = CB_BYTES.take();
     let inner = ctx_inner(this);
     let v2 = (*(this as *const D3D11ContextXObj)).abi_v2 != 0;
     let total = size as usize;
@@ -10021,11 +10027,13 @@ unsafe fn replay_ce_packets(
                         }
                     } else if v2 && magic as u32 == DESC_PLACEMENT_CB && slot < 14 {
                         let len = (magic >> 32) as usize;
-                        let va = ptr::read_unaligned(p_desc.add(8).cast::<*const u8>());
-                        if !(16..=65536).contains(&len) || len % 16 != 0 || readable_cpu_prefix(va.cast(), len) < len {
+                        let va = ptr::read_unaligned(p_desc.add(8).cast::<usize>());
+                        if !(16..=65536).contains(&len) || len % 16 != 0
+                            || !seen_pages::read_constants(va, len, &mut cb_bytes)
+                        {
                             continue;
                         }
-                        let data = std::slice::from_raw_parts(va, len);
+                        let data = &cb_bytes[..len];
                         if let Some(rec) = ctx_recorder(this) {
                             rec.cmds.push(RecCmd::UploadAndBindDynamicCb {
                                 stage: stage as u8, slot, data: data.to_vec(),
@@ -10071,19 +10079,10 @@ unsafe fn replay_ce_packets(
                         if va >= 0x10000
                             && raw_len > 0
                             && (16..=65536).contains(&aligned_len)
-                            && readable_cpu_prefix(va as *const c_void, raw_len) >= raw_len
+                            && seen_pages::read_constants(va, raw_len, &mut cb_bytes)
                         {
-                            let mut padded;
-                            let data: &[u8] = if raw_len == aligned_len && endian_swap == 0 {
-                                std::slice::from_raw_parts(va as *const u8, raw_len)
-                            } else {
-                                padded = vec![0u8; aligned_len];
-                                ptr::copy_nonoverlapping(va as *const u8, padded.as_mut_ptr(), raw_len);
-                                if endian_swap != 0 {
-                                    apply_gcn_endian_swap(&mut padded[..raw_len], endian_swap);
-                                }
-                                &padded
-                            };
+                            apply_gcn_endian_swap(&mut cb_bytes[..raw_len], endian_swap);
+                            let data = &cb_bytes[..aligned_len];
                             if let Some(rec) = ctx_recorder(this) {
                                 rec.cmds.push(RecCmd::UploadAndBindDynamicCb {
                                     stage: stage as u8,
@@ -10536,6 +10535,7 @@ unsafe fn replay_ce_packets(
         }
         off += 4 + payload_bytes;
     }
+    CB_BYTES.set(cb_bytes);
     if is_batch_api {
         STAT_BATCH.fetch_add(1, Ordering::Relaxed);
         static BATCH_N: AtomicU32 = AtomicU32::new(0);
@@ -18523,6 +18523,65 @@ mod tests {
                     (16, 2, b), (7, 13, b), (16, 2, nil), (16, 4, b), (7, 13, nil),
                     (16, 2, a), (16, 2, b), (16, 2, a), (7, 13, a), (7, 13, b),
                 ]);
+            });
+        }
+
+        #[test]
+        fn constants_are_padded_and_swapped_and_left_out_if_pages_are_gone() {
+            use windows_sys::Win32::System::Memory::{
+                VirtualAlloc, VirtualFree, VirtualProtect, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE,
+            };
+            let _watch = tex_watch::tests::lock();
+            seen_pages::forget();
+            with_context(|imm, _, _, _| unsafe {
+                let base = VirtualAlloc(ptr::null(), 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize;
+                let va = base + 4096 - 12;
+                assert!(base != 0 && va >> 44 == 0);
+                let bytes: Vec<u8> = (1..=24).collect();
+                ptr::copy_nonoverlapping(bytes.as_ptr(), va as *mut u8, bytes.len());
+                let ctx = imm.cast::<D3D11ContextXV2Obj>();
+                let mut rec = DeferredRecorder::new();
+                (*ctx).recorder = &mut rec;
+                // What a descriptor for VS CB2 uploads
+                let send = |desc: [u32; 4]| {
+                    let mut batch = [(3u32 << 16) | 0x1C60; 5];
+                    batch[1..].copy_from_slice(&desc);
+                    ctx_set_fast_resources_from_batch_debug(imm, batch.as_ptr().cast(), 20);
+                    match ctx_recorder(imm).unwrap().cmds.pop() {
+                        Some(RecCmd::UploadAndBindDynamicCb { stage: 0, slot: 2, data }) => Some(data),
+                        Some(_) => panic!("another command"),
+                        None => None,
+                    }
+                };
+                let (low, high) = (va as u32, (va >> 32) as u32);
+                let raw = |len, endian: u32| [low, high | endian << 14, len, 0];
+                let placed = |len| [DESC_PLACEMENT_CB, len, low, high];
+
+                assert_eq!(send(raw(5, 2)).unwrap(), [4, 3, 2, 1, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+                for len in [24u32, 3, 16, 21] {
+                    for endian in 0..4 {
+                        let mut want = vec![0u8; (len as usize).next_multiple_of(16)];
+                        want[..len as usize].copy_from_slice(&bytes[..len as usize]);
+                        apply_gcn_endian_swap(&mut want[..len as usize], endian);
+                        assert_eq!(send(raw(len, endian)).unwrap(), want, "{len} {endian}");
+                    }
+                }
+                assert_eq!(send(placed(16)).unwrap(), bytes[..16]);
+                assert_eq!((send(placed(12)), send(placed(0))), (None, None));
+
+                // Nobody reports this change.
+                let protect = |protection| {
+                    let mut old = 0;
+                    assert_ne!(VirtualProtect((base + 4096) as *const c_void, 4096, protection, &mut old), 0);
+                };
+                protect(PAGE_NOACCESS);
+                assert_eq!((send(raw(24, 0)), send(raw(13, 2)), send(placed(16))), (None, None, None));
+                assert_eq!(send(raw(12, 0)).unwrap()[..12], bytes[..12]);
+                protect(PAGE_READWRITE);
+                assert_eq!(send(raw(24, 0)).unwrap()[..24], bytes[..]);
+                assert_eq!(send(placed(16)).unwrap(), bytes[..16]);
+                (*ctx).recorder = ptr::null_mut();
+                assert_ne!(VirtualFree(base as *mut c_void, 0, MEM_RELEASE), 0);
             });
         }
 
