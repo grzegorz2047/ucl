@@ -9500,16 +9500,12 @@ unsafe fn bind_ce_inline_uav(
     ) = std::mem::transmute(pc_slot(inner, 48));
     let seed = &mut v2.ce_uav_seeds[slot_idx];
     seed.clear();
-    let seeded_from_shadow = if writable_bytes < byte_len {
-        with_ce_uav_shadow(va, byte_len, |src| {
-            seed.extend_from_slice(src);
-            update(inner, uav.gpu_buf, 0, &box_buf, src.as_ptr().cast(), byte_len as u32, 0);
-        })
-        .is_some()
-    } else {
-        false
-    };
-    if !seeded_from_shadow && readable_bytes >= byte_len {
+    let seeded_from_shadow = writable_bytes < byte_len
+        && with_ce_uav_shadow(va, byte_len, |src| seed.extend_from_slice(src)).is_some();
+    if seeded_from_shadow {
+        // Not inside the closure: `memexport` takes the lock of the shadows after that of D3D11.
+        update(inner, uav.gpu_buf, 0, &box_buf, seed.as_ptr().cast(), byte_len as u32, 0);
+    } else if readable_bytes >= byte_len {
         let guest_slice = std::slice::from_raw_parts(va as *const u8, byte_len);
         seed.extend_from_slice(guest_slice);
         update(inner, uav.gpu_buf, 0, &box_buf, va as *const c_void, byte_len as u32, 0);
@@ -9653,6 +9649,8 @@ unsafe fn ctx_readback_ce_uavs(this: *mut c_void, inner: *mut c_void) {
         if uav.staging_buf.is_null() {
             continue;
         }
+        // Exports and end-of-pipe values from before the dispatch must not land on top of it.
+        memexport::before_cpu_read(uav.va, uav.byte_len);
         let can_write_guest = writable_cpu_prefix(uav.va as *const c_void, uav.byte_len) >= uav.byte_len;
         let box_buf = D3D11BoxRaw {
             left: 0,
@@ -10404,16 +10402,10 @@ unsafe extern "system" fn ctx_set_fast_resources_from_batch_debug(
     replay_ce_packets(this, p_batch, size, true);
 }
 unsafe extern "system" fn ctx_write_value_eop(this: *mut c_void, dst: *mut u32, val: u32, _flags: u32) {
-    memexport::flush_all(this);
-    if !dst.is_null() {
-        ptr::write_volatile(dst, val);
-    }
+    memexport::write_eop(this, dst as usize, val as u64, false);
 }
 unsafe extern "system" fn ctx_write_value_eop64(this: *mut c_void, dst: *mut u64, val: u64, _flags: u32) {
-    memexport::flush_all(this);
-    if !dst.is_null() {
-        ptr::write_volatile(dst, val);
-    }
+    memexport::write_eop(this, dst as usize, val, true);
 }
 unsafe extern "system" fn ctx_copy_mem_to_mem(_this: *mut c_void, dst: *mut u8, src: *const u8, sz: usize) {
     memexport::before_cpu_read_all();
@@ -11639,11 +11631,11 @@ unsafe extern "system" fn ctx_dispatch(this: *mut c_void, x: u32, y: u32, z: u32
     if DIAG_TRACE_ACTIVE.load(Ordering::Relaxed) {
         DIAG_PASS_DISPATCH.fetch_add(1, Ordering::Relaxed);
     }
-    memexport::flush_all(this);
     let (saved_rtvs, saved_dsv, had_om) = save_and_unbind_om_for_dispatch(inner);
     ctx_drain_ce_ring(this);
     v2_flush_pending_cbs(this);
     ctx_prepare_ce_uavs_for_dispatch(this, inner);
+    memexport::before_dispatch(this, inner);
     htile::dispatch(this, inner, x, y, z);
     memexport::dispatched(inner);
     ctx_readback_ce_uavs(this, inner);
@@ -11665,12 +11657,12 @@ unsafe extern "system" fn ctx_dispatch_indirect(this: *mut c_void, buf: *mut c_v
     if DIAG_TRACE_ACTIVE.load(Ordering::Relaxed) {
         DIAG_PASS_DISPATCH.fetch_add(1, Ordering::Relaxed);
     }
-    memexport::flush_all(this);
     let (saved_rtvs, saved_dsv, had_om) = save_and_unbind_om_for_dispatch(inner);
     ctx_drain_ce_ring(this);
     v2_flush_pending_cbs(this);
     htile::discard_pending(this);
     ctx_prepare_ce_uavs_for_dispatch(this, inner);
+    memexport::before_dispatch(this, inner);
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) = std::mem::transmute(pc_slot(inner, 42));
     f(inner, unwrap_pc_child(buf), aligned_off);
     memexport::dispatched(inner);
