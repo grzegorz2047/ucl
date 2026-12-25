@@ -8038,6 +8038,24 @@ unsafe fn get_or_create_raw_gcn_buf_srv(
     get_or_create_raw_gcn_buf_srv_in(this, inner, words, cache)
 }
 
+/// The kept view of `[va, va + len)` if a page watch covers all of it and has seen no write.
+/// Watched pages are committed and readable, so nobody has to ask for their state. Exports to the
+/// range have to be in guest memory already.
+fn watched_raw_buf(
+    cache: &Mutex<RawBufCache>, key: &(usize, [u32; 4]), va: usize, len: usize,
+) -> Option<*mut c_void> {
+    if len == 0 || !tex_watch::enabled() || with_ce_uav_shadow(va, len, |_| ()).is_some() { return None; }
+    let uav_gen = memexport::generation(va, len) ^ export_skip::fill_again();
+    let g = cache.lock().unwrap();
+    let e = g.map.get(key)?;
+    let clean = |t: &tex_watch::WatchToken| t.fully_watched() && tex_watch::is_clean(t, guest_bytes_hash);
+    (e.byte_width as usize == len
+        && e.uav_gen == uav_gen
+        && e.export_src.2 == 0
+        && e.watch_token.as_ref().is_some_and(clean))
+        .then_some(e.pc_srv as *mut c_void)
+}
+
 unsafe fn get_or_create_raw_gcn_buf_srv_in(
     this: *mut c_void,
     inner: *mut c_void,
@@ -8114,6 +8132,10 @@ unsafe fn get_or_create_raw_gcn_buf_srv_in(
                 return pc_srv;
             }
         }
+    }
+    memexport::before_cpu_read(va, req_len);
+    if let Some(pc_srv) = watched_raw_buf(cache, &key, va, gpu_len) {
+        return pc_srv;
     }
     let avail = readable_cpu_prefix(va as *const c_void, req_len);
     let shadow_len = with_ce_uav_shadow(va, req_len, |s| s.len()).unwrap_or(0);
@@ -9929,6 +9951,35 @@ unsafe fn ctx_readback_ce_uavs(this: *mut c_void, inner: *mut c_void) {
     }
 }
 
+/// The last views that one `replay_ce_packets` has looked up, by the words of their descriptors.
+/// Nothing runs between its packets, so all of them see the same state of guest memory.
+struct SeenViews<const N: usize> {
+    /// With a reference each, as the cache may drop a view meanwhile.
+    views: [Option<([u32; N], RetainedPc)>; 8],
+    next: usize,
+    on: bool,
+}
+
+impl<const N: usize> SeenViews<N> {
+    /// Keeps nothing unless `on`.
+    fn new(on: bool) -> Self { SeenViews { views: std::array::from_fn(|_| None), next: 0, on } }
+
+    fn forget(&mut self) { self.views = std::array::from_fn(|_| None); }
+
+    /// The view for `words`, from `look` if it is not here. Null is not kept.
+    unsafe fn find(&mut self, words: [u32; N], look: impl FnOnce() -> *mut c_void) -> *mut c_void {
+        if let Some((_, view)) = self.views.iter().flatten().find(|v| v.0 == words) {
+            return view.as_ptr();
+        }
+        let view = look();
+        if self.on && !view.is_null() {
+            self.views[self.next] = Some((words, RetainedPc::from_raw(view)));
+            self.next = (self.next + 1) % self.views.len();
+        }
+        view
+    }
+}
+
 /// Replays Xbox One CE-RAM resource packets from either an explicit
 /// `SetFastResourcesFromBatch_Debug` batch or the context's inline CE ring.
 unsafe fn replay_ce_packets(
@@ -9955,6 +10006,9 @@ unsafe fn replay_ce_packets(
     let mut vb_binds = 0u32;
     // Deduplicate addressed-SRV uploads within one CE replay per (magic, template_srv, stage_bucket).
     let mut last_addr_srv: Option<(u64, *mut c_void, u32, *mut c_void)> = None;
+    let immediate = ctx_recorder(this).is_none();
+    let mut images = SeenViews::<8>::new(immediate);
+    let mut buffers = SeenViews::<4>::new(immediate);
     while off + 4 <= total {
         let hdr = ptr::read_unaligned(p_batch.add(off) as *const u32);
         if hdr == 0 {
@@ -10208,20 +10262,12 @@ unsafe fn replay_ce_packets(
                         // A console T# has bit 31 of its fourth dword set, a V# doesn't.
                         let is_image = payload_bytes >= di * 32 + 32
                             && ptr::read_unaligned(p_desc.add(12) as *const u32) >> 31 != 0;
-                        let raw_srv = if payload_bytes >= di * 32 + 32 {
+                        let raw_srv = if is_image {
                             let words = ptr::read_unaligned(p_desc as *const [u32; 8]);
-                            if is_image {
-                                get_or_create_raw_gcn_srv(this, inner, words)
-                            } else {
-                                get_or_create_raw_gcn_buf_srv(
-                                    this,
-                                    inner,
-                                    [words[0], words[1], words[2], words[3]],
-                                )
-                            }
+                            images.find(words, || get_or_create_raw_gcn_srv(this, inner, words))
                         } else {
-                            let words4 = ptr::read_unaligned(p_desc as *const [u32; 4]);
-                            get_or_create_raw_gcn_buf_srv(this, inner, words4)
+                            let words = ptr::read_unaligned(p_desc as *const [u32; 4]);
+                            buffers.find(words, || get_or_create_raw_gcn_buf_srv(this, inner, words))
                         };
                         if !raw_srv.is_null() {
                             if let Some(rec) = ctx_recorder(this) {
@@ -10332,6 +10378,9 @@ unsafe fn replay_ce_packets(
                 }
             } else if stage == 5 && (0x1370..0x1B70).contains(&rel) && payload_bytes >= 16 {
                 // CS UAV descriptors at CE-RAM base 0x1370 (32-byte slot stride, 16B SQ_BUF_RSRC or 32B view).
+                // Binding one can change what a view has to show.
+                images.forget();
+                buffers.forget();
                 let slot = (rel - 0x1370) / 0x20;
                 if slot < 8 {
                     let q0 = ptr::read_unaligned(payload as *const u64);
@@ -19116,6 +19165,291 @@ mod tests {
 
             tex_watch::unprotect_all();
             assert_ne!(VirtualFree(p, 0, MEM_RELEASE), 0);
+        }
+    }
+
+    mod raw_views {
+        use super::*;
+        use tex_watch::tests as watch;
+        use windows_sys::Win32::System::Memory::{
+            VirtualAlloc, VirtualFree, VirtualProtect, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE,
+            PAGE_NOACCESS, PAGE_READWRITE,
+        };
+        type Ptr = *mut c_void;
+
+        /// A host resource, or a view of one.
+        #[repr(C)]
+        struct Object { vtbl: *const usize, refs: u32, resource: Ptr, bytes: Vec<u8> }
+        /// The host device and its context. A bind is a method, a slot, a view and its references.
+        #[repr(C)]
+        struct Host { vtbl: *const usize, binds: Vec<(usize, u32, Ptr, u32)> }
+
+        unsafe extern "system" fn noop() -> u32 { 0 }
+        unsafe extern "system" fn add(this: Ptr) -> u32 {
+            let o = &mut *this.cast::<Object>();
+            o.refs += 1;
+            o.refs
+        }
+        unsafe extern "system" fn release(this: Ptr) -> u32 {
+            let o = &mut *this.cast::<Object>();
+            o.refs -= 1;
+            o.refs
+        }
+        /// Never freed, as the caches of the descriptors are global.
+        fn object(resource: Ptr, bytes: Vec<u8>) -> Ptr {
+            Box::into_raw(Box::new(Object { vtbl: vtbl(), refs: 1, resource, bytes })).cast()
+        }
+        unsafe extern "system" fn create_buffer(
+            _: Ptr, desc: *const D3D11_BUFFER_DESC, init: *const D3D11_SUBRESOURCE_DATA, out: *mut Ptr,
+        ) -> HRESULT {
+            let src = std::slice::from_raw_parts((*init).pSysMem.cast::<u8>(), (*desc).ByteWidth as usize);
+            *out = object(ptr::null_mut(), src.to_vec());
+            S_OK
+        }
+        unsafe extern "system" fn create_texture(
+            _: Ptr, _: *const D3D11_TEXTURE2D_DESC, init: *const D3D11_SUBRESOURCE_DATA, out: *mut Ptr,
+        ) -> HRESULT {
+            let src = std::slice::from_raw_parts((*init).pSysMem.cast::<u8>(), (*init).SysMemSlicePitch as usize);
+            *out = object(ptr::null_mut(), src.to_vec());
+            S_OK
+        }
+        unsafe extern "system" fn create_view(_: Ptr, resource: Ptr, _: *const c_void, out: *mut Ptr) -> HRESULT {
+            *out = object(resource, Vec::new());
+            S_OK
+        }
+        unsafe extern "system" fn update(
+            _: Ptr, resource: Ptr, _: u32, _: *const c_void, src: *const c_void, _: u32, _: u32,
+        ) {
+            let bytes = &mut (*resource.cast::<Object>()).bytes;
+            ptr::copy_nonoverlapping(src.cast::<u8>(), bytes.as_mut_ptr(), bytes.len());
+        }
+        unsafe extern "system" fn bind<const S: usize>(this: Ptr, start: u32, n: u32, views: *const Ptr) {
+            let host = &mut *this.cast::<Host>();
+            for i in 0..n {
+                let view = *views.add(i as usize);
+                host.binds.push((S, start + i, view, if view.is_null() { 0 } else { refs(view) }));
+            }
+        }
+
+        fn vtbl() -> *const usize {
+            static V: OnceLock<[usize; 128]> = OnceLock::new();
+            V.get_or_init(|| {
+                let mut v = [noop as usize; 128];
+                v[1] = add as usize;
+                v[2] = release as usize;
+                v[3] = create_buffer as usize;
+                v[5] = create_texture as usize;
+                v[7] = create_view as usize;
+                v[8] = bind::<8> as usize;
+                v[25] = bind::<25> as usize;
+                v[48] = update as usize;
+                v[67] = bind::<67> as usize;
+                v
+            }).as_ptr()
+        }
+
+        unsafe fn refs(view: Ptr) -> u32 { (*view.cast::<Object>()).refs }
+
+        /// The dword at `at` of the resource behind a view.
+        unsafe fn shown(view: Ptr, at: usize) -> u32 {
+            let bytes = &(*(*view.cast::<Object>()).resource.cast::<Object>()).bytes;
+            u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
+        }
+
+        /// The CE-RAM offsets of the first view of three stages.
+        const VS: u32 = 0x1C40 + 0x140;
+        const PS: u32 = 0x6A00 + 0x140;
+        const CS: u32 = 0x140;
+
+        fn srv(stage: u32, slot: u32, words: [u32; 8]) -> Vec<u32> {
+            [&[7 << 16 | (stage + slot * 0x20)][..], &words].concat()
+        }
+
+        /// A context with two pages of guest memory.
+        struct Title {
+            ctx: Box<D3D11ContextXV2Obj>,
+            _dev: Box<D3D11DeviceXObj>,
+            host: *mut Host,
+            va: usize,
+            _watch: std::sync::MutexGuard<'static, ()>,
+        }
+
+        impl Title {
+            unsafe fn new() -> Self {
+                let _watch = watch::lock();
+                let va = VirtualAlloc(ptr::null(), 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize;
+                assert_ne!(va, 0);
+                // The caches know the device by its address, so no other one may get it later.
+                let host = Box::into_raw(Box::new(Host { vtbl: vtbl(), binds: Vec::new() }));
+                let mut dev = Box::new(D3D11DeviceXObj {
+                    vtbl: ptr::null(),
+                    refs: AtomicU32::new(1),
+                    abi_v2: 1,
+                    magic: DEVICE_WRAPPER_MAGIC,
+                    inner: host.cast(),
+                    ctx_wrapper: ptr::null_mut(),
+                });
+                let mut ctx = Box::new(D3D11ContextXV2Obj::test_context());
+                ctx.abi_v2 = 1;
+                ctx.dev_wrapper = ptr::addr_of_mut!(*dev).cast();
+                ctx.inner = host.cast();
+                Self { ctx, _dev: dev, host, va, _watch }
+            }
+
+            fn this(&mut self) -> Ptr { ptr::addr_of_mut!(*self.ctx).cast() }
+
+            unsafe fn write(&self, at: usize, v: u32) { ((self.va + at) as *mut u32).write_volatile(v); }
+
+            /// R32_UINT
+            fn buffer(&self, at: usize, records: u32) -> [u32; 8] {
+                let va = self.va + at;
+                [va as u32, (va >> 32) as u32 & 0xFFF | 4 << 16, records, 4 << 15 | 4 << 12, 0, 0, 0, 0]
+            }
+
+            /// Linear R8G8B8A8 with 32 x 16 texels
+            fn image(&self, at: usize) -> [u32; 8] {
+                let va = self.va + at;
+                [(va >> 8) as u32, (va >> 40) as u32 & 0xFF | 10 << 20, 31 | 15 << 14, 0xFAC | 8 << 20 | 9 << 28,
+                    31 << 13, 0, 0, 0]
+            }
+
+            /// Returns how often pages were asked, which each lookup here does once, and the binds.
+            unsafe fn replay(&mut self, packets: &[Vec<u32>]) -> (u32, Vec<(usize, u32, Ptr, u32)>) {
+                let batch = packets.concat();
+                PAGE_CHECKS.with(|n| n.set(0));
+                ctx_set_fast_resources_from_batch_debug(self.this(), batch.as_ptr().cast(), batch.len() as u32 * 4);
+                (PAGE_CHECKS.with(|n| n.get()), std::mem::take(&mut (*self.host).binds))
+            }
+        }
+
+        impl Drop for Title {
+            fn drop(&mut self) {
+                tex_watch::unprotect_all();
+                unsafe { VirtualFree(self.va as *mut c_void, 0, MEM_RELEASE); }
+            }
+        }
+
+        // Each case has its own descriptors, so none is used often enough to be watched.
+        #[test]
+        fn a_replay_looks_up_each_descriptor_once() {
+            unsafe {
+                let mut t = Title::new();
+                for (n, words) in [t.buffer(2048, 16), t.image(0)].into_iter().enumerate() {
+                    t.write([2048, 0][n], 5);
+                    let (asked, binds) = t.replay(&[srv(VS, 1, words), srv(PS, 2, words), srv(CS, 3, words)]);
+                    let view = binds[0].2;
+                    // One reference is the cache's, one is the replay's.
+                    assert_eq!(binds, [(25, 1, view, 2), (8, 2, view, 2), (67, 3, view, 2)]);
+                    assert_eq!((asked, refs(view), shown(view, 0)), (1, 1, 5));
+                }
+
+                let (a, b) = (t.buffer(2048, 14), t.buffer(2048, 15));
+                let (asked, binds) = t.replay(&[srv(PS, 0, a), srv(PS, 1, b), srv(PS, 2, a), srv(PS, 3, b)]);
+                assert_eq!(asked, 2);
+                assert!(binds[0].2 == binds[2].2 && binds[1].2 == binds[3].2 && binds[0].2 != binds[1].2);
+
+                // The ninth one takes the place of the first.
+                let mut packets: Vec<_> = (0..9).map(|i| srv(PS, i, t.buffer(2048, 20 + i))).collect();
+                packets.extend([srv(PS, 9, t.buffer(2048, 28)), srv(PS, 10, t.buffer(2048, 20))]);
+                assert_eq!(t.replay(&packets).0, 10);
+            }
+        }
+
+        #[test]
+        fn a_lookup_is_repeated_where_its_answer_can_change() {
+            unsafe {
+                let mut t = Title::new();
+                // An empty compute output in between
+                let words = t.buffer(0, 16);
+                let uav = vec![3 << 16 | 0x1370, 0, 0, 0, 0];
+                assert_eq!(t.replay(&[srv(CS, 0, words), uav, srv(CS, 1, words)]).0, 2);
+
+                // The next replay
+                for (at, words) in [(0, t.buffer(0, 17)), (2048, t.image(2048))] {
+                    for v in [7, 8] {
+                        t.write(at, v);
+                        let (asked, binds) = t.replay(&[srv(PS, 0, words), srv(VS, 0, words)]);
+                        assert_eq!((asked, shown(binds[1].2, 0)), (1, v));
+                    }
+                }
+
+                // A command list
+                let words = t.buffer(0, 18);
+                let mut rec = DeferredRecorder::new();
+                t.ctx.recorder = &mut rec;
+                let (asked, binds) = t.replay(&[srv(PS, 0, words), srv(PS, 1, words)]);
+                t.ctx.recorder = ptr::null_mut();
+                assert_eq!((asked, binds.len(), rec.cmds.len()), (2, 0, 2));
+
+                // No view. Only an image empties the slot then.
+                let mut old = 0;
+                assert_ne!(VirtualProtect((t.va + 4096) as *const c_void, 4096, PAGE_NOACCESS, &mut old), 0);
+                let (buffer, image) = (t.buffer(4096, 16), t.image(4096));
+                assert_eq!(t.replay(&[srv(PS, 0, buffer), srv(PS, 1, buffer)]), (2, vec![]));
+                let nil = ptr::null_mut();
+                assert_eq!(t.replay(&[srv(PS, 0, image), srv(PS, 1, image)]), (2, vec![(8, 0, nil, 0), (8, 1, nil, 0)]));
+            }
+        }
+
+        #[test]
+        fn a_seen_view_outlives_its_place_in_the_cache() {
+            unsafe {
+                let view = object(ptr::null_mut(), Vec::new());
+                let mut seen = SeenViews::<4>::new(true);
+                assert_eq!(seen.find([1; 4], || view), view);
+                release(view);
+                assert_eq!(seen.find([1; 4], || panic!("looked up again")), view);
+                assert_eq!(refs(view), 1);
+                seen.forget();
+                assert_eq!(refs(view), 0);
+            }
+        }
+
+        #[test]
+        fn pages_of_a_watched_buffer_are_not_asked() {
+            unsafe {
+                let mut t = Title::new();
+                watch::watch_plain_pages();
+                let w = t.buffer(0, 2048);
+                let mut value = 0;
+                // Another test can end a watch at any moment.
+                for _ in 0..200 {
+                    watch::rest();
+                    let cache = Mutex::new(RawBufCache::default());
+                    let mut look = || {
+                        PAGE_CHECKS.with(|n| n.set(0));
+                        let view = get_or_create_raw_gcn_buf_srv_in(t.this(), t.host.cast(), [w[0], w[1], w[2], w[3]], &cache);
+                        assert!(!view.is_null());
+                        (PAGE_CHECKS.with(|n| n.get()), view)
+                    };
+                    let second = (w[0] as usize | (w[1] as usize & 0xFFF) << 32) + 4096;
+                    let mut write = || {
+                        value += 1;
+                        (second as *mut u32).write_volatile(value);
+                        value
+                    };
+                    let mut watched = true;
+                    for _ in 0..3 {
+                        for _ in 0..3 { look(); }
+                        let (asked, view) = look();
+                        watched &= asked == 0;
+                        let v = write();
+                        assert_eq!(look(), (1, view));
+                        assert_eq!(shown(view, 4096), v);
+                    }
+                    // The second page is written so often that only its bytes are compared now.
+                    for _ in 0..3 { look(); }
+                    let read_only = |page: usize| resident_pages(page as *const c_void, 4096, 0x02);
+                    if watched && read_only(second - 4096) && !read_only(second) {
+                        assert_eq!(look().0, 1);
+                        let v = write();
+                        assert_eq!(shown(look().1, 4096), v);
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                panic!("the watch never lasted");
+            }
         }
     }
 

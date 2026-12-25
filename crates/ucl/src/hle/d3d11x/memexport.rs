@@ -2968,6 +2968,76 @@ mod tests {
     }
 
     #[test]
+    fn a_watched_raw_buffer_waits_for_a_pending_export() {
+        use crate::hle::d3d11x::tex_watch::tests as watch;
+        use windows_sys::Win32::System::Memory::{
+            VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
+        };
+        unsafe extern "system" fn noop() -> u32 { 0 }
+        unsafe extern "system" fn create(this: *mut c_void, _: usize, _: usize, out: *mut *mut c_void) -> HRESULT {
+            *out = this;
+            S_OK
+        }
+        unsafe extern "system" fn update(
+            c: *mut c_void, _: *mut c_void, _: u32, _: *const c_void, src: *const c_void, _: u32, _: u32,
+        ) {
+            (&mut *(c as *mut MockCtx)).ops.push((b'W', usize::from(*src.cast::<u8>())));
+        }
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _watch = watch::lock();
+        watch::watch_plain_pages();
+        let mut vt = [noop as usize; 128];
+        for (d, s) in vt.iter_mut().zip(mock_vtbl()) {
+            if *s != 0 { *d = *s; }
+        }
+        (vt[3], vt[7], vt[48]) = (create as usize, create as usize, update as usize);
+        let mut dev = MockObj { vtbl: vt.as_ptr(), id: 0 };
+        let mut mock = mock_ctx(&[0; 64], &[]);
+        mock.vtbl = vt.as_ptr();
+        unsafe {
+            set_multithread_protected(true);
+            let va = VirtualAlloc(ptr::null(), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize;
+            assert_ne!(va, 0);
+            let mut wrap = D3D11DeviceXObj {
+                vtbl: ptr::null(),
+                refs: AtomicU32::new(1),
+                abi_v2: 1,
+                magic: DEVICE_WRAPPER_MAGIC,
+                inner: ptr::addr_of_mut!(dev).cast(),
+                ctx_wrapper: ptr::null_mut(),
+            };
+            let mut ctx = make_ctx(&mut mock);
+            ctx.dev_wrapper = ptr::addr_of_mut!(wrap).cast();
+            let this: *mut c_void = (&mut *ctx as *mut D3D11ContextXV2Obj).cast();
+            let arc = state_arc(this, true).unwrap();
+            arc.lock().unwrap().ranges.push(mock_range([va, 0], 64, 0, Some(overwritten_epoch(false))));
+            // 32 dwords. The export covers only half of them, so it can't be copied on the GPU.
+            let words = [va as u32, (va >> 32) as u32 & 0xFFF | 4 << 16, 32, 4 << 15 | 4 << 12];
+            let watched = (1..=200u8).any(|n| {
+                watch::rest();
+                let cache = Mutex::new(RawBufCache::default());
+                let look = || {
+                    PAGE_CHECKS.with(|n| n.set(0));
+                    assert!(!get_or_create_raw_gcn_buf_srv_in(this, ctx.inner, words, &cache).is_null());
+                    PAGE_CHECKS.with(|n| n.get())
+                };
+                for _ in 0..3 { look(); }
+                let watched = look() == 0;
+                mock.gpu[0].fill(n);
+                finish(this, ctx.inner, vec![0], [16, 1, 0, 0]);
+                look();
+                assert_eq!(std::slice::from_raw_parts(va as *const u8, 64), [n; 64]);
+                assert_eq!(mock.ops.last(), Some(&(b'W', usize::from(n))));
+                watched
+            });
+            assert!(watched);
+            detach(this);
+            tex_watch::unprotect_all();
+            assert_ne!(VirtualFree(va as *mut c_void, 0, MEM_RELEASE), 0);
+        }
+    }
+
+    #[test]
     fn gpu_buf_swap_rejects_invalid_and_unaligned_requests() {
         unsafe {
             let fake = 0x1000usize as *mut c_void;
