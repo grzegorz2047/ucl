@@ -48,6 +48,101 @@ fn copy_dir(src: &Path, dst: &Path) {
     }
 }
 
+fn run_with_timeout(
+    label: &str,
+    cmd: &mut Command,
+    logs_dir: &Path,
+    timeout: std::time::Duration,
+) -> std::process::Output {
+    use std::io::Read;
+    use std::process::{Output, Stdio};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let dump_logs = || {
+        let mut out = String::new();
+        for name in ["ucl.log", "ucl.prev.log"] {
+            let p = logs_dir.join(name);
+            match std::fs::read_to_string(&p) {
+                Ok(text) => out.push_str(&format!("--- {name} ---\n{text}\n")),
+                Err(e) => out.push_str(&format!("--- {name} ---\n<unavailable: {e}>\n")),
+            }
+        }
+        out
+    };
+
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("{label}: failed to spawn: {e}"));
+    let pid = child.id();
+
+    let (tx_out, rx_out) = mpsc::channel();
+    if let Some(mut stdout) = child.stdout.take() {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout.read_to_end(&mut buf);
+            let _ = tx_out.send(buf);
+        });
+    } else {
+        let _ = tx_out.send(Vec::new());
+    }
+
+    let (tx_err, rx_err) = mpsc::channel();
+    if let Some(mut stderr) = child.stderr.take() {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stderr.read_to_end(&mut buf);
+            let _ = tx_err.send(buf);
+        });
+    } else {
+        let _ = tx_err.send(Vec::new());
+    }
+
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if start.elapsed() < timeout => std::thread::sleep(Duration::from_millis(50)),
+            Ok(None) => {
+                let elapsed = start.elapsed().as_secs_f32();
+                let logs = dump_logs();
+                let _ = child.kill();
+                let _ = child.wait();
+                let stdout = rx_out.recv_timeout(Duration::from_millis(500)).unwrap_or_default();
+                let stderr = rx_err.recv_timeout(Duration::from_millis(500)).unwrap_or_default();
+                panic!(
+                    "{label} (pid={pid}) timed out after {elapsed:.1}s\n--- stdout ---\n{}\n--- stderr ---\n{}\n{logs}",
+                    String::from_utf8_lossy(&stdout),
+                    String::from_utf8_lossy(&stderr),
+                );
+            }
+            Err(e) => {
+                let logs = dump_logs();
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("{label} (pid={pid}): try_wait failed: {e}\n{logs}");
+            }
+        }
+    };
+
+    let pipe_wait = Duration::from_secs(5);
+    let stdout = rx_out.recv_timeout(pipe_wait).unwrap_or_else(|_| {
+        panic!(
+            "{label} (pid={pid}) exited with {status} but stdout pipe stayed open for >5s (possible orphan grandchild)\n{}",
+            dump_logs(),
+        )
+    });
+    let stderr = rx_err.recv_timeout(pipe_wait).unwrap_or_else(|_| {
+        panic!(
+            "{label} (pid={pid}) exited with {status} but stderr pipe stayed open for >5s (possible orphan grandchild)\n{}",
+            dump_logs(),
+        )
+    });
+    Output { status, stdout, stderr }
+}
+
 #[test]
 fn incomplete_discovered_corpus_blocks_headless_title_entry() {
     let ucl = Path::new(env!("CARGO_BIN_EXE_ucl"));
@@ -60,9 +155,12 @@ fn incomplete_discovered_corpus_blocks_headless_title_entry() {
     let settings = data.join("UCL.TestTitle");
     std::fs::create_dir_all(&settings).unwrap();
     std::fs::write(settings.join("ucl.toml"), "graphics='null'\npresent='off'\n").unwrap();
-    let launch = |prepare| Command::new(ucl).arg("run").arg(&game).env("UCL_DATA_ROOT", &data)
-        .env("UCL_PREPARE", prepare).output().unwrap();
-    let out = launch("0");
+    let launch = |label, prepare| {
+        let mut cmd = Command::new(ucl);
+        cmd.arg("run").arg(&game).env("UCL_DATA_ROOT", &data).env("UCL_PREPARE", prepare);
+        run_with_timeout(label, &mut cmd, &settings.join("logs"), std::time::Duration::from_secs(120))
+    };
+    let out = launch("1/3 incomplete-corpus (UCL_PREPARE=0)", "0");
     assert!(!out.status.success(), "An incomplete corpus released the guest");
     let log = std::fs::read_to_string(settings.join("logs/ucl.log")).unwrap();
     assert!(log.contains("Incomplete pipeline corpus"), "{log}");
@@ -70,10 +168,10 @@ fn incomplete_discovered_corpus_blocks_headless_title_entry() {
     std::fs::remove_dir(game.join(".ucl/pso-corpus")).unwrap();
     std::fs::create_dir_all(settings.join("cache")).unwrap();
     std::fs::write(settings.join("cache/used-graphics-pipelines.bin"), b"bad history").unwrap();
-    let _ = launch("0");
+    let _ = launch("2/3 title-run (UCL_PREPARE=0)", "0");
     let log = std::fs::read_to_string(settings.join("logs/ucl.log")).unwrap();
     assert!(!log.contains("unrecognized graphics job header"), "Disabled optional preparation read local history");
-    assert!(!launch("1").status.success());
+    assert!(!launch("3/3 bad-history (UCL_PREPARE=1)", "1").status.success());
     let log = std::fs::read_to_string(settings.join("logs/ucl.log")).unwrap();
     assert!(log.contains("unrecognized graphics job header"), "{log}");
     assert!(!log.contains("game entry point returned"), "{log}");
