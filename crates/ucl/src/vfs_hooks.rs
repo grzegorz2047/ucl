@@ -13,9 +13,10 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-use windows_sys::Win32::Foundation::{GetLastError, SetLastError, ERROR_NOT_SAME_DEVICE, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{GetLastError, SetLastError, ERROR_IO_PENDING, ERROR_NOT_SAME_DEVICE, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_DELAY_UNTIL_REBOOT, WIN32_FIND_DATAA, WIN32_FIND_DATAW};
 
+use crate::hle::d3d11x::tex_watch;
 use crate::hooks::hook;
 use crate::util::{from_ansi_ptr, from_file_ansi_ptr, from_wide_ptr, wide};
 use crate::vfs::{self, Decision, Target};
@@ -568,10 +569,15 @@ unsafe extern "system" fn hk_read_file(h: *mut c_void, buf: *mut c_void, n: u32,
     type F = unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *mut u32, *mut c_void) -> i32;
     let orig = orig!(O_READ_FILE as F);
     if !buf.is_null() {
+        tex_watch::read_started(buf as usize, n as usize);
         crate::hle::kernelx::lazy::ensure(buf as usize, n as usize);
     }
     let r = orig(h, buf, n, read, ov);
     let error = windows_sys::Win32::Foundation::GetLastError();
+    if !buf.is_null() {
+        let pending = r == 0 && error == ERROR_IO_PENDING;
+        tex_watch::read_returned(buf as usize, n as usize, if pending { ov as usize } else { 0 });
+    }
     crate::hle::d3d12x::file_reads::returned(r != 0, error, buf, n, read, ov);
     SetLastError(error);
     r
@@ -583,9 +589,16 @@ unsafe extern "system" fn hk_read_file_ex(h: *mut c_void, buf: *mut c_void, n: u
     type F = unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *mut c_void, *const c_void) -> i32;
     let orig = orig!(O_READ_FILE_EX as F);
     if !buf.is_null() {
+        tex_watch::read_started(buf as usize, n as usize);
         crate::hle::kernelx::lazy::ensure(buf as usize, n as usize);
     }
-    orig(h, buf, n, ov, done)
+    let r = orig(h, buf, n, ov, done);
+    let error = GetLastError();
+    if !buf.is_null() {
+        tex_watch::read_returned(buf as usize, n as usize, if r != 0 { ov as usize } else { 0 });
+    }
+    SetLastError(error);
+    r
 }
 
 unsafe extern "system" fn hk_write_file(h: *mut c_void, buf: *const c_void, n: u32, written: *mut u32, ov: *mut c_void) -> i32 {
@@ -606,20 +619,22 @@ unsafe extern "system" fn hk_write_file_ex(h: *mut c_void, buf: *const c_void, n
     orig(h, buf, n, ov, done)
 }
 
+const SYSTEM_PAGE: usize = 0x1000;
+
 /// The buffers of a FILE_SEGMENT_ELEMENT array: one system page each, as many as `n` bytes
 /// fill (a null one ends the array). Reads each entry through `ReadProcessMemory` so an
 /// invalid or unreadable segment pointer never faults here and is left for the kernel API to
-/// reject with its normal error.
-unsafe fn ensure_segments(segs: *const u64, n: u32, is_write: bool) {
-    const SYSTEM_PAGE: usize = 0x1000;
+/// reject with its normal error. Returns the pages for which it called `tex_watch::read_started`.
+unsafe fn ensure_segments(segs: *const u64, n: u32, is_write: bool) -> Vec<usize> {
+    let mut started = Vec::new();
     if segs.is_null() || n == 0 {
-        return;
+        return started;
     }
     let me = windows_sys::Win32::System::Threading::GetCurrentProcess();
     let base = segs as usize;
     for i in 0..(n as usize).div_ceil(SYSTEM_PAGE) {
         let Some(addr) = base.checked_add(i * std::mem::size_of::<u64>()) else {
-            return;
+            return started;
         };
         crate::hle::kernelx::lazy::ensure_read(addr, std::mem::size_of::<u64>());
         let mut entry: u64 = 0;
@@ -632,25 +647,35 @@ unsafe fn ensure_segments(segs: *const u64, n: u32, is_write: bool) {
             &mut read,
         );
         if ok == 0 || read != std::mem::size_of::<u64>() {
-            return;
+            return started;
         }
         let p = entry as usize;
         if p == 0 {
             break;
         }
         if is_write {
+            tex_watch::read_started(p, SYSTEM_PAGE);
+            started.push(p);
             crate::hle::kernelx::lazy::ensure(p, SYSTEM_PAGE);
         } else {
             crate::hle::kernelx::lazy::ensure_read(p, SYSTEM_PAGE);
         }
     }
+    started
 }
 
 unsafe extern "system" fn hk_read_file_scatter(h: *mut c_void, segs: *const u64, n: u32, rsv: *mut u32, ov: *mut c_void) -> i32 {
     type F = unsafe extern "system" fn(*mut c_void, *const u64, u32, *mut u32, *mut c_void) -> i32;
     let orig = orig!(O_READ_FILE_SCATTER as F);
-    ensure_segments(segs, n, true);
-    orig(h, segs, n, rsv, ov)
+    let started = ensure_segments(segs, n, true);
+    let r = orig(h, segs, n, rsv, ov);
+    let error = GetLastError();
+    let pending = r == 0 && error == ERROR_IO_PENDING;
+    for p in started {
+        tex_watch::read_returned(p, SYSTEM_PAGE, if pending { ov as usize } else { 0 });
+    }
+    SetLastError(error);
+    r
 }
 
 unsafe extern "system" fn hk_write_file_gather(h: *mut c_void, segs: *const u64, n: u32, rsv: *mut u32, ov: *mut c_void) -> i32 {

@@ -1432,7 +1432,7 @@ unsafe fn begin_with(
         } else if resident_pages(va as *const c_void, len, 0x02 | 0x04 | 0x08 | 0x20 | 0x40 | 0x80) {
             len
         } else {
-            readable_cpu_bytes(va as *const c_void)
+            readable_run(va as *const c_void, len)
         };
         if buf.is_null() || len > MAX_RANGE || hi > view_len || readable < len {
             static N: AtomicU32 = AtomicU32::new(0);
@@ -1566,7 +1566,7 @@ pub(super) unsafe fn find_gpu_span(this: *mut c_void, va: usize, len: usize) -> 
     }
     // Check readability outside `Inner` and without calling `readable_cpu_prefix` (which flushes).
     if !resident_pages(va as *const c_void, len, 0x02 | 0x04 | 0x08 | 0x20 | 0x40 | 0x80)
-        && readable_cpu_bytes(va as *const c_void) < len
+        && readable_run(va as *const c_void, len) < len
     {
         return None;
     }

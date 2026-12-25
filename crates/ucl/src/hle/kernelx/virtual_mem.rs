@@ -1222,7 +1222,9 @@ pub unsafe extern "system" fn VirtualProtectEx(proc_: HANDLE, addr: *const c_voi
     if own && !writable {
         note_protection(addr, size, protection);
     }
-    let ok = mem::VirtualProtectEx(proc_, addr, size, protection, old);
+    // As in `VirtualProtect`, so that a page watch learns of a new way to write guest memory.
+    let guest = if own { super::era32::protect(addr as usize, size, protection, old) } else { None };
+    let ok = guest.unwrap_or_else(|| mem::VirtualProtectEx(proc_, addr, size, protection, old));
     if ok != 0 && own {
         if writable {
             note_protection(addr, size, protection);

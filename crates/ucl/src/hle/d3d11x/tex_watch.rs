@@ -2,20 +2,23 @@
 //!
 //! Isolated writes incur no cooldown; repeated writes within `HOT_WINDOW_FRAMES` trigger a
 //! graduated cooldown. Ranges with up to `MAX_HOT_PARTIAL` cooling or pending-IO pages still
-//! watch calm pages and hash the rest. System-call writes record their range for `IO_DEADLINE`
-//! so overlapped reads cannot land undetected; a read slower than `IO_DEADLINE` is not covered.
+//! watch calm pages and hash the rest. The target of a file read is not watched until the read
+//! is done; other system-call writes record their range for `IO_DEADLINE`.
 //! Set `UCL_TEX_WATCH=0` to disable.
-use crate::hle::kernelx::era32;
+use crate::hle::kernelx::{era32, process::enter_no_suspend};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION;
-use windows_sys::Win32::System::Diagnostics::Debug::{AddVectoredExceptionHandler, EXCEPTION_POINTERS};
+use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, STATUS_PENDING};
+use windows_sys::Win32::System::Diagnostics::Debug::{
+    AddVectoredExceptionHandler, ReadProcessMemory, EXCEPTION_POINTERS,
+};
 use windows_sys::Win32::System::Memory::{
     VirtualProtect, VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_READONLY, PAGE_READWRITE,
 };
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 const PAGE: usize = 4096;
 const HOT_WINDOW_FRAMES: u64 = 16;
@@ -33,6 +36,8 @@ struct WatchState {
     hot_until: HashMap<(usize, usize), u64>,
     sys_writes: Vec<(usize, usize, Instant)>,
     sys_full_until: Option<Instant>,
+    /// Targets of file reads as `(lo, hi, OVERLAPPED)`, with 0 until the call returns.
+    reads: Vec<(usize, usize, usize)>,
 }
 
 pub(super) struct WatchToken {
@@ -74,7 +79,7 @@ pub(super) fn enabled() -> bool {
 
 /// The scheduler must not suspend a thread that holds this lock: exports land under it.
 fn with_state<R>(f: impl FnOnce(&mut WatchState) -> R) -> R {
-    let _no_suspend = crate::hle::kernelx::process::enter_no_suspend();
+    let _no_suspend = enter_no_suspend();
     with_state_raw(f)
 }
 
@@ -95,6 +100,19 @@ fn restore(aliases: &[usize]) {
 fn prune_io(st: &mut WatchState, now: Instant) {
     st.sys_writes.retain(|&(_, _, until)| until > now);
     if st.sys_full_until.is_some_and(|u| u <= now) { st.sys_full_until = None; }
+}
+
+/// The system keeps STATUS_PENDING in the first field of the OVERLAPPED until the data is there.
+fn unfinished(overlapped: usize) -> bool {
+    let mut status = 0usize;
+    // The title may have freed it after the read.
+    let ok = unsafe {
+        ReadProcessMemory(
+            GetCurrentProcess(), overlapped as *const c_void, std::ptr::addr_of_mut!(status).cast(),
+            std::mem::size_of::<usize>(), std::ptr::null_mut(),
+        )
+    };
+    ok != 0 && status == STATUS_PENDING as usize
 }
 
 fn record_write(st: &mut WatchState, bk: (usize, usize)) {
@@ -187,6 +205,19 @@ pub(crate) fn before_kernel_write(addr: usize, len: usize) {
     with_state(|st| unwatch_range_in(st, addr & !(PAGE - 1), end.next_multiple_of(PAGE)));
 }
 
+/// Runs `f` while no page of `[addr, addr + len)` is watched and no thread can watch one, so
+/// that it sees the protection that the title gave the pages. `f` must not write to them.
+pub(super) fn unwatched<R>(addr: usize, len: usize, f: impl FnOnce() -> R) -> R {
+    // Only 32-bit guest memory is ever watched.
+    if WATCHED_COUNT.load(Ordering::Acquire) == 0 && !era32::active() { return f(); }
+    with_state(|st| {
+        if let (false, Some(end)) = (st.by_va.is_empty(), addr.checked_add(len)) {
+            unwatch_range_in(st, addr & !(PAGE - 1), end.next_multiple_of(PAGE));
+        }
+        f()
+    })
+}
+
 fn before_syscall_write_at(addr: usize, len: usize, now: Instant) {
     if len == 0 { return; }
     let Some(end) = addr.checked_add(len) else { unprotect_all(); return; };
@@ -217,6 +248,25 @@ pub(crate) fn before_syscall_write(addr: usize, len: usize) {
     before_syscall_write_at(addr, len, Instant::now());
 }
 
+/// A file read can write through locked pages, which no protection stops. Call it before the
+/// read, and `read_returned` afterwards. The target is not watched until the read is done.
+pub(crate) fn read_started(addr: usize, len: usize) {
+    if era32::active() { with_state(|st| st.reads.push((addr, addr.saturating_add(len), 0))); }
+}
+
+/// `overlapped` is 0 if the read has ended, else it tells when that happens.
+pub(crate) fn read_returned(addr: usize, len: usize, overlapped: usize) {
+    if era32::active() { with_state(|st| end_read_call(st, addr, addr.saturating_add(len), overlapped)); }
+}
+
+fn end_read_call(st: &mut WatchState, lo: usize, hi: usize, overlapped: usize) {
+    if let Some(i) = st.reads.iter().position(|&r| r == (lo, hi, 0)) { st.reads.swap_remove(i); }
+    if overlapped != 0 {
+        if st.reads.len() >= IO_CAP { st.reads.retain(|r| r.2 == 0 || unfinished(r.2)); }
+        st.reads.push((lo, hi, overlapped));
+    }
+}
+
 /// Reports `PAGE_READWRITE` to guest queries for pages that are `PAGE_READONLY` only because we watch them.
 pub(crate) unsafe fn show_watched_protect(addr: usize, mbi: *mut MEMORY_BASIC_INFORMATION, n: usize) {
     if WATCHED_COUNT.load(Ordering::Acquire) == 0 || mbi.is_null() || n < std::mem::size_of::<MEMORY_BASIC_INFORMATION>() {
@@ -243,13 +293,17 @@ fn arm_pages_at(
     with_state(|st| {
         if era32::map_epoch() != me { return None; }
         prune_io(st, now);
+        st.reads.retain(|r| r.2 == 0 || unfinished(r.2));
         if st.sys_full_until.is_some() { return None; }
         // Publish non-zero before the first VirtualProtect; always reconcile on every exit path.
         WATCHED_COUNT.store(st.by_bk.len() + 1, Ordering::Release);
         let result = (|| {
             let (mut pages, mut hot) = (Vec::with_capacity(info.len()), Vec::new());
             for (bk, aliases) in info {
-                let in_io = aliases.iter().any(|&a| st.sys_writes.iter().any(|&(lo, hi, _)| a < hi && lo < a + PAGE));
+                let in_io = aliases.iter().any(|&a| {
+                    st.sys_writes.iter().any(|&(lo, hi, _)| a < hi && lo < a + PAGE)
+                        || st.reads.iter().any(|&(lo, hi, _)| a < hi && lo < a + PAGE)
+                });
                 if in_io || st.hot_until.get(&bk).is_some_and(|&until| until > cur) {
                     if hot.len() >= MAX_HOT_PARTIAL { return None; }
                     let &pv = aliases.iter().find(|&&a| a >= p_lo && a < p_hi)?;
@@ -309,6 +363,7 @@ fn arm_pages_at(
 /// Arms `PAGE_READONLY` across every known era32 alias of `[va, va + len)`.
 pub(super) fn arm_range(va: usize, len: usize, hash_fn: fn(&[u8]) -> u64) -> Option<WatchToken> {
     if !enabled() || len == 0 { return None; }
+    let _no_suspend = enter_no_suspend(); // also for the locks of `aliases_of_range`
     let me = era32::map_epoch();
     let info = era32::aliases_of_range(va, len);
     #[cfg(test)]
@@ -379,6 +434,7 @@ pub(super) mod tests {
             st.gen_map.clear();
             st.sys_writes.clear();
             st.sys_full_until = None;
+            st.reads.clear();
         });
     }
 
@@ -509,6 +565,32 @@ pub(super) mod tests {
             assert_eq!(std::slice::from_raw_parts(buf as *const u8, payload.len()), payload);
             assert!(!is_clean(&tok, th));
             assert_ne!(VirtualFree(buf as *mut c_void, 0, MEM_RELEASE), 0);
+        }
+    }
+
+    #[test]
+    fn target_of_a_file_read_is_not_watched_until_the_read_is_done() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+        unsafe {
+            let b = alloc(1);
+            // Long after `IO_DEADLINE`.
+            let later = Instant::now() + 100 * IO_DEADLINE;
+            let arm = || arm_pages_at(b, PAGE, era32::map_epoch(), vec![((905, 0), vec![b])], th, later).is_some();
+            let mut overlapped = [STATUS_PENDING as usize, 0, 0, 0];
+            let ov = overlapped.as_mut_ptr();
+            with_state(|st| st.reads.push((b + 8, b + 24, 0)));
+            assert!(!arm());
+            with_state(|st| end_read_call(st, b + 8, b + 24, ov as usize));
+            assert!(!arm());
+            ov.write_volatile(0);
+            assert!(arm());
+            // A read that ended with the call leaves nothing behind.
+            with_state(|st| st.reads.push((b, b + 8, 0)));
+            with_state(|st| end_read_call(st, b, b + 8, 0));
+            assert!(with_state(|st| st.reads.is_empty()));
+            unprotect_all();
+            assert_ne!(VirtualFree(b as *mut c_void, 0, MEM_RELEASE), 0);
         }
     }
 

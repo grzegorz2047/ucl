@@ -726,7 +726,7 @@ unsafe fn dispatch_prefixes(va: usize, len: usize) -> (usize, usize) {
     dispatch_prefixes_with(
         va,
         len,
-        |p| unsafe { writable_cpu_bytes(p) },
+        |p| unsafe { writable_cpu_prefix(p, len) },
         |p| unsafe { readable_cpu_bytes(p) },
     )
 }
@@ -795,18 +795,33 @@ unsafe fn resident_pages(p: *const c_void, len: usize, allowed: u32) -> bool {
     true
 }
 
+/// `readable_cpu_bytes` stops where the protection changes, as at a watched page. This goes on
+/// until `need` bytes are found.
+unsafe fn readable_run(p: *const c_void, need: usize) -> usize {
+    let mut n = readable_cpu_bytes(p);
+    while n != 0 && n < need {
+        match readable_cpu_bytes((p as usize + n) as *const c_void) {
+            0 => break,
+            more => n += more,
+        }
+    }
+    n
+}
+
 /// Readable bytes at `p` for a caller that uses at most `need` of them. `VirtualQuery` walks
 /// all pages up to the end of a uniform region, which takes milliseconds in the 512 MB of
 /// guest memory of an emulator, so ask it only if the pages themselves don't answer.
 unsafe fn readable_cpu_prefix(p: *const c_void, need: usize) -> usize {
     memexport::before_cpu_read(p as usize, need);
     // PAGE_READONLY, READWRITE, WRITECOPY and their executable forms.
-    if resident_pages(p, need, 0x02 | 0x04 | 0x08 | 0x20 | 0x40 | 0x80) { need } else { readable_cpu_bytes(p) }
+    if resident_pages(p, need, 0x02 | 0x04 | 0x08 | 0x20 | 0x40 | 0x80) { need } else { readable_run(p, need) }
 }
 
 unsafe fn writable_cpu_prefix(p: *const c_void, need: usize) -> usize {
     tex_watch::before_kernel_write(p as usize, need);
-    if resident_pages(p, need, 0x04 | 0x40) { need } else { writable_cpu_bytes(p) }
+    if resident_pages(p, need, 0x04 | 0x40) { return need; }
+    // Another thread may have begun to watch a page again.
+    tex_watch::unwatched(p as usize, need, || writable_cpu_bytes(p))
 }
 
 /// False for a placement buffer that no shader resource view can read, such as one made
@@ -884,7 +899,7 @@ unsafe fn mirror_update_into_placement_buf(
     }
     let mut len = req_len.min(bw - off).min(src_len);
     if !resident_rw_page(dst_ptr.cast(), len) {
-        len = len.min(writable_cpu_bytes(dst_ptr.cast()));
+        len = len.min(writable_cpu_prefix(dst_ptr.cast(), len));
     }
     // A recorded update owns all of its source bytes for the duration of replay.
     if len != 0 && matches!(source, UpdateSource::Immediate(_)) && !resident_rw_page(src_data, len) {
@@ -18776,9 +18791,13 @@ mod tests {
             assert!(!p.is_null());
             // Pages that nobody touched are not resident, so the full query answers.
             assert!(readable_cpu_prefix(p, 5000) >= 5000 && writable_cpu_prefix(p, 5000) >= 5000);
-            ptr::write_bytes(p.cast::<u8>(), 1, 3 * 4096);
             let second = p.cast::<u8>().add(4096).cast::<c_void>();
             let mut old = 0;
+            // A read-only page in the middle, such as a watched one, does not end the range.
+            assert_ne!(VirtualProtect(second, 4096, PAGE_READONLY, &mut old), 0);
+            assert!(readable_cpu_prefix(p, 3 * 4096) >= 3 * 4096);
+            assert_ne!(VirtualProtect(second, 4096, PAGE_READWRITE, &mut old), 0);
+            ptr::write_bytes(p.cast::<u8>(), 1, 3 * 4096);
             for (protect, readable) in [
                 (PAGE_READWRITE, true), (PAGE_READONLY, true), (PAGE_NOACCESS, false), (PAGE_READWRITE | PAGE_GUARD, false),
             ] {
@@ -18849,6 +18868,71 @@ mod tests {
             }
             mirror_update_into_placement_buf(wrap, 0, None, UpdateSource::Recorded(&[7; 8]));
             assert_eq!(ptr::read_unaligned(dst.cast::<[u8; 8]>()), [7; 8]);
+        }
+    }
+
+    #[test]
+    fn gpu_writes_reach_watched_guest_memory() {
+        use tex_watch::tests as watch;
+        use windows_sys::Win32::System::Memory::{
+            VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
+        };
+        unsafe extern "system" fn noop() -> u32 { 0 }
+        unsafe extern "system" fn create(this: *mut c_void, _: usize, _: usize, out: *mut *mut c_void) -> HRESULT {
+            *out = this;
+            S_OK
+        }
+        let _watch = watch::lock();
+        unsafe {
+            let p = VirtualAlloc(ptr::null(), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            assert!(!p.is_null());
+            let words = p.cast::<u32>();
+            // Makes the page read-only until somebody writes to it.
+            let watch_page = || {
+                watch::rest();
+                watch::watch_pages(&[p as usize]);
+            };
+
+            watch_page();
+            assert!(gpu_fill::fill(words, 16, 7));
+            assert_eq!(words.read(), 7);
+
+            watch_page();
+            assert_eq!(queries::Command::Timestamp(p as usize + 8).execute(), S_OK);
+            assert_ne!(words.add(2).cast::<u64>().read(), 0x7_0000_0007);
+
+            let mut obj: D3D11ChildObj = std::mem::zeroed();
+            obj.vtbl = child_res_vtbl_v2();
+            obj.kind = ChildKind::Resource as u32;
+            obj.placement_va = p;
+            obj.placement_size = 4096;
+            watch_page();
+            mirror_update_into_placement_buf(ptr::addr_of_mut!(obj).cast(), 0, Some((0, 4)), UpdateSource::Recorded(&[9; 4]));
+            assert_eq!(words.read(), 0x0909_0909);
+
+            // The output of a dispatch goes back to guest memory only if it can be written.
+            let mut vtbl = [noop as usize; 128];
+            vtbl[3] = create as usize;
+            vtbl[8] = create as usize;
+            let mut host = vtbl.as_ptr();
+            let host: *mut c_void = ptr::addr_of_mut!(host).cast();
+            let mut dev = D3D11DeviceXObj {
+                vtbl: ptr::null(),
+                refs: AtomicU32::new(1),
+                abi_v2: 1,
+                magic: DEVICE_WRAPPER_MAGIC,
+                inner: host,
+                ctx_wrapper: ptr::null_mut(),
+            };
+            let mut ctx = D3D11ContextXV2Obj::test_context();
+            ctx.abi_v2 = 1;
+            ctx.dev_wrapper = ptr::addr_of_mut!(dev).cast();
+            watch_page();
+            assert!(bind_ce_inline_uav(ptr::addr_of_mut!(ctx).cast(), host, 0, p as usize, 16, 4));
+            assert!(ctx.ce_inline_uavs[0].active && !ctx.ce_inline_uavs[0].resident);
+
+            tex_watch::unprotect_all();
+            assert_ne!(VirtualFree(p, 0, MEM_RELEASE), 0);
         }
     }
 
