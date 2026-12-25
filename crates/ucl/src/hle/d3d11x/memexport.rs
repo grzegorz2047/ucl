@@ -16,6 +16,7 @@
 //! stays away, the helper thread `ucl-eop-writes` does it.
 use super::constant_ring::vertex_registers;
 use super::*;
+use crate::hle::d3d11x_dxbc::{BYTE_SLOT, DWORD_SLOT};
 use crate::hle::kernelx::process::enter_no_suspend;
 use std::thread::Thread;
 use std::time::Duration;
@@ -23,9 +24,6 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11Device5, ID3D11DeviceContext4, ID3D11Fence, D3D11_FENCE_FLAG_NONE,
 };
 
-const BYTE_SLOT: u32 = 56;
-/// The console view at this slot swaps the bytes of each dword.
-const DWORD_SLOT: u32 = 60;
 const CS_GET_UAVS: usize = 106;
 const OM_GET_TARGETS_AND_UAVS: usize = 90;
 const MAX_RANGE: usize = 32 << 20;

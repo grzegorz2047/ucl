@@ -5,9 +5,8 @@
 //! stays bound, so an upload at bind time misses them. A bind only records the address
 //! here, and each draw uploads the blocks its table names if they changed.
 use super::*;
+use crate::hle::d3d11x_dxbc::{RING_SLOT, TABLE_SLOT};
 
-const TABLE_SLOT: u32 = 64;
-const RING_SLOT: u32 = 65;
 /// One table entry places four registers of 16 bytes.
 const BLOCK: usize = 64;
 const ENTRIES: usize = 64;

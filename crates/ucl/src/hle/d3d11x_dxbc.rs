@@ -641,6 +641,980 @@ pub(super) fn sanitize_xbox_sm5_dxbc(blob: &[u8]) -> SanitizeResult {
     SanitizeResult::Patched(out)
 }
 
+/// What can change the bytes that a vertex shader writes through its views. Inputs that only
+/// reach its outputs, like the position, are left out.
+#[allow(dead_code)] // no caller yet
+#[derive(Default)]
+pub(super) struct ExportInputs {
+    /// Vertex data, a sampler or a use of the guest constants that isn't followed. Another run
+    /// can't be told to be the same then.
+    pub unknown: bool,
+    /// The results can differ with what the exchange of the note finds (see `Code::notes_once`).
+    /// They are the same from the second run on.
+    pub noted: bool,
+    /// Resource slots without the constant table at t64 and its data at t65.
+    pub srvs: u128,
+    /// Constant buffer slots, their rows 0..127, and the slots that are also read elsewhere.
+    pub cbs: u16,
+    pub cb_rows: [u128; 16],
+    pub cb_rest: u16,
+    /// Guest constant registers c0..c255, unless the code computes their numbers.
+    regs: [u128; 2],
+    numbers: Option<Box<Numbers>>,
+}
+
+/// Reads four dwords of a constant buffer by slot and row.
+type Rows<'a> = &'a dyn Fn(u32, u32) -> Option<[u32; 4]>;
+
+impl ExportInputs {
+    /// Registers that reach an export with these constant buffers. `None` if a number isn't found.
+    #[allow(dead_code)] // no caller yet
+    pub(super) fn registers(&self, row: Rows) -> Option<[u128; 2]> {
+        match &self.numbers {
+            Some(n) => n.registers(row),
+            None => Some(self.regs),
+        }
+    }
+}
+
+const OP_BREAK: u32 = 0x02;
+const OP_BREAKC: u32 = 0x03;
+const OP_CASE: u32 = 0x06;
+const OP_CONTINUE: u32 = 0x07;
+const OP_CONTINUEC: u32 = 0x08;
+const OP_DEFAULT: u32 = 0x0A;
+const OP_DISCARD: u32 = 0x0D;
+const OP_ELSE: u32 = 0x12;
+const OP_ENDIF: u32 = 0x15;
+const OP_ENDLOOP: u32 = 0x16;
+const OP_ENDSWITCH: u32 = 0x17;
+const OP_IF: u32 = 0x1F;
+const OP_LD: u32 = 0x2D;
+const OP_LOOP: u32 = 0x30;
+const OP_RET: u32 = 0x3E;
+const OP_RETC: u32 = 0x3F;
+const OP_SWITCH: u32 = 0x4C;
+const OP_LD_STRUCTURED: u32 = 0xA7;
+const OP_STORE_STRUCTURED: u32 = 0xA8;
+const OP_CMP_EXCH: u32 = 0xB9;
+
+/// Slots of the constant table and of the constants (see `constant_ring`).
+pub(super) const TABLE_SLOT: u32 = 64;
+pub(super) const RING_SLOT: u32 = 65;
+/// Views of guest memory by bytes, and by dwords with swapped bytes (see `memexport`).
+pub(super) const BYTE_SLOT: u32 = 56;
+pub(super) const DWORD_SLOT: u32 = 60;
+const EXPORT_SLOTS: [u32; 2] = [BYTE_SLOT, DWORD_SLOT];
+/// View that takes a note, like the first bad format (see `Code::notes_once`).
+pub(super) const NOTE_SLOT: u32 = 61;
+
+/// Components of its sources that an instruction reads.
+#[derive(Clone, Copy, PartialEq)]
+enum Reads {
+    /// Each written component comes from the same position of the sources.
+    Same,
+    /// The first positions decide everything.
+    First(u8),
+}
+
+/// Destinations, reads and number of operands. `None` for an instruction that isn't followed.
+fn op_shape(op: u32) -> Option<(usize, Reads, usize)> {
+    use Reads::*;
+    Some(match op {
+        // exp, frc, ftoi, ftou, ineg, itof, log, mov, not, round, rsq, sqrt, utof, rcp,
+        // f32tof16, f16tof32, countbits, firstbit, bfrev
+        0x19..=0x1C | 0x28 | 0x2B | 0x2F | 0x36 | 0x3B | 0x40..=0x44 | 0x4B | 0x56 | 0x81..=0x83
+        | 0x86..=0x89 | 0x8D => (1, Same, 2),
+        // add, and, div, eq, ge, iadd, ieq, ige, ilt, imax, imin, ine, ishl, ishr, lt, min, max,
+        // mul, ne, or, ult, uge, umax, umin, ushr, xor
+        0x00 | 0x01 | 0x0E | 0x18 | 0x1D | 0x1E | 0x20..=0x22 | 0x24 | 0x25 | 0x27 | 0x29 | 0x2A
+        | 0x31 | 0x33 | 0x34 | 0x38 | 0x39 | 0x3C | 0x4F | 0x50 | 0x53..=0x55 | 0x57 => (1, Same, 3),
+        // imad, mad, movc, umad, ubfe, ibfe
+        0x23 | 0x32 | 0x37 | 0x52 | 0x8A | 0x8B => (1, Same, 4),
+        0x8C => (1, Same, 5), // bfi
+        0x4D => (2, Same, 3), // sincos
+        0x26 | 0x4E | 0x51 | 0x84 | 0x85 => (2, Same, 4), // imul, udiv, umul, uaddc, usubb
+        0x8E => (2, Same, 5), // swapc
+        0x0F => (1, First(2), 3), // dp2, dp3, dp4
+        0x10 => (1, First(3), 3),
+        0x11 => (1, First(4), 3),
+        0x79 => (1, First(4), 2), // bufinfo
+        // ld, resinfo, ld_uav_typed, ld_raw
+        0x2D | 0x3D | 0xA3 | 0xA5 => (1, First(4), 3),
+        // ld_ms, sample, gather4, ld_structured
+        0x2E | 0x45 | 0x6D | 0xA7 => (1, First(4), 4),
+        // sample_c, sample_c_lz, sample_l, sample_b, gather4_c, gather4_po
+        0x46..=0x48 | 0x4A | 0x7E | 0x7F => (1, First(4), 5),
+        0x49 | 0x80 => (1, First(4), 6), // sample_d, gather4_po_c
+        // store_uav_typed, store_raw, atomics without a result
+        0xA4 | 0xA6 | 0xA9..=0xAB | 0xAD..=0xB1 => (0, First(4), 3),
+        0xA8 | 0xAC => (0, First(4), 4), // store_structured, atomic_cmp_store
+        0xB2 | 0xB3 => (1, First(4), 2), // imm_atomic_alloc, imm_atomic_consume
+        0xB4..=0xB8 | 0xBA..=0xBD => (1, First(4), 4), // imm_atomic_*
+        0xB9 => (1, First(4), 5), // imm_atomic_cmp_exch
+        OP_BREAKC | OP_CASE | OP_CONTINUEC | OP_DISCARD | OP_IF | OP_RETC | OP_SWITCH => (0, First(1), 1),
+        OP_BREAK | OP_CONTINUE | OP_DEFAULT | OP_ELSE | OP_ENDIF | OP_ENDLOOP | OP_ENDSWITCH
+        | OP_LOOP | OP_RET | 0x3A | 0xBE => (0, First(0), 0), // also nop, sync
+        _ => return None,
+    })
+}
+
+/// Writes through a view, among them the atomics and counters.
+fn is_export(op: u32) -> bool {
+    matches!(op, 0xA4 | 0xA6 | 0xA8..=0xBD)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Place {
+    /// First of the four cells of a temp or, if `weak`, of an array whose elements share them.
+    Cells { base: usize, weak: bool },
+    Input(Option<u32>),
+    Cb(u32, Option<u32>),
+    Imm([u32; 4]),
+    Srv(u32),
+    Uav(u32),
+    Sampler(u32),
+    /// Outputs, null and constants inside the shader.
+    Other,
+}
+
+struct Arg {
+    place: Place,
+    /// Written components of a destination.
+    mask: u8,
+    /// Component behind each position of a source.
+    swz: [u8; 4],
+    /// Negated, absolute or of low precision.
+    modified: bool,
+    /// Cells that compute an index of this operand.
+    index: Vec<usize>,
+}
+
+impl Arg {
+    /// Value of a constant at one position.
+    fn imm(&self, pos: usize) -> Option<u32> {
+        match self.place {
+            Place::Imm(v) if !self.modified => Some(v[self.swz[pos] as usize]),
+            _ => None,
+        }
+    }
+}
+
+fn comps(mask: u8) -> impl Iterator<Item = usize> {
+    (0..4usize).filter(move |&c| (mask >> c) & 1 != 0)
+}
+
+fn decode_arg(o: &[u32], temps: usize, arrays: usize) -> Option<Arg> {
+    let w = *o.first()?;
+    let modified = w >> 31 != 0;
+    let (mut pos, mut ext) = (1usize, modified);
+    while ext {
+        ext = *o.get(pos)? >> 31 != 0;
+        pos += 1;
+    }
+    let (mask, swz) = match (w & 3, (w >> 2) & 3) {
+        (0, _) => (0, [0; 4]),
+        (1, _) => (1, [0; 4]),
+        (2, 0) => (((w >> 4) & 15) as u8, [0, 1, 2, 3]),
+        (2, 1) => (0, std::array::from_fn(|i| ((w >> (4 + 2 * i)) & 3) as u8)),
+        (2, 2) => (0, [((w >> 4) & 3) as u8; 4]),
+        _ => return None,
+    };
+    let (ty, dims) = ((w >> 12) & 0xFF, (w >> 20) & 3);
+    if ty == 4 {
+        let n = if w & 3 == 1 { 1 } else { 4 };
+        let v = o.get(pos..pos + n)?;
+        let place = Place::Imm(std::array::from_fn(|i| v[i % n]));
+        return Some(Arg { place, mask, swz, modified, index: Vec::new() });
+    }
+    let mut index = Vec::new();
+    let mut at: [Option<u32>; 3] = [None; 3];
+    for (d, a) in at.iter_mut().enumerate().take(dims as usize) {
+        let rep = (w >> (22 + 3 * d)) & 7;
+        if !matches!(rep, 0 | 2 | 3) { return None; }
+        if rep != 2 {
+            *a = Some(*o.get(pos)?);
+            pos += 1;
+        }
+        if rep != 0 {
+            let (sub, next) = parse_operand(o, pos)?;
+            let sub = decode_arg(sub, temps, arrays)?;
+            let Place::Cells { base, .. } = sub.place else { return None };
+            index.extend(sub.swz.iter().map(|&c| base + c as usize));
+            index.extend(sub.index);
+            *a = None;
+            pos = next;
+        }
+    }
+    let below = |v: Option<u32>, n: usize| v.filter(|&v| (v as usize) < n);
+    let place = match (ty, dims) {
+        (0, 1) => Place::Cells { base: 4 * below(at[0], temps)? as usize, weak: false },
+        (3, 2) => Place::Cells { base: 4 * (temps + below(at[0], arrays)? as usize), weak: true },
+        (1, 1) if at[0].is_none_or(|r| r < 32) => Place::Input(at[0]),
+        (6, 1) => Place::Sampler(below(at[0], 16)?),
+        (7, 1) => Place::Srv(below(at[0], 128)?),
+        (8, 2) => Place::Cb(below(at[0], 16)?, at[1]),
+        (30, 1) => Place::Uav(below(at[0], 64)?),
+        // Outputs, 64-bit immediates, the immediate constant buffer, null
+        (2, 1) | (5, _) | (9, 1) | (13, 0) => Place::Other,
+        _ => return None,
+    };
+    Some(Arg { place, mask, swz, modified, index })
+}
+
+struct Ins {
+    op: u32,
+    tok: u32,
+    dsts: usize,
+    reads: Reads,
+    args: Vec<Arg>,
+}
+
+impl Ins {
+    /// ld_structured dst, element, offset, t65
+    fn loads_ring(&self) -> bool {
+        self.op == OP_LD_STRUCTURED && self.args.get(3).is_some_and(|a| a.place == Place::Srv(RING_SLOT))
+    }
+
+    /// ld dst, entry, t64
+    fn loads_table(&self) -> bool {
+        self.op == OP_LD && self.args.get(2).is_some_and(|a| a.place == Place::Srv(TABLE_SLOT))
+    }
+
+    fn has(&self, place: Place) -> bool {
+        self.args.iter().any(|a| a.place == place)
+    }
+}
+
+/// Where each instruction can go on, the end of the code included. The way of a condition that
+/// holds comes first, a switch lists its cases and then the default.
+fn flow(ins: &[Ins]) -> Option<Vec<Vec<usize>>> {
+    struct Open {
+        at: usize,
+        op: u32,
+        /// `else` or `default`
+        other: Option<usize>,
+        cases: Vec<usize>,
+        breaks: Vec<usize>,
+    }
+    let n = ins.len();
+    let mut next: Vec<Vec<usize>> = (0..n).map(|i| vec![i + 1]).collect();
+    let mut open: Vec<Open> = Vec::new();
+    for (i, x) in ins.iter().enumerate() {
+        match x.op {
+            OP_IF | OP_LOOP | OP_SWITCH => {
+                open.push(Open { at: i, op: x.op, other: None, cases: Vec::new(), breaks: Vec::new() });
+            }
+            OP_ELSE | OP_DEFAULT => {
+                let o = open.last_mut()?;
+                if o.op != (if x.op == OP_ELSE { OP_IF } else { OP_SWITCH }) || o.other.is_some() { return None; }
+                o.other = Some(i);
+            }
+            OP_CASE => {
+                let o = open.last_mut()?;
+                if o.op != OP_SWITCH || !matches!(x.args[0].place, Place::Imm(_)) { return None; }
+                o.cases.push(i);
+            }
+            OP_ENDIF => {
+                let o = open.pop()?;
+                if o.op != OP_IF { return None; }
+                next[o.at] = vec![o.at + 1, o.other.map_or(i, |e| e + 1)];
+                if let Some(e) = o.other { next[e] = vec![i]; }
+            }
+            OP_BREAK | OP_BREAKC => open.iter_mut().rev().find(|o| o.op != OP_IF)?.breaks.push(i),
+            OP_CONTINUE | OP_CONTINUEC => {
+                let at = open.iter().rev().find(|o| o.op == OP_LOOP)?.at;
+                next[i] = if x.op == OP_CONTINUE { vec![at] } else { vec![at, i + 1] };
+            }
+            OP_ENDLOOP | OP_ENDSWITCH => {
+                let mut o = open.pop()?;
+                if o.op != (if x.op == OP_ENDLOOP { OP_LOOP } else { OP_SWITCH }) { return None; }
+                let out = if x.op == OP_ENDLOOP {
+                    next[i] = vec![o.at];
+                    i + 1
+                } else {
+                    o.cases.push(o.other.unwrap_or(i));
+                    next[o.at] = o.cases;
+                    i
+                };
+                for b in o.breaks {
+                    next[b] = if ins[b].op == OP_BREAK { vec![out] } else { vec![out, b + 1] };
+                }
+            }
+            OP_RET => next[i] = vec![n],
+            OP_RETC | OP_DISCARD => next[i] = vec![n, i + 1],
+            _ => {}
+        }
+    }
+    open.is_empty().then_some(next)
+}
+
+/// For each block the first one that all ways from it lead through (its immediate
+/// post-dominator). `None` if a block that `runs` can't reach the end.
+fn meetings(succ: &[Vec<usize>], runs: &[bool]) -> Option<Vec<usize>> {
+    let end = succ.len();
+    let mut pred = vec![Vec::new(); end + 1];
+    for (b, s) in succ.iter().enumerate().filter(|e| runs[e.0]) {
+        for &t in s { pred[t].push(b); }
+    }
+    // Backwards from the end, a block after all that it leads to.
+    let (mut num, mut order) = (vec![usize::MAX; end + 1], Vec::new());
+    let mut seen = vec![false; end + 1];
+    seen[end] = true;
+    let mut stack = vec![(end, 0usize)];
+    while let Some(top) = stack.last_mut() {
+        let b = top.0;
+        if let Some(&p) = pred[b].get(top.1) {
+            top.1 += 1;
+            if !seen[p] {
+                seen[p] = true;
+                stack.push((p, 0));
+            }
+        } else {
+            num[b] = order.len();
+            order.push(b);
+            stack.pop();
+        }
+    }
+    if (0..end).any(|b| runs[b] && !seen[b]) { return None; }
+    let mut meet = vec![usize::MAX; end + 1];
+    meet[end] = end;
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in order.iter().rev().skip(1) {
+            let mut new = usize::MAX;
+            for &s in succ[b].iter().filter(|&&s| meet[s] != usize::MAX) {
+                if new == usize::MAX {
+                    new = s;
+                    continue;
+                }
+                let mut other = s;
+                while new != other {
+                    while num[new] < num[other] { new = meet[new]; }
+                    while num[other] < num[new] { other = meet[other]; }
+                }
+            }
+            if meet[b] != new {
+                meet[b] = new;
+                changed = true;
+            }
+        }
+    }
+    Some(meet)
+}
+
+/// A vertex shader as a graph of blocks. Block `succ.len()` is the end.
+struct Code {
+    ins: Vec<Ins>,
+    next: Vec<Vec<usize>>,
+    /// First instruction of each block, and the end of the code.
+    start: Vec<usize>,
+    /// Block that begins at an instruction.
+    block: Vec<usize>,
+    succ: Vec<Vec<usize>>,
+    /// Blocks that can be reached.
+    runs: Vec<bool>,
+    meet: Vec<usize>,
+    /// Blocks whose last instruction decides whether or how often a block runs.
+    control: Vec<Vec<usize>>,
+    cells: usize,
+    /// Declared inputs with vertex data, and those with a vertex or instance number.
+    inputs: u32,
+    ids: u32,
+    /// Whether t64 is a 1D texture and not a buffer. `None` if constants don't come in the usual way.
+    table_1d: Option<bool>,
+    /// Bytes per element of `NOTE_SLOT`, 0 if it isn't structured.
+    note_stride: u32,
+}
+
+/// What a slice starts from.
+enum Goal<'a> {
+    /// All that the writes through any view use.
+    Exports,
+    /// The same without the note.
+    Results,
+    /// The same without the element numbers of loads from t65.
+    Contents,
+    /// Only the element numbers of these loads.
+    Numbers(&'a [bool]),
+}
+
+impl Code {
+    fn parse(blob: &[u8]) -> Option<Code> {
+        let toks = program(blob)?;
+        // Vertex shader of model 4 or 5
+        if !matches!(*toks.first()?, 0x0001_0040 | 0x0001_0041 | 0x0001_0050) { return None; }
+
+        let (mut temps, mut arrays) = (0usize, 0usize);
+        let (mut inputs, mut ids) = (0u32, 0u32);
+        let (mut table_1d, mut ring, mut odd) = (None, false, false);
+        let mut note_stride = 0;
+        let mut raw: Vec<&[u32]> = Vec::new();
+        let mut idx = 2usize;
+        while idx < toks.len() {
+            let ins = instruction(&toks, idx)?;
+            idx += ins.len();
+            let tok = ins[0];
+            let op = tok & 0x7FF;
+            let slot = ins.get(2).copied();
+            match op {
+                // Comments, debug data, immediate constants and messages
+                OP_CUSTOMDATA => if !matches!(tok >> 11, 0 | 1 | 3 | 4) { return None; },
+                // dcl_resource, _raw, _structured
+                0x58 | 0xA1 | 0xA2 => match slot? {
+                    TABLE_SLOT => match (op, (tok >> 11) & 0x1F) {
+                        (0x58, dim @ (1 | 2)) if table_1d.is_none() => table_1d = Some(dim == 2),
+                        _ => odd = true,
+                    },
+                    RING_SLOT => if op == 0xA2 && ins.get(3) == Some(&16) { ring = true } else { odd = true },
+                    _ => {}
+                },
+                0x5F => inputs |= 1u32.checked_shl(slot?)?, // dcl_input
+                // dcl_input_sgv: vertex number, instance number
+                0x60 => {
+                    if !matches!(*ins.get(3)? & 0xFFFF, 6 | 8) { return None; }
+                    ids |= 1u32.checked_shl(slot?)?;
+                }
+                OP_DCL_TEMPS => temps = temps.max(*ins.get(1)? as usize),
+                0x69 => arrays = arrays.max((*ins.get(1)? as usize).checked_add(1)?), // dcl_indexableTemp
+                0x9E if slot? == NOTE_SLOT => note_stride = *ins.get(3)?, // dcl_uav_structured
+                // Constant buffers, samplers, index ranges, outputs, flags, UAVs
+                0x59..=0x5B | 0x65..=0x67 | 0x6A | 0x9C..=0x9E => {}
+                _ => raw.push(ins),
+            }
+        }
+        if raw.is_empty() || raw.len() > 1 << 16 || temps > 4096 || arrays > 64 { return None; }
+
+        let mut ins = Vec::with_capacity(raw.len());
+        for r in raw {
+            let op = r[0] & 0x7FF;
+            let (dsts, reads, total) = op_shape(op)?;
+            let ops = parse_operands(r)?;
+            if ops.len() != total { return None; }
+            let args = ops.iter().map(|o| decode_arg(o, temps, arrays)).collect::<Option<Vec<Arg>>>()?;
+            let good = args[..dsts].iter().all(|a| match a.place {
+                Place::Cells { .. } => a.mask != 0,
+                p => p == Place::Other,
+            });
+            if !good { return None; }
+            let x = Ins { op, tok: r[0], dsts, reads, args };
+            let (mut at, mut more) = (1usize, r[0] >> 31 != 0);
+            while more {
+                let ext = *r.get(at)?;
+                // An offset in the instruction would move the table entry.
+                odd |= ext & 0x3F == 1 && x.loads_table();
+                more = ext >> 31 != 0;
+                at += 1;
+            }
+            ins.push(x);
+        }
+
+        let next = flow(&ins)?;
+        let n = ins.len();
+        let mut lead = vec![false; n + 1];
+        (lead[0], lead[n]) = (true, true);
+        for (i, t) in next.iter().enumerate().filter(|(i, t)| t[..] != [i + 1]) {
+            lead[i + 1] = true;
+            for &t in t { lead[t] = true; }
+        }
+        let start: Vec<usize> = (0..=n).filter(|&i| lead[i]).collect();
+        let mut block = vec![0; n + 1];
+        for (b, &s) in start.iter().enumerate() { block[s] = b; }
+        let blocks = start.len() - 1;
+        let succ: Vec<Vec<usize>> = (0..blocks).map(|b| {
+            let mut s: Vec<usize> = next[start[b + 1] - 1].iter().map(|&t| block[t]).collect();
+            s.sort_unstable();
+            s.dedup();
+            s
+        }).collect();
+        let mut runs = vec![false; blocks];
+        let mut stack = vec![0usize];
+        while let Some(b) = stack.pop() {
+            if b < blocks && !std::mem::replace(&mut runs[b], true) { stack.extend(&succ[b]); }
+        }
+        let meet = meetings(&succ, &runs)?;
+        let mut control = vec![Vec::new(); blocks];
+        for b in (0..blocks).filter(|&b| runs[b] && succ[b].len() > 1) {
+            for &s in &succ[b] {
+                let mut at = s;
+                while at != meet[b] {
+                    let c: &mut Vec<usize> = control.get_mut(at)?;
+                    if c.last() != Some(&b) { c.push(b); }
+                    at = meet[at];
+                }
+            }
+        }
+        Some(Code {
+            ins, next, start, block, succ, runs, meet, control,
+            cells: 4 * (temps + arrays),
+            inputs,
+            ids: ids & !inputs,
+            table_1d: table_1d.filter(|_| ring && !odd),
+            note_stride,
+        })
+    }
+
+    /// True if the code only stores through the export views, and uses another view at most for a
+    /// note about the first vertex that comes to some place: its first dword is exchanged if it is 0,
+    /// and only the vertex that found 0 stores the rest. No run sets that dword back to 0, and all
+    /// exchanges use the same one.
+    ///
+    /// So what an exchange finds is all that can differ between two runs with the same inputs. If
+    /// the first run comes to one, the dword is set from then on, and each later run finds the same.
+    /// Else no later run comes to one either, since only what it finds could lead there. Both ways
+    /// the second run and all later ones do the same.
+    fn notes_once(&self) -> bool {
+        let mut bodies: Vec<std::ops::Range<usize>> = Vec::new();
+        for (i, x) in self.ins.iter().enumerate() {
+            for a in &x.args {
+                let Place::Uav(slot) = a.place else { continue };
+                let good = match x.op {
+                    0xA4 | 0xA6 | OP_STORE_STRUCTURED if EXPORT_SLOTS.contains(&slot) => true,
+                    OP_CMP_EXCH if slot == NOTE_SLOT => {
+                        let body = self.first_only(i);
+                        let found = body.is_some();
+                        bodies.extend(body);
+                        found
+                    }
+                    // Past the dword that is exchanged, and not into the next element
+                    OP_STORE_STRUCTURED if slot == NOTE_SLOT => {
+                        let len = 4 * (8 - a.mask.leading_zeros());
+                        let end = x.args[2].imm(0).filter(|&at| at >= 4).and_then(|at| at.checked_add(len));
+                        x.args[1].imm(0).is_some() && end.is_some_and(|e| e <= self.note_stride)
+                            && bodies.iter().any(|b| b.contains(&i))
+                    }
+                    _ => false,
+                };
+                if !good { return false; }
+            }
+        }
+        true
+    }
+
+    /// The instructions that run only if the exchange at `i` found 0, which it replaced.
+    fn first_only(&self, i: usize) -> Option<std::ops::Range<usize>> {
+        let [dst, _, address, compare, value] = &self.ins[i].args[..] else { return None };
+        if (address.imm(0)?, address.imm(1)?, compare.imm(0)?) != (0, 0, 0) || value.imm(0)? == 0 { return None; }
+        let next = self.ins.get(i + 1)?;
+        let found = next.args.first()?;
+        let same = matches!(dst.place, Place::Cells { weak: false, .. }) && found.place == dst.place
+            && dst.mask == 1 << found.swz[0] && !found.modified;
+        // Bit 18: the body runs if the value is not 0.
+        if next.op != OP_IF || next.tok >> 18 & 1 != 0 || !same { return None; }
+        Some(i + 2..self.next[i + 1][1])
+    }
+
+    /// Instructions that decide what the goal uses. `read` gets every operand on the way.
+    ///
+    /// Goes backwards over the blocks with the cells that still matter: a write ends the interest in
+    /// a cell, so that a temp used again for something else doesn't join two chains.
+    fn slice(&self, goal: Goal, mut read: impl FnMut(Place)) -> Vec<bool> {
+        let blocks = self.succ.len();
+        let words = self.cells.div_ceil(64);
+        let mut live = vec![0u64; (blocks + 1) * words];
+        let mut now = vec![0u64; words];
+        // Blocks whose last instruction is a condition that matters.
+        let mut decides = vec![false; blocks];
+        let mut hit = vec![false; self.ins.len()];
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for b in (0..blocks).rev().filter(|&b| self.runs[b]) {
+                now.fill(0);
+                for &s in &self.succ[b] {
+                    for (n, l) in now.iter_mut().zip(&live[s * words..]) { *n |= l; }
+                }
+                let last = self.start[b + 1] - 1;
+                for i in (self.start[b]..=last).rev() {
+                    let ins = &self.ins[i];
+                    let ring = ins.loads_ring();
+                    let whole = (i == last && decides[b]) || match goal {
+                        Goal::Exports | Goal::Contents => is_export(ins.op),
+                        Goal::Results => EXPORT_SLOTS.iter().any(|&s| ins.has(Place::Uav(s))),
+                        Goal::Numbers(loads) => ring && loads[i],
+                    };
+                    let mut used = 0u8;
+                    for d in &ins.args[..ins.dsts] {
+                        let Place::Cells { base, .. } = d.place else { continue };
+                        for c in comps(d.mask) {
+                            let at = base + c;
+                            used |= ((now[at / 64] >> (at % 64) & 1) as u8) << c;
+                        }
+                    }
+                    if used == 0 && !whole { continue; }
+                    for d in &ins.args[..ins.dsts] {
+                        let Place::Cells { base, weak: false } = d.place else { continue };
+                        for c in comps(d.mask) {
+                            now[(base + c) / 64] &= !(1 << ((base + c) % 64));
+                        }
+                    }
+                    if !hit[i] {
+                        hit[i] = true;
+                        changed = true;
+                        for &c in &self.control[b] { decides[c] = true; }
+                    }
+                    let positions = match ins.reads {
+                        Reads::Same => used,
+                        Reads::First(n) => (1u8 << n) - 1,
+                    };
+                    for (k, a) in ins.args.iter().enumerate() {
+                        if ring && matches!(goal, Goal::Contents) && matches!(k, 1 | 2) { continue; }
+                        for &at in &a.index { now[at / 64] |= 1 << (at % 64); }
+                        if k < ins.dsts { continue; }
+                        read(a.place);
+                        let Place::Cells { base, .. } = a.place else { continue };
+                        for p in comps(positions) {
+                            let at = base + a.swz[p] as usize;
+                            now[at / 64] |= 1 << (at % 64);
+                        }
+                    }
+                }
+                let kept = &mut live[b * words..(b + 1) * words];
+                if *kept != now[..] {
+                    kept.copy_from_slice(&now);
+                    changed = true;
+                }
+            }
+        }
+        hit
+    }
+}
+
+/// What is known about a cell while register numbers are looked for.
+#[derive(Clone, Copy, PartialEq)]
+enum Val {
+    Is(u32),
+    /// Block number in this entry of the table.
+    Block(u8),
+    /// Element of t65 that holds this register, and one of the four of this table entry.
+    Reg(u8),
+    Group(u8),
+    /// Unknown, but not made from the table.
+    Any,
+    /// Unknown and perhaps made from the table, whose block numbers change with every draw.
+    Table,
+}
+
+impl Val {
+    fn tabled(self) -> bool {
+        !matches!(self, Val::Is(_) | Val::Any)
+    }
+
+    fn join(self, other: Val) -> Val {
+        if self == other { self } else if self.tabled() || other.tabled() { Val::Table } else { Val::Any }
+    }
+}
+
+fn value(a: &Arg, pos: usize, state: &[Val], row: Rows) -> Val {
+    let at = a.swz[pos] as usize;
+    let v = match a.place {
+        Place::Cells { base, .. } => state[base + at],
+        Place::Imm(v) => Val::Is(v[at]),
+        Place::Cb(slot, Some(r)) => row(slot, r).map_or(Val::Any, |v| Val::Is(v[at])),
+        _ => Val::Any,
+    };
+    if a.index.iter().any(|&c| state[c].tabled()) { return Val::Table; }
+    match v {
+        v if !a.modified => v,
+        v if v.tabled() => Val::Table,
+        _ => Val::Any,
+    }
+}
+
+/// Result of an instruction without memory access at one component.
+fn eval(ins: &Ins, pos: usize, state: &[Val], row: Rows) -> Val {
+    use Val::*;
+    let src = &ins.args[ins.dsts..];
+    let get = |a: &Arg, p: usize| value(a, p, state, row);
+    let truth = |t: bool| Some(Is(if t { !0 } else { 0 }));
+    let saturates = ins.tok >> 13 & 1 != 0;
+    let exact = if ins.reads != Reads::Same || ins.dsts != 1 || saturates { None } else {
+        let v: [Val; 4] = std::array::from_fn(|k| src.get(k).map_or(Any, |a| get(a, pos)));
+        match (ins.op, v) {
+            (OP_MOV, [a, ..]) => Some(a),
+            (0x37, [Is(c), a, b, _]) => Some(if c != 0 { a } else { b }), // movc
+            (0x37, [Any, a, b, _]) if a == b => Some(a),
+            (OP_BFI, [Is(w), Is(o), Is(a), Is(b)]) => {
+                let mask = ((1u32 << (w & 31)) - 1) << (o & 31);
+                Some(Is((a << (o & 31)) & mask | b & !mask))
+            }
+            // The block number times four, and the low bits of the register number.
+            (OP_BFI, [Is(w), Is(o), Block(e), low]) if w & 31 == 30 && o & 31 == 2 => match low {
+                Is(k) => Some(Reg(e * 4 + (k & 3) as u8)),
+                Any => Some(Group(e)),
+                _ => None,
+            },
+            (OP_ISHL, [Block(e), Is(s), ..]) if s & 31 == 2 => Some(Reg(e * 4)),
+            (OP_IADD | OP_OR, [Reg(n), Is(k), ..] | [Is(k), Reg(n), ..]) if n & 3 == 0 && k < 4 => {
+                Some(Reg(n + k as u8))
+            }
+            (OP_IMAD | 0x52, [Block(e), Is(4), Is(k), _] | [Is(4), Block(e), Is(k), _]) if k < 4 => {
+                Some(Reg(e * 4 + k as u8))
+            }
+            (OP_IADD, [Is(a), Is(b), ..]) => Some(Is(a.wrapping_add(b))),
+            (OP_IMAD | 0x52, [Is(a), Is(b), Is(c), _]) => Some(Is(a.wrapping_mul(b).wrapping_add(c))),
+            (OP_AND, [Is(a), Is(b), ..]) => Some(Is(a & b)),
+            (OP_OR, [Is(a), Is(b), ..]) => Some(Is(a | b)),
+            (OP_NOT, [Is(a), ..]) => Some(Is(!a)),
+            (OP_ISHL, [Is(a), Is(s), ..]) => Some(Is(a << (s & 31))),
+            (0x2A, [Is(a), Is(s), ..]) => Some(Is((a as i32 >> (s & 31)) as u32)), // ishr
+            (0x55, [Is(a), Is(s), ..]) => Some(Is(a >> (s & 31))), // ushr
+            // ubfe, ibfe
+            (0x8A | 0x8B, [Is(w), Is(o), Is(a), _]) => {
+                let (w, o) = (w & 31, o & 31);
+                let (up, down) = if w + o < 32 { (32 - w - o, 32 - w) } else { (0, o) };
+                Some(Is(match (w, ins.op) {
+                    (0, _) => 0,
+                    (_, 0x8A) => (a << up) >> down,
+                    _ => ((a << up) as i32 >> down) as u32,
+                }))
+            }
+            (OP_IEQ, [Is(a), Is(b), ..]) => truth(a == b),
+            (OP_INE, [Is(a), Is(b), ..]) => truth(a != b),
+            (0x21, [Is(a), Is(b), ..]) => truth(a as i32 >= b as i32), // ige
+            (0x22, [Is(a), Is(b), ..]) => truth((a as i32) < b as i32), // ilt
+            (OP_ULT, [Is(a), Is(b), ..]) => truth(a < b),
+            (0x50, [Is(a), Is(b), ..]) => truth(a >= b), // uge
+            _ => None,
+        }
+    };
+    exact.unwrap_or_else(|| {
+        let tabled = src.iter().any(|a| match ins.reads {
+            Reads::Same => get(a, pos).tabled(),
+            Reads::First(n) => (0..n as usize).any(|p| get(a, p).tabled()),
+        });
+        if tabled { Table } else { Any }
+    })
+}
+
+/// The part of a shader that computes numbers of guest constant registers.
+struct Numbers {
+    code: Code,
+    /// Instructions of that part.
+    need: Vec<bool>,
+}
+
+impl Numbers {
+    /// Runs the code on the constant buffers as long as every condition is known. From there on all
+    /// ways are followed at once, and a cell keeps a value only if all of them agree on it.
+    fn registers(&self, row: Rows) -> Option<[u128; 2]> {
+        let code = &self.code;
+        let blocks = code.succ.len();
+        let mut regs = [0u128; 2];
+        let mut state = vec![Val::Any; code.cells];
+        let (mut b, mut steps) = (0usize, 0u32);
+        loop {
+            if b == blocks { return Some(regs); }
+            steps += 1;
+            if steps > 1 << 16 { return None; }
+            for i in self.needed(b) { self.step(i, &mut state, row, Some(&mut regs))?; }
+            b = if code.succ[b].len() < 2 {
+                code.succ[b][0]
+            } else if !self.need[code.start[b + 1] - 1] {
+                // Nothing before the ways meet again matters.
+                code.meet[b]
+            } else {
+                match self.choose(b, &state, row)? {
+                    Some(next) => next,
+                    None => break,
+                }
+            };
+        }
+
+        let mut at: Vec<Option<Vec<Val>>> = vec![None; blocks];
+        let mut todo = Vec::new();
+        loop {
+            for &s in code.succ[b].iter().filter(|&&s| s < blocks) {
+                let mut changed = false;
+                if let Some(old) = &mut at[s] {
+                    for (o, n) in old.iter_mut().zip(&state) {
+                        let v = o.join(*n);
+                        changed |= v != *o;
+                        *o = v;
+                    }
+                } else {
+                    at[s] = Some(state.clone());
+                    changed = true;
+                }
+                if changed && !todo.contains(&s) { todo.push(s); }
+            }
+            let Some(next) = todo.pop() else { break };
+            b = next;
+            state.clone_from(at[b].as_ref()?);
+            for i in self.needed(b) { self.step(i, &mut state, row, None)?; }
+        }
+        for (b, state) in at.into_iter().enumerate() {
+            let Some(mut state) = state else { continue };
+            for i in self.needed(b) { self.step(i, &mut state, row, Some(&mut regs))?; }
+            if code.succ[b].len() > 1 && self.need[code.start[b + 1] - 1] { self.choose(b, &state, row)?; }
+        }
+        Some(regs)
+    }
+
+    fn needed(&self, b: usize) -> impl Iterator<Item = usize> + '_ {
+        (self.code.start[b]..self.code.start[b + 1]).filter(move |&i| self.need[i])
+    }
+
+    /// Block after `b` if its condition is known. `None` if it depends on the table.
+    fn choose(&self, b: usize, state: &[Val], row: Rows) -> Option<Option<usize>> {
+        let i = self.code.start[b + 1] - 1;
+        let (ins, next) = (&self.code.ins[i], &self.code.next[i]);
+        let to = match value(&ins.args[0], 0, state, row) {
+            Val::Is(x) if ins.op == OP_SWITCH => {
+                let hit = next.iter().find(|&&t| self.code.ins.get(t).is_some_and(|c| {
+                    c.op == OP_CASE && matches!(c.args[0].place, Place::Imm(v) if v[0] == x)
+                }));
+                *hit.or(next.last())?
+            }
+            Val::Is(x) => next[usize::from((x != 0) != (ins.tok >> 18 & 1 != 0))],
+            Val::Any => return Some(None),
+            _ => return None,
+        };
+        Some(Some(self.code.block[to]))
+    }
+
+    /// Runs one instruction. `None` if `regs` misses a register that it loads.
+    fn step(&self, i: usize, state: &mut [Val], row: Rows, regs: Option<&mut [u128; 2]>) -> Option<()> {
+        let ins = &self.code.ins[i];
+        let (ring, table) = (ins.loads_ring(), ins.loads_table());
+        if let Some(regs) = regs.filter(|_| ring) {
+            let last = comps(ins.args[0].mask).map(|c| ins.args[3].swz[c]).max()?;
+            // A load past the 16 bytes of the register would read another one.
+            match value(&ins.args[2], 0, state, row) {
+                Val::Is(at) if at % 4 == 0 && at <= 12 - 4 * last as u32 => {}
+                _ => return None,
+            }
+            let (first, bits) = match value(&ins.args[1], 0, state, row) {
+                Val::Reg(n) => (n, 1u128),
+                Val::Group(e) => (e * 4, 15),
+                _ => return None,
+            };
+            regs[first as usize / 128] |= bits << (first % 128);
+        }
+        let mut out = [(0usize, false, Val::Any); 8];
+        let mut n = 0;
+        for d in &ins.args[..ins.dsts] {
+            let Place::Cells { base, weak } = d.place else { continue };
+            for c in comps(d.mask) {
+                let v = match (ring, table) {
+                    (true, _) => Val::Any,
+                    (_, true) => self.entry(ins, c, state, row),
+                    _ => eval(ins, c, state, row),
+                };
+                out[n] = (base + c, weak, v);
+                n += 1;
+            }
+        }
+        for &(at, weak, v) in &out[..n] {
+            state[at] = if weak { state[at].join(v) } else { v };
+        }
+        Some(())
+    }
+
+    /// Component `c` of a load from the table. Its entries have one component.
+    fn entry(&self, ins: &Ins, c: usize, state: &[Val], row: Rows) -> Val {
+        let mip = self.code.table_1d == Some(true) && value(&ins.args[1], 3, state, row) != Val::Is(0);
+        match value(&ins.args[1], 0, state, row) {
+            Val::Is(e) if e < 64 && !mip && ins.args[2].swz[c] == 0 => Val::Block(e as u8),
+            _ => Val::Table,
+        }
+    }
+}
+
+/// The code of a shader with its version and length in front.
+fn program(blob: &[u8]) -> Option<Vec<u32>> {
+    if blob.get(..4)? != b"DXBC" { return None; }
+    let chunks = rd32(blob, 28)? as usize;
+    if chunks > 64 { return None; }
+    let mut found = None;
+    for i in 0..chunks {
+        let at = rd32(blob, 32 + i * 4)? as usize;
+        let tag = blob.get(at..at + 4)?;
+        if tag != b"SHDR" && tag != b"SHEX" { continue; }
+        let size = rd32(blob, at + 4)? as usize;
+        if found.replace(blob.get(at + 8..at + 8 + size)?).is_some() { return None; }
+    }
+    let pay = found?;
+    let dwords = rd32(pay, 4)? as usize;
+    if dwords > pay.len() / 4 { return None; }
+    (0..dwords).map(|t| rd32(pay, t * 4)).collect()
+}
+
+/// The instruction or declaration at `at`.
+fn instruction(toks: &[u32], at: usize) -> Option<&[u32]> {
+    let tok = *toks.get(at)?;
+    let len = if tok & 0x7FF == OP_CUSTOMDATA { *toks.get(at + 1)? } else { (tok >> 24) & 0x7F };
+    toks.get(at..at + len as usize).filter(|i| !i.is_empty())
+}
+
+/// A bit for each view (u#) that a shader declares. `None` if the code can't be read.
+#[allow(dead_code)] // no caller yet
+pub(super) fn declared_views(blob: &[u8]) -> Option<u64> {
+    let toks = program(blob)?;
+    let (mut at, mut views) = (2, 0u64);
+    while at < toks.len() {
+        let ins = instruction(&toks, at)?;
+        at += ins.len();
+        // dcl_uav_typed, _raw, _structured
+        if matches!(ins[0] & 0x7FF, 0x9C..=0x9E) { views |= 1u64.checked_shl(*ins.get(2)?)?; }
+    }
+    Some(views)
+}
+
+/// Follows everything that a vertex shader writes through its views back to the inputs that can
+/// change a written value, its address, or whether it is written. `None` if the code isn't
+/// understood, or if it uses a view for more than exports and a note (see `Code::notes_once`).
+#[allow(dead_code)] // no caller yet
+pub(super) fn export_inputs(blob: &[u8]) -> Option<ExportInputs> {
+    let mut code = Code::parse(blob)?;
+    let taken = |code: &Code, hit: &[bool], f: &dyn Fn(&Ins) -> bool| {
+        code.ins.iter().zip(hit).any(|(x, &h)| h && f(x))
+    };
+    if !code.notes_once() { return None; }
+    let results = code.slice(Goal::Results, |_| ());
+    let noted = taken(&code, &results, &|x| x.op == OP_CMP_EXCH);
+
+    let mut out = ExportInputs { noted, ..Default::default() };
+    let mut inputs = 0u32;
+    let hit = code.slice(Goal::Exports, |p| match p {
+        Place::Input(r) => inputs |= r.map_or(code.inputs | code.ids, |r| 1 << r),
+        Place::Cb(slot, row) => {
+            out.cbs |= 1 << slot;
+            match row {
+                Some(r) if r < 128 => out.cb_rows[slot as usize] |= 1 << r,
+                _ => out.cb_rest |= 1 << slot,
+            }
+        }
+        Place::Srv(slot) if !matches!(slot, TABLE_SLOT | RING_SLOT) => out.srvs |= 1 << slot,
+        Place::Sampler(_) => out.unknown = true,
+        _ => {}
+    });
+    out.unknown |= inputs & !code.ids != 0;
+
+    let (table, ring) = (Place::Srv(TABLE_SLOT), Place::Srv(RING_SLOT));
+    if !taken(&code, &hit, &|x| x.has(table) || x.has(ring)) { return Some(out); }
+    // The block numbers may only be used to find registers: they differ from draw to draw.
+    let contents = code.slice(Goal::Contents, |_| ());
+    let usual = code.table_1d.is_some()
+        && !taken(&code, &hit, &|x| x.has(table) && !x.loads_table() || x.has(ring) && !x.loads_ring())
+        && !taken(&code, &contents, &|x| x.has(table));
+    if !usual {
+        out.unknown = true;
+        return Some(out);
+    }
+
+    let loads: Vec<bool> = code.ins.iter().zip(&hit).map(|(x, &h)| h && x.loads_ring()).collect();
+    let need = code.slice(Goal::Numbers(&loads), |_| ());
+    for (x, _) in code.ins.iter_mut().zip(&need).filter(|(x, &n)| !n && x.op != OP_CASE) { x.args = Vec::new(); }
+    let numbers = Numbers { code, need };
+    match numbers.registers(&|_, _| None) {
+        Some(regs) => out.regs = regs,
+        None => out.numbers = Some(Box::new(numbers)),
+    }
+    Some(out)
+}
+
 /// Pure-HLSL polyfill for Xbox One `d3dcompiler_47` built-in intrinsics (`__XB_*`).
 /// Prepended ahead of `#line 1` when guest HLSL references Xbox intrinsics or
 /// includes a header that uses them.
@@ -923,5 +1897,355 @@ mod tests {
         assert!(imad_seen);
         assert_eq!(bfi_count, 2); // pack_f32_to_u8 + pack_f32_to_f16
         assert_eq!(f32tof16_count, 2);
+    }
+
+    fn ins(op: u32, ops: &[&[u32]]) -> Vec<u32> {
+        let mut v = Vec::new();
+        emit(&mut v, op, ops);
+        v
+    }
+
+    /// `if_nz`, `breakc_nz`, `retc_nz`
+    fn nz(op: u32, src: &[u32]) -> Vec<u32> {
+        let mut v = ins(op, &[src]);
+        v[0] |= 1 << 18;
+        v
+    }
+
+    const fn imm(v: u32) -> [u32; 2] { [0x4001, v] }
+    /// v# by component, o0 as a whole, component of a constant buffer.
+    const fn input(reg: u32, lane: u32) -> [u32; 2] { [0x0010_100A | lane << 4, reg] }
+    const OUTPUT: [u32; 2] = [0x0010_20F2, 0];
+    const fn cb(slot: u32, row: u32, lane: u32) -> [u32; 3] { [0x0020_800A | lane << 4, slot, row] }
+    const T64: [u32; 2] = [0x0010_7E46, 64];
+    const T65: [u32; 2] = [0x0010_7E46, 65];
+
+    fn mov(dst: &[u32], src: &[u32]) -> Vec<u32> { ins(OP_MOV, &[dst, src]) }
+    fn store(address: &[u32], value: &[u32]) -> Vec<u32> { ins(0xA4, &[&[0x0011_E0F2, 60], address, value]) }
+
+    /// Loads the guest register `c` into all of the temp `to`, over r7.x.
+    fn load(c: u32, to: u32) -> Vec<u32> {
+        [
+            ins(OP_LD, &[&temp_dst(7, 1), &[0x4002, c / 4, 0, 0, 0], &T64]),
+            ins(OP_BFI, &[&temp_dst(7, 1), &imm(30), &imm(2), &temp_src_sel(7, 0), &imm(c % 4)]),
+            ins(OP_LD_STRUCTURED, &[&temp_dst(to, 15), &temp_src_sel(7, 0), &imm(0), &T65]),
+        ].concat()
+    }
+
+    /// Vertex data in v0, the vertex number in v1.x, temps r0 to r7.
+    fn export_vs(body: &[Vec<u32>]) -> Vec<u8> {
+        let mut w = vec![
+            0x0001_0050, 0,
+            0x0400_1058, 0x0010_7000, 64, 0x4444, // dcl_resource_texture1d t64
+            0x0400_00A2, 0x0010_7000, 65, 16,     // dcl_resource_structured t65, 16
+            0x0400_089C, 0x0011_E000, 60, 0x4444, // dcl_uav_typed_buffer u60
+            0x0400_009E, 0x0011_E000, 61, 16,     // dcl_uav_structured u61, 16
+            0x0300_005F, 0x0010_10F2, 0,          // dcl_input v0.xyzw
+            0x0400_0060, 0x0010_1012, 1, 6,       // dcl_input_sgv v1.x, vertex_id
+            0x0200_0068, 8,                       // dcl_temps 8
+        ];
+        w.extend(body.concat());
+        w.extend(ins(OP_RET, &[]));
+        w[1] = w.len() as u32;
+        build_dxbc(&[(b"SHEX", &words_to_bytes(&w))])
+    }
+
+    fn regs(list: &[u32]) -> [u128; 2] {
+        let mut out = [0; 2];
+        for &c in list { out[c as usize / 128] |= 1u128 << (c % 128); }
+        out
+    }
+
+    /// Registers of a shader that names them all in its code.
+    fn export_regs(body: &[Vec<u32>]) -> [u128; 2] {
+        let e = export_inputs(&export_vs(body)).expect("must be followed");
+        assert!(!e.unknown && e.numbers.is_none());
+        e.regs
+    }
+
+    #[test]
+    fn export_slice_leaves_out_what_only_the_position_uses() {
+        let r0 = temp_src_vec(0, 0xE4);
+        let body = |value: &[u32]| vec![
+            load(200, 0),
+            ins(0x00, &[&temp_dst(0, 15), &r0, &input(0, 0)]), // add
+            ins(OP_MUL, &[&temp_dst(0, 15), &r0, &cb(1, 5, 0)]),
+            mov(&OUTPUT, &r0),
+            load(9, 1),
+            ins(OP_IADD, &[&temp_dst(2, 1), &input(1, 0), &cb(1, 42, 0)]),
+            store(&temp_src_sel(2, 0), value),
+        ];
+        let e = export_inputs(&export_vs(&body(&temp_src_sel(1, 0)))).unwrap();
+        assert_eq!((e.regs, e.unknown, e.srvs), (regs(&[9]), false, 0));
+        assert_eq!((e.cbs, e.cb_rows[1], e.cb_rest), (1 << 1, 1 << 42, 0));
+        // The position itself, which has vertex data in it
+        let e = export_inputs(&export_vs(&body(&r0))).unwrap();
+        assert_eq!((e.regs, e.unknown), (regs(&[200]), true));
+        assert_eq!(e.cb_rows[1], 1 << 42 | 1 << 5);
+        // A constant that both use
+        assert_eq!(export_regs(&[load(5, 0), mov(&OUTPUT, &r0), store(&imm(0), &r0)]), regs(&[5]));
+    }
+
+    #[test]
+    fn export_slice_keeps_conditions() {
+        let c = temp_src_sel(0, 0);
+        let write = || store(&imm(0), &imm(1));
+        assert_eq!(export_regs(&[load(3, 0), nz(OP_IF, &c), write(), ins(OP_ENDIF, &[])]), regs(&[3]));
+        assert_eq!(export_regs(&[load(3, 0), nz(OP_IF, &c), ins(OP_ELSE, &[]), write(), ins(OP_ENDIF, &[])]), regs(&[3]));
+        // An early end
+        assert_eq!(export_regs(&[load(3, 0), nz(OP_RETC, &c), write()]), regs(&[3]));
+        assert_eq!(
+            export_regs(&[load(3, 0), nz(OP_IF, &c), ins(OP_RET, &[]), ins(OP_ENDIF, &[]), write()]),
+            regs(&[3])
+        );
+        let switch = |inside: bool| {
+            let (a, b) = if inside { (write(), Vec::new()) } else { (mov(&OUTPUT, &imm(0)), write()) };
+            export_regs(&[
+                load(3, 0), ins(OP_SWITCH, &[&c]),
+                ins(OP_CASE, &[&imm(1)]), a, ins(OP_BREAK, &[]),
+                ins(OP_DEFAULT, &[]), ins(OP_BREAK, &[]),
+                ins(OP_ENDSWITCH, &[]), b,
+            ])
+        };
+        assert_eq!(switch(true), regs(&[3]));
+        // Conditions without an export
+        assert_eq!(switch(false), regs(&[]));
+        assert_eq!(
+            export_regs(&[load(3, 0), nz(OP_IF, &c), mov(&OUTPUT, &imm(0)), ins(OP_ENDIF, &[]), write()]),
+            regs(&[])
+        );
+    }
+
+    #[test]
+    fn export_slice_doesnt_join_a_temp_used_twice() {
+        let r0 = temp_src_vec(0, 0xE4);
+        assert_eq!(
+            export_regs(&[load(7, 0), mov(&OUTPUT, &r0), load(8, 0), store(&imm(0), &r0)]),
+            regs(&[8])
+        );
+        // By component
+        let mix = |lane| export_regs(&[
+            load(7, 0), load(8, 1), mov(&temp_dst(0, 2), &temp_src_sel(1, 1)),
+            mov(&OUTPUT, &r0), store(&imm(0), &temp_src_sel(0, lane)),
+        ]);
+        assert_eq!((mix(0), mix(1)), (regs(&[7]), regs(&[8])));
+        // A write on one way only keeps the old value and brings in the condition.
+        assert_eq!(
+            export_regs(&[
+                load(7, 0), load(8, 1), load(9, 2), nz(OP_IF, &temp_src_sel(1, 0)),
+                mov(&temp_dst(0, 1), &temp_src_sel(2, 0)), ins(OP_ENDIF, &[]), store(&imm(0), &temp_src_sel(0, 0)),
+            ]),
+            regs(&[7, 8, 9])
+        );
+    }
+
+    #[test]
+    fn export_slice_follows_loops() {
+        let all = |r: u32| temp_src_vec(r, 0xE4);
+        let head = |count: &[u32]| [
+            ins(OP_LOOP, &[]),
+            ins(0x21, &[&temp_dst(5, 1), &temp_src_sel(2, 0), count]), // ige
+            nz(OP_BREAKC, &temp_src_sel(5, 0)),
+            ins(OP_IADD, &[&temp_dst(2, 1), &temp_src_sel(2, 0), &imm(1)]),
+        ].concat();
+        // r0 and r6 grow in the loop, r6 is the position.
+        assert_eq!(
+            export_regs(&[
+                load(4, 1), load(20, 3), load(21, 4),
+                mov(&temp_dst(2, 1), &imm(0)), mov(&temp_dst(0, 15), &imm(0)), mov(&temp_dst(6, 15), &imm(0)),
+                head(&temp_src_sel(1, 0)),
+                ins(0x00, &[&temp_dst(0, 15), &all(0), &all(4)]),
+                ins(0x00, &[&temp_dst(6, 15), &all(6), &all(3)]),
+                ins(OP_ENDLOOP, &[]), store(&imm(0), &all(0)), mov(&OUTPUT, &all(6)),
+            ]),
+            regs(&[4, 21])
+        );
+        // c20 needs two rounds to get to r0.
+        assert_eq!(
+            export_regs(&[
+                load(4, 1), load(20, 3), load(21, 4),
+                mov(&temp_dst(2, 1), &imm(0)), mov(&temp_dst(0, 15), &imm(0)),
+                head(&temp_src_sel(1, 0)),
+                mov(&temp_dst(0, 15), &all(4)), mov(&temp_dst(4, 15), &all(3)),
+                ins(OP_ENDLOOP, &[]), store(&imm(0), &all(0)),
+            ]),
+            regs(&[4, 20, 21])
+        );
+    }
+
+    #[test]
+    fn export_slice_finds_computed_register_numbers() {
+        // for (n = cb2[0].x & 255, c = cb2[0].x >> 8 & 255; n != 0; n--, c++) sum += c[c];
+        let e = export_inputs(&export_vs(&[
+            load(200, 0), mov(&OUTPUT, &temp_src_vec(0, 0xE4)),
+            ins(OP_AND, &[&temp_dst(1, 1), &cb(2, 0, 0), &imm(255)]),
+            ins(0x8A, &[&temp_dst(1, 2), &imm(8), &imm(8), &cb(2, 0, 0)]), // ubfe
+            mov(&temp_dst(4, 15), &imm(0)), mov(&temp_dst(6, 15), &imm(0)), mov(&temp_dst(2, 1), &imm(0)),
+            ins(OP_LOOP, &[]),
+            ins(OP_IEQ, &[&temp_dst(5, 1), &temp_src_sel(2, 0), &temp_src_sel(1, 0)]),
+            nz(OP_BREAKC, &temp_src_sel(5, 0)),
+            ins(0x55, &[&temp_dst(4, 1), &temp_src_sel(1, 1), &imm(2)]), // ushr
+            ins(OP_LD, &[&temp_dst(4, 1), &temp_src_vec(4, 0xE4), &T64]),
+            ins(OP_BFI, &[&temp_dst(4, 1), &imm(30), &imm(2), &temp_src_sel(4, 0), &temp_src_sel(1, 1)]),
+            ins(OP_LD_STRUCTURED, &[&temp_dst(3, 15), &temp_src_sel(4, 0), &imm(0), &T65]),
+            ins(0x00, &[&temp_dst(6, 15), &temp_src_vec(6, 0xE4), &temp_src_vec(3, 0xE4)]),
+            ins(OP_IADD, &[&temp_dst(1, 2), &temp_src_sel(1, 1), &imm(1)]),
+            ins(OP_IADD, &[&temp_dst(2, 1), &temp_src_sel(2, 0), &imm(1)]),
+            ins(OP_ENDLOOP, &[]),
+            load(9, 0),
+            ins(0x00, &[&temp_dst(6, 15), &temp_src_vec(6, 0xE4), &temp_src_vec(0, 0xE4)]),
+            store(&imm(0), &temp_src_vec(6, 0xE4)),
+        ])).unwrap();
+        assert_eq!((e.cbs, e.cb_rows[2]), (1 << 2, 1));
+        let with = |x: u32| e.registers(&move |slot, row| ((slot, row) == (2, 0)).then_some([x, 0, 0, 0]));
+        assert_eq!(with(20 << 8 | 3), Some(regs(&[9, 20, 21, 22])));
+        assert_eq!(with(127 << 8 | 2), Some(regs(&[9, 127, 128])));
+        assert_eq!(with(20 << 8), Some(regs(&[9])));
+        // Past the table
+        assert_eq!(with(254 << 8 | 4), None);
+        assert_eq!(e.registers(&|_, _| None), None);
+    }
+
+    #[test]
+    fn export_slice_gives_up_on_other_uses_of_the_table() {
+        let entry = || ins(OP_LD, &[&temp_dst(7, 1), &[0x4002, 2, 0, 0, 0], &T64]);
+        let number = |low: &[u32]| [
+            entry(),
+            ins(OP_BFI, &[&temp_dst(7, 1), &imm(30), &imm(2), &temp_src_sel(7, 0), low]),
+            ins(OP_LD_STRUCTURED, &[&temp_dst(0, 15), &temp_src_sel(7, 0), &imm(0), &T65]),
+            store(&imm(0), &temp_src_sel(0, 0)),
+        ].concat();
+        // One of four registers
+        assert_eq!(export_regs(&[number(&input(1, 0))]), regs(&[8, 9, 10, 11]));
+        let lost = |body: &[Vec<u32>]| {
+            let e = export_inputs(&export_vs(body)).unwrap();
+            assert!(e.unknown || e.registers(&|_, _| Some([0; 4])).is_none());
+        };
+        // The block number itself is exported, or picks the register.
+        lost(&[entry(), store(&imm(0), &temp_src_sel(7, 0))]);
+        lost(&[number(&temp_src_sel(7, 0))]);
+        // An element that isn't made from the table, and a table entry that isn't known
+        lost(&[
+            ins(OP_LD_STRUCTURED, &[&temp_dst(0, 15), &input(1, 0), &imm(0), &T65]),
+            store(&imm(0), &temp_src_sel(0, 0)),
+        ]);
+        lost(&[
+            mov(&temp_dst(7, 14), &imm(0)), mov(&temp_dst(7, 1), &input(1, 0)),
+            ins(OP_LD, &[&temp_dst(7, 1), &temp_src_vec(7, 0xE4), &T64]),
+            ins(OP_ISHL, &[&temp_dst(7, 1), &temp_src_sel(7, 0), &imm(2)]),
+            ins(OP_LD_STRUCTURED, &[&temp_dst(0, 15), &temp_src_sel(7, 0), &imm(0), &T65]),
+            store(&imm(0), &temp_src_sel(0, 0)),
+        ]);
+    }
+
+    const NOTE: [u32; 2] = [0x0011_E000, 61];
+
+    /// imm_atomic_cmp_exch r0.x, u61, l(0, 0, 0, 0), l(`compare`), l(`value`)
+    fn exchange(compare: u32, value: u32) -> Vec<u32> {
+        ins(OP_CMP_EXCH, &[&temp_dst(0, 1), &NOTE, &[0x4002, 0, 0, 0, 0], &imm(compare), &imm(value)])
+    }
+
+    /// store_structured u61.xy, l(0), l(`at`), c1[2]
+    fn details(at: u32) -> Vec<u32> {
+        ins(OP_STORE_STRUCTURED, &[&[0x0011_E032, 61], &imm(0), &imm(at), &[0x0020_8E46, 1, 2]])
+    }
+
+    #[test]
+    fn a_note_in_another_view_is_taken_only_once() {
+        let r0 = temp_src_sel(0, 0);
+        let if_z = || ins(OP_IF, &[&r0]);
+        let end = || ins(OP_ENDIF, &[]);
+        let write = || store(&imm(0), &imm(1));
+        let good = |body: &[Vec<u32>]| export_inputs(&export_vs(body)).is_some();
+        // In the default case of a switch over c3
+        let e = export_inputs(&export_vs(&[
+            load(3, 1), ins(OP_SWITCH, &[&temp_src_sel(1, 0)]),
+            ins(OP_CASE, &[&imm(1)]), ins(OP_BREAK, &[]),
+            ins(OP_DEFAULT, &[]), exchange(0, 7), if_z(), details(4), end(), ins(OP_BREAK, &[]),
+            ins(OP_ENDSWITCH, &[]), write(),
+        ])).expect("must be followed");
+        // What the note says belongs to the inputs too.
+        assert_eq!((e.regs, e.cbs, e.cb_rows[1], e.noted), (regs(&[3]), 1 << 1, 1 << 2, false));
+        assert!(good(&[exchange(0, 7), if_z(), details(8), ins(OP_ELSE, &[]), end(), write()]));
+
+        // It could be taken again, or only if it was taken before.
+        assert!(!good(&[exchange(0, 0), if_z(), details(4), end(), write()]));
+        assert!(!good(&[exchange(1, 7), if_z(), details(4), end(), write()]));
+        // Every run stores the details, or the others do.
+        assert!(!good(&[exchange(0, 7), if_z(), end(), details(4), write()]));
+        assert!(!good(&[details(4), exchange(0, 7), if_z(), end(), write()]));
+        assert!(!good(&[exchange(0, 7), nz(OP_IF, &r0), details(4), end(), write()]));
+        assert!(!good(&[exchange(0, 7), if_z(), ins(OP_ELSE, &[]), details(4), end(), write()]));
+        assert!(!good(&[exchange(0, 7), mov(&temp_dst(0, 1), &imm(0)), if_z(), details(4), end(), write()]));
+        assert!(!good(&[exchange(0, 7), ins(OP_IF, &[&temp_src_sel(0, 1)]), details(4), end(), write()]));
+        // They reach the exchanged dword, or another element.
+        assert!(!good(&[exchange(0, 7), if_z(), details(0), end(), write()]));
+        assert!(!good(&[exchange(0, 7), if_z(), details(12), end(), write()]));
+    }
+
+    #[test]
+    fn tells_whether_a_note_can_change_the_exports() {
+        let (r0, r2) = (temp_src_sel(0, 0), temp_src_sel(2, 0));
+        let if_z = || ins(OP_IF, &[&r0]);
+        let end = || ins(OP_ENDIF, &[]);
+        let set = |v: u32| mov(&temp_dst(2, 1), &imm(v));
+        let noted = |body: &[Vec<u32>]| export_inputs(&export_vs(body)).expect("must be followed").noted;
+        assert!(!noted(&[store(&imm(0), &imm(1))]));
+        // The first vertex exports something else, or the exchanged value itself is exported.
+        assert!(noted(&[exchange(0, 7), if_z(), details(4), store(&imm(0), &imm(1)), end()]));
+        assert!(noted(&[exchange(0, 7), if_z(), details(4), end(), store(&imm(0), &r0)]));
+        // The value of the first vertex is lost, unless no case of a later switch replaces it.
+        let switch = |last: Vec<u32>| {
+            let body = [
+                load(3, 1), set(4), exchange(0, 7), if_z(), details(4), set(5), end(),
+                ins(OP_SWITCH, &[&temp_src_sel(1, 0)]),
+                ins(OP_CASE, &[&imm(1)]), set(6), ins(OP_BREAK, &[]), last,
+                ins(OP_ENDSWITCH, &[]), store(&imm(0), &r2),
+            ];
+            let e = export_inputs(&export_vs(&body)).unwrap();
+            assert_eq!((e.regs, e.unknown), (regs(&[3]), false));
+            e.noted
+        };
+        assert!(switch(Vec::new()));
+        assert!(!switch([ins(OP_DEFAULT, &[]), set(7), ins(OP_BREAK, &[])].concat()));
+    }
+
+    #[test]
+    fn export_slice_refuses_views_whose_content_matters() {
+        let write = || store(&imm(0), &imm(1));
+        let good = |i: Vec<u32>| export_inputs(&export_vs(&[i, write()])).is_some();
+        assert!(good(mov(&temp_dst(0, 1), &imm(0))));
+        // imm_atomic_alloc, atomic_iadd, a load from an export view, a store to a third view
+        assert!(!good(ins(0xB2, &[&temp_dst(0, 1), &NOTE])));
+        assert!(!good(ins(0xAD, &[&[0x0011_E000, 60], &imm(0), &imm(1)])));
+        assert!(!good(ins(0xA3, &[&temp_dst(0, 15), &imm(0), &[0x0011_EE46, 60]])));
+        assert!(!good(ins(0xA4, &[&[0x0011_E0F2, 1], &imm(0), &imm(1)])));
+    }
+
+    #[test]
+    fn finds_the_views_that_a_shader_declares() {
+        assert_eq!(declared_views(&export_vs(&[])), Some(1 << 60 | 1 << 61));
+        assert_eq!(declared_views(&build_dxbc(&[(b"SHEX", &words_to_bytes(&[0x50, 3, 0x0100_003E]))])), Some(0));
+        // No code, an instruction without a length, and one that is cut off
+        assert_eq!(declared_views(&build_dxbc(&[])), None);
+        assert_eq!(declared_views(&build_dxbc(&[(b"SHEX", &words_to_bytes(&[0x50, 3, 0x3E]))])), None);
+        assert_eq!(declared_views(&build_dxbc(&[(b"SHEX", &words_to_bytes(&[0x50, 3, 0x0400_009C]))])), None);
+    }
+
+    #[test]
+    fn export_slice_refuses_unknown_code() {
+        let write = || store(&imm(0), &imm(1));
+        assert!(export_inputs(&export_vs(&[write()])).is_some());
+        // An unknown instruction, a call, a temp that isn't declared, a view with a computed slot
+        assert!(export_inputs(&export_vs(&[write(), ins(0xD1, &[&temp_dst(0, 1), &imm(0)])])).is_none());
+        assert!(export_inputs(&export_vs(&[write(), ins(0x04, &[&[0x0010_A000, 0]])])).is_none());
+        assert!(export_inputs(&export_vs(&[write(), mov(&temp_dst(8, 1), &imm(0))])).is_none());
+        let computed = [0x0090_7E46, 0x0010_000A, 0];
+        assert!(export_inputs(&export_vs(&[ins(OP_LD, &[&temp_dst(0, 15), &imm(0), &computed]), write()])).is_none());
+        // Blocks that don't fit together, and a loop without an end
+        assert!(export_inputs(&export_vs(&[nz(OP_IF, &imm(1)), write()])).is_none());
+        assert!(export_inputs(&export_vs(&[write(), ins(OP_ENDLOOP, &[])])).is_none());
+        assert!(export_inputs(&export_vs(&[ins(OP_LOOP, &[]), write(), ins(OP_ENDLOOP, &[])])).is_none());
+        assert!(export_inputs(&export_vs(&[write()])[..60]).is_none());
     }
 }
