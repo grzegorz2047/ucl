@@ -1,11 +1,11 @@
 {
   "schema_version": 1,
   "repo": "grzegorz2047/ucl",
-  "generated_at": "2026-12-25T00:05:23Z",
+  "generated_at": "2026-12-25T00:08:36Z",
   "counts": {
     "total_open_scanned": 2,
-    "gate_passing_candidates": 1,
-    "needing_tests": 1,
+    "gate_passing_candidates": 2,
+    "needing_tests": 2,
     "ready_to_merge": 0,
     "llm_cached": 0,
     "llm_calls_this_run": 0
@@ -33,6 +33,30 @@
       "checked_by": [],
       "disagrees": false,
       "testing_hint": "Tier 1: clean merge + full cargo test suite + diff review [hle, tests; any GPU]",
+      "red_flags": [],
+      "triaged_by": "deterministic"
+    },
+    {
+      "number": 126,
+      "title": "priority: keep a wake that arrives while its thread is parking itself",
+      "url": "https://github.com/grzegorz2047/ucl/pull/126",
+      "author": "grzegorz2047",
+      "base": "main",
+      "head_sha": "d23c5a543cb8b7cb3db6e6a0fe7dad9effd965ac",
+      "updated_at": "2026-12-24T23:49:20Z",
+      "goal": false,
+      "gpu_targets": [],
+      "needs_nvidia": false,
+      "needs_amd": false,
+      "test_tier": 1,
+      "areas": [
+        "area:hle"
+      ],
+      "safe_checks": 0,
+      "not_yet_checks": 0,
+      "checked_by": [],
+      "disagrees": false,
+      "testing_hint": "Tier 1: clean merge + full cargo test suite + diff review [hle; any GPU]",
       "red_flags": [],
       "triaged_by": "deterministic"
     }
