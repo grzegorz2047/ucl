@@ -6570,6 +6570,7 @@ fn should_arm_watch(clean_hits: u32) -> bool {
 #[inline]
 fn guest_bytes_hash(bytes: &[u8]) -> u64 {
     const BYTE_PRIME: u64 = 0x0000_0100_0000_01B3;
+    const WORD_MUL: u64 = 0x9E37_79B9_7F4A_7C15;
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     if bytes.len() > 262_144 {
         for &b in bytes.iter().step_by(bytes.len() / 65_536) {
@@ -6577,11 +6578,31 @@ fn guest_bytes_hash(bytes: &[u8]) -> u64 {
         }
         return h;
     }
-    let mut words = bytes.chunks_exact(8);
+    // The product only carries upwards. Bring the high half back down for the next word.
+    let mix = |h: u64, w: u64| {
+        let x = (h ^ w).wrapping_mul(WORD_MUL);
+        x ^ (x >> 32)
+    };
+    let mut rest = bytes;
+    // Each word waits for the product of the one before it. Eight independent lanes keep the
+    // multiplier busy; joining them only pays off for longer data.
+    if bytes.len() >= 256 {
+        // Different seeds and a join in order: lanes that trade their words give another hash.
+        let mut lanes: [u64; 8] = std::array::from_fn(|i| h.wrapping_add((i as u64).wrapping_mul(WORD_MUL)));
+        let mut blocks = bytes.chunks_exact(64);
+        for block in &mut blocks {
+            for (lane, w) in lanes.iter_mut().zip(block.chunks_exact(8)) {
+                *lane = mix(*lane, u64::from_le_bytes(w.try_into().unwrap()));
+            }
+        }
+        for lane in lanes {
+            h = mix(h, lane);
+        }
+        rest = blocks.remainder();
+    }
+    let mut words = rest.chunks_exact(8);
     for w in &mut words {
-        h = (h ^ u64::from_le_bytes(w.try_into().unwrap())).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        // The product only carries upwards. Bring the high half back down for the next word.
-        h ^= h >> 32;
+        h = mix(h, u64::from_le_bytes(w.try_into().unwrap()));
     }
     for &b in words.remainder() {
         h = (h ^ b as u64).wrapping_mul(BYTE_PRIME);
@@ -16435,6 +16456,81 @@ mod tests {
         }
         assert_ne!(guest_bytes_hash(&bytes[..64]), guest_bytes_hash(&bytes[..63]));
         assert_ne!(guest_bytes_hash(&[0; 8]), guest_bytes_hash(&[0; 16]));
+    }
+
+    /// `n` words that all differ, with small values as in index and vertex data.
+    fn hash_test_words(n: usize) -> Vec<u8> {
+        (0..n as u64).flat_map(|i| (i + 1).to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn guest_bytes_hash_sees_single_byte_changes_in_every_lane_and_the_tail() {
+        // 5 blocks of 64 bytes, then one word and 5 bytes.
+        let mut bytes = hash_test_words(42);
+        bytes.truncate(5 * 64 + 13);
+        let mut seen = std::collections::HashSet::from([guest_bytes_hash(&bytes)]);
+        for i in 0..bytes.len() {
+            for bit in 0..8 {
+                bytes[i] ^= 1 << bit;
+                assert!(seen.insert(guest_bytes_hash(&bytes)), "byte {i} bit {bit}");
+                bytes[i] ^= 1 << bit;
+            }
+        }
+        // The largest size that is still read in full.
+        let mut bytes = hash_test_words(262_144 / 8);
+        let first = guest_bytes_hash(&bytes);
+        for i in [0, 1, 63, 64, 131_071, 131_073, 262_080, 262_143] {
+            bytes[i] ^= 1;
+            assert_ne!(guest_bytes_hash(&bytes), first, "byte {i}");
+            bytes[i] ^= 1;
+        }
+    }
+
+    #[test]
+    fn guest_bytes_hash_sees_swapped_blocks_and_lanes() {
+        // Words, blocks of 64 bytes and rows of 256 bytes trade places.
+        let bytes = hash_test_words(128);
+        let mut seen = std::collections::HashSet::from([guest_bytes_hash(&bytes)]);
+        for size in [8, 64, 256] {
+            for a in 0..bytes.len() / size {
+                for b in 0..a {
+                    let mut swapped = bytes.clone();
+                    swapped[a * size..][..size].copy_from_slice(&bytes[b * size..][..size]);
+                    swapped[b * size..][..size].copy_from_slice(&bytes[a * size..][..size]);
+                    assert!(seen.insert(guest_bytes_hash(&swapped)), "size {size}: {a} and {b}");
+                }
+            }
+        }
+        // All words of one lane trade places with all words of another.
+        for a in 0..8 {
+            for b in 0..a {
+                let mut swapped = bytes.clone();
+                for block in swapped.chunks_exact_mut(64) {
+                    for i in 0..8 {
+                        block.swap(a * 8 + i, b * 8 + i);
+                    }
+                }
+                assert!(seen.insert(guest_bytes_hash(&swapped)), "lanes {a} and {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn guest_bytes_hash_tells_lengths_apart_and_ignores_alignment() {
+        // Covers no data, sizes around the start of the lanes and every size of the tail.
+        let zeros = vec![0u8; 262_144];
+        let mut seen = std::collections::HashSet::new();
+        for len in (0..=1024).chain([4096, 65_536, 262_144]) {
+            assert!(seen.insert(guest_bytes_hash(&zeros[..len])), "{len} zero bytes");
+        }
+        let bytes = hash_test_words(64);
+        for len in [0, 7, 255, 256, 257, 333, 512] {
+            for offset in 1..8 {
+                let mut moved = vec![0xAAu8; offset];
+                moved.extend_from_slice(&bytes[..len]);
+                assert_eq!(guest_bytes_hash(&moved[offset..]), guest_bytes_hash(&bytes[..len]), "{len} bytes at {offset}");
+            }
+        }
     }
 
     #[test]
