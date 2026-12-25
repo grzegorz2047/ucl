@@ -704,7 +704,7 @@ pub(super) const RING_SLOT: u32 = 65;
 /// Views of guest memory by bytes, and by dwords with swapped bytes (see `memexport`).
 pub(super) const BYTE_SLOT: u32 = 56;
 pub(super) const DWORD_SLOT: u32 = 60;
-const EXPORT_SLOTS: [u32; 2] = [BYTE_SLOT, DWORD_SLOT];
+pub(super) const EXPORT_SLOTS: [u32; 2] = [BYTE_SLOT, DWORD_SLOT];
 /// View that takes a note, like the first bad format (see `Code::notes_once`).
 pub(super) const NOTE_SLOT: u32 = 61;
 
@@ -1549,7 +1549,6 @@ fn instruction(toks: &[u32], at: usize) -> Option<&[u32]> {
 }
 
 /// A bit for each view (u#) that a shader declares. `None` if the code can't be read.
-#[allow(dead_code)] // no caller yet
 pub(super) fn declared_views(blob: &[u8]) -> Option<u64> {
     let toks = program(blob)?;
     let (mut at, mut views) = (2, 0u64);
@@ -1565,7 +1564,6 @@ pub(super) fn declared_views(blob: &[u8]) -> Option<u64> {
 /// Follows everything that a vertex shader writes through its views back to the inputs that can
 /// change a written value, its address, or whether it is written. `None` if the code isn't
 /// understood, or if it uses a view for more than exports and a note (see `Code::notes_once`).
-#[allow(dead_code)] // no caller yet
 pub(super) fn export_inputs(blob: &[u8]) -> Option<ExportInputs> {
     let mut code = Code::parse(blob)?;
     let taken = |code: &Code, hit: &[bool], f: &dyn Fn(&Ins) -> bool| {

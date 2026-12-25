@@ -992,25 +992,32 @@ pub(super) unsafe fn dispatched(inner: *mut c_void) {
     for v in compute_views(inner) { overwritten_view(v.as_ptr()); }
 }
 
-/// Call it before a draw that can write its views in a way that isn't followed. The exports so
-/// far in the buffers of these views land first.
-unsafe fn before_other_writes(inner: *mut c_void) {
-    if !views_matter() { return; }
+/// Call it before a draw that can write the views at `slots` (a bit for each) in a way that isn't
+/// followed. The exports so far in the buffers of these views land first.
+unsafe fn before_other_writes(inner: *mut c_void, slots: u64) {
+    if slots == 0 || !views_matter() { return; }
+    let first = slots.trailing_zeros();
+    let count = 64 - slots.leading_zeros() - first;
     let get: unsafe extern "system" fn(
         *mut c_void, u32, *mut *mut c_void, *mut *mut c_void, u32, u32, *mut *mut c_void,
     ) = std::mem::transmute(pc_slot(inner, OM_GET_TARGETS_AND_UAVS));
     let mut views = [ptr::null_mut::<c_void>(); 64];
-    get(inner, 0, ptr::null_mut(), ptr::null_mut(), 0, views.len() as u32, views.as_mut_ptr());
-    for view in views.map(RetainedPc) { overwritten_view(view.as_ptr()); }
+    get(inner, 0, ptr::null_mut(), ptr::null_mut(), first, count, views.as_mut_ptr());
+    for (i, view) in views.map(RetainedPc).iter().enumerate().take(count as usize) {
+        if slots >> (first as usize + i) & 1 != 0 { overwritten_view(view.as_ptr()); }
+    }
 }
 
 /// Call it before a command of a software command list runs. Copies and updates report the
 /// buffer they write themselves.
-pub(super) unsafe fn before_recorded(inner: *mut c_void, cmd: &RecCmd) {
+pub(super) unsafe fn before_recorded(this: *mut c_void, inner: *mut c_void, cmd: &RecCmd) {
     match cmd {
+        RecCmd::SetShader { pc_slot, views, .. } => export_skip::shader_replayed(this, *pc_slot, *views),
+        RecCmd::Begin(q) => export_skip::query_begins(this, ptr::null_mut(), q.as_ptr()),
+        RecCmd::End(q) => export_skip::query_ends(this, q.as_ptr()),
         RecCmd::Draw { .. } | RecCmd::DrawIndexed { .. } | RecCmd::DrawInstanced { .. }
         | RecCmd::DrawIndexedInstanced { .. } | RecCmd::DrawAuto | RecCmd::DrawInstancedIndirect { .. }
-        | RecCmd::DrawIndexedInstancedIndirect { .. } => before_other_writes(inner),
+        | RecCmd::DrawIndexedInstancedIndirect { .. } => before_other_writes(inner, !0),
         RecCmd::Dispatch { .. } | RecCmd::DispatchIndirect { .. } => dispatched(inner),
         RecCmd::ClearUavUint { uav, .. } | RecCmd::ClearUavFloat { uav, .. } => overwritten_view(uav.as_ptr()),
         _ => {}
@@ -1483,9 +1490,11 @@ unsafe fn begin_with(
     this: *mut c_void, inner: *mut c_void, registers: impl FnOnce() -> Option<Vec<[u32; 4]>>,
 ) -> Vec<usize> {
     let mut out = Vec::new();
+    if this.is_null() || (*(this as *const D3D11ContextXObj)).abi_v2 != 1 { return out; }
+    let v2 = &*(this as *const D3D11ContextXV2Obj);
+    before_other_writes(inner, v2.export_skip.unfollowed());
     let Some(arc) = state_arc(this, false) else { return out };
     let tid = cur_tid();
-    let v2 = &*(this as *const D3D11ContextXV2Obj);
     let (is_export_shd, bufs, note) = {
         let _no_suspend = enter_no_suspend();
         let meta = {
@@ -4398,6 +4407,31 @@ mod tests {
                 rig.gpu.view_of = exported;
                 write(&mut rig);
                 assert_eq!((rig.title().0, overwritten_epoch(false)), (5, epoch + 1), "write {i}");
+                detach(rig.this());
+                VIEWS[0].store(0, Ordering::Release);
+            }
+        }
+    }
+
+    #[test]
+    fn a_draw_ends_the_results_in_the_views_that_its_shaders_write_unseen() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // The only view that is bound
+        let slot = 1u64 << BYTE_SLOT;
+        for (views, ends) in
+            [(0, false), (slot >> 1 | slot << 1, false), (slot, true), (slot >> 9 | slot, true), (slot | slot << 7, true)]
+        {
+            unsafe {
+                let mut rig = Rig::new(true);
+                let exported = rig.follow_view();
+                rig.gpu.view_of = exported;
+                rig.draw(5);
+                rig.state().lock().unwrap().shader = false;
+                let epoch = overwritten_epoch(false);
+                export_skip::shader_replayed(rig.this(), 9, views);
+                assert!(rig.begin(None).is_empty());
+                let want = if ends { (5, epoch + 1) } else { (0, epoch) };
+                assert_eq!((rig.title().0, overwritten_epoch(false)), want, "{views:#x}");
                 detach(rig.this());
                 VIEWS[0].store(0, Ordering::Release);
             }
