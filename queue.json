@@ -1,11 +1,11 @@
 {
   "schema_version": 1,
   "repo": "grzegorz2047/ucl",
-  "generated_at": "2026-12-25T12:59:38Z",
+  "generated_at": "2026-12-25T12:59:51Z",
   "counts": {
-    "total_open_scanned": 6,
-    "gate_passing_candidates": 6,
-    "needing_tests": 6,
+    "total_open_scanned": 5,
+    "gate_passing_candidates": 5,
+    "needing_tests": 5,
     "ready_to_merge": 0,
     "llm_cached": 0,
     "llm_calls_this_run": 0
@@ -91,30 +91,6 @@
       "base": "main",
       "head_sha": "d7fc6630a182fe6d610d8fe666647d8d0daf7355",
       "updated_at": "2026-12-25T11:48:40Z",
-      "goal": false,
-      "gpu_targets": [],
-      "needs_nvidia": false,
-      "needs_amd": false,
-      "test_tier": 1,
-      "areas": [
-        "area:hle"
-      ],
-      "safe_checks": 0,
-      "not_yet_checks": 0,
-      "checked_by": [],
-      "disagrees": false,
-      "testing_hint": "Tier 1: clean merge + full cargo test suite + diff review [hle; any GPU]",
-      "red_flags": [],
-      "triaged_by": "deterministic"
-    },
-    {
-      "number": 149,
-      "title": "d3d11x: append changed constants to a dynamic buffer",
-      "url": "https://github.com/grzegorz2047/ucl/pull/149",
-      "author": "grzegorz2047",
-      "base": "main",
-      "head_sha": "65281798c7945fd19c81167a5a18d35bfe507b77",
-      "updated_at": "2026-12-25T11:48:35Z",
       "goal": false,
       "gpu_targets": [],
       "needs_nvidia": false,
