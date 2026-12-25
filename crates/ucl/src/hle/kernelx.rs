@@ -45,7 +45,8 @@ pub use virtual_mem::{
     sanitize_alloc_type, sanitize_protect,
 };
 pub(crate) use virtual_mem::{
-    TitleMemoryBuckets, coherent_heaps_route, title_memory_buckets, title_memory_ranges,
+    TitleMemoryBuckets, coherent_heaps_route, residency_epoch, title_memory_buckets,
+    title_memory_ranges,
 };
 #[cfg(test)]
 pub use virtual_mem::note_memory_change_for_test;

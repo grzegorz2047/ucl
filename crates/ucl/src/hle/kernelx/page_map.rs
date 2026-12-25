@@ -944,6 +944,9 @@ unsafe fn finish_give_back_and_deferred(runs: &[(usize, usize)], defer: &Deferre
             }
         }
     }
+    if decommitted > 0 || !defer.os_decommit.is_empty() {
+        note_residency_change();
+    }
     decommitted
 }
 
@@ -1551,6 +1554,7 @@ unsafe fn release_at_with_home(at: usize, home: Option<usize>) {
     }
     // (most pages are mapped in the CPU view of a pair: the tiles of its GPU view show them)
     source_going(at, PHYS_PAGE, false, || mem::VirtualFree(at as *mut c_void, PHYS_PAGE, mem::MEM_DECOMMIT));
+    note_residency_change();
 }
 
 /// A page mapped away from home (at `old`) that the title maps at `at`: what `old` holds copied

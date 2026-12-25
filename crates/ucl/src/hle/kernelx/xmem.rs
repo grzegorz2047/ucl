@@ -107,6 +107,9 @@ unsafe fn aligned_heap_free(p: *mut c_void) {
     let size = *((p as usize - 16) as *const usize);
     XMEM_HEAP_LIVE_BYTES.fetch_sub(size as u64, Ordering::Relaxed);
     mem::HeapFree(mem::GetProcessHeap(), 0, raw as *const c_void);
+    if size >= 64 * 1024 {
+        note_residency_change();
+    }
 }
 
 pub(super) fn xmem_heap_live_bytes() -> u64 {
@@ -177,6 +180,7 @@ pub unsafe extern "system" fn XMemFreeDefault(p: *mut c_void, attrs: u64) {
             }
         }
     }
+    note_residency_change();
     memory_changes::note([(p as usize, p as usize + n)]);
 }
 

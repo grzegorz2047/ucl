@@ -47,6 +47,25 @@ static WATCHED_COUNT: AtomicUsize = AtomicUsize::new(0);
 static WATCH_EPOCH: AtomicU64 = AtomicU64::new(1);
 static FRAME_TICK: AtomicU64 = AtomicU64::new(0);
 static VEH_ONCE: Once = Once::new();
+/// Protection changes made here, per 256 KiB of address space.
+static PROTECT_COUNT: [AtomicU64; 8192] = [const { AtomicU64::new(0) }; 8192];
+
+fn protect_slots(va: usize, len: usize) -> impl Iterator<Item = &'static AtomicU64> {
+    let lo = va >> 18;
+    let hi = va.saturating_add(len).div_ceil(1 << 18).min(lo.saturating_add(8192));
+    (lo..hi).map(|i| &PROTECT_COUNT[i % 8192])
+}
+
+fn bump_protect(va: usize, len: usize) {
+    for c in protect_slots(va, len) {
+        c.fetch_add(1, Ordering::Release);
+    }
+}
+
+/// Changes whenever a page watch alters a protection intersecting `[va, va + len)`.
+pub(super) fn protect_count(va: usize, len: usize) -> u64 {
+    protect_slots(va, len).fold(0u64, |acc, c| acc.wrapping_add(c.load(Ordering::Acquire)))
+}
 
 pub(super) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -67,7 +86,9 @@ fn with_state_raw<R>(f: impl FnOnce(&mut WatchState) -> R) -> R {
 fn restore(aliases: &[usize]) {
     let mut old = 0u32;
     for &a in aliases {
+        bump_protect(a, PAGE);
         unsafe { VirtualProtect(a as *const c_void, PAGE, PAGE_READWRITE, &mut old); }
+        bump_protect(a, PAGE);
     }
 }
 
@@ -241,13 +262,18 @@ fn arm_pages_at(
                     let (mut changed, mut ok) = (Vec::with_capacity(aliases.len()), true);
                     for &a in &aliases {
                         let mut old = 0u32;
-                        if unsafe { VirtualProtect(a as *const c_void, PAGE, PAGE_READONLY, &mut old) } == 0 {
+                        bump_protect(a, PAGE);
+                        let prot_ok = unsafe { VirtualProtect(a as *const c_void, PAGE, PAGE_READONLY, &mut old) };
+                        bump_protect(a, PAGE);
+                        if prot_ok == 0 {
                             ok = false;
                             break;
                         }
                         if old != PAGE_READWRITE && old != PAGE_READONLY {
                             let mut ign = 0u32;
+                            bump_protect(a, PAGE);
                             unsafe { VirtualProtect(a as *const c_void, PAGE, old, &mut ign); }
+                            bump_protect(a, PAGE);
                             ok = false;
                             break;
                         }
@@ -255,7 +281,11 @@ fn arm_pages_at(
                     }
                     if !ok {
                         let mut ign = 0u32;
-                        for (a, old) in changed { unsafe { VirtualProtect(a as *const c_void, PAGE, old, &mut ign); } }
+                        for (a, old) in changed {
+                            bump_protect(a, PAGE);
+                            unsafe { VirtualProtect(a as *const c_void, PAGE, old, &mut ign); }
+                            bump_protect(a, PAGE);
+                        }
                         return None;
                     }
                     let rw: Vec<usize> = changed.into_iter().map(|(a, _)| a).collect();
@@ -287,6 +317,17 @@ pub(super) fn arm_range(va: usize, len: usize, hash_fn: fn(&[u8]) -> u64) -> Opt
     if info.is_empty() { return None; }
     let tok = arm_pages_at(va, len, me, info, hash_fn, Instant::now())?;
     (era32::map_epoch() == me).then_some(tok)
+}
+
+#[cfg(test)]
+pub(super) fn arm_for_test(va: usize, len: usize) -> Option<WatchToken> {
+    if len == 0 { return None; }
+    let end = va.checked_add(len)?;
+    let info = (va & !(PAGE - 1)..end.next_multiple_of(PAGE))
+        .step_by(PAGE)
+        .map(|p| ((911, p), vec![p]))
+        .collect();
+    arm_pages_at(va, len, era32::map_epoch(), info, super::guest_bytes_hash, Instant::now())
 }
 
 /// True only if all calm pages stayed armed and unmodified and all cooling/IO slices kept their hash.
