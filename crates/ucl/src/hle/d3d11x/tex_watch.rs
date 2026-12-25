@@ -53,7 +53,13 @@ pub(super) fn enabled() -> bool {
     *ON.get_or_init(|| std::env::var("UCL_TEX_WATCH").ok().as_deref() != Some("0"))
 }
 
+/// The scheduler must not suspend a thread that holds this lock: exports land under it.
 fn with_state<R>(f: impl FnOnce(&mut WatchState) -> R) -> R {
+    let _no_suspend = crate::hle::kernelx::process::enter_no_suspend();
+    with_state_raw(f)
+}
+
+fn with_state_raw<R>(f: impl FnOnce(&mut WatchState) -> R) -> R {
     let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
     f(g.get_or_insert_with(WatchState::default))
 }
@@ -123,7 +129,7 @@ unsafe extern "system" fn veh(info: *mut EXCEPTION_POINTERS) -> i32 {
         return 0;
     }
     let fp = (r.ExceptionInformation[1] as usize) & !(PAGE - 1);
-    let found = with_state(|st| {
+    let found = with_state_raw(|st| {
         let bk = *st.by_va.get(&fp)?;
         let aliases = st.by_bk.remove(&bk)?;
         // Restore while STATE is held to avoid a race where page is neither watched nor RW.
