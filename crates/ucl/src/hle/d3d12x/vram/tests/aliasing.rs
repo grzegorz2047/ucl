@@ -1,5 +1,17 @@
 use super::*;
 
+/// The scope without the chance of a busy lock: `texture_alias_scope` doesn't wait, and says
+/// `MayAliasBuffer` if another test thread holds one of its registries. That answer counts only
+/// if it stays.
+fn settled_alias_scope(resource: usize) -> TexAliasScope {
+    for i in 0..100 {
+        let scope = texture_alias_scope(resource);
+        if scope != TexAliasScope::MayAliasBuffer { return scope; }
+        if i < 16 { std::thread::yield_now(); } else { std::thread::sleep(std::time::Duration::from_millis(1)); }
+    }
+    TexAliasScope::MayAliasBuffer
+}
+
 #[test]
 fn parse_alias_invalidate_defaults_on_and_honors_kill_switch() {
     assert!(parse_alias_invalidate(None));
@@ -606,11 +618,11 @@ fn texture_is_known_unaliased_handles_castable_primary_exclusive_arena_and_mater
         .get_or_insert_with(HashMap::new)
         .insert(arena_res, id1);
     assert_eq!(
-        texture_alias_scope(arena_res),
+        settled_alias_scope(arena_res),
         TexAliasScope::Unaliased,
         "exclusive ARENA_OF arena (users == 1, retiring_users == 0, zero overlap) must be Unaliased"
     );
-    assert!(texture_is_known_unaliased(arena_res));
+    assert_unaliased(arena_res, "an Unaliased scope must be known unaliased");
     // A second live arena user (`users == 2`) or a released co-user still awaiting `late_release`
     // (`users == 1, retiring_users == 1`) must narrow to `TextureOnlyAlias` (never `Unaliased`).
     {
@@ -618,7 +630,7 @@ fn texture_is_known_unaliased_handles_castable_primary_exclusive_arena_and_mater
         let a = ag.list.iter_mut().find(|a| a.id == id1).unwrap();
         a.users = 2;
     }
-    assert_eq!(texture_alias_scope(arena_res), TexAliasScope::TextureOnlyAlias);
+    assert_eq!(settled_alias_scope(arena_res), TexAliasScope::TextureOnlyAlias);
     assert!(!texture_is_known_unaliased(arena_res));
     {
         let mut ag = ARENAS.lock().unwrap();
@@ -627,7 +639,7 @@ fn texture_is_known_unaliased_handles_castable_primary_exclusive_arena_and_mater
         a.retiring_users = 1;
     }
     assert_eq!(
-        texture_alias_scope(arena_res),
+        settled_alias_scope(arena_res),
         TexAliasScope::TextureOnlyAlias,
         "arena with co-user still held in late_release must not report Unaliased"
     );
@@ -651,13 +663,13 @@ fn texture_is_known_unaliased_handles_castable_primary_exclusive_arena_and_mater
             id: id2,
         });
     }
-    assert_eq!(texture_alias_scope(arena_res), TexAliasScope::MayAliasBuffer);
+    assert_eq!(settled_alias_scope(arena_res), TexAliasScope::MayAliasBuffer);
     assert!(!texture_is_known_unaliased(arena_res));
     unsafe {
         let overlap_pages_res = 0x7E57_A2E0_0099usize;
         let _pages_guard = register_test_page_target_for_unaliased(overlap_pages_res, arena_va, 1);
         assert_eq!(
-            texture_alias_scope(overlap_pages_res),
+            settled_alias_scope(overlap_pages_res),
             TexAliasScope::TextureOnlyAlias,
             "PAGES target overlapping an idle ARENAS entry (zero buffer overlap) must be TextureOnlyAlias"
         );
@@ -777,7 +789,7 @@ fn texture_is_known_unaliased_handles_castable_primary_exclusive_arena_and_mater
     let pages_overlap_res = 0x7E57_C0FF_0099usize;
     note_committed_texture(pc_committed, 0, 0);
     assert_eq!(
-        texture_alias_scope(pc_committed),
+        settled_alias_scope(pc_committed),
         TexAliasScope::MayAliasBuffer,
         "untracked committed textures (va == 0) must fail closed to MayAliasBuffer"
     );
@@ -786,20 +798,20 @@ fn texture_is_known_unaliased_handles_castable_primary_exclusive_arena_and_mater
 
     note_committed_texture(va_committed, c_va_a, 2 * PAGE);
     assert_eq!(
-        texture_alias_scope(va_committed),
+        settled_alias_scope(va_committed),
         TexAliasScope::Unaliased,
         "isolated VA-backed committed texture with zero overlaps must be Unaliased"
     );
-    assert!(texture_is_known_unaliased(va_committed));
+    assert_unaliased(va_committed, "an Unaliased scope must be known unaliased");
     unsafe {
         let _pages_guard = register_test_page_target_for_unaliased(pages_overlap_res, c_va_a, 1);
         assert_eq!(
-            texture_alias_scope(va_committed),
+            settled_alias_scope(va_committed),
             TexAliasScope::TextureOnlyAlias,
             "VA-backed committed texture overlapping a PAGES target must be TextureOnlyAlias"
         );
         assert_eq!(
-            texture_alias_scope(pages_overlap_res),
+            settled_alias_scope(pages_overlap_res),
             TexAliasScope::TextureOnlyAlias,
             "PAGES target overlapping a VA-backed committed texture must be TextureOnlyAlias"
         );
@@ -810,8 +822,8 @@ fn texture_is_known_unaliased_handles_castable_primary_exclusive_arena_and_mater
         // Marking committed texture retiring fails closed on the retiring handle while still
         // keeping its VA range guarded against the overlapping PAGES target until final disposal.
         mark_committed_texture_retiring(va_committed);
-        assert_eq!(texture_alias_scope(va_committed), TexAliasScope::MayAliasBuffer);
-        assert_eq!(texture_alias_scope(pages_overlap_res), TexAliasScope::TextureOnlyAlias);
+        assert_eq!(settled_alias_scope(va_committed), TexAliasScope::MayAliasBuffer);
+        assert_eq!(settled_alias_scope(pages_overlap_res), TexAliasScope::TextureOnlyAlias);
         forget_committed_texture(va_committed);
         assert_unaliased(
             pages_overlap_res,
@@ -826,7 +838,7 @@ fn texture_is_known_unaliased_handles_castable_primary_exclusive_arena_and_mater
         let shared_va = 0x7E57_FB00_0000usize;
         let _shared_guard = register_test_page_target_for_unaliased(shared_pages_res, shared_va, 2);
         assert_eq!(
-            texture_alias_scope(shared_pages_res),
+            settled_alias_scope(shared_pages_res),
             TexAliasScope::TextureOnlyAlias,
             "multi-user PAGES (users > 1) with zero buffer overlap must be TextureOnlyAlias"
         );
@@ -835,12 +847,12 @@ fn texture_is_known_unaliased_handles_castable_primary_exclusive_arena_and_mater
         let fake_buf = 0x7E57_B0FF_0001usize;
         crate::hle::d3d12x::real::note_test_late_release_uma_buffer(fake_buf, shared_va, PAGE);
         assert_eq!(
-            texture_alias_scope(shared_pages_res),
+            settled_alias_scope(shared_pages_res),
             TexAliasScope::MayAliasBuffer,
             "overlapping console buffer must fail closed to MayAliasBuffer"
         );
         crate::hle::d3d12x::real::forget_late_release_uma_buffer(fake_buf);
-        assert_eq!(texture_alias_scope(shared_pages_res), TexAliasScope::TextureOnlyAlias);
+        assert_eq!(settled_alias_scope(shared_pages_res), TexAliasScope::TextureOnlyAlias);
     }
 
     // 5. `MapTitlePhysicalPages` / `PhysBlock` remapped or active physical pages fail closed even
