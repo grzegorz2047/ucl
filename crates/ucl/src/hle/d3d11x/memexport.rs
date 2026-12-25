@@ -69,6 +69,8 @@ struct QueuedValue {
 impl QueuedValue {
     fn len(&self) -> usize { if self.is64 { 8 } else { 4 } }
 
+    fn overlaps(&self, lo: usize, hi: usize) -> bool { self.dst < hi && lo < self.dst + self.len() }
+
     unsafe fn writable(&self) -> bool {
         writable_cpu_prefix(self.dst as *const c_void, self.len()) >= self.len()
     }
@@ -184,7 +186,7 @@ impl Inner {
 
     /// True if a queued value belongs into `[lo, hi)`.
     fn queued_in(&self, lo: usize, hi: usize) -> bool {
-        self.queued.iter().any(|w| w.dst < hi && lo < w.dst + w.len())
+        self.queued.iter().any(|w| w.overlaps(lo, hi))
     }
 
     /// Queues a value behind all exports so far. False if the queue is full or the page is not
@@ -715,6 +717,21 @@ pub(super) unsafe fn write_eop(this: *mut c_void, dst: usize, val: u64, is64: bo
     // Another context may have queued an older value for this address.
     before_cpu_read(dst, if is64 { 8 } else { 4 });
     write_value(dst, val, is64);
+}
+
+/// What the newest value that this context has queued for the 4 bytes at `address` leaves there.
+/// `None` if there is none or if it covers only a part of them.
+pub(super) unsafe fn queued_word(this: *mut c_void, address: usize) -> Option<u32> {
+    if DIRTY_COUNT.load(Ordering::Acquire) == 0 { return None; }
+    let end = address.checked_add(4)?;
+    let arc = state_arc(this, false)?;
+    let _no_suspend = enter_no_suspend();
+    let g = arc.lock().unwrap_or_else(|e| e.into_inner());
+    let w = g.queued.iter().rev().find(|w| w.overlaps(address, end))?;
+    // 4 is the upper half of a 64-bit value.
+    let at = address.checked_sub(w.dst)?;
+    if at + 4 > w.len() { return None; }
+    Some((w.val >> (8 * at)) as u32)
 }
 
 /// Call it when the title flushes the context. The exports land later.
@@ -1711,6 +1728,7 @@ pub(super) unsafe fn finish(this: *mut c_void, _inner: *mut c_void, exports: Vec
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::queries::{device_timestamp, wait_on_address, write_timestamp, WAIT_TIMEOUT_HR};
     use windows::Win32::Graphics::Direct3D11::{
         ID3D11Buffer, ID3D11ShaderResourceView, ID3D11Texture2D, D3D11_MAP_READ,
     };
@@ -3989,6 +4007,97 @@ mod tests {
             before_cpu_read(va + 4, 4);
             assert_eq!(ptr::read_volatile(&*rig.guest), [5, 5, 5, 5, 7, 0, 0, 0]);
             detach(rig.this());
+        }
+    }
+
+    #[test]
+    fn a_wait_ends_on_the_newest_value_that_its_context_has_queued() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut wide = 0u64;
+        unsafe {
+            let mut rig = Rig::new(true);
+            let ctx = rig.this();
+            let word = ptr::addr_of!(*rig.value);
+            let half = ptr::addr_of_mut!(wide).cast::<u32>();
+            rig.draw(5);
+            rig.eop(6);
+            rig.eop(7);
+            write_eop(ctx, half as usize, 9 << 32 | 3, true);
+            let holds = |at: *const u32, value: u32| {
+                [4, 7].map(|comparison| wait_on_address(ctx, at, 0, comparison, value, !0)) == [S_OK; 2]
+            };
+            assert!(holds(word, 7) && holds(half, 3) && holds(half.add(1), 9));
+            assert_eq!(wait_on_address(ctx, word, 0, 4, 1, 1), S_OK);
+            // A newer value for the upper half only.
+            write_eop(ctx, half.add(1) as usize, 8, false);
+            assert!(holds(half, 3) && holds(half.add(1), 8));
+            // Nobody has waited for the GPU, and nothing has landed.
+            assert_eq!((rig.title(), ptr::read_volatile(&wide), &rig.gpu.ops[..]), ((0, 0), 0, &b"CS"[..]));
+            before_cpu_read_all();
+            assert_eq!((rig.title(), ptr::read_volatile(&wide)), ((5, 7), 8 << 32 | 3));
+            detach(ctx);
+        }
+    }
+
+    #[test]
+    fn a_wait_that_no_queued_value_of_its_context_ends_flushes() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let elsewhere = 0u32;
+        for case in 0..3 {
+            unsafe {
+                let (mut rig, mut other) = (Rig::new(true), Rig::new(true));
+                rig.draw(5);
+                rig.eop(7);
+                other.draw(1);
+                other.eop(9);
+                let word = ptr::addr_of!(*rig.value);
+                let (ctx, at, comparison, reference, result) = match case {
+                    0 => (rig.this(), word, 7, 8, WAIT_TIMEOUT_HR),
+                    1 => (rig.this(), ptr::addr_of!(elsewhere), 4, 0, S_OK),
+                    _ => (other.this(), word, 7, 7, S_OK),
+                };
+                assert_eq!(wait_on_address(ctx, at, 0, comparison, reference, !0), result, "case {case}");
+                assert_eq!((rig.title(), &rig.gpu.ops[..]), ((5, 7), &b"CSM"[..]), "case {case}");
+                detach(rig.this());
+                detach(other.this());
+            }
+        }
+    }
+
+    #[test]
+    fn a_timestamp_lands_after_the_exports_in_the_order_of_the_values() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stamps = [0u64; 2];
+        unsafe {
+            let mut rig = Rig::new(true);
+            let ctx = rig.this();
+            let first = stamps.as_mut_ptr();
+            let second = first.add(1);
+            rig.gpu.watched = first.cast::<u32>();
+            rig.draw(5);
+            write_eop(ctx, first as usize, 1, true);
+            assert_eq!(write_timestamp(ctx, first), S_OK);
+            rig.draw(6);
+            assert_eq!(write_timestamp(ctx, second), S_OK);
+            write_eop(ctx, second as usize, 1, true);
+            assert_eq!(&rig.gpu.ops[..], b"CSCS");
+            assert_eq!((rig.title().0, first.read_volatile(), second.read_volatile()), (0, 0, 0));
+            rig.gpu.done = 1;
+            assert!(land_idle(u64::MAX));
+            assert_eq!((rig.title().0, second.read_volatile()), (5, 0));
+            assert!(first.read_volatile() > 1);
+            assert_eq!(rig.gpu.seen, [0]); // the timestamp was not there before the bytes
+            rig.gpu.done = 2;
+            assert!(!land_idle(u64::MAX));
+            assert_eq!((rig.title().0, second.read_volatile()), (6, 1));
+
+            // The timestamp of the device is not queued. An older value must not replace it.
+            rig.draw(7);
+            write_eop(ctx, first as usize, 1, true);
+            assert_eq!(device_timestamp(rig.ctx.dev_wrapper, first, ptr::null_mut()), S_OK);
+            before_cpu_read_all();
+            assert!(first.read_volatile() > 1);
+            detach(ctx);
         }
     }
 
