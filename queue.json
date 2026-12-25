@@ -1,16 +1,65 @@
 {
   "schema_version": 1,
   "repo": "grzegorz2047/ucl",
-  "generated_at": "2026-12-25T00:41:08Z",
+  "generated_at": "2026-12-25T00:56:45Z",
   "counts": {
     "total_open_scanned": 5,
-    "gate_passing_candidates": 2,
-    "needing_tests": 2,
+    "gate_passing_candidates": 4,
+    "needing_tests": 4,
     "ready_to_merge": 0,
     "llm_cached": 0,
     "llm_calls_this_run": 0
   },
   "items": [
+    {
+      "number": 130,
+      "title": "d3d11x: hash guest memory in eight lanes",
+      "url": "https://github.com/grzegorz2047/ucl/pull/130",
+      "author": "grzegorz2047",
+      "base": "main",
+      "head_sha": "bba030a89d076c737c32dc9dce8ef1abbb188120",
+      "updated_at": "2026-12-25T00:40:57Z",
+      "goal": false,
+      "gpu_targets": [],
+      "needs_nvidia": false,
+      "needs_amd": false,
+      "test_tier": 1,
+      "areas": [
+        "area:hle"
+      ],
+      "safe_checks": 0,
+      "not_yet_checks": 0,
+      "checked_by": [],
+      "disagrees": false,
+      "testing_hint": "Tier 1: clean merge + full cargo test suite + diff review [hle; any GPU]",
+      "red_flags": [],
+      "triaged_by": "deterministic"
+    },
+    {
+      "number": 129,
+      "title": "d3d11x: track exports of expanded, automatic and indirect draws",
+      "url": "https://github.com/grzegorz2047/ucl/pull/129",
+      "author": "grzegorz2047",
+      "base": "main",
+      "head_sha": "aaa349ee2a210acfa57d5d3c6c955921adf5e5fb",
+      "updated_at": "2026-12-25T00:40:54Z",
+      "goal": false,
+      "gpu_targets": [],
+      "needs_nvidia": false,
+      "needs_amd": false,
+      "test_tier": 1,
+      "areas": [
+        "area:hle",
+        "area:tests"
+      ],
+      "safe_checks": 0,
+      "not_yet_checks": 0,
+      "checked_by": [],
+      "disagrees": false,
+      "testing_hint": "Tier 1: clean merge + full cargo test suite + diff review [hle, tests; any GPU]",
+      "red_flags": [],
+      "triaged_by": "deterministic"
+    },
     {
       "number": 127,
       "title": "eh: do not wait for locks of other threads after ExitProcess has begun",
