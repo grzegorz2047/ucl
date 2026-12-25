@@ -63,6 +63,8 @@ struct Inner {
     dirty_fence: u64,
     flush_requested: bool,
     clock: u64,
+    /// Counts what this context has published so a late older update is ignored.
+    meta_seq: u64,
 }
 
 // SAFETY: Access to `Inner` (including its raw PC context pointer) is serialized by
@@ -77,6 +79,7 @@ impl Inner {
             ctx, inner, owner_tid: 0, detached: false, shader: false, shader_id: 0,
             byte: none(), dword: none(), ranges: Vec::new(),
             dirty: 0, dirty_draws: 0, dirty_fence: 0, flush_requested: false, clock: 0,
+            meta_seq: 0,
         }
     }
 }
@@ -99,6 +102,9 @@ struct DirtyEntry {
     ctx: usize,
     owner_tid: u32,
     earliest_fence: u64,
+    va_lo: usize,
+    va_hi: usize,
+    seq: u64,
     state: Arc<Mutex<Inner>>,
 }
 
@@ -111,6 +117,8 @@ struct DirtyEntry {
 // 4. Leaf locks: `WRITTEN` and `CE_UAV_SHADOWS`.
 static DIRTY: Mutex<Vec<DirtyEntry>> = Mutex::new(Vec::new());
 static DIRTY_COUNT: AtomicUsize = AtomicUsize::new(0);
+static DIRTY_LO: AtomicUsize = AtomicUsize::new(usize::MAX);
+static DIRTY_HI: AtomicUsize = AtomicUsize::new(0);
 static MT_PROTECTED: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn set_multithread_protected(protected: bool) {
@@ -126,26 +134,46 @@ fn can_touch_inner(owner_tid: u32, tid: u32) -> bool {
     MT_PROTECTED.load(Ordering::Acquire) || owner_tid == 0 || owner_tid == tid
 }
 
+fn refresh_dirty_bounds(reg: &[DirtyEntry]) {
+    let (mut lo, mut hi) = (usize::MAX, 0usize);
+    for e in reg {
+        if e.va_lo < e.va_hi {
+            lo = lo.min(e.va_lo);
+            hi = hi.max(e.va_hi);
+        }
+    }
+    DIRTY_LO.store(lo, Ordering::Release);
+    DIRTY_HI.store(hi, Ordering::Release);
+}
+
 fn unregister_arc(arc: &Arc<Mutex<Inner>>) {
     let mut reg = DIRTY.lock().unwrap_or_else(|e| e.into_inner());
     reg.retain(|e| !Arc::ptr_eq(&e.state, arc));
+    refresh_dirty_bounds(&reg);
     DIRTY_COUNT.store(reg.len(), Ordering::Release);
 }
 
 fn sync_dirty_entry(
-    arc: &Arc<Mutex<Inner>>, meta: (usize, u32, u64, bool, bool),
+    arc: &Arc<Mutex<Inner>>, meta: (usize, u32, u64, bool, bool, usize, usize, u64),
 ) {
-    let (ctx, owner_tid, earliest_fence, has_dirty, detached) = meta;
+    let (ctx, owner_tid, earliest_fence, has_dirty, detached, va_lo, va_hi, seq) = meta;
     let mut reg = DIRTY.lock().unwrap_or_else(|e| e.into_inner());
+    if reg.iter().any(|e| Arc::ptr_eq(&e.state, arc) && e.seq > seq) {
+        return;
+    }
     if !has_dirty || detached {
         reg.retain(|e| !Arc::ptr_eq(&e.state, arc));
     } else if let Some(entry) = reg.iter_mut().find(|e| Arc::ptr_eq(&e.state, arc)) {
         entry.ctx = ctx;
         entry.owner_tid = owner_tid;
         entry.earliest_fence = earliest_fence;
+        entry.va_lo = va_lo;
+        entry.va_hi = va_hi;
+        entry.seq = seq;
     } else {
-        reg.push(DirtyEntry { ctx, owner_tid, earliest_fence, state: Arc::clone(arc) });
+        reg.push(DirtyEntry { ctx, owner_tid, earliest_fence, va_lo, va_hi, seq, state: Arc::clone(arc) });
     }
+    refresh_dirty_bounds(&reg);
     DIRTY_COUNT.store(reg.len(), Ordering::Release);
 }
 
@@ -158,8 +186,20 @@ fn snapshot_dirty(filter_fence: Option<u64>) -> Vec<Arc<Mutex<Inner>>> {
         .collect()
 }
 
-fn entry_meta(g: &Inner) -> (usize, u32, u64, bool, bool) {
-    (g.ctx, g.owner_tid, g.dirty_fence, g.dirty != 0, g.detached)
+fn entry_meta(g: &mut Inner) -> (usize, u32, u64, bool, bool, usize, usize, u64) {
+    let (mut lo, mut hi) = (usize::MAX, 0usize);
+    if g.dirty != 0 {
+        for r in &g.ranges {
+            if !r.dirty { continue; }
+            for &base in &r.va {
+                if base == 0 { continue; }
+                lo = lo.min(base);
+                hi = hi.max(base.saturating_add(r.data.len()));
+            }
+        }
+    }
+    g.meta_seq = g.meta_seq.wrapping_add(1);
+    (g.ctx, g.owner_tid, g.dirty_fence, g.dirty != 0, g.detached, lo, hi, g.meta_seq)
 }
 
 impl State {
@@ -347,7 +387,7 @@ pub(super) unsafe fn shader(this: *mut c_void, shd: *mut c_void) {
         g.shader = child_kind_of(shd) == Some(ChildKind::State)
             && (*(shd as *const D3D11ChildObj)).mem_export != 0;
         g.shader_id = shd as usize;
-        entry_meta(&g)
+        entry_meta(&mut g)
     };
     sync_dirty_entry(&arc, meta);
 }
@@ -400,7 +440,7 @@ pub(super) unsafe fn bind(this: *mut c_void, start: u32, num: u32, views: *const
                 changed[usize::from(is_dword)] = true;
             }
         }
-        entry_meta(&g)
+        entry_meta(&mut g)
     };
     sync_dirty_entry(&arc, meta);
     for (i, &c) in changed.iter().enumerate() {
@@ -463,7 +503,7 @@ fn settle_or_drop_for_overwrite(buf_filter: Option<*mut c_void>) {
                 let drop_only = !can_touch_inner(g.owner_tid, tid);
                 unsafe { flush_dirty_inner(&mut g, None, buf_filter, drop_only); }
             }
-            entry_meta(&g)
+            entry_meta(&mut g)
         };
         sync_dirty_entry(&arc, meta);
     }
@@ -513,9 +553,21 @@ fn other_range_va(base: usize, len: usize, lo: usize, hi: usize) -> usize {
     if base != 0 && hi <= len { base.checked_add(lo).unwrap_or(0) } else { 0 }
 }
 
+/// Returns `true` if `[va, va + len)` may overlap any dirty export range across contexts.
+fn overlaps_dirty(va: usize, len: usize) -> bool {
+    if len == 0 || DIRTY_COUNT.load(Ordering::Acquire) == 0 { return false; }
+    let Some(hi) = va.checked_add(len) else { return true; };
+    if hi <= DIRTY_LO.load(Ordering::Acquire) || va >= DIRTY_HI.load(Ordering::Acquire) {
+        return false;
+    }
+    let _no_suspend = enter_no_suspend();
+    let reg = DIRTY.lock().unwrap_or_else(|e| e.into_inner());
+    reg.iter().any(|e| e.va_lo < e.va_hi && va < e.va_hi && hi > e.va_lo)
+}
+
 /// Flushes dirty export ranges overlapping `[va, va + len)` across all contexts.
 pub(super) fn before_cpu_read(va: usize, len: usize) {
-    if len == 0 || DIRTY_COUNT.load(Ordering::Acquire) == 0 { return; }
+    if !overlaps_dirty(va, len) { return; }
     let Some(hi) = va.checked_add(len) else { before_cpu_read_all(); return; };
     flush_registry_matching(Some((va, hi)), None);
 }
@@ -542,7 +594,7 @@ fn flush_registry_matching(range: Option<(usize, usize)>, filter_fence: Option<u
                     pending = 1;
                 }
             }
-            entry_meta(&g)
+            entry_meta(&mut g)
         };
         sync_dirty_entry(&arc, meta);
     }
@@ -563,7 +615,7 @@ pub(super) unsafe fn flush_all(this: *mut c_void) {
                 g.flush_requested = true;
             }
         }
-        entry_meta(&g)
+        entry_meta(&mut g)
     };
     sync_dirty_entry(&arc, meta);
 }
@@ -584,7 +636,7 @@ pub(super) unsafe fn note_fence(this: *mut c_void, fence: u64) {
         if g.dirty != 0 && (g.dirty_fence == 0 || fence < g.dirty_fence) {
             g.dirty_fence = fence;
         }
-        entry_meta(&g)
+        entry_meta(&mut g)
     };
     sync_dirty_entry(&arc, meta);
 }
@@ -599,7 +651,7 @@ pub(super) fn note_fence_all(fence: u64) {
             if g.dirty != 0 && (g.dirty_fence == 0 || fence < g.dirty_fence) {
                 g.dirty_fence = fence;
             }
-            entry_meta(&g)
+            entry_meta(&mut g)
         };
         sync_dirty_entry(&arc, meta);
     }
@@ -935,7 +987,7 @@ pub(super) unsafe fn begin(this: *mut c_void, inner: *mut c_void) -> Vec<usize> 
             if g.flush_requested && g.dirty != 0 {
                 flush_dirty_inner(&mut g, None, None, false);
             }
-            (g.shader, entry_meta(&g))
+            (g.shader, entry_meta(&mut g))
         };
         sync_dirty_entry(&arc, meta.1);
         meta.0
@@ -1046,7 +1098,7 @@ pub(super) unsafe fn begin(this: *mut c_void, inner: *mut c_void) -> Vec<usize> 
                 g.flush_requested = false;
             }
             if !out.contains(&i) { out.push(i); }
-            entry_meta(&g)
+            entry_meta(&mut g)
         };
         sync_dirty_entry(&arc, meta);
     }
@@ -1181,7 +1233,7 @@ pub(super) unsafe fn finish(this: *mut c_void, _inner: *mut c_void, exports: Vec
         if g.dirty_draws >= BATCH_LIMIT {
             flush_dirty_inner(&mut g, None, None, false);
         }
-        entry_meta(&g)
+        entry_meta(&mut g)
     };
     sync_dirty_entry(&arc, meta);
 }
@@ -1702,7 +1754,7 @@ mod tests {
                 g.ranges[0].dirty = true;
                 g.dirty = 1;
                 g.dirty_fence = 42;
-                sync_dirty_entry(&arc, entry_meta(&g));
+                sync_dirty_entry(&arc, entry_meta(&mut g));
             }
             set_multithread_protected(false);
             assert_eq!(flush_for_fence(42), 1);
@@ -1719,7 +1771,7 @@ mod tests {
                 g.ranges[0].fetched_gen = 0;
                 g.dirty = 1;
                 g.dirty_fence = 43;
-                sync_dirty_entry(&arc, entry_meta(&g));
+                sync_dirty_entry(&arc, entry_meta(&mut g));
             }
             set_multithread_protected(true);
             assert_eq!(flush_for_fence(43), 0);
@@ -1744,7 +1796,7 @@ mod tests {
                 g.ranges[0].dirty = true;
                 g.dirty = 1;
                 g.dirty_fence = 5;
-                sync_dirty_entry(&arc, entry_meta(&g));
+                sync_dirty_entry(&arc, entry_meta(&mut g));
             }
             assert!(DIRTY_COUNT.load(Ordering::Acquire) >= 1);
             detach(this);
@@ -2391,7 +2443,7 @@ mod tests {
                 g.ranges.push(r_dword);
                 g.dirty = 2;
             }
-            sync_dirty_entry(&arc, entry_meta(&arc.lock().unwrap()));
+            sync_dirty_entry(&arc, entry_meta(&mut arc.lock().unwrap()));
 
             // Rebinding only u56 (byte view) settles u56 and bumps ONLY OVERWRITTEN[0].
             let e0_before = overwritten_epoch(false);
@@ -2536,7 +2588,7 @@ mod tests {
                     flush_dirty_inner(&mut arc.lock().unwrap(), None, None, false);
                     assert_eq!(*guest, [4, 3, 2, 1, 8, 7, 6, 5, 0, 0, 0, 0, 0, 0, 0, 0]);
                 }
-                sync_dirty_entry(&arc, entry_meta(&arc.lock().unwrap()));
+                sync_dirty_entry(&arc, entry_meta(&mut arc.lock().unwrap()));
                 detach(this);
                 for b in dev.made { drop(Box::from_raw(b)); }
                 drop(Box::from_raw(guest));
@@ -2571,7 +2623,7 @@ mod tests {
                 g.ranges.push(r_dword);
                 g.dirty = 2;
             }
-            sync_dirty_entry(&arc, entry_meta(&arc.lock().unwrap()));
+            sync_dirty_entry(&arc, entry_meta(&mut arc.lock().unwrap()));
 
             let e0_before = overwritten_epoch(false);
             let e1_before = overwritten_epoch(true);
@@ -2593,5 +2645,36 @@ mod tests {
             VIEWS[1].store(0, Ordering::Release);
             detach(this);
         }
+    }
+
+    #[test]
+    fn dirty_bounds_skips_disjoint_and_ignores_stale_meta_seq() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let arc_a = Arc::new(Mutex::new(Inner::new(0xA000, ptr::null_mut())));
+        let arc_b = Arc::new(Mutex::new(Inner::new(0xB000, ptr::null_mut())));
+        let base_a = 0x2000_0000usize;
+        let base_b = 0x2001_0000usize;
+
+        sync_dirty_entry(&arc_a, (0xA000, 1, 0, true, false, base_a, base_a + 64, 2));
+        sync_dirty_entry(&arc_b, (0xB000, 1, 0, true, false, base_b, base_b + 64, 2));
+        assert!(!overlaps_dirty(base_a - 64, 64));
+        assert!(!overlaps_dirty(base_a + 64, 64));
+        assert!(!overlaps_dirty(base_b + 64, 64));
+        assert!(overlaps_dirty(base_a + 32, 64));
+        assert!(overlaps_dirty(base_b, 16));
+
+        // A stale lower-seq update must not shrink bounds or clear a live entry.
+        sync_dirty_entry(&arc_a, (0xA000, 1, 0, false, false, usize::MAX, 0, 1));
+        assert!(overlaps_dirty(base_a, 16));
+
+        // Disjoint before_cpu_read returns cleanly without touching either entry.
+        before_cpu_read(base_a + 128, 64);
+        assert!(overlaps_dirty(base_a, 16) && overlaps_dirty(base_b, 16));
+
+        unregister_arc(&arc_a);
+        assert!(!overlaps_dirty(base_a, 64));
+        assert!(overlaps_dirty(base_b, 64));
+        unregister_arc(&arc_b);
+        assert!(!overlaps_dirty(base_b, 64));
     }
 }
