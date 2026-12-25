@@ -8,7 +8,7 @@
 use crate::hle::kernelx::{era32, process::enter_no_suspend};
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{fence, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, STATUS_PENDING};
@@ -26,6 +26,9 @@ const HOT_CAP: usize = 4096;
 const MAX_HOT_PARTIAL: usize = 4;
 const IO_DEADLINE: Duration = Duration::from_secs(2);
 const IO_CAP: usize = 256;
+const STAMP_SLOTS: usize = 8192;
+/// A token with more slots is always checked under the lock.
+const MAX_TOKEN_SLOTS: usize = 64;
 
 #[derive(Default)]
 struct WatchState {
@@ -44,6 +47,9 @@ pub(super) struct WatchToken {
     map_epoch: u64,
     watch_epoch: u64,
     pages: Vec<((usize, usize), u64)>,
+    /// The slots of `pages` in `STAMPS`, each with its stamp at a time when all pages were clean.
+    /// Empty if there are too many.
+    slots: Vec<(u16, AtomicU64)>,
     hot: Vec<(usize, usize, u64)>,
 }
 
@@ -61,6 +67,39 @@ static FRAME_TICK: AtomicU64 = AtomicU64::new(0);
 static VEH_ONCE: Once = Once::new();
 /// Protection changes made here, per 256 KiB of address space.
 static PROTECT_COUNT: [AtomicU64; 8192] = [const { AtomicU64::new(0) }; 8192];
+
+/// Lets `is_clean` answer without the lock. A page can leave the watch in two ways, both under
+/// `STATE`: alone, which raises the stamp of its slot, or with all others, which raises
+/// `WATCH_EPOCH`. The number goes up before the page gets writable again, and x86 shows writes to
+/// all cores in order, so whoever sees a new byte also sees the new number. A token takes its
+/// stamps under `STATE` while all of its pages are watched. As long as they and the epochs are
+/// the same, no page has left. Arming raises nothing, as it only takes the right to write away.
+static STAMPS: [AtomicU64; STAMP_SLOTS] = [const { AtomicU64::new(0) }; STAMP_SLOTS];
+
+/// By backing and not by address, as a write through any alias counts. If another page of the
+/// slot leaves, that only costs a check under the lock.
+fn stamp_slot((section, offset): (usize, usize)) -> u16 {
+    const K: u64 = 0x9E37_79B9_7F4A_7C15;
+    let x = (section as u64).wrapping_mul(K) ^ (offset >> 16) as u64;
+    (x.wrapping_mul(K) >> 51) as u16 // 13 bits, as `STAMP_SLOTS`
+}
+
+/// Call it with `STATE` held, while all `pages` are watched.
+fn stamps_of(pages: &[((usize, usize), u64)]) -> Vec<(u16, AtomicU64)> {
+    let mut slots: Vec<u16> = pages.iter().map(|&(bk, _)| stamp_slot(bk)).collect();
+    slots.sort_unstable();
+    slots.dedup();
+    if slots.len() > MAX_TOKEN_SLOTS { return Vec::new(); }
+    slots.into_iter().map(|s| (s, AtomicU64::new(STAMPS[s as usize].load(Ordering::Relaxed)))).collect()
+}
+
+/// True only if no page of the token has left the watch alone. The epochs tell the rest.
+fn stamps_same(tok: &WatchToken) -> bool {
+    !tok.slots.is_empty()
+        && tok.slots.iter().all(|(s, seen)| {
+            STAMPS[*s as usize].load(Ordering::Acquire) == seen.load(Ordering::Relaxed)
+        })
+}
 
 fn protect_slots(va: usize, len: usize) -> impl Iterator<Item = &'static AtomicU64> {
     let lo = va >> 18;
@@ -142,18 +181,29 @@ fn record_write(st: &mut WatchState, bk: (usize, usize)) {
     }
 }
 
+/// Takes a page out of the watch while it is still read-only. The caller restores the returned
+/// aliases afterwards, never before.
+fn forget(st: &mut WatchState, bk: (usize, usize)) -> Option<Vec<usize>> {
+    let aliases = st.by_bk.remove(&bk)?;
+    record_write(st, bk);
+    STAMPS[stamp_slot(bk) as usize].fetch_add(1, Ordering::Release);
+    fence(Ordering::SeqCst); // the protection must not change first
+    Some(aliases)
+}
+
+/// The only way out of the watch for a single page. False if it is not watched.
+fn unwatch_page(st: &mut WatchState, bk: (usize, usize)) -> bool {
+    let Some(aliases) = forget(st, bk) else { return false };
+    // Restore while STATE is held to avoid a race where page is neither watched nor RW.
+    restore(&aliases);
+    for a in aliases { st.by_va.remove(&a); }
+    true
+}
+
 fn unwatch_range_in(st: &mut WatchState, lo: usize, hi: usize) {
     let mut p = lo;
     while p < hi {
-        let removed = st.by_va.get(&p).copied().and_then(|bk| {
-            let v = st.by_bk.remove(&bk);
-            if v.is_some() { record_write(st, bk); }
-            v
-        });
-        if let Some(aliases) = removed {
-            restore(&aliases);
-            for a in aliases { st.by_va.remove(&a); }
-        }
+        if let Some(bk) = st.by_va.get(&p).copied() { unwatch_page(st, bk); }
         let Some(n) = p.checked_add(PAGE) else { break };
         p = n;
     }
@@ -177,12 +227,8 @@ unsafe extern "system" fn veh(info: *mut EXCEPTION_POINTERS) -> i32 {
     let fp = (r.ExceptionInformation[1] as usize) & !(PAGE - 1);
     let found = with_state_raw(|st| {
         let bk = *st.by_va.get(&fp)?;
-        let aliases = st.by_bk.remove(&bk)?;
-        // Restore while STATE is held to avoid a race where page is neither watched nor RW.
-        restore(&aliases);
-        for a in aliases { st.by_va.remove(&a); }
+        if !unwatch_page(st, bk) { return None; }
         WATCHED_COUNT.store(st.by_bk.len(), Ordering::Release);
-        record_write(st, bk);
         Some(())
     });
     if found.is_none() && !is_writable(fp) { return 0; }
@@ -198,10 +244,12 @@ fn ensure_veh() {
 pub(crate) fn unprotect_all() {
     with_state(|st| {
         if st.by_bk.is_empty() { return; }
+        // Before the first page can be written, see `STAMPS`.
+        WATCH_EPOCH.fetch_add(1, Ordering::Release);
+        fence(Ordering::SeqCst);
         for (_, aliases) in st.by_bk.drain() { restore(&aliases); }
         st.by_va.clear();
         WATCHED_COUNT.store(0, Ordering::Release);
-        WATCH_EPOCH.fetch_add(1, Ordering::Release);
     });
 }
 
@@ -358,6 +406,7 @@ fn arm_pages_at(
             (!pages.is_empty()).then(|| WatchToken {
                 map_epoch: me,
                 watch_epoch: WATCH_EPOCH.load(Ordering::Acquire),
+                slots: stamps_of(&pages),
                 pages,
                 hot,
             })
@@ -394,11 +443,22 @@ pub(super) fn arm_for_test(va: usize, len: usize) -> Option<WatchToken> {
 
 /// True only if all calm pages stayed armed and unmodified and all cooling/IO slices kept their hash.
 pub(super) fn is_clean(tok: &WatchToken, hash_fn: fn(&[u8]) -> u64) -> bool {
+    // The caller may have read the pages just before. Those reads come first.
+    fence(Ordering::Acquire);
     if era32::map_epoch() != tok.map_epoch || WATCH_EPOCH.load(Ordering::Acquire) != tok.watch_epoch {
         return false;
     }
-    let ok = with_state(|st| {
-        tok.pages.iter().all(|&(bk, g)| st.by_bk.contains_key(&bk) && *st.gen_map.get(&bk).unwrap_or(&0) == g)
+    let ok = stamps_same(tok) || with_state(|st| {
+        let ok = tok.pages.iter().all(|&(bk, g)| {
+            st.by_bk.contains_key(&bk) && *st.gen_map.get(&bk).unwrap_or(&0) == g
+        });
+        if ok {
+            // Another page of a slot has left. No stamp can move while the lock is held.
+            for (s, seen) in &tok.slots {
+                seen.store(STAMPS[*s as usize].load(Ordering::Relaxed), Ordering::Relaxed);
+            }
+        }
+        ok
     });
     ok && tok.hot.iter().all(|&(va, len, exp)| unsafe {
         hash_fn(std::slice::from_raw_parts(va as *const u8, len)) == exp
@@ -520,6 +580,168 @@ pub(super) mod tests {
             (p0 as *mut u8).write_volatile(9);
             assert!(!is_clean(&tp, th));
             unprotect_all();
+            assert_ne!(VirtualFree(b as *mut c_void, 0, MEM_RELEASE), 0);
+        }
+    }
+
+    /// Runs `f` until it returns `Some`. Other tests can end a watch or raise a stamp at any
+    /// moment, so what needs an untouched watch gets several tries.
+    fn retry(mut f: impl FnMut() -> Option<()>) {
+        for _ in 0..200 {
+            reset();
+            if f().is_some() {
+                unprotect_all();
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("the watch never lasted");
+    }
+
+    /// Watches one page of section 906 through all of its aliases.
+    fn arm_page(offset: usize, aliases: &[usize]) -> Option<WatchToken> {
+        rest();
+        let info = vec![((906, offset), aliases.to_vec())];
+        arm_pages_at(aliases[0], PAGE, era32::map_epoch(), info, th, Instant::now())
+    }
+
+    /// Clean, and known without the lock.
+    fn clean_at_once(tok: &WatchToken) -> Option<()> {
+        (stamps_same(tok) && is_clean(tok, th)).then_some(())
+    }
+
+    #[test]
+    fn check_without_lock_sees_every_way_out_of_the_watch() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let b = alloc(2);
+            let alias = b + PAGE;
+            let ways: [(&str, &dyn Fn()); 6] = [
+                ("write", &|| (b as *mut u8).write_volatile(1)),
+                ("write through an alias", &|| (alias as *mut u8).write_volatile(1)),
+                ("kernel write", &|| before_kernel_write(b + 8, 8)),
+                ("system call", &|| before_syscall_write(alias + 8, 8)),
+                ("protection query", &|| unwatched(b, 8, || ())),
+                ("end of all watches", &unprotect_all),
+            ];
+            for (name, leave) in ways {
+                retry(|| {
+                    let old = arm_page(0, &[b, alias])?;
+                    clean_at_once(&old)?;
+                    leave();
+                    assert!(!is_clean(&old, th), "{name}");
+                    assert_eq!((raw_prot(b), raw_prot(alias)), (PAGE_READWRITE, PAGE_READWRITE), "{name}");
+                    // A new watch of the page doesn't make the old token clean.
+                    with_state(|st| st.sys_writes.clear());
+                    let new = arm_page(0, &[b, alias])?;
+                    for _ in 0..2 { assert!(!is_clean(&old, th), "{name}"); }
+                    clean_at_once(&new)
+                });
+            }
+            assert_ne!(VirtualFree(b as *mut c_void, 0, MEM_RELEASE), 0);
+        }
+    }
+
+    #[test]
+    fn a_page_is_not_clean_before_it_gets_writable() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let b = alloc(1);
+            retry(|| {
+                let tok = arm_page(0, &[b])?;
+                let (tx, rx) = std::sync::mpsc::channel();
+                let ask = |tx: std::sync::mpsc::Sender<bool>| { let _ = tx.send(is_clean(&tok, th)); };
+                std::thread::scope(|s| {
+                    with_state(|st| {
+                        if !stamps_same(&tok) { return None; }
+                        // The lock is held here, so the other thread has to do without it.
+                        let first = tx.clone();
+                        s.spawn(|| ask(first));
+                        let clean = rx.recv_timeout(Duration::from_secs(20)).expect("waits for the lock");
+                        let aliases = forget(st, (906, 0))?;
+                        assert_eq!(raw_prot(b), PAGE_READONLY);
+                        s.spawn(|| ask(tx));
+                        // It needs the lock now, or it says no at once.
+                        assert_ne!(rx.recv_timeout(Duration::from_millis(20)), Ok(true));
+                        assert!(!stamps_same(&tok));
+                        restore(&aliases);
+                        for a in aliases { st.by_va.remove(&a); }
+                        WATCHED_COUNT.store(st.by_bk.len(), Ordering::Release);
+                        clean.then_some(())
+                    })
+                })?;
+                assert!(!is_clean(&tok, th) && rx.try_iter().all(|clean| !clean));
+                Some(())
+            });
+            assert_ne!(VirtualFree(b as *mut c_void, 0, MEM_RELEASE), 0);
+        }
+    }
+
+    #[test]
+    fn pages_of_one_slot_only_cost_each_other_a_check() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(stamp_slot((906, 0)), stamp_slot((906, PAGE)));
+        assert_ne!(stamp_slot((906, 0)), stamp_slot((906, 1 << 16)));
+        unsafe {
+            let b = alloc(2);
+            let (p0, p1) = (b, b + PAGE);
+            retry(|| {
+                let (t0, t1) = (arm_page(0, &[p0])?, arm_page(PAGE, &[p1])?);
+                clean_at_once(&t0)?;
+                clean_at_once(&t1)?;
+                (p1 as *mut u8).write_volatile(1);
+                assert!(!is_clean(&t1, th));
+                if stamps_same(&t0) { return None; }
+                // The check under the lock takes the new stamp over, but only if all is clean.
+                if !is_clean(&t0, th) { return None; }
+                clean_at_once(&t0)?;
+                assert!(!is_clean(&t1, th));
+                (p0 as *mut u8).write_volatile(1);
+                assert!(!is_clean(&t0, th));
+                Some(())
+            });
+            assert_ne!(VirtualFree(b as *mut c_void, 0, MEM_RELEASE), 0);
+        }
+    }
+
+    #[test]
+    fn a_token_with_too_many_slots_is_checked_under_the_lock() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let pages = |n: usize| -> Vec<_> { (0..n).map(|i| ((907, i << 16), 0)).collect() };
+        assert_eq!(stamps_of(&pages(MAX_TOKEN_SLOTS)).len(), MAX_TOKEN_SLOTS);
+        assert!(stamps_of(&pages(MAX_TOKEN_SLOTS + 1)).is_empty());
+        unsafe {
+            let b = alloc(1);
+            retry(|| {
+                let mut tok = arm_page(0, &[b])?;
+                tok.slots.clear();
+                if !is_clean(&tok, th) { return None; }
+                assert!(!stamps_same(&tok));
+                (b as *mut u8).write_volatile(1);
+                assert!(!is_clean(&tok, th));
+                Some(())
+            });
+            assert_ne!(VirtualFree(b as *mut c_void, 0, MEM_RELEASE), 0);
+        }
+    }
+
+    #[test]
+    fn a_hot_page_is_compared_while_the_stamps_are_the_same() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let b = alloc(2);
+            let (calm, hot) = (b, b + PAGE);
+            retry(|| {
+                with_state(|st| st.hot_until.insert((906, PAGE), u64::MAX));
+                let info = vec![((906, 0), vec![calm]), ((906, PAGE), vec![hot])];
+                let tok = arm_pages_at(b, 2 * PAGE, era32::map_epoch(), info, th, Instant::now())?;
+                assert!(!tok.fully_watched());
+                clean_at_once(&tok)?;
+                let byte = hot as *mut u8;
+                byte.write_volatile(byte.read().wrapping_add(1));
+                assert!(!is_clean(&tok, th));
+                stamps_same(&tok).then_some(())
+            });
             assert_ne!(VirtualFree(b as *mut c_void, 0, MEM_RELEASE), 0);
         }
     }
