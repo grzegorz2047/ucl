@@ -1,5 +1,4 @@
-//! Follows the inputs of export draws, so that one that would only write once more what is there
-//! can be left out.
+//! Leaves out export draws that would only write once more what is there.
 //!
 //! Emulated titles repeat most of their export draws every frame. Such a draw changes nothing but
 //! guest memory, and what it writes depends only on the inputs that reach a store. If these are
@@ -7,7 +6,11 @@
 //! view (`memexport::unchanged`), running it again changes nothing.
 //!
 //! Inputs are compared by content, since the title moves them through rings, and always by the
-//! bytes that the host buffer was filled from.
+//! bytes that the host buffer was filled from. If anything isn't known, the draw runs.
+//!
+//! Some shaders also take a note once, and what they write can depend on whether it was taken. All
+//! their runs with the same inputs are equal from the second one on (see `Code::notes_once`), so
+//! only that one or a later one counts.
 use super::*;
 use crate::hle::d3d11x_dxbc::{declared_views, export_inputs, ExportInputs, EXPORT_SLOTS};
 use crate::hle::kernelx::process::enter_no_suspend;
@@ -15,17 +18,23 @@ use std::cell::Cell;
 
 /// The views whose exports `memexport` follows.
 const EXPORT_VIEWS: u64 = 1 << EXPORT_SLOTS[0] | 1 << EXPORT_SLOTS[1];
+const POINT_LIST: u32 = 1;
 /// Longest content that is kept for a comparison, and all of them together.
 const MAX_CONTENT: usize = 1 << 20;
 const CONTENT_BUDGET: usize = 64 << 20;
 /// What a content costs besides its bytes, roughly.
 const CONTENT_EXTRA: usize = 128;
 const MAX_WANTED: usize = 1024;
+/// Limits of a `Store`. A key has at most about 7000 dwords.
+const MAX_KEYS: usize = 4096;
+const KEY_BUDGET: usize = 2 << 20; // dwords
 
-/// Nothing is kept until this is set.
+/// Set once a shader exists whose draws can be left out. Nothing is kept before.
 static ACTIVE: AtomicBool = AtomicBool::new(false);
-/// Numbers of shaders and contents. None is used twice.
-static NEXT: AtomicU64 = AtomicU64::new(2);
+/// Numbers of shaders, contents and programs. None is used twice.
+static NEXT: AtomicU64 = AtomicU64::new(UNBOUND + 1);
+/// Stands for an input that isn't bound, so it reads zeros.
+const UNBOUND: u64 = 1;
 
 fn next() -> u64 { NEXT.fetch_add(1, Ordering::Relaxed) }
 fn active() -> bool { ACTIVE.load(Ordering::Relaxed) }
@@ -63,6 +72,9 @@ impl Shader {
             let set: unsafe extern "system" fn(*mut c_void, *const [u32; 4], u32, *const u32) -> HRESULT =
                 std::mem::transmute(pc_slot(host, 5));
             set(host, &WRITES_NO_VIEWS, 4, &1u32);
+        }
+        if shader.usable() && !ACTIVE.swap(true, Ordering::AcqRel) {
+            crate::xlog_info!("d3d11x: export draws that would repeat their result are left out");
         }
         Some(Arc::new(shader))
     }
@@ -225,6 +237,8 @@ pub(super) struct State {
     unfollowed: [u64; 5],
     /// The host vertex shader, if its draws can be left out.
     vs: Option<(RetainedPc, Arc<Shader>)>,
+    /// The last host pixel shader that was seen to write no views.
+    ps: Option<RetainedPc>,
     /// Running queries that can count draws, with their wrappers or 0.
     queries: Vec<(usize, usize)>,
     memory: Option<Box<Memory>>,
@@ -242,6 +256,71 @@ struct Constants {
 struct Memory {
     /// For the vertex shader, by slot and size class.
     constants: [[Constants; 4]; 14],
+    /// The host views at u56, u60 and u61 with their buffers (see `memexport::view_buffers`). They
+    /// are held, so `views_no` stands for them.
+    views: Option<([RetainedPc; 3], Option<[usize; 3]>)>,
+    views_no: u32,
+    programs: Store<Program>,
+    draws: Store<Draw>,
+    /// Keys of the current draw.
+    program: Vec<u32>,
+    draw: Vec<u32>,
+    /// The current draw runs, and `draw` has all its inputs.
+    pending: bool,
+    /// Its first run tells nothing about the next ones (`ExportInputs::noted`).
+    noted: bool,
+}
+
+/// A shader with the constant buffer rows it uses.
+struct Program {
+    id: u64,
+    /// The guest constant registers that reach an export then. `None` if that isn't found.
+    registers: Option<[u128; 2]>,
+}
+
+struct Draw {
+    /// Result of `memexport::finish`. Empty after a first run that tells nothing.
+    left: Vec<(usize, u64)>,
+    /// Runs since the last time it was left out.
+    runs: u32,
+}
+
+/// Values by key. A quarter goes, the ones that weren't used for the longest time, if there are
+/// too many or if their keys get too long together.
+struct Store<T> {
+    map: HashMap<Box<[u32]>, (u64, T)>,
+    /// All keys together.
+    dwords: usize,
+    clock: u64,
+}
+
+impl<T> Default for Store<T> {
+    fn default() -> Self { Store { map: HashMap::new(), dwords: 0, clock: 0 } }
+}
+
+impl<T> Store<T> {
+    fn get(&mut self, key: &[u32]) -> Option<&mut T> {
+        self.clock += 1;
+        let entry = self.map.get_mut(key)?;
+        entry.0 = self.clock;
+        Some(&mut entry.1)
+    }
+
+    fn insert(&mut self, key: &[u32], value: T) {
+        while !self.map.is_empty() && (self.map.len() >= MAX_KEYS || self.dwords + key.len() > KEY_BUDGET) {
+            let mut ages: Vec<u64> = self.map.values().map(|e| e.0).collect();
+            ages.sort_unstable();
+            let last = ages[ages.len() / 4];
+            self.map.retain(|_, e| e.0 > last);
+            self.dwords = self.map.keys().map(|k| k.len()).sum();
+        }
+        self.clock += 1;
+        if self.map.insert(key.into(), (self.clock, value)).is_none() { self.dwords += key.len(); }
+    }
+
+    fn remove(&mut self, key: &[u32]) {
+        if self.map.remove(key).is_some() { self.dwords -= key.len(); }
+    }
 }
 
 impl State {
@@ -359,6 +438,255 @@ fn counted(queries: &mut Vec<(usize, usize)>) -> bool {
     !queries.is_empty()
 }
 
+// ---- The draws
+
+unsafe fn bound_shader(inner: *mut c_void, getter: usize) -> RetainedPc {
+    let get: unsafe extern "system" fn(*mut c_void, *mut *mut c_void, *mut *mut c_void, *mut u32) =
+        std::mem::transmute(pc_slot(inner, getter));
+    let (mut p, mut classes) = (ptr::null_mut(), 0u32);
+    get(inner, &mut p, ptr::null_mut(), &mut classes);
+    RetainedPc(p)
+}
+
+/// Objects at `N` slots from `start` on, for getters with these arguments.
+unsafe fn bound<const N: usize>(inner: *mut c_void, getter: usize, start: u32, count: u32) -> [RetainedPc; N] {
+    let get: unsafe extern "system" fn(*mut c_void, u32, u32, *mut *mut c_void) =
+        std::mem::transmute(pc_slot(inner, getter));
+    let mut out = [ptr::null_mut::<c_void>(); N];
+    get(inner, start, count.min(N as u32), out.as_mut_ptr());
+    out.map(RetainedPc)
+}
+
+/// The draw may change its color or depth targets.
+unsafe fn writes_targets(inner: *mut c_void, pixel_shader: bool, colors: &[RetainedPc; 8], depth: &RetainedPc) -> bool {
+    if pixel_shader && colors.iter().any(|c| !c.as_ptr().is_null()) {
+        // OMGetBlendState
+        let get: unsafe extern "system" fn(*mut c_void, *mut *mut c_void, *mut [f32; 4], *mut u32) =
+            std::mem::transmute(pc_slot(inner, 91));
+        let (mut blend, mut factor, mut samples) = (RetainedPc(ptr::null_mut()), [0f32; 4], 0u32);
+        get(inner, &mut blend.0, &mut factor, &mut samples);
+        // D3D11_BLEND_DESC: independent targets at 1, then 8 dwords each with the write mask last
+        let mut desc = [0xFu32; 66];
+        if !blend.as_ptr().is_null() {
+            let get_desc: unsafe extern "system" fn(*mut c_void, *mut [u32; 66]) =
+                std::mem::transmute(pc_slot(blend.as_ptr(), 7));
+            get_desc(blend.as_ptr(), &mut desc);
+        }
+        let mask = |i: usize| desc[2 + 8 * if desc[1] != 0 { i } else { 0 } + 7] & 0xF;
+        if samples != 0 && colors.iter().enumerate().any(|(i, c)| !c.as_ptr().is_null() && mask(i) != 0) {
+            return true;
+        }
+    }
+    if depth.as_ptr().is_null() { return false; }
+    // OMGetDepthStencilState
+    let get: unsafe extern "system" fn(*mut c_void, *mut *mut c_void, *mut u32) = std::mem::transmute(pc_slot(inner, 92));
+    let (mut state, mut stencil_ref) = (RetainedPc(ptr::null_mut()), 0u32);
+    get(inner, &mut state.0, &mut stencil_ref);
+    if state.as_ptr().is_null() { return true; }
+    let get_desc: unsafe extern "system" fn(*mut c_void, *mut [u32; 13]) =
+        std::mem::transmute(pc_slot(state.as_ptr(), 7));
+    // D3D11_DEPTH_STENCIL_DESC: depth on, write mask, function, stencil on, masks, operations
+    let mut desc = [0u32; 13];
+    get_desc(state.as_ptr(), &mut desc);
+    let stencil = desc[3] != 0 && desc[4] & 0xFF00 != 0 && [5, 6, 7, 9, 10, 11].iter().any(|&i| desc[i] != 1);
+    desc[0] != 0 && desc[1] != 0 || stencil
+}
+
+/// True if the bound host pixel shader writes no views. `seen`: the last one with that answer. It
+/// is held, so no other one can get its address.
+unsafe fn writes_no_views(seen: &mut Option<RetainedPc>, pixel: *mut c_void) -> bool {
+    if seen.as_ref().is_some_and(|p| p.as_ptr() == pixel) { return true; }
+    // GetPrivateData
+    let get: unsafe extern "system" fn(*mut c_void, *const [u32; 4], *mut u32, *mut u32) -> HRESULT =
+        std::mem::transmute(pc_slot(pixel, 4));
+    let (mut size, mut value) = (4u32, 0u32);
+    if get(pixel, &WRITES_NO_VIEWS, &mut size, &mut value) != S_OK || (size, value) != (4, 1) { return false; }
+    *seen = Some(RetainedPc::from_raw(pixel));
+    true
+}
+
+fn push_number(key: &mut Vec<u32>, n: u64) { key.extend([n as u32, (n >> 32) as u32]); }
+
+/// Four dwords of a constant buffer.
+fn row(bytes: &[u8], row: usize) -> Option<[u32; 4]> {
+    let r = bytes.get(row * 16..row * 16 + 16)?;
+    Some(std::array::from_fn(|i| u32::from_le_bytes([r[i * 4], r[i * 4 + 1], r[i * 4 + 2], r[i * 4 + 3]])))
+}
+
+/// Call it with everything bound for a plain draw. `Ok` if the draw would change nothing, so it
+/// must not be issued. Else call `ran` after it. The registers of the vertex shader are returned
+/// if they had to be decoded.
+pub(super) unsafe fn repeats(
+    this: *mut c_void, inner: *mut c_void, count: u32, start: u32,
+) -> Result<(), Option<Vec<[u32; 4]>>> {
+    let mut registers = None;
+    if active() && look(this, inner, [count, start], &mut registers) == Some(true) { return Ok(()); }
+    Err(registers)
+}
+
+/// `None` if the draw does more than export, or if one of its inputs isn't known.
+unsafe fn look(
+    this: *mut c_void, inner: *mut c_void, args: [u32; 2], registers: &mut Option<Vec<[u32; 4]>>,
+) -> Option<bool> {
+    let state = state(this)?;
+    let v2 = this as *const D3D11ContextXV2Obj;
+    let unfollowed = state.unfollowed();
+    let State { vs, ps, queries, memory, .. } = state;
+    if let Some(m) = memory.as_deref_mut() { m.pending = false; }
+    let (vs, shader) = vs.as_ref()?;
+    let used = shader.inputs.as_ref()?;
+    // The host always has the topology of the title here.
+    if args[0] == 0 || unfollowed != 0 || decode_xbox_v2_topology((*v2).udm_topology) != Some(POINT_LIST) {
+        return None;
+    }
+    if used.cbs >> 14 != 0 || used.cbs != 0 && !(*v2).shader_cb_known[0] || counted(queries) { return None; }
+
+    // Command lists bind to the host only, so it has the last word. VSGetShader, PSGetShader
+    if bound_shader(inner, 76).as_ptr() != vs.as_ptr() { return None; }
+    let pixel = bound_shader(inner, 74);
+    let pixel_shader = !pixel.as_ptr().is_null();
+    if pixel_shader && !writes_no_views(ps, pixel.as_ptr()) { return None; }
+    // GSGetShader (stream output needs one too), HSGetShader, DSGetShader
+    if [82, 98, 102].iter().any(|&g| !bound_shader(inner, g).as_ptr().is_null()) { return None; }
+    let get_predication: unsafe extern "system" fn(*mut c_void, *mut *mut c_void, *mut i32) =
+        std::mem::transmute(pc_slot(inner, 86));
+    let (mut predicate, mut value) = (RetainedPc(ptr::null_mut()), 0i32);
+    get_predication(inner, &mut predicate.0, &mut value);
+    if !predicate.as_ptr().is_null() { return None; }
+
+    // OMGetRenderTargetsAndUnorderedAccessViews with u56 to u63
+    let get_targets: unsafe extern "system" fn(
+        *mut c_void, u32, *mut *mut c_void, *mut *mut c_void, u32, u32, *mut *mut c_void,
+    ) = std::mem::transmute(pc_slot(inner, 90));
+    let (mut colors, mut uavs) = ([ptr::null_mut::<c_void>(); 8], [ptr::null_mut::<c_void>(); 8]);
+    let mut depth = RetainedPc(ptr::null_mut());
+    get_targets(inner, 8, colors.as_mut_ptr(), &mut depth.0, 56, 8, uavs.as_mut_ptr());
+    let (colors, uavs) = (colors.map(RetainedPc), uavs.map(RetainedPc));
+    let [byte, _, _, _, dwords, note, _, _] = uavs;
+    let now_bound = [byte, dwords, note];
+    if writes_targets(inner, pixel_shader, &colors, &depth) { return None; }
+
+    let Memory { constants, views, views_no, programs, draws, program, draw, pending, noted } =
+        &mut **memory.get_or_insert_with(Default::default);
+    if !views.as_ref().is_some_and(|(v, _)| v.iter().zip(&now_bound).all(|(a, b)| a.as_ptr() == b.as_ptr())) {
+        let bufs = memexport::view_buffers(&now_bound);
+        *views = Some((now_bound, bufs));
+        *views_no = views_no.wrapping_add(1);
+        // The number may come round again.
+        if *views_no == 0 { *draws = Store::default(); }
+    }
+    let bufs = views.as_ref()?.1?;
+    if !memexport::views_followed(this, &bufs) { return None; }
+    // Without its view the note is never taken, so no run would be like the next one.
+    if used.noted && bufs[2] == 0 { return None; }
+
+    let (decoded, known) = memexport::current_vertex_registers(inner)?;
+    let regs = &*registers.insert(decoded);
+    if regs.len() != 256 { return None; }
+
+    // The constant buffers: `None` if nothing is bound
+    let mut cbs: [Option<&Constants>; 14] = [None; 14];
+    if used.cbs != 0 {
+        let bufs: [RetainedPc; 14] = bound(inner, 72, 0, 14); // VSGetConstantBuffers
+        for slot in (0..14usize).filter(|s| used.cbs >> s & 1 != 0) {
+            let (buf, size) = (bufs[slot].as_ptr(), (*v2).shader_cb_sizes[0][slot] as usize);
+            if buf.is_null() { continue; }
+            let class = (0..4usize).find(|&c| (*v2).cb_buckets[0][slot][c] == buf)?;
+            let kept = &constants[slot][class];
+            if size == 0 || kept.bytes.len() < size { return None; }
+            cbs[slot] = Some(kept);
+        }
+    }
+    program.clear();
+    push_number(program, shader.id);
+    for slot in (0..14usize).filter(|s| used.cbs >> s & 1 != 0) {
+        program.push(cbs[slot].map_or(0, |c| c.bytes.len() as u32));
+        let Some(cb) = cbs[slot] else { continue };
+        if used.cb_rest >> slot & 1 != 0 {
+            push_number(program, cb.number());
+        } else {
+            for r in (0..128usize).filter(|r| used.cb_rows[slot] >> r & 1 != 0) { program.extend(row(&cb.bytes, r)?); }
+        }
+    }
+    let known_program = programs.get(program).map(|p| (p.id, p.registers));
+    let (id, needed) = known_program.unwrap_or_else(|| {
+        let found = used.registers(&|slot: u32, r: u32| {
+            if slot >= 14 || used.cbs >> slot & 1 == 0 { return None; }
+            cbs[slot as usize].map_or(Some([0; 4]), |c| row(&c.bytes, r as usize))
+        });
+        let id = next();
+        programs.insert(program, Program { id, registers: found });
+        (id, found)
+    });
+    let needed = needed?;
+
+    draw.clear();
+    push_number(draw, id);
+    draw.extend([args[0], args[1], *views_no]);
+    push_number(draw, memexport::other_writes());
+    if used.srvs != 0 && !push_fills(inner, used.srvs, draw) { return None; }
+    for (i, reg) in regs.iter().enumerate().filter(|&(i, _)| needed[i >> 7] >> (i & 127) & 1 != 0) {
+        if known >> (i / 4) & 1 == 0 { return None; }
+        draw.extend(reg);
+    }
+
+    let mut same = false;
+    if let Some(d) = draws.get(draw) {
+        same = memexport::unchanged(this, &mut d.left);
+        if same { d.runs = 0; }
+    }
+    (*pending, *noted) = (!same, used.noted);
+    Some(same)
+}
+
+/// Adds the numbers of what the vertex shader reads at `slots`. False if one isn't known.
+unsafe fn push_fills(inner: *mut c_void, slots: u128, key: &mut Vec<u32>) -> bool {
+    let first = slots.trailing_zeros();
+    let srvs: [RetainedPc; 128] = bound(inner, 84, first, 128 - slots.leading_zeros() - first); // VSGetShaderResources
+    let mut missed = Vec::new();
+    let all = {
+        let _no_suspend = enter_no_suspend();
+        let mut fills = lock(&FILLS);
+        (first..128).filter(|s| slots >> s & 1 != 0).all(|slot| {
+            let srv = srvs[(slot - first) as usize].as_ptr() as usize;
+            if srv == 0 {
+                push_number(key, UNBOUND);
+                return true;
+            }
+            let Some(fill) = fills.as_mut().and_then(|f| f.get_mut(&srv)) else { return false };
+            missed.extend(fill.missed.take());
+            push_number(key, fill.number);
+            true
+        })
+    };
+    for shape in missed { want(shape); }
+    all
+}
+
+/// Remembers the draw that `repeats` has seen last. `left`: result of `memexport::finish`.
+pub(super) unsafe fn ran(this: *mut c_void, left: Vec<(usize, u64)>) {
+    if !active() { return; }
+    if let Some(memory) = state(this).and_then(|s| s.memory.as_deref_mut()) { memory.ran(this, left); }
+}
+
+impl Memory {
+    unsafe fn ran(&mut self, this: *mut c_void, left: Vec<(usize, u64)>) {
+        let Memory { draws, draw, pending, noted, .. } = self;
+        if !std::mem::take(pending) { return; }
+        if left.is_empty() {
+            draws.remove(draw);
+        } else if let Some(d) = draws.get(draw) {
+            d.runs = d.runs.saturating_add(1);
+            // If other draws write the same ranges, only a copy of its own shows what this one leaves.
+            let copy = d.runs <= 8 || d.runs.is_power_of_two();
+            if !memexport::observe(this, &mut d.left, &left, copy) { d.left = left; }
+        } else {
+            // The entry says that it ran. If that gets lost, the count starts again.
+            draws.insert(draw, Draw { left: if *noted { Vec::new() } else { left }, runs: 0 });
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -414,6 +742,26 @@ mod tests {
     }
 
     #[test]
+    fn a_store_stays_in_its_limits_and_keeps_what_is_in_use() {
+        let mut s = Store::default();
+        for i in 0..MAX_KEYS as u32 { s.insert(&[i], i); }
+        assert_eq!((s.map.len(), s.dwords), (MAX_KEYS, MAX_KEYS));
+        assert_eq!(s.get(&[0]), Some(&mut 0));
+        s.insert(&[u32::MAX], 7);
+        assert!(s.map.len() < MAX_KEYS && s.dwords == s.map.len());
+        assert!(s.get(&[0]).is_some() && s.get(&[u32::MAX]).is_some() && s.get(&[1]).is_none());
+        // One key can take the place of all others.
+        let long = vec![1u32; KEY_BUDGET];
+        s.insert(&long, 8);
+        assert_eq!((s.map.len(), s.dwords), (1, KEY_BUDGET));
+        s.insert(&long, 9);
+        s.remove(&[5]);
+        assert_eq!((s.get(&long).copied(), s.dwords), (Some(9), KEY_BUDGET));
+        s.remove(&long);
+        assert_eq!((s.map.len(), s.dwords), (0, 0));
+    }
+
+    #[test]
     fn constants_get_the_number_of_their_content() {
         let mut c = Constants::default();
         let (a, b) = ([0x7Eu8; 24], [0x57u8; 24]);
@@ -461,6 +809,26 @@ mod tests {
             ctx.export_skip.set_shader(4, ptr::null_mut(), None);
             ctx.export_skip.set_shader(0, raw, None);
             assert_eq!(ctx.export_skip.unfollowed(), !0);
+        }
+    }
+
+    #[test]
+    fn a_first_run_with_a_note_that_matters_is_not_remembered() {
+        for noted in [false, true] {
+            let mut m = Memory { noted, draw: vec![1, 2], ..Default::default() };
+            let mut run = |left: &[(usize, u64)], pending| {
+                m.pending = pending;
+                // Without a context nothing is known about older results.
+                unsafe { m.ran(ptr::null_mut(), left.to_vec()); }
+                let Memory { draws, draw, .. } = &mut m;
+                draws.get(draw).map(|d| d.left.clone())
+            };
+            assert_eq!(run(&[(0, 5)], false), None);
+            assert_eq!(run(&[(0, 6)], true), Some(if noted { Vec::new() } else { vec![(0, 6)] }));
+            assert_eq!(run(&[(0, 7)], true), Some(vec![(0, 7)]));
+            // A run that leaves nothing known starts the count again.
+            assert_eq!(run(&[], true), None);
+            assert_eq!(run(&[(0, 8)], true), Some(if noted { Vec::new() } else { vec![(0, 8)] }));
         }
     }
 

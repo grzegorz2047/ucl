@@ -11089,7 +11089,8 @@ unsafe extern "system" fn ctx_draw(this: *mut c_void, vertex_count: u32, start_v
         } else { 0 };
         memexport::diag_draw(this, inner, "Draw", [vertex_count, 1, start_vertex, 0], pt);
     }
-    let exports = memexport::begin(this, inner);
+    let Err(registers) = export_skip::repeats(this, inner, vertex_count, start_vertex) else { return };
+    let exports = memexport::begin_decoded(this, inner, registers);
     let mut drew_expanded = false;
     if (*(this as *const D3D11ContextXObj)).abi_v2 == 1 {
         let udm_topo = (*(this as *const D3D11ContextXV2Obj)).udm_topology;
@@ -11110,7 +11111,8 @@ unsafe extern "system" fn ctx_draw(this: *mut c_void, vertex_count: u32, start_v
         let f: unsafe extern "system" fn(*mut c_void, u32, u32) = std::mem::transmute(pc_slot(inner, 13));
         f(inner, vertex_count, start_vertex);
     }
-    memexport::finish(this, inner, exports, [vertex_count, 1, start_vertex, 0]);
+    let left = memexport::finish(this, inner, exports, [vertex_count, 1, start_vertex, 0]);
+    export_skip::ran(this, left);
 }
 
 unsafe fn draw_quadlist_indexed(

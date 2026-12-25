@@ -643,7 +643,6 @@ pub(super) fn sanitize_xbox_sm5_dxbc(blob: &[u8]) -> SanitizeResult {
 
 /// What can change the bytes that a vertex shader writes through its views. Inputs that only
 /// reach its outputs, like the position, are left out.
-#[allow(dead_code)] // no caller yet
 #[derive(Default)]
 pub(super) struct ExportInputs {
     /// Vertex data, a sampler or a use of the guest constants that isn't followed. Another run
@@ -668,7 +667,6 @@ type Rows<'a> = &'a dyn Fn(u32, u32) -> Option<[u32; 4]>;
 
 impl ExportInputs {
     /// Registers that reach an export with these constant buffers. `None` if a number isn't found.
-    #[allow(dead_code)] // no caller yet
     pub(super) fn registers(&self, row: Rows) -> Option<[u128; 2]> {
         match &self.numbers {
             Some(n) => n.registers(row),

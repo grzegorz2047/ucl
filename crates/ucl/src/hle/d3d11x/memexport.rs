@@ -1457,7 +1457,7 @@ pub(super) unsafe fn diag_draw(this: *mut c_void, inner: *mut c_void, kind: &str
 
 #[cfg(test)]
 thread_local! {
-    static TEST_VERTEX_REGS: std::cell::RefCell<Option<Vec<[u32; 4]>>> =
+    static TEST_VERTEX_REGS: std::cell::RefCell<Option<(Vec<[u32; 4]>, u64)>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -1466,7 +1466,7 @@ thread_local! {
 pub(super) unsafe fn current_vertex_registers(inner: *mut c_void) -> Option<(Vec<[u32; 4]>, u64)> {
     #[cfg(test)]
     if let Some(regs) = TEST_VERTEX_REGS.with(|c| c.borrow().clone()) {
-        return Some((regs, !0));
+        return Some(regs);
     }
     vertex_registers(inner)
 }
@@ -1970,8 +1970,9 @@ mod tests {
     use super::*;
     use super::super::queries::{device_timestamp, wait_on_address, write_timestamp, WAIT_TIMEOUT_HR};
     use windows::Win32::Graphics::Direct3D11::{
-        ID3D11Buffer, ID3D11ShaderResourceView, ID3D11Texture2D, D3D11_MAP_READ,
+        ID3D11Buffer, ID3D11ShaderResourceView, ID3D11Texture2D, D3D11_MAP_READ, D3D11_QUERY, D3D11_QUERY_DESC,
     };
+    use crate::gpu::recomp::runner::skip_test;
 
     #[test]
     fn ctx_draw_expanded_fallback_auto_and_indirect_track_memexport() {
@@ -3288,7 +3289,7 @@ mod tests {
     }
 
     impl WarpExport {
-        fn new(test: &str, data_fmt: u32, width: u32, height: u32, dst_sel: u32) -> Option<Self> {
+        fn new(data_fmt: u32, width: u32, height: u32, dst_sel: u32) -> Option<Self> {
             use crate::hle::d3d11x::tex_watch::tests as watch;
             use windows_sys::Win32::System::Memory::{
                 VirtualAlloc, MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE,
@@ -3298,10 +3299,11 @@ mod tests {
             unsafe {
                 let (mut dev, mut imm) = (None, None);
                 if D3D11CreateDevice(
-                    None, D3D_DRIVER_TYPE_WARP, Default::default(), D3D11_CREATE_DEVICE_FLAG(0), None,
+                    None, D3D_DRIVER_TYPE_WARP, Default::default(), D3D11_CREATE_DEVICE_FLAG(0),
+                    Some(&[D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0]),
                     D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut imm),
                 ).is_err() || fxc("[numthreads(1,1,1)] void main(){}", "cs_5_0").is_none() {
-                    println!("SKIPPED {test}: no D3D11 WARP device or no FXC");
+                    skip_test("no D3D11 WARP device or no FXC");
                     return None;
                 }
                 let (dev, imm): (ID3D11Device, ID3D11DeviceContext) = (dev.unwrap(), imm.unwrap());
@@ -3424,6 +3426,7 @@ mod tests {
             unsafe {
                 crate::hle::d3d11x::tex_watch::unprotect_all();
                 detach(self.this());
+                for v in &VIEWS { v.store(0, Ordering::Release); }
                 VirtualFree(self.va as *mut c_void, 0, MEM_RELEASE);
             }
         }
@@ -3432,8 +3435,7 @@ mod tests {
     #[test]
     fn a_texture_made_from_an_export_stays_after_the_same_bytes_have_landed() {
         use windows_sys::Win32::System::Memory::PAGE_READONLY;
-        const NAME: &str = "a_texture_made_from_an_export_stays_after_the_same_bytes_have_landed";
-        let Some(mut t) = WarpExport::new(NAME, 35, 64, 64, 0xfac) else { return }; // BC1
+        let Some(mut t) = WarpExport::new(35, 64, 64, 0xfac) else { return }; // BC1
         unsafe {
             let srv = loop {
                 let epochs = crate::hle::d3d11x::tex_watch::tests::epochs();
@@ -3490,9 +3492,8 @@ mod tests {
 
     #[test]
     fn an_exported_bgra_texture_stays_bound_while_gpu_and_cpu_update_it_in_turn() {
-        const NAME: &str = "an_exported_bgra_texture_stays_bound_while_gpu_and_cpu_update_it_in_turn";
         // Four bytes per texel, components in the order B, G, R, A.
-        let Some(mut t) = WarpExport::new(NAME, 10, 32, 16, 6 | 5 << 3 | 4 << 6 | 7 << 9) else { return };
+        let Some(mut t) = WarpExport::new(10, 32, 16, 6 | 5 << 3 | 4 << 6 | 7 << 9) else { return };
         unsafe {
             let srv = t.export_and_bind(1);
             let (tex, view) = (WarpExport::texture(srv), ID3D11ShaderResourceView::from_raw_borrowed(&srv).unwrap());
@@ -3516,7 +3517,7 @@ mod tests {
 
     impl VertexRegs {
         fn set(regs: &[[u32; 4]]) -> Self {
-            TEST_VERTEX_REGS.with(|c| *c.borrow_mut() = Some(regs.to_vec()));
+            TEST_VERTEX_REGS.with(|c| *c.borrow_mut() = Some((regs.to_vec(), !0)));
             VertexRegs
         }
     }
@@ -3524,6 +3525,438 @@ mod tests {
     impl Drop for VertexRegs {
         fn drop(&mut self) {
             TEST_VERTEX_REGS.with(|c| *c.borrow_mut() = None);
+        }
+    }
+
+    type CreateShader =
+        unsafe extern "system" fn(*mut c_void, *const c_void, usize, *mut c_void, *mut *mut c_void) -> HRESULT;
+
+    /// An export shader on `WarpExport` whose result depends on a constant buffer, on the guest
+    /// constant register c5, and on a raw buffer.
+    struct Repeated {
+        t: WarpExport,
+        ring: ID3D11Buffer,
+        regs: Vec<[u32; 4]>,
+        uav: RetainedPc,
+        vs: *mut c_void,
+        last: u64,
+    }
+
+    impl Repeated {
+        const VS: &str = "cbuffer B : register(b1) { uint4 k; }\n\
+            Buffer<uint> data : register(t0);\n\
+            Texture1D<uint> table : register(t64);\n\
+            StructuredBuffer<uint4> ring : register(t65);\n\
+            RWBuffer<uint> dwords : register(u60);\n\
+            float4 main(uint id : SV_VertexID) : SV_Position {\n\
+                dwords[id] = k.x * id + ring[table.Load(int2(1, 0)) * 4 + 1].x + data[id & 15];\n\
+                return 0;\n\
+            }";
+
+        unsafe fn new() -> Option<Self> {
+            let mut t = WarpExport::new(10, 32, 16, 0xfac)?;
+            if t.dev.GetFeatureLevel().0 < D3D_FEATURE_LEVEL_11_1.0 {
+                skip_test("no views for vertex shaders");
+                return None;
+            }
+            // Table entry n names block n. The other constant is the stream of `WarpExport`.
+            let table: Vec<u16> = (0..64).collect();
+            let mut regs = vec![[0u32; 4]; 256];
+            regs[0] = [1 << 30, 0x4b00_0000, 6 << 8, (0x96 << 23) | 512];
+            let init = |p: *const c_void| D3D11_SUBRESOURCE_DATA { pSysMem: p, SysMemPitch: 0, SysMemSlicePitch: 0 };
+            let desc = D3D11_TEXTURE1D_DESC {
+                Width: 64, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT(57), // R16_UINT
+                Usage: D3D11_USAGE_DEFAULT, BindFlags: 0x08, ..Default::default()
+            };
+            let mut tex = None;
+            t.dev.CreateTexture1D(&desc, Some(&init(table.as_ptr().cast())), Some(&mut tex)).unwrap();
+            let desc = D3D11_BUFFER_DESC {
+                ByteWidth: 4096, Usage: D3D11_USAGE_DEFAULT, BindFlags: 0x08, MiscFlags: 0x40,
+                StructureByteStride: 16, ..Default::default()
+            };
+            let mut ring: Option<ID3D11Buffer> = None;
+            t.dev.CreateBuffer(&desc, Some(&init(regs.as_ptr().cast())), Some(&mut ring)).unwrap();
+            let (tex, ring) = (tex.unwrap(), ring.unwrap());
+            let mut srvs: [Option<ID3D11ShaderResourceView>; 2] = [None, None];
+            t.dev.CreateShaderResourceView(&tex, None, Some(&mut srvs[0])).unwrap();
+            t.dev.CreateShaderResourceView(&ring, None, Some(&mut srvs[1])).unwrap();
+            t.imm.VSSetShaderResources(64, Some(&srvs));
+
+            // DXGI_FORMAT_R32_UINT, D3D11_UAV_DIMENSION_BUFFER, first element, elements, flags
+            let desc = [42u32, 1, 0, 512, 0];
+            let mut uav = None;
+            t.dev.CreateUnorderedAccessView(&t.view, Some(desc.as_ptr().cast()), Some(&mut uav)).unwrap();
+            let uav = RetainedPc(uav.unwrap().into_raw());
+            for (v, buf) in VIEWS.iter().zip([0, t.view.as_raw() as usize, 0]) { v.store(buf, Ordering::Release); }
+            t.ctx.udm_topology = 1;
+            let mut r = Repeated { t, ring, regs, uav, vs: ptr::null_mut(), last: 0 };
+            r.targets(ptr::null_mut(), ptr::null_mut(), true);
+            r.vs = r.shader(Self::VS, "vs_5_0", dev_create_vs);
+            ctx_vs_set_shader(r.t.this(), r.vs);
+            r.constant(3);
+            r.register(5, 100);
+            r.data(2048, 1);
+            Some(r)
+        }
+
+        unsafe fn shader(&mut self, code: &str, target: &str, create: CreateShader) -> *mut c_void {
+            let code = crate::hle::d3d12x::builtin_shaders::compile_fxc_dynamic(code, target).expect(target);
+            let mut out = ptr::null_mut();
+            let hr = create(self.dev(), code.as_ptr().cast(), code.len(), ptr::null_mut(), &mut out);
+            assert_eq!(hr, S_OK, "{target}");
+            out
+        }
+
+        fn dev(&mut self) -> *mut c_void { (self.t._dw.as_mut() as *mut D3D11DeviceXObj).cast() }
+
+        /// The host's method `slot` of the context.
+        unsafe fn set(&self, slot: usize, object: *mut c_void, value: usize, more: usize) {
+            let f: unsafe extern "system" fn(*mut c_void, *mut c_void, usize, usize) =
+                std::mem::transmute(pc_slot(self.t.imm.as_raw(), slot));
+            f(self.t.imm.as_raw(), object, value, more);
+        }
+
+        unsafe fn targets(&self, color: *mut c_void, depth: *mut c_void, view: bool) {
+            // OMSetRenderTargetsAndUnorderedAccessViews
+            let f: unsafe extern "system" fn(
+                *mut c_void, u32, *const *mut c_void, *mut c_void, u32, u32, *const *mut c_void, *const u32,
+            ) = std::mem::transmute(pc_slot(self.t.imm.as_raw(), 34));
+            let uav = if view { self.uav.as_ptr() } else { ptr::null_mut() };
+            f(self.t.imm.as_raw(), u32::from(!color.is_null()), &color, depth, DWORD_SLOT, 1, &uav, ptr::null());
+        }
+
+        unsafe fn constant(&mut self, k: u32) {
+            let bytes: Vec<u8> = [k, 0, 0, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
+            upload_and_bind_dynamic_cb_imm(self.t.this(), 0, 1, &bytes, None);
+        }
+
+        unsafe fn register(&mut self, i: usize, v: u32) {
+            self.regs[i][0] = v;
+            self.t.imm.UpdateSubresource(&self.ring, 0, None, self.regs.as_ptr().cast(), 0, 0);
+            self.known_registers(!0);
+        }
+
+        fn known_registers(&self, known: u64) {
+            TEST_VERTEX_REGS.with(|c| *c.borrow_mut() = Some((self.regs.clone(), known)));
+        }
+
+        /// Writes the raw buffer and binds the view that its descriptor gets.
+        unsafe fn data(&mut self, at: usize, v: u32) {
+            let va = self.t.va + at;
+            for i in 0..16 { (va as *mut u32).add(i).write_volatile(v); }
+            // 16 records of 4 bytes, R32_UINT
+            let words = [va as u32, (va >> 32) as u32 & 0xFFF | 4 << 16, 16, 4 << 15 | 4 << 12];
+            let srv = get_or_create_raw_gcn_buf_srv(self.t.this(), self.t.imm.as_raw(), words);
+            self.t.imm.VSSetShaderResources(0, Some(&[ID3D11ShaderResourceView::from_raw_borrowed(&srv).cloned()]));
+        }
+
+        /// True if the draw ran.
+        unsafe fn runs(&mut self) -> bool {
+            ctx_draw(self.t.this(), 512, 0);
+            before_cpu_read(self.t.va, WARP_LEN);
+            let gen = self.t.state().lock().unwrap().ranges[0].range_gen;
+            std::mem::replace(&mut self.last, gen) != gen
+        }
+
+        /// The dwords in guest memory that aren't the result for `k` and `sum`.
+        unsafe fn wrong(&self, k: u32, sum: u32) -> usize {
+            let want = (0..512u32).map(|i| (k * i + sum).to_be_bytes());
+            self.t.guest().chunks_exact(4).zip(want).filter(|(a, b)| *a != &b[..]).count()
+        }
+
+        /// True if the draw ran. Its result has to be right in both cases.
+        unsafe fn draw(&mut self, k: u32, sum: u32) -> bool {
+            let ran = self.runs();
+            assert_eq!(self.wrong(k, sum), 0, "wrong result for {k} and {sum}");
+            ran
+        }
+
+        /// True if a draw would be left out.
+        unsafe fn skips(&mut self) -> bool { self.skips_with(512, 0) }
+
+        unsafe fn skips_with(&mut self, count: u32, start: u32) -> bool {
+            export_skip::repeats(self.t.this(), self.t.imm.as_raw(), count, start).is_ok()
+        }
+
+        unsafe fn replay(&mut self, cmd: RecCmd) { replay_recorded_cmds(self.t.this(), &[cmd], 0, false); }
+
+        unsafe fn texture(&self, format: i32, bind: u32) -> ID3D11Texture2D {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: 4, Height: 4, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT(format),
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: bind, ..Default::default()
+            };
+            let mut tex = None;
+            self.t.dev.CreateTexture2D(&desc, None, Some(&mut tex)).unwrap();
+            tex.unwrap()
+        }
+    }
+
+    #[test]
+    fn a_repeated_export_draw_is_left_out_until_an_input_changes() {
+        unsafe {
+            let Some(mut r) = Repeated::new() else { return };
+            assert!(r.draw(3, 101));
+            assert!(!r.draw(3, 101));
+            assert!(!r.skips_with(511, 0) && !r.skips_with(512, 1) && !r.skips_with(0, 0));
+            r.register(5, 200);
+            assert!(r.draw(3, 201));
+            r.register(9, 1); // not used
+            assert!(!r.draw(3, 201));
+            r.constant(4);
+            assert!(r.draw(4, 201));
+            r.constant(3); // both results are known, but only one is there
+            assert!(r.draw(3, 201));
+            assert!(!r.draw(3, 201));
+
+            for v in [2, 1, 2] {
+                r.data(2048, v);
+                assert!(r.draw(3, 200 + v), "{v}");
+                assert!(!r.draw(3, 200 + v), "{v}");
+            }
+            r.data(3072, 2); // the same at another address
+            assert!(!r.draw(3, 202));
+            r.data(3072, 3);
+            assert!(r.draw(3, 203));
+
+            r.t.title_writes();
+            assert!(r.draw(3, 203));
+            overwritten(r.t.view.as_raw());
+            assert!(r.draw(3, 203));
+            r.replay(RecCmd::Draw { count: 3, start: 0 });
+            assert!(r.draw(3, 203));
+            assert!(!r.draw(3, 203));
+            child_release(r.vs);
+        }
+    }
+
+    #[test]
+    fn a_shader_that_exports_what_its_note_tells_runs_twice_first() {
+        // One vertex of the first run finds 0 and exports something else.
+        const VS: &str = "cbuffer B : register(b1) { uint4 k; }\n\
+            Texture1D<uint> table : register(t64);\n\
+            StructuredBuffer<uint4> ring : register(t65);\n\
+            RWBuffer<uint> dwords : register(u60);\n\
+            struct Note { uint taken; uint vertex; };\n\
+            RWStructuredBuffer<Note> note : register(u61);\n\
+            float4 main(uint id : SV_VertexID) : SV_Position {\n\
+                uint found, v = ring[table.Load(int2(1, 0)) * 4 + 1].x;\n\
+                InterlockedCompareExchange(note[0].taken, 0, 1, found);\n\
+                if (!found) { note[0].vertex = id; v = 0xFFFF; }\n\
+                dwords[id] = k.x * id + v;\n\
+                return 0;\n\
+            }";
+        unsafe {
+            let Some(mut r) = Repeated::new() else { return };
+            let vs = r.shader(VS, "vs_5_0", dev_create_vs);
+            ctx_vs_set_shader(r.t.this(), vs);
+            let desc = D3D11_BUFFER_DESC {
+                ByteWidth: 8, Usage: D3D11_USAGE_DEFAULT, BindFlags: 0x80, MiscFlags: 0x40, StructureByteStride: 8,
+                ..Default::default()
+            };
+            let (mut note, mut view) = (None, None);
+            r.t.dev.CreateBuffer(&desc, None, Some(&mut note)).unwrap();
+            let note: ID3D11Buffer = note.unwrap();
+            r.t.dev.CreateUnorderedAccessView(&note, None, Some(&mut view)).unwrap();
+            let view = RetainedPc(view.unwrap().into_raw());
+            r.t.state().lock().unwrap().note = RetainedPc::from_raw(note.as_raw());
+            VIEWS[2].store(note.as_raw() as usize, Ordering::Release);
+
+            // OMSetRenderTargetsAndUnorderedAccessViews with u60 and u61
+            let set: unsafe extern "system" fn(
+                *mut c_void, u32, *const *mut c_void, *mut c_void, u32, u32, *const *mut c_void, *const u32,
+            ) = std::mem::transmute(pc_slot(r.t.imm.as_raw(), 34));
+            let bind = |r: &Repeated, note: *mut c_void| {
+                let views = [r.uav.as_ptr(), note];
+                set(r.t.imm.as_raw(), 0, ptr::null(), ptr::null_mut(), DWORD_SLOT, 2, views.as_ptr(), ptr::null());
+            };
+            // Without the view of the note every run is a first one.
+            bind(&r, ptr::null_mut());
+            for _ in 0..3 { assert!(r.runs()); }
+            bind(&r, view.as_ptr());
+            for _ in 0..2 {
+                r.t.imm.UpdateSubresource(&note, 0, None, [0u32; 2].as_ptr().cast(), 0, 0);
+                overwritten(note.as_raw());
+                assert!(r.runs());
+                assert_eq!(r.wrong(3, 100), 1);
+                assert!(r.draw(3, 100));
+                assert!(!r.draw(3, 100));
+            }
+            // Other inputs count from the start, though the note is taken by now.
+            r.constant(4);
+            assert!(r.draw(4, 100) && r.draw(4, 100) && !r.draw(4, 100));
+            for shader in [vs, r.vs] { child_release(shader); }
+        }
+    }
+
+    /// Each step makes a draw run that would be left out else.
+    #[test]
+    fn a_draw_that_does_more_than_export_or_has_an_unknown_input_runs() {
+        unsafe {
+            let Some(mut r) = Repeated::new() else { return };
+            let none = ptr::null_mut::<c_void>();
+            let this = r.t.this();
+            assert!(r.draw(3, 101) && !r.draw(3, 101));
+
+            r.known_registers(!(1 << 2)); // c8 to c11, not used
+            assert!(r.skips());
+            r.known_registers(!(1 << 1));
+            assert!(!r.skips());
+            r.known_registers(!0);
+            r.t.ctx.shader_cb_known[0] = false;
+            assert!(!r.skips());
+            r.t.ctx.shader_cb_known[0] = true;
+            r.t.ctx.udm_topology = 4;
+            assert!(!r.skips());
+            r.t.ctx.udm_topology = 1;
+            assert!(r.skips());
+
+            // A view that nobody has filled here
+            let desc = D3D11_BUFFER_DESC {
+                ByteWidth: 64, Usage: D3D11_USAGE_DEFAULT, BindFlags: 0x08, ..Default::default()
+            };
+            let mut buf = None;
+            r.t.dev.CreateBuffer(&desc, None, Some(&mut buf)).unwrap();
+            let desc = [42u32, 1, 0, 16, 0, 0];
+            let mut srv = None;
+            r.t.dev.CreateShaderResourceView(&buf.unwrap(), Some(desc.as_ptr().cast()), Some(&mut srv)).unwrap();
+            r.t.imm.VSSetShaderResources(0, Some(&[srv]));
+            assert!(!r.skips());
+            r.data(2048, 1);
+            assert!(r.skips());
+
+            let query = |kind: i32| {
+                let mut q = None;
+                r.t.dev.CreateQuery(&D3D11_QUERY_DESC { Query: D3D11_QUERY(kind), MiscFlags: 0 }, Some(&mut q)).unwrap();
+                q.unwrap().into_raw()
+            };
+            // D3D11_QUERY_OCCLUSION twice, D3D11_QUERY_TIMESTAMP_DISJOINT
+            let (occlusion, recorded, disjoint) = (query(1), RetainedPc(query(1)), query(3));
+            let dev = r.dev();
+            let [occlusion, disjoint] = [occlusion, disjoint].map(|q| wrap_child(q, ChildKind::State, dev));
+            ctx_begin(this, disjoint);
+            assert!(r.skips());
+            ctx_end(this, disjoint);
+            ctx_begin(this, occlusion);
+            assert!(!r.skips());
+            ctx_end(this, occlusion);
+            assert!(r.skips());
+            ctx_begin(this, occlusion); // it never ends
+            assert!(!r.skips());
+            child_release(occlusion);
+            assert!(r.skips());
+            r.replay(RecCmd::Begin(RetainedPc::from_raw(recorded.as_ptr())));
+            assert!(!r.skips());
+            r.replay(RecCmd::End(RetainedPc::from_raw(recorded.as_ptr())));
+            assert!(r.skips());
+
+            // D3D11_QUERY_OCCLUSION_PREDICATE
+            let desc = D3D11_QUERY_DESC { Query: D3D11_QUERY(5), MiscFlags: 0 };
+            let mut predicate = None;
+            r.t.dev.CreatePredicate(&desc, Some(&mut predicate)).unwrap();
+            let predicate = RetainedPc(predicate.unwrap().into_raw());
+            for slot in [27, 28] { r.set(slot, predicate.as_ptr(), 0, 0); } // Begin, End
+            r.set(30, predicate.as_ptr(), 1, 0); // SetPredication
+            assert!(!r.skips());
+            r.set(30, none, 0, 0);
+            assert!(r.skips());
+
+            let types = "struct C { float e[3] : SV_TessFactor; float i : SV_InsideTessFactor; };\n\
+                struct P { float4 p : SV_Position; };\n";
+            let hs = format!("{types}C pc(InputPatch<P, 3> v) {{ C c = (C)0; return c; }}\n\
+                [domain(\"tri\")] [partitioning(\"integer\")] [outputtopology(\"triangle_cw\")]\n\
+                [outputcontrolpoints(3)] [patchconstantfunc(\"pc\")]\n\
+                P main(InputPatch<P, 3> v, uint n : SV_OutputControlPointID) {{ return v[n]; }}");
+            let ds = format!("{types}[domain(\"tri\")] float4 main(C c, float3 u : SV_DomainLocation,\n\
+                const OutputPatch<P, 3> v) : SV_Position {{ return v[0].p * u.x; }}");
+            let gs = format!("{types}[maxvertexcount(1)]\n\
+                void main(point P v[1], inout PointStream<P> s) {{ s.Append(v[0]); }}");
+            type Set = unsafe extern "system" fn(*mut c_void, *mut c_void);
+            let stages: [(&str, &str, CreateShader, Set); 4] = [
+                (&hs, "hs_5_0", dev_create_hs, ctx_hs_set_shader),
+                (&ds, "ds_5_0", dev_create_ds, ctx_ds_set_shader),
+                (&gs, "gs_5_0", dev_create_gs, ctx_gs_set_shader),
+                ("RWBuffer<uint> b : register(u2); float4 main() : SV_Target { b[0] = 1; return 0; }",
+                    "ps_5_0", dev_create_ps, ctx_ps_set_shader),
+            ];
+            for (code, target, create, set) in stages {
+                let shader = r.shader(code, target, create);
+                set(this, shader);
+                assert!(!r.skips(), "{target}");
+                set(this, none);
+                assert!(r.skips(), "{target}");
+                child_release(shader);
+            }
+
+            // Command lists: a shader that writes the view, and any vertex shader
+            r.replay(RecCmd::SetShader { pc_slot: 9, obj: RetainedPc(none), views: 1 << DWORD_SLOT });
+            assert!(!r.skips());
+            ctx_ps_set_shader(this, none);
+            assert!(r.skips());
+            let obj = RetainedPc::from_raw(unwrap_pc_child(r.vs));
+            r.replay(RecCmd::SetShader { pc_slot: 11, obj, views: 1 << DWORD_SLOT });
+            assert!(!r.skips());
+            ctx_vs_set_shader(this, r.vs);
+            assert!(r.skips());
+
+            // A pixel shader matters if it can write a target.
+            let ps = r.shader("float4 main() : SV_Target { return 1; }", "ps_5_0", dev_create_ps);
+            ctx_ps_set_shader(this, ps);
+            assert!(r.skips());
+            let mut color = None;
+            r.t.dev.CreateRenderTargetView(&r.texture(28, 0x20), None, Some(&mut color)).unwrap(); // R8G8B8A8_UNORM
+            let color = RetainedPc(color.unwrap().into_raw());
+            r.targets(color.as_ptr(), none, true);
+            assert!(!r.skips());
+            // D3D11_BLEND_DESC without a write mask
+            let mut desc = [0u32; 66];
+            for target in desc[2..].chunks_mut(8) { target.copy_from_slice(&[0, 2, 1, 1, 2, 1, 1, 0]); }
+            let mut blend = None;
+            r.t.dev.CreateBlendState(desc.as_ptr().cast(), Some(&mut blend)).unwrap();
+            let blend = RetainedPc(blend.unwrap().into_raw());
+            r.set(35, blend.as_ptr(), 0, 0xFFFF_FFFF); // OMSetBlendState
+            assert!(r.skips());
+            r.set(35, none, 0, 0xFFFF_FFFF);
+            ctx_ps_set_shader(this, none);
+            assert!(r.skips());
+
+            let mut depth = None;
+            r.t.dev.CreateDepthStencilView(&r.texture(45, 0x40), None, Some(&mut depth)).unwrap(); // D24_UNORM_S8_UINT
+            let depth = RetainedPc(depth.unwrap().into_raw());
+            r.targets(none, depth.as_ptr(), true);
+            assert!(!r.skips(), "the default writes depth");
+            // Depth writes, stencil, its operation if both tests pass: keep or count up
+            for (writes, stencil, pass, skips) in
+                [(0, 0, 4, true), (0, 1, 1, true), (0, 1, 4, false), (1, 0, 1, false)]
+            {
+                let desc = [writes, writes, 8, stencil, 0xFFFF, 1, 1, pass, 8, 1, 1, 1, 8u32];
+                let mut state = None;
+                r.t.dev.CreateDepthStencilState(desc.as_ptr().cast(), Some(&mut state)).unwrap();
+                let state = RetainedPc(state.unwrap().into_raw());
+                r.set(36, state.as_ptr(), 0, 0); // OMSetDepthStencilState
+                assert_eq!(r.skips(), skips, "{writes} {stencil} {pass}");
+            }
+
+            // Without the view, and with it again: what is known about a view goes with it.
+            r.targets(none, none, false);
+            assert!(!r.skips());
+            r.targets(none, none, true);
+            assert!(r.draw(3, 101) && !r.draw(3, 101));
+
+            // A buffer that can be a target too
+            for (bind, refused) in [(0x80, false), (0xA0, true)] {
+                let desc = D3D11_BUFFER_DESC {
+                    ByteWidth: 64, Usage: D3D11_USAGE_DEFAULT, BindFlags: bind, ..Default::default()
+                };
+                let (mut buf, mut uav) = (None, None);
+                r.t.dev.CreateBuffer(&desc, None, Some(&mut buf)).unwrap();
+                let buf: ID3D11Buffer = buf.unwrap();
+                let desc = [42u32, 1, 0, 16, 0]; // R32_UINT
+                r.t.dev.CreateUnorderedAccessView(&buf, Some(desc.as_ptr().cast()), Some(&mut uav)).unwrap();
+                let views = [RetainedPc(none), RetainedPc(none), RetainedPc(uav.unwrap().into_raw())];
+                assert_eq!(view_buffers(&views).is_none(), refused);
+            }
+            for w in [r.vs, ps, disjoint] { child_release(w); }
         }
     }
 
