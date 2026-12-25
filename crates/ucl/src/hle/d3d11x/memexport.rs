@@ -798,11 +798,11 @@ impl Range {
             return;
         }
         let (len, va) = (self.data.len(), self.va[0]);
-        super::tex_watch::before_kernel_write(va, len);
         let result = std::slice::from_raw_parts(m.p_data as *const u8, len);
         let mut last_ok_page: Option<usize> = None;
-        // Write only what the shader changed. Check writability per 4 KiB page and
-        // skip any dword whose live guest value already changed since `self.data`.
+        // Write only what the shader changed. Check writability per 4 KiB page, which also ends
+        // the watch of that page, and skip any dword whose live guest value already changed since
+        // `self.data`. Pages without a change stay watched, so what was made from them stays valid.
         let (changed, copied) = merge_checked(&mut self.data, result, self.dword, |at, old, new| {
             let Some(dst_addr) = va.checked_add(at) else {
                 return false;
@@ -1603,6 +1603,51 @@ mod tests {
         let mut rf = mock_range([va, 0], 8, 0, Some(overwritten_epoch(false)));
         unsafe { rf.take((&mut fctx as *mut MockCtx).cast()); }
         assert_eq!(rf.host, None);
+    }
+
+    #[test]
+    fn landing_ends_the_watch_only_of_pages_that_change() {
+        use crate::hle::d3d11x::tex_watch::tests as watch;
+        use windows_sys::Win32::System::Memory::{
+            VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READONLY, PAGE_READWRITE,
+        };
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _watch = watch::lock();
+        unsafe {
+            let p = VirtualAlloc(ptr::null(), 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            let va = p as usize;
+            assert_ne!(va, 0);
+            let pages = [va, va + 4096];
+            let prot = || pages.map(|a| page_protect(a));
+            // Returns the protection afterwards, or `None` if another test has ended the watch.
+            let land = |result: &[u8]| {
+                let epochs = watch::epochs();
+                watch::watch_pages(&pages);
+                let mut data = mock_range([va, 0], 8192, 0, Some(overwritten_epoch(false)));
+                data.data.copy_from_slice(std::slice::from_raw_parts(va as *const u8, 8192));
+                let mut ctx = mock_ctx(result, &[]);
+                data.fetch((&mut ctx as *mut MockCtx).cast());
+                data.take((&mut ctx as *mut MockCtx).cast());
+                assert!(data.host.is_some());
+                assert_eq!(std::slice::from_raw_parts(va as *const u8, 8192), result);
+                let after = prot();
+                (watch::epochs() == epochs).then_some(after)
+            };
+            let mut result = vec![0u8; 8192];
+            // The draw has written what was there before.
+            let same = (0..100).find_map(|_| land(&result));
+            assert_eq!(same, Some([PAGE_READONLY; 2]));
+            // Now it changes one dword of the second page.
+            let one = (1..100).find_map(|n| {
+                result[4096 + 8] = n;
+                watch::rest();
+                land(&result)
+            });
+            assert_eq!(one, Some([PAGE_READONLY, PAGE_READWRITE]));
+
+            crate::hle::d3d11x::tex_watch::unprotect_all();
+            assert_ne!(VirtualFree(p, 0, MEM_RELEASE), 0);
+        }
     }
 
     #[test]

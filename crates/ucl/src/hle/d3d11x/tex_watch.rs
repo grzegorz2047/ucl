@@ -298,7 +298,7 @@ pub(super) fn on_frame() {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_RELEASE, MEM_RESERVE};
 
@@ -330,6 +330,28 @@ mod tests {
             st.sys_writes.clear();
             st.sys_full_until = None;
         });
+    }
+
+    /// Keeps the tests of this module away while another one uses the watch.
+    pub(in crate::hle::d3d11x) fn lock() -> std::sync::MutexGuard<'static, ()> {
+        let guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+        guard
+    }
+
+    pub(in crate::hle::d3d11x) fn watch_pages(pages: &[usize]) {
+        let info = pages.iter().map(|&p| ((910, p), vec![p])).collect();
+        arm_pages_at(pages[0], pages.len() * PAGE, era32::map_epoch(), info, th, Instant::now());
+    }
+
+    /// Forgets which pages were written often, as those are not watched for a while.
+    pub(in crate::hle::d3d11x) fn rest() {
+        with_state(|st| { st.write_hist.clear(); st.hot_until.clear(); });
+    }
+
+    /// Changes when a test on another thread maps guest memory, which ends every watch.
+    pub(in crate::hle::d3d11x) fn epochs() -> (u64, u64) {
+        with_state(|_| (era32::map_epoch(), WATCH_EPOCH.load(Ordering::Acquire)))
     }
 
     #[test]
