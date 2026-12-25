@@ -3785,6 +3785,52 @@ mod tests {
     }
 
     #[test]
+    fn draws_with_either_host_shader_of_a_converted_shader_are_left_out() {
+        const PS: &str = "Texture1D<uint> table : register(t64);\n\
+            StructuredBuffer<float4> ring : register(t65);\n\
+            float4 main() : SV_Target { return ring[table.Load(int2(1, 0)) * 4]; }";
+        unsafe {
+            D3D11_STD_ABI.store(false, Ordering::Release);
+            D3D11X_ABI_V2.store(true, Ordering::Release);
+            let Some(mut r) = Repeated::new() else { return };
+            let this = r.t.this();
+            let converted = |w: *mut c_void| {
+                let pc = (*w.cast::<D3D11ChildObj>()).table_shader.as_ptr();
+                assert!(!pc.is_null());
+                pc
+            };
+            assert!(r.draw(3, 101) && !r.draw(3, 101));
+            // `constant_ring` binds the other shader on the host together with a view of a buffer.
+            r.set(11, converted(r.vs), 0, 0); // VSSetShader
+            assert!(r.skips());
+            let table: Vec<u16> = (0..64).collect();
+            let desc = D3D11_BUFFER_DESC {
+                ByteWidth: 128, Usage: D3D11_USAGE_DEFAULT, BindFlags: 0x08, ..Default::default()
+            };
+            let init = D3D11_SUBRESOURCE_DATA { pSysMem: table.as_ptr().cast(), SysMemPitch: 0, SysMemSlicePitch: 0 };
+            let (mut buf, mut view) = (None, None);
+            r.t.dev.CreateBuffer(&desc, Some(&init), Some(&mut buf)).unwrap();
+            let buf: ID3D11Buffer = buf.unwrap();
+            let desc = [57u32, 1, 0, 64, 0, 0]; // R16_UINT, a buffer with 64 elements
+            r.t.dev.CreateShaderResourceView(&buf, Some(desc.as_ptr().cast()), Some(&mut view)).unwrap();
+            r.t.imm.VSSetShaderResources(64, Some(&[view]));
+            r.register(5, 200);
+            assert!(r.draw(3, 201) && !r.draw(3, 201));
+            r.set(11, ptr::null_mut(), 0, 0);
+            assert!(!r.skips());
+            ctx_vs_set_shader(this, r.vs); // the one as it came
+            assert!(r.skips());
+
+            let ps = r.shader(PS, "ps_5_0", dev_create_ps);
+            r.set(9, converted(ps), 0, 0); // PSSetShader
+            assert!(r.skips());
+            ctx_ps_set_shader(this, ps);
+            assert!(r.skips());
+            for w in [r.vs, ps] { child_release(w); }
+        }
+    }
+
+    #[test]
     fn a_shader_that_exports_what_its_note_tells_runs_twice_first() {
         // One vertex of the first run finds 0 and exports something else.
         const VS: &str = "cbuffer B : register(b1) { uint4 k; }\n\
