@@ -482,12 +482,17 @@ impl GuestPriority {
                         .changed
                         .wait_while(a, |a| a.changing && a.park_requested)
                         .unwrap();
-                    let _active = Active::enter(self, 1);
+                    let active = Active::enter(self, 1);
                     a.condvar_parked = false;
-                    if a.priority.is_some_and(|p| p >= RUNNABLE) && a.issued == a.applied && !a.handoff_held {
+                    if a.priority.is_some_and(|p| p >= RUNNABLE) && a.issued == a.applied {
                         a.woken_in_swap = false;
+                        self.entered_voluntary_swap.store(false, Ordering::SeqCst);
+                        if a.handoff_held {
+                            self.wait_parked(active, a, None);
+                            return fnd::STATUS_SUCCESS;
+                        }
                         drop(a);
-                        drop(_active);
+                        drop(active);
                         self.release_deferred_wakes();
                         return fnd::STATUS_SUCCESS;
                     }
@@ -506,8 +511,13 @@ impl GuestPriority {
                         .0;
                     let active = Active::enter(self, 2);
                     a.condvar_parked = false;
-                    if a.priority.is_some_and(|p| p >= RUNNABLE) && a.issued == a.applied && !a.handoff_held {
+                    if a.priority.is_some_and(|p| p >= RUNNABLE) && a.issued == a.applied {
                         a.woken_in_swap = false;
+                        self.entered_voluntary_swap.store(false, Ordering::SeqCst);
+                        if a.handoff_held {
+                            self.wait_parked(active, a, None);
+                            return fnd::STATUS_SUCCESS;
+                        }
                         drop(a);
                         drop(active);
                         self.release_deferred_wakes();
@@ -3615,5 +3625,192 @@ mod abort_review {
         assert!(state.busy() && state.inside());
         drop(g);
         assert!(!state.busy() && !state.inside());
+    }
+
+    #[test]
+    fn handoff_held_during_self_demote_wait_does_not_lose_wake() {
+        use std::sync::mpsc;
+
+        for in_flight_branch in [false, true] {
+            let holder = Arc::new(GuestPriority { tid: 500, ..Default::default() });
+            let target = Arc::new(GuestPriority { tid: 501, ..Default::default() });
+            holder.set(RUNNABLE, false, || 0);
+            holder.set(RUNNABLE + 1, false, || 0);
+            target.set(RUNNABLE, false, || 0);
+
+            {
+                let mut a = target.assignment.lock().unwrap();
+                a.issued = 1;
+                if in_flight_branch {
+                    a.applied = 0;
+                } else {
+                    a.applied = 1;
+                    a.changing = true;
+                    a.park_requested = true;
+                }
+            }
+
+            let (done_tx, done_rx) = mpsc::channel();
+            let target_t = Arc::clone(&target);
+            let worker = std::thread::spawn(move || {
+                let st = target_t.assign_with_handoff_and_resumer(
+                    &target_t, PARKED, false, true, true, None, || 0, |_| {}, |_| true, |_| true,
+                );
+                let _ = done_tx.send(st);
+            });
+
+            // Wait until the worker is parked inside the branch under test.
+            let wait_start = std::time::Instant::now();
+            loop {
+                let parked = target.assignment.lock().unwrap().condvar_parked;
+                if parked || wait_start.elapsed() > Duration::from_secs(2) {
+                    assert!(parked, "worker never entered wait (in_flight={in_flight_branch})");
+                    break;
+                }
+                std::thread::yield_now();
+            }
+
+            // Deliver a runnable wake while keeping handoff_held true, then release the wait condition.
+            {
+                let mut a = target.assignment.lock().unwrap();
+                a.priority = Some(RUNNABLE);
+                target.target_native.store(RUNNABLE, Ordering::SeqCst);
+                a.handoff_held = true;
+                a.handoff_holder = holder.tid;
+                a.changing = false;
+                a.park_requested = false;
+                a.applied = a.issued;
+                holder.deferred_wake.lock().unwrap().push(Arc::clone(&target));
+                holder.has_deferred.store(true, Ordering::SeqCst);
+                target.changed.notify_all();
+            }
+
+            // Give the worker a chance to re-enter wait_parked with handoff_held=true
+            // (on the old code, it overwrites priority with PARKED and blocks forever).
+            std::thread::sleep(Duration::from_millis(15));
+            holder.release_deferred_wakes_with(|_| true);
+
+            let res = done_rx.recv_timeout(Duration::from_secs(2));
+            if res.is_err() {
+                // Unblock the worker on failure so the test process does not hang.
+                let mut a = target.assignment.lock().unwrap();
+                a.handoff_held = false;
+                a.priority = Some(RUNNABLE);
+                target.changed.notify_all();
+            }
+            let st = res.expect("self-demote wait lost wake while handoff_held was true");
+            worker.join().unwrap();
+            assert_eq!(st, fnd::STATUS_SUCCESS);
+            assert_eq!(target.query(false, Duration::ZERO), Some(RUNNABLE));
+        }
+    }
+
+    #[test]
+    fn external_demotion_during_handoff_wait_keeps_thread_parked() {
+        // The worker gives up the handoff after 25 ms. On a busy machine that can be too early.
+        assert!((0..5).any(|_| external_demotion_during_handoff_wait()), "the handoff ended early five times");
+    }
+
+    /// False if the worker gave up the handoff before the demotion.
+    fn external_demotion_during_handoff_wait() -> bool {
+        use std::sync::mpsc;
+
+        let holder = Arc::new(GuestPriority { tid: 510, ..Default::default() });
+        let target = Arc::new(GuestPriority { tid: 511, ..Default::default() });
+        holder.set(RUNNABLE, false, || 0);
+        holder.set(RUNNABLE + 1, false, || 0);
+        target.set(RUNNABLE, false, || 0);
+
+        {
+            let mut a = target.assignment.lock().unwrap();
+            a.issued = 1;
+            a.applied = 1;
+            a.changing = true;
+            a.park_requested = true;
+        }
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let target_t = Arc::clone(&target);
+        let worker = std::thread::spawn(move || {
+            let st = target_t.assign_with_handoff_and_resumer(
+                &target_t, PARKED, false, true, true, None, || 0, |_| {}, |_| true, |_| true,
+            );
+            let _ = done_tx.send(st);
+        });
+
+        let wait_start = std::time::Instant::now();
+        loop {
+            let parked = target.assignment.lock().unwrap().condvar_parked;
+            if parked || wait_start.elapsed() > Duration::from_secs(2) {
+                assert!(parked, "worker never entered park_requested wait");
+                break;
+            }
+            std::thread::yield_now();
+        }
+
+        {
+            let mut a = target.assignment.lock().unwrap();
+            a.priority = Some(RUNNABLE);
+            target.target_native.store(RUNNABLE, Ordering::SeqCst);
+            a.handoff_held = true;
+            a.handoff_holder = holder.tid;
+            a.changing = false;
+            a.park_requested = false;
+            holder.deferred_wake.lock().unwrap().push(Arc::clone(&target));
+            holder.has_deferred.store(true, Ordering::SeqCst);
+            target.changed.notify_all();
+        }
+
+        // Wait until the worker has moved into wait_parked under handoff_held.
+        let handoff_start = std::time::Instant::now();
+        loop {
+            let a = target.assignment.lock().unwrap();
+            let in_handoff = a.condvar_parked && a.handoff_held;
+            let given_up = !a.handoff_held;
+            drop(a);
+            if given_up {
+                worker.join().unwrap();
+                return false;
+            }
+            if in_handoff && handoff_start.elapsed() >= Duration::from_millis(5) {
+                break;
+            }
+            assert!(handoff_start.elapsed() < Duration::from_secs(2), "worker never held at handoff");
+            std::thread::yield_now();
+        }
+
+        // External demotion during handoff wait must park without invoking transition.
+        let transition_called = Arc::new(AtomicBool::new(false));
+        let tc = Arc::clone(&transition_called);
+        let st = target.assign_with_handoff_and_resumer(
+            &holder, PARKED, true, false, true, Some(&target), || 0, |_| {},
+            |_| { tc.store(true, Ordering::SeqCst); true }, |_| true,
+        );
+        assert_eq!(st, fnd::STATUS_SUCCESS);
+        if transition_called.load(Ordering::SeqCst) && done_rx.recv_timeout(Duration::from_secs(2)).is_ok() {
+            worker.join().unwrap();
+            return false;
+        }
+        assert!(!transition_called.load(Ordering::SeqCst), "condvar-parked target must not trigger suspend transition");
+
+        holder.release_deferred_wakes_with(|_| true);
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(40)).is_err(),
+            "externally demoted worker must remain parked after handoff release"
+        );
+        assert_eq!(target.query(false, Duration::ZERO), Some(PARKED));
+
+        // Wake it externally to finish cleanly.
+        assert_eq!(
+            target.assign_with_handoff_and_resumer(
+                &holder, RUNNABLE, true, false, true, Some(&target), || 0, |_| {}, |_| true, |_| true,
+            ),
+            fnd::STATUS_SUCCESS,
+        );
+        let worker_st = done_rx.recv_timeout(Duration::from_secs(2)).expect("worker did not wake after external RUNNABLE");
+        worker.join().unwrap();
+        assert_eq!(worker_st, fnd::STATUS_SUCCESS);
+        assert_eq!(target.query(false, Duration::ZERO), Some(RUNNABLE));
+        true
     }
 }
