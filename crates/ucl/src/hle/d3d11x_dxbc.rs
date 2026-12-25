@@ -51,7 +51,7 @@ const OP_DCL_RESOURCE: u32 = 0x58;
 const OP_DCL_TEMPS: u32 = 0x68;
 const OP_BFI: u32 = 0x8C;
 const OP_DCL_RESOURCE_STRUCTURED: u32 = 0xA2;
-const OP_F32TOF16: u32 = 0xD1;
+const OP_F32TOF16: u32 = 0x82;
 
 // Xbox One extended SM5.0 opcodes (>= 0xF0)
 const XB_BALLOT64: u32 = 0x0F4;
@@ -238,7 +238,7 @@ fn op_sel_lane(src: &[u32], lane: u32) -> Vec<u32> {
 }
 
 fn is_dcl_opcode(op: u32) -> bool {
-    matches!(op, 0x58..=0x6F | 0x93..=0xA8 | 0xD5..=0xD6)
+    matches!(op, 0x58..=0x6A | 0x8F..=0xA2 | 0xCE)
 }
 
 enum RewriteShex {
@@ -1993,7 +1993,7 @@ mod tests {
                 imad_seen = true;
             } else if op == OP_BFI {
                 bfi_count += 1;
-            } else if op == OP_F32TOF16 {
+            } else if op == 0x82 {
                 f32tof16_count += 1;
             }
             idx += ln;
@@ -2433,5 +2433,39 @@ mod tests {
             device.unwrap().CreateVertexShader(&patched, None, Some(&mut shader)).unwrap();
             assert!(shader.is_some());
         }
+    }
+
+    #[test]
+    fn dcl_opcode_classification_and_f32tof16_match_sm5() {
+        assert_eq!(OP_F32TOF16, 0x82);
+        for op in 0x58..=0x6A { assert!(is_dcl_opcode(op), "{op:#x}"); }
+        for op in 0x6B..=0x6F { assert!(!is_dcl_opcode(op), "{op:#x}"); }
+        for op in 0x8F..=0xA2 { assert!(is_dcl_opcode(op), "{op:#x}"); }
+        for op in 0xA3..=0xA8 { assert!(!is_dcl_opcode(op), "{op:#x}"); }
+        assert!(!is_dcl_opcode(0x57) && !is_dcl_opcode(0x8E) && !is_dcl_opcode(0xCD) && !is_dcl_opcode(0xCF));
+        assert!(is_dcl_opcode(0xCE));
+        assert!(!is_dcl_opcode(0xD5) && !is_dcl_opcode(0xD6));
+
+        // ld_raw (0xA5) is an executable instruction, not a declaration.
+        let mut with_exec = vec![
+            0x0005_0050, 0, // cs_5_0
+            0x0000_1035, 5, 0x2B, 0x10050, 0x8000_0007, // CUSTOMDATA cls=2
+            0x0100_086A, // dcl_globalFlags
+            0x0100_00A5, // ld_raw (1 dword stub for has_exec check)
+        ];
+        with_exec[1] = with_exec.len() as u32;
+        let dxbc_exec = build_dxbc(&[(b"SHEX", &words_to_bytes(&with_exec))]);
+        assert!(matches!(sanitize_xbox_sm5_dxbc(&dxbc_exec), SanitizeResult::Patched(_)));
+
+        // dcl_gs_instance_count (0xCE) and dcl_stream (0x8F) are declarations, not body.
+        let mut dcls_only = vec![
+            0x0002_0050, 0, // gs_5_0
+            0x0000_1035, 5, 0x2B, 0x10050, 0x8000_0007, // CUSTOMDATA cls=2
+            0x0100_008F, // dcl_stream
+            0x0200_00CE, 1, // dcl_gs_instance_count 1
+        ];
+        dcls_only[1] = dcls_only.len() as u32;
+        let dxbc_dcl = build_dxbc(&[(b"SHEX", &words_to_bytes(&dcls_only))]);
+        assert_eq!(sanitize_xbox_sm5_dxbc(&dxbc_dcl), SanitizeResult::UnsupportedMicrocode);
     }
 }
