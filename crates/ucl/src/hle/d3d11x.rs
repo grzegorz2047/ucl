@@ -25,6 +25,7 @@ mod queries;
 mod slot_diag;
 pub(crate) mod tex_watch;
 mod trident;
+mod vb_cache;
 
 use std::ffi::c_void;
 use std::ptr;
@@ -4085,6 +4086,7 @@ struct D3D11ContextXV2Obj {
     ce_uav_seeds: [Vec<u8>; 8],            // pre-dispatch baseline bytes for diff-only UAV readback
     cs_uav_mask: u16,                      // 0x100 | bitmask of currently bound CS u0..u7 (0 = unknown)
     trident_ib_ring: Mutex<trident::IbRing>,
+    inline_vbs: vb_cache::VbCache,         // buffers of inline vertex data that stays the same
 }
 
 const STAGE_PC_CB_SLOT: [usize; 6] = [7, 62, 66, 22, 16, 71];
@@ -4620,6 +4622,7 @@ unsafe fn wrap_context_x_mode(inner: *mut c_void, dev_wrapper: *mut c_void, is_d
             ce_uav_seeds: std::array::from_fn(|_| Vec::new()),
             cs_uav_mask: 0,
             trident_ib_ring: Mutex::new(trident::IbRing::default()),
+            inline_vbs: vb_cache::VbCache::default(),
         })) as *mut c_void
     } else {
         flags[0] = 1; // ABI v1 m_OutOfLineFlags = 1
@@ -6418,13 +6421,18 @@ unsafe fn upload_and_bind_ce_gpu_vb(
         gpu_vb.net_swap = net_swap;
         v2.ce_gpu_vbs[slot_idx] = gpu_vb;
     }
-    let entry = &mut v2.bound_vbs[slot_idx];
+    bind_ce_vb(v2, inner, slot, gpu_vb.buf, stride);
+    true
+}
+
+/// Binds a host buffer in place of a placement buffer that the slot may have.
+unsafe fn bind_ce_vb(v2: &mut D3D11ContextXV2Obj, inner: *mut c_void, slot: u32, pc_buf: *mut c_void, stride: u32) {
+    let entry = &mut v2.bound_vbs[slot as usize];
     if !entry.child.is_null() {
         cancel_vertex_range(entry);
         child_release(entry.child);
         *entry = BoundPlacementBuf::EMPTY;
     }
-    let pc_buf = gpu_vb.buf;
     let offset = 0u32;
     let set_vb: unsafe extern "system" fn(
         *mut c_void,
@@ -6436,7 +6444,6 @@ unsafe fn upload_and_bind_ce_gpu_vb(
     ) = std::mem::transmute(pc_slot(inner, 18));
     set_vb(inner, slot, 1, &pc_buf, &stride, &offset);
     STAT_FAST_VB.fetch_add(1, Ordering::Relaxed);
-    true
 }
 
 fn apply_gcn_endian_swap(data: &mut [u8], endian_swap: u32) {
@@ -6483,6 +6490,11 @@ unsafe fn upload_and_bind_ce_inline_vb(
     }
     let req_len = byte_len.min(16 * 1024 * 1024);
     if ctx_recorder(this).is_none() && !inner.is_null() {
+        let v2 = &mut *(this as *mut D3D11ContextXV2Obj);
+        if let Some(buf) = v2.inline_vbs.get(va, req_len, endian_swap) {
+            bind_ce_vb(v2, inner, slot, buf, stride);
+            return true;
+        }
         if let Some(span) = memexport::find_gpu_span(this, va, req_len) {
             if upload_and_bind_ce_gpu_vb(this, inner, slot, span, req_len, stride, endian_swap) {
                 return true;
@@ -6495,6 +6507,13 @@ unsafe fn upload_and_bind_ce_inline_vb(
         return false;
     }
     let slice = std::slice::from_raw_parts(va as *const u8, len);
+    if ctx_recorder(this).is_none() && !inner.is_null() && len == req_len {
+        let v2 = &mut *(this as *mut D3D11ContextXV2Obj);
+        if let Some(buf) = v2.inline_vbs.make(unwrap_pc_device(v2.dev_wrapper), slice, endian_swap) {
+            bind_ce_vb(v2, inner, slot, buf, stride);
+            return true;
+        }
+    }
     if let Some(rec) = ctx_recorder(this) {
         let mut owned = slice.to_vec();
         if endian_swap != 0 {
@@ -16941,6 +16960,7 @@ impl D3D11ContextXV2Obj {
         ptr::addr_of_mut!((*ctx.as_mut_ptr()).trident_registers).write(OnceLock::new());
         ptr::addr_of_mut!((*ctx.as_mut_ptr()).index_copy).write(primitives::IndexCopy::default());
         ptr::addr_of_mut!((*ctx.as_mut_ptr()).trident_ib_ring).write(Mutex::new(trident::IbRing::default()));
+        ptr::addr_of_mut!((*ctx.as_mut_ptr()).inline_vbs).write(vb_cache::VbCache::default());
         ctx.assume_init()
     }
 }
