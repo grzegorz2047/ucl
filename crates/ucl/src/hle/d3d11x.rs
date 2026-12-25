@@ -10297,22 +10297,21 @@ unsafe fn replay_ce_packets(
                             uav.dispatch_armed = false;
                         }
                         let pc_uav = q1 as usize as *mut c_void;
-                        if !is_live_pc_srv(pc_uav) {
-                            continue;
+                        if is_live_pc_srv(pc_uav) {
+                            if let Some(rec) = ctx_recorder(this) {
+                                rec.cmds.push(RecCmd::CSSetUavs {
+                                    start: slot,
+                                    uavs: vec![RetainedPc::from_raw(pc_uav)],
+                                    init_counts: vec![0xFFFF_FFFF],
+                                });
+                            } else {
+                                let init_cnt = 0xFFFF_FFFFu32;
+                                let set_uav: unsafe extern "system" fn(*mut c_void, u32, u32, *const *mut c_void, *const u32) =
+                                    std::mem::transmute(pc_slot(inner, 68));
+                                set_uav(inner, slot, 1, &pc_uav, &init_cnt);
+                            }
+                            srv_binds += 1;
                         }
-                        if let Some(rec) = ctx_recorder(this) {
-                            rec.cmds.push(RecCmd::CSSetUavs {
-                                start: slot,
-                                uavs: vec![RetainedPc::from_raw(pc_uav)],
-                                init_counts: vec![0xFFFF_FFFF],
-                            });
-                        } else {
-                            let init_cnt = 0xFFFF_FFFFu32;
-                            let set_uav: unsafe extern "system" fn(*mut c_void, u32, u32, *const *mut c_void, *const u32) =
-                                std::mem::transmute(pc_slot(inner, 68));
-                            set_uav(inner, slot, 1, &pc_uav, &init_cnt);
-                        }
-                        srv_binds += 1;
                     } else if q0 == 0 && q1 == 0 {
                         if v2 {
                             let uav = &mut (*(this as *mut D3D11ContextXV2Obj)).ce_inline_uavs[slot as usize];
@@ -20589,5 +20588,64 @@ mod tests {
             assert!(q_mc > 0);
             assert_ne!(crate::hle::kernelx::VirtualFree(p3, 0, MEM_RELEASE), 0);
         }
+    }
+
+    #[test]
+    fn replay_ce_packets_advances_past_dead_or_null_cs_uav() {
+        #[repr(C)]
+        struct MockCtx {
+            vtbl: *const usize,
+            uavs: Vec<(u32, usize, u32)>,
+        }
+        unsafe extern "system" fn set_uav(
+            this: *mut c_void,
+            start: u32,
+            num: u32,
+            pp: *const *mut c_void,
+            counts: *const u32,
+        ) {
+            let m = &mut *(this as *mut MockCtx);
+            for i in 0..num as usize {
+                m.uavs.push((start + i as u32, *pp.add(i) as usize, *counts.add(i)));
+            }
+        }
+        static CVT: OnceLock<[usize; 69]> = OnceLock::new();
+        let vtbl = CVT.get_or_init(|| {
+            let mut v = [0usize; 69];
+            v[68] = set_uav as usize;
+            v
+        });
+        let mut mctx = Box::new(MockCtx { vtbl: vtbl.as_ptr(), uavs: Vec::new() });
+        let mut ctx = unsafe { Box::new(D3D11ContextXV2Obj::test_context()) };
+        ctx.abi_v2 = 1;
+        ctx.inner = ptr::addr_of_mut!(*mctx).cast();
+
+        let mut pkt = Vec::new();
+        // Packet 1: CS UAV slot 0 (ce_off=0x1370, 4 dwords) with null view (!is_live_pc_srv).
+        pkt.extend_from_slice(&0x0003_1370u32.to_le_bytes());
+        pkt.extend_from_slice(&DESC_UAV_MAGIC.to_le_bytes());
+        pkt.extend_from_slice(&0u64.to_le_bytes());
+        // Packet 2: CS UAV slot 1 (ce_off=0x1390, 4 dwords) unbind (zero descriptor).
+        pkt.extend_from_slice(&0x0003_1390u32.to_le_bytes());
+        pkt.extend_from_slice(&0u64.to_le_bytes());
+        pkt.extend_from_slice(&0u64.to_le_bytes());
+        pkt.extend_from_slice(&0u32.to_le_bytes());
+
+        let this_addr = ptr::addr_of_mut!(*ctx) as usize;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let jh = std::thread::spawn(move || {
+            unsafe {
+                replay_ce_packets(this_addr as *mut c_void, pkt.as_ptr(), pkt.len() as u32, false);
+            }
+            let _ = tx.send(());
+        });
+        if rx.recv_timeout(std::time::Duration::from_secs(2)).is_err() {
+            // Keep allocations alive so the stuck worker cannot UAF on panic unwind.
+            std::mem::forget(ctx);
+            std::mem::forget(mctx);
+            panic!("replay_ce_packets looped on dead/null CS UAV descriptor");
+        }
+        jh.join().unwrap();
+        assert_eq!(mctx.uavs, vec![(1, 0, 0xFFFF_FFFF)]);
     }
 }
