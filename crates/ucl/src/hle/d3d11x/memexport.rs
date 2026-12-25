@@ -2816,6 +2816,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_exported_bgra_texture_stays_bound_while_gpu_and_cpu_update_it_in_turn() {
+        const NAME: &str = "an_exported_bgra_texture_stays_bound_while_gpu_and_cpu_update_it_in_turn";
+        // Four bytes per texel, components in the order B, G, R, A.
+        let Some(mut t) = WarpExport::new(NAME, 10, 32, 16, 6 | 5 << 3 | 4 << 6 | 7 << 9) else { return };
+        unsafe {
+            let srv = t.export_and_bind(1);
+            let (tex, view) = (WarpExport::texture(srv), ID3D11ShaderResourceView::from_raw_borrowed(&srv).unwrap());
+            t.imm.PSSetShaderResources(3, Some(&[Some(view.clone())]));
+            for n in 2..5 {
+                assert_eq!(t.export_and_bind(n), srv);
+                before_cpu_read(t.va, WARP_LEN);
+                t.title_writes();
+                assert_eq!(t.bind(), srv);
+                assert_eq!(t.pixels(srv), swapped(&t.guest()));
+                let mut bound: [Option<ID3D11ShaderResourceView>; 1] = [None];
+                t.imm.PSGetShaderResources(3, Some(&mut bound));
+                assert_eq!(bound[0].as_ref(), Some(view));
+                assert_eq!(WarpExport::texture(srv), tex);
+            }
+        }
+    }
+
     /// Sets the vertex constants that `begin` sees on this thread.
     struct VertexRegs;
 
