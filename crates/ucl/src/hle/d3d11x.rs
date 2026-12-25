@@ -22,6 +22,7 @@ mod htile;
 mod memexport;
 pub(super) mod nv12;
 mod placement_cache;
+mod placement_uavs;
 mod primitives;
 mod queries;
 mod seen_pages;
@@ -869,7 +870,8 @@ unsafe fn can_back_srv(obj: *mut c_void) -> bool {
     let get_desc: unsafe extern "system" fn(*mut c_void, *mut D3D11_BUFFER_DESC) =
         std::mem::transmute(pc_slot(res, 10));
     get_desc(res, &mut desc);
-    desc.BindFlags & 8 != 0 // D3D11_BIND_SHADER_RESOURCE
+    // D3D11_BIND_SHADER_RESOURCE that the title asked for
+    desc.BindFlags & 8 != 0 && !(desc.BindFlags & 0x80 != 0 && placement_uavs::added_srv_access(res))
 }
 
 enum UpdateSource<'a> {
@@ -3114,6 +3116,7 @@ impl Drop for RetainedChild {
 
 enum RecCmd {
     /// `views`: a bit for each view that the shader declares.
+    /// `views`: resources that the shader reads, for a compute shader its `cs_uav_mask`.
     SetShader { pc_slot: usize, obj: RetainedPc, views: u64 },
     IASetInputLayout(RetainedPc),
     IASetPrimitiveTopology(u32),
@@ -3512,7 +3515,10 @@ unsafe fn replay_with_bindings<'a>(
     while let Some(cmd) = remaining.next() {
         memexport::before_recorded(imm_ctx, inner, cmd);
         match cmd {
-            RecCmd::SetShader { pc_slot: s, obj, .. } => {
+            RecCmd::SetShader { pc_slot: s, obj, views } => {
+                if *s == 69 && is_v2 {
+                    (*imm_ctx.cast::<D3D11ContextXV2Obj>()).cs_uav_mask = *views as u16;
+                }
                 constant_ring::note_geometry(imm_ctx, *s, obj.as_ptr());
                 let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *const *mut c_void, u32) =
                     std::mem::transmute(pc_slot(inner, *s));
@@ -3858,6 +3864,7 @@ unsafe fn replay_with_bindings<'a>(
             RecCmd::Dispatch { x, y, z } => {
                 if trace { DIAG_PASS_DISPATCH.fetch_add(1, Ordering::Relaxed); }
                 flat_views::with_fitting_shader(inner, || htile::dispatch(imm_ctx, inner, *x, *y, *z));
+                placement_uavs::dispatched(imm_ctx, inner);
             }
             RecCmd::DispatchIndirect { buf, offset } => {
                 htile::discard_pending(imm_ctx);
@@ -3865,6 +3872,7 @@ unsafe fn replay_with_bindings<'a>(
                 let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) =
                     std::mem::transmute(pc_slot(inner, 42));
                 flat_views::with_fitting_shader(inner, || f(inner, buf.as_ptr(), *offset));
+                placement_uavs::dispatched(imm_ctx, inner);
             }
             RecCmd::CopySubresourceRegion { dst, dst_sub, dx, dy, dz, src, src_sub, has_box, src_box } => {
                 let b_ptr = if *has_box { src_box.as_ptr() as *const c_void } else { ptr::null() };
@@ -7297,7 +7305,8 @@ unsafe fn get_or_create_raw_gcn_srv(
                             Height: height,
                             MipLevels: 1,
                             ArraySize: 1,
-                            Format: DXGI_FORMAT(28), // R8G8B8A8_UNORM (swizzled in copy CS; supports UAV)
+                            // R8G8B8A8_UNORM (swizzled in copy CS; supports UAV), or R16_UNORM as it is
+                            Format: DXGI_FORMAT(if dxgi_fmt == 56 { 56 } else { 28 }),
                             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                             Usage: D3D11_USAGE_DEFAULT,
                             BindFlags: 0x08 | 0x80, // SRV | UAV
@@ -7615,6 +7624,17 @@ unsafe fn get_or_create_raw_gcn_srv(
     }
 
     let hash = if raw_src_len > 0 { raw_hash } else { guest_bytes_hash(&linear_mip0) };
+
+    // The GPU copy above makes its texture in another format, so these bytes don't fit into it.
+    if ctx_recorder(this).is_none() && !inner.is_null() {
+        let mut g = cache.lock().unwrap();
+        if g.map.get(&key).is_some_and(|e| e.pc_uav != 0) {
+            let copied = g.map.remove(&key);
+            g.order.retain(|k| *k != key);
+            drop(g);
+            if let Some(old) = copied { release_cached_raw_tex(old); }
+        }
+    }
 
     {
         let mut g = cache.lock().unwrap();
@@ -8332,10 +8352,11 @@ const CE_INLINE_UAV_MAX_BYTES: usize = 64 * 1024 * 1024;
 const CE_UAV_SHADOW_CAP: usize = 4;
 const GPU_RESIDENT_UAV_CAP: usize = 6;
 
-/// Returns `(copy_mode, src_pitch_elems)` when a 32bpp raw GCN `T#` (linear or legacy 32x32
+/// Returns `(copy_mode, src_pitch_elems)` when a 32bpp or 16bpp raw GCN `T#` (linear or legacy 32x32
 /// macro-tiled) can be blitted directly GPU-to-GPU from a persistent structured `uint` UAV buffer.
 /// Low 2 bits of `copy_mode`: `0` = `R8G8B8A8_UNORM`, `1` = `B8G8R8A8_UNORM`,
 /// `2` = `B8G8R8X8_UNORM` (alpha forced 1.0). Bit 2 (`0x4`): legacy 32x32 macro-tiled 2D layout.
+/// With `MODE_16BPP` the low bits are `0` = `B5G6R5_UNORM`, `1` = `R16_UNORM`.
 fn raw_uav_gpu_copy_mode(
     tile_mode: u32,
     is_legacy_tiled_2d: bool,
@@ -8359,13 +8380,16 @@ fn raw_uav_gpu_copy_mode(
         28 => 0u32,
         87 => 1u32,
         88 => 2u32,
+        85 => gpu_uav_blit::MODE_16BPP,
+        56 => gpu_uav_blit::MODE_16BPP | 1,
         _ => return None,
     };
+    let texel_bytes = if swizzle & gpu_uav_blit::MODE_16BPP != 0 { 2 } else { 4 };
     let pitch = if pitch_texels >= width { pitch_texels } else { width };
     if is_legacy_tiled_2d {
         let aligned_pitch = (pitch as usize).next_multiple_of(32);
         let aligned_h = (height as usize).next_multiple_of(32);
-        let need_bytes = aligned_pitch.checked_mul(aligned_h)?.checked_mul(4)?;
+        let need_bytes = aligned_pitch.checked_mul(aligned_h)?.checked_mul(texel_bytes)?;
         if need_bytes > uav_byte_len {
             return None;
         }
@@ -8374,7 +8398,7 @@ fn raw_uav_gpu_copy_mode(
         if pitch != width {
             return None;
         }
-        let need_bytes = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+        let need_bytes = (width as usize).checked_mul(height as usize)?.checked_mul(texel_bytes)?;
         if need_bytes > uav_byte_len {
             return None;
         }
@@ -8412,10 +8436,21 @@ struct GpuResidentUavEntry {
     byte_len: usize,
     write_gen: u64,
     readback_gen: u64,
+    /// The title owns the buffer (see `placement_uavs`).
+    title: bool,
 }
 
 struct GpuResidentUavStore {
     entries: VecDeque<GpuResidentUavEntry>,
+}
+
+impl GpuResidentUavStore {
+    /// Takes out the oldest entry of a kind if there are `cap` of them.
+    fn evict(&mut self, title: bool, cap: usize) -> Option<GpuResidentUavEntry> {
+        if self.entries.iter().filter(|e| e.title == title).count() < cap { return None; }
+        let oldest = self.entries.iter().position(|e| e.title == title)?;
+        self.entries.remove(oldest)
+    }
 }
 
 static GPU_RESIDENT_UAVS: OnceLock<Mutex<GpuResidentUavStore>> = OnceLock::new();
@@ -8454,9 +8489,14 @@ unsafe fn lookup_gpu_resident_uav(pc_dev: usize, va: usize, min_bytes: usize) ->
     if !HAS_GPU_RESIDENT_UAVS.load(Ordering::Acquire) || min_bytes == 0 {
         return None;
     }
+    placement_uavs::drop_stale(pc_dev, va);
     let g = gpu_resident_uav_store().lock().unwrap();
-    for e in g.entries.iter().rev() {
-        if e.pc_dev == pc_dev && e.va == va && e.byte_len >= min_bytes && e.pc_srv != 0 {
+    // The newest content counts if several buffers were at this address.
+    let fits = |e: &&GpuResidentUavEntry| {
+        e.pc_dev == pc_dev && e.va == va && e.byte_len >= min_bytes && e.pc_srv != 0
+    };
+    {
+        if let Some(e) = g.entries.iter().filter(fits).max_by_key(|e| e.write_gen) {
             let add_ref: unsafe extern "system" fn(*mut c_void) -> u32 =
                 std::mem::transmute(pc_slot(e.pc_srv as *mut c_void, 1));
             add_ref(e.pc_srv as *mut c_void);
@@ -8516,11 +8556,13 @@ unsafe fn lazy_readback_gpu_resident_uav(pc_dev: usize, inner: *mut c_void, va: 
     if !HAS_GPU_RESIDENT_UAVS.load(Ordering::Acquire) || inner.is_null() || min_bytes == 0 {
         return;
     }
+    placement_uavs::drop_stale(pc_dev, va);
     let (gpu_buf, mut staging_buf, byte_len, write_gen) = {
         let g = gpu_resident_uav_store().lock().unwrap();
-        let Some(e) = g.entries.iter().rev().find(|e| {
-            e.pc_dev == pc_dev && e.va == va && e.byte_len >= min_bytes && e.readback_gen < e.write_gen
-        }) else {
+        let newest = g.entries.iter()
+            .filter(|e| e.pc_dev == pc_dev && e.va == va && e.byte_len >= min_bytes)
+            .max_by_key(|e| e.write_gen);
+        let Some(e) = newest.filter(|e| e.readback_gen < e.write_gen) else {
             return;
         };
         let add_ref: unsafe extern "system" fn(*mut c_void) -> u32 =
@@ -8618,36 +8660,47 @@ mod gpu_uav_blit {
 
     pub(super) const MAX_BYTES: u32 = 32 << 20;
 
+    /// Bit of the copy mode: two texels in a dword.
+    pub(super) const MODE_16BPP: u32 = 16;
+
     const COPY_CS: &str = r"
 cbuffer Params : register(b0) { uint width; uint height; uint mode; uint src_pitch; };
 StructuredBuffer<uint> src : register(t0);
 RWTexture2D<unorm float4> dst : register(u0);
-uint legacy_tiled_2d_idx(uint x, uint y, uint aligned_pitch) {
-    uint macro_off = ((x >> 5u) + (y >> 5u) * (aligned_pitch >> 5u)) << 9u;
-    uint micro_off = ((x & 7u) + ((y & 6u) << 2u)) << 2u;
+uint legacy_tiled_2d_idx(uint x, uint y, uint aligned_pitch, uint log2_bpe) {
+    uint macro_off = ((x >> 5u) + (y >> 5u) * (aligned_pitch >> 5u)) << (log2_bpe + 7u);
+    uint micro_off = ((x & 7u) + ((y & 6u) << 2u)) << log2_bpe;
     uint offset = macro_off
         + ((micro_off & ~0xfu) << 1u)
         + (micro_off & 0xfu)
-        + ((y & 8u) << 5u)
+        + ((y & 8u) << (3u + log2_bpe))
         + ((y & 1u) << 4u);
     uint byte_off = ((offset & ~0x1ffu) << 3u)
         + ((offset & 0x1c0u) << 2u)
         + (offset & 0x3fu)
         + ((y & 16u) << 7u)
         + (((((y & 8u) >> 2u) + (x >> 3u)) & 3u) << 6u);
-    return byte_off >> 2u;
+    return byte_off >> log2_bpe;
 }
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     if (id.x >= width || id.y >= height) return;
+    uint half_texel = (mode >> 4u) & 1u;
     uint idx = ((mode & 4u) != 0u)
-        ? legacy_tiled_2d_idx(id.x, id.y, src_pitch)
+        ? legacy_tiled_2d_idx(id.x, id.y, src_pitch, 2u - half_texel)
         : (id.y * src_pitch + id.x);
     uint src_elems = 0u, src_stride = 0u;
     src.GetDimensions(src_elems, src_stride);
-    if (idx >= src_elems) return;
-    uint v = src[idx];
+    if ((idx >> half_texel) >= src_elems) return;
+    uint v = src[idx >> half_texel];
     uint swz = mode & 3u;
+    if (half_texel != 0u) {
+        v = (v >> ((idx & 1u) * 16u)) & 0xffffu;
+        dst[id.xy] = (swz == 0u)
+            ? float4(float(v >> 11u) / 31.0, float((v >> 5u) & 63u) / 63.0, float(v & 31u) / 31.0, 1.0)
+            : float4(float(v) / 65535.0, 0.0, 0.0, 1.0);
+        return;
+    }
     float c0 = float(v & 0xffu) * (1.0 / 255.0);
     float c1 = float((v >> 8u) & 0xffu) * (1.0 / 255.0);
     float c2 = float((v >> 16u) & 0xffu) * (1.0 / 255.0);
@@ -9432,6 +9485,7 @@ unsafe fn bind_ce_inline_uav(
             let mut g = gpu_resident_uav_store().lock().unwrap();
             if let Some(pos) = g.entries.iter().position(|e| {
                 e.pc_dev == pc_dev as usize
+                    && !e.title
                     && e.va == va
                     && e.stride == stride
                     && e.num_records == num_records
@@ -9507,9 +9561,7 @@ unsafe fn bind_ce_inline_uav(
                     return false;
                 }
                 let mut g = gpu_resident_uav_store().lock().unwrap();
-                if g.entries.len() >= GPU_RESIDENT_UAV_CAP {
-                    evicted = g.entries.pop_front();
-                }
+                evicted = g.evict(false, GPU_RESIDENT_UAV_CAP);
                 let initial = next_resident_uav_gen();
                 // Retain private refs for the context slot before inserting into the shared store.
                 let add_ref_b: unsafe extern "system" fn(*mut c_void) -> u32 =
@@ -9530,6 +9582,7 @@ unsafe fn bind_ce_inline_uav(
                     byte_len,
                     write_gen: initial,
                     readback_gen: initial,
+                    title: false,
                 });
                 HAS_GPU_RESIDENT_UAVS.store(true, Ordering::Release);
                 (gpu_buf, pc_uav, false)
@@ -10630,7 +10683,10 @@ unsafe extern "system" fn ctx_copy_mem_to_mem(_this: *mut c_void, dst: *mut u8, 
 }
 unsafe extern "system" fn ctx_fill_mem_u32(_this: *mut c_void, dst: *mut u32, sz: usize, val: u32) {
     memexport::before_cpu_read_all();
-    if !dst.is_null() && sz >= 4 && !gpu_fill::fill(dst, sz, val) {
+    if dst.is_null() || sz < 4 { return; }
+    if gpu_fill::fill(dst, sz, val) {
+        placement_uavs::filled(dst as usize, sz);
+    } else {
         static WARNED: AtomicBool = AtomicBool::new(false);
         if !WARNED.swap(true, Ordering::Relaxed) {
             crate::xlog_warn!("d3d11x: cannot fill memory at {dst:p}, size {sz:#x}");
@@ -10743,7 +10799,9 @@ unsafe extern "system" fn ctx_ds_set_shader(this: *mut c_void, ds: *mut c_void) 
 unsafe extern "system" fn ctx_cs_set_shader(this: *mut c_void, cs: *mut c_void) {
     v2_record_shader_cb_sizes(this, 5, cs);
     if let Some(rec) = ctx_recorder(this) {
-        let (obj, views) = (RetainedPc::from_raw(unwrap_pc_child(cs)), 0);
+        let v2 = (*this.cast::<D3D11ContextXObj>()).abi_v2 != 0;
+        let views = if v2 { u64::from((*this.cast::<D3D11ContextXV2Obj>()).cs_uav_mask) } else { 0 };
+        let obj = RetainedPc::from_raw(unwrap_pc_child(cs));
         rec.cmds.push(RecCmd::SetShader { pc_slot: 69, obj, views });
         return;
     }
@@ -11879,6 +11937,7 @@ unsafe extern "system" fn ctx_dispatch(this: *mut c_void, x: u32, y: u32, z: u32
     memexport::before_dispatch(this, inner);
     flat_views::with_fitting_shader(inner, || htile::dispatch(this, inner, x, y, z));
     memexport::dispatched(inner);
+    placement_uavs::dispatched(this, inner);
     ctx_readback_ce_uavs(this, inner);
     restore_om_after_dispatch(inner, &saved_rtvs, saved_dsv, had_om);
 }
@@ -11907,6 +11966,7 @@ unsafe extern "system" fn ctx_dispatch_indirect(this: *mut c_void, buf: *mut c_v
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) = std::mem::transmute(pc_slot(inner, 42));
     flat_views::with_fitting_shader(inner, || f(inner, unwrap_pc_child(buf), aligned_off));
     memexport::dispatched(inner);
+    placement_uavs::dispatched(this, inner);
     ctx_readback_ce_uavs(this, inner);
     restore_om_after_dispatch(inner, &saved_rtvs, saved_dsv, had_om);
 }
@@ -12932,6 +12992,7 @@ unsafe extern "system" fn ctx_clear_uav_uint(this: *mut c_void, uav: *mut c_void
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *const u32) =
         std::mem::transmute(pc_slot(inner, 51));
     memexport::overwritten_view(unwrap_pc_child(uav));
+    placement_uavs::overwritten_view(unwrap_pc_child(uav));
     f(inner, unwrap_pc_child(uav), vals);
 }
 unsafe extern "system" fn ctx_clear_uav_float(this: *mut c_void, uav: *mut c_void, vals: *const f32) {
@@ -12951,6 +13012,7 @@ unsafe extern "system" fn ctx_clear_uav_float(this: *mut c_void, uav: *mut c_voi
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *const f32) =
         std::mem::transmute(pc_slot(inner, 52));
     memexport::overwritten_view(unwrap_pc_child(uav));
+    placement_uavs::overwritten_view(unwrap_pc_child(uav));
     f(inner, unwrap_pc_child(uav), vals);
 }
 unsafe extern "system" fn ctx_generate_mips(this: *mut c_void, srv: *mut c_void) {
@@ -13977,7 +14039,11 @@ macro_rules! dev_create_view {
                 std::mem::transmute(pc_slot(obj.inner, $pc_slot));
             let pc_res = unwrap_pc_child(res);
             let mut pc_out: *mut c_void = ptr::null_mut();
-            let mut hr = f(obj.inner, pc_res, desc, if out.is_null() { ptr::null_mut() } else { &mut pc_out });
+            let mut hr = if $pc_slot == 7 && placement_uavs::added_srv_access(pc_res) {
+                E_INVALIDARG
+            } else {
+                f(obj.inner, pc_res, desc, if out.is_null() { ptr::null_mut() } else { &mut pc_out })
+            };
             // Xbox One D3D11.X exposes GCN MSAA FMASK metadata by creating an R8_UINT (62)
             // Texture2D (dim=4) SRV directly on an MSAA color texture. PC D3D11 rejects cross-format
             // non-MSAA views on MSAA targets; synthesize a matching identity FMASK R8_UINT texture
@@ -14694,6 +14760,10 @@ unsafe extern "system" fn dev_create_placement_buffer(
         convert_misc_flags(d.MiscFlags),
         is_std_d3d11(),
     );
+    // What shaders write is read back as a texture (see `placement_uavs`).
+    let title_bind = d.BindFlags;
+    let shader_output = orig_bind & 0x80 != 0 && !va.is_null() && !is_std_d3d11();
+    if shader_output { d.BindFlags |= 8; }
     // On Xbox One, titles may create zero-cost placeholder placement
     // buffers with `va = NULL` and `ByteWidth = entire GPU heap` (e.g. 384 MiB) for CB/VB/IB.
     // Cap CBs to D3D11's 64 KiB HLSL maximum and `va = NULL` VB/IB placeholders to 16 MiB so
@@ -14715,6 +14785,9 @@ unsafe extern "system" fn dev_create_placement_buffer(
         child.placement_va = va;
         child.placement_size = d.ByteWidth;
         child.placement_bind = orig_bind;
+        if shader_output {
+            placement_uavs::created(unwrap_pc_device(this), child.inner, va as usize, title_bind);
+        }
         child.placement_fast_ok = u8::from(has_readable);
         if d.BindFlags == 1 && va.is_null() && (256 * 1024..=4 * 1024 * 1024).contains(&d.ByteWidth) {
             child.vertex_upload = Some(Box::default());
@@ -15456,7 +15529,9 @@ unsafe extern "system" fn dev_compose_srv(
     }
     let res_child = &*(res_ptr as *const D3D11ChildObj);
     let dev = &*(this as *const D3D11DeviceXObj);
-    let (pc_srv, clear_endian_bits) = if p_view_desc.is_null() {
+    let (pc_srv, clear_endian_bits) = if placement_uavs::added_srv_access(res_child.inner) {
+        (ptr::null_mut(), false)
+    } else if p_view_desc.is_null() {
         let mut cached = res_child.default_pc_srv.load(Ordering::Acquire) as *mut c_void;
         if cached.is_null() {
             let create_srv: unsafe extern "system" fn(*mut c_void, *mut c_void, *const c_void, *mut *mut c_void) -> HRESULT =
@@ -20501,6 +20576,7 @@ mod tests {
                 byte_len: 64,
                 write_gen: initial,
                 readback_gen: initial,
+                title: false,
             }
         };
         let mut store = GpuResidentUavStore { entries: VecDeque::new() };
@@ -20568,12 +20644,16 @@ mod tests {
         assert_eq!(raw_uav_gpu_copy_mode(8, true, 0, 88, 3840, 2880, 3840, 4, 3840 * 2880 * 4), Some((6, 3840)));
         assert_eq!(raw_uav_gpu_copy_mode(8, true, 0, 87, 64, 48, 64, 4, 64 * 64 * 4), Some((5, 64)));
         assert_eq!(raw_uav_gpu_copy_mode(8, true, 0, 28, 50, 40, 50, 4, 64 * 64 * 4), Some((4, 64)));
-        // Rejects non-linear tile modes, endian swap, padded linear pitch, non-32bpp, and short buffers.
+        // Two texels of 16 bits in a dword.
+        assert_eq!(raw_uav_gpu_copy_mode(8, true, 0, 85, 3840, 2880, 3840, 4, 3840 * 2880 * 2), Some((20, 3840)));
+        assert_eq!(raw_uav_gpu_copy_mode(8, true, 0, 56, 50, 40, 50, 4, 64 * 64 * 2), Some((21, 64)));
+        assert_eq!(raw_uav_gpu_copy_mode(8, false, 0, 85, 64, 48, 64, 4, 64 * 48 * 2 - 4), None);
+        // Rejects non-linear tile modes, endian swap, padded linear pitch, other texel sizes, and short buffers.
         assert_eq!(raw_uav_gpu_copy_mode(8, true, 0, 88, 64, 48, 64, 4, 64 * 48 * 4), None);
         assert_eq!(raw_uav_gpu_copy_mode(13, false, 0, 88, 3840, 2880, 3840, 4, 3840 * 2880 * 4), None);
         assert_eq!(raw_uav_gpu_copy_mode(8, false, 2, 88, 3840, 2880, 3840, 4, 3840 * 2880 * 4), None);
         assert_eq!(raw_uav_gpu_copy_mode(8, false, 0, 88, 3840, 2880, 4096, 4, 4096 * 2880 * 4), None);
-        assert_eq!(raw_uav_gpu_copy_mode(8, false, 0, 56, 3840, 2880, 3840, 4, 3840 * 2880 * 4), None);
+        assert_eq!(raw_uav_gpu_copy_mode(8, false, 0, 61, 3840, 2880, 3840, 4, 3840 * 2880 * 4), None);
         assert_eq!(raw_uav_gpu_copy_mode(8, false, 0, 88, 3840, 2880, 3840, 8, 3840 * 2880 * 8), None);
         assert_eq!(raw_uav_gpu_copy_mode(8, false, 0, 88, 3840, 2880, 3840, 4, 3840 * 2880 * 4 - 4), None);
     }
