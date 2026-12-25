@@ -1,11 +1,11 @@
 {
   "schema_version": 1,
   "repo": "grzegorz2047/ucl",
-  "generated_at": "2026-12-25T13:23:33Z",
+  "generated_at": "2026-12-25T13:43:03Z",
   "counts": {
     "total_open_scanned": 3,
-    "gate_passing_candidates": 2,
-    "needing_tests": 2,
+    "gate_passing_candidates": 3,
+    "needing_tests": 3,
     "ready_to_merge": 0,
     "llm_cached": 0,
     "llm_calls_this_run": 0
@@ -61,6 +61,30 @@
       "checked_by": [],
       "disagrees": false,
       "testing_hint": "Tier 2: full cargo test suite + 60s scripts/smoke.ps1 main-vs-PR [d3d12, hle, tests; NVIDIA/AMD]",
+      "red_flags": [],
+      "triaged_by": "deterministic"
+    },
+    {
+      "number": 146,
+      "title": "d3d11x: correct two opcode numbers of converted shaders",
+      "url": "https://github.com/grzegorz2047/ucl/pull/146",
+      "author": "grzegorz2047",
+      "base": "main",
+      "head_sha": "f1e2b83ccf924f48a85fa747145701857739cdaf",
+      "updated_at": "2026-12-25T13:23:24Z",
+      "goal": false,
+      "gpu_targets": [],
+      "needs_nvidia": false,
+      "needs_amd": false,
+      "test_tier": 3,
+      "areas": [
+        "area:hle"
+      ],
+      "safe_checks": 0,
+      "not_yet_checks": 0,
+      "checked_by": [],
+      "disagrees": false,
+      "testing_hint": "Tier 3: full suite + smoke.ps1 + world-load/shader verification [hle; any GPU]",
       "red_flags": [],
       "triaged_by": "deterministic"
     }
