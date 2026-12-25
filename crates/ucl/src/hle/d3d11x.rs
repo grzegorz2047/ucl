@@ -10562,26 +10562,6 @@ unsafe extern "system" fn ctx_draw(this: *mut c_void, vertex_count: u32, start_v
             dump_pc_draw_state(this, n, vertex_count, start_vertex, 0);
         }
     }
-    if (*(this as *const D3D11ContextXObj)).abi_v2 == 1 {
-        let udm_topo = (*(this as *const D3D11ContextXV2Obj)).udm_topology;
-        if udm_topo > 64 {
-            let pt = ((udm_topo >> 41) & 0x3F) as u32;
-            if pt == 19 && vertex_count >= 4 {
-                // DI_PT_QUADLIST: expand each 4-vertex quad into 2 triangles (0,1,2, 0,2,3)
-                // using a cached device-scoped R32_UINT index buffer.
-                if draw_quadlist_indexed(this, inner, vertex_count, start_vertex) {
-                    return;
-                }
-            } else if pt == 5 && vertex_count >= 3 {
-                // DI_PT_TRIFAN: expand N-vertex triangle fan into (N-2) triangles
-                // (0,1,2), (0,2,3), ..., (0,N-2,N-1) using a cached R32_UINT index buffer.
-                if draw_trifan_indexed(this, inner, vertex_count, start_vertex) {
-                    return;
-                }
-            }
-        }
-    }
-    let f: unsafe extern "system" fn(*mut c_void, u32, u32) = std::mem::transmute(pc_slot(inner, 13));
     if d3d11_diag_enabled() {
         let pt = if (*(this as *const D3D11ContextXObj)).abi_v2 == 1 {
             let t = (*(this as *const D3D11ContextXV2Obj)).udm_topology;
@@ -10590,7 +10570,26 @@ unsafe extern "system" fn ctx_draw(this: *mut c_void, vertex_count: u32, start_v
         memexport::diag_draw(this, inner, "Draw", [vertex_count, 1, start_vertex, 0], pt);
     }
     let exports = memexport::begin(this, inner);
-    f(inner, vertex_count, start_vertex);
+    let mut drew_expanded = false;
+    if (*(this as *const D3D11ContextXObj)).abi_v2 == 1 {
+        let udm_topo = (*(this as *const D3D11ContextXV2Obj)).udm_topology;
+        if udm_topo > 64 {
+            let pt = ((udm_topo >> 41) & 0x3F) as u32;
+            if pt == 19 && vertex_count >= 4 {
+                // DI_PT_QUADLIST: expand each 4-vertex quad into 2 triangles (0,1,2, 0,2,3)
+                // using a cached device-scoped R32_UINT index buffer.
+                drew_expanded = draw_quadlist_indexed(this, inner, vertex_count, start_vertex);
+            } else if pt == 5 && vertex_count >= 3 {
+                // DI_PT_TRIFAN: expand N-vertex triangle fan into (N-2) triangles
+                // (0,1,2), (0,2,3), ..., (0,N-2,N-1) using a cached R32_UINT index buffer.
+                drew_expanded = draw_trifan_indexed(this, inner, vertex_count, start_vertex);
+            }
+        }
+    }
+    if !drew_expanded {
+        let f: unsafe extern "system" fn(*mut c_void, u32, u32) = std::mem::transmute(pc_slot(inner, 13));
+        f(inner, vertex_count, start_vertex);
+    }
     memexport::finish(this, inner, exports, [vertex_count, 1, start_vertex, 0]);
 }
 
@@ -11027,8 +11026,10 @@ unsafe extern "system" fn ctx_draw_auto(this: *mut c_void) {
         } else { 0 };
         memexport::diag_draw(this, inner, "DrawAuto", [0; 4], pt);
     }
+    let exports = memexport::begin(this, inner);
     let f: unsafe extern "system" fn(*mut c_void) = std::mem::transmute(pc_slot(inner, 38));
     f(inner);
+    memexport::finish(this, inner, exports, [0; 4]);
 }
 unsafe extern "system" fn ctx_draw_indexed_instanced_indirect(this: *mut c_void, buf: *mut c_void, aligned_off: u32) {
     ctx_sync_v2_topology(this);
@@ -11051,8 +11052,10 @@ unsafe extern "system" fn ctx_draw_indexed_instanced_indirect(this: *mut c_void,
         } else { 0 };
         memexport::diag_draw(this, inner, "DrawIdxInstIndirect", [aligned_off, 0, 0, 0], pt);
     }
+    let exports = memexport::begin(this, inner);
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) = std::mem::transmute(pc_slot(inner, 39));
     f(inner, unwrap_pc_child(buf), aligned_off);
+    memexport::finish(this, inner, exports, [aligned_off, 0, 0, 0]);
 }
 unsafe extern "system" fn ctx_draw_instanced_indirect(this: *mut c_void, buf: *mut c_void, aligned_off: u32) {
     ctx_sync_v2_topology(this);
@@ -11075,8 +11078,10 @@ unsafe extern "system" fn ctx_draw_instanced_indirect(this: *mut c_void, buf: *m
         } else { 0 };
         memexport::diag_draw(this, inner, "DrawInstIndirect", [aligned_off, 0, 0, 0], pt);
     }
+    let exports = memexport::begin(this, inner);
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) = std::mem::transmute(pc_slot(inner, 40));
     f(inner, unwrap_pc_child(buf), aligned_off);
+    memexport::finish(this, inner, exports, [aligned_off, 0, 0, 0]);
 }
 /// Saves the currently bound OM RTVs/DSV and unbinds them before a Compute Shader dispatch
 /// so a render target bound as a CS SRV (e.g., EDRAM resolve) does not trigger a PC D3D11
