@@ -4593,6 +4593,9 @@ mod tests {
         ) {
             for i in 0..n { *out.add(i as usize) = if start + i == BYTE_SLOT { g } else { ptr::null_mut() }; }
         }
+        unsafe extern "system" fn get_cs(
+            _: *mut c_void, _: *mut *mut c_void, _: *mut *mut c_void, _: *mut u32,
+        ) {}
         // For Draw, Dispatch and ClearUnorderedAccessViewUint
         unsafe extern "system" fn nothing(_: *mut c_void) {}
         unsafe extern "system" fn signal(g: *mut c_void, _: *mut c_void, _: u64) -> HRESULT {
@@ -4614,6 +4617,7 @@ mod tests {
             v[48] = update as usize;
             v[68] = create_fence as usize;
             v[CS_GET_UAVS] = get_uavs as usize;
+            v[107] = get_cs as usize;
             v[29] = get_data as usize;
             for slot in [13, 41, 51] { v[slot] = nothing as usize; }
             v[OM_GET_TARGETS_AND_UAVS] = get_targets_and_uavs as usize;

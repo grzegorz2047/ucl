@@ -168,18 +168,22 @@ fn keep_targets_preserves_depth_until_indirect_dispatch_on_both_paths() {
     unsafe extern "system" fn get_cs_uavs_noop(
         _: *mut c_void, _: u32, _: u32, _: *mut *mut c_void,
     ) {}
+    unsafe extern "system" fn get_shader_noop(
+        _: *mut c_void, _: *mut *mut c_void, _: *mut *mut c_void, _: *mut u32,
+    ) {}
     unsafe extern "system" fn dispatch(this: *mut c_void, args: *mut c_void, offset: u32) {
         (*this.cast::<MockContext>()).dispatches.push((args, offset));
     }
 
     unsafe {
-        let mut slots = [0usize; 107];
+        let mut slots = [0usize; 108];
         slots[33] = set_rt_noop as usize;
         slots[34] = set_targets as usize;
         slots[42] = dispatch as usize;
         slots[67] = cs_srvs_noop as usize;
         slots[89] = get_targets as usize;
         slots[106] = get_cs_uavs_noop as usize;
+        slots[107] = get_shader_noop as usize;
         let vtbl = [0, add_ref as usize, release as usize];
         let mut depth = vtbl.as_ptr();
         let mut view = vtbl.as_ptr();
