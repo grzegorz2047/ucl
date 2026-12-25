@@ -1134,13 +1134,20 @@ pub(super) unsafe fn find_gpu_span(this: *mut c_void, va: usize, len: usize) -> 
         return None;
     }
     let end = va.checked_add(len)?;
+    // Most memory holds no export, so look for one before the pages are asked. The state can
+    // change until the lock is taken again below, where everything is checked once more.
+    if !overlaps_dirty(va, len) { return None; }
+    let arc = state_arc(this, false)?;
+    {
+        let _no_suspend = enter_no_suspend();
+        unique_dirty(&arc.lock().unwrap_or_else(|e| e.into_inner()), va, len)?;
+    }
     // Check readability outside `Inner` and without calling `readable_cpu_prefix` (which flushes).
     if !resident_pages(va as *const c_void, len, 0x02 | 0x04 | 0x08 | 0x20 | 0x40 | 0x80)
         && readable_cpu_bytes(va as *const c_void) < len
     {
         return None;
     }
-    let arc = state_arc(this, false)?;
     let match_base = |r: &Range| -> Option<usize> {
         r.va.iter()
             .copied()
@@ -1876,7 +1883,15 @@ mod tests {
             arc.lock().unwrap().ranges.push(r);
 
             finish(this, ctx.inner, vec![0], [16, 1, 0, 0]);
+            // The pages are asked only if an export is there.
+            let asked = || PAGE_CHECKS.with(|n| n.replace(0));
+            asked();
+            let far = Box::new([0u8; 16]);
+            assert!(find_gpu_span(this, far.as_ptr() as usize, 4).is_none());
+            assert!(find_gpu_span(this, va + 4, 4).is_none());
+            assert_eq!(asked(), 0);
             let span = find_gpu_span(this, va, 4).unwrap();
+            assert_eq!(asked(), 1);
             assert_eq!((span.src_buf, span.src_off, span.dword), (bp, 16, true));
             assert!(span.range_gen > 0);
             assert!(find_gpu_span(this, va, 8).is_none());
@@ -1888,6 +1903,8 @@ mod tests {
 
             // Proven paired GPU/CPU alias is accepted on both va[0] and va[1].
             arc.lock().unwrap().ranges[0].va[1] = alias;
+            let meta = entry_meta(&mut arc.lock().unwrap());
+            sync_dirty_entry(&arc, meta);
             assert!(find_gpu_span(this, alias, 4).is_none());
             {
                 let _pair = crate::hle::kernelx::mirrors::test_pair_guard(alias, va, 4096);

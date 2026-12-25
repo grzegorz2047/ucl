@@ -690,9 +690,17 @@ unsafe fn resident_rw_page(p: *const c_void, len: usize) -> bool {
     state.valid && state.win32_protection == PAGE_READWRITE
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often this thread has asked for the state of a range of pages.
+    static PAGE_CHECKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 /// True if every page of the range is resident with one of the protections in `allowed`.
 /// False only means that `VirtualQuery` has to decide.
 unsafe fn resident_pages(p: *const c_void, len: usize, allowed: u32) -> bool {
+    #[cfg(test)]
+    PAGE_CHECKS.with(|n| n.set(n.get() + 1));
     use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     const PAGE: usize = 4096;
