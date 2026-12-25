@@ -1,5 +1,5 @@
 //! V2 memory waits and timestamps on the host submission timeline.
-use super::{ctx_recorder, d3d11_diag_enabled, writable_cpu_bytes, D3D11DeviceXObj, RecCmd};
+use super::{ctx_recorder, d3d11_diag_enabled, memexport, writable_cpu_bytes, D3D11DeviceXObj, RecCmd};
 use crate::util::{HRESULT, S_OK};
 use std::ffi::c_void;
 use std::sync::{Once, OnceLock};
@@ -9,13 +9,14 @@ use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-const WAIT_TIMEOUT_HR: HRESULT = 0x8007_05b4u32 as i32;
+pub(super) const WAIT_TIMEOUT_HR: HRESULT = 0x8007_05b4u32 as i32;
 
-// Both timestamp destinations are in the same 99.75 MHz domain. Sampling
-// QPC at submission approximates their interval, not GPU completion time.
-unsafe fn timestamp(dst: *mut u64) -> HRESULT {
+/// The value for a timestamp at `dst`, or the error if it cannot be written there.
+/// All timestamps are in the same 99.75 MHz domain. Sampling QPC at submission
+/// approximates their interval, not GPU completion time.
+unsafe fn sample(dst: *mut u64) -> Result<u64, HRESULT> {
     if !dst.is_aligned() || writable_cpu_bytes(dst.cast()) < 8 {
-        return E_POINTER;
+        return Err(E_POINTER);
     }
     static HZ: OnceLock<i64> = OnceLock::new();
     let hz = *HZ.get_or_init(|| {
@@ -25,11 +26,28 @@ unsafe fn timestamp(dst: *mut u64) -> HRESULT {
     });
     let mut counter = 0;
     if hz <= 0 || QueryPerformanceCounter(&mut counter) == 0 || counter < 0 {
-        return E_FAIL;
+        return Err(E_FAIL);
     }
-    let ticks = (counter as u128 * 99_750_000 / hz as u128) as u64;
-    dst.write_volatile(ticks);
-    S_OK
+    Ok((counter as u128 * 99_750_000 / hz as u128) as u64)
+}
+
+unsafe fn timestamp(dst: *mut u64) -> HRESULT {
+    match sample(dst) {
+        Ok(ticks) => {
+            dst.write_volatile(ticks);
+            S_OK
+        }
+        Err(hr) => hr,
+    }
+}
+
+/// Whether `word` ends a wait. `None` if the comparison is not known.
+fn satisfies(word: u32, comparison: u32, reference: u32, mask: u32) -> Option<bool> {
+    match comparison {
+        4 => Some(word & mask <= reference),
+        7 => Some(word & mask >= reference),
+        _ => None,
+    }
 }
 
 pub(super) unsafe extern "system" fn device_timestamp(
@@ -43,6 +61,8 @@ pub(super) unsafe extern "system" fn device_timestamp(
         static FIRST: Once = Once::new();
         FIRST.call_once(|| crate::xlog_info!("d3d11x: DeviceX[66] timestamp dst={dst:p} other={other:p}"));
     }
+    // An older timestamp that a context has queued for this address must not land on the new one.
+    memexport::before_cpu_read(dst as usize, 8);
     // Only the first output has a confirmed layout.
     timestamp(dst)
 }
@@ -60,8 +80,26 @@ impl Command {
             rec.cmds.push(RecCmd::Query(self));
             S_OK
         } else {
-            super::memexport::before_cpu_read_all();
-            self.execute()
+            match self {
+                // Like every end-of-pipe value it lands after the exports before it.
+                Self::Timestamp(dst) => match sample(dst as *mut u64) {
+                    Ok(ticks) => {
+                        memexport::write_eop(ctx, dst, ticks, true);
+                        S_OK
+                    }
+                    Err(hr) => hr,
+                },
+                Self::Wait { address, comparison, reference, mask } => {
+                    // The GPU would write the values that this context has queued before it comes
+                    // to the wait, so the CPU need not wait for them to land.
+                    let queued = memexport::queued_word(ctx, address);
+                    if queued.and_then(|w| satisfies(w, comparison, reference, mask)) == Some(true) {
+                        return S_OK;
+                    }
+                    memexport::before_cpu_read_all();
+                    self.execute()
+                }
+            }
         }
     }
 
@@ -79,11 +117,7 @@ impl Command {
                     ) == 0 {
                         return E_POINTER;
                     }
-                    let ready = match comparison {
-                        4 => word & mask <= reference,
-                        7 => word & mask >= reference,
-                        _ => return E_NOTIMPL,
-                    };
+                    let Some(ready) = satisfies(word, comparison, reference, mask) else { return E_NOTIMPL };
                     if ready { return S_OK; }
                     if start.elapsed() >= Duration::from_millis(1) {
                         if d3d11_diag_enabled() {
