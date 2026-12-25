@@ -4383,7 +4383,7 @@ unsafe fn exec_remap_srv_imm(
             .unwrap_or_else(|| &(*v2.srv_shadow)[stage][slot]).as_ptr()
     };
     let pc_srv = source(src_stage, src_slot);
-    let mut from_table = src_slot as u32 == constant_ring::TABLE_SLOT;
+    let mut from_table = constant_ring::has_buffer(src_slot);
     if d3d11_diag_enabled() {
         let n = DIAG_S160.fetch_add(1, Ordering::Relaxed);
         if !pc_srv.is_null() {
@@ -4409,7 +4409,7 @@ unsafe fn exec_remap_srv_imm(
                 break;
             }
             views[n] = source(*src as usize, *index as usize);
-            from_table |= u32::from(*index) == constant_ring::TABLE_SLOT;
+            from_table |= constant_ring::has_buffer(*index as usize);
             n += 1;
             remaining.next();
         }
