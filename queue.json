@@ -1,11 +1,11 @@
 {
   "schema_version": 1,
   "repo": "grzegorz2047/ucl",
-  "generated_at": "2026-12-25T08:56:15Z",
+  "generated_at": "2026-12-25T08:58:27Z",
   "counts": {
     "total_open_scanned": 6,
-    "gate_passing_candidates": 5,
-    "needing_tests": 5,
+    "gate_passing_candidates": 6,
+    "needing_tests": 6,
     "ready_to_merge": 0,
     "llm_cached": 0,
     "llm_calls_this_run": 0
@@ -43,6 +43,30 @@
       "base": "main",
       "head_sha": "2160ee7c969fb9c77a5dd1c08d3c69867bf4b3f0",
       "updated_at": "2026-12-25T08:37:07Z",
+      "goal": false,
+      "gpu_targets": [],
+      "needs_nvidia": false,
+      "needs_amd": false,
+      "test_tier": 1,
+      "areas": [
+        "area:hle"
+      ],
+      "safe_checks": 0,
+      "not_yet_checks": 0,
+      "checked_by": [],
+      "disagrees": false,
+      "testing_hint": "Tier 1: clean merge + full cargo test suite + diff review [hle; any GPU]",
+      "red_flags": [],
+      "triaged_by": "deterministic"
+    },
+    {
+      "number": 143,
+      "title": "d3d11x: land exports before something else writes their buffer",
+      "url": "https://github.com/grzegorz2047/ucl/pull/143",
+      "author": "grzegorz2047",
+      "base": "main",
+      "head_sha": "379b32b864e1c884997acee2e706711859a1a856",
+      "updated_at": "2026-12-25T08:37:01Z",
       "goal": false,
       "gpu_targets": [],
       "needs_nvidia": false,
