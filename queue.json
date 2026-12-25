@@ -1,69 +1,15 @@
 {
   "schema_version": 1,
   "repo": "grzegorz2047/ucl",
-  "generated_at": "2026-12-25T13:52:09Z",
+  "generated_at": "2026-12-25T18:45:28Z",
   "counts": {
-    "total_open_scanned": 2,
-    "gate_passing_candidates": 2,
-    "needing_tests": 2,
+    "total_open_scanned": 0,
+    "gate_passing_candidates": 0,
+    "needing_tests": 0,
     "ready_to_merge": 0,
     "llm_cached": 0,
     "llm_calls_this_run": 0
   },
-  "items": [
-    {
-      "number": 155,
-      "title": "d3d11x: upload constants only for draws that run",
-      "url": "https://github.com/grzegorz2047/ucl/pull/155",
-      "author": "grzegorz2047",
-      "base": "main",
-      "head_sha": "9141f6fd5f71f5402e84a40f10a5860184f149d8",
-      "updated_at": "2026-12-25T13:01:21Z",
-      "goal": false,
-      "gpu_targets": [],
-      "needs_nvidia": false,
-      "needs_amd": false,
-      "test_tier": 1,
-      "areas": [
-        "area:hle"
-      ],
-      "safe_checks": 0,
-      "not_yet_checks": 0,
-      "checked_by": [],
-      "disagrees": false,
-      "testing_hint": "Tier 1: clean merge + full cargo test suite + diff review [hle; any GPU]",
-      "red_flags": [],
-      "triaged_by": "deterministic"
-    },
-    {
-      "number": 154,
-      "title": "tests: remove three failures by chance",
-      "url": "https://github.com/grzegorz2047/ucl/pull/154",
-      "author": "grzegorz2047",
-      "base": "main",
-      "head_sha": "57ef55d13bde65b724f7aacdfeaa28a25ceea7d5",
-      "updated_at": "2026-12-25T13:01:16Z",
-      "goal": false,
-      "gpu_targets": [
-        "nvidia",
-        "amd"
-      ],
-      "needs_nvidia": true,
-      "needs_amd": true,
-      "test_tier": 2,
-      "areas": [
-        "area:d3d12",
-        "area:hle",
-        "area:tests"
-      ],
-      "safe_checks": 0,
-      "not_yet_checks": 0,
-      "checked_by": [],
-      "disagrees": false,
-      "testing_hint": "Tier 2: full cargo test suite + 60s scripts/smoke.ps1 main-vs-PR [d3d12, hle, tests; NVIDIA/AMD]",
-      "red_flags": [],
-      "triaged_by": "deterministic"
-    }
-  ],
+  "items": [],
   "ready_to_merge": []
 }
