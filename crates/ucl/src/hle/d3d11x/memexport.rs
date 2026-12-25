@@ -1081,6 +1081,9 @@ pub(super) unsafe fn begin(this: *mut c_void, inner: *mut c_void) -> Vec<usize> 
             if differs || r.host != now {
                 r.data.copy_from_slice(guest);
                 r.host = now;
+                // The view holds guest bytes now and not what the last draw wrote. A draw that
+                // gives the range a new number may not follow.
+                r.range_gen = 0;
                 let mut upload = r.data.clone();
                 if dword { swap(&mut upload); }
                 let update: unsafe extern "system" fn(
@@ -1210,6 +1213,54 @@ pub(super) unsafe fn find_gpu_span(this: *mut c_void, va: usize, len: usize) -> 
     build_span(r, base)
 }
 
+/// The range whose data is still the result of the export `src` after it has landed, with the
+/// offset of `va` in it. `src` is a host buffer, an offset in it, a `range_gen` and a byte swap.
+/// A refused dword and an overwritten view end `host`, new guest bytes end `range_gen`.
+fn landed_range(g: &Inner, va: usize, len: usize, src: (usize, u32, u64, u32)) -> Option<(&Range, usize)> {
+    let (buf, off, range_gen, _) = src;
+    let end = va.checked_add(len)?;
+    let r = g.ranges.iter().find(|r| range_gen != 0 && r.range_gen == range_gen)?;
+    if r.dirty || r.buf.as_ptr() as usize != buf || r.host != Some(overwritten_epoch(r.dword)) {
+        return None;
+    }
+    let rel = (off as usize).checked_sub(r.lo)?;
+    let inside = |&b: &usize| {
+        b != 0 && b.checked_add(rel) == Some(va) && end <= b.saturating_add(r.data.len())
+    };
+    r.va.iter().any(inside).then_some((r, rel))
+}
+
+/// True if the export `src` has landed at `va` and no later one has replaced it. What the title
+/// has written since is unknown, so the caller needs a clean watch token or `export_landed`.
+pub(super) unsafe fn export_current(
+    this: *mut c_void, va: usize, len: usize, src: (usize, u32, u64, u32),
+) -> bool {
+    let Some(arc) = state_arc(this, false) else { return false };
+    let _no_suspend = enter_no_suspend();
+    let g = arc.lock().unwrap_or_else(|e| e.into_inner());
+    landed_range(&g, va, len, src).is_some()
+}
+
+/// True if the export `src` has landed at `va` and guest memory still holds the same bytes. What
+/// was made from the export on the GPU is up to date then.
+pub(super) unsafe fn export_landed(
+    this: *mut c_void, va: usize, len: usize, src: (usize, u32, u64, u32),
+) -> bool {
+    let Some(arc) = state_arc(this, false) else { return false };
+    let _no_suspend = enter_no_suspend();
+    let g = arc.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((r, rel)) = landed_range(&g, va, len, src) else { return false };
+    let mut piece = [0u8; 4096];
+    for (n, want) in r.data[rel..rel + len].chunks(4096).enumerate() {
+        let got = &mut piece[..want.len()];
+        // Another thread can unmap the memory meanwhile, so it isn't read directly.
+        if !super::constant_ring::read_guest(va + n * 4096, got) || *got != *want {
+            return false;
+        }
+    }
+    true
+}
+
 /// Marks exported ranges dirty after a draw; flushes synchronously at `BATCH_LIMIT`.
 pub(super) unsafe fn finish(this: *mut c_void, _inner: *mut c_void, exports: Vec<usize>, _draw: [u32; 4]) {
     if exports.is_empty() { return; }
@@ -1248,6 +1299,9 @@ pub(super) unsafe fn finish(this: *mut c_void, _inner: *mut c_void, exports: Vec
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::Graphics::Direct3D11::{
+        ID3D11Buffer, ID3D11ShaderResourceView, ID3D11Texture2D, D3D11_MAP_READ,
+    };
 
     #[test]
     fn ctx_draw_expanded_fallback_auto_and_indirect_track_memexport() {
@@ -2531,6 +2585,257 @@ mod tests {
             for r in &mut g.ranges { r.buf = RetainedPc(ptr::null_mut()); }
             drop(g);
             detach(this);
+        }
+    }
+
+    const WARP_LEN: usize = 2048;
+    const MARK: [u8; WARP_LEN] = [0xee; WARP_LEN];
+
+    fn pattern(n: u8) -> Vec<u8> {
+        (0..WARP_LEN).map(|i| (i as u8).wrapping_mul(7).wrapping_add(n) ^ (i >> 8) as u8).collect()
+    }
+
+    fn swapped(bytes: &[u8]) -> Vec<u8> {
+        let mut out = bytes.to_vec();
+        swap(&mut out);
+        out
+    }
+
+    /// One page of guest memory with a linear texture of 16 rows of 128 bytes, and a context on
+    /// a WARP device whose draws export to all of the texture.
+    struct WarpExport {
+        dev: ID3D11Device,
+        imm: ID3D11DeviceContext,
+        ctx: Box<D3D11ContextXV2Obj>,
+        _dw: Box<D3D11DeviceXObj>,
+        view: ID3D11Buffer,
+        va: usize,
+        words: [u32; 8],
+        _regs: VertexRegs,
+        _locks: [std::sync::MutexGuard<'static, ()>; 2],
+    }
+
+    impl WarpExport {
+        fn new(test: &str, data_fmt: u32, width: u32, height: u32, dst_sel: u32) -> Option<Self> {
+            use crate::hle::d3d11x::tex_watch::tests as watch;
+            use windows_sys::Win32::System::Memory::{
+                VirtualAlloc, MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE,
+            };
+            let locks = [TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner()), watch::lock()];
+            let fxc = crate::hle::d3d12x::builtin_shaders::compile_fxc_dynamic;
+            unsafe {
+                let (mut dev, mut imm) = (None, None);
+                if D3D11CreateDevice(
+                    None, D3D_DRIVER_TYPE_WARP, Default::default(), D3D11_CREATE_DEVICE_FLAG(0), None,
+                    D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut imm),
+                ).is_err() || fxc("[numthreads(1,1,1)] void main(){}", "cs_5_0").is_none() {
+                    println!("SKIPPED {test}: no D3D11 WARP device or no FXC");
+                    return None;
+                }
+                let (dev, imm): (ID3D11Device, ID3D11DeviceContext) = (dev.unwrap(), imm.unwrap());
+                // Other tests can flush this export from their threads.
+                let _ = imm.cast::<ID3D11Multithread>().unwrap().SetMultithreadProtected(true);
+                set_multithread_protected(true);
+                watch::watch_plain_pages();
+                let va = VirtualAlloc(ptr::null(), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize;
+                assert_ne!(va, 0);
+                let desc = D3D11_BUFFER_DESC {
+                    ByteWidth: WARP_LEN as u32, Usage: D3D11_USAGE_DEFAULT, BindFlags: 0x08, ..Default::default()
+                };
+                let mut view = None;
+                dev.CreateBuffer(&desc, None, Some(&mut view)).unwrap();
+                let view: ID3D11Buffer = view.unwrap();
+                let mut dw = Box::new(D3D11DeviceXObj {
+                    vtbl: ptr::null(), refs: AtomicU32::new(1), abi_v2: 1, magic: DEVICE_WRAPPER_MAGIC,
+                    inner: dev.as_raw(), ctx_wrapper: ptr::null_mut(),
+                });
+                let mut ctx = Box::new(D3D11ContextXV2Obj::test_context());
+                ctx.abi_v2 = 1;
+                ctx.dev_wrapper = (dw.as_mut() as *mut D3D11DeviceXObj).cast();
+                ctx.inner = imm.as_raw();
+                let arc = state_arc((ctx.as_mut() as *mut D3D11ContextXV2Obj).cast(), true).unwrap();
+                {
+                    let mut g = arc.lock().unwrap();
+                    g.shader = true;
+                    g.dword = Target { va, len: WARP_LEN, buf: RetainedPc::from_raw(view.as_raw()) };
+                }
+                // Linear 2D without mips, the bytes of each dword swapped.
+                let words = [
+                    (va >> 8) as u32, ((va >> 40) & 0xff) as u32 | (data_fmt << 20),
+                    (width - 1) | ((height - 1) << 14), dst_sel | (8 << 20) | (9 << 28),
+                    (width - 1) << 13, 0, 0, 2 << 21,
+                ];
+                // One stream of 512 dwords at address 0 of the view.
+                let regs = VertexRegs::set(&[[1 << 30, 0x4b00_0000, 6 << 8, (0x96 << 23) | 512]]);
+                Some(WarpExport { dev, imm, ctx, _dw: dw, view, va, words, _regs: regs, _locks: locks })
+            }
+        }
+
+        fn this(&mut self) -> *mut c_void {
+            (self.ctx.as_mut() as *mut D3D11ContextXV2Obj).cast()
+        }
+
+        fn state(&mut self) -> Arc<Mutex<Inner>> {
+            unsafe { state_arc(self.this(), false).unwrap() }
+        }
+
+        unsafe fn guest(&self) -> Vec<u8> {
+            std::slice::from_raw_parts(self.va as *const u8, WARP_LEN).to_vec()
+        }
+
+        unsafe fn title_writes(&self) {
+            let p = self.va as *mut u32;
+            p.write_volatile(!p.read_volatile());
+        }
+
+        /// Does what an export draw with the result `pattern(n)` does.
+        unsafe fn export(&mut self, n: u8) {
+            let exports = begin(self.this(), self.imm.as_raw());
+            assert_eq!(exports, [0]);
+            let host = swapped(&pattern(n));
+            self.imm.UpdateSubresource(&*self.view, 0, None, host.as_ptr().cast(), 0, 0);
+            finish(self.this(), self.imm.as_raw(), exports, [0; 4]);
+        }
+
+        unsafe fn bind(&mut self) -> *mut c_void {
+            let srv = get_or_create_raw_gcn_srv(self.this(), self.imm.as_raw(), self.words);
+            assert!(!srv.is_null());
+            srv
+        }
+
+        /// Exports `pattern(n)` and makes the texture from it before it lands.
+        unsafe fn export_and_bind(&mut self, n: u8) -> *mut c_void {
+            self.export(n);
+            let srv = self.bind();
+            assert_eq!(self.state().lock().unwrap().dirty, 1, "copied on the CPU");
+            assert_eq!(self.pixels(srv), swapped(&pattern(n)));
+            srv
+        }
+
+        unsafe fn texture(srv: *mut c_void) -> ID3D11Texture2D {
+            let view = ID3D11ShaderResourceView::from_raw_borrowed(&srv).unwrap();
+            view.GetResource().unwrap().cast().unwrap()
+        }
+
+        /// Puts other bytes into the texture, so a later upload shows.
+        unsafe fn mark(&self, srv: *mut c_void) {
+            let tex = Self::texture(srv);
+            self.imm.UpdateSubresource(&*tex, 0, None, MARK.as_ptr().cast(), 128, 0);
+        }
+
+        unsafe fn pixels(&self, srv: *mut c_void) -> Vec<u8> {
+            let tex = Self::texture(srv);
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            tex.GetDesc(&mut desc);
+            desc.Usage = D3D11_USAGE_STAGING;
+            desc.BindFlags = 0;
+            desc.CPUAccessFlags = 0x20000; // D3D11_CPU_ACCESS_READ
+            let mut copy = None;
+            self.dev.CreateTexture2D(&desc, None, Some(&mut copy)).unwrap();
+            let copy: ID3D11Texture2D = copy.unwrap();
+            self.imm.CopyResource(&*copy, &*tex);
+            let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+            self.imm.Map(&*copy, 0, D3D11_MAP_READ, 0, Some(&mut m)).unwrap();
+            let mut out = Vec::with_capacity(WARP_LEN);
+            for row in 0..WARP_LEN / 128 {
+                let p = (m.pData as *const u8).add(row * m.RowPitch as usize);
+                out.extend_from_slice(std::slice::from_raw_parts(p, 128));
+            }
+            self.imm.Unmap(&*copy, 0);
+            out
+        }
+    }
+
+    impl Drop for WarpExport {
+        fn drop(&mut self) {
+            use windows_sys::Win32::System::Memory::{VirtualFree, MEM_RELEASE};
+            unsafe {
+                crate::hle::d3d11x::tex_watch::unprotect_all();
+                detach(self.this());
+                VirtualFree(self.va as *mut c_void, 0, MEM_RELEASE);
+            }
+        }
+    }
+
+    #[test]
+    fn a_texture_made_from_an_export_stays_after_the_same_bytes_have_landed() {
+        use windows_sys::Win32::System::Memory::PAGE_READONLY;
+        const NAME: &str = "a_texture_made_from_an_export_stays_after_the_same_bytes_have_landed";
+        let Some(mut t) = WarpExport::new(NAME, 35, 64, 64, 0xfac) else { return }; // BC1
+        unsafe {
+            let srv = loop {
+                let epochs = crate::hle::d3d11x::tex_watch::tests::epochs();
+                let srv = t.export_and_bind(1);
+                before_cpu_read(t.va, WARP_LEN);
+                assert_eq!(t.guest(), pattern(1));
+                t.mark(srv);
+                assert_eq!(t.bind(), srv);
+                assert_eq!(t.pixels(srv), MARK);
+                // The page is watched now, so the next bind doesn't compare the bytes.
+                let watched = page_protect(t.va) == PAGE_READONLY;
+                t.state().lock().unwrap().ranges[0].data[0] ^= 1;
+                assert_eq!(t.bind(), srv);
+                t.state().lock().unwrap().ranges[0].data[0] ^= 1;
+                let kept = t.pixels(srv) == MARK;
+                if crate::hle::d3d11x::tex_watch::tests::epochs() == epochs {
+                    assert!(watched && kept);
+                    break srv;
+                }
+            };
+
+            let cases = ["title write", "begin without a draw", "overwritten view", "new export", "refused dword"];
+            for (n, case) in (2u8..).zip(cases) {
+                assert_eq!(t.export_and_bind(n), srv, "{case}");
+                before_cpu_read(t.va, WARP_LEN);
+                t.mark(srv);
+                assert_eq!(t.bind(), srv, "{case}");
+                assert_eq!(t.pixels(srv), MARK, "{case}");
+                match case {
+                    "title write" => t.title_writes(),
+                    "begin without a draw" => {
+                        t.title_writes();
+                        assert_eq!(begin(t.this(), t.imm.as_raw()), [0]);
+                    }
+                    "overwritten view" => { OVERWRITTEN[1].fetch_add(1, Ordering::Release); }
+                    "new export" => {
+                        t.export(100);
+                        before_cpu_read(t.va, WARP_LEN);
+                        assert_eq!(t.guest(), pattern(100));
+                    }
+                    _ => {
+                        // The title is faster than the landing, which leaves its dword alone.
+                        assert_eq!(t.export_and_bind(101), srv);
+                        t.mark(srv);
+                        t.title_writes();
+                    }
+                }
+                assert_eq!(t.bind(), srv, "{case}");
+                assert_eq!(t.pixels(srv), swapped(&t.guest()), "{case}");
+            }
+            assert_eq!(t.guest()[4..], pattern(101)[4..]);
+        }
+    }
+
+    #[test]
+    fn an_exported_bgra_texture_stays_bound_while_gpu_and_cpu_update_it_in_turn() {
+        const NAME: &str = "an_exported_bgra_texture_stays_bound_while_gpu_and_cpu_update_it_in_turn";
+        // Four bytes per texel, components in the order B, G, R, A.
+        let Some(mut t) = WarpExport::new(NAME, 10, 32, 16, 6 | 5 << 3 | 4 << 6 | 7 << 9) else { return };
+        unsafe {
+            let srv = t.export_and_bind(1);
+            let (tex, view) = (WarpExport::texture(srv), ID3D11ShaderResourceView::from_raw_borrowed(&srv).unwrap());
+            t.imm.PSSetShaderResources(3, Some(&[Some(view.clone())]));
+            for n in 2..5 {
+                assert_eq!(t.export_and_bind(n), srv);
+                before_cpu_read(t.va, WARP_LEN);
+                t.title_writes();
+                assert_eq!(t.bind(), srv);
+                assert_eq!(t.pixels(srv), swapped(&t.guest()));
+                let mut bound: [Option<ID3D11ShaderResourceView>; 1] = [None];
+                t.imm.PSGetShaderResources(3, Some(&mut bound));
+                assert_eq!(bound[0].as_ref(), Some(view));
+                assert_eq!(WarpExport::texture(srv), tex);
+            }
         }
     }
 

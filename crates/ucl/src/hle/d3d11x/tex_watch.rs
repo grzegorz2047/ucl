@@ -274,7 +274,10 @@ fn arm_pages_at(
 pub(super) fn arm_range(va: usize, len: usize, hash_fn: fn(&[u8]) -> u64) -> Option<WatchToken> {
     if !enabled() || len == 0 { return None; }
     let me = era32::map_epoch();
-    let info = era32::aliases_of_range(va, len)?;
+    let info = era32::aliases_of_range(va, len);
+    #[cfg(test)]
+    let info = info.or_else(|| tests::plain_pages(va, len));
+    let info = info?;
     if info.is_empty() { return None; }
     let tok = arm_pages_at(va, len, me, info, hash_fn, Instant::now())?;
     (era32::map_epoch() == me).then_some(tok)
@@ -337,6 +340,18 @@ pub(super) mod tests {
         let guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset();
         guard
+    }
+
+    thread_local! { static PLAIN_PAGES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+
+    /// Lets `arm_range` take pages on this thread that no title has mapped.
+    pub(in crate::hle::d3d11x) fn watch_plain_pages() {
+        PLAIN_PAGES.with(|on| on.set(true));
+    }
+
+    pub(super) fn plain_pages(va: usize, len: usize) -> Option<Vec<((usize, usize), Vec<usize>)>> {
+        let pages = (va & !(PAGE - 1)..(va + len).next_multiple_of(PAGE)).step_by(PAGE);
+        PLAIN_PAGES.with(|on| on.get()).then(|| pages.map(|p| ((911, p), vec![p])).collect())
     }
 
     pub(in crate::hle::d3d11x) fn watch_pages(pages: &[usize]) {
