@@ -15246,8 +15246,7 @@ unsafe fn sync_addressed_srv_for_stage(
     } else {
         0
     };
-    if constant_ring::bind(this, target_res, address, elements, endian_swap, stage, slot) {
-        constant_ring::note_srv(target_res, target_srv);
+    if constant_ring::bind(this, (target_res, target_srv), address, elements, endian_swap, stage, slot) {
         return Some(target_srv);
     }
     if upload_addressed_srv_with_endian(

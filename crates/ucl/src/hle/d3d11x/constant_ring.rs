@@ -117,6 +117,8 @@ struct Host {
     plain: bool,
     buffer: DynamicBuffer,
     used: u64,
+    /// `describe` for `res`, once `bind` has asked.
+    desc: Option<Desc>,
 }
 
 static HOSTS: Mutex<Vec<Host>> = Mutex::new(Vec::new());
@@ -765,38 +767,50 @@ fn plain(bind: u32, cpu: u32, misc: u32) -> bool {
     bind & !(0x8 | BIND_VIEW) == 0 && cpu == 0 && misc & 0x902 == 0
 }
 
-/// Size of a host buffer if it can be one of the two inputs, `Host::plain`, and whether the GPU can
+/// What a host buffer is, which never changes: its size, `Host::plain`, and whether the GPU can
 /// write it through a view.
-unsafe fn size(res: *mut c_void, slot: u32, elements: u32) -> Option<(usize, bool, bool)> {
-    if slot == RING_SLOT && elements != 0 {
+#[derive(Clone, Copy)]
+struct Desc { size: usize, plain: bool, by_view: bool }
+
+/// Asks the host about a resource. `None` if it can't be the ring or, without `ring`, the table.
+unsafe fn describe(res: *mut c_void, ring: bool) -> Option<Desc> {
+    if ring {
         let mut d = D3D11_BUFFER_DESC::default();
         let get: unsafe extern "system" fn(*mut c_void, *mut D3D11_BUFFER_DESC) = std::mem::transmute(pc_slot(res, 10));
         get(res, &mut d);
-        (d.StructureByteStride == 16 && d.Usage == D3D11_USAGE_DEFAULT).then(|| {
-            let len = (d.ByteWidth as usize).min((elements as usize).saturating_mul(16));
-            (len, plain(d.BindFlags, d.CPUAccessFlags, d.MiscFlags), d.BindFlags & BIND_VIEW != 0)
+        (d.StructureByteStride == 16 && d.Usage == D3D11_USAGE_DEFAULT).then(|| Desc {
+            size: d.ByteWidth as usize,
+            plain: plain(d.BindFlags, d.CPUAccessFlags, d.MiscFlags),
+            by_view: d.BindFlags & BIND_VIEW != 0,
         })
-    } else if slot == TABLE_SLOT && elements == 0 {
+    } else {
         let mut d = D3D11_TEXTURE1D_DESC::default();
         let get: unsafe extern "system" fn(*mut c_void, *mut D3D11_TEXTURE1D_DESC) = std::mem::transmute(pc_slot(res, 10));
         get(res, &mut d);
-        (d.Width as usize == ENTRIES && d.Usage == D3D11_USAGE_DEFAULT)
-            .then(|| (ENTRIES * 2, plain(d.BindFlags, d.CPUAccessFlags, d.MiscFlags), d.BindFlags & BIND_VIEW != 0))
-    } else {
-        None
+        (d.Width as usize == ENTRIES && d.Usage == D3D11_USAGE_DEFAULT).then(|| Desc {
+            size: ENTRIES * 2,
+            plain: plain(d.BindFlags, d.CPUAccessFlags, d.MiscFlags),
+            by_view: d.BindFlags & BIND_VIEW != 0,
+        })
     }
 }
 
-/// Records an address-based bind. False means that the caller must upload as usual.
+/// Records an address-based bind of `res` through its view `srv`. False means that the caller must
+/// upload as usual.
 pub(super) unsafe fn bind(
-    this: *mut c_void, res: *mut c_void, va: usize, elements: u32, endian: u32, stage: u32, slot: u32,
+    this: *mut c_void, (res, srv): (*mut c_void, *mut c_void), va: usize, elements: u32, endian: u32, stage: u32, slot: u32,
 ) -> bool {
     if (*(this as *const D3D11ContextXObj)).abi_v2 != 1 { return false; }
-    let Some((size, plain, by_view)) = size(res, slot, elements) else { return false };
-    let mut hosts = HOSTS.lock().unwrap();
     let ring = slot == RING_SLOT;
+    if !ring && slot != TABLE_SLOT || ring != (elements != 0) { return false; }
     // Draws refresh the geometry and pixel stages. Compute has its own buffers.
     if addressed_srv_stage_bucket(stage) > 1 { return false; }
+    let mut hosts = HOSTS.lock().unwrap();
+    // A buffer in `hosts` is held, so no other one can have its address.
+    let known = hosts.iter().find(|h| h.res.as_ptr() == res && h.ring == ring).and_then(|h| h.desc);
+    let Some(desc) = known.or_else(|| describe(res, ring)) else { return false };
+    let Desc { size, plain, by_view } = desc;
+    let size = if ring { size.min((elements as usize).saturating_mul(16)) } else { size };
     if ctx_recorder(this).is_some() {
         match hosts.iter_mut().find(|h| h.res.as_ptr() == res) {
             Some(h) => h.eager = true,
@@ -804,6 +818,7 @@ pub(super) unsafe fn bind(
                 add(&mut hosts, Host {
                     res: RetainedPc::from_raw(res), srv: RetainedPc(ptr::null_mut()), ring, eager: true, va, len: 0, endian,
                     data: Vec::new(), known: Vec::new(), buffer: DynamicBuffer::default(), foreign: false, plain, used: 0,
+                    desc: Some(desc),
                 });
             }
         }
@@ -814,6 +829,8 @@ pub(super) unsafe fn bind(
     let new = !hosts.iter().any(|h| h.res.as_ptr() == res);
     if !bind_in(&mut hosts, res, ring, (size, plain), va, endian) { return false; }
     if new { written(|w| w.follow(&hosts, res as usize)); }
+    if let Some(h) = hosts.iter_mut().find(|h| h.res.as_ptr() == res) { h.desc = Some(desc); }
+    note_srv_in(&mut hosts, res, srv);
     if by_view { WRITABLE.store(true, Ordering::Release); }
     ACTIVE.store(true, Ordering::Release);
     true
@@ -824,7 +841,8 @@ unsafe fn bind_in(
     hosts: &mut Vec<Host>, res: *mut c_void, ring: bool, (size, plain): (usize, bool), va: usize, endian: u32,
 ) -> bool {
     let found = hosts.iter().position(|h| h.res.as_ptr() == res);
-    let len = readable_cpu_prefix(va as *const c_void, size).min(size);
+    // Everything that reads this memory later does it with `read_guest` or `equals_guest`.
+    let len = seen_pages::readable(va, size).min(size);
     let short = len < if ring { BLOCK } else { size };
     if let Some(i) = found {
         if hosts[i].eager {
@@ -842,6 +860,7 @@ unsafe fn bind_in(
     let i = found.unwrap_or_else(|| add(hosts, Host {
         res: RetainedPc::from_raw(res), srv: RetainedPc(ptr::null_mut()), ring, eager: false, va, len, endian,
         data: vec![0; size], known: vec![false; size.div_ceil(BLOCK)], buffer: DynamicBuffer::default(), foreign: false, plain, used: 0,
+        desc: None,
     }));
     let h = &mut hosts[i];
     // The dynamic buffer was not written, and `refresh` fills the title's resource anew after its use.
@@ -864,6 +883,7 @@ unsafe fn bound(inner: *mut c_void, getter: usize, slot: u32) -> Option<usize> {
     Some(RetainedPc(res).as_ptr() as usize)
 }
 
+/// Records the host SRV paired with a ring or table resource to avoid `GetShaderResources`.
 fn note_srv_in(hosts: &mut [Host], res: *mut c_void, srv: *mut c_void) {
     if res.is_null() || srv.is_null() { return; }
     if let Some(h) = hosts.iter_mut().find(|h| h.res.as_ptr() == res) {
@@ -871,13 +891,6 @@ fn note_srv_in(hosts: &mut [Host], res: *mut c_void, srv: *mut c_void) {
             h.srv = unsafe { RetainedPc::from_raw(srv) };
         }
     }
-}
-
-/// Records the host SRV paired with a ring or table resource to avoid `GetShaderResources`.
-pub(super) unsafe fn note_srv(res: *mut c_void, srv: *mut c_void) {
-    if res.is_null() || srv.is_null() { return; }
-    let mut hosts = HOSTS.lock().unwrap();
-    note_srv_in(&mut hosts, res, srv);
 }
 
 /// `filled` tells that the table is in its buffer and up to date. With `append`, the constants
@@ -907,7 +920,7 @@ unsafe fn refresh_pair(
     ptr::null_mut()
 }
 
-/// Returns `false` if a stage has a view at the ring's slot that `note_srv` has not seen.
+/// Returns `false` if a stage has a view at the ring's slot that `bind` has not seen.
 /// Without `tables`, all constants go to the title's own resources and no view changes.
 unsafe fn refresh_from_shadow(
     hosts: &mut [Host], inner: *mut c_void, shadow: &[[RetainedPc; 128]; 6], filled: [bool; 2],
@@ -1074,7 +1087,9 @@ mod tests {
         options.MapNoOverwriteOnDynamicBufferSRV = (*this.cast::<HostObj>()).appends.into();
         S_OK
     }
+    thread_local! { static DESCS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
     unsafe extern "system" fn host_texture_desc(_: *mut c_void, out: *mut D3D11_TEXTURE1D_DESC) {
+        DESCS.set(DESCS.get() + 1);
         (*out).Width = ENTRIES as u32;
         (*out).Usage = D3D11_USAGE_DEFAULT;
     }
@@ -1171,7 +1186,7 @@ mod tests {
             Host {
                 res: RetainedPc::from_raw(self.texture), srv: RetainedPc::from_raw(self.title), ring: false, eager: false,
                 va: guest.as_ptr() as usize, len: guest.len(), endian: 0, data: vec![0; guest.len()],
-                known: vec![false; guest.len().div_ceil(BLOCK)], buffer: DynamicBuffer::default(), foreign: false, plain: true, used: 0,
+                known: vec![false; guest.len().div_ceil(BLOCK)], buffer: DynamicBuffer::default(), foreign: false, plain: true, used: 0, desc: None,
             }
         }
 
@@ -1256,7 +1271,7 @@ mod tests {
         let mut guest = vec![0u8; 8 * BLOCK];
         let mut h = Host {
             res: RetainedPc(ptr::null_mut()), srv: RetainedPc(ptr::null_mut()), ring: true, eager: false, va: 0, len: guest.len(), endian: 0,
-            data: vec![0; guest.len()], known: vec![false; 8], buffer: DynamicBuffer::default(), foreign: false, plain: true, used: 0,
+            data: vec![0; guest.len()], known: vec![false; 8], buffer: DynamicBuffer::default(), foreign: false, plain: true, used: 0, desc: None,
         };
         let run = |h: &mut Host, guest: &[u8], blocks: &[usize]| h.update(blocks.iter().copied(), |at, out| {
             out.copy_from_slice(&guest[at..at + out.len()]);
@@ -1286,7 +1301,7 @@ mod tests {
     fn drops_the_least_recently_used_buffer() {
         let host = |va| Host {
             res: RetainedPc(ptr::null_mut()), srv: RetainedPc(ptr::null_mut()), ring: true, eager: false, va, len: 0, endian: 0,
-            data: Vec::new(), known: Vec::new(), buffer: DynamicBuffer::default(), foreign: false, plain: true, used: 0,
+            data: Vec::new(), known: Vec::new(), buffer: DynamicBuffer::default(), foreign: false, plain: true, used: 0, desc: None,
         };
         let mut hosts = Vec::new();
         for va in 0..MAX_HOSTS { assert_eq!(add(&mut hosts, host(va)), va); }
@@ -1372,7 +1387,7 @@ mod tests {
     fn tells_which_registers_the_host_holds() {
         let host = |ring, data: Vec<u8>, known| Host {
             res: RetainedPc(ptr::null_mut()), srv: RetainedPc(ptr::null_mut()), ring, eager: false, va: 0,
-            len: data.len(), endian: 0, data, known, buffer: DynamicBuffer::default(), foreign: false, plain: true, used: 0,
+            len: data.len(), endian: 0, data, known, buffer: DynamicBuffer::default(), foreign: false, plain: true, used: 0, desc: None,
         };
         let mut ring = host(true, vec![7; 3 * BLOCK], vec![true, false, true]);
         // Blocks 0, 1, 2, and one behind the end
@@ -1467,7 +1482,7 @@ mod tests {
         let mut guest = vec![0u8; 200 * BLOCK];
         let mut h = Host {
             res: RetainedPc(ptr::null_mut()), srv: RetainedPc(ptr::null_mut()), ring: true, eager: false, va: 0, len: guest.len(), endian: 0,
-            data: vec![0; guest.len()], known: vec![false; 200], buffer: DynamicBuffer::default(), foreign: false, plain: true, used: 0,
+            data: vec![0; guest.len()], known: vec![false; 200], buffer: DynamicBuffer::default(), foreign: false, plain: true, used: 0, desc: None,
         };
         let run = |h: &mut Host, guest: &[u8], blocks: &[usize]| h.update(blocks.iter().copied(), |at, out| {
             out.copy_from_slice(&guest[at..at + out.len()]);
@@ -1578,7 +1593,7 @@ mod tests {
             ring_mem[2 * BLOCK] = 0xAB;
             let mk = |res: *mut Dummy, ring, va, len| Host {
                 res: RetainedPc::from_raw(res.cast()), srv: RetainedPc(ptr::null_mut()), ring, eager: false,
-                va, len, endian: 0, data: vec![0; len], known: vec![false; len.div_ceil(BLOCK)], buffer: DynamicBuffer::default(), foreign: false, plain: true, used: 0,
+                va, len, endian: 0, data: vec![0; len], known: vec![false; len.div_ceil(BLOCK)], buffer: DynamicBuffer::default(), foreign: false, plain: true, used: 0, desc: None,
             };
             let mut hosts = vec![
                 mk(&mut r_res, true, ring_mem.as_ptr() as usize, ring_mem.len()),
@@ -1840,7 +1855,7 @@ mod tests {
                 deferred.abi_v2 = 1;
                 deferred.recorder = &mut rec;
                 let recording: *mut c_void = ptr::addr_of_mut!(deferred).cast();
-                assert!(!bind(recording, h.texture, second.as_ptr() as usize, 0, 0, stage as u32, TABLE_SLOT));
+                assert!(!bind(recording, (h.texture, h.title), second.as_ptr() as usize, 0, 0, stage as u32, TABLE_SLOT));
                 assert!(upload_addressed_srv(recording, ptr::null_mut(), h.texture, second.as_ptr().cast(), 0));
                 rec.cmds.push(RecCmd::BindRawSingle { pc_slot: set_views, slot: TABLE_SLOT, obj: RetainedPc::from_raw(h.title) });
                 replay_recorded_cmds(this, &rec.cmds, 0, false);
@@ -1854,6 +1869,77 @@ mod tests {
                 assert_eq!(second, h.in_texture());
             }) }
         }
+    }
+
+    #[test]
+    fn asks_the_host_only_once_what_a_followed_buffer_is() {
+        unsafe { with_host(|h| {
+            let guest = [0u8; ENTRIES * 2];
+            let mut rec = DeferredRecorder::new();
+            let mut deferred = D3D11ContextXV2Obj::test_context();
+            deferred.abi_v2 = 1;
+            deferred.recorder = &mut rec;
+            let this: *mut c_void = ptr::addr_of_mut!(deferred).cast();
+            let bind = |res, elements, stage, slot| {
+                DESCS.set(0);
+                assert!(!bind(this, (res, h.title), guest.as_ptr() as usize, elements, 0, stage, slot));
+                DESCS.get()
+            };
+            // Another slot, the kind of view that belongs to the other slot, the compute stage
+            assert_eq!((bind(h.texture, 0, 0, 3), bind(h.texture, 16, 0, TABLE_SLOT), bind(h.texture, 0, 5, TABLE_SLOT)), (0, 0, 0));
+            for texture in [h.texture, h.own] {
+                let asked = bind(texture, 0, 0, TABLE_SLOT);
+                let _host = RingInUse(texture as usize); // takes it out of the list again
+                assert_eq!((asked, bind(texture, 0, 4, TABLE_SLOT)), (1, 0));
+            }
+            // It is let go, so the address can belong to another texture.
+            assert_eq!(bind(h.texture, 0, 0, TABLE_SLOT), 1);
+            drop(RingInUse(h.texture as usize));
+        }) }
+    }
+
+    #[test]
+    fn a_ring_ends_where_its_pages_end_and_survives_an_answer_that_is_out_of_date() {
+        use windows_sys::Win32::System::Memory::{
+            VirtualAlloc, VirtualFree, VirtualProtect, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE,
+        };
+        let _watch = tex_watch::tests::lock();
+        seen_pages::forget();
+        unsafe { with_host(|h| {
+            let base = VirtualAlloc(ptr::null(), 2 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize;
+            assert_ne!(base, 0);
+            // Nobody reports this change.
+            let protect = |protection| {
+                let mut old = 0;
+                assert_ne!(VirtualProtect((base + PAGE) as *const c_void, PAGE, protection, &mut old), 0);
+            };
+            let va = base + PAGE - 2 * BLOCK;
+            let write = |byte| ptr::write_bytes(va as *mut u8, byte, RING);
+            let mut hosts = Vec::new();
+            let bind = |hosts: &mut Vec<Host>, va| bind_in(hosts, h.ring, true, (RING, true), va, 0);
+
+            write(1);
+            protect(PAGE_NOACCESS);
+            for _ in 0..2 {
+                assert!(bind(&mut hosts, va));
+                assert_eq!((hosts[0].len, readable_cpu_prefix(va as *const c_void, RING)), (2 * BLOCK, 2 * BLOCK));
+            }
+            assert_eq!(uploads(&mut hosts[0]), [(0, 2 * BLOCK)]);
+            protect(PAGE_READWRITE);
+            assert!(bind(&mut hosts, va) && hosts[0].len == RING);
+            assert_eq!(uploads(&mut hosts[0]), [(2 * BLOCK, RING)]);
+
+            // The bind may still take all pages for readable. The draws then keep what they can't read.
+            write(2);
+            protect(PAGE_NOACCESS);
+            assert!(bind(&mut hosts, va));
+            assert_eq!(uploads(&mut hosts[0]), [(0, 2 * BLOCK)]);
+            assert!(hosts[0].data[..2 * BLOCK] == [2; 2 * BLOCK] && hosts[0].data[2 * BLOCK..] == [1; 2 * BLOCK]);
+            // Less than a block is there.
+            seen_pages::forget();
+            assert!(!bind(&mut hosts, base + PAGE - 16) && hosts.is_empty());
+            assert_ne!(VirtualFree(base as *mut c_void, 0, MEM_RELEASE), 0);
+        }) }
     }
 
     #[test]
@@ -2258,7 +2344,7 @@ mod tests {
             let mut host = Host {
                 res: RetainedPc::from_raw(ring.as_raw()), srv: RetainedPc::from_raw(title.unwrap().as_raw()),
                 ring: true, eager: false, va: guest.as_ptr() as usize, len: SIZE, endian: 0, data: vec![0; SIZE],
-                known: vec![false; 8], buffer: DynamicBuffer::default(), foreign: false, plain: true, used: 0,
+                known: vec![false; 8], buffer: DynamicBuffer::default(), foreign: false, plain: true, used: 0, desc: None,
             };
             ctx.CSSetShader(&shader.unwrap(), None);
             ctx.CSSetConstantBuffers(0, Some(&[Some(params.clone())]));
