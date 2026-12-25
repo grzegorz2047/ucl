@@ -798,11 +798,11 @@ impl Range {
             return;
         }
         let (len, va) = (self.data.len(), self.va[0]);
-        super::tex_watch::before_kernel_write(va, len);
         let result = std::slice::from_raw_parts(m.p_data as *const u8, len);
         let mut last_ok_page: Option<usize> = None;
-        // Write only what the shader changed. Check writability per 4 KiB page and
-        // skip any dword whose live guest value already changed since `self.data`.
+        // Write only what the shader changed. Check writability per 4 KiB page, which also ends
+        // the watch of that page, and skip any dword whose live guest value already changed since
+        // `self.data`. Pages without a change stay watched, so what was made from them stays valid.
         let (changed, copied) = merge_checked(&mut self.data, result, self.dword, |at, old, new| {
             let Some(dst_addr) = va.checked_add(at) else {
                 return false;
@@ -1134,13 +1134,20 @@ pub(super) unsafe fn find_gpu_span(this: *mut c_void, va: usize, len: usize) -> 
         return None;
     }
     let end = va.checked_add(len)?;
+    // Most memory holds no export, so look for one before the pages are asked. The state can
+    // change until the lock is taken again below, where everything is checked once more.
+    if !overlaps_dirty(va, len) { return None; }
+    let arc = state_arc(this, false)?;
+    {
+        let _no_suspend = enter_no_suspend();
+        unique_dirty(&arc.lock().unwrap_or_else(|e| e.into_inner()), va, len)?;
+    }
     // Check readability outside `Inner` and without calling `readable_cpu_prefix` (which flushes).
     if !resident_pages(va as *const c_void, len, 0x02 | 0x04 | 0x08 | 0x20 | 0x40 | 0x80)
         && readable_cpu_bytes(va as *const c_void) < len
     {
         return None;
     }
-    let arc = state_arc(this, false)?;
     let match_base = |r: &Range| -> Option<usize> {
         r.va.iter()
             .copied()
@@ -1606,6 +1613,51 @@ mod tests {
     }
 
     #[test]
+    fn landing_ends_the_watch_only_of_pages_that_change() {
+        use crate::hle::d3d11x::tex_watch::tests as watch;
+        use windows_sys::Win32::System::Memory::{
+            VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READONLY, PAGE_READWRITE,
+        };
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _watch = watch::lock();
+        unsafe {
+            let p = VirtualAlloc(ptr::null(), 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            let va = p as usize;
+            assert_ne!(va, 0);
+            let pages = [va, va + 4096];
+            let prot = || pages.map(|a| page_protect(a));
+            // Returns the protection afterwards, or `None` if another test has ended the watch.
+            let land = |result: &[u8]| {
+                let epochs = watch::epochs();
+                watch::watch_pages(&pages);
+                let mut data = mock_range([va, 0], 8192, 0, Some(overwritten_epoch(false)));
+                data.data.copy_from_slice(std::slice::from_raw_parts(va as *const u8, 8192));
+                let mut ctx = mock_ctx(result, &[]);
+                data.fetch((&mut ctx as *mut MockCtx).cast());
+                data.take((&mut ctx as *mut MockCtx).cast());
+                assert!(data.host.is_some());
+                assert_eq!(std::slice::from_raw_parts(va as *const u8, 8192), result);
+                let after = prot();
+                (watch::epochs() == epochs).then_some(after)
+            };
+            let mut result = vec![0u8; 8192];
+            // The draw has written what was there before.
+            let same = (0..100).find_map(|_| land(&result));
+            assert_eq!(same, Some([PAGE_READONLY; 2]));
+            // Now it changes one dword of the second page.
+            let one = (1..100).find_map(|n| {
+                result[4096 + 8] = n;
+                watch::rest();
+                land(&result)
+            });
+            assert_eq!(one, Some([PAGE_READONLY, PAGE_READWRITE]));
+
+            crate::hle::d3d11x::tex_watch::unprotect_all();
+            assert_ne!(VirtualFree(p, 0, MEM_RELEASE), 0);
+        }
+    }
+
+    #[test]
     fn va_overflow_does_not_poison_written() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut guest = vec![0u8; 16];
@@ -1831,7 +1883,15 @@ mod tests {
             arc.lock().unwrap().ranges.push(r);
 
             finish(this, ctx.inner, vec![0], [16, 1, 0, 0]);
+            // The pages are asked only if an export is there.
+            let asked = || PAGE_CHECKS.with(|n| n.replace(0));
+            asked();
+            let far = Box::new([0u8; 16]);
+            assert!(find_gpu_span(this, far.as_ptr() as usize, 4).is_none());
+            assert!(find_gpu_span(this, va + 4, 4).is_none());
+            assert_eq!(asked(), 0);
             let span = find_gpu_span(this, va, 4).unwrap();
+            assert_eq!(asked(), 1);
             assert_eq!((span.src_buf, span.src_off, span.dword), (bp, 16, true));
             assert!(span.range_gen > 0);
             assert!(find_gpu_span(this, va, 8).is_none());
@@ -1843,6 +1903,8 @@ mod tests {
 
             // Proven paired GPU/CPU alias is accepted on both va[0] and va[1].
             arc.lock().unwrap().ranges[0].va[1] = alias;
+            let meta = entry_meta(&mut arc.lock().unwrap());
+            sync_dirty_entry(&arc, meta);
             assert!(find_gpu_span(this, alias, 4).is_none());
             {
                 let _pair = crate::hle::kernelx::mirrors::test_pair_guard(alias, va, 4096);
