@@ -2817,7 +2817,19 @@ mod tests {
     #[test]
     fn a_raised_soaker_keeps_a_guest_thread_off_its_processor() {
         // The spinner stands in for the soaker, the counter for a guest thread.
+        // In its own process: a test that dumps threads suspends the spinner too.
         use std::sync::atomic::AtomicU64;
+        const CHILD: &str = "UCL_TEST_RAISED_SOAKER";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "hle::kernelx::process::priority::tests::a_raised_soaker_keeps_a_guest_thread_off_its_processor", "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && text.contains("1 passed"), "{text}{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
         static STOP: AtomicBool = AtomicBool::new(false);
         static COUNT: AtomicU64 = AtomicU64::new(0);
         unsafe extern "system" fn spin(_: *mut c_void) -> u32 {
