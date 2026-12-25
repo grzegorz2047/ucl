@@ -1,11 +1,11 @@
 {
   "schema_version": 1,
   "repo": "grzegorz2047/ucl",
-  "generated_at": "2026-12-25T12:09:18Z",
+  "generated_at": "2026-12-25T12:09:30Z",
   "counts": {
     "total_open_scanned": 6,
-    "gate_passing_candidates": 2,
-    "needing_tests": 2,
+    "gate_passing_candidates": 3,
+    "needing_tests": 3,
     "ready_to_merge": 0,
     "llm_cached": 0,
     "llm_calls_this_run": 0
@@ -43,6 +43,30 @@
       "base": "main",
       "head_sha": "5cdc3ed92ed7ff87cd1434beae8daffec9f9bc2f",
       "updated_at": "2026-12-25T11:48:14Z",
+      "goal": false,
+      "gpu_targets": [],
+      "needs_nvidia": false,
+      "needs_amd": false,
+      "test_tier": 1,
+      "areas": [
+        "area:hle"
+      ],
+      "safe_checks": 0,
+      "not_yet_checks": 0,
+      "checked_by": [],
+      "disagrees": false,
+      "testing_hint": "Tier 1: clean merge + full cargo test suite + diff review [hle; any GPU]",
+      "red_flags": [],
+      "triaged_by": "deterministic"
+    },
+    {
+      "number": 147,
+      "title": "d3d11x: read the constant table from a typed buffer",
+      "url": "https://github.com/grzegorz2047/ucl/pull/147",
+      "author": "grzegorz2047",
+      "base": "main",
+      "head_sha": "4753006b8834d6ade843866a83019abd578ff6b3",
+      "updated_at": "2026-12-25T11:48:09Z",
       "goal": false,
       "gpu_targets": [],
       "needs_nvidia": false,
