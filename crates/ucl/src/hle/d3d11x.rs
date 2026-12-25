@@ -667,6 +667,70 @@ unsafe fn writable_cpu_bytes(p: *const c_void) -> usize {
     (mbi.BaseAddress as usize + mbi.RegionSize).saturating_sub(addr)
 }
 
+fn dispatch_epoch(va: usize, len: usize) -> (u64, u64, u64, u64) {
+    (
+        crate::hle::kernelx::era32::map_epoch(),
+        crate::hle::kernelx::memory_changes::now(),
+        crate::hle::kernelx::residency_epoch(),
+        tex_watch::protect_count(va, len),
+    )
+}
+
+unsafe fn dispatch_prefixes_with(
+    va: usize,
+    len: usize,
+    query_w: impl FnOnce(*const c_void) -> usize,
+    query_r: impl FnOnce(*const c_void) -> usize,
+) -> (usize, usize) {
+    if len == 0 {
+        return (0, 0);
+    }
+    type Kept = ((usize, usize), (u64, u64, u64, u64), (usize, usize));
+    thread_local! {
+        static KEPT: std::cell::RefCell<Vec<Kept>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let before = dispatch_epoch(va, len);
+    let hit = KEPT.with(|k| {
+        k.borrow()
+            .iter()
+            .find(|e| e.0 == (va, len) && e.1 == before)
+            .map(|e| e.2)
+    });
+    if let Some(got) = hit {
+        return got;
+    }
+    let writable = query_w(va as *const c_void);
+    let readable = if writable >= len {
+        writable
+    } else {
+        query_r(va as *const c_void)
+    };
+    let answer = (writable.min(len), readable.min(len));
+    if readable >= len && dispatch_epoch(va, len) == before {
+        KEPT.with(|k| {
+            let mut k = k.borrow_mut();
+            k.retain(|e| e.0 != (va, len));
+            if k.len() >= 16 {
+                k.remove(0);
+            }
+            k.push(((va, len), before, answer));
+        });
+    }
+    answer
+}
+
+/// Writable and readable bytes at `va` for a dispatch buffer of `len` bytes.
+/// An answer covering the whole buffer is kept until the memory map, residency,
+/// a protection, or a page watch intersecting `[va, va + len)` changes.
+unsafe fn dispatch_prefixes(va: usize, len: usize) -> (usize, usize) {
+    dispatch_prefixes_with(
+        va,
+        len,
+        |p| unsafe { writable_cpu_bytes(p) },
+        |p| unsafe { readable_cpu_bytes(p) },
+    )
+}
+
 // VirtualQuery may walk a large uniform allocation even for a small update.
 // Only use a fresh working-set result for a single resident read/write page.
 // Crossing a page can cross an allocation boundary and truncate the copy.
@@ -9211,12 +9275,7 @@ unsafe fn bind_ce_inline_uav(
     };
     let (va, stride, num_records, byte_len) = (desc.va, desc.stride, desc.num_records, desc.byte_len);
     memexport::before_cpu_read(va, byte_len);
-    let writable_bytes = writable_cpu_bytes(va as *const c_void);
-    let readable_bytes = if writable_bytes >= byte_len {
-        writable_bytes
-    } else {
-        readable_cpu_bytes(va as *const c_void)
-    };
+    let (writable_bytes, readable_bytes) = dispatch_prefixes(va, byte_len);
     let has_shadow = with_ce_uav_shadow(va, byte_len, |_| ()).is_some();
     if readable_bytes < byte_len && !has_shadow {
         log_fail(&format!(
@@ -16825,8 +16884,8 @@ pub unsafe extern "system" fn D3DAllocateGraphicsMemory(
 
 pub unsafe extern "system" fn D3DFreeGraphicsMemory(p_address: *mut c_void) -> HRESULT {
     if !p_address.is_null() {
-        use windows_sys::Win32::System::Memory::{VirtualFree, MEM_RELEASE};
-        let _ = VirtualFree(p_address, 0, MEM_RELEASE);
+        use windows_sys::Win32::System::Memory::MEM_RELEASE;
+        let _ = crate::hle::kernelx::VirtualFree(p_address, 0, MEM_RELEASE);
     }
     S_OK
 }
@@ -20258,6 +20317,127 @@ mod tests {
                     ctx.SetPredication(None, false);
                 }
             }
+        }
+    }
+
+    unsafe fn dispatch_with_count(va: usize, len: usize) -> ((usize, usize), usize) {
+        let q = std::cell::Cell::new(0usize);
+        let got = dispatch_prefixes_with(
+            va,
+            len,
+            |p| {
+                q.set(q.get() + 1);
+                unsafe { writable_cpu_bytes(p) }
+            },
+            |p| {
+                q.set(q.get() + 1);
+                unsafe { readable_cpu_bytes(p) }
+            },
+        );
+        (got, q.get())
+    }
+
+    /// Calls `dispatch_with_count` until an entry is kept and the follow-up call hits it
+    /// (retrying if another test thread advances a global epoch in between).
+    unsafe fn prime_and_assert_hit(va: usize, len: usize, expected: (usize, usize)) {
+        for _ in 0..8 {
+            let (first, _) = dispatch_with_count(va, len);
+            assert_eq!(first, expected);
+            let (second, q2) = dispatch_with_count(va, len);
+            assert_eq!(second, expected);
+            if q2 == 0 {
+                return;
+            }
+        }
+        panic!("expected cached dispatch_prefixes hit for {va:#x} len={len}");
+    }
+
+    #[test]
+    fn kept_dispatch_answers_follow_watches_and_protections() {
+        use windows_sys::Win32::System::Memory::{
+            VirtualAlloc, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READONLY, PAGE_READWRITE,
+        };
+        let _wl = tex_watch::tests::lock();
+        unsafe {
+            let p = VirtualAlloc(ptr::null(), 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            assert!(!p.is_null());
+            let va = p as usize;
+            prime_and_assert_hit(va, 8192, (8192, 8192));
+
+            let _tok = tex_watch::arm_for_test(va + 4096, 64).expect("arm");
+            assert_eq!(dispatch_with_count(va, 8192), ((4096, 4096), 2));
+            assert_eq!(dispatch_with_count(va, 8192), ((4096, 4096), 2));
+
+            tex_watch::before_kernel_write(va + 4096, 1);
+            prime_and_assert_hit(va, 8192, (8192, 8192));
+
+            let mut old = 0u32;
+            assert_ne!(crate::hle::kernelx::VirtualProtect(p, 8192, PAGE_READONLY, &mut old), 0);
+            prime_and_assert_hit(va, 8192, (0, 8192));
+
+            assert_ne!(crate::hle::kernelx::VirtualProtect(p, 8192, PAGE_READWRITE, &mut old), 0);
+            prime_and_assert_hit(va, 8192, (8192, 8192));
+
+            assert_ne!(crate::hle::kernelx::VirtualProtect(p, 8192, PAGE_READONLY, &mut old), 0);
+            prime_and_assert_hit(va, 8192, (0, 8192));
+
+            // Raw VirtualAlloc has reserved_from(va) == 0 in VirtualFree; residency epoch still invalidates.
+            assert_ne!(crate::hle::kernelx::VirtualFree(p, 0, MEM_RELEASE), 0);
+            let (after_free, q_free) = dispatch_with_count(va, 8192);
+            assert_eq!(after_free, (0, 0));
+            assert!(q_free > 0);
+        }
+    }
+
+    #[test]
+    fn kept_dispatch_answers_end_on_noaccess_decommit_recommit_d3d_free_and_memory_change() {
+        use windows_sys::Win32::System::Memory::{
+            VirtualAlloc, MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE,
+            PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
+        };
+        let _wl = tex_watch::tests::lock();
+        unsafe {
+            let p = VirtualAlloc(ptr::null(), 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            assert!(!p.is_null());
+            let va = p as usize;
+            prime_and_assert_hit(va, 8192, (8192, 8192));
+
+            let mut old = 0u32;
+            assert_ne!(crate::hle::kernelx::VirtualProtect(p, 8192, PAGE_NOACCESS, &mut old), 0);
+            let (after_na, q_na) = dispatch_with_count(va, 8192);
+            assert_eq!(after_na, (0, 0));
+            assert!(q_na > 0);
+
+            assert_ne!(crate::hle::kernelx::VirtualProtect(p, 8192, PAGE_READONLY, &mut old), 0);
+            prime_and_assert_hit(va, 8192, (0, 8192));
+
+            assert_eq!(crate::hle::kernelx::VirtualAlloc(p, 8192, MEM_COMMIT, PAGE_READWRITE), p);
+            prime_and_assert_hit(va, 8192, (8192, 8192));
+
+            assert_ne!(crate::hle::kernelx::VirtualFree(p, 8192, MEM_DECOMMIT), 0);
+            let (after_dec, q_dec) = dispatch_with_count(va, 8192);
+            assert_eq!(after_dec, (0, 0));
+            assert!(q_dec > 0);
+            assert_ne!(crate::hle::kernelx::VirtualFree(p, 0, MEM_RELEASE), 0);
+
+            let p2 = VirtualAlloc(ptr::null(), 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            assert!(!p2.is_null());
+            let va2 = p2 as usize;
+            prime_and_assert_hit(va2, 8192, (8192, 8192));
+            assert_eq!(D3DFreeGraphicsMemory(p2), S_OK);
+            let (after_d3d_free, q_d3d) = dispatch_with_count(va2, 8192);
+            assert_eq!(after_d3d_free, (0, 0));
+            assert!(q_d3d > 0);
+
+            let p3 = VirtualAlloc(ptr::null(), 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            assert!(!p3.is_null());
+            let va3 = p3 as usize;
+            prime_and_assert_hit(va3, 8192, (8192, 8192));
+            crate::hle::kernelx::note_memory_change_for_test(va3, va3 + 8192);
+            let (after_mc, q_mc) = dispatch_with_count(va3, 8192);
+            assert_eq!(after_mc, (8192, 8192));
+            assert!(q_mc > 0);
+            assert_ne!(crate::hle::kernelx::VirtualFree(p3, 0, MEM_RELEASE), 0);
         }
     }
 }

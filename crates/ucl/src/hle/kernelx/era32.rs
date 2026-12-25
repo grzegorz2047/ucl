@@ -554,12 +554,15 @@ pub(super) unsafe fn map_title(addr: usize, n: usize, p: u32, arr: *mut usize) -
         let region = space.region(addr, len).ok_or(INVALID)?;
         MAP_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
         crate::hle::d3d11x::tex_watch::unprotect_all();
-        region.unmap(addr, addr + len)?;
+        let res = region.unmap(addr, addr + len);
+        MAP_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+        res?;
         return Ok(addr as _);
     }
     MAP_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
     crate::hle::d3d11x::tex_watch::unprotect_all();
     let result = space.map(addr, std::slice::from_raw_parts(arr, n), PHYS_PAGE, p);
+    MAP_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
     if let Err(err) = result {
         crate::xlog_warn!("ERA: cannot map {n} title pages at {addr:#x} (Win32 {err})");
     }
@@ -579,6 +582,7 @@ pub(crate) unsafe extern "system" fn NtMapUserPhysicalPages(
     MAP_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
     crate::hle::d3d11x::tex_watch::unprotect_all();
     let result = g.map_ex(*addr, std::slice::from_raw_parts(arr, n), SMALL, sanitize_protect(p), true);
+    MAP_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
     match result {
         Ok(base) => { *addr = base; 0 }
         Err(err) => {
@@ -608,6 +612,7 @@ pub(super) unsafe fn release(addr: usize, size: usize) -> Option<BOOL> {
     MAP_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
     crate::hle::d3d11x::tex_watch::unprotect_all();
     space.regions.remove(&addr);
+    MAP_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
     Some(1)
 }
 
@@ -616,7 +621,9 @@ pub(super) unsafe fn decommit(addr: usize, len: usize) -> Option<BOOL> {
     let region = space.region(addr, len)?;
     MAP_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
     crate::hle::d3d11x::tex_watch::unprotect_all();
-    Some(boolean(region.unmap(addr, addr + len)))
+    let res = region.unmap(addr, addr + len);
+    MAP_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+    Some(boolean(res))
 }
 
 pub(super) unsafe fn protect(addr: usize, len: usize, p: u32, old: *mut u32) -> Option<BOOL> {
@@ -624,7 +631,9 @@ pub(super) unsafe fn protect(addr: usize, len: usize, p: u32, old: *mut u32) -> 
     let region = space.region(addr, len)?;
     MAP_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
     crate::hle::d3d11x::tex_watch::unprotect_all();
-    Some(boolean(region.protect(addr, addr + len, p, old)))
+    let res = region.protect(addr, addr + len, p, old);
+    MAP_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+    Some(boolean(res))
 }
 
 #[cfg(all(test, feature = "t-core-host"))]

@@ -44,6 +44,16 @@ pub fn sanitize_protect(p: u32) -> u32 {
 /// Base address -> size for GPU-visible plain-memory reservations (`VirtualAlloc` fallback).
 pub(super) static GRAPHICS_RESERVATIONS: std::sync::Mutex<std::collections::BTreeMap<usize, usize>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 pub(super) static GRAPHICS_RESERVATIONS_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static RESIDENCY_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+/// Monotonic counter bumped whenever page commit, decommit, release, or protection changes.
+pub(crate) fn residency_epoch() -> u64 {
+    RESIDENCY_EPOCH.load(Ordering::Acquire)
+}
+
+pub(super) fn note_residency_change() {
+    RESIDENCY_EPOCH.fetch_add(1, Ordering::Release);
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TitleRegionKind {
@@ -249,6 +259,7 @@ pub(super) unsafe fn commit_sparse(a: usize, n: usize, p: u32) -> *mut c_void {
                     lazy::mark_sparse(s, len);
                 }
                 crate::hle::d3d12x::sparse::committed_with_protection(a, n, true);
+                note_residency_change();
                 return a as *mut c_void;
             }
         }
@@ -258,6 +269,7 @@ pub(super) unsafe fn commit_sparse(a: usize, n: usize, p: u32) -> *mut c_void {
     let q = commit_cpu_alloc(a as *const c_void, n, mem::MEM_COMMIT, protection);
     if !q.is_null() {
         crate::hle::d3d12x::sparse::committed_with_protection(q as usize, n, read_write(protection));
+        note_residency_change();
     }
     q
 }
@@ -277,6 +289,7 @@ fn own_process(process: HANDLE) -> bool {
 
 unsafe fn note_protection(addr: *const c_void, size: usize, protection: u32) {
     crate::hle::d3d12x::sparse::protection_changed(addr as usize, size, read_write(protection));
+    note_residency_change();
 }
 
 pub unsafe extern "system" fn VirtualAlloc(addr: *const c_void, size: usize, t: u32, p: u32) -> *mut c_void {
@@ -292,6 +305,9 @@ pub unsafe extern "system" fn VirtualAlloc(addr: *const c_void, size: usize, t: 
         return q;
     }
     if let Some(q) = placeholders::alloc(addr, size, t, sanitize_protect(p)) {
+        if !addr.is_null() && !q.is_null() {
+            note_residency_change();
+        }
         trace_mem("VirtualAlloc (placeholder)", addr as usize, size, t as u64, p, q as usize);
         return q;
     }
@@ -481,6 +497,9 @@ pub unsafe extern "system" fn VirtualAlloc(addr: *const c_void, size: usize, t: 
         && keep_last_error(|| super::era32::guest_range(addr as usize, size));
     if reserve_guest {
         q = commit_cpu_alloc(addr, size, mem::MEM_RESERVE | mem::MEM_COMMIT, protection);
+    }
+    if !addr.is_null() && !q.is_null() {
+        note_residency_change();
     }
     if !q.is_null() && (t & mem::MEM_RESERVE != 0 || addr.is_null() || reserve_guest) {
         let tracked = if addr.is_null() {
@@ -845,6 +864,7 @@ pub unsafe extern "system" fn VirtualFree(addr: *mut c_void, size: usize, t: u32
     };
     let ok = era.unwrap_or_else(|| virtual_free(addr, size, t));
     if ok != 0 {
+        note_residency_change();
         memory_changes::note([(a, a.saturating_add(n).saturating_add(0xFFF) & !0xFFF)]);
     }
     ok
@@ -1176,8 +1196,12 @@ pub unsafe extern "system" fn VirtualProtect(addr: *const c_void, size: usize, p
     }
     let ok = super::era32::protect(addr as usize, size, protection, old)
         .unwrap_or_else(|| mem::VirtualProtect(addr, size, protection, old));
-    if ok != 0 && writable {
-        note_protection(addr, size, protection);
+    if ok != 0 {
+        if writable {
+            note_protection(addr, size, protection);
+        } else {
+            note_residency_change();
+        }
     }
     ok
 }
@@ -1199,8 +1223,12 @@ pub unsafe extern "system" fn VirtualProtectEx(proc_: HANDLE, addr: *const c_voi
         note_protection(addr, size, protection);
     }
     let ok = mem::VirtualProtectEx(proc_, addr, size, protection, old);
-    if ok != 0 && own && writable {
-        note_protection(addr, size, protection);
+    if ok != 0 && own {
+        if writable {
+            note_protection(addr, size, protection);
+        } else {
+            note_residency_change();
+        }
     }
     ok
 }
