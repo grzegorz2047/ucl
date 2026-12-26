@@ -466,26 +466,6 @@ mod tests {
     }
 
     #[test]
-    fn zz_proof_reserved() {
-        let (dev, tex, n) = reserved_tex().unwrap();
-        let mut pages = unsafe { Pages::new(&dev) }.expect("pages");
-        let before = unsafe { dev.GetDeviceRemovedReason() };
-        let signaled = unsafe { pages.unmap(&tex, n) };
-        std::thread::sleep(std::time::Duration::from_secs(2));
-        println!("PROOF reserved tiles {n}: before {before:?}, signaled {signaled}, after {:?}", unsafe { dev.GetDeviceRemovedReason() });
-    }
-
-    #[test]
-    fn zz_proof_committed() {
-        let (dev, tex, n) = test_tex().map(|(d, t)| (d, t, 1)).unwrap();
-        let mut pages = unsafe { Pages::new(&dev) }.expect("pages");
-        let before = unsafe { dev.GetDeviceRemovedReason() };
-        let signaled = unsafe { pages.unmap(&tex, n) };
-        std::thread::sleep(std::time::Duration::from_secs(2));
-        println!("PROOF committed tiles {n}: before {before:?}, signaled {signaled}, after {:?}", unsafe { dev.GetDeviceRemovedReason() });
-    }
-
-    #[test]
     fn case_a_planned_upload_pin_blocks_until_dropped() {
         let table: Mutex<Option<HashMap<usize, PinEntry>>> = Mutex::new(None);
         let key = 0xDEAD_A001usize;

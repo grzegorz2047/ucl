@@ -21,7 +21,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: proof-${{ github.ref }}
+  group: full2-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -33,7 +33,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: proof, kind: proof }
+          - { name: full a, kind: full }
+          - { name: full b, kind: full }
+          - { name: full c, kind: full }
     env:
       CARGO_TERM_COLOR: never
       CARGO_INCREMENTAL: 0
