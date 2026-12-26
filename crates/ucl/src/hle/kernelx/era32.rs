@@ -17,8 +17,60 @@ type Result<T> = std::result::Result<T, u32>;
 static SPACE: OnceLock<Mutex<Space>> = OnceLock::new();
 static MAP_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static ALIASES: Mutex<(u64, Option<AliasIndex>)> = Mutex::new((0, None));
-/// `(section_handle, 64 KiB chunk) -> (offset_lo, offset_hi, part_start_va)`
-type AliasIndex = std::collections::HashMap<(usize, usize), Vec<(usize, usize, usize)>>;
+
+/// What is mapped where, to find the other views of a page. It follows the changes that the
+/// regions note: a title has more than 100000 views, and it maps memory while it plays.
+#[derive(Default)]
+struct AliasIndex {
+    /// `(section_handle, 64 KiB chunk) -> (offset_lo, offset_hi, part_start_va)`
+    chunks: std::collections::HashMap<(usize, usize), Vec<(usize, usize, usize)>>,
+    /// `part_start_va -> (section_handle, offset, len)` of all views in `chunks`
+    views: BTreeMap<usize, (usize, usize, usize)>,
+}
+
+impl AliasIndex {
+    fn new(space: &Space) -> Self {
+        let mut index = Self::default();
+        for region in space.regions.values() {
+            for (&at, (_, mapped)) in &region.parts {
+                if let Some(run) = mapped { index.add(at, run); }
+            }
+        }
+        index
+    }
+
+    fn chunks_of(offset: usize, len: usize) -> std::ops::Range<usize> {
+        offset >> 16..(offset + len).div_ceil(1 << 16)
+    }
+
+    fn add(&mut self, at: usize, run: &Run) {
+        let handle = run.section.handle;
+        for chunk in Self::chunks_of(run.offset, run.len) {
+            self.chunks.entry((handle, chunk)).or_default().push((run.offset, run.offset + run.len, at));
+        }
+        self.views.insert(at, (handle, run.offset, run.len));
+    }
+
+    fn remove(&mut self, at: usize) {
+        let Some((handle, offset, len)) = self.views.remove(&at) else { return };
+        for chunk in Self::chunks_of(offset, len) {
+            if let std::collections::hash_map::Entry::Occupied(mut e) = self.chunks.entry((handle, chunk)) {
+                e.get_mut().retain(|v| v.2 != at);
+                if e.get().is_empty() { e.remove(); }
+            }
+        }
+    }
+
+    /// The view at each of these addresses is another one now, or none.
+    fn update(&mut self, space: &Space, changed: impl IntoIterator<Item = usize>) {
+        for at in changed {
+            self.remove(at);
+            if let Some((run, start, _)) = space.run_at(at) {
+                if start == at { self.add(at, run); }
+            }
+        }
+    }
+}
 static DIRECT: Mutex<Option<Region>> = Mutex::new(None);
 const DIRECT_BASE: usize = BASE * 2 - 3 * RAM;
 const KERNEL_BASE: usize = BASE + 0x8000_0000;
@@ -75,13 +127,9 @@ pub(crate) fn map_epoch() -> u64 {
     MAP_EPOCH.load(std::sync::atomic::Ordering::Acquire)
 }
 
-fn aliases_of_range_in(
-    space: &Space,
-    index: &mut (u64, Option<AliasIndex>),
-    epoch: u64,
-    va: usize,
-    len: usize,
-) -> Option<Vec<((usize, usize), Vec<usize>)>> {
+type Aliases = Vec<((usize, usize), Vec<usize>)>;
+
+fn aliases_in(index: &AliasIndex, va: usize, len: usize) -> Option<Aliases> {
     if len == 0 {
         return None;
     }
@@ -92,30 +140,18 @@ fn aliases_of_range_in(
     if count == 0 || count > 1024 {
         return None;
     }
-    if index.0 != epoch || index.1.is_none() {
-        let mut map = AliasIndex::new();
-        for region in space.regions.values() {
-            for (&ps, &(_, ref mapped)) in &region.parts {
-                let Some(ref r) = *mapped else { continue };
-                for chunk in r.offset >> 16..(r.offset + r.len).div_ceil(1 << 16) {
-                    map.entry((r.section.handle, chunk))
-                        .or_default()
-                        .push((r.offset, r.offset + r.len, ps));
-                }
-            }
-        }
-        *index = (epoch, Some(map));
-    }
-    let views = index.1.as_ref()?;
     let mut out = Vec::with_capacity(count);
     let mut seen = std::collections::HashSet::with_capacity(count);
     let mut p = p_lo;
     while p < p_hi {
-        let (run, sa, _) = space.run_at(p)?;
-        let bk = (run.section.handle, run.offset + (p - sa));
+        let (&start, &(handle, offset, size)) = index.views.range(..=p).next_back()?;
+        if p - start >= size {
+            return None;
+        }
+        let bk = (handle, offset + (p - start));
         if seen.insert(bk) {
             let mut aliases = Vec::with_capacity(4);
-            for &(lo, hi, ps) in views.get(&(bk.0, bk.1 >> 16)).into_iter().flatten() {
+            for &(lo, hi, ps) in index.chunks.get(&(bk.0, bk.1 >> 16)).into_iter().flatten() {
                 if lo <= bk.1 && bk.1 < hi {
                     aliases.push(ps + (bk.1 - lo));
                 }
@@ -123,6 +159,7 @@ fn aliases_of_range_in(
             if aliases.is_empty() {
                 return None;
             }
+            aliases.sort_unstable();
             out.push((bk, aliases));
         }
         p += SMALL;
@@ -130,15 +167,37 @@ fn aliases_of_range_in(
     Some(out)
 }
 
+/// `index` as of `epoch`, which `space` is in.
+fn follow<'a>(space: &mut Space, index: &'a mut (u64, Option<AliasIndex>), epoch: u64) -> &'a AliasIndex {
+    if index.0 != epoch || index.1.is_none() {
+        let changed = space.take_changes();
+        match (&mut index.1, changed) {
+            (Some(i), Some(changed)) => i.update(space, changed),
+            (i, _) => *i = Some(AliasIndex::new(space)),
+        }
+        index.0 = epoch;
+    }
+    index.1.get_or_insert_default()
+}
+
 /// Returns `(backing_id, all_mapped_4k_alias_vas)` for every unique 4 KiB page covering
 /// `[va, va + len)`. Returns `None` if unmapped, non-era32, or larger than 4 MiB.
-pub(crate) fn aliases_of_range(va: usize, len: usize) -> Option<Vec<((usize, usize), Vec<usize>)>> {
+pub(crate) fn aliases_of_range(va: usize, len: usize) -> Option<Aliases> {
     if len == 0 {
         return None;
     }
-    let space = SPACE.get()?.lock().unwrap();
+    let space = SPACE.get()?;
+    {
+        // The space stays locked while the title maps memory. Don't wait for that if the index is
+        // up to date.
+        let index = ALIASES.lock().unwrap();
+        if let (epoch, Some(i)) = &*index {
+            if *epoch == map_epoch() { return aliases_in(i, va, len); }
+        }
+    }
+    let mut space = space.lock().unwrap();
     let mut index = ALIASES.lock().unwrap();
-    aliases_of_range_in(&space, &mut index, map_epoch(), va, len)
+    aliases_in(follow(&mut space, &mut index, map_epoch()), va, len)
 }
 
 /// True only when `[a, a + len)` and `[b, b + len)` are mapped to the exact same
@@ -178,6 +237,16 @@ struct Region {
     // start -> (exclusive end, view or placeholder)
     parts: BTreeMap<usize, (usize, Option<Run>)>,
     mirror: bool,
+    // starts of the parts whose view changed since the alias index was brought up to date
+    changed: Vec<usize>,
+}
+
+// More changes than this are not followed: the alias index is made anew.
+const MOST_CHANGES: usize = 1 << 15;
+
+// (one too many is kept, to tell: nobody may ask for aliases)
+fn note_change(changed: &mut Vec<usize>, at: usize) {
+    if changed.len() <= MOST_CHANGES { changed.push(at); }
 }
 
 fn view(addr: usize) -> mem::MEMORY_MAPPED_VIEW_ADDRESS {
@@ -209,7 +278,7 @@ impl Region {
             return Err(fnd::GetLastError());
         }
         let end = base + len;
-        Ok(Self { base, end, parts: BTreeMap::from([(base, (end, None))]), mirror: false })
+        Ok(Self { base, end, parts: BTreeMap::from([(base, (end, None))]), mirror: false, changed: Vec::new() })
     }
 
     unsafe fn split(&mut self, pos: usize) -> Result<()> {
@@ -235,6 +304,7 @@ impl Region {
                     return Err(fnd::GetLastError());
                 }
                 *mapped = None;
+                note_change(&mut self.changed, addr);
             }
         }
         Ok(())
@@ -330,6 +400,7 @@ impl Region {
                     return Err(err);
                 }
                 *mapped = Some(Run { section: run.section.clone(), offset, len: *end - at });
+                note_change(&mut self.changed, at);
                 let mut old = 0;
                 if protect != mem::PAGE_READWRITE && mem::VirtualProtect(p.Value, *end - at, protect, &mut old) == 0 {
                     let err = fnd::GetLastError();
@@ -357,9 +428,29 @@ struct Space {
     sections: BTreeMap<usize, Arc<Section>>,
     next: usize,
     regions: BTreeMap<usize, Region>,
+    // as `Region::changed`, of regions that are gone
+    changed: Vec<usize>,
 }
 
 impl Space {
+    /// Where views changed since the last call. None when these are too many to follow.
+    fn take_changes(&mut self) -> Option<Vec<usize>> {
+        let mut all = std::mem::take(&mut self.changed);
+        for r in self.regions.values_mut() {
+            all.append(&mut r.changed);
+        }
+        (all.len() <= MOST_CHANGES).then_some(all)
+    }
+
+    /// Ends the region and its views.
+    fn release(&mut self, base: usize) {
+        let Some(r) = self.regions.remove(&base) else { return };
+        let views = r.parts.iter().filter(|(_, p)| p.1.is_some()).map(|(&at, _)| at);
+        for at in r.changed.iter().copied().chain(views) {
+            note_change(&mut self.changed, at);
+        }
+    }
+
     unsafe fn allocate(&mut self, pages: usize) -> Result<usize> {
         if pages == 0 || pages > BASE / PHYS_PAGE || self.next >= usize::MAX / PHYS_PAGE - pages {
             return Err(INVALID);
@@ -611,7 +702,7 @@ pub(super) unsafe fn release(addr: usize, size: usize) -> Option<BOOL> {
     }
     MAP_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
     crate::hle::d3d11x::tex_watch::unprotect_all();
-    space.regions.remove(&addr);
+    space.release(addr);
     MAP_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
     Some(1)
 }
@@ -868,6 +959,10 @@ mod tests {
         }
     }
 
+    fn aliases_at(s: &mut Space, idx: &mut (u64, Option<AliasIndex>), epoch: u64, va: usize, len: usize) -> Option<Aliases> {
+        aliases_in(follow(s, idx, epoch), va, len)
+    }
+
     #[test]
     fn alias_index_finds_all_views_and_rejects_unmapped_or_oversized() {
         unsafe {
@@ -877,7 +972,7 @@ mod tests {
             let x = s.map(0, &[a, a + 1], PHYS_PAGE, rw).unwrap();
             let y = s.map(0, &[a, a + 1], PHYS_PAGE, rw).unwrap();
             let mut idx = (0, None);
-            let res = aliases_of_range_in(&s, &mut idx, 1, x + 16, SMALL + 32).unwrap();
+            let res = aliases_at(&mut s, &mut idx, 1, x + 16, SMALL + 32).unwrap();
             assert_eq!(res.len(), 2);
             for (i, (_, mut aliases)) in res.into_iter().enumerate() {
                 aliases.sort_unstable();
@@ -885,9 +980,9 @@ mod tests {
                 exp.sort_unstable();
                 assert_eq!(aliases, exp);
             }
-            assert!(aliases_of_range_in(&s, &mut idx, 1, x, 0).is_none());
-            assert!(aliases_of_range_in(&s, &mut idx, 1, 0x1000, SMALL).is_none());
-            assert!(aliases_of_range_in(&s, &mut idx, 1, x, 1025 * SMALL).is_none());
+            assert!(aliases_at(&mut s, &mut idx, 1, x, 0).is_none());
+            assert!(aliases_at(&mut s, &mut idx, 1, 0x1000, SMALL).is_none());
+            assert!(aliases_at(&mut s, &mut idx, 1, x, 1025 * SMALL).is_none());
         }
     }
 
@@ -900,13 +995,90 @@ mod tests {
             let x = s.map(0, &[a], PHYS_PAGE, rw).unwrap();
             let y = s.map(0, &[a], PHYS_PAGE, rw).unwrap();
             let mut idx = (0, None);
-            let r1 = aliases_of_range_in(&s, &mut idx, 1, x, SMALL).unwrap();
+            let r1 = aliases_at(&mut s, &mut idx, 1, x, SMALL).unwrap();
             assert_eq!((idx.0, r1[0].1.len()), (1, 2));
-            let r2 = aliases_of_range_in(&s, &mut idx, 1, x, SMALL).unwrap();
+            let r2 = aliases_at(&mut s, &mut idx, 1, x, SMALL).unwrap();
             assert_eq!((idx.0, r2[0].1.len()), (1, 2));
             s.region(y, PHYS_PAGE).unwrap().unmap(y, y + PHYS_PAGE).unwrap();
-            let r3 = aliases_of_range_in(&s, &mut idx, 2, x, SMALL).unwrap();
+            let r3 = aliases_at(&mut s, &mut idx, 2, x, SMALL).unwrap();
             assert_eq!((idx.0, r3[0].1.as_slice()), (2, [x].as_slice()));
+        }
+    }
+
+    /// The index in an order of its own: where views are, and the views of each chunk.
+    #[allow(clippy::type_complexity)]
+    fn sorted(i: &AliasIndex) -> (Vec<(usize, (usize, usize, usize))>, Vec<((usize, usize), Vec<(usize, usize, usize)>)>) {
+        let mut chunks: Vec<_> = i.chunks.iter().map(|(&k, v)| { let mut v = v.clone(); v.sort_unstable(); (k, v) }).collect();
+        chunks.sort_unstable();
+        (i.views.iter().map(|(&at, &v)| (at, v)).collect(), chunks)
+    }
+
+    #[test]
+    fn alias_index_that_follows_changes_is_the_one_made_anew() {
+        unsafe {
+            let mut s = Space::default();
+            let first = s.allocate(8).unwrap();
+            let frame = first * (PHYS_PAGE / SMALL);
+            let rw = mem::PAGE_READWRITE;
+            let all: Vec<usize> = (first..first + 8).collect();
+            s.map(0, &all, PHYS_PAGE, rw).unwrap();
+            let window = Region::new(0, 8 * PHYS_PAGE).unwrap();
+            let (base, small) = (window.base, 8 * PHYS_PAGE / SMALL);
+            s.regions.insert(base, window);
+            let mut idx = (0, None);
+            follow(&mut s, &mut idx, 1);
+            let mut seed = 0x2545_F491u32;
+            let mut next = |n: usize| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 8) as usize % n
+            };
+            let (mut extra, mut done) = (Vec::new(), 0);
+            for step in 0..400u64 {
+                match next(8) {
+                    // small pages in place of what is there, also of a part of a larger view
+                    0..=3 => {
+                        let n = 1 + next(20);
+                        let at = base + next(small - n) * SMALL;
+                        let pages: Vec<usize> = (0..n).map(|_| frame + next(small)).collect();
+                        done += s.map_ex(at, &pages, SMALL, rw, true).is_ok() as u32;
+                    }
+                    4 => {
+                        let at = base + next(8) * PHYS_PAGE;
+                        done += s.map_ex(at, &[first + next(8)], PHYS_PAGE, rw, true).is_ok() as u32;
+                    }
+                    5 => {
+                        let n = 1 + next(30);
+                        let at = base + next(small - n) * SMALL;
+                        done += s.region(at, n * SMALL).unwrap().unmap(at, at + n * SMALL).is_ok() as u32;
+                    }
+                    6 => extra.push(s.map(0, &all[..1 + next(8)], PHYS_PAGE, rw).unwrap()),
+                    _ => if let Some(at) = extra.pop() { s.release(at); },
+                }
+                // sometimes several changes at once
+                if next(3) != 0 {
+                    let i = follow(&mut s, &mut idx, step + 2);
+                    assert_eq!(sorted(i), sorted(&AliasIndex::new(&s)), "after step {step}");
+                }
+            }
+            assert!(done > 200, "{done} changes were made");
+        }
+    }
+
+    #[test]
+    fn too_many_changes_make_the_alias_index_anew() {
+        unsafe {
+            let mut s = Space::default();
+            let a = s.allocate(1).unwrap();
+            let x = s.map(0, &[a], PHYS_PAGE, mem::PAGE_READWRITE).unwrap();
+            let mut idx = (0, None);
+            assert!(aliases_at(&mut s, &mut idx, 1, x, SMALL).is_some());
+            for _ in 0..MOST_CHANGES + 100 { note_change(&mut s.changed, x); }
+            assert_eq!(s.changed.len(), MOST_CHANGES + 1);
+            let y = s.map(0, &[a], PHYS_PAGE, mem::PAGE_READWRITE).unwrap();
+            let mut both = [x, y];
+            both.sort_unstable();
+            assert_eq!(aliases_at(&mut s, &mut idx, 2, x, SMALL).unwrap()[0].1, both);
+            assert!(s.changed.is_empty() && s.take_changes().is_some_and(|c| c.is_empty()));
         }
     }
 
