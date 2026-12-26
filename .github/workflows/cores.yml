@@ -18,6 +18,18 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  kinect:
+    name: Virtual Kinect of the Xbox 360 core (tests)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test
+        working-directory: cores/x360
+        run: |
+          g++ -std=c++20 -O1 -g -fsanitize=address,undefined -Wall -Wextra -Werror -Isrc test/kinect_test.cc -o "$RUNNER_TEMP/kinect_test"
+          "$RUNNER_TEMP/kinect_test"
+
   x360:
     name: Xbox 360 core (Windows)
     runs-on: windows-2025
