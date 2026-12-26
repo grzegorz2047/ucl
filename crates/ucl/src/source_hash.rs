@@ -32,6 +32,7 @@ pub const TRANSLATOR_SOURCES: &[&str] = &[
 /// so editing them does not invalidate the HLSL path's.
 pub const PER_LANE_SOURCES: &[&str] = &[
     "src/gpu/recomp/lane_masks.rs",
+    "src/gpu/recomp/lanes_on.rs",
     "src/gpu/recomp/lower.rs",
     "src/gpu/recomp/lower/analysis.rs",
     "src/gpu/recomp/lower/bridge.rs",

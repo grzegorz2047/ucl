@@ -454,6 +454,13 @@ impl Uma {
         Self::reserve_runtime_with_caps(size, coherent, windows, &sparse_caps, &view_caps)
     }
 
+    /// `for_runtime_windows` whose view windows have a D3D12 buffer of `view_cap` bytes each: a
+    /// software adapter makes reserved buffers up to 4095 MiB, not a whole window's 4 GiB.
+    #[cfg(test)]
+    pub fn for_test_with_view_cap(size: usize, coherent: usize, windows: usize, view_cap: usize) -> Option<Uma> {
+        Self::reserve_runtime_with_caps(size, coherent, windows, &[], &[view_cap; VIEW_WINDOWS])
+    }
+
     fn reserve_runtime_with_caps(
         size: usize,
         coherent: usize,
