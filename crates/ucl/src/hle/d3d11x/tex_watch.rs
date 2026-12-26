@@ -225,14 +225,14 @@ unsafe extern "system" fn veh(info: *mut EXCEPTION_POINTERS) -> i32 {
         return 0;
     }
     let fp = (r.ExceptionInformation[1] as usize) & !(PAGE - 1);
-    let found = with_state_raw(|st| {
-        let bk = *st.by_va.get(&fp)?;
-        if !unwatch_page(st, bk) { return None; }
+    let again = with_state_raw(|st| {
+        let watched = st.by_va.get(&fp).copied().is_some_and(|bk| unwatch_page(st, bk));
         WATCHED_COUNT.store(st.by_bk.len(), Ordering::Release);
-        Some(())
+        // Another thread may have ended the watch since the fault. Ask while the lock is held:
+        // after it the page can be watched again, which looks like a protection of the title.
+        watched || is_writable(fp)
     });
-    if found.is_none() && !is_writable(fp) { return 0; }
-    -1
+    if again { -1 } else { 0 }
 }
 
 fn ensure_veh() {
@@ -581,6 +581,50 @@ pub(super) mod tests {
             assert!(!is_clean(&tp, th));
             unprotect_all();
             assert_ne!(VirtualFree(b as *mut c_void, 0, MEM_RELEASE), 0);
+        }
+    }
+
+    /// Write faults on `RACE_PAGE` that `veh` left to the title.
+    static PASSED_ON: AtomicUsize = AtomicUsize::new(0);
+    static RACE_PAGE: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "system" fn title_handler(info: *mut EXCEPTION_POINTERS) -> i32 {
+        let r = &*(*info).ExceptionRecord;
+        if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION || r.NumberParameters < 2
+            || r.ExceptionInformation[1] & !(PAGE - 1) != RACE_PAGE.load(Ordering::Relaxed)
+        {
+            return 0;
+        }
+        PASSED_ON.fetch_add(1, Ordering::Relaxed);
+        -1
+    }
+
+    #[test]
+    fn title_never_gets_the_fault_of_a_page_that_is_watched_again() {
+        use windows_sys::Win32::System::Diagnostics::Debug::RemoveVectoredExceptionHandler;
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+        unsafe {
+            let p = alloc(1);
+            RACE_PAGE.store(p, Ordering::Relaxed);
+            ensure_veh();
+            let last = AddVectoredExceptionHandler(0, Some(title_handler));
+            assert!(!last.is_null());
+            let (until, watches) = (Instant::now() + Duration::from_millis(700), AtomicUsize::new(0));
+            std::thread::scope(|s| {
+                for i in 0..3 {
+                    s.spawn(move || while Instant::now() < until { ((p + i) as *mut u8).write_volatile(1); });
+                }
+                s.spawn(|| while Instant::now() < until {
+                    if arm_page(0, &[p]).is_some() { watches.fetch_add(1, Ordering::Relaxed); }
+                });
+            });
+            unprotect_all();
+            RemoveVectoredExceptionHandler(last);
+            RACE_PAGE.store(0, Ordering::Relaxed);
+            assert!(watches.load(Ordering::Relaxed) > 100);
+            assert_eq!(PASSED_ON.load(Ordering::Relaxed), 0, "of {watches:?} watches");
+            assert_ne!(VirtualFree(p as *mut c_void, 0, MEM_RELEASE), 0);
         }
     }
 
