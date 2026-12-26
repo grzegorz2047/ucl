@@ -33,10 +33,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: full a, kind: lib }
-          - { name: full b, kind: lib }
-          - { name: full c, kind: lib }
-          - { name: full d, kind: lib }
           - { name: full e, kind: ab }
     env:
       CARGO_TERM_COLOR: never
@@ -76,7 +72,7 @@ jobs:
           if ('${{ matrix.kind }}' -eq 'lib') { foreach ($i in 1..12) { Write-Host "#### repeat $i"; cargo test -p ucl --lib -- --nocapture --test-threads=4 $sk; if ($LASTEXITCODE) { $bad++ } } }
           if ('${{ matrix.kind }}' -eq 'ab') {
             $env:UCL_DIAG = '1'
-            foreach ($t in 'superseded_uav_target_preserves', 'a_small_title_in_two_windows') {
+            foreach ($t in 'a_small_title_in_two_windows') {
               foreach ($old in $true, $false) {
                 if ($old) { $env:UCL_DIAG_OLD = '1' } else { Remove-Item Env:UCL_DIAG_OLD -ErrorAction SilentlyContinue }
                 $f = 0

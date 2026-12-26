@@ -340,7 +340,7 @@ pub(in crate::hle::d3d12x) fn rechecks_refused() -> usize {
 
 #[cfg(test)]
 pub(super) fn recheck_refused() -> bool {
-    if std::env::var_os("UCL_DIAG").is_some() { std::thread::sleep(std::time::Duration::from_millis(4)); }
+    if std::env::var_os("UCL_DIAG").is_some() { std::thread::sleep(std::time::Duration::from_millis(20)); }
     let mut g = REFUSED.lock().unwrap();
     let no = g.0.is_some_and(|t| std::time::Instant::now() < t);
     g.1 += no as usize;

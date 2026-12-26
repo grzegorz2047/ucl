@@ -385,7 +385,7 @@ unsafe fn title(mode: &str) {
                         std::thread::sleep(Duration::from_millis(50));
                     }
                     there("compaction cannot start", &|| sparse::rechecks_refused() > 0 && real::handoffs_free());
-                    let new = moved.map(|tile| show_another(tile, old));
+                    let new = moved.map(|tile| { if tile == moved[3] && std::env::var_os("UCL_DIAG").is_some() { std::thread::sleep(Duration::from_millis(12)); } show_another(tile, old) });
                     // (a look that had taken the changed pages before the last of them does not know
                     // that one: the submit goes on after a look that began with all of them there)
                     let looks = sparse::rechecks_refused();
