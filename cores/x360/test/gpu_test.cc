@@ -1,9 +1,11 @@
-// Tests of the choice of the copy a title reads back (../src/gpu/resolve_copies.h). From cores/x360:
+// Tests of ../src/gpu. From cores/x360:
 //   g++ -std=c++20 -Wall -Wextra -Werror -Isrc test/gpu_test.cc -o gpu_test && ./gpu_test
 #include <cstdio>
 
+#include "gpu/export_loss.h"
 #include "gpu/resolve_copies.h"
 
+using ucl::gpu::ExportLoss;
 using ucl::gpu::ResolveCopies;
 
 namespace {
@@ -99,9 +101,37 @@ void Busy() {
   CHECK(other.Choose(2, 2, 1, kMiB, kNone).read < 0);
 }
 
+void Exports() {
+  ExportLoss loss;
+  loss.Resize(256);
+  CHECK(!loss.Uploaded(0, 255));
+  loss.Exported(10, 12, 7, false);
+  CHECK(!loss.ReadBackNeeded(10, 12, 7));
+  CHECK(!loss.Uploaded(0, 9) && !loss.Uploaded(13, 255));
+  // The shader is known by it wherever it writes, others only there.
+  CHECK(loss.Uploaded(12, 20) == 1);
+  CHECK(loss.ReadBackNeeded(100, 101, 7) && !loss.ReadBackNeeded(100, 101, 8));
+  CHECK(loss.ReadBackNeeded(5, 12, 8) && !loss.ReadBackNeeded(10, 11, 8));
+  CHECK(!loss.Uploaded(12, 12) && loss.Uploaded(10, 11) == 2);
+  // What was read back is not lost.
+  loss.Exported(30, 31, 9, false);
+  loss.Exported(30, 31, 9, true);
+  CHECK(!loss.Uploaded(30, 31) && !loss.ReadBackNeeded(30, 31, 9));
+  // Pages past the end, and more shaders than are kept.
+  loss.Exported(250, 300, 10, false);
+  CHECK(loss.Uploaded(250, UINT32_MAX) == 6);
+  for (uint64_t shader = 100; shader < 200; ++shader) {
+    loss.Exported(40, 40, shader, false);
+    CHECK(loss.Uploaded(40, 40) == 1);
+  }
+  CHECK(loss.ReadBackNeeded(50, 50, 7) && loss.ReadBackNeeded(50, 50, 129));
+  CHECK(!loss.ReadBackNeeded(50, 50, 130) && loss.ReadBackNeeded(40, 40, 130));
+}
+
 }  // namespace
 
 int main() {
+  Exports();
   Late();
   Steady();
   Busy();

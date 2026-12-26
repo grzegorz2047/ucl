@@ -104,6 +104,9 @@ disabled_patches = ""
   adapter`); `d3d12_adapter` under `[D3D12]` chooses another.
 - `readback_resolve = "full"` under `[GPU]` is exact and slow, `"fast"` a few frames late. With
   `"none"`, the default, titles still get small pictures (`readback_resolve_small`).
+- What shaders write to memory reaches the processor only when they write little, or when it was seen to get
+  lost. If a title waits for the graphics card because of that, `readback_memexport_small = 0` and
+  `readback_memexport_lost = false` under `[GPU]` turn it off; `readback_memexport = true` always does it.
 
 `test/` tests everything of `src/kinect`, `src/titles` and `src/gpu` that does not need Xenia, on any system;
 the first lines of the files say how. `test/title.s` is a title of our own, headers included, that
