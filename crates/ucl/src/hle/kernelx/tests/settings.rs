@@ -40,8 +40,10 @@ fn a_crash_report_names_the_page_last_placed_at_the_address_and_its_bytes() {
     assert_eq!(page_log::page_history(0x7e60_0000_0000), "", "nothing was ever placed there");
 
     unsafe {
-        let a = mem::VirtualAlloc(std::ptr::null(), PHYS_PAGE, mem::MEM_RESERVE, mem::PAGE_READWRITE) as usize;
-        assert_ne!(a, 0);
+        // (the page before it is reserved too: whatever else the process has there could be read)
+        let before = mem::VirtualAlloc(std::ptr::null(), 2 * PHYS_PAGE, mem::MEM_RESERVE, mem::PAGE_READWRITE) as usize;
+        assert_ne!(before, 0);
+        let a = before + PHYS_PAGE;
         assert_eq!(page_log::page_bytes(a + 0x100), "not committed");
         assert!(!mem::VirtualAlloc(a as *const c_void, 0x1000, mem::MEM_COMMIT, mem::PAGE_READWRITE).is_null());
         std::ptr::write_volatile((a + 0x100) as *mut u32, 0x0101_0101);
@@ -71,7 +73,7 @@ fn a_crash_report_names_the_page_last_placed_at_the_address_and_its_bytes() {
         assert_eq!(lines.len(), 1, "only the line that is not all zeros: {lines:?}");
         assert_eq!(lines[0].0, a + 0x100);
         assert!(lines[0].1.starts_with("1010101 0 "));
-        mem::VirtualFree(a as *mut c_void, 0, mem::MEM_RELEASE);
+        mem::VirtualFree(before as *mut c_void, 0, mem::MEM_RELEASE);
     }
 }
 
