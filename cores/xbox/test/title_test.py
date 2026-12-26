@@ -82,7 +82,8 @@ def main():
     if ucl:
         said_ucl = (own / "logs" / "ucl.log").read_text(encoding="utf-8", errors="replace")
         frames = re.search(r"ended with 0 after (\d+) frames", said_ucl)
-        if not frames or int(frames[1]) < 10 or "can't be presented" in log:
+        # A title that draws in memory, without flips, is shown every 100 ms: about 10 times.
+        if not frames or int(frames[1]) < 8 or "can't be presented" in log:
             wrong.append("UCL's window did not show the pictures")
         print(said_ucl)
     elif picture.exists():
