@@ -69,6 +69,7 @@ imports_table:
         \what NtCreateFile, 0xD2
         \what NtReadFile, 0xF0
         \what NtWaitForSingleObjectEx, 0xFD
+        \what VdEnableRingBufferRPtrWriteBack, 0x1B6
         \what VdInitializeRingBuffer, 0x1C3
         \what VdSwap, 0x25B
         .endm
@@ -277,9 +278,9 @@ entry:
         or 6, 6, 28
         stw 6, fetch + 4 - data(31)
 
-        # the GPU's commands: a ring of 4 KiB
+        # the GPU's commands: a ring of 4 KiB, and behind it how far the GPU has read
         li 3, 0
-        li 4, 0x1000
+        li 4, 0x2000
         li 5, 0x404
         li 6, 0
         li 7, -1
@@ -287,8 +288,12 @@ entry:
         bl MmAllocatePhysicalMemoryEx
         mr 27, 3
         bl MmGetPhysicalAddress
+        mr 23, 3
         li 4, 9
         bl VdInitializeRingBuffer
+        addi 3, 23, 0x1000
+        li 4, 6
+        bl VdEnableRingBufferRPtrWriteBack
 
         lwz 26, KeTimeStampBundle - data(31)
         lwz 25, 0x10(26)
@@ -317,16 +322,19 @@ frame:  mulli 6, 24, 20 * WIDTH         # a white line more in every frame
         stw 11, 0x5C(1)
         bl VdSwap
         sync
-        addi 6, 24, 1
-        clrlwi 6, 6, 28
-        slwi 6, 6, 6
+        addi 23, 24, 1
+        clrlwi 23, 23, 28
+        slwi 23, 23, 6
         lis 7, RING_WRITTEN@ha
-        stw 6, RING_WRITTEN@l(7)
+        stw 23, RING_WRITTEN@l(7)
         eieio
-        li 3, 1
+5:      li 3, 1
         li 4, 0
         la 5, delay
         bl KeDelayExecutionThread
+        lwz 6, 0x1000(27)
+        cmpw 6, 23                      # until the GPU has shown it
+        bne 5b
         addi 24, 24, 1
         cmpwi 24, 60
         blt frame

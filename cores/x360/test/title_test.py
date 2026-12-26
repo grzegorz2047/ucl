@@ -60,7 +60,7 @@ def main():
         if over and int(over[1]) < int(over[2]):
             wrong.append(line)
     frames = re.search(r"ended with 0 after (\d+) frames", logs["ucl"])
-    if not frames or int(frames[1]) < 55:
+    if not frames or int(frames[1]) != 60:
         wrong.append("UCL did not count its 60 frames")
     print("\n".join(said))
     if wrong:
