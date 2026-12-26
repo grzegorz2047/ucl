@@ -63,6 +63,12 @@ in use. A setting the user changed in the title's `xenia-canary.config.toml` win
 Xenia's default against `settings.h`, put it in `config\<title ID>.config.toml` in the same folder. Xenia reads that file late, so there
 `protect_zero` and `render_target_path_d3d12` do nothing; for the latter, `"rtv"` in the first file does.
 
+Dance Central 3 stays on its loading screen until it can decrypt its songs. That takes keys which UCL
+neither has nor fetches: put your own into `harmonix-keys.txt` in the title's data folder, as 32
+hexadecimal digits each or as a C array (`0x12, 0x34, …`). UCL knows them by their SHA-256 and skips
+anything else; `ucl.log` says whether the one that the title needs was there. The file is read when
+the title sets its key, so restart the title after a change.
+
 ## Speed
 
 - Xenia runs on the graphics card Windows calls the fastest. `logs\xenia.log` names it (`DXGI

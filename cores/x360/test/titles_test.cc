@@ -4,11 +4,14 @@
 // The PowerPC code in here is written for these tests; none of it is from a title.
 #include <cstdio>
 #include <cstring>
+#include <set>
+#include <string>
 #include <vector>
 
 #include "titles/avatar_assets.h"
 #include "titles/exception_loop.h"
 #include "titles/fitness.h"
+#include "titles/harmonix_keys.h"
 #include "titles/image_headers.h"
 #include "titles/settings.h"
 #include "titles/title_keys.h"
@@ -236,6 +239,52 @@ void Keys() {
   CHECK(keys.Get(0xE7) != key);
 }
 
+void Harmonix() {
+  // Made-up bytes. In place of SHA-256, which is Xenia's: the bytes themselves.
+  const auto hash = [](const void* data, size_t size) {
+    std::string text;
+    for (size_t n = 0; n < size; ++n) {
+      char digits[3];
+      std::snprintf(digits, sizeof(digits), "%02x", static_cast<const uint8_t*>(data)[n]);
+      text += digits;
+    }
+    return text;
+  };
+  const std::string first = "000102030405060708090a0b0c0d0e0f";
+  const std::string second = "f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff";
+  // One in each line, with names and remarks or without.
+  const auto lines = ListedBytes("# two keys\r\nhv0=" + first + "\r\nF0F1F2F3F4F5F6F7F8F9FAFBFCFDFEFF");
+  CHECK(lines.size() == 32 && lines[1] == 1 && lines[31] == 0xFF);
+  const auto found = FindKey(lines, second, hash);
+  CHECK(found && (*found)[0] == 0xF0 && (*found)[15] == 0xFF);
+  CHECK(FindKey(lines, first, hash).has_value());
+  CHECK(!FindKey(lines, "00", hash));
+  // An array in C, after another one.
+  std::string array = "const uint8_t other[1] = {0x55};\nconst uint8_t keys[] = {";
+  for (int n = 0; n < 16; ++n) {
+    array += "0xF" + std::string(1, "0123456789abcdef"[n]) + (n % 8 == 7 ? ",\n" : ", ");
+  }
+  const auto listed = ListedBytes(array + "};");
+  CHECK(listed.size() == 17);
+  CHECK(FindKey(listed, second, hash) == found);
+  // No keys: too short, too long, other letters.
+  CHECK(ListedBytes("").empty() && ListedBytes(first.substr(1) + " " + first + "0").empty());
+  CHECK(ListedBytes("0x1g 0xg1 0x123 x012 g" + first.substr(1)).empty());
+  CHECK(!FindKey({}, first, hash) && !FindKey({1, 2, 3}, first, hash));
+
+  std::set<std::string_view> all;
+  for (const HarmonixKey& key : kHarmonixKeys) {
+    for (std::string_view text : {key.set, key.used}) {
+      CHECK(text.size() == 64 && all.insert(text).second);
+      CHECK(text.find_first_not_of("0123456789abcdef") == text.npos);
+    }
+    const auto same = [&key](const void*, size_t) { return std::string(key.set); };
+    CHECK(FindHarmonixKey(first.data(), 16, same) == &key);
+    CHECK(!FindHarmonixKey(first.data(), 15, same) && !FindHarmonixKey(nullptr, 16, same));
+  }
+  CHECK(!FindHarmonixKey(first.data(), 16, hash));
+}
+
 }  // namespace
 
 int main() {
@@ -245,6 +294,7 @@ int main() {
   ImageHeaders();
   Blocks();
   Keys();
+  Harmonix();
   Settings();
   std::printf("%d checks, %d failed\n", g_checks, g_failed);
   return g_failed != 0;
