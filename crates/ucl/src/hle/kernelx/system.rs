@@ -277,13 +277,13 @@ fn fitted_affinity(mask: usize, what: &str) -> usize {
         if fit != mask && LOGGED.lock().unwrap_or_else(|e| e.into_inner()).insert(mask) {
             crate::xlog_info!("{what}: mask {mask:#x} names processors outside the process's {allowed:#x} – {fit:#x}");
         }
-        fit
+        core_order::for_windows(fit, allowed)
     })
 }
 
 pub unsafe extern "system" fn SetThreadAffinityMask(h: HANDLE, mask: usize) -> usize {
     let fit = fitted_affinity(mask, "SetThreadAffinityMask");
-    let prev = thr::SetThreadAffinityMask(h, fit);
+    let prev = core_order::for_title(thr::SetThreadAffinityMask(h, fit));
     if prev != 0 {
         keep_last_error(|| unsafe {
             process::maybe_lift_helper_thread(h, fit);
@@ -306,7 +306,11 @@ pub unsafe extern "system" fn SetThreadGroupAffinity(h: HANDLE, a: *const GROUP_
     }
     let mut fit = *a;
     fit.Mask = fitted_affinity(fit.Mask, "SetThreadGroupAffinity");
-    thr::SetThreadGroupAffinity(h, &fit, prev)
+    let ok = thr::SetThreadGroupAffinity(h, &fit, prev);
+    if ok != 0 && !prev.is_null() && (*prev).Group == 0 {
+        (*prev).Mask = core_order::for_title((*prev).Mask);
+    }
+    ok
 }
 
 pub unsafe extern "system" fn QueryProcessorSchedulingStatistics(out: *mut [u64; 3]) {

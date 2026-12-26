@@ -97,6 +97,8 @@ pub use zero_scan::{
     scan_zero_memory_snapshot, verify_zero_scan_read_process_memory,
 };
 
+mod core_order;
+pub use core_order::GetCurrentProcessorNumber;
 mod system;
 #[cfg(test)]
 use system::*;
@@ -166,6 +168,7 @@ pub fn exports() -> Vec<(&'static str, usize)> {
         SetThreadpoolAffinityMask,
         SetThreadAffinityMask,
         SetThreadGroupAffinity,
+        GetCurrentProcessorNumber,
         SetThreadPriority,
         QueryProcessorSchedulingStatistics,
         QueryPerformanceCounter,
