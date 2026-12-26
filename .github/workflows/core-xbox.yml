@@ -110,4 +110,8 @@ jobs:
       - name: Test with UCL
         env:
           UCL_CORES_DIR: ${{ github.workspace }}
-        run: python title_test.py --ucl target/debug/ucl.exe title run-ucl
+        # Windows would give it the runner's own Vulkan loader, if there is one.
+        run: |
+          Get-Command vulkan-1.dll -All -ErrorAction SilentlyContinue | Format-List Source, Version
+          Copy-Item vulkan-1.dll target/debug
+          python title_test.py --ucl target/debug/ucl.exe title run-ucl
