@@ -209,9 +209,14 @@ impl Guest {
 
     /// Runs `code` from `CODE` on up to its end.
     pub fn run(&mut self, code: &[u8]) {
+        self.frame().set_eip(CODE);
+        self.run_on(code);
+    }
+
+    /// The same from EIP on.
+    pub fn run_on(&mut self, code: &[u8]) {
         self.write(CODE, code);
         self.write(CODE + code.len() as u32, &[HLT]);
-        self.frame().set_eip(CODE);
         unsafe { self.cpu.run() }.unwrap();
     }
 }

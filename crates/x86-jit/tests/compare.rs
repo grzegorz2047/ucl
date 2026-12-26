@@ -4,7 +4,7 @@
 mod common;
 
 use common::*;
-use x86_jit::Context;
+use x86_jit::{Access, Context};
 
 struct Random(u64);
 
@@ -310,11 +310,13 @@ struct Compare {
     guest: Guest,
     native: Native,
     random: Random,
+    /// How many instructions had their operand from `use_device`.
+    devices: u32,
 }
 
 impl Compare {
     fn new() -> Self {
-        let mut compare = Self { guest: Guest::new(), native: Native::new(), random: Random(0x1234_5678_9ABC_DEF1) };
+        let mut compare = Self { guest: Guest::new(), native: Native::new(), random: Random(0x1234_5678_9ABC_DEF1), devices: 0 };
         let data: Vec<u8> = (0..0x10000 / 4).flat_map(|_| compare.random.next().to_le_bytes()).collect();
         compare.guest.write(DATA, &data);
         compare.native.write(DATA, &data);
@@ -369,7 +371,23 @@ impl Compare {
         self.native.run(code, &mut native);
 
         self.guest.frame().load(&state);
-        self.guest.run(code);
+        // Every other time, the first instruction finds its operand at a device.
+        if self.random.below(2) == 0 {
+            self.guest.write(CODE, code);
+            self.guest.frame().set_eip(CODE);
+            let memory = self.guest.base;
+            let mut device = |at: u32, len: u8, store: bool, value: &mut u32| unsafe {
+                let (at, value) = (memory.add(at as usize), (value as *mut u32).cast::<u8>());
+                let (from, to) = if store { (value, at) } else { (at, value) };
+                std::ptr::copy_nonoverlapping(from, to, len as usize);
+                Access::Done
+            };
+            let can = self.guest.cpu.can_use_device(CODE);
+            let done = unsafe { self.guest.cpu.use_device(&mut device) };
+            assert_eq!(can, done, "{code:02x?}");
+            self.devices += done as u32;
+        }
+        self.guest.run_on(code);
         let mut guest = self.guest.frame().save();
         for state in [&mut guest, &mut native] {
             state.eflags &= !open;
@@ -705,4 +723,5 @@ fn like_the_processor() {
     divisions(&mut compare);
     programs(&mut compare);
     floating_point(&mut compare);
+    assert!(compare.devices > 10_000, "only {}", compare.devices);
 }

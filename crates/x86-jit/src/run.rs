@@ -6,7 +6,8 @@ use std::ffi::c_void;
 use std::io;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use crate::decode::{EDI, ESI, ESP};
+use crate::decode::{Inst, EDI, ESI, ESP};
+use crate::device::{access, address, is_string, operand, string, Access};
 use crate::emit::Asm;
 use crate::frame::{Frame, Fx, Slot, HOST_FIXED, HOST_FLAGS, SLOTS};
 use crate::os::CodeBuffer;
@@ -37,6 +38,12 @@ pub struct Config {
     /// and not one of the translator. Without it, all are taken to be.
     pub readable: Option<unsafe extern "C" fn(opaque: *mut c_void, va: u32) -> bool>,
     pub opaque: *mut c_void,
+}
+
+impl Config {
+    fn readable(&self, va: u32) -> bool {
+        self.readable.is_none_or(|readable| unsafe { readable(self.opaque, va) })
+    }
 }
 
 /// An instruction that [`Config::sys_op`] did not take.
@@ -108,8 +115,9 @@ impl Cache {
                 offset: self.used as u32,
                 common: self.common,
                 hooked: &|eip| config.hooked.is_some_and(|hooked| unsafe { hooked(config.opaque, eip) }),
-                readable: &|va| config.readable.is_none_or(|readable| unsafe { readable(config.opaque, va) }),
+                readable: &|va| config.readable(va),
                 known: &|eip| self.blocks.get(&eip).map(|block| base + block.entry as usize),
+                operand_in_frame: false,
             },
             eip,
         );
@@ -126,6 +134,33 @@ impl Cache {
         }
         self.remember(frame, block);
         block
+    }
+
+    /// The code of one instruction with its operand in the frame, and how many `sites` there were
+    /// before. When it has run, only those shall stay, as the next block takes its place.
+    fn alone(&mut self, frame: &mut Frame, config: &Config, eip: u32, inst: &Inst) -> (*const u8, usize) {
+        if self.buffer.len - self.used < MAX_BLOCK_CODE {
+            self.flush(frame);
+        }
+        let at = unsafe { self.buffer.base.add(self.used) };
+        let env = Env {
+            membase: config.membase,
+            fs_base: config.fs_base,
+            idt_base: config.idt_base,
+            idt_limit: config.idt_limit,
+            at: at as usize,
+            offset: self.used as u32,
+            common: self.common,
+            hooked: &|_| false,
+            readable: &|_| true,
+            known: &|_| None,
+            operand_in_frame: true,
+        };
+        let made = translate_alone(env, eip, inst);
+        self.buffer.write(self.used, &made.code);
+        let sites = self.sites.len();
+        self.sites.extend(made.sites);
+        (at, sites)
     }
 
     /// For the indirect jumps.
@@ -277,6 +312,56 @@ impl Cpu {
                 other => unreachable!("left for {other}"),
             }
         }
+    }
+
+    fn inst_at(&self, eip: u32) -> Option<Inst> {
+        fetch(self.config.membase, &|va| self.config.readable(va), eip).ok()?
+    }
+
+    /// Whether [`Cpu::use_device`] can carry out the instruction at `eip`.
+    pub fn can_use_device(&self, eip: u32) -> bool {
+        self.inst_at(eip).is_some_and(|inst| is_string(&inst) || operand(&inst).is_some())
+    }
+
+    /// Carries out the instruction at EIP with `device` in place of the memory it names: called with
+    /// the address, the length of four at most, whether it is a store, and the value. `false`: it
+    /// said [`Access::Memory`], or [`Cpu::can_use_device`] is false, and nothing happened. With
+    /// [`Access::Again`] EIP stays, and a repeated string instruction may be through in part.
+    ///
+    /// # Safety
+    /// As for [`Cpu::run`]. Not while the guest runs, but [`Config::sys_op`] may call it.
+    pub unsafe fn use_device(&self, device: &mut dyn FnMut(u32, u8, bool, &mut u32) -> Access) -> bool {
+        let frame = self.frame();
+        let eip = (*frame).eip();
+        let Some(inst) = self.inst_at(eip) else { return false };
+        if is_string(&inst) {
+            return string(&mut *frame, &inst, self.config.membase, device);
+        }
+        let Some(operand) = operand(&inst) else { return false };
+        let Some(at) = address(&*frame, &inst, self.config.fs_base) else { return false };
+        if operand.read {
+            let bytes = &mut (*frame).operand.0;
+            let done = access(device, at, &mut bytes[..operand.len as usize], false);
+            if done != Access::Done {
+                return done != Access::Memory;
+            }
+        }
+        let before = operand.written.then(|| (*frame).save());
+        let (code, sites) = self.cache.borrow_mut().alone(&mut *frame, &self.config, eip, &inst);
+        (self.enter)(frame, code);
+        self.cache.borrow_mut().sites.truncate(sites);
+        // Elsewhere, it faulted at the stack and the process sent the guest there.
+        if (*frame).eip() == eip.wrapping_add(inst.len as u32) {
+            if let Some(before) = before {
+                let mut bytes = (*frame).operand.0;
+                let done = access(device, at, &mut bytes[..operand.len as usize], true);
+                if done != Access::Done {
+                    (*frame).load(&before);
+                }
+                return done != Access::Memory;
+            }
+        }
+        true
     }
 
     /// Drops the translations of the guest's code in `va..va + len`, because it changed. Not while
