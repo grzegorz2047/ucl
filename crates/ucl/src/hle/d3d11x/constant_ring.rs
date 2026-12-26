@@ -558,7 +558,7 @@ fn read_guest_rpm(va: usize, out: &mut [u8]) -> bool {
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 mod safe_copy {
     use std::sync::OnceLock;
-    use windows_sys::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION;
+    use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, EXCEPTION_GUARD_PAGE};
     use windows_sys::Win32::System::Diagnostics::Debug::{
         AddVectoredExceptionHandler, EXCEPTION_POINTERS,
     };
@@ -643,6 +643,21 @@ mod safe_copy {
         "ucl_ring_safe_equal_fail:",
         "xor eax, eax",
         "ret",
+        // Leaf touch: 1 if a byte of each of rdx pages from rcx on can be read, else 0.
+        ".globl ucl_ring_safe_touch",
+        "ucl_ring_safe_touch:",
+        "ucl_ring_safe_touch_start:",
+        "9:",
+        "mov al, [rcx]",
+        "add rcx, 4096",
+        "dec rdx",
+        "jnz 9b",
+        "ucl_ring_safe_touch_end:",
+        "mov eax, 1",
+        "ret",
+        "ucl_ring_safe_touch_fail:",
+        "xor eax, eax",
+        "ret",
         ".globl ucl_ring_safe_copy_bounds",
         "ucl_ring_safe_copy_bounds:",
         "lea rax, [rip + ucl_ring_safe_copy_start]",
@@ -657,21 +672,28 @@ mod safe_copy {
         "mov [rcx + 32], rax",
         "lea rax, [rip + ucl_ring_safe_equal_fail]",
         "mov [rcx + 40], rax",
+        "lea rax, [rip + ucl_ring_safe_touch_start]",
+        "mov [rcx + 48], rax",
+        "lea rax, [rip + ucl_ring_safe_touch_end]",
+        "mov [rcx + 56], rax",
+        "lea rax, [rip + ucl_ring_safe_touch_fail]",
+        "mov [rcx + 64], rax",
         "ret",
     );
 
     extern "C" {
         fn ucl_ring_safe_copy(dst: *mut u8, src: *const u8, len: usize) -> u32;
         fn ucl_ring_safe_equal(a: *const u8, b: *const u8, len: usize) -> u32;
+        fn ucl_ring_safe_touch(first: *const u8, pages: usize) -> u32;
         fn ucl_ring_safe_copy_bounds(out: *mut usize);
     }
 
-    /// Start, end and the place to go on after a fault, for the copy and for the compare.
-    static BOUNDS: OnceLock<Option<[[usize; 3]; 2]>> = OnceLock::new();
+    /// Start, end and the place to go on after a fault, for the copy, the compare and the touch.
+    static BOUNDS: OnceLock<Option<[[usize; 3]; 3]>> = OnceLock::new();
 
-    pub(super) fn bounds() -> Option<[[usize; 3]; 2]> {
+    pub(super) fn bounds() -> Option<[[usize; 3]; 3]> {
         *BOUNDS.get_or_init(|| {
-            let mut b = [[0usize; 3]; 2];
+            let mut b = [[0usize; 3]; 3];
             unsafe {
                 ucl_ring_safe_copy_bounds(b.as_mut_ptr().cast());
                 // Tail priority (0) runs after lazy-commit handlers (priority 1) and applies to all threads.
@@ -680,31 +702,50 @@ mod safe_copy {
         })
     }
 
+    /// The first read of a guard page ends the guard. That was not the read its owner waits for.
+    unsafe fn guard_again(va: usize) {
+        use windows_sys::Win32::System::Memory::{VirtualProtect, VirtualQuery, MEMORY_BASIC_INFORMATION, PAGE_GUARD};
+        let mut m: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+        if VirtualQuery(va as *const _, &mut m, std::mem::size_of_val(&m)) != 0 {
+            VirtualProtect(va as *const _, 1, m.Protect | PAGE_GUARD, &mut 0);
+        }
+    }
+
+    /// Where the leaf that has the instruction goes on after a fault.
+    pub(super) fn after_fault_at(rip: usize) -> Option<usize> {
+        let leaves = (*BOUNDS.get()?)?;
+        leaves.into_iter().find(|&[start, end, _]| rip >= start && rip < end).map(|[_, _, fail]| fail)
+    }
+
     pub(super) unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
         if info.is_null() || (*info).ExceptionRecord.is_null() || (*info).ContextRecord.is_null() {
             return 0;
         }
         let r = &*(*info).ExceptionRecord;
-        if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION || r.NumberParameters < 1 || r.ExceptionInformation[0] != 0 {
+        let unreadable = matches!(r.ExceptionCode, EXCEPTION_ACCESS_VIOLATION | EXCEPTION_GUARD_PAGE);
+        if !unreadable || r.NumberParameters < 1 || r.ExceptionInformation[0] != 0 {
             return 0;
         }
-        let Some(&Some(leaves)) = BOUNDS.get() else {
+        let c = &mut *(*info).ContextRecord;
+        let Some(fail) = after_fault_at(c.Rip as usize) else {
             return 0;
         };
-        let c = &mut *(*info).ContextRecord;
-        let rip = c.Rip as usize;
-        for [start, end, fail] in leaves {
-            if rip >= start && rip < end {
-                c.Rip = fail as u64;
-                return -1;
-            }
+        if r.ExceptionCode == EXCEPTION_GUARD_PAGE && r.NumberParameters > 1 {
+            guard_again(r.ExceptionInformation[1]);
         }
-        0
+        c.Rip = fail as u64;
+        -1
     }
 
     /// Whether the range is in the part of the address space that programs have.
     fn in_user_space(va: usize, len: usize) -> bool {
         va >= 0x10000 && va.checked_add(len).is_some_and(|e| e <= 0x0000_7FFF_FFFF_0000)
+    }
+
+    pub(super) fn touch(va: usize, len: usize) -> bool {
+        if len == 0 || !in_user_space(va, len) || bounds().is_none() { return false; }
+        let first = va & !(super::PAGE - 1);
+        unsafe { ucl_ring_safe_touch(first as *const u8, (va + len - first).div_ceil(super::PAGE)) != 0 }
     }
 
     pub(super) fn equals(va: usize, bytes: &[u8]) -> bool {
@@ -733,6 +774,23 @@ pub(super) fn read_guest(va: usize, out: &mut [u8]) -> bool {
     { safe_copy::read(va, out) }
     #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
     { read_guest_rpm(va, out) }
+}
+
+/// Whether the instruction is one of UCL's guarded reads, whose faults are answers and no errors.
+pub(crate) fn is_guarded_read(rip: usize) -> bool {
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    { safe_copy::after_fault_at(rip).is_some() }
+    #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+    { let _ = rip; false }
+}
+
+/// Whether each page of the range can be read, by a guarded read of one byte. False only means
+/// that Windows has to decide. A guard page stays one. Pages that are committed on first use are.
+pub(super) fn touch_guest(va: usize, len: usize) -> bool {
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    { safe_copy::touch(va, len) }
+    #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+    { let _ = (va, len); false }
 }
 
 /// Whether guest memory that can be unmapped by now holds `bytes`. Guarded as `read_guest` is, but
@@ -1587,7 +1645,7 @@ mod tests {
     fn reads_guest_memory_across_threads_and_handler_ignores_other_faults() {
         use windows_sys::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION;
         use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, EXCEPTION_POINTERS, EXCEPTION_RECORD};
-        use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, VirtualProtect, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE};
+        use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, VirtualProtect, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE};
         unsafe {
             let base = VirtualAlloc(ptr::null(), 2 * PAGE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as usize;
             assert!(base != 0);
@@ -1602,6 +1660,18 @@ mod tests {
                 read_guest(base + PAGE - 64, &mut t) && !read_guest(base + PAGE - 32, &mut t) && !read_guest(0x1000, &mut t)
             }).join().unwrap();
             assert!(ok);
+            // A page counts as a whole, whichever of its bytes are in the range.
+            assert!(touch_guest(base, PAGE) && touch_guest(base + PAGE - 1, 1) && touch_guest(base + 8, 16));
+            assert!(!touch_guest(base, PAGE + 1) && !touch_guest(base + PAGE - 1, 2) && !touch_guest(base + 2 * PAGE - 1, 1));
+            assert!(!touch_guest(base, 0) && !touch_guest(0x1000, 1) && !touch_guest(base, usize::MAX));
+            assert!(VirtualProtect((base + PAGE) as *const c_void, PAGE, PAGE_READONLY, &mut old) != 0);
+            assert!(touch_guest(base, 2 * PAGE) && touch_guest(base + PAGE - 1, 2));
+            assert!(VirtualProtect((base + PAGE) as *const c_void, PAGE, PAGE_READWRITE | PAGE_GUARD, &mut old) != 0);
+            // Not the end of the title, and the guard stays.
+            for _ in 0..3 { assert!(!touch_guest(base, 2 * PAGE) && !read_guest(base + PAGE - 8, &mut out)); }
+            assert!(VirtualProtect((base + PAGE) as *const c_void, PAGE, PAGE_READWRITE, &mut old) != 0);
+            assert_eq!(old, PAGE_READWRITE | PAGE_GUARD);
+            assert!(touch_guest(base, 2 * PAGE));
             assert!(VirtualFree(base as *mut c_void, 0, MEM_RELEASE) != 0);
 
             let leaves = safe_copy::bounds().unwrap();
@@ -1628,6 +1698,7 @@ mod tests {
                 for at in [start, end - 1] {
                     ctx.Rip = at as u64;
                     assert_eq!((safe_copy::handler(&mut info), ctx.Rip), (-1, fail as u64));
+                    assert!(is_guarded_read(at) && !is_guarded_read(fail));
                 }
                 for at in [start - 1, end, fail] {
                     ctx.Rip = at as u64;

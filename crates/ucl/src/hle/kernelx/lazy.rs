@@ -112,8 +112,16 @@ fn write() -> LazyWriteGuard {
     LazyWriteGuard(LAZY.write().unwrap_or_else(|e| e.into_inner()))
 }
 
+/// Whether a page can have been committed on first use so far, so that a read can commit one.
+pub(crate) fn in_use() -> bool {
+    INSTALLED.load(Ordering::Acquire)
+}
+
+static INSTALLED: AtomicBool = AtomicBool::new(false);
+
 pub(super) fn install() {
     static ONCE: Once = Once::new();
+    INSTALLED.store(true, Ordering::Release);
     ONCE.call_once(|| unsafe {
         super::page_log::reserve();
         AddVectoredExceptionHandler(1, Some(handler));
