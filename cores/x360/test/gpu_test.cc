@@ -3,6 +3,7 @@
 #include <cstdio>
 
 #include "gpu/export_loss.h"
+#include "gpu/resolution_scale.h"
 #include "gpu/resolve_copies.h"
 
 using ucl::gpu::ExportLoss;
@@ -128,10 +129,24 @@ void Exports() {
   CHECK(!loss.ReadBackNeeded(50, 50, 130) && loss.ReadBackNeeded(40, 40, 130));
 }
 
+void ResolutionScale() {
+  using namespace ucl::gpu;
+  const auto sizes = ParsePassSizes("800x1 40x4  x4 80 80x3 80x4x1 1a0x1 99999999999x1 1280x2");
+  CHECK(sizes.size() == 3);
+  CHECK(HasPassSize(sizes, 800, 1) && HasPassSize(sizes, 40, 4) && HasPassSize(sizes, 1280, 2));
+  CHECK(!HasPassSize(sizes, 800, 4) && !HasPassSize(sizes, 80, 1) && !HasPassSize({}, 800, 1));
+  CHECK(ParsePassSizes("").empty() && ParsePassSizes(" ").empty());
+  // What is left of the half pixel is half a pixel of the larger picture.
+  for (uint32_t scale = 1; scale <= 4; scale *= 2) {
+    CHECK((0.5f - HalfPixelReduction(scale)) * float(scale) == 0.5f);
+  }
+}
+
 }  // namespace
 
 int main() {
   Exports();
+  ResolutionScale();
   Late();
   Steady();
   Busy();

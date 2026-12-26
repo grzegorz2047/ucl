@@ -1,0 +1,134 @@
+GPU: passes that stay in the title's resolution, and the half pixel in larger ones
+
+For draw_resolution_scale_x and _y above 1 only. Single passes can be kept as they are by their size, where
+draw_resolution_scale_threshold would keep others too that share memory with the picture (Red Dead
+Redemption: coloured noise). And resolution_scale_half_pixel_host moves edges by half a pixel of the larger
+picture instead of the title's, which left lines beside 2D elements (Grand Theft Auto IV).
+
+After TrinityX360 v1.0.10 (https://github.com/grzegorz2047/TrinityX360), its fixes 117k and 168,
+BSD-3-Clause. See gpu/resolution_scale.h for the numbers.
+
+diff --git a/src/xenia/gpu/draw_util.cc b/src/xenia/gpu/draw_util.cc
+index 895e90e..2783e16 100644
+--- a/src/xenia/gpu/draw_util.cc
++++ b/src/xenia/gpu/draw_util.cc
+@@ -19,6 +19,8 @@
+ #include "xenia/gpu/texture_cache.h"
+ #include "xenia/ui/graphics_util.h"
+ 
++#include "gpu/resolution_scale.h"
++
+ // Very prominent in 545407F2.
+ DEFINE_bool(
+     resolve_resolution_scale_fill_half_pixel_offset, true,
+@@ -28,6 +30,14 @@ DEFINE_bool(
+     "is necessary for certain games to display the scene graphics).",
+     "GPU");
+ 
++// UCL
++DEFINE_bool(
++    resolution_scale_half_pixel_host, false,
++    "When using resolution scaling, move everything by half a pixel of the "
++    "larger picture for the half-pixel offset instead of half a guest pixel. "
++    "Removes thin lines beside 2D elements in some games.",
++    "GPU");
++
+ DEFINE_bool(
+     depth_bias_shader_offset, false,
+     "Route decal host render target draws with polygon offset through shader "
+@@ -514,6 +524,14 @@ void GetHostViewportInfo(GetViewportInfoArgs* XE_RESTRICT args,
+       }
+     }
+   }
++  // UCL
++  if (cvars::resolution_scale_half_pixel_host && cvars::half_pixel_offset &&
++      pa_su_vtx_cntl.pix_center == xenos::PixelCenter::kD3DZero) {
++    offset_add_xy[0] -=
++        ucl::gpu::HalfPixelReduction(args->draw_resolution_scale_x);
++    offset_add_xy[1] -=
++        ucl::gpu::HalfPixelReduction(args->draw_resolution_scale_y);
++  }
+ 
+   // The maximum value is at least the maximum host render target size anyway -
+   // and a guest pixel is always treated as a whole with resolution scaling.
+@@ -1633,6 +1651,7 @@ bool GetResolveInfo(const RegisterFile& regs, const Memory& memory,
+ 
+   info_out.coordinate_info.fill_half_pixel_offset =
+       (draw_resolution_scale_x > 1 || draw_resolution_scale_y > 1) &&
++      !cvars::resolution_scale_half_pixel_host &&
+       cvars::resolve_resolution_scale_fill_half_pixel_offset &&
+       cvars::half_pixel_offset &&
+       regs.Get<reg::PA_SU_VTX_CNTL>().pix_center ==
+diff --git a/src/xenia/gpu/render_target_cache.cc b/src/xenia/gpu/render_target_cache.cc
+index 57e3d6a..ffe6e27 100644
+--- a/src/xenia/gpu/render_target_cache.cc
++++ b/src/xenia/gpu/render_target_cache.cc
+@@ -161,6 +161,13 @@ DEFINE_uint32(
+     "conservative values, only as high as the broken effects need.\n"
+     "Host render targets only.",
+     "GPU");
++// UCL
++DEFINE_string(
++    draw_resolution_scale_native_passes, "",
++    "Render targets that skip being upscaled like those below "
++    "draw_resolution_scale_threshold, by their pitch in pixels and samples per "
++    "pixel, such as \"800x1 40x4\".",
++    "GPU");
+ DEFINE_bool(
+     gamma_render_target_as_unorm16, true,
+     "When the host can't write 8 bits per component pixels with piecewise "
+@@ -678,8 +685,8 @@ int32_t RenderTargetCache::GetWindowOffsetTiles(
+ bool RenderTargetCache::IsScaleNativeForPitch(
+     uint32_t pitch_tiles_at_32bpp, xenos::MsaaSamples msaa_samples) const {
+   uint32_t threshold = cvars::draw_resolution_scale_threshold;
+-  if (!threshold || !IsDrawResolutionScaled() ||
+-      GetPath() != Path::kHostRenderTargets) {
++  if ((!threshold && cvars::draw_resolution_scale_native_passes.empty()) ||
++      !IsDrawResolutionScaled() || GetPath() != Path::kHostRenderTargets) {
+     return false;
+   }
+   // Pitch is the only guest surface dimension that's reliably known since host
+@@ -689,8 +696,15 @@ bool RenderTargetCache::IsScaleNativeForPitch(
+   // color always land in the same class.
+   uint32_t pitch_pixels_tile_aligned =
+       RenderTargetKey::GetWidth(pitch_tiles_at_32bpp, msaa_samples);
++  // UCL: known when the title starts, before it draws.
++  if (native_passes_text_ != cvars::draw_resolution_scale_native_passes) {
++    native_passes_text_ = cvars::draw_resolution_scale_native_passes;
++    native_passes_ = ucl::gpu::ParsePassSizes(native_passes_text_);
++  }
+   return pitch_pixels_tile_aligned != 0 &&
+-         pitch_pixels_tile_aligned <= threshold;
++         (pitch_pixels_tile_aligned <= threshold ||
++          ucl::gpu::HasPassSize(native_passes_, pitch_pixels_tile_aligned,
++                                uint32_t(1) << uint32_t(msaa_samples)));
+ }
+ 
+ bool RenderTargetCache::IsDrawScaleNative() const {
+diff --git a/src/xenia/gpu/render_target_cache.h b/src/xenia/gpu/render_target_cache.h
+index bfc47da..de3e850 100644
+--- a/src/xenia/gpu/render_target_cache.h
++++ b/src/xenia/gpu/render_target_cache.h
+@@ -14,10 +14,12 @@
+ #include <cstdint>
+ #include <functional>
+ #include <map>
++#include <string>
+ #include <unordered_map>
+ #include <utility>
+ #include <vector>
+ 
++#include "gpu/resolution_scale.h"
+ #include "third_party/fmt/include/fmt/format.h"
+ #include "xenia/base/assert.h"
+ #include "xenia/base/cvar.h"
+@@ -818,6 +820,9 @@ class RenderTargetCache {
+   // since standard containers use dynamic allocation for elements, though
+   // changes to this throughout a frame are pretty rare.
+   std::map<uint32_t, OwnershipRange> ownership_ranges_;
++  // UCL: draw_resolution_scale_native_passes and what it says.
++  mutable std::string native_passes_text_;
++  mutable std::vector<ucl::gpu::PassSize> native_passes_;
+   // PA_SC_WINDOW_OFFSET of the last interlock draw with the offset in the
+   // EDRAM bases, 0 for one with it in the viewport, UINT32_MAX after a full
+   // barrier. Bits 15 and 31 aren't used.
