@@ -1006,6 +1006,9 @@ fn superseded_uav_target_preserves_gpu_pattern_on_remap_unless_cpu_upload_skippe
         let holder_desc = mk_uav_desc(512, 256); // 512 KiB
         let holder_res = place_uav(base, &holder_desc);
         let existed = super::super::super::placements::register_for_test(uav_raw, base);
+        // (it supersedes the target, whose tiles `late_release` takes from another thread at some
+        // time after this, unless the title uses it again: it does, and only the steps below unmap)
+        assert!(super::super::super::placements::note_use_again(uav_raw), "the holder supersedes the target");
         let dev_key = dev.as_raw() as usize;
 
         // Case 1: unmap + remap with NO skipped CPU upload -> GPU magenta pattern MUST survive.
