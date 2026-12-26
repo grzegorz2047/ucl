@@ -184,8 +184,18 @@ impl Frame {
         self.regs[reg as usize] = value as u64;
     }
 
+    /// All eight in the order of their numbers, the upper halves unused. For code in C.
+    pub fn gprs(&mut self) -> &mut [u64; 8] {
+        &mut self.regs
+    }
+
     pub fn eip(&self) -> u32 {
         self.eip as u32
+    }
+
+    /// As [`Frame::gprs`].
+    pub fn eip_mut(&mut self) -> &mut u64 {
+        &mut self.eip
     }
 
     pub fn set_eip(&mut self, eip: u32) {

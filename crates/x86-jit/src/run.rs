@@ -285,9 +285,10 @@ impl Cpu {
         self.cache.borrow_mut().invalidate(unsafe { &mut *self.frame() }, va, len);
     }
 
-    /// The guest's instruction that the host code at `pc` belongs to.
+    /// The guest's instruction that the host code at `pc` belongs to. Also from the handler of a
+    /// signal on the thread that runs the guest, which may just be translating: `None` then.
     pub fn eip_at(&self, pc: usize) -> Option<u32> {
-        self.cache.borrow().site(pc).map(|site| site.eip)
+        self.cache.try_borrow().ok()?.site(pc).map(|site| site.eip)
     }
 }
 
