@@ -577,6 +577,11 @@ fn gpu_owned_textures_do_not_populate_coarse_watch_or_src_pieces() {
     assert!(t.touched_by(&[cpu_va]).is_empty());
 }
 
+/// `refresh`, for a test that holds `REFRESH` itself (`hold_refresh_for_test`).
+unsafe fn refresh_held(queue: &ID3D12CommandQueue) {
+    let _ = own_work(|| refresh_once(queue.as_raw(), true, None, &[], &[]));
+}
+
 #[test]
 fn superseded_unmapped_target_skips_upload_then_uploads_whole_once_on_remap() {
     let _vram_guard = super::super::super::vram::VRAM_TEST_LOCK
@@ -713,11 +718,13 @@ fn superseded_unmapped_target_skips_upload_then_uploads_whole_once_on_remap() {
             out
         };
 
+        // (a submission of another test looks at every texture and would upload these between the steps)
+        let _refresh = hold_refresh_for_test();
         let old_desc = console_desc(3, 256, 256, 1, 1, 28, 0x109); // 256 KiB
         let old_res = place_tex(base, &old_desc);
         let old_raw = old_res.as_raw() as usize;
         write_tiled(base, &old_desc, 0x11);
-        refresh(queue.as_raw());
+        refresh_held(&queue);
         let want_11 = subresources(base, &xg::Texture::new(&old_desc).unwrap()).swap_remove(0).data;
         assert_eq!(read_sub(&old_res, 0), want_11);
 
@@ -733,7 +740,7 @@ fn superseded_unmapped_target_skips_upload_then_uploads_whole_once_on_remap() {
         // must skip (0 bytes uploaded, no blind RETRY push) and record `upload_skipped_while_unmapped`.
         let retry_before = retry_len_for_test();
         let bytes_before = uploaded_bytes_for_test();
-        refresh(queue.as_raw());
+        refresh_held(&queue);
         assert_eq!(retry_len_for_test(), retry_before, "unmapped skip must not spin in RETRY");
         assert_eq!(uploaded_bytes_for_test(), bytes_before, "unmapped skip must upload 0 bytes");
         assert!(
@@ -752,7 +759,7 @@ fn superseded_unmapped_target_skips_upload_then_uploads_whole_once_on_remap() {
         assert!(pending_after_remap, "remap after unmapped skip must queue whole re-upload");
 
         // First refresh uploads ALL 0x5A bytes once.
-        refresh(queue.as_raw());
+        refresh_held(&queue);
         let bytes_after_first = uploaded_bytes_for_test();
         assert!(bytes_after_first > bytes_before, "first refresh after remap must upload bytes");
         assert_eq!(read_sub(&old_res, 0), want_5a, "all bytes must upload after remap");
@@ -760,7 +767,7 @@ fn superseded_unmapped_target_skips_upload_then_uploads_whole_once_on_remap() {
         assert!(!pending_after_upload, "re-upload must complete in one refresh");
 
         // Second refresh without CPU writes must NOT re-upload.
-        refresh(queue.as_raw());
+        refresh_held(&queue);
         assert_eq!(
             uploaded_bytes_for_test(),
             bytes_after_first,
@@ -923,6 +930,8 @@ fn superseded_uav_target_preserves_gpu_pattern_on_remap_unless_cpu_upload_skippe
             out
         };
 
+        // (a submission of another test looks at every texture and would upload these between the steps)
+        let _refresh = hold_refresh_for_test();
         let uav_desc = mk_uav_desc(256, 256); // 256 KiB (4 pages)
         let uav_res = place_uav(base, &uav_desc);
         let uav_raw = uav_res.as_raw() as usize;
@@ -936,7 +945,7 @@ fn superseded_uav_target_preserves_gpu_pattern_on_remap_unless_cpu_upload_skippe
 
         // Initial CPU upload: 0x11.
         write_tiled(base, &uav_desc, 0x11);
-        refresh(queue.as_raw());
+        refresh_held(&queue);
         let want_11 = subresources(base, &xg::Texture::new(&uav_desc).unwrap()).swap_remove(0).data;
         assert_eq!(read_sub(&uav_res, 0), want_11);
 
@@ -1007,7 +1016,7 @@ fn superseded_uav_target_preserves_gpu_pattern_on_remap_unless_cpu_upload_skippe
         );
         let pending_after_remap = TEXTURES.lock().unwrap().by_res.get(&uav_raw).is_some_and(|e| e.pending);
         assert!(!pending_after_remap, "remap without skipped CPU upload must not overwrite e.target");
-        refresh(queue.as_raw());
+        refresh_held(&queue);
         assert_eq!(
             read_sub(&uav_res, 0),
             want_magenta,
@@ -1018,7 +1027,7 @@ fn superseded_uav_target_preserves_gpu_pattern_on_remap_unless_cpu_upload_skippe
         write_tiled(base, &uav_desc, 0x5A);
         let want_5a = subresources(base, &xg::Texture::new(&uav_desc).unwrap()).swap_remove(0).data;
         super::super::super::vram::force_unmapped_for_test(dev_key, uav_raw);
-        refresh(queue.as_raw());
+        refresh_held(&queue);
         assert!(super::super::super::vram::upload_skipped_while_unmapped_for_test(dev_key, uav_raw));
         assert_eq!(
             super::super::super::vram::remap_if_unmapped(&uav_res),
@@ -1028,7 +1037,7 @@ fn superseded_uav_target_preserves_gpu_pattern_on_remap_unless_cpu_upload_skippe
             TEXTURES.lock().unwrap().by_res.get(&uav_raw).is_some_and(|e| e.pending),
             "remap after skipped CPU upload must re-upload e.target"
         );
-        refresh(queue.as_raw());
+        refresh_held(&queue);
         assert_eq!(read_sub(&uav_res, 0), want_5a);
 
         super::super::super::placements::unregister_for_test(uav_raw, existed);
