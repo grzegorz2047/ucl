@@ -1,0 +1,277 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 30febc4..63fe2bf 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -313,6 +313,9 @@ endif()
+ # ==============================================================================
+ set_property(GLOBAL PROPERTY USE_FOLDERS ON)
+ 
++# UCL's entry point, with what the patched sources ask of UCL.
++include_directories(${UCL_CORE_DIR}/src ${UCL_CORE_DIR}/..)
++
+ # Third-party libraries first (no -Werror applied to these)
+ set(CMAKE_FOLDER "third_party")
+ add_subdirectory(third_party)
+@@ -320,6 +323,7 @@ add_subdirectory(third_party)
+ # Xenia source modules (xe_target_defaults applies -Werror)
+ set(CMAKE_FOLDER "src")
+ add_subdirectory(src/xenia)
++add_subdirectory(${UCL_CORE_DIR} ucl_x360)
+ 
+ set(CMAKE_FOLDER "")
+ 
+diff --git a/src/xenia/app/emulator_window.cc b/src/xenia/app/emulator_window.cc
+index fbd2f98..ee75bc8 100644
+--- a/src/xenia/app/emulator_window.cc
++++ b/src/xenia/app/emulator_window.cc
+@@ -9,6 +9,8 @@
+ 
+ #include "xenia/app/emulator_window.h"
+ 
++#include "ucl_embed.h"
++
+ #include "third_party/imgui/imgui.h"
+ #include "third_party/stb/stb_image_write.h"
+ #if defined(__clang__)
+@@ -257,6 +259,13 @@ void EmulatorWindow::ShutdownGraphicsSystemPresenterPainting() {
+ }
+ 
+ void EmulatorWindow::OnEmulatorInitialized() {
++  auto profile_manager =
++      emulator_->kernel_state()->xam_state()->profile_manager();
++  if (ucl::embed::host && !profile_manager->GetAccountCount()) {
++    // Each title has a content folder of its own, so asking would mean asking
++    // for each. The same XUID in all of them keeps saves movable.
++    profile_manager->CreateProfile("Player", true, true);
++  }
+   if (!emulator_->kernel_state()
+            ->xam_state()
+            ->profile_manager()
+diff --git a/src/xenia/app/xenia_main.cc b/src/xenia/app/xenia_main.cc
+index 9777dc6..c52b635 100644
+--- a/src/xenia/app/xenia_main.cc
++++ b/src/xenia/app/xenia_main.cc
+@@ -14,6 +14,8 @@
+ #include <string>
+ #include <thread>
+ 
++#include "ucl_embed.h"
++
+ #include "xenia/app/discord/discord_presence.h"
+ #include "xenia/app/emulator_window.h"
+ #include "xenia/base/assert.h"
+@@ -456,6 +458,7 @@ std::vector<std::unique_ptr<hid::InputDriver>> EmulatorApp::CreateInputDrivers(
+ #endif  // XE_PLATFORM_WIN32
+ #if !XE_PLATFORM_ANDROID
+     factory.Add("sdl", xe::hid::sdl::Create);
++    factory.Add("ucl", ucl::embed::CreateInputDriver);
+ #endif  // !XE_PLATFORM_ANDROID
+ #if XE_PLATFORM_LINUX
+     factory.Add("keyboard", xe::hid::keyboard::Create);
+@@ -577,6 +580,12 @@ void EmulatorApp::OnDestroy() {
+   // Write all cvar overrides to the config.
+   config::SaveConfig();
+ 
++  if (ucl::embed::host) {
++    // UCL ends the process.
++    xe::FlushLog();
++    return;
++  }
++
+   // TODO(DrChat): Remove this code and do a proper exit.
+   XELOGI("Cheap-skate exit!");
+ 
+@@ -780,6 +789,10 @@ void EmulatorApp::EmulatorThread() {
+   while (!emulator_thread_quit_requested_.load(std::memory_order_relaxed)) {
+     xe::threading::Wait(emulator_thread_event_.get(), false);
+     emulator_->WaitUntilExit();
++    if (ucl::embed::host) {
++      app_context().RequestDeferredQuit();
++      return;
++    }
+   }
+ }
+ 
+diff --git a/src/xenia/gpu/command_processor.h b/src/xenia/gpu/command_processor.h
+index dfe4273..a4dd04d 100644
+--- a/src/xenia/gpu/command_processor.h
++++ b/src/xenia/gpu/command_processor.h
+@@ -20,6 +20,7 @@
+ #include <unordered_map>
+ #include <vector>
+ 
++#include "ucl_embed.h"
+ #include "xenia/base/math.h"
+ #include "xenia/base/ring_buffer.h"
+ #include "xenia/gpu/register_file.h"
+diff --git a/src/xenia/gpu/pm4_command_processor_implement.h b/src/xenia/gpu/pm4_command_processor_implement.h
+index bd3b995..7569ea1 100644
+--- a/src/xenia/gpu/pm4_command_processor_implement.h
++++ b/src/xenia/gpu/pm4_command_processor_implement.h
+@@ -662,6 +662,7 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_XE_SWAP(uint32_t packet,
+ 
+   COMMAND_PROCESSOR::IssueSwap(frontbuffer_ptr, frontbuffer_width,
+                                frontbuffer_height);
++  ucl::embed::OnFrame();
+ 
+   ++counter_;
+   return true;
+diff --git a/src/xenia/kernel/xam/xam_content.cc b/src/xenia/kernel/xam/xam_content.cc
+index 9ed9f97..1de581a 100644
+--- a/src/xenia/kernel/xam/xam_content.cc
++++ b/src/xenia/kernel/xam/xam_content.cc
+@@ -7,6 +7,7 @@
+  ******************************************************************************
+  */
+ 
++#include "ucl_embed.h"
+ #include "xenia/base/logging.h"
+ #include "xenia/base/math.h"
+ #include "xenia/base/string_util.h"
+@@ -881,6 +882,7 @@ dword_result_t xeXamContentLaunchImage(dword_t user_index,
+   loader_data.launch_path = xex_path.value();
+ 
+   xam->SaveLoaderData();
++  ucl::embed::LeaveTitle(kernel_state()->emulator()->display_window());
+ 
+   auto display_window = kernel_state()->emulator()->display_window();
+   auto imgui_drawer = kernel_state()->emulator()->imgui_drawer();
+diff --git a/src/xenia/kernel/xam/xam_info.cc b/src/xenia/kernel/xam/xam_info.cc
+index 9b908fa..df0f52c 100644
+--- a/src/xenia/kernel/xam/xam_info.cc
++++ b/src/xenia/kernel/xam/xam_info.cc
+@@ -7,6 +7,7 @@
+  ******************************************************************************
+  */
+ 
++#include "ucl_embed.h"
+ #include "xenia/base/clock.h"
+ #include "xenia/base/cvar.h"
+ #include "xenia/base/logging.h"
+@@ -482,6 +483,7 @@ void XamLoaderLaunchTitle_entry(lpstring_t raw_name_ptr, dword_t flags) {
+     message = "Game requested exit to dashboard.";
+     assert_always("Game requested exit to dashboard via XamLoaderLaunchTitle");
+   }
++  ucl::embed::LeaveTitle(kernel_state()->emulator()->display_window());
+ 
+   auto display_window = kernel_state()->emulator()->display_window();
+   auto imgui_drawer = kernel_state()->emulator()->imgui_drawer();
+@@ -514,6 +516,7 @@ void XamLoaderTerminateTitle_entry() {
+   std::string title = "Title terminated";
+   std::string message = "Game requested exit to dashboard.";
+   assert_always("Game requested exit to dashboard via XamLoaderTerminateTitle");
++  ucl::embed::LeaveTitle(kernel_state()->emulator()->display_window());
+ 
+   auto display_window = kernel_state()->emulator()->display_window();
+   auto imgui_drawer = kernel_state()->emulator()->imgui_drawer();
+diff --git a/src/xenia/ui/window_win.cc b/src/xenia/ui/window_win.cc
+index c8addb1..96cf419 100644
+--- a/src/xenia/ui/window_win.cc
++++ b/src/xenia/ui/window_win.cc
+@@ -9,6 +9,7 @@
+ 
+ #include "xenia/ui/window_win.h"
+ 
++#include "ucl_embed.h"
+ #include "xenia/base/assert.h"
+ #include "xenia/base/filesystem.h"
+ #include "xenia/base/logging.h"
+@@ -96,8 +97,10 @@ bool Win32Window::OpenImpl() {
+     has_registered_class = true;
+   }
+ 
++  // The window fills UCL's. UCL resizes it, and the main menu has no place there.
++  const HWND parent = static_cast<HWND>(ucl::embed::parent_window);
+   const Win32MenuItem* main_menu =
+-      static_cast<const Win32MenuItem*>(GetMainMenu());
++      parent ? nullptr : static_cast<const Win32MenuItem*>(GetMainMenu());
+ 
+   // Setup the initial size for the non-fullscreen window. With per-monitor DPI,
+   // this is also done to be able to obtain the initial window rectangle (with
+@@ -126,15 +129,20 @@ bool Win32Window::OpenImpl() {
+                                                 dpi_, USER_DEFAULT_SCREEN_DPI));
+   AdjustWindowRectangle(window_size_rect, window_style,
+                         BOOL(main_menu != nullptr), window_ex_style, dpi_);
++  if (parent) {
++    window_style = WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS;
++    window_ex_style = 0;
++    GetClientRect(parent, &window_size_rect);
++  }
+   // Create the window. Though WM_NCCREATE will assign to `hwnd_` too, still do
+   // the assignment here to handle the case of a failure after WM_NCCREATE, for
+   // instance.
+   hwnd_ = CreateWindowExW(
+       window_ex_style, L"XeniaWindowClass",
+       reinterpret_cast<LPCWSTR>(xe::to_utf16(GetTitle()).c_str()), window_style,
+-      CW_USEDEFAULT, CW_USEDEFAULT,
++      parent ? 0 : CW_USEDEFAULT, parent ? 0 : CW_USEDEFAULT,
+       window_size_rect.right - window_size_rect.left,
+-      window_size_rect.bottom - window_size_rect.top, nullptr, nullptr,
++      window_size_rect.bottom - window_size_rect.top, parent, nullptr,
+       hinstance, this);
+   if (!hwnd_) {
+     XELOGE("CreateWindowExW failed");
+@@ -157,6 +165,8 @@ bool Win32Window::OpenImpl() {
+   }
+   if (dpi_ != initial_monitor_dpi) {
+     dpi_ = initial_monitor_dpi;
++  }
++  if (dpi_ != GetCurrentSystemDpi() && !parent) {
+     WINDOWPLACEMENT initial_dpi_placement;
+     // Note that WINDOWPLACEMENT contains workspace coordinates, which are
+     // adjusted to exclude toolbars such as the taskbar - the positions and
+@@ -241,6 +251,9 @@ bool Win32Window::OpenImpl() {
+ 
+   // Finally show the window.
+   ShowWindow(hwnd_, SW_SHOWNORMAL);
++  if (parent) {
++    SetFocus(hwnd_);
++  }
+ 
+   // Report the initial actual state after opening, messages for which might
+   // have missed if they were processed during CreateWindowExW when the HWND was
+@@ -331,6 +344,12 @@ uint32_t Win32Window::GetLatestDpiImpl() const {
+ }
+ 
+ void Win32Window::ApplyNewFullscreen() {
++  if (ucl::embed::parent_window) {
++    // UCL's window takes the key as if pressed there.
++    PostMessageW(static_cast<HWND>(ucl::embed::parent_window), WM_KEYDOWN,
++                 VK_F11, 0);
++    return;
++  }
+   // Various functions here may send messages that may result in the
+   // listeners being invoked, and potentially cause the destruction of the
+   // window or fullscreen being toggled from inside this function.
+@@ -484,7 +503,7 @@ void Win32Window::LoadAndApplyIcon(const void* buffer, size_t size,
+ }
+ 
+ void Win32Window::ApplyNewMainMenu(MenuItem* old_main_menu) {
+-  if (IsFullscreen()) {
++  if (IsFullscreen() || ucl::embed::parent_window) {
+     // The menu will be set when exiting fullscreen.
+     return;
+   }
+@@ -498,7 +517,7 @@ void Win32Window::ApplyNewMainMenu(MenuItem* old_main_menu) {
+ }
+ 
+ void Win32Window::CompleteMainMenuItemsUpdateImpl() {
+-  if (IsFullscreen()) {
++  if (IsFullscreen() || ucl::embed::parent_window) {
+     return;
+   }
+   DrawMenuBar(hwnd_);
+@@ -1005,6 +1024,13 @@ LRESULT Win32Window::WndProc(HWND hWnd, UINT message, WPARAM wParam,
+                ? 0
+                : DefWindowProc(hWnd, message, wParam, lParam);
+   }
++  if (ucl::embed::parent_window && wParam == VK_RETURN &&
++      (message == WM_SYSKEYDOWN || message == WM_SYSCHAR)) {
++    // Alt+Enter is UCL's.
++    PostMessageW(static_cast<HWND>(ucl::embed::parent_window), message, wParam,
++                 lParam);
++    return 0;
++  }
+   if (message >= WM_KEYFIRST && message <= WM_KEYLAST) {
+     WindowDestructionReceiver destruction_receiver(this);
+     // Returning immediately anyway - no need to check

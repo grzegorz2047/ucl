@@ -1,0 +1,58 @@
+# Builds the emulator cores of the older consoles. Not part of CI: a build takes long, and UCL does
+# not need them. Runs only when something under cores/ changes.
+name: Cores
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, 'feat/**', 'fix/**', 'opt/**']
+    paths: ['cores/**', '.github/workflows/cores.yml']
+  pull_request:
+    paths: ['cores/**', '.github/workflows/cores.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cores-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  x360:
+    name: Xbox 360 core (Windows)
+    runs-on: windows-2025
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/cache@v4
+        with:
+          path: C:\VulkanSDK
+          key: vulkan-sdk-1
+
+      - name: Vulkan SDK (the shader compilers)
+        shell: pwsh
+        run: |
+          if (-not (Test-Path C:\VulkanSDK)) {
+            Invoke-WebRequest https://sdk.lunarg.com/sdk/download/latest/windows/vulkan-sdk.exe -OutFile $env:RUNNER_TEMP\vulkan-sdk.exe
+            Start-Process $env:RUNNER_TEMP\vulkan-sdk.exe -ArgumentList '--accept-licenses', '--default-answer', '--confirm-command', 'install' -NoNewWindow -Wait
+          }
+          $sdk = (Get-ChildItem C:\VulkanSDK -Directory | Select-Object -First 1).FullName
+          "VULKAN_SDK=$sdk" >> $env:GITHUB_ENV
+          "$sdk\Bin" >> $env:GITHUB_PATH
+
+      - name: Build
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          python cores/x360/build.py --work C:\x360
+          exit $LASTEXITCODE
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ucl_x360
+          path: target/cores/out
+          if-no-files-found: error
+          retention-days: 14
