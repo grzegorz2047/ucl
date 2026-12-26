@@ -1,5 +1,6 @@
 Titles: what Kinect titles need to start and play
 
+- Avatars start for a title that needs Kinect. Kinect Sports read through a null pointer without them.
 - Room for an empty set of avatar assets, and success for a title that needs Kinect. Kinect Sports
   wrote over its heap with sizes of 0, Kinect Sports Season Two waited without end after a failure.
 - A DLL no longer resets the heap of the title that loads it (the sports of Season Two).
@@ -7,7 +8,7 @@ Titles: what Kinect titles need to start and play
 - The Kinect microphone and Xbox Fitness exports exist (src/titles/xam_fitness.cc).
 - A main loop that runs as the exception filter starts (Dance Central 3, src/titles/exception_loop.h).
 
-Ported from TrinityX360 v1.0.10 (https://github.com/grzegorz2047/TrinityX360), its patches 90, 90b,
+Ported from TrinityX360 v1.0.10 (https://github.com/grzegorz2047/TrinityX360), its patches 57, 90, 90b,
 99, 147, 156f, 156j, 156p and 171 (Xenia parts BSD-3-Clause, headers MIT).
 
 diff --git a/src/xenia/cpu/xex_module.cc b/src/xenia/cpu/xex_module.cc
@@ -113,7 +114,7 @@ index aecebf1..4d32f56 100644
      module->xex_module()->Precompile();
    }
 diff --git a/src/xenia/kernel/xam/xam_avatar.cc b/src/xenia/kernel/xam/xam_avatar.cc
-index ddc96f0..8260993 100644
+index ddc96f0..3b0fc16 100644
 --- a/src/xenia/kernel/xam/xam_avatar.cc
 +++ b/src/xenia/kernel/xam/xam_avatar.cc
 @@ -8,6 +8,8 @@
@@ -125,7 +126,20 @@ index ddc96f0..8260993 100644
  #include "xenia/base/logging.h"
  #include "xenia/kernel/util/shim_utils.h"
  #include "xenia/kernel/xam/xam_private.h"
-@@ -128,8 +130,9 @@ DECLARE_XAM_EXPORT1(XamAvatarGetManifestsByXuid, kAvatars, kStub)
+@@ -34,6 +36,12 @@ dword_result_t XamAvatarInitialize_entry(
+   if (kernel_state()->title_id() == kAvatarEditorID) {
+     return X_STATUS_SUCCESS;
+   }
++  // UCL: titles for Kinect are titles with avatars, and 4D5308C9 reads through
++  // a null pointer after a failure.
++  if (ucl::kinect::Active(kernel_state())) {
++    XELOGI("Avatars: started, the title needs Kinect");
++    return X_STATUS_SUCCESS;
++  }
+ 
+   return cvars::allow_avatar_initialization ? X_STATUS_SUCCESS : ~0u;
+ }
+@@ -128,8 +136,9 @@ DECLARE_XAM_EXPORT1(XamAvatarGetManifestsByXuid, kAvatars, kStub)
  dword_result_t XamAvatarGetAssetsResultSize_entry(
      dword_t avatar_component_mask, lpdword_t result_buffer_size_ptr,
      lpdword_t gpu_resource_buffer_size_ptr) {
@@ -137,7 +151,7 @@ index ddc96f0..8260993 100644
  
    return X_STATUS_SUCCESS;
  }
-@@ -140,6 +143,17 @@ dword_result_t XamAvatarGetAssets_entry(
+@@ -140,6 +149,17 @@ dword_result_t XamAvatarGetAssets_entry(
      dword_t avatar_component_mask, dword_t flags, lpdword_t result_buffer_ptr,
      lpdword_t gpu_resource_buffer_ptr,
      pointer_t<XAM_OVERLAPPED> overlapped_ptr) {
