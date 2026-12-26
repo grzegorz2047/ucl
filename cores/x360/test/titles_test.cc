@@ -14,6 +14,7 @@
 #include "titles/game_patches.h"
 #include "titles/harmonix_keys.h"
 #include "titles/image_headers.h"
+#include "titles/keyboard.h"
 #include "titles/settings.h"
 #include "titles/title_keys.h"
 #include "titles/xam_blocks.h"
@@ -308,9 +309,30 @@ void Harmonix() {
   CHECK(!FindHarmonixKey(first.data(), 16, hash));
 }
 
+void Keyboard() {
+  const auto allowed = [](uint32_t flags) {
+    std::string all;
+    for (uint32_t character = 0; character < 0x500; ++character) {
+      if (KeyboardAllows(flags, character)) {
+        all += character < 0x80 ? char(character) : '\x7f';
+      }
+    }
+    return all;
+  };
+  CHECK(allowed(kKeyboardNumeric) == "0123456789");
+  CHECK(allowed(kKeyboardNumeric | kKeyboardIpAddress) == ".0123456789");
+  CHECK(allowed(kKeyboardPhone) == " #()*+-0123456789");
+  CHECK(allowed(kKeyboardAlphabet).size() == 53 && allowed(kKeyboardGamertag).size() == 63);
+  CHECK(allowed(kKeyboardEmail).size() == 67 && allowed(kKeyboardSubscription).size() == 63);
+  // The Sims 3, with the text selected and a Latin keyboard.
+  CHECK(allowed(0x20000044) == allowed(kKeyboardGamertag));
+  CHECK(allowed(0).size() == 0x500 && allowed(kKeyboardPassword | 0x20000000).size() == 0x500);
+}
+
 }  // namespace
 
 int main() {
+  Keyboard();
   Avatars();
   Fitness();
   ExceptionLoops();
