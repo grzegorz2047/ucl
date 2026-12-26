@@ -1809,7 +1809,7 @@ unsafe fn sc_blit_proxy_to_backbuffer(
     if !obj.dev_wrapper.is_null() {
         let dev = &*(obj.dev_wrapper as *const D3D11DeviceXObj);
         if !dev.ctx_wrapper.is_null() {
-            memexport::flush_all(dev.ctx_wrapper);
+            memexport::flushed(dev.ctx_wrapper);
         }
     }
     let proxy = obj.proxy_tex.load(Ordering::Acquire) as *mut c_void;

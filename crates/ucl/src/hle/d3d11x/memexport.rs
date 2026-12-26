@@ -154,7 +154,9 @@ struct Inner {
     ranges: Vec<Range>,
     dirty: usize,
     dirty_draws: u32,
-    dirty_fence: u64,
+    /// Fences of the title and what `WRITE_GEN` was then: draws with a smaller `range_gen` came
+    /// before the fence. Only fences that dirty ranges may still hold back.
+    fences: Vec<(u64, u64)>,
     flush_requested: bool,
     clock: u64,
     /// Counts what this context has published so a late older update is ignored.
@@ -165,6 +167,8 @@ struct Inner {
     fence_tried: bool,
     /// The helper has flushed the context since the last copy.
     submitted: bool,
+    /// Another thread polls a fence, so the helper should not wait until the context is idle.
+    asked: bool,
     /// Timestamp (`now_us`) of the last host `Flush` on this context.
     flushed_us: u64,
     /// A title `Flush` was left out within `FLUSH_JOIN_US` and has not been submitted yet.
@@ -191,9 +195,9 @@ impl Inner {
         Inner {
             ctx, inner, owner_tid: 0, detached: false, shader: false, shader_id: 0,
             byte: none(), dword: none(), note: RetainedPc(ptr::null_mut()), ranges: Vec::new(),
-            dirty: 0, dirty_draws: 0, dirty_fence: 0, flush_requested: false, clock: 0,
+            dirty: 0, dirty_draws: 0, fences: Vec::new(), flush_requested: false, clock: 0,
             meta_seq: 0,
-            queued: VecDeque::new(), fence: None, fence_tried: false, submitted: false,
+            queued: VecDeque::new(), fence: None, fence_tried: false, submitted: false, asked: false,
             flushed_us: 0, left_out: false, used_us: 0,
             drawing: None, missed: false, multithread: None,
         }
@@ -222,7 +226,7 @@ impl Inner {
     /// True if the helper may use the context. During a draw it must not: a title that changes
     /// the range then costs `host`, and with it the result of the draw.
     fn unused(&self, now: u64) -> bool {
-        self.drawing.is_none() && now.saturating_sub(self.used_us) >= RENDER_IDLE_US
+        self.drawing.is_none() && (self.asked || now.saturating_sub(self.used_us) >= RENDER_IDLE_US)
     }
 
     /// True if a queued value belongs into `[lo, hi)`.
@@ -255,7 +259,7 @@ impl Inner {
         self.dirty = self.ranges.iter().filter(|r| r.dirty).count();
         if self.dirty == 0 {
             self.dirty_draws = 0;
-            self.dirty_fence = 0;
+            self.fences.clear();
             self.flush_requested = false;
         }
         while let Some(w) = self.queued.front() {
@@ -265,6 +269,56 @@ impl Inner {
             if (0..3).any(|_| w.writable()) { write_value(w.dst, w.val, w.is64); }
             self.queued.pop_front();
         }
+    }
+
+    /// The earliest fence that may still have to wait, 0 if there is none.
+    fn dirty_fence(&self) -> u64 {
+        self.fences.iter().map(|f| f.0).min().unwrap_or(0)
+    }
+
+    /// Remembers that `fence` covers the exports so far.
+    unsafe fn add_fence(&mut self, fence: u64) {
+        let Some(oldest) = self.ranges.iter().filter(|r| r.dirty).map(|r| r.first_gen).min() else { return };
+        self.fences.retain(|&(_, before)| oldest < before);
+        let now = WRITE_GEN.load(Ordering::Relaxed);
+        // Without a draw in between the fence before it tells the same.
+        if self.fences.iter().any(|&(f, before)| before == now && f <= fence) { return; }
+        if self.fences.len() >= MAX_QUEUED { flush_dirty_inner(self, None, None, false); }
+        if self.dirty != 0 { self.fences.push((fence, now)); }
+    }
+
+    /// Whether exports before `fence` are still on their way to guest memory. Never waits for the
+    /// GPU. `None`: they need a flush, as no copy that has been started holds them.
+    unsafe fn poll_fence(&mut self, fence: u64) -> Option<bool> {
+        // The context must not be used here during a draw.
+        if self.drawing.is_some() || !MT_PROTECTED.load(Ordering::Acquire) { return None; }
+        let before = self.fences.iter().filter(|f| f.0 <= fence).map(|f| f.1).max()?;
+        let held = |g: &Inner| g.ranges.iter().any(|r| r.dirty && r.first_gen < before);
+        let started = |r: &Range| r.copies.iter().any(|c| c.next_gen == 0 || c.next_gen >= before);
+        // The render thread may be suspended inside a D3D11 call, which holds the lock of the
+        // context. Another thread would wait for it here with `Inner` locked, so it leaves the
+        // copies to the helper.
+        let mine = self.owner_tid == 0 || self.owner_tid == cur_tid();
+        if mine && held(self) { land_ready(self); }
+        if !held(self) {
+            self.fences.retain(|f| f.1 > before);
+            return Some(false);
+        }
+        if self.ranges.iter().any(|r| r.dirty && r.first_gen < before && !started(r)) { return None; }
+        if !mine {
+            let helper = helper().filter(|_| self.multithread.is_some())?;
+            self.asked = true;
+            helper.unpark();
+            return Some(true);
+        }
+        // The title may do nothing but ask from now on.
+        if !self.submitted {
+            host_flush(self.inner);
+            self.submitted = true;
+            self.flushed_us = now_us();
+            self.left_out = false;
+        }
+        Some(true)
     }
 
     fn on_its_way(&self) -> bool {
@@ -398,7 +452,7 @@ fn entry_meta(g: &mut Inner) -> (usize, u32, u64, bool, bool, usize, usize, u64)
         }
     }
     g.meta_seq = g.meta_seq.wrapping_add(1);
-    (g.ctx, g.owner_tid, g.dirty_fence, g.dirty != 0, g.detached, lo, hi, g.meta_seq)
+    (g.ctx, g.owner_tid, g.dirty_fence(), g.dirty != 0, g.detached, lo, hi, g.meta_seq)
 }
 
 impl State {
@@ -732,6 +786,7 @@ unsafe fn land_idle(now: u64) -> bool {
         };
         // The render thread may be back by now.
         if g.unused(now) {
+            g.asked = false;
             land_ready(&mut g);
             // The GPU may not have got the copies yet, if the title only waits for the value.
             if g.on_its_way() && !g.submitted {
@@ -758,6 +813,8 @@ unsafe fn defer(this: *mut c_void, value: Option<(usize, u64, bool)>) -> bool {
     let _no_suspend = enter_no_suspend();
     let deferred = {
         let mut g = arc.lock().unwrap_or_else(|e| e.into_inner());
+        // Another thread presents during a draw. `finish` still needs `drawing`, and a flush keeps it.
+        if g.drawing.is_some() && g.owner_tid != cur_tid() { return false; }
         g.used_us = now_us();
         g.drawing = None;
         land_ready(&mut g);
@@ -798,7 +855,7 @@ pub(super) unsafe fn queued_word(this: *mut c_void, address: usize) -> Option<u3
     Some((w.val >> (8 * at)) as u32)
 }
 
-/// Call it when the title flushes the context. The exports land later.
+/// Call it when the title flushes the context or presents a frame. The exports land later.
 pub(super) unsafe fn flushed(this: *mut c_void) {
     if !defer(this, None) { flush_all(this); }
 }
@@ -1139,8 +1196,11 @@ fn flush_registry_matching(range: Option<(usize, usize)>, filter_fence: Option<u
     let _no_suspend = enter_no_suspend();
     for arc in snapshot_dirty(filter_fence) {
         let mut g = arc.lock().unwrap_or_else(|e| e.into_inner());
-        let fence_ok = filter_fence.is_none_or(|f| g.dirty_fence != 0 && g.dirty_fence <= f);
-        if g.dirty != 0 && fence_ok {
+        let fence_ok = filter_fence.is_none_or(|f| (1..=f).contains(&g.dirty_fence()));
+        let polled = filter_fence.filter(|_| g.dirty != 0 && fence_ok).and_then(|f| unsafe { g.poll_fence(f) });
+        if let Some(waits) = polled {
+            pending |= i32::from(waits);
+        } else if g.dirty != 0 && fence_ok {
             if can_touch_inner(g.owner_tid, tid) {
                 // A queued value in the range has to land too, after all exports before it.
                 let range = range.filter(|&(lo, hi)| !g.queued_in(lo, hi));
@@ -1171,7 +1231,7 @@ pub(super) unsafe fn flush_all(this: *mut c_void) {
     sync_dirty_entry(&arc, entry_meta(&mut g));
 }
 
-/// Associates `fence` with any currently dirty ranges on `this`.
+/// Associates `fence` with any currently dirty ranges on `this` and starts to read them back.
 pub(super) unsafe fn note_fence(this: *mut c_void, fence: u64) {
     if fence == 0 { return; }
     let Some(arc) = state_arc(this, false) else { return };
@@ -1184,9 +1244,10 @@ pub(super) unsafe fn note_fence(this: *mut c_void, fence: u64) {
         if g.flush_requested && g.dirty != 0 {
             flush_dirty_inner(&mut g, None, None, false);
         }
-        if g.dirty != 0 && (g.dirty_fence == 0 || fence < g.dirty_fence) {
-            g.dirty_fence = fence;
+        if g.dirty != 0 && MT_PROTECTED.load(Ordering::Acquire) {
+            fetch_dirty(&mut g, &*(this as *const D3D11ContextXV2Obj));
         }
+        g.add_fence(fence);
         entry_meta(&mut g)
     };
     sync_dirty_entry(&arc, meta);
@@ -1198,14 +1259,13 @@ pub(super) fn note_fence_all(fence: u64) {
     let _no_suspend = enter_no_suspend();
     for arc in snapshot_dirty(None) {
         let mut g = arc.lock().unwrap_or_else(|e| e.into_inner());
-        if g.dirty != 0 && (g.dirty_fence == 0 || fence < g.dirty_fence) {
-            g.dirty_fence = fence;
-        }
+        unsafe { g.add_fence(fence); }
         sync_dirty_entry(&arc, entry_meta(&mut g));
     }
 }
 
-/// Flushes dirty contexts covered by `fence`; returns `1` if any must wait for its owner.
+/// Lands what the GPU has finished of the exports before `fence`. Returns `1` if some of them are
+/// still on their way or if a context must wait for its owner.
 pub(super) fn flush_for_fence(fence: u64) -> i32 {
     if fence == 0 || DIRTY_COUNT.load(Ordering::Acquire) == 0 { return 0; }
     flush_registry_matching(None, Some(fence))
@@ -2337,6 +2397,7 @@ mod tests {
     }
 
     fn mock_vtbl() -> &'static [usize; 47] {
+        unsafe extern "system" fn query(_: *mut c_void, _: *const c_void, _: *mut *mut c_void) -> HRESULT { E_NOINTERFACE }
         unsafe extern "system" fn rel(_: *mut c_void) -> u32 { 0 }
         unsafe extern "system" fn copy(
             c: *mut c_void, dst: *mut c_void, _: u32, _: u32, _: u32, _: u32,
@@ -2365,6 +2426,7 @@ mod tests {
         static V: std::sync::OnceLock<[usize; 47]> = std::sync::OnceLock::new();
         V.get_or_init(|| {
             let mut v = [0usize; 47];
+            v[0] = query as usize;
             v[2] = rel as usize;
             v[14] = map as usize;
             v[15] = unmap as usize;
@@ -2629,7 +2691,7 @@ mod tests {
                 g.ranges.push(mock_range([guest.as_mut_ptr() as usize, 0], 8, 0, host));
                 g.ranges[0].dirty = true;
                 g.dirty = 1;
-                g.dirty_fence = 42;
+                g.fences.push((42, u64::MAX));
                 sync_dirty_entry(&arc, entry_meta(&mut g));
             }
             set_multithread_protected(false);
@@ -2645,7 +2707,7 @@ mod tests {
                 g.ranges[0].host = Some(overwritten_epoch(false));
                 g.ranges[0].dirty = true;
                 g.dirty = 1;
-                g.dirty_fence = 43;
+                g.fences.push((43, u64::MAX));
                 sync_dirty_entry(&arc, entry_meta(&mut g));
             }
             set_multithread_protected(true);
@@ -2670,7 +2732,7 @@ mod tests {
                 g.ranges.push(mock_range([guest.as_mut_ptr() as usize, 0], 8, 0, host));
                 g.ranges[0].dirty = true;
                 g.dirty = 1;
-                g.dirty_fence = 5;
+                g.fences.push((5, u64::MAX));
                 sync_dirty_entry(&arc, entry_meta(&mut g));
             }
             assert!(DIRTY_COUNT.load(Ordering::Acquire) >= 1);
@@ -4827,6 +4889,123 @@ mod tests {
     }
 
     #[test]
+    fn a_fence_is_pending_until_the_exports_before_it_have_landed() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let mut rig = Rig::new(true);
+            rig.draw(1);
+            note_fence(rig.this(), 10);
+            note_fence(rig.this(), 11); // no draw in between
+            rig.draw(2);
+            note_fence(rig.this(), 12);
+            assert_eq!(&rig.gpu.ops[..], b"CSCS");
+            // The title only asks from here on, so the first answer submits the copies.
+            assert_eq!([9, 10, 11, 12, 10].map(flush_for_fence), [0, 1, 1, 1, 1]);
+            assert_eq!((rig.title().0, &rig.gpu.ops[..]), (0, &b"CSCSF"[..]));
+            rig.gpu.done = 1;
+            assert_eq!([12, 11, 10].map(flush_for_fence), [1, 0, 0]);
+            assert_eq!((rig.title().0, &rig.gpu.ops[..]), (1, &b"CSCSFM"[..]));
+            // A later draw holds back only the fences after it.
+            rig.draw(3);
+            rig.gpu.done = 2;
+            assert_eq!([12, 13].map(flush_for_fence), [0, 0]);
+            assert_eq!(rig.title().0, 2);
+            note_fence(rig.this(), 14);
+            assert_eq!([12, 14].map(flush_for_fence), [0, 1]);
+            rig.gpu.done = 3;
+            assert_eq!(flush_for_fence(14), 0);
+            assert_eq!(rig.title().0, 3);
+            detach(rig.this());
+        }
+    }
+
+    #[test]
+    fn a_present_of_another_thread_does_not_cost_an_open_draw_its_result() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let mut rig = Rig::new(true);
+            rig.draw(1);
+            flushed(rig.this());
+            rig.gpu.done = 1;
+            // The next draw is between `begin` and `finish` when another thread presents.
+            let epochs = [overwritten_epoch(false), overwritten_epoch(true)];
+            {
+                let state = rig.state();
+                let mut g = state.lock().unwrap();
+                g.drawing = Some(epochs);
+                g.owner_tid = cur_tid().wrapping_add(1);
+            }
+            rig.change_dword();
+            flushed(rig.this());
+            assert!(rig.state().lock().unwrap().drawing.is_some());
+            rig.draw(2);
+            note_fence(rig.this(), 10);
+            rig.gpu.done = u64::MAX;
+            assert_eq!(flush_for_fence(10), 0);
+            assert_eq!(rig.guest[4..], [2; 4]);
+            detach(rig.this());
+        }
+    }
+
+    #[test]
+    fn a_poll_of_another_thread_leaves_the_context_to_the_helper() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let mut rig = Rig::new(true);
+            rig.draw(1);
+            note_fence(rig.this(), 10);
+            let poll = || std::thread::spawn(|| flush_for_fence(10)).join().unwrap();
+            let used = rig.state().lock().unwrap().used_us;
+            assert!(land_idle(used)); // the context is in use
+            assert_eq!((poll(), &rig.gpu.ops[..]), (1, &b"CS"[..]));
+            // After the question it doesn't have to be idle.
+            assert!(land_idle(used));
+            assert_eq!(&rig.gpu.ops[..], b"CSF");
+            rig.gpu.done = 1;
+            assert_eq!((poll(), rig.title().0), (1, 0));
+            assert!(!land_idle(used));
+            assert_eq!((poll(), rig.title().0, &rig.gpu.ops[..]), (0, 1, &b"CSFM"[..]));
+            detach(rig.this());
+        }
+    }
+
+    #[test]
+    fn a_fence_that_no_started_copy_covers_flushes() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let mut rig = Rig::new(true);
+            rig.draw(5);
+            // Fences of the copy engine start no copies.
+            note_fence_all(20);
+            assert_eq!(flush_for_fence(20), 0);
+            assert_eq!((rig.title().0, &rig.gpu.ops[..]), (5, &b"CM"[..]));
+            detach(rig.this());
+        }
+    }
+
+    #[test]
+    fn fences_that_nobody_asks_for_do_not_pile_up() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let mut rig = Rig::new(true);
+            for n in 1..=100 {
+                rig.draw(n as u8);
+                note_fence(rig.this(), n);
+                rig.gpu.done = n - 1;
+                flushed(rig.this());
+            }
+            assert!(rig.state().lock().unwrap().fences.len() <= MAX_COPIES);
+            // The GPU never gets further here.
+            for n in 101..=100 + 2 * MAX_QUEUED as u64 {
+                rig.draw(n as u8);
+                note_fence(rig.this(), n);
+                assert!(rig.state().lock().unwrap().fences.len() <= MAX_QUEUED);
+            }
+            detach(rig.this());
+        }
+    }
+
+    #[test]
     fn every_flush_lands_the_queued_values_too() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let flushes: [fn(&mut Rig); 7] = [
@@ -4837,6 +5016,7 @@ mod tests {
             |r| before_cpu_read(ptr::addr_of!(*r.value) as usize, 4),
             |r| unsafe {
                 note_fence(r.this(), 10);
+                r.gpu.done = u64::MAX;
                 assert_eq!(flush_for_fence(10), 0);
             },
             |_| overwritten_all(),
