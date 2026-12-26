@@ -60,25 +60,6 @@ using xe::kernel::KernelState;
 using xe::kernel::object_ref;
 using xe::kernel::XHostThread;
 
-// Whether the page table allows it for the whole range.
-bool Accessible(Memory* memory, uint32_t address, size_t size, bool write) {
-  if (!address || !size || uint64_t(address) + size > 0x100000000ull) {
-    return false;
-  }
-  const uint32_t wanted =
-      kMemoryProtectRead | (write ? uint32_t(kMemoryProtectWrite) : 0u);
-  for (uint64_t at = address; at < uint64_t(address) + size;
-       at = (at & ~uint64_t(4095)) + 4096) {
-    auto* heap = memory->LookupHeap(uint32_t(at));
-    uint32_t protect = 0;
-    if (!heap || !heap->QueryProtect(uint32_t(at), &protect) ||
-        (protect & wanted) != wanted) {
-      return false;
-    }
-  }
-  return true;
-}
-
 // Makes a range writable for its lifetime.
 class WriteAccess {
  public:
@@ -113,6 +94,17 @@ class WriteAccess {
 cpu::XexModule* Executable(KernelState* kernel) {
   auto module = kernel->GetExecutableModule();
   return module ? module->xex_module() : nullptr;
+}
+
+// What the executable says of the system; nothing without UCL.
+uint32_t SystemFlags(KernelState* kernel) {
+  auto* xex = Executable(kernel);
+  uint32_t flags = 0;
+  if (!embed::host || !xex ||
+      !xex->GetOptHeader(XEX_HEADER_SYSTEM_FLAGS_32, &flags)) {
+    return 0;
+  }
+  return flags;
 }
 
 Code ExecutableCode(KernelState* kernel) {
@@ -968,18 +960,32 @@ std::shared_ptr<Title> StartedTitle(KernelState* kernel) {
 
 }  // namespace
 
+bool Accessible(Memory* memory, uint32_t address, size_t size, bool write) {
+  if (!address || !size || uint64_t(address) + size > 0x100000000ull) {
+    return false;
+  }
+  const uint32_t wanted =
+      kMemoryProtectRead | (write ? uint32_t(kMemoryProtectWrite) : 0u);
+  for (uint64_t at = address; at < uint64_t(address) + size;
+       at = (at & ~uint64_t(4095)) + 4096) {
+    auto* heap = memory->LookupHeap(uint32_t(at));
+    uint32_t protect = 0;
+    if (!heap || !heap->QueryProtect(uint32_t(at), &protect) ||
+        (protect & wanted) != wanted) {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool Active(KernelState* kernel) {
-  if (!embed::host) {
-    return false;
-  }
-  auto* xex = Executable(kernel);
-  uint32_t flags = 0;
-  if (!xex || !xex->GetOptHeader(XEX_HEADER_SYSTEM_FLAGS_32, &flags)) {
-    return false;
-  }
-  return (flags & XEX_SYSTEM_SKELETAL_TRACKING_REQUIRED) ||
+  return NeedsKinect(kernel) ||
          (cvars::kinect_with_controller &&
-          (flags & XEX_SYSTEM_SKELETAL_TRACKING_SUPPORTED));
+          (SystemFlags(kernel) & XEX_SYSTEM_SKELETAL_TRACKING_SUPPORTED));
+}
+
+bool NeedsKinect(KernelState* kernel) {
+  return SystemFlags(kernel) & XEX_SYSTEM_SKELETAL_TRACKING_REQUIRED;
 }
 
 bool CameraOpen() {
@@ -1033,6 +1039,7 @@ SpeechCall SpeechCaller(KernelState* kernel, uint32_t lr, uint32_t sp) {
 }
 
 void StopTitle() {
+  StopRecording();
   if (const auto title = CurrentTitle()) {
     title->identity_callback = 0;
     title->camera.Close();

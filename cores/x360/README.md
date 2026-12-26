@@ -52,7 +52,8 @@ name their sources and licences.
 
 - Titles that can be played with a controller too get it with `kinect_with_controller = true` under
   `[Kinect]` in the title's `xenia-canary.config.toml`.
-- There is no second player and no microphone.
+- There is no second player. The microphones hear nothing; `kinect_microphone = false` there takes them
+  away.
 
 ## Titles
 

@@ -1,0 +1,84 @@
+Kinect: microphones that hear nothing
+
+A title that needs Kinect finds its microphones now, whose sound is silence (src/kinect/microphone.*).
+Without them Harry Potter for Kinect shows "Kinect required" for ever. kinect_microphone = false under
+[Kinect] takes them away again.
+
+Ported from TrinityX360 v1.0.10 (https://github.com/grzegorz2047/TrinityX360), its fix 178 (BSD-3-Clause,
+its rules MIT).
+
+diff --git a/src/xenia/kernel/xam/xam_nui.cc b/src/xenia/kernel/xam/xam_nui.cc
+index 8e31d2c..7975687 100644
+--- a/src/xenia/kernel/xam/xam_nui.cc
++++ b/src/xenia/kernel/xam/xam_nui.cc
+@@ -72,7 +72,9 @@ dword_result_t XamNuiGetDeviceStatus_entry(
+         status_ptr->status_bits = 3;
+         break;
+       case ucl::kinect::SpeechCall::kRead:
+-        status_ptr->status_bits = 0;
++        // With microphones there will be sound: it may wait.
++        status_ptr->status_bits =
++            ready && ucl::kinect::HasMicrophones(kernel_state()) ? 3 : 0;
+         break;
+       default:
+         status_ptr->status_bits = ready ? 3 : 0;
+diff --git a/src/xenia/kernel/xam/xam_voice.cc b/src/xenia/kernel/xam/xam_voice.cc
+index e9bb70d..180b727 100644
+--- a/src/xenia/kernel/xam/xam_voice.cc
++++ b/src/xenia/kernel/xam/xam_voice.cc
+@@ -7,6 +7,8 @@
+  ******************************************************************************
+  */
+ 
++#include "kinect/kinect.h"
++#include "xenia/kernel/kernel_state.h"
+ #include "xenia/kernel/util/shim_utils.h"
+ #include "xenia/kernel/xam/xam_private.h"
+ #include "xenia/xbox.h"
+@@ -49,13 +51,29 @@ dword_result_t XamVoiceGetMicArrayStatus_entry() {
+ }
+ DECLARE_XAM_EXPORT1(XamVoiceGetMicArrayStatus, kNone, kStub);
+ 
+-// UCL: there is no Kinect microphone. An export that is missing leaves the
+-// caller's first argument in r3, which Kinect titles take for a success.
+-dword_result_t XamVoiceGetMicArrayAudioEx_entry(dword_t unk1, dword_t unk2,
++// UCL: the Kinect's microphones (kinect/microphone.h).
++dword_result_t XamVoiceGetMicArrayAudioEx_entry(dword_t request, dword_t event,
+                                                 dword_t unk3, dword_t unk4) {
+-  return X_E_DEVICE_NOT_CONNECTED;
++  if (!ucl::kinect::HasMicrophones(kernel_state())) {
++    return X_E_DEVICE_NOT_CONNECTED;
++  }
++  return ucl::kinect::Record(kernel_state(), request, event) ? X_E_SUCCESS
++                                                             : X_E_INVALIDARG;
+ }
+-DECLARE_XAM_EXPORT1(XamVoiceGetMicArrayAudioEx, kNone, kStub);
++DECLARE_XAM_EXPORT1(XamVoiceGetMicArrayAudioEx, kNone, kSketchy);
++
++// UCL: whether sound was lost.
++dword_result_t XamVoiceGetMicArrayUnderrunStatus_entry(lpdword_t status_ptr,
++                                                       lpdword_t unk2) {
++  if (status_ptr) {
++    *status_ptr = 0;
++  }
++  if (unk2) {
++    *unk2 = 0;
++  }
++  return X_E_SUCCESS;
++}
++DECLARE_XAM_EXPORT1(XamVoiceGetMicArrayUnderrunStatus, kNone, kStub);
+ 
+ dword_result_t XamVoiceSetMicArrayIdleUsers_entry(dword_t unk1, dword_t unk2) {
+   return X_ERROR_SUCCESS;
+diff --git a/src/xenia/kernel/xboxkrnl/xboxkrnl_module_export_groups.inc b/src/xenia/kernel/xboxkrnl/xboxkrnl_module_export_groups.inc
+index 01388d6..32fac9a 100644
+--- a/src/xenia/kernel/xboxkrnl/xboxkrnl_module_export_groups.inc
++++ b/src/xenia/kernel/xboxkrnl/xboxkrnl_module_export_groups.inc
+@@ -21,6 +21,7 @@ XE_MODULE_EXPORT_GROUP(xboxkrnl, Hid)
+ XE_MODULE_EXPORT_GROUP(xboxkrnl, Io)
+ XE_MODULE_EXPORT_GROUP(xboxkrnl, IoInfo)
+ XE_MODULE_EXPORT_GROUP(xboxkrnl, Ldi)
++XE_MODULE_EXPORT_GROUP(xboxkrnl, KinectMicrophone)
+ XE_MODULE_EXPORT_GROUP(xboxkrnl, Memory)
+ XE_MODULE_EXPORT_GROUP(xboxkrnl, Misc)
+ XE_MODULE_EXPORT_GROUP(xboxkrnl, Module)
