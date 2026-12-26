@@ -537,8 +537,9 @@ user_call:                              # (0, the registers)
         stw 7, 0(6)
         lwz 3, 0x6C(4)                  # r3
         cmpwi 3, 100
-        bge KeLeaveUserMode
-        addi 3, 3, 100
+        blt 1f
+        bl KeLeaveUserMode              # (which does not come back)
+1:      addi 3, 3, 100
         stw 3, 0x6C(4)
         blr
         .endif

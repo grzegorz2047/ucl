@@ -11,7 +11,8 @@ a little slower, and it needs 512 MiB more.
 
 After TrinityX360 v1.0.10 (https://github.com/grzegorz2047/TrinityX360), its fixes 191, 219 and 222, which
 are after Xenia Edge (https://github.com/has207/xenia-edge) and XeniOS (https://github.com/xenios-jp/XeniOS),
-all BSD-3-Clause. The fibers are new.
+all BSD-3-Clause. The fibers are new, and so is QueryProtect telling Windows the size of what it asks for: with
+that of the memory it failed, and calls of code outside the modules had no table.
 
 diff --git a/src/xenia/base/threading.h b/src/xenia/base/threading.h
 index ea53d6f..5ca433c 100644
@@ -2553,3 +2554,16 @@ index eb72699..271446a 100644
  
    std::unique_ptr<cpu::MMIOHandler> mmio_handler_;
  
+diff --git a/src/xenia/base/memory_win.cc b/src/xenia/base/memory_win.cc
+index b300f92d..03298094 100644
+--- a/src/xenia/base/memory_win.cc
++++ b/src/xenia/base/memory_win.cc
+@@ -195,7 +195,7 @@ bool QueryProtect(void* base_address, size_t& length, PageAccess& access_out) {
+ 
+   NTSTATUS query_result = NtQueryVirtualMemoryPointer.invoke<NTSTATUS>(
+       (HANDLE)0xFFFFFFFFFFFFFFFFLL, (PVOID)base_address,
+-      0 /* MemoryBasicInformation*/, &info, length, &ResultLength);
++      0 /* MemoryBasicInformation*/, &info, sizeof(info), &ResultLength);
+   SIZE_T result = query_result >= 0 ? ResultLength : 0;
+ #else
+   SIZE_T result = VirtualQuery(base_address, &info, sizeof(info));

@@ -47,12 +47,16 @@ def run(ucl, folder, data, title_id, lines):
         (own / "xenia-canary.config.toml").write_text("[D3D12]\nd3d12_adapter = -2\n")
     environment = dict(os.environ, UCL_DATA_ROOT=str(data))
     wrong = []
+    process = subprocess.Popen([ucl, "run", title], cwd=data, env=environment, stdout=subprocess.DEVNULL)
     try:
-        result = subprocess.run([ucl, "run", title], cwd=data, timeout=120, env=environment).returncode
+        result = process.wait(timeout=60)
         if result:
             wrong.append(f"it ended with {result}")
     except subprocess.TimeoutExpired:
         wrong.append("it did not end")
+        # With the process of the title.
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], check=False)
+        process.wait()
     logs = {}
     for name in ("ucl", "xenia"):
         path = own / "logs" / f"{name}.log"
@@ -72,8 +76,9 @@ def run(ucl, folder, data, title_id, lines):
         wrong.append("UCL did not count its 60 frames")
     print("\n".join(said))
     if wrong:
-        print(logs["ucl"])
-        print(logs["xenia"][-40000:])
+        print(logs["ucl"][:20000])
+        print(logs["xenia"][:40000])
+        print(logs["xenia"][40000:][-10000:])
         print("\n".join("WRONG: " + line for line in wrong))
         return True
     print(f"{title_id}: all as it should be")
