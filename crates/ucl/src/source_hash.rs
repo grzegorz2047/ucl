@@ -20,6 +20,7 @@ pub const TRANSLATOR_SOURCES: &[&str] = &[
     "src/gpu/recomp/emit/salu.rs",
     "src/gpu/recomp/emit/shader.rs",
     "src/gpu/recomp/emit/valu.rs",
+    "src/gpu/recomp/lanes_on.rs",
     "src/gpu/recomp/mesh_wave.rs",
     "src/gpu/recomp/mod.rs",
     "src/gpu/recomp/upper_lanes.rs",
