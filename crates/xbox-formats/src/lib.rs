@@ -36,6 +36,7 @@ pub struct Title {
     /// The file to give the emulator: the image, the package or the executable.
     pub path: PathBuf,
     pub title_id: u32,
+    pub version: String,
     /// The name the file gives. An XEX has none outside its encrypted image.
     pub name: Option<String>,
     /// PNG
@@ -46,13 +47,39 @@ pub struct Title {
 
 impl Title {
     fn from_executable(head: &[u8], container: Container, path: &Path) -> Option<Title> {
-        let (generation, title_id, name, disc) = if let Some(x) = xbe::parse(head) {
-            (Generation::Xbox, x.title_id, x.name, x.disc)
-        } else {
-            let x = xex::parse(head)?;
-            (Generation::Xbox360, x.title_id, None, u32::from(x.disc))
+        let path = path.to_owned();
+        if let Some(x) = xbe::parse(head) {
+            return Some(Title {
+                generation: Generation::Xbox,
+                container,
+                path,
+                title_id: x.title_id,
+                version: x.version.to_string(),
+                name: x.name,
+                picture: None,
+                disc: x.disc,
+            });
+        }
+        let x = xex::parse(head)?;
+        Some(Title {
+            generation: Generation::Xbox360,
+            container,
+            path,
+            title_id: x.title_id,
+            version: xex::version_text(x.version),
+            name: None,
+            picture: None,
+            disc: u32::from(x.disc),
+        })
+    }
+
+    /// Names the title's data folder. The discs of one title share it, so they share its saves.
+    pub fn identity(&self) -> String {
+        let console = match self.generation {
+            Generation::Xbox => "XBOX",
+            Generation::Xbox360 => "X360",
         };
-        Some(Title { generation, container, path: path.to_owned(), title_id, name, picture: None, disc })
+        format!("{console}-{:08X}", self.title_id)
     }
 
     /// The name for people: the title's own, else the file's or, for `default.xex`, its folder's.
@@ -95,6 +122,7 @@ fn identify_in(f: &mut (impl Read + Seek), path: &Path) -> io::Result<Option<Tit
             container: Container::Package,
             path: path.to_owned(),
             title_id: p.title_id,
+            version: xex::version_text(p.version),
             name: p.name,
             picture: p.picture,
             disc: u32::from(p.disc),
@@ -116,6 +144,30 @@ pub fn executable_in(folder: &Path) -> Option<PathBuf> {
     EXECUTABLES.iter().find_map(|wanted| {
         files.iter().find(|f| f.file_name().eq_ignore_ascii_case(wanted)).map(|f| f.path()).filter(|p| p.is_file())
     })
+}
+
+/// The titles that lie in `folder` itself: an unpacked title, disc images, content packages, and the
+/// packages of a title's folder as the Xbox 360 lays them out (`<title ID>/<content type>/<file>`).
+pub fn titles_in(folder: &Path) -> Vec<Title> {
+    let known = |path: &Path| identify(path).ok().flatten();
+    if let Some(title) = executable_in(folder).and_then(|p| known(&p)) {
+        return vec![title];
+    }
+    let entries = |folder: &Path| {
+        let mut all: Vec<PathBuf> = std::fs::read_dir(folder).into_iter().flatten().flatten().map(|e| e.path()).collect();
+        all.sort();
+        all
+    };
+    // packages have no extension; the files of a Games on Demand title (`<package>.data/`) are not
+    // looked at
+    let candidate = |p: &PathBuf| p.extension().is_none_or(|e| e.eq_ignore_ascii_case("iso")) && p.is_file();
+    let is_content_type = |p: &PathBuf| {
+        p.file_name().is_some_and(|n| n.len() == 8 && n.to_string_lossy().bytes().all(|b| b.is_ascii_hexdigit()))
+            && p.is_dir()
+    };
+    let here = entries(folder);
+    let nested = here.iter().filter(|p| is_content_type(p)).flat_map(|p| entries(p));
+    here.iter().cloned().chain(nested).filter(candidate).filter_map(|p| known(&p)).collect()
 }
 
 #[cfg(test)]
@@ -171,6 +223,26 @@ mod tests {
         std::fs::write(dir.join("Default.XBE"), xbe::tests::sample(3, "n")).unwrap();
         let found = executable_in(&dir).unwrap();
         assert_eq!(identify(&found).unwrap().unwrap().title_id, 3);
+        assert_eq!(titles_in(&dir).len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn lists_images_and_packages_but_not_their_data() {
+        let dir = std::env::temp_dir().join(format!("xbox-formats-list-{}", std::process::id()));
+        let packages = dir.join("4D530001/00007000");
+        std::fs::create_dir_all(packages.join("0123.data")).unwrap();
+        let xbe = xbe::tests::sample(1, "Disc");
+        std::fs::write(dir.join("b.ISO"), xiso::tests::sample(0, &[("default.xbe", &xbe)])).unwrap();
+        std::fs::write(dir.join("notes.txt"), "XBEH").unwrap();
+        let package = xcontent::tests::sample(0x4D53_0001, 0x7000, "On Demand");
+        std::fs::write(packages.join("0123"), &package).unwrap();
+        std::fs::write(packages.join("0123.data/Data0000"), &package).unwrap();
+        let names = |folder: &Path| titles_in(folder).iter().map(Title::display_name).collect::<Vec<_>>();
+        assert_eq!(names(&dir), ["Disc"]);
+        assert_eq!(names(&dir.join("4D530001")), ["On Demand"]);
+        assert_eq!(titles_in(&dir.join("4D530001"))[0].identity(), "X360-4D530001");
+        assert!(titles_in(&dir.join("missing")).is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

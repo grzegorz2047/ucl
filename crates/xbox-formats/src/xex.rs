@@ -31,6 +31,11 @@ pub struct Xex {
     pub pe_name: Option<String>,
 }
 
+/// `major.minor.build.fix` of a packed version.
+pub fn version_text(v: u32) -> String {
+    format!("{}.{}.{}.{}", v >> 28, v >> 24 & 0xF, v >> 8 & 0xFFFF, v & 0xFF)
+}
+
 /// Reads the start of an XEX. `None`: not one, or its execution info is missing or outside `head`
 /// (a system library has no title).
 pub fn parse(head: &[u8]) -> Option<Xex> {
@@ -99,6 +104,7 @@ pub(crate) mod tests {
         assert_eq!((x.title_id, x.media_id, x.version), (0x4D53_0000, 0x1234_5678, 0x2000_0100));
         assert_eq!((x.disc, x.discs, x.encrypted), (1, 2, true));
         assert_eq!(x.pe_name.as_deref(), Some("default.exe"));
+        assert_eq!(version_text(x.version), "2.0.1.0");
         assert!(!parse(&sample(1, false)).unwrap().encrypted);
     }
 

@@ -244,6 +244,7 @@ mod tests {
             container: Container::DiscImage,
             path: "games/Some Game.iso".into(),
             title_id: 0x4D53_0A01,
+            version: "2.0.1.0".into(),
             name: None,
             picture: None,
             disc: 2,
