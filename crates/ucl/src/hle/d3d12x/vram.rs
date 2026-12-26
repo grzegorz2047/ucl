@@ -1066,7 +1066,7 @@ mod tests;
 pub(in crate::hle::d3d12x) static DIAG_KEYS: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
 #[cfg(test)]
 pub(in crate::hle::d3d12x) fn diag(key: usize, what: &str) {
-    if !DIAG_KEYS.lock().unwrap_or_else(|e| e.into_inner()).contains(&key) {
+    if std::env::var_os("UCL_DIAG").is_none() || !DIAG_KEYS.lock().unwrap_or_else(|e| e.into_inner()).contains(&key) {
         return;
     }
     let bt = std::backtrace::Backtrace::force_capture().to_string();
