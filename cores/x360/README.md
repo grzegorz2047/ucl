@@ -56,9 +56,20 @@ name their sources and licences.
 
 ## Titles
 
-`src/titles` has what single titles need from the kernel and Xenia lacks, from the same source.
+`src/titles` has what single titles need from the kernel and Xenia lacks, from the same source, and
+the settings that some 300 of them need to look right or to run (`settings.h`). `ucl.log` names those
+in use. A setting the user changed in the title's `xenia-canary.config.toml` wins; to go back to
+Xenia's default against `settings.h`, put it in `config\<title ID>.config.toml` in the same folder. Xenia reads that file late, so there
+`protect_zero` and `render_target_path_d3d12` do nothing; for the latter, `"rtv"` in the first file does.
 
-`test/` tests everything of `src/kinect` and `src/titles` that does not need Xenia, on any system;
+## Speed
+
+- Xenia runs on the graphics card Windows calls the fastest. `logs\xenia.log` names it (`DXGI
+  adapter`); `d3d12_adapter` under `[D3D12]` chooses another.
+- `readback_resolve = "full"` under `[GPU]` is exact and slow, `"fast"` a few frames late. With
+  `"none"`, the default, titles still get small pictures (`readback_resolve_small`).
+
+`test/` tests everything of `src/kinect`, `src/titles` and `src/gpu` that does not need Xenia, on any system;
 the first lines of the files say how. `test/title.s` is a title of our own, headers included, that
 checks the processor and the kernel and shows a picture; `test/title_test.py` builds it on Linux and
 runs it in UCL on Windows, as the workflow `Cores` does.

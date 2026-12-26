@@ -1,0 +1,59 @@
+Direct3D 12: draws without the global lock
+
+Every draw took the lock that also guards the title's threads, files and memory, to ask for memory the
+GPU nearly always has already. That is answered without it now. Watching a range of memory takes it
+once, not once for each of the four views.
+
+After TrinityX360 v1.0.10 (https://github.com/grzegorz2047/TrinityX360), its fixes 55, 84, 86 and 111
+(BSD-3-Clause), which are for Vulkan. Written anew for Direct3D 12.
+
+diff --git a/src/xenia/gpu/d3d12/d3d12_command_processor.cc b/src/xenia/gpu/d3d12/d3d12_command_processor.cc
+index a950e3e..96fb729 100644
+--- a/src/xenia/gpu/d3d12/d3d12_command_processor.cc
++++ b/src/xenia/gpu/d3d12/d3d12_command_processor.cc
+@@ -3063,12 +3063,8 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
+     }
+ 
+     if (vfetch_current_queued) {
+-      // so far, i have never seen vfetch_current_queued > 4. 1 is most common,
+-      // 2 happens occasionally. did not test many games though pre-acquire the
+-      // critical region so we're not repeatedly re-acquiring it in requestrange
+-      auto shared_memory_request_range_hoisted =
+-          global_critical_region::Acquire();
+-
++      // UCL: without the global critical region, which RequestRange now takes
++      // only if there is something to upload.
+       for (uint32_t i = 0; i < vfetch_current_queued; ++i) {
+         if (!shared_memory_->RequestRange(vfetch_addresses[i] << 2,
+                                           vfetch_sizes[i] << 2)) {
+diff --git a/src/xenia/gpu/shared_memory.cc b/src/xenia/gpu/shared_memory.cc
+index 8261dd2..dd0d417 100644
+--- a/src/xenia/gpu/shared_memory.cc
++++ b/src/xenia/gpu/shared_memory.cc
+@@ -388,6 +388,13 @@ bool SharedMemory::RequestRange(uint32_t start, uint32_t length) {
+     return false;
+   }
+ 
++  // UCL: nearly every request is for memory the GPU has already. Only this
++  // thread makes pages valid. One that becomes invalid now is being written by
++  // the CPU after the draw, just as after the locked search below.
++  if (IsRangeValid(start, length)) {
++    return true;
++  }
++
+   unsigned int current_upload_range = 0;
+   uint32_t page_first = start >> page_size_log2_;
+   uint32_t page_last = (start + length - 1) >> page_size_log2_;
+diff --git a/src/xenia/memory.cc b/src/xenia/memory.cc
+index f5c0395..7c26a3d 100644
+--- a/src/xenia/memory.cc
++++ b/src/xenia/memory.cc
+@@ -709,6 +709,8 @@ void Memory::UnregisterPhysicalMemoryReadCallback(void* callback_handle) {
+ void Memory::EnablePhysicalMemoryAccessCallbacks(
+     uint32_t physical_address, uint32_t length,
+     bool enable_invalidation_notifications, bool enable_data_providers) {
++  // UCL: once for the four views, not once for each.
++  auto global_lock = global_critical_region::Acquire();
+   heaps_.vA0000000.EnableAccessCallbacks(physical_address, length,
+                                          enable_invalidation_notifications,
+                                          enable_data_providers);
