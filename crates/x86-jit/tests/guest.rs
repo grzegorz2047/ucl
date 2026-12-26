@@ -75,6 +75,7 @@ fn an_interrupt_ends_an_endless_loop() {
     guest.calls.on_call = Some(Box::new(|frame, op, len| {
         assert_eq!((op, len, frame.eip()), (SysOp::Interrupt, 0, CODE + 3));
         assert_eq!(frame.eflags(), 0x247);
+        assert_eq!([ECX, EDX, EBX].map(|reg| frame.gpr(reg)), [0x8765_4321, 0x1234_5678, 0xFEDC_BA98]);
         frame.clear_interrupt();
         frame.set_eip(CODE + 5);
         true
@@ -84,10 +85,13 @@ fn an_interrupt_ends_an_endless_loop() {
         std::thread::sleep(std::time::Duration::from_millis(50));
         unsafe { interrupter.request() }
     });
+    for (reg, value) in [(ECX, 0x8765_4321), (EDX, 0x1234_5678), (EBX, 0xFEDC_BA98)] {
+        guest.frame().set_gpr(reg, value);
+    }
     // xor eax,eax; stc; l: jmp l; mov cl,7
     guest.run(&[0x31, 0xC0, 0xF9, 0xEB, 0xFE, 0xB1, 7]);
     other.join().unwrap();
-    assert_eq!(guest.frame().gpr(ECX), 7);
+    assert_eq!(guest.frame().gpr(ECX), 0x8765_4307);
 }
 
 #[test]

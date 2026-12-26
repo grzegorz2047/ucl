@@ -210,7 +210,7 @@ pub fn translate(env: Env, start: u32) -> Translation {
     t.asm.op(wide(0x8B), R10, HostRm::Reg(RCX));
     t.asm.load(RCX, field!(interrupt));
     t.asm.bytes(&[0x67, 0xE3, 5]);
-    let to_stale = t.asm.jmp_later();
+    let interrupted = t.asm.jmp_later();
     t.asm.op(wide(0x8B), RCX, HostRm::Reg(R10));
 
     if (t.env.hooked)(start) {
@@ -253,7 +253,8 @@ pub fn translate(env: Env, start: u32) -> Translation {
         t.jump(t.eip);
     }
 
-    t.asm.land(to_stale);
+    t.asm.land(interrupted);
+    t.asm.op(wide(0x8B), RCX, HostRm::Reg(R10));
     let stale = t.asm.code.len() as u32;
     t.asm.store_imm(field!(eip), start);
     t.leave(REASON_LOOKUP);
