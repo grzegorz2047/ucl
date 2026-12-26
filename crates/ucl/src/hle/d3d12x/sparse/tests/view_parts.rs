@@ -753,3 +753,49 @@ fn zz_probe_reserved_sizes() {
         keep.push(r);
     }
 }
+
+unsafe fn zz_run(reserved: bool, timestamp: bool) {
+    let dev = test_device();
+    let queue: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
+    let mut heap: Option<ID3D12Heap> = None;
+    dev.CreateHeap(&D3D12_HEAP_DESC { SizeInBytes: TILE as u64, Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, Alignment: 0, Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS }, &mut heap).unwrap();
+    let heap = heap.unwrap();
+    let mut buf: Option<ID3D12Resource> = None;
+    if reserved {
+        dev.CreateReservedResource(&buffer_desc(4 * TILE as u64), D3D12_RESOURCE_STATE_COMMON, None, &mut buf).unwrap();
+        let at = D3D12_TILED_RESOURCE_COORDINATE { X: 1, ..Default::default() };
+        let size = D3D12_TILE_REGION_SIZE { NumTiles: 1, ..Default::default() };
+        queue.UpdateTileMappings(buf.as_ref().unwrap(), 1, Some(&at), Some(&size), &heap, 1, Some(&D3D12_TILE_RANGE_FLAG_NONE), Some(&0), Some(&1), D3D12_TILE_MAPPING_FLAG_NONE);
+    } else {
+        dev.CreatePlacedResource(&heap, 0, &buffer_desc(TILE as u64), D3D12_RESOURCE_STATE_COMMON, None, &mut buf).unwrap();
+    }
+    let buf = buf.unwrap();
+    let off = if reserved { TILE as u64 } else { 0 } + 0x40;
+    let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+    let list: ID3D12GraphicsCommandList2 = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
+    let mut q: Option<ID3D12QueryHeap> = None;
+    dev.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 16, NodeMask: 0 }, &mut q).unwrap();
+    let q = q.unwrap();
+    if timestamp {
+        list.EndQuery(&q, D3D12_QUERY_TYPE_TIMESTAMP, 3);
+        list.ResolveQueryData(&q, D3D12_QUERY_TYPE_TIMESTAMP, 3, 1, &buf, off);
+    } else {
+        let p = [D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: buf.GetGPUVirtualAddress() + off, Value: 7 }];
+        list.WriteBufferImmediate(1, p.as_ptr(), Some([D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT].as_ptr()));
+    }
+    list.Close().unwrap();
+    println!("PROBE reserved {reserved} timestamp {timestamp}: recorded");
+    queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+    let f: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+    queue.Signal(&f, 1).unwrap();
+    f.SetEventOnCompletion(1, Default::default()).unwrap();
+    println!("PROBE reserved {reserved} timestamp {timestamp}: done, {:?}", dev.GetDeviceRemovedReason());
+}
+#[test]
+fn zz_probe_run_placed_value() { unsafe { zz_run(false, false) } }
+#[test]
+fn zz_probe_run_placed_time() { unsafe { zz_run(false, true) } }
+#[test]
+fn zz_probe_run_reserved_value() { unsafe { zz_run(true, false) } }
+#[test]
+fn zz_probe_run_reserved_time() { unsafe { zz_run(true, true) } }
