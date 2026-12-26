@@ -1,0 +1,352 @@
+Kernel: answers that single titles stop at
+
+- MmQueryStatistics told a title that has nearly no memory left of 16 TiB (UEFA Champions League
+  2006-2007 ended as a match loaded).
+- What a title allocated for an enumerator is freed with it, as by the console (Battlefield 3 ran out of
+  memory). src/titles/xam_blocks.h.
+- All three calls that give a drive's size give one whose low 32 bits are enough to save a game, for
+  titles that read no more of it (Just Cause 2).
+- A file on the disc has its real first sector (The Sims 3 reads in that order).
+- After a change of discs, packages of the first disc are still found (Grand Theft Auto V opens those it
+  installs from again, and waited for them for ever).
+- SmartGlass says that no device is connected (Dance Central 3 asked with every frame).
+- XamGetCountry was always 0.
+- The kernel routine of a user APC gets the APC, not the list entry in it.
+
+Ported from TrinityX360 v1.0.10 (https://github.com/grzegorz2047/TrinityX360), its fixes 82, 121, 144,
+147b, 182, 188, 226 (after AdrianCassar/xenia-canary ecbb5c4458) and 275 (after Xenia Canary pull request
+1358) (BSD-3-Clause, the rules of 82, 147b and 188 MIT).
+
+diff --git a/src/xenia/kernel/xam/app_manager.cc b/src/xenia/kernel/xam/app_manager.cc
+index 813e195..ae091fd 100644
+--- a/src/xenia/kernel/xam/app_manager.cc
++++ b/src/xenia/kernel/xam/app_manager.cc
+@@ -25,12 +25,25 @@ App::App(KernelState* kernel_state, uint32_t app_id)
+       memory_(kernel_state->memory()),
+       app_id_(app_id) {}
+ 
++// UCL: SmartGlass. An app that is missing makes Dance Central 3 ask again with
++// every frame; this one says that no phone or tablet is connected.
++class SmartGlassApp : public App {
++ public:
++  explicit SmartGlassApp(KernelState* kernel_state) : App(kernel_state, 0xF1) {}
++
++  X_HRESULT DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
++                                uint32_t buffer_length) override {
++    return X_ERROR_DEVICE_NOT_CONNECTED;
++  }
++};
++
+ void AppManager::RegisterApps(KernelState* kernel_state, AppManager* manager) {
+   manager->RegisterApp(std::make_unique<apps::MessengerApp>(kernel_state));
+   manager->RegisterApp(std::make_unique<apps::XmpApp>(kernel_state));
+   manager->RegisterApp(std::make_unique<apps::XgiApp>(kernel_state));
+   manager->RegisterApp(std::make_unique<apps::XLiveBaseApp>(kernel_state));
+   manager->RegisterApp(std::make_unique<apps::XamApp>(kernel_state));
++  manager->RegisterApp(std::make_unique<SmartGlassApp>(kernel_state));
+ }
+ 
+ void AppManager::RegisterApp(std::unique_ptr<App> app) {
+diff --git a/src/xenia/kernel/xam/content_manager.cc b/src/xenia/kernel/xam/content_manager.cc
+index 45d2158..dabb3e0 100644
+--- a/src/xenia/kernel/xam/content_manager.cc
++++ b/src/xenia/kernel/xam/content_manager.cc
+@@ -592,13 +592,18 @@ vfs::Entry* ContentManager::FindContentODD(
+     title_id = kernel_state_->title_id();
+   }
+   const uint64_t data_xuid = data.xuid;
+-  for (const uint64_t xuid : {data_xuid, uint64_t(0)}) {
+-    auto entry = kernel_state_->file_system()->ResolvePath(fmt::format(
+-        "{}\\content\\{:016X}\\{:08X}\\{:08X}\\{}", kDefaultGameSymbolicLink,
+-        xuid, title_id, static_cast<uint32_t>(data.content_type.get()),
+-        file_name));
+-    if (entry && !(entry->attributes() & vfs::kFileAttributeDirectory)) {
+-      return entry;
++  // The disc in the drive, then the one the title started from, which stays
++  // mounted when they are swapped.
++  for (const std::string_view disc :
++       {std::string_view(kDefaultGameSymbolicLink),
++        std::string_view("\\Device\\Cdrom0")}) {
++    for (const uint64_t xuid : {data_xuid, uint64_t(0)}) {
++      auto entry = kernel_state_->file_system()->ResolvePath(fmt::format(
++          "{}\\content\\{:016X}\\{:08X}\\{:08X}\\{}", disc, xuid, title_id,
++          static_cast<uint32_t>(data.content_type.get()), file_name));
++      if (entry && !(entry->attributes() & vfs::kFileAttributeDirectory)) {
++        return entry;
++      }
+     }
+   }
+   return nullptr;
+diff --git a/src/xenia/kernel/xam/xam_content_device.cc b/src/xenia/kernel/xam/xam_content_device.cc
+index d40ce76..9c3e319 100644
+--- a/src/xenia/kernel/xam/xam_content_device.cc
++++ b/src/xenia/kernel/xam/xam_content_device.cc
+@@ -129,6 +129,30 @@ typedef struct {
+ } X_CONTENT_DEVICE_DATA;
+ static_assert_size(X_CONTENT_DEVICE_DATA, 0x50);
+ 
++// UCL: for titles that read only the low half of a size (see above): the most
++// that is not above it and has nearly 4 GiB there.
++static uint64_t FullLowHalf(uint64_t bytes) {
++  constexpr uint64_t kLowHalf = 0xFFF00000;
++  if (bytes <= kLowHalf) {
++    return bytes;
++  }
++  return ((bytes - kLowHalf) & ~uint64_t(0xFFFFFFFF)) + kLowHalf;
++}
++
++static uint64_t TotalBytes(const DummyDeviceInfo* device_info) {
++  return device_info->device_type == DeviceType::HDD
++             ? FullLowHalf(
++                   kernel_state()->content_manager()->GetContentTotalSpace())
++             : device_info->total_bytes;
++}
++
++static uint64_t FreeBytes(const DummyDeviceInfo* device_info) {
++  return device_info->device_type == DeviceType::HDD
++             ? FullLowHalf(
++                   kernel_state()->content_manager()->GetContentFreeSpace())
++             : device_info->free_bytes;
++}
++
+ dword_result_t XamContentGetDeviceData_entry(
+     dword_t device_id, pointer_t<X_CONTENT_DEVICE_DATA> device_data) {
+   auto device_info = GetDummyDeviceInfo(device_id);
+@@ -138,14 +162,8 @@ dword_result_t XamContentGetDeviceData_entry(
+   device_data.Zero();
+   device_data->device_id = static_cast<uint32_t>(device_info->device_id);
+   device_data->device_type = static_cast<uint32_t>(device_info->device_type);
+-  device_data->total_bytes =
+-      device_info->device_type == DeviceType::HDD
+-          ? kernel_state()->content_manager()->GetContentTotalSpace()
+-          : device_info->total_bytes;
+-  device_data->free_bytes =
+-      device_info->device_type == DeviceType::HDD
+-          ? kernel_state()->content_manager()->GetContentFreeSpace()
+-          : device_info->free_bytes;
++  device_data->total_bytes = TotalBytes(device_info);
++  device_data->free_bytes = FreeBytes(device_info);
+   xe::string_util::copy_and_swap_truncating(
+       device_data->name_chars, device_info->name,
+       xe::countof(device_data->name_chars));
+@@ -173,14 +191,8 @@ dword_result_t XamContentGetLocalizedDeviceData_entry(
+   device_data.Zero();
+   device_data->device_id = static_cast<uint32_t>(device_info->device_id);
+   device_data->device_type = static_cast<uint32_t>(device_info->device_type);
+-  device_data->total_bytes =
+-      device_info->device_type == DeviceType::HDD
+-          ? kernel_state()->content_manager()->GetContentTotalSpace()
+-          : device_info->total_bytes;
+-  device_data->free_bytes =
+-      device_info->device_type == DeviceType::HDD
+-          ? kernel_state()->content_manager()->GetContentFreeSpace()
+-          : device_info->free_bytes;
++  device_data->total_bytes = TotalBytes(device_info);
++  device_data->free_bytes = FreeBytes(device_info);
+   // enforces name by device type
+   const std::u16string_view device_name =
+       XDeviceTypeMap.contains(device_info->device_type)
+@@ -226,14 +238,8 @@ dword_result_t XamContentCreateDeviceEnumerator_entry(dword_t content_type,
+       device_data->device_id = static_cast<uint32_t>(device_info->device_id);
+       device_data->device_type =
+           static_cast<uint32_t>(device_info->device_type);
+-      device_data->total_bytes =
+-          device_info->device_type == DeviceType::HDD
+-              ? kernel_state()->content_manager()->GetContentTotalSpace()
+-              : device_info->total_bytes;
+-      device_data->free_bytes =
+-          device_info->device_type == DeviceType::HDD
+-              ? kernel_state()->content_manager()->GetContentFreeSpace()
+-              : device_info->free_bytes;
++      device_data->total_bytes = TotalBytes(device_info);
++      device_data->free_bytes = FreeBytes(device_info);
+       xe::string_util::copy_and_swap_truncating(
+           device_data->name_chars, device_info->name,
+           xe::countof(device_data->name_chars));
+diff --git a/src/xenia/kernel/xam/xam_info.cc b/src/xenia/kernel/xam/xam_info.cc
+index b458eb7..450b7af 100644
+--- a/src/xenia/kernel/xam/xam_info.cc
++++ b/src/xenia/kernel/xam/xam_info.cc
+@@ -7,6 +7,7 @@
+  ******************************************************************************
+  */
+ 
++#include "titles/xam_blocks.h"
+ #include "xenia/base/clock.h"
+ #include "xenia/base/cvar.h"
+ #include "xenia/base/logging.h"
+@@ -514,6 +515,9 @@ uint32_t XamAllocImpl(uint32_t flags, uint32_t size,
+   // top 4 bits of the 32 bit flags seems to select the heap
+   uint32_t ptr = kernel_state()->memory()->SystemHeapAlloc(size);
+   *out_ptr = ptr;
++  if (ptr) {
++    ucl::titles::g_xam_blocks.Allocated(ptr);
++  }
+ 
+   return X_ERROR_SUCCESS;
+ }
+@@ -553,7 +557,10 @@ dword_result_t XamAllocEx_entry(dword_t phys_flags, dword_t flags, dword_t size,
+ DECLARE_XAM_EXPORT1(XamAllocEx, kMemory, kImplemented);
+ 
+ dword_result_t XamFree_entry(lpdword_t ptr) {
+-  kernel_state()->memory()->SystemHeapFree(ptr.guest_address());
++  // UCL
++  if (ucl::titles::g_xam_blocks.Free(ptr.guest_address())) {
++    kernel_state()->memory()->SystemHeapFree(ptr.guest_address());
++  }
+ 
+   return X_ERROR_SUCCESS;
+ }
+diff --git a/src/xenia/kernel/xam/xam_locale.cc b/src/xenia/kernel/xam/xam_locale.cc
+index 15cc531..f79ae72 100644
+--- a/src/xenia/kernel/xam/xam_locale.cc
++++ b/src/xenia/kernel/xam/xam_locale.cc
+@@ -708,7 +708,8 @@ pointer_result_t XamGetLanguageTypefacePatch_entry(dword_t language) {
+ DECLARE_XAM_EXPORT1(XamGetLanguageTypefacePatch, kNone, kSketchy);
+ 
+ dword_result_t XamGetCountry_entry() {
+-  return kernel_state()->xconfig()->ReadSetting<uint32_t>(
++  // UCL: a setting read with the wrong size is 0.
++  return kernel_state()->xconfig()->ReadSetting<uint8_t>(
+       XCONFIG_USER_CATEGORY,
+       XCONFIG_USER_CATEGORY_ENTRIES::XCONFIG_USER_COUNTRY);
+ }
+diff --git a/src/xenia/kernel/xboxkrnl/xboxkrnl_io_info.cc b/src/xenia/kernel/xboxkrnl/xboxkrnl_io_info.cc
+index 4a56d31..8dd36a2 100644
+--- a/src/xenia/kernel/xboxkrnl/xboxkrnl_io_info.cc
++++ b/src/xenia/kernel/xboxkrnl/xboxkrnl_io_info.cc
+@@ -16,6 +16,7 @@
+ #include "xenia/kernel/xboxkrnl/xboxkrnl_private.h"
+ #include "xenia/kernel/xfile.h"
+ #include "xenia/vfs/device.h"
++#include "xenia/vfs/devices/disc_image_entry.h"
+ #include "xenia/xbox.h"
+ 
+ namespace xe {
+@@ -96,6 +97,13 @@ dword_result_t NtQueryInformationFile_entry(
+       // SW that uses this seems to use the output as a way of uniquely
+       // identifying a file for sorting/lookup so we can just give it an
+       // arbitrary 4 byte integer most of the time
++      // UCL: titles sort what they read from the disc by it.
++      if (auto disc = dynamic_cast<vfs::DiscImageEntry*>(file->entry())) {
++        *info_ptr.as<xe::be<uint32_t>*>() =
++            static_cast<uint32_t>(disc->data_offset() / 0x800);
++        out_length = sizeof(uint32_t);
++        break;
++      }
+       XELOGW("Stub XFileSectorInformation!");
+       auto info = info_ptr.as<uint32_t*>();
+       size_t fname_hash = xe::memory::hash_combine(82589933LL, file->path());
+diff --git a/src/xenia/kernel/xboxkrnl/xboxkrnl_memory.cc b/src/xenia/kernel/xboxkrnl/xboxkrnl_memory.cc
+index b0c79a0..6918310 100644
+--- a/src/xenia/kernel/xboxkrnl/xboxkrnl_memory.cc
++++ b/src/xenia/kernel/xboxkrnl/xboxkrnl_memory.cc
+@@ -8,6 +8,9 @@
+  */
+ 
+ #include "xenia/kernel/xboxkrnl/xboxkrnl_memory.h"
++
++#include <algorithm>
++
+ #include "xenia/base/logging.h"
+ #include "xenia/base/memory.h"
+ #include "xenia/kernel/kernel_state.h"
+@@ -707,8 +710,13 @@ dword_result_t xeMmQueryStatistics(
+       unreserved_pages, used_pages, reserved_pages_bytes);
+ 
+   assert_true(used_pages < stats_ptr->total_physical_pages);
++  // UCL: the kernel's pages are only held back here, so fewer than those can be
++  // free. Below 0, titles were told of 16 TiB.
++  const uint32_t free_pages =
++      std::min(stats_ptr->total_physical_pages - used_pages,
++               kernel_memory()->GetPhysicalHeap()->unreserved_page_count());
+   stats_ptr->title.available_pages =
+-      stats_ptr->total_physical_pages - stats_ptr->kernel_pages - used_pages;
++      free_pages - std::min<uint32_t>(free_pages, stats_ptr->kernel_pages);
+   stats_ptr->title.total_virtual_memory_bytes = 0x2FFE0000;
+   stats_ptr->title.reserved_virtual_memory_bytes = reserved_pages_bytes;
+   stats_ptr->title.physical_pages = 0x00001000;  // TODO(gibbed): FIXME
+diff --git a/src/xenia/kernel/xboxkrnl/xboxkrnl_threading.cc b/src/xenia/kernel/xboxkrnl/xboxkrnl_threading.cc
+index 5d49166..e8515cc 100644
+--- a/src/xenia/kernel/xboxkrnl/xboxkrnl_threading.cc
++++ b/src/xenia/kernel/xboxkrnl/xboxkrnl_threading.cc
+@@ -1441,9 +1441,11 @@ X_STATUS xeProcessUserApcs(PPCContext* ctx) {
+ 
+     xeKeKfReleaseSpinLock(ctx, &current_thread->apc_lock, unlocked_irql);
+     alert_status = X_STATUS_USER_APC;
++    // UCL: not of the list entry in it, which apc_ptr is.
++    const uint32_t kapc_ptr = ctx->HostToGuestVirtual(apc);
+     if (apc->kernel_routine != XAPC::kDummyKernelRoutine) {
+       uint64_t kernel_args[] = {
+-          apc_ptr,
++          kapc_ptr,
+           scratch_address + 0,
+           scratch_address + 4,
+           scratch_address + 8,
+@@ -1452,7 +1454,7 @@ X_STATUS xeProcessUserApcs(PPCContext* ctx) {
+       ctx->processor->Execute(ctx->thread_state, apc->kernel_routine,
+                               kernel_args, xe::countof(kernel_args));
+     } else {
+-      ctx->kernel_state->memory()->SystemHeapFree(apc_ptr);
++      ctx->kernel_state->memory()->SystemHeapFree(kapc_ptr);
+     }
+ 
+     uint32_t normal_routine = xe::load_and_swap<uint32_t>(scratch_ptr + 0);
+diff --git a/src/xenia/kernel/xenumerator.cc b/src/xenia/kernel/xenumerator.cc
+index 80e655f..63b11fe 100644
+--- a/src/xenia/kernel/xenumerator.cc
++++ b/src/xenia/kernel/xenumerator.cc
+@@ -10,6 +10,9 @@
+ #include "xenia/kernel/xenumerator.h"
+ 
+ #include <unordered_map>
++#include <vector>
++
++#include "titles/xam_blocks.h"
+ 
+ namespace xe {
+ namespace kernel {
+@@ -39,6 +42,27 @@ XEnumerator* XEnumerator::RetainByGuestObject(uint32_t guest_object) {
+ XEnumerator::~XEnumerator() {
+   auto global_lock = global_critical_region::AcquireDirect();
+   EnumeratorsInLock().erase(guest_object());
++
++  // As the close message would.
++  if (guest_object()) {
++    std::vector<uint32_t> others;
++    for (const auto& [address, enumerator] : EnumeratorsInLock()) {
++      enumerator->AppendWords(&others);
++    }
++    std::vector<uint32_t> words;
++    AppendWords(&words);
++    for (const uint32_t block :
++         ucl::titles::g_xam_blocks.TakeHeld(words, others)) {
++      memory()->SystemHeapFree(block);
++    }
++  }
++}
++
++void XEnumerator::AppendWords(std::vector<uint32_t>* words) const {
++  const auto* object =
++      memory()->TranslateVirtual<xe::be<uint32_t>*>(guest_object());
++  words->insert(words->end(), object,
++                object + (sizeof(X_KENUMERATOR) + extra_size_) / 4);
+ }
+ 
+ X_STATUS XEnumerator::Initialize(uint32_t user_index, uint32_t app_id,
+diff --git a/src/xenia/kernel/xenumerator.h b/src/xenia/kernel/xenumerator.h
+index 5fdf20e..032d32c 100644
+--- a/src/xenia/kernel/xenumerator.h
++++ b/src/xenia/kernel/xenumerator.h
+@@ -100,7 +100,10 @@ class XEnumerator : public XObject {
+  private:
+   size_t items_per_enumerate_;
+   size_t item_size_;
+-  size_t extra_size_;
++  size_t extra_size_ = 0;
++
++  // UCL: what the object holds, for the memory it points to.
++  void AppendWords(std::vector<uint32_t>* words) const;
+ };
+ 
+ class XStaticUntypedEnumerator : public XEnumerator {

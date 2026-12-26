@@ -11,6 +11,7 @@
 #include "titles/fitness.h"
 #include "titles/image_headers.h"
 #include "titles/settings.h"
+#include "titles/xam_blocks.h"
 
 using namespace ucl::titles;
 
@@ -200,6 +201,24 @@ void ImageHeaders() {
   CHECK(field(0x40001000, 0xA0, 0x17, false) == 0xA0);
 }
 
+void Blocks() {
+  XamBlocks blocks;
+  for (uint32_t address : {0x1000u, 0x2000u, 0x3000u}) {
+    blocks.Allocated(address);
+  }
+  using List = std::vector<uint32_t>;
+  // Neither what is no block nor what another enumerator holds.
+  CHECK((blocks.TakeHeld({5, 0x1000, 0x1000, 0x2000, 0x1004}, {0x2000}) ==
+         List{0x1000}));
+  CHECK(!blocks.Free(0x1000));  // the title frees it too: once
+  CHECK(blocks.Free(0x1000));
+  CHECK(blocks.Free(0x3000));
+  CHECK(blocks.TakeHeld({0x3000}, {}).empty());
+  CHECK((blocks.TakeHeld({0x2000}, {}) == List{0x2000}));
+  blocks.Allocated(0x2000);  // the address is used again
+  CHECK(blocks.Free(0x2000));
+}
+
 }  // namespace
 
 int main() {
@@ -207,6 +226,7 @@ int main() {
   Fitness();
   ExceptionLoops();
   ImageHeaders();
+  Blocks();
   Settings();
   std::printf("%d checks, %d failed\n", g_checks, g_failed);
   return g_failed != 0;
