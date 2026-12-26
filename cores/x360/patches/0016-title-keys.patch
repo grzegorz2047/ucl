@@ -1,0 +1,58 @@
+Kernel: keys that a title brings itself
+
+XeKeysSetKey and XeKeysAesCbc were missing. They work with the key the title sets, of which UCL has none.
+Dance Central 3 calls them for its songs. It still does not get past "Loading": the console takes another
+key for the one the title sets, and how is not known.
+
+Ported from TrinityX360 v1.0.10 (https://github.com/grzegorz2047/TrinityX360), its fix 147b (MIT; Xenia
+BSD-3-Clause).
+
+diff --git a/src/xenia/kernel/xboxkrnl/xboxkrnl_crypt.cc b/src/xenia/kernel/xboxkrnl/xboxkrnl_crypt.cc
+index 1cd2a7a..7030ae5 100644
+--- a/src/xenia/kernel/xboxkrnl/xboxkrnl_crypt.cc
++++ b/src/xenia/kernel/xboxkrnl/xboxkrnl_crypt.cc
+@@ -14,6 +14,7 @@
+ 
+ #include "xenia/kernel/xboxkrnl/xboxkrnl_crypt.h"
+ 
++#include "titles/title_keys.h"
+ #include "xenia/base/logging.h"
+ #include "xenia/base/platform.h"
+ #include "xenia/kernel/kernel_state.h"
+@@ -1384,6 +1385,36 @@ dword_result_t XeKeysGetKey_entry(word_t key, lpvoid_t key_buffer,
+ }
+ DECLARE_XBOXKRNL_EXPORT1(XeKeysGetKey, kNone, kSketchy);
+ 
++// UCL: keys that the title brings itself (titles/title_keys.h).
++static ucl::titles::TitleKeys title_keys;
++
++dword_result_t XeKeysSetKey_entry(dword_t key_num, lpvoid_t key,
++                                  dword_t key_size) {
++  return title_keys.Set(key_num, key ? key.as<const uint8_t*>() : nullptr,
++                        key_size)
++             ? X_STATUS_SUCCESS
++             : X_STATUS_ACCESS_DENIED;
++}
++DECLARE_XBOXKRNL_EXPORT1(XeKeysSetKey, kNone, kSketchy);
++
++// The console is said to use another key than the one that was set, which it
++// derives in a way that is not known; this uses the one that was set.
++dword_result_t XeKeysAesCbc_entry(dword_t key_num, lpvoid_t inp_ptr,
++                                  dword_t inp_size, lpvoid_t out_ptr,
++                                  lpvoid_t feed_ptr, dword_t encrypt) {
++  const auto key = title_keys.Get(key_num);
++  if (!key || !inp_ptr || !out_ptr || !inp_size || (inp_size & 15)) {
++    return X_STATUS_INVALID_PARAMETER;
++  }
++  uint8_t no_feed[16] = {};
++  XECRYPT_AES_STATE aes;
++  XeCryptAesKey_entry(&aes, const_cast<uint8_t*>(key->data()));
++  XeCryptAesCbc_entry(&aes, inp_ptr, inp_size, out_ptr,
++                      feed_ptr ? feed_ptr.as<uint8_t*>() : no_feed, encrypt);
++  return X_STATUS_SUCCESS;
++}
++DECLARE_XBOXKRNL_EXPORT1(XeKeysAesCbc, kNone, kSketchy);
++
+ dword_result_t XeKeysHmacSha_entry(dword_t key_num, lpvoid_t inp_1,
+                                    dword_t inp_1_size, lpvoid_t inp_2,
+                                    dword_t inp_2_size, lpvoid_t inp_3,

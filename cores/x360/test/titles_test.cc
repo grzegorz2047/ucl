@@ -11,6 +11,7 @@
 #include "titles/fitness.h"
 #include "titles/image_headers.h"
 #include "titles/settings.h"
+#include "titles/title_keys.h"
 #include "titles/xam_blocks.h"
 
 using namespace ucl::titles;
@@ -219,6 +220,22 @@ void Blocks() {
   CHECK(blocks.Free(0x2000));
 }
 
+void Keys() {
+  TitleKeys keys;
+  TitleKey key;
+  for (size_t n = 0; n < key.size(); ++n) {
+    key[n] = uint8_t(n);
+  }
+  CHECK(!keys.Get(0xE0));
+  CHECK(!keys.Set(0xDF, key.data(), 16) && !keys.Set(0xE8, key.data(), 16));
+  CHECK(!keys.Set(0xE0, key.data(), 15) && !keys.Set(0xE0, nullptr, 16));
+  CHECK(!keys.Get(0xE0) && !keys.Get(0xDF) && !keys.Get(0xE8));
+  CHECK(keys.Set(0xE7, key.data(), 16));
+  CHECK(keys.Get(0xE7) == key && !keys.Get(0xE6));
+  key[0] = 0xFF;
+  CHECK(keys.Get(0xE7) != key);
+}
+
 }  // namespace
 
 int main() {
@@ -227,6 +244,7 @@ int main() {
   ExceptionLoops();
   ImageHeaders();
   Blocks();
+  Keys();
   Settings();
   std::printf("%d checks, %d failed\n", g_checks, g_failed);
   return g_failed != 0;
