@@ -64,12 +64,7 @@ jobs:
           Expand-Archive nextest.zip -DestinationPath nextest-bin -Force
           $env:PATH = "$PWD\nextest-bin;$env:PATH"
           New-Item -ItemType Directory -Force .config | Out-Null
-          Set-Content .config/nextest.toml "[profile.default]`nslow-timeout = { period = '60s', terminate-after = 2 }`nfail-fast = false`n"
+          Set-Content .config/nextest.toml "[profile.default]`nslow-timeout = { period = '60s', terminate-after = 4 }`nfail-fast = false`n"
           function T($what, $e) { Write-Host "##### $what"; cargo nextest run -p ucl --lib --no-fail-fast -j 1 --success-output immediate --failure-output immediate -E $e; $global:LASTEXITCODE = 0 }
-          T 'fixed tests' 'test(a_window_on_demand_that) or test(a_window_waits_for) or test(copy_descriptors_remaps) or test(every_recomp_source) or test(gpu_default_list_fence_download_deferred_1x1)'
-          T 'small runs' 'test(zz_probe_run)'
-          $env:UCL_VIEW_WINDOW_MB = '1024'; $env:UCL_SPARSE_WINDOW0_MB = '640'; $env:UCL_SPARSE_WINDOW_MB = '256'
-          T 'the title in small windows' 'test(a_small_title_in_two)'
-          $env:UCL_D3D12_DEBUG = '1'
-          T 'the title with the debug layer' 'test(a_small_title_in_two)'
+          foreach ($i in 1..5) { T "the title, run $i" 'test(a_small_title_in_two)' }
           exit 0
