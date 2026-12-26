@@ -542,7 +542,9 @@ unsafe fn read_global_res_u32(s: &mut State, res: &ID3D12Resource, offset: u64) 
     list.CopyBufferRegion(&back, 0, res, offset, 4);
     list.Close().expect("Close");
     s.flush_pending();
-    s.queue.ExecuteCommandLists(&[Some(list.cast().expect("list"))]);
+    // (the caller holds `STATE`: as a title's submission this would look at the title's memory
+    // first, which takes `STATE` again)
+    super::super::title_textures::own_work(|| s.queue.ExecuteCommandLists(&[Some(list.cast().expect("list"))]));
     s.signal();
     s.wait_for(s.value);
     let mut p = std::ptr::null_mut();
@@ -576,7 +578,7 @@ unsafe fn write_global_res_u32(s: &mut State, res: &ID3D12Resource, offset: u64,
     list.CopyBufferRegion(res, offset, &up, 0, 4);
     list.Close().expect("Close");
     s.flush_pending();
-    s.queue.ExecuteCommandLists(&[Some(list.cast().expect("list"))]);
+    super::super::title_textures::own_work(|| s.queue.ExecuteCommandLists(&[Some(list.cast().expect("list"))]));
     s.signal();
     s.wait_for(s.value);
 }
