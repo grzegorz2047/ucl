@@ -3,9 +3,11 @@
 
     python3 title_test.py <xbox_run> <folder with its default.xbe> [<folder for the data, new>]
 
-On Linux, `--make` in place of xbox_run only builds default.xbe in the folder (needs binutils).
+`--ucl <ucl.exe>` in place of xbox_run runs it as a user does, with the core in UCL_CORES_DIR.
+On Linux, `--make` only builds default.xbe in the folder (needs binutils).
 """
 
+import os
 import re
 import struct
 import subprocess
@@ -50,11 +52,18 @@ def main():
     if sys.argv[1] == "--make":
         make(Path(sys.argv[2]))
         return 0
-    program, title = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve() / "default.xbe"
-    data = Path(sys.argv[3] if len(sys.argv) > 3 else "xbox-title-test").resolve()
+    ucl = sys.argv[1] == "--ucl"
+    args = sys.argv[1 + ucl :]
+    program, title = Path(args[0]).resolve(), Path(args[1]).resolve() / "default.xbe"
+    data = Path(args[2] if len(args) > 2 else "xbox-title-test").resolve()
     data.mkdir(parents=True)
-    result = subprocess.run([program, title, data / "data", "1000", "1"], cwd=data, timeout=120).returncode
-    log = (data / "data" / "logs" / "hakux.log").read_text(encoding="utf-8", errors="replace")
+    if ucl:
+        command, own = [program, "run", title], data / "XBOX-55434C01"
+    else:
+        command, own = [program, title, data / "data", "1000", "1"], data / "data"
+    environment = dict(os.environ, UCL_DATA_ROOT=str(data))
+    result = subprocess.run(command, cwd=data, timeout=120, env=environment).returncode
+    log = (own / "logs" / "hakux.log").read_text(encoding="utf-8", errors="replace")
     said = re.findall(r"hakuX-native-dbg: title: (.*)", log)
     wrong = [f"it ended with {result}"] if result else []
     if len(said) != LINES:
@@ -66,11 +75,17 @@ def main():
         over = re.search(r"in (\d+) ms \(over (\d+)\)", line)
         if over and int(over[1]) < int(over[2]):
             wrong.append(line)
-    saved = data / "data" / "saves" / "Partition1" / "UCLTEST.TXT"
+    saved = own / ("pls" if ucl else "saves") / "Partition1" / "UCLTEST.TXT"
     if not saved.exists() or saved.read_bytes() != b"saved" + 4096 * b"b" + b"aaaaa":
         wrong.append(f"{saved} is not there or not what was saved")
     picture = data / "frames" / "f1.png"
-    if picture.exists():
+    if ucl:
+        said_ucl = (own / "logs" / "ucl.log").read_text(encoding="utf-8", errors="replace")
+        frames = re.search(r"ended with 0 after (\d+) frames", said_ucl)
+        if not frames or int(frames[1]) < 10 or "can't be presented" in log:
+            wrong.append("UCL's window did not show the pictures")
+        print(said_ucl)
+    elif picture.exists():
         width, height, pixel = pixels(picture)
         # The lower half: the title has not reached it with its white bar yet.
         for x, y in ((0, 479), (639, 479), (100, 300), (333, 444), (500, 401)):

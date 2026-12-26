@@ -58,7 +58,7 @@ jobs:
     name: Test on Windows
     needs: build
     runs-on: windows-2025
-    timeout-minutes: 20
+    timeout-minutes: 40
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -91,3 +91,23 @@ jobs:
         run: .\kernel_test.exe
       - name: Test
         run: python title_test.py xbox_run.exe title run
+
+      # The same with UCL itself and its window. What CI has built already is taken from there.
+      - uses: actions/checkout@v4
+        with:
+          path: ucl
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-${{ runner.os }}-none
+          restore-keys: cargo-${{ runner.os }}-
+      - name: Build UCL
+        run: cargo build --manifest-path ucl/Cargo.toml --target-dir target --package ucl
+      - name: Test with UCL
+        env:
+          UCL_CORES_DIR: ${{ github.workspace }}
+        run: python title_test.py --ucl target/debug/ucl.exe title run-ucl
