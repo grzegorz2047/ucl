@@ -1,16 +1,76 @@
 {
   "schema_version": 1,
   "repo": "grzegorz2047/ucl",
-  "generated_at": "2026-12-26T10:49:05Z",
+  "generated_at": "2026-12-26T10:52:24Z",
   "counts": {
     "total_open_scanned": 4,
-    "gate_passing_candidates": 1,
-    "needing_tests": 1,
+    "gate_passing_candidates": 3,
+    "needing_tests": 3,
     "ready_to_merge": 0,
     "llm_cached": 0,
     "llm_calls_this_run": 0
   },
   "items": [
+    {
+      "number": 168,
+      "title": "eh: do not wait for a starved thread in a thread dump",
+      "url": "https://github.com/grzegorz2047/ucl/pull/168",
+      "author": "grzegorz2047",
+      "base": "main",
+      "head_sha": "62b1d929fa3e44e693ffd7297d826c061d902c77",
+      "updated_at": "2026-12-26T10:31:31Z",
+      "goal": false,
+      "gpu_targets": [
+        "nvidia",
+        "amd"
+      ],
+      "needs_nvidia": true,
+      "needs_amd": true,
+      "test_tier": 2,
+      "areas": [
+        "area:d3d12",
+        "area:hle",
+        "area:memory",
+        "area:tests"
+      ],
+      "safe_checks": 0,
+      "not_yet_checks": 0,
+      "checked_by": [],
+      "disagrees": false,
+      "testing_hint": "Tier 2: full cargo test suite + 60s scripts/smoke.ps1 main-vs-PR [d3d12, hle, memory; NVIDIA/AMD]",
+      "red_flags": [],
+      "triaged_by": "deterministic"
+    },
+    {
+      "number": 167,
+      "title": "stall_watch: add UCL_PAUSE_TRACE for short pauses",
+      "url": "https://github.com/grzegorz2047/ucl/pull/167",
+      "author": "grzegorz2047",
+      "base": "main",
+      "head_sha": "c2d0b7167b90d27fe7787c83220a3babe28f9ebf",
+      "updated_at": "2026-12-26T10:31:30Z",
+      "goal": false,
+      "gpu_targets": [
+        "nvidia",
+        "amd"
+      ],
+      "needs_nvidia": true,
+      "needs_amd": true,
+      "test_tier": 2,
+      "areas": [
+        "area:d3d12",
+        "area:hle",
+        "area:memory",
+        "area:tests"
+      ],
+      "safe_checks": 0,
+      "not_yet_checks": 0,
+      "checked_by": [],
+      "disagrees": false,
+      "testing_hint": "Tier 2: full cargo test suite + 60s scripts/smoke.ps1 main-vs-PR [d3d12, hle, memory; NVIDIA/AMD]",
+      "red_flags": [],
+      "triaged_by": "deterministic"
+    },
     {
       "number": 165,
       "title": "priority: help the owner of an assignment an interrupt thread waits for",
