@@ -40,6 +40,10 @@ fn asked_for(name: &str) -> bool {
     std::env::var("UCL_TESTCORE").is_ok_and(|v| v == name)
 }
 
+unsafe fn text_of<'a>(p: *const c_char) -> &'a str {
+    CStr::from_ptr(p).to_str().unwrap()
+}
+
 #[no_mangle]
 pub extern "C" fn ucl_core_abi() -> u32 {
     if asked_for("old") { 0 } else { 1 }
@@ -57,13 +61,16 @@ pub unsafe extern "C" fn ucl_core_run(host: &Host, start: &Start) -> i32 {
     if host.size as usize != std::mem::size_of::<Host>() || start.size as usize != std::mem::size_of::<Start>() {
         return 10;
     }
+    let again = std::path::Path::new(text_of(start.data_dir)).join("again");
+    if asked_for("again") && !again.exists() {
+        return if std::fs::write(again, "").is_ok() { 100 } else { 15 };
+    }
     if asked_for("fail") {
         return 11;
     }
-    let text = |p| CStr::from_ptr(p).to_str().unwrap();
-    let line = format!("title {:08X} at {}\0", start.title_id, text(start.title_path));
+    let line = format!("title {:08X} at {}\0", start.title_id, text_of(start.title_path));
     (host.log)(host.user, 2, line.as_ptr().cast());
-    if std::fs::write(std::path::Path::new(text(start.save_dir)).join("save.txt"), "saved").is_err() {
+    if std::fs::write(std::path::Path::new(text_of(start.save_dir)).join("save.txt"), "saved").is_err() {
         return 12;
     }
     let mut pad = [u32::MAX; 4];

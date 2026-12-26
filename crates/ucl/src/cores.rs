@@ -17,6 +17,9 @@ use windows_sys::Win32::System::LibraryLoader::{
     GetModuleHandleW, GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
     LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
 };
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+use windows_sys::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use xbox_formats::{Generation, Title};
 
@@ -25,6 +28,8 @@ use crate::launcher::data_root;
 use crate::log::Level;
 
 const ABI: u32 = 1;
+/// `UCL_CORE_AGAIN`: run it once more in a new process.
+const AGAIN: i32 = 100;
 /// How long a core may take to end its title after the window was closed.
 const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -111,13 +116,20 @@ pub fn run(title: &Title, in_process: bool) -> i32 {
     println!("  title: {} {:08X}, {}", console(title.generation), title.title_id, title.path.display());
     println!("  data:  {}", data.display());
     let code = if in_process {
-        host(title)
+        let code = host(title);
+        if code == AGAIN {
+            println!("The title restarts itself: start it once more to go on.");
+        }
+        code
     } else {
-        match spawn_host(&title.path) {
-            Ok(code) => code,
-            Err(e) => {
-                eprintln!("ucl: failed to start the emulator process: {e}");
-                return 2;
+        loop {
+            match spawn_host(&title.path) {
+                Ok(AGAIN) => println!("The title restarts."),
+                Ok(code) => break code,
+                Err(e) => {
+                    eprintln!("ucl: failed to start the emulator process: {e}");
+                    return 2;
+                }
             }
         }
     };
@@ -137,6 +149,20 @@ fn spawn_host(path: &Path) -> std::io::Result<i32> {
     }
     Ok(child.wait()?.code().unwrap_or(-1))
 }
+
+/// Ends the process for `main`. After a core has run its threads may be left: they must not see
+/// their DLL being torn down.
+pub fn exit(code: i32) -> ! {
+    if CORE_RAN.load(Ordering::Relaxed) {
+        crate::log::flush();
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+        // SAFETY: ends this process.
+        unsafe { TerminateProcess(GetCurrentProcess(), code as u32) };
+    }
+    std::process::exit(code)
+}
+
+static CORE_RAN: AtomicBool = AtomicBool::new(false);
 
 /// `ucl core-host <file>`: the child of `run`.
 pub fn host_main(path: &Path) -> i32 {
@@ -314,7 +340,7 @@ unsafe fn toggle_fullscreen(window: HWND) {
     static BEFORE: Mutex<Option<(i32, i32, i32, i32)>> = Mutex::new(None);
     let mut before = BEFORE.lock().unwrap();
     let (style, (x, y, w, h)) = if let Some(place) = before.take() {
-        (WS_OVERLAPPEDWINDOW | WS_VISIBLE, place)
+        (WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_VISIBLE, place)
     } else {
         let mut r: RECT = std::mem::zeroed();
         let mut info: MONITORINFO = std::mem::zeroed();
@@ -326,7 +352,7 @@ unsafe fn toggle_fullscreen(window: HWND) {
         }
         *before = Some((r.left, r.top, r.right - r.left, r.bottom - r.top));
         let m = info.rcMonitor;
-        (WS_POPUP | WS_VISIBLE, (m.left, m.top, m.right - m.left, m.bottom - m.top))
+        (WS_POPUP | WS_CLIPCHILDREN | WS_VISIBLE, (m.left, m.top, m.right - m.left, m.bottom - m.top))
     };
     drop(before); // (the calls below come back to `window_proc`)
     SetWindowLongPtrW(window, GWL_STYLE, style as isize);
@@ -342,6 +368,21 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
         WM_KEYDOWN if w == VK_F11 && first_press => toggle_fullscreen(window),
         WM_SYSKEYDOWN if w == VK_RETURN && alt && first_press => toggle_fullscreen(window),
         WM_SYSCHAR if w == VK_RETURN => {} // (else Windows beeps)
+        // a core may put a window of its own over this one, from its own thread
+        WM_SETFOCUS => {
+            let child = GetWindow(window, GW_CHILD);
+            if !child.is_null() {
+                SetFocus(child);
+            }
+        }
+        WM_SIZE => {
+            let (width, height) = ((l & 0xFFFF) as i32, (l >> 16 & 0xFFFF) as i32);
+            let child = GetWindow(window, GW_CHILD);
+            if !child.is_null() && width > 0 && height > 0 {
+                let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+                SetWindowPos(child, std::ptr::null_mut(), 0, 0, width, height, flags);
+            }
+        }
         _ => return DefWindowProcW(window, message, w, l),
     }
     0
@@ -352,6 +393,8 @@ fn create_window(caption: &str) -> std::io::Result<HWND> {
     let caption = crate::util::wide(caption);
     // SAFETY: the strings and structures outlive the calls; `window_proc` is a window procedure.
     unsafe {
+        // the picture gets the monitor's real pixels (fails, and is right already, in the library)
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let instance = GetModuleHandleW(std::ptr::null());
         let mut wc: WNDCLASSEXW = std::mem::zeroed();
         wc.cbSize = std::mem::size_of::<WNDCLASSEXW>() as u32;
@@ -367,7 +410,7 @@ fn create_window(caption: &str) -> std::io::Result<HWND> {
             0,
             class.as_ptr(),
             caption.as_ptr(),
-            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_VISIBLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             r.right - r.left,
@@ -445,6 +488,8 @@ fn run_core(title: &Title) -> Result<i32, String> {
         })
         .map_err(|e| e.to_string())?;
 
+    CORE_RAN.store(true, Ordering::Relaxed);
+
     let mut stopping: Option<Instant> = None;
     let mut counted = (Instant::now(), 0);
     while !worker.is_finished() {
@@ -460,8 +505,7 @@ fn run_core(title: &Title) -> Result<i32, String> {
             }
             Some(since) if since.elapsed() > STOP_TIMEOUT => {
                 crate::xlog_warn!("core: did not stop in {} s – ending the process", STOP_TIMEOUT.as_secs());
-                crate::log::flush();
-                std::process::exit(1);
+                exit(1);
             }
             _ => {}
         }
@@ -494,7 +538,9 @@ mod tests {
         assert_eq!((size_of::<Pose>(), offset_of!(Pose, joints)), (336, 16));
         assert_eq!((size_of::<Host>(), offset_of!(Host, user), offset_of!(Host, frame)), (56, 8, 48));
         assert_eq!((size_of::<Start>(), offset_of!(Start, window), offset_of!(Start, save_dir)), (40, 8, 32));
-        assert!(include_str!("../../../cores/ucl_core.h").contains(&format!("#define UCL_CORE_ABI {ABI}\n")));
+        let header = include_str!("../../../cores/ucl_core.h").replace('\r', "");
+        assert!(header.contains(&format!("#define UCL_CORE_ABI {ABI}\n")));
+        assert!(header.contains(&format!("#define UCL_CORE_AGAIN {AGAIN}\n")));
     }
 
     #[test]

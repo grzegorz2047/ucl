@@ -79,8 +79,13 @@ typedef struct UclStart {
 UCL_CORE_EXPORT uint32_t ucl_core_abi(void);
 /* the core's name and version, for the log */
 UCL_CORE_EXPORT const char* ucl_core_name(void);
-/* Runs the title. Returns when it ends or after ucl_core_stop. 0: it ended well. Called once, on a
- * thread that is not the window's. */
+/* The title asked for another one, or for itself again, and the core has kept what to start in
+ * data_dir: UCL runs it again in a new process. */
+#define UCL_CORE_AGAIN 100
+
+/* Runs the title. Returns when it ends or after ucl_core_stop. 0: it ended well. Called once in a
+ * process, on a thread that is not the window's; UCL ends the process soon after, so threads and
+ * memory may stay behind. */
 UCL_CORE_EXPORT int32_t ucl_core_run(const UclHost* host, const UclStart* start);
 /* The user closed the window. Called on the window's thread; must not wait for the title. */
 UCL_CORE_EXPORT void ucl_core_stop(void);

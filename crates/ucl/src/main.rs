@@ -152,7 +152,7 @@ fn main() {
             }
         }
     };
-    std::process::exit(code);
+    ucl::cores::exit(code);
 }
 
 /// ucl.exe opened from Explorer: the console is its own (from a terminal, the shell shares it).
