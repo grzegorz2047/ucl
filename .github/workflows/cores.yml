@@ -127,4 +127,7 @@ jobs:
         env:
           UCL_CORES_DIR: ${{ github.workspace }}\target\cores\out
           UCL_TEST_WARP: 1
-        run: python cores/x360/test/title_test.py target/debug/ucl.exe title run
+        # Xenia asks once for each Windows user to accept its disclaimer, in a box that waits.
+        run: |
+          reg add HKCU\SOFTWARE\Xenia /v XEFLAGS /t REG_QWORD /d 1 /f
+          python cores/x360/test/title_test.py target/debug/ucl.exe title run
