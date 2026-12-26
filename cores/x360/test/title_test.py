@@ -17,6 +17,12 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 # The folder, title ID, lines that it says and symbols of each.
 TITLES = [("plain", "55434C02", 10, []), ("user", "55434C03", 11, ["--defsym", "USER_MODE=1"])]
+# The second is also drawn with everything that UCL can do to a picture.
+PICTURE = {"user": """[Display]
+postprocess_colors = "vibrant"
+postprocess_integer_scaling = true
+postprocess_scanlines = "subtle"
+"""}
 
 
 def make(folder, symbols):
@@ -34,17 +40,17 @@ def main():
             make(Path(sys.argv[2]) / name, symbols)
         return 0
     data = Path(sys.argv[3] if len(sys.argv) > 3 else "x360-title-test").resolve()
-    bad = [run(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve() / name, data, title_id, lines)
+    bad = [run(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve() / name, data, title_id, lines, PICTURE.get(name, ""))
            for name, title_id, lines, _ in TITLES]
     return int(any(bad))
 
 
-def run(ucl, folder, data, title_id, lines):
+def run(ucl, folder, data, title_id, lines, extra):
     title = folder / "default.xex"
     own = data / f"X360-{title_id}"
     own.mkdir(parents=True)
     if os.environ.get("UCL_TEST_WARP"):
-        (own / "xenia-canary.config.toml").write_text("[D3D12]\nd3d12_adapter = -2\n")
+        (own / "xenia-canary.config.toml").write_text("[D3D12]\nd3d12_adapter = -2\n" + extra)
     environment = dict(os.environ, UCL_DATA_ROOT=str(data))
     wrong = []
     process = subprocess.Popen([ucl, "run", title], cwd=data, env=environment, stdout=subprocess.DEVNULL)

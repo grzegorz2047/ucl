@@ -7,10 +7,29 @@
 #include <cstdint>
 #include <memory>
 
+#include "input/tuning.h"
 #include "ucl_embed.h"
 #include "xenia/base/clock.h"
+#include "xenia/base/cvar.h"
 #include "xenia/hid/input_driver.h"
 #include "xenia/ui/virtual_key.h"
+
+// Where Xenia has them.
+namespace xe {
+namespace hid {
+DECLARE_double(left_stick_deadzone_percentage);
+DECLARE_double(right_stick_deadzone_percentage);
+}  // namespace hid
+}  // namespace xe
+
+DEFINE_double(right_stick_anti_deadzone_percentage, 0.0,
+              "Where the right stick starts for the title, to skip the title's own dead zone. "
+              "Allowed range [0.0-0.5]. UCL's controllers only, as are the next three.",
+              "HID");
+DEFINE_double(right_stick_curve, 1.0,
+              "Above 1.0, small movements of the right stick are finer, such as 1.3 or 1.6.", "HID");
+DEFINE_bool(hair_triggers, false, "A fifth of the way presses a trigger fully.", "HID");
+DEFINE_bool(swap_shoulders_and_triggers, false, "Swap LB with LT and RB with RT.", "HID");
 
 namespace ucl {
 namespace embed {
@@ -181,6 +200,13 @@ class UclInputDriver final : public InputDriver {
     }
     *out = {};
     host->pad(host->user, user, out);
+    input::Tuning tuning;
+    tuning.left.dead_zone = xe::hid::cvars::left_stick_deadzone_percentage;
+    tuning.right = {xe::hid::cvars::right_stick_deadzone_percentage, ::cvars::right_stick_curve,
+                    ::cvars::right_stick_anti_deadzone_percentage};
+    tuning.hair_triggers = ::cvars::hair_triggers;
+    tuning.swap_shoulders = ::cvars::swap_shoulders_and_triggers;
+    input::Tune(tuning, out);
     return out->connected != 0;
   }
 

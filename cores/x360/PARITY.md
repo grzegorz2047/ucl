@@ -24,11 +24,13 @@ code is there and its tests pass.
 | 117, 117e, 117k, 162a, 162d, 162f, 168 | drawing in a larger resolution | patch 0022, `OnExecutable` in `src/kinect/camera.cc`, Xenia's `draw_resolution_scale_*` |
 | 119, 214 | the phone's camera as the Kinect's | `src/kinect/camera_picture.h`, off by default |
 | 132 | the console's language | patch 0026 |
+| 141, 141b, 213 | colours, whole-number scaling, scanlines | patch 0028, `src/gpu/picture.h`, off by default |
 | 147b, 147c | keys of the title | patch 0016 |
 | 155c, 166 | patches and settings for single titles | patches 0005 and 0018 |
 | 156b | timers in the title's own memory | patch 0012 |
 | 178 | the Kinect's microphones | patch 0015 |
 | 191, 219, 222 | XNA titles | patch 0020 |
+| 208 | dead zones and curves of the sticks, hair triggers | patch 0028, `src/input/tuning.h` |
 | 226d, 230 | the cache drive, `XexLoadImageHeaders` | patches 0009 and 0011 |
 | 276 | `HalReturnToFirmware` | patch 0004 |
 | 13, 122, 131, 135 | settings for single titles, as far as Xenia has them | `src/titles/settings.h` |
@@ -36,18 +38,17 @@ code is there and its tests pass.
 ## In Xenia Canary itself
 
 At the revision of `pins.env`: 01, 38, 85, 97, 174, 192, 220, 221, 223, 225, 225b, 225c, 274. Its Direct3D 12 renderer
-also has the anti-aliasing of 137 and 137b (FXAA), the overscan of 141 and the video modes of 140, 140b and 140c, and
+also has the anti-aliasing of 137 and 137b (FXAA) and the video modes of 140, 140b and 140c, and
 it was never wrong where 224b is right for Vulkan.
 
 ## Not in UCL
 
 Picture options:
 
-- 145 SMAA; 141, 141b colour presets; 213 whole-number scaling and scanlines; 146, 146b, 146c, 146d a limit for the
-  screen alone (`framerate_limit` limits the title).
+- 145 SMAA; the overscan crop of 141 (`present_safe_area_x` and `_y` do that only for other shapes of window); 146,
+  146b, 146c, 146d a limit for the screen alone (`framerate_limit` limits the title).
 - 117f, 117g, 150g, 162c, 162h, 163, 197, 217, 304 choose the resolution by themselves and free memory for it. Here
   the user sets it, and 1x is the default.
-- 208 dead zones and curves of the sticks.
 
 Speed that was measured on the PS5 only. Whether Direct3D 12 on a PC gains from the same is not known:
 

@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "input/tuning.h"
 #include "titles/avatar_assets.h"
 #include "titles/exception_loop.h"
 #include "titles/fitness.h"
@@ -380,6 +381,59 @@ void Keyboard() {
 
 }  // namespace
 
+void Sticks() {
+  using namespace ucl::input;
+  struct Pad {
+    uint16_t buttons;
+    uint8_t left_trigger, right_trigger;
+    int16_t lx, ly, rx, ry;
+  };
+  const auto tuned = [](const Tuning& tuning, Pad pad) {
+    Tune(tuning, &pad);
+    return pad;
+  };
+  // Nothing chosen changes nothing.
+  for (int32_t at = -32768; at <= 32767; at += 13) {
+    const int16_t x = int16_t(at), y = int16_t(-(at + 1));
+    const Pad pad = tuned({}, {0x321, 7, 200, x, y, y, x});
+    CHECK(pad.buttons == 0x321 && pad.left_trigger == 7 && pad.right_trigger == 200);
+    CHECK(pad.lx == x && pad.ly == y && pad.rx == y && pad.ry == x);
+  }
+  Tuning tuning;
+  tuning.left.dead_zone = 0.2;
+  CHECK(tuned(tuning, {0, 0, 0, 6500, 0, 6500, 0}).lx == 0);
+  CHECK(tuned(tuning, {0, 0, 0, 6500, 0, 6500, 0}).rx == 6500);
+  // It starts small, and still reaches the edge and the corners.
+  const int16_t start = tuned(tuning, {0, 0, 0, 6600, 0, 0, 0}).lx;
+  CHECK(start > 0 && start < 200);
+  CHECK(tuned(tuning, {0, 0, 0, 32767, 0, 0, 0}).lx == 32767);
+  CHECK(tuned(tuning, {0, 0, 0, -32768, 0, 0, 0}).lx == -32768);
+  const Pad corner = tuned(tuning, {0, 0, 0, 32767, -32768, 0, 0});
+  CHECK(corner.lx == 32767 && corner.ly == -32768);
+
+  tuning = {};
+  tuning.right = {0, 1.6, 0.25};
+  CHECK(tuned(tuning, {0, 0, 0, 0, 0, 256, -256}).rx == 0);
+  CHECK(tuned(tuning, {0, 0, 0, 0, 0, 1700, 0}).rx > 8100);
+  CHECK(tuned(tuning, {0, 0, 0, 0, 0, 32767, 0}).rx == 32767);
+  tuning.right = {0, 1.6, 0};
+  CHECK(tuned(tuning, {0, 0, 0, 0, 0, 16384, 0}).rx < 12000);
+  int16_t last = 0;
+  for (int32_t at = 0; at <= 32767; at += 31) {
+    const int16_t now = tuned(tuning, {0, 0, 0, 0, 0, int16_t(at), 0}).rx;
+    CHECK(now >= last);
+    last = now;
+  }
+
+  tuning = {};
+  tuning.hair_triggers = true;
+  const Pad hair = tuned(tuning, {0, 11, 51, 0, 0, 0, 0});
+  CHECK(hair.left_trigger == 0 && hair.right_trigger == 255);
+  tuning.swap_shoulders = true;
+  const Pad swapped = tuned(tuning, {0x1100, 11, 51, 0, 0, 0, 0});
+  CHECK(swapped.buttons == 0x1200 && swapped.left_trigger == 255 && swapped.right_trigger == 0);
+}
+
 void Languages() {
   CHECK(ConsoleLanguage(0x0415) == 11);                                    // Polish
   CHECK(ConsoleLanguage(0x0409) == 1 && ConsoleLanguage(0x0809) == 1);     // English
@@ -393,6 +447,7 @@ void Languages() {
 int main() {
   Keyboard();
   Languages();
+  Sticks();
   Avatars();
   Players();
   Fitness();

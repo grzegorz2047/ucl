@@ -3,6 +3,7 @@
 #include <cstdio>
 
 #include "gpu/export_loss.h"
+#include "gpu/picture.h"
 #include "gpu/resolution_scale.h"
 #include "gpu/resolve_copies.h"
 
@@ -142,9 +143,36 @@ void ResolutionScale() {
   }
 }
 
+void Picture() {
+  using namespace ucl::gpu;
+  CHECK(IndexOf(kColourNames, "vibrant") == 2 && IndexOf(kColourNames, "") == 0);
+  CHECK(IndexOf(kScanlineNames, "medium") == 2 && IndexOf(kScanlineNames, "deep_black") == 0);
+  const auto is = [](const Rectangle& r, int32_t x, int32_t y, uint32_t w, uint32_t h) {
+    return r.x == x && r.y == y && r.width == w && r.height == h;
+  };
+  CHECK(is(WholeNumberRectangle(1280, 720, 16, 9, 3840, 2160), 0, 0, 3840, 2160));
+  CHECK(is(WholeNumberRectangle(1280, 720, 16, 9, 1920, 1080), 320, 180, 1280, 720));
+  CHECK(is(WholeNumberRectangle(640, 480, 16, 9, 3840, 2160), 640, 360, 2560, 1440));
+  CHECK(is(WholeNumberRectangle(640, 480, 4, 3, 1920, 1080), 320, 60, 1280, 960));
+  CHECK(is(WholeNumberRectangle(640, 480, 0, 0, 640, 480), 0, 0, 640, 480));
+  // None keeps the shape, or fits.
+  CHECK(!WholeNumberRectangle(640, 480, 16, 9, 1920, 1080).width);
+  CHECK(!WholeNumberRectangle(1280, 720, 16, 9, 1279, 2000).width);
+  CHECK(!WholeNumberRectangle(0, 720, 16, 9, 1920, 1080).width);
+
+  const auto lines = [](const Scanlines& s, uint32_t period, uint32_t dark) {
+    return s.period == period && s.dark == dark && s.strength > 0;
+  };
+  CHECK(lines(ScanlinesOf(1, 2160, 720, true), 3, 2) && lines(ScanlinesOf(2, 1440, 720, true), 2, 1));
+  CHECK(lines(ScanlinesOf(1, 2160, 720, false), 4, 2) && lines(ScanlinesOf(1, 1080, 720, false), 2, 1));
+  CHECK(lines(ScanlinesOf(1, 720, 720, true), 2, 1));
+  CHECK(ScanlinesOf(0, 2160, 720, true).strength == 0 && ScanlinesOf(1, 0, 720, true).strength == 0);
+}
+
 }  // namespace
 
 int main() {
+  Picture();
   Exports();
   ResolutionScale();
   Late();

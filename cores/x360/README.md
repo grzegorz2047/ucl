@@ -85,6 +85,12 @@ the title sets its key, so restart the title after a change.
 A new title starts in the language of Windows; Console > Open console settings, in the menu of the title's window,
 changes it.
 
+Under `[Display]` in the title's `xenia-canary.config.toml`, or in the menu's Display > Post-processing settings,
+`postprocess_colors` (`deep_black`, `vibrant`, `neutral`), `postprocess_scanlines` (`subtle`, `medium`) and
+`postprocess_integer_scaling` change the picture. Under `[HID]`, `left_stick_deadzone_percentage` and
+`right_stick_deadzone_percentage` (0.0 to 1.0), `right_stick_anti_deadzone_percentage`, `right_stick_curve`,
+`hair_triggers` and `swap_shoulders_and_triggers` change the controllers. All are off by default.
+
 ### Add-ons, updates and discs
 
 UCL installs a title's add-ons and its newest update before it starts, from packages (`LIVE`, `PIRS` or

@@ -1,0 +1,632 @@
+Presenter, input: colours, whole-number scaling, scanlines, and radial dead zones
+
+One more pass over the finished picture, and only when the player chose something for it, in Display > Post-
+processing settings or as postprocess_colors, postprocess_integer_scaling and postprocess_scanlines. UCL's driver
+applies the dead zones of the sticks (input/tuning.h), so Xenia does not do it again.
+
+After TrinityX360 v1.0.10 (https://github.com/grzegorz2047/TrinityX360), its fixes 141, 141b, 208 and 213,
+BSD-3-Clause and MIT. See gpu/picture.h for the numbers.
+
+diff --git a/src/xenia/app/emulator_window.cc b/src/xenia/app/emulator_window.cc
+index 9a06dce8..8144dbc1 100644
+--- a/src/xenia/app/emulator_window.cc
++++ b/src/xenia/app/emulator_window.cc
+@@ -156,6 +156,23 @@ DEFINE_bool(
+     "depends on the 10bpc displaying capabilities of the actual display used.",
+     "Display");
+ 
++// UCL
++DECLARE_int32(draw_resolution_scale_x);
++DECLARE_int32(draw_resolution_scale_y);
++DEFINE_string(postprocess_colors, "none",
++              "Changes the colors of the picture.\n"
++              "Use: [none, deep_black, vibrant, neutral]",
++              "Display");
++DEFINE_string(postprocess_scanlines, "none",
++              "Darkens some rows of the window, as on an old television.\n"
++              "Use: [none, subtle, medium]",
++              "Display");
++DEFINE_bool(postprocess_integer_scaling, false,
++            "Make every pixel of the picture as large as the others, with a "
++            "border around it if need be. Not while "
++            "draw_resolution_scale_x or _y is above 1.",
++            "Display");
++
+ DEFINE_int32(recent_titles_entry_amount, 10,
+              "Allows user to define how many titles is saved in list of "
+              "recently played titles.",
+@@ -646,6 +663,39 @@ void EmulatorWindow::DisplayConfigDialog::OnDraw(ImGuiIO& io) {
+       ImGui::TreePop();
+     }
+ 
++    // UCL
++    if (ImGui::TreeNodeEx("Colors and lines",
++                          ImGuiTreeNodeFlags_Framed |
++                              ImGuiTreeNodeFlags_DefaultOpen)) {
++      static constexpr const char* kColours[] = {"As they are", "Deep black",
++                                                 "Vibrant", "Neutral"};
++      int colours = int(current_presenter_config.GetColours());
++      for (int i = 0; i < int(xe::countof(kColours)); ++i) {
++        if (i) {
++          ImGui::SameLine();
++        }
++        ImGui::RadioButton(kColours[i], &colours, i);
++      }
++      new_presenter_config.SetColours(uint32_t(colours));
++      static constexpr const char* kScanlines[] = {
++          "No scanlines", "Subtle scanlines", "Medium scanlines"};
++      int scanlines = int(current_presenter_config.GetScanlines());
++      for (int i = 0; i < int(xe::countof(kScanlines)); ++i) {
++        if (i) {
++          ImGui::SameLine();
++        }
++        ImGui::RadioButton(kScanlines[i], &scanlines, i);
++      }
++      new_presenter_config.SetScanlines(uint32_t(scanlines));
++      if (cvars::draw_resolution_scale_x == 1 &&
++          cvars::draw_resolution_scale_y == 1) {
++        bool whole_scaling = current_presenter_config.GetWholeScaling();
++        ImGui::Checkbox("Scale by whole numbers only", &whole_scaling);
++        new_presenter_config.SetWholeScaling(whole_scaling);
++      }
++      ImGui::TreePop();
++    }
++
+     presenter->SetGuestOutputPaintConfigFromUIThread(new_presenter_config);
+ 
+     // Override the values in the cvars to save them to the config at exit if
+@@ -672,6 +722,25 @@ void EmulatorWindow::DisplayConfigDialog::OnDraw(ImGuiIO& io) {
+         new_presenter_config.GetDither()) {
+       OVERRIDE_bool(postprocess_dither, new_presenter_config.GetDither());
+     }
++    if (cvars_presenter_config.GetColours() !=
++        new_presenter_config.GetColours()) {
++      OVERRIDE_string(
++          postprocess_colors,
++          std::string(
++              ucl::gpu::kColourNames[new_presenter_config.GetColours()]));
++    }
++    if (cvars_presenter_config.GetScanlines() !=
++        new_presenter_config.GetScanlines()) {
++      OVERRIDE_string(
++          postprocess_scanlines,
++          std::string(
++              ucl::gpu::kScanlineNames[new_presenter_config.GetScanlines()]));
++    }
++    if (cvars_presenter_config.GetWholeScaling() !=
++        new_presenter_config.GetWholeScaling()) {
++      OVERRIDE_bool(postprocess_integer_scaling,
++                    new_presenter_config.GetWholeScaling());
++    }
+   }
+ 
+   ImGui::End();
+@@ -1152,6 +1221,14 @@ EmulatorWindow::GetGuestOutputPaintConfigForCvars() {
+   paint_config.SetFsrSharpnessReduction(
+       float(cvars::postprocess_ffx_fsr_sharpness_reduction));
+   paint_config.SetDither(cvars::postprocess_dither);
++  // UCL
++  paint_config.SetColours(
++      ucl::gpu::IndexOf(ucl::gpu::kColourNames, cvars::postprocess_colors));
++  paint_config.SetScanlines(ucl::gpu::IndexOf(ucl::gpu::kScanlineNames,
++                                              cvars::postprocess_scanlines));
++  paint_config.SetWholeScaling(cvars::postprocess_integer_scaling &&
++                               cvars::draw_resolution_scale_x == 1 &&
++                               cvars::draw_resolution_scale_y == 1);
+   return paint_config;
+ }
+ 
+diff --git a/src/xenia/hid/input_system.cc b/src/xenia/hid/input_system.cc
+index b5224f59..2097e434 100644
+--- a/src/xenia/hid/input_system.cc
++++ b/src/xenia/hid/input_system.cc
+@@ -11,6 +11,7 @@
+ 
+ #include "xenia/hid/input_system.h"
+ 
++#include "ucl_embed.h"  // UCL
+ #include "xenia/base/profiling.h"
+ #include "xenia/hid/hid_flags.h"
+ #include "xenia/hid/input_driver.h"
+@@ -197,6 +198,11 @@ void InputSystem::AdjustDeadzoneLevels(const uint8_t slot,
+     return;
+   }
+ 
++  // UCL: its driver has done it, without the step at the edge.
++  if (ucl::embed::host) {
++    return;
++  }
++
+   // Left stick
+   if (cvars::left_stick_deadzone_percentage > 0.0 &&
+       cvars::left_stick_deadzone_percentage < 1.0) {
+diff --git a/src/xenia/ui/d3d12/d3d12_presenter.cc b/src/xenia/ui/d3d12/d3d12_presenter.cc
+index e44750a4..3818af8e 100644
+--- a/src/xenia/ui/d3d12/d3d12_presenter.cc
++++ b/src/xenia/ui/d3d12/d3d12_presenter.cc
+@@ -44,6 +44,8 @@ namespace shaders {
+ #include "xenia/ui/shaders/bytecode/d3d12_5_1/guest_output_ffx_fsr_easu_ps.h"
+ #include "xenia/ui/shaders/bytecode/d3d12_5_1/guest_output_ffx_fsr_rcas_dither_ps.h"
+ #include "xenia/ui/shaders/bytecode/d3d12_5_1/guest_output_ffx_fsr_rcas_ps.h"
++#include "xenia/ui/shaders/bytecode/d3d12_5_1/guest_output_picture_dither_ps.h"
++#include "xenia/ui/shaders/bytecode/d3d12_5_1/guest_output_picture_ps.h"
+ #include "xenia/ui/shaders/bytecode/d3d12_5_1/guest_output_triangle_strip_rect_vs.h"
+ }  // namespace shaders
+ 
+@@ -863,6 +865,7 @@ Presenter::PaintResult D3D12Presenter::PaintAndPresentImpl(
+           CasResampleConstants cas_resample;
+           FsrEasuConstants fsr_easu;
+           FsrRcasConstants fsr_rcas;
++          PictureConstants picture;
+         } effect_constants;
+         switch (guest_output_paint_root_signature_index) {
+           case kGuestOutputPaintRootSignatureIndexBilinear: {
+@@ -888,6 +891,11 @@ Presenter::PaintResult D3D12Presenter::PaintAndPresentImpl(
+             effect_constants.fsr_rcas.Initialize(guest_output_flow, i,
+                                                  guest_output_paint_config);
+           } break;
++          case kGuestOutputPaintRootSignatureIndexPicture: {
++            effect_constants_size = sizeof(effect_constants.picture);
++            effect_constants.picture.Initialize(guest_output_flow, i,
++                                                guest_output_paint_config);
++          } break;
+           default:
+             break;
+         }
+@@ -1251,6 +1259,23 @@ bool D3D12Presenter::InitializeSurfaceIndependent() {
+           [kGuestOutputPaintRootSignatureIndexBilinear]
+               .ReleaseAndGetAddressOf()) = guest_output_paint_root_signature;
+   }
++  // UCL (needs the sampler).
++  guest_output_paint_root_parameter_effect_constants.Constants.Num32BitValues =
++      sizeof(PictureConstants) / sizeof(uint32_t);
++  {
++    ID3D12RootSignature* guest_output_paint_root_signature =
++        util::CreateRootSignature(provider_,
++                                  guest_output_paint_root_signature_desc);
++    if (!guest_output_paint_root_signature) {
++      XELOGE(
++          "D3D12Presenter: Failed to create the guest output picture "
++          "presentation root signature");
++      return false;
++    }
++    *(guest_output_paint_root_signatures_
++          [kGuestOutputPaintRootSignatureIndexPicture]
++              .ReleaseAndGetAddressOf()) = guest_output_paint_root_signature;
++  }
+   // EASU (needs the sampler).
+   guest_output_paint_root_parameter_effect_constants.Constants.Num32BitValues =
+       sizeof(FsrEasuConstants) / sizeof(uint32_t);
+@@ -1398,6 +1423,18 @@ bool D3D12Presenter::InitializeSurfaceIndependent() {
+         guest_output_paint_pipeline_desc.PS.BytecodeLength =
+             sizeof(shaders::guest_output_ffx_fsr_rcas_dither_ps);
+         break;
++      case GuestOutputPaintEffect::kPicture:
++        guest_output_paint_pipeline_desc.PS.pShaderBytecode =
++            shaders::guest_output_picture_ps;
++        guest_output_paint_pipeline_desc.PS.BytecodeLength =
++            sizeof(shaders::guest_output_picture_ps);
++        break;
++      case GuestOutputPaintEffect::kPictureDither:
++        guest_output_paint_pipeline_desc.PS.pShaderBytecode =
++            shaders::guest_output_picture_dither_ps;
++        guest_output_paint_pipeline_desc.PS.BytecodeLength =
++            sizeof(shaders::guest_output_picture_dither_ps);
++        break;
+       default:
+         // Not supported by this implementation.
+         continue;
+diff --git a/src/xenia/ui/d3d12/d3d12_presenter.h b/src/xenia/ui/d3d12/d3d12_presenter.h
+index 21700361..e5a52809 100644
+--- a/src/xenia/ui/d3d12/d3d12_presenter.h
++++ b/src/xenia/ui/d3d12/d3d12_presenter.h
+@@ -155,6 +155,7 @@ class D3D12Presenter final : public Presenter {
+     kGuestOutputPaintRootSignatureIndexCasResample,
+     kGuestOutputPaintRootSignatureIndexFsrEasu,
+     kGuestOutputPaintRootSignatureIndexFsrRcas,
++    kGuestOutputPaintRootSignatureIndexPicture,  // UCL
+ 
+     kGuestOutputPaintRootSignatureCount,
+   };
+@@ -176,6 +177,9 @@ class D3D12Presenter final : public Presenter {
+       case GuestOutputPaintEffect::kFsrRcas:
+       case GuestOutputPaintEffect::kFsrRcasDither:
+         return kGuestOutputPaintRootSignatureIndexFsrRcas;
++      case GuestOutputPaintEffect::kPicture:
++      case GuestOutputPaintEffect::kPictureDither:
++        return kGuestOutputPaintRootSignatureIndexPicture;
+       default:
+         assert_unhandled_case(effect);
+         return kGuestOutputPaintRootSignatureCount;
+diff --git a/src/xenia/ui/presenter.cc b/src/xenia/ui/presenter.cc
+index eeea6a85..c5a5446c 100644
+--- a/src/xenia/ui/presenter.cc
++++ b/src/xenia/ui/presenter.cc
+@@ -508,6 +508,14 @@ void Presenter::SetGuestOutputPaintConfigFromUIThread(
+     modified = true;
+     request_repaint = true;
+   }
++  // UCL
++  if (guest_output_paint_config_.GetColours() != new_config.GetColours() ||
++      guest_output_paint_config_.GetScanlines() != new_config.GetScanlines() ||
++      guest_output_paint_config_.GetWholeScaling() !=
++          new_config.GetWholeScaling()) {
++    modified = true;
++    request_repaint = true;
++  }
+   if (modified) {
+     {
+       std::unique_lock<std::mutex> config_lock(
+@@ -832,6 +840,23 @@ Presenter::GuestOutputPaintFlow Presenter::GetGuestOutputPaintFlow(
+                                      surface_height_in_paint_connection_);
+   }
+ 
++  // UCL
++  if (config.GetWholeScaling()) {
++    const ucl::gpu::Rectangle whole = ucl::gpu::WholeNumberRectangle(
++        properties.frontbuffer_width, properties.frontbuffer_height,
++        properties.display_aspect_ratio_x, properties.display_aspect_ratio_y,
++        host_rt_width, host_rt_height);
++    if (whole.width) {
++      flow.output_x = whole.x;
++      flow.output_y = whole.y;
++      output_width = whole.width;
++      output_height = whole.height;
++      flow.whole_scaling = true;
++    }
++  }
++  const bool picture =
++      flow.whole_scaling || config.GetColours() || config.GetScanlines();
++
+   // The out-of-bounds checks are needed for correct letterbox calculations.
+   // Though this normally shouldn't happen, but in case of rounding issues with
+   // extreme values.
+@@ -854,8 +879,9 @@ Presenter::GuestOutputPaintFlow Presenter::GetGuestOutputPaintFlow(
+   uint32_t output_width_clamped = std::min(output_width, max_rt_width);
+   uint32_t output_height_clamped = std::min(output_height, max_rt_height);
+ 
+-  if (config.GetEffect() == GuestOutputPaintConfig::Effect::kCas ||
+-      config.GetEffect() == GuestOutputPaintConfig::Effect::kFsr) {
++  if (!flow.whole_scaling &&
++      (config.GetEffect() == GuestOutputPaintConfig::Effect::kCas ||
++       config.GetEffect() == GuestOutputPaintConfig::Effect::kFsr)) {
+     // FidelityFX Super Resolution and Contrast Adaptive Sharpening only work
+     // good for up to 2x2 upscaling due to the way they fetch texels.
+     // CAS is primarily a sharpening filter, not an upscaling one (its upscaling
+@@ -924,7 +950,7 @@ Presenter::GuestOutputPaintFlow Presenter::GetGuestOutputPaintFlow(
+   std::pair<uint32_t, uint32_t>* last_pre_bilinear_effect_size =
+       flow.effect_count ? &flow.effect_output_sizes[flow.effect_count - 1]
+                         : nullptr;
+-  if (!last_pre_bilinear_effect_size ||
++  if (picture || !last_pre_bilinear_effect_size ||
+       last_pre_bilinear_effect_size->first != output_width ||
+       last_pre_bilinear_effect_size->second != output_height) {
+     // If not using FidelityFX, or it has reached its upscaling capabilities,
+@@ -945,7 +971,9 @@ Presenter::GuestOutputPaintFlow Presenter::GetGuestOutputPaintFlow(
+     assert_true(flow.effect_count < flow.effects.size());
+     flow.effect_output_sizes[flow.effect_count] =
+         std::make_pair(output_width, output_height);
+-    flow.effects[flow.effect_count++] = GuestOutputPaintEffect::kBilinear;
++    flow.effects[flow.effect_count++] =
++        picture ? GuestOutputPaintEffect::kPicture
++                : GuestOutputPaintEffect::kBilinear;
+   }
+ 
+   assert_not_zero(flow.effect_count);
+@@ -973,6 +1001,9 @@ Presenter::GuestOutputPaintFlow Presenter::GetGuestOutputPaintFlow(
+       case GuestOutputPaintEffect::kFsrRcas:
+         last_effect = GuestOutputPaintEffect::kFsrRcasDither;
+         break;
++      case GuestOutputPaintEffect::kPicture:
++        last_effect = GuestOutputPaintEffect::kPictureDither;
++        break;
+       default:
+         break;
+     }
+diff --git a/src/xenia/ui/presenter.h b/src/xenia/ui/presenter.h
+index c8ed9467..f227d5b0 100644
+--- a/src/xenia/ui/presenter.h
++++ b/src/xenia/ui/presenter.h
+@@ -27,6 +27,7 @@
+ #include <utility>
+ #include <vector>
+ 
++#include "gpu/picture.h"  // UCL
+ #include "xenia/base/assert.h"
+ #include "xenia/base/byte_order.h"
+ #include "xenia/base/cvar.h"
+@@ -271,6 +272,17 @@ class Presenter {
+     bool GetDither() const { return dither_; }
+     void SetDither(bool new_dither) { dither_ = new_dither; }
+ 
++    // UCL: indices of gpu/picture.h.
++    uint32_t GetColours() const { return colours_; }
++    void SetColours(uint32_t new_colours) { colours_ = new_colours; }
++    uint32_t GetScanlines() const { return scanlines_; }
++    void SetScanlines(uint32_t new_scanlines) { scanlines_ = new_scanlines; }
++    // Whole numbers of pixels of the window for each of the title's.
++    bool GetWholeScaling() const { return whole_scaling_; }
++    void SetWholeScaling(bool new_whole_scaling) {
++      whole_scaling_ = new_whole_scaling;
++    }
++
+    private:
+     // Tools, rather than the emulator itself, must not allow overscan cutoff
+     // and must use the kBilinear effect as the image must be as close to the
+@@ -281,6 +293,9 @@ class Presenter {
+     uint32_t fsr_max_upsampling_passes_ = kFsrMaxUpscalingPassesMax;
+     float fsr_sharpness_reduction_ = kFsrSharpnessReductionDefault;
+     bool dither_ = false;
++    uint32_t colours_ = 0;
++    uint32_t scanlines_ = 0;
++    bool whole_scaling_ = false;
+   };
+ 
+   Presenter(const Presenter& presenter) = delete;
+@@ -405,6 +420,9 @@ class Presenter {
+     kFsrEasu,
+     kFsrRcas,
+     kFsrRcasDither,
++    // UCL: bilinear or whole-number scaling, then colours and scanlines.
++    kPicture,
++    kPictureDither,
+ 
+     kCount,
+   };
+@@ -419,6 +437,8 @@ class Presenter {
+       case GuestOutputPaintEffect::kCasSharpenDither:
+       case GuestOutputPaintEffect::kCasResampleDither:
+       case GuestOutputPaintEffect::kFsrRcasDither:
++      case GuestOutputPaintEffect::kPicture:
++      case GuestOutputPaintEffect::kPictureDither:
+         return false;
+       default:
+         // The result of any other effect can be stretched with bilinear
+@@ -464,6 +484,9 @@ class Presenter {
+     std::array<std::pair<uint32_t, uint32_t>, kMaxGuestOutputPaintEffects>
+         effect_output_sizes;
+ 
++    // UCL: from WholeNumberRectangle, without any other scaling.
++    bool whole_scaling;
++
+     // Offset of the rectangle for final drawing to the host window with
+     // letterboxing.
+     int32_t output_x;
+@@ -515,6 +538,42 @@ class Presenter {
+     }
+   };
+ 
++  // UCL.
++  struct PictureConstants {
++    BilinearConstants output;
++    // Toe end and depth, contrast, vibrance.
++    float colours[4];
++    float inverse_gamma;
++    uint32_t line_period;
++    uint32_t line_dark;
++    float line_strength;
++    // 0 to smooth.
++    float source_size[2];
++
++    void Initialize(const GuestOutputPaintFlow& flow, size_t effect_index,
++                    const GuestOutputPaintConfig& config) {
++      output.Initialize(flow, effect_index);
++      const ucl::gpu::Colours chosen =
++          ucl::gpu::ColoursOf(config.GetColours());
++      colours[0] = chosen.toe_end;
++      colours[1] = chosen.toe_depth;
++      colours[2] = chosen.contrast;
++      colours[3] = chosen.vibrance;
++      inverse_gamma = chosen.inverse_gamma;
++      const ucl::gpu::Scanlines scanlines = ucl::gpu::ScanlinesOf(
++          config.GetScanlines(), flow.effect_output_sizes[effect_index].second,
++          flow.properties.frontbuffer_height, flow.whole_scaling);
++      line_period = scanlines.period;
++      line_dark = scanlines.dark;
++      line_strength = scanlines.strength;
++      source_size[0] =
++          flow.whole_scaling ? float(flow.properties.frontbuffer_width) : 0.0f;
++      source_size[1] =
++          flow.whole_scaling ? float(flow.properties.frontbuffer_height) : 0.0f;
++    }
++  };
++  static_assert(sizeof(PictureConstants) == 56);
++
+   static constexpr float CalculateCasPostSetupSharpness(float sharpness) {
+     // CasSetup const1.x.
+     return -1.0f / (8.0f - 3.0f * sharpness);
+diff --git a/src/xenia/ui/shaders/guest_output_picture.ps.xesl b/src/xenia/ui/shaders/guest_output_picture.ps.xesl
+new file mode 100644
+index 00000000..0354b7d7
+--- /dev/null
++++ b/src/xenia/ui/shaders/guest_output_picture.ps.xesl
+@@ -0,0 +1,2 @@
++// UCL
++#include "guest_output_picture.xesli"
+diff --git a/src/xenia/ui/shaders/guest_output_picture.xesli b/src/xenia/ui/shaders/guest_output_picture.xesli
+new file mode 100644
+index 00000000..fdd8d339
+--- /dev/null
++++ b/src/xenia/ui/shaders/guest_output_picture.xesli
+@@ -0,0 +1,88 @@
++// UCL: the last pass over the picture when the player wants its colours changed,
++// whole-number scaling or scanlines. gpu/picture.h of UCL has where the numbers
++// come from.
++
++#include "xesl.xesli"
++
++#if XE_GUEST_OUTPUT_DITHER
++  #include "dither_8bpc.xesli"
++#endif  // XE_GUEST_OUTPUT_DITHER
++
++push_const_begin_xe(b0, space0)
++  // 16 used by the vertex shader (GLSL push constant offsets are across
++  // stages).
++  block_offset_member_xe(16, c0.x, int2_xe, xe_picture_output_offset)
++  block_offset_member_xe(24, c0.z, float2_xe, xe_picture_output_size_inv)
++  // Where shadows end, how much deeper they get, contrast, vibrance.
++  block_offset_member_xe(32, c1.x, float4_xe, xe_picture_colours)
++  block_offset_member_xe(48, c2.x, float, xe_picture_inverse_gamma)
++  // Of each this many rows, those from the next number on are darker.
++  block_offset_member_xe(52, c2.y, uint, xe_picture_line_period)
++  block_offset_member_xe(56, c2.z, uint, xe_picture_line_dark)
++  block_offset_member_xe(60, c2.w, float, xe_picture_line_strength)
++  // The size of the source, to take its pixels as they are. 0 to smooth them.
++  block_offset_member_xe(64, c3.x, float2_xe, xe_picture_source_size)
++push_const_end_xe
++
++entry_outputs_begin_xe
++  entry_out_target_xe(float4_xe, xe_picture_color, 0)
++entry_outputs_end_stage_inputs_begin_xe
++entry_stage_inputs_end_bindings_begin_pixel_xe
++  push_const_binding_xe(buffer(0))
++  entry_binding_next_xe
++  texture_xe(texture_2d_xe, xe_picture_source, set=0, binding=0, t0, space0,
++             texture(0))
++  entry_binding_next_xe
++  sampler_state_xe(xe_picture_sampler, set=0, binding=1, s0, space0,
++                   sampler(0))
++entry_bindings_end_inputs_begin_xe
++  entry_in_pixel_coord_xe
++entry_inputs_end_code_begin_xe
++{
++  uint2_xe pixel_coord = uint2_xe(int2_xe(in_pixel_coord_xe.xy) -
++                                  push_const_xe(xe_picture_output_offset));
++  float2_xe at = (float2_xe(pixel_coord) + 0.5f) *
++                 push_const_xe(xe_picture_output_size_inv);
++  if (push_const_xe(xe_picture_source_size).x > 0.0f) {
++    // The middle of the source's pixel.
++    at = (floor(at * push_const_xe(xe_picture_source_size)) + 0.5f) /
++         push_const_xe(xe_picture_source_size);
++  }
++  float3_xe color = saturate_xe(
++      sample_sep_lod_2d_xe(xe_picture_source, xe_picture_sampler, at, 0.0f)
++          .rgb);
++
++  float toe_end = push_const_xe(xe_picture_colours).x;
++  float toe_depth = push_const_xe(xe_picture_colours).y;
++  if (toe_end > 0.0f) {
++    // Joins the levels above without a kink.
++    float3_xe u = min(color / toe_end, float3_xe(1.0f, 1.0f, 1.0f));
++    float3_xe toe = toe_end * u *
++                    ((1.0f - toe_depth) +
++                     u * (2.0f * toe_depth - toe_depth * u));
++    color = toe + max(color - toe_end, float3_xe(0.0f, 0.0f, 0.0f));
++  }
++  color += push_const_xe(xe_picture_colours).z *
++           (color * color * (3.0f - 2.0f * color) - color);
++  if (push_const_xe(xe_picture_inverse_gamma) != 1.0f) {
++    float inverse_gamma = push_const_xe(xe_picture_inverse_gamma);
++    color = pow(max(color, float3_xe(0.0f, 0.0f, 0.0f)),
++                float3_xe(inverse_gamma, inverse_gamma, inverse_gamma));
++  }
++  float most = max(color.r, max(color.g, color.b));
++  float least = min(color.r, min(color.g, color.b));
++  float luma = dot(color, float3_xe(0.2126f, 0.7152f, 0.0722f));
++  color = saturate_xe(
++      luma + (color - luma) * (1.0f + push_const_xe(xe_picture_colours).w *
++                                          (1.0f - (most - least))));
++
++  if (pixel_coord.y % push_const_xe(xe_picture_line_period) >=
++      push_const_xe(xe_picture_line_dark)) {
++    color *= 1.0f - push_const_xe(xe_picture_line_strength);
++  }
++  #if XE_GUEST_OUTPUT_DITHER
++    color = saturate_xe(color + XeDitherOffset8bpc(pixel_coord));
++  #endif  // XE_GUEST_OUTPUT_DITHER
++  out_xe(xe_picture_color) = float4_xe(color, 1.0f);
++}
++entry_code_end_xe
+diff --git a/src/xenia/ui/shaders/guest_output_picture_dither.ps.xesl b/src/xenia/ui/shaders/guest_output_picture_dither.ps.xesl
+new file mode 100644
+index 00000000..e9ec7205
+--- /dev/null
++++ b/src/xenia/ui/shaders/guest_output_picture_dither.ps.xesl
+@@ -0,0 +1,3 @@
++// UCL
++#define XE_GUEST_OUTPUT_DITHER 1
++#include "guest_output_picture.xesli"
+diff --git a/src/xenia/ui/vulkan/vulkan_presenter.cc b/src/xenia/ui/vulkan/vulkan_presenter.cc
+index 8127bef3..3c310764 100644
+--- a/src/xenia/ui/vulkan/vulkan_presenter.cc
++++ b/src/xenia/ui/vulkan/vulkan_presenter.cc
+@@ -69,6 +69,8 @@ namespace shaders {
+ #include "xenia/ui/shaders/bytecode/vulkan_spirv/guest_output_ffx_fsr_easu_ps.h"
+ #include "xenia/ui/shaders/bytecode/vulkan_spirv/guest_output_ffx_fsr_rcas_dither_ps.h"
+ #include "xenia/ui/shaders/bytecode/vulkan_spirv/guest_output_ffx_fsr_rcas_ps.h"
++#include "xenia/ui/shaders/bytecode/vulkan_spirv/guest_output_picture_dither_ps.h"
++#include "xenia/ui/shaders/bytecode/vulkan_spirv/guest_output_picture_ps.h"
+ #include "xenia/ui/shaders/bytecode/vulkan_spirv/guest_output_triangle_strip_rect_vs.h"
+ }  // namespace shaders
+ 
+@@ -1904,6 +1906,7 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(
+             CasResampleConstants cas_resample;
+             FsrEasuConstants fsr_easu;
+             FsrRcasConstants fsr_rcas;
++            PictureConstants picture;
+           } effect_constants;
+           switch (guest_output_paint_pipeline_layout_index) {
+             case kGuestOutputPaintPipelineLayoutIndexBilinear: {
+@@ -1929,6 +1932,11 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(
+               effect_constants.fsr_rcas.Initialize(guest_output_flow, i,
+                                                    guest_output_paint_config);
+             } break;
++            case kGuestOutputPaintPipelineLayoutIndexPicture: {
++              effect_constants_size = sizeof(effect_constants.picture);
++              effect_constants.picture.Initialize(guest_output_flow, i,
++                                                  guest_output_paint_config);
++            } break;
+             default:
+               break;
+           }
+@@ -2276,6 +2284,10 @@ bool VulkanPresenter::InitializeSurfaceIndependent() {
+         guest_output_paint_push_constant_range_ffx.size =
+             sizeof(FsrRcasConstants);
+         break;
++      case kGuestOutputPaintPipelineLayoutIndexPicture:
++        guest_output_paint_push_constant_range_ffx.size =
++            sizeof(PictureConstants);
++        break;
+       default:
+         assert_unhandled_case(GuestOutputPaintPipelineLayoutIndex(i));
+         continue;
+@@ -2364,6 +2376,17 @@ bool VulkanPresenter::InitializeSurfaceIndependent() {
+         shader_module_create_info.pCode =
+             shaders::guest_output_ffx_fsr_rcas_dither_ps;
+         break;
++      case GuestOutputPaintEffect::kPicture:
++        shader_module_create_info.codeSize =
++            sizeof(shaders::guest_output_picture_ps);
++        shader_module_create_info.pCode = shaders::guest_output_picture_ps;
++        break;
++      case GuestOutputPaintEffect::kPictureDither:
++        shader_module_create_info.codeSize =
++            sizeof(shaders::guest_output_picture_dither_ps);
++        shader_module_create_info.pCode =
++            shaders::guest_output_picture_dither_ps;
++        break;
+       default:
+         // Not supported by this implementation.
+         continue;
+diff --git a/src/xenia/ui/vulkan/vulkan_presenter.h b/src/xenia/ui/vulkan/vulkan_presenter.h
+index 4d623303..61035b98 100644
+--- a/src/xenia/ui/vulkan/vulkan_presenter.h
++++ b/src/xenia/ui/vulkan/vulkan_presenter.h
+@@ -252,6 +252,7 @@ class VulkanPresenter final : public Presenter {
+     kGuestOutputPaintPipelineLayoutIndexCasResample,
+     kGuestOutputPaintPipelineLayoutIndexFsrEasu,
+     kGuestOutputPaintPipelineLayoutIndexFsrRcas,
++    kGuestOutputPaintPipelineLayoutIndexPicture,  // UCL
+ 
+     kGuestOutputPaintPipelineLayoutCount,
+   };
+@@ -273,6 +274,9 @@ class VulkanPresenter final : public Presenter {
+       case GuestOutputPaintEffect::kFsrRcas:
+       case GuestOutputPaintEffect::kFsrRcasDither:
+         return kGuestOutputPaintPipelineLayoutIndexFsrRcas;
++      case GuestOutputPaintEffect::kPicture:
++      case GuestOutputPaintEffect::kPictureDither:
++        return kGuestOutputPaintPipelineLayoutIndexPicture;
+       default:
+         assert_unhandled_case(effect);
+         return kGuestOutputPaintPipelineLayoutCount;
