@@ -451,9 +451,9 @@ mod tests {
         Some((dev, tex.unwrap()))
     }
 
-    /// A texture whose one tile can be unmapped: `UpdateTileMappings` takes reserved resources only,
-    /// a committed one loses the device (which every test of the process shares).
-    fn one_tile_tex() -> Option<(ID3D12Device, ID3D12Resource)> {
+    /// A texture whose tiles can be unmapped, and how many it has (the adapter says):
+    /// `UpdateTileMappings` takes reserved resources only.
+    fn reserved_tex() -> Option<(ID3D12Device, ID3D12Resource, u32)> {
         let (dev, tex) = test_tex()?;
         let desc = D3D12_RESOURCE_DESC { Layout: D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE, ..unsafe { tex.GetDesc() } };
         let mut reserved: Option<ID3D12Resource> = None;
@@ -461,8 +461,8 @@ mod tests {
         let reserved = reserved.unwrap();
         let mut tiles = 0;
         unsafe { dev.GetResourceTiling(&reserved, Some(&mut tiles), None, None, None, 0, std::ptr::null_mut()) };
-        assert_eq!(tiles, 1);
-        Some((dev, reserved))
+        assert!(tiles > 0);
+        Some((dev, reserved, tiles))
     }
 
     #[test]
@@ -555,7 +555,7 @@ mod tests {
 
     #[test]
     fn case_a_b_held_unmap_stays_held_in_pages_until_pin_and_fence_clear() {
-        let Some((dev, tex)) = one_tile_tex() else {
+        let Some((dev, tex, tiles)) = reserved_tex() else {
             crate::gpu::recomp::runner::skip_test("no GPU with reserved textures for held_unmap integration test");
             return;
         };
@@ -574,7 +574,7 @@ mod tests {
         let push_held = |pages: &mut Pages| {
             pages.held_unmaps.push(HeldUnmap {
                 res: tex.clone(),
-                total: 1,
+                total: tiles,
                 used: Vec::new(),
                 used_extra: Vec::new(),
                 level_tiles: Vec::new(),
