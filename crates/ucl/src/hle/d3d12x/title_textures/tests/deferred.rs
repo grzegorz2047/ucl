@@ -1,5 +1,15 @@
 use super::*;
 
+/// Publishes the downloads tied to `fence` up to `value`. The thread that follows the fences may
+/// have hold of this one for a moment (its value is out already): then it is asked again.
+fn publish_through(fence: &ID3D12Fence, value: u64) {
+    let start = std::time::Instant::now();
+    while !complete_fence_downloads(fence.as_raw() as usize, value) {
+        assert!(start.elapsed() < std::time::Duration::from_secs(10), "the value is out once the bytes are");
+        std::thread::yield_now();
+    }
+}
+
 #[test]
 fn committed_histogram_classifies_size_buckets_and_reasons() {
     let mut h = CommittedHistogram::default();
@@ -1303,7 +1313,7 @@ fn gpu_default_list_fence_download_deferred_1x1_small_tex() {
         own_work(|| {
             texture::wait(dev, &queue).unwrap();
         });
-        assert!(complete_fence_downloads(fence.as_raw() as usize, 1));
+        publish_through(&fence, 1);
         let mut got = [0u8; 8];
         std::ptr::copy_nonoverlapping(mem as *const u8, got.as_mut_ptr(), 8);
         assert_eq!(got, PAT, "fence_downloads must deliver exact GPU-written PAT into title memory");
@@ -2040,7 +2050,7 @@ fn gpu_partial_copy_into_deferred_reserved_preserves_title_bytes_outside_box() {
         own_work(|| {
             texture::wait(dev, &queue).unwrap();
         });
-        assert!(complete_fence_downloads(fence.as_raw() as usize, 1));
+        publish_through(&fence, 1);
 
         let got = std::slice::from_raw_parts(mem_dst as *const u8, tex_bytes);
         let aa_count = got.iter().filter(|&&b| b == 0xAA).count();
