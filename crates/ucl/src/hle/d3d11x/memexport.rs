@@ -999,7 +999,10 @@ fn settle_or_drop_for_overwrite(buf_filter: Option<*mut c_void>) {
 
 /// Call it when anything but an export has written a host buffer.
 #[inline]
-pub(super) fn overwritten(pc_buf: *mut c_void) { end_results(pc_buf); }
+pub(super) fn overwritten(pc_buf: *mut c_void) {
+    super::placement_uavs::overwritten(pc_buf);
+    end_results(pc_buf);
+}
 
 /// As `overwritten`. For each view with this buffer it returns what `OVERWRITTEN` was before.
 fn end_results(pc_buf: *mut c_void) -> [Option<u64>; 2] {
@@ -1028,7 +1031,7 @@ fn views_matter() -> bool {
 
 pub(super) unsafe fn overwritten_view(pc_view: *mut c_void) {
     if pc_view.is_null() || !views_matter() { return; }
-    overwritten(resource_of(pc_view).as_ptr());
+    end_results(resource_of(pc_view).as_ptr());
 }
 
 unsafe fn resource_of(pc_view: *mut c_void) -> RetainedPc {
@@ -1092,7 +1095,10 @@ pub(super) unsafe fn before_recorded(this: *mut c_void, inner: *mut c_void, cmd:
         | RecCmd::DrawIndexedInstanced { .. } | RecCmd::DrawAuto | RecCmd::DrawInstancedIndirect { .. }
         | RecCmd::DrawIndexedInstancedIndirect { .. } => before_other_writes(inner, !0),
         RecCmd::Dispatch { .. } | RecCmd::DispatchIndirect { .. } => dispatched(inner),
-        RecCmd::ClearUavUint { uav, .. } | RecCmd::ClearUavFloat { uav, .. } => overwritten_view(uav.as_ptr()),
+        RecCmd::ClearUavUint { uav, .. } | RecCmd::ClearUavFloat { uav, .. } => {
+            overwritten_view(uav.as_ptr());
+            super::placement_uavs::overwritten_view(uav.as_ptr());
+        }
         _ => {}
     }
 }
