@@ -1736,7 +1736,7 @@ fn present_srv_rewrite_prunes_already_completed_armed_wait_and_rewrites_texture(
     unsafe { fence.Signal(1) }.unwrap();
     let pruned_before = super::super::super::list_x::stale_armed_waits_pruned();
     super::super::super::list_x::arm_test_gpu_wait(test_va, fence, 1);
-    assert!(super::super::super::list_x::has_armed_gpu_waits());
+    assert!(super::super::super::list_x::test_gpu_wait_armed(test_va));
 
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -1790,7 +1790,7 @@ fn present_srv_rewrite_prunes_already_completed_armed_wait_and_rewrites_texture(
             u64::from(targets.contains_key(&fake_res))
         })
     };
-    let still_armed = super::super::super::list_x::has_armed_gpu_waits();
+    let still_armed = super::super::super::list_x::test_gpu_wait_armed(test_va);
     let pruned_after = super::super::super::list_x::stale_armed_waits_pruned();
     let queued = PENDING_DEFERRED_REWRITES
         .lock()
