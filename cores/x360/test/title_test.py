@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Runs the title of title.s in UCL with ucl_x360.dll and checks what it says.
+"""Runs the titles of title.s in UCL with ucl_x360.dll and checks what they say.
 
-    python3 title_test.py <ucl.exe> <folder with its default.xex> [<folder for the data, new>]
+    python3 title_test.py <ucl.exe> <folder that --make wrote> [<folder for the data, new>]
 
 The core is the one in UCL_CORES_DIR. UCL_TEST_WARP=1 draws without a GPU.
-On Linux, `--make` in place of ucl.exe only builds default.xex in the folder (needs
+On Linux, `--make` in place of ucl.exe only builds them in the folder (needs
 binutils-powerpc-linux-gnu).
 """
 
@@ -15,13 +15,14 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-LINES = 10  # that the title says
+# The folder, title ID, lines that it says and symbols of each.
+TITLES = [("plain", "55434C02", 10, []), ("user", "55434C03", 11, ["--defsym", "USER_MODE=1"])]
 
 
-def make(folder):
+def make(folder, symbols):
     folder.mkdir(parents=True, exist_ok=True)
     thing = folder / "title.o"
-    subprocess.run(["powerpc-linux-gnu-as", HERE / "title.s", "-o", thing], check=True)
+    subprocess.run(["powerpc-linux-gnu-as", *symbols, HERE / "title.s", "-o", thing], check=True)
     link = ["powerpc-linux-gnu-ld", "-e", "0", "-Ttext", "0x81FF0000", "--oformat", "binary"]
     subprocess.run([*link, thing, "-o", folder / "default.xex"], check=True)
     thing.unlink()
@@ -29,11 +30,18 @@ def make(folder):
 
 def main():
     if sys.argv[1] == "--make":
-        make(Path(sys.argv[2]))
+        for name, _, _, symbols in TITLES:
+            make(Path(sys.argv[2]) / name, symbols)
         return 0
-    ucl, title = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve() / "default.xex"
     data = Path(sys.argv[3] if len(sys.argv) > 3 else "x360-title-test").resolve()
-    own = data / "X360-55434C02"
+    bad = [run(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve() / name, data, title_id, lines)
+           for name, title_id, lines, _ in TITLES]
+    return int(any(bad))
+
+
+def run(ucl, folder, data, title_id, lines):
+    title = folder / "default.xex"
+    own = data / f"X360-{title_id}"
     own.mkdir(parents=True)
     if os.environ.get("UCL_TEST_WARP"):
         (own / "xenia-canary.config.toml").write_text("[D3D12]\nd3d12_adapter = -2\n")
@@ -50,8 +58,8 @@ def main():
         path = own / "logs" / f"{name}.log"
         logs[name] = path.read_text(encoding="utf-8", errors="replace") if path.exists() else ""
     said = re.findall(r"\(DbgPrint\) title: (.*)", logs["xenia"])
-    if len(said) != LINES:
-        wrong.append(f"it said {len(said)} lines, not {LINES}")
+    if len(said) != lines:
+        wrong.append(f"it said {len(said)} lines, not {lines}")
     for line in said:
         for got, want in re.findall(r"(\w+)(?: bytes)? \((\w+)\)", line):
             if got != want:
@@ -67,9 +75,9 @@ def main():
         print(logs["ucl"])
         print(logs["xenia"][-40000:])
         print("\n".join("WRONG: " + line for line in wrong))
-        return 1
-    print("all as it should be")
-    return 0
+        return True
+    print(f"{title_id}: all as it should be")
+    return False
 
 
 if __name__ == "__main__":

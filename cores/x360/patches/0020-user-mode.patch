@@ -1,0 +1,2555 @@
+Kernel, processor: user mode and code written at run time, for XNA titles
+
+The .NET runtime of XNA titles compiles their code while they run and runs it in user mode, an address
+space of its own that calls back into the kernel's side. Xenia had none of KeCreateUserMode,
+KeEnterUserMode, KeLeaveUserMode, KeSweepIcacheRange, RtlCaptureContext and XexPcToFileHeader, and
+translated only code of modules.
+
+A thread runs its user mode code on fibers (base/threading_fiber_win.cc), so that each side keeps its
+host stack. Only a title that imports KeCreateUserMode gets any of this; its calls through pointers are
+a little slower, and it needs 512 MiB more.
+
+After TrinityX360 v1.0.10 (https://github.com/grzegorz2047/TrinityX360), its fixes 191, 219 and 222, which
+are after Xenia Edge (https://github.com/has207/xenia-edge) and XeniOS (https://github.com/xenios-jp/XeniOS),
+all BSD-3-Clause. The fibers are new.
+
+diff --git a/src/xenia/base/threading.h b/src/xenia/base/threading.h
+index ea53d6f..5ca433c 100644
+--- a/src/xenia/base/threading.h
++++ b/src/xenia/base/threading.h
+@@ -510,6 +510,45 @@ class Thread : public WaitHandle {
+   std::string name_;
+ };
+ 
++// Cooperative user-space execution context used by Xbox 360 kernel user mode
++// (KeEnterUserMode / KeLeaveUserMode / user-mode sc traps).
++class Fiber {
++ public:
++  struct CreationParameters {
++    size_t stack_size = 0;
++  };
++
++  virtual ~Fiber() = default;
++
++  // Adopts the calling thread's current stack as a fiber so other fibers can
++  // switch back to it.
++  static std::unique_ptr<Fiber> CreateFromThread();
++
++  // Creates a fiber with its own host stack that starts in |start_routine|.
++  static std::unique_ptr<Fiber> Create(CreationParameters params,
++                                       std::function<void()> start_routine);
++
++  // Fiber currently executing on the calling host thread, or nullptr.
++  static Fiber* GetCurrentFiber();
++
++  // Suspends the calling fiber and resumes |this|.
++  virtual void SwitchTo() = 0;
++
++  // Marks the fiber terminated. Switching to a terminated fiber is undefined.
++  virtual void SetTerminated() = 0;
++
++  // Runs the start routine again from the top of the same stack, abandoning
++  // any suspended frames on it without unwinding them. Not valid on the
++  // current fiber or one adopted by CreateFromThread.
++  virtual void Restart() = 0;
++
++  virtual void set_name(std::string name) { name_ = std::move(name); }
++  const std::string& name() const { return name_; }
++
++ protected:
++  std::string name_;
++};
++
+ }  // namespace threading
+ }  // namespace xe
+ 
+diff --git a/src/xenia/base/threading_fiber_win.cc b/src/xenia/base/threading_fiber_win.cc
+new file mode 100644
+index 0000000..79b762e
+--- /dev/null
++++ b/src/xenia/base/threading_fiber_win.cc
+@@ -0,0 +1,113 @@
++// UCL: fibers of Windows for guest threads that run user mode code (see
++// kernel/xboxkrnl/xboxkrnl_usermode.cc).
++
++#include "xenia/base/threading.h"
++
++#include <functional>
++#include <memory>
++#include <utility>
++
++#include "xenia/base/assert.h"
++#include "xenia/base/logging.h"
++#include "xenia/base/platform_win.h"
++
++namespace xe {
++namespace threading {
++namespace {
++
++class Win32Fiber final : public Fiber {
++ public:
++  static Win32Fiber* current() { return current_; }
++
++  // The calling thread's own stack.
++  Win32Fiber() {
++    handle_ = IsThreadAFiber()
++                  ? GetCurrentFiber()
++                  : ConvertThreadToFiberEx(nullptr, FIBER_FLAG_FLOAT_SWITCH);
++    if (!handle_) {
++      xe::FatalError("ConvertThreadToFiberEx failed");
++    }
++    current_ = this;
++  }
++
++  Win32Fiber(size_t stack_size, std::function<void()> start_routine)
++      : start_routine_(std::move(start_routine)), owned_(true) {
++    handle_ = CreateFiberEx(kStackCommit, stack_size, FIBER_FLAG_FLOAT_SWITCH,
++                            &Win32Fiber::Main, this);
++    if (!handle_) {
++      xe::FatalError("CreateFiberEx failed");
++    }
++  }
++
++  ~Win32Fiber() override {
++    // The other ones end with their thread.
++    if (owned_) {
++      assert_true(current_ != this);
++      DeleteFiber(handle_);
++    }
++  }
++
++  void SwitchTo() override {
++    Win32Fiber* const from = current_;
++    assert_not_null(from);
++    if (from == this) {
++      return;
++    }
++    current_ = this;
++    SwitchToFiber(handle_);
++    // Something has switched back to `from`.
++    if (from->restart_) {
++      from->restart_ = false;
++      RtlRestoreContext(&from->start_, nullptr);
++    }
++  }
++
++  void SetTerminated() override {}
++
++  void Restart() override {
++    assert_true(owned_ && current_ != this);
++    // Another fiber would do too, but this happens at every trap.
++    restart_ = started_;
++  }
++
++ private:
++  static constexpr size_t kStackCommit = 64 * 1024;
++
++  static void CALLBACK Main(void* parameter) {
++    Win32Fiber* volatile self = static_cast<Win32Fiber*>(parameter);
++    // Restart continues here. Nothing below this frame is needed then.
++    RtlCaptureContext(&self->start_);
++    self->started_ = true;
++    self->start_routine_();
++    xe::FatalError("A fiber returned");
++  }
++
++  static thread_local Win32Fiber* current_;
++
++  // At the top of the stack.
++  CONTEXT start_ = {};
++  void* handle_ = nullptr;
++  std::function<void()> start_routine_;
++  bool owned_ = false;
++  bool started_ = false;
++  bool restart_ = false;
++};
++
++thread_local Win32Fiber* Win32Fiber::current_ = nullptr;
++
++}  // namespace
++
++std::unique_ptr<Fiber> Fiber::CreateFromThread() {
++  return std::make_unique<Win32Fiber>();
++}
++
++std::unique_ptr<Fiber> Fiber::Create(CreationParameters params,
++                                     std::function<void()> start_routine) {
++  return std::make_unique<Win32Fiber>(params.stack_size,
++                                      std::move(start_routine));
++}
++
++Fiber* Fiber::GetCurrentFiber() { return Win32Fiber::current(); }
++
++}  // namespace threading
++}  // namespace xe
+diff --git a/src/xenia/cpu/backend/backend.h b/src/xenia/cpu/backend/backend.h
+index 2143d9f..5890e5b 100644
+--- a/src/xenia/cpu/backend/backend.h
++++ b/src/xenia/cpu/backend/backend.h
+@@ -95,6 +95,22 @@ class Backend {
+   * */
+   virtual void PrepareForReentry(void* ctx) {}
+ 
++  // Drops what every guest thread cached about where code in [start, end] was
++  // compiled to, for a guest that has since written other code there.
++  virtual void InvalidateDynamicCalls(uint32_t start, uint32_t end) {}
++
++  // Called before any code that no module has can run.
++  virtual void PrepareForDynamicCode() {}
++
++  // Extra stackpoint records for a guest thread that runs on more than one
++  // host stack, or null from a backend that keeps none. Swapping exchanges the
++  // records in the context with the ones in the state, so swaps have to be
++  // undone in reverse before returning to guest code the other set recorded,
++  // and a state has to be swapped out before it is destroyed.
++  virtual void* CreateStackpointState() { return nullptr; }
++  virtual void DestroyStackpointState(void* state) {}
++  virtual void SwapStackpointState(void* ctx, void* state) {}
++
+   // returns true if populated st
+   virtual bool PopulatePseudoStacktrace(GuestPseudoStackTrace* st) {
+     return false;
+diff --git a/src/xenia/cpu/backend/code_cache_base.h b/src/xenia/cpu/backend/code_cache_base.h
+index 5353982..719ab3f 100644
+--- a/src/xenia/cpu/backend/code_cache_base.h
++++ b/src/xenia/cpu/backend/code_cache_base.h
+@@ -118,12 +118,25 @@ class CodeCacheBase : public CodeCache {
+                                        generated_code_offset_);
+   }
+ 
++  // UCL: the guest addresses that have a slot in the indirection table. Code
++  // that no module has (Processor::EnableDynamicCode) can be elsewhere.
++  static constexpr uint32_t indirection_guest_base() {
++    return uint32_t(kIndirectionTableBase);
++  }
++  static constexpr uint32_t indirection_slot_span() {
++    return uint32_t(kIndirectionTableSize) - 3;
++  }
++  static constexpr bool HasIndirectionSlot(uint32_t guest_address) {
++    return uint32_t(guest_address - indirection_guest_base()) <
++           indirection_slot_span();
++  }
++
+   void set_indirection_default(uint32_t default_value) {
+     indirection_default_value_ = default_value;
+   }
+ 
+   void AddIndirection(uint32_t guest_address, uint32_t host_address) {
+-    if (!indirection_table_base_) {
++    if (!indirection_table_base_ || !HasIndirectionSlot(guest_address)) {
+       return;
+     }
+     uint32_t* indirection_slot = reinterpret_cast<uint32_t*>(
+@@ -131,6 +144,51 @@ class CodeCacheBase : public CodeCache {
+     *indirection_slot = host_address;
+   }
+ 
++  // UCL: gives every slot that has no memory yet the default entry, as code
++  // that no module has can be, or call, anywhere.
++  bool CommitAllIndirectionSlots() {
++    if (!indirection_table_base_) {
++      return true;
++    }
++
++    auto global_lock = global_critical_region_.Acquire();
++    const uint32_t end = indirection_guest_base() + indirection_slot_span();
++    uint8_t* const table = indirection_table_base_;
++    bool all = true;
++
++    for (uint32_t offset = 0; offset < indirection_slot_span();) {
++      size_t length = indirection_slot_span() - offset;
++      xe::memory::PageAccess access;
++
++      if (!xe::memory::QueryProtect(table + offset, length, access)) {
++        return false;
++      }
++
++      length = std::min(length, size_t(indirection_slot_span() - offset));
++
++      if (access == xe::memory::PageAccess::kNoAccess) {
++        const uint32_t low = indirection_guest_base() + offset;
++        const uint32_t high = uint32_t(low + length);
++
++        if (xe::memory::AllocFixed(table + offset, length,
++                                   xe::memory::AllocationType::kCommit,
++                                   xe::memory::PageAccess::kReadWrite)) {
++          std::fill_n(reinterpret_cast<uint32_t*>(table + offset),
++                      (length + 3) / 4, indirection_default_value_);
++          if (guest_code_start_marked_) {
++            guest_executable_ranges_.emplace_back(low, std::min(high, end));
++          }
++        } else {
++          all = false;
++        }
++      }
++
++      offset += uint32_t(length);
++    }
++
++    return all;
++  }
++
+   void CommitExecutableRange(uint32_t guest_low, uint32_t guest_high) {
+     if (!indirection_table_base_) {
+       return;
+diff --git a/src/xenia/cpu/backend/x64/x64_backend.cc b/src/xenia/cpu/backend/x64/x64_backend.cc
+index bb2d0c8..7bf9439 100644
+--- a/src/xenia/cpu/backend/x64/x64_backend.cc
++++ b/src/xenia/cpu/backend/x64/x64_backend.cc
+@@ -9,9 +9,11 @@
+ 
+ #include "xenia/cpu/backend/x64/x64_backend.h"
+ 
++#include <algorithm>
+ #include <array>
+ #include <atomic>
+ #include <cstddef>
++#include <utility>
+ 
+ #include "third_party/capstone/include/capstone/capstone.h"
+ #include "third_party/capstone/include/capstone/x86.h"
+@@ -437,6 +439,12 @@ void X64Backend::CommitExecutableRange(uint32_t guest_low,
+   code_cache_->CommitExecutableRange(guest_low, guest_high);
+ }
+ 
++void X64Backend::PrepareForDynamicCode() {
++  if (!code_cache_->CommitAllIndirectionSlots()) {
++    XELOGE("Not enough memory for calls of code outside the modules");
++  }
++}
++
+ std::unique_ptr<Assembler> X64Backend::CreateAssembler() {
+   return std::make_unique<X64Assembler>(this);
+ }
+@@ -1044,6 +1052,20 @@ ResolveFunctionThunk X64HelperEmitter::EmitResolveFunctionThunk() {
+ void* X64HelperEmitter::EmitGuestAndHostSynchronizeStackHelper() {
+   _code_offsets code_offsets = {};
+   code_offsets.prolog = getSize();
++  Xbyak::Label no_unwind;
++  // ResolveDynamicReturn recorded the frame to continue in.
++  mov(rax, GetBackendCtxPtr(offsetof(X64BackendContext, unwind_host_stack)));
++  test(rax, rax);
++  jz(no_unwind, T_NEAR);
++  mov(ecx,
++      GetBackendCtxPtr(offsetof(X64BackendContext, unwind_stackpoint_depth)));
++  mov(GetBackendCtxPtr(offsetof(X64BackendContext, current_stackpoint_depth)),
++      ecx);
++  xor_(ecx, ecx);
++  mov(GetBackendCtxPtr(offsetof(X64BackendContext, unwind_host_stack)), rcx);
++  mov(rsp, rax);
++  jmp(r8);
++  L(no_unwind);
+   Xbyak::Label no_longjmp;
+   btr(GetBackendFlagsPtr(), kX64BackendLongjmpPendingBit);
+   jnc(no_longjmp, T_NEAR);
+@@ -1856,22 +1878,27 @@ void X64HelperEmitter::EmitLoadNonvolatileRegs() {
+   vmovups(xmm15, qword[rsp + offsetof(StackLayout::Thunk, xmm[9])]);
+ #endif
+ }
++X64BackendStackpoint* X64Backend::AllocStackpoints() {
++  return cvars::enable_host_guest_stack_synchronization
++             ? new X64BackendStackpoint[cvars::max_stackpoints]
++             : nullptr;
++}
++
+ void X64Backend::InitializeBackendContext(void* ctx) {
+   X64BackendContext* bctx = BackendContextForGuestContext(ctx);
+   bctx->mxcsr_fpu =
+       DEFAULT_FPU_MXCSR;  // idk if this is right, check on rgh what the
+                           // rounding on ppc is at startup
+ 
+-  /*
+-          todo: stackpoint arrays should be pooled virtual memory at the very
+-     least there may be some fancy virtual address tricks we can do here
+-
+-  */
+-
+-  bctx->stackpoints = cvars::enable_host_guest_stack_synchronization
+-                          ? new X64BackendStackpoint[cvars::max_stackpoints]
+-                          : nullptr;
++  bctx->stackpoints = AllocStackpoints();
+   bctx->current_stackpoint_depth = 0;
++  bctx->dynamic_call_cache = nullptr;
++  bctx->unwind_host_stack = 0;
++  bctx->unwind_stackpoint_depth = 0;
++  {
++    auto global_lock = global_critical_region_.Acquire();
++    backend_contexts_.push_back(ctx);
++  }
+   bctx->mxcsr_vmx = DEFAULT_VMX_MXCSR;
+   bctx->flags = (1U << kX64BackendNJMOn);  // NJM on by default
+   // https://media.discordapp.net/attachments/440280035056943104/1000765256643125308/unknown.png
+@@ -1886,12 +1913,72 @@ void X64Backend::DeinitializeBackendContext(void* ctx) {
+     delete[] bctx->stackpoints;
+     bctx->stackpoints = nullptr;
+   }
++  auto global_lock = global_critical_region_.Acquire();
++  backend_contexts_.erase(
++      std::remove(backend_contexts_.begin(), backend_contexts_.end(), ctx),
++      backend_contexts_.end());
++  // InvalidateDynamicCalls walks a registered context's cache under the lock.
++  delete[] bctx->dynamic_call_cache;
++  bctx->dynamic_call_cache = nullptr;
++}
++
++void X64Backend::InvalidateDynamicCalls(uint32_t start, uint32_t end) {
++  auto global_lock = global_critical_region_.Acquire();
++  for (void* ctx : backend_contexts_) {
++    X64BackendContext* bctx = BackendContextForGuestContext(ctx);
++    if (!bctx->dynamic_call_cache) {
++      continue;
++    }
++    for (uint32_t i = 0; i < kX64DynamicCallCacheSize; ++i) {
++      auto& entry = bctx->dynamic_call_cache[i];
++      if (entry.guest_address >= start && entry.guest_address <= end) {
++        // The lookup only rejects an entry whose host address is zero.
++        entry.host_address = 0;
++        entry.guest_address = UINT32_MAX;
++      }
++    }
++  }
+ }
+ 
+ void X64Backend::PrepareForReentry(void* ctx) {
+   X64BackendContext* bctx = BackendContextForGuestContext(ctx);
+ 
+   bctx->current_stackpoint_depth = 0;
++  bctx->unwind_host_stack = 0;
++}
++
++namespace {
++struct X64StackpointState {
++  X64BackendStackpoint* stackpoints = nullptr;
++  unsigned int depth = 0;
++};
++}  // namespace
++
++void* X64Backend::CreateStackpointState() {
++  auto state = new X64StackpointState();
++  state->stackpoints = AllocStackpoints();
++  return state;
++}
++
++void X64Backend::DestroyStackpointState(void* state) {
++  if (!state) {
++    return;
++  }
++  auto stackpoint_state = static_cast<X64StackpointState*>(state);
++  delete[] stackpoint_state->stackpoints;
++  delete stackpoint_state;
++}
++
++void X64Backend::SwapStackpointState(void* ctx, void* state) {
++  if (!state) {
++    return;
++  }
++  X64BackendContext* bctx = BackendContextForGuestContext(ctx);
++  auto stackpoint_state = static_cast<X64StackpointState*>(state);
++  std::swap(bctx->stackpoints, stackpoint_state->stackpoints);
++  std::swap(bctx->current_stackpoint_depth, stackpoint_state->depth);
++  // A pending unwind names the host stack being swapped out.
++  bctx->unwind_host_stack = 0;
+ }
+ 
+ constexpr uint32_t mxcsr_table[8] = {
+diff --git a/src/xenia/cpu/backend/x64/x64_backend.h b/src/xenia/cpu/backend/x64/x64_backend.h
+index 5692b1f..5a6858e 100644
+--- a/src/xenia/cpu/backend/x64/x64_backend.h
++++ b/src/xenia/cpu/backend/x64/x64_backend.h
+@@ -11,10 +11,13 @@
+ #define XENIA_CPU_BACKEND_X64_X64_BACKEND_H_
+ 
+ #include <atomic>
++#include <cstddef>
+ #include <memory>
++#include <vector>
+ 
+ #include "xenia/base/bit_map.h"
+ #include "xenia/base/cvar.h"
++#include "xenia/base/mutex.h"
+ #include "xenia/cpu/backend/backend.h"
+ 
+ #if XE_PLATFORM_WIN32 == 1
+@@ -89,9 +92,9 @@ static_assert(sizeof(std::atomic<uint32_t>) == sizeof(uint32_t));
+ struct X64BackendStackpoint {
+   uint64_t host_stack_;
+   unsigned guest_stack_;
+-  // pad to 16 bytes so we never end up having a 64 bit load/store for
+-  // host_stack_ straddling two lines. Consider this field reserved for future
+-  // use
++  // Guest lr at the prolog, which a dynamic code return matches against. It
++  // also pads to 16 bytes so we never end up having a 64 bit load/store for
++  // host_stack_ straddling two lines.
+   unsigned guest_return_address_;
+ };
+ enum : uint32_t {
+@@ -105,11 +108,33 @@ enum : uint32_t {
+   // EmitGuestAndHostSynchronizeStackHelper to put rsp back in its frame.
+   kX64BackendLongjmpPendingBit = 4,
+ };
++// A resolved guest address that has no indirection slot.
++struct X64DynamicCallCacheEntry {
++  uint32_t guest_address;
++  uint32_t unused;
++  uint64_t host_address;
++};
++constexpr uint32_t kX64DynamicCallCacheSize = 4096;
++// EmitDynamicCallLookup indexes and loads these itself.
++static_assert(sizeof(X64DynamicCallCacheEntry) == 16);
++static_assert(offsetof(X64DynamicCallCacheEntry, host_address) == 8);
++static_assert((kX64DynamicCallCacheSize & (kX64DynamicCallCacheSize - 1)) == 0);
++
+ // located prior to the ctx register
+ // some things it would be nice to have be per-emulator instance instead of per
+ // context (somehow placing a global X64BackendCtx prior to membase, so we can
+ // negatively index the membase reg)
+ struct X64BackendContext {
++  // The fields before the union are only read away from the hot path. Code
++  // addresses this struct back from its end, so they come first to keep the
++  // rest within 8-bit displacements.
++  // allocated by the first dynamic call resolve on this thread
++  X64DynamicCallCacheEntry* dynamic_call_cache;
++  // host stack and stackpoint depth a dynamic code return continues with,
++  // taken by the stack synchronization helper at its target;
++  // unwind_host_stack is 0 when none is pending
++  uint64_t unwind_host_stack;
++  uint32_t unwind_stackpoint_depth;
+   union {
+     __m128 helper_scratch_xmms[4];
+     uint64_t helper_scratch_u64s[8];
+@@ -190,6 +215,12 @@ class X64Backend : public Backend {
+   virtual void InitializeBackendContext(void* ctx) override;
+   virtual void DeinitializeBackendContext(void* ctx) override;
+   virtual void PrepareForReentry(void* ctx) override;
++  virtual void InvalidateDynamicCalls(uint32_t start, uint32_t end) override;
++  void PrepareForDynamicCode() override;
++  static X64BackendStackpoint* AllocStackpoints();
++  void* CreateStackpointState() override;
++  void DestroyStackpointState(void* state) override;
++  void SwapStackpointState(void* ctx, void* state) override;
+   X64BackendContext* BackendContextForGuestContext(void* ctx) {
+     return reinterpret_cast<X64BackendContext*>(
+         reinterpret_cast<intptr_t>(ctx) - sizeof(X64BackendContext));
+@@ -228,6 +259,11 @@ class X64Backend : public Backend {
+ 
+   uintptr_t capstone_handle_ = 0;
+ 
++  // Every live guest context, so code the guest overwrites can be forgotten on
++  // the threads that cached it rather than only on the one that wrote it.
++  xe::global_critical_region global_critical_region_;
++  std::vector<void*> backend_contexts_;
++
+   std::unique_ptr<X64CodeCache> code_cache_;
+   uintptr_t emitter_data_ = 0;
+ 
+diff --git a/src/xenia/cpu/backend/x64/x64_emitter.cc b/src/xenia/cpu/backend/x64/x64_emitter.cc
+index 69870c3..b5abff6 100644
+--- a/src/xenia/cpu/backend/x64/x64_emitter.cc
++++ b/src/xenia/cpu/backend/x64/x64_emitter.cc
+@@ -480,23 +480,13 @@ void X64Emitter::UnimplementedInstr(const hir::Instr* i) {
+ // its stack pointer or below. Its machine code is the function holding the
+ // host return address of the last call it made, which the next stackpoint
+ // records (even once popped, as when the jump is a tail branch).
+-static uint64_t ResolveLongjmpTarget(ppc::PPCContext_s* guest_context,
+-                                     uint32_t target_address) {
++//
++// UCL: the caller has checked that the address is a return site.
++// |pending_pops| is how many stackpoints the branch still pops after this.
++static uint64_t ResolveLongjmpToReturnSite(ppc::PPCContext_s* guest_context,
++                                           uint32_t target_address,
++                                           uint32_t pending_pops) {
+   auto processor = guest_context->thread_state->processor();
+-  auto xex_module =
+-      dynamic_cast<XexModule*>(processor->LookupModule(target_address));
+-
+-  if (!xex_module) {
+-    return 0;
+-  }
+-
+-  InfoCacheFlags* flags =
+-      xex_module->GetInstructionAddressFlags(target_address);
+-
+-  if (!flags || !flags->is_return_site) {
+-    return 0;
+-  }
+-
+   auto backend = static_cast<X64Backend*>(processor->backend());
+   X64BackendContext* backend_context =
+       backend->BackendContextForGuestContext(guest_context);
+@@ -558,7 +548,7 @@ static uint64_t ResolveLongjmpTarget(ppc::PPCContext_s* guest_context,
+     // call. Arriving here leaves it misaligned, and
+     // EmitGuestAndHostSynchronizeStackHelper then moves it to this
+     // stackpoint's frame.
+-    backend_context->current_stackpoint_depth = resumed + 1;
++    backend_context->current_stackpoint_depth = resumed + 1 + pending_pops;
+     backend_context->flags |= 1U << kX64BackendLongjmpPendingBit;
+     return host_address;
+   }
+@@ -566,6 +556,26 @@ static uint64_t ResolveLongjmpTarget(ppc::PPCContext_s* guest_context,
+   return 0;
+ }
+ 
++static uint64_t ResolveLongjmpTarget(ppc::PPCContext_s* guest_context,
++                                     uint32_t target_address) {
++  auto processor = guest_context->thread_state->processor();
++  auto xex_module =
++      dynamic_cast<XexModule*>(processor->LookupModule(target_address));
++
++  if (!xex_module) {
++    return 0;
++  }
++
++  InfoCacheFlags* flags =
++      xex_module->GetInstructionAddressFlags(target_address);
++
++  if (!flags || !flags->is_return_site) {
++    return 0;
++  }
++
++  return ResolveLongjmpToReturnSite(guest_context, target_address, 0);
++}
++
+ // This is used by the X64ThunkEmitter's ResolveFunctionThunk.
+ uint64_t ResolveFunction(void* raw_context, uint64_t target_address) {
+   auto guest_context = reinterpret_cast<ppc::PPCContext_s*>(raw_context);
+@@ -599,6 +609,168 @@ uint64_t ResolveFunction(void* raw_context, uint64_t target_address) {
+   return addr;
+ }
+ 
++// Where a dynamic code branch to the instruction after a call continues in
++// translated code, or 0. While the frame of that call is live, the branch
++// returns into it however many frames it skips or bytes the callee popped, and
++// the stack synchronization helper at the target takes the host stack and
++// stackpoint depth left here. Once the call has returned, as for setjmp, the
++// guest stack decides how far to unwind. |pending_pops| is how many stackpoints
++// the branch still pops after resolving. |out_is_return_site| tells the caller
++// whether the target follows a call, which is never worth caching.
++static uint64_t ResolveDynamicReturn(ppc::PPCContext_s* guest_context,
++                                     uint32_t target_address,
++                                     uint32_t pending_pops,
++                                     bool* out_is_return_site) {
++  *out_is_return_site = false;
++  if (!cvars::enable_host_guest_stack_synchronization) {
++    return 0;
++  }
++  auto processor = guest_context->processor;
++  auto backend = static_cast<X64Backend*>(processor->backend());
++  X64BackendContext* backend_context =
++      backend->BackendContextForGuestContext(guest_context);
++  const uint32_t depth = backend_context->current_stackpoint_depth;
++  const uint32_t live_frames = depth > pending_pops ? depth - pending_pops : 0;
++  const uint32_t stack_pointer = static_cast<uint32_t>(guest_context->r[1]);
++  uint32_t found_index = 0;
++  uint32_t found_popped = UINT32_MAX;
++  uint64_t found_host_address = 0;
++  for (uint32_t i = live_frames; i-- > 0;) {
++    const X64BackendStackpoint& stackpoint = backend_context->stackpoints[i];
++    if (stackpoint.guest_return_address_ != target_address ||
++        stackpoint.guest_stack_ > stack_pointer ||
++        stack_pointer - stackpoint.guest_stack_ >= found_popped) {
++      continue;
++    }
++    const uint64_t host_return =
++        *reinterpret_cast<const uint64_t*>(stackpoint.host_stack_);
++    auto function = backend->code_cache()->LookupFunction(host_return);
++    if (!function ||
++        function->MapGuestAddressToMachineCode(target_address) != host_return) {
++      continue;
++    }
++    found_index = i;
++    found_popped = stack_pointer - stackpoint.guest_stack_;
++    found_host_address = host_return;
++    if (!found_popped) {
++      break;
++    }
++  }
++  if (found_host_address) {
++    *out_is_return_site = true;
++    backend_context->unwind_host_stack =
++        backend_context->stackpoints[found_index].host_stack_ +
++        sizeof(uint64_t);
++    backend_context->unwind_stackpoint_depth = found_index;
++    return found_host_address;
++  }
++
++  // Dynamic code has no instruction flags, so recognize the call before it.
++  if (target_address < 4) {
++    return 0;
++  }
++  auto module = processor->LookupModule(target_address - 4);
++  if (!module) {
++    return 0;
++  }
++  const uint32_t previous =
++      xe::load_and_swap<uint32_t>(module->TranslateCode(target_address - 4));
++  const bool is_return_site = ((previous & 0xFC000001) == 0x48000001) ||
++                              ((previous & 0xFC000001) == 0x40000001) ||
++                              ((previous & 0xFC0007FF) == 0x4C000421) ||
++                              ((previous & 0xFC0007FF) == 0x4C000021);
++  *out_is_return_site = is_return_site;
++  if (!is_return_site) {
++    return 0;
++  }
++  return ResolveLongjmpToReturnSite(guest_context, target_address,
++                                    pending_pops);
++}
++
++static uint32_t DynamicCallCacheIndex(uint32_t guest_address) {
++  return ((guest_address >> 2) ^ (guest_address >> 14)) &
++         (kX64DynamicCallCacheSize - 1);
++}
++
++// Resolves a target without an indirection slot and caches it per thread.
++static uint64_t ResolveDynamicFunction(void* raw_context,
++                                       uint64_t target_address,
++                                       uint32_t pending_pops) {
++  auto guest_context = reinterpret_cast<ppc::PPCContext_s*>(raw_context);
++  bool is_return_site = false;
++  if (uint64_t return_address = ResolveDynamicReturn(
++          guest_context, static_cast<uint32_t>(target_address), pending_pops,
++          &is_return_site)) {
++    return return_address;
++  }
++  auto function = guest_context->processor->ResolveFunction(
++      static_cast<uint32_t>(target_address));
++  if (!function || !function->is_guest()) {
++    XELOGE("No guest code at {:08X} for a dynamic call",
++           static_cast<uint32_t>(target_address));
++    return 0;
++  }
++  const uint64_t host_address = reinterpret_cast<uint64_t>(
++      static_cast<X64Function*>(function)->machine_code());
++  auto backend = static_cast<X64Backend*>(guest_context->processor->backend());
++  auto bctx = backend->BackendContextForGuestContext(raw_context);
++  if (!bctx->dynamic_call_cache) {
++    bctx->dynamic_call_cache =
++        new X64DynamicCallCacheEntry[kX64DynamicCallCacheSize];
++    for (uint32_t i = 0; i < kX64DynamicCallCacheSize; ++i) {
++      bctx->dynamic_call_cache[i] = {UINT32_MAX, 0, 0};
++    }
++  }
++  // A return resolves to an address that is only valid for the unwind that
++  // reached it, and caching the site would skip that unwind on every later
++  // return, so only targets a call can reach are cached.
++  if (!is_return_site) {
++    auto& entry = bctx->dynamic_call_cache[DynamicCallCacheIndex(
++        static_cast<uint32_t>(target_address))];
++    entry.host_address = host_address;
++    entry.guest_address = static_cast<uint32_t>(target_address);
++  }
++  return host_address;
++}
++
++static uint64_t ResolveDynamicCall(void* raw_context, uint64_t target_address) {
++  return ResolveDynamicFunction(raw_context, target_address, 0);
++}
++
++// A tail branch pops the current function's stackpoint after resolving.
++static uint64_t ResolveDynamicTailCall(void* raw_context,
++                                       uint64_t target_address) {
++  return ResolveDynamicFunction(raw_context, target_address, 1);
++}
++
++// Loads the host address for the guest address in edx into rax.
++static void EmitDynamicCallLookup(X64Emitter& e, bool tail) {
++  Xbyak::Label miss;
++  Xbyak::Label done;
++  e.mov(e.eax, e.edx);
++  e.shr(e.eax, 2);
++  e.mov(e.ecx, e.edx);
++  e.shr(e.ecx, 14);
++  e.xor_(e.eax, e.ecx);
++  e.and_(e.eax, kX64DynamicCallCacheSize - 1);
++  e.shl(e.eax, 4);
++  e.mov(e.rcx,
++        e.GetBackendCtxPtr(offsetof(X64BackendContext, dynamic_call_cache)));
++  e.test(e.rcx, e.rcx);
++  e.jz(miss, X64Emitter::T_NEAR);
++  e.cmp(e.dword[e.rcx + e.rax], e.edx);
++  e.jne(miss, X64Emitter::T_NEAR);
++  e.mov(e.rax, e.qword[e.rcx + e.rax + 8]);
++  // An entry the cache was initialized with holds no address.
++  e.test(e.rax, e.rax);
++  e.jz(miss, X64Emitter::T_NEAR);
++  e.jmp(done, X64Emitter::T_NEAR);
++  e.L(miss);
++  e.CallNativeSafe(reinterpret_cast<void*>(tail ? ResolveDynamicTailCall
++                                                : ResolveDynamicCall));
++  e.L(done);
++}
++
+ bool X64Emitter::TryInlinePPCGprLrSaveRestore(const hir::Instr* instr,
+                                               const GuestFunction* function) {
+   if (!function->IsSaverest() ||
+@@ -719,12 +891,16 @@ void X64Emitter::Call(const hir::Instr* instr, GuestFunction* function) {
+     }
+ 
+     return;
+-  } else if (code_cache_->has_indirection_table()) {
++  } else if (code_cache_->has_indirection_table() &&
++             code_cache_->HasIndirectionSlot(function->address())) {
+     // Load the pointer to the indirection table maintained in X64CodeCache.
+     // The target dword will either contain the address of the generated code
+     // or a thunk to ResolveAddress.
+     mov(ebx, function->address());
+     mov(eax, dword[ebx]);
++  } else if (code_cache_->has_indirection_table()) {
++    mov(edx, function->address());
++    EmitDynamicCallLookup(*this, (instr->flags & hir::CALL_TAIL) != 0);
+   } else {
+     // Old-style resolve.
+     // Not too important because indirection table is almost always available.
+@@ -772,6 +948,24 @@ void X64Emitter::CallIndirect(const hir::Instr* instr, const Xbyak::Reg64& reg,
+   if (code_cache_->has_indirection_table()) {
+     // Always written so the upper half of rbx is clear
+     mov(ebx, reg.cvt32());
++    // UCL: a target without an indirection slot goes through the dynamic call
++    // cache. Only dynamic code has such targets.
++    Xbyak::Label* target_ready = nullptr;
++    if (processor()->dynamic_code_enabled()) {
++      target_ready = &NewCachedLabel();
++      mov(eax, ebx);
++      sub(eax, code_cache_->indirection_guest_base());
++      cmp(eax, code_cache_->indirection_slot_span());
++      const bool tail_call = (instr->flags & hir::CALL_TAIL) != 0;
++      Xbyak::Label& resolve_natively = AddToTail(
++          [target_ready, tail_call](X64Emitter& e, Xbyak::Label& tail) {
++            e.L(tail);
++            e.mov(e.edx, e.ebx);
++            EmitDynamicCallLookup(e, tail_call);
++            e.jmp(*target_ready, X64Emitter::T_NEAR);
++          });
++      jae(resolve_natively, T_NEAR);
++    }
+     mov(eax, dword[ebx]);
+ 
+     if (cvars::enable_host_guest_stack_synchronization && is_tail_return) {
+@@ -794,6 +988,9 @@ void X64Emitter::CallIndirect(const hir::Instr* instr, const Xbyak::Reg64& reg,
+       mov(rax, reinterpret_cast<uint64_t>(backend()->resolve_function_thunk()));
+       L(use_cached_target);
+     }
++    if (target_ready) {
++      L(*target_ready);
++    }
+   } else {
+     // Old-style resolve.
+     // Not too important because indirection table is almost always available.
+@@ -962,10 +1159,7 @@ bool X64Emitter::ConstantFitsIn32Reg(uint64_t v) {
+ void X64Emitter::MovMem64(const Xbyak::RegExp& addr, uint64_t v) {
+   uint32_t lowpart = static_cast<uint32_t>(v);
+   uint32_t highpart = static_cast<uint32_t>(v >> 32);
+-  // check whether the constant coincidentally collides with our membase
+-  if (v == (uintptr_t)processor()->memory()->virtual_membase()) {
+-    mov(qword[addr], GetMembaseReg());
+-  } else if ((v & ~0x7FFFFFFF) == 0) {
++  if ((v & ~0x7FFFFFFF) == 0) {
+     // Fits under 31 bits, so just load using normal mov.
+ 
+     mov(qword[addr], v);
+diff --git a/src/xenia/cpu/entry_table.cc b/src/xenia/cpu/entry_table.cc
+index 621fab5..c064a89 100644
+--- a/src/xenia/cpu/entry_table.cc
++++ b/src/xenia/cpu/entry_table.cc
+@@ -115,6 +115,31 @@ void EntryTable::DeleteFailed() {
+   }
+ }
+ 
++std::vector<Function*> EntryTable::DeleteRange(uint32_t start, uint32_t end) {
++  auto global_lock = global_critical_region_.Acquire();
++  std::vector<Function*> removed;
++  std::vector<uint32_t> keys_to_erase;
++  for (auto& it : map_.Values()) {
++    Entry* entry = it;
++    if (!entry || entry->status != Entry::STATUS_READY) {
++      continue;
++    }
++    if (entry->address <= end && entry->end_address >= start) {
++      // Left allocated, like Delete does: code that is already running holds
++      // pointers into it and only the next lookup needs to miss.
++      removed.push_back(entry->function);
++      keys_to_erase.push_back(entry->address);
++    }
++  }
++  for (uint32_t key : keys_to_erase) {
++    uint32_t idx = map_.IndexForKey(key);
++    if (idx != map_.size() && *map_.KeyAt(idx) == key) {
++      map_.EraseAt(idx);
++    }
++  }
++  return removed;
++}
++
+ std::vector<Function*> EntryTable::FindWithAddress(uint32_t address) {
+   auto global_lock = global_critical_region_.Acquire();
+   std::vector<Function*> fns;
+diff --git a/src/xenia/cpu/entry_table.h b/src/xenia/cpu/entry_table.h
+index a4cab04..6701a74 100644
+--- a/src/xenia/cpu/entry_table.h
++++ b/src/xenia/cpu/entry_table.h
+@@ -52,6 +52,9 @@ class EntryTable {
+   void MarkReady(Entry* entry, Function* function, uint32_t end_address);
+   void MarkFailed(Entry* entry);
+   void Delete(uint32_t address);
++  // Drops every ready entry overlapping [start, end] and returns what they
++  // compiled, so the caller can let their modules forget them too.
++  std::vector<Function*> DeleteRange(uint32_t start, uint32_t end);
+   // Lets addresses that failed to resolve be resolved again.
+   void DeleteFailed();
+ 
+diff --git a/src/xenia/cpu/mmio_handler.cc b/src/xenia/cpu/mmio_handler.cc
+index 8055410..8f7a00c 100644
+--- a/src/xenia/cpu/mmio_handler.cc
++++ b/src/xenia/cpu/mmio_handler.cc
+@@ -429,6 +429,17 @@ bool MMIOHandler::HandleAccessViolation(Exception* ex) {
+     return false;
+   }
+   bool is_write = operation == Exception::AccessViolationOperation::kWrite;
++  // User mode views are never protected, so no MMIO range or watch applies.
++  const uint64_t user_membase =
++      uint64_t(user_membase_.load(std::memory_order_relaxed));
++  if (user_membase && ex->fault_address() - user_membase < 0x100000000ull) {
++    if (!access_violation_callback_) {
++      return false;
++    }
++    return access_violation_callback_(
++        global_critical_region_.Acquire(), access_violation_callback_context_,
++        reinterpret_cast<void*>(ex->fault_address()), is_write);
++  }
+   if (ex->fault_address() < uint64_t(virtual_membase_) ||
+       ex->fault_address() > uint64_t(memory_end_)) {
+     // Quick kill anything outside our mapping.
+diff --git a/src/xenia/cpu/mmio_handler.h b/src/xenia/cpu/mmio_handler.h
+index 82423a6..5a189b9 100644
+--- a/src/xenia/cpu/mmio_handler.h
++++ b/src/xenia/cpu/mmio_handler.h
+@@ -10,6 +10,7 @@
+ #ifndef XENIA_CPU_MMIO_HANDLER_H_
+ #define XENIA_CPU_MMIO_HANDLER_H_
+ 
++#include <atomic>
+ #include <memory>
+ #include <mutex>
+ #include <vector>
+@@ -87,6 +88,11 @@ class MMIOHandler {
+     reserved_store_fault_callback_ = callback;
+   }
+ 
++  // Faults in the user mode views go straight to the access violation callback.
++  void SetUserMembase(uint8_t* user_membase) {
++    user_membase_.store(user_membase, std::memory_order_relaxed);
++  }
++
+  protected:
+   MMIOHandler(uint8_t* virtual_membase, uint8_t* physical_membase,
+               uint8_t* membase_end, HostToGuestVirtual host_to_guest_virtual,
+@@ -103,6 +109,7 @@ class MMIOHandler {
+   uint8_t* virtual_membase_;
+   uint8_t* physical_membase_;
+   uint8_t* memory_end_;
++  std::atomic<uint8_t*> user_membase_{nullptr};
+ 
+   std::vector<MMIORange> mapped_ranges_;
+ 
+diff --git a/src/xenia/cpu/module.cc b/src/xenia/cpu/module.cc
+index 18d2bbe..b6a400a 100644
+--- a/src/xenia/cpu/module.cc
++++ b/src/xenia/cpu/module.cc
+@@ -26,6 +26,10 @@ Module::~Module() = default;
+ 
+ bool Module::ContainsAddress(uint32_t address) { return true; }
+ 
++const uint8_t* Module::TranslateCode(uint32_t address) const {
++  return memory_->TranslateVirtual<const uint8_t*>(address);
++}
++
+ Symbol* Module::LookupSymbol(uint32_t address, bool wait) {
+   auto global_lock = global_critical_region_.Acquire();
+   const auto it = map_.find(address);
+@@ -145,6 +149,11 @@ Symbol::Status Module::DefineVariable(Symbol* symbol) {
+   return DefineSymbol(symbol);
+ }
+ 
++void Module::ForgetSymbol(uint32_t address) {
++  auto global_lock = global_critical_region_.Acquire();
++  map_.erase(address);
++}
++
+ const std::vector<uint32_t> Module::GetAddressedFunctions() {
+   std::vector<uint32_t> addresses;
+ 
+diff --git a/src/xenia/cpu/module.h b/src/xenia/cpu/module.h
+index 4682121..70846b5 100644
+--- a/src/xenia/cpu/module.h
++++ b/src/xenia/cpu/module.h
+@@ -37,6 +37,7 @@ class Module {
+   virtual bool is_executable() const = 0;
+ 
+   virtual bool ContainsAddress(uint32_t address);
++  virtual const uint8_t* TranslateCode(uint32_t address) const;
+ 
+   Symbol* LookupSymbol(uint32_t address, bool wait = true);
+   virtual Symbol::Status DeclareFunction(uint32_t address,
+@@ -46,6 +47,11 @@ class Module {
+   Symbol::Status DefineFunction(Function* symbol);
+   Symbol::Status DefineVariable(Symbol* symbol);
+ 
++  // Drops the symbol at |address| so the next declaration compiles the code
++  // there again. The old symbol stays owned here rather than being deleted,
++  // because code that is already running still points into it.
++  void ForgetSymbol(uint32_t address);
++
+   const std::vector<uint32_t> GetAddressedFunctions();
+   void ForEachFunction(std::function<void(Function*)> callback);
+   void ForEachSymbol(size_t start_index, size_t end_index,
+diff --git a/src/xenia/cpu/ppc/ppc_emit_control.cc b/src/xenia/cpu/ppc/ppc_emit_control.cc
+index dca08e6..5bdabd1 100644
+--- a/src/xenia/cpu/ppc/ppc_emit_control.cc
++++ b/src/xenia/cpu/ppc/ppc_emit_control.cc
+@@ -459,6 +459,9 @@ int InstrEmit_sc(PPCHIRBuilder& f, const InstrData& i) {
+   // LEV=2 is to signify 'call import' from Xenia.
+   // TODO(gibbed): syscalls!
+   if (i.SC.LEV == 0) {
++    // The resume address, for the syscall handler.
++    f.StoreContext(offsetof(PPCContext, scratch),
++                   f.LoadConstantUint64(i.address + 4));
+     f.CallExtern(f.builtins()->syscall_handler);
+     return 0;
+   }
+diff --git a/src/xenia/cpu/ppc/ppc_frontend.cc b/src/xenia/cpu/ppc/ppc_frontend.cc
+index 666bd7b..591b9d2 100644
+--- a/src/xenia/cpu/ppc/ppc_frontend.cc
++++ b/src/xenia/cpu/ppc/ppc_frontend.cc
+@@ -81,6 +81,10 @@ void LeaveGlobalLock(PPCContext* ppc_context, void* arg0, void* arg1) {
+ }
+ 
+ void SyscallHandler(PPCContext* ppc_context, void* arg0, void* arg1) {
++  if (auto hook = ppc_context->processor->syscall_hook();
++      hook && hook(ppc_context)) {
++    return;
++  }
+   uint64_t syscall_number = ppc_context->r[0];
+   switch (syscall_number) {
+     default:
+diff --git a/src/xenia/cpu/ppc/ppc_hir_builder.cc b/src/xenia/cpu/ppc/ppc_hir_builder.cc
+index f0d1141..232dcbd 100644
+--- a/src/xenia/cpu/ppc/ppc_hir_builder.cc
++++ b/src/xenia/cpu/ppc/ppc_hir_builder.cc
+@@ -86,7 +86,7 @@ void PPCHIRBuilder::Reset() {
+ bool PPCHIRBuilder::Emit(GuestFunction* function, uint32_t flags) {
+   SCOPE_profile_cpu_f("cpu");
+ 
+-  Memory* memory = frontend_->memory();
++  Module* module = function->module();
+ 
+   function_ = function;
+   start_address_ = function_->address();
+@@ -123,8 +123,7 @@ bool PPCHIRBuilder::Emit(GuestFunction* function, uint32_t flags) {
+   for (uint32_t address = start_address, offset = 0; address <= end_address;
+        address += 4, offset++) {
+     trace_info_.dest_count = 0;
+-    uint32_t code =
+-        xe::load_and_swap<uint32_t>(memory->TranslateVirtual(address));
++    uint32_t code = xe::load_and_swap<uint32_t>(module->TranslateCode(address));
+     auto opcode = LookupOpcode(code);
+     auto& opcode_info = GetOpcodeInfo(opcode);
+ 
+diff --git a/src/xenia/cpu/ppc/ppc_scanner.cc b/src/xenia/cpu/ppc/ppc_scanner.cc
+index fbe7eb2..d11a0dc 100644
+--- a/src/xenia/cpu/ppc/ppc_scanner.cc
++++ b/src/xenia/cpu/ppc/ppc_scanner.cc
+@@ -63,7 +63,7 @@ bool PPCScanner::Scan(GuestFunction* function, FunctionDebugInfo* debug_info) {
+   // is before the expected end address then the function address range is
+   // split up and the second half is treated as another function.
+ 
+-  Memory* memory = frontend_->memory();
++  Module* module = function->module();
+ 
+   LOGPPC("Analyzing function {:08X}...", function->address());
+ 
+@@ -79,8 +79,14 @@ bool PPCScanner::Scan(GuestFunction* function, FunctionDebugInfo* debug_info) {
+   bool in_block = false;
+   bool starts_with_mfspr_lr = false;
+   while (true) {
+-    uint32_t code =
+-        xe::load_and_swap<uint32_t>(memory->TranslateVirtual(address));
++    // Dynamic code is backed by whatever the guest committed, so stop rather
++    // than read past it. The first page holds the function start.
++    if (!(address & 0xFFF) && !module->ContainsAddress(address)) {
++      LOGPPC("function end {:08X} (outside the module)", address);
++      address -= 4;
++      break;
++    }
++    uint32_t code = xe::load_and_swap<uint32_t>(module->TranslateCode(address));
+ 
+     // If we fetched 0 assume that we somehow hit one of the awesome
+     // 'no really we meant to end after that bl' functions.
+@@ -307,7 +313,7 @@ bool PPCScanner::Scan(GuestFunction* function, FunctionDebugInfo* debug_info) {
+ }
+ 
+ std::vector<BlockInfo> PPCScanner::FindBlocks(GuestFunction* function) {
+-  Memory* memory = frontend_->memory();
++  Module* module = function->module();
+ 
+   std::map<uint32_t, BlockInfo> block_map;
+ 
+@@ -316,8 +322,7 @@ std::vector<BlockInfo> PPCScanner::FindBlocks(GuestFunction* function) {
+   bool in_block = false;
+   uint32_t block_start = 0;
+   for (uint32_t address = start_address; address <= end_address; address += 4) {
+-    uint32_t code =
+-        xe::load_and_swap<uint32_t>(memory->TranslateVirtual(address));
++    uint32_t code = xe::load_and_swap<uint32_t>(module->TranslateCode(address));
+     if (!code) {
+       continue;
+     }
+diff --git a/src/xenia/cpu/ppc/ppc_translator.cc b/src/xenia/cpu/ppc/ppc_translator.cc
+index cbd47b2..732400f 100644
+--- a/src/xenia/cpu/ppc/ppc_translator.cc
++++ b/src/xenia/cpu/ppc/ppc_translator.cc
+@@ -283,10 +283,10 @@ bool PPCTranslator::Translate(GuestFunction* function,
+ void PPCTranslator::Reset() { builder_->ResetPools(); }
+ void PPCTranslator::DumpSource(GuestFunction* function,
+                                StringBuffer* string_buffer) {
+-  Memory* memory = frontend_->memory();
++  Module* module = function->module();
+ 
+   string_buffer->AppendFormat(
+-      "{} fn {:08X}-{:08X} {}\n", function->module()->name().c_str(),
++      "{} fn {:08X}-{:08X} {}\n", module->name().c_str(),
+       function->address(), function->end_address(), function->name().c_str());
+ 
+   auto blocks = scanner_->FindBlocks(function);
+@@ -296,8 +296,7 @@ void PPCTranslator::DumpSource(GuestFunction* function,
+   auto block_it = blocks.begin();
+   for (uint32_t address = start_address, offset = 0; address <= end_address;
+        address += 4, offset++) {
+-    uint32_t code =
+-        xe::load_and_swap<uint32_t>(memory->TranslateVirtual(address));
++    uint32_t code = xe::load_and_swap<uint32_t>(module->TranslateCode(address));
+ 
+     // Check labels.
+     if (block_it != blocks.end() && block_it->start_address == address) {
+diff --git a/src/xenia/cpu/processor.cc b/src/xenia/cpu/processor.cc
+index e2e67b2..84a2bb7 100644
+--- a/src/xenia/cpu/processor.cc
++++ b/src/xenia/cpu/processor.cc
+@@ -87,6 +87,72 @@ class BuiltinModule : public Module {
+   std::string name_;
+ };
+ 
++class DynamicCodeModule : public Module {
++ public:
++  explicit DynamicCodeModule(Processor* processor)
++      : Module(processor), name_("dynamic") {}
++
++  const std::string& name() const override { return name_; }
++  bool is_executable() const override { return false; }
++
++  // User mode addresses alias physical memory, so ask about the kernel address.
++  bool ContainsAddress(uint32_t address) override {
++    const uint32_t kernel_address = Memory::UserModeKernelAddress(address);
++    auto heap = memory_->LookupHeap(kernel_address);
++    uint32_t protect = 0;
++    return heap && heap->QueryProtect(kernel_address, &protect) &&
++           (protect & kMemoryProtectRead);
++  }
++
++  // A physical window's view keeps the protection last set through that
++  // window, but the physical view keeps the latest set through any of them,
++  // which is what ContainsAddress checks. So read code through that.
++  const uint8_t* TranslateCode(uint32_t address) const override {
++    const uint32_t kernel_address = Memory::UserModeKernelAddress(address);
++    auto heap = memory_->LookupHeap(kernel_address);
++    if (heap && heap->heap_type() == HeapType::kGuestPhysical) {
++      return memory_->TranslatePhysical<const uint8_t*>(
++          static_cast<PhysicalHeap*>(heap)->GetPhysicalAddress(kernel_address));
++    }
++    return memory_->TranslateVirtual<const uint8_t*>(kernel_address);
++  }
++
++ protected:
++  std::unique_ptr<Function> CreateFunction(uint32_t address) override {
++    auto function = processor_->backend()->CreateGuestFunction(this, address);
++    // Dynamic code has no .pdata so only the swept range bounds the scan. It's
++    // used only where the range ends on an unconditional branch. A range that
++    // covers part of a function, like a patch or an old sweep of reused
++    // memory, rarely does and doesn't cut the function off.
++    const uint32_t end = function ? processor_->SweptCodeEnd(address) : 0;
++    const uint32_t last = ((end + 3) & ~uint32_t(3)) - 4;
++    if (end && last > address && ContainsAddress(last) &&
++        IsUnconditionalBranch(
++            xe::load_and_swap<uint32_t>(TranslateCode(last)))) {
++      function->set_end_address(last);
++    }
++    return function;
++  }
++
++ private:
++  // b, blr or bctr, with or without link.
++  static bool IsUnconditionalBranch(uint32_t code) {
++    switch (code >> 26) {
++      case 18:
++        return true;
++      case 19: {
++        const uint32_t extended = (code >> 1) & 0x3FF;
++        const uint32_t bo = (code >> 21) & 0x1F;
++        return (extended == 16 || extended == 528) && (bo & 0x14) == 0x14;
++      }
++      default:
++        return false;
++    }
++  }
++
++  std::string name_;
++};
++
+ Processor::Processor(xe::Memory* memory, ExportResolver* export_resolver)
+     : memory_(memory), export_resolver_(export_resolver) {}
+ 
+@@ -94,6 +160,7 @@ Processor::~Processor() {
+   {
+     auto global_lock = global_critical_region_.Acquire();
+     modules_.clear();
++    dynamic_code_module_.reset();
+   }
+ 
+   frontend_.reset();
+@@ -215,7 +282,8 @@ Module* Processor::GetModule(const std::string_view name) {
+ 
+ std::vector<Module*> Processor::GetModules() {
+   auto global_lock = global_critical_region_.Acquire();
+-  std::vector<Module*> clone(modules_.size());
++  std::vector<Module*> clone;
++  clone.reserve(modules_.size());
+   for (const auto& module : modules_) {
+     clone.push_back(module.get());
+   }
+@@ -273,10 +341,95 @@ void Processor::ResetGuestCode() {
+     });
+   }
+ 
++  if (dynamic_code_module_) {
++    dynamic_code_module_->ForEachFunction([this](Function* function) {
++      entry_table_.Delete(function->address());
++    });
++    dynamic_code_module_.reset();
++    dynamic_code_enabled_ = false;
++    syscall_hook_ = nullptr;
++    swept_code_ranges_.clear();
++    backend_->InvalidateDynamicCalls(0, UINT32_MAX);
++  }
++
+   entry_table_.DeleteFailed();
+   backend_->code_cache()->ResetGuestCode();
+ }
+ 
++void Processor::InvalidateCodeRange(uint32_t address, uint32_t length) {
++  if (!length) {
++    return;
++  }
++  const uint32_t end = address + length - 1;
++  auto global_lock = global_critical_region_.Acquire();
++  RecordSweptCode(address, length);
++  for (Function* function : entry_table_.DeleteRange(address, end)) {
++    // The entry is what a call looks up, but the module would hand back the
++    // same already defined symbol and never compile the new code.
++    if (function && function->module()) {
++      function->module()->ForgetSymbol(function->address());
++    }
++  }
++  backend_->InvalidateDynamicCalls(address, end);
++}
++
++void Processor::RecordSweptCode(uint32_t address, uint32_t length) {
++  if (!dynamic_code_enabled_.load()) {
++    // Only dynamic code is bounded this way, and nothing prunes the map.
++    return;
++  }
++  // Spans are keyed by physical address, so a range whose pages aren't
++  // physically contiguous would claim someone else's memory.
++  const uint64_t span_start = CodeRangeKey(address);
++  const uint64_t span_end = span_start + length;
++  if (CodeRangeKey(address + length - 1) != span_end - 1) {
++    return;
++  }
++  // Spans stay exact rather than merging, since back-to-back blocks must not
++  // bound each other. A sweep replaces any span it overlaps.
++  auto range = swept_code_ranges_.lower_bound(span_start);
++  if (range != swept_code_ranges_.begin()) {
++    auto previous = range;
++    --previous;
++    if (previous->second > span_start) {
++      range = previous;
++    }
++  }
++  while (range != swept_code_ranges_.end() && range->first < span_end) {
++    range = swept_code_ranges_.erase(range);
++  }
++  swept_code_ranges_.emplace(span_start, span_end);
++}
++
++uint64_t Processor::CodeRangeKey(uint32_t address) {
++  const uint32_t kernel_address = Memory::UserModeKernelAddress(address);
++  auto heap = memory_->LookupHeap(kernel_address);
++  if (heap && heap->heap_type() == HeapType::kGuestPhysical) {
++    const uint32_t physical_address =
++        memory_->GetPhysicalAddress(kernel_address);
++    if (physical_address != UINT32_MAX) {
++      return kPhysicalCodeKey | physical_address;
++    }
++  }
++  return kernel_address;
++}
++
++uint32_t Processor::SweptCodeEnd(uint32_t address) {
++  auto global_lock = global_critical_region_.Acquire();
++  const uint64_t key = CodeRangeKey(address);
++  auto range = swept_code_ranges_.upper_bound(key);
++  if (range == swept_code_ranges_.begin()) {
++    return 0;
++  }
++  --range;
++  if (key >= range->second) {
++    return 0;
++  }
++  // The range may be keyed by another address for the same memory, so convert
++  // back to this one.
++  return address + uint32_t(range->second - key);
++}
++
+ Function* Processor::ResolveFunction(uint32_t address) {
+   Entry* entry;
+   Entry::Status status = entry_table_.GetOrCreate(address, &entry);
+@@ -326,8 +479,22 @@ Module* Processor::LookupModule(uint32_t address) {
+       return module.get();
+     }
+   }
++  if (dynamic_code_module_ && dynamic_code_module_->ContainsAddress(address)) {
++    return dynamic_code_module_.get();
++  }
+   return nullptr;
+ }
++
++void Processor::EnableDynamicCode() {
++  if (!dynamic_code_enabled() && backend_) {
++    backend_->PrepareForDynamicCode();
++  }
++  auto global_lock = global_critical_region_.Acquire();
++  if (!dynamic_code_module_) {
++    dynamic_code_module_ = std::make_unique<DynamicCodeModule>(this);
++  }
++  dynamic_code_enabled_.store(true, std::memory_order_relaxed);
++}
+ Function* Processor::LookupFunction(uint32_t address) {
+   // TODO(benvanik): fast reject invalid addresses/log errors.
+ 
+diff --git a/src/xenia/cpu/processor.h b/src/xenia/cpu/processor.h
+index 04707d6..c10c5dc 100644
+--- a/src/xenia/cpu/processor.h
++++ b/src/xenia/cpu/processor.h
+@@ -10,6 +10,7 @@
+ #ifndef XENIA_CPU_PROCESSOR_H_
+ #define XENIA_CPU_PROCESSOR_H_
+ 
++#include <atomic>
+ #include <map>
+ #include <memory>
+ #include <string>
+@@ -110,9 +111,27 @@ class Processor {
+                           BuiltinFunction::Handler handler, void* arg0,
+                           void* arg1);
+ 
++  // Runs for a guest sc before the default handling, true if it handled it.
++  using SyscallHook = bool (*)(ppc::PPCContext* context);
++  SyscallHook syscall_hook() const { return syscall_hook_.load(); }
++  void set_syscall_hook(SyscallHook hook) { syscall_hook_.store(hook); }
++
++  // Lets guest code run from committed memory that no module claims.
++  void EnableDynamicCode();
++  bool dynamic_code_enabled() const {
++    return dynamic_code_enabled_.load(std::memory_order_relaxed);
++  }
++
+   Function* QueryFunction(uint32_t address);
+   std::vector<Function*> FindFunctionsWithAddress(uint32_t address);
+   void RemoveFunctionByAddress(uint32_t address);
++  // Forgets code compiled from [address, address + length), so the next call
++  // into it compiles what the guest has since written there, and records the
++  // range as the extent of the code the guest wrote.
++  void InvalidateCodeRange(uint32_t address, uint32_t length);
++
++  // The exclusive end of the swept range an address falls in, or 0 for none.
++  uint32_t SweptCodeEnd(uint32_t address);
+   // Discards the generated code of all guest functions once the modules of a
+   // terminated title are removed. Functions of the modules that remain (kernel
+   // trampolines) are generated again when called next.
+@@ -275,6 +294,20 @@ class Processor {
+   std::vector<std::unique_ptr<Module>> modules_;
+   Module* builtin_module_ = nullptr;
+   uint32_t next_builtin_address_ = 0xFFFF0000u;
++  // Consulted after modules_, so a loaded module always takes precedence.
++  std::unique_ptr<Module> dynamic_code_module_;
++  std::atomic<bool> dynamic_code_enabled_{false};
++  std::atomic<SyscallHook> syscall_hook_{nullptr};
++
++  // Code can be written through one address and run through another, so swept
++  // ranges are keyed by physical address where there is one. This bit keeps
++  // those keys apart from plain virtual addresses.
++  static constexpr uint64_t kPhysicalCodeKey = 0x100000000ull;
++  void RecordSweptCode(uint32_t address, uint32_t length);
++  uint64_t CodeRangeKey(uint32_t address);
++  // Swept code ranges by start key, holding the exclusive end of each.
++  // Guarded with the global lock.
++  std::map<uint64_t, uint64_t> swept_code_ranges_;
+ 
+   // Maps thread ID to state. Updated on thread create, and threads are never
+   // removed. Must be guarded with the global lock.
+diff --git a/src/xenia/cpu/xex_module.cc b/src/xenia/cpu/xex_module.cc
+index f7a7d8c..c3d5292 100644
+--- a/src/xenia/cpu/xex_module.cc
++++ b/src/xenia/cpu/xex_module.cc
+@@ -1246,6 +1246,30 @@ bool XexModule::Unload() {
+   return true;
+ }
+ 
++bool XexModule::GetPageSectionType(uint32_t address,
++                                   xex2_section_type* out_type) const {
++  if (!loaded_ || !base_address_ || address < base_address_ ||
++      address - base_address_ >= xex_security_info()->image_size) {
++    return false;
++  }
++  auto heap = memory()->LookupHeap(base_address_);
++  if (!heap) {
++    return false;
++  }
++  const uint32_t page = (address - base_address_) / heap->page_size();
++  auto sec_header = xex_security_info();
++  for (uint32_t i = 0, end = 0; i < sec_header->page_descriptor_count; i++) {
++    xex2_page_descriptor desc;
++    desc.value = xe::byte_swap(sec_header->page_descriptors[i].value);
++    end += desc.page_count;
++    if (page < end) {
++      *out_type = desc.info;
++      return true;
++    }
++  }
++  return false;
++}
++
+ bool XexModule::SetupLibraryImports(const std::string_view name,
+                                     const xex2_import_library* library) {
+   ExportResolver* kernel_resolver = nullptr;
+@@ -1281,6 +1305,12 @@ bool XexModule::SetupLibraryImports(const std::string_view name,
+ 
+     if (kernel_resolver) {
+       kernel_export = kernel_resolver->GetExportByOrdinal(name, ordinal);
++      // A module that enters user mode runs guest code no module claims, and
++      // every call site has to be translated for it, so before precompiling.
++      if (kernel_export &&
++          std::strcmp(kernel_export->name, "KeCreateUserMode") == 0) {
++        processor_->EnableDynamicCode();
++      }
+     } else if (user_module) {
+       user_export_addr = user_module->GetProcAddressByOrdinal(ordinal);
+     }
+diff --git a/src/xenia/cpu/xex_module.h b/src/xenia/cpu/xex_module.h
+index 7d01e48..45fa446 100644
+--- a/src/xenia/cpu/xex_module.h
++++ b/src/xenia/cpu/xex_module.h
+@@ -179,6 +179,9 @@ class XexModule : public xe::cpu::Module {
+   const uint32_t base_address() const { return base_address_; }
+   const bool is_dev_kit() const { return is_dev_kit_; }
+ 
++  // Section type of the image page containing `address`.
++  bool GetPageSectionType(uint32_t address, xex2_section_type* out_type) const;
++
+   // Gets an optional header. Returns nullptr if not found.
+   // Special case: if key & 0xFF == 0x00, this function will return the value,
+   // not a pointer! This assumes out_ptr points to uint32_t.
+diff --git a/src/xenia/kernel/kernel_state.cc b/src/xenia/kernel/kernel_state.cc
+index 7772d03..2aa11a1 100644
+--- a/src/xenia/kernel/kernel_state.cc
++++ b/src/xenia/kernel/kernel_state.cc
+@@ -467,6 +467,22 @@ object_ref<XModule> KernelState::GetModule(const std::string_view name,
+   return nullptr;
+ }
+ 
++object_ref<UserModule> KernelState::GetUserModuleForAddress(uint32_t address) {
++  auto global_lock = global_critical_region_.Acquire();
++  for (auto& user_module : user_modules_) {
++    if (user_module->module_format() != UserModule::kModuleFormatXex) {
++      continue;
++    }
++    auto xex_module = user_module->xex_module();
++    uint32_t base_address = xex_module->base_address();
++    if (address >= base_address &&
++        address - base_address < xex_module->xex_security_info()->image_size) {
++      return retain_object(user_module.get());
++    }
++  }
++  return nullptr;
++}
++
+ object_ref<XThread> KernelState::LaunchModule(object_ref<UserModule> module) {
+   if (!module->is_executable()) {
+     return nullptr;
+diff --git a/src/xenia/kernel/kernel_state.h b/src/xenia/kernel/kernel_state.h
+index 9b9e264..0bb4e80 100644
+--- a/src/xenia/kernel/kernel_state.h
++++ b/src/xenia/kernel/kernel_state.h
+@@ -243,6 +243,8 @@ class KernelState {
+   bool IsModuleLoaded(const std::string_view name);
+   object_ref<XModule> GetModule(const std::string_view name,
+                                 bool user_only = false);
++  // Returns the loaded XEX module whose image contains the guest address.
++  object_ref<UserModule> GetUserModuleForAddress(uint32_t address);
+ 
+   object_ref<XThread> LaunchModule(object_ref<UserModule> module);
+   object_ref<UserModule> GetExecutableModule();
+diff --git a/src/xenia/kernel/user_module.h b/src/xenia/kernel/user_module.h
+index f6bafbb..1aaaca7 100644
+--- a/src/xenia/kernel/user_module.h
++++ b/src/xenia/kernel/user_module.h
+@@ -48,6 +48,8 @@ class UserModule : public XModule {
+     kModuleFormatElf,
+   };
+ 
++  ModuleFormat module_format() const { return module_format_; }
++
+   const xe::cpu::XexModule* xex_module() const {
+     assert_true(module_format_ == kModuleFormatXex);
+     return reinterpret_cast<xe::cpu::XexModule*>(processor_module_);
+diff --git a/src/xenia/kernel/xboxkrnl/xboxkrnl_memory.cc b/src/xenia/kernel/xboxkrnl/xboxkrnl_memory.cc
+index 6918310..45b8ca6 100644
+--- a/src/xenia/kernel/xboxkrnl/xboxkrnl_memory.cc
++++ b/src/xenia/kernel/xboxkrnl/xboxkrnl_memory.cc
+@@ -12,6 +12,8 @@
+ #include <algorithm>
+ 
+ #include "xenia/base/logging.h"
++#include "xenia/cpu/processor.h"
++#include "xenia/cpu/xex_module.h"
+ #include "xenia/base/memory.h"
+ #include "xenia/kernel/kernel_state.h"
+ #include "xenia/kernel/util/shim_utils.h"
+@@ -869,6 +871,32 @@ dword_result_t KeGetImagePageTableEntry_entry(dword_t address,
+     returned_value |= 1;
+   }
+ 
++  // User mode maps a module from the PowerPC page protection in the low bits,
++  // PP in bits 0-1 and no-execute in bit 2. Only a title that enters user mode
++  // reads them, and bit 0 above means something else to the dashboard.
++  if (kernel_state->memory()->user_virtual_membase()) {
++    for (auto* module : kernel_state->processor()->GetModules()) {
++      auto* xex_module = dynamic_cast<cpu::XexModule*>(module);
++      xex2_section_type section_type;
++      if (!xex_module || xex_module->is_patch() ||
++          !xex_module->GetPageSectionType(address, &section_type)) {
++        continue;
++      }
++      switch (section_type) {
++        case XEX_SECTION_CODE:
++          returned_value = (returned_value & ~0b111u) | 0b011;
++          break;
++        case XEX_SECTION_DATA:
++          returned_value = (returned_value & ~0b111u) | 0b110;
++          break;
++        case XEX_SECTION_READONLY_DATA:
++          returned_value = (returned_value & ~0b111u) | 0b111;
++          break;
++      }
++      break;
++    }
++  }
++
+   return returned_value & 0x400FFFFF;  // this is actually the mask it applies
+                                        // to the final
+   // result before returning it
+@@ -938,6 +966,32 @@ dword_result_t MmIsAddressValid_entry(dword_t address,
+ 
+ DECLARE_XBOXKRNL_EXPORT1(MmIsAddressValid, kMemory, kImplemented);
+ 
++// A guest that writes code sweeps the instruction cache before running it, so
++// this is where anything already compiled from that memory has to be dropped.
++void KeSweepIcacheRange_entry(lpvoid_t address, dword_t length,
++                              const ppc_context_t& ctx) {
++  // UCL: only for a title that enters user mode, as no other was seen to need
++  // it.
++  if (!kernel_state()->processor()->dynamic_code_enabled()) {
++    return;
++  }
++  auto processor = ctx->processor;
++  const uint32_t start = address.guest_address();
++  processor->InvalidateCodeRange(start, length);
++  // Code is written through whichever address space the writer runs in and
++  // run from the other, so the range has to be forgotten under both names.
++  const uint32_t kernel_start = xe::Memory::UserModeKernelAddress(start);
++  if (kernel_start != start) {
++    processor->InvalidateCodeRange(kernel_start, length);
++  }
++  const uint32_t user_start = xe::Memory::KernelModeUserAddress(start);
++  if (user_start != start) {
++    processor->InvalidateCodeRange(user_start, length);
++  }
++}
++DECLARE_XBOXKRNL_EXPORT2(KeSweepIcacheRange, kMemory, kImplemented,
++                         kHighFrequency);
++
+ }  // namespace xboxkrnl
+ }  // namespace kernel
+ }  // namespace xe
+diff --git a/src/xenia/kernel/xboxkrnl/xboxkrnl_module_export_groups.inc b/src/xenia/kernel/xboxkrnl/xboxkrnl_module_export_groups.inc
+index 32fac9a..6b43eac 100644
+--- a/src/xenia/kernel/xboxkrnl/xboxkrnl_module_export_groups.inc
++++ b/src/xenia/kernel/xboxkrnl/xboxkrnl_module_export_groups.inc
+@@ -31,5 +31,6 @@ XE_MODULE_EXPORT_GROUP(xboxkrnl, Rtl)
+ XE_MODULE_EXPORT_GROUP(xboxkrnl, String)
+ XE_MODULE_EXPORT_GROUP(xboxkrnl, Threading)
+ XE_MODULE_EXPORT_GROUP(xboxkrnl, Usbcam)
++XE_MODULE_EXPORT_GROUP(xboxkrnl, UserMode)
+ XE_MODULE_EXPORT_GROUP(xboxkrnl, Video)
+ XE_MODULE_EXPORT_GROUP(xboxkrnl, XConfig)
+diff --git a/src/xenia/kernel/xboxkrnl/xboxkrnl_modules.cc b/src/xenia/kernel/xboxkrnl/xboxkrnl_modules.cc
+index de8842f..12487cf 100644
+--- a/src/xenia/kernel/xboxkrnl/xboxkrnl_modules.cc
++++ b/src/xenia/kernel/xboxkrnl/xboxkrnl_modules.cc
+@@ -10,6 +10,7 @@
+ #include "xenia/kernel/xboxkrnl/xboxkrnl_modules.h"
+ #include "titles/image_headers.h"
+ #include "xenia/base/logging.h"
++#include "xenia/cpu/processor.h"
+ #include "xenia/base/memory.h"
+ #include "xenia/kernel/kernel_state.h"
+ #include "xenia/kernel/user_module.h"
+@@ -91,6 +92,26 @@ dword_result_t XexGetModuleSection_entry(lpvoid_t hmodule, lpstring_t name,
+ }
+ DECLARE_XBOXKRNL_EXPORT1(XexGetModuleSection, kModules, kImplemented);
+ 
++// Returns the image base of the module containing pc (callers pass it to
++// RtlImageDirectoryEntryToData to find .pdata) and stores its loader entry. A
++// pc in no module returns 0 and leaves ldr_data_ptr alone.
++dword_result_t XexPcToFileHeader_entry(dword_t pc, lpdword_t ldr_data_ptr) {
++  // UCL: only for a title that enters user mode, as no other was seen to need
++  // it.
++  if (!kernel_state()->processor()->dynamic_code_enabled()) {
++    return 0;
++  }
++  auto module = kernel_state()->GetUserModuleForAddress(pc);
++  if (!module) {
++    return 0;
++  }
++  if (ldr_data_ptr) {
++    *ldr_data_ptr = module->hmodule_ptr();
++  }
++  return module->xex_module()->base_address();
++}
++DECLARE_XBOXKRNL_EXPORT1(XexPcToFileHeader, kModules, kImplemented);
++
+ inline const std::map<X_MODULE_FLAGS, std::string> xex_load_image_map = {
+     {TITLE_PROCESS, "Title Process"},
+     {TITLE_IMPORT, "Title Import"},
+diff --git a/src/xenia/kernel/xboxkrnl/xboxkrnl_rtl.cc b/src/xenia/kernel/xboxkrnl/xboxkrnl_rtl.cc
+index bac3de6..cc4bd0e 100644
+--- a/src/xenia/kernel/xboxkrnl/xboxkrnl_rtl.cc
++++ b/src/xenia/kernel/xboxkrnl/xboxkrnl_rtl.cc
+@@ -15,6 +15,8 @@
+ #include "xenia/base/atomic.h"
+ #include "xenia/base/chrono.h"
+ #include "xenia/base/pe_image.h"
++#include "xenia/base/utf8.h"
++#include "xenia/cpu/processor.h"
+ #include "xenia/kernel/kernel_state.h"
+ #include "xenia/kernel/user_module.h"
+ #include "xenia/kernel/util/shim_utils.h"
+@@ -881,6 +883,71 @@ void RtlGetStackLimits_entry(lpdword_t out_end, lpdword_t out_base,
+ }
+ DECLARE_XBOXKRNL_EXPORT1(RtlGetStackLimits, kNone, kImplemented);
+ 
++// The kernel's RtlCaptureContext is a system call and reports the iar after its
++// sc, where an unwinder finds no function entry and steps out to lr. The
++// caller's import thunk has no function entry either, so it stands in.
++static uint32_t CapturedContextIar(uint32_t lr) {
++  if (auto module = kernel_state()->GetUserModuleForAddress(lr)) {
++    for (const auto& library : *module->xex_module()->import_libraries()) {
++      if (!xe::utf8::equal_case(library.name, "xboxkrnl")) {
++        continue;
++      }
++      for (const auto& import : library.imports) {
++        if (import.ordinal == ordinals::RtlCaptureContext &&
++            import.thunk_address) {
++          return import.thunk_address;
++        }
++      }
++    }
++  }
++  return lr;
++}
++
++// The import thunk leaves the caller's registers in the guest context.
++void RtlCaptureContext_entry(lpvoid_t context_record,
++                             const ppc_context_t& ctx) {
++  // UCL: only for a title that enters user mode, as no other was seen to need
++  // it.
++  if (!kernel_state()->processor()->dynamic_code_enabled()) {
++    return;
++  }
++  auto p = context_record.as<uint8_t*>();
++  const uint32_t lr = static_cast<uint32_t>(ctx->lr);
++  const uint32_t xer = (uint32_t(ctx->xer_so) << 31) |
++                       (uint32_t(ctx->xer_ov) << 30) |
++                       (uint32_t(ctx->xer_ca) << 29);
++  xe::store_and_swap<uint32_t>(p + kContextFlags,
++                               kContextControl | kContextFloatingPoint |
++                                   kContextInteger | kContextVector);
++  xe::store_and_swap<uint32_t>(p + kContextMsr,
++                               static_cast<uint32_t>(ctx->msr));
++  xe::store_and_swap<uint32_t>(p + kContextIar, CapturedContextIar(lr));
++  xe::store_and_swap<uint32_t>(p + kContextLr, lr);
++  xe::store_and_swap<uint64_t>(p + kContextCtr, ctx->ctr);
++  for (size_t i = 0; i < 32; ++i) {
++    xe::store_and_swap<uint64_t>(p + kContextGpr + i * 8, ctx->r[i]);
++  }
++  xe::store_and_swap<uint32_t>(p + kContextCr,
++                               static_cast<uint32_t>(ctx->cr()));
++  xe::store_and_swap<uint32_t>(p + kContextXer, xer);
++  xe::store_and_swap<uint64_t>(p + kContextFpscr, ctx->fpscr.value);
++  for (size_t i = 0; i < 32; ++i) {
++    xe::store_and_swap<double>(p + kContextFpr + i * 8, ctx->f[i]);
++  }
++  xe::store_and_swap<uint32_t>(p + kContextUserModeControl, 0);
++  for (size_t i = 0; i < 4; ++i) {
++    xe::store_and_swap<uint32_t>(p + kContextVscr + i * 4,
++                                 ctx->vscr_vec.u32[i]);
++  }
++  for (size_t i = 0; i < 128; ++i) {
++    for (size_t j = 0; j < 4; ++j) {
++      xe::store_and_swap<uint32_t>(p + kContextVr + i * 16 + j * 4,
++                                   ctx->v[i].u32[j]);
++    }
++  }
++}
++DECLARE_XBOXKRNL_EXPORT1(RtlCaptureContext, kNone, kImplemented);
++
+ }  // namespace xboxkrnl
+ }  // namespace kernel
+ }  // namespace xe
+diff --git a/src/xenia/kernel/xboxkrnl/xboxkrnl_rtl.h b/src/xenia/kernel/xboxkrnl/xboxkrnl_rtl.h
+index 755bc5e..7c25187 100644
+--- a/src/xenia/kernel/xboxkrnl/xboxkrnl_rtl.h
++++ b/src/xenia/kernel/xboxkrnl/xboxkrnl_rtl.h
+@@ -16,6 +16,30 @@ namespace xe {
+ namespace kernel {
+ namespace xboxkrnl {
+ 
++// Guest CONTEXT record fields.
++constexpr uint32_t kContextFlags = 0x0;
++constexpr uint32_t kContextMsr = 0x4;
++constexpr uint32_t kContextIar = 0x8;
++constexpr uint32_t kContextLr = 0xC;
++constexpr uint32_t kContextCtr = 0x10;
++constexpr uint32_t kContextGpr = 0x18;
++constexpr uint32_t kContextCr = 0x118;
++constexpr uint32_t kContextXer = 0x11C;
++// A doubleword with the FPSCR in its low half, then the 32 FPRs.
++constexpr uint32_t kContextFpscr = 0x120;
++constexpr uint32_t kContextFpr = 0x128;
++// Whether the context is user mode's.
++constexpr uint32_t kContextUserModeControl = 0x228;
++// The VSCR as a vector register, then the 128 vector registers.
++constexpr uint32_t kContextVscr = 0x230;
++constexpr uint32_t kContextVr = 0x240;
++
++// CONTEXT flags.
++constexpr uint32_t kContextControl = 0x1;
++constexpr uint32_t kContextFloatingPoint = 0x2;
++constexpr uint32_t kContextInteger = 0x4;
++constexpr uint32_t kContextVector = 0x10;
++
+ struct X_RTL_CRITICAL_SECTION;
+ 
+ void xeRtlInitializeCriticalSection(X_RTL_CRITICAL_SECTION* cs,
+diff --git a/src/xenia/kernel/xboxkrnl/xboxkrnl_usermode.cc b/src/xenia/kernel/xboxkrnl/xboxkrnl_usermode.cc
+new file mode 100644
+index 0000000..81cfe74
+--- /dev/null
++++ b/src/xenia/kernel/xboxkrnl/xboxkrnl_usermode.cc
+@@ -0,0 +1,486 @@
++/**
++ ******************************************************************************
++ * Xenia : Xbox 360 Emulator Research Project                                 *
++ ******************************************************************************
++ * Copyright 2026 Ben Vanik. All rights reserved.                             *
++ * Released under the BSD license - see LICENSE in the root for more details. *
++ ******************************************************************************
++ */
++// Adapted from Xenia Edge / XeniOS (https://github.com/has207/xenia-edge, https://github.com/xenios-jp/XeniOS), user-mode work by Herman S. (has207), BSD-3-Clause.
++
++#include <algorithm>
++#include <atomic>
++#include <cstring>
++#include <memory>
++
++#include "xenia/base/byte_order.h"
++#include "xenia/base/literals.h"
++#include "xenia/base/logging.h"
++#include "xenia/base/threading.h"
++#include "xenia/cpu/processor.h"
++#include "xenia/kernel/kernel_state.h"
++#include "xenia/kernel/util/shim_utils.h"
++#include "xenia/kernel/xboxkrnl/xboxkrnl_private.h"
++#include "xenia/kernel/xboxkrnl/xboxkrnl_rtl.h"
++#include "xenia/kernel/xthread.h"
++#include "xenia/xbox.h"
++
++// User mode code and the handler it traps into run on per-thread host fibers.
++// User mode code runs against its own membase, see EnableUserModeViews.
++
++namespace xe {
++namespace kernel {
++namespace xboxkrnl {
++
++using namespace xe::literals;
++using cpu::ppc::PPCContext;
++
++namespace {
++
++// Trap frame layout. RuntimeHost uses the GPRs, lr and iar; ctr, cr and xer
++// sit in the upper control area of the 0x1C0-byte KTRAP_FRAME.
++constexpr uint32_t kKframesSize = 0x1C0;
++constexpr uint32_t kKframesGpr = 0x50;
++constexpr uint32_t kKframesMsr = 0x160;
++constexpr uint32_t kKframesCtr = 0x1A0;
++constexpr uint32_t kKframesLr = 0x1A8;
++constexpr uint32_t kKframesIar = 0x1AC;
++constexpr uint32_t kKframesCr = 0x1B4;
++constexpr uint32_t kKframesXer = 0x1B8;
++
++// MSR[PR], which a trap frame from user mode carries.
++constexpr uint32_t kMsrUserMode = 0x4000;
++
++constexpr uint32_t kReturnSentinel = 0xBCBCBCBC;
++// Keeps the handler clear of the frame that called KeEnterUserMode.
++constexpr uint64_t kHandlerStackGap = 0x100;
++// Host JIT stack size per user-mode fiber (guest stack lives in guest RAM).
++constexpr size_t kUserModeFiberStackSize = 2_MiB;
++
++uint32_t GetXer(const PPCContext* context) {
++  return (uint32_t(context->xer_so) << 31) | (uint32_t(context->xer_ov) << 30) |
++         (uint32_t(context->xer_ca) << 29);
++}
++
++void SetXer(PPCContext* context, uint32_t xer) {
++  context->xer_so = (xer >> 31) & 1;
++  context->xer_ov = (xer >> 30) & 1;
++  context->xer_ca = (xer >> 29) & 1;
++}
++
++void SaveKframes(PPCContext* context, uint8_t* kframes, uint32_t iar) {
++  std::memset(kframes, 0, kKframesSize);
++  for (size_t i = 0; i < 32; ++i) {
++    xe::store_and_swap<uint64_t>(kframes + kKframesGpr + i * 8, context->r[i]);
++  }
++  xe::store_and_swap<uint64_t>(kframes + kKframesCtr, context->ctr);
++  xe::store_and_swap<uint32_t>(kframes + kKframesCr, uint32_t(context->cr()));
++  xe::store_and_swap<uint32_t>(kframes + kKframesXer, GetXer(context));
++  xe::store_and_swap<uint32_t>(kframes + kKframesMsr,
++                               uint32_t(context->msr) | kMsrUserMode);
++  xe::store_and_swap<uint32_t>(kframes + kKframesLr, uint32_t(context->lr));
++  xe::store_and_swap<uint32_t>(kframes + kKframesIar, iar);
++}
++
++uint32_t LoadKframes(PPCContext* context, const uint8_t* kframes) {
++  for (size_t i = 0; i < 32; ++i) {
++    context->r[i] = xe::load_and_swap<uint64_t>(kframes + kKframesGpr + i * 8);
++  }
++  context->ctr = xe::load_and_swap<uint64_t>(kframes + kKframesCtr);
++  context->set_cr(xe::load_and_swap<uint32_t>(kframes + kKframesCr));
++  SetXer(context, xe::load_and_swap<uint32_t>(kframes + kKframesXer));
++  context->lr = xe::load_and_swap<uint32_t>(kframes + kKframesLr);
++  return xe::load_and_swap<uint32_t>(kframes + kKframesIar);
++}
++
++// Whether |fiber| runs user code or the trap handler for |user_mode|.
++bool IsUserModeFiber(XThread::UserMode* user_mode,
++                     xe::threading::Fiber* fiber) {
++  if (fiber == user_mode->handler_fiber.get()) {
++    return true;
++  }
++  for (auto& user_fiber : user_mode->fibers) {
++    if (fiber == user_fiber->fiber.get()) {
++      return true;
++    }
++  }
++  return false;
++}
++
++// Runs guest code from a host frame that nothing returns to.
++void RunGuest(XThread* thread, cpu::Function* function, uint32_t address) {
++  if (!function) {
++    XELOGE("User mode: no guest code at {:08X}", address);
++    return;
++  }
++  function->Call(thread->thread_state(), kReturnSentinel);
++}
++
++void RunGuest(XThread* thread, uint32_t address) {
++  RunGuest(
++      thread,
++      thread->thread_state()->context()->processor->ResolveFunction(address),
++      address);
++}
++
++// Exchanges |state| into the context, recorded so leaving user mode undoes it.
++void PushStackpointState(PPCContext* context, XThread::UserMode* user_mode,
++                         void* state) {
++  context->processor->backend()->SwapStackpointState(context, state);
++  user_mode->swapped_stackpoint_states.push_back(state);
++}
++
++void PopStackpointState(PPCContext* context, XThread::UserMode* user_mode) {
++  if (user_mode->swapped_stackpoint_states.empty()) {
++    return;
++  }
++  context->processor->backend()->SwapStackpointState(
++      context, user_mode->swapped_stackpoint_states.back());
++  user_mode->swapped_stackpoint_states.pop_back();
++}
++
++// Resumes KeEnterUserMode on the kernel fiber and never returns.
++void LeaveUserMode(XThread* thread, uint32_t value) {
++  auto user_mode = thread->user_mode();
++  auto context = thread->thread_state()->context();
++  user_mode->in_user_code = false;
++  user_mode->leave_value = value;
++  context->virtual_membase = kernel_memory()->virtual_membase();
++  auto& registers = user_mode->kernel_registers;
++  std::memcpy(context->r, registers.r, sizeof(registers.r));
++  context->ctr = registers.ctr;
++  context->lr = registers.lr;
++  context->set_cr(registers.cr);
++  SetXer(context, registers.xer);
++  while (!user_mode->swapped_stackpoint_states.empty()) {
++    PopStackpointState(context, user_mode);
++  }
++  user_mode->kernel_fiber->SwitchTo();
++}
++
++bool UserModeSyscall(PPCContext* context) {
++  XThread* thread = XThread::GetCurrentThread();
++  auto user_mode = thread ? thread->user_mode() : nullptr;
++  if (!user_mode || !user_mode->in_user_code) {
++    return false;
++  }
++  auto trapped = user_mode->running;
++  user_mode->in_user_code = false;
++  context->virtual_membase = kernel_memory()->virtual_membase();
++  const uint32_t resume_address = uint32_t(context->scratch);
++  auto kframes = context->TranslateVirtual<uint8_t*>(user_mode->kframes);
++  SaveKframes(context, kframes, resume_address);
++  trapped->resume_address = resume_address;
++  trapped->stack_pointer = uint32_t(context->r[1]);
++  trapped->handler_returned = false;
++  user_mode->parked.push_back(trapped);
++  user_mode->trapped = trapped;
++
++  auto& registers = user_mode->kernel_registers;
++  context->r[1] = (registers.r[1] - kHandlerStackGap) & ~uint64_t(0xF);
++  context->r[2] = registers.r[2];
++  context->r[13] = registers.r[13];
++  context->r[3] = 0;
++  context->r[4] = user_mode->kframes;
++  context->lr = kReturnSentinel;
++  PushStackpointState(context, user_mode, user_mode->handler_stackpoint_state);
++  context->processor->backend()->PrepareForReentry(context);
++  user_mode->handler_fiber->Restart();
++  user_mode->handler_fiber->SwitchTo();
++
++  // Back on the trapped fiber, because the handler returned or because the
++  // kernel entered user mode again to resume this trap.
++  user_mode->running = trapped;
++  if (!trapped->handler_returned) {
++    // KeEnterUserMode loaded the resumed registers and stackpoints.
++    return true;
++  }
++  PopStackpointState(context, user_mode);
++  auto parked_trap =
++      std::find(user_mode->parked.begin(), user_mode->parked.end(), trapped);
++  if (parked_trap != user_mode->parked.end()) {
++    user_mode->parked.erase(parked_trap);
++  }
++
++  // The handler returned, so resume from the frame it may have redirected.
++  const uint32_t address = LoadKframes(context, kframes);
++  context->virtual_membase = kernel_memory()->user_virtual_membase();
++  user_mode->in_user_code = true;
++  if (address != resume_address) {
++    // The handler redirected the trap rather than resuming it.
++    RunGuest(thread, address);
++    XELOGE("User mode: code at {:08X} returned without leaving user mode",
++           address);
++    LeaveUserMode(thread, 0);
++  }
++  return true;
++}
++
++std::unique_ptr<XThread::UserMode::UserFiber> CreateUserFiber(
++    XThread* thread, PPCContext* context) {
++  auto user_fiber = std::make_unique<XThread::UserMode::UserFiber>();
++  xe::threading::Fiber::CreationParameters fiber_params;
++  fiber_params.stack_size = kUserModeFiberStackSize;
++  user_fiber->fiber = xe::threading::Fiber::Create(
++      fiber_params, [thread, user_fiber = user_fiber.get()]() {
++        RunGuest(thread, user_fiber->entry_address);
++        XELOGE("User mode: code at {:08X} returned without leaving user mode",
++               user_fiber->entry_address);
++        LeaveUserMode(thread, 0);
++      });
++  user_fiber->stackpoint_state =
++      context->processor->backend()->CreateStackpointState();
++  return user_fiber;
++}
++
++XThread::UserMode* CreateUserMode(XThread* thread, PPCContext* context) {
++  auto user_mode = std::make_unique<XThread::UserMode>();
++  xe::threading::Fiber::CreationParameters fiber_params;
++  fiber_params.stack_size = kUserModeFiberStackSize;
++  user_mode->handler_fiber =
++      xe::threading::Fiber::Create(fiber_params, [thread]() {
++        auto user_mode = thread->user_mode();
++        RunGuest(thread, user_mode->handler_function, user_mode->handler);
++        // The handler returned rather than leaving user mode.
++        auto trapped = user_mode->trapped;
++        trapped->handler_returned = true;
++        trapped->fiber->SwitchTo();
++      });
++  user_mode->handler_stackpoint_state =
++      context->processor->backend()->CreateStackpointState();
++  user_mode->kframes = kernel_state()->memory()->SystemHeapAlloc(kKframesSize);
++  auto result = user_mode.get();
++  thread->set_user_mode(std::move(user_mode));
++  return result;
++}
++
++}  // namespace
++
++dword_result_t KeCreateUserMode_entry(dword_t unknown, lpvoid_t descriptor,
++                                      const ppc_context_t& context) {
++  // User code runs on its own host fibers, so the backend has to keep their
++  // stackpoint records apart.
++  auto backend = context->processor->backend();
++  void* stackpoint_probe = backend->CreateStackpointState();
++  if (!stackpoint_probe) {
++    XELOGE("KeCreateUserMode: the backend keeps no per-stack records");
++    return X_STATUS_NOT_SUPPORTED;
++  }
++  backend->DestroyStackpointState(stackpoint_probe);
++  if (!kernel_memory()->EnableUserModeViews()) {
++    return X_STATUS_NO_MEMORY;
++  }
++  context->processor->EnableDynamicCode();
++  context->processor->set_syscall_hook(&UserModeSyscall);
++  XELOGI("KeCreateUserMode: enabled user mode address space and syscall hook");
++  return X_STATUS_SUCCESS;
++}
++DECLARE_XBOXKRNL_EXPORT2(KeCreateUserMode, kThreading, kImplemented, kSketchy);
++
++dword_result_t KeDeleteUserMode_entry(dword_t handle) {
++  return X_STATUS_SUCCESS;
++}
++DECLARE_XBOXKRNL_EXPORT1(KeDeleteUserMode, kThreading, kImplemented);
++
++// Returns the value KeLeaveUserMode is called with.
++dword_result_t KeEnterUserMode_entry(lpvoid_t user_context, dword_t handler,
++                                     lpvoid_t nonvolatile_save, dword_t unknown,
++                                     const ppc_context_t& context) {
++  XThread* thread = XThread::GetCurrentThread();
++  PPCContext* guest_context = context.value();
++  if (!kernel_memory()->user_virtual_membase()) {
++    XELOGE("KeEnterUserMode without a user mode address space");
++    return 0;
++  }
++  auto user_mode = thread->user_mode();
++  if (user_mode &&
++      IsUserModeFiber(user_mode, xe::threading::Fiber::GetCurrentFiber())) {
++    XELOGE("KeEnterUserMode from user mode is not supported");
++    return 0;
++  }
++  if (!user_mode) {
++    user_mode = CreateUserMode(thread, guest_context);
++  }
++
++  auto& registers = user_mode->kernel_registers;
++  std::memcpy(registers.r, guest_context->r, sizeof(registers.r));
++  registers.ctr = guest_context->ctr;
++  registers.lr = guest_context->lr;
++  registers.cr = uint32_t(guest_context->cr());
++  registers.xer = GetXer(guest_context);
++  if (!user_mode->handler_function || user_mode->handler != handler) {
++    user_mode->handler = handler;
++    user_mode->handler_function =
++        guest_context->processor->ResolveFunction(handler);
++  }
++
++  auto p = user_context.as<const uint8_t*>();
++  for (size_t i = 0; i < 32; ++i) {
++    guest_context->r[i] = xe::load_and_swap<uint64_t>(p + kContextGpr + i * 8);
++  }
++  guest_context->ctr = xe::load_and_swap<uint64_t>(p + kContextCtr);
++  guest_context->lr = xe::load_and_swap<uint32_t>(p + kContextLr);
++  guest_context->set_cr(xe::load_and_swap<uint32_t>(p + kContextCr));
++  SetXer(guest_context, xe::load_and_swap<uint32_t>(p + kContextXer));
++  const uint32_t entry_address = xe::load_and_swap<uint32_t>(p + kContextIar);
++  if (!guest_context->r[1]) {
++    // A context with no stack pointer borrows the lower half of the remaining
++    // kernel stack so trap servicing runs above it without overwriting frames.
++    const uint32_t kernel_sp = uint32_t(registers.r[1]);
++    const uint32_t limit = thread->stack_limit();
++    const uint32_t user_sp =
++        limit && limit < kernel_sp
++            ? (limit + (kernel_sp - limit) / 2) & ~uint32_t(0xF)
++            : kernel_sp;
++    guest_context->r[1] = user_sp;
++    static std::atomic<bool> reported{false};
++    if (!reported.exchange(true)) {
++      XELOGW(
++          "KeEnterUserMode: the context at {:08X} names no stack. User mode "
++          "runs at {:08X} on the kernel stack",
++          user_context.guest_address(), user_sp);
++    }
++  }
++
++  if (!xe::threading::Fiber::GetCurrentFiber()) {
++    user_mode->adopted_fiber = xe::threading::Fiber::CreateFromThread();
++  }
++  user_mode->kernel_fiber = xe::threading::Fiber::GetCurrentFiber();
++  guest_context->virtual_membase = kernel_memory()->user_virtual_membase();
++
++  // The kernel services a trap by entering again at the instruction after it,
++  // with the stack pointer it trapped with, so that fiber continues in place.
++  XThread::UserMode::UserFiber* target = nullptr;
++  for (size_t i = user_mode->parked.size(); i-- > 0;) {
++    auto parked = user_mode->parked[i];
++    if (parked->resume_address == entry_address &&
++        parked->stack_pointer == uint32_t(guest_context->r[1])) {
++      target = parked;
++      break;
++    }
++  }
++  if (target) {
++    // Traps parked after it belong to calls that already finished.
++    while (user_mode->parked.back() != target) {
++      user_mode->parked.pop_back();
++    }
++    user_mode->parked.pop_back();
++    PushStackpointState(guest_context, user_mode, target->stackpoint_state);
++  } else {
++    // Guest stacks grow down, so an entry at or above a parked trap's stack
++    // pointer has overwritten its frames.
++    while (!user_mode->parked.empty() &&
++           user_mode->parked.back()->stack_pointer <=
++               uint32_t(guest_context->r[1])) {
++      user_mode->parked.pop_back();
++    }
++    for (auto& user_fiber : user_mode->fibers) {
++      if (std::find(user_mode->parked.begin(), user_mode->parked.end(),
++                    user_fiber.get()) == user_mode->parked.end()) {
++        target = user_fiber.get();
++        break;
++      }
++    }
++    if (!target) {
++      user_mode->fibers.push_back(CreateUserFiber(thread, guest_context));
++      target = user_mode->fibers.back().get();
++    }
++    target->entry_address = entry_address;
++    PushStackpointState(guest_context, user_mode, target->stackpoint_state);
++    guest_context->processor->backend()->PrepareForReentry(guest_context);
++    target->fiber->Restart();
++  }
++  user_mode->running = target;
++  user_mode->in_user_code = true;
++  target->fiber->SwitchTo();
++  return user_mode->leave_value;
++}
++DECLARE_XBOXKRNL_EXPORT3(KeEnterUserMode, kThreading, kImplemented,
++                         kHighFrequency, kSketchy);
++
++void KeLeaveUserMode_entry(dword_t value) {
++  XThread* thread = XThread::GetCurrentThread();
++  auto user_mode = thread ? thread->user_mode() : nullptr;
++  if (!user_mode ||
++      xe::threading::Fiber::GetCurrentFiber() == user_mode->kernel_fiber) {
++    XELOGE("KeLeaveUserMode({}) outside user mode", uint32_t(value));
++    return;
++  }
++  LeaveUserMode(thread, value);
++}
++DECLARE_XBOXKRNL_EXPORT3(KeLeaveUserMode, kThreading, kImplemented,
++                         kHighFrequency, kSketchy);
++
++void KeContextFromKframes_entry(lpvoid_t kframes, lpvoid_t context) {
++  auto k = kframes.as<const uint8_t*>();
++  auto p = context.as<uint8_t*>();
++  const uint32_t flags = xe::load_and_swap<uint32_t>(p + kContextFlags);
++  // The kernel side only resumes user mode from a context that says so.
++  xe::store_and_swap<uint32_t>(
++      p + kContextUserModeControl,
++      (xe::load_and_swap<uint32_t>(k + kKframesMsr) & kMsrUserMode) ? 1 : 0);
++  if (flags & kContextControl) {
++    xe::store_and_swap<uint32_t>(p + kContextMsr,
++                                 xe::load_and_swap<uint32_t>(k + kKframesMsr));
++    xe::store_and_swap<uint32_t>(p + kContextIar,
++                                 xe::load_and_swap<uint32_t>(k + kKframesIar));
++    xe::store_and_swap<uint32_t>(p + kContextLr,
++                                 xe::load_and_swap<uint32_t>(k + kKframesLr));
++    xe::store_and_swap<uint64_t>(p + kContextCtr,
++                                 xe::load_and_swap<uint64_t>(k + kKframesCtr));
++  }
++  // RuntimeHost asks for control and integer state; the kframes carry no
++  // floating point or vector registers, which user mode shares with the
++  // kernel.
++  if (flags & kContextInteger) {
++    std::memcpy(p + kContextGpr, k + kKframesGpr, 32 * 8);
++    xe::store_and_swap<uint32_t>(p + kContextCr,
++                                 xe::load_and_swap<uint32_t>(k + kKframesCr));
++    xe::store_and_swap<uint32_t>(p + kContextXer,
++                                 xe::load_and_swap<uint32_t>(k + kKframesXer));
++  }
++}
++DECLARE_XBOXKRNL_EXPORT2(KeContextFromKframes, kThreading, kImplemented,
++                         kHighFrequency);
++
++void KeContextToKframes_entry(lpvoid_t kframes, lpvoid_t context,
++                              dword_t flags) {
++  auto k = kframes.as<uint8_t*>();
++  auto p = context.as<const uint8_t*>();
++  if (flags & kContextControl) {
++    xe::store_and_swap<uint32_t>(k + kKframesIar,
++                                 xe::load_and_swap<uint32_t>(p + kContextIar));
++    xe::store_and_swap<uint32_t>(k + kKframesLr,
++                                 xe::load_and_swap<uint32_t>(p + kContextLr));
++    xe::store_and_swap<uint64_t>(k + kKframesCtr,
++                                 xe::load_and_swap<uint64_t>(p + kContextCtr));
++  }
++  if (flags & kContextInteger) {
++    std::memcpy(k + kKframesGpr, p + kContextGpr, 32 * 8);
++    xe::store_and_swap<uint32_t>(k + kKframesCr,
++                                 xe::load_and_swap<uint32_t>(p + kContextCr));
++    xe::store_and_swap<uint32_t>(k + kKframesXer,
++                                 xe::load_and_swap<uint32_t>(p + kContextXer));
++  }
++}
++DECLARE_XBOXKRNL_EXPORT1(KeContextToKframes, kThreading, kImplemented);
++
++// The user mode alias maps the backing direct memory directly, so there is no
++// separate software TLB to flush.
++void KeFlushUserModeCurrentTb_entry() {}
++DECLARE_XBOXKRNL_EXPORT1(KeFlushUserModeCurrentTb, kMemory, kImplemented);
++
++void KeFlushUserModeTb_entry() {}
++DECLARE_XBOXKRNL_EXPORT1(KeFlushUserModeTb, kMemory, kImplemented);
++
++void KeFlushCurrentEntireTb_entry() {}
++DECLARE_XBOXKRNL_EXPORT1(KeFlushCurrentEntireTb, kMemory, kImplemented);
++
++void KeFlushEntireTb_entry() {}
++DECLARE_XBOXKRNL_EXPORT1(KeFlushEntireTb, kMemory, kImplemented);
++
++}  // namespace xboxkrnl
++}  // namespace kernel
++}  // namespace xe
++
++DECLARE_XBOXKRNL_EMPTY_REGISTER_EXPORTS(UserMode);
+diff --git a/src/xenia/kernel/xthread.cc b/src/xenia/kernel/xthread.cc
+index 40c1fc6..7acfed5 100644
+--- a/src/xenia/kernel/xthread.cc
++++ b/src/xenia/kernel/xthread.cc
+@@ -87,6 +87,16 @@ XThread::~XThread() {
+ 
+   thread_.reset();
+ 
++  if (user_mode_) {
++    auto backend = emulator()->processor()->backend();
++    for (auto& user_fiber : user_mode_->fibers) {
++      backend->DestroyStackpointState(user_fiber->stackpoint_state);
++    }
++    backend->DestroyStackpointState(user_mode_->handler_stackpoint_state);
++    kernel_state()->memory()->SystemHeapFree(user_mode_->kframes);
++    user_mode_.reset();
++  }
++
+   if (thread_state_) {
+     delete thread_state_;
+   }
+diff --git a/src/xenia/kernel/xthread.h b/src/xenia/kernel/xthread.h
+index 711fc80..3280d03 100644
+--- a/src/xenia/kernel/xthread.h
++++ b/src/xenia/kernel/xthread.h
+@@ -32,6 +32,9 @@
+ #include "xenia/xbox.h"
+ 
+ namespace xe {
++namespace cpu {
++class Function;
++}  // namespace cpu
+ namespace kernel {
+ 
+ constexpr fourcc_t kThreadSaveSignature = make_fourcc("THRD");
+@@ -518,6 +521,62 @@ class XThread : public XObject, public cpu::Thread {
+ 
+   xe::threading::Thread* thread() { return thread_.get(); }
+ 
++  // Guest user mode state, created by the first KeEnterUserMode.
++  struct UserMode {
++    // A host stack that user code runs on. The kernel services a trap by
++    // leaving user mode and entering again at the instruction after it, so a
++    // fiber parked in a trap keeps its host call frames for that resume.
++    struct UserFiber {
++      std::unique_ptr<xe::threading::Fiber> fiber;
++      // Backend stackpoint record for this stack.
++      void* stackpoint_state = nullptr;
++      // Where a fresh entry starts.
++      uint32_t entry_address = 0;
++      // Where the parked trap resumes, and the guest stack pointer it had.
++      uint32_t resume_address = 0;
++      uint32_t stack_pointer = 0;
++      // Set when the handler returned instead of leaving user mode.
++      bool handler_returned = false;
++    };
++    std::vector<std::unique_ptr<UserFiber>> fibers;
++    // Fibers parked in a trap, most recent last.
++    std::vector<UserFiber*> parked;
++    // The fiber user code last ran on.
++    UserFiber* running = nullptr;
++    // The fiber whose trap the handler is running for.
++    UserFiber* trapped = nullptr;
++    // Runs the trap handler, so leaving user mode from it leaves the trapped
++    // fiber's frames intact.
++    std::unique_ptr<xe::threading::Fiber> handler_fiber;
++    void* handler_stackpoint_state = nullptr;
++    // Stackpoint states exchanged into the context since the kernel entered
++    // user mode, exchanged back in reverse on leave.
++    std::vector<void*> swapped_stackpoint_states;
++    // Suspended in KeEnterUserMode while user code runs.
++    xe::threading::Fiber* kernel_fiber = nullptr;
++    // Owns kernel_fiber when the thread has not adopted one yet.
++    std::unique_ptr<xe::threading::Fiber> adopted_fiber;
++    // Integer and control registers from KeEnterUserMode, restored on leave.
++    struct {
++      uint64_t r[32];
++      uint64_t ctr;
++      uint64_t lr;
++      uint32_t cr;
++      uint32_t xer;
++    } kernel_registers;
++    uint32_t handler = 0;
++    // Resolved once per handler rather than on every trap.
++    cpu::Function* handler_function = nullptr;
++    // Guest buffer the handler receives as the trapped register frame.
++    uint32_t kframes = 0;
++    uint32_t leave_value = 0;
++    bool in_user_code = false;
++  };
++  UserMode* user_mode() const { return user_mode_.get(); }
++  void set_user_mode(std::unique_ptr<UserMode> user_mode) {
++    user_mode_ = std::move(user_mode);
++  }
++
+   virtual bool Save(ByteStream* stream) override;
+   static object_ref<XThread> Restore(KernelState* kernel_state,
+                                      ByteStream* stream);
+@@ -581,6 +640,8 @@ class XThread : public XObject, public cpu::Thread {
+   uint32_t reentry_address_ = 0;
+ #endif
+ 
++  std::unique_ptr<UserMode> user_mode_;
++
+   std::mutex thread_lock_;
+ };
+ 
+diff --git a/src/xenia/memory.cc b/src/xenia/memory.cc
+index 7c26a3d..3212b8c 100644
+--- a/src/xenia/memory.cc
++++ b/src/xenia/memory.cc
+@@ -12,6 +12,7 @@
+ #include <algorithm>
+ #include <cstring>
+ #include <random>
++#include <type_traits>
+ 
+ #include "third_party/fmt/include/fmt/format.h"
+ #include "xenia/base/assert.h"
+@@ -165,6 +166,7 @@ Memory::~Memory() {
+ 
+   // Unmap all views and close mapping.
+   if (mapping_ != xe::memory::kFileMappingHandleInvalid) {
++    UnmapUserViews();
+     UnmapViews();
+     xe::memory::CloseFileMappingHandle(mapping_, file_name_);
+     mapping_base_ = nullptr;
+@@ -389,6 +391,46 @@ void Memory::UnmapViews() {
+   }
+ }
+ 
++bool Memory::MapUserViews(uint8_t* user_membase) {
++  // The alias replaces the raw physical view, which user mode cannot reach.
++  static_assert(xe::countof(map_info) ==
++                std::extent_v<decltype(Memory::user_views_)>);
++  uint64_t granularity_mask = ~uint64_t(system_allocation_granularity_ - 1);
++  size_t count = 0;
++  auto map = [&](uint64_t start, uint64_t end, uint64_t target) {
++    const size_t length = size_t(end - start + 1);
++    auto view = reinterpret_cast<uint8_t*>(xe::memory::MapFileView(
++        mapping_, user_membase + start, length,
++        xe::memory::PageAccess::kReadWrite, target & granularity_mask));
++    user_views_[count++] = {view, length};
++    return view != nullptr;
++  };
++  // Physical memory, at the file offset the 0xA0000000 view starts from.
++  bool mapped =
++      map(kUserAliasBase, kUserAliasBase + kUserAliasSize - 1, 0x100000000ull);
++  for (size_t n = 0; mapped && n < xe::countof(map_info) - 1; n++) {
++    const uint64_t start = map_info[n].virtual_address_start;
++    uint64_t end = map_info[n].virtual_address_end;
++    if (start < kUserAliasBase) {
++      end = std::min(end, uint64_t(kUserAliasBase) - 1);
++    }
++    mapped = map(start, end, map_info[n].target_address);
++  }
++  if (!mapped) {
++    UnmapUserViews();
++  }
++  return mapped;
++}
++
++void Memory::UnmapUserViews() {
++  for (auto& view : user_views_) {
++    if (view.base) {
++      xe::memory::UnmapFileView(mapping_, view.base, view.length);
++    }
++    view = {};
++  }
++}
++
+ void Memory::Reset() {
+   heaps_.v00000000.Reset();
+   heaps_.v40000000.Reset();
+@@ -615,10 +657,16 @@ bool Memory::AccessViolationCallback(
+   // Access via physical_membase_ is special, when need to bypass everything
+   // (for instance, for a data provider to actually write the data) so only
+   // triggering callbacks on virtual memory regions.
+-  if (reinterpret_cast<size_t>(host_address) <
+-          reinterpret_cast<size_t>(virtual_membase_) ||
+-      reinterpret_cast<size_t>(host_address) >=
+-          reinterpret_cast<size_t>(physical_membase_)) {
++  const size_t host = reinterpret_cast<size_t>(host_address);
++  const size_t user_membase = reinterpret_cast<size_t>(user_virtual_membase());
++  // The user mode views are mapped read-write and never protected again, so
++  // no watch, MMIO range or no-access page applies to them.
++  const bool user_mode = user_membase && host - user_membase < 0x100000000ull;
++  if (user_mode) {
++    return false;
++  }
++  if (host < reinterpret_cast<size_t>(virtual_membase_) ||
++      host >= reinterpret_cast<size_t>(physical_membase_)) {
+     return false;
+   }
+   uint32_t virtual_address = HostToGuestVirtual(host_address);
+@@ -838,6 +886,32 @@ void Memory::ReleaseTitleAllocations(
+          released_size);
+ }
+ 
++bool Memory::EnableUserModeViews() {
++  auto global_lock = global_critical_region_.Acquire();
++  if (user_virtual_membase()) {
++    return true;
++  }
++  const uint64_t layout_end = reinterpret_cast<uint64_t>(physical_membase_) +
++                              0x20000000ull + system_allocation_granularity_;
++  // Low 32 bits clear like the kernel membase, which the JIT may rely on.
++  for (uint64_t base = xe::round_up(layout_end, 1ull << 32);
++       base < (1ull << 47); base += 1ull << 32) {
++    if (MapUserViews(reinterpret_cast<uint8_t*>(base))) {
++      user_virtual_membase_.store(reinterpret_cast<uint8_t*>(base),
++                                  std::memory_order_relaxed);
++      break;
++    }
++  }
++  if (!user_virtual_membase()) {
++    XELOGE("Memory: unable to map the user mode address space");
++    return false;
++  }
++  mmio_handler_->SetUserMembase(user_virtual_membase());
++  XELOGI("Memory: user mode virtual membase {}",
++         static_cast<void*>(user_virtual_membase()));
++  return true;
++}
++
+ void Memory::DumpMap() {
+   XELOGE("==================================================================");
+   XELOGE("Memory Dump");
+diff --git a/src/xenia/memory.h b/src/xenia/memory.h
+index eb72699..271446a 100644
+--- a/src/xenia/memory.h
++++ b/src/xenia/memory.h
+@@ -11,6 +11,7 @@
+ #define XENIA_MEMORY_H_
+ 
+ #include <array>
++#include <atomic>
+ #include <cstdint>
+ #include <functional>
+ #include <map>
+@@ -668,6 +669,28 @@ class Memory {
+   // Frees memory allocated with SystemHeapAlloc.
+   void SystemHeapFree(uint32_t address, uint32_t* out_region_size = nullptr);
+ 
++  // Maps the address space user mode code runs in, which shows 64 KB physical
++  // memory at 0x20000000-0x3FFFFFFF. Titles without user mode never create it.
++  bool EnableUserModeViews();
++
++  // Base of the user mode address space, null until it is created.
++  inline uint8_t* user_virtual_membase() const {
++    return user_virtual_membase_.load(std::memory_order_relaxed);
++  }
++
++  // The kernel address with the same contents as a user mode address.
++  static uint32_t UserModeKernelAddress(uint32_t user_address) {
++    return user_address - kUserAliasBase < kUserAliasSize
++               ? user_address + 0x80000000
++               : user_address;
++  }
++  // The inverse of UserModeKernelAddress.
++  static uint32_t KernelModeUserAddress(uint32_t kernel_address) {
++    return kernel_address - 0xA0000000 < kUserAliasSize
++               ? kernel_address - 0x80000000
++               : kernel_address;
++  }
++
+   // Gets the heap for the address space containing the given address.
+   XE_NOALIAS
+   const BaseHeap* LookupHeap(uint32_t address) const;
+@@ -716,6 +739,11 @@ class Memory {
+  private:
+   int MapViews(uint8_t* mapping_base);
+   void UnmapViews();
++  bool MapUserViews(uint8_t* user_membase);
++  void UnmapUserViews();
++
++  static constexpr uint32_t kUserAliasBase = 0x20000000;
++  static constexpr uint32_t kUserAliasSize = 0x20000000;
+ 
+   // Heaps titles allocate from. Executable images are released on unload.
+   std::array<BaseHeap*, 6> GetTitleHeaps();
+@@ -752,6 +780,11 @@ class Memory {
+     };
+     uint8_t* all_views[9];
+   } views_ = {{0}};
++  std::atomic<uint8_t*> user_virtual_membase_{nullptr};
++  struct {
++    uint8_t* base;
++    size_t length;
++  } user_views_[9] = {};
+ 
+   std::unique_ptr<cpu::MMIOHandler> mmio_handler_;
+ 
