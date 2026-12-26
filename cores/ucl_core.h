@@ -58,7 +58,15 @@ typedef struct UclHost {
     int32_t (*pose)(void* user, UclPose* out);
     /* after each picture the title shows */
     void (*frame)(void* user);
+    /* What the phone's camera sees: writes the next picture that came since the last call, a JPEG, and
+     * returns its size, or 0. A core looks at `size` first: an older UCL does not have it. The phone sends
+     * them only while a core calls this, so call it only when the user wants the title to have them. */
+    uint32_t (*picture)(void* user, uint8_t* out, uint32_t size);
 } UclHost;
+/* what every UCL gives */
+#define UCL_HOST_MIN_SIZE offsetof(UclHost, picture)
+/* No picture is larger. */
+#define UCL_PICTURE_MAX 65536
 
 /* Paths are UTF-8. */
 typedef struct UclStart {

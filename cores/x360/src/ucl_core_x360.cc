@@ -4,8 +4,10 @@
 // tree (see README.md). UCL gives the window and the controllers; the rest is Xenia as it is, with
 // its settings (F6, `xenia-canary.config.toml` in the title's data folder) and its own log.
 
+#include <algorithm>
 #include <atomic>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -122,12 +124,12 @@ UCL_CORE_EXPORT const char* ucl_core_name(void) {
 }
 
 UCL_CORE_EXPORT int32_t ucl_core_run(const UclHost* host, const UclStart* start) {
-  if (host->size < sizeof(UclHost) || start->size < UCL_START_MIN_SIZE) {
+  if (host->size < UCL_HOST_MIN_SIZE || start->size < UCL_START_MIN_SIZE) {
     return 1;
   }
   // Copied: Xenia's threads outlive this call.
   static UclHost kept_host;
-  kept_host = *host;
+  std::memcpy(&kept_host, host, std::min(size_t(host->size), sizeof(kept_host)));
   ucl::embed::parent_window = start->window;
   ucl::embed::host = &kept_host;
   return Run(*start);

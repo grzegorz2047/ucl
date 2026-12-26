@@ -21,6 +21,8 @@ use crate::hle::era_winrt::{
 };
 use crate::util::{HRESULT, S_OK};
 
+pub mod picture;
+
 const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;
 const E_POINTER: HRESULT = 0x8000_4003_u32 as i32;
 const E_BOUNDS: HRESULT = 0x8000_000B_u32 as i32;
@@ -230,6 +232,7 @@ pub fn xmp1_to_kinect_v2_joints(pose: &Xmp1Pose) -> [KinectJoint; KINECT_V2_JOIN
 
 struct MotionState {
     latest: Xmp1Pose,
+    pictures: picture::Pictures,
     packets: u64,
     guest_frames: u64,
     guest_bodies: u64,
@@ -243,6 +246,7 @@ fn motion_state() -> &'static Mutex<MotionState> {
     MOTION.get_or_init(|| {
         Mutex::new(MotionState {
             latest: Xmp1Pose::default(),
+            pictures: picture::Pictures::default(),
             packets: 0,
             guest_frames: 0,
             guest_bodies: 0,
@@ -254,6 +258,11 @@ fn motion_state() -> &'static Mutex<MotionState> {
 /// The last pose the receiver took; without `received_at` none came yet.
 pub fn latest_pose() -> Xmp1Pose {
     motion_state().lock().unwrap().latest.clone()
+}
+
+/// The next picture of the phone's camera, a JPEG. The phone sends them only while this is asked for.
+pub fn next_picture() -> Option<Vec<u8>> {
+    motion_state().lock().unwrap().pictures.next(Instant::now())
 }
 
 /// Start the HTTP `XMP1` receiver (default `127.0.0.1:8360`, override with `UCL_KINECT_BIND`
@@ -320,7 +329,7 @@ fn handle_xmp1_connection(mut stream: std::net::TcpStream) -> std::io::Result<()
             k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok())?
         })
         .unwrap_or(0)
-        .min(2048);
+        .min(if path == "/api/motion/picture" { picture::MAX_BODY } else { 2048 });
 
     if head.lines().any(|l| {
         l.split_once(':')
@@ -333,7 +342,7 @@ fn handle_xmp1_connection(mut stream: std::net::TcpStream) -> std::io::Result<()
     let mut body = Vec::with_capacity(content_len);
     body.extend_from_slice(&buf[header_end..total]);
     while body.len() < content_len {
-        let mut tmp = [0u8; 512];
+        let mut tmp = [0u8; 4096];
         let want = (content_len - body.len()).min(tmp.len());
         let n = stream.read(&mut tmp[..want])?;
         if n == 0 {
@@ -351,12 +360,19 @@ fn handle_xmp1_connection(mut stream: std::net::TcpStream) -> std::io::Result<()
                 (
                     "200 OK",
                     format!(
-                        "{{\"ok\":true,\"packets\":{},\"guest_skeleton_bound\":true,\"guest_skeleton_frames\":{},\"guest_skeleton_bodies\":{}}}",
-                        st.packets, st.guest_frames, st.guest_bodies
+                        "{{\"ok\":true,\"packets\":{},\"guest_skeleton_bound\":true,\"guest_skeleton_frames\":{},\"guest_skeleton_bodies\":{},\"picture\":{}}}",
+                        st.packets, st.guest_frames, st.guest_bodies, u8::from(st.pictures.wanted(Instant::now()))
                     ),
                 )
             } else {
                 ("400 Bad Request", "{\"ok\":false,\"error\":\"invalid XMP1 frame\"}".to_string())
+            }
+        }
+        ("POST", "/api/motion/picture") => {
+            if motion_state().lock().unwrap().pictures.add(&body, Instant::now()) {
+                ("200 OK", "{\"ok\":true,\"picture\":1}".to_string())
+            } else {
+                ("409 Conflict", "{\"ok\":false,\"picture\":0,\"error\":\"no picture, or none is wanted\"}".to_string())
             }
         }
         ("GET", "/api/motion/status") => {
@@ -370,8 +386,9 @@ fn handle_xmp1_connection(mut stream: std::net::TcpStream) -> std::io::Result<()
             (
                 "200 OK",
                 format!(
-                    "{{\"enabled\":true,\"paired\":true,\"tracked\":{},\"packets\":{},\"sequence\":{},\"age_ms\":{},\"guest_sensor_ready\":true,\"guest_skeleton_bound\":true,\"guest_skeleton_frames\":{},\"guest_skeleton_bodies\":{}}}",
-                    tracked, st.packets, st.latest.sequence, age_ms.min(999999), st.guest_frames, st.guest_bodies
+                    "{{\"enabled\":true,\"paired\":true,\"tracked\":{},\"packets\":{},\"sequence\":{},\"age_ms\":{},\"guest_sensor_ready\":true,\"guest_skeleton_bound\":true,\"guest_skeleton_frames\":{},\"guest_skeleton_bodies\":{},\"picture\":{}}}",
+                    tracked, st.packets, st.latest.sequence, age_ms.min(999999), st.guest_frames, st.guest_bodies,
+                    u8::from(st.pictures.wanted(Instant::now()))
                 ),
             )
         }

@@ -15,6 +15,7 @@ pub struct Host {
     rumble: unsafe extern "C" fn(*mut c_void, u32, u16, u16),
     pose: unsafe extern "C" fn(*mut c_void, *mut [u32; 84]) -> i32,
     frame: unsafe extern "C" fn(*mut c_void),
+    picture: unsafe extern "C" fn(*mut c_void, *mut u8, u32) -> u32,
 }
 
 #[repr(C)]
@@ -86,6 +87,10 @@ pub unsafe extern "C" fn ucl_core_run(host: &Host, start: &Start) -> i32 {
         return 13;
     }
     (host.rumble)(host.user, 3, 0, 0);
+    let mut picture = [0u8; 64];
+    if (host.picture)(host.user, picture.as_mut_ptr(), picture.len() as u32) != 0 {
+        return 17; // no phone sends any
+    }
     for _ in 0..3 {
         (host.frame)(host.user);
     }

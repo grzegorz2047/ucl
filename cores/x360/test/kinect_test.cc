@@ -6,6 +6,7 @@
 #include <map>
 
 #include "kinect/body.h"
+#include "kinect/camera_picture.h"
 #include "kinect/code.h"
 #include "kinect/microphone.h"
 #include "kinect/picture.h"
@@ -739,6 +740,40 @@ void Microphones() {
 
 }  // namespace
 
+void CameraPicture() {
+  // Left half red, right half blue; the lower half darker.
+  constexpr int kW = 160, kH = 120;
+  std::vector<uint8_t> rgb(kW * kH * 3), scaled, mosaic(kMosaicBytes), uyvy(kUyvyBytes);
+  for (int y = 0; y < kH; ++y) {
+    for (int x = 0; x < kW; ++x) {
+      rgb[(y * kW + x) * 3 + (x < kW / 2 ? 0 : 2)] = y < kH / 2 ? 200 : 100;
+    }
+  }
+  ScalePicture(rgb.data(), kW, kH, scaled);
+  CHECK(scaled.size() == kPixels * 3);
+  const auto at = [&](int x, int y, int channel) { return scaled[(size_t(y) * kWidth + x) * 3 + channel]; };
+  CHECK(at(0, 0, 0) == 200 && at(0, 0, 1) == 0 && at(0, 0, 2) == 0);
+  CHECK(at(639, 479, 0) == 0 && at(639, 479, 2) == 100);
+  CHECK(at(319, 10, 0) + at(320, 10, 0) == 200 && at(319, 10, 0) > at(320, 10, 0));
+  CHECK(at(10, 239, 0) == 163 && at(10, 240, 0) == 138);  // 5 to 3, rounded
+  MosaicPicture(scaled, mosaic.data());
+  // G R / B G
+  CHECK(mosaic[0] == 0 && mosaic[1] == 200 && mosaic[640] == 0 && mosaic[641] == 0);
+  CHECK(mosaic[600] == 0 && mosaic[601] == 0 && mosaic[640 + 600] == 200);
+  UyvyPicture(scaled, uyvy.data());
+  CHECK(uyvy[0] == 94 && uyvy[1] == 60 && uyvy[2] == 228 && uyvy[3] == 60);
+  // One of its own size and one of a single pixel stay as they are.
+  std::vector<uint8_t> whole(kPixels * 3);
+  for (size_t n = 0; n < whole.size(); ++n) {
+    whole[n] = uint8_t(n * 7);
+  }
+  ScalePicture(whole.data(), kWidth, kHeight, scaled);
+  CHECK(scaled == whole);
+  const uint8_t one[3] = {1, 2, 255};
+  ScalePicture(one, 1, 1, scaled);
+  CHECK(scaled[0] == 1 && scaled[1] == 2 && scaled[2] == 255 && scaled.back() == 255);
+}
+
 int main() {
   BodyIsAnAdult();
   BodyKeepsItsPlace();
@@ -750,6 +785,7 @@ int main() {
   SticksBringTheBodyBack();
   DepthPicture();
   ColorPicture();
+  CameraPicture();
   PicturesStayInside();
   Instructions();
   SkeletonFunction();

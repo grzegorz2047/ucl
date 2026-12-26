@@ -208,6 +208,7 @@ struct Host {
     rumble: unsafe extern "C" fn(*mut c_void, u32, u16, u16),
     pose: unsafe extern "C" fn(*mut c_void, *mut Pose) -> i32,
     frame: unsafe extern "C" fn(*mut c_void),
+    picture: unsafe extern "C" fn(*mut c_void, *mut u8, u32) -> u32,
 }
 
 #[repr(C)]
@@ -321,6 +322,17 @@ unsafe extern "C" fn on_pose(_: *mut c_void, out: *mut Pose) -> i32 {
         joints: pose.joints.map(|j| [j.x, j.y, j.z, j.confidence]),
     };
     1
+}
+
+unsafe extern "C" fn on_picture(_: *mut c_void, out: *mut u8, size: u32) -> u32 {
+    kinect::ensure_xmp1_receiver();
+    match kinect::next_picture() {
+        Some(jpeg) if !out.is_null() && jpeg.len() <= size as usize => {
+            std::ptr::copy_nonoverlapping(jpeg.as_ptr(), out, jpeg.len());
+            jpeg.len() as u32
+        }
+        _ => 0,
+    }
 }
 
 static FRAMES: AtomicU64 = AtomicU64::new(0);
@@ -494,6 +506,7 @@ fn run_core(title: &Title) -> Result<i32, String> {
                 rumble: on_rumble,
                 pose: on_pose,
                 frame: on_frame,
+                picture: on_picture,
             };
             let packages: Vec<_> = packages.iter().map(|p| p.as_ptr()).collect();
             let discs: Vec<_> = discs.iter().map(|d| d.as_ref().map_or(std::ptr::null(), |d| d.as_ptr())).collect();
@@ -562,12 +575,13 @@ mod tests {
     fn the_structures_are_those_of_the_header() {
         assert_eq!((size_of::<Pad>(), offset_of!(Pad, sticks)), (16, 8));
         assert_eq!((size_of::<Pose>(), offset_of!(Pose, joints)), (336, 16));
-        assert_eq!((size_of::<Host>(), offset_of!(Host, user), offset_of!(Host, frame)), (56, 8, 48));
+        assert_eq!((size_of::<Host>(), offset_of!(Host, user), offset_of!(Host, picture)), (64, 8, 56));
         assert_eq!((size_of::<Start>(), offset_of!(Start, window), offset_of!(Start, save_dir)), (64, 8, 32));
         assert_eq!((offset_of!(Start, packages), offset_of!(Start, disc_count)), (40, 60));
         let header = include_str!("../../../cores/ucl_core.h").replace('\r', "");
         assert!(header.contains(&format!("#define UCL_CORE_ABI {ABI}\n")));
         assert!(header.contains(&format!("#define UCL_CORE_AGAIN {AGAIN}\n")));
+        assert!(header.contains(&format!("#define UCL_PICTURE_MAX {}\n", kinect::picture::MAX_JPEG)));
     }
 
     #[test]

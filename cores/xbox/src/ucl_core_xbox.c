@@ -150,10 +150,10 @@ UCL_CORE_EXPORT const char *ucl_core_name(void)
 UCL_CORE_EXPORT int32_t ucl_core_run(const UclHost *host, const UclStart *start)
 {
     static UclHost kept;
-    if (host->size < sizeof(UclHost) || start->size < UCL_START_MIN_SIZE) {
+    if (host->size < UCL_HOST_MIN_SIZE || start->size < UCL_START_MIN_SIZE) {
         return 1;
     }
-    kept = *host;
+    memcpy(&kept, host, host->size < sizeof(kept) ? host->size : sizeof(kept));
     ucl_xbox_host = host = &kept;
 
     char path[512];

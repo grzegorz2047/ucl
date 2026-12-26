@@ -27,10 +27,12 @@
 #include <vector>
 
 #include "kinect/body.h"
+#include "kinect/camera_picture.h"
 #include "kinect/kinect.h"
 #include "kinect/picture.h"
 #include "kinect/player.h"
 #include "kinect/stand_in.h"
+#include "third_party/stb/stb_image.h"
 #include "ucl_embed.h"
 #include "xenia/base/cvar.h"
 #include "xenia/base/logging.h"
@@ -54,6 +56,10 @@
 DEFINE_bool(kinect_with_controller, false,
             "Use the phone as Kinect in titles that can also be played with a "
             "controller.",
+            "Kinect");
+DEFINE_bool(kinect_camera_picture, false,
+            "Show the title what the phone's camera sees, if the phone sends "
+            "it, and not a drawn figure. The title may keep pictures.",
             "Kinect");
 
 namespace ucl {
@@ -502,6 +508,8 @@ class Camera {
   bool Read(Pending& read, bool depth);
   void Work();
   void Complete(const Pending& request);
+  // Whether scaled_ has what the phone's camera sees.
+  bool PhonePicture();
 
   KernelState* kernel_;
   Memory* memory_;
@@ -524,7 +532,9 @@ class Camera {
   uint32_t last_color_ = 0;
   uint8_t generation_ = 0;
   std::vector<uint16_t> depth_;
-  std::vector<uint8_t> figure_;
+  std::vector<uint8_t> figure_, jpeg_, scaled_;
+  Clock::time_point picture_until_{};
+  bool told_picture_ = false;
 };
 
 // --- The title ---
@@ -636,9 +646,13 @@ bool Camera::Read(Pending& read, bool depth) {
   if (depth) {
     DrawDepth(body, depth_);
     bytes == kDepthBytes ? WordDepth(depth_, out) : PackDepth(depth_, out);
+  } else if (PhonePicture()) {
+    bytes == kUyvyBytes ? UyvyPicture(scaled_, out) : MosaicPicture(scaled_, out);
   } else {
     DrawFigure(body, figure_);
     bytes == kUyvyBytes ? UyvyFigure(figure_, out) : MosaicFigure(figure_, out);
+  }
+  if (!depth) {
     const WriteAccess access(memory_, read.request_ptr, sizeof(*request));
     request->settings_generation = generation_;
   }
@@ -649,6 +663,32 @@ bool Camera::Read(Pending& read, bool depth) {
   read.status = X_STATUS_SUCCESS;
   read.bytes = uint32_t(bytes);
   return true;
+}
+
+bool Camera::PhonePicture() {
+  if (!cvars::kinect_camera_picture || !embed::host || !embed::host->picture) {
+    picture_until_ = {};
+    return false;
+  }
+  const auto now = Clock::now();
+  jpeg_.resize(UCL_PICTURE_MAX);
+  const uint32_t size =
+      embed::host->picture(embed::host->user, jpeg_.data(), uint32_t(jpeg_.size()));
+  int width = 0, height = 0, channels = 0;
+  // From the network: small, or not looked at.
+  if (size && stbi_info_from_memory(jpeg_.data(), int(size), &width, &height, &channels) &&
+      width <= kWidth && height <= kHeight) {
+    if (uint8_t* rgb = stbi_load_from_memory(jpeg_.data(), int(size), &width, &height, &channels, 3)) {
+      ScalePicture(rgb, width, height, scaled_);
+      stbi_image_free(rgb);
+      picture_until_ = now + kPictureLifetime;
+      if (!told_picture_) {
+        told_picture_ = true;
+        XELOGI("Kinect: the title's colour camera shows what the phone sees");
+      }
+    }
+  }
+  return now < picture_until_;
 }
 
 void Camera::Complete(const Pending& request) {

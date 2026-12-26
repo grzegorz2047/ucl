@@ -54,6 +54,10 @@ If the phone loses you and does not find you again, hold both sticks of a contro
 pose for up to 10 seconds, so that it does not stay in its pause. `avatar_height`, `avatar_weight` (-100 to 100)
 and `avatar_female` under `[Kinect]` are the figure of your avatar where a title has one; Xenia shows no avatars.
 
+Where a title shows its colour camera, as Kinect Sports does in its replays, it gets a drawn figure of you.
+With `kinect_camera_picture = true` under `[Kinect]` it gets what the camera sees, if the page sends that: only then
+does UCL ask for it, and it keeps the last picture in memory only. The title itself may save photos of you.
+
 The code is ported from [TrinityX360](https://github.com/grzegorz2047/TrinityX360) v1.0.10; the files
 name their sources and licences.
 
