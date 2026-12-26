@@ -1,0 +1,13 @@
+[package]
+name = "testcore"
+description = "Stand-in for an emulator core, for the test of UCL's core interface."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+name = "ucl_testcore"
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+test = false

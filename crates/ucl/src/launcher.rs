@@ -300,6 +300,9 @@ pub fn run_with(target: &Path, args: &[String], in_process: bool) -> i32 {
 }
 
 fn run_with_opts(target: &Path, args: &[String], menu: bool, in_process: bool) -> i32 {
+    if let Some(title) = crate::cores::title_at(target) {
+        return crate::cores::run(&title, in_process);
+    }
     let (root, explicit_exe, title) = match resolve_location(target) {
         Ok(x) => x,
         Err(e) => {

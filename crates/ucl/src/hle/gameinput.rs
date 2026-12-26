@@ -153,6 +153,21 @@ fn xinput() -> Option<(GetState, SetState)> {
     f.map(|(g, s)| unsafe { (std::mem::transmute::<usize, GetState>(g), std::mem::transmute::<usize, SetState>(s)) })
 }
 
+/// One XInput slot as it is: the buttons, the two triggers, the sticks (left x, left y, right x,
+/// right y). None: no controller there. For titles whose console numbers its controllers (`cores`).
+pub(crate) fn xinput_slot(slot: u32) -> Option<(u16, [u8; 2], [i16; 4])> {
+    let (get, _) = xinput()?;
+    let mut x = XInputState::default();
+    let found = unsafe { get(slot, &mut x) } == 0;
+    found.then_some((x.buttons, [x.left_trigger, x.right_trigger], [x.lx, x.ly, x.rx, x.ry]))
+}
+
+pub(crate) fn xinput_rumble(slot: u32, low: u16, high: u16) {
+    if let Some((_, set)) = xinput() {
+        unsafe { set(slot, &[low, high]) };
+    }
+}
+
 /// the XInput user index that answered last
 static PAD: AtomicU32 = AtomicU32::new(0);
 /// a controller answered the last poll (connect / disconnect are logged)
