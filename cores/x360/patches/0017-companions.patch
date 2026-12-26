@@ -1,0 +1,108 @@
+Titles: add-ons, updates and discs that UCL found
+
+UCL looks for a title's packages and its other discs (crates/xbox-formats/src/companions.rs). The
+packages are installed before the title starts (src/titles/companions.cc), and a title that asks for
+another disc gets it without a file dialog. XamSwapCancel was missing.
+
+XamSwapCancel is from TrinityX360 v1.0.10 (https://github.com/grzegorz2047/TrinityX360), its fix 51
+(BSD-3-Clause).
+
+diff --git a/src/xenia/app/xenia_main.cc b/src/xenia/app/xenia_main.cc
+index 840fbeb..ba9ec73 100644
+--- a/src/xenia/app/xenia_main.cc
++++ b/src/xenia/app/xenia_main.cc
+@@ -791,6 +791,8 @@ void EmulatorApp::EmulatorThread() {
+     // Normalize the path and make absolute.
+     auto abs_path = std::filesystem::absolute(path);
+ 
++    ucl::titles::InstallPackages(emulator_.get());
++
+     result = app_context().CallInUIThread(
+         [this, abs_path]() { return emulator_window_->RunTitle(abs_path); });
+     if (XFAILED(result)) {
+diff --git a/src/xenia/kernel/kernel_state.cc b/src/xenia/kernel/kernel_state.cc
+index d33e7cc..7772d03 100644
+--- a/src/xenia/kernel/kernel_state.cc
++++ b/src/xenia/kernel/kernel_state.cc
+@@ -7,12 +7,14 @@
+  ******************************************************************************
+  */
+ 
++#include <algorithm>
+ #include <ranges>
+ 
+ #include "xenia/kernel/kernel_state.h"
+ 
+ #include "kinect/kinect.h"
+ #include "titles/exception_loop.h"
++#include "ucl_embed.h"
+ #include "xenia/apu/audio_system.h"
+ #include "xenia/apu/xma_decoder.h"
+ #include "xenia/base/byte_stream.h"
+@@ -778,7 +780,15 @@ X_RESULT KernelState::ApplyTitleUpdate(
+     return X_STATUS_SUCCESS;
+   }
+ 
+-  auto patch_module = LoadTitleUpdate(&title_updates.front(), title_module);
++  // UCL: with several installed, the one it chose.
++  auto title_update = std::ranges::find_if(title_updates, [](const auto& data) {
++    return data.file_name() == ucl::titles::ChosenUpdate();
++  });
++  if (title_update == title_updates.end()) {
++    title_update = title_updates.begin();
++  }
++
++  auto patch_module = LoadTitleUpdate(&*title_update, title_module);
+   if (!patch_module) {
+     return X_STATUS_SUCCESS;
+   }
+diff --git a/src/xenia/kernel/xam/xam_content.cc b/src/xenia/kernel/xam/xam_content.cc
+index 6274666..394ebd7 100644
+--- a/src/xenia/kernel/xam/xam_content.cc
++++ b/src/xenia/kernel/xam/xam_content.cc
+@@ -8,6 +8,7 @@
+  */
+ 
+ #include "kinect/kinect.h"
++#include "ucl_embed.h"
+ #include "xenia/base/logging.h"
+ #include "xenia/base/math.h"
+ #include "xenia/base/string_util.h"
+@@ -882,18 +883,33 @@ dword_result_t XamSwapDisc_entry(
+   std::u16string text_message = xe::load_and_swap<std::u16string>(
+       kernel_state()->memory()->TranslateVirtual(error_message->stringTextPtr));
+ 
+-  const std::filesystem::path new_disc_path =
+-      kernel_state()->emulator()->GetNewDiscPath(xe::to_utf8(text_message));
+-  XELOGI("GetNewDiscPath returned path {}.", new_disc_path);
++  // UCL: the disc it found, else the one the user picks.
++  std::filesystem::path new_disc_path = ucl::titles::DiscPath(disc_number);
++  if (new_disc_path.empty()) {
++    new_disc_path =
++        kernel_state()->emulator()->GetNewDiscPath(xe::to_utf8(text_message));
++  }
++  XELOGI("Disc {} is {}.", disc_number.value(), new_disc_path);
+ 
+   // TODO(Gliniak): Implement checking if inserted file is requested one
+-  kernel_state()->emulator()->MountPath(new_disc_path, mount_path);
++  if (kernel_state()->emulator()->MountPath(new_disc_path, mount_path) ==
++      X_STATUS_SUCCESS) {
++    // UCL: an executable the title starts now is on that disc.
++    kernel_state()
++        ->GetKernelModule<XamModule>("xam.xex")
++        ->loader_data()
++        .host_path = xe::path_to_utf8(new_disc_path);
++  }
+   completion_event();
+ 
+   return X_ERROR_SUCCESS;
+ }
+ DECLARE_XAM_EXPORT1(XamSwapDisc, kContent, kSketchy);
+ 
++// UCL: the title no longer waits for a disc. A swap has ended when it returns.
++dword_result_t XamSwapCancel_entry() { return X_ERROR_SUCCESS; }
++DECLARE_XAM_EXPORT1(XamSwapCancel, kContent, kStub);
++
+ dword_result_t XamLoaderGetDvdTrayState_entry() {
+   return static_cast<uint8_t>(kernel_state()->smc()->GetTrayState());
+ }

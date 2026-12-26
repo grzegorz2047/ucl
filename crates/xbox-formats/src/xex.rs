@@ -98,6 +98,12 @@ pub(crate) mod tests {
         b
     }
 
+    pub(crate) fn sample_disc(title_id: u32, disc: u8, discs: u8) -> Vec<u8> {
+        let mut b = sample(title_id, true);
+        b[0x40 + 0x12..0x40 + 0x14].copy_from_slice(&[disc, discs]);
+        b
+    }
+
     #[test]
     fn reads_the_execution_info() {
         let x = parse(&sample(0x4D53_0000, true)).unwrap();

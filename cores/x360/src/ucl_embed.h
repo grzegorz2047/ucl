@@ -3,11 +3,14 @@
 #define UCL_EMBED_H
 
 #include <cstdint>
+#include <filesystem>
 #include <memory>
+#include <string>
 
 #include "ucl_core.h"
 
 namespace xe {
+class Emulator;
 namespace hid {
 class InputDriver;
 }  // namespace hid
@@ -42,6 +45,15 @@ namespace titles {
 // and after that the change.
 void PrepareSettings(uint32_t title_id);
 void ApplySettings();
+
+// The files UCL found for the title (companions.cc): add-ons, an update, its other discs.
+void SetCompanions(const UclStart& start);
+// Installs the packages that are not yet, before the title starts. Not on the window's thread.
+void InstallPackages(xe::Emulator* emulator);
+// The name of the update to use; empty: any that is installed.
+const std::string& ChosenUpdate();
+// From 1. Empty: not known.
+std::filesystem::path DiscPath(uint32_t number);
 
 }  // namespace titles
 }  // namespace ucl

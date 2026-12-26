@@ -12,6 +12,7 @@
 #ifndef UCL_CORE_H
 #define UCL_CORE_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -67,7 +68,15 @@ typedef struct UclStart {
     const char* title_path; /* the disc image, the package or the executable */
     const char* data_dir; /* this title's folder: caches, settings */
     const char* save_dir; /* its saves, which UCL backs up */
+    /* The rest is for the Xbox 360. A core looks at `size` first: an older UCL does not have it. */
+    /* add-ons and at most one update to install before the title starts */
+    const char* const* packages;
+    /* the title's discs by their number less one, null where it was not found */
+    const char* const* discs;
+    uint32_t package_count, disc_count;
 } UclStart;
+/* what every UCL gives */
+#define UCL_START_MIN_SIZE offsetof(UclStart, packages)
 
 #ifdef _WIN32
 #define UCL_CORE_EXPORT __declspec(dllexport)

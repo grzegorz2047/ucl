@@ -96,6 +96,7 @@ int32_t Run(const UclStart& start) {
     running = context;
   }
   ucl::titles::PrepareSettings(start.title_id);
+  ucl::titles::SetCompanions(start);
   int32_t result = 1;
   if (app->OnInitialize()) {
     result = context->RunMainMessageLoop();
@@ -121,7 +122,7 @@ UCL_CORE_EXPORT const char* ucl_core_name(void) {
 }
 
 UCL_CORE_EXPORT int32_t ucl_core_run(const UclHost* host, const UclStart* start) {
-  if (host->size < sizeof(UclHost) || start->size < sizeof(UclStart)) {
+  if (host->size < sizeof(UclHost) || start->size < UCL_START_MIN_SIZE) {
     return 1;
   }
   // Copied: Xenia's threads outlive this call.

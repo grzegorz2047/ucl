@@ -248,6 +248,8 @@ mod tests {
             name: None,
             picture: None,
             disc: 2,
+            discs: 0,
+            media_id: 0,
         });
         assert_eq!((t.console, t.container, t.disc), ("Xbox 360", "disc image", 2));
         assert_eq!((t.title_id.as_str(), t.name.as_str()), ("4D530A01", "Some Game"));
