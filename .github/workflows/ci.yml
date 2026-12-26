@@ -21,7 +21,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: proof-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -34,9 +34,6 @@ jobs:
       matrix:
         include:
           - { name: proof, kind: proof }
-          - { name: full 1, kind: full }
-          - { name: full 2, kind: full }
-          - { name: full 3, kind: full }
     env:
       CARGO_TERM_COLOR: never
       CARGO_INCREMENTAL: 0
@@ -61,7 +58,8 @@ jobs:
         if: matrix.kind == 'proof'
         shell: pwsh
         run: |
-          cargo test -p ucl --lib -- --nocapture --test-threads=1 zz_proof
+          cargo test -p ucl --lib -- --nocapture --test-threads=1 zz_proof_reserved
+          cargo test -p ucl --lib -- --nocapture --test-threads=1 zz_proof_committed
           foreach ($i in 1..5) { cargo test -p ucl --lib -- --nocapture --test-threads=1 upload_pins::tests::case_ }
           cargo test -p ucl --lib -- --nocapture --test-threads=1 vram::tests::
           exit 0

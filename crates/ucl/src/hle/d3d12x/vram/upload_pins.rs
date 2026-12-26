@@ -451,9 +451,9 @@ mod tests {
         Some((dev, tex.unwrap()))
     }
 
-    /// A texture whose one tile can be unmapped: `UpdateTileMappings` takes reserved resources only,
-    /// a committed one loses the device (which every test of the process shares).
-    fn one_tile_tex() -> Option<(ID3D12Device, ID3D12Resource)> {
+    /// A texture whose tiles can be unmapped, and how many it has (the adapter says):
+    /// `UpdateTileMappings` takes reserved resources only.
+    fn reserved_tex() -> Option<(ID3D12Device, ID3D12Resource, u32)> {
         let (dev, tex) = test_tex()?;
         let desc = D3D12_RESOURCE_DESC { Layout: D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE, ..unsafe { tex.GetDesc() } };
         let mut reserved: Option<ID3D12Resource> = None;
@@ -461,20 +461,28 @@ mod tests {
         let reserved = reserved.unwrap();
         let mut tiles = 0;
         unsafe { dev.GetResourceTiling(&reserved, Some(&mut tiles), None, None, None, 0, std::ptr::null_mut()) };
-        assert_eq!(tiles, 1);
-        Some((dev, reserved))
+        assert!(tiles > 0);
+        Some((dev, reserved, tiles))
     }
 
     #[test]
-    fn zz_proof_unmap_of_committed_and_reserved() {
-        for (what, tex) in [("reserved", one_tile_tex()), ("committed", test_tex())] {
-            let (dev, tex) = tex.unwrap();
-            let mut pages = unsafe { Pages::new(&dev) }.expect("pages");
-            let before = unsafe { dev.GetDeviceRemovedReason() };
-            let signaled = unsafe { pages.unmap(&tex, 1) };
-            std::thread::sleep(std::time::Duration::from_secs(1));
-            println!("PROOF {what}: before {before:?}, signaled {signaled}, after {:?}", unsafe { dev.GetDeviceRemovedReason() });
-        }
+    fn zz_proof_reserved() {
+        let (dev, tex, n) = reserved_tex().unwrap();
+        let mut pages = unsafe { Pages::new(&dev) }.expect("pages");
+        let before = unsafe { dev.GetDeviceRemovedReason() };
+        let signaled = unsafe { pages.unmap(&tex, n) };
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        println!("PROOF reserved tiles {n}: before {before:?}, signaled {signaled}, after {:?}", unsafe { dev.GetDeviceRemovedReason() });
+    }
+
+    #[test]
+    fn zz_proof_committed() {
+        let (dev, tex, n) = test_tex().map(|(d, t)| (d, t, 1)).unwrap();
+        let mut pages = unsafe { Pages::new(&dev) }.expect("pages");
+        let before = unsafe { dev.GetDeviceRemovedReason() };
+        let signaled = unsafe { pages.unmap(&tex, n) };
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        println!("PROOF committed tiles {n}: before {before:?}, signaled {signaled}, after {:?}", unsafe { dev.GetDeviceRemovedReason() });
     }
 
     #[test]
@@ -567,7 +575,7 @@ mod tests {
 
     #[test]
     fn case_a_b_held_unmap_stays_held_in_pages_until_pin_and_fence_clear() {
-        let Some((dev, tex)) = one_tile_tex() else {
+        let Some((dev, tex, tiles)) = reserved_tex() else {
             crate::gpu::recomp::runner::skip_test("no GPU with reserved textures for held_unmap integration test");
             return;
         };
@@ -586,7 +594,7 @@ mod tests {
         let push_held = |pages: &mut Pages| {
             pages.held_unmaps.push(HeldUnmap {
                 res: tex.clone(),
-                total: 1,
+                total: tiles,
                 used: Vec::new(),
                 used_extra: Vec::new(),
                 level_tiles: Vec::new(),
