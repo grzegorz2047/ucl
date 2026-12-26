@@ -6,6 +6,8 @@
 to UCL is [`../ucl_core.h`](../ucl_core.h). UCL itself builds and runs without it; only Xbox 360
 titles need it, as `cores\ucl_x360.dll` next to `ucl.exe`.
 
+[`PARITY.md`](PARITY.md) lists the fixes of TrinityX360 and what became of each here.
+
 None of Xenia's source is in this repository, and no key: `build.py` fetches the sources.
 
 ## Build
@@ -79,6 +81,9 @@ neither has nor fetches: put your own into `harmonix-keys.txt` in the title's da
 hexadecimal digits each or as a C array (`0x12, 0x34, …`). UCL knows them by their SHA-256 and skips
 anything else; `ucl.log` says whether the one that the title needs was there. The file is read when
 the title sets its key, so restart the title after a change.
+
+A new title starts in the language of Windows; Console > Open console settings, in the menu of the title's window,
+changes it.
 
 ### Add-ons, updates and discs
 
