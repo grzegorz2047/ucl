@@ -1246,9 +1246,37 @@ unsafe fn unwind(ctx: &mut windows_sys::Win32::System::Diagnostics::Debug::CONTE
     out
 }
 
-/// `UCL_THREAD_DUMP_AT`: every other thread of the process stopped for a moment – where it is
-/// (RIP) and the calls on its stack that lead there, in the log.
-pub fn dump_threads() {
+fn filetime_u64(ft: windows_sys::Win32::Foundation::FILETIME) -> u64 {
+    ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
+}
+
+unsafe fn thread_cpu_time_100ns(handle: *mut c_void) -> Option<u64> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::GetThreadTimes;
+    if handle.is_null() {
+        return None;
+    }
+    let (mut creation, mut exit, mut kernel, mut user) = (
+        FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 },
+        FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 },
+        FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 },
+        FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 },
+    );
+    let ok = GetThreadTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user);
+    (ok != 0).then(|| filetime_u64(kernel).saturating_add(filetime_u64(user)))
+}
+
+/// One thread captured by `capture_threads`.
+pub struct ThreadSample {
+    pub tid: u32,
+    pub name: String,
+    pub stack: String,
+    pub cpu_100ns: Option<u64>,
+}
+
+/// Capture every other thread of the process. While a thread is suspended only
+/// `GetThreadContext` and `copy_stack` run, avoiding heap/loader/log locks (#106).
+pub fn capture_threads() -> Vec<ThreadSample> {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::Debug::{GetThreadContext, CONTEXT, CONTEXT_CONTROL_AMD64, CONTEXT_INTEGER_AMD64};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32};
@@ -1257,9 +1285,9 @@ pub fn dump_threads() {
         let (pid, me) = (GetCurrentProcessId(), GetCurrentThreadId());
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
         if snap == INVALID_HANDLE_VALUE {
-            return;
+            return Vec::new();
         }
-        let mut lines = Vec::new();
+        let mut out = Vec::new();
         // allocated before any thread is stopped: it may hold the heap's lock. (The slack past
         // the copy: a frame's unwinding may read a little beyond where the copy ends.)
         let mut stack = vec![0u8; DUMP_STACK + 0x1_0000];
@@ -1286,8 +1314,14 @@ pub fn dump_threads() {
                         ok
                     };
                     if got {
+                        let cpu_100ns = thread_cpu_time_100ns(h);
                         let frames: Vec<String> = unwind(&mut c.0, 14, &stack[..len]).into_iter().map(modules::describe_address).collect();
-                        lines.push(format!("thread {} '{}': {}", te.th32ThreadID, thread_name(h), frames.join(" < ")));
+                        out.push(ThreadSample {
+                            tid: te.th32ThreadID,
+                            name: thread_name(h),
+                            stack: frames.join(" < "),
+                            cpu_100ns,
+                        });
                     }
                     CloseHandle(h);
                 }
@@ -1295,11 +1329,52 @@ pub fn dump_threads() {
             ok = Thread32Next(snap, &mut te) != 0;
         }
         CloseHandle(snap);
-        crate::xlog_info!("thread dump ({} threads):
-{}", lines.len(), lines.join("
-"));
-        crate::log::flush();
+        out
     }
+}
+
+/// Snapshot total CPU time (kernel + user, in 100 ns units) for every other thread
+/// without suspending any thread.
+pub fn capture_thread_cpu_times() -> std::collections::HashMap<u32, u64> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId, OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
+    let mut out = std::collections::HashMap::new();
+    unsafe {
+        let (pid, me) = (GetCurrentProcessId(), GetCurrentThreadId());
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            return out;
+        }
+        let mut te: THREADENTRY32 = std::mem::zeroed();
+        te.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+        let mut ok = Thread32First(snap, &mut te) != 0;
+        while ok {
+            if te.th32OwnerProcessID == pid && te.th32ThreadID != me {
+                let h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, te.th32ThreadID);
+                if !h.is_null() {
+                    if let Some(cpu) = thread_cpu_time_100ns(h) {
+                        out.insert(te.th32ThreadID, cpu);
+                    }
+                    CloseHandle(h);
+                }
+            }
+            ok = Thread32Next(snap, &mut te) != 0;
+        }
+        CloseHandle(snap);
+    }
+    out
+}
+
+/// `UCL_THREAD_DUMP_AT`: every other thread of the process stopped for a moment – where it is
+/// (RIP) and the calls on its stack that lead there, in the log.
+pub fn dump_threads() {
+    let lines: Vec<String> = capture_threads()
+        .into_iter()
+        .map(|s| format!("thread {} '{}': {}", s.tid, s.name, s.stack))
+        .collect();
+    crate::xlog_info!("thread dump ({} threads):\n{}", lines.len(), lines.join("\n"));
+    crate::log::flush();
 }
 
 // ---------------------------------------------------------------------------------------
