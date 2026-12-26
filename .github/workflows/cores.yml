@@ -19,7 +19,7 @@ concurrency:
 
 jobs:
   kinect:
-    name: Virtual Kinect of the Xbox 360 core (tests)
+    name: Virtual Kinect and title fixes of the Xbox 360 core (tests)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -27,8 +27,10 @@ jobs:
       - name: Test
         working-directory: cores/x360
         run: |
-          g++ -std=c++20 -O1 -g -fsanitize=address,undefined -Wall -Wextra -Werror -Isrc test/kinect_test.cc -o "$RUNNER_TEMP/kinect_test"
-          "$RUNNER_TEMP/kinect_test"
+          for test in kinect titles; do
+            g++ -std=c++20 -O1 -g -fsanitize=address,undefined -Wall -Wextra -Werror -Isrc test/${test}_test.cc -o "$RUNNER_TEMP/${test}_test"
+            "$RUNNER_TEMP/${test}_test"
+          done
 
   x360:
     name: Xbox 360 core (Windows)

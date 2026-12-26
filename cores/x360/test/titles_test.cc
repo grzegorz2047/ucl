@@ -1,0 +1,162 @@
+// Tests of the answers and searches for single titles (../src/titles, all but the exports). From
+// cores/x360:
+//   g++ -std=c++20 -Wall -Wextra -Werror -Isrc test/titles_test.cc -o titles_test && ./titles_test
+// The PowerPC code in here is written for these tests; none of it is from a title.
+#include <cstdio>
+#include <vector>
+
+#include "titles/avatar_assets.h"
+#include "titles/exception_loop.h"
+#include "titles/fitness.h"
+
+using namespace ucl::titles;
+
+namespace {
+
+int g_failed = 0, g_checks = 0;
+#define CHECK(what)                                               \
+  do {                                                            \
+    ++g_checks;                                                   \
+    if (!(what)) {                                                \
+      ++g_failed;                                                 \
+      std::printf("%s:%d: failed: %s\n", __FILE__, __LINE__, #what); \
+    }                                                             \
+  } while (0)
+
+void Avatars() {
+  std::vector<uint8_t> set(kAvatarAssetsBytes, 0xCC);
+  WriteEmptyAvatarAssets(set.data(), 0x40001000);
+  const GuestCode memory{set.data(), set.size(), 0x40001000};
+  CHECK(memory.Word(0x40001000) == 0x40001080);  // the skeleton
+  CHECK(memory.Word(0x40001008) == 0);           // components
+  CHECK(memory.Word(0x40001010) == 0);
+  CHECK(memory.Word(0x40001080) == 0);  // its bones
+  CHECK(memory.Word(0x400010FC) == 0);
+}
+
+void Fitness() {
+  uint8_t record[kBodyRecordBytes + 1];
+  std::memset(record, 0xCC, sizeof(record));
+  WriteDefaultBody(record, kBodyRecordBytes, 2026);
+  CHECK(record[0] == 1 && record[1] == 1);
+  const auto real = [&](int at) {
+    const uint32_t bits = uint32_t(record[at]) << 24 |
+                          uint32_t(record[at + 1]) << 16 |
+                          uint32_t(record[at + 2]) << 8 | record[at + 3];
+    float value;
+    std::memcpy(&value, &bits, 4);
+    return value;
+  };
+  CHECK(real(2) == 1.75f && real(6) == 75.0f);
+  CHECK((record[0xA] << 8 | record[0xB]) == 1998);
+  CHECK(record[0xC] == 0 && record[0xF] == 0 && record[0x10] == 0xCC);
+  std::memset(record, 0xCC, sizeof(record));
+  WriteDefaultBody(record, 2, 2026);
+  CHECK(record[1] == 1 && record[2] == 0xCC);
+  WriteDefaultBody(record, 0xFFFF, 2026);
+  CHECK(record[0x10] == 0xCC);
+
+  uint32_t seconds = 1;
+  CHECK(ToFitnessSeconds({2003, 1, 1, 0, 0, 0, 0}, &seconds) && seconds == 0);
+  CHECK(ToFitnessSeconds({2004, 3, 1, 0, 1, 2, 3}, &seconds) &&
+        seconds == (365 + 31 + 29) * 86400 + 3723);
+  const FitnessTime back = FromFitnessSeconds(seconds);
+  CHECK(back.year == 2004 && back.month == 3 && back.day == 1 &&
+        back.day_of_week == 1 && back.hour == 1 && back.minute == 2 &&
+        back.second == 3);
+  CHECK(FromFitnessSeconds(0).day_of_week == 3);
+  const FitnessTime last = FromFitnessSeconds(UINT32_MAX);
+  CHECK(ToFitnessSeconds(last, &seconds) && seconds == UINT32_MAX);
+  CHECK(!ToFitnessSeconds({2002, 12, 31, 0, 23, 59, 59}, &seconds));
+  CHECK(!ToFitnessSeconds({2140, 1, 1, 0, 0, 0, 0}, &seconds));
+  CHECK(!ToFitnessSeconds({2011, 2, 29, 0, 0, 0, 0}, &seconds));
+  CHECK(!ToFitnessSeconds({2011, 13, 1, 0, 0, 0, 0}, &seconds));
+  CHECK(!ToFitnessSeconds({2011, 1, 1, 0, 24, 0, 0}, &seconds));
+}
+
+constexpr uint32_t kBase = 0x82000000;
+
+struct Program {
+  std::vector<uint32_t> words = std::vector<uint32_t>(64, 0x60000000);  // nop
+  static constexpr uint32_t kSetFilter = kBase, kStart = kBase + 0x40,
+                            kFilter = kBase + 0x90;
+
+  uint32_t& At(uint32_t address) { return words[(address - kBase) / 4]; }
+
+  Program() {
+    const auto put = [&](uint32_t at, std::initializer_list<uint32_t> code) {
+      for (uint32_t word : code) {
+        At(at) = word;
+        at += 4;
+      }
+    };
+    put(kSetFilter, {0x3D608200, 0x7C6A1B78, 0x806B00F0, 0x914B00F0, 0x4E800020});
+    put(kStart, {0x3D208200,                                   // lis r9,8200
+                 0x38690090,                                   // addi r3,r9,90
+                 0x48000001 | ((kSetFilter - (kStart + 8)) & 0x03FFFFFC),
+                 0x3D608200,                                   // lis r11,8200
+                 0x39400001,                                   // li r10,1
+                 0x91400000});                                 // stw r10,0(0)
+    put(kFilter, {0x7D8802A6, 0x9181FFF8, 0x9421FFA0, 0x3D608200, 0x806B00F4,
+                  0x4E800020});
+  }
+
+  std::vector<ExceptionLoop> Find(size_t cut = 0) const {
+    std::vector<uint8_t> bytes;
+    for (uint32_t word : words) {
+      for (int shift = 24; shift >= 0; shift -= 8) {
+        bytes.push_back(uint8_t(word >> shift));
+      }
+    }
+    bytes.resize(bytes.size() - cut);
+    return FindExceptionLoops({bytes.data(), bytes.size(), kBase});
+  }
+};
+
+void ExceptionLoops() {
+  const uint32_t start = Program::kStart, filter = Program::kFilter;
+  {
+    const auto loops = Program().Find();
+    CHECK(loops.size() == 1);
+    if (loops.size() == 1) {
+      CHECK(loops[0].store == start + 0x14);
+      CHECK(loops[0].filter == filter);
+      CHECK(loops[0].call == 0x4800003D);  // bl +3C
+    }
+  }
+  const auto finds_none_with = [](uint32_t at, uint32_t word) {
+    Program program;
+    program.At(at) = word;
+    return program.Find().empty();
+  };
+  // Something else than the function that swaps the filter.
+  CHECK(finds_none_with(kBase + 0xC, 0x914B00F4));
+  CHECK(finds_none_with(kBase + 0x10, 0x60000000));
+  // The filter is no constant, or changes on the way.
+  CHECK(finds_none_with(start, 0x812B0000));      // lwz r9,0(r11)
+  CHECK(finds_none_with(start + 4, 0x7D234B78));  // mr r3,r9
+  // No store to address 0, a store of something else, or a branch before it.
+  CHECK(finds_none_with(start + 0x14, 0x914B0000));
+  CHECK(finds_none_with(start + 0x10, 0x39400002));
+  CHECK(finds_none_with(start + 0xC, 0x48000010));
+  // The filter reads the exception.
+  CHECK(finds_none_with(filter + 0xC, 0x81630000));  // lwz r11,0(r3)
+  CHECK(finds_none_with(filter + 0x10, 0x80630000));  // lwz r3,0(r3)
+  CHECK(finds_none_with(filter + 4, 0x7C6B1B78));     // mr r11,r3
+  // Code that ends too soon is not read past its end.
+  for (size_t cut = 1; cut < 64 * 4; ++cut) {
+    (void)Program().Find(cut);
+  }
+  CHECK(Program().Find(64 * 4).empty());
+  CHECK(FindExceptionLoops({}).empty());
+}
+
+}  // namespace
+
+int main() {
+  Avatars();
+  Fitness();
+  ExceptionLoops();
+  std::printf("%d checks, %d failed\n", g_checks, g_failed);
+  return g_failed != 0;
+}
