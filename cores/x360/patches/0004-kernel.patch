@@ -1,0 +1,388 @@
+Kernel: packages on the disc, enumerators and the end of a title
+
+- A title can open the content packages on its disc, which were only listed (the installation of
+  Grand Theft Auto V). Not from a ZArchive, which cannot be mapped.
+- A package file that ends before its last block is refused. Titles read on in it without end.
+- An enumerator given back by its address is found. It was taken for a dispatch header, which wrote
+  over its fields, and stayed for good (Battlefield 3 makes 15 a second).
+- HalReturnToFirmware ends the title like an exit to the dashboard, not the process.
+
+Ported from TrinityX360 v1.0.10 (https://github.com/grzegorz2047/TrinityX360), its patches 80, 148,
+148e and 276 (BSD-3-Clause; the packages after Xenia Canary pull request 1276).
+
+diff --git a/src/xenia/kernel/xam/content_manager.cc b/src/xenia/kernel/xam/content_manager.cc
+index b790d9a..45d2158 100644
+--- a/src/xenia/kernel/xam/content_manager.cc
++++ b/src/xenia/kernel/xam/content_manager.cc
+@@ -580,6 +580,64 @@ X_RESULT ContentManager::OpenContent(const std::string_view root_name,
+   return X_ERROR_SUCCESS;
+ }
+ 
++vfs::Entry* ContentManager::FindContentODD(
++    const XCONTENT_DATA_INTERNAL& data) const {
++  const std::string file_name = xe::string_util::trim(data.file_name());
++  if (file_name.empty() ||
++      file_name.find_first_of("\\/:") != std::string::npos) {
++    return nullptr;
++  }
++  uint32_t title_id = data.title_id;
++  if (!title_id || title_id == kCurrentlyRunningTitleId) {
++    title_id = kernel_state_->title_id();
++  }
++  const uint64_t data_xuid = data.xuid;
++  for (const uint64_t xuid : {data_xuid, uint64_t(0)}) {
++    auto entry = kernel_state_->file_system()->ResolvePath(fmt::format(
++        "{}\\content\\{:016X}\\{:08X}\\{:08X}\\{}", kDefaultGameSymbolicLink,
++        xuid, title_id, static_cast<uint32_t>(data.content_type.get()),
++        file_name));
++    if (entry && !(entry->attributes() & vfs::kFileAttributeDirectory)) {
++      return entry;
++    }
++  }
++  return nullptr;
++}
++
++X_RESULT ContentManager::OpenContentODD(const std::string_view root_name,
++                                        vfs::Entry* entry,
++                                        uint32_t& content_license) {
++  auto global_lock = global_critical_region_.Acquire();
++
++  if (IsContentOpen(root_name)) {
++    return X_ERROR_ALREADY_EXISTS;
++  }
++
++  if (!entry->can_map()) {
++    XELOGE("The package {} on the disc cannot be opened from this kind of image",
++           entry->path());
++    return X_ERROR_FILE_NOT_FOUND;
++  }
++
++  auto package = std::make_unique<ContentPackageContainer>(
++      kernel_state_->file_system(), GeneratePackageDevicePath({}),
++      entry->name(), entry->OpenMapped(MappedMemory::Mode::kRead, 0, 0));
++  if (!package->IsValidPackage()) {
++    return X_ERROR_FILE_NOT_FOUND;
++  }
++
++  const auto mounted = MountPackage(root_name, std::move(package));
++  if (!mounted) {
++    return X_ERROR_FILE_NOT_FOUND;
++  }
++
++  content_license = mounted->GetContentMetadata().license_mask;
++  if (static_cast<uint32_t>(cvars::license_mask) > 1) {
++    content_license |= cvars::license_mask;
++  }
++  return X_ERROR_SUCCESS;
++}
++
+ X_RESULT ContentManager::CloseContent(const std::string_view root_name) {
+   auto global_lock = global_critical_region_.Acquire();
+ 
+diff --git a/src/xenia/kernel/xam/content_manager.h b/src/xenia/kernel/xam/content_manager.h
+index 260c15d..46a7f77 100644
+--- a/src/xenia/kernel/xam/content_manager.h
++++ b/src/xenia/kernel/xam/content_manager.h
+@@ -98,6 +98,11 @@ class ContentManager {
+                        const XCONTENT_DATA_INTERNAL& data,
+                        uint32_t& content_license,
+                        const uint32_t disc_number = -1);
++  // UCL: the package on the disc, game:\content\<xuid>\<title>\<type>\<file>
++  // as ListContentODD lists it, or null.
++  vfs::Entry* FindContentODD(const XCONTENT_DATA_INTERNAL& data) const;
++  X_RESULT OpenContentODD(const std::string_view root_name, vfs::Entry* entry,
++                          uint32_t& content_license);
+   X_RESULT CloseContent(const std::string_view root_name);
+   X_RESULT CloseContentByDeviceName(const std::string_view device_name);
+   // Closes every package opened for the title, including the one it was
+diff --git a/src/xenia/kernel/xam/xam_content.cc b/src/xenia/kernel/xam/xam_content.cc
+index bfc8114..3204bd9 100644
+--- a/src/xenia/kernel/xam/xam_content.cc
++++ b/src/xenia/kernel/xam/xam_content.cc
+@@ -375,6 +375,13 @@ dword_result_t xeXamContentCreate(dword_t user_index, lpstring_t root_name,
+                                                 uint32_t& length) -> X_RESULT {
+     X_RESULT result = X_ERROR_INVALID_PARAMETER;
+     kDispositionState disposition = kDispositionState::Unknown;
++    // UCL: a title can keep packages on its disc. One of the content folder
++    // comes first.
++    vfs::Entry* disc_package = nullptr;
++    if (content_data.device_id == static_cast<uint32_t>(DummyDeviceId::ODD) &&
++        !content_manager->ContentExists(xuid, content_data)) {
++      disc_package = content_manager->FindContentODD(content_data);
++    }
+     switch (flags & 0xF) {
+       case XContentFlag::kCreateNew:
+         // Fail if exists.
+@@ -393,7 +400,8 @@ dword_result_t xeXamContentCreate(dword_t user_index, lpstring_t root_name,
+         break;
+       case XContentFlag::kOpenExisting:
+         // Open only if exists.
+-        if (!content_manager->ContentExists(xuid, content_data)) {
++        if (!disc_package &&
++            !content_manager->ContentExists(xuid, content_data)) {
+           result = X_ERROR_PATH_NOT_FOUND;
+         } else {
+           disposition = kDispositionState::Open;
+@@ -401,7 +409,8 @@ dword_result_t xeXamContentCreate(dword_t user_index, lpstring_t root_name,
+         break;
+       case XContentFlag::kOpenAlways:
+         // Create if needed.
+-        if (!content_manager->ContentExists(xuid, content_data)) {
++        if (!disc_package &&
++            !content_manager->ContentExists(xuid, content_data)) {
+           disposition = kDispositionState::Create;
+         } else {
+           disposition = kDispositionState::Open;
+@@ -442,6 +451,9 @@ dword_result_t xeXamContentCreate(dword_t user_index, lpstring_t root_name,
+ 
+       result = content_manager->CreateContent(root_name, xuid,
+                                               content_data_internal);
++    } else if (disposition == kDispositionState::Open && disc_package) {
++      result = content_manager->OpenContentODD(root_name, disc_package,
++                                               content_license);
+     } else if (disposition == kDispositionState::Open) {
+       result = content_manager->OpenContent(root_name, xuid, content_data,
+                                             content_license);
+diff --git a/src/xenia/kernel/xam/xam_info.cc b/src/xenia/kernel/xam/xam_info.cc
+index a1e7922..b458eb7 100644
+--- a/src/xenia/kernel/xam/xam_info.cc
++++ b/src/xenia/kernel/xam/xam_info.cc
+@@ -458,7 +458,7 @@ DECLARE_XAM_EXPORT1(XamLoaderGetLaunchData, kNone, kSketchy);
+ 
+ // There is no dashboard, the title is terminated and Xenia stays open so that
+ // another title can be launched from the window.
+-static void ExitToDashboard() {
++void ExitToDashboard() {
+   kernel_state()->emulator()->RequestTitleExit(
+       Emulator::TitleExitRequest::kDashboard);
+ 
+diff --git a/src/xenia/kernel/xam/xam_module.h b/src/xenia/kernel/xam/xam_module.h
+index 9887174..ba1bfc1 100644
+--- a/src/xenia/kernel/xam/xam_module.h
++++ b/src/xenia/kernel/xam/xam_module.h
+@@ -23,6 +23,9 @@ namespace xam {
+ static constexpr std::string_view kXamModuleLoaderDataFileName =
+     "launch_data.bin";
+ 
++// UCL: ends the title (xam_info.cc). Does not return.
++void ExitToDashboard();
++
+ class XamModule : public KernelModule {
+  public:
+   XamModule(Emulator* emulator, KernelState* kernel_state);
+diff --git a/src/xenia/kernel/xam/xcontent/xcontent_package.cc b/src/xenia/kernel/xam/xcontent/xcontent_package.cc
+index e7e379a..9c1cb01 100644
+--- a/src/xenia/kernel/xam/xcontent/xcontent_package.cc
++++ b/src/xenia/kernel/xam/xcontent/xcontent_package.cc
+@@ -117,7 +117,7 @@ bool ContentPackage::RegisterRootName(string_key_insensitive root_name) {
+ XCONTENT_DATA_INTERNAL ContentPackage::GetContentMetadata() const {
+   XCONTENT_DATA_INTERNAL metadata{};
+ 
+-  metadata.device_id = 1;
++  metadata.device_id = device_id_;
+   metadata.title_id = header_.content_metadata.execution_info.title_id;
+   metadata.content_type = header_.content_metadata.content_type;
+   metadata.content_size = header_.content_metadata.content_size;
+diff --git a/src/xenia/kernel/xam/xcontent/xcontent_package.h b/src/xenia/kernel/xam/xcontent/xcontent_package.h
+index 066be50..ed20cb5 100644
+--- a/src/xenia/kernel/xam/xcontent/xcontent_package.h
++++ b/src/xenia/kernel/xam/xcontent/xcontent_package.h
+@@ -98,6 +98,7 @@ class ContentPackage {
+   vfs::Device* device_;
+   // Separate entry for license for backward compatibility
+   uint32_t license_mask_ = 0;
++  uint32_t device_id_ = 1;  // UCL: 2 for a package on the disc
+ 
+   void ComputePackageLicenseMask();
+ 
+diff --git a/src/xenia/kernel/xam/xcontent/xcontent_package_container.cc b/src/xenia/kernel/xam/xcontent/xcontent_package_container.cc
+index ff3f47e..db7bd86 100644
+--- a/src/xenia/kernel/xam/xcontent/xcontent_package_container.cc
++++ b/src/xenia/kernel/xam/xcontent/xcontent_package_container.cc
+@@ -49,6 +49,30 @@ ContentPackageContainer::ContentPackageContainer(
+   CreatePackage(package_path, metadata);
+ }
+ 
++ContentPackageContainer::ContentPackageContainer(
++    vfs::VirtualFileSystem* file_system, const std::string_view device_path,
++    const std::string_view file_name, std::unique_ptr<MappedMemory> package)
++    : ContentPackage(file_system, device_path, xe::to_path(file_name)) {
++  device_id_ = 2;
++  if (!package || package->size() < sizeof(XContentContainerHeader)) {
++    return;
++  }
++  const auto package_header =
++      reinterpret_cast<const XContentContainerHeader*>(package->data());
++  // Other volumes than STFS have their data in more files.
++  if (!package_header->content_header.is_magic_valid() ||
++      package_header->content_metadata.volume_type !=
++          XContentVolumeType::kStfs ||
++      xe::round_up(package_header->content_header.header_size,
++                   vfs::XContentContainerDevice::kBlockSize) >
++          package->size()) {
++    return;
++  }
++  header_ = *package_header;
++  package_ = std::move(package);
++  ComputePackageLicenseMask();
++}
++
+ ContentPackageContainer::~ContentPackageContainer() {
+   // Unmount device first as it stores slice of memory mapped file.
+   // TODO(Gliniak): Mark device as closed, so there is no way to write to it. At
+@@ -221,6 +245,10 @@ size_t ContentPackageContainer::GetPackageSize() const {
+     return header_.content_metadata.content_size;
+   }
+ 
++  if (device_id_ == 2) {
++    return package_ ? package_->size() : 0;
++  }
++
+   // Search for .data directory.
+   if (header_.content_metadata.volume_type == XContentVolumeType::kSvod) {
+     size_t size = std::filesystem::file_size(GetPackageHostPath());
+diff --git a/src/xenia/kernel/xam/xcontent/xcontent_package_container.h b/src/xenia/kernel/xam/xcontent/xcontent_package_container.h
+index 5531961..8040957 100644
+--- a/src/xenia/kernel/xam/xcontent/xcontent_package_container.h
++++ b/src/xenia/kernel/xam/xcontent/xcontent_package_container.h
+@@ -33,6 +33,11 @@ class ContentPackageContainer final : public ContentPackage {
+   ContentPackageContainer(vfs::VirtualFileSystem* file_system,
+                           const std::string_view device_path,
+                           const std::filesystem::path& package_path);
++  // UCL: ctor for reading a package that is a file of the disc.
++  ContentPackageContainer(vfs::VirtualFileSystem* file_system,
++                          const std::string_view device_path,
++                          const std::string_view file_name,
++                          std::unique_ptr<MappedMemory> package);
+   // Ctor for creating new packages.
+   ContentPackageContainer(vfs::VirtualFileSystem* file_system,
+                           const std::string_view device_path,
+diff --git a/src/xenia/kernel/xboxkrnl/xboxkrnl_hal.cc b/src/xenia/kernel/xboxkrnl/xboxkrnl_hal.cc
+index be26f03..070e5d8 100644
+--- a/src/xenia/kernel/xboxkrnl/xboxkrnl_hal.cc
++++ b/src/xenia/kernel/xboxkrnl/xboxkrnl_hal.cc
+@@ -9,6 +9,7 @@
+ 
+ #include "xenia/kernel/smc.h"
+ #include "xenia/kernel/util/shim_utils.h"
++#include "xenia/kernel/xam/xam_module.h"
+ #include "xenia/kernel/xboxkrnl/xboxkrnl_private.h"
+ 
+ DECLARE_int32(avpack);
+@@ -38,7 +39,9 @@ void HalReturnToFirmware_entry(dword_t routine) {
+           ? FirmwareReentryMessage[routine]
+           : fmt::format("Reboot (Routine Code: {})", routine.value()));
+   XELOGE(exitMessage);
+-  exit(0);
++  // UCL: exit() would run beside the threads of the title and lose what is not
++  // written yet.
++  xam::ExitToDashboard();
+ }
+ DECLARE_XBOXKRNL_EXPORT2(HalReturnToFirmware, kNone, kStub, kImportant);
+ 
+diff --git a/src/xenia/kernel/xenumerator.cc b/src/xenia/kernel/xenumerator.cc
+index 940988d..80e655f 100644
+--- a/src/xenia/kernel/xenumerator.cc
++++ b/src/xenia/kernel/xenumerator.cc
+@@ -9,6 +9,8 @@
+ 
+ #include "xenia/kernel/xenumerator.h"
+ 
++#include <unordered_map>
++
+ namespace xe {
+ namespace kernel {
+ 
+@@ -18,7 +20,26 @@ XEnumerator::XEnumerator(KernelState* kernel_state, size_t items_per_enumerate,
+       items_per_enumerate_(items_per_enumerate),
+       item_size_(item_size) {}
+ 
+-XEnumerator::~XEnumerator() = default;
++// UCL: by guest object, with the global lock held.
++static std::unordered_map<uint32_t, XEnumerator*>& EnumeratorsInLock() {
++  static std::unordered_map<uint32_t, XEnumerator*> enumerators;
++  return enumerators;
++}
++
++XEnumerator* XEnumerator::RetainByGuestObject(uint32_t guest_object) {
++  auto global_lock = global_critical_region::AcquireDirect();
++  auto it = EnumeratorsInLock().find(guest_object);
++  if (it == EnumeratorsInLock().end() || it->second->handles().empty()) {
++    return nullptr;
++  }
++  it->second->Retain();
++  return it->second;
++}
++
++XEnumerator::~XEnumerator() {
++  auto global_lock = global_critical_region::AcquireDirect();
++  EnumeratorsInLock().erase(guest_object());
++}
+ 
+ X_STATUS XEnumerator::Initialize(uint32_t user_index, uint32_t app_id,
+                                  uint32_t open_message, uint32_t close_message,
+@@ -42,6 +63,8 @@ X_STATUS XEnumerator::Initialize(uint32_t user_index, uint32_t app_id,
+   }
+ 
+   extra_size_ = extra_size;
++  auto global_lock = global_critical_region::AcquireDirect();
++  EnumeratorsInLock()[this->guest_object()] = this;
+   return X_STATUS_SUCCESS;
+ }
+ 
+diff --git a/src/xenia/kernel/xenumerator.h b/src/xenia/kernel/xenumerator.h
+index 7a1a9d0..5fdf20e 100644
+--- a/src/xenia/kernel/xenumerator.h
++++ b/src/xenia/kernel/xenumerator.h
+@@ -89,6 +89,10 @@ class XEnumerator : public XObject {
+   virtual uint32_t WriteItems(uint8_t* buffer_data, uint32_t buffer_size,
+                               uint32_t* written_count) = 0;
+ 
++  // UCL: the enumerator at a guest address, retained, or null. It has no
++  // dispatch header, its own fields are where one would hold its handle.
++  static XEnumerator* RetainByGuestObject(uint32_t guest_object);
++
+   size_t item_size() const { return item_size_; }
+   size_t items_per_enumerate() const { return items_per_enumerate_; }
+   size_t extra_size() const { return extra_size_; }
+diff --git a/src/xenia/kernel/xobject.cc b/src/xenia/kernel/xobject.cc
+index 9a60605..82cb8ec 100644
+--- a/src/xenia/kernel/xobject.cc
++++ b/src/xenia/kernel/xobject.cc
+@@ -557,6 +557,15 @@ object_ref<XObject> XObject::GetNativeObject(KernelState* kernel_state,
+     global_critical_region::mutex().lock();
+   }
+ 
++  // UCL
++  if (XObject* enumerator = XEnumerator::RetainByGuestObject(
++          kernel_state->memory()->HostToGuestVirtual(native_ptr))) {
++    if (!already_locked) {
++      global_critical_region::mutex().unlock();
++    }
++    return object_ref<XObject>(enumerator);
++  }
++
+   XObject* result = nullptr;
+ 
+   auto header = reinterpret_cast<X_DISPATCH_HEADER*>(native_ptr);
+diff --git a/src/xenia/vfs/devices/xcontent_devices/stfs_container_device.cc b/src/xenia/vfs/devices/xcontent_devices/stfs_container_device.cc
+index da7e698..60a51a3 100644
+--- a/src/xenia/vfs/devices/xcontent_devices/stfs_container_device.cc
++++ b/src/xenia/vfs/devices/xcontent_devices/stfs_container_device.cc
+@@ -42,6 +42,16 @@ XContentContainerDevice::Result StfsContainerDevice::LoadHostFiles(
+ }
+ 
+ StfsContainerDevice::Result StfsContainerDevice::Read() {
++  // UCL: a file that ends before its last block, like an installation that was
++  // stopped. Titles read on in what is missing without end.
++  const uint32_t total_block_count = descriptor_->total_block_count;
++  if (total_block_count &&
++      BlockToOffset(total_block_count - 1) + kBlockSize > data_->size()) {
++    XELOGE("The package {} is cut short: {} bytes for {} blocks", mount_path(),
++           data_->size(), total_block_count);
++    return Result::kReadError;
++  }
++
+   auto root_entry = new StfsContainerEntry(this, nullptr, "", data_.get());
+   root_entry->attributes_ = kFileAttributeDirectory;
+   root_entry_ = std::unique_ptr<Entry>(root_entry);
