@@ -183,7 +183,7 @@ fn runs_of(s: &State) -> BTreeMap<usize, usize> {
 }
 
 /// A device of the test's own (a software one without a GPU).
-pub(super) unsafe fn test_device() -> ID3D12Device {
+pub(in crate::hle::d3d12x) unsafe fn test_device() -> ID3D12Device {
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
     use windows::Win32::Graphics::Dxgi::*;
     let factory: IDXGIFactory4 = CreateDXGIFactory1().expect("DXGI factory");
@@ -197,7 +197,7 @@ pub(super) unsafe fn test_device() -> ID3D12Device {
 
 /// Whether `dev` is a software device (WARP, or the Microsoft Basic Render Driver CI runs on,
 /// which is the default adapter there and need not carry DXGI_ADAPTER_FLAG_SOFTWARE).
-unsafe fn software(dev: &ID3D12Device) -> bool {
+pub(in crate::hle::d3d12x) unsafe fn software(dev: &ID3D12Device) -> bool {
     use windows::Win32::Graphics::Dxgi::*;
     let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory4>() else { return false };
     let adapter: windows::core::Result<IDXGIAdapter1> = factory.EnumAdapterByLuid(dev.GetAdapterLuid());

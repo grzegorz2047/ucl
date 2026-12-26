@@ -1986,4 +1986,4 @@ pub(super) use metrics::{
 };
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
