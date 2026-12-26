@@ -19,7 +19,7 @@ mod run;
 mod translate;
 
 pub use decode::{EAX, EBP, EBX, ECX, EDI, ESI, ESP};
-pub use frame::{Frame, EDX};
+pub use frame::{host_ticks, Context, Frame, Fx, EDX};
 pub use run::{Config, Cpu, Interrupter, Unhandled};
 
 /// What the guest cannot do on its own. The numbers are those of hakuX's `NcSysOp`.

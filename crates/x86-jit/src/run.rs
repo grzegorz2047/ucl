@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::decode::{EDI, ESI, ESP};
 use crate::emit::Asm;
-use crate::frame::{Frame, Slot, HOST_FIXED, HOST_FLAGS, SLOTS};
+use crate::frame::{Frame, Fx, Slot, HOST_FIXED, HOST_FLAGS, SLOTS};
 use crate::os::CodeBuffer;
 use crate::translate::*;
 use crate::SysOp;
@@ -24,6 +24,9 @@ pub struct Config {
     pub membase: *mut u8,
     /// Where the FS prefix points to, the same for all threads of the guest.
     pub fs_base: u32,
+    /// What SIDT gives.
+    pub idt_base: u32,
+    pub idt_limit: u16,
     /// Called with the guest stopped at an instruction of the given length. It has to move EIP on;
     /// `false` ends the run.
     pub sys_op: unsafe extern "C" fn(opaque: *mut c_void, frame: *mut Frame, op: SysOp, len: u32) -> bool,
@@ -99,6 +102,8 @@ impl Cache {
             Env {
                 membase: config.membase,
                 fs_base: config.fs_base,
+                idt_base: config.idt_base,
+                idt_limit: config.idt_limit,
                 at: base + self.used,
                 offset: self.used as u32,
                 common: self.common,
@@ -268,6 +273,7 @@ impl Cpu {
                         sys_op(SysOp::Other, 2)?;
                     }
                 }
+                REASON_RDTSC => (*frame).read_time(),
                 other => unreachable!("left for {other}"),
             }
         }
@@ -315,8 +321,7 @@ impl Cpu {
             }
         }
         frame.eflags = context.rflags() as u64 & HOST_FLAGS as u64 | HOST_FIXED as u64;
-        frame.mxcsr = context.mxcsr();
-        frame.xmm = context.xmm();
+        frame.fx = context.fx().read_unaligned();
         frame.set_eip(site.eip);
         Some(frame)
     }
@@ -355,12 +360,8 @@ impl Context {
         self.at::<u32>(0x44).read()
     }
 
-    unsafe fn mxcsr(&self) -> u32 {
-        self.at::<u32>(0x34).read()
-    }
-
-    unsafe fn xmm(&self) -> [u128; 8] {
-        self.at::<[u128; 8]>(0x1A0).read()
+    unsafe fn fx(&self) -> *const Fx {
+        self.at(0x100)
     }
 }
 
@@ -384,17 +385,8 @@ impl Context {
         self.greg(17).read() as u32
     }
 
-    /// The FXSAVE image.
-    unsafe fn fx(&self) -> *const u8 {
-        self.greg(23).read() as *const u8
-    }
-
-    unsafe fn mxcsr(&self) -> u32 {
-        self.fx().add(24).cast::<u32>().read()
-    }
-
-    unsafe fn xmm(&self) -> [u128; 8] {
-        self.fx().add(160).cast::<[u128; 8]>().read_unaligned()
+    unsafe fn fx(&self) -> *const Fx {
+        self.greg(23).read() as *const Fx
     }
 }
 
