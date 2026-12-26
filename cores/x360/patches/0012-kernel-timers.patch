@@ -1,0 +1,313 @@
+Kernel: timers in the title's own memory
+
+KeSetTimer, KeSetTimerEx and KeCancelTimer were missing. The Kinect library of Kinect Sports Season Two
+and Zumba Fitness Core sets such a timer, and one waited for it without end while a level loaded.
+
+After TrinityX360 v1.0.10 (https://github.com/grzegorz2047/TrinityX360), its fix 156b (BSD-3-Clause, its
+state MIT). Written anew on the timer queue, as Windows' own timers call back only a thread that waits.
+
+diff --git a/src/xenia/kernel/kernel_state.cc b/src/xenia/kernel/kernel_state.cc
+index 4d32f56..d33e7cc 100644
+--- a/src/xenia/kernel/kernel_state.cc
++++ b/src/xenia/kernel/kernel_state.cc
+@@ -1835,6 +1835,20 @@ void KernelState::RunQueuedDpcs(cpu::ppc::PPCContext* context) {
+   }
+ }
+ 
++void KernelState::ExecuteDPC(uint32_t dpc_ptr, uint32_t arg1, uint32_t arg2) {
++  auto dpc = memory()->TranslateVirtual<XDPC*>(dpc_ptr);
++  const uint32_t routine = dpc->routine;
++  if (!routine) {
++    return;
++  }
++  auto thread_state = XThread::GetCurrentThread()->thread_state();
++  uint64_t args[] = {dpc_ptr, uint32_t(dpc->context), arg1, arg2};
++  DPCImpersonationScope dpc_scope{};
++  BeginDPCImpersonation(thread_state->context(), dpc_scope);
++  processor_->Execute(thread_state, routine, args, xe::countof(args));
++  EndDPCImpersonation(thread_state->context(), dpc_scope);
++}
++
+ void KernelState::EmulateCPInterruptDPC(uint32_t interrupt_callback,
+                                         uint32_t interrupt_callback_data,
+                                         uint32_t source, uint32_t cpu) {
+diff --git a/src/xenia/kernel/kernel_state.h b/src/xenia/kernel/kernel_state.h
+index 0cecc65..9b9e264 100644
+--- a/src/xenia/kernel/kernel_state.h
++++ b/src/xenia/kernel/kernel_state.h
+@@ -343,6 +343,8 @@ class KernelState {
+                              DPCImpersonationScope& scope);
+   void EndDPCImpersonation(cpu::ppc::PPCContext* context,
+                            DPCImpersonationScope& end_scope);
++  // UCL: runs the routine of a KDPC on the current thread.
++  void ExecuteDPC(uint32_t dpc_ptr, uint32_t arg1, uint32_t arg2);
+ 
+   void EmulateCPInterruptDPC(uint32_t interrupt_callback,
+                              uint32_t interrupt_callback_data, uint32_t source,
+diff --git a/src/xenia/kernel/xboxkrnl/xboxkrnl_threading.cc b/src/xenia/kernel/xboxkrnl/xboxkrnl_threading.cc
+index 3a9add6..15640a9 100644
+--- a/src/xenia/kernel/xboxkrnl/xboxkrnl_threading.cc
++++ b/src/xenia/kernel/xboxkrnl/xboxkrnl_threading.cc
+@@ -1932,6 +1932,40 @@ void KeInitializeTimerEx_entry(pointer_t<X_KTIMER> timer, dword_t type,
+ }
+ DECLARE_XBOXKRNL_EXPORT1(KeInitializeTimerEx, kThreading, kImplemented);
+ 
++// UCL: the title's own KTIMERs. Often it initialises them itself, so what the
++// header says is all there is to go by.
++static object_ref<XTimer> NativeTimer(X_KTIMER* timer) {
++  if (timer->header.type != TimerNotificationObject &&
++      timer->header.type != TimerSynchronizationObject) {
++    XELOGW("The timer {:08X} is an object of type {}",
++           kernel_memory()->HostToGuestVirtual(timer),
++           static_cast<uint32_t>(timer->header.type));
++    return nullptr;
++  }
++  auto object = XObject::GetNativeObject<XTimer>(kernel_state(), timer);
++  return object && object->is_native() ? object : nullptr;
++}
++
++dword_result_t KeSetTimerEx_entry(pointer_t<X_KTIMER> timer, qword_t due_time,
++                                  dword_t period, lpvoid_t dpc) {
++  const auto object = NativeTimer(timer);
++  return object && object->SetNative(static_cast<int64_t>(due_time.value()),
++                                     period, dpc.guest_address());
++}
++DECLARE_XBOXKRNL_EXPORT1(KeSetTimerEx, kThreading, kImplemented);
++
++dword_result_t KeSetTimer_entry(pointer_t<X_KTIMER> timer, qword_t due_time,
++                                lpvoid_t dpc) {
++  return KeSetTimerEx_entry(timer, due_time, 0, dpc);
++}
++DECLARE_XBOXKRNL_EXPORT1(KeSetTimer, kThreading, kImplemented);
++
++dword_result_t KeCancelTimer_entry(pointer_t<X_KTIMER> timer) {
++  const auto object = NativeTimer(timer);
++  return object && object->CancelNative();
++}
++DECLARE_XBOXKRNL_EXPORT1(KeCancelTimer, kThreading, kImplemented);
++
+ }  // namespace xboxkrnl
+ }  // namespace kernel
+ }  // namespace xe
+diff --git a/src/xenia/kernel/xobject.cc b/src/xenia/kernel/xobject.cc
+index 82cb8ec..f7701d2 100644
+--- a/src/xenia/kernel/xobject.cc
++++ b/src/xenia/kernel/xobject.cc
+@@ -22,6 +22,7 @@
+ #include "xenia/kernel/xsemaphore.h"
+ #include "xenia/kernel/xsymboliclink.h"
+ #include "xenia/kernel/xthread.h"
++#include "xenia/kernel/xtimer.h"
+ #include "xenia/xbox.h"
+ 
+ namespace xe {
+@@ -608,12 +609,17 @@ object_ref<XObject> XObject::GetNativeObject(KernelState* kernel_state,
+         assert_true(success);
+         result = sem;
+       } break;
++      // UCL
++      case X_OBJECT_TYPES::TimerNotificationObject:
++      case X_OBJECT_TYPES::TimerSynchronizationObject: {
++        auto timer = new XTimer(kernel_state);
++        timer->InitializeNative(native_ptr, header);
++        result = timer;
++      } break;
+       case X_OBJECT_TYPES::ProcessObject:
+       case X_OBJECT_TYPES::QueueObject:
+       case X_OBJECT_TYPES::ThreadObject:
+       case X_OBJECT_TYPES::Spare1Object:
+-      case X_OBJECT_TYPES::TimerNotificationObject:
+-      case X_OBJECT_TYPES::TimerSynchronizationObject:
+       case X_OBJECT_TYPES::ApcObject:
+       case X_OBJECT_TYPES::DpcObject:
+       case X_OBJECT_TYPES::DeviceQueueObject:
+diff --git a/src/xenia/kernel/xtimer.cc b/src/xenia/kernel/xtimer.cc
+index d9e6cf7..affe85c 100644
+--- a/src/xenia/kernel/xtimer.cc
++++ b/src/xenia/kernel/xtimer.cc
+@@ -9,9 +9,14 @@
+ 
+ #include "xenia/kernel/xtimer.h"
+ 
++#include <algorithm>
++#include <utility>
++
+ #include "third_party/date/include/date/tz.h"
+ #include "xenia/base/chrono.h"
++#include "xenia/base/chrono_steady_cast.h"
+ #include "xenia/base/logging.h"
++#include "xenia/base/threading_timer_queue.h"
+ #include "xenia/cpu/thread_state.h"
+ #include "xenia/kernel/kernel_state.h"
+ #include "xenia/kernel/xthread.h"
+@@ -22,7 +27,30 @@ namespace kernel {
+ XTimer::XTimer(KernelState* kernel_state)
+     : XObject(kernel_state, kObjectType) {}
+ 
+-XTimer::~XTimer() = default;
++// UCL: the state of a KTIMER, which a callback that still runs keeps alive. The
++// host's own timers cannot stand for it: Windows calls back for one that fires
++// once only while the thread that set it waits alertably. So the timer queue
++// does it, and what the title waits for is an event.
++struct XTimer::Native {
++  std::mutex mutex;  // never held while anything else is locked
++  std::unique_ptr<xe::threading::Event> event;
++  bool synchronization = false;
++  bool inserted = false;
++  // Counts up when the timer is set or cancelled; older callbacks do nothing.
++  uint32_t setting = 0;
++};
++
++XTimer::~XTimer() {
++  if (native_) {
++    std::lock_guard<std::mutex> lock(native_->mutex);
++    ++native_->setting;
++  }
++}
++
++xe::threading::WaitHandle* XTimer::GetWaitHandle() {
++  return native_ ? static_cast<xe::threading::WaitHandle*>(native_->event.get())
++                 : timer_.get();
++}
+ 
+ void XTimer::Initialize(uint32_t timer_type) {
+   assert_false(timer_);
+@@ -126,5 +154,104 @@ X_STATUS XTimer::Cancel() {
+   return timer_->Cancel() ? X_STATUS_SUCCESS : X_STATUS_UNSUCCESSFUL;
+ }
+ 
++void XTimer::InitializeNative(void* native_ptr,
++                              const X_DISPATCH_HEADER* header) {
++  assert_true(!timer_ && !native_);
++  native_ = std::make_shared<Native>();
++  native_->synchronization =
++      header->type == X_OBJECT_TYPES::TimerSynchronizationObject;
++  const bool signaled = header->signal_state != 0;
++  native_->event =
++      native_->synchronization
++          ? xe::threading::Event::CreateAutoResetEvent(signaled)
++          : xe::threading::Event::CreateManualResetEvent(signaled);
++  assert_not_null(native_->event);
++  SetNativePointer(memory()->HostToGuestVirtual(native_ptr), true);
++}
++
++bool XTimer::SetNative(int64_t due_time, uint32_t period_ms, uint32_t dpc) {
++  using xe::chrono::WinSystemClock;
++  using xe::chrono::XSystemClock;
++  using QueueItem = xe::threading::TimerQueueWaitItem;
++
++  // Negative: from now on, in units of 100 ns.
++  const auto due = date::clock_cast<QueueItem::clock>(
++      date::clock_cast<WinSystemClock>(
++          due_time < 0 ? XSystemClock::now() +
++                             xe::chrono::hundrednanoseconds(-due_time)
++                       : std::max(XSystemClock::from_file_time(due_time),
++                                  XSystemClock::now())));
++
++  auto* const timer = memory()->TranslateVirtual<X_KTIMER*>(guest_object());
++  bool was_inserted;
++  uint32_t setting;
++  {
++    std::lock_guard<std::mutex> lock(native_->mutex);
++    was_inserted = native_->inserted;
++    native_->inserted = true;
++    setting = ++native_->setting;
++    native_->event->Reset();
++    timer->header.signal_state = 0;
++    timer->header.inserted = 1;
++    timer->due_time = static_cast<uint64_t>(due_time);
++    timer->period = period_ms;
++    timer->dpc = dpc;
++  }
++
++  // An item that repeats is only given up by its own callback. Waiting for one
++  // that runs could be for ever, as it takes the global lock.
++  auto item = std::make_shared<std::weak_ptr<QueueItem>>();
++  auto fire = [native = native_, item, timer, setting, period_ms, dpc,
++               kernel_state = kernel_state()](void*) {
++    {
++      std::lock_guard<std::mutex> lock(native->mutex);
++      if (native->setting != setting) {
++        if (const auto self = item->lock()) {
++          self->Disarm();
++        }
++        return;
++      }
++      timer->header.signal_state = 1;
++      if (!period_ms) {
++        native->inserted = false;
++        timer->header.inserted = 0;
++      }
++      native->event->Set();
++    }
++    if (dpc) {
++      const uint64_t time = xe::Clock::QueryGuestSystemTime();
++      kernel_state->Dispatch([kernel_state, dpc, time]() {
++        kernel_state->ExecuteDPC(dpc, static_cast<uint32_t>(time),
++                                 static_cast<uint32_t>(time >> 32));
++      });
++    }
++  };
++  const auto queued =
++      period_ms ? xe::threading::QueueTimerRecurring(
++                      std::move(fire), nullptr, due,
++                      std::chrono::milliseconds(std::max(
++                          1u, Clock::ScaleGuestDurationMillis(period_ms))))
++                : xe::threading::QueueTimerOnce(std::move(fire), nullptr, due);
++  std::lock_guard<std::mutex> lock(native_->mutex);
++  *item = queued;
++  return was_inserted;
++}
++
++bool XTimer::CancelNative() {
++  std::lock_guard<std::mutex> lock(native_->mutex);
++  ++native_->setting;
++  memory()->TranslateVirtual<X_KTIMER*>(guest_object())->header.inserted = 0;
++  return std::exchange(native_->inserted, false);
++}
++
++void XTimer::WaitCallback() {
++  if (native_ && native_->synchronization) {
++    std::lock_guard<std::mutex> lock(native_->mutex);
++    memory()
++        ->TranslateVirtual<X_KTIMER*>(guest_object())
++        ->header.signal_state = 0;
++  }
++}
++
+ }  // namespace kernel
+ }  // namespace xe
+diff --git a/src/xenia/kernel/xtimer.h b/src/xenia/kernel/xtimer.h
+index bbdfb39..11642c5 100644
+--- a/src/xenia/kernel/xtimer.h
++++ b/src/xenia/kernel/xtimer.h
+@@ -10,6 +10,7 @@
+ #ifndef XENIA_KERNEL_XTIMER_H_
+ #define XENIA_KERNEL_XTIMER_H_
+ 
++#include <memory>
+ #include <mutex>
+ 
+ #include "xenia/base/threading.h"
+@@ -34,10 +35,20 @@ class XTimer : public XObject {
+                     uint32_t routine_arg, bool resume);
+   X_STATUS Cancel();
+ 
++  // UCL: a KTIMER in the title's own memory. Both return whether it was set.
++  void InitializeNative(void* native_ptr, const X_DISPATCH_HEADER* header);
++  bool is_native() const { return native_ != nullptr; }
++  bool SetNative(int64_t due_time, uint32_t period_ms, uint32_t dpc);
++  bool CancelNative();
++
+  protected:
+-  xe::threading::WaitHandle* GetWaitHandle() override { return timer_.get(); }
++  xe::threading::WaitHandle* GetWaitHandle() override;
++  void WaitCallback() override;
+ 
+  private:
++  struct Native;
++  std::shared_ptr<Native> native_;
++
+   std::unique_ptr<xe::threading::Timer> timer_;
+   std::mutex timer_lock_;
+ 
