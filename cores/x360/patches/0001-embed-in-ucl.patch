@@ -1,8 +1,8 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 30febc4..63fe2bf 100644
+index 284a2a1..56556cb 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -313,6 +313,9 @@ endif()
+@@ -344,6 +344,9 @@ endif()
  # ==============================================================================
  set_property(GLOBAL PROPERTY USE_FOLDERS ON)
  
@@ -12,7 +12,7 @@ index 30febc4..63fe2bf 100644
  # Third-party libraries first (no -Werror applied to these)
  set(CMAKE_FOLDER "third_party")
  add_subdirectory(third_party)
-@@ -320,6 +323,7 @@ add_subdirectory(third_party)
+@@ -351,6 +354,7 @@ add_subdirectory(third_party)
  # Xenia source modules (xe_target_defaults applies -Werror)
  set(CMAKE_FOLDER "src")
  add_subdirectory(src/xenia)
@@ -21,19 +21,18 @@ index 30febc4..63fe2bf 100644
  set(CMAKE_FOLDER "")
  
 diff --git a/src/xenia/app/emulator_window.cc b/src/xenia/app/emulator_window.cc
-index fbd2f98..ee75bc8 100644
+index 71856ce..05c6eb9 100644
 --- a/src/xenia/app/emulator_window.cc
 +++ b/src/xenia/app/emulator_window.cc
-@@ -9,6 +9,8 @@
+@@ -9,6 +9,7 @@
  
  #include "xenia/app/emulator_window.h"
  
 +#include "ucl_embed.h"
-+
+ #include <regex>
+ 
  #include "third_party/imgui/imgui.h"
- #include "third_party/stb/stb_image_write.h"
- #if defined(__clang__)
-@@ -257,6 +259,13 @@ void EmulatorWindow::ShutdownGraphicsSystemPresenterPainting() {
+@@ -278,6 +279,13 @@ void EmulatorWindow::ShutdownGraphicsSystemPresenterPainting() {
  }
  
  void EmulatorWindow::OnEmulatorInitialized() {
@@ -48,7 +47,7 @@ index fbd2f98..ee75bc8 100644
             ->xam_state()
             ->profile_manager()
 diff --git a/src/xenia/app/xenia_main.cc b/src/xenia/app/xenia_main.cc
-index 9777dc6..c52b635 100644
+index 666e2c0..2096ff9 100644
 --- a/src/xenia/app/xenia_main.cc
 +++ b/src/xenia/app/xenia_main.cc
 @@ -14,6 +14,8 @@
@@ -60,7 +59,7 @@ index 9777dc6..c52b635 100644
  #include "xenia/app/discord/discord_presence.h"
  #include "xenia/app/emulator_window.h"
  #include "xenia/base/assert.h"
-@@ -456,6 +458,7 @@ std::vector<std::unique_ptr<hid::InputDriver>> EmulatorApp::CreateInputDrivers(
+@@ -461,6 +463,7 @@ std::vector<std::unique_ptr<hid::InputDriver>> EmulatorApp::CreateInputDrivers(
  #endif  // XE_PLATFORM_WIN32
  #if !XE_PLATFORM_ANDROID
      factory.Add("sdl", xe::hid::sdl::Create);
@@ -68,7 +67,7 @@ index 9777dc6..c52b635 100644
  #endif  // !XE_PLATFORM_ANDROID
  #if XE_PLATFORM_LINUX
      factory.Add("keyboard", xe::hid::keyboard::Create);
-@@ -577,6 +580,12 @@ void EmulatorApp::OnDestroy() {
+@@ -605,6 +608,12 @@ void EmulatorApp::OnDestroy() {
    // Write all cvar overrides to the config.
    config::SaveConfig();
  
@@ -81,19 +80,28 @@ index 9777dc6..c52b635 100644
    // TODO(DrChat): Remove this code and do a proper exit.
    XELOGI("Cheap-skate exit!");
  
-@@ -780,6 +789,10 @@ void EmulatorApp::EmulatorThread() {
-   while (!emulator_thread_quit_requested_.load(std::memory_order_relaxed)) {
-     xe::threading::Wait(emulator_thread_event_.get(), false);
-     emulator_->WaitUntilExit();
-+    if (ucl::embed::host) {
-+      app_context().RequestDeferredQuit();
-+      return;
-+    }
-   }
- }
- 
+@@ -812,9 +821,18 @@ void EmulatorApp::EmulatorThread() {
+     switch (emulator_->ConsumeTitleExitRequest()) {
+       case Emulator::TitleExitRequest::kLaunchNext:
+         app_context().CallInUIThread(
+-            [this]() { emulator_window_->LaunchNextTitle(); });
++            [this]() {
++              if (XFAILED(emulator_window_->LaunchNextTitle()) &&
++                  ucl::embed::host) {
++                app_context().RequestDeferredQuit();
++              }
++            });
+         break;
+       case Emulator::TitleExitRequest::kDashboard:
++        if (ucl::embed::host) {
++          app_context().RequestDeferredQuit();
++          break;
++        }
+         app_context().CallInUIThread(
+             [this]() { emulator_window_->ExitToDashboard(); });
+         break;
 diff --git a/src/xenia/gpu/command_processor.h b/src/xenia/gpu/command_processor.h
-index dfe4273..a4dd04d 100644
+index b478f10..ca4be37 100644
 --- a/src/xenia/gpu/command_processor.h
 +++ b/src/xenia/gpu/command_processor.h
 @@ -20,6 +20,7 @@
@@ -105,67 +113,19 @@ index dfe4273..a4dd04d 100644
  #include "xenia/base/ring_buffer.h"
  #include "xenia/gpu/register_file.h"
 diff --git a/src/xenia/gpu/pm4_command_processor_implement.h b/src/xenia/gpu/pm4_command_processor_implement.h
-index bd3b995..7569ea1 100644
+index 0405b10..7256cc9 100644
 --- a/src/xenia/gpu/pm4_command_processor_implement.h
 +++ b/src/xenia/gpu/pm4_command_processor_implement.h
-@@ -662,6 +662,7 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_XE_SWAP(uint32_t packet,
- 
+@@ -691,6 +691,7 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_XE_SWAP(uint32_t packet,
    COMMAND_PROCESSOR::IssueSwap(frontbuffer_ptr, frontbuffer_width,
                                 frontbuffer_height);
+   graphics_system_->OnGuestSwap();
 +  ucl::embed::OnFrame();
  
    ++counter_;
    return true;
-diff --git a/src/xenia/kernel/xam/xam_content.cc b/src/xenia/kernel/xam/xam_content.cc
-index 9ed9f97..1de581a 100644
---- a/src/xenia/kernel/xam/xam_content.cc
-+++ b/src/xenia/kernel/xam/xam_content.cc
-@@ -7,6 +7,7 @@
-  ******************************************************************************
-  */
- 
-+#include "ucl_embed.h"
- #include "xenia/base/logging.h"
- #include "xenia/base/math.h"
- #include "xenia/base/string_util.h"
-@@ -881,6 +882,7 @@ dword_result_t xeXamContentLaunchImage(dword_t user_index,
-   loader_data.launch_path = xex_path.value();
- 
-   xam->SaveLoaderData();
-+  ucl::embed::LeaveTitle(kernel_state()->emulator()->display_window());
- 
-   auto display_window = kernel_state()->emulator()->display_window();
-   auto imgui_drawer = kernel_state()->emulator()->imgui_drawer();
-diff --git a/src/xenia/kernel/xam/xam_info.cc b/src/xenia/kernel/xam/xam_info.cc
-index 9b908fa..df0f52c 100644
---- a/src/xenia/kernel/xam/xam_info.cc
-+++ b/src/xenia/kernel/xam/xam_info.cc
-@@ -7,6 +7,7 @@
-  ******************************************************************************
-  */
- 
-+#include "ucl_embed.h"
- #include "xenia/base/clock.h"
- #include "xenia/base/cvar.h"
- #include "xenia/base/logging.h"
-@@ -482,6 +483,7 @@ void XamLoaderLaunchTitle_entry(lpstring_t raw_name_ptr, dword_t flags) {
-     message = "Game requested exit to dashboard.";
-     assert_always("Game requested exit to dashboard via XamLoaderLaunchTitle");
-   }
-+  ucl::embed::LeaveTitle(kernel_state()->emulator()->display_window());
- 
-   auto display_window = kernel_state()->emulator()->display_window();
-   auto imgui_drawer = kernel_state()->emulator()->imgui_drawer();
-@@ -514,6 +516,7 @@ void XamLoaderTerminateTitle_entry() {
-   std::string title = "Title terminated";
-   std::string message = "Game requested exit to dashboard.";
-   assert_always("Game requested exit to dashboard via XamLoaderTerminateTitle");
-+  ucl::embed::LeaveTitle(kernel_state()->emulator()->display_window());
- 
-   auto display_window = kernel_state()->emulator()->display_window();
-   auto imgui_drawer = kernel_state()->emulator()->imgui_drawer();
 diff --git a/src/xenia/ui/window_win.cc b/src/xenia/ui/window_win.cc
-index c8addb1..96cf419 100644
+index 34d70be..07387f2 100644
 --- a/src/xenia/ui/window_win.cc
 +++ b/src/xenia/ui/window_win.cc
 @@ -9,6 +9,7 @@
@@ -243,7 +203,7 @@ index c8addb1..96cf419 100644
    // Various functions here may send messages that may result in the
    // listeners being invoked, and potentially cause the destruction of the
    // window or fullscreen being toggled from inside this function.
-@@ -484,7 +503,7 @@ void Win32Window::LoadAndApplyIcon(const void* buffer, size_t size,
+@@ -553,7 +572,7 @@ void Win32Window::LoadAndApplyIcon(const void* buffer, size_t size,
  }
  
  void Win32Window::ApplyNewMainMenu(MenuItem* old_main_menu) {
@@ -252,7 +212,7 @@ index c8addb1..96cf419 100644
      // The menu will be set when exiting fullscreen.
      return;
    }
-@@ -498,7 +517,7 @@ void Win32Window::ApplyNewMainMenu(MenuItem* old_main_menu) {
+@@ -567,7 +586,7 @@ void Win32Window::ApplyNewMainMenu(MenuItem* old_main_menu) {
  }
  
  void Win32Window::CompleteMainMenuItemsUpdateImpl() {
@@ -261,7 +221,7 @@ index c8addb1..96cf419 100644
      return;
    }
    DrawMenuBar(hwnd_);
-@@ -1005,6 +1024,13 @@ LRESULT Win32Window::WndProc(HWND hWnd, UINT message, WPARAM wParam,
+@@ -1074,6 +1093,13 @@ LRESULT Win32Window::WndProc(HWND hWnd, UINT message, WPARAM wParam,
                 ? 0
                 : DefWindowProc(hWnd, message, wParam, lParam);
    }

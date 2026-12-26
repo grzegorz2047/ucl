@@ -29,10 +29,6 @@ inline void OnFrame() {
   }
 }
 
-// The title ends itself, to start another one or not: closes the app without asking the user. Does
-// not return then.
-void LeaveTitle(xe::ui::Window* window);
-
 // The controllers UCL reads, as a driver of Xenia's.
 std::unique_ptr<xe::hid::InputDriver> CreateInputDriver(xe::ui::Window* window,
                                                         size_t window_z_order);

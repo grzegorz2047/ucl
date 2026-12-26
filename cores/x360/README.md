@@ -26,7 +26,8 @@ The first build takes long (Xenia with link-time optimisation).
 - UCL reads the controllers. Xenia's keyboard mapping works besides.
 - Saves and the player's profile are in the title's data folder (`…\X360-<title ID>\pls`), Xenia's
   settings in `xenia-canary.config.toml` and its log in `logs\xenia.log` there.
-- A title that starts another one gets a new process.
+- A title that exits to the dashboard closes the window. One that starts another executable stays in
+  the same process.
 
 ## Changing the patches
 
