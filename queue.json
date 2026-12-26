@@ -1,15 +1,41 @@
 {
   "schema_version": 1,
   "repo": "grzegorz2047/ucl",
-  "generated_at": "2026-12-26T11:37:38Z",
+  "generated_at": "2026-12-26T12:00:25Z",
   "counts": {
     "total_open_scanned": 1,
-    "gate_passing_candidates": 0,
-    "needing_tests": 0,
+    "gate_passing_candidates": 1,
+    "needing_tests": 1,
     "ready_to_merge": 0,
     "llm_cached": 0,
     "llm_calls_this_run": 0
   },
-  "items": [],
+  "items": [
+    {
+      "number": 170,
+      "title": "Tests: submit the sparse helpers' copies as UCL's own work",
+      "url": "https://github.com/grzegorz2047/ucl/pull/170",
+      "author": "grzegorz2047",
+      "base": "main",
+      "head_sha": "7901641cb5104a991bcede50db6e4e0a2a0c53a5",
+      "updated_at": "2026-12-26T11:37:14Z",
+      "goal": false,
+      "gpu_targets": [],
+      "needs_nvidia": false,
+      "needs_amd": false,
+      "test_tier": 0,
+      "areas": [
+        "area:d3d12",
+        "area:tests"
+      ],
+      "safe_checks": 0,
+      "not_yet_checks": 0,
+      "checked_by": [],
+      "disagrees": false,
+      "testing_hint": "Tier 0: diff review + unit/script tests (no retail game run needed) [d3d12, tests; any GPU]",
+      "red_flags": [],
+      "triaged_by": "deterministic"
+    }
+  ],
   "ready_to_merge": []
 }
