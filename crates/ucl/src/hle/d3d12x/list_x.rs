@@ -246,7 +246,7 @@ pub(super) use sync_graph::{
     note_title_queue_wait, prune_and_count_armed_gpu_waits, stale_armed_waits_pruned,
 };
 #[cfg(test)]
-pub(super) use sync_graph::{arm_test_gpu_wait, clear_test_gpu_wait, forget_title_fence_for_test};
+pub(super) use sync_graph::{arm_test_gpu_wait, clear_test_gpu_wait, forget_title_fence_for_test, test_gpu_wait_armed};
 
 mod sync_watchdog;
 use sync_watchdog::*;

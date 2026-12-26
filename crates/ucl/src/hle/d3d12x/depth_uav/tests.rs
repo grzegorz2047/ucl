@@ -1601,5 +1601,7 @@ fn is_unbacked_twin_distinguishes_lazy_from_backed() {
             ks.cells.remove(&key);
         }
     }
-    TWINS.fetch_sub(1, Ordering::Relaxed);
+    // (the last Cell reference takes the twin with it, and `Twin::drop` takes it off TWINS: taken
+    // off here too, the count wraps and `any()` says no twin is alive while another test has one)
+    drop(cell);
 }

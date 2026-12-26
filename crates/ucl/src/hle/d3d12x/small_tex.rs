@@ -56,7 +56,10 @@ static SMALL_TEX_ZERO_SEQ: AtomicU64 = AtomicU64::new(0);
 static SMALL_TEX_ZERO_VAL: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(test)]
-static TEST_DEFER_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+thread_local! {
+    // (of the test's own thread: tests that run meanwhile keep theirs)
+    static TEST_DEFER_OVERRIDE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
 
 #[cfg(test)]
 pub(in crate::hle::d3d12x) struct TestDeferGuard {
@@ -66,19 +69,19 @@ pub(in crate::hle::d3d12x) struct TestDeferGuard {
 #[cfg(test)]
 impl Drop for TestDeferGuard {
     fn drop(&mut self) {
-        TEST_DEFER_OVERRIDE.store(self.prev, Ordering::Relaxed);
+        TEST_DEFER_OVERRIDE.set(self.prev);
     }
 }
 
 #[cfg(test)]
 pub(in crate::hle::d3d12x) fn enable_defer_for_test() -> TestDeferGuard {
-    let prev = TEST_DEFER_OVERRIDE.swap(2, Ordering::Relaxed);
+    let prev = TEST_DEFER_OVERRIDE.replace(2);
     TestDeferGuard { prev }
 }
 
 #[cfg(test)]
 pub(in crate::hle::d3d12x) fn disable_defer_for_test() -> TestDeferGuard {
-    let prev = TEST_DEFER_OVERRIDE.swap(1, Ordering::Relaxed);
+    let prev = TEST_DEFER_OVERRIDE.replace(1);
     TestDeferGuard { prev }
 }
 
@@ -94,7 +97,7 @@ pub(in crate::hle::d3d12x) fn parse_defer_small_tex(env: Option<&str>) -> bool {
 /// (`UCL_DEFER_SMALL_TEX=1|on|true`; default OFF, requires `UCL_SMALL_TEXTURES` & `UCL_LATE_RELEASE`).
 pub(in crate::hle::d3d12x) fn defer_enabled() -> bool {
     #[cfg(test)]
-    match TEST_DEFER_OVERRIDE.load(Ordering::Relaxed) {
+    match TEST_DEFER_OVERRIDE.get() {
         1 => return false,
         2 => return true,
         _ => {}
@@ -1941,6 +1944,8 @@ mod real_gpu_tests {
         }
         list.Close().unwrap();
         let cl: ID3D12CommandList = list.cast().unwrap();
+        // (as every submission does: a reused slot is zeroed on another queue, which may be later)
+        assert!(wait_zero_copies(q), "wait_zero_copies failed on upload queue");
         q.ExecuteCommandLists(&[Some(cl)]);
         *fval += 1;
         wait_fence_idle(q, fence, *fval);

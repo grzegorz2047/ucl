@@ -645,7 +645,7 @@ fn deferred_small_below_threshold_stays_on_placeholder_and_materializes_committe
         assert_eq!(bytes(sc.shared_srv), real_view_a);
 
         let summary = super::super::super::vram::deferred_lazy_summary().expect("deferred summary");
-        assert!(summary.contains("small->committed: live 0 deferred"), "{summary}");
+        assert!(summary.contains("small->committed: live 0 never-mat"), "{summary}");
         assert!(summary.contains("+ 1 committed ("), "{summary}");
         assert!(summary.contains("committed by: upload 0, barrier 0, barrier-read-only 0, copy 0, view 1,"), "small materializations are counted with the small ones: {summary}");
         assert!(summary.contains("; materialized by: upload 0,"), "and not with the large ones: {summary}");

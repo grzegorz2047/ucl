@@ -346,11 +346,17 @@ fn remaps_and_refusals_in_any_order() {
     }
 }
 
+/// 16 windows, the view windows' buffers of four parts each.
+fn small_view_windows() -> crate::gpu::uma::Uma {
+    use crate::gpu::uma::{Uma, MAX_HEAP_WINDOWS};
+    Uma::for_test_with_view_cap(16 << 20, 16 << 20, MAX_HEAP_WINDOWS, 4 * PART).expect("16-window aperture")
+}
+
 /// A window made on demand: in parts, as a whole when the kernel has no memory to change it, and
 /// not at all when nobody knows what is mapped. Nothing of the last is ever open to the GPU.
 #[test]
 fn a_window_on_demand_that_cannot_be_had() {
-    let u = crate::gpu::uma::Uma::for_runtime_windows(16 << 20, 16 << 20, crate::gpu::uma::MAX_HEAP_WINDOWS).expect("16-window aperture");
+    let u = small_view_windows();
     let k = crate::gpu::recomp::GUARDED_FIRST as usize;
     if !u.is_view_window(k) {
         return crate::gpu::recomp::runner::skip_test("the first guarded window is no view window here");
@@ -378,7 +384,7 @@ fn a_window_on_demand_that_cannot_be_had() {
 /// there; a short lack of memory is waited for, and is no reason to never ask again.
 #[test]
 fn a_window_waits_for_its_first_part() {
-    let u = crate::gpu::uma::Uma::for_runtime_windows(16 << 20, 16 << 20, crate::gpu::uma::MAX_HEAP_WINDOWS).expect("16-window aperture");
+    let u = small_view_windows();
     let k = crate::gpu::recomp::GUARDED_FIRST as usize;
     if !u.is_view_window(k) {
         return crate::gpu::recomp::runner::skip_test("the first guarded window is no view window here");
@@ -397,7 +403,9 @@ fn a_window_waits_for_its_first_part() {
             p.attach_mask(mask.as_mut_ptr(), [true, true]);
             if comes {
                 s.spawn(|| {
+                    let since = std::time::Instant::now();
                     while f.0.lock().unwrap().asked.is_empty() {
+                        assert!(since.elapsed() < std::time::Duration::from_secs(10), "the first part is never asked for");
                         std::thread::yield_now();
                     }
                     f.0.lock().unwrap().refuse.clear();

@@ -1,5 +1,15 @@
 use super::*;
 
+/// Publishes the downloads tied to `fence` up to `value`. The thread that follows the fences may
+/// have hold of this one for a moment (its value is out already): then it is asked again.
+fn publish_through(fence: &ID3D12Fence, value: u64) {
+    let start = std::time::Instant::now();
+    while !complete_fence_downloads(fence.as_raw() as usize, value) {
+        assert!(start.elapsed() < std::time::Duration::from_secs(10), "the value is out once the bytes are");
+        std::thread::yield_now();
+    }
+}
+
 #[test]
 fn committed_histogram_classifies_size_buckets_and_reasons() {
     let mut h = CommittedHistogram::default();
@@ -1266,8 +1276,23 @@ fn gpu_default_list_fence_download_deferred_1x1_small_tex() {
             t.put_shadowed(dst_key, e);
             (gen, rgen, saved_writers)
         };
+        // As a small texture it is refused for what the GPU wrote, before downloads are looked at.
+        assert!(TEXTURES.lock().unwrap().shadowed[&dst_key].gpu_written);
         assert_eq!(
             check_covered_for_dead_texture(dst_key, gen, Some(rgen), true),
+            CoveredCheck::GpuWritten,
+            "a small entry the GPU wrote must not be ended by dead_textures"
+        );
+        // As a placed one whose tiles are off, it is the scheduled download alone that keeps it.
+        {
+            let mut t = TEXTURES.lock().unwrap();
+            let e = t.shadowed.get_mut(&dst_key).unwrap();
+            (e.placed, e.unmapped) = (true, true);
+            assert!(e.gpu_writers.is_empty() && e.states.len() == 1);
+            assert_eq!(e.states[0].0 as u32 & super::super::super::vram::DEFERRED_WRITE_STATES, 0);
+        }
+        assert_eq!(
+            check_covered_for_dead_texture(dst_key, gen, Some(rgen), false),
             CoveredCheck::StateNotIdle,
             "entry with a scheduled fence download must not be ended by dead_textures"
         );
@@ -1276,6 +1301,7 @@ fn gpu_default_list_fence_download_deferred_1x1_small_tex() {
             let mut e = t.take_shadowed(dst_key).unwrap();
             t.shadowed_since.remove(&dst_key);
             e.gpu_writers = saved_writers;
+            e.unmapped = false;
             e.placed = true;
             t.by_res.insert(dst_key, e);
         }
@@ -1287,7 +1313,7 @@ fn gpu_default_list_fence_download_deferred_1x1_small_tex() {
         own_work(|| {
             texture::wait(dev, &queue).unwrap();
         });
-        assert!(complete_fence_downloads(fence.as_raw() as usize, 1));
+        publish_through(&fence, 1);
         let mut got = [0u8; 8];
         std::ptr::copy_nonoverlapping(mem as *const u8, got.as_mut_ptr(), 8);
         assert_eq!(got, PAT, "fence_downloads must deliver exact GPU-written PAT into title memory");
@@ -2024,7 +2050,7 @@ fn gpu_partial_copy_into_deferred_reserved_preserves_title_bytes_outside_box() {
         own_work(|| {
             texture::wait(dev, &queue).unwrap();
         });
-        assert!(complete_fence_downloads(fence.as_raw() as usize, 1));
+        publish_through(&fence, 1);
 
         let got = std::slice::from_raw_parts(mem_dst as *const u8, tex_bytes);
         let aa_count = got.iter().filter(|&&b| b == 0xAA).count();

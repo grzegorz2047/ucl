@@ -362,6 +362,12 @@ pub(in crate::hle::d3d12x) fn arm_test_gpu_wait(va: u64, fence: ID3D12Fence, wai
     ARMED_GPU_WAITS.fetch_add(1, Ordering::AcqRel);
 }
 
+/// Whether a wait is armed at `va` (`has_armed_gpu_waits` counts what other tests left as well).
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn test_gpu_wait_armed(va: u64) -> bool {
+    SYNC_GRAPH.lock().unwrap().as_ref().and_then(|sg| sg.cells.get(&va)).is_some_and(|cell| !cell.armed_waits.is_empty())
+}
+
 #[cfg(test)]
 pub(in crate::hle::d3d12x) fn clear_test_gpu_wait(va: u64) {
     let mut g = SYNC_GRAPH.lock().unwrap();

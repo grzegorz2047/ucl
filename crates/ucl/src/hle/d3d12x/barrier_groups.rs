@@ -1850,14 +1850,20 @@ mod tests_hotpath {
             assert!(info1.needs_state_note);
             assert!(!info1.needs_barrier_target);
             assert!(!info1.is_multisub);
-            let cg1 = super::super::vram::castable_gen(raw1);
-            assert_eq!(BARRIER_TLS_CACHE.with(|c| c.borrow().get_castable(raw1, cg1)), Some(info1));
 
             // Mutating subresource state leaves structural CastableBarrierInfo + TLS hit intact.
-            super::super::vram::note_castable_primary_subresource_state(raw1, 0, 0, 8);
-            let cg2 = super::super::vram::castable_gen(raw1);
-            assert_eq!(cg2, cg1);
-            assert_eq!(BARRIER_TLS_CACHE.with(|c| c.borrow().get_castable(raw1, cg2)), Some(info1));
+            // (a generation is for every resource of its shard: a texture of a test that runs
+            // meanwhile can move it once, the note itself would every time)
+            let mut cg2 = 0;
+            let intact = (0..100u32).any(|i| {
+                assert_eq!(cached_castable_barrier_info(raw1), info1);
+                let cg1 = super::super::vram::castable_gen(raw1);
+                let hit = BARRIER_TLS_CACHE.with(|c| c.borrow().get_castable(raw1, cg1));
+                super::super::vram::note_castable_primary_subresource_state(raw1, 0, 0, if i % 2 == 0 { 8 } else { 0 });
+                cg2 = super::super::vram::castable_gen(raw1);
+                hit == Some(info1) && cg2 == cg1 && BARRIER_TLS_CACHE.with(|c| c.borrow().get_castable(raw1, cg2)) == Some(info1)
+            });
+            assert!(intact, "a state note must leave the generation and the cached info alone");
 
             // Forgetting raw1 while raw2 stays live bumps CASTABLE_GEN and invalidates TLS cleanly.
             super::super::vram::forget_castable_primary(raw1);

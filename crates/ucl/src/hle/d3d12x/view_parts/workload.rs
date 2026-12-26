@@ -83,6 +83,17 @@ impl List {
     unsafe fn write64(self, at: usize, value: u64, flags: u32) {
         list_x::write64_bottom_x(self.pc(), at as u64, value, 0, flags)
     }
+    /// The time, written at the bottom of the pipe. A software adapter ends the process when it
+    /// resolves a timestamp into a reserved buffer (a plain D3D12 program does it too): there a
+    /// value stands for the time, one that rises as the time does.
+    unsafe fn write_time(self, at: usize) {
+        static NEXT: AtomicU64 = AtomicU64::new(0x7100_0000_0000_0000);
+        if software_adapter() {
+            self.write64(at, NEXT.fetch_add(1, Ordering::Relaxed), 0)
+        } else {
+            self.write64(at, 0, list_x::BOTTOM_TIMESTAMPS)
+        }
+    }
     unsafe fn kickoff(self) {
         list_x::kickoff_x(self.pc())
     }
@@ -239,7 +250,7 @@ unsafe fn title(mode: &str) {
         t.run(|l| {
             l.write64(imm, value, 0);
             l.copy(next.as_raw() as usize, 0, window, (imm - base) as u64, 8);
-            l.write64(time, 0, list_x::BOTTOM_TIMESTAMPS);
+            l.write_time(time);
         });
         assert!(since.elapsed() >= LATE, "window {k}: the list waited for the parts, {:?}", since.elapsed());
         assert_eq!(*seen, value.to_le_bytes(), "window {k}: what follows in the list reads the value");
@@ -301,7 +312,7 @@ unsafe fn title(mode: &str) {
             let (n, longest) = meanwhile(&mut other, || sparse::rechecks_refused() > 0, || {
                 t.run(|l| {
                     want[0] = write(l, one);
-                    l.write64(one + 0x100, 0, list_x::BOTTOM_TIMESTAMPS);
+                    l.write_time(one + 0x100);
                     show_another(one & !(TILE - 1), 0);
                     sparse::remap_backlog();
                     // (what the CPU writes meanwhile is found by the first try only)
@@ -373,6 +384,10 @@ unsafe fn title(mode: &str) {
                     }
                     there("compaction cannot start", &|| sparse::rechecks_refused() > 0 && real::handoffs_free());
                     let new = moved.map(|tile| show_another(tile, old));
+                    // (a look that had taken the changed pages before the last of them does not know
+                    // that one: the submit goes on after a look that began with all of them there)
+                    let looks = sparse::rechecks_refused();
+                    there("a look after the pages changed", &|| sparse::rechecks_refused() > looks);
                     vram::mapping_made_for_test();
                     sparse::refuse_recheck_until(Instant::now());
                     new[0]
@@ -384,7 +399,7 @@ unsafe fn title(mode: &str) {
                     write(l, before);
                     list_x::wait64_x(l.pc(), (imm + flag) as u64, 7, 1, 0, 0);
                     want[1] = write(l, kicked);
-                    l.write64(timed, 0, list_x::BOTTOM_TIMESTAMPS);
+                    l.write_time(timed);
                     // (as a shader's write is announced; none runs)
                     sparse::note_tile_write(l.pc() as usize, shaded as u64, 8);
                     sparse::shader_will_write(shaded, 8);
@@ -470,9 +485,15 @@ unsafe fn meanwhile(other: &mut Title, from: impl Fn() -> bool + Sync, work: imp
 }
 
 const PIN: &str = "UCL_GPU_WRITTEN_MIRROR_PIN";
+const SOFTWARE: &str = "UCL_TEST_PARTS_WORKLOAD_SOFTWARE";
+
+/// Whether the title runs on a software adapter, as the parent found (`child`).
+fn software_adapter() -> bool {
+    std::env::var_os(SOFTWARE).is_some()
+}
 
 /// The child process, in a folder of its own: `UCL` writes its logs where it is started.
-fn child(mode: &str, pin: &str) -> (std::process::Output, Duration) {
+fn child(mode: &str, pin: &str, software: bool) -> (std::process::Output, Duration) {
     let dir = std::env::temp_dir().join(format!("ucl-parts-workload-{}-{mode}-{pin}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let since = Instant::now();
@@ -480,6 +501,13 @@ fn child(mode: &str, pin: &str) -> (std::process::Output, Duration) {
     run.args(["--exact", NAME, "--nocapture"]).current_dir(&dir);
     run.env(MODE, mode).env("UCL_HEAP_WINDOWS", "1").env("UCL_UMA_WINDOWS", "16").env("UCL_COHERENT_MB", "512");
     run.env(PIN, pin).env("UCL_PART_GUARD", "1").env("UCL_VIEW_PARTS", "1").env("UCL_MIRROR_FILL_MB", "0");
+    if software {
+        // (it makes no reserved buffer of 4 GiB: 16 parts to a window, more than the title uses)
+        run.env(SOFTWARE, "1");
+        for size in ["UCL_VIEW_WINDOW_MB", "UCL_SPARSE_WINDOW0_MB", "UCL_SPARSE_WINDOW_MB"] {
+            run.env(size, "1024");
+        }
+    }
     let (out, err) = (std::fs::File::create(dir.join("out")).unwrap(), std::fs::File::create(dir.join("err")).unwrap());
     let mut p = run.stdout(out).stderr(err).spawn().unwrap();
     let status = loop {
@@ -511,8 +539,9 @@ fn a_small_title_in_two_windows() {
         };
         format!("{:?}\n{}\n{}", o.status, tail(&o.stdout), tail(&o.stderr))
     };
+    let software = unsafe { sparse::tests::software(&sparse::tests::test_device()) };
     // (with what the GPU wrote pinned, and without)
-    let both = std::thread::scope(|s| ["0", "1"].map(|pin| s.spawn(move || child("late", pin))).map(|c| c.join().unwrap().0));
+    let both = std::thread::scope(|s| ["0", "1"].map(|pin| s.spawn(move || child("late", pin, software))).map(|c| c.join().unwrap().0));
     for (o, pin) in both.iter().zip(["0", "1"]) {
         let out = String::from_utf8_lossy(&o.stdout).into_owned();
         if let Some(why) = out.lines().find_map(|l| l.strip_prefix("CHILD_SKIP: ")) {
@@ -524,7 +553,7 @@ fn a_small_title_in_two_windows() {
     std::thread::scope(|s| {
         for mode in ["no part", "no tile", "no recheck", "no recheck inside"] {
             s.spawn(move || {
-                let (o, took) = child(mode, "0");
+                let (o, took) = child(mode, "0", software);
                 let all = say(&o);
                 assert_eq!(o.status.code(), Some(0x8000_4005u32 as i32), "{mode}: {all}");
                 assert!(took >= Duration::from_secs(5) && all.contains("the title is stopped before its "), "{mode}: {took:?} {all}");

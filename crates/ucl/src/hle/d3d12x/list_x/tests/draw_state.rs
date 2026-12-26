@@ -1846,6 +1846,30 @@ fn copy_self_subresource_and_empty_dsv_clear_guards() {
         (*(this as *const FakeGuardList)).calls.lock().unwrap().push(GuardCall::ClearDsv(dsv, flags));
     }
 
+    // copy_texture_region_x asks a texture for its description (does the copy overwrite the whole
+    // subresource?), so the textures are objects that answer GetDesc, not bare numbers. (Leaked, so
+    // that no other test's object gets an address noted here.)
+    unsafe extern "system" fn fake_get_desc(_: *mut c_void, out: *mut D3D12_RESOURCE_DESC) -> *mut D3D12_RESOURCE_DESC {
+        out.write(D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 512,
+            Height: 512,
+            DepthOrArraySize: 1,
+            MipLevels: 4,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        });
+        out
+    }
+    let fake_texture = || -> usize {
+        let mut vt = [0usize; 16];
+        vt[10] = fake_get_desc as usize;
+        let vt: &'static [usize; 16] = Box::leak(Box::new(vt));
+        Box::leak(Box::new(vt.as_ptr())) as *mut *const usize as usize
+    };
+    let (tex_a, tex_b) = (fake_texture(), fake_texture());
+
     let sub_loc = |res: usize, sub: u32| -> ManuallyDrop<D3D12_TEXTURE_COPY_LOCATION> {
         ManuallyDrop::new(D3D12_TEXTURE_COPY_LOCATION {
             pResource: unsafe { transmute_copy(&res) },
@@ -1881,11 +1905,11 @@ fn copy_self_subresource_and_empty_dsv_clear_guards() {
     assert!(has_dsv_clear_flags(3));
     assert!(has_dsv_clear_flags(0x8000_0001));
 
-    let a_sub2 = sub_loc(0x1111_0000, 2);
-    let a_sub3 = sub_loc(0x1111_0000, 3);
-    let b_sub2 = sub_loc(0x2222_0000, 2);
+    let a_sub2 = sub_loc(tex_a, 2);
+    let a_sub3 = sub_loc(tex_a, 3);
+    let b_sub2 = sub_loc(tex_b, 2);
     let null_sub0 = sub_loc(0, 0);
-    let a_placed = placed_loc(0x1111_0000);
+    let a_placed = placed_loc(tex_a);
     let src_box = D3D12_BOX { left: 16, top: 32, front: 0, right: 64, bottom: 96, back: 1 };
     unsafe {
         assert_eq!(classify_self_subresource_copy(&a_sub2, 0, 0, 0, &a_sub2, None), SelfSubresourceCopy::IdentityNoop);
@@ -1941,8 +1965,8 @@ fn copy_self_subresource_and_empty_dsv_clear_guards() {
         assert_eq!(
             take_calls(),
             vec![
-                GuardCall::CopyTex(0x1111_0000, 2, [8, 0, 0], 0x1111_0000, 2, None),
-                GuardCall::CopyTex(0x1111_0000, 2, [0, 0, 0], 0x1111_0000, 2, Some([16, 32, 0, 64, 96, 1])),
+                GuardCall::CopyTex(tex_a, 2, [8, 0, 0], tex_a, 2, None),
+                GuardCall::CopyTex(tex_a, 2, [0, 0, 0], tex_a, 2, Some([16, 32, 0, 64, 96, 1])),
             ],
             "shifted same-subresource copy must forward to native CopyTextureRegion"
         );
@@ -1957,9 +1981,9 @@ fn copy_self_subresource_and_empty_dsv_clear_guards() {
         assert_eq!(
             take_calls(),
             vec![
-                GuardCall::CopyTex(0x1111_0000, 2, [0, 0, 0], 0x1111_0000, 3, None),
-                GuardCall::CopyTex(0x1111_0000, 2, [0, 0, 0], 0x2222_0000, 2, None),
-                GuardCall::CopyTex(0x1111_0000, 2, [0, 0, 0], 0x1111_0000, u32::MAX, None),
+                GuardCall::CopyTex(tex_a, 2, [0, 0, 0], tex_a, 3, None),
+                GuardCall::CopyTex(tex_a, 2, [0, 0, 0], tex_b, 2, None),
+                GuardCall::CopyTex(tex_a, 2, [0, 0, 0], tex_a, u32::MAX, None),
             ]
         );
         assert_eq!(SELF_COPY_NOOP.load(Ordering::Relaxed) - noop_before, 2);

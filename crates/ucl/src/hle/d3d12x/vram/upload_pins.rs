@@ -451,6 +451,20 @@ mod tests {
         Some((dev, tex.unwrap()))
     }
 
+    /// A texture whose tiles can be unmapped, and how many it has (the adapter says):
+    /// `UpdateTileMappings` takes reserved resources only.
+    fn reserved_tex() -> Option<(ID3D12Device, ID3D12Resource, u32)> {
+        let (dev, tex) = test_tex()?;
+        let desc = D3D12_RESOURCE_DESC { Layout: D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE, ..unsafe { tex.GetDesc() } };
+        let mut reserved: Option<ID3D12Resource> = None;
+        unsafe { dev.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, None, &mut reserved) }.ok()?;
+        let reserved = reserved.unwrap();
+        let mut tiles = 0;
+        unsafe { dev.GetResourceTiling(&reserved, Some(&mut tiles), None, None, None, 0, std::ptr::null_mut()) };
+        assert!(tiles > 0);
+        Some((dev, reserved, tiles))
+    }
+
     #[test]
     fn case_a_planned_upload_pin_blocks_until_dropped() {
         let table: Mutex<Option<HashMap<usize, PinEntry>>> = Mutex::new(None);
@@ -541,8 +555,8 @@ mod tests {
 
     #[test]
     fn case_a_b_held_unmap_stays_held_in_pages_until_pin_and_fence_clear() {
-        let Some((dev, tex)) = test_tex() else {
-            crate::gpu::recomp::runner::skip_test("no GPU for held_unmap integration test");
+        let Some((dev, tex, tiles)) = reserved_tex() else {
+            crate::gpu::recomp::runner::skip_test("no GPU with reserved textures for held_unmap integration test");
             return;
         };
         let _lock = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -560,7 +574,7 @@ mod tests {
         let push_held = |pages: &mut Pages| {
             pages.held_unmaps.push(HeldUnmap {
                 res: tex.clone(),
-                total: 1,
+                total: tiles,
                 used: Vec::new(),
                 used_extra: Vec::new(),
                 level_tiles: Vec::new(),
@@ -589,6 +603,9 @@ mod tests {
         let done = unsafe { pages.release_held_unmaps(Instant::now(), |_| 1) };
         assert_eq!(done.len(), 1);
         assert!(pages.held_unmaps.is_empty());
+        // The queue took the unmap: its fence gets there and the device is still there.
+        unsafe { pages.fence.SetEventOnCompletion(pages.value, windows::Win32::Foundation::HANDLE::default()) }.unwrap();
+        unsafe { dev.GetDeviceRemovedReason() }.expect("the unmap must not lose the device");
         forget_resource(key);
     }
 
