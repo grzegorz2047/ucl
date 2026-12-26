@@ -1,15 +1,41 @@
 {
   "schema_version": 1,
   "repo": "grzegorz2047/ucl",
-  "generated_at": "2026-12-26T12:03:19Z",
+  "generated_at": "2026-12-26T12:19:17Z",
   "counts": {
     "total_open_scanned": 1,
-    "gate_passing_candidates": 0,
-    "needing_tests": 0,
+    "gate_passing_candidates": 1,
+    "needing_tests": 1,
     "ready_to_merge": 0,
     "llm_cached": 0,
     "llm_calls_this_run": 0
   },
-  "items": [],
+  "items": [
+    {
+      "number": 171,
+      "title": "Tests: let the focus test run while another test has a window",
+      "url": "https://github.com/grzegorz2047/ucl/pull/171",
+      "author": "grzegorz2047",
+      "base": "main",
+      "head_sha": "e4a2bbc84f2de605f20dc06c579b1901ec1b08ef",
+      "updated_at": "2026-12-26T12:02:49Z",
+      "goal": false,
+      "gpu_targets": [],
+      "needs_nvidia": false,
+      "needs_amd": false,
+      "test_tier": 0,
+      "areas": [
+        "area:hle",
+        "area:tests"
+      ],
+      "safe_checks": 0,
+      "not_yet_checks": 0,
+      "checked_by": [],
+      "disagrees": false,
+      "testing_hint": "Tier 0: diff review + unit/script tests (no retail game run needed) [hle, tests; any GPU]",
+      "red_flags": [],
+      "triaged_by": "deterministic"
+    }
+  ],
   "ready_to_merge": []
 }
