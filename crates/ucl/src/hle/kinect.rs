@@ -251,6 +251,11 @@ fn motion_state() -> &'static Mutex<MotionState> {
     })
 }
 
+/// The last pose the receiver took; without `received_at` none came yet.
+pub fn latest_pose() -> Xmp1Pose {
+    motion_state().lock().unwrap().latest.clone()
+}
+
 /// Start the HTTP `XMP1` receiver (default `127.0.0.1:8360`, override with `UCL_KINECT_BIND`
 /// or `UCL_KINECT_PORT`) compatible with `TrinityX360/tools/kinect-phone/server.py`.
 pub fn ensure_xmp1_receiver() {

@@ -108,6 +108,7 @@ fn main() {
             };
             ucl::launcher::run_with(&PathBuf::from(&args[target]), &rest, in_process)
         }
+        Some("core-host") if args.len() == 2 => ucl::cores::host_main(&PathBuf::from(&args[1])),
         Some("inspect") if args.len() >= 2 => {
             let json = args.iter().any(|a| a == "--json");
             ucl::inspect::run(&PathBuf::from(&args[1]), json)

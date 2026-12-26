@@ -270,6 +270,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "testcore"
+version = "0.2.0"
+
+[[package]]
 name = "testgame-mw"
 version = "0.2.0"
 
