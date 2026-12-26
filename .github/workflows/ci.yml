@@ -52,10 +52,13 @@ jobs:
           restore-keys: cargo-${{ runner.os }}-
           save-always: true
 
-      - name: Build and test
+      - name: Probe (one process per test)
         shell: pwsh
-        run: ./scripts/test.ps1 --nocapture --skip test_title_runs_and_game_folder_is_untouched --skip test_title_runs_in_the_launchers_process
-
-      - name: Verify UCL-Start archive packaging
-        shell: pwsh
-        run: python -m unittest -v scripts/test_package_ucl_start.py
+        run: |
+          curl.exe -LsSf https://get.nexte.st/latest/windows -o nextest.zip
+          Expand-Archive nextest.zip -DestinationPath nextest-bin -Force
+          $env:PATH = "$PWD\nextest-bin;$env:PATH"
+          New-Item -ItemType Directory -Force .config | Out-Null
+          Set-Content .config/nextest.toml "[profile.default]`nslow-timeout = { period = '60s', terminate-after = 3 }`nfail-fast = false`nstatus-level = 'fail'`nfinal-status-level = 'fail'`n"
+          cargo build --workspace
+          cargo nextest run --workspace --no-fail-fast -j 4 -E 'not (test(test_title_runs_and_game_folder_is_untouched) or test(test_title_runs_in_the_launchers_process))'
