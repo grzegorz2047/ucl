@@ -1563,6 +1563,40 @@ fn deferred_placeholder_desc_keeps_4x4_for_1x1_non_bc_texture() {
     assert_eq!((ph_cube.Width, ph_cube.Height, ph_cube.DepthOrArraySize), (4, 4, 6));
 }
 
+/// A tracked SRV of `resource` for as long as this lives. A queued texture without one is pruned
+/// once it has waited for `PRUNE_UNTRACKED_GRACE`, if anything in the process ever tracked an SRV.
+struct TrackedView(SrvSlot);
+
+impl TrackedView {
+    fn of(resource: usize) -> Self {
+        let slot = SrvSlot { heap_generation: resource as u64, slot: 0 };
+        TRACKED_SRVS.lock().unwrap().get_or_insert_with(TrackedSrvs::default).write(
+            slot,
+            Some(TrackedSrv {
+                generation: 0,
+                device: 1,
+                resource,
+                pc_srv: 0x500,
+                shared_srv: 0x501,
+                index: 5,
+                desc: None,
+                words: [0; 8],
+                created_ms: 0,
+                points_at_placeholder: false,
+            }),
+        );
+        TrackedView(slot)
+    }
+}
+
+impl Drop for TrackedView {
+    fn drop(&mut self) {
+        if let Some(t) = TRACKED_SRVS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            t.remove_slot(&self.0);
+        }
+    }
+}
+
 /// `rev#4219` (d): armed GPU wait that never completes + old texture (>= 2 s) must still wait
 /// up to the bounded limit (`~25 ms`) instead of skipping at 0 ms, return `TimedOut` without
 /// deadlocking, and leave the texture queued.
@@ -1585,6 +1619,7 @@ fn present_srv_rewrite_with_never_completing_armed_wait_and_old_texture_returns_
     }
     let _flags = FlagsGuard(prev_deferred, prev_srv);
     let fake_res = 0x7E57_A001usize;
+    let _view = TrackedView::of(fake_res);
     let test_va = 0x7E57_A001_0000u64;
     let fence: ID3D12Fence = unsafe { dev.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
     super::super::super::list_x::arm_test_gpu_wait(test_va, fence, 1);
@@ -1695,6 +1730,7 @@ fn present_srv_rewrite_prunes_already_completed_armed_wait_and_rewrites_texture(
     }
     let _flags = FlagsGuard(prev_deferred, prev_srv);
     let fake_res = 0x7E57_A002usize;
+    let _view = TrackedView::of(fake_res);
     let test_va = 0x7E57_A002_0000u64;
     let fence: ID3D12Fence = unsafe { dev.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
     unsafe { fence.Signal(1) }.unwrap();
