@@ -16,6 +16,7 @@
 #include "titles/harmonix_keys.h"
 #include "titles/image_headers.h"
 #include "titles/keyboard.h"
+#include "titles/language.h"
 #include "titles/player_ids.h"
 #include "titles/settings.h"
 #include "titles/title_keys.h"
@@ -379,8 +380,19 @@ void Keyboard() {
 
 }  // namespace
 
+void Languages() {
+  CHECK(ConsoleLanguage(0x0415) == 11);                                    // Polish
+  CHECK(ConsoleLanguage(0x0409) == 1 && ConsoleLanguage(0x0809) == 1);     // English
+  CHECK(ConsoleLanguage(0x0416) == 9 && ConsoleLanguage(0x0816) == 9);     // Portuguese
+  CHECK(ConsoleLanguage(0x0C0A) == 5 && ConsoleLanguage(0x0414) == 15);    // Spanish, Norwegian
+  CHECK(ConsoleLanguage(0x0404) == 8 && ConsoleLanguage(0x0C04) == 8);     // Taiwan, Hong Kong
+  CHECK(ConsoleLanguage(0x0804) == 17 && ConsoleLanguage(0x1004) == 17);   // China, Singapore
+  CHECK(ConsoleLanguage(0) == 1 && ConsoleLanguage(0x0425) == 1);          // Estonian: none
+}
+
 int main() {
   Keyboard();
+  Languages();
   Avatars();
   Players();
   Fitness();
