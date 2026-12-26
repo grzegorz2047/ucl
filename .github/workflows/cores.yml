@@ -64,6 +64,15 @@ jobs:
           python cores/x360/build.py --work C:\x360
           exit $LASTEXITCODE
 
+      - name: The library loads
+        shell: python
+        run: |
+          import ctypes, os
+          core = ctypes.CDLL(os.path.abspath("target/cores/out/ucl_x360.dll"))
+          core.ucl_core_name.restype = ctypes.c_char_p
+          print(core.ucl_core_abi(), core.ucl_core_name().decode())
+          assert core.ucl_core_abi() == 1
+
       - uses: actions/upload-artifact@v4
         with:
           name: ucl_x360
