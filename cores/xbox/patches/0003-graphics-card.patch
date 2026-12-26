@@ -1,0 +1,36 @@
+The graphics card, not the graphics of the processor
+
+hakuX takes the first device that Vulkan lists. In a laptop with two that can be the slow one. The log
+names all of them.
+
+--- a/core/hw/xbox/hle/vk/vkdev.c
++++ b/core/hw/xbox/hle/vk/vkdev.c
+@@ -258,12 +258,26 @@
+         return -1;
+     }
+     volkLoadInstanceOnly(v->inst);
+-    uint32_t n = 1;
+-    vkEnumeratePhysicalDevices(v->inst, &n, &v->phys);
++    /* UCL: a graphics card of its own before one in the processor, which is the
++     * first of many laptops with both, and that before anything else */
++    VkPhysicalDevice phys[16];
++    uint32_t n = 16;
++    vkEnumeratePhysicalDevices(v->inst, &n, phys);
+     if (!n) {
+         hle_log("hakuX-hle-back", "vk: no physical device");
+         return -1;
+     }
++    int best = -1;
++    for (uint32_t i = 0; i < n; i++) {
++        vkGetPhysicalDeviceProperties(phys[i], &v->props);
++        const int rank = v->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 2 :
++                         v->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 1 : 0;
++        hle_log("hakuX-hle-back", "vk: device %u: %s", i, v->props.deviceName);
++        if (rank > best) {
++            best = rank;
++            v->phys = phys[i];
++        }
++    }
+     vkGetPhysicalDeviceProperties(v->phys, &v->props);
+     vkGetPhysicalDeviceMemoryProperties(v->phys, &v->mem);
+ 
