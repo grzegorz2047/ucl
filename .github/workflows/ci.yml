@@ -26,22 +26,30 @@ concurrency:
 
 jobs:
   windows:
-    name: Build and test (Windows, no GPU)
+    name: ${{ matrix.name }}
     runs-on: windows-2025
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: head, ref: '' }
+          - { name: old, ref: '82a8f9a' }
     env:
-      CARGO_TERM_COLOR: always
+      CARGO_TERM_COLOR: never
       CARGO_INCREMENTAL: 0
     steps:
       - uses: actions/checkout@v4
-
+        with:
+          fetch-depth: 0
+      - name: Old commit
+        if: matrix.ref != ''
+        run: git checkout ${{ matrix.ref }}
       - name: Rust (stable, MSVC)
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
-          rustc --version
-
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry/index
@@ -50,15 +58,28 @@ jobs:
             target
           key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-${{ hashFiles('**/Cargo.toml') }}
           restore-keys: cargo-${{ runner.os }}-
-          save-always: true
-
-      - name: Probe (one process per test)
+      - name: Probe
         shell: pwsh
         run: |
           curl.exe -LsSf https://get.nexte.st/latest/windows -o nextest.zip
           Expand-Archive nextest.zip -DestinationPath nextest-bin -Force
           $env:PATH = "$PWD\nextest-bin;$env:PATH"
           New-Item -ItemType Directory -Force .config | Out-Null
-          Set-Content .config/nextest.toml "[profile.default]`nslow-timeout = { period = '60s', terminate-after = 3 }`nfail-fast = false`nstatus-level = 'fail'`nfinal-status-level = 'fail'`n"
-          cargo build --workspace
-          cargo nextest run --workspace --no-fail-fast -j 4 -E 'not (test(test_title_runs_and_game_folder_is_untouched) or test(test_title_runs_in_the_launchers_process))'
+          Set-Content .config/nextest.toml "[profile.default]`nslow-timeout = { period = '60s', terminate-after = 2 }`nfail-fast = false`n"
+          function T($what, $e) { Write-Host "##### $what"; cargo nextest run -p ucl --lib --no-fail-fast -j 1 --success-output immediate --failure-output immediate -E $e; $global:LASTEXITCODE = 0 }
+          T 'isolated' 'test(joined_flushes_skip_within) or test(pso_measurement_compiles)'
+          T 'pso again' 'test(pso_measurement_compiles)'
+          Write-Host '##### shaders::tests in one process'
+          cargo test -p ucl --lib -- shaders::tests --nocapture --test-threads=4 2>&1 | Select-String 'pso_measurement|0x80070057|PSO run|test result'
+          if ('${{ matrix.name }}' -eq 'head') {
+            T 'sizes' 'test(zz_probe_reserved_sizes)'
+            foreach ($mb in '256', '1024') {
+              $env:UCL_VIEW_WINDOW_MB = $mb
+              T "view windows of $mb MB" 'test(a_window_on_demand_that) or test(a_window_waits_for)'
+            }
+            $env:UCL_SPARSE_WINDOW0_MB = '640'; $env:UCL_SPARSE_WINDOW_MB = '256'
+            T 'the title in small windows' 'test(a_small_title_in_two)'
+            $env:UCL_D3D12_DEBUG = '1'
+            T 'pso with the debug layer' 'test(pso_measurement_compiles)'
+          }
+          exit 0

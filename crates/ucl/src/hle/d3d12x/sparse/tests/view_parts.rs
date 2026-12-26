@@ -721,3 +721,27 @@ fn a_tile_linked_for_a_single_value_follows_its_page() {
         v.take_remaps(1);
     }
 }
+
+#[test]
+fn zz_probe_reserved_sizes() {
+    let dev = unsafe { test_device() };
+    let mut va = D3D12_FEATURE_DATA_GPU_VIRTUAL_ADDRESS_SUPPORT::default();
+    let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+    unsafe {
+        let _ = dev.CheckFeatureSupport(D3D12_FEATURE_GPU_VIRTUAL_ADDRESS_SUPPORT, &mut va as *mut _ as *mut _, std::mem::size_of_val(&va) as u32);
+        let _ = dev.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &mut o as *mut _ as *mut _, std::mem::size_of_val(&o) as u32);
+    }
+    println!("PROBE software {} va bits per resource {} process {} tiled tier {}", unsafe { software(&dev) }, va.MaxGPUVirtualAddressBitsPerResource, va.MaxGPUVirtualAddressBitsPerProcess, o.TiledResourcesTier.0);
+    for mb in [64u64, 256, 512, 1024, 1536, 2047, 2048, 3072, 4095, 4096] {
+        let mut r: Option<ID3D12Resource> = None;
+        let e = unsafe { dev.CreateReservedResource(&buffer_desc(mb << 20), D3D12_RESOURCE_STATE_COMMON, None, &mut r) };
+        println!("PROBE reserved {mb} MiB: {e:?}");
+    }
+    let mut keep = Vec::new();
+    for i in 0..12 {
+        let mut r: Option<ID3D12Resource> = None;
+        let e = unsafe { dev.CreateReservedResource(&buffer_desc(1 << 30), D3D12_RESOURCE_STATE_COMMON, None, &mut r) };
+        println!("PROBE 1 GiB number {i} kept: {e:?}");
+        keep.push(r);
+    }
+}
