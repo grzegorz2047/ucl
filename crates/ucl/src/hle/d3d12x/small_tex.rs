@@ -1944,6 +1944,8 @@ mod real_gpu_tests {
         }
         list.Close().unwrap();
         let cl: ID3D12CommandList = list.cast().unwrap();
+        // (as every submission does: a reused slot is zeroed on another queue, which may be later)
+        assert!(wait_zero_copies(q), "wait_zero_copies failed on upload queue");
         q.ExecuteCommandLists(&[Some(cl)]);
         *fval += 1;
         wait_fence_idle(q, fence, *fval);

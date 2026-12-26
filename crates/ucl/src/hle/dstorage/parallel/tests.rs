@@ -1159,7 +1159,7 @@ fn bounded_hol_bypass_allows_four_disjoint_reads_and_blocks_fifth_and_barriers()
 
         // Release seq=1: BCPack retires, then 5th read runs, then Event and Status complete.
         release.send(()).unwrap();
-        assert_eq!(unsafe { WaitForSingleObject(event.as_raw_handle(), 2_000) }, WAIT_OBJECT_0);
+        assert_eq!(unsafe { WaitForSingleObject(event.as_raw_handle(), TIMEOUT.as_millis() as u32) }, WAIT_OBJECT_0);
         assert_eq!(status.wait(0), S_OK);
         assert_eq!(bc_out, expected_bc7);
         assert_eq!(small_outs[4], small_payloads[4]);
