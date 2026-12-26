@@ -1,0 +1,344 @@
+Kinect: ask UCL's virtual sensor
+
+The places in Xenia where a title meets Kinect go to src/kinect of the core when the title needs a
+sensor. Ported from TrinityX360 v1.0.10 (https://github.com/grzegorz2047/TrinityX360), which has
+the camera's tilt status from Xenia Canary pull request 1277 and KeInitializeMutant from Xenia
+pull request 2366 (all BSD-3-Clause). Kinect titles need those mutants to start.
+
+diff --git a/src/xenia/kernel/kernel_state.cc b/src/xenia/kernel/kernel_state.cc
+index d4a5586..aecebf1 100644
+--- a/src/xenia/kernel/kernel_state.cc
++++ b/src/xenia/kernel/kernel_state.cc
+@@ -11,6 +11,7 @@
+ 
+ #include "xenia/kernel/kernel_state.h"
+ 
++#include "kinect/kinect.h"
+ #include "xenia/apu/audio_system.h"
+ #include "xenia/apu/xma_decoder.h"
+ #include "xenia/base/byte_stream.h"
+@@ -967,6 +968,7 @@ void KernelState::TerminateTitle() {
+   xmp_volume_patch_.reset();
+ 
+   // Stop host systems from calling into title code before it is unloaded.
++  ucl::kinect::StopTitle();
+   if (auto graphics_system = emulator_->graphics_system()) {
+     graphics_system->DetachTitle();
+   }
+@@ -1024,6 +1026,7 @@ void KernelState::TerminateTitle() {
+   // On POSIX terminated threads unwind from the safe point they were suspended
+   // at rather than being killed, they may need the global lock on the way.
+   WaitForTerminatedThreads(terminated_threads);
++  ucl::kinect::ForgetTitle();
+ 
+   // XMA contexts reference title buffers, release them once nothing can use
+   // them anymore.
+diff --git a/src/xenia/kernel/nui.cc b/src/xenia/kernel/nui.cc
+index ecfb8a5..5730409 100644
+--- a/src/xenia/kernel/nui.cc
++++ b/src/xenia/kernel/nui.cc
+@@ -8,6 +8,7 @@
+  */
+ 
+ #include "xenia/kernel/nui.h"
++#include "kinect/kinect.h"
+ #include "xenia/base/assert.h"
+ #include "xenia/kernel/kernel_state.h"
+ #include "xenia/xbox.h"
+@@ -48,7 +49,8 @@ uint64_t NUIController::GetSessionId() { return session_id; }
+ void NUIController::SetSessionId(uint64_t id) { session_id = id; }
+ 
+ uint32_t NUIController::NuiHudCheck(uint64_t tracking_id) {
+-  if (!GetNUIDataPtr() || !GetUnknown2() || !NuiInitialized()) {
++  if (!GetNUIDataPtr() || !GetUnknown2() ||
++      !(NuiInitialized() || ucl::kinect::Active(KernelState::shared()))) {
+     return X_ERROR_ACCESS_DENIED;
+   }
+   if (tracking_id) {
+diff --git a/src/xenia/kernel/xam/apps/xam_app.cc b/src/xenia/kernel/xam/apps/xam_app.cc
+index 7847e7b..046bcd9 100644
+--- a/src/xenia/kernel/xam/apps/xam_app.cc
++++ b/src/xenia/kernel/xam/apps/xam_app.cc
+@@ -8,6 +8,7 @@
+  */
+ 
+ #include "xenia/kernel/xam/apps/xam_app.h"
++#include "kinect/kinect.h"
+ 
+ #include "xenia/base/logging.h"
+ #include "xenia/kernel/kernel_state.h"
+@@ -151,6 +152,21 @@ X_HRESULT XamApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
+              data->deployment_type_ptr.get(), data->overlapped_ptr.get());
+       return X_E_SUCCESS;
+     }
++    // The identity library saves its data and enrolls players. There is nobody
++    // to store them, and a title that gets an error waits for ever.
++    case 0x0002A004:
++    case 0x0002A005:
++    case 0x0002A006:
++    case 0x0002A007:
++    case 0x0002A008:
++    case 0x0002A009:
++      return X_E_SUCCESS;
++    // Each skeleton frame, for the console's own identity service.
++    case 0x0002B002:
++      if (ucl::kinect::Active(kernel_state_)) {
++        return X_E_FAIL;
++      }
++      break;
+     case 0x0002B001: {
+       // Games used in:
+       // 42560819, 373307D9
+@@ -163,6 +179,7 @@ X_HRESULT XamApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
+       // Games used in:
+       // 4D5309C9
+       // It only receives buffer
++      ucl::kinect::OnLibraryStart(kernel_state_);
+       X_NUI_TITLE_INITIALIZE_DATA* args =
+           reinterpret_cast<X_NUI_TITLE_INITIALIZE_DATA*>(buffer);
+       XELOGD("XNuiTitleInitialize({:016X}, {:016X}, flags: 0x{:08X}), Stubbed",
+@@ -208,6 +225,10 @@ X_HRESULT XamApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
+       }
+       XELOGD("XamApp: Kinect identity callback {:08X}",
+              xe::load_and_swap<uint32_t>(buffer));
++      if (ucl::kinect::Active(kernel_state_)) {
++        ucl::kinect::SetIdentityCallback(kernel_state_,
++                                         xe::load_and_swap<uint32_t>(buffer));
++      }
+       return X_E_SUCCESS;
+     }
+     // Causes dashboard to correctly process language/region change. It does not
+diff --git a/src/xenia/kernel/xam/xam_nui.cc b/src/xenia/kernel/xam/xam_nui.cc
+index 8455f1c..8e31d2c 100644
+--- a/src/xenia/kernel/xam/xam_nui.cc
++++ b/src/xenia/kernel/xam/xam_nui.cc
+@@ -7,6 +7,7 @@
+  ******************************************************************************
+  */
+ 
++#include "kinect/kinect.h"
+ #include "xenia/base/logging.h"
+ #include "xenia/emulator.h"
+ #include "xenia/kernel/kernel_flags.h"
+@@ -44,7 +45,7 @@ static_assert_size(X_NUI_DEVICE_STATUS, 0x10);
+ 
+ // Get
+ dword_result_t XamNuiGetDeviceStatus_entry(
+-    pointer_t<X_NUI_DEVICE_STATUS> status_ptr) {
++    pointer_t<X_NUI_DEVICE_STATUS> status_ptr, const ppc_context_t& context) {
+   /* Notes:
+      - it does return a value that is not always used
+      - returns values are X_ERROR_SUCCESS, 0xC0050006, and others
+@@ -59,6 +60,27 @@ dword_result_t XamNuiGetDeviceStatus_entry(
+ 
+   status_ptr.Zero();
+ 
++  if (ucl::kinect::Active(kernel_state())) {
++    const bool ready = ucl::kinect::DeviceReady();
++    const uint32_t result = ready ? X_ERROR_SUCCESS : 0xC0050006;
++    status_ptr->camera_status = result;
++    status_ptr->tilt_status = result;
++    status_ptr->mic_status = 0xC000009D;  // there is none
++    switch (ucl::kinect::SpeechCaller(kernel_state(), uint32_t(context->lr),
++                                      uint32_t(context->r[1]))) {
++      case ucl::kinect::SpeechCall::kStart:
++        status_ptr->status_bits = 3;
++        break;
++      case ucl::kinect::SpeechCall::kRead:
++        status_ptr->status_bits = 0;
++        break;
++      default:
++        status_ptr->status_bits = ready ? 3 : 0;
++        break;
++    }
++    return result;
++  }
++
+   const bool kinect_initialized = kernel_state()->nui()->NuiInitialized();
+ 
+   status_ptr->status_bits = kinect_initialized;
+@@ -66,15 +88,46 @@ dword_result_t XamNuiGetDeviceStatus_entry(
+ }
+ DECLARE_XAM_EXPORT1(XamNuiGetDeviceStatus, kNone, kStub);
+ 
+-dword_result_t XamUserNuiGetUserIndex_entry(unknown_t unk, lpdword_t index) {
++// The user in front of the virtual Kinect, or 0xFE.
++static X_RESULT KinectUser(lpdword_t user_index, X_RESULT nobody) {
++  *user_index = ucl::kinect::PlayerInView(kernel_state()).user;
++  return *user_index < XUserMaxUserCount ? X_E_SUCCESS : nobody;
++}
++
++dword_result_t XamUserNuiGetUserIndex_entry(dword_t enrollment,
++                                            lpdword_t index) {
++  if (ucl::kinect::Active(kernel_state())) {
++    if (!index || enrollment >= 8) {
++      return X_E_INVALIDARG;
++    }
++    if (ucl::kinect::PlayerInView(kernel_state()).enrollment == enrollment) {
++      return KinectUser(index, X_E_NO_SUCH_USER);
++    }
++    *index = ucl::kinect::kNoUser;
++  }
+   return X_E_NO_SUCH_USER;
+ }
+ DECLARE_XAM_EXPORT1(XamUserNuiGetUserIndex, kNone, kStub);
+ 
++dword_result_t XamUserNuiGetEnrollmentIndex_entry(dword_t user_index,
++                                                  lpdword_t enrollment) {
++  if (!enrollment || user_index >= XUserMaxUserCount) {
++    return X_E_INVALIDARG;
++  }
++  const auto player = ucl::kinect::PlayerInView(kernel_state());
++  const bool in_view = player.user == user_index;
++  *enrollment = in_view ? player.enrollment : ucl::kinect::kNoEnrollment;
++  return in_view ? X_E_SUCCESS : X_E_NO_SUCH_USER;
++}
++DECLARE_XAM_EXPORT1(XamUserNuiGetEnrollmentIndex, kNone, kSketchy);
++
+ dword_result_t XamUserNuiGetUserIndexForSignin_entry(lpdword_t user_index) {
+   if (!user_index) {
+     return X_E_INVALIDARG;
+   }
++  if (ucl::kinect::Active(kernel_state())) {
++    return KinectUser(user_index, X_E_ACCESS_DENIED);
++  }
+ 
+   for (uint32_t i = 0; i < XUserMaxUserCount; i++) {
+     auto profile = kernel_state()->xam_state()->GetUserProfile(i);
+@@ -92,6 +145,9 @@ dword_result_t XamUserNuiGetUserIndexForBind_entry(lpdword_t user_index) {
+   if (!user_index) {
+     return X_E_INVALIDARG;
+   }
++  if (ucl::kinect::Active(kernel_state())) {
++    return KinectUser(user_index, X_E_NO_SUCH_USER);
++  }
+ 
+   return X_E_FAIL;
+ }
+@@ -136,6 +192,13 @@ dword_result_t XamNuiCameraTiltGetStatus_entry(
+       tilt_status->signature != make_fourcc("XtSs")) {
+     return X_E_FAIL;
+   }
++  if (ucl::kinect::CameraOpen()) {
++    // Level and still.
++    std::memset(&tilt_status->unknown_08, 0,
++                sizeof(X_NUI_TILT_STATUS) - 8);
++    tilt_status->gravity_long_avg[1] = 819;
++    return X_ERROR_SUCCESS;
++  }
+   // TODO(knuckleslee): Report the Kinect accelerometer and motor status.
+   return X_E_FAIL;
+ }
+@@ -143,6 +206,16 @@ DECLARE_XAM_EXPORT1(XamNuiCameraTiltGetStatus, kNone, kStub);
+ 
+ dword_result_t XamNuiCameraElevationGetAngle_entry(lpdword_t elevation_angle,
+                                                    lpdword_t camera_moving) {
++  if (ucl::kinect::CameraOpen()) {
++    if (!elevation_angle) {
++      return X_E_INVALIDARG;
++    }
++    *elevation_angle = 0;
++    if (camera_moving) {
++      *camera_moving = 0;
++    }
++    return X_ERROR_SUCCESS;
++  }
+   X_NUI_TILT_STATUS tilt_status = {};
+   tilt_status.buffer_size = sizeof(tilt_status);
+   tilt_status.signature = make_fourcc("XtSs");  // (XtSs)?
+@@ -160,6 +233,12 @@ dword_result_t XamNuiCameraElevationGetAngle_entry(lpdword_t elevation_angle,
+ }
+ DECLARE_XAM_EXPORT1(XamNuiCameraElevationGetAngle, kNone, kStub);
+ 
++dword_result_t XamNuiCameraElevationSetAngle_entry(dword_t angle,
++                                                   dword_t flags) {
++  return X_ERROR_SUCCESS;
++}
++DECLARE_XAM_EXPORT1(XamNuiCameraElevationSetAngle, kNone, kStub);
++
+ dword_result_t XamNuiCameraGetTiltControllerType_entry() {
+   /* Notes:
+      - Earlier decompile notes: DetroitDeviceRequest and
+@@ -215,6 +294,9 @@ dword_result_t XamNuiIsDeviceReady_entry() {
+      - 0x0040
+   */
+ 
++  if (ucl::kinect::Active(kernel_state())) {
++    return ucl::kinect::DeviceReady();
++  }
+   return kernel_state()->nui()->NuiInitialized();
+ }
+ DECLARE_XAM_EXPORT1(XamNuiIsDeviceReady, kNone, kImplemented);
+@@ -353,6 +435,9 @@ DECLARE_XAM_EXPORT1(XamNuiIdentityAbort, kNone, kStub);
+ // Other
+ dword_result_t XamUserNuiEnableBiometric_entry(dword_t user_index,
+                                                int_t enable) {
++  if (ucl::kinect::Active(kernel_state())) {
++    return X_ERROR_SUCCESS;
++  }
+   return X_E_INVALIDARG;
+ }
+ DECLARE_XAM_EXPORT1(XamUserNuiEnableBiometric, kNone, kStub);
+diff --git a/src/xenia/kernel/xboxkrnl/xboxkrnl_module_export_groups.inc b/src/xenia/kernel/xboxkrnl/xboxkrnl_module_export_groups.inc
+index 32e991c..01388d6 100644
+--- a/src/xenia/kernel/xboxkrnl/xboxkrnl_module_export_groups.inc
++++ b/src/xenia/kernel/xboxkrnl/xboxkrnl_module_export_groups.inc
+@@ -25,6 +25,7 @@ XE_MODULE_EXPORT_GROUP(xboxkrnl, Memory)
+ XE_MODULE_EXPORT_GROUP(xboxkrnl, Misc)
+ XE_MODULE_EXPORT_GROUP(xboxkrnl, Module)
+ XE_MODULE_EXPORT_GROUP(xboxkrnl, Ob)
++XE_MODULE_EXPORT_GROUP(xboxkrnl, PsCam)
+ XE_MODULE_EXPORT_GROUP(xboxkrnl, Rtl)
+ XE_MODULE_EXPORT_GROUP(xboxkrnl, String)
+ XE_MODULE_EXPORT_GROUP(xboxkrnl, Threading)
+diff --git a/src/xenia/kernel/xboxkrnl/xboxkrnl_threading.cc b/src/xenia/kernel/xboxkrnl/xboxkrnl_threading.cc
+index 664a83b..3a9add6 100644
+--- a/src/xenia/kernel/xboxkrnl/xboxkrnl_threading.cc
++++ b/src/xenia/kernel/xboxkrnl/xboxkrnl_threading.cc
+@@ -890,6 +890,26 @@ dword_result_t NtReleaseMutant_entry(dword_t mutant_handle,
+ }
+ DECLARE_XBOXKRNL_EXPORT1(NtReleaseMutant, kThreading, kImplemented);
+ 
++void KeInitializeMutant_entry(pointer_t<X_KMUTANT> mutant_ptr,
++                              dword_t initial_owner) {
++  mutant_ptr.Zero();
++  mutant_ptr->header.type = MutantObject;
++  mutant_ptr->header.signal_state = initial_owner ? 0 : 1;
++  XObject::GetNativeObject<XMutant>(kernel_state(), mutant_ptr, MutantObject);
++}
++DECLARE_XBOXKRNL_EXPORT1(KeInitializeMutant, kThreading, kImplemented);
++
++dword_result_t KeReleaseMutant_entry(pointer_t<X_KMUTANT> mutant_ptr,
++                                     dword_t priority_increment,
++                                     dword_t abandon, dword_t wait) {
++  auto mutant = XObject::GetNativeObject<XMutant>(kernel_state(), mutant_ptr,
++                                                  MutantObject);
++  return mutant ? mutant->ReleaseMutant(priority_increment, abandon != 0,
++                                        wait != 0)
++                : X_STATUS_INVALID_HANDLE;
++}
++DECLARE_XBOXKRNL_EXPORT1(KeReleaseMutant, kThreading, kImplemented);
++
+ dword_result_t NtCreateTimer_entry(
+     lpdword_t handle_ptr, pointer_t<X_OBJECT_ATTRIBUTES> obj_attributes_ptr,
+     dword_t timer_type) {
+diff --git a/src/xenia/kernel/xmutant.cc b/src/xenia/kernel/xmutant.cc
+index ba2dc86..ea02a17 100644
+--- a/src/xenia/kernel/xmutant.cc
++++ b/src/xenia/kernel/xmutant.cc
+@@ -35,8 +35,13 @@ void XMutant::InitializeNative(void* native_ptr,
+                                const X_DISPATCH_HEADER* header) {
+   assert_false(mutant_);
+ 
+-  // Haven't seen this yet, but it's possible.
+-  assert_always();
++  const bool owned = !header->signal_state;
++  mutant_ = xe::threading::Mutant::Create(owned);
++  assert_not_null(mutant_);
++  if (owned) {
++    owning_thread_ = XThread::GetCurrentThread();
++  }
++  SetNativePointer(memory()->HostToGuestVirtual(native_ptr), true);
+ }
+ 
+ X_STATUS XMutant::ReleaseMutant(uint32_t priority_increment, bool abandon,

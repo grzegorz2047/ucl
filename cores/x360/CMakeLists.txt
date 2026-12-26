@@ -17,3 +17,6 @@ target_compile_definitions(ucl_x360 PRIVATE ${_app_definitions})
 
 target_include_directories(ucl_x360 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/..)
 xe_target_defaults(ucl_x360)
+
+# The virtual Kinect is a part of the kernel, which patches/0002 connects to it.
+target_sources(xenia-kernel PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/kinect/camera.cc)

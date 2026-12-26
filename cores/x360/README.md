@@ -29,6 +29,31 @@ The first build takes long (Xenia with link-time optimisation).
 - A title that exits to the dashboard closes the window. One that starts another executable stays in
   the same process.
 
+## Kinect
+
+A title that needs Kinect gets one player from a camera. `src/kinect` makes a Kinect skeleton and the
+sensor's pictures from the pose that UCL receives (`XMP1` over HTTP, as in TrinityX360). With the
+camera of this computer, and its LAN address in place of `192.168.1.5`:
+
+```powershell
+$env:UCL_KINECT_BIND = '192.168.1.5:8361'     # default: 127.0.0.1:8360; the library's page has 8360
+ucl run <title>
+# in another window, from a checkout of TrinityX360:
+python tools/kinect-phone/server.py --console 192.168.1.5 --console-port 8361
+```
+
+Then open <http://localhost:8780>, connect with the key `000000` and start the camera. The receiver
+starts when the title first uses Kinect. Anyone on the network can send poses to it while it runs.
+
+The code is ported from [TrinityX360](https://github.com/grzegorz2047/TrinityX360) v1.0.10; the files
+name their sources and licences.
+
+- Titles that can be played with a controller too get it with `kinect_with_controller = true` under
+  `[Kinect]` in the title's `xenia-canary.config.toml`.
+- There is no second player and no microphone.
+- `test/kinect_test.cc` tests everything that does not need Xenia, on any system; its first lines
+  say how.
+
 ## Changing the patches
 
 `python cores/x360/build.py --prepare-only` leaves the patched tree in `target/cores/x360/src`.
