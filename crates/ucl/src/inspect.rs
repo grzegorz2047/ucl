@@ -96,7 +96,53 @@ fn status(s: &Source) -> String {
     }
 }
 
+#[derive(Serialize)]
+struct OlderTitle {
+    file: String,
+    console: &'static str,
+    container: &'static str,
+    title_id: String,
+    name: String,
+    disc: u32,
+}
+
+impl OlderTitle {
+    fn of(t: &xbox_formats::Title) -> Self {
+        use xbox_formats::{Container, Generation};
+        OlderTitle {
+            file: t.path.to_string_lossy().into_owned(),
+            console: match t.generation {
+                Generation::Xbox => "Xbox",
+                Generation::Xbox360 => "Xbox 360",
+            },
+            container: match t.container {
+                Container::Executable => "executable",
+                Container::DiscImage => "disc image",
+                Container::Package => "content package",
+            },
+            title_id: format!("{:08X}", t.title_id),
+            name: t.display_name(),
+            disc: t.disc,
+        }
+    }
+}
+
 pub fn run(path: &Path, json: bool) -> i32 {
+    // (before the whole file is read: a disc image is gigabytes)
+    if let Ok(Some(title)) = xbox_formats::identify(path) {
+        let t = OlderTitle::of(&title);
+        if json {
+            println!("{}", serde_json::to_string_pretty(&t).unwrap_or_default());
+        } else {
+            println!("File:          {}", t.file);
+            println!("Type:          {} {}", t.console, t.container);
+            println!("Title:         {} ({})", t.name, t.title_id);
+            if t.disc > 0 {
+                println!("Disc:          {}", t.disc);
+            }
+        }
+        return 0;
+    }
     let data = match std::fs::read(path) {
         Ok(d) => d,
         Err(e) => {
@@ -184,4 +230,25 @@ pub fn run(path: &Path, json: bool) -> i32 {
         }
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xbox_formats::{Container, Generation, Title};
+
+    #[test]
+    fn an_older_title_is_named_with_its_console_and_id() {
+        let t = OlderTitle::of(&Title {
+            generation: Generation::Xbox360,
+            container: Container::DiscImage,
+            path: "games/Some Game.iso".into(),
+            title_id: 0x4D53_0A01,
+            name: None,
+            picture: None,
+            disc: 2,
+        });
+        assert_eq!((t.console, t.container, t.disc), ("Xbox 360", "disc image", 2));
+        assert_eq!((t.title_id.as_str(), t.name.as_str()), ("4D530A01", "Some Game"));
+    }
 }
