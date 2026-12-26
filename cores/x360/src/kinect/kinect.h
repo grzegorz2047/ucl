@@ -25,6 +25,9 @@ bool Active(xe::kernel::KernelState* kernel);
 // Whether the title cannot be played without Kinect.
 bool NeedsKinect(xe::kernel::KernelState* kernel);
 
+// The title is known, and nothing of it has run.
+void OnExecutable(xe::kernel::KernelState* kernel);
+
 // The title opened the camera.
 bool CameraOpen();
 // The camera is open and the title reads the player from it.

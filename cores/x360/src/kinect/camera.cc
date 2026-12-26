@@ -57,6 +57,7 @@ DEFINE_bool(kinect_with_controller, false,
             "Use the phone as Kinect in titles that can also be played with a "
             "controller.",
             "Kinect");
+DECLARE_string(draw_resolution_scale_native_passes);
 DEFINE_bool(kinect_camera_picture, false,
             "Show the title what the phone's camera sees, if the phone sends "
             "it, and not a drawn figure. The title may keep pictures.",
@@ -1075,6 +1076,14 @@ bool Active(KernelState* kernel) {
 
 bool NeedsKinect(KernelState* kernel) {
   return SystemFlags(kernel) & XEX_SYSTEM_SKELETAL_TRACKING_REQUIRED;
+}
+
+void OnExecutable(KernelState* kernel) {
+  // The library of every Kinect title copies its camera's pictures in a way Xenia only does in the
+  // title's own resolution, so these passes keep it (TrinityX360's fixes 162a, 162d and 162f).
+  if (NeedsKinect(kernel) && cvars::draw_resolution_scale_native_passes.empty()) {
+    cvars::draw_resolution_scale_native_passes = "80x1 160x1 320x1";
+  }
 }
 
 bool CameraOpen() {
