@@ -1,0 +1,91 @@
+#!/usr/bin/env python3
+"""Runs the title of title.s in the core and checks what it says and shows.
+
+    python3 title_test.py <xbox_run> <folder with its default.xbe> [<folder for the data, new>]
+
+On Linux, `--make` in place of xbox_run only builds default.xbe in the folder (needs binutils).
+"""
+
+import re
+import struct
+import subprocess
+import sys
+import zlib
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+LINES = 8  # that the title says
+
+
+def make(folder):
+    folder.mkdir(parents=True, exist_ok=True)
+    thing = folder / "title.o"
+    subprocess.run(["as", "--32", HERE / "title.s", "-o", thing], check=True)
+    link = ["ld", "-m", "elf_i386", "-e", "0", "-Ttext", "0x10000", "--oformat", "binary"]
+    subprocess.run([*link, thing, "-o", folder / "default.xbe"], check=True)
+    thing.unlink()
+
+
+def pixels(path):
+    """The rows of a PNG as native/run/capture.c writes them: RGB, no filter."""
+    data, at, packed = path.read_bytes(), 8, b""
+    while at < len(data):
+        length, kind = struct.unpack_from(">I4s", data, at)
+        body = data[at + 8 : at + 8 + length]
+        if kind == b"IHDR":
+            width, height = struct.unpack_from(">II", body)
+        elif kind == b"IDAT":
+            packed += body
+        at += length + 12
+    raw = zlib.decompress(packed)
+    row = 1 + width * 3
+    return width, height, lambda x, y: tuple(raw[y * row + 1 + x * 3 : y * row + 4 + x * 3])
+
+
+def expected(x, y):
+    return (x >> 2, y >> 1, 0x80 if (x ^ y) & 32 else 0)
+
+
+def main():
+    if sys.argv[1] == "--make":
+        make(Path(sys.argv[2]))
+        return 0
+    program, title = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve() / "default.xbe"
+    data = Path(sys.argv[3] if len(sys.argv) > 3 else "xbox-title-test").resolve()
+    data.mkdir(parents=True)
+    result = subprocess.run([program, title, data / "data", "1000", "1"], cwd=data, timeout=120).returncode
+    log = (data / "data" / "logs" / "hakux.log").read_text(encoding="utf-8", errors="replace")
+    said = re.findall(r"hakuX-native-dbg: title: (.*)", log)
+    wrong = [f"it ended with {result}"] if result else []
+    if len(said) != LINES:
+        wrong.append(f"it said {len(said)} lines, not {LINES}")
+    for line in said:
+        for got, want in re.findall(r"(\w+)(?: bytes)? \((\w+)\)", line):
+            if got != want:
+                wrong.append(line)
+        over = re.search(r"in (\d+) ms \(over (\d+)\)", line)
+        if over and int(over[1]) < int(over[2]):
+            wrong.append(line)
+    saved = data / "data" / "saves" / "Partition1" / "UCLTEST.TXT"
+    if not saved.exists() or saved.read_bytes() != b"saved":
+        wrong.append(f"{saved} is not there or not what was saved")
+    picture = data / "frames" / "f1.png"
+    if picture.exists():
+        width, height, pixel = pixels(picture)
+        # The lower half: the title has not reached it with its white bar yet.
+        for x, y in ((0, 479), (639, 479), (100, 300), (333, 444), (500, 401)):
+            if (width, height) != (640, 480) or max(abs(a - b) for a, b in zip(pixel(x, y), expected(x, y))) > 1:
+                wrong.append(f"the picture is {pixel(x, y)} at {x}, {y}, not {expected(x, y)}")
+    else:
+        wrong.append("there is no picture")
+    print("\n".join(said))
+    if wrong:
+        print(log[-20000:])
+        print("\n".join("WRONG: " + line for line in wrong))
+        return 1
+    print("all as it should be")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

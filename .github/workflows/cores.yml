@@ -1,14 +1,14 @@
-# Builds the emulator cores of the older consoles. Not part of CI: a build takes long, and UCL does
-# not need them. Runs only when something under cores/ changes.
+# Builds the core of the Xbox 360. Not part of CI: a build takes long, and UCL does not need it. Runs
+# only when something of it changes. The core of the first Xbox has a workflow of its own.
 name: Cores
 
 on:
   workflow_dispatch:
   push:
     branches: [main, 'feat/**', 'fix/**', 'opt/**']
-    paths: ['cores/**', '.github/workflows/cores.yml']
+    paths: ['cores/x360/**', 'cores/ucl_core.h', '.github/workflows/cores.yml']
   pull_request:
-    paths: ['cores/**', '.github/workflows/cores.yml']
+    paths: ['cores/x360/**', 'cores/ucl_core.h', '.github/workflows/cores.yml']
 
 permissions:
   contents: read
