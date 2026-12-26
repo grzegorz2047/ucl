@@ -327,22 +327,25 @@ pub(in crate::hle::d3d12x) fn defer_level_unmap(
     }
 }
 
-/// Clear pending-unmap bits for levels that just received texels / pages again.
-pub(in crate::hle::d3d12x) fn cancel_pending_levels(real_key: usize, mapped_levels: &[u32]) {
+/// Clear pending-unmap bits for levels that just received texels / pages again. Returns those of
+/// `mapped_levels` whose unmap was pending.
+pub(in crate::hle::d3d12x) fn cancel_pending_levels(real_key: usize, mapped_levels: &[u32]) -> Vec<u32> {
     if mapped_levels.is_empty() || PENDING_COUNT.load(Ordering::Acquire) == 0 {
-        return;
+        return Vec::new();
     }
     let clear = zero_mask_of(mapped_levels);
     if clear == 0 {
-        return;
+        return Vec::new();
     }
+    let mut pending = 0u64;
     let dropped = {
         let mut g = PENDING_LEVEL_UNMAPS.lock().unwrap_or_else(|e| e.into_inner());
         let Some(map) = g.as_mut() else {
-            return;
+            return Vec::new();
         };
         let mut out = None;
         if let Some(entry) = map.get_mut(&real_key) {
+            pending = entry.zero_mask & clear;
             entry.zero_mask &= !clear;
             if entry.zero_mask == 0 {
                 out = map.remove(&real_key);
@@ -355,6 +358,7 @@ pub(in crate::hle::d3d12x) fn cancel_pending_levels(real_key: usize, mapped_leve
         note_put_off_done(entry.since);
         drop(entry.res);
     }
+    (0..64u32).filter(|l| pending & (1u64 << l) != 0).collect()
 }
 
 /// Remove and return every pending level unmap whose resource is no longer pinned or in flight.
@@ -538,7 +542,7 @@ mod tests {
         // Pinned: must NOT become ready yet.
         assert!(take_ready_pending_level_unmaps().is_empty());
         // Level 1 gets texels again -> cancelled from pending mask; level 0 stays pending.
-        cancel_pending_levels(key, &[1]);
+        assert_eq!(cancel_pending_levels(key, &[1, 2]), vec![1], "the level whose unmap was pending");
         // Submit upload (fence incomplete): still NOT ready.
         pin.finish_with_fence(7, &fence, 3);
         assert!(take_ready_pending_level_unmaps().is_empty());

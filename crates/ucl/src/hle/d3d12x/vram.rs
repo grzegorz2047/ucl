@@ -200,7 +200,7 @@ pub(super) use placement::{flush_cooling_tiles_for_test, pool_reused_tile_count_
 pub(super) mod dead_textures;
 mod upload_pins;
 pub(super) use upload_pins::{
-    UploadPinGuard, pin_upload, take_ready_pending_level_unmaps, unmap_put_off_stats,
+    UploadPinGuard, cancel_pending_levels, pin_upload, take_ready_pending_level_unmaps, unmap_put_off_stats,
 };
 
 mod castable_alias;
