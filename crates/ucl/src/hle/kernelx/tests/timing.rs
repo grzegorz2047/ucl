@@ -118,6 +118,37 @@ fn affinity_masks_outside_the_process_are_fitted() {
     assert_eq!(fit_affinity_mask(1 << 20, 0b1010_1010), 0b10);
 }
 
+#[test]
+fn busy_console_cores_get_the_fast_processors() {
+    let classes = |s: &str| s.bytes().map(|b| (b != b'-').then(|| b - b'0')).collect::<Vec<_>>();
+    let busy = [5, 4, 0, 2];
+    // four fast, four slow: the drawing thread's core and the guest's trade with waiting ones
+    let order = core_order::order_for(&classes("11110000")).unwrap();
+    assert_eq!(order, [0, 5, 2, 4, 3, 1, 6, 7]);
+    // fast processors last, or in between
+    assert!(core_order::order_for(&classes("00001111")).is_some_and(|o| busy.iter().all(|&n| o[n] >= 4)));
+    assert!(core_order::order_for(&classes("1100001100")).is_some_and(|o| {
+        busy.iter().all(|&n| [0, 1, 6, 7].contains(&o[n]))
+    }));
+    // fewer fast ones than busy cores: the drawing thread comes first
+    assert!(core_order::order_for(&classes("00000010")).is_some_and(|o| o[5] == 6));
+    // nothing to win: all alike, or the first seven fast
+    assert_eq!(core_order::order_for(&classes("00000000")), None);
+    assert_eq!(core_order::order_for(&classes("1111111100000000")), None);
+    // a console core without a processor: the mask was fitted, so its cores are shared
+    assert_eq!(core_order::order_for(&classes("1100")), None);
+    assert_eq!(core_order::order_for(&classes("1-110000")), None);
+    assert_eq!(core_order::order_for(&[]), None);
+
+    // no two cores become one, and the way back gives the title its own mask
+    for mask in 0..0x200usize {
+        let moved = core_order::reorder(mask, &order, false);
+        assert_eq!(moved.count_ones(), mask.count_ones());
+        assert_eq!(core_order::reorder(moved, &order, true), mask);
+    }
+    assert_eq!(core_order::reorder(0x5F, &order, false), 0x7D);
+}
+
 /// Windows refuses a mask none of whose processors the process has (ERROR_INVALID_PARAMETER);
 /// the title's call gets the processors there are. (Only UCL's answer is checked: Wine's own
 /// may differ.)
