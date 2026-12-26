@@ -262,7 +262,7 @@ index 63673ac..37e8475 100644
  }
  
 diff --git a/core/native/kernel/kernel.h b/core/native/kernel/kernel.h
-index 662dfa9..0e98d15 100644
+index 662dfa9..9df9ba3 100644
 --- a/core/native/kernel/kernel.h
 +++ b/core/native/kernel/kernel.h
 @@ -572,6 +572,8 @@ void nc_io_register(NcKernel *k);
@@ -274,6 +274,72 @@ index 662dfa9..0e98d15 100644
  const char *nc_io_hdd_root(void);
  void nc_io_set_cache_game(uint32_t title);
  const char *nc_io_part_root(int part);
+@@ -665,6 +667,7 @@ void nc_x86mmio_flush(NcKernel *k);
+ bool nc_x86mmio_is_site(uint32_t eip);
+ bool nc_x86mmio_hook(NcKernel *k, NcFrame *f, uint32_t eip);
+ bool nc_x86mmio_emulate(NcKernel *k, NcFrame *f, uint32_t eip);
++bool nc_x86mmio_defer(NcKernel *k, uint32_t eip);
+ 
+ /* The CPU's system-op callback (opaque = NcKernel). */
+ bool nc_kernel_sysop(void *opaque, NcFrame *f, enum NcSysOp op, unsigned size);
+diff --git a/core/native/kernel/x86mmio.c b/core/native/kernel/x86mmio.c
+index 11b5111..6af680d 100644
+--- a/core/native/kernel/x86mmio.c
++++ b/core/native/kernel/x86mmio.c
+@@ -13,6 +13,7 @@
+  */
+ #include "native/kernel/kernel.h"
+ #include "native/core/mmio.h"
++#include "ucl_xbox_core.h"
+ 
+ #define SITES      4096u
+ #define PENDING    64u
+@@ -354,6 +355,35 @@ bool nc_x86mmio_emulate(NcKernel *k, NcFrame *f, uint32_t eip)
+     return true;
+ }
+ 
++/* The instructions that decode() doesn't know: x86-jit does them on the device's value. */
++static int device_access(uint32_t addr, unsigned bytes, bool store, uint32_t *value)
++{
++    uint64_t v = *value;
++    if (!nc_mmio_access(addr, bytes, store, &v)) {
++        return 1;
++    }
++    *value = (uint32_t)v;
++    return store && nc_mmio_take_retry() ? 2 : 0;
++}
++
++/* The access that faulted is left undone: hooked, the instruction comes to nc_x86mmio_hook. */
++bool nc_x86mmio_defer(NcKernel *k, uint32_t eip)
++{
++    if (!ucl_xbox_cpu_can_use_device(k->cpu, eip)) {
++        return false;
++    }
++    unsigned s = slot_of(eip | 0x80000000u);
++    if (s == SITES || g_site[s] == 0) {
++        s = slot_of(eip);
++    }
++    if (s == SITES) {
++        return false;
++    }
++    g_site[s] = eip;
++    nc_cpu_invalidate(k->cpu, eip, 1);
++    return true;
++}
++
+ bool nc_x86mmio_hook(NcKernel *k, NcFrame *f, uint32_t eip)
+ {
+     if (!nc_x86mmio_is_site(eip)) {
+@@ -361,6 +391,9 @@ bool nc_x86mmio_hook(NcKernel *k, NcFrame *f, uint32_t eip)
+     }
+     Op op;
+     if (!decode(k, f, nc_vm_host(k->vm, eip), &op)) {
++        if (ucl_xbox_cpu_use_device(k->cpu, device_access)) {
++            return true;
++        }
+         drop_site(k, eip);
+         nc_frame_bypass_hook(f);
+         return true;
 diff --git a/core/native/state/def.h b/core/native/state/def.h
 index 664819e..5c55322 100644
 --- a/core/native/state/def.h
