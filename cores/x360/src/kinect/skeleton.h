@@ -84,7 +84,8 @@ class TrackingId {
   uint32_t Update(const Frame& pose, Clock::time_point now) {
     if (pose.tracked) {
       const bool same = id_ && pose.session == session_ &&
-                        (tracked_ || now - lost_at_ <= std::chrono::seconds(2));
+                        (tracked_ || pose.stand_in ||
+                         now - lost_at_ <= std::chrono::seconds(2));
       if (!same && !++id_) {
         id_ = 1;
       }

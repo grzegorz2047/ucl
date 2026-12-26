@@ -2,6 +2,7 @@
 // cores/x360:
 //   g++ -std=c++20 -Wall -Wextra -Werror -Isrc test/titles_test.cc -o titles_test && ./titles_test
 // The PowerPC code in here is written for these tests; none of it is from a title.
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <set>
@@ -35,13 +36,36 @@ int g_failed = 0, g_checks = 0;
 
 void Avatars() {
   std::vector<uint8_t> set(kAvatarAssetsBytes, 0xCC);
-  WriteEmptyAvatarAssets(set.data(), 0x40001000);
+  WriteAvatarAssets(set.data(), 0x40001000, {});
   const GuestCode memory{set.data(), set.size(), 0x40001000};
-  CHECK(memory.Word(0x40001000) == 0x40001080);  // the skeleton
+  CHECK(memory.Word(0x40001000) == 0x40001100);  // the skeleton
   CHECK(memory.Word(0x40001008) == 0);           // components
   CHECK(memory.Word(0x40001010) == 0);
-  CHECK(memory.Word(0x40001080) == 0);  // its bones
-  CHECK(memory.Word(0x400010FC) == 0);
+  CHECK(memory.Word(0x40001100) == 71 && memory.Word(0x40001104) == 0x40001110);  // its bones
+  // Every bone but the first hangs from one before it and is reached once through the links.
+  std::vector<int> reached(71);
+  for (uint32_t bone = 0; bone < 71; ++bone) {
+    const uint32_t at = 0x40001110 + bone * 0x60;
+    CHECK(bone ? memory.Word(at) < bone : memory.Word(at) == 0xFF);
+    for (uint32_t child = memory.Word(at + 4); child != 0xFF;
+         child = memory.Word(0x40001110 + child * 0x60 + 8)) {
+      CHECK(child < 71 && memory.Word(0x40001110 + child * 0x60) == bone);
+      ++reached[child];
+    }
+    CHECK(memory.Word(at + 0x2C) == 0x3F800000 && memory.Word(at + 0x5C) == 0x3F800000);
+    CHECK(memory.Word(at + 0x50) == 0x3F800000);  // nobody's figure
+  }
+  CHECK(!reached[0] && std::count(reached.begin(), reached.end(), 1) == 70);
+  CHECK(memory.Word(0x40001000 + kAvatarAssetsBytes - 4) == 0);
+  // Taller and heavier: arms (26) grow along x, thighs (7) along y, and hands (33) do not.
+  float arm[3], thigh[3], hand[3];
+  const AvatarFigure figure{true, 1000, -100};
+  AvatarBoneScale(26, figure, arm);
+  AvatarBoneScale(7, figure, thigh);
+  AvatarBoneScale(33, figure, hand);
+  CHECK(arm[0] == 1.12f && arm[1] < 0.75f && arm[1] == arm[2]);
+  CHECK(thigh[1] == 1.12f && thigh[0] > 0.75f && thigh[0] < 1 && thigh[0] == thigh[2]);
+  CHECK(hand[0] == 1 && hand[1] == 1 && hand[2] == 1);
 }
 
 void Fitness() {

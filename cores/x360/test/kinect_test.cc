@@ -11,6 +11,7 @@
 #include "kinect/picture.h"
 #include "kinect/player.h"
 #include "kinect/skeleton.h"
+#include "kinect/stand_in.h"
 
 using namespace ucl::kinect;
 using std::chrono::milliseconds;
@@ -249,6 +250,47 @@ void TrackingIds() {
 }
 
 // --- The pictures ---
+
+void SticksBringTheBodyBack() {
+  StandIn stand_in;
+  TrackingId ids;
+  Frame here = Standing(), gone;
+  here.session = 5;
+  auto now = kStart;
+  const auto step = [&](const Frame& body, bool pressed, int ms) {
+    now += milliseconds(ms);
+    Frame out = stand_in.Apply(body, pressed, now);
+    CHECK(out.stand_in == (out.tracked && !body.tracked));
+    return out;
+  };
+  CHECK(ids.Update(step(here, true, 0), now) == 1);
+  // Not at once, and not for a short press.
+  CHECK(!step(gone, true, 2500).tracked && !stand_in.Lost(now));
+  CHECK(!step(gone, false, 1000).tracked && stand_in.Lost(now));
+  CHECK(!step(gone, true, 100).tracked && !step(gone, true, 400).tracked);
+  Frame back = step(gone, true, 200);
+  CHECK(ids.Update(back, now) == 1 && back.received == now && !stand_in.Lost(now));
+  CHECK(back.joints[kHead].y == here.joints[kHead].y);
+  // The phone's body takes over, also as another session, and keeps the name after a short gap.
+  here.session = 9;
+  back = step(here, true, 100);
+  CHECK(!back.stand_in && ids.Update(back, now) == 1);
+  CHECK(!ids.Update(step(gone, false, 100), now) && ids.Update(step(here, false, 500), now) == 1);
+  here.session = 10;
+  CHECK(ids.Update(step(here, false, 100), now) == 2);
+  // Until it is let go, or for ten seconds and then not before it is pressed again.
+  CHECK(!step(gone, true, 4000).tracked && step(gone, true, 600).tracked);
+  CHECK(!step(gone, false, 100).tracked && !step(gone, true, 100).tracked);
+  CHECK(step(gone, true, 600).tracked && step(gone, true, 9900).tracked);
+  CHECK(!step(gone, true, 100).tracked && !step(gone, true, 5000).tracked);
+  CHECK(!step(gone, false, 100).tracked && !step(gone, true, 100).tracked);
+  CHECK(step(gone, true, 600).tracked);
+  // Without a body before, one that stands.
+  StandIn first;
+  CHECK(!first.Apply(gone, true, kStart).tracked);
+  const Frame made = first.Apply(gone, true, kStart + milliseconds(600));
+  CHECK(made.tracked && made.joints[kHead].y > 0.6f && made.session);
+}
 
 void DepthPicture() {
   std::vector<uint16_t> depth;
@@ -705,6 +747,7 @@ int main() {
   ArmBehindGoesInFront();
   SkeletonFrame();
   TrackingIds();
+  SticksBringTheBodyBack();
   DepthPicture();
   ColorPicture();
   PicturesStayInside();

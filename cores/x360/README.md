@@ -47,6 +47,10 @@ python tools/kinect-phone/server.py --console 192.168.1.5 --console-port 8361
 Then open <http://localhost:8780>, connect with the key `000000` and start the camera. The receiver
 starts when the title first uses Kinect. Anyone on the network can send poses to it while it runs.
 
+If the phone loses you and does not find you again, hold both sticks of a controller: the title gets your last
+pose for up to 10 seconds, so that it does not stay in its pause. `avatar_height`, `avatar_weight` (-100 to 100)
+and `avatar_female` under `[Kinect]` are the figure of your avatar where a title has one; Xenia shows no avatars.
+
 The code is ported from [TrinityX360](https://github.com/grzegorz2047/TrinityX360) v1.0.10; the files
 name their sources and licences.
 
@@ -105,8 +109,8 @@ disabled_patches = ""
 - `readback_resolve = "full"` under `[GPU]` is exact and slow, `"fast"` a few frames late. With
   `"none"`, the default, titles still get small pictures (`readback_resolve_small`).
 - `draw_resolution_scale_x` and `draw_resolution_scale_y` under `[GPU]` draw in a multiple of the
-  title's resolution. `draw_resolution_scale_threshold` keeps passes up to that many pixels wide as they are, which
-  often puts right what looks wrong then.
+  title's resolution. `draw_resolution_scale_threshold` keeps passes up to that many pixels wide as they are,
+  which often puts right what looks wrong then.
 - What shaders write to memory reaches the processor only when they write little, or when it was seen to get
   lost. If a title waits for the graphics card because of that, `readback_memexport_small = 0` and
   `readback_memexport_lost = false` under `[GPU]` turn it off; `readback_memexport = true` always does it.
