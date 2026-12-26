@@ -36,6 +36,7 @@ jobs:
           - { name: full a, kind: full }
           - { name: full b, kind: full }
           - { name: full c, kind: full }
+          - { name: full d, kind: full }
     env:
       CARGO_TERM_COLOR: never
       CARGO_INCREMENTAL: 0
@@ -70,7 +71,10 @@ jobs:
         shell: pwsh
         run: |
           $a = '--nocapture', '--test-threads=4', '--skip', 'test_title_runs_and_game_folder_is_untouched', '--skip', 'test_title_runs_in_the_launchers_process', '--skip', 'zz_proof'
+          $bad = 0
           cargo build --workspace
           cargo test --workspace --no-fail-fast -- $a
-          foreach ($i in 1..4) { Write-Host "#### repeat $i"; cargo test -p ucl --lib -- $a }
-          exit 0
+          if ($LASTEXITCODE) { $bad++ }
+          foreach ($i in 1..9) { Write-Host "#### repeat $i"; cargo test -p ucl --lib -- $a; if ($LASTEXITCODE) { $bad++ } }
+          Write-Host "#### runs that failed: $bad"
+          exit $bad
