@@ -40,8 +40,10 @@ fn a_crash_report_names_the_page_last_placed_at_the_address_and_its_bytes() {
     assert_eq!(page_log::page_history(0x7e60_0000_0000), "", "nothing was ever placed there");
 
     unsafe {
-        let a = mem::VirtualAlloc(std::ptr::null(), PHYS_PAGE, mem::MEM_RESERVE, mem::PAGE_READWRITE) as usize;
-        assert_ne!(a, 0);
+        // (here too: what the GPU saw is kept by address, and an address the system picks can be one
+        // another test had a page at)
+        let a = mem::VirtualAlloc(0x7e50_0000_0000usize as *const c_void, PHYS_PAGE, mem::MEM_RESERVE, mem::PAGE_READWRITE) as usize;
+        assert_eq!(a, 0x7e50_0000_0000);
         assert_eq!(page_log::page_bytes(a + 0x100), "not committed");
         assert!(!mem::VirtualAlloc(a as *const c_void, 0x1000, mem::MEM_COMMIT, mem::PAGE_READWRITE).is_null());
         std::ptr::write_volatile((a + 0x100) as *mut u32, 0x0101_0101);
