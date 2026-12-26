@@ -1266,8 +1266,23 @@ fn gpu_default_list_fence_download_deferred_1x1_small_tex() {
             t.put_shadowed(dst_key, e);
             (gen, rgen, saved_writers)
         };
+        // As a small texture it is refused for what the GPU wrote, before downloads are looked at.
+        assert!(TEXTURES.lock().unwrap().shadowed[&dst_key].gpu_written);
         assert_eq!(
             check_covered_for_dead_texture(dst_key, gen, Some(rgen), true),
+            CoveredCheck::GpuWritten,
+            "a small entry the GPU wrote must not be ended by dead_textures"
+        );
+        // As a placed one whose tiles are off, it is the scheduled download alone that keeps it.
+        {
+            let mut t = TEXTURES.lock().unwrap();
+            let e = t.shadowed.get_mut(&dst_key).unwrap();
+            (e.placed, e.unmapped) = (true, true);
+            assert!(e.gpu_writers.is_empty() && e.states.len() == 1);
+            assert_eq!(e.states[0].0 as u32 & super::super::super::vram::DEFERRED_WRITE_STATES, 0);
+        }
+        assert_eq!(
+            check_covered_for_dead_texture(dst_key, gen, Some(rgen), false),
             CoveredCheck::StateNotIdle,
             "entry with a scheduled fence download must not be ended by dead_textures"
         );
@@ -1276,6 +1291,7 @@ fn gpu_default_list_fence_download_deferred_1x1_small_tex() {
             let mut e = t.take_shadowed(dst_key).unwrap();
             t.shadowed_since.remove(&dst_key);
             e.gpu_writers = saved_writers;
+            e.unmapped = false;
             e.placed = true;
             t.by_res.insert(dst_key, e);
         }
