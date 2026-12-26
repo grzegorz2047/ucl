@@ -1198,6 +1198,7 @@ pub unsafe extern "system" fn VirtualProtect(addr: *const c_void, size: usize, p
     }
     let writable = read_write(protection);
     if !writable {
+        crate::hle::d3d11x::before_read_only(addr as usize, size);
         note_protection(addr, size, protection);
     }
     let ok = super::era32::protect(addr as usize, size, protection, old)
@@ -1226,6 +1227,7 @@ pub unsafe extern "system" fn VirtualProtectEx(proc_: HANDLE, addr: *const c_voi
     }
     let writable = read_write(protection);
     if own && !writable {
+        crate::hle::d3d11x::before_read_only(addr as usize, size);
         note_protection(addr, size, protection);
     }
     // As in `VirtualProtect`, so that a page watch learns of a new way to write guest memory.
