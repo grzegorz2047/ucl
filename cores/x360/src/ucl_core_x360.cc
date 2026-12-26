@@ -19,8 +19,6 @@
 #include "xenia/base/logging.h"
 #include "xenia/base/main_win.h"
 #include "xenia/base/platform_win.h"
-#include "xenia/kernel/xam/xam_module.h"
-#include "xenia/ui/window.h"
 #include "xenia/ui/windowed_app.h"
 #include "xenia/ui/windowed_app_context_win.h"
 
@@ -47,16 +45,11 @@ void Log(int32_t level, const std::string& text) {
   }
 }
 
-// What the title a restarted process is to run was given, in the current folder.
-std::filesystem::path LaunchData() {
-  return xe::kernel::xam::kXamModuleLoaderDataFileName;
-}
-
 int32_t Run(const UclStart& start) {
   auto path = [](const char* utf8) { return xe::to_path(std::string_view(utf8)); };
   const std::filesystem::path data = path(start.data_dir);
   std::error_code error;
-  // Xenia keeps LaunchData() there.
+  // Where Xenia looks for some of its files.
   std::filesystem::current_path(data, error);
   if (error) {
     Log(UCL_LOG_ERROR, "cannot use " + xe::path_to_utf8(data) + ": " + error.message());
@@ -73,10 +66,8 @@ int32_t Run(const UclStart& start) {
       "--discord=false",
       "--fullscreen=false",
       "--logged_profile_slot_0_xuid=B13EBABEBABEBABE",  // (made at the first start)
+      "--target=" + std::string(start.title_path),
   };
-  if (!std::filesystem::exists(data / LaunchData())) {
-    arguments.push_back("--target=" + std::string(start.title_path));
-  }  // (else that file names what to start)
   std::vector<char*> argv;
   for (std::string& argument : arguments) {
     argv.push_back(argument.data());
@@ -115,23 +106,10 @@ int32_t Run(const UclStart& start) {
     running = nullptr;
   }
   app->InvokeOnDestroy();
-  if (result == 0 && std::filesystem::exists(data / LaunchData())) {
-    return UCL_CORE_AGAIN;
-  }
   return result;
 }
 
 }  // namespace
-
-void ucl::embed::LeaveTitle(xe::ui::Window* window) {
-  if (!host || !window) {
-    return;
-  }
-  window->app_context().RequestDeferredQuit();
-  for (;;) {
-    Sleep(INFINITE);
-  }
-}
 
 extern "C" {
 
